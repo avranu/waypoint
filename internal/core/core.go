@@ -282,6 +282,11 @@ type Service struct {
 	Forges ForgeClient
 	// language models for AI tasks, swappable in tests
 	LLM LLM
+	// AllowUnconfiguredSafetyClear is a test-only opt-out that lets unreviewed
+	// agent text and relayed bot text fall back to rule-only screening when no
+	// safety screen model is configured. Production always leaves this false
+	// (fail closed, WP-2710).
+	AllowUnconfiguredSafetyClear bool
 	// Meaning is the meaning service (package meaning); nil without one.
 	Meaning       meaning.Models
 	aiSlots       chan struct{}

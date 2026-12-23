@@ -80,6 +80,7 @@ func (sn *loopSnapshot) start(t *testing.T) *loopEnv {
 	// newEnv: a Service on the database, the test's clock where it stood.
 	e := envOn(t, d, src.clockNow())
 	s := e.s
+	s.AllowUnconfiguredSafetyClear = src.s.AllowUnconfiguredSafetyClear
 	src.s.gatewayLimits.Range(func(k, v any) bool {
 		s.gatewayLimits.Store(k, v)
 		return true

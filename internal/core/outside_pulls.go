@@ -213,8 +213,9 @@ func isDependencyBotPR(pr *PullRequest, fp *ForgePR) bool {
 }
 
 // isOutsidePRApprovedForComment reports whether a person explicitly approved
-// rc's text (or, for split relayed review comments, its parent review note) in
-// outside_pr_text.
+// rc's text (or, for split relayed review comments and split head notes, the
+// exact part produced by splitting its approved parent review note) in
+// outside_pr_text (WP-2710, audit 5796.5).
 func (s *Service) isOutsidePRApprovedForComment(ctx context.Context, q queryer, prID int64, rc *PRReviewComment) bool {
 	if rc == nil || rc.extID == "" {
 		return false
@@ -222,22 +223,23 @@ func (s *Service) isOutsidePRApprovedForComment(ctx context.Context, q queryer, 
 	if ok, err := s.isOutsidePRApprovedErr(ctx, q, prID, rc.extID, rc.Body); err == nil && ok {
 		return true
 	}
+	parentExt := rc.extID
 	if rc.Kind == "relayed" {
-		if i := strings.LastIndex(rc.extID, "."); i > 0 {
-			parentExt := rc.extID[:i]
-			var approvedBody string
-			if err := q.QueryRowContext(ctx, `SELECT body FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved'`,
-				prID, parentExt).Scan(&approvedBody); err == nil {
-				// A split child's body is "**author** verb on place:" and the
-				// finding text; the parent review holds only the finding text.
-				text := strings.TrimSpace(rc.Body)
-				if head, rest, ok := strings.Cut(text, ":\n\n"); ok && strings.HasPrefix(head, "**") && !strings.Contains(head, "\n") {
-					text = strings.TrimSpace(rest)
-				}
-				if text != "" && strings.Contains(approvedBody, text) {
-					return true
-				}
-			}
+		i := strings.LastIndex(rc.extID, ".")
+		if i <= 0 {
+			return false
+		}
+		parentExt = rc.extID[:i]
+	}
+	var approvedKind, approvedBody string
+	if err := q.QueryRowContext(ctx, `SELECT kind, body FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved'`,
+		prID, parentExt).Scan(&approvedKind, &approvedBody); err != nil {
+		return false
+	}
+	wantHash := textHash(rc.Body)
+	for _, part := range splitApprovedRelayParts(parentExt, approvedKind, approvedBody) {
+		if part.extID == rc.extID && textHash(part.body) == wantHash {
+			return true
 		}
 	}
 	return false
@@ -294,6 +296,9 @@ func (s *Service) botTextHold(ctx context.Context, text string) []string {
 	case err != nil:
 		return []string{"the safety screen could not be checked"}
 	case !configured:
+		if s.AllowUnconfiguredSafetyClear {
+			return nil
+		}
 		return []string{screenUnconfiguredReason}
 	}
 	ans, _, err := s.screenWith(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: key}, false)
@@ -426,8 +431,9 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 // screenPull decides, as recordPR stores a pull request, whether it waits
 // for a person: from outside and not approved at this title, head and description. A
 // waiting one keeps an approved title, or none. Dependency-bot PRs (Dependabot/
-// Renovate) whose title or changelog body triggers screenBotTextRules are also
-// held for human review (WP-2710).
+// Renovate) whose title or changelog body is held by botTextHold (or was not
+// pre-screened before entering screenPull) are also held for human review
+// (WP-2710).
 func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullRequest, fp *ForgePR) error {
 	title := excerpt(stripWIP(fp.Title), 300)
 	forgeAuthor := fp.Author
@@ -438,7 +444,7 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 	if err != nil {
 		return err
 	}
-	if !outsider && (fp.botHold || (isDependencyBotPR(pr, fp) && len(screenBotTextRules(fp.Title+"\n\n"+fp.Body)) > 0)) {
+	if !outsider && (fp.botHold || (!fp.botChecked && isDependencyBotPR(pr, fp))) {
 		outsider = true
 	}
 	if !outsider {

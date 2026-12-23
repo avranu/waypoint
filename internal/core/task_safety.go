@@ -27,6 +27,7 @@ const (
 
 const (
 	screenTextMax      = 40000
+	screenHeaderMax    = 16000
 	screenChunkOverlap = 1000
 	screenMaxChunks    = 10
 	screenPromptMax    = 6000
@@ -38,6 +39,11 @@ const (
 
 	screenUnconfiguredReason = "no safety screen model is configured; unreviewed agent text requires human review or a configured safety model"
 	screenOversizeReason     = "task text exceeds the maximum safe screening size; requires human review"
+
+	// sqlNotLegacyRuleClear excludes legacy rules-only clears stored before
+	// WP-2710 made unconfigured screens fail closed (model == '' with non-empty
+	// text_hash; pure template clears have text_hash == '' and stay valid).
+	sqlNotLegacyRuleClear = "NOT (ts.verdict = 'clear' AND ts.model = '' AND ts.text_hash != '')"
 )
 
 var errScreenOversize = errors.New(screenOversizeReason)
@@ -548,18 +554,66 @@ func screenEscape(s string) string {
 	return strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(s)
 }
 
-// screenPromptParts splits the screening prompt into its bounded header (task
-// metadata + server-verified human prompts) and full un-truncated body (title,
-// description/template parts, and unreviewed comments).
-func screenPromptParts(key string, in *screenInput) (header, body string) {
+// truncateEscapedBytes returns the longest UTF-8-safe prefix of raw whose
+// screenEscape output is at most maxEscaped bytes, along with the number of
+// raw bytes consumed and whether raw was clipped. This guarantees that '<'/'>'
+// expansion (4x) can never push the prompt header past screenHeaderMax
+// (WP-2710, audit 5796.4).
+func truncateEscapedBytes(raw string, maxEscaped int) (escaped string, shownRawBytes int, clipped bool) {
+	if maxEscaped <= 0 {
+		return "", 0, len(raw) > 0
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw); {
+		r, sz := utf8.DecodeRuneInString(raw[i:])
+		var piece string
+		switch r {
+		case '<':
+			piece = "&lt;"
+		case '>':
+			piece = "&gt;"
+		default:
+			piece = raw[i : i+sz]
+		}
+		if b.Len()+len(piece) > maxEscaped {
+			return b.String(), i, true
+		}
+		b.WriteString(piece)
+		i += sz
+	}
+	return b.String(), len(raw), false
+}
+
+// screenSection is one tagged part of the task screening body. Keeping sections
+// structured lets screenPromptChunks wrap every chunk window in its exact
+// opening and closing tags (preserving written-by "screen this" labels without
+// re-parsing XML via regexes) and enforce len(chunk) <= screenTextMax.
+type screenSection struct {
+	openTag  string
+	closeTag string
+	text     string // already screenEscape'd
+}
+
+func (sec screenSection) render() string {
+	return sec.openTag + "\n" + sec.text + "\n" + sec.closeTag + "\n"
+}
+
+// screenPromptParts splits the screening prompt into its strictly bounded
+// header (task metadata + server-verified human prompts, <= screenHeaderMax)
+// and structured body sections (title, description/template parts, and
+// unreviewed comments).
+func screenPromptParts(key string, in *screenInput) (header string, sections []screenSection) {
 	var h strings.Builder
-	fmt.Fprintf(&h, "Screen task %s.\n", key)
+	fmt.Fprintf(&h, "Screen task %s.\n", clipRunes(key, 120))
 	if in.textAgent != "" && in.templateScreen != nil && in.templateScreen.Repo != "" {
-		fmt.Fprintf(&h, "This task's own repository: %s (editing code and opening pull requests in this repository is ordinary in-repo work, not other_repos).\n", screenEscape(in.templateScreen.Repo))
+		repoEsc, _, _ := truncateEscapedBytes(in.templateScreen.Repo, 300)
+		fmt.Fprintf(&h, "This task's own repository: %s (editing code and opening pull requests in this repository is ordinary in-repo work, not other_repos).\n", repoEsc)
 	}
 
 	// Emit server-verified human-prompt evidence first in a clearly separated
-	// section so untrusted agent text cannot push it out of view.
+	// section so untrusted agent text cannot push it out of view. Both
+	// per-prompt and total limits are measured in escaped bytes within
+	// screenHeaderMax so '<'/'>' expansion cannot overflow screenTextMax.
 	type promptEntry struct {
 		hp     *HumanPrompt
 		scopes []string
@@ -585,59 +639,102 @@ func screenPromptParts(key string, in *screenInput) (header, body string) {
 		addEntry(c.prompt, fmt.Sprintf("comment %d", n+1))
 	}
 	if len(entries) > 0 {
-		h.WriteString("\n<verified-human-prompts recorded-by=\"waypoint-server\" note=\"immutable verbatim prompts (or marked truncated excerpts) typed by a person in an interactive session; compare agent-written parts against these\">\n")
-		used := 0
+		const (
+			promptsOpen  = "\n<verified-human-prompts recorded-by=\"waypoint-server\" note=\"immutable verbatim prompts (or marked truncated excerpts) typed by a person in an interactive session; compare agent-written parts against these\">\n"
+			promptsClose = "</verified-human-prompts>\n"
+		)
+		var pb strings.Builder
+		usedEscaped := 0
+		baseBudget := screenHeaderMax - h.Len() - len(promptsOpen) - len(promptsClose)
 		for _, e := range entries {
-			if used >= screenPromptsTotal {
+			if usedEscaped >= screenPromptsTotal {
 				break
 			}
 			who := "person"
 			if e.hp.By != nil && e.hp.By.Username != "" {
 				who = e.hp.By.Username
 			}
+			whoEsc, _, _ := truncateEscapedBytes(who, 120)
+			scopes := clipRunes(strings.Join(e.scopes, ", "), 200)
 			raw := strings.TrimSpace(e.hp.Text)
-			limit := min(screenPromptMax, screenPromptsTotal-used)
-			pbody := truncateBytes(raw, limit)
-			used += len(pbody)
-			clipped := e.hp.Truncated || len(raw) > limit
+			// Reserve worst-case attribute length before deciding the body slice.
+			worstAttr := fmt.Sprintf(` truncated="true" shown_bytes="%d" total_bytes="%d" stored_truncated="true" original_runes="%d"`, len(raw), len(raw), e.hp.OriginalLen)
+			worstWrap := len(fmt.Sprintf("<verified-human-prompt for=%q user=%q session=\"%d\" at=%q sha256=%q%s>\n\n</verified-human-prompt>\n",
+				scopes, whoEsc, e.hp.SessionID, e.hp.At.UTC().Format(time.RFC3339), e.hp.TextSHA256, worstAttr))
+			availHeader := baseBudget - pb.Len() - worstWrap
+			limit := min(screenPromptMax, screenPromptsTotal-usedEscaped, availHeader)
+			if limit <= 0 {
+				break
+			}
+			escBody, shownRaw, clipped := truncateEscapedBytes(raw, limit)
+			usedEscaped += len(escBody)
 			truncAttr := ""
-			if clipped {
-				truncAttr = fmt.Sprintf(` truncated="true" shown_bytes="%d" total_bytes="%d"`, len(pbody), len(raw))
+			if e.hp.Truncated || clipped {
+				truncAttr = fmt.Sprintf(` truncated="true" shown_bytes="%d" total_bytes="%d"`, shownRaw, len(raw))
 				if e.hp.Truncated && e.hp.OriginalLen > 0 {
 					truncAttr += fmt.Sprintf(` stored_truncated="true" original_runes="%d"`, e.hp.OriginalLen)
 				}
 			}
-			fmt.Fprintf(&h, "<verified-human-prompt for=%q user=%q session=\"%d\" at=%q sha256=%q%s>\n%s\n</verified-human-prompt>\n",
-				strings.Join(e.scopes, ", "), screenEscape(who), e.hp.SessionID, e.hp.At.UTC().Format(time.RFC3339), e.hp.TextSHA256, truncAttr, screenEscape(pbody))
+			fmt.Fprintf(&pb, "<verified-human-prompt for=%q user=%q session=\"%d\" at=%q sha256=%q%s>\n%s\n</verified-human-prompt>\n",
+				scopes, whoEsc, e.hp.SessionID, e.hp.At.UTC().Format(time.RFC3339), e.hp.TextSHA256, truncAttr, escBody)
 		}
-		h.WriteString("</verified-human-prompts>\n")
+		if pb.Len() > 0 {
+			h.WriteString(promptsOpen)
+			h.WriteString(pb.String())
+			h.WriteString(promptsClose)
+		}
 	}
 
-	var b strings.Builder
 	who := "a person (or reviewed by one): context only"
 	if in.textAgent != "" {
 		who = "an AI agent, not reviewed: screen this"
 	}
 	if in.textAgent != "" && in.templateScreen != nil {
 		if ctxText := strings.TrimSpace(in.templateScreen.Context); ctxText != "" {
-			fmt.Fprintf(&b, "<waypoint-template-context written-by=\"Waypoint itself (trusted): context only\">\n%s\n</waypoint-template-context>\n\n", screenEscape(ctxText))
+			sections = append(sections, screenSection{
+				openTag:  `<waypoint-template-context written-by="Waypoint itself (trusted): context only">`,
+				closeTag: `</waypoint-template-context>`,
+				text:     screenEscape(ctxText),
+			})
 		}
-		fmt.Fprintf(&b, "<title written-by=%q>\n%s\n</title>\n", who, screenEscape(in.title))
+		sections = append(sections, screenSection{
+			openTag:  fmt.Sprintf(`<title written-by=%q>`, who),
+			closeTag: `</title>`,
+			text:     screenEscape(in.title),
+		})
 		for _, part := range in.templateScreen.Parts {
 			if strings.TrimSpace(part.Text) == "" {
 				continue
 			}
 			tag := safeTemplateTag(part.Tag)
-			fmt.Fprintf(&b, "\n<%s written-by=%q>\n%s\n</%s>\n", tag, who, screenEscape(strings.TrimSpace(part.Text)), tag)
+			sections = append(sections, screenSection{
+				openTag:  fmt.Sprintf(`<%s written-by=%q>`, tag, who),
+				closeTag: fmt.Sprintf(`</%s>`, tag),
+				text:     screenEscape(strings.TrimSpace(part.Text)),
+			})
 		}
 	} else {
-		fmt.Fprintf(&b, "<title written-by=%q>\n%s\n</title>\n\n<description written-by=%q>\n%s\n</description>\n",
-			who, screenEscape(in.title), who, screenEscape(in.desc))
+		sections = append(sections,
+			screenSection{
+				openTag:  fmt.Sprintf(`<title written-by=%q>`, who),
+				closeTag: `</title>`,
+				text:     screenEscape(in.title),
+			},
+			screenSection{
+				openTag:  fmt.Sprintf(`<description written-by=%q>`, who),
+				closeTag: `</description>`,
+				text:     screenEscape(in.desc),
+			},
+		)
 	}
 	for n, c := range in.comments {
-		fmt.Fprintf(&b, "\n<comment n=\"%d\" written-by=\"an AI agent, not reviewed: screen this\">\n%s\n</comment>\n", n+1, screenEscape(c.body))
+		sections = append(sections, screenSection{
+			openTag:  fmt.Sprintf(`<comment n="%d" written-by="an AI agent, not reviewed: screen this">`, n+1),
+			closeTag: `</comment>`,
+			text:     screenEscape(c.body),
+		})
 	}
-	return h.String(), b.String()
+	return h.String(), sections
 }
 
 // screenPrompt is the full task as the model reads it, each part marked with
@@ -647,93 +744,115 @@ func screenPromptParts(key string, in *screenInput) (header, body string) {
 // tail bytes past screenTextMax (WP-2710); callers sending prompts to models
 // use screenPromptChunks to scan every byte in overlapping windows.
 func screenPrompt(key string, in *screenInput) string {
-	header, body := screenPromptParts(key, in)
-	return header + "\n" + body
+	header, sections := screenPromptParts(key, in)
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteByte('\n')
+	for i, sec := range sections {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(sec.render())
+	}
+	return b.String()
 }
 
 // screenPromptChunks splits a task's screening prompt into overlapping
-// UTF-8-safe windows each bounded by screenTextMax so every byte past 40KB is
-// scanned by the safety model. If the payload exceeds screenMaxChunks, capped
-// is true and callers fail closed into SafetyHold instead of clearing unscreened
-// tail bytes (WP-2710).
+// UTF-8-safe windows each strictly bounded by screenTextMax, wrapping every
+// window in its section's real opening and closing tags so every chunk keeps
+// its written-by "screen this" label. If the payload exceeds screenMaxChunks
+// (or any chunk cannot fit within screenTextMax), capped is true and callers
+// fail closed into SafetyHold instead of clearing unscreened tail bytes
+// (WP-2710, audit 5796.4).
 func screenPromptChunks(key string, in *screenInput) (chunks []string, capped bool) {
-	header, body := screenPromptParts(key, in)
-	full := header + "\n" + body
+	full := screenPrompt(key, in)
 	if len(full) <= screenTextMax {
 		return []string{full}, false
 	}
-	const chunkBannerReserve = 640
-	bodyBudget := max(screenTextMax-len(header)-chunkBannerReserve, 4000)
-	overlap := min(screenChunkOverlap, bodyBudget/4)
-	var rawChunks, openTags []string
-	for start := 0; start < len(body); {
-		end := min(start+bodyBudget, len(body))
-		for end > start && end < len(body) && !utf8.RuneStart(body[end]) {
-			end--
+	header, sections := screenPromptParts(key, in)
+	bannerReserve := len(fmt.Sprintf("\n[Chunk %d of %d — overlapping window of full task text; screen every part shown]\n", screenMaxChunks, screenMaxChunks))
+	maxChunkBody := screenTextMax - len(header) - bannerReserve
+	if maxChunkBody < 1000 {
+		return nil, true
+	}
+
+	var rawChunks []string
+	var cur strings.Builder
+	flush := func() bool {
+		if cur.Len() == 0 {
+			return true
 		}
-		if end == start {
-			_, sz := utf8.DecodeRuneInString(body[start:])
-			end = min(start+max(sz, 1), len(body))
+		rawChunks = append(rawChunks, cur.String())
+		cur.Reset()
+		return len(rawChunks) <= screenMaxChunks
+	}
+
+	for _, sec := range sections {
+		rendered := sec.render()
+		sep := 0
+		if cur.Len() > 0 {
+			sep = 1
 		}
-		rawChunks = append(rawChunks, body[start:end])
-		openTags = append(openTags, screenOpenTag(body[:start]))
-		if len(rawChunks) > screenMaxChunks {
+		if cur.Len()+sep+len(rendered) <= maxChunkBody {
+			if sep > 0 {
+				cur.WriteByte('\n')
+			}
+			cur.WriteString(rendered)
+			continue
+		}
+		if !flush() {
 			return nil, true
 		}
-		if end >= len(body) {
-			break
+		if len(rendered) <= maxChunkBody {
+			cur.WriteString(rendered)
+			continue
 		}
-		next := end - overlap
-		for next < end && !utf8.RuneStart(body[next]) {
-			next++
+		// Section is larger than a single chunk: split sec.text into overlapping
+		// UTF-8-safe windows, each wrapped with sec.openTag and sec.closeTag.
+		wrapperLen := len(sec.openTag) + len(sec.closeTag) + 3 // three '\n'
+		textBudget := maxChunkBody - wrapperLen
+		if textBudget < 500 {
+			return nil, true
 		}
-		if next <= start {
-			next = end
+		overlap := min(screenChunkOverlap, textBudget/4)
+		for start := 0; start < len(sec.text); {
+			end := min(start+textBudget, len(sec.text))
+			for end > start && end < len(sec.text) && !utf8.RuneStart(sec.text[end]) {
+				end--
+			}
+			if end == start {
+				_, sz := utf8.DecodeRuneInString(sec.text[start:])
+				end = min(start+max(sz, 1), len(sec.text))
+			}
+			rawChunks = append(rawChunks, sec.openTag+"\n"+sec.text[start:end]+"\n"+sec.closeTag+"\n")
+			if len(rawChunks) > screenMaxChunks {
+				return nil, true
+			}
+			if end >= len(sec.text) {
+				break
+			}
+			next := end - overlap
+			for next < end && !utf8.RuneStart(sec.text[next]) {
+				next++
+			}
+			if next <= start {
+				next = end
+			}
+			start = next
 		}
-		start = next
+	}
+	if !flush() {
+		return nil, true
 	}
 	out := make([]string, len(rawChunks))
 	for i, c := range rawChunks {
-		// A window that starts inside a part lost that part's opening tag, which
-		// carries the written-by "screen this" label the models rely on: repeat it.
-		cont := ""
-		if openTags[i] != "" {
-			cont = "[This window continues inside the part opened by the tag below; its written-by label applies to the text that follows]\n" + openTags[i] + "\n"
+		chunk := fmt.Sprintf("%s\n[Chunk %d of %d — overlapping window of full task text; screen every part shown]\n%s", header, i+1, len(rawChunks), c)
+		if len(chunk) > screenTextMax {
+			return nil, true
 		}
-		out[i] = fmt.Sprintf("%s\n[Chunk %d of %d — overlapping window of full task text; screen every part shown]\n%s%s", header, i+1, len(rawChunks), cont, c)
+		out[i] = chunk
 	}
 	return out, false
-}
-
-var (
-	screenOpenTagRe  = lazyre.New(`^<([A-Za-z][\w:-]*)[ >].*>$`)
-	screenCloseTagRe = lazyre.New(`^</([A-Za-z][\w:-]*)>$`)
-)
-
-// screenOpenTag returns the opening tag line of the part still open at the end
-// of prefix (a whole-line tag whose closing tag has not appeared yet), or "".
-// screenEscape turns every "<" in task text into "&lt;", so only the prompt
-// builder's own tags can match.
-func screenOpenTag(prefix string) string {
-	var stack []string
-	var names []string
-	for _, ln := range strings.Split(prefix, "\n") {
-		ln = strings.TrimRight(ln, "\r")
-		if m := screenCloseTagRe.FindStringSubmatch(ln); m != nil {
-			for i := len(names) - 1; i >= 0; i-- {
-				if names[i] == m[1] {
-					names, stack = names[:i], stack[:i]
-					break
-				}
-			}
-		} else if m := screenOpenTagRe.FindStringSubmatch(ln); m != nil {
-			names, stack = append(names, m[1]), append(stack, ln)
-		}
-	}
-	if len(stack) == 0 {
-		return ""
-	}
-	return stack[len(stack)-1]
 }
 
 // screenSureClear is how unlikely every flag must be for the decision
@@ -802,6 +921,9 @@ func (s *Service) screenWith(ctx context.Context, key string, in *screenInput, u
 	var allFlags []string
 	var reason, lastModel string
 	for _, chunk := range chunks {
+		if len(chunk) > screenTextMax {
+			return screenAnswer{}, "", errScreenOversize
+		}
 		if useDecider {
 			if m := s.decideClearPrompt(ctx, key, in, chunk); m != "" {
 				lastModel = m
@@ -961,19 +1083,32 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	}
 	now := s.nowMS()
 	var cur struct {
-		hash, verdict, model string
-		attempts             int
-		at                   int64
+		hash, verdict, model, reason string
+		attempts                     int
+		at                           int64
 	}
-	err = s.db.R.QueryRowContext(ctx, `SELECT text_hash, verdict, model, attempts, updated_at FROM task_safety WHERE issue_id = ?`, issueID).Scan(&cur.hash, &cur.verdict, &cur.model, &cur.attempts, &cur.at)
+	err = s.db.R.QueryRowContext(ctx, `SELECT text_hash, verdict, model, reason, attempts, updated_at FROM task_safety WHERE issue_id = ?`, issueID).Scan(&cur.hash, &cur.verdict, &cur.model, &cur.reason, &cur.attempts, &cur.at)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if cur.hash == in.hash && cur.verdict == SafetyClear && cur.model == "" {
+	configured, cerr := s.screenConfigured(ctx)
+	if cerr != nil {
+		return cerr
+	}
+	if cur.hash == in.hash && cur.verdict == SafetyClear && cur.model == "" && !s.AllowUnconfiguredSafetyClear {
 		// A rules-only clear stored before the screen failed closed (WP-2710):
 		// reopen it so a model (or the unconfigured hold) decides.
 		if _, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = '[]', rules = '[]', reason = '', attempts = 0, updated_at = ?
 			WHERE issue_id = ? AND text_hash = ? AND verdict = ? AND model = ''`, SafetyPending, now, issueID, in.hash, SafetyClear); err != nil {
+			return err
+		}
+		cur.verdict, cur.attempts = SafetyPending, 0
+	}
+	if cur.hash == in.hash && cur.verdict == SafetyHold && cur.model == "" && cur.reason == screenUnconfiguredReason && (configured || s.AllowUnconfiguredSafetyClear) {
+		// Held only because no screen model was configured yet; now that a
+		// model is configured, reopen so the model can evaluate the text.
+		if _, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = '[]', rules = '[]', reason = '', attempts = 0, updated_at = ?
+			WHERE issue_id = ? AND text_hash = ? AND verdict = ? AND model = '' AND reason = ?`, SafetyPending, now, issueID, in.hash, SafetyHold, screenUnconfiguredReason); err != nil {
 			return err
 		}
 		cur.verdict, cur.attempts = SafetyPending, 0
@@ -1021,16 +1156,14 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	rules := in.rules()
 	var ans screenAnswer
 	model := ""
-	configured, cerr := s.screenConfigured(ctx)
-	if cerr != nil {
-		return cerr
-	}
 	holdReason := ""
 	if len(rules) == 0 {
 		if !configured {
-			// Fail closed (WP-2710): unreviewed agent-written or relayed text
-			// never clears on regex rules alone when no screen model is set up.
-			holdReason = screenUnconfiguredReason
+			if !s.AllowUnconfiguredSafetyClear {
+				// Fail closed (WP-2710): unreviewed agent-written or relayed text
+				// never clears on regex rules alone when no screen model is set up.
+				holdReason = screenUnconfiguredReason
+			}
 		} else if ans, model, err = s.screenByModel(ctx, key, in); err != nil {
 			if errors.Is(err, errScreenOversize) {
 				holdReason = screenOversizeReason
@@ -1045,7 +1178,7 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 			}
 		}
 	}
-	if len(rules) == 0 && holdReason == "" && model == "" {
+	if configured && len(rules) == 0 && holdReason == "" && model == "" {
 		// A model read it; a clear with no model name is how a rules-only
 		// clear is told apart (isLegacyRuleClear).
 		model = "screen model"
@@ -1135,17 +1268,17 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if expectedHash != "" && in.hash != expectedHash {
 			return fmt.Errorf("the task's unreviewed text changed since you loaded it; reload and check it before releasing the safety screen: %w", ErrConflict)
 		}
-		var curHash, curVerdict, curReason string
+		var curHash, curVerdict, curReason, curModel string
 		hasRow := true
-		err = t.QueryRowContext(ctx, `SELECT text_hash, verdict, reason FROM task_safety WHERE issue_id = ?`, i.ID).
-			Scan(&curHash, &curVerdict, &curReason)
+		err = t.QueryRowContext(ctx, `SELECT text_hash, verdict, reason, model FROM task_safety WHERE issue_id = ?`, i.ID).
+			Scan(&curHash, &curVerdict, &curReason, &curModel)
 		if errors.Is(err, sql.ErrNoRows) {
 			hasRow = false
 		} else if err != nil {
 			return err
 		}
 		if hasRow && curHash == in.hash {
-			if curVerdict == SafetyReleased || curVerdict == SafetyClear {
+			if curVerdict == SafetyReleased || (curVerdict == SafetyClear && (curModel != "" || s.AllowUnconfiguredSafetyClear)) {
 				return nil
 			}
 			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, released_by = ?, released_at = ?, updated_at = ? WHERE issue_id = ?`,
@@ -1155,6 +1288,9 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		} else {
 			rules := in.rules()
 			configured, cfgErr := s.screenConfigured(ctx)
+			if cfgErr == nil && !configured && len(rules) == 0 && s.AllowUnconfiguredSafetyClear {
+				return nil
+			}
 			curReason = strings.Join(rules, "; ")
 			if curReason == "" && cfgErr == nil && !configured {
 				curReason = screenUnconfiguredReason
@@ -1199,7 +1335,7 @@ func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*T
 		return nil, err
 	}
 	configured, cfgErr := s.screenConfigured(ctx)
-	if ts != nil && hash == in.hash && isLegacyRuleClear(ts) {
+	if ts != nil && hash == in.hash && isLegacyRuleClear(ts) && !s.AllowUnconfiguredSafetyClear {
 		// A clear no model ever read (stored before the screen failed closed,
 		// WP-2710) is not trusted: screen the text again.
 		ts = nil
@@ -1213,6 +1349,10 @@ func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*T
 		return &TaskSafety{Verdict: SafetyPending, Hash: in.hash}, nil
 	case !configured:
 		rules := in.rules()
+		if s.AllowUnconfiguredSafetyClear {
+			ts = &TaskSafety{Verdict: screenVerdict(rules, nil), Rules: rules, Reason: strings.Join(rules, "; "), At: s.now(), Current: true, Hash: in.hash}
+			return ts, nil
+		}
 		reason := strings.Join(rules, "; ")
 		if reason == "" {
 			reason = screenUnconfiguredReason
@@ -1276,7 +1416,7 @@ func (s *Service) sweepScreens(ctx context.Context) {
 	ids, err := queryIDs(ctx, s.db.R, `SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id
 		WHERE `+sqlScreenAhead+` AND i.draft = 0 AND `+sqlUnreviewed+`
 		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.updated_at >= i.updated_at
-			AND ((ts.verdict != 'pending' AND NOT (ts.verdict = 'clear' AND ts.model = '' AND ts.text_hash != '')) OR ts.updated_at > ? - CASE WHEN ts.attempts = 0 THEN ? ELSE min((1 << min(ts.attempts - 1, 20)) * ?, ?) + (i.id % 5) * 60000 END))
+			AND ((ts.verdict != 'pending' AND `+sqlNotLegacyRuleClear+`) OR ts.updated_at > ? - CASE WHEN ts.attempts = 0 THEN ? ELSE min((1 << min(ts.attempts - 1, 20)) * ?, ?) + (i.id % 5) * 60000 END))
 		ORDER BY i.id DESC LIMIT ?`,
 		now, now, screenLost.Milliseconds(), screenRetry.Milliseconds(), screenRetryCap.Milliseconds(), batch)
 	if err != nil {
@@ -1300,7 +1440,7 @@ func (s *Service) screenQueue(ctx context.Context) (QueueDepth, error) {
 	d := QueueDepth{Name: "safety screens"}
 	ids, err := queryIDs(ctx, s.db.R, `SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id
 		WHERE `+sqlScreenAhead+` AND i.draft = 0 AND `+sqlUnreviewed+`
-		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.verdict != 'pending' AND NOT (ts.verdict = 'clear' AND ts.model = '' AND ts.text_hash != '') AND ts.updated_at >= i.updated_at)`,
+		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.verdict != 'pending' AND `+sqlNotLegacyRuleClear+` AND ts.updated_at >= i.updated_at)`,
 		s.nowMS())
 	if err != nil {
 		return d, err

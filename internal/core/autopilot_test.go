@@ -22,7 +22,7 @@ type apEnv struct {
 
 func newAPEnv(t *testing.T) *apEnv {
 	te := newTaskEnv(t, "")
-	withCleanScreenModel(t, te.s) // agent-filed tasks wait on the screen, which fails closed (WP-2710)
+	te.s.AllowUnconfiguredSafetyClear = true // autopilot fixture has no AI provider; safety fail-closed is tested in trust_boundary_p3_test.go
 	a := &apEnv{taskEnv: te, p: te.project(te.admin, "App", ""), res: map[int64]RunnerJob{}}
 	te.runner(te.admin, "box", func(r *RunnerRegistration) {
 		r.Features = []string{FeatureAutopilot}

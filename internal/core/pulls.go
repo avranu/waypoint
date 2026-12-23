@@ -365,7 +365,11 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	if fire && len(fp.requested) > 0 && len(projects) > 0 {
 		botLogin = s.forgeBotLogin(ctx, f)
 	}
-	fp.botHold = isDependencyBotPR(nil, fp) && len(s.botTextHold(ctx, fp.Title+"\n\n"+fp.Body)) > 0
+	prevPR, prevErr := s.prByNumber(ctx, s.db.R, f.ID, repo, fp.Number)
+	if isDependencyBotPR(prevPR, fp) {
+		fp.botChecked = true
+		fp.botHold = len(s.botTextHold(ctx, fp.Title+"\n\n"+fp.Body)) > 0
+	}
 	voice := s.prVoice(ctx, f)
 	// A push that only merged the base in carries the earlier review (WP-1808).
 	// Decided here, from the diff, and applied in the transaction that records
@@ -376,7 +380,8 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	// the edit start a run of the checks? Asked before the transaction.
 	var readyEditRuns bool
 	if fp.HeadSHA != "" && (fp.State == "open" || fp.State == "draft") {
-		if prev, perr := s.prByNumber(ctx, s.db.R, f.ID, repo, fp.Number); perr == nil {
+		if prevErr == nil {
+			prev := prevPR
 			if prev != nil && prev.State == "draft" && fp.State == "open" && prev.HeadSHA == fp.HeadSHA && !sameSHA(prev.readySHA, fp.HeadSHA) {
 				var rerr error
 				if readyEditRuns, rerr = s.ciRunsOnEdit(ctx, f, repo, fp.HeadSHA); rerr != nil {
