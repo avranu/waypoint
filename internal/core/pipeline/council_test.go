@@ -190,7 +190,10 @@ func TestAggregateCouncilFindingsC4AndH11(t *testing.T) {
 	if first.Consensus != 2 {
 		t.Fatalf("expected consensus=2, got %d", first.Consensus)
 	}
-	if !strings.Contains(first.Problem, "Also noted") {
+	if len(first.Members) != 2 {
+		t.Fatalf("expected 2 merged members, got %+v", first.Members)
+	}
+	if !strings.Contains(first.Problem, "negative balances") || !strings.Contains(first.Problem, "grok") {
 		t.Fatalf("expected both descriptions preserved, got %q", first.Problem)
 	}
 	for _, d := range dropped {
@@ -263,11 +266,11 @@ func TestAggregateCouncilFindingsC4AndH11(t *testing.T) {
 		t.Fatalf("2493.16: expected 1 merged cluster, got %d", len(keptThree))
 	}
 	prob := keptThree[0].Problem
-	if !strings.Contains(prob, "Also noted (grok): Grok saw") {
-		t.Fatalf("2493.16: expected grok note under grok label, got %q", prob)
+	if !strings.Contains(prob, "grok") || !strings.Contains(prob, "Grok saw") {
+		t.Fatalf("2493.16: expected grok note attributed to grok, got %q", prob)
 	}
-	if !strings.Contains(prob, "Also noted (gemini): Gemini noted") {
-		t.Fatalf("2493.16: expected gemini note preserved under gemini label (not misattributed to grok), got %q", prob)
+	if !strings.Contains(prob, "gemini") || !strings.Contains(prob, "Gemini noted") {
+		t.Fatalf("2493.16: expected gemini note attributed to gemini (not misattributed to grok), got %q", prob)
 	}
 
 	// Audit #2493.30: canMergeCouncil negative cases stay separate.

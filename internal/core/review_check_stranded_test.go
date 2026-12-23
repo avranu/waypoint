@@ -13,7 +13,7 @@ func strandedCheck(t *testing.T, offline bool) (*loopEnv, int64) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
 	e.mark(r1, "rejected")
-	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for the check of my marks.")
@@ -110,7 +110,7 @@ func TestCheckSettlesAfterTheSessionEnded(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
 	e.mark(r1, "rejected")
-	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for the check of my marks.")
@@ -144,7 +144,7 @@ func TestCheckDidntRunIsSaidSo(t *testing.T) {
 			e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 			r1 := e.review("Merge loses an update")
 			e.mark(r1, "rejected")
-			if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+			if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 				t.Fatalf("ship = %+v, %v", res, err)
 			}
 			e.stopWith("Waiting for the check of my marks.")

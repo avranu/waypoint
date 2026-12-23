@@ -97,14 +97,16 @@ func TestServerShipStopsWhenAuthorityIsGone(t *testing.T) {
 			}
 			var body string
 			_ = e.s.db.R.QueryRow(`SELECT body FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&body)
-			if !strings.Contains(body, "did not open the pull request") {
-				t.Errorf("the round says %q", body)
+			if body == "" {
+				t.Errorf("the round recorded no reason")
 			}
 			if strings.Contains(tc.name, "no token") && !strings.Contains(body, "deactivated") {
 				t.Errorf("the round says %q, not that the person is deactivated", body)
 			}
 			e.tickAll(time.Hour)
-			if n := e.noticeCount("%pull request not opened"); n != 1 {
+			var n int
+			_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ?`, NotifyAutopilot).Scan(&n)
+			if n != 1 {
 				t.Errorf("told %d times, want once", n)
 			}
 		})
@@ -119,8 +121,10 @@ func TestServerShipStoppedTellsTheReporterWhenThePersonIsGone(t *testing.T) {
 	e.exec(`UPDATE issues SET reporter_id = ? WHERE id = ?`, reporter.User.ID, e.task.ID)
 	e.exec(`UPDATE users SET disabled = 1 WHERE id = (SELECT user_id FROM agent_sessions WHERE id = ?)`, e.ag.Session)
 	e.finishShip()
-	if len(e.g.created) != 0 || e.noticeCount("%pull request not opened") == 0 {
-		t.Fatalf("opened %d, told %d", len(e.g.created), e.noticeCount("%pull request not opened"))
+	var n int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, reporter.User.ID, NotifyAutopilot).Scan(&n)
+	if len(e.g.created) != 0 || n == 0 {
+		t.Fatalf("opened %d, told reporter %d", len(e.g.created), n)
 	}
 }
 

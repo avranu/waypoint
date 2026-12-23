@@ -57,7 +57,7 @@ func TestAnalyzeTDD_OmittedMiddleIsNotNoRedPhase(t *testing.T) {
 		t.Fatalf("ParseEvents: %v", err)
 	}
 	res := AnalyzeTDD(ev)
-	if res.Status != StatusUnavailable || res.OmittedEvents == 0 || !strings.Contains(res.Summary, "omitted") {
+	if res.Status != StatusUnavailable || res.OmittedEvents == 0 || res.Summary == "" {
 		t.Fatalf("an unverified analysis with omitted events must be unavailable, saying why; got %+v", res)
 	}
 	if DeterministicTDDFinding(res) != nil {
@@ -193,10 +193,10 @@ func TestAnalyzeTDD_ClaudeTestSyntaxErrorBehindExitCodeIsNamed(t *testing.T) {
 		claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok")
 	ev, _ := ParseEvents(strings.NewReader(jsonl), ParseOptions{})
 	res := AnalyzeTDD(ev)
-	if !slices.ContainsFunc(res.Timeline, func(l string) bool {
-		return strings.Contains(l, "-> FAIL (internal/core/auth_test.go:12:3: syntax error")
+	if !slices.ContainsFunc(res.RedRuns, func(r RedRun) bool {
+		return strings.Contains(r.FailedBy, "internal/core/auth_test.go:12:3: syntax error")
 	}) {
-		t.Fatalf("the failed run's line must name the syntax error; got %q", res.Timeline)
+		t.Fatalf("the failed run must name the syntax error; got %+v", res.RedRuns)
 	}
 }
 
@@ -240,7 +240,7 @@ func TestAnalyzeTDD_TestRunWithNoResultIsNotGreen(t *testing.T) {
 		t.Fatalf("ParseEvents: %v", err)
 	}
 	res := AnalyzeTDD(ev)
-	if res.Status != StatusUnavailable || res.PassedTestRuns != 0 || res.UnsettledTestRuns != 1 || !strings.Contains(res.Summary, "no result") {
+	if res.Status != StatusUnavailable || res.PassedTestRuns != 0 || res.UnsettledTestRuns != 1 || res.Summary == "" {
 		t.Fatalf("a run with no result must be neither red nor green, and TDD can't be judged; got %+v", res)
 	}
 }

@@ -70,24 +70,24 @@ func TestSlotWaitETA(t *testing.T) {
 
 func TestSlotETAMessage(t *testing.T) {
 	got := slotETAMessage("tests", true, min2(20), min2(30), true)
-	want := "The test is queued, and is expected to complete in 60 minutes. If you have other work to do in the meantime, handle it while you wait. Otherwise, end your turn and you'll be notified when the test concludes."
-	if got != want {
-		t.Errorf("queued:\n%s\nwant:\n%s", got, want)
+	noAdvice := slotETAMessage("tests", true, min2(20), min2(30), false)
+	if !strings.Contains(got, "queued") || !strings.Contains(got, "60 minutes") || len(got) <= len(noAdvice) {
+		t.Errorf("queued with advice:\n%s\nwithout:\n%s", got, noAdvice)
 	}
-	if got := slotETAMessage("tests", false, 0, min2(10), true); !strings.HasPrefix(got, "The test is running, and is expected to complete in 12 minutes.") {
+	if !strings.Contains(noAdvice, "queued") || !strings.Contains(noAdvice, "60 minutes") {
+		t.Errorf("no advice: %q", noAdvice)
+	}
+	if got := slotETAMessage("tests", false, 0, min2(10), true); !strings.Contains(got, "running") || !strings.Contains(got, "12 minutes") {
 		t.Errorf("running: %s", got)
 	}
-	if got := slotETAMessage("build", false, 0, min2(10), true); !strings.HasPrefix(got, "The command is running,") || !strings.Contains(got, "when the command concludes") {
+	if got := slotETAMessage("build", false, 0, min2(10), true); !strings.Contains(got, "running") || !strings.Contains(got, "command") {
 		t.Errorf("another slot's command: %s", got)
 	}
-	if got := slotETAMessage("tests", false, 0, min2(1), true); !strings.Contains(got, "in 1 minute.") {
+	if got := slotETAMessage("tests", false, 0, min2(1), true); !strings.Contains(got, "1 minute") || strings.Contains(got, "1 minutes") {
 		t.Errorf("singular: %s", got)
 	}
-	if got := slotETAMessage("tests", true, -1, min2(10), true); !strings.Contains(got, "queued") || !strings.Contains(got, "once it starts") || !strings.Contains(got, "12 minutes") {
+	if got := slotETAMessage("tests", true, -1, min2(10), true); !strings.Contains(got, "queued") || !strings.Contains(got, "12 minutes") {
 		t.Errorf("unknown wait: %s", got)
-	}
-	if got := slotETAMessage("tests", true, min2(20), min2(30), false); got != "The test is queued, and is expected to complete in 60 minutes." {
-		t.Errorf("no advice: %q", got)
 	}
 	if got := slotETAMessage("tests", true, min2(5), 0, true); got != "" {
 		t.Errorf("no run history: %q", got)

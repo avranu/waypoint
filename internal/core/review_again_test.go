@@ -310,8 +310,8 @@ func TestReviewAgainBeforePR(t *testing.T) {
 			}
 			a.stopWith("Pushed; the review comes first.")
 			a.tick(61 * time.Second)
-			if n := a.auditsOfRound(next.Int64); n != 1 || !strings.Contains(res.Held, "Nothing more to run") {
-				t.Fatalf("next round's audits %d, held %q", n, res.Held)
+			if n := a.auditsOfRound(next.Int64); n != 1 || res.Held == "" || res.HeldNeedsAgent {
+				t.Fatalf("next round's audits %d, held %q (needsAgent=%v)", n, res.Held, res.HeldNeedsAgent)
 			}
 			if _, err := a.s.db.W.Exec(`DELETE FROM work_log WHERE id = ?`, pastRound); err != nil {
 				t.Fatal(err)
@@ -347,6 +347,18 @@ func TestReviewAgainBeforePR(t *testing.T) {
 	}
 }
 
+// heldForCheck reports whether res held the ship waiting on an independent
+// check audit of the round's marks (instead of coupling to checkingText prose).
+func (a *apEnv) heldForCheck(res *OpenPRResult) bool {
+	if res == nil || res.Pull != nil || res.Held == "" || res.HeldNeedsAgent {
+		return false
+	}
+	var n int
+	_ = a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE purpose = ? AND status IN (?, ?)`,
+		AuditCheck, AuditQueued, AuditRunning).Scan(&n)
+	return n > 0
+}
+
 // shipChecked is wp ship, with the check of the round's marks
 // (checkMarks), when one is asked, run on box and finding every mark
 // right. Waypoint carries on from the check's end itself (shipReviewed),
@@ -354,7 +366,7 @@ func TestReviewAgainBeforePR(t *testing.T) {
 func (a *apEnv) shipChecked(box *Runner, key string) (*OpenPRResult, error) {
 	a.t.Helper()
 	res, err := a.ship(key, ShipPR)
-	if err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || !a.heldForCheck(res) {
 		return res, err
 	}
 	a.stopWith("Waiting for the check of my marks.")

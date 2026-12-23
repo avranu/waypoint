@@ -674,7 +674,7 @@ func TestReviewRoundsCheckMarks(t *testing.T) {
 			e.mark(r1, tc.marks...)
 			_, au := e.roundAuditRow(r1)
 			res, err := e.ship(e.task.Key, ShipPR)
-			if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+			if err != nil || res.Pull != nil || !e.heldForCheck(res) {
 				t.Fatalf("ship = %+v, %v", res, err)
 			}
 			var check, session int64
@@ -805,7 +805,7 @@ func TestReviewRoundsAsksSettleOnTheArm(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
 	e.mark(r1, "rejected")
-	if res, err := e.ship(e.task.Key, ShipPR); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if res, err := e.ship(e.task.Key, ShipPR); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.j.mu.Lock()
@@ -877,7 +877,7 @@ func TestReviewRoundsUnscoredLater(t *testing.T) {
 			e.mark(r2, tc.mark)
 			e.j.err = tc.err
 			res, err := e.ship(e.task.Key, ShipPR)
-			if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			if err != nil || !e.heldForCheck(res) {
 				t.Fatalf("round 2's ship = %+v, %v", res, err)
 			}
 			e.stopWith("Waiting for the check of my marks.")
@@ -1114,7 +1114,7 @@ func TestOneReviewRoundStillChecksItsMarks(t *testing.T) {
 	r1 := e.review("Merge loses an update")
 	e.mark(r1, "rejected")
 	res, err := e.ship(e.task.Key, ShipAuto)
-	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || res.Pull != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v; want it held while the marks are checked", res, err)
 	}
 	e.stopWith("Waiting for the check of my marks.")
