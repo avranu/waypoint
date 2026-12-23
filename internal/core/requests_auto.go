@@ -424,6 +424,13 @@ func (s *Service) tellDecision(ctx context.Context, id int64) {
 		})
 		return
 	}
+	// Only hand off to a successor session when the request had no asking session
+	// or the asking session is explicitly ended/left-alone; a non-T3 terminal
+	// session that is merely idle >24h keeps delivered_at NULL so its own hook
+	// delivers the decision when it resumes (Audit 5842.4).
+	if r.sessionID.Valid && !s.sessionEndedOrLeftAlone(ctx, r.sessionID.Int64) {
+		return
+	}
 	successorID := s.findRequestSuccessorSession(ctx, r)
 	if successorID == 0 {
 		return

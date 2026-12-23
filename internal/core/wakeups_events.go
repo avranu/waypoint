@@ -42,6 +42,22 @@ func (s *Service) sessionLiveForWakeup(ctx context.Context, sessionID int64) boo
 	return sessionWithinWakeupWindow(lastSeen, s.nowMS(), cleanT3ThreadID(rawT3) != "")
 }
 
+// sessionEndedOrLeftAlone reports whether sessionID is missing, explicitly ended,
+// or marked left-alone (as opposed to a non-T3 terminal session that is merely
+// silent past 24h whose own hook can still pick up a request decision; Audit 5842.4).
+func (s *Service) sessionEndedOrLeftAlone(ctx context.Context, sessionID int64) bool {
+	if sessionID <= 0 {
+		return true
+	}
+	var state string
+	var endedAt, leftAlone sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at, left_alone_at FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&state, &endedAt, &leftAlone); err != nil {
+		return true
+	}
+	return endedAt.Valid || leftAlone.Valid || state == SessionEnded
+}
+
 // sessionHasT3Thread reports whether sessionID has a valid bound T3 Code thread.
 func (s *Service) sessionHasT3Thread(ctx context.Context, sessionID int64) bool {
 	if sessionID <= 0 {
@@ -79,9 +95,9 @@ func (s *Service) sessionCanSeeIssue(ctx context.Context, userID, projectID, iss
 }
 
 // liveSessionsForIssue returns live, non-left-alone sessions currently bound to
-// issueID whose owners can see the issue, preferring T3-bound sessions and
-// newest activity first (WP-2737).
-func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID int64) []int64 {
+// issueID whose owners can see the issue, optionally filtered to onlyUserID
+// (> 0), preferring T3-bound sessions and newest activity first (WP-2737).
+func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, onlyUserID int64) []int64 {
 	if issueID <= 0 {
 		return nil
 	}
@@ -89,10 +105,10 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID i
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
-		WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		WHERE issue_id = ? AND (? = 0 OR user_id = ?) AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
 		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
 		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
-		issueID, SessionEnded, t3Cutoff, endedCutoff)
+		issueID, onlyUserID, onlyUserID, SessionEnded, t3Cutoff, endedCutoff)
 	if err != nil {
 		s.log.WarnContext(ctx, "live sessions for issue: query", "issue", issueID, "err", err)
 		return nil
@@ -115,11 +131,35 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID i
 	return out
 }
 
+// scopedLiveSessionsForIssue narrows issue-level wakeups to the issue's owning
+// user (assignee first, then acting person) so releasing a hold or aborting an
+// unassigned workflow does not interrupt unrelated collaborators' sessions
+// (Audit 5842.5). If neither has a live session, it wakes at most the single
+// newest live session bound to the issue.
+func (s *Service) scopedLiveSessionsForIssue(ctx context.Context, issueID, projectID, actorUserID int64) []int64 {
+	var assignee sql.NullInt64
+	_ = s.db.R.QueryRowContext(ctx, `SELECT assignee_id FROM issues WHERE id = ?`, issueID).Scan(&assignee)
+	if assignee.Valid && assignee.Int64 > 0 {
+		if sids := s.liveSessionsForIssue(ctx, issueID, projectID, assignee.Int64); len(sids) > 0 {
+			return sids
+		}
+	}
+	if actorUserID > 0 {
+		if sids := s.liveSessionsForIssue(ctx, issueID, projectID, actorUserID); len(sids) > 0 {
+			return sids
+		}
+	}
+	if sids := s.liveSessionsForIssue(ctx, issueID, projectID, 0); len(sids) > 0 {
+		return sids[:1]
+	}
+	return nil
+}
+
 // findRequestSuccessorSession locates a live successor session for r when r's
-// original asking session is missing or ended (WP-2737):
-//  1. Live T3-bound session of r.userID in the same worktree (machine + cwd).
+// original asking session is missing or ended (WP-2737, Audit 5839.6, Audit 5842.4):
+//  1. Live T3-bound session of r.userID in the same worktree (machine + cwd) not bound to a different issue.
 //  2. Live T3-bound session of r.userID bound to r's issue.
-//  3. Live non-T3 session of r.userID in the same worktree (machine + cwd).
+//  3. Live non-T3 session of r.userID in the same worktree (machine + cwd) not bound to a different issue.
 func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) int64 {
 	if r == nil || r.userID <= 0 {
 		return 0
@@ -132,36 +172,44 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) i
 		_ = s.db.R.QueryRowContext(ctx, `SELECT machine, cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).
 			Scan(&machine, &cwd)
 	}
-	// 1. Live T3-bound session in the same worktree (machine + cwd).
+	var reqIssue int64
+	if r.issueID.Valid {
+		reqIssue = r.issueID.Int64
+	}
+	// 1. Live T3-bound session in the same worktree (machine + cwd), excluding
+	// sessions actively working on a different issue.
 	if r.sessionID.Valid && r.sessionID.Int64 > 0 && cwd != "" {
 		var sid int64
 		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
+			  AND (? = 0 OR issue_id IS NULL OR issue_id = ?)
 			  AND t3_thread_id != '' AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-			r.userID, machine, cwd, r.sessionID.Int64, SessionEnded, t3Cutoff).Scan(&sid); err == nil && sid > 0 {
+			ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 1`,
+			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, t3Cutoff, reqIssue, reqIssue).Scan(&sid); err == nil && sid > 0 {
 			return sid
 		}
 	}
 	// 2. Live T3-bound session bound to r's issue.
-	if r.issueID.Valid && r.issueID.Int64 > 0 {
+	if reqIssue > 0 {
 		var sid int64
 		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 			WHERE user_id = ? AND issue_id = ? AND t3_thread_id != ''
 			  AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
 			ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-			r.userID, r.issueID.Int64, SessionEnded, t3Cutoff).Scan(&sid); err == nil && sid > 0 {
+			r.userID, reqIssue, SessionEnded, t3Cutoff).Scan(&sid); err == nil && sid > 0 {
 			return sid
 		}
 	}
-	// 3. Live non-T3 session in the same worktree (machine + cwd).
+	// 3. Live non-T3 session in the same worktree (machine + cwd), excluding
+	// sessions actively working on a different issue.
 	if r.sessionID.Valid && r.sessionID.Int64 > 0 && cwd != "" {
 		var sid int64
 		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
+			  AND (? = 0 OR issue_id IS NULL OR issue_id = ?)
 			  AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-			r.userID, machine, cwd, r.sessionID.Int64, SessionEnded, endedCutoff).Scan(&sid); err == nil && sid > 0 {
+			ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 1`,
+			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, endedCutoff, reqIssue, reqIssue).Scan(&sid); err == nil && sid > 0 {
 			return sid
 		}
 	}
@@ -195,7 +243,7 @@ func (s *Service) onSafetyReleasedWakeup(ctx context.Context, actor *Actor, e *E
 	if !isDirectPerson(actor) {
 		return
 	}
-	sessions := s.liveSessionsForIssue(ctx, e.IssueID, e.ProjectID)
+	sessions := s.scopedLiveSessionsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID())
 	if len(sessions) == 0 {
 		s.log.DebugContext(ctx, "safety release wakeup: no live bound sessions", "issue", e.IssueID)
 		return
@@ -248,34 +296,58 @@ func (s *Service) onStageAbortedWakeup(ctx context.Context, actor *Actor, e *Eve
 	}
 	seen := map[int64]bool{}
 	var targets []int64
-	addTarget := func(sid int64) {
+	addTarget := func(sid int64) bool {
 		if sid <= 0 || seen[sid] {
-			return
+			return seen[sid]
 		}
 		if !s.sessionLiveForWakeup(ctx, sid) {
-			return
+			return false
 		}
 		var uid int64
 		if err := s.db.R.QueryRowContext(ctx, `SELECT user_id FROM agent_sessions WHERE id = ?`, sid).Scan(&uid); err != nil {
-			return
+			return false
 		}
 		if !s.sessionCanSeeIssue(ctx, uid, e.ProjectID, e.IssueID) {
-			return
+			return false
 		}
 		seen[sid] = true
 		targets = append(targets, sid)
+		return true
 	}
+	var endedOwnerUsers []int64
+	hadRecordedSessions := false
 	if raw, exists := e.Data["session_ids"]; exists && raw != nil {
 		if sids, ok := raw.([]int64); ok {
 			for _, sid := range sids {
-				addTarget(sid)
+				if sid <= 0 {
+					continue
+				}
+				hadRecordedSessions = true
+				if !addTarget(sid) {
+					var uid int64
+					if err := s.db.R.QueryRowContext(ctx, `SELECT user_id FROM agent_sessions WHERE id = ?`, sid).Scan(&uid); err == nil && uid > 0 {
+						if !slices.Contains(endedOwnerUsers, uid) {
+							endedOwnerUsers = append(endedOwnerUsers, uid)
+						}
+					}
+				}
 			}
 		} else {
 			s.log.WarnContext(ctx, "stage abort wakeup: unexpected session_ids payload type", "issue", e.IssueID, "type", fmt.Sprintf("%T", raw))
 		}
 	}
-	for _, sid := range s.liveSessionsForIssue(ctx, e.IssueID, e.ProjectID) {
-		addTarget(sid)
+	// If any aborted stage's session already ended, fall back only to live
+	// issue-bound sessions owned by that stage's owner (not unrelated collaborators).
+	// If no stage session was recorded, scope to the issue's owner/actor (Audit 5842.2/5842.5).
+	for _, uid := range endedOwnerUsers {
+		for _, sid := range s.liveSessionsForIssue(ctx, e.IssueID, e.ProjectID, uid) {
+			addTarget(sid)
+		}
+	}
+	if !hadRecordedSessions {
+		for _, sid := range s.scopedLiveSessionsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID()) {
+			addTarget(sid)
+		}
 	}
 	if len(targets) == 0 {
 		s.log.DebugContext(ctx, "stage abort wakeup: no live bound sessions", "issue", e.IssueID)
@@ -296,7 +368,7 @@ func (s *Service) onStageAbortedWakeup(ctx context.Context, actor *Actor, e *Eve
 		reasonSuffix = ": " + reason
 	}
 	who := actorDisplayName(actor)
-	body := fmt.Sprintf("%s aborted the structured workflow on %s (%d stage(s) aborted)%s. You can proceed (e.g. `wp ship`).",
+	body := fmt.Sprintf("%s aborted the structured workflow on %s (%d stage(s) aborted)%s. The structured stage hold is cleared; check task state before continuing.",
 		who, issueKey, abortedCount, reasonSuffix)
 	// Waypoint-generated system wakeup: leave created_by NULL (FromPerson=false)
 	// per Audit 5839.3.

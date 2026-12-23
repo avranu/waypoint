@@ -1717,9 +1717,12 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			}); err != nil {
 				s.log.WarnContext(ctx, "structured stage: release claim for different agent", "issue", iss.Key, "err", err)
 			}
-			// Notify the old authoring session that its handoff succeeded so it doesn't stall (2525.5).
-			handoffNote := fmt.Sprintf("Stage %q on %s passed and was handed off to %s agent for the next stage. Your part is complete.", cur.StageName, iss.Key, nextStage.StageAgent)
-			s.deliverStageMessage(ctx, iss, cur, handoffNote, fmt.Sprintf("stage:%d:handoff", cur.ID))
+			// Notify the old authoring session ONLY if it is still live (never fall back
+			// to another session/incoming agent on a different-agent handoff; 2525.5, Audit 5842.3).
+			if cur.SessionID != nil && *cur.SessionID > 0 && s.sessionLiveForWakeup(ctx, *cur.SessionID) {
+				handoffNote := fmt.Sprintf("Stage %q on %s passed and was handed off to %s agent for the next stage. Your part is complete.", cur.StageName, iss.Key, nextStage.StageAgent)
+				s.deliverStageMessage(ctx, iss, cur, handoffNote, fmt.Sprintf("stage:%d:handoff", cur.ID))
+			}
 			return &StageFinishResult{
 				Stage:     &cur,
 				NextStage: nextStage,
@@ -2054,15 +2057,17 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 }
 
 // resolveLiveStageSession returns the live session bound to stage, falling back
-// to the issue's newest live session (preferring the original author's user_id
-// so a collaborator's session never hijacks the stage) and rebinding
-// structured_stage_runs.session_id if the previously bound session ended (2525.7, WP-2737, Audit 5839.2).
+// to the original author's newest live session on the issue (never rebinding to
+// another user's session when origUserID is known) and rebinding
+// structured_stage_runs.session_id if the previously bound session ended (2525.7, WP-2737, Audit 5839.2, Audit 5842.3).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
 	var origUserID int64
+	var origAgent string
 	if stage.SessionID != nil && *stage.SessionID > 0 {
 		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil && x != nil {
 			origUserID = x.userID
+			origAgent = x.Agent
 			if s.sessionLiveForWakeup(ctx, x.ID) {
 				return x
 			}
@@ -2070,11 +2075,23 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	}
 	endedCutoff := now - sessionEndedAfter.Milliseconds()
 	t3Cutoff := now - t3WakeupAfter.Milliseconds()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
-		WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
-		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
-		ORDER BY CASE WHEN ? > 0 AND user_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
-		iss.ID, SessionEnded, t3Cutoff, endedCutoff, origUserID, origUserID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if origUserID > 0 {
+		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
+			WHERE issue_id = ? AND user_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
+			ORDER BY CASE WHEN ? != '' AND agent = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
+			iss.ID, origUserID, SessionEnded, t3Cutoff, endedCutoff, origAgent, origAgent)
+	} else {
+		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
+			WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
+			ORDER BY last_seen_at DESC, id DESC LIMIT 20`,
+			iss.ID, SessionEnded, t3Cutoff, endedCutoff)
+	}
 	if err != nil {
 		return nil
 	}

@@ -527,7 +527,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			return err
 		}
 		if ended && (fp.State == "merged" || fp.State == "closed") {
-			t.emit(&Event{Kind: evPRStateEnded, Private: true, Data: map[string]any{"pr_id": pr.ID, "state": fp.State}})
+			t.emit(&Event{Kind: evPRStateEnded, Private: true, Data: map[string]any{"pr_id": pr.ID, "state": fp.State, "merge_sha": fp.MergeSHA}})
 		}
 		if ended && fp.State == "merged" && attached != 0 {
 			t.emit(withHint(&Event{Kind: EvPRActivity, ProjectID: attached, New: "merged", Quiet: true, Data: map[string]any{"pr_id": pr.ID}}, stackParentHint(pr.ID)))
