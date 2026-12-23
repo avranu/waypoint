@@ -49,11 +49,11 @@
 //	                     references with, both directions, with their share of its total
 //	-write-upward        write the group pairs that refer upward to upward.txt (make
 //	                     coremap-upward), dropping pairs that are gone; refuses to
-//	                     add new pairs to a parseable baseline unless
-//	                     -allow-new-upward is set (e.g. after reordering groups.txt),
-//	                     and recovers if upward.txt has conflict markers; not with
-//	                     -suggest-order or -per-file, nor with type errors; with
-//	                     another -dir or -groups, only to another -upward
+//	                     add new pairs or overwrite an unparseable baseline unless
+//	                     -allow-new-upward is set (e.g. after reordering groups.txt
+//	                     or resolving conflict markers); not with -suggest-order or
+//	                     -per-file, nor with type errors; with another -dir or
+//	                     -groups, only to another -upward
 //
 // Quote -edge's value, a bare > being a shell redirect: through make that is
 // CORE_ARGS="-edge 'pr>issues'".

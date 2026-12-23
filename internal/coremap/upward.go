@@ -99,12 +99,13 @@ func checkComplete(a *Analysis, requirePlaced bool) error {
 }
 
 // writeBaseline replaces the upward.txt at path with the pairs a finds. When
-// path already exists and parses cleanly, it refuses to add pairs that were not
-// listed before unless allowNew is set, so running `make coremap-upward` to
-// prune stale pairs cannot silently approve a new upward reference. If the
-// existing file cannot be parsed (for example due to git merge conflict
-// markers), it warns and regenerates from scratch. It always refuses another
-// order, an incomplete map, or — when requirePlaced is set — unplaced files.
+// path already exists, it refuses to add pairs that were not listed before (or
+// to overwrite an unparseable/conflicted baseline) unless allowNew is set, so
+// running `make coremap-upward` to prune stale pairs cannot silently approve a
+// new upward reference. With allowNew set, an unparseable file (e.g. git merge
+// conflict markers) warns and regenerates from scratch. It always refuses
+// another order, an incomplete map, or — when requirePlaced is set — unplaced
+// files.
 func writeBaseline(path string, a *Analysis, reordered, requirePlaced, allowNew bool, log io.Writer) error {
 	if reordered {
 		return errors.New("-write-upward judges pairs by the order of groups.txt: it takes neither -suggest-order nor -per-file")
@@ -122,6 +123,9 @@ func writeBaseline(path string, a *Analysis, reordered, requirePlaced, allowNew 
 		listed, err = ParseUpward(old)
 		_ = old.Close()
 		if err != nil {
+			if !allowNew {
+				return fmt.Errorf("existing %s could not be parsed (%v): fix it or run `make coremap-upward CORE_ARGS=-allow-new-upward` to regenerate from current groups.txt", path, err)
+			}
 			_, _ = fmt.Fprintf(log, "coremap: warning: existing %s could not be parsed (%v); regenerating from current groups.txt\n", path, err)
 			listed = nil
 		}

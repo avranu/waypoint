@@ -186,16 +186,28 @@ func samePath(a, b string) bool {
 }
 
 func canonicalPath(p string) string {
-	abs, err := filepath.Abs(p)
+	cur, err := filepath.Abs(p)
 	if err != nil {
 		return filepath.Clean(p)
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved
+	// Follow dangling symlinks so a symlink to a not-yet-created file resolves
+	// to its target path rather than the symlink's own name.
+	for range 40 {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return resolved
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			break
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		cur = filepath.Clean(target)
 	}
-	// The file may not exist yet (first -write-upward): resolve its parent dir.
-	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		return filepath.Join(resolvedDir, filepath.Base(abs))
+	// Target does not exist yet: resolve symlinks in its parent directory.
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(cur)); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(cur))
 	}
-	return abs
+	return cur
 }
