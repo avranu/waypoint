@@ -3486,7 +3486,7 @@ func TestGatewayRunMaxAndStalledFailover(t *testing.T) {
 		}
 	})
 
-	t.Run("AuditCheck gets tighter checkGatewayRunMax", func(t *testing.T) {
+	t.Run("last-slot AuditCheck bounds queue+run inside checkPatience", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		taskGateway(t, ae.s)
 		box := ae.gatewayBox()
@@ -3499,8 +3499,13 @@ func TestGatewayRunMaxAndStalledFailover(t *testing.T) {
 		}
 		ae.work()
 		c := ae.takeOn(box)
-		if in := agentJobOf(t, c); in.GatewayRunMax != int64(checkGatewayRunMax/time.Second) {
+		in := agentJobOf(t, c)
+		if in.GatewayRunMax != int64(checkGatewayRunMax/time.Second) {
 			t.Fatalf("AuditCheck GatewayRunMax = %d, want %d", in.GatewayRunMax, int64(checkGatewayRunMax/time.Second))
+		}
+		if total := time.Duration(in.GatewayQueueMax+in.GatewayRunMax) * time.Second; total >= checkPatience {
+			t.Fatalf("last-slot AuditCheck queue (%ds) + run (%ds) = %s >= checkPatience (%s)",
+				in.GatewayQueueMax, in.GatewayRunMax, total, checkPatience)
 		}
 	})
 }
@@ -3639,15 +3644,16 @@ func TestGatewayTaskRunningAtBoundedAcrossDowntime(t *testing.T) {
 	})
 }
 
-// Audit #5851.2 / #5851.7 / #5878.2: verify the gateway timeout hierarchy is
-// consistent across every phase:
-//   - gatewayAuditTimeout covers git clone/pack (RunnerGitTimeout) plus
-//     (1 + GatewayResends) full worst-case cycles of (GatewayAdmitWait +
+// Audit #5851.2 / #5851.7 / #5878.2 / #5892.3 / #5892.4: verify the gateway
+// timeout hierarchy is consistent across every phase:
+//   - gatewayAuditTimeout (4h10m outer ceiling) comfortably exceeds
+//     (1 + GatewayResends) full cycles of (GatewayAdmitWait +
 //     GatewayRunnerUploadTimeout + GatewayQueueMax + GatewayRunMax) plus
-//     gatewayTaskSlack so two interrupted resends never hit a fatal non-outage
-//     outer job deadline or too_late refusal before GatewayRunMax fires.
+//     gatewayTaskSlack (leaving >30m for normal checkout/packing) while staying
+//     strictly below reviewAuditWait even with helpersMaxExtra.
 //   - GatewayRunnerUploadTimeout exceeds server-side gatewayUploadTimeout.
-//   - gatewayAuditTimeout + helpersMaxExtra fits inside reviewAuditWait.
+//   - Both fallback-slot and last-slot AuditCheck queue+run bounds stay
+//     strictly below checkPatience (30m).
 //   - Every purpose/pool GatewayRunMax + slack fits inside gatewayTaskRunMax.
 func TestGatewayTimeoutHierarchyInvariants(t *testing.T) {
 	if GatewayRunnerUploadTimeout <= gatewayUploadTimeout {
@@ -3655,14 +3661,22 @@ func TestGatewayTimeoutHierarchyInvariants(t *testing.T) {
 			GatewayRunnerUploadTimeout, gatewayUploadTimeout)
 	}
 	perAttempt := int((GatewayAdmitWait + GatewayRunnerUploadTimeout + GatewayQueueMax + GatewayRunMax) / time.Second)
-	needForResends := int(RunnerGitTimeout/time.Second) + (1+GatewayResends)*perAttempt + gatewayTaskSlack
-	if gatewayAuditTimeout < needForResends {
-		t.Fatalf("gatewayAuditTimeout = %ds < %ds needed for clone (%s) + 1+%d attempts of (admit %s + upload %s + queue %s + run %s) + slack %ds",
-			gatewayAuditTimeout, needForResends, RunnerGitTimeout, GatewayResends,
+	needForResends := (1+GatewayResends)*perAttempt + gatewayTaskSlack
+	if gatewayAuditTimeout <= needForResends {
+		t.Fatalf("gatewayAuditTimeout = %ds <= %ds needed for 1+%d attempts of (admit %s + upload %s + queue %s + run %s) + slack %ds",
+			gatewayAuditTimeout, needForResends, GatewayResends,
 			GatewayAdmitWait, GatewayRunnerUploadTimeout, GatewayQueueMax, GatewayRunMax, gatewayTaskSlack)
 	}
 	if total := gatewayAuditTimeout + helpersMaxExtra; total >= int(reviewAuditWait/time.Second) {
 		t.Fatalf("gatewayAuditTimeout + helpersMaxExtra = %ds >= reviewAuditWait %ds", total, int(reviewAuditWait/time.Second))
+	}
+	if checkGatewayQueueMax+checkGatewayRunMax >= checkPatience {
+		t.Fatalf("fallback AuditCheck queue (%s) + run (%s) >= checkPatience (%s)",
+			checkGatewayQueueMax, checkGatewayRunMax, checkPatience)
+	}
+	if checkGatewayLastSlotQueueMax+checkGatewayRunMax >= checkPatience {
+		t.Fatalf("last-slot AuditCheck queue (%s) + run (%s) >= checkPatience (%s)",
+			checkGatewayLastSlotQueueMax, checkGatewayRunMax, checkPatience)
 	}
 	for _, capDur := range []time.Duration{GatewayRunMax, GatewayFreeRunMax, GatewayFootprintRunMax, gatewayFootprintFreeRunMax, checkGatewayRunMax} {
 		runCap := gatewayTaskRunCap(int64(capDur / time.Second))

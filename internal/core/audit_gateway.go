@@ -30,16 +30,17 @@ const (
 	gatewayAuditModel = "audit"
 	gatewayFreeModel  = "free"
 
-	// gatewayAuditTimeout is the runner job's outer wall-clock safety ceiling
-	// (seconds, unchanged from main at 4h10m): it must cover git clone/pack
-	// (RunnerGitTimeout = 15m) plus (1 + GatewayResends) full cycles of
-	// GatewayAdmitWait (10m) + GatewayRunnerUploadTimeout (12m) +
-	// GatewayQueueMax (20m) + GatewayRunMax (30m) + gatewayTaskSlack (2m)
-	// = 233m (13,980s) so interrupted resends never hit a fatal non-outage
-	// outer timeout, while still fitting cleanly inside reviewAuditWait (5h)
-	// even with helpersMaxExtra (35m). Individual stalled tasks are bounded
-	// far tighter by per-job GatewayRunMax (15-30m), gatewayTaskRunCap sent
-	// to OpenLLMs, and CheckAudits recovery (WP-2743, Audit #5878.2).
+	// gatewayAuditTimeout is the runner job's outer wall-clock ceiling
+	// (seconds, unchanged from main at 4h10m): it stays strictly below
+	// reviewAuditWait (5h) even with helpersMaxExtra (35m), and exceeds
+	// (1 + GatewayResends) full gateway admit+upload+queue+run cycles
+	// (216m + 2m slack = 218m, leaving 32m for checkout and packing). It is
+	// intentionally an outer safety ceiling rather than the sum of every
+	// per-command git timeout: if multiple git commands hang and three full
+	// gateway cycles also stall, stopping the job before reviewAuditWait is
+	// the intended bound. Individual stalled tasks are bounded tighter by
+	// per-job GatewayRunMax (15-30m), gatewayTaskRunCap sent to OpenLLMs,
+	// and CheckAudits recovery (WP-2743).
 	gatewayAuditTimeout = 15000
 	gatewayTaskRunMax   = 3600
 	gatewayTaskRunMin   = 60
@@ -1164,8 +1165,8 @@ func (s *Service) CancelGatewayTask(ctx context.Context, actor *Actor, jobID int
 	if err := tl.CancelTask(cctx, p, id); err != nil {
 		s.log.Info("gateway audit: cancel a task", "job", jobID, "task", id, "err", err)
 	} else if _, uerr := s.db.W.ExecContext(context.WithoutCancel(ctx),
-		`UPDATE gateway_tasks SET status = ? WHERE task_id = ? AND status IN ('', 'queued', 'running')`,
-		GatewayTaskCancelled, id); uerr != nil {
+		`UPDATE gateway_tasks SET status = ? WHERE task_id = ? AND status NOT IN (?, ?, ?)`,
+		GatewayTaskCancelled, id, GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled); uerr != nil {
 		s.log.WarnContext(ctx, "gateway audit: record task cancellation", "task", id, "err", uerr)
 	}
 	return nil
@@ -1374,14 +1375,21 @@ const (
 	gatewayFootprintFreeRunMax = 20 * time.Minute
 	checkGatewayRunMax         = 15 * time.Minute
 	gatewayTaskRunSlack        = 2 * time.Minute
-	// Runner-shared gateway phase bounds so the outer job timeout
-	// (gatewayAuditTimeout) and the runner's own clone/admit/upload/resend
-	// bounds stay in sync (Audit #5878.2).
-	RunnerGitTimeout           = 15 * time.Minute
+	// Runner-shared gateway phase bounds so the outer job ceiling
+	// (gatewayAuditTimeout) and the runner's admit/upload/resend bounds
+	// stay in sync.
 	GatewayAdmitWait           = 10 * time.Minute
 	GatewayRunnerUploadTimeout = 12 * time.Minute
 	GatewayResends             = 2
 )
+
+// isGatewayTerminalStatus reports whether status is a final gateway task state.
+// Any other status (including "", "queued", "running", or a newer gateway's
+// non-terminal status such as "paused") is treated as non-terminal so stall
+// detection, silent-poll recovery, and remote cancellation never leak it.
+func isGatewayTerminalStatus(status string) bool {
+	return status == GatewayTaskSucceeded || status == GatewayTaskFailed || status == GatewayTaskCancelled
+}
 
 func gatewayAuditRunMax(purpose, model string) time.Duration {
 	switch purpose {
@@ -1806,7 +1814,7 @@ func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, task
 			unreachCount: n,
 		}
 	}
-	if taskID != "" && (status == "" || status == "queued" || status == "running") && polledAt > 0 {
+	if taskID != "" && !isGatewayTerminalStatus(status) && polledAt > 0 {
 		if staleDur := time.Duration(nowMS-polledAt) * time.Millisecond; staleDur >= gatewayPollStaleAfter {
 			return gatewayJobClassification{class: gwJobSilentPoll, dur: staleDur}
 		}
@@ -1820,6 +1828,22 @@ func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, task
 	}
 	if status == "running" {
 		since := gatewayEffectiveRunningAt(nowMS, createdAt, runningAt, gatewayQueueMaxForJob(queueMaxSecs))
+		if since > 0 {
+			runDur := time.Duration(nowMS-since) * time.Millisecond
+			runMax := gatewayRunMaxForJob(runMaxSecs)
+			if runDur >= runMax {
+				return gatewayJobClassification{class: gwJobRunningStalled, dur: runDur, runMax: runMax}
+			}
+		}
+	} else if taskID != "" && status != "" && !isGatewayTerminalStatus(status) {
+		// Unrecognized non-terminal gateway status (e.g. "paused", mapped to
+		// GatewayTaskUnknown for the runner while stored raw in gateway_tasks):
+		// still bound by GatewayRunMax so it cannot bypass stall recovery for
+		// the full 4h10m job deadline (Audit #5892.2).
+		since := runningAt
+		if since <= 0 {
+			since = createdAt
+		}
 		if since > 0 {
 			runDur := time.Duration(nowMS-since) * time.Millisecond
 			runMax := gatewayRunMaxForJob(runMaxSecs)
@@ -1986,7 +2010,7 @@ func (s *Service) cancelGatewayTaskForJob(ctx context.Context, jobID int64) {
 	var taskID, status string
 	err := s.db.R.QueryRowContext(ctx, `SELECT task_id, status FROM gateway_tasks
 		WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID).Scan(&taskID, &status)
-	if err != nil || taskID == "" || (status != "" && status != "queued" && status != "running") {
+	if err != nil || taskID == "" || isGatewayTerminalStatus(status) {
 		return
 	}
 	tl, p, why := s.gatewayTasksLLM(ctx)
@@ -2000,8 +2024,8 @@ func (s *Service) cancelGatewayTaskForJob(ctx context.Context, jobID int64) {
 		if err := tl.CancelTask(cctx, p, taskID); err != nil {
 			s.log.Info("gateway audit: cancel remote task", "job", jobID, "task", taskID, "err", err)
 		} else if _, uerr := s.db.W.ExecContext(bg,
-			`UPDATE gateway_tasks SET status = ? WHERE task_id = ? AND status IN ('', 'queued', 'running')`,
-			GatewayTaskCancelled, taskID); uerr != nil {
+			`UPDATE gateway_tasks SET status = ? WHERE task_id = ? AND status NOT IN (?, ?, ?)`,
+			GatewayTaskCancelled, taskID, GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled); uerr != nil {
 			s.log.WarnContext(bg, "gateway audit: record remote task cancellation", "task", taskID, "err", uerr)
 		}
 	})

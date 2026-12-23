@@ -23,8 +23,9 @@ const (
 	runnerQueuedMax  = 200
 	runnerMaxTimeout = 2 * 3600
 	// runnerAuditMaxTimeout: an audit's job may run longer, for the gateway's
-	// agent (gatewayAuditTimeout); its models read a repository slowly. The
-	// runner's Haiku helpers around the model add to it (WP-1320).
+	// outer wall-clock ceiling across resends (gatewayAuditTimeout; individual
+	// tasks are bounded tighter by GatewayRunMax). The runner's Haiku helpers
+	// around the model add to it (WP-1320, WP-2743).
 	runnerAuditMaxTimeout = gatewayAuditTimeout + helpersMaxExtra
 	runnerInputMax        = 4 << 20
 )

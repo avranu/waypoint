@@ -1412,8 +1412,12 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// slots (WP-2362). Without a local fallback, queued_too_long maps
 			// to busy and requeues cleanly with backoff.
 			qMax := GatewayQueueMax
-			if a.Purpose == AuditCheck && a.Slot < len(a.chain)-1 && checkGatewayQueueMax < qMax {
-				qMax = checkGatewayQueueMax
+			if a.Purpose == AuditCheck {
+				if a.Slot < len(a.chain)-1 {
+					qMax = min(qMax, checkGatewayQueueMax)
+				} else {
+					qMax = min(qMax, checkGatewayLastSlotQueueMax)
+				}
 			}
 			in.GatewayQueueMax = int64(qMax / time.Second)
 			in.GatewayRunMax = int64(gatewayAuditRunMax(a.Purpose, m.Model) / time.Second)

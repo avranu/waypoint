@@ -863,7 +863,7 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 				auditID:     auditID,
 				taskID:      taskID,
 				errKind:     GatewayStalled,
-				why:         fmt.Sprintf("Gateway task %s stayed running for %s without finishing (limit %s).", taskID, ShortDuration(cl.dur), ShortDuration(cl.runMax)),
+				why:         fmt.Sprintf("Gateway task %s stayed %s for %s without finishing (limit %s).", taskID, cmp(status, "running"), ShortDuration(cl.dur), ShortDuration(cl.runMax)),
 				recoverable: cl.dur >= cl.runMax+gatewayServerRunRecoverGrace,
 			}
 			flagged = true

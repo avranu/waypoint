@@ -1023,3 +1023,77 @@ func TestCIDoctorLegacyRunningAtZeroDoesNotChargeQueueWait(t *testing.T) {
 		t.Fatalf("GatewayTaskView.RunningAt = %d, want %d", view.RunningAt, wantRunningAt)
 	}
 }
+
+// Audit #5892.2: a gateway task in an unrecognized non-terminal status such as
+// "paused" (mapped to GatewayTaskUnknown for the runner while stored raw in
+// gateway_tasks.status) must still be caught by classifyGatewayJob /
+// inspectGatewayAudits past GatewayRunMax, recovered by CheckAudits after
+// grace, and remotely cancelled via cancelGatewayTaskForJob.
+func TestCIDoctorRecoversPausedGatewayTaskPastRunMax(t *testing.T) {
+	ae := newAgentEnv(t)
+	gw := taskGateway(t, ae.s)
+	gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+	})
+	cursorBox := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureAudit, FeatureConfine}
+	})
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project: ae.p.Key,
+		Models:  []string{"gateway/free", "cursor/grok-4.7-medium"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	claim := ae.takeOn(gwBox)
+	v := ae.startTask(claim.ID)
+	t0 := ae.clockNow()
+
+	// Gateway switches task to non-terminal status "paused" (mapped to unknown
+	// for the runner, persisted as status='paused' by noteGatewayProgress).
+	gw.mu.Lock()
+	gw.tasks[v.ID].Status = "paused"
+	gw.mu.Unlock()
+	if polled, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil || polled.Status != GatewayTaskUnknown {
+		t.Fatalf("paused poll = %+v (%v), want unknown", polled, err)
+	}
+
+	// Past GatewayFreeRunMax (< grace): flagged as gwJobRunningStalled, not yet recovered.
+	ae.setClock(t0.Add(GatewayFreeRunMax + time.Minute))
+	if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ae.s.inspectGatewayAudits(ae.ctx, 0, ae.clockNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.flagged) != 1 || rep.flagged[0].errKind != GatewayStalled || rep.flagged[0].recoverable {
+		t.Fatalf("inspectGatewayAudits paused at runMax+1m = %+v, want 1 non-recoverable GatewayStalled", rep)
+	}
+
+	// Past GatewayFreeRunMax + grace: CheckAudits recovers, cancels remote task,
+	// and fails over to cursor/grok-4.7-medium.
+	ae.setClock(t0.Add(GatewayFreeRunMax + gatewayServerRunRecoverGrace + time.Minute))
+	if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.CheckAudits(ae.ctx)
+	ae.work()
+
+	gw.mu.Lock()
+	cancels := slices.Clone(gw.cancels)
+	gw.mu.Unlock()
+	if len(cancels) != 1 || cancels[0] != v.ID {
+		t.Fatalf("remote cancels for paused task = %v, want single cancel of %s", cancels, v.ID)
+	}
+	nextClaim := ae.takeOn(cursorBox)
+	if in := agentJobOf(t, nextClaim); in.CLI != "cursor" || in.Model != "grok-4.7-medium" {
+		t.Fatalf("expected failover to cursor/grok-4.7-medium, got %+v", in)
+	}
+	got := ae.audit(a.ID)
+	if len(got.Attempts) != 1 || got.Attempts[0].GatewayError != GatewayStalled {
+		t.Fatalf("paused stall attempt = %+v, want gateway_stalled", got.Attempts)
+	}
+}

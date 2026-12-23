@@ -8,8 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-
-	"git.jmann.me/claude/waypoint/internal/core"
+	"time"
 )
 
 // git runs git for a job and returns its trimmed output. It never prompts
@@ -43,7 +42,7 @@ func (p *runnerProc) gitPaths(ctx context.Context, dir string, args ...string) (
 
 // gitRaw is git's untrimmed output.
 func (p *runnerProc) gitRaw(ctx context.Context, dir string, stdin []byte, extra []string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, core.RunnerGitTimeout)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	cmd := procCommand(ctx, "git", args...)
 	cmd.Dir = dir

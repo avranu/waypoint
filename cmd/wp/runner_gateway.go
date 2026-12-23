@@ -316,11 +316,15 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 	path := fmt.Sprintf("/api/v1/runner/jobs/%d/gateway", run.id)
 	for sent := st.sent; ; sent++ {
 		var view *gatewayTaskView
-		var queuedSince, runningSince time.Time
+		var queuedSince, runningSince, taskSince time.Time
 		if resuming {
 			view = st.view
 			queuedSince = st.queuedSince
 			runningSince = st.runningSince
+			taskSince = st.startedAt
+			if taskSince.IsZero() {
+				taskSince = p.clock()
+			}
 			resuming = false
 		} else {
 			if archive == nil {
@@ -359,12 +363,30 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				}
 			}
 			fmt.Fprintf(run.out, "The gateway took the audit as task %s (%s)\n", view.ID, view.Status)
+			taskSince = p.clock()
 			switch view.Status {
 			case "queued":
-				queuedSince = p.clock()
+				queuedSince = taskSince
 			case "running":
-				runningSince = effectiveGatewayRunningSince(p.clock(), time.Time{}, time.Time{}, view.RunningAt, queueMax)
+				runningSince = effectiveGatewayRunningSince(taskSince, time.Time{}, time.Time{}, view.RunningAt, queueMax)
 			}
+		}
+
+		cancelStalled := func(ran time.Duration) outcome {
+			if !p.leaveHandoffReady(run.job) {
+				return saveCheckpoint(view, sent, queuedSince, runningSince)
+			}
+			p.logf("Job #%d: gateway task %s cancelled after running for %s without finishing", run.id, view.ID, ran.Round(time.Second))
+			p.gatewayCancel(run)
+			return gave(view, core.GatewayStalled, "The audit stayed running at the gateway for %s without finishing and was stopped, so Waypoint can go on to another model.", ran.Round(time.Second))
+		}
+		cancelQueued := func(waited time.Duration) outcome {
+			if !p.leaveHandoffReady(run.job) {
+				return saveCheckpoint(view, sent, queuedSince, runningSince)
+			}
+			p.logf("Job #%d: gateway task %s cancelled after staying queued for %s", run.id, view.ID, waited.Round(time.Second))
+			p.gatewayCancel(run)
+			return gave(view, "queued_too_long", "The audit stayed queued at the gateway for %s without starting and was stopped, so Waypoint can go on to another model.", waited.Round(time.Second))
 		}
 
 		said := view.Status
@@ -438,58 +460,73 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				next.ID = view.ID
 			}
 			view = &next
-			if view.Status == "unknown" {
+			if view.Status == "unknown" && view.ErrorKind == "unreachable" {
 				// Only count "unknown" answers caused by gateway unreachability
-				// toward the fail-fast budget; an unrecognised non-terminal
-				// status from a newer gateway is a non-failure response that
-				// resets any prior error streak and keeps polling (WP-2154).
-				if view.ErrorKind == "unreachable" {
-					now := p.clock()
-					if !misses.inStreak() {
-						fmt.Fprintf(run.out, "Waypoint can't reach the gateway about task %s (%s); asking again\n", view.ID, orStr(view.Error, view.ErrorKind))
+				// toward the fail-fast budget (WP-2154).
+				now := p.clock()
+				if !misses.inStreak() {
+					fmt.Fprintf(run.out, "Waypoint can't reach the gateway about task %s (%s); asking again\n", view.ID, orStr(view.Error, view.ErrorKind))
+				}
+				if detail, failNow := misses.missed(now, orStr(view.Error, view.ErrorKind)); failNow {
+					if !p.leaveHandoffReady(run.job) {
+						return saveCheckpoint(view, sent, queuedSince, runningSince)
 					}
-					if detail, failNow := misses.missed(now, orStr(view.Error, view.ErrorKind)); failNow {
-						if !p.leaveHandoffReady(run.job) {
-							return saveCheckpoint(view, sent, queuedSince, runningSince)
-						}
-						p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
-						p.gatewayCancel(run)
-						return gave(view, "unreachable", "The gateway stayed unreachable for task %s (%s).", view.ID, detail)
-					}
-				} else {
-					misses.answered(p.clock())
+					p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
+					p.gatewayCancel(run)
+					return gave(view, "unreachable", "The gateway stayed unreachable for task %s (%s).", view.ID, detail)
 				}
 				continue
 			}
-			misses.answered(p.clock())
+			now := p.clock()
+			misses.answered(now)
 			if view.Status != said && (view.Status == "queued" || view.Status == "running") {
 				fmt.Fprintf(run.out, "Task %s is %s\n", view.ID, view.Status)
 				said = view.Status
 			}
-			now := p.clock()
 			switch view.Status {
 			case "running":
 				runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, view.RunningAt, queueMax)
 				queuedSince = time.Time{}
 				if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
-					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningSince)
-					}
-					p.logf("Job #%d: gateway task %s cancelled after running for %s without finishing", run.id, view.ID, ran.Round(time.Second))
-					p.gatewayCancel(run)
-					return gave(view, core.GatewayStalled, "The audit stayed running at the gateway for %s without finishing and was stopped, so Waypoint can go on to another model.", ran.Round(time.Second))
+					return cancelStalled(ran)
 				}
 			case "queued":
 				if queuedSince.IsZero() {
 					queuedSince = now
 				}
-				if waited := now.Sub(queuedSince); queueMax > 0 && waited >= queueMax {
-					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningSince)
+				if !runningSince.IsZero() {
+					if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
+						return cancelStalled(ran)
 					}
-					p.logf("Job #%d: gateway task %s cancelled after staying queued for %s", run.id, view.ID, waited.Round(time.Second))
-					p.gatewayCancel(run)
-					return gave(view, "queued_too_long", "The audit stayed queued at the gateway for %s without starting and was stopped, so Waypoint can go on to another model.", waited.Round(time.Second))
+				}
+				if waited := now.Sub(queuedSince); queueMax > 0 && waited >= queueMax {
+					return cancelQueued(waited)
+				}
+			case "unknown":
+				// Non-unreachable "unknown" (e.g. an unrecognized non-terminal
+				// status such as "paused") resets any unreachable miss streak
+				// above, but must still obey the queue/running stall watchdogs
+				// so a paused or unrecognized task cannot hang until the outer
+				// 4h10m job timeout or drift past queueMax+runMax (Audit #5892.2,
+				// #5892.5).
+				switch {
+				case !runningSince.IsZero() || view.RunningAt > 0:
+					runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, view.RunningAt, queueMax)
+					queuedSince = time.Time{}
+					if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
+						return cancelStalled(ran)
+					}
+				case !queuedSince.IsZero():
+					if waited := now.Sub(queuedSince); queueMax > 0 && waited >= queueMax {
+						return cancelQueued(waited)
+					}
+				default:
+					if taskSince.IsZero() {
+						taskSince = now
+					}
+					if ran := now.Sub(taskSince); runMax > 0 && ran >= runMax {
+						return cancelStalled(ran)
+					}
 				}
 			}
 		}
