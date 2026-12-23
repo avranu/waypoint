@@ -45,6 +45,9 @@ const (
 	StatusSchemaError   = "schema_error"
 	StatusError         = "error"
 	StatusCanceled      = "canceled"
+	// StatusSetupError: the CLI or provider can't be used as set up (signed
+	// out, no key, bad config, missing program); no call to it will work.
+	StatusSetupError = "setup_error"
 )
 
 // Manifest describes a batch of read-only scout slices.

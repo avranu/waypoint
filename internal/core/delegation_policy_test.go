@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,13 +87,13 @@ func TestDelegationDraws(t *testing.T) {
 				t.Errorf("same-harness repeat mutated row: policy=%q harness=%q, want (thompson, claude)", storedPolicy, storedHarness)
 			}
 			var m map[string]float64
-			if json.Unmarshal([]byte(shares), &m) != nil || len(m) != 3 || math.Abs(m[delegArmNone]+m[delegArmScouts]+m[delegArmManager]-1) > 0.01 {
+			if json.Unmarshal([]byte(shares), &m) != nil || len(m) != 3 || math.Abs(m[delegArmNone]+m[delegArmScouts2]+m[delegArmManager2]-1) > 0.01 {
 				t.Errorf("shares: %s", shares)
 			}
 		}
 	}
-	if counts[delegArmNone] == 0 || counts[delegArmScouts] == 0 || counts[delegArmManager] == 0 {
-		t.Errorf("every arm is drawn with nothing known: %v", counts)
+	if len(counts) != 3 || counts[delegArmNone] == 0 || counts[delegArmScouts2] == 0 || counts[delegArmManager2] == 0 {
+		t.Errorf("want only none, scouts-2 and manager-2 drawn with nothing known: %v", counts)
 	}
 
 	risky := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "From a stranger"})
@@ -243,10 +245,10 @@ func TestDelegationPolicyLearns(t *testing.T) {
 	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	var rows []*delegRow
 	rows = append(rows, delegRowsOf(delegArmNone, 40, 4, now, true)...)
-	rows = append(rows, delegRowsOf(delegArmScouts, 40, 2, now, true)...)
-	rows = append(rows, delegRowsOf(delegArmManager, 40, 1, now, false)...)
+	rows = append(rows, delegRowsOf(delegArmScouts2, 40, 2, now, true)...)
+	rows = append(rows, delegRowsOf(delegArmManager2, 40, 1, now, false)...)
 	pol := delegPolicyFrom(rows, now)
-	if !strings.Contains(pol.blocked[delegArmManager], "not done in 14 days") {
+	if !strings.Contains(pol.blocked[delegArmManager2], "not done in 14 days") {
 		t.Fatalf("manager not blocked: %v", pol.blocked)
 	}
 	rep := pol.report(now)
@@ -254,24 +256,24 @@ func TestDelegationPolicyLearns(t *testing.T) {
 	for _, a := range rep.Arms {
 		byArm[a.Arm] = a
 	}
-	s := byArm[delegArmScouts]
-	if s.Share < 0.9 || byArm[delegArmManager].Share != 0 || s.Measured != 40 {
+	s := byArm[delegArmScouts2]
+	if s.Share < 0.9 || byArm[delegArmManager2].Share != 0 || s.Measured != 40 {
 		t.Errorf("shares: %+v", rep.Arms)
 	}
 	if s.Effect > -0.3 || s.Lo > math.Log(0.5) || s.Hi < math.Log(0.5) {
 		t.Errorf("scouts' effect %v [%v, %v], want about %v", s.Effect, s.Lo, s.Hi, math.Log(0.5))
 	}
-	if s.Done != 40 || s.DoneIn14 != 40 || s.CostMedian <= 0 || byArm[delegArmManager].Done != 0 {
+	if s.Done != 40 || s.DoneIn14 != 40 || s.CostMedian <= 0 || byArm[delegArmManager2].Done != 0 {
 		t.Errorf("figures: %+v", s.DelegationFigures)
 	}
-	if out := rep.String(); !strings.Contains(out, "scouts (Haiku scouts)") || !strings.Contains(out, "out: worse than nothing said") {
+	if out := rep.String(); !strings.Contains(out, "scouts-2 (wp scout fanouts)") || !strings.Contains(out, "out: worse than nothing said") {
 		t.Errorf("report text:\n%s", out)
 	}
 }
 
 // WP-2260: per-harness delegation policies never pool arm effects,
 // drawn/measured counts, guard blocks, or Thompson shares across harnesses
-// while keeping scouts/manager strategy keys intact.
+// while keeping the strategy keys intact.
 func TestDelegationPolicyIsolatesHarnesses(t *testing.T) {
 	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	withHarness := func(rows []*delegRow, h string) []*delegRow {
@@ -283,23 +285,23 @@ func TestDelegationPolicyIsolatesHarnesses(t *testing.T) {
 	var rows []*delegRow
 	// Claude: manager is cheap and finishes cleanly -> wins share, never blocked.
 	rows = append(rows, withHarness(delegRowsOf(delegArmNone, 40, 4, now, true), "")...)
-	rows = append(rows, withHarness(delegRowsOf(delegArmManager, 40, 1, now, true), "claude")...)
+	rows = append(rows, withHarness(delegRowsOf(delegArmManager2, 40, 1, now, true), "claude")...)
 	// Antigravity: manager never finishes -> blocked on Antigravity ONLY.
 	rows = append(rows, withHarness(delegRowsOf(delegArmNone, 40, 4, now, true), "antigravity")...)
-	rows = append(rows, withHarness(delegRowsOf(delegArmManager, 40, 1, now, false), "antigravity")...)
+	rows = append(rows, withHarness(delegRowsOf(delegArmManager2, 40, 1, now, false), "antigravity")...)
 
 	pol := delegPolicyFrom(rows, now)
 	clPol := pol.forHarness("claude")
 	agPol := pol.forHarness("antigravity")
 	cxPol := pol.forHarness("codex")
 
-	if clPol.blocked[delegArmManager] != "" {
-		t.Fatalf("claude manager wrongly blocked by antigravity rows: %q", clPol.blocked[delegArmManager])
+	if clPol.blocked[delegArmManager2] != "" {
+		t.Fatalf("claude manager wrongly blocked by antigravity rows: %q", clPol.blocked[delegArmManager2])
 	}
-	if !strings.Contains(agPol.blocked[delegArmManager], "not done in 14 days") {
+	if !strings.Contains(agPol.blocked[delegArmManager2], "not done in 14 days") {
 		t.Fatalf("antigravity manager should be blocked: %v", agPol.blocked)
 	}
-	if cxPol.blocked[delegArmManager] != "" || cxPol.measured != 0 {
+	if cxPol.blocked[delegArmManager2] != "" || cxPol.measured != 0 {
 		t.Fatalf("codex prior policy contaminated: blocked=%v measured=%d", cxPol.blocked, cxPol.measured)
 	}
 
@@ -312,19 +314,88 @@ func TestDelegationPolicyIsolatesHarnesses(t *testing.T) {
 		return m
 	}
 	clArms := armMap(rep)
-	if clArms[delegArmManager].Share < 0.9 || clArms[delegArmManager].Measured != 40 || clArms[delegArmManager].Done != 40 {
-		t.Errorf("claude report contaminated: %+v", clArms[delegArmManager])
+	if clArms[delegArmManager2].Share < 0.9 || clArms[delegArmManager2].Measured != 40 || clArms[delegArmManager2].Done != 40 {
+		t.Errorf("claude report contaminated: %+v", clArms[delegArmManager2])
 	}
 	agRep := rep.ByHarness["antigravity"]
 	if agRep == nil {
 		t.Fatalf("missing antigravity ByHarness report: %+v", rep.ByHarness)
 	}
 	agArms := armMap(agRep)
-	if agArms[delegArmManager].Share != 0 || agArms[delegArmManager].Measured != 40 || agArms[delegArmManager].Done != 0 {
-		t.Errorf("antigravity report wrong: %+v", agArms[delegArmManager])
+	if agArms[delegArmManager2].Share != 0 || agArms[delegArmManager2].Measured != 40 || agArms[delegArmManager2].Done != 0 {
+		t.Errorf("antigravity report wrong: %+v", agArms[delegArmManager2])
 	}
 	if txt := rep.String(); !strings.Contains(txt, "--- Harness: antigravity ---") {
 		t.Errorf("report String() missing antigravity section:\n%s", txt)
+	}
+}
+
+// Retired arms' rows stay in the estimate and the report, labelled so, and
+// get no new tasks however cheap they were.
+func TestDelegationRetiredArms(t *testing.T) {
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	var rows []*delegRow
+	rows = append(rows, delegRowsOf(delegArmNone, 30, 4, now, true)...)
+	rows = append(rows, delegRowsOf(delegArmScouts, 30, 1, now, true)...)
+	rows = append(rows, delegRowsOf(delegArmManager, 30, 1, now, true)...)
+	pol := delegPolicyFrom(rows, now)
+	if names, _ := pol.candidates(true); strings.Join(names, " ") != "none scouts-2 manager-2" {
+		t.Errorf("candidates = %v", names)
+	}
+	rep := pol.report(now)
+	byArm := map[string]DelegationArmReport{}
+	for _, a := range rep.Arms {
+		byArm[a.Arm] = a
+	}
+	for _, arm := range []string{delegArmScouts, delegArmManager} {
+		a := byArm[arm]
+		if a.Label != arm+" (no longer drawn)" || a.Out != "no longer drawn" || a.Share != 0 || a.Drawn != 30 || a.Measured != 30 || a.Effect >= 0 {
+			t.Errorf("%s: %+v", arm, a)
+		}
+	}
+	out := rep.String()
+	for _, want := range []string{"\n  scouts (no longer drawn): ", "\n  manager (no longer drawn): ", "may not report API-priced Claude usage into usage_hours"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report text missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// The current arms say the same strategy in each harness's tools, with no
+// quota figures; delegate_task is only Antigravity's manager-2.
+func TestDelegationCurrentArmText(t *testing.T) {
+	figures := regexp.MustCompile(`(?i)[0-9]+(\.[0-9]+)? ?%|\b(quota|percent|pace|pacing|threshold|resets?|remaining|headroom)\b|\d{4}-\d\d-\d\d|\d\d:\d\d`)
+	for _, h := range []string{"", "claude", "unknown", "antigravity", "codex", "gemini-cli", "opencode", "other"} {
+		for _, arm := range []string{delegArmScouts2, delegArmManager2} {
+			text, round := delegArmText(arm, h), delegArmRound(arm, h)
+			for _, got := range []string{text, round} {
+				if !strings.Contains(got, "wp scout") || !strings.Contains(got, "arm "+arm) {
+					t.Errorf("%q %s: %q", h, arm, got)
+				}
+				if m := figures.FindString(got); m != "" {
+					t.Errorf("%q %s: quota figure or word %q in %q", h, arm, m, got)
+				}
+				for _, bad := range []string{"haiku", "sonnet", "claudeAgent/", "gemini-4-neon", "Gemini 4 Neon", "inherit", "SendMessage"} {
+					if strings.Contains(strings.ToLower(got), strings.ToLower(bad)) {
+						t.Errorf("%q %s: %q in %q", h, arm, bad, got)
+					}
+				}
+				if want := h == "antigravity" && arm == delegArmManager2; strings.Contains(got, "delegate_task") != want {
+					t.Errorf("%q %s: delegate_task present = %v, want %v: %q", h, arm, !want, want, got)
+				}
+			}
+		}
+	}
+	for h, want := range map[string]string{
+		"claude": "the Agent tool", "antigravity": `target: { routing: "auto" }`, "codex": "via spawn_agent", "other": "using your harness's subagent tool",
+	} {
+		if got := delegArmText(delegArmManager2, h); !strings.Contains(got, want) {
+			t.Errorf("%s manager-2 missing %q: %q", h, want, got)
+		}
+	}
+	const wantRound = "Delegation (arm manager-2): use wp scout (omit --models) to check findings, and hand findings you judge real to a scoped worker subagent to write the failing test and the fix; read its diff and record each verdict yourself."
+	if got := delegArmRound(delegArmManager2, "claude"); got != wantRound {
+		t.Errorf("claude manager-2 round = %q", got)
 	}
 }
 
@@ -397,7 +468,8 @@ func TestDelegationInconclusiveAndSeverityWeighted(t *testing.T) {
 }
 
 // WP-2260: delegation arm text adapts to the acting harness while preserving
-// arm keys (scouts, manager) and Claude Code's exact text.
+// arm keys, and a task already given a retired arm (scouts, manager) is still
+// told it in Claude Code's exact text.
 func TestDelegationArmTextByHarness(t *testing.T) {
 	e := newPolEnv(t)
 
@@ -419,7 +491,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 	}
 
 	// Claude Code keeps exact existing text and arm keys (independent literal
-	// constants so edits to delegArmDefs cannot slip past the test).
+	// constants so edits to legacyDelegArmDefs cannot slip past the test).
 	const (
 		wantClaudeScouts = "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku): " +
 			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
@@ -578,24 +650,27 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		if storedHarness != "antigravity" {
 			t.Fatalf("stored harness = %q, want antigravity", storedHarness)
 		}
-		if d.Arm == delegArmScouts {
+		switch d.Arm {
+		case delegArmNone:
+		case delegArmScouts2:
 			sawScouts = true
-			if !strings.Contains(d.Text, "delegate_task") || strings.Contains(d.Text, "haiku-worker") {
-				t.Errorf("first-draw scouts text wrong:\n%s", d.Text)
+			if !strings.Contains(d.Text, "wp scout") || strings.Contains(d.Text, "delegate_task") {
+				t.Errorf("first-draw scouts-2 text wrong:\n%s", d.Text)
 			}
-		}
-		if d.Arm == delegArmManager {
+		case delegArmManager2:
 			sawManager = true
-			if !strings.Contains(d.Text, "fresh delegate_task to antigravity/gemini-4-neon (not t3_thread_send)") || !strings.Contains(d.Text, `native invoke_subagent with model: "inherit"`) || strings.Contains(d.Text, "SendMessage") {
-				t.Errorf("first-draw manager text wrong:\n%s", d.Text)
+			if !strings.Contains(d.Text, "delegate_task") || !strings.Contains(d.Text, "not `t3_thread_send`") {
+				t.Errorf("first-draw manager-2 text wrong:\n%s", d.Text)
 			}
+		default:
+			t.Fatalf("first draw %d: retired or unknown arm %q", k, d.Arm)
 		}
 		if sawScouts && sawManager {
 			break
 		}
 	}
 	if !sawScouts || !sawManager {
-		t.Fatalf("first-draw antigravity did not draw both arms: scouts=%v manager=%v", sawScouts, sawManager)
+		t.Fatalf("first-draw antigravity did not draw both arms: scouts-2=%v manager-2=%v", sawScouts, sawManager)
 	}
 
 	// First-draw storage checks for unknown vendor ('other') and unknown CLI
@@ -629,8 +704,9 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 
 	// Invariant through the public IssueArms and delegationRoundLine surfaces:
 	// delegArmNone returns empty Text and Round on every non-Claude harness, and
-	// every non-none arm in delegArmDefs renders without Claude-only primitives.
-	for _, def := range delegArmDefs {
+	// every non-none arm, drawn now or retired, renders without Claude-only
+	// primitives.
+	for _, def := range slices.Concat(delegArmDefs, legacyDelegArmDefs) {
 		for _, tc := range []struct {
 			harness string
 			actor   *Actor
@@ -684,6 +760,8 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 	}{
 		{delegArmScouts, []string{"arm scouts", "delegate_task", "fanout-coordinator", "claudeAgent/claude-haiku-5-5"}, nil},
 		{delegArmManager, []string{"arm manager", `native invoke_subagent with model: "inherit"`, "fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send"}, []string{"claudeAgent/claude-sonnet-5-5"}},
+		{delegArmScouts2, []string{"arm scouts-2", "use wp scout"}, []string{"claudeAgent/", "gemini-4-neon"}},
+		{delegArmManager2, []string{"arm manager-2", "use wp scout", `delegate_task (role: "implementation", target: { routing: "auto" }`}, []string{"claudeAgent/", "gemini-4-neon"}},
 	} {
 		t.Run(tc.arm, func(t *testing.T) {
 			a, _, _ := firstEnv(t)

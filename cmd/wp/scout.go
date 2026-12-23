@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -28,7 +31,12 @@ var scoutCmd = &command{
 	summary: "run parallel read-only scouts with deterministic evidence verification",
 	about: `Runs a manifest of bounded read-only scout probes across cheap models,
 verifies every cited code quote deterministically, optionally verifies and
-deduplicates findings, and saves a reusable evidence bundle.`,
+deduplicates findings, and saves a reusable evidence bundle.
+
+With neither --models nor the manifest's models, the Waypoint server picks the
+scout model and a fallback on another CLI from those this machine can run.
+When it can't be asked, a recent answer is reused, else openllms/free, else
+claude/haiku.`,
 	examples: []string{
 		"wp scout manifest.json",
 		"wp scout - --models haiku,deepseek --verify",
@@ -66,8 +74,8 @@ var scoutCheckCmd = &command{
 
 func cmdScoutRun(c *cli, args []string) error {
 	fs := c.flags()
-	modelsFlag := fs.String("models", "", "comma-separated cheap scout `MODELS` (default claude/haiku)")
-	fallbackFlag := fs.String("fallback", "", "optional cross-model fallback `MODEL` on rate/plan limits")
+	modelsFlag := fs.String("models", "", "comma-separated cheap scout `MODELS` (default: picked by the server)")
+	fallbackFlag := fs.String("fallback", "", "cross-model fallback `MODEL` on rate or plan limits and setup errors")
 	verifyFlag := fs.Bool("verify", false, "run Stage 3 anti-sycophancy verification on verified findings")
 	noVerifyFlag := fs.Bool("no-verify", false, "disable Stage 3 verification even if enabled in manifest")
 	verifyModelFlag := fs.String("verify-model", "", "cheap `MODEL` for Stage 3 verification")
@@ -117,18 +125,31 @@ func cmdScoutRun(c *cli, args []string) error {
 	if len(rawModels) == 0 {
 		rawModels = manifest.Models
 	}
-	if len(rawModels) == 0 {
-		rawModels = []string{"claude/haiku"}
-	}
-	models, err := scout.ParseModelSpecs(rawModels)
-	if err != nil {
-		return err
-	}
-
-	var fallback *scout.ModelSpec
 	fallbackRaw := strings.TrimSpace(*fallbackFlag)
 	if fallbackRaw == "" {
 		fallbackRaw = strings.TrimSpace(manifest.Fallback)
+	}
+
+	var models []scout.ModelSpec
+	var fallback *scout.ModelSpec
+	// A --models or --fallback given empty still counts as given.
+	if len(rawModels) == 0 && !setFlags["models"] {
+		primary, other, err := c.routeScout(context.Background(), !*noConfine)
+		if err != nil {
+			return err
+		}
+		models = []scout.ModelSpec{primary}
+		if !setFlags["fallback"] && fallbackRaw == "" {
+			fallback = other
+		}
+	} else {
+		if len(rawModels) == 0 {
+			rawModels = []string{"claude/haiku"}
+		}
+		models, err = scout.ParseModelSpecs(rawModels)
+		if err != nil {
+			return err
+		}
 	}
 	if fallbackRaw != "" {
 		fb, err := scout.ParseModelSpec(fallbackRaw)
@@ -287,6 +308,7 @@ func cmdScoutRun(c *cli, args []string) error {
 	}
 
 	runner := newCLIScoutRunner(c, confine)
+	runner.parentSession = c.scoutParentSession(repoRoot)
 	bundle, err := scout.Run(ctx, cfg, manifest, runner, store)
 	if err != nil {
 		return err
@@ -729,6 +751,9 @@ type cliScoutRunner struct {
 	confine bool
 	prices  []burnPrice
 	proc    *runnerProc
+	// parentSession is the agent session that asked for these scouts, so what
+	// they spend counts toward its task (WP-ADR129).
+	parentSession string
 }
 
 func newCLIScoutRunner(c *cli, confine bool) *cliScoutRunner {
@@ -804,6 +829,11 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
 	drvEnv[runnerReadJobEnv] = "1"
+	// Never WP_TASK: a session launched with it takes over the run that the
+	// parent holds on that task.
+	if r.parentSession != "" {
+		drvEnv[scoutParentSessionEnv] = r.parentSession
+	}
 
 	runCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -861,6 +891,8 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		}
 		if rl {
 			resp.ErrorKind = scout.StatusRateLimited
+		} else if scoutSetupFailure(stderrTail.String(), cause) {
+			resp.ErrorKind = scout.StatusSetupError
 		}
 		return resp, cause
 	}
@@ -882,6 +914,8 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 			resp.RateLimited = true
 			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
+		} else if scoutSetupFailure(stderrTail.String(), ferr) {
+			resp.ErrorKind = scout.StatusSetupError
 		}
 		if runErr != nil && stderrTail.String() != "" {
 			ferr = fmt.Errorf("%v (%s)", ferr, excerpt(stderrTail.String(), 200))
@@ -895,11 +929,43 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 			resp.RateLimited = true
 			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
+		} else if scoutSetupFailure(stderrTail.String(), runErr) {
+			resp.ErrorKind = scout.StatusSetupError
 		}
 		return resp, fmt.Errorf("%s exited with error: %w (%s)", bin, runErr, excerpt(stderrTail.String(), 200))
 	}
 
 	return resp, nil
+}
+
+var scoutSetupPhrases = []string{
+	"not logged in",
+	"authentication required",
+	"authentication_error",
+	"please login",
+	"please log in",
+	"please run /login",
+	"unauthorized",
+	"invalid api key",
+	"invalid x-api-key",
+	"missing api key",
+	"openllms configuration",
+	"executable file not found",
+}
+
+// scoutSetupFailure says whether a failed CLI reported that it can't work as
+// set up. text is its stderr, never the model's answer.
+func scoutSetupFailure(text string, cause error) bool {
+	low := strings.ToLower(text)
+	if cause != nil {
+		low += "\n" + strings.ToLower(cause.Error())
+	}
+	for _, p := range scoutSetupPhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) scout.TokenUsage {
@@ -998,4 +1064,227 @@ func classifyScoutLimit(text string, cause error) (planLimit, rateLimited bool) 
 	}
 	check(text)
 	return planLimit, rateLimited
+}
+
+// scoutParentSessionEnv names the agent session that launched a scout.
+const scoutParentSessionEnv = "WP_SCOUT_PARENT_SESSION"
+
+// scoutParentSession is the session to count scouts launched here toward: the
+// one a scout running wp scout was given, else this one.
+func (c *cli) scoutParentSession(cwd string) string {
+	if id := strings.TrimSpace(os.Getenv(scoutParentSessionEnv)); id != "" {
+		return id
+	}
+	id, _ := c.resolveSession(cwd, true)
+	return id
+}
+
+// Auto-routing: which models to scout with when none were named (WP-2722).
+
+const (
+	scoutRouteTimeout   = 2 * time.Second
+	scoutRouteCacheTTL  = 10 * time.Minute
+	scoutAuthCheckLimit = 1500 * time.Millisecond
+)
+
+type scoutRouteCandidate struct {
+	CLI                string `json:"cli"`
+	ProviderInstanceID string `json:"provider_instance_id,omitempty"`
+	Model              string `json:"model"`
+	Effort             string `json:"effort,omitempty"`
+	Pool               string `json:"pool"`
+	Family             string `json:"family"`
+}
+
+type scoutRouteResponse struct {
+	Role       string                `json:"role"`
+	Surface    string                `json:"surface"`
+	Candidates []scoutRouteCandidate `json:"candidates"`
+	ReasonCode string                `json:"reason_code"`
+}
+
+type scoutRouteCacheEntry struct {
+	CachedAt time.Time          `json:"cached_at"`
+	Response scoutRouteResponse `json:"response"`
+}
+
+// scoutLocalReadyFn says whether this machine can run a routed model; tests
+// replace it.
+var scoutLocalReadyFn = scoutLocalReady
+
+func scoutLocalReady(ctx context.Context, m scout.ModelSpec, confine bool) bool {
+	if scout.CheckCheapModel(m) != nil || (confine && !confinedCLIs[m.CLI]) {
+		return false
+	}
+	bin, ok := cliBinaries[m.CLI]
+	if !ok {
+		return false
+	}
+	path, err := exec.LookPath(bin)
+	if err != nil {
+		return false
+	}
+	switch m.CLI {
+	case "opencode":
+		if _, viaGateway := scout.OpenLLMsModelID(m); viaGateway {
+			_, err := resolveOpenLLMsConfig()
+			return err == nil
+		}
+	case "claude":
+		// Only a clear "signed out" rules it out: a slow or unreadable
+		// answer is unknown, and a failed call still fails over.
+		ctx, cancel := context.WithTimeout(ctx, scoutAuthCheckLimit)
+		defer cancel()
+		out, _ := cliProbe(ctx, path, "auth", "status")
+		var st struct {
+			LoggedIn *bool `json:"loggedIn"`
+		}
+		if json.Unmarshal([]byte(out), &st) == nil && st.LoggedIn != nil {
+			return *st.LoggedIn
+		}
+	}
+	return true
+}
+
+// routeScout picks the scout model and a fallback on another CLI (nil when
+// there is none): from the server's candidates, else its recent answer, then
+// what is set up here.
+func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.ModelSpec, fallback *scout.ModelSpec, err error) {
+	var picked []scout.ModelSpec
+	// add takes the first usable model, then the first on another CLI.
+	add := func(specs ...string) {
+		for _, raw := range specs {
+			if len(picked) == 2 {
+				return
+			}
+			m, err := scout.ParseModelSpec(raw)
+			if err != nil || (len(picked) == 1 && picked[0].CLI == m.CLI) {
+				continue
+			}
+			if scoutLocalReadyFn(ctx, m, confine) {
+				picked = append(picked, m)
+			}
+		}
+	}
+	add(c.scoutRouteCandidates(confine)...)
+	// The local defaults back up a server list with nothing usable here, and
+	// supply a fallback when it names only one CLI.
+	add("opencode/"+scout.DefaultOpenLLMsDeepSeekModel, "claude/haiku")
+	switch len(picked) {
+	case 0:
+		return scout.ModelSpec{}, nil, errors.New("no scout model can run here: sign in to claude, or install opencode and configure OpenLLMs (or name one with --models)")
+	case 1:
+		return picked[0], nil, nil
+	}
+	return picked[0], &picked[1], nil
+}
+
+// scoutRouteCandidates is the server's scout models as --models spells them,
+// or the ones it gave in the last scoutRouteCacheTTL when it can't be asked or
+// names none.
+func (c *cli) scoutRouteCandidates(confine bool) []string {
+	if c.server() == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), scoutRouteTimeout)
+	defer cancel()
+	q := url.Values{"role": {"scout"}, "surface": {"cli"}, "confined": {strconv.FormatBool(confine)}}
+	project := c.scoutRouteProject(ctx)
+	if project != "" {
+		q.Set("project", project)
+	}
+	// An answer is only good for the server and project that gave it.
+	key := fmt.Sprintf("confined=%t project=%s server=%s", confine, project, c.server())
+
+	var resp scoutRouteResponse
+	raw, err := c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
+	if err == nil && json.Unmarshal(raw, &resp) == nil {
+		if len(resp.Candidates) > 0 {
+			writeScoutRouteCache(key, resp)
+		}
+	} else {
+		resp = scoutRouteResponse{}
+		entries := readScoutRouteCache()
+		if e, ok := entries[key]; ok && time.Since(e.CachedAt) < scoutRouteCacheTTL {
+			resp = e.Response
+		} else if project == "" {
+			// When offline inside a repo, scoutRouteProject can't ask the
+			// server which project owns the repo; reuse the newest fresh entry
+			// for the same confinement mode and server.
+			prefix := fmt.Sprintf("confined=%t project=", confine)
+			suffix := fmt.Sprintf(" server=%s", c.server())
+			var newest time.Time
+			for k, e := range entries {
+				if strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) && time.Since(e.CachedAt) < scoutRouteCacheTTL && e.CachedAt.After(newest) {
+					newest = e.CachedAt
+					resp = e.Response
+				}
+			}
+		}
+	}
+	var specs []string
+	for _, cand := range resp.Candidates {
+		specs = append(specs, cand.CLI+"/"+cand.Model)
+	}
+	return specs
+}
+
+// scoutRouteProject is the project the work here belongs to, "" when that
+// isn't plain: routing works without one, so nothing about it fails.
+func (c *cli) scoutRouteProject(ctx context.Context) string {
+	ref := os.Getenv("WAYPOINT_PROJECT")
+	if ref != "" {
+		return ref
+	}
+	repo, inRepo := gitRepoHere()
+	if !inRepo {
+		return c.cfg.Project
+	}
+	if repo == "" {
+		return ""
+	}
+	raw, err := c.callCtx(ctx, "GET", "/api/v1/projects?repo="+url.QueryEscape(repo), nil)
+	var ps []scopeProject
+	if err != nil || json.Unmarshal(raw, &ps) != nil || len(ps) != 1 || ps[0].MatchedBy == "" {
+		return ""
+	}
+	return ps[0].Key
+}
+
+func scoutRouteCachePath() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "waypoint", "route-scout.json"), nil
+}
+
+func readScoutRouteCache() map[string]scoutRouteCacheEntry {
+	entries := map[string]scoutRouteCacheEntry{}
+	path, err := scoutRouteCachePath()
+	if err != nil {
+		return entries
+	}
+	raw, err := os.ReadFile(path) // #nosec G304 -- wp's own cache file
+	if err != nil || json.Unmarshal(raw, &entries) != nil {
+		return map[string]scoutRouteCacheEntry{}
+	}
+	return entries
+}
+
+// writeScoutRouteCache saves an answer; a cache that can't be written only
+// costs the next outage its memory.
+func writeScoutRouteCache(key string, resp scoutRouteResponse) {
+	path, err := scoutRouteCachePath()
+	if err != nil {
+		return
+	}
+	entries := readScoutRouteCache()
+	maps.DeleteFunc(entries, func(_ string, e scoutRouteCacheEntry) bool { return time.Since(e.CachedAt) >= scoutRouteCacheTTL })
+	entries[key] = scoutRouteCacheEntry{CachedAt: time.Now().UTC(), Response: resp}
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return
+	}
+	_ = writeFileAtomic(path, raw, 0o600)
 }

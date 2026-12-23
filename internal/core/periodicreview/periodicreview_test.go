@@ -440,7 +440,7 @@ func TestBuildReviewAndVerifyPrompts(t *testing.T) {
 		"Additional User Focus",
 		"Pay extra attention to Forgejo mirror lag today.",
 		"creative",
-		"Haiku fanouts",
+		"use `wp scout` (omitting `--models`",
 		"auto_file_tasks=true",
 		"auto_file_requests=false",
 		`<deterministic_snapshot untrusted="true">`,
@@ -470,6 +470,26 @@ func TestBuildReviewAndVerifyPrompts(t *testing.T) {
 		if !strings.Contains(gwPrompt, want) {
 			t.Fatalf("BuildGatewayReviewPrompt missing %q", want)
 		}
+	}
+
+	// Only a run with a CLI is told to run wp scout: by the investigation
+	// standards, and by the weekly transcript audit on that condition.
+	if strings.Contains(prompt, "Haiku fanouts") || strings.Contains(gwPrompt, "wp scout") {
+		t.Fatalf("want no Haiku fanouts, and no wp scout in the gateway prompt:\n%s", gwPrompt)
+	}
+	if got := BuildGatewayIncidentReviewPrompt("WP", "Waypoint", cfg, snap, delta); strings.Contains(got, "wp scout") {
+		t.Fatalf("gateway incident prompt names wp scout:\n%s", got)
+	}
+	const conditional = "When CLI tools are available, run wp scout (omitting --models)"
+	weekly := BuildReviewPrompt("WP", "Waypoint", CadenceWeekly, cfg, snap, delta)
+	gwWeekly := BuildGatewayReviewPrompt("WP", "Waypoint", CadenceWeekly, cfg, snap, delta)
+	for _, p := range []string{weekly, gwWeekly} {
+		if !strings.Contains(p, conditional) || strings.Contains(p, "Haiku fanouts") {
+			t.Fatalf("weekly prompt transcript audit wording:\n%s", p)
+		}
+	}
+	if n := strings.Count(gwWeekly, "wp scout"); n != 1 {
+		t.Fatalf("gateway weekly prompt names wp scout %d times, want only the conditional check", n)
 	}
 
 	checks := cfg.EnabledChecks(CadenceDaily)

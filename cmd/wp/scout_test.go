@@ -6,12 +6,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/scout"
 )
 
@@ -197,8 +205,8 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":120,"cache":{
 		t.Errorf("OPENCODE_CONFIG_CONTENT openllms options = %+v", opts)
 	}
 	modelsMap, _ := openllmsProv["models"].(map[string]any)
-	if _, ok := modelsMap["orcarouter/deepseek/deepseek-v4.1-flash-free"]; !ok {
-		t.Errorf("OPENCODE_CONFIG_CONTENT missing model registration for orcarouter/deepseek/deepseek-v4.1-flash-free: %+v", modelsMap)
+	if _, ok := modelsMap["free"]; !ok {
+		t.Errorf("OPENCODE_CONFIG_CONTENT missing model registration for free: %+v", modelsMap)
 	}
 
 	// 5. `wp scout ls`, `wp scout show`, `wp scout show --slice`, `wp scout check`.
@@ -886,5 +894,585 @@ echo '{"type":"step_finish","part":{"tokens":{"input":100,"output":20,"cache":{"
 	}
 	if !strings.Contains(envStr, `"baseURL":"https://gateway.example.test/v1"`) || !strings.Contains(envStr, `"apiKey":"file-key-secret"`) {
 		t.Errorf("OPENCODE_CONFIG_CONTENT missing key-file / LLM_GATEWAY_URL settings:\n%s", envStr)
+	}
+}
+
+// Auto-routing, setup-error failover and parent-session attribution of
+// `wp scout` (WP-2722, WP-ADR129).
+
+const scoutFakeFinding = `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"auth.go","start_line":2,"end_line":2,"quote":"func ValidateSessionToken(tok string) bool { return len(tok) >= 32 }"}],"claims":[],"leads":[],"not_checked":[]}`
+
+// scoutFakeClaude answers `claude auth status` as signed in, records a run's
+// args and env, and fails a run with $FAKE_CLAUDE_FAIL on stderr when it is set.
+const scoutFakeClaude = `#!/bin/sh
+case "$1" in auth) echo '{"loggedIn":true}'; exit 0;; esac
+echo "$@" > "$FAKE_CLAUDE_OUT/args"
+env > "$FAKE_CLAUDE_OUT/env"
+cat > /dev/null
+if [ -n "$FAKE_CLAUDE_FAIL" ]; then echo "$FAKE_CLAUDE_FAIL" >&2; exit 1; fi
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":` + scoutFakeFinding + `,"total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5}}'
+`
+
+const scoutFakeOpencode = `#!/bin/sh
+case "$*" in *"--help"*) echo "  --print-logs  print logs"; echo "  --format  format json"; exit 0;; esac
+echo "$@" > "$FAKE_OPENCODE_OUT/args"
+env > "$FAKE_OPENCODE_OUT/env"
+cat > /dev/null
+echo '{"type":"text","part":{"text":"{\"verdict\":\"CLEAN\",\"summary\":\"ok\",\"checked\":[{\"path\":\"auth.go\",\"start_line\":2,\"end_line\":2,\"quote\":\"func ValidateSessionToken(tok string) bool { return len(tok) >= 32 }\"}],\"claims\":[],\"leads\":[],\"not_checked\":[]}"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":8,"output":4,"cache":{"read":0}},"cost":0}}'
+`
+
+type scoutRouteEnv struct {
+	t           *testing.T
+	repo        string
+	manifest    string
+	home        string
+	claudeRec   string
+	opencodeRec string
+}
+
+// newScoutRouteEnv is a checkout, fake claude and opencode on PATH, OpenLLMs
+// configured, and a HOME and cache of its own, with no server yet.
+func newScoutRouteEnv(t *testing.T) *scoutRouteEnv {
+	t.Helper()
+	interactiveSession(t)
+	e := &scoutRouteEnv{t: t, repo: newGitRepo(t), home: t.TempDir(), claudeRec: t.TempDir(), opencodeRec: t.TempDir()}
+	writeFile(t, filepath.Join(e.repo, "auth.go"), "package demo\nfunc ValidateSessionToken(tok string) bool { return len(tok) >= 32 }\n")
+	gitOut(t, e.repo, "add", "auth.go")
+	gitOut(t, e.repo, "commit", "-q", "-m", "add auth")
+
+	t.Setenv("WP_SCOUT_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("HOME", e.home)
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("OPENLLMS_BASE_URL", "https://openllms.example.test")
+	t.Setenv("OPENLLMS_API_KEY", "test-openllms-secret")
+	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_PROJECT", "WP_TASK", "WP_SCOUT_PARENT_SESSION", "FAKE_CLAUDE_FAIL"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("FAKE_CLAUDE_OUT", e.claudeRec)
+	t.Setenv("FAKE_OPENCODE_OUT", e.opencodeRec)
+	passTestEnv(t, "FAKE_CLAUDE_OUT", "FAKE_OPENCODE_OUT", "FAKE_CLAUDE_FAIL")
+
+	bin := t.TempDir()
+	for name, script := range map[string]string{"claude": scoutFakeClaude, "opencode": scoutFakeOpencode} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	e.manifest = filepath.Join(t.TempDir(), "manifest.json")
+	writeFile(t, e.manifest, `{"goal":"g","slices":[{"id":"auth","kind":"probe","question":"Does it verify a signature?","paths":["auth.go"]}]}`)
+	return e
+}
+
+func (e *scoutRouteEnv) cachePath() string {
+	return filepath.Join(e.home, ".cache", "waypoint", "route-scout.json")
+}
+
+func (e *scoutRouteEnv) wp(args ...string) (int, string, string) {
+	e.t.Helper()
+	return runWPInDir(e.t, e.repo, args...)
+}
+
+// dryRun runs a dry `wp scout` and returns its parsed --json report.
+func (e *scoutRouteEnv) dryRun(args ...string) map[string]any {
+	e.t.Helper()
+	code, out, errOut := e.wp(append([]string{"scout", e.manifest, "--dry-run", "--json"}, args...)...)
+	if code != 0 {
+		e.t.Fatalf("scout --dry-run exit %d: out=%s err=%s", code, out, errOut)
+	}
+	assertNoQuotaFigures(e.t, out, errOut)
+	var rep map[string]any
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		e.t.Fatalf("parse dry-run JSON: %v\n%s", err, out)
+	}
+	return rep
+}
+
+func strs(v any) []string {
+	var out []string
+	list, _ := v.([]any)
+	for _, x := range list {
+		out = append(out, fmt.Sprint(x))
+	}
+	return out
+}
+
+// wantRoute checks a dry-run report's models and fallback ("" for none).
+func wantRoute(t *testing.T, rep map[string]any, models []string, fallback string) {
+	t.Helper()
+	if got := strs(rep["models"]); strings.Join(got, ",") != strings.Join(models, ",") {
+		t.Errorf("models = %v, want %v", got, models)
+	}
+	got, _ := rep["fallback"].(string)
+	if got != fallback {
+		t.Errorf("fallback = %q, want %q", got, fallback)
+	}
+}
+
+// assertNoQuotaFigures: routing never shows what the server weighed.
+func assertNoQuotaFigures(t *testing.T, outputs ...string) {
+	t.Helper()
+	for _, out := range outputs {
+		low := strings.ToLower(out)
+		for _, bad := range []string{"quota", "pace", "%", "73.5", "12.25", "41.5", "headroom", "used_pct"} {
+			if strings.Contains(low, bad) {
+				t.Errorf("output shows quota detail %q:\n%s", bad, out)
+			}
+		}
+	}
+}
+
+type scoutRouteServer struct {
+	*httptest.Server
+	mu      sync.Mutex
+	queries []string
+	mode    atomic.Int32 // 0 answer, 1 server error, 2 hang
+	// candidates is what the server resolves, as "cli/model".
+	candidates []string
+}
+
+const (
+	routeOK = iota
+	routeError
+	routeHang
+)
+
+func newScoutRouteServer(t *testing.T, candidates ...string) *scoutRouteServer {
+	t.Helper()
+	s := &scoutRouteServer{candidates: candidates}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/model-select/resolve":
+			s.mu.Lock()
+			s.queries = append(s.queries, r.URL.RawQuery)
+			cands := s.candidates
+			s.mu.Unlock()
+			switch s.mode.Load() {
+			case routeError:
+				http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+				return
+			case routeHang:
+				select {
+				case <-r.Context().Done():
+				case <-time.After(10 * time.Second):
+				}
+				return
+			}
+			var list []map[string]any
+			for _, c := range cands {
+				cli, model, _ := strings.Cut(c, "/")
+				list = append(list, map[string]any{"cli": cli, "model": model, "pool": cli, "family": cli, "headroom_pct": 41.5})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"role": "scout", "surface": "cli", "candidates": list, "reason_code": "ok",
+				"quota": map[string]any{"used_pct": 73.5, "pace_delta": -12.25},
+			})
+		case "/api/v1/projects":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(s.Close)
+	t.Setenv("WAYPOINT_SERVER", s.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	return s
+}
+
+func (s *scoutRouteServer) lastQuery(t *testing.T) map[string]string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queries) == 0 {
+		t.Fatalf("the server was never asked to resolve a route")
+	}
+	q := map[string]string{}
+	for _, kv := range strings.Split(s.queries[len(s.queries)-1], "&") {
+		k, v, _ := strings.Cut(kv, "=")
+		q[k] = v
+	}
+	return q
+}
+
+func (s *scoutRouteServer) asked() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.queries)
+}
+
+func TestScoutAutoRoutesFromServerAndFiltersByLocalReadiness(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	srv := newScoutRouteServer(t, "claude/haiku", "opencode/openllms/free")
+
+	// Confined by default: the server is asked for a confined scout route, the
+	// answer is cached, and a model on the other CLI becomes the fallback.
+	rep := e.dryRun()
+	wantRoute(t, rep, []string{"claude/haiku"}, "opencode/openllms/free")
+	q := srv.lastQuery(t)
+	if q["role"] != "scout" || q["surface"] != "cli" || q["confined"] != "true" {
+		t.Errorf("resolve query = %v, want role=scout surface=cli confined=true", q)
+	}
+	raw, err := os.ReadFile(e.cachePath())
+	if err != nil {
+		t.Fatalf("route cache not written at %s: %v", e.cachePath(), err)
+	}
+	if !strings.Contains(string(raw), "opencode") || !strings.Contains(string(raw), "cached_at") {
+		t.Errorf("route cache = %s", raw)
+	}
+
+	// --no-confine asks for the unconfined route.
+	rep = e.dryRun("--no-confine")
+	if q := srv.lastQuery(t); q["confined"] != "false" {
+		t.Errorf("--no-confine resolve query = %v, want confined=false", q)
+	}
+	wantRoute(t, rep, []string{"claude/haiku"}, "opencode/openllms/free")
+
+	// The text report names the route and nothing the server weighed.
+	code, out, errOut := e.wp("scout", e.manifest, "--dry-run")
+	if code != 0 || !strings.Contains(out, "Models: claude/haiku") || !strings.Contains(out, "Fallback: opencode/openllms/free") {
+		t.Errorf("dry-run text exit %d: out=%s err=%s", code, out, errOut)
+	}
+	assertNoQuotaFigures(t, out, errOut)
+
+	// The server's first choice leads whichever CLI it is on.
+	srv.mu.Lock()
+	srv.candidates = []string{"opencode/openllms/free", "claude/haiku"}
+	srv.mu.Unlock()
+	wantRoute(t, e.dryRun(), []string{"opencode/openllms/free"}, "claude/haiku")
+
+	// A candidate this machine can't run is passed over: openllms/free needs
+	// OpenLLMs configured, so the claude candidate leads and nothing falls back.
+	t.Setenv("OPENLLMS_BASE_URL", "")
+	t.Setenv("OPENLLMS_API_KEY", "")
+	wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "")
+
+	// Two models on one CLI give no cross-provider fallback.
+	t.Setenv("OPENLLMS_BASE_URL", "https://openllms.example.test")
+	t.Setenv("OPENLLMS_API_KEY", "test-openllms-secret")
+	srv.mu.Lock()
+	srv.candidates = []string{"claude/haiku", "claude/claude-haiku-5-5", "opencode/openllms/free"}
+	srv.mu.Unlock()
+	wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "opencode/openllms/free")
+}
+
+func TestScoutNamedModelsSkipRouting(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	srv := newScoutRouteServer(t, "claude/haiku", "opencode/openllms/free")
+
+	rep := e.dryRun("--models", "deepseek")
+	wantRoute(t, rep, []string{"opencode/openllms/free"}, "")
+	// Models in the manifest count too.
+	writeFile(t, e.manifest, `{"goal":"g","models":["haiku"],"slices":[{"id":"auth","kind":"probe","question":"q","paths":["auth.go"]}]}`)
+	wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "")
+	// A named fallback is kept and not replaced by the routed one.
+	writeFile(t, e.manifest, `{"goal":"g","slices":[{"id":"auth","kind":"probe","question":"q","paths":["auth.go"]}]}`)
+	wantRoute(t, e.dryRun("--fallback", "deepseek"), []string{"claude/haiku"}, "opencode/openllms/free")
+	if n := srv.asked(); n != 1 {
+		t.Errorf("only the run that named no model should ask the server, got %d asks", n)
+	}
+}
+
+func TestScoutAutoRouteSurvivesServerOutage(t *testing.T) {
+	// The server prefers claude/haiku, so the cache, which keeps that, differs
+	// from the local defaults (openllms/free first, claude/haiku as a fallback).
+	prime := func(t *testing.T) (*scoutRouteEnv, *scoutRouteServer) {
+		e := newScoutRouteEnv(t)
+		srv := newScoutRouteServer(t, "claude/haiku", "opencode/openllms/free")
+		wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "opencode/openllms/free")
+		return e, srv
+	}
+	local := func(t *testing.T, e *scoutRouteEnv) {
+		wantRoute(t, e.dryRun(), []string{"opencode/openllms/free"}, "claude/haiku")
+	}
+
+	t.Run("server error uses the fresh cache", func(t *testing.T) {
+		e, srv := prime(t)
+		srv.mode.Store(routeError)
+		wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "opencode/openllms/free")
+	})
+	t.Run("unreachable server uses the fresh cache", func(t *testing.T) {
+		e, srv := prime(t)
+		srv.Close()
+		wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "opencode/openllms/free")
+	})
+	t.Run("timeout uses the fresh cache", func(t *testing.T) {
+		e, srv := prime(t)
+		srv.mode.Store(routeHang)
+		start := time.Now()
+		wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "opencode/openllms/free")
+		if d := time.Since(start); d > 8*time.Second {
+			t.Errorf("a hung server held the run for %v", d)
+		}
+	})
+	t.Run("a stale cache is ignored", func(t *testing.T) {
+		e, srv := prime(t)
+		srv.mode.Store(routeError)
+		raw, err := os.ReadFile(e.cachePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := map[string]scoutRouteCacheEntry{}
+		if err := json.Unmarshal(raw, &entries); err != nil || len(entries) == 0 {
+			t.Fatalf("route cache %s: %v", raw, err)
+		}
+		for k, ent := range entries {
+			ent.CachedAt = time.Now().Add(-scoutRouteCacheTTL - time.Minute)
+			entries[k] = ent
+		}
+		raw, _ = json.Marshal(entries)
+		if err := os.WriteFile(e.cachePath(), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		local(t, e)
+	})
+	t.Run("an outage with no cache uses openllms/free then claude/haiku", func(t *testing.T) {
+		e := newScoutRouteEnv(t)
+		srv := newScoutRouteServer(t, "claude/haiku")
+		srv.mode.Store(routeError)
+		local(t, e)
+		// Without OpenLLMs configured, claude/haiku is what's left.
+		t.Setenv("OPENLLMS_BASE_URL", "")
+		t.Setenv("OPENLLMS_API_KEY", "")
+		wantRoute(t, e.dryRun(), []string{"claude/haiku"}, "")
+	})
+	t.Run("a cache for another server is not used", func(t *testing.T) {
+		e, srv := prime(t)
+		srv.Close()
+		other := newScoutRouteServer(t, "claude/haiku")
+		other.mode.Store(routeError)
+		local(t, e)
+	})
+	t.Run("no server configured routes locally", func(t *testing.T) {
+		e := newScoutRouteEnv(t)
+		local(t, e)
+	})
+	t.Run("nothing runnable here is an error naming the way out", func(t *testing.T) {
+		e := newScoutRouteEnv(t)
+		t.Setenv("PATH", t.TempDir())
+		code, _, errOut := e.wp("scout", e.manifest, "--dry-run", "--json")
+		if code == 0 || !strings.Contains(errOut, "--models") {
+			t.Errorf("expected a no-model error mentioning --models, got code=%d err=%q", code, errOut)
+		}
+	})
+}
+
+// A failed call of a routed model that is signed out fails over to the routed
+// fallback on the other CLI, end to end.
+func TestScoutAutoRouteFailsOverOnSetupError(t *testing.T) {
+	for _, phrase := range []string{"Not logged in · Please run /login", "Error: authentication required", "Invalid API key"} {
+		t.Run(phrase, func(t *testing.T) {
+			e := newScoutRouteEnv(t)
+			newScoutRouteServer(t, "claude/haiku", "opencode/openllms/free")
+			t.Setenv("FAKE_CLAUDE_FAIL", phrase)
+
+			code, out, errOut := e.wp("scout", e.manifest, "--no-dedup", "--json")
+			if code != 0 {
+				t.Fatalf("scout exit %d: out=%s err=%s", code, out, errOut)
+			}
+			assertNoQuotaFigures(t, errOut)
+			var b scout.Bundle
+			if err := json.Unmarshal([]byte(out), &b); err != nil {
+				t.Fatalf("parse bundle: %v\n%s", err, out)
+			}
+			if len(b.Slices) != 1 {
+				t.Fatalf("want 1 slice, got %+v", b.Slices)
+			}
+			sr := b.Slices[0]
+			if sr.Status != scout.StatusOK || sr.Model != "opencode/openllms/free" || sr.FallbackFrom != "claude/haiku" {
+				t.Errorf("slice = status %q model %q fallback_from %q (err %q), want ok on opencode/openllms/free from claude/haiku", sr.Status, sr.Model, sr.FallbackFrom, sr.Error)
+			}
+			if _, err := os.Stat(filepath.Join(e.opencodeRec, "args")); err != nil {
+				t.Errorf("the fallback CLI never ran: %v", err)
+			}
+		})
+	}
+}
+
+// A sign-in or key problem is recorded as a setup error (not a generic
+// failure), so a batch without --fallback reports it as one.
+func TestScoutCLIRunnerClassifiesSetupErrors(t *testing.T) {
+	for phrase, setup := range map[string]bool{
+		"Not logged in · Please run /login": true,
+		"authentication required":           true,
+		"unauthorized":                      true,
+		"model exploded":                    false,
+	} {
+		e := newScoutRouteEnv(t)
+		t.Setenv("FAKE_CLAUDE_FAIL", phrase)
+		code, out, errOut := e.wp("scout", e.manifest, "--models", "haiku", "--no-dedup", "--json")
+		// A batch whose only slice failed exits non-zero but still prints its bundle.
+		var b scout.Bundle
+		if err := json.Unmarshal([]byte(out), &b); err != nil || len(b.Slices) != 1 {
+			t.Fatalf("%q: scout exit %d, bundle: %v\nout=%s err=%s", phrase, code, err, out, errOut)
+		}
+		want := scout.StatusError
+		if setup {
+			want = scout.StatusSetupError
+		}
+		if got := b.Slices[0].Status; got != want {
+			t.Errorf("%q: status = %q, want %q (err %q)", phrase, got, want, b.Slices[0].Error)
+		}
+	}
+}
+
+func scoutEnvLines(t *testing.T, path, name string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the CLI never ran: %v", err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(l, name+"=") {
+			lines = append(lines, l)
+		}
+	}
+	return lines
+}
+
+// Scouts count toward the task of the session that launched them, but never
+// carry WP_TASK: a session started with it takes over the parent's run.
+func TestScoutPassesParentSessionAndNeverTheTask(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-code")
+	t.Setenv("WAYPOINT_SESSION", "parent-sess")
+	t.Setenv("WP_TASK", "WP-9")
+	passTestEnv(t, "FAKE_CLAUDE_OUT")
+
+	code, out, errOut := e.wp("scout", e.manifest, "--models", "haiku", "--no-dedup", "--json")
+	if code != 0 {
+		t.Fatalf("scout exit %d: out=%s err=%s", code, out, errOut)
+	}
+	envFile := filepath.Join(e.claudeRec, "env")
+	if got := scoutEnvLines(t, envFile, "WP_SCOUT_PARENT_SESSION"); len(got) != 1 || got[0] != "WP_SCOUT_PARENT_SESSION=parent-sess" {
+		t.Errorf("child env WP_SCOUT_PARENT_SESSION = %v, want exactly parent-sess", got)
+	}
+	if got := scoutEnvLines(t, envFile, "WP_TASK"); len(got) != 0 {
+		t.Errorf("child env carries WP_TASK: %v", got)
+	}
+	if got := scoutEnvLines(t, envFile, "WAYPOINT_SESSION"); len(got) != 0 {
+		t.Errorf("child env carries the parent's WAYPOINT_SESSION: %v", got)
+	}
+
+	// A scout that runs wp scout itself hands on the session it was given, not its own.
+	t.Setenv("WP_SCOUT_PARENT_SESSION", "outer-sess")
+	t.Setenv("WAYPOINT_SESSION", "scout-own-sess")
+	if code, out, errOut = e.wp("scout", e.manifest, "--models", "haiku", "--no-dedup", "--json"); code != 0 {
+		t.Fatalf("nested scout exit %d: out=%s err=%s", code, out, errOut)
+	}
+	if got := scoutEnvLines(t, envFile, "WP_SCOUT_PARENT_SESSION"); len(got) != 1 || got[0] != "WP_SCOUT_PARENT_SESSION=outer-sess" {
+		t.Errorf("nested child env WP_SCOUT_PARENT_SESSION = %v, want exactly outer-sess", got)
+	}
+	if got := scoutEnvLines(t, envFile, "WP_TASK"); len(got) != 0 {
+		t.Errorf("nested child env carries WP_TASK: %v", got)
+	}
+}
+
+func TestJobEnvScoutParentSessionIsKeptOnce(t *testing.T) {
+	env := jobEnv(
+		[]string{"PATH=/bin", "WP_SCOUT_PARENT_SESSION=old", "WP_TASK=WP-9", "WAYPOINT_SESSION=s"},
+		map[string]string{"WP_SCOUT_PARENT_SESSION": "new"}, false)
+	var parent []string
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "WP_SCOUT_PARENT_SESSION":
+			parent = append(parent, kv)
+		case "WP_TASK", "WAYPOINT_SESSION":
+			t.Errorf("job env carries %s", kv)
+		}
+	}
+	if len(parent) != 1 || parent[0] != "WP_SCOUT_PARENT_SESSION=new" {
+		t.Errorf("WP_SCOUT_PARENT_SESSION entries = %v, want only =new", parent)
+	}
+	// Passed through when the job doesn't set its own.
+	env = jobEnv([]string{"WP_SCOUT_PARENT_SESSION=old"}, nil, false)
+	if !slices.Contains(env, "WP_SCOUT_PARENT_SESSION=old") {
+		t.Errorf("env = %v, want the inherited parent session", env)
+	}
+}
+
+// A scout's session reports who it works for, unless a runner follow-up
+// started it (WP-ADR129).
+func TestHookEventSpawnedByScoutParent(t *testing.T) {
+	interactiveSession(t)
+	var mu sync.Mutex
+	var spawned []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sessions/hook" {
+			var body struct {
+				Events []map[string]any `json:"events"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			for _, ev := range body.Events {
+				s, _ := ev["spawned_by"].(string)
+				spawned = append(spawned, s)
+			}
+			mu.Unlock()
+		}
+		_, _ = w.Write([]byte(`{"session":1}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-code")
+
+	for _, tc := range []struct{ name, followup, parent, want string }{
+		{"scout of a session", "", "parent-sess", core.ScoutSpawnedByPrefix + "parent-sess"},
+		{"padding is trimmed", "", "  parent-sess \n", core.ScoutSpawnedByPrefix + "parent-sess"},
+		{"a follow-up wins", "42", "parent-sess", "42"},
+		{"neither", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WAYPOINT_FOLLOWUP", tc.followup)
+			t.Setenv("WP_SCOUT_PARENT_SESSION", tc.parent)
+			mu.Lock()
+			spawned = nil
+			mu.Unlock()
+			c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{harness.EventUserPromptSubmit} {
+				_, post := evalHookEvent(c, hookEventInput{SessionID: "scout-" + tc.name, HookEventName: name, Cwd: "/tmp", Prompt: "go"}, false)
+				if post != nil {
+					post()
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(spawned) == 0 {
+				t.Fatalf("no session event reached the server")
+			}
+			for _, got := range spawned {
+				if got != tc.want {
+					t.Errorf("spawned_by = %q, want %q", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// spawnedBy is what SessionStart reports too, which the prompt event shares.
+func TestSpawnedByPrefersFollowupOverScoutParent(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	for _, tc := range []struct {
+		env  map[string]string
+		want string
+	}{
+		{nil, ""},
+		{map[string]string{"WP_SCOUT_PARENT_SESSION": "p"}, core.ScoutSpawnedByPrefix + "p"},
+		{map[string]string{"WAYPOINT_FOLLOWUP": "7", "WP_SCOUT_PARENT_SESSION": "p"}, "7"},
+		{map[string]string{"WAYPOINT_FOLLOWUP": " ", "WP_SCOUT_PARENT_SESSION": "p"}, core.ScoutSpawnedByPrefix + "p"},
+	} {
+		if got := spawnedBy(env(tc.env)); got != tc.want {
+			t.Errorf("spawnedBy(%v) = %q, want %q", tc.env, got, tc.want)
+		}
 	}
 }

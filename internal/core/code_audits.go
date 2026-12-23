@@ -5199,6 +5199,18 @@ func (t *auditSpentTracker) noteUntil(now, until time.Time, ownerID int64, cli, 
 	}
 }
 
+// poolUntil is when the owner's cooldown on a quota pool (by its key, as
+// auditSpentPoolKey names it) ends, or the zero time when none is running.
+func (t *auditSpentTracker) poolUntil(now time.Time, ownerID int64, pool string) time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.until[auditSpentPoolMapKey{ownerID: ownerID, pool: pool}]
+	if !ok || !now.Before(e.until) {
+		return time.Time{}
+	}
+	return e.until
+}
+
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {
 	t.clearAt(time.Time{}, ownerID, cli, model)
 }
