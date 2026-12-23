@@ -581,14 +581,15 @@ func TestHookInstallSet(t *testing.T) {
 		{"SubagentStart", "claude-event", "", false, 5},
 		{"SubagentStop", "claude-event", "", true, 30},
 		{"SessionEnd", "claude-event", "", false, 2},
-		{"PreToolUse", "claude-nudge", "Bash|Read|Monitor", false, 2},
+		{"PostModelSwitch", "claude-event", "", false, 5},
+		{"PreToolUse", "claude-nudge", "", false, 2},
 	} {
 		g, h := entry(m, c.event, c.marker)
 		if h == nil {
 			t.Errorf("%s %s isn't installed", c.event, c.marker)
 			continue
 		}
-		if (c.matcher != "" && g["matcher"] != c.matcher) || (h["async"] == true) != c.async || h["timeout"] != c.timeout {
+		if (c.matcher != "" && g["matcher"] != c.matcher) || (c.matcher == "" && g["matcher"] != nil) || (h["async"] == true) != c.async || h["timeout"] != c.timeout {
 			t.Errorf("%s %s: matcher %v async %v timeout %v", c.event, c.marker, g["matcher"], h["async"], h["timeout"])
 		}
 	}

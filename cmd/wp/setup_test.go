@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/api"
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // The hook set has a version (hookSchema) that hooks compare to bring an
@@ -43,6 +44,9 @@ func TestHookSchemaFollowsTheHooks(t *testing.T) {
 	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4", 22: "153b8f9bfff8d9a4", 23: "dfb6e596d73f8bb4"}
 	if pinned[hookSchema] != got {
 		t.Errorf("the hooks changed (fingerprint %s): bump hookSchema to %d and pin %q to it here", got, hookSchema+1, got)
+	}
+	if gotSchema := harness.ByName("claude").SchemaVersion(); gotSchema != hookSchema {
+		t.Errorf("harness.ByName(\"claude\").SchemaVersion() = %d, want hookSchema (%d)", gotSchema, hookSchema)
 	}
 }
 

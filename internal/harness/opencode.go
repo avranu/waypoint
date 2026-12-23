@@ -214,6 +214,12 @@ func (opencodeAdapter) Encode(r Reply) []byte {
 		if r.StopReason != "" {
 			out["stopReason"] = r.StopReason
 		}
+		if r.Event == EventPreToolUse && r.Decision == "deny" {
+			out["decision"] = "deny"
+			if r.Reason != "" {
+				out["reason"] = r.Reason
+			}
+		}
 		b, _ := json.Marshal(out)
 		return append(b, '\n')
 	}

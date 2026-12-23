@@ -648,21 +648,23 @@ func TestStageHandoffEndedT3FreshSessionAndLapsedFallback(t *testing.T) {
 func TestMessageJobTransportFeatureRequiredAtClaimTime(t *testing.T) {
 	be := newBabysitEnv(t)
 	plainRunner, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
-		Name:     "box-no-transport",
-		Version:  "test",
-		Labels:   []string{"shared"},
-		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "codex"}},
-		Features: []string{FeatureMessageLane},
+		Name:        "box-no-transport",
+		Version:     "test",
+		Labels:      []string{"shared"},
+		AllowedDirs: []string{"/work/app"},
+		CLIs:        []RunnerCLI{{Name: "claude"}, {Name: "codex"}, {Name: "antigravity"}},
+		Features:    []string{FeatureMessageLane},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t3Runner, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
-		Name:     "box-with-t3",
-		Version:  "test",
-		Labels:   []string{"shared"},
-		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "codex"}},
-		Features: []string{FeatureMessageLane, FeatureT3Message},
+		Name:        "box-with-t3",
+		Version:     "test",
+		Labels:      []string{"shared"},
+		AllowedDirs: []string{"/work/app"},
+		CLIs:        []RunnerCLI{{Name: "claude"}, {Name: "codex"}, {Name: "antigravity"}},
+		Features:    []string{FeatureMessageLane, FeatureT3Message},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -721,5 +723,52 @@ func TestMessageJobTransportFeatureRequiredAtClaimTime(t *testing.T) {
 	}
 	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: tmuxRunner.ID, Wait: &zero}); err != nil || w.Job == nil || w.Job.ID != tmuxJob.ID {
 		t.Fatalf("FeatureTmuxMessage runner poll = (%+v, %v), want job #%d", w.Job, err, tmuxJob.ID)
+	}
+
+	// 3. Reconciled runnerFeatures and jobFeatureCol/jobFeatureColJ simultaneously
+	// support Model Watch FeatureTakeover + FeatureAutopilotT3 alongside
+	// FeatureT3Message and FeatureTmuxMessage (PR #885 + PR #875).
+	takeoverRunner, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:        "box-with-takeover-and-msg",
+		Version:     "test",
+		Labels:      []string{"shared"},
+		AllowedDirs: []string{"/work/app"},
+		CLIs:        []RunnerCLI{{Name: "claude"}, {Name: "codex"}, {Name: "antigravity"}},
+		Features:    []string{FeatureMessageLane, FeatureT3Message, FeatureTmuxMessage, FeatureAutopilotT3, FeatureTakeover},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantFeat := range []string{FeatureT3Message, FeatureTmuxMessage, FeatureAutopilotT3, FeatureTakeover} {
+		if !slices.Contains(takeoverRunner.Features, wantFeat) {
+			t.Fatalf("registered runner missing reconciled feature %q: %v", wantFeat, takeoverRunner.Features)
+		}
+	}
+	takeoverRaw, _ := json.Marshal(SessionJob{
+		Dir:        "/work/app",
+		Prompt:     "Take over after downgrade",
+		T3Provider: "antigravity",
+		Takeover:   true,
+	})
+	takeoverJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobSession,
+		OwnerID: be.admin.User.ID,
+		Label:   "shared",
+		Input:   takeoverRaw,
+		Timeout: 120,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob(takeover): %v", err)
+	}
+	// Runners without FeatureTakeover/FeatureAutopilotT3 must not claim the takeover job.
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: plainRunner.ID, Wait: &zero}); err != nil || w.Job != nil {
+		t.Fatalf("plain runner claimed takeover job: job=%+v err=%v", w.Job, err)
+	}
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: t3Runner.ID, Wait: &zero}); err != nil || w.Job != nil {
+		t.Fatalf("t3-message-only runner claimed takeover job: job=%+v err=%v", w.Job, err)
+	}
+	// The reconciled runner claims the takeover job cleanly.
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: takeoverRunner.ID, Wait: &zero}); err != nil || w.Job == nil || w.Job.ID != takeoverJob.ID {
+		t.Fatalf("takeover runner poll = (%+v, %v), want job #%d", w.Job, err, takeoverJob.ID)
 	}
 }

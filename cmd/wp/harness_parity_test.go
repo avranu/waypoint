@@ -1146,3 +1146,165 @@ func TestAudit5680Fixes(t *testing.T) {
 		t.Errorf("kitRes.AntigravitySkills = %v, want [ralph]", kitRes.AntigravitySkills)
 	}
 }
+
+// TestHarnessParityDowngradeStopReconciliation verifies cross-PR reconciliation
+// between WP-2682 (harness parity) and WP-2694 (Model Watch downgrade stops):
+//  1. A DowngradeStop returned on Stop is never overwritten by applyProtectedDiffStop
+//     into a Decision:"continue" continuation on any non-Claude harness.
+//  2. An active local downgrade stop blocks unwatched PreToolUse tools (e.g. Glob/MCP)
+//     across all non-Claude harnesses (Antigravity, Codex, Gemini CLI, OpenCode),
+//     sets a deferred stop for Antigravity PreInvocation, and emits decision:"deny"
+//     for OpenCode's tool.execute.before hook.
+func TestHarnessParityDowngradeStopReconciliation(t *testing.T) {
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	t.Setenv("WAYPOINT_RUNNER_READ_ONLY", "")
+
+	// Server that always answers Stop and UserPromptSubmit with an active DowngradeStop.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/sessions/hook" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(hookReply{
+			DowngradeStop: &core.HookDowngradeDirective{
+				DowngradeID:   42,
+				Action:        "takeover",
+				FromModel:     "claude-opus-5-6",
+				ToModel:       "claude-opus-4-8",
+				TakeoverModel: "antigravity/gemini-4-neon",
+				Reason:        "model downgraded during turn",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	// Create a git repo with an edited protected path so applyProtectedDiffStop
+	// would emit Decision:"continue" if not guarded by !rep.StopTurn.
+	repo := initProtectedTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".github", "workflows", "ci.yml"), []byte("name: modified\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, h := range []string{"antigravity", "codex", "gemini-cli", "opencode"} {
+		t.Run(h, func(t *testing.T) {
+			c := &cli{
+				dir: t.TempDir(),
+				cfg: Config{Server: srv.URL, Token: "test-tok"},
+			}
+			sess := "dg-parity-" + h
+			adapter := harness.ByName(h)
+
+			// 1. Stop hook with dirty protected diff + server DowngradeStop must NOT
+			// be overwritten into a protected-diff continuation.
+			var stopPayload []byte
+			switch h {
+			case "antigravity":
+				stopPayload, _ = json.Marshal(map[string]any{
+					"conversationId": sess,
+					"hookEventName":  "Stop",
+					"cwd":            repo,
+				})
+			case "gemini-cli":
+				stopPayload, _ = json.Marshal(map[string]any{
+					"session_id":      sess,
+					"hook_event_name": "AfterAgent",
+					"cwd":             repo,
+				})
+			default:
+				stopPayload, _ = json.Marshal(map[string]any{
+					"session_id":      sess,
+					"hook_event_name": "Stop",
+					"cwd":             repo,
+				})
+			}
+			var stopOut bytes.Buffer
+			hookRun(c, adapter, harness.KindStop, bytes.NewReader(stopPayload), &stopOut, false)
+			gotStop := stopOut.String()
+			if strings.Contains(gotStop, "protected") {
+				t.Errorf("%s Stop overwrote DowngradeStop with protected-diff continuation: %s", h, gotStop)
+			}
+			switch h {
+			case "codex", "gemini-cli":
+				if !strings.Contains(gotStop, `"continue":false`) || !strings.Contains(gotStop, "claude-opus-5-6") {
+					t.Errorf("%s Stop expected continue:false with downgrade stopReason, got: %s", h, gotStop)
+				}
+			case "opencode":
+				if !strings.Contains(gotStop, `"stop":true`) || !strings.Contains(gotStop, "claude-opus-5-6") {
+					t.Errorf("%s Stop expected stop:true with downgrade stopReason, got: %s", h, gotStop)
+				}
+			case "antigravity":
+				if strings.Contains(gotStop, `"decision":"continue"`) {
+					t.Errorf("antigravity Stop must not continue on DowngradeStop: %s", gotStop)
+				}
+			}
+
+			// 2. Active downgrade stop persisted by Stop above must block even an
+			// unwatched PreToolUse tool (Glob / custom MCP tool) on every harness.
+			var preToolPayload []byte
+			switch h {
+			case "antigravity":
+				preToolPayload, _ = json.Marshal(map[string]any{
+					"conversationId": sess,
+					"hookEventName":  "PreToolUse",
+					"cwd":            repo,
+					"toolCall": map[string]any{
+						"name": "mcp_custom_tool",
+						"args": map[string]any{"q": "test"},
+					},
+				})
+			case "gemini-cli":
+				preToolPayload, _ = json.Marshal(map[string]any{
+					"session_id":      sess,
+					"hook_event_name": "BeforeTool",
+					"cwd":             repo,
+					"tool_name":       "mcp_custom_tool",
+					"tool_input":      map[string]any{"q": "test"},
+				})
+			default:
+				preToolPayload, _ = json.Marshal(map[string]any{
+					"session_id":      sess,
+					"hook_event_name": "PreToolUse",
+					"cwd":             repo,
+					"tool_name":       "Glob",
+					"tool_input":      map[string]any{"pattern": "*.go"},
+				})
+			}
+			var preOut bytes.Buffer
+			hookRun(c, adapter, harness.KindPreTool, bytes.NewReader(preToolPayload), &preOut, false)
+			gotPre := preOut.String()
+			if !strings.Contains(gotPre, "claude-opus-5-6") {
+				t.Errorf("%s PreToolUse on unwatched tool did not enforce active downgrade stop: %s", h, gotPre)
+			}
+			switch h {
+			case "antigravity":
+				if !strings.Contains(gotPre, `"decision":"deny"`) {
+					t.Errorf("antigravity PreToolUse expected decision:deny, got: %s", gotPre)
+				}
+				// Next mid-turn PreInvocation must terminate immediately via deferred stop.
+				preInvPayload, _ := json.Marshal(map[string]any{
+					"conversationId": sess,
+					"hookEventName":  "PreInvocation",
+					"cwd":            repo,
+					"lastUserInput":  "keep going",
+					"invocationNum":  1,
+				})
+				c.rememberHarnessTurn(sess, promptDigest("keep going"), harness.Event{InvocationNum: 0})
+				var invOut bytes.Buffer
+				hookRun(c, adapter, harness.KindPreInvocation, bytes.NewReader(preInvPayload), &invOut, false)
+				if !strings.Contains(invOut.String(), `"terminationBehavior":"terminate"`) {
+					t.Errorf("antigravity PreInvocation after PreToolUse downgrade stop did not terminate: %s", invOut.String())
+				}
+			case "opencode":
+				if !strings.Contains(gotPre, `"decision":"deny"`) || !strings.Contains(gotPre, `"stop":true`) {
+					t.Errorf("opencode PreToolUse expected both decision:deny and stop:true, got: %s", gotPre)
+				}
+			case "codex", "gemini-cli":
+				if !strings.Contains(gotPre, `"continue":false`) {
+					t.Errorf("%s PreToolUse expected continue:false, got: %s", h, gotPre)
+				}
+			}
+		})
+	}
+}
