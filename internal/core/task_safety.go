@@ -959,7 +959,15 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if curReason != "" {
 			detail += ": " + strings.TrimSuffix(curReason, ".")
 		}
-		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+		t.emit(&Event{
+			Kind:      EvProjectUpdated,
+			ProjectID: i.ProjectID,
+			IssueID:   i.ID,
+			IssueKey:  i.Key,
+			Field:     "safety_released",
+			New:       SafetyReleased,
+			Data:      map[string]any{"hash": in.hash},
+		})
 		t.audit(AuditEntry{Action: "safety.release", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
 			Target: i.Key, URL: "/issue/" + i.Key, Detail: detail, About: about})
 		return nil

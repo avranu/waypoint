@@ -193,12 +193,17 @@ const (
 	armedReconcileMax   = 30
 )
 
-// CheckArmedHeads reads armed open pull requests that nothing has refreshed
-// for ten minutes from the forge, oldest first: a missed push webhook would
-// otherwise leave one on an old head for hours (WP-163).
+// CheckArmedHeads reads armed or merge-subscribed open pull requests that
+// nothing has refreshed for ten minutes from the forge, oldest first: a missed
+// push or merge webhook would otherwise leave one stale for hours (WP-163, WP-2737).
 func (s *Service) CheckArmedHeads(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ?
-		ORDER BY updated_at LIMIT ?`, s.nowMS()-armedReconcileEvery.Milliseconds(), armedReconcileMax)
+	s.expirePRMergeSubscriptions(ctx)
+	nowMS := s.nowMS()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests
+		WHERE ((state = 'open' AND armed_at IS NOT NULL)
+		       OR (state IN ('open', 'draft') AND EXISTS (SELECT 1 FROM pr_merge_subscriptions ms WHERE ms.pr_id = pull_requests.id AND ms.state = ? AND ms.expires_at > ?)))
+		  AND updated_at < ?
+		ORDER BY updated_at LIMIT ?`, PRMergeSubWaiting, nowMS, nowMS-armedReconcileEvery.Milliseconds(), armedReconcileMax)
 	if err != nil {
 		return
 	}

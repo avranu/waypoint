@@ -289,3 +289,49 @@ func TestPRLogRunnerFault(t *testing.T) {
 		t.Errorf("text:\n%s", out)
 	}
 }
+
+func TestCLIPRWaitNotify(t *testing.T) {
+	e := newEnv(t)
+	me := e.login()
+	prRepo(t, e, me)
+	gitRepo(t, "git@git.example.com:robin/waypoint.git")
+
+	// Flag validation errors.
+	if out, code := e.run("pr", "wait", "3", "--notify", "--merge"); code == 0 || !strings.Contains(out, "--notify and --merge can't be combined") {
+		t.Fatalf("--notify --merge: exit %d %q", code, out)
+	}
+	if out, code := e.run("pr", "wait", "3", "--cancel"); code == 0 || !strings.Contains(out, "--cancel requires --notify") {
+		t.Fatalf("--cancel without --notify: exit %d %q", code, out)
+	}
+	if out, code := e.run("pr", "wait", "3", "-m", "note"); code == 0 || !strings.Contains(out, "-m requires --notify") {
+		t.Fatalf("-m without --notify: exit %d %q", code, out)
+	}
+
+	// Set agent session + T3 thread headers via env so POST /notify registers and binds the session.
+	t.Setenv("WAYPOINT_MACHINE", "box")
+	t.Setenv("ANTIGRAVITY_AGENT", "1")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "agy-cli-notify-1")
+	t.Setenv("T3CODE_THREAD_ID", "thr-cli-notify-1")
+
+	out, code := e.run("pr", "wait", "3", "--notify", "-m", "Rebase Slice 2")
+	if code != 0 || !strings.Contains(out, "Subscribed: T3 thread thr-cli-notify-1 will be woken when robin/waypoint#3 merges") {
+		t.Fatalf("pr wait --notify: exit %d %q", code, out)
+	}
+
+	// JSON mode returns structured subscription payload.
+	jout, code := e.run("pr", "wait", "3", "--notify", "--json")
+	var sub prMergeSubResult
+	if code != 0 || json.Unmarshal([]byte(jout), &sub) != nil || sub.State != "waiting" || sub.T3ThreadID != "thr-cli-notify-1" || sub.Note != "Rebase Slice 2" {
+		t.Fatalf("pr wait --notify --json: exit %d %q (%+v)", code, jout, sub)
+	}
+
+	// Cancel subscription.
+	cout, code := e.run("pr", "wait", "3", "--notify", "--cancel")
+	if code != 0 || !strings.Contains(cout, "Cancelled merge notification for robin/waypoint#3.") {
+		t.Fatalf("pr wait --notify --cancel: exit %d %q", code, cout)
+	}
+	cout2, code := e.run("pr", "wait", "3", "--notify", "--cancel")
+	if code != 0 || !strings.Contains(cout2, "No active merge notification for robin/waypoint#3.") {
+		t.Fatalf("second cancel: exit %d %q", code, cout2)
+	}
+}

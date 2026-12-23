@@ -29,6 +29,8 @@ func (s *Server) shippingRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/pulls/{id}/failed-checks", a(s.failedChecks))
 	mux.HandleFunc("GET /api/v1/pulls/{id}/logs", a(s.pullLogs))
 	mux.HandleFunc("GET /api/v1/pulls/{id}/wait", a(s.waitPull))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/notify", a(s.subscribePRMerge))
+	mux.HandleFunc("DELETE /api/v1/pulls/{id}/notify", a(s.unsubscribePRMerge))
 	mux.HandleFunc("POST /api/v1/pulls/{id}/merge", a(s.mergePull))
 	mux.HandleFunc("DELETE /api/v1/pulls/{id}/merge", a(s.disarmPull))
 	mux.HandleFunc("PATCH /api/v1/pulls/{id}", a(s.editPull))
@@ -235,6 +237,33 @@ func (s *Server) waitPull(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	timeout := time.Duration(queryInt(r, "timeout", 0)) * time.Second
 	return s.svc.WaitPullRequest(r.Context(), actorFrom(r), id, core.PRWaitInput{Timeout: timeout, Head: r.URL.Query().Get("head")})
+}
+
+// subscribePRMerge registers an event-driven PR-merge wakeup subscription for
+// the caller's session/T3 thread (WP-2737).
+func (s *Server) subscribePRMerge(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in core.PRMergeNotifyInput
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.SubscribePRMerge(r.Context(), actorFrom(r), id, in)
+}
+
+// unsubscribePRMerge cancels the caller's active PR-merge wakeup subscription (WP-2737).
+func (s *Server) unsubscribePRMerge(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	cancelled, err := s.svc.UnsubscribePRMerge(r.Context(), actorFrom(r), id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"cancelled": cancelled}, nil
 }
 
 func (s *Server) mergePull(w http.ResponseWriter, r *http.Request) (any, error) {

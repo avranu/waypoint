@@ -316,6 +316,9 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		if state != SessionEnded && waiting && state == SessionWorking && stopped.Valid {
 			state = SessionIdle
 		}
+		if state != SessionEnded && t3Thread != "" && effState == SessionIdle {
+			state = SessionIdle
+		}
 		if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
 			skip("the session is " + state + " (a working agent reads it at its next stop; an ended one at its next start)")
 			return false
@@ -691,25 +694,47 @@ const repostNewsScanMax = 200
 // grow without bound, nor keep live idle sessions after them from their news.
 func (s *Service) repostQueuedNews(ctx context.Context) {
 	now := s.nowMS()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
-		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
-		AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
+	endedCutoff := now - sessionEndedAfter.Milliseconds()
+	idleCutoff := now - sessionIdleAfter.Milliseconds()
+	repostCutoff := now - repostNewsAfter.Milliseconds()
+	afterID := s.repostNewsAfterID.Load()
+	const eligibleSessionSQL = `x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
 		AND x.left_alone_at IS NULL
 		AND (
-			((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
+			((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR (x.t3_thread_id != '' AND x.last_seen_at <= ?)))
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id != '')
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
-		)
+		)`
+	// #nosec G202 -- decidedStates is a package constant of fixed request state names.
+	query := `SELECT sid FROM (
+		SELECT m.session_id AS sid FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
+		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
+		AND ` + eligibleSessionSQL + `
 		AND m.created_at < ?
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%'
+			OR m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%')
 		AND m.session_id > ?
-		GROUP BY m.session_id
-		ORDER BY m.session_id ASC LIMIT ?`,
-		SessionEnded, now-sessionEndedAfter.Milliseconds(),
-		SessionIdle, SessionWorking,
-		SessionIdle, SessionWorking, now-sessionIdleAfter.Milliseconds(),
-		now-repostNewsAfter.Milliseconds(),
-		s.repostNewsAfterID.Load(), repostNewsScanMax)
+		UNION
+		SELECT r.session_id AS sid FROM requests r JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.delivered_at IS NULL AND r.batch_until IS NULL AND r.via = ''
+		AND r.decided_at IS NOT NULL AND r.decided_at < ?
+		AND r.followup != 'never'
+		AND r.decision NOT IN ('auto', 'session')
+		AND (r.kind != 'permission' OR r.blocking = 1)
+		AND r.state IN ('` + strings.Join(decidedStates, "','") + `')
+		AND ` + eligibleSessionSQL + `
+		AND r.session_id > ?
+	) ORDER BY sid ASC LIMIT ?`
+	rows, err := s.db.R.QueryContext(ctx, query,
+		SessionEnded, endedCutoff,
+		SessionIdle, SessionWorking, idleCutoff,
+		SessionIdle, SessionWorking, idleCutoff,
+		repostCutoff, afterID,
+		repostCutoff,
+		SessionEnded, endedCutoff,
+		SessionIdle, SessionWorking, idleCutoff,
+		SessionIdle, SessionWorking, idleCutoff,
+		afterID, repostNewsScanMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "queued news to post again", "err", err)
 		return

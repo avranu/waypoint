@@ -2264,8 +2264,6 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 	}
 	if applyChange && tmp != nil {
 		s.applyChange(ctx, actor, tmp.ID, in.ApplyPath)
-	} else if tmp != nil {
-		s.tellDecision(ctx, id)
 	}
 	return s.GetRequest(ctx, actor, strconv.FormatInt(id, 10), 0)
 }

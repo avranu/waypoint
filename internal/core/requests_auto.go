@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -397,26 +398,73 @@ func (s *Service) NotifyAutoQuestions(ctx context.Context) {
 }
 
 // tellDecision hands a decision made in the web to the agent's session
-// (WP-D22) by way of its batch (WP-209): when it sits idle and its person's
-// runner on that machine can post to its inbox socket, the agent starts a
-// turn with the answer, instead of finding it at its next prompt. An answer
-// it is blocked on goes within minutes; others go with its next wake-up, or
-// just before its prompt cache cools. The request counts as delivered while
-// the job runs, so a prompt that arrives with it doesn't repeat it; if the
-// job fails it is undelivered again, for the hooks.
+// (WP-D22) by way of its batch (WP-209) or directly to a bound T3 thread
+// (WP-2737): when a session is bound to a T3 thread, a person's waking decision
+// wakes the thread immediately rather than waiting for prompt-cache or 24h cold
+// batching; when the asking session has ended, a live successor session in the
+// same worktree or bound to the same issue receives the decision once.
 func (s *Service) tellDecision(ctx context.Context, id int64) {
 	list, err := s.loadRequests(ctx, SystemActor(), true, `r.id = ?`, id)
 	if err != nil || len(list) == 0 {
 		return
 	}
 	r := list[0]
-	if !r.sessionID.Valid || r.DeliveredAt != nil || !slices.Contains(decidedStates, r.State) || r.Via != "" || !r.wakes() {
+	if r.DeliveredAt != nil || !slices.Contains(decidedStates, r.State) || r.Via != "" || !r.wakes() {
 		return
 	}
-	s.batchOrTell(ctx, r.sessionID.Int64, 0, r.Blocking, func(until int64) error {
-		_, err := s.db.W.ExecContext(ctx, `UPDATE requests SET batch_until = ? WHERE id = ? AND delivered_at IS NULL`, until, id)
-		return err
-	})
+	if r.sessionID.Valid && s.sessionLiveForWakeup(ctx, r.sessionID.Int64) {
+		sid := r.sessionID.Int64
+		if s.sessionHasT3Thread(ctx, sid) {
+			s.releaseBatchWaiting(ctx, sid, true)
+			return
+		}
+		s.batchOrTell(ctx, sid, 0, r.Blocking, func(until int64) error {
+			_, err := s.db.W.ExecContext(ctx, `UPDATE requests SET batch_until = ? WHERE id = ? AND delivered_at IS NULL`, until, id)
+			return err
+		})
+		return
+	}
+	successorID := s.findRequestSuccessorSession(ctx, r)
+	if successorID == 0 {
+		return
+	}
+	body := DecisionsText([]*Request{r})
+	if strings.TrimSpace(body) == "" {
+		return
+	}
+	var fromBy int64
+	if r.DecidedBy != nil && r.DecidedBy.ID > 0 {
+		fromBy = r.DecidedBy.ID
+	}
+	stepKey := fmt.Sprintf("request:%d:decided", r.ID)
+	now := s.nowMS()
+	queued := false
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE id = ? AND delivered_at IS NULL`, now, r.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		mres, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages
+			(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
+			VALUES (?, ?, ?, ?, ?, 0, '', NULL)`,
+			successorID, body, stepKey, nullUser(fromBy), now)
+		if err != nil {
+			return err
+		}
+		if mn, _ := mres.RowsAffected(); mn > 0 {
+			queued = true
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "request decision successor wakeup", "request", r.ID, "session", successorID, "err", err)
+		return
+	}
+	if queued {
+		s.releaseBatchWaiting(ctx, successorID, true)
+	}
 }
 
 // decisionJobFinished (the request_decision jobs before WP-209): a
