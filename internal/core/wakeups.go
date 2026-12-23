@@ -268,20 +268,20 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	var cli, cliName, machine, state, agent, cwd, rawT3, rawPane string
 	var user, lastSeen int64
-	var stopped sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, cli, machine, state, user_id, agent, cwd, stopped_at, last_seen_at, t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ?`, sessionID).
-		Scan(&cli, &cliName, &machine, &state, &user, &agent, &cwd, &stopped, &lastSeen, &rawT3, &rawPane); err != nil {
+	var stopped, endedAt sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, cli, machine, state, user_id, agent, cwd, stopped_at, ended_at, last_seen_at, t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&cli, &cliName, &machine, &state, &user, &agent, &cwd, &stopped, &endedAt, &lastSeen, &rawT3, &rawPane); err != nil {
 		return false
 	}
 	nowMS := s.nowMS()
-	effState := sessionState(state, lastSeen, nowMS)
-	if effState == SessionEnded {
-		state = SessionEnded
-	}
 	cliName = strings.ToLower(strings.TrimSpace(cliName))
 	isNonClaude := cliName != "" && cliName != "claude"
 	t3Thread := cleanT3ThreadID(rawT3)
 	tmuxPane := cleanTmuxPane(rawPane)
+	effState := sessionState(state, lastSeen, nowMS)
+	if endedAt.Valid || state == SessionEnded || !sessionWithinWakeupWindow(lastSeen, nowMS, t3Thread != "") {
+		state = SessionEnded
+	}
 	if isNonClaude {
 		if state == SessionEnded {
 			skip("the session is ended")
@@ -314,9 +314,6 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		}
 	} else {
 		if state != SessionEnded && waiting && state == SessionWorking && stopped.Valid {
-			state = SessionIdle
-		}
-		if state != SessionEnded && t3Thread != "" && effState == SessionIdle {
 			state = SessionIdle
 		}
 		if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
@@ -695,13 +692,15 @@ const repostNewsScanMax = 200
 func (s *Service) repostQueuedNews(ctx context.Context) {
 	now := s.nowMS()
 	endedCutoff := now - sessionEndedAfter.Milliseconds()
+	t3Cutoff := now - t3WakeupAfter.Milliseconds()
 	idleCutoff := now - sessionIdleAfter.Milliseconds()
 	repostCutoff := now - repostNewsAfter.Milliseconds()
 	afterID := s.repostNewsAfterID.Load()
-	const eligibleSessionSQL = `x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
+	const eligibleSessionSQL = `x.ended_at IS NULL AND x.state != ?
+		AND ((x.t3_thread_id != '' AND x.last_seen_at > ?) OR x.last_seen_at > ?)
 		AND x.left_alone_at IS NULL
 		AND (
-			((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR (x.t3_thread_id != '' AND x.last_seen_at <= ?)))
+			((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id != '')
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
 		)`
@@ -726,13 +725,13 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 		AND r.session_id > ?
 	) ORDER BY sid ASC LIMIT ?`
 	rows, err := s.db.R.QueryContext(ctx, query,
-		SessionEnded, endedCutoff,
-		SessionIdle, SessionWorking, idleCutoff,
+		SessionEnded, t3Cutoff, endedCutoff,
+		SessionIdle, SessionWorking,
 		SessionIdle, SessionWorking, idleCutoff,
 		repostCutoff, afterID,
 		repostCutoff,
-		SessionEnded, endedCutoff,
-		SessionIdle, SessionWorking, idleCutoff,
+		SessionEnded, t3Cutoff, endedCutoff,
+		SessionIdle, SessionWorking,
 		SessionIdle, SessionWorking, idleCutoff,
 		afterID, repostNewsScanMax)
 	if err != nil {

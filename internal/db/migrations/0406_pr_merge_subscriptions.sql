@@ -7,7 +7,6 @@ CREATE TABLE pr_merge_subscriptions (
     pr_id        INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE,
     session_id   INTEGER NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
     user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    t3_thread_id TEXT    NOT NULL DEFAULT '',
     note         TEXT    NOT NULL DEFAULT '',
     state        TEXT    NOT NULL DEFAULT 'waiting',
     created_at   INTEGER NOT NULL,

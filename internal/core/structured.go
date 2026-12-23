@@ -1535,7 +1535,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 			if cur.Blind {
 				failMsg = fmt.Sprintf("Deliverable %q was not accepted on %s and the workflow is stopped. Run `wp stage status %s`; if human direction is needed, use `wp request ask` with concrete options (ship branch, revise approach, or drop) and branch/test status — never an empty unblock ask.", cur.StageName, iss.Key, iss.Key)
 			}
-			s.deliverStageMessageFrom(ctx, actor, iss, cur, failMsg, fmt.Sprintf("stage:%d:failed", cur.ID))
+			s.deliverStageMessage(ctx, iss, cur, failMsg, fmt.Sprintf("stage:%d:failed", cur.ID))
 			if iss.Reporter.ID > 0 {
 				s.notifyURL(ctx, iss.Reporter.ID, nil, NotifyAutopilot, fmt.Sprintf("Structured stage failed on %s", iss.Key), reason, "/issue/"+iss.Key)
 			}
@@ -1558,7 +1558,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 		if err := s.stages.RecordOutcome(ctx, actor, iss.ID, decID, "", 1, len(findings)); err != nil {
 			s.log.WarnContext(ctx, "structured stage: record review metrics", "issue", iss.Key, "err", err)
 		}
-		s.deliverStageHandoffFrom(ctx, actor, p, iss, cur, len(runs), true)
+		s.deliverStageHandoff(ctx, p, iss, cur, len(runs), true)
 		return &StageFinishResult{
 			Stage: &cur,
 			Message: fmt.Sprintf("Stage %q review found %d issue(s); returned for revision (round %d/%d).",
@@ -1719,14 +1719,14 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			}
 			// Notify the old authoring session that its handoff succeeded so it doesn't stall (2525.5).
 			handoffNote := fmt.Sprintf("Stage %q on %s passed and was handed off to %s agent for the next stage. Your part is complete.", cur.StageName, iss.Key, nextStage.StageAgent)
-			s.deliverStageMessageFrom(ctx, actor, iss, cur, handoffNote, fmt.Sprintf("stage:%d:handoff", cur.ID))
+			s.deliverStageMessage(ctx, iss, cur, handoffNote, fmt.Sprintf("stage:%d:handoff", cur.ID))
 			return &StageFinishResult{
 				Stage:     &cur,
 				NextStage: nextStage,
 				Message:   fmt.Sprintf("Stage %q complete; advanced to %q for %s agent.", cur.StageName, nextStage.StageName, nextStage.StageAgent),
 			}, nil
 		}
-		s.deliverStageHandoffFrom(ctx, actor, p, iss, *nextStage, len(runs), false)
+		s.deliverStageHandoff(ctx, p, iss, *nextStage, len(runs), false)
 		return &StageFinishResult{
 			Stage:     &cur,
 			NextStage: nextStage,
@@ -1736,7 +1736,7 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 	// Last stage passed (e.g. ship disabled or final stage reviewed): wake the
 	// waiting session so it ships the completed work instead of stalling (2507.4).
 	doneMsg := fmt.Sprintf("Stage %q passed verification. All structured stages are complete — run `wp ship -m \"what you did\" --summary \"your reply\"` for %s.", cur.StageName, iss.Key)
-	s.deliverStageMessageFrom(ctx, actor, iss, cur, doneMsg, fmt.Sprintf("stage:%d:complete", cur.ID))
+	s.deliverStageMessage(ctx, iss, cur, doneMsg, fmt.Sprintf("stage:%d:complete", cur.ID))
 	return &StageFinishResult{
 		Stage:   &cur,
 		Message: fmt.Sprintf("Stage %q complete; ready to ship via `wp ship`.", cur.StageName),
@@ -2054,25 +2054,44 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 }
 
 // resolveLiveStageSession returns the live session bound to stage, falling back
-// to the issue's newest live session and rebinding structured_stage_runs.session_id
-// if the previously bound session ended (e.g. after reconnect or /clear) (2525.7, WP-2737).
+// to the issue's newest live session (preferring the original author's user_id
+// so a collaborator's session never hijacks the stage) and rebinding
+// structured_stage_runs.session_id if the previously bound session ended (2525.7, WP-2737, Audit 5839.2).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
+	var origUserID int64
 	if stage.SessionID != nil && *stage.SessionID > 0 {
-		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil && x != nil && x.EndedAt == nil && x.State != SessionEnded && !sessionLeftAlone(ctx, s.db.R, x.ID) {
-			return x
+		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil && x != nil {
+			origUserID = x.userID
+			if s.sessionLiveForWakeup(ctx, x.ID) {
+				return x
+			}
 		}
 	}
-	cutoff := now - sessionEndedAfter.Milliseconds()
+	endedCutoff := now - sessionEndedAfter.Milliseconds()
+	t3Cutoff := now - t3WakeupAfter.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
+		WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
+		ORDER BY CASE WHEN ? > 0 AND user_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
+		iss.ID, SessionEnded, t3Cutoff, endedCutoff, origUserID, origUserID)
+	if err != nil {
+		return nil
+	}
 	var fallbackID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
-		WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 1`,
-		iss.ID, SessionEnded, cutoff).Scan(&fallbackID); err != nil || fallbackID == 0 {
+	for rows.Next() {
+		var sid, uid int64
+		if rows.Scan(&sid, &uid) == nil && s.sessionCanSeeIssue(ctx, uid, iss.ProjectID, iss.ID) {
+			fallbackID = sid
+			break
+		}
+	}
+	rows.Close()
+	if fallbackID == 0 {
 		return nil
 	}
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, fallbackID), now)
-	if err != nil || x == nil || x.EndedAt != nil || x.State == SessionEnded {
+	if err != nil || x == nil || !s.sessionLiveForWakeup(ctx, x.ID) {
 		return nil
 	}
 	if stage.ID > 0 {
@@ -2089,10 +2108,6 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 // deliverStageHandoff delivers the blind stage prompt (or Reflexion revision
 // prompt) to the active session, respecting FreshSession and Blind (C5, 2465.1, 2465.2, 2465.3, 2525.7).
 func (s *Service) deliverStageHandoff(ctx context.Context, p *Project, iss *Issue, stage StructuredStageRun, totalStages int, isRevision bool) {
-	s.deliverStageHandoffFrom(ctx, nil, p, iss, stage, totalStages, isRevision)
-}
-
-func (s *Service) deliverStageHandoffFrom(ctx context.Context, actor *Actor, p *Project, iss *Issue, stage StructuredStageRun, totalStages int, isRevision bool) {
 	prompt := stages.BuildStagePrompt(stage, iss.Key, totalStages)
 	x := s.resolveLiveStageSession(ctx, iss, stage)
 	if x == nil {
@@ -2136,14 +2151,10 @@ func (s *Service) deliverStageHandoffFrom(ctx context.Context, actor *Actor, p *
 		prompt += "\nThis deliverable continues in your current session: check its inputs (plan, branch, code) afresh instead of relying on what you remember.\n"
 	}
 	stepKey := fmt.Sprintf("stage:%d:r%d:%s", stage.ID, stage.ReviewRound, stage.State)
-	s.deliverStageMessageFrom(ctx, actor, iss, stage, prompt, stepKey)
+	s.deliverStageMessage(ctx, iss, stage, prompt, stepKey)
 }
 
 func (s *Service) deliverStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) {
-	s.deliverStageMessageFrom(ctx, nil, iss, stage, body, stepKey)
-}
-
-func (s *Service) deliverStageMessageFrom(ctx context.Context, actor *Actor, iss *Issue, stage StructuredStageRun, body, stepKey string) {
 	x := s.resolveLiveStageSession(ctx, iss, stage)
 	if x == nil {
 		s.log.WarnContext(ctx, "structured stage: no live session for message", "issue", iss.Key, "stage", stage.StageID)
@@ -2156,14 +2167,13 @@ func (s *Service) deliverStageMessageFrom(ctx context.Context, actor *Actor, iss
 		return
 	}
 	sessionID := x.ID
-	var createdBy any
-	if isDirectPerson(actor) {
-		createdBy = actor.ID()
-	}
 	now := s.nowMS()
+	// Stage prompts and status notices are Waypoint-generated (and may embed
+	// agent-written Reflexion notes), so created_by must stay NULL (FromPerson=false;
+	// Audit 5839.3) and never lift quota-guard stops or disarm command guards.
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		_, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
-			VALUES (?,?,?,?,?,0,'',NULL)`, sessionID, body, stepKey, createdBy, now)
+			VALUES (?,?,?,NULL,?,0,'',NULL)`, sessionID, body, stepKey, now)
 		return err
 	}); err != nil {
 		s.log.WarnContext(ctx, "structured stage: queue session prompt", "session", sessionID, "stage", stage.ID, "err", err)

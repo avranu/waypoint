@@ -33,8 +33,8 @@ func TestSubscriptionOrder(t *testing.T) {
 	}
 	got = append(got, "after: "+strings.Join(batch, " "))
 	want := []string{
-		"notices (private): deliverNotification alignmentEvaluate[" + EvAlignmentEvaluate + "]",
-		"live (every): hub prWait stackParentMerged prMergeNotify[" + EvPRActivity + "]",
+		"notices (private): deliverNotification alignmentEvaluate[" + EvAlignmentEvaluate + "] prMergeNotify[" + evPRStateEnded + "]",
+		"live (every): hub prWait stackParentMerged",
 		"notify (visible): notifyFor",
 		"react (visible): renumberOnPR[" + EvPRUpdated + "] repoPushed[" + EvRepoPushed + "] kitPush[" + EvRepoPushed + "] resumeSessions[" + EvAgentsResumed + "] dropUserTranscripts[" + EvUserDeleted + "] refreshKit[" + EvKitSourceSet + "] checkReviewHealth[" + EvReviewLoopRecorded + "] urgentFromLink addPermissionRule backfillEstimates[" + EvProjectUpdated + "] autoEstimateAndTitle[" + EvIssueCreated + "] autoRelate[" + EvIssueCreated + "] followUpsByFiles[" + EvExternalPRMerged + "] autoScreen autoScreenRequest[" + EvRequestCreated + "," + EvRequestUpdated + "] deliverWebhooks pushIssueState[" + EvIssueStatus + "] pushComment[" + EvIssueCommented + "] pushCommentChange runRepoHook prAudit prChurn prOverlap[" + EvPRActivity + "," + EvIssueLinked + "," + EvIssueUpdated + "," + EvRequestUpdated + "] babysitEvent parkAnswered heldAnswered crossFiled leftover workLog checkSettled reviewAudit stageAudit[" + EvCodeAudit + "] fanout goalDrift mergeOrder objective requestReview[" + EvRequestCreated + "," + EvRequestUpdated + "] requestWakeup[" + EvRequestUpdated + "] safetyWakeup[" + EvProjectUpdated + "] stageWakeup[" + EvStructuredStage + "]",
 		"after: afterDispatch automations",

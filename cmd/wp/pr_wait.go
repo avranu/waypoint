@@ -287,7 +287,7 @@ type prMergeSubResult struct {
 }
 
 func (c *cli) cmdPRWaitNotify(sf scopeFlags, pos []string, repo string, cancel bool, note string) error {
-	closed := false
+	closed, subscribed, merged := 0, 0, 0
 	err := c.eachPR(sf, pos, repo, true, func(d *prDetail, _ []byte) error {
 		if cancel {
 			raw, err := c.call("DELETE", fmt.Sprintf("/api/v1/pulls/%d/notify", d.ID), nil)
@@ -317,8 +317,13 @@ func (c *cli) cmdPRWaitNotify(sf scopeFlags, pos []string, repo string, cancel b
 		if err := jsonInto(raw, &sub); err != nil {
 			return err
 		}
-		if sub.State == "already_closed" {
-			closed = true
+		switch sub.State {
+		case "already_closed":
+			closed++
+		case "already_merged":
+			merged++
+		default:
+			subscribed++
 		}
 		return c.emit(raw, func() string {
 			switch sub.State {
@@ -342,7 +347,7 @@ func (c *cli) cmdPRWaitNotify(sf scopeFlags, pos []string, repo string, cancel b
 	if err != nil {
 		return err
 	}
-	if closed {
+	if closed > 0 && subscribed == 0 && merged == 0 {
 		return exitCode(waitExitClosed)
 	}
 	return nil

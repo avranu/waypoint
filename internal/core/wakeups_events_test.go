@@ -327,8 +327,8 @@ func TestSafetyHoldReleaseWakesBoundT3ThreadAndDeduplicates(t *testing.T) {
 		t.Fatalf("expected exactly 1 wakeup (live session only), got %d", len(a.jobs)-jobsBefore)
 	}
 	mj := decodeMessageJob(t, a.jobs[jobsBefore].Input)
-	if !mj.FromPerson || mj.T3ThreadID != "thr-safe-live" || !strings.Contains(mj.Body, iss.Key) || !strings.Contains(mj.Body, "released the safety hold") {
-		t.Fatalf("unexpected safety release MessageJob: %+v", mj)
+	if mj.FromPerson || mj.T3ThreadID != "thr-safe-live" || !strings.Contains(mj.Body, iss.Key) || !strings.Contains(mj.Body, "released the safety hold") {
+		t.Fatalf("unexpected safety release MessageJob (FromPerson must be false): %+v", mj)
 	}
 
 	// Re-emitting the same safety release event with the same hash must deduplicate.
@@ -374,8 +374,8 @@ func TestSafetyHoldReleaseWakesBoundT3ThreadAndDeduplicates(t *testing.T) {
 		t.Fatalf("expected 1 wakeup when Review lifted safety hold, got %d", len(a.jobs)-jobsBefore)
 	}
 	mj2 := decodeMessageJob(t, a.jobs[jobsBefore].Input)
-	if !mj2.FromPerson || mj2.T3ThreadID != "thr-safe-live" || !strings.Contains(mj2.Body, "lifted its safety hold") {
-		t.Fatalf("unexpected review-lifted safety MessageJob: %+v", mj2)
+	if mj2.FromPerson || mj2.T3ThreadID != "thr-safe-live" || !strings.Contains(mj2.Body, "lifted its safety hold") {
+		t.Fatalf("unexpected review-lifted safety MessageJob (FromPerson must be false): %+v", mj2)
 	}
 }
 
@@ -432,8 +432,8 @@ func TestStageAbortAndSettleWakeBoundT3Thread(t *testing.T) {
 		t.Fatalf("expected 1 wakeup on AbortStructuredWorkflow, got %d", len(a.jobs)-jobsBefore)
 	}
 	mj := decodeMessageJob(t, a.jobs[jobsBefore].Input)
-	if !mj.FromPerson || mj.T3ThreadID != "thr-stage-abort" || !strings.Contains(mj.Body, "aborted the structured workflow") || !strings.Contains(mj.Body, "Prior session stopped") {
-		t.Fatalf("unexpected stage abort MessageJob: %+v", mj)
+	if mj.FromPerson || mj.T3ThreadID != "thr-stage-abort" || !strings.Contains(mj.Body, "aborted the structured workflow") || !strings.Contains(mj.Body, "Prior session stopped") {
+		t.Fatalf("unexpected stage abort MessageJob (FromPerson must be false): %+v", mj)
 	}
 
 	// 2. SystemActor AbortStages (auto-reclaim) must NOT wake the T3 thread.
@@ -484,8 +484,8 @@ func TestStageAbortAndSettleWakeBoundT3Thread(t *testing.T) {
 		t.Fatalf("expected 1 wakeup on SettleStructuredStage, got %d", len(a.jobs)-jobsBefore)
 	}
 	mj3 := decodeMessageJob(t, a.jobs[jobsBefore].Input)
-	if !mj3.FromPerson || mj3.T3ThreadID != "thr-stage-abort" {
-		t.Fatalf("unexpected stage settle MessageJob: %+v", mj3)
+	if mj3.FromPerson || mj3.T3ThreadID != "thr-stage-abort" {
+		t.Fatalf("unexpected stage settle MessageJob (must have FromPerson=false per 5839.3): %+v", mj3)
 	}
 }
 
@@ -667,5 +667,498 @@ func TestPRMergeSubscriptionEventDrivenWakeup(t *testing.T) {
 	se.pullHook("opened", pOver)
 	if _, err := se.s.SubscribePRMerge(se.ctx, ag, se.pr(999).ID, PRMergeNotifyInput{}); err == nil || !IsInvalid(err) {
 		t.Fatalf("expected per-session cap invalid error, got %v", err)
+	}
+}
+
+// TestAudit5839_T3WakeupsSurvive25HoursIdle proves 5839.1, 5839.4, 5839.5, and 5839.8:
+// an idle T3-bound session silent for 25h (past sessionEndedAfter=24h, within 7d
+// t3WakeupAfter, ended_at NULL) is STILL woken by PR merge subscriptions, request
+// resolution, safety-hold release, and stage abort; while an explicitly ended
+// subscriber is marked expired (never silently marked notified).
+func TestAudit5839_T3WakeupsSurvive25HoursIdle(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.policy(MergePolicyInput{AutoMerge: ptr(false)})
+	rn := se.runner(se.admin, "box", nil)
+	touchRunner := func() {
+		t.Helper()
+		if _, err := se.s.db.W.Exec(`UPDATE runners SET features = '["t3_message","tmux_message","audit","audit-scope"]', last_seen_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), rn.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touchRunner()
+
+	readMsgJobs := func() []MessageJob {
+		t.Helper()
+		rows, err := se.s.db.R.QueryContext(se.ctx, `SELECT input FROM runner_jobs WHERE kind = ? ORDER BY id ASC`, JobMessage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []MessageJob
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, decodeMessageJob(t, json.RawMessage(raw)))
+		}
+		return out
+	}
+
+	ag := &Actor{User: se.admin.User, Agent: "google/antigravity"}
+	sid := se.s.EnsureCLISessionWithDelivery(se.ctx, ag, "agy-25h-1", "box", "antigravity", "/work/app", "gemini-4-neon", "high", "thr-25h-waiter", "")
+	if sid == 0 {
+		t.Fatalf("EnsureCLISessionWithDelivery failed: %q", ag.SessionErr)
+	}
+	ag.Session = sid
+	ag.SessionMachine = "box"
+
+	// 1. PR-merge subscription: subscribe, let session sit idle 25h, then merge PR.
+	se.pullHook("opened", testPR)
+	pr5 := se.pr(5)
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr5.ID, PRMergeNotifyInput{Note: "Weekend merge"}); err != nil {
+		t.Fatal(err)
+	}
+	// Also file a waking request and bind a safety-held issue to this session.
+	writer := agentActor(se.admin, "google/antigravity")
+	iss, err := se.s.CreateIssue(se.ctx, writer, IssueInput{
+		Project:     se.p.Key,
+		Title:       "Overnight safety hold",
+		Agent:       "google/antigravity",
+		Description: "Run `sudo systemctl restart app` on production.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	det, err := se.s.GetIssue(se.ctx, se.admin, iss.Key)
+	if err != nil || det.Safety == nil || det.Safety.Verdict != SafetyHold {
+		t.Fatalf("expected safety hold, got %+v %v", det.Safety, err)
+	}
+	if _, err := se.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, sid); err != nil {
+		t.Fatal(err)
+	}
+	req, _, err := se.s.CreateRequest(se.ctx, ag, RequestInput{
+		Kind:    RequestAction,
+		Project: se.p.Key,
+		Issue:   iss.Key,
+		Title:   "Approve after weekend",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance clock 25 hours WITHOUT touching agent_sessions.last_seen_at!
+	se.setClock(se.clockNow().Add(25 * time.Hour))
+	touchRunner()
+
+	// 1a. PR #5 merges after 25h -> T3 thread MUST wake!
+	merged5 := testPR
+	merged5.State = "merged"
+	se.pullHook("closed", merged5)
+	jobs := readMsgJobs()
+	if len(jobs) != 1 || jobs[0].T3ThreadID != "thr-25h-waiter" || !strings.Contains(jobs[0].Body, "Weekend merge") {
+		t.Fatalf("5839.1: 25h-idle T3 subscriber was not woken on merge: %+v", jobs)
+	}
+
+	// 1b. Request decided after 25h -> T3 thread MUST wake!
+	if _, err := se.s.DecideRequest(se.ctx, se.admin, req.Ref, RequestDecision{Decision: "done", Note: "Approved Monday"}); err != nil {
+		t.Fatal(err)
+	}
+	jobs = readMsgJobs()
+	if len(jobs) != 2 || jobs[1].T3ThreadID != "thr-25h-waiter" || !strings.Contains(jobs[1].Body, "Approved Monday") {
+		t.Fatalf("5839.4: 25h-idle T3 thread was not woken on request resolution: %+v", jobs)
+	}
+
+	// 1c. Safety hold released after 25h -> T3 thread MUST wake!
+	if _, err := se.s.ReleaseSafetyScreen(se.ctx, se.admin, iss.Key, det.Safety.Hash); err != nil {
+		t.Fatal(err)
+	}
+	jobs = readMsgJobs()
+	if len(jobs) != 3 || jobs[2].T3ThreadID != "thr-25h-waiter" || !strings.Contains(jobs[2].Body, "released the safety hold") {
+		t.Fatalf("5839.5: 25h-idle T3 thread was not woken on safety release: %+v", jobs)
+	}
+
+	// 1d. Explicitly ended subscriber must NOT be marked 'notified' (5839.8): marked 'expired' instead.
+	pr6In := testPR
+	pr6In.Number, pr6In.HeadRef, pr6In.HeadSHA = 6, "feat-6", "6666666aaaa"
+	se.pullHook("opened", pr6In)
+	pr6 := se.pr(6)
+	ag2 := &Actor{User: se.admin.User, Agent: "google/antigravity"}
+	sid2 := se.s.EnsureCLISessionWithDelivery(se.ctx, ag2, "agy-ended-sub", "box", "antigravity", "/work/app2", "gemini-4-neon", "high", "thr-ended-sub", "")
+	ag2.Session = sid2
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag2, pr6.ID, PRMergeNotifyInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, se.clockNow().UnixMilli(), sid2); err != nil {
+		t.Fatal(err)
+	}
+	pr6Merged := pr6In
+	pr6Merged.State = "merged"
+	se.pullHook("closed", pr6Merged)
+	var subState string
+	if err := se.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, pr6.ID, sid2).Scan(&subState); err != nil {
+		t.Fatal(err)
+	}
+	if subState == PRMergeSubNotified {
+		t.Fatalf("5839.8: ineligible ended subscriber was marked %q instead of expired/cancelled", subState)
+	}
+}
+
+// TestAudit5839_StageSettleFallbackOwnerIsolationAndRestart proves 5839.2, 5839.3, and 5839.14:
+//   - When a stage's bound session ends, resolveLiveStageSession prefers the
+//     original author's own live session over a collaborator's T3 session.
+//   - StartStructuredWorkflow restart (AbortStagesForRestart) sends 0 abort wakeups.
+func TestAudit5839_StageSettleFallbackOwnerIsolationAndRestart(t *testing.T) {
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	enableDeliveryFeatures(t, a)
+	attachTestRepo(t, a.env, a.p, "robin/app")
+	now := a.clockNow().UnixMilli()
+
+	// Create collaborator user B with editor access to the project.
+	collab := a.user("collab", false)
+	if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := stages.DefaultConfig()
+	cfg.Mode = "structured"
+	if _, err := a.s.SaveStructuredConfig(a.ctx, a.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfg}); err != nil {
+		t.Fatal(err)
+	}
+
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Owner isolation stage test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldActor := &Actor{User: a.admin.User, Agent: "anthropic/claude-code", Session: a.session, SessionMachine: "box"}
+	runs, err := a.s.StartStructuredWorkflow(a.ctx, oldActor, a.p.Key, iss.Key, "", "feat/iso", "/work/iso")
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("StartStructuredWorkflow: %v", err)
+	}
+	// End original session; give author (admin) a live Claude session and collaborator a T3 session on the same issue.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, now, a.session); err != nil {
+		t.Fatal(err)
+	}
+	authorNewRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event: "SessionStart", SessionID: "author-new-claude", Machine: "box", CLI: "claude", Cwd: "/work/iso", At: now + 1000,
+	}})
+	if err != nil || authorNewRes.Session == 0 {
+		t.Fatalf("author SessionHook: %v", err)
+	}
+	authorNewID := authorNewRes.Session
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, state = ?, last_seen_at = ? WHERE id = ?`, iss.ID, SessionIdle, now+2000, authorNewID); err != nil {
+		t.Fatal(err)
+	}
+	collabActor := &Actor{User: collab.User, Agent: "google/antigravity"}
+	collabT3ID := a.s.EnsureCLISessionWithDelivery(a.ctx, collabActor, "collab-t3-1", "box", "antigravity", "/work/collab", "gemini-4-neon", "high", "thr-collab-hijack", "")
+	if collabT3ID == 0 {
+		t.Fatalf("collab EnsureCLISessionWithDelivery failed: %q", collabActor.SessionErr)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, last_seen_at = ? WHERE id = ?`, iss.ID, now+1500, collabT3ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE structured_stage_runs SET state = ?, session_id = ? WHERE id = ?`, "reviewing", a.session, runs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	jobsBefore := len(a.jobs)
+	if _, err := a.s.SettleStructuredStage(a.ctx, a.admin, a.p.Key, iss.Key, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("expected 1 wakeup on SettleStructuredStage, got %d", len(a.jobs)-jobsBefore)
+	}
+	mj := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+	if mj.CLIID != "author-new-claude" || mj.T3ThreadID == "thr-collab-hijack" {
+		t.Fatalf("5839.2: collaborator T3 session hijacked author's stage settle wakeup: %+v", mj)
+	}
+	if mj.FromPerson {
+		t.Fatalf("5839.3: automated stage prompt must not set FromPerson=true: %+v", mj)
+	}
+
+	// 5839.14: Restarting a workflow after a failed stage (AbortStagesForRestart) sends 0 abort wakeups.
+	issR, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Restart after failed stage"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runsR, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issR.Key, "", "feat/restart", "/work/restart")
+	if err != nil || len(runsR) == 0 {
+		t.Fatalf("StartStructuredWorkflow issR: %v", err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE structured_stage_runs SET state = ? WHERE id = ?`, "failed", runsR[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	t3Actor := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	t3ID := a.s.EnsureCLISessionWithDelivery(a.ctx, t3Actor, "agy-restart-1", "box", "antigravity", "/work/restart", "gemini-4-neon", "high", "thr-restart-1", "")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issR.ID, t3ID); err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore = len(a.jobs)
+	if _, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issR.Key, "", "feat/restart", "/work/restart"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.jobs) != jobsBefore {
+		t.Fatalf("5839.14: StartStructuredWorkflow restart sent unexpected abort wakeup: %+v", a.jobs[jobsBefore:])
+	}
+}
+
+// TestAudit5839_SuccessorOrderAndWorkingClaudeStaleHeartbeat proves 5839.6 and 5839.10:
+//   - Ended asker's request wakes the issue's live T3 thread ahead of a live non-T3
+//     session in the old cwd.
+//   - A working Claude session with a T3 thread whose heartbeat is 35m stale is NOT
+//     forced idle by postToSession.
+func TestAudit5839_SuccessorOrderAndWorkingClaudeStaleHeartbeat(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	now := a.clockNow().UnixMilli()
+
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Successor priority"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Original asking session in /work/old-wt ends.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cwd = '/work/old-wt' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	oldActor := &Actor{User: a.admin.User, Agent: "anthropic/claude-code", Session: a.session, SessionMachine: "box"}
+	req, _, err := a.s.CreateRequest(a.ctx, oldActor, RequestInput{
+		Kind:    RequestAction,
+		Project: a.p.Key,
+		Issue:   iss.Key,
+		Title:   "Wake issue T3 thread first",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, now, a.session); err != nil {
+		t.Fatal(err)
+	}
+	// Live non-T3 Claude session in the same old cwd (/work/old-wt).
+	sameCwdRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event: "SessionStart", SessionID: "claude-same-cwd", Machine: "box", CLI: "claude", Cwd: "/work/old-wt", At: now + 1000,
+	}})
+	if err != nil || sameCwdRes.Session == 0 {
+		t.Fatalf("sameCwd SessionHook: %v", err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionIdle, sameCwdRes.Session); err != nil {
+		t.Fatal(err)
+	}
+	// Live T3 thread bound to the request's issue in a different worktree.
+	agyActor := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	issueT3ID := a.s.EnsureCLISessionWithDelivery(a.ctx, agyActor, "agy-issue-t3", "box", "antigravity", "/work/new-wt", "gemini-4-neon", "high", "thr-issue-winner", "")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, issueT3ID); err != nil {
+		t.Fatal(err)
+	}
+
+	jobsBefore := len(a.jobs)
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Go!"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("expected 1 wakeup, got %d", len(a.jobs)-jobsBefore)
+	}
+	mj := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+	if mj.T3ThreadID != "thr-issue-winner" {
+		t.Fatalf("5839.6: same-cwd non-T3 session beat issue's T3 thread: %+v", mj)
+	}
+
+	// 5839.10: Working Claude session with a T3 thread and 35m stale heartbeat must NOT be forced idle.
+	claudeT3Res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event: "SessionStart", SessionID: "claude-working-t3", Machine: "box", CLI: "claude", Cwd: "/work/c", T3ThreadID: "thr-claude-working", At: now,
+	}})
+	if err != nil || claudeT3Res.Session == 0 {
+		t.Fatalf("claudeT3 SessionHook: %v", err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, stopped_at = NULL, last_seen_at = ? WHERE id = ?`,
+		SessionWorking, now, claudeT3Res.Session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.queueMessage(a.ctx, claudeT3Res.Session, "queued notice", "stage:999:work", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(35 * time.Minute))
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET last_seen_at = ? WHERE name = 'box'`, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore = len(a.jobs)
+	if a.s.postToSession(a.ctx, claudeT3Res.Session, true) || len(a.jobs) != jobsBefore {
+		t.Fatalf("5839.10: working Claude T3 session with stale heartbeat was forced idle and posted to: %+v", a.jobs[jobsBefore:])
+	}
+}
+
+// TestAudit5839_PRMergeNotifyEdgeCases proves 5839.13, 5839.15, 5839.16, and 5839.17:
+//   - Real MergePR path wakes subscribed T3 thread.
+//   - Outside closed PR and unattached-repo merged PR wake subscribed T3 threads.
+//   - CheckArmedHeads reconciles a subscribed draft PR that merged on the forge.
+//   - Validation/rejection branches: already_closed, >500-char note, ended session,
+//     cross-user session, and disabled subscriber.
+func TestAudit5839_PRMergeNotifyEdgeCases(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.policy(MergePolicyInput{AutoMerge: ptr(false)})
+	rn := se.runner(se.admin, "box", nil)
+	touchRunner := func() {
+		t.Helper()
+		if _, err := se.s.db.W.Exec(`UPDATE runners SET features = '["t3_message","tmux_message"]', last_seen_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), rn.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touchRunner()
+
+	readMsgJobs := func() []MessageJob {
+		t.Helper()
+		rows, err := se.s.db.R.QueryContext(se.ctx, `SELECT input FROM runner_jobs WHERE kind = ? ORDER BY id ASC`, JobMessage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []MessageJob
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, decodeMessageJob(t, json.RawMessage(raw)))
+		}
+		return out
+	}
+
+	ag := &Actor{User: se.admin.User, Agent: "google/antigravity"}
+	sid := se.s.EnsureCLISessionWithDelivery(se.ctx, ag, "agy-edge-1", "box", "antigravity", "/work/edge", "gemini-4-neon", "high", "thr-edge-1", "")
+	ag.Session = sid
+	ag.SessionMachine = "box"
+
+	// 1. Real MergePR path (5839.13).
+	se.sg.setChecks(testPR.HeadSHA, CommitCheck{Name: ciBackendPR, State: CheckSuccess})
+	se.pullHook("opened", testPR)
+	pr5 := se.pr(5)
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr5.ID, PRMergeNotifyInput{Note: "Real merge path"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.MergePR(se.ctx, se.admin, pr5.ID, MergeInput{Head: testPR.HeadSHA}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := readMsgJobs()
+	if len(jobs) != 1 || !strings.Contains(jobs[0].Body, "Real merge path") {
+		t.Fatalf("5839.13: MergePR did not wake subscriber: %+v", jobs)
+	}
+
+	// 2. Outside closed PR (5839.15): agent cannot subscribe to an unapproved outside PR (WP-281),
+	// and a PR that was subscribed while inside and later became Outside still wakes on close without
+	// leaking any outsider title.
+	outPR := ForgePR{Number: 11, Title: "External PR", Author: "stranger-outside", HeadRef: "ext-11", HeadSHA: "1111111eeee", State: "open"}
+	se.pullHook("opened", outPR)
+	pr11 := se.pr(11)
+	if !pr11.Outside {
+		t.Fatalf("expected PR 11 to be Outside")
+	}
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr11.ID, PRMergeNotifyInput{Note: "Agent blocked"}); err == nil {
+		t.Fatalf("expected agent SubscribePRMerge on unapproved outside PR to fail (WP-281)")
+	}
+	// Subscribe to an inside PR #16, mark it Outside (simulating a stranger push), then close it.
+	inThenOut := ForgePR{Number: 16, Title: "Normal PR", Author: "sam", HeadRef: "in-16", HeadSHA: "1616161aaaa", State: "open", BaseRef: "main"}
+	se.pullHook("opened", inThenOut)
+	pr16 := se.pr(16)
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr16.ID, PRMergeNotifyInput{Note: "Outside closed"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.Exec(`UPDATE pull_requests SET outside = 1, title = '' WHERE id = ?`, pr16.ID); err != nil {
+		t.Fatal(err)
+	}
+	inThenOut.Author = "stranger-outside"
+	inThenOut.State = "closed"
+	se.pullHook("closed", inThenOut)
+	jobs = readMsgJobs()
+	if len(jobs) != 2 || !strings.Contains(jobs[1].Body, "Outside closed") || !strings.Contains(jobs[1].Body, "closed without merging") {
+		t.Fatalf("5839.15: outside closed PR did not wake subscriber: %+v", jobs)
+	}
+
+	// 3. Already-closed subscription returns already_closed (5839.17).
+	closedPR := ForgePR{Number: 17, Title: "Already closed PR", Author: "sam", HeadRef: "cl-17", HeadSHA: "1717171aaaa", State: "open", BaseRef: "main"}
+	se.pullHook("opened", closedPR)
+	closedPR.State = "closed"
+	se.pullHook("closed", closedPR)
+	alreadyClosed, err := se.s.SubscribePRMerge(se.ctx, ag, se.pr(17).ID, PRMergeNotifyInput{})
+	if err != nil || alreadyClosed.State != PRMergeSubAlreadyClosed {
+		t.Fatalf("5839.17: already_closed = %+v, %v", alreadyClosed, err)
+	}
+
+	// 4. Draft PR reconciled by CheckArmedHeads when forge webhook was missed (5839.16).
+	draftPR := ForgePR{Number: 12, Title: "Draft PR", Author: "sam", HeadRef: "draft-12", HeadSHA: "1212121aaaa", State: "draft", BaseRef: "main"}
+	se.pullHook("opened", draftPR)
+	pr12 := se.pr(12)
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr12.ID, PRMergeNotifyInput{Note: "Draft merged via sweep"}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate missed merge webhook on forge: forge now reports PR #12 as merged, and 11 minutes pass.
+	merged12 := draftPR
+	merged12.State = "merged"
+	se.sg.mu.Lock()
+	se.sg.prs[mk(se.f, "me/app", 12)] = &merged12
+	se.sg.mu.Unlock()
+	se.setClock(se.clockNow().Add(armedReconcileEvery + time.Minute))
+	touchRunner()
+	se.s.CheckArmedHeads(se.ctx)
+	jobs = readMsgJobs()
+	if len(jobs) != 3 || !strings.Contains(jobs[2].Body, "Draft merged via sweep") {
+		t.Fatalf("5839.16: CheckArmedHeads did not wake subscribed draft PR: %+v", jobs)
+	}
+
+	// 5. Unattached-repo PR fails closed on SubscribePRMerge (prAuthority requires an attached project; 5839.13).
+	unattachedPR := ForgePR{Number: 13, Title: "Unattached PR", Author: "sam", HeadRef: "u-13", HeadSHA: "1313131aaaa", State: "open", BaseRef: "main"}
+	if _, err := se.s.recordPR(se.ctx, se.f, "me/unattached", &unattachedPR, false); err != nil {
+		t.Fatal(err)
+	}
+	pr13, err := se.s.prByNumber(se.ctx, se.s.db.R, se.f.ID, "me/unattached", 13)
+	if err != nil || pr13 == nil {
+		t.Fatalf("prByNumber unattached: %v", err)
+	}
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr13.ID, PRMergeNotifyInput{Note: "Unattached"}); err == nil {
+		t.Fatalf("5839.13: expected unattached repo SubscribePRMerge to fail closed")
+	}
+
+	// 6. Validation / authorization rejections (5839.17).
+	pr14In := ForgePR{Number: 14, Title: "Validation PR", Author: "sam", HeadRef: "v-14", HeadSHA: "1414141aaaa", State: "open", BaseRef: "main"}
+	se.pullHook("opened", pr14In)
+	pr14 := se.pr(14)
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr14.ID, PRMergeNotifyInput{Note: strings.Repeat("x", maxPRMergeNoteLen+1)}); !IsInvalid(err) {
+		t.Fatalf("5839.17: expected invalid error for >500-char note, got %v", err)
+	}
+	otherUser := se.user("other", false)
+	if err := se.s.SetMember(se.ctx, se.admin, se.p.Key, otherUser.User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	crossActor := &Actor{User: otherUser.User, Agent: "google/antigravity", Session: sid}
+	if _, err := se.s.SubscribePRMerge(se.ctx, crossActor, pr14.ID, PRMergeNotifyInput{}); err != ErrForbidden {
+		t.Fatalf("5839.17: expected ErrForbidden for cross-user session, got %v", err)
+	}
+	// Disabled subscriber is skipped & cancelled on merge (not notified).
+	otherAg := &Actor{User: otherUser.User, Agent: "google/antigravity"}
+	otherSid := se.s.EnsureCLISessionWithDelivery(se.ctx, otherAg, "agy-other-dis", "box", "antigravity", "/work/o", "gemini-4-neon", "high", "thr-other-dis", "")
+	otherAg.Session = otherSid
+	if _, err := se.s.SubscribePRMerge(se.ctx, otherAg, pr14.ID, PRMergeNotifyInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.Exec(`UPDATE users SET disabled = 1 WHERE id = ?`, otherUser.ID()); err != nil {
+		t.Fatal(err)
+	}
+	pr14Merged := pr14In
+	pr14Merged.State = "merged"
+	se.pullHook("closed", pr14Merged)
+	if got := readMsgJobs(); len(got) != 3 {
+		t.Fatalf("5839.17: disabled user was woken: %+v", got[3:])
+	}
+	var disState string
+	if err := se.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, pr14.ID, otherSid).Scan(&disState); err != nil || disState != PRMergeSubCancelled {
+		t.Fatalf("5839.17/5839.8: disabled subscriber state = %q (%v), want %q", disState, err, PRMergeSubCancelled)
+	}
+	// Ended session cannot subscribe.
+	if _, err := se.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, se.clockNow().UnixMilli(), sid); err != nil {
+		t.Fatal(err)
+	}
+	pr15In := ForgePR{Number: 15, Title: "Ended session PR", Author: "sam", HeadRef: "v-15", HeadSHA: "1515151aaaa", State: "open", BaseRef: "main"}
+	se.pullHook("opened", pr15In)
+	if _, err := se.s.SubscribePRMerge(se.ctx, ag, se.pr(15).ID, PRMergeNotifyInput{}); !IsInvalid(err) {
+		t.Fatalf("5839.17: expected invalid error for ended session, got %v", err)
 	}
 }

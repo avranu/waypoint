@@ -334,4 +334,54 @@ func TestCLIPRWaitNotify(t *testing.T) {
 	if code != 0 || !strings.Contains(cout2, "No active merge notification for robin/waypoint#3.") {
 		t.Fatalf("second cancel: exit %d %q", code, cout2)
 	}
+
+	// Open a second PR #4 (merged) and third PR #5 (closed) to test already_merged,
+	// single already_closed (exit 5), and mixed closed + open multi-PR subscribe (exit 0; 5839.7, 5839.18).
+	ctx := context.Background()
+	forges, err := e.svc.ListForges(ctx, me)
+	if err != nil || len(forges) == 0 {
+		t.Fatalf("ListForges: %v", err)
+	}
+	fID := forges[0].ID
+	secret, _ := e.svc.ForgeSecret(ctx, me, fID)
+	sendPR := func(num int, state string, merged bool) {
+		t.Helper()
+		action := "opened"
+		if state == "closed" {
+			action = "closed"
+		}
+		payload, _ := json.Marshal(map[string]any{"action": action, "repository": map[string]any{"full_name": "robin/waypoint"},
+			"pull_request": map[string]any{"number": num, "title": "Change", "body": "", "state": state, "merged": merged,
+				"html_url": "https://git.example.com/robin/waypoint/pulls/4", "user": map[string]string{"login": "robin"},
+				"head": map[string]string{"ref": "b" + strings.Repeat("x", num), "sha": "abc1233def"}, "base": map[string]string{"ref": "main"}}})
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(payload)
+		h := http.Header{}
+		h.Set("X-Forgejo-Event", "pull_request")
+		h.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		if err := e.svc.HandleForgeWebhook(ctx, fID, h, payload); err != nil {
+			t.Fatal(err)
+		}
+		e.svc.Wait()
+	}
+	sendPR(4, "open", false)
+	sendPR(4, "closed", true)
+	sendPR(5, "open", false)
+	sendPR(5, "closed", false)
+
+	// already_merged returns exit 0 with clear message.
+	mout, code := e.run("pr", "wait", "4", "--notify")
+	if code != 0 || !strings.Contains(mout, "already merged") || !strings.Contains(mout, "robin/waypoint#4") {
+		t.Fatalf("already_merged: exit %d %q", code, mout)
+	}
+	// Single already_closed returns exit 5 (waitExitClosed).
+	clout, code := e.run("pr", "wait", "5", "--notify")
+	if code != waitExitClosed || !strings.Contains(clout, "already closed robin/waypoint#5 without merging") {
+		t.Fatalf("single already_closed: exit %d %q", code, clout)
+	}
+	// Mixed closed (#5) + open (#3) subscribes #3 and exits 0 (5839.7).
+	mixout, code := e.run("pr", "wait", "5", "3", "--notify")
+	if code != 0 || !strings.Contains(mixout, "already closed robin/waypoint#5 without merging") || !strings.Contains(mixout, "Subscribed: T3 thread thr-cli-notify-1 will be woken when robin/waypoint#3 merges") {
+		t.Fatalf("mixed closed+open --notify: exit %d %q", code, mixout)
+	}
 }

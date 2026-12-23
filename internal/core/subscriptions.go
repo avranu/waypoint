@@ -67,12 +67,14 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"alignmentEvaluate", kinds(EvAlignmentEvaluate), func(ctx context.Context, _ *Actor, e *Event) {
 					s.onAlignmentEvaluate(ctx, e)
 				}},
+				{"prMergeNotify", kinds(evPRStateEnded), func(ctx context.Context, _ *Actor, e *Event) {
+					s.onPRMergeNotify(ctx, e)
+				}},
 			}},
 			{"live", kernel.SeesEvery, []subscription{
 				{"hub", nil, func(_ context.Context, _ *Actor, e *Event) { s.Hub.Publish(e) }},
 				{"prWait", nil, func(_ context.Context, _ *Actor, e *Event) { s.prWait.wake(e) }},
 				{"stackParentMerged", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onStackParentMerged(ctx, e) }},
-				{"prMergeNotify", kinds(EvPRActivity), func(ctx context.Context, _ *Actor, e *Event) { s.onPRMergeNotify(ctx, e) }},
 			}},
 			{"notify", kernel.SeesVisible, []subscription{
 				{"notifyFor", nil, func(ctx context.Context, actor *Actor, e *Event) { s.notifyFor(ctx, actor, e) }},
