@@ -141,10 +141,38 @@ func TestTrustBoundaryP3_PRShowAndLogFenceUntrustedText(t *testing.T) {
 	if !strings.Contains(logOut, "<untrusted>\n") || strings.Contains(logOut, "</un\u200btrusted>") {
 		t.Errorf("prLogs.text() failed to fence untrusted CI log output:\n%s", logOut)
 	}
+
+	// Whitespace-only log body must not emit a stray blank line (c11685).
+	emptyLogs := prLogs{Number: 12}
+	emptyLogs.Checks = append(emptyLogs.Checks, struct {
+		Name    string `json:"name"`
+		State   string `json:"state"`
+		Excerpt string `json:"excerpt"`
+		Log     string `json:"log"`
+		Lines   int    `json:"lines"`
+		Shown   int    `json:"shown"`
+		Cut     bool   `json:"cut"`
+		Found   bool   `json:"found"`
+		From    string `json:"from"`
+		Error   string `json:"error"`
+		Fault   *struct {
+			What   string `json:"what"`
+			Kind   string `json:"kind"`
+			Runner string `json:"runner"`
+		} `json:"runner_fault"`
+	}{
+		Name:    "ci / empty",
+		State:   "failed",
+		Excerpt: "   \n\t\n",
+	})
+	if got := emptyLogs.text(false); got != "== ci / empty  [no failure recognised: its last 0 of 0 lines; --full for all]\n" {
+		t.Errorf("c11685: whitespace-only log body emitted stray blank line: %q", got)
+	}
 }
 
 func TestTrustBoundaryP3_ConfinedJobRefusesAntigravityAndGetsNoToken(t *testing.T) {
 	p := newTestProc(t)
+	work := t.TempDir()
 	// Audit 5796.6: Confine=true must refuse non-confinedCLIs (including
 	// antigravity) even on non-read-only jobs.
 	if _, err := p.buildDriver(context.Background(), agentJob{
@@ -152,25 +180,42 @@ func TestTrustBoundaryP3_ConfinedJobRefusesAntigravityAndGetsNoToken(t *testing.
 		Permission: "edit_run",
 		Confine:    true,
 		ReadOnly:   false,
-	}, "/bin/agy", t.TempDir()); err == nil || !strings.Contains(err.Error(), "can't be confined") {
+	}, "/bin/agy", work); err == nil || !strings.Contains(err.Error(), "can't be confined") {
 		t.Errorf("5796.6: confined antigravity edit_run was not refused: %v", err)
 	}
-	// Audit 5796.7: confined OpenCode edit_run sets "*":"deny" with explicit allowlist.
+	// Audit 5903.2: Confine=true is strictly read-only CLI confinement;
+	// non-read permissions (edit_run, edit) must fail closed on claude and
+	// opencode rather than silently launching unconfined tools/Bash.
+	for _, perm := range []string{"edit_run", "edit"} {
+		if _, err := claudeDriver(agentJob{CLI: "claude", Permission: perm, Confine: true}, "prompt", work); err == nil || !strings.Contains(err.Error(), "can't be confined") {
+			t.Errorf("5903.2: claudeDriver(%s, Confine=true) was not refused: %v", perm, err)
+		}
+		if _, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "anthropic/claude-sonnet-5-6", Permission: perm, Confine: true}, "prompt", "/bin/opencode", work); err == nil || !strings.Contains(err.Error(), "can't be confined") {
+			t.Errorf("5903.2: opencodeDriver(%s, Confine=true) was not refused: %v", perm, err)
+		}
+		for _, cli := range []string{"claude", "opencode"} {
+			if _, err := p.buildDriver(context.Background(), agentJob{CLI: cli, Permission: perm, Confine: true}, "/bin/"+cli, work); err == nil || !strings.Contains(err.Error(), "can't be confined") {
+				t.Errorf("5903.2: buildDriver(%s, %s, Confine=true) was not refused: %v", cli, perm, err)
+			}
+		}
+	}
+	// Read-only confined OpenCode keeps default-deny with read-only allowlist.
 	d, err := p.opencodeDriver(context.Background(), agentJob{
 		CLI:        "opencode",
 		Model:      "anthropic/claude-sonnet-5-6",
-		Permission: "edit_run",
+		Permission: "read",
+		ReadOnly:   true,
 		Confine:    true,
-	}, "prompt", "/bin/opencode", t.TempDir())
+	}, "prompt", "/bin/opencode", work)
 	if err != nil {
-		t.Fatalf("opencodeDriver(confined edit_run): %v", err)
+		t.Fatalf("opencodeDriver(confined read): %v", err)
 	}
 	var perms map[string]string
 	if err := json.Unmarshal([]byte(d.env["OPENCODE_PERMISSION"]), &perms); err != nil {
 		t.Fatalf("parse OPENCODE_PERMISSION: %v", err)
 	}
-	if perms["*"] != "deny" || perms["external_directory"] != "deny" || perms["webfetch"] != "deny" {
-		t.Errorf("5796.7: confined opencode edit_run missing default-deny: %v", perms)
+	if perms["*"] != "deny" || perms["external_directory"] != "deny" || perms["webfetch"] != "deny" || perms["bash"] != "deny" || perms["edit"] != "deny" {
+		t.Errorf("confined opencode read missing default-deny: %v", perms)
 	}
 	// Confined jobs never receive a job token.
 	run := &jobRun{id: 1, kind: "agent", token: "wpt_job", timeout: time.Minute}

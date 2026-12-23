@@ -142,8 +142,8 @@ func (l *prLogs) text(full bool) string {
 				fmt.Fprintf(&b, "(failed on its runner: <untrusted>%s</untrusted>%s. A CI runner problem, not the code; Waypoint re-runs the job itself, don't push to re-run it.)\n", kernel.Untrusted(f.What), on)
 			}
 		}
-		if body := c.Excerpt + c.Log; body != "" {
-			b.WriteString(kernel.UntrustedBlock(body) + "\n")
+		if fenced := kernel.UntrustedBlock(c.Excerpt + c.Log); fenced != "" {
+			b.WriteString(fenced + "\n")
 		}
 	}
 	return b.String()
