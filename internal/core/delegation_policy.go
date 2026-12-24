@@ -237,10 +237,41 @@ func delegArm2Round(arm, h string) string {
 	return delegManager2Round("a scoped worker subagent")
 }
 
+type delegModels struct {
+	sonnet string
+	haiku  string
+	neon   string
+}
+
+func defaultDelegModels() delegModels {
+	return delegModels{sonnet: delegAgySonnet, haiku: delegAgyHaiku, neon: delegAgyNeon}
+}
+
+func (s *Service) currentDelegModels(ctx context.Context) delegModels {
+	m := defaultDelegModels()
+	if s == nil {
+		return m
+	}
+	if v := s.CurrentModelAlias(ctx, "sonnet"); v != "" {
+		m.sonnet = "claudeAgent/" + v
+	}
+	if v := s.CurrentModelAlias(ctx, "haiku"); v != "" {
+		m.haiku = "claudeAgent/" + v
+	}
+	if v := s.CurrentModelAlias(ctx, "neon"); v != "" {
+		m.neon = "antigravity/" + v
+	}
+	return m
+}
+
 // delegArmText returns the initial take delegation instructions for arm,
 // adapted to harness while preserving Claude Code's exact text and arm keys
 // (WP-2260).
 func delegArmText(arm, h string) string {
+	return delegArmTextWith(arm, h, defaultDelegModels())
+}
+
+func delegArmTextWith(arm, h string, m delegModels) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
 		return ""
@@ -256,15 +287,15 @@ func delegArmText(arm, h string) string {
 		switch arm {
 		case delegArmScouts:
 			return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to scouts instead of reading everything into your main context: " +
-				"use delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule) " +
+				"use delegate_task to " + m.sonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule) " +
 				"for multi-file searching, reading, log/test summarization, claim verification, and diff-slice checks, " +
-				"or use direct delegate_task to " + delegAgyHaiku + " for focused read-only checks (or native invoke_subagent for same-provider checks). " +
+				"or use direct delegate_task to " + m.haiku + " for focused read-only checks (or native invoke_subagent for same-provider checks). " +
 				"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
 		case delegArmManager:
 			return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. " +
-				"Delegate searching, reading, log/test summarization, claim verification, and diff-slice checks via delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule), " +
-				"or direct delegate_task to " + delegAgyHaiku + " (or native invoke_subagent for same-provider checks); reserve " + delegAgySonnet + " strictly for fanout-coordinator research/verification and adversarial reviews. " +
-				"Delegate code changes to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + delegAgyNeon + "): give it the plan, the files, and the tests to write first, and send test failures and review findings back via native invoke_subagent or a fresh delegate_task to " + delegAgyNeon + " (not t3_thread_send) rather than fixing them yourself. " +
+				"Delegate searching, reading, log/test summarization, claim verification, and diff-slice checks via delegate_task to " + m.sonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule), " +
+				"or direct delegate_task to " + m.haiku + " (or native invoke_subagent for same-provider checks); reserve " + m.sonnet + " strictly for fanout-coordinator research/verification and adversarial reviews. " +
+				"Delegate code changes to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + m.neon + "): give it the plan, the files, and the tests to write first, and send test failures and review findings back via native invoke_subagent or a fresh delegate_task to " + m.neon + " (not t3_thread_send) rather than fixing them yourself. " +
 				"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
 		}
 	case "codex":
@@ -282,6 +313,10 @@ func delegArmText(arm, h string) string {
 // delegArmRound returns the review-round delegation line for arm, adapted to
 // harness while preserving Claude Code's exact text (WP-2260).
 func delegArmRound(arm, h string) string {
+	return delegArmRoundWith(arm, h, defaultDelegModels())
+}
+
+func delegArmRoundWith(arm, h string, m delegModels) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
 		return ""
@@ -296,9 +331,9 @@ func delegArmRound(arm, h string) string {
 	case "antigravity":
 		switch arm {
 		case delegArmScouts:
-			return "Delegation (arm scouts): delegate finding checks to scouts — use delegate_task to " + delegAgySonnet + " running fanout-coordinator (spawning parallel Haiku subagents), direct delegate_task to " + delegAgyHaiku + ", or native invoke_subagent (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+			return "Delegation (arm scouts): delegate finding checks to scouts — use delegate_task to " + m.sonnet + " running fanout-coordinator (spawning parallel Haiku subagents), direct delegate_task to " + m.haiku + ", or native invoke_subagent (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
 		case delegArmManager:
-			return "Delegation (arm manager): hand the findings you judge real to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + delegAgyNeon + ", not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
+			return "Delegation (arm manager): hand the findings you judge real to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + m.neon + ", not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
 		}
 	case "codex":
 		if s := delegGenericArmRound(arm, "via spawn_agent"); s != "" {
@@ -902,8 +937,8 @@ func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int6
 }
 
 // out is the arm as told to a caller on harness caller ("" when unknown).
-func (d *delegAssignment) out(caller string) *DelegationArm {
-	return &DelegationArm{Arm: d.arm, Policy: d.policy, Text: delegArmText(d.arm, delegTextHarness(caller, d.harness))}
+func (d *delegAssignment) out(caller string, m delegModels) *DelegationArm {
+	return &DelegationArm{Arm: d.arm, Policy: d.policy, Text: delegArmTextWith(d.arm, delegTextHarness(caller, d.harness), m)}
 }
 
 // delegUsageSeen says whether Waypoint sees the agent's usage: its
@@ -935,7 +970,7 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		if got == nil {
 			return nil, err
 		}
-		return got.out(h), err
+		return got.out(h, s.currentDelegModels(ctx)), err
 	}
 	if i.ClaimedAt == nil || s.now().Sub(*i.ClaimedAt) > delegClaimFresh {
 		return nil, nil
@@ -979,7 +1014,7 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 	if got == nil {
 		return nil, err
 	}
-	return got.out(h), err
+	return got.out(h, s.currentDelegModels(ctx)), err
 }
 
 // delegationRoundLine is what a review round's prompt adds for the task's
@@ -995,7 +1030,7 @@ func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID in
 		s.log.WarnContext(ctx, "delegation: resolve review-round harness", "issue", issueID, "session", sessionID, "err", err)
 		h = ""
 	}
-	return delegArmRound(got.arm, delegTextHarness(h, got.harness))
+	return delegArmRoundWith(got.arm, delegTextHarness(h, got.harness), s.currentDelegModels(ctx))
 }
 
 // DelegationArmReport is one arm's figures.

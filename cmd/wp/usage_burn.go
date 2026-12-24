@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -30,6 +31,7 @@ type burnPrice struct {
 	CacheWrite5m float64 `json:"cache_write_5m"`
 	CacheWrite1h float64 `json:"cache_write_1h"`
 	CacheRead    float64 `json:"cache_read"`
+	Deleted      bool    `json:"deleted,omitempty"`
 }
 
 // burnFallbackPrices are used when a model has no prefix match in the server's
@@ -38,30 +40,30 @@ type burnPrice struct {
 // 0326_claude_model_prices.sql), no more and no less, so the CLI prices no id
 // the server leaves unpriced (TestBurnFallbackMatchesSeed checks both ways).
 var burnFallbackPrices = []burnPrice{
-	{"claude-fable-5-2", 8, 40, 10, 16, 0.2},
-	{"claude-mythos-5-2", 8, 40, 10, 16, 0.2},
-	{"claude-fable-5-1", 10, 50, 12.5, 20, 0.25},
-	{"claude-mythos-5-1", 10, 50, 12.5, 20, 0.25},
-	{"claude-fable-5", 10, 50, 12.5, 20, 1},
-	{"claude-opus-5-5", 4, 20, 5, 8, 0.2},
-	{"claude-opus-5", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4-8", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4-7", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4-6", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4-5", 5, 25, 6.25, 10, 0.5},
-	{"claude-sonnet-5-5", 2, 10, 2.5, 4, 0.1},
-	{"claude-sonnet-5", 2, 10, 2.5, 4, 0.2},
-	{"claude-sonnet-4-6", 3, 15, 3.75, 6, 0.3},
-	{"claude-sonnet-4-5", 3, 15, 3.75, 6, 0.3},
-	{"claude-haiku-5-5", 0.1, 0.5, 0.125, 0.2, 0.01},
-	{"claude-haiku-4-5", 1, 5, 1.25, 2, 0.1},
-	{"gemini-4-neon", 2.5, 15, 0, 0, 0.25},
-	{"gemini-4-hydrogen", 2.5, 15, 0, 0, 0.25},
-	{"gemini-4-carbon", 1.25, 10, 0, 0, 0.125},
-	{"gemini-4-argon", 1.25, 10, 0, 0, 0.125},
-	{"gemini-pro-orchestrator", 1.25, 10, 0, 0, 0.125},
-	{"gemini-3.8-flash", 0.3, 2.5, 0, 0, 0.03},
-	{"gpt-oss-120b", 0.2, 0.8, 0, 0, 0.02},
+	{Model: "claude-fable-5-2", Input: 8, Output: 40, CacheWrite5m: 10, CacheWrite1h: 16, CacheRead: 0.2},
+	{Model: "claude-mythos-5-2", Input: 8, Output: 40, CacheWrite5m: 10, CacheWrite1h: 16, CacheRead: 0.2},
+	{Model: "claude-fable-5-1", Input: 10, Output: 50, CacheWrite5m: 12.5, CacheWrite1h: 20, CacheRead: 0.25},
+	{Model: "claude-mythos-5-1", Input: 10, Output: 50, CacheWrite5m: 12.5, CacheWrite1h: 20, CacheRead: 0.25},
+	{Model: "claude-fable-5", Input: 10, Output: 50, CacheWrite5m: 12.5, CacheWrite1h: 20, CacheRead: 1},
+	{Model: "claude-opus-5-5", Input: 4, Output: 20, CacheWrite5m: 5, CacheWrite1h: 8, CacheRead: 0.2},
+	{Model: "claude-opus-5", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-opus-4-8", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-opus-4-7", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-opus-4-6", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-opus-4-5", Input: 5, Output: 25, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5},
+	{Model: "claude-sonnet-5-5", Input: 2, Output: 10, CacheWrite5m: 2.5, CacheWrite1h: 4, CacheRead: 0.1},
+	{Model: "claude-sonnet-5", Input: 2, Output: 10, CacheWrite5m: 2.5, CacheWrite1h: 4, CacheRead: 0.2},
+	{Model: "claude-sonnet-4-6", Input: 3, Output: 15, CacheWrite5m: 3.75, CacheWrite1h: 6, CacheRead: 0.3},
+	{Model: "claude-sonnet-4-5", Input: 3, Output: 15, CacheWrite5m: 3.75, CacheWrite1h: 6, CacheRead: 0.3},
+	{Model: "claude-haiku-5-5", Input: 0.1, Output: 0.5, CacheWrite5m: 0.125, CacheWrite1h: 0.2, CacheRead: 0.01},
+	{Model: "claude-haiku-4-5", Input: 1, Output: 5, CacheWrite5m: 1.25, CacheWrite1h: 2, CacheRead: 0.1},
+	{Model: "gemini-4-neon", Input: 2.5, Output: 15, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.25},
+	{Model: "gemini-4-hydrogen", Input: 2.5, Output: 15, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.25},
+	{Model: "gemini-4-carbon", Input: 1.25, Output: 10, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.125},
+	{Model: "gemini-4-argon", Input: 1.25, Output: 10, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.125},
+	{Model: "gemini-pro-orchestrator", Input: 1.25, Output: 10, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.125},
+	{Model: "gemini-3.8-flash", Input: 0.3, Output: 2.5, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.03},
+	{Model: "gpt-oss-120b", Input: 0.2, Output: 0.8, CacheWrite5m: 0, CacheWrite1h: 0, CacheRead: 0.02},
 }
 
 // burnFallbackAliases maps short family aliases (such as "fable", "opus",
@@ -117,10 +119,16 @@ func burnBareID(model string) string {
 
 // longContextMultiplier returns the per-call API price multiplier when a
 // model's prompt context exceeds its long-context tier threshold (WP-2454).
-// For claude-haiku-5-5, calls with prompt context > 100,000 tokens are billed
-// at 5x across input, output, 5m/1h cache write, and cache read buckets.
+// For Claude Haiku 5.x+ (claude-haiku-5-5, claude-haiku-5-6, …), calls with
+// prompt context > 100,000 tokens are billed at 5x across input, output,
+// 5m/1h cache write, and cache read buckets.
 func longContextMultiplier(model string, ctx int64) float64 {
-	if ctx > 100_000 && core.PriceIDMatches(burnBareID(model), "claude-haiku-5-5") {
+	if ctx <= 100_000 {
+		return 1
+	}
+	bare := burnBareID(model)
+	m := strength.Parse(bare, "")
+	if m.Family == "haiku" && m.Major >= 5 {
 		return 5
 	}
 	return 1
@@ -141,10 +149,88 @@ func (p burnPrice) costParts(model string, input, output, cw5, cw1, cr int64) (i
 		float64(cr) * p.CacheRead * scale
 }
 
+// burnMergedPrices merges table (server prices and admin deletion tombstones,
+// winning exact-model ties) with burnFallbackPrices into core.ModelPrice rows
+// for core.MatchModelPrice. Both live rows and Deleted tombstones compete in
+// MatchModelPrice's longest-prefix space so deleting a short prefix (e.g. gpt-5)
+// never hides a more specific live row (e.g. gpt-5-mini).
+func burnMergedPrices(table []burnPrice) []core.ModelPrice {
+	out := make([]core.ModelPrice, 0, len(table)+len(burnFallbackPrices))
+	seen := make(map[string]bool, len(table)+len(burnFallbackPrices))
+	add := func(rows []burnPrice) {
+		for _, p := range rows {
+			low := strings.ToLower(strings.TrimSpace(p.Model))
+			if low == "" || seen[low] {
+				continue
+			}
+			seen[low] = true
+			out = append(out, core.ModelPrice{
+				Model:        p.Model,
+				Input:        p.Input,
+				Output:       p.Output,
+				CacheWrite5m: p.CacheWrite5m,
+				CacheWrite1h: p.CacheWrite1h,
+				CacheRead:    p.CacheRead,
+				Deleted:      p.Deleted,
+			})
+		}
+	}
+	add(table)
+	add(burnFallbackPrices)
+	return out
+}
+
+func burnPriceFromCore(p core.ModelPrice) burnPrice {
+	return burnPrice{
+		Model:        p.Model,
+		Input:        p.Input,
+		Output:       p.Output,
+		CacheWrite5m: p.CacheWrite5m,
+		CacheWrite1h: p.CacheWrite1h,
+		CacheRead:    p.CacheRead,
+	}
+}
+
+func burnPriceLookup(table []burnPrice, model string) (p burnPrice, exact, known, deleted bool) {
+	merged := burnMergedPrices(table)
+	row, ex, ok := core.MatchModelPrice(merged, model)
+	if ex && row.Deleted {
+		return burnPrice{}, true, false, true
+	}
+	if ex || ok {
+		return burnPriceFromCore(row), ex, ok, false
+	}
+	ids := burnModelIDs(model)
+	if len(ids) > 0 {
+		if id, hasAlias := burnFallbackAliases()[ids[len(ids)-1]]; hasAlias {
+			row, ex, ok = core.MatchModelPrice(merged, id)
+			if ex && row.Deleted {
+				return burnPrice{}, true, false, true
+			}
+			if ex || ok {
+				return burnPriceFromCore(row), ex, ok, false
+			}
+		}
+	}
+	return burnPrice{}, false, false, false
+}
+
+// burnPriceMatch finds the listed or same-family-inherited price of a model
+// using core.MatchModelPrice (exact prefix match first, then version-aware
+// same-family fallback for new versions and aliases, WP-2677). Admin-deleted
+// models (tombstone rows in table) stay unknown unless a more specific live
+// prefix matches.
+func burnPriceMatch(table []burnPrice, model string) (p burnPrice, exact bool, known bool) {
+	p, ex, ok, deleted := burnPriceLookup(table, model)
+	if deleted {
+		return burnPrice{}, false, false
+	}
+	return p, ex, ok
+}
+
 // burnPriceFor finds the listed price of a model, whatever provider prefixes
-// its id has (burnModelIDs): the longest id prefix in table and
-// burnFallbackPrices together (table's on a tie), else an exact short alias
-// in burnFallbackAliases, else zero (unpriced, matching core.priceBook.find).
+// its id has (burnModelIDs): exact prefix match first, else version-aware
+// same-family fallback (matching core.priceBook.find), else zero.
 func burnPriceFor(table []burnPrice, model string) burnPrice {
 	p, _ := burnPriceKnown(table, model)
 	return p
@@ -152,30 +238,8 @@ func burnPriceFor(table []burnPrice, model string) burnPrice {
 
 // burnPriceKnown is burnPriceFor, and whether a price was found.
 func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
-	ids := burnModelIDs(model)
-	for _, id := range ids {
-		if p, matched := burnPriceByPrefix(id, table, burnFallbackPrices); matched {
-			return p, p.Input > 0 || p.Output > 0
-		}
-	}
-	if id, ok := burnFallbackAliases()[ids[len(ids)-1]]; ok {
-		p := burnFallbackByID(id)
-		return p, p.Input > 0 || p.Output > 0
-	}
-	return burnPrice{}, false
-}
-
-// burnPriceByPrefix is the row of any table with the longest prefix of
-// lowModel, the earlier table's on a tie.
-func burnPriceByPrefix(lowModel string, tables ...[]burnPrice) (best burnPrice, matched bool) {
-	for _, rows := range tables {
-		for _, p := range rows {
-			if len(p.Model) > len(best.Model) && core.PriceIDMatches(lowModel, strings.ToLower(p.Model)) {
-				best, matched = p, true
-			}
-		}
-	}
-	return best, matched
+	p, _, known := burnPriceMatch(table, model)
+	return p, known
 }
 
 // burnFallbackByID is the fallback row with that id prefix.
@@ -195,10 +259,12 @@ const (
 	// burnUnpriced: no row matched and no vendor below made the model, so it
 	// counts at zero (Llama, DeepSeek).
 	burnUnpriced burnBasis = iota
-	// burnListed: a price row matched (burnPriceKnown), one set to zero too.
+	// burnListed: an exact price row matched (burnPriceMatch exact=true),
+	// including one explicitly set to zero.
 	burnListed
-	// burnFamily: an unlisted id of a known family (claude-opus-4-1,
-	// claude-opus-6, gemini-2.0-flash), counted at that family's dearest row.
+	// burnFamily: an unlisted version of a known family (e.g. claude-opus-5-6,
+	// claude-opus-5-7, claude-opus-6), counted at the closest prior version in
+	// that family (or dearest family row if not ranked by strength).
 	burnFamily
 	// burnBlind: an unlisted id of a known vendor but no known family,
 	// counted at the vendor's dearest row.
@@ -213,21 +279,28 @@ var burnVendors = []struct {
 	families []string
 }{
 	{"claude-", []string{"fable", "mythos", "opus", "sonnet", "haiku"}},
-	{"gemini-", []string{"neon", "hydrogen", "carbon", "argon", "pro", "flash"}},
+	{"gemini-", []string{"neon", "hydrogen", "carbon", "argon", "helium", "pro", "flash"}},
 	{"gpt-oss-", []string{"gpt-oss"}},
 }
 
 // burnGuardPrice is the price every spend guard counts a model at: the burn
 // tree (burn alerts, fan-out budgets, the quota guard's spend rules) and the
-// quota guard's unusual-model rule. Reports (wp report usage, the server)
-// use burnPriceKnown and leave an unlisted id unpriced; a guard must not go
-// blind to it, so it counts at its family's dearest row (an old or new Opus
-// at Opus's rate), else at its vendor's dearest row. An id of no vendor
-// listed here stays at zero, since any rate would be a guess at another
-// vendor's, and a row that matches with a zero price is honoured as set.
+// quota guard's unusual-model rule. Exact rows return burnListed (including an
+// explicit zero-price row). Unlisted versions of a known family inherit their
+// closest prior version in that family via core.MatchModelPrice and return
+// burnFamily (so a newly released claude-opus-5-6 or 5-7 inherits 5-5's $4/$20
+// rather than an ancient dearer 5.0 row, WP-2677). Unlisted ids of a known
+// vendor with no known family fall back to the vendor's dearest row (burnBlind).
 func burnGuardPrice(table []burnPrice, model string) (burnPrice, burnBasis) {
-	if p, _ := burnPriceKnown(table, model); p.Model != "" {
+	p, exact, known, deleted := burnPriceLookup(table, model)
+	if deleted {
+		return burnPrice{}, burnUnpriced
+	}
+	if exact {
 		return p, burnListed
+	}
+	if known {
+		return p, burnFamily
 	}
 	vendor, family := burnFamilyOf(model)
 	if vendor == "" {
@@ -269,11 +342,14 @@ func burnFamilyRows(table []burnPrice, vendor, family string) []burnPrice {
 	seen := map[string]bool{}
 	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
 		for _, r := range rows {
-			id := strings.ToLower(r.Model)
-			if seen[id] || !strings.HasPrefix(id, vendor) || !strings.Contains(id, family) {
+			id := strings.ToLower(strings.TrimSpace(r.Model))
+			if id == "" || seen[id] {
 				continue
 			}
 			seen[id] = true
+			if r.Deleted || !strings.HasPrefix(id, vendor) || !strings.Contains(id, family) {
+				continue
+			}
 			if r.Output > 0 {
 				out = append(out, r)
 			}
@@ -291,10 +367,10 @@ type burnPricesFile struct {
 	Prices  []burnPrice `json:"prices"`
 }
 
-const burnPricesTTL = 24 * time.Hour
+const burnPricesTTL = time.Hour
 
 // loadBurnPrices reads the cached price table (fallbacks when absent). With
-// fetch, it asks the server when the cache is older than a day; a failure
+// fetch, it asks the server when the cache is older than burnPricesTTL; a failure
 // keeps what there is.
 func (c *cli) loadBurnPrices(fetch bool) []burnPrice {
 	var f burnPricesFile
@@ -303,15 +379,29 @@ func (c *cli) loadBurnPrices(fetch bool) []burnPrice {
 		_ = readJSON(path, &f)
 	}
 	if fetch && c.dir != "" && c.server() != "" && c.token() != "" && time.Since(f.Fetched) > burnPricesTTL {
-		c.hookTimeout = hookHTTPTimeout
+		// A per-call timeout: the runner calls this beside goroutines that
+		// share c, so c.hookTimeout isn't written here. Request include_deleted=1
+		// so admin-deleted models stay unknown on the CLI spend guard (Audit #5748.2).
 		var got []burnPrice
-		if err := c.do("GET", "/api/v1/usage/prices", nil, &got); err == nil && len(got) > 0 {
+		if b, err := c.callTimeout(hookHTTPTimeout, "GET", "/api/v1/usage/prices?include_deleted=1", nil); err == nil && json.Unmarshal(b, &got) == nil && len(got) > 0 {
 			f = burnPricesFile{Fetched: time.Now(), Prices: got}
 			_ = writeJSON(path, f)
 		}
-		c.hookTimeout = 0
 	}
-	return append(append([]burnPrice{}, f.Prices...), burnFallbackPrices...)
+	seen := make(map[string]bool, len(f.Prices))
+	out := make([]burnPrice, 0, len(f.Prices)+len(burnFallbackPrices))
+	for _, p := range f.Prices {
+		out = append(out, p)
+		if low := strings.ToLower(strings.TrimSpace(p.Model)); low != "" {
+			seen[low] = true
+		}
+	}
+	for _, fb := range burnFallbackPrices {
+		if !seen[strings.ToLower(fb.Model)] {
+			out = append(out, fb)
+		}
+	}
+	return out
 }
 
 // burnAgent is one transcript of the tree: the main session or a subagent.
