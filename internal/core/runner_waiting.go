@@ -123,9 +123,15 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 	if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
 		return "Waiting for the agent session working on this pull request's branch to finish."
 	}
+	if _, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, j.ID); deferring {
+		return "Waiting for PR overlap reconciliation applying changes on this pull request's branch to finish."
+	}
 	if j.Source == prReconcileSource {
 		if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, j.ID); deferring {
 			return "Waiting for the agent session working on the branch this reconciliation pushes to."
+		}
+		if _, deferring := s.reconcileJobBabysitPushQ(ctx, s.db.R, j.ID); deferring {
+			return "Waiting for the active babysit job pushing to this pull request's branch to finish."
 		}
 	}
 	var busy []string
@@ -417,8 +423,7 @@ func sameClaimPool(r *Runner, a, b jobNeeds) bool {
 
 // jobsAhead counts the queued jobs a runner of online takes before j, in exact
 // agreement with claimOrder and queuedFrontRounds: in j's pool on an online
-// runner, urgent jobs (urgent pull requests' rounds and urgent pull requests'
-// or pre-PR tasks' audits, WP-2287) first, then the rounds at the front of a
+// runner, urgent jobs (urgentJob) first, then the rounds at the front of a
 // merge line in queuedFrontRounds's order (WP-1618), then every other non-audit
 // job, then non-urgent audits of armed open/draft pull requests (WP-2349),
 // then other non-urgent pull request audits, then other non-urgent audits,
@@ -520,9 +525,15 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 			if _, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
 				continue
 			}
+			if _, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, c.id); deferring {
+				continue
+			}
 		}
 		if c.source == prReconcileSource {
 			if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+				continue
+			}
+			if _, deferring := s.reconcileJobBabysitPushQ(ctx, s.db.R, c.id); deferring {
 				continue
 			}
 		}

@@ -46,6 +46,28 @@ type JobEscalationSettings struct {
 	Until   *time.Time `json:"until,omitempty"`
 	Expired bool       `json:"expired,omitempty"`
 	Source  string     `json:"source"`
+	// Presets are the Admin form's quick fills.
+	Presets []JobEscalationPreset `json:"presets"`
+}
+
+// JobEscalationPreset is one suggested escalation target and effort.
+type JobEscalationPreset struct {
+	Label  string `json:"label"`
+	Target string `json:"target"`
+	Effort string `json:"effort"`
+}
+
+// jobEscalationPresets names the Antigravity models ownerID's online runners
+// report, as the audit fallbacks read them: an offline runner's newer model, or
+// Claude Code's newest Sonnet, may be one no Antigravity runner here has.
+func (s *Service) jobEscalationPresets(ctx context.Context, ownerID int64) []JobEscalationPreset {
+	neon := s.latestAntigravityModelFor(ctx, ownerID, "gemini-neon", antigravityAuditModel)
+	sonnet := s.antigravitySonnetAuditModelFor(ctx, ownerID)
+	return []JobEscalationPreset{
+		{Label: "Antigravity Neon", Target: auditModelName(neon), Effort: "high"},
+		{Label: "Antigravity Sonnet", Target: auditModelName(sonnet), Effort: "high"},
+		{Label: "Claude Sonnet", Target: auditModelName(claudeSonnetAuditModel)},
+	}
 }
 
 // JobEscalationSettingsInput updates JobEscalationSettings. Nil fields stay as
@@ -164,7 +186,9 @@ func (s *Service) GetJobEscalationSettings(ctx context.Context, actor *Actor) (*
 	if err != nil {
 		return nil, err
 	}
-	return s.jobEscalationView(st), nil
+	out := s.jobEscalationView(st)
+	out.Presets = s.jobEscalationPresets(ctx, actor.ID())
+	return out, nil
 }
 
 // SetJobEscalationSettings updates the server-wide complex-job escalation
@@ -281,7 +305,9 @@ func (s *Service) SetJobEscalationSettings(ctx context.Context, actor *Actor, in
 	if err != nil {
 		return nil, err
 	}
-	return s.jobEscalationView(next), nil
+	out := s.jobEscalationView(next)
+	out.Presets = s.jobEscalationPresets(ctx, actor.ID())
+	return out, nil
 }
 
 // complexRound is why a babysit round on rung r counts as complex, or "". A
