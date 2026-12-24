@@ -302,7 +302,7 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 		if res.RelayValid {
 			row.relayAuthor = res.Author
 		}
-		bot = res.TrustedBot || (res.RelayValid && validTrustedRelayedReviewBot(res.Author))
+		bot = res.TrustedBot
 		row.bot = bot
 		switch {
 		case res.Outside:

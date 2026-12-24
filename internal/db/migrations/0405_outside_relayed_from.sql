@@ -24,7 +24,21 @@ SET draft = 1,
         WHERE el.issue_id = issues.id AND el.mirror = 1
         LIMIT 1
     ),
-    outside_relayed_from = 'mirror'
+    outside_relayed_from = 'mirror',
+    text_agent = CASE WHEN EXISTS (
+        SELECT 1 FROM external_links el
+        JOIN project_repos r ON r.project_id = issues.project_id AND lower(r.repo) = lower(el.repo)
+        JOIN forges f ON f.id = r.forge_id AND f.mirror_account != ''
+        WHERE el.issue_id = issues.id AND el.mirror = 1
+          AND lower(issues.text_agent) = 'forge/' || lower(f.mirror_account)
+    ) THEN '' ELSE text_agent END,
+    reporter_agent = CASE WHEN EXISTS (
+        SELECT 1 FROM external_links el
+        JOIN project_repos r ON r.project_id = issues.project_id AND lower(r.repo) = lower(el.repo)
+        JOIN forges f ON f.id = r.forge_id AND f.mirror_account != ''
+        WHERE el.issue_id = issues.id AND el.mirror = 1
+          AND lower(issues.reporter_agent) = 'forge/' || lower(f.mirror_account)
+    ) THEN '' ELSE reporter_agent END
 WHERE draft = 0 AND outside = 0
   AND EXISTS (
       SELECT 1 FROM external_links el

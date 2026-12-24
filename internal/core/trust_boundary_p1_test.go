@@ -1377,12 +1377,227 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		}
 		if d := e.get(agentActor, aliceKey); d.Draft || d.Outside {
 			t.Fatalf("mapped GitHub human issue did not restore on SyncRepo: %+v", d.Issue)
+		} else if d.TextAgent != "" || d.ReporterAgent != "" {
+			t.Fatalf("restored person-only human issue kept stale mirror provenance: text_agent=%q reporter_agent=%q", d.TextAgent, d.ReporterAgent)
 		}
 		if cs, err := e.s.ListComments(e.ctx, agentActor, nativeKey); err != nil || len(cs) != 2 {
 			t.Fatalf("expected approved native + alice mirrored comments after SyncRepo, got %+v (%v)", cs, err)
 		}
 		if held := w.outside(nativeKey); len(held) != 1 || held[0].Author != "mallory" {
 			t.Fatalf("expected mallory comment held after SyncRepo, got %+v", held)
+		}
+
+		// 5935.1: Publishing a quarantined mirror-laundered stranger issue MUST
+		// clear stale mirror provenance and keep the issue published across
+		// subsequent SyncRepo runs (even if text_agent was still forge/<mirror>).
+		if _, err := e.s.PublishIssue(e.ctx, e.admin, strangerKey); err != nil {
+			t.Fatal(err)
+		}
+		if d := e.get(e.admin, strangerKey); d.Draft || d.Outside || d.TextAgent != "" || d.ReporterAgent != "" {
+			t.Fatalf("PublishIssue on quarantined mirror issue left draft/outside/agent: %+v", d.Issue)
+		}
+		if err := e.s.SyncRepo(e.ctx, repos[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		if d := e.get(agentActor, strangerKey); d.Draft || d.Outside {
+			t.Fatalf("approved quarantined mirror issue was re-drafted on SyncRepo: %+v", d.Issue)
+		}
+		// Even if a pre-existing approved issue still had stale text_agent='forge/forge-sync'
+		// in the DB, screenForgeText MUST respect audit_log outside.approve and never re-draft it.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET text_agent = 'forge/forge-sync', reporter_agent = 'forge/forge-sync' WHERE id = ?`, e.get(e.admin, strangerKey).ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.SyncRepo(e.ctx, repos[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		if d := e.get(agentActor, strangerKey); d.Draft || d.Outside {
+			t.Fatalf("approved mirror issue with stale text_agent was re-drafted on SyncRepo: %+v", d.Issue)
+		}
+
+		// 5935.3: releaseOutsideIssue clears stale mirror text_agent and
+		// reporter_agent for person-only humans AND rewrites both to
+		// forge/<login> for non-person-only mapped GitHub humans.
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, gh.ID, []ForgePersonInput{
+			{Login: "alice", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "bob", User: e.admin.User.Username, PersonOnly: false},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		bobBody := "_Opened on GitHub by **bob** as [#305](https://github.com/o/r/issues/305)._\n\nBob mirrored issue."
+		bobKey := w.issue(305, "Bob mirrored", bobBody, "forge-sync")
+		bobID := e.get(e.admin, bobKey).ID
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET draft = 1, outside = 1, outside_by = '', outside_forge = ?, outside_relayed_from = 'mirror', text_agent = 'forge/forge-sync', reporter_agent = 'forge/forge-sync' WHERE id = ?`, fj.ID, bobID); err != nil {
+			t.Fatal(err)
+		}
+		w.mem.mu.Lock()
+		w.mem.issues[mk(fj, "me/web")] = append(w.mem.issues[mk(fj, "me/web")], ForgeItem{
+			Number: 305, Title: "Bob mirrored", Body: bobBody, Author: "forge-sync", State: "open", URL: "https://github.com/me/web/issues/305",
+		})
+		w.mem.mu.Unlock()
+		if err := e.s.SyncRepo(e.ctx, repos[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		if d := e.get(e.admin, bobKey); d.Draft || d.Outside || d.TextAgent != "forge/bob" || d.ReporterAgent != "forge/bob" {
+			t.Fatalf("restored non-person-only human issue provenance = (draft=%v outside=%v text_agent=%q reporter_agent=%q), want (false, false, forge/bob, forge/bob)",
+				d.Draft, d.Outside, d.TextAgent, d.ReporterAgent)
+		}
+	})
+
+	// 5935.2: Unallowlisted relayed [bot] reviews (e.g. renovate[bot] or
+	// attacker evil[bot]) MUST NOT get pr_events.bot=1 or be ignored by
+	// changesRequestedBy; only allowlisted trusted_relayed_review_bots get bot=1.
+	t.Run("5935.2 unallowlisted relayed [bot] changes_requested holds merge and is not marked bot", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.f = fj
+		pr := be.open()
+
+		// Unallowlisted renovate[bot] and evil[bot] request changes via mirror.
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "changes_requested", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-5935-renovate-cr", Author: "mirror",
+				Body: "**renovate[bot]** requested changes on GitHub:\n\nNeeds update.\n\n<!-- forge-sync:review github 8201 -->",
+			},
+		})
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "changes_requested", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-5935-evil-cr", Author: "mirror",
+				Body: "**evil[bot]** requested changes on GitHub:\n\nHold.\n\n<!-- forge-sync:review github 8202 -->",
+			},
+		})
+		// Allowlisted coderabbitai[bot] requests changes via mirror -> bot=1, does not hold changesRequestedBy.
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "changes_requested", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-5935-cr-cr", Author: "mirror",
+				Body: "**coderabbitai[bot]** requested changes on GitHub:\n\nFindings.\n\n<!-- forge-sync:review github 8203 -->",
+			},
+		})
+
+		for _, tc := range []struct {
+			extID   string
+			wantBot int
+		}{
+			{"ev-5935-renovate-cr", 0},
+			{"ev-5935-evil-cr", 0},
+			{"ev-5935-cr-cr", 1},
+		} {
+			var got int
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT bot FROM pr_events WHERE pr_id = ? AND ext_id = ?`, pr.ID, tc.extID).Scan(&got); err != nil {
+				t.Fatalf("query bot for %s: %v", tc.extID, err)
+			}
+			if got != tc.wantBot {
+				t.Fatalf("pr_events.bot for %s = %d, want %d", tc.extID, got, tc.wantBot)
+			}
+		}
+		who, err := be.s.changesRequestedBy(be.ctx, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(who) != 2 || who[0] != "renovate[bot]" || who[1] != "evil[bot]" {
+			t.Fatalf("changesRequestedBy = %v, want [renovate[bot] evil[bot]]", who)
+		}
+	})
+
+	// c11764: reviewersMissing MUST NOT count untrusted GitHub strangers (or
+	// unallowlisted bots / Forgejo-only logins) whose relayed relay_author
+	// collides with ExternalReviewers, and codeRabbitPRReviewed MUST NOT count
+	// bare "coderabbitai" relayed reviews.
+	t.Run("c11764 ExternalReviewers and codeRabbitPRReviewed reject untrusted relayed authors", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.f = fj
+		gh := be.forge("github", "https://github.com", false)
+		if _, err := be.s.SetForgePeople(be.ctx, be.admin, gh.ID, []ForgePersonInput{
+			{Login: "alice", User: be.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.SetForgePeople(be.ctx, be.admin, fj.ID, []ForgePersonInput{
+			{Login: bsPR.Author, User: be.admin.User.Username, PersonOnly: true},
+			{Login: "carol", User: be.admin.User.Username, PersonOnly: true},
+			{Login: "mirror", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.open()
+		since := be.clockNow().Add(-time.Hour)
+
+		// Untrusted GitHub strangers impersonating plain ExternalReviewers names
+		// ("llm-review", Forgejo-only "carol"), unallowlisted "renovate[bot]",
+		// and bare "coderabbitai" (no [bot]) post via the mirror.
+		for _, ev := range []struct{ id, who, kind string }{
+			{"ev-c11764-llm", "llm-review", "commented"},
+			{"ev-c11764-carol", "carol", "reviewed"},
+			{"ev-c11764-renovate", "renovate[bot]", "reviewed"},
+			{"ev-c11764-bare-cr", "coderabbitai", "reviewed"},
+		} {
+			be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+				number: pr.Number, kind: ev.kind, sha: pr.HeadSHA,
+				ForgeComment: ForgeComment{
+					ID: ev.id, Author: "mirror",
+					Body: "**" + ev.who + "** reviewed on GitHub:\n\nLooks good.\n\n<!-- forge-sync:review github 8301 -->",
+				},
+			})
+		}
+
+		pol := MergePolicy{ExternalReviewers: []string{"llm-review", "carol", "renovate[bot]", "coderabbitai[bot]", "alice"}}
+		_, missing, err := be.s.reviewerReports(be.ctx, pr, pol, nil, since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(missing, ",") != "llm-review,carol,renovate[bot],coderabbitai[bot],alice" {
+			t.Fatalf("untrusted relayed comments satisfied ExternalReviewers: missing=%v", missing)
+		}
+		// Bare "coderabbitai" via relay MUST NOT mark CodeRabbit as having reviewed.
+		if rev, err := be.s.codeRabbitPRReviewed(be.ctx, "mirror", pr.ID); err != nil || rev {
+			t.Fatalf("bare coderabbitai relayed review falsely satisfied codeRabbitPRReviewed: rev=%v err=%v", rev, err)
+		}
+
+		// Now real reviewers post: allowlisted coderabbitai[bot] via mirror,
+		// mapped GitHub person alice via mirror, and native Forgejo llm-review.
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "reviewed", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-c11764-cr-real", Author: "mirror",
+				Body: "**coderabbitai[bot]** reviewed on GitHub:\n\nAll clear.\n\n<!-- forge-sync:review github 8302 -->",
+			},
+		})
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "approved", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-c11764-alice-real", Author: "mirror",
+				Body: "**alice** approved on GitHub:\n\nLGTM.\n\n<!-- forge-sync:review github 8303 -->",
+			},
+		})
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "reviewed", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-c11764-llm-native", Author: "llm-review",
+				Body: "Native Forgejo review.",
+			},
+		})
+
+		_, missing, err = be.s.reviewerReports(be.ctx, pr, pol, nil, since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(missing, ",") != "carol,renovate[bot]" {
+			t.Fatalf("after real reviews, missing = %v, want [carol renovate[bot]]", missing)
+		}
+		if rev, err := be.s.codeRabbitPRReviewed(be.ctx, "mirror", pr.ID); err != nil || !rev {
+			t.Fatalf("real coderabbitai[bot] relayed review did not satisfy codeRabbitPRReviewed: rev=%v err=%v", rev, err)
 		}
 	})
 

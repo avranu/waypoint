@@ -973,12 +973,19 @@ func (s *Service) checkedAgain(ctx context.Context, pr *PullRequest, rc *PRRevie
 		if rc.relayAuthor == "" {
 			return "", false
 		}
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND relay_author = ? COLLATE NOCASE AND kind IN (`+kinds+`)
-			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.relayAuthor, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
+		relayedForge := ""
+		if r, ok := parseRelay(rc.Body); ok {
+			relayedForge = r.forge
+		}
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ?
+			AND actor = ? COLLATE NOCASE AND relay_author = ? COLLATE NOCASE
+			AND relayed_from NOT IN ('', 'mirror') AND (? = '' OR relayed_from = ?)
+			AND kind IN (`+kinds+`)
+			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, rc.relayAuthor, relayedForge, relayedForge, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
 			return "", false
 		}
 	} else {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND relay_author = '' AND actor = ? COLLATE NOCASE AND kind IN (`+kinds+`)
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND relayed_from = '' AND relay_author = '' AND actor = ? COLLATE NOCASE AND kind IN (`+kinds+`)
 			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
 			return "", false
 		}

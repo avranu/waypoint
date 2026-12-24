@@ -2389,8 +2389,16 @@ func (s *Service) PublishIssue(ctx context.Context, actor *Actor, ref string) (*
 		}
 		now := s.nowMS()
 		for _, id := range ids {
-			if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', updated_at = ? WHERE id = ?`, now, id); err != nil {
-				return err
+			if i.Outside && id == i.ID {
+				// Approving an outside issue clears any stale mirror-account
+				// agent provenance left from pre-WP-2705 laundering.
+				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', text_agent = '', reporter_agent = '', reviewed_by = NULL, reviewed_at = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
+					return err
+				}
+			} else {
+				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', updated_at = ? WHERE id = ?`, now, id); err != nil {
+					return err
+				}
 			}
 			var key string
 			if err := t.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, id).Scan(&key); err != nil {

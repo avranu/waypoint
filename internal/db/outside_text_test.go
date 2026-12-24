@@ -143,9 +143,9 @@ func TestMirrorQuarantineMigration0405(t *testing.T) {
 			}
 		}
 	}
-	check(`SELECT draft, outside, outside_forge, outside_relayed_from FROM issues WHERE id = 1`, int64(1), int64(1), int64(4), "mirror")
+	check(`SELECT draft, outside, outside_forge, outside_relayed_from, text_agent, reporter_agent FROM issues WHERE id = 1`, int64(1), int64(1), int64(4), "mirror", "", "")
 	check(`SELECT draft, outside FROM issues WHERE id = 2`, int64(0), int64(0))
-	check(`SELECT draft, outside FROM issues WHERE id = 3`, int64(0), int64(0))
+	check(`SELECT draft, outside, text_agent, reporter_agent FROM issues WHERE id = 3`, int64(0), int64(0), "forge/me", "forge/me")
 	check(`SELECT group_concat(body) FROM comments`, "native human note")
 	check(`SELECT issue_id, forge_id, external_id, author, relayed_from FROM outside_text`, int64(3), int64(4), "81", "forge-sync", "mirror")
 	check(`SELECT new_value FROM events WHERE kind = 'issue.commented'`, "")

@@ -1114,8 +1114,10 @@ func codeRabbitReviewedExpr(alias string) string {
 			WHERE pe.pr_id = ` + alias + `.id
 			  AND (
 			      (lower(pe.actor) IN ('coderabbitai','coderabbitai[bot]')
+			       AND pe.relayed_from = ''
 			       AND pe.kind IN ('reviewed','approved','changes_requested'))
-			      OR (lower(pe.relay_author) IN ('coderabbitai','coderabbitai[bot]')
+			      OR (lower(pe.relay_author) = 'coderabbitai[bot]'
+			          AND pe.relayed_from NOT IN ('', 'mirror')
 			          AND pe.kind IN ('reviewed','approved','changes_requested'))
 			      OR (? != '' AND lower(pe.actor) = lower(?)
 			          AND (lower(pe.body) LIKE '**coderabbitai[bot]** reviewed on %'
@@ -1166,8 +1168,10 @@ func (s *Service) codeRabbitPRReviewedSince(ctx context.Context, q queryer, mirr
 			WHERE pe.pr_id = p.id AND pe.created_at > ?
 			  AND (
 			      (lower(pe.actor) IN ('coderabbitai','coderabbitai[bot]')
+			       AND pe.relayed_from = ''
 			       AND pe.kind IN ('reviewed','approved','changes_requested'))
-			      OR (lower(pe.relay_author) IN ('coderabbitai','coderabbitai[bot]')
+			      OR (lower(pe.relay_author) = 'coderabbitai[bot]'
+			          AND pe.relayed_from NOT IN ('', 'mirror')
 			          AND pe.kind IN ('reviewed','approved','changes_requested'))
 			      OR (? != '' AND lower(pe.actor) = lower(?)
 			          AND (lower(pe.body) LIKE '**coderabbitai[bot]** reviewed on %'

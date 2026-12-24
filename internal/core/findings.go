@@ -445,7 +445,11 @@ func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *F
 		if isWaypointText(c.Body) {
 			return ThreadComment{}, false, nil
 		}
-		if !isPersonComment(c) {
+		if isMirrorAccount(f, c.Author) {
+			if isBotText(c.Body) {
+				continue
+			}
+		} else if !isPersonComment(c) {
 			continue
 		}
 		ok, err := s.isFindingReplyAuthor(ctx, q, f, prID, c)

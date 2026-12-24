@@ -275,17 +275,31 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 		return s.write(ctx, SystemActor(), func(t *tx) error { return s.releaseOutsideIssue(ctx, t, cur.ID, agent) })
 	case !outside || !changed:
 		if outside && !changed && f != nil && f.MirrorAccount != "" && strings.EqualFold(cur.TextAgent, forgeLoginAgent(f.MirrorAccount)) {
-			// Previously laundered mirror-account issue imported before WP-2705
-			// (never approved by PublishIssue, which leaves text_agent empty):
-			// quarantine it back to an outside draft.
-			return s.write(ctx, SystemActor(), func(t *tx) error {
-				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?, updated_at = ? WHERE id = ?`,
-					item.Author, f.ID, relayedFrom, s.nowMS(), cur.ID); err != nil {
-					return err
-				}
-				t.emit(&Event{Kind: EvIssueUpdated, ProjectID: cur.ProjectID, IssueID: cur.ID, IssueKey: cur.Key, Field: "draft", Old: "published", New: "draft", Quiet: true})
-				return nil
-			})
+			approved, err := s.hasApprovedOutsideIssue(ctx, s.db.R, cur.ID)
+			if err != nil {
+				return err
+			}
+			if !approved {
+				// Previously laundered mirror-account issue imported before WP-2705
+				// (never approved by PublishIssue): quarantine it back to an outside
+				// draft and strip stale mirror-account agent provenance.
+				mirrorAgent := forgeLoginAgent(f.MirrorAccount)
+				return s.write(ctx, SystemActor(), func(t *tx) error {
+					if _, err := t.ExecContext(ctx, `UPDATE issues
+						SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?,
+						    text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
+						    reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END,
+						    updated_at = ?
+						WHERE id = ?`,
+						item.Author, f.ID, relayedFrom, mirrorAgent, mirrorAgent, s.nowMS(), cur.ID); err != nil {
+						return err
+					}
+					if !cur.Draft {
+						t.emit(&Event{Kind: EvIssueUpdated, ProjectID: cur.ProjectID, IssueID: cur.ID, IssueKey: cur.Key, Field: "draft", Old: "published", New: "draft", Quiet: true})
+					}
+					return nil
+				})
+			}
 		}
 		if !held {
 			return nil
@@ -324,14 +338,21 @@ func (s *Service) addForgeComment(ctx context.Context, t *tx, f *Forge, i *Issue
 	return err
 }
 
+// hasApprovedOutsideIssue reports whether a person explicitly approved this
+// issue's text from outside via PublishIssue or ApproveOutside.
+func (s *Service) hasApprovedOutsideIssue(ctx context.Context, q queryer, issueID int64) (bool, error) {
+	var ok bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM audit_log
+		WHERE action = 'outside.approve' AND target_type = 'issue' AND target_id = ?
+		  AND (detail LIKE 'approved an issue %' OR detail LIKE 'approved a new title and description %'))`, issueID).Scan(&ok)
+	return ok, err
+}
+
 // setForgeCommentBody writes a forge comment's new text; agent is who it
 // counts as written by when agents may write as its login (WP-282), and a
-// person reviews it again.
+// person reviews it again. When agent is empty (person-only author or
+// human-approved outside edit), any stale agent provenance is cleared.
 func (s *Service) setForgeCommentBody(ctx context.Context, t *tx, commentID int64, body, agent string) error {
-	if agent == "" {
-		_, err := t.ExecContext(ctx, `UPDATE comments SET body = ?, updated_at = ? WHERE id = ?`, body, s.nowMS(), commentID)
-		return err
-	}
 	_, err := t.ExecContext(ctx, `UPDATE comments SET body = ?, updated_at = ?, agent = ?, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`,
 		body, s.nowMS(), agent, commentID)
 	return err
@@ -544,8 +565,8 @@ func (s *Service) releaseOutsideIssue(ctx context.Context, t *tx, issueID int64,
 		if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', updated_at = ? WHERE id = ?`, now, id); err != nil {
 			return err
 		}
-		if id == issueID && agent != "" {
-			if _, err := t.ExecContext(ctx, `UPDATE issues SET text_agent = ?, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`, agent, id); err != nil {
+		if id == issueID {
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET text_agent = ?, reporter_agent = ?, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`, agent, agent, id); err != nil {
 				return err
 			}
 		}
@@ -661,7 +682,10 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 	}
 	forgeAgent := forgeLoginAgent(account)
 	if _, err := t.ExecContext(ctx, `UPDATE issues
-		SET draft = 1, outside = 1, outside_by = '', outside_forge = ?, outside_relayed_from = 'mirror', updated_at = ?
+		SET draft = 1, outside = 1, outside_by = '', outside_forge = ?, outside_relayed_from = 'mirror',
+		    text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
+		    reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END,
+		    updated_at = ?
 		WHERE draft = 0 AND outside = 0
 		  AND EXISTS (
 		      SELECT 1 FROM external_links el
@@ -674,7 +698,7 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 		      SELECT 1 FROM audit_log a
 		      WHERE a.action = 'outside.approve' AND a.target_type = 'issue' AND a.target_id = issues.id
 		        AND (a.detail LIKE 'approved an issue %' OR a.detail LIKE 'approved a new title and description %')
-		  )`, forgeID, s.nowMS(), forgeID, forgeAgent, forgeAgent); err != nil {
+		  )`, forgeID, forgeAgent, forgeAgent, s.nowMS(), forgeID, forgeAgent, forgeAgent); err != nil {
 		return err
 	}
 	type movedComment struct {
