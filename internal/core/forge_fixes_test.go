@@ -501,6 +501,45 @@ func TestForgeDiscoverListsIgnoredAndClearsThem(t *testing.T) {
 	}
 }
 
+// The picker counts the projects an ignored repo would make once offered
+// again, so it needs the same hints as an offered one.
+func TestForgeDiscoverIgnoredRepoKeepsHints(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	e.s.Forges = mem
+	f := e.forge("github", "", false)
+	mem.repos[f.ID] = []ForgeRepo{{Path: "acme/api", Group: true}}
+	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{"acme/api"}}); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := e.s.PreviewDiscover(e.ctx, e.admin, f.ID)
+	if err != nil || len(preview) != 1 || !preview[0].Ignored || preview[0].Namespace != "acme" || !preview[0].NewNamespace {
+		t.Errorf("preview = %+v, %v, want acme/api ignored, under a new acme project", preview, err)
+	}
+}
+
+// Clearing an ignore doesn't contact the forge, so it needs no access token.
+func TestForgeUnignoreWithoutToken(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	e.s.Forges = mem
+	f := e.forge("github", "", false)
+	mem.repos[f.ID] = []ForgeRepo{{Path: "me/a"}}
+	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{"me/a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET token = '' WHERE id = ?`, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, "me/a"); err != nil {
+		t.Fatalf("clear without a token: %v", err)
+	}
+	var n int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("ignores = %d, %v", n, err)
+	}
+}
+
 type comment404Forge struct {
 	*memForge
 	missingIssue int

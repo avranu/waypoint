@@ -22,7 +22,7 @@ const short = (repo: string) => repo.slice(repo.lastIndexOf('/') + 1)
 
 /**
  * Lets an admin uncheck repos before discovery makes projects for them.
- * Unchecked repos are skipped for good (automatic projects leave them be).
+ * Unchecked repos are ignored (automatic projects leave them be) until offered again.
  */
 export function DiscoverPicker({
   forge,
@@ -30,15 +30,15 @@ export function DiscoverPicker({
   busy,
   onCancel,
   onConfirm,
-  onUnignore,
+  onOfferAgain,
 }: {
   forge: Forge | null
   repos: DiscoveredRepo[]
   busy: boolean
   onCancel: () => void
   onConfirm: (attach: string[], skip: string[]) => void
-  /** offers an ignored repo again */
-  onUnignore: (repo: string) => void
+  /** moves an ignored repo among the offered ones */
+  onOfferAgain: (repo: string) => void
 }) {
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
@@ -117,10 +117,8 @@ export function DiscoverPicker({
       <div className="sticky top-0 z-10 space-y-2 border-b border-line bg-raised p-3">
         <p className="text-[13px] text-muted">
           {offered.length > 0
-            ? `These would make ${totalMade} ${totalMade === 1 ? 'project' : 'projects'}. Uncheck the repositories you don't want: they won't get projects now or later. You can still attach one from a project's settings.`
-            : forge?.auto_projects
-              ? 'No new repositories to offer. Ignored repositories are listed below; offer one again to attach it or let automatic projects pick it up.'
-              : 'No new repositories to offer. Ignored repositories are listed below; offer one again to attach it.'}
+            ? `These would make ${totalMade} ${totalMade === 1 ? 'project' : 'projects'}. Uncheck the repositories you don't want: they'll be ignored, so automatic projects skip them. You can offer one again here later, or attach it from a project's settings.`
+            : 'No new repositories to offer. Ignored repositories are listed below; offer one again to attach it.'}
         </p>
         {repos.length > 10 && (
           <div className="relative">
@@ -209,7 +207,7 @@ export function DiscoverPicker({
                     size="sm"
                     variant="ghost"
                     disabled={busy}
-                    onClick={() => onUnignore(r.repo)}
+                    onClick={() => onOfferAgain(r.repo)}
                   >
                     Offer again
                   </Button>

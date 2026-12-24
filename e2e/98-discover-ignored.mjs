@@ -1,6 +1,6 @@
 // The Discover repositories picker lists the repos a deleted project left
-// ignored, marked, after the offered ones, and "Offer again" clears the
-// ignore. A fake GitHub lists the repos.
+// ignored, marked, after the offered ones, and "Offer again" offers one, whose
+// ignore is cleared when the picker is confirmed. A fake GitHub lists the repos.
 // Run after 01-signup-flow (user robin, an admin).
 import { chromium } from "playwright";
 import fs from "node:fs";
@@ -116,6 +116,28 @@ for (const [width, scheme] of looks(
     `${tag} all three are selected`,
   );
   await page.screenshot({ path: `${out}/offered-${width}-${scheme}.png` });
+
+  // Cancel writes nothing: the repo is still ignored.
+  const ignoredNow = async () =>
+    (await api("GET", `/forges/${f.id}/discover`))
+      .filter((r) => r.ignored)
+      .map((r) => r.repo)
+      .join();
+  ok(
+    (await ignoredNow()) === `gone/${tag}-old`,
+    `${tag} offering again writes nothing before the picker is confirmed`,
+  );
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.waitFor({ state: "detached" });
+  ok(
+    (await ignoredNow()) === `gone/${tag}-old`,
+    `${tag} Cancel leaves the repo ignored`,
+  );
+  await row.getByRole("button", { name: `Actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: "Discover repositories" }).click();
+  await dialog.getByRole("button", { name: "Offer again" }).click();
+  // It is selected a render after it moves: unchecking before that is undone.
+  await dialog.getByText("3 of 3 selected").waitFor();
 
   // Confirm with only the two kept repos, skipping gone-old again; then confirm
   // the ignored-only dialog shows Done and closes quietly without a toast.

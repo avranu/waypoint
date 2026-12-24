@@ -663,8 +663,10 @@ func (s *Service) PreviewDiscover(ctx context.Context, actor *Actor, forgeID int
 		return nil, err
 	}
 	out := make([]DiscoveredRepo, 0, len(repos)+len(ignored))
-	for _, r := range repos {
-		d := DiscoveredRepo{Repo: r.Path}
+	// Ignored repos carry the same hints, so the picker can count the projects
+	// one offered again would make.
+	for i, r := range append(repos, ignored...) {
+		d := DiscoveredRepo{Repo: r.Path, Ignored: i >= len(repos)}
 		err := s.db.R.QueryRowContext(ctx, `SELECT p.name FROM project_repos pr JOIN projects p ON p.id = pr.project_id
 			WHERE (pr.forge_id = ? AND pr.forge_repo_id = ? AND ? != 0) OR lower(pr.repo) = lower(?)
 			ORDER BY pr.forge_repo_id = ? DESC, pr.sync_issues DESC, pr.id LIMIT 1`, f.ID, r.ID, r.ID, r.Path, r.ID).Scan(&d.Joins)
@@ -681,16 +683,13 @@ func (s *Service) PreviewDiscover(ctx context.Context, actor *Actor, forgeID int
 		}
 		out = append(out, d)
 	}
-	for _, r := range ignored {
-		out = append(out, DiscoveredRepo{Repo: r.Path, Ignored: true})
-	}
 	return out, nil
 }
 
 // UnignoreRepo clears the ignore on a repo, so discovery offers it again
 // (admins).
 func (s *Service) UnignoreRepo(ctx context.Context, actor *Actor, forgeID int64, repo string) error {
-	f, err := s.discoverForge(ctx, actor, forgeID)
+	f, err := s.adminForge(ctx, actor, forgeID, true)
 	if err != nil {
 		return err
 	}
@@ -757,14 +756,9 @@ func (s *Service) DiscoverRepos(ctx context.Context, actor *Actor, forgeID int64
 	return s.attachRepos(ctx, f, picked), nil
 }
 
+// discoverForge is adminForge for calls that list the forge's repositories.
 func (s *Service) discoverForge(ctx context.Context, actor *Actor, forgeID int64) (*Forge, error) {
-	if err := actor.CanWrite(); err != nil {
-		return nil, err
-	}
-	if !actor.IsAdmin() {
-		return nil, ErrForbidden
-	}
-	f, err := s.forgeByID(ctx, forgeID)
+	f, err := s.adminForge(ctx, actor, forgeID, true)
 	if err != nil {
 		return nil, err
 	}

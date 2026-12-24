@@ -51,9 +51,19 @@ export function ForgesTab() {
     forge: Forge
     repos: DiscoveredRepo[]
     enable: boolean
+    /** ignored repos offered again in the picker, still ignored until it's confirmed */
+    again: string[]
   } | null>(null)
   const attach = useMutation({
-    mutationFn: async (v: { forge: Forge; repos: string[]; skip: string[]; enable: boolean }) => {
+    mutationFn: async (v: {
+      forge: Forge
+      repos: string[]
+      skip: string[]
+      unignore: string[]
+      enable: boolean
+    }) => {
+      for (const repo of v.unignore)
+        await api.post(`/forges/${v.forge.id}/discover/unignore`, { repo })
       const r =
         v.repos.length || v.skip.length
           ? await api.post<{ added: number }>(`/forges/${v.forge.id}/discover`, {
@@ -94,30 +104,20 @@ export function ForgesTab() {
     // Plain Discover always opens the picker when ignored repos exist so admins can offer them again;
     // enabling automatic projects only interrupts when it would create more than ASK_ABOVE projects.
     if (projectsMade(offered) > ASK_ABOVE || (!enable && offered.length < repos.length))
-      setPicking({ forge, repos, enable })
-    else attach.mutate({ forge, repos: offered.map((r) => r.repo), skip: [], enable })
+      setPicking({ forge, repos, enable, again: [] })
+    else attach.mutate({ forge, repos: offered.map((r) => r.repo), skip: [], unignore: [], enable })
   }
-  const unignore = useMutation({
-    mutationFn: async (v: { forge: Forge; repo: string }) => {
-      await api.post(`/forges/${v.forge.id}/discover/unignore`, { repo: v.repo })
-      // The ignore is already cleared: if the reload fails, still show the repo as offered.
-      return qc.fetchQuery(q.discoverPreview(v.forge.id)).catch((e) => {
-        toastError(e)
-        return null
-      })
-    },
-    onSuccess: (repos, v) =>
-      setPicking((p) =>
-        p && p.forge.id === v.forge.id
-          ? {
-              ...p,
-              repos:
-                repos ?? p.repos.map((r) => (r.repo === v.repo ? { ...r, ignored: false } : r)),
-            }
-          : p,
-      ),
-    onError: toastError,
-  })
+  // Nothing is written until the picker is confirmed: clearing the ignore here would
+  // let automatic projects, or the next Discover, attach a repo after Cancel.
+  const offerAgain = (repo: string) =>
+    setPicking(
+      (p) =>
+        p && {
+          ...p,
+          again: [...p.again, repo],
+          repos: p.repos.map((r) => (r.repo === repo ? { ...r, ignored: false } : r)),
+        },
+    )
   const [editing, setEditing] = useState<Forge | 'new' | null>(null)
   const [deleting, setDeleting] = useState<Forge | null>(null)
   const [secret, setSecret] = useState<{ forge: Forge; secret: string } | null>(null)
@@ -223,8 +223,8 @@ export function ForgesTab() {
       <DiscoverPicker
         forge={picking?.forge ?? null}
         repos={picking?.repos ?? NO_REPOS}
-        busy={attach.isPending || unignore.isPending}
-        onUnignore={(repo) => picking && unignore.mutate({ forge: picking.forge, repo })}
+        busy={attach.isPending}
+        onOfferAgain={offerAgain}
         onCancel={() => {
           if (picking?.enable) toast(`Automatic projects stay off for ${picking.forge.name}`)
           setPicking(null)
@@ -232,7 +232,13 @@ export function ForgesTab() {
         onConfirm={(repos, skip) =>
           picking &&
           (repos.length || skip.length || picking.enable
-            ? attach.mutate({ forge: picking.forge, repos, skip, enable: picking.enable })
+            ? attach.mutate({
+                forge: picking.forge,
+                repos,
+                skip,
+                unignore: picking.again.filter((r) => repos.includes(r)),
+                enable: picking.enable,
+              })
             : setPicking(null))
         }
       />
