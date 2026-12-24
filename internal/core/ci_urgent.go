@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
 
 // CIUrgentLabel is the pull request label that sends its CI to the urgent
@@ -122,10 +124,21 @@ const urgentAuditJob = `(kind = '` + JobAudit + `' AND source = '` + auditSource
 	` AND ` + urgentTaskStage + `))` +
 	`)))))`
 
+// urgentOverlapApplyJob is SQL true for a runner_jobs row (table runner_jobs,
+// no alias) that is a Stage-2 PR overlap apply gating an urgent pull request.
+// It shares the tier of the rounds it holds off, so the tier's oldest-first
+// order takes it before any round queued after it; otherwise each newer urgent
+// round would overtake it for as long as CI stayed red (5931.2). A gated pull
+// request is one of the row's pair, which keeps the probe on primary keys.
+var urgentOverlapApplyJob = `(source = '` + prReconcileSource + `' AND EXISTS (SELECT 1 FROM pr_overlaps o JOIN pull_requests p ON p.id IN (o.low_pr_id, o.high_pr_id)
+	WHERE o.id = runner_jobs.source_id AND o.runner_job_id = runner_jobs.id AND o.status = '` + proverlap.StatusApplying + `' AND o.stage = '` + proverlap.StageApply + `'
+	AND ` + overlapStage2GatedPRSQL("p.id") + ` AND ` + urgentPR + `))`
+
 // urgentJob is SQL true for any runner_jobs row (table runner_jobs, no alias)
-// that belongs to the urgent claim tier: urgent pull requests' babysit rounds
-// and urgent pull requests' / pre-PR tasks' audits (WP-686, WP-2287).
-const urgentJob = `(` + urgentRoundJob + ` OR ` + urgentAuditJob + `)`
+// that belongs to the urgent claim tier: urgent pull requests' babysit rounds,
+// urgent pull requests' / pre-PR tasks' audits (WP-686, WP-2287) and the
+// Stage-2 overlap applies on urgent pull requests' branches.
+var urgentJob = `(` + urgentRoundJob + ` OR ` + urgentAuditJob + ` OR ` + urgentOverlapApplyJob + `)`
 
 // armedPRAuditJob is SQL true for a runner_jobs row (table runner_jobs, no
 // alias) that is a code audit attached to an armed open/draft pull request

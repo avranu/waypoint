@@ -77,18 +77,6 @@ type Config struct {
 	// (WAYPOINT_DECIDE_URL) for Stage-1 behavioral alignment screening (WP-2277).
 	// DecideToken, when set, is sent as a bearer token (WAYPOINT_DECIDE_TOKEN).
 	DecideURL, DecideToken string
-	// NeonEscalateUntil overrides the expiry of the temporary pre-reset Neon
-	// escalation window for complex Claude runner jobs
-	// (WAYPOINT_NEON_ESCALATE_UNTIL, WP-2500), which begins at tempNeonStart.
-	// Empty is tempFableStart; "off", or a value that isn't an RFC 3339 time,
-	// turns Neon escalation off independently of FableEscalateUntil.
-	NeonEscalateUntil string
-	// FableEscalateUntil overrides the expiry of the temporary Fable escalation
-	// window for complex Claude runner jobs (WAYPOINT_FABLE_ESCALATE_UNTIL,
-	// WP-2405), which begins at tempFableStart. Empty is tempFableDefaultUntil;
-	// "off", or a value that isn't an RFC 3339 time, turns Fable escalation
-	// off independently of NeonEscalateUntil.
-	FableEscalateUntil string
 }
 
 // emailService is the email domain's operations; Service embeds it, so their
@@ -183,11 +171,7 @@ type Service struct {
 	forgeSyncHTTPClient *http.Client
 
 	started time.Time
-	// neonUntil and fableUntil end the temporary escalation windows
-	// (neonEscalationUntil, fableEscalationUntil).
-	neonUntil  time.Time
-	fableUntil time.Time
-	jobs       *jobLedger
+	jobs    *jobLedger
 
 	feedbackBusy         atomic.Bool
 	safetyXCheckBusy     atomic.Bool
@@ -577,14 +561,6 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.k.AfterCommit = s.dispatch
 	s.subscribe()
 	s.started = s.now()
-	s.neonUntil = s.neonEscalationUntil(cfg.NeonEscalateUntil)
-	s.fableUntil = s.fableEscalationUntil(cfg.FableEscalateUntil)
-	if now := s.now(); now.Before(s.neonUntil) && tempNeonStart.Before(s.neonUntil) {
-		log.Info("temporary pre-reset Neon escalation of complex Claude runner jobs", "from", tempNeonStart, "until", s.neonUntil, "model", assessorModel)
-	}
-	if now := s.now(); now.Before(s.fableUntil) && tempFableStart.Before(s.fableUntil) {
-		log.Info("temporary Fable escalation of complex Claude runner jobs", "from", tempFableStart, "until", s.fableUntil)
-	}
 	forgeEgress := cfg.Egress
 	forgeEgress.AllowLoopback = true
 	d.SetSlowHandler(func(ss db.SlowStatement) { s.log.Info(ss.String()) })
