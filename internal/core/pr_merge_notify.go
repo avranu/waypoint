@@ -212,7 +212,9 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 		alreadyActiveForSession := err == nil && existingState == PRMergeSubWaiting && existingExpires > nowMS
 		alreadyActiveForThread := threadSubID > 0 && threadSubExp > nowMS
 
-		if !alreadyActiveForSession {
+		// Moving the thread's live watch to its new session adds none, so
+		// neither cap applies to it.
+		if !alreadyActiveForSession && !alreadyActiveForThread {
 			var sessActive int
 			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM pr_merge_subscriptions WHERE session_id = ? AND state = ? AND expires_at > ?`,
 				actor.Session, PRMergeSubWaiting, nowMS).Scan(&sessActive); err != nil {
@@ -222,8 +224,7 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 				s.log.InfoContext(ctx, "pr merge notify: session subscription cap reached", "session", actor.Session, "active", sessActive, "max", maxPRMergeSubsPerSession)
 				return invalid("this session already has %d active PR merge subscriptions (maximum %d); cancel one first", sessActive, maxPRMergeSubsPerSession)
 			}
-		}
-		if !alreadyActiveForSession && !alreadyActiveForThread {
+
 			var userActive int
 			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM pr_merge_subscriptions WHERE user_id = ? AND state = ? AND expires_at > ?`,
 				actor.ID(), PRMergeSubWaiting, nowMS).Scan(&userActive); err != nil {
@@ -372,7 +373,9 @@ func (s *Service) findLiveSessionForT3Thread(ctx context.Context, userID int64, 
 // and wakes every eligible subscribed session/T3 thread once (WP-2737).
 // For T3-bound subscriptions whose original session ended before the thread
 // reconnected, the subscription remains waiting (until reconnect or TTL) so a
-// reconnect after merge still receives the wakeup (5900.3).
+// reconnect after merge still receives the wakeup (5900.3). One whose session
+// is only leave-alone or quiet waits too, for /wp continue or the next sign of
+// life.
 func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 	if e == nil || e.Kind != evPRStateEnded {
 		return
@@ -473,17 +476,17 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 				continue
 			}
 
-			// 2. Resolve delivery session (leave waiting on transient DB faults;
-			// keep T3-bound watches waiting when no session is live yet so a
-			// post-merge reconnect still receives the wakeup; expire non-T3
-			// ended or left-alone watches).
+			// 2. Resolve delivery session (leave waiting on transient DB faults,
+			// while the session is leave-alone or quiet, and while a T3 thread
+			// has no live session; expire only an ended non-T3 watch).
 			st, lerr := s.readSessionWakeState(ctx, sub.sessionID)
 			if lerr != nil {
 				s.log.WarnContext(ctx, "pr merge notify: read session wake state (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", lerr)
 				continue
 			}
-			if st.leftAlone {
-				settle(sub, PRMergeSubExpired, "session left alone")
+			// The person turned Waypoint off in a session that is still open:
+			// don't reach its thread by way of another session either.
+			if st.leftAlone && !st.ended {
 				continue
 			}
 			t3Thread := cmp(cleanT3ThreadID(sub.t3ThreadID), st.t3Thread)
@@ -501,6 +504,8 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 					continue
 				}
 				targetSessionID = succ
+			} else if !st.ended {
+				continue
 			} else {
 				settle(sub, PRMergeSubExpired, "session ended")
 				continue
@@ -607,21 +612,27 @@ func (s *Service) expirePRMergeSubscriptions(ctx context.Context) {
 func (s *Service) retryPendingPRMergeSubscriptions(ctx context.Context) {
 	nowMS := s.nowMS()
 	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
+	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT pr.id, pr.state
 		FROM pr_merge_subscriptions ms
 		JOIN pull_requests pr ON pr.id = ms.pr_id
 		WHERE ms.state = ? AND ms.expires_at > ? AND pr.state IN ('merged', 'closed')
 		  AND (
-			ms.t3_thread_id = ''
-			OR EXISTS (
+			(ms.t3_thread_id = '' AND EXISTS (
+				SELECT 1 FROM agent_sessions x WHERE x.id = ms.session_id
+				  AND (x.ended_at IS NOT NULL OR x.state = ? OR (x.left_alone_at IS NULL AND x.last_seen_at > ?))
+			))
+			OR (EXISTS (
 				SELECT 1 FROM agent_sessions x
 				WHERE x.user_id = ms.user_id AND x.t3_thread_id = ms.t3_thread_id
 				  AND x.ended_at IS NULL AND x.state != ? AND x.left_alone_at IS NULL AND x.last_seen_at > ?
-			)
-			OR EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = ms.session_id AND x.left_alone_at IS NOT NULL)
+			) AND ms.t3_thread_id != '' AND NOT EXISTS (
+				SELECT 1 FROM agent_sessions x WHERE x.id = ms.session_id
+				  AND x.left_alone_at IS NOT NULL AND x.ended_at IS NULL AND x.state != ?
+			))
 			OR EXISTS (SELECT 1 FROM users u WHERE u.id = ms.user_id AND u.disabled = 1)
 		  )
-		ORDER BY pr.id ASC LIMIT ?`, PRMergeSubWaiting, nowMS, SessionEnded, t3Cutoff, prMergeReconcileMax)
+		ORDER BY pr.id ASC LIMIT ?`, PRMergeSubWaiting, nowMS, SessionEnded, endedCutoff, SessionEnded, t3Cutoff, SessionEnded, prMergeReconcileMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "retry pending pr merge subscriptions: query", "err", err)
 		return

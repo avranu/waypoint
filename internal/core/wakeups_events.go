@@ -362,6 +362,7 @@ func (s *Service) scopedLiveSessionsForIssue(ctx context.Context, issueID, proje
 
 // findRequestSuccessorSession locates a live successor session for r when r's
 // original asking session is missing or ended (WP-2737, Audit 5839.6, Audit 5842.4):
+//  0. Live session of r.userID on the asking session's T3 thread.
 //  1. Live T3-bound session of r.userID in the same worktree (machine + cwd) not bound to a different issue.
 //  2. Live T3-bound session of r.userID bound to r's issue.
 //  3. Live non-T3 session of r.userID in the same worktree (machine + cwd) not bound to a different issue.
@@ -372,12 +373,15 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (
 	nowMS := s.nowMS()
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
-	var machine, cwd string
+	var machine, cwd, thread string
 	if r.sessionID.Valid && r.sessionID.Int64 > 0 {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT machine, cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).
-			Scan(&machine, &cwd); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT machine, cwd, t3_thread_id FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).
+			Scan(&machine, &cwd, &thread); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, err
 		}
+	}
+	if sid, err := s.findLiveSessionForT3Thread(ctx, r.userID, cleanT3ThreadID(thread)); err != nil || sid > 0 {
+		return sid, err
 	}
 	var reqIssue int64
 	if r.issueID.Valid {
@@ -547,8 +551,13 @@ func (s *Service) deliverSafetyReleasedWakeup(ctx context.Context, actor *Actor,
 		s.log.WarnContext(ctx, "safety release wakeup: lookup live sessions failed; will retry", "issue", e.IssueID, "err", err)
 		return false
 	}
-	if len(sessions) == 0 {
-		s.log.DebugContext(ctx, "safety release wakeup: no live bound sessions", "issue", e.IssueID)
+	parked, err := s.parkTargetsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID(), sessions)
+	if err != nil {
+		s.log.WarnContext(ctx, "safety release wakeup: lookup waiting threads failed; will retry", "issue", e.IssueID, "err", err)
+		return false
+	}
+	if len(sessions)+len(parked) == 0 {
+		s.log.DebugContext(ctx, "safety release wakeup: no bound sessions", "issue", e.IssueID)
 		return true
 	}
 	issueKey := strings.TrimSpace(e.IssueKey)
@@ -576,7 +585,7 @@ func (s *Service) deliverSafetyReleasedWakeup(ctx context.Context, actor *Actor,
 	// so automated notifications never lift quota/command guards or forge human
 	// prompt provenance (Audit 5839.3).
 	allOK := true
-	for _, sid := range sessions {
+	for _, sid := range slices.Concat(sessions, parked) {
 		stepKey := fmt.Sprintf("safety_release:%d:%d:%s", e.IssueID, sid, hash)
 		m, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false)
 		if err != nil {
@@ -590,6 +599,9 @@ func (s *Service) deliverSafetyReleasedWakeup(ctx context.Context, actor *Actor,
 		} else {
 			s.log.DebugContext(ctx, "safety release wakeup: already delivered or sending", "issue", issueKey, "session", sid, "step_key", stepKey)
 		}
+	}
+	if len(parked) > 0 {
+		s.rehomeThreadWakeups(ctx)
 	}
 	return allOK
 }
@@ -616,7 +628,11 @@ func (s *Service) onStageAbortedWakeup(ctx context.Context, actor *Actor, e *Eve
 
 func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e *Event) bool {
 	seen := map[int64]bool{}
-	var targets []int64
+	var targets, parked []int64
+	// Recorded sessions that can't be woken now but may be later: ended T3
+	// ones (by owner) and leave-alone ones.
+	ended := map[int64][]int64{}
+	woken := map[int64]bool{}
 	hadErr := false
 	addTarget := func(sid int64, allowQuietOpen bool) (endedOwner int64) {
 		if sid <= 0 || seen[sid] {
@@ -629,9 +645,12 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			return 0
 		}
 		if st.ended {
+			if allowQuietOpen && st.t3Thread != "" {
+				ended[st.userID] = append(ended[st.userID], sid)
+			}
 			return st.userID
 		}
-		if st.leftAlone {
+		if st.leftAlone && !allowQuietOpen {
 			return 0
 		}
 		if !allowQuietOpen && !st.pushLive {
@@ -647,6 +666,11 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			return 0
 		}
 		seen[sid] = true
+		if st.leftAlone {
+			parked = append(parked, sid)
+			return 0
+		}
+		woken[st.userID] = true
 		targets = append(targets, sid)
 		return 0
 	}
@@ -680,6 +704,18 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			addTarget(sid, false)
 		}
 	}
+	for uid, old := range ended {
+		if woken[uid] {
+			continue
+		}
+		ok, perr := s.sessionCanSeeIssue(ctx, uid, e.ProjectID, e.IssueID)
+		if perr != nil {
+			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", uid, "err", perr)
+			hadErr = true
+		} else if ok {
+			parked = append(parked, slices.Max(old))
+		}
+	}
 	if !hadRecordedSessions {
 		sids, lerr := s.scopedLiveSessionsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID())
 		if lerr != nil {
@@ -689,10 +725,16 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		for _, sid := range sids {
 			addTarget(sid, false)
 		}
+		waiting, werr := s.parkTargetsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID(), targets)
+		if werr != nil {
+			s.log.WarnContext(ctx, "stage abort wakeup: lookup waiting threads failed; will retry", "issue", e.IssueID, "err", werr)
+			hadErr = true
+		}
+		parked = append(parked, waiting...)
 	}
-	if len(targets) == 0 {
+	if len(targets)+len(parked) == 0 {
 		if !hadErr {
-			s.log.DebugContext(ctx, "stage abort wakeup: no live bound sessions", "issue", e.IssueID)
+			s.log.DebugContext(ctx, "stage abort wakeup: no bound sessions", "issue", e.IssueID)
 		}
 		return !hadErr
 	}
@@ -715,7 +757,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		who, issueKey, abortedCount, reasonSuffix)
 	// Waypoint-generated system wakeup: leave created_by NULL (FromPerson=false)
 	// per Audit 5839.3.
-	for _, sid := range targets {
+	for _, sid := range slices.Concat(targets, parked) {
 		stepKey := fmt.Sprintf("stage:%d:aborted:%d", stageRunID, sid)
 		m, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false)
 		if err != nil {
@@ -729,6 +771,9 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		} else {
 			s.log.DebugContext(ctx, "stage abort wakeup: already delivered or sending", "issue", issueKey, "session", sid, "step_key", stepKey)
 		}
+	}
+	if len(parked) > 0 {
+		s.rehomeThreadWakeups(ctx)
 	}
 	return !hadErr
 }

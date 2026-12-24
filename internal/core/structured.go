@@ -2253,7 +2253,7 @@ func (s *Service) tryDeliverStageHandoff(ctx context.Context, p *Project, iss *I
 				fmt.Sprintf("Stage %q (%s) is ready on %s, but no live agent session is attached.", stage.StageName, stage.State, iss.Key),
 				"/issue/"+iss.Key)
 		}
-		return true
+		return s.parkStageMessage(ctx, iss, stage, prompt, fmt.Sprintf("stage:%d:r%d:%s", stage.ID, stage.ReviewRound, stage.State))
 	}
 	sid := x.ID
 	stage.SessionID = &sid
@@ -2313,7 +2313,7 @@ func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage 
 				ClipText(body, 300, "…"),
 				"/issue/"+iss.Key)
 		}
-		return true
+		return s.parkStageMessage(ctx, iss, stage, body, stepKey)
 	}
 	return s.queueStageSessionMessage(ctx, iss, stage, x.ID, x.State == SessionIdle, body, stepKey)
 }

@@ -814,13 +814,15 @@ func TestAudit5839_T3WakeupsSurvive25HoursIdle(t *testing.T) {
 	pr6Merged := pr6In
 	pr6Merged.State = "merged"
 	se.pullHook("closed", pr6Merged)
-	for label, sid := range map[string]int64{"ended non-T3": sid2, "left-alone T3": sid3} {
+	// An ended non-T3 session can never be woken again; a leave-alone one is
+	// still open, so its watch waits for /wp continue (Audit 5999.3).
+	for sid, want := range map[int64]string{sid2: PRMergeSubExpired, sid3: PRMergeSubWaiting} {
 		var subState string
 		if err := se.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, pr6.ID, sid).Scan(&subState); err != nil {
 			t.Fatal(err)
 		}
-		if subState != PRMergeSubExpired {
-			t.Fatalf("5839.8/c11789: %s subscriber state = %q, want %q", label, subState, PRMergeSubExpired)
+		if subState != want {
+			t.Fatalf("5839.8/c11789/5999.3: session %d subscription state = %q, want %q", sid, subState, want)
 		}
 	}
 }
@@ -2724,8 +2726,10 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 		}
 		jobsBefore = len(a.jobs)
 		a.s.repostQueuedNews(a.ctx)
-		if len(a.jobs) != jobsBefore {
-			t.Fatalf("c11784: repostQueuedNews retried decided request past maxPushFailuresPerHour (%d new jobs)", len(a.jobs)-jobsBefore)
+		for _, job := range a.jobs[jobsBefore:] {
+			if mj := decodeMessageJob(t, job.Input); mj.T3ThreadID == "thr-dead-req" {
+				t.Fatalf("c11784: repostQueuedNews retried decided request past maxPushFailuresPerHour: %+v", mj)
+			}
 		}
 
 		// 4. c11785: moveOrphanMessages must keep safety_release and issue-bound

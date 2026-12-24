@@ -694,6 +694,8 @@ const repostNewsScanMax = 200
 func (s *Service) repostQueuedNews(ctx context.Context) {
 	s.retryPendingEventWakeups(ctx)
 	s.retryPendingPRMergeSubscriptions(ctx)
+	s.rehomeThreadWakeups(ctx)
+	s.retryOrphanedDecisions(ctx)
 	now := s.nowMS()
 	endedCutoff := now - sessionEndedAfter.Milliseconds()
 	t3Cutoff := now - t3WakeupAfter.Milliseconds()

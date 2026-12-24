@@ -222,6 +222,9 @@ type Service struct {
 	// repostQueuedNews retries them once the DB recovers (WP-2737, Audit 5923.2).
 	pendingWakeupsMu sync.Mutex
 	pendingWakeups   []pendingEventWakeup
+	// orphanDecisionAfterID is the last request id retryOrphanedDecisions
+	// checked.
+	orphanDecisionAfterID atomic.Int64
 
 	rnd             func() float64
 	beta            func(a, b float64) float64
