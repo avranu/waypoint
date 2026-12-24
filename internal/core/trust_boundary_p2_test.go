@@ -367,12 +367,32 @@ func TestTrustBoundaryP2_BabysitterTokenLeastPrivilegeAndProtectedPaths(t *testi
 		})
 	})
 
+	t.Run("protectedPaths covers .waypoint/pre-push", func(t *testing.T) {
+		globs, _ := babysitProtectPaths(&PullRequest{HeadRef: "feat/ordinary", filesKnown: true})
+		if got := protectedTouched(globs, []string{".waypoint/pre-push"}); len(got) != 1 {
+			t.Errorf("babysitProtectPaths does not protect .waypoint/pre-push (globs=%v)", globs)
+		}
+	})
+
+	t.Run("depUpdateExemptLockfiles exempts nothing on a forge-sync branch", func(t *testing.T) {
+		mirroredDep := &PullRequest{
+			HeadRef:     "forge-sync/pr/42",
+			Title:       "Bump lodash from 4.17.20 to 4.17.21",
+			Author:      "dependabot[bot]",
+			forgeAuthor: "mirror",
+			filesKnown:  true,
+			files:       []string{"package.json", "package-lock.json"},
+		}
+		if exempt := depUpdateExemptLockfiles(mirroredDep); len(exempt) != 0 {
+			t.Errorf("depUpdateExemptLockfiles exempted %v on forge-sync/pr/42", exempt)
+		}
+	})
+
 	t.Run("protectedPaths covers .waypoint, .claude, instruction files, gitleaks, and coderabbit config", func(t *testing.T) {
 		xfailVuln(t, "WP-2709", func(v *vulnAssert) {
 			pr := &PullRequest{HeadRef: "feat/ordinary", filesKnown: true}
 			globs, _ := babysitProtectPaths(pr)
 			mustProtect := []string{
-				".waypoint/pre-push",
 				".waypoint/worktree-setup",
 				".claude/settings.json",
 				"AGENTS.md",
@@ -391,18 +411,10 @@ func TestTrustBoundaryP2_BabysitterTokenLeastPrivilegeAndProtectedPaths(t *testi
 
 	t.Run("depUpdateExemptLockfiles rejects mirrored Dependabot branches", func(t *testing.T) {
 		xfailVuln(t, "WP-2709", func(v *vulnAssert) {
-			mirroredDep := &PullRequest{
-				HeadRef:     "forge-sync/pr/42",
-				Title:       "Bump lodash from 4.17.20 to 4.17.21",
-				Author:      "dependabot[bot]",
-				forgeAuthor: "mirror",
-				filesKnown:  true,
-				files:       []string{"package.json", "package-lock.json"},
-			}
 			// A GitHub-mirrored Dependabot PR carries forgeAuthor != Author (the
 			// mirror copier opened it on Forgejo), unlike a native Dependabot PR
 			// where forgeAuthor matches Author (WP-2219, c11442).
-			mirroredDep2 := &PullRequest{
+			mirroredDep := &PullRequest{
 				HeadRef:     "dependabot/npm_and_yarn/lodash-4.17.21",
 				Author:      "dependabot[bot]",
 				forgeAuthor: "mirror",
@@ -410,9 +422,6 @@ func TestTrustBoundaryP2_BabysitterTokenLeastPrivilegeAndProtectedPaths(t *testi
 				files:       []string{"package.json", "package-lock.json"},
 			}
 			if exempt := depUpdateExemptLockfiles(mirroredDep); len(exempt) != 0 {
-				v.Fail("VULN: depUpdateExemptLockfiles exempted %v on forge-sync/pr/42", exempt)
-			}
-			if exempt := depUpdateExemptLockfiles(mirroredDep2); len(exempt) != 0 {
 				v.Fail("VULN: depUpdateExemptLockfiles exempted %v on GitHub-mirrored Dependabot PR (forgeAuthor=mirror) without explicit approval", exempt)
 			}
 		})
