@@ -1205,8 +1205,9 @@ func (s *Service) resumeDeferredPROverlapApplyForPR(ctx context.Context, prID in
 // runner_job_id) or past their retry time (5961.3).
 //
 // It returns why a push on prID must still wait, or "": such an apply is being
-// acted on by another goroutine, or is waiting for a push on another pull
-// request it gates, which a new round here would only alternate with. It never
+// acted on by another goroutine, couldn't be read, or is waiting for a push on
+// another pull request it gates, which a new round here would only alternate
+// with. It never
 // waits for the overlap lock, because callers may hold prID's babysit lock and
 // a lock holder may wait for one (SupersedePullRequest).
 func (s *Service) dispatchPROverlapApplies(ctx context.Context, prID int64, owed bool) string {
@@ -1248,7 +1249,11 @@ func (s *Service) dispatchPROverlapApplies(ctx context.Context, prID int64, owed
 		if ctx.Err() != nil {
 			break
 		}
-		if !s.dispatchOwedPROverlapApply(ctx, d.id, prID) {
+		clear, err := s.dispatchOwedPROverlapApply(ctx, d.id, prID)
+		if readFault(err) {
+			s.log.WarnContext(ctx, "resume deferred Stage-2 PR overlap apply", "overlap", d.id, "pr", prID, "err", err)
+		}
+		if readFault(err) || err == nil && !clear {
 			num := 0
 			if other, err := s.prByID(ctx, s.db.R, d.other); err == nil {
 				num = other.Number
@@ -1260,36 +1265,41 @@ func (s *Service) dispatchPROverlapApplies(ctx context.Context, prID int64, owed
 }
 
 // dispatchOwedPROverlapApply dispatches overlap row id and reports whether a
-// push on prID may go ahead: false when the row is locked by another goroutine,
+// push on prID may go ahead: not when the row is locked by another goroutine,
 // or stays without a job because of a push on a pull request it gates.
-func (s *Service) dispatchOwedPROverlapApply(ctx context.Context, id, prID int64) bool {
+func (s *Service) dispatchOwedPROverlapApply(ctx context.Context, id, prID int64) (bool, error) {
 	unlock, ok := s.overlapLocks.tryLock(id)
 	if !ok {
-		return false
+		return false, nil
 	}
 	defer unlock()
 	if err := s.dispatchPROverlapReconcileLocked(ctx, id); err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "resume deferred Stage-2 PR overlap apply", "overlap", id, "pr", prID, "err", err)
-		}
-		return true
+		return false, err
 	}
 	row, err := s.prOverlapByID(ctx, s.db.R, id)
-	if err != nil || row.RunnerJobID != 0 || row.Status != proverlap.StatusApplying ||
+	if err != nil {
+		return false, err
+	}
+	if row.RunnerJobID != 0 || row.Status != proverlap.StatusApplying ||
 		!strings.HasPrefix(row.OutcomeNote, prOverlapWaitBabysitPrefix) && !strings.HasPrefix(row.OutcomeNote, prOverlapWaitHeldPushPrefix) {
-		return true
+		return true, nil
 	}
 	var others []*PullRequest
 	for _, gated := range overlapStage2GatedPRIDs(row) {
 		if gated == prID {
 			continue
 		}
-		if pr, err := s.prByID(ctx, s.db.R, gated); err == nil {
-			others = append(others, pr)
+		pr, err := s.prByID(ctx, s.db.R, gated)
+		if err != nil {
+			return false, err
 		}
+		others = append(others, pr)
 	}
 	blocked, err := s.blockingBabysitPushForOverlap(ctx, others)
-	return err != nil || blocked == ""
+	if err != nil {
+		return false, err
+	}
+	return blocked == "", nil
 }
 
 // holdPushForPROverlapApply is asked before a babysit push job (a round or a
