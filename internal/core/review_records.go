@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -62,14 +63,18 @@ func (s *Service) draw() float64 {
 }
 
 // normalizeModel names the weights behind a model id, so the same model
-// served by different providers compares equal: the provider path is
-// dropped ("groq/openai/gpt-oss-120b", "cloudflare/@cf/openai/gpt-oss-120b")
-// and a size tag reads as part of the name ("ollama-eshu/gpt-oss:120b").
+// served by different providers compares equal: the provider path and Bedrock
+// Claude wrappers are dropped ("groq/openai/gpt-oss-120b",
+// "cloudflare/@cf/openai/gpt-oss-120b", "us.anthropic.claude-opus-5.7-v1:0"),
+// Claude's dot version spelling maps to dash ("claude-opus-5-7"), and a size
+// tag reads as part of the name ("ollama-eshu/gpt-oss:120b").
 func normalizeModel(id string) string {
 	id = strings.ToLower(strings.TrimSpace(id))
 	if n := strings.LastIndex(id, "/"); n >= 0 {
 		id = id[n+1:]
 	}
+	id = strength.StripBedrockClaude(id)
+	id = strength.NormalizeClaudeDots(id)
 	return strings.ReplaceAll(id, ":", "-")
 }
 
