@@ -1559,3 +1559,236 @@ func TestLoopAudit5847RecurringGapMatchesRewordedCloseLineWithoutLexicalOverlap(
 		})
 	}
 }
+
+// TestLoopAudit5925LargeShrinkingCountsNotStagnation proves 5925.1:
+// 7+ digit decimal error counts are NOT stripped by the hex-hash normalizer,
+// so shrinking large counts produce distinct digests and never trip check
+// stagnation, while genuine hex hashes still normalize and worsening 7-digit
+// counts still trip non-shrinking count stagnation.
+func TestLoopAudit5925LargeShrinkingCountsNotStagnation(t *testing.T) {
+	d1 := normalizeCheckErrorDigest("1000002 errors")
+	d2 := normalizeCheckErrorDigest("1000001 errors")
+	d3 := normalizeCheckErrorDigest("1000000 errors")
+	if d1 == d2 || d2 == d3 || d1 == d3 {
+		t.Fatalf("7-digit decimal error counts must produce distinct digests, got %q %q %q", d1, d2, d3)
+	}
+	// Genuine hex hashes (mixed hex digits/letters or 0x-prefixed) still normalize identically.
+	if a, b := normalizeCheckErrorDigest("commit a42c866 failed at 0x7fff1234"), normalizeCheckErrorDigest("commit 30e953daf failed at 0xdeadbeef"); a != b {
+		t.Fatalf("hex hashes and 0x addresses must still normalize identically, got %q vs %q", a, b)
+	}
+
+	// End-to-end shrinking 7-digit counts through cmdLoopCheck must NOT trip stagnation.
+	repo := initTempGitRepo(t)
+	countFile := filepath.Join(t.TempDir(), "bigcnt.txt")
+	probePath := filepath.Join(repo, ".waypoint", "verify")
+	if err := os.MkdirAll(filepath.Dir(probePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probe := fmt.Sprintf("#!/bin/sh\necho \"$(cat %q) errors\" >&2\nexit 1\n", countFile)
+	if err := os.WriteFile(probePath, []byte(probe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, repo, ".waypoint/verify", probe, "add large-count probe")
+
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-5925-1")
+	if err := cmdLoopStart(c, []string{"Fix large migration errors"}); err != nil {
+		t.Fatal(err)
+	}
+	for i, n := range []int{1000002, 1000001, 1000000} {
+		if err := os.WriteFile(countFile, []byte(fmt.Sprintf("%d", n)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, "work.go", fmt.Sprintf("package p\n// %d\n", n), fmt.Sprintf("fix %d", i+1))
+		_ = cmdLoopCheck(c, nil)
+	}
+	h := analyzeLoopHealth(c.state.Loops["sess-5925-1"], repo, gitCurrentHead(repo))
+	if h.hasCheckBlocking() {
+		t.Fatalf("shrinking 7-digit counts (1000002->1000001->1000000) must not trip check stagnation, got %+v", h)
+	}
+
+	// Worsening 7-digit counts must still trip non-shrinking count stagnation.
+	for i, n := range []int{1000001, 1000002} {
+		if err := os.WriteFile(countFile, []byte(fmt.Sprintf("%d", n)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, "work.go", fmt.Sprintf("package p\n// reg %d\n", n), fmt.Sprintf("reg %d", i+1))
+		_ = cmdLoopCheck(c, nil)
+	}
+	h2 := analyzeLoopHealth(c.state.Loops["sess-5925-1"], repo, gitCurrentHead(repo))
+	if !h2.hasCheckBlocking() || !strings.Contains(strings.Join(h2.summaryLines(4), "\n"), "error count did not shrink") {
+		t.Fatalf("worsening 7-digit counts (1000000->1000001->1000002) must trip non-shrinking count stagnation, got %+v", h2)
+	}
+}
+
+// TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep proves 5925.2:
+// Switching from one ignored-gate stage (dirty at Level 1) to another (check)
+// gives the second stage its own Ground step instead of skipping to Reassess;
+// and when another source (verify) already put InterventionLevel at Reassess,
+// an ignored gate still gets its Ground step and clearing the gate preserves
+// verify's active InterventionLevel.
+func TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep(t *testing.T) {
+	t.Run("dirty_to_check_stage_switch", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		probePath := filepath.Join(repo, ".waypoint", "verify")
+		if err := os.MkdirAll(filepath.Dir(probePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(probePath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, ".waypoint/verify", "#!/bin/sh\nexit 0\n", "add passing probe")
+
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		t.Setenv("WAYPOINT_SESSION", "sess-5925-2a")
+		if err := cmdLoopStart(c, []string{"Complete task cleanly"}); err != nil {
+			t.Fatal(err)
+		}
+		stopIn := hookEventInput{SessionID: "sess-5925-2a", Cwd: repo, HookEventName: harness.EventStop}
+
+		// Drive dirty gate to Level 1 Ground (3 dirty Stops).
+		if err := os.WriteFile(filepath.Join(repo, "wip.go"), []byte("package p\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.evalLoopStop(stopIn)
+		_ = c.evalLoopStop(stopIn)
+		repDirty3 := c.evalLoopStop(stopIn)
+		if !strings.Contains(repDirty3.Reason, "Ground & Refocus") {
+			t.Fatalf("expected Ground banner on 3rd dirty Stop, got %+v", repDirty3)
+		}
+
+		// Commit cleanly so we move to the check gate, then ignore check across 3 commits.
+		commitFile(t, repo, "wip.go", "package p\n// c1\n", "c1")
+		_ = c.evalLoopStop(stopIn)
+		commitFile(t, repo, "wip.go", "package p\n// c2\n", "c2")
+		_ = c.evalLoopStop(stopIn)
+		commitFile(t, repo, "wip.go", "package p\n// c3\n", "c3")
+		repCheck3 := c.evalLoopStop(stopIn)
+		if !strings.Contains(repCheck3.Reason, "Ground & Refocus") || strings.Contains(repCheck3.Reason, "Architectural Reassessment") {
+			t.Fatalf("second ignored-gate stage (check) must get Ground banner on first threshold hit, got %+v", repCheck3)
+		}
+
+		// Continuing to ignore check must still escalate Ground -> Reassess -> Fail-Closed.
+		commitFile(t, repo, "wip.go", "package p\n// c4\n", "c4")
+		repCheck4 := c.evalLoopStop(stopIn)
+		if !strings.Contains(repCheck4.Reason, "Architectural Reassessment") {
+			t.Fatalf("4th ignored check Stop must escalate to Reassess, got %+v", repCheck4)
+		}
+		commitFile(t, repo, "wip.go", "package p\n// c5\n", "c5")
+		repCheck5 := c.evalLoopStop(stopIn)
+		if !strings.Contains(repCheck5.Reason, "Do NOT claim the goal is complete") {
+			t.Fatalf("5th ignored check Stop must fail closed, got %+v", repCheck5)
+		}
+	})
+
+	t.Run("other_source_at_reassess_still_grounds_gate", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		probePath := filepath.Join(repo, ".waypoint", "verify")
+		if err := os.MkdirAll(filepath.Dir(probePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(probePath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, ".waypoint/verify", "#!/bin/sh\nexit 0\n", "add passing probe")
+
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		t.Setenv("WAYPOINT_SESSION", "sess-5925-2b")
+		if err := cmdLoopStart(c, []string{"Fix parser cleanly"}); err != nil {
+			t.Fatal(err)
+		}
+		// Put verify intervention ladder at Level 2 Reassess.
+		for i := 1; i <= 4; i++ {
+			commitFile(t, repo, "p.go", fmt.Sprintf("package p\nvar x = %d\n", i), fmt.Sprintf("try %d", i))
+			_ = cmdLoopCheck(c, nil)
+			_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Nil slice fails", "--gaps", "Handle nil slice in p.go:2"})
+		}
+		if got := c.state.Loops["sess-5925-2b"].InterventionLevel; got != loopInterventionReassess {
+			t.Fatalf("expected verify InterventionLevel=2, got %d", got)
+		}
+
+		// Now ignore check gate across 3 commits -> first threshold hit must Ground, NOT jump to fail-closed!
+		stopIn := hookEventInput{SessionID: "sess-5925-2b", Cwd: repo, HookEventName: harness.EventStop}
+		for i := 1; i <= 2; i++ {
+			commitFile(t, repo, "p.go", fmt.Sprintf("package p\nvar x = %d\n", 10+i), fmt.Sprintf("skip check %d", i))
+			_ = c.evalLoopStop(stopIn)
+		}
+		commitFile(t, repo, "p.go", "package p\nvar x = 13\n", "skip check 3")
+		rep := c.evalLoopStop(stopIn)
+		if !strings.Contains(rep.Reason, "Ground & Refocus") || strings.Contains(rep.Reason, "Do NOT claim the goal is complete") {
+			t.Fatalf("ignored check gate with verify at Reassess must Ground first instead of failing closed, got %+v", rep)
+		}
+
+		// Executing wp loop check clears GateInterventionLevel without erasing verify's Level 2 InterventionLevel.
+		if err := cmdLoopCheck(c, nil); err != nil {
+			t.Fatalf("cmdLoopCheck: %v", err)
+		}
+		l := c.state.Loops["sess-5925-2b"]
+		if l.GateInterventionLevel != loopInterventionNone {
+			t.Fatalf("running check must clear GateInterventionLevel, got %d", l.GateInterventionLevel)
+		}
+		if l.InterventionLevel != loopInterventionReassess || l.InterventionSource != "verify" {
+			t.Fatalf("clearing gate must preserve verify InterventionLevel=2 source=verify, got level=%d source=%q", l.InterventionLevel, l.InterventionSource)
+		}
+	})
+}
+
+// TestLoopAudit5925NegationWithInterveningVerbsNotScopeDrift proves 5925.3:
+// Negated phrases with intervening introduction/presence verbs ("without
+// introducing unrelated changes", "did not introduce unrelated changes") do not
+// false-positive as scope_drift, while unnegated or unremoved drift ("did not
+// revert unrelated changes", "did not pass tests, introduced unrelated changes")
+// still trips scope_drift.
+func TestLoopAudit5925NegationWithInterveningVerbsNotScopeDrift(t *testing.T) {
+	negated := []struct {
+		text, phrase string
+	}{
+		{"Fixed the parser without introducing unrelated changes", "unrelated changes"},
+		{"Fixed the parser and did not introduce unrelated changes", "unrelated changes"},
+		{"Clean diff; didn't make any additional unrelated changes", "unrelated changes"},
+		{"Avoided unrelated changes and never deviated from the spec", "unrelated changes"},
+		{"Has not shown any evidence of scope drift", "scope drift"},
+		{"Completed work without going off-task", "off-task"},
+		{"Did not leave any skipped test in the suite", "skipped test"},
+	}
+	for _, tc := range negated {
+		if hasUnnegatedPhrase(tc.text, tc.phrase) {
+			t.Fatalf("hasUnnegatedPhrase(%q, %q) = true, want false", tc.text, tc.phrase)
+		}
+		l := &sessionLoop{
+			OriginalGoal: "Fix parser cleanly",
+			History: []loopRoundRecord{
+				{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: tc.text, Gaps: "Handle edge case"},
+			},
+		}
+		if h := analyzeLoopHealth(l, "", "1111111"); strings.Contains(strings.Join(h.signalKinds(), ","), string(loopSigScopeDrift)) {
+			t.Fatalf("negated summary %q must not trip scope_drift, got %+v", tc.text, h)
+		}
+	}
+
+	affirmative := []struct {
+		text, phrase string
+	}{
+		{"Did not revert unrelated changes from earlier commit", "unrelated changes"},
+		{"Did not fix skipped test in auth_test.go", "skipped test"},
+		{"Did not pass tests, introduced unrelated changes", "unrelated changes"},
+		{"Not only introduced unrelated changes, also broke auth", "unrelated changes"},
+	}
+	for _, tc := range affirmative {
+		if !hasUnnegatedPhrase(tc.text, tc.phrase) {
+			t.Fatalf("hasUnnegatedPhrase(%q, %q) = false, want true", tc.text, tc.phrase)
+		}
+		l := &sessionLoop{
+			OriginalGoal: "Fix parser cleanly",
+			History: []loopRoundRecord{
+				{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: tc.text, Gaps: "Clean up diff"},
+			},
+		}
+		if h := analyzeLoopHealth(l, "", "1111111"); !strings.Contains(strings.Join(h.signalKinds(), ","), string(loopSigScopeDrift)) {
+			t.Fatalf("affirmative drift summary %q must trip scope_drift, got %+v", tc.text, h)
+		}
+	}
+}

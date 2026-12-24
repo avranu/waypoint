@@ -100,6 +100,7 @@ type sessionLoop struct {
 	DeployWarnedSHA          string             `json:"deploy_warned_sha,omitempty"`
 	InterventionLevel        int                `json:"intervention_level,omitempty"`
 	InterventionSource       string             `json:"intervention_source,omitempty"`
+	GateInterventionLevel    int                `json:"gate_intervention_level,omitempty"`
 	CleanFailStreak          int                `json:"clean_fail_streak,omitempty"`
 	LastIntervenedRound      int                `json:"last_intervened_round,omitempty"`
 	LastIntervenedHead       string             `json:"last_intervened_head,omitempty"`
@@ -875,12 +876,15 @@ func clearLoopGateProgress(l *sessionLoop, executedStage string, cleanTree bool)
 		l.UnverifiedStopStreak = 0
 		l.LastIntervenedUnverified = 0
 	}
-	if l.InterventionSource == "gate" && l.IgnoredStageStreak < loopIgnoredStageThreshold && l.UnverifiedStopStreak < loopUnverifiedStopThreshold {
-		l.InterventionLevel = loopInterventionNone
-		l.InterventionSource = ""
-		l.CleanFailStreak = 0
-		l.LastIntervenedRound = 0
-		l.LastIntervenedHead = ""
+	if l.IgnoredStageStreak < loopIgnoredStageThreshold && l.UnverifiedStopStreak < loopUnverifiedStopThreshold {
+		l.GateInterventionLevel = loopInterventionNone
+		if l.InterventionSource == "gate" {
+			l.InterventionLevel = loopInterventionNone
+			l.InterventionSource = ""
+			l.CleanFailStreak = 0
+			l.LastIntervenedRound = 0
+			l.LastIntervenedHead = ""
+		}
 	}
 }
 
@@ -1075,6 +1079,10 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				return fmt.Sprintf("Advisory hotspot note (%s): %s. Verify whether a shared root cause exists while evaluating HEAD `%s`.\n\n",
 					strings.Join(h.signalKinds(), ", "), strings.Join(h.summaryLines(2), "; "), short7(head)), false
 			}
+			levelPtr := &l.InterventionLevel
+			if src == "gate" {
+				levelPtr = &l.GateInterventionLevel
+			}
 			hasNewEvidence := false
 			switch src {
 			case "gate":
@@ -1085,20 +1093,21 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				hasNewEvidence = l.Round > l.LastIntervenedRound
 			}
 			recordMeta := func() {
+				if src == "gate" {
+					l.LastIntervenedIgnored = l.IgnoredStageStreak
+					l.LastIntervenedUnverified = l.UnverifiedStopStreak
+					return
+				}
 				l.InterventionSource = src
 				l.LastIntervenedRound = l.Round
 				l.LastIntervenedHead = head
-				switch src {
-				case "check":
+				if src == "check" {
 					l.LastIntervenedCheckFails = l.CheckFailStreak
-				case "gate":
-					l.LastIntervenedIgnored = l.IgnoredStageStreak
-					l.LastIntervenedUnverified = l.UnverifiedStopStreak
 				}
 			}
 			switch {
-			case l.InterventionLevel == loopInterventionNone:
-				l.InterventionLevel = loopInterventionGround
+			case *levelPtr == loopInterventionNone:
+				*levelPtr = loopInterventionGround
 				recordMeta()
 				appendLoopIntervention(l, loopIntervention{
 					Level:   loopInterventionGround,
@@ -1110,8 +1119,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					At:      now,
 				})
 				return formatInterventionPrefix(loopInterventionGround, l, h), false
-			case l.InterventionLevel == loopInterventionGround && hasNewEvidence:
-				l.InterventionLevel = loopInterventionReassess
+			case *levelPtr == loopInterventionGround && hasNewEvidence:
+				*levelPtr = loopInterventionReassess
 				recordMeta()
 				appendLoopIntervention(l, loopIntervention{
 					Level:   loopInterventionReassess,
@@ -1123,8 +1132,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					At:      now,
 				})
 				return formatInterventionPrefix(loopInterventionReassess, l, h), false
-			case l.InterventionLevel >= loopInterventionReassess && hasNewEvidence:
-				l.InterventionLevel = loopInterventionStop
+			case *levelPtr >= loopInterventionReassess && hasNewEvidence:
+				*levelPtr = loopInterventionStop
 				recordMeta()
 				appendLoopIntervention(l, loopIntervention{
 					Level:   loopInterventionStop,
@@ -1142,7 +1151,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			// issued: repeat the current banner on the same failed HEAD (or if tree
 			// oscillated back), or give a concise note on a brand-new candidate HEAD.
 			if src != "verify" || head == "" || head == l.LastIntervenedHead || slices.Contains(h.signalKinds(), string(loopSigOscillation)) {
-				return formatInterventionPrefix(l.InterventionLevel, l, h), false
+				return formatInterventionPrefix(*levelPtr, l, h), false
 			}
 			return fmt.Sprintf("Note: prior loop health signals (%s) are attached to `wp loop verify-prompt` so the independent verifier checks whether HEAD `%s` actually resolved the root cause.\n\n",
 				strings.Join(h.signalKinds(), ", "), short7(head)), false
@@ -1154,18 +1163,25 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		// committed since the previous dirty Stop and resets the streak cleanly.
 		noteIgnoredStage := func(stage string) (string, bool) {
 			l.UnverifiedStopStreak++
+			resetGateLadderIfBelowUnverified := func() {
+				if l.UnverifiedStopStreak < loopUnverifiedStopThreshold {
+					l.GateInterventionLevel = loopInterventionNone
+					l.LastIntervenedUnverified = 0
+					if l.InterventionSource == "gate" {
+						l.InterventionLevel = loopInterventionNone
+						l.InterventionSource = ""
+						l.CleanFailStreak = 0
+						l.LastIntervenedRound = 0
+						l.LastIntervenedHead = ""
+					}
+				}
+			}
 			switch {
 			case stage == "dirty" && l.IgnoredStage == "dirty" && head != "" && head != l.IgnoredStageHead:
 				l.IgnoredStageHead = head
 				l.IgnoredStageStreak = 1
 				l.LastIntervenedIgnored = 0
-				if l.InterventionSource == "gate" && l.UnverifiedStopStreak < loopUnverifiedStopThreshold {
-					l.InterventionLevel = loopInterventionNone
-					l.InterventionSource = ""
-					l.CleanFailStreak = 0
-					l.LastIntervenedRound = 0
-					l.LastIntervenedHead = ""
-				}
+				resetGateLadderIfBelowUnverified()
 			case l.IgnoredStage == stage:
 				l.IgnoredStageStreak++
 			default:
@@ -1173,6 +1189,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				l.IgnoredStageHead = head
 				l.IgnoredStageStreak = 1
 				l.LastIntervenedIgnored = 0
+				resetGateLadderIfBelowUnverified()
 			}
 			var sigs []loopHealthSignal
 			if l.IgnoredStageStreak >= loopIgnoredStageThreshold {
@@ -1516,7 +1533,7 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 		b.WriteByte('\n')
 	}
 	if health.Tripped {
-		fmt.Fprintf(&b, "Health: ATTENTION (level %d) — %s\n", l.InterventionLevel, strings.Join(health.signalKinds(), ", "))
+		fmt.Fprintf(&b, "Health: ATTENTION (level %d) — %s\n", max(l.InterventionLevel, l.GateInterventionLevel), strings.Join(health.signalKinds(), ", "))
 	} else {
 		fmt.Fprintf(&b, "Health: converging (no round cap; bounded by progress & churn signals)\n")
 	}
@@ -2010,6 +2027,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 			l.CheckHistory = nil
 			l.InterventionLevel = loopInterventionNone
 			l.InterventionSource = ""
+			l.GateInterventionLevel = loopInterventionNone
 			l.CleanFailStreak = 0
 			l.LastIntervenedRound = 0
 			l.LastIntervenedHead = ""
@@ -2181,8 +2199,6 @@ func cmdLoopReassess(c *cli, args []string) error {
 			l.LastIntervenedRound = l.Round
 			l.LastIntervenedHead = head
 			l.LastIntervenedCheckFails = l.CheckFailStreak
-			l.LastIntervenedIgnored = l.IgnoredStageStreak
-			l.LastIntervenedUnverified = l.UnverifiedStopStreak
 		}
 		appendLoopIntervention(l, loopIntervention{
 			Level:        max(l.InterventionLevel, loopInterventionReassess),

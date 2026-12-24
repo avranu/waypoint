@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -351,14 +352,45 @@ func normalizeCheckErrorDigest(output string) string {
 		return "<empty-output>"
 	}
 	s = checkVolatileRE.ReplaceAllString(s, "<v>")
+	s = checkHexHashRE.ReplaceAllStringFunc(s, func(tok string) string {
+		if isHexHashToken(tok) {
+			return "<v>"
+		}
+		return tok
+	})
 	s = checkLabeledVolatileRE.ReplaceAllString(s, "$1<v>")
 	s = strings.Join(strings.Fields(s), " ")
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:12])
 }
 
+// isHexHashToken distinguishes genuine hex hashes/addresses (0x-prefixed hex or
+// 7-64 char tokens containing both hex digits and hex letters) from plain
+// decimal counts like "1000002" or plain words like "defaced".
+func isHexHashToken(tok string) bool {
+	if len(tok) > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') {
+		return true
+	}
+	hasDigit := false
+	hasHexLetter := false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			hasHexLetter = true
+		}
+		if hasDigit && hasHexLetter {
+			return true
+		}
+	}
+	return false
+}
+
 var (
-	checkVolatileRE         = lazyre.New(`\b\d+(?:\.\d+)?(?:ms|µs|ns|s)\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|/tmp/[^\s'"` + "`" + `]+|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{7,64}\b`)
+	checkVolatileRE         = lazyre.New(`\b\d+(?:\.\d+)?(?:ms|µs|ns|s)\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|/tmp/[^\s'"` + "`" + `]+|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+	checkHexHashRE          = lazyre.New(`\b(?:0[xX][0-9a-fA-F]+|[0-9a-fA-F]{7,64})\b`)
 	checkLabeledVolatileRE  = lazyre.New(`(?i)(\b(?:run|attempt|iteration|try|line|pid|port)\s*(?:#|=|:)?\s*|:[0-9]{1,5}\b|\b127\.0\.0\.1:|\blocalhost:)\d+`)
 	checkErrorCountSuffixRE = lazyre.New(`(?i)\b([1-9]\d*)\s+(?:errors?|failures?|failed|failing)\b`)
 	checkErrorCountPrefixRE = lazyre.New(`(?i)\b(?:errors?|failures?|failed|failing)\s*[:=]\s*([1-9]\d*)\b`)
@@ -1312,11 +1344,27 @@ var explicitDriftCues = []string{
 	"deleted test",
 }
 
-var negationPrefixRE = lazyre.New(`(?i)\b(?:no|not|without|zero|never|none|free of|didn't|did not|doesn't|does not|isn't|is not|wasn't|was not|don't|do not)\s+(?:any\s+|further\s+|evidence of\s+)?$`)
+var negationPrefixRE = lazyre.New(
+	`(?i)\b(?:` +
+		`(?:no|not|without|zero|never|none|nor|neither|free of|` +
+		`didn't|did not|doesn't|does not|don't|do not|` +
+		`isn't|is not|aren't|are not|wasn't|was not|weren't|were not|` +
+		`hasn't|has not|haven't|have not|hadn't|had not|` +
+		`won't|will not|wouldn't|would not|can't|cannot|can not|couldn't|could not|shouldn't|should not)` +
+		`(?:\s+(?:actually|ever|even))?` +
+		`(?:\s+(?:introducing|introduced|introduces|introduce|making|made|makes|make|adding|added|adds|add|causing|caused|causes|cause|creating|created|creates|create|containing|contained|contains|contain|including|included|includes|include|leaving|left|leaves|leave|having|had|has|have|showing|shown|showed|shows|show|finding|found|finds|find|seeing|seen|saw|see|detecting|detected|detects|detect|committing|committed|commits|commit|going|went|goes|go|being|been|be))?` +
+		`(?:\s+(?:any|further|additional|extra|new|other|remaining|the|a|an)){0,2}` +
+		`(?:\s+(?:evidence|signs?|indications?|traces?)\s+of)?` +
+		`(?:\s+(?:any|further|additional|extra|new|other|remaining|the|a|an)){0,2}` +
+		`|avoid(?:s|ed|ing)?(?:\s+(?:any|further|additional|extra|new|other|the|a|an)){0,2}` +
+		`|prevent(?:s|ed|ing)?(?:\s+(?:any|further|additional|extra|new|other|the|a|an)){0,2}` +
+		`)\s+$`,
+)
 
 // hasUnnegatedPhrase checks whether text contains phrase on word boundaries
-// without an immediately preceding negation in the same clause (so "no scope
-// drift" or "do not skip the test" never false-positive).
+// without a preceding negation in the same clause (so "no scope drift",
+// "without introducing unrelated changes", or "do not skip the test" never
+// false-positive, while "did not revert unrelated changes" still matches).
 func hasUnnegatedPhrase(text, phrase string) bool {
 	low := strings.ToLower(text)
 	p := strings.ToLower(phrase)
@@ -1334,10 +1382,13 @@ func hasUnnegatedPhrase(text, phrase string) bool {
 		leftOK := abs == 0 || !isWordChar(rune(low[abs-1]))
 		rightOK := end == len(low) || !isWordChar(rune(low[end]))
 		if leftOK && rightOK {
-			// Inspect the same clause leading up to abs (up to 40 bytes back).
-			winStart := max(0, abs-40)
+			// Inspect the same clause leading up to abs (up to 64 bytes back).
+			winStart := max(0, abs-64)
+			for winStart < abs && !utf8.RuneStart(low[winStart]) {
+				winStart++
+			}
 			prefix := low[winStart:abs]
-			if cut := strings.LastIndexAny(prefix, ".;:\n!?"); cut >= 0 {
+			if cut := strings.LastIndexAny(prefix, ".,;:\n!?"); cut >= 0 {
 				prefix = prefix[cut+1:]
 			}
 			if !negationPrefixRE.MatchString(prefix) {
