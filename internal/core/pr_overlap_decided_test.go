@@ -1,0 +1,431 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core/proverlap"
+)
+
+// overlapTouch is a diff adding a line at the given line of each file.
+func overlapTouch(line int, files ...string) string {
+	var b strings.Builder
+	for _, f := range files {
+		fmt.Fprintf(&b, "diff --git a/%[1]s b/%[1]s\n--- a/%[1]s\n+++ b/%[1]s\n@@ -%[2]d,2 +%[2]d,3 @@\n ctx\n+line%[2]d\n ctx2\n", f, line)
+	}
+	return b.String()
+}
+
+// decidedOverlapEnv opens #60 and #61, which share a.go and b.go without a hunk
+// conflict, and leaves their overlap at its queued Stage-1 assessment. With
+// follows, their issues are linked and #61's follows #60's.
+func decidedOverlapEnv(t *testing.T, follows bool) *bsEnv {
+	t.Helper()
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	setOverlapDiff(be, "60aaa", overlapTouch(10, "a.go", "b.go", "only60.go"))
+	setOverlapDiff(be, "61aaa", overlapTouch(300, "a.go", "b.go", "only61.go"))
+	for _, n := range []int{60, 61} {
+		be.pullHook("opened", ForgePR{
+			Number: n, Title: fmt.Sprintf("PR %d", n), Author: "claude",
+			Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: fmt.Sprintf("feat-%d", n), HeadRepo: "me/app", HeadSHA: fmt.Sprintf("%daaa", n), State: "open",
+		})
+		be.s.Wait()
+	}
+	if follows {
+		be.relateOverlap(t)
+		be.detectOverlap(t)
+	}
+	if ov := be.overlap(t); ov.Status != proverlap.StatusQueued || ov.RunnerJobID == 0 || len(ov.SharedFiles) != 2 || len(ov.ConflictFiles) != 0 {
+		t.Fatalf("setup: want a queued assessment of 2 shared files and no conflict, got %+v", ov)
+	}
+	return be
+}
+
+// relateOverlap links a new issue to each pull request, #61's following #60's.
+func (be *bsEnv) relateOverlap(t *testing.T) {
+	t.Helper()
+	var keys []string
+	for _, n := range []int{60, 61} {
+		iss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Type: "task", Title: fmt.Sprintf("Task %d", n)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		linkPRToIssue(t, be, iss.ID, be.pr(n))
+		keys = append(keys, iss.Key)
+	}
+	if err := be.s.AddRelation(be.ctx, be.admin, keys[1], "follows", keys[0]); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+}
+
+func (be *bsEnv) detectOverlap(t *testing.T) {
+	t.Helper()
+	if _, err := be.s.DetectPROverlaps(be.ctx, be.pr(60).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+}
+
+func (be *bsEnv) overlap(t *testing.T) *PROverlap {
+	t.Helper()
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(60).ID)
+	if err != nil || len(ovs) != 1 {
+		t.Fatalf("overlaps = %+v err=%v, want one", ovs, err)
+	}
+	return ovs[0]
+}
+
+func (be *bsEnv) keepSeparate(t *testing.T) {
+	t.Helper()
+	be.endRound(be.overlap(t).RunnerJobID, "done", "", map[string]any{
+		"structured": PROverlapDecision{Action: PROverlapActionKeepSeparate, GoalAlignment: "Independent.", ArchitecturePlan: "None.", Summary: "Keep separate."},
+		"pushed":     false,
+	})
+	be.s.Wait()
+	be.wantDecided(t, "after the decision")
+}
+
+// wantDecided: the pair is still resolved as keep_separate, at both current
+// heads, and holds nothing.
+func (be *bsEnv) wantDecided(t *testing.T, when string) {
+	t.Helper()
+	ov := be.overlap(t)
+	if ov.Status != proverlap.StatusResolved || ov.Action != proverlap.ActionKeepSeparate {
+		t.Fatalf("%s: overlap = %s/%s action %q, want resolved keep_separate", when, ov.Status, ov.Stage, ov.Action)
+	}
+	if ov.LowHeadSHA != be.pr(60).HeadSHA || ov.HighHeadSHA != be.pr(61).HeadSHA {
+		t.Fatalf("%s: recorded heads %s/%s are not the current ones", when, ov.LowHeadSHA, ov.HighHeadSHA)
+	}
+	be.wantHeld(t, false, when)
+}
+
+func (be *bsEnv) wantReopened(t *testing.T, when string) {
+	t.Helper()
+	if ov := be.overlap(t); ov.Status != proverlap.StatusQueued || ov.Stage != proverlap.StageAssess {
+		t.Fatalf("%s: overlap = %s/%s, want a queued assessment", when, ov.Status, ov.Stage)
+	}
+	be.wantHeld(t, true, when)
+}
+
+func (be *bsEnv) wantHeld(t *testing.T, held bool, when string) {
+	t.Helper()
+	why, err := be.s.mergeOverlapHold(be.ctx, be.pr(60))
+	if err != nil || (why != "") != held {
+		t.Fatalf("%s: merge hold = %q err=%v, want held=%v", when, why, err, held)
+	}
+}
+
+// pushOverlap pushes a head whose diff touches files at line.
+func (be *bsEnv) pushOverlap(t *testing.T, n int, sha string, line int, files ...string) {
+	t.Helper()
+	setOverlapDiff(be, sha, overlapTouch(line, files...))
+	be.overlapPush(n, sha)
+}
+
+// WP-2770: a push that changes nothing the keep_separate decision weighed must
+// not queue another assessment, on either side, however often it happens.
+func TestPROverlapKeepSeparateSurvivesPushes(t *testing.T) {
+	be := decidedOverlapEnv(t, true)
+	be.keepSeparate(t)
+	jobs := len(overlapReconcileJobs(t, be))
+
+	be.pushOverlap(t, 60, "60bbb", 12, "a.go", "b.go", "only60.go", "more60.go")
+	be.wantDecided(t, "after a push to #60")
+	be.pushOverlap(t, 61, "61bbb", 310, "a.go", "b.go")
+	be.wantDecided(t, "after a push to #61")
+	// b.go leaves the pair and comes back: the decision already weighed it.
+	be.pushOverlap(t, 60, "60ccc", 12, "a.go")
+	be.wantDecided(t, "after b.go left")
+	be.pushOverlap(t, 60, "60ddd", 12, "a.go", "b.go")
+	be.wantDecided(t, "after b.go returned")
+	if got := len(overlapReconcileJobs(t, be)); got != jobs {
+		t.Fatalf("pushes queued %d more reconciliation jobs", got-jobs)
+	}
+}
+
+func TestPROverlapKeepSeparateReopensOnWhatItDidNotWeigh(t *testing.T) {
+	for name, change := range map[string]func(*testing.T, *bsEnv){
+		"new shared file": func(t *testing.T, be *bsEnv) {
+			be.pushOverlap(t, 60, "60bbb", 10, "a.go", "b.go", "only61.go")
+		},
+		"new hunk conflict": func(t *testing.T, be *bsEnv) {
+			be.pushOverlap(t, 60, "60bbb", 300, "a.go")
+		},
+		"new relation": func(t *testing.T, be *bsEnv) {
+			be.relateOverlap(t)
+			be.pushOverlap(t, 60, "60bbb", 10, "a.go", "b.go")
+		},
+		"another shared base": func(t *testing.T, be *bsEnv) {
+			setOverlapDiff(be, "60bbb", overlapTouch(10, "a.go", "b.go"))
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'develop' WHERE number IN (60, 61)`); err != nil {
+				t.Fatal(err)
+			}
+			be.overlapPush(60, "60bbb")
+		},
+		"forced check": func(t *testing.T, be *bsEnv) {
+			if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := decidedOverlapEnv(t, false)
+			be.keepSeparate(t)
+			change(t, be)
+			be.wantReopened(t, name)
+		})
+	}
+}
+
+// Removing a relation at unchanged heads must not shrink the files the decision
+// weighed to what the pair shares today.
+func TestPROverlapKeepSeparateBaselineSurvivesRemovedRelation(t *testing.T) {
+	be := decidedOverlapEnv(t, true)
+	be.keepSeparate(t)
+	be.pushOverlap(t, 60, "60bbb", 12, "a.go")
+	be.wantDecided(t, "after b.go left")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM issue_relations WHERE kind = 'follows'`); err != nil {
+		t.Fatal(err)
+	}
+	be.detectOverlap(t)
+	if ov := be.overlap(t); len(ov.Relations) != 0 {
+		t.Fatalf("relations = %+v, want the removed one gone", ov.Relations)
+	}
+	be.pushOverlap(t, 60, "60ccc", 12, "a.go", "b.go")
+	be.wantDecided(t, "after b.go returned")
+}
+
+// A push whose files can't be known leaves a decided row at the heads it was
+// compared at, so a conflict in that push is still found once it can be read.
+func TestPROverlapUnknownFilesDoNotAdvanceDecidedRow(t *testing.T) {
+	for _, decided := range []string{proverlap.StatusResolved, proverlap.StatusDismissed} {
+		for name, readErr := range map[string]error{"unreadable": errors.New("forge down"), "too large": errDiffTooLarge} {
+			t.Run(decided+" "+name, func(t *testing.T) {
+				be := decidedOverlapEnv(t, true)
+				if decided == proverlap.StatusResolved {
+					be.keepSeparate(t)
+				} else if _, err := be.s.DismissPROverlap(be.ctx, be.admin, be.overlap(t).ID, "fine"); err != nil {
+					t.Fatal(err)
+				}
+				be.setDiffErr("60bbb", readErr)
+				be.pushOverlap(t, 60, "60bbb", 300, "a.go")
+				if ov := be.overlap(t); ov.Status != decided || ov.LowHeadSHA != "60aaa" {
+					t.Fatalf("overlap = %s at %s, want %s still at 60aaa", ov.Status, ov.LowHeadSHA, decided)
+				}
+				be.setDiffErr("60bbb", nil)
+				be.pushOverlap(t, 60, "60ccc", 300, "a.go")
+				be.wantReopened(t, "after a readable push that conflicts")
+			})
+		}
+	}
+}
+
+func (be *bsEnv) setDiffErr(sha string, err error) {
+	be.sg.mu.Lock()
+	defer be.sg.mu.Unlock()
+	if be.sg.diffErr == nil {
+		be.sg.diffErr = map[string]error{}
+	}
+	be.sg.diffErr[sha] = err
+}
+
+// WP-2770: an agent clears a routine hold itself; it leaves a record, and later
+// pushes don't bring the hold back until the pair really conflicts.
+func TestPROverlapAgentClearsRoutineHold(t *testing.T) {
+	for name, actor := range map[string]func(*bsEnv) *Actor{
+		"agent":       func(be *bsEnv) *Actor { return &Actor{User: be.admin.User, Agent: "claude"} },
+		"agent shell": func(be *bsEnv) *Actor { return &Actor{User: be.admin.User, AgentEnv: "claude"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := decidedOverlapEnv(t, false)
+			ov := be.overlap(t)
+			be.wantHeld(t, true, "before")
+			got, err := be.s.DismissPROverlap(be.ctx, actor(be), ov.ID, "git merge-tree merges both cleanly")
+			if err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
+			if got.Status != proverlap.StatusDismissed {
+				t.Fatalf("status = %q, want dismissed", got.Status)
+			}
+			be.wantHeld(t, false, "after the agent cleared it")
+			if st := be.jobState(ov.RunnerJobID); st != "cancelled" {
+				t.Fatalf("assessment job is %q, want cancelled", st)
+			}
+			var detail string
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT detail FROM audit_log WHERE action = 'pr.reconcile' ORDER BY id DESC LIMIT 1`).Scan(&detail); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{actor(be).CreditAgent(), "git merge-tree merges both cleanly", "60aaa", "61aaa", "main", "a.go", "no hunk conflict"} {
+				if !strings.Contains(detail, want) {
+					t.Errorf("audit detail %q lacks %q", detail, want)
+				}
+			}
+			be.pushOverlap(t, 60, "60bbb", 12, "a.go", "b.go")
+			if ov := be.overlap(t); ov.Status != proverlap.StatusDismissed {
+				t.Fatalf("a push without a conflict brought the hold back: %q", ov.Status)
+			}
+			be.pushOverlap(t, 60, "60ccc", 300, "a.go")
+			be.wantReopened(t, "after a push that conflicts")
+		})
+	}
+}
+
+// Everything but a routine, freshly verified hold stays closed to agents, and
+// each refusal says what to do instead.
+func TestPROverlapAgentCannotClearOtherHolds(t *testing.T) {
+	set := func(sql string) func(*testing.T, *bsEnv) {
+		return func(t *testing.T, be *bsEnv) {
+			if _, err := be.s.db.W.ExecContext(be.ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	escalate := func(t *testing.T, be *bsEnv) {
+		be.endRound(be.overlap(t).RunnerJobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{Action: PROverlapActionEscalate, NeedsHumanReason: "x", GoalAlignment: "g", ArchitecturePlan: "p", Summary: "s"}, "pushed": false,
+		})
+		be.s.Wait()
+	}
+	agent := func(be *bsEnv) *Actor { return &Actor{User: be.admin.User, Agent: "claude"} }
+	for _, tc := range []struct {
+		name   string
+		setup  func(*testing.T, *bsEnv)
+		actor  func(*bsEnv) *Actor
+		reason string
+		want   string
+	}{
+		{name: "needs_person", want: "wp request ask", setup: escalate},
+		{name: "open request", want: "wp request ask", setup: func(t *testing.T, be *bsEnv) {
+			escalate(t, be)
+			set(`UPDATE pr_overlaps SET status = 'queued', stage = 'assess'`)(t, be)
+			if be.overlap(t).RequestID == 0 {
+				t.Fatal("setup: no request")
+			}
+		}},
+		{name: "stage 2", want: "wp request ask", setup: set(`UPDATE pr_overlaps SET status = 'applying', stage = 'apply'`)},
+		{name: "pushed stack", want: "wp request ask", setup: set(`UPDATE pr_overlaps SET status = 'applying', stage = 'retarget'`)},
+		{name: "recorded conflict", want: "hunk conflict", setup: set(`UPDATE pr_overlaps SET conflict_files_json = '["a.go"]'`)},
+		{name: "unrecorded conflict", want: "hunk conflict", setup: func(t *testing.T, be *bsEnv) {
+			setOverlapDiffNow(be, "60aaa", overlapTouch(300, "a.go", "b.go"))
+		}},
+		{name: "stale recorded head", want: "overlaps check", setup: set(`UPDATE pr_overlaps SET low_head_sha = 'old'`)},
+		{name: "forge moved on", want: "overlaps check", setup: func(t *testing.T, be *bsEnv) {
+			be.sg.mu.Lock()
+			defer be.sg.mu.Unlock()
+			be.sg.prs[mk(be.f, "me/app", 60)].HeadSHA = "60zzz"
+		}},
+		{name: "forge base moved on", want: "overlaps check", setup: func(t *testing.T, be *bsEnv) {
+			be.sg.mu.Lock()
+			defer be.sg.mu.Unlock()
+			be.sg.prs[mk(be.f, "me/app", 60)].BaseRef = "develop"
+		}},
+		{name: "unreadable diff", want: "overlaps check", setup: func(t *testing.T, be *bsEnv) { be.setDiffErr("60aaa", errors.New("down")) }},
+		{name: "empty diff", want: "overlaps check", setup: func(t *testing.T, be *bsEnv) { setOverlapDiffNow(be, "60aaa", "") }},
+		{name: "too large", want: "too large", setup: func(t *testing.T, be *bsEnv) { be.setDiffErr("60aaa", errDiffTooLarge) }},
+		{name: "no reason", want: "-m", reason: "-"},
+		{name: "blank reason", want: "-m", reason: " \t\n "},
+		{name: "automation", want: "for people", actor: func(be *bsEnv) *Actor {
+			return &Actor{User: be.admin.User, Automation: &AutomationRef{ID: 1}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := decidedOverlapEnv(t, false)
+			if tc.setup != nil {
+				tc.setup(t, be)
+			}
+			who, reason := agent, "merges cleanly"
+			if tc.actor != nil {
+				who = tc.actor
+			}
+			if tc.reason != "" {
+				reason = strings.TrimPrefix(tc.reason, "-")
+			}
+			before := be.overlap(t)
+			_, err := be.s.DismissPROverlap(be.ctx, who(be), before.ID, reason)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a refusal naming %q", err, tc.want)
+			}
+			if after := be.overlap(t); after.Status != before.Status || after.RunnerJobID != before.RunnerJobID || after.OutcomeNote != before.OutcomeNote {
+				t.Fatalf("a refused dismissal changed the row: %+v -> %+v", before, after)
+			}
+			// A person acting directly is not limited by any of it.
+			if _, err := be.s.DismissPROverlap(be.ctx, be.admin, before.ID, ""); err != nil {
+				t.Fatalf("person: %v", err)
+			}
+		})
+	}
+}
+
+func setOverlapDiffNow(be *bsEnv, sha, diff string) {
+	be.sg.mu.Lock()
+	defer be.sg.mu.Unlock()
+	be.sg.diffs[sha] = diff
+}
+
+// A push that lands while the agent's evidence is being read voids it: the
+// record and both pull requests must still be at the heads that were compared.
+func TestPROverlapAgentDismissRefusedWhenHeadMovesDuringCheck(t *testing.T) {
+	be := decidedOverlapEnv(t, false)
+	id := be.overlap(t).ID
+	hook := &overlapHookForge{shipForge: be.sg}
+	hook.onDiff = func(string) {
+		_, _ = be.s.db.W.ExecContext(context.Background(), `UPDATE pull_requests SET head_sha = '60zzz' WHERE number = 60`)
+	}
+	be.s.Forges = hook
+	if _, err := be.s.DismissPROverlap(be.ctx, &Actor{User: be.admin.User, Agent: "claude"}, id, "merges cleanly"); err == nil || !strings.Contains(err.Error(), "overlaps check") {
+		t.Fatalf("err = %v, want a refusal", err)
+	}
+	if ov := be.overlap(t); ov.Status != proverlap.StatusQueued {
+		t.Fatalf("status = %q, want the hold kept", ov.Status)
+	}
+}
+
+// lagging60Forge still has #60's diff ref at sha.
+type lagging60Forge struct {
+	*shipForge
+	sha string
+}
+
+func (f *lagging60Forge) PRDiffHead(ctx context.Context, fg *Forge, repo string, number int) (string, error) {
+	if number == 60 {
+		return f.sha, nil
+	}
+	return f.shipForge.PRDiffHead(ctx, fg, repo, number)
+}
+
+// WP-2567 on a decided pair: right after a push the forge may still serve the
+// previous head's diff. The decision must not move to the new head on it, or
+// the conflict that push brought would never be found; nor may an agent clear
+// a hold on it.
+func TestPROverlapLaggingDiffRefIsNotEvidence(t *testing.T) {
+	lag := func(be *bsEnv, sha string) { be.s.Forges = &lagging60Forge{shipForge: be.sg, sha: sha} }
+	t.Run("push", func(t *testing.T) {
+		be := decidedOverlapEnv(t, true)
+		be.keepSeparate(t)
+		lag(be, "60aaa")
+		be.pushOverlap(t, 60, "60bbb", 12, "a.go") // the old head's harmless diff
+		if ov := be.overlap(t); ov.Status != proverlap.StatusResolved || ov.LowHeadSHA != "60aaa" {
+			t.Fatalf("overlap = %s at %s, want resolved still at 60aaa", ov.Status, ov.LowHeadSHA)
+		}
+		be.s.Forges = be.sg
+		setOverlapDiffNow(be, "60bbb", overlapTouch(300, "a.go"))
+		be.detectOverlap(t)
+		be.wantReopened(t, "once the diff ref caught up")
+	})
+	t.Run("agent dismissal", func(t *testing.T) {
+		be := decidedOverlapEnv(t, false)
+		lag(be, "60old")
+		if _, err := be.s.DismissPROverlap(be.ctx, &Actor{User: be.admin.User, Agent: "claude"}, be.overlap(t).ID, "merges cleanly"); err == nil {
+			t.Fatal("an agent cleared the hold on another commit's diff")
+		}
+		be.wantHeld(t, true, "after the refusal")
+	})
+}

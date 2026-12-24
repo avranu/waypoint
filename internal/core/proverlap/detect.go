@@ -59,7 +59,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 		return nil
 	}
 
-	shared := sharedPaths(a.Files, b.Files)
+	shared := SharedPaths(a.Files, b.Files)
 	nonLockShared := 0
 	for _, p := range shared {
 		if !IsLockfile(p) {
@@ -225,11 +225,11 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 	return b.ID, a.ID, fmt.Sprintf("#%d has the earlier PR number", b.Number)
 }
 
-// sharedPaths is the files both pull requests change. The lists are plain
+// SharedPaths is the files both pull requests change. The lists are plain
 // repo-relative paths (PRSummary.Files), so nothing is stripped from them: a
 // diff's a/ and b/ prefixes belong to diff headers only, and a real top-level
 // a/ or b/ directory keeps its name.
-func sharedPaths(a, b []string) []string {
+func SharedPaths(a, b []string) []string {
 	if len(a) == 0 || len(b) == 0 {
 		return nil
 	}

@@ -311,32 +311,17 @@ func (pr *PullRequest) applyFiles(pf prFiles) {
 }
 
 // readPRFiles asks the forge for the diff; false when it couldn't or the
-// forge's head does not match pr.HeadSHA before and after the read (WP-2185:
-// PRDiff reads by pull request number, so a stale or moved head must never be
-// cached under pr.HeadSHA).
+// forge doesn't confirm pr.HeadSHA (readDiffAtHead), whose files must never be
+// another commit's.
 func (s *Service) readPRFiles(ctx context.Context, pr *PullRequest) (prFiles, bool) {
-	cl, ok := s.Forges.(ForgePRs)
-	if !ok {
-		return prFiles{}, false
-	}
-	f, err := s.forgeByID(ctx, pr.ForgeID)
-	if err != nil {
-		return prFiles{}, false
-	}
-	if cur, err := cl.GetPR(ctx, f, pr.Repo, pr.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
-		return prFiles{}, false
-	}
-	diff, err := cl.PRDiff(ctx, f, pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef})
-	if errors.Is(err, errDiffTooLarge) {
-		if cur, cerr := cl.GetPR(ctx, f, pr.Repo, pr.Number); cerr != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
-			return prFiles{}, false
-		}
+	diff, err := s.readDiffAtHead(ctx, pr, "")
+	switch {
+	case errors.Is(err, errDiffTooLarge):
 		return prFiles{TooLarge: true}, true
-	} else if err != nil {
-		s.log.WarnContext(ctx, "read a pull request's diff for its files", "repo", pr.Repo, "number", pr.Number, "err", err)
+	case errors.Is(err, errPRHeadMoved):
 		return prFiles{}, false
-	}
-	if cur, err := cl.GetPR(ctx, f, pr.Repo, pr.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
+	case err != nil:
+		s.log.WarnContext(ctx, "read a pull request's diff for its files", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return prFiles{}, false
 	}
 	return diffFiles(diff), true

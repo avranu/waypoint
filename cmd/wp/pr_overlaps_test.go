@@ -11,11 +11,13 @@ import (
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
 
 // 5525.6: People must be able to inspect, check, and dismiss PR overlap holds
 // from the CLI (`wp pr overlaps`, `wp pr overlaps check`, `wp pr overlaps dismiss`),
-// while agents are still refused from dismissing holds.
+// while an agent is refused a hold it has no evidence for (WP-2770): this forge
+// has no diffs to compare.
 func TestCLIPROverlapsListCheckAndDismiss(t *testing.T) {
 	e := newEnv(t)
 	me := e.login()
@@ -89,9 +91,9 @@ func TestCLIPROverlapsListCheckAndDismiss(t *testing.T) {
 		t.Fatalf("wp pr overlaps 3 unexpected output:\n%s", listOut)
 	}
 
-	// 2. Agent token cannot dismiss the overlap.
+	// 2. An agent cannot dismiss it without a readable diff.
 	if errOut, code := e.run("pr", "overlaps", "dismiss", "1", "-m", "agent bypass"); code == 0 ||
-		(!strings.Contains(strings.ToLower(errOut), "agent") && !strings.Contains(strings.ToLower(errOut), "person") && !strings.Contains(strings.ToLower(errOut), "forbidden")) {
+		!strings.Contains(errOut, "can't be read") || !strings.Contains(errOut, "wp pr overlaps check 3") {
 		t.Fatalf("expected agent dismiss to fail, got code=%d out=%q", code, errOut)
 	}
 
@@ -113,5 +115,30 @@ func TestCLIPROverlapsListCheckAndDismiss(t *testing.T) {
 	}
 	if got.Status != core.PROverlapStatusDismissed {
 		t.Fatalf("overlap status after CLI dismiss = %q, want dismissed", got.Status)
+	}
+}
+
+// The list says how to clear a hold, and who may.
+func TestPROverlapsListSaysWhoCanClearAHold(t *testing.T) {
+	assess := proverlap.Record{ID: 7, LowPRNumber: 3, HighPRNumber: 4, Status: proverlap.StatusQueued, Stage: proverlap.StageAssess}
+	with := func(change func(*proverlap.Record)) *proverlap.Record {
+		r := assess
+		change(&r)
+		return &r
+	}
+	for name, tc := range map[string]struct {
+		rec  *proverlap.Record
+		want string
+	}{
+		"routine":   {&assess, "clear hold (a person or an agent): wp pr overlaps dismiss 7"},
+		"escalated": {with(func(r *proverlap.Record) { r.Status = proverlap.StatusNeedsPerson }), "clear hold (a person): wp pr overlaps dismiss 7"},
+		"conflict":  {with(func(r *proverlap.Record) { r.ConflictFiles = []string{"a.go"} }), ""},
+		"stage 2":   {with(func(r *proverlap.Record) { r.Status, r.Stage = proverlap.StatusApplying, proverlap.StageApply }), ""},
+		"decided":   {with(func(r *proverlap.Record) { r.Status = proverlap.StatusResolved }), ""},
+	} {
+		out := formatPROverlaps(&prDetail{Number: 3, Repo: "robin/waypoint"}, []*proverlap.Record{tc.rec})
+		if tc.want == "" && strings.Contains(out, "clear hold") || !strings.Contains(out, tc.want) {
+			t.Errorf("%s: want %q in:\n%s", name, tc.want, out)
+		}
 	}
 }

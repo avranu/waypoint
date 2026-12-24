@@ -345,6 +345,17 @@ func hasNewOverlapRelation(now, before []proverlap.RelationSignal) bool {
 	return false
 }
 
+// overlapKeptSeparate reports a reconciliation that decided the two pull
+// requests stay separate; stale cleanup resolves a row without an action.
+func overlapKeptSeparate(r *prOverlapRow) bool {
+	return r.Status == proverlap.StatusResolved && r.Action == proverlap.ActionKeepSeparate
+}
+
+// hasNewPath reports a path in now that before lacks.
+func hasNewPath(now, before []string) bool {
+	return slices.ContainsFunc(now, func(p string) bool { return !slices.Contains(before, p) })
+}
+
 // sameOverlapRelations reports whether a and b hold the same set of relations.
 func sameOverlapRelations(a, b []proverlap.RelationSignal) bool {
 	return !hasNewOverlapRelation(a, b) && !hasNewOverlapRelation(b, a)
@@ -525,14 +536,17 @@ func (s *Service) downgradeHeldRetargetToApply(ctx context.Context, id int64, no
 
 // DismissPROverlap marks an overlap record dismissed, cancelling any queued or
 // running reconciliation job, closing any open escalation request, and
-// unblocking babysitters and merges on both PRs. Only a person acting directly
-// may dismiss an overlap: agents cannot clear human escalations or merge holds.
+// unblocking babysitters and merges on both PRs. A person acting directly may
+// dismiss any active overlap. An agent may clear only a routine Stage-1 hold,
+// giving a reason, when a fresh comparison finds no hunk conflict
+// (routineOverlapEvidence); an automation may clear none (WP-2770).
 func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, note string) (*PROverlap, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, err
 	}
-	if err := actor.RequirePersonDirect("dismissing a PR overlap"); err != nil {
-		return nil, err
+	byAgent := !actor.ActsAsPerson()
+	if byAgent && actor.Automation != nil {
+		return nil, actor.RequirePersonDirect("dismissing a PR overlap")
 	}
 	r, err := s.prOverlapByID(ctx, s.db.R, id)
 	if err != nil {
@@ -547,7 +561,16 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 		return nil, err
 	}
 	cleanNote := strings.TrimSpace(excerpt(note, 500))
-	if cleanNote == "" {
+	var evidence *overlapEvidence
+	switch {
+	case byAgent && cleanNote == "":
+		return nil, invalid("say why PR overlap #%d is safe to clear, with -m", id)
+	case byAgent:
+		if evidence, err = s.routineOverlapEvidence(ctx, r); err != nil {
+			return nil, err
+		}
+		cleanNote = fmt.Sprintf("cleared by agent %s (%s): %s", actor.CreditAgent(), evidence, cleanNote)
+	case cleanNote == "":
 		cleanNote = "dismissed by " + actorName(actor)
 	}
 	now := s.nowMS()
@@ -565,6 +588,18 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 		// can be dismissed.
 		if proverlap.IsTerminal(cur.Status) && cur.Status != proverlap.StatusNeedsPerson {
 			return invalid("PR overlap #%d is already %s; only active or needs_person overlaps can be dismissed", id, cur.Status)
+		}
+		if evidence != nil {
+			if err := overlapAgentMayClear(cur); err != nil {
+				return err
+			}
+			low, high, err := s.loadOverlapPRPair(ctx, t, cur.LowPRID, cur.HighPRID)
+			if err != nil {
+				return err
+			}
+			if err := evidence.matches(cur, low, high); err != nil {
+				return err
+			}
 		}
 		if proverlap.IsActive(cur.Status) && cur.RunnerJobID != 0 {
 			cancelJobID = cur.RunnerJobID

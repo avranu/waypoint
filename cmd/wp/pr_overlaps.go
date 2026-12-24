@@ -18,7 +18,12 @@ this branch's) (WP-2565).
 Subcommands:
   wp pr overlaps [N]                  list recorded overlaps for PR N
   wp pr overlaps check [N]            trigger an immediate overlap check for PR N
-  wp pr overlaps dismiss ID... -m WHY dismiss overlap hold(s) as a person`,
+  wp pr overlaps dismiss ID... -m WHY dismiss overlap hold(s)
+
+A person can dismiss any active hold. An agent can clear a routine one itself:
+a Stage-1 (assess) hold with no hunk conflict and no open request, giving -m.
+Waypoint compares both diffs again first and records who cleared it and why.
+Everything else is for a person: ask with wp request ask.`,
 	examples: []string{
 		"wp pr overlaps 12",
 		"wp pr overlaps check 12",
@@ -31,7 +36,7 @@ Subcommands:
 			run:      cmdPROverlapsCheck,
 		},
 		{
-			name: "dismiss", args: "ID... [-m NOTE]", summary: "dismiss PR overlap hold(s) as a person",
+			name: "dismiss", args: "ID... [-m NOTE]", summary: "dismiss PR overlap hold(s); agents only routine ones, with -m",
 			examples: []string{`wp pr overlaps dismiss 42 -m "manually stacked and verified"`},
 			run:      cmdPROverlapsDismiss,
 		},
@@ -138,8 +143,11 @@ func formatPROverlaps(d *prDetail, list []*proverlap.Record) string {
 		if note := strings.TrimSpace(prchurn.CleanText(strings.Join(strings.Fields(r.OutcomeNote), " "))); note != "" {
 			fmt.Fprintf(&b, "      note: %s\n", note)
 		}
-		if r.Status == proverlap.StatusNeedsPerson {
-			fmt.Fprintf(&b, "      clear hold: wp pr overlaps dismiss %d -m \"reason\"\n", r.ID)
+		switch {
+		case r.Status == proverlap.StatusNeedsPerson:
+			fmt.Fprintf(&b, "      clear hold (a person): wp pr overlaps dismiss %d -m \"reason\"\n", r.ID)
+		case proverlap.IsActive(r.Status) && r.Stage == proverlap.StageAssess && r.RequestID == 0 && len(r.ConflictFiles) == 0:
+			fmt.Fprintf(&b, "      clear hold (a person or an agent): wp pr overlaps dismiss %d -m \"reason\"\n", r.ID)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
