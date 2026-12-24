@@ -61,7 +61,7 @@ design: design*.go
 spec: spec.go spec_*.go
 provenance: provenance.go provenance_*.go
 agent: agent*.go
-usage: usage*.go
+usage: usage*.go model_registry.go
 notify: notify.go notify_*.go
 pr: pr_*.go pulls*.go
 requests: request*.go
@@ -115,7 +115,7 @@ merge: merge*.go renumber.go
 permission: permission.go permission_*.go
 typed: typed.go typed_*.go
 cache: cache.go cache_*.go
-quota: quota*.go cursor_quota.go
+quota: quota*.go cursor_quota.go model_select.go
 delegation: delegation.go delegation_*.go
 branch: branch.go branch_*.go
 babysit: babysit*.go

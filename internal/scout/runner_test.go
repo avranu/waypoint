@@ -31,7 +31,7 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 		"opencode/deepseek":          {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
 		"opencode/openllms/deepseek": {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
 		"openllms/free":              {CLI: "opencode", Model: "openllms/free"},
-		"openllms/orcarouter/deepseek/deepseek-v4.1-flash-free": {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
+		"openllms/orcarouter/deepseek/deepseek-v4.1-flash-free": {CLI: "opencode", Model: "openllms/orcarouter/deepseek/deepseek-v4.1-flash-free"},
 		"openllms/ovh/DeepSeek-V4.1-Flash-1017":                 {CLI: "opencode", Model: "openllms/ovh/DeepSeek-V4.1-Flash-1017"},
 		"opencode/openllms/free":                                {CLI: "opencode", Model: "openllms/free"},
 		"hydrogen":                                              {CLI: "antigravity", Model: "gemini-4-hydrogen"},
@@ -61,23 +61,41 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 		t.Errorf("prefixed antigravity aliases did not canonicalize/dedup: %+v (%v)", deduped, err)
 	}
 
-	// Verify DeepSeek OpenLLMs spellings deduplicate and report the deepseek family + OpenLLMs model ID.
+	// The deepseek alias runs OpenLLMs' free route (no stale upstream model id);
+	// its spellings deduplicate, and a spelled-out upstream id stays its own model.
 	dsDedup, err := ParseModelSpecs([]string{
 		"deepseek",
 		"openllms/deepseek",
 		"opencode/deepseek",
 		"opencode/openllms/deepseek",
-		"openllms/orcarouter/deepseek/deepseek-v4.1-flash-free",
-		"opencode/openllms/orcarouter/deepseek/deepseek-v4.1-flash-free",
+		"openllms/free",
+		"opencode/openllms/free",
 	})
-	if err != nil || len(dsDedup) != 1 || dsDedup[0].Model != DefaultOpenLLMsDeepSeekModel {
-		t.Fatalf("deepseek OpenLLMs spellings did not canonicalize/dedup: %+v (%v)", dsDedup, err)
+	if err != nil || len(dsDedup) != 1 || dsDedup[0].Model != "openllms/free" || dsDedup[0].Canonical() != "opencode/openllms/free" {
+		t.Fatalf("deepseek OpenLLMs spellings did not canonicalize/dedup to opencode/openllms/free: %+v (%v)", dsDedup, err)
 	}
-	if fam := ModelFamily(dsDedup[0]); fam != "deepseek" {
-		t.Errorf("ModelFamily(%+v) = %q, want deepseek", dsDedup[0], fam)
+	if DefaultOpenLLMsDeepSeekModel != "openllms/free" {
+		t.Errorf("DefaultOpenLLMsDeepSeekModel = %q, want openllms/free", DefaultOpenLLMsDeepSeekModel)
 	}
-	if id, ok := OpenLLMsModelID(dsDedup[0]); !ok || id != "orcarouter/deepseek/deepseek-v4.1-flash-free" {
-		t.Errorf("OpenLLMsModelID(%+v) = (%q, %v), want (orcarouter/deepseek/deepseek-v4.1-flash-free, true)", dsDedup[0], id, ok)
+	if fam := ModelFamily(dsDedup[0]); fam != "openllms" {
+		t.Errorf("ModelFamily(%+v) = %q, want openllms", dsDedup[0], fam)
+	}
+	if id, ok := OpenLLMsModelID(dsDedup[0]); !ok || id != "free" {
+		t.Errorf("OpenLLMsModelID(%+v) = (%q, %v), want (free, true)", dsDedup[0], id, ok)
+	}
+	// opencode/openllms/free is a cheap scout model; the paid review route and
+	// direct OpenCode Zen are not.
+	if err := CheckCheapModel(dsDedup[0]); err != nil {
+		t.Errorf("CheckCheapModel(opencode/openllms/free) = %v, want nil", err)
+	}
+	if err := CheckCheapModel(ModelSpec{Raw: "opencode/openllms/review", CLI: "opencode", Model: "openllms/review"}); err == nil {
+		t.Errorf("CheckCheapModel should reject the paid-fallback opencode/openllms/review route")
+	}
+	if err := CheckCheapModel(ModelSpec{Raw: "opencode/deepseek-v4.1-flash-free", CLI: "opencode", Model: "deepseek-v4.1-flash-free"}); err == nil {
+		t.Errorf("CheckCheapModel should reject direct OpenCode Zen")
+	}
+	if _, err := ParseModelSpec("opencode/openllms/review"); err == nil {
+		t.Errorf("ParseModelSpec should reject opencode/openllms/review")
 	}
 	if IsDirectOpenCodeZen(dsDedup[0]) {
 		t.Errorf("OpenLLMs-routed deepseek must not be classified as direct OpenCode Zen")
@@ -1391,5 +1409,105 @@ func TestScoutClassifySpend(t *testing.T) {
 		if got := classifySpend(tc.r, tc.err); got != tc.want {
 			t.Errorf("%s: classifySpend = %d, want %d", name, got, tc.want)
 		}
+	}
+}
+
+// A model that can't be set up (its CLI never launched, or refused the call as
+// signed out, unkeyed or misconfigured) fails over to --fallback on another CLI
+// like a plan limit does: the failing model is spent for the rest of the batch,
+// and the failed call is charged nothing (WP-2722).
+func TestScoutSetupFailureFailsOverToCrossProviderFallback(t *testing.T) {
+	cases := []struct {
+		name string
+		fail func() (WorkerResponse, error)
+	}{
+		{"not started", func() (WorkerResponse, error) {
+			return WorkerResponse{NotStarted: true}, errors.New(`scout CLI "claude" (claude) not found on PATH`)
+		}},
+		{"setup error", func() (WorkerResponse, error) {
+			return WorkerResponse{ErrorKind: StatusSetupError}, errors.New("claude exited with error: exit status 1 (Not logged in · Please run /login)")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, root, "app.go", "package app\nfunc CheckAccessControl(role string) bool { return role == \"admin\" }\n")
+			payload := `{"verdict":"CLEAN","summary":"ok on fallback","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
+			var primaryCalls, fallbackCalls int32
+			runner := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+				if req.Model.CLI == "claude" {
+					atomic.AddInt32(&primaryCalls, 1)
+					return tc.fail()
+				}
+				atomic.AddInt32(&fallbackCalls, 1)
+				return WorkerResponse{Structured: json.RawMessage(payload), Usage: TokenUsage{CostUSD: 0.01}}, nil
+			}}
+			haiku, _ := ParseModelSpec("haiku")
+			free, _ := ParseModelSpec("opencode/openllms/free")
+			m := Manifest{Slices: []Slice{{ID: "s1", Question: "q1"}, {ID: "s2", Question: "q2"}, {ID: "s3", Question: "q3"}}}
+			b, err := Run(context.Background(), RunConfig{
+				RepoRoot: root, Models: []ModelSpec{haiku}, Fallback: &free, Parallel: 1,
+				SliceTimeout: 5 * time.Second, BatchTimeout: 20 * time.Second,
+				BudgetUSD: 1.0, NoDedup: true,
+			}, m, runner, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := atomic.LoadInt32(&primaryCalls); got != 1 {
+				t.Errorf("the failing model should be tried once and then skipped, got %d calls", got)
+			}
+			if got := atomic.LoadInt32(&fallbackCalls); got != 3 {
+				t.Errorf("fallback should serve all 3 slices, got %d calls", got)
+			}
+			for _, sr := range b.Slices {
+				if sr.Status != StatusOK || sr.Model != free.Canonical() || sr.FallbackFrom != "claude/haiku" || sr.FallbackReason != StatusSetupError {
+					t.Errorf("slice %s = status %q model %q fallback_from %q reason %q, want ok on %s from claude/haiku reason %q (err %q)",
+						sr.SliceID, sr.Status, sr.Model, sr.FallbackFrom, sr.FallbackReason, free.Canonical(), StatusSetupError, sr.Error)
+				}
+			}
+			md := RenderMarkdown(b)
+			if !strings.Contains(md, "failed setup/auth") || strings.Contains(md, "hit rate/plan limit") {
+				t.Errorf("report misattributed setup fallback:\n%s", md)
+			}
+			u := b.Meta.TotalUsage
+			if u.CostUSD < 0.03-1e-9 || u.CostUSD > 0.03+1e-9 {
+				t.Errorf("CostUSD = %f, want only the fallback's 3 x $0.01", u.CostUSD)
+			}
+			if u.BudgetEstimateUSD != 0 || u.Unmeasured || u.Unpriced {
+				t.Errorf("the failed setup must not be charged an estimate or flag unknown spend, got %+v", u)
+			}
+		})
+	}
+}
+
+// With no --fallback, a setup error is reported as one (not a generic error)
+// and the model is not written off: the next slice still tries it.
+func TestScoutSetupFailureWithoutFallbackIsReportedAndRetriedPerSlice(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app.go", "package app\nfunc A() {}\n")
+	var calls int32
+	runner := funcRunner{fn: func(context.Context, WorkerRequest) (WorkerResponse, error) {
+		atomic.AddInt32(&calls, 1)
+		return WorkerResponse{ErrorKind: StatusSetupError}, errors.New("authentication required")
+	}}
+	haiku, _ := ParseModelSpec("haiku")
+	m := Manifest{Slices: []Slice{{ID: "s1", Question: "q1"}, {ID: "s2", Question: "q2"}}}
+	b, err := Run(context.Background(), RunConfig{
+		RepoRoot: root, Models: []ModelSpec{haiku}, Parallel: 1,
+		SliceTimeout: 5 * time.Second, BatchTimeout: 20 * time.Second, BudgetUSD: 1.0, NoDedup: true,
+	}, m, runner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Errorf("without a fallback each slice should try the model, got %d calls", got)
+	}
+	for _, sr := range b.Slices {
+		if sr.Status != StatusSetupError {
+			t.Errorf("slice %s status = %q, want %q", sr.SliceID, sr.Status, StatusSetupError)
+		}
+	}
+	if u := b.Meta.TotalUsage; u.BudgetEstimateUSD != 0 {
+		t.Errorf("setup failures are charged nothing, got %+v", u)
 	}
 }

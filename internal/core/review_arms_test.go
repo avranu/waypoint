@@ -194,9 +194,7 @@ func TestReviewArmsRecorded(t *testing.T) {
 	re.llm.mu.Lock()
 	re.llm.windows = map[string]int{museModel: 131072}
 	re.llm.mu.Unlock()
-	modelLists.Lock()
-	clear(modelLists.m)
-	modelLists.Unlock()
+	re.s.clearModelLists()
 	arms, err := re.s.ReviewArms(re.ctx, re.admin)
 	if err != nil {
 		t.Fatal(err)

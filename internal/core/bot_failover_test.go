@@ -11,19 +11,8 @@ import (
 	"time"
 )
 
-// clearModelLists resets the process-wide modelLists cache before and after a
-// test that configures a custom fake gateway, so other tests in the package
-// (such as TestEnsureLLMGateway) never see stale model lists.
-func clearModelLists(t *testing.T) {
-	t.Helper()
-	wipe := func() {
-		modelLists.Lock()
-		clear(modelLists.m)
-		modelLists.Unlock()
-	}
-	wipe()
-	t.Cleanup(wipe)
-}
+// clearModelLists is retained as a no-op now that modelLists lives per Service.
+func clearModelLists(t *testing.T) { t.Helper() }
 
 // TestUpstreamQuota429DoesNotParkGatewayKeyWhenKeyHasRoom proves WP-2137:
 // (1) an upstream provider error mentioning insufficient_quota inside a gateway

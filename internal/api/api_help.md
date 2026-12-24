@@ -1479,6 +1479,12 @@ A run collected with server-wide telemetry is for instance admins: the runs list
                                     default model fallback order for adversarial audits (admins;
                                     PUT people only): turn on Claude Code Sonnet fallback/first or
                                     set an explicit cli/model chain without editing code
+    GET /model-select/resolve?role=scout|worker|reasoning|background[&surface=cli|t3][&project=KEY|&repo=OWNER/REPO][&confined=true|false][&parent_model=MODEL][&exclude_family=FAM]
+                                    ordered eligible models for a role by the caller's quota
+                                    (agents:read; carries no quota figures or internal hold codes)
+    GET|PUT /admin/model-select/policy {"version","roles","exclusions","block_direct_opencode_zen","in_flight_penalty","reset"}
+                                    editable role membership and exclusion policy for model
+                                    selection (admins; PUT people only; {"reset":true} restores default)
     GET /admin/pr-bodies?days=30&show=N   PR descriptions both ways: the template's Summary
                                     and a free model's, counts, unsupported names, the last N
                                     pairs (WP-55)
