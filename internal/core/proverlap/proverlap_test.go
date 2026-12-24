@@ -1068,6 +1068,24 @@ index ddd4444..eee5555 100644
 		t.Fatalf("c10949: shared non-removed context `defer rows.Close()` in unrelated functions must not conflict, got %+v", hc)
 	}
 
+	// 5934.1: two shared context lines in similar functions are not the same
+	// spot unless both insert between the same lines.
+	similar := func(blob string, line int, name string) string {
+		return fmt.Sprintf(`diff --git a/pkg/repo_test.go b/pkg/repo_test.go
+index %s..bbb2222 100644
+--- a/pkg/repo_test.go
++++ b/pkg/repo_test.go
+@@ -%d,3 +%d,4 @@ func Test%s(t *testing.T) {
+ 	t.Parallel()
+ 	e := newEnv(t)
++	seed%s(e)
+ 	check%sResult(e)
+`, blob, line, line, name, name, name)
+	}
+	if hc := DetectHunkConflicts(similar("aaa1111", 18, "Alpha"), similar("ddd4444", 118, "Beta")); len(hc) != 0 {
+		t.Fatalf("5934.1: disjoint insertions sharing only boilerplate context must not conflict, got %+v", hc)
+	}
+
 	// One side removing a single repeated line in one function while the other
 	// adds next to the same line in a different function also must not conflict.
 	diffBRemoveSingle := `diff --git a/pkg/repo.go b/pkg/repo.go

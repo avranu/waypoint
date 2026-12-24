@@ -389,7 +389,8 @@ func spansConflict(a, b lineSpan) bool {
 // earlier in the file between their merge bases), raw line numbers are offset
 // and cannot be trusted directly; in that case hunks are matched by shared
 // changed/bordering lines instead so shifted edits to the same code are caught
-// without falsely flagging unrelated code at coincident line numbers.
+// without falsely flagging unrelated code at coincident line numbers. Lines
+// neither side removed only match when both insert between the same lines.
 // Pure Go, zero external git exec.
 func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
 	filesA := parseDiffFiles(diffA)
@@ -449,7 +450,7 @@ func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, b
 	}
 	// Different base blobs: line numbers may be shifted by intervening commits
 	// on the base branch. Match hunks that edit/remove the same distinctive
-	// source lines or share distinctive bordering context lines.
+	// source lines or insert at the same spot.
 	for _, ha := range fa.hunks {
 		if len(ha.anchors) == 0 {
 			continue
@@ -525,7 +526,7 @@ func distinctiveAnchor(line string) string {
 }
 
 func hunkAnchorsConflict(a, b parsedHunk) (overlap, matched bool) {
-	sharedTotal := 0
+	sharedTotal, removedSide := 0, false
 	for line, aRemoved := range a.anchors {
 		bRemoved, ok := b.anchors[line]
 		if !ok {
@@ -535,14 +536,20 @@ func hunkAnchorsConflict(a, b parsedHunk) (overlap, matched bool) {
 		if aRemoved && bRemoved {
 			return true, true
 		}
+		removedSide = removedSide || aRemoved || bRemoved
 	}
-	// Require at least two shared distinctive lines (removed or change-bordering
-	// context) so a single repeated line like `defer rows.Close()` or
-	// `t.Parallel()` in unrelated functions never triggers a false conflict
-	// (c10949), while pure-insertion conflicts at the same spot across shifted
-	// base blobs are still caught (c11695).
-	if sharedTotal >= 2 {
+	// One side removing a line that borders the other hunk needs a second
+	// shared line, so a single repeated `defer rows.Close()` in unrelated
+	// functions never conflicts (c10949).
+	if removedSide && sharedTotal >= 2 {
 		return true, true
+	}
+	// Context alone repeats across unrelated functions (5934.1), so pure
+	// insertions on both sides must sit between the same lines (c11695).
+	for gap := range a.gaps {
+		if b.gaps[gap] {
+			return true, true
+		}
 	}
 	return false, false
 }
@@ -550,6 +557,7 @@ func hunkAnchorsConflict(a, b parsedHunk) (overlap, matched bool) {
 type parsedHunk struct {
 	spans   []lineSpan
 	anchors map[string]bool // distinctive line -> true if removed, false if adjacent context
+	gaps    map[string]bool // where a pure insertion sits: see hunkScan.recordGap
 }
 
 func (h parsedHunk) rangeLabel() string {
@@ -589,7 +597,9 @@ type hunkScan struct {
 	found       []lineSpan
 	anchors     map[string]bool
 	prevContext [2]string // last two context lines seen before a change run ([0]=older, [1]=immediate)
-	afterChange int       // remaining bordering context lines to record after a change run
+	before      [2]string // last two base-file lines, context or removed
+	gaps        map[string]bool
+	afterChange int // remaining bordering context lines to record after a change run
 }
 
 func (h *hunkScan) recordAnchor(text string, removed bool) {
@@ -614,8 +624,33 @@ func (h *hunkScan) flushPrevContext() {
 	}
 }
 
-func (h *hunkScan) endRun() {
+// recordGap notes the spot of a pure insertion: the two base-file lines before
+// it and the one after. Fewer than two distinctive lines identify no spot.
+func (h *hunkScan) recordGap(after string) {
+	lines := []string{h.before[0], h.before[1], after}
+	distinctive := 0
+	for i, l := range lines {
+		if distinctiveAnchor(l) != "" {
+			distinctive++
+		}
+		lines[i] = strings.Join(strings.Fields(l), " ")
+	}
+	if distinctive < 2 {
+		return
+	}
+	if h.gaps == nil {
+		h.gaps = map[string]bool{}
+	}
+	h.gaps[strings.Join(lines, "\n")] = true
+}
+
+// endRun closes the current change run; after is the base-file line that
+// follows it, "" at the end of the hunk.
+func (h *hunkScan) endRun(after string) {
 	if h.inRun {
+		if !h.runRemoves {
+			h.recordGap(after)
+		}
 		h.found = append(h.found, h.run)
 		h.afterChange = 2
 	}
@@ -623,13 +658,14 @@ func (h *hunkScan) endRun() {
 }
 
 func (h *hunkScan) context(text string) {
-	h.endRun()
+	h.endRun(text)
 	if h.afterChange > 0 {
 		h.recordAnchor(text, false)
 		h.afterChange--
 	}
 	h.prevContext[0] = h.prevContext[1]
 	h.prevContext[1] = text
+	h.before = [2]string{h.before[1], text}
 	h.next++
 }
 
@@ -645,6 +681,7 @@ func (h *hunkScan) removed(text string) {
 		h.run.end = h.next
 	}
 	h.inRun, h.runRemoves = true, true
+	h.before = [2]string{h.before[1], text}
 	h.next++
 }
 
@@ -660,7 +697,7 @@ func (h *hunkScan) added() {
 // at its header) is taken to change its whole range: missing a real conflict is
 // worse than reporting a near one.
 func (h *hunkScan) spans() []lineSpan {
-	h.endRun()
+	h.endRun("")
 	if len(h.found) == 0 {
 		return []lineSpan{h.header}
 	}
@@ -708,9 +745,11 @@ func scanHunkText(text string) parsedHunk {
 			}
 		}
 	}
+	spans := hs.spans() // ends the last run, which may record a gap
 	return parsedHunk{
-		spans:   hs.spans(),
+		spans:   spans,
 		anchors: hs.anchors,
+		gaps:    hs.gaps,
 	}
 }
 
@@ -743,9 +782,11 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			if f.oldBlob == "" && curOldBlob != "" {
 				f.oldBlob = curOldBlob
 			}
+			spans := hunk.spans() // ends the last run, which may record a gap
 			f.hunks = append(f.hunks, parsedHunk{
-				spans:   hunk.spans(),
+				spans:   spans,
 				anchors: hunk.anchors,
+				gaps:    hunk.gaps,
 			})
 			out[curFile] = f
 		}
