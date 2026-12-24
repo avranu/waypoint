@@ -1461,8 +1461,8 @@ A run collected with server-wide telemetry is for instance admins: the runs list
                                     "bot_token": a bot account for reviews and comments
     GET  /forges/{id}/discover      repos discovery would attach, plus ignored ones: [{repo, ignored, namespace, new_namespace, joins}]
     POST /forges/{id}/discover      attach every non-ignored repo the token sees (kind: github, gitlab, forgejo);
-                                    body {repos: [...], skip: [...]} attaches only those non-ignored repos, ignoring the rest until offered again
-    POST /forges/{id}/discover/unignore {"repo"}  clear the ignore on a repo so discovery offers it again (call before POST /discover)
+                                    body {repos: [...], skip: [...]} attaches those repos (clearing ignores on any listed in repos) and ignores skip
+    POST /forges/{id}/discover/unignore {"repo"}  clear the ignore on a repo so automatic projects or discovery offers it again
     GET /forges/{id}/orgs           organisations (GitLab: owned groups) the token sees
     GET|POST /forges/{id}/org-hooks {"org"}   organisation webhook (POST again to retry)
     PUT /forges/{id}/people {"people": [{login, user, person_only}]}   its logins that are Waypoint

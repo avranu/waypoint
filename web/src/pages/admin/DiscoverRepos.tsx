@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Search } from 'lucide-react'
 import type { DiscoveredRepo, Forge } from '@/lib/types'
 import { Dialog } from '@/components/ui/dialog'
@@ -30,32 +30,33 @@ export function DiscoverPicker({
   busy,
   onCancel,
   onConfirm,
-  onOfferAgain,
 }: {
   forge: Forge | null
   repos: DiscoveredRepo[]
   busy: boolean
   onCancel: () => void
   onConfirm: (attach: string[], skip: string[]) => void
-  /** moves an ignored repo among the offered ones */
-  onOfferAgain: (repo: string) => void
 }) {
   const [picked, setPicked] = useState<Set<string>>(new Set())
+  const [offeredAgain, setOfferedAgain] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
-  const known = useRef<Set<string>>(new Set())
-  const ignored = useMemo(() => repos.filter((r) => r.ignored), [repos])
-  const offered = useMemo(() => repos.filter((r) => !r.ignored), [repos])
   useEffect(() => {
-    if (!forge) {
-      known.current = new Set()
-      setPicked(new Set())
-      return
-    }
-    const fresh = offered.filter((r) => !known.current.has(r.repo)).map((r) => r.repo)
-    known.current = new Set(offered.map((r) => r.repo))
-    setPicked((prev) => new Set([...[...prev].filter((r) => known.current.has(r)), ...fresh]))
-  }, [forge, offered])
-  useEffect(() => setFilter(''), [forge])
+    setOfferedAgain(new Set())
+    setPicked(new Set(repos.filter((r) => !r.ignored).map((r) => r.repo)))
+    setFilter('')
+  }, [forge, repos])
+  const ignored = useMemo(
+    () => repos.filter((r) => r.ignored && !offeredAgain.has(r.repo)),
+    [repos, offeredAgain],
+  )
+  const offered = useMemo(
+    () => repos.filter((r) => !r.ignored || offeredAgain.has(r.repo)),
+    [repos, offeredAgain],
+  )
+  const offerAgain = (repo: string) => {
+    setOfferedAgain((prev) => new Set(prev).add(repo))
+    setPicked((prev) => new Set(prev).add(repo))
+  }
   const groups = useMemo(() => {
     const m = new Map<string, DiscoveredRepo[]>()
     for (const r of offered) m.set(owner(r.repo), [...(m.get(owner(r.repo)) ?? []), r])
@@ -99,7 +100,7 @@ export function DiscoverPicker({
             onClick={() =>
               onConfirm(
                 chosen.map((r) => r.repo),
-                offered.filter((r) => !picked.has(r.repo)).map((r) => r.repo),
+                offered.filter((r) => !picked.has(r.repo) && !r.ignored).map((r) => r.repo),
               )
             }
           >
@@ -207,7 +208,7 @@ export function DiscoverPicker({
                     size="sm"
                     variant="ghost"
                     disabled={busy}
-                    onClick={() => onOfferAgain(r.repo)}
+                    onClick={() => offerAgain(r.repo)}
                   >
                     Offer again
                   </Button>

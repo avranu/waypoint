@@ -540,6 +540,66 @@ func TestForgeUnignoreWithoutToken(t *testing.T) {
 	}
 }
 
+type failingListForge struct {
+	*memForge
+	fail bool
+}
+
+func (f *failingListForge) ListRepos(ctx context.Context, fg *Forge) ([]ForgeRepo, error) {
+	if f.fail {
+		return nil, errors.New("forge unavailable")
+	}
+	return f.memForge.ListRepos(ctx, fg)
+}
+
+// Picking an ignored repo in DiscoverRepos clears its ignore atomically when
+// attaching it, and leaves ignores untouched if discovery fails first.
+func TestForgeDiscoverPickUnignoresAtomically(t *testing.T) {
+	e := newEnv(t)
+	fl := &failingListForge{memForge: newMemForge()}
+	e.s.Forges = fl
+	f := e.forge("github", "", false)
+	fl.repos[f.ID] = []ForgeRepo{{Path: "me/a"}, {Path: "me/b"}, {Path: "me/c"}}
+
+	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{"me/a"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	ignores := func() (n int) {
+		_ = e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores WHERE forge_id = ?`, f.ID).Scan(&n)
+		return n
+	}
+	audits := func() (n int) {
+		_ = e.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'repo.unignore' AND category = ?`, string(AuditSettings)).Scan(&n)
+		return n
+	}
+
+	// A failing forge call leaves the ignore intact and emits no unignore audit.
+	fl.fail = true
+	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{"me/a"}}); err == nil {
+		t.Fatal("expected error when ListRepos fails")
+	}
+	if ignores() != 1 || audits() != 0 {
+		t.Fatalf("after failed discover: ignores=%d audits=%d, want 1 and 0", ignores(), audits())
+	}
+	fl.fail = false
+
+	// Confirming with an ignored repo in Repos and a pending repo in Skip attaches
+	// the ignored repo (clearing and auditing its ignore) and ignores the skipped one.
+	n, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{"ME/A"}, Skip: []string{"me/b"}})
+	if err != nil || n != 1 {
+		t.Fatalf("DiscoverRepos pick = %d, %v; want 1, nil", n, err)
+	}
+	e.s.Wait()
+	if audits() != 1 {
+		t.Errorf("repo.unignore audits = %d, want 1", audits())
+	}
+	preview, err := e.s.PreviewDiscover(e.ctx, e.admin, f.ID)
+	if err != nil || len(preview) != 2 || preview[0].Repo != "me/c" || preview[0].Ignored || preview[1].Repo != "me/b" || !preview[1].Ignored {
+		t.Errorf("preview after pick = %+v, %v; want me/c offered and me/b ignored", preview, err)
+	}
+}
+
 type comment404Forge struct {
 	*memForge
 	missingIssue int

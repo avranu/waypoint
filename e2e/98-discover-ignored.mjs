@@ -15,7 +15,13 @@ const H = { "X-Waypoint-Client": "web" };
 
 const fake = (names) => {
   let n = 0;
+  let failList = false;
   const srv = http.createServer((req, res) => {
+    if (failList) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ message: "bad credentials" }));
+      return;
+    }
     res.writeHead(200, { "Content-Type": "application/json" });
     const page = new URL(req.url, "http://x").searchParams.get("page");
     const body =
@@ -28,7 +34,11 @@ const fake = (names) => {
         : [];
     res.end(JSON.stringify(body));
   });
-  return new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv)));
+  return new Promise((r) =>
+    srv.listen(0, "127.0.0.1", () =>
+      r({ srv, setFail: (v) => (failList = v) }),
+    ),
+  );
 };
 
 const browser = await chromium.launch();
@@ -40,7 +50,11 @@ for (const [width, scheme] of looks(
   [0, 1],
 )) {
   const tag = `${width}${scheme[0]}`;
-  const srv = await fake([`kept/${tag}-a`, `kept/${tag}-b`, `gone/${tag}-old`]);
+  const { srv, setFail } = await fake([
+    `kept/${tag}-a`,
+    `kept/${tag}-b`,
+    `gone/${tag}-old`,
+  ]);
   const ctx = await browser.newContext({
     viewport: { width, height: 900 },
     colorScheme: scheme,
@@ -117,7 +131,7 @@ for (const [width, scheme] of looks(
   );
   await page.screenshot({ path: `${out}/offered-${width}-${scheme}.png` });
 
-  // Cancel writes nothing: the repo is still ignored.
+  // Failed confirm + Cancel writes nothing: the repo is still ignored.
   const ignoredNow = async () =>
     (await api("GET", `/forges/${f.id}/discover`))
       .filter((r) => r.ignored)
@@ -127,17 +141,27 @@ for (const [width, scheme] of looks(
     (await ignoredNow()) === `gone/${tag}-old`,
     `${tag} offering again writes nothing before the picker is confirmed`,
   );
+  setFail(true);
+  await dialog.getByRole("button", { name: "Create 3 projects" }).click();
+  await page.getByText(/couldn't list repositories/i).waitFor();
+  ok(
+    await dialog.isVisible(),
+    `${tag} failed confirm keeps the picker open`,
+  );
+  setFail(false);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await dialog.waitFor({ state: "detached" });
   ok(
     (await ignoredNow()) === `gone/${tag}-old`,
-    `${tag} Cancel leaves the repo ignored`,
+    `${tag} failed confirm followed by Cancel leaves the repo ignored`,
   );
   await row.getByRole("button", { name: `Actions for ${name}` }).click();
   await page.getByRole("menuitem", { name: "Discover repositories" }).click();
   await dialog.getByRole("button", { name: "Offer again" }).click();
-  // It is selected a render after it moves: unchecking before that is undone.
-  await dialog.getByText("3 of 3 selected").waitFor();
+  ok(
+    await dialog.getByText("3 of 3 selected").isVisible(),
+    `${tag} offered-again repo is selected immediately`,
+  );
 
   // Confirm with only the two kept repos, skipping gone-old again; then confirm
   // the ignored-only dialog shows Done and closes quietly without a toast.
@@ -179,6 +203,19 @@ for (const [width, scheme] of looks(
       afterAuto[0].repo === `gone/${tag}-old` &&
       afterAuto[0].ignored,
     `${tag} enabling automatic projects leaves ignored repo ignored without opening picker`,
+  );
+
+  // Confirming an offered-again repo attaches it and clears its ignore.
+  await row.getByRole("button", { name: `Actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: "Discover repositories" }).click();
+  await dialog.getByRole("button", { name: "Offer again" }).click();
+  await dialog.getByRole("button", { name: "Create 1 project" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await page.getByText(`Attached 1 new repository from ${name}`).waitFor();
+  const afterAttach = await api("GET", `/forges/${f.id}/discover`);
+  ok(
+    afterAttach.length === 0,
+    `${tag} confirming offered-again repo attaches it and clears its ignore`,
   );
 
   await ctx.close();
