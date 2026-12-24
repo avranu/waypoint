@@ -397,11 +397,14 @@ func TestModelSelectConfinedAndCrossFamily(t *testing.T) {
 	}
 }
 
-// Every curated metered model in the catalog carries an explicit quota pool
-// so it is never mistaken for unmetered.
+// Every curated and discovered metered model in the catalog carries an
+// explicit quota pool so it is never mistaken for unmetered.
 func TestModelSelectCatalogAssignsPools(t *testing.T) {
 	e := newEnv(t)
-	cat := e.s.modelSelectCatalog(e.ctx)
+	cat, err := e.s.modelSelectCatalog(e.ctx, e.admin.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(cat) == 0 {
 		t.Fatal("empty catalog")
 	}
@@ -410,6 +413,133 @@ func TestModelSelectCatalogAssignsPools(t *testing.T) {
 			t.Errorf("%s has no pool: it would count as unmetered", m.DisplayName)
 		}
 	}
+}
+
+// A newly discovered model in the model registry (WP-2677) populates
+// ModelSelectCatalog (display name, pool, confinable, surfaces) and
+// participates in ResolveModelSelect and policy exclusion matching.
+func TestModelSelectCatalogDiscoveredModelsIntegration(t *testing.T) {
+	e := newEnv(t)
+	signedIn := true
+	_, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name:    "discovery-box",
+		Version: "v0.212.0",
+		CLIs: []RunnerCLI{
+			{Name: "claude", SignedIn: &signedIn},
+			{
+				Name:     "antigravity",
+				SignedIn: &signedIn,
+				Models: []RunnerModel{
+					{ID: "gemini-5-nova", Label: "Gemini 5 Nova"},
+					{ID: "claude-sonnet-5-7", Label: "Claude Sonnet 5.7"},
+				},
+			},
+			{
+				Name:     "cursor",
+				SignedIn: &signedIn,
+				Models: []RunnerModel{
+					{ID: "grok-4.8-high", Label: "Grok 4.8 High"},
+				},
+			},
+		},
+		Features: []string{FeatureAutopilotT3, FeatureAutopilotStart},
+		T3Models: []RunnerT3Model{
+			{Provider: "antigravity", ID: "gemini-5-nova", Label: "Gemini 5 Nova"},
+			{Provider: "antigravity", ID: "gemini-5-preview", Label: "Orchestrator (Carbon Preview)"},
+			{Provider: "claudeAgent", ID: "claude-sonnet-5-7", Label: "Claude Sonnet 5.7"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cat, err := e.s.modelSelectCatalog(e.ctx, e.admin.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	find := func(cli, provider, model string) (ModelSelectModelEntry, bool) {
+		for _, m := range cat {
+			if m.CLI == cli && m.ProviderInstanceID == provider && m.Model == model {
+				return m, true
+			}
+		}
+		return ModelSelectModelEntry{}, false
+	}
+
+	nova, ok := find("antigravity", "antigravity", "gemini-5-nova")
+	if !ok {
+		t.Fatalf("discovered gemini-5-nova missing from catalog: %+v", cat)
+	}
+	if nova.DisplayName != "Gemini 5 Nova" || nova.Pool != QuotaPoolAntigravityGemini || nova.Confinable ||
+		!slices.Contains(nova.Surfaces, "t3") || !slices.Contains(nova.Surfaces, "cli") {
+		t.Errorf("nova entry = %+v", nova)
+	}
+	sonnetT3, ok := find("claude", "claudeAgent", "claude-sonnet-5-7")
+	if !ok || sonnetT3.DisplayName != "Claude Sonnet 5.7" || sonnetT3.Pool != QuotaPoolClaude || !sonnetT3.Confinable ||
+		!slices.Equal(sonnetT3.Surfaces, []string{"t3"}) {
+		t.Errorf("claudeAgent sonnet-5-7 entry = %+v (ok=%v)", sonnetT3, ok)
+	}
+	sonnetCLI, ok := find("antigravity", "antigravity", "claude-sonnet-5-7")
+	if !ok || sonnetCLI.DisplayName != "Claude Sonnet 5.7" || sonnetCLI.Pool != QuotaPoolAntigravity3P || sonnetCLI.Confinable ||
+		!slices.Equal(sonnetCLI.Surfaces, []string{"cli"}) {
+		t.Errorf("antigravity cli sonnet-5-7 entry = %+v (ok=%v)", sonnetCLI, ok)
+	}
+	grokCLI, ok := find("cursor", "cursor", "grok-4.8-high")
+	if !ok || grokCLI.Pool != QuotaPoolCursor || grokCLI.Confinable || !slices.Equal(grokCLI.Surfaces, []string{"cli"}) {
+		t.Errorf("cursor grok-4.8-high entry = %+v (ok=%v)", grokCLI, ok)
+	}
+	for _, m := range cat {
+		if m.Pool == "" && m.CLI != "opencode" && m.CLI != "codex" {
+			t.Errorf("discovered catalog entry %+v has empty pool", m)
+		}
+	}
+
+	// Configure policy referencing the newly discovered models without repeating
+	// their pools, families, display names, or confinability: the catalog must
+	// supply them for ResolveModelSelect ranking, holds, confinement, and
+	// display-name exclusion matching.
+	_, err = e.s.SetModelSelectPolicy(e.ctx, e.admin, ModelSelectPolicyUpdate{
+		ModelSelectPolicy: ModelSelectPolicy{
+			Roles: map[string]ModelSelectRoleConfig{
+				"worker": {Candidates: []ModelSelectCandidateSpec{
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-preview", Surfaces: []string{"t3"}},
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-nova", Surfaces: []string{"t3"}},
+					{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "claude-sonnet-5-7", Surfaces: []string{"t3"}},
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-nova-high", Effort: "high", Surfaces: []string{"cli"}},
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "claude-sonnet-5-7-high", Effort: "high", Surfaces: []string{"cli"}},
+				}},
+			},
+			Exclusions: []ModelSelectExclusionRule{
+				{Pattern: "*carbon preview*", Reason: "plan ban"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed healthy quota: Antigravity Gemini has more headroom than Claude;
+	// Antigravity 3P is over pace / held.
+	now := e.clockNow()
+	e.seedWeek(QuotaPoolAntigravityGemini, 10, 60, now)
+	e.seedWeek(QuotaPoolClaude, 30, 60, now)
+	e.seedWeek(QuotaPoolAntigravity3P, 90, 50, now)
+
+	// 1. On T3: gemini-5-preview is excluded by its discovered DisplayName
+	// ("Orchestrator (Carbon Preview)"), and gemini-5-nova ranks ahead of
+	// claude-sonnet-5-7 using the catalog-derived pools.
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Surface: "t3"}),
+		"antigravity/gemini-5-nova", "claude/claude-sonnet-5-7")
+
+	// 2. Confined T3 drops antigravity/gemini-5-nova (catalog Confinable=false)
+	// and keeps claude/claude-sonnet-5-7 (catalog Confinable=true).
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Surface: "t3", Confined: true}),
+		"claude/claude-sonnet-5-7")
+
+	// 3. On CLI: effort-suffixed candidates inherit discovered pools, so held
+	// antigravity:3p drops claude-sonnet-5-7-high while keeping gemini-5-nova-high.
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Surface: "cli"}),
+		"antigravity/gemini-5-nova-high")
 }
 
 // Active working sessions count against their pool's headroom via InFlight so

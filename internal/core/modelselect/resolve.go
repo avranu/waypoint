@@ -227,11 +227,48 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 		return normalize(cli) + "\x00" + normalize(provider) + "\x00" + normalize(model)
 	}
 	known := map[string]ModelEntry{}
+	byCLIModel := map[string]ModelEntry{}
+	ambiguousCLIModel := map[string]bool{}
 	for _, m := range discovered {
+		if !onSurface(m.Surfaces) {
+			continue
+		}
 		k := key(m.CLI, m.ProviderInstanceID, m.Model)
-		if _, ok := known[k]; !ok && onSurface(m.Surfaces) {
+		if _, ok := known[k]; !ok {
 			known[k] = m
 		}
+		ck := key(m.CLI, "", m.Model)
+		if prev, ok := byCLIModel[ck]; !ok {
+			byCLIModel[ck] = m
+		} else if normalize(prev.ProviderInstanceID) != normalize(m.ProviderInstanceID) {
+			ambiguousCLIModel[ck] = true
+		}
+	}
+	lookup := func(cli, provider, model string) ModelEntry {
+		if m, ok := known[key(cli, provider, model)]; ok {
+			return m
+		}
+		bare := trimEffort(normalize(model))
+		if bare != normalize(model) {
+			if m, ok := known[key(cli, provider, bare)]; ok {
+				return m
+			}
+		}
+		if normalize(provider) == "" {
+			if ck := key(cli, "", model); !ambiguousCLIModel[ck] {
+				if m, ok := byCLIModel[ck]; ok {
+					return m
+				}
+			}
+			if bare != normalize(model) {
+				if ck := key(cli, "", bare); !ambiguousCLIModel[ck] {
+					if m, ok := byCLIModel[ck]; ok {
+						return m
+					}
+				}
+			}
+		}
+		return ModelEntry{}
 	}
 
 	var out []ModelEntry
@@ -241,7 +278,7 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 			continue
 		}
 		k := key(c.CLI, c.ProviderInstanceID, c.Model)
-		m := known[k]
+		m := lookup(c.CLI, c.ProviderInstanceID, c.Model)
 		e := ModelEntry{
 			CLI: c.CLI, ProviderInstanceID: c.ProviderInstanceID, Model: c.Model, Effort: c.Effort,
 			Pool:        cmp.Or(c.Pool, m.Pool),

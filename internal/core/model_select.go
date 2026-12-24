@@ -134,13 +134,124 @@ func (s *Service) SetModelSelectPolicy(ctx context.Context, actor *Actor, in Mod
 	return &p, nil
 }
 
-// modelSelectCatalog describes the models Waypoint knows from its curated
-// autopilot lists, with their quota pools spelled out (an empty pool is
-// unmetered to the selector). A discovered catalog (WP-2677) replaces this
-// one. Entries carry no roles: the policy alone decides who takes what.
-func (s *Service) modelSelectCatalog(ctx context.Context) modelselect.StaticCatalog {
+// modelSelectCatalog describes the models Waypoint knows for uid: discovered
+// T3 and CLI models from uid's runners (WP-2677) take precedence, with the
+// curated autopilot lists filling in any entries not yet reported so fresh
+// installs keep working. Every metered model carries its explicit quota pool
+// (an empty pool is unmetered to the selector). Entries carry no roles: the
+// policy alone decides who takes what.
+func (s *Service) modelSelectCatalog(ctx context.Context, uid int64) (modelselect.StaticCatalog, error) {
+	type catalogKey struct{ cli, provider, model string }
 	var out modelselect.StaticCatalog
-	add := func(value, label string) {
+	byKey := map[catalogKey]int{}
+	addEntry := func(e modelselect.ModelEntry) {
+		k := catalogKey{
+			cli:      strings.ToLower(strings.TrimSpace(e.CLI)),
+			provider: strings.ToLower(strings.TrimSpace(e.ProviderInstanceID)),
+			model:    strings.ToLower(strings.TrimSpace(e.Model)),
+		}
+		if k.cli == "" || k.model == "" {
+			return
+		}
+		if idx, ok := byKey[k]; ok {
+			for _, surf := range e.Surfaces {
+				if !slices.Contains(out[idx].Surfaces, surf) {
+					out[idx].Surfaces = append(out[idx].Surfaces, surf)
+				}
+			}
+			if out[idx].DisplayName == "" && e.DisplayName != "" {
+				out[idx].DisplayName = e.DisplayName
+			}
+			if out[idx].Pool == "" && e.Pool != "" {
+				out[idx].Pool = e.Pool
+			}
+			if out[idx].Family == "" && e.Family != "" {
+				out[idx].Family = e.Family
+			}
+			return
+		}
+		byKey[k] = len(out)
+		out = append(out, e)
+	}
+
+	if s != nil && s.db != nil && uid > 0 {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM runners WHERE owner_id = ?`, uid)
+		if err != nil {
+			return nil, err
+		}
+		var runnerIDs []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			runnerIDs = append(runnerIDs, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if len(runnerIDs) > 0 {
+			rawT3, err := s.discoveredModelsForRunners(ctx, "t3", runnerIDs)
+			if err != nil {
+				return nil, err
+			}
+			t3 := dedupeDiscoveredModels(rawT3)
+			slices.SortFunc(t3, compareDiscoveredModel)
+			for _, dm := range t3 {
+				spec, err := ParseAutopilotModel("t3/" + dm.Provider + "/" + dm.ModelID)
+				if err != nil {
+					continue
+				}
+				pool := cmp(spec.QuotaPool, quotaPoolForCLI(spec.CLI, spec.Model))
+				addEntry(modelselect.ModelEntry{
+					CLI:                spec.CLI,
+					ProviderInstanceID: spec.Provider,
+					Model:              spec.Model,
+					Pool:               pool,
+					Family:             modelselect.FamilyOf(spec.Model),
+					DisplayName:        cmp(strings.TrimSpace(dm.Label), spec.Model),
+					Surfaces:           []string{modelselect.SurfaceT3},
+					Confinable:         modelselect.DefaultConfinable(spec.CLI),
+				})
+			}
+
+			rawCLI, err := s.discoveredModelsForRunners(ctx, "cli", runnerIDs)
+			if err != nil {
+				return nil, err
+			}
+			cliModels := dedupeDiscoveredModels(rawCLI)
+			slices.SortFunc(cliModels, compareDiscoveredModel)
+			for _, dm := range cliModels {
+				cliName := strings.ToLower(strings.TrimSpace(dm.Provider))
+				model := strings.TrimSpace(dm.ModelID)
+				if cliName == "" || model == "" {
+					continue
+				}
+				provider := cliName
+				if cliName == claudeCLI {
+					provider = "claudeAgent"
+				}
+				pool := quotaPoolForCLI(cliName, model)
+				if cliName == assessorCLI {
+					pool = quotaPoolForT3(assessorCLI, model)
+				}
+				addEntry(modelselect.ModelEntry{
+					CLI:                cliName,
+					ProviderInstanceID: provider,
+					Model:              model,
+					Pool:               pool,
+					Family:             modelselect.FamilyOf(model),
+					DisplayName:        cmp(strings.TrimSpace(dm.Label), model),
+					Surfaces:           []string{modelselect.SurfaceCLI},
+					Confinable:         modelselect.DefaultConfinable(cliName),
+				})
+			}
+		}
+	}
+
+	addCurated := func(value, label string) {
 		spec, err := ParseAutopilotModel(value)
 		if err != nil {
 			return
@@ -153,21 +264,22 @@ func (s *Service) modelSelectCatalog(ctx context.Context) modelselect.StaticCata
 		if provider == "" && spec.CLI == "claude" {
 			provider = "claudeAgent" // Claude Code in tmux runs under the same instance
 		}
-		out = append(out, modelselect.ModelEntry{
-			CLI: spec.CLI, ProviderInstanceID: provider, Model: spec.Model, Pool: spec.QuotaPool,
+		pool := cmp(spec.QuotaPool, quotaPoolForCLI(spec.CLI, spec.Model))
+		addEntry(modelselect.ModelEntry{
+			CLI: spec.CLI, ProviderInstanceID: provider, Model: spec.Model, Pool: pool,
 			Family: modelselect.FamilyOf(spec.Model), DisplayName: label,
 			Surfaces: []string{surface}, Confinable: modelselect.DefaultConfinable(spec.CLI),
 		})
 	}
 	for _, m := range curatedT3AutopilotModels {
-		add(m.value, m.label)
+		addCurated(m.value, m.label)
 	}
 	for _, m := range curatedTmuxAutopilotModels {
 		if spec, err := ParseAutopilotModel(m.value); err == nil && spec.Model != "" {
-			add(m.value, m.label)
+			addCurated(m.value, m.label)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // modelSelectPools are the pools whose state a selection needs: those the
@@ -295,7 +407,10 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 	if err != nil {
 		return nil, err
 	}
-	catalog := s.modelSelectCatalog(ctx)
+	catalog, err := s.modelSelectCatalog(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
 
 	var states []modelselect.PoolState
 	for _, pool := range modelSelectPools(policy, catalog) {

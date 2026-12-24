@@ -961,3 +961,57 @@ func TestDelegationHarnessKeptFromTheDraw(t *testing.T) {
 		t.Errorf("Claude-only JSON must omit by_harness: %s", claudeOnly)
 	}
 }
+
+// WP-2677 + WP-2722: once newer model versions are observed in the alias
+// timeline, legacy Antigravity arms (scouts, manager) resolve to the updated
+// aliases while active arms (scouts-2, manager-2) stay static and slug-free.
+func TestDelegationLegacyAliasResolutionAndStaticCurrentArms(t *testing.T) {
+	e := newPolEnv(t)
+	now := e.clockNow()
+	e.s.observeModel(e.ctx, "claude-sonnet-5-6", "t3", now)
+	e.s.observeModel(e.ctx, "claude-haiku-5-6", "t3", now)
+	e.s.observeModel(e.ctx, "gemini-5-neon", "t3", now)
+
+	ag := &Actor{User: e.me.User, Agent: "google/antigravity"}
+	ag.Session = e.s.EnsureCLISession(e.ctx, ag, "ag-alias-1", "box", "antigravity", "/work/app")
+
+	withArm := func(arm string) *IssueDetail {
+		i := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Alias " + arm})
+		e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, ?, 'thompson', 1, 'antigravity')`, i.ID, arm)
+		return i
+	}
+
+	// Legacy Antigravity scouts & manager resolve live aliases.
+	legacyScouts := withArm(delegArmScouts)
+	ds := e.delegation(ag, legacyScouts, true)
+	if ds == nil || !strings.Contains(ds.Text, "claudeAgent/claude-sonnet-5-6") || !strings.Contains(ds.Text, "claudeAgent/claude-haiku-5-6") {
+		t.Errorf("legacy antigravity scouts did not resolve live aliases: %+v", ds)
+	}
+	if round := e.s.delegationRoundLine(e.ctx, legacyScouts.ID, ag.Session); !strings.Contains(round, "claudeAgent/claude-sonnet-5-6") || !strings.Contains(round, "claudeAgent/claude-haiku-5-6") {
+		t.Errorf("legacy antigravity scouts round did not resolve live aliases: %q", round)
+	}
+
+	legacyMgr := withArm(delegArmManager)
+	dm := e.delegation(ag, legacyMgr, true)
+	if dm == nil || !strings.Contains(dm.Text, "claudeAgent/claude-sonnet-5-6") || !strings.Contains(dm.Text, "antigravity/gemini-5-neon") {
+		t.Errorf("legacy antigravity manager did not resolve live aliases: %+v", dm)
+	}
+	if round := e.s.delegationRoundLine(e.ctx, legacyMgr.ID, ag.Session); !strings.Contains(round, "antigravity/gemini-5-neon") {
+		t.Errorf("legacy antigravity manager round did not resolve live alias: %q", round)
+	}
+
+	// Active arms (scouts-2, manager-2) stay completely static and slug-free.
+	for _, arm := range []string{delegArmScouts2, delegArmManager2} {
+		iss := withArm(arm)
+		d := e.delegation(ag, iss, true)
+		round := e.s.delegationRoundLine(e.ctx, iss.ID, ag.Session)
+		if d == nil || !strings.Contains(d.Text, "wp scout") || !strings.Contains(round, "wp scout") {
+			t.Fatalf("%s missing wp scout: d=%+v round=%q", arm, d, round)
+		}
+		for _, bad := range []string{"claude-sonnet-5-6", "claude-haiku-5-6", "gemini-5-neon", "claudeAgent/", "%"} {
+			if strings.Contains(d.Text, bad) || strings.Contains(round, bad) {
+				t.Errorf("%s leaked %q into text=%q or round=%q", arm, bad, d.Text, round)
+			}
+		}
+	}
+}
