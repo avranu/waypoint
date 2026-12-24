@@ -1198,11 +1198,16 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 					b.Rounds[i].CLI = e.CLI
 				}
 			}
-			if sm := strings.TrimSpace(res.ServedModel); sm != "" && opencode.IsOpenLLMs(b.Rounds[i].Model) {
-				if !opencode.IsOpenLLMs(sm) {
-					sm = opencode.OpenLLMsPrefix + sm
+			if sm := strings.TrimSpace(res.ServedModel); sm != "" {
+				if s.ownerSharesModels(ctx, b.ownerID) {
+					s.observeModel(ctx, sm, "job", s.now())
 				}
-				b.Rounds[i].Ran = sm
+				if opencode.IsOpenLLMs(b.Rounds[i].Model) {
+					if !opencode.IsOpenLLMs(sm) {
+						sm = opencode.OpenLLMsPrefix + sm
+					}
+					b.Rounds[i].Ran = sm
+				}
 			}
 			b.Rounds[i].PushFailed = job.State == "failed" && pushRefused.MatchString(job.Error)
 			b.Rounds[i].StopReason = res.StopReason
@@ -1898,7 +1903,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			b = fresh
 		}
 		b.JobID = 0
-		s.goBG(func() { s.resumeDeferredPROverlapApplyForPR(withoutLineLocks(context.WithoutCancel(ctx)), prID) })
+		s.resumeDeferredPROverlapApplyForPR(ctx, prID)
 	}
 afterQueuedJob:
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {
@@ -2521,8 +2526,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
 		return
 	}
-	if active, otherNum := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
-		wait := prOverlapWait(otherNum)
+	if wait := s.holdPushForPROverlapApply(ctx, pr.ID); wait != "" {
 		if b.early != nil {
 			b.early.outcome, b.early.wait = roundHeld, wait
 			return

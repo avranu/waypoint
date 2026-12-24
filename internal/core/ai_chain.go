@@ -644,37 +644,64 @@ func attemptSummary(log []ModelAttempt) string {
 	return strings.Join(parts, ", ")
 }
 
-// modelLists caches each provider's models briefly, to resolve families.
-var modelLists = struct {
+// modelListsCache caches each provider's models briefly per Service, to resolve families.
+type modelListsCache struct {
 	sync.Mutex
 	m map[int64]cachedModels
-}{m: map[int64]cachedModels{}}
+}
 
 type cachedModels struct {
 	at     time.Time
 	models []AIModel
 }
 
+func (s *Service) clearModelLists() {
+	s.modelLists.Lock()
+	clear(s.modelLists.m)
+	s.modelLists.Unlock()
+}
+
 // providerModels is the provider's model list, cached for ten minutes.
 func (s *Service) providerModels(ctx context.Context, p *AIProvider) ([]AIModel, error) {
-	modelLists.Lock()
-	c, ok := modelLists.m[p.ID]
-	modelLists.Unlock()
+	s.modelLists.Lock()
+	c, ok := s.modelLists.m[p.ID]
+	s.modelLists.Unlock()
 	//wplint:ignore clock c.at is stored as real time below: a real-time cache
 	if ok && time.Since(c.at) <= 10*time.Minute {
 		return c.models, nil
 	}
+	_, effective, err := s.refreshProviderModels(ctx, p)
+	return effective, err
+}
+
+// refreshProviderModels fetches the provider's live /models list and updates
+// this Service's cache so scheduled catalog syncs never read stale entries.
+// It returns both the raw fetched slice (empty on a transient HTTP 200
+// {"data":[]}) and the effective list now in s.modelLists: a transient empty
+// listing preserves the latest non-empty cached list AND refreshes its TTL
+// timestamp so callers do not refetch on every lookup or return a stale
+// pre-refresh snapshot (Audit #5748.3, #5770.2, #5770.3).
+func (s *Service) refreshProviderModels(ctx context.Context, p *AIProvider) (fetched, effective []AIModel, err error) {
 	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	ms, err := s.LLM.Models(lctx, p)
 	cancel()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	modelLists.Lock()
-	//wplint:ignore clock a process-wide cache whose age providerModels measures with time.Since, in real time
-	modelLists.m[p.ID] = cachedModels{at: time.Now(), models: ms}
-	modelLists.Unlock()
-	return ms, nil
+	s.modelLists.Lock()
+	if s.modelLists.m == nil {
+		s.modelLists.m = map[int64]cachedModels{}
+	}
+	effective = ms
+	if len(ms) == 0 {
+		if prev := s.modelLists.m[p.ID].models; len(prev) > 0 {
+			effective = prev
+		}
+	}
+	//wplint:ignore clock a per-service cache whose age providerModels measures with time.Since, in real time
+	s.modelLists.m[p.ID] = cachedModels{at: time.Now(), models: effective}
+	s.modelLists.Unlock()
+	return ms, effective, nil
 }
 
 // resolveModel turns a family pattern into the newest matching model the
