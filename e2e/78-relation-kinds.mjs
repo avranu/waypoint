@@ -28,16 +28,10 @@ async function run(width, scheme) {
       if (r.status() >= 300) throw new Error(`${m} ${p}: ${r.status()} ${t}`);
       try { return JSON.parse(t); } catch { return t; }
     });
-  // The task's relations, once done() accepts them or after 15s. Polled from
-  // here: page.waitForFunction doesn't wait for an async predicate, as the
-  // promise it returns is already truthy.
-  const relationsWhen = async (k, done) => {
-    for (const end = Date.now() + 15000; ; ) {
-      const rels = (await api("GET", `/issues/${k}`)).relations ?? [];
-      if (done(rels) || Date.now() > end) return rels;
-      await page.waitForTimeout(100);
-    }
-  };
+  // The answer to the next relation the page adds. Ask before the keypress or
+  // click that adds it. page.waitForFunction won't do: the promise an async
+  // predicate returns is already truthy, so it doesn't wait.
+  const added = () => page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/relations"));
   await page.goto(base + "/login");
   await page.getByLabel("Username or email").fill("robin");
   await page.getByLabel("Password").fill("correct horse battery");
@@ -70,24 +64,30 @@ async function run(width, scheme) {
   await page.screenshot({ path: `${out}/add-follow-up-${width}-${scheme}.png`, fullPage: true });
   ok(!(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)), `${tag} no sideways scroll in the form`);
   await box.fill("Export the board");
+  let posted = added();
   await page.getByRole("listbox", { name: "Matching tasks" }).getByRole("option", { name: new RegExp("Export the board to CSV") }).click();
   // Not the text "Follows up on": the form's kind picker already shows it.
-  let rels = await relationsWhen(later.key, (all) => all.some((r) => r.issue.key === first.key));
+  await posted;
+  let rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
   ok(rels.some((r) => r.kind === "follows" && r.subkind === "fix" && r.issue.key === first.key && r.basis === "person"), `${tag} the form adds a fix: ${JSON.stringify(rels.map((r) => [r.kind, r.subkind, r.basis]))}`);
   ok(await box.isVisible(), `${tag} the add box stays open after adding`);
   await page.getByText("fix", { exact: true }).locator("visible=true").first().waitFor({ timeout: 5000 }).catch(() => {});
   ok(await page.getByText("fix", { exact: true }).locator("visible=true").first().isVisible(), `${tag} the row shows the subkind`);
 
   await box.fill(`fix ${extra.key}`);
+  posted = added();
   await page.keyboard.press("Enter");
-  rels = await relationsWhen(later.key, (all) => all.some((r) => r.issue.key === extra.key));
+  await posted;
+  rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
   ok(rels.some((r) => r.kind === "follows" && r.subkind === "fix" && r.issue.key === extra.key && r.basis === "person"), `${tag} typing "fix KEY" adds a fix: ${JSON.stringify(rels.map((r) => [r.kind, r.subkind, r.issue.key]))}`);
   ok(await box.isVisible(), `${tag} the add box stays open after typing one`);
   await page.waitForFunction(() => /^fix\s*$/i.test(document.querySelector('[aria-label="Task to relate"]')?.value ?? "x"));
   ok(true, `${tag} the relation words are kept and the rest cleared`);
   await box.fill(`fixed by ${simple.key}`);
+  posted = added();
   await page.keyboard.press("Enter");
-  rels = await relationsWhen(later.key, (all) => all.some((r) => r.issue.key === simple.key));
+  await posted;
+  rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
   ok(rels.some((r) => r.kind === "followed_by" && r.subkind === "fix" && r.issue.key === simple.key), `${tag} "fixed by KEY" adds a followed-by fix`);
   await box.fill("blocks board");
   const list = page.getByRole("listbox", { name: "Matching tasks" });
@@ -98,8 +98,10 @@ async function run(width, scheme) {
   const top = (await list.getByRole("option").first().innerText()).match(/[A-Z]+-\d+/)[0];
   await page.keyboard.press("ArrowDown");
   const picked = (await list.getByRole("option", { selected: true }).innerText()).match(/[A-Z]+-\d+/)[0];
+  posted = added();
   await page.keyboard.press("Enter");
-  rels = await relationsWhen(later.key, (all) => all.some((r) => r.kind === "blocks" && r.issue.key === picked));
+  await posted;
+  rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
   ok(picked !== top && !rels.some((r) => r.kind === "blocks" && r.issue.key === top), `${tag} Enter after an arrow adds the highlighted ${picked}, not the top ${top}`);
   for (const r of rels.filter((r) => r.kind === "blocks")) await api("DELETE", `/issues/${later.key}/relations/${r.id}`);
   await page.keyboard.press("Escape");
