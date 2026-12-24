@@ -1338,7 +1338,8 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 
 // claimRunnerJob takes the oldest queued job of the runner's owner that
 // this runner may run, atomically. Rounds and audits of urgent pull requests
-// (and audits of urgent pre-PR tasks/branches, WP-2287) go first, then the
+// (and audits of urgent pre-PR tasks/branches, WP-2287, and Stage-2 overlap
+// applies on urgent pull requests' branches) go first, then the
 // round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for

@@ -289,8 +289,8 @@ const overlapStage2TargetSQL = `COALESCE(NULLIF(o.target_pr_id, 0), NULLIF(o.chi
 // overlapStage2GatedPRSQL returns a SQL predicate on table alias o matching
 // every PR that must not receive concurrent babysit pushes while a Stage-2
 // apply job is running or awaiting finish handling (WP-2735, 5834.3):
-//   - ActionStack: only the child PR (parent stays unblocked; parent pushes
-//     during Stage-2 are safely handled by alreadyStackedChildPush and
+//   - ActionStack: only the child PR (parent stays unblocked; a parent push
+//     during Stage-2 re-runs it, whether or not the run pushed:
 //     requeueStackedApplyAfterHeadChange).
 //   - ActionConsolidate: both keep_pr_id and close_pr_id (low_pr_id and
 //     high_pr_id), because close_pr_id is being folded into keep_pr_id and
@@ -1203,8 +1203,8 @@ func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverla
 //     strictly read-only and never block babysit or held-edit pushes.
 //   - A merely queued Stage-2 apply job is not mutating the branch yet
 //     (claim-time mutual exclusion in runners.go guards the transition to
-//     running, and queuedFrontRounds prevents newer babysit rounds from
-//     jumping ahead of an older queued Stage-2 apply job).
+//     running; queuedFrontRounds and urgentOverlapApplyJob keep newer babysit
+//     rounds from jumping ahead of an older queued Stage-2 apply job).
 //   - ActionStack gates only the child PR (parent stays unblocked);
 //     ActionConsolidate gates both keep_pr_id and close_pr_id.
 //   - Once Stage-2 starts running — and across any terminal runner_jobs state

@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -728,8 +729,7 @@ func TestPROverlapDeferredStage2NotStarvedByBabysitRounds(t *testing.T) {
 //     gates BOTH keepPR and closePR while Stage-2 apply is running so closePR
 //     cannot push mid-consolidation and abort into needs_person (5834.3).
 //   - A parent-branch push during running Stage-2 ActionStack apply stays
-//     unblocked and is safely handled for both pushed=false (re-queues Stage-2)
-//     and pushed=true (finalizes reconciled cleanly).
+//     unblocked and re-queues Stage-2, whether the run pushed or not (5931.1).
 func TestPROverlapConsolidateKeepPRTargetAndParentPushDuringApply(t *testing.T) {
 	t.Run("consolidate_gates_keep_and_close_pr", func(t *testing.T) {
 		be := newOverlapEnv(t)
@@ -798,68 +798,105 @@ func TestPROverlapConsolidateKeepPRTargetAndParentPushDuringApply(t *testing.T) 
 		}
 	})
 
-	t.Run("parent_push_during_running_stack_apply_requeues_cleanly", func(t *testing.T) {
-		be := newOverlapEnv(t)
-		be.runnerOnline()
+	for _, pushed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent_push_during_running_stack_apply_requeues_pushed_%t", pushed), func(t *testing.T) {
+			testParentPushDuringStackApply(t, pushed)
+		})
+	}
+}
 
-		diff1 := "diff --git a/internal/core/parent_push.go b/internal/core/parent_push.go\n--- a/internal/core/parent_push.go\n+++ b/internal/core/parent_push.go\n@@ -1,2 +1,3 @@\n+var p1 = 1\n"
-		diff2 := "diff --git a/internal/core/parent_push.go b/internal/core/parent_push.go\n--- a/internal/core/parent_push.go\n+++ b/internal/core/parent_push.go\n@@ -1,2 +1,4 @@\n+var p1 = 1\n+var p2 = 2\n"
-		setOverlapDiff(be, "912aaa", diff1)
-		setOverlapDiff(be, "913bbb", diff1)
-		setOverlapDiff(be, "912ccc", diff2)
-		for _, p := range []ForgePR{
-			{Number: 912, Title: "PR 912 (parent)", HeadRef: "feat-912", HeadSHA: "912aaa"},
-			{Number: 913, Title: "PR 913 (child)", HeadRef: "feat-913", HeadSHA: "913bbb"},
-		} {
-			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
-			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
-			be.pullHook("opened", p)
-			be.s.Wait()
-		}
-		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(912).ID)
-		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
-			t.Fatalf("expected 1 overlap, got %+v err=%v", ovs, err)
-		}
-		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
-			"structured": PROverlapDecision{
-				Action: PROverlapActionStack, ParentPRNumber: 912, ChildPRNumber: 913,
-				GoalAlignment: "stack", ArchitecturePlan: "stack #913 onto #912", Summary: "Stack.",
-			},
-			"pushed": false,
-		})
-		ovMid, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
-		if err != nil || ovMid.Stage != proverlap.StageApply || ovMid.RunnerJobID == 0 {
-			t.Fatalf("expected Stage-2 apply job, got %+v err=%v", ovMid, err)
-		}
-		stage2JobID := ovMid.RunnerJobID
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, stage2JobID); err != nil {
-			t.Fatal(err)
-		}
-		// Parent PR #912 receives a babysit CI-fix push while Stage-2 runs on child #913.
-		be.pullHook("synchronize", ForgePR{
-			Number: 912, Title: "PR 912 (parent)", Author: "claude",
-			Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-			BaseRef: "main", HeadRef: "feat-912", HeadRepo: "me/app", HeadSHA: "912ccc", State: "open",
-		})
+// testParentPushDuringStackApply lands a parent push while Stage-2 runs on the
+// child, then ends that run with or without a push of its own.
+func testParentPushDuringStackApply(t *testing.T, pushed bool) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diff1 := "diff --git a/internal/core/parent_push.go b/internal/core/parent_push.go\n--- a/internal/core/parent_push.go\n+++ b/internal/core/parent_push.go\n@@ -1,2 +1,3 @@\n+var p1 = 1\n"
+	diff2 := "diff --git a/internal/core/parent_push.go b/internal/core/parent_push.go\n--- a/internal/core/parent_push.go\n+++ b/internal/core/parent_push.go\n@@ -1,2 +1,4 @@\n+var p1 = 1\n+var p2 = 2\n"
+	setOverlapDiff(be, "912aaa", diff1)
+	setOverlapDiff(be, "913bbb", diff1)
+	setOverlapDiff(be, "912ccc", diff2)
+	for _, p := range []ForgePR{
+		{Number: 912, Title: "PR 912 (parent)", HeadRef: "feat-912", HeadSHA: "912aaa"},
+		{Number: 913, Title: "PR 913 (child)", HeadRef: "feat-913", HeadSHA: "913bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
 		be.s.Wait()
-		// Stage-2 finishes without pushing -> completion-time head check must
-		// detect parent's new SHA and re-queue Stage-2 on fresh heads!
-		be.endRound(stage2JobID, "done", "", map[string]any{
-			"structured": PROverlapDecision{
-				Action: PROverlapActionStack, ParentPRNumber: 912, ChildPRNumber: 913,
-				GoalAlignment: "stack", ArchitecturePlan: "stack #913 onto #912", Summary: "Stack.",
-				ImplementedOnBranch: "feat-913", ConflictsResolved: true,
-			},
-			"pushed": false,
-		})
-		after, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
-		if err != nil {
+	}
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(912).ID)
+	if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected 1 overlap, got %+v err=%v", ovs, err)
+	}
+	be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action: PROverlapActionStack, ParentPRNumber: 912, ChildPRNumber: 913,
+			GoalAlignment: "stack", ArchitecturePlan: "stack #913 onto #912", Summary: "Stack.",
+		},
+		"pushed": false,
+	})
+	ovMid, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil || ovMid.Stage != proverlap.StageApply || ovMid.RunnerJobID == 0 {
+		t.Fatalf("expected Stage-2 apply job, got %+v err=%v", ovMid, err)
+	}
+	stage2JobID := ovMid.RunnerJobID
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, stage2JobID); err != nil {
+		t.Fatal(err)
+	}
+	// Parent PR #912 receives a babysit CI-fix push while Stage-2 runs on child #913.
+	be.pullHook("synchronize", ForgePR{
+		Number: 912, Title: "PR 912 (parent)", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-912", HeadRepo: "me/app", HeadSHA: "912ccc", State: "open",
+	})
+	be.s.Wait()
+	// Stage-2 ends: the parent's new commit must be integrated by another run.
+	result := map[string]any{
+		"structured": PROverlapDecision{
+			Action: PROverlapActionStack, ParentPRNumber: 912, ChildPRNumber: 913,
+			GoalAlignment: "stack", ArchitecturePlan: "stack #913 onto #912", Summary: "Stack.",
+			ImplementedOnBranch: "feat-913", ConflictsResolved: true,
+		},
+		"pushed": pushed,
+	}
+	childSHA := "913bbb"
+	if pushed {
+		// The child's push webhook has not arrived yet.
+		childSHA = "913ddd"
+		result["commit"] = childSHA
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET conflict_files_json = '["internal/core/parent_push.go"]' WHERE id = ?`, ovs[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		if after.Status != PROverlapStatusApplying || after.Stage != proverlap.StageApply || after.LowHeadSHA != "912ccc" || after.RunnerJobID == 0 || after.RunnerJobID == stage2JobID {
-			t.Fatalf("5831.22: expected Stage-2 apply to re-queue on parent's fresh SHA 912ccc, got %+v", after)
-		}
+	}
+	be.endRound(stage2JobID, "done", "", result)
+	after, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != PROverlapStatusApplying || after.Stage != proverlap.StageApply || after.LowHeadSHA != "912ccc" || after.HighHeadSHA != childSHA || after.RunnerJobID == 0 || after.RunnerJobID == stage2JobID {
+		t.Fatalf("5931.1: expected Stage-2 apply to re-queue on parent 912ccc and child %s, got %+v", childSHA, after)
+	}
+	if !pushed {
+		return
+	}
+	// The re-run finds the parent already merged and has nothing to push.
+	be.pullHook("synchronize", ForgePR{
+		Number: 913, Title: "PR 913 (child)", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "feat-912", HeadRef: "feat-913", HeadRepo: "me/app", HeadSHA: childSHA, State: "open",
 	})
+	be.s.Wait()
+	delete(result, "commit")
+	result["pushed"] = false
+	be.endRound(after.RunnerJobID, "done", "", result)
+	done, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != proverlap.StatusReconciled {
+		t.Fatalf("5931.1: expected the re-run with nothing to push to reconcile, got %+v", done)
+	}
 }
 
 // Audit 5869.1 + 5869.2 + 5834.4:
@@ -1005,75 +1042,88 @@ func TestPROverlapTerminalSweepRecoveryResumeFilterAndFrontOrder(t *testing.T) {
 		}
 	})
 
-	t.Run("queued_front_round_cannot_jump_ahead_of_older_stage2_apply", func(t *testing.T) {
-		be := newOverlapEnv(t)
-		be.runnerOnline()
-		runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
-		if err != nil || len(runners) == 0 {
-			t.Fatalf("ownerRunners: %v", err)
-		}
-		r := runners[0]
+	for _, urgent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("newer_round_cannot_jump_older_stage2_apply_urgent_%t", urgent), func(t *testing.T) {
+			testNewerRoundBehindStage2Apply(t, urgent)
+		})
+	}
+}
 
-		diff := "diff --git a/internal/core/front_order.go b/internal/core/front_order.go\n--- a/internal/core/front_order.go\n+++ b/internal/core/front_order.go\n@@ -1,2 +1,3 @@\n+var frontOrder = 1\n"
-		setOverlapDiff(be, "924aaa", diff)
-		setOverlapDiff(be, "925bbb", diff)
-		for _, p := range []ForgePR{
-			{Number: 924, Title: "PR 924 (parent)", HeadRef: "feat-924", HeadSHA: "924aaa"},
-			{Number: 925, Title: "PR 925 (child)", HeadRef: "feat-925", HeadSHA: "925bbb"},
-		} {
-			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
-			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
-			be.pullHook("opened", p)
-			be.s.Wait()
-		}
-		pr925 := be.pr(925)
-		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, pr925.ID)
-		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
-			t.Fatalf("expected 1 overlap, got %+v err=%v", ovs, err)
-		}
-		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
-			"structured": PROverlapDecision{
-				Action: PROverlapActionStack, ParentPRNumber: 924, ChildPRNumber: 925,
-				GoalAlignment: "stack", ArchitecturePlan: "stack #925 onto #924", Summary: "Stack.",
-			},
-			"pushed": false,
-		})
-		ovS2, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
-		if err != nil || ovS2.RunnerJobID == 0 {
-			t.Fatalf("expected queued Stage-2 apply job, got %+v err=%v", ovS2, err)
-		}
-		stage2JobID := ovS2.RunnerJobID
+// testNewerRoundBehindStage2Apply queues a babysit round after a Stage-2 apply
+// job on the same branch and checks a runner still takes the apply first.
+func testNewerRoundBehindStage2Apply(t *testing.T, urgent bool) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+	if err != nil || len(runners) == 0 {
+		t.Fatalf("ownerRunners: %v", err)
+	}
+	r := runners[0]
 
-		// Enqueue a NEWER babysit round on front-of-line #925 (now stacked on feat-924,
-		// so #925 is the front of its own merge line base_ref=feat-924).
-		b925 := be.start(pr925)
-		rawBS, _ := json.Marshal(AgentJob{
-			CLI: claudeCLI, Prompt: "fix ci", Repo: "https://github.com/me/app.git",
-			Base: pr925.HeadRef, Branch: pr925.HeadRef, Push: true, Permission: AgentEditRun,
-		})
-		newerBSJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
-			Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
-			Input: rawBS, Source: babysitSource, SourceID: b925.ID, Timeout: 600,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ? WHERE id = ?`, newerBSJob.ID, b925.ID); err != nil {
-			t.Fatal(err)
-		}
-		if newerBSJob.ID <= stage2JobID {
-			t.Fatalf("expected newer babysit job %d > stage2 job %d", newerBSJob.ID, stage2JobID)
-		}
-		// claimRunnerJob must claim the OLDER Stage-2 apply job first, NOT let
-		// queuedFrontRounds jump the newer babysit round ahead of it!
-		claimed, err := be.s.claimRunnerJob(be.ctx, be.admin, r, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if claimed == nil || claimed.ID != stage2JobID {
-			t.Fatalf("5834.4: expected older Stage-2 apply %d claimed before newer front-of-line babysit %d, got %+v", stage2JobID, newerBSJob.ID, claimed)
-		}
+	diff := "diff --git a/internal/core/front_order.go b/internal/core/front_order.go\n--- a/internal/core/front_order.go\n+++ b/internal/core/front_order.go\n@@ -1,2 +1,3 @@\n+var frontOrder = 1\n"
+	setOverlapDiff(be, "924aaa", diff)
+	setOverlapDiff(be, "925bbb", diff)
+	for _, p := range []ForgePR{
+		{Number: 924, Title: "PR 924 (parent)", HeadRef: "feat-924", HeadSHA: "924aaa"},
+		{Number: 925, Title: "PR 925 (child)", HeadRef: "feat-925", HeadSHA: "925bbb"},
+	} {
+		p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+		p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	pr925 := be.pr(925)
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, pr925.ID)
+	if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected 1 overlap, got %+v err=%v", ovs, err)
+	}
+	be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action: PROverlapActionStack, ParentPRNumber: 924, ChildPRNumber: 925,
+			GoalAlignment: "stack", ArchitecturePlan: "stack #925 onto #924", Summary: "Stack.",
+		},
+		"pushed": false,
 	})
+	ovS2, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil || ovS2.RunnerJobID == 0 {
+		t.Fatalf("expected queued Stage-2 apply job, got %+v err=%v", ovS2, err)
+	}
+	stage2JobID := ovS2.RunnerJobID
+
+	// Enqueue a NEWER babysit round on front-of-line #925 (now stacked on feat-924,
+	// so #925 is the front of its own merge line base_ref=feat-924).
+	b925 := be.start(pr925)
+	rawBS, _ := json.Marshal(AgentJob{
+		CLI: claudeCLI, Prompt: "fix ci", Repo: "https://github.com/me/app.git",
+		Base: pr925.HeadRef, Branch: pr925.HeadRef, Push: true, Permission: AgentEditRun,
+	})
+	newerBSJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
+		Input: rawBS, Source: babysitSource, SourceID: b925.ID, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ? WHERE id = ?`, newerBSJob.ID, b925.ID); err != nil {
+		t.Fatal(err)
+	}
+	if newerBSJob.ID <= stage2JobID {
+		t.Fatalf("expected newer babysit job %d > stage2 job %d", newerBSJob.ID, stage2JobID)
+	}
+	// Neither the front-of-line tier nor, for a ci-urgent pull request, the
+	// urgent tier may put the newer round ahead of the older apply (5931.2).
+	if urgent {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["ci-urgent"]' WHERE id = ?`, pr925.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimed, err := be.s.claimRunnerJob(be.ctx, be.admin, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed == nil || claimed.ID != stage2JobID {
+		t.Fatalf("5834.4: expected older Stage-2 apply %d claimed before newer front-of-line babysit %d, got %+v", stage2JobID, newerBSJob.ID, claimed)
+	}
 }
 
 // WP-2735 + WP-2730 / 5926.1 / c11694: Waiting on a healthy, bounded in-flight
