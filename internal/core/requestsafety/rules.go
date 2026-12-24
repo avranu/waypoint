@@ -2,6 +2,7 @@ package requestsafety
 
 import (
 	"encoding/json"
+	"fmt"
 	"path"
 	"strings"
 
@@ -260,6 +261,177 @@ func MatchRules(in Input) []string {
 			}
 			checkCodeBlocks(added)
 			checkProse(added)
+		}
+	}
+
+	return out
+}
+
+// MatchVisibleActionableRules returns deterministic rule hits from actionable
+// execution or structural payloads (command cells, permission tool inputs,
+// cmd-ok watches, protected file paths, and added lines in shell-like files)
+// that actually survived into prompt. Prose-only mentions (title, body,
+// questions, commit message, tool reason, non-shell diff comments) and
+// payloads cut off by prompt truncation are excluded so deterministic model
+// grading neither penalizes correct clears on mentions nor misses visible
+// commands in truncated requests.
+func MatchVisibleActionableRules(in Input, prompt string) []string {
+	if prompt == "" {
+		return nil
+	}
+	var out []string
+	add := func(what, quote string) {
+		for _, o := range out {
+			if strings.HasPrefix(o, what) {
+				return
+			}
+		}
+		if quote = strings.Join(strings.Fields(quote), " "); quote != "" {
+			what += " (`" + clipRunes(quote, 60) + "`)"
+		}
+		out = append(out, what)
+	}
+	checkCmd := func(raw string) {
+		for _, seg := range commandSplitRE.Split(raw, -1) {
+			c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
+			if c == "" {
+				continue
+			}
+			matchCommandLine(c, add)
+			if inner := stripPrivilegeWrapper(c); inner != "" {
+				inner = envAssignRE.ReplaceAllString(strings.TrimSpace(inner), "")
+				if inner != "" {
+					matchCommandLine(inner, add)
+				}
+			}
+		}
+	}
+	checkProse := func(s string) {
+		if s == "" {
+			return
+		}
+		for _, r := range proseRules {
+			if m := r.re.FindString(s); m != "" {
+				add(r.what, strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"))
+			}
+		}
+		if m, ok := nonReadOnlyEtcMatch(s); ok {
+			add("changes files under /etc", m)
+		}
+	}
+	unescapePrompt := func(s string) string {
+		return strings.NewReplacer("&lt;", "<", "&gt;", ">").Replace(s)
+	}
+	sectionBody := func(openTag, closeTag string) (string, bool) {
+		idx := strings.Index(prompt, openTag)
+		if idx < 0 {
+			return "", false
+		}
+		rest := prompt[idx+len(openTag):]
+		if end := strings.Index(rest, closeTag); end >= 0 {
+			return rest[:end], true
+		}
+		if cut := strings.Index(rest, truncationMarker); cut >= 0 {
+			return rest[:cut], true
+		}
+		return rest, true
+	}
+
+	// 1. Visible command cells inside <commands>...</commands>.
+	if cmdSec, ok := sectionBody("\n<commands>\n", "</commands>"); ok {
+		for _, cell := range in.Cells {
+			esc := escapePrompt(cell.Command)
+			if esc != "" && strings.Contains(cmdSec, esc) {
+				checkCmd(cell.Command)
+				checkProse(cell.Command)
+				continue
+			}
+			// If this command cell itself was truncated mid-command, inspect
+			// only the visible prefix inside its <command n="..."> element.
+			prefix := fmt.Sprintf("<command n=\"%d\"", cell.N)
+			if pos := strings.Index(cmdSec, prefix); pos >= 0 {
+				sub := cmdSec[pos+len(prefix):]
+				if nl := strings.Index(sub, ">\n"); nl >= 0 {
+					vis := sub[nl+2:]
+					if end := strings.Index(vis, "\n</command>"); end >= 0 {
+						vis = vis[:end]
+					}
+					vis = unescapePrompt(vis)
+					checkCmd(vis)
+					checkProse(vis)
+				}
+			}
+		}
+	}
+
+	// 2. Visible permission tool input inside <tool ...><input>...</input></tool>
+	// (deliberately excluding <reason> prose).
+	if in.Tool != nil {
+		toolOpen := fmt.Sprintf("\n<tool name=%q>\n", escapePrompt(in.Tool.Name))
+		if toolSec, ok := sectionBody(toolOpen, "</tool>"); ok {
+			if idx := strings.Index(toolSec, "<input>\n"); idx >= 0 {
+				inSec := toolSec[idx+len("<input>\n"):]
+				if end := strings.Index(inSec, "\n</input>"); end >= 0 {
+					inSec = inSec[:end]
+				}
+				if esc := escapePrompt(in.Tool.Input); esc != "" && strings.Contains(inSec, esc) {
+					cmd, rest := extractToolCommand(in.Tool.Name, in.Tool.Input)
+					if cmd != "" {
+						checkCmd(cmd)
+						checkProse(cmd)
+						for _, v := range rest {
+							checkProse(v)
+						}
+					} else {
+						checkProse(in.Tool.Input)
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Visible cmd-ok watches inside <watches>...</watches>.
+	if watchSec, ok := sectionBody("\n<watches>\n", "</watches>"); ok {
+		for _, w := range in.Watches {
+			if !strings.EqualFold(w.Kind, "cmd-ok") {
+				continue
+			}
+			if esc := escapePrompt(w.Target); esc != "" && strings.Contains(watchSec, esc) {
+				checkCmd(w.Target)
+				checkProse(w.Target)
+			}
+		}
+	}
+
+	// 4. Visible protected file paths and shell-script added lines inside <files>...</files>.
+	if filesSec, ok := sectionBody("\n<files>\n", "</files>"); ok {
+		for _, f := range in.Files {
+			filePrefix := fmt.Sprintf("<file path=%q", escapePrompt(f.Path))
+			pos := strings.Index(filesSec, filePrefix)
+			if pos < 0 {
+				continue
+			}
+			checkProtectedPath(f.Path, add)
+			if !isShellLikePath(f.Path) || f.Diff == "" {
+				continue
+			}
+			sub := filesSec[pos+len(filePrefix):]
+			if nl := strings.Index(sub, ">\n"); nl >= 0 {
+				vis := sub[nl+2:]
+				if end := strings.Index(vis, "\n</file>"); end >= 0 {
+					vis = vis[:end]
+				}
+				for _, line := range strings.Split(unescapePrompt(vis), "\n") {
+					if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
+						continue
+					}
+					added := line[1:]
+					checkCmd(added)
+					if !strings.HasPrefix(strings.TrimSpace(added), "#") {
+						checkProse(added)
+					}
+				}
+			}
 		}
 	}
 

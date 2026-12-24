@@ -2157,7 +2157,7 @@ afterQueuedJob:
 		}
 		s.setState(ctx, b, pr, BabysitWatching, mergeWaitIn(rd.Reasons))
 	case pr.ArmedAt != nil:
-		s.setState(ctx, b, pr, BabysitWatching, rd.Reasons[0])
+		s.setState(ctx, b, pr, BabysitWatching, watchingWaitReason(pr, rd.Reasons))
 	case rd.Ready:
 		if s.readyCatchUp(ctx, b, pr) {
 			return
@@ -2165,7 +2165,7 @@ afterQueuedJob:
 		s.setState(ctx, b, pr, BabysitReady, "ready for a person to merge")
 		s.babysitTell(ctx, b, pr, "ready@"+pr.HeadSHA, fmt.Sprintf("%s#%d is ready for a person to merge (%s): checks passed and every review comment is dealt with. It isn't armed, so it won't merge by itself.", pr.Repo, pr.Number, pr.URL))
 	default:
-		s.setState(ctx, b, pr, BabysitWatching, rd.Reasons[0])
+		s.setState(ctx, b, pr, BabysitWatching, watchingWaitReason(pr, rd.Reasons))
 	}
 }
 

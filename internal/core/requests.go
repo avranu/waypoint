@@ -2153,6 +2153,8 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 	}
 	var applyChange bool
 	var tmp *Request
+	var decidedState string
+	var decidedNow int64
 	err = s.write(ctx, actor, func(t *tx) error {
 		list, err := s.loadRequestsTx(ctx, t, actor, id)
 		if err != nil {
@@ -2249,6 +2251,7 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 			state, in.Decision, in.Note, answer, actor.ID(), now, delivered, in.ApplyPath, now, r.ID); err != nil {
 			return err
 		}
+		decidedState, decidedNow = state, now
 		e := requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, state, r.userID, r.projectID, r.sessionID, r.Title, r.Agent)
 		e.Data["decision"] = decisionWord(in.Decision, state)
 		if ruleRepo != nil {
@@ -2262,6 +2265,7 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 	if err != nil {
 		return nil, err
 	}
+	s.snapshotRequestSafetyDecision(ctx, id, decidedState, decidedNow)
 	if applyChange && tmp != nil {
 		s.applyChange(ctx, actor, tmp.ID, in.ApplyPath)
 	} else if tmp != nil {
@@ -2622,12 +2626,14 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 	if err != nil {
 		return nil, err
 	}
+	var withdrawnNow int64
 	err = s.write(ctx, actor, func(t *tx) error {
 		r, err := s.loadRequestsTx(ctx, t, actor, id)
 		if err != nil {
 			return err
 		}
 		now := s.nowMS()
+		withdrawnNow = now
 		crossAgent := false
 		ownerOverride := false
 		if r.userID != actor.ID() {
@@ -2685,6 +2691,7 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 	if err != nil {
 		return nil, err
 	}
+	s.snapshotRequestSafetyDecision(ctx, id, RequestWithdrawn, withdrawnNow)
 	return s.GetRequest(ctx, actor, strconv.FormatInt(id, 10), 0)
 }
 

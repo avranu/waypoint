@@ -872,10 +872,10 @@ func TestScheduleIsSound(t *testing.T) {
 		"knowledge use backfill", "mention backfill", "forge mention backfill", "review leftovers backfill",
 		"due reminders", "agent run expiry", "stranded tasks", "unpushed commits", "experiments", "request expiry", "expired rows",
 		"AI call pruning", "automation run pruning", "webhook delivery pruning", "estimates", "stories", "looks", "prep ahead", "prep scores",
-		"collector health", "safety drill", "sandbox drills", "goal recheck", "goal drift", "agent kit", "agent setup", "recurring mistakes",
+		"collector health", "safety drill", "safety drill probe", "sandbox drills", "goal recheck", "goal drift", "agent kit", "agent setup", "recurring mistakes",
 		"quota guard", "quota guard baselines", "CI pruning", "merged branches", "CI history backfill", "CI history re-tier",
 		"instruction history backfill", "backup", "timed automations", "review feedback", "prep trials", "runners", "auto question notices",
-		"forge rechecks", "pull requests", "resume babysits", "forge sync", "armed heads", "CI history", "CI health", "review gates",
+		"forge rechecks", "pull requests", "resume babysits", "forge sync", "armed heads", "CI history", "CI health", "safety cross-checks", "safety outcomes", "review gates",
 		"pending checks", "system resources", "armed merges", "babysits", "audits", "objectives", "request conditions", "hold conditions", "safety screens", "request safety screens", "request reviews",
 		"quota guard watch", "autopilot", "warm caches", "work logs", "PR descriptions", "fan-outs", "log secrets",
 		"stranded branches", "session facts", "periodic reviews", "PR overlaps", "front rounds", "deferred offers", "stale babysits", "merge lines", "renumber", "batched news", "CodeRabbit asks", "model catalog sync",
@@ -884,7 +884,7 @@ func TestScheduleIsSound(t *testing.T) {
 			t.Errorf("no job %q", name)
 		}
 	}
-	if len(at) != 78 {
+	if len(at) != 81 {
 		t.Errorf("%d jobs: one was added or removed; name it above", len(at))
 	}
 	if !jobs[at["PR overlaps"]].atStart {

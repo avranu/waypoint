@@ -35,6 +35,20 @@ func (s *Server) runnersRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/runner-jobs", a(s.enqueueRunnerJob))
 	mux.HandleFunc("GET /api/v1/runner-jobs/{id}", a(s.getRunnerJob))
 	mux.HandleFunc("POST /api/v1/runner-jobs/{id}/cancel", a(s.runnerJobCancel))
+	mux.HandleFunc("GET /api/v1/admin/job-escalation", a(s.getJobEscalation))
+	mux.HandleFunc("PUT /api/v1/admin/job-escalation", a(s.setJobEscalation))
+}
+
+func (s *Server) getJobEscalation(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.GetJobEscalationSettings(r.Context(), actorFrom(r))
+}
+
+func (s *Server) setJobEscalation(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in core.JobEscalationSettingsInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.SetJobEscalationSettings(r.Context(), actorFrom(r), in)
 }
 
 func (s *Server) runnerRegister(w http.ResponseWriter, r *http.Request) (any, error) {
