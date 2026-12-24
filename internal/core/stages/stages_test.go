@@ -911,11 +911,11 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	if gate := EvaluateShipGate(fallbackShipped, "WP-2521", true); gate != "" {
 		t.Fatalf("post-ship fallback must not block wp ship, got %q", gate)
 	}
-	if guide := StatusGuidance(fallbackShipped, "WP-2521"); strings.Contains(guide, "wp ship --review") {
-		t.Fatalf("post-ship fallback StatusGuidance must not re-ask wp ship --review, got %q", guide)
+	if guide := StatusGuidance(fallbackShipped, "WP-2521"); !strings.Contains(guide, "complete") || strings.Contains(guide, "wp ship --review") {
+		t.Fatalf("post-ship fallback StatusGuidance must report complete without re-asking wp ship --review, got %q", guide)
 	}
-	if msg := FinishStageRefusal(fallbackShipped, "WP-2521", true); msg == "" || strings.Contains(msg, "wp ship --review") {
-		t.Fatalf("post-ship fallback FinishStageRefusal must refuse without re-asking wp ship --review, got %q", msg)
+	if msg := FinishStageRefusal(fallbackShipped, "WP-2521", true); !strings.Contains(msg, "already complete") || strings.Contains(msg, "wp ship --review") {
+		t.Fatalf("post-ship fallback FinishStageRefusal must report already complete without re-asking wp ship --review, got %q", msg)
 	}
 
 	// 3. R-675: Failed blind intermediate stage gives agent-actionable ship --review
@@ -1016,8 +1016,8 @@ func TestSelectVisibleStageShipGateAndGuidanceWP2521(t *testing.T) {
 	if gate := EvaluateShipGate(customFinalDone, "WP-2521", true); gate != "" {
 		t.Fatalf("all-done custom final unreviewed stage must not block wp ship, got %q", gate)
 	}
-	if g := StatusGuidance(customFinalDone, "WP-2521"); strings.Contains(g, "wp ship") {
-		t.Fatalf("unsanitized all-done custom final unreviewed stage must not ask for wp ship, got %q", g)
+	if g := StatusGuidance(customFinalDone, "WP-2521"); !strings.Contains(g, "complete") || strings.Contains(g, "wp ship") {
+		t.Fatalf("unsanitized all-done custom final unreviewed stage must report complete without asking for wp ship, got %q", g)
 	}
 
 	// 5. FinishStageRefusal gives state-specific recovery guidance across non-working states.

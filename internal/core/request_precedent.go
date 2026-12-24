@@ -539,7 +539,7 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.number, coalesce(p.key, ''), r.title, r.body, r.payload, r.answer, r.note, r.state, coalesce(r.issue_id, 0), coalesce(ip.key || '-' || i.number, ''), r.updated_at
 			FROM requests r
 			LEFT JOIN projects p ON p.id = r.project_id
-			LEFT JOIN issues i ON i.id = r.issue_id
+			LEFT JOIN issues i ON i.id = r.issue_id AND `+draftsHidden(actor, "i")+`
 			LEFT JOIN projects ip ON ip.id = i.project_id
 			WHERE `+where+` ORDER BY r.updated_at DESC, r.id DESC LIMIT ?`, append(args, limit)...)
 		if err != nil {
@@ -925,7 +925,8 @@ func (s *Service) PromoteRequest(ctx context.Context, actor *Actor, ref string, 
 	}
 	if projKey == "" && req.issueID.Valid {
 		var ikey string
-		if qerr := s.db.R.QueryRowContext(ctx, `SELECT p.key FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, req.issueID.Int64).Scan(&ikey); qerr == nil && ikey != "" {
+		// #nosec G202 -- draftsHidden is a fixed SQL condition with bound args
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT p.key FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ? AND `+draftsHidden(actor, "i"), req.issueID.Int64).Scan(&ikey); qerr == nil && ikey != "" {
 			projKey = ikey
 		}
 	}

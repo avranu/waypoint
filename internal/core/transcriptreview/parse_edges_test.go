@@ -57,7 +57,7 @@ func TestAnalyzeTDD_OmittedMiddleIsNotNoRedPhase(t *testing.T) {
 		t.Fatalf("ParseEvents: %v", err)
 	}
 	res := AnalyzeTDD(ev)
-	if res.Status != StatusUnavailable || res.OmittedEvents == 0 || res.Summary == "" {
+	if res.Status != StatusUnavailable || res.OmittedEvents == 0 || !strings.Contains(res.Summary, "omitted") {
 		t.Fatalf("an unverified analysis with omitted events must be unavailable, saying why; got %+v", res)
 	}
 	if DeterministicTDDFinding(res) != nil {
@@ -240,7 +240,7 @@ func TestAnalyzeTDD_TestRunWithNoResultIsNotGreen(t *testing.T) {
 		t.Fatalf("ParseEvents: %v", err)
 	}
 	res := AnalyzeTDD(ev)
-	if res.Status != StatusUnavailable || res.PassedTestRuns != 0 || res.UnsettledTestRuns != 1 || res.Summary == "" {
+	if res.Status != StatusUnavailable || res.PassedTestRuns != 0 || res.UnsettledTestRuns != 1 || !strings.Contains(res.Summary, "no result") {
 		t.Fatalf("a run with no result must be neither red nor green, and TDD can't be judged; got %+v", res)
 	}
 }
