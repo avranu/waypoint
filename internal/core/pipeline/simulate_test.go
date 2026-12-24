@@ -553,7 +553,7 @@ func TestUnscannedAddedLinesHeaderAware(t *testing.T) {
 	noHeader := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+ok\n" +
 		"diff --git a/b.go b/b.go\n@@ -0,0 +1,2 @@\n+p\n+q\n"
 	g = simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: noHeader, Round: 1, HumanTask: true}))
-	if h := g["secrets"].TriggeredHint; !strings.Contains(h, "2 added line") || !strings.Contains(h, "+++") {
+	if h := g["secrets"].TriggeredHint; !strings.Contains(h, "2 added line") || !strings.Contains(h, "without a +++ header") {
 		t.Fatalf("secrets hint = %q, want 2 unscanned lines naming a missing +++ header", h)
 	}
 }

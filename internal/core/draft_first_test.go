@@ -163,7 +163,7 @@ func TestDraftFirstLifecycle(t *testing.T) {
 		t.Fatalf("title edits %v", e)
 	}
 	rd, _ := be.s.readiness(be.ctx, pr)
-	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, ";"), "full run hasn't finished") {
+	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, ";"), "full run hasn't finished since it was marked ready") {
 		t.Fatalf("ready on the draft tier's statuses: %+v", rd)
 	}
 	if st := be.stage(); st != "ready (full run pending)" {
@@ -383,7 +383,7 @@ func TestMarkReadyAfterTheEditsWebhook(t *testing.T) {
 		t.Fatalf("merged on the draft tier's checks")
 	}
 	rd, _ := be.s.readiness(be.ctx, pr)
-	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, ";"), "full run hasn't finished") {
+	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, ";"), "full run hasn't finished since it was marked ready") {
 		t.Fatalf("ready on the draft tier's statuses: %+v", rd)
 	}
 }

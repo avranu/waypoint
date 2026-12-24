@@ -39,7 +39,7 @@ func TestWP2011HelpVisibilityAndHiddenSubs(t *testing.T) {
 		}
 	}
 	// Hidden duplicates stay out of top-level help.
-	for _, hidden := range []string{"assign", "unassign", "goal"} {
+	for _, hidden := range []string{"assign", "unassign", "  goal "} {
 		if cmds[hidden] {
 			t.Errorf("wp help still lists hidden command %q", hidden)
 		}

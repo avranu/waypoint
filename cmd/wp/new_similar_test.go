@@ -41,7 +41,7 @@ func TestCLINewSimilarIssues(t *testing.T) {
 
 	out, code := e.run("new", "Rank models by published benchmarks for each purpose", "-p", p.Key,
 		"-d", "The gateway should rank models by benchmark scores per purpose.")
-	if code == 0 || !strings.Contains(out, key) || !strings.Contains(out, "--new") || !strings.Contains(out, "wp next "+key) {
+	if code == 0 || !strings.Contains(out, key) || !strings.Contains(out, ", or file this anyway with --new") || !strings.Contains(out, "wp next "+key) {
 		t.Errorf("same work (%d):\n%s", code, out)
 	}
 	if _, err := e.svc.GetIssue(ctx, me, p.Key+"-7"); err == nil {

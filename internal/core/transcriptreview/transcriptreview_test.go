@@ -517,7 +517,7 @@ func TestDeterministicTDDFinding_ReflectsConsideredFailureMode(t *testing.T) {
 		CodeFiles:             []string{"internal/core/auth.go"},
 		Summary:               "No red phase observed.",
 	})
-	if fConsidered == nil || fConsidered.Severity != "low" || !strings.Contains(strings.ToLower(fConsidered.Problem), "failure mode") {
+	if fConsidered == nil || fConsidered.Severity != "low" || !strings.Contains(strings.ToLower(fConsidered.Problem), "considered failure modes") {
 		t.Fatalf("expected low severity noting considered failure modes; got %+v", fConsidered)
 	}
 	fUnconsidered := DeterministicTDDFinding(TDDAnalysis{

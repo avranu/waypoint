@@ -81,7 +81,7 @@ func TestProjectSandboxPolicy(t *testing.T) {
 	if err != nil || !until.Equal(e.clockNow().Add(10*time.Minute)) {
 		t.Fatalf("reauth = %v, %v", until, err)
 	}
-	if _, err := e.s.SetProjectSandbox(e.ctx, web, p.Key, SandboxPolicyInput{Level: ptr(SandboxOff)}); !IsInvalid(err) || !strings.Contains(err.Error(), "why") {
+	if _, err := e.s.SetProjectSandbox(e.ctx, web, p.Key, SandboxPolicyInput{Level: ptr(SandboxOff)}); !IsInvalid(err) || !strings.Contains(err.Error(), "say why") {
 		t.Fatalf("loosened without a reason: %v", err)
 	}
 	if _, err := e.s.SetProjectSandbox(e.ctx, web, p.Key, SandboxPolicyInput{Level: ptr("chroot")}); err == nil {

@@ -142,7 +142,7 @@ func TestDraftFirstStallFollowsMeasuredRuns(t *testing.T) {
 	}
 	be.setClock(be.clockNow().Add(4 * time.Minute))
 	m := be.s.fullRunStalled(be.ctx, be.pr(7))
-	if !strings.Contains(m, "full run") || !strings.Contains(m, "25m") || !strings.Contains(m, "17m") || !strings.Contains(m, "6 full runs") {
+	if !strings.Contains(m, "full run hasn't finished") || !strings.Contains(m, "25m") || !strings.Contains(m, "17m") || !strings.Contains(m, "6 full runs") {
 		t.Fatalf("message %q", m)
 	}
 	reads := af.reads

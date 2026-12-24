@@ -66,7 +66,7 @@ func TestStaleSweepMergedBranchPRPagesAndIgnoresForks(t *testing.T) {
 		t.Fatalf("sweep closed %d, want %d", n, len(ids))
 	}
 	for _, id := range ids {
-		if got := be.request(id); got.State != RequestDismissed || !strings.Contains(got.Note, "merged") {
+		if got := be.request(id); got.State != RequestDismissed || !strings.Contains(got.Note, "merged since") {
 			t.Fatalf("request %d after its branch PR merged: state=%s note=%q", id, got.State, got.Note)
 		}
 	}

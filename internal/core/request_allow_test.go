@@ -192,7 +192,7 @@ func TestDisallowedDirReportsAllowedRootsAndFallsBackToPR(t *testing.T) {
 		!strings.Contains(err.Error(), "/srv/acme/router") ||
 		!strings.Contains(err.Error(), "runner1") ||
 		!strings.Contains(err.Error(), "/projects") ||
-		!strings.Contains(err.Error(), "--allow") {
+		!strings.Contains(err.Error(), "start the runner with --allow") {
 		t.Fatalf("RunCell error = %v", err)
 	}
 

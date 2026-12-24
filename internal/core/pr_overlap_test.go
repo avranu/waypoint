@@ -268,7 +268,7 @@ func TestPROverlapDetectionContextInjectionAndAutoStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rdHold.Ready || !strings.Contains(strings.Join(rdHold.Reasons, "; "), "overlap") {
+	if rdHold.Ready || !strings.Contains(strings.Join(rdHold.Reasons, "; "), "PR overlap reconciliation") {
 		t.Errorf("expected readinessFor to hold #845 during active overlap reconciliation, got %v", rdHold.Reasons)
 	}
 

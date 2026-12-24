@@ -1166,7 +1166,7 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 	hasClean := slices.ContainsFunc(strings.Fields(escalateLine), func(w string) bool {
 		return strings.Trim(w, ".,;:!?()[]`\"'") == "clean"
 	})
-	if escalateLine == "" || !strings.Contains(escalateLine, "working tree") || !hasClean {
+	if escalateLine == "" || !strings.Contains(escalateLine, "leave the working tree clean") || !hasClean {
 		t.Errorf("c10950: Stage-2 prompt missing escalate/clean-tree failure contract:\n%s", p2[:min(len(p2), 2000)])
 	}
 	for _, want := range []string{"WP-100", "WP-200", "WP-204"} {

@@ -348,7 +348,7 @@ func TestRequestConvertedStateAndDelivery(t *testing.T) {
 		t.Fatalf("UserPromptSubmit delivered %d requests, want 2 (qNever and qOnApproved)", len(promptRes.Deliver))
 	}
 	for _, ref := range []string{r.p.Key + ":B-14", r.p.Key + ":B-16"} {
-		if !strings.Contains(promptRes.Text, ref) || !strings.Contains(promptRes.Text, "converted") {
+		if !strings.Contains(promptRes.Text, ref) || !strings.Contains(promptRes.Text, "converted to ") {
 			t.Fatalf("UserPromptSubmit text missing conversion for %q:\n%s", ref, promptRes.Text)
 		}
 	}
@@ -449,14 +449,14 @@ checkedConvertEv:
 	if len(res.Deliver) != 2 {
 		t.Fatalf("Stop delivered %d requests (%+v), want 2 (q and qOnConverted)", len(res.Deliver), res.Deliver)
 	}
-	if !strings.Contains(res.Text, bugRef) || !strings.Contains(res.Text, "converted") {
+	if !strings.Contains(res.Text, bugRef) || !strings.Contains(res.Text, "converted to ") {
 		t.Fatalf("Stop delivery text missing conversion for %q:\n%s", bugRef, res.Text)
 	}
 	if !strings.Contains(res.Text, "Tracked as a sighting for investigation.") {
 		t.Fatalf("Stop delivery text missing note:\n%s", res.Text)
 	}
 	wantOnRef := r.p.Key + ":B-15"
-	if !strings.Contains(res.Text, wantOnRef) || !strings.Contains(res.Text, "converted") {
+	if !strings.Contains(res.Text, wantOnRef) || !strings.Contains(res.Text, "converted to ") {
 		t.Fatalf("Stop delivery text missing conversion for %q:\n%s", wantOnRef, res.Text)
 	}
 

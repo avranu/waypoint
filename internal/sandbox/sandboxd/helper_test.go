@@ -249,7 +249,7 @@ func TestEnsureUsersRefuses(t *testing.T) {
 		"no spec":       {nil, "no spec"},
 		"another key":   {foreign, sandbox.Fingerprint(r.cfg.Key)},
 		"other runner":  {r.spec(4, waypointRepo), "runner 4"},
-		"no repo":       {r.spec(3, nil), "no repository"},
+		"no repo":       {r.spec(3, nil), "names no repository"},
 		"newline in id": {r.spec(3, &sandbox.Repo{ID: "1/42\nroot", Slug: "a/b", Owner: "1/a"}), "wrongly"},
 		"colon owner":   {r.spec(3, waypointRepo, &sandbox.Repo{ID: "1/42", Slug: "a/b", Owner: "1/a:0:0"}), "wrongly"},
 	} {
@@ -474,7 +474,7 @@ func TestRemoveUser(t *testing.T) {
 	}
 	wrong := org
 	wrong.Key = "1/someone"
-	if resp := r.remove(h, wrong); !strings.Contains(resp.Error, wrong.Name) || !strings.Contains(resp.Error, "machine user") {
+	if resp := r.remove(h, wrong); !strings.Contains(resp.Error, wrong.Name) || !strings.Contains(resp.Error, "isn't a machine user") {
 		t.Errorf("wrong key: %+v", resp)
 	}
 	if resp := h.Handle(sandbox.Request{Op: sandbox.OpRemoveUser, Spec: r.spec(3, waypointRepo)}); !strings.Contains(resp.Error, sandbox.OpEnsureUsers) || !strings.Contains(resp.Error, sandbox.OpRemoveUser) {

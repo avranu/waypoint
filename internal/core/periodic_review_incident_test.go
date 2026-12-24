@@ -209,7 +209,7 @@ func TestPeriodicReviewIncidentTriggerCooldownAndRecovery(t *testing.T) {
 		t.Fatal("expected incident review job on runner")
 	}
 	jobIn := agentJobOf(t, work1.Job)
-	if !strings.Contains(strings.ToLower(jobIn.Prompt), "incident") ||
+	if !strings.Contains(strings.ToLower(jobIn.Prompt), "automatic incident-triggered admin review") ||
 		!strings.Contains(jobIn.Prompt, "#822") ||
 		!strings.Contains(jobIn.Prompt, "NEVER bypass merge gates") {
 		t.Fatalf("incident prompt missing required context/rules:\n%s", jobIn.Prompt)

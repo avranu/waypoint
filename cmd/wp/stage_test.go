@@ -691,7 +691,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
 				"state": "reviewing", "blind": true,
 			}},
-			wantSub:   []string{"Plan", "reviewing", "wait"},
+			wantSub:   []string{"Plan", "[reviewing]", "end your turn and wait"},
 			forbidSub: []string{"arbiter", "settle"},
 		},
 		{
@@ -726,7 +726,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				{"stage_index": 0, "stage_id": "plan", "stage_name": "Plan", "state": "fallback", "blind": false},
 				{"stage_index": 1, "stage_id": "ship", "stage_name": "Verify & Ship", "state": "done", "blind": false},
 			},
-			wantSub:   []string{"Verify & Ship", "done", "complete"},
+			wantSub:   []string{"Verify & Ship", "[done]", "all structured stages are complete"},
 			forbidSub: []string{"wp ship --review"},
 		},
 	}

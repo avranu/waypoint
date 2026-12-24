@@ -137,7 +137,7 @@ func TestAuditOfRecentChangesWithCriteria(t *testing.T) {
 		strings.Contains(in.JSONSchema, "maxItems") {
 		t.Fatalf("job = %+v", in)
 	}
-	for _, want := range []string{"Security", "Data integrity", "`internal`", "`*_test.go`", "high severity"} {
+	for _, want := range []string{"Security: injection", "Data integrity", "`internal`", "`*_test.go`", "high severity"} {
 		if !strings.Contains(in.Prompt, want) {
 			t.Errorf("the prompt lacks %q:\n%s", want, in.Prompt)
 		}

@@ -61,10 +61,10 @@ func TestPRDismissReopenAuditFinding(t *testing.T) {
 	}
 	// A bot's finding or a review comment takes no evidence.
 	calls = nil
-	if _, err := run("dismiss", cmdPRDismiss, "c14", "-m", "n", "--evidence", "a.go:1"); err == nil || !strings.Contains(err.Error(), "--evidence") || len(calls) != 0 {
+	if _, err := run("dismiss", cmdPRDismiss, "c14", "-m", "n", "--evidence", "a.go:1"); err == nil || !strings.Contains(err.Error(), "--evidence is for an audit finding") || len(calls) != 0 {
 		t.Fatalf("review comment with evidence: %v %+v", err, calls)
 	}
-	if _, err := run("dismiss", cmdPRDismiss, "280", "-m", "n", "--evidence", "a.go:1"); err == nil || !strings.Contains(err.Error(), "--evidence") || len(calls) != 0 {
+	if _, err := run("dismiss", cmdPRDismiss, "280", "-m", "n", "--evidence", "a.go:1"); err == nil || !strings.Contains(err.Error(), "--evidence is for an audit finding") || len(calls) != 0 {
 		t.Fatalf("integer id with evidence: %v %+v", err, calls)
 	}
 	calls = nil

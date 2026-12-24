@@ -83,7 +83,7 @@ func TestMissingTranscriptFilesAreReported(t *testing.T) {
 	if err := e.s.db.R.QueryRow(`SELECT missing FROM transcript_totals WHERE id = 1`).Scan(&missing); err != nil || missing != 1 {
 		t.Errorf("missing = %d %v, want 1", missing, err)
 	}
-	if p := archiveProblem(t, e); !strings.Contains(p, "1") || !strings.Contains(p, "piece") || strings.Contains(p, "pieces") || !strings.Contains(p, "missing") {
+	if p := archiveProblem(t, e); !strings.Contains(p, "1") || !strings.Contains(p, "piece") || strings.Contains(p, "pieces") || !strings.Contains(p, "1 stored transcript piece is missing on disk") {
 		t.Errorf("problem: %q, want singular missing-piece count", p)
 	}
 }

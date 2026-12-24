@@ -245,7 +245,7 @@ func TestObjectiveSparePaceWaitsForUnusedQuota(t *testing.T) {
 	if got := a.nextKey(); got != "" {
 		t.Fatalf("next = %q mid-week", got)
 	}
-	if why := apWait(a, task.Key); !strings.HasPrefix(why, WaitObjective+":") || !strings.Contains(why, "quota") {
+	if why := apWait(a, task.Key); !strings.HasPrefix(why, WaitObjective+":") || !strings.Contains(why, "quota that would go unused") {
 		t.Errorf("queue says %q", why)
 	}
 	a.spendOn(AutopilotLimits{SpendAtOnce: ptrOf(2), Model: ptrOf("claude")})

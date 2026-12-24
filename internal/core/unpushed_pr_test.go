@@ -91,7 +91,7 @@ func TestEndTellsOfCommitsLeftOnPRBranch(t *testing.T) {
 		t.Fatalf("comments = %q", got)
 	}
 	for _, want := range []string{"#7", "1 commit", "/work/app", "m1", "app-1-ship",
-		"exited", "git -C /work/app push"} {
+		"its session was exited", "git -C /work/app push"} {
 		if !strings.Contains(got[0], want) {
 			t.Errorf("comment lacks %q:\n%s", want, got[0])
 		}

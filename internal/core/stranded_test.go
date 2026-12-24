@@ -121,7 +121,7 @@ func TestClearStrandsUnfinishedWork(t *testing.T) {
 			t.Fatalf("start first %v: next = %+v, %v", startFirst, task, err)
 		}
 		r := task.Resume.ResumeText(se.key)
-		for _, want := range []string{"/clear", "/work/app", "m1", "app-1-triage", "2 files",
+		for _, want := range []string{"when its session was cleared (/clear)", "/work/app", "m1", "app-1-triage", "2 files",
 			"internal/core/triage.go", "internal/core/triage_test.go", "make check"} {
 			if !strings.Contains(r, want) {
 				t.Errorf("resume lacks %q: %s", want, r)

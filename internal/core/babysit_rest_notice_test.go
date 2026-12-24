@@ -45,7 +45,7 @@ func TestRestNoticeForUntakenHandoff(t *testing.T) {
 	key := be.handoffKey()
 	be.revive()
 	got := be.restNotices()
-	if len(got) != 1 || !strings.Contains(got[0], key) || !strings.Contains(strings.ToLower(got[0]), "taken") || !strings.Contains(strings.ToLower(got[0]), "merge") {
+	if len(got) != 1 || !strings.Contains(got[0], key) || !strings.Contains(strings.ToLower(got[0]), "no session has taken its task ") || !strings.Contains(strings.ToLower(got[0]), "won't merge") {
 		t.Fatalf("notices %q", got)
 	}
 	be.revive()
@@ -66,7 +66,7 @@ func TestRestNoticeForHeldHandoff(t *testing.T) {
 	be.s.Wait()
 	be.revive()
 	got := be.restNotices()
-	if len(got) != 1 || !strings.Contains(got[0], key) || !strings.Contains(strings.ToLower(got[0]), "safety screen") {
+	if len(got) != 1 || !strings.Contains(got[0], key) || !strings.Contains(strings.ToLower(got[0]), " waits for a person: the safety screen holds it.") {
 		t.Fatalf("notices %q", got)
 	}
 }

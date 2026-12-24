@@ -1101,7 +1101,7 @@ func TestScoutStage4DedupTimeoutFallbackAndQueuedBudget(t *testing.T) {
 		t.Fatalf("expected DedupError fallback, got err=%q groups=%+v", bDedupErr.DedupError, bDedupErr.DedupGroups)
 	}
 	mdDedupErr := RenderMarkdown(bDedupErr)
-	if !strings.Contains(mdDedupErr, "ProcessOrder skips validation") || !strings.Contains(mdDedupErr, "Dedup") || !strings.Contains(mdDedupErr, "dedup backend unavailable") {
+	if !strings.Contains(mdDedupErr, "ProcessOrder skips validation") || !strings.Contains(mdDedupErr, "Dedup pass failed") || !strings.Contains(mdDedupErr, "dedup backend unavailable") {
 		t.Errorf("dedup error report missing ungrouped finding or error note:\n%s", mdDedupErr)
 	}
 
@@ -1184,7 +1184,7 @@ func TestScoutRateLimitWithNilErrorHasMessage(t *testing.T) {
 	m := ModelSpec{CLI: "claude", Model: "haiku"}
 	cfg := RunConfig{Parallel: 1, SliceTimeout: time.Second, BudgetUSD: 1}
 	sr := runLeafTask(context.Background(), newBatchState(cfg), cfg, "g", Slice{ID: "s1", Question: "q"}, m, runner)
-	if sr.Status != StatusRateLimited || !strings.Contains(sr.Error, "rate") || !strings.Contains(sr.Error, "limit") {
+	if sr.Status != StatusRateLimited || !strings.Contains(sr.Error, "rate") || !strings.Contains(sr.Error, "rate or plan limit") {
 		t.Errorf("rate-limited slice should carry a message, got status=%s error=%q", sr.Status, sr.Error)
 	}
 }

@@ -1073,7 +1073,7 @@ func TestServerWidePromptRule(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AutoFileTasks = true
 	defaultServer := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{})
-	if !strings.Contains(defaultServer, "allow_server_wide_auto_file=false") || !strings.Contains(defaultServer, "read-only") || strings.Contains(defaultServer, "auto_file_tasks=true") {
+	if !strings.Contains(defaultServer, "allow_server_wide_auto_file=false") || !strings.Contains(defaultServer, "read-only Waypoint token") || strings.Contains(defaultServer, "auto_file_tasks=true") {
 		t.Errorf("default server-wide review prompt lacks read-only gate or leaked writable auto_file_tasks")
 	}
 	cfg.AllowServerWideAutoFile = true

@@ -63,7 +63,7 @@ func TestRunnerSyncsUsageOnATimer(t *testing.T) {
 	waitFor(t, "a later usage sync", 20*time.Second, func() bool { return messages() == 4 })
 	stop()
 	<-done
-	if !strings.Contains(out.String(), "box") || !strings.Contains(out.String(), "connected") {
+	if !strings.Contains(out.String(), "box") || !strings.Contains(out.String(), "is connected") {
 		t.Errorf("runner said %q", out.String())
 	}
 }

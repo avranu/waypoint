@@ -23,7 +23,7 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 			t.Errorf("one task missing %q:\n%s", want, out)
 		}
 	}
-	if out = s.wp("next", first, "--no-brief"); !strings.Contains(out, "wp ship -m") {
+	if out = s.wp("next", first, "--no-brief"); !strings.Contains(out, "`wp ship -m") {
 		t.Errorf("asked again, still the one:\n%s", out)
 	}
 	if out = s.wp("next", second, "--no-brief"); !strings.Contains(out, "wp ship "+second+" -m") {
@@ -41,7 +41,7 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 		t.Errorf("done elsewhere in the session:\n%s", out)
 	}
 	fourth := s.task("Fourth")
-	if out = s.wp("next", fourth, "-p", claimProject(fourth), "--no-brief"); !strings.Contains(out, "wp ship -m") {
+	if out = s.wp("next", fourth, "-p", claimProject(fourth), "--no-brief"); !strings.Contains(out, "`wp ship -m") {
 		t.Errorf("the only one left:\n%s", out)
 	}
 	fifth := s.task("Fifth")
@@ -63,7 +63,7 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 	s.asHuman()
 	s.wp("edit", sixth, "--status", "Done")
 	s.asAgent()
-	if out = s.wp("next", seventh, "--no-brief"); !strings.Contains(out, "wp ship -m") {
+	if out = s.wp("next", seventh, "--no-brief"); !strings.Contains(out, "`wp ship -m") {
 		t.Errorf("held one finished on the board:\n%s", out)
 	}
 	s.wp("done", "-m", "x")

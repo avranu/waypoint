@@ -296,7 +296,7 @@ func TestCheck(t *testing.T) {
 			t.Errorf("%s: verdict %d passes %v (%s), want %d %v", name, r.Verdict, r.Passes(), r.Detail, want.v, want.passes)
 		}
 	}
-	if d := got["m/backdated"].Detail; !strings.Contains(d, "checksum database") {
+	if d := got["m/backdated"].Detail; !strings.Contains(d, "checksum database first recorded it after") {
 		t.Errorf("backdated detail %q doesn't say why", d)
 	}
 

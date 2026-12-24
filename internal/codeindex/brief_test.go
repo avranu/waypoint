@@ -53,7 +53,7 @@ func TestBriefRanking(t *testing.T) {
 	if len(order) < 3 || order[0] != "api/handler.go" || order[1] != "core/merge.go" || order[2] != "README.md" {
 		t.Fatalf("order = %v", order)
 	}
-	if !strings.Contains(b.Files[0].Why[0], "named") || !strings.Contains(b.Files[1].Why[0], "Service.MergeReady") {
+	if !strings.Contains(b.Files[0].Why[0], "named in the task") || !strings.Contains(b.Files[1].Why[0], "Service.MergeReady") {
 		t.Errorf("why = %v / %v", b.Files[0].Why, b.Files[1].Why)
 	}
 	if len(b.Files[1].Named) != 1 || b.Files[1].Named[0].Name != "MergeReady" {
@@ -67,7 +67,7 @@ func TestBriefRanking(t *testing.T) {
 	}
 
 	text := ix.RenderBrief(b, 2000)
-	for _, want := range []string{"Code:", "Symbols", "core/merge.go:3-6", "method", "Service.MergeReady", "return checksPassed(id), nil", "2 fixes", "core/merge_test.go", "go test ./core/"} {
+	for _, want := range []string{"Code: files this points at", "Symbols", "core/merge.go:3-6", "method", "Service.MergeReady", "return checksPassed(id), nil", "2 fixes", "core/merge_test.go", "go test ./core/"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("brief lacks %q:\n%s", want, text)
 		}
@@ -143,7 +143,7 @@ func TestBriefBudgetAndOmission(t *testing.T) {
 
 	c := brief(t, ix, "MergeReady", "MergeReady", BriefOptions{Compact: true})
 	ct := ix.RenderBrief(c, 0)
-	if strings.Contains(ct, "return checksPassed") || !strings.Contains(ct, "Named symbols") || !strings.Contains(ct, "wp brief") {
+	if strings.Contains(ct, "return checksPassed") || !strings.Contains(ct, "Named symbols") || !strings.Contains(ct, "More: wp brief") {
 		t.Errorf("compact:\n%s", ct)
 	}
 }

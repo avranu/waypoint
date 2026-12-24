@@ -156,7 +156,7 @@ func TestCompare(t *testing.T) {
 func TestCompareReason(t *testing.T) {
 	vUnk, rUnk := Compare(Parse("", ""), Parse("haiku", ""))
 	lowUnk := strings.ToLower(rUnk)
-	if vUnk != Weaker || !strings.Contains(lowUnk, "model") || (!strings.Contains(lowUnk, "know") && !strings.Contains(lowUnk, "unknown")) {
+	if vUnk != Weaker || !strings.Contains(lowUnk, "waypoint doesn't know which model this session runs") || (!strings.Contains(lowUnk, "know") && !strings.Contains(lowUnk, "unknown")) {
 		t.Errorf("unknown rejecter: got (%v, %q)", vUnk, rUnk)
 	}
 	vUnr, rUnr := Compare(Parse("deepseek-4.1", ""), Parse("haiku", ""))

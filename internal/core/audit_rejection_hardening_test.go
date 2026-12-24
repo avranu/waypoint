@@ -97,7 +97,7 @@ func TestSessionHookCannotSpoofStrongerModelToRejectFindings(t *testing.T) {
 	}
 	ag2 := *re.admin
 	ag2.Agent, ag2.Session = "anthropic/claude-code", res2.Session
-	if err := re.reject(&ag2, 1, "a.go:1"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "which model") {
+	if err := re.reject(&ag2, 1, "a.go:1"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "doesn't know which model") {
 		t.Fatalf("Stop-then-SessionStart spoof succeeded: err = %v", err)
 	}
 

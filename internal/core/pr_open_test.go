@@ -23,13 +23,13 @@ func TestOpenPullRequest(t *testing.T) {
 	e.forgePeople(f, "wp-bot")
 	in := OpenPRInput{Project: p.Key, Head: "feature", Title: "Do it", Body: "Because."}
 
-	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, in); !IsInvalid(err) || !strings.Contains(err.Error(), "repository") {
+	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, in); !IsInvalid(err) || !strings.Contains(err.Error(), "no repository attached") {
 		t.Errorf("no repo attached: %v", err)
 	}
 	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, p.Key, f.ID, "acme/app", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, in); !IsInvalid(err) || !strings.Contains(err.Error(), "token") {
+	if _, err := e.s.OpenPullRequest(e.ctx, e.admin, in); !IsInvalid(err) || !strings.Contains(err.Error(), "no API token") {
 		t.Errorf("no token: %v", err)
 	}
 	if _, err := e.s.UpdateForge(e.ctx, e.admin, f.ID, ForgeInput{Token: str("t")}); err != nil {

@@ -145,7 +145,7 @@ func TestCommandFromRunnerJobNeverGuessesADirectory(t *testing.T) {
 		{one, "Robin/ImageInn", jobWorktree + "/db", "no session on box1 recorded a checkout of Robin/ImageInn"},
 	} {
 		_, err := r.runDir(r.jobAgent(c.rn.Name, jobWorktree, c.repo), c.rn, CellInput{Command: "make", Dir: c.dir})(1)
-		if !IsInvalid(err) || !strings.Contains(err.Error(), c.in) || !strings.Contains(err.Error(), "--dir") {
+		if !IsInvalid(err) || !strings.Contains(err.Error(), c.in) || !strings.Contains(err.Error(), "file it again with --dir") {
 			t.Errorf("%+v: %v", c, err)
 		}
 	}
@@ -203,7 +203,7 @@ func TestRequestShowsWhereRunRunsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := r.s.GetRequest(r.ctx, r.ana, q2.Ref, 0)
-	if err != nil || got.Cells[0].RunsIn != "" || got.Cells[0].CantRunIn == "" || !strings.Contains(got.Cells[0].CantRunIn, "--dir") {
+	if err != nil || got.Cells[0].RunsIn != "" || got.Cells[0].CantRunIn == "" || !strings.Contains(got.Cells[0].CantRunIn, "file it again with --dir") {
 		t.Errorf("cell: %+v (%v)", got.Cells[0], err)
 	}
 }

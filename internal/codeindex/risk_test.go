@@ -34,7 +34,7 @@ func TestRiskMissingEditsAndTests(t *testing.T) {
 	if f.Importers != 1 {
 		t.Errorf("importers = %d", f.Importers)
 	}
-	if !strings.HasPrefix(res.Summary, "risk") || !strings.Contains(res.Summary, "missing edit") {
+	if !strings.HasPrefix(res.Summary, "risk") || !strings.Contains(res.Summary, "likely missing edit") {
 		t.Errorf("summary = %q", res.Summary)
 	}
 	both, _ := ix.Risk([]string{"core/merge.go", "api/handler.go"})
@@ -42,7 +42,7 @@ func TestRiskMissingEditsAndTests(t *testing.T) {
 		t.Errorf("missing with both changed = %+v", both.Missing)
 	}
 	out := res.Render(0)
-	for _, want := range []string{"missing edit", "api/handler.go", "core/merge.go", "tests", "go test ./core"} {
+	for _, want := range []string{"likely missing edits", "api/handler.go", "core/merge.go", "tests", "go test ./core"} {
 		if !strings.Contains(strings.ToLower(out), want) {
 			t.Errorf("render lacks %q:\n%s", want, out)
 		}

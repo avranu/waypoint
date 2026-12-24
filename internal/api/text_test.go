@@ -424,7 +424,7 @@ func TestTaskClosingOffersDeclineWhenWarranted(t *testing.T) {
 	if got := taskClosing(d, taskText{}, now); strings.Contains(got, holdCmd) {
 		t.Errorf("a person reviewed it: %s", got)
 	}
-	if got := taskClosing(fresh(), taskText{Keyless: true, ReviewFirst: true}, now); !strings.Contains(got, "wp ship --review") || !strings.Contains(got, "--summary") || !strings.Contains(got, "wp release") {
+	if got := taskClosing(fresh(), taskText{Keyless: true, ReviewFirst: true}, now); !strings.Contains(got, "`wp ship --review -m \"what you did\" --summary") || !strings.Contains(got, "--summary") || !strings.Contains(got, "wp release") {
 		t.Errorf("keyless, reviewed first: %s", got)
 	}
 }
@@ -480,7 +480,7 @@ func TestPageTextStory(t *testing.T) {
 			t.Errorf("suggested story: missing %q in\n%s", want, got)
 		}
 	}
-	if strings.Index(got, "Story") > strings.Index(got, "Step one.") {
+	if strings.Index(got, "Story (") > strings.Index(got, "Step one.") {
 		t.Error("the story should come before the plan")
 	}
 
@@ -496,7 +496,7 @@ func TestPageTextStory(t *testing.T) {
 		"Robin approved its story",
 		"not its text",
 		"Robin's intent",
-		"changed after",
+		"(The plan changed after this story was written or kept.)",
 		"session #42",
 	} {
 		if !strings.Contains(got, want) {
@@ -626,7 +626,7 @@ func TestHumanPromptProvenanceInTextViews(t *testing.T) {
 	hidden.TextHidden = true
 	d.HumanPrompt = &hidden
 	gotHidden := issueText(d, nil)
-	if !strings.Contains(gotHidden, "shown to") || !strings.Contains(gotHidden, "admins") || strings.Contains(gotHidden, hp.Text) {
+	if !strings.Contains(gotHidden, "prompt text shown to its person, admins and the project's editors") || strings.Contains(gotHidden, hp.Text) {
 		t.Errorf("issueText did not mask hidden prompt:\n%s", gotHidden)
 	}
 

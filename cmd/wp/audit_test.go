@@ -102,10 +102,10 @@ func TestCLIAudit(t *testing.T) {
 		show1.Counts.Open != 1 || show1.Findings[1].State != "rejected" || show1.Findings[1].Note != "the cache is per request" {
 		t.Errorf("after marking:\n%s", raw)
 	}
-	if out, code := e.run("audit", "cancel", "1"); code == 0 || !strings.Contains(out, "ended") {
+	if out, code := e.run("audit", "cancel", "1"); code == 0 || !strings.Contains(out, "has ended") {
 		t.Errorf("cancel an ended audit: %d %s", code, out)
 	}
-	if out, code := e.run("audit", "cancel", "1,", "x"); code != 1 || !strings.Contains(out, "ended") || !strings.Contains(out, "x") {
+	if out, code := e.run("audit", "cancel", "1,", "x"); code != 1 || !strings.Contains(out, "has ended") || !strings.Contains(out, "x") {
 		t.Errorf("cancel two, both refused: %d %s", code, out)
 	}
 
@@ -151,7 +151,7 @@ func TestCLIAudit(t *testing.T) {
 	if raw := e.wp("audit", "recent", "release", "--json"); json.Unmarshal([]byte(raw), &a4) != nil || a4.Repo != "robin/waypoint" || a4.Ref != "release" || a4.Since != "7d" {
 		t.Errorf("wp audit recent release:\n%s", raw)
 	}
-	if out, code := e.run("audit", "commit", "abc1234", "--since", "7d"); code != 2 || !strings.Contains(out, "--since") {
+	if out, code := e.run("audit", "commit", "abc1234", "--since", "7d"); code != 2 || !strings.Contains(out, "--since is for recent changes") {
 		t.Errorf("--since on a commit: %d %s", code, out)
 	}
 	if out, code := e.run("audit", "recent", "--focus", "vibes"); code == 0 || !strings.Contains(out, "vibes") {
@@ -366,7 +366,7 @@ func TestAuditShowListsThePanelOfAnAuditThatDidNotEndDone(t *testing.T) {
 	for _, status := range []string{"failed", "cancelled", "limited"} {
 		a := auditView{Status: status, HelperRuns: runs}
 		out := a.unansweredPanel()
-		for _, want := range []string{"did not answer", "goals", "high", "b.go:9", "Read title", "read problem", "b.go:9 shows it"} {
+		for _, want := range []string{"The reviewing model did not answer", "goals", "high", "b.go:9", "Read title", "read problem", "b.go:9 shows it"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%s audit: output lacks %q:\n%s", status, want, out)
 			}
@@ -434,7 +434,7 @@ func TestCLIAuditModels(t *testing.T) {
 		len(ms.Models) != 0 || ms.AllowClaudeSonnet || ms.ClaudeSonnetFirst {
 		t.Fatalf("default output:\n%s", raw)
 	}
-	if out, code := e.run("audit", "models", "--claude-sonnet", "first"); code == 0 || !strings.Contains(out, "agent") {
+	if out, code := e.run("audit", "models", "--claude-sonnet", "first"); code == 0 || !strings.Contains(out, "not agents") {
 		t.Fatalf("agent should be refused: code=%d out=%s", code, out)
 	}
 
@@ -496,7 +496,7 @@ func TestCLIAuditModels(t *testing.T) {
 		t.Fatalf("reset output:\n%s", raw)
 	}
 
-	if out, code := e.run("audit", "models", "--claude-sonnet", "bogus"); code != 2 || !strings.Contains(out, "fallback") || !strings.Contains(out, "first") || !strings.Contains(out, "off") {
+	if out, code := e.run("audit", "models", "--claude-sonnet", "bogus"); code != 2 || !strings.Contains(out, "fallback, first, or off") || !strings.Contains(out, "first") || !strings.Contains(out, "off") {
 		t.Fatalf("invalid flag: code=%d out=%s", code, out)
 	}
 }

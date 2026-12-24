@@ -210,7 +210,7 @@ func TestSandboxDrill(t *testing.T) {
 		t.Errorf("drill on a paused machine: %v", err)
 	}
 	ms, _ := e.s.SandboxMachines(e.ctx, admin)
-	if len(ms) != 1 || ms[0].Drill == nil || ms[0].Drill.ID != d.ID || ms[0].Drill.State != DrillPassed || !strings.Contains(ms[0].DrillBlocked, "paused") {
+	if len(ms) != 1 || ms[0].Drill == nil || ms[0].Drill.ID != d.ID || ms[0].Drill.State != DrillPassed || !strings.Contains(ms[0].DrillBlocked, "its sandboxing is paused") {
 		t.Errorf("machine drill %+v", ms)
 	}
 }

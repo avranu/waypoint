@@ -68,7 +68,7 @@ func TestAlreadyReviewedSkipsBeforeVerifyFindings(t *testing.T) {
 	beforeCalls := len(se.llm.calls)
 	comment(101, "@waypoint review")
 	got := se.drain()
-	if len(got) != 1 || got[0].Status != "skipped" || !strings.Contains(got[0].Summary, "already reviewed") || !strings.Contains(got[0].Summary, short(prH2.HeadSHA)) {
+	if len(got) != 1 || got[0].Status != "skipped" || !strings.Contains(got[0].Summary, "already reviewed at ") || !strings.Contains(got[0].Summary, short(prH2.HeadSHA)) {
 		if len(got) == 1 {
 			t.Fatalf("non-force review on H2: %+v", *got[0])
 		}

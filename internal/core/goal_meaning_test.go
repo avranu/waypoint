@@ -350,15 +350,11 @@ func TestMeaningPairsFromJudgements(t *testing.T) {
 	if j.count("") != before {
 		t.Error("reading the Goals view asked a model")
 	}
-	if w := e.wording(o, repeat.ID); !strings.Contains(strings.ToLower(w), "repeat") ||
-		!strings.Contains(w, fmt.Sprintf("#%d", parent.ID)) ||
-		!strings.Contains(w, parent.Title) ||
-		!strings.Contains(strings.ToLower(w), "fold") {
+	if w := e.wording(o, repeat.ID); !strings.Contains(w, fmt.Sprintf("repeats its parent goal #%d (“Reports export cleanly to spreadsheets”)", parent.ID)) ||
+		!strings.Contains(w, "fold it into that goal") || !strings.Contains(w, "the texts say so") {
 		t.Errorf("restates = %q", w)
 	}
-	if w := e.wording(o, twin.ID); !strings.Contains(strings.ToLower(w), "overlap") ||
-		!strings.Contains(w, fmt.Sprintf("#%d", parent.ID)) ||
-		!strings.Contains(strings.ToLower(w), "merge") {
+	if w := e.wording(o, twin.ID); !strings.Contains(w, fmt.Sprintf("overlaps goal #%d", parent.ID)) || !strings.Contains(w, "merge them, or say how they differ") {
 		t.Errorf("overlap = %q", w)
 	}
 	if w := e.wording(o, parent.ID); strings.Contains(w, "overlaps") || strings.Contains(w, "repeats") {

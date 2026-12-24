@@ -124,7 +124,7 @@ func TestSafetyScreenAsksTheDecisionModelFirst(t *testing.T) {
 	if st := fmt.Sprint(b["state"]); !strings.Contains(st, "an AI agent, not reviewed: screen this") || !strings.Contains(st, "Split queue.go") {
 		t.Errorf("state:\n%s", st)
 	}
-	if qs, _ := b["questions"].(map[string]any); len(qs) != len(screenFlags) || !strings.Contains(fmt.Sprint(qs["other_hosts"]), "another machine") {
+	if qs, _ := b["questions"].(map[string]any); len(qs) != len(screenFlags) || !strings.Contains(fmt.Sprint(qs["other_hosts"]), "act on another machine") {
 		t.Errorf("questions %v", qs)
 	}
 

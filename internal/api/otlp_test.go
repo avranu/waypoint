@@ -128,7 +128,7 @@ func TestOTLPReceiver(t *testing.T) {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	}
-	if code, out, _ := otlpPost(t, ts.URL, logs, tok, "application/json", "", []byte(`{"resourceLogs": [`)); code != 400 || json.Unmarshal([]byte(out), &otlpErr) != nil || otlpErr.Code != 3 || !strings.Contains(otlpErr.Message, "JSON") {
+	if code, out, _ := otlpPost(t, ts.URL, logs, tok, "application/json", "", []byte(`{"resourceLogs": [`)); code != 400 || json.Unmarshal([]byte(out), &otlpErr) != nil || otlpErr.Code != 3 || !strings.Contains(otlpErr.Message, "invalid OTLP JSON") {
 		t.Errorf("bad json: %d %q", code, out)
 	}
 	if code, _, _ := otlpPost(t, ts.URL, logs, tok, "application/json", "gzip", []byte("not gzip")); code != 400 {

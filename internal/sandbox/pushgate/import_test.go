@@ -189,8 +189,8 @@ func TestImportBadRequests(t *testing.T) {
 		req  ImportRequest
 		want []string
 	}{
-		"other repo":     {ImportRequest{Repo: "Robin/other", Base: base}, []string{"Robin/other", "session"}},
-		"short base":     {ImportRequest{Repo: "Robin/demo", Base: base[:12]}, []string{"commit id"}},
+		"other repo":     {ImportRequest{Repo: "Robin/other", Base: base}, []string{"Robin/other", "isn't one of this session's"}},
+		"short base":     {ImportRequest{Repo: "Robin/demo", Base: base[:12]}, []string{"isn't a full commit id"}},
 		"bad branch":     {ImportRequest{Repo: "Robin/demo", Base: base, Branch: "a..b"}, []string{"bad branch"}},
 		"push no branch": {ImportRequest{Repo: "Robin/demo", Base: base, Push: true}, []string{"needs a branch"}},
 	} {
@@ -246,7 +246,7 @@ func TestImportTipOffTheBase(t *testing.T) {
 	}
 	for _, req := range []ImportRequest{{Base: base}, {Base: base, Branch: "agent/off", Push: true}} {
 		res := e.importBundle(req, b)
-		if res.Verdict != Refused || !strings.Contains(res.Reason, "base") || !strings.Contains(res.Reason, short(req.Base)) {
+		if res.Verdict != Refused || !strings.Contains(res.Reason, "doesn't build on the base") || !strings.Contains(res.Reason, short(req.Base)) {
 			t.Fatalf("%+v: got %+v", req, res)
 		}
 		if len(res.Commits) != 0 || len(res.Files) != 0 || res.Diff != "" || len(res.Protected) != 0 {

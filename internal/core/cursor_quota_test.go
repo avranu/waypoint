@@ -39,7 +39,7 @@ func TestCursorQuotaPoolRegistrationAndMonthlyOverview(t *testing.T) {
 	if !knownQuotaPool(QuotaPoolCursor) {
 		t.Fatalf("QuotaPoolCursor %q not in knownQuotaPool", QuotaPoolCursor)
 	}
-	if got := quotaPoolLabel(QuotaPoolCursor); got == "" || !strings.Contains(got, "Cursor") {
+	if got := quotaPoolLabel(QuotaPoolCursor); got == "" || !strings.Contains(got, "Cursor · Auto / Grok") {
 		t.Fatalf("quotaPoolLabel(cursor) = %q, want non-empty Cursor label", got)
 	}
 	if !modelInQuotaPool("cursor/grok-4.7-high", QuotaPoolCursor) ||

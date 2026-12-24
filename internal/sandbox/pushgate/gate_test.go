@@ -246,16 +246,16 @@ func TestRefRulesRefuse(t *testing.T) {
 	e.commit("on main", map[string]string{"a.txt": "a\n"})
 
 	out, err := e.push("main")
-	e.wantRefusedRef(out, err, "refs/heads/main", "default branch", "pull request")
+	e.wantRefusedRef(out, err, "refs/heads/main", "the default branch takes changes only through a pull request")
 
 	out, err = e.push("HEAD:refs/tags/v9")
-	e.wantRefusedRef(out, err, "refs/tags/v9", "tag")
+	e.wantRefusedRef(out, err, "refs/tags/v9", "tags can't be pushed from a sandbox")
 
 	out, err = e.push("HEAD:refs/heads/release/1.0")
-	e.wantRefusedRef(out, err, "refs/heads/release/1.0", "release")
+	e.wantRefusedRef(out, err, "refs/heads/release/1.0", "release branches can't be pushed")
 
 	out, err = e.push("HEAD:refs/pull/1/head")
-	e.wantRefusedRef(out, err, "refs/pull/1/head", "only branches")
+	e.wantRefusedRef(out, err, "refs/pull/1/head", "only branches can be pushed")
 
 	mustGit(t, e.work, "checkout", "--quiet", "-b", "theirs", "origin/someone-else")
 	e.commit("rewrite theirs", map[string]string{"b.txt": "b\n"})
@@ -362,7 +362,7 @@ func TestProtectedPushIsHeldThenForwarded(t *testing.T) {
 	mustGit(t, e.work, "mv", ".forgejo/workflows/ci.yml", "notes.txt")
 	c := e.commit("move ci away", nil)
 	out, err := e.push("agent/ci")
-	wantRefused(t, out, err, "held", "approval")
+	wantRefused(t, out, err, "held for a person's approval")
 	if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
 		t.Fatalf("output doesn't name the file:\n%s", out)
 	}
@@ -406,7 +406,7 @@ func TestHeldPushGoesStaleWhenTheBranchMoves(t *testing.T) {
 	mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/sum")
 	e.commit("bump", map[string]string{"go.sum": "x v2 h1:def\n"})
 	out, err := e.push("agent/sum")
-	wantRefused(t, out, err, "held", "approval")
+	wantRefused(t, out, err, "held for a person's approval")
 	id := e.held[0].ID
 	seed := filepath.Join(e.dir, "seed")
 	mustGit(t, seed, "push", "--quiet", "origin", "main:refs/heads/agent/sum")
@@ -465,7 +465,7 @@ func TestMergingMainIsNotAProtectedChange(t *testing.T) {
 	mustGit(t, e.work, "add", "-A")
 	mustGit(t, e.work, "commit", "--quiet", "--no-edit")
 	out, err := e.push("agent/feature")
-	wantRefused(t, out, err, "held", "approval")
+	wantRefused(t, out, err, "held for a person's approval")
 }
 
 func TestSecretsRefused(t *testing.T) {

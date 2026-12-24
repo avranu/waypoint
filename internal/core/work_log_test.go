@@ -794,7 +794,7 @@ func TestHarnessPromptLeavesTheReviewJob(t *testing.T) {
 // (WP-816).
 func reviewComesAfterPerson(a *apEnv, key string, id int64) {
 	a.t.Helper()
-	if st := a.step(); st.state != StepWaiting || st.reason != WaitPrompted || st.jobID.Valid || !strings.Contains(st.detail, key) || !strings.Contains(strings.ToLower(st.detail), "review") {
+	if st := a.step(); st.state != StepWaiting || st.reason != WaitPrompted || st.jobID.Valid || !strings.Contains(st.detail, key) || !strings.Contains(strings.ToLower(st.detail), "'s adversarial review") {
 		a.t.Fatalf("step = %+v", st)
 	}
 	jobs := len(a.jobs)

@@ -162,7 +162,7 @@ func TestApplyJobBaseMismatchEndsAsConflict(t *testing.T) {
 	if got.State != RequestConflict || len(got.Result.Conflicts) != 1 || got.Result.Conflicts[0] != "CLAUDE.md" || !strings.Contains(got.Result.Reason, "CLAUDE.md") || !strings.Contains(got.Result.Reason, "changed") {
 		t.Fatalf("conflict: %s %+v", got.State, got.Result)
 	}
-	if res := r.stop(); len(res.Deliver) != 1 || !strings.Contains(strings.ToLower(res.Text), "changed") {
+	if res := r.stop(); len(res.Deliver) != 1 || !strings.Contains(strings.ToLower(res.Text), "files changed since you made it") {
 		t.Fatalf("delivery: %q", res.Text)
 	}
 	q2 := claudeMDChange(r, "# a\n", "# c\n")

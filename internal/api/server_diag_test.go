@@ -87,7 +87,7 @@ func TestServerProblemsText(t *testing.T) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	if out := serverProblemsText(nil, false, now); !strings.Contains(out, "Nothing") || !strings.Contains(out, "--all") {
+	if out := serverProblemsText(nil, false, now); !strings.Contains(out, "Nothing is going wrong") || !strings.Contains(out, "--all") {
 		t.Errorf("none open: %s", out)
 	}
 	if out := serverProblemsText(nil, true, now); !strings.Contains(out, "No problems") {
@@ -196,7 +196,7 @@ func TestServerStatusTextHookDrops(t *testing.T) {
 	}
 	st.HookDrops = []core.HookDrop{{User: core.UserRef{ID: 2, Username: "ana"}, Machine: "box", Reason: "overflow", Event: "UserPromptSubmit", Dropped: 5, Last: now.Add(-3 * time.Hour)}}
 	out := serverStatusText(st, now)
-	if !strings.Contains(out, "Hook data dropped") {
+	if !strings.Contains(out, "\nHook data dropped (person, machine, reason/event, count, last):\n") {
 		t.Errorf("missing header in:\n%s", out)
 	}
 	var dropRow string

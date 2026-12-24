@@ -549,7 +549,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	}
 	e.wp("take", review.Key)
 	out = e.wp("ship", "--urgent", "-m", "Looks right")
-	if !strings.Contains(out, viaDone.Key) || !strings.Contains(out, "not armed") || !strings.Contains(out, "babysat") || len(fg.created) != before+1 {
+	if !strings.Contains(out, viaDone.Key) || !strings.Contains(out, "'s work, so not armed or babysat") || !strings.Contains(out, "babysat") || len(fg.created) != before+1 {
 		t.Errorf("another task's pull request:\n%s", out)
 	}
 	if !strings.Contains(out, "cut the line") {
@@ -683,7 +683,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	}
 
 	hasUrgentNote := func(out string, n int) bool {
-		return strings.Contains(out, "urgent") && strings.Contains(out, fmt.Sprintf("wp pr urgent %d --off", n))
+		return strings.Contains(out, "This pull request is marked urgent") && strings.Contains(out, fmt.Sprintf("wp pr urgent %d --off", n))
 	}
 	if err := c.updateState(func(s *State) { s.Claims = nil }); err != nil {
 		t.Fatal(err)

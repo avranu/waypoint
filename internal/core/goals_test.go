@@ -262,7 +262,7 @@ func TestGoalDrift(t *testing.T) {
 	}
 	var body string
 	_ = e.s.db.R.QueryRow(`SELECT body FROM notifications WHERE kind = ?`, NotifyGoals).Scan(&body)
-	if !strings.Contains(body, "1 open task") || !strings.Contains(body, "goal") || !strings.Contains(body, "no person") {
+	if !strings.Contains(body, "1 open task") || !strings.Contains(body, "goal") || !strings.Contains(body, "no person asked for") {
 		t.Errorf("body = %q", body)
 	}
 	e.s.maybeGoalDrift(e.ctx)
