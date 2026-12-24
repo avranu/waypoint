@@ -453,6 +453,9 @@ func (a *auditView) unansweredPanel() string {
 			path, line := l.Path, l.Line
 			if l.ReadPath != "" {
 				path, line = l.ReadPath, l.ReadLine
+				if line == 0 && path == l.Path {
+					line = l.Line
+				}
 			}
 			where := path
 			if path != "" && line > 0 {
@@ -502,14 +505,21 @@ func indentRest(text, pad string) string {
 	return strings.ReplaceAll(strings.TrimSpace(text), "\n", "\n"+pad)
 }
 
-// asked is what asking for one tells the agent: when it hears back.
+// asked is what asking for one tells the agent: when it hears back, and how
+// to list audits or cancel this one (WP-1364).
 func (a *auditView) asked(blocking bool) string {
 	chain := strings.Join(a.Models, ", then ")
 	when := "carry on; you'll hear when it ends, even if it finds nothing."
 	if blocking {
 		when = "when it ends you'll be told, within five minutes if one of your pull requests is still being watched (if your session is still running), even if it finds nothing."
 	}
-	return fmt.Sprintf("Audit #%d of %s asked of %s; %s\n%s", a.ID, a.what(), chain, when, a.URL)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Audit #%d of %s asked of %s; %s\n", a.ID, a.what(), chain, when)
+	fmt.Fprintf(&b, "  List audits: wp audit ls · cancel this one: wp audit cancel %d", a.ID)
+	if a.URL != "" {
+		fmt.Fprintf(&b, "\n%s", a.URL)
+	}
+	return b.String()
 }
 
 func auditRun(target string) func(c *cli, args []string) error {
