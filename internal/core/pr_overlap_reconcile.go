@@ -185,7 +185,20 @@ func (sn overlapSnapshot) matches(cur *prOverlapRow) bool {
 func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int64) error {
 	unlock := s.overlapLocks.lock(overlapID)
 	defer unlock()
+	if err := s.dispatchPROverlapReconcileLocked(ctx, overlapID); !errors.Is(err, errPROverlapDispatchOff) {
+		return err
+	}
+	return nil
+}
 
+// errPROverlapDispatchOff says the row's repository has no project that
+// reconciles overlaps now, so no job is coming and nothing should wait for one.
+var errPROverlapDispatchOff = errors.New("PR overlap reconciliation is off for this repository")
+
+// dispatchPROverlapReconcileLocked is dispatchPROverlapReconcile for a caller
+// that holds the row's overlap lock. Unlike it, it returns
+// errPROverlapDispatchOff.
+func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapID int64) error {
 	row, err := s.prOverlapByID(ctx, s.db.R, overlapID)
 	if err != nil {
 		return err
@@ -235,12 +248,21 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 	}
 
 	projectID, err := s.attachedProject(ctx, s.db.R, prA.ForgeID, prA.Repo)
-	if err != nil || projectID == 0 {
-		return nil
+	if err != nil {
+		return err
+	}
+	if projectID == 0 {
+		return errPROverlapDispatchOff
 	}
 	proj, err := s.projectByID(ctx, s.db.R, projectID)
-	if err != nil || proj.Settings.NoPROverlapReconcile || proj.Settings.AgentsPaused {
-		return nil
+	if missingOrDenied(err) {
+		return errPROverlapDispatchOff
+	}
+	if err != nil {
+		return err
+	}
+	if proj.Settings.NoPROverlapReconcile || proj.Settings.AgentsPaused {
+		return errPROverlapDispatchOff
 	}
 
 	// Pick target, other, and Stage-2 gated PRs before checking blockers or
@@ -423,7 +445,12 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 	// Re-check under PR dispatch locks before enqueuing a runner job if the row
 	// changed or another pair sharing prA/prB acquired an active job during slow
 	// forge diff I/O.
-	if cur, cerr := s.prOverlapByID(ctx, s.db.R, row.ID); cerr != nil || !snap.matches(cur) {
+	if cur, cerr := s.prOverlapByID(ctx, s.db.R, row.ID); cerr != nil {
+		if missingOrDenied(cerr) {
+			return nil
+		}
+		return cerr
+	} else if !snap.matches(cur) {
 		return nil
 	}
 	if active, _ := s.activePROverlapFor(ctx, prA.ID); active != nil && active.ID != row.ID {
@@ -1047,9 +1074,16 @@ func (s *Service) blockingBabysitPushForOverlap(ctx context.Context, prs []*Pull
 		if pr == nil {
 			continue
 		}
-		if b, berr := s.activeBabysit(ctx, s.db.R, pr.ID); berr == nil && b != nil && b.JobID != 0 {
-			if j, jerr := lookupRunnerJob(ctx, s, b.JobID); jerr == nil && j != nil &&
-				j.State == "running" && isBabysitPushJob(j.Source, j.Kind) {
+		b, berr := s.activeBabysit(ctx, s.db.R, pr.ID)
+		if berr != nil {
+			return "", berr
+		}
+		if b != nil && b.JobID != 0 {
+			j, jerr := lookupRunnerJob(ctx, s, b.JobID)
+			if jerr != nil && !missingOrDenied(jerr) {
+				return "", jerr
+			}
+			if j != nil && j.State == "running" && isBabysitPushJob(j.Source, j.Kind) {
 				return fmt.Sprintf("%s #%d on #%d", prOverlapWaitBabysitPrefix, b.Round, pr.Number), nil
 			}
 		}

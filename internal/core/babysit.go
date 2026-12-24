@@ -1898,7 +1898,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			b = fresh
 		}
 		b.JobID = 0
-		s.goBG(func() { s.resumeDeferredPROverlapApplyForPR(withoutLineLocks(context.WithoutCancel(ctx)), prID) })
+		s.resumeDeferredPROverlapApplyForPR(ctx, prID)
 	}
 afterQueuedJob:
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {
@@ -2521,8 +2521,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
 		return
 	}
-	if active, otherNum := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
-		wait := prOverlapWait(otherNum)
+	if wait := s.holdPushForPROverlapApply(ctx, pr.ID); wait != "" {
 		if b.early != nil {
 			b.early.outcome, b.early.wait = roundHeld, wait
 			return

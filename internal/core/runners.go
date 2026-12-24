@@ -1217,7 +1217,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 					continue
 				}
 				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, c.id); deferring {
-					if !slices.Contains(deferredPRs, prID) {
+					if prID != 0 && !slices.Contains(deferredPRs, prID) {
 						deferredPRs = append(deferredPRs, prID)
 					}
 					continue
@@ -1321,7 +1321,7 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 					continue
 				}
 				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, f.id); deferring {
-					if !slices.Contains(deferredPRs, prID) {
+					if prID != 0 && !slices.Contains(deferredPRs, prID) {
 						deferredPRs = append(deferredPRs, prID)
 					}
 					continue
@@ -1437,7 +1437,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, t, id); deferring {
 					deferred = true
-					if !slices.Contains(txNudgePRs, prID) {
+					if prID != 0 && !slices.Contains(txNudgePRs, prID) {
 						txNudgePRs = append(txNudgePRs, prID)
 					}
 					s.log.InfoContext(ctx, "deferring queued babysit push while Stage-2 PR overlap apply is active on PR", "job", id, "pr", prID)
@@ -1491,6 +1491,11 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					}
 					if json.Unmarshal(c.Input, &in) == nil && in.WorkTimeout > 0 && in.WorkTimeout < c.Timeout {
 						c.Timeout = in.WorkTimeout
+					}
+				}
+				if source == prReconcileSource {
+					if err := recordOverlapApplyHeads(ctx, t, c.ID); err != nil {
+						return err
 					}
 				}
 				if err := s.recordHandedOver(ctx, t, c.Kind, c.Input, source, c.Timeout, r.Owner.ID); err != nil {
