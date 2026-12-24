@@ -720,11 +720,13 @@ func TestPROverlapNoiseGatingAndMigrationConflicts(t *testing.T) {
 
 		diffA := strings.Join([]string{
 			"diff --git a/internal/core/hub.go b/internal/core/hub.go",
+			"index aaa1111..bbb1111 100644",
 			"--- a/internal/core/hub.go",
 			"+++ b/internal/core/hub.go",
 			"@@ -5,2 +5,3 @@",
 			"+func hubA() {}",
 			"diff --git a/internal/core/hub_test.go b/internal/core/hub_test.go",
+			"index aaa1111..bbb1111 100644",
 			"--- a/internal/core/hub_test.go",
 			"+++ b/internal/core/hub_test.go",
 			"@@ -5,2 +5,3 @@",
@@ -748,11 +750,13 @@ func TestPROverlapNoiseGatingAndMigrationConflicts(t *testing.T) {
 		}, "\n") + "\n"
 		diffB := strings.Join([]string{
 			"diff --git a/internal/core/hub.go b/internal/core/hub.go",
+			"index aaa1111..ccc1111 100644",
 			"--- a/internal/core/hub.go",
 			"+++ b/internal/core/hub.go",
 			"@@ -400,2 +400,3 @@",
 			"+func hubB() {}",
 			"diff --git a/internal/core/hub_test.go b/internal/core/hub_test.go",
+			"index aaa1111..ccc1111 100644",
 			"--- a/internal/core/hub_test.go",
 			"+++ b/internal/core/hub_test.go",
 			"@@ -400,2 +400,3 @@",
@@ -920,9 +924,9 @@ func TestPROverlapNoiseGatingAndMigrationConflicts(t *testing.T) {
 		hookForge := &overlapHookForge{shipForge: be.sg}
 		be.s.Forges = hookForge
 
-		diff660 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -1,2 +1,3 @@\n+func busy660() {}\n"
-		diff661 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -100,2 +100,3 @@\n+func busy661() {}\n"
-		diff662 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -200,2 +200,3 @@\n+func busy662() {}\n"
+		diff660 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\nindex aaa1111..b660b660 100644\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -1,2 +1,3 @@\n+func busy660() {}\n"
+		diff661 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\nindex aaa1111..b661b661 100644\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -100,2 +100,3 @@\n+func busy661() {}\n"
+		diff662 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\nindex aaa1111..b662b662 100644\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -200,2 +200,3 @@\n+func busy662() {}\n"
 
 		openOverlapPR(be, 660, "660aaa", diff660)
 		openOverlapPR(be, 661, "661bbb", diff661)
@@ -967,7 +971,7 @@ func TestPROverlapNoiseGatingAndMigrationConflicts(t *testing.T) {
 
 		// Pushing a conflicting commit on #661 invalidates its cached clean pairs
 		// and creates an overlap record with #660.
-		conflict661 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -1,2 +1,3 @@\n+func busy661Conflict() {}\n"
+		conflict661 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\nindex aaa1111..c661c661 100644\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -1,2 +1,3 @@\n+func busy661Conflict() {}\n"
 		setOverlapDiff(be, "661ddd", conflict661)
 		be.pullHook("synchronize", ForgePR{
 			Number: 661, Title: "PR 661", Author: "claude",

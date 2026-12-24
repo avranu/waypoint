@@ -63,6 +63,7 @@ func TestDetectOverlapSkipsAlreadyStacked(t *testing.T) {
 
 func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 	diffA := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+index aaa1111..bbb1111 100644
 --- a/internal/core/babysit.go
 +++ b/internal/core/babysit.go
 @@ -100,8 +100,10 @@ func dispatchRound() {
@@ -70,6 +71,7 @@ func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 +	cli := "antigravity"
 `
 	diffBConflict := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+index aaa1111..ccc1111 100644
 --- a/internal/core/babysit.go
 +++ b/internal/core/babysit.go
 @@ -98,6 +98,9 @@ func dispatchRound() {
@@ -79,6 +81,7 @@ func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 +	cli := pickOpenLLMsCLI()
 `
 	diffBDisjoint := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+index aaa1111..ddd1111 100644
 --- a/internal/core/babysit.go
 +++ b/internal/core/babysit.go
 @@ -420,4 +420,6 @@ func otherHelper() {
@@ -1395,10 +1398,13 @@ func TestDetectOverlapGatingAndCandidates(t *testing.T) {
 	if sigMig == nil || sigMig.Severity != SeverityHigh || !slices.Equal(sigMig.ConflictFiles, []string{migPath}) {
 		t.Fatalf("5898.2: same-path migration hunk conflict = %+v, want SeverityHigh with ConflictFiles=[%s]", sigMig, migPath)
 	}
+	sameBase := func(diff string) string { // disjoint only counts on one known base (5990.1)
+		return strings.Replace(diff, "\n--- a/", "\nindex aaa1111..bbb2222 100644\n--- a/", 1)
+	}
 	if got := DetectOverlap(
 		mkPR(1, 10, []string{migPath}, nil),
 		mkPR(2, 11, []string{migPath}, nil),
-		nil, migDiffA, migDiffDisjoint,
+		nil, sameBase(migDiffA), strings.Replace(sameBase(migDiffDisjoint), "bbb2222", "ccc3333", 1),
 	); got != nil {
 		t.Fatalf("single disjoint migration edit = %+v, want nil", got)
 	}
@@ -1738,6 +1744,46 @@ func TestDetectOverlapCrossBaseSingleFileNeverDropped(t *testing.T) {
 			t.Fatalf("identical final blob across different bases must return nil, got %+v", sig)
 		}
 	})
+}
+
+// 5990.1: GitLab's merge request diffs carry no "index old..new" line, so
+// nothing shows whether two PRs started from the same version of a shared file.
+// Their line numbers can't prove the edits disjoint, so the pair is reported.
+func TestDetectOverlapUnknownBaseBlobsNeverDropped(t *testing.T) {
+	const file = "pkg/service.go"
+	mkPR := func(id int64, num int) PRSummary {
+		return PRSummary{
+			ID: id, Number: num, State: "open", BaseRef: "main",
+			HeadRef: fmt.Sprintf("feat-%d", num), Files: []string{file},
+		}
+	}
+	head := "diff --git a/" + file + " b/" + file + "\n"
+	index := "index aaa1111..bbb2222 100644\n"
+	names := "--- a/" + file + "\n+++ b/" + file + "\n"
+	hunkA := "@@ -18,3 +18,3 @@ func runService() {\n" +
+		" \tprepareContext(oldFlag)\n-\texecutePrimaryWork(oldArg)\n+\texecutePrimaryWork(argA)\n \tfinishContext()\n"
+	// The same edit site, 40 lines further down on a newer base.
+	hunkB := "@@ -58,3 +58,3 @@ func runService() {\n" +
+		" \tprepareContext(newBaseFlag)\n-\texecutePrimaryWork(oldArg)\n+\texecutePrimaryWork(argB)\n \tfinishContext()\n"
+
+	for _, tc := range []struct {
+		name, diffA, diffB string
+		want               bool
+	}{
+		{"neither_side_has_blobs", head + names + hunkA, head + names + hunkB, true},
+		{"one_side_has_blobs", head + index + names + hunkA, head + names + hunkB, true},
+		{"same_known_base_is_disjoint", head + index + names + hunkA, head + "index aaa1111..ccc3333 100644\n" + names + hunkB, false},
+		{"mode_change_has_no_content_to_meet", head + "old mode 100644\nnew mode 100755\n", head + index + names + hunkB, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, d := range [][2]string{{tc.diffA, tc.diffB}, {tc.diffB, tc.diffA}} {
+				sig := DetectOverlap(mkPR(1, 10), mkPR(2, 11), nil, d[0], d[1])
+				if got := sig != nil && slices.Contains(sig.Reasons, ReasonFileOverlap); got != tc.want {
+					t.Fatalf("reported = %v, want %v: %+v", got, tc.want, sig)
+				}
+			}
+		})
+	}
 }
 
 // c11810, 5980.2: both sides ending on the exact same content (or both deleting

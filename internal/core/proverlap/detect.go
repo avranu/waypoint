@@ -184,8 +184,9 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 		// PRs branched from different base versions of the same file (an
 		// intervening base commit may have shifted line numbers or edited a
 		// context line, or the hunks may have only short lines — 5981.2). Never
-		// suppress a single shared non-noise file whose base blobs diverged
-		// unless both PRs leave the file with identical final content.
+		// suppress a single shared non-noise file unless both diffs name the
+		// same base blob (GitLab's name none — 5990.1) or both PRs leave the
+		// file with identical final content.
 		for _, p := range shared {
 			if IsNoisePath(p) {
 				continue
@@ -195,7 +196,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 			if !okA || !okB || filesHaveIdenticalResult(fa, fb) {
 				continue
 			}
-			if !blobsCompatible(fa.oldBlob, fb.oldBlob) {
+			if !sameKnownBase(fa.oldBlob, fb.oldBlob) {
 				hasCrossBaseShared = true
 				break
 			}
@@ -522,6 +523,14 @@ func (s lineSpan) shift(by int) lineSpan {
 	return lineSpan{start: s.start + by, end: s.end + by}
 }
 
+// sameKnownBase reports whether both diffs name their base blob and it is the
+// same one, so their line numbers count in the same file.
+func sameKnownBase(a, b string) bool {
+	return a != "" && b != "" && blobsCompatible(a, b)
+}
+
+// blobsCompatible reports whether two base blobs may be the same: a diff that
+// names none (GitLab's) could be of any base.
 func blobsCompatible(a, b string) bool {
 	if a == "" || b == "" {
 		return true
@@ -596,8 +605,8 @@ func normalizeLine(line string) string {
 // hunk_conflict and focus Stage-1 prompt diff trimming without false positives
 // on copy-pasted code). It cannot prove disjointness when base blobs differ
 // (e.g. an intervening base commit edited a context line or the hunk has only
-// short lines), so DetectOverlap never suppresses a shared non-noise file whose
-// base blobs diverged (5981.2).
+// short lines), so DetectOverlap never suppresses a shared non-noise file unless
+// both diffs name the same base blob (5981.2, 5990.1).
 func alignedSpans(a, b parsedHunk) (sa, sb lineSpan, offset int, ok bool) {
 	minCover := max(min(hunkProximity, len(a.old), len(b.old)), 1)
 	// a.old[i] lies against b.old[i-k].
