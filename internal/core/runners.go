@@ -176,23 +176,30 @@ const FeatureEscalatedModel = "escalated_model"
 // opencode-backed openllms/* jobs and audit helpers (WP-2538).
 const FeatureOpenLLMs = "openllms"
 
+// FeatureGatewayHelpers: the runner's wp can run provider-agnostic OpenLLMs
+// audit helpers through Waypoint server's authenticated OpenLLMs gateway proxy
+// (POST /api/v1/runner/jobs/{id}/gateway/chat) without needing local opencode
+// or local OpenLLMs credentials (WP-2742).
+const FeatureGatewayHelpers = "gateway_helpers"
+
 // FeatureUnreported: the runner's wp honours AgentJob.Unreported by setting
 // WAYPOINT_RUNNER_UNREPORTED so the job's CLI hooks do not report its session
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
 type runnerState struct {
-	mu               sync.Mutex
-	wake             chan struct{}
-	lastEmit         map[int64]time.Time
-	pruned           time.Time
-	capacity         map[int64]RunnerCapacity
-	drainLeases      map[int64]drainLease
-	claimBeforeWrite func(attempt int) // test-only hook before claimRunnerJob enters s.write
+	mu                 sync.Mutex
+	wake               chan struct{}
+	lastEmit           map[int64]time.Time
+	gatewayHelperCalls map[int64]int
+	pruned             time.Time
+	capacity           map[int64]RunnerCapacity
+	drainLeases        map[int64]drainLease
+	claimBeforeWrite   func(attempt int) // test-only hook before claimRunnerJob enters s.write
 }
 
 // drainLease records which runner of an owner currently holds permission to
