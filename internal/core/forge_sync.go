@@ -812,10 +812,10 @@ func (s *Service) DiscoverRepos(ctx context.Context, actor *Actor, forgeID int64
 			return 0, err
 		}
 	}
-	added, _, _ := s.attachRepos(ctx, f, picked, nil)
-	again, failed, err := s.attachRepos(ctx, f, unignored, actor)
-	if err != nil {
-		return 0, invalid("couldn't offer %s again: %s", strings.Join(failed, ", "), PublicError(err))
+	added, _ := s.attachRepos(ctx, f, picked, nil)
+	again, failed := s.attachRepos(ctx, f, unignored, actor)
+	if len(failed) > 0 {
+		return 0, invalid("couldn't offer again: %s", strings.Join(failed, "; "))
 	}
 	return added + again, nil
 }
@@ -837,7 +837,7 @@ func (s *Service) discoverRepos(ctx context.Context, f *Forge) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	added, _, _ := s.attachRepos(ctx, f, repos, nil)
+	added, _ := s.attachRepos(ctx, f, repos, nil)
 	return added, nil
 }
 
@@ -881,21 +881,18 @@ func (s *Service) listRepos(ctx context.Context, f *Forge, follow bool) (pending
 }
 
 // attachRepos attaches each repo, logging and passing over those that fail. It
-// returns how many it attached, which failed and the first failure.
-func (s *Service) attachRepos(ctx context.Context, f *Forge, repos []ForgeRepo, unignoreBy *Actor) (added int, failed []string, first error) {
+// returns how many it attached and, for each that failed, "repo (why)".
+func (s *Service) attachRepos(ctx context.Context, f *Forge, repos []ForgeRepo, unignoreBy *Actor) (added int, failed []string) {
 	for _, r := range repos {
 		g := r.Group
 		if err := s.ensureRepoProjectWith(ctx, f, r.Path, r.ID, &g, unignoreBy); err != nil {
 			s.log.WarnContext(ctx, "auto project", "forge", f.Name, "repo", r.Path, "err", err)
-			failed = append(failed, r.Path)
-			if first == nil {
-				first = err
-			}
+			failed = append(failed, r.Path+" ("+PublicError(err)+")")
 			continue
 		}
 		added++
 	}
-	return added, failed, first
+	return added, failed
 }
 
 type apiComment struct {
