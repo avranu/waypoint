@@ -72,7 +72,7 @@ func TestWP2122OpenLLMsParkedFailsClosedOnCriticalAndHigh(t *testing.T) {
 		e.exec(`UPDATE code_audit_findings SET severity = 'critical' WHERE audit_id = ?`, au3.ID)
 		e.mark(r3, "rejected")
 		res, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("round 3 ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -112,7 +112,7 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 		r2 := e.review("Intentional legacy behavior")
 		e.mark(r2, "rejected")
 		res, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("round 2 ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -208,7 +208,7 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 		e.exec(`UPDATE code_audit_findings SET severity = 'critical' WHERE audit_id = ?`, au2.ID)
 		e.mark(r2, "rejected")
 		res, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("round 2 ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -241,7 +241,7 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 		r2 := e.review("Unchecked legacy claim")
 		e.mark(r2, "rejected")
 		res, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("round 2 ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -264,7 +264,7 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 		r1 := e.review("Disputed auth bypass")
 		e.mark(r1, "rejected")
 		res, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("round 1 ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -295,7 +295,7 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 		r2 := e.review("Disputed auth bypass")
 		e.mark(r2, "rejected")
 		res2, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res2.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res2) {
 			t.Fatalf("round 2 ship = %+v, %v", res2, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -318,7 +318,7 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 		r1 := e.review("Round 1 fixed finding")
 		e.mark(r1, "fixed")
 		res, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("round 1 ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -365,7 +365,7 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 		r2 := e.review("Disputed auth invariant")
 		e.mark(r2, "rejected")
 		res2, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res2.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res2) {
 			t.Fatalf("round 2 ship = %+v, %v", res2, err)
 		}
 		e.stopWith("Waiting for round 2 check.")
@@ -520,7 +520,7 @@ func TestWP2122NonOpenLLMsChatFallbackProviderScoresSynchronously(t *testing.T) 
 		r2 := e.review("Legacy path deliberately preserves old semantics")
 		e.mark(r2, "rejected")
 		res, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("round 2 ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -641,7 +641,7 @@ func TestWP2122NonOpenLLMsChatFallbackProviderScoresSynchronously(t *testing.T) 
 
 		// Queue check on round 2 and have it disagree with a high finding.
 		res2, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res2.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res2) {
 			t.Fatalf("round 2 initial ship = %+v, %v", res2, err)
 		}
 		e.stopWith("Waiting for round 2 check.")
@@ -748,7 +748,7 @@ func TestWP2122NonOpenLLMsChatFallbackProviderScoresSynchronously(t *testing.T) 
 		e.s.LLM = fb
 
 		res, err := e.ship(e.task.Key, ShipPR)
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("round 2 initial ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")

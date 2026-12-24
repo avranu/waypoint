@@ -130,6 +130,42 @@ func TestOptionalNullableAnswerMayBeLeftOut(t *testing.T) {
 	}
 }
 
+func TestAuditSchemaRefersToNullableStrictAndParseable(t *testing.T) {
+	var sch map[string]any
+	if err := json.Unmarshal([]byte(auditSchema), &sch); err != nil {
+		t.Fatal(err)
+	}
+	if probs := strictProblems(sch, "audit"); len(probs) != 0 {
+		t.Fatalf("auditSchema breaks OpenAI strict mode: %v", probs)
+	}
+	for name, raw := range map[string]string{
+		"omitted": `{"summary":"s","findings":[{"title":"t","path":"a.go","line":1,"severity":"high","problem":"p","confirm":"c"}]}`,
+		"null":    `{"summary":"s","findings":[{"title":"t","path":"a.go","line":1,"severity":"high","problem":"p","confirm":"c","refers_to":null}]}`,
+		"empty":   `{"summary":"s","findings":[{"title":"t","path":"a.go","line":1,"severity":"high","problem":"p","confirm":"c","refers_to":""}]}`,
+		"set":     `{"summary":"s","findings":[{"title":"t","path":"a.go","line":1,"severity":"high","problem":"p","confirm":"c","refers_to":"12.3"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkAnswer(sch, json.RawMessage(raw)); err != nil {
+				t.Fatalf("checkAnswer(%s): %v", name, err)
+			}
+			parsed, err := parseAuditAnswer(map[string]any{"structured": json.RawMessage(raw)})
+			if err != nil {
+				t.Fatalf("parseAuditAnswer(%s): %v", name, err)
+			}
+			if len(parsed.Findings) != 1 {
+				t.Fatalf("findings = %d, want 1", len(parsed.Findings))
+			}
+			wantRef := ""
+			if name == "set" {
+				wantRef = "12.3"
+			}
+			if parsed.Findings[0].RefersTo != wantRef {
+				t.Errorf("RefersTo = %q, want %q", parsed.Findings[0].RefersTo, wantRef)
+			}
+		})
+	}
+}
+
 // Every gateway request caps the answer, so a runaway stream ends at the cap.
 func TestGatewayRequestsSendMaxTokens(t *testing.T) {
 	var got []float64

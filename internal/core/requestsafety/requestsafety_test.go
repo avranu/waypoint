@@ -582,7 +582,7 @@ func TestDecideVerdictAndCleanFlags(t *testing.T) {
 		t.Fatalf("rule fallback = %+v", byRules)
 	}
 	byFlags := Decide(nil, ModelAnswer{Flags: []string{"secrets"}}, "m1", now, "hash3")
-	if byFlags.Verdict != VerdictFlagged || byFlags.Reason != "flagged secrets" {
+	if byFlags.Verdict != VerdictFlagged || len(byFlags.Flags) != 1 || byFlags.Flags[0] != "secrets" || byFlags.Reason != "flagged secrets" {
 		t.Fatalf("flag fallback = %+v", byFlags)
 	}
 

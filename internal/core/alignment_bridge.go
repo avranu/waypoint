@@ -379,7 +379,7 @@ func (p *paidGatewayDecider) Decide(ctx context.Context, req decide.Request) (*d
 	}
 	cctx, sink := withUsageSink(ctx)
 	start := time.Now()
-	ans, model, err := p.s.decideGateway(cctx, "alignment", req.State, jqs, false, false)
+	ans, model, err := p.s.decideGateway(cctx, "alignment", req.State, jqs, false)
 	tin, tout := sink.tokens()
 	if err != nil {
 		return nil, err
