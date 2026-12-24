@@ -3599,10 +3599,12 @@ func babysitJobMatchesDecidedAgent(cli string, jobModel, agentModel, finder, bar
 // babysitRoundRejectionQualifies checks whether a pre-WP-2741 own-round
 // rejection (recorded with empty decided_strength) on prID was made by an
 // agent matching a Waypoint babysit runner job active at decidedAt whose
-// configured model/effort meets strength.CompareWithBar against the finding's
-// finder. Fails closed if decidedAgent is empty/mismatched, no matching job
-// exists, any overlapping job has an unranked/weaker model, or the finder
-// cannot be read (WP-2741, Audit #5827.1).
+// effective model/effort (resolved via runnerJobRejecterModel, including
+// spawned-session and served_model alias downgrades) meets
+// strength.CompareWithBar against the finding's finder. Fails closed if
+// decidedAgent is empty/mismatched, no matching job exists, any overlapping
+// job has an unranked/weaker model, or the finder cannot be read (WP-2741,
+// Audit #5827.1, #5983.1).
 //
 // An agent's name can't say which session used it, so what ties such a row to
 // the babysit job is that the job was the only one whose rejection stored no
@@ -3620,26 +3622,27 @@ func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, audi
 		}
 		return false, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT j.input, coalesce(j.created_at, 0)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, j.input
 		FROM runner_jobs j
 		JOIN babysits b ON b.id = j.source_id
 		JOIN code_audits a ON a.pr_id = b.pr_id
-		WHERE a.id = ? AND a.request_key NOT GLOB 'review-round:*'
-			AND b.pr_id = ? AND j.source = ?
+		WHERE a.id = ? AND coalesce(a.request_key, '') NOT GLOB 'review-round:*'
+			AND b.pr_id = ? AND (b.ended_at IS NULL OR b.ended_at >= ?)
+			AND j.source = ? AND j.kind = ?
 			AND j.started_at IS NOT NULL AND j.started_at <= ?
 			AND (j.finished_at >= ? OR (j.finished_at IS NULL AND j.state = 'running'))`,
-		auditID, prID, babysitSource, decidedAt, decidedAt)
+		auditID, prID, decidedAt, babysitSource, JobAgent, decidedAt, decidedAt)
 	if err != nil {
 		return false, err
 	}
 	type jobRec struct {
-		raw       string
-		createdAt int64
+		id  int64
+		raw string
 	}
 	var jobs []jobRec
 	for rows.Next() {
 		var jr jobRec
-		if err := rows.Scan(&jr.raw, &jr.createdAt); err != nil {
+		if err := rows.Scan(&jr.id, &jr.raw); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
@@ -3655,15 +3658,14 @@ func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, audi
 	agentModel := parseRejecterModelAt(ctx, s.db.R, decidedAgent, "", decidedAt)
 	matched := 0
 	for _, jr := range jobs {
-		var in struct{ CLI, Model, Effort string }
+		var in struct{ CLI string }
 		if err := json.Unmarshal([]byte(jr.raw), &in); err != nil {
 			return false, nil
 		}
-		jobAt := jr.createdAt
-		if jobAt == 0 {
-			jobAt = decidedAt
+		jobModel, err := runnerJobRejecterModel(ctx, s.db.R, jr.id, decidedAt)
+		if err != nil {
+			return false, err
 		}
-		jobModel := parseRejecterModelAt(ctx, s.db.R, in.Model, in.Effort, jobAt)
 		verdict, _ := strength.CompareWithBar(jobModel, finder, bar)
 		if verdict == strength.Weaker {
 			return false, nil

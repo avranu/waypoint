@@ -272,23 +272,169 @@ func currentVersion(m strength.Model) strength.Model {
 	return m
 }
 
-func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort string, createdAt int64, err error) {
-	var input string
-	err = q.QueryRowContext(ctx, `SELECT input, created_at FROM runner_jobs WHERE id = ?`, jobID).Scan(&input, &createdAt)
+type runnerJobSpec struct {
+	model       string
+	effort      string
+	servedModel string
+	createdAt   int64
+	finishedAt  int64
+}
+
+func runnerJobModel(ctx context.Context, q queryer, jobID int64) (runnerJobSpec, error) {
+	var input, result string
+	var createdAt, finishedAt int64
+	err := q.QueryRowContext(ctx, `SELECT coalesce(input, ''), coalesce(result, ''), coalesce(created_at, 0), coalesce(finished_at, 0) FROM runner_jobs WHERE id = ?`, jobID).
+		Scan(&input, &result, &createdAt, &finishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", 0, nil
+		return runnerJobSpec{}, nil
 	}
 	if err != nil {
-		return "", "", 0, err
+		return runnerJobSpec{}, err
 	}
-	if input == "" {
-		return "", "", createdAt, nil
+	spec := runnerJobSpec{createdAt: createdAt, finishedAt: finishedAt}
+	if input != "" {
+		var in struct{ Model, Effort string }
+		if err := json.Unmarshal([]byte(input), &in); err != nil {
+			return runnerJobSpec{}, fmt.Errorf("runner job %d's input: %w", jobID, err)
+		}
+		spec.model = strings.TrimSpace(in.Model)
+		spec.effort = strings.TrimSpace(in.Effort)
 	}
-	var in struct{ Model, Effort string }
-	if err := json.Unmarshal([]byte(input), &in); err != nil {
-		return "", "", createdAt, fmt.Errorf("runner job %d's input: %w", jobID, err)
+	if result != "" {
+		var res struct {
+			ServedModel string `json:"served_model"`
+		}
+		if json.Unmarshal([]byte(result), &res) == nil {
+			spec.servedModel = strings.TrimSpace(res.ServedModel)
+		}
 	}
-	return strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort), createdAt, nil
+	return spec, nil
+}
+
+type sessionModelCand struct {
+	model string
+	atMS  int64
+}
+
+// sessionModelCandidates collects every model recorded for sessionID across
+// agent_sessions, session_observed, and (when allowUnanchoredSnapshots is true
+// or a model was already established in the first two) session_snapshots.
+func sessionModelCandidates(ctx context.Context, q queryer, sessionID int64, allowUnanchoredSnapshots bool) ([]sessionModelCand, error) {
+	var sessModel string
+	var sessStarted int64
+	err := q.QueryRowContext(ctx, `SELECT model, started_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&sessModel, &sessStarted)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	var candidates []sessionModelCand
+	if m := strings.TrimSpace(sessModel); m != "" {
+		candidates = append(candidates, sessionModelCand{model: m, atMS: sessStarted})
+	}
+	rows, err := q.QueryContext(ctx, `SELECT value, at FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var m string
+		var at int64
+		if err := rows.Scan(&m, &at); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if m = strings.TrimSpace(m); m != "" {
+			candidates = append(candidates, sessionModelCand{model: m, atMS: at})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	// Only include session_snapshots.model for an empty-model session once a
+	// model has been established in agent_sessions or session_observed, so an
+	// unvalidated snapshot cannot grant rejection authority while a weaker
+	// snapshot still lowers rank (including downgrading a bare job alias).
+	if len(candidates) > 0 || allowUnanchoredSnapshots {
+		srows, err := q.QueryContext(ctx, `SELECT model, at FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		for srows.Next() {
+			var m string
+			var at int64
+			if err := srows.Scan(&m, &at); err != nil {
+				_ = srows.Close()
+				return nil, err
+			}
+			if m = strings.TrimSpace(m); m != "" {
+				candidates = append(candidates, sessionModelCand{model: m, atMS: at})
+			}
+		}
+		if err := srows.Err(); err != nil {
+			_ = srows.Close()
+			return nil, err
+		}
+		if err := srows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return candidates, nil
+}
+
+// sessionWeakestEffort returns the weakest valid effort recorded for sessionID
+// across session_observed and session_snapshots, or "" when none is recorded.
+func sessionWeakestEffort(ctx context.Context, q queryer, sessionID int64) (string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'effort' AND value != ''
+		UNION ALL
+		SELECT effort FROM session_snapshots WHERE session_id = ? AND effort IS NOT NULL AND effort != ''`, sessionID, sessionID)
+	if err != nil {
+		return "", err
+	}
+	var effort string
+	for rows.Next() {
+		var e string
+		if err := rows.Scan(&e); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		effort = weakerEffort(effort, e)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return "", err
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	return effort, nil
+}
+
+// spawnedJobSessions returns all session IDs linked to jobID via
+// agent_sessions.spawned_by_job.
+func spawnedJobSessions(ctx context.Context, q queryer, jobID int64) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id FROM agent_sessions WHERE spawned_by_job = ? ORDER BY id`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // rejecterModel is the model and effort the actor runs as: a runner job's own
@@ -297,167 +443,154 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // and (once a model has been established in those) session_snapshots so a
 // session cannot spoof a stronger model via hooks or unvalidated snapshots
 // before rejecting findings (WP-2036, WP-2335). When a runner job requested a
-// bare alias (such as "sonnet") and its session recorded a concrete older
-// version (such as "claude-sonnet-5-5"), the weaker concrete version wins
-// (WP-2677).
+// bare alias (such as "sonnet") and its session(s) or recorded served_model
+// observed a concrete older version or weaker effort (such as
+// "claude-sonnet-5-5"), the weaker concrete version wins (WP-2677, Audit
+// #5983.1).
 func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model, error) {
-	var model, effort string
-	var modelAt int64
-	if actor.RunnerJob != 0 {
-		var err error
-		model, effort, modelAt, err = runnerJobModel(ctx, q, actor.RunnerJob)
+	return resolveRejecterModel(ctx, q, actor.RunnerJob, actor.Session, 0)
+}
+
+// runnerJobRejecterModel resolves a runner job's effective strength.Model using
+// the same downgrade rules as rejecterModel (input model/effort at created_at,
+// falling back to fallbackAtMS when created_at is 0, downgraded by any weaker
+// concrete version or effort recorded on spawned sessions or result.served_model)
+// (WP-2677, WP-2741, Audit #5983.1).
+func runnerJobRejecterModel(ctx context.Context, q queryer, jobID, fallbackAtMS int64) (strength.Model, error) {
+	return resolveRejecterModel(ctx, q, jobID, 0, fallbackAtMS)
+}
+
+func resolveRejecterModel(ctx context.Context, q queryer, jobID, sessionID, fallbackJobAt int64) (strength.Model, error) {
+	var model, effort, servedModel string
+	var modelAt, servedAt int64
+	if jobID != 0 {
+		spec, err := runnerJobModel(ctx, q, jobID)
 		if err != nil {
 			return strength.Model{}, err
 		}
+		model, effort, servedModel = spec.model, spec.effort, spec.servedModel
+		modelAt, servedAt = spec.createdAt, spec.finishedAt
 	}
-	if actor.Session != 0 {
-		var sessModel string
+	if sessionID != 0 {
 		var spawnedBy sql.NullInt64
-		var sessStarted int64
-		err := q.QueryRowContext(ctx, `SELECT model, spawned_by_job, started_at FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessModel, &spawnedBy, &sessStarted)
+		err := q.QueryRowContext(ctx, `SELECT spawned_by_job FROM agent_sessions WHERE id = ?`, sessionID).Scan(&spawnedBy)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return strength.Model{}, err
 		}
-		if spawnedBy.Valid && spawnedBy.Int64 != 0 && (model == "" || effort == "") {
-			jm, je, jat, err := runnerJobModel(ctx, q, spawnedBy.Int64)
-			if err != nil {
-				return strength.Model{}, err
+		if spawnedBy.Valid && spawnedBy.Int64 != 0 {
+			if jobID == 0 {
+				jobID = spawnedBy.Int64
 			}
-			if model == "" {
-				model = jm
-				modelAt = jat
-			}
-			if effort == "" {
-				effort = je
-			}
-		}
-		locked := false
-		if model == "" {
-			// A non-Claude session that stopped before any model was known
-			// stays unknown, whatever was claimed for it later (WP-2228).
-			// Claude sessions are never locked (recordObserved, WP-2335).
-			if locked, err = found(q.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, actor.Session)); err != nil {
-				return strength.Model{}, err
-			}
-		}
-		// Collect session model candidates when either no job model is set or
-		// the job model is an unversioned alias that a concrete session model
-		// may downgrade (e.g. an older runner running 5.5 for bare "sonnet").
-		jobAliasOnly := model != "" && strength.Parse(model, "").Major == 0 && strength.Parse(model, "").Known()
-		if (model == "" && !locked) || jobAliasOnly {
-			type candRec struct {
-				model string
-				atMS  int64
-			}
-			var candidates []candRec
-			if m := strings.TrimSpace(sessModel); m != "" {
-				candidates = append(candidates, candRec{model: m, atMS: sessStarted})
-			}
-			rows, err := q.QueryContext(ctx, `SELECT value, at FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''`, actor.Session)
-			if err != nil {
-				return strength.Model{}, err
-			}
-			for rows.Next() {
-				var m string
-				var at int64
-				if err := rows.Scan(&m, &at); err != nil {
-					_ = rows.Close()
-					return strength.Model{}, err
-				}
-				if m = strings.TrimSpace(m); m != "" {
-					candidates = append(candidates, candRec{model: m, atMS: at})
-				}
-			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
-				return strength.Model{}, err
-			}
-			_ = rows.Close()
-			// Only include session_snapshots.model once a model has been
-			// established in agent_sessions or session_observed, so an
-			// unvalidated snapshot cannot grant rejection authority to an
-			// empty-model session while a weaker snapshot still lowers rank.
-			if len(candidates) > 0 {
-				srows, err := q.QueryContext(ctx, `SELECT model, at FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session)
+			if model == "" || effort == "" || servedModel == "" {
+				spec, err := runnerJobModel(ctx, q, spawnedBy.Int64)
 				if err != nil {
 					return strength.Model{}, err
 				}
-				for srows.Next() {
-					var m string
-					var at int64
-					if err := srows.Scan(&m, &at); err != nil {
-						_ = srows.Close()
-						return strength.Model{}, err
-					}
-					if m = strings.TrimSpace(m); m != "" {
-						candidates = append(candidates, candRec{model: m, atMS: at})
-					}
+				if model == "" {
+					model = spec.model
+					modelAt = spec.createdAt
 				}
-				if err := srows.Err(); err != nil {
-					_ = srows.Close()
-					return strength.Model{}, err
+				if effort == "" {
+					effort = spec.effort
 				}
-				_ = srows.Close()
-			}
-			if len(candidates) > 0 {
-				if jobAliasOnly {
-					jobParsed := resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), modelAt)
-					jobParsed.Effort = weakerEffort(jobParsed.Effort, effort)
-					best := jobParsed
-					for _, c := range candidates {
-						raw := strength.Parse(c.model, "")
-						if raw.Major <= 0 || raw.Family != jobParsed.Family {
-							continue
-						}
-						cand := resolveStrengthAtQ(ctx, q, raw, c.atMS)
-						cand.Effort = weakerEffort(cand.Effort, effort)
-						if weakerRejecter(cand, best) {
-							best = cand
-							model = c.model
-							modelAt = c.atMS
-						}
-					}
-				} else {
-					weakest := resolveStrengthAtQ(ctx, q, strength.Parse(candidates[0].model, ""), candidates[0].atMS)
-					weakestAt := candidates[0].atMS
-					for _, c := range candidates[1:] {
-						parsed := resolveStrengthAtQ(ctx, q, strength.Parse(c.model, ""), c.atMS)
-						if weakerRejecter(parsed, weakest) {
-							weakest = parsed
-							weakestAt = c.atMS
-						}
-					}
-					model = weakest.Name
-					modelAt = weakestAt
+				if servedModel == "" {
+					servedModel = spec.servedModel
+					servedAt = spec.finishedAt
 				}
 			}
 		}
-		if effort == "" {
-			rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'effort' AND value != ''
-				UNION ALL
-				SELECT effort FROM session_snapshots WHERE session_id = ? AND effort IS NOT NULL AND effort != ''`, actor.Session, actor.Session)
+	}
+	if model != "" {
+		if modelAt == 0 && fallbackJobAt != 0 {
+			modelAt = fallbackJobAt
+		}
+		var sessionIDs []int64
+		if sessionID != 0 {
+			sessionIDs = append(sessionIDs, sessionID)
+		}
+		if jobID != 0 {
+			spawned, err := spawnedJobSessions(ctx, q, jobID)
 			if err != nil {
 				return strength.Model{}, err
 			}
-			bestIdx := -1
-			for rows.Next() {
-				var e string
-				if err := rows.Scan(&e); err != nil {
-					_ = rows.Close()
-					return strength.Model{}, err
-				}
-				e = strings.ToLower(strings.TrimSpace(e))
-				if idx := slices.Index(strength.Efforts, e); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
-					bestIdx = idx
-					effort = e
+			for _, sid := range spawned {
+				if !slices.Contains(sessionIDs, sid) {
+					sessionIDs = append(sessionIDs, sid)
 				}
 			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
+		}
+		for _, sid := range sessionIDs {
+			se, err := sessionWeakestEffort(ctx, q, sid)
+			if err != nil {
 				return strength.Model{}, err
 			}
-			_ = rows.Close()
+			effort = weakerEffort(effort, se)
 		}
+		rawJob := strength.Parse(model, "")
+		jobAliasOnly := rawJob.Major == 0 && rawJob.Known()
+		best := parseRejecterModelAt(ctx, q, model, effort, modelAt)
+		if jobAliasOnly {
+			for _, sid := range sessionIDs {
+				candidates, err := sessionModelCandidates(ctx, q, sid, true)
+				if err != nil {
+					return strength.Model{}, err
+				}
+				for _, c := range candidates {
+					raw := strength.Parse(c.model, "")
+					if raw.Major <= 0 || raw.Family != rawJob.Family {
+						continue
+					}
+					cand := parseRejecterModelAt(ctx, q, c.model, effort, c.atMS)
+					if weakerRejecter(cand, best) {
+						best = cand
+					}
+				}
+			}
+		}
+		if servedModel != "" {
+			sAt := servedAt
+			if sAt == 0 {
+				sAt = modelAt
+			}
+			cand := parseRejecterModelAt(ctx, q, servedModel, effort, sAt)
+			if weakerRejecter(cand, best) {
+				best = cand
+			}
+		}
+		return best, nil
+	}
+	if sessionID != 0 {
+		// A non-Claude session that stopped before any model was known
+		// stays unknown, whatever was claimed for it later (WP-2228).
+		// Claude sessions are never locked (recordObserved, WP-2335).
+		locked, err := found(q.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, sessionID))
+		if err != nil {
+			return strength.Model{}, err
+		}
+		if !locked {
+			candidates, err := sessionModelCandidates(ctx, q, sessionID, false)
+			if err != nil {
+				return strength.Model{}, err
+			}
+			if len(candidates) > 0 {
+				weakest := resolveStrengthAtQ(ctx, q, strength.Parse(candidates[0].model, ""), candidates[0].atMS)
+				weakestAt := candidates[0].atMS
+				for _, c := range candidates[1:] {
+					parsed := resolveStrengthAtQ(ctx, q, strength.Parse(c.model, ""), c.atMS)
+					if weakerRejecter(parsed, weakest) {
+						weakest = parsed
+						weakestAt = c.atMS
+					}
+				}
+				model = weakest.Name
+				modelAt = weakestAt
+			}
+		}
+		se, err := sessionWeakestEffort(ctx, q, sessionID)
+		if err != nil {
+			return strength.Model{}, err
+		}
+		effort = weakerEffort(effort, se)
 	}
 	return parseRejecterModelAt(ctx, q, model, effort, modelAt), nil
 }
