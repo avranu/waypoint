@@ -28,6 +28,16 @@ async function run(width, scheme) {
       if (r.status() >= 300) throw new Error(`${m} ${p}: ${r.status()} ${t}`);
       try { return JSON.parse(t); } catch { return t; }
     });
+  // The task's relations, once done() accepts them or after 15s. Polled from
+  // here: page.waitForFunction doesn't wait for an async predicate, as the
+  // promise it returns is already truthy.
+  const relationsWhen = async (k, done) => {
+    for (const end = Date.now() + 15000; ; ) {
+      const rels = (await api("GET", `/issues/${k}`)).relations ?? [];
+      if (done(rels) || Date.now() > end) return rels;
+      await page.waitForTimeout(100);
+    }
+  };
   await page.goto(base + "/login");
   await page.getByLabel("Username or email").fill("robin");
   await page.getByLabel("Password").fill("correct horse battery");
@@ -61,8 +71,8 @@ async function run(width, scheme) {
   ok(!(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)), `${tag} no sideways scroll in the form`);
   await box.fill("Export the board");
   await page.getByRole("listbox", { name: "Matching tasks" }).getByRole("option", { name: new RegExp("Export the board to CSV") }).click();
-  await page.getByText("Follows up on", { exact: true }).first().waitFor();
-  let rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
+  // Not the text "Follows up on": the form's kind picker already shows it.
+  let rels = await relationsWhen(later.key, (all) => all.some((r) => r.issue.key === first.key));
   ok(rels.some((r) => r.kind === "follows" && r.subkind === "fix" && r.issue.key === first.key && r.basis === "person"), `${tag} the form adds a fix: ${JSON.stringify(rels.map((r) => [r.kind, r.subkind, r.basis]))}`);
   ok(await box.isVisible(), `${tag} the add box stays open after adding`);
   await page.getByText("fix", { exact: true }).locator("visible=true").first().waitFor({ timeout: 5000 }).catch(() => {});
@@ -70,22 +80,14 @@ async function run(width, scheme) {
 
   await box.fill(`fix ${extra.key}`);
   await page.keyboard.press("Enter");
-  await page.waitForFunction(async ([b, k, x]) => {
-    const o = await (await fetch(`${b}/api/v1/issues/${k}`)).json();
-    return (o.relations ?? []).some((r) => r.issue.key === x);
-  }, [base, later.key, extra.key]);
-  rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
+  rels = await relationsWhen(later.key, (all) => all.some((r) => r.issue.key === extra.key));
   ok(rels.some((r) => r.kind === "follows" && r.subkind === "fix" && r.issue.key === extra.key && r.basis === "person"), `${tag} typing "fix KEY" adds a fix: ${JSON.stringify(rels.map((r) => [r.kind, r.subkind, r.issue.key]))}`);
   ok(await box.isVisible(), `${tag} the add box stays open after typing one`);
   await page.waitForFunction(() => /^fix\s*$/i.test(document.querySelector('[aria-label="Task to relate"]')?.value ?? "x"));
   ok(true, `${tag} the relation words are kept and the rest cleared`);
   await box.fill(`fixed by ${simple.key}`);
   await page.keyboard.press("Enter");
-  await page.waitForFunction(async ([b, k, x]) => {
-    const o = await (await fetch(`${b}/api/v1/issues/${k}`)).json();
-    return (o.relations ?? []).some((r) => r.issue.key === x);
-  }, [base, later.key, simple.key]);
-  rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
+  rels = await relationsWhen(later.key, (all) => all.some((r) => r.issue.key === simple.key));
   ok(rels.some((r) => r.kind === "followed_by" && r.subkind === "fix" && r.issue.key === simple.key), `${tag} "fixed by KEY" adds a followed-by fix`);
   await box.fill("blocks board");
   const list = page.getByRole("listbox", { name: "Matching tasks" });
@@ -97,11 +99,7 @@ async function run(width, scheme) {
   await page.keyboard.press("ArrowDown");
   const picked = (await list.getByRole("option", { selected: true }).innerText()).match(/[A-Z]+-\d+/)[0];
   await page.keyboard.press("Enter");
-  await page.waitForFunction(async ([b, k, x]) => {
-    const o = await (await fetch(`${b}/api/v1/issues/${k}`)).json();
-    return (o.relations ?? []).some((r) => r.kind === "blocks" && r.issue.key === x);
-  }, [base, later.key, picked]);
-  rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
+  rels = await relationsWhen(later.key, (all) => all.some((r) => r.kind === "blocks" && r.issue.key === picked));
   ok(picked !== top && !rels.some((r) => r.kind === "blocks" && r.issue.key === top), `${tag} Enter after an arrow adds the highlighted ${picked}, not the top ${top}`);
   for (const r of rels.filter((r) => r.kind === "blocks")) await api("DELETE", `/issues/${later.key}/relations/${r.id}`);
   await page.keyboard.press("Escape");
