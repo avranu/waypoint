@@ -209,6 +209,10 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := lastingInstall(hookExe(), res.path); err != nil && res.changed {
+			p.hooksSkip = err.Error()
+			break
+		}
 		p.hooks, p.hooksPath, p.noPrompts = true, res.path, res.noPrompts
 		switch {
 		case !res.changed:
@@ -231,6 +235,9 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 				continue
 			}
 			res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), NoPrompts: f.noPrompts, KeepNoPrompts: true, DryRun: true})
+			if err == nil && res.Changed {
+				err = lastingInstall(hookExe(), res.Path)
+			}
 			if err != nil {
 				p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: path, state: "skip", err: err.Error()})
 				continue

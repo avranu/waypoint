@@ -663,10 +663,10 @@ func (c *cli) recordHooks(settingsPath string, res hookInstallResult, exe string
 }
 
 // refreshHooks brings hooks that an older wp installed (or that run a wp
-// at another path) up to date, from inside a hook: quietly, at most once a
+// that is gone) up to date, from inside a hook: quietly, at most once a
 // day, keeping --no-prompts, and only in a settings file that has our
 // hooks. It never fails, does nothing for a temporary build, and never
-// moves the hooks off a wp that is still there.
+// moves the hooks off a wp that can still be run.
 func (c *cli) refreshHooks() {
 	defer func() { _ = recover() }()
 	exe := hookExe()
@@ -681,6 +681,20 @@ func (c *cli) refreshHooks() {
 		return
 	}
 	var path string
+	if h := c.state.Hooks; h != nil {
+		path = h.Settings
+	}
+	if path == "" {
+		var err error
+		if path, err = claudeSettingsPath(); err != nil {
+			return
+		}
+	}
+	// Before the day's try is claimed, so that it is still there to make
+	// once the other wp is gone.
+	if runsAnotherWp(path, exe) {
+		return
+	}
 	claimed := false
 	_ = c.updateState(func(s *State) {
 		if !due(s.Hooks) {
@@ -690,18 +704,9 @@ func (c *cli) refreshHooks() {
 			s.Hooks = &hooksInstalled{}
 		}
 		s.Hooks.Tried = time.Now()
-		path, claimed = s.Hooks.Settings, true
+		claimed = true
 	})
 	if !claimed {
-		return
-	}
-	if path == "" {
-		var err error
-		if path, err = claudeSettingsPath(); err != nil {
-			return
-		}
-	}
-	if runsAnotherWp(path, exe) {
 		return
 	}
 	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, keepNoPrompts: true, onlyIfInstalled: true})

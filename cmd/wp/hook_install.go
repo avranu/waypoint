@@ -54,6 +54,16 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		return
 	}
 	var path string
+	if h := c.state.HarnessHooks[name]; h != nil {
+		path = h.Settings
+	}
+	if path == "" {
+		home, _ := os.UserHomeDir()
+		path = adapter.ConfigPath(home, os.Getenv)
+	}
+	if path == "" || runsAnotherWp(path, exe) {
+		return
+	}
 	claimed := false
 	_ = c.updateState(func(s *State) {
 		if s.HarnessHooks == nil {
@@ -66,16 +76,9 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 			s.HarnessHooks[name] = &hooksInstalled{}
 		}
 		s.HarnessHooks[name].Tried = time.Now()
-		path, claimed = s.HarnessHooks[name].Settings, true
+		claimed = true
 	})
 	if !claimed {
-		return
-	}
-	if path == "" {
-		home, _ := os.UserHomeDir()
-		path = adapter.ConfigPath(home, os.Getenv)
-	}
-	if path == "" || runsAnotherWp(path, exe) {
 		return
 	}
 	res, err := installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
