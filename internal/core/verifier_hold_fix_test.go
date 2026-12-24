@@ -829,7 +829,7 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			}
 		})
 
-		t.Run("legacy babysit fallback downgrades bare alias job via spawned session observations and served_model", func(t *testing.T) {
+		t.Run("legacy babysit fallback downgrades bare alias job via its session observations and served_model", func(t *testing.T) {
 			be, pr, _ := setupCarried(t)
 			vid := insertVerifyAudit(t, be, pr, "claude-sonnet-5-6", "", "confirmed")
 			b := be.babysit()
@@ -842,7 +842,8 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			endMS := t56.Add(3 * time.Minute).UnixMilli()
 
 			// 1. Audit #5983.1: bare "sonnet" job (resolves to 5.6 via alias history)
-			// whose spawned session observed older concrete claude-sonnet-5-5 must
+			// whose session (linked by runner_job, as a
+			// babysit round's is) observed older concrete claude-sonnet-5-5 must
 			// downgrade to 5.5 and fail closed against a claude-sonnet-5-6 finder.
 			jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
 				VALUES (?, 'agent', '{"cli":"claude","model":"sonnet","effort":"high"}', 'done', ?, ?, 3600, ?, ?, ?)`,
@@ -851,7 +852,7 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 				t.Fatal(err)
 			}
 			jobID, _ := jres.LastInsertId()
-			sres, err := be.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, spawned_by_job, started_at, last_seen_at)
+			sres, err := be.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, runner_job, started_at, last_seen_at)
 				VALUES (?, 'dev', 'cli-babysit-55', '', ?, ?, ?)`,
 				be.admin.User.ID, jobID, startMS, endMS)
 			if err != nil {
@@ -865,14 +866,14 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 					evidence = 'guard.go:237', decided_at = %d
 				WHERE audit_id = %d AND ordinal = 1`, decidedMS, vid))
 			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("bare sonnet job with spawned session observing claude-sonnet-5-5 falsely cleared verify hold: %q", r)
+				t.Fatalf("bare sonnet job with job session observing claude-sonnet-5-5 falsely cleared verify hold: %q", r)
 			}
 
 			// 2. Same job when spawned session observed claude-sonnet-5-6 (matching finder)
 			// clears the hold.
 			be.exec(fmt.Sprintf(`UPDATE session_observed SET value = 'claude-sonnet-5-6' WHERE session_id = %d`, sessID))
 			if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("bare sonnet job with spawned session observing claude-sonnet-5-6 failed to clear verify hold: %q", r)
+				t.Fatalf("bare sonnet job with job session observing claude-sonnet-5-6 failed to clear verify hold: %q", r)
 			}
 
 			// 3. Weaker effort observed on the spawned session (both model suffix and
@@ -880,23 +881,33 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			be.exec(fmt.Sprintf(`UPDATE code_audits SET model = 'claude-sonnet-5-6-high' WHERE id = %d`, vid))
 			be.exec(fmt.Sprintf(`UPDATE session_observed SET value = 'claude-sonnet-5-6-medium' WHERE session_id = %d`, sessID))
 			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("bare sonnet job with spawned session observing claude-sonnet-5-6-medium falsely cleared high-effort hold: %q", r)
+				t.Fatalf("bare sonnet job with job session observing claude-sonnet-5-6-medium falsely cleared high-effort hold: %q", r)
 			}
 			be.exec(fmt.Sprintf(`UPDATE session_observed SET value = 'claude-sonnet-5-6' WHERE session_id = %d`, sessID))
 			be.exec(fmt.Sprintf(`INSERT INTO session_observed(session_id, at, kind, value, source) VALUES (%d, %d, 'effort', 'medium', 'hook')`, sessID, decidedMS))
 			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("bare sonnet job with spawned session observing medium effort falsely cleared high-effort hold: %q", r)
+				t.Fatalf("bare sonnet job with job session observing medium effort falsely cleared high-effort hold: %q", r)
 			}
+
+			// Audit #5989.1: once someone else takes the session over (runner_job
+			// follows them), the job's result.session_id still ties it to the job.
+			be.exec(fmt.Sprintf(`UPDATE agent_sessions SET runner_job = NULL WHERE id = %d`, sessID))
+			be.exec(fmt.Sprintf(`UPDATE runner_jobs SET result = '{"session_id":"cli-babysit-55"}' WHERE id = %d`, jobID))
+			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+				t.Fatalf("session linked only by result.session_id falsely cleared high-effort hold: %q", r)
+			}
+			be.exec(fmt.Sprintf(`UPDATE runner_jobs SET result = NULL WHERE id = %d`, jobID))
+			be.exec(fmt.Sprintf(`UPDATE agent_sessions SET runner_job = %d WHERE id = %d`, jobID, sessID))
 
 			// 4. Snapshot-only downgrade on a bare alias job still downgrades.
 			be.exec(fmt.Sprintf(`DELETE FROM session_observed WHERE session_id = %d`, sessID))
 			be.exec(fmt.Sprintf(`UPDATE code_audits SET model = 'claude-sonnet-5-6' WHERE id = %d`, vid))
 			be.exec(fmt.Sprintf(`INSERT INTO session_snapshots(session_id, at, trigger_event, model) VALUES (%d, %d, 'SessionStart', 'claude-sonnet-5-5')`, sessID, decidedMS))
 			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("bare sonnet job with spawned session snapshot claude-sonnet-5-5 falsely cleared verify hold: %q", r)
+				t.Fatalf("bare sonnet job with job session snapshot claude-sonnet-5-5 falsely cleared verify hold: %q", r)
 			}
 
-			// 5. Headless done babysit job with NO spawned session, whose result.served_model
+			// 5. Headless done babysit job with NO session, whose result.served_model
 			// recorded older concrete claude-sonnet-5-5, must also fail closed.
 			be.exec(fmt.Sprintf(`DELETE FROM agent_sessions WHERE id = %d`, sessID))
 			be.exec(fmt.Sprintf(`UPDATE runner_jobs SET result = '{"served_model":"claude-sonnet-5-5"}' WHERE id = %d`, jobID))
@@ -915,7 +926,7 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			}
 		})
 
-		t.Run("live runner-job rejection without X-Waypoint-Session still downgrades bare alias via spawned session", func(t *testing.T) {
+		t.Run("live runner-job rejection without X-Waypoint-Session still downgrades bare alias via its hook-linked session", func(t *testing.T) {
 			be, pr, _ := setupCarried(t)
 			vid := insertVerifyAudit(t, be, pr, "claude-sonnet-5-6", "", "confirmed")
 			b := be.babysit()
@@ -932,18 +943,19 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			}
 			jobID, _ := jres.LastInsertId()
 			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = %d WHERE pr_id = %d`, jobID, pr.ID))
-			sres, err := be.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, spawned_by_job, started_at, last_seen_at)
-				VALUES (?, 'dev', 'cli-live-job-only', '', ?, ?, ?)`,
-				be.admin.User.ID, jobID, startMS, startMS)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sessID, _ := sres.LastInsertId()
-			be.exec(fmt.Sprintf(`INSERT INTO session_observed(session_id, at, kind, value, source) VALUES (%d, %d, 'model', 'claude-sonnet-5-5', 'hook')`, sessID, startMS))
-
-			// Actor authenticates via RunnerJob token without Session set (Session == 0).
+			// The round's session is linked as production links it: by the hooks
+			// its job token posts (agent_sessions.runner_job, Audit #5989.1).
 			round := *be.admin
 			round.Agent, round.RunnerJob, round.Session = "anthropic/sonnet", jobID, 0
+			if _, err := be.s.SessionHook(be.ctx, &round, []HookEvent{{Event: "SessionStart", SessionID: "cli-live-job-only", Machine: "dev", CLI: "claude", Model: "claude-sonnet-5-5"}}); err != nil {
+				t.Fatal(err)
+			}
+			var linked, spawned int
+			if err := be.s.db.R.QueryRow(`SELECT coalesce(runner_job, 0), coalesce(spawned_by_job, 0) FROM agent_sessions WHERE cli_id = 'cli-live-job-only'`).Scan(&linked, &spawned); err != nil || int64(linked) != jobID || spawned != 0 {
+				t.Fatalf("hook-linked session: runner_job = %d, spawned_by_job = %d (%v)", linked, spawned, err)
+			}
+
+			// Actor authenticates via RunnerJob token without Session set (Session == 0).
 			if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
 				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Duplicate", Evidence: "guard.go:237",
 			}); err != nil {
@@ -962,7 +974,7 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
 				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Duplicate", Evidence: "guard.go:237",
 			}); err == nil || !strings.Contains(err.Error(), "sonnet 5.5") {
-				t.Fatalf("non-own-round RunnerJob rejection without Session bypassed spawned-session downgrade: err = %v", err)
+				t.Fatalf("non-own-round RunnerJob rejection without Session bypassed job-session downgrade: err = %v", err)
 			}
 		})
 	})

@@ -411,10 +411,18 @@ func sessionWeakestEffort(ctx context.Context, q queryer, sessionID int64) (stri
 	return effort, nil
 }
 
-// spawnedJobSessions returns all session IDs linked to jobID via
-// agent_sessions.spawned_by_job.
-func spawnedJobSessions(ctx context.Context, q queryer, jobID int64) ([]int64, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id FROM agent_sessions WHERE spawned_by_job = ? ORDER BY id`, jobID)
+// runnerJobSessions returns the sessions jobID ran. A start_session job's is
+// tied by agent_sessions.spawned_by_job. An agent job's (a babysit round) is
+// tied by agent_sessions.runner_job, set by the hooks its token posts, and,
+// once a person or a later job has taken the session over, by the session_id
+// in the job's result (Audit #5989.1).
+func runnerJobSessions(ctx context.Context, q queryer, jobID int64) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id FROM agent_sessions WHERE spawned_by_job = ?
+		UNION
+		SELECT s.id FROM runner_jobs j JOIN agent_sessions s ON s.user_id = j.owner_id
+		WHERE j.id = ? AND (s.runner_job = j.id
+			OR s.cli_id = CASE WHEN json_valid(j.result) THEN nullif(json_extract(j.result, '$.session_id'), '') END)
+		ORDER BY 1`, jobID, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -454,8 +462,8 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 // runnerJobRejecterModel resolves a runner job's effective strength.Model using
 // the same downgrade rules as rejecterModel (input model/effort at created_at,
 // falling back to fallbackAtMS when created_at is 0, downgraded by any weaker
-// concrete version or effort recorded on spawned sessions or result.served_model)
-// (WP-2677, WP-2741, Audit #5983.1).
+// concrete version or effort recorded on the job's sessions (runnerJobSessions)
+// or result.served_model) (WP-2677, WP-2741, Audit #5983.1).
 func runnerJobRejecterModel(ctx context.Context, q queryer, jobID, fallbackAtMS int64) (strength.Model, error) {
 	return resolveRejecterModel(ctx, q, jobID, 0, fallbackAtMS)
 }
@@ -509,11 +517,11 @@ func resolveRejecterModel(ctx context.Context, q queryer, jobID, sessionID, fall
 			sessionIDs = append(sessionIDs, sessionID)
 		}
 		if jobID != 0 {
-			spawned, err := spawnedJobSessions(ctx, q, jobID)
+			ran, err := runnerJobSessions(ctx, q, jobID)
 			if err != nil {
 				return strength.Model{}, err
 			}
-			for _, sid := range spawned {
+			for _, sid := range ran {
 				if !slices.Contains(sessionIDs, sid) {
 					sessionIDs = append(sessionIDs, sid)
 				}

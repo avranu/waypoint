@@ -3600,7 +3600,7 @@ func babysitJobMatchesDecidedAgent(cli string, jobModel, agentModel, finder, bar
 // rejection (recorded with empty decided_strength) on prID was made by an
 // agent matching a Waypoint babysit runner job active at decidedAt whose
 // effective model/effort (resolved via runnerJobRejecterModel, including
-// spawned-session and served_model alias downgrades) meets
+// job-session and served_model alias downgrades) meets
 // strength.CompareWithBar against the finding's finder. Fails closed if
 // decidedAgent is empty/mismatched, no matching job exists, any overlapping
 // job has an unranked/weaker model, or the finder cannot be read (WP-2741,
