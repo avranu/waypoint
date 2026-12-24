@@ -85,10 +85,14 @@ func (s *Service) selectReconcileRunner(ctx context.Context, projectID int64, pr
 			if !ready {
 				continue
 			}
+			model := pref.model
+			if pref.cli == assessorCLI && model == antigravitySonnetAuditModel.Model {
+				model = s.antigravitySonnetAuditModelFor(ctx, uid).Model
+			}
 			if pref.cli == assessorCLI {
-				if s.auditModelSpent(ctx, uid, AgentModel{CLI: pref.cli, Model: pref.model}, now) {
-					recordUntil(s.auditSpent.untilModel(now, uid, pref.cli, pref.model))
-					if pool := quotaPoolForCLI(pref.cli, pref.model); pool != "" {
+				if s.auditModelSpent(ctx, uid, AgentModel{CLI: pref.cli, Model: model}, now) {
+					recordUntil(s.auditSpent.untilModel(now, uid, pref.cli, model))
+					if pool := quotaPoolForCLI(pref.cli, model); pool != "" {
 						recordUntil(s.quotaFullUntilPool(ctx, uid, pool, now))
 					}
 					continue
@@ -105,7 +109,7 @@ func (s *Service) selectReconcileRunner(ctx context.Context, projectID int64, pr
 					continue
 				}
 			}
-			return reconcileRunnerPick{ownerID: uid, cli: pref.cli, model: pref.model}
+			return reconcileRunnerPick{ownerID: uid, cli: pref.cli, model: model}
 		}
 	}
 
