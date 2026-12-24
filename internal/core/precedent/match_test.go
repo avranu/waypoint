@@ -331,16 +331,20 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	if len(block) == 0 || len(block) > DefaultMaxAnsweredChars {
 		t.Fatalf("FormatAnsweredBlockForProject len = %d, want 1..%d:\n%s", len(block), DefaultMaxAnsweredChars, block)
 	}
-	if strings.Contains(block, "WP:R-1") || strings.Contains(block, "WP:R-4") {
-		t.Fatalf("FormatAnsweredBlockForProject leaked project prefix or exceeded maxItems=3:\n%s", block)
+	if strings.Contains(block, "  - WP:R-1") || strings.Contains(block, "R-4") {
+		t.Fatalf("FormatAnsweredBlockForProject leaked display project prefix or exceeded maxItems=3:\n%s", block)
 	}
-	if !strings.Contains(block, "R-1:") || !strings.Contains(block, "See answers: `wp request show 1") {
-		t.Fatalf("FormatAnsweredBlockForProject missing short ref or grouped show footer:\n%s", block)
+	if !strings.Contains(block, "  - R-1:") || !strings.Contains(block, "See answers: `wp request show WP:R-1") {
+		t.Fatalf("FormatAnsweredBlockForProject missing short display ref or qualified grouped show footer:\n%s", block)
 	}
 
-	// CleanRequestTitle strips redundant repo/PR/issue prefixes and preserves hyphenated technical terms (with or without colon).
-	if got := CleanRequestTitle("Robin/waypoint#807: For WP-2378 (PR 807), should Waypoint keep opening drafts?", 110); got != "should Waypoint keep opening drafts?" {
+	// CleanRequestTitle strips redundant repo/PR/known-issue prefixes and preserves natural-language prose and hyphenated technical terms.
+	if got := CleanRequestTitle("Robin/waypoint#807: For WP-2378 (PR 807), should Waypoint keep opening drafts?", "WP-2378", 110); got != "should Waypoint keep opening drafts?" {
 		t.Fatalf("CleanRequestTitle = %q", got)
+	}
+	// Without a matching structured issueKey, issue-like prefixes are preserved (no heuristic guessing).
+	if got := CleanRequestTitle("WP-2378: keep unarmed draft?", "", 110); got != "WP-2378: keep unarmed draft?" {
+		t.Fatalf("CleanRequestTitle without known issueKey = %q", got)
 	}
 	for _, keep := range []string{
 		"UTF-8 encoding breaks",
@@ -350,9 +354,13 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 		"SHA-256: hash mismatch",
 		"ISO-8601: date parsing",
 		"CVE-2026: patch required",
+		"For UTF-8 input, should we reject BOMs?",
+		"For SHA-256 hashes, use lowercase hex?",
+		"OAuth-2: refresh token rotation",
+		"For WP-2378 input without punctuation, keep it",
 	} {
-		if got := CleanRequestTitle(keep, 110); got != keep {
-			t.Fatalf("CleanRequestTitle(%q) = %q, must not strip technical term", keep, got)
+		if got := CleanRequestTitle(keep, "WP-2378", 110); got != keep {
+			t.Fatalf("CleanRequestTitle(%q) = %q, must not strip prose or technical term", keep, got)
 		}
 	}
 	// Tight budget truncation must never slice off </untrusted>.
@@ -363,6 +371,8 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 		t.Fatalf("tight truncation broke untrusted tags:\n%s", tight)
 	}
 	// Long answers are omitted inline; short answers are kept inline INSIDE <untrusted>...</untrusted>.
+	// Footer keeps project-qualified refs (grouped as WP:R-677,139) so `wp request show` never resolves
+	// to a session's own me:R-677 or another checkout project's R-677.
 	mixed := []AnsweredSummary{
 		{Ref: "WP:R-677", IssueKey: "WP-2378", Title: "Robin/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?", Answer: strings.Repeat("Long answer prose ", 12), State: "answered"},
 		{Ref: "WP:R-139", IssueKey: "WP-221", Title: "Allow prod reads?", Answer: "No, never.", State: "answered"},
@@ -374,7 +384,7 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 	if !strings.Contains(gotMixed, "  - R-139 for WP-221: <untrusted>Allow prod reads? -> No, never.</untrusted>\n") {
 		t.Fatalf("short answer should be kept inline inside untrusted wrapper:\n%s", gotMixed)
 	}
-	if !strings.Contains(gotMixed, "See answers: `wp request show 677 139`") {
+	if !strings.Contains(gotMixed, "See answers: `wp request show WP:R-677,139`") {
 		t.Fatalf("grouped footer wrong:\n%s", gotMixed)
 	}
 	// Cross-project displayProject must preserve full OTH:R-1 in both line and footer.
@@ -387,7 +397,7 @@ func TestFormatHintsAndAnsweredBlockBudgets(t *testing.T) {
 
 	// Prefixed candidate titles must still match short topic queries (5732.1).
 	prefixedCand := []Candidate{{
-		Kind: KindAnsweredRequest, ID: 807, Ref: "WP:R-807", ProjectKey: "WP", IssueID: 2378,
+		Kind: KindAnsweredRequest, ID: 807, Ref: "WP:R-807", ProjectKey: "WP", IssueID: 2378, IssueKey: "WP-2378",
 		Title: "Robin/waypoint#807: For WP-2378 (PR 807), keep unarmed draft?",
 		State: "answered",
 	}}

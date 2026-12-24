@@ -434,9 +434,9 @@ func rankAdvisoryAnswered(q Query, cands []Candidate, maxHits int, minScore floa
 		}
 		sameIssue := q.IssueID > 0 && c.IssueID == q.IssueID
 		sameParent := q.ParentIssueID > 0 && c.IssueID == q.ParentIssueID
-		// Strip redundant repo/PR/issue prefixes from candidate titles before
+		// Strip redundant repo/PR/known-issue prefixes from candidate titles before
 		// computing title coverage so prefix tokens don't dilute genuine matches.
-		cleanTitle := stripRequestTitlePrefixes(c.Title)
+		cleanTitle := stripRequestTitlePrefixes(c.Title, c.IssueKey)
 		cTitleToks := tokenSet(Tokens(cleanTitle))
 		cQToks := tokenSet(Tokens(c.Title + " " + c.Body))
 		titleShared, _ := overlapMetrics(qToks, cTitleToks)
@@ -839,37 +839,45 @@ func formatHitLine(h Hit, titleCap, summaryCap int) string {
 }
 
 var (
-	reqPrefixRepoPRRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+[:\s-]+`)
-	// reqPrefixForIssueRE matches "For WP-2378 (PR 807), " or "For WP-2378: ".
-	reqPrefixForIssueRE = regexp.MustCompile(`(?i)^for\s+[A-Z][A-Z0-9]{1,9}-\d+(?:\s*\(\s*PR\s*#?\d+\s*\))?[:,\s-]+`)
-	// reqPrefixBareIssueRE matches "WP-2378: " or "WP-2378 (PR 807), " (group 1 is the prefix).
-	reqPrefixBareIssueRE = regexp.MustCompile(`(?i)^([A-Z][A-Z0-9]{1,9})-\d+(?:\s*\(\s*PR\s*#?\d+\s*\))?[:,]\s*`)
-	reqPrefixPRRE        = regexp.MustCompile(`(?i)^\(?PR\s*#?\d+\)?[:,]\s*`)
-	untrustedTagRE       = regexp.MustCompile(`(?i)<\s*/?\s*untrusted[^>]*>`)
-	// techStandardPrefixes are hyphenated technical standards that look like
-	// issue keys (e.g. "SHA-256: hash mismatch", "UTF-8: encoding breaks") and
-	// must never be stripped as issue-key prefixes.
-	techStandardPrefixes = map[string]bool{
-		"UTF": true, "SHA": true, "ISO": true, "RFC": true, "CVE": true, "CWE": true,
-		"IEEE": true, "HTTP": true, "TLS": true, "AES": true, "RSA": true, "MD": true,
-		"CRC": true, "HMAC": true, "BASE": true, "PKCS": true, "FIPS": true, "NIST": true,
-		"ANSI": true, "IEC": true, "ECMA": true, "POSIX": true, "ASCII": true, "PEP": true,
-		"BCP": true, "ASN": true,
-	}
+	reqPrefixRepoPRRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+[:,]\s*`)
+	reqPrefixPRRE     = regexp.MustCompile(`(?i)^\(?PR\s*#?\d+\)?[:,]\s*`)
+	reqOptPRParensRE  = regexp.MustCompile(`(?i)^\s*\(\s*PR\s*#?\d+\s*\)`)
+	untrustedTagRE    = regexp.MustCompile(`(?i)<\s*/?\s*untrusted[^>]*>`)
 )
 
-func stripRequestTitlePrefixes(title string) string {
+// stripKnownIssuePrefix strips a leading "<issueKey>:" / "For <issueKey> (PR N), "
+// prefix when issueKey is known from structured metadata. Requiring both an exact
+// known key and explicit punctuation (':' or ',') avoids ever mangling natural-
+// language prose or hyphenated technical terms like "UTF-8:" or "For SHA-256 hashes".
+func stripKnownIssuePrefix(s, issueKey string) string {
+	issueKey = strings.TrimSpace(issueKey)
+	if issueKey == "" {
+		return s
+	}
+	rest := s
+	if len(rest) >= 4 && strings.EqualFold(rest[:3], "for") && (rest[3] == ' ' || rest[3] == '\t') {
+		rest = strings.TrimLeft(rest[3:], " \t")
+	}
+	if len(rest) < len(issueKey) || !strings.EqualFold(rest[:len(issueKey)], issueKey) {
+		return s
+	}
+	after := rest[len(issueKey):]
+	if loc := reqOptPRParensRE.FindStringIndex(after); loc != nil {
+		after = after[loc[1]:]
+	}
+	after = strings.TrimLeft(after, " \t")
+	if len(after) == 0 || (after[0] != ':' && after[0] != ',') {
+		return s
+	}
+	return strings.TrimSpace(after[1:])
+}
+
+func stripRequestTitlePrefixes(title, issueKey string) string {
 	s := SingleLine(title)
 	for range 3 {
 		prev := s
 		s = strings.TrimSpace(reqPrefixRepoPRRE.ReplaceAllString(s, ""))
-		s = strings.TrimSpace(reqPrefixForIssueRE.ReplaceAllString(s, ""))
-		if m := reqPrefixBareIssueRE.FindStringSubmatchIndex(s); m != nil {
-			prefix := strings.ToUpper(s[m[2]:m[3]])
-			if !techStandardPrefixes[prefix] {
-				s = strings.TrimSpace(s[m[1]:])
-			}
-		}
+		s = stripKnownIssuePrefix(s, issueKey)
 		s = strings.TrimSpace(reqPrefixPRRE.ReplaceAllString(s, ""))
 		if s == prev {
 			break
@@ -881,10 +889,10 @@ func stripRequestTitlePrefixes(title string) string {
 	return s
 }
 
-// CleanRequestTitle strips redundant repo/PR/issue prefixes from a request
+// CleanRequestTitle strips redundant repo/PR/known-issue prefixes from a request
 // title and trims it cleanly on a sentence or word boundary.
-func CleanRequestTitle(title string, maxRunes int) string {
-	s := stripRequestTitlePrefixes(title)
+func CleanRequestTitle(title, issueKey string, maxRunes int) string {
+	s := stripRequestTitlePrefixes(title, issueKey)
 	if maxRunes <= 0 {
 		maxRunes = MaxHitTitleRunes
 	}
@@ -929,20 +937,43 @@ func sanitizeUntrusted(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// shortRequestRef returns the bullet display label (omitting currentProject
+// when known to match) and the exact command argument for `wp request show`.
+// Command arguments always preserve explicit project/scope prefixes (e.g.
+// "WP:R-3", "me:R-3") so `wp request show` never resolves in the wrong project
+// or gets shadowed by a session's own request with the same number.
 func shortRequestRef(ref, currentProject string) (display, cmdArg string) {
 	ref = strings.TrimSpace(ref)
 	if currentProject != "" {
 		if rest, ok := strings.CutPrefix(strings.ToUpper(ref), strings.ToUpper(currentProject)+":"); ok {
-			if num, ok2 := strings.CutPrefix(rest, "R-"); ok2 && isAllDigits(num) {
-				return "R-" + num, num
-			}
-			return rest, rest
+			return rest, ref
 		}
 	}
-	if num, ok := strings.CutPrefix(strings.ToUpper(ref), "R-"); ok && isAllDigits(num) {
-		return "R-" + num, num
-	}
 	return ref, ref
+}
+
+// formatShowArgs joins request refs for `wp request show`, compacting
+// consecutive refs that share a scope prefix (e.g. WP:R-677,139) while keeping
+// every ref unambiguously scoped.
+func formatShowArgs(refs []string) string {
+	var groups []string
+	var lastPrefix string
+	for _, ref := range refs {
+		p := strings.TrimRight(ref, "0123456789")
+		num := ref[len(p):]
+		if num != "" && (strings.HasSuffix(p, "-") || strings.HasSuffix(p, ":")) {
+			if p == lastPrefix && len(groups) > 0 {
+				groups[len(groups)-1] += "," + num
+				continue
+			}
+			groups = append(groups, ref)
+			lastPrefix = p
+			continue
+		}
+		groups = append(groups, ref)
+		lastPrefix = ""
+	}
+	return strings.Join(groups, " ")
 }
 
 // FormatAnsweredBlock renders up to maxItems compact answered requests under
@@ -984,7 +1015,7 @@ func FormatAnsweredBlockForProject(header, currentProject string, items []Answer
 	used := len(head)
 	for _, it := range items {
 		dispRef, arg := shortRequestRef(it.Ref, currentProject)
-		title := sanitizeUntrusted(CleanRequestTitle(it.Title, 96))
+		title := sanitizeUntrusted(CleanRequestTitle(it.Title, it.IssueKey, 96))
 		prefix := "  - " + dispRef
 		if it.IssueKey != "" {
 			prefix += " for " + it.IssueKey
@@ -1000,7 +1031,7 @@ func FormatAnsweredBlockForProject(header, currentProject string, items []Answer
 		line := prefix + title + ansPart + suffix + "\n"
 
 		nextArgs := append(slices.Clone(showArgs), arg)
-		footer := "See answers: `wp request show " + strings.Join(nextArgs, " ") + "`\n"
+		footer := "See answers: `wp request show " + formatShowArgs(nextArgs) + "`\n"
 		if used+len(line)+len(footer) > maxChars {
 			if len(lines) > 0 {
 				break
@@ -1044,7 +1075,7 @@ func FormatAnsweredBlockForProject(header, currentProject string, items []Answer
 		b.WriteString(l)
 	}
 	if len(showArgs) > 0 {
-		footer := "See answers: `wp request show " + strings.Join(showArgs, " ") + "`\n"
+		footer := "See answers: `wp request show " + formatShowArgs(showArgs) + "`\n"
 		if b.Len()+len(footer) <= maxChars {
 			b.WriteString(footer)
 		}

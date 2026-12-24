@@ -98,7 +98,8 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 		return nil, err
 	}
 	answered := s.svc.AnsweredRequests(r.Context(), actorFrom(r))
-	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered, q.CrossProject == "")
+	sameProj := q.CrossProject == "" && q.Project != "" && t != nil && t.Issue != nil && strings.EqualFold(q.Project, t.Issue.ProjectKey)
+	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered, sameProj)
 	warning := ""
 	if !q.Peek && t != nil {
 		s.svc.NoteCrossProject(r.Context(), actorFrom(r), q.CrossProject, t)
