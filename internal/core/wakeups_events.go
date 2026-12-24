@@ -18,6 +18,9 @@ import (
 // heartbeats, unlike terminal sessions which lapse after sessionEndedAfter (24h).
 const t3WakeupAfter = 7 * 24 * time.Hour
 
+// maxIssueWakeSessions caps how many sessions liveSessionsForIssue returns.
+const maxIssueWakeSessions = 20
+
 // Bounds on the in-memory retry queue for event-driven wakeups that fail on a
 // transient DB fault before queueing a session_messages row (Audit 5923.2).
 const (
@@ -205,7 +208,9 @@ func (s *Service) sessionCanSeeIssue(ctx context.Context, userID, projectID, iss
 
 // liveSessionsForIssue returns live, non-left-alone sessions currently bound to
 // issueID whose owners can see the issue, optionally filtered to onlyUserID
-// (> 0), preferring T3-bound sessions and newest activity first (WP-2737).
+// (> 0), preferring T3-bound sessions and newest activity first (WP-2737). It
+// returns at most maxIssueWakeSessions, counted after the visibility check so
+// sessions whose owners can't see the issue never crowd out those who can.
 // Any DB read failure is returned so callers can schedule a retry instead of
 // treating the fault as "no live sessions" (Audit 5923.2).
 func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, onlyUserID int64) ([]int64, error) {
@@ -228,7 +233,7 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
 		WHERE issue_id = ? AND (? = 0 OR user_id = ?) AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
 		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
-		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
+		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC`,
 		issueID, onlyUserID, onlyUserID, SessionEnded, t3Cutoff, endedCutoff)
 	if err != nil {
 		s.log.WarnContext(ctx, "live sessions for issue: query", "issue", issueID, "err", err)
@@ -264,7 +269,7 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 
 	var out []int64
 	if onlyUserID > 0 {
-		for _, c := range cands {
+		for _, c := range cands[:min(len(cands), maxIssueWakeSessions)] {
 			out = append(out, c.sid)
 		}
 		return out, nil
@@ -283,6 +288,9 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 		}
 		if canSee[c.uid] {
 			out = append(out, c.sid)
+			if len(out) == maxIssueWakeSessions {
+				break
+			}
 		}
 	}
 	return out, nil

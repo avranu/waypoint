@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -2931,6 +2932,20 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 		collabSid := a.s.EnsureCLISessionWithDelivery(a.ctx, collabAg, "agy-59006-col", "box", "antigravity", "/work/c6", "gemini-4-neon", "high", "thr-59006-col", "")
 		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id IN (?, ?)`, issPend.ID, sid, collabSid); err != nil {
 			t.Fatal(err)
+		}
+		// c11812: newer sessions whose owner can't see the issue don't use up
+		// the session limit.
+		outsider := a.user("outsider11812", false)
+		for i := range maxIssueWakeSessions {
+			if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, cli_id, machine, cli, cwd, agent, state, issue_id, started_at, last_seen_at, t3_thread_id)
+				VALUES (?, ?, 'box', 'antigravity', '/work/out', 'gemini-4-neon', ?, ?, ?, ?, ?)`,
+				outsider.User.ID, fmt.Sprintf("out-11812-%d", i), SessionWorking, issPend.ID, nowMS, nowMS+1000, fmt.Sprintf("thr-out-%d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		visible, err := a.s.liveSessionsForIssue(a.ctx, issPend.ID, a.p.ID, 0)
+		if err != nil || !slices.Contains(visible, sid) || !slices.Contains(visible, collabSid) || len(visible) != 2 {
+			t.Fatalf("c11812: liveSessionsForIssue = (%v, %v), want sessions %d and %d", visible, err, sid, collabSid)
 		}
 		setFail := installReadFault(t, a.s)
 		setFail("FROM users")
