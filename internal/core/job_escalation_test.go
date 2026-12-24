@@ -619,7 +619,7 @@ func TestJobEscalationRaisesAHighStakesAudit(t *testing.T) {
 		len(got.Attempts) != 1 || got.Attempts[0].Model != "claude/sonnet" || got.Attempts[0].Ran != raised {
 		t.Fatalf("audit %s by %q, chain %v, attempts %+v", got.Status, got.Model, got.Models, got.Attempts)
 	}
-	if l := reviewerLabel(got); !strings.HasPrefix(l, "Fable review #") {
+	if l := a.s.reviewerLabel(a.ctx, got); !strings.HasPrefix(l, "Fable review #") {
 		t.Errorf("label %q", l)
 	}
 
@@ -1929,7 +1929,17 @@ func TestNeonEscalatedReviewerWaitText(t *testing.T) {
 		t.Fatalf("reviewProgress still calls Neon reviewer a Claude Code session: %q", prog)
 	}
 
-	// After settlement: reviewerLabel(rvDone) also reports Neon, not Claude.
+	// The wait the round's plan gives names the runtime that has the reviewer
+	// too, not a Claude Code session.
+	plan, err := a.s.planReview(a.ctx, a.step(), a.round(round), a.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.wait, "Neon review #") || !strings.Contains(plan.wait, "(an Antigravity session)") || strings.Contains(plan.wait, "Claude Code session") {
+		t.Fatalf("plan wait while Neon reviewer running = %q, want Neon review #... (an Antigravity session)", plan.wait)
+	}
+
+	// After settlement: the reviewer's label also reports Neon, not Claude.
 	res := map[string]any{"structured": map[string]any{"summary": "Clean.", "findings": []any{}}}
 	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, j.ID, RunnerFinish{State: "done", Result: []byte(mustJSON(res))}); err != nil {
 		t.Fatal(err)
@@ -1939,7 +1949,7 @@ func TestNeonEscalatedReviewerWaitText(t *testing.T) {
 	if err != nil || rvDone == nil {
 		t.Fatalf("done reviewer = %v, %v", rvDone, err)
 	}
-	if gotLabel := reviewerLabel(rvDone); !strings.HasPrefix(gotLabel, "Neon review #") {
+	if gotLabel := a.s.reviewerLabel(a.ctx, rvDone); !strings.HasPrefix(gotLabel, "Neon review #") {
 		t.Fatalf("settled reviewerLabel = %q, want Neon review #...", gotLabel)
 	}
 }

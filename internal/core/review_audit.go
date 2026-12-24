@@ -699,14 +699,16 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 				}
 				if rv.Status == AuditRunning && a.Status == AuditQueued && ours {
 					cancelAudit()
-					return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s",
-						reviewerLabel(rv), review.label())}, nil
+					label, session := s.reviewerWaitDesc(ctx, rv)
+					return reviewPlan{wait: fmt.Sprintf("waiting for %s (%s) of %s",
+						label, session, review.label())}, nil
 				}
 			}
 			fault, err := s.reviewerFault(ctx, rv, review.createdAt, now)
 			if err != nil || fault == "" {
-				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d and for %s (a new Claude Code session) of %s; the round uses whichever ends first",
-					what, who, a.ID, reviewerLabel(rv), review.label())}, err
+				label, session := s.reviewerWaitDesc(ctx, rv)
+				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d and for %s (%s) of %s; the round uses whichever ends first",
+					what, who, a.ID, label, session, review.label())}, err
 			}
 			s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 			s.dropReviewer(ctx, rv)
@@ -716,7 +718,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		if ended != "ended first" && now < patience {
 			return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s %s, so the session reviews it itself in %s if the audit hasn't ended",
-				what, who, a.ID, review.label(), reviewerLabel(rv), ended, ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
+				what, who, a.ID, review.label(), s.reviewerLabel(ctx, rv), ended, ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
 		}
 		dupAudit := ours && rv.Status == AuditDone && (sameAsReviewer || (rv.Model != "" && strings.EqualFold(auditActiveModel(a), rv.Model)))
 		waitingSibling := ours && rv.Status == AuditDone && !dupAudit && s.isQueuedOrUnreachableGatewayAudit(ctx, a)
@@ -731,7 +733,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			tail = "the queued or unreachable audit was cancelled"
 		}
 		outwaited := fmt.Sprintf("%s%s audit #%d was still going when %s %s; %s",
-			roundAuditOutwaited, who, a.ID, reviewerLabel(rv), ended, tail)
+			roundAuditOutwaited, who, a.ID, s.reviewerLabel(ctx, rv), ended, tail)
 		if err := note(outwaited); err != nil {
 			return reviewPlan{}, err
 		}
@@ -825,16 +827,17 @@ func (s *Service) planWithoutPanel(ctx context.Context, st *stepRow, review *rou
 func (s *Service) planOnReviewer(ctx context.Context, st *stepRow, review *roundRow, a *CodeAudit, next bareNext, first *beforePR, own reviewPlan, who string, note func(string) error, roundAuditAt, now int64) (reviewPlan, error) {
 	rv := next.rv
 	if rv.Status == AuditQueued || rv.Status == AuditRunning {
+		label, session := s.reviewerWaitDesc(ctx, rv)
 		if !next.holds {
-			return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: %s audit #%d has ended without the Haiku checks, and no audit has them now",
-				reviewerLabel(rv), review.label(), who, a.ID)}, nil
+			return reviewPlan{wait: fmt.Sprintf("waiting for %s (%s) of %s: %s audit #%d has ended without the Haiku checks, and no audit has them now",
+				label, session, review.label(), who, a.ID)}, nil
 		}
-		return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: it runs the Haiku checks %s audit #%d, which has ended, left to it",
-			reviewerLabel(rv), review.label(), who, a.ID)}, nil
+		return reviewPlan{wait: fmt.Sprintf("waiting for %s (%s) of %s: it runs the Haiku checks %s audit #%d, which has ended, left to it",
+			label, session, review.label(), who, a.ID)}, nil
 	}
-	why := fmt.Sprintf("%s audit #%d ended without the Haiku checks, which %s ran; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
+	why := fmt.Sprintf("%s audit #%d ended without the Haiku checks, which %s ran; the round uses its findings", upperFirst(who), a.ID, s.reviewerLabel(ctx, rv))
 	if !next.holds {
-		why = fmt.Sprintf("%s audit #%d ended without the Haiku checks, and so did %s; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
+		why = fmt.Sprintf("%s audit #%d ended without the Haiku checks, and so did %s; the round uses its findings", upperFirst(who), a.ID, s.reviewerLabel(ctx, rv))
 	}
 	if err := note(why); err != nil {
 		return reviewPlan{}, err
@@ -995,11 +998,11 @@ func (s *Service) setRoundPrompt(ctx context.Context, roundID int64, prompt stri
 }
 
 // reviewerLabel names a round's reviewer in text: "Haiku review #12",
-// "Neon review #12".
-func reviewerLabel(rv *CodeAudit) string {
-	cli, model := parseReviewerModel(cmp(rv.Model, strings.Join(rv.Models, " ")))
-	name, _ := reviewerRuntimeDesc(cli, model)
-	return fmt.Sprintf("%s review #%d", name, rv.ID)
+// "Neon review #12". It is reviewerWaitDesc's label, so no text names a
+// reviewer by the model asked for once its job ran on another.
+func (s *Service) reviewerLabel(ctx context.Context, rv *CodeAudit) string {
+	label, _ := s.reviewerWaitDesc(ctx, rv)
+	return label
 }
 
 func parseReviewerModel(raw string) (cli, model string) {
@@ -1054,12 +1057,13 @@ func reviewerRuntimeDesc(cli, model string) (name, session string) {
 }
 
 // reviewerWaitDesc returns the label ("Neon review #12") and runtime session
-// description ("an Antigravity session") for rv, checking rv's claimed runner
-// job first so in-flight cross-CLI escalations report the actual runtime
-// instead of "a new Claude Code session" (WP-2723).
+// description ("an Antigravity session") for rv. An answered reviewer's Model
+// says what ran it; until then its claimed runner job does, so in-flight
+// cross-CLI escalations report the actual runtime instead of "a new Claude
+// Code session" (WP-2723).
 func (s *Service) reviewerWaitDesc(ctx context.Context, rv *CodeAudit) (label, session string) {
-	cli, model := parseReviewerModel(cmp(rv.Model, strings.Join(rv.Models, " ")))
-	if rv.JobID != nil {
+	cli, model := parseReviewerModel(cmp(auditActiveModel(rv), strings.Join(rv.Models, " ")))
+	if rv.Model == "" && rv.JobID != nil {
 		var jCLI, rawInput string
 		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(input, '') FROM runner_jobs WHERE id = ?`, *rv.JobID).Scan(&jCLI, &rawInput); err == nil && jCLI != "" {
 			var in struct {
@@ -1289,7 +1293,7 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		}
 		s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 		s.dropReviewer(ctx, rv)
-		return ownOrSkip(true, reviewerLabel(rv)+" couldn't go on: "+fault)
+		return ownOrSkip(true, s.reviewerLabel(ctx, rv)+" couldn't go on: "+fault)
 	case AuditDone:
 		if err := s.loadFindings(ctx, rv); err != nil {
 			return reviewPlan{}, err
@@ -1300,7 +1304,7 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 			return reviewPlan{wait: waitCouncil}, nil
 		}
 		if rv.readNothing() && len(rv.Findings) == 0 {
-			return ownOrSkip(true, reviewerLabel(rv)+" found nothing to read in the change")
+			return ownOrSkip(true, s.reviewerLabel(ctx, rv)+" found nothing to read in the change")
 		}
 		// A reviewer that ran without the Haiku panel doesn't speak for what
 		// the checks confirmed before their holder died.
@@ -1316,7 +1320,7 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		if rerr != nil {
 			s.log.WarnContext(ctx, "review round: read repo context for mid-turn quota exhaustion", "round", review.id, "err", rerr)
 		}
-		detail := fmt.Sprintf("%s hit a Claude usage limit mid-turn", reviewerLabel(rv))
+		detail := fmt.Sprintf("%s hit a Claude usage limit mid-turn", s.reviewerLabel(ctx, rv))
 		if rv.Error != "" {
 			detail += ": " + excerpt(rv.Error, 200)
 		}
@@ -1327,7 +1331,7 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		s.recordMidTurnQuotaExhaustion(ctx, st.userID, st.projectID, review.issueID, review.id, prIDOf(pr), review.sessionID.Int64,
 			repo, branch, headSHA, QuotaTriggerReviewAudit, "", detail, resetMS)
 	}
-	return ownOrSkip(true, reviewerLabel(rv)+" ended "+rv.Status)
+	return ownOrSkip(true, s.reviewerLabel(ctx, rv)+" ended "+rv.Status)
 }
 
 // ownReviewPanel is the reason of an own-review row Waypoint wrote of the
@@ -1599,14 +1603,14 @@ func (s *Service) reviewerFault(ctx context.Context, rv *CodeAudit, since, now i
 			started = job.StartedAt.UnixMilli()
 		}
 		if now-started > reviewAuditWait.Milliseconds() {
-			return fmt.Sprintf("%s took longer than %s", reviewerLabel(rv), plural1(int(reviewAuditWait.Hours()), "hour")), nil
+			return fmt.Sprintf("%s took longer than %s", s.reviewerLabel(ctx, rv), plural1(int(reviewAuditWait.Hours()), "hour")), nil
 		}
 		return "", nil
 	}
 	if job == nil || job.State != "queued" {
 		since = rv.CreatedAt.UnixMilli()
 	}
-	return s.auditQueueFault(ctx, rv, job, since, now, "the "+strings.TrimSuffix(reviewerLabel(rv), fmt.Sprintf(" #%d", rv.ID))+"'s"), nil
+	return s.auditQueueFault(ctx, rv, job, since, now, "the "+strings.TrimSuffix(s.reviewerLabel(ctx, rv), fmt.Sprintf(" #%d", rv.ID))+"'s"), nil
 }
 
 // claudeGate is a review round's one reading of Claude Code's quota pool
