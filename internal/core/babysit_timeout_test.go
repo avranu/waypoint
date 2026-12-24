@@ -92,7 +92,7 @@ func TestTimedOutOutcomeIsNotARefusalOfTheAgentsMaking(t *testing.T) {
 	if f, ok := protectedRefusal(round(msg, nil)); ok {
 		t.Errorf("a command read as a refusal: %q", f)
 	}
-	if f, ok := protectedRefusal(round(msg, []string{protectedRefusalPrefix + "go.sum)"})); ok {
+	if f, ok := protectedRefusal(round(msg, []string{"changed protected files (go.sum)"})); ok {
 		t.Errorf("a file name read as a refusal: %q", f)
 	}
 	if f, ok := protectedRefusal(round(msg+notPushedMarker+"The agent changed protected files (go.sum), so nothing was pushed.", nil)); !ok || f != "go.sum" {

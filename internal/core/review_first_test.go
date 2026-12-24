@@ -809,7 +809,7 @@ func TestShipIntents(t *testing.T) {
 		if err != nil || res.Held == "" || res.HeldNeedsAgent || len(g.created) != 0 {
 			t.Fatalf("force = %+v, %v", res, err)
 		}
-		if got := a.rounds(); len(got) != 2 || got[0] != RoundInterrupted+" "+roundReplaced || got[1] != RoundPending {
+		if got := a.rounds(); len(got) != 2 || got[0] != "interrupted replaced by another review the agent asked for" || got[1] != RoundPending {
 			t.Fatalf("rounds = %q", got)
 		}
 	})

@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -323,7 +322,7 @@ func TestReviewAgainBeforePR(t *testing.T) {
 			if tc.pastCap {
 				n := reviewAgainFindings + 3
 				wantFound, wantFixed, wantRejected = n, 1, n-1
-				if !strings.Contains(asked[0], fmt.Sprintf("Findings: %d", n)) || !strings.Contains(asked[0], "1 fixed") || !strings.Contains(asked[0], fmt.Sprintf("%d rejected", n-1)) || !strings.Contains(asked[0], fmt.Sprintf("%d most serious", reviewAgainFindings)) {
+				if !strings.Contains(asked[0], "Findings: 213 (1 fixed, 212 rejected, 0 filed as issues, 0 left open); the 210 most serious follow") {
 					t.Errorf("decision model read %q", asked[0])
 				}
 			}

@@ -60,7 +60,7 @@ func TestReviewOfAnOldHeadPostsNothing(t *testing.T) {
 			if l.n < c.at {
 				t.Fatalf("%d model calls, the push lands on call %d", l.n, c.at)
 			}
-			if len(done) != 1 || done[0].Status != "skipped" || !strings.Contains(done[0].Summary, short("bbbbbbb2222")) {
+			if len(done) != 1 || done[0].Status != "skipped" || !strings.Contains(done[0].Summary, "newer push (bbbbbbb") {
 				t.Errorf("runs = %+v", done)
 			}
 			if len(pe.fg.reviews) != 0 || len(pe.fg.lines) != 0 || slices.ContainsFunc(pe.fg.reactions, func(r string) bool { return strings.Contains(r, "+1@") }) {

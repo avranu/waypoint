@@ -86,7 +86,7 @@ func TestJobEndUploadSaysWhenTheServerKeepsNoArchive(t *testing.T) {
 		})
 	})
 	_, log := keepIt(p, work, nil)
-	if !strings.Contains(log, archiveNoneStop) || strings.Contains(log, "sends the rest") {
+	if !strings.Contains(log, "keeps no transcript archive") || strings.Contains(log, "sends the rest") {
 		t.Errorf("log = %s", log)
 	}
 }

@@ -343,7 +343,7 @@ func TestRunnerClaimHoldsAutomatedClaudeJobsAllowsManualAndNonClaude(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(info.Waiting, jobQuotaWaitPrefix) {
+	if !strings.Contains(info.Waiting, "Held for Claude quota:") {
 		t.Fatalf("autoAgent.Waiting = %q, want Claude quota hold reason", info.Waiting)
 	}
 

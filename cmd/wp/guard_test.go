@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -707,7 +706,7 @@ func TestGuardHook(t *testing.T) {
 	var refused bytes.Buffer
 	hookClaudeGuard(c, strings.NewReader(big), &refused)
 	denyOut.H = nil
-	if err := json.Unmarshal(refused.Bytes(), &denyOut); err != nil || denyOut.H["permissionDecision"] != "deny" || !strings.Contains(denyOut.H["permissionDecisionReason"], fmt.Sprintf("over %d MB", guardInputMax/(1<<20))) {
+	if err := json.Unmarshal(refused.Bytes(), &denyOut); err != nil || denyOut.H["permissionDecision"] != "deny" || !strings.Contains(denyOut.H["permissionDecisionReason"], "over 4 MB") {
 		t.Errorf("an oversize call was let through: %.200q (%v)", refused.String(), err)
 	}
 	refused.Reset()

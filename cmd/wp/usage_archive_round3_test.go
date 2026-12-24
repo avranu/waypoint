@@ -142,7 +142,7 @@ func TestArchiveOffServerStopsQuietlyAndHookPassesSkip(t *testing.T) {
 	if p, _ := tap.counts(); p != 1 {
 		t.Errorf("tried %d pieces after the server said it keeps none", p)
 	}
-	if res.Archive.Stopped != archiveNoneStop || len(res.Archive.Dropped) != 0 || res.ArchiveError != "" || res.Archive.PendingBytes == 0 {
+	if !strings.Contains(res.Archive.Stopped, "keeps no transcript archive") || len(res.Archive.Dropped) != 0 || res.ArchiveError != "" || res.Archive.PendingBytes == 0 {
 		t.Errorf("pass %+v err %q", res.Archive, res.ArchiveError)
 	}
 	st, _ := loadArchiveState(e.dir)
@@ -157,7 +157,7 @@ func TestArchiveOffServerStopsQuietlyAndHookPassesSkip(t *testing.T) {
 	if _, s := tap.counts(); s != 0 {
 		t.Errorf("a status was posted to a server with no archive: %d", s)
 	}
-	if out := usageSyncText(&usageSyncResult{Archive: res.Archive}); !strings.Contains(out, archiveNoneStop) {
+	if out := usageSyncText(&usageSyncResult{Archive: res.Archive}); !strings.Contains(out, "keeps no transcript archive") {
 		t.Errorf("text: %q", out)
 	}
 	hook := func() {
@@ -170,7 +170,7 @@ func TestArchiveOffServerStopsQuietlyAndHookPassesSkip(t *testing.T) {
 	if p, _ := tap.counts(); p != 1 {
 		t.Errorf("a hook pass within the hour tried an upload: %d", p)
 	}
-	if res := archiveSync(t, e, dir); res.Archive.Stopped != archiveNoneStop {
+	if res := archiveSync(t, e, dir); !strings.Contains(res.Archive.Stopped, "keeps no transcript archive") {
 		t.Errorf("a manual sync did not try: %+v", res.Archive)
 	}
 	if p, _ := tap.counts(); p != 2 {

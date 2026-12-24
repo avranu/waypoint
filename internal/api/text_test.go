@@ -168,7 +168,7 @@ func TestAgentTaskTextParent(t *testing.T) {
 
 	task.ParentText = strings.Repeat("é", parentMax)
 	got := agentTaskText(task, taskText{})
-	if !strings.Contains(got, "wp show WP-1") || !strings.Contains(got, "cut") || strings.Count(got, "é") != parentMax/2 {
+	if !strings.Contains(got, "é… (cut; `wp show WP-1` has the rest)") || strings.Count(got, "é") != 1000 {
 		t.Errorf("a long parent isn't cut at %d bytes: %d é", parentMax, strings.Count(got, "é"))
 	}
 	d.Description = strings.Repeat("x", 4000)

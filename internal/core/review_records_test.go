@@ -232,7 +232,7 @@ func TestReviewRecordsEvidenceNotInFile(t *testing.T) {
 	re.llm.answers[mimoModel] = `{"verdicts":[]}`
 	run := re.review(t)
 	f := run.Findings[0]
-	if f.State != FindingDropped || f.Verify != VerifyUnchecked || f.VerifyReason != evidenceMissing {
+	if f.State != FindingDropped || f.Verify != VerifyUnchecked || f.VerifyReason != "evidence not in the file" {
 		t.Errorf("finding = %+v", f)
 	}
 	for _, m := range re.llm.calls {

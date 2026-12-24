@@ -41,8 +41,7 @@ func TestAutopilotMeterAfterAllowanceReset(t *testing.T) {
 	}
 	lim := AutopilotLimits{WeekAhead: ptrOf(15.0)}
 	why, _ := quotaPaused(m, lim, g.s.now())
-	wantReset := m.WeekReset.UTC().Format("Jan 2 15:04 UTC")
-	if pauseReason(why) != PauseWeek || !strings.Contains(why, wantReset) {
+	if pauseReason(why) != PauseWeek || !strings.Contains(why, "since the allowance reset at Nov 9 12:12 UTC") {
 		t.Errorf("paused %q, want ahead of the from-reset pace and saying since when", why)
 	}
 	weekStart := 100 * (1 - float64(time.UnixMilli(g.reset).Sub(at))/float64(quotaWeek))

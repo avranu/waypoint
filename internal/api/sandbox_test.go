@@ -54,7 +54,7 @@ func TestPersonUIRoutes(t *testing.T) {
 		var errResp struct {
 			Error string `json:"error"`
 		}
-		if code, b := tok.do(c.method, c.path, map[string]any{}); code != 403 || json.Unmarshal(b, &errResp) != nil || errResp.Error != errPersonUI.Error() {
+		if code, b := tok.do(c.method, c.path, map[string]any{}); code != 403 || json.Unmarshal(b, &errResp) != nil || !strings.Contains(errResp.Error, "Waypoint UI") {
 			t.Errorf("token %s %s: %d %s", c.method, c.path, code, b)
 		}
 	}

@@ -240,7 +240,7 @@ func TestPollLoopCircuitBreakerResetsOnEditsAndDirtyWorktreeProgress(t *testing.
 		calls.beginTool(id, "Bash", in, hint(in))
 		calls.end(id)
 	}
-	if reason, kind := calls.pollTripped(); kind != pollRemoteStatus {
+	if reason, kind := calls.pollTripped(); kind != pollRemoteStatus || !strings.Contains(reason, "remote status-polling") {
 		t.Fatalf("expected status_poll trip, got kind=%v reason=%q", kind, reason)
 	}
 

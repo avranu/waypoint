@@ -65,9 +65,8 @@ func TestReviewPromptStaticPrefixIdenticalAcrossChunks(t *testing.T) {
 	p1 := reviewPrompt(pr, "No global state.", "security", "Earlier comment on a.go", "WP-1: Fix cache", "a.go changed 5x", "churn on a.go", ch1, 1, 2, strategyDiff, nil, 0)
 	p2 := reviewPrompt(pr, "No global state.", "security", "Different comment on b.go", "WP-1: Fix cache", "a.go changed 5x", "", ch2, 2, 2, strategyDiff, nil, 0)
 
-	convHead, _, _ := strings.Cut(promptConversation, "\n<untrusted>")
-	pre1, _, ok1 := strings.Cut(p1, convHead)
-	pre2, _, ok2 := strings.Cut(p2, convHead)
+	pre1, _, ok1 := strings.Cut(p1, "\nThe conversation so far")
+	pre2, _, ok2 := strings.Cut(p2, "\nThe conversation so far")
 	if !ok1 || !ok2 {
 		t.Fatalf("missing conversation delimiter in prompts")
 	}
@@ -281,7 +280,7 @@ func TestFilesSectionSkipsNewDeletedAndFullyCoveredFiles(t *testing.T) {
 	if headCalls["new_test.go"] != 0 || headCalls["old.go"] != 0 {
 		t.Errorf("head fetched new/deleted files unnecessarily: %v", headCalls)
 	}
-	fsec, _, ok := strings.Cut(p, promptDiff)
+	fsec, _, ok := strings.Cut(p, "\nThe diff:\n")
 	if !ok {
 		t.Fatalf("prompt missing diff delimiter")
 	}

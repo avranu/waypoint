@@ -33,8 +33,8 @@ func TestBabysitJoinGateRefusesHeadWithoutPassedChecks(t *testing.T) {
 	if p := se.pr(7); p.QueuedAt != nil {
 		t.Fatalf("#7 joined the line with no checks passed on its head: %+v", p)
 	}
-	if b := se.babysitOf(7); b.State != BabysitWatching || !strings.Contains(b.Wait, "main") || !strings.Contains(b.Wait, joinLineChecksError) {
-		t.Fatalf("#7's babysit: %s %q, want watching with %q", b.State, b.Wait, joinLineChecksError)
+	if b := se.babysitOf(7); b.State != BabysitWatching || !strings.Contains(b.Wait, "merge line for main") || !strings.Contains(b.Wait, "checks haven't passed on its head") {
+		t.Fatalf("#7's babysit: %s %q, want watching, checks not passed", b.State, b.Wait)
 	}
 	if n := len(se.stacks()); n != 0 {
 		t.Errorf("a candidate was made for a pull request that hasn't joined: %d", n)

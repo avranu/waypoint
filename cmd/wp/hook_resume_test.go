@@ -236,7 +236,7 @@ func TestSessionStartResumeSkipsDuplicateHint(t *testing.T) {
 	}
 
 	reply = `{}`
-	if got := sessionStartContext(t, call("startup")); got != sessionHint {
+	if got := sessionStartContext(t, call("startup")); got != sessionHint || !strings.Contains(got, "wp syntax") {
 		t.Fatalf("startup should equal sessionHint, got %q", got)
 	}
 	if got := call("resume"); got != "" {

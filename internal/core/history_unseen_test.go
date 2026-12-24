@@ -83,7 +83,7 @@ func TestHistoryNeverNamesATaskTheReaderCannotSee(t *testing.T) {
 	if relEvents != 2 {
 		t.Errorf("history keeps the making and the removal: %d relation events, want 2", relEvents)
 	}
-	if !strings.Contains(where["history"], unseenTask) {
+	if !strings.Contains(where["history"], "a task you can't see") {
 		t.Errorf("history reads %q: want the other end as a task you can't see", where["history"])
 	}
 	adminHist, _ := e.s.History(e.ctx, e.admin, x.Key, 50)

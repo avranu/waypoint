@@ -12,7 +12,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -420,7 +419,7 @@ func TestEnsureUsersRepos(t *testing.T) {
 	for i := range sandbox.MaxSpecRepos + 1 {
 		many = append(many, &sandbox.Repo{ID: fmt.Sprintf("1/%d", 100+i), Slug: fmt.Sprintf("o/r%d", i), Owner: "1/o"})
 	}
-	if resp := ensure(h, r.spec(3, many...)); !strings.Contains(resp.Error, "at most") || !strings.Contains(resp.Error, strconv.Itoa(sandbox.MaxSpecRepos)) {
+	if resp := ensure(h, r.spec(3, many...)); !strings.Contains(resp.Error, "at most") || !strings.Contains(resp.Error, "50") {
 		t.Errorf("too many: %+v", resp)
 	}
 }

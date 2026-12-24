@@ -57,8 +57,8 @@ func TestStopFilesTrailingQuestionOnce(t *testing.T) {
 		t.Fatalf("filed %d requests, want 1", len(list))
 	}
 	q := list[0]
-	if q.Kind != RequestQuestion || !q.Auto || !strings.HasSuffix(autoMsg, q.Title) || !strings.HasSuffix(q.Title, "?") ||
-		len(q.Questions) != 1 || len(q.Questions[0].Choices) != 0 || q.Session == nil || !strings.Contains(q.Body, "1.7 m outside") || !strings.Contains(q.Body, autoQuestionFmt) {
+	if q.Kind != RequestQuestion || !q.Auto || q.Title != "Should a pin with no containing building fall back to the nearest one within 5 m?" ||
+		len(q.Questions) != 1 || len(q.Questions[0].Choices) != 0 || q.Session == nil || !strings.Contains(q.Body, "1.7 m outside") || !strings.Contains(q.Body, "Filed automatically") {
 		t.Fatalf("request: %+v", q)
 	}
 	tick(time.Second)

@@ -503,14 +503,14 @@ func TestArchiveLockContention(t *testing.T) {
 		t.Fatal("no lock")
 	}
 	res := archiveSync(t, e, dir)
-	if res.Archive == nil || res.Archive.Stopped != archiveBusy || res.Archive.Pieces != 0 {
+	if res.Archive == nil || res.Archive.Stopped != "another pass is running" || res.Archive.Pieces != 0 {
 		t.Errorf("busy: %+v", res.Archive)
 	}
 	if _, err := os.Stat(filepath.Join(e.dir, archiveStateFile)); err == nil {
 		t.Error("a pass that did not hold the lock wrote the state")
 	}
 	out := e.wp("usage", "sync", "--all", "--dir", dir)
-	if !strings.Contains(out, archiveBusy) || strings.Contains(out, "0 B still waiting") {
+	if !strings.Contains(out, "another pass is running") || strings.Contains(out, "0 B still waiting") {
 		t.Errorf("text: %q", out)
 	}
 	unlock()

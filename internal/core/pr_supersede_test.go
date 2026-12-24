@@ -664,7 +664,7 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 	}
 	var detail string
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT detail FROM audit_log WHERE action = 'pr.supersede' AND target_id = ?`, be.pr(450).ID).Scan(&detail); err != nil ||
-		!strings.Contains(detail, string(agentRuleOpened)) || !strings.Contains(detail, "sam") {
+		!strings.Contains(detail, string(agentRuleOpened)) || !strings.Contains(detail, "forge author sam") {
 		t.Fatalf("audit detail = %q (%v), want the rule and forge author", detail, err)
 	}
 

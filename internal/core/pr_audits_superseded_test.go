@@ -78,7 +78,7 @@ func TestSupersededPRAuditCancelledOnFastForwardPush(t *testing.T) {
 	if got.Status != AuditCancelled {
 		t.Fatalf("running audit after fast-forward push = %s (error %q), want cancelled", got.Status, got.Error)
 	}
-	if !strings.Contains(got.Error, supersededAuditPrefix+short(shaB)) {
+	if !strings.Contains(got.Error, "Superseded by push to "+short(shaB)) {
 		t.Errorf("cancel error = %q, want mention of push to %s", got.Error, short(shaB))
 	}
 	if st := be.jobState(job.ID); st != "cancelled" {
@@ -566,7 +566,7 @@ func TestCheckAuditsSweepCancelsRunningSupersededAuditAfterTransientError(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != AuditCancelled || !strings.Contains(got.Error, supersededAuditPrefix+short(shaB)) {
+	if got.Status != AuditCancelled || !strings.Contains(got.Error, "Superseded by push to "+short(shaB)) {
 		t.Fatalf("after CheckAudits recovery: status = %s (%q), want cancelled for %s", got.Status, got.Error, short(shaB))
 	}
 	if st := be.jobState(job.ID); st != "cancelled" {

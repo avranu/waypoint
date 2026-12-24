@@ -1,7 +1,6 @@
 package core
 
 import (
-	"fmt"
 	"testing"
 	"time"
 )
@@ -47,11 +46,11 @@ func TestInboxOwedStaysLiveAndRemovedMembersSeeNothing(t *testing.T) {
 		t.Errorf("a closed issue's assignment is live: %q", sec)
 	}
 	comment := &Notification{Kind: NotifyCommented, IssueKey: "WP-1", CreatedAt: old}
-	if sec, why := classifyInbox(comment, now, nil, "todo", true); sec != InboxStale || why != fmt.Sprintf("Over %d days old", inboxOldDays) {
+	if sec, why := classifyInbox(comment, now, nil, "todo", true); sec != InboxStale || why != "Over 30 days old" {
 		t.Errorf("an old comment: %q %q", sec, why)
 	}
 	alert := &Notification{Kind: NotifyQuota, CreatedAt: now.Add(-4 * 24 * time.Hour)}
-	if sec, why := classifyInbox(alert, now, nil, "", false); sec != InboxStale || why != fmt.Sprintf("Over %d days old", inboxEphemeralDays) {
+	if sec, why := classifyInbox(alert, now, nil, "", false); sec != InboxStale || why != "Over 3 days old" {
 		t.Errorf("a 4-day alert: %q %q", sec, why)
 	}
 

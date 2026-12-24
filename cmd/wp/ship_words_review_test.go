@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -179,7 +178,7 @@ func TestShipRefusesBeforePushing(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, code = e.run("pr", "open", "--file", file)
-	if code == 0 || !strings.Contains(out, strconv.Itoa(maxOpenRequest)) || pushed() {
+	if code == 0 || !strings.Contains(out, "too large") || !strings.Contains(out, "2097152") || pushed() {
 		t.Errorf("body too large: code %d pushed %v\n%s", code, pushed(), out)
 	}
 }

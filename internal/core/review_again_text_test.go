@@ -12,11 +12,11 @@ import (
 func TestAgainReadErrorSaysWhatHappensNext(t *testing.T) {
 	cause := errors.Join(errAgainRead, errors.New("database is locked"))
 	mine := againReadError("WP-1", false, cause)
-	if !strings.Contains(mine.Error(), "wp ship") || !errors.Is(mine, errAgainRead) {
+	if !strings.Contains(mine.Error(), "run wp ship again") || !errors.Is(mine, errAgainRead) {
 		t.Errorf("session's ship: %v", mine)
 	}
 	ours := againReadError("WP-1", true, cause)
-	if strings.Contains(ours.Error(), "wp ship") || !strings.Contains(ours.Error(), "Waypoint") || !errors.Is(ours, errAgainRead) {
+	if strings.Contains(ours.Error(), "wp ship") || !strings.Contains(ours.Error(), "Waypoint tries again") || !errors.Is(ours, errAgainRead) {
 		t.Errorf("Waypoint's ship: %v", ours)
 	}
 }

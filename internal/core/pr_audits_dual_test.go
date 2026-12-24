@@ -437,7 +437,7 @@ func TestFirstHeadDualAuditsSupersessionAndRequeue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Status != AuditCancelled || !strings.Contains(got.Error, supersededAuditPrefix+short(shaB)) {
+			if got.Status != AuditCancelled || !strings.Contains(got.Error, "Superseded by push to "+short(shaB)) {
 				t.Fatalf("audit #%d after fast-forward push = %s %q, want superseded cancel", a.ID, got.Status, got.Error)
 			}
 		}

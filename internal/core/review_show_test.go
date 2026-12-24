@@ -50,7 +50,7 @@ func TestReviewPostsTheFirstAndKeepsTheRest(t *testing.T) {
 		t.Fatalf("runs = %+v", done)
 	}
 	for n, m := range pe.llm.calls {
-		if m == muse && (strings.Contains(pe.llm.prompts[n], "At most") || !strings.Contains(pe.llm.prompts[n], strings.TrimSpace(promptLimit))) {
+		if m == muse && (strings.Contains(pe.llm.prompts[n], "At most") || !strings.Contains(pe.llm.prompts[n], "Report every problem you find")) {
 			t.Errorf("the reviewer was told a number:\n%s", pe.llm.prompts[n])
 		}
 	}

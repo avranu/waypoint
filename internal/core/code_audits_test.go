@@ -50,7 +50,7 @@ func TestAuditOfAPullRequest(t *testing.T) {
 		in.DiffFrom != "main" || in.JSONSchema == "" || in.Branch != "" {
 		t.Fatalf("job = %s %+v", claim.Kind, in)
 	}
-	for _, want := range []string{"me/app#7", "Export the board", "<untrusted>", DefaultAuditInstructions} {
+	for _, want := range []string{"me/app#7", "Export the board", "<untrusted>", DefaultAuditInstructions, "Change nothing"} {
 		if !strings.Contains(in.Prompt, want) {
 			t.Errorf("the prompt lacks %q:\n%s", want, in.Prompt)
 		}

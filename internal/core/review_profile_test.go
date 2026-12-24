@@ -54,7 +54,7 @@ func TestReviewProfileLimits(t *testing.T) {
 	if p := ownReviewBrief("Review it.", AutopilotLimits{}); !strings.HasPrefix(p, "Review it.") || !strings.Contains(p, "<brief>\n"+briefText(promptText(DefaultReviewText))+"\n</brief>") {
 		t.Fatalf("no brief: %q", p)
 	}
-	if p := ownReviewBrief("Review it.", AutopilotLimits{ReviewText: ptrOf("  ")}); !strings.Contains(p, "<brief>\n"+briefText(promptText(DefaultReviewText))+"\n</brief>") {
+	if p := ownReviewBrief("Review it.", AutopilotLimits{ReviewText: ptrOf("  ")}); !strings.Contains(p, "<brief>\n") || !strings.Contains(p, "Your job is to break it") {
 		t.Fatalf("a blank brief: %q", p)
 	}
 	if p := ownReviewBrief("Review it.", AutopilotLimits{ReviewText: ptrOf("Check the locks.")}); !strings.Contains(p, "<brief>\nCheck the locks.\n</brief>") {

@@ -65,9 +65,9 @@ func TestGitHubWorkflowProblems(t *testing.T) {
 		{"job contents write", sub("      contents: read\n      security", "      contents: write\n      security"), []string{"contents: write"}},
 		{"job id-token write", sub("      security-events: write", "      id-token: write"), []string{"id-token: write"}},
 		{"runs-on self-hosted", sub("ubuntu-latest", "self-hosted"), []string{"self-hosted"}},
-		{"if missing", sub("    if: github.server_url == 'https://github.com' && github.ref == 'refs/heads/main'\n", ""), []string{"if:", githubOnly}},
-		{"if or true", sub("github.ref == 'refs/heads/main'", "github.ref == 'refs/heads/main' || true"), []string{"if:", githubOnly}},
-		{"if or first", sub("github.server_url == 'https://github.com' &&", "true || github.server_url == 'https://github.com' &&"), []string{"if:", githubOnly}},
+		{"if missing", sub("    if: github.server_url == 'https://github.com' && github.ref == 'refs/heads/main'\n", ""), []string{"if:", "github.server_url == 'https://github.com'"}},
+		{"if or true", sub("github.ref == 'refs/heads/main'", "github.ref == 'refs/heads/main' || true"), []string{"if:", "github.server_url == 'https://github.com'"}},
+		{"if or first", sub("github.server_url == 'https://github.com' &&", "true || github.server_url == 'https://github.com' &&"), []string{"if:", "github.server_url == 'https://github.com'"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

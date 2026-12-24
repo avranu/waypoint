@@ -370,7 +370,7 @@ func TestSnapshotCapsLongListsSoTheRestSurvives(t *testing.T) {
 	}
 	inv := invOf(t, sn)
 	if len(inv.Skills["user"]) != snapshotMaxNames || inv.Skills["user"][0] != "a-rather-long-skill-name-0000" || sn.Missing["inventory.skills.user.truncated"] == "" ||
-		!strings.Contains(sn.Missing["inventory.skills.user.truncated"], strconv.Itoa(totalSkills-snapshotMaxNames)) {
+		!strings.Contains(sn.Missing["inventory.skills.user.truncated"], "2800") {
 		t.Errorf("skills: %d listed, %q", len(inv.Skills["user"]), sn.Missing["inventory.skills.user.truncated"])
 	}
 	if inv.Env["CLAUDE_CODE_ENTRYPOINT"] != "cli" || inv.Settings[0].Keys["model"] != "opus" || len(inv.MCP["user"]) != 1 {

@@ -163,7 +163,7 @@ func TestDraftFirstLifecycle(t *testing.T) {
 		t.Fatalf("title edits %v", e)
 	}
 	rd, _ := be.s.readiness(be.ctx, pr)
-	if rd.Ready || !slices.ContainsFunc(rd.Reasons, isFullRunReason) {
+	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, ";"), "full run hasn't finished") {
 		t.Fatalf("ready on the draft tier's statuses: %+v", rd)
 	}
 	if st := be.stage(); st != "ready (full run pending)" {
@@ -383,7 +383,7 @@ func TestMarkReadyAfterTheEditsWebhook(t *testing.T) {
 		t.Fatalf("merged on the draft tier's checks")
 	}
 	rd, _ := be.s.readiness(be.ctx, pr)
-	if rd.Ready || !slices.ContainsFunc(rd.Reasons, isFullRunReason) {
+	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, ";"), "full run hasn't finished") {
 		t.Fatalf("ready on the draft tier's statuses: %+v", rd)
 	}
 }
@@ -944,12 +944,12 @@ func TestPersonsReadyEditPutsCIBackToPending(t *testing.T) {
 		t.Fatalf("after the edit: state %q ready at %q status %d", pr.State, pr.readySHA, pr.readyStatusID)
 	}
 	rd, err := be.s.readiness(be.ctx, pr)
-	if err != nil || rd.Ready || !slices.ContainsFunc(rd.Reasons, isFullRunReason) {
+	if err != nil || rd.Ready || !strings.Contains(strings.Join(rd.Reasons, ";"), "full run hasn't finished") {
 		t.Fatalf("ready on the draft run's skips: %+v %v", rd, err)
 	}
 	be.draftChecks(head, CommitCheck{State: CheckSuccess, ID: 9, Description: "Successful in 4m"}, CommitCheck{State: CheckSuccess, ID: 10, Description: "Successful in 9m"})
 	pr = be.pr(7)
-	if rd, err = be.s.readiness(be.ctx, pr); err != nil || slices.ContainsFunc(rd.Reasons, isFullRunReason) || pr.CIState != CIPassed {
+	if rd, err = be.s.readiness(be.ctx, pr); err != nil || strings.Contains(strings.Join(rd.Reasons, ";"), "full run") || pr.CIState != CIPassed {
 		t.Fatalf("after the full run: %+v %v ci %q", rd, err, pr.CIState)
 	}
 	// An edit that keeps it open changes nothing.
@@ -983,12 +983,12 @@ func TestPersonsReadyEditBeforeStatusesIsHeld(t *testing.T) {
 	be.draftChecks(head, CommitCheck{State: CheckSuccess, ID: 5, Description: "Has been skipped"}, CommitCheck{State: CheckSuccess, ID: 6, Description: "Has been skipped"})
 	pr = be.pr(7)
 	rd, err := be.s.readiness(be.ctx, pr)
-	if err != nil || rd.Ready || !slices.ContainsFunc(rd.Reasons, isFullRunReason) || pr.CIState == CIPassed {
+	if err != nil || rd.Ready || !strings.Contains(strings.Join(rd.Reasons, ";"), "full run hasn't finished") || pr.CIState == CIPassed {
 		t.Fatalf("ready on the draft run's skips: %+v %v ci %q", rd, err, pr.CIState)
 	}
 	be.draftChecks(head, CommitCheck{State: CheckSuccess, ID: 9, Description: "Successful in 4m"}, CommitCheck{State: CheckSuccess, ID: 10, Description: "Successful in 9m"})
 	pr = be.pr(7)
-	if rd, err = be.s.readiness(be.ctx, pr); err != nil || slices.ContainsFunc(rd.Reasons, isFullRunReason) || pr.CIState != CIPassed {
+	if rd, err = be.s.readiness(be.ctx, pr); err != nil || strings.Contains(strings.Join(rd.Reasons, ";"), "full run") || pr.CIState != CIPassed {
 		t.Fatalf("after the full run: %+v %v ci %q", rd, err, pr.CIState)
 	}
 }

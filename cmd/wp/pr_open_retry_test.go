@@ -73,7 +73,7 @@ func TestCLIPROpenForgeDown(t *testing.T) {
 
 	out, code := e.run("pr", "open")
 	if code != 0 || !strings.Contains(out, "git.example.com didn't answer") ||
-		!strings.Contains(out, "Opened robin/waypoint#41") || len(slept) != 1 || slept[0] != prOpenRetries[0] {
+		!strings.Contains(out, "Opened robin/waypoint#41") || !strings.Contains(out, "trying again in 5s") || len(slept) != 1 || slept[0] != 5*time.Second {
 		t.Fatalf("one quiet attempt: %d slept %v\n%s", code, slept, out)
 	}
 

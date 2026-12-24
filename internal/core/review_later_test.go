@@ -55,7 +55,7 @@ func distinctFindings(n int, sev string) []string {
 func TestReviewGuardNoteCountsOneReviewersCut(t *testing.T) {
 	pe, run := laterReview(t, 0, distinctFindings(findingsGuard+30, "low"))
 	reviews := pe.fg.reviewsOn(pe.f, "me/app", 5)
-	if len(reviews) != 1 || !strings.Contains(reviews[0], fmt.Sprintf("30 findings past the guard of %d", findingsGuard)) {
+	if len(reviews) != 1 || !strings.Contains(reviews[0], "30 findings past the guard of 100") {
 		t.Fatalf("reviews = %q", reviews)
 	}
 	if len(run.Findings) != findingsGuard {

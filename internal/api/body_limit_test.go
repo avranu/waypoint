@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -29,7 +28,7 @@ func TestOversizedBodyAnswers413(t *testing.T) {
 	var errResp struct {
 		Error string `json:"error"`
 	}
-	if err := json.Unmarshal(b, &errResp); err != nil || !strings.HasPrefix(errResp.Error, errBodyTooLarge.Error()) || !strings.Contains(errResp.Error, strconv.Itoa(2<<20)) {
+	if err := json.Unmarshal(b, &errResp); err != nil || !strings.Contains(errResp.Error, "request body too large (limit 2097152)") || strings.Contains(errResp.Error, "EOF") {
 		t.Errorf("error body = %.200s (err=%v)", b, err)
 	}
 	if code, b := c.do("POST", "/api/v1/projects", map[string]any{"name": "Fine", "key": "FIN"}); code != 200 {
