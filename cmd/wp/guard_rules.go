@@ -351,7 +351,9 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				subFinds = appendUniqueInts(subFinds, finds...)
 			}
 		}
-		activeFetch := inFetch || (fetch && c.PipeIn)
+		// A redirect may feed stdin a download: sh < <(curl …), sh <<< "$(curl …)".
+		stdinFetch := c.RedirIn && slices.ContainsFunc(c.Subs, g.hasFetcher)
+		activeFetch := inFetch || (fetch && c.PipeIn) || stdinFetch
 		if len(stack) > 0 && stack[len(stack)-1].inFetched {
 			activeFetch = true
 		}
@@ -364,6 +366,11 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		}
 		if len(stack) > 0 && len(stack[len(stack)-1].inFinds) > 0 {
 			activeFinds = appendUniqueInts(activeFinds, stack[len(stack)-1].inFinds...)
+		}
+		// The paths substitutions list may also arrive on stdin (< <(find …),
+		// <<< "$(find …)") or in xargs's argument file (-a <(find …)).
+		if len(subFinds) > 0 && (c.RedirIn || slices.ContainsFunc(c.Words, func(w string) bool { return path.Base(w) == "xargs" })) {
+			activeFinds = appendUniqueInts(activeFinds, subFinds...)
 		}
 		// Standalone piped or detached commands run in their own subshell and
 		// cannot mutate the enclosing shell's variables. Piped compound groups
@@ -489,12 +496,9 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		// After the restore: builtins like `IFS= read -r D` and `printf -v B`
 		// mutate outer shell variables without a tracked `NAME=val` assignment.
 		if !inChild {
-			var readFinds []int
-			if !c.RedirIn {
-				readFinds = activeFinds
-			}
-			if c.RedirIn && len(subFinds) > 0 {
-				readFinds = appendUniqueInts(readFinds, subFinds...)
+			readFinds := activeFinds
+			if c.RedirIn {
+				readFinds = subFinds
 			}
 			g.recordVarMutations(name, args, readFinds)
 		}
@@ -515,6 +519,13 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				return h, nil
 			}
 		}
+		// What reads a downloaded stdin may pass it on: cat < <(curl …) | sh.
+		if stdinFetch {
+			fetch = true
+			if len(stack) > 0 {
+				stack[len(stack)-1].outFetched = true
+			}
+		}
 		// The roots last the whole pipeline (and any piped compound group):
 		// a command between find and xargs may hand the paths on. Checked
 		// before this command's own roots join.
@@ -528,10 +539,18 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		if len(activeFinds) > 0 {
 			allOutFinds = appendUniqueInts(allOutFinds, activeFinds...)
 		}
+		// A command may print what its substitutions listed: echo $(find …).
+		if len(subFinds) > 0 {
+			pipeFinds = appendUniqueInts(pipeFinds, subFinds...)
+			allOutFinds = appendUniqueInts(allOutFinds, subFinds...)
+			if len(stack) > 0 {
+				stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, subFinds...)
+			}
+		}
 		if name == "find" {
 			roots, exprIdx := findRoots(args)
 			if id := g.addFoundSource(roots, findHasFilter(args, exprIdx)); id > 0 {
-				pipeFinds = []int{id}
+				pipeFinds = appendUniqueInts(pipeFinds, id)
 				allOutFinds = appendUniqueInts(allOutFinds, id)
 				if len(stack) > 0 {
 					stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, id)
@@ -1972,27 +1991,6 @@ func (g *guard) recordVarMutations(name string, args []string, foundIDs []int) {
 	}
 }
 
-// pipedScriptHit reports a ruleWebCode hit when a command receiving piped
-// fetcher output executes a script whose non-piped command reads stdin as code
-// (for example `curl ... | sh -c 'sh -s'` or `curl ... | wp ship --check sh`).
-func (g *guard) pipedScriptHit(cmds []*guardCmd, what string) *guardHit {
-	if !g.pipeFetch {
-		return nil
-	}
-	for _, ic := range cmds {
-		if ic.PipeIn {
-			continue
-		}
-		rest, _, _, _, _, _ := g.unwrap(ic.Words, ic.Open)
-		if len(rest) > 0 && readsStdinAsCode(path.Base(rest[0]), rest[1:]) {
-			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", what)); h != nil {
-				return h
-			}
-		}
-	}
-	return nil
-}
-
 // shellBody checks the script given to `bash -c`.
 func (g *guard) shellBody(args []string, depth int) *guardHit {
 	for i, a := range args {
@@ -2002,11 +2000,8 @@ func (g *guard) shellBody(args []string, depth int) *guardHit {
 				// Any positional parameter may hold a found path.
 				script = rePositional.ReplaceAllLiteralString(script, guardFoundToken(g.argFoundID))
 			}
-			cmds := parseShell(script)
-			if h := g.pipedScriptHit(cmds, "sh -c"); h != nil {
-				return h
-			}
-			h, _ := g.childIn(cmds, depth+1, false, g.pipeFinds)
+			// The script's commands share the caller's stdin, as eval's do.
+			h, _ := g.childIn(parseShell(script), depth+1, g.pipeFetch, g.pipeFinds)
 			return h
 		}
 	}
@@ -2204,11 +2199,8 @@ func (g *guard) wpShellHit(c *guardCmd, what, script string, depth int) *guardHi
 			}
 		}
 	}
-	cmds := parseShell(script)
-	if h := g.pipedScriptHit(cmds, what); h != nil {
-		return h
-	}
-	return g.child(cmds, depth+1)
+	h, _ := g.childIn(parseShell(script), depth+1, g.pipeFetch, g.pipeFinds)
+	return h
 }
 
 // wpCheckHit checks commands run by `wp ship --check CMD` (and its aliases).
@@ -5203,7 +5195,7 @@ func findHasFilter(args []string, exprIdx int) bool {
 			a == "," || a == "-true":
 			negated = false
 		case findOneArgPreds[a] || (strings.HasPrefix(a, "-newer") && len(a) == 8):
-			if !negated {
+			if !negated && (i+1 >= len(args) || !findMatchesAll(a, args[i+1])) {
 				return true
 			}
 			negated = false
@@ -5214,6 +5206,26 @@ func findHasFilter(args []string, exprIdx int) bool {
 			}
 			negated = false
 		}
+	}
+	return false
+}
+
+// findMatchesAll: the predicate holds for (all but) every entry, so it narrows
+// nothing: -name '*', -path './*', -regex '.*', -size +0.
+func findMatchesAll(pred, val string) bool {
+	switch pred {
+	case "-name", "-iname":
+		return strings.Contains(val, "*") && strings.Trim(val, "*?") == "" && strings.Count(val, "?") <= 1
+	case "-path", "-ipath", "-wholename", "-iwholename":
+		v := strings.TrimPrefix(val, "./")
+		return v == ".*" || strings.Contains(v, "*") && strings.Trim(v, "*/") == ""
+	case "-regex", "-iregex":
+		v := strings.TrimSuffix(strings.TrimPrefix(val, "^"), "$")
+		v = strings.TrimPrefix(strings.TrimPrefix(v, `\./`), "./")
+		return v == ".*" || v == ".+" || v == ".*/.*"
+	case "-size":
+		rest, ok := strings.CutPrefix(val, "+0")
+		return ok && strings.Trim(rest, "bcwkMG") == ""
 	}
 	return false
 }
