@@ -2112,7 +2112,8 @@ func (s *Service) unverifiedHold(ctx context.Context, pr *PullRequest, subject s
 // disputedVerifyingAuditNote reports when a qualifying full follow-up audit
 // already ran on pr's current head after maxDecidedAt, has no open/confirmed
 // findings left, and failed to verify only because an agent rejected a
-// critical/high finding without confirmation (WP-2734).
+// critical/high finding in a way the merge gate doesn't accept
+// (verifierRefusedRejections); it names those findings (WP-2734).
 func (s *Service) disputedVerifyingAuditNote(ctx context.Context, pr *PullRequest, maxDecidedAt int64) string {
 	if pr == nil || pr.HeadSHA == "" {
 		return ""
@@ -2124,7 +2125,7 @@ func (s *Service) disputedVerifyingAuditNote(ctx context.Context, pr *PullReques
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.target, a.base, a.ref, coalesce(a.to_sha, ''), a.model, a.created_at, coalesce(a.attempts, '')
 		FROM code_audits a
 		WHERE a.pr_id = ? AND a.purpose = '' AND a.status = ? AND a.target IN ('pr', 'branch')
-			AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.model != ? AND `+verifierInstructionsSQL+`
 			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		ORDER BY a.id DESC`,
 		pr.ID, AuditDone, ownReportModel, DefaultAuditInstructions)
@@ -2161,20 +2162,14 @@ func (s *Service) disputedVerifyingAuditNote(ctx context.Context, pr *PullReques
 			WHERE audit_id = ? AND severity IN ('critical', 'high') AND state IN ('open', 'confirmed')`, c.id).Scan(&openCount) != nil || openCount > 0 {
 			continue
 		}
-		frows, ferr := s.db.R.QueryContext(ctx, `SELECT ordinal FROM code_audit_findings
-			WHERE audit_id = ? AND severity IN ('critical', 'high') AND state = 'rejected' AND decided_by IS NULL AND verdict != ?
-			ORDER BY ordinal`, c.id, VerdictRefuted)
-		if ferr != nil {
+		refused, err := s.verifierRefusedRejections(ctx, pr.ID, c.id)
+		if err != nil {
 			continue
 		}
-		var disputed []string
-		for frows.Next() {
-			var ord int
-			if frows.Scan(&ord) == nil {
-				disputed = append(disputed, fmt.Sprintf("%d.%d", c.id, ord))
-			}
+		disputed := make([]string, len(refused))
+		for i, ord := range refused {
+			disputed[i] = fmt.Sprintf("%d.%d", c.id, ord)
 		}
-		_ = frows.Close()
 		if len(disputed) > 0 {
 			return fmt.Sprintf("follow-up audit #%d ran on %s but couldn't verify because critical/high finding%s (%s) %s rejected by an agent without confirmation",
 				c.id, short(sha), plural(len(disputed)), strings.Join(disputed, ", "), map[bool]string{true: "was", false: "were"}[len(disputed) == 1])
@@ -3745,60 +3740,74 @@ const verifierStandingFindingSQL = `EXISTS (
 // so a follow-up audit with an improperly dismissed critical/high finding never
 // clears an earlier unverified-fix hold (WP-2274, WP-2741).
 func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, auditID int64) (bool, error) {
+	refused, err := s.verifierRefusedRejections(ctx, prID, auditID)
+	return err == nil && len(refused) == 0, err
+}
+
+// verifierRefusedRejections returns the ordinals of auditID's agent-rejected
+// critical/high findings that verifierRejectedFindingsQualify doesn't accept.
+func (s *Service) verifierRefusedRejections(ctx context.Context, prID, auditID int64) ([]int, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT ordinal, evidence, decided_strength, decided_model, coalesce(decided_agent, ''), coalesce(decided_at, 0)
 		FROM code_audit_findings
 		WHERE audit_id = ? AND severity IN ('critical', 'high')
-			AND state = 'rejected' AND decided_by IS NULL AND verdict != ?`,
+			AND state = 'rejected' AND decided_by IS NULL AND verdict != ?
+		ORDER BY ordinal`,
 		auditID, VerdictRefuted)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	type rejFinding struct {
-		ordinal         int
-		evidence        string
-		decidedStrength string
-		decidedModel    string
-		decidedAgent    string
-		decidedAt       int64
-	}
-	var list []rejFinding
+	var list []verifierRejection
 	for rows.Next() {
-		var f rejFinding
+		var f verifierRejection
 		if err := rows.Scan(&f.ordinal, &f.evidence, &f.decidedStrength, &f.decidedModel, &f.decidedAgent, &f.decidedAt); err != nil {
 			_ = rows.Close()
-			return false, err
+			return nil, err
 		}
 		list = append(list, f)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return false, err
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
-		return false, err
+		return nil, err
 	}
+	var refused []int
 	for _, f := range list {
-		if strings.TrimSpace(f.evidence) == "" {
-			return false, nil
+		ok, err := s.verifierRejectionQualifies(ctx, prID, auditID, f)
+		if err != nil {
+			return nil, err
 		}
-		if strings.HasPrefix(f.decidedStrength, string(strength.AtLeast)+": ") ||
-			strings.HasPrefix(f.decidedStrength, auditreject.VerdictVerifiedCrossFamily+": ") {
-			// The verdict alone says nothing about who reached it.
-			if strings.TrimSpace(f.decidedModel) == "" || strings.TrimSpace(f.decidedAgent) == "" {
-				return false, nil
-			}
-			continue
+		if !ok {
+			refused = append(refused, f.ordinal)
 		}
-		if f.decidedStrength == "" && prID != 0 && f.decidedAt > 0 {
-			ok, err := s.babysitRoundRejectionQualifies(ctx, prID, auditID, f.ordinal, f.decidedAgent, f.decidedAt)
-			if err != nil || !ok {
-				return false, err
-			}
-			continue
-		}
+	}
+	return refused, nil
+}
+
+// verifierRejection is an agent's rejection of a critical/high finding.
+type verifierRejection struct {
+	ordinal         int
+	evidence        string
+	decidedStrength string
+	decidedModel    string
+	decidedAgent    string
+	decidedAt       int64
+}
+
+func (s *Service) verifierRejectionQualifies(ctx context.Context, prID, auditID int64, f verifierRejection) (bool, error) {
+	if strings.TrimSpace(f.evidence) == "" {
 		return false, nil
 	}
-	return true, nil
+	if strings.HasPrefix(f.decidedStrength, string(strength.AtLeast)+": ") ||
+		strings.HasPrefix(f.decidedStrength, auditreject.VerdictVerifiedCrossFamily+": ") {
+		// The verdict alone says nothing about who reached it.
+		return strings.TrimSpace(f.decidedModel) != "" && strings.TrimSpace(f.decidedAgent) != "", nil
+	}
+	if f.decidedStrength == "" && prID != 0 && f.decidedAt > 0 {
+		return s.babysitRoundRejectionQualifies(ctx, prID, auditID, f.ordinal, f.decidedAgent, f.decidedAt)
+	}
+	return false, nil
 }
 
 // babysitJobMatchesDecidedAgent reports whether a pre-WP-2741 rejection's
