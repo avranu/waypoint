@@ -746,7 +746,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		// are already scoped by frame.isolated so assignments inside them stay
 		// visible within the group and are restored when the group closes.
 		inSubshell := c.Detached || (c.PipeIn && len(toPush) == 0) ||
-			(i+1 < len(cmds) && cmds[i+1].PipeIn && inGroup(cmds[i+1].Group, c.Group))
+			(i+1 < len(cmds) && cmds[i+1].PipeIn && (c.Group == nil || inGroup(cmds[i+1].Group, c.Group)))
 		prevSubFinds, prevSubFetched := g.subFinds, g.subFetched
 		g.subFinds = allSubFinds
 		g.subFetched = subFetched || heredocFetched
@@ -879,11 +879,6 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 			h, out, ranBody = g.simple(c, name, args, depth)
 			simpleOut.merge(out)
 		}
-		if h == nil {
-			var out scriptOutput
-			h, out = g.evaluatedCmd(c, rest, restOpen, depth, activeFetch, activeFinds, activeScripts)
-			simpleOut.merge(out)
-		}
 		g.pipeFetch = prevPipeFetch
 		g.pipeFinds = prevPipeFinds
 		g.pipeScripts = prevPipeScripts
@@ -908,6 +903,13 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				readFetched = stdinFetch
 			}
 			g.recordVarMutations(name, args, readFinds, readFetched, argTaint, subFetched || heredocFetched, allSubFinds)
+		}
+		// After the restores: this runs the whole command again, wrappers and
+		// prefix assignments included, with the command word filled in.
+		if h == nil {
+			var out scriptOutput
+			h, out = g.evaluatedCmd(c, rest, depth, inSubshell, activeFetch, activeFinds, activeScripts)
+			simpleOut.merge(out)
 		}
 		if h != nil {
 			return h, scriptOutput{}
@@ -2500,28 +2502,49 @@ func (g *guard) cmdWordValues(word string) ([]string, bool) {
 }
 
 // evaluatedCmd checks a command in an evaluated script whose command word is
-// built from variables (after wrappers, in `rest`): it checks the command for
-// each value the word may hold, and marks the script unreadable otherwise.
-func (g *guard) evaluatedCmd(c *guardCmd, rest []string, open []bool, depth int, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
+// built from variables (after wrappers, in `rest`). For each value the word may
+// hold it runs the command, value filled in, in the current shell, so a `cd`,
+// `export` or `source` behind the variable carries on to later commands. It
+// marks the script unreadable when the word can't be read.
+func (g *guard) evaluatedCmd(c *guardCmd, rest []string, depth int, inSubshell, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
 	var out scriptOutput
 	if !g.evaluating || len(rest) == 0 || !strings.Contains(rest[0], "$") {
 		return nil, out
 	}
 	values, ok := g.cmdWordValues(rest[0])
-	if !ok {
+	// A wrapper that rewrites its words (env -S) leaves nowhere to fill it in.
+	at := len(c.Words) - len(rest)
+	if !ok || at < 0 || !slices.Equal(c.Words[at:], rest) {
 		g.dynamicCmd = true
 		return nil, out
 	}
+	// Only one of several values runs, so treat them as branches: every
+	// directory reached stays possible and their installs aren't trusted.
+	if len(values) > 1 {
+		dir, lost, altDirs := g.dir, g.lost, append([]string(nil), g.altDirs...)
+		installedDirs := cloneDirSet(g.installedDirs)
+		g.condDepth++
+		defer func() {
+			g.condDepth--
+			reached := g.candidateDirs()
+			var over bool
+			g.dir, g.lost, g.installedDirs = dir, lost || g.lost, installedDirs
+			g.altDirs, over = appendUniqueDirs(altDirs, dir, reached...)
+			g.dirOverflow = g.dirOverflow || over
+		}()
+	}
 	for _, v := range values {
-		run := *c
 		// An unquoted expansion splits into words.
-		run.Words = append(strings.Fields(v), rest[1:]...)
+		fields := strings.Fields(v)
+		run := *c
+		run.Words = slices.Concat(c.Words[:at], fields, rest[1:])
 		run.Open = nil
-		if len(open) == len(rest) {
-			run.Open = append(make([]bool, len(run.Words)-len(rest)+1), open[1:]...)
+		if len(c.Open) == len(c.Words) {
+			run.Open = slices.Concat(c.Open[:at], make([]bool, len(fields)), c.Open[at+1:])
 		}
-		run.Group, run.PipeIn = nil, false
-		h, o := g.childIn([]*guardCmd{&run}, depth+1, inFetch, inFinds, inScripts)
+		// The caller has applied this command's boundary and group.
+		run.Group, run.PipeIn, run.AndIn, run.Detached = nil, false, true, inSubshell
+		h, o := g.scriptOut([]*guardCmd{&run}, depth+1, inFetch, inFinds, inScripts)
 		out.merge(o)
 		if h != nil {
 			return h, out

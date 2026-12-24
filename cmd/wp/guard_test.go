@@ -3851,6 +3851,27 @@ func TestGuardAudit5949StdinScriptsAndConditionalDirs(t *testing.T) {
 		{`bash -c 'S=ls; T=$(cat /tmp/payload); ${S:+$T}'`, ruleGuard},
 		{`bash -c 'S=ls; T=sudo; ${S:+$T} id'`, ruleRoot},
 
+		// 5964.1: a command word from a variable runs in the current shell,
+		// with its wrappers and prefix assignments.
+		{`bash -c 'S=cd; $S /etc; echo x > hosts'`, ruleHost},
+		{`bash -c 'S=cd; $S /etc; cp a hosts'`, ruleHost},
+		{`bash -c 'S="cd /etc"; $S; echo x > hosts'`, ruleHost},
+		{`bash -c 'S=cd; builtin $S /etc; echo x > hosts'`, ruleHost},
+		{`bash -c 'S=cd; true && $S /etc && echo x > hosts'`, ruleHost},
+		{`bash -c 'S=cd; if true; then $S /etc; fi; echo x > hosts'`, ruleHost},
+		{`bash -c 'S=ls; S=cd; $S /etc; echo x > hosts'`, ruleHost},
+		{`bash -c 'S=cd; S=ls; $S /etc; echo x > hosts'`, ruleHost},
+		{`bash -c 'S=export; $S D=/etc; echo x > $D/hosts'`, ruleHost},
+		{`bash -c 'S=read; D=/tmp; $S D; echo x > "$D"'`, ""},
+		{`bash -c 'S=cp; D=/etc; D=/tmp $S a $D/hosts'`, ruleHost},
+		{`bash -c 'S=cd; env $S /etc; echo x > hosts'`, ""},
+		{`bash -c 'S=cd; $S /etc | cat; echo x > hosts'`, ""},
+		{`bash -c 'cd /etc | cat; echo x > hosts'`, ""},
+		{`cd /etc | cat; echo x > hosts`, ""},
+		{`cd /etc; cd /tmp | cat; echo x > hosts`, ruleHost},
+		{`cd /etc | { cat; }; echo x > hosts`, ""},
+		{`bash -c 'S=cd; ($S /etc); echo x > hosts'`, ""},
+
 		// 5949.6: npx checks every candidate directory after conditional cd.
 		{`npx left-pad`, ""},
 		{`if true; then cd /tmp; fi; npx left-pad`, ruleInstall},
