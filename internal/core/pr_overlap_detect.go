@@ -8,19 +8,133 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
+
+const overlapCleanCacheMax = 4096
+
+type overlapCleanFingerprint struct {
+	baseRef       string
+	lowHeadRef    string
+	highHeadRef   string
+	lowHeadSHA    string
+	highHeadSHA   string
+	lowMergeable  int8
+	highMergeable int8
+	sharedKey     string
+	relsKey       string
+}
+
+type overlapCleanCache struct {
+	mu      sync.Mutex
+	entries map[[2]int64]overlapCleanFingerprint
+}
+
+func (c *overlapCleanCache) matches(pair [2]int64, fp overlapCleanFingerprint) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	got, ok := c.entries[pair]
+	return ok && got == fp
+}
+
+func (c *overlapCleanCache) set(pair [2]int64, fp overlapCleanFingerprint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[[2]int64]overlapCleanFingerprint)
+	} else if _, exists := c.entries[pair]; !exists && len(c.entries) >= overlapCleanCacheMax {
+		clear(c.entries)
+	}
+	c.entries[pair] = fp
+}
+
+func (c *overlapCleanCache) delete(pair [2]int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, pair)
+}
+
+func (c *overlapCleanCache) deletePR(prID int64) {
+	if prID == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for pair := range c.entries {
+		if pair[0] == prID || pair[1] == prID {
+			delete(c.entries, pair)
+		}
+	}
+}
+
+type overlapDiffCacheKey struct {
+	prID    int64
+	baseRef string
+	headSHA string
+}
+
+func overlapMergeableTriState(m *bool) int8 {
+	if m == nil {
+		return -1
+	}
+	if *m {
+		return 1
+	}
+	return 0
+}
+
+func overlapCleanFingerprintFor(low, high *PullRequest, filesA, filesB []string, rels []proverlap.RelationSignal) (overlapCleanFingerprint, bool) {
+	if low == nil || high == nil || !low.filesKnown || !high.filesKnown || low.HeadSHA == "" || high.HeadSHA == "" {
+		return overlapCleanFingerprint{}, false
+	}
+	setA := make(map[string]bool, len(filesA))
+	for _, p := range filesA {
+		if p = strings.TrimSpace(p); p != "" {
+			setA[p] = true
+		}
+	}
+	var shared []string
+	seen := map[string]bool{}
+	for _, p := range filesB {
+		p = strings.TrimSpace(p)
+		if p != "" && setA[p] && !seen[p] {
+			seen[p] = true
+			shared = append(shared, p)
+		}
+	}
+	slices.Sort(shared)
+	var relKeys []string
+	if len(rels) > 0 {
+		relKeys = make([]string, 0, len(rels))
+		for _, r := range rels {
+			relKeys = append(relKeys, overlapRelationKey(r))
+		}
+		slices.Sort(relKeys)
+	}
+	return overlapCleanFingerprint{
+		baseRef:       low.BaseRef,
+		lowHeadRef:    low.HeadRef,
+		highHeadRef:   high.HeadRef,
+		lowHeadSHA:    strings.ToLower(strings.TrimSpace(low.HeadSHA)),
+		highHeadSHA:   strings.ToLower(strings.TrimSpace(high.HeadSHA)),
+		lowMergeable:  overlapMergeableTriState(low.Mergeable),
+		highMergeable: overlapMergeableTriState(high.Mergeable),
+		sharedKey:     strings.Join(shared, "\x00"),
+		relsKey:       strings.Join(relKeys, "\n"),
+	}, true
+}
 
 // DetectPROverlaps checks prID against every other open/draft non-fork PR in
 // the same repo targeting the same base branch unstacked, clears stale overlap
 // records that no longer apply, records detected overlaps, and proactively
 // triggers goal-aware reconciliation.
 func (s *Service) DetectPROverlaps(ctx context.Context, prID int64) ([]*PROverlap, error) {
-	return s.detectPROverlaps(ctx, prID, nil, false)
+	return s.detectPROverlaps(ctx, prID, nil, nil, false)
 }
 
-func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs map[[2]int64]bool, forceRecheck bool) ([]*PROverlap, error) {
+func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs map[[2]int64]bool, diffCache map[overlapDiffCacheKey]string, forceRecheck bool) ([]*PROverlap, error) {
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return nil, err
@@ -40,6 +154,7 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 	s.resolveStaleOverlapsForPR(ctx, pr)
 
 	if !prEligibleForOverlap(pr) {
+		s.overlapClean.deletePR(pr.ID)
 		return nil, nil
 	}
 
@@ -73,6 +188,9 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 	}
 
 	s.loadPRFiles(ctx, pr)
+	if diffCache == nil {
+		diffCache = map[overlapDiffCacheKey]string{}
+	}
 
 	var detected []*PROverlap
 	now := s.now()
@@ -103,8 +221,10 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		// how many) and is active, terminal (StatusResolved only when decided by
 		// keep_separate — stale-resolved rows re-open if the pair becomes
 		// eligible again), or cooling down.
-		if !forceRecheck {
-			if cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID)); err == nil {
+		hasActiveRow := false
+		if cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID)); err == nil {
+			hasActiveRow = !proverlap.IsTerminal(cur.Status)
+			if !forceRecheck {
 				sameHeads := sameSHA(cur.LowHeadSHA, low.HeadSHA) && sameSHA(cur.HighHeadSHA, high.HeadSHA)
 				sameRels := sameOverlapRelations(rels, cur.Relations)
 				if sameHeads && sameRels && cur.BaseRef == low.BaseRef {
@@ -135,11 +255,15 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 			}
 			continue
 		}
+		cleanFP, cacheable := overlapCleanFingerprintFor(low, high, sumA.Files, sumB.Files, rels)
+		if !forceRecheck && prelim == nil && cacheable && !hasActiveRow && s.overlapClean.matches(pairKey, cleanFP) {
+			continue
+		}
 		var diffA, diffB string
 		if needsDiff {
 			var okA, okB bool
-			diffA, okA = s.readPRDiffForOverlap(ctx, low)
-			diffB, okB = s.readPRDiffForOverlap(ctx, high)
+			diffA, okA = s.readPRDiffForOverlapCached(ctx, low, diffCache)
+			diffB, okB = s.readPRDiffForOverlapCached(ctx, high, diffCache)
 			if !okA || !okB {
 				// Never treat a transient forge diff error as "confirmed zero hunk
 				// conflicts": doing so would downgrade an existing conflict record
@@ -152,9 +276,13 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		if sig == nil {
 			if low.filesKnown && high.filesKnown {
 				s.resolveOverlapPairIfNoLongerOverlapping(ctx, low.ID, high.ID, "overlap/conflict signals are no longer present")
+				if cacheable {
+					s.overlapClean.set(pairKey, cleanFP)
+				}
 			}
 			continue
 		}
+		s.overlapClean.delete(pairKey)
 
 		rec, shouldDispatch, err := s.recordDetectedOverlap(ctx, projectID, low, high, sig, forceRecheck)
 		if err != nil {
@@ -212,6 +340,21 @@ func prToSummary(pr *PullRequest) proverlap.PRSummary {
 		OpenedAt:  pr.OpenedAt,
 		Files:     slices.Clone(pr.files),
 	}
+}
+
+func (s *Service) readPRDiffForOverlapCached(ctx context.Context, pr *PullRequest, cache map[overlapDiffCacheKey]string) (string, bool) {
+	if cache != nil && pr != nil && pr.HeadSHA != "" {
+		k := overlapDiffCacheKey{prID: pr.ID, baseRef: pr.BaseRef, headSHA: strings.ToLower(strings.TrimSpace(pr.HeadSHA))}
+		if diff, ok := cache[k]; ok {
+			return diff, true
+		}
+		diff, ok := s.readPRDiffForOverlap(ctx, pr)
+		if ok {
+			cache[k] = diff
+		}
+		return diff, ok
+	}
+	return s.readPRDiffForOverlap(ctx, pr)
 }
 
 func (s *Service) readPRDiffForOverlap(ctx context.Context, pr *PullRequest) (string, bool) {

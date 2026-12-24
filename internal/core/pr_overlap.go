@@ -591,7 +591,7 @@ func (s *Service) TriggerPROverlapCheck(ctx context.Context, actor *Actor, prID 
 	if _, err := s.mayEditPRIn(ctx, actor, pr); err != nil {
 		return nil, err
 	}
-	if _, err := s.detectPROverlaps(ctx, prID, nil, true); err != nil {
+	if _, err := s.detectPROverlaps(ctx, prID, nil, nil, true); err != nil {
 		return nil, err
 	}
 	return s.ListPROverlaps(ctx, actor, prID)
@@ -2253,11 +2253,12 @@ func (s *Service) CheckPROverlaps(ctx context.Context) {
 	}
 	_ = rows.Close()
 	seenPairs := map[[2]int64]bool{}
+	diffCache := map[overlapDiffCacheKey]string{}
 	for _, id := range prIDs {
 		if ctx.Err() != nil {
 			return
 		}
-		if _, err := s.detectPROverlaps(ctx, id, seenPairs, false); err != nil && readFault(err) {
+		if _, err := s.detectPROverlaps(ctx, id, seenPairs, diffCache, false); err != nil && readFault(err) {
 			s.log.WarnContext(ctx, "sweep detect PR overlaps", "pr", id, "err", err)
 		}
 	}

@@ -1076,23 +1076,27 @@ func TestPROverlapTerminalSweepRecoveryResumeFilterAndFrontOrder(t *testing.T) {
 	})
 }
 
-// WP-2735 + WP-2730 integration: Stage-2 apply deferral on a running babysit
-// round goes through deferOverlapPreEnqueueCAS (incrementing defer_count,
-// bounding total deferrals, and preserving the structured babysit wait prefix)
-// so resumeDeferredPROverlapApplyForPR still wakes it immediately when the
-// babysit round finishes and resets defer_count on dispatch.
-func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
-	t.Run("increments_defer_count_and_resumes_immediately_on_babysit_finish", func(t *testing.T) {
+// WP-2735 + WP-2730 / 5926.1 / c11694: Waiting on a healthy, bounded in-flight
+// blocker (a running babysit round, an active protected-file push, or another
+// pair's active reconciliation job) must NOT burn or expire the deferral budget
+// or drop the merge hold while the blocker is still working, and Stage-2 must
+// still wake immediately via resumeDeferredPROverlapApplyForPR when the babysit
+// round finishes.
+func TestPROverlapActiveBlockerWaitsPreserveBudgetAndHold(t *testing.T) {
+	t.Run("long_babysit_round_preserves_hold_and_resumes_stage2", func(t *testing.T) {
 		be := newOverlapEnv(t)
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		be.setClock(now)
 		be.runnerOnline()
+		be.sharedLogins()
 
 		diff := "diff --git a/internal/core/defer_resume.go b/internal/core/defer_resume.go\n" +
-			"--- a/internal/core/defer_resume.go\n+++ b/internal/core/defer_resume.go\n@@ -1,2 +1,3 @@\n+var deferResume = 1\n"
+			"--- a/internal/core/defer_resume.go\n+++ a/internal/core/defer_resume.go\n@@ -1,2 +1,3 @@\n+var deferResume = 1\n"
 		setOverlapDiff(be, "930aaa", diff)
 		setOverlapDiff(be, "931bbb", diff)
 		for _, p := range []ForgePR{
-			{Number: 930, Title: "PR 930 (parent)", HeadRef: "feat-930", HeadSHA: "930aaa"},
-			{Number: 931, Title: "PR 931 (child)", HeadRef: "feat-931", HeadSHA: "931bbb"},
+			{Number: 930, Title: "PR 930 (keep)", HeadRef: "feat-930", HeadSHA: "930aaa"},
+			{Number: 931, Title: "PR 931 (close)", HeadRef: "feat-931", HeadSHA: "931bbb"},
 		} {
 			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
 			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
@@ -1106,7 +1110,7 @@ func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
 			t.Fatalf("expected 1 Stage-1 overlap job, got %+v err=%v", ovs, err)
 		}
 
-		// Start a running babysit round on child #931 before Stage-1 finishes.
+		// Start a running babysit round on #931 before Stage-1 finishes.
 		be.drain()
 		b931 := be.start(pr931)
 		rawBS, _ := json.Marshal(AgentJob{
@@ -1115,7 +1119,7 @@ func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
 		})
 		bsJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
 			Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
-			Input: rawBS, Source: babysitSource, SourceID: b931.ID, Timeout: 600,
+			Input: rawBS, Source: babysitSource, SourceID: b931.ID, Timeout: babysitJobTimeout,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1127,11 +1131,12 @@ func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Stage-1 completes with ActionStack -> Stage-2 defers on running babysit round.
+		// Stage-1 completes with ActionConsolidate (gates both #930 and #931) ->
+		// Stage-2 defers on #931's running babysit round.
 		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
 			"structured": PROverlapDecision{
-				Action: PROverlapActionStack, ParentPRNumber: 930, ChildPRNumber: 931,
-				GoalAlignment: "stack", ArchitecturePlan: "stack #931 onto #930", Summary: "Stack.",
+				Action: PROverlapActionConsolidate, KeepPRNumber: 930, ClosePRNumber: 931,
+				GoalAlignment: "consolidate", ArchitecturePlan: "fold #931 into #930", Summary: "Consolidate.",
 			},
 			"pushed": false,
 		})
@@ -1143,57 +1148,65 @@ func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
 		if ov1.Status != PROverlapStatusApplying || ov1.Stage != proverlap.StageApply || ov1.RunnerJobID != 0 {
 			t.Fatalf("expected deferred Stage-2 apply, got %+v", ov1)
 		}
-		if ov1.DeferCount != 1 {
-			t.Fatalf("expected defer_count=1 after first babysit deferral, got %d", ov1.DeferCount)
-		}
-		if ov1.StageStartedAt.IsZero() || ov1.NextRetryAt == nil {
-			t.Fatalf("expected stage_started_at and next_retry_at set, got start=%v retry=%v", ov1.StageStartedAt, ov1.NextRetryAt)
+		if ov1.DeferCount != 0 {
+			t.Fatalf("5926.1: waiting on active babysit round must not burn defer_count, got %d", ov1.DeferCount)
 		}
 		if !strings.HasPrefix(ov1.OutcomeNote, prOverlapWaitBabysitPrefix) {
 			t.Fatalf("expected outcome_note prefixed with %q, got %q", prOverlapWaitBabysitPrefix, ov1.OutcomeNote)
 		}
 
-		// A second retry while the babysit round is still running increments defer_count to 2.
-		be.setClock(be.clockNow().Add(prReconcileBabysitRetryDelay + time.Second))
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE last_seen_at IS NOT NULL`, be.clockNow().UnixMilli()); err != nil {
-			t.Fatal(err)
+		// Advance clock past BOTH prReconcileMaxDeferrals (15 sweeps) AND
+		// prReconcileApplyDeferMax (75m, within a 90m assessor babysit round)
+		// while the babysit round stays running.
+		for range 15 {
+			now = now.Add(5 * time.Minute)
+			be.setClock(now)
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE last_seen_at IS NOT NULL`, now.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			be.s.CheckPROverlaps(be.ctx)
+			be.s.Wait()
 		}
-		be.s.CheckPROverlaps(be.ctx)
-		be.s.Wait()
-		ov2, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+
+		ovMid, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ov2.RunnerJobID != 0 || ov2.DeferCount != 2 {
-			t.Fatalf("expected defer_count=2 while babysit round still running, got job=%d defer_count=%d", ov2.RunnerJobID, ov2.DeferCount)
+		if ovMid.Status != PROverlapStatusApplying || ovMid.RunnerJobID != 0 || ovMid.DeferCount != 0 {
+			t.Fatalf("5926.1: Stage-2 apply must stay applying/defer_count=0 while babysit runs (75m/15 sweeps), got status=%q job=%d defer_count=%d note=%q",
+				ovMid.Status, ovMid.RunnerJobID, ovMid.DeferCount, ovMid.OutcomeNote)
+		}
+		// Sibling PR #930 (not itself babysitting) MUST remain merge-held.
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(930)); err != nil || why == "" {
+			t.Fatalf("5926.1: expected non-babysat sibling #930 to stay merge-held while #931 babysit runs, got why=%q err=%v", why, err)
 		}
 
 		// Finishing the babysit round immediately wakes Stage-2 via
-		// resumeDeferredPROverlapApplyForPR (before next_retry_at) and resets defer_count to 0.
+		// resumeDeferredPROverlapApplyForPR (before next_retry_at).
 		be.endRound(bsJob.ID, "done", "", map[string]any{"pushed": false})
 		ovResumed, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ovResumed.RunnerJobID == 0 {
-			t.Fatalf("expected Stage-2 apply immediately dispatched when babysit finished, got %+v", ovResumed)
-		}
-		if ovResumed.DeferCount != 0 {
-			t.Fatalf("expected defer_count reset to 0 after Stage-2 dispatch, got %d", ovResumed.DeferCount)
+		if ovResumed.Status != PROverlapStatusApplying || ovResumed.RunnerJobID == 0 {
+			t.Fatalf("5926.1: expected Stage-2 apply immediately dispatched when babysit finished, got %+v", ovResumed)
 		}
 	})
 
-	t.Run("exhausts_deferral_budget_when_babysit_stays_running", func(t *testing.T) {
+	t.Run("prior_transient_deferral_does_not_expire_while_babysit_running", func(t *testing.T) {
 		be := newOverlapEnv(t)
+		now := time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)
+		be.setClock(now)
 		be.runnerOnline()
+		be.sharedLogins()
 
-		diff := "diff --git a/internal/core/defer_exhaust.go b/internal/core/defer_exhaust.go\n" +
-			"--- a/internal/core/defer_exhaust.go\n+++ b/internal/core/defer_exhaust.go\n@@ -1,2 +1,3 @@\n+var deferExhaust = 1\n"
+		diff := "diff --git a/internal/core/defer_prior.go b/internal/core/defer_prior.go\n" +
+			"--- a/internal/core/defer_prior.go\n+++ a/internal/core/defer_prior.go\n@@ -1,2 +1,3 @@\n+var deferPrior = 1\n"
 		setOverlapDiff(be, "932aaa", diff)
 		setOverlapDiff(be, "933bbb", diff)
 		for _, p := range []ForgePR{
-			{Number: 932, Title: "PR 932 (parent)", HeadRef: "feat-932", HeadSHA: "932aaa"},
-			{Number: 933, Title: "PR 933 (child)", HeadRef: "feat-933", HeadSHA: "933bbb"},
+			{Number: 932, Title: "PR 932 (keep)", HeadRef: "feat-932", HeadSHA: "932aaa"},
+			{Number: 933, Title: "PR 933 (close)", HeadRef: "feat-933", HeadSHA: "933bbb"},
 		} {
 			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
 			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
@@ -1206,7 +1219,23 @@ func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
 		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
 			t.Fatalf("expected 1 Stage-1 overlap job, got %+v err=%v", ovs, err)
 		}
+		// Take runner offline so Stage-2 takes an initial unhealthy deferral (defer_count=1).
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+			t.Fatal(err)
+		}
+		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionConsolidate, KeepPRNumber: 932, ClosePRNumber: 933,
+				GoalAlignment: "consolidate", ArchitecturePlan: "fold #933 into #932", Summary: "Consolidate.",
+			},
+			"pushed": false,
+		})
+		ovOff, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil || ovOff.DeferCount != 1 {
+			t.Fatalf("expected defer_count=1 after offline deferral, got %+v err=%v", ovOff, err)
+		}
 
+		// Runner returns and a running babysit round starts on #933.
 		be.drain()
 		b933 := be.start(pr933)
 		rawBS, _ := json.Marshal(AgentJob{
@@ -1215,7 +1244,7 @@ func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
 		})
 		bsJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
 			Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
-			Input: rawBS, Source: babysitSource, SourceID: b933.ID, Timeout: 600,
+			Input: rawBS, Source: babysitSource, SourceID: b933.ID, Timeout: babysitJobTimeout,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1227,31 +1256,121 @@ func TestPROverlapStage2BabysitDeferralBoundedAndResumesOnFinish(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{
-			"structured": PROverlapDecision{
-				Action: PROverlapActionStack, ParentPRNumber: 932, ChildPRNumber: 933,
-				GoalAlignment: "stack", ArchitecturePlan: "stack #933 onto #932", Summary: "Stack.",
-			},
-			"pushed": false,
-		})
-
-		// Drive remaining deferrals up to prReconcileMaxDeferrals while babysit stays running.
-		for i := 1; i < prReconcileMaxDeferrals; i++ {
-			if err := be.s.dispatchPROverlapReconcile(be.ctx, ovs[0].ID); err != nil {
-				t.Fatalf("dispatch %d: %v", i, err)
-			}
+		// Advance past prReconcileApplyDeferMax from the old transient deferral:
+		// dispatch sees the active babysit round before expiry and clears stale
+		// defer_count so neither the row nor the merge hold expires while running.
+		now = now.Add(prReconcileApplyDeferMax + 5*time.Minute)
+		be.setClock(now)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+			t.Fatal(err)
 		}
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
 
-		ovFinal, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		ovWait, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ovFinal.Status != PROverlapStatusFailed {
-			t.Fatalf("expected Stage-2 apply to fail after %d babysit deferrals, got status=%q defer_count=%d note=%q",
-				prReconcileMaxDeferrals, ovFinal.Status, ovFinal.DeferCount, ovFinal.OutcomeNote)
+		if ovWait.Status != PROverlapStatusApplying || ovWait.DeferCount != 0 {
+			t.Fatalf("5926.1: active babysit round must prevent expiry from prior transient deferral, got status=%q defer_count=%d note=%q",
+				ovWait.Status, ovWait.DeferCount, ovWait.OutcomeNote)
 		}
-		if !strings.Contains(ovFinal.OutcomeNote, "deferral budget exhausted") || !strings.Contains(ovFinal.OutcomeNote, prOverlapWaitBabysitPrefix) {
-			t.Fatalf("expected outcome_note mentioning deferral budget exhausted and babysit wait, got %q", ovFinal.OutcomeNote)
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(932)); err != nil || why == "" {
+			t.Fatalf("5926.1: expected #932 merge hold preserved while #933 babysit runs, got why=%q err=%v", why, err)
+		}
+
+		be.endRound(bsJob.ID, "done", "", map[string]any{"pushed": false})
+		ovDone, err := be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+		if err != nil || ovDone.RunnerJobID == 0 {
+			t.Fatalf("expected Stage-2 apply dispatched on babysit finish, got %+v err=%v", ovDone, err)
+		}
+	})
+
+	t.Run("stage1_waiting_on_sibling_reconcile_survives_past_assess_defer_max", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		now := time.Date(2026, 12, 23, 16, 0, 0, 0, time.UTC)
+		be.setClock(now)
+		be.runnerOnline()
+
+		diff := "diff --git a/internal/core/sibling_wait.go b/internal/core/sibling_wait.go\n" +
+			"--- a/internal/core/sibling_wait.go\n+++ a/internal/core/sibling_wait.go\n@@ -1,2 +1,3 @@\n+var siblingWait = 1\n"
+		setOverlapDiff(be, "934aaa", diff)
+		setOverlapDiff(be, "935bbb", diff)
+		setOverlapDiff(be, "936ccc", diff)
+
+		for _, p := range []ForgePR{
+			{Number: 934, Title: "PR 934", HeadRef: "feat-934", HeadSHA: "934aaa"},
+			{Number: 935, Title: "PR 935", HeadRef: "feat-935", HeadSHA: "935bbb"},
+		} {
+			p.Author, p.BaseRef, p.HeadRepo, p.State = "claude", "main", "me/app", "open"
+			p.Body = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			be.pullHook("opened", p)
+			be.s.Wait()
+		}
+		ov1 := overlapRowByPair(t, be, 934, 935)
+		if ov1.RunnerJobID == 0 {
+			t.Fatalf("expected active Stage-1 job for #934/#935, got %+v", ov1)
+		}
+		// Mark #934/#935's job running so it represents healthy in-flight work
+		// (allowed up to prReconcileWorkTimeout = 45m).
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, ov1.RunnerJobID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = ? WHERE id = ?`, proverlap.StatusRunning, ov1.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Open #936 overlapping #934: #934/#936 defers waiting on #934/#935.
+		be.pullHook("opened", ForgePR{
+			Number: 936, Title: "PR 936", Author: "claude",
+			Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: "feat-936", HeadRepo: "me/app", HeadSHA: "936ccc", State: "open",
+		})
+		be.s.Wait()
+
+		ov2 := overlapRowByPair(t, be, 934, 936)
+		if ov2.Status != PROverlapStatusDetected || ov2.RunnerJobID != 0 || ov2.DeferCount != 0 {
+			t.Fatalf("c11694: expected #934/#936 deferred without burning defer_count, got status=%q job=%d defer_count=%d note=%q",
+				ov2.Status, ov2.RunnerJobID, ov2.DeferCount, ov2.OutcomeNote)
+		}
+
+		// Advance 40m (past 30m prReconcileAssessDeferMax, within 45m work timeout)
+		// across multiple sweeps while #934/#935 is still running.
+		for range 4 {
+			now = now.Add(10 * time.Minute)
+			be.setClock(now)
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			be.s.CheckPROverlaps(be.ctx)
+			be.s.Wait()
+		}
+
+		ov2Mid := overlapRowByPair(t, be, 934, 936)
+		if ov2Mid.Status != PROverlapStatusDetected || ov2Mid.DeferCount != 0 {
+			t.Fatalf("c11694: #934/#936 must not fail at 40m while sibling #934/#935 is still running, got status=%q defer_count=%d note=%q",
+				ov2Mid.Status, ov2Mid.DeferCount, ov2Mid.OutcomeNote)
+		}
+
+		// Once #934/#935 finishes, #934/#936 dispatches cleanly on the next retry.
+		be.endRound(ov1.RunnerJobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action: PROverlapActionKeepSeparate, GoalAlignment: "independent", Summary: "Keep separate.",
+			},
+			"pushed": false,
+		})
+		now = now.Add(prReconcileRetryDelay + time.Second)
+		be.setClock(now)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+
+		ov2After := overlapRowByPair(t, be, 934, 936)
+		if ov2After.Status != PROverlapStatusQueued || ov2After.RunnerJobID == 0 {
+			t.Fatalf("c11694: expected #934/#936 dispatched once sibling reconciliation finished, got status=%q job=%d note=%q",
+				ov2After.Status, ov2After.RunnerJobID, ov2After.OutcomeNote)
 		}
 	})
 }

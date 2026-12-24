@@ -1,7 +1,6 @@
 package core
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -554,7 +553,10 @@ func TestPROverlapBoundedDeferralsAndQueuedJobExpiry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if overlapDeferralExpired(row, later) {
+		// c11698: give the row an exhausted defer_count so the assertion
+		// genuinely exercises the overlapIsRetargetStage exemption rather than
+		// short-circuiting on DeferCount <= 0.
+		if row.DeferCount = prReconcileMaxDeferrals; overlapDeferralExpired(row, later) {
 			t.Fatalf("pushed-stack StageRetarget must never expire by deferral budget: %+v", row)
 		}
 		be.s.CheckPROverlaps(be.ctx)
@@ -831,10 +833,11 @@ func TestPROverlapNoiseGatingAndMigrationConflicts(t *testing.T) {
 		}
 	})
 
-	// 5870.13 / 5874.14: Verify migration 0409 backfill semantics on legacy rows
-	// (stage_started_at = old updated_at, defer_count = 0): backfilled rows must
-	// not expire immediately on upgrade and must get a full deferral budget on
-	// their first actual deferral.
+	// 5870.13 / 5874.14 / c11697: Verify post-migration 0409 backfill semantics
+	// on legacy rows (stage_started_at = old updated_at, defer_count = 0; the
+	// SQL migration itself is verified in internal/db/pr_overlaps_bounds_test.go):
+	// backfilled rows must not expire immediately on upgrade and must get a full
+	// deferral budget starting at now on their first actual deferral.
 	t.Run("migration_0409_backfilled_row_gets_full_deferral_budget", func(t *testing.T) {
 		be := newOverlapEnv(t)
 		now := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
@@ -847,20 +850,9 @@ func TestPROverlapNoiseGatingAndMigrationConflicts(t *testing.T) {
 
 		oldUpdated := now.Add(-2 * time.Hour).UnixMilli()
 		if _, err := be.s.db.W.ExecContext(be.ctx,
-			`UPDATE pr_overlaps SET status = ?, stage = ?, runner_job_id = NULL, defer_count = 0, stage_started_at = 0, next_retry_at = NULL, updated_at = ? WHERE id = ?`,
-			proverlap.StatusDetected, proverlap.StageAssess, oldUpdated, ov.ID); err != nil {
+			`UPDATE pr_overlaps SET status = ?, stage = ?, runner_job_id = NULL, defer_count = 0, stage_started_at = ?, next_retry_at = NULL, updated_at = ? WHERE id = ?`,
+			proverlap.StatusDetected, proverlap.StageAssess, oldUpdated, oldUpdated, ov.ID); err != nil {
 			t.Fatal(err)
-		}
-		if _, err := be.s.db.W.ExecContext(be.ctx,
-			`UPDATE pr_overlaps SET stage_started_at = updated_at WHERE stage_started_at = 0`); err != nil {
-			t.Fatal(err)
-		}
-		var gotStarted sql.NullInt64
-		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT stage_started_at FROM pr_overlaps WHERE id = ?`, ov.ID).Scan(&gotStarted); err != nil {
-			t.Fatal(err)
-		}
-		if !gotStarted.Valid || gotStarted.Int64 != oldUpdated {
-			t.Fatalf("5870.13: stage_started_at backfill = %v, want %d", gotStarted, oldUpdated)
 		}
 
 		// Sweep after upgrade: row gets deferred with a fresh stage_started_at=now
@@ -871,6 +863,92 @@ func TestPROverlapNoiseGatingAndMigrationConflicts(t *testing.T) {
 		if ovAfter.Status != PROverlapStatusDetected || ovAfter.DeferCount != 1 {
 			t.Fatalf("5874.14: backfilled row should get first deferral (detected, defer_count=1), got status=%q defer_count=%d note=%q",
 				ovAfter.Status, ovAfter.DeferCount, ovAfter.OutcomeNote)
+		}
+		if !ovAfter.StageStartedAt.Equal(now) {
+			t.Fatalf("5874.14: expected fresh stage_started_at=%v on first deferral, got %v", now, ovAfter.StageStartedAt)
+		}
+	})
+
+	// c11696: Pairs sharing a single non-lockfile file with disjoint hunks must
+	// not re-download PR diffs on every 5-minute CheckPROverlaps sweep (and
+	// within a single sweep each PR's diff is fetched at most once). Pushing a
+	// new commit or flipping mergeable=false invalidates the cached clean check.
+	t.Run("disjoint_single_file_skips_repeated_diff_fetches_and_invalidates_on_change", func(t *testing.T) {
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		hookForge := &overlapHookForge{shipForge: be.sg}
+		be.s.Forges = hookForge
+
+		diff660 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -1,2 +1,3 @@\n+func busy660() {}\n"
+		diff661 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -100,2 +100,3 @@\n+func busy661() {}\n"
+		diff662 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -200,2 +200,3 @@\n+func busy662() {}\n"
+
+		openOverlapPR(be, 660, "660aaa", diff660)
+		openOverlapPR(be, 661, "661bbb", diff661)
+		openOverlapPR(be, 662, "662ccc", diff662)
+
+		var count int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_overlaps`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("expected 0 pr_overlaps rows for 3 disjoint single-file PRs, got %d", count)
+		}
+
+		// Repeated periodic sweeps with unchanged heads must make 0 PRDiff calls.
+		hookForge.diffCalls.Store(0)
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		if calls := hookForge.diffCalls.Load(); calls != 0 {
+			t.Fatalf("c11696: repeated CheckPROverlaps sweeps made %d PRDiff calls for unchanged disjoint single-file pairs, want 0", calls)
+		}
+
+		// Clear the clean cache to simulate cold start / restart and verify a
+		// single sweep downloads each PR's diff at most once (3 calls, not 6).
+		be.s.overlapClean.deletePR(be.pr(660).ID)
+		be.s.overlapClean.deletePR(be.pr(661).ID)
+		be.s.overlapClean.deletePR(be.pr(662).ID)
+		hookForge.diffCalls.Store(0)
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		if calls := hookForge.diffCalls.Load(); calls != 3 {
+			t.Fatalf("c11696: cold sweep over 3 disjoint single-file PRs made %d PRDiff calls, want 3 (once per PR)", calls)
+		}
+		// Immediately following sweep hits the clean cache again (0 PRDiff calls).
+		hookForge.diffCalls.Store(0)
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		if calls := hookForge.diffCalls.Load(); calls != 0 {
+			t.Fatalf("c11696: post-warm sweep made %d PRDiff calls, want 0", calls)
+		}
+
+		// Pushing a conflicting commit on #661 invalidates its cached clean pairs
+		// and creates an overlap record with #660.
+		conflict661 := "diff --git a/internal/core/busy.go b/internal/core/busy.go\n--- a/internal/core/busy.go\n+++ b/internal/core/busy.go\n@@ -1,2 +1,3 @@\n+func busy661Conflict() {}\n"
+		setOverlapDiff(be, "661ddd", conflict661)
+		be.pullHook("synchronize", ForgePR{
+			Number: 661, Title: "PR 661", Author: "claude",
+			Body:    "PR 661\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: "feat-661", HeadRepo: "me/app", HeadSHA: "661ddd", State: "open",
+		})
+		be.s.Wait()
+
+		ov := overlapRowByPair(t, be, 660, 661)
+		if !slices.Equal(ov.ConflictFiles, []string{"internal/core/busy.go"}) {
+			t.Fatalf("c11696: expected conflict detected after head push on #661, got %+v", ov)
+		}
+
+		// Flipping mergeable=false on #662 invalidates the clean cache for #660/#662.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET mergeable = 0 WHERE id = ?`, be.pr(662).ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckPROverlaps(be.ctx)
+		be.s.Wait()
+		ovMerge := overlapRowByPair(t, be, 660, 662)
+		if !slices.Contains(ovMerge.Reasons, proverlap.ReasonForgeConflict) {
+			t.Fatalf("c11696: expected forge_conflict detected when #662 mergeable flipped false, got %+v", ovMerge)
 		}
 	})
 }

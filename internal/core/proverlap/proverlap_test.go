@@ -1457,3 +1457,106 @@ func TestDetectOverlapGatingAndCandidates(t *testing.T) {
 		t.Fatal("HasCandidateSharedFiles returned true for disjoint files")
 	}
 }
+
+// c11695: A single shared file must still report a hunk conflict when
+// (1) both PRs touch the same binary file (no @@ hunks), or
+// (2) both PRs only insert lines at the same spot across different base blobs.
+func TestDetectOverlapBinaryAndCrossBaseInsertions(t *testing.T) {
+	mkPR := func(id int64, num int, files []string) PRSummary {
+		return PRSummary{
+			ID:      id,
+			Number:  num,
+			State:   "open",
+			BaseRef: "main",
+			HeadRef: fmt.Sprintf("feat-%d", num),
+			Files:   files,
+		}
+	}
+
+	t.Run("binary_files_differ", func(t *testing.T) {
+		diffA := "diff --git a/assets/logo.png b/assets/logo.png\n" +
+			"index 1111111..2222222 100644\n" +
+			"Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+		diffB := "diff --git a/assets/logo.png b/assets/logo.png\n" +
+			"index 1111111..3333333 100644\n" +
+			"Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+		hc := DetectHunkConflicts(diffA, diffB)
+		if len(hc) != 1 || hc[0].Path != "assets/logo.png" || !hc[0].Overlap {
+			t.Fatalf("c11695: expected binary conflict on assets/logo.png, got %+v", hc)
+		}
+		sig := DetectOverlap(mkPR(1, 10, []string{"assets/logo.png"}), mkPR(2, 11, []string{"assets/logo.png"}), nil, diffA, diffB)
+		if sig == nil || !slices.Contains(sig.Reasons, ReasonHunkConflict) || !slices.Equal(sig.ConflictFiles, []string{"assets/logo.png"}) {
+			t.Fatalf("c11695: expected DetectOverlap conflict for shared binary file, got %+v", sig)
+		}
+	})
+
+	t.Run("git_binary_patch_and_new_binary_with_spaces", func(t *testing.T) {
+		p := "assets/brand logo.png"
+		diffA := "diff --git a/" + p + " b/" + p + "\n" +
+			"new file mode 100644\n" +
+			"index 0000000..aaaa111\n" +
+			"GIT binary patch\nliteral 4\nLcmZQzU|<0R00031\n"
+		diffB := "diff --git a/" + p + " b/" + p + "\n" +
+			"new file mode 100644\n" +
+			"index 0000000..bbbb222\n" +
+			"Binary files /dev/null and b/" + p + " differ\n"
+		sig := DetectOverlap(mkPR(1, 10, []string{p}), mkPR(2, 11, []string{p}), nil, diffA, diffB)
+		if sig == nil || !slices.Equal(sig.ConflictFiles, []string{p}) {
+			t.Fatalf("c11695: expected conflict for GIT binary patch / new binary with spaces, got %+v", sig)
+		}
+	})
+
+	t.Run("cross_base_insertions_at_same_spot_middle_and_end_of_block", func(t *testing.T) {
+		// Middle of function, shifted merge base, pure insertion on both sides.
+		midA := `diff --git a/pkg/router.go b/pkg/router.go
+index aaa1111..bbb2222 100644
+--- a/pkg/router.go
++++ b/pkg/router.go
+@@ -18,4 +18,5 @@ func registerRoutes(r *Router) {
+ 	r.Handle("/v1/issues", handleIssues)
+ 	r.Handle("/v1/pulls", handlePulls)
++	r.Handle("/v1/feature-a", handleFeatureA)
+ 	r.Handle("/v1/projects", handleProjects)
+`
+		midB := `diff --git a/pkg/router.go b/pkg/router.go
+index ddd4444..eee5555 100644
+--- a/pkg/router.go
++++ b/pkg/router.go
+@@ -62,4 +62,5 @@ func registerRoutes(r *Router) {
+ 	r.Handle("/v1/issues", handleIssues)
+ 	r.Handle("/v1/pulls", handlePulls)
++	r.Handle("/v1/feature-b", handleFeatureB)
+ 	r.Handle("/v1/projects", handleProjects)
+`
+		sigMid := DetectOverlap(mkPR(1, 10, []string{"pkg/router.go"}), mkPR(2, 11, []string{"pkg/router.go"}), nil, midA, midB)
+		if sigMid == nil || !slices.Contains(sigMid.Reasons, ReasonHunkConflict) || !slices.Equal(sigMid.ConflictFiles, []string{"pkg/router.go"}) {
+			t.Fatalf("c11695: expected conflict for cross-base pure insertions at same spot, got %+v", sigMid)
+		}
+
+		// End of block (only "}" after insertion, 2 distinctive lines before).
+		endA := `diff --git a/pkg/router.go b/pkg/router.go
+index aaa1111..bbb2222 100644
+--- a/pkg/router.go
++++ b/pkg/router.go
+@@ -20,4 +20,5 @@ func registerRoutes(r *Router) {
+ 	r.Handle("/v1/pulls", handlePulls)
+ 	r.Handle("/v1/projects", handleProjects)
++	r.Handle("/v1/feature-a", handleFeatureA)
+ }
+`
+		endB := `diff --git a/pkg/router.go b/pkg/router.go
+index ddd4444..eee5555 100644
+--- a/pkg/router.go
++++ b/pkg/router.go
+@@ -64,4 +64,5 @@ func registerRoutes(r *Router) {
+ 	r.Handle("/v1/pulls", handlePulls)
+ 	r.Handle("/v1/projects", handleProjects)
++	r.Handle("/v1/feature-b", handleFeatureB)
+ }
+`
+		sigEnd := DetectOverlap(mkPR(1, 10, []string{"pkg/router.go"}), mkPR(2, 11, []string{"pkg/router.go"}), nil, endA, endB)
+		if sigEnd == nil || !slices.Contains(sigEnd.Reasons, ReasonHunkConflict) {
+			t.Fatalf("c11695: expected conflict for cross-base pure insertions at end of block, got %+v", sigEnd)
+		}
+	})
+}

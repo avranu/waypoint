@@ -417,6 +417,17 @@ func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
 }
 
 func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, bool) {
+	// Binary files cannot be 3-way merged by git, so both PRs touching the same
+	// binary file (or converting between binary and text) is always a conflict
+	// even though unified diffs emit no @@ hunks for binary payloads (c11695).
+	if fa.binary || fb.binary {
+		return HunkConflict{
+			Path:    path,
+			RangeA:  "binary",
+			RangeB:  "binary",
+			Overlap: true,
+		}, true
+	}
 	if blobsCompatible(fa.oldBlob, fb.oldBlob) {
 		for _, ha := range fa.hunks {
 			for _, sa := range ha.spans {
@@ -515,7 +526,6 @@ func distinctiveAnchor(line string) string {
 
 func hunkAnchorsConflict(a, b parsedHunk) (overlap, matched bool) {
 	sharedTotal := 0
-	removedSideMatch := false
 	for line, aRemoved := range a.anchors {
 		bRemoved, ok := b.anchors[line]
 		if !ok {
@@ -525,16 +535,13 @@ func hunkAnchorsConflict(a, b parsedHunk) (overlap, matched bool) {
 		if aRemoved && bRemoved {
 			return true, true
 		}
-		if aRemoved || bRemoved {
-			removedSideMatch = true
-		}
 	}
-	// Ignore context-only matches where neither side removed the line, so
-	// repeated lines like `defer rows.Close()` or `t.Parallel()` in unrelated
-	// functions never trigger false conflicts. When only one side removed a line
-	// that borders the other hunk, require at least two shared distinctive lines
-	// to confirm both hunks sit in the same code block.
-	if removedSideMatch && sharedTotal >= 2 {
+	// Require at least two shared distinctive lines (removed or change-bordering
+	// context) so a single repeated line like `defer rows.Close()` or
+	// `t.Parallel()` in unrelated functions never triggers a false conflict
+	// (c10949), while pure-insertion conflicts at the same spot across shifted
+	// base blobs are still caught (c11695).
+	if sharedTotal >= 2 {
 		return true, true
 	}
 	return false, false
@@ -563,6 +570,7 @@ func (h parsedHunk) rangeLabel() string {
 
 type parsedDiffFile struct {
 	oldBlob string
+	binary  bool
 	hunks   []parsedHunk
 }
 
@@ -580,8 +588,8 @@ type hunkScan struct {
 	run         lineSpan
 	found       []lineSpan
 	anchors     map[string]bool
-	prevContext string // last context line seen before a change run
-	afterChange int    // remaining bordering context lines to record after a change run
+	prevContext [2]string // last two context lines seen before a change run ([0]=older, [1]=immediate)
+	afterChange int       // remaining bordering context lines to record after a change run
 }
 
 func (h *hunkScan) recordAnchor(text string, removed bool) {
@@ -594,6 +602,15 @@ func (h *hunkScan) recordAnchor(text string, removed bool) {
 	}
 	if removed || !h.anchors[key] {
 		h.anchors[key] = removed
+	}
+}
+
+func (h *hunkScan) flushPrevContext() {
+	for i := range h.prevContext {
+		if h.prevContext[i] != "" {
+			h.recordAnchor(h.prevContext[i], false)
+			h.prevContext[i] = ""
+		}
 	}
 }
 
@@ -611,14 +628,14 @@ func (h *hunkScan) context(text string) {
 		h.recordAnchor(text, false)
 		h.afterChange--
 	}
-	h.prevContext = text
+	h.prevContext[0] = h.prevContext[1]
+	h.prevContext[1] = text
 	h.next++
 }
 
 func (h *hunkScan) removed(text string) {
-	if !h.inRun && h.prevContext != "" {
-		h.recordAnchor(h.prevContext, false)
-		h.prevContext = ""
+	if !h.inRun {
+		h.flushPrevContext()
 	}
 	h.recordAnchor(text, true)
 	switch {
@@ -633,10 +650,7 @@ func (h *hunkScan) removed(text string) {
 
 func (h *hunkScan) added() {
 	if !h.inRun {
-		if h.prevContext != "" {
-			h.recordAnchor(h.prevContext, false)
-			h.prevContext = ""
-		}
+		h.flushPrevContext()
 		at := max(h.next-1, 0)
 		h.inRun, h.run = true, lineSpan{start: at, end: at}
 	}
@@ -714,13 +728,13 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 }
 
 // parseDiffFiles parses each file of a unified diff into its optional base blob
-// hash (from git "index" headers) and its changed hunks. It counts every hunk's
-// body off against its header, so a changed line that itself starts "--- " or
-// "+++ " (a removed SQL comment, an added "++ ..." line) is never read as the
-// header of another file.
+// hash (from git "index" headers), binary flag, and changed hunks. It counts
+// every hunk's body off against its header, so a changed line that itself
+// starts "--- " or "+++ " (a removed SQL comment, an added "++ ..." line) is
+// never read as the header of another file.
 func parseDiffFiles(diff string) map[string]parsedDiffFile {
 	out := map[string]parsedDiffFile{}
-	var curFile, curOldBlob string
+	var curFile, curDiffPath, curOldBlob string
 	oldLeft, newLeft := 0, 0 // lines of the current hunk's body still to come
 	var hunk hunkScan
 	closeHunk := func() {
@@ -736,6 +750,20 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			out[curFile] = f
 		}
 		hunk = hunkScan{}
+	}
+	recordBinary := func(p string) {
+		if p == "" {
+			p = curDiffPath
+		}
+		if p == "" {
+			return
+		}
+		f := out[p]
+		if f.oldBlob == "" && curOldBlob != "" {
+			f.oldBlob = curOldBlob
+		}
+		f.binary = true
+		out[p] = f
 	}
 	for line := range strings.SplitSeq(diff, "\n") {
 		if oldLeft > 0 || newLeft > 0 {
@@ -772,13 +800,27 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 		}
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
-			// The "--- " and "+++ " lines that precede any hunk name the file.
+			// The "--- " and "+++ " lines that precede any hunk name text files;
+			// curDiffPath serves as the fallback path for binary patches.
 			curFile = ""
+			curDiffPath = parseDiffGitHeaderPath(line)
 			curOldBlob = ""
+		case strings.HasPrefix(line, "rename to "):
+			if curFile == "" {
+				if p := diffSidePath(line[len("rename to "):], ""); p != "" {
+					curDiffPath = p
+				}
+			}
 		case strings.HasPrefix(line, "index "):
 			if curFile == "" {
 				curOldBlob = parseIndexOldBlob(line)
 			}
+		case strings.HasPrefix(line, "Binary files "):
+			if p, ok := parseBinaryFilesLine(line); ok {
+				recordBinary(p)
+			}
+		case strings.TrimRight(line, "\r") == "GIT binary patch":
+			recordBinary("")
 		case strings.HasPrefix(line, "--- "):
 			curFile = diffSidePath(line[4:], "a/")
 		case strings.HasPrefix(line, "+++ "):
@@ -805,6 +847,129 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 	}
 	closeHunk()
 	return out
+}
+
+// quotedTokenEnd returns the index after a leading double-quoted git path token
+// (handling backslash escapes), or -1 if s does not hold a closed quote.
+func quotedTokenEnd(s string) int {
+	if len(s) < 2 || s[0] != '"' {
+		return -1
+	}
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// parseDiffGitHeaderPath extracts the destination path from a "diff --git "
+// header line, handling quoted paths, spaces, and top-level a/ or b/ dirs.
+func parseDiffGitHeaderPath(line string) string {
+	rest := strings.TrimRight(strings.TrimPrefix(line, "diff --git "), "\r")
+	if rest == "" {
+		return ""
+	}
+	if rest[0] == '"' {
+		end := quotedTokenEnd(rest)
+		if end <= 0 || end >= len(rest) || rest[end] != ' ' {
+			return ""
+		}
+		return diffSidePath(strings.TrimSpace(rest[end+1:]), "b/")
+	}
+	const sep = " b/"
+	fallback := ""
+	for off := 0; off < len(rest); {
+		i := strings.Index(rest[off:], sep)
+		if i < 0 {
+			break
+		}
+		pos := off + i
+		left := rest[:pos]
+		right := rest[pos+1:] // keeps leading "b/"
+		pRight := diffSidePath(right, "b/")
+		if pRight != "" {
+			fallback = pRight
+			if diffSidePath(left, "a/") == pRight {
+				return pRight
+			}
+		}
+		off = pos + len(sep)
+	}
+	return fallback
+}
+
+// parseBinaryFilesLine parses "Binary files <left> and <right> differ" and
+// returns the repo-relative file path (preferring the destination side unless
+// the file was deleted).
+func parseBinaryFilesLine(line string) (string, bool) {
+	trimmed := strings.TrimRight(line, "\r")
+	rest, ok := strings.CutPrefix(trimmed, "Binary files ")
+	if !ok {
+		return "", false
+	}
+	rest, ok = strings.CutSuffix(rest, " differ")
+	if !ok {
+		return "", false
+	}
+	left, right, ok := splitBinarySides(rest)
+	if !ok {
+		return "", false
+	}
+	if p := diffSidePath(right, "b/"); p != "" {
+		return p, true
+	}
+	if p := diffSidePath(left, "a/"); p != "" {
+		return p, true
+	}
+	return "", false
+}
+
+func splitBinarySides(rest string) (left, right string, ok bool) {
+	const sep = " and "
+	if strings.HasPrefix(rest, `"`) {
+		end := quotedTokenEnd(rest)
+		if end > 0 && strings.HasPrefix(rest[end:], sep) {
+			return rest[:end], rest[end+len(sep):], true
+		}
+		return "", "", false
+	}
+	if strings.HasPrefix(rest, "/dev/null"+sep) {
+		return "/dev/null", rest[len("/dev/null"+sep):], true
+	}
+	if strings.HasSuffix(rest, sep+"/dev/null") {
+		return rest[:len(rest)-len(sep+"/dev/null")], "/dev/null", true
+	}
+	var fallbackL, fallbackR string
+	for off := 0; off < len(rest); {
+		i := strings.Index(rest[off:], sep)
+		if i < 0 {
+			break
+		}
+		pos := off + i
+		l := rest[:pos]
+		r := rest[pos+len(sep):]
+		if strings.HasPrefix(r, "b/") || strings.HasPrefix(r, `"b/`) {
+			fallbackL, fallbackR = l, r
+			if diffSidePath(l, "a/") == diffSidePath(r, "b/") {
+				return l, r, true
+			}
+		}
+		off = pos + len(sep)
+	}
+	if fallbackL != "" && fallbackR != "" {
+		return fallbackL, fallbackR, true
+	}
+	return "", "", false
 }
 
 // hunkBodyCounts is how many old-side and new-side lines follow a hunk header

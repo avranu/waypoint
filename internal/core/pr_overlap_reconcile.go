@@ -243,6 +243,60 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		return nil
 	}
 
+	// Pick target, other, and Stage-2 gated PRs before checking blockers or
+	// deferral expiry so healthy, bounded in-flight blockers (active sibling
+	// reconciliation, running babysit round, or active babysit_held push) take
+	// precedence and never burn or expire the deferral budget (5926.1, c11694).
+	var targetPR, otherPR *PullRequest
+	var stage2GatedPRs []*PullRequest
+	mode := proverlap.ModeAssessAndApply
+	isApply := row.Stage == proverlap.StageApply && row.TargetPRID != 0
+	if isApply {
+		mode = proverlap.ModeExecutePlan
+		if row.TargetPRID == prA.ID {
+			targetPR, otherPR = prA, prB
+		} else {
+			targetPR, otherPR = prB, prA
+		}
+		stage2GatedPRs = []*PullRequest{targetPR}
+		if row.Action == proverlap.ActionConsolidate && otherPR != nil {
+			stage2GatedPRs = append(stage2GatedPRs, otherPR)
+		}
+	} else {
+		if row.SuggestedParentPRID == prB.ID {
+			targetPR, otherPR = prA, prB
+		} else {
+			targetPR, otherPR = prB, prA
+		}
+	}
+
+	// Do not collide with another active reconciliation job on either PR.
+	// That active job has its own bounded timeout/queue-expiry, so waiting on
+	// it does not consume this row's deferral budget (c11694).
+	if active, _ := s.activePROverlapFor(ctx, prA.ID); active != nil && active.ID != row.ID {
+		return s.deferOverlapWaitBlockerCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prA.Number))
+	}
+	if active, _ := s.activePROverlapFor(ctx, prB.ID); active != nil && active.ID != row.ID {
+		return s.deferOverlapWaitBlockerCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prB.Number))
+	}
+
+	// Never enqueue Stage-2 concurrently with a running babysit round or a
+	// queued/running babysit_held push on a gated PR. Queued babysit rounds
+	// are intentionally left intact here so failed runner selection, diff
+	// fetch, or CAS never cancels them prematurely (5834.5); claim-time
+	// mutual exclusion + queuedFrontRounds prevents races and starvation,
+	// and reconcileJobStarted withdraws queued rounds once Stage-2 runs.
+	// Babysit rounds have their own 60-90m timeout and immediately wake
+	// Stage-2 via resumeDeferredPROverlapApplyForPR on completion, so waiting
+	// on them must not consume or expire the deferral budget (5926.1, c11694).
+	if isApply {
+		if waitNote, berr := s.blockingBabysitPushForOverlap(ctx, stage2GatedPRs); berr != nil {
+			return berr
+		} else if waitNote != "" {
+			return s.deferOverlapWaitBlockerCAS(ctx, snap, s.now().Add(prReconcileBabysitRetryDelay), waitNote)
+		}
+	}
+
 	if overlapDeferralExpired(row, s.now()) {
 		note := "reconciliation deferral budget exhausted"
 		if row.OutcomeNote != "" {
@@ -257,14 +311,6 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		return nil
 	}
 
-	// Do not collide with another active reconciliation job on either PR.
-	if active, _ := s.activePROverlapFor(ctx, prA.ID); active != nil && active.ID != row.ID {
-		return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prA.Number))
-	}
-	if active, _ := s.activePROverlapFor(ctx, prB.ID); active != nil && active.ID != row.ID {
-		return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prB.Number))
-	}
-
 	// Defer if a live interactive session is actively editing either PR.
 	if who, active := s.liveSessionOnPRQ(ctx, s.db.R, nil, prA); active {
 		return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(5*time.Minute), "deferred to live session "+who+" on #"+strconv.Itoa(prA.Number))
@@ -273,86 +319,53 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(5*time.Minute), "deferred to live session "+who+" on #"+strconv.Itoa(prB.Number))
 	}
 
-	// Pick target and other PRs.
-	var targetPR, otherPR *PullRequest
-	var stage2GatedPRs []*PullRequest
-	mode := proverlap.ModeAssessAndApply
-	isApply := row.Stage == proverlap.StageApply && row.TargetPRID != 0
-	if isApply {
-		mode = proverlap.ModeExecutePlan
-		if row.TargetPRID == prA.ID {
-			targetPR, otherPR = prA, prB
-		} else {
-			targetPR, otherPR = prB, prA
+	// If a Stage-1 stack retarget failed transiently and deferred into StageApply,
+	// ensure the base retarget succeeds before enqueuing Stage 2.
+	if isApply && row.Action == proverlap.ActionStack {
+		parentPR, childPR := otherPR, targetPR
+		if row.ParentPRID == prA.ID && row.ChildPRID == prB.ID {
+			parentPR, childPR = prA, prB
+		} else if row.ParentPRID == prB.ID && row.ChildPRID == prA.ID {
+			parentPR, childPR = prB, prA
 		}
-		// If a Stage-1 stack retarget failed transiently and deferred into StageApply,
-		// ensure the base retarget succeeds before enqueuing Stage 2.
-		if row.Action == proverlap.ActionStack {
-			parentPR, childPR := otherPR, targetPR
-			if row.ParentPRID == prA.ID && row.ChildPRID == prB.ID {
-				parentPR, childPR = prA, prB
-			} else if row.ParentPRID == prB.ID && row.ChildPRID == prA.ID {
-				parentPR, childPR = prB, prA
+		if childPR.BaseRef != parentPR.HeadRef {
+			// Only retarget if both PRs are still on the recorded shared base;
+			// if a person moved either PR onto another base, do not overwrite it.
+			if row.BaseRef != "" && (childPR.BaseRef != row.BaseRef || parentPR.BaseRef != row.BaseRef) {
+				return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "pull requests no longer target the same base branch")
 			}
-			if childPR.BaseRef != parentPR.HeadRef {
-				// Only retarget if both PRs are still on the recorded shared base;
-				// if a person moved either PR onto another base, do not overwrite it.
-				if row.BaseRef != "" && (childPR.BaseRef != row.BaseRef || parentPR.BaseRef != row.BaseRef) {
-					return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "pull requests no longer target the same base branch")
-				}
-				if s.wouldCreateStackCycle(ctx, childPR, parentPR) {
+			if s.wouldCreateStackCycle(ctx, childPR, parentPR) {
+				return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
+					fmt.Sprintf("refused stacking #%d onto #%d: would create a stack cycle", childPR.Number, parentPR.Number))
+			}
+			f, ferr := s.forgeByID(ctx, prA.ForgeID)
+			if ferr != nil {
+				return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge: "+ferr.Error(), true)
+			}
+			summary := ""
+			if row.Decision != nil {
+				summary = row.Decision.Summary
+			}
+			if rerr := s.retargetPRForReconcile(ctx, f, projectID, parentPR, childPR, summary); rerr != nil {
+				if row.Attempts+1 >= maxAttemptsForStage(row.Stage) {
 					return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
-						fmt.Sprintf("refused stacking #%d onto #%d: would create a stack cycle", childPR.Number, parentPR.Number))
+						fmt.Sprintf("retargeting #%d base to %s failed: %v", childPR.Number, parentPR.HeadRef, rerr))
 				}
-				f, ferr := s.forgeByID(ctx, prA.ForgeID)
-				if ferr != nil {
-					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge: "+ferr.Error(), true)
+				return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
+					fmt.Sprintf("retargeting #%d base to %s failed (will retry): %v", childPR.Number, parentPR.HeadRef, rerr), true)
+			}
+			// Re-read childPR after retarget.
+			if fresh, ferr := s.prByID(ctx, s.db.R, childPR.ID); ferr == nil {
+				if childPR.ID == prA.ID {
+					prA = fresh
+				} else {
+					prB = fresh
 				}
-				summary := ""
-				if row.Decision != nil {
-					summary = row.Decision.Summary
-				}
-				if rerr := s.retargetPRForReconcile(ctx, f, projectID, parentPR, childPR, summary); rerr != nil {
-					if row.Attempts+1 >= maxAttemptsForStage(row.Stage) {
-						return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
-							fmt.Sprintf("retargeting #%d base to %s failed: %v", childPR.Number, parentPR.HeadRef, rerr))
-					}
-					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
-						fmt.Sprintf("retargeting #%d base to %s failed (will retry): %v", childPR.Number, parentPR.HeadRef, rerr), true)
-				}
-				// Re-read childPR after retarget.
-				if fresh, ferr := s.prByID(ctx, s.db.R, childPR.ID); ferr == nil {
-					if childPR.ID == prA.ID {
-						prA = fresh
-					} else {
-						prB = fresh
-					}
-					if targetPR.ID == childPR.ID {
-						targetPR = fresh
-					}
+				if targetPR.ID == childPR.ID {
+					targetPR = fresh
+					stage2GatedPRs[0] = fresh
 				}
 			}
-		}
-		stage2GatedPRs = []*PullRequest{targetPR}
-		if row.Action == proverlap.ActionConsolidate && otherPR != nil {
-			stage2GatedPRs = append(stage2GatedPRs, otherPR)
-		}
-		// Never enqueue Stage-2 concurrently with a running babysit round or a
-		// queued/running babysit_held push on a gated PR. Queued babysit rounds
-		// are intentionally left intact here so failed runner selection, diff
-		// fetch, or CAS never cancels them prematurely (5834.5); claim-time
-		// mutual exclusion + queuedFrontRounds prevents races and starvation,
-		// and reconcileJobStarted withdraws queued rounds once Stage-2 runs.
-		if waitNote, berr := s.blockingBabysitPushForOverlap(ctx, stage2GatedPRs); berr != nil {
-			return berr
-		} else if waitNote != "" {
-			return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(prReconcileBabysitRetryDelay), waitNote)
-		}
-	} else {
-		if row.SuggestedParentPRID == prB.ID {
-			targetPR, otherPR = prA, prB
-		} else {
-			targetPR, otherPR = prB, prA
 		}
 	}
 
@@ -414,18 +427,18 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 	}
 	if active, _ := s.activePROverlapFor(ctx, prA.ID); active != nil && active.ID != row.ID {
 		releasePRLocks()
-		return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prA.Number))
+		return s.deferOverlapWaitBlockerCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prA.Number))
 	}
 	if active, _ := s.activePROverlapFor(ctx, prB.ID); active != nil && active.ID != row.ID {
 		releasePRLocks()
-		return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prB.Number))
+		return s.deferOverlapWaitBlockerCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "another reconciliation is active on #"+strconv.Itoa(prB.Number))
 	}
 	if isApply {
 		if waitNote, berr := s.blockingBabysitPushForOverlap(ctx, stage2GatedPRs); berr != nil {
 			return berr
 		} else if waitNote != "" {
 			releasePRLocks()
-			return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(prReconcileBabysitRetryDelay), waitNote)
+			return s.deferOverlapWaitBlockerCAS(ctx, snap, s.now().Add(prReconcileBabysitRetryDelay), waitNote)
 		}
 	}
 
@@ -546,7 +559,7 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		// orphaned job immediately.
 		s.cancelStepJob(context.WithoutCancel(ctx), job.ID, "PR overlap state changed during dispatch")
 		if lostPRRace {
-			return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(prReconcileRetryDelay),
+			return s.deferOverlapWaitBlockerCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
 				fmt.Sprintf("another reconciliation became active on #%d or #%d", prA.Number, prB.Number))
 		}
 		return nil
@@ -874,6 +887,25 @@ func (s *Service) finalizeRetargetAlreadyDoneLocked(ctx context.Context, fresh *
 		s.nudgeBabysit(prA.ID, false)
 		s.nudgeBabysit(prB.ID, false)
 	}
+}
+
+// deferOverlapWaitBlockerCAS records a retry deferral while waiting on a
+// healthy, bounded in-flight blocker (another pair's active reconciliation
+// job, a running babysit round, or an active babysit_held push). Unlike
+// deferOverlapPreEnqueueCAS, it never burns or expires the deferral budget and
+// clears any prior transient defer_count so overlapHoldReasonAt keeps the
+// merge hold intact until the blocker finishes (5926.1, c11694).
+func (s *Service) deferOverlapWaitBlockerCAS(ctx context.Context, snap overlapSnapshot, retryAt time.Time, note string) error {
+	now := s.nowMS()
+	where, whereArgs := snap.guard()
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		// #nosec G202 -- fixed SQL fragments; values are bound
+		_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
+			SET defer_count = 0, outcome_note = ?, next_retry_at = ?, updated_at = ?
+			WHERE `+where,
+			append([]any{excerpt(note, 500), retryAt.UnixMilli(), now}, whereArgs...)...)
+		return err
+	})
 }
 
 func (s *Service) deferOverlapPreEnqueueCAS(ctx context.Context, row *prOverlapRow, snap overlapSnapshot, retryAt time.Time, note string) error {
