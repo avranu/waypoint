@@ -1511,6 +1511,16 @@ func TestDetectOverlapBinaryAndCrossBaseInsertions(t *testing.T) {
 		}
 	})
 
+	// #11949: git merges a binary cleanly when both sides end at the same blob.
+	t.Run("identical_binary_change_is_no_conflict", func(t *testing.T) {
+		diff := "diff --git a/assets/logo.png b/assets/logo.png\n" +
+			"index 1111111..2222222 100644\n" +
+			"Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+		if sig := DetectOverlap(mkPR(1, 10, []string{"assets/logo.png"}), mkPR(2, 11, []string{"assets/logo.png"}), nil, diff, diff); sig != nil {
+			t.Fatalf("identical binary changes reported as an overlap: %+v", sig)
+		}
+	})
+
 	t.Run("git_binary_patch_and_new_binary_with_spaces", func(t *testing.T) {
 		p := "assets/brand logo.png"
 		diffA := "diff --git a/" + p + " b/" + p + "\n" +

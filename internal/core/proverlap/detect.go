@@ -421,7 +421,11 @@ func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, b
 	// Binary files cannot be 3-way merged by git, so both PRs touching the same
 	// binary file (or converting between binary and text) is always a conflict
 	// even though unified diffs emit no @@ hunks for binary payloads (c11695).
+	// The exception is both ending at the same blob, which git merges cleanly.
 	if fa.binary || fb.binary {
+		if fa.newBlob != "" && fb.newBlob != "" && blobsCompatible(fa.newBlob, fb.newBlob) {
+			return HunkConflict{}, false
+		}
 		return HunkConflict{
 			Path:    path,
 			RangeA:  "binary",
@@ -493,21 +497,25 @@ func isZeroBlob(s string) bool {
 	return true
 }
 
-func parseIndexOldBlob(line string) string {
+// parseIndexBlobs returns a git "index" header's old and new blob, each "" when
+// it isn't a hash.
+func parseIndexBlobs(line string) (oldBlob, newBlob string) {
 	// index <old>..<new>[ <mode>]
 	rest := strings.TrimPrefix(line, "index ")
 	if sp := strings.IndexByte(rest, ' '); sp >= 0 {
 		rest = rest[:sp]
 	}
-	oldBlob, _, ok := strings.Cut(rest, "..")
+	oldBlob, newBlob, ok := strings.Cut(rest, "..")
 	if !ok {
-		return ""
+		return "", ""
 	}
-	oldBlob = strings.ToLower(strings.TrimSpace(oldBlob))
-	if !isHex(oldBlob) {
-		return ""
+	blob := func(b string) string {
+		if b = strings.ToLower(strings.TrimSpace(b)); !isHex(b) {
+			return ""
+		}
+		return b
 	}
-	return oldBlob
+	return blob(oldBlob), blob(newBlob)
 }
 
 // distinctiveAnchor returns a normalized non-trivial source line suitable for
@@ -578,6 +586,7 @@ func (h parsedHunk) rangeLabel() string {
 
 type parsedDiffFile struct {
 	oldBlob string
+	newBlob string // set for binary files only
 	binary  bool
 	hunks   []parsedHunk
 }
@@ -773,7 +782,7 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 // never read as the header of another file.
 func parseDiffFiles(diff string) map[string]parsedDiffFile {
 	out := map[string]parsedDiffFile{}
-	var curFile, curDiffPath, curOldBlob string
+	var curFile, curDiffPath, curOldBlob, curNewBlob string
 	oldLeft, newLeft := 0, 0 // lines of the current hunk's body still to come
 	var hunk hunkScan
 	closeHunk := func() {
@@ -803,6 +812,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 		if f.oldBlob == "" && curOldBlob != "" {
 			f.oldBlob = curOldBlob
 		}
+		f.newBlob = curNewBlob
 		f.binary = true
 		out[p] = f
 	}
@@ -845,7 +855,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			// curDiffPath serves as the fallback path for binary patches.
 			curFile = ""
 			curDiffPath = parseDiffGitHeaderPath(line)
-			curOldBlob = ""
+			curOldBlob, curNewBlob = "", ""
 		case strings.HasPrefix(line, "rename to "):
 			if curFile == "" {
 				if p := diffSidePath(line[len("rename to "):], ""); p != "" {
@@ -854,7 +864,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			}
 		case strings.HasPrefix(line, "index "):
 			if curFile == "" {
-				curOldBlob = parseIndexOldBlob(line)
+				curOldBlob, curNewBlob = parseIndexBlobs(line)
 			}
 		case strings.HasPrefix(line, "Binary files "):
 			if p, ok := parseBinaryFilesLine(line); ok {
