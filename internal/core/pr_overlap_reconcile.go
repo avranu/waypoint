@@ -185,7 +185,12 @@ func (sn overlapSnapshot) matches(cur *prOverlapRow) bool {
 func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int64) error {
 	unlock := s.overlapLocks.lock(overlapID)
 	defer unlock()
+	return s.dispatchPROverlapReconcileLocked(ctx, overlapID)
+}
 
+// dispatchPROverlapReconcileLocked is dispatchPROverlapReconcile for a caller
+// that holds the row's overlap lock.
+func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapID int64) error {
 	row, err := s.prOverlapByID(ctx, s.db.R, overlapID)
 	if err != nil {
 		return err

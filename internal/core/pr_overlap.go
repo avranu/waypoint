@@ -1177,48 +1177,131 @@ func (s *Service) reconcileJobBabysitPushQ(ctx context.Context, q kernel.Queryer
 	return gatedPRID, true
 }
 
-// resumeDeferredPROverlapApplyForPR immediately dispatches any Stage-2 apply
-// overlap row gating prID that specifically deferred waiting on a running
-// babysit round or active protected-file push (next_retry_at IS NOT NULL and
-// outcome_note starts with one of the shared babysit-wait prefixes), preventing
-// back-to-back CI babysit rounds from starving Stage-2 apply without waking
-// rows parked for unrelated reasons (WP-2735, 5831.2, 5869.2).
-func (s *Service) resumeDeferredPROverlapApplyForPR(ctx context.Context, prID int64) {
+// recordOverlapApplyHeads records, as a runner claims Stage-2 apply job jobID,
+// the heads the run starts on. Commits pushed while it waited in the queue are
+// in the branches it clones, so they must not read as ones it never saw and
+// spend an apply attempt on a re-run (5961.1). This covers stacked pairs, which
+// detection no longer visits.
+func recordOverlapApplyHeads(ctx context.Context, t *tx, jobID int64) error {
+	_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
+		SET low_head_sha = coalesce((SELECT nullif(head_sha, '') FROM pull_requests WHERE id = low_pr_id), low_head_sha),
+		    high_head_sha = coalesce((SELECT nullif(head_sha, '') FROM pull_requests WHERE id = high_pr_id), high_head_sha)
+		WHERE runner_job_id = ? AND status = ? AND stage = ?`,
+		jobID, proverlap.StatusApplying, proverlap.StageApply)
+	return err
+}
+
+// resumeDeferredPROverlapApplyForPR dispatches every Stage-2 apply gating prID
+// that deferred for a running babysit round or protected-file push, as that
+// push ends (WP-2735, 5831.2, 5961.2). Rows parked for other reasons are left
+// alone (5869.2). Its result and locking are dispatchPROverlapApplies'.
+func (s *Service) resumeDeferredPROverlapApplyForPR(ctx context.Context, prID int64) string {
+	return s.dispatchPROverlapApplies(ctx, prID, false)
+}
+
+// dispatchPROverlapApplies dispatches the Stage-2 applies gating prID that wait
+// for a push (see resumeDeferredPROverlapApplyForPR) and, with owed, also those
+// never deferred (the gap right after Stage-1 or a re-queue cleared
+// runner_job_id) or past their retry time (5961.3).
+//
+// It returns why a push on prID must still wait, or "": such an apply is being
+// acted on by another goroutine, or is waiting for a push on another pull
+// request it gates, which a new round here would only alternate with. It never
+// waits for the overlap lock, because callers may hold prID's babysit lock and
+// a lock holder may wait for one (SupersedePullRequest).
+func (s *Service) dispatchPROverlapApplies(ctx context.Context, prID int64, owed bool) string {
 	if prID == 0 {
-		return
+		return ""
 	}
 	// #nosec G202 -- overlapStage2GatedPRSQL is a fixed SQL constant; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT o.id FROM pr_overlaps o
+	rows, err := s.db.R.QueryContext(ctx, `SELECT o.id, CASE WHEN o.low_pr_id = ? THEN o.high_pr_id ELSE o.low_pr_id END
+		FROM pr_overlaps o
 		WHERE o.status = ?
 		  AND o.stage = ?
 		  AND o.runner_job_id IS NULL
 		  AND o.attempts < ?
-		  AND o.next_retry_at IS NOT NULL
-		  AND (o.outcome_note LIKE ? OR o.outcome_note LIKE ?)
+		  AND (o.next_retry_at IS NOT NULL AND (o.outcome_note LIKE ? OR o.outcome_note LIKE ?)
+		    OR ? AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?))
 		  AND `+overlapStage2GatedPRSQL("?")+`
 		ORDER BY o.updated_at ASC, o.id ASC`,
+		prID,
 		proverlap.StatusApplying, proverlap.StageApply, prReconcileApplyMaxAttempts,
-		prOverlapWaitBabysitPrefix+"%", prOverlapWaitHeldPushPrefix+"%",
+		prOverlapWaitBabysitPrefix+"%", prOverlapWaitHeldPushPrefix+"%", owed, s.nowMS(),
 		prID, prID, prID)
 	if err != nil {
-		return
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read deferred Stage-2 PR overlap applies", "pr", prID, "err", err)
+		}
+		return ""
 	}
-	var ids []int64
+	type due struct{ id, other int64 }
+	var found []due
 	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		var d due
+		if rows.Scan(&d.id, &d.other) == nil {
+			found = append(found, d)
 		}
 	}
 	_ = rows.Close()
-	for _, id := range ids {
+	wait := ""
+	for _, d := range found {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		if derr := s.dispatchPROverlapReconcile(ctx, id); derr != nil && readFault(derr) {
-			s.log.WarnContext(ctx, "resume deferred Stage-2 PR overlap apply after babysit finished", "overlap", id, "pr", prID, "err", derr)
+		if !s.dispatchOwedPROverlapApply(ctx, d.id, prID) {
+			num := 0
+			if other, err := s.prByID(ctx, s.db.R, d.other); err == nil {
+				num = other.Number
+			}
+			wait = prOverlapWait(num)
 		}
 	}
+	return wait
+}
+
+// dispatchOwedPROverlapApply dispatches overlap row id and reports whether a
+// push on prID may go ahead: false when the row is locked by another goroutine,
+// or stays without a job because of a push on a pull request it gates.
+func (s *Service) dispatchOwedPROverlapApply(ctx context.Context, id, prID int64) bool {
+	unlock, ok := s.overlapLocks.tryLock(id)
+	if !ok {
+		return false
+	}
+	defer unlock()
+	if err := s.dispatchPROverlapReconcileLocked(ctx, id); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "resume deferred Stage-2 PR overlap apply", "overlap", id, "pr", prID, "err", err)
+		}
+		return true
+	}
+	row, err := s.prOverlapByID(ctx, s.db.R, id)
+	if err != nil || row.RunnerJobID != 0 || row.Status != proverlap.StatusApplying ||
+		!strings.HasPrefix(row.OutcomeNote, prOverlapWaitBabysitPrefix) && !strings.HasPrefix(row.OutcomeNote, prOverlapWaitHeldPushPrefix) {
+		return true
+	}
+	var others []*PullRequest
+	for _, gated := range overlapStage2GatedPRIDs(row) {
+		if gated == prID {
+			continue
+		}
+		if pr, err := s.prByID(ctx, s.db.R, gated); err == nil {
+			others = append(others, pr)
+		}
+	}
+	blocked, err := s.blockingBabysitPushForOverlap(ctx, others)
+	return err != nil || blocked == ""
+}
+
+// holdPushForPROverlapApply is asked before a babysit push job (a round or a
+// held change) is enqueued on prID. It first gives any Stage-2 apply owed a
+// job its own, so that job is older than the push and runners take it first,
+// however the round before ended. It returns why the push must wait, or "".
+func (s *Service) holdPushForPROverlapApply(ctx context.Context, prID int64) string {
+	wait := s.dispatchPROverlapApplies(ctx, prID, true)
+	if active, otherNum := s.activePROverlapApplyFor(ctx, prID); active != nil {
+		return prOverlapWait(otherNum)
+	}
+	return wait
 }
 
 // overlapHoldReason is the single source of truth for whether overlap row r

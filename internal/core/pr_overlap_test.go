@@ -2233,7 +2233,8 @@ func TestPROverlapDispatchCASPreventsDismissResurrectionAndHeadClobber(t *testin
 		}
 
 		// Push new commit to #161 while Stage-2 dispatch is blocked in PRDiff,
-		// resetting the row directly via recordDetectedOverlap to detected/assess on 161ccc.
+		// recording it directly via recordDetectedOverlap: the unclaimed apply
+		// keeps its plan and moves to 161ccc (5961.1).
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET head_sha = '161ccc' WHERE id = ?`, be.pr(161).ID); err != nil {
 			t.Fatal(err)
 		}
@@ -2251,8 +2252,8 @@ func TestPROverlapDispatchCASPreventsDismissResurrectionAndHeadClobber(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Status != PROverlapStatusDetected || got.Stage != proverlap.StageAssess || got.HighHeadSHA != "161ccc" || got.RunnerJobID != 0 {
-			t.Fatalf("stale Stage-2 dispatch clobbered head reset: status=%q stage=%q high_sha=%q job=%d",
+		if got.Status != PROverlapStatusApplying || got.Stage != proverlap.StageApply || got.HighHeadSHA != "161ccc" || got.RunnerJobID != 0 {
+			t.Fatalf("stale Stage-2 dispatch clobbered head update: status=%q stage=%q high_sha=%q job=%d",
 				got.Status, got.Stage, got.HighHeadSHA, got.RunnerJobID)
 		}
 	})

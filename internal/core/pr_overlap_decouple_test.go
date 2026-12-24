@@ -1125,3 +1125,210 @@ func testNewerRoundBehindStage2Apply(t *testing.T, urgent bool) {
 		t.Fatalf("5834.4: expected older Stage-2 apply %d claimed before newer front-of-line babysit %d, got %+v", stage2JobID, newerBSJob.ID, claimed)
 	}
 }
+
+// overlapApplyPair opens two overlapping PRs and finishes their Stage-1
+// assessment with action (the first is the parent or the PR kept), after
+// running before. It returns the PRs and the overlap row.
+func overlapApplyPair(t *testing.T, be *bsEnv, first, second int, action string, before func(pr *PullRequest)) (a, b *PullRequest, ov *PROverlap) {
+	t.Helper()
+	diff := fmt.Sprintf("diff --git a/pair%d.go b/pair%d.go\n--- a/pair%d.go\n+++ b/pair%d.go\n@@ -1,2 +1,3 @@\n+var pair = 1\n", first, first, first, first)
+	for _, n := range []int{first, second} {
+		sha := fmt.Sprintf("%daaa", n)
+		setOverlapDiff(be, sha, diff)
+		p := ForgePR{Number: n, Title: fmt.Sprintf("PR %d", n), HeadRef: fmt.Sprintf("feat-%d", n), HeadSHA: sha,
+			Author: "claude", BaseRef: "main", HeadRepo: "me/app", State: "open",
+			Body: "🤖 Generated with [Claude Code](https://claude.com/claude-code)"}
+		be.pullHook("opened", p)
+		be.s.Wait()
+	}
+	a, b = be.pr(first), be.pr(second)
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, b.ID)
+	if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+		t.Fatalf("expected 1 Stage-1 overlap job, got %+v err=%v", ovs, err)
+	}
+	if before != nil {
+		before(b)
+	}
+	dec := PROverlapDecision{Action: action, GoalAlignment: "g", ArchitecturePlan: "p", Summary: "s"}
+	if action == PROverlapActionStack {
+		dec.ParentPRNumber, dec.ChildPRNumber = first, second
+	} else {
+		dec.KeepPRNumber, dec.ClosePRNumber = first, second
+	}
+	be.endRound(ovs[0].RunnerJobID, "done", "", map[string]any{"structured": dec, "pushed": false})
+	ov, err = be.s.GetPROverlap(be.ctx, be.admin, ovs[0].ID)
+	if err != nil || ov.Status != PROverlapStatusApplying || ov.Stage != proverlap.StageApply {
+		t.Fatalf("expected a Stage-2 apply, got %+v err=%v", ov, err)
+	}
+	return a, b, ov
+}
+
+// failingCIRound starts a babysit on pr with failing CI and returns the job of
+// the round it sends.
+func failingCIRound(t *testing.T, be *bsEnv, pr *PullRequest) int64 {
+	t.Helper()
+	be.drain()
+	be.start(pr)
+	be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / backend", State: CheckFailed})
+	be.poll()
+	be.s.babysitStep(be.ctx, pr.ID, true)
+	be.s.Wait()
+	be.setClock(be.clockNow().Add(faultRerunSettle))
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE last_seen_at IS NOT NULL`, be.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	be.s.babysitStep(be.ctx, pr.ID, true)
+	be.s.Wait()
+	return roundJobOf(t, be, pr)
+}
+
+func roundJobOf(t *testing.T, be *bsEnv, pr *PullRequest) int64 {
+	t.Helper()
+	b, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr.ID)
+	if err != nil || b == nil {
+		t.Fatalf("latestBabysit: %+v err=%v", b, err)
+	}
+	return b.JobID
+}
+
+func overlapExec(t *testing.T, be *bsEnv, q string, args ...any) {
+	t.Helper()
+	if _, err := be.s.db.W.ExecContext(be.ctx, q, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Audit 5961.1: a push on the same base while Stage-2 is queued or deferred
+// keeps the approved plan instead of starting over at Stage-1.
+func TestPROverlapPushKeepsUnclaimedStage2Apply(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	be.sharedLogins()
+	_, _, ov := overlapApplyPair(t, be, 930, 931, PROverlapActionConsolidate, nil)
+	if ov.RunnerJobID == 0 {
+		t.Fatalf("expected a queued Stage-2 job, got %+v", ov)
+	}
+	push := func(sha string) *PROverlap {
+		setOverlapDiff(be, sha, "diff --git a/pair930.go b/pair930.go\n--- a/pair930.go\n+++ b/pair930.go\n@@ -1,2 +1,3 @@\n+var pair = 2\n")
+		be.pullHook("synchronize", ForgePR{Number: 930, Title: "PR 930", HeadRef: "feat-930", HeadSHA: sha,
+			Author: "claude", BaseRef: "main", HeadRepo: "me/app", State: "open",
+			Body: "🤖 Generated with [Claude Code](https://claude.com/claude-code)"})
+		be.s.Wait()
+		got, err := be.s.GetPROverlap(be.ctx, be.admin, ov.ID)
+		if err != nil || got.Status != PROverlapStatusApplying || got.Stage != proverlap.StageApply ||
+			got.Action != PROverlapActionConsolidate || got.Attempts != ov.Attempts || got.LowHeadSHA != sha {
+			t.Fatalf("push %s: Stage-2 plan not kept: %+v err=%v", sha, got, err)
+		}
+		return got
+	}
+	if got := push("930bbb"); got.RunnerJobID != ov.RunnerJobID {
+		t.Fatalf("queued Stage-2 job replaced: %d -> %d", ov.RunnerJobID, got.RunnerJobID)
+	}
+	// Deferred: no job, backing off.
+	overlapExec(t, be, `UPDATE runner_jobs SET state = 'cancelled' WHERE id = ?`, ov.RunnerJobID)
+	overlapExec(t, be, `UPDATE pr_overlaps SET runner_job_id = NULL, next_retry_at = ? WHERE id = ?`, be.clockNow().Add(time.Hour).UnixMilli(), ov.ID)
+	if got := push("930ccc"); got.RunnerJobID != 0 {
+		t.Fatalf("a push cut the backoff short: %+v", got)
+	}
+}
+
+// Audit 5961.2: a round whose finish event was missed doesn't queue the next
+// round ahead of the Stage-2 apply that waited for it.
+func TestPROverlapMissedRoundFinishDispatchesStage2First(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	var round int64
+	_, child, ov := overlapApplyPair(t, be, 932, 933, PROverlapActionStack, func(child *PullRequest) {
+		if round = failingCIRound(t, be, child); round == 0 {
+			t.Fatal("no babysit round")
+		}
+		overlapExec(t, be, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, round)
+	})
+	if ov.RunnerJobID != 0 {
+		t.Fatalf("expected Stage-2 deferred behind the running round, got %+v", ov)
+	}
+	overlapExec(t, be, `UPDATE runner_jobs SET state = 'done', result = '{"pushed":false}' WHERE id = ?`, round)
+	be.s.babysitStep(be.ctx, child.ID, false)
+	be.s.Wait()
+	got, err := be.s.GetPROverlap(be.ctx, be.admin, ov.ID)
+	if err != nil || got.RunnerJobID == 0 {
+		t.Fatalf("deferred Stage-2 apply not dispatched: %+v err=%v", got, err)
+	}
+	if next := roundJobOf(t, be, child); next != 0 && next < got.RunnerJobID {
+		t.Fatalf("round %d queued ahead of Stage-2 apply %d", next, got.RunnerJobID)
+	}
+}
+
+// Audit 5961.3: in the gap where a Stage-2 apply has no job yet, a babysit
+// step either gives it one before queuing its round, or waits.
+func TestPROverlapRoundInStage2GapQueuesBehindApply(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	_, child, ov := overlapApplyPair(t, be, 934, 935, PROverlapActionStack, nil)
+	overlapExec(t, be, `UPDATE runner_jobs SET state = 'cancelled' WHERE id = ?`, ov.RunnerJobID)
+	overlapExec(t, be, `UPDATE pr_overlaps SET runner_job_id = NULL, next_retry_at = NULL WHERE id = ?`, ov.ID)
+
+	// Another goroutine is dispatching it: the round waits.
+	unlock := be.s.overlapLocks.lock(ov.ID)
+	if job := failingCIRound(t, be, child); job != 0 {
+		unlock()
+		t.Fatalf("round %d queued while the Stage-2 dispatch was in flight", job)
+	}
+	unlock()
+
+	be.s.babysitStep(be.ctx, child.ID, true)
+	be.s.Wait()
+	got, err := be.s.GetPROverlap(be.ctx, be.admin, ov.ID)
+	if err != nil || got.RunnerJobID == 0 {
+		t.Fatalf("Stage-2 apply has no job: %+v err=%v", got, err)
+	}
+	if job := roundJobOf(t, be, child); job <= got.RunnerJobID {
+		t.Fatalf("want a round queued behind Stage-2 apply %d, got %d", got.RunnerJobID, job)
+	}
+}
+
+// A consolidation waiting for one PR's running round holds the other PR's
+// rounds, or the two would alternate and the apply would never start.
+func TestPROverlapDeferredConsolidateHoldsSiblingPush(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	be.sharedLogins()
+	keep, closing, ov := overlapApplyPair(t, be, 936, 937, PROverlapActionConsolidate, func(closing *PullRequest) {
+		round := failingCIRound(t, be, be.pr(936))
+		if round == 0 {
+			t.Fatal("no babysit round")
+		}
+		overlapExec(t, be, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, round)
+	})
+	if ov.RunnerJobID != 0 {
+		t.Fatalf("expected Stage-2 deferred behind the running round, got %+v", ov)
+	}
+	if wait := be.s.holdPushForPROverlapApply(be.ctx, closing.ID); wait != prOverlapWait(keep.Number) {
+		t.Fatalf("sibling push wait = %q", wait)
+	}
+	// The PR whose own round runs isn't held for it.
+	if wait := be.s.holdPushForPROverlapApply(be.ctx, keep.ID); wait != "" {
+		t.Fatalf("own push wait = %q", wait)
+	}
+}
+
+// A commit pushed while Stage-2 waited in the queue is in the branches the run
+// clones: claiming records it, so finishing doesn't re-run the apply for it.
+func TestPROverlapStage2ClaimRecordsHeads(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	parent, _, ov := overlapApplyPair(t, be, 938, 939, PROverlapActionStack, nil)
+	runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+	if err != nil || len(runners) == 0 || ov.RunnerJobID == 0 {
+		t.Fatalf("runners=%d err=%v ov=%+v", len(runners), err, ov)
+	}
+	overlapExec(t, be, `UPDATE pull_requests SET head_sha = '938bbb' WHERE id = ?`, parent.ID)
+	claimed, err := be.s.claimRunnerJob(be.ctx, be.admin, runners[0], nil)
+	if err != nil || claimed == nil || claimed.ID != ov.RunnerJobID {
+		t.Fatalf("claimed %+v err=%v, want %d", claimed, err, ov.RunnerJobID)
+	}
+	got, err := be.s.GetPROverlap(be.ctx, be.admin, ov.ID)
+	if err != nil || got.LowHeadSHA != "938bbb" {
+		t.Fatalf("parent head not recorded at claim: %+v err=%v", got, err)
+	}
+}

@@ -1493,6 +1493,11 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 						c.Timeout = in.WorkTimeout
 					}
 				}
+				if source == prReconcileSource {
+					if err := recordOverlapApplyHeads(ctx, t, c.ID); err != nil {
+						return err
+					}
+				}
 				if err := s.recordHandedOver(ctx, t, c.Kind, c.Input, source, c.Timeout, r.Owner.ID); err != nil {
 					return err
 				}
