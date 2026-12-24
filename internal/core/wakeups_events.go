@@ -564,16 +564,12 @@ func (s *Service) deliverSafetyReleasedWakeup(ctx context.Context, actor *Actor,
 	default:
 		body = fmt.Sprintf("%s released the safety hold on %s. You can proceed with the task.", who, issueKey)
 	}
-	at := dataInt(e, "at")
 	// Waypoint-generated system wakeup: leave created_by NULL (FromPerson=false)
 	// so automated notifications never lift quota/command guards or forge human
 	// prompt provenance (Audit 5839.3).
 	allOK := true
 	for _, sid := range sessions {
 		stepKey := fmt.Sprintf("safety_release:%d:%d:%s", e.IssueID, sid, hash)
-		if at > 0 {
-			stepKey = fmt.Sprintf("safety_release:%d:%d:%s:%d", e.IssueID, sid, hash, at)
-		}
 		m, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false)
 		if err != nil {
 			s.log.WarnContext(ctx, "safety release wakeup: queue message", "issue", issueKey, "session", sid, "err", err)

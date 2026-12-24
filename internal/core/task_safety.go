@@ -1031,7 +1031,7 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 				IssueKey:  i.Key,
 				Field:     "safety_released",
 				New:       SafetyReleased,
-				Data:      map[string]any{"hash": in.hash, "previous_verdict": beforeSafety.Verdict, "at": now},
+				Data:      map[string]any{"hash": in.hash, "previous_verdict": beforeSafety.Verdict},
 			})
 		}
 		t.audit(AuditEntry{Action: "safety.release", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,

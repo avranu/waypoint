@@ -257,7 +257,7 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		if liftedSafetyHold {
 			ev.Field = "safety_released"
 			ev.New = SafetyClear
-			ev.Data = map[string]any{"hash": beforeScreen.hash, "via": "review", "previous_verdict": beforeSafety.Verdict, "at": now}
+			ev.Data = map[string]any{"hash": beforeScreen.hash, "via": "review", "previous_verdict": beforeSafety.Verdict}
 		}
 		t.emit(ev)
 		what := "text and agents' comments"
