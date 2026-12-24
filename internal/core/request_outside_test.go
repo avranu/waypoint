@@ -76,7 +76,7 @@ func TestOutsideRepoChangeAppliesThroughTheRunnerOnly(t *testing.T) {
 	q := outsideChange(r, false, base, "# Org\nbe nice\n")
 
 	_, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: "approve", ApplyPath: "pr"})
-	if !IsInvalid(err) {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "outside any git repository") {
 		t.Fatalf("--apply pr: %v", err)
 	}
 	var jobs int

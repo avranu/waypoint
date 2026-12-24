@@ -352,7 +352,7 @@ func TestRelationSuggestionWhoDecides(t *testing.T) {
 	if after.Accepted != 0 || after.Ignored != before.Ignored-2 {
 		t.Errorf("after an agent related the pair: accepted %d, ignored %d (was %d)", after.Accepted, after.Ignored, before.Ignored)
 	}
-	if err := e.s.DismissRelationSuggestion(e.ctx, f.member, f.src.Key, f.alike.Key); !IsInvalid(err) {
+	if err := e.s.DismissRelationSuggestion(e.ctx, f.member, f.src.Key, f.alike.Key); !IsInvalid(err) || !strings.Contains(err.Error(), "related already") {
 		t.Errorf("dismissing a related pair: %v", err)
 	}
 

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -34,7 +35,7 @@ func TestInsertRelationJudgesTheReverseForEveryKind(t *testing.T) {
 				if ok || err != nil {
 					t.Errorf("symmetric %s the other way: inserted %v, err %v; want already there", k.Kind, ok, err)
 				}
-			} else if ok || !IsInvalid(err) {
+			} else if ok || !IsInvalid(err) || !strings.Contains(err.Error(), "other way") {
 				t.Errorf("asymmetric %s the other way: inserted %v, err %v; want invalid refusal", k.Kind, ok, err)
 			}
 			var n int
@@ -62,7 +63,7 @@ func TestRelateRefusesAContradiction(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ from, kind, to string }{{b.Key, "blocks", a.Key}, {a.Key, "blocked_by", b.Key}} {
-		if _, err := e.s.Relate(e.ctx, e.admin, c.from, RelationInput{Kind: c.kind, Issue: c.to}); !IsInvalid(err) {
+		if _, err := e.s.Relate(e.ctx, e.admin, c.from, RelationInput{Kind: c.kind, Issue: c.to}); !IsInvalid(err) || !strings.Contains(err.Error(), "other way") {
 			t.Errorf("%s %s %s: err = %v, want invalid contradiction", c.from, c.kind, c.to, err)
 		}
 	}

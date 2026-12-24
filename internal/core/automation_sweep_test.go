@@ -92,7 +92,7 @@ func TestCancelAnnouncesOnceAndRerunNeedsAnEnabledAutomation(t *testing.T) {
 	if _, err := e.s.UpdateAutomation(e.ctx, e.admin, reacts.ID, AutomationInput{Enabled: &off}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.RerunAutomation(e.ctx, e.admin, runs[0].ID); !IsInvalid(err) {
+	if _, err := e.s.RerunAutomation(e.ctx, e.admin, runs[0].ID); !IsInvalid(err) || !strings.Contains(err.Error(), "turn the automation on") {
 		t.Errorf("rerun of a disabled automation: %v", err)
 	}
 }

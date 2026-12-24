@@ -173,7 +173,7 @@ func TestMergeWhenReady(t *testing.T) {
 	id := se.pr(5).ID
 
 	_, err := se.s.MergePR(se.ctx, se.admin, id, MergeInput{})
-	if !IsInvalid(err) {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "not ready to merge") {
 		t.Fatalf("merge now: %v", err)
 	}
 	if rd, rerr := se.s.readinessFor(se.ctx, se.pr(5), false); rerr != nil || rd.Ready {

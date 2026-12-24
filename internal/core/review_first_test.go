@@ -69,7 +69,7 @@ func TestReviewBeforePR(t *testing.T) {
 	}
 	a.setClock(a.clockNow().Add(time.Minute))
 
-	if _, err := a.ship(first.Key, ""); !IsInvalid(err) {
+	if _, err := a.ship(first.Key, ""); !IsInvalid(err) || !strings.Contains(err.Error(), "end your turn") {
 		t.Fatalf("old CLI: %v", err)
 	}
 	res, err := a.ship(first.Key, ShipAuto)

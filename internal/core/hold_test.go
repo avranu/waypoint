@@ -88,7 +88,7 @@ func TestHoldEndsTheClaimAndOnlyAPersonLiftsTheirs(t *testing.T) {
 	if _, err := e.s.SetHold(e.ctx, e.admin, task.Key, HoldInput{Note: "I'll decide"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.LiftHold(e.ctx, opus, task.Key); !errors.Is(err, ErrForbidden) {
+	if _, err := e.s.LiftHold(e.ctx, opus, task.Key); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "only a person") {
 		t.Errorf("agent lifting a person's hold: %v, want ErrForbidden", err)
 	}
 	if _, err := e.s.SetHold(e.ctx, opus, task.Key, HoldInput{Until: "+1d"}); err == nil {

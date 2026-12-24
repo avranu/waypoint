@@ -1161,7 +1161,7 @@ func TestAgentClosesOwnRequest(t *testing.T) {
 	other.Session = r.session
 	other.Permissions = PermissionSet{PermRequestsCreate: true}
 	_, err = r.s.DecideRequest(r.ctx, other, q.Ref, RequestDecision{Decision: "done"})
-	if !errors.Is(err, ErrForbidden) {
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "deciding a request is for people") {
 		t.Fatalf("another agent closed it: %v", err)
 	}
 	cara := agentActor(r.user("cara", false), "anthropic/claude-code")

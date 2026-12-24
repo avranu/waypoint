@@ -199,7 +199,7 @@ func TestAuditFallsBackAndWaitsOutBusyModels(t *testing.T) {
 		ae.work()
 	}
 	got = ae.audit(a.ID)
-	if got.Status != AuditLimited || len(got.Attempts) != 4 {
+	if got.Status != AuditLimited || !strings.Contains(got.Error, "usage limit") || len(got.Attempts) != 4 {
 		t.Fatalf("limited audit = %s %q %+v", got.Status, got.Error, got.Attempts)
 	}
 }
@@ -252,15 +252,18 @@ func TestAuditFailuresAndCancel(t *testing.T) {
 // Asking checks what can be checked before anything is queued.
 func TestRequestAuditRefusals(t *testing.T) {
 	ae := newAgentEnv(t)
-	for _, in := range []AuditInput{
-		{Project: ae.p.Key, Models: []string{"gpt-9"}},
-		{Project: ae.p.Key, Target: "range", Ref: "main"},
-		{Project: ae.p.Key, Target: "commit", Ref: "abc;rm -rf"},
-		{Project: ae.p.Key, Instructions: strings.Repeat("x", auditInstructionsMax+1)},
-		{},
+	for _, tc := range []struct {
+		in   AuditInput
+		want string
+	}{
+		{AuditInput{Project: ae.p.Key, Models: []string{"gpt-9"}}, "say which CLI"},
+		{AuditInput{Project: ae.p.Key, Target: "range", Ref: "main"}, "FROM..TO"},
+		{AuditInput{Project: ae.p.Key, Target: "commit", Ref: "abc;rm -rf"}, "isn't a branch"},
+		{AuditInput{Project: ae.p.Key, Instructions: strings.Repeat("x", auditInstructionsMax+1)}, "at most"},
+		{AuditInput{}, "say which project"},
 	} {
-		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, in); !IsInvalid(err) {
-			t.Errorf("%+v: %v, want invalid", in, err)
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, tc.in); !IsInvalid(err) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%+v: %v, want %q", tc.in, err, tc.want)
 		}
 	}
 	sam := ae.user("sam", true)
@@ -369,7 +372,7 @@ func TestFixAnAuditThatHasNotFinished(t *testing.T) {
 	if got := ae.audit(b.ID); got.Status != AuditFailed {
 		t.Fatalf("audit = %s", got.Status)
 	}
-	if _, err := ae.s.FixAudit(ae.ctx, ae.admin, b.ID); !IsInvalid(err) || ae.audit(b.ID).Status != AuditFailed {
+	if _, err := ae.s.FixAudit(ae.ctx, ae.admin, b.ID); !IsInvalid(err) || !strings.Contains(err.Error(), "ended failed") || ae.audit(b.ID).Status != AuditFailed {
 		t.Errorf("fix a failed audit = %v", err)
 	}
 }
