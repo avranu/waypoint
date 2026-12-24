@@ -13,10 +13,11 @@ var variantWords = []string{"thinking", "fast", "preview", "free", "lite", "late
 // "claude-opus-5-6-thinking", "claude-opus-5-6[1m]" or "vendor/x:free". A
 // reasoning-effort suffix alone ("-high") doesn't make one.
 func IsVariant(id string) bool {
-	if strings.ContainsAny(id, "[:@") {
+	s := bedrockVersionRE.ReplaceAllString(strings.TrimSpace(id), "")
+	if strings.ContainsAny(s, "[:@") {
 		return true
 	}
-	base := strings.ToLower(StripProviderPrefixes(id))
+	base := strings.ToLower(StripProviderPrefixes(s))
 	return slices.ContainsFunc(variantWords, func(w string) bool { return hasWord(base, w) })
 }
 

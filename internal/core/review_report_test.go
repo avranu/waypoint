@@ -359,7 +359,7 @@ func TestSessionReviewReportReplaced(t *testing.T) {
 		}
 	}
 	res, err = e.ship(key, ShipPR)
-	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || res.Pull != nil || !e.heldForCheck(res) {
 		t.Fatalf("marked = %+v, %v", res, err)
 	}
 	if _, err := e.report(key, `[]`); !IsInvalid(err) || !strings.Contains(err.Error(), "marks are being checked") {
@@ -451,7 +451,7 @@ func TestOwnReportCheckedAgainstReviewer(t *testing.T) {
 			t.Fatalf("report = %+v, %v", rep, err)
 		}
 		res, err := a.ship(key, ShipPR)
-		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks on 1 finding, and your report against what your reviewer said, of "+key) {
+		if err != nil || !a.heldForCheck(res) || !strings.Contains(res.Held, "checking your marks on 1 finding, and your report against what your reviewer said, of "+key) {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		check, most, prompt := checkOf(a, round)

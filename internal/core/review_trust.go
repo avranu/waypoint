@@ -62,28 +62,19 @@ func runnerModelWith(name string, resolve func(string, time.Time) string, at tim
 	return model
 }
 
-// normalizeClaudeDots maps Claude's dot version spelling ("claude-opus-5.6")
-// to the dash spelling ("claude-opus-5-6") so gateway and runner spellings
-// share one trust record and match dash-spelled seeds.
-func normalizeClaudeDots(m string) string {
-	if strings.HasPrefix(m, "claude-") {
-		return strings.ReplaceAll(m, ".", "-")
-	}
-	return m
-}
-
 // canonicalTrustKey strips effort suffixes and 8-digit dated snapshot suffixes
 // and normalizes Claude dot/dash version spellings so all variants of one
 // model version (e.g. claude-opus-5-6-high, anthropic/claude-opus-5.6,
-// claude-opus-5-6-20261222) share a single measurement record while remaining
-// separate from older versions (claude-opus-5-5).
+// us.anthropic.claude-opus-5.6-v1:0, claude-opus-5-6-20261222) share a single
+// measurement record while remaining separate from older versions
+// (claude-opus-5-5).
 func canonicalTrustKey(m string) string {
 	base, _ := strength.SplitEffort(m)
 	base = strings.TrimSpace(aliasDateSuffixRE.ReplaceAllString(base, ""))
 	if base == "" {
-		return normalizeClaudeDots(m)
+		return strength.NormalizeClaudeDots(m)
 	}
-	return normalizeClaudeDots(base)
+	return strength.NormalizeClaudeDots(base)
 }
 
 // recordOf is the name a model's findings are counted under, and whether
@@ -99,10 +90,10 @@ func (t reviewerTrust) recordOf(model string) (string, bool) {
 
 func (t reviewerTrust) recordOfAt(model string, at time.Time) (string, bool) {
 	raw := runnerModelWith(model, t.resolveAlias, at)
-	m := normalizeClaudeDots(seedSpellings.Replace(normalizeModel(raw)))
+	m := seedSpellings.Replace(normalizeModel(raw))
 	if t.resolveAlias != nil {
 		if full := t.resolveAlias(m, at); full != "" {
-			m = normalizeClaudeDots(seedSpellings.Replace(normalizeModel(full)))
+			m = seedSpellings.Replace(normalizeModel(full))
 		}
 	}
 	for _, seed := range t.seeds {

@@ -89,24 +89,37 @@ var burnFallbackAliases = sync.OnceValue(func() map[string]string {
 	}
 })
 
+func burnPriceKey(model string) string {
+	s := strings.ToLower(strings.TrimSpace(model))
+	if s == "" {
+		return ""
+	}
+	prefix, tail := "", s
+	if i := strings.LastIndex(s, "/"); i >= 0 {
+		prefix, tail = s[:i+1], s[i+1:]
+	}
+	tail = strength.NormalizeClaudeDots(strength.StripBedrockClaude(tail))
+	return prefix + tail
+}
+
 // burnModelIDs are the lowercased ids to look a model up by, as given first
 // and bare last: with each provider prefix stripped in turn
-// (openrouter/anthropic/claude-opus-5-5), then Bedrock's
-// (us.anthropic.claude-opus-5-5-v1:0). Every price lookup here reads a model
-// id through it, so they can't disagree on which model an id names.
+// (openrouter/anthropic/claude-opus-5-5), Bedrock's Claude wrapper stripped
+// (us.anthropic.claude-opus-5-5-v1:0), and Claude dot spellings normalized to
+// dash. Every price lookup here reads a model id through it, so they can't
+// disagree on which model an id names.
 func burnModelIDs(model string) []string {
 	id := strings.ToLower(strings.TrimSpace(model))
-	ids := []string{id}
+	ids := []string{burnPriceKey(id)}
 	for {
 		_, rest, ok := strings.Cut(id, "/")
 		if !ok {
 			break
 		}
 		id = rest
-		ids = append(ids, id)
-	}
-	if i := strings.Index(id, ".claude-"); i >= 0 {
-		ids = append(ids, id[i+1:])
+		if k := burnPriceKey(id); !slices.Contains(ids, k) {
+			ids = append(ids, k)
+		}
 	}
 	return ids
 }
@@ -159,7 +172,7 @@ func burnMergedPrices(table []burnPrice) []core.ModelPrice {
 	seen := make(map[string]bool, len(table)+len(burnFallbackPrices))
 	add := func(rows []burnPrice) {
 		for _, p := range rows {
-			low := strings.ToLower(strings.TrimSpace(p.Model))
+			low := burnPriceKey(p.Model)
 			if low == "" || seen[low] {
 				continue
 			}
@@ -302,6 +315,9 @@ func burnGuardPrice(table []burnPrice, model string) (burnPrice, burnBasis) {
 	if known {
 		return p, burnFamily
 	}
+	if strength.IsFreeModel(model) {
+		return burnPrice{}, burnUnpriced
+	}
 	vendor, family := burnFamilyOf(model)
 	if vendor == "" {
 		return burnPrice{}, burnUnpriced
@@ -342,7 +358,7 @@ func burnFamilyRows(table []burnPrice, vendor, family string) []burnPrice {
 	seen := map[string]bool{}
 	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
 		for _, r := range rows {
-			id := strings.ToLower(strings.TrimSpace(r.Model))
+			id := burnPriceKey(r.Model)
 			if id == "" || seen[id] {
 				continue
 			}
@@ -392,12 +408,12 @@ func (c *cli) loadBurnPrices(fetch bool) []burnPrice {
 	out := make([]burnPrice, 0, len(f.Prices)+len(burnFallbackPrices))
 	for _, p := range f.Prices {
 		out = append(out, p)
-		if low := strings.ToLower(strings.TrimSpace(p.Model)); low != "" {
+		if low := burnPriceKey(p.Model); low != "" {
 			seen[low] = true
 		}
 	}
 	for _, fb := range burnFallbackPrices {
-		if !seen[strings.ToLower(fb.Model)] {
+		if !seen[burnPriceKey(fb.Model)] {
 			out = append(out, fb)
 		}
 	}

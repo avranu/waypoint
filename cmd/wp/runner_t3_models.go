@@ -195,10 +195,22 @@ func parseLiteLLMRates(raw []byte) []core.ModelPrice {
 	}
 	var out []core.ModelPrice
 	seen := map[string]bool{}
-	// Several providers' entries reduce to one model id: the first party's (the
-	// fewest prefixes) wins, the same one on every read.
+	// Several providers' entries reduce to one model id: first-party entries
+	// (non-Bedrock before regional Bedrock, then fewest "/" prefixes) win, the
+	// same one on every read.
+	bedrockRank := func(s string) int {
+		low := strings.ToLower(s)
+		if strings.Contains(low, "anthropic.claude-") || strings.HasPrefix(low, "bedrock/") {
+			return 1
+		}
+		return 0
+	}
 	ids := slices.SortedFunc(maps.Keys(entries), func(a, b string) int {
-		return cmp.Or(cmp.Compare(strings.Count(a, "/"), strings.Count(b, "/")), strings.Compare(a, b))
+		return cmp.Or(
+			cmp.Compare(bedrockRank(a), bedrockRank(b)),
+			cmp.Compare(strings.Count(a, "/"), strings.Count(b, "/")),
+			strings.Compare(a, b),
+		)
 	})
 	for _, model := range ids {
 		val := entries[model]
@@ -208,7 +220,11 @@ func parseLiteLLMRates(raw []byte) []core.ModelPrice {
 		}
 		// Only import rates for families/models Waypoint tracks (Claude, Gemini,
 		// GPT, Grok, DeepSeek, etc.) with positive token prices.
-		bare := strings.TrimSpace(strength.StripProviderPrefixes(model))
+		bare := strings.TrimSpace(model)
+		if i := strings.LastIndex(bare, "/"); i >= 0 {
+			bare = strings.TrimSpace(bare[i+1:])
+		}
+		bare = strength.NormalizeClaudeDots(strength.StripBedrockClaude(bare))
 		if bare == "" || strings.ContainsAny(bare, " \t\n*") || len(bare) > 100 {
 			continue
 		}

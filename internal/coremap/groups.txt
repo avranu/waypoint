@@ -99,7 +99,7 @@ experiments: experiments.go experiments_*.go
 server: server*.go
 unpushed: unpushed.go unpushed_*.go
 fanout: fanout*.go
-review: review*.go outside_diff.go verdict_replies.go
+review: review*.go outside_diff.go verdict_replies.go helper_gateway.go
 test: test_evidence.go bench_evidence.go
 objective: objective*.go
 search: search*.go
