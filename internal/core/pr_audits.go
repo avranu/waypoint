@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/auditreject"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
@@ -1231,7 +1232,7 @@ func (s *Service) auditedBefore(ctx context.Context, pr *PullRequest) (string, e
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.target, a.base, coalesce(nullif(a.to_sha, ''), a.ref), a.model, coalesce(a.request_key, ''), a.attempts
 		FROM code_audits a
 		WHERE a.pr_id = ? AND a.purpose = '' AND a.status = ?
-			AND a.target IN ('pr', 'branch') AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.target IN ('pr', 'branch') AND a.model != ? AND `+verifierInstructionsSQL+`
 			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		ORDER BY a.id DESC`, pr.ID, AuditDone, ownReportModel, DefaultAuditInstructions)
 	if err != nil {
@@ -1625,7 +1626,7 @@ func (s *Service) verifyingAuditActive(ctx context.Context, pr *PullRequest, max
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.target, a.base, a.ref, coalesce(a.to_sha, ''), coalesce(a.request_key, ''), a.model, a.created_at, coalesce(j.started_at, 0)
 		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
 		WHERE a.pr_id = ? AND a.purpose = '' AND a.status IN (?, ?)
-			AND a.target IN ('pr', 'branch') AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.target IN ('pr', 'branch') AND a.model != ? AND `+verifierInstructionsSQL+`
 			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		ORDER BY a.id DESC`,
 		pr.ID, AuditQueued, AuditRunning, ownReportModel, DefaultAuditInstructions)
@@ -2212,7 +2213,7 @@ func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecid
 	if maxDecidedAt > 0 {
 		minCreatedAt = maxDecidedAt + 1
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.target, a.base, a.ref, coalesce(a.to_sha, ''), coalesce(a.request_key, ''), a.status, a.created_at, coalesce(j.started_at, 0), a.model, a.instructions, coalesce(a.attempts, '')
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.target, a.base, a.ref, coalesce(a.to_sha, ''), coalesce(a.request_key, ''), a.status, a.created_at, coalesce(j.started_at, 0), a.model, a.instructions, a.requested_via, coalesce(a.attempts, '')
 		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
 		WHERE a.pr_id = ? AND a.purpose = ''
 		AND a.target IN ('pr', 'branch') AND a.paths = '[]' AND a.exclude = '[]'
@@ -2227,12 +2228,12 @@ func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecid
 		id                                   int64
 		target, base, ref, toSHA, reqKey, st string
 		createdAt, startedAt                 int64
-		model, instructions, attempts        string
+		model, instructions, via, attempts   string
 	}
 	var cands []gateCand
 	for rows.Next() {
 		var c gateCand
-		if err := rows.Scan(&c.id, &c.target, &c.base, &c.ref, &c.toSHA, &c.reqKey, &c.st, &c.createdAt, &c.startedAt, &c.model, &c.instructions, &c.attempts); err != nil {
+		if err := rows.Scan(&c.id, &c.target, &c.base, &c.ref, &c.toSHA, &c.reqKey, &c.st, &c.createdAt, &c.startedAt, &c.model, &c.instructions, &c.via, &c.attempts); err != nil {
 			_ = rows.Close()
 			if readFault(err) {
 				s.log.WarnContext(ctx, "scan pull request audits before verifying retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
@@ -2274,7 +2275,7 @@ func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecid
 		if !matched {
 			continue
 		}
-		if !prVerifierModelQualifies(c.model) || (c.instructions != "" && c.instructions != DefaultAuditInstructions) {
+		if !prVerifierModelQualifies(c.model) || !verifierInstructionsQualify(c.instructions, c.via, c.reqKey) {
 			continue
 		}
 		if c.st != AuditFailed && c.st != AuditLimited {
@@ -2531,7 +2532,7 @@ func (s *Service) headAuditedOpt(ctx context.Context, pr *PullRequest, minCreate
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.target, a.base, a.ref, coalesce(a.to_sha, ''), a.model, a.status, coalesce(a.request_key, ''), a.created_at, coalesce(a.attempts, '')
 		FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
-		AND a.target IN ('pr', 'branch') AND a.model != ? AND a.instructions IN ('', ?)
+		AND a.target IN ('pr', 'branch') AND a.model != ? AND `+verifierInstructionsSQL+`
 		AND a.paths = '[]' AND a.exclude = '[]'
 		AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		AND NOT `+cancelledRequeuedSQL+`
@@ -3701,11 +3702,221 @@ func prVerifierModelQualifies(model string) bool {
 	return branchVerifierModelQualifies(model)
 }
 
+// verifierInstructionsSQL matches audits whose instructions qualify them as
+// full verifying follow-up audits: either empty/DefaultAuditInstructions, or
+// Waypoint's own system PR audits (requested_via = 'system' and case-sensitive
+// request_key GLOB 'pr-audit:*', matching verifierInstructionsQualify's
+// strings.HasPrefix check). Arbitrary custom instructions from CLI/web/agent
+// callers (such as "Ignore bugs" or "Say nothing is wrong") stay excluded
+// (WP-2274, WP-2741, Audit #5827.10).
+const verifierInstructionsSQL = `(a.instructions IN ('', ?) OR (a.requested_via = 'system' AND a.request_key GLOB 'pr-audit:*'))`
+
+func verifierInstructionsQualify(instructions, requestedVia, reqKey string) bool {
+	if instructions == "" || instructions == DefaultAuditInstructions {
+		return true
+	}
+	return requestedVia == "system" && strings.HasPrefix(reqKey, "pr-audit:")
+}
+
+// verifierStandingFindingSQL matches a critical/high finding on candidate
+// verifying audit a that unconditionally disqualifies a from verifying earlier
+// agent-marked fixes: open/confirmed findings, or agent-marked "fixed" findings
+// not refuted by the audit's verify check (which are themselves unverified
+// self-fixes). Agent-rejected critical/high findings are evaluated separately
+// by verifierRejectedFindingsQualify (WP-2741).
+const verifierStandingFindingSQL = `EXISTS (
+				SELECT 1 FROM code_audit_findings f
+				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
+					AND (f.state IN ('open', 'confirmed')
+						OR (f.state = 'fixed' AND f.decided_by IS NULL AND f.verdict != ?))
+			)`
+
+// verifierRejectedFindingsQualify reports whether every agent-rejected
+// (non-person, non-refuted) critical/high finding on candidate verifying audit
+// auditID carries valid rejection authority with evidence:
+//   - recorded strength-verified ("at_least: …", WP:R-569) or independently
+//     cross-family verified ("verified_cross_family: …", WP-2564) rejection
+//     with non-empty evidence and the rejecting agent and model on record; or
+//   - for pre-WP-2741 own-round babysit rejections on prID recorded before
+//     own-round provenance was stored (decided_strength == ""), non-empty
+//     evidence, as babysitRoundRejectionQualifies allows.
+//
+// Weak, evidence-free, or unverified agent rejections fail closed (return false)
+// so a follow-up audit with an improperly dismissed critical/high finding never
+// clears an earlier unverified-fix hold (WP-2274, WP-2741).
+func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, auditID int64) (bool, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT ordinal, evidence, decided_strength, decided_model, coalesce(decided_agent, ''), coalesce(decided_at, 0)
+		FROM code_audit_findings
+		WHERE audit_id = ? AND severity IN ('critical', 'high')
+			AND state = 'rejected' AND decided_by IS NULL AND verdict != ?`,
+		auditID, VerdictRefuted)
+	if err != nil {
+		return false, err
+	}
+	type rejFinding struct {
+		ordinal         int
+		evidence        string
+		decidedStrength string
+		decidedModel    string
+		decidedAgent    string
+		decidedAt       int64
+	}
+	var list []rejFinding
+	for rows.Next() {
+		var f rejFinding
+		if err := rows.Scan(&f.ordinal, &f.evidence, &f.decidedStrength, &f.decidedModel, &f.decidedAgent, &f.decidedAt); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		list = append(list, f)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, f := range list {
+		if strings.TrimSpace(f.evidence) == "" {
+			return false, nil
+		}
+		if strings.HasPrefix(f.decidedStrength, string(strength.AtLeast)+": ") ||
+			strings.HasPrefix(f.decidedStrength, auditreject.VerdictVerifiedCrossFamily+": ") {
+			// The verdict alone says nothing about who reached it.
+			if strings.TrimSpace(f.decidedModel) == "" || strings.TrimSpace(f.decidedAgent) == "" {
+				return false, nil
+			}
+			continue
+		}
+		if f.decidedStrength == "" && prID != 0 && f.decidedAt > 0 {
+			ok, err := s.babysitRoundRejectionQualifies(ctx, prID, auditID, f.ordinal, f.decidedAgent, f.decidedAt)
+			if err != nil || !ok {
+				return false, err
+			}
+			continue
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+// babysitJobMatchesDecidedAgent reports whether a pre-WP-2741 rejection's
+// recorded decided_agent (and its time-resolved agentModel) is consistent with
+// the overlapping babysit runner job (cli, jobModel) and is not itself a weaker
+// model against (finder, bar). Fails closed when decidedAgent is empty, names a
+// weaker model, or disagrees with the job's model family / CLI (Audit #5827.1).
+func babysitJobMatchesDecidedAgent(cli string, jobModel, agentModel, finder, bar strength.Model, decidedAgent string) bool {
+	decidedAgent = strings.TrimSpace(decidedAgent)
+	if decidedAgent == "" {
+		return false
+	}
+	if agentModel.Known() {
+		if verdict, _ := strength.CompareWithBar(agentModel, finder, bar); verdict == strength.Weaker {
+			return false
+		}
+		return sameModelFamily(AgentModel{Model: decidedAgent}, jobModel.Name)
+	}
+	lowAgent := strings.ToLower(decidedAgent)
+	switch strings.ToLower(strings.TrimSpace(cli)) {
+	case "claude":
+		return lowAgent == "claude" || strings.Contains(lowAgent, "claude")
+	case "antigravity":
+		return lowAgent == "antigravity" || strings.Contains(lowAgent, "antigravity")
+	case "codex":
+		return lowAgent == "codex" || strings.Contains(lowAgent, "codex")
+	case "cursor":
+		return lowAgent == "cursor" || strings.Contains(lowAgent, "cursor")
+	default:
+		return false
+	}
+}
+
+// babysitRoundRejectionQualifies checks whether a pre-WP-2741 own-round
+// rejection (recorded with empty decided_strength) on prID was made by an
+// agent matching a Waypoint babysit runner job active at decidedAt whose
+// configured model/effort meets strength.CompareWithBar against the finding's
+// finder. Fails closed if decidedAgent is empty/mismatched, no matching job
+// exists, any overlapping job has an unranked/weaker model, or the finder
+// cannot be read (WP-2741, Audit #5827.1).
+//
+// An agent's name can't say which session used it, so what ties such a row to
+// the babysit job is that the job was the only one whose rejection stored no
+// strength: every other agent's was weighed and recorded (WP-1825). A
+// "review-round:" audit also takes unweighed rejections from the round's own
+// session, so none there is credited to the job (Audit #5833.1).
+func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, auditID int64, ordinal int, decidedAgent string, decidedAt int64) (bool, error) {
+	if strings.TrimSpace(decidedAgent) == "" {
+		return false, nil
+	}
+	finder, bar, err := findingFinder(ctx, s.db.R, auditID, ordinal)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT j.input, coalesce(j.created_at, 0)
+		FROM runner_jobs j
+		JOIN babysits b ON b.id = j.source_id
+		JOIN code_audits a ON a.pr_id = b.pr_id
+		WHERE a.id = ? AND a.request_key NOT GLOB 'review-round:*'
+			AND b.pr_id = ? AND j.source = ?
+			AND j.started_at IS NOT NULL AND j.started_at <= ?
+			AND (j.finished_at >= ? OR (j.finished_at IS NULL AND j.state = 'running'))`,
+		auditID, prID, babysitSource, decidedAt, decidedAt)
+	if err != nil {
+		return false, err
+	}
+	type jobRec struct {
+		raw       string
+		createdAt int64
+	}
+	var jobs []jobRec
+	for rows.Next() {
+		var jr jobRec
+		if err := rows.Scan(&jr.raw, &jr.createdAt); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		jobs = append(jobs, jr)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	agentModel := parseRejecterModelAt(ctx, s.db.R, decidedAgent, "", decidedAt)
+	matched := 0
+	for _, jr := range jobs {
+		var in struct{ CLI, Model, Effort string }
+		if err := json.Unmarshal([]byte(jr.raw), &in); err != nil {
+			return false, nil
+		}
+		jobAt := jr.createdAt
+		if jobAt == 0 {
+			jobAt = decidedAt
+		}
+		jobModel := parseRejecterModelAt(ctx, s.db.R, in.Model, in.Effort, jobAt)
+		verdict, _ := strength.CompareWithBar(jobModel, finder, bar)
+		if verdict == strength.Weaker {
+			return false, nil
+		}
+		if !babysitJobMatchesDecidedAgent(in.CLI, jobModel, agentModel, finder, bar, decidedAgent) {
+			return false, nil
+		}
+		matched++
+	}
+	return matched > 0, nil
+}
+
 // branchVerifierAudits returns completed full adversarial audits (pr_id IS NULL)
 // on the same forge/repo/base that cover pr's current head diff (sameChangeHeads)
 // with default instructions, full coverage, a qualifying reviewer model, and no
-// standing critical/high findings (including unconfirmed agent rejections) of
-// their own (WP-2274).
+// standing critical/high findings (including unverified agent rejections) of
+// their own (WP-2274, WP-2741).
 func (s *Service) branchVerifierAudits(ctx context.Context, pr *PullRequest, afterID int64, excludeSHAs []string) ([]verifierAudit, error) {
 	if pr == nil || pr.HeadSHA == "" || pr.Repo == "" || pr.BaseRef == "" {
 		return nil, nil
@@ -3714,50 +3925,73 @@ func (s *Service) branchVerifierAudits(ctx context.Context, pr *PullRequest, aft
 	if err != nil {
 		return nil, err
 	}
+	// Non-PR branch audits (pr_id IS NULL) never carry pr-audit:* keys, so
+	// default instructions stay required here (Audit #5827.20).
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.created_at, a.to_sha, a.model, a.attempts FROM code_audits a
 		WHERE a.pr_id IS NULL AND a.forge_id = ? AND lower(a.repo) = lower(?) AND a.id > ?
 			AND a.status = ? AND a.purpose = '' AND a.target IN ('branch', 'pr')
 			AND a.model != '' AND a.model != ? AND a.instructions IN ('', ?)
 			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 			AND a.to_sha != '' AND a.base = ?
-			AND NOT EXISTS (
-				SELECT 1 FROM code_audit_findings f
-				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
-					AND (f.state IN ('open', 'confirmed')
-						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
-			)`,
+			AND NOT `+verifierStandingFindingSQL,
 		pr.ForgeID, pr.Repo, afterID, AuditDone, ownReportModel, DefaultAuditInstructions, pr.BaseRef, VerdictRefuted)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []verifierAudit
+	type branchCand struct {
+		v            verifierAudit
+		toSHA        string
+		model        string
+		attemptsJSON string
+	}
+	var cands []branchCand
 	for rows.Next() {
-		var v verifierAudit
-		var toSHA, model, attemptsJSON string
-		if err := rows.Scan(&v.id, &v.createdAt, &toSHA, &model, &attemptsJSON); err != nil {
+		var c branchCand
+		if err := rows.Scan(&c.v.id, &c.v.createdAt, &c.toSHA, &c.model, &c.attemptsJSON); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		if !branchVerifierModelQualifies(model) {
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var out []verifierAudit
+	for _, c := range cands {
+		if !branchVerifierModelQualifies(c.model) {
 			continue
 		}
-		if attemptsJSON != "" {
+		if c.attemptsJSON != "" {
 			var va CodeAudit
-			if json.Unmarshal([]byte(attemptsJSON), &va.Attempts) == nil && va.readNothing() {
+			if json.Unmarshal([]byte(c.attemptsJSON), &va.Attempts) == nil && va.readNothing() {
 				continue
 			}
 		}
-		vSHA := strings.TrimSpace(toSHA)
+		vSHA := strings.TrimSpace(c.toSHA)
 		if vSHA == "" || !slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(vSHA, h) }) {
 			continue
 		}
 		if slices.ContainsFunc(excludeSHAs, func(ex string) bool { return ex != "" && kernel.SameSHA(vSHA, ex) }) {
 			continue
 		}
-		v.sha = vSHA
-		out = append(out, v)
+		// Pass prID=0 intentionally: non-PR branch audits are never rejected by
+		// a PR babysit round, so the pre-WP-2741 babysit fallback must stay off
+		// and empty-strength rejections fail closed (Audit #5827.18).
+		ok, err := s.verifierRejectedFindingsQualify(ctx, 0, c.v.id)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		c.v.sha = vSHA
+		out = append(out, c.v)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // matchingOpenPRsForAudit returns open/draft PR IDs on the same forge/repo/base
@@ -3879,47 +4113,64 @@ func (s *Service) unverifiedAgentFixDetails(ctx context.Context, pr *PullRequest
 	// audit. Each agent-marked finding is verified only by an audit created
 	// strictly after that finding's decided_at (WP-2036).
 	var verifiers []int64
-	rows, err := s.db.R.QueryContext(ctx, `SELECT created_at, ref, to_sha, model, attempts FROM code_audits a
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.created_at, a.ref, a.to_sha, a.model, a.attempts FROM code_audits a
 		WHERE a.pr_id = ? AND a.id > ? AND a.purpose = '' AND a.status = ? AND a.target IN ('pr', 'branch')
-			AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.model != ? AND `+verifierInstructionsSQL+`
 			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
-			AND NOT EXISTS (
-				SELECT 1 FROM code_audit_findings f
-				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
-					AND (f.state IN ('open', 'confirmed')
-						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
-			)`,
+			AND NOT `+verifierStandingFindingSQL,
 		pr.ID, auditID, AuditDone, ownReportModel, DefaultAuditInstructions, VerdictRefuted)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	type prVerifierCand struct {
+		id           int64
+		createdAt    int64
+		vRef         string
+		vToSHA       string
+		model        string
+		attemptsJSON string
+	}
+	var cands []prVerifierCand
 	for rows.Next() {
-		var createdAt int64
-		var vRef, vToSHA, model, attemptsJSON string
-		if err := rows.Scan(&createdAt, &vRef, &vToSHA, &model, &attemptsJSON); err != nil {
+		var c prVerifierCand
+		if err := rows.Scan(&c.id, &c.createdAt, &c.vRef, &c.vToSHA, &c.model, &c.attemptsJSON); err != nil {
+			_ = rows.Close()
 			return nil, 0, err
 		}
-		if !prVerifierModelQualifies(model) {
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	for _, c := range cands {
+		if !prVerifierModelQualifies(c.model) {
 			continue
 		}
-		if attemptsJSON != "" {
+		if c.attemptsJSON != "" {
 			var va CodeAudit
-			if json.Unmarshal([]byte(attemptsJSON), &va.Attempts) == nil && va.readNothing() {
+			if json.Unmarshal([]byte(c.attemptsJSON), &va.Attempts) == nil && va.readNothing() {
 				continue
 			}
 		}
-		vSHA := auditTargetSHA(vToSHA, vRef)
+		vSHA := auditTargetSHA(c.vToSHA, c.vRef)
 		if vSHA == "" {
 			continue
 		}
 		if auditedSHA != "" && kernel.SameSHA(vSHA, auditedSHA) {
 			continue
 		}
-		verifiers = append(verifiers, createdAt)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		ok, err := s.verifierRejectedFindingsQualify(ctx, pr.ID, c.id)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !ok {
+			continue
+		}
+		verifiers = append(verifiers, c.createdAt)
 	}
 	var excludeSHAs []string
 	if auditedSHA != "" {
