@@ -506,10 +506,10 @@ func (c *cli) logGuard(in hookEventInput, mode string, h *guardHit, wait time.Du
 	e := map[string]any{"time": time.Now().UTC().Format(time.RFC3339), "session_id": in.SessionID,
 		"tool": in.ToolName, "mode": mode, "rule": h.rule, "reason": reason, "matched": matched, "what": what}
 	if len(what) > guardLogWhatMax {
-		e["what"], e["what_bytes"] = strings.ToValidUTF8(what[:guardLogWhatMax], ""), len(what)
+		e["what"], e["what_bytes"] = truncateGuardField(what, guardLogWhatMax, tok), len(what)
 	}
 	if len(matched) > guardLogWhatMax {
-		e["matched"] = strings.ToValidUTF8(matched[:guardLogWhatMax], "")
+		e["matched"] = truncateGuardField(matched, guardLogWhatMax, tok)
 	}
 	if in.Cwd != "" {
 		e["cwd"] = in.Cwd

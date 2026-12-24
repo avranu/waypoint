@@ -244,3 +244,57 @@ func TestGuardLogOldSecretsReportedNotPrinted(t *testing.T) {
 		t.Errorf("guard stats (total %d):\n%s", rep.Total, text)
 	}
 }
+
+func TestGuardStatsRedactsConfiguredTokenAndDoctorChecksMalformedLines(t *testing.T) {
+	const customTok = "opaque_custom_token_without_prefix_98765"
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", dir)
+	t.Setenv("WAYPOINT_SERVER", "")
+	t.Setenv("WAYPOINT_TOKEN", customTok)
+	t.Setenv("WP_NO_UPDATE", "1")
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	logLines := strings.Join([]string{
+		`{"time":"` + now + `","rule":"sudo","mode":"deny","reason":"bad ` + customTok + `","matched":"sudo echo ` + customTok + `","what":"x"}`,
+		`password=MALFORMED_SECRET_1`,
+		`not json at all`,
+	}, "\n") + "\n"
+	rotLines := "corrupt " + customTok + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "guard.log"), []byte(logLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "guard.log.1"), []byte(rotLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// wp guard stats (text and --json) must scrub the configured token.
+	for _, args := range [][]string{
+		{"guard", "stats", "--days", "0"},
+		{"guard", "stats", "--days", "0", "--json"},
+	} {
+		var out, errb bytes.Buffer
+		if code := run(args, &out, &errb); code != 0 {
+			t.Fatalf("wp %v failed (exit %d): stdout=%q stderr=%q", args, code, out.String(), errb.String())
+		}
+		if strings.Contains(out.String(), customTok) {
+			t.Errorf("wp %v leaked configured token:\n%s", args, out.String())
+		}
+		if !strings.Contains(out.String(), "***") {
+			t.Errorf("wp %v missing redacted placeholder:\n%s", args, out.String())
+		}
+	}
+
+	// Doctor must count the valid entry with customTok plus both malformed
+	// secret lines, and skip the benign malformed line ("not json at all").
+	var got []string
+	(&cli{dir: dir}).checkGuardLog(func(_, name, format string, args ...any) {
+		got = append(got, name+": "+fmt.Sprintf(format, args...))
+	})
+	out := strings.Join(got, "\n")
+	if !strings.Contains(out, "guard log secrets: 3 entries") {
+		t.Errorf("doctor output did not count 3 secret lines (1 valid + 2 malformed):\n%s", out)
+	}
+	if strings.Contains(out, customTok) || strings.Contains(out, "MALFORMED_SECRET_1") {
+		t.Errorf("doctor output leaked secret:\n%s", out)
+	}
+}

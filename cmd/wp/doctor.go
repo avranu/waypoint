@@ -392,7 +392,7 @@ func (c *cli) checkGuardLog(add addCheck) {
 	if c.dir == "" {
 		return
 	}
-	rep, err := readGuardStats(c.dir, 7, 3, time.Now().UTC())
+	rep, err := readGuardStats(c.dir, 7, 3, time.Now().UTC(), c.token())
 	if err != nil {
 		add(checkWarn, "guard log", "could not read %s: %v", filepath.Join(c.dir, "guard.log"), err)
 		return

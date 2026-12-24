@@ -11,7 +11,11 @@ type ShellCmd struct {
 	WordSpans [][2]int
 	Open      []bool
 	Subs      [][]*ShellCmd
-	Redirs    []string
+	// SubSpans locates each substitution read inside a word or here-string of
+	// this command: its byte range in the input string and the byte offset of
+	// its ShellSubPlaceholder in the decoded word.
+	SubSpans []ShellSubSpan
+	Redirs   []string
 	// Appends are the Redirs written with >> (the text is added to what the
 	// file holds); NotOut are those of a numbered descriptor other than 1
 	// (2> F: the file gets the errors, not what the command prints).
@@ -447,6 +451,14 @@ func (p *shellParser) readHeredocs() {
 	p.pending = nil
 }
 
+// ShellSubSpan locates a substitution inside a word or here-string: Start..End
+// is its byte range in the input string, and WordOff is the byte offset of its
+// ShellSubPlaceholder in the decoded word.
+type ShellSubSpan struct {
+	Start, End int
+	WordOff    int
+}
+
 // ShellSubPlaceholder stands for a substitution in a word.
 const ShellSubPlaceholder = "$(…)"
 
@@ -490,7 +502,7 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			quoted = true
 			p.i++
 			p.dquote(&b, cur)
-		case p.substitution(&b, cur):
+		case p.substitution(&b, cur, true):
 			open = true
 		case c == '$' && p.peek(1) == '\'':
 			quoted = true
@@ -515,8 +527,10 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			b.WriteByte(c)
 			p.i++
 		case (c == '<' || c == '>') && p.peek(1) == '(' && b.Len() == 0:
+			subStart := p.i
 			p.i += 2
 			cur.Subs = append(cur.Subs, p.list(')'))
+			cur.SubSpans = append(cur.SubSpans, ShellSubSpan{Start: subStart, End: p.i, WordOff: b.Len()})
 			b.WriteString(ShellSubPlaceholder)
 		case braces == 0 && (isShellMeta(c) || (c == '`' && p.end == '`')):
 			p.open = open
@@ -550,7 +564,7 @@ func (p *shellParser) dquote(b *strings.Builder, cur *ShellCmd) {
 				b.WriteByte(n)
 			}
 			p.i += 2
-		case p.substitution(b, cur):
+		case p.substitution(b, cur, true):
 		case c == '$' && p.peek(1) == '{':
 			b.WriteString("${")
 			p.i += 2
@@ -588,7 +602,7 @@ func (p *shellParser) braced(b *strings.Builder, cur *ShellCmd) {
 				b.WriteByte(n)
 			}
 			p.i += 2
-		case p.substitution(b, cur):
+		case p.substitution(b, cur, true):
 		case c == '$' && p.peek(1) == '{':
 			depth++
 			b.WriteString("${")
@@ -603,7 +617,8 @@ func (p *shellParser) braced(b *strings.Builder, cur *ShellCmd) {
 // substitution reads the substitution that starts at p.i, if one does: $( ),
 // backticks, ${ cmd; } or $(( )). The code it runs goes into cur.Subs and the
 // placeholder into b.
-func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd) bool {
+func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd, record bool) bool {
+	subStart := p.i
 	var end byte
 	switch c := p.s[p.i]; {
 	case c == '$' && p.peek(1) == '(':
@@ -611,6 +626,9 @@ func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd) bool {
 			if j := p.arithEnd(p.i + 3); j >= 0 {
 				p.i += 3
 				p.arith(cur, j)
+				if record {
+					cur.SubSpans = append(cur.SubSpans, ShellSubSpan{Start: subStart, End: p.i, WordOff: b.Len()})
+				}
 				b.WriteString(ShellSubPlaceholder)
 				return true
 			}
@@ -624,6 +642,9 @@ func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd) bool {
 		return false
 	}
 	cur.Subs = append(cur.Subs, p.list(end))
+	if record {
+		cur.SubSpans = append(cur.SubSpans, ShellSubSpan{Start: subStart, End: p.i, WordOff: b.Len()})
+	}
 	b.WriteString(ShellSubPlaceholder)
 	return true
 }
@@ -715,7 +736,7 @@ func (p *shellParser) arith(cur *ShellCmd, end int) {
 		switch {
 		case p.s[p.i] == '\\':
 			p.i += 2
-		case !p.substitution(&b, cur):
+		case !p.substitution(&b, cur, false):
 			p.i++
 		}
 	}

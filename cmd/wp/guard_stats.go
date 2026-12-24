@@ -74,7 +74,7 @@ func cmdGuardStats(c *cli, args []string) error {
 	if *limit < 1 {
 		return c.usage("--limit must be >= 1")
 	}
-	rep, err := readGuardStats(c.dir, *days, *limit, time.Now().UTC())
+	rep, err := readGuardStats(c.dir, *days, *limit, time.Now().UTC(), c.token())
 	if err != nil {
 		return err
 	}
@@ -85,7 +85,7 @@ func cmdGuardStats(c *cli, args []string) error {
 	return c.emit(raw, func() string { return guardStatsText(rep) })
 }
 
-func readGuardStats(dir string, days, limit int, now time.Time) (*guardStatsReport, error) {
+func readGuardStats(dir string, days, limit int, now time.Time, known ...string) (*guardStatsReport, error) {
 	if limit <= 0 {
 		limit = 12
 	}
@@ -106,7 +106,7 @@ func readGuardStats(dir string, days, limit int, now time.Time) (*guardStatsRepo
 	rules := map[string]int{}
 	reasons := map[[2]string]int{}
 	matched := map[string]int{}
-	err := eachGuardLogRow(dir, func(row guardLogRow, bad bool) {
+	err := eachGuardLogRow(dir, func(row guardLogRow, _ string, bad bool) {
 		if bad {
 			rep.Malformed++
 			return
@@ -122,10 +122,10 @@ func readGuardStats(dir string, days, limit int, now time.Time) (*guardStatsRepo
 		modes[cmpStr(row.Mode, "(unknown)")]++
 		rules[rule]++
 		// Redacted again on the way out: an older wp may have written the line.
-		if reason := redactGuardLogText(row.Reason); reason != "" {
+		if reason := redactGuardLogText(row.Reason, known...); reason != "" {
 			reasons[[2]string{rule, reason}]++
 		}
-		if m := strings.TrimSpace(redactGuardLogText(row.Matched)); m != "" {
+		if m := strings.TrimSpace(redactGuardLogText(row.Matched, known...)); m != "" {
 			if r := []rune(m); len(r) > 80 {
 				m = string(r[:77]) + "..."
 			}
@@ -156,9 +156,9 @@ func readGuardStats(dir string, days, limit int, now time.Time) (*guardStatsRepo
 	return rep, nil
 }
 
-// eachGuardLogRow reads guard.log.1 and then guard.log; bad says a line is
-// not a log entry.
-func eachGuardLogRow(dir string, fn func(row guardLogRow, bad bool)) error {
+// eachGuardLogRow reads guard.log.1 and then guard.log; raw is the trimmed
+// line and bad says it is not a valid JSON log entry.
+func eachGuardLogRow(dir string, fn func(row guardLogRow, raw string, bad bool)) error {
 	path := filepath.Join(dir, "guard.log")
 	for _, p := range []string{path + ".1", path} {
 		f, err := os.Open(p) // #nosec G304 -- wp's own state directory
@@ -177,7 +177,7 @@ func eachGuardLogRow(dir string, fn func(row guardLogRow, bad bool)) error {
 			}
 			var row guardLogRow
 			bad := json.Unmarshal([]byte(line), &row) != nil
-			fn(row, bad)
+			fn(row, line, bad)
 		}
 		err = sc.Err()
 		_ = f.Close()
@@ -188,11 +188,18 @@ func eachGuardLogRow(dir string, fn func(row guardLogRow, bad bool)) error {
 	return nil
 }
 
-// unredactedGuardLines counts the entries, of any age, that the current
-// redactor would still change: those written before it caught their secret.
+// unredactedGuardLines counts the entries, of any age (including malformed
+// lines), that the current redactor would still change: those written before
+// it caught their secret.
 func unredactedGuardLines(dir string, known ...string) (int, error) {
 	n := 0
-	err := eachGuardLogRow(dir, func(row guardLogRow, _ bool) {
+	err := eachGuardLogRow(dir, func(row guardLogRow, raw string, bad bool) {
+		if bad {
+			if redactGuardLogText(raw, known...) != raw {
+				n++
+			}
+			return
+		}
 		for _, v := range []string{row.What, row.Matched, row.Reason} {
 			if redactGuardLogText(v, known...) != v {
 				n++

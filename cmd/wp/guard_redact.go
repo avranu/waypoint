@@ -167,6 +167,41 @@ func redactGuardLogText(s string, known ...string) string {
 	return redactGuardText(s)
 }
 
+// truncateGuardField cuts an already-redacted field to at most maxLen bytes
+// while keeping it a fixed point of redactGuardLogText so a cut through a
+// redacted marker (e.g. `curl -u user:***` -> `curl -u user:`, `password="***"`
+// -> `password="**`) does not cause doctor to flag a freshly written entry.
+func truncateGuardField(s string, maxLen int, known ...string) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	limit := maxLen
+	for range 8 {
+		if limit <= 0 {
+			return ""
+		}
+		cut := strings.ToValidUTF8(s[:limit], "")
+		red := redactGuardLogText(cut, known...)
+		if red == cut {
+			return cut
+		}
+		if len(red) <= maxLen && redactGuardLogText(red, known...) == red {
+			return red
+		}
+		if ws := strings.LastIndexAny(cut, " \t\n\r"); ws > 0 && len(cut)-ws <= 64 {
+			limit = ws
+			continue
+		}
+		step := len(red) - maxLen
+		if step < 4 {
+			step = 4
+		}
+		limit -= step
+	}
+	cut := strings.ToValidUTF8(s[:max(limit, 0)], "")
+	return redactGuardLogText(cut, known...)
+}
+
 func redactGuardShell(s string, depth int) string {
 	if s == "" || depth > 4 {
 		return s
@@ -189,6 +224,7 @@ func collectShellRedactions(s string, cmds []*trscript.ShellCmd, spans *[]guardS
 		for _, sub := range cmd.Subs {
 			collectShellRedactions(s, sub, spans, depth)
 		}
+		subSpansEnd := len(*spans)
 		for _, hs := range cmd.HeredocSpans {
 			if hs[0] < hs[1] && hs[1] <= len(s) {
 				body := s[hs[0]:hs[1]]
@@ -205,8 +241,11 @@ func collectShellRedactions(s string, cmds []*trscript.ShellCmd, spans *[]guardS
 			if sp[0] >= sp[1] || sp[1] > len(s) {
 				continue
 			}
-			if red := redactNestedWord(hs, depth); red != hs {
-				*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: quoteForRaw(s[sp[0]:sp[1]], red)})
+			raw := s[sp[0]:sp[1]]
+			encoded, ws := encodeWordSubs(raw, hs, sp, cmd.SubSpans)
+			if red := redactNestedWord(encoded, depth); red != encoded {
+				repl := restoreWordSubs(quoteForRaw(raw, red), s, (*spans)[:subSpansEnd], ws)
+				*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: repl})
 			}
 		}
 
@@ -220,14 +259,14 @@ func collectShellRedactions(s string, cmds []*trscript.ShellCmd, spans *[]guardS
 				// Trailing words after the cookie pair (e.g. a URL) belong to the command;
 				// inspect the remaining words normally and end cookie continuation.
 				cookieSpanIdx = -1
-				collectCmdWords(s, cmd.Words[1:], cmd.WordSpans[1:], spans, depth)
+				collectCmdWords(s, cmd.Words[1:], cmd.WordSpans[1:], cmd.SubSpans, subSpansEnd, spans, depth)
 				continue
 			}
 			cookieSpanIdx = -1
 		}
 
 		if len(cmd.Words) > 0 && len(cmd.WordSpans) == len(cmd.Words) {
-			cookieSpanIdx = collectCmdWords(s, cmd.Words, cmd.WordSpans, spans, depth)
+			cookieSpanIdx = collectCmdWords(s, cmd.Words, cmd.WordSpans, cmd.SubSpans, subSpansEnd, spans, depth)
 		}
 	}
 }
@@ -299,14 +338,112 @@ func isUnquotedCookiePair(s, word string, span [2]int) bool {
 	return true
 }
 
+// wordSubs tracks the substitutions inside one shell word or here-string so
+// rewriting the word for another secret preserves each substitution's own
+// redacted source instead of leaving ParseShell's $(…) placeholder behind.
+type wordSubs struct {
+	sentinels []string
+	spans     []trscript.ShellSubSpan
+}
+
+// encodeWordSubs replaces each real substitution placeholder in decoded with a
+// unique benign lowercase sentinel (no digits or punctuation, so URL/bearer/
+// token patterns leave it intact unless the whole secret value is blanked).
+func encodeWordSubs(raw, decoded string, wSpan [2]int, cmdSubs []trscript.ShellSubSpan) (string, *wordSubs) {
+	var matched []trscript.ShellSubSpan
+	for _, sub := range cmdSubs {
+		if sub.Start >= wSpan[0] && sub.End <= wSpan[1] {
+			matched = append(matched, sub)
+		}
+	}
+	if len(matched) == 0 {
+		return decoded, nil
+	}
+	prefix := "wpsub"
+	for strings.Contains(decoded, prefix) || strings.Contains(raw, prefix) {
+		prefix += "x"
+	}
+	phLen := len(trscript.ShellSubPlaceholder)
+	sentinels := make([]string, len(matched))
+	var b strings.Builder
+	pos := 0
+	for i, sub := range matched {
+		// Encode i in base-25 ('a'..'y') terminated by 'z' so no sentinel is a
+		// prefix or substring of another.
+		var code [12]byte
+		n, v := 0, i
+		for {
+			code[n] = byte('a' + v%25)
+			n++
+			v /= 25
+			if v == 0 {
+				break
+			}
+		}
+		for l, r := 0, n-1; l < r; l, r = l+1, r-1 {
+			code[l], code[r] = code[r], code[l]
+		}
+		sentinels[i] = prefix + string(code[:n]) + "z"
+		if sub.WordOff >= pos && sub.WordOff+phLen <= len(decoded) &&
+			decoded[sub.WordOff:sub.WordOff+phLen] == trscript.ShellSubPlaceholder {
+			b.WriteString(decoded[pos:sub.WordOff])
+			b.WriteString(sentinels[i])
+			pos = sub.WordOff + phLen
+		}
+	}
+	b.WriteString(decoded[pos:])
+	return b.String(), &wordSubs{sentinels: sentinels, spans: matched}
+}
+
+// restoreWordSubs substitutes each surviving sentinel in quoted back to the
+// substitution's raw source with its own inner redaction spans applied. Any
+// sentinel blanked as part of a secret value (replaced by ***) stays gone.
+func restoreWordSubs(quoted, fullSrc string, subSpans []guardSpan, ws *wordSubs) string {
+	if ws == nil || len(ws.spans) == 0 {
+		return quoted
+	}
+	pairs := make([]string, 0, 2*len(ws.spans))
+	for i, sub := range ws.spans {
+		if !strings.Contains(quoted, ws.sentinels[i]) {
+			continue
+		}
+		var inner []guardSpan
+		for _, sp := range subSpans {
+			if sp.start >= sub.Start && sp.end <= sub.End {
+				inner = append(inner, guardSpan{
+					start: sp.start - sub.Start,
+					end:   sp.end - sub.Start,
+					repl:  sp.repl,
+				})
+			}
+		}
+		redSub := applyGuardSpans(fullSrc[sub.Start:sub.End], inner)
+		pairs = append(pairs, ws.sentinels[i], redSub)
+	}
+	if len(pairs) == 0 {
+		return quoted
+	}
+	return strings.NewReplacer(pairs...).Replace(quoted)
+}
+
 // collectCmdWords inspects a single parsed ShellCmd's words and emits byte
 // redaction spans. Returns the index in *spans of a trailing unquoted cookie
 // span if the command ended with one (for `;`-split continuation), or -1.
-func collectCmdWords(s string, words []string, wspans [][2]int, spans *[]guardSpan, depth int) int {
-	// words holds each word as redacted so far: every later transform reads
-	// it, and each word has at most one span, so no redaction replaces another.
-	orig := words
-	words = slices.Clone(words)
+func collectCmdWords(s string, words []string, wspans [][2]int, cmdSubs []trscript.ShellSubSpan, subSpansEnd int, spans *[]guardSpan, depth int) int {
+	// words holds each word as redacted so far (with real substitutions
+	// encoded as sentinels): every later transform reads it, and each word has
+	// at most one span, so no redaction replaces another.
+	orig := make([]string, len(words))
+	wordSubList := make([]*wordSubs, len(words))
+	for i, w := range words {
+		sp := wspans[i]
+		raw := ""
+		if sp[0] <= sp[1] && sp[1] <= len(s) {
+			raw = s[sp[0]:sp[1]]
+		}
+		orig[i], wordSubList[i] = encodeWordSubs(raw, w, sp, cmdSubs)
+	}
+	words = slices.Clone(orig)
 	emitted := map[int]int{}
 	emitWord := func(idx int, newVal string) int {
 		words[idx] = newVal
@@ -314,8 +451,8 @@ func collectCmdWords(s string, words []string, wspans [][2]int, spans *[]guardSp
 		repl := s[sp[0]:sp[1]]
 		n, ok := emitted[idx]
 		if newVal != orig[idx] {
-			repl = quoteForRaw(repl, newVal)
-		} else if !ok && strings.Contains(newVal, trscript.ShellSubPlaceholder) {
+			repl = restoreWordSubs(quoteForRaw(repl, newVal), s, (*spans)[:subSpansEnd], wordSubList[idx])
+		} else if !ok && wordSubList[idx] != nil {
 			return -1 // unchanged: the substitutions' own spans must apply
 		}
 		if ok {
@@ -790,11 +927,9 @@ func redactJSONWord(w string, depth int) (string, bool) {
 							t[k] = "***"
 							changed = true
 						}
-					case float64:
+					case float64, map[string]any, []any:
 						t[k] = "***"
 						changed = true
-					case map[string]any, []any:
-						t[k] = walk(val)
 					}
 					continue
 				}
@@ -956,7 +1091,9 @@ func redactTextValues(s string, re *lazyre.Regexp, kv bool) string {
 		}
 		val := guardTextValueRE.FindString(s[at:])
 		quote := val[:len(val)-len(strings.TrimLeft(val, `\"'`))]
-		if kv && quote == "" && strings.HasSuffix(strings.ToLower(name), "cookie") && strings.Contains(s[ix[4]:ix[5]], ":") {
+		if kv && quote == "" && at < len(s) && (s[at] == '[' || s[at] == '{') {
+			val = scanBracketedValue(s[at:])
+		} else if kv && quote == "" && strings.HasSuffix(strings.ToLower(name), "cookie") && strings.Contains(s[ix[4]:ix[5]], ":") {
 			val = guardTextCookieRE.FindString(s[at:]) // every pair of a Cookie header
 		}
 		switch {
@@ -977,6 +1114,54 @@ func redactTextValues(s string, re *lazyre.Regexp, kv bool) string {
 	}
 	b.WriteString(s[last:])
 	return b.String()
+}
+
+// scanBracketedValue reads a balanced [...] or {...} value starting at s[0]
+// (or to the end of the line if unclosed) so a secret key holding a JSON
+// array or object in plain text does not leave its body unredacted.
+func scanBracketedValue(s string) string {
+	open, close := s[0], byte(']')
+	if open == '{' {
+		close = '}'
+	}
+	depth := 0
+	firstNL := -1
+	var q byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c == '\r' || c == '\n') && firstNL < 0 {
+			firstNL = i
+		}
+		if q != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == q {
+				q = 0
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			if i+1 < len(s) {
+				i++
+			}
+		case '"', '\'':
+			q = c
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth == 0 {
+				return s[:i+1]
+			}
+		}
+	}
+	if firstNL >= 0 {
+		return s[:firstNL]
+	}
+	return s
 }
 
 func isAuthSchemeWord(s string) bool {
