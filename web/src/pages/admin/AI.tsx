@@ -452,7 +452,7 @@ function ReviewNoteEditor({ model }: { model: string }) {
       renderMarkdown(
         renderNote(
           value.trim() ? value : (note.data?.default ?? ''),
-          '`' + (model || 'opencode/muse-spark-1.3-contributor-free') + '`',
+          '`' + (model || 'review') + '`',
         ),
       ),
     [value, model, note.data?.default],
