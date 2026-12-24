@@ -517,6 +517,32 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		// Heads (or the shared base) changed since last recorded overlap.
 		switch cur.Status {
 		case proverlap.StatusRunning, proverlap.StatusApplying:
+			// A Stage-2 apply no runner has claimed (queued, or deferred with
+			// no job) keeps its plan, attempts and place in the runner queue
+			// when heads move on the same base: babysit fixes CI there, and
+			// starting over at Stage-1 after each push would never let the
+			// apply run (5961.1). The run clones the branches when claimed.
+			if cur.Status == proverlap.StatusApplying && cur.Stage == proverlap.StageApply && cur.BaseRef == low.BaseRef {
+				unclaimed := cur.RunnerJobID == 0
+				if !unclaimed {
+					var jState string
+					unclaimed = t.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, cur.RunnerJobID).Scan(&jState) == nil && jState == "queued"
+				}
+				if unclaimed {
+					_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
+						SET low_head_sha = ?, high_head_sha = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
+						    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?
+						WHERE id = ?`,
+						low.HeadSHA, high.HeadSHA, sig.Severity, string(reasonsJSON), string(sharedJSON),
+						string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+					if err != nil {
+						return err
+					}
+					shouldDispatch = cur.RunnerJobID == 0 && cur.Attempts < maxAttemptsForStage(cur.Stage) &&
+						(cur.NextRetryAt == nil || !cur.NextRetryAt.After(s.now()))
+					return nil
+				}
+			}
 			if cur.RunnerJobID != 0 {
 				// If a StageApply job is still queued (not yet claimed by a runner),
 				// withdraw it atomically inside this write transaction so no runner

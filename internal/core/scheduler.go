@@ -124,6 +124,7 @@ func (s *Service) schedule() []scheduled {
 		hourly("goal drift", s.startGoalDrift),
 		bg(hourly("agent kit", s.RefreshKit)),
 		bg(hourly("agent setup", s.RefreshAgentSetup)),
+		bg(hourly("model catalog sync", s.SyncGatewayCatalog)),
 		bg(hourly("recurring mistakes", s.SweepMistakes)),
 		{name: "quota guard", every: hour, run: s.RunQuotaGuard, lane: "quota guard", atStart: true},
 		{name: "quota guard baselines", every: hour, run: s.refreshGuardBaselines, lane: "quota guard", atStart: true},

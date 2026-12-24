@@ -939,7 +939,7 @@ const sqlGuardClaudeRunnerJob = `(cli = 'claude' OR (json_valid(result) AND (jso
 // single-owner instances. Neon-escalated jobs run on Antigravity outside the
 // Claude Code quota pool (WP-2403/WP-2500), so escalated flags only Fable.
 const sqlGuardJobsQuery = `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, ` + sqlGuardJobFields + `,
-	CASE WHEN cli = 'claude' AND json_valid(input) THEN coalesce(json_extract(input, '$.escalated_reason'), '') != '' AND coalesce(json_extract(input, '$.model'), '') = '` + tempFableModel + `' ELSE 0 END
+	CASE WHEN cli = 'claude' AND json_valid(input) THEN coalesce(json_extract(input, '$.escalated_reason'), '') != '' AND coalesce(json_extract(input, '$.model'), '') LIKE 'claude-fable%' ELSE 0 END
 	FROM runner_jobs
 	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ?
 	AND +owner_id = ? AND kind IN (?,?,?) AND source != 'manual'

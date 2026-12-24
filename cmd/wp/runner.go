@@ -254,6 +254,8 @@ type runnerProc struct {
 	noDrainingForVer                  string
 	noWantDrain                       bool // server rejected want_drain (older/rolled-back server)
 	noWantDrainVer                    string
+	noModelDiscovery                  bool // server rejected t3_models/model_rates (older/rolled-back server)
+	noModelDiscoveryVer               string
 	restartClaimed                    []*activeJob     // parked gateway jobs claimed for handoff across restart
 	now                               func() time.Time // tests swap it; nil: runnerClock
 	updating                          bool             // a download runs beside the loop
@@ -274,6 +276,9 @@ type runnerProc struct {
 	memUnwatched    bool
 	clis            []runnerCLI
 	clisDirty       bool
+	t3Models        []core.RunnerT3Model
+	modelRates      []core.ModelPrice
+	modelsDirty     bool
 	repoLocks       map[string]*sync.Mutex
 	ocFormat        bool
 	ocFormatKnown   bool
@@ -452,16 +457,54 @@ func (r *notFoundRun) hit(limit int) bool {
 
 func (r *notFoundRun) reset() { r.n = 0 }
 
+// Model discovery (t3_models, model_rates and clis[].models) is newer than
+// some servers, which refuse unknown fields: stripDiscovery takes all of it out
+// of a register or poll body for the retry.
+func stripDiscovery(body map[string]any) {
+	delete(body, "t3_models")
+	delete(body, "model_rates")
+	if clis, ok := body["clis"].([]runnerCLI); ok {
+		out := slices.Clone(clis)
+		for i := range out {
+			out[i].Models = nil
+		}
+		body["clis"] = out
+	}
+}
+
+func clisHaveModels(v any) bool {
+	clis, _ := v.([]runnerCLI)
+	return slices.ContainsFunc(clis, func(c runnerCLI) bool { return len(c.Models) > 0 })
+}
+
 // register tells the server what this machine is, retrying while it can't
 // be reached.
 func (p *runnerProc) register(ctx context.Context) error {
 	if p.clis == nil {
 		p.setCLIs(detectCLIsFn(ctx))
 	}
+	p.mu.Lock()
+	if p.t3Models == nil {
+		p.t3Models = detectT3ModelsFn()
+	}
+	if p.modelRates == nil {
+		p.modelRates = detectT3ModelRatesFn()
+	}
+	t3m := slices.Clone(p.t3Models)
+	rates := slices.Clone(p.modelRates)
+	p.modelsDirty = false
+	p.mu.Unlock()
 	body := map[string]any{
 		"name": p.opts.Name, "hostname": p.host, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version,
 		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "work_dir": filepath.ToSlash(filepath.Join(p.cacheDir(), "work")), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
 		"features": runnerFeatureList(),
+	}
+	// An empty manifest is sent too: it clears what the server holds.
+	body["t3_models"] = append([]core.RunnerT3Model{}, t3m...)
+	sentDiscovery := len(t3m) > 0 || clisHaveModels(body["clis"])
+	if len(rates) > 0 {
+		body["model_rates"] = rates
+		sentDiscovery = true
 	}
 	delay := registerRetryDelay
 	var generic404s notFoundRun
@@ -471,8 +514,24 @@ func (p *runnerProc) register(ctx context.Context) error {
 			ServerVersion string `json:"server_version"`
 		}
 		err := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r)
+		if _, carried := body["t3_models"]; err != nil && carried && isBadRequest(err) {
+			stripDiscovery(body)
+			if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r); retryErr == nil {
+				if sentDiscovery {
+					p.logf("the server refuses model discovery fields; not sending them until it changes version")
+				}
+				p.noModelDiscovery = true
+				p.noModelDiscoveryVer = r.ServerVersion
+				err = nil
+			} else {
+				err = retryErr
+			}
+		}
 		if err == nil {
 			p.id, p.serverVersion = r.ID, r.ServerVersion
+			if p.c != nil && p.c.dir != "" {
+				_ = p.c.loadBurnPrices(true)
+			}
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -591,9 +650,32 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	}
 	p.mu.Lock()
 	dirty := p.clisDirty
+	discoveryRefused := p.noModelDiscovery && p.noModelDiscoveryVer == p.serverVersion
+	mDirty := p.modelsDirty && !discoveryRefused
+	var t3m []core.RunnerT3Model
+	var rates []core.ModelPrice
+	if mDirty {
+		t3m = slices.Clone(p.t3Models)
+		rates = slices.Clone(p.modelRates)
+		p.modelsDirty = false
+	}
 	p.mu.Unlock()
 	if dirty {
 		body["clis"] = p.snapshotCLIs()
+		if discoveryRefused {
+			stripDiscovery(body)
+		}
+	}
+	sentDiscovery := clisHaveModels(body["clis"])
+	if mDirty {
+		body["t3_models"] = append([]core.RunnerT3Model{}, t3m...)
+		if len(t3m) > 0 {
+			sentDiscovery = true
+		}
+		if len(rates) > 0 {
+			body["model_rates"] = rates
+			sentDiscovery = true
+		}
 	}
 	sb, sbFailed := p.takeSandboxReport()
 	if sb != nil {
@@ -605,6 +687,17 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	}
 	var a pollAnswer
 	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
+	if err != nil && (sentDiscovery || mDirty) && isBadRequest(err) {
+		stripDiscovery(body)
+		if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); retryErr == nil {
+			p.logf("the server refuses model discovery fields; not sending them until it changes version")
+			p.noModelDiscovery = true
+			p.noModelDiscoveryVer = p.serverVersion
+			err = nil
+		} else {
+			err = retryErr
+		}
+	}
 	if err != nil && sentWantDrain && isBadRequest(err) {
 		// Older or rolled-back servers decode RunnerPoll with
 		// DisallowUnknownFields() and reject want_drain with 400. Retry
@@ -640,6 +733,11 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 		if dirty {
 			p.mu.Lock()
 			p.clisDirty = true
+			p.mu.Unlock()
+		}
+		if mDirty {
+			p.mu.Lock()
+			p.modelsDirty = true
 			p.mu.Unlock()
 		}
 		return nil, err
@@ -1342,19 +1440,33 @@ func (p *runnerProc) refreshCLIs(ctx context.Context) {
 func (p *runnerProc) refreshCLIsOnce(ctx context.Context) {
 	p.mu.Lock()
 	prev := slices.Clone(p.clis)
+	prevT3 := slices.Clone(p.t3Models)
+	prevRates := slices.Clone(p.modelRates)
 	p.mu.Unlock()
 	next := keepKnownSignIn(prev, detectCLIsFn(ctx))
 	changed := !slices.EqualFunc(next, prev, func(a, b runnerCLI) bool {
 		return a.Name == b.Name && a.Version == b.Version && a.Detail == b.Detail && (a.SignedIn == nil) == (b.SignedIn == nil) && (a.SignedIn == nil || *a.SignedIn == *b.SignedIn) &&
-			a.excludeDynamic == b.excludeDynamic && a.excludeDynamicKnown == b.excludeDynamicKnown
+			a.excludeDynamic == b.excludeDynamic && a.excludeDynamicKnown == b.excludeDynamicKnown &&
+			slices.Equal(a.Models, b.Models)
 	})
-	if !changed {
-		return
+	if changed {
+		for _, line := range signInChanges(prev, next) {
+			p.logf("%s", line)
+		}
+		p.setCLIs(next)
 	}
-	for _, line := range signInChanges(prev, next) {
-		p.logf("%s", line)
+	nextT3 := detectT3ModelsFn()
+	nextRates := detectT3ModelRatesFn()
+	if !slices.Equal(nextT3, prevT3) || !slices.Equal(nextRates, prevRates) {
+		p.mu.Lock()
+		p.t3Models = nextT3
+		p.modelRates = nextRates
+		p.modelsDirty = true
+		p.mu.Unlock()
 	}
-	p.setCLIs(next)
+	if p.c != nil && p.c.dir != "" {
+		_ = p.c.loadBurnPrices(true)
+	}
 }
 
 // syncUsage uploads what Claude Code sessions used on this machine (WP-D20)

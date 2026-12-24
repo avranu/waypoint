@@ -238,10 +238,11 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 		return outcome{State: "done", Result: autopilotResult{Outcome: "unwanted"}}
 	}
 	title := strings.TrimSpace(in.Key + " " + truncRunes(in.Title, 80))
+	launchModel := resolveT3ModelForProvider(spec.Provider, spec.Model)
 	args := []string{
 		"thread", "start",
 		"--provider", spec.Provider,
-		"--model", spec.Model,
+		"--model", launchModel,
 		"--title", title,
 		"--worktree", worktreeBase,
 		"--branch", branch,

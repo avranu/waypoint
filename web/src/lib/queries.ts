@@ -477,6 +477,19 @@ export const q = {
       queryFn: () => api.get<AutopilotModelOptions>('/autopilot/models'),
       staleTime: 5 * MIN,
     }),
+  /** Live discovered models (T3, CLI, gateway) and current family aliases (WP-2677). */
+  modelCatalog: () =>
+    queryOptions({
+      queryKey: ['models', 'catalog'],
+      queryFn: () =>
+        api.get<{
+          aliases: Record<string, string>
+          t3: { provider: string; model_id: string; label?: string; default?: boolean }[]
+          cli: { provider: string; model_id: string; label?: string; default?: boolean }[]
+          gateway: { provider: string; model_id: string; label?: string; free?: boolean }[]
+        }>('/models/catalog'),
+      staleTime: 5 * MIN,
+    }),
   /** Autopilot's wording as a project uses it, with what it inherits. */
   projectAutopilotText: (key: string) =>
     queryOptions({

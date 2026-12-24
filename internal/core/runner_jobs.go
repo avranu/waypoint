@@ -1417,6 +1417,7 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	t.emit(&Event{Kind: EvRunnerJobUpdated, UserID: owner, Data: upd})
 	t.s.runners.mu.Lock()
 	delete(t.s.runners.lastEmit, id)
+	delete(t.s.runners.gatewayHelperCalls, id)
 	t.s.runners.mu.Unlock()
 	t.s.gwHealth.clearJob(id)
 	return true, nil

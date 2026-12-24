@@ -14,6 +14,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 const (
@@ -1573,6 +1574,19 @@ var (
 	}
 )
 
+// periodicSafetyModels is safety with its Antigravity Sonnet raised to the
+// newest one ownerID's runners offer, at the effort safety names (WP-2677).
+func (s *Service) periodicSafetyModels(ctx context.Context, ownerID int64, safety []periodicreview.ModelChoice) []periodicreview.ModelChoice {
+	sonnet, _ := strength.SplitEffort(s.antigravitySonnetAuditModelFor(ctx, ownerID).Model)
+	out := slices.Clone(safety)
+	for i := range out {
+		if isAntigravitySonnetModel(AgentModel{CLI: out[i].CLI, Model: out[i].Model}) {
+			out[i].Model = sonnet
+		}
+	}
+	return out
+}
+
 // periodicModelQuotaBlocked reports whether m is currently unavailable due to
 // exhausted provider quota or an active Claude quota guard/pause hold for
 // ownerID (WP-2568, reusing WP-2514 and WP-2460 primitives).
@@ -1618,7 +1632,7 @@ func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID i
 		}
 	}
 	if anyBlocked {
-		for _, sf := range periodicQuotaSafetyPrimary {
+		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
 			add(sf)
 		}
 	}
@@ -1633,7 +1647,7 @@ func (s *Service) periodicVerifyChain(ctx context.Context, ownerID, projectID in
 	chain := []periodicreview.ModelChoice{cfg.VerifyModel}
 	seen := map[string]bool{cfg.VerifyModel.Label(): true}
 	if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, cfg.VerifyModel, now) {
-		for _, sf := range periodicQuotaSafetyVerify {
+		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
 			lbl := sf.Label()
 			if !seen[lbl] {
 				seen[lbl] = true
@@ -1766,7 +1780,7 @@ func (s *Service) tryFallbackPeriodicVerify(
 			inChain[m.Label()] = true
 		}
 		if failedLabel != "" && !inChain[failedLabel] {
-			for _, sf := range periodicQuotaSafetyVerify {
+			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
 				if !inChain[sf.Label()] {
 					chain = append(chain, sf)
 					inChain[sf.Label()] = true
@@ -1836,14 +1850,9 @@ func (s *Service) tryFallbackPeriodicVerify(
 	if s.LLM != nil {
 		loadPeriodicReviewSchemas()
 		var vRaw json.RawMessage
-		_, vErr := s.runAI(ctx, "verify_review",
+		_, vErr := s.runPeriodicFallbackAI(ctx, "periodic_verify", []string{"verify_review", "automation"},
 			"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
 			vPrompt, periodicVerifySchema, &vRaw)
-		if vErr != nil && ctx.Err() == nil {
-			_, vErr = s.runAI(ctx, "automation",
-				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
-				vPrompt, periodicVerifySchema, &vRaw)
-		}
 		if vErr == nil {
 			s.finishVerification(ctx, rec, ownerID, enabledChecks, string(vRaw), vRaw, nil)
 			return true
