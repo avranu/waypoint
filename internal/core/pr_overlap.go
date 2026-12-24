@@ -1085,8 +1085,8 @@ func (s *Service) activePROverlapFor(ctx context.Context, prID int64) (*proverla
 //     strictly read-only and never block babysit or held-edit pushes.
 //   - A merely queued Stage-2 apply job is not mutating the branch yet
 //     (claim-time mutual exclusion in runners.go guards the transition to
-//     running, and queuedFrontRounds prevents newer babysit rounds from
-//     jumping ahead of an older queued Stage-2 apply job).
+//     running; queuedFrontRounds and urgentOverlapApplyJob keep newer babysit
+//     rounds from jumping ahead of an older queued Stage-2 apply job).
 //   - ActionStack gates only the child PR (parent stays unblocked);
 //     ActionConsolidate gates both keep_pr_id and close_pr_id.
 //   - Once Stage-2 starts running — and across any terminal runner_jobs state

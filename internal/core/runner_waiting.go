@@ -423,8 +423,7 @@ func sameClaimPool(r *Runner, a, b jobNeeds) bool {
 
 // jobsAhead counts the queued jobs a runner of online takes before j, in exact
 // agreement with claimOrder and queuedFrontRounds: in j's pool on an online
-// runner, urgent jobs (urgent pull requests' rounds and urgent pull requests'
-// or pre-PR tasks' audits, WP-2287) first, then the rounds at the front of a
+// runner, urgent jobs (urgentJob) first, then the rounds at the front of a
 // merge line in queuedFrontRounds's order (WP-1618), then every other non-audit
 // job, then non-urgent audits of armed open/draft pull requests (WP-2349),
 // then other non-urgent pull request audits, then other non-urgent audits,

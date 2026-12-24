@@ -322,7 +322,8 @@ func (s *Service) dispatchPROverlapReconcile(ctx context.Context, overlapID int6
 		// queued/running babysit_held push on a gated PR. Queued babysit rounds
 		// are intentionally left intact here so failed runner selection, diff
 		// fetch, or CAS never cancels them prematurely (5834.5); claim-time
-		// mutual exclusion + queuedFrontRounds prevents races and starvation,
+		// mutual exclusion prevents races, queuedFrontRounds and
+		// urgentOverlapApplyJob starvation,
 		// and reconcileJobStarted withdraws queued rounds once Stage-2 runs.
 		if waitNote, berr := s.blockingBabysitPushForOverlap(ctx, stage2GatedPRs); berr != nil {
 			return berr
