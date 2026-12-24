@@ -166,7 +166,7 @@ func DefaultChecks() []CheckConfig {
 			Builtin:              true,
 			Category:             "quality",
 			DeterministicSources: []string{"usage", "reviews"},
-			Prompt: "Run Haiku fanouts over recent session transcripts and session facts to verify whether Waypoint features are actually helping, " +
+			Prompt: "When CLI tools are available, run wp scout (omitting --models) over recent session transcripts and session facts to verify whether Waypoint features are actually helping, " +
 				"check agent claims ('fixed', 'verified', 'browser-checked', 'tests pass') against real command/tool evidence, " +
 				"and surface recurring friction points that don't appear in aggregate metrics.",
 		},

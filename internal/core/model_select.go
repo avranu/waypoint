@@ -1,0 +1,524 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
+	"git.jmann.me/claude/waypoint/internal/core/quota"
+)
+
+// The model selector's types, as package core names them: internal/api may not
+// import internal/core/modelselect itself (WP-2722, WP-ADR151).
+type (
+	ModelSelectPolicy        = modelselect.Policy
+	ModelSelectRoleConfig    = modelselect.RoleConfig
+	ModelSelectCandidateSpec = modelselect.CandidateSpec
+	ModelSelectExclusionRule = modelselect.ExclusionRule
+	ModelSelectCandidate     = modelselect.Candidate
+	ModelSelectResult        = modelselect.ResolveResult
+	ModelSelectPoolState     = modelselect.PoolState
+	ModelSelectCatalog       = modelselect.ModelCatalog
+	ModelSelectModelEntry    = modelselect.ModelEntry
+)
+
+// modelSelectPolicySettingKey is the server_settings row that keeps the
+// selector's policy; no row means modelselect.DefaultPolicy.
+const modelSelectPolicySettingKey = "model_select_policy"
+
+// ModelSelectRequest asks which models may take a piece of work now.
+type ModelSelectRequest struct {
+	// Role is scout, worker, reasoning or background.
+	Role string
+	// Surface is "cli" (the default) or "t3".
+	Surface string
+	// Project, when given, is the project whose autopilot limits apply on top
+	// of the person's own; the caller needs to be able to see it.
+	Project string
+	// Repo, when Project is empty, resolves to a uniquely matched visible
+	// project so callers inside a checkout apply project limits in one request.
+	Repo string
+	// Confined keeps only models whose CLI can be confined.
+	Confined bool
+	// ParentModel's family is softly deprioritized for a cross-family opinion
+	// (falling back to it if no other family is eligible); ExcludeFamily names
+	// the family or comma-separated families to softly deprioritize instead.
+	ParentModel   string
+	ExcludeFamily string
+}
+
+// ModelSelectPolicyUpdate is what an admin saves: a whole policy (so that the
+// output of a read can be sent back as it is), or Reset to go back to the
+// default.
+type ModelSelectPolicyUpdate struct {
+	ModelSelectPolicy
+	Reset bool `json:"reset,omitempty"`
+}
+
+// loadModelSelectPolicy is the saved policy, or the default when none is.
+func loadModelSelectPolicy(ctx context.Context, q queryer) (modelselect.Policy, error) {
+	var raw string
+	err := q.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`, modelSelectPolicySettingKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return modelselect.DefaultPolicy(), nil
+	}
+	if err != nil {
+		return modelselect.Policy{}, err
+	}
+	var p modelselect.Policy
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return modelselect.Policy{}, err
+	}
+	return modelselect.NormalizePolicy(p), nil
+}
+
+// GetModelSelectPolicy shows the model selector's policy to an admin.
+func (s *Service) GetModelSelectPolicy(ctx context.Context, actor *Actor) (*ModelSelectPolicy, error) {
+	if !actor.IsAdmin() {
+		return nil, forbidden("only admins can see the model selection policy")
+	}
+	p, err := loadModelSelectPolicy(ctx, s.db.R)
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// SetModelSelectPolicy saves the model selector's policy, or with in.Reset
+// goes back to the default (admins, people only).
+func (s *Service) SetModelSelectPolicy(ctx context.Context, actor *Actor, in ModelSelectPolicyUpdate) (*ModelSelectPolicy, error) {
+	if !actor.IsAdmin() {
+		return nil, forbidden("only admins can change the model selection policy")
+	}
+	if err := actor.RequireHuman("changing the model selection policy"); err != nil {
+		return nil, err
+	}
+	if in.Reset {
+		err := s.write(ctx, actor, func(t *tx) error {
+			if _, err := t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, modelSelectPolicySettingKey); err != nil {
+				return err
+			}
+			t.audit(AuditEntry{Action: "settings.model_select_policy", Category: AuditSettings, TargetType: "setting",
+				Target: "Model selection policy", URL: "/admin?tab=ai", Detail: "reset to the default policy"})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		def := modelselect.DefaultPolicy()
+		return &def, nil
+	}
+	p := modelselect.NormalizePolicy(in.ModelSelectPolicy)
+	if err := modelselect.ValidatePolicy(p); err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	err = s.write(ctx, actor, func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, modelSelectPolicySettingKey, string(raw)); err != nil {
+			return err
+		}
+		t.audit(AuditEntry{Action: "settings.model_select_policy", Category: AuditSettings, TargetType: "setting",
+			Target: "Model selection policy", URL: "/admin?tab=ai", Detail: "saved a custom policy"})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// modelSelectCatalog describes the models Waypoint knows for uid: discovered
+// T3 and CLI models from uid's runners (WP-2677) take precedence, with the
+// curated autopilot lists filling in any entries not yet reported so fresh
+// installs keep working. Every metered model carries its explicit quota pool
+// (an empty pool is unmetered to the selector). Entries carry no roles: the
+// policy alone decides who takes what.
+func (s *Service) modelSelectCatalog(ctx context.Context, uid int64) (modelselect.StaticCatalog, error) {
+	type catalogKey struct{ cli, provider, model string }
+	var out modelselect.StaticCatalog
+	byKey := map[catalogKey]int{}
+	addEntry := func(e modelselect.ModelEntry) {
+		k := catalogKey{
+			cli:      strings.ToLower(strings.TrimSpace(e.CLI)),
+			provider: strings.ToLower(strings.TrimSpace(e.ProviderInstanceID)),
+			model:    strings.ToLower(strings.TrimSpace(e.Model)),
+		}
+		if k.cli == "" || k.model == "" {
+			return
+		}
+		if idx, ok := byKey[k]; ok {
+			for _, surf := range e.Surfaces {
+				if !slices.Contains(out[idx].Surfaces, surf) {
+					out[idx].Surfaces = append(out[idx].Surfaces, surf)
+				}
+			}
+			if out[idx].DisplayName == "" && e.DisplayName != "" {
+				out[idx].DisplayName = e.DisplayName
+			}
+			if out[idx].Pool == "" && e.Pool != "" {
+				out[idx].Pool = e.Pool
+			}
+			if out[idx].Family == "" && e.Family != "" {
+				out[idx].Family = e.Family
+			}
+			return
+		}
+		byKey[k] = len(out)
+		out = append(out, e)
+	}
+
+	if s != nil && s.db != nil && uid > 0 {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM runners WHERE owner_id = ?`, uid)
+		if err != nil {
+			return nil, err
+		}
+		var runnerIDs []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			runnerIDs = append(runnerIDs, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if len(runnerIDs) > 0 {
+			rawT3, err := s.discoveredModelsForRunners(ctx, "t3", runnerIDs)
+			if err != nil {
+				return nil, err
+			}
+			t3 := dedupeDiscoveredModels(rawT3)
+			slices.SortFunc(t3, compareDiscoveredModel)
+			for _, dm := range t3 {
+				spec, err := ParseAutopilotModel("t3/" + dm.Provider + "/" + dm.ModelID)
+				if err != nil {
+					continue
+				}
+				pool := cmp(spec.QuotaPool, modelselect.DefaultPool(spec.CLI, spec.Provider, spec.Model))
+				addEntry(modelselect.ModelEntry{
+					CLI:                spec.CLI,
+					ProviderInstanceID: spec.Provider,
+					Model:              spec.Model,
+					Pool:               pool,
+					Family:             modelselect.FamilyOf(spec.Model),
+					DisplayName:        strings.TrimSpace(dm.Label),
+					Surfaces:           []string{modelselect.SurfaceT3},
+					Confinable:         modelselect.DefaultConfinable(spec.CLI),
+				})
+			}
+
+			rawCLI, err := s.discoveredModelsForRunners(ctx, "cli", runnerIDs)
+			if err != nil {
+				return nil, err
+			}
+			cliModels := dedupeDiscoveredModels(rawCLI)
+			slices.SortFunc(cliModels, compareDiscoveredModel)
+			for _, dm := range cliModels {
+				cliName := strings.ToLower(strings.TrimSpace(dm.Provider))
+				model := strings.TrimSpace(dm.ModelID)
+				if cliName == "" || model == "" {
+					continue
+				}
+				provider := cliName
+				if cliName == claudeCLI {
+					provider = "claudeAgent"
+				}
+				pool := modelselect.DefaultPool(cliName, provider, model)
+				addEntry(modelselect.ModelEntry{
+					CLI:                cliName,
+					ProviderInstanceID: provider,
+					Model:              model,
+					Pool:               pool,
+					Family:             modelselect.FamilyOf(model),
+					DisplayName:        strings.TrimSpace(dm.Label),
+					Surfaces:           []string{modelselect.SurfaceCLI},
+					Confinable:         modelselect.DefaultConfinable(cliName),
+				})
+			}
+		}
+	}
+
+	addCurated := func(value, label string) {
+		spec, err := ParseAutopilotModel(value)
+		if err != nil {
+			return
+		}
+		surface := modelselect.SurfaceT3
+		if spec.Surface != "t3" {
+			surface = modelselect.SurfaceCLI
+		}
+		provider := spec.Provider
+		if provider == "" && spec.CLI == "claude" {
+			provider = "claudeAgent" // Claude Code in tmux runs under the same instance
+		}
+		pool := cmp(spec.QuotaPool, modelselect.DefaultPool(spec.CLI, provider, spec.Model))
+		addEntry(modelselect.ModelEntry{
+			CLI: spec.CLI, ProviderInstanceID: provider, Model: spec.Model, Pool: pool,
+			Family: modelselect.FamilyOf(spec.Model), DisplayName: label,
+			Surfaces: []string{surface}, Confinable: modelselect.DefaultConfinable(spec.CLI),
+		})
+	}
+	for _, m := range curatedT3AutopilotModels {
+		addCurated(m.value, m.label)
+	}
+	for _, m := range curatedTmuxAutopilotModels {
+		if spec, err := ParseAutopilotModel(m.value); err == nil && spec.Model != "" {
+			addCurated(m.value, m.label)
+		}
+	}
+	return out, nil
+}
+
+// modelSelectPools are the pools whose state a selection needs: those the
+// policy and the catalog name, and every pool with its own meter.
+func modelSelectPools(policy modelselect.Policy, catalog modelselect.StaticCatalog) []string {
+	pools := []string{QuotaPoolClaude, QuotaPoolAntigravityGemini, QuotaPoolAntigravity3P, QuotaPoolCursor}
+	add := func(p string) {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" && !slices.Contains(pools, p) {
+			pools = append(pools, p)
+		}
+	}
+	for _, cfg := range policy.Roles {
+		for _, c := range cfg.Candidates {
+			add(c.Pool)
+			add(modelselect.DefaultPool(c.CLI, c.ProviderInstanceID, c.Model))
+		}
+	}
+	for _, m := range catalog {
+		add(m.Pool)
+	}
+	return pools
+}
+
+// babysitLimitedPools are the quota pools the owner's pull request babysits
+// are backing off from now, by a usage limit one of their rounds hit.
+func (s *Service) babysitLimitedPools(ctx context.Context, uid int64, now time.Time) (map[string]bool, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT cli_limits FROM babysits
+		WHERE owner_id = ? AND ended_at IS NULL AND cli_limits != '' AND cli_limits != '{}'`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	held := map[string]bool{}
+	nowMS := now.UnixMilli()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var limits map[string]cliLimit
+		if json.Unmarshal([]byte(raw), &limits) != nil {
+			continue
+		}
+		for key, l := range limits {
+			if l.Until <= nowMS {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case claudeCLI:
+				held[QuotaPoolClaude] = true
+			case assessorCLI, QuotaPoolAntigravityGemini:
+				held[QuotaPoolAntigravityGemini] = true
+			case QuotaPoolAntigravity3P:
+				held[QuotaPoolAntigravity3P] = true
+			case "cursor":
+				held[QuotaPoolCursor] = true
+			}
+		}
+	}
+	return held, rows.Err()
+}
+
+// ResolveModelSelect lists the models that may take work of the request's role
+// now, best first (WP-2722). Whether a pool may be used is decided as autopilot
+// decides it (autopilotPaused), by the person's own limits and meters. The
+// result carries no quota figures.
+func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req ModelSelectRequest) (*ModelSelectResult, error) {
+	if actor == nil || actor.ID() == 0 {
+		return nil, ErrUnauthorized
+	}
+	var projectID int64
+	if req.Project != "" {
+		p, err := s.GetProject(ctx, actor, req.Project)
+		if err != nil {
+			return nil, err
+		}
+		projectID = p.ID
+	} else if repo := strings.TrimSpace(req.Repo); repo != "" {
+		ps, err := s.FindProjects(ctx, actor, repo, true)
+		if err != nil {
+			return nil, err
+		}
+		var direct []*Project
+		for _, p := range ps {
+			if p.MatchedBy != "" && p.MatchedBy != "sub-project" {
+				direct = append(direct, p)
+			}
+		}
+		if len(direct) == 1 {
+			projectID = direct[0].ID
+		}
+	}
+	uid, now := actor.ID(), s.now()
+
+	rows, err := s.autopilotRows(ctx, s.db.R, uid)
+	if err != nil {
+		return nil, err
+	}
+	lim := waypointAutopilotDefaults().over(rows[0].limits)
+	var explicitModel string
+	if rows[0].limits.Model != nil {
+		explicitModel = *rows[0].limits.Model
+	}
+	if projectID != 0 {
+		lim = lim.over(rows[projectID].limits)
+		if rows[projectID].limits.Model != nil && *rows[projectID].limits.Model != "" {
+			explicitModel = *rows[projectID].limits.Model
+		}
+	}
+	// Only override the policy's default primary reasoning pool when the
+	// person (or project) explicitly configured an autopilot model; otherwise
+	// let modelselect derive it from the editable model_select_policy.
+	var primaryPool string
+	if explicitModel != "" {
+		if spec, err := ParseAutopilotModel(explicitModel); err == nil {
+			primaryPool = spec.QuotaPool
+		}
+	}
+
+	usd, err := s.lastHourSpend(ctx, uid, now)
+	if err != nil {
+		return nil, err
+	}
+	hourly := math.Round(usd*100) / 100
+	var quotaOff *time.Time
+	if off := rows[0].quotaOffUntil; off > now.UnixMilli() {
+		quotaOff = ptrOf(msTime(off))
+	}
+	guardHold := s.guardHoldFor(ctx, uid)
+	backoff, err := s.babysitLimitedPools(ctx, uid, now)
+	if err != nil {
+		return nil, err
+	}
+	inFlight, err := s.inFlightQuotaPools(ctx, uid, now)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := loadModelSelectPolicy(ctx, s.db.R)
+	if err != nil {
+		return nil, err
+	}
+	catalog, err := s.modelSelectCatalog(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+
+	var states []modelselect.PoolState
+	for _, pool := range modelSelectPools(policy, catalog) {
+		p, err := s.readQuotaPool(ctx, uid, pool, now)
+		if err != nil {
+			return nil, err
+		}
+		m := &AutopilotMeter{
+			MeasuredAt: now, ActivePool: pool, HourlyUSD: hourly, QuotaOffUntil: quotaOff,
+			WeekPercent: p.WeekPercent, WeekEven: p.WeekEven, WeekResetsAt: p.WeekResetsAt,
+			WeekReset: p.WeekReset, WeekResetWas: p.WeekResetWas, FiveHour: p.FiveHour,
+			FiveResetsAt: p.FiveResetsAt, QuotaSampled: p.QuotaSampled, FiveSampled: p.FiveSampled,
+			QuotaUnknown: p.QuotaUnknown,
+		}
+		if pool == QuotaPoolClaude {
+			m.GuardHold = guardHold
+		}
+		why, _ := autopilotPaused(m, lim, now)
+		held := why != "" || s.auditSpent.poolUntil(now, uid, pool).After(now) || backoff[pool]
+		// A missing or old meter says nothing of the pool's room. A hold from
+		// it (over the cap when last read) still stands: autopilotPaused ran
+		// first, and an old reading of a week's window only grows.
+		unknown := p.QuotaUnknown || p.QuotaSampled == nil || now.Sub(*p.QuotaSampled) >= quota.Fresh
+		headroom := 0.0
+		if p.WeekPercent != nil && p.WeekEven != nil {
+			headroom = *p.WeekEven - *p.WeekPercent
+		}
+		states = append(states, modelselect.PoolState{
+			Pool: pool, Held: held, Headroom: headroom, Unknown: unknown, InFlight: inFlight[pool],
+		})
+	}
+
+	res, err := modelselect.Resolve(modelselect.ResolveInput{
+		Role: req.Role, Surface: req.Surface, ParentModel: req.ParentModel, ExcludeFamily: req.ExcludeFamily,
+		PrimaryPool: primaryPool, Confined: req.Confined, Pools: states, Policy: &policy, Catalog: catalog,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.log.DebugContext(ctx, "modelselect: resolved",
+		"role", req.Role, "surface", res.Surface, "reason", res.ReasonCode, "candidates", len(res.Candidates))
+	return &res, nil
+}
+
+// inFlightSessionTTL bounds how old a working session's last_seen_at may be
+// and still count as actively occupying a quota pool.
+const inFlightSessionTTL = 15 * time.Minute
+
+// inFlightQuotaPools counts currently working sessions and running runner jobs
+// per quota pool for uid so concurrent callers spread across pools.
+func (s *Service) inFlightQuotaPools(ctx context.Context, uid int64, now time.Time) (map[string]int, error) {
+	counts := map[string]int{}
+	cutoff := now.Add(-inFlightSessionTTL).UnixMilli()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(cli, ''), coalesce(model, '') FROM agent_sessions
+		WHERE user_id = ? AND ended_at IS NULL AND state = 'working' AND last_seen_at >= ?`, uid, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var cliName, model string
+		if err := rows.Scan(&cliName, &model); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if pool := modelselect.DefaultPool(cmp(cliName, claudeCLI), "", model); pool != "" {
+			counts[pool]++
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Also count running agent runner jobs that do not have a linked working
+	// session row yet (e.g. non-Claude CLI jobs or freshly started dispatches).
+	jrows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(j.cli, ''), coalesce(j.input, '') FROM runner_jobs j
+		WHERE j.owner_id = ? AND j.state = 'running' AND j.cli != ''
+		AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.runner_job = j.id AND s.ended_at IS NULL AND s.state = 'working' AND s.last_seen_at >= ?)`, uid, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer jrows.Close()
+	for jrows.Next() {
+		var cliName, rawInput string
+		if err := jrows.Scan(&cliName, &rawInput); err != nil {
+			return nil, err
+		}
+		var in struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal([]byte(rawInput), &in)
+		if pool := modelselect.DefaultPool(cliName, "", in.Model); pool != "" {
+			counts[pool]++
+		}
+	}
+	return counts, jrows.Err()
+}
