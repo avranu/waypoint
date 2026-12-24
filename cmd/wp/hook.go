@@ -670,43 +670,25 @@ func (c *cli) recordHooks(settingsPath string, res hookInstallResult, exe string
 func (c *cli) refreshHooks() {
 	defer func() { _ = recover() }()
 	exe := hookExe()
-	if exe == "wp" || throwawayBuild(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
-		return
-	}
-	due := func(h *hooksInstalled) bool {
-		stale := h == nil || h.Schema < hookSchema || h.Schema == hookSchema && h.Exe != exe
-		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
-	}
-	if !due(c.state.Hooks) {
-		return
-	}
-	var path string
-	if h := c.state.Hooks; h != nil {
-		path = h.Settings
-	}
-	if path == "" {
-		var err error
-		if path, err = claudeSettingsPath(); err != nil {
-			return
-		}
-	}
-	// Before the day's try is claimed, so that it is still there to make
-	// once the other wp is gone.
-	if runsAnotherWp(path, exe) {
-		return
-	}
-	claimed := false
-	_ = c.updateState(func(s *State) {
-		if !due(s.Hooks) {
-			return
-		}
-		if s.Hooks == nil {
-			s.Hooks = &hooksInstalled{}
-		}
-		s.Hooks.Tried = time.Now()
-		claimed = true
-	})
-	if !claimed {
+	path, ok := c.claimHookRefresh(
+		exe,
+		hookSchema,
+		func() string {
+			p, err := claudeSettingsPath()
+			if err != nil {
+				return ""
+			}
+			return p
+		},
+		func(s *State) *hooksInstalled { return s.Hooks },
+		func(s *State) *hooksInstalled {
+			if s.Hooks == nil {
+				s.Hooks = &hooksInstalled{}
+			}
+			return s.Hooks
+		},
+	)
+	if !ok {
 		return
 	}
 	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, keepNoPrompts: true, onlyIfInstalled: true})
