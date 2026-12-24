@@ -1485,6 +1485,10 @@ A run collected with server-wide telemetry is for instance admins: the runs list
     GET|PUT /admin/model-select/policy {"version","roles","exclusions","block_direct_opencode_zen","in_flight_penalty","reset"}
                                     editable role membership and exclusion policy for model
                                     selection (admins; PUT people only; {"reset":true} restores default)
+    GET|PUT /admin/job-escalation {"enabled","target","cli","model","effort","until","reset"}
+                                    claim-time escalation for complex Claude runner jobs (admins;
+                                    PUT people only): off by default; set target cli/model,
+                                    optional effort and RFC 3339 until without editing code
     GET /admin/pr-bodies?days=30&show=N   PR descriptions both ways: the template's Summary
                                     and a free model's, counts, unsupported names, the last N
                                     pairs (WP-55)
