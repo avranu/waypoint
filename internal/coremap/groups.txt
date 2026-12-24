@@ -76,6 +76,7 @@ concepts: concepts.go concepts_*.go
 mentions: mentions.go mentions_*.go
 transcripts: transcripts.go transcripts_*.go
 task: task*.go trailing_question.go
+safety: safety_*.go
 handoff: handoff.go handoff_*.go
 session: session*.go
 own: own.go own_*.go
@@ -119,7 +120,7 @@ quota: quota*.go cursor_quota.go
 delegation: delegation.go delegation_*.go
 branch: branch.go branch_*.go
 babysit: babysit*.go
-fable: fable_escalation.go
+escalation: job_escalation.go
 late: late.go late_*.go
 front: front.go front_*.go
 drift: drift.go drift_*.go
