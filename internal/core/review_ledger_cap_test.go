@@ -130,7 +130,7 @@ func TestWP2121InterruptedRoundPreservesLedgerWithoutInflatingLoop(t *testing.T)
 	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix() + 10
-	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	}); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")
@@ -222,7 +222,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			t.Fatal(err)
 		}
 		// Must NOT skip checkMarks at cap!
-		if res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+		if res.Pull != nil || !e.heldForCheck(res) {
 			t.Fatalf("cap round ship skipped checkMarks: %+v", res)
 		}
 		e.stopWith("Waiting for cap round check.")
@@ -404,7 +404,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 			in.HeadSHA = lineageSHA2
 			in.HeadTime = e.clockNow().Unix()
-		}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		}); err != nil || !e.heldForCheck(res) {
 			t.Fatalf("cap round ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for cap round check.")
@@ -484,7 +484,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			in.HeadSHA = lineageSHA2
 			in.HeadTime = e.clockNow().Unix()
 		})
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("initial ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -537,7 +537,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			in.HeadSHA = lineageSHA2
 			in.HeadTime = e.clockNow().Unix()
 		})
-		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || res.Pull != nil || !e.heldForCheck(res) {
 			t.Fatalf("cap round ship = %+v, %v; want held for checkMarks", res, err)
 		}
 		e.stopWith("Waiting for cap round check.")
@@ -725,7 +725,7 @@ func TestWP2121UpheldRejectionsStayVerifiedAndRetainedWhenAnotherMarkDisputed(t 
 		t.Fatal(err)
 	}
 	res, err := e.ship(e.task.Key, ShipPR)
-	if err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || !e.heldForCheck(res) {
 		t.Fatalf("round 1 ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")

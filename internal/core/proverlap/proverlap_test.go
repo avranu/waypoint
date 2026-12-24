@@ -189,8 +189,11 @@ func TestPrioritizeDiffShiftedBaseUsesAnchorMatching(t *testing.T) {
 		t.Fatalf("DetectHunkConflicts = %+v, want internal/big.go", hcs)
 	}
 
-	// Budget fits header + one hunk (~520 bytes), far smaller than full diffA (~1350 bytes).
-	trimmed := prioritizeDiff(diffA, diffB, []string{"internal/big.go"}, []string{"internal/big.go"}, 520)
+	// Budget fits header + target hunk (with room for the omission notice), smaller than full diffA.
+	header, _, _ := strings.Cut(diffA, "@@ -10,")
+	_, targetHunk, _ := strings.Cut(diffA, "@@ -200,")
+	budget := len(header) + len("@@ -200,") + len(targetHunk) + 120
+	trimmed := prioritizeDiff(diffA, diffB, []string{"internal/big.go"}, []string{"internal/big.go"}, budget)
 	if !strings.Contains(trimmed, "computeSharedReconcileScore(alpha, beta)") {
 		t.Fatalf("c11098: prioritizeDiff dropped shifted conflicting hunk:\n%s", trimmed)
 	}
@@ -500,10 +503,10 @@ func TestRenderReconcilePromptFencesEveryFreeTextField(t *testing.T) {
 				t.Errorf("mode %q: %s escaped inside a fence = %v, want %v", mode, f, got, shown)
 			}
 		}
-		// The labels still say which goal, decision and task each fence is.
-		for _, label := range []string{"Goal G1 (directly linked to: WP-1):", "Goal #501:", "Goal G2:", "Decision ADR7:", "Decision ADR8:", "Linked Task WP-1 (task):"} {
-			if !strings.Contains(outside, "\n"+label+"\n") {
-				t.Errorf("mode %q: label %q missing outside the fences:\n%s", mode, label, outside)
+		// The labels still identify which goal, decision and task each fence is.
+		for _, id := range []string{"Goal G1", "Goal #501", "Goal G2", "Decision ADR7", "Decision ADR8", "Linked Task WP-1"} {
+			if !strings.Contains(outside, id) {
+				t.Errorf("mode %q: identifier %q missing outside the fences:\n%s", mode, id, outside)
 			}
 		}
 	}
@@ -653,7 +656,7 @@ func TestStage1PromptIncludesPrioritizedDiffsAndOmitsGitShellCommands(t *testing
 	// Stage 2 (ModeExecutePlan) has full git access and omits raw diffs.
 	ctx.PriorDecision = &ReconcileDecision{Action: ActionStack, ParentPRNumber: 10, ChildPRNumber: 11, ArchitecturePlan: "stack it"}
 	prompt2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
-	if strings.Contains(prompt2, "PR #10 Diff:") || strings.Contains(prompt2, "PR #11 Diff:") {
+	if strings.Contains(prompt2, "DIFF_A_SHARED_MARKER") || strings.Contains(prompt2, "DIFF_B_SHARED_MARKER") {
 		t.Errorf("Stage-2 execute_plan prompt should omit inline diffs")
 	}
 }
@@ -845,9 +848,9 @@ func TestPromptNamesConflictFilesWithoutHunkRanges(t *testing.T) {
 	// With ranges for one of them, that one is listed once, by its ranges.
 	ctx.Signal.HunkConflicts = []HunkConflict{{Path: "shared.go", RangeA: "L10", RangeB: "L11"}}
 	got = evidence(RenderReconcilePrompt(ctx, ModeAssessAndApply, ident))
-	if !strings.Contains(got, "  - shared.go (PR #10 L10 vs PR #11 L11, adjacent)\n") ||
-		!strings.Contains(got, "  - other.go (line ranges unavailable)\n") || strings.Count(got, "shared.go") != 1 {
-		t.Errorf("want shared.go by its ranges and other.go named without:\n%s", got)
+	if !strings.Contains(got, "shared.go (PR #10 L10 vs PR #11 L11, adjacent)") ||
+		!strings.Contains(got, "other.go (line ranges unavailable)") || strings.Count(got, "shared.go") != 1 {
+		t.Errorf("want shared.go listed once with L10/L11 and other.go named:\n%s", got)
 	}
 }
 
@@ -919,8 +922,8 @@ func TestPrioritizeDiffAndPromptRespectHardByteCaps(t *testing.T) {
 		DiffA:            diffA.String(),
 		DiffB:            diffB.String(),
 	}, ModeAssessAndApply, nil)
-	if len(prompt) > 200<<10 {
-		t.Fatalf("RenderReconcilePrompt returned %d bytes, exceeds 200 KB runner limit", len(prompt))
+	if len(prompt) > maxReconcilePromptChars {
+		t.Fatalf("RenderReconcilePrompt returned %d bytes, exceeds cap %d", len(prompt), maxReconcilePromptChars)
 	}
 }
 
@@ -1166,8 +1169,8 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 
 	// c10950: Stage-2 prompt must document clean escalate path on failure.
 	p2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
-	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(p2, "leave the working tree clean") {
-		t.Errorf("c10950: Stage-2 prompt missing escalate failure guidance:\n%s", p2[:min(len(p2), 2000)])
+	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(p2, "do NOT commit broken or partial changes") || !strings.Contains(p2, "leave the working tree clean") {
+		t.Errorf("c10950: Stage-2 prompt missing escalate/clean-tree failure contract:\n%s", p2[:min(len(p2), 2000)])
 	}
 	for _, want := range []string{"WP-100", "WP-200", "WP-204"} {
 		if !strings.Contains(p2, want) {

@@ -32,8 +32,8 @@ func TestReviewStartsOverWhenMoreWasCommitted(t *testing.T) {
 	if err != nil || res.Held == "" || res.Pull != nil {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
-	if !strings.Contains(res.Notice, "More was committed") || !strings.Contains(res.Held, "Nothing more to run") {
-		t.Errorf("notice = %q, held = %q", res.Notice, res.Held)
+	if !strings.Contains(res.Notice, "More was committed") || res.HeldNeedsAgent || !strings.Contains(res.Held, "Nothing more to run") {
+		t.Errorf("notice = %q, held = %q (needsAgent=%v)", res.Notice, res.Held, res.HeldNeedsAgent)
 	}
 	if r := a.round(first); r.state != RoundInterrupted || a.reason(first) != roundRestarted {
 		t.Fatalf("old round = %+v (%q)", r, a.reason(first))
@@ -58,7 +58,7 @@ func TestReviewKeepsItsAuditWhenNothingNewWasCommitted(t *testing.T) {
 	}
 	first := a.newestRoundID()
 	res, err := a.shipStarted(key, ShipAuto, func(in *OpenPRInput) { in.HeadTime = same })
-	if err != nil || res.Pull != nil || strings.Contains(res.Notice, "More was committed") || !strings.Contains(res.Held, "Nothing more to run") {
+	if err != nil || res.Pull != nil || res.HeldNeedsAgent || !strings.Contains(res.Held, "Nothing more to run") || strings.Contains(res.Notice, "More was committed") {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	if a.newestRoundID() != first || a.round(first).state != RoundPending {
@@ -130,8 +130,8 @@ func TestShipStartsThePendingRoundsReviewer(t *testing.T) {
 	if n := a.auditsOfRound(first); n != 1 || a.newestRoundID() != first {
 		t.Fatalf("audits = %d, newest round %d", n, a.newestRoundID())
 	}
-	if !strings.Contains(res.Held, "Nothing more to run") {
-		t.Errorf("held = %q", res.Held)
+	if res.HeldNeedsAgent || !strings.Contains(res.Held, "Nothing more to run") {
+		t.Errorf("held = %q (needsAgent=%v)", res.Held, res.HeldNeedsAgent)
 	}
 }
 
