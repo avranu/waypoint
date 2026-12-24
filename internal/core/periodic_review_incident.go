@@ -459,22 +459,16 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	_ = npRows.Close()
 
 	for _, r := range recentNP {
-		var prevState, prevReason, prevWait string
+		var prevState, prevReason string
 		prevErr := s.db.R.QueryRowContext(ctx, `
-			SELECT state, reason_kind, wait FROM babysit_waits
+			SELECT state, reason_kind FROM babysit_waits
 			WHERE babysit_id = ? AND (at < ? OR (at = ? AND id < ?))
 			ORDER BY at DESC, id DESC LIMIT 1`,
-			r.babysitID, r.at, r.at, r.id).Scan(&prevState, &prevReason, &prevWait)
+			r.babysitID, r.at, r.at, r.id).Scan(&prevState, &prevReason)
 		if prevErr == nil && prevState == BabysitNeedsPerson {
-			prevRK := strings.TrimSpace(prevReason)
-			if prevRK == "" {
-				prevRK, _ = needsperson.ClassifyBabysitWait(prevWait)
-			}
-			curRK := strings.TrimSpace(r.rk)
-			if curRK == "" {
-				curRK, _ = needsperson.ClassifyBabysitWait(r.wait)
-			}
-			if curRK == prevRK {
+			// An empty reason_kind (from before migration 0408) has nothing
+			// to compare with, so it's the same hold, as in setStateMeta.
+			if prevReason == "" || r.rk == "" || r.rk == prevReason {
 				continue
 			}
 		} else if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {

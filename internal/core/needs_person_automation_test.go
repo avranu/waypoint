@@ -1366,6 +1366,50 @@ func TestLegacyNeedsPersonBackfillAndNonNeedsPersonStateCheck(t *testing.T) {
 		}
 	})
 
+	// Audits 5977.1 & 5977.2: the wait text of these holds classifies as a
+	// different reason from the one the live code records for them.
+	for _, tc := range []struct{ name, legacyWait, wait, reason, site string }{
+		{"recoverable handover", "round 1 needs a person (no live session): no runner online",
+			"round 1 needs a person (no live session): the runner is still offline",
+			needsperson.ReasonRunnerUnavailable, needsperson.SiteBabysitRoundHandover},
+		{"parked with no round", parkWait + "why it stopped", parkWait + "why it stopped, reworded",
+			needsperson.ReasonParkedNoRound, needsperson.SiteParkNoRound},
+	} {
+		t.Run("legacy "+tc.name+" wait update is the same hold", func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			pr := be.open()
+			be.start(pr)
+			b := be.babysit()
+			holdAt := be.clockNow().UnixMilli()
+			if _, err := be.s.db.W.Exec(`UPDATE babysits SET state = 'needs_person', wait = ?, wait_at = ?, needs_person_reason_kind = '', needs_person_trigger_site = '' WHERE id = ?`,
+				tc.legacyWait, holdAt, b.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := be.s.db.W.Exec(`INSERT INTO babysit_waits(pr_id, babysit_id, state, wait, reason_kind, trigger_site, at) VALUES (?, ?, 'needs_person', ?, '', '', ?)`,
+				pr.ID, b.ID, tc.legacyWait, holdAt); err != nil {
+				t.Fatal(err)
+			}
+			metric := babysitNeedsPersonTransitions.WithLabelValues(tc.reason, tc.site, needsperson.CategoryFor(tc.reason))
+			before := counterValue(t, metric)
+
+			be.setClock(be.clockNow().Add(5 * time.Minute))
+			be.s.setNeedsPerson(be.ctx, be.babysit(), pr, tc.wait, tc.reason, tc.site)
+
+			if got := counterValue(t, metric); got != before {
+				t.Fatalf("babysitNeedsPersonTransitions = %v, want %v", got, before)
+			}
+			snap, err := be.s.HealthSnapshot(be.ctx, be.admin, be.p.Key, 1)
+			if err != nil {
+				t.Fatalf("HealthSnapshot: %v", err)
+			}
+			bh := snap.Snapshot.Problems.Babysitters
+			if bh.NeedsPerson24h != 1 {
+				t.Fatalf("NeedsPerson24h = %d, want 1; triggers=%+v", bh.NeedsPerson24h, bh.NeedsPersonTriggers)
+			}
+		})
+	}
+
 	t.Run("non-needs_person state ignores stale metadata without writing duplicate transition", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		be.runnerOnline()

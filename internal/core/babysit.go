@@ -3818,11 +3818,11 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 			return
 		}
 	}
-	prevReasonKind := b.NeedsPersonReasonKind
-	if b.State == BabysitNeedsPerson && prevReasonKind == "" {
-		prevReasonKind, _ = needsperson.ClassifyBabysitWait(b.Wait)
-	}
-	enteredNeedsPerson := state == BabysitNeedsPerson && (b.State != BabysitNeedsPerson || prevReasonKind != reasonKind)
+	// A hold with no recorded reason (from before migration 0408) has nothing
+	// to compare with: its wait text doesn't tell every reason apart, so a
+	// rewrite of it is the same hold, not a new one.
+	enteredNeedsPerson := state == BabysitNeedsPerson && (b.State != BabysitNeedsPerson ||
+		b.NeedsPersonReasonKind != "" && b.NeedsPersonReasonKind != reasonKind)
 	since := s.now()
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
