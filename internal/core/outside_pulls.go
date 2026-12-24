@@ -212,33 +212,60 @@ func isDependencyBotPR(pr *PullRequest, fp *ForgePR) bool {
 	return false
 }
 
+// storedReviewBody returns the exact comment text syncReviewComments persists
+// in review_comments.body for a forge comment authored by author with raw text
+// body. Shared with approval matching so approved CodeRabbit/bot comments match
+// their stored tidied form (audit 5919.1).
+func storedReviewBody(author, body string) string {
+	return excerpt(tidyReviewBody(author, body), storedCommentChars)
+}
+
+// approvedCommentBodyMatches reports whether rc.Body equals candidate or the
+// exact tidied/excerpted form syncReviewComments persists in
+// review_comments.body for candidate (audit 5919.1).
+func approvedCommentBodyMatches(rc *PRReviewComment, approvedAuthor, candidate string) bool {
+	if rc.Body == candidate || textHash(rc.Body) == textHash(candidate) {
+		return true
+	}
+	if storedReviewBody(rc.Author, candidate) == rc.Body {
+		return true
+	}
+	if approvedAuthor != "" && !strings.EqualFold(approvedAuthor, rc.Author) && storedReviewBody(approvedAuthor, candidate) == rc.Body {
+		return true
+	}
+	return false
+}
+
 // isOutsidePRApprovedForComment reports whether a person explicitly approved
 // rc's text (or, for split relayed review comments and split head notes, the
 // exact part produced by splitting its approved parent review note) in
-// outside_pr_text (WP-2710, audit 5796.5).
+// outside_pr_text (WP-2710, audit 5796.5, 5919.1).
 func (s *Service) isOutsidePRApprovedForComment(ctx context.Context, q queryer, prID int64, rc *PRReviewComment) bool {
 	if rc == nil || rc.extID == "" {
 		return false
 	}
-	if ok, err := s.isOutsidePRApprovedErr(ctx, q, prID, rc.extID, rc.Body); err == nil && ok {
-		return true
-	}
 	parentExt := rc.extID
+	isSplitChild := false
 	if rc.Kind == "relayed" {
 		i := strings.LastIndex(rc.extID, ".")
 		if i <= 0 {
 			return false
 		}
 		parentExt = rc.extID[:i]
+		isSplitChild = true
 	}
-	var approvedKind, approvedBody string
-	if err := q.QueryRowContext(ctx, `SELECT kind, body FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved'`,
-		prID, parentExt).Scan(&approvedKind, &approvedBody); err != nil {
+	var approvedKind, approvedAuthor, approvedBody, approvedHash string
+	if err := q.QueryRowContext(ctx, `SELECT kind, author, body, body_hash FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved'`,
+		prID, parentExt).Scan(&approvedKind, &approvedAuthor, &approvedBody, &approvedHash); err != nil {
 		return false
 	}
-	wantHash := textHash(rc.Body)
+	if !isSplitChild {
+		if approvedHash == textHash(rc.Body) || approvedCommentBodyMatches(rc, approvedAuthor, approvedBody) {
+			return true
+		}
+	}
 	for _, part := range splitApprovedRelayParts(parentExt, approvedKind, approvedBody) {
-		if part.extID == rc.extID && textHash(part.body) == wantHash {
+		if part.extID == rc.extID && approvedCommentBodyMatches(rc, approvedAuthor, part.body) {
 			return true
 		}
 	}

@@ -93,7 +93,7 @@ func TestTaskPrep(t *testing.T) {
 	if len(llm.prompts) != 1 {
 		t.Fatalf("prompts: %q", llm.prompts)
 	}
-	for _, want := range []string{"Service.Merge", "func mergeReady()", earlier.Key + " [Done]: Gate merges on checks; changed internal/merge.go", "Merge gate: What decides that a pull request may merge."} {
+	for _, want := range []string{"Service.Merge", "func mergeReady()", earlier.Key + " [Done]: <untrusted>Gate merges on checks</untrusted>; changed internal/merge.go", "Merge gate: What decides that a pull request may merge."} {
 		if !strings.Contains(llm.prompts[0], want) {
 			t.Errorf("prompt lacks %q:\n%s", want, llm.prompts[0])
 		}

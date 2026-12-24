@@ -678,7 +678,7 @@ func prepPrompt(key, typ, title, desc string, comments []string, b *PrepBundle, 
 	if c != nil && len(c.related) > 0 {
 		sb.WriteString("\nEarlier tasks (key [status]: title; files of the bundle its commits changed):\n")
 		for _, r := range c.related {
-			fmt.Fprintf(&sb, "%s [%s]: %s", r.Key, r.State, kernel.Untrusted(excerpt(r.Title, 140)))
+			fmt.Fprintf(&sb, "%s [%s]: <untrusted>%s</untrusted>", r.Key, r.State, kernel.Untrusted(excerpt(r.Title, 140)))
 			if len(r.Files) > 0 {
 				sb.WriteString("; changed " + strings.Join(r.Files, ", "))
 			}

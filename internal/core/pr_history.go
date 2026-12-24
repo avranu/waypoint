@@ -525,13 +525,14 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 	}
 	// An already-approved outside PR or a dependency-bot PR whose title or
 	// description changed (missed edit webhook) must be re-screened through
-	// recordPR rather than overwriting pull_requests.title (audit 5903.3).
-	// Only re-screen when the title/body changed or fails screening, and only
-	// return early if screening errored or held the PR (so clean/approved PRs
-	// still run autoArm, maybeAutoMerge, and scheduleMergeRecheck below).
+	// recordPR rather than overwriting pull_requests.title — even after the PR
+	// is closed or merged (audit 5903.3, 5919.3). Only re-screen when the
+	// title/body changed or fails screening, and return early if screening
+	// errored, held the PR, or the PR is already settled (so open clean/approved
+	// PRs still run autoArm, maybeAutoMerge, and scheduleMergeRecheck below).
 	outsideAuthor := s.prVoice(ctx, f).authorOutside(ctx, s.db.R, cmp(fp.Author, old.forgeAuthor), old.Author)
 	depBot := isDependencyBotPR(old, fp)
-	if !settled && !old.Outside && (outsideAuthor || depBot) {
+	if !old.Outside && (outsideAuthor || depBot) {
 		changed := excerpt(stripWIP(fp.Title), 300) != old.Title
 		if !changed && fp.Body != "" {
 			var okHash string
@@ -556,7 +557,7 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 		}
 		if changed {
 			pr, rerr := s.recordPR(ctx, f, repo, fp, false)
-			if rerr != nil || pr.Outside {
+			if rerr != nil || pr.Outside || settled {
 				return rerr
 			}
 		}

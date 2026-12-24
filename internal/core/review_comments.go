@@ -658,7 +658,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			if c.line > 0 {
 				line = c.line
 			}
-			body := excerpt(tidyReviewBody(c.author, c.body), storedCommentChars)
+			body := storedReviewBody(c.author, c.body)
 			var id int64
 			err := t.QueryRowContext(ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, url,
 				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)

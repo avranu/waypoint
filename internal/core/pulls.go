@@ -365,18 +365,30 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	if fire && len(fp.requested) > 0 && len(projects) > 0 {
 		botLogin = s.forgeBotLogin(ctx, f)
 	}
+	live := fp.State == "open" || fp.State == "draft"
+	var keepOldTitleOnTransient bool
 	prevPR, prevErr := s.prByNumber(ctx, s.db.R, f.ID, repo, fp.Number)
 	if isDependencyBotPR(prevPR, fp) {
 		reasons, transient := s.botTextScreen(ctx, fp.Title+"\n\n"+fp.Body)
 		if transient && prevErr == nil && prevPR != nil && !prevPR.Outside {
-			// Transient safety-screen failure on an already-recorded,
-			// non-outside dependency-bot PR: fail closed for this sync or
-			// merge without destructively disarming or revoking its gate
-			// (audit 5832.1).
-			return nil, fmt.Errorf("screen dependency-bot pull request %s#%d: %s", repo, fp.Number, strings.Join(reasons, "; "))
+			if live {
+				// Transient safety-screen failure on an already-recorded,
+				// non-outside open/draft dependency-bot PR: fail closed for
+				// this sync or merge without destructively disarming or
+				// revoking its gate (audit 5832.1).
+				return nil, fmt.Errorf("screen dependency-bot pull request %s#%d: %s", repo, fp.Number, strings.Join(reasons, "; "))
+			}
+			// Closing or merging a previously-clean dependency-bot PR must not
+			// be blocked by a transient screen outage (audit 5919.5): record
+			// the state transition while keeping the previously-screened title
+			// and skipping unscreened body mention extraction.
+			keepOldTitleOnTransient = true
+			fp.botChecked = true
+			fp.botHold = false
+		} else {
+			fp.botChecked = true
+			fp.botHold = len(reasons) > 0
 		}
-		fp.botChecked = true
-		fp.botHold = len(reasons) > 0
 	}
 	voice := s.prVoice(ctx, f)
 	// A push that only merged the base in carries the earlier review (WP-1808).
@@ -426,8 +438,17 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		lb, _ := json.Marshal(labels)
 		author := effectiveAuthor(f, fp.Author, fp.Body)
 		now := s.nowMS()
-		live := fp.State == "open" || fp.State == "draft"
 		ended = !live && old != nil && (old.State == "open" || old.State == "draft")
+		storeTitle := excerpt(stripWIP(fp.Title), 300)
+		skipUnscreenedText := false
+		if keepOldTitleOnTransient {
+			if old != nil && !old.Outside {
+				storeTitle = old.Title
+				skipUnscreenedText = true
+			} else {
+				fp.botHold = true
+			}
+		}
 		merged, closed := nullTime(fp.MergedAt), nullTime(fp.ClosedAt)
 		if fp.State == "merged" && merged == nil && (old == nil || old.MergedAt == nil) {
 			merged = now
@@ -471,7 +492,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 				agent = CASE WHEN excluded.agent = '' THEN agent ELSE excluded.agent END,
 				additions = coalesce(excluded.additions, additions), deletions = coalesce(excluded.deletions, deletions),
 				changed_files = coalesce(excluded.changed_files, changed_files), commits = coalesce(excluded.commits, commits)`,
-			f.ID, repo, fp.Number, excerpt(stripWIP(fp.Title), 300), author, fp.URL, fp.BaseRef, fp.HeadRef, fp.HeadSHA, fp.State, string(lb), now, now,
+			f.ID, repo, fp.Number, storeTitle, author, fp.URL, fp.BaseRef, fp.HeadRef, fp.HeadSHA, fp.State, string(lb), now, now,
 			nullTime(fp.OpenedAt), now, merged, closed, fp.MergedBy, agent,
 			nullIntP(fp.Additions), nullIntP(fp.Deletions), nullIntP(fp.ChangedFiles), nullIntP(fp.Commits), headRepo, headAt, fp.Author, fp.MergeSHA,
 			nullTime(fp.OpenedAt), live, live, live)
@@ -561,7 +582,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			return err
 		}
 		out = pr
-		if !pr.Outside {
+		if !pr.Outside && !skipUnscreenedText {
 			s.recordPRMentions(ctx, t, f.ID, repo, pr.ID, stripWIP(fp.Title)+"\n"+fp.Body)
 		}
 		history := prHistory(old, pr, fp.actor, now)
