@@ -459,14 +459,22 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	_ = npRows.Close()
 
 	for _, r := range recentNP {
-		var prevState, prevReason string
+		var prevState, prevReason, prevWait string
 		prevErr := s.db.R.QueryRowContext(ctx, `
-			SELECT state, reason_kind FROM babysit_waits
+			SELECT state, reason_kind, wait FROM babysit_waits
 			WHERE babysit_id = ? AND (at < ? OR (at = ? AND id < ?))
 			ORDER BY at DESC, id DESC LIMIT 1`,
-			r.babysitID, r.at, r.at, r.id).Scan(&prevState, &prevReason)
+			r.babysitID, r.at, r.at, r.id).Scan(&prevState, &prevReason, &prevWait)
 		if prevErr == nil && prevState == BabysitNeedsPerson {
-			if r.rk == "" || r.rk == prevReason {
+			prevRK := strings.TrimSpace(prevReason)
+			if prevRK == "" {
+				prevRK, _ = needsperson.ClassifyBabysitWait(prevWait)
+			}
+			curRK := strings.TrimSpace(r.rk)
+			if curRK == "" {
+				curRK, _ = needsperson.ClassifyBabysitWait(r.wait)
+			}
+			if curRK == prevRK {
 				continue
 			}
 		} else if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {

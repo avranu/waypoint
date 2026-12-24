@@ -1947,10 +1947,7 @@ afterQueuedJob:
 			if len(r.WaitsOn) > 0 {
 				reasonKind = needsperson.ReasonParkedWaitsOnRequest
 			}
-			if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET needs_person_reason_kind = ?, needs_person_trigger_site = ? WHERE id = ? AND ended_at IS NULL AND state = ? AND needs_person_reason_kind = ''`,
-				reasonKind, needsperson.SiteBabysitParkedRepair, b.ID, BabysitNeedsPerson); err == nil {
-				b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = reasonKind, needsperson.SiteBabysitParkedRepair
-			}
+			s.backfillNeedsPersonMeta(ctx, b, reasonKind, needsperson.SiteBabysitParkedRepair)
 		}
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, b.Wait)
@@ -3777,6 +3774,20 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 	s.setStateMeta(ctx, b, pr, state, wait, "", "")
 }
 
+// backfillNeedsPersonMeta populates structured metadata on a legacy
+// pre-migration-0408 needs_person babysit row in place without clobbering
+// wait_at or writing a duplicate babysit_waits transition row (WP-2734,
+// audit 5895.4).
+func (s *Service) backfillNeedsPersonMeta(ctx context.Context, b *Babysit, reasonKind, triggerSite string) {
+	if b == nil || b.State != BabysitNeedsPerson || b.NeedsPersonReasonKind != "" || reasonKind == "" {
+		return
+	}
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET needs_person_reason_kind = ?, needs_person_trigger_site = ? WHERE id = ? AND ended_at IS NULL AND state = ? AND needs_person_reason_kind = ''`,
+		reasonKind, triggerSite, b.ID, BabysitNeedsPerson); err == nil {
+		b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = reasonKind, triggerSite
+	}
+}
+
 func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest, state, wait, reasonKind, triggerSite string) {
 	if state == BabysitNeedsPerson {
 		if reasonKind == "" {
@@ -3789,10 +3800,29 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 		reasonKind, triggerSite = "", ""
 	}
 	stampDefer := isLiveSessionWait(wait) && pr != nil && pr.HeadSHA != "" && (!sameSHA(b.liveDeferSHA, pr.HeadSHA) || b.liveDeferAt == 0)
-	if b.State == state && b.Wait == wait && b.NeedsPersonReasonKind == reasonKind && b.NeedsPersonTriggerSite == triggerSite && !stampDefer {
-		return
+	if b.State == state && b.Wait == wait && !stampDefer {
+		if state != BabysitNeedsPerson {
+			if b.NeedsPersonReasonKind != "" || b.NeedsPersonTriggerSite != "" {
+				if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET needs_person_reason_kind = '', needs_person_trigger_site = '' WHERE id = ? AND ended_at IS NULL AND state != ?`,
+					b.ID, BabysitNeedsPerson); err == nil {
+					b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = "", ""
+				}
+			}
+			return
+		}
+		if b.NeedsPersonReasonKind == reasonKind && b.NeedsPersonTriggerSite == triggerSite {
+			return
+		}
+		if b.NeedsPersonReasonKind == "" {
+			s.backfillNeedsPersonMeta(ctx, b, reasonKind, triggerSite)
+			return
+		}
 	}
-	enteredNeedsPerson := state == BabysitNeedsPerson && (b.State != BabysitNeedsPerson || b.NeedsPersonReasonKind != reasonKind || b.NeedsPersonTriggerSite != triggerSite)
+	prevReasonKind := b.NeedsPersonReasonKind
+	if b.State == BabysitNeedsPerson && prevReasonKind == "" {
+		prevReasonKind, _ = needsperson.ClassifyBabysitWait(b.Wait)
+	}
+	enteredNeedsPerson := state == BabysitNeedsPerson && (b.State != BabysitNeedsPerson || prevReasonKind != reasonKind)
 	since := s.now()
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||

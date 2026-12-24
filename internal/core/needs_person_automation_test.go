@@ -1269,3 +1269,134 @@ func TestAudit5896Fixes(t *testing.T) {
 		}
 	})
 }
+
+// WP-2734 (c11673, c11674, 5895.4): legacy pre-0408 needs_person rows across
+// all trigger sites (not only parked repair) must backfill metadata in place
+// without writing duplicate babysit_waits rows, firing spurious transition
+// metrics, or inflating 24h HealthSnapshot counts; non-needs_person states
+// must not trigger spurious state transitions on stale needs_person metadata.
+func TestLegacyNeedsPersonBackfillAndNonNeedsPersonStateCheck(t *testing.T) {
+	t.Run("non-parked legacy needs_person row backfills in place on unchanged wait", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		holdAt := be.clockNow().UnixMilli()
+		be.exec(fmt.Sprintf(`UPDATE babysits SET state = 'needs_person', wait = '%s', wait_at = %d, needs_person_reason_kind = '', needs_person_trigger_site = '' WHERE id = %d`,
+			outsidePRWait, holdAt, b.ID))
+		if _, err := be.s.db.W.Exec(`INSERT INTO babysit_waits(pr_id, babysit_id, state, wait, reason_kind, trigger_site, at) VALUES (?, ?, 'needs_person', ?, '', '', ?)`,
+			pr.ID, b.ID, outsidePRWait, holdAt); err != nil {
+			t.Fatal(err)
+		}
+		var waitsBefore int
+		if err := be.s.db.R.QueryRow(`SELECT count(*) FROM babysit_waits WHERE babysit_id = ?`, b.ID).Scan(&waitsBefore); err != nil {
+			t.Fatal(err)
+		}
+		beforeMetric := counterValue(t, babysitNeedsPersonTransitions.WithLabelValues(
+			needsperson.ReasonOutsidePR, needsperson.SiteBabysitOutsidePR, needsperson.CategoryHumanGate))
+
+		be.setClock(be.clockNow().Add(5 * time.Minute))
+		// Mark PR as from outside repo and run a normal babysit step.
+		be.exec(fmt.Sprintf(`UPDATE pull_requests SET outside = 1 WHERE id = %d`, pr.ID))
+		be.step()
+
+		cur := be.babysit()
+		if cur.State != BabysitNeedsPerson {
+			t.Fatalf("state=%s, want needs_person", cur.State)
+		}
+		if cur.NeedsPersonReasonKind != needsperson.ReasonOutsidePR || cur.NeedsPersonTriggerSite != needsperson.SiteBabysitOutsidePR {
+			t.Fatalf("backfilled metadata=(%q, %q), want (%q, %q)", cur.NeedsPersonReasonKind, cur.NeedsPersonTriggerSite, needsperson.ReasonOutsidePR, needsperson.SiteBabysitOutsidePR)
+		}
+		if cur.WaitSince.UnixMilli() != holdAt {
+			t.Fatalf("wait_at clobbered: got %d, want %d", cur.WaitSince.UnixMilli(), holdAt)
+		}
+		var waitsAfter int
+		if err := be.s.db.R.QueryRow(`SELECT count(*) FROM babysit_waits WHERE babysit_id = ?`, b.ID).Scan(&waitsAfter); err != nil {
+			t.Fatal(err)
+		}
+		if waitsAfter != waitsBefore {
+			t.Fatalf("babysit_waits rows grew from %d to %d on legacy backfill", waitsBefore, waitsAfter)
+		}
+		if got := counterValue(t, babysitNeedsPersonTransitions.WithLabelValues(
+			needsperson.ReasonOutsidePR, needsperson.SiteBabysitOutsidePR, needsperson.CategoryHumanGate)); got != beforeMetric {
+			t.Fatalf("babysitNeedsPersonTransitions incremented on legacy backfill: got %v, want %v", got, beforeMetric)
+		}
+		snap, err := be.s.HealthSnapshot(be.ctx, be.admin, be.p.Key, 1)
+		if err != nil {
+			t.Fatalf("HealthSnapshot: %v", err)
+		}
+		if got := snap.Snapshot.Problems.Babysitters.NeedsPerson24h; got != 1 {
+			t.Fatalf("NeedsPerson24h = %d, want 1", got)
+		}
+	})
+
+	t.Run("legacy needs_person row wait update for same reason does not inflate 24h count or metric", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		holdAt := be.clockNow().UnixMilli()
+		be.exec(fmt.Sprintf(`UPDATE babysits SET state = 'needs_person', wait = 'couldn''t merge: attempt 1', wait_at = %d, needs_person_reason_kind = '', needs_person_trigger_site = '' WHERE id = %d`,
+			holdAt, b.ID))
+		if _, err := be.s.db.W.Exec(`INSERT INTO babysit_waits(pr_id, babysit_id, state, wait, reason_kind, trigger_site, at) VALUES (?, ?, 'needs_person', 'couldn''t merge: attempt 1', '', '', ?)`,
+			pr.ID, b.ID, holdAt); err != nil {
+			t.Fatal(err)
+		}
+		beforeMetric := counterValue(t, babysitNeedsPersonTransitions.WithLabelValues(
+			needsperson.ReasonMergeRefused, needsperson.SiteBabysitMergeRefused, needsperson.CategoryAutomationGap))
+
+		be.setClock(be.clockNow().Add(5 * time.Minute))
+		b = be.babysit()
+		be.s.setNeedsPerson(be.ctx, b, pr, "couldn't merge: attempt 2", needsperson.ReasonMergeRefused, needsperson.SiteBabysitMergeRefused)
+
+		if got := counterValue(t, babysitNeedsPersonTransitions.WithLabelValues(
+			needsperson.ReasonMergeRefused, needsperson.SiteBabysitMergeRefused, needsperson.CategoryAutomationGap)); got != beforeMetric {
+			t.Fatalf("babysitNeedsPersonTransitions incremented on same-reason wait update from legacy row: got %v, want %v", got, beforeMetric)
+		}
+		snap, err := be.s.HealthSnapshot(be.ctx, be.admin, be.p.Key, 1)
+		if err != nil {
+			t.Fatalf("HealthSnapshot: %v", err)
+		}
+		bh := snap.Snapshot.Problems.Babysitters
+		if bh.NeedsPerson24h != 1 || bh.NeedsPersonGap24h != 1 {
+			t.Fatalf("24h counts inflated after legacy wait update: NeedsPerson24h=%d NeedsPersonGap24h=%d, want 1/1; triggers=%+v",
+				bh.NeedsPerson24h, bh.NeedsPersonGap24h, bh.NeedsPersonTriggers)
+		}
+	})
+
+	t.Run("non-needs_person state ignores stale metadata without writing duplicate transition", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		origWaitAt := be.clockNow().UnixMilli()
+		be.exec(fmt.Sprintf(`UPDATE babysits SET state = 'watching', wait = 'checks running', wait_at = %d, needs_person_reason_kind = 'outside_pr', needs_person_trigger_site = 'babysit.outsidePR' WHERE id = %d`,
+			origWaitAt, b.ID))
+		var waitsBefore int
+		if err := be.s.db.R.QueryRow(`SELECT count(*) FROM babysit_waits WHERE babysit_id = ?`, b.ID).Scan(&waitsBefore); err != nil {
+			t.Fatal(err)
+		}
+
+		be.setClock(be.clockNow().Add(5 * time.Minute))
+		b = be.babysit()
+		be.s.setState(be.ctx, b, pr, BabysitWatching, "checks running")
+
+		cur := be.babysit()
+		if cur.NeedsPersonReasonKind != "" || cur.NeedsPersonTriggerSite != "" {
+			t.Fatalf("stale metadata not cleared: (%q, %q)", cur.NeedsPersonReasonKind, cur.NeedsPersonTriggerSite)
+		}
+		if cur.WaitSince.UnixMilli() != origWaitAt {
+			t.Fatalf("wait_at clobbered on same watching state: got %d, want %d", cur.WaitSince.UnixMilli(), origWaitAt)
+		}
+		var waitsAfter int
+		if err := be.s.db.R.QueryRow(`SELECT count(*) FROM babysit_waits WHERE babysit_id = ?`, b.ID).Scan(&waitsAfter); err != nil {
+			t.Fatal(err)
+		}
+		if waitsAfter != waitsBefore {
+			t.Fatalf("babysit_waits rows grew from %d to %d on non-needs_person state", waitsBefore, waitsAfter)
+		}
+	})
+}
