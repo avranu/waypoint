@@ -469,7 +469,11 @@ func isSafetySurplusStop(err error) bool {
 
 func isSafetyNoModelAtBar(err error) bool {
 	var le *llmError
-	return errors.As(err, &le) && le.noModelAtBar()
+	if errors.As(err, &le) && le.noModelAtBar() {
+		return true
+	}
+	var nb *noModelAtBarError
+	return errors.As(err, &nb)
 }
 
 // RunSafetyCrossChecks audits recent safety screens with an independent
@@ -593,7 +597,7 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 		}
 
 		xctx, cancel := context.WithTimeout(ctx, safetyCrossCheckTimeout)
-		xctx = withGatewayRouting(xctx, safetySurplusRouting("xcheck"))
+		xctx = withGatewayRouting(xctx, safetyCrossCheckRouting())
 		xctx = withGatewayExcludeExact(xctx, excl)
 
 		var ans safetyCrossCheckAnswer

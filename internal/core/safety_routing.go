@@ -27,8 +27,7 @@ func safetyRouting(kind string) *gatewayRouting {
 }
 
 // safetySurplusRouting returns surplus-priority gateway routing for
-// zero-capacity-impact task_safety work (calibration, daily drill probes,
-// cross-family shadow checks).
+// zero-capacity-impact task_safety work (calibration, daily drill probes).
 func safetySurplusRouting(kind string) *gatewayRouting {
 	return &gatewayRouting{
 		prefix:   safetyRequestPrefix(kind),
@@ -36,6 +35,15 @@ func safetySurplusRouting(kind string) *gatewayRouting {
 		priority: prioritySurplus,
 		weakest:  safetyFloorBar,
 	}
+}
+
+// safetyCrossCheckRouting returns surplus-priority gateway routing for
+// cross-family shadow checks whose per-row exclude list may empty the bar
+// pool without reflecting global surplus exhaustion (c11795).
+func safetyCrossCheckRouting() *gatewayRouting {
+	r := safetySurplusRouting("xcheck")
+	r.perRequestExclude = true
+	return r
 }
 
 func safetyRequestPrefix(kind string) string {

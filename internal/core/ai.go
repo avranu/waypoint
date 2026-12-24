@@ -449,7 +449,12 @@ func (s *Service) runAIAnswer(ctx context.Context, task string, chain []ChainMod
 		if cause == nil {
 			cause = err
 		}
-		return "", "", invalid("the AI model failed: %s", aiPublicError(cause))
+		pub := invalid("the AI model failed: %s", aiPublicError(cause))
+		var le *llmError
+		if errors.As(err, &le) && le.noModelAtBar() {
+			return "", "", &noModelAtBarError{err: pub}
+		}
+		return "", "", pub
 	}
 	s.log.Info("AI request", "task", task, "model", used.Model, "ms", time.Since(start).Milliseconds())
 	name = used.Model
@@ -461,6 +466,15 @@ func (s *Service) runAIAnswer(ctx context.Context, task string, chain []ChainMod
 	}
 	return name, requestID, nil
 }
+
+// noModelAtBarError wraps a user-facing ErrInvalid returned by runAIAnswer
+// when the underlying failure was a gateway 503 no_model_at_bar, keeping
+// ErrInvalid semantics and Error() text while letting callers detect
+// no_model_at_bar via errors.As (c11799).
+type noModelAtBarError struct{ err error }
+
+func (e *noModelAtBarError) Error() string { return e.err.Error() }
+func (e *noModelAtBarError) Unwrap() error { return e.err }
 
 func resultLabel(err error) string {
 	if err != nil {

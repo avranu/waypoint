@@ -16,10 +16,11 @@ import (
 // routing.priority and a routing.weakest minimum. runChainAt turns it into a gatewayAsk for each request
 // to the gateway, and never sends it to another provider.
 type gatewayRouting struct {
-	prefix   string
-	paid     string
-	priority string
-	weakest  string
+	prefix            string
+	paid              string
+	priority          string
+	weakest           string
+	perRequestExclude bool
 }
 
 type gatewayRoutingKey struct{}

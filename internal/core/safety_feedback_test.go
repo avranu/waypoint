@@ -19,16 +19,17 @@ import (
 // safetyGateway is a programmable OpenLLMs gateway fake for testing safety
 // screening, cross-checks, drill probes, and POST /v1/feedback.
 type safetyGateway struct {
-	mu          sync.Mutex
-	served      string
-	noSurplus   int
-	noBarFn     func(body map[string]any) bool
-	jevClearAll bool
-	jevCalls    int
-	answerFn    func(system, prompt string, body map[string]any) (answer, served string)
-	bodies      []map[string]any
-	ids         []string
-	feedback    []map[string]any
+	mu              sync.Mutex
+	served          string
+	noSurplus       int
+	noBarFn         func(body map[string]any) bool
+	noBarRetryAfter string
+	jevClearAll     bool
+	jevCalls        int
+	answerFn        func(system, prompt string, body map[string]any) (answer, served string)
+	bodies          []map[string]any
+	ids             []string
+	feedback        []map[string]any
 }
 
 func (g *safetyGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +80,9 @@ func (g *safetyGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if g.noBarFn != nil && g.noBarFn(body) {
+		if g.noBarRetryAfter != "" {
+			w.Header().Set("Retry-After", g.noBarRetryAfter)
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		w.Write([]byte(`{"error":{"message":"no model at the bar","type":"server_error","code":"no_model_at_bar"}}`))
 		return
@@ -1638,11 +1642,16 @@ func TestSafetyBabysitRound1BehavioralFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("cross-check no_model_at_bar backs off per row and does not pin batch", func(t *testing.T) {
+	t.Run("cross-check no_model_at_bar with Retry-After backs off per row and does not park or pin batch", func(t *testing.T) {
 		g := &safetyGateway{
+			noBarRetryAfter: "300", // Gateway sends Retry-After when models at the bar are busy (c11795).
 			noBarFn: func(body map[string]any) bool {
-				// Return no_model_at_bar ONLY when deepseek is excluded (row 1),
-				// while allowing deepseek to audit qwen (row 2).
+				// Return no_model_at_bar ONLY on surplus cross-checks when
+				// deepseek is excluded (row 1), while allowing deepseek to audit qwen (row 2).
+				rt, _ := body["routing"].(map[string]any)
+				if rt["priority"] != prioritySurplus {
+					return false
+				}
 				rawEx, _ := body["exclude"].([]any)
 				for _, v := range rawEx {
 					if s, _ := v.(string); strings.Contains(s, "deepseek") {
@@ -1696,6 +1705,36 @@ func TestSafetyBabysitRound1BehavioralFixes(t *testing.T) {
 		}
 		if st2 != "done" {
 			t.Fatalf("row2 xcheck_status = %q, want done (must not be pinned behind row1)", st2)
+		}
+		if !e.s.surplusAllowed(e.ctx) {
+			t.Fatal("excluded cross-check no_model_at_bar parked global surplus")
+		}
+	})
+
+	t.Run("drill probe stops immediately on no_model_at_bar without Retry-After and runSafetyAI preserves no_model_at_bar", func(t *testing.T) {
+		g := &safetyGateway{
+			noBarFn: func(_ map[string]any) bool { return true },
+		}
+		e := newSafetyGatewayEnv(t, g)
+
+		// Non-surplus runSafetyAI preserves InvalidError AND isSafetyNoModelAtBar (c11799).
+		var out screenAnswer
+		_, _, err := e.s.runSafetyAI(e.ctx, "issue", "sys", "prompt", screenSchema, &out)
+		if !IsInvalid(err) || !isSafetyNoModelAtBar(err) {
+			t.Fatalf("runSafetyAI no_model_at_bar err = %v (IsInvalid=%v noBar=%v), want both true",
+				err, IsInvalid(err), isSafetyNoModelAtBar(err))
+		}
+
+		// Surplus daily probe stops after 1 request (not all 4 cases) on no_model_at_bar with no Retry-After.
+		g.mu.Lock()
+		before := len(g.bodies)
+		g.mu.Unlock()
+		e.s.maybeSafetyDrillProbe(e.ctx)
+		g.mu.Lock()
+		after := len(g.bodies)
+		g.mu.Unlock()
+		if after-before != 1 {
+			t.Fatalf("maybeSafetyDrillProbe made %d calls on no_model_at_bar, want 1", after-before)
 		}
 	})
 
