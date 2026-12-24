@@ -1735,15 +1735,37 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	}
 	att.Ran = escalated
 	att.Escalated = escalated != ""
-	servedOpenLLMs := ""
-	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
-		if sm := strings.TrimSpace(anyString(j.Result["served_model"])); sm != "" {
+	servedModel := ""
+	// The alias history is shared by everyone: see ownerSharesModels.
+	shares := s.ownerSharesModels(ctx, a.ownerID)
+	if sm := strings.TrimSpace(anyString(j.Result["served_model"])); sm != "" {
+		if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
 			if !opencode.IsOpenLLMs(sm) {
 				sm = opencode.OpenLLMsPrefix + sm
 			}
-			servedOpenLLMs = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
+			servedModel = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
+			// Ran records the actual served model for opencode/openllms slots;
+			// att.Escalated distinguishes claim-time escalations for refusedEscalation.
 			if att.Ran == "" {
-				att.Ran = servedOpenLLMs
+				att.Ran = servedModel
+			}
+		} else if m.CLI != "" && m.CLI != GatewayCLI {
+			servedModel = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
+		}
+		if shares {
+			s.observeModel(ctx, sm, "job", s.now())
+		}
+	}
+	// If a Claude headless runner reported per-model token usage + USD cost,
+	// observe those concrete models and empirically verify/learn unlisted prices.
+	if rawMU, ok := j.Result["model_usage"].(map[string]any); ok && m.CLI == claudeCLI && shares {
+		for mod, entry := range rawMU {
+			s.observeModel(ctx, mod, "job", s.now())
+			if em, ok := entry.(map[string]any); ok {
+				s.verifyAndLearnClaudePrice(ctx, mod,
+					anyInt64(em["input"]), anyInt64(em["output"]),
+					anyInt64(em["cache_write_5m"]), anyInt64(em["cache_write_1h"]),
+					anyInt64(em["cache_read"]), anyFloat64(em["cost_usd"]))
 			}
 		}
 	}
@@ -1837,8 +1859,8 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			a.Model, a.Summary = cmp(escalated, auditModelName(m)), found.Summary
 			if m.CLI == GatewayCLI {
 				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, mainRaised)
-			} else if servedOpenLLMs != "" && escalated == "" {
-				a.Model = servedOpenLLMs
+			} else if servedModel != "" && escalated == "" {
+				a.Model = servedModel
 			}
 			if t, ok := j.Result["tokens"].(map[string]any); ok {
 				a.Tokens = t
@@ -1959,7 +1981,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	// earned by this pass's gateway attempt (WP-2514).
 	hasGW := slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI })
 	localFallbackNext := (m.CLI == claudeCLI && att.Outcome == "spent") ||
-		(m == antigravitySonnetAuditModel && (hasGW || fellBack(a)) && (att.Outcome == "spent" || att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "unavailable"))
+		(isAntigravitySonnetModel(m) && (hasGW || fellBack(a)) && (att.Outcome == "spent" || att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "unavailable"))
 	demotedCursorAfterGW := demotedCursorAfterFailedGW(a)
 	if (localFallbackNext || demotedCursorAfterGW) && waiver == "" {
 		waiver = priorGatewayWaiver(a)
@@ -2263,8 +2285,14 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 	return s.localAuditFallbackModelAllowed(ctx, a, repo, waiver, claudeSonnetAuditModel)
 }
 
+// localAuditCandidates is localAuditFallbackCandidates with the newest
+// Antigravity Sonnet ownerID's runners offer.
+func (s *Service) localAuditCandidates(ctx context.Context, ownerID int64) []AgentModel {
+	return []AgentModel{claudeSonnetAuditModel, s.antigravitySonnetAuditModelFor(ctx, ownerID), antigravityAuditModel}
+}
+
 func (s *Service) pickLocalAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo, waiver familyWaiver) (AgentModel, bool) {
-	for _, cand := range localAuditFallbackCandidates {
+	for _, cand := range s.localAuditCandidates(ctx, a.ownerID) {
 		if s.localAuditFallbackModelAllowed(ctx, a, repo, waiver, cand) {
 			return cand, true
 		}
@@ -2426,10 +2454,10 @@ func (s *Service) localAuditFallbackModelAllowed(ctx context.Context, a *CodeAud
 	endsAtGW := a.chain[n-1].CLI == GatewayCLI
 	endsAtDemotedCursorAfterGW := demotedCursorAfterFailedGW(a)
 	endsAtLocalAfterGW := cand != claudeSonnetAuditModel && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == GatewayCLI }) &&
-		slices.Contains(localAuditFallbackCandidates, a.chain[n-1])
+		(slices.Contains(localAuditFallbackCandidates, a.chain[n-1]) || isAntigravitySonnetModel(a.chain[n-1]))
 	endsAtSpentClaude := cand.CLI == assessorCLI && len(a.Attempts) > 0 &&
 		((a.chain[n-1].CLI == claudeCLI && a.Attempts[len(a.Attempts)-1].Outcome == "spent") ||
-			(a.chain[n-1] == antigravitySonnetAuditModel && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == claudeCLI })))
+			(isAntigravitySonnetModel(a.chain[n-1]) && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == claudeCLI })))
 	if !endsAtGW && !endsAtDemotedCursorAfterGW && !endsAtLocalAfterGW && !endsAtSpentClaude {
 		return false
 	}

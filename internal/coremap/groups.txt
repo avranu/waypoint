@@ -61,7 +61,7 @@ design: design*.go
 spec: spec.go spec_*.go
 provenance: provenance.go provenance_*.go
 agent: agent*.go
-usage: usage*.go
+usage: usage*.go model_registry.go
 notify: notify.go notify_*.go
 pr: pr_*.go pulls*.go
 requests: request*.go
