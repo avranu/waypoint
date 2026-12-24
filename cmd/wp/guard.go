@@ -121,6 +121,9 @@ func (c *cli) noteAttendanceKind(in hookEventInput, typedKind string, answered b
 // guardMessage is what the agent is told: what was refused, and what to do
 // instead.
 func (h guardHit) message() string {
+	if h.text != "" {
+		return h.text
+	}
 	way := "File `wp request run \"<the command>\" -d \"why\"` for a person to run it"
 	if h.ask {
 		way = "File `wp request ask \"<what you need>\" -d \"why\"` (or do it in a session a person drives)"
@@ -156,27 +159,8 @@ func (c *cli) contained() bool {
 	return sandbox.InContained()
 }
 
-// guardCheck judges one tool call; nil lets it through.
-func (c *cli) guardCheck(in hookEventInput) *guardHit {
-	var ti struct {
-		Command      string   `json:"command"`
-		Cwd          string   `json:"cwd"`
-		FilePath     string   `json:"file_path"`
-		FilePaths    []string `json:"file_paths"`
-		NotebookPath string   `json:"notebook_path"`
-	}
-	// Another harness's call is normalized into these keys: when they can't be
-	// read, the guard doesn't know what the call does, so it refuses it.
-	foreign := in.Harness != "" && in.Harness != "claude"
-	if len(in.ToolInput) > 0 && json.Unmarshal(in.ToolInput, &ti) != nil {
-		switch in.ToolName {
-		case "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit":
-			if foreign {
-				return hit(ruleGuard, "a call whose arguments the guard can't read", in.ToolName)
-			}
-		}
-		return nil
-	}
+// newGuard is the reader for one call, in its directory and repository.
+func (c *cli) newGuard(in hookEventInput) *guard {
 	cwd := in.Cwd
 	if cwd == "" {
 		cwd, _ = os.Getwd()
@@ -198,8 +182,34 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 	if u, err := url.Parse(c.server()); err == nil {
 		g.server = strings.ToLower(u.Hostname())
 	}
+	return g
+}
+
+// guardCheck judges one tool call; nil lets it through.
+func (c *cli) guardCheck(in hookEventInput) *guardHit {
+	var ti struct {
+		Command      string   `json:"command"`
+		Cwd          string   `json:"cwd"`
+		FilePath     string   `json:"file_path"`
+		FilePaths    []string `json:"file_paths"`
+		NotebookPath string   `json:"notebook_path"`
+	}
+	// Another harness's call is normalized into these keys: when they can't be
+	// read, the guard doesn't know what the call does, so it refuses it.
+	foreign := in.Harness != "" && in.Harness != "claude"
+	if len(in.ToolInput) > 0 && json.Unmarshal(in.ToolInput, &ti) != nil {
+		switch in.ToolName {
+		case "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit":
+			if foreign {
+				return hit(ruleGuard, "a call whose arguments the guard can't read", in.ToolName)
+			}
+		}
+		return nil
+	}
+	g := c.newGuard(in)
+	g.unattended = c.toolAccessFor(in)
 	switch in.ToolName {
-	case "Bash":
+	case "Bash", harness.ToolMonitor:
 		if ti.Command == "" {
 			if foreign {
 				return hit(ruleGuard, "a shell call whose command the guard can't read", in.ToolName)
@@ -289,10 +299,14 @@ func (g *guard) fileHit(p string) *guardHit {
 	return nil
 }
 
-// evalHookGuard evaluates one canonical PreToolUse event for nudge refusals
+// evalHookGuard evaluates one canonical PreToolUse event for the person's tool
+// access (WP-2808, in every session and mode), then nudge refusals
 // and unattended-session guard rules, returning a canonical harness.Reply
 // plus a postWrite callback for guard/nudge logging so stdout is written first.
 func evalHookGuard(c *cli, in hookEventInput) (harness.Reply, func()) {
+	if rep, post, denied := evalToolAccess(c, in); denied {
+		return rep, post
+	}
 	mode := guardMode()
 	if kind, text := c.hookRefusalFor(in); kind != "" {
 		var h *guardHit
@@ -386,7 +400,14 @@ func hookClaudeGuard(c *cli, stdin io.Reader, stdout io.Writer) {
 		}
 		return
 	}
-	rep, post := evalHookGuard(c, in)
+	var rep harness.Reply
+	var post func()
+	switch in.ToolName {
+	case harness.ToolBash, harness.ToolMonitor, harness.ToolWrite, harness.ToolEdit, harness.ToolMultiEdit, harness.ToolNotebookEdit:
+		rep, post = evalHookGuard(c, in)
+	default: // only tool access has a say in the rest
+		rep, post, _ = evalToolAccess(c, in)
+	}
 	writeClaudeReply(stdout, rep)
 	if post != nil {
 		post()

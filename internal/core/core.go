@@ -32,6 +32,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/slot"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/core/toolaccess"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/core/views"
 	"git.jmann.me/claude/waypoint/internal/db"
@@ -107,6 +108,9 @@ type slotService = slot.Service
 // bugreportsService is the bug-reports domain's operations, embedded the same way.
 type bugreportsService = bugreports.Service
 
+// toolaccessService is the tool-access domain's operations, embedded the same way.
+type toolaccessService = toolaccess.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
@@ -118,6 +122,7 @@ type Service struct {
 	*escapeService
 	*slotService
 	*bugreportsService
+	*toolaccessService
 
 	db       *db.DB
 	cfg      Config
@@ -142,6 +147,7 @@ type Service struct {
 	projects       *project.Store       // no access checks: project lookups and role checks
 	pipelines      *pipeline.Store      // no access checks: review rounds & efficacy sync
 	bugReports     *bugreports.Store    // no access checks: safety screening, clustering & sweeps (WP-ADR172)
+	toolAccess     *toolaccess.Store    // no access checks: the policy the hooks judge by (WP-2808)
 	stages         *stages.Store        // no access checks: structured multi-stage workflows (WP-2076)
 	alignmentStore *alignment.Store     // no access checks: behavioral alignment engine & telemetry (WP-2277)
 	reqReviews     *requestreview.Store // no access checks: async adversarial reviews on pending requests (WP-2499)
@@ -574,6 +580,8 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.Forges = &httpForgeClient{http: forgeEgress.Client(forgeTimeout), patient: forgeEgress.Client(forgePatientTimeout)}
 	s.LLM = &httpLLM{http: forgeEgress.StreamClient(llmHeaderTimeout)}
 	s.initAlignment(forgeEgress)
+	s.toolAccess = toolaccess.NewStore(s.k)
+	s.toolaccessService = toolaccess.NewService(s.toolAccess)
 	s.reqReviews = requestreview.NewStore(s.k)
 	s.reqReviewSlots = make(chan struct{}, 2)
 	s.reqReviewing = map[int64]context.CancelFunc{}

@@ -132,10 +132,12 @@ func (c *cli) pullPause(now bool) {
 	}
 	var r struct {
 		Pause json.RawMessage `json:"pause"`
+		Tools json.RawMessage `json:"tools"`
 	}
-	if json.Unmarshal(b, &r) != nil || len(r.Pause) == 0 {
+	if json.Unmarshal(b, &r) != nil {
 		return
 	}
+	c.saveToolPolicy(r.Tools)
 	c.savePause(r.Pause)
 }
 

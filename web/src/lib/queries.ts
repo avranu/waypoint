@@ -16,6 +16,9 @@ import { moveProject, projectTree } from './agents'
 import { usageParams, type UsageFilters, type UsageLedger } from './usage-analytics'
 import type { ExperimentResults, Experiments, ExperimentStartInput } from './experiments'
 import type {
+  ToolAccess,
+  ToolAccessChange,
+  ToolAccessCheck,
   RelationSuggestion,
   RemoteBranches,
   SuggestParams,
@@ -666,6 +669,17 @@ export const q = {
     queryOptions({
       queryKey: ['userPipelineDefaults'],
       queryFn: () => api.get<UserPipelineDefaults>('/me/pipeline-defaults'),
+    }),
+  toolAccess: () =>
+    queryOptions({
+      queryKey: ['toolAccess'],
+      queryFn: () => api.get<ToolAccess>('/me/tool-access'),
+    }),
+  toolAccessCheck: (model: string, effort: string) =>
+    queryOptions({
+      queryKey: ['toolAccess', 'check', model, effort],
+      queryFn: () => api.get<ToolAccessCheck[]>(`/me/tool-access/check${qs({ model, effort })}`),
+      enabled: !!model,
     }),
   pipeline: (projectKey: string, repo = '') =>
     queryOptions({
@@ -1475,6 +1489,18 @@ export function useSaveUserPipelineDefaults() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['userPipelineDefaults'] })
       qc.invalidateQueries({ queryKey: ['pipeline'] })
+    },
+  })
+}
+
+export function useChangeToolAccess() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (input: ToolAccessChange) => api.patch<ToolAccess>('/me/tool-access', input),
+    onSuccess: (view) => {
+      qc.setQueryData(['toolAccess'], view)
+      // Two changes at once can be answered out of order, so read it again.
+      qc.invalidateQueries({ queryKey: ['toolAccess'] })
     },
   })
 }

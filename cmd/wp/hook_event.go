@@ -960,6 +960,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	c.savePause(res.Pause)
 	c.saveGuard(res.Guard)
+	c.saveToolPolicy(res.Tools)
 	switch in.HookEventName {
 	case "SessionStart", "UserPromptSubmit", "Stop":
 		if res.BundlePending {
@@ -1376,6 +1377,9 @@ type hookReply struct {
 	Pause json.RawMessage `json:"pause"`
 	// Guard: the live quota guard (WP-932); absent or null keeps the copy.
 	Guard json.RawMessage `json:"guard"`
+	// Tools: which models may use which tools (WP-2808); absent or null keeps
+	// the copy.
+	Tools json.RawMessage `json:"tools"`
 	// EnvHosts: at a SessionStart or prompt in a repo, the hosts of its
 	// environments a person set, for the guard (WP-749, WP-1087); null
 	// leaves the copy alone.

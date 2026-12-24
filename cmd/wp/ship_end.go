@@ -555,6 +555,7 @@ func (c *cli) shipStop(in hookEventInput, bg string) (stop []byte, context strin
 	_ = json.Unmarshal(b, &res)
 	c.savePause(res.Pause)
 	c.saveGuard(res.Guard)
+	c.saveToolPolicy(res.Tools)
 	text := res.Text
 	if text == "" && res.Await > 0 {
 		text = c.awaitMessage(ev, res.Await)

@@ -905,6 +905,7 @@ func (c *cli) pulse() bool {
 		Pause   json.RawMessage `json:"pause"`
 		Guard   json.RawMessage `json:"guard"`
 		Pending []string        `json:"pending"`
+		Tools   json.RawMessage `json:"tools"`
 	}
 	if json.Unmarshal(b, &r) != nil {
 		return true
@@ -913,6 +914,7 @@ func (c *cli) pulse() bool {
 		c.savePause(r.Pause)
 	}
 	c.saveGuard(r.Guard)
+	c.saveToolPolicy(r.Tools)
 	if r.Pending != nil {
 		sent := make([]string, 0, len(sessions))
 		for _, s := range sessions {

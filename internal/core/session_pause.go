@@ -10,6 +10,7 @@ import (
 type SessionPauseState struct {
 	Pause *AgentPause `json:"pause"`
 	Guard *GuardState `json:"guard,omitempty"` // the live quota guard (WP-932)
+	Tools *ToolPolicy `json:"tools,omitempty"` // which models may use which tools (WP-2808)
 }
 
 // sessionPause is userID's pause that winds down sessions of agent, if any.
@@ -42,7 +43,7 @@ func (s *Service) SessionPause(ctx context.Context, actor *Actor) (*SessionPause
 	if err != nil {
 		return nil, err
 	}
-	return &SessionPauseState{Pause: p, Guard: s.guardState(ctx, actor.ID())}, nil
+	return &SessionPauseState{Pause: p, Guard: s.guardState(ctx, actor.ID()), Tools: s.toolPolicy(ctx, actor.ID())}, nil
 }
 
 // pausedStopNote is the line the person sees at a paused session's Stop.

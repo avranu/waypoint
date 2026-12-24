@@ -99,13 +99,18 @@ var claudeHooks = []claudeHook{
 	{event: "PostModelSwitch", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "PreToolUse", command: hookNudge, opts: hookOpts{matcher: "Bash|Read|Monitor", timeout: hookNudgeTimeout}},
 	{event: "PreToolUse", command: hookGate, opts: hookOpts{matcher: "Agent|Task", timeout: hookGateTimeout}},
-	{event: "PreToolUse", command: hookGuard, opts: hookOpts{matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit", timeout: hookGuardTimeout}},
+	{event: "PreToolUse", command: hookGuard, opts: hookOpts{matcher: guardMatcher, timeout: hookGuardTimeout}},
 	{event: "PostToolUse", command: hookBurn, opts: hookOpts{timeout: 20}},
 	{event: "PostToolUse", command: hookPause, opts: hookOpts{async: true}},
 	{event: "PostToolUse", command: hookWait, opts: hookOpts{matcher: "Bash", timeout: hookWaitTimeout}},
 	{event: "PostToolUse", command: hookProtectedDiff, opts: hookOpts{matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit", timeout: 5}},
 	{event: "Stop", command: hookProtectedDiff, opts: hookOpts{timeout: 5}},
 }
+
+// guardMatcher: what the guard judges, and every tool a person can keep from
+// some models (WP-2808). Anchored, as Claude Code reads it as a regular
+// expression for mcp__.* and would otherwise match inside other names.
+const guardMatcher = `^(Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|Agent|Task|mcp__.*)$`
 
 // hookMarker and hookRunClaudeMarker find our entries when removing or
 // scanning them, whichever of the Claude hooks.
@@ -351,7 +356,7 @@ func hookClaude(c *cli, args []string) error {
 // usage hooks and the status line. Bump it whenever they change (the test
 // TestHookSchemaFollowsTheHooks fails until it is): hooks that an older wp
 // installed then bring themselves up to date the next time one runs.
-const hookSchema = 21
+const hookSchema = 22
 
 // hookRefreshEvery is how often a hook may try to bring the hooks up to date.
 const hookRefreshEvery = 24 * time.Hour

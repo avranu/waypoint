@@ -53,6 +53,8 @@ type shellHeredoc struct {
 	cmd   *ShellCmd
 	delim string
 	strip bool
+	owner *ShellCmd // the command it is given to, on any descriptor
+	lit   bool      // the delimiter was quoted: nothing in the text expands
 }
 
 type shellParser struct {
@@ -346,7 +348,7 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 			// them as stdin (prevents decoy 3<<'EOF' + pipe bypasses).
 			target = nil
 		}
-		p.pending = append(p.pending, shellHeredoc{cmd: target, delim: d, strip: strip})
+		p.pending = append(p.pending, shellHeredoc{cmd: target, delim: d, strip: strip, owner: cur, lit: quoted})
 		return
 	case c == '<' && p.peek(0) == '&':
 		p.i++
@@ -413,11 +415,32 @@ func (p *shellParser) readHeredocs() {
 			b.WriteString(line)
 			b.WriteByte('\n')
 		}
+		if h.owner != nil && !h.lit {
+			p.heredocSubs(h.owner, b.String())
+		}
 		if h.cmd != nil {
 			h.cmd.Heredoc += b.String()
 		}
 	}
 	p.pending = nil
+}
+
+// heredocSubs reads the code the substitutions in a heredoc's text run into
+// cur.Subs: the shell expands it as it does "...", where " is a character.
+func (p *shellParser) heredocSubs(cur *ShellCmd, text string) {
+	if !strings.ContainsAny(text, "$`") {
+		return
+	}
+	in := &shellParser{s: text, scan: 4*len(text) + 1024, nest: p.nest, looped: p.looped}
+	var b strings.Builder
+	for in.i < len(in.s) {
+		if in.s[in.i] == '\\' {
+			in.i += 2
+		} else if !in.substitution(&b, cur) {
+			in.i++
+		}
+	}
+	p.cut = p.cut || in.cut
 }
 
 // ShellSubPlaceholder stands for a substitution in a word.

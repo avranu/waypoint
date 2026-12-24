@@ -11,6 +11,7 @@ import {
   Palette,
   Plug,
   Server,
+  ShieldCheck,
   UserRound,
 } from 'lucide-react'
 import { q } from '@/lib/queries'
@@ -24,6 +25,7 @@ import { SessionsTab } from './settings/Sessions'
 import { ClaudeCodeTab } from './settings/ClaudeCode'
 import { QualityDefaultsTab } from './settings/QualityDefaults'
 import { RunnersTab } from './settings/Runners'
+import { ToolAccessTab } from './settings/ToolAccess'
 
 type Tab =
   | 'profile'
@@ -31,6 +33,7 @@ type Tab =
   | 'password'
   | 'sessions'
   | 'claude'
+  | 'tools'
   | 'quality'
   | 'notifications'
   | 'tokens'
@@ -43,6 +46,7 @@ const TABS: TabDef<Tab>[] = [
   { id: 'password', label: 'Password', icon: <Lock /> },
   { id: 'sessions', label: 'Sessions', icon: <MonitorSmartphone /> },
   { id: 'claude', label: 'Claude Code', icon: <Bot /> },
+  { id: 'tools', label: 'Tool access', icon: <ShieldCheck /> },
   { id: 'quality', label: 'Quality Pipeline', icon: <Layers /> },
   { id: 'notifications', label: 'Notifications', icon: <Bell /> },
   { id: 'tokens', label: 'API tokens', icon: <KeyRound /> },
@@ -77,6 +81,8 @@ export function SettingsPage() {
             <SessionsTab />
           ) : tab === 'claude' ? (
             <ClaudeCodeTab me={me} />
+          ) : tab === 'tools' ? (
+            <ToolAccessTab />
           ) : tab === 'quality' ? (
             <QualityDefaultsTab />
           ) : tab === 'notifications' ? (

@@ -489,7 +489,8 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		// PreToolUse matches "*" on Antigravity so read-only jobs reach every
 		// tool; in normal sessions, unwatched tools fast-path to silence.
-		if in.ToolName == "" || !preToolWatched(in.ToolName) {
+		watched := preToolWatched(in.ToolName)
+		if in.ToolName == "" || !watched && !(&toolAccess{policy: c.toolPolicy()}).watches(in.ToolName) {
 			writeAdapterReply(stdout, adapter, rep)
 			return
 		}
@@ -520,6 +521,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			guardRep.Event = harness.EventPreToolUse
 			guardRep.RawEvent = in.RawEvent
 			writeAdapterReply(stdout, adapter, guardRep)
+			runPostWrite(postFns...)
+			return
+		}
+		if !watched { // only its tool access was in question
+			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(postFns...)
 			return
 		}

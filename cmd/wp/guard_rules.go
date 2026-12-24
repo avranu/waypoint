@@ -24,6 +24,8 @@ const (
 	ruleRepo     = "repo"
 	// A change sent to one of the repo's environments (WP-749).
 	ruleEnvChange = "env-change"
+	// A tool the person keeps from this model (WP-2808), in any session.
+	ruleAccess = "tool-access"
 )
 
 // guardHit is a refused call.
@@ -33,6 +35,7 @@ type guardHit struct {
 	what   string
 	ask    bool
 	way    string
+	text   string // the whole message, when it isn't the unattended guard's
 }
 
 func hit(rule, reason string, words ...string) *guardHit {
@@ -56,6 +59,19 @@ type guard struct {
 	open        []bool
 	vars        map[string][]string
 	expandSteps int
+	// access: judge only which tools the command uses, by the person's policy
+	// (WP-2808), not the guard's own rules. accessLost: part of it couldn't be
+	// read. carries counts what carriers were found to run.
+	access     *toolAccess
+	accessLost bool
+	carries    int
+	// fed: a command there is given words from elsewhere (xargs, parallel).
+	fed bool
+	// unattended is that policy when the guard's rules are judged: it may let
+	// a model use SSH where the guard would not (remoteOK), in a command
+	// typed as such.
+	unattended *toolAccess
+	typed      map[*guardCmd]bool
 }
 
 // walled are the rules a Contained sandbox enforces itself (PL7 §3): it has
@@ -74,6 +90,9 @@ var walled = map[string]bool{
 // keep drops a hit the sandbox's walls make moot, so the check goes on to
 // what they don't cover.
 func (g *guard) keep(h *guardHit) *guardHit {
+	if g.access != nil && h != nil && h.rule != ruleAccess {
+		return nil
+	}
 	if h != nil && g.contained && walled[h.rule] {
 		return nil
 	}
@@ -108,7 +127,11 @@ func (g *guard) hostOK(host string) bool {
 
 // bashHit checks a Bash command; nil lets it through.
 func (g *guard) bashHit(command string) *guardHit {
-	return g.script(parseShell(command), 0)
+	cmds := parseShell(command)
+	if g.unattended != nil {
+		g.typed = typedCommands(cmds)
+	}
+	return g.script(cmds, 0)
 }
 
 const guardMaxDepth = 5
@@ -116,6 +139,7 @@ const guardMaxDepth = 5
 // script checks a list of simple commands.
 func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 	if depth > guardMaxDepth {
+		g.accessLost = g.access != nil
 		return nil
 	}
 	type groupFrame struct {
@@ -222,7 +246,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		if len(rest) > 0 {
 			name, args = path.Base(rest[0]), rest[1:]
 		}
-		if isFetcher(name) {
+		if isFetcher(name) && g.access == nil {
 			for _, w := range assigns {
 				if h := fetchHomeHit(w); h != nil {
 					return h
@@ -524,6 +548,9 @@ func isAssignment(w string) bool { return reAssign.MatchString(w) }
 // assignHit checks NAME=value given to a command or exported.
 func (g *guard) assignHit(w string) *guardHit {
 	name, val, _ := strings.Cut(w, "=")
+	if g.access != nil {
+		return g.accessAssign(name, val)
+	}
 	switch {
 	case name == "DOCKER_HOST" && val != "":
 		return hit(ruleRemote, "pointing Docker at another machine", w)
@@ -925,6 +952,10 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 				i++
 				continue
 			case w == "-":
+				if g.access != nil {
+					i++
+					continue
+				}
 				return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
 			case strings.HasPrefix(w, "--"):
 				optName, optVal, hasVal := strings.Cut(strings.TrimPrefix(w, "--"), "=")
@@ -934,6 +965,10 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 				}
 				switch canon {
 				case "ignore-environment":
+					if g.access != nil {
+						i++
+						continue
+					}
 					return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
 				case "unset":
 					var name string
@@ -946,7 +981,7 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 						}
 						i += 2
 					}
-					if guardMarkers[name] {
+					if g.access == nil && guardMarkers[name] {
 						return nil, nil, nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", name)
 					}
 					continue
@@ -998,6 +1033,9 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 				for j := 1; j < len(w); j++ {
 					switch w[j] {
 					case 'i':
+						if g.access != nil {
+							continue
+						}
 						return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
 					case '0', 'v':
 						continue
@@ -1009,7 +1047,7 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 								next++
 							}
 						}
-						if guardMarkers[name] {
+						if g.access == nil && guardMarkers[name] {
 							return nil, nil, nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", name)
 						}
 						j = len(w)
@@ -1053,6 +1091,10 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 		}
 		// Even after `--`, GNU env treats a lone `-` before any assignment as -i.
 		if !seenAssign && w == "-" {
+			if g.access != nil {
+				i++
+				continue
+			}
 			return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
 		}
 		// GNU env treats any operand containing '=' as an environment assignment
@@ -1268,13 +1310,18 @@ func scanArgs(args []string, shortVal string, longVal ...string) argScan {
 
 // simple checks one simple command whose name and arguments are given.
 func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guardHit {
+	if g.access != nil {
+		if h := g.accessSimple(c, name, args, depth); h != nil {
+			return h
+		}
+	}
 	if h := g.writes(c, name, args); h != nil {
 		return h
 	}
 	if name == "" {
 		return nil
 	}
-	if harness.IsApplyPatch(name) {
+	if g.access == nil && harness.IsApplyPatch(name) {
 		if h := g.patchHit(c, name, args); h != nil {
 			return h
 		}
@@ -1299,7 +1346,18 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 		}
 		return g.wpCheckHit(c, args, depth)
 	}
-	for _, rule := range []func(string, []string) *guardHit{rootHit, g.installHit, remoteHit, hostHit, g.looseHit, g.downloadHit} {
+	remote := func(name string, args []string) *guardHit {
+		h := remoteHit(name, args)
+		if h != nil && g.remoteOK(c, name, args) {
+			return nil
+		}
+		return h
+	}
+	rules := []func(string, []string) *guardHit{rootHit, g.installHit, remote, hostHit, g.looseHit, g.downloadHit}
+	if g.access != nil {
+		rules = nil // accessSimple judged it
+	}
+	for _, rule := range rules {
 		if h := g.keep(rule(name, args)); h != nil {
 			return h
 		}
@@ -2101,7 +2159,7 @@ func remoteHit(name string, args []string) *guardHit {
 		"kubectl", "helm", "k9s", "ansible", "ansible-playbook", "talosctl", "virsh", "ipmitool":
 		return h(firstWords(args, 3))
 	case "rsync":
-		sc := scanArgs(args, "e", "--rsh", "--exclude", "--include", "--filter", "--port")
+		sc := scanArgs(args, rsyncValShort, rsyncValLong...)
 		for _, p := range sc.pos {
 			if strings.HasPrefix(p, "rsync://") || (!strings.HasPrefix(p, "/") && !strings.HasPrefix(p, ".") && strings.Contains(p, ":") && !strings.Contains(p[:strings.Index(p, ":")], "/")) {
 				return h(p)
@@ -2691,6 +2749,9 @@ func (g *guard) gitHit(args []string) *guardHit {
 // and by their concrete parent directory so $ paths never silently skip guard
 // checks (WP-2182).
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
+	if g.access != nil {
+		return nil // accessSimple judges what matters to tool access
+	}
 	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
 	for _, t := range targets {

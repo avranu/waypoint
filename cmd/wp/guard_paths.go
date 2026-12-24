@@ -207,7 +207,7 @@ func isWaypointState(p string) bool {
 	if abs, err := filepath.Abs(d); err == nil {
 		d = abs
 	}
-	for _, f := range []string{"state.json", pauseFile, "guard_trips.json"} {
+	for _, f := range []string{"state.json", pauseFile, "guard_trips.json", toolAccessFile} {
 		if p == realPath(filepath.Join(d, f)) {
 			return true
 		}

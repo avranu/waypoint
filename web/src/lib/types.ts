@@ -2289,3 +2289,55 @@ export interface StrategyOutcomeReport {
   total: number
   buckets: StrategyOutcomeBucket[]
 }
+
+/** The least reasoning a model needs to use a tool (WP-2808). */
+export type ToolLevel = 'any' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'never'
+
+export interface ToolAccessRow {
+  /** what the model's name is matched by; '*' is every other model */
+  model: string
+  label: string
+  level: ToolLevel
+  /** Waypoint's own setting for it, if it has one */
+  default?: ToolLevel
+  changed: boolean
+  /** nothing is set for it: `level` is what applies */
+  inherited?: boolean
+}
+
+export interface ToolAccessTool {
+  id: string
+  label: string
+  covers: string
+  /** the person can choose whether it applies in autopilot */
+  unattended?: boolean
+  autopilot: boolean
+  custom: boolean
+  changed: boolean
+  /** every other model last */
+  rows: ToolAccessRow[]
+}
+
+export interface ToolAccess {
+  tools: ToolAccessTool[]
+  levels: ToolLevel[]
+}
+
+export interface ToolAccessCheck {
+  tool: string
+  label: string
+  allowed: boolean
+  level: ToolLevel
+  key_label: string
+}
+
+/** One edit; a null level puts a model back to its default. */
+export interface ToolAccessChange {
+  tool: string
+  model?: string
+  level?: ToolLevel | null
+  autopilot?: boolean
+  reset?: boolean
+  add?: string[]
+  remove?: boolean
+}

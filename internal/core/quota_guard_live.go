@@ -289,6 +289,7 @@ type PulseResult struct {
 	Pause   *AgentPause `json:"pause"`
 	Guard   *GuardState `json:"guard"`
 	Pending []string    `json:"pending"`
+	Tools   *ToolPolicy `json:"tools,omitempty"` // which models may use which tools (WP-2808)
 }
 
 // SessionPulse records a machine's sessions' spend and the guard's trips,
@@ -330,7 +331,7 @@ func (s *Service) SessionPulse(ctx context.Context, actor *Actor, in PulseInput)
 			return nil, err
 		}
 	}
-	res := &PulseResult{Guard: s.guardState(ctx, uid)}
+	res := &PulseResult{Guard: s.guardState(ctx, uid), Tools: s.toolPolicy(ctx, uid)}
 	var err error
 	if res.Pause, err = s.sessionPause(ctx, uid, pausedAgent(actor)); err != nil {
 		return nil, err

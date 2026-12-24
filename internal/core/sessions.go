@@ -316,6 +316,9 @@ type HookResult struct {
 	// Guard: the live quota guard's policy and hold, for the hooks' local
 	// copy (WP-932); nil when it can't be read, which keeps their copy.
 	Guard *GuardState `json:"guard,omitempty"`
+	// Tools: which models may use which tools, for the hooks' local copy
+	// (WP-2808); nil when it can't be read, which keeps their copy.
+	Tools *ToolPolicy `json:"tools,omitempty"`
 	// EnvHosts: at a SessionStart or prompt in a repo, the hosts of its
 	// projects' environments whose addresses a person set, for the guard's
 	// local copy (WP-749, WP-1087); null otherwise, which leaves the copy as
@@ -1684,6 +1687,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 		return nil, perr
 	}
 	res.Guard = s.guardState(ctx, actor.ID())
+	res.Tools = s.toolPolicy(ctx, actor.ID())
 	pausedStop := res.Pause != nil && evs[len(evs)-1].Event == "Stop"
 	var advance *stepRow
 	var review *reviewAsk
