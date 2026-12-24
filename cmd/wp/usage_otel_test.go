@@ -61,6 +61,29 @@ func TestUsageOtelSettingsEdit(t *testing.T) {
 	if _, err := editClaudeOtelEnv(path, env, false, false); err == nil {
 		t.Error("edited invalid JSON")
 	}
+	for _, raw := range []string{"null\n", `{"env":null}` + "\n"} {
+		nullPath := filepath.Join(t.TempDir(), "settings.json")
+		if err := os.WriteFile(nullPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if msg, err := editClaudeOtelEnv(nullPath, env, true, false); err != nil || !strings.HasPrefix(msg, "No Waypoint") {
+			t.Fatalf("uninstall on %q: msg=%q err=%v", raw, msg, err)
+		}
+		if _, err := editClaudeOtelEnv(nullPath, env, false, false); err != nil {
+			t.Fatalf("install on %q: %v", raw, err)
+		}
+		b, err := os.ReadFile(nullPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			t.Fatalf("after install on %q invalid JSON: %v\n%s", raw, err, b)
+		}
+		if gotEnv, _ := parsed["env"].(map[string]any); gotEnv["OTEL_EXPORTER_OTLP_ENDPOINT"] != env["OTEL_EXPORTER_OTLP_ENDPOINT"] {
+			t.Fatalf("after install on %q env=%v", raw, parsed["env"])
+		}
+	}
 }
 
 // Without --install the settings are only shown, with a placeholder for the

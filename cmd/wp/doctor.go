@@ -386,15 +386,20 @@ func settingsHasLegacyProtectFiles(path string) bool {
 }
 
 // checkGuardLog surfaces high recent claude-guard denial volume so false
-// positives or misconfigured repos don't go unnoticed (N25).
+// positives or misconfigured repos don't go unnoticed (N25), and entries of
+// any age that still hold what looks like a secret. It prints counts only.
 func (c *cli) checkGuardLog(add addCheck) {
 	if c.dir == "" {
 		return
 	}
-	rep, err := readGuardStats(c.dir, 7, 3, time.Now().UTC())
+	rep, err := readGuardStats(c.dir, 7, 3, time.Now().UTC(), c.token())
 	if err != nil {
 		add(checkWarn, "guard log", "could not read %s: %v", filepath.Join(c.dir, "guard.log"), err)
 		return
+	}
+	if n, err := unredactedGuardLines(c.dir, c.token()); err == nil && n > 0 {
+		add(checkWarn, "guard log secrets", "%d entries hold what looks like an unredacted secret: delete %s and guard.log.1, and rotate any credential in them",
+			n, filepath.Join(c.dir, "guard.log"))
 	}
 	if rep.Total == 0 {
 		return

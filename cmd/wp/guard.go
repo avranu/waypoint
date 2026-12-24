@@ -13,7 +13,6 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
-	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/sandbox"
 )
 
@@ -471,168 +470,6 @@ func protectedGuardHit(in hookEventInput, protRep harness.Reply) *guardHit {
 	return hit(ruleProtected, reason, matched)
 }
 
-const (
-	// guardRedactNamePat matches secret-bearing key or flag suffixes (e.g.
-	// API_KEY, DB_PASSWORD, client-secret, pass, pwd, auth, invite_token)
-	// without matching benign counters/metadata like token_count or bypass.
-	guardRedactNamePat         = `(?:[\w-]*?(?:token|secret(?:[_-]?key)?|passw(?:or)?d|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|credential|cookie|invite[_-]?(?:token|code))|(?:[\w-]*[_-])?(?:pass|pwd|auth))`
-	guardRedactNameOrInvitePat = `(?:` + guardRedactNamePat + `|\binvite)`
-)
-
-var (
-	guardEscapedJSONRE   = lazyre.New(`(?i)(\\"` + guardRedactNameOrInvitePat + `\\"\s*:\s*\\")((?:\\\\|\\[^"]|[^"\\])*)(\\")`)
-	guardQuotedAssignRE  = lazyre.New(`(?i)((?:["']` + guardRedactNameOrInvitePat + `["']\s*:\s*|` + guardRedactNamePat + `(?:\s*=\s*|:\s+)|\binvite\s*=\s*))(?:'[^']*'|"(?:\\.|[^"\\])*")`)
-	guardQuotedFlagRE    = lazyre.New(`(?i)(--` + guardRedactNameOrInvitePat + `(?:\s+|=))(?:'[^']*'|"(?:\\.|[^"\\])*")`)
-	guardSingleFormArgRE = lazyre.New(`(?i)('(?:[^'&;]*&)*` + guardRedactNameOrInvitePat + `\s*=)([^'&;]+)`)
-	guardDoubleFormArgRE = lazyre.New(`(?i)("(?:[^"&;]*&)*` + guardRedactNameOrInvitePat + `\s*=)([^"&;]+)`)
-	guardAuthHeaderRE    = lazyre.New(`(?i)(\bauthorization["']?\s*[=:]\s*["']?(?:bearer|basic|token|negotiate|ntlm|apikey)\s+)[^\s"']+`)
-	guardBearerRE        = lazyre.New(`(?i)(\bbearer\s+)([^\s"']+)`)
-	guardBasicCredRE     = lazyre.New(`(?i)(\bbasic\s+)([A-Za-z0-9+/]{8,}={0,2})`)
-	guardCurlUserQRE     = lazyre.New(`(?i)((?:^|\s)--user(?:=|\s+)|\b(?:curl|wget|http|httpie)\b[^;&|\n]*?\s-[a-zA-Z]*u\s*)(?:'([^':\s]+:)[^']+'|"([^":\s]+:)(?:\\.|[^"\\])+")`)
-	guardCurlUserURE     = lazyre.New(`(?i)((?:^|\s)--user(?:=|\s+)|\b(?:curl|wget|http|httpie)\b[^;&|\n]*?\s-[a-zA-Z]*u\s*)([^:\s"']+:)\S+`)
-	guardMysqlPassQRE    = lazyre.New(`(?i)(\b(?:mysql|mariadb|mysqldump)\b[^;&|\n]*?\s-p)(?:'[^']*'|"(?:\\.|[^"\\])*")`)
-	guardMysqlPassURE    = lazyre.New(`(?i)(\b(?:mysql|mariadb|mysqldump)\b[^;&|\n]*?\s-p)([^\s"'&;|\)]+)`)
-	guardSshpassQRE      = lazyre.New(`(?i)(\bsshpass\b[^;&|\n]*?\s-p\s*)(?:'[^']*'|"(?:\\.|[^"\\])*")`)
-	guardSshpassURE      = lazyre.New(`(?i)(\bsshpass\b[^;&|\n]*?\s-p\s*)([^\s"'&;|\)]+)`)
-	guardCookieSingleRE  = lazyre.New(`(?i)('[^'\r\n;&|]*\bcookie\s*:\s*)[^'\r\n]+(')`)
-	guardCookieDoubleRE  = lazyre.New(`(?i)("[^"\r\n;&|]*\bcookie\s*:\s*)[^"\r\n]+(")`)
-	guardCookieUnquotRE  = lazyre.New(`(?i)(\bcookie["']?\s*:\s*)[^\r\n'"&;|]+`)
-	guardInvitePathRE    = lazyre.New(`(?i)(/(?:auth/)?(?:invite|invites|reset)/)[^\s"'?&#/]{6,}`)
-	guardUnquotedSecRE   = lazyre.New(`(?i)(` + guardRedactNamePat + `\s*[=:]\s*|(?:^|[?&\s])invite\s*=\s*|--` + guardRedactNameOrInvitePat + `(?:\s+|=))(?:(?:bearer|basic|token|negotiate|ntlm)\s+)?([^\s"'&;|\)]+)`)
-	guardWPTokenRE       = lazyre.New(`\bwp[tsda]_[A-Za-z0-9_-]{8,}`)
-	guardTruncURLPassRE  = lazyre.New("(://[^\\s/:@]+:)([^\\s/@]*[^\\s/@0-9][^\\s/@]*|[0-9]{6,})\u2026")
-	guardTruncJWTRE      = lazyre.New("\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{5,}(?:\\.[A-Za-z0-9_-]*)?\u2026")
-)
-
-func redactQuotedSecretMatch(re *lazyre.Regexp, s string) string {
-	return re.ReplaceAllStringFunc(s, func(m string) string {
-		sub := re.FindStringSubmatch(m)
-		if len(sub) < 2 {
-			return m
-		}
-		prefix := sub[1]
-		quoted := m[len(prefix):]
-		if len(quoted) <= 2 {
-			return m
-		}
-		q := quoted[:1]
-		return prefix + q + "***" + q
-	})
-}
-
-func looksLikeBase64Cred(s string) bool {
-	if strings.ContainsAny(s, "=+/") {
-		return true
-	}
-	var hasUpperAfterFirst, hasLower, hasDigit bool
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= 'A' && c <= 'Z':
-			if i > 0 {
-				hasUpperAfterFirst = true
-			}
-		case c >= 'a' && c <= 'z':
-			hasLower = true
-		case c >= '0' && c <= '9':
-			hasDigit = true
-		}
-	}
-	return (hasUpperAfterFirst && hasLower) || (hasDigit && (hasUpperAfterFirst || hasLower))
-}
-
-func looksLikeBearerToken(s string) bool {
-	if len(s) >= 12 {
-		return true
-	}
-	if strings.ContainsAny(s, "-_.+/=:") {
-		return true
-	}
-	var hasDigit, hasUpperAfterFirst bool
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= '0' && c <= '9' {
-			hasDigit = true
-		} else if i > 0 && c >= 'A' && c <= 'Z' {
-			hasUpperAfterFirst = true
-		}
-	}
-	return hasDigit || hasUpperAfterFirst
-}
-
-// redactGuardLogText scrubs credentials from command/argument/reason text
-// before writing it to guard.log while preserving command structure, rule, and
-// reason clarity.
-func redactGuardLogText(s string, known ...string) string {
-	if s == "" {
-		return s
-	}
-	for _, k := range known {
-		if len(k) >= 8 && strings.Contains(s, k) {
-			s = strings.ReplaceAll(s, k, "***")
-		}
-	}
-	s = pemKeyRE.ReplaceAllString(s, pemKeyRepl)
-	s = replaceStep(s, redactStep{urlPasswordRE, func(sub []string) string { return sub[1] + "***@" }}, nil)
-	s = guardTruncURLPassRE.ReplaceAllString(s, "${1}***\u2026")
-	s = replaceStep(s, redactStep{urlUserRE, func(sub []string) string { return blankURLUser(sub[0]) }}, nil)
-	s = replaceStep(s, redactStep{digestAuthRE, func(sub []string) string { return sub[1] + "***" }}, nil)
-	s = guardEscapedJSONRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := guardEscapedJSONRE.FindStringSubmatch(m)
-		if len(sub) < 4 || sub[2] == "" {
-			return m
-		}
-		return sub[1] + "***" + sub[3]
-	})
-	s = redactQuotedSecretMatch(guardQuotedAssignRE, s)
-	s = redactQuotedSecretMatch(guardQuotedFlagRE, s)
-	s = guardSingleFormArgRE.ReplaceAllString(s, "${1}***")
-	s = guardDoubleFormArgRE.ReplaceAllString(s, "${1}***")
-	s = guardAuthHeaderRE.ReplaceAllString(s, "${1}***")
-	s = replaceStep(s, redactStep{schemeAuthRE, func(sub []string) string { return sub[1] + "***" }}, nil)
-	s = guardBearerRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := guardBearerRE.FindStringSubmatch(m)
-		if len(sub) < 3 || !looksLikeBearerToken(sub[2]) {
-			return m
-		}
-		return sub[1] + "***"
-	})
-	s = guardBasicCredRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := guardBasicCredRE.FindStringSubmatch(m)
-		if len(sub) < 3 || !looksLikeBase64Cred(sub[2]) {
-			return m
-		}
-		return sub[1] + "***"
-	})
-	s = guardCurlUserQRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := guardCurlUserQRE.FindStringSubmatch(m)
-		if len(sub) < 4 {
-			return m
-		}
-		prefix := sub[1]
-		quoted := m[len(prefix):]
-		q := quoted[:1]
-		user := sub[2]
-		if user == "" {
-			user = sub[3]
-		}
-		return prefix + q + user + "***" + q
-	})
-	s = guardCurlUserURE.ReplaceAllString(s, "${1}${2}***")
-	s = redactQuotedSecretMatch(guardMysqlPassQRE, s)
-	s = guardMysqlPassURE.ReplaceAllString(s, "${1}***")
-	s = redactQuotedSecretMatch(guardSshpassQRE, s)
-	s = guardSshpassURE.ReplaceAllString(s, "${1}***")
-	s = guardCookieSingleRE.ReplaceAllString(s, "${1}***${2}")
-	s = guardCookieDoubleRE.ReplaceAllString(s, "${1}***${2}")
-	s = guardCookieUnquotRE.ReplaceAllString(s, "${1}***")
-	s = guardInvitePathRE.ReplaceAllString(s, "${1}***")
-	s = guardUnquotedSecRE.ReplaceAllString(s, "${1}***")
-	s = guardWPTokenRE.ReplaceAllString(s, "***")
-	s = guardTruncJWTRE.ReplaceAllString(s, "***\u2026")
-	return replaceStep(s, redactStep{tokenLikeRE, func([]string) string { return "***" }}, nil)
-}
-
 // logGuard appends one line to guard.log in the config directory: when,
 // which session, task and directory, which rule, the part that matched, and
 // the whole call that was refused (WP-860: a log that kept only the start of
@@ -669,10 +506,10 @@ func (c *cli) logGuard(in hookEventInput, mode string, h *guardHit, wait time.Du
 	e := map[string]any{"time": time.Now().UTC().Format(time.RFC3339), "session_id": in.SessionID,
 		"tool": in.ToolName, "mode": mode, "rule": h.rule, "reason": reason, "matched": matched, "what": what}
 	if len(what) > guardLogWhatMax {
-		e["what"], e["what_bytes"] = strings.ToValidUTF8(what[:guardLogWhatMax], ""), len(what)
+		e["what"], e["what_bytes"] = truncateGuardField(what, guardLogWhatMax, tok), len(what)
 	}
 	if len(matched) > guardLogWhatMax {
-		e["matched"] = strings.ToValidUTF8(matched[:guardLogWhatMax], "")
+		e["matched"] = truncateGuardField(matched, guardLogWhatMax, tok)
 	}
 	if in.Cwd != "" {
 		e["cwd"] = in.Cwd

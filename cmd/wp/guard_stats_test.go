@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -210,5 +211,90 @@ func TestRunGuardStatsCommand(t *testing.T) {
 	setupIdx := strings.Index(helpText, "\nSetup:\n")
 	if tasksIdx < 0 || setupIdx < 0 || guardIdx < tasksIdx || guardIdx > setupIdx {
 		t.Errorf("expected wp guard under Tasks: (before Setup:), got tasks=%d guard=%d setup=%d", tasksIdx, guardIdx, setupIdx)
+	}
+}
+
+// Lines an older wp wrote with a secret in clear: doctor reports them, and
+// neither doctor nor guard stats prints the secret.
+func TestGuardLogOldSecretsReportedNotPrinted(t *testing.T) {
+	t.Setenv("WAYPOINT_TOKEN", "")
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+	lines := `{"time":"` + now + `","rule":"env-change","mode":"deny","reason":"token=OLD_SECRET_1","matched":"curl -u a:OLD_SECRET_2 h","what":"x"}` + "\n"
+	old := `{"time":"2020-01-01T00:00:00Z","rule":"sudo","mode":"deny","reason":"r","matched":"m","what":"echo password=\"OLD_SECRET_3\""}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "guard.log"), []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "guard.log.1"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	(&cli{dir: dir}).checkGuardLog(func(_, name, format string, args ...any) {
+		got = append(got, name+": "+fmt.Sprintf(format, args...))
+	})
+	out := strings.Join(got, "\n")
+	if !strings.Contains(out, "guard log secrets: 2 entries") || strings.Contains(out, "OLD_SECRET") {
+		t.Errorf("doctor output:\n%s", out)
+	}
+	rep, err := readGuardStats(dir, 7, 10, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := guardStatsText(rep); rep.Total != 1 || strings.Contains(text, "OLD_SECRET") {
+		t.Errorf("guard stats (total %d):\n%s", rep.Total, text)
+	}
+}
+
+func TestGuardStatsRedactsConfiguredTokenAndDoctorChecksMalformedLines(t *testing.T) {
+	const customTok = "opaque_custom_token_without_prefix_98765"
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", dir)
+	t.Setenv("WAYPOINT_SERVER", "")
+	t.Setenv("WAYPOINT_TOKEN", customTok)
+	t.Setenv("WP_NO_UPDATE", "1")
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	logLines := strings.Join([]string{
+		`{"time":"` + now + `","rule":"sudo","mode":"deny","reason":"bad ` + customTok + `","matched":"sudo echo ` + customTok + `","what":"x"}`,
+		`password=MALFORMED_SECRET_1`,
+		`not json at all`,
+	}, "\n") + "\n"
+	rotLines := "corrupt " + customTok + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "guard.log"), []byte(logLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "guard.log.1"), []byte(rotLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// wp guard stats (text and --json) must scrub the configured token.
+	for _, args := range [][]string{
+		{"guard", "stats", "--days", "0"},
+		{"guard", "stats", "--days", "0", "--json"},
+	} {
+		var out, errb bytes.Buffer
+		if code := run(args, &out, &errb); code != 0 {
+			t.Fatalf("wp %v failed (exit %d): stdout=%q stderr=%q", args, code, out.String(), errb.String())
+		}
+		if strings.Contains(out.String(), customTok) {
+			t.Errorf("wp %v leaked configured token:\n%s", args, out.String())
+		}
+		if !strings.Contains(out.String(), "***") {
+			t.Errorf("wp %v missing redacted placeholder:\n%s", args, out.String())
+		}
+	}
+
+	// Doctor must count the valid entry with customTok plus both malformed
+	// secret lines, and skip the benign malformed line ("not json at all").
+	var got []string
+	(&cli{dir: dir}).checkGuardLog(func(_, name, format string, args ...any) {
+		got = append(got, name+": "+fmt.Sprintf(format, args...))
+	})
+	out := strings.Join(got, "\n")
+	if !strings.Contains(out, "guard log secrets: 3 entries") {
+		t.Errorf("doctor output did not count 3 secret lines (1 valid + 2 malformed):\n%s", out)
+	}
+	if strings.Contains(out, customTok) || strings.Contains(out, "MALFORMED_SECRET_1") {
+		t.Errorf("doctor output leaked secret:\n%s", out)
 	}
 }

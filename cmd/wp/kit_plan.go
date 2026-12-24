@@ -317,12 +317,18 @@ func mergeSettings(raw []byte, enabled map[string]*bool, marketplaces map[string
 		if err := json.Unmarshal(raw, &top); err != nil {
 			return nil, fmt.Errorf("settings.local.json isn't JSON: %w", err)
 		}
+		if top == nil {
+			top = map[string]json.RawMessage{}
+		}
 	}
 	setMap := func(key string, apply func(m map[string]json.RawMessage)) error {
 		m := map[string]json.RawMessage{}
 		if cur, ok := top[key]; ok {
 			if err := json.Unmarshal(cur, &m); err != nil {
 				return fmt.Errorf("settings.local.json %s isn't an object: %w", key, err)
+			}
+			if m == nil {
+				m = map[string]json.RawMessage{}
 			}
 		}
 		apply(m)
