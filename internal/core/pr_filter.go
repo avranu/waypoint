@@ -249,7 +249,10 @@ type prFiles struct {
 	// while normal code files support exact changedSince line diffing
 	// (WP-2642, audits 5492.3 and 5528.1).
 	FileChanges map[string]string `json:"file_changes,omitempty"`
-	TooLarge    bool              `json:"too_large,omitempty"`
+	// Lag: the forge's diff ref wasn't confirmed at the head, so these may be
+	// the previous head's files. They are never kept.
+	Lag      bool `json:"-"`
+	TooLarge bool `json:"too_large,omitempty"`
 }
 
 // loadCachedPRFiles populates pr's files from the head-keyed cache stored in
@@ -274,14 +277,19 @@ func (s *Service) loadCachedPRFiles(ctx context.Context, pr *PullRequest) bool {
 
 // loadPRFiles fills in the files pr touches (and its size, when the forge
 // didn't report one) from its diff at the head, read once per head and
-// kept with the pull request. A diff that can't be read leaves them
-// unknown: a paths condition then leaves the pull request out.
+// kept with the pull request, unless the diff is empty or may lag the head. A
+// diff that can't be read leaves them unknown: a paths condition then leaves
+// the pull request out.
 func (s *Service) loadPRFiles(ctx context.Context, pr *PullRequest) {
 	if pr.HeadSHA == "" || s.loadCachedPRFiles(ctx, pr) {
 		return
 	}
 	pf, ok := s.readPRFiles(ctx, pr)
 	if !ok {
+		return
+	}
+	if pf.Lag || (!pf.TooLarge && len(pf.Paths) == 0) {
+		pr.applyFiles(pf)
 		return
 	}
 	b, _ := json.Marshal(pf)
@@ -296,7 +304,7 @@ func (s *Service) loadPRFiles(ctx context.Context, pr *PullRequest) {
 }
 
 func (pr *PullRequest) applyFiles(pf prFiles) {
-	pr.tooLarge = pf.TooLarge
+	pr.tooLarge, pr.filesLag = pf.TooLarge, pf.Lag
 	if pf.TooLarge {
 		return
 	}
@@ -311,20 +319,27 @@ func (pr *PullRequest) applyFiles(pf prFiles) {
 }
 
 // readPRFiles asks the forge for the diff; false when it couldn't or the
-// forge doesn't confirm pr.HeadSHA (readDiffAtHead), whose files must never be
-// another commit's.
+// forge's head isn't pr.HeadSHA (WP-2185). A diff ref that lags that head
+// (WP-2567) still gives files, marked Lag: a rule that filters by path would
+// otherwise miss the push.
 func (s *Service) readPRFiles(ctx context.Context, pr *PullRequest) (prFiles, bool) {
-	diff, err := s.readDiffAtHead(ctx, pr, "")
+	diff, err := s.readDiffAtHead(ctx, pr, "", true)
+	lag := errors.Is(err, errPRHeadMoved)
+	if lag {
+		diff, err = s.readDiffAtHead(ctx, pr, "", false)
+	}
 	switch {
 	case errors.Is(err, errDiffTooLarge):
-		return prFiles{TooLarge: true}, true
+		return prFiles{TooLarge: true, Lag: lag}, true
 	case errors.Is(err, errPRHeadMoved):
 		return prFiles{}, false
 	case err != nil:
 		s.log.WarnContext(ctx, "read a pull request's diff for its files", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return prFiles{}, false
 	}
-	return diffFiles(diff), true
+	pf := diffFiles(diff)
+	pf.Lag = lag
+	return pf, true
 }
 
 // fileChangesMaxLines caps total per-line hashes stored in prFiles.FileChanges

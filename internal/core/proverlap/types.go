@@ -237,6 +237,17 @@ func IsActive(status string) bool {
 	return status == StatusQueued || status == StatusRunning || status == StatusApplying
 }
 
+// IsRoutineHold reports a Stage-1 hold nobody was asked about: not finished,
+// escalated or at Stage 2. An agent may clear one that has no conflict files.
+func IsRoutineHold(r *Record) bool {
+	switch r.Status {
+	case StatusDetected, StatusQueued, StatusRunning:
+		return r.Stage == StageAssess && r.RequestID == 0
+	default:
+		return false
+	}
+}
+
 // IsTerminal reports whether an overlap record has reached a final state for
 // its current head pair.
 func IsTerminal(status string) bool {

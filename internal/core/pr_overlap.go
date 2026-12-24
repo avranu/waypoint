@@ -345,10 +345,12 @@ func hasNewOverlapRelation(now, before []proverlap.RelationSignal) bool {
 	return false
 }
 
-// overlapKeptSeparate reports a reconciliation that decided the two pull
-// requests stay separate; stale cleanup resolves a row without an action.
+// overlapKeptSeparate reports a pair decided to stay separate, by a
+// reconciliation (resolved) or an agent's clearance (dismissed). Stale cleanup
+// and a person's dismissal carry no such action.
 func overlapKeptSeparate(r *prOverlapRow) bool {
-	return r.Status == proverlap.StatusResolved && r.Action == proverlap.ActionKeepSeparate
+	return r.Action == proverlap.ActionKeepSeparate &&
+		(r.Status == proverlap.StatusResolved || r.Status == proverlap.StatusDismissed)
 }
 
 // hasNewPath reports a path in now that before lacks.
@@ -598,6 +600,13 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 				return err
 			}
 			if err := evidence.matches(cur, low, high); err != nil {
+				return err
+			}
+			// Decided on the files just compared, so a later push is held
+			// against those (overlapKeptSeparate).
+			sharedJSON, _ := json.Marshal(evidence.shared)
+			if _, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET action = ?, shared_files_json = ? WHERE id = ?`,
+				proverlap.ActionKeepSeparate, string(sharedJSON), id); err != nil {
 				return err
 			}
 		}

@@ -10,11 +10,12 @@ import (
 )
 
 // overlapEvidence is what an agent's dismissal of a routine overlap hold rests
-// on (WP-2770): the two heads that were compared and the files they share,
-// none of which has a hunk conflict.
+// on (WP-2770): the two heads that were compared, the files they share, none
+// of which has a hunk conflict, and how their issues are linked.
 type overlapEvidence struct {
 	low, high *PullRequest
 	shared    []string
+	relations []proverlap.RelationSignal
 }
 
 func (e *overlapEvidence) String() string {
@@ -26,7 +27,10 @@ func (e *overlapEvidence) String() string {
 			files += fmt.Sprintf(" and %d more", n-most)
 		}
 	}
-	return fmt.Sprintf("no hunk conflict between #%d at %s and #%d at %s on %s; %s",
+	for _, r := range e.relations {
+		files += fmt.Sprintf("; %s %s %s", r.SourceIssue, r.Kind, r.TargetIssue)
+	}
+	return fmt.Sprintf("no hunk conflict found between #%d at %s and #%d at %s on %s; %s",
 		e.low.Number, short(e.low.HeadSHA), e.high.Number, short(e.high.HeadSHA), e.low.BaseRef, files)
 }
 
@@ -37,8 +41,7 @@ func overlapAgentMayClear(r *prOverlapRow) error {
 	if proverlap.IsTerminal(r.Status) && r.Status != proverlap.StatusNeedsPerson {
 		return invalid("PR overlap #%d is already %s; it holds nothing", r.ID, r.Status)
 	}
-	routine := r.Status == proverlap.StatusDetected || r.Status == proverlap.StatusQueued || r.Status == proverlap.StatusRunning
-	if !routine || r.Stage != proverlap.StageAssess || r.RequestID != 0 || overlapIsPostPushHold(r) {
+	if !proverlap.IsRoutineHold(&r.Record) || overlapIsPostPushHold(r) {
 		return forbidden("PR overlap #%d (%s/%s) is for a person to clear: agents may only clear a routine Stage-1 assessment. Ask with `wp request ask`", r.ID, r.Status, r.Stage)
 	}
 	if len(r.ConflictFiles) > 0 {
@@ -67,20 +70,20 @@ func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (
 	if err != nil {
 		return nil, err
 	}
-	ev := &overlapEvidence{low: low, high: high}
+	ev := &overlapEvidence{low: low, high: high, relations: r.Relations}
 	if err := ev.matches(r, low, high); err != nil {
 		return nil, err
 	}
 	sums, diffs := make([]proverlap.PRSummary, 2), make([]string, 2)
 	for i, pr := range []*PullRequest{low, high} {
 		dctx, cancel := context.WithTimeout(ctx, prReconcileDiffTimeout)
-		diff, err := s.readDiffAtHead(dctx, pr, pr.BaseRef)
+		diff, err := s.readDiffAtHead(dctx, pr, pr.BaseRef, true)
 		cancel()
 		if errors.Is(err, errDiffTooLarge) {
 			return nil, forbidden("PR overlap #%d can't be cleared by an agent: the diff of #%d is too large to check for conflicts. Ask a person with `wp request ask`", r.ID, pr.Number)
 		}
 		if err != nil || strings.TrimSpace(diff) == "" {
-			return nil, overlapStaleRefusal(r.ID, low.Number, fmt.Sprintf("the diff of #%d can't be read at %s", pr.Number, short(pr.HeadSHA)))
+			return nil, overlapStaleRefusal(r.ID, pr.Number, fmt.Sprintf("the diff of #%d can't be read at %s", pr.Number, short(pr.HeadSHA)))
 		}
 		sums[i], diffs[i] = prToSummary(pr), diff
 		sums[i].Files = diffFiles(diff).Paths
@@ -97,8 +100,9 @@ func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (
 func (e *overlapEvidence) matches(r *prOverlapRow, low, high *PullRequest) error {
 	if !sameSHA(r.LowHeadSHA, e.low.HeadSHA) || !sameSHA(r.HighHeadSHA, e.high.HeadSHA) ||
 		!sameSHA(low.HeadSHA, e.low.HeadSHA) || !sameSHA(high.HeadSHA, e.high.HeadSHA) ||
-		r.BaseRef != e.low.BaseRef || low.BaseRef != r.BaseRef || high.BaseRef != r.BaseRef {
-		return overlapStaleRefusal(r.ID, e.low.Number, "a head or base moved since the pair was compared")
+		r.BaseRef != e.low.BaseRef || low.BaseRef != r.BaseRef || high.BaseRef != r.BaseRef ||
+		!sameOverlapRelations(r.Relations, e.relations) {
+		return overlapStaleRefusal(r.ID, e.low.Number, "a head, base or relation changed since the pair was compared")
 	}
 	return nil
 }
@@ -107,27 +111,27 @@ func (e *overlapEvidence) matches(r *prOverlapRow, low, high *PullRequest) error
 var errPRHeadMoved = errors.New("the forge doesn't confirm the pull request's head")
 
 // readDiffAtHead reads pr's diff at pr.HeadSHA. The forge answers by pull
-// request number, so its head and diff ref are confirmed before and after: a
-// moved head (WP-2185) or a diff ref that lags the push (WP-2567) would
-// otherwise pass another commit's diff off as this one's. A base, if given,
-// must be the forge's too.
-func (s *Service) readDiffAtHead(ctx context.Context, pr *PullRequest, base string) (string, error) {
+// request number, so its head is confirmed before and after (WP-2185), and with
+// checkRef its diff ref too: one that lags the push (WP-2567) would pass the
+// previous head's diff off as this one's. A base, if given, must be the
+// forge's.
+func (s *Service) readDiffAtHead(ctx context.Context, pr *PullRequest, base string, checkRef bool) (string, error) {
 	cl, ok := s.Forges.(ForgePRs)
 	if !ok {
-		return "", errPRHeadMoved
+		return "", ErrUnsupported
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
-		return "", errPRHeadMoved
+		return "", err
 	}
-	if !s.prDiffAtHead(ctx, cl, f, pr.Repo, pr.Number, base, pr.HeadSHA, true) {
+	if !s.prDiffAtHead(ctx, cl, f, pr.Repo, pr.Number, base, pr.HeadSHA, checkRef) {
 		return "", errPRHeadMoved
 	}
 	diff, err := cl.PRDiff(ctx, f, pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef})
 	if err != nil && !errors.Is(err, errDiffTooLarge) {
 		return "", err
 	}
-	if !s.prDiffAtHead(ctx, cl, f, pr.Repo, pr.Number, base, pr.HeadSHA, true) {
+	if !s.prDiffAtHead(ctx, cl, f, pr.Repo, pr.Number, base, pr.HeadSHA, checkRef) {
 		return "", errPRHeadMoved
 	}
 	return diff, err

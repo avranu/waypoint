@@ -146,7 +146,7 @@ func formatPROverlaps(d *prDetail, list []*proverlap.Record) string {
 		switch {
 		case r.Status == proverlap.StatusNeedsPerson:
 			fmt.Fprintf(&b, "      clear hold (a person): wp pr overlaps dismiss %d -m \"reason\"\n", r.ID)
-		case proverlap.IsActive(r.Status) && r.Stage == proverlap.StageAssess && r.RequestID == 0 && len(r.ConflictFiles) == 0:
+		case proverlap.IsRoutineHold(r) && len(r.ConflictFiles) == 0:
 			fmt.Fprintf(&b, "      clear hold (a person or an agent): wp pr overlaps dismiss %d -m \"reason\"\n", r.ID)
 		}
 	}

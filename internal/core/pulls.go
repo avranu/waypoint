@@ -80,6 +80,7 @@ type PullRequest struct {
 	fileChanges    map[string]string
 	diffLines      int
 	filesKnown     bool
+	filesLag       bool // files came from a diff ref that lags the head
 	tooLarge       bool
 	headRepo       string
 	headAt         *time.Time

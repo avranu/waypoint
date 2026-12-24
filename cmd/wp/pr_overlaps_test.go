@@ -131,6 +131,7 @@ func TestPROverlapsListSaysWhoCanClearAHold(t *testing.T) {
 		want string
 	}{
 		"routine":   {&assess, "clear hold (a person or an agent): wp pr overlaps dismiss 7"},
+		"detected":  {with(func(r *proverlap.Record) { r.Status = proverlap.StatusDetected }), "clear hold (a person or an agent): wp pr overlaps dismiss 7"},
 		"escalated": {with(func(r *proverlap.Record) { r.Status = proverlap.StatusNeedsPerson }), "clear hold (a person): wp pr overlaps dismiss 7"},
 		"conflict":  {with(func(r *proverlap.Record) { r.ConflictFiles = []string{"a.go"} }), ""},
 		"stage 2":   {with(func(r *proverlap.Record) { r.Status, r.Stage = proverlap.StatusApplying, proverlap.StageApply }), ""},

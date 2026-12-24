@@ -72,7 +72,7 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		return nil, nil
 	}
 
-	s.loadPRFiles(ctx, pr)
+	s.loadOverlapFiles(ctx, pr)
 
 	var detected []*PROverlap
 	now := s.now()
@@ -122,7 +122,7 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 			}
 		}
 
-		s.loadPRFiles(ctx, sib)
+		s.loadOverlapFiles(ctx, sib)
 		sumA := prToSummary(low)
 		sumB := prToSummary(high)
 
@@ -145,7 +145,8 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 			var okA, okB bool
 			diffA, okA = s.readPRDiffForOverlap(ctx, low)
 			diffB, okB = s.readPRDiffForOverlap(ctx, high)
-			if !okA || !okB {
+			// Both change a shared file, so an empty diff is no answer either.
+			if !okA || !okB || strings.TrimSpace(diffA) == "" || strings.TrimSpace(diffB) == "" {
 				// Never treat a transient forge diff error as "confirmed zero hunk
 				// conflicts": doing so would downgrade an existing conflict record
 				// or advance a dismissed row's head SHAs and permanently skip new
@@ -219,13 +220,22 @@ func prToSummary(pr *PullRequest) proverlap.PRSummary {
 	}
 }
 
+// loadOverlapFiles is loadPRFiles without files that may be another head's:
+// a pair is never compared, resolved or moved to new heads on those.
+func (s *Service) loadOverlapFiles(ctx context.Context, pr *PullRequest) {
+	s.loadPRFiles(ctx, pr)
+	if pr.filesLag {
+		pr.files, pr.filesKnown = nil, false
+	}
+}
+
 func (s *Service) readPRDiffForOverlap(ctx context.Context, pr *PullRequest) (string, bool) {
 	if _, ok := s.Forges.(ForgePRs); !ok {
 		return "", true
 	}
 	dctx, cancel := context.WithTimeout(ctx, prReconcileDiffTimeout)
 	defer cancel()
-	diff, err := s.readDiffAtHead(dctx, pr, "")
+	diff, err := s.readDiffAtHead(dctx, pr, "", true)
 	return diff, err == nil
 }
 
@@ -421,13 +431,23 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		newRels := hasNewOverlapRelation(sig.Relations, cur.Relations)
 		relsChanged := newRels || hasNewOverlapRelation(cur.Relations, sig.Relations)
 
-		// updateKeptSeparate moves a keep_separate row to the current heads and
-		// relations. Its shared and conflicting files stay the ones the decision
-		// weighed: later pushes are compared with those.
+		// An open pull request with no files may be a diff the forge hasn't
+		// made yet, so it proves nothing about a decided pair.
+		filesKnown := low.filesKnown && high.filesKnown && len(low.files) > 0 && len(high.files) > 0
+
+		// updateKeptSeparate moves a decided row to the current heads and
+		// relations. Its shared files stay the ones the decision weighed: later
+		// pushes are compared with those. A conflict that is gone is dropped,
+		// so its return counts as new.
 		updateKeptSeparate := func() error {
+			conflicts, _ := json.Marshal(cur.ConflictFiles)
+			if filesKnown {
+				conflicts = conflictJSON
+			}
 			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
-				SET low_head_sha = ?, high_head_sha = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?
-				WHERE id = ?`, low.HeadSHA, high.HeadSHA, string(relsJSON), sugParent, now, cur.ID)
+				SET low_head_sha = ?, high_head_sha = ?, conflict_files_json = ?, relations_json = ?,
+				    suggested_parent_pr_id = ?, updated_at = ?
+				WHERE id = ?`, low.HeadSHA, high.HeadSHA, string(conflicts), string(relsJSON), sugParent, now, cur.ID)
 			return err
 		}
 
@@ -470,8 +490,8 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			reopenStale := cur.Status == proverlap.StatusResolved && cur.Action != proverlap.ActionKeepSeparate
 			reassessQueued := cur.Status == proverlap.StatusQueued &&
 				(newRels || (sig.SuggestedParentID != 0 && sig.SuggestedParentID != cur.SuggestedParentPRID))
-			reassessNewRel := newRels && (cur.Status == proverlap.StatusResolved || cur.Status == proverlap.StatusFailed)
-			reassessForced := forceRecheck && (cur.Status == proverlap.StatusFailed || cur.Status == proverlap.StatusDetected || cur.Status == proverlap.StatusQueued || cur.Status == proverlap.StatusResolved)
+			reassessNewRel := newRels && (overlapKeptSeparate(cur) || cur.Status == proverlap.StatusResolved || cur.Status == proverlap.StatusFailed)
+			reassessForced := forceRecheck && (overlapKeptSeparate(cur) || cur.Status == proverlap.StatusFailed || cur.Status == proverlap.StatusDetected || cur.Status == proverlap.StatusQueued || cur.Status == proverlap.StatusResolved)
 			if reopenStale || reassessQueued || reassessNewRel || reassessForced {
 				if cur.Status == proverlap.StatusQueued && cur.RunnerJobID != 0 {
 					staleJobToCancel = cur.RunnerJobID
@@ -518,12 +538,12 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		}
 
 		// Heads (or the shared base) changed since last recorded overlap.
-		filesKnown := low.filesKnown && high.filesKnown
+		keptSeparate := overlapKeptSeparate(cur)
 		switch cur.Status {
-		case proverlap.StatusResolved:
+		case proverlap.StatusResolved, proverlap.StatusDismissed:
 			// A keep_separate decision outlives pushes until the pair has
 			// something it didn't weigh (WP-2770).
-			if overlapKeptSeparate(cur) && !forceRecheck && cur.BaseRef == low.BaseRef && !newRels &&
+			if keptSeparate && !forceRecheck && cur.BaseRef == low.BaseRef && !newRels &&
 				!hasNewPath(sig.SharedFiles, cur.SharedFiles) && !hasNewPath(sig.ConflictFiles, cur.ConflictFiles) {
 				if !filesKnown {
 					// Stay at the heads last compared, so a later sweep or
@@ -531,6 +551,17 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 					return nil
 				}
 				return updateKeptSeparate()
+			}
+			// A person's dismissal stands unless brand-new hunk conflicts emerged.
+			if cur.Status == proverlap.StatusDismissed && !keptSeparate && !forceRecheck &&
+				(len(sig.ConflictFiles) == 0 || len(cur.ConflictFiles) > 0) {
+				if !filesKnown {
+					return nil // as for keep_separate
+				}
+				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
+					SET low_head_sha = ?, high_head_sha = ?, base_ref = ?, updated_at = ?
+					WHERE id = ?`, low.HeadSHA, high.HeadSHA, low.BaseRef, now, cur.ID)
+				return err
 			}
 		case proverlap.StatusRunning, proverlap.StatusApplying:
 			// A Stage-2 apply no runner has claimed (queued, or deferred with
@@ -588,17 +619,6 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 					string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
 				return err
 			}
-		case proverlap.StatusDismissed:
-			// Respect dismissal unless brand-new hunk conflicts emerged.
-			if !forceRecheck && (len(sig.ConflictFiles) == 0 || len(cur.ConflictFiles) > 0) {
-				if !filesKnown {
-					return nil // as for keep_separate
-				}
-				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
-					SET low_head_sha = ?, high_head_sha = ?, base_ref = ?, updated_at = ?
-					WHERE id = ?`, low.HeadSHA, high.HeadSHA, low.BaseRef, now, cur.ID)
-				return err
-			}
 		case proverlap.StatusQueued:
 			if cur.RunnerJobID != 0 {
 				staleJobToCancel = cur.RunnerJobID
@@ -608,7 +628,7 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		// Reset for fresh heads.
 		_, err = t.ExecContext(ctx, `UPDATE pr_overlaps
 			SET base_ref = ?, low_head_sha = ?, high_head_sha = ?,
-			    status = ?, stage = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
+			    status = ?, stage = ?, action = '', severity = ?, reasons_json = ?, shared_files_json = ?,
 			    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?,
 			    runner_job_id = NULL, target_pr_id = NULL, next_retry_at = NULL,
 			    attempts = 0, resolved_at = NULL, updated_at = ?
