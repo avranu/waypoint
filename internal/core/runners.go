@@ -42,10 +42,11 @@ var runnerCLIs = []string{"claude", "codex", "opencode", "cursor", "antigravity"
 
 // RunnerCLI is an agent CLI found on a runner's machine.
 type RunnerCLI struct {
-	Name     string `json:"name"`
-	Version  string `json:"version,omitempty"`
-	SignedIn *bool  `json:"signed_in"` // nil: the CLI can't say
-	Detail   string `json:"detail,omitempty"`
+	Name     string        `json:"name"`
+	Version  string        `json:"version,omitempty"`
+	SignedIn *bool         `json:"signed_in"` // nil: the CLI can't say
+	Detail   string        `json:"detail,omitempty"`
+	Models   []RunnerModel `json:"models,omitempty"`
 }
 
 // Runner is one machine's `wp runner`.
@@ -76,17 +77,19 @@ type Runner struct {
 
 // RunnerRegistration is what a runner reports about itself.
 type RunnerRegistration struct {
-	Name        string      `json:"name"`
-	Hostname    string      `json:"hostname"`
-	OS          string      `json:"os"`
-	Arch        string      `json:"arch"`
-	Version     string      `json:"version"`
-	Labels      []string    `json:"labels"`
-	AllowedDirs []string    `json:"allowed_dirs"`
-	WorkDir     string      `json:"work_dir,omitempty"`
-	CLIs        []RunnerCLI `json:"clis"`
-	Features    []string    `json:"features"`
-	MaxJobs     int         `json:"max_jobs"`
+	Name        string          `json:"name"`
+	Hostname    string          `json:"hostname"`
+	OS          string          `json:"os"`
+	Arch        string          `json:"arch"`
+	Version     string          `json:"version"`
+	Labels      []string        `json:"labels"`
+	AllowedDirs []string        `json:"allowed_dirs"`
+	WorkDir     string          `json:"work_dir,omitempty"`
+	CLIs        []RunnerCLI     `json:"clis"`
+	Features    []string        `json:"features"`
+	MaxJobs     int             `json:"max_jobs"`
+	T3Models    []RunnerT3Model `json:"t3_models,omitempty"`
+	ModelRates  []ModelPrice    `json:"model_rates,omitempty"`
 }
 
 // Features a runner's wp may report at registration.
@@ -362,7 +365,22 @@ func (r *RunnerRegistration) clean() error {
 		if !slices.Contains(runnerCLIs, c.Name) || slices.ContainsFunc(clis, func(k RunnerCLI) bool { return k.Name == c.Name }) {
 			continue
 		}
-		clis = append(clis, RunnerCLI{Name: c.Name, Version: cleanWord(c.Version, 80), SignedIn: c.SignedIn, Detail: cleanWord(c.Detail, 200)})
+		var models []RunnerModel
+		if len(c.Models) > 0 {
+			seenM := map[string]bool{}
+			for _, m := range c.Models {
+				id := strings.TrimSpace(m.ID)
+				if id == "" || len(id) > 120 || !modelRE.MatchString(id) || seenM[id] {
+					continue
+				}
+				seenM[id] = true
+				models = append(models, RunnerModel{ID: id, Label: cleanWord(m.Label, 120), Default: m.Default})
+				if len(models) >= 64 {
+					break
+				}
+			}
+		}
+		clis = append(clis, RunnerCLI{Name: c.Name, Version: cleanWord(c.Version, 80), SignedIn: c.SignedIn, Detail: cleanWord(c.Detail, 200), Models: models})
 	}
 	r.CLIs = clis
 	feats := []string{}
@@ -474,6 +492,10 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 				return err
 			}
 			id, _ = res.LastInsertId()
+			// Defensively drop any stale rows if SQLite reused a removed runner ID.
+			if _, err := t.ExecContext(ctx, `DELETE FROM discovered_models WHERE runner_id = ?`, id); err != nil {
+				return err
+			}
 		case err != nil:
 			return err
 		default:
@@ -482,6 +504,14 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 				return err
 			}
 		}
+		var t3Ptr *[]RunnerT3Model
+		if reg.T3Models != nil {
+			m := reg.T3Models
+			t3Ptr = &m
+		}
+		if err := s.recordRunnerDiscoveryTx(ctx, t, id, reg.CLIs, t3Ptr, now); err != nil {
+			return err
+		}
 		if !wasOnline {
 			t.emit(runnerStatus(id, reg.Name, actor.User.ID, true))
 		}
@@ -489,6 +519,11 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(reg.ModelRates) > 0 && actor.IsAdmin() {
+		if _, err := s.upsertAutoModelPrices(ctx, "runner", reg.ModelRates); err != nil && ctx.Err() == nil {
+			s.log.WarnContext(ctx, "sync runner model rates", "runner", id, "err", err)
+		}
 	}
 	s.clearCapacity(id)
 	s.releaseDrainLease(actor.User.ID, id)
@@ -585,6 +620,9 @@ func (s *Service) DeleteRunner(ctx context.Context, actor *Actor, id int64) erro
 				return err
 			}
 		}
+		if _, err := t.ExecContext(ctx, `DELETE FROM discovered_models WHERE runner_id = ?`, id); err != nil {
+			return err
+		}
 		if _, err := t.ExecContext(ctx, `DELETE FROM runners WHERE id = ?`, id); err != nil {
 			return err
 		}
@@ -628,6 +666,10 @@ type RunnerPoll struct {
 	// WantDrain says the runner has an updated wp on disk past its wait and is
 	// asking to stop taking new jobs until its running work finishes (WP-2154).
 	WantDrain bool `json:"want_drain,omitempty"`
+	// T3Models re-reports the runner's live T3 Code model manifest when changed (WP-2677).
+	T3Models *[]RunnerT3Model `json:"t3_models,omitempty"`
+	// ModelRates reports discovered model pricing rates when changed (WP-2677).
+	ModelRates []ModelPrice `json:"model_rates,omitempty"`
 }
 
 // RunnerWork is what a poll returns: a job to start, and jobs to kill.
@@ -877,14 +919,21 @@ func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in Ru
 	now := s.nowMS()
 	var failedLost bool
 	err := s.write(ctx, actor, func(t *tx) error {
+		var cleanedCLIs []RunnerCLI
 		if in.CLIs != nil {
 			var reg RunnerRegistration
 			reg.Name, reg.CLIs = "x", *in.CLIs
 			if err := reg.clean(); err != nil {
 				return err
 			}
+			cleanedCLIs = reg.CLIs
 			b, _ := json.Marshal(reg.CLIs)
 			if _, err := t.ExecContext(ctx, `UPDATE runners SET clis = ? WHERE id = ?`, string(b), r.ID); err != nil {
+				return err
+			}
+		}
+		if cleanedCLIs != nil || in.T3Models != nil {
+			if err := s.recordRunnerDiscoveryTx(ctx, t, r.ID, cleanedCLIs, in.T3Models, now); err != nil {
 				return err
 			}
 		}
@@ -931,8 +980,15 @@ func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in Ru
 		failedLost = len(lost) > 0
 		return nil
 	})
-	if err == nil && failedLost {
-		s.kickRunners()
+	if err == nil {
+		if len(in.ModelRates) > 0 && actor.IsAdmin() {
+			if _, err := s.upsertAutoModelPrices(ctx, "runner", in.ModelRates); err != nil && ctx.Err() == nil {
+				s.log.WarnContext(ctx, "sync runner model rates", "runner", r.ID, "err", err)
+			}
+		}
+		if failedLost {
+			s.kickRunners()
+		}
 	}
 	return err
 }

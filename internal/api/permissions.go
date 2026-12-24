@@ -348,6 +348,7 @@ var routePermissions = map[string]core.Permission{
 	"GET /api/v1/autopilot/text":                    core.PermAgentsRead,
 	"GET /api/v1/autopilot/review-models":           core.PermAgentsRead,
 	"GET /api/v1/autopilot/models":                  core.PermAgentsRead,
+	"GET /api/v1/models/catalog":                    core.PermAgentsRead,
 	"GET /api/v1/projects/{key}/autopilot-text":     core.PermAgentsRead,
 	"GET /api/v1/stalled-jobs/policy":               core.PermAgentsRead,
 	"GET /api/v1/projects/{key}/stalled-jobs":       core.PermAgentsRead,

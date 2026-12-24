@@ -1378,7 +1378,7 @@ func (s *Service) roundHasActiveModelSibling(ctx context.Context, a *CodeAudit, 
 // confirmed Haiku panel leads, so advanceAuditNow does not skip it over an
 // already-done sibling that finished without those leads (WP-2391, WP-2514).
 func (s *Service) isPanelSynthesizerSlot(ctx context.Context, a *CodeAudit, m AgentModel) bool {
-	return a != nil && slices.Contains(localAuditFallbackCandidates, m) && a.Slot == len(a.chain)-1 && fellBack(a) &&
+	return a != nil && (slices.Contains(localAuditFallbackCandidates, m) || isAntigravitySonnetModel(m)) && a.Slot == len(a.chain)-1 && fellBack(a) &&
 		s.auditHasUnansweredConfirmedLeads(ctx, a) && !s.roundHasActiveModelSibling(ctx, a, auditModelName(m))
 }
 
@@ -1415,7 +1415,7 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 	now := s.now()
 	var chosen AgentModel
 	found := false
-	for _, cand := range localAuditFallbackCandidates {
+	for _, cand := range s.localAuditCandidates(ctx, a.ownerID) {
 		if cand.CLI == claudeCLI && last.Outcome == "spent" && isClaudeModel(last.Model) {
 			continue
 		}
