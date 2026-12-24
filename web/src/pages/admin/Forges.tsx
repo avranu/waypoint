@@ -56,23 +56,24 @@ export function ForgesTab() {
     mutationFn: async (v: { forge: Forge; repos: string[]; skip: string[]; enable: boolean }) => {
       const r =
         v.repos.length || v.skip.length
-          ? await api.post<{ added: number }>(`/forges/${v.forge.id}/discover`, {
+          ? await api.post<{ added: number; failed: string[] | null }>(`/forges/${v.forge.id}/discover`, {
               repos: v.repos,
               skip: v.skip,
             })
-          : { added: 0 }
+          : { added: 0, failed: null }
       if (v.enable) await api.patch<Forge>(`/forges/${v.forge.id}`, { auto_projects: true })
       return r
     },
     onSuccess: (r, v) => {
       setPicking(null)
-      toast(
-        r.added
-          ? `Attached ${r.added} new ${r.added === 1 ? 'repository' : 'repositories'} from ${v.forge.name}`
-          : v.enable
-            ? `Automatic projects are on for ${v.forge.name}`
-            : `No new repositories on ${v.forge.name}`,
-      )
+      if (r.failed)
+        toast(`Couldn't attach from ${v.forge.name}: ${r.failed.join('; ')}`, { kind: 'error' })
+      if (r.added)
+        toast(
+          `Attached ${r.added} new ${r.added === 1 ? 'repository' : 'repositories'} from ${v.forge.name}`,
+        )
+      else if (v.enable) toast(`Automatic projects are on for ${v.forge.name}`)
+      else if (!r.failed) toast(`No new repositories on ${v.forge.name}`)
     },
     onError: toastError,
     onSettled: () => {

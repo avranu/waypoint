@@ -45,7 +45,7 @@ func TestReposFollowedAcrossRenamesAndTransfers(t *testing.T) {
 	mem.groups["acme"], mem.groups["ops"] = true, true
 	mem.repos[fj.ID] = []ForgeRepo{{ID: 7, Path: "acme/infra", Group: true}}
 	mem.issues[mk(fj, "acme/infra")] = []ForgeItem{{Number: 1, Title: "Rotate the CA", State: "open", URL: "https://git.example.com/acme/infra/issues/1"}}
-	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil {
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	e.s.Wait()
@@ -159,7 +159,7 @@ func TestMoveProjectRepoTakesOverTheDuplicate(t *testing.T) {
 	mem.issues[mk(fj, "ops/infra")] = []ForgeItem{{Number: 1, Title: "Rotate the CA", State: "open", URL: "https://git.example.com/ops/infra/issues/1"}}
 	delete(mem.issues, mk(fj, "acme/infra"))
 	mem.mu.Unlock()
-	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil {
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	e.s.Wait()
@@ -200,7 +200,7 @@ func TestMoveProjectRepoTakesOverTheDuplicate(t *testing.T) {
 	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "ops/other", MoveOptions{}); err == nil || !strings.Contains(err.Error(), "another repository") {
 		t.Errorf("moved onto another repo: %v", err)
 	}
-	if n, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil || n != 0 {
+	if n, _, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil || n != 0 {
 		t.Errorf("rediscover = %d, %v", n, err)
 	}
 	e.s.Wait()

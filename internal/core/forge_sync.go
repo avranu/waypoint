@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -541,18 +542,38 @@ func (s *Service) ensureRepoProjectWith(ctx context.Context, f *Forge, repo stri
 		}
 	}
 	var projectID int64
-	discard := func() {} // deletes the project made here
+	// The projects made here, parents first. Unless the repo gets linked they
+	// are deleted again, or a retry would leave them behind.
+	var made []*Project
+	var admin *Actor
+	linked := false
+	unlockTree := func() {}
+	defer func() {
+		defer unlockTree() // only once the parents are settled
+		if linked {
+			return
+		}
+		for _, p := range slices.Backward(made) {
+			if err := s.DeleteProject(context.WithoutCancel(ctx), admin, p.Key); err != nil {
+				s.log.WarnContext(ctx, "delete project left without its repo", "project", p.Key, "repo", repo, "err", err)
+			}
+		}
+	}()
 	err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM project_repos WHERE lower(repo) = lower(?) ORDER BY sync_issues DESC, id LIMIT 1`, repo).Scan(&projectID)
 	mirror := err == nil
 	if errors.Is(err, sql.ErrNoRows) {
-		admin, err := s.forgeAdmin(ctx, f)
+		admin, err = s.forgeAdmin(ctx, f)
 		if err != nil {
 			return err
 		}
 		ns, name := repoNamespace(repo)
 		in := ProjectInput{Name: &name}
 		if ns != "" && s.namespaceIsGroup(ctx, f, ns, group) {
-			parent, err := s.namespaceProject(ctx, admin, f, ns)
+			// Held until this returns, so no other repo nests under a parent
+			// that may yet be deleted.
+			root, _, _ := strings.Cut(strings.ToLower(ns), "/")
+			unlockTree = forgeLocks.lock("nstree|" + root)
+			parent, err := s.namespaceProject(ctx, admin, f, ns, &made)
 			if err != nil {
 				return err
 			}
@@ -563,11 +584,7 @@ func (s *Service) ensureRepoProjectWith(ctx context.Context, f *Forge, repo stri
 			return err
 		}
 		projectID = p.ID
-		discard = func() {
-			if err := s.DeleteProject(context.WithoutCancel(ctx), admin, p.Key); err != nil {
-				s.log.WarnContext(ctx, "delete project left without its repo", "project", p.Key, "repo", repo, "err", err)
-			}
-		}
+		made = append(made, p)
 	} else if err != nil {
 		return err
 	}
@@ -593,15 +610,15 @@ func (s *Service) ensureRepoProjectWith(ctx context.Context, f *Forge, repo stri
 			}
 			return nil
 		}); err != nil {
-			// Nothing was linked, so a retry would make a second project.
-			discard()
 			return err
 		}
+		linked = true
 	} else {
 		if _, err := s.db.W.ExecContext(ctx, `INSERT INTO project_repos(project_id, forge_id, repo, forge_repo_id, sync_issues, post_comments, bots, created_at) VALUES (?,?,?,?,?,?,?,?)
 			ON CONFLICT(project_id, forge_id, repo) DO NOTHING`, projectID, f.ID, repo, id, on, on, on, s.nowMS()); err != nil {
 			return err
 		}
+		linked = true
 		if !mirror {
 			if err := s.db.W.QueryRowContext(ctx, `SELECT id FROM project_repos WHERE project_id = ? AND forge_id = ? AND repo = ?`, projectID, f.ID, repo).Scan(&repoID); err != nil {
 				return err
@@ -645,8 +662,9 @@ func (s *Service) namespaceIsGroup(ctx context.Context, f *Forge, ns string, hin
 
 // namespaceProject is the project standing for an organisation or group,
 // made the first time it's needed and shared by every forge. GitLab
-// subgroups nest under their parent group's project.
-func (s *Service) namespaceProject(ctx context.Context, admin *Actor, f *Forge, ns string) (*Project, error) {
+// subgroups nest under their parent group's project. The projects it creates
+// are added to made (when not nil), parents first, even if it then fails.
+func (s *Service) namespaceProject(ctx context.Context, admin *Actor, f *Forge, ns string, made *[]*Project) (*Project, error) {
 	unlock := forgeLocks.lock("ns|" + strings.ToLower(ns))
 	defer unlock()
 	var id int64
@@ -659,7 +677,7 @@ func (s *Service) namespaceProject(ctx context.Context, admin *Actor, f *Forge, 
 	parentNS, name := repoNamespace(ns)
 	in := ProjectInput{Name: &name}
 	if parentNS != "" {
-		parent, err := s.namespaceProject(ctx, admin, f, parentNS)
+		parent, err := s.namespaceProject(ctx, admin, f, parentNS, made)
 		if err != nil {
 			return nil, err
 		}
@@ -668,6 +686,9 @@ func (s *Service) namespaceProject(ctx context.Context, admin *Actor, f *Forge, 
 	p, err := s.CreateProject(ctx, admin, in)
 	if err != nil {
 		return nil, err
+	}
+	if made != nil {
+		*made = append(*made, p)
 	}
 	if _, err := s.db.W.ExecContext(ctx, `INSERT OR IGNORE INTO forge_namespaces(namespace, project_id) VALUES (?, ?)`, ns, p.ID); err != nil {
 		return nil, err
@@ -763,19 +784,21 @@ func (s *Service) UnignoreRepo(ctx context.Context, actor *Actor, forgeID int64,
 // DiscoverRepos attaches every non-ignored repo the forge's token can see, or
 // only those pick names (clearing ignores on ignored repos explicitly listed
 // in pick.Repos), creating projects as needed (admins). It returns how many
-// repos were new. It fails if an ignored repo it was to offer again couldn't
-// be attached, which leaves that repo ignored.
-func (s *Service) DiscoverRepos(ctx context.Context, actor *Actor, forgeID int64, pick *RepoPick) (int, error) {
+// repos were new and, for each it couldn't attach, "repo (why)". Each repo is
+// attached on its own: one failing undoes neither the others nor the skips,
+// and an ignored one stays ignored. An error means nothing was skipped or
+// attached.
+func (s *Service) DiscoverRepos(ctx context.Context, actor *Actor, forgeID int64, pick *RepoPick) (added int, failed []string, err error) {
 	f, err := s.discoverForge(ctx, actor, forgeID)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if pick == nil {
 		return s.discoverRepos(ctx, f)
 	}
 	pending, ignored, err := s.listRepos(ctx, f, true)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	want := func(list []string) map[string]bool {
 		m := map[string]bool{}
@@ -809,15 +832,12 @@ func (s *Service) DiscoverRepos(ctx context.Context, actor *Actor, forgeID int64
 			return nil
 		})
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
-	added, _ := s.attachRepos(ctx, f, picked, nil)
-	again, failed := s.attachRepos(ctx, f, unignored, actor)
-	if len(failed) > 0 {
-		return 0, invalid("couldn't offer again: %s", strings.Join(failed, "; "))
-	}
-	return added + again, nil
+	added, failed = s.attachRepos(ctx, f, picked, nil)
+	again, failedAgain := s.attachRepos(ctx, f, unignored, actor)
+	return added + again, append(failed, failedAgain...), nil
 }
 
 // discoverForge is adminForge for calls that list the forge's repositories.
@@ -832,13 +852,13 @@ func (s *Service) discoverForge(ctx context.Context, actor *Actor, forgeID int64
 	return f, nil
 }
 
-func (s *Service) discoverRepos(ctx context.Context, f *Forge) (int, error) {
+func (s *Service) discoverRepos(ctx context.Context, f *Forge) (int, []string, error) {
 	repos, err := s.pendingRepos(ctx, f, true)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	added, _ := s.attachRepos(ctx, f, repos, nil)
-	return added, nil
+	added, failed := s.attachRepos(ctx, f, repos, nil)
+	return added, failed, nil
 }
 
 // pendingRepos lists the forge's repos that aren't attached on it yet and
@@ -887,12 +907,26 @@ func (s *Service) attachRepos(ctx context.Context, f *Forge, repos []ForgeRepo, 
 		g := r.Group
 		if err := s.ensureRepoProjectWith(ctx, f, r.Path, r.ID, &g, unignoreBy); err != nil {
 			s.log.WarnContext(ctx, "auto project", "forge", f.Name, "repo", r.Path, "err", err)
-			failed = append(failed, r.Path+" ("+PublicError(err)+")")
+			failed = append(failed, r.Path+" ("+attachReason(err)+")")
 			continue
 		}
 		added++
 	}
 	return added, failed
+}
+
+// attachReason is why a repo couldn't be attached, as told to an admin: a
+// refusal in its own words. Attaching asks the forge for nothing that can fail
+// it, so anything else is ours, and its details stay in the log.
+func attachReason(err error) string {
+	var ie *InvalidError
+	switch {
+	case errors.As(err, &ie):
+		return ie.Msg
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrConflict), errors.Is(err, ErrNotFound):
+		return err.Error()
+	}
+	return "internal error; see the server log"
 }
 
 type apiComment struct {
