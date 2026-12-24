@@ -105,3 +105,82 @@ func TestScoutAttributionFollowsTheParentSessionsTask(t *testing.T) {
 		t.Errorf("messages on no task = %v, want 19 (12 earlier + 7 past runGrace)", got)
 	}
 }
+
+// A session may only attribute to a distinct parent session belonging to the
+// same user on the same machine: cross-user scout:<other-cli> claims are
+// rejected at hook ingest AND ignored during admin who=all queries (5946.4).
+func TestScoutAttributionRejectsCrossUserAndSelfParentClaims(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	bob := e.user("bob", false)
+	alpha := e.project(e.me, "Alpha", "kanban")
+	aliceTask := e.issue(e.me, IssueInput{Project: alpha.Key, Title: "Alice task"})
+
+	aliceAg := agentActor(e.me, "anthropic/claude-code")
+	bobAg := agentActor(bob, "anthropic/claude-code")
+
+	startFor := func(ag *Actor, cli, spawnedBy string) int64 {
+		t.Helper()
+		res, err := e.s.SessionHook(e.ctx, ag, []HookEvent{hook("box", cli, "SessionStart", func(h *HookEvent) {
+			h.Source, h.SpawnedBy = "startup", spawnedBy
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Session
+	}
+
+	aliceParent := startFor(aliceAg, "alice-parent", "")
+	e.run(aliceParent, aliceTask.ID, e.hour(-1), 0)
+
+	// 1. Bob attempts to claim Alice's parent session via SessionHook:
+	// touchSession must drop the cross-user spawned_by claim.
+	bobSpoof := startFor(bobAg, "bob-spoof", ScoutSpawnedByPrefix+"alice-parent")
+	var stored string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT spawned_by FROM agent_sessions WHERE id = ?`, bobSpoof).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "" {
+		t.Errorf("cross-user spawned_by persisted as %q, want empty", stored)
+	}
+
+	// Self-claim and empty parent claim are also dropped.
+	selfSess := startFor(aliceAg, "self-cli", ScoutSpawnedByPrefix+"self-cli")
+	emptySess := startFor(aliceAg, "empty-cli", ScoutSpawnedByPrefix)
+	for name, id := range map[string]int64{"self": selfSess, "empty": emptySess} {
+		var sp string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT spawned_by FROM agent_sessions WHERE id = ?`, id).Scan(&sp); err != nil {
+			t.Fatal(err)
+		}
+		if sp != "" {
+			t.Errorf("%s spawned_by persisted as %q, want empty", name, sp)
+		}
+	}
+
+	// 2. Even if a pre-existing DB row already carries a cross-user
+	// scout:<alice-parent> value (or Bob creates a dummy session sharing the
+	// same cli_id without a run), admin who=all must NOT attribute Bob's usage
+	// to Alice's task.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET spawned_by = ? WHERE id = ?`,
+		ScoutSpawnedByPrefix+"alice-parent", bobSpoof); err != nil {
+		t.Fatal(err)
+	}
+	startFor(bobAg, "alice-parent", "") // Bob's own session with the same cli_id, no task
+
+	const model = "claude-haiku-5-5"
+	e.ingest(bob, "b1", "box", UsageChunk{Messages: []UsageMessageRow{
+		msg(e.hour(0), "bob-spoof", "acme/web", model, "main", 6, 1000, 100, 0, 0, 0),
+	}})
+	// Legitimate same-user scout for Alice still attributes to aliceTask.
+	startFor(aliceAg, "alice-scout", ScoutSpawnedByPrefix+"alice-parent")
+	e.ingest(e.me, "a1", "box", UsageChunk{Messages: []UsageMessageRow{
+		msg(e.hour(0), "alice-scout", "acme/web", model, "main", 2, 1000, 100, 0, 0, 0),
+	}})
+
+	trends := e.trends(e.admin, UsageQuery{User: "all"})
+	if r := taskRow(trends, aliceTask.Key); r == nil || float64(r.Messages) != 2 {
+		t.Errorf("who=all %s row = %+v, want only Alice's 2 messages (not Bob's 6)", aliceTask.Key, r)
+	}
+	if got := float64(trends.NoTask.Messages); got != 6 {
+		t.Errorf("who=all NoTask messages = %v, want Bob's 6", got)
+	}
+}
