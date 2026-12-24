@@ -509,6 +509,33 @@ func (s *Service) activeEscalation(ctx context.Context, q queryer, now time.Time
 	}, true, nil
 }
 
+// resolveEscalationTargetModel resolves a bare non-native Claude family alias
+// (e.g. "fable", "mythos", with optional bracket suffix like "fable[1m]") via
+// the model registry at claim time so configuring claude/fable automatically
+// tracks newly observed Fable versions with zero code changes (WP-2677,
+// WP-2723). Native Claude CLI aliases ("sonnet", "opus", "haiku") stay bare so
+// Claude Code resolves them natively.
+func (s *Service) resolveEscalationTargetModel(ctx context.Context, cli, model string) string {
+	if cli != claudeCLI {
+		return model
+	}
+	base, rest, hasBracket := strings.Cut(strings.TrimSpace(model), "[")
+	low := strings.ToLower(strings.TrimSpace(base))
+	switch low {
+	case "", "sonnet", "opus", "haiku":
+		return model
+	}
+	if key := normalizeAliasKey(low); key != "" {
+		if latest := s.CurrentModelAlias(ctx, key); latest != "" && strings.HasPrefix(latest, "claude-") {
+			if hasBracket {
+				return latest + "[" + rest
+			}
+			return latest
+		}
+	}
+	return model
+}
+
 // escalateClaim raises a claimed complex Claude job under the active runtime
 // escalation setting (activeEscalation) and returns the input and CLI it runs
 // with. Cross-CLI targets require the claiming runner to have the target CLI
@@ -524,6 +551,7 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 	if !ok || j.cli != claudeCLI || !slices.Contains(r.Features, FeatureEscalatedModel) {
 		return j.input, j.cli, nil
 	}
+	target.model = s.resolveEscalationTargetModel(ctx, target.cli, target.model)
 	var in jobEscalation
 	if json.Unmarshal([]byte(j.input), &in) != nil || in.Complex == "" {
 		return j.input, j.cli, nil

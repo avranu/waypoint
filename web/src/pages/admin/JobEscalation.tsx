@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RotateCcw } from 'lucide-react'
 import { q } from '@/lib/queries'
@@ -12,11 +12,39 @@ import { Field, Input, Select } from '@/components/ui/input'
 import { Badge, LoadError, Section, Skeleton } from '@/components/ui/misc'
 import { toast, toastError } from '@/components/ui/toast'
 
-const PRESET_TARGETS = [
-  { label: 'Antigravity Neon', target: 'antigravity/gemini-4-neon-high', effort: 'high' },
-  { label: 'Antigravity Sonnet', target: 'antigravity/claude-sonnet-5-5-high', effort: 'high' },
-  { label: 'Claude Sonnet', target: 'claude/sonnet', effort: '' },
-]
+const FALLBACK_NEON_MODEL = 'gemini-4-neon-high'
+const FALLBACK_SONNET_MODEL = 'claude-sonnet-5-5-high'
+
+const EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low|max)$/i
+const VARIANT_SUFFIX_RE = /(?:^|-)(?:thinking|fast|mini|lite|preview|beta|alpha)(?:$|-)/i
+
+function parseAntigravityFamily(
+  modelId: string,
+  family: 'neon' | 'sonnet',
+): { base: string; ver: number } | null {
+  const raw = modelId.trim().toLowerCase()
+  if (!raw || raw.includes('/') || VARIANT_SUFFIX_RE.test(raw)) return null
+  const base = raw.replace(EFFORT_SUFFIX_RE, '')
+  const re =
+    family === 'neon' ? /^gemini-(\d+)(?:[.-](\d+))?-neon$/ : /^claude-sonnet-(\d+)(?:[.-](\d+))?$/
+  const m = base.match(re)
+  if (!m) return null
+  const major = Number(m[1])
+  const minor = m[2] ? Number(m[2]) : 0
+  return { base, ver: major * 100 + minor }
+}
+
+function pickNewestAntigravityModel(ids: string[], family: 'neon' | 'sonnet'): string | null {
+  let best: { base: string; ver: number } | null = null
+  for (const id of ids) {
+    const parsed = parseAntigravityFamily(id, family)
+    if (!parsed) continue
+    if (!best || parsed.ver > best.ver || (parsed.ver === best.ver && parsed.base > best.base)) {
+      best = parsed
+    }
+  }
+  return best ? `${best.base}-high` : null
+}
 
 const EFFORT_OPTIONS = [
   { value: '', label: "Keep job's effort" },
@@ -35,10 +63,38 @@ function targetOf(s?: JobEscalationSettings): string {
 export function JobEscalationSection() {
   const qc = useQueryClient()
   const settings = useQuery(q.jobEscalation())
+  const catalog = useQuery({ ...q.modelCatalog(), retry: false })
   const [draftEnabled, setDraftEnabled] = useState<boolean | null>(null)
   const [draftTarget, setDraftTarget] = useState<string | null>(null)
   const [draftEffort, setDraftEffort] = useState<string | null>(null)
   const [draftUntil, setDraftUntil] = useState<string | null>(null)
+
+  const presetTargets = useMemo(() => {
+    const cat = catalog.data
+    const agCLI = (cat?.cli ?? [])
+      .filter((m) => m.provider === 'antigravity')
+      .map((m) => m.model_id)
+    const agT3 = (cat?.t3 ?? []).filter((m) => m.provider === 'antigravity').map((m) => m.model_id)
+    const pick = (family: 'neon' | 'sonnet', fallback: string) => {
+      const fromCLI = pickNewestAntigravityModel(agCLI, family)
+      if (fromCLI) return fromCLI
+      const fromT3 = pickNewestAntigravityModel(agT3, family)
+      if (fromT3) return fromT3
+      const alias = cat?.aliases?.[family]
+      if (alias) {
+        const fromAlias = pickNewestAntigravityModel([alias], family)
+        if (fromAlias) return fromAlias
+      }
+      return fallback
+    }
+    const neonModel = pick('neon', FALLBACK_NEON_MODEL)
+    const sonnetModel = pick('sonnet', FALLBACK_SONNET_MODEL)
+    return [
+      { label: 'Antigravity Neon', target: `antigravity/${neonModel}`, effort: 'high' },
+      { label: 'Antigravity Sonnet', target: `antigravity/${sonnetModel}`, effort: 'high' },
+      { label: 'Claude Sonnet', target: 'claude/sonnet', effort: '' },
+    ]
+  }, [catalog.data])
 
   const save = useMutation({
     mutationFn: (input: JobEscalationSettingsInput) => saveJobEscalationSettings(input),
@@ -191,9 +247,9 @@ export function JobEscalationSection() {
                 note={
                   <span className="flex flex-wrap items-center gap-1.5">
                     <span>Runner CLI and model id. Quick fill:</span>
-                    {PRESET_TARGETS.map((p) => (
+                    {presetTargets.map((p) => (
                       <button
-                        key={p.target}
+                        key={p.label}
                         type="button"
                         disabled={busy}
                         onClick={() => {
@@ -212,7 +268,7 @@ export function JobEscalationSection() {
                 <Input
                   value={target}
                   disabled={busy}
-                  placeholder="antigravity/gemini-4-neon-high"
+                  placeholder={presetTargets[0].target}
                   onChange={(e) => setDraftTarget(e.target.value)}
                   className="font-mono text-xs"
                 />
