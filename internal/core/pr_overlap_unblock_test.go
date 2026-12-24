@@ -323,6 +323,47 @@ func TestPROverlapActionStackStage2DoesNotHoldOrBlockParent(t *testing.T) {
 				ovEnd.Status, ovEnd.OutcomeNote)
 		}
 	})
+
+	// 5908.3: When parent merges while Stage-2 is running and Stage-2 finishes
+	// done with pushed=true but an invalid/incomplete decision (missing or
+	// mismatched PR numbers), Gate 2 must validate the decision and hold the
+	// child in StatusNeedsPerson/StageApply rather than resolving.
+	t.Run("parent_merges_with_invalid_stage2_decision_holds_child", func(t *testing.T) {
+		be6 := newOverlapEnv(t)
+		be6.runnerOnline()
+		openOverlapPR(be6, 661, "661aaa", conflictDiff)
+		openOverlapPR(be6, 662, "662bbb", conflictDiff)
+		jobs6 := overlapReconcileJobs(t, be6)
+		dec6 := PROverlapDecision{
+			Action: PROverlapActionStack, ParentPRNumber: 661, ChildPRNumber: 662,
+			GoalAlignment: "stack", ArchitecturePlan: "stack #662 onto #661", Summary: "stack #662 onto #661",
+		}
+		be6.endRound(jobs6[0], "done", "", map[string]any{"structured": dec6, "pushed": false})
+		ov6 := overlapRowByPair(t, be6, 661, 662)
+		if _, err := be6.s.db.W.ExecContext(be6.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, ov6.RunnerJobID); err != nil {
+			t.Fatal(err)
+		}
+		be6.pullHook("closed", ForgePR{
+			Number: 661, Title: "PR 661", Author: "claude",
+			Body:    "PR 661\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+			BaseRef: "main", HeadRef: "feat-661", HeadRepo: "me/app", HeadSHA: "661aaa", State: "merged",
+		})
+		be6.s.Wait()
+		// Invalid decision: action=stack with missing parent/child PR numbers.
+		be6.endRound(ov6.RunnerJobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{Action: PROverlapActionStack},
+			"pushed":     true,
+			"commit":     "662pushed",
+		})
+		ovEnd := overlapRowByPair(t, be6, 661, 662)
+		if ovEnd.Status != PROverlapStatusNeedsPerson || ovEnd.Stage != proverlap.StageApply {
+			t.Fatalf("5908.3: invalid Stage-2 decision after parent merge must hold child, got status=%q stage=%q note=%q",
+				ovEnd.Status, ovEnd.Stage, ovEnd.OutcomeNote)
+		}
+		if why, err := be6.s.mergeOverlapHold(be6.ctx, be6.pr(662)); err != nil || why == "" {
+			t.Fatalf("5908.3: child #662 must remain merge-held, got why=%q err=%v", why, err)
+		}
+	})
 }
 
 // WP-2730: Pre-push deferrals and queued overlap jobs expire by bounded age/count

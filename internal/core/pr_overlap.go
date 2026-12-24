@@ -436,6 +436,88 @@ func overlapStackPair(r *prOverlapRow, prA, prB *PullRequest) (parent, child *Pu
 	return nil, nil
 }
 
+// overlapStackRoles resolves whichever parent and child PRs exist in (prA, prB)
+// for a stack overlap row, even if one PR was deleted from pull_requests.
+func overlapStackRoles(r *prOverlapRow, prA, prB *PullRequest) (parent, child *PullRequest) {
+	if r == nil {
+		return nil, nil
+	}
+	prByID := func(id int64) *PullRequest {
+		if id == 0 {
+			return nil
+		}
+		if prA != nil && prA.ID == id {
+			return prA
+		}
+		if prB != nil && prB.ID == id {
+			return prB
+		}
+		return nil
+	}
+	parent = prByID(r.ParentPRID)
+	child = prByID(r.ChildPRID)
+	if child == nil && r.ChildPRID == 0 {
+		child = prByID(r.TargetPRID)
+	}
+	if child != nil && parent == nil && r.ParentPRID == 0 {
+		if prA != nil && prA.ID != child.ID {
+			parent = prA
+		} else if prB != nil && prB.ID != child.ID {
+			parent = prB
+		}
+	}
+	if parent != nil && child != nil && parent.ID == child.ID {
+		return nil, nil
+	}
+	return parent, child
+}
+
+// pushedStackParentMergedIntoBase reports whether parent actually merged into
+// the shared base r was recorded on, so a child carrying parent's commits on
+// that base no longer risks landing unmerged parent commits.
+func pushedStackParentMergedIntoBase(r *prOverlapRow, parent *PullRequest) bool {
+	if r == nil || parent == nil {
+		return false
+	}
+	if parent.State != "merged" || parent.SupersededAt != nil {
+		return false
+	}
+	return r.BaseRef == "" || parent.BaseRef == r.BaseRef
+}
+
+// pushedStackHoldsPR reports whether a pushed-stack StageRetarget row r still
+// holds eligible pr from auto-merging. Stage 2 already pushed parent's commits
+// onto child while child still targeted the shared base, so child stays held
+// until it is stacked on a live parent, leaves the shared base, or parent
+// actually merges into the shared base — closing or deleting parent without
+// merging never drops the hold (5981.1).
+func pushedStackHoldsPR(r *prOverlapRow, pr, other *PullRequest) bool {
+	if r == nil || !prEligibleForOverlap(pr) {
+		return false
+	}
+	childID := r.ChildPRID
+	if childID == 0 {
+		childID = r.TargetPRID
+	}
+	if r.ParentPRID != 0 && pr.ID == r.ParentPRID && childID != pr.ID {
+		return false
+	}
+	if childID != 0 && pr.ID != childID {
+		return false
+	}
+	if pushedStackParentMergedIntoBase(r, other) {
+		return false
+	}
+	otherLive := prEligibleForOverlap(other)
+	if otherLive && other.HeadRef != "" && pr.BaseRef == other.HeadRef {
+		return false
+	}
+	if r.BaseRef == "" || pr.BaseRef == r.BaseRef {
+		return true
+	}
+	return otherLive && other.BaseRef != "" && pr.BaseRef == other.BaseRef
+}
+
 func overlapRelationKey(r proverlap.RelationSignal) string {
 	return fmt.Sprintf("%s|%s|%d|%d|%s|%s", r.Kind, r.Subkind, r.SourcePRID, r.TargetPRID, r.SourceIssue, r.TargetIssue)
 }
@@ -1554,17 +1636,7 @@ func overlapHoldReasonAt(r *prOverlapRow, pr, other *PullRequest, now time.Time)
 			}
 			return "", nil
 		case proverlap.StageRetarget:
-			if !otherLive {
-				return "", nil
-			}
-			parent, child := overlapStackPair(r, pr, other)
-			if parent == nil || child == nil {
-				if pushedStackStillHeld(r, other, pr) {
-					return needsPersonMsg, nil
-				}
-				return "", nil
-			}
-			if child.ID == pr.ID && pushedStackStillHeld(r, parent, child) {
+			if pushedStackHoldsPR(r, pr, other) {
 				return needsPersonMsg, nil
 			}
 			return "", nil
@@ -1587,17 +1659,7 @@ func overlapHoldReasonAt(r *prOverlapRow, pr, other *PullRequest, now time.Time)
 			}
 			return "", nil
 		case proverlap.StageRetarget:
-			if !otherLive {
-				return "", nil
-			}
-			parent, child := overlapStackPair(r, pr, other)
-			if parent == nil || child == nil {
-				if pushedStackStillHeld(r, other, pr) {
-					return fmt.Sprintf("waiting for PR overlap reconciliation with %s", otherRef), nil
-				}
-				return "", nil
-			}
-			if child.ID == pr.ID && pushedStackStillHeld(r, parent, child) {
+			if pushedStackHoldsPR(r, pr, other) {
 				return fmt.Sprintf("waiting for PR overlap reconciliation with %s", otherRef), nil
 			}
 			return "", nil
@@ -1948,12 +2010,12 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 		return
 	}
 
-	if !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
-		finishJobID = s.resolveOverlapOrCancelStage2Locked(ctx, fresh, prA, prB, "one or both pull requests are no longer open/eligible")
-		return
-	}
 	if overlapHoldsPushedStack(fresh) {
 		s.reconcileStalePushedStackLocked(ctx, fresh, prA, prB)
+		return
+	}
+	if !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
+		finishJobID = s.resolveOverlapOrCancelStage2Locked(ctx, fresh, prA, prB, "one or both pull requests are no longer open/eligible")
 		return
 	}
 	stacked := (prA.HeadRef != "" && prB.BaseRef == prA.HeadRef) || (prB.HeadRef != "" && prA.BaseRef == prB.HeadRef)
@@ -1984,48 +2046,63 @@ func (s *Service) reconcileStaleOverlapRow(ctx context.Context, r *prOverlapRow)
 	}
 }
 
-// pushedStackStillHeld reports whether child, which Stage 2 merged parent into,
-// still sits where that is unsafe to merge: not stacked on parent, and targeting
-// either the shared base the overlap was recorded on or whatever base parent
-// targets now (both moved together). Which way the two are stacked matters: a
-// parent stacked onto the child leaves the child at the bottom, on the shared
-// base, free to merge the parent's commits there.
-func pushedStackStillHeld(r *prOverlapRow, parent, child *PullRequest) bool {
-	if child.BaseRef == parent.HeadRef {
-		return false
-	}
-	return child.BaseRef == r.BaseRef || child.BaseRef == parent.BaseRef
-}
-
 // reconcileStalePushedStackLocked is reconcileStaleOverlapRow for a pushed-stack
-// row (overlapHoldsPushedStack) between two still eligible pull requests. The
-// row ends only when the child is stacked on the parent (the retarget it waited
-// for is done) or has left the shared base by itself; a parent that moved to
-// another base, or onto the child, leaves the pending retarget or the person it
-// was handed to as the fix, and the row holding. The caller holds the overlap
-// lock.
+// StageRetarget row (overlapHoldsPushedStack). The row ends only when the child
+// itself ends, is stacked on a live parent (the retarget it waited for is done),
+// leaves the shared base by itself, or the parent actually merged into the
+// shared base. If the parent closed/ended without merging into the shared base
+// while the child still sits there, an applying row escalates to needs_person
+// (keeping the merge hold) instead of resolving (5981.1). The caller holds the
+// overlap lock.
 func (s *Service) reconcileStalePushedStackLocked(ctx context.Context, fresh *prOverlapRow, prA, prB *PullRequest) {
-	parent, child := overlapStackPair(fresh, prA, prB)
-	if parent == nil || child == nil {
-		// The record lost which is stacked on which: hold while either could
-		// be the child carrying the other's commits.
-		if pushedStackStillHeld(fresh, prA, prB) || pushedStackStillHeld(fresh, prB, prA) {
+	parent, child := overlapStackRoles(fresh, prA, prB)
+	childID := fresh.ChildPRID
+	if childID == 0 {
+		childID = fresh.TargetPRID
+	}
+	if childID != 0 {
+		if !prEligibleForOverlap(child) {
+			s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "held pull request is no longer open/eligible")
 			return
 		}
+		if pushedStackParentMergedIntoBase(fresh, parent) {
+			s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "parent pull request merged into shared base")
+			return
+		}
+		if parent != nil && prEligibleForOverlap(parent) && parent.HeadRef != "" && child.BaseRef == parent.HeadRef {
+			if fresh.Status == proverlap.StatusApplying {
+				// The base retarget we were waiting to retry has already taken effect.
+				s.finalizeRetargetAlreadyDoneLocked(ctx, fresh, parent, child)
+				return
+			}
+			s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests are now stacked")
+			return
+		}
+		if !pushedStackHoldsPR(fresh, child, parent) {
+			s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests no longer target the same base branch")
+			return
+		}
+		if !prEligibleForOverlap(parent) && fresh.Status == proverlap.StatusApplying {
+			if err := s.escalatePushedStackEndedParentLocked(ctx, fresh, snapshotOf(fresh), prA, prB, parent, child, false); err != nil && readFault(err) {
+				s.log.WarnContext(ctx, "escalate pushed stack after parent ended", "overlap", fresh.ID, "err", err)
+			}
+		}
+		return
+	}
+	// The record lost which PR is stacked on which: hold while either eligible
+	// PR could still be carrying the other's unmerged commits on the shared base.
+	if !prEligibleForOverlap(prA) && !prEligibleForOverlap(prB) {
+		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "one or both pull requests are no longer open/eligible")
+		return
+	}
+	if !pushedStackHoldsPR(fresh, prA, prB) && !pushedStackHoldsPR(fresh, prB, prA) {
 		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests no longer target the same base branch")
 		return
 	}
-	switch {
-	case child.BaseRef == parent.HeadRef:
-		if fresh.Status == proverlap.StatusApplying {
-			// The base retarget we were waiting to retry has already taken effect.
-			s.finalizeRetargetAlreadyDoneLocked(ctx, fresh, parent, child)
-			return
+	if (!prEligibleForOverlap(prA) || !prEligibleForOverlap(prB)) && fresh.Status == proverlap.StatusApplying {
+		if err := s.escalatePushedStackEndedParentLocked(ctx, fresh, snapshotOf(fresh), prA, prB, nil, nil, false); err != nil && readFault(err) {
+			s.log.WarnContext(ctx, "escalate pushed stack after sibling ended", "overlap", fresh.ID, "err", err)
 		}
-		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests are now stacked")
-	case pushedStackStillHeld(fresh, parent, child):
-	default:
-		s.resolveOverlapAndCancelJobLocked(ctx, fresh.ID, fresh.LowPRID, fresh.HighPRID, "pull requests no longer target the same base branch")
 	}
 }
 

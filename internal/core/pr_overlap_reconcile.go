@@ -644,8 +644,38 @@ func (s *Service) retryOverlapRetargetOptLocked(ctx context.Context, row *prOver
 	if row.Stage == proverlap.StageHeldRetarget {
 		return s.recoverHeldRetargetLocked(ctx, row, snap, prA, prB)
 	}
-	if !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
-		return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "one or both pull requests are no longer open/eligible")
+	roleParent, roleChild := overlapStackRoles(row, prA, prB)
+	childID := row.ChildPRID
+	if childID == 0 {
+		childID = row.TargetPRID
+	}
+	if childID != 0 {
+		if !prEligibleForOverlap(roleChild) {
+			return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "held pull request is no longer open/eligible")
+		}
+		if pushedStackParentMergedIntoBase(row, roleParent) {
+			return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "parent pull request merged into shared base")
+		}
+		if roleParent != nil && prEligibleForOverlap(roleParent) && roleParent.HeadRef != "" && roleChild.BaseRef == roleParent.HeadRef {
+			s.finalizeRetargetAlreadyDoneLocked(ctx, row, roleParent, roleChild)
+			return nil
+		}
+		if !pushedStackHoldsPR(row, roleChild, roleParent) {
+			return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "pull requests no longer target the same base branch")
+		}
+		if !prEligibleForOverlap(roleParent) {
+			return s.escalatePushedStackEndedParentLocked(ctx, row, snap, prA, prB, roleParent, roleChild, true)
+		}
+	} else {
+		if !prEligibleForOverlap(prA) && !prEligibleForOverlap(prB) {
+			return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "one or both pull requests are no longer open/eligible")
+		}
+		if !pushedStackHoldsPR(row, prA, prB) && !pushedStackHoldsPR(row, prB, prA) {
+			return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, "pull requests no longer target the same base branch")
+		}
+		if !prEligibleForOverlap(prA) || !prEligibleForOverlap(prB) {
+			return s.escalatePushedStackEndedParentLocked(ctx, row, snap, prA, prB, nil, nil, true)
+		}
 	}
 	projectID, err := s.attachedProject(ctx, s.db.R, row.ForgeID, row.Repo)
 	if err != nil {
@@ -800,6 +830,56 @@ func (s *Service) recoverHeldRetargetLocked(ctx context.Context, row *prOverlapR
 			s.log.WarnContext(ctx, "preserve held protected-file hold after recovery", "overlap", row.ID, "err", err)
 		}
 	}
+	return nil
+}
+
+// escalatePushedStackEndedParentLocked hands a StageRetarget row whose parent
+// ended without merging into the shared base to a person so the child keeps
+// its merge hold (5981.1). Respects project opt-out by skipping forge reads
+// and comments when NoPROverlapReconcile is set.
+func (s *Service) escalatePushedStackEndedParentLocked(ctx context.Context, row *prOverlapRow, snap overlapSnapshot, prA, prB, parentPR, childPR *PullRequest, deferOnForgeErr bool) error {
+	projectID, err := s.attachedProject(ctx, s.db.R, row.ForgeID, row.Repo)
+	if err != nil {
+		return err
+	}
+	optOut := false
+	if projectID != 0 {
+		proj, perr := s.projectByID(ctx, s.db.R, projectID)
+		if perr != nil && !overlapPRNotFound(perr) {
+			return perr
+		}
+		if perr == nil && proj.Settings.NoPROverlapReconcile {
+			optOut = true
+		}
+	}
+	var f *Forge
+	if !optOut {
+		var ferr error
+		f, ferr = s.forgeByID(ctx, row.ForgeID)
+		if ferr != nil {
+			if deferOnForgeErr {
+				return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge: "+ferr.Error(), true)
+			}
+			return ferr
+		}
+	}
+	dispA := overlapDisplayPR(prA, row.LowPRID, row.ForgeID, row.Repo)
+	dispB := overlapDisplayPR(prB, row.HighPRID, row.ForgeID, row.Repo)
+	var parentID, childID int64
+	var reason string
+	if childPR != nil {
+		childID = childPR.ID
+		parentID = row.ParentPRID
+		if parentPR != nil {
+			parentID = parentPR.ID
+		}
+		reason = fmt.Sprintf("stacked #%d onto %s and pushed merged commits, but %s ended without merging into %s before base retarget completed; human review needed",
+			childPR.Number, overlapPRRef(parentPR, parentID), overlapPRRef(parentPR, parentID), cmp(row.BaseRef, childPR.BaseRef))
+	} else {
+		reason = fmt.Sprintf("a stack of %s and %s pushed merged commits, but one pull request ended without merging into %s before base retarget completed; human review needed",
+			overlapPRRef(prA, row.LowPRID), overlapPRRef(prB, row.HighPRID), cmp(row.BaseRef, "the shared base"))
+	}
+	s.escalatePushedStack(ctx, f, projectID, snap, dispA, dispB, parentID, childID, row.Decision, reason)
 	return nil
 }
 
@@ -1495,8 +1575,11 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		}
 		if stackPushed {
 			cleanStackDone := false
-			if stackParent != nil && stackParent.State == "merged" && state == "done" {
-				if d, derr := proverlap.ParseDecision(parsed.Structured, parsed.Answer); derr == nil && d.Action == proverlap.ActionStack {
+			if pushedStackParentMergedIntoBase(row, stackParent) && state == "done" && prA != nil && prB != nil {
+				if d, derr := proverlap.ParseDecision(parsed.Structured, parsed.Answer); derr == nil &&
+					d.Action == proverlap.ActionStack &&
+					proverlap.ValidateDecision(d, prToSummary(prA), prToSummary(prB)) == nil &&
+					stage2MatchesPlan(row, d, prA, prB) == nil {
 					cleanStackDone = true
 				}
 			}

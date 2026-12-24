@@ -1611,6 +1611,10 @@ func TestDetectHunkConflictsCrossBlobNeedsAlignedText(t *testing.T) {
 			" \te := newEnv(t)\n \te.startServer()\n+\tseed%s(e)\n \te.assertHealthy()\n \te.stopServer()\n",
 			line, line, name, name))
 	}
+	// 5981.3: Same copy-pasted body, but Beta's hunk starts one line earlier
+	// with an extra context line so the alignment offset k != 0.
+	inCopyShifted := diff("ddd4444", "@@ -117,5 +117,6 @@ func TestBeta(t *testing.T) {\n"+
+		" \tprepareBetaEnv()\n \te := newEnv(t)\n \te.startServer()\n+\tseedBeta(e)\n \te.assertHealthy()\n \te.stopServer()\n")
 	for name, pair := range map[string][2]string{
 		"insert_same_setup_and_trailer": {
 			inTest("aaa1111", 18, 6, "Alpha", "+\tseedA(e)\n"),
@@ -1623,6 +1627,10 @@ func TestDetectHunkConflictsCrossBlobNeedsAlignedText(t *testing.T) {
 		"same_window_different_heading": {
 			inCopy("aaa1111", 18, "Alpha"),
 			inCopy("ddd4444", 118, "Beta"),
+		},
+		"shifted_window_different_heading": {
+			inCopy("aaa1111", 18, "Alpha"),
+			inCopyShifted,
 		},
 	} {
 		if hc := DetectHunkConflicts(pair[0], pair[1]); len(hc) != 0 {
@@ -1640,10 +1648,17 @@ func TestDetectHunkConflictsCrossBlobNeedsAlignedText(t *testing.T) {
 		"-\tthirdSharedStatement()\n \tfourthSharedStatement()\n \tfifthSharedStatement()\n")
 	inserts := diff("ddd4444", "@@ -41,5 +41,6 @@\n \tsecondSharedStatement()\n \tthirdSharedStatement()\n"+
 		" \tfourthSharedStatement()\n+\taddedStatement()\n \tfifthSharedStatement()\n \tsixthSharedStatement()\n")
+	// A hunk whose prefix crosses into the other hunk's section heading still
+	// matches when their overlapping body lines agree.
+	crossesHeadingA := diff("aaa1111", "@@ -8,6 +8,6 @@ func TestAlpha(t *testing.T) {\n"+
+		" }\n func TestBeta(t *testing.T) {\n \te := newEnv(t)\n-\te.startServer(oldArg)\n+\te.startServer(argA)\n \te.assertHealthy()\n \te.stopServer()\n")
+	crossesHeadingB := diff("ddd4444", "@@ -50,4 +50,4 @@ func TestBeta(t *testing.T) {\n"+
+		" \te := newEnv(t)\n-\te.startServer(oldArg)\n+\te.startServer(argB)\n \te.assertHealthy()\n \te.stopServer()\n")
 	for name, pair := range map[string][2]string{
 		"insert_at_top_of_file":   {top("aaa1111", "// one"), top("ddd4444", "// two")},
 		"adjacent_shifted_hunks":  {removes, inserts},
 		"adjacent_shifted_hunks2": {inserts, removes},
+		"prefix_crosses_heading":  {crossesHeadingA, crossesHeadingB},
 	} {
 		if hc := DetectHunkConflicts(pair[0], pair[1]); len(hc) != 1 {
 			t.Errorf("%s: want a conflict, got %+v", name, hc)
@@ -1651,15 +1666,103 @@ func TestDetectHunkConflictsCrossBlobNeedsAlignedText(t *testing.T) {
 	}
 }
 
-// c11810: both sides ending on the same content merges cleanly.
+// 5981.2: Pure unified diffs cannot prove disjointness when two PRs branched
+// from different base versions of the same non-noise file (e.g. an intervening
+// base commit edited a context line, or all lines in the hunk are short).
+// DetectOverlap must NOT drop a single shared non-noise file whose base blobs
+// diverged unless both PRs leave the file with identical final content.
+func TestDetectOverlapCrossBaseSingleFileNeverDropped(t *testing.T) {
+	mkPR := func(id int64, num int) PRSummary {
+		return PRSummary{
+			ID: id, Number: num, State: "open", BaseRef: "main",
+			HeadRef: fmt.Sprintf("feat-%d", num), Files: []string{"pkg/service.go"},
+		}
+	}
+
+	t.Run("intervening_context_edit_on_base", func(t *testing.T) {
+		diffA := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index aaa1111..bbb2222 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -18,4 +18,4 @@ func runService() {\n" +
+			" \tprepareContext(oldFlag)\n" +
+			"-\texecutePrimaryWork(oldArg)\n" +
+			"+\texecutePrimaryWork(argA)\n" +
+			" \tfinishContext()\n"
+		diffB := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index ddd4444..eee5555 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -20,4 +20,4 @@ func runService() {\n" +
+			" \tprepareContext(newBaseFlag)\n" +
+			"-\texecutePrimaryWork(oldArg)\n" +
+			"+\texecutePrimaryWork(argB)\n" +
+			" \tfinishContext()\n"
+		sig := DetectOverlap(mkPR(1, 10), mkPR(2, 11), nil, diffA, diffB)
+		if sig == nil || !slices.Contains(sig.Reasons, ReasonFileOverlap) {
+			t.Fatalf("5981.2: cross-base single shared file with edited context must not be dropped, got %+v", sig)
+		}
+	})
+
+	t.Run("short_lined_hunk_across_base_blobs", func(t *testing.T) {
+		diffA := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index aaa1111..bbb2222 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -40,4 +40,4 @@ func tiny() {\n" +
+			" \ta := 1\n" +
+			"-\tb := 2\n" +
+			"+\tb := 3\n" +
+			" \treturn b\n"
+		diffB := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index ddd4444..eee5555 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -50,4 +50,4 @@ func tiny() {\n" +
+			" \ta := 1\n" +
+			"-\tb := 2\n" +
+			"+\tb := 4\n" +
+			" \treturn b\n"
+		sig := DetectOverlap(mkPR(1, 10), mkPR(2, 11), nil, diffA, diffB)
+		if sig == nil || !slices.Contains(sig.Reasons, ReasonFileOverlap) {
+			t.Fatalf("5981.2: cross-base short-lined hunk must not be dropped, got %+v", sig)
+		}
+	})
+
+	t.Run("identical_final_blob_across_different_bases_stays_clean", func(t *testing.T) {
+		diffA := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index aaa1111..fff9999 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -10,1 +10,1 @@\n-oldA\n+same\n"
+		diffB := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index ddd4444..fff9999 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -10,1 +10,1 @@\n-oldB\n+same\n"
+		if sig := DetectOverlap(mkPR(1, 10), mkPR(2, 11), nil, diffA, diffB); sig != nil {
+			t.Fatalf("identical final blob across different bases must return nil, got %+v", sig)
+		}
+	})
+}
+
+// c11810, 5980.2: both sides ending on the exact same content (or both deleting
+// the file) merges cleanly; distinct abbreviated blobs sharing a prefix must
+// NOT be treated as identical.
 func TestDetectHunkConflictsIdenticalResultIsClean(t *testing.T) {
 	bin := "diff --git a/logo.png b/logo.png\nindex 1111111..2222222 100644\n" +
 		"Binary files a/logo.png and b/logo.png differ\n"
 	text := "diff --git a/f.go b/f.go\nindex 1111111..2222222 100644\n--- a/f.go\n+++ b/f.go\n" +
 		"@@ -1 +1 @@\n-old\n+new\n"
-	for _, d := range []string{bin, text} {
+	glDeletedBin := "diff --git a/logo.png b/logo.png\n--- a/logo.png\n+++ /dev/null\n" +
+		"Binary files a/logo.png and /dev/null differ\n"
+	for _, d := range []string{bin, text, glDeletedBin} {
 		if hc := DetectHunkConflicts(d, d); len(hc) != 0 {
 			t.Errorf("identical result must not conflict, got %+v", hc)
 		}
+	}
+
+	// 5980.2: Distinct abbreviated hashes where one is a prefix of the other
+	// represent different git objects and MUST still conflict.
+	binShort := "diff --git a/logo.png b/logo.png\nindex 1111111..abc1234 100644\n" +
+		"Binary files a/logo.png and b/logo.png differ\n"
+	binLong := "diff --git a/logo.png b/logo.png\nindex 1111111..abc1234d 100644\n" +
+		"Binary files a/logo.png and b/logo.png differ\n"
+	if hc := DetectHunkConflicts(binShort, binLong); len(hc) != 1 || hc[0].Path != "logo.png" {
+		t.Fatalf("5980.2: distinct abbreviated binary blobs must conflict, got %+v", hc)
 	}
 }

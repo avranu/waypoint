@@ -166,8 +166,11 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 
 	var hunkConflicts []HunkConflict
 	var conflictFiles []string
+	hasCrossBaseShared := false
 	if nonLockShared > 0 && diffA != "" && diffB != "" {
-		for _, hc := range DetectHunkConflicts(diffA, diffB) {
+		filesA := parseDiffFiles(diffA)
+		filesB := parseDiffFiles(diffB)
+		for _, hc := range detectHunkConflictsParsed(filesA, filesB) {
 			if IsLockfile(hc.Path) {
 				continue
 			}
@@ -177,6 +180,26 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 			}
 		}
 		slices.Sort(conflictFiles)
+		// Pure unified diffs cannot prove two hunks are disjoint when the two
+		// PRs branched from different base versions of the same file (an
+		// intervening base commit may have shifted line numbers or edited a
+		// context line, or the hunks may have only short lines — 5981.2). Never
+		// suppress a single shared non-noise file whose base blobs diverged
+		// unless both PRs leave the file with identical final content.
+		for _, p := range shared {
+			if IsNoisePath(p) {
+				continue
+			}
+			fa, okA := filesA[p]
+			fb, okB := filesB[p]
+			if !okA || !okB || filesHaveIdenticalResult(fa, fb) {
+				continue
+			}
+			if !blobsCompatible(fa.oldBlob, fb.oldBlob) {
+				hasCrossBaseShared = true
+				break
+			}
+		}
 	}
 
 	forgeConflict := (a.Mergeable != nil && !*a.Mergeable) || (b.Mergeable != nil && !*b.Mergeable)
@@ -187,7 +210,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	if len(conflictFiles) > 0 {
 		reasons = append(reasons, ReasonHunkConflict)
 	}
-	if len(conflictFiles) > 0 || (nonNoiseShared > 0 && (len(explicitRels) > 0 || forgeConflict || isMultiFileOverlap)) {
+	if len(conflictFiles) > 0 || (nonNoiseShared > 0 && (len(explicitRels) > 0 || forgeConflict || isMultiFileOverlap || hasCrossBaseShared)) {
 		reasons = append(reasons, ReasonFileOverlap)
 	} else if len(shared) > 0 && hasRelates {
 		reasons = append(reasons, ReasonRelatesOverlap)
@@ -204,7 +227,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	switch {
 	case len(conflictFiles) > 0 || (len(explicitRels) > 0 && nonNoiseShared > 0) || nonNoiseShared >= 3:
 		sev = SeverityHigh
-	case len(explicitRels) > 0 || isMultiFileOverlap || (forgeConflict && nonNoiseShared > 0):
+	case len(explicitRels) > 0 || isMultiFileOverlap || hasCrossBaseShared || (forgeConflict && nonNoiseShared > 0):
 		sev = SeverityMedium
 	}
 
@@ -392,8 +415,10 @@ func spansConflict(a, b lineSpan) bool {
 // Files both PRs leave with the same content never conflict.
 // Pure Go, zero external git exec.
 func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
-	filesA := parseDiffFiles(diffA)
-	filesB := parseDiffFiles(diffB)
+	return detectHunkConflictsParsed(parseDiffFiles(diffA), parseDiffFiles(diffB))
+}
+
+func detectHunkConflictsParsed(filesA, filesB map[string]parsedDiffFile) []HunkConflict {
 	if len(filesA) == 0 || len(filesB) == 0 {
 		return nil
 	}
@@ -416,10 +441,29 @@ func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
 	return out
 }
 
+// filesHaveIdenticalResult reports whether both PRs provably leave the file in
+// the same final state (exact matching new blob hash, or both deleting it), in
+// which case git merges the file cleanly without conflict (c11810, 5980.2).
+func filesHaveIdenticalResult(fa, fb parsedDiffFile) bool {
+	if fa.deleted && fb.deleted {
+		return true
+	}
+	if fa.newBlob == "" || fb.newBlob == "" {
+		return false
+	}
+	if isZeroBlob(fa.newBlob) && isZeroBlob(fb.newBlob) {
+		return true
+	}
+	// Require exact equality (not prefix matching) for final blobs: git lengthens
+	// an abbreviated hash specifically to disambiguate a prefix collision with a
+	// different object (5980.2).
+	return fa.newBlob == fb.newBlob
+}
+
 func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, bool) {
 	// Both sides leaving the same content (or both deleting the file) merges
 	// cleanly, binary or not (c11810).
-	if fa.newBlob != "" && fb.newBlob != "" && blobsCompatible(fa.newBlob, fb.newBlob) {
+	if filesHaveIdenticalResult(fa, fb) {
 		return HunkConflict{}, false
 	}
 	// Binary files cannot be 3-way merged by git, so different changes to the
@@ -548,8 +592,12 @@ func normalizeLine(line string) string {
 // they cover each other, over at least hunkProximity lines. offset is what to
 // add to b's line numbers to get a's.
 //
-// A base commit that edited the shared lines between the two merge bases hides
-// the pair from this check; the forge's mergeable state still reports it.
+// alignedSpans is intentionally high-precision (used to classify SeverityHigh
+// hunk_conflict and focus Stage-1 prompt diff trimming without false positives
+// on copy-pasted code). It cannot prove disjointness when base blobs differ
+// (e.g. an intervening base commit edited a context line or the hunk has only
+// short lines), so DetectOverlap never suppresses a shared non-noise file whose
+// base blobs diverged (5981.2).
 func alignedSpans(a, b parsedHunk) (sa, sb lineSpan, offset int, ok bool) {
 	minCover := max(min(hunkProximity, len(a.old), len(b.old)), 1)
 	// a.old[i] lies against b.old[i-k].
@@ -558,9 +606,12 @@ func alignedSpans(a, b parsedHunk) (sa, sb lineSpan, offset int, ok bool) {
 		if !slices.Equal(a.old[lo:hi], b.old[lo-k:hi-k]) {
 			continue
 		}
-		// Hunks starting on the same line of the same text have the same
-		// heading (the enclosing function git names after "@@").
-		if k == 0 && a.section != "" && b.section != "" && a.section != b.section {
+		// Hunks inside different enclosing functions/sections (git's "@@ ... @@
+		// heading") cannot be the same place even when context windows shift
+		// (k != 0, 5981.3), unless one hunk's prefix before the overlap actually
+		// crosses into the other hunk's section heading.
+		if a.section != "" && b.section != "" && a.section != b.section &&
+			!sectionCrossed(a.old[:lo], b.section) && !sectionCrossed(b.old[:lo-k], a.section) {
 			continue
 		}
 		// The top of a file is one place whatever it holds. Elsewhere the
@@ -592,6 +643,18 @@ func alignedSpans(a, b parsedHunk) (sa, sb lineSpan, offset int, ok bool) {
 	return lineSpan{}, lineSpan{}, 0, false
 }
 
+func sectionCrossed(prefix []string, section string) bool {
+	if section == "" {
+		return false
+	}
+	for _, line := range prefix {
+		if line == section || strings.HasPrefix(line, section) {
+			return true
+		}
+	}
+	return false
+}
+
 // parsedHunk is one hunk seen from the base file.
 type parsedHunk struct {
 	spans   []lineSpan // what it changes
@@ -605,6 +668,7 @@ type parsedDiffFile struct {
 	oldBlob string
 	newBlob string
 	binary  bool
+	deleted bool
 	hunks   []parsedHunk
 }
 
@@ -751,6 +815,7 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 func parseDiffFiles(diff string) map[string]parsedDiffFile {
 	out := map[string]parsedDiffFile{}
 	var curFile, curDiffPath, curOldBlob, curNewBlob string
+	curDeleted := false
 	oldLeft, newLeft := 0, 0 // lines of the current hunk's body still to come
 	var hunk hunkScan
 	closeHunk := func() {
@@ -759,12 +824,15 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			if f.oldBlob == "" {
 				f.oldBlob, f.newBlob = curOldBlob, curNewBlob
 			}
+			if curDeleted {
+				f.deleted = true
+			}
 			f.hunks = append(f.hunks, hunk.hunk())
 			out[curFile] = f
 		}
 		hunk = hunkScan{}
 	}
-	recordBinary := func(p string) {
+	recordBinary := func(p string, deleted bool) {
 		if p == "" {
 			p = curDiffPath
 		}
@@ -774,6 +842,9 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 		f := out[p]
 		if f.oldBlob == "" {
 			f.oldBlob, f.newBlob = curOldBlob, curNewBlob
+		}
+		if deleted || curDeleted {
+			f.deleted = true
 		}
 		f.binary = true
 		out[p] = f
@@ -818,6 +889,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			curFile = ""
 			curDiffPath = parseDiffGitHeaderPath(line)
 			curOldBlob, curNewBlob = "", ""
+			curDeleted = false
 		case strings.HasPrefix(line, "rename to "):
 			if curFile == "" {
 				if p := diffSidePath(line[len("rename to "):], ""); p != "" {
@@ -829,17 +901,21 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 				curOldBlob, curNewBlob = parseIndexBlobs(line)
 			}
 		case strings.HasPrefix(line, "Binary files "):
-			if p, ok := parseBinaryFilesLine(line); ok {
-				recordBinary(p)
+			if p, deleted, ok := parseBinaryFilesLine(line); ok {
+				recordBinary(p, deleted)
 			}
 		case strings.TrimRight(line, "\r") == "GIT binary patch":
-			recordBinary("")
+			recordBinary("", false)
 		case strings.HasPrefix(line, "--- "):
 			curFile = diffSidePath(line[4:], "a/")
+			curDeleted = false
 		case strings.HasPrefix(line, "+++ "):
 			// A deleted file has no new side, and keeps the name of its old one.
 			if p := diffSidePath(line[4:], "b/"); p != "" {
 				curFile = p
+				curDeleted = false
+			} else if curFile != "" {
+				curDeleted = true
 			}
 		case strings.HasPrefix(line, "@@ "):
 			hs, ok := newHunkScan(line)
@@ -918,28 +994,28 @@ func parseDiffGitHeaderPath(line string) string {
 
 // parseBinaryFilesLine parses "Binary files <left> and <right> differ" and
 // returns the repo-relative file path (preferring the destination side unless
-// the file was deleted).
-func parseBinaryFilesLine(line string) (string, bool) {
+// the file was deleted) and whether the file was deleted.
+func parseBinaryFilesLine(line string) (path string, deleted, ok bool) {
 	trimmed := strings.TrimRight(line, "\r")
 	rest, ok := strings.CutPrefix(trimmed, "Binary files ")
 	if !ok {
-		return "", false
+		return "", false, false
 	}
 	rest, ok = strings.CutSuffix(rest, " differ")
 	if !ok {
-		return "", false
+		return "", false, false
 	}
 	left, right, ok := splitBinarySides(rest)
 	if !ok {
-		return "", false
+		return "", false, false
 	}
 	if p := diffSidePath(right, "b/"); p != "" {
-		return p, true
+		return p, false, true
 	}
 	if p := diffSidePath(left, "a/"); p != "" {
-		return p, true
+		return p, true, true
 	}
-	return "", false
+	return "", false, false
 }
 
 func splitBinarySides(rest string) (left, right string, ok bool) {
