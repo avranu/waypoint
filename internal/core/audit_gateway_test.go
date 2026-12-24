@@ -3656,6 +3656,52 @@ func TestGatewayTaskRunningAtHonestFirstObserved(t *testing.T) {
 		}
 	})
 
+	t.Run("a later running or queued poll does not undo cancelling", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c := ae.takeOn(box)
+		v := ae.startTask(c.ID)
+
+		// The gateway can't be told to stop, so the task stays "cancelling".
+		gw.mu.Lock()
+		gw.cancelErr = errors.New("gateway down")
+		gw.mu.Unlock()
+		if err := ae.s.CancelGatewayTask(ae.ctx, ae.admin, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		stored := func() string {
+			var status string
+			if err := ae.s.db.R.QueryRow(`SELECT status FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&status); err != nil {
+				t.Fatal(err)
+			}
+			return status
+		}
+		for _, answer := range []string{"running", "queued"} {
+			gw.mu.Lock()
+			gw.tasks[v.ID].Status = answer
+			gw.mu.Unlock()
+			ae.task(c.ID)
+			if got := stored(); got != gatewayTaskCancelling {
+				t.Fatalf("stored status after a %q poll = %q, want %q", answer, got, gatewayTaskCancelling)
+			}
+		}
+		// A final state still replaces it.
+		gw.ends(v.ID, GatewayTaskCancelled, "", "cancelled", nil)
+		ae.task(c.ID)
+		if got := stored(); got != GatewayTaskCancelled {
+			t.Fatalf("stored status after the task ended = %q, want %q", got, GatewayTaskCancelled)
+		}
+	})
+
 	t.Run("excluded model rewrite persists status failed in gateway_tasks", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		gw := taskGateway(t, ae.s)
@@ -3694,7 +3740,8 @@ func TestGatewayTaskRunningAtHonestFirstObserved(t *testing.T) {
 //     strictly below reviewAuditWait even with helpersMaxExtra.
 //   - GatewayRunnerUploadTimeout exceeds server-side gatewayUploadTimeout.
 //   - Both fallback-slot and last-slot AuditCheck queue+run bounds stay
-//     strictly below checkPatience (30m).
+//     strictly below checkPatience (30m). Claim, clone and upload also count
+//     against checkPatience, which may end a check before these bounds do.
 //   - Every purpose/pool GatewayRunMax + slack fits inside gatewayTaskRunMax.
 func TestGatewayTimeoutHierarchyInvariants(t *testing.T) {
 	if GatewayRunnerUploadTimeout <= gatewayUploadTimeout {

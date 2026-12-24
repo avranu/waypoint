@@ -1283,7 +1283,12 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 // failed write loses one look.
 //
 // running_at records the first instant status="running" was observed and is
-// never overwritten or backdated from queue wait (WP-2743, c11875).
+// never overwritten or backdated from queue wait (WP-2743, c11875). A start
+// missed during a poll gap (a runner handoff) makes this clock late: the
+// gateway still ends the task at its own timeout_seconds (gatewayTaskRunCap).
+//
+// A final state stays, and only a final state replaces "cancelling": a later
+// "running" or "queued" answer would count a stopped task as active again.
 func (s *Service) noteGatewayProgress(ctx context.Context, v *GatewayTaskView) {
 	if v.ID == "" || v.Status == GatewayTaskRefused {
 		return
@@ -1302,13 +1307,14 @@ func (s *Service) noteGatewayProgress(ctx context.Context, v *GatewayTaskView) {
 		}
 	} else {
 		if err := s.db.W.QueryRowContext(ctx, `UPDATE gateway_tasks SET
-			status = CASE WHEN status IN (?, ?, ?) THEN status ELSE ? END,
+			status = CASE WHEN status IN (?, ?, ?) OR (status = ? AND ? NOT IN (?, ?, ?)) THEN status ELSE ? END,
 			polled_at = ?,
 			running_at = CASE WHEN ? = 'running' AND running_at = 0 THEN ? ELSE running_at END,
 			grew_at = CASE WHEN ? + ? > input_tokens + output_tokens THEN ? ELSE grew_at END,
 			input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?
 			RETURNING created_at, running_at`,
-			GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled, v.Status,
+			GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled,
+			gatewayTaskCancelling, v.Status, GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled, v.Status,
 			now,
 			v.Status, now,
 			in, out, now, in, out, v.ID).Scan(&createdAt, &runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1392,8 +1398,9 @@ const GatewayQueueMax = 20 * time.Minute
 //   - GatewayFreeRunMax (25m): tighter cap for gateway/free tasks.
 //   - GatewayFootprintRunMax (25m) / gatewayFootprintFreeRunMax (20m): tighter
 //     caps for lightweight AuditFootprint scope checks.
-//   - checkGatewayRunMax (15m): cap for AuditCheck mark verification (fits
-//     well inside 30m checkPatience alongside 5m checkGatewayQueueMax).
+//   - checkGatewayRunMax (15m): cap for AuditCheck mark verification (with
+//     the queue cap, under 30m checkPatience; claim, clone and upload time
+//     count against checkPatience too, so it can still end the check first).
 //   - gatewayTaskRunSlack (2m): buffer added to OpenLLMs timeout_seconds so
 //     the runner's GatewayRunMax watchdog cancels cleanly and records
 //     GatewayStalled first while still bounding orphaned tasks if a runner dies.
