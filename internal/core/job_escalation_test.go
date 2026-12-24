@@ -2092,3 +2092,54 @@ func TestClaudeModelMatchesBareFamilyAliases(t *testing.T) {
 		}
 	}
 }
+
+// The Admin form's quick fills name what an online Antigravity runner reports:
+// not an offline runner's newer model (audit 5982.3), nor Claude Code's newest
+// Sonnet (audit 5982.2).
+func TestJobEscalationPresetsReadOnlineAntigravityRunners(t *testing.T) {
+	e := newEnv(t)
+	presets := func() map[string]string {
+		t.Helper()
+		got, err := e.s.GetJobEscalationSettings(e.ctx, e.admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, p := range got.Presets {
+			out[p.Label] = p.Target
+		}
+		return out
+	}
+	register := func(name string, ids ...string) {
+		t.Helper()
+		yes := true
+		var models []RunnerModel
+		for _, id := range ids {
+			models = append(models, RunnerModel{ID: id})
+		}
+		if _, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{Name: name, CLIs: []RunnerCLI{{Name: assessorCLI, SignedIn: &yes, Models: models}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.s.observeModel(e.ctx, "claude-sonnet-9-9", "job", e.s.now())
+	static := map[string]string{
+		"Antigravity Neon":   auditModelName(antigravityAuditModel),
+		"Antigravity Sonnet": auditModelName(antigravitySonnetAuditModel),
+		"Claude Sonnet":      "claude/sonnet",
+	}
+	if got := presets(); !maps.Equal(got, static) {
+		t.Fatalf("with no runner: presets = %v, want %v", got, static)
+	}
+
+	register("current", "gemini-4-neon-low", "claude-sonnet-5-6-medium")
+	register("stale", "gemini-5-neon-high", "claude-sonnet-6-0-high")
+	e.exec(`UPDATE runners SET online = 0 WHERE name = 'stale'`)
+	want := map[string]string{
+		"Antigravity Neon":   "antigravity/gemini-4-neon-high",
+		"Antigravity Sonnet": "antigravity/claude-sonnet-5-6-high",
+		"Claude Sonnet":      "claude/sonnet",
+	}
+	if got := presets(); !maps.Equal(got, want) {
+		t.Fatalf("presets = %v, want %v", got, want)
+	}
+}

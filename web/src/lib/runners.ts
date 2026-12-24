@@ -263,6 +263,8 @@ export interface JobEscalationSettings {
   until?: string | null
   expired?: boolean
   source: 'default' | 'settings'
+  /** Quick fills, from the models your online runners report. */
+  presets: { label: string; target: string; effort: string }[]
 }
 
 export interface JobEscalationSettingsInput {
