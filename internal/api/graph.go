@@ -153,19 +153,21 @@ func nearbyText(key string, hits []core.GraphHit) string {
 
 func nearbyReason(path []core.GraphEdge) string {
 	for _, e := range path {
-		if strings.HasPrefix(e.From, "file:") || strings.HasPrefix(e.To, "file:") || e.Kind == "touches" {
+		if e.Kind == "changes" || strings.HasPrefix(e.From, "file:") || strings.HasPrefix(e.To, "file:") {
 			return "shared file"
 		}
 	}
 	for _, e := range path {
-		if strings.HasPrefix(e.From, "pull:") || strings.HasPrefix(e.To, "pull:") {
+		if e.Kind == "worked_in" || e.Kind == "named_by" || strings.HasPrefix(e.From, "pull:") || strings.HasPrefix(e.To, "pull:") {
 			return "shared PR"
 		}
 	}
 	if len(path) == 1 {
-		switch path[0].Label {
-		case "blocks", "blocked by", "follows", "precedes", "subtask of", "parent of":
-			return path[0].Label
+		switch path[0].Kind {
+		case "blocks", "follows", "subtask_of":
+			if lbl := oneLine(path[0].Label); lbl != "" {
+				return lbl
+			}
 		}
 	}
 	return "linked task"

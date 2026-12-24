@@ -709,16 +709,17 @@ type GraphQuery struct {
 // graphWalk is one query's view of the graph: what the actor may see, and
 // the likeness edges it may score.
 type graphWalk struct {
-	s       *Service
-	ctx     context.Context
-	actor   *Actor
-	g       *relGraph
-	guesses bool
-	idx     *simIndex
-	budget  int
-	roles   map[int64]bool
-	shared  map[int64]bool
-	issues  map[int32]bool
+	s        *Service
+	ctx      context.Context
+	actor    *Actor
+	g        *relGraph
+	guesses  bool
+	idx      *simIndex
+	budget   int
+	roles    map[int64]bool
+	shared   map[int64]bool
+	issues   map[int32]bool
+	skipEdge func(from int32, st gstep) bool
 }
 
 func (s *Service) newWalk(ctx context.Context, actor *Actor, guesses bool) (*graphWalk, error) {
@@ -784,11 +785,16 @@ func (w *graphWalk) steps(n int32) []gstep {
 		if e.basis == basisInferred && !w.guesses {
 			continue
 		}
+		var st gstep
 		if e.a == n {
-			out = append(out, gstep{e.b, e, true})
+			st = gstep{e.b, e, true}
 		} else {
-			out = append(out, gstep{e.a, e, false})
+			st = gstep{e.a, e, false}
 		}
+		if w.skipEdge != nil && w.skipEdge(n, st) {
+			continue
+		}
+		out = append(out, st)
 	}
 	if w.guesses && w.g.nodes[n].typ == KIssue {
 		for _, m := range w.alike(w.g.nodes[n].id) {
@@ -809,15 +815,20 @@ func (w *graphWalk) steps(n int32) []gstep {
 func (w *graphWalk) degree(n int32) int {
 	d := 0
 	for _, ei := range w.g.adj[n] {
-		e := &w.g.edges[ei]
+		e := w.g.edges[ei]
 		if e.basis == basisInferred && !w.guesses {
 			continue
 		}
-		other := e.a
-		if other == n {
-			other = e.b
+		var st gstep
+		if e.a == n {
+			st = gstep{e.b, e, true}
+		} else {
+			st = gstep{e.a, e, false}
 		}
-		if w.visible(other) {
+		if w.skipEdge != nil && w.skipEdge(n, st) {
+			continue
+		}
+		if w.visible(st.to) {
 			d++
 		}
 	}
@@ -1304,14 +1315,40 @@ func (s *Service) nearbyWork(ctx context.Context, actor *Actor, t *AgentTask) []
 	for _, i := range t.Named {
 		listed[i.Key] = true
 	}
-	v, err := s.Neighbourhood(ctx, actor, GraphQuery{Ref: d.Key, Hops: 4, Limit: 200, Guesses: false, Types: []string{KIssue}, Open: true})
+	w, err := s.newWalk(ctx, actor, false)
 	if err != nil {
 		return nil
 	}
+	src, err := s.graphRef(ctx, w, d.Key, "")
+	if err != nil {
+		return nil
+	}
+	// Disallow multi-hop co-mention hubs (e.g. A mentions ADR, B mentions ADR)
+	// during the walk itself: allow `mentions` only as a direct 1-hop edge from
+	// src to another issue. Filtering in the walk prevents a shorter 2-hop
+	// co-mention route from shadowing a real shared-file or shared-PR path.
+	w.skipEdge = func(from int32, st gstep) bool {
+		if st.edge.kind == "mentions" {
+			return from != src || w.g.nodes[st.to].typ != KIssue
+		}
+		return false
+	}
+	r := w.walk(src, 4, -1, graphMaxVisited)
+	q := GraphQuery{Types: []string{KIssue}, Open: true}
 	var out []GraphHit
-	for _, h := range v.Nodes {
-		if h.State != "in_progress" || listed[h.Ref] || !nearbyRelevantPath(h.Path) {
+	for _, n := range r.done {
+		if n == src || !graphWanted(&w.g.nodes[n], q) {
 			continue
+		}
+		node := w.graphNode(n)
+		if node.State != "in_progress" || listed[node.Ref] {
+			continue
+		}
+		h := GraphHit{
+			GraphNode: node,
+			Distance:  round2(r.dist[n]),
+			Hops:      r.hops[n],
+			Path:      w.edgesOf(src, r.path(n)),
 		}
 		if actor != nil && actor.User != nil {
 			h.SessionThreadID = s.activeIssueThreadID(ctx, actor.ID(), actor.Session, h.Node)
@@ -1321,28 +1358,6 @@ func (s *Service) nearbyWork(ctx context.Context, actor *Actor, t *AgentTask) []
 		}
 	}
 	return out
-}
-
-// nearbyRelevantPath filters out inferred edges and multi-hop pure-mention
-// chains (e.g. A mentions X, B mentions X) so unrelated tasks sharing a common
-// ADR/goal mention aren't surfaced as concurrent work.
-func nearbyRelevantPath(path []GraphEdge) bool {
-	if len(path) == 0 {
-		return false
-	}
-	allMentions := true
-	for _, e := range path {
-		if e.Basis == "inferred" || e.Kind == "similar" {
-			return false
-		}
-		if e.Kind != "mentions" {
-			allMentions = false
-		}
-	}
-	if len(path) >= 2 && allMentions {
-		return false
-	}
-	return true
 }
 
 // activeIssueThreadID returns the newest active T3 thread ID for an issue
