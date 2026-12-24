@@ -107,10 +107,20 @@ func TestMirrorQuarantineMigration0405(t *testing.T) {
 			(1, 'outside.approve', 'approval', 1, 'issue', 2, 'WP-2', 'approved an issue from outside', 20)`,
 		`INSERT INTO comments(id, issue_id, author_id, body, external_author, external_via, agent, created_at, updated_at) VALUES
 			(1, 3, NULL, '**mallory** commented on GitHub: zebra_laundered', 'forge-sync', 'Forgejo', 'forge/forge-sync', 15, 15),
-			(2, 3, NULL, 'native human note', 'me', 'Forgejo', '', 16, 16)`,
+			(2, 3, NULL, 'native human note', 'me', 'Forgejo', '', 16, 16),
+			(3, 2, NULL, 'approved mirrored note', 'forge-sync', 'Forgejo', '', 17, 17)`,
 		`INSERT INTO comment_links(comment_id, forge_id, external_id, url, origin) VALUES
 			(1, 4, '81', 'https://git.example.com/c/81', 1),
-			(2, 4, '82', 'https://git.example.com/c/82', 1)`,
+			(2, 4, '82', 'https://git.example.com/c/82', 1),
+			(3, 4, '83', 'https://git.example.com/c/83', 1)`,
+		`INSERT INTO audit_log(user_id, action, category, project_id, target_type, target_id, target, detail, created_at) VALUES
+			(1, 'outside.approve', 'approval', 1, 'issue', 2, 'WP-2', 'approved a comment by forge-sync from outside', 20)`,
+		`INSERT INTO pull_requests(id, forge_id, repo, number, created_at, updated_at) VALUES (1, 4, 'me/web', 7, 0, 0)`,
+		`INSERT INTO pr_events(pr_id, kind, actor, body, ext_id, created_at) VALUES
+			(1, 'changes_requested', 'forge-sync', '**alice** requested changes on GitHub: Hold it.', 'a', 1),
+			(1, 'approved', 'forge-sync', '**bo-b** approved on Forgejo.', 'b', 2),
+			(1, 'commented', 'forge-sync', 'no header: **eve** approved on GitHub.', 'c', 3),
+			(1, 'approved', 'me', '**alice** approved on GitHub: typed by me', 'd', 4)`,
 		`INSERT INTO events(issue_id, kind, new_value, data, created_at) VALUES (3, 'issue.commented', 'zebra_laundered', '{"comment_id":1}', 15)`,
 		`INSERT INTO issue_search(rowid, key, title, body) VALUES (3, 'WP-3', 'Native', 'Written natively. zebra_laundered native human note')`,
 	} {
@@ -146,7 +156,10 @@ func TestMirrorQuarantineMigration0405(t *testing.T) {
 	check(`SELECT draft, outside, outside_forge, outside_relayed_from, text_agent, reporter_agent FROM issues WHERE id = 1`, int64(1), int64(1), int64(4), "mirror", "", "")
 	check(`SELECT draft, outside FROM issues WHERE id = 2`, int64(0), int64(0))
 	check(`SELECT draft, outside, text_agent, reporter_agent FROM issues WHERE id = 3`, int64(0), int64(0), "forge/me", "forge/me")
-	check(`SELECT group_concat(body) FROM comments`, "native human note")
+	check(`SELECT group_concat(body, '; ') FROM (SELECT body FROM comments ORDER BY id)`, "native human note; approved mirrored note")
+	check(`SELECT group_concat(ext_id || '=' || relay_author || '@' || relayed_from, ' ') FROM (SELECT * FROM pr_events ORDER BY id)`,
+		"a=alice@github b=bo-b@forgejo c=@ d=@")
+	check(`SELECT outside_quarantined FROM issues WHERE id = 1`, int64(1))
 	check(`SELECT issue_id, forge_id, external_id, author, relayed_from FROM outside_text`, int64(3), int64(4), "81", "forge-sync", "mirror")
 	check(`SELECT new_value FROM events WHERE kind = 'issue.commented'`, "")
 	check(`SELECT count(*) FROM issue_search WHERE issue_search MATCH 'zebra_laundered'`, int64(0))

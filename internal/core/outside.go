@@ -286,7 +286,7 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 				mirrorAgent := forgeLoginAgent(f.MirrorAccount)
 				return s.write(ctx, SystemActor(), func(t *tx) error {
 					if _, err := t.ExecContext(ctx, `UPDATE issues
-						SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?,
+						SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?, outside_quarantined = 1,
 						    text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
 						    reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END,
 						    updated_at = ?
@@ -552,17 +552,20 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 
 // releaseOutsideIssue publishes an issue held as outside text whose author
 // turned out to be a person, with the drafts under it that weren't from
-// outside themselves. Quietly: it was news when it arrived. agent is who its
-// text counts as written by, when agents may write as that login (WP-282).
+// outside themselves. One quarantined after it was published goes alone: the
+// drafts under it never waited on it (WP-2705). Quietly: it was news when it
+// arrived. agent is who its text counts as written by, when agents may write
+// as that login (WP-282).
 func (s *Service) releaseOutsideIssue(ctx context.Context, t *tx, issueID int64, agent string) error {
-	ids, err := queryIDs(ctx, t, `WITH RECURSIVE d(id) AS (SELECT ? UNION SELECT x.id FROM issues x JOIN d ON x.parent_id = d.id WHERE x.outside = 0)
-		SELECT i.id FROM d JOIN issues i ON i.id = d.id WHERE i.draft = 1`, issueID)
+	ids, err := queryIDs(ctx, t, `WITH RECURSIVE d(id) AS (SELECT ? UNION SELECT x.id FROM issues x JOIN d ON x.parent_id = d.id
+			WHERE x.outside = 0 AND NOT EXISTS (SELECT 1 FROM issues root WHERE root.id = ? AND root.outside_quarantined = 1))
+		SELECT i.id FROM d JOIN issues i ON i.id = d.id WHERE i.draft = 1`, issueID, issueID)
 	if err != nil {
 		return err
 	}
 	now := s.nowMS()
 	for _, id := range ids {
-		if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', updated_at = ? WHERE id = ?`, now, id); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', outside_quarantined = 0, updated_at = ? WHERE id = ?`, now, id); err != nil {
 			return err
 		}
 		if id == issueID {
@@ -682,7 +685,7 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 	}
 	forgeAgent := forgeLoginAgent(account)
 	if _, err := t.ExecContext(ctx, `UPDATE issues
-		SET draft = 1, outside = 1, outside_by = '', outside_forge = ?, outside_relayed_from = 'mirror',
+		SET draft = 1, outside = 1, outside_by = '', outside_forge = ?, outside_relayed_from = 'mirror', outside_quarantined = 1,
 		    text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
 		    reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END,
 		    updated_at = ?

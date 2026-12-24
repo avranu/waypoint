@@ -7,6 +7,10 @@ ALTER TABLE outside_text ADD COLUMN relayed_from TEXT NOT NULL DEFAULT '';
 ALTER TABLE outside_pr_text ADD COLUMN relayed_from TEXT NOT NULL DEFAULT '';
 ALTER TABLE pr_events ADD COLUMN relay_author TEXT NOT NULL DEFAULT '';
 ALTER TABLE pr_events ADD COLUMN relayed_from TEXT NOT NULL DEFAULT '';
+ALTER TABLE review_comments ADD COLUMN relayed_from TEXT NOT NULL DEFAULT '';
+-- Set on an item that was published and then quarantined: the drafts under it
+-- were never waiting on it, so releasing it publishes it alone.
+ALTER TABLE issues ADD COLUMN outside_quarantined INTEGER NOT NULL DEFAULT 0;
 
 -- Quarantine previously laundered mirror-forge issues and comments that were
 -- imported while mirror_account was trusted in forge_people and never
@@ -25,6 +29,7 @@ SET draft = 1,
         LIMIT 1
     ),
     outside_relayed_from = 'mirror',
+    outside_quarantined = 1,
     text_agent = CASE WHEN EXISTS (
         SELECT 1 FROM external_links el
         JOIN project_repos r ON r.project_id = issues.project_id AND lower(r.repo) = lower(el.repo)
@@ -93,3 +98,27 @@ DROP TABLE wp2705_mirror_comments;
 
 UPDATE project_repos SET last_synced_at = NULL
 WHERE sync_issues = 1 AND forge_id IN (SELECT id FROM forges WHERE mirror_account != '');
+
+-- Name the reviewer behind history rows the mirror posted before the relay
+-- columns, from the header at the start of the stored excerpt. Left unnamed,
+-- a mirrored "changes requested" is keyed by the mirror account, and no later
+-- relayed review, even that reviewer's approval, would ever replace it.
+WITH head(forge, tail) AS (
+    SELECT f.column1, ' ' || v.column1 || ' on ' || f.column2 || p.column1
+    FROM (VALUES ('reviewed'), ('commented'), ('replied'), ('approved'), ('requested changes')) v,
+         (VALUES ('github', 'GitHub'), ('forgejo', 'Forgejo')) f,
+         (VALUES (':'), ('.')) p
+), mirrored AS (
+    SELECT e.id, substr(e.body, 3, instr(substr(e.body, 3), '**') - 1) AS author,
+        substr(e.body, 4 + instr(substr(e.body, 3), '**')) AS rest
+    FROM pr_events e
+    JOIN pull_requests pr ON pr.id = e.pr_id
+    JOIN forges g ON g.id = pr.forge_id AND g.mirror_account != ''
+    WHERE lower(e.actor) = lower(g.mirror_account)
+      AND substr(e.body, 1, 2) = '**' AND instr(substr(e.body, 3), '**') > 1
+), named AS (
+    SELECT m.id, m.author, head.forge
+    FROM mirrored m JOIN head ON substr(m.rest, 1, length(head.tail)) = head.tail
+)
+UPDATE pr_events SET relay_author = named.author, relayed_from = named.forge
+FROM named WHERE pr_events.id = named.id;

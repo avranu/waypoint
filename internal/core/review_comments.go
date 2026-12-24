@@ -143,6 +143,7 @@ type PRReviewComment struct {
 	findingSeverity string
 	relayID         string
 	relayAuthor     string
+	relayedFrom     string
 	mirror          string
 }
 
@@ -246,7 +247,7 @@ func commentRef(ref string) (int64, error) {
 }
 
 const rcCols = `c.id, c.pr_id, c.kind, c.ext_id, c.thread_id, coalesce(c.finding_id, 0), c.author, c.bot, c.path, coalesce(c.line, 0), c.sha, c.body, c.url,
-	c.outdated, c.resolved, c.verdict, c.note, c.fix_sha, c.reply_id, c.reactions, c.created_at, c.gone_at IS NOT NULL, coalesce(f.state, ''), coalesce(f.severity, ''), c.relay_id, c.relay_author,
+	c.outdated, c.resolved, c.verdict, c.note, c.fix_sha, c.reply_id, c.reactions, c.created_at, c.gone_at IS NOT NULL, coalesce(f.state, ''), coalesce(f.severity, ''), c.relay_id, c.relay_author, c.relayed_from,
 	coalesce(mf.mirror_account, '')`
 
 // rcFrom joins what rcCols reads: the finding a comment is, and its
@@ -260,7 +261,7 @@ func scanRC(sc interface{ Scan(...any) error }) (*PRReviewComment, error) {
 	var replyID string
 	var at int64
 	if err := sc.Scan(&rc.id, &rc.prID, &rc.Kind, &rc.extID, &rc.threadID, &rc.FindingID, &rc.Author, &rc.Bot, &rc.Path, &rc.Line, &rc.SHA, &rc.Body, &rc.URL,
-		&rc.Outdated, &rc.Resolved, &rc.Verdict, &rc.Note, &rc.FixSHA, &replyID, &reactions, &at, &rc.Gone, &rc.findingState, &rc.findingSeverity, &rc.relayID, &rc.relayAuthor, &rc.mirror); err != nil {
+		&rc.Outdated, &rc.Resolved, &rc.Verdict, &rc.Note, &rc.FixSHA, &replyID, &reactions, &at, &rc.Gone, &rc.findingState, &rc.findingSeverity, &rc.relayID, &rc.relayAuthor, &rc.relayedFrom, &rc.mirror); err != nil {
 		return nil, err
 	}
 	rc.Ref = "c" + strconv.FormatInt(rc.id, 10)
@@ -386,7 +387,7 @@ type rcIn struct {
 	findingID                                           int64
 	at, updated                                         int64
 	resolvedBy                                          string
-	relayID, relayAuthor                                string
+	relayID, relayAuthor, relayedFrom                   string
 }
 
 // isReviewComment says whether a comment on pr is one someone has to deal
@@ -451,10 +452,10 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 					continue
 				}
 				var bot bool
-				var relayID, relayAuthor string
+				var relayID, relayAuthor, relayedFrom string
 				if isMirrorAccount(f, c.Author) {
 					if r, ok := parseRelay(c.Body); ok {
-						relayID, relayAuthor = r.finding, r.author
+						relayID, relayAuthor, relayedFrom = r.finding, r.author, r.forge
 						bot = s.isTrustedRelayedReviewBot(ctx, s.db.R, r.author)
 					}
 				} else {
@@ -462,7 +463,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				}
 				in = append(in, rcIn{kind: "inline", extID: c.ID, threadID: t.ID, author: c.Author, path: t.Path, line: t.Line, sha: c.SHA,
 					body: c.Body, url: commentURL(f, pr, "inline", c.ID), outdated: t.Outdated, resolved: t.Resolved, resolvedBy: t.ResolvedBy,
-					bot: bot, at: c.At.UnixMilli(), updated: c.At.UnixMilli(), relayID: relayID, relayAuthor: relayAuthor})
+					bot: bot, at: c.At.UnixMilli(), updated: c.At.UnixMilli(), relayID: relayID, relayAuthor: relayAuthor, relayedFrom: relayedFrom})
 			}
 		}
 	}
@@ -514,7 +515,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				}
 				in = append(in, rcIn{kind: p.kind, extID: p.extID, author: n.Author, path: p.path, line: p.line, sha: n.SHA, body: p.body,
 					url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), bot: p.bot, at: n.At.UnixMilli(), updated: max(n.UpdatedAt.UnixMilli(), n.At.UnixMilli()),
-					relayID: p.relayID, relayAuthor: p.relayAuthor})
+					relayID: p.relayID, relayAuthor: p.relayAuthor, relayedFrom: p.relayedFrom})
 			}
 		}
 	}
@@ -628,14 +629,15 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			body := excerpt(tidyReviewBody(c.author, c.body), storedCommentChars)
 			var id int64
 			err := t.QueryRowContext(ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, url,
-				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author, relayed_from) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(pr_id, kind, ext_id) DO UPDATE SET thread_id = excluded.thread_id, finding_id = coalesce(excluded.finding_id, finding_id),
 				bot = excluded.bot, path = excluded.path, line = coalesce(excluded.line, line), body = excluded.body, url = excluded.url, outdated = excluded.outdated,
 				resolved = excluded.resolved, updated_at = max(updated_at, excluded.updated_at), gone_at = NULL,
 				relay_id = CASE WHEN excluded.relay_id != '' THEN excluded.relay_id ELSE relay_id END,
-				relay_author = CASE WHEN excluded.relay_author != '' THEN excluded.relay_author ELSE relay_author END
+				relay_author = CASE WHEN excluded.relay_author != '' THEN excluded.relay_author ELSE relay_author END,
+				relayed_from = CASE WHEN excluded.relayed_from != '' THEN excluded.relayed_from ELSE relayed_from END
 				RETURNING id`, pr.ID, c.kind, c.extID, c.threadID, finding, c.author, c.bot, c.path, line, c.sha, body, c.url,
-				c.outdated, c.resolved, orMS(c.at, now), orMS(c.updated, now), now, c.relayID, c.relayAuthor).Scan(&id)
+				c.outdated, c.resolved, orMS(c.at, now), orMS(c.updated, now), now, c.relayID, c.relayAuthor, c.relayedFrom).Scan(&id)
 			if err != nil {
 				return err
 			}
@@ -970,18 +972,16 @@ func (s *Service) checkedAgain(ctx context.Context, pr *PullRequest, rc *PRRevie
 	var n int
 	reviewer := cmp(rc.relayAuthor, rc.Author)
 	if rc.mirrored() {
-		if rc.relayAuthor == "" {
+		// The same login on another source forge is someone else. The stored
+		// body is an excerpt the relay header can't be read back from.
+		if rc.relayAuthor == "" || rc.relayedFrom == "" {
 			return "", false
-		}
-		relayedForge := ""
-		if r, ok := parseRelay(rc.Body); ok {
-			relayedForge = r.forge
 		}
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ?
 			AND actor = ? COLLATE NOCASE AND relay_author = ? COLLATE NOCASE
-			AND relayed_from NOT IN ('', 'mirror') AND (? = '' OR relayed_from = ?)
+			AND relayed_from = ?
 			AND kind IN (`+kinds+`)
-			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, rc.relayAuthor, relayedForge, relayedForge, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
+			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, rc.relayAuthor, rc.relayedFrom, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
 			return "", false
 		}
 	} else {

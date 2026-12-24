@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -168,7 +169,10 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 			cleaned = append(cleaned, l)
 		}
 	}
+	// Pull requests with held comments let in here, to read again.
+	var reread []int64
 	err := s.write(ctx, actor, func(t *tx) error {
+		reread = nil
 		if len(cleaned) == 0 {
 			if _, err := t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, trustedRelayedReviewBotsSetting); err != nil {
 				return err
@@ -190,11 +194,13 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 			effective = cleaned
 		}
 		for _, bot := range effective {
-			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text
+			ids, err := queryIDs(ctx, t, `DELETE FROM outside_pr_text
 				WHERE state = 'held' AND external_id != '' AND relayed_from != '' AND relayed_from != 'mirror'
-					AND author = ? COLLATE NOCASE`, bot); err != nil {
+					AND author = ? COLLATE NOCASE RETURNING pr_id`, bot)
+			if err != nil {
 				return err
 			}
+			reread = append(reread, ids...)
 		}
 		t.audit(AuditEntry{Action: "settings.relayed_review_bots", Category: AuditSettings, TargetType: "settings", Target: trustedRelayedReviewBotsSetting, Detail: detail})
 		return nil
@@ -202,7 +208,31 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 	if err != nil {
 		return nil, err
 	}
+	s.rereadReviewComments(ctx, reread)
 	return s.TrustedRelayedReviewBots(ctx)
+}
+
+// rereadReviewComments reads the pull requests' review comments from the
+// forge again, in the background, one after another. Nothing else would on a
+// quiet pull request.
+func (s *Service) rereadReviewComments(ctx context.Context, prIDs []int64) {
+	if len(prIDs) == 0 {
+		return
+	}
+	slices.Sort(prIDs)
+	prIDs = slices.Compact(prIDs)
+	bg := context.WithoutCancel(ctx)
+	s.goBG(func() {
+		for _, id := range prIDs {
+			pr, err := s.prByID(bg, s.db.R, id)
+			if err == nil {
+				_, err = s.syncReviewComments(bg, pr)
+			}
+			if err != nil && readFault(err) && !errors.Is(err, ErrNotFound) {
+				s.log.WarnContext(bg, "read review comments let in by the review bot allowlist", "pr", id, "err", err)
+			}
+		}
+	})
 }
 
 // isTrustedRelayedReviewBotErr reports whether login is on the explicit

@@ -1276,6 +1276,22 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
 			t.Fatal(err)
 		}
+		// A person approves an issue and a comment the mirror account posted while
+		// it was still unlisted: both match what quarantine looks for, so only the
+		// approval keeps them published.
+		nativeKey := w.issue(303, "Native issue", "Body.", "me")
+		okBody := "_Opened on GitHub by **mallory** as [#305](https://github.com/o/r/issues/305)._\n\nReviewed by a person."
+		okKey := w.issue(305, "Approved mirrored", okBody, "forge-sync")
+		if _, err := e.s.PublishIssue(e.ctx, e.admin, okKey); err != nil {
+			t.Fatal(err)
+		}
+		okComment := "**mallory** commented on GitHub:\n\nApproved mirrored comment.\n\n<!-- forge-sync:comment github 704 -->"
+		w.comment(303, 704, "created", okComment, "forge-sync")
+		if held := w.outside(nativeKey); len(held) != 1 {
+			t.Fatalf("expected the mirrored comment held, got %+v", held)
+		} else if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
 		// Before MirrorAccount is set, forge-sync is listed as an agent account in
 		// forge_people (the pre-WP-2705 vulnerability setup).
 		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
@@ -1300,7 +1316,8 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		aliceBody := "_Opened on GitHub by **alice** as [#302](https://github.com/o/r/issues/302)._\n\nLegit mirrored issue."
 		strangerKey := w.issue(301, "Stranger laundered", strangerBody, "forge-sync")
 		aliceKey := w.issue(302, "Alice mirrored", aliceBody, "forge-sync")
-		nativeKey := w.issue(303, "Native issue", "Body.", "me")
+		// A draft a person keeps under alice's published issue.
+		childKey := e.issue(e.admin, IssueInput{Project: w.p.Key, Title: "Not ready yet", Parent: aliceKey, Draft: true}).Key
 		strangerComment := "**mallory** commented on GitHub:\n\nLaundered comment zebra303.\n\n<!-- forge-sync:comment github 701 -->"
 		aliceComment := "**alice** commented on GitHub:\n\nLegit mirrored comment.\n\n<!-- forge-sync:comment github 702 -->"
 		w.comment(303, 701, "created", strangerComment, "forge-sync")
@@ -1338,8 +1355,11 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if _, err := e.s.GetIssue(e.ctx, agentActor, strangerKey); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("agent still sees quarantined laundered stranger issue: %v", err)
 		}
-		if cs, err := e.s.ListComments(e.ctx, agentActor, nativeKey); err != nil || len(cs) != 1 || cs[0].Body != "Approved native comment." {
-			t.Fatalf("expected only approved native comment visible to agent after quarantine, got %+v (%v)", cs, err)
+		if cs, err := e.s.ListComments(e.ctx, agentActor, nativeKey); err != nil || len(cs) != 2 || cs[0].Body != okComment || cs[1].Body != "Approved native comment." {
+			t.Fatalf("expected only the two approved comments visible to agent after quarantine, got %+v (%v)", cs, err)
+		}
+		if d := e.get(agentActor, okKey); d.Draft || d.Outside {
+			t.Fatalf("approved mirrored issue was wrongly re-held: %+v", d.Issue)
 		}
 		if d := e.get(agentActor, approvedKey); d.Draft || d.Outside {
 			t.Fatalf("explicitly approved issue was wrongly re-held: %+v", d.Issue)
@@ -1353,11 +1373,13 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 			{Number: 302, Title: "Alice mirrored", Body: aliceBody, Author: "forge-sync", State: "open", URL: "https://github.com/me/web/issues/302"},
 			{Number: 303, Title: "Native issue", Body: "Body.", Author: "me", State: "open", URL: "https://github.com/me/web/issues/303"},
 			{Number: 304, Title: "Approved stranger", Body: "Approved body.", Author: "eve", State: "open", URL: "https://github.com/me/web/issues/304"},
+			{Number: 305, Title: "Approved mirrored", Body: okBody, Author: "forge-sync", State: "open", URL: "https://github.com/me/web/issues/305"},
 		}
 		w.mem.comments[mk(fj, "me/web", 303)] = []ForgeComment{
 			{ID: "701", Author: "forge-sync", Body: strangerComment},
 			{ID: "702", Author: "forge-sync", Body: aliceComment},
 			{ID: "703", Author: "eve", Body: "Approved native comment."},
+			{ID: "704", Author: "forge-sync", Body: okComment},
 		}
 		w.mem.mu.Unlock()
 		repos, err := e.s.ListProjectRepos(e.ctx, e.admin, w.p.Key)
@@ -1380,8 +1402,14 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		} else if d.TextAgent != "" || d.ReporterAgent != "" {
 			t.Fatalf("restored person-only human issue kept stale mirror provenance: text_agent=%q reporter_agent=%q", d.TextAgent, d.ReporterAgent)
 		}
-		if cs, err := e.s.ListComments(e.ctx, agentActor, nativeKey); err != nil || len(cs) != 2 {
-			t.Fatalf("expected approved native + alice mirrored comments after SyncRepo, got %+v (%v)", cs, err)
+		if d := e.get(e.admin, childKey); !d.Draft {
+			t.Fatalf("releasing alice's quarantined issue published the draft under it: %+v", d.Issue)
+		}
+		if d := e.get(agentActor, okKey); d.Draft || d.Outside {
+			t.Fatalf("approved mirrored issue was re-held on SyncRepo: %+v", d.Issue)
+		}
+		if cs, err := e.s.ListComments(e.ctx, agentActor, nativeKey); err != nil || len(cs) != 3 {
+			t.Fatalf("expected the approved comments + alice's mirrored one after SyncRepo, got %+v (%v)", cs, err)
 		}
 		if held := w.outside(nativeKey); len(held) != 1 || held[0].Author != "mallory" {
 			t.Fatalf("expected mallory comment held after SyncRepo, got %+v", held)
@@ -1649,4 +1677,104 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 				c2.Bot, c2.botComment(), be.s.nitpickBot(be.ctx, be.s.db.R, c2))
 		}
 	})
+}
+
+// A dealt-with note a trusted bot wrote stays that bot's on the next sync,
+// and a fix is verified only by the same login on the same source forge.
+func TestMirrorRelayIdentitySurvivesResync(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.f = fj
+	gh := be.forge("github", "https://github.com", false)
+	if _, err := be.s.SetForgePeople(be.ctx, be.admin, gh.ID, []ForgePersonInput{
+		{Login: "alice", User: be.admin.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.SetForgePeople(be.ctx, be.admin, fj.ID, []ForgePersonInput{
+		{Login: bsPR.Author, User: be.admin.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	at := be.clockNow()
+	be.sg.setNotes(
+		PRNote{ID: "971", Kind: "comment", Author: "mirror", At: at,
+			Body: "**coderabbitai[bot]** commented on GitHub:\n\nFix the nil check.\n\n<!-- forge-sync:comment github 971 -->"},
+		PRNote{ID: "972", Kind: "comment", Author: "mirror", At: at,
+			Body: "**alice** requested changes on GitHub:\n\nHandle the error.\n\n<!-- forge-sync:review github 972 -->"},
+	)
+	pr := be.open()
+	sync := func() {
+		t.Helper()
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync()
+	for _, id := range []string{"971", "972"} {
+		c := be.comment(id)
+		if err := be.s.write(be.ctx, be.admin, func(tx *tx) error {
+			return be.s.recordVerdict(be.ctx, tx, c.id, pr.ID, VerdictFixed, "fixed", "newsha2", "", rcBy{kind: "agent", name: "agent"}, 0, "fixed")
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync()
+	if c := be.comment("971"); !c.Bot {
+		t.Errorf("a resync made the fixed bot comment a person's: %+v", c)
+	}
+
+	approve := func(id, forge, kind string) bool {
+		t.Helper()
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "approved", sha: "newsha2",
+			ForgeComment: ForgeComment{ID: id, Author: "mirror",
+				Body: "**alice** approved on " + forge + ":\n\nLGTM.\n\n<!-- forge-sync:review " + kind + " 973 -->"},
+		})
+		_, ok := be.s.checkedAgain(be.ctx, pr, be.comment("972"), nil)
+		return ok
+	}
+	if approve("ev-forgejo", "Forgejo", "forgejo") {
+		t.Error("another forge's alice verified the GitHub alice's comment")
+	}
+	if !approve("ev-github", "GitHub", "github") {
+		t.Error("the GitHub alice's own approval did not verify the comment")
+	}
+}
+
+// Allowlisting a review bot reads its held comments back into the pull
+// request without waiting for something else to happen there.
+func TestAllowlistingReviewBotRereadsHeldComments(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.f = fj
+	if _, err := be.s.SetForgePeople(be.ctx, be.admin, fj.ID, []ForgePersonInput{
+		{Login: bsPR.Author, User: be.admin.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.sg.setNotes(PRNote{ID: "981", Kind: "comment", Author: "mirror", At: be.clockNow(),
+		Body: "**custom-reviewer[bot]** commented on GitHub:\n\nCheck the lock order.\n\n<!-- forge-sync:comment github 981 -->"})
+	pr := be.open()
+	if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID); err != nil || len(held) != 1 {
+		t.Fatalf("expected the bot's comment held, got %+v %v", held, err)
+	}
+	if _, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, []string{"custom-reviewer[bot]"}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if c := be.comment("981"); c == nil || !c.Bot {
+		t.Fatalf("allowlisted bot's comment was not read back: %+v", c)
+	}
 }

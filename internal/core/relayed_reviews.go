@@ -203,6 +203,8 @@ type notePart struct {
 	line                    int
 	bot                     bool
 	relayID, relayAuthor    string
+	// relayedFrom is the source forge kind of a relayed note.
+	relayedFrom string
 }
 
 // noteParts are the review comments in a review body or conversation
@@ -226,19 +228,23 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 	fromMirror := mirror != "" && strings.EqualFold(strings.TrimSpace(n.Author), strings.TrimSpace(mirror))
 	oneBot := !fromMirror && (isBotLogin(n.Author) || ours.botText(n.Author, n.Body))
 	one := []notePart{{kind: n.Kind, extID: n.ID, body: n.Body, bot: oneBot}}
+	r, ok := parseRelay(n.Body)
+	relay := ok && fromMirror
+	// Who wrote it is read before a note is kept whole: the upsert stores
+	// bot, so a dealt-with bot note must not come back as a person's.
+	bot := relay && trustedBot != nil && trustedBot(r.author)
+	if relay {
+		one[0].bot, one[0].relayAuthor, one[0].relayedFrom = bot, r.author, r.forge
+	}
 	if whole && !cutInPacket(n.Body) {
 		return one
 	}
-	r, ok := parseRelay(n.Body)
-	if !ok || !fromMirror {
+	if !relay {
 		if statusOnly(n.Body, -1) {
 			return nil
 		}
 		return one
 	}
-	bot := trustedBot != nil && trustedBot(r.author)
-	one[0].bot = bot
-	one[0].relayAuthor = r.author
 	switch {
 	case r.verb == "approved" || r.verb == "dismissed":
 		return nil
@@ -251,7 +257,7 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 	head, lines := splitRelayLines(r.text)
 	var out []notePart
 	if !statusOnly(head, len(lines)) {
-		out = append(out, notePart{kind: n.Kind, extID: n.ID, body: r.header + "\n\n" + head, bot: bot, relayAuthor: r.author})
+		out = append(out, notePart{kind: n.Kind, extID: n.ID, body: r.header + "\n\n" + head, bot: bot, relayAuthor: r.author, relayedFrom: r.forge})
 	}
 	places, seen := map[string]int{}, map[string]int{}
 	for _, l := range lines {
@@ -269,7 +275,7 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 				id += "-" + strconv.Itoa(seen[id])
 			}
 		}
-		out = append(out, notePart{kind: "relayed", extID: id, path: l.path, line: l.line, bot: bot, relayID: l.finding, relayAuthor: r.author,
+		out = append(out, notePart{kind: "relayed", extID: id, path: l.path, line: l.line, bot: bot, relayID: l.finding, relayAuthor: r.author, relayedFrom: r.forge,
 			body: "**" + r.author + "** " + r.verb + " on " + l.place + ":\n\n" + l.text})
 	}
 	return out
