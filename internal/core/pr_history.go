@@ -453,9 +453,15 @@ func (s *Service) RefreshPullRequests(ctx context.Context) {
 		hooked := s.hookDelivers(ctx, f.ID, x.repo)
 		for _, fp := range prs {
 			if !hooked && (fp.State == "open" || fp.State == "draft") {
-				s.onForgePull(ctx, f, x.repo, fp)
+				if err := s.onForgePull(ctx, f, x.repo, fp); err != nil {
+					continue
+				}
 			} else if err := s.refreshPR(ctx, f, x.repo, fp); err != nil {
 				s.log.WarnContext(ctx, "refresh pull request", "repo", x.repo, "number", fp.Number, "err", err)
+				continue
+			}
+			if fp.botSkippedText {
+				continue
 			}
 			s.refreshPRMentions(ctx, f, x.repo, fp)
 		}
@@ -512,8 +518,7 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 	settled := fp.State == "closed" || fp.State == "merged"
 	switch {
 	case old != nil && old.HeadSHA == "" && !settled && fp.HeadSHA != "":
-		s.onForgePull(ctx, f, repo, fp)
-		return nil
+		return s.onForgePull(ctx, f, repo, fp)
 	case old == nil && !settled:
 		c := *fp
 		c.HeadSHA = ""

@@ -1198,14 +1198,25 @@ func (s *Service) handleForgeEvent(ctx context.Context, f *Forge, ev *forgeEvent
 			_ = s.db.R.QueryRowContext(ctx, `SELECT head_ref FROM pull_requests WHERE forge_id = ? AND url = ?`, f.ID, ev.item.URL).Scan(&ev.branch)
 		}
 		if ev.pr != nil {
-			s.onForgePull(ctx, f, ev.repo, ev.pr)
+			if err := s.onForgePull(ctx, f, ev.repo, ev.pr); err != nil {
+				return err
+			}
 		}
-		link := s.linkItem(ctx, f, ev.item)
-		open := ev.item.State == "open" || ev.item.State == "draft" || ev.item.State == "merged"
-		if _, err := s.scanPull(ctx, f, ev.repo, ev.item, link, ev.branch, open); err != nil {
-			s.log.WarnContext(ctx, "record forge mentions", "url", ev.item.URL, "err", err)
+		if ev.pr == nil || !ev.pr.botSkippedText {
+			link := s.linkItem(ctx, f, ev.item)
+			open := ev.item.State == "open" || ev.item.State == "draft" || ev.item.State == "merged"
+			if _, err := s.scanPull(ctx, f, ev.repo, ev.item, link, ev.branch, open); err != nil {
+				s.log.WarnContext(ctx, "record forge mentions", "url", ev.item.URL, "err", err)
+			}
+			s.applyLinkState(ctx, ev.item.URL, link)
+		} else if ev.item != nil {
+			// Settled dependency-bot PR recorded its state transition during a
+			// transient screen outage while retaining its screened title:
+			// update existing link state without scanning unscreened body text.
+			safeItem := *ev.item
+			safeItem.Body = ""
+			s.applyLinkState(ctx, safeItem.URL, s.linkItem(ctx, f, &safeItem))
 		}
-		s.applyLinkState(ctx, ev.item.URL, link)
 		s.onPRActivity(ctx, f, ev.repo, ev.review)
 	case "review":
 		if ev.review.Body != "" {

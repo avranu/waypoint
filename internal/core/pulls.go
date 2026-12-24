@@ -310,12 +310,14 @@ func isBotLogin(login string) bool {
 
 // onForgePull records a pull request webhook and, when it brings a new
 // head, readiness or a reopening, fires pr.updated in each project with bots
-// on for the repo.
-func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *ForgePR) {
+// on for the repo. It returns any recordPR error so callers skip mention
+// scanning on unscreened text (audit 5940.2).
+func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *ForgePR) error {
 	var attached int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM project_repos WHERE forge_id = ? AND repo = ? COLLATE NOCASE`, f.ID, repo).Scan(&attached); err != nil || attached == 0 {
-		return
+		return nil
 	}
+	orig := fp
 	if fp.HeadSHA == "" || fp.Author == "" {
 		if c, ok := s.Forges.(ForgePRs); ok {
 			if full, err := c.GetPR(ctx, f, repo, fp.Number); err == nil {
@@ -335,11 +337,15 @@ func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *Fo
 		}
 	}
 	pr, err := s.recordPR(ctx, f, repo, fp, true)
+	if orig != nil && fp != orig {
+		orig.botChecked, orig.botHold, orig.botSkippedText = fp.botChecked, fp.botHold, fp.botSkippedText
+	}
 	if err != nil {
 		s.log.WarnContext(ctx, "record pull request", "repo", repo, "number", fp.Number, "err", err)
-		return
+		return err
 	}
 	s.afterPRRecorded(ctx, f, pr)
+	return nil
 }
 
 // recordPR stores a pull request as its forge reports it, and what changed
@@ -385,6 +391,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			keepOldTitleOnTransient = true
 			fp.botChecked = true
 			fp.botHold = false
+			fp.botSkippedText = true
 		} else {
 			fp.botChecked = true
 			fp.botHold = len(reasons) > 0

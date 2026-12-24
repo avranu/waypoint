@@ -1196,5 +1196,13 @@ func (s *Service) prTitleShown(ctx context.Context, f *Forge, item *ForgeItem) b
 		return false
 	}
 	v := s.prVoice(ctx, f)
-	return !v.authorOutside(ctx, s.db.R, item.Author, effectiveAuthor(f, item.Author, item.Body))
+	if v.authorOutside(ctx, s.db.R, item.Author, effectiveAuthor(f, item.Author, item.Body)) {
+		return false
+	}
+	if isDependencyBotLogin(item.Author) {
+		if reasons, _ := s.botTextScreen(ctx, item.Title+"\n\n"+item.Body); len(reasons) > 0 {
+			return false
+		}
+	}
+	return true
 }
