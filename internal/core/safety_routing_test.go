@@ -254,13 +254,14 @@ func TestSafetyRoutingModelFamilyAndExcludes(t *testing.T) {
 			t.Errorf("safetyCrossFamilyExcludes(%q) = %v, must not contain overbroad glob %q", bad.model, got, bad.forbid)
 		}
 	}
-	for _, route := range []string{"", "free", "extract/safety", "LLM gateway · extract/safety"} {
+	for _, route := range []string{"", "free", "extract/safety", "LLM gateway · extract/safety", "allenai/olmo-3-32b", "upstage/solar-pro-3", "cognitivecomputations/dolphin-3"} {
 		if got, ok := safetyCrossFamilyExcludes(route); ok || len(got) != 0 {
 			t.Errorf("safetyCrossFamilyExcludes(%q) = (%v, %v), want (nil, false)", route, got, ok)
 		}
 	}
 
-	// Set-intersection and exact/leaf post-check catches hybrid siblings and route fallbacks.
+	// Set-intersection, exact/leaf, and unlisted-family fail-closed post-check
+	// catch hybrid siblings, route fallbacks, and unrecognized model families (c11640 / 5894.9).
 	if !safetyModelsShareFamily("LLM gateway · aisingapore/qwen-sea-lion-v4", "LLM gateway · aisingapore/sea-lion-v3") {
 		t.Error("qwen-sea-lion and sea-lion must be detected as sharing a family")
 	}
@@ -269,6 +270,12 @@ func TestSafetyRoutingModelFamilyAndExcludes(t *testing.T) {
 	}
 	if !safetyModelsShareFamily("openrouter/custom-model", "nvidia/custom-model") {
 		t.Error("same leaf model across providers must share family")
+	}
+	if !safetyModelsShareFamily("allenai/olmo-3-32b", "allenai/olmo-3-7b-instruct") {
+		t.Error("unlisted sibling models must fail closed as sharing family")
+	}
+	if !safetyModelsShareFamily("deepseek/deepseek-v4.1-flash", "upstage/solar-pro-3") {
+		t.Error("unlisted auditor model family must fail closed as sharing family")
 	}
 	if !safetyModelsShareFamily("deepseek/deepseek-v4.1-flash", "LLM gateway · extract/safety") {
 		t.Error("unresolved route auditor must fail closed as sharing family")

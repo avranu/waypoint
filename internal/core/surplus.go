@@ -36,13 +36,15 @@ func surplusRouting(prefix string) *gatewayRouting {
 }
 
 // surplusRefusal says whether err is the gateway not serving a surplus
-// request: any HTTP answer but a key's spent day (which is every request's
-// wait) and a request too large. Under surplus the gateway may refuse with a
+// request: any HTTP answer except a key's spent day (which is every request's
+// wait), a request too large, or no_model_at_bar (which reflects a specific
+// request's routing.weakest + exclude filter rather than global surplus
+// exhaustion; 5856.3 / 5894.3). Under surplus the gateway may refuse with a
 // 503 (no_surplus), a 429, a 403 (a key that may not ask for it), or a 4xx
 // when every model was left out; none of them says a model answered.
 func surplusRefusal(err error) bool {
 	var le *llmError
-	if !errors.As(err, &le) || le.dailyQuota() {
+	if !errors.As(err, &le) || le.dailyQuota() || le.noModelAtBar() {
 		return false
 	}
 	return le.status >= 400 && le.status != 413

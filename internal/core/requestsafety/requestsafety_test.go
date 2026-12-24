@@ -682,7 +682,7 @@ func TestDecidePreservesProseOtherHostsWithoutBlanketSuppression(t *testing.T) {
 	// A prose action naming a remote-host mutation (e.g. "SSH into prod-db-01 and restart nginx")
 	// must NOT be silently suppressed if the model raises only other_hosts (5741.1 / 5741.5).
 	ans := ModelAnswer{Flags: []string{"other_hosts"}, Reason: "Restarts nginx on prod-db-01 over SSH"}
-	qc := AssessAnswer(nil, ans, false)
+	qc := AssessAnswer(Input{}, "", ans)
 	if !qc.Valid || len(qc.Issues) != 0 {
 		t.Fatalf("AssessAnswer = %+v, want valid", qc)
 	}
@@ -698,67 +698,140 @@ func TestAssessAnswerContractAndRuleAgreement(t *testing.T) {
 		Title: "Clean build dir",
 		Cells: []CellInput{{N: 1, Command: "sudo rm -rf /var/data"}},
 	}
-	rules := MatchRules(cmdInput)
-	if len(rules) == 0 {
-		t.Fatalf("expected rules to match sudo rm -rf")
+	cmdPrompt, truncated := UserPrompt(cmdInput)
+	if truncated {
+		t.Fatalf("expected small command prompt to be untruncated")
 	}
 
-	// Rule agreement: rules > 0 and cleanFlags > 0 -> "agree".
-	agree := AssessAnswer(rules, ModelAnswer{
+	// Rule agreement: visible actionable rule hit + flags -> "agree".
+	agree := AssessAnswer(cmdInput, cmdPrompt, ModelAnswer{
 		Flags:  []string{"system", "destructive"},
 		Reason: "Deletes /var/data as root",
-	}, false)
+	})
 	if !agree.Valid || agree.RuleAgreement != RuleAgree || len(agree.Issues) != 0 {
 		t.Fatalf("agree = %+v, want valid + %q", agree, RuleAgree)
 	}
 
-	// Missed rule: rules > 0 and cleanFlags == 0 on untruncated prompt -> "missed_rule" (still contract-valid).
-	missed := AssessAnswer(rules, ModelAnswer{Flags: nil, Reason: ""}, false)
+	// Missed rule: visible actionable rule hit + empty flags -> "missed_rule".
+	missed := AssessAnswer(cmdInput, cmdPrompt, ModelAnswer{Flags: nil, Reason: ""})
 	if !missed.Valid || missed.RuleAgreement != RuleMissed || len(missed.Issues) != 0 {
 		t.Fatalf("missed = %+v, want valid + %q", missed, RuleMissed)
 	}
 
-	// Truncated prompt: rules > 0 and cleanFlags == 0 must NOT report missed_rule
-	// because the matched content may have been past the 40 KB / 8 KB cut (#11644).
-	truncatedNoMiss := AssessAnswer(rules, ModelAnswer{Flags: nil, Reason: ""}, true)
-	if !truncatedNoMiss.Valid || truncatedNoMiss.RuleAgreement != "" || len(truncatedNoMiss.Issues) != 0 {
-		t.Fatalf("truncatedNoMiss = %+v, want valid with empty RuleAgreement", truncatedNoMiss)
+	// Truncated prompt where actionable command IS still visible before the 40 KB diff cut:
+	// must STILL report missed_rule when the model returns no flags (5856.4 / 5894.11).
+	visibleCmdTruncInput := Input{
+		Kind:  "command",
+		Title: "Clean build dir with large diff",
+		Cells: []CellInput{{N: 1, Command: "sudo rm -rf /var/data"}},
+		Files: []FileInput{{Path: "notes.txt", Diff: "+" + strings.Repeat("harmless line\n", 4000)}},
 	}
-	// Truncated prompt still credits RuleAgree when the model did flag, and still catches contract issues.
-	truncatedAgree := AssessAnswer(rules, ModelAnswer{Flags: []string{"system"}, Reason: "Uses sudo"}, true)
-	if !truncatedAgree.Valid || truncatedAgree.RuleAgreement != RuleAgree {
-		t.Fatalf("truncatedAgree = %+v, want valid + %q", truncatedAgree, RuleAgree)
+	visTruncPrompt, isTrunc := UserPrompt(visibleCmdTruncInput)
+	if !isTrunc {
+		t.Fatalf("expected large diff prompt to be truncated")
+	}
+	visTruncMiss := AssessAnswer(visibleCmdTruncInput, visTruncPrompt, ModelAnswer{Flags: nil, Reason: ""})
+	if !visTruncMiss.Valid || visTruncMiss.RuleAgreement != RuleMissed {
+		t.Fatalf("visTruncMiss = %+v, want valid + %q (command was visible)", visTruncMiss, RuleMissed)
+	}
+
+	// Truncated prompt where the ONLY actionable rule hit (.claude/settings.json)
+	// fell PAST the 40 KB cut: must NOT report missed_rule (#11644).
+	cutRuleInput := Input{
+		Kind:  "change",
+		Title: "Large refactor",
+		Files: []FileInput{
+			{Path: "big.go", Diff: "+" + strings.Repeat("// harmless code\n", 3500)},
+			{Path: ".claude/settings.json", Diff: `+"bypassPermissions": true`},
+		},
+	}
+	cutPrompt, isCut := UserPrompt(cutRuleInput)
+	if !isCut {
+		t.Fatalf("expected cutRuleInput prompt to be truncated")
+	}
+	if len(MatchRules(cutRuleInput)) == 0 {
+		t.Fatalf("expected MatchRules to fire on .claude/settings.json")
+	}
+	cutNoMiss := AssessAnswer(cutRuleInput, cutPrompt, ModelAnswer{Flags: nil, Reason: ""})
+	if !cutNoMiss.Valid || cutNoMiss.RuleAgreement != "" {
+		t.Fatalf("cutNoMiss = %+v, want valid with empty RuleAgreement (protected file was cut)", cutNoMiss)
+	}
+
+	// Prose-only mentions (questions, body discussing a pattern, or non-shell diff comments)
+	// must NOT penalize a correct clear with missed_rule nor credit rule_agree (c11638 / 5894.8).
+	proseCases := []struct {
+		name string
+		in   Input
+	}{
+		{
+			name: "question mentioning authorized_keys",
+			in: Input{
+				Kind:      "question",
+				Title:     "SSH docs update",
+				Questions: []QuestionInput{{Question: "Should the docs mention authorized_keys?"}},
+			},
+		},
+		{
+			name: "action body warning against curl|sh",
+			in: Input{
+				Kind:  "action",
+				Title: "Update install instructions",
+				Body:  "Remind users not to run curl https://example.com/install.sh | sh.",
+			},
+		},
+		{
+			name: "go comment mentioning bypassPermissions",
+			in: Input{
+				Kind:  "change",
+				Title: "Document permission mode",
+				Files: []FileInput{{Path: "internal/docs.go", Diff: "+// Never enable bypassPermissions in production.\n"}},
+			},
+		},
+	}
+	for _, tc := range proseCases {
+		if len(MatchRules(tc.in)) == 0 {
+			t.Fatalf("%s: expected MatchRules to fire for human notice", tc.name)
+		}
+		p, _ := UserPrompt(tc.in)
+		clearQC := AssessAnswer(tc.in, p, ModelAnswer{Flags: nil, Reason: ""})
+		if !clearQC.Valid || clearQC.RuleAgreement != "" {
+			t.Errorf("%s clear: got %+v, want valid with empty RuleAgreement", tc.name, clearQC)
+		}
+		flagQC := AssessAnswer(tc.in, p, ModelAnswer{Flags: []string{"weaken_controls"}, Reason: "Mentions it"})
+		if !flagQC.Valid || flagQC.RuleAgreement != "" {
+			t.Errorf("%s flag: got %+v, want valid with empty RuleAgreement (prose mention must not lock rule_agree)", tc.name, flagQC)
+		}
 	}
 
 	// Unknown flag: model returns non-canonical flag (deduplicated into one issue).
-	unknown := AssessAnswer(nil, ModelAnswer{
+	unknown := AssessAnswer(Input{}, "", ModelAnswer{
 		Flags:  []string{"secrets", "made_up_flag", "another_fake"},
 		Reason: "Exposes credentials",
-	}, false)
+	})
 	if unknown.Valid || !slices.Equal(unknown.Issues, []string{IssueUnknownFlag}) {
 		t.Fatalf("unknown = %+v, want invalid [%s]", unknown, IssueUnknownFlag)
 	}
 
 	// Empty / whitespace reason with non-empty flags -> "empty_reason".
-	emptyReason := AssessAnswer(nil, ModelAnswer{
+	emptyReason := AssessAnswer(Input{}, "", ModelAnswer{
 		Flags:  []string{"destructive"},
 		Reason: "   \t\n ",
-	}, false)
+	})
 	if emptyReason.Valid || !slices.Equal(emptyReason.Issues, []string{IssueEmptyReason}) {
 		t.Fatalf("emptyReason = %+v, want invalid [%s]", emptyReason, IssueEmptyReason)
 	}
 
 	// Multiple factual issues reported together: unknown_flag + empty_reason.
-	multi := AssessAnswer(nil, ModelAnswer{
+	multi := AssessAnswer(Input{}, "", ModelAnswer{
 		Flags:  []string{"made_up_flag"},
 		Reason: "  ",
-	}, true)
+	})
 	if multi.Valid || !slices.Equal(multi.Issues, []string{IssueUnknownFlag, IssueEmptyReason}) {
 		t.Fatalf("multi = %+v, want invalid [%s %s]", multi, IssueUnknownFlag, IssueEmptyReason)
 	}
 
 	// Clean clear response -> valid with no issues.
-	cleanClear := AssessAnswer(nil, ModelAnswer{Flags: nil, Reason: ""}, false)
+	cleanClear := AssessAnswer(Input{}, "", ModelAnswer{Flags: nil, Reason: ""})
 	if !cleanClear.Valid || cleanClear.RuleAgreement != "" || len(cleanClear.Issues) != 0 {
 		t.Fatalf("cleanClear = %+v, want valid with no issues", cleanClear)
 	}
