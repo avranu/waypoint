@@ -13,6 +13,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -993,17 +994,86 @@ func (s *Service) setRoundPrompt(ctx context.Context, roundID int64, prompt stri
 	return err
 }
 
-// reviewerLabel names a round's reviewer in text: "Haiku review #12".
+// reviewerLabel names a round's reviewer in text: "Haiku review #12",
+// "Neon review #12".
 func reviewerLabel(rv *CodeAudit) string {
-	m := cmp(rv.Model, strings.Join(rv.Models, " "))
-	name := "Claude"
-	for _, n := range []string{"haiku", "sonnet", "opus", "fable"} {
-		if strings.Contains(m, n) {
-			name = upperFirst(n)
-			break
+	cli, model := parseReviewerModel(cmp(rv.Model, strings.Join(rv.Models, " ")))
+	name, _ := reviewerRuntimeDesc(cli, model)
+	return fmt.Sprintf("%s review #%d", name, rv.ID)
+}
+
+func parseReviewerModel(raw string) (cli, model string) {
+	raw = strings.TrimSpace(raw)
+	if left, right, ok := strings.Cut(raw, "/"); ok {
+		l := strings.ToLower(strings.TrimSpace(left))
+		if slices.Contains(runnerCLIs, l) || l == GatewayCLI {
+			return l, strings.TrimSpace(right)
 		}
 	}
-	return fmt.Sprintf("%s review #%d", name, rv.ID)
+	return claudeCLI, raw
+}
+
+func reviewerRuntimeDesc(cli, model string) (name, session string) {
+	c := strings.ToLower(strings.TrimSpace(cli))
+	low := strings.ToLower(strings.TrimSpace(model))
+	switch c {
+	case "", claudeCLI:
+		name = "Claude"
+		for _, n := range []string{"haiku", "sonnet", "opus", "fable"} {
+			if strings.Contains(low, n) {
+				name = upperFirst(n)
+				break
+			}
+		}
+		return name, "a new Claude Code session"
+	case assessorCLI:
+		switch {
+		case strings.Contains(low, "neon"):
+			return "Neon", "an Antigravity session"
+		case strings.Contains(low, "gemini"):
+			return "Gemini", "an Antigravity session"
+		case strings.Contains(low, "sonnet"):
+			return "Antigravity Sonnet", "an Antigravity session"
+		case strings.Contains(low, "opus"):
+			return "Antigravity Opus", "an Antigravity session"
+		default:
+			return "Antigravity", "an Antigravity session"
+		}
+	case "opencode":
+		if opencode.IsOpenLLMs(model) {
+			return "OpenLLMs", "an OpenCode session"
+		}
+		return "OpenCode", "an OpenCode session"
+	case "codex":
+		return "Codex", "a Codex session"
+	case "cursor":
+		return "Cursor", "a Cursor session"
+	default:
+		return upperFirst(c), fmt.Sprintf("a %s session", c)
+	}
+}
+
+// reviewerWaitDesc returns the label ("Neon review #12") and runtime session
+// description ("an Antigravity session") for rv, checking rv's claimed runner
+// job first so in-flight cross-CLI escalations report the actual runtime
+// instead of "a new Claude Code session" (WP-2723).
+func (s *Service) reviewerWaitDesc(ctx context.Context, rv *CodeAudit) (label, session string) {
+	cli, model := parseReviewerModel(cmp(rv.Model, strings.Join(rv.Models, " ")))
+	if rv.JobID != nil {
+		var jCLI, rawInput string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(input, '') FROM runner_jobs WHERE id = ?`, *rv.JobID).Scan(&jCLI, &rawInput); err == nil && jCLI != "" {
+			var in struct {
+				Model string `json:"model"`
+			}
+			_ = json.Unmarshal([]byte(rawInput), &in)
+			cli = jCLI
+			if in.Model != "" {
+				model = in.Model
+			}
+		}
+	}
+	name, session := reviewerRuntimeDesc(cli, model)
+	return fmt.Sprintf("%s review #%d", name, rv.ID), session
 }
 
 // reviewerKeyLike matches the request keys of rounds' reviewers
@@ -1214,7 +1284,8 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 			if !reviewerIdle(rv) {
 				what = "waiting for"
 			}
-			return reviewPlan{wait: fmt.Sprintf("%s %s (a new Claude Code session) of %s, in place of another model's audit", what, reviewerLabel(rv), review.label())}, nil
+			label, session := s.reviewerWaitDesc(ctx, rv)
+			return reviewPlan{wait: fmt.Sprintf("%s %s (%s) of %s, in place of another model's audit", what, label, session, review.label())}, nil
 		}
 		s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 		s.dropReviewer(ctx, rv)

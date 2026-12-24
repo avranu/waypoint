@@ -359,8 +359,18 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 		}
 		projectID = p.ID
 	} else if repo := strings.TrimSpace(req.Repo); repo != "" {
-		if ps, err := s.FindProjects(ctx, actor, repo, true); err == nil && len(ps) == 1 && ps[0].MatchedBy != "" {
-			projectID = ps[0].ID
+		ps, err := s.FindProjects(ctx, actor, repo, true)
+		if err != nil {
+			return nil, err
+		}
+		var direct []*Project
+		for _, p := range ps {
+			if p.MatchedBy != "" && p.MatchedBy != "sub-project" {
+				direct = append(direct, p)
+			}
+		}
+		if len(direct) == 1 {
+			projectID = direct[0].ID
 		}
 	}
 	uid, now := actor.ID(), s.now()

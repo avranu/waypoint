@@ -685,6 +685,19 @@ func TestModelSelectResolvesProjectFromRepo(t *testing.T) {
 	// With Repo="acme/app", the project's tighter WeekAhead=1 holds Gemini.
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker"}), msClaude, ms3P, msHelium)
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/app"}), msClaude, ms3P)
+	// Adding descendant sub-projects must NOT drop the parent project's limits
+	// (FindProjects appends sub-projects with MatchedBy="sub-project"; 5946.3).
+	if _, err := e.s.CreateProject(e.ctx, e.admin, ProjectInput{Name: ptrOf("App Web"), Key: ptrOf("APPW"), Parent: Some(p.Key)}); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/app"}), msClaude, ms3P)
+	// Attaching the same repo directly to a second project makes it ambiguous,
+	// so resolution falls back to user limits rather than guessing.
+	other := e.project(e.admin, "Other", "")
+	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, other.Key, f.ID, "acme/app", false); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/app"}), msClaude, ms3P, msHelium)
 	// Unknown repo silently falls back to user limits.
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/unknown"}), msClaude, ms3P, msHelium)
 }

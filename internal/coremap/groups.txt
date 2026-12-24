@@ -119,7 +119,7 @@ quota: quota*.go cursor_quota.go model_select.go
 delegation: delegation.go delegation_*.go
 branch: branch.go branch_*.go
 babysit: babysit*.go
-fable: fable_escalation.go
+escalation: job_escalation.go
 late: late.go late_*.go
 front: front.go front_*.go
 drift: drift.go drift_*.go

@@ -311,6 +311,7 @@ func cmdScoutRun(c *cli, args []string) error {
 
 	runner := newCLIScoutRunner(c, confine)
 	runner.parentSession = c.scoutParentSession(repoRoot)
+	runner.repoRoot = repoRoot
 	bundle, err := scout.Run(ctx, cfg, manifest, runner, store)
 	if err != nil {
 		return err
@@ -756,6 +757,9 @@ type cliScoutRunner struct {
 	// parentSession is the agent session that asked for these scouts, so what
 	// they spend counts toward its task (WP-ADR129).
 	parentSession string
+	// repoRoot is the checkout root reported when registering scout sessions
+	// with the server (so confined snapshot paths do not leak into session cwd).
+	repoRoot string
 }
 
 func newCLIScoutRunner(c *cli, confine bool) *cliScoutRunner {
@@ -872,6 +876,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		cmd.Stderr = io.MultiWriter(&stderrTail, errLines)
 	}
 
+	startedAt := time.Now().UnixMilli()
 	runErr := runIsolatedProc(runCtx, cmd)
 	if lw, ok := cmd.Stdout.(*lineWriter); ok {
 		lw.flush()
@@ -879,6 +884,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	if errLines != nil {
 		errLines.flush()
 	}
+	r.reportScoutSession(req.Model, req.WorkDir, drv.sessionID, startedAt, time.Now().UnixMilli())
 
 	if ctx.Err() != nil {
 		kind := scout.StatusCanceled
@@ -897,7 +903,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		}
 		if rl {
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if cliFailedBeforeWork(cause, tokenUse{}, drv.calls.Total(), "", nil) {
+		} else if printed := !drv.isStream && strings.TrimSpace(stdout.String()) != ""; cliFailedBeforeWork(cause, nil, tokenUse{}, drv.calls.Total(), drv.spoke || printed, nil) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		return resp, cause
@@ -920,11 +926,11 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 			resp.RateLimited = true
 			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if cliFailedBeforeWork(runErr, tokens, drv.calls.Total(), answer, structured) {
+		} else if cliFailedBeforeWork(runErr, ferr, tokens, drv.calls.Total(), drv.spoke, structured) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		if runErr != nil && stderrTail.String() != "" {
-			ferr = fmt.Errorf("%v (%s)", ferr, excerpt(stderrTail.String(), 200))
+			ferr = fmt.Errorf("%w (%s)", ferr, excerpt(stderrTail.String(), 200))
 		}
 		return resp, ferr
 	}
@@ -935,7 +941,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 			resp.RateLimited = true
 			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if cliFailedBeforeWork(runErr, tokens, drv.calls.Total(), answer, structured) {
+		} else if cliFailedBeforeWork(runErr, nil, tokens, drv.calls.Total(), drv.spoke, structured) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		return resp, fmt.Errorf("%s exited with error: %w (%s)", bin, runErr, excerpt(stderrTail.String(), 200))
@@ -944,15 +950,76 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	return resp, nil
 }
 
-// cliFailedBeforeWork reports whether a CLI process exited with an error
-// before producing any model work (zero tool calls, zero tokens, zero output).
-// Such startup, auth, or configuration failures fail over to a cross-provider
-// fallback without brittle stderr prose matching (WP-2722).
-func cliFailedBeforeWork(runErr error, tokens tokenUse, toolCalls int, answer string, structured json.RawMessage) bool {
-	return runErr != nil &&
-		toolCalls == 0 &&
-		tokens.Input == 0 && tokens.Output == 0 && tokens.CacheRead == 0 && tokens.CostUSD == 0 &&
-		len(structured) == 0 && strings.TrimSpace(answer) == ""
+var scoutSessionReportTimeout = 2 * time.Second
+
+// reportScoutSession registers a scout child's session on Waypoint directly
+// from the parent wp scout process, which already holds the server URL and
+// token. This keeps confined child CLIs free of WAYPOINT_TOKEN while ensuring
+// task attribution works even when auth came from env (runner jobs, overrides)
+// or for CLIs without hooks (WP-2722, WP-ADR129).
+func (r *cliScoutRunner) reportScoutSession(model scout.ModelSpec, workDir, sessionID string, startedAt, endedAt int64) {
+	sessionID = strings.TrimSpace(sessionID)
+	if r.c == nil || r.parentSession == "" || sessionID == "" {
+		return
+	}
+	if r.c.server() == "" || r.c.token() == "" {
+		return
+	}
+	if endedAt < startedAt {
+		endedAt = startedAt
+	}
+	cwd := r.repoRoot
+	if cwd == "" {
+		cwd = workDir
+	}
+	machine := machineName()
+	spawned := core.ScoutSpawnedByPrefix + r.parentSession
+	startEv := sessionEvent{
+		Event:     "SessionStart",
+		At:        startedAt,
+		SessionID: sessionID,
+		Machine:   machine,
+		CLI:       model.CLI,
+		Model:     model.Model,
+		Cwd:       cwd,
+		Source:    "scout",
+		ReadOnly:  true,
+		SpawnedBy: spawned,
+	}
+	endEv := sessionEvent{
+		Event:     "SessionEnd",
+		At:        endedAt,
+		SessionID: sessionID,
+		Machine:   machine,
+		CLI:       model.CLI,
+		Model:     model.Model,
+		Cwd:       cwd,
+		EndReason: "scout",
+		SpawnedBy: spawned,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), scoutSessionReportTimeout)
+	defer cancel()
+	_, _ = r.c.callCtxTimeout(ctx, scoutSessionReportTimeout, "POST", "/api/v1/sessions/hook", map[string]any{
+		"events": []sessionEvent{startEv, endEv},
+	})
+}
+
+// cliFailedBeforeWork reports whether a CLI process failed before producing
+// any model work (no streamed model output, zero tool calls, zero tokens, zero
+// cost, no structured output). Either a non-zero exit (runErr != nil) or an explicit CLI error
+// result (errors.Is(drvErr, errCLIError)) counts as a failure; a clean exit
+// with empty output does not. The driver's answer isn't looked at: on an error
+// it can hold the CLI's own error text, so spoke (cliDriver.spoke) says
+// whether the model wrote anything (WP-2722).
+func cliFailedBeforeWork(runErr, drvErr error, tokens tokenUse, toolCalls int, spoke bool, structured json.RawMessage) bool {
+	if runErr == nil && !errors.Is(drvErr, errCLIError) {
+		return false
+	}
+	return !spoke && toolCalls == 0 &&
+		tokens.Input == 0 && tokens.Output == 0 && tokens.CacheRead == 0 &&
+		tokens.CacheWrite == 0 && tokens.CacheWrite5m == 0 && tokens.CacheWrite1h == 0 &&
+		tokens.CostUSD == 0 &&
+		len(structured) == 0
 }
 
 func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) scout.TokenUsage {

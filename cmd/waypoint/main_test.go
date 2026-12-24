@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/db"
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
@@ -162,64 +163,29 @@ func TestChatURL(t *testing.T) {
 	}
 }
 
-// WAYPOINT_FABLE_ESCALATE_UNTIL reaches the server: it says at start when the
-// temporary Fable escalation ends, says nothing when it is off, and warns of a
-// value it can't read, which turns it off (WP-2405).
-func TestFableEscalateUntilEnvWiring(t *testing.T) {
-	checkEscalateUntilEnvWiring(t, "WAYPOINT_FABLE_ESCALATE_UNTIL", "fable")
-}
-
-// WAYPOINT_NEON_ESCALATE_UNTIL reaches the server independently of Fable: it
-// says at start when the temporary pre-reset Neon escalation ends, says nothing
-// when it is off, and warns of a value it can't read, which turns it off (WP-2500).
-func TestNeonEscalateUntilEnvWiring(t *testing.T) {
-	checkEscalateUntilEnvWiring(t, "WAYPOINT_NEON_ESCALATE_UNTIL", "neon")
-}
-
-func checkEscalateUntilEnvWiring(t *testing.T, envKey, modelWord string) {
-	t.Helper()
-	hasEscalationLog := func(out string) bool {
-		for line := range strings.SplitSeq(out, "\n") {
-			low := strings.ToLower(line)
-			if strings.Contains(low, modelWord) && strings.Contains(low, "escalation") && strings.Contains(line, "level=INFO") {
-				return true
-			}
-		}
-		return false
-	}
-	hasWarnForKey := func(out, val string) int {
-		n := 0
-		for line := range strings.SplitSeq(out, "\n") {
-			if strings.Contains(line, "level=WARN") && strings.Contains(line, envKey) && strings.Contains(line, "value="+val) {
-				n++
-			}
-		}
-		return n
-	}
-	for _, val := range []string{"2099-01-01T00:00:00Z", "off", "not-a-date"} {
-		t.Run(val, func(t *testing.T) {
+// Legacy WAYPOINT_FABLE_ESCALATE_UNTIL and WAYPOINT_NEON_ESCALATE_UNTIL env
+// vars log a deprecation warning at startup and are ignored; escalation is off
+// by default and configured at runtime in Admin -> AI / wp runner escalation.
+func TestLegacyEscalationEnvVarsWarnAndIgnore(t *testing.T) {
+	for _, envVar := range []string{"WAYPOINT_FABLE_ESCALATE_UNTIL", "WAYPOINT_NEON_ESCALATE_UNTIL"} {
+		t.Run(envVar, func(t *testing.T) {
 			t.Setenv("WAYPOINT_DB", filepath.Join(t.TempDir(), "waypoint.db"))
-			t.Setenv(envKey, val)
+			t.Setenv(envVar, "2099-01-01T00:00:00Z")
 			var logs strings.Builder
-			_, d, err := open(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)
+			svc, d, err := open(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = d.Close() }()
-			out := logs.String()
-			switch val {
-			case "2099-01-01T00:00:00Z":
-				if !hasEscalationLog(out) || !strings.Contains(out, "until=2099-01-01T00:00:00.000Z") || strings.Contains(out, envKey) {
-					t.Errorf("logged %q, want %s escalation info with until=2099-01-01T00:00:00.000Z and no %s warning", out, modelWord, envKey)
-				}
-			case "off":
-				if hasEscalationLog(out) || strings.Contains(out, envKey) {
-					t.Errorf("logged %q, want no %s escalation info or %s warning", out, modelWord, envKey)
-				}
-			case "not-a-date":
-				if hasEscalationLog(out) || hasWarnForKey(out, val) != 1 {
-					t.Errorf("logged %q, want exactly one WARN for %s=%s and no escalation info", out, envKey, val)
-				}
+			if out := logs.String(); !strings.Contains(out, envVar+" is no longer used") {
+				t.Errorf("logged %q, want deprecation warning for %s", out, envVar)
+			}
+			got, err := svc.GetJobEscalationSettings(context.Background(), core.SystemActor())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Enabled || got.Active {
+				t.Errorf("legacy env var %s activated escalation: %+v, want off", envVar, got)
 			}
 		})
 	}

@@ -51,15 +51,19 @@ func (t *tokenUse) add(o tokenUse) {
 
 // cliDriver is how one CLI is run and its output read.
 type cliDriver struct {
-	args        []string
-	stdin       string
-	keepKeys    bool
-	env         map[string]string
-	line        func(line []byte, out *logSink)
-	finish      func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
-	isStream    bool
-	errLine     func(line []byte) error
-	sessionID   string
+	args      []string
+	stdin     string
+	keepKeys  bool
+	env       map[string]string
+	line      func(line []byte, out *logSink)
+	finish    func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
+	isStream  bool
+	errLine   func(line []byte) error
+	sessionID string
+	// spoke is set once the stream carries the model's own output, which a
+	// CLI's error text never does: a run that did is not a setup failure,
+	// whether or not it reached a result or counted tokens.
+	spoke       bool
 	calls       *callClock
 	close       func()
 	servedModel func() string
@@ -299,7 +303,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 	}
 	raised := ""
 	if in.EscalatedFrom != "" {
-		raised = fmt.Sprintf("Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
+		raised = fmt.Sprintf("Escalated model: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
 	}
 	fmt.Fprintf(run.out, "Running %s%s\n%s\n", bin, map[string]string{"read": " (read only)", "edit_run": " (may run commands)"}[in.perm()], raised)
 

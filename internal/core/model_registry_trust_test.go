@@ -187,8 +187,12 @@ func TestPlainClaudeAuditFailureIsNotARefusedEscalation(t *testing.T) {
 }
 
 func TestNewerFableRefusalsAreRead(t *testing.T) {
-	if !fableRefused("claude reported an error: There's an issue with the selected model (claude-fable-5-3). It may not exist.") {
-		t.Fatal("a refusal of a newer Fable wasn't read")
+	msg := "claude reported an error: There's an issue with the selected model (claude-fable-5-3). It may not exist."
+	if !escalationRefused(msg, claudeCLI, "claude-fable-5-2") {
+		t.Fatal("a refusal of a newer Fable wasn't read by escalationRefused")
+	}
+	if !escalatedModelMissing(msg, "claude-fable-5-2") {
+		t.Fatal("a missing newer Fable wasn't read by escalatedModelMissing")
 	}
 }
 

@@ -671,6 +671,8 @@ var routePermissions = map[string]core.Permission{
 	"GET /api/v1/model-select/resolve":                           core.PermAgentsRead,
 	"GET /api/v1/admin/model-select/policy":                      core.PermAdmin,
 	"PUT /api/v1/admin/model-select/policy":                      core.PermAdmin,
+	"GET /api/v1/admin/job-escalation":                           core.PermAdmin,
+	"PUT /api/v1/admin/job-escalation":                           core.PermAdmin,
 	"GET /api/v1/admin/pr-bodies":                                core.PermAdmin,
 	"PUT /api/v1/admin/pr-bodies":                                core.PermAdmin,
 	"PUT /api/v1/admin/autopilot-text":                           core.PermAdmin,

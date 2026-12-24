@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -915,11 +916,27 @@ if [ -n "$FAKE_CLAUDE_AFTER_TOOL_FAIL" ]; then
   echo "$FAKE_CLAUDE_AFTER_TOOL_FAIL" >&2
   exit 1
 fi
+if [ -n "$FAKE_CLAUDE_AFTER_TEXT_FAIL" ]; then
+  echo '{"type":"assistant","message":{"model":"claude-haiku","content":[{"type":"text","text":"Checking the token validation."}]}}'
+  exit 1
+fi
+if [ -n "$FAKE_CLAUDE_SYNTHETIC_FAIL" ]; then
+  echo '{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]}}'
+  exit 1
+fi
 if [ -n "$FAKE_CLAUDE_EMPTY_OK" ]; then
   exit 0
 fi
+if [ -n "$FAKE_CLAUDE_ERROR_RESULT" ]; then
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Not logged in · Please run /login"}'
+  exit "${FAKE_CLAUDE_ERROR_EXIT:-1}"
+fi
+if [ -n "$FAKE_CLAUDE_ERROR_AFTER_TOKENS" ]; then
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Unauthorized tool fetch","usage":{"input_tokens":50,"output_tokens":5}}'
+  exit 1
+fi
 if [ -n "$FAKE_CLAUDE_FAIL" ]; then echo "$FAKE_CLAUDE_FAIL" >&2; exit 1; fi
-echo '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":` + scoutFakeFinding + `,"total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5}}'
+echo '{"type":"result","subtype":"success","session_id":"fake-claude-sess","is_error":false,"result":"done","structured_output":` + scoutFakeFinding + `,"total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5}}'
 `
 
 const scoutFakeOpencode = `#!/bin/sh
@@ -927,8 +944,8 @@ case "$*" in *"--help"*) echo "  --print-logs  print logs"; echo "  --format  fo
 echo "$@" > "$FAKE_OPENCODE_OUT/args"
 env > "$FAKE_OPENCODE_OUT/env"
 cat > /dev/null
-echo '{"type":"text","part":{"text":"{\"verdict\":\"CLEAN\",\"summary\":\"ok\",\"checked\":[{\"path\":\"auth.go\",\"start_line\":2,\"end_line\":2,\"quote\":\"func ValidateSessionToken(tok string) bool { return len(tok) >= 32 }\"}],\"claims\":[],\"leads\":[],\"not_checked\":[]}"}}'
-echo '{"type":"step_finish","part":{"tokens":{"input":8,"output":4,"cache":{"read":0}},"cost":0}}'
+echo '{"type":"text","sessionID":"ses_fake_opencode","part":{"text":"{\"verdict\":\"CLEAN\",\"summary\":\"ok\",\"checked\":[{\"path\":\"auth.go\",\"start_line\":2,\"end_line\":2,\"quote\":\"func ValidateSessionToken(tok string) bool { return len(tok) >= 32 }\"}],\"claims\":[],\"leads\":[],\"not_checked\":[]}"}}'
+echo '{"type":"step_finish","sessionID":"ses_fake_opencode","part":{"tokens":{"input":8,"output":4,"cache":{"read":0}},"cost":0}}'
 `
 
 type scoutRouteEnv struct {
@@ -957,12 +974,12 @@ func newScoutRouteEnv(t *testing.T) *scoutRouteEnv {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("OPENLLMS_BASE_URL", "https://openllms.example.test")
 	t.Setenv("OPENLLMS_API_KEY", "test-openllms-secret")
-	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_PROJECT", "WP_TASK", "WP_SCOUT_PARENT_SESSION", "FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_AFTER_TOOL_FAIL", "FAKE_CLAUDE_EMPTY_OK"} {
+	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_PROJECT", "WP_TASK", "WP_SCOUT_PARENT_SESSION", "FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_AFTER_TOOL_FAIL", "FAKE_CLAUDE_AFTER_TEXT_FAIL", "FAKE_CLAUDE_SYNTHETIC_FAIL", "FAKE_CLAUDE_EMPTY_OK", "FAKE_CLAUDE_ERROR_RESULT", "FAKE_CLAUDE_ERROR_EXIT", "FAKE_CLAUDE_ERROR_AFTER_TOKENS"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("FAKE_CLAUDE_OUT", e.claudeRec)
 	t.Setenv("FAKE_OPENCODE_OUT", e.opencodeRec)
-	passTestEnv(t, "FAKE_CLAUDE_OUT", "FAKE_OPENCODE_OUT", "FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_AFTER_TOOL_FAIL", "FAKE_CLAUDE_EMPTY_OK")
+	passTestEnv(t, "FAKE_CLAUDE_OUT", "FAKE_OPENCODE_OUT", "FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_AFTER_TOOL_FAIL", "FAKE_CLAUDE_AFTER_TEXT_FAIL", "FAKE_CLAUDE_SYNTHETIC_FAIL", "FAKE_CLAUDE_EMPTY_OK", "FAKE_CLAUDE_ERROR_RESULT", "FAKE_CLAUDE_ERROR_EXIT", "FAKE_CLAUDE_ERROR_AFTER_TOKENS")
 
 	bin := t.TempDir()
 	for name, script := range map[string]string{"claude": scoutFakeClaude, "opencode": scoutFakeOpencode} {
@@ -1336,6 +1353,54 @@ func TestScoutCLIRunnerClassifiesSetupErrors(t *testing.T) {
 			t.Errorf("after-tool failure status = %q, want %q (err %q)", got, scout.StatusError, b.Slices[0].Error)
 		}
 	})
+	t.Run("failure after streamed model text stays error; the CLI's own message does not count", func(t *testing.T) {
+		for env, want := range map[string]string{
+			"FAKE_CLAUDE_AFTER_TEXT_FAIL": scout.StatusError,
+			"FAKE_CLAUDE_SYNTHETIC_FAIL":  scout.StatusSetupError,
+		} {
+			e := newScoutRouteEnv(t)
+			t.Setenv(env, "1")
+			code, out, errOut := e.wp("scout", e.manifest, "--models", "haiku", "--no-dedup", "--json")
+			var b scout.Bundle
+			if err := json.Unmarshal([]byte(out), &b); err != nil || len(b.Slices) != 1 {
+				t.Fatalf("%s: scout exit %d, bundle: %v\nout=%s err=%s", env, code, err, out, errOut)
+			}
+			if got := b.Slices[0].Status; got != want {
+				t.Errorf("%s: status = %q, want %q (err %q)", env, got, want, b.Slices[0].Error)
+			}
+		}
+	})
+	t.Run("every streaming driver marks model output", func(t *testing.T) {
+		oldGuard := agyReadGuard
+		agyReadGuard = func() error { return nil }
+		t.Cleanup(func() { agyReadGuard = oldGuard })
+		job := agentJob{ReadOnly: true, Permission: "read"}
+		curWork := filepath.Join(t.TempDir(), "job1-test")
+		if err := os.MkdirAll(curWork, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		agy, err := antigravityDriver(job, "hi", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, err := cursorDriver(job, "hi", curWork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, c := range map[string]struct {
+			drv  *cliDriver
+			line string
+		}{
+			"antigravity": {agy, `{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"partial"}}`},
+			"cursor":      {cur, `{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}]}}`},
+		} {
+			c.drv.line([]byte(c.line), newLogSink())
+			_, st, tok, ferr := c.drv.finish(nil)
+			if cliFailedBeforeWork(errors.New("exit status 1"), ferr, tok, 0, c.drv.spoke, st) {
+				t.Errorf("%s: partial model output classified as failed before work (spoke=%t)", name, c.drv.spoke)
+			}
+		}
+	})
 	t.Run("zero-exit without output is error not setup_error", func(t *testing.T) {
 		e := newScoutRouteEnv(t)
 		t.Setenv("FAKE_CLAUDE_EMPTY_OK", "1")
@@ -1348,6 +1413,187 @@ func TestScoutCLIRunnerClassifiesSetupErrors(t *testing.T) {
 			t.Errorf("empty exit-0 status = %q, want %q (err %q)", got, scout.StatusError, b.Slices[0].Error)
 		}
 	})
+	t.Run("CLI error result carrying error text fails over on both exit 1 and exit 0", func(t *testing.T) {
+		for _, exitCode := range []string{"1", "0"} {
+			t.Run("exit="+exitCode, func(t *testing.T) {
+				e := newScoutRouteEnv(t)
+				newScoutRouteServer(t, "claude/haiku", "opencode/openllms/free")
+				t.Setenv("FAKE_CLAUDE_ERROR_RESULT", "1")
+				t.Setenv("FAKE_CLAUDE_ERROR_EXIT", exitCode)
+
+				// Without fallback: classified as StatusSetupError.
+				_, directOut, directErr := e.wp("scout", e.manifest, "--models", "haiku", "--no-dedup", "--json")
+				var db scout.Bundle
+				if err := json.Unmarshal([]byte(directOut), &db); err != nil || len(db.Slices) != 1 {
+					t.Fatalf("direct bundle: %v\nout=%s err=%s", err, directOut, directErr)
+				}
+				if got := db.Slices[0].Status; got != scout.StatusSetupError {
+					t.Errorf("exit %s error result status = %q, want %q (err %q)", exitCode, got, scout.StatusSetupError, db.Slices[0].Error)
+				}
+
+				// With auto-route fallback: fails over to opencode/openllms/free.
+				code, out, errOut := e.wp("scout", e.manifest, "--no-dedup", "--json")
+				if code != 0 {
+					t.Fatalf("failover exit %d: out=%s err=%s", code, out, errOut)
+				}
+				var b scout.Bundle
+				if err := json.Unmarshal([]byte(out), &b); err != nil || len(b.Slices) != 1 {
+					t.Fatalf("failover bundle: %v\nout=%s err=%s", err, out, errOut)
+				}
+				sr := b.Slices[0]
+				if sr.Status != scout.StatusOK || sr.Model != "opencode/openllms/free" || sr.FallbackFrom != "claude/haiku" || sr.FallbackReason != scout.StatusSetupError {
+					t.Errorf("exit %s failover slice = %+v, want ok on opencode/openllms/free from claude/haiku (%s)", exitCode, sr, scout.StatusSetupError)
+				}
+			})
+		}
+	})
+	t.Run("CLI error result after token spend stays error not setup_error", func(t *testing.T) {
+		e := newScoutRouteEnv(t)
+		t.Setenv("FAKE_CLAUDE_ERROR_AFTER_TOKENS", "1")
+		code, out, errOut := e.wp("scout", e.manifest, "--models", "haiku", "--no-dedup", "--json")
+		var b scout.Bundle
+		if err := json.Unmarshal([]byte(out), &b); err != nil || len(b.Slices) != 1 {
+			t.Fatalf("scout exit %d, bundle: %v\nout=%s err=%s", code, err, out, errOut)
+		}
+		if got := b.Slices[0].Status; got != scout.StatusError {
+			t.Errorf("after-tokens error result status = %q, want %q (err %q)", got, scout.StatusError, b.Slices[0].Error)
+		}
+	})
+	t.Run("all CLI drivers tag structured error results for zero-work setup failover", func(t *testing.T) {
+		// Verify antigravity, cursor, codex, and claude structured error
+		// results wrap errCLIError so zero-work error results carrying text
+		// classify as setup errors even on exit 0.
+		job := agentJob{ReadOnly: true, Permission: "read"}
+		sink := newLogSink()
+		oldGuard := agyReadGuard
+		agyReadGuard = func() error { return nil }
+		t.Cleanup(func() { agyReadGuard = oldGuard })
+
+		agy, err := antigravityDriver(job, "hi", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		agy.line([]byte(`{"event":"result","result":{"status":"ERROR","response":"Please sign in","error":"auth failed"}}`), sink)
+		ans, st, tok, ferr := agy.finish(nil)
+		if ans == "" || !cliFailedBeforeWork(nil, ferr, tok, 0, agy.spoke, st) {
+			t.Errorf("antigravity error result: ans=%q ferr=%v -> cliFailedBeforeWork=false, want true", ans, ferr)
+		}
+
+		curWork := filepath.Join(t.TempDir(), "job1-test")
+		if err := os.MkdirAll(curWork, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := cursorDriver(job, "hi", curWork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur.line([]byte(`{"type":"result","is_error":true,"result":"Unauthorized"}`), sink)
+		ans, st, tok, ferr = cur.finish(nil)
+		if ans == "" || !cliFailedBeforeWork(nil, ferr, tok, 0, cur.spoke, st) {
+			t.Errorf("cursor error result: ans=%q ferr=%v -> cliFailedBeforeWork=false, want true", ans, ferr)
+		}
+
+		cx, err := codexDriver(job, "hi", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cx.line([]byte(`{"type":"thread.started","thread_id":"thr-1"}`), sink)
+		cx.line([]byte(`{"type":"error","message":"missing api key"}`), sink)
+		if cx.sessionID != "thr-1" {
+			t.Errorf("codex sessionID = %q, want thr-1", cx.sessionID)
+		}
+		_, st, tok, ferr = cx.finish(nil)
+		if !cliFailedBeforeWork(nil, ferr, tok, 0, cx.spoke, st) {
+			t.Errorf("codex error result: ferr=%v -> cliFailedBeforeWork=false, want true", ferr)
+		}
+	})
+}
+
+// When wp scout receives server/token via environment variables (e.g. runner
+// job token, env override) with no config.json, confined scout children never
+// receive WAYPOINT_TOKEN or WAYPOINT_SERVER; instead wp scout itself reports
+// each child's SessionStart/SessionEnd with spawned_by=scout:<parent> (5946.2).
+func TestScoutReportsChildSessionFromEnvAuthWithoutLeakingToken(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	var mu sync.Mutex
+	var gotAuth []string
+	var gotEvents []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sessions/hook" {
+			var body struct {
+				Events []map[string]any `json:"events"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+			gotEvents = append(gotEvents, body.Events...)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"session":1}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	// Auth comes strictly from env; WAYPOINT_CONFIG_DIR and HOME have no config.json.
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "env-job-tok")
+	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-code")
+	t.Setenv("WAYPOINT_SESSION", "parent-sess")
+	t.Setenv("WAYPOINT_MACHINE", "runner-box")
+	t.Setenv("WP_TASK", "WP-99")
+
+	for _, tc := range []struct {
+		model    string
+		envFile  string
+		wantCLI  string
+		wantSess string
+	}{
+		{"claude/haiku", filepath.Join(e.claudeRec, "env"), "claude", "fake-claude-sess"},
+		{"opencode/openllms/free", filepath.Join(e.opencodeRec, "env"), "opencode", "ses_fake_opencode"},
+	} {
+		t.Run(tc.wantCLI, func(t *testing.T) {
+			mu.Lock()
+			gotAuth, gotEvents = nil, nil
+			mu.Unlock()
+
+			code, out, errOut := e.wp("scout", e.manifest, "--models", tc.model, "--no-dedup", "--json")
+			if code != 0 {
+				t.Fatalf("scout exit %d: out=%s err=%s", code, out, errOut)
+			}
+			// Child CLI stays confined: no server URL, token, task, or parent session var.
+			for _, forbidden := range []string{"WAYPOINT_TOKEN", "WAYPOINT_SERVER", "WP_TASK", "WAYPOINT_SESSION"} {
+				if lines := scoutEnvLines(t, tc.envFile, forbidden); len(lines) != 0 {
+					t.Errorf("child env leaked %s: %v", forbidden, lines)
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(gotAuth) != 1 || gotAuth[0] != "Bearer env-job-tok" {
+				t.Fatalf("hook auth headers = %v, want [Bearer env-job-tok]", gotAuth)
+			}
+			if len(gotEvents) != 2 {
+				t.Fatalf("hook events = %+v, want [SessionStart, SessionEnd]", gotEvents)
+			}
+			start, end := gotEvents[0], gotEvents[1]
+			if start["event"] != "SessionStart" || end["event"] != "SessionEnd" {
+				t.Errorf("event kinds = %v, %v; want SessionStart, SessionEnd", start["event"], end["event"])
+			}
+			if start["session_id"] != tc.wantSess || end["session_id"] != tc.wantSess {
+				t.Errorf("session_ids = %v, %v; want %q", start["session_id"], end["session_id"], tc.wantSess)
+			}
+			if start["machine"] != "runner-box" || start["cli"] != tc.wantCLI {
+				t.Errorf("start machine=%v cli=%v, want runner-box/%s", start["machine"], start["cli"], tc.wantCLI)
+			}
+			if start["spawned_by"] != core.ScoutSpawnedByPrefix+"parent-sess" {
+				t.Errorf("spawned_by = %v, want %q", start["spawned_by"], core.ScoutSpawnedByPrefix+"parent-sess")
+			}
+			if task, _ := start["task"].(string); task != "" {
+				t.Errorf("scout session unexpectedly claimed task %q", task)
+			}
+		})
+	}
 }
 
 func scoutEnvLines(t *testing.T, path, name string) []string {
