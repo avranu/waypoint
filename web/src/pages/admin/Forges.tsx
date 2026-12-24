@@ -56,10 +56,13 @@ export function ForgesTab() {
     mutationFn: async (v: { forge: Forge; repos: string[]; skip: string[]; enable: boolean }) => {
       const r =
         v.repos.length || v.skip.length
-          ? await api.post<{ added: number; failed: string[] | null }>(`/forges/${v.forge.id}/discover`, {
-              repos: v.repos,
-              skip: v.skip,
-            })
+          ? await api.post<{ added: number; failed: string[] | null }>(
+              `/forges/${v.forge.id}/discover`,
+              {
+                repos: v.repos,
+                skip: v.skip,
+              },
+            )
           : { added: 0, failed: null }
       if (v.enable) await api.patch<Forge>(`/forges/${v.forge.id}`, { auto_projects: true })
       return r
