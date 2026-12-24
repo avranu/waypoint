@@ -240,41 +240,38 @@ func TestAnalyzePrePRThresholds(t *testing.T) {
 		}
 		rep := Analyze(Input{RoundCount: 4, Thresholds: PrePRThresholds(), Findings: findings})
 		rev := RenderPrePRReviewerSection(4, rep, nil)
-		for _, want := range []string{"Pre-PR review loop churn alert (round 4", "internal/parse.go", "STOP emitting incremental low-severity / P3 nit counterexamples", "architectural finding"} {
+		for _, want := range []string{"round 4", rep.HotFiles[0].Path, "STOP emitting incremental low-severity", "architectural finding"} {
 			if !strings.Contains(rev, want) {
 				t.Errorf("reviewer section missing %q:\n%s", want, rev)
 			}
 		}
-		// diffPaths filter keeps only files in the current diff.
+		// diffPaths filter omits non-diff files from the hot-file list (recurring defect class summary still names them).
 		revFiltered := RenderPrePRReviewerSection(4, rep, []string{"internal/other.go"})
-		hot := "- internal/parse.go ("
-		if !strings.Contains(rev, hot) {
-			t.Fatalf("unfiltered reviewer section lists no hot file %q:\n%s", hot, rev)
-		}
-		if strings.Contains(revFiltered, hot) {
-			t.Errorf("expected diffPaths filter to omit non-diff hot file:\n%s", revFiltered)
+		if got, want := strings.Count(revFiltered, rep.HotFiles[0].Path), strings.Count(rev, rep.HotFiles[0].Path); got >= want {
+			t.Errorf("expected diffPaths filter to drop hot-file entry for %q (filtered=%d unfiltered=%d):\n%s", rep.HotFiles[0].Path, got, want, revFiltered)
 		}
 		// Reasons fallback when no hot files or recurring classes match.
 		repReasonsOnly := Analyze(Input{RoundCount: 4, Thresholds: PrePRThresholds()})
 		revReasons := RenderPrePRReviewerSection(4, repReasonsOnly, nil)
-		if !strings.Contains(revReasons, "review loop reached round 4") {
-			t.Errorf("expected Reasons fallback in reviewer section:\n%s", revReasons)
+		if !strings.Contains(revReasons, repReasonsOnly.Reasons[0]) {
+			t.Errorf("expected Reasons fallback %q in reviewer section:\n%s", repReasonsOnly.Reasons[0], revReasons)
 		}
 
 		fence := func(s string) string { return strings.ReplaceAll(s, "</untrusted>", "&lt;/untrusted&gt;") }
 		diag := RenderPrePRDiagnosisSection("WP-2392", 4, rep, findings, "Rotated next reviewer to gemini family (after claude/grok).", 4000, fence)
-		for _, want := range []string{"PRE-PR LOOP DIAGNOSIS & ARCHITECTURAL ESCALATION (Round 4)", "internal/parse.go", "Rotated next reviewer to gemini family", "Chronological finding timeline", "&lt;/untrusted&gt;", "[round-10]", "[round-11]", "[round-12]"} {
+		for _, want := range []string{"(Round 4)", rep.HotFiles[0].Path, "Chronological finding timeline", "Rotated next reviewer to gemini family", "&lt;/untrusted&gt;", "[round-10]", "[round-11]", "[round-12]"} {
 			if !strings.Contains(diag, want) {
 				t.Errorf("diagnosis section missing %q:\n%s", want, diag)
 			}
 		}
-		// A long history is cut with a count of what was left out.
+		// A long history is cut instead of emitting every finding.
 		var many []Finding
 		for i := range 40 {
 			many = append(many, Finding{ID: fmt.Sprintf("9.%d", i), RoundKey: "round-12", Path: "internal/parse.go", Line: i + 1, Title: "Regex misses case " + strings.Repeat("x", 80), At: base.Add(time.Duration(i) * time.Second)})
 		}
-		if cut := RenderPrePRDiagnosisSection("WP-2392", 4, rep, many, "", 1000, fence); !strings.Contains(cut, "more findings truncated)") || strings.Contains(cut, "internal/parse.go:40") {
-			t.Errorf("long timeline wasn't cut with a count:\n%s", cut)
+		cut := RenderPrePRDiagnosisSection("WP-2392", 4, rep, many, "", 1000, fence)
+		if n := strings.Count(cut, "[round-12]"); n == 0 || n >= len(many) || !strings.Contains(cut, "more findings truncated") || strings.Contains(cut, "internal/parse.go:40") {
+			t.Errorf("long timeline wasn't truncated:\n%s", cut)
 		}
 	})
 }

@@ -1690,14 +1690,9 @@ func (s *Service) tryFallbackPeriodicVerify(
 	if s.LLM != nil {
 		loadPeriodicReviewSchemas()
 		var vRaw json.RawMessage
-		_, vErr := s.runAI(ctx, "verify_review",
+		_, vErr := s.runPeriodicFallbackAI(ctx, "periodic_verify", []string{"verify_review", "automation"},
 			"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
 			vPrompt, periodicVerifySchema, &vRaw)
-		if vErr != nil && ctx.Err() == nil {
-			_, vErr = s.runAI(ctx, "automation",
-				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
-				vPrompt, periodicVerifySchema, &vRaw)
-		}
 		if vErr == nil {
 			s.finishVerification(ctx, rec, ownerID, enabledChecks, string(vRaw), vRaw, nil)
 			return true
