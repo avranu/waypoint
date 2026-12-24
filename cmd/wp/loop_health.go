@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -54,13 +53,111 @@ const (
 	// while allowing full recovery after sustained clean progress).
 	loopCleanRoundsToDecay = 2
 	// Bounded local state retention & subprocess limits.
-	loopMaxCheckHistory       = 20
-	loopMaxInterventions      = 50
-	loopMaxDiffWindow         = 10
-	loopMaxDiffBytesPerRound  = 64 << 10
-	loopMaxTestDiffBytes      = 256 << 10
-	loopMaxStoredChangedFiles = 100
+	loopMaxCheckHistory        = 20
+	loopMaxInterventions       = 50
+	loopMaxDiffWindow          = 10
+	loopMaxDiffBytesPerRound   = 64 << 10
+	loopMaxTestDiffBytes       = 256 << 10
+	loopCheckNormalizeMaxBytes = 64 << 10
+	loopMaxStoredChangedFiles  = 100
 )
+
+// loopLadder tracks the graduated 3-level intervention state for one
+// independent pathology track (verify, check, per-stage ignored gate, or
+// cross-stage unverified-Stop streak). Keeping each track in its own struct
+// prevents one track's escalation or reset from corrupting another.
+type loopLadder struct {
+	Level        int    `json:"level,omitempty"`         // 0=none, 1=ground, 2=reassess, 3=stop
+	LastEvidence int    `json:"last_evidence,omitempty"` // monotonic evidence counter at last step
+	LastHead     string `json:"last_head,omitempty"`     // HEAD at last step
+	CleanStreak  int    `json:"clean_streak,omitempty"`  // consecutive clean steps toward decay
+}
+
+// stepLoopLadder advances a single orthogonal intervention ladder
+// (Ground -> Reassess -> Stop) when blocking signals trip with new evidence.
+// When allowStop is false (e.g. during `wp loop record --verdict fail`),
+// reaching Level 3 emits a pre-Stop warning without mutating the ladder to
+// Stop so the subsequent Stop hook performs the fail-closed transition.
+func stepLoopLadder(
+	l *sessionLoop,
+	lad *loopLadder,
+	evidence int,
+	head string,
+	h loopHealthReport,
+	now time.Time,
+	allowStop bool,
+	isVerify bool,
+) (banner string, activeLevel int, stopped bool) {
+	if !h.Tripped {
+		return "", lad.Level, false
+	}
+	if !h.hasBlocking() {
+		if isVerify && !allowStop {
+			return fmt.Sprintf("Advisory hotspot note (%s): %s.\n",
+				strings.Join(h.signalKinds(), ", "), strings.Join(h.summaryLines(2), "; ")), lad.Level, false
+		}
+		return fmt.Sprintf("Advisory hotspot note (%s): %s. Verify whether a shared root cause exists while evaluating HEAD `%s`.\n\n",
+			strings.Join(h.signalKinds(), ", "), strings.Join(h.summaryLines(2), "; "), short7(head)), lad.Level, false
+	}
+	lad.CleanStreak = 0
+	hasNewEvidence := evidence > lad.LastEvidence
+	switch {
+	case lad.Level == loopInterventionNone:
+		lad.Level = loopInterventionGround
+		lad.LastEvidence = evidence
+		lad.LastHead = head
+		appendLoopIntervention(l, loopIntervention{
+			Level:   loopInterventionGround,
+			Action:  "ground",
+			Round:   l.Round,
+			HeadSHA: head,
+			Signals: h.signalKinds(),
+			Summary: strings.Join(h.summaryLines(3), "; "),
+			At:      now,
+		})
+		return formatInterventionPrefix(loopInterventionGround, l, h), lad.Level, false
+	case lad.Level == loopInterventionGround && hasNewEvidence:
+		lad.Level = loopInterventionReassess
+		lad.LastEvidence = evidence
+		lad.LastHead = head
+		appendLoopIntervention(l, loopIntervention{
+			Level:   loopInterventionReassess,
+			Action:  "reassess_handoff",
+			Round:   l.Round,
+			HeadSHA: head,
+			Signals: h.signalKinds(),
+			Summary: strings.Join(h.summaryLines(3), "; "),
+			At:      now,
+		})
+		return formatInterventionPrefix(loopInterventionReassess, l, h), lad.Level, false
+	case lad.Level >= loopInterventionReassess && hasNewEvidence:
+		if !allowStop {
+			return fmt.Sprintf("Loop health critical (%s — pre-Stop warning): churn/non-progress persisted after grounding and architectural reassessment (signals: %s). Unless you fix the root cause and verify cleanly, the next Stop will fail closed and escalate.\n",
+				formatLoopRound(l), strings.Join(h.signalKinds(), ", ")), lad.Level, false
+		}
+		lad.Level = loopInterventionStop
+		lad.LastEvidence = evidence
+		lad.LastHead = head
+		appendLoopIntervention(l, loopIntervention{
+			Level:   loopInterventionStop,
+			Action:  "stop_escalate",
+			Round:   l.Round,
+			HeadSHA: head,
+			Signals: h.signalKinds(),
+			Summary: strings.Join(h.summaryLines(3), "; "),
+			At:      now,
+		})
+		return "", lad.Level, true
+	}
+	if !allowStop {
+		return "", lad.Level, false
+	}
+	if !isVerify || head == "" || head == lad.LastHead || slices.Contains(h.signalKinds(), string(loopSigOscillation)) {
+		return formatInterventionPrefix(lad.Level, l, h), lad.Level, false
+	}
+	return fmt.Sprintf("Note: prior loop health signals (%s) are attached to `wp loop verify-prompt` so the independent verifier checks whether HEAD `%s` actually resolved the root cause.\n\n",
+		strings.Join(h.signalKinds(), ", "), short7(head)), lad.Level, false
+}
 
 // loopCheckRecord captures one failed deterministic check run since the last
 // passing check so check-level stagnation and E1->E2->E1 error cycling can be
@@ -159,15 +256,6 @@ func (r loopHealthReport) hasCheckBlocking() bool {
 func (r loopHealthReport) hasVerifyBlocking() bool {
 	for _, s := range r.Signals {
 		if !s.Advisory && s.Source == "verify" {
-			return true
-		}
-	}
-	return false
-}
-
-func (r loopHealthReport) hasGateBlocking() bool {
-	for _, s := range r.Signals {
-		if !s.Advisory && s.Source == "gate" {
 			return true
 		}
 	}
@@ -342,18 +430,24 @@ func gitAgentTestDiff(dir, fromSHA, toSHA string) string {
 }
 
 // normalizeCheckErrorDigest produces a stable template digest for failing check
-// output. It strips only genuinely volatile tokens (timestamps, durations, temp
-// paths, UUIDs/hex hashes, PIDs, port/line numbers, and run/attempt counters)
-// while preserving meaningful error counts ("50 errors" -> "30 errors" -> "12
-// errors") so steadily shrinking failure counts never look like stagnation.
+// output. It strips volatile tokens (timestamps, durations, temp paths, UUIDs,
+// 0x hex literals, mixed hex hashes, bare 7+ digit volatile numbers such as
+// epoch milliseconds/large PIDs/inodes, and labeled volatile numbers) while
+// preserving English words ("defaced") and short numbers ("TestFoo2", "12
+// errors"). Shrinking large error counts ("1000002 errors" -> "1000001 errors")
+// are tracked directly via loopCheckRecord.ErrorCount rather than relying on
+// digest mismatch.
 func normalizeCheckErrorDigest(output string) string {
 	s := strings.TrimSpace(output)
 	if s == "" {
 		return "<empty-output>"
 	}
+	if len(s) > loopCheckNormalizeMaxBytes {
+		s = s[len(s)-loopCheckNormalizeMaxBytes:]
+	}
 	s = checkVolatileRE.ReplaceAllString(s, "<v>")
 	s = checkHexHashRE.ReplaceAllStringFunc(s, func(tok string) string {
-		if isHexHashToken(tok) {
+		if isVolatileHexOrLargeNum(tok) {
 			return "<v>"
 		}
 		return tok
@@ -364,10 +458,11 @@ func normalizeCheckErrorDigest(output string) string {
 	return hex.EncodeToString(sum[:12])
 }
 
-// isHexHashToken distinguishes genuine hex hashes/addresses (0x-prefixed hex or
-// 7-64 char tokens containing both hex digits and hex letters) from plain
-// decimal counts like "1000002" or plain words like "defaced".
-func isHexHashToken(tok string) bool {
+// isVolatileHexOrLargeNum reports whether a 7-64 char hex/digit token is a
+// volatile identifier: 0x-prefixed hex, mixed hex hash (both digits and a-f
+// letters), or bare 7+ digit decimal number (epoch ms, large PIDs, inodes).
+// Pure-letter words like "defaced" or "decade" return false.
+func isVolatileHexOrLargeNum(tok string) bool {
 	if len(tok) > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') {
 		return true
 	}
@@ -381,18 +476,15 @@ func isHexHashToken(tok string) bool {
 		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
 			hasHexLetter = true
 		}
-		if hasDigit && hasHexLetter {
-			return true
-		}
 	}
-	return false
+	return hasDigit && (hasHexLetter || len(tok) >= 7)
 }
 
 var (
 	checkVolatileRE         = lazyre.New(`\b\d+(?:\.\d+)?(?:ms|µs|ns|s)\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|/tmp/[^\s'"` + "`" + `]+|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
 	checkHexHashRE          = lazyre.New(`\b(?:0[xX][0-9a-fA-F]+|[0-9a-fA-F]{7,64})\b`)
 	checkLabeledVolatileRE  = lazyre.New(`(?i)(\b(?:run|attempt|iteration|try|line|pid|port)\s*(?:#|=|:)?\s*|:[0-9]{1,5}\b|\b127\.0\.0\.1:|\blocalhost:)\d+`)
-	checkErrorCountSuffixRE = lazyre.New(`(?i)\b([1-9]\d*)\s+(?:errors?|failures?|failed|failing)\b`)
+	checkErrorCountSuffixRE = lazyre.New(`(?i)\b([1-9]\d*)\s+(?:(?:tests?|specs?|checks?|cases?|assertions?)\s+)?(?:errors?|failures?|failed|failing)\b`)
 	checkErrorCountPrefixRE = lazyre.New(`(?i)\b(?:errors?|failures?|failed|failing)\s*[:=]\s*([1-9]\d*)\b`)
 	fileLineRefRE           = lazyre.New(`([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?::(\d+))?`)
 	addedSkipRE             = lazyre.New(`(?i)(?:@pytest\.mark\.skip\b|\b(?:t\.skip(?:f|now)?|it\.skip|test\.skip|describe\.skip|xit|xdescribe|xtest|pytest\.skip|pytest\.mark\.skip|unittest\.skip)\s*\()`)
@@ -952,7 +1044,7 @@ func analyzeLoopHealth(l *sessionLoop, runDir, curHead string) loopHealthReport 
 	}
 
 	// 7. Task deviation / scope drift / test weakening.
-	if sd := detectScopeDrift(l, window); len(sd) > 0 {
+	if sd := detectScopeDrift(window); len(sd) > 0 {
 		rep.Signals = append(rep.Signals, sd...)
 	}
 
@@ -1000,6 +1092,9 @@ func detectCheckErrorCycle(hist []loopCheckRecord) string {
 			continue
 		}
 		if seenOther {
+			if last.HasErrorCount && hist[i].HasErrorCount && last.ErrorCount < hist[i].ErrorCount {
+				continue
+			}
 			return fmt.Sprintf("reality check oscillated back to an earlier failing error pattern (run %d repeated run %d after intermediate failure)", len(hist), i+1)
 		}
 	}
@@ -1328,133 +1423,34 @@ func detectRecurringGaps(window []loopRoundRecord) []loopHealthSignal {
 	return signals
 }
 
-var explicitDriftCues = []string{
-	"deviated from",
-	"deviation from",
-	"scope drift",
-	"drifted from",
-	"off-task",
-	"went off task",
-	"drifted off task",
-	"unrelated changes",
-	"modified unrelated",
-	"weakened test",
-	"bypassed test",
-	"skipped test",
-	"deleted test",
-}
-
-var negationPrefixRE = lazyre.New(
-	`(?i)\b(?:` +
-		`(?:no|not|without|zero|never|none|nor|neither|free of|` +
-		`didn't|did not|doesn't|does not|don't|do not|` +
-		`isn't|is not|aren't|are not|wasn't|was not|weren't|were not|` +
-		`hasn't|has not|haven't|have not|hadn't|had not|` +
-		`won't|will not|wouldn't|would not|can't|cannot|can not|couldn't|could not|shouldn't|should not)` +
-		`(?:\s+(?:actually|ever|even))?` +
-		`(?:\s+(?:introducing|introduced|introduces|introduce|making|made|makes|make|adding|added|adds|add|causing|caused|causes|cause|creating|created|creates|create|containing|contained|contains|contain|including|included|includes|include|leaving|left|leaves|leave|having|had|has|have|showing|shown|showed|shows|show|finding|found|finds|find|seeing|seen|saw|see|detecting|detected|detects|detect|committing|committed|commits|commit|going|went|goes|go|being|been|be))?` +
-		`(?:\s+(?:any|further|additional|extra|new|other|remaining|the|a|an)){0,2}` +
-		`(?:\s+(?:evidence|signs?|indications?|traces?)\s+of)?` +
-		`(?:\s+(?:any|further|additional|extra|new|other|remaining|the|a|an)){0,2}` +
-		`|avoid(?:s|ed|ing)?(?:\s+(?:any|further|additional|extra|new|other|the|a|an)){0,2}` +
-		`|prevent(?:s|ed|ing)?(?:\s+(?:any|further|additional|extra|new|other|the|a|an)){0,2}` +
-		`)\s+$`,
-)
-
-// hasUnnegatedPhrase checks whether text contains phrase on word boundaries
-// without a preceding negation in the same clause (so "no scope drift",
-// "without introducing unrelated changes", or "do not skip the test" never
-// false-positive, while "did not revert unrelated changes" still matches).
-func hasUnnegatedPhrase(text, phrase string) bool {
-	low := strings.ToLower(text)
-	p := strings.ToLower(phrase)
-	if p == "" {
-		return false
-	}
-	start := 0
-	for start < len(low) {
-		idx := strings.Index(low[start:], p)
-		if idx < 0 {
-			return false
-		}
-		abs := start + idx
-		end := abs + len(p)
-		leftOK := abs == 0 || !isWordChar(rune(low[abs-1]))
-		rightOK := end == len(low) || !isWordChar(rune(low[end]))
-		if leftOK && rightOK {
-			// Inspect the same clause leading up to abs (up to 64 bytes back).
-			winStart := max(0, abs-64)
-			for winStart < abs && !utf8.RuneStart(low[winStart]) {
-				winStart++
-			}
-			prefix := low[winStart:abs]
-			if cut := strings.LastIndexAny(prefix, ".,;:\n!?"); cut >= 0 {
-				prefix = prefix[cut+1:]
-			}
-			if !negationPrefixRE.MatchString(prefix) {
-				return true
-			}
-		}
-		start = abs + 1
-	}
-	return false
-}
-
-func isWordChar(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
-}
-
-func goalExplicitlyAllowsSkippingTests(goal string) bool {
-	for _, phrase := range []string{
-		"skip test",
-		"skip the test",
-		"skip flaky",
-		"disable test",
-		"disable the test",
-		"mark test as skip",
-	} {
-		if hasUnnegatedPhrase(goal, phrase) {
-			return true
-		}
-	}
-	return false
-}
-
-func detectScopeDrift(l *sessionLoop, window []loopRoundRecord) []loopHealthSignal {
+// detectScopeDrift uses only structured and deterministic signals — never
+// regexes over natural-language verifier summaries or goals:
+//  1. Explicit `--drift` flag from the independent verifier (blocking).
+//  2. Deterministic git-diff test-skip detection across StartHead..HEAD
+//     (advisory, surfaced to the independent verifier in `verify-prompt` so it
+//     can judge against the verbatim Original Goal and pass `--drift` if
+//     unrequested).
+func detectScopeDrift(window []loopRoundRecord) []loopHealthSignal {
 	if len(window) == 0 {
 		return nil
 	}
 	var signals []loopHealthSignal
 	last := window[len(window)-1]
 
-	// 1. Verifier explicitly flagged drift (--drift) or reported unnegated drift cues.
 	if last.DriftFlagged {
 		signals = append(signals, loopHealthSignal{
 			Kind:   loopSigScopeDrift,
 			Source: "verify",
 			Detail: fmt.Sprintf("independent verifier flagged task deviation/scope drift on round %d", last.Round),
 		})
-	} else {
-		combined := last.Gaps + "\n" + last.Summary
-		for _, cue := range explicitDriftCues {
-			if hasUnnegatedPhrase(combined, cue) {
-				signals = append(signals, loopHealthSignal{
-					Kind:   loopSigScopeDrift,
-					Source: "verify",
-					Detail: fmt.Sprintf("verifier reported %q on round %d", cue, last.Round),
-				})
-				break
-			}
-		}
 	}
-
-	// 2. Test-weakening / skip-adding heuristic on a failing round (unless the goal affirmatively asks for it).
-	if !goalExplicitlyAllowsSkippingTests(l.OriginalGoal) && len(last.AddedSkips) > 0 {
+	if len(last.AddedSkips) > 0 {
 		signals = append(signals, loopHealthSignal{
-			Kind:   loopSigScopeDrift,
-			Source: "verify",
-			Path:   last.AddedSkips[0],
-			Detail: fmt.Sprintf("round %d added test-skipping directive(s) in %s while failing verification", last.Round, strings.Join(last.AddedSkips, ", ")),
+			Kind:     loopSigScopeDrift,
+			Source:   "verify",
+			Path:     last.AddedSkips[0],
+			Detail:   fmt.Sprintf("round %d added test-skipping directive(s) in %s while failing verification (check against Original Goal; pass --drift if unrequested)", last.Round, strings.Join(last.AddedSkips, ", ")),
+			Advisory: true,
 		})
 	}
 	return signals

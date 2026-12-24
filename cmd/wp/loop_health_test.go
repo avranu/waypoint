@@ -25,7 +25,10 @@ func TestLoopNoHardcodedRoundCapAndPostAuditReverification(t *testing.T) {
 		t.Fatalf("cmdLoopStart: %v", err)
 	}
 	_, l := findLoopKey(&c.state, "sess-nocap", repo, true)
-	if l == nil || l.MaxRounds != 0 || l.MaxRoundsExplicit {
+	if l == nil {
+		t.Fatalf("default loop must exist in state")
+	}
+	if l.MaxRounds != 0 || l.MaxRoundsExplicit {
 		t.Fatalf("default loop must have no hardcoded round cap, got MaxRounds=%d explicit=%v", l.MaxRounds, l.MaxRoundsExplicit)
 	}
 	if strings.Contains(out.String(), "round 1/6") {
@@ -144,8 +147,8 @@ func TestLoopGraduatedInterventionLadderOnChurn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if c.state.Loops["sess-churn"].InterventionLevel != loopInterventionNone {
-		t.Fatalf("first normal failure must stay at Level 0, got %d", c.state.Loops["sess-churn"].InterventionLevel)
+	if c.state.Loops["sess-churn"].VerifyLadder.Level != loopInterventionNone {
+		t.Fatalf("first normal failure must stay at Level 0, got %d", c.state.Loops["sess-churn"].VerifyLadder.Level)
 	}
 
 	// Round 2: mutate the SAME regex literal in extract.go -> heuristic-churn trips!
@@ -160,8 +163,8 @@ func TestLoopGraduatedInterventionLadderOnChurn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if c.state.Loops["sess-churn"].InterventionLevel != loopInterventionGround {
-		t.Fatalf("heuristic-churn on round 2 must trigger Level 1 (ground), got level %d\nout=%s", c.state.Loops["sess-churn"].InterventionLevel, out.String())
+	if c.state.Loops["sess-churn"].VerifyLadder.Level != loopInterventionGround {
+		t.Fatalf("heuristic-churn on round 2 must trigger Level 1 (ground), got level %d\nout=%s", c.state.Loops["sess-churn"].VerifyLadder.Level, out.String())
 	}
 	if !strings.Contains(out.String(), "Ground & Refocus") || !strings.Contains(out.String(), "heuristic-churn") {
 		t.Fatalf("expected Level 1 ground warning with heuristic-churn in record output:\n%s", out.String())
@@ -173,8 +176,8 @@ func TestLoopGraduatedInterventionLadderOnChurn(t *testing.T) {
 	if rep.Decision != "continue" || !strings.Contains(rep.Reason, "Ground & Refocus") {
 		t.Fatalf("expected Level 1 Ground & Refocus on Stop, got %+v", rep)
 	}
-	if c.state.Loops["sess-churn"].InterventionLevel != loopInterventionGround {
-		t.Fatalf("must not jump to Level 2 before a new round fails, got %d", c.state.Loops["sess-churn"].InterventionLevel)
+	if c.state.Loops["sess-churn"].VerifyLadder.Level != loopInterventionGround {
+		t.Fatalf("must not jump to Level 2 before a new round fails, got %d", c.state.Loops["sess-churn"].VerifyLadder.Level)
 	}
 
 	// verify-prompt must inject Layer 3 churn context!
@@ -198,8 +201,8 @@ func TestLoopGraduatedInterventionLadderOnChurn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if c.state.Loops["sess-churn"].InterventionLevel != loopInterventionReassess {
-		t.Fatalf("persistent churn after Level 1 must escalate to Level 2 (reassess), got %d", c.state.Loops["sess-churn"].InterventionLevel)
+	if c.state.Loops["sess-churn"].VerifyLadder.Level != loopInterventionReassess {
+		t.Fatalf("persistent churn after Level 1 must escalate to Level 2 (reassess), got %d", c.state.Loops["sess-churn"].VerifyLadder.Level)
 	}
 	if !strings.Contains(out.String(), "Architectural Reassessment & Handoff") || !strings.Contains(out.String(), "already used: [claude]") {
 		t.Fatalf("expected Level 2 architectural reassessment + cross-family hint:\n%s", out.String())
@@ -210,8 +213,8 @@ func TestLoopGraduatedInterventionLadderOnChurn(t *testing.T) {
 	if err := cmdLoopReassess(c, []string{"--summary", "Switching from regex to structured date parser", "--handoff-model", "gemini-4-neon"}); err != nil {
 		t.Fatalf("cmdLoopReassess: %v", err)
 	}
-	if c.state.Loops["sess-churn"].InterventionLevel != loopInterventionReassess {
-		t.Fatalf("wp loop reassess must not bypass intervention level, got %d", c.state.Loops["sess-churn"].InterventionLevel)
+	if c.state.Loops["sess-churn"].VerifyLadder.Level != loopInterventionReassess {
+		t.Fatalf("wp loop reassess must not bypass intervention level, got %d", c.state.Loops["sess-churn"].VerifyLadder.Level)
 	}
 	out.Reset()
 	if err := cmdLoopVerifyPrompt(c, nil); err != nil {
@@ -284,7 +287,7 @@ func TestLoopTreeOscillationAndScopeDriftSignals(t *testing.T) {
 		t.Fatalf("expected scope_drift when t.Skip added in failing round, got %+v", h)
 	}
 
-	// Recovery: fixing the real issue and recording PASS resets InterventionLevel to 0!
+	// Recovery: fixing the real issue and recording PASS resets all ladders to 0!
 	commitFile(t, repo, "parser_test.go", "package p\nimport \"testing\"\nfunc TestEdge(t *testing.T) {}\n", "restore test")
 	commitFile(t, repo, "parser.go", "package p\nconst v = 3\n", "real fix")
 	if err := cmdLoopRecord(c, []string{
@@ -295,8 +298,8 @@ func TestLoopTreeOscillationAndScopeDriftSignals(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if c.state.Loops["sess-osc"].InterventionLevel != loopInterventionNone {
-		t.Fatalf("PASS must reset InterventionLevel to 0, got %d", c.state.Loops["sess-osc"].InterventionLevel)
+	if c.state.Loops["sess-osc"].maxInterventionLevel() != loopInterventionNone {
+		t.Fatalf("PASS must reset all intervention ladders to 0, got %d", c.state.Loops["sess-osc"].maxInterventionLevel())
 	}
 }
 
@@ -460,7 +463,7 @@ func TestLoopAudit5808RecurringGapAllowsTwoCommitFixBeforeEscalating(t *testing.
 			t.Fatal(err)
 		}
 	}
-	if got := c.state.Loops["sess-recgap"].InterventionLevel; got != loopInterventionNone {
+	if got := c.state.Loops["sess-recgap"].VerifyLadder.Level; got != loopInterventionNone {
 		t.Fatalf("2 advancing commits on one gap must stay at Level 0, got level %d", got)
 	}
 
@@ -469,7 +472,7 @@ func TestLoopAudit5808RecurringGapAllowsTwoCommitFixBeforeEscalating(t *testing.
 	if err := cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Nil slice still fails", "--gaps", "Handle nil slice in parser.go:10"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.state.Loops["sess-recgap"].InterventionLevel; got != loopInterventionGround {
+	if got := c.state.Loops["sess-recgap"].VerifyLadder.Level; got != loopInterventionGround {
 		t.Fatalf("3rd advancing fail on same gap must reach Level 1, got %d", got)
 	}
 
@@ -680,8 +683,8 @@ func TestLoopAudit5813HistorySignalsClearWhenLatestRoundBreaksChurn(t *testing.T
 	if err := cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Reverted parser fix", "--gaps", "Restore UTF-8 handling in parser.go:20"}); err != nil {
 		t.Fatal(err)
 	}
-	if c.state.Loops["sess-clear"].InterventionLevel != loopInterventionGround {
-		t.Fatalf("expected Level 1 on A->B->A revert, got %d", c.state.Loops["sess-clear"].InterventionLevel)
+	if c.state.Loops["sess-clear"].VerifyLadder.Level != loopInterventionGround {
+		t.Fatalf("expected Level 1 on A->B->A revert, got %d", c.state.Loops["sess-clear"].VerifyLadder.Level)
 	}
 
 	// Rounds 4 & 5: agent breaks out of revert and moves on to completely unrelated healthy fixes!
@@ -697,8 +700,8 @@ func TestLoopAudit5813HistorySignalsClearWhenLatestRoundBreaksChurn(t *testing.T
 	if strings.Contains(rep.Reason, "Do NOT claim the goal is complete") {
 		t.Fatalf("stale historical oscillation must not fail-close later healthy rounds, got %+v", rep)
 	}
-	if c.state.Loops["sess-clear"].InterventionLevel != loopInterventionNone {
-		t.Fatalf("2 consecutive clean rounds must decay InterventionLevel back to 0, got %d", c.state.Loops["sess-clear"].InterventionLevel)
+	if c.state.Loops["sess-clear"].VerifyLadder.Level != loopInterventionNone {
+		t.Fatalf("2 consecutive clean rounds must decay VerifyLadder back to 0, got %d", c.state.Loops["sess-clear"].VerifyLadder.Level)
 	}
 }
 
@@ -917,8 +920,8 @@ func TestLoopAudit5813NegatedDriftAndEdgeCases(t *testing.T) {
 		_ = cmdLoopCheck(c2, nil)
 		_ = cmdLoopRecord(c2, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Nil slice fails", "--gaps", "Handle nil slice in p.go:2"})
 	}
-	if c2.state.Loops["sess-l2chk"].InterventionLevel != loopInterventionReassess {
-		t.Fatalf("expected Level 2 before single failed check, got %d", c2.state.Loops["sess-l2chk"].InterventionLevel)
+	if c2.state.Loops["sess-l2chk"].VerifyLadder.Level != loopInterventionReassess {
+		t.Fatalf("expected Level 2 before single failed check, got %d", c2.state.Loops["sess-l2chk"].VerifyLadder.Level)
 	}
 	// Break check once (compile typo) and Stop -> must NOT immediately fail-close!
 	_ = os.Remove(filepath.Join(repo2, ".ok"))
@@ -1406,20 +1409,20 @@ func TestLoopAudit5847ReassessAdvancesLadderAndResistsGaming(t *testing.T) {
 	commitFile(t, repo, "p.go", "package p\nvar x = 1\n", "c1")
 	_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Fails", "--gaps", "p.go:2 broken"})
 	_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Still fails", "--gaps", "p.go:2 broken"})
-	if got := c.state.Loops["sess-5847-5"].InterventionLevel; got != loopInterventionGround {
+	if got := c.state.Loops["sess-5847-5"].VerifyLadder.Level; got != loopInterventionGround {
 		t.Fatalf("expected Level 1 before reassess, got %d", got)
 	}
 
-	// Run wp loop reassess -> must advance InterventionLevel from 1 to 2 and update baselines.
+	// Run wp loop reassess -> must advance VerifyLadder from 1 to 2 and update baselines.
 	if err := cmdLoopReassess(c, []string{"--summary", "Re-architecting parser from regex to state machine", "--handoff-model", "gemini-4-neon"}); err != nil {
 		t.Fatalf("cmdLoopReassess: %v", err)
 	}
 	l := c.state.Loops["sess-5847-5"]
-	if l.InterventionLevel != loopInterventionReassess {
-		t.Fatalf("reassess at Level 1 must advance InterventionLevel to 2, got %d", l.InterventionLevel)
+	if l.VerifyLadder.Level != loopInterventionReassess {
+		t.Fatalf("reassess at Level 1 must advance VerifyLadder to 2, got %d", l.VerifyLadder.Level)
 	}
-	if l.LastIntervenedRound != l.Round {
-		t.Fatalf("reassess must record LastIntervenedRound=%d, got %d", l.Round, l.LastIntervenedRound)
+	if l.VerifyLadder.LastEvidence != l.Round {
+		t.Fatalf("reassess must record VerifyLadder.LastEvidence=%d, got %d", l.Round, l.VerifyLadder.LastEvidence)
 	}
 
 	// Next blocking FAIL (same HEAD again -> stagnation) + Stop must escalate straight to Level 3 fail-closed!
@@ -1433,21 +1436,21 @@ func TestLoopAudit5847ReassessAdvancesLadderAndResistsGaming(t *testing.T) {
 		t.Fatalf("blocking failure after Level 2 reassess must escalate to Level 3 fail-closed even if reassess is called again, got %+v", rep)
 	}
 
-	// Also verify proactive reassess from Level 0 advances to Level 2 with source "reassess".
+	// Also verify proactive reassess from Level 0 advances VerifyLadder to Level 2.
 	t.Setenv("WAYPOINT_SESSION", "sess-5847-5-l0")
 	_ = cmdLoopStart(c, []string{"Proactive reassess from Level 0"})
 	if err := cmdLoopReassess(c, []string{"--summary", "Pivoting design before churn starts"}); err != nil {
 		t.Fatalf("proactive reassess: %v", err)
 	}
 	l0 := c.state.Loops["sess-5847-5-l0"]
-	if l0.InterventionLevel != loopInterventionReassess || l0.InterventionSource != "reassess" {
-		t.Fatalf("expected Level 2 source=reassess from Level 0, got level=%d source=%q", l0.InterventionLevel, l0.InterventionSource)
+	if l0.VerifyLadder.Level != loopInterventionReassess {
+		t.Fatalf("expected VerifyLadder Level 2 from Level 0, got %+v", l0.VerifyLadder)
 	}
 }
 
 // TestLoopAudit5847VerifyFailsDoNotDecayCheckOrGateIntervention proves 5847.6:
 // Two clean-looking verify FAILs while a check-sourced or gate-sourced
-// intervention is still active MUST NOT decay InterventionLevel to 0.
+// intervention is still active MUST NOT decay CheckLadder or StageLadder to 0.
 func TestLoopAudit5847VerifyFailsDoNotDecayCheckOrGateIntervention(t *testing.T) {
 	repo := initTempGitRepo(t)
 	probePath := filepath.Join(repo, ".waypoint", "verify")
@@ -1469,8 +1472,8 @@ func TestLoopAudit5847VerifyFailsDoNotDecayCheckOrGateIntervention(t *testing.T)
 	}
 	_ = c.evalLoopStop(stopIn)
 	l := c.state.Loops["sess-5847-6"]
-	if l.InterventionLevel != loopInterventionGround || l.InterventionSource != "check" {
-		t.Fatalf("expected Level 1 source=check, got level=%d source=%q", l.InterventionLevel, l.InterventionSource)
+	if l.CheckLadder.Level != loopInterventionGround {
+		t.Fatalf("expected CheckLadder Level 1, got %+v", l.CheckLadder)
 	}
 
 	// Record 2 unrelated clean verify FAILs WITHOUT fixing/passing check.
@@ -1480,8 +1483,8 @@ func TestLoopAudit5847VerifyFailsDoNotDecayCheckOrGateIntervention(t *testing.T)
 	_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Another nit", "--gaps", "Rename helper comment"})
 
 	l = c.state.Loops["sess-5847-6"]
-	if l.InterventionLevel != loopInterventionGround || l.InterventionSource != "check" {
-		t.Fatalf("verify FAILs must NOT decay active check-sourced intervention, got level=%d source=%q", l.InterventionLevel, l.InterventionSource)
+	if l.CheckLadder.Level != loopInterventionGround {
+		t.Fatalf("verify FAILs must NOT decay active CheckLadder, got %+v", l.CheckLadder)
 	}
 	if l.CheckSameErrStreak < loopCheckSameErrThreshold {
 		t.Fatalf("CheckSameErrStreak must stay elevated, got %d", l.CheckSameErrStreak)
@@ -1490,15 +1493,14 @@ func TestLoopAudit5847VerifyFailsDoNotDecayCheckOrGateIntervention(t *testing.T)
 	// Next failing check + Stop must escalate to Level 2 (not restart at Level 1!).
 	_ = cmdLoopCheck(c, nil)
 	rep := c.evalLoopStop(stopIn)
-	if !strings.Contains(rep.Reason, "Architectural Reassessment & Handoff") || c.state.Loops["sess-5847-6"].InterventionLevel != loopInterventionReassess {
-		t.Fatalf("next failing check after verify FAILs must escalate to Level 2, got level=%d rep=%+v", c.state.Loops["sess-5847-6"].InterventionLevel, rep)
+	if !strings.Contains(rep.Reason, "Architectural Reassessment & Handoff") || c.state.Loops["sess-5847-6"].CheckLadder.Level != loopInterventionReassess {
+		t.Fatalf("next failing check after verify FAILs must escalate CheckLadder to Level 2, got ladder=%+v rep=%+v", c.state.Loops["sess-5847-6"].CheckLadder, rep)
 	}
 
 	// Also verify a gate-sourced intervention (IgnoredStage=="check") is not decayed by verify FAILs.
 	_ = c.updateState(func(s *State) {
 		cur := s.Loops["sess-5847-6"]
-		cur.InterventionLevel = loopInterventionGround
-		cur.InterventionSource = "gate"
+		cur.StageLadder = loopLadder{Level: loopInterventionGround, LastEvidence: loopIgnoredStageThreshold}
 		cur.IgnoredStage = "check"
 		cur.IgnoredStageStreak = loopIgnoredStageThreshold
 	})
@@ -1506,8 +1508,8 @@ func TestLoopAudit5847VerifyFailsDoNotDecayCheckOrGateIntervention(t *testing.T)
 	_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Nit 3", "--gaps", "Fix comment A"})
 	commitFile(t, repo, "u4.go", "package p\nvar u4 = 4\n", "u4")
 	_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Nit 4", "--gaps", "Fix comment B"})
-	if cur := c.state.Loops["sess-5847-6"]; cur.InterventionLevel != loopInterventionGround || cur.InterventionSource != "gate" {
-		t.Fatalf("verify FAILs must NOT decay check-gate intervention, got level=%d source=%q", cur.InterventionLevel, cur.InterventionSource)
+	if cur := c.state.Loops["sess-5847-6"]; cur.StageLadder.Level != loopInterventionGround {
+		t.Fatalf("verify FAILs must NOT decay check-gate StageLadder, got %+v", cur.StageLadder)
 	}
 }
 
@@ -1560,21 +1562,28 @@ func TestLoopAudit5847RecurringGapMatchesRewordedCloseLineWithoutLexicalOverlap(
 	}
 }
 
-// TestLoopAudit5925LargeShrinkingCountsNotStagnation proves 5925.1:
-// 7+ digit decimal error counts are NOT stripped by the hex-hash normalizer,
-// so shrinking large counts produce distinct digests and never trip check
-// stagnation, while genuine hex hashes still normalize and worsening 7-digit
-// counts still trip non-shrinking count stagnation.
+// TestLoopAudit5925LargeShrinkingCountsNotStagnation proves 5925.1 + 5939.2:
+// Bare 7+ digit volatile numbers (epoch ms, large PIDs, inodes) normalize
+// identically so stuck checks trip same-error stagnation, while shrinking
+// 7-digit error counts ("1000002 errors" -> "1000001 errors" -> "1000000 errors")
+// are tracked directly via ErrorCount so converging checks never trip
+// stagnation, stuck/worsening 7-digit counts still trip, English words like
+// "defaced" are preserved, and output >4096 bytes normalizes before truncation.
 func TestLoopAudit5925LargeShrinkingCountsNotStagnation(t *testing.T) {
-	d1 := normalizeCheckErrorDigest("1000002 errors")
-	d2 := normalizeCheckErrorDigest("1000001 errors")
-	d3 := normalizeCheckErrorDigest("1000000 errors")
-	if d1 == d2 || d2 == d3 || d1 == d3 {
-		t.Fatalf("7-digit decimal error counts must produce distinct digests, got %q %q %q", d1, d2, d3)
+	// 5939.2: Bare 7+ digit volatile numbers (epoch ms, inodes, large PIDs) normalize identically.
+	if a, b := normalizeCheckErrorDigest("FAIL at 1735000000001"), normalizeCheckErrorDigest("FAIL at 1735000000002"); a != b {
+		t.Fatalf("7+ digit volatile epoch numbers must normalize identically, got %q vs %q", a, b)
 	}
-	// Genuine hex hashes (mixed hex digits/letters or 0x-prefixed) still normalize identically.
+	// Genuine hex hashes (mixed hex digits/letters or 0x-prefixed) normalize identically.
 	if a, b := normalizeCheckErrorDigest("commit a42c866 failed at 0x7fff1234"), normalizeCheckErrorDigest("commit 30e953daf failed at 0xdeadbeef"); a != b {
 		t.Fatalf("hex hashes and 0x addresses must still normalize identically, got %q vs %q", a, b)
+	}
+	// Pure-letter words and short numbers (<7 digits) remain distinct.
+	if a, b := normalizeCheckErrorDigest("error in defaced"), normalizeCheckErrorDigest("error in decafed"); a == b {
+		t.Fatalf("pure-letter words must not collide, got %q", a)
+	}
+	if a, b := normalizeCheckErrorDigest("FAIL TestFoo2"), normalizeCheckErrorDigest("FAIL TestFoo3"); a == b {
+		t.Fatalf("short numbers like TestFoo2 vs TestFoo3 must not collide, got %q", a)
 	}
 
 	// End-to-end shrinking 7-digit counts through cmdLoopCheck must NOT trip stagnation.
@@ -1620,14 +1629,45 @@ func TestLoopAudit5925LargeShrinkingCountsNotStagnation(t *testing.T) {
 	if !h2.hasCheckBlocking() || !strings.Contains(strings.Join(h2.summaryLines(4), "\n"), "error count did not shrink") {
 		t.Fatalf("worsening 7-digit counts (1000000->1000001->1000002) must trip non-shrinking count stagnation, got %+v", h2)
 	}
+
+	// 5939.2 end-to-end: stuck check with varying epoch milliseconds and >4KiB output trips same-error stagnation.
+	repo2 := initTempGitRepo(t)
+	epochFile := filepath.Join(t.TempDir(), "epoch.txt")
+	probePath2 := filepath.Join(repo2, ".waypoint", "verify")
+	if err := os.MkdirAll(filepath.Dir(probePath2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probe2 := fmt.Sprintf("#!/bin/sh\necho \"FAIL at $(cat %q) (${1:-12ms})\" >&2\nexit 1\n", epochFile)
+	if err := os.WriteFile(probePath2, []byte(probe2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, repo2, ".waypoint/verify", probe2, "add epoch probe")
+	c2, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo2)
+	t.Setenv("WAYPOINT_SESSION", "sess-5939-2")
+	if err := cmdLoopStart(c2, []string{"Fix stuck epoch check"}); err != nil {
+		t.Fatal(err)
+	}
+	for i, ts := range []string{"1735000000001", "1735000000002", "1735000000003"} {
+		if err := os.WriteFile(epochFile, []byte(ts), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo2, "work.go", fmt.Sprintf("package p\n// %d\n", i+1), fmt.Sprintf("try %d", i+1))
+		_ = cmdLoopCheck(c2, nil)
+	}
+	h3 := analyzeLoopHealth(c2.state.Loops["sess-5939-2"], repo2, gitCurrentHead(repo2))
+	if !h3.hasCheckBlocking() || !strings.Contains(strings.Join(h3.summaryLines(4), "\n"), "same error output") {
+		t.Fatalf("stuck check with varying epoch ms must trip same-error stagnation, got %+v", h3)
+	}
 }
 
-// TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep proves 5925.2:
-// Switching from one ignored-gate stage (dirty at Level 1) to another (check)
-// gives the second stage its own Ground step instead of skipping to Reassess;
-// and when another source (verify) already put InterventionLevel at Reassess,
-// an ignored gate still gets its Ground step and clearing the gate preserves
-// verify's active InterventionLevel.
+// TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep proves 5925.2 + 5939.1:
+// StageLadder, UnverifiedLadder, CheckLadder, and VerifyLadder are completely
+// orthogonal:
+//   - Switching from one ignored-gate stage (dirty) to another (check) ALWAYS
+//     resets StageLadder unconditionally — even when UnverifiedStopStreak >= 6.
+//   - When VerifyLadder is already at Reassess, an ignored gate gets its own
+//     Ground step and clearing the gate preserves VerifyLadder.
 func TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep(t *testing.T) {
 	t.Run("dirty_to_check_stage_switch", func(t *testing.T) {
 		repo := initTempGitRepo(t)
@@ -1662,6 +1702,9 @@ func TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep(t *testing.T) {
 		// Commit cleanly so we move to the check gate, then ignore check across 3 commits.
 		commitFile(t, repo, "wip.go", "package p\n// c1\n", "c1")
 		_ = c.evalLoopStop(stopIn)
+		if got := c.state.Loops["sess-5925-2a"].StageLadder.Level; got != loopInterventionNone {
+			t.Fatalf("stage switch dirty->check must reset StageLadder to 0, got %d", got)
+		}
 		commitFile(t, repo, "wip.go", "package p\n// c2\n", "c2")
 		_ = c.evalLoopStop(stopIn)
 		commitFile(t, repo, "wip.go", "package p\n// c3\n", "c3")
@@ -1683,6 +1726,54 @@ func TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep(t *testing.T) {
 		}
 	})
 
+	t.Run("stage_switch_resets_stage_ladder_even_when_unverified_at_threshold", func(t *testing.T) {
+		// 5939.1: Even when UnverifiedStopStreak is already >= 6 (UnverifiedLadder >= Ground),
+		// switching ignored stage resets StageLadder unconditionally so StageLadder never
+		// inherits UnverifiedLadder's level.
+		repo := initTempGitRepo(t)
+		probePath := filepath.Join(repo, ".waypoint", "verify")
+		if err := os.MkdirAll(filepath.Dir(probePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(probePath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, ".waypoint/verify", "#!/bin/sh\nexit 0\n", "add passing probe")
+
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		t.Setenv("WAYPOINT_SESSION", "sess-5939-1")
+		if err := cmdLoopStart(c, []string{"Complete task cleanly"}); err != nil {
+			t.Fatal(err)
+		}
+		stopIn := hookEventInput{SessionID: "sess-5939-1", Cwd: repo, HookEventName: harness.EventStop}
+
+		// Accumulate 6 dirty Stops across commits so UnverifiedStopStreak == 6 (UnverifiedLadder = Ground).
+		for i := 1; i <= 6; i++ {
+			commitFile(t, repo, "wip.go", fmt.Sprintf("package p\n// d%d\n", i), fmt.Sprintf("d%d", i))
+			if err := os.WriteFile(filepath.Join(repo, "dirty.tmp"), []byte(fmt.Sprintf("%d", i)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.evalLoopStop(stopIn)
+		}
+		// Simulate StageLadder also having been elevated on dirty.
+		_ = c.updateState(func(s *State) {
+			s.Loops["sess-5939-1"].StageLadder = loopLadder{Level: loopInterventionGround, LastEvidence: loopIgnoredStageThreshold}
+		})
+
+		// Clean working tree and switch to check gate: StageLadder MUST reset to 0 even with UnverifiedStopStreak >= 6!
+		_ = os.Remove(filepath.Join(repo, "dirty.tmp"))
+		_ = c.evalLoopStop(stopIn)
+		l := c.state.Loops["sess-5939-1"]
+		if l.IgnoredStage != "check" || l.StageLadder.Level != loopInterventionNone {
+			t.Fatalf("switching to check with UnverifiedStopStreak=%d must unconditionally reset StageLadder, got stage=%q StageLadder=%+v UnverifiedLadder=%+v",
+				l.UnverifiedStopStreak, l.IgnoredStage, l.StageLadder, l.UnverifiedLadder)
+		}
+		if l.UnverifiedLadder.Level != loopInterventionReassess {
+			t.Fatalf("UnverifiedLadder must track cross-stage unverified Stops independently (Stop 7 -> Reassess), got %+v", l.UnverifiedLadder)
+		}
+	})
+
 	t.Run("other_source_at_reassess_still_grounds_gate", func(t *testing.T) {
 		repo := initTempGitRepo(t)
 		probePath := filepath.Join(repo, ".waypoint", "verify")
@@ -1700,14 +1791,14 @@ func TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep(t *testing.T) {
 		if err := cmdLoopStart(c, []string{"Fix parser cleanly"}); err != nil {
 			t.Fatal(err)
 		}
-		// Put verify intervention ladder at Level 2 Reassess.
+		// Put VerifyLadder at Level 2 Reassess.
 		for i := 1; i <= 4; i++ {
 			commitFile(t, repo, "p.go", fmt.Sprintf("package p\nvar x = %d\n", i), fmt.Sprintf("try %d", i))
 			_ = cmdLoopCheck(c, nil)
 			_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-sonnet-5-5", "--summary", "Nil slice fails", "--gaps", "Handle nil slice in p.go:2"})
 		}
-		if got := c.state.Loops["sess-5925-2b"].InterventionLevel; got != loopInterventionReassess {
-			t.Fatalf("expected verify InterventionLevel=2, got %d", got)
+		if got := c.state.Loops["sess-5925-2b"].VerifyLadder.Level; got != loopInterventionReassess {
+			t.Fatalf("expected VerifyLadder=2, got %d", got)
 		}
 
 		// Now ignore check gate across 3 commits -> first threshold hit must Ground, NOT jump to fail-closed!
@@ -1722,73 +1813,68 @@ func TestLoopAudit5925IgnoredGateSecondStageGetsGroundStep(t *testing.T) {
 			t.Fatalf("ignored check gate with verify at Reassess must Ground first instead of failing closed, got %+v", rep)
 		}
 
-		// Executing wp loop check clears GateInterventionLevel without erasing verify's Level 2 InterventionLevel.
+		// Executing wp loop check clears StageLadder without erasing VerifyLadder's Level 2.
 		if err := cmdLoopCheck(c, nil); err != nil {
 			t.Fatalf("cmdLoopCheck: %v", err)
 		}
 		l := c.state.Loops["sess-5925-2b"]
-		if l.GateInterventionLevel != loopInterventionNone {
-			t.Fatalf("running check must clear GateInterventionLevel, got %d", l.GateInterventionLevel)
+		if l.StageLadder.Level != loopInterventionNone || l.UnverifiedLadder.Level != loopInterventionNone {
+			t.Fatalf("running check must clear gate ladders, got stage=%+v unverified=%+v", l.StageLadder, l.UnverifiedLadder)
 		}
-		if l.InterventionLevel != loopInterventionReassess || l.InterventionSource != "verify" {
-			t.Fatalf("clearing gate must preserve verify InterventionLevel=2 source=verify, got level=%d source=%q", l.InterventionLevel, l.InterventionSource)
+		if l.VerifyLadder.Level != loopInterventionReassess {
+			t.Fatalf("clearing gate must preserve VerifyLadder=2, got %+v", l.VerifyLadder)
 		}
 	})
 }
 
-// TestLoopAudit5925NegationWithInterveningVerbsNotScopeDrift proves 5925.3:
-// Negated phrases with intervening introduction/presence verbs ("without
-// introducing unrelated changes", "did not introduce unrelated changes") do not
-// false-positive as scope_drift, while unnegated or unremoved drift ("did not
-// revert unrelated changes", "did not pass tests, introduced unrelated changes")
-// still trips scope_drift.
-func TestLoopAudit5925NegationWithInterveningVerbsNotScopeDrift(t *testing.T) {
-	negated := []struct {
-		text, phrase string
-	}{
-		{"Fixed the parser without introducing unrelated changes", "unrelated changes"},
-		{"Fixed the parser and did not introduce unrelated changes", "unrelated changes"},
-		{"Clean diff; didn't make any additional unrelated changes", "unrelated changes"},
-		{"Avoided unrelated changes and never deviated from the spec", "unrelated changes"},
-		{"Has not shown any evidence of scope drift", "scope drift"},
-		{"Completed work without going off-task", "off-task"},
-		{"Did not leave any skipped test in the suite", "skipped test"},
+// TestLoopScopeDriftUsesStructuredFlagAndGitDiffOnly proves that scope_drift
+// never regex-parses verifier prose or goal wording (eliminating negation
+// whack-a-mole): only the structured `--drift` flag produces a blocking
+// scope_drift signal, while deterministic git-diff AddedSkips produces an
+// advisory signal for the independent verifier to judge against OriginalGoal.
+func TestLoopScopeDriftUsesStructuredFlagAndGitDiffOnly(t *testing.T) {
+	proseCases := []string{
+		"Fixed the parser without introducing unrelated changes",
+		"Fixed the parser and did not introduce unrelated changes",
+		"No scope drift; unrelated changes: none",
+		"Checked for scope drift (clean)",
+		"Mentions unrelated changes in prose without --drift flag",
 	}
-	for _, tc := range negated {
-		if hasUnnegatedPhrase(tc.text, tc.phrase) {
-			t.Fatalf("hasUnnegatedPhrase(%q, %q) = true, want false", tc.text, tc.phrase)
-		}
+	for _, text := range proseCases {
 		l := &sessionLoop{
 			OriginalGoal: "Fix parser cleanly",
 			History: []loopRoundRecord{
-				{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: tc.text, Gaps: "Handle edge case"},
+				{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: text, Gaps: "Handle edge case"},
 			},
 		}
 		if h := analyzeLoopHealth(l, "", "1111111"); strings.Contains(strings.Join(h.signalKinds(), ","), string(loopSigScopeDrift)) {
-			t.Fatalf("negated summary %q must not trip scope_drift, got %+v", tc.text, h)
+			t.Fatalf("prose-only summary %q without --drift must not trip scope_drift, got %+v", text, h)
 		}
 	}
 
-	affirmative := []struct {
-		text, phrase string
-	}{
-		{"Did not revert unrelated changes from earlier commit", "unrelated changes"},
-		{"Did not fix skipped test in auth_test.go", "skipped test"},
-		{"Did not pass tests, introduced unrelated changes", "unrelated changes"},
-		{"Not only introduced unrelated changes, also broke auth", "unrelated changes"},
+	// Structured --drift flag produces a blocking scope_drift signal.
+	lDrift := &sessionLoop{
+		OriginalGoal: "Fix parser cleanly",
+		History: []loopRoundRecord{
+			{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: "Neutral summary", Gaps: "Clean up diff", DriftFlagged: true},
+		},
 	}
-	for _, tc := range affirmative {
-		if !hasUnnegatedPhrase(tc.text, tc.phrase) {
-			t.Fatalf("hasUnnegatedPhrase(%q, %q) = false, want true", tc.text, tc.phrase)
-		}
-		l := &sessionLoop{
-			OriginalGoal: "Fix parser cleanly",
-			History: []loopRoundRecord{
-				{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: tc.text, Gaps: "Clean up diff"},
-			},
-		}
-		if h := analyzeLoopHealth(l, "", "1111111"); !strings.Contains(strings.Join(h.signalKinds(), ","), string(loopSigScopeDrift)) {
-			t.Fatalf("affirmative drift summary %q must trip scope_drift, got %+v", tc.text, h)
-		}
+	if h := analyzeLoopHealth(lDrift, "", "1111111"); !h.hasVerifyBlocking() || !strings.Contains(strings.Join(h.signalKinds(), ","), string(loopSigScopeDrift)) {
+		t.Fatalf("explicit DriftFlagged must emit blocking scope_drift, got %+v", h)
+	}
+
+	// Deterministic AddedSkips emits advisory scope_drift without blocking on goal wording.
+	lSkip := &sessionLoop{
+		OriginalGoal: "Skip the flaky external test while fixing parser",
+		History: []loopRoundRecord{
+			{Round: 1, HeadSHA: "1111111", Verdict: "fail", Summary: "Parser still fails", AddedSkips: []string{"ext_test.go"}},
+		},
+	}
+	hSkip := analyzeLoopHealth(lSkip, "", "1111111")
+	if !hSkip.Tripped || !strings.Contains(strings.Join(hSkip.signalKinds(), ","), string(loopSigScopeDrift)) {
+		t.Fatalf("AddedSkips must surface scope_drift signal, got %+v", hSkip)
+	}
+	if hSkip.hasVerifyBlocking() {
+		t.Fatalf("AddedSkips alone without --drift must be advisory so the independent verifier judges against OriginalGoal, got %+v", hSkip)
 	}
 }

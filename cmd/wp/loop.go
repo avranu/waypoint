@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -54,67 +53,69 @@ type loopRoundRecord struct {
 // sessionLoop tracks a progressive-disclosure self-driving verification loop
 // (/ralph, /do, or wp loop start) for one session/checkout (WP-2537, WP-2732).
 type sessionLoop struct {
-	ID                       string             `json:"id"`
-	SessionID                string             `json:"session_id,omitempty"`
-	HumanArmed               bool               `json:"human_armed,omitempty"`
-	Mode                     string             `json:"mode"` // "ralph" | "do"
-	TaskKey                  string             `json:"task_key,omitempty"`
-	TaskFetched              bool               `json:"task_fetched,omitempty"`
-	TaskExtra                string             `json:"task_extra,omitempty"`
-	OriginalGoal             string             `json:"original_goal"`
-	Cwd                      string             `json:"cwd"`
-	Top                      string             `json:"top,omitempty"`
-	Status                   string             `json:"status"` // "active" | "passed" | "stopped" | "exhausted"
-	Phase                    string             `json:"phase"`  // "work" | "verify" | "ship" | "deploy" | "exhausted_notice" | "done"
-	Round                    int                `json:"round"`
-	MaxRounds                int                `json:"max_rounds,omitempty"`
-	MaxRoundsExplicit        bool               `json:"max_rounds_explicit,omitempty"`
-	TotalNudges              int                `json:"total_nudges,omitempty"`
-	StageNudgeKey            string             `json:"stage_nudge_key,omitempty"`
-	StageNudges              int                `json:"stage_nudges,omitempty"`
-	NoProgressStreak         int                `json:"no_progress_streak,omitempty"`
-	StartHead                string             `json:"start_head,omitempty"`
-	LastFailHead             string             `json:"last_fail_head,omitempty"`
-	CheckCmd                 string             `json:"check_cmd,omitempty"`
-	CheckFileRel             string             `json:"check_file_rel,omitempty"`
-	CheckFileSHA256          string             `json:"check_file_sha256,omitempty"`
-	LastCheckSHA             string             `json:"last_check_sha,omitempty"`
-	LastCheckPassed          bool               `json:"last_check_passed,omitempty"`
-	LastCheckOutput          string             `json:"last_check_output,omitempty"`
-	LastCheckAt              time.Time          `json:"last_check_at,omitzero"`
-	CheckFailStreak          int                `json:"check_fail_streak,omitempty"`
-	CheckSameErrStreak       int                `json:"check_same_err_streak,omitempty"`
-	LastCheckErrDigest       string             `json:"last_check_err_digest,omitempty"`
-	LastCheckFailHead        string             `json:"last_check_fail_head,omitempty"`
-	CheckHistory             []loopCheckRecord  `json:"check_history,omitempty"`
-	NoVerifier               bool               `json:"no_verifier,omitempty"`
-	LastVerifySHA            string             `json:"last_verify_sha,omitempty"`
-	LastVerifyVerdict        string             `json:"last_verify_verdict,omitempty"`
-	LastVerifyModel          string             `json:"last_verify_model,omitempty"`
-	LastVerifyRef            string             `json:"last_verify_ref,omitempty"`
-	LastVerifySummary        string             `json:"last_verify_summary,omitempty"`
-	RequireShip              bool               `json:"require_ship,omitempty"`
-	ShippedHead              string             `json:"shipped_head,omitempty"`
-	DeployURL                string             `json:"deploy_url,omitempty"`
-	VerifiedDeploySHA        string             `json:"verified_deploy_sha,omitempty"`
-	DeployWarnedSHA          string             `json:"deploy_warned_sha,omitempty"`
-	InterventionLevel        int                `json:"intervention_level,omitempty"`
-	InterventionSource       string             `json:"intervention_source,omitempty"`
-	GateInterventionLevel    int                `json:"gate_intervention_level,omitempty"`
-	CleanFailStreak          int                `json:"clean_fail_streak,omitempty"`
-	LastIntervenedRound      int                `json:"last_intervened_round,omitempty"`
-	LastIntervenedHead       string             `json:"last_intervened_head,omitempty"`
-	LastIntervenedCheckFails int                `json:"last_intervened_check_fails,omitempty"`
-	IgnoredStage             string             `json:"ignored_stage,omitempty"`
-	IgnoredStageHead         string             `json:"ignored_stage_head,omitempty"`
-	IgnoredStageStreak       int                `json:"ignored_stage_streak,omitempty"`
-	LastIntervenedIgnored    int                `json:"last_intervened_ignored,omitempty"`
-	UnverifiedStopStreak     int                `json:"unverified_stop_streak,omitempty"`
-	LastIntervenedUnverified int                `json:"last_intervened_unverified,omitempty"`
-	Interventions            []loopIntervention `json:"interventions,omitempty"`
-	History                  []loopRoundRecord  `json:"history,omitempty"`
-	StartedAt                time.Time          `json:"started_at"`
-	UpdatedAt                time.Time          `json:"updated_at"`
+	ID                   string             `json:"id"`
+	SessionID            string             `json:"session_id,omitempty"`
+	HumanArmed           bool               `json:"human_armed,omitempty"`
+	Mode                 string             `json:"mode"` // "ralph" | "do"
+	TaskKey              string             `json:"task_key,omitempty"`
+	TaskFetched          bool               `json:"task_fetched,omitempty"`
+	TaskExtra            string             `json:"task_extra,omitempty"`
+	OriginalGoal         string             `json:"original_goal"`
+	Cwd                  string             `json:"cwd"`
+	Top                  string             `json:"top,omitempty"`
+	Status               string             `json:"status"` // "active" | "passed" | "stopped" | "exhausted"
+	Phase                string             `json:"phase"`  // "work" | "verify" | "ship" | "deploy" | "exhausted_notice" | "done"
+	Round                int                `json:"round"`
+	MaxRounds            int                `json:"max_rounds,omitempty"`
+	MaxRoundsExplicit    bool               `json:"max_rounds_explicit,omitempty"`
+	TotalNudges          int                `json:"total_nudges,omitempty"`
+	StageNudgeKey        string             `json:"stage_nudge_key,omitempty"`
+	StageNudges          int                `json:"stage_nudges,omitempty"`
+	NoProgressStreak     int                `json:"no_progress_streak,omitempty"`
+	StartHead            string             `json:"start_head,omitempty"`
+	LastFailHead         string             `json:"last_fail_head,omitempty"`
+	CheckCmd             string             `json:"check_cmd,omitempty"`
+	CheckFileRel         string             `json:"check_file_rel,omitempty"`
+	CheckFileSHA256      string             `json:"check_file_sha256,omitempty"`
+	LastCheckSHA         string             `json:"last_check_sha,omitempty"`
+	LastCheckPassed      bool               `json:"last_check_passed,omitempty"`
+	LastCheckOutput      string             `json:"last_check_output,omitempty"`
+	LastCheckAt          time.Time          `json:"last_check_at,omitzero"`
+	CheckFailStreak      int                `json:"check_fail_streak,omitempty"`
+	CheckSameErrStreak   int                `json:"check_same_err_streak,omitempty"`
+	LastCheckErrDigest   string             `json:"last_check_err_digest,omitempty"`
+	LastCheckFailHead    string             `json:"last_check_fail_head,omitempty"`
+	CheckHistory         []loopCheckRecord  `json:"check_history,omitempty"`
+	NoVerifier           bool               `json:"no_verifier,omitempty"`
+	LastVerifySHA        string             `json:"last_verify_sha,omitempty"`
+	LastVerifyVerdict    string             `json:"last_verify_verdict,omitempty"`
+	LastVerifyModel      string             `json:"last_verify_model,omitempty"`
+	LastVerifyRef        string             `json:"last_verify_ref,omitempty"`
+	LastVerifySummary    string             `json:"last_verify_summary,omitempty"`
+	RequireShip          bool               `json:"require_ship,omitempty"`
+	ShippedHead          string             `json:"shipped_head,omitempty"`
+	DeployURL            string             `json:"deploy_url,omitempty"`
+	VerifiedDeploySHA    string             `json:"verified_deploy_sha,omitempty"`
+	DeployWarnedSHA      string             `json:"deploy_warned_sha,omitempty"`
+	VerifyLadder         loopLadder         `json:"verify_ladder,omitempty"`
+	CheckLadder          loopLadder         `json:"check_ladder,omitempty"`
+	StageLadder          loopLadder         `json:"stage_ladder,omitempty"`
+	UnverifiedLadder     loopLadder         `json:"unverified_ladder,omitempty"`
+	IgnoredStage         string             `json:"ignored_stage,omitempty"`
+	IgnoredStageHead     string             `json:"ignored_stage_head,omitempty"`
+	IgnoredStageStreak   int                `json:"ignored_stage_streak,omitempty"`
+	UnverifiedStopStreak int                `json:"unverified_stop_streak,omitempty"`
+	Interventions        []loopIntervention `json:"interventions,omitempty"`
+	History              []loopRoundRecord  `json:"history,omitempty"`
+	StartedAt            time.Time          `json:"started_at"`
+	UpdatedAt            time.Time          `json:"updated_at"`
+}
+
+func (l *sessionLoop) maxInterventionLevel() int {
+	if l == nil {
+		return loopInterventionNone
+	}
+	return max(l.VerifyLadder.Level, max(l.CheckLadder.Level, max(l.StageLadder.Level, l.UnverifiedLadder.Level)))
 }
 
 // legacyDefaultLoopMaxRounds was the old hardcoded default before WP-2732.
@@ -870,21 +871,11 @@ func clearLoopGateProgress(l *sessionLoop, executedStage string, cleanTree bool)
 		l.IgnoredStage = ""
 		l.IgnoredStageHead = ""
 		l.IgnoredStageStreak = 0
-		l.LastIntervenedIgnored = 0
+		l.StageLadder = loopLadder{}
 	}
 	if cleanTree || executedStage != "check" {
 		l.UnverifiedStopStreak = 0
-		l.LastIntervenedUnverified = 0
-	}
-	if l.IgnoredStageStreak < loopIgnoredStageThreshold && l.UnverifiedStopStreak < loopUnverifiedStopThreshold {
-		l.GateInterventionLevel = loopInterventionNone
-		if l.InterventionSource == "gate" {
-			l.InterventionLevel = loopInterventionNone
-			l.InterventionSource = ""
-			l.CleanFailStreak = 0
-			l.LastIntervenedRound = 0
-			l.LastIntervenedHead = ""
-		}
+		l.UnverifiedLadder = loopLadder{}
 	}
 }
 
@@ -1066,155 +1057,81 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			return true
 		}
 
-		// advanceIntervention steps the graduated ladder when blocking pathology
-		// signals trip for src ("verify", "check", or "gate"): Level 1 (ground) ->
-		// Level 2 (reassess/handoff) -> Level 3 (fail-closed stop/escalate).
-		// Advisory-only signals (e.g. file_churn/hunk_churn alone while every
-		// round closes a different gap) NEVER advance InterventionLevel.
-		advanceIntervention := func(h loopHealthReport, src string) (string, bool) {
-			if !h.Tripped {
-				return "", false
-			}
-			if !h.hasBlocking() {
-				return fmt.Sprintf("Advisory hotspot note (%s): %s. Verify whether a shared root cause exists while evaluating HEAD `%s`.\n\n",
-					strings.Join(h.signalKinds(), ", "), strings.Join(h.summaryLines(2), "; "), short7(head)), false
-			}
-			levelPtr := &l.InterventionLevel
-			if src == "gate" {
-				levelPtr = &l.GateInterventionLevel
-			}
-			hasNewEvidence := false
-			switch src {
-			case "gate":
-				hasNewEvidence = l.IgnoredStageStreak > l.LastIntervenedIgnored || l.UnverifiedStopStreak > l.LastIntervenedUnverified
-			case "check":
-				hasNewEvidence = l.CheckFailStreak > l.LastIntervenedCheckFails
-			default:
-				hasNewEvidence = l.Round > l.LastIntervenedRound
-			}
-			recordMeta := func() {
-				if src == "gate" {
-					l.LastIntervenedIgnored = l.IgnoredStageStreak
-					l.LastIntervenedUnverified = l.UnverifiedStopStreak
-					return
-				}
-				l.InterventionSource = src
-				l.LastIntervenedRound = l.Round
-				l.LastIntervenedHead = head
-				if src == "check" {
-					l.LastIntervenedCheckFails = l.CheckFailStreak
-				}
-			}
-			switch {
-			case *levelPtr == loopInterventionNone:
-				*levelPtr = loopInterventionGround
-				recordMeta()
-				appendLoopIntervention(l, loopIntervention{
-					Level:   loopInterventionGround,
-					Action:  "ground",
-					Round:   l.Round,
-					HeadSHA: head,
-					Signals: h.signalKinds(),
-					Summary: strings.Join(h.summaryLines(3), "; "),
-					At:      now,
-				})
-				return formatInterventionPrefix(loopInterventionGround, l, h), false
-			case *levelPtr == loopInterventionGround && hasNewEvidence:
-				*levelPtr = loopInterventionReassess
-				recordMeta()
-				appendLoopIntervention(l, loopIntervention{
-					Level:   loopInterventionReassess,
-					Action:  "reassess_handoff",
-					Round:   l.Round,
-					HeadSHA: head,
-					Signals: h.signalKinds(),
-					Summary: strings.Join(h.summaryLines(3), "; "),
-					At:      now,
-				})
-				return formatInterventionPrefix(loopInterventionReassess, l, h), false
-			case *levelPtr >= loopInterventionReassess && hasNewEvidence:
-				*levelPtr = loopInterventionStop
-				recordMeta()
-				appendLoopIntervention(l, loopIntervention{
-					Level:   loopInterventionStop,
-					Action:  "stop_escalate",
-					Round:   l.Round,
-					HeadSHA: head,
-					Signals: h.signalKinds(),
-					Summary: strings.Join(h.summaryLines(3), "; "),
-					At:      now,
-				})
+		// advanceCheck / advanceVerify step their orthogonal ladders cleanly
+		// via the shared stepLoopLadder state machine.
+		advanceTrack := func(lad *loopLadder, evidence int, h loopHealthReport, isVerify bool) (string, bool) {
+			banner, _, stopped := stepLoopLadder(l, lad, evidence, head, h, now, true, isVerify)
+			if stopped {
 				failClosed(formatLoopStopEscalationReason(l, head, h))
 				return "", true
 			}
-			// No new round/check/gate failure since the current intervention was
-			// issued: repeat the current banner on the same failed HEAD (or if tree
-			// oscillated back), or give a concise note on a brand-new candidate HEAD.
-			if src != "verify" || head == "" || head == l.LastIntervenedHead || slices.Contains(h.signalKinds(), string(loopSigOscillation)) {
-				return formatInterventionPrefix(*levelPtr, l, h), false
-			}
-			return fmt.Sprintf("Note: prior loop health signals (%s) are attached to `wp loop verify-prompt` so the independent verifier checks whether HEAD `%s` actually resolved the root cause.\n\n",
-				strings.Join(h.signalKinds(), ", "), short7(head)), false
+			return banner, false
 		}
 
-		// noteIgnoredStage tracks consecutive Stops hitting the exact same gate
-		// without executing it (plus alternating gates without completing any
-		// check/verify/ship step). For "dirty", advancing HEAD proves the agent
-		// committed since the previous dirty Stop and resets the streak cleanly.
+		// noteIgnoredStage tracks two orthogonal gate-compliance ladders:
+		//   - StageLadder: consecutive Stops ignoring the same gate stage
+		//     (unconditionally resets on stage switch or dirty HEAD advance).
+		//   - UnverifiedLadder: consecutive Stops across any stages without
+		//     completing check, verify record, or ship.
 		noteIgnoredStage := func(stage string) (string, bool) {
 			l.UnverifiedStopStreak++
-			resetGateLadderIfBelowUnverified := func() {
-				if l.UnverifiedStopStreak < loopUnverifiedStopThreshold {
-					l.GateInterventionLevel = loopInterventionNone
-					l.LastIntervenedUnverified = 0
-					if l.InterventionSource == "gate" {
-						l.InterventionLevel = loopInterventionNone
-						l.InterventionSource = ""
-						l.CleanFailStreak = 0
-						l.LastIntervenedRound = 0
-						l.LastIntervenedHead = ""
-					}
-				}
-			}
 			switch {
 			case stage == "dirty" && l.IgnoredStage == "dirty" && head != "" && head != l.IgnoredStageHead:
 				l.IgnoredStageHead = head
 				l.IgnoredStageStreak = 1
-				l.LastIntervenedIgnored = 0
-				resetGateLadderIfBelowUnverified()
+				l.StageLadder = loopLadder{}
 			case l.IgnoredStage == stage:
 				l.IgnoredStageStreak++
 			default:
 				l.IgnoredStage = stage
 				l.IgnoredStageHead = head
 				l.IgnoredStageStreak = 1
-				l.LastIntervenedIgnored = 0
-				resetGateLadderIfBelowUnverified()
+				l.StageLadder = loopLadder{}
 			}
-			var sigs []loopHealthSignal
+			var prefix string
+			var bestLevel int
+			var combinedSigs []loopHealthSignal
 			if l.IgnoredStageStreak >= loopIgnoredStageThreshold {
-				sigs = append(sigs, loopHealthSignal{
+				sig := loopHealthSignal{
 					Kind:   loopSigIgnoredGate,
 					Source: "gate",
 					Detail: fmt.Sprintf("%s gate was not executed across %d consecutive Stops", stage, l.IgnoredStageStreak),
-				})
+				}
+				combinedSigs = append(combinedSigs, sig)
+				sh := loopHealthReport{Tripped: true, Signals: []loopHealthSignal{sig}, TriedFamilies: health.TriedFamilies}
+				p, lvl, stopped := stepLoopLadder(l, &l.StageLadder, l.IgnoredStageStreak, head, sh, now, true, false)
+				if stopped {
+					failClosed(formatLoopStopEscalationReason(l, head, sh))
+					return "", true
+				}
+				if lvl > bestLevel {
+					bestLevel = lvl
+					prefix = p
+				}
 			}
 			if l.UnverifiedStopStreak >= loopUnverifiedStopThreshold {
-				sigs = append(sigs, loopHealthSignal{
+				sig := loopHealthSignal{
 					Kind:   loopSigIgnoredGate,
 					Source: "gate",
 					Detail: fmt.Sprintf("%d consecutive Stops without completing check, verification, or ship", l.UnverifiedStopStreak),
-				})
+				}
+				combinedSigs = append(combinedSigs, sig)
+				uh := loopHealthReport{Tripped: true, Signals: []loopHealthSignal{sig}, TriedFamilies: health.TriedFamilies}
+				p, lvl, stopped := stepLoopLadder(l, &l.UnverifiedLadder, l.UnverifiedStopStreak, head, uh, now, true, false)
+				if stopped {
+					failClosed(formatLoopStopEscalationReason(l, head, uh))
+					return "", true
+				}
+				if lvl > bestLevel || (lvl == bestLevel && len(combinedSigs) > 1) {
+					bestLevel = lvl
+					if len(combinedSigs) > 1 {
+						prefix = formatInterventionPrefix(bestLevel, l, loopHealthReport{Tripped: true, Signals: combinedSigs, TriedFamilies: health.TriedFamilies})
+					} else {
+						prefix = p
+					}
+				}
 			}
-			if len(sigs) == 0 {
-				return "", false
-			}
-			igHealth := loopHealthReport{
-				Tripped:       true,
-				Signals:       sigs,
-				TriedFamilies: health.TriedFamilies,
-			}
-			return advanceIntervention(igHealth, "gate")
+			return prefix, false
 		}
 
 		// Stage A1: Git hygiene gate — commit cleanly before verification.
@@ -1247,7 +1164,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				return
 			}
 			if prefix == "" && !l.LastCheckPassed && l.CheckFailStreak > 0 && health.hasCheckBlocking() {
-				prefix, stopped = advanceIntervention(health.filterSource("check"), "check")
+				prefix, stopped = advanceTrack(&l.CheckLadder, l.CheckFailStreak, health.filterSource("check"), false)
 				if stopped {
 					return
 				}
@@ -1275,7 +1192,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				return
 			}
 			if prefix == "" {
-				prefix, stopped = advanceIntervention(health.filterSource("verify"), "verify")
+				prefix, stopped = advanceTrack(&l.VerifyLadder, l.Round, health.filterSource("verify"), true)
 				if stopped {
 					return
 				}
@@ -1533,7 +1450,7 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 		b.WriteByte('\n')
 	}
 	if health.Tripped {
-		fmt.Fprintf(&b, "Health: ATTENTION (level %d) — %s\n", max(l.InterventionLevel, l.GateInterventionLevel), strings.Join(health.signalKinds(), ", "))
+		fmt.Fprintf(&b, "Health: ATTENTION (level %d) — %s\n", l.maxInterventionLevel(), strings.Join(health.signalKinds(), ", "))
 	} else {
 		fmt.Fprintf(&b, "Health: converging (no round cap; bounded by progress & churn signals)\n")
 	}
@@ -1646,7 +1563,8 @@ func cmdLoopCheck(c *cli, args []string) error {
 	cmd.Stderr = io.MultiWriter(c.err, &buf)
 	runErr := cmd.Run()
 	passed := runErr == nil
-	tail := buf.String()
+	rawOut := buf.String()
+	tail := rawOut
 	if len(tail) > loopCheckOutputMaxBytes {
 		tail = "…\n" + tail[len(tail)-loopCheckOutputMaxBytes:]
 	}
@@ -1661,9 +1579,9 @@ func cmdLoopCheck(c *cli, args []string) error {
 	hasErrCount := false
 	var errRefs []string
 	if !passed {
-		errDigest = normalizeCheckErrorDigest(tail)
-		errCount, hasErrCount = extractCheckErrorCount(tail)
-		errRefs = extractCheckErrorRefs(tail)
+		errDigest = normalizeCheckErrorDigest(rawOut)
+		errCount, hasErrCount = extractCheckErrorCount(rawOut)
+		errRefs = extractCheckErrorRefs(rawOut)
 		if !dirty {
 			checkTree = gitCurrentTree(cmpStr(top, runDir))
 		}
@@ -1690,14 +1608,7 @@ func cmdLoopCheck(c *cli, args []string) error {
 			cur.LastCheckErrDigest = ""
 			cur.LastCheckFailHead = ""
 			cur.CheckHistory = nil
-			cur.LastIntervenedCheckFails = 0
-			if cur.InterventionSource == "check" {
-				cur.InterventionLevel = loopInterventionNone
-				cur.InterventionSource = ""
-				cur.CleanFailStreak = 0
-				cur.LastIntervenedRound = 0
-				cur.LastIntervenedHead = ""
-			}
+			cur.CheckLadder = loopLadder{}
 		} else if !passed {
 			prevCheckHead := cur.StartHead
 			for i := len(cur.CheckHistory) - 1; i >= 0; i-- {
@@ -1706,8 +1617,15 @@ func cmdLoopCheck(c *cli, args []string) error {
 					break
 				}
 			}
+			countChanged := false
+			if hasErrCount && len(cur.CheckHistory) > 0 {
+				prev := cur.CheckHistory[len(cur.CheckHistory)-1]
+				if prev.HasErrorCount && errCount != prev.ErrorCount {
+					countChanged = true
+				}
+			}
 			cur.CheckFailStreak++
-			if errDigest != "" && errDigest == cur.LastCheckErrDigest {
+			if !countChanged && errDigest != "" && errDigest == cur.LastCheckErrDigest {
 				cur.CheckSameErrStreak++
 			} else {
 				cur.CheckSameErrStreak = 1
@@ -2025,17 +1943,14 @@ func cmdLoopRecord(c *cli, args []string) error {
 			l.LastCheckErrDigest = ""
 			l.LastCheckFailHead = ""
 			l.CheckHistory = nil
-			l.InterventionLevel = loopInterventionNone
-			l.InterventionSource = ""
-			l.GateInterventionLevel = loopInterventionNone
-			l.CleanFailStreak = 0
-			l.LastIntervenedRound = 0
-			l.LastIntervenedHead = ""
-			l.LastIntervenedCheckFails = 0
+			l.VerifyLadder = loopLadder{}
+			l.CheckLadder = loopLadder{}
+			l.StageLadder = loopLadder{}
+			l.UnverifiedLadder = loopLadder{}
 			l.IgnoredStage = ""
 			l.IgnoredStageHead = ""
 			l.IgnoredStageStreak = 0
-			l.LastIntervenedIgnored = 0
+			l.UnverifiedStopStreak = 0
 			if l.RequireShip && (head == "" || l.ShippedHead != head) {
 				l.Phase = "ship"
 			} else if l.DeployURL != "" && head != "" && l.VerifiedDeploySHA != head {
@@ -2069,43 +1984,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 				if l == nil {
 					return
 				}
-				now := time.Now()
-				l.CleanFailStreak = 0
-				switch {
-				case l.InterventionLevel == loopInterventionNone:
-					l.InterventionLevel = loopInterventionGround
-					l.InterventionSource = "verify"
-					l.LastIntervenedRound = l.Round
-					l.LastIntervenedHead = head
-					appendLoopIntervention(l, loopIntervention{
-						Level:   loopInterventionGround,
-						Action:  "ground",
-						Round:   l.Round,
-						HeadSHA: head,
-						Signals: vHealth.signalKinds(),
-						Summary: strings.Join(vHealth.summaryLines(3), "; "),
-						At:      now,
-					})
-					escalatedNotice = formatInterventionPrefix(loopInterventionGround, l, vHealth)
-				case l.InterventionLevel == loopInterventionGround && l.Round > l.LastIntervenedRound:
-					l.InterventionLevel = loopInterventionReassess
-					l.InterventionSource = "verify"
-					l.LastIntervenedRound = l.Round
-					l.LastIntervenedHead = head
-					appendLoopIntervention(l, loopIntervention{
-						Level:   loopInterventionReassess,
-						Action:  "reassess_handoff",
-						Round:   l.Round,
-						HeadSHA: head,
-						Signals: vHealth.signalKinds(),
-						Summary: strings.Join(vHealth.summaryLines(3), "; "),
-						At:      now,
-					})
-					escalatedNotice = formatInterventionPrefix(loopInterventionReassess, l, vHealth)
-				case l.InterventionLevel >= loopInterventionReassess && l.Round > l.LastIntervenedRound:
-					escalatedNotice = fmt.Sprintf("Loop health critical (%s — pre-Stop warning): churn/non-progress persisted after grounding and architectural reassessment (signals: %s). Unless you fix the root cause and verify cleanly, the next Stop will fail closed and escalate.\n",
-						formatLoopRound(l), strings.Join(vHealth.signalKinds(), ", "))
-				}
+				escalatedNotice, _, _ = stepLoopLadder(l, &l.VerifyLadder, l.Round, head, vHealth, time.Now(), false, true)
 				s.Loops[k] = l
 				cp := *l
 				updated = &cp
@@ -2120,16 +1999,10 @@ func cmdLoopRecord(c *cli, args []string) error {
 				if l == nil {
 					return
 				}
-				canDecayVerify := (l.InterventionSource == "" || l.InterventionSource == "verify" || l.InterventionSource == "reassess") &&
-					!health.hasCheckBlocking() && !health.hasGateBlocking()
-				if canDecayVerify {
-					l.CleanFailStreak++
-					if l.CleanFailStreak >= loopCleanRoundsToDecay && l.InterventionLevel > loopInterventionNone && l.Round > l.LastIntervenedRound {
-						l.InterventionLevel = loopInterventionNone
-						l.InterventionSource = ""
-						l.CleanFailStreak = 0
-						l.LastIntervenedRound = 0
-						l.LastIntervenedHead = ""
+				if l.VerifyLadder.Level > loopInterventionNone {
+					l.VerifyLadder.CleanStreak++
+					if l.VerifyLadder.CleanStreak >= loopCleanRoundsToDecay && l.Round > l.VerifyLadder.LastEvidence {
+						l.VerifyLadder = loopLadder{}
 					}
 				}
 				s.Loops[k] = l
@@ -2190,18 +2063,20 @@ func cmdLoopReassess(c *cli, args []string) error {
 			return
 		}
 		now := time.Now()
-		if l.InterventionLevel < loopInterventionReassess {
-			l.InterventionLevel = loopInterventionReassess
-			if l.InterventionSource == "" {
-				l.InterventionSource = "reassess"
-			}
-			l.CleanFailStreak = 0
-			l.LastIntervenedRound = l.Round
-			l.LastIntervenedHead = head
-			l.LastIntervenedCheckFails = l.CheckFailStreak
+		if l.CheckLadder.Level == loopInterventionGround && !l.LastCheckPassed {
+			l.CheckLadder.Level = loopInterventionReassess
+			l.CheckLadder.LastEvidence = l.CheckFailStreak
+			l.CheckLadder.LastHead = head
+			l.CheckLadder.CleanStreak = 0
+		}
+		if l.VerifyLadder.Level < loopInterventionReassess && (l.VerifyLadder.Level > loopInterventionNone || l.CheckLadder.Level == loopInterventionNone) {
+			l.VerifyLadder.Level = loopInterventionReassess
+			l.VerifyLadder.LastEvidence = l.Round
+			l.VerifyLadder.LastHead = head
+			l.VerifyLadder.CleanStreak = 0
 		}
 		appendLoopIntervention(l, loopIntervention{
-			Level:        max(l.InterventionLevel, loopInterventionReassess),
+			Level:        max(l.maxInterventionLevel(), loopInterventionReassess),
 			Action:       "pivot",
 			Round:        l.Round,
 			HeadSHA:      head,
