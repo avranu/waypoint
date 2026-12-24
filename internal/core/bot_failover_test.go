@@ -592,6 +592,7 @@ func TestLongGatewayBusyWaitIsCappedAtMaxBusyWait(t *testing.T) {
 
 	var mu sync.Mutex
 	busy := true
+	code := "no_model_at_bar"
 	reqs := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -602,12 +603,12 @@ func TestLongGatewayBusyWaitIsCappedAtMaxBusyWait(t *testing.T) {
 		case "/v1/chat/completions":
 			mu.Lock()
 			reqs++
-			isBusy := busy
+			isBusy, errCode := busy, code
 			mu.Unlock()
 			if isBusy {
 				w.Header().Set("Retry-After", "19015") // 5h16m55s (18:32Z -> 23:49Z)
 				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 12 candidate models failed (0 tried, 12 skipped while cooling down or at a limit)","type":"api_error","code":"no_model_at_bar"}}`))
+				_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 12 candidate models failed (0 tried, 12 skipped while cooling down or at a limit)","type":"api_error","code":"` + errCode + `"}}`))
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -650,19 +651,43 @@ func TestLongGatewayBusyWaitIsCappedAtMaxBusyWait(t *testing.T) {
 		t.Fatalf("after 1h busy-wait cap elapsed and gateway recovered: %+v", done)
 	}
 
-	// Surplus refusal with a 5h+ Retry-After is also capped at 1h.
+	// no_model_at_bar under surplus is about that request's bar and excludes:
+	// its own wait is capped at 1h, and other surplus work isn't held.
 	mu.Lock()
 	busy = true
 	mu.Unlock()
-	var prepOut map[string]any
-	chain := []ChainModel{{ProviderID: pe.s.gatewayID(pe.ctx), Model: "prep"}}
-	_, _, err := pe.s.runChain(withGatewayRouting(aiContext(pe.ctx, "prep"), surplusRouting("prep-")), chain, "s", "p", map[string]any{"type": "object"}, &prepOut, time.Minute)
-	var wait *aiWaitError
-	if !errors.As(err, &wait) || wait.why != "surplus" {
-		t.Fatalf("surplus refusal = %v, want surplus aiWaitError", err)
+	surplusAsk := func() *aiWaitError {
+		t.Helper()
+		var out map[string]any
+		chain := []ChainModel{{ProviderID: pe.s.gatewayID(pe.ctx), Model: "prep"}}
+		_, _, err := pe.s.runChain(withGatewayRouting(aiContext(pe.ctx, "prep"), surplusRouting("prep-")), chain, "s", "p", map[string]any{"type": "object"}, &out, time.Minute)
+		var wait *aiWaitError
+		if !errors.As(err, &wait) {
+			t.Fatalf("surplus ask = %v, want aiWaitError", err)
+		}
+		if got := wait.until.Sub(pe.clockNow()); got > time.Hour {
+			t.Fatalf("surplus %s wait = %v, want <= 1h", wait.why, got)
+		}
+		return wait
 	}
-	if got := wait.until.Sub(pe.clockNow()); got > time.Hour {
-		t.Fatalf("surplus refusal wait = %v, want <= 1h", got)
+	if wait := surplusAsk(); wait.why != "busy" {
+		t.Fatalf("surplus no_model_at_bar wait = %q, want busy", wait.why)
+	}
+	if w := pe.s.askParked(pe.s.gatewayID(pe.ctx), "", prioritySurplus); w != nil {
+		t.Fatalf("no_model_at_bar held all surplus work: %+v", w)
+	}
+
+	// A surplus refusal with a 5h+ Retry-After holds surplus work, also capped
+	// at 1h.
+	mu.Lock()
+	code = "no_surplus"
+	mu.Unlock()
+	pe.setClock(pe.clockNow().Add(2 * time.Hour)) // past the wait above
+	if wait := surplusAsk(); wait.why != "surplus" {
+		t.Fatalf("surplus refusal wait = %q, want surplus", wait.why)
+	}
+	if w := pe.s.askParked(pe.s.gatewayID(pe.ctx), "", prioritySurplus); w == nil || w.until.Sub(pe.clockNow()) > time.Hour {
+		t.Fatalf("surplus refusal hold = %+v, want held <= 1h", w)
 	}
 
 	// Non-quota 429 at exact maxGatewayWait (24h) is capped at 1h; 24h+1s is
