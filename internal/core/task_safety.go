@@ -954,9 +954,18 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		} else if err != nil {
 			return err
 		}
+		wasHeld := false
 		if hasRow && curHash == in.hash {
 			if curVerdict == SafetyReleased || curVerdict == SafetyClear {
 				return nil
+			}
+			wasHeld = curVerdict == SafetyHold
+			if !wasHeld {
+				// Match IssueSafety: when the AI screen is unconfigured, a pending
+				// in-flight row with matching deterministic rules is already held.
+				if configured, cfgErr := s.screenConfigured(ctx); cfgErr == nil && !configured && screenVerdict(in.rules(), nil) == SafetyHold {
+					wasHeld = true
+				}
 			}
 			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, released_by = ?, released_at = ?, updated_at = ? WHERE issue_id = ?`,
 				SafetyReleased, me, now, now, i.ID); err != nil {
@@ -968,6 +977,7 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 			if cfgErr == nil && !configured && len(rules) == 0 {
 				return nil
 			}
+			wasHeld = cfgErr == nil && !configured && screenVerdict(rules, nil) == SafetyHold
 			curReason = strings.Join(rules, "; ")
 			rj, _ := json.Marshal(rules)
 			if _, err := t.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, error, attempts, released_by, released_at, created_at, updated_at)
@@ -991,7 +1001,19 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if curReason != "" {
 			detail += ": " + strings.TrimSuffix(curReason, ".")
 		}
-		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+		// Only wake bound agents when a SafetyHold was actually lifted, not when
+		// clearing a SafetyPending screen that never held the task (Audit 5842.10).
+		if wasHeld {
+			t.emit(&Event{
+				Kind:      EvProjectUpdated,
+				ProjectID: i.ProjectID,
+				IssueID:   i.ID,
+				IssueKey:  i.Key,
+				Field:     "safety_released",
+				New:       SafetyReleased,
+				Data:      map[string]any{"hash": in.hash},
+			})
+		}
 		t.audit(AuditEntry{Action: "safety.release", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
 			Target: i.Key, URL: "/issue/" + i.Key, Detail: detail, About: about})
 		return nil

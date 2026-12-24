@@ -1040,6 +1040,17 @@ func (s *Store) BindSession(ctx context.Context, actor *kernel.Actor, st StageRu
 // the issue's latest workflow batch to aborted and records OutcomeAborted
 // (2465.4). Returns any active audit IDs that should be cancelled by the caller.
 func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID, issueID int64, reason string) (abortedCount int, auditIDs []int64, err error) {
+	return s.abortStages(ctx, actor, projectID, issueID, reason, "aborted")
+}
+
+// AbortStagesForRestart is AbortStages for a person restarting a failed
+// workflow; it emits Field "restarted" so abort wakeups don't fire before the
+// new workflow batch starts.
+func (s *Store) AbortStagesForRestart(ctx context.Context, actor *kernel.Actor, projectID, issueID int64, reason string) (abortedCount int, auditIDs []int64, err error) {
+	return s.abortStages(ctx, actor, projectID, issueID, reason, "restarted")
+}
+
+func (s *Store) abortStages(ctx context.Context, actor *kernel.Actor, projectID, issueID int64, reason, eventField string) (abortedCount int, auditIDs []int64, err error) {
 	now := s.k.NowMS()
 	var decisionID int64
 	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
@@ -1054,11 +1065,11 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 		}
 		var rows *sql.Rows
 		if latestDec.Valid {
-			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, state FROM structured_stage_runs
+			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, session_id, state FROM structured_stage_runs
 				WHERE issue_id = ? AND decision_id = ? AND state IN (?, ?, ?, ?, ?, ?, ?)`,
 				issueID, latestDec.Int64, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped, StateFallback)
 		} else {
-			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, state FROM structured_stage_runs
+			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, session_id, state FROM structured_stage_runs
 				WHERE issue_id = ? AND decision_id IS NULL AND state IN (?, ?, ?, ?, ?, ?, ?)`,
 				issueID, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped, StateFallback)
 		}
@@ -1066,17 +1077,23 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 			return err
 		}
 		var ids []int64
+		var sessionIDs []int64
+		seenSessions := map[int64]bool{}
 		for rows.Next() {
 			var id int64
-			var did, aid sql.NullInt64
+			var did, aid, sid sql.NullInt64
 			var stState string
-			if err := rows.Scan(&id, &did, &aid, &stState); err != nil {
+			if err := rows.Scan(&id, &did, &aid, &sid, &stState); err != nil {
 				rows.Close()
 				return err
 			}
 			ids = append(ids, id)
 			if did.Valid && decisionID == 0 {
 				decisionID = did.Int64
+			}
+			if sid.Valid && sid.Int64 > 0 && !seenSessions[sid.Int64] {
+				seenSessions[sid.Int64] = true
+				sessionIDs = append(sessionIDs, sid.Int64)
 			}
 			if stState == StateReviewing && aid.Valid && aid.Int64 > 0 {
 				auditIDs = append(auditIDs, aid.Int64)
@@ -1104,13 +1121,21 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 				return err
 			}
 		}
+		data := map[string]any{
+			"aborted_stages": abortedCount,
+			"stage_run_id":   latestID,
+			"reason":         reason,
+		}
+		if len(sessionIDs) > 0 {
+			data["session_ids"] = sessionIDs
+		}
 		t.Emit(&kernel.Event{
 			Kind:      EvStageUpdated,
 			ProjectID: projectID,
 			IssueID:   issueID,
-			Field:     "aborted",
+			Field:     eventField,
 			New:       StateAborted,
-			Data:      map[string]any{"aborted_stages": abortedCount, "reason": reason},
+			Data:      data,
 		})
 		return nil
 	})

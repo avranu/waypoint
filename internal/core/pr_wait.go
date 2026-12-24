@@ -187,29 +187,54 @@ func (s *Service) prWaitRefresh(ctx context.Context, pr *PullRequest) {
 	s.prWaitRead(ctx, pr, false)
 }
 
-// armedReconcileEvery and armedReconcileMax bound CheckArmedHeads.
+// armedReconcileEvery, armedReconcileMax, and prMergeReconcileMax bound CheckArmedHeads.
+// Merge-subscribed PRs use their own budget so stale armed PRs cannot starve
+// missed-merge webhook reconciliation (Audit 5842.7).
 const (
 	armedReconcileEvery = 10 * time.Minute
 	armedReconcileMax   = 30
+	prMergeReconcileMax = 30
 )
 
-// CheckArmedHeads reads armed open pull requests that nothing has refreshed
-// for ten minutes from the forge, oldest first: a missed push webhook would
-// otherwise leave one on an old head for hours (WP-163).
+// CheckArmedHeads reads armed and merge-subscribed open pull requests that
+// nothing has refreshed for ten minutes from the forge, oldest first: a missed
+// push or merge webhook would otherwise leave one stale for hours (WP-163, WP-2737).
 func (s *Service) CheckArmedHeads(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ?
-		ORDER BY updated_at LIMIT ?`, s.nowMS()-armedReconcileEvery.Milliseconds(), armedReconcileMax)
-	if err != nil {
-		return
-	}
+	s.expirePRMergeSubscriptions(ctx)
+	nowMS := s.nowMS()
+	cutoff := nowMS - armedReconcileEvery.Milliseconds()
+	seen := map[int64]bool{}
 	var ids []int64
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+	collect := func(query string, args ...any) {
+		rows, err := s.db.R.QueryContext(ctx, query, args...)
+		if err != nil {
+			s.log.WarnContext(ctx, "check armed heads: query", "err", err)
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if serr := rows.Scan(&id); serr != nil {
+				s.log.WarnContext(ctx, "check armed heads: scan", "err", serr)
+				continue
+			}
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			s.log.WarnContext(ctx, "check armed heads: iterate", "err", rerr)
 		}
 	}
-	rows.Close()
+	collect(`SELECT id FROM pull_requests
+		WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ?
+		ORDER BY updated_at LIMIT ?`, cutoff, armedReconcileMax)
+	collect(`SELECT id FROM pull_requests
+		WHERE state IN ('open', 'draft')
+		  AND EXISTS (SELECT 1 FROM pr_merge_subscriptions ms WHERE ms.pr_id = pull_requests.id AND ms.state = ? AND ms.expires_at > ?)
+		  AND updated_at < ?
+		ORDER BY updated_at LIMIT ?`, PRMergeSubWaiting, nowMS, cutoff, prMergeReconcileMax)
 	for _, id := range ids {
 		if ctx.Err() != nil {
 			return
@@ -218,6 +243,7 @@ func (s *Service) CheckArmedHeads(ctx context.Context) {
 			s.prWaitRead(ctx, pr, true)
 		}
 	}
+	s.retryPendingPRMergeSubscriptions(ctx)
 }
 
 // prWaitRead is prWaitRefresh; force skips the rate limit. It returns the
