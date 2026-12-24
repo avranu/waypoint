@@ -221,7 +221,7 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 
 		r1 := e.review("Merge loses an update")
 		e.mark(r1, "rejected")
-		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting.")
@@ -305,7 +305,7 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 		if len(chain) != 1 || chain[0].CLI != GatewayCLI || chain[0].Model != gatewayAuditModel {
 			t.Fatalf("checkAuditChain at 100%% quota with gateway runner = %+v, want [gateway/audit]", chain)
 		}
-		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting.")
@@ -368,7 +368,7 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 		if len(chain) != 2 || chain[0].CLI != GatewayCLI || chain[1].CLI != "claude" || chain[1].Model != "haiku" {
 			t.Fatalf("checkAuditChain at 99%% week-end ramp = %+v, want [gateway/audit, claude/haiku]", chain)
 		}
-		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting.")
@@ -936,7 +936,7 @@ func TestOpenLLMsServedModelRecordedOnAuditAndBabysit(t *testing.T) {
 
 		r1 := e.review("Merge loses an update")
 		e.mark(r1, "rejected")
-		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting.")

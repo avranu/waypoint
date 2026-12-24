@@ -4045,7 +4045,7 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 		if err := e.s.commitFailedStageRecoveries(e.ctx, []*failedStageRecovery{rec}, "robin/app", "feat/recover"); err == nil {
 			t.Fatalf("a recovery that no longer applied reported success")
 		}
-		if !e.s.structuredRequiresShipReview(e.ctx, iss.ID) {
+		if need, err := e.s.structuredRequiresShipReview(e.ctx, iss.ID); err != nil || !need {
 			t.Fatalf("recovered failed stage must enforce structuredRequiresShipReview")
 		}
 		if gate := e.s.checkStructuredShipGateFor(e.ctx, author, iss.ID, iss.Key); gate != "" {

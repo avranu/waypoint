@@ -1397,12 +1397,13 @@ func (s *Service) decideAgain(ctx context.Context, d *againDecision, state strin
 	for asked, want := 0, againSamplesMin; len(got) < want && asked < againSamplesMax; {
 		n := min(want-len(got), againSamplesMax-asked)
 		res, models, errs := make([]map[string]jevAnswer, n), make([]string, n), make([]error, n)
+		waveCtx := withJevBurst(ctx)
 		var wg sync.WaitGroup
 		for i := range n {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				res[i], models[i], errs[i] = s.decide(ctx, "review_again", state, qs)
+				res[i], models[i], errs[i] = s.decide(waveCtx, "review_again", state, qs)
 			}()
 		}
 		wg.Wait()

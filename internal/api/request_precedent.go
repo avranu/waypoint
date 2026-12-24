@@ -44,7 +44,7 @@ func (s *Server) promoteRequest(w http.ResponseWriter, r *http.Request) (any, er
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	return s.svc.PromoteRequest(r.Context(), actorFrom(r), r.PathValue("ref"), in)
+	return s.svc.PromoteRequest(requestCtx(r), actorFrom(r), r.PathValue("ref"), in)
 }
 
 func (s *Server) requestReport(w http.ResponseWriter, r *http.Request) (any, error) {

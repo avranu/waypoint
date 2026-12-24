@@ -122,9 +122,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		// Printed only if help is: a -h that is a flag's value asks for none.
 		c.legacy = legacyNote(r)
 	}
+	args = pluralToLs(args)
 	cmd := findCommand(args[0])
 	if cmd == nil {
-		fmt.Fprintf(stderr, "wp: unknown command %q; run wp help for the list\n", args[0])
+		if hint := suggestCommand(args[0], commands); hint != "" {
+			fmt.Fprintf(stderr, "wp: unknown command %q; did you mean %q? (run wp help for the list)\n", args[0], hint)
+		} else {
+			fmt.Fprintf(stderr, "wp: unknown command %q; run wp help for the list\n", args[0])
+		}
 		return 2
 	}
 	err = c.dispatch(cmd, args[1:])
@@ -176,7 +181,7 @@ func (c *cli) dispatch(cmd *command, args []string) error {
 		c.commandHelp(cmd, nil)
 		return errHelpShown
 	}
-	return c.usage("no %s command %q", cmd.name, args[0])
+	return c.unknownSubcommand(cmd, args[0], "")
 }
 
 // aliases maps other names people (and models) reach for to commands.
@@ -199,10 +204,110 @@ func findCommand(name string) *command {
 	return nil
 }
 
+// unknownSubcommand reports an unrecognized subcommand with a closest-match
+// "did you mean ...?" suggestion when one is close (WP-2690).
+func (c *cli) unknownSubcommand(cmd *command, got, note string) error {
+	msg := fmt.Sprintf("no %s command %q", cmd.name, got)
+	if hint := suggestCommand(got, cmd.subs); hint != "" {
+		msg += fmt.Sprintf("; did you mean %q?", hint)
+	}
+	if note != "" {
+		msg += " " + note
+	}
+	return c.usage("%s", msg)
+}
+
+// suggestCommand returns the closest visible command name from list to input
+// using Damerau-Levenshtein edit distance, or "" if no command is close enough.
+func suggestCommand(input string, list []*command) string {
+	in := strings.ToLower(strings.TrimSpace(input))
+	if in == "" || strings.HasPrefix(in, "-") {
+		return ""
+	}
+	maxDist := 2
+	if len(in) <= 4 {
+		maxDist = 1
+	}
+	bestName := ""
+	bestDist := maxDist + 1
+	bestPrimary := false
+	consider := func(cand, canonical string, primary bool) {
+		d := damerauLevenshtein(in, cand)
+		if d > maxDist {
+			return
+		}
+		if d < bestDist ||
+			(d == bestDist && primary && !bestPrimary) ||
+			(d == bestDist && primary == bestPrimary && (bestName == "" || canonical < bestName)) {
+			bestDist, bestName, bestPrimary = d, canonical, primary
+		}
+	}
+	for _, cmd := range list {
+		if cmd.hidden {
+			continue
+		}
+		consider(cmd.name, cmd.name, true)
+		for _, a := range cmd.aliases {
+			consider(a, cmd.name, false)
+		}
+	}
+	if bestName != "" {
+		return bestName
+	}
+	if len(in) >= 3 {
+		var prefixes []string
+		for _, cmd := range list {
+			if !cmd.hidden && strings.HasPrefix(cmd.name, in) {
+				prefixes = append(prefixes, cmd.name)
+			}
+		}
+		if len(prefixes) == 1 {
+			return prefixes[0]
+		}
+	}
+	return ""
+}
+
+// damerauLevenshtein returns the optimal string alignment distance between a
+// and b (insertions, deletions, substitutions, and adjacent transpositions).
+func damerauLevenshtein(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	la, lb := len(ra), len(rb)
+	if la == 0 {
+		return lb
+	}
+	if lb == 0 {
+		return la
+	}
+	prev2 := make([]int, lb+1)
+	prev := make([]int, lb+1)
+	cur := make([]int, lb+1)
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		cur[0] = i
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			v := min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+			if i > 1 && j > 1 && ra[i-1] == rb[j-2] && ra[i-2] == rb[j-1] {
+				v = min(v, prev2[j-2]+1)
+			}
+			cur[j] = v
+		}
+		prev2, prev, cur = prev, cur, prev2
+	}
+	return prev[lb]
+}
+
 // commandWords turns the words of a wp line into the ones that run: a
 // leading task or issue prefix dropped (bare, it is ls), an old name made the
-// new one. r is the old name's route, nil when there is none. Both run and
-// the transcripts' reading of wp lines (parseWPInvocation) go through it.
+// new one. r is the old name's route, nil when there is none. When r is nil,
+// len(words) <= len(args) (unwrapWP in guard_rules.go relies on this). Both
+// run and the transcripts' reading of wp lines (parseWPInvocation) go through it.
 func commandWords(args []string) (words []string, r *legacyRoute) {
 	if len(args) > 0 && (args[0] == "issue" || args[0] == "issues" || args[0] == "task" || args[0] == "tasks") && (len(args) == 1 || isCommandStart(args[1:])) {
 		args = args[1:]
@@ -214,6 +319,72 @@ func commandWords(args []string) (words []string, r *legacyRoute) {
 		return nargs, r
 	}
 	return args, nil
+}
+
+// pluralToLs turns a bare plural alias of a command with an ls subcommand
+// (wp audits, wp requests, wp pages, wp project repos…), or one followed by
+// non-help flags (e.g. wp audits -p WP, wp audits --active, wp audits --json),
+// into its ls subcommand so asking for the plural noun lists instead of
+// starting work or printing help (WP-1364). Help flags (-h/--help) and
+// explicit subcommands or positional arguments are left untouched.
+func pluralToLs(args []string) []string {
+	if len(args) == 0 {
+		return args
+	}
+	cmd := findCommand(args[0])
+	if cmd == nil {
+		return args
+	}
+	path := []string{cmd.name}
+	i := 1
+	for i < len(args) {
+		w := args[i]
+		if strings.HasPrefix(w, "-") {
+			break
+		}
+		sub := cmd.sub(w)
+		if sub == nil {
+			return args
+		}
+		cmd = sub
+		path = append(path, cmd.name)
+		i++
+	}
+	rest := args[i:]
+	if len(rest) > 0 && isHelpFlag(rest[0]) {
+		return args
+	}
+	if isPluralAlias(cmd, args[i-1]) && cmd.sub("ls") != nil {
+		return append(append(path, "ls"), rest...)
+	}
+	return args
+}
+
+// isPluralAlias reports whether word is a plural alias of cmd (e.g. "audits"
+// for "audit", or "docs" for an alias "doc" of "page"), not cmd's own name.
+func isPluralAlias(cmd *command, word string) bool {
+	if word == cmd.name {
+		return false
+	}
+	if isPluralOf(word, cmd.name) {
+		return true
+	}
+	for _, a := range cmd.aliases {
+		if isPluralOf(word, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPluralOf(word, singular string) bool {
+	if singular == "" {
+		return false
+	}
+	if word == singular+"s" || word == singular+"es" {
+		return true
+	}
+	return strings.HasSuffix(singular, "y") && word == strings.TrimSuffix(singular, "y")+"ies"
 }
 
 // isCommandStart reports whether words begin a command, by its name now or
@@ -417,7 +588,16 @@ func (c *cli) commandHelp(cmd *command, fs *flag.FlagSet) {
 	c.println(strings.TrimSpace("wp " + cmd.path() + " " + cmd.args))
 	fmt.Fprintf(c.out, "  %s\n", cmd.summary)
 	if len(cmd.aliases) > 0 {
-		fmt.Fprintf(c.out, "  Also: %s\n", strings.Join(cmd.aliases, ", "))
+		hasLs := cmd.sub("ls") != nil
+		shown := make([]string, len(cmd.aliases))
+		for i, a := range cmd.aliases {
+			if hasLs && isPluralAlias(cmd, a) {
+				shown[i] = a + " (lists)"
+			} else {
+				shown[i] = a
+			}
+		}
+		fmt.Fprintf(c.out, "  Also: %s\n", strings.Join(shown, ", "))
 	}
 	if cmd.about != "" {
 		c.println()

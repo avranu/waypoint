@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/decide"
@@ -16,6 +18,16 @@ const jevModel = "jev-latest"
 
 // jevTimeout bounds one decision; Jev answers in under a second.
 const jevTimeout = 30 * time.Second
+
+const (
+	// jevFailThreshold is how many consecutive non-cancelled /v1/systemone
+	// failures trip a temporary cooldown so outages don't hammer /systemone
+	// for 30s on every decision call.
+	jevFailThreshold = 3
+	// jevFailCooldown bounds how long jev-latest cools down after tripping the
+	// consecutive-failure circuit breaker.
+	jevFailCooldown = 10 * time.Minute
+)
 
 // jevQuestion is one typed question: "noul" (yes or no) with instructions,
 // or "choice" among criteria (a name for each answer, and what it means).
@@ -236,6 +248,17 @@ func (g *gatewayJevDecider) Decide(ctx context.Context, req decide.Request) (*de
 	}, nil
 }
 
+type jevBurstKey struct{}
+
+// jevBurst deduplicates failures from a single parallel sampling wave (such as
+// decideAgain's concurrent samples) even if one goroutine fails fast before
+// siblings finish gatewayWith/aiProvider and snapshot jevFailureEpoch (5747.2).
+type jevBurst struct{ counted atomic.Bool }
+
+func withJevBurst(ctx context.Context) context.Context {
+	return context.WithValue(ctx, jevBurstKey{}, &jevBurst{})
+}
+
 // decideGateway asks the gateway's /v1/systemone decision model directly.
 // Callers should use Service.decide (which chains configured local, gateway,
 // and free-reasoning fallbacks via decide.ChainDecider).
@@ -245,6 +268,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	if !ok || id == 0 {
 		return nil, "", errNoDecider
 	}
+	failEpoch := s.jevFailureEpoch(id)
 	p, err := s.aiProvider(ctx, id)
 	if err != nil {
 		return nil, "", err
@@ -277,11 +301,16 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 	}
 	s.recordAICall(ctx, call)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", err
+		}
 		if w := s.noteWait(ctx, id, jevModel, err); w != nil {
+			s.resetJevFailures(id)
 			return nil, "", w
 		}
 		var le *llmError
 		if errors.As(err, &le) && jevModelUnavailable(le) {
+			s.resetJevFailures(id)
 			until := s.now().Add(stockQuotaWait)
 			if hasFallback {
 				s.log.InfoContext(ctx, "decision model unavailable; cooling down and failing over", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
@@ -291,10 +320,98 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			s.parkAsk(id, jevModel, priorityOf(ctx), task+decisionSuffix, until)
 			return nil, "", &aiWaitError{until: until, why: "busy"}
 		}
+		if !isJevOutageError(err) {
+			// A non-outage error (e.g. malformed answer or 400 validation) broke
+			// the consecutive outage streak; reset so non-consecutive outages
+			// never trip the breaker (Audit #5630.8).
+			s.resetJevFailures(id)
+			return nil, "", err
+		}
+		if s.noteJevFailure(ctx, id, failEpoch) >= jevFailThreshold {
+			s.resetJevFailures(id)
+			until := s.now().Add(jevFailCooldown)
+			if hasFallback {
+				s.log.InfoContext(ctx, "decision model failing repeatedly; cooling down and failing over", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			} else {
+				s.log.WarnContext(ctx, "decision model failing repeatedly; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			}
+			// Park both normal and surplus priorities so background surplus
+			// decisions do not keep hammering a tripped /v1/systemone endpoint
+			// (Audit #5629.4).
+			s.parkAsk(id, jevModel, "", task+decisionSuffix, until)
+			s.parkAsk(id, jevModel, prioritySurplus, task+decisionSuffix, until)
+			return nil, "", &aiWaitError{until: until, why: "busy"}
+		}
 		return nil, "", err
 	}
+	s.resetJevFailures(id)
 	s.log.Info("AI decision", "task", task, "model", model, "ms", time.Since(start).Milliseconds())
 	return ans, p.Name + " · " + model, nil
+}
+
+// isJevOutageError reports transient gateway/transport outage errors from
+// /v1/systemone (timeouts, HTTP 5xx/408/429, or network errors). Auth/route
+// failures (401/403/404) and prompt/answer validation errors (400/422) are
+// excluded so misconfiguration errors surface directly instead of parking
+// jev-latest as a transient outage (Audit #5629.3).
+func isJevOutageError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var le *llmError
+	if errors.As(err, &le) {
+		return le.status >= 500 ||
+			le.status == http.StatusTooManyRequests ||
+			le.status == http.StatusRequestTimeout
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+func (s *Service) jevFailureEpoch(pid int64) uint64 {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.jevFails[pid].epoch
+}
+
+// noteJevFailure records a transient /v1/systemone outage for pid and returns
+// the current consecutive failure streak. Concurrent in-flight calls that
+// started before an earlier failure or reset already bumped the epoch — or
+// siblings sharing a jevBurst wave context even if one failed fast before
+// another snapshotted the epoch (5747.2) — belong to one burst and do not
+// double-count toward jevFailThreshold.
+func (s *Service) noteJevFailure(ctx context.Context, pid int64, startEpoch uint64) int {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.jevFails == nil {
+		b.jevFails = map[int64]jevFailState{}
+	}
+	st := b.jevFails[pid]
+	if burst, ok := ctx.Value(jevBurstKey{}).(*jevBurst); ok && burst.counted.Swap(true) {
+		return st.count
+	}
+	if startEpoch < st.epoch {
+		return st.count
+	}
+	st.count++
+	st.epoch++
+	b.jevFails[pid] = st
+	return st.count
+}
+
+func (s *Service) resetJevFailures(pid int64) {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.jevFails == nil {
+		b.jevFails = map[int64]jevFailState{}
+	}
+	st := b.jevFails[pid]
+	st.count = 0
+	st.epoch++
+	b.jevFails[pid] = st
 }
 
 // jevModelUnavailable reports an error from /v1/systemone that will keep

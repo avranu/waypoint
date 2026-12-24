@@ -1296,7 +1296,7 @@ func dedupPanelLeads(runs []AuditHelperRun) []panelProblem {
 				continue
 			}
 			title, path, line, problem, sev := cmp(l.ReadTitle, l.Title), cmp(l.ReadPath, l.Path), l.ReadLine, cmp(l.ReadProblem, l.Problem), cmp(l.ReadSeverity, l.Severity)
-			if l.ReadPath == "" {
+			if l.ReadPath == "" || (l.ReadLine == 0 && l.ReadPath == l.Path) {
 				line = l.Line
 			}
 			ev := strings.TrimSpace(l.Evidence)

@@ -2579,20 +2579,23 @@ func (s *Service) archiveStaleFailedBatch(ctx context.Context, projectID, issueI
 	}
 }
 
-func (s *Service) structuredRequiresShipReview(ctx context.Context, issueID int64) bool {
+// structuredRequiresShipReview says the issue's structured workflow fell back
+// to full pre-PR review. A failed read is returned, not taken as "no": callers
+// must not skip the review on it.
+func (s *Service) structuredRequiresShipReview(ctx context.Context, issueID int64) (bool, error) {
 	if s.stages == nil || issueID == 0 {
-		return false
+		return false, nil
 	}
 	runs, err := s.stages.ListStages(ctx, issueID)
-	if err != nil || len(runs) == 0 {
-		return false
+	if err != nil {
+		return false, fmt.Errorf("read structured workflow stages: %w", err)
 	}
 	for _, r := range runs {
 		if r.State == stages.StateFallback {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // stageBlocksTake reports whether an issue's latest structured workflow batch is

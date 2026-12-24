@@ -187,7 +187,7 @@ func (r *testResult) outcome() string {
 
 func cmdTestsum(c *cli, args []string) error {
 	fs := c.flags()
-	format := fs.String("format", "auto", "input `FORMAT`: auto, go, pytest, unittest or junit")
+	format := fs.String("format", "auto", "input `FORMAT`: auto, go, pytest, unittest, vitest or junit")
 	repeat := fs.Int("repeat", 0, "run CMD `N` times: which tests fail how often (flaky or broken)")
 	untilFail := fs.Bool("until-fail", false, "with --repeat, stop at the first failing run")
 	base := fs.String("base", "", "if tests fail, rerun them at `REF` in a temporary checkout (your tree is left alone): failing there too?")
@@ -213,9 +213,9 @@ func cmdTestsum(c *cli, args []string) error {
 		file, rest = rest[0], nil
 	}
 	switch *format {
-	case "auto", "go", "pytest", "unittest", "junit":
+	case "auto", "go", "pytest", "unittest", "vitest", "junit":
 	default:
-		return c.usage("--format is auto, go, pytest, unittest or junit")
+		return c.usage("--format is auto, go, pytest, unittest, vitest or junit")
 	}
 	repeatSet := *untilFail
 	fs.Visit(func(f *flag.Flag) { repeatSet = repeatSet || f.Name == "repeat" })
@@ -737,14 +737,20 @@ func detectTestFormat(data []byte) string {
 	switch {
 	case bytes.HasPrefix(t, []byte("<")):
 		return "junit"
-	case bytes.Contains(t, []byte(`"Action"`)) && bytes.HasPrefix(t, []byte("{")):
+	case bytes.HasPrefix(t, []byte("{")) && bytes.Contains(t, []byte(`"Action"`)):
 		return "go"
+	case bytes.HasPrefix(t, []byte("{")) && isVitestJSON(t):
+		return "vitest"
 	case rePyTotal.Match(t):
 		return "pytest"
 	case reUnittest.Match(t):
 		return "unittest"
 	case reGoText.Match(t):
 		return "go"
+	case isVitestJSON(t):
+		return "vitest"
+	case isVitestText(stripANSI(string(t))):
+		return "vitest"
 	}
 	return ""
 }
@@ -763,6 +769,8 @@ func parseTestOutput(data []byte, format string) (res *testResult, f string, err
 		res = parsePytest(data)
 	case "unittest":
 		res = parseUnittest(data)
+	case "vitest":
+		res = parseVitest(data)
 	case "junit":
 		if res, err = parseJUnit(data); err != nil {
 			return nil, f, err
@@ -770,7 +778,7 @@ func parseTestOutput(data []byte, format string) (res *testResult, f string, err
 	default:
 		return nil, "", nil
 	}
-	if res.Passed+res.Failed+res.Skipped == 0 && len(res.Failures) == 0 && res.Units == 0 {
+	if res.Passed+res.Failed+res.Skipped == 0 && len(res.Failures) == 0 && res.Units == 0 && !res.NoneRan {
 		return nil, f, nil
 	}
 	return res, f, nil

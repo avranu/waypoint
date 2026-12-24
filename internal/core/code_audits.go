@@ -1106,17 +1106,23 @@ func oldAuditRunnerWhy(runners []*Runner, cli string) string {
 	return "no runner can run audits"
 }
 
-// auditSchema is the answer every model is asked for.
-const auditSchema = `{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{` +
+// AuditSchema is the answer every audit model is asked for. Every property is
+// listed in required with additionalProperties:false so OpenAI/Codex strict
+// mode accepts it; refers_to is nullable (["string","null"]) so checkAnswer
+// accepts omissions and non-strict CLI drivers (claudeDriver, antigravityDriver)
+// relax AuditSchema's nullable fields out of required (WP-2687).
+const AuditSchema = `{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{` +
 	`"summary":{"type":"string","description":"Two or three sentences: what you read and what you found."},` +
 	`"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","path","line","severity","problem","confirm","refers_to"],"properties":{` +
 	`"title":{"type":"string","description":"One line: the defect."},` +
-	`"path":{"type":"string","description":"The file, relative to the repository's root."},` +
+	`"path":{"type":"string","description":"The full file path relative to the repository's root (not a bare filename)."},` +
 	`"line":{"type":"integer","description":"The line the defect is on (0 if it has none)."},` +
 	`"severity":{"type":"string","enum":["critical","high","medium","low"]},` +
 	`"problem":{"type":"string","description":"What goes wrong, and when: the input or sequence of events that sets it off."},` +
 	`"confirm":{"type":"string","description":"How someone could confirm it: a test to write, an input to try, or the lines to read."},` +
-	`"refers_to":{"type":"string","description":"The id of the listed point this finding is about (a fix that did not hold, a wrong rejection); an empty string for a finding about anything else, and when the prompt lists no points."}}}}}}`
+	`"refers_to":{"type":["string","null"],"description":"The id of the listed point this finding is about (a fix that did not hold, a wrong rejection); an empty string or null for a finding about anything else, and when the prompt lists no points."}}}}}}`
+
+const auditSchema = AuditSchema
 
 // codeAuditPrompt is what the model is asked: the rules every audit keeps, then
 // what the requester asked for. The runner adds the change's diff.
@@ -1181,7 +1187,7 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 - No style nits, no "consider adding", nothing you did not check against the code.
 - Do not propose patches or plans: say what is wrong and how someone could confirm it.
 - Severity: critical (data lost or exposed, a security hole, an outage), high (wrong results people will hit), medium (wrong in some cases), low (minor).
-- %s Change nothing: no edits, no commits, no commands that write.
+- %s Change nothing: no edits, no commits, no commands that write. Use only the read/search tools provided to this session (do not attempt shell commands if no shell tool is available), and do not guess about files or external dependencies you cannot read in the checkout.
 - If nothing is worth reporting, give an empty list of findings and say so in the summary.`, count)
 	if a.MinSeverity != "" {
 		fmt.Fprintf(&b, "\n- Report only findings of %s severity or worse; leave out anything less.", a.MinSeverity)
