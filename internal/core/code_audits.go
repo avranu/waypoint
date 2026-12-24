@@ -187,7 +187,7 @@ func (s *Service) hasOnlineOpenLLMsAuditRunner(ctx context.Context, ownerID int6
 		return false
 	}
 	all, err := s.ownerRunners(ctx, ownerID)
-	if err != nil {
+	if err != nil || len(all) == 0 {
 		return false
 	}
 	serverGW := s.hasGatewayHelpers(ctx)

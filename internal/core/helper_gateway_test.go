@@ -43,9 +43,9 @@ func TestExhaustedClaudeKeepsHelpersWithServerGatewayProxyRunner(t *testing.T) {
 	setupHelperGateway(t, be.s, gw.URL, "olm_server_secret_key", GatewayExtensions)
 
 	yes := true
-	// chiron-like runner: has cursor only — NO claude, NO opencode, NO FeatureOpenLLMs.
-	chiron, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
-		Name:     "chiron",
+	// runner1: has cursor only — NO claude, NO opencode, NO FeatureOpenLLMs.
+	runner1, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "runner1",
 		Version:  "test",
 		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
 		Features: []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayHelpers},
@@ -90,14 +90,14 @@ func TestExhaustedClaudeKeepsHelpersWithServerGatewayProxyRunner(t *testing.T) {
 		t.Fatalf("stored job helpers=%+v omitted=%q, want helpers kept via server gateway proxy", stored.Helpers, stored.HelpersOmitted)
 	}
 
-	// 2. chiron claims the job and receives Helpers.CLI == GatewayCLI.
+	// 2. runner1 claims the job and receives Helpers.CLI == GatewayCLI.
 	zero := 0.0
-	w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: chiron.ID, Wait: &zero})
+	w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runner1.ID, Wait: &zero})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if w.Job == nil || w.Job.ID != *got.JobID {
-		t.Fatalf("chiron poll = %+v, want job #%d", w.Job, *got.JobID)
+		t.Fatalf("runner1 poll = %+v, want job #%d", w.Job, *got.JobID)
 	}
 	claimed := agentJobOf(t, w.Job)
 	if claimed.Helpers == nil || claimed.Helpers.CLI != GatewayCLI || claimed.Helpers.Model != opencode.OpenLLMsVerify ||
@@ -130,7 +130,7 @@ func TestExhaustedClaudeKeepsHelpersWithServerGatewayProxyRunner(t *testing.T) {
 	//    does NOT prevent quota omission (no broken proxy routing).
 	be3 := newBabysitEnv(t)
 	if _, err := be3.s.RegisterRunner(be3.ctx, be3.admin, RunnerRegistration{
-		Name:     "chiron-no-gw",
+		Name:     "runner1-no-gw",
 		Version:  "test",
 		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
 		Features: []string{FeatureAudit, FeatureGatewayHelpers},
@@ -247,8 +247,8 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 	setupHelperGateway(t, be.s, gw.URL, serverSecret, GatewayExtensions)
 
 	yes := true
-	chiron, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
-		Name:     "chiron-chat",
+	runner1, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "runner1-chat",
 		Version:  "test",
 		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
 		Features: []string{FeatureAudit, FeatureGatewayHelpers},
@@ -288,7 +288,7 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 	}
 
 	zero := 0.0
-	w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: chiron.ID, Wait: &zero})
+	w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runner1.ID, Wait: &zero})
 	if err != nil || w.Job == nil || w.Job.ID != job.ID {
 		t.Fatalf("poll = %+v, %v", w, err)
 	}
@@ -482,8 +482,8 @@ func TestGatewayHelperChatLimitsClampsAndErrors(t *testing.T) {
 	setupHelperGateway(t, be.s, gw.URL, "olm_limits_key", GatewayExtensions)
 
 	yes := true
-	chiron, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
-		Name:     "chiron-limits",
+	runner1, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:     "runner1-limits",
 		Version:  "test",
 		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
 		Features: []string{FeatureAudit, FeatureGatewayHelpers},
@@ -503,7 +503,7 @@ func TestGatewayHelperChatLimitsClampsAndErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	zero := 0.0
-	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: chiron.ID, Wait: &zero}); err != nil || w.Job == nil {
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runner1.ID, Wait: &zero}); err != nil || w.Job == nil {
 		t.Fatalf("poll = %+v, %v", w, err)
 	}
 
@@ -592,8 +592,8 @@ func TestGatewayHelperChatLimitsClampsAndErrors(t *testing.T) {
 
 	// 5. no_gateway early return must NOT increment per-job call counter.
 	beNoGW := newBabysitEnv(t)
-	chiron2, err := beNoGW.s.RegisterRunner(beNoGW.ctx, beNoGW.admin, RunnerRegistration{
-		Name:     "chiron-nogw-call",
+	runner2, err := beNoGW.s.RegisterRunner(beNoGW.ctx, beNoGW.admin, RunnerRegistration{
+		Name:     "runner1-nogw-call",
 		Version:  "test",
 		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
 		Features: []string{FeatureAudit, FeatureGatewayHelpers},
@@ -607,7 +607,7 @@ func TestGatewayHelperChatLimitsClampsAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w, err := beNoGW.s.RunnerPoll(beNoGW.ctx, beNoGW.admin, RunnerPoll{Runner: chiron2.ID, Wait: &zero}); err != nil || w.Job == nil {
+	if w, err := beNoGW.s.RunnerPoll(beNoGW.ctx, beNoGW.admin, RunnerPoll{Runner: runner2.ID, Wait: &zero}); err != nil || w.Job == nil {
 		t.Fatalf("poll2 = %+v, %v", w, err)
 	}
 	noGWResp, err := beNoGW.s.GatewayHelperChat(beNoGW.ctx, beNoGW.admin, job2.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}})
@@ -619,5 +619,148 @@ func TestGatewayHelperChatLimitsClampsAndErrors(t *testing.T) {
 	beNoGW.s.runners.mu.Unlock()
 	if calls2 != 0 {
 		t.Fatalf("no_gateway incremented call counter to %d, want 0", calls2)
+	}
+}
+
+// TestGatewayHelperChatHonorsAndUpdatesAIBudget proves (5858.1, 5858.2, 5858.3, c11630):
+//   - A parked gateway key (from another AI call's daily-quota 429) short-circuits
+//     GatewayHelperChat with ErrorKind="quota" without sending upstream or consuming calls.
+//   - A helper-originated daily-quota 429 parks the gateway key via noteWait so
+//     both subsequent helper calls and server-side AI calls see gatewayParked != nil.
+//   - A helper-originated 429 with Retry-After parks the route via noteWait so
+//     subsequent asks on that route return rate_limit without hitting upstream.
+//   - gatewayHelperCallTimeout stays strictly below llmHeaderTimeout (6m) and
+//     gatewayHelperMaxCallsPerJob covers a full expanded audit (>= 3500 calls).
+//   - openLLMsHelperRunnersForQ(ctx, q, nil) returns nil without querying DB.
+func TestGatewayHelperChatHonorsAndUpdatesAIBudget(t *testing.T) {
+	if gatewayHelperCallTimeout >= llmHeaderTimeout {
+		t.Fatalf("gatewayHelperCallTimeout (%s) must be strictly less than llmHeaderTimeout (%s)", gatewayHelperCallTimeout, llmHeaderTimeout)
+	}
+	if gatewayHelperMaxCallsPerJob < 3500 {
+		t.Fatalf("gatewayHelperMaxCallsPerJob = %d, want >= 3500 to cover expanded audits", gatewayHelperMaxCallsPerJob)
+	}
+
+	be := newBabysitEnv(t)
+	if got := be.s.openLLMsHelperRunnersForQ(be.ctx, nil, nil); got != nil {
+		t.Fatalf("openLLMsHelperRunnersForQ(nil runner) = %+v, want nil without DB access", got)
+	}
+
+	var mu sync.Mutex
+	var upstreamHits int
+	mode := "ok"
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamHits++
+		cur := mode
+		mu.Unlock()
+		switch cur {
+		case "daily_quota":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"type":"insufficient_quota","code":"quota","message":"daily request limit reached"}}`)
+		case "busy_retry_after":
+			w.Header().Set("Retry-After", "600")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"type":"rate_limit","message":"route cooling down"}}`)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{}"}}]}`)
+		}
+	}))
+	defer gw.Close()
+	// Omit GatewayKey so noteWait parks the key directly on daily-quota 429 without /key probe.
+	setupHelperGateway(t, be.s, gw.URL, "olm_budget_key", []string{GatewayRoutes, GatewayRouting})
+	pid := be.s.gatewayID(be.ctx)
+
+	yes := true
+	r1, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name: "runner1-budget", Version: "test",
+		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
+		Features: []string{FeatureAudit, FeatureGatewayHelpers},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true}}, "PR")
+	rawIn, _ := json.Marshal(AgentJob{
+		CLI: "cursor", Model: "grok-4.7", Prompt: "Audit", Repo: "https://git.example.com/me/app.git",
+		Base: "main", ReadOnly: true, Permission: AgentRead, Helpers: helpers,
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: be.admin.User.ID, Input: rawIn, Source: auditSource, SourceID: 201, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r1.ID, Wait: &zero}); err != nil || w.Job == nil {
+		t.Fatalf("poll = %+v, %v", w, err)
+	}
+	userMsg := json.RawMessage(`{"role":"user","content":"check"}`)
+
+	// 1. Pre-parked gateway key short-circuits before hitting upstream or incrementing calls.
+	be.s.parkAI(pid, be.clockNow().Add(time.Hour))
+	resp, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}})
+	if err != nil || resp.ErrorKind != "quota" || resp.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("parked key resp = %+v, %v; want error_kind=quota status=429", resp, err)
+	}
+	mu.Lock()
+	hitsAfterParked := upstreamHits
+	mu.Unlock()
+	if hitsAfterParked != 0 {
+		t.Fatalf("upstream hit %d times while gateway key parked, want 0", hitsAfterParked)
+	}
+	be.s.runners.mu.Lock()
+	callsAfterParked := be.s.runners.gatewayHelperCalls[job.ID]
+	be.s.runners.mu.Unlock()
+	if callsAfterParked != 0 {
+		t.Fatalf("parked key incremented call count to %d, want 0", callsAfterParked)
+	}
+
+	// Clear park and test route-level Retry-After parking.
+	be.s.aib.mu.Lock()
+	delete(be.s.aib.parked, pid)
+	be.s.aib.mu.Unlock()
+
+	mu.Lock()
+	mode = "busy_retry_after"
+	mu.Unlock()
+	busyResp1, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "verify", Messages: []json.RawMessage{userMsg}})
+	if err != nil || busyResp1.ErrorKind != "rate_limit" {
+		t.Fatalf("busyResp1 = %+v, %v", busyResp1, err)
+	}
+	busyResp2, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "verify", Messages: []json.RawMessage{userMsg}})
+	if err != nil || busyResp2.ErrorKind != "rate_limit" {
+		t.Fatalf("busyResp2 = %+v, %v", busyResp2, err)
+	}
+	mu.Lock()
+	hitsAfterBusy := upstreamHits
+	mu.Unlock()
+	if hitsAfterBusy != 1 {
+		t.Fatalf("upstream hit %d times on parked verify route, want 1", hitsAfterBusy)
+	}
+
+	// 2. Helper-originated daily-quota 429 parks the whole gateway key for everyone.
+	mu.Lock()
+	mode = "daily_quota"
+	mu.Unlock()
+	qResp, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}})
+	if err != nil || qResp.ErrorKind != "quota" || qResp.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("daily quota resp = %+v, %v", qResp, err)
+	}
+	if w := be.s.gatewayParked(be.ctx, pid); w == nil || w.why != "quota" {
+		t.Fatalf("gatewayParked after helper daily-quota 429 = %+v, want quota wait", w)
+	}
+	// Follow-up call must short-circuit without another upstream hit.
+	qResp2, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "panel", Messages: []json.RawMessage{userMsg}})
+	if err != nil || qResp2.ErrorKind != "quota" {
+		t.Fatalf("qResp2 = %+v, %v", qResp2, err)
+	}
+	mu.Lock()
+	hitsAfterQuota := upstreamHits
+	mu.Unlock()
+	if hitsAfterQuota != 2 {
+		t.Fatalf("upstream hit %d times after helper daily-quota 429, want 2 (1 busy + 1 quota)", hitsAfterQuota)
 	}
 }

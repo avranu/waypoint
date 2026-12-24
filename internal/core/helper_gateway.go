@@ -27,14 +27,23 @@ const (
 	// the cap with headroom for final JSON nudges (5837.1).
 	GatewayHelperMaxMessages = 160
 
-	gatewayHelperMaxTools       = 16
-	gatewayHelperMaxCallsPerJob = 600
+	gatewayHelperMaxTools = 16
+	// gatewayHelperMaxCallsPerJob is a runaway-loop safety net well above a
+	// worst-case expanded audit (20 panel checks + judges + batched reads + up
+	// to 100 verifications + re-verifications + combine across 11 turns/call).
+	// Real quota and rate limits are enforced by s.aiBudget (aiWait/noteWait)
+	// and the upstream OpenLLMs gateway (WP-2742, 5858.1, 5858.2).
+	gatewayHelperMaxCallsPerJob = 4000
 	gatewayHelperDefaultTokens  = 8192
 	gatewayHelperMinTokens      = 256
 	gatewayHelperMaxTokens      = 16384
-	// gatewayHelperCallTimeout matches cmd/wp's helperPanelEach (7m) so slow
-	// OpenLLMs reasoning turns are not cut off below the panel check budget (5837.2).
-	gatewayHelperCallTimeout = 7 * time.Minute
+	// gatewayHelperCallTimeout caps one upstream chat turn strictly below
+	// llmHeaderTimeout (6m, llm.go) so slow non-streaming responses hit the
+	// structured call timeout before StreamClient's header timeout, while
+	// covering every single-turn helper (judge 5m, combine 3m) and leaving room
+	// for tool execution and follow-up turns within helperPanelEach (7m)
+	// (5858.3, 5858.4).
+	gatewayHelperCallTimeout = 5 * time.Minute
 )
 
 // GatewayHelperChatRequest is one turn of a runner's provider-agnostic audit
@@ -108,6 +117,16 @@ func openLLMsHelperReady(r *Runner, serverGW bool) bool {
 
 func (s *Service) hasGatewayHelpers(ctx context.Context) bool {
 	return s.hasGatewayHelpersQ(ctx, s.db.R)
+}
+
+func (s *Service) runnerOpenLLMsHelperReadyQ(ctx context.Context, q queryer, r *Runner) bool {
+	if r == nil || !r.Online {
+		return false
+	}
+	if opencodeOpenLLMsReady(r) {
+		return true
+	}
+	return slices.Contains(r.Features, FeatureGatewayHelpers) && s.hasGatewayHelpersQ(ctx, q)
 }
 
 // hasGatewayHelpersQ reports whether Waypoint server has a configured
@@ -309,6 +328,20 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 			Error:      why,
 		}, nil
 	}
+
+	model, bar := gatewayHelperRouteAndBar(req.Role, j.in.Helpers, exts, defaultModel)
+	aiCtx := aiContext(ctx, "audit_helper:"+req.Role)
+	if w := s.aiWait(aiCtx, p.ID, model); w != nil {
+		kind := "rate_limit"
+		if w.why == "quota" {
+			kind = "quota"
+		}
+		return &GatewayHelperChatResponse{
+			HTTPStatus: http.StatusTooManyRequests,
+			ErrorKind:  kind,
+			Error:      w.Error(),
+		}, nil
+	}
 	if !s.reserveGatewayHelperCall(jobID) {
 		return &GatewayHelperChatResponse{
 			HTTPStatus: http.StatusTooManyRequests,
@@ -317,7 +350,6 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 		}, nil
 	}
 
-	model, bar := gatewayHelperRouteAndBar(req.Role, j.in.Helpers, exts, defaultModel)
 	maxTok := req.MaxTokens
 	if maxTok <= 0 {
 		maxTok = gatewayHelperDefaultTokens
@@ -352,12 +384,23 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 	if j.left > 0 && j.left < callLimit {
 		callLimit = j.left
 	}
-	cctx, cancel := context.WithTimeout(ctx, callLimit)
+	cctx, cancel := context.WithTimeout(aiCtx, callLimit)
 	defer cancel()
 
 	resp, err := cl.GatewayHelperChat(cctx, p, body)
 	if err != nil {
-		return gatewayHelperErrorResponse(err), nil
+		var waitErr *aiWaitError
+		if ctx.Err() == nil {
+			waitErr = s.noteWait(aiCtx, p.ID, model, err)
+		}
+		out := gatewayHelperErrorResponse(err)
+		if waitErr != nil && waitErr.why == "quota" {
+			out.ErrorKind = "quota"
+			if out.HTTPStatus == 0 {
+				out.HTTPStatus = http.StatusTooManyRequests
+			}
+		}
+		return out, nil
 	}
 	if resp.Model != "" {
 		resp.Model = gatewayModelName(resp.Model)

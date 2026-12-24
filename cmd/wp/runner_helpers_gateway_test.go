@@ -378,14 +378,17 @@ func TestHelpersGatewayProxyPerBarCircuitBreaker(t *testing.T) {
 //   - restoreLimit activates gateway proxy when FallbackCLI=="gateway" and gatewayProxyReady (5837.13)
 //   - helperGatewayRole routes sonnet/opus panel overrides to judge bar (5837.8)
 func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
-	// 1. 10-turn batched tool loop (10 requested calls/turn, capped at 8) never exceeds server message cap (5837.1).
-	t.Run("batched multi-turn loop stays within server message cap", func(t *testing.T) {
+	// 1. 10-turn batched tool loop (10 requested calls/turn, 8 executed + 2 explicit Skipped)
+	//    keeps excess tool calls visible in conversation history while staying within server cap (5837.1, 5858.5, c11632).
+	t.Run("batched multi-turn loop preserves skipped tool calls within server message cap", func(t *testing.T) {
 		work := t.TempDir()
 		if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\nfunc X() {}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		var turn int
-		var maxMsgs int
+		var turn atomic.Int64
+		var maxMsgs atomic.Int64
+		var sawSkippedCount atomic.Int64
+		var sawTenAssistantCalls atomic.Bool
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req core.GatewayHelperChatRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -393,19 +396,41 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if len(req.Messages) > maxMsgs {
-				maxMsgs = len(req.Messages)
+			for {
+				cur := maxMsgs.Load()
+				if int64(len(req.Messages)) <= cur || maxMsgs.CompareAndSwap(cur, int64(len(req.Messages))) {
+					break
+				}
 			}
 			if len(req.Messages) > core.GatewayHelperMaxMessages {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":"messages exceeded server cap"}`))
 				return
 			}
-			turn++
+			curTurn := turn.Add(1)
+			if curTurn == 2 {
+				var skipped int64
+				for _, raw := range req.Messages {
+					var m struct {
+						Role      string            `json:"role"`
+						Content   string            `json:"content"`
+						ToolCalls []json.RawMessage `json:"tool_calls"`
+					}
+					if json.Unmarshal(raw, &m) == nil {
+						if m.Role == "assistant" && len(m.ToolCalls) == 10 {
+							sawTenAssistantCalls.Store(true)
+						}
+						if m.Role == "tool" && strings.Contains(m.Content, "Skipped: per-turn tool limit") {
+							skipped++
+						}
+					}
+				}
+				sawSkippedCount.Store(skipped)
+			}
 			var resp core.GatewayHelperChatResponse
 			resp.Model = "deepseek/deepseek-v4.1-flash"
-			if len(req.Tools) > 0 && turn <= 10 {
-				// Request 10 calls (> max 8) to also prove excess calls are dropped cleanly.
+			if len(req.Tools) > 0 && curTurn <= 10 {
+				// Request 10 calls (> max 8) to verify 8 execute and 2 receive explicit Skipped results.
 				for i := 0; i < 10; i++ {
 					resp.ToolCalls = append(resp.ToolCalls, core.GatewayHelperToolCall{
 						ID:        "c_" + string(rune('a'+i)),
@@ -427,29 +452,35 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 		}, work)
 		res, err := e.callHelper(context.Background(), "openllms/review-verify", "check a.go", panelLeadSchema, 2*time.Minute)
 		if err != nil {
-			t.Fatalf("multi-turn helper failed: %v (maxMsgs=%d, cap=%d)", err, maxMsgs, core.GatewayHelperMaxMessages)
+			t.Fatalf("multi-turn helper failed: %v (maxMsgs=%d, cap=%d)", err, maxMsgs.Load(), core.GatewayHelperMaxMessages)
 		}
 		if string(res.out) != `{"leads":[]}` {
 			t.Fatalf("out = %s, want {\"leads\":[]}", res.out)
 		}
-		if maxMsgs > core.GatewayHelperMaxMessages {
-			t.Fatalf("maxMsgs=%d exceeded core.GatewayHelperMaxMessages=%d", maxMsgs, core.GatewayHelperMaxMessages)
+		if maxMsgs.Load() > core.GatewayHelperMaxMessages {
+			t.Fatalf("maxMsgs=%d exceeded core.GatewayHelperMaxMessages=%d", maxMsgs.Load(), core.GatewayHelperMaxMessages)
+		}
+		if !sawTenAssistantCalls.Load() {
+			t.Fatal("expected assistant tool_calls history to preserve all 10 requested calls")
+		}
+		if sawSkippedCount.Load() != 2 {
+			t.Fatalf("saw %d explicit Skipped tool messages on turn 2, want 2", sawSkippedCount.Load())
 		}
 	})
 
-	// 2. Tool-output budget cutoff sends explicit user nudge and recovers from empty-content tool-call reply (5837.3).
+	// 2. Tool-output budget cutoff sends explicit user nudge and recovers from empty-content tool-call reply (5837.3, c11632).
 	t.Run("tool output budget cutoff nudges model and recovers empty tool-call reply", func(t *testing.T) {
 		work := t.TempDir()
 		bigLine := strings.Repeat("x", 150) + "\n"
 		if err := os.WriteFile(filepath.Join(work, "big.go"), []byte(strings.Repeat(bigLine, 120)), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		var calls int
-		var sawCutoffNudge bool
+		var calls atomic.Int64
+		var sawCutoffNudge atomic.Bool
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req core.GatewayHelperChatRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			calls++
+			cur := calls.Add(1)
 			var resp core.GatewayHelperChatResponse
 			resp.Model = "deepseek/deepseek-v4.1-flash"
 			if len(req.Tools) > 0 {
@@ -461,12 +492,12 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 						Arguments: `{"path":"big.go","start_line":1,"end_line":120}`,
 					})
 				}
-			} else if calls == 2 {
+			} else if cur == 2 {
 				// Check that the cutoff turn included an explicit user nudge, and simulate a model
 				// that still returns empty content + a stray tool call on turn 2.
 				for _, m := range req.Messages {
 					if strings.Contains(string(m), "budget reached") || strings.Contains(string(m), "Tool call limit") {
-						sawCutoffNudge = true
+						sawCutoffNudge.Store(true)
 					}
 				}
 				resp.ToolCalls = []core.GatewayHelperToolCall{{ID: "stray", Name: "read_file", Arguments: `{"path":"big.go"}`}}
@@ -486,7 +517,7 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("budget cutoff helper failed: %v", err)
 		}
-		if !sawCutoffNudge {
+		if !sawCutoffNudge.Load() {
 			t.Fatal("expected explicit user nudge when tool-output budget turned tools off")
 		}
 		if string(res.out) != `{"leads":[]}` {
@@ -494,13 +525,13 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 		}
 	})
 
-	// 3. Empty work dir never offers tools (5837.22).
+	// 3. Empty work dir never offers tools (5837.22, c11632).
 	t.Run("empty work dir does not offer tools", func(t *testing.T) {
-		var sawTools int
+		var sawTools atomic.Int64
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req core.GatewayHelperChatRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			sawTools = len(req.Tools)
+			sawTools.Store(int64(len(req.Tools)))
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(core.GatewayHelperChatResponse{Model: "m", Content: `{"leads":[]}`})
 		}))
@@ -513,8 +544,8 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 		if _, err := e.callHelper(context.Background(), "openllms/review-verify", "check", panelLeadSchema, time.Minute); err != nil {
 			t.Fatalf("empty work helper failed: %v", err)
 		}
-		if sawTools != 0 {
-			t.Fatalf("saw %d tools with empty work dir, want 0", sawTools)
+		if sawTools.Load() != 0 {
+			t.Fatalf("saw %d tools with empty work dir, want 0", sawTools.Load())
 		}
 	})
 
@@ -580,4 +611,179 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 	if got := helperGatewayRole("haiku", panelLeadSchema); got != "panel" {
 		t.Fatalf("helperGatewayRole(haiku, panelLeadSchema) = %q, want panel", got)
 	}
+
+	// 7. Per-turn timeout stays strictly below helperPanelEach (5858.4).
+	if helperGatewayCallTimeout >= helperPanelEach {
+		t.Fatalf("helperGatewayCallTimeout (%s) must be strictly less than helperPanelEach (%s)", helperGatewayCallTimeout, helperPanelEach)
+	}
+
+	// 8. Nested .git directories (e.g. submodules) are blocked in read_file, grep, and list_files (5838.3).
+	t.Run("nested .git blocked across all workspace tools", func(t *testing.T) {
+		work := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(work, "sub", ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "sub", ".git", "config"), []byte("SUBMODULE_SECRET_TOKEN\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "sub", "ok.go"), []byte("package sub\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+
+		readOut := runGatewayHelperTool(root, "read_file", json.RawMessage(`{"path":"sub/.git/config"}`))
+		if !strings.Contains(readOut, "access to .git is not allowed") || strings.Contains(readOut, "SUBMODULE_SECRET_TOKEN") {
+			t.Fatalf("read_file nested .git = %q, want blocked", readOut)
+		}
+		grepOut := runGatewayHelperTool(root, "grep", json.RawMessage(`{"pattern":"SUBMODULE_SECRET_TOKEN"}`))
+		if strings.Contains(grepOut, "SUBMODULE_SECRET_TOKEN") {
+			t.Fatalf("grep leaked nested .git: %q", grepOut)
+		}
+		listOut := runGatewayHelperTool(root, "list_files", json.RawMessage(`{}`))
+		if strings.Contains(listOut, ".git") || !strings.Contains(listOut, "sub/ok.go") {
+			t.Fatalf("list_files = %q, want sub/ok.go and no .git", listOut)
+		}
+	})
+
+	// 9. Pathological 30-call burst stays strictly inside GatewayHelperMaxMessages with omission note (5837.1, 5858.5).
+	t.Run("large tool-call burst stays within server cap with omission notice", func(t *testing.T) {
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var turn atomic.Int64
+		var sawOmissionNote atomic.Bool
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req core.GatewayHelperChatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.Messages) > core.GatewayHelperMaxMessages {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			cur := turn.Add(1)
+			if cur == 2 {
+				for _, m := range req.Messages {
+					if strings.Contains(string(m), "additional tool call(s) were omitted") {
+						sawOmissionNote.Store(true)
+					}
+				}
+			}
+			var resp core.GatewayHelperChatResponse
+			resp.Model = "m"
+			if cur == 1 {
+				for i := 0; i < 30; i++ {
+					resp.ToolCalls = append(resp.ToolCalls, core.GatewayHelperToolCall{
+						ID:        "burst_" + string(rune('a'+i%26)) + string(rune('0'+i/26)),
+						Name:      "read_file",
+						Arguments: `{"path":"a.go"}`,
+					})
+				}
+			} else {
+				resp.Content = `{"leads":[]}`
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer apiSrv.Close()
+
+		p := &runnerProc{c: &cli{cfg: Config{Server: apiSrv.URL, Token: "tok"}, out: io.Discard, err: io.Discard}}
+		e := p.newHelpers(&jobRun{id: 105, out: newLogSink(), timeout: time.Minute}, &auditHelpers{
+			CLI: core.GatewayCLI, Model: "openllms/review-verify",
+		}, work)
+		if _, err := e.callHelper(context.Background(), "openllms/review-verify", "check", panelLeadSchema, time.Minute); err != nil {
+			t.Fatalf("burst helper failed: %v", err)
+		}
+		if !sawOmissionNote.Load() {
+			t.Fatal("expected explicit omission notice on >16 tool-call burst")
+		}
+	})
+
+	// 10. no_gateway and call_limit fallback to local OpenLLMs share the remaining timeout budget (5858.6, 5858.2).
+	for _, kind := range []string{"no_gateway", "call_limit"} {
+		t.Run(kind+" fallback shares remaining helper timeout", func(t *testing.T) {
+			binDir := t.TempDir()
+			fakeOC := filepath.Join(binDir, "opencode")
+			// exec sleep so SIGTERM terminates immediately at the remaining timeout
+			// (without sh deferring SIGTERM for runIsolatedProc's 1s SIGKILL grace).
+			if err := os.WriteFile(fakeOC, []byte("#!/bin/sh\nexec sleep 3\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("OPENLLMS_BASE_URL", "http://127.0.0.1:1/v1")
+			t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(220 * time.Millisecond)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(core.GatewayHelperChatResponse{
+					HTTPStatus: http.StatusServiceUnavailable,
+					ErrorKind:  kind,
+					Error:      kind,
+				})
+			}))
+			defer apiSrv.Close()
+
+			p := &runnerProc{c: &cli{cfg: Config{Server: apiSrv.URL, Token: "tok"}, out: io.Discard, err: io.Discard}}
+			e := &helperEnv{
+				run:                &jobRun{id: 106, out: newLogSink(), timeout: time.Minute},
+				h:                  &auditHelpers{CLI: core.GatewayCLI, Model: "openllms/review-verify"},
+				work:               t.TempDir(),
+				p:                  p,
+				gatewayProxyReady:  true,
+				openLLMsBin:        fakeOC,
+				openLLMsConfigured: true,
+			}
+			e.useGatewayProxy.Store(true)
+
+			const limit = 380 * time.Millisecond
+			start := time.Now()
+			_, err := e.callHelper(context.Background(), "openllms/review-verify", "check", panelLeadSchema, limit)
+			elapsed := time.Since(start)
+			if err == nil {
+				t.Fatal("expected timeout error from slow local fallback")
+			}
+			// Without shared-deadline enforcement, total time would be >= 220ms + 380ms = 600ms.
+			// With shared deadline, total time stays near 380ms (well under 580ms).
+			if elapsed > 560*time.Millisecond {
+				t.Fatalf("%s fallback elapsed %s, exceeded shared %s budget (started fresh timeout)", kind, elapsed, limit)
+			}
+			if !e.useOpenLLMs.Load() || e.useGatewayProxy.Load() {
+				t.Fatalf("after %s fallback: useOpenLLMs=%v useGatewayProxy=%v, want true/false", kind, e.useOpenLLMs.Load(), e.useGatewayProxy.Load())
+			}
+		})
+	}
+
+	// 11. Valid response arriving just as parent ctx expires is preserved with tokens (c11631).
+	t.Run("valid response preserved when ctx cancels right after HTTP call", func(t *testing.T) {
+		parent, cancel := context.WithCancel(context.Background())
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(core.GatewayHelperChatResponse{
+				Model:        "deepseek/deepseek-v4.1-flash",
+				Content:      `{"leads":[]}`,
+				InputTokens:  77,
+				OutputTokens: 13,
+			})
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			cancel()
+		}))
+		defer apiSrv.Close()
+
+		p := &runnerProc{c: &cli{cfg: Config{Server: apiSrv.URL, Token: "tok"}, out: io.Discard, err: io.Discard}}
+		e := p.newHelpers(&jobRun{id: 107, out: newLogSink(), timeout: time.Minute}, &auditHelpers{
+			CLI: core.GatewayCLI, Model: "openllms/review-verify",
+		}, t.TempDir())
+		res, err := e.callHelper(parent, "openllms/review-verify", "check", panelLeadSchema, time.Minute)
+		// If cancel won the race before client read body, skip assertion; when HTTP succeeded, answer & tokens must survive.
+		if err == nil {
+			if string(res.out) != `{"leads":[]}` || res.tokens.Input != 77 || res.tokens.Output != 13 {
+				t.Fatalf("res = %+v, want {\"leads\":[]} with 77/13 tokens", res)
+			}
+		}
+	})
 }

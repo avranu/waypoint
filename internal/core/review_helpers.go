@@ -213,10 +213,10 @@ func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, 
 		c.JudgeWeakest = elevatedAuditBar
 	}
 	if c.CLI == helperCLI && r != nil {
-		serverGW := s.hasGatewayHelpersQ(ctx, q)
+		hasGW := slices.Contains(r.Features, FeatureGatewayHelpers) && s.hasGatewayHelpersQ(ctx, q)
 		claudeUnavailable := !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailableQ(ctx, q, ownerID) || s.auditSpentClaudeActive(ctx, ownerID, s.now())
 		switch {
-		case serverGW && slices.Contains(r.Features, FeatureGatewayHelpers):
+		case hasGW:
 			if claudeUnavailable {
 				c.CLI = GatewayCLI
 				c.Model = cmp(c.FallbackModel, helperFallbackModel)
@@ -268,8 +268,11 @@ func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ow
 // quota unavailable or Claude CLI not ready). Returning nil signals that r does
 // not need to defer audit jobs for helpers.
 func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *Runner) []*Runner {
+	if r == nil || r.Owner.ID == 0 {
+		return nil
+	}
 	serverGW := s.hasGatewayHelpersQ(ctx, q)
-	if r == nil || r.Owner.ID == 0 || openLLMsHelperReady(r, serverGW) {
+	if openLLMsHelperReady(r, serverGW) {
 		return nil
 	}
 	if cliReady(claudeCLI)(r) && !s.claudeQuotaUnavailableQ(ctx, q, r.Owner.ID) && !s.auditSpentClaudeActive(ctx, r.Owner.ID, s.now()) {
@@ -320,7 +323,7 @@ func auditHelperDefers(r *Runner, target sql.NullInt64, helperCLIVal, fallbackCL
 // the job explicitly targets r, has no Claude->OpenLLMs fallback helpers, or if
 // no runner in openLLMsRunners can take the job's own requirements.
 func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q queryer, r *Runner, jobID int64, needs jobNeeds, openLLMsRunners []*Runner) bool {
-	if r == nil || len(openLLMsRunners) == 0 || openLLMsHelperReady(r, s.hasGatewayHelpersQ(ctx, q)) {
+	if r == nil || len(openLLMsRunners) == 0 || s.runnerOpenLLMsHelperReadyQ(ctx, q, r) {
 		return false
 	}
 	var target sql.NullInt64
@@ -339,7 +342,7 @@ func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q query
 // claimRunnerJob's write transaction so a runner that came online after
 // claimable() scanned the queue still receives the audit job (WP-2538, WP-2742).
 func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q queryer, r *Runner, jobID int64, openLLMsRunners []*Runner) bool {
-	if r == nil || len(openLLMsRunners) == 0 || openLLMsHelperReady(r, s.hasGatewayHelpersQ(ctx, q)) {
+	if r == nil || len(openLLMsRunners) == 0 || s.runnerOpenLLMsHelperReadyQ(ctx, q, r) {
 		return false
 	}
 	var n jobNeeds

@@ -558,7 +558,7 @@ func TestRunnerGatewayHelperChatEndpoint(t *testing.T) {
 
 	yes := true
 	r, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{
-		Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "test",
+		Name: "runner1", Hostname: "runner1", OS: "linux", Arch: "amd64", Version: "test",
 		CLIs:     []core.RunnerCLI{{Name: "cursor", SignedIn: &yes}},
 		Features: []string{core.FeatureAudit, core.FeatureGatewayHelpers},
 	})

@@ -2157,26 +2157,50 @@ func (e *helperEnv) haikuRunModelMetrics(parent context.Context, model, prompt, 
 }
 
 func (e *helperEnv) runHelperModel(parent context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
+	return e.runHelperModelUntil(parent, model, prompt, schema, time.Now().Add(limit), limit, noTools)
+}
+
+func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, schema string, deadline time.Time, origLimit time.Duration, noTools bool) (helperCallResult, error) {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		if errors.Is(parent.Err(), context.Canceled) {
+			return helperCallResult{}, errHelperStopped
+		}
+		return helperCallResult{}, fmt.Errorf("%w (%s, or the stage's)", errHelperTimedOut, origLimit.Round(time.Second))
+	}
 	if e.useGatewayProxy.Load() {
-		res, err := e.gatewayProxyRunModelMetrics(parent, model, prompt, schema, limit, noTools)
-		if errors.Is(err, errGatewayNoGateway) && e.hasLocalOpenLLMs() {
+		res, err := e.gatewayProxyRunModelMetrics(parent, model, prompt, schema, remaining, noTools)
+		if (errors.Is(err, errGatewayNoGateway) || errors.Is(err, errGatewayCallLimit)) && e.hasLocalOpenLLMs() {
 			e.useGatewayProxy.Store(false)
 			e.useOpenLLMs.Store(true)
-			e.logWarning("Helpers: Waypoint server reported no LLM gateway; falling back to local opencode/openllms\n")
-			return e.openLLMsRunModelMetrics(parent, model, prompt, schema, limit, noTools)
+			why := "reported no LLM gateway"
+			if errors.Is(err, errGatewayCallLimit) {
+				why = "reached the helper proxy call limit"
+			}
+			e.logWarning(fmt.Sprintf("Helpers: Waypoint server %s; falling back to local opencode/openllms\n", why))
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				if errors.Is(parent.Err(), context.Canceled) {
+					return res, errHelperStopped
+				}
+				return res, fmt.Errorf("%w (%s, or the stage's)", errHelperTimedOut, origLimit.Round(time.Second))
+			}
+			fbRes, fbErr := e.openLLMsRunModelMetrics(parent, model, prompt, schema, rem, noTools)
+			fbRes.tokens.add(res.tokens)
+			return fbRes, fbErr
 		}
 		return res, err
 	}
 	if e.useOpenLLMs.Load() {
-		return e.openLLMsRunModelMetrics(parent, model, prompt, schema, limit, noTools)
+		return e.openLLMsRunModelMetrics(parent, model, prompt, schema, remaining, noTools)
 	}
 	if e.claudeExhausted.Load() {
 		if _, ok := e.activateOpenLLMsFallback(); ok {
-			return e.runHelperModel(parent, model, prompt, schema, limit, noTools)
+			return e.runHelperModelUntil(parent, model, prompt, schema, deadline, origLimit, noTools)
 		}
 		return helperCallResult{}, errors.New("claude helper skipped: Claude usage limit already reached in this job")
 	}
-	res, err := e.claudeRunModelMetrics(parent, model, prompt, schema, limit, noTools)
+	res, err := e.claudeRunModelMetrics(parent, model, prompt, schema, remaining, noTools)
 	if err != nil && !errors.Is(err, errHelperTimedOut) && !errors.Is(err, errHelperStopped) && parent.Err() == nil && isHelperUsageLimitError(err) {
 		e.claudeExhausted.Store(true)
 		if backend, ok := e.activateOpenLLMsFallback(); ok {
@@ -2184,7 +2208,9 @@ func (e *helperEnv) runHelperModel(parent context.Context, model, prompt, schema
 				e.logWarning(fmt.Sprintf("Helpers: claude hit a usage limit (%s); switching remaining helpers to %s (bar: %s)\n",
 					excerpt(err.Error(), 120), backend, orStr(e.h.Weakest, core.ReviewFloorBar)))
 			})
-			return e.runHelperModel(parent, model, prompt, schema, limit, noTools)
+			fbRes, fbErr := e.runHelperModelUntil(parent, model, prompt, schema, deadline, origLimit, noTools)
+			fbRes.tokens.add(res.tokens)
+			return fbRes, fbErr
 		}
 	}
 	return res, err
