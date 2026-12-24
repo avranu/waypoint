@@ -361,8 +361,9 @@ type CodeAuditFinding struct {
 
 // AuditAttempt is one model's go at an audit.
 type AuditAttempt struct {
-	Model        string `json:"model"`         // as the chain names it
-	Ran          string `json:"ran,omitempty"` // what it ran on when Waypoint raised it from Model (WP-2405)
+	Model        string `json:"model"`               // as the chain names it
+	Ran          string `json:"ran,omitempty"`       // what it ran on when Waypoint raised it (WP-2405) or served_model for opencode/openllms
+	Escalated    bool   `json:"escalated,omitempty"` // true when claim-time escalation rewrote this attempt's job (WP-2723)
 	Job          int64  `json:"job,omitempty"`
 	Round        int    `json:"round"`                   // 0, then 1… for each retry of a busy chain
 	Outcome      string `json:"outcome"`                 // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
@@ -1420,10 +1421,15 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// slots (WP-2362). Without a local fallback, queued_too_long maps
 			// to busy and requeues cleanly with backoff.
 			qMax := GatewayQueueMax
-			if a.Purpose == AuditCheck && a.Slot < len(a.chain)-1 && checkGatewayQueueMax < qMax {
-				qMax = checkGatewayQueueMax
+			if a.Purpose == AuditCheck {
+				if a.Slot < len(a.chain)-1 {
+					qMax = min(qMax, checkGatewayQueueMax)
+				} else {
+					qMax = min(qMax, checkGatewayLastSlotQueueMax)
+				}
 			}
 			in.GatewayQueueMax = int64(qMax / time.Second)
+			in.GatewayRunMax = int64(gatewayAuditRunMax(a.Purpose, m.Model) / time.Second)
 		}
 		if m.CLI != GatewayCLI {
 			s.applyAuditJobRouting(ctx, a, m, &in, nil)
@@ -1741,6 +1747,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		return
 	}
 	att.Ran = escalated
+	att.Escalated = escalated != ""
 	servedModel := ""
 	// The alias history is shared by everyone: see ownerSharesModels.
 	shares := s.ownerSharesModels(ctx, a.ownerID)
@@ -1750,8 +1757,8 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 				sm = opencode.OpenLLMsPrefix + sm
 			}
 			servedModel = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
-			// Ran says the attempt ran on another model than its slot names (an
-			// escalation, or OpenLLMs' pick): refusedEscalation reads it so.
+			// Ran records the actual served model for opencode/openllms slots;
+			// att.Escalated distinguishes claim-time escalations for refusedEscalation.
 			if att.Ran == "" {
 				att.Ran = servedModel
 			}
@@ -1877,6 +1884,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 		att.Outcome, att.Error = "unreadable", err.Error()
 	case "cancelled":
+		if m.CLI == GatewayCLI {
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		if j.Error == runnerStoppedError {
 			att.Outcome, att.Error, att.Outage = "stopped", j.Error, true
 			a.Attempts = append(a.Attempts, att)
@@ -1898,6 +1908,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		s.endAudit(ctx, a, AuditCancelled, att.Error, nil)
 		return
 	case "expired":
+		if m.CLI == GatewayCLI {
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		att.Outcome, att.Error, att.Outage = "unavailable", runnerUntakenError, true
 		switch {
 		case j.StartedAt > 0:
@@ -1907,19 +1920,27 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	default:
 		att.Outcome, att.Error = auditFailureKind(j), excerpt(jobWhy(j), 300)
-		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && kind != "" {
-			att.GatewayError = kind
-			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
+		gwErrKind := anyString(j.Result["gateway_error"])
+		if m.CLI == GatewayCLI && gwErrKind != "" {
+			att.GatewayError = gwErrKind
+			if att.Outcome = gatewayOutcome(gwErrKind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 			}
-			if kind == gatewayQueuedTooLong || kind == "unreachable" {
-				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
+			if gwErrKind == gatewayQueuedTooLong || gwErrKind == GatewayStalled || gwErrKind == "unreachable" {
+				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", gwErrKind, "err", att.Error)
 			}
 		}
+		if m.CLI == GatewayCLI && anyString(j.Result["recovered_by"]) != "server" {
+			// Best-effort remote cancellation backup so a failed gateway job
+			// never leaks an orphaned remote task if the runner's cancel call
+			// failed or timed out (WP-2743). Server-recovered jobs already
+			// issued cancellation in recoverWedgedGatewayJobs.
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		att.Outage = att.Outcome == "busy" || att.Outcome == "spent" ||
-			m.CLI == GatewayCLI && anyString(j.Result["gateway_error"]) == gatewayServerError
+			m.CLI == GatewayCLI && (gwErrKind == gatewayServerError || gwErrKind == GatewayStalled)
 		if refusedEscalation(att) {
-			// Fable couldn't be had; the model the chain names still may be.
+			// Escalated model couldn't be had; the model the chain names still may be.
 			a.Attempts = append(a.Attempts, att)
 			s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
 			return
@@ -2104,7 +2125,7 @@ func crossFamilyRetriesFailed(a *CodeAudit) bool {
 	}
 	for r := range a.Retries {
 		if !slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-			return x.Round == r && x.Job != 0 && x.Outcome == "busy" && isGatewayAttempt(x)
+			return x.Round == r && x.Job != 0 && (x.Outcome == "busy" || x.GatewayError == GatewayStalled) && isGatewayAttempt(x)
 		}) {
 			return false
 		}
@@ -2598,7 +2619,7 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 		if x.Round != a.Retries || refusedEscalation(x) {
 			continue
 		}
-		busy = busy || x.Outcome == "busy"
+		busy = busy || x.Outcome == "busy" || x.GatewayError == GatewayStalled
 		spent = spent || x.Outcome == "spent"
 		unreadable = unreadable || x.Outcome == "unreadable"
 	}
@@ -5143,6 +5164,28 @@ func auditSpentPoolKey(cli, model string) string {
 	}
 }
 
+// openLLMsAuditRouting returns the OpenLLMs capability-bar and family-exclusion
+// routing fields for audit a. Shared between native opencode/openllms/* audit
+// slots (auditJobForSlot) and claim-time escalation to opencode/openllms/*
+// (applyEscalation) so escalated audits never lose their capability bar or
+// family excludes (WP-2538, WP-2723).
+func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string) {
+	if a.Weakest != "" {
+		weakest = a.Weakest
+		paid = "fallback"
+	}
+	if a.targetFamily != "" {
+		for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
+			if !slices.Contains(exclude, g) && len(exclude) < 32 {
+				exclude = append(exclude, g)
+			}
+		}
+	} else if ex := authorFamilyExclude(a); len(ex) > 0 {
+		exclude = slices.Clone(ex)
+	}
+	return weakest, paid, exclude
+}
+
 // auditJobForSlot builds the AgentJob for audit slot m, including OpenLLMs
 // capability-bar and family-exclusion fields on opencode/openllms/* slots so
 // both advanceAuditNow and hasRunnableOtherCLI validate the exact same
@@ -5150,19 +5193,7 @@ func auditSpentPoolKey(cli, model string) string {
 func auditJobForSlot(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
 	in := auditJob(a, repo, m)
 	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
-		if a.Weakest != "" {
-			in.GatewayWeakest = a.Weakest
-			in.GatewayPaid = "fallback"
-		}
-		if a.targetFamily != "" {
-			for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
-				if !slices.Contains(in.GatewayExclude, g) && len(in.GatewayExclude) < 32 {
-					in.GatewayExclude = append(in.GatewayExclude, g)
-				}
-			}
-		} else if ex := authorFamilyExclude(a); len(ex) > 0 {
-			in.GatewayExclude = slices.Clone(ex)
-		}
+		in.GatewayWeakest, in.GatewayPaid, in.GatewayExclude = openLLMsAuditRouting(a)
 	}
 	return in
 }
@@ -5227,6 +5258,18 @@ func (t *auditSpentTracker) noteUntil(now, until time.Time, ownerID int64, cli, 
 	if prev, ok := t.until[k]; !ok || until.After(prev.until) {
 		t.until[k] = auditSpentEntry{until: until, at: now, cli: strings.ToLower(strings.TrimSpace(cli))}
 	}
+}
+
+// poolUntil is when the owner's cooldown on a quota pool (by its key, as
+// auditSpentPoolKey names it) ends, or the zero time when none is running.
+func (t *auditSpentTracker) poolUntil(now time.Time, ownerID int64, pool string) time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.until[auditSpentPoolMapKey{ownerID: ownerID, pool: pool}]
+	if !ok || !now.Before(e.until) {
+		return time.Time{}
+	}
+	return e.until
 }
 
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {
