@@ -52,6 +52,7 @@ type gatewayCheckpoint struct {
 	Sent             int             `json:"sent"`
 	QueuedSince      time.Time       `json:"queued_since,omitzero"`
 	RunningSince     time.Time       `json:"running_since,omitzero"`
+	TaskSince        time.Time       `json:"task_since,omitzero"`
 	StartedAt        time.Time       `json:"started_at"`
 	LogOffset        int64           `json:"log_offset"`
 	HelperRuns       []helperRun     `json:"helper_runs,omitempty"`
@@ -420,6 +421,9 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 	}()
 
 	startedAt := cp.StartedAt
+	if startedAt.IsZero() && !cp.SavedAt.IsZero() {
+		startedAt = cp.SavedAt
+	}
 	if startedAt.IsZero() {
 		startedAt = p.clock()
 	}
@@ -530,7 +534,9 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 		sent:         cp.Sent,
 		queuedSince:  cp.QueuedSince,
 		runningSince: cp.RunningSince,
-		startedAt:    startedAt,
+		taskSince:    cp.TaskSince,
+		savedAt:      cp.SavedAt,
+		startedAt:    cp.StartedAt,
 	}
 	out := p.runGatewayPoll(tctx, run, in, st)
 	if out.handoff {

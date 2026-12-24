@@ -969,7 +969,7 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 	quickGatewayPolls(t)
 	base := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 
-	runWithClock := func(t *testing.T, relay *fakeRelay, in agentJob, step time.Duration) (outcome, map[string]any, int) {
+	runWithClock := func(t *testing.T, relay *fakeRelay, in agentJob, step time.Duration) (outcome, map[string]any, int, int) {
 		t.Helper()
 		relay.serve(t)
 		work := t.TempDir()
@@ -988,15 +988,15 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 		}
 		o := p.execGatewayAudit(ctx, newRun(30*time.Second), in, work, nil, map[string]any{"cli": gatewayCLI})
 		res, _ := o.Result.(map[string]any)
-		_, _, cancels := relay.counts()
-		return o, res, cancels
+		_, asked, cancels := relay.counts()
+		return o, res, asked, cancels
 	}
 
 	t.Run("running within GatewayRunMax with 0 tokens succeeds", func(t *testing.T) {
 		running := gatewayTaskView{ID: "task_ok", Status: "running", Model: "m/slow"}
 		// 4 polls 5m apart = 20m (< 25m bound), then succeeds.
 		polls := []any{running, running, running, running, gatewayTaskView{ID: "task_ok", Status: "succeeded", Model: "m/slow", Text: "Clean."}}
-		o, _, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
+		o, _, _, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1500}, 5*time.Minute)
 		if o.State != "done" || cancels != 0 {
 			t.Fatalf("running within GatewayRunMax must finish: outcome=%+v cancels=%d", o, cancels)
@@ -1005,30 +1005,33 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 
 	t.Run("running past explicit GatewayRunMax cancels and reports gateway_stalled", func(t *testing.T) {
 		running := gatewayTaskView{ID: "task_stalled", Status: "running", Model: "m/slow"}
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{running}},
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{running}},
 			agentJob{CLI: gatewayCLI, Model: "free", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
-		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || res["gateway_task"] != "task_stalled" || cancels != 1 || !strings.Contains(o.Error, "stayed running") {
-			t.Fatalf("expected gateway_stalled cancel: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || res["gateway_task"] != "task_stalled" || asked != 4 || cancels != 1 || !strings.Contains(o.Error, "stayed running") {
+			t.Fatalf("expected gateway_stalled cancel at poll 4: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
 		}
 	})
 
 	t.Run("unknown poll between running polls does not reset runningSince", func(t *testing.T) {
 		running := gatewayTaskView{ID: "task_unk", Status: "running"}
 		unk := gatewayTaskView{ID: "task_unk", Status: "unknown"}
-		polls := []any{running, unk, running, unk, running, unk, running, running, running}
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
+		// Start running at t=0; polls at 5m(unk), 10m(running), 15m(unk), 20m(running).
+		// Must cancel on poll 4 (20m == GatewayRunMax) before reaching poll 5 (succeeded).
+		// If unknown reset runningSince, poll 4 would not cancel and poll 5 would succeed.
+		polls := []any{unk, running, unk, running, gatewayTaskView{ID: "task_unk", Status: "succeeded", Text: "Too late."}}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
-		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 {
-			t.Fatalf("unknown between running polls must not reset bound: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 4 || cancels != 1 {
+			t.Fatalf("unknown between running polls must not reset bound: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
 		}
 	})
 
 	t.Run("zero GatewayRunMax enforces default runner bound", func(t *testing.T) {
 		running := gatewayTaskView{ID: "task_def", Status: "running"}
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{running}},
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{running}},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 0}, 10*time.Minute)
-		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 {
-			t.Fatalf("expected default run max to cancel stalled running task: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 3 || cancels != 1 {
+			t.Fatalf("expected default run max to cancel stalled running task at poll 3: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
 		}
 	})
 
@@ -1038,7 +1041,7 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 		// 3 polls queued (15m < 20m queue bound), then enters running on poll 4 (t=20m).
 		// With 20m run bound, polls 5..7 (running 5m, 10m, 15m) still succeed on poll 8.
 		polls := []any{queued, queued, queued, running, running, running, running, gatewayTaskView{ID: "task_qr", Status: "succeeded", Text: "Clean."}}
-		o, _, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
+		o, _, _, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
 		if o.State != "done" || cancels != 0 {
 			t.Fatalf("queued time must not eat running budget: outcome=%+v cancels=%d", o, cancels)
@@ -1048,11 +1051,49 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 	t.Run("running flapping back to queued does not reset runningSince", func(t *testing.T) {
 		queued := gatewayTaskView{ID: "task_flap", Status: "queued"}
 		running := gatewayTaskView{ID: "task_flap", Status: "running"}
-		polls := []any{running, queued, running, queued, running, running, running}
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
+		// Start running at t=0; polls at 5m(queued), 10m(running), 15m(queued), 20m(running).
+		// Must cancel on poll 4 (20m == GatewayRunMax) before reaching poll 5 (succeeded).
+		// If queued reset runningSince, poll 4 would not cancel and poll 5 would succeed.
+		polls := []any{queued, running, queued, running, gatewayTaskView{ID: "task_flap", Status: "succeeded", Text: "Too late."}}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
-		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 {
-			t.Fatalf("flapping running->queued must not reset runningSince: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 4 || cancels != 1 {
+			t.Fatalf("flapping running->queued must not reset runningSince: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	// c11701: runner clock skew relative to the Waypoint server must neither
+	// falsely cancel healthy tasks (runner ahead of server) nor silently
+	// drop elapsed running time (runner behind server).
+	t.Run("runner clock ahead of server does not falsely cancel healthy task", func(t *testing.T) {
+		// Server clock is 30 minutes behind runner's clock (base).
+		srvStart := base.Add(-30 * time.Minute)
+		pollView := func(offset time.Duration, status string) gatewayTaskView {
+			v := gatewayTaskView{
+				ID:        "task_skew_ahead",
+				Status:    status,
+				Model:     "m/slow",
+				ServerNow: srvStart.Add(offset).UnixMilli(),
+				CreatedAt: srvStart.UnixMilli(),
+				RunningAt: srvStart.UnixMilli(),
+			}
+			if status == "succeeded" {
+				v.Text = "Clean."
+			}
+			return v
+		}
+		// 3 polls at 5m, 10m, 15m (< 20m runMax), then succeeded at 20m.
+		// Previously runnerNow - RunningAt was 35m on poll 1, cancelling immediately.
+		polls := []any{
+			pollView(5*time.Minute, "running"),
+			pollView(10*time.Minute, "running"),
+			pollView(15*time.Minute, "running"),
+			pollView(20*time.Minute, "succeeded"),
+		}
+		o, _, _, cancels := runWithClock(t, &fakeRelay{starts: []any{pollView(0, "running")}, polls: polls},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("runner clock ahead of server must not falsely cancel healthy task: outcome=%+v cancels=%d", o, cancels)
 		}
 	})
 
@@ -1062,19 +1103,19 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 	t.Run("running then stuck unknown cancels at GatewayRunMax", func(t *testing.T) {
 		running := gatewayTaskView{ID: "task_r_unk", Status: "running"}
 		unk := gatewayTaskView{ID: "task_r_unk", Status: "unknown"}
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{unk}},
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{unk}},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
-		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 {
-			t.Fatalf("running then unknown must cancel as gateway_stalled: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 4 || cancels != 1 {
+			t.Fatalf("running then unknown must cancel as gateway_stalled at poll 4: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
 		}
 	})
 
 	t.Run("unknown from start cancels at GatewayRunMax", func(t *testing.T) {
 		unk := gatewayTaskView{ID: "task_start_unk", Status: "unknown"}
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{unk}, polls: []any{unk}},
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{unk}, polls: []any{unk}},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
-		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 {
-			t.Fatalf("unknown from start must cancel as gateway_stalled: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 4 || cancels != 1 {
+			t.Fatalf("unknown from start must cancel as gateway_stalled at poll 4: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
 		}
 	})
 
@@ -1087,12 +1128,12 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 		queued := gatewayTaskView{ID: "task_q_unk", Status: "queued"}
 		unk := gatewayTaskView{ID: "task_q_unk", Status: "unknown"}
 		// 10 polls of unknown (50m > queueMax 20m + runMax 20m), then running.
-		// Must cancel at queueMax (20m) as queued_too_long, never reaching the late running poll.
+		// Must cancel at queueMax (20m, poll 4) as queued_too_long, never reaching the late running poll.
 		polls := []any{unk, unk, unk, unk, unk, unk, unk, unk, unk, unk, gatewayTaskView{ID: "task_q_unk", Status: "running"}}
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
-		if o.State != "failed" || res["gateway_error"] != "queued_too_long" || cancels != 1 {
-			t.Fatalf("queued then stuck unknown must cancel at queueMax: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		if o.State != "failed" || res["gateway_error"] != "queued_too_long" || asked != 4 || cancels != 1 {
+			t.Fatalf("queued then stuck unknown must cancel at queueMax (poll 4): outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
 		}
 	})
 
@@ -1105,7 +1146,7 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 		// Polls 4..6 (20m, 25m, 30m): running (still < 20m runMax).
 		// Poll 7 (35m): succeeded!
 		polls := []any{unk, unk, running, running, running, running, gatewayTaskView{ID: "task_q_brief_unk", Status: "succeeded", Text: "Clean."}}
-		o, _, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
+		o, _, _, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
 			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
 		if o.State != "done" || cancels != 0 {
 			t.Fatalf("brief unknown inside queueMax then running must finish: outcome=%+v cancels=%d", o, cancels)

@@ -1097,3 +1097,67 @@ func TestCIDoctorRecoversPausedGatewayTaskPastRunMax(t *testing.T) {
 		t.Fatalf("paused stall attempt = %+v, want gateway_stalled", got.Attempts)
 	}
 }
+
+// c11702: if a runner calls CancelGatewayTask (writing status='cancelled' to
+// gateway_tasks) and then crashes or loses network before reporting the job's
+// finish, the running job must still be classified as silent-poll after
+// gatewayPollStaleAfter (freeing its active slot) and auto-recovered after
+// gatewayServerSilentPollRecover so the audit fails over instead of stalling
+// for the full 4h15m outer job deadline.
+func TestCIDoctorRecoversCancelledTaskStrandedRunningJob(t *testing.T) {
+	ae := newAgentEnv(t)
+	_ = taskGateway(t, ae.s)
+	gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+	})
+	cursorBox := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureAudit, FeatureConfine}
+	})
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project: ae.p.Key,
+		Models:  []string{"gateway/free", "cursor/grok-4.7-medium"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	claim := ae.takeOn(gwBox)
+	v := ae.startTask(claim.ID)
+
+	// Runner cancels the remote task, then disappears before calling FinishRunnerJob.
+	if err := ae.s.CancelGatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	var st string
+	if err := ae.s.db.R.QueryRow(`SELECT status FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&st); err != nil || st != GatewayTaskCancelled {
+		t.Fatalf("gateway_tasks.status after CancelGatewayTask = %q (%v), want %q", st, err, GatewayTaskCancelled)
+	}
+	cancelAt := ae.clockNow()
+
+	// Immediately after cancel (< gatewayPollStaleAfter): still active while runner reports finish.
+	if slots, err := ae.s.gatewaySlotState(ae.ctx); err != nil || slots.active != 1 || slots.unreachable != 0 {
+		t.Fatalf("slots right after cancel = %+v (%v), want active=1 unreachable=0", slots, err)
+	}
+
+	// Past gatewayPollStaleAfter (5m): classified as silent poll, releasing the active slot.
+	ae.setClock(cancelAt.Add(gatewayPollStaleAfter + time.Minute))
+	if slots, err := ae.s.gatewaySlotState(ae.ctx); err != nil || slots.active != 0 || slots.unreachable != 1 {
+		t.Fatalf("slots after stale cancelled task = %+v (%v), want active=0 unreachable=1", slots, err)
+	}
+
+	// Past gatewayServerSilentPollRecover (15m): CheckAudits recovers the stranded job
+	// and fails the audit over to cursor/grok-4.7-medium.
+	ae.setClock(cancelAt.Add(gatewayServerSilentPollRecover + time.Minute))
+	ae.s.CheckAudits(ae.ctx)
+	ae.work()
+
+	nextClaim := ae.takeOn(cursorBox)
+	if in := agentJobOf(t, nextClaim); in.CLI != "cursor" || in.Model != "grok-4.7-medium" {
+		t.Fatalf("expected failover to cursor/grok-4.7-medium after cancelled-task recovery, got %+v", in)
+	}
+	got := ae.audit(a.ID)
+	if len(got.Attempts) != 1 || got.Attempts[0].GatewayError != "unreachable" {
+		t.Fatalf("recovered stranded cancel attempt = %+v, want unreachable", got.Attempts)
+	}
+}

@@ -948,7 +948,13 @@ type GatewayTaskView struct {
 	ErrorKind string `json:"error_kind,omitempty"`
 	Error     string `json:"error,omitempty"`
 	// RetryAfter (seconds): the same request may work after this long.
-	RetryAfter   int     `json:"retry_after,omitempty"`
+	RetryAfter int `json:"retry_after,omitempty"`
+	// ServerNow, CreatedAt, and RunningAt (Unix ms, server clock) let the
+	// runner compute server-measured elapsed task and running durations
+	// (ServerNow - CreatedAt, ServerNow - RunningAt) without mixing two
+	// machines' clocks across clock skew or runner restarts (WP-2743).
+	ServerNow    int64   `json:"server_now,omitempty"`
+	CreatedAt    int64   `json:"created_at,omitempty"`
 	RunningAt    int64   `json:"running_at,omitempty"`
 	InputTokens  int     `json:"input_tokens,omitempty"`
 	OutputTokens int     `json:"output_tokens,omitempty"`
@@ -1165,8 +1171,8 @@ func (s *Service) CancelGatewayTask(ctx context.Context, actor *Actor, jobID int
 	if err := tl.CancelTask(cctx, p, id); err != nil {
 		s.log.Info("gateway audit: cancel a task", "job", jobID, "task", id, "err", err)
 	} else if _, uerr := s.db.W.ExecContext(context.WithoutCancel(ctx),
-		`UPDATE gateway_tasks SET status = ? WHERE task_id = ? AND status NOT IN (?, ?, ?)`,
-		GatewayTaskCancelled, id, GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled); uerr != nil {
+		`UPDATE gateway_tasks SET status = ?, polled_at = ? WHERE task_id = ? AND status NOT IN (?, ?, ?)`,
+		GatewayTaskCancelled, s.nowMS(), id, GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled); uerr != nil {
 		s.log.WarnContext(ctx, "gateway audit: record task cancellation", "task", id, "err", uerr)
 	}
 	return nil
@@ -1266,29 +1272,44 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 // while never charging valid queue wait (<= queueMax) as running time
 // (WP-2743, Audit #5878.1).
 func (s *Service) noteGatewayProgress(ctx context.Context, v *GatewayTaskView, queueMax time.Duration) {
-	if v.ID == "" || v.Status == GatewayTaskUnknown || v.Status == GatewayTaskRefused {
+	if v.ID == "" || v.Status == GatewayTaskRefused {
 		return
 	}
 	now := s.nowMS()
 	qMaxMS := queueMax.Milliseconds()
 	in, out := int64(v.InputTokens), int64(v.OutputTokens)
-	var runningAt int64
-	if err := s.db.W.QueryRowContext(ctx, `UPDATE gateway_tasks SET status = ?, polled_at = ?,
-		running_at = CASE
-			WHEN ? = 'running' AND running_at = 0 THEN
-				CASE WHEN created_at > 0 AND ? > 0 THEN min(?, created_at + ?) ELSE ? END
-			WHEN ? = 'running' AND created_at > 0 AND ? > 0 THEN
-				min(running_at, ?, created_at + ?)
-			ELSE running_at
-		END,
-		grew_at = CASE WHEN ? + ? > input_tokens + output_tokens THEN ? ELSE grew_at END,
-		input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?
-		RETURNING running_at`,
-		v.Status, now,
-		v.Status, qMaxMS, now, qMaxMS, now,
-		v.Status, qMaxMS, now, qMaxMS,
-		in, out, now, in, out, v.ID).Scan(&runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		s.log.WarnContext(ctx, "gateway audit: note the task's progress", "task", v.ID, "err", err)
+	var createdAt, runningAt int64
+	if v.Status == "" || v.Status == GatewayTaskUnknown {
+		// Still stamp polled_at and return created_at/running_at without
+		// clobbering a previously observed status (e.g. "running"), so the
+		// runner always gets server-measured task/running ages even if the
+		// gateway literally reports "unknown" or "".
+		if err := s.db.W.QueryRowContext(ctx, `UPDATE gateway_tasks SET polled_at = ? WHERE task_id = ? RETURNING created_at, running_at`,
+			now, v.ID).Scan(&createdAt, &runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "gateway audit: read task timestamps", "task", v.ID, "err", err)
+		}
+	} else {
+		if err := s.db.W.QueryRowContext(ctx, `UPDATE gateway_tasks SET status = ?, polled_at = ?,
+			running_at = CASE
+				WHEN ? = 'running' AND running_at = 0 THEN
+					CASE WHEN created_at > 0 AND ? > 0 THEN min(?, created_at + ?) ELSE ? END
+				WHEN ? = 'running' AND created_at > 0 AND ? > 0 THEN
+					min(running_at, ?, created_at + ?)
+				ELSE running_at
+			END,
+			grew_at = CASE WHEN ? + ? > input_tokens + output_tokens THEN ? ELSE grew_at END,
+			input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?
+			RETURNING created_at, running_at`,
+			v.Status, now,
+			v.Status, qMaxMS, now, qMaxMS, now,
+			v.Status, qMaxMS, now, qMaxMS,
+			in, out, now, in, out, v.ID).Scan(&createdAt, &runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "gateway audit: note the task's progress", "task", v.ID, "err", err)
+		}
+	}
+	v.ServerNow = now
+	if createdAt > 0 {
+		v.CreatedAt = createdAt
 	}
 	if runningAt > 0 {
 		v.RunningAt = runningAt
@@ -1814,9 +1835,15 @@ func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, task
 			unreachCount: n,
 		}
 	}
-	if taskID != "" && !isGatewayTerminalStatus(status) && polledAt > 0 {
-		if staleDur := time.Duration(nowMS-polledAt) * time.Millisecond; staleDur >= gatewayPollStaleAfter {
-			return gatewayJobClassification{class: gwJobSilentPoll, dur: staleDur}
+	if taskID != "" && (!isGatewayTerminalStatus(status) || status == GatewayTaskCancelled) {
+		lastAt := polledAt
+		if lastAt <= 0 && status == GatewayTaskCancelled {
+			lastAt = createdAt
+		}
+		if lastAt > 0 {
+			if staleDur := time.Duration(nowMS-lastAt) * time.Millisecond; staleDur >= gatewayPollStaleAfter {
+				return gatewayJobClassification{class: gwJobSilentPoll, dur: staleDur}
+			}
 		}
 	}
 	if status == "queued" {
@@ -1835,14 +1862,14 @@ func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, task
 				return gatewayJobClassification{class: gwJobRunningStalled, dur: runDur, runMax: runMax}
 			}
 		}
-	} else if taskID != "" && status != "" && !isGatewayTerminalStatus(status) {
-		// Unrecognized non-terminal gateway status (e.g. "paused", mapped to
-		// GatewayTaskUnknown for the runner while stored raw in gateway_tasks):
-		// still bound by GatewayRunMax so it cannot bypass stall recovery for
-		// the full 4h10m job deadline (Audit #5892.2).
-		since := runningAt
-		if since <= 0 {
-			since = createdAt
+	} else if taskID != "" && !isGatewayTerminalStatus(status) {
+		// Unrecognized or empty non-terminal gateway status (e.g. "paused",
+		// mapped to GatewayTaskUnknown for the runner while stored raw in
+		// gateway_tasks): still bound by GatewayRunMax so it cannot bypass
+		// stall recovery for the full 4h10m job deadline (Audit #5892.2).
+		since := createdAt
+		if runningAt > 0 {
+			since = gatewayEffectiveRunningAt(nowMS, createdAt, runningAt, gatewayQueueMaxForJob(queueMaxSecs))
 		}
 		if since > 0 {
 			runDur := time.Duration(nowMS-since) * time.Millisecond

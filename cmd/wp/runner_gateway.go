@@ -93,6 +93,8 @@ type gatewayPollState struct {
 	sent         int
 	queuedSince  time.Time
 	runningSince time.Time
+	taskSince    time.Time
+	savedAt      time.Time
 	startedAt    time.Time
 }
 
@@ -106,33 +108,69 @@ type gatewayTaskView struct {
 	ErrorKind    string          `json:"error_kind"`
 	Error        string          `json:"error"`
 	RetryAfter   int             `json:"retry_after"`
+	ServerNow    int64           `json:"server_now,omitempty"`
+	CreatedAt    int64           `json:"created_at,omitempty"`
 	RunningAt    int64           `json:"running_at,omitempty"`
 	InputTokens  int64           `json:"input_tokens"`
 	OutputTokens int64           `json:"output_tokens"`
 	CostUSD      float64         `json:"cost_usd"`
 }
 
-// effectiveGatewayRunningSince resolves the conservative earliest known start
-// of a gateway task's running phase from all available clocks:
-//   - the runner's already-observed runningSince (including checkpoint state),
-//   - the server's persisted RunningAt (clamped to now against clock skew),
-//   - queuedSince + queueMax once past that bound (protecting queued->running
-//     transitions across downtime even against older servers),
-//   - now if none of the above apply yet.
-func effectiveGatewayRunningSince(now, runningSince, queuedSince time.Time, serverRunningAtMS int64, queueMax time.Duration) time.Time {
-	best := runningSince
-	if serverRunningAtMS > 0 {
-		srv := time.UnixMilli(serverRunningAtMS)
-		if srv.After(now) {
-			srv = now
-		}
-		if best.IsZero() || srv.Before(best) {
-			best = srv
-		}
+// serverTimestampAsLocal converts a server-clock Unix-millisecond timestamp
+// (such as view.RunningAt or view.CreatedAt) into the runner's local clock
+// domain using the elapsed duration measured purely on the server's clock
+// (serverNowMS - serverTSMS). This eliminates cross-machine clock skew in
+// both directions: a runner clock ahead of the server never inflates elapsed
+// time into false cancellations, and a runner clock behind the server never
+// loses elapsed time. Returns zero if either timestamp is unset.
+func serverTimestampAsLocal(now time.Time, serverNowMS, serverTSMS int64) time.Time {
+	if serverNowMS <= 0 || serverTSMS <= 0 {
+		return time.Time{}
 	}
-	if !queuedSince.IsZero() && queueMax > 0 {
-		if est := queuedSince.Add(queueMax); !est.After(now) && (best.IsZero() || est.Before(best)) {
-			best = est
+	elapsedMS := serverNowMS - serverTSMS
+	if elapsedMS < 0 {
+		elapsedMS = 0
+	}
+	return now.Add(-time.Duration(elapsedMS) * time.Millisecond)
+}
+
+// effectiveGatewayTaskSince resolves the conservative earliest known start of
+// the current gateway task in the runner's local clock domain from the
+// runner's own taskSince and the server's elapsed task age (ServerNow - CreatedAt).
+func effectiveGatewayTaskSince(now, taskSince time.Time, serverNowMS, serverCreatedAtMS int64) time.Time {
+	best := taskSince
+	if srv := serverTimestampAsLocal(now, serverNowMS, serverCreatedAtMS); !srv.IsZero() && (best.IsZero() || srv.Before(best)) {
+		best = srv
+	}
+	if best.IsZero() {
+		return now
+	}
+	return best
+}
+
+// effectiveGatewayRunningSince resolves the conservative earliest known start
+// of a gateway task's running phase in the runner's local clock domain from
+// all available evidence:
+//   - the runner's already-observed runningSince (including checkpoint state),
+//   - the server's persisted RunningAt converted via server-clock elapsed
+//     duration (ServerNow - RunningAt), avoiding cross-machine clock skew,
+//   - queuedSince + queueMax (or taskSince / server CreatedAt + queueMax) once
+//     past that bound, protecting queued->running transitions across downtime
+//     even against older servers,
+//   - now if none of the above apply yet.
+func effectiveGatewayRunningSince(now, runningSince, queuedSince, taskSince time.Time, serverNowMS, serverRunningAtMS, serverCreatedAtMS int64, queueMax time.Duration) time.Time {
+	best := runningSince
+	if srv := serverTimestampAsLocal(now, serverNowMS, serverRunningAtMS); !srv.IsZero() && (best.IsZero() || srv.Before(best)) {
+		best = srv
+	}
+	if queueMax > 0 {
+		srvCreated := serverTimestampAsLocal(now, serverNowMS, serverCreatedAtMS)
+		for _, qStart := range []time.Time{queuedSince, taskSince, srvCreated} {
+			if !qStart.IsZero() {
+				if est := qStart.Add(queueMax); !est.After(now) && (best.IsZero() || est.Before(best)) {
+					best = est
+				}
+			}
 		}
 	}
 	if best.IsZero() {
@@ -151,7 +189,7 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 		changed:   changed,
 		prompt:    in.Prompt,
 		result:    result,
-		startedAt: time.Now(),
+		startedAt: p.clock(),
 	})
 }
 
@@ -184,7 +222,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		}
 		return outcome{State: "failed", Error: fmt.Sprintf(format, a...), Result: result}
 	}
-	saveCheckpoint := func(view *gatewayTaskView, sent int, queuedSince, runningSince time.Time) outcome {
+	saveCheckpoint := func(view *gatewayTaskView, sent int, queuedSince, runningSince, taskSince time.Time) outcome {
 		var runs []helperRun
 		var leads []panelLead
 		var helperSessionIDs []string
@@ -214,6 +252,10 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			// not use so they are never persisted unnecessarily on disk.
 			cpJob := *run.claimed
 			cpJob.Token, cpJob.Sandbox, cpJob.Sessions = "", nil, nil
+			cpStartedAt := st.startedAt
+			if cpStartedAt.IsZero() && !st.savedAt.IsZero() {
+				cpStartedAt = st.savedAt
+			}
 			run.job.checkpoint = &gatewayCheckpoint{
 				Job:              cpJob,
 				Lane:             run.job.lane,
@@ -228,7 +270,8 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				Sent:             sent,
 				QueuedSince:      queuedSince,
 				RunningSince:     runningSince,
-				StartedAt:        st.startedAt,
+				TaskSince:        taskSince,
+				StartedAt:        cpStartedAt,
 				HelperRuns:       runs,
 				HelperSessionIDs: helperSessionIDs,
 				HelperLimitHit:   helperLimitHit,
@@ -321,9 +364,27 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			view = st.view
 			queuedSince = st.queuedSince
 			runningSince = st.runningSince
-			taskSince = st.startedAt
+			taskSince = st.taskSince
 			if taskSince.IsZero() {
-				taskSince = p.clock()
+				// Legacy checkpoint without TaskSince: recover the earliest
+				// known task-scoped timestamp (queuedSince, runningSince,
+				// savedAt), and only fall back to job StartedAt (which
+				// includes clone/pack/upload time) when no task-scoped
+				// timestamp exists and sent == 0. When all local timestamps
+				// are zero, leave taskSince zero until the first poll so a
+				// server reporting CreatedAt + ServerNow supplies the true
+				// task age.
+				for _, cand := range []time.Time{st.queuedSince, st.runningSince, st.savedAt} {
+					if !cand.IsZero() && (taskSince.IsZero() || cand.Before(taskSince)) {
+						taskSince = cand
+					}
+				}
+				if taskSince.IsZero() && st.sent == 0 && !st.startedAt.IsZero() {
+					taskSince = st.startedAt
+				}
+			}
+			if view.Status == "queued" && queuedSince.IsZero() && runningSince.IsZero() && !taskSince.IsZero() {
+				queuedSince = taskSince
 			}
 			resuming = false
 		} else {
@@ -363,18 +424,19 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				}
 			}
 			fmt.Fprintf(run.out, "The gateway took the audit as task %s (%s)\n", view.ID, view.Status)
-			taskSince = p.clock()
+			now := p.clock()
+			taskSince = effectiveGatewayTaskSince(now, time.Time{}, view.ServerNow, view.CreatedAt)
 			switch view.Status {
 			case "queued":
 				queuedSince = taskSince
 			case "running":
-				runningSince = effectiveGatewayRunningSince(taskSince, time.Time{}, time.Time{}, view.RunningAt, queueMax)
+				runningSince = effectiveGatewayRunningSince(now, time.Time{}, time.Time{}, taskSince, view.ServerNow, view.RunningAt, view.CreatedAt, queueMax)
 			}
 		}
 
 		cancelStalled := func(ran time.Duration) outcome {
 			if !p.leaveHandoffReady(run.job) {
-				return saveCheckpoint(view, sent, queuedSince, runningSince)
+				return saveCheckpoint(view, sent, queuedSince, runningSince, taskSince)
 			}
 			p.logf("Job #%d: gateway task %s cancelled after running for %s without finishing", run.id, view.ID, ran.Round(time.Second))
 			p.gatewayCancel(run)
@@ -382,7 +444,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		}
 		cancelQueued := func(waited time.Duration) outcome {
 			if !p.leaveHandoffReady(run.job) {
-				return saveCheckpoint(view, sent, queuedSince, runningSince)
+				return saveCheckpoint(view, sent, queuedSince, runningSince, taskSince)
 			}
 			p.logf("Job #%d: gateway task %s cancelled after staying queued for %s", run.id, view.ID, waited.Round(time.Second))
 			p.gatewayCancel(run)
@@ -419,7 +481,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		pollStep:
 			if ctx.Err() != nil {
 				if !p.leaveHandoffReady(run.job) {
-					return saveCheckpoint(view, sent, queuedSince, runningSince)
+					return saveCheckpoint(view, sent, queuedSince, runningSince, taskSince)
 				}
 				if out, ok := ended(view); ok {
 					return out
@@ -429,7 +491,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			if err := p.c.callInto(ctx, "GET", path, nil, &next); err != nil {
 				if ctx.Err() != nil {
 					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningSince)
+						return saveCheckpoint(view, sent, queuedSince, runningSince, taskSince)
 					}
 					if out, ok := ended(view); ok {
 						return out
@@ -438,7 +500,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				var ae *apiError
 				if errors.As(err, &ae) && ae.status >= 400 && ae.status < 500 {
 					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningSince)
+						return saveCheckpoint(view, sent, queuedSince, runningSince, taskSince)
 					}
 					return failed("Waypoint no longer knows the audit's task: %v", err)
 				}
@@ -448,7 +510,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				}
 				if detail, failNow := misses.missed(now, err.Error()); failNow {
 					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningSince)
+						return saveCheckpoint(view, sent, queuedSince, runningSince, taskSince)
 					}
 					p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
 					p.gatewayCancel(run)
@@ -469,7 +531,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				}
 				if detail, failNow := misses.missed(now, orStr(view.Error, view.ErrorKind)); failNow {
 					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningSince)
+						return saveCheckpoint(view, sent, queuedSince, runningSince, taskSince)
 					}
 					p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
 					p.gatewayCancel(run)
@@ -479,19 +541,25 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			}
 			now := p.clock()
 			misses.answered(now)
+			taskSince = effectiveGatewayTaskSince(now, taskSince, view.ServerNow, view.CreatedAt)
 			if view.Status != said && (view.Status == "queued" || view.Status == "running") {
 				fmt.Fprintf(run.out, "Task %s is %s\n", view.ID, view.Status)
 				said = view.Status
 			}
 			switch view.Status {
 			case "running":
-				runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, view.RunningAt, queueMax)
+				runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, taskSince, view.ServerNow, view.RunningAt, view.CreatedAt, queueMax)
 				queuedSince = time.Time{}
 				if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
 					return cancelStalled(ran)
 				}
 			case "queued":
-				if queuedSince.IsZero() {
+				if runningSince.IsZero() {
+					queuedSince = effectiveGatewayTaskSince(now, queuedSince, view.ServerNow, view.CreatedAt)
+					if !taskSince.IsZero() && taskSince.Before(queuedSince) {
+						queuedSince = taskSince
+					}
+				} else if queuedSince.IsZero() {
 					queuedSince = now
 				}
 				if !runningSince.IsZero() {
@@ -508,10 +576,11 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				// above, but must still obey the queue/running stall watchdogs
 				// so a paused or unrecognized task cannot hang until the outer
 				// 4h10m job timeout or drift past queueMax+runMax (Audit #5892.2,
-				// #5892.5).
+				// #5892.5, #5915.2).
+				hasServerRunning := !serverTimestampAsLocal(now, view.ServerNow, view.RunningAt).IsZero()
 				switch {
-				case !runningSince.IsZero() || view.RunningAt > 0:
-					runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, view.RunningAt, queueMax)
+				case !runningSince.IsZero() || hasServerRunning:
+					runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, taskSince, view.ServerNow, view.RunningAt, view.CreatedAt, queueMax)
 					queuedSince = time.Time{}
 					if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
 						return cancelStalled(ran)
@@ -521,9 +590,6 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 						return cancelQueued(waited)
 					}
 				default:
-					if taskSince.IsZero() {
-						taskSince = now
-					}
 					if ran := now.Sub(taskSince); runMax > 0 && ran >= runMax {
 						return cancelStalled(ran)
 					}
@@ -531,7 +597,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			}
 		}
 		if !p.leaveHandoffReady(run.job) {
-			return saveCheckpoint(view, sent, queuedSince, runningSince)
+			return saveCheckpoint(view, sent, queuedSince, runningSince, taskSince)
 		}
 		switch {
 		case view.Status == "succeeded" && len(view.JSON) > gatewayJSONMax:
