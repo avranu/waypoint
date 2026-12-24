@@ -387,10 +387,9 @@ func spansConflict(a, b lineSpan) bool {
 // file), old-side base-file line ranges are compared directly. When the two
 // PRs' diffs were taken against different base blobs (the base branch moved
 // earlier in the file between their merge bases), raw line numbers are offset
-// and cannot be trusted directly; in that case hunks are matched by shared
-// changed/bordering lines instead so shifted edits to the same code are caught
-// without falsely flagging unrelated code at coincident line numbers. Lines
-// neither side removed only match when both insert between the same lines.
+// and cannot be trusted directly; in that case two hunks are compared only if
+// their base-file text lines up (see alignedSpans), which gives the offset.
+// Files both PRs leave with the same content never conflict.
 // Pure Go, zero external git exec.
 func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
 	filesA := parseDiffFiles(diffA)
@@ -418,8 +417,13 @@ func DetectHunkConflicts(diffA, diffB string) []HunkConflict {
 }
 
 func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, bool) {
-	// Binary files cannot be 3-way merged by git, so both PRs touching the same
-	// binary file (or converting between binary and text) is always a conflict
+	// Both sides leaving the same content (or both deleting the file) merges
+	// cleanly, binary or not (c11810).
+	if fa.newBlob != "" && fb.newBlob != "" && blobsCompatible(fa.newBlob, fb.newBlob) {
+		return HunkConflict{}, false
+	}
+	// Binary files cannot be 3-way merged by git, so different changes to the
+	// same binary file (or converting between binary and text) always conflict
 	// even though unified diffs emit no @@ hunks for binary payloads (c11695).
 	if fa.binary || fb.binary {
 		return HunkConflict{
@@ -439,7 +443,7 @@ func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, b
 								Path:    path,
 								RangeA:  sa.label(),
 								RangeB:  sb.label(),
-								Overlap: sa.start <= sb.end && sb.start <= sa.end,
+								Overlap: spansIntersect(sa, sb),
 							}, true
 						}
 					}
@@ -449,25 +453,29 @@ func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, b
 		return HunkConflict{}, false
 	}
 	// Different base blobs: line numbers may be shifted by intervening commits
-	// on the base branch. Match hunks that edit/remove the same distinctive
-	// source lines or insert at the same spot.
+	// on the base branch.
 	for _, ha := range fa.hunks {
-		if len(ha.anchors) == 0 {
-			continue
-		}
 		for _, hb := range fb.hunks {
-			overlap, matched := hunkAnchorsConflict(ha, hb)
-			if matched {
+			sa, sb, offset, ok := alignedSpans(ha, hb)
+			if ok {
 				return HunkConflict{
 					Path:    path,
-					RangeA:  ha.rangeLabel(),
-					RangeB:  hb.rangeLabel(),
-					Overlap: overlap,
+					RangeA:  sa.label(),
+					RangeB:  sb.label(),
+					Overlap: spansIntersect(sa, sb.shift(offset)),
 				}, true
 			}
 		}
 	}
 	return HunkConflict{}, false
+}
+
+func spansIntersect(a, b lineSpan) bool {
+	return a.start <= b.end && b.start <= a.end
+}
+
+func (s lineSpan) shift(by int) lineSpan {
+	return lineSpan{start: s.start + by, end: s.end + by}
 }
 
 func blobsCompatible(a, b string) bool {
@@ -493,28 +501,32 @@ func isZeroBlob(s string) bool {
 	return true
 }
 
-func parseIndexOldBlob(line string) string {
-	// index <old>..<new>[ <mode>]
-	rest := strings.TrimPrefix(line, "index ")
+// parseIndexBlobs reads "index <old>..<new>[ <mode>]"; a side that isn't a hex
+// hash comes back as "".
+func parseIndexBlobs(line string) (oldBlob, newBlob string) {
+	rest := strings.TrimPrefix(strings.TrimRight(line, "\r"), "index ")
 	if sp := strings.IndexByte(rest, ' '); sp >= 0 {
 		rest = rest[:sp]
 	}
-	oldBlob, _, ok := strings.Cut(rest, "..")
+	oldBlob, newBlob, ok := strings.Cut(rest, "..")
 	if !ok {
-		return ""
+		return "", ""
 	}
-	oldBlob = strings.ToLower(strings.TrimSpace(oldBlob))
-	if !isHex(oldBlob) {
-		return ""
+	blob := func(s string) string {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if !isHex(s) {
+			return ""
+		}
+		return s
 	}
-	return oldBlob
+	return blob(oldBlob), blob(newBlob)
 }
 
 // distinctiveAnchor returns a normalized non-trivial source line suitable for
-// matching shifted hunks across different merge bases, or "" for boilerplate/short
-// lines (braces, blank lines, bare returns).
+// telling one place in a file from another, or "" for boilerplate/short lines
+// (braces, blank lines, bare returns).
 func distinctiveAnchor(line string) string {
-	s := strings.Join(strings.Fields(line), " ")
+	s := normalizeLine(line)
 	if len(s) < 10 {
 		return ""
 	}
@@ -525,59 +537,73 @@ func distinctiveAnchor(line string) string {
 	return s
 }
 
-func hunkAnchorsConflict(a, b parsedHunk) (overlap, matched bool) {
-	sharedTotal, removedSide := 0, false
-	for line, aRemoved := range a.anchors {
-		bRemoved, ok := b.anchors[line]
-		if !ok {
+func normalizeLine(line string) string {
+	return strings.Join(strings.Fields(line), " ")
+}
+
+// alignedSpans places two hunks taken from different base blobs against each
+// other and reports a pair of changes that meet. No single line, or few lines
+// around a change, identify a place: similar functions repeat them (c10949,
+// 5934.1, 5978.1). So the hunks' whole base-side texts must agree wherever
+// they cover each other, over at least hunkProximity lines. offset is what to
+// add to b's line numbers to get a's.
+//
+// A base commit that edited the shared lines between the two merge bases hides
+// the pair from this check; the forge's mergeable state still reports it.
+func alignedSpans(a, b parsedHunk) (sa, sb lineSpan, offset int, ok bool) {
+	minCover := max(min(hunkProximity, len(a.old), len(b.old)), 1)
+	// a.old[i] lies against b.old[i-k].
+	for k := minCover - len(b.old); k <= len(a.old)-minCover; k++ {
+		lo, hi := max(k, 0), min(len(a.old), len(b.old)+k)
+		if !slices.Equal(a.old[lo:hi], b.old[lo-k:hi-k]) {
 			continue
 		}
-		sharedTotal++
-		if aRemoved && bRemoved {
-			return true, true
+		// Hunks starting on the same line of the same text have the same
+		// heading (the enclosing function git names after "@@").
+		if k == 0 && a.section != "" && b.section != "" && a.section != b.section {
+			continue
 		}
-		removedSide = removedSide || aRemoved || bRemoved
-	}
-	// One side removing a line that borders the other hunk needs a second
-	// shared line, so a single repeated `defer rows.Close()` in unrelated
-	// functions never conflicts (c10949).
-	if removedSide && sharedTotal >= 2 {
-		return true, true
-	}
-	// Context alone repeats across unrelated functions (5934.1), so pure
-	// insertions on both sides must sit between the same lines (c11695).
-	for gap := range a.gaps {
-		if b.gaps[gap] {
-			return true, true
+		// The top of a file is one place whatever it holds. Elsewhere the
+		// shared text needs two distinctive lines, or one that both remove.
+		distinctive := 0
+		if k == 0 && a.first == 1 && b.first == 1 {
+			distinctive = 2
+		}
+		for i := lo; i < hi; i++ {
+			if distinctiveAnchor(a.old[i]) != "" {
+				distinctive++
+				if a.removed[i] && b.removed[i-k] {
+					distinctive++
+				}
+			}
+		}
+		if distinctive < 2 {
+			continue
+		}
+		offset = a.first + k - b.first
+		for _, sa := range a.spans {
+			for _, sb := range b.spans {
+				if spansConflict(sa, sb.shift(offset)) {
+					return sa, sb, offset, true
+				}
+			}
 		}
 	}
-	return false, false
+	return lineSpan{}, lineSpan{}, 0, false
 }
 
+// parsedHunk is one hunk seen from the base file.
 type parsedHunk struct {
-	spans   []lineSpan
-	anchors map[string]bool // distinctive line -> true if removed, false if adjacent context
-	gaps    map[string]bool // where a pure insertion sits: see hunkScan.recordGap
-}
-
-func (h parsedHunk) rangeLabel() string {
-	if len(h.spans) == 0 {
-		return "L0"
-	}
-	lo, hi := h.spans[0].start, h.spans[0].end
-	for _, sp := range h.spans[1:] {
-		if sp.start < lo {
-			lo = sp.start
-		}
-		if sp.end > hi {
-			hi = sp.end
-		}
-	}
-	return lineSpan{start: lo, end: hi}.label()
+	spans   []lineSpan // what it changes
+	first   int        // base-file number of old[0]
+	old     []string   // its context and removed lines, whitespace-normalized
+	removed []bool     // which of old it removes
+	section string     // the heading after the closing "@@"
 }
 
 type parsedDiffFile struct {
 	oldBlob string
+	newBlob string
 	binary  bool
 	hunks   []parsedHunk
 }
@@ -585,95 +611,57 @@ type parsedDiffFile struct {
 // hunkScan follows one hunk's body and collects the base-file line spans it
 // changes: each run of removed and added lines between context lines is one
 // span. A run that removes lines spans them; a run that only adds spans the base
-// line it adds after (0 at the top of a file, or in a new one). It also tracks
-// distinctive removed and change-bordering context lines for cross-base matching.
+// line it adds after (0 at the top of a file, or in a new one). It also keeps
+// the hunk's base-side text for cross-base matching.
 type hunkScan struct {
-	open        bool
-	header      lineSpan // the hunk's whole old-side range, context included
-	next        int      // base-file number of the next context or removed line
-	inRun       bool
-	runRemoves  bool
-	run         lineSpan
-	found       []lineSpan
-	anchors     map[string]bool
-	prevContext [2]string // last two context lines seen before a change run ([0]=older, [1]=immediate)
-	before      [2]string // last two base-file lines, context or removed
-	gaps        map[string]bool
-	afterChange int // remaining bordering context lines to record after a change run
+	open       bool
+	header     lineSpan // the hunk's whole old-side range, context included
+	first      int      // base-file number of the first body line
+	next       int      // base-file number of the next context or removed line
+	section    string
+	inRun      bool
+	runRemoves bool
+	run        lineSpan
+	found      []lineSpan
+	old        []string
+	gone       []bool
 }
 
-func (h *hunkScan) recordAnchor(text string, removed bool) {
-	key := distinctiveAnchor(text)
-	if key == "" {
-		return
+// newHunkScan starts a scan of the hunk whose header line is given.
+func newHunkScan(header string) (hunkScan, bool) {
+	sp, ok := parseHunkOldSpan(header)
+	if !ok {
+		return hunkScan{}, false
 	}
-	if h.anchors == nil {
-		h.anchors = map[string]bool{}
+	// "-N,0" adds after base line N; otherwise N is the first body line.
+	first := sp.start
+	if oldCount, _ := hunkBodyCounts(header); oldCount == 0 {
+		first++
 	}
-	if removed || !h.anchors[key] {
-		h.anchors[key] = removed
-	}
+	_, section, _ := strings.Cut(strings.TrimPrefix(header, "@@"), "@@")
+	return hunkScan{open: true, header: sp, first: first, next: first, section: normalizeLine(section)}, true
 }
 
-func (h *hunkScan) flushPrevContext() {
-	for i := range h.prevContext {
-		if h.prevContext[i] != "" {
-			h.recordAnchor(h.prevContext[i], false)
-			h.prevContext[i] = ""
-		}
-	}
-}
-
-// recordGap notes the spot of a pure insertion: the two base-file lines before
-// it and the one after. Fewer than two distinctive lines identify no spot.
-func (h *hunkScan) recordGap(after string) {
-	lines := []string{h.before[0], h.before[1], after}
-	distinctive := 0
-	for i, l := range lines {
-		if distinctiveAnchor(l) != "" {
-			distinctive++
-		}
-		lines[i] = strings.Join(strings.Fields(l), " ")
-	}
-	if distinctive < 2 {
-		return
-	}
-	if h.gaps == nil {
-		h.gaps = map[string]bool{}
-	}
-	h.gaps[strings.Join(lines, "\n")] = true
-}
-
-// endRun closes the current change run; after is the base-file line that
-// follows it, "" at the end of the hunk.
-func (h *hunkScan) endRun(after string) {
+// endRun closes the current change run.
+func (h *hunkScan) endRun() {
 	if h.inRun {
-		if !h.runRemoves {
-			h.recordGap(after)
-		}
 		h.found = append(h.found, h.run)
-		h.afterChange = 2
 	}
 	h.inRun, h.runRemoves = false, false
 }
 
-func (h *hunkScan) context(text string) {
-	h.endRun(text)
-	if h.afterChange > 0 {
-		h.recordAnchor(text, false)
-		h.afterChange--
-	}
-	h.prevContext[0] = h.prevContext[1]
-	h.prevContext[1] = text
-	h.before = [2]string{h.before[1], text}
+func (h *hunkScan) keep(text string, removed bool) {
+	h.old = append(h.old, normalizeLine(text))
+	h.gone = append(h.gone, removed)
 	h.next++
 }
 
+func (h *hunkScan) context(text string) {
+	h.endRun()
+	h.keep(text, false)
+}
+
 func (h *hunkScan) removed(text string) {
-	if !h.inRun {
-		h.flushPrevContext()
-	}
-	h.recordAnchor(text, true)
 	switch {
 	case !h.inRun || !h.runRemoves:
 		h.run = lineSpan{start: h.next, end: h.next}
@@ -681,44 +669,38 @@ func (h *hunkScan) removed(text string) {
 		h.run.end = h.next
 	}
 	h.inRun, h.runRemoves = true, true
-	h.before = [2]string{h.before[1], text}
-	h.next++
+	h.keep(text, true)
 }
 
 func (h *hunkScan) added() {
 	if !h.inRun {
-		h.flushPrevContext()
 		at := max(h.next-1, 0)
 		h.inRun, h.run = true, lineSpan{start: at, end: at}
 	}
 }
 
-// spans is what the hunk changed. A hunk whose body never came (a diff cut off
+// hunk is what the scan found. A hunk whose body never came (a diff cut off
 // at its header) is taken to change its whole range: missing a real conflict is
 // worse than reporting a near one.
-func (h *hunkScan) spans() []lineSpan {
-	h.endRun("")
-	if len(h.found) == 0 {
-		return []lineSpan{h.header}
+func (h *hunkScan) hunk() parsedHunk {
+	h.endRun()
+	spans := h.found
+	if len(spans) == 0 {
+		spans = []lineSpan{h.header}
 	}
-	return h.found
+	return parsedHunk{spans: spans, first: h.first, old: h.old, removed: h.gone, section: h.section}
 }
 
 // scanHunkText parses a single unified-diff hunk (starting with "@@ ...") using
 // the exact same hunkScan rules as parseDiffFiles, so diff trimming and conflict
-// detection agree on both line spans and cross-base anchors (c11098).
+// detection agree on both line spans and cross-base matching (c11098).
 func scanHunkText(text string) parsedHunk {
 	head, body, hasBody := strings.Cut(text, "\n")
-	sp, ok := parseHunkOldSpan(head)
+	hs, ok := newHunkScan(head)
 	if !ok {
 		return parsedHunk{}
 	}
 	oldLeft, newLeft := hunkBodyCounts(head)
-	first := sp.start
-	if oldLeft == 0 {
-		first++
-	}
-	hs := hunkScan{open: true, header: sp, next: first}
 	if hasBody {
 		for line := range strings.SplitSeq(body, "\n") {
 			if oldLeft <= 0 && newLeft <= 0 {
@@ -745,12 +727,7 @@ func scanHunkText(text string) parsedHunk {
 			}
 		}
 	}
-	spans := hs.spans() // ends the last run, which may record a gap
-	return parsedHunk{
-		spans:   spans,
-		anchors: hs.anchors,
-		gaps:    hs.gaps,
-	}
+	return hs.hunk()
 }
 
 // parseDiffHunks maps each file of a unified diff to the base-file line spans
@@ -766,28 +743,23 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 	return out
 }
 
-// parseDiffFiles parses each file of a unified diff into its optional base blob
-// hash (from git "index" headers), binary flag, and changed hunks. It counts
+// parseDiffFiles parses each file of a unified diff into its optional blob
+// hashes (from git "index" headers), binary flag, and changed hunks. It counts
 // every hunk's body off against its header, so a changed line that itself
 // starts "--- " or "+++ " (a removed SQL comment, an added "++ ..." line) is
 // never read as the header of another file.
 func parseDiffFiles(diff string) map[string]parsedDiffFile {
 	out := map[string]parsedDiffFile{}
-	var curFile, curDiffPath, curOldBlob string
+	var curFile, curDiffPath, curOldBlob, curNewBlob string
 	oldLeft, newLeft := 0, 0 // lines of the current hunk's body still to come
 	var hunk hunkScan
 	closeHunk := func() {
 		if hunk.open && curFile != "" {
 			f := out[curFile]
-			if f.oldBlob == "" && curOldBlob != "" {
-				f.oldBlob = curOldBlob
+			if f.oldBlob == "" {
+				f.oldBlob, f.newBlob = curOldBlob, curNewBlob
 			}
-			spans := hunk.spans() // ends the last run, which may record a gap
-			f.hunks = append(f.hunks, parsedHunk{
-				spans:   spans,
-				anchors: hunk.anchors,
-				gaps:    hunk.gaps,
-			})
+			f.hunks = append(f.hunks, hunk.hunk())
 			out[curFile] = f
 		}
 		hunk = hunkScan{}
@@ -800,8 +772,8 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			return
 		}
 		f := out[p]
-		if f.oldBlob == "" && curOldBlob != "" {
-			f.oldBlob = curOldBlob
+		if f.oldBlob == "" {
+			f.oldBlob, f.newBlob = curOldBlob, curNewBlob
 		}
 		f.binary = true
 		out[p] = f
@@ -845,7 +817,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			// curDiffPath serves as the fallback path for binary patches.
 			curFile = ""
 			curDiffPath = parseDiffGitHeaderPath(line)
-			curOldBlob = ""
+			curOldBlob, curNewBlob = "", ""
 		case strings.HasPrefix(line, "rename to "):
 			if curFile == "" {
 				if p := diffSidePath(line[len("rename to "):], ""); p != "" {
@@ -854,7 +826,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			}
 		case strings.HasPrefix(line, "index "):
 			if curFile == "" {
-				curOldBlob = parseIndexOldBlob(line)
+				curOldBlob, curNewBlob = parseIndexBlobs(line)
 			}
 		case strings.HasPrefix(line, "Binary files "):
 			if p, ok := parseBinaryFilesLine(line); ok {
@@ -870,17 +842,12 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 				curFile = p
 			}
 		case strings.HasPrefix(line, "@@ "):
-			sp, ok := parseHunkOldSpan(line)
+			hs, ok := newHunkScan(line)
 			if !ok {
 				continue
 			}
 			oldLeft, newLeft = hunkBodyCounts(line)
-			// "-N,0" adds after base line N; otherwise N is the first body line.
-			first := sp.start
-			if oldLeft == 0 {
-				first++
-			}
-			hunk = hunkScan{open: true, header: sp, next: first}
+			hunk = hs
 			if oldLeft == 0 && newLeft == 0 {
 				closeHunk()
 			}

@@ -804,50 +804,18 @@ func (h *diffHunk) markConflicting(selfBlob string, otherFile parsedDiffFile) {
 		h.markConflictingBySpan(otherSpans)
 		return
 	}
-	// Different base blobs: match using hunkAnchorsConflict just like
-	// detectFileHunkConflict, and focus on the first shared anchor line.
+	// Different base blobs: match using alignedSpans just like
+	// detectFileHunkConflict, which also says where in this hunk they meet.
 	selfHunk := scanHunkText(h.text)
-	if len(selfHunk.anchors) == 0 {
-		return
-	}
-	var matchedHunk *parsedHunk
-	for i := range otherFile.hunks {
-		if _, matched := hunkAnchorsConflict(selfHunk, otherFile.hunks[i]); matched {
-			matchedHunk = &otherFile.hunks[i]
-			break
-		}
-	}
-	if matchedHunk == nil {
-		return
-	}
-	h.hot = true
-	head, _, _ := strings.Cut(h.text, "\n")
-	firstAny := -1
-	for off := len(head) + 1; off < len(h.text); {
-		end := strings.IndexByte(h.text[off:], '\n')
-		if end < 0 {
-			end = len(h.text)
-		} else {
-			end += off
-		}
-		line := h.text[off:end]
-		if len(line) > 1 && (line[0] == '-' || line[0] == ' ') {
-			if key := distinctiveAnchor(line[1:]); key != "" {
-				if otherRemoved, ok := matchedHunk.anchors[key]; ok {
-					if line[0] == '-' && otherRemoved {
-						h.focus = off
-						return
-					}
-					if firstAny < 0 {
-						firstAny = off
-					}
-				}
+	for _, oh := range otherFile.hunks {
+		if _, _, offset, ok := alignedSpans(selfHunk, oh); ok {
+			shifted := make([]lineSpan, len(oh.spans))
+			for i, sp := range oh.spans {
+				shifted[i] = sp.shift(offset)
 			}
+			h.markConflictingBySpan(shifted)
+			return
 		}
-		off = end + 1
-	}
-	if firstAny >= 0 {
-		h.focus = firstAny
 	}
 }
 
