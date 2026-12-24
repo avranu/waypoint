@@ -1105,16 +1105,16 @@ func (s *Service) bareAuditShipHold(ctx context.Context, st *stepRow, review *ro
 	}
 	switch next.by {
 	case bareByReviewer:
-		lacks := fmt.Sprintf("which %s has", reviewerLabel(next.rv))
+		lacks := fmt.Sprintf("which %s has", s.reviewerLabel(ctx, next.rv))
 		if !next.holds {
-			lacks = fmt.Sprintf("and no audit has them now, but %s reviews the change too", reviewerLabel(next.rv))
+			lacks = fmt.Sprintf("and no audit has them now, but %s reviews the change too", s.reviewerLabel(ctx, next.rv))
 		}
 		return fmt.Sprintf("%s's audit #%d ended without Waypoint's Haiku checks, %s, so the review waits for #%d and goes by its findings. You have nothing to decide in audit #%d now.",
 			label, a.ID, lacks, next.rv.ID, a.ID), nil
 	case bareByFresh:
 		gone := "the review that was to run them was withdrawn while Claude quota was low"
 		if next.rv != nil {
-			gone = reviewerLabel(next.rv) + " gave no review to go by"
+			gone = s.reviewerLabel(ctx, next.rv) + " gave no review to go by"
 		}
 		return fmt.Sprintf("%s's audit #%d ended without Waypoint's Haiku checks, and %s, so Waypoint asks a fresh review to run them and the review waits for it. You have nothing to decide in audit #%d now.",
 			label, a.ID, gone, a.ID), nil

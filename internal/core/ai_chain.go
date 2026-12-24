@@ -538,12 +538,14 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			if le := new(llmError); a.status == 0 && errors.As(err, &le) {
 				a.status = le.status // as recordAICall reads it when the transport saw none
 			}
-			refused := surplus && surplusRefusal(err)
+			floorMiss := routing != nil && routing.safetyFloor && isSafetyNoModelAtBar(err)
+			excludedNoBar := floorMiss && routing.perRequestExclude
+			refused := surplus && surplusRefusal(err) && !floorMiss
 			if refused {
 				a.Outcome = "refused"
 			}
 			var waitErr *aiWaitError
-			if !refused && p.ID == gwID {
+			if !refused && !excludedNoBar && p.ID == gwID {
 				waitErr = s.noteWait(ctx, p.ID, names, err)
 				if a.Outcome == "quota" && (waitErr == nil || waitErr.why != "quota") {
 					// Key still has daily room, so this 429 came from an upstream
