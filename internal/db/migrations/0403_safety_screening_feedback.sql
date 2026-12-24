@@ -20,7 +20,12 @@ UPDATE ai_tasks
 SET model = 'extract/safety',
     fallbacks = CASE
         WHEN trim(fallbacks) IN ('', '[]') THEN '[{"provider_id":' || provider_id || ',"model":"free"}]'
-        WHEN fallbacks LIKE '%"model":"free"%' THEN fallbacks
+        WHEN json_valid(fallbacks) AND EXISTS (
+            SELECT 1 FROM json_each(fallbacks)
+            WHERE json_extract(value, '$.provider_id') = ai_tasks.provider_id
+              AND json_extract(value, '$.model') = 'free'
+              AND COALESCE(json_extract(value, '$.cli'), '') = ''
+        ) THEN fallbacks
         ELSE '[{"provider_id":' || provider_id || ',"model":"free"},' || substr(trim(fallbacks), 2)
     END
 WHERE task = 'task_safety'

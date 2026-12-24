@@ -293,7 +293,7 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 		if errors.Is(cerr, context.Canceled) || ctx.Err() != nil {
 			return cerr
 		}
-		werr := s.recordRequestSafetyError(ctx, r, hash, rules, truncated, cur.attempts, cerr)
+		_, werr := s.recordRequestSafetyError(ctx, r, hash, rules, truncated, cur.attempts, cerr)
 		return errors.Join(cerr, werr)
 	}
 
@@ -328,7 +328,32 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 				if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 					return err
 				}
-				werr := s.recordRequestSafetyError(ctx, r, hash, rules, truncated, cur.attempts, err)
+				updated, werr := s.recordRequestSafetyError(ctx, r, hash, rules, truncated, cur.attempts, err)
+				if werr == nil && updated && llmRequestID != "" {
+					errAt := s.nowMS()
+					histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+						SubjectType: "request",
+						SubjectID:   requestID,
+						SubjectRef:  r.Ref,
+						ContentHash: hash,
+						RequestID:   llmRequestID,
+						Model:       model,
+						Verdict:     RequestSafetyError,
+						Rules:       rules,
+						Reason:      clipRunes(err.Error(), 300),
+						CreatedAt:   errAt,
+					})
+					s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+						RequestID:      llmRequestID,
+						HistoryID:      histID,
+						SubjectType:    "request",
+						AskedAt:        errAt,
+						Verified:       0,
+						FalsePositives: 1,
+						Source:         safetyFeedbackDeterministic,
+						Detail:         "bad_output",
+					})
+				}
 				return errors.Join(err, werr)
 			}
 		}
@@ -336,7 +361,7 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 
 	var qc requestsafety.QualityCheck
 	if llmRequestID != "" {
-		qc = requestsafety.AssessAnswer(rules, ans, truncated)
+		qc = requestsafety.AssessAnswer(in, prompt, ans)
 	}
 
 	nowTime := s.now()
@@ -395,7 +420,7 @@ func (s *Service) recordRequestSafetyWait(ctx context.Context, r *Request, hash 
 // recordRequestSafetyError saves a model/lookup failure. When deterministic
 // rules already matched, it gracefully degrades by saving VerdictFlagged with
 // those rule hits alongside the model error so the human still gets a warning.
-func (s *Service) recordRequestSafetyError(ctx context.Context, r *Request, hash string, rules []string, truncated bool, prevAttempts int, cause error) error {
+func (s *Service) recordRequestSafetyError(ctx context.Context, r *Request, hash string, rules []string, truncated bool, prevAttempts int, cause error) (bool, error) {
 	nowTime := s.now()
 	nowMS := nowTime.UnixMilli()
 	errMsg := kernel.TruncateBytes(cause.Error(), 500)
@@ -406,21 +431,25 @@ func (s *Service) recordRequestSafetyError(ctx context.Context, r *Request, hash
 	if len(rules) > 0 {
 		a := requestsafety.Decide(rules, requestsafety.ModelAnswer{}, "", nowTime, hash)
 		a.Truncated = truncated
-		_, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', llm_request_id = '', error = ?, truncated = ?, attempts = attempts + 1, updated_at = ?
+		res, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', llm_request_id = '', error = ?, truncated = ?, attempts = attempts + 1, updated_at = ?
 			WHERE request_id = ? AND content_hash = ?`,
 			a.Verdict, marshalStringSlice(a.Rules), a.Reason, errMsg, boolInt(truncated), nowMS, r.ID, hash)
-		if werr == nil {
-			s.publishRequestSafety(ctx, r, a.Verdict)
+		if werr != nil {
+			return false, werr
 		}
-		return werr
+		s.publishRequestSafety(ctx, r, a.Verdict)
+		n, _ := res.RowsAffected()
+		return n > 0, nil
 	}
-	_, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, error = ?, truncated = ?, attempts = attempts + 1, updated_at = ?
+	res, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, error = ?, truncated = ?, attempts = attempts + 1, updated_at = ?
 		WHERE request_id = ? AND content_hash = ?`,
 		RequestSafetyError, errMsg, boolInt(truncated), nowMS, r.ID, hash)
-	if werr == nil {
-		s.publishRequestSafety(ctx, r, RequestSafetyError)
+	if werr != nil {
+		return false, werr
 	}
-	return werr
+	s.publishRequestSafety(ctx, r, RequestSafetyError)
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // publishRequestSafety broadcasts a live-only EvRequestSafety event to the

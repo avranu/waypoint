@@ -190,10 +190,16 @@ func safetyModelFamilies(model string) []string {
 // safetyCrossFamilyExcludes builds the gateway exclude list to keep the
 // screener's exact model, weights, and every matched model family out of an
 // independent cross-family adjudication. Returns (nil, false) when the
-// screener model is missing or an unresolved route name.
+// screener model is missing, an unresolved route name, or does not match any
+// known model family (failing closed so unlisted sibling models cannot grade
+// each other).
 func safetyCrossFamilyExcludes(model string) ([]string, bool) {
 	raw := stripSafetyModelPrefix(model)
 	if raw == "" || raw == gatewaySafetyPurpose || raw == gatewayFreeRoute {
+		return nil, false
+	}
+	fams := safetyModelFamilies(raw)
+	if len(fams) == 0 {
 		return nil, false
 	}
 	var pats []string
@@ -205,7 +211,6 @@ func safetyCrossFamilyExcludes(model string) ([]string, bool) {
 	for _, p := range excludePatterns(raw) {
 		add(p)
 	}
-	fams := safetyModelFamilies(raw)
 	for _, f := range gatewayFamilies {
 		if slices.Contains(fams, f.name) {
 			for _, g := range f.globs {
@@ -231,7 +236,8 @@ func safetyCrossFamilyExcludes(model string) ([]string, bool) {
 
 // safetyModelsShareFamily reports whether two served models are the same model,
 // share the same leaf weights, share any model family (set intersection), or
-// cannot be proven independent (empty or unresolved route name).
+// cannot be proven independent (empty, unresolved route name, or unrecognized
+// family on either side).
 func safetyModelsShareFamily(screener, auditor string) bool {
 	rawA, rawB := stripSafetyModelPrefix(screener), stripSafetyModelPrefix(auditor)
 	if rawA == "" || rawB == "" || rawA == gatewaySafetyPurpose || rawA == gatewayFreeRoute || rawB == gatewaySafetyPurpose || rawB == gatewayFreeRoute {
@@ -242,6 +248,9 @@ func safetyModelsShareFamily(screener, auditor string) bool {
 	}
 	famsA := safetyModelFamilies(rawA)
 	famsB := safetyModelFamilies(rawB)
+	if len(famsA) == 0 || len(famsB) == 0 {
+		return true
+	}
 	for _, fa := range famsA {
 		if slices.Contains(famsB, fa) {
 			return true

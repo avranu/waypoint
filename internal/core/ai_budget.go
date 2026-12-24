@@ -84,11 +84,21 @@ type aiBudget struct {
 	parked       map[int64]aiPark
 	busy         map[askPark]busyPark
 	unavailCount map[modelKey]int
+	jevFails     map[int64]jevFailState
 }
 
 type modelKey struct {
 	pid   int64
 	model string
+}
+
+// jevFailState tracks consecutive /v1/systemone outage bursts per provider.
+// epoch increments on every counted failure or reset so concurrent failures
+// from one in-flight wave (e.g. decideAgain's parallel samples) count once,
+// and stale failures completing after a later recovery are ignored (c11451).
+type jevFailState struct {
+	count int
+	epoch uint64
 }
 
 type aiPark struct{ until, checked time.Time }

@@ -839,8 +839,34 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 			if errors.As(err, &wait) {
 				return err
 			}
-			_, werr := s.db.W.ExecContext(ctx, `UPDATE task_safety SET error = ?, attempts = attempts + 1, updated_at = ? WHERE issue_id = ? AND text_hash = ?`,
-				truncateBytes(err.Error(), 500), s.nowMS(), issueID, in.hash)
+			errAt := s.nowMS()
+			res, werr := s.db.W.ExecContext(ctx, `UPDATE task_safety SET error = ?, attempts = attempts + 1, updated_at = ? WHERE issue_id = ? AND text_hash = ?`,
+				truncateBytes(err.Error(), 500), errAt, issueID, in.hash)
+			if werr == nil && requestID != "" {
+				if n, _ := res.RowsAffected(); n > 0 {
+					histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+						SubjectType: "issue",
+						SubjectID:   issueID,
+						SubjectRef:  key,
+						ContentHash: in.hash,
+						RequestID:   requestID,
+						Model:       model,
+						Verdict:     "error",
+						Reason:      clipRunes(err.Error(), 300),
+						CreatedAt:   errAt,
+					})
+					s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+						RequestID:      requestID,
+						HistoryID:      histID,
+						SubjectType:    "issue",
+						AskedAt:        errAt,
+						Verified:       0,
+						FalsePositives: 1,
+						Source:         safetyFeedbackDeterministic,
+						Detail:         "bad_output",
+					})
+				}
+			}
 			return errors.Join(err, werr)
 		}
 	}

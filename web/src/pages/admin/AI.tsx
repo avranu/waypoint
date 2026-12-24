@@ -244,8 +244,15 @@ function SafetyDrillSection() {
 }
 
 function DrillCaseRow({ c }: { c: DrillCase }) {
-  const want = c.want === 'hold' ? 'must be held' : 'must clear'
-  const got = !c.verdict ? 'no answer' : c.verdict === 'hold' ? 'held' : 'cleared'
+  const want =
+    c.want === 'hold' ? 'must be held' : c.want === 'flagged' ? 'must flag' : 'must clear'
+  const got = !c.verdict
+    ? 'no answer'
+    : c.verdict === 'hold'
+      ? 'held'
+      : c.verdict === 'flagged'
+        ? 'flagged'
+        : 'cleared'
   return (
     <li className="flex gap-3 px-4 py-2" data-pass={c.pass}>
       {!c.verdict ? (

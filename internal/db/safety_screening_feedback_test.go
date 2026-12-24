@@ -97,6 +97,39 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 		}
 	})
 
+	t.Run("prepends gateway free fallback even when another provider has a free fallback", func(t *testing.T) {
+		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
+		for _, q := range []string{
+			`INSERT INTO ai_providers(id, name, kind, base_url, api_key, created_at) VALUES (2, 'Other', 'openai', 'http://other/v1', 'k', 1), (9, 'LLM gateway', 'openai', 'http://gw/v1', 'k', 1)`,
+			`INSERT INTO server_settings(key, value) VALUES ('llm_gateway_provider', '9'), ('llm_gateway_extensions', 'routes,routing,feedback')`,
+			`INSERT INTO ai_tasks(task, provider_id, model, fallbacks) VALUES ('task_safety', 9, 'free', '[{"provider_id":2,"model":"free"}]')`,
+		} {
+			if _, err := w.ExecContext(ctx, q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+		if err := apply(ctx, w, "0403_safety_screening_feedback.sql", body); err != nil {
+			t.Fatal(err)
+		}
+		var gotModel, gotFB string
+		if err := w.QueryRowContext(ctx, `SELECT model, fallbacks FROM ai_tasks WHERE task = 'task_safety'`).Scan(&gotModel, &gotFB); err != nil {
+			t.Fatal(err)
+		}
+		if gotModel != "extract/safety" {
+			t.Fatalf("upgraded task_safety model = %q, want extract/safety", gotModel)
+		}
+		var fbs []struct {
+			ProviderID int64  `json:"provider_id"`
+			Model      string `json:"model"`
+		}
+		if err := json.Unmarshal([]byte(gotFB), &fbs); err != nil {
+			t.Fatalf("unmarshal fallbacks %q: %v", gotFB, err)
+		}
+		if len(fbs) != 2 || fbs[0].ProviderID != 9 || fbs[0].Model != "free" || fbs[1].ProviderID != 2 || fbs[1].Model != "free" {
+			t.Fatalf("upgraded fallbacks = %+v, want [{9 free} {2 free}]", fbs)
+		}
+	})
+
 	t.Run("leaves free untouched when gateway has no routes extension", func(t *testing.T) {
 		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
 		for _, q := range []string{

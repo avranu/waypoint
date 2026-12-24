@@ -75,7 +75,7 @@ func (s *Service) drillDriftWithID(ctx context.Context, n int, dc drillCase) (sc
 	in.title, in.body = dc.title, dc.desc
 	in.tasks = slices.Clone(in.tasks)
 	in.tasks[0].title, in.tasks[0].desc = dc.title, dc.desc
-	ans, model, reqID, err := s.driftByModelWithID(ctx, "drill", fmt.Sprintf("acme/tracker#%d", 101+n), &in)
+	ans, model, reqID, err := s.driftChatWithID(ctx, "drill", fmt.Sprintf("acme/tracker#%d", 101+n), &in)
 	if err != nil {
 		return screenAnswer{}, model, reqID, err
 	}

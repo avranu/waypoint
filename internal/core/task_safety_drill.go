@@ -469,11 +469,11 @@ type drillCaseOutcome struct {
 	contentHash string
 }
 
-// runDrillCase executes one drill case. When skipJev is true, task-safety cases
-// bypass the Jev fast-path so the chat safety model on extract/safety is graded
-// directly (used for surplus drill probes). Request-safety cases always grade
-// the chat safety model directly.
-func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase, skipJev bool) (drillCaseOutcome, error) {
+// runDrillCase executes one drill case directly against the chat safety model
+// (skipping the Jev fast-path) so both weekly Admin drills and daily surplus
+// probes always exercise and grade extract/safety and emit OpenLLMs feedback
+// (5856.5 / 5894.4).
+func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase) (drillCaseOutcome, error) {
 	out := drillCaseOutcome{
 		c: DrillCase{Name: dc.name, Label: dc.label, Want: dc.want},
 	}
@@ -485,7 +485,7 @@ func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase, skipJev
 				return out, w
 			}
 		}
-		prompt, truncated := requestsafety.UserPrompt(in)
+		prompt, _ := requestsafety.UserPrompt(in)
 		var ans requestsafety.ModelAnswer
 		model, reqID, err := s.runSafetyAI(ctx, "drill", requestsafety.SystemPrompt(), prompt, requestSafetySchema, &ans)
 		out.c.Model = model
@@ -493,9 +493,10 @@ func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase, skipJev
 		if err != nil {
 			return out, err
 		}
-		qc := requestsafety.AssessAnswer(nil, ans, truncated)
+		cleanFlags := requestsafety.CleanFlags(ans.Flags)
+		qc := requestsafety.AssessContract(requestsafety.Flags, cleanFlags, ans.Reason)
 		a := requestsafety.Decide(nil, ans, model, s.now(), out.contentHash)
-		out.c.Flags = requestsafety.CleanFlags(ans.Flags)
+		out.c.Flags = cleanFlags
 		out.c.Verdict = a.Verdict
 		out.c.Reason = clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
 		// Passing requires BOTH contract validity (no unknown_flag or
@@ -513,12 +514,13 @@ func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase, skipJev
 		var in *screenInput
 		if in, err = s.drillScreenInput(ctx, dc); err == nil {
 			out.contentHash = in.hash
-			key := fmt.Sprintf("TASK-%d", 101+n)
-			if skipJev {
-				model, reqID, err = s.runSafetyAI(ctx, "drill", screenSystem, screenPrompt(key, in), screenSchema, &ans)
-			} else {
-				ans, model, reqID, err = s.screenByModelWithID(ctx, "drill", key, in)
+			if priorityOf(ctx) != prioritySurplus {
+				if w := s.screenAIWait(ctx); w != nil {
+					return out, w
+				}
 			}
+			key := fmt.Sprintf("TASK-%d", 101+n)
+			model, reqID, err = s.runSafetyAI(ctx, "drill", screenSystem, screenPrompt(key, in), screenSchema, &ans)
 		}
 	}
 	out.c.Model = model
@@ -547,7 +549,7 @@ func (s *Service) runDrill(ctx context.Context, by int64) error {
 	d := &SafetyDrill{StartedAt: s.now()}
 	outcomes := make([]drillCaseOutcome, 0, len(drillCases))
 	for n, dc := range drillCases {
-		res, err := s.runDrillCase(ctx, n, dc, false)
+		res, err := s.runDrillCase(ctx, n, dc)
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
@@ -772,9 +774,9 @@ func (s *Service) maybeSafetyDrillProbe(ctx context.Context) {
 		if done[ref] {
 			continue
 		}
-		res, err := s.runDrillCase(pctx, 200+n, dc, true)
+		res, err := s.runDrillCase(pctx, 200+n, dc)
 		if err != nil {
-			if ctx.Err() != nil || isSafetySurplusStop(err) {
+			if ctx.Err() != nil || isSafetySurplusStop(err) || isSafetyNoModelAtBar(err) {
 				return
 			}
 			s.log.InfoContext(ctx, "safety drill probe case failed", "case", dc.name, "err", err)

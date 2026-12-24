@@ -154,7 +154,7 @@ func TestReviewBeforePRAuditTakenBySession(t *testing.T) {
 	a.stopWith("Pushed; the review comes first.")
 	a.tick(61 * time.Second)
 	res, err := a.ship(first.Key, ShipPR)
-	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "end your turn") {
+	if err != nil || res.Pull != nil || res.HeldNeedsAgent || !strings.Contains(res.Held, "end your turn") {
 		t.Fatalf("while auditing = %+v, %v", res, err)
 	}
 	a.endAudit(box, "done", "Off by one", "Missing test")
@@ -178,7 +178,7 @@ func TestReviewBeforePRAuditTakenBySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err = a.ship(first.Key, ShipPR)
-	if err != nil || res.Pull != nil || len(g.created) != 0 || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || res.Pull != nil || len(g.created) != 0 || !a.heldForCheck(res) {
 		t.Fatalf("all decided = %+v, %v (opened %d)", res, err, len(g.created))
 	}
 	r := a.round(roundID)
