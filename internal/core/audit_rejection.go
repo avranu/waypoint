@@ -78,13 +78,15 @@ func found(row *sql.Row) (bool, error) {
 func findingFinder(ctx context.Context, q queryer, audit int64, n int) (finder, bar strength.Model, err error) {
 	var model, weakest, key, lead string
 	var originAudit sql.NullInt64
+	var createdAt int64
 	err = q.QueryRowContext(ctx, `SELECT coalesce(nullif(oa.model, ''), a.model),
 			CASE WHEN oa.model IS NOT NULL AND oa.model != '' THEN coalesce(oa.weakest, '') ELSE coalesce(a.weakest, '') END,
-			coalesce(nullif(oa.request_key, ''), a.request_key), f.lead, f.origin_audit_id
+			coalesce(nullif(oa.request_key, ''), a.request_key), f.lead, f.origin_audit_id,
+			CASE WHEN oa.model IS NOT NULL AND oa.model != '' THEN coalesce(oa.created_at, a.created_at) ELSE a.created_at END
 		FROM code_audit_findings f
 		JOIN code_audits a ON a.id = f.audit_id
 		LEFT JOIN code_audits oa ON oa.id = f.origin_audit_id
-		WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&model, &weakest, &key, &lead, &originAudit)
+		WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&model, &weakest, &key, &lead, &originAudit, &createdAt)
 	if err != nil {
 		return strength.Model{}, strength.Model{}, err
 	}
@@ -111,18 +113,18 @@ func findingFinder(ctx context.Context, q queryer, audit int64, n int) (finder, 
 		}
 		return strength.Model{}, strength.Model{}, nil
 	}
-	return currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(weakest, "")), nil
+	return resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), createdAt), resolveStrengthAtQ(ctx, q, strength.Parse(weakest, ""), createdAt), nil
 }
 
 // strongestSessionModel returns the strongest model recorded for a session
 // across agent_sessions, session_observed and session_snapshots, used when
 // rating a session's own-report findings as a finder (WP-2036).
 func strongestSessionModel(ctx context.Context, q queryer, sessionID int64) (strength.Model, error) {
-	rows, err := q.QueryContext(ctx, `SELECT model FROM agent_sessions WHERE id = ? AND model != ''
+	rows, err := q.QueryContext(ctx, `SELECT model, started_at FROM agent_sessions WHERE id = ? AND model != ''
 		UNION ALL
-		SELECT value FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''
+		SELECT value, at FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''
 		UNION ALL
-		SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`,
+		SELECT model, at FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`,
 		sessionID, sessionID, sessionID)
 	if err != nil {
 		return strength.Model{}, err
@@ -132,14 +134,15 @@ func strongestSessionModel(ctx context.Context, q queryer, sessionID int64) (str
 	hasAny := false
 	for rows.Next() {
 		var m string
-		if err := rows.Scan(&m); err != nil {
+		var atMS int64
+		if err := rows.Scan(&m, &atMS); err != nil {
 			return strength.Model{}, err
 		}
 		m = strings.TrimSpace(m)
 		if m == "" {
 			continue
 		}
-		cand := currentVersion(strength.Parse(m, ""))
+		cand := resolveStrengthAtQ(ctx, q, strength.Parse(m, ""), atMS)
 		if !hasAny || strongerFinder(cand, best) {
 			best = cand
 			hasAny = true
@@ -158,19 +161,24 @@ func strongestSessionModel(ctx context.Context, q queryer, sessionID int64) (str
 // helperModel (haiku) when no helper run records a stronger model or
 // judge_model (WP-2036).
 func panelFindingFinder(ctx context.Context, q queryer, auditID int64, key string, checks []string) (strength.Model, error) {
-	best := currentVersion(strength.Parse(helperModel, ""))
+	var auditAt int64
+	_ = q.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, auditID).Scan(&auditAt)
+	best := resolveStrengthAtQ(ctx, q, strength.Parse(helperModel, ""), auditAt)
 	var rows *sql.Rows
 	var err error
 	if round := roundOfKey(key); round > 0 {
 		k1, k2, k3 := roundAuditKeys(round)
-		rows, err = q.QueryContext(ctx, `SELECT check_name, coalesce(model, ''), coalesce(judge_model, '')
-			FROM audit_helper_runs
-			WHERE audit_id = ?
-			   OR audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR request_key LIKE ?)`,
+		rows, err = q.QueryContext(ctx, `SELECT h.check_name, coalesce(h.model, ''), coalesce(h.judge_model, ''), coalesce(a.created_at, 0)
+			FROM audit_helper_runs h
+			LEFT JOIN code_audits a ON a.id = h.audit_id
+			WHERE h.audit_id = ?
+			   OR h.audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR request_key LIKE ?)`,
 			auditID, k1, k2, k3, roundFamilyPrefix(round))
 	} else {
-		rows, err = q.QueryContext(ctx, `SELECT check_name, coalesce(model, ''), coalesce(judge_model, '')
-			FROM audit_helper_runs WHERE audit_id = ?`, auditID)
+		rows, err = q.QueryContext(ctx, `SELECT h.check_name, coalesce(h.model, ''), coalesce(h.judge_model, ''), coalesce(a.created_at, 0)
+			FROM audit_helper_runs h
+			LEFT JOIN code_audits a ON a.id = h.audit_id
+			WHERE h.audit_id = ?`, auditID)
 	}
 	if err != nil {
 		return strength.Model{}, err
@@ -178,18 +186,22 @@ func panelFindingFinder(ctx context.Context, q queryer, auditID int64, key strin
 	defer rows.Close()
 	for rows.Next() {
 		var checkName, runModel, judgeModel string
-		if err := rows.Scan(&checkName, &runModel, &judgeModel); err != nil {
+		var atMS int64
+		if err := rows.Scan(&checkName, &runModel, &judgeModel, &atMS); err != nil {
 			return strength.Model{}, err
 		}
 		if !slices.Contains(checks, checkName) {
 			continue
+		}
+		if atMS == 0 {
+			atMS = auditAt
 		}
 		for _, name := range []string{runModel, judgeModel} {
 			name = strings.TrimSpace(name)
 			if name == "" || strings.HasPrefix(name, "deterministic/") {
 				continue
 			}
-			cand := currentVersion(strength.Parse(name, ""))
+			cand := resolveStrengthAtQ(ctx, q, strength.Parse(name, ""), atMS)
 			if strongerFinder(cand, best) {
 				best = cand
 			}
@@ -209,6 +221,28 @@ func strongerFinder(cand, cur strength.Model) bool {
 		return v == strength.Weaker
 	}
 	return cand.EffectiveFinderTier(strength.Model{}) > cur.EffectiveFinderTier(strength.Model{})
+}
+
+// weakerEffort returns the weaker of two reasoning efforts (ignoring unknown
+// or empty strings), so a candidate's effort suffix and a job's requested
+// effort always resolve consistently.
+func weakerEffort(a, b string) string {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	ai := slices.Index(strength.Efforts, a)
+	bi := slices.Index(strength.Efforts, b)
+	switch {
+	case ai < 0 && bi < 0:
+		return ""
+	case ai < 0:
+		return b
+	case bi < 0:
+		return a
+	case bi < ai:
+		return b
+	default:
+		return a
+	}
 }
 
 // weakerRejecter reports whether a is strictly weaker than b as a rejecter.
@@ -238,23 +272,23 @@ func currentVersion(m strength.Model) strength.Model {
 	return m
 }
 
-func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort string, err error) {
+func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort string, createdAt int64, err error) {
 	var input string
-	err = q.QueryRowContext(ctx, `SELECT input FROM runner_jobs WHERE id = ?`, jobID).Scan(&input)
+	err = q.QueryRowContext(ctx, `SELECT input, created_at FROM runner_jobs WHERE id = ?`, jobID).Scan(&input, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", nil
+		return "", "", 0, nil
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	if input == "" {
-		return "", "", nil
+		return "", "", createdAt, nil
 	}
 	var in struct{ Model, Effort string }
 	if err := json.Unmarshal([]byte(input), &in); err != nil {
-		return "", "", fmt.Errorf("runner job %d's input: %w", jobID, err)
+		return "", "", createdAt, fmt.Errorf("runner job %d's input: %w", jobID, err)
 	}
-	return strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort), nil
+	return strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort), createdAt, nil
 }
 
 // rejecterModel is the model and effort the actor runs as: a runner job's own
@@ -262,12 +296,16 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // and effort recorded for the session across agent_sessions, session_observed
 // and (once a model has been established in those) session_snapshots so a
 // session cannot spoof a stronger model via hooks or unvalidated snapshots
-// before rejecting findings (WP-2036, WP-2335).
+// before rejecting findings (WP-2036, WP-2335). When a runner job requested a
+// bare alias (such as "sonnet") and its session recorded a concrete older
+// version (such as "claude-sonnet-5-5"), the weaker concrete version wins
+// (WP-2677).
 func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model, error) {
 	var model, effort string
+	var modelAt int64
 	if actor.RunnerJob != 0 {
 		var err error
-		model, effort, err = runnerJobModel(ctx, q, actor.RunnerJob)
+		model, effort, modelAt, err = runnerJobModel(ctx, q, actor.RunnerJob)
 		if err != nil {
 			return strength.Model{}, err
 		}
@@ -275,17 +313,19 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 	if actor.Session != 0 {
 		var sessModel string
 		var spawnedBy sql.NullInt64
-		err := q.QueryRowContext(ctx, `SELECT model, spawned_by_job FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessModel, &spawnedBy)
+		var sessStarted int64
+		err := q.QueryRowContext(ctx, `SELECT model, spawned_by_job, started_at FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessModel, &spawnedBy, &sessStarted)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return strength.Model{}, err
 		}
 		if spawnedBy.Valid && spawnedBy.Int64 != 0 && (model == "" || effort == "") {
-			jm, je, err := runnerJobModel(ctx, q, spawnedBy.Int64)
+			jm, je, jat, err := runnerJobModel(ctx, q, spawnedBy.Int64)
 			if err != nil {
 				return strength.Model{}, err
 			}
 			if model == "" {
 				model = jm
+				modelAt = jat
 			}
 			if effort == "" {
 				effort = je
@@ -300,23 +340,32 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 				return strength.Model{}, err
 			}
 		}
-		if model == "" && !locked {
-			var candidates []string
-			if m := strings.TrimSpace(sessModel); m != "" {
-				candidates = append(candidates, m)
+		// Collect session model candidates when either no job model is set or
+		// the job model is an unversioned alias that a concrete session model
+		// may downgrade (e.g. an older runner running 5.5 for bare "sonnet").
+		jobAliasOnly := model != "" && strength.Parse(model, "").Major == 0 && strength.Parse(model, "").Known()
+		if (model == "" && !locked) || jobAliasOnly {
+			type candRec struct {
+				model string
+				atMS  int64
 			}
-			rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''`, actor.Session)
+			var candidates []candRec
+			if m := strings.TrimSpace(sessModel); m != "" {
+				candidates = append(candidates, candRec{model: m, atMS: sessStarted})
+			}
+			rows, err := q.QueryContext(ctx, `SELECT value, at FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''`, actor.Session)
 			if err != nil {
 				return strength.Model{}, err
 			}
 			for rows.Next() {
 				var m string
-				if err := rows.Scan(&m); err != nil {
+				var at int64
+				if err := rows.Scan(&m, &at); err != nil {
 					_ = rows.Close()
 					return strength.Model{}, err
 				}
 				if m = strings.TrimSpace(m); m != "" {
-					candidates = append(candidates, m)
+					candidates = append(candidates, candRec{model: m, atMS: at})
 				}
 			}
 			if err := rows.Err(); err != nil {
@@ -329,18 +378,19 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			// unvalidated snapshot cannot grant rejection authority to an
 			// empty-model session while a weaker snapshot still lowers rank.
 			if len(candidates) > 0 {
-				srows, err := q.QueryContext(ctx, `SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session)
+				srows, err := q.QueryContext(ctx, `SELECT model, at FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session)
 				if err != nil {
 					return strength.Model{}, err
 				}
 				for srows.Next() {
 					var m string
-					if err := srows.Scan(&m); err != nil {
+					var at int64
+					if err := srows.Scan(&m, &at); err != nil {
 						_ = srows.Close()
 						return strength.Model{}, err
 					}
 					if m = strings.TrimSpace(m); m != "" {
-						candidates = append(candidates, m)
+						candidates = append(candidates, candRec{model: m, atMS: at})
 					}
 				}
 				if err := srows.Err(); err != nil {
@@ -350,14 +400,36 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 				_ = srows.Close()
 			}
 			if len(candidates) > 0 {
-				weakest := currentVersion(strength.Parse(candidates[0], ""))
-				for _, c := range candidates[1:] {
-					parsed := currentVersion(strength.Parse(c, ""))
-					if weakerRejecter(parsed, weakest) {
-						weakest = parsed
+				if jobAliasOnly {
+					jobParsed := resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), modelAt)
+					jobParsed.Effort = weakerEffort(jobParsed.Effort, effort)
+					best := jobParsed
+					for _, c := range candidates {
+						raw := strength.Parse(c.model, "")
+						if raw.Major <= 0 || raw.Family != jobParsed.Family {
+							continue
+						}
+						cand := resolveStrengthAtQ(ctx, q, raw, c.atMS)
+						cand.Effort = weakerEffort(cand.Effort, effort)
+						if weakerRejecter(cand, best) {
+							best = cand
+							model = c.model
+							modelAt = c.atMS
+						}
 					}
+				} else {
+					weakest := resolveStrengthAtQ(ctx, q, strength.Parse(candidates[0].model, ""), candidates[0].atMS)
+					weakestAt := candidates[0].atMS
+					for _, c := range candidates[1:] {
+						parsed := resolveStrengthAtQ(ctx, q, strength.Parse(c.model, ""), c.atMS)
+						if weakerRejecter(parsed, weakest) {
+							weakest = parsed
+							weakestAt = c.atMS
+						}
+					}
+					model = weakest.Name
+					modelAt = weakestAt
 				}
-				model = weakest.Name
 			}
 		}
 		if effort == "" {
@@ -387,16 +459,9 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			_ = rows.Close()
 		}
 	}
-	parsed := currentVersion(strength.Parse(model, ""))
+	parsed := resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), modelAt)
 	if effort != "" {
-		e := strings.ToLower(strings.TrimSpace(effort))
-		if eIdx := slices.Index(strength.Efforts, e); eIdx >= 0 {
-			if parsed.Effort == "" {
-				parsed.Effort = e
-			} else if pIdx := slices.Index(strength.Efforts, parsed.Effort); pIdx < 0 || eIdx < pIdx {
-				parsed.Effort = e
-			}
-		}
+		parsed.Effort = weakerEffort(parsed.Effort, effort)
 	}
 	return parsed, nil
 }
