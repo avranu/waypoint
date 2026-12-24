@@ -216,7 +216,7 @@ type notePart struct {
 // posted is read as a relay: anyone can type one (WP-459); and a bot's
 // marker counts only from an account Waypoint posts as (ours, WP-934).
 func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
-	return notePartsFor(n, whole, mirror, ours, validTrustedRelayedReviewBot)
+	return notePartsFor(n, whole, mirror, ours, defaultTrustedRelayedBot)
 }
 
 // notePartsFor splits a PR note like noteParts, classifying relayed bot

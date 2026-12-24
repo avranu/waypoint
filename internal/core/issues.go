@@ -2389,7 +2389,7 @@ func (s *Service) PublishIssue(ctx context.Context, actor *Actor, ref string) (*
 		}
 		now := s.nowMS()
 		for _, id := range ids {
-			if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', updated_at = ? WHERE id = ?`, now, id); err != nil {
 				return err
 			}
 			var key string

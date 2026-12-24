@@ -330,17 +330,28 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 		// nothing of the new text is read as approved.
 		shown = title
 	}
+	relayedFrom := ""
+	if isMirrorAccount(v.f, forgeAuthor) {
+		if !strings.EqualFold(strings.TrimSpace(pr.Author), strings.TrimSpace(forgeAuthor)) {
+			relayedFrom = "github"
+		} else {
+			relayedFrom = "mirror"
+		}
+	} else if forgeAuthor != "" && !strings.EqualFold(strings.TrimSpace(pr.Author), strings.TrimSpace(forgeAuthor)) {
+		relayedFrom = "github"
+	}
 	body, hash := fp.Body, textHash(fp.Body)
 	now := s.nowMS()
-	if _, err := t.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, url, title, body, body_hash, head_sha, created_at, updated_at)
-		VALUES (?, '', 'pull', ?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, url = excluded.url,
+	if _, err := t.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, title, body, body_hash, head_sha, created_at, updated_at)
+		VALUES (?, '', 'pull', ?,?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, relayed_from = excluded.relayed_from, url = excluded.url,
 			title = excluded.title, head_sha = excluded.head_sha, updated_at = excluded.updated_at,
 			body = CASE WHEN ? THEN excluded.body ELSE outside_pr_text.body END,
 			body_hash = CASE WHEN ? THEN excluded.body_hash ELSE outside_pr_text.body_hash END,
 			state = CASE WHEN outside_pr_text.state = 'approved' THEN 'held' ELSE outside_pr_text.state END, decided_by = NULL
 		WHERE outside_pr_text.title != excluded.title OR outside_pr_text.head_sha != excluded.head_sha OR outside_pr_text.state = 'approved'
+			OR outside_pr_text.relayed_from != excluded.relayed_from
 			OR (? AND outside_pr_text.body_hash != excluded.body_hash)`,
-		pr.ID, pr.Author, pr.URL, title, excerpt(body, 20000), hash, pr.HeadSHA, now, now, body != "", body != "", body != ""); err != nil {
+		pr.ID, pr.Author, relayedFrom, pr.URL, title, excerpt(body, 20000), hash, pr.HeadSHA, now, now, body != "", body != "", body != ""); err != nil {
 		return err
 	}
 	wasArmed := pr.ArmedAt != nil
@@ -602,13 +613,23 @@ func (s *Service) DiscardOutsidePR(ctx context.Context, actor *Actor, id int64) 
 // Copied GitHub PRs — whether author already holds the GitHub login or still
 // holds the copier's login because the copier was previously unlisted — stay
 // held until the GitHub author is mapped as a Waypoint person on a GitHub
-// forge (authorOutsideErr).
+// forge (authorOutsideErr). Conversely, mapping a person on a source forge
+// (e.g. github) releases held mirrored PRs and relayed PR comments from that
+// source forge kind across all forges (WP-2705).
 func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login string) error {
 	f, ferr := s.forgeByID(ctx, forgeID)
 	if ferr == nil && isMirrorAccount(f, login) {
 		return nil
 	}
-	var releasedIDs []int64
+	isSourcePerson := ferr == nil && f != nil && s.isForgePerson(ctx, s.db.R, f, login)
+	sourceKind := ""
+	if isSourcePerson {
+		sourceKind = strings.ToLower(strings.TrimSpace(f.Kind))
+	}
+	type releasedPR struct {
+		id, forgeID int64
+	}
+	var released []releasedPR
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		rows, err := t.QueryContext(ctx, `SELECT p.id, coalesce(o.body, '')
 			FROM pull_requests p
@@ -647,14 +668,15 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 				// Waypoint person on a GitHub forge.
 				var ghPerson bool
 				if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forge_people fp JOIN forges g ON g.id = fp.forge_id
-					WHERE g.kind = 'github' AND fp.login = ? AND fp.user_id IS NOT NULL)`, strings.TrimSpace(eff)).Scan(&ghPerson); err != nil {
+					WHERE g.kind = 'github' AND fp.login = ? AND fp.user_id IS NOT NULL
+						AND (g.mirror_account = '' OR lower(g.mirror_account) != lower(fp.login)))`, strings.TrimSpace(eff)).Scan(&ghPerson); err != nil {
 					return err
 				}
 				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET author = ? WHERE id = ?`, eff, c.id); err != nil {
 					return err
 				}
 				if !ghPerson {
-					if _, err := t.ExecContext(ctx, `UPDATE outside_pr_text SET author = ? WHERE pr_id = ? AND external_id = ''`, eff, c.id); err != nil {
+					if _, err := t.ExecContext(ctx, `UPDATE outside_pr_text SET author = ?, relayed_from = 'github' WHERE pr_id = ? AND external_id = ''`, eff, c.id); err != nil {
 						return err
 					}
 					continue
@@ -673,18 +695,89 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'held'`, c.id); err != nil {
 				return err
 			}
-			releasedIDs = append(releasedIDs, c.id)
+			released = append(released, releasedPR{id: c.id, forgeID: forgeID})
 		}
-		_, err = t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held' AND relayed_from = ''
-			AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID)
-		return err
+		if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held' AND relayed_from = ''
+			AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID); err != nil {
+			return err
+		}
+		if isSourcePerson && sourceKind == "github" {
+			mrows, err := t.QueryContext(ctx, `SELECT id, forge_id, forge_author, author FROM pull_requests
+				WHERE outside = 1 AND author = ? COLLATE NOCASE AND forge_author != '' AND lower(forge_author) != lower(author)`, login)
+			if err != nil {
+				return err
+			}
+			type mirrorCand struct {
+				id, forgeID         int64
+				forgeAuthor, author string
+			}
+			var mcands []mirrorCand
+			for mrows.Next() {
+				var c mirrorCand
+				if err := mrows.Scan(&c.id, &c.forgeID, &c.forgeAuthor, &c.author); err != nil {
+					mrows.Close()
+					return err
+				}
+				mcands = append(mcands, c)
+			}
+			if err := mrows.Close(); err != nil {
+				return err
+			}
+			if err := mrows.Err(); err != nil {
+				return err
+			}
+			forgeCache := map[int64]*Forge{}
+			for _, c := range mcands {
+				pf, ok := forgeCache[c.forgeID]
+				if !ok {
+					pf, _ = s.forgeByID(ctx, c.forgeID)
+					forgeCache[c.forgeID] = pf
+				}
+				if pf == nil {
+					continue
+				}
+				out, err := s.prVoice(ctx, pf).authorOutsideErr(ctx, t, c.forgeAuthor, c.author)
+				if err != nil || out {
+					continue
+				}
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
+						WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title),
+					head_at = CASE WHEN head_sha != '' THEN ? ELSE head_at END, carried_at = NULL, updated_at = ?
+					WHERE id = ? AND outside = 1`, now, now, c.id); err != nil {
+					return err
+				}
+				if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'held'`, c.id); err != nil {
+					return err
+				}
+				released = append(released, releasedPR{id: c.id, forgeID: c.forgeID})
+			}
+		}
+		if isSourcePerson && sourceKind != "" {
+			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held' AND relayed_from = ?
+				AND pr_id IN (SELECT id FROM pull_requests WHERE outside_pr_text.external_id != '' OR outside = 0)`, login, sourceKind); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-	if len(releasedIDs) > 0 && ferr == nil && f != nil {
-		for _, id := range releasedIDs {
-			if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil && !pr.Outside {
-				s.openReleasedPR(ctx, f, pr)
+	if len(released) > 0 {
+		forgeCache := map[int64]*Forge{}
+		if ferr == nil && f != nil {
+			forgeCache[forgeID] = f
+		}
+		for _, r := range released {
+			pf, ok := forgeCache[r.forgeID]
+			if !ok {
+				pf, _ = s.forgeByID(ctx, r.forgeID)
+				forgeCache[r.forgeID] = pf
+			}
+			if pf == nil {
+				continue
+			}
+			if pr, perr := s.prByID(ctx, s.db.R, r.id); perr == nil && !pr.Outside {
+				s.openReleasedPR(ctx, pf, pr)
 			}
 		}
 	}

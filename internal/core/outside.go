@@ -274,6 +274,19 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 	case cur.Outside:
 		return s.write(ctx, SystemActor(), func(t *tx) error { return s.releaseOutsideIssue(ctx, t, cur.ID, agent) })
 	case !outside || !changed:
+		if outside && !changed && f != nil && f.MirrorAccount != "" && strings.EqualFold(cur.TextAgent, forgeLoginAgent(f.MirrorAccount)) {
+			// Previously laundered mirror-account issue imported before WP-2705
+			// (never approved by PublishIssue, which leaves text_agent empty):
+			// quarantine it back to an outside draft.
+			return s.write(ctx, SystemActor(), func(t *tx) error {
+				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?, updated_at = ? WHERE id = ?`,
+					item.Author, f.ID, relayedFrom, s.nowMS(), cur.ID); err != nil {
+					return err
+				}
+				t.emit(&Event{Kind: EvIssueUpdated, ProjectID: cur.ProjectID, IssueID: cur.ID, IssueKey: cur.Key, Field: "draft", Old: "published", New: "draft", Quiet: true})
+				return nil
+			})
+		}
 		if !held {
 			return nil
 		}
@@ -548,7 +561,9 @@ func (s *Service) releaseOutsideIssue(ctx context.Context, t *tx, issueID int64,
 // releaseOutside lets in what was waiting from a forge login now mapped to
 // a person: their text carries their own authority. A forge's mirror account
 // is a relay-only transport, so adding it to forge_people releases nothing
-// (WP-2705).
+// (WP-2705). When login is mapped to a Waypoint person (user_id IS NOT NULL)
+// on a source forge (e.g. github), held mirror-relayed items and comments from
+// that source forge kind are also released across all forges.
 func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login string) error {
 	f, ferr := s.forgeByID(ctx, forgeID)
 	if ferr == nil && isMirrorAccount(f, login) {
@@ -573,21 +588,154 @@ func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login strin
 		}
 	}
 	ids, err = queryIDs(ctx, s.db.R, `SELECT id FROM issues WHERE outside = 1 AND outside_forge = ? AND outside_relayed_from = '' AND outside_by = ? COLLATE NOCASE`, forgeID, login)
-	if err != nil || len(ids) == 0 {
+	if err != nil {
 		return err
 	}
-	if ferr != nil {
-		return ferr
+	if len(ids) > 0 {
+		if ferr != nil {
+			return ferr
+		}
+		_, agent := s.forgeWriter(ctx, s.db.R, f, login)
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			for _, id := range ids {
+				if err := s.releaseOutsideIssue(ctx, t, id, agent); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
-	_, agent := s.forgeWriter(ctx, s.db.R, f, login)
+	if ferr != nil || f == nil || !s.isForgePerson(ctx, s.db.R, f, login) {
+		return nil
+	}
+	sourceKind := strings.ToLower(strings.TrimSpace(f.Kind))
+	if sourceKind == "" {
+		return nil
+	}
+	relayedTextIDs, err := queryIDs(ctx, s.db.R, `SELECT id FROM outside_text WHERE relayed_from = ? AND author = ? COLLATE NOCASE AND discarded = 0 ORDER BY id`, sourceKind, login)
+	if err != nil {
+		return err
+	}
+	for _, id := range relayedTextIDs {
+		o, err := s.outsideRow(ctx, s.db.R, id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := s.letInOutside(ctx, SystemActor(), o, true); err != nil {
+			return err
+		}
+	}
+	relayedIssueIDs, err := queryIDs(ctx, s.db.R, `SELECT id FROM issues WHERE outside = 1 AND outside_relayed_from = ? AND outside_by = ? COLLATE NOCASE ORDER BY id`, sourceKind, login)
+	if err != nil || len(relayedIssueIDs) == 0 {
+		return err
+	}
+	ok, personOnly, err := s.relayedPersonErr(ctx, s.db.R, f, sourceKind, login)
+	if err != nil || !ok {
+		return err
+	}
+	agent := ""
+	if !personOnly {
+		agent = forgeLoginAgent(strings.TrimSpace(login))
+	}
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		for _, id := range ids {
+		for _, id := range relayedIssueIDs {
 			if err := s.releaseOutsideIssue(ctx, t, id, agent); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// quarantineMirrorImports hides previously imported unapproved issues and
+// comments authored by a forge's newly configured mirror_account and resets
+// issue sync timestamps so SyncRepo re-screens them (WP-2705).
+func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID int64, account string) error {
+	account = strings.TrimSpace(account)
+	if account == "" {
+		return nil
+	}
+	forgeAgent := forgeLoginAgent(account)
+	if _, err := t.ExecContext(ctx, `UPDATE issues
+		SET draft = 1, outside = 1, outside_by = '', outside_forge = ?, outside_relayed_from = 'mirror', updated_at = ?
+		WHERE draft = 0 AND outside = 0
+		  AND EXISTS (
+		      SELECT 1 FROM external_links el
+		      JOIN project_repos r ON r.project_id = issues.project_id AND lower(r.repo) = lower(el.repo)
+		      WHERE el.issue_id = issues.id AND el.mirror = 1 AND r.forge_id = ?
+		  )
+		  AND (lower(text_agent) = lower(?) OR lower(reporter_agent) = lower(?)
+		       OR instr(ltrim(description), '_Opened on GitHub by **') = 1)
+		  AND NOT EXISTS (
+		      SELECT 1 FROM audit_log a
+		      WHERE a.action = 'outside.approve' AND a.target_type = 'issue' AND a.target_id = issues.id
+		        AND (a.detail LIKE 'approved an issue %' OR a.detail LIKE 'approved a new title and description %')
+		  )`, forgeID, s.nowMS(), forgeID, forgeAgent, forgeAgent); err != nil {
+		return err
+	}
+	type movedComment struct {
+		commentID, issueID   int64
+		extID, url, author   string
+		body                 string
+		createdAt, updatedAt int64
+	}
+	rows, err := t.QueryContext(ctx, `SELECT c.id, c.issue_id, l.external_id, l.url, c.external_author, c.body, c.created_at, c.updated_at
+		FROM comments c
+		JOIN comment_links l ON l.comment_id = c.id AND l.origin = 1
+		WHERE l.forge_id = ? AND lower(c.external_author) = lower(?)
+		  AND (lower(c.agent) = lower(?)
+		       OR NOT EXISTS (
+		           SELECT 1 FROM audit_log a
+		           WHERE a.action = 'outside.approve' AND a.target_type = 'issue' AND a.target_id = c.issue_id
+		             AND a.created_at >= c.created_at
+		             AND lower(a.detail) IN (
+		                 'approved a comment by ' || lower(c.external_author) || ' from outside',
+		                 'approved an edit to a comment by ' || lower(c.external_author) || ' from outside'
+		             )
+		       ))`, forgeID, account, forgeAgent)
+	if err != nil {
+		return err
+	}
+	var moved []movedComment
+	for rows.Next() {
+		var m movedComment
+		if err := rows.Scan(&m.commentID, &m.issueID, &m.extID, &m.url, &m.author, &m.body, &m.createdAt, &m.updatedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		moved = append(moved, m)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	reindexed := map[int64]bool{}
+	for _, m := range moved {
+		if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO outside_text(issue_id, forge_id, external_id, url, author, relayed_from, body, created_at, updated_at)
+			VALUES (?,?,?,?,?,'mirror',?,?,?)`, m.issueID, forgeID, m.extID, m.url, m.author, m.body, m.createdAt, m.updatedAt); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE events SET new_value = '' WHERE kind = 'issue.commented' AND json_extract(data, '$.comment_id') = ?`, m.commentID); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `DELETE FROM comments WHERE id = ?`, m.commentID); err != nil {
+			return err
+		}
+		reindexed[m.issueID] = true
+	}
+	for issueID := range reindexed {
+		if err := s.reindex(ctx, t, issueID); err != nil {
+			return err
+		}
+	}
+	_, err = t.ExecContext(ctx, `UPDATE project_repos SET last_synced_at = NULL WHERE forge_id = ? AND sync_issues = 1`, forgeID)
+	return err
 }
 
 // forgePeople lists a forge's logins that are Waypoint people or agents'

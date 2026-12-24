@@ -334,7 +334,8 @@ func (s *Service) fillPRs(ctx context.Context, actor *Actor, prs []*PRSummary) e
 	}
 	in := idList(len(ids))
 	// #nosec G202 -- in is placeholders only; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id, kind, bot, actor, count(*), max(created_at) FROM pr_events WHERE pr_id IN (`+in+`) GROUP BY pr_id, kind, bot, actor`, ids...)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id, kind, bot, CASE WHEN relay_author != '' THEN relay_author ELSE actor END, count(*), max(created_at)
+		FROM pr_events WHERE pr_id IN (`+in+`) GROUP BY pr_id, kind, bot, CASE WHEN relay_author != '' THEN relay_author ELSE actor END`, ids...)
 	if err != nil {
 		return err
 	}
@@ -680,7 +681,7 @@ func (s *Service) GetPullRequest(ctx context.Context, actor *Actor, id int64) (*
 		return nil, err
 	}
 
-	rows, err := s.db.R.QueryContext(ctx, `SELECT kind, actor, bot, sha, url, body, created_at FROM pr_events WHERE pr_id = ? ORDER BY created_at, id LIMIT ?`, id, maxTimeline)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT kind, actor, relay_author, relayed_from, bot, sha, url, body, created_at FROM pr_events WHERE pr_id = ? ORDER BY created_at, id LIMIT ?`, id, maxTimeline)
 	if err != nil {
 		return nil, err
 	}
@@ -694,13 +695,15 @@ func (s *Service) GetPullRequest(ctx context.Context, actor *Actor, id int64) (*
 	}
 	for rows.Next() {
 		var it PRTimelineItem
+		var rawActor, relayAuthor, relayedFrom string
 		var at int64
-		if err := rows.Scan(&it.Kind, &it.Actor, &it.Bot, &it.SHA, &it.URL, &it.Body, &at); err != nil {
+		if err := rows.Scan(&it.Kind, &rawActor, &relayAuthor, &relayedFrom, &it.Bot, &it.SHA, &it.URL, &it.Body, &at); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		it.Actor = cmp(relayAuthor, rawActor)
 		it.At = msTime(at)
-		if it.Body != "" && actor.HidesDrafts() && (voice == nil || voice.screenStoredTimelineBody(ctx, s.db.R, it.Actor, it.Body)) {
+		if it.Body != "" && actor.HidesDrafts() && (voice == nil || voice.screenStoredTimelineBody(ctx, s.db.R, rawActor, relayAuthor, relayedFrom, it.Body)) {
 			it.Body = ""
 		}
 		d.Timeline = append(d.Timeline, it)

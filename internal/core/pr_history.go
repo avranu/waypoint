@@ -134,10 +134,10 @@ func codingAgent(body, author string) string {
 
 // prEventRow is one thing that happened, before it's stored.
 type prEventRow struct {
-	kind, actor, sha, url, body, extID string
-	bot                                bool
-	own                                bool
-	at                                 int64
+	kind, actor, relayAuthor, relayedFrom, sha, url, body, extID string
+	bot                                                          bool
+	own                                                          bool
+	at                                                           int64
 }
 
 func msOr(t *time.Time, def int64) int64 {
@@ -192,8 +192,8 @@ func prHistory(old, cur *PullRequest, actor string, now int64) []prEventRow {
 // records people's merges in the audit log. It reports which were new.
 func (s *Service) savePREvents(ctx context.Context, t *tx, pr *PullRequest, rows []prEventRow, projectID int64, audit bool) error {
 	for _, r := range rows {
-		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO pr_events(pr_id, kind, actor, bot, own, sha, url, body, ext_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			pr.ID, r.kind, r.actor, boolInt(r.bot), boolInt(r.own), r.sha, r.url, excerpt(strings.TrimSpace(r.body), 500), r.extID, r.at)
+		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO pr_events(pr_id, kind, actor, relay_author, relayed_from, bot, own, sha, url, body, ext_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			pr.ID, r.kind, r.actor, r.relayAuthor, r.relayedFrom, boolInt(r.bot), boolInt(r.own), r.sha, r.url, excerpt(strings.TrimSpace(r.body), 500), r.extID, r.at)
 		if err != nil {
 			return err
 		}
@@ -201,7 +201,7 @@ func (s *Service) savePREvents(ctx context.Context, t *tx, pr *PullRequest, rows
 			continue
 		}
 		e := AuditEntry{Category: AuditApproval, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
-			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: cmp(r.url, pr.URL), Actor: r.actor, About: pr.Agent}
+			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: cmp(r.url, pr.URL), Actor: cmp(r.relayAuthor, r.actor), About: pr.Agent}
 		switch r.kind {
 		case "merged":
 			e.Action, e.Detail = "pr.merged", fmt.Sprintf("merged “%s” into %s", pr.Title, cmp(pr.BaseRef, "its base"))
@@ -298,7 +298,11 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	row := prEventRow{kind: a.kind, actor: a.Author, bot: bot, own: s.ownPost(ctx, f, a, ours), sha: a.sha, url: a.URL, body: a.Body, extID: a.ID, at: at}
 	if isMirrorAccount(f, a.Author) {
 		res := v.screenComment(ctx, s.db.R, a.Author, a.Body, true)
-		bot = res.TrustedBot || (res.RelayValid && isBotLogin(res.Author))
+		row.relayedFrom = res.SourceKind
+		if res.RelayValid {
+			row.relayAuthor = res.Author
+		}
+		bot = res.TrustedBot || (res.RelayValid && validTrustedRelayedReviewBot(res.Author))
 		row.bot = bot
 		switch {
 		case res.Outside:
@@ -333,7 +337,7 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: a.kind, Data: map[string]any{"pr_id": pr.ID}})
 		if a.kind != "commented" {
 			t.emit(&Event{Kind: EvPRReview, ProjectID: projectID, New: a.kind, Data: prEventData(pr, map[string]any{
-				"pr": pr.ID, "sha": cmp(a.sha, pr.HeadSHA), "reviewer": a.Author, "verdict": a.kind, "bot": bot})})
+				"pr": pr.ID, "sha": cmp(a.sha, pr.HeadSHA), "reviewer": cmp(row.relayAuthor, a.Author), "verdict": a.kind, "bot": bot})})
 		}
 		return nil
 	})

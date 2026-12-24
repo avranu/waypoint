@@ -630,7 +630,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			err := t.QueryRowContext(ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, url,
 				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(pr_id, kind, ext_id) DO UPDATE SET thread_id = excluded.thread_id, finding_id = coalesce(excluded.finding_id, finding_id),
-				path = excluded.path, line = coalesce(excluded.line, line), body = excluded.body, url = excluded.url, outdated = excluded.outdated,
+				bot = excluded.bot, path = excluded.path, line = coalesce(excluded.line, line), body = excluded.body, url = excluded.url, outdated = excluded.outdated,
 				resolved = excluded.resolved, updated_at = max(updated_at, excluded.updated_at), gone_at = NULL,
 				relay_id = CASE WHEN excluded.relay_id != '' THEN excluded.relay_id ELSE relay_id END,
 				relay_author = CASE WHEN excluded.relay_author != '' THEN excluded.relay_author ELSE relay_author END
@@ -968,19 +968,30 @@ func (s *Service) checkedAgain(ctx context.Context, pr *PullRequest, rc *PRRevie
 		kinds = "'commented','reviewed','approved','changes_requested'"
 	}
 	var n int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND actor = ? COLLATE NOCASE AND kind IN (`+kinds+`)
-		AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
-		return "", false
+	reviewer := cmp(rc.relayAuthor, rc.Author)
+	if rc.mirrored() {
+		if rc.relayAuthor == "" {
+			return "", false
+		}
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND relay_author = ? COLLATE NOCASE AND kind IN (`+kinds+`)
+			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.relayAuthor, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
+			return "", false
+		}
+	} else {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND relay_author = '' AND actor = ? COLLATE NOCASE AND kind IN (`+kinds+`)
+			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
+			return "", false
+		}
 	}
 	if rc.Bot {
 		for _, o := range all {
-			if o.id != rc.id && strings.EqualFold(o.Author, rc.Author) && o.CreatedAt.UnixMilli() > fixedAt &&
+			if o.id != rc.id && o.mirrored() == rc.mirrored() && strings.EqualFold(cmp(o.relayAuthor, o.Author), reviewer) && o.CreatedAt.UnixMilli() > fixedAt &&
 				(rc.Path == "" || o.Path == rc.Path) && similarText(o.Body, rc.Body) {
 				return "", false
 			}
 		}
 	}
-	return rc.Author, true
+	return reviewer, true
 }
 
 var simWordRE = lazyre.New(`[a-z0-9_]{4,}`)

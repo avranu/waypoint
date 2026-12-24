@@ -352,6 +352,7 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		}
 		sets, args = append(sets, "mirror_private = ?"), append(args, mirror)
 	}
+	var newMirrorAccount string
 	if in.MirrorAccount != nil {
 		account, err := mirrorAccount(*in.MirrorAccount)
 		if err != nil {
@@ -359,6 +360,9 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		}
 		if account != cur.MirrorAccount {
 			changes = append(changes, "changed the account its mirror posts as")
+			if account != "" && !strings.EqualFold(account, cur.MirrorAccount) {
+				newMirrorAccount = account
+			}
 		}
 		sets, args = append(sets, "mirror_account = ?"), append(args, account)
 	}
@@ -367,6 +371,11 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 			// #nosec G202 -- only fixed column names and ? placeholders are joined in; values are bound
 			if _, err := t.ExecContext(ctx, `UPDATE forges SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, id)...); err != nil {
 				return err
+			}
+			if newMirrorAccount != "" {
+				if err := s.quarantineMirrorImports(ctx, t, id, newMirrorAccount); err != nil {
+					return err
+				}
 			}
 			if len(changes) > 0 {
 				name := cur.Name

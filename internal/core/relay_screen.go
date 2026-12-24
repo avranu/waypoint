@@ -21,6 +21,18 @@ var defaultTrustedRelayedReviewBots = []string{
 	"coderabbitai[bot]",
 }
 
+// defaultTrustedRelayedBot reports whether login is on the default allowlist
+// (exact case-insensitive match). Used by pure helpers without DB access.
+func defaultTrustedRelayedBot(login string) bool {
+	l := strings.TrimSpace(login)
+	for _, a := range defaultTrustedRelayedReviewBots {
+		if strings.EqualFold(l, a) {
+			return true
+		}
+	}
+	return false
+}
+
 // isMirrorAccount reports whether login matches f's configured mirror account
 // (case-insensitive). A forge's mirror account is a relay-only transport and is
 // never treated as an authorized content author on its own, even when listed in
@@ -172,8 +184,17 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 			}
 		}
 		detail := "reset to default (coderabbitai[bot])"
+		effective := defaultTrustedRelayedReviewBots
 		if len(cleaned) > 0 {
 			detail = "set to " + strings.Join(cleaned, ", ")
+			effective = cleaned
+		}
+		for _, bot := range effective {
+			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text
+				WHERE state = 'held' AND external_id != '' AND relayed_from != '' AND relayed_from != 'mirror'
+					AND author = ? COLLATE NOCASE`, bot); err != nil {
+				return err
+			}
 		}
 		t.audit(AuditEntry{Action: "settings.relayed_review_bots", Category: AuditSettings, TargetType: "settings", Target: trustedRelayedReviewBotsSetting, Detail: detail})
 		return nil
@@ -449,23 +470,27 @@ func parseStoredRelayHeader(body string) (author, sourceKind string, ok bool) {
 
 // screenStoredTimelineBody reports whether a stored pr_events.body must be
 // hidden from an agent reading the PR timeline (c11467). For MirrorAccount
-// rows, savePREvents excerpts bodies (removing newlines and trailing markers)
-// and onPRActivity stores only the header for trusted bots, so this validates
-// either a full relay or the stored leading relay header, failing closed on
-// missing headers, unmapped authors, or lookup errors.
-func (v *prVoice) screenStoredTimelineBody(ctx context.Context, q queryer, login, body string) bool {
-	if !isMirrorAccount(v.f, login) {
+// rows, structured relay_author/relayed_from columns are authoritative; legacy
+// pre-migration rows with relayedFrom=="" fall back to parsing the stored
+// relay header. Missing headers, unmapped authors, or lookup errors fail closed.
+func (v *prVoice) screenStoredTimelineBody(ctx context.Context, q queryer, login, relayAuthor, relayedFrom, body string) bool {
+	if !isMirrorAccount(v.f, login) && relayedFrom == "" {
 		if v.isBot(login) {
 			return false
 		}
 		return v.outside(ctx, q, login)
 	}
-	var author, sourceKind string
-	var ok bool
-	if r, rok := parseRelay(body); rok {
-		author, sourceKind, ok = strings.TrimSpace(r.author), r.forge, true
-	} else {
-		author, sourceKind, ok = parseStoredRelayHeader(body)
+	if relayedFrom == "mirror" {
+		return true
+	}
+	author, sourceKind := strings.TrimSpace(relayAuthor), strings.ToLower(strings.TrimSpace(relayedFrom))
+	ok := author != "" && sourceKind != ""
+	if !ok && relayedFrom == "" {
+		if r, rok := parseRelay(body); rok {
+			author, sourceKind, ok = strings.TrimSpace(r.author), r.forge, true
+		} else {
+			author, sourceKind, ok = parseStoredRelayHeader(body)
+		}
 	}
 	if !ok || author == "" {
 		return true

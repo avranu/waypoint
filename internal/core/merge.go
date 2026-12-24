@@ -137,14 +137,16 @@ type ShippingRun struct {
 }
 
 // changesRequestedBy lists the people whose latest review of the pull
-// request asked for changes.
+// request asked for changes. Mirrored reviews are keyed by (relayed_from,
+// relay_author) so distinct source-forge reviewers never collapse onto the
+// shared mirror transport account (WP-2705).
 func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.kind FROM pr_events e
+	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.relay_author, e.relayed_from, e.kind FROM pr_events e
 		JOIN pull_requests p ON p.id = e.pr_id
 		JOIN forges fg ON fg.id = p.forge_id
 		LEFT JOIN forge_people fp ON fp.forge_id = p.forge_id AND fp.login = e.actor
 		WHERE e.pr_id = ? AND e.bot = 0 AND e.actor != '' AND e.kind IN ('approved','changes_requested')
-			AND NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL
+			AND NOT (e.relayed_from = '' AND fp.forge_id IS NOT NULL AND fp.user_id IS NULL
 				AND (fg.mirror_account = '' OR lower(fg.mirror_account) != lower(e.actor)))
 		ORDER BY e.created_at, e.id`, prID)
 	if err != nil {
@@ -152,21 +154,25 @@ func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string,
 	}
 	defer rows.Close()
 	last := map[string]string{}
+	display := map[string]string{}
 	var order []string
 	for rows.Next() {
-		var who, kind string
-		if err := rows.Scan(&who, &kind); err != nil {
+		var actor, relayAuthor, relayedFrom, kind string
+		if err := rows.Scan(&actor, &relayAuthor, &relayedFrom, &kind); err != nil {
 			return nil, err
 		}
-		if _, ok := last[who]; !ok {
-			order = append(order, who)
+		who := cmp(relayAuthor, actor)
+		key := strings.ToLower(relayedFrom) + "\x00" + strings.ToLower(who)
+		if _, ok := last[key]; !ok {
+			order = append(order, key)
 		}
-		last[who] = kind
+		display[key] = who
+		last[key] = kind
 	}
 	var out []string
-	for _, who := range order {
-		if last[who] == "changes_requested" {
-			out = append(out, who)
+	for _, key := range order {
+		if last[key] == "changes_requested" {
+			out = append(out, display[key])
 		}
 	}
 	return out, rows.Err()

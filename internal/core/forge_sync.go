@@ -175,11 +175,27 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 				return nil
 			}
 			if outside {
-				var cur string
-				if err := t.QueryRowContext(ctx, `SELECT body FROM comments WHERE id = ?`, cid).Scan(&cur); err != nil {
+				var cur, extAuthor, curAgent string
+				if err := t.QueryRowContext(ctx, `SELECT body, external_author, agent FROM comments WHERE id = ?`, cid).Scan(&cur, &extAuthor, &curAgent); err != nil {
 					return err
 				}
 				if cur == body {
+					if f.MirrorAccount != "" && strings.EqualFold(extAuthor, f.MirrorAccount) && strings.EqualFold(curAgent, forgeLoginAgent(f.MirrorAccount)) {
+						// Previously laundered mirror-account comment imported
+						// before WP-2705 (never approved via ApproveOutside):
+						// move it out of comments into outside_text.
+						if err := s.holdOutside(ctx, t, f, heldText{issue: i, externalID: c.ID, url: c.URL, author: author, relayedFrom: screen.SourceKind, body: body}); err != nil {
+							return err
+						}
+						if _, err := t.ExecContext(ctx, `UPDATE events SET new_value = '' WHERE kind = 'issue.commented' AND json_extract(data, '$.comment_id') = ?`, cid); err != nil {
+							return err
+						}
+						if _, err := t.ExecContext(ctx, `DELETE FROM comments WHERE id = ?`, cid); err != nil {
+							return err
+						}
+						t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+						return s.reindex(ctx, t, i.ID)
+					}
 					return s.dropHeld(ctx, t, i, f, c.ID)
 				}
 				return s.holdOutside(ctx, t, f, heldText{issue: i, commentID: cid, externalID: c.ID, url: c.URL, author: author, relayedFrom: screen.SourceKind, body: body})
