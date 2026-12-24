@@ -541,6 +541,7 @@ func (s *Service) ensureRepoProjectWith(ctx context.Context, f *Forge, repo stri
 		}
 	}
 	var projectID int64
+	discard := func() {} // deletes the project made here
 	err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM project_repos WHERE lower(repo) = lower(?) ORDER BY sync_issues DESC, id LIMIT 1`, repo).Scan(&projectID)
 	mirror := err == nil
 	if errors.Is(err, sql.ErrNoRows) {
@@ -562,6 +563,11 @@ func (s *Service) ensureRepoProjectWith(ctx context.Context, f *Forge, repo stri
 			return err
 		}
 		projectID = p.ID
+		discard = func() {
+			if err := s.DeleteProject(context.WithoutCancel(ctx), admin, p.Key); err != nil {
+				s.log.WarnContext(ctx, "delete project left without its repo", "project", p.Key, "repo", repo, "err", err)
+			}
+		}
 	} else if err != nil {
 		return err
 	}
@@ -587,6 +593,8 @@ func (s *Service) ensureRepoProjectWith(ctx context.Context, f *Forge, repo stri
 			}
 			return nil
 		}); err != nil {
+			// Nothing was linked, so a retry would make a second project.
+			discard()
 			return err
 		}
 	} else {
@@ -755,7 +763,8 @@ func (s *Service) UnignoreRepo(ctx context.Context, actor *Actor, forgeID int64,
 // DiscoverRepos attaches every non-ignored repo the forge's token can see, or
 // only those pick names (clearing ignores on ignored repos explicitly listed
 // in pick.Repos), creating projects as needed (admins). It returns how many
-// repos were new.
+// repos were new. It fails if an ignored repo it was to offer again couldn't
+// be attached, which leaves that repo ignored.
 func (s *Service) DiscoverRepos(ctx context.Context, actor *Actor, forgeID int64, pick *RepoPick) (int, error) {
 	f, err := s.discoverForge(ctx, actor, forgeID)
 	if err != nil {
@@ -803,7 +812,12 @@ func (s *Service) DiscoverRepos(ctx context.Context, actor *Actor, forgeID int64
 			return 0, err
 		}
 	}
-	return s.attachRepos(ctx, f, picked, nil) + s.attachRepos(ctx, f, unignored, actor), nil
+	added, _, _ := s.attachRepos(ctx, f, picked, nil)
+	again, failed, err := s.attachRepos(ctx, f, unignored, actor)
+	if err != nil {
+		return 0, invalid("couldn't offer %s again: %s", strings.Join(failed, ", "), PublicError(err))
+	}
+	return added + again, nil
 }
 
 // discoverForge is adminForge for calls that list the forge's repositories.
@@ -823,7 +837,8 @@ func (s *Service) discoverRepos(ctx context.Context, f *Forge) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return s.attachRepos(ctx, f, repos, nil), nil
+	added, _, _ := s.attachRepos(ctx, f, repos, nil)
+	return added, nil
 }
 
 // pendingRepos lists the forge's repos that aren't attached on it yet and
@@ -865,17 +880,22 @@ func (s *Service) listRepos(ctx context.Context, f *Forge, follow bool) (pending
 	return pending, ignored, nil
 }
 
-func (s *Service) attachRepos(ctx context.Context, f *Forge, repos []ForgeRepo, unignoreBy *Actor) int {
-	added := 0
+// attachRepos attaches each repo, logging and passing over those that fail. It
+// returns how many it attached, which failed and the first failure.
+func (s *Service) attachRepos(ctx context.Context, f *Forge, repos []ForgeRepo, unignoreBy *Actor) (added int, failed []string, first error) {
 	for _, r := range repos {
 		g := r.Group
 		if err := s.ensureRepoProjectWith(ctx, f, r.Path, r.ID, &g, unignoreBy); err != nil {
 			s.log.WarnContext(ctx, "auto project", "forge", f.Name, "repo", r.Path, "err", err)
+			failed = append(failed, r.Path)
+			if first == nil {
+				first = err
+			}
 			continue
 		}
 		added++
 	}
-	return added
+	return added, failed, first
 }
 
 type apiComment struct {

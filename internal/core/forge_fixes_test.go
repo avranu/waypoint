@@ -600,6 +600,50 @@ func TestForgeDiscoverPickUnignoresAtomically(t *testing.T) {
 	}
 }
 
+// An ignored repo that can't be attached fails the confirm, stays ignored and
+// leaves no empty project behind for a retry to duplicate.
+func TestForgeDiscoverUnignoreFailureIsReported(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	e.s.Forges = mem
+	f := e.forge("github", "", false)
+	mem.repos[f.ID] = []ForgeRepo{{Path: "me/old"}}
+	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{"me/old"}}); err != nil {
+		t.Fatal(err)
+	}
+	count := func(query string) (n int) {
+		t.Helper()
+		if err := e.s.db.R.QueryRow(query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `CREATE TRIGGER fail_attach BEFORE INSERT ON project_repos
+		BEGIN SELECT RAISE(ABORT, 'disk on fire'); END`); err != nil {
+		t.Fatal(err)
+	}
+	pick := &RepoPick{Repos: []string{"me/old"}}
+	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, pick); err == nil || !strings.Contains(err.Error(), "me/old") {
+		t.Fatalf("confirm with a failing write = %v, want an error naming me/old", err)
+	}
+	if n := count(`SELECT count(*) FROM forge_repo_ignores`); n != 1 {
+		t.Errorf("ignores = %d, want 1", n)
+	}
+	if n := count(`SELECT count(*) FROM projects WHERE name = 'old'`); n != 0 {
+		t.Errorf("projects left behind = %d, want 0", n)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `DROP TRIGGER fail_attach`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, pick); err != nil || n != 1 {
+		t.Fatalf("retry = %d, %v; want 1, nil", n, err)
+	}
+	e.s.Wait()
+	if n := count(`SELECT count(*) FROM projects WHERE name = 'old'`); n != 1 {
+		t.Errorf("projects after retry = %d, want 1", n)
+	}
+}
+
 type comment404Forge struct {
 	*memForge
 	missingIssue int
