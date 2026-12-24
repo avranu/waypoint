@@ -1075,7 +1075,7 @@ index ddd4444..eee5555 100644
 	// spot unless both insert between the same lines.
 	similar := func(blob string, line int, name string) string {
 		return fmt.Sprintf(`diff --git a/pkg/repo_test.go b/pkg/repo_test.go
-index %s..bbb2222 100644
+index %s..f%s 100644
 --- a/pkg/repo_test.go
 +++ b/pkg/repo_test.go
 @@ -%d,3 +%d,4 @@ func Test%s(t *testing.T) {
@@ -1083,7 +1083,7 @@ index %s..bbb2222 100644
  	e := newEnv(t)
 +	seed%s(e)
  	check%sResult(e)
-`, blob, line, line, name, name, name)
+`, blob, blob, line, line, name, name, name)
 	}
 	if hc := DetectHunkConflicts(similar("aaa1111", 18, "Alpha"), similar("ddd4444", 118, "Beta")); len(hc) != 0 {
 		t.Fatalf("5934.1: disjoint insertions sharing only boilerplate context must not conflict, got %+v", hc)
@@ -1590,4 +1590,76 @@ index ddd4444..eee5555 100644
 			t.Fatalf("c11695: expected conflict for cross-base pure insertions at end of block, got %+v", sigEnd)
 		}
 	})
+}
+
+// 5978.1: across different base blobs a few repeated lines don't identify a
+// place, so two hunks meet only where their base-side texts line up.
+func TestDetectHunkConflictsCrossBlobNeedsAlignedText(t *testing.T) {
+	diff := func(blob, hunk string) string {
+		return "diff --git a/f_test.go b/f_test.go\nindex " + blob + "..f" + blob + " 100644\n" +
+			"--- a/f_test.go\n+++ b/f_test.go\n" + hunk
+	}
+	// Two copies of the same setup and trailer, told apart by the function.
+	inTest := func(blob string, line, newCount int, name, change string) string {
+		old := 6 - strings.Count(change, "+")
+		return diff(blob, fmt.Sprintf("@@ -%d,%d +%d,%d @@\n func Test%s(t *testing.T) {\n"+
+			" \tt.Parallel()\n \te := newEnv(t)\n%s }\n \n", line, old, line, newCount, name, change))
+	}
+	// Copies longer than the context window, told apart by the heading.
+	inCopy := func(blob string, line int, name string) string {
+		return diff(blob, fmt.Sprintf("@@ -%d,4 +%d,5 @@ func Test%s(t *testing.T) {\n"+
+			" \te := newEnv(t)\n \te.startServer()\n+\tseed%s(e)\n \te.assertHealthy()\n \te.stopServer()\n",
+			line, line, name, name))
+	}
+	for name, pair := range map[string][2]string{
+		"insert_same_setup_and_trailer": {
+			inTest("aaa1111", 18, 6, "Alpha", "+\tseedA(e)\n"),
+			inTest("ddd4444", 118, 6, "Beta", "+\tseedB(e)\n"),
+		},
+		"remove_the_same_repeated_line": {
+			inTest("aaa1111", 18, 5, "Alpha", "-\tdefer e.cleanupEverything()\n"),
+			inTest("ddd4444", 118, 5, "Beta", "-\tdefer e.cleanupEverything()\n"),
+		},
+		"same_window_different_heading": {
+			inCopy("aaa1111", 18, "Alpha"),
+			inCopy("ddd4444", 118, "Beta"),
+		},
+	} {
+		if hc := DetectHunkConflicts(pair[0], pair[1]); len(hc) != 0 {
+			t.Errorf("%s: unrelated places must not conflict, got %+v", name, hc)
+		}
+	}
+
+	// Insertions at the top of a file have no line before them, and the first
+	// lines needn't be distinctive.
+	top := func(blob, added string) string {
+		return diff(blob, "@@ -1,3 +1,4 @@\n+"+added+"\n {\n \t\"a\": 1,\n \t\"b\": 2,\n")
+	}
+	// A removal and an insertion just below it, from hunks starting apart.
+	removes := diff("aaa1111", "@@ -10,5 +10,4 @@\n \tfirstSharedStatement()\n \tsecondSharedStatement()\n"+
+		"-\tthirdSharedStatement()\n \tfourthSharedStatement()\n \tfifthSharedStatement()\n")
+	inserts := diff("ddd4444", "@@ -41,5 +41,6 @@\n \tsecondSharedStatement()\n \tthirdSharedStatement()\n"+
+		" \tfourthSharedStatement()\n+\taddedStatement()\n \tfifthSharedStatement()\n \tsixthSharedStatement()\n")
+	for name, pair := range map[string][2]string{
+		"insert_at_top_of_file":   {top("aaa1111", "// one"), top("ddd4444", "// two")},
+		"adjacent_shifted_hunks":  {removes, inserts},
+		"adjacent_shifted_hunks2": {inserts, removes},
+	} {
+		if hc := DetectHunkConflicts(pair[0], pair[1]); len(hc) != 1 {
+			t.Errorf("%s: want a conflict, got %+v", name, hc)
+		}
+	}
+}
+
+// c11810: both sides ending on the same content merges cleanly.
+func TestDetectHunkConflictsIdenticalResultIsClean(t *testing.T) {
+	bin := "diff --git a/logo.png b/logo.png\nindex 1111111..2222222 100644\n" +
+		"Binary files a/logo.png and b/logo.png differ\n"
+	text := "diff --git a/f.go b/f.go\nindex 1111111..2222222 100644\n--- a/f.go\n+++ b/f.go\n" +
+		"@@ -1 +1 @@\n-old\n+new\n"
+	for _, d := range []string{bin, text} {
+		if hc := DetectHunkConflicts(d, d); len(hc) != 0 {
+			t.Errorf("identical result must not conflict, got %+v", hc)
+		}
+	}
 }
