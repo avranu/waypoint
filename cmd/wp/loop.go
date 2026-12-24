@@ -865,13 +865,39 @@ func (c *cli) stopLoop(sessionID, dir string, fromHook bool) *sessionLoop {
 	return stopped
 }
 
+// clearLoopGateProgress clears ignored-gate streaks and unverified-Stop
+// alternation counters once an actual loop gate action executes. Dirty-tree
+// executions do not clear the "dirty" gate (or unverified-Stop streak on check)
+// so uncommitted work cannot bypass git-hygiene enforcement.
+func clearLoopGateProgress(l *sessionLoop, executedStage string, cleanTree bool) {
+	if l.IgnoredStage == executedStage || (cleanTree && l.IgnoredStage == "dirty") {
+		l.IgnoredStage = ""
+		l.IgnoredStageHead = ""
+		l.IgnoredStageStreak = 0
+		l.LastIntervenedIgnored = 0
+	}
+	if cleanTree || executedStage != "check" {
+		l.UnverifiedStopStreak = 0
+		l.LastIntervenedUnverified = 0
+	}
+	if l.InterventionSource == "gate" && l.IgnoredStageStreak < loopIgnoredStageThreshold && l.UnverifiedStopStreak < loopUnverifiedStopThreshold {
+		l.InterventionLevel = loopInterventionNone
+		l.InterventionSource = ""
+		l.CleanFailStreak = 0
+		l.LastIntervenedRound = 0
+		l.LastIntervenedHead = ""
+	}
+}
+
 // recordLoopShip records that wp ship opened/updated a PR at current HEAD for
 // an active loop and reports whether unmet gates still remain.
 func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
-	head := gitCurrentHead(cmpStr(checkoutOf(dir), dir))
+	top := checkoutOf(dir)
+	head := gitCurrentHead(cmpStr(top, dir))
+	dirty := top != "" && gitDirty(top)
 	_ = c.updateState(func(s *State) {
 		k, l := findLoopKeyForCLI(s, sessionID, dir, true)
 		if l == nil {
@@ -885,18 +911,7 @@ func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
 		if head != "" {
 			l.ShippedHead = head
 		}
-		if l.IgnoredStage == "ship" || l.IgnoredStage == "dirty" {
-			l.IgnoredStage = ""
-			l.IgnoredStageHead = ""
-			l.IgnoredStageStreak = 0
-			l.LastIntervenedIgnored = 0
-			if l.InterventionSource == "gate" {
-				l.InterventionLevel = loopInterventionNone
-				l.InterventionSource = ""
-			}
-		}
-		l.UnverifiedStopStreak = 0
-		l.LastIntervenedUnverified = 0
+		clearLoopGateProgress(l, "ship", !dirty)
 		l.UpdatedAt = time.Now()
 		s.Loops[k] = l
 		if loopHasUnmetGates(l, head) {
@@ -1149,6 +1164,13 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				l.IgnoredStageHead = head
 				l.IgnoredStageStreak = 1
 				l.LastIntervenedIgnored = 0
+				if l.InterventionSource == "gate" && l.UnverifiedStopStreak < loopUnverifiedStopThreshold {
+					l.InterventionLevel = loopInterventionNone
+					l.InterventionSource = ""
+					l.CleanFailStreak = 0
+					l.LastIntervenedRound = 0
+					l.LastIntervenedHead = ""
+				}
 			case l.IgnoredStage == stage:
 				l.IgnoredStageStreak++
 			default:
@@ -1623,8 +1645,13 @@ func cmdLoopCheck(c *cli, args []string) error {
 	}
 	errDigest := ""
 	checkTree := ""
+	errCount := 0
+	hasErrCount := false
+	var errRefs []string
 	if !passed {
 		errDigest = normalizeCheckErrorDigest(tail)
+		errCount, hasErrCount = extractCheckErrorCount(tail)
+		errRefs = extractCheckErrorRefs(tail)
 		if !dirty {
 			checkTree = gitCurrentTree(cmpStr(top, runDir))
 		}
@@ -1644,16 +1671,7 @@ func cmdLoopCheck(c *cli, args []string) error {
 		cur.LastCheckPassed = passed && !dirty
 		cur.LastCheckOutput = strings.TrimSpace(tail)
 		cur.LastCheckAt = now
-		if cur.IgnoredStage == "check" || cur.IgnoredStage == "dirty" {
-			cur.IgnoredStage = ""
-			cur.IgnoredStageHead = ""
-			cur.IgnoredStageStreak = 0
-			cur.LastIntervenedIgnored = 0
-			if cur.InterventionSource == "gate" {
-				cur.InterventionLevel = loopInterventionNone
-				cur.InterventionSource = ""
-			}
-		}
+		clearLoopGateProgress(cur, "check", !dirty)
 		if passed && !dirty {
 			cur.CheckFailStreak = 0
 			cur.CheckSameErrStreak = 0
@@ -1661,13 +1679,21 @@ func cmdLoopCheck(c *cli, args []string) error {
 			cur.LastCheckFailHead = ""
 			cur.CheckHistory = nil
 			cur.LastIntervenedCheckFails = 0
-			cur.UnverifiedStopStreak = 0
-			cur.LastIntervenedUnverified = 0
 			if cur.InterventionSource == "check" {
 				cur.InterventionLevel = loopInterventionNone
 				cur.InterventionSource = ""
+				cur.CleanFailStreak = 0
+				cur.LastIntervenedRound = 0
+				cur.LastIntervenedHead = ""
 			}
 		} else if !passed {
+			prevCheckHead := cur.StartHead
+			for i := len(cur.CheckHistory) - 1; i >= 0; i-- {
+				if h := cur.CheckHistory[i].HeadSHA; h != "" && h != pinnedSHA {
+					prevCheckHead = h
+					break
+				}
+			}
 			cur.CheckFailStreak++
 			if errDigest != "" && errDigest == cur.LastCheckErrDigest {
 				cur.CheckSameErrStreak++
@@ -1677,10 +1703,14 @@ func cmdLoopCheck(c *cli, args []string) error {
 			}
 			cur.LastCheckFailHead = pinnedSHA
 			cur.CheckHistory = append(cur.CheckHistory, loopCheckRecord{
-				HeadSHA:   pinnedSHA,
-				TreeSHA:   checkTree,
-				ErrDigest: errDigest,
-				At:        now,
+				HeadSHA:       pinnedSHA,
+				PrevHeadSHA:   prevCheckHead,
+				TreeSHA:       checkTree,
+				ErrDigest:     errDigest,
+				ErrorCount:    errCount,
+				HasErrorCount: hasErrCount,
+				ErrorRefs:     errRefs,
+				At:            now,
 			})
 			if len(cur.CheckHistory) > loopMaxCheckHistory {
 				cur.CheckHistory = cur.CheckHistory[len(cur.CheckHistory)-loopMaxCheckHistory:]
@@ -1888,6 +1918,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 	top := checkoutOf(runDir)
 	repoDir := cmpStr(top, runDir)
 	head := gitCurrentHead(repoDir)
+	dirty := top != "" && gitDirty(top)
 	if *shaFlag != "" && head != "" && !commitMatches(*shaFlag, head) {
 		return fmt.Errorf("HEAD is %s, does not match --sha %s", short7(head), *shaFlag)
 	}
@@ -1897,7 +1928,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 		if *selfVerify && cur.HumanArmed && inAgentShell(c) {
 			return errors.New("cannot use --self-verify on a user-armed loop from an agent shell; run a fresh independent verifier")
 		}
-		if top != "" && gitDirty(top) {
+		if dirty {
 			return errors.New("cannot record PASS with uncommitted changes in the working tree; commit first and re-verify")
 		}
 		if cur.CheckCmd != "" && (!cur.LastCheckPassed || (head != "" && cur.LastCheckSHA != head)) {
@@ -1964,18 +1995,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 		l.LastVerifySummary = strings.TrimSpace(*summary)
 		l.StageNudgeKey = ""
 		l.StageNudges = 0
-		if l.IgnoredStage == "verify" || l.IgnoredStage == "dirty" {
-			l.IgnoredStage = ""
-			l.IgnoredStageHead = ""
-			l.IgnoredStageStreak = 0
-			l.LastIntervenedIgnored = 0
-			if l.InterventionSource == "gate" {
-				l.InterventionLevel = loopInterventionNone
-				l.InterventionSource = ""
-			}
-		}
-		l.UnverifiedStopStreak = 0
-		l.LastIntervenedUnverified = 0
+		clearLoopGateProgress(l, "verify", !dirty)
 		l.UpdatedAt = now
 		if v == "fail" {
 			if head != "" && head == l.LastFailHead {
@@ -1991,6 +2011,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 			l.CheckFailStreak = 0
 			l.CheckSameErrStreak = 0
 			l.LastCheckErrDigest = ""
+			l.LastCheckFailHead = ""
 			l.CheckHistory = nil
 			l.InterventionLevel = loopInterventionNone
 			l.InterventionSource = ""
@@ -2086,12 +2107,17 @@ func cmdLoopRecord(c *cli, args []string) error {
 				if l == nil {
 					return
 				}
-				l.CleanFailStreak++
-				if l.CleanFailStreak >= loopCleanRoundsToDecay && l.InterventionLevel > loopInterventionNone && l.Round > l.LastIntervenedRound {
-					l.InterventionLevel = loopInterventionNone
-					l.InterventionSource = ""
-					l.LastIntervenedRound = 0
-					l.LastIntervenedHead = ""
+				canDecayVerify := (l.InterventionSource == "" || l.InterventionSource == "verify" || l.InterventionSource == "reassess") &&
+					!health.hasCheckBlocking() && !health.hasGateBlocking()
+				if canDecayVerify {
+					l.CleanFailStreak++
+					if l.CleanFailStreak >= loopCleanRoundsToDecay && l.InterventionLevel > loopInterventionNone && l.Round > l.LastIntervenedRound {
+						l.InterventionLevel = loopInterventionNone
+						l.InterventionSource = ""
+						l.CleanFailStreak = 0
+						l.LastIntervenedRound = 0
+						l.LastIntervenedHead = ""
+					}
 				}
 				s.Loops[k] = l
 				cp := *l
@@ -2151,6 +2177,18 @@ func cmdLoopReassess(c *cli, args []string) error {
 			return
 		}
 		now := time.Now()
+		if l.InterventionLevel < loopInterventionReassess {
+			l.InterventionLevel = loopInterventionReassess
+			if l.InterventionSource == "" {
+				l.InterventionSource = "reassess"
+			}
+			l.CleanFailStreak = 0
+			l.LastIntervenedRound = l.Round
+			l.LastIntervenedHead = head
+			l.LastIntervenedCheckFails = l.CheckFailStreak
+			l.LastIntervenedIgnored = l.IgnoredStageStreak
+			l.LastIntervenedUnverified = l.UnverifiedStopStreak
+		}
 		appendLoopIntervention(l, loopIntervention{
 			Level:        max(l.InterventionLevel, loopInterventionReassess),
 			Action:       "pivot",
