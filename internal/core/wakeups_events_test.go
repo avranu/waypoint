@@ -1952,7 +1952,7 @@ func (c *faultReadConn) PrepareContext(ctx context.Context, query string) (drive
 	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
 		return pc.PrepareContext(ctx, query)
 	}
-	return c.Conn.Prepare(query)
+	return c.Prepare(query)
 }
 
 // installReadFault replaces s.db.R with a connection to the same SQLite DB
