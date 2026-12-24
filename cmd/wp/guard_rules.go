@@ -48,6 +48,8 @@ type guard struct {
 	site          guardSite
 	dir           string
 	altDirs       []string // alternate possible working dirs after conditional compound groups
+	dirOverflow   bool     // conditional cd branches exceeded maxGuardAltDirs; relative paths fail closed
+	condDepth     int      // nesting depth inside conditional compound groups (if/case/while/for)
 	server        string
 	origin        func() string
 	orig          *string
@@ -65,6 +67,7 @@ type guard struct {
 	foundSources  []foundSource // indexed find sources (1-based IDs in guardFoundToken)
 	argFoundID    int           // 1-based foundSource ID for positional params ($@, $1, `for f; do`)
 	pipeFinds     []int         // incoming piped find source IDs for the current command
+	pipeScripts   []stdinScript // incoming stdin heredoc/here-string scripts for the current command
 	subFinds      []int         // find source IDs emitted by c.Subs for the current command
 	subFetched    bool          // a substitution of the current command emitted fetched output
 	foundDepth    int           // recursion guard for nested foundSource resolution
@@ -72,17 +75,22 @@ type guard struct {
 
 const maxGuardAltDirs = 8
 
-func appendUniqueDirs(dst []string, exclude string, src ...string) []string {
+// appendUniqueDirs appends distinct non-empty directories != exclude up to
+// maxGuardAltDirs. It reports overflow=true if any candidate had to be dropped
+// so callers can fail closed rather than silently losing a branch directory.
+func appendUniqueDirs(dst []string, exclude string, src ...string) ([]string, bool) {
+	overflow := false
 	for _, d := range src {
 		if d == "" || d == exclude || slices.Contains(dst, d) {
 			continue
 		}
 		if len(dst) >= maxGuardAltDirs {
-			break
+			overflow = true
+			continue
 		}
 		dst = append(dst, d)
 	}
-	return dst
+	return dst, overflow
 }
 
 func (g *guard) candidateDirs() []string {
@@ -204,12 +212,55 @@ func appendUniqueInts(dst []int, src ...int) []int {
 	return dst
 }
 
+// stdinScript is literal script text fed via a heredoc or here-string on fd 0
+// (either on a simple command or on a compound-command trailer).
+type stdinScript struct {
+	text      string
+	expands   bool
+	isHeredoc bool
+	overflow  bool
+}
+
+const maxStdinScripts = 8
+
+func appendUniqueScripts(dst []stdinScript, src ...stdinScript) []stdinScript {
+	for _, s := range src {
+		if (s.text == "" && !s.overflow) || slices.Contains(dst, s) {
+			continue
+		}
+		if len(dst) >= maxStdinScripts {
+			if !dst[len(dst)-1].overflow {
+				dst[len(dst)-1] = stdinScript{overflow: true}
+			}
+			continue
+		}
+		dst = append(dst, s)
+	}
+	return dst
+}
+
+func cmdStdinScripts(c *guardCmd) []stdinScript {
+	var out []stdinScript
+	if c.HasHeredoc && c.Heredoc != "" {
+		out = append(out, stdinScript{text: c.Heredoc, expands: c.HeredocExpands, isHeredoc: true})
+	}
+	if c.RedirIn && len(c.HereStrings) > 0 {
+		for _, hs := range c.HereStrings {
+			if hs != "" {
+				out = appendUniqueScripts(out, stdinScript{text: hs, expands: true, isHeredoc: false})
+			}
+		}
+	}
+	return out
+}
+
 // scriptOutput summarizes tainted stdout emitted by a script or command:
-// whether it may contain downloaded web content and which find sources' paths
-// it may have printed.
+// whether it may contain downloaded web content, which find sources' paths it
+// may have printed, and any literal stdin scripts it forwarded to stdout.
 type scriptOutput struct {
 	fetched bool
 	finds   []int
+	scripts []stdinScript
 }
 
 func (o *scriptOutput) merge(other scriptOutput) {
@@ -218,6 +269,9 @@ func (o *scriptOutput) merge(other scriptOutput) {
 	}
 	if len(other.finds) > 0 {
 		o.finds = appendUniqueInts(o.finds, other.finds...)
+	}
+	if len(other.scripts) > 0 {
+		o.scripts = appendUniqueScripts(o.scripts, other.scripts...)
 	}
 }
 
@@ -349,13 +403,13 @@ func mergeVars(a, b map[string][]string) map[string][]string {
 
 // script checks a list of simple commands.
 func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
-	h, _ := g.scriptOut(cmds, depth, false, nil)
+	h, _ := g.scriptOut(cmds, depth, false, nil, nil)
 	return h
 }
 
-// scriptOut checks cmds with optional incoming stdin fetch/find state and
-// returns any guard hit along with the tainted stdout summary.
-func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []int) (*guardHit, scriptOutput) {
+// scriptOut checks cmds with optional incoming stdin fetch/find/script state
+// and returns any guard hit along with the tainted stdout summary.
+func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
 	if depth > guardMaxDepth {
 		return hit(ruleGuard, "shell nesting too deep for the guard to read", "…"), scriptOutput{}
 	}
@@ -373,12 +427,15 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		dir           string
 		lost          bool
 		altDirs       []string
+		dirOverflow   bool
 		installedDirs map[string]bool
 		vars          map[string][]string
 		inFetched     bool
 		outFetched    bool
 		inFinds       []int
 		outFinds      []int
+		inScripts     []stdinScript
+		outScripts    []stdinScript
 	}
 	var stack []groupFrame
 	inGroup := func(cur, anc *guardGroup) bool {
@@ -391,19 +448,23 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 	}
 	fetch := false
 	var pipeFinds []int
+	var pipeScripts []stdinScript
 	var allOut scriptOutput
 	var checkedSubs map[int]bool
-	leaveGroups := func(target *guardGroup) (leftFetch bool, leftFinds []int) {
+	leaveGroups := func(target *guardGroup) (leftFetch bool, leftFinds []int, leftScripts []stdinScript) {
 		for len(stack) > 0 && !inGroup(target, stack[len(stack)-1].group) {
 			f := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
+			if f.conditional {
+				g.condDepth--
+			}
 			switch {
 			case f.isolated:
 				// Subshell, piped, detached, or function-definition groups
 				// cannot mutate the outer shell's dir or variables. A normal
 				// `( ... )` subshell's lockfile install still changes the
 				// filesystem, so installedDirs carries out for it (WP-2689).
-				g.dir, g.lost, g.altDirs, g.vars = f.dir, f.lost, f.altDirs, f.vars
+				g.dir, g.lost, g.altDirs, g.dirOverflow, g.vars = f.dir, f.lost, f.altDirs, f.dirOverflow, f.vars
 				if f.group.Subshell && !f.group.Detached && !f.group.Func {
 					g.installedDirs = mergeDirSet(f.installedDirs, g.installedDirs)
 				} else {
@@ -411,18 +472,23 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				}
 			case f.conditional:
 				// Conditional/loop bodies (if, while, for, case) may or may
-				// not execute: keep the outer dir primary while remembering
-				// any inner cd in altDirs, union vars so neither path hides
-				// the other, and do not trust conditional installs.
-				innerDir, innerAlt := g.dir, g.altDirs
-				g.dir, g.lost, g.altDirs = f.dir, f.lost, f.altDirs
-				g.altDirs = appendUniqueDirs(g.altDirs, g.dir, innerDir)
-				g.altDirs = appendUniqueDirs(g.altDirs, g.dir, innerAlt...)
+				// not execute and may contain multiple branches: keep the
+				// outer dir primary while unioning every reached directory
+				// (setting dirOverflow if capped) and preserving lost state,
+				// union vars so neither path hides the other, and do not
+				// trust conditional installs.
+				innerDirs := g.candidateDirs()
+				innerLost, innerOverflow := g.lost, g.dirOverflow
+				g.dir, g.altDirs = f.dir, f.altDirs
+				var over bool
+				g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, innerDirs...)
+				g.lost = f.lost || innerLost
+				g.dirOverflow = f.dirOverflow || innerOverflow || over
 				g.vars = mergeVars(f.vars, g.vars)
 				g.installedDirs = f.installedDirs
 			}
-			// Any fetch or find output inside a compound command writes to the
-			// group's stdout, so `{ curl URL; true; } | sh` still pipes it.
+			// Any fetch, find, or script output inside a compound command writes
+			// to the group's stdout, so `{ curl URL; true; } | sh` still pipes it.
 			if f.outFetched {
 				fetch = true
 				leftFetch = true
@@ -439,17 +505,25 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 					stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, f.outFinds...)
 				}
 			}
+			if len(f.outScripts) > 0 {
+				pipeScripts = appendUniqueScripts(pipeScripts, f.outScripts...)
+				leftScripts = appendUniqueScripts(leftScripts, f.outScripts...)
+				allOut.scripts = appendUniqueScripts(allOut.scripts, f.outScripts...)
+				if len(stack) > 0 {
+					stack[len(stack)-1].outScripts = appendUniqueScripts(stack[len(stack)-1].outScripts, f.outScripts...)
+				}
+			}
 		}
-		return leftFetch, leftFinds
+		return leftFetch, leftFinds, leftScripts
 	}
-	defer func() { _, _ = leaveGroups(nil) }()
+	defer func() { _, _, _ = leaveGroups(nil) }()
 
 	var pipeInstalledDirs map[string]bool
 	for i, c := range cmds {
 		// Leave finished groups before applying the `;`/`||`/`&&`/`|` boundary,
 		// and enter new groups after it so `;`/`||` resets installedDirs before
 		// the new group's frame snapshots it (preventing stale resurrection).
-		leftFetch, leftFinds := leaveGroups(c.Group)
+		leftFetch, leftFinds, leftScripts := leaveGroups(c.Group)
 		var top *guardGroup
 		if len(stack) > 0 {
 			top = stack[len(stack)-1].group
@@ -465,14 +539,17 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		enteredByPipe := c.PipeIn || (len(toPush) > 0 && toPush[len(toPush)-1].PipeIn)
 		var incomingFetch bool
 		var incomingFinds []int
+		var incomingScripts []stdinScript
 		if enteredByPipe {
 			incomingFetch = fetch
 			incomingFinds = append([]int(nil), pipeFinds...)
+			incomingScripts = append([]stdinScript(nil), pipeScripts...)
 		}
 		first := i == 0
 		if !c.PipeIn {
 			fetch = false
 			pipeFinds = nil
+			pipeScripts = nil
 			if c.AndIn && len(pipeInstalledDirs) > 0 {
 				g.installedDirs = mergeDirSet(g.installedDirs, pipeInstalledDirs)
 			} else if !c.AndIn && (!g.inherit || !first) {
@@ -492,21 +569,25 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 			// inherit from the enclosing group or script.
 			var grpInFetch bool
 			var grpInFinds []int
+			var grpInScripts []stdinScript
 			switch {
 			case grp.PipeIn:
 				grpInFetch = incomingFetch
 				grpInFinds = appendUniqueInts(nil, incomingFinds...)
+				grpInScripts = appendUniqueScripts(nil, incomingScripts...)
 			case len(stack) > 0:
 				parent := stack[len(stack)-1]
 				grpInFetch = parent.inFetched
 				grpInFinds = appendUniqueInts(nil, parent.inFinds...)
+				grpInScripts = appendUniqueScripts(nil, parent.inScripts...)
 			default:
 				grpInFetch = inFetch
 				grpInFinds = appendUniqueInts(nil, inFinds...)
+				grpInScripts = appendUniqueScripts(nil, inScripts...)
 			}
-			// Check for a trailing input redirect or heredoc on this compound
-			// command (e.g. `while read -r f; do ...; done < <(find ...)`,
-			// `{ sh; } < <(curl ...)`, `{ sh; } <<EOF`).
+			// Check for a trailing input redirect, heredoc, or here-string on
+			// this compound command (e.g. `while read -r f; do ...; done < <(find ...)`,
+			// `{ sh; } < <(curl ...)`, `{ sh; } <<EOF`, `{ sh; } <<< '...'`).
 			k := i + 1
 			for k < len(cmds) && inGroup(cmds[k].Group, grp) {
 				k++
@@ -519,6 +600,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				checkedSubs[k] = true
 				grpInFetch = false
 				grpInFinds = nil
+				grpInScripts = cmdStdinScripts(cmds[k])
 				for idx, sub := range cmds[k].Subs {
 					if cmds[k].SubKind(idx) == subOut {
 						continue
@@ -531,6 +613,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 						grpInFetch = true
 					}
 					grpInFinds = appendUniqueInts(grpInFinds, out.finds...)
+					grpInScripts = appendUniqueScripts(grpInScripts, out.scripts...)
 				}
 				hsTaint := g.wordsTaint(cmds[k].HereStrings)
 				if cmds[k].HeredocExpands && cmds[k].Heredoc != "" {
@@ -547,12 +630,17 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				conditional: grp.Conditional,
 				inFetched:   grpInFetch,
 				inFinds:     grpInFinds,
+				inScripts:   grpInScripts,
 			}
 			if frame.isolated || frame.conditional {
 				frame.dir, frame.lost = g.dir, g.lost
 				frame.altDirs = append([]string(nil), g.altDirs...)
+				frame.dirOverflow = g.dirOverflow
 				frame.installedDirs = cloneDirSet(g.installedDirs)
 				frame.vars = cloneVars(g.vars)
+			}
+			if frame.conditional {
+				g.condDepth++
 			}
 			stack = append(stack, frame)
 		}
@@ -564,36 +652,43 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		ownStdin := hasOwnStdin(c)
 		var inheritedFetch bool
 		var inheritedFinds []int
+		var inheritedScripts []stdinScript
 		switch {
 		case c.PipeIn && len(toPush) == 0:
 			inheritedFetch = fetch
 			inheritedFinds = appendUniqueInts(nil, pipeFinds...)
+			inheritedScripts = appendUniqueScripts(nil, pipeScripts...)
 		case len(stack) > 0:
 			inheritedFetch = stack[len(stack)-1].inFetched
 			inheritedFinds = appendUniqueInts(nil, stack[len(stack)-1].inFinds...)
+			inheritedScripts = appendUniqueScripts(nil, stack[len(stack)-1].inScripts...)
 		default:
 			inheritedFetch = inFetch
 			inheritedFinds = appendUniqueInts(nil, inFinds...)
+			inheritedScripts = appendUniqueScripts(nil, inScripts...)
 		}
 		var baseInFetch bool
 		var baseInFinds []int
+		var baseInScripts []stdinScript
 		if !ownStdin {
 			baseInFetch = inheritedFetch
 			baseInFinds = inheritedFinds
+			baseInScripts = inheritedScripts
 		}
 		var subFetched, heredocFetched bool
 		var subFinds, heredocFinds []int
+		var subScripts []stdinScript
 		if !checkedSubs[i] {
 			for idx, sub := range c.Subs {
 				kind := c.SubKind(idx)
 				if kind == subOut {
 					continue
 				}
-				subInFetch, subInFinds := baseInFetch, baseInFinds
+				subInFetch, subInFinds, subInScripts := baseInFetch, baseInFinds, baseInScripts
 				if kind == subHeredoc {
-					subInFetch, subInFinds = inheritedFetch, inheritedFinds
+					subInFetch, subInFinds, subInScripts = inheritedFetch, inheritedFinds, inheritedScripts
 				}
-				h, out := g.childIn(sub, depth+1, subInFetch, subInFinds)
+				h, out := g.childIn(sub, depth+1, subInFetch, subInFinds, subInScripts)
 				if h != nil {
 					return h, scriptOutput{}
 				}
@@ -607,6 +702,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 						subFetched = true
 					}
 					subFinds = appendUniqueInts(subFinds, out.finds...)
+					subScripts = appendUniqueScripts(subScripts, out.scripts...)
 				}
 			}
 		}
@@ -631,6 +727,13 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		}
 		if len(stdinVarTaint.finds) > 0 {
 			activeFinds = appendUniqueInts(activeFinds, stdinVarTaint.finds...)
+		}
+		activeScripts := appendUniqueScripts(nil, baseInScripts...)
+		if ownStdin {
+			activeScripts = appendUniqueScripts(activeScripts, cmdStdinScripts(c)...)
+			if c.RedirIn && len(subScripts) > 0 {
+				activeScripts = appendUniqueScripts(activeScripts, subScripts...)
+			}
 		}
 		// xargs -a <(find …) reads paths from its argument file.
 		if len(subFinds) > 0 && slices.ContainsFunc(c.Words, func(w string) bool { return path.Base(w) == "xargs" }) {
@@ -672,17 +775,18 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				if c.SubKind(idx) != subOut {
 					continue
 				}
-				if h, _ := g.childIn(sub, depth+1, subFetched || heredocFetched, allSubFinds); h != nil {
+				if h, _ := g.childIn(sub, depth+1, subFetched || heredocFetched, allSubFinds, nil); h != nil {
 					g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 					return h, scriptOutput{}
 				}
 			}
 			fetch = false
 			pipeFinds = nil
+			pipeScripts = nil
 			g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 			continue
 		}
-		dirBefore, lostBefore := g.dir, g.lost
+		dirBefore, lostBefore, dirOverflowBefore := g.dir, g.lost, g.dirOverflow
 		altDirsBefore := append([]string(nil), g.altDirs...)
 		rest, restOpen, assigns, extraScripts, inChild, h := g.unwrap(c.Words, c.Open)
 		if h != nil {
@@ -754,8 +858,10 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		}
 		prevPipeFetch := g.pipeFetch
 		prevPipeFinds := g.pipeFinds
+		prevPipeScripts := g.pipeScripts
 		g.pipeFetch = activeFetch
 		g.pipeFinds = activeFinds
+		g.pipeScripts = activeScripts
 		var simpleOut scriptOutput
 		ranBody := false
 		for _, sh := range extraScripts {
@@ -773,10 +879,11 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		}
 		g.pipeFetch = prevPipeFetch
 		g.pipeFinds = prevPipeFinds
+		g.pipeScripts = prevPipeScripts
 		g.open = prev
 		g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 		if inChild || inSubshell {
-			g.dir, g.lost, g.altDirs = dirBefore, lostBefore, altDirsBefore
+			g.dir, g.lost, g.altDirs, g.dirOverflow = dirBefore, lostBefore, altDirsBefore, dirOverflowBefore
 		}
 		if scopedAssigns {
 			if !evalScoped || inChild || inSubshell {
@@ -821,17 +928,20 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				}
 			}
 		}
-		// Compute what this command's stdout may carry: fetched content and/or
-		// find paths. Trailing redirects after a closed compound group (empty
-		// Words, e.g. `{ curl …; } > >(sh)`) carry what the group emitted.
+		// Compute what this command's stdout may carry: fetched content, find
+		// paths, and/or forwarded stdin scripts. Trailing redirects after a
+		// closed compound group (empty Words, e.g. `{ curl …; } > >(sh)`)
+		// carry what the group emitted.
 		var cmdOut scriptOutput
 		if len(c.Words) == 0 {
 			if checkedSubs[i] {
 				cmdOut.fetched = leftFetch
 				cmdOut.finds = append([]int(nil), leftFinds...)
+				cmdOut.scripts = append([]stdinScript(nil), leftScripts...)
 			} else {
 				cmdOut.fetched = leftFetch || subFetched || heredocFetched || stdinVarTaint.fetched
 				cmdOut.finds = appendUniqueInts(append([]int(nil), leftFinds...), allSubFinds...)
+				cmdOut.scripts = appendUniqueScripts(append([]stdinScript(nil), leftScripts...), activeScripts...)
 			}
 		} else {
 			readsPipe := !ranBody && (usesXargs(c.Words, name) || !ignoresStdin(name))
@@ -846,6 +956,9 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 			if len(activeFinds) > 0 && readsPipe {
 				cmdOut.finds = appendUniqueInts(cmdOut.finds, activeFinds...)
 			}
+			if len(activeScripts) > 0 && readsPipe {
+				cmdOut.scripts = appendUniqueScripts(cmdOut.scripts, activeScripts...)
+			}
 			if name == "find" {
 				roots, exprIdx := findRoots(args)
 				if id := g.addFoundSource(roots, findHasFilter(args, exprIdx)); id > 0 {
@@ -859,7 +972,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 			if c.SubKind(idx) != subOut {
 				continue
 			}
-			if h, _ := g.childIn(sub, depth+1, cmdOut.fetched, cmdOut.finds); h != nil {
+			if h, _ := g.childIn(sub, depth+1, cmdOut.fetched, cmdOut.finds, cmdOut.scripts); h != nil {
 				return h, scriptOutput{}
 			}
 		}
@@ -881,6 +994,15 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		} else {
 			pipeFinds = nil
 		}
+		if len(cmdOut.scripts) > 0 {
+			pipeScripts = append([]stdinScript(nil), cmdOut.scripts...)
+			allOut.scripts = appendUniqueScripts(allOut.scripts, cmdOut.scripts...)
+			if len(stack) > 0 {
+				stack[len(stack)-1].outScripts = appendUniqueScripts(stack[len(stack)-1].outScripts, cmdOut.scripts...)
+			}
+		} else {
+			pipeScripts = nil
+		}
 	}
 	return nil, allOut
 }
@@ -901,37 +1023,40 @@ func cloneVars(src map[string][]string) map[string][]string {
 // child checks commands a child shell runs ($( ), bash -c, a heredoc
 // script, find -exec): its cd, variables and installs don't carry back to this one.
 func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
-	h, _ := g.childIn(cmds, depth, false, nil)
+	h, _ := g.childIn(cmds, depth, false, nil, nil)
 	return h
 }
 
 func (g *guard) childOut(cmds []*guardCmd, depth int) (*guardHit, scriptOutput) {
-	return g.childIn(cmds, depth, false, nil)
+	return g.childIn(cmds, depth, false, nil, nil)
 }
 
-func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int) (*guardHit, scriptOutput) {
-	dir, lost := g.dir, g.lost
+func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
+	dir, lost, dirOverflow, condDepth := g.dir, g.lost, g.dirOverflow, g.condDepth
 	altDirs := append([]string(nil), g.altDirs...)
 	installedDirs := cloneDirSet(g.installedDirs)
 	inherit, pipeFetch := g.inherit, g.pipeFetch
-	pipeFinds, subFinds, subFetched := g.pipeFinds, g.subFinds, g.subFetched
+	pipeFinds, pipeScripts, subFinds, subFetched := g.pipeFinds, g.pipeScripts, g.subFinds, g.subFetched
 	savedVars := cloneVars(g.vars)
 	argVars, hasArgVars := g.argVars, g.hasArgVars
 	g.altDirs = append([]string(nil), g.altDirs...)
+	g.condDepth = 0
 	g.installedDirs = cloneDirSet(g.installedDirs)
 	g.inherit = true
 	g.pipeFetch = false
 	g.pipeFinds = nil
+	g.pipeScripts = nil
 	g.subFinds = nil
 	g.subFetched = false
 	g.argVars, g.hasArgVars = nil, false
 	defer func() {
-		g.dir, g.lost, g.altDirs, g.installedDirs, g.inherit, g.pipeFetch = dir, lost, altDirs, installedDirs, inherit, pipeFetch
-		g.pipeFinds, g.subFinds, g.subFetched = pipeFinds, subFinds, subFetched
+		g.dir, g.lost, g.altDirs, g.dirOverflow, g.condDepth = dir, lost, altDirs, dirOverflow, condDepth
+		g.installedDirs, g.inherit, g.pipeFetch = installedDirs, inherit, pipeFetch
+		g.pipeFinds, g.pipeScripts, g.subFinds, g.subFetched = pipeFinds, pipeScripts, subFinds, subFetched
 		g.vars = savedVars
 		g.argVars, g.hasArgVars = argVars, hasArgVars
 	}()
-	return g.scriptOut(cmds, depth, inFetch, inFinds)
+	return g.scriptOut(cmds, depth, inFetch, inFinds, inScripts)
 }
 
 func (g *guard) expandPaths(raw string, stripUnknown bool) []string {
@@ -939,13 +1064,14 @@ func (g *guard) expandPaths(raw string, stripUnknown bool) []string {
 	return exps
 }
 
-func (g *guard) resolve(dir, raw string) string {
+func (g *guard) resolveAll(dir, raw string) []string {
+	var out []string
 	for _, exp := range g.expandPaths(raw, false) {
-		if p := g.site.resolve(dir, exp); p != "" {
-			return p
+		if p := g.site.resolve(dir, exp); p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
 		}
 	}
-	return ""
+	return out
 }
 
 func allShellAssigns(words []string) bool {
@@ -2308,21 +2434,159 @@ func unescapeHeredoc(body string) string {
 	return b.String()
 }
 
+func readsStdinShell(name string, args []string) bool {
+	return (shellNames[name] || name == "source" || name == ".") && readsStdinAsCode(name, args)
+}
+
+func refersToUnknownVar(raw string, vars map[string][]string) bool {
+	if !strings.Contains(raw, "$") || len(vars) == 0 {
+		return false
+	}
+	for name, vs := range vars {
+		if slices.Contains(vs, guardUnknownVal) && refersToVar(raw, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// onlyBoundVars reports whether every shell variable reference in word names a
+// variable explicitly bound to a static value earlier in the same script.
+func onlyBoundVars(word string, bound map[string]bool) bool {
+	if len(bound) == 0 {
+		return false
+	}
+	found := false
+	for i := 0; i < len(word); i++ {
+		if word[i] != '$' {
+			continue
+		}
+		if i+1 >= len(word) {
+			continue
+		}
+		switch {
+		case word[i+1] == '{':
+			end := strings.IndexByte(word[i+2:], '}')
+			if end < 0 {
+				return false
+			}
+			inner := word[i+2 : i+2+end]
+			if strings.HasPrefix(inner, "!") {
+				return false
+			}
+			k := 0
+			for k < len(inner) && (k == 0 && isShellVarStart(inner[k]) || k > 0 && isShellVarChar(inner[k])) {
+				k++
+			}
+			if k == 0 || !bound[inner[:k]] {
+				return false
+			}
+			found = true
+			i = i + 2 + end
+		case isShellVarStart(word[i+1]):
+			j := i + 2
+			for j < len(word) && isShellVarChar(word[j]) {
+				j++
+			}
+			if !bound[word[i+1:j]] {
+				return false
+			}
+			found = true
+			i = j - 1
+		case isShellSpecialVar(word[i+1]):
+			return false
+		}
+	}
+	return found
+}
+
+// hasDynamicScriptCmd reports whether script executes a command whose command
+// word itself depends on an unexpanded shell variable or command substitution
+// (e.g. `$S`, `$(cat /tmp/payload)`, `exec "$S"`) not statically bound earlier
+// in script.
+func hasDynamicScriptCmd(script string) bool {
+	cmds := parseShell(script)
+	bound := map[string]bool{}
+	for _, c := range cmds {
+		if len(c.Words) == 0 {
+			continue
+		}
+		if allShellAssigns(c.Words) {
+			for _, w := range c.Words {
+				name, val, ok := strings.Cut(w, "=")
+				name = strings.TrimSuffix(name, "+")
+				if ok && isShellVarName(name) && !strings.Contains(val, "$") && !strings.Contains(val, subPlaceholder) {
+					bound[name] = true
+				}
+			}
+			continue
+		}
+		i := 0
+		for i < len(c.Words) && isAssignment(c.Words[i]) {
+			i++
+		}
+		for i < len(c.Words) {
+			b := path.Base(c.Words[i])
+			if b == "command" || b == "builtin" || b == "exec" || b == "time" || b == "nohup" {
+				i++
+				for i < len(c.Words) && strings.HasPrefix(c.Words[i], "-") {
+					i++
+				}
+				continue
+			}
+			break
+		}
+		if i >= len(c.Words) {
+			continue
+		}
+		cmdWord := c.Words[i]
+		if cmdWord == "for" && i+1 < len(c.Words) && isShellVarName(c.Words[i+1]) {
+			staticList := len(c.Words) > i+3 && c.Words[i+2] == "in"
+			if staticList {
+				for _, item := range c.Words[i+3:] {
+					if strings.Contains(item, "$") || strings.Contains(item, subPlaceholder) {
+						staticList = false
+						break
+					}
+				}
+			}
+			if staticList {
+				bound[c.Words[i+1]] = true
+			}
+			continue
+		}
+		if strings.Contains(cmdWord, subPlaceholder) {
+			return true
+		}
+		if strings.Contains(cmdWord, "$") && !onlyBoundVars(cmdWord, bound) {
+			return true
+		}
+	}
+	return false
+}
+
 // runExpandedScripts runs execFn on raw script and, when script references
-// tracked shell variables, also expands those variables against outerVars
+// shell variables or substitutions, expands tracked variables against outerVars
 // (and optionally extraVars) so `S='echo x > /etc/hosts'; bash -c "$S"`,
-// `eval "$S"`, `wp --check "$S"`, and `sh <<EOF\n$S\nEOF` are checked.
+// `eval "$S"`, `wp --check "$S"`, `sh <<EOF\n$S\nEOF`, and `sh <<< "$S"` are
+// checked. It fails closed with ruleGuard when the evaluated script depends on
+// an unknown/overflow variable or an unexpanded dynamic command word.
 func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map[string][]string, execFn func(string) (*guardHit, scriptOutput)) (*guardHit, scriptOutput) {
 	h, out := execFn(script)
-	if h != nil || !strings.Contains(script, "$") {
+	if h != nil {
 		return h, out
 	}
-	seen := map[string]bool{script: true}
+	if !strings.Contains(script, "$") && !strings.Contains(script, subPlaceholder) {
+		return nil, out
+	}
+	seenExec := map[string]bool{script: true}
+	var expanded []string
+	overflow := false
 	tryVars := func(vars map[string][]string) *guardHit {
-		if len(vars) == 0 {
-			return nil
+		exps, fit := expandShellVars(script, g.site.home, vars, false, &g.expandSteps)
+		if !fit {
+			overflow = true
 		}
-		exps, _ := expandShellVars(script, g.site.home, vars, false, &g.expandSteps)
 		for _, exp := range exps {
 			if strings.Contains(exp, guardFetchToken) {
 				if hit := g.keep(hit(ruleWebCode, "running code downloaded from the web", what, cut(script, 60))); hit != nil {
@@ -2330,10 +2594,13 @@ func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map
 				}
 				continue
 			}
-			if seen[exp] {
+			if !slices.Contains(expanded, exp) {
+				expanded = append(expanded, exp)
+			}
+			if seenExec[exp] {
 				continue
 			}
-			seen[exp] = true
+			seenExec[exp] = true
 			eh, eOut := execFn(exp)
 			out.merge(eOut)
 			if eh != nil {
@@ -2345,16 +2612,67 @@ func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map
 	if h = tryVars(outerVars); h != nil {
 		return h, out
 	}
-	if h = tryVars(extraVars); h != nil {
-		return h, out
+	if len(extraVars) > 0 {
+		if h = tryVars(extraVars); h != nil {
+			return h, out
+		}
+	}
+	if overflow || refersToUnknownVar(script, outerVars) || refersToUnknownVar(script, extraVars) {
+		if h = g.keep(hit(ruleGuard, "running a shell script the guard can't read", what, cut(script, 60))); h != nil {
+			return h, out
+		}
+	}
+	for _, exp := range expanded {
+		if hasDynamicScriptCmd(exp) {
+			if h = g.keep(hit(ruleGuard, "running a shell script the guard can't read", what, cut(script, 60))); h != nil {
+				return h, out
+			}
+		}
+	}
+	return nil, out
+}
+
+// runStdinScripts checks all stdin heredoc and here-string scripts reaching a
+// shell interpreter (bare, inside a compound group, or piped from cat/etc.).
+func (g *guard) runStdinScripts(name string, scripts []stdinScript, depth int) (*guardHit, scriptOutput) {
+	var out scriptOutput
+	for _, sc := range scripts {
+		if sc.overflow {
+			if h := g.keep(hit(ruleGuard, "too many stdin scripts for the guard to read", name)); h != nil {
+				return h, out
+			}
+			continue
+		}
+		body := sc.text
+		if body == "" {
+			continue
+		}
+		var h *guardHit
+		var sOut scriptOutput
+		if sc.expands {
+			what := name + " <<<"
+			if sc.isHeredoc {
+				body = unescapeHeredoc(body)
+				what = name + " <<EOF"
+			}
+			h, sOut = g.runExpandedScripts(what, body, g.cmdVars(), nil, func(s string) (*guardHit, scriptOutput) {
+				return g.childIn(parseShell(s), depth+1, false, nil, nil)
+			})
+		} else {
+			h, sOut = g.childIn(parseShell(body), depth+1, false, nil, nil)
+		}
+		out.merge(sOut)
+		if h != nil {
+			return h, out
+		}
 	}
 	return nil, out
 }
 
 // simple checks one simple command whose name and arguments are given.
 // ranBody reports whether simple executed an inline script body (shell -c,
-// eval, or a shell heredoc) whose returned scriptOutput already reflects any
-// stdin forwarding.
+// eval, or a shell stdin script) whose returned scriptOutput already reflects
+// any stdin forwarding.
 func (g *guard) simple(c *guardCmd, name string, args []string, depth int) (*guardHit, scriptOutput, bool) {
 	if h := g.writes(c, name, args); h != nil {
 		return h, scriptOutput{}, false
@@ -2369,19 +2687,17 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) (*gua
 	}
 	var out scriptOutput
 	ranBody := false
-	if shellNames[name] && c.Heredoc != "" {
-		body := c.Heredoc
-		var h *guardHit
-		var hOut scriptOutput
-		if c.HeredocExpands {
-			body = unescapeHeredoc(body)
-			h, hOut = g.runExpandedScripts(name+" <<EOF", body, g.cmdVars(), nil, func(s string) (*guardHit, scriptOutput) {
-				return g.childIn(parseShell(s), depth+1, false, nil)
-			})
-		} else {
-			h, hOut = g.childIn(parseShell(body), depth+1, false, nil)
+	// Check downloaded-code-on-stdin before parsing literal stdin scripts so
+	// `sh <<< "$(curl ...)"` and `S=$(curl ...); { sh; } <<< "$S"` report
+	// ruleWebCode rather than ruleGuard on an unexpanded placeholder.
+	if g.pipeFetch && readsStdinAsCode(name, args) {
+		if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
+			return h, out, ranBody
 		}
-		out.merge(hOut)
+	}
+	if readsStdinShell(name, args) && len(g.pipeScripts) > 0 {
+		h, sOut := g.runStdinScripts(name, g.pipeScripts, depth)
+		out.merge(sOut)
 		ranBody = true
 		if h != nil {
 			return h, out, true
@@ -2421,7 +2737,7 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) (*gua
 			extraVars = g.vars
 		}
 		h, evOut := g.runExpandedScripts("eval", strings.Join(args, " "), g.cmdVars(), extraVars, func(s string) (*guardHit, scriptOutput) {
-			return g.scriptOut(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds)
+			return g.scriptOut(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds, g.pipeScripts)
 		})
 		out.merge(evOut)
 		return h, out, true
@@ -2655,7 +2971,7 @@ func (g *guard) shellBody(args []string, depth int) (*guardHit, scriptOutput, bo
 	}
 	// The script's commands share the caller's stdin, as eval's do.
 	h, out := g.runExpandedScripts("sh -c", script, g.cmdVars(), extraVars, func(s string) (*guardHit, scriptOutput) {
-		return g.childIn(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds)
+		return g.childIn(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds, g.pipeScripts)
 	})
 	return h, out, true
 }
@@ -2691,9 +3007,10 @@ var rePositional = lazyre.New(`\$(\{[0-9@*][^}]*\}|[0-9@*])`)
 // foundSource is one find invocation's starting roots, candidate working
 // directories, and whether its expression narrowed the paths emitted.
 type foundSource struct {
-	roots    []string
-	dirs     []string
-	filtered bool
+	roots       []string
+	dirs        []string
+	dirOverflow bool
+	filtered    bool
 }
 
 func (g *guard) addFoundSource(roots []string, filtered bool) int {
@@ -2701,9 +3018,10 @@ func (g *guard) addFoundSource(roots []string, filtered bool) int {
 		return 0
 	}
 	g.foundSources = append(g.foundSources, foundSource{
-		roots:    append([]string(nil), roots...),
-		dirs:     g.candidateDirs(),
-		filtered: filtered,
+		roots:       append([]string(nil), roots...),
+		dirs:        g.candidateDirs(),
+		dirOverflow: g.dirOverflow,
+		filtered:    filtered,
 	})
 	return len(g.foundSources)
 }
@@ -2733,14 +3051,15 @@ func (g *guard) foundWriteHit(id int, mode writeMode) *guardHit {
 		return hit(ruleGuard, "nested find too deep for the guard to read", "find")
 	}
 	src := g.foundSources[id-1]
-	dir, altDirs := g.dir, g.altDirs
+	dir, altDirs, dirOverflow := g.dir, g.altDirs, g.dirOverflow
 	if len(src.dirs) > 0 {
 		g.dir = src.dirs[0]
 		g.altDirs = src.dirs[1:]
 	}
+	g.dirOverflow = src.dirOverflow
 	g.foundDepth++
 	defer func() {
-		g.dir, g.altDirs = dir, altDirs
+		g.dir, g.altDirs, g.dirOverflow = dir, altDirs, dirOverflow
 		g.foundDepth--
 	}()
 	if mode != writeEmptyDir {
@@ -2799,22 +3118,77 @@ func (g *guard) chdir(args []string) {
 		g.lost = true
 		return
 	}
-	if p := g.resolve(g.dir, target); p != "" {
-		g.dir = p
-		if filepath.IsAbs(target) || target == "~" || strings.HasPrefix(target, "~/") {
-			g.altDirs = nil
-		} else if len(g.altDirs) > 0 {
-			var next []string
-			for _, d := range g.altDirs {
-				if q := g.resolve(d, target); q != "" {
-					next = appendUniqueDirs(next, g.dir, q)
+	isAbs := filepath.IsAbs(target) || target == "~" || strings.HasPrefix(target, "~/")
+	if g.condDepth > 0 {
+		// Inside a conditional/branching group (if/elif/else, case, while, for),
+		// accumulate directories monotonically so a later branch's `cd /tmp`
+		// never erases an earlier branch's `cd /etc`, and relative `cd` in a
+		// later branch resolves from every reachable directory (including the
+		// group entry directory).
+		prev := g.candidateDirs()
+		var resolved []string
+		if isAbs {
+			resolved = g.resolveAll(g.dir, target)
+		} else {
+			for _, d := range prev {
+				for _, p := range g.resolveAll(d, target) {
+					if !slices.Contains(resolved, p) {
+						resolved = append(resolved, p)
+					}
 				}
 			}
-			g.altDirs = next
 		}
-	} else {
-		g.lost = true
+		if len(resolved) == 0 {
+			g.lost = true
+			return
+		}
+		g.dir = resolved[0]
+		var over1, over2 bool
+		g.altDirs, over1 = appendUniqueDirs(nil, g.dir, prev...)
+		g.altDirs, over2 = appendUniqueDirs(g.altDirs, g.dir, resolved[1:]...)
+		if over1 || over2 {
+			g.dirOverflow = true
+		}
+		return
 	}
+	// Unconditional top-level cd.
+	if isAbs {
+		resolved := g.resolveAll(g.dir, target)
+		if len(resolved) == 0 {
+			g.lost = true
+			return
+		}
+		g.dir = resolved[0]
+		var over bool
+		g.altDirs, over = appendUniqueDirs(nil, g.dir, resolved[1:]...)
+		g.dirOverflow = over
+		g.lost = false
+		return
+	}
+	primary := g.resolveAll(g.dir, target)
+	if len(primary) == 0 {
+		g.lost = true
+		return
+	}
+	g.dir = primary[0]
+	var next []string
+	var over bool
+	next, over = appendUniqueDirs(next, g.dir, primary[1:]...)
+	if over {
+		g.dirOverflow = true
+	}
+	for _, d := range g.altDirs {
+		qs := g.resolveAll(d, target)
+		if len(qs) == 0 {
+			g.lost = true
+			continue
+		}
+		next, over = appendUniqueDirs(next, g.dir, qs...)
+		if over {
+			g.dirOverflow = true
+		}
+	}
+	g.altDirs = next
 }
 
 // stateWhy is the refusal for writing the CLI's state file, or feeding its
@@ -2862,7 +3236,7 @@ func (g *guard) wpShellHit(what, script string, depth int) (*guardHit, scriptOut
 		}
 	}
 	return g.runExpandedScripts(what, script, g.cmdVars(), nil, func(s string) (*guardHit, scriptOutput) {
-		return g.childIn(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds)
+		return g.childIn(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds, g.pipeScripts)
 	})
 }
 
@@ -3030,7 +3404,7 @@ func (g *guard) installHit(name string, args []string) *guardHit {
 		if pmInstalls(name, args) {
 			return h()
 		}
-		if lockfileInstall(name, args) && !g.lost && g.dir != "" {
+		if lockfileInstall(name, args) && !g.lost && !g.dirOverflow && len(g.altDirs) == 0 && g.dir != "" {
 			if g.installedDirs == nil {
 				g.installedDirs = map[string]bool{}
 			}
@@ -3436,24 +3810,43 @@ func (g *guard) npxHit(name string, args []string) *guardHit {
 		strings.HasPrefix(cmd, ".") || strings.HasPrefix(cmd, "~") || filepath.IsAbs(cmd):
 		return nil
 	}
-	dir := g.dir
-	if prefix != "" {
-		if dir = g.site.resolve(g.dir, prefix); dir == "" {
-			return nil
+	dirHasCmd := func(dir string) bool {
+		if g.hasInstalledDir(dir) || npmLocal(dir, cmd) {
+			return true
 		}
-	}
-	if g.hasInstalledDir(dir) || npmLocal(dir, cmd) {
-		return nil
-	}
-	for _, w := range workspaces {
-		wd := g.site.resolve(dir, w)
-		if fi, err := os.Stat(wd); wd == "" || err != nil || !fi.IsDir() || g.hasInstalledDir(wd) || npmLocal(wd, cmd) {
-			return nil
+		for _, w := range workspaces {
+			wd := g.site.resolve(dir, w)
+			if fi, err := os.Stat(wd); wd == "" || err != nil || !fi.IsDir() || g.hasInstalledDir(wd) || npmLocal(wd, cmd) {
+				return true
+			}
 		}
+		return false
 	}
 	h.way = "There is no node_modules/.bin/" + cmd + " here, so " + name + " would download a package named `" + cmd +
 		"` from the registry. Install the repository's own packages first (`npm ci` runs unattended), then run it again"
-	return h
+	absPrefix := prefix != "" && (filepath.IsAbs(prefix) || prefix == "~" || strings.HasPrefix(prefix, "~/"))
+	if absPrefix {
+		dir := g.site.resolve(g.dir, prefix)
+		if dir == "" || dirHasCmd(dir) {
+			return nil
+		}
+		return h
+	}
+	if g.dirOverflow {
+		return h
+	}
+	for _, baseDir := range g.candidateDirs() {
+		dir := baseDir
+		if prefix != "" {
+			if dir = g.site.resolve(baseDir, prefix); dir == "" {
+				continue
+			}
+		}
+		if !dirHasCmd(dir) {
+			return h
+		}
+	}
+	return nil
 }
 
 // npmLocal: cmd is installed in a node_modules from dir up, where npx looks
@@ -5193,50 +5586,68 @@ func gitSymbolicRefMutates(args []string) bool {
 // gitHit: a git command that changes a repository other than the session's,
 // by cd, -C, --git-dir, GIT_DIR, GIT_WORK_TREE, or --work-tree.
 func (g *guard) gitHit(args []string) *guardHit {
-	workDir := g.dir
+	workDirs := g.candidateDirs()
+	absWorkDir := false
 	var dirs []string
-	resolveGitArg := func(base, raw string) []string {
+	resolveGitArg := func(bases []string, raw string) ([]string, bool) {
 		var out []string
-		add := func(exp string) {
-			if p := g.site.resolve(base, exp); p != "" {
+		allAbs := false
+		add := func(base, exp string) {
+			if p := g.site.resolve(base, exp); p != "" && !slices.Contains(out, p) {
 				out = append(out, p)
 			}
 		}
 		exps := g.expandPaths(raw, false)
-		for _, exp := range exps {
-			add(exp)
+		if len(exps) > 0 {
+			allAbs = true
+			for _, exp := range exps {
+				if !filepath.IsAbs(exp) && exp != "~" && !strings.HasPrefix(exp, "~/") {
+					allAbs = false
+				}
+				for _, base := range bases {
+					add(base, exp)
+				}
+			}
 		}
 		if strings.Contains(raw, "$") || strings.Contains(raw, subPlaceholder) {
+			allAbs = false
 			skipAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
 			for _, stripped := range g.expandPaths(raw, true) {
 				if stripped == "" || (skipAbs && strings.HasPrefix(stripped, "/")) {
 					continue
 				}
-				add(stripped)
+				for _, base := range bases {
+					add(base, stripped)
+				}
 			}
 		}
-		return out
+		return out, allAbs
 	}
 	if gd, ok := lookupPathVars("GIT_DIR", g.site.home, g.vars); ok {
 		for _, v := range gd {
-			dirs = append(dirs, resolveGitArg(workDir, v)...)
+			ps, _ := resolveGitArg(workDirs, v)
+			dirs = append(dirs, ps...)
 		}
 	}
 	if wt, ok := lookupPathVars("GIT_WORK_TREE", g.site.home, g.vars); ok {
 		for _, v := range wt {
-			dirs = append(dirs, resolveGitArg(workDir, v)...)
+			ps, _ := resolveGitArg(workDirs, v)
+			dirs = append(dirs, ps...)
 		}
 	}
 	opts, verb, subIdx := parseGitGlobals(args)
 	for _, opt := range opts {
 		switch opt.kind {
 		case "-C", "--work-tree":
-			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
-				workDir = ps[0]
+			if ps, isAbs := resolveGitArg(workDirs, opt.val); len(ps) > 0 {
+				workDirs = ps
+				if isAbs {
+					absWorkDir = true
+				}
 				dirs = append(dirs, ps...)
 			}
 		case "--git-dir":
-			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
+			if ps, _ := resolveGitArg(workDirs, opt.val); len(ps) > 0 {
 				dirs = append(dirs, ps...)
 			}
 		}
@@ -5244,18 +5655,16 @@ func (g *guard) gitHit(args []string) *guardHit {
 	if verb == "" || !gitVerbMutates(verb, args[subIdx:]) {
 		return nil
 	}
-	dirs = append(dirs, workDir)
-	for _, d := range g.altDirs {
-		if d != "" && d != workDir {
-			dirs = append(dirs, d)
-		}
-	}
+	dirs = append(dirs, workDirs...)
 	for _, d := range dirs {
 		if g.site.foreign(d) {
 			h := hit(ruleRepo, "changing a repository other than this session's", "git", d, verb)
 			h.ask = true
 			return h
 		}
+	}
+	if !absWorkDir && g.dirOverflow {
+		return hit(ruleGuard, "working directory has more conditional branches than the guard checks", "git", verb)
 	}
 	return nil
 }
@@ -5370,6 +5779,11 @@ func (g *guard) checkWriteTargets(targets []writeTarget) *guardHit {
 					}
 				}
 			}
+			if g.dirOverflow && !filepath.IsAbs(exp) && exp != "~" && !strings.HasPrefix(exp, "~/") && !strings.HasPrefix(exp, "/dev/") {
+				if h := g.keep(hit(ruleGuard, "working directory has more conditional branches than the guard checks", "write", t)); h != nil {
+					return h
+				}
+			}
 		}
 		if strings.Contains(t, "$") || strings.Contains(t, subPlaceholder) {
 			for _, stripped := range g.expandPaths(t, true) {
@@ -5439,7 +5853,11 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 	case len(args) > 0:
 		patch = args[0]
 	case !c.RedirIn && !c.PipeIn:
-		patch, literal = c.Heredoc, !c.HeredocExpands
+		if c.Heredoc != "" {
+			patch, literal = c.Heredoc, !c.HeredocExpands
+		} else if len(g.pipeScripts) == 1 && g.pipeScripts[0].isHeredoc {
+			patch, literal = g.pipeScripts[0].text, !g.pipeScripts[0].expands
+		}
 	}
 	// An unquoted heredoc or shell-expanded argument can synthesize new
 	// *** Add File headers or execute $(...) via $, backticks, or backslashes.
@@ -5451,7 +5869,7 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 		return unread
 	}
 	for _, raw := range paths {
-		if !path.IsAbs(raw) && g.lost {
+		if !path.IsAbs(raw) && (g.lost || g.dirOverflow) {
 			return unread
 		}
 		for _, baseDir := range g.candidateDirs() {
