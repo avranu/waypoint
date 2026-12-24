@@ -239,9 +239,14 @@ func (s *Service) CheckArmedHeads(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if pr, err := s.prByID(ctx, s.db.R, id); err == nil {
-			s.prWaitRead(ctx, pr, true)
+		pr, err := s.prByID(ctx, s.db.R, id)
+		if err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				s.log.WarnContext(ctx, "check armed heads: load pull request", "pr", id, "err", err)
+			}
+			continue
 		}
+		s.prWaitRead(ctx, pr, true)
 	}
 	s.retryPendingPRMergeSubscriptions(ctx)
 }

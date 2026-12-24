@@ -1717,23 +1717,33 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			}); err != nil {
 				s.log.WarnContext(ctx, "structured stage: release claim for different agent", "issue", iss.Key, "err", err)
 			}
-			// Notify the old authoring session ONLY if it is still live (never fall back
-			// to another session/incoming agent on a different-agent handoff; 2525.5, Audit 5842.3).
+			// Notify the old authoring session ONLY if it has not explicitly ended
+			// (never fall back to another session/incoming agent on a different-agent
+			// handoff; 2525.5, Audit 5842.3, c11783).
 			if cur.SessionID != nil && *cur.SessionID > 0 {
 				handoffNote := fmt.Sprintf("Stage %q on %s passed and was handed off to %s agent for the next stage. Your part is complete.", cur.StageName, iss.Key, nextStage.StageAgent)
 				stepKey := fmt.Sprintf("stage:%d:handoff", cur.ID)
 				issCopy := *iss
 				curCopy := cur
+				targetSID := *cur.SessionID
 				notifyOldAuthor := func(nctx context.Context) bool {
-					live, lerr := s.sessionLiveForWakeup(nctx, *curCopy.SessionID)
+					st, lerr := s.readSessionWakeState(nctx, targetSID)
 					if lerr != nil {
-						s.log.WarnContext(nctx, "structured stage: check author session live for handoff notice; will retry", "issue", issCopy.Key, "stage", curCopy.ID, "err", lerr)
+						s.log.WarnContext(nctx, "structured stage: read author session wake state for handoff notice; will retry", "issue", issCopy.Key, "stage", curCopy.ID, "err", lerr)
 						return false
 					}
-					if !live {
+					if st.ended {
 						return true
 					}
-					return s.tryDeliverStageMessage(nctx, &issCopy, curCopy, handoffNote, stepKey)
+					canSee, perr := s.sessionCanSeeIssue(nctx, st.userID, issCopy.ProjectID, issCopy.ID)
+					if perr != nil {
+						s.log.WarnContext(nctx, "structured stage: check author visibility for handoff notice; will retry", "issue", issCopy.Key, "stage", curCopy.ID, "err", perr)
+						return false
+					}
+					if !canSee {
+						return true
+					}
+					return s.queueStageSessionMessage(nctx, &issCopy, curCopy, targetSID, false, handoffNote, stepKey)
 				}
 				if !notifyOldAuthor(ctx) {
 					s.enqueuePendingWakeup("stage_handoff_notice:"+stepKey, notifyOldAuthor)
@@ -2072,12 +2082,15 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 	}
 }
 
-// resolveLiveStageSession returns the live session bound to stage, falling back
-// to the original author's newest live session on the issue (never rebinding to
-// another user's session when origUserID is known) and rebinding
-// structured_stage_runs.session_id if the previously bound session ended (2525.7, WP-2737, Audit 5839.2, Audit 5842.3).
-// Transient DB read errors are returned so callers never drop author isolation
-// or lose a stage wakeup on a brief read fault (Audit 5923.1, 5923.2).
+// resolveLiveStageSession returns the non-ended session bound to stage so its
+// hooks (or T3/push delivery) receive the prompt even if quiet past 24h or
+// left-alone (c11783). Only when the previously bound session is explicitly
+// ended (or missing) does it fall back to the original author's newest push-live
+// session on the issue (never rebinding to another user's session when
+// origUserID is known) and rebind structured_stage_runs.session_id (2525.7,
+// WP-2737, Audit 5839.2, Audit 5842.3). Transient DB read errors are returned
+// so callers never drop author isolation or lose a stage wakeup on a brief read
+// fault (Audit 5923.1, 5923.2).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) (*AgentSession, error) {
 	now := s.nowMS()
 	var origUserID int64
@@ -2090,11 +2103,14 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		if x != nil {
 			origUserID = x.userID
 			origAgent = x.Agent
-			live, lerr := s.sessionLiveForWakeup(ctx, x.ID)
-			if lerr != nil {
-				return nil, lerr
-			}
-			if live {
+			if x.EndedAt == nil && x.stored != SessionEnded {
+				ok, perr := s.sessionCanSeeIssue(ctx, x.userID, iss.ProjectID, iss.ID)
+				if perr != nil {
+					return nil, perr
+				}
+				if !ok {
+					return nil, nil
+				}
 				return x, nil
 			}
 		}
@@ -2150,6 +2166,9 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		firstErr = rerr
 	}
 	rows.Close()
+	if firstErr != nil {
+		return nil, firstErr
+	}
 
 	var fallbackID int64
 	if origUserID > 0 {
@@ -2163,10 +2182,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 			if !checked[c.uid] {
 				ok, perr := s.sessionCanSeeIssue(ctx, c.uid, iss.ProjectID, iss.ID)
 				if perr != nil {
-					if firstErr == nil {
-						firstErr = perr
-					}
-					continue
+					return nil, perr
 				}
 				checked[c.uid] = true
 				canSee[c.uid] = ok
@@ -2178,7 +2194,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		}
 	}
 	if fallbackID == 0 {
-		return nil, firstErr
+		return nil, nil
 	}
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, fallbackID), now)
 	if err != nil {
@@ -2190,11 +2206,11 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	if x == nil {
 		return nil, nil
 	}
-	live, lerr := s.sessionLiveForWakeup(ctx, x.ID)
+	st, lerr := s.readSessionWakeState(ctx, x.ID)
 	if lerr != nil {
 		return nil, lerr
 	}
-	if !live {
+	if !st.pushLive {
 		return nil, nil
 	}
 	if stage.ID > 0 {
@@ -2299,7 +2315,10 @@ func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage 
 		}
 		return true
 	}
-	sessionID := x.ID
+	return s.queueStageSessionMessage(ctx, iss, stage, x.ID, x.State == SessionIdle, body, stepKey)
+}
+
+func (s *Service) queueStageSessionMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, sessionID int64, notifyIfQueued bool, body, stepKey string) bool {
 	now := s.nowMS()
 	// Stage prompts and status notices are Waypoint-generated (and may embed
 	// agent-written Reflexion notes), so created_by must stay NULL (FromPerson=false;
@@ -2320,7 +2339,7 @@ func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage 
 	// If the session is already idle (waiting for a push) and the message is still
 	// queued (e.g. no online runner with message_lane), notify the issue reporter
 	// so the stage does not stall silently (2547.3).
-	if x.State == SessionIdle && iss.Reporter.ID > 0 {
+	if notifyIfQueued && iss.Reporter.ID > 0 {
 		var stillQueued int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`, sessionID, stepKey).Scan(&stillQueued); err == nil && stillQueued > 0 {
 			s.notifyURL(ctx, iss.Reporter.ID, nil, NotifyAutopilot,

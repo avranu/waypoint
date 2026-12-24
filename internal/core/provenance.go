@@ -182,8 +182,12 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		return 0, err
 	}
 	var beforeScreen *screenInput
+	var beforeSafety *TaskSafety
 	if kind == ReviewIssue || kind == ReviewComment {
 		if beforeScreen, err = s.screenText(ctx, t, i.ID); err != nil {
+			return 0, err
+		}
+		if beforeSafety, err = s.IssueSafety(ctx, t, i.ID); err != nil {
 			return 0, err
 		}
 	}
@@ -216,20 +220,6 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		}
 		switch {
 		case afterScreen.hash == "":
-			if beforeScreen != nil && beforeScreen.hash != "" {
-				var curHash, curVerdict string
-				serr := t.QueryRowContext(ctx, `SELECT text_hash, verdict FROM task_safety WHERE issue_id = ?`, i.ID).Scan(&curHash, &curVerdict)
-				if serr != nil && !errors.Is(serr, sql.ErrNoRows) {
-					return 0, serr
-				}
-				if serr == nil && curHash == beforeScreen.hash && curVerdict == SafetyHold {
-					liftedSafetyHold = true
-				} else if errors.Is(serr, sql.ErrNoRows) || curHash != beforeScreen.hash || curVerdict == SafetyPending {
-					if configured, cfgErr := s.screenConfigured(ctx); cfgErr == nil && !configured && screenVerdict(beforeScreen.rules(), nil) == SafetyHold {
-						liftedSafetyHold = true
-					}
-				}
-			}
 			// Nothing unreviewed remains: drop stale safety rows (keeping any
 			// template stamp reset to clear) so an old held hash can never
 			// later match as released if an agent restores that text.
@@ -249,13 +239,25 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 				return 0, err
 			}
 		}
+		// Consult IssueSafety as the single source of truth so both full and
+		// partial comment reviews emit safety_released whenever they lift a
+		// blocking hold/screen (c11788).
+		if safetyBlocks(beforeSafety) {
+			afterSafety, err := s.IssueSafety(ctx, t, i.ID)
+			if err != nil {
+				return 0, err
+			}
+			if !safetyBlocks(afterSafety) {
+				liftedSafetyHold = true
+			}
+		}
 	}
 	if n > 0 {
 		ev := &Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key}
 		if liftedSafetyHold {
 			ev.Field = "safety_released"
 			ev.New = SafetyClear
-			ev.Data = map[string]any{"hash": beforeScreen.hash, "via": "review"}
+			ev.Data = map[string]any{"hash": beforeScreen.hash, "via": "review", "previous_verdict": beforeSafety.Verdict, "at": now}
 		}
 		t.emit(ev)
 		what := "text and agents' comments"

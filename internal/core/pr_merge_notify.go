@@ -38,7 +38,7 @@ const (
 	// wakeup prompt.
 	maxPRMergeNoteLen = 500
 	// prMergeNotifyBatchMax bounds how many subscribers one merge event fans
-	// out to synchronously on the event bus.
+	// out to per batch on the event bus.
 	prMergeNotifyBatchMax = 200
 )
 
@@ -47,8 +47,8 @@ type PRMergeNotifyInput struct {
 	Note string `json:"note,omitempty"`
 }
 
-// PRMergeSubscription is a session's server-persisted subscription to be woken
-// when a pull request merges or closes without merging (WP-2737).
+// PRMergeSubscription is a session/thread's server-persisted subscription to be
+// woken when a pull request merges or closes without merging (WP-2737).
 type PRMergeSubscription struct {
 	ID         int64     `json:"id,omitempty"`
 	PRID       int64     `json:"pr_id"`
@@ -65,10 +65,39 @@ type PRMergeSubscription struct {
 	ExpiresAt  time.Time `json:"expires_at,omitempty"`
 }
 
+// prWasLanded reports whether pull_requests.landed_at is set on prID (i.e.
+// landPR closed it on the forge because its commits already landed on base;
+// c11781).
+func (s *Service) prWasLanded(ctx context.Context, q queryer, prID int64) (bool, error) {
+	var landedAt sql.NullInt64
+	if err := q.QueryRowContext(ctx, `SELECT landed_at FROM pull_requests WHERE id = ?`, prID).Scan(&landedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return landedAt.Valid, nil
+}
+
+// resolvePRMergeSHA picks the best known merge commit SHA without hitting the
+// forge when the event or stored pull_requests.merge_sha already has it (5900.5).
+func (s *Service) resolvePRMergeSHA(ctx context.Context, pr *PullRequest, hintSHA string) string {
+	if sha := strings.TrimSpace(hintSHA); sha != "" {
+		return sha
+	}
+	if sha := strings.TrimSpace(pr.MergeSHA); sha != "" {
+		return sha
+	}
+	return strings.TrimSpace(s.mergedSHA(ctx, pr))
+}
+
 // SubscribePRMerge registers (or refreshes) an idempotent, bounded subscription
 // so Waypoint wakes the caller's session/T3 thread automatically when prID
-// merges or closes without merging (WP-2737). If the pull request is already
-// merged or closed, it returns that state immediately without inserting a row.
+// merges or closes without merging (WP-2737). For T3-bound sessions, the active
+// subscription is keyed by (pr_id, user_id, t3_thread_id) so re-subscribing
+// after a session reconnect updates the existing watch in place rather than
+// creating duplicate rows (c11787). If the pull request is already merged or
+// closed, it returns that state immediately without inserting a row.
 func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64, in PRMergeNotifyInput) (*PRMergeSubscription, error) {
 	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
@@ -89,28 +118,25 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 	}
 	now := s.now()
 	nowMS := now.UnixMilli()
-	var sessUser, lastSeen int64
-	var sessState, rawT3 string
-	var endedAt, leftAlone sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions WHERE id = ?`, actor.Session).
-		Scan(&sessUser, &sessState, &lastSeen, &endedAt, &leftAlone, &rawT3); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, notFound("session")
-		}
+	st, err := s.readSessionWakeState(ctx, actor.Session)
+	if err != nil {
 		return nil, err
 	}
-	if sessUser != actor.ID() {
+	if !st.exists {
+		return nil, notFound("session")
+	}
+	if st.userID != actor.ID() {
 		return nil, ErrForbidden
 	}
-	if leftAlone.Valid {
+	if st.leftAlone {
 		return nil, invalid("this session is marked leave-alone and will not receive wakeups")
 	}
-	t3Thread := cleanT3ThreadID(rawT3)
-	if endedAt.Valid || sessState == SessionEnded || !sessionWithinWakeupWindow(lastSeen, nowMS, t3Thread != "") {
+	if !st.pushLive {
 		return nil, invalid("the current session has ended")
 	}
+	t3Thread := st.t3Thread
 
-	terminal := func(cur *PullRequest) *PRMergeSubscription {
+	terminal := func(cur *PullRequest, landed bool) *PRMergeSubscription {
 		sub := &PRMergeSubscription{
 			PRID:       cur.ID,
 			Repo:       cur.Repo,
@@ -121,25 +147,32 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 			T3ThreadID: t3Thread,
 			Note:       note,
 		}
-		if cur.State == "merged" {
+		if cur.State == "merged" || (cur.State == "closed" && landed) {
 			sub.State = PRMergeSubAlreadyMerged
-			sub.MergedSHA = cmp(s.mergedSHA(ctx, cur), cur.HeadSHA)
-		} else {
+			sub.MergedSHA = cmp(s.resolvePRMergeSHA(ctx, cur, ""), cur.HeadSHA)
+		} else if cur.State == "closed" {
 			sub.State = PRMergeSubAlreadyClosed
+		} else {
+			sub.State = PRMergeSubWaiting
 		}
 		return sub
 	}
 	if pr.State == "merged" || pr.State == "closed" {
-		return terminal(pr), nil
+		landed, err := s.prWasLanded(ctx, s.db.R, pr.ID)
+		if err != nil {
+			return nil, err
+		}
+		return terminal(pr, landed), nil
 	}
 
 	expiresAt := now.Add(prMergeSubTTL)
 	expiresMS := expiresAt.UnixMilli()
 	var (
-		subID      int64
-		createdMS  int64
-		storedNote string
-		raced      *PullRequest
+		subID       int64
+		createdMS   int64
+		storedNote  string
+		raced       *PullRequest
+		racedLanded bool
 	)
 	err = s.write(ctx, actor, func(t *tx) error {
 		cur, err := s.prByID(ctx, t, prID)
@@ -147,19 +180,40 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 			return err
 		}
 		if cur.State == "merged" || cur.State == "closed" {
+			landed, lerr := s.prWasLanded(ctx, t, cur.ID)
+			if lerr != nil {
+				return lerr
+			}
 			raced = cur
+			racedLanded = landed
 			return nil
 		}
+
+		// For T3-bound sessions, check for an existing waiting subscription on
+		// the same (pr_id, user_id, t3_thread_id) across session reconnects.
+		var threadSubID, threadSubSess, threadSubExp int64
+		if t3Thread != "" {
+			err := t.QueryRowContext(ctx, `SELECT id, session_id, expires_at FROM pr_merge_subscriptions
+				WHERE pr_id = ? AND user_id = ? AND t3_thread_id = ? AND state = ?`,
+				prID, actor.ID(), t3Thread, PRMergeSubWaiting).
+				Scan(&threadSubID, &threadSubSess, &threadSubExp)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+
 		var existingState string
 		var existingExpires int64
 		err = t.QueryRowContext(ctx, `SELECT state, expires_at FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, prID, actor.Session).
 			Scan(&existingState, &existingExpires)
-		alreadyActive := err == nil && existingState == PRMergeSubWaiting && existingExpires > nowMS
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if !alreadyActive {
-			var sessActive, userActive int
+		alreadyActiveForSession := err == nil && existingState == PRMergeSubWaiting && existingExpires > nowMS
+		alreadyActiveForThread := threadSubID > 0 && threadSubExp > nowMS
+
+		if !alreadyActiveForSession {
+			var sessActive int
 			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM pr_merge_subscriptions WHERE session_id = ? AND state = ? AND expires_at > ?`,
 				actor.Session, PRMergeSubWaiting, nowMS).Scan(&sessActive); err != nil {
 				return err
@@ -168,6 +222,9 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 				s.log.InfoContext(ctx, "pr merge notify: session subscription cap reached", "session", actor.Session, "active", sessActive, "max", maxPRMergeSubsPerSession)
 				return invalid("this session already has %d active PR merge subscriptions (maximum %d); cancel one first", sessActive, maxPRMergeSubsPerSession)
 			}
+		}
+		if !alreadyActiveForSession && !alreadyActiveForThread {
+			var userActive int
 			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM pr_merge_subscriptions WHERE user_id = ? AND state = ? AND expires_at > ?`,
 				actor.ID(), PRMergeSubWaiting, nowMS).Scan(&userActive); err != nil {
 				return err
@@ -177,17 +234,41 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 				return invalid("account already has %d active PR merge subscriptions (maximum %d); cancel stale ones first", userActive, maxPRMergeSubsPerUser)
 			}
 		}
+
+		if threadSubID > 0 {
+			if threadSubSess != actor.Session {
+				// Remove any stale non-waiting row for (pr_id, actor.Session) so
+				// transferring the active thread watch to actor.Session never
+				// collides with UNIQUE(pr_id, session_id).
+				if _, err := t.ExecContext(ctx, `DELETE FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ? AND id != ?`,
+					prID, actor.Session, threadSubID); err != nil {
+					return err
+				}
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions
+				SET session_id = ?, t3_thread_id = ?,
+					note = CASE WHEN ? != '' THEN ? ELSE note END,
+					state = ?, updated_at = ?, expires_at = ?, fired_at = NULL
+				WHERE id = ?`,
+				actor.Session, t3Thread, note, note, PRMergeSubWaiting, nowMS, expiresMS, threadSubID); err != nil {
+				return err
+			}
+			return t.QueryRowContext(ctx, `SELECT id, note, created_at FROM pr_merge_subscriptions WHERE id = ?`,
+				threadSubID).Scan(&subID, &storedNote, &createdMS)
+		}
+
 		if _, err := t.ExecContext(ctx, `INSERT INTO pr_merge_subscriptions
-			(pr_id, session_id, user_id, note, state, created_at, updated_at, expires_at, fired_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+			(pr_id, session_id, user_id, t3_thread_id, note, state, created_at, updated_at, expires_at, fired_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 			ON CONFLICT(pr_id, session_id) DO UPDATE SET
 				user_id = excluded.user_id,
+				t3_thread_id = excluded.t3_thread_id,
 				note = CASE WHEN excluded.note != '' THEN excluded.note ELSE pr_merge_subscriptions.note END,
 				state = excluded.state,
 				updated_at = excluded.updated_at,
 				expires_at = excluded.expires_at,
 				fired_at = NULL`,
-			prID, actor.Session, actor.ID(), note, PRMergeSubWaiting, nowMS, nowMS, expiresMS); err != nil {
+			prID, actor.Session, actor.ID(), t3Thread, note, PRMergeSubWaiting, nowMS, nowMS, expiresMS); err != nil {
 			return err
 		}
 		return t.QueryRowContext(ctx, `SELECT id, note, created_at FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`,
@@ -197,7 +278,7 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 		return nil, err
 	}
 	if raced != nil {
-		return terminal(raced), nil
+		return terminal(raced, racedLanded), nil
 	}
 	return &PRMergeSubscription{
 		ID:         subID,
@@ -215,7 +296,8 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 	}, nil
 }
 
-// UnsubscribePRMerge cancels the caller's active PR-merge subscription on prID.
+// UnsubscribePRMerge cancels the caller's active PR-merge subscription on prID
+// (including one registered by an earlier session on the same T3 thread; c11787).
 func (s *Service) UnsubscribePRMerge(ctx context.Context, actor *Actor, prID int64) (bool, error) {
 	if actor == nil || actor.User == nil {
 		return false, ErrUnauthorized
@@ -230,11 +312,30 @@ func (s *Service) UnsubscribePRMerge(ctx context.Context, actor *Actor, prID int
 	if _, err := s.prAuthority(ctx, actor, pr, RoleViewer); err != nil {
 		return false, err
 	}
+	st, err := s.readSessionWakeState(ctx, actor.Session)
+	if err != nil {
+		return false, err
+	}
+	if !st.exists {
+		return false, notFound("session")
+	}
+	if st.userID != actor.ID() {
+		return false, ErrForbidden
+	}
+	t3Thread := st.t3Thread
 	var cancelled bool
 	err = s.write(ctx, actor, func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ?
-			WHERE pr_id = ? AND session_id = ? AND user_id = ? AND state = ?`,
-			PRMergeSubCancelled, s.nowMS(), prID, actor.Session, actor.ID(), PRMergeSubWaiting)
+		var res sql.Result
+		var err error
+		if t3Thread != "" {
+			res, err = t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ?
+				WHERE pr_id = ? AND user_id = ? AND state = ? AND (session_id = ? OR t3_thread_id = ?)`,
+				PRMergeSubCancelled, s.nowMS(), prID, actor.ID(), PRMergeSubWaiting, actor.Session, t3Thread)
+		} else {
+			res, err = t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ?
+				WHERE pr_id = ? AND session_id = ? AND user_id = ? AND state = ?`,
+				PRMergeSubCancelled, s.nowMS(), prID, actor.Session, actor.ID(), PRMergeSubWaiting)
+		}
 		if err != nil {
 			return err
 		}
@@ -245,37 +346,20 @@ func (s *Service) UnsubscribePRMerge(ctx context.Context, actor *Actor, prID int
 	return cancelled, err
 }
 
-// findLiveT3ThreadSuccessor checks whether an ended (not left-alone) subscribed
-// session had a bound T3 Code thread that reconnected on a newer live session
-// for the same user (Audit 5842.1). Transient DB read errors are returned so
-// onPRMergeNotify keeps the subscription waiting for retry (Audit 5923.1).
-func (s *Service) findLiveT3ThreadSuccessor(ctx context.Context, userID, origSessionID int64) (int64, error) {
-	if userID <= 0 || origSessionID <= 0 {
-		return 0, nil
-	}
-	var rawT3 string
-	var leftAlone sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT t3_thread_id, left_alone_at FROM agent_sessions WHERE id = ? AND user_id = ?`, origSessionID, userID).
-		Scan(&rawT3, &leftAlone); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	if leftAlone.Valid {
-		return 0, nil
-	}
-	t3Thread := cleanT3ThreadID(rawT3)
-	if t3Thread == "" {
+// findLiveSessionForT3Thread returns the newest push-live session owned by
+// userID on t3Thread, or (0, nil) if none is currently live. Transient DB read
+// errors are returned so callers keep subscriptions waiting for retry (5923.1).
+func (s *Service) findLiveSessionForT3Thread(ctx context.Context, userID int64, t3Thread string) (int64, error) {
+	if userID <= 0 || t3Thread == "" {
 		return 0, nil
 	}
 	t3Cutoff := s.nowMS() - t3WakeupAfter.Milliseconds()
 	var sid int64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
-		WHERE user_id = ? AND t3_thread_id = ? AND id != ?
+		WHERE user_id = ? AND t3_thread_id = ?
 		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL AND last_seen_at > ?
 		ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-		userID, t3Thread, origSessionID, SessionEnded, t3Cutoff).Scan(&sid); err != nil {
+		userID, t3Thread, SessionEnded, t3Cutoff).Scan(&sid); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, nil
 		}
@@ -285,7 +369,10 @@ func (s *Service) findLiveT3ThreadSuccessor(ctx context.Context, userID, origSes
 }
 
 // onPRMergeNotify reacts to a pull request merging or closing on the event bus
-// and wakes every live subscribed session/T3 thread once (WP-2737).
+// and wakes every eligible subscribed session/T3 thread once (WP-2737).
+// For T3-bound subscriptions whose original session ended before the thread
+// reconnected, the subscription remains waiting (until reconnect or TTL) so a
+// reconnect after merge still receives the wakeup (5900.3).
 func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 	if e == nil || e.Kind != evPRStateEnded {
 		return
@@ -304,22 +391,29 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 	if pr == nil || (pr.State != "merged" && pr.State != "closed") {
 		return
 	}
-	mergeSHA, _ := e.Data["merge_sha"].(string)
-	mergeSHA = strings.TrimSpace(mergeSHA)
-	if pr.State == "merged" && mergeSHA == "" {
-		mergeSHA = strings.TrimSpace(s.mergedSHA(ctx, pr))
+	landed, lerr := s.prWasLanded(ctx, s.db.R, pr.ID)
+	if lerr != nil {
+		s.log.WarnContext(ctx, "pr merge notify: check landed_at", "pr", pr.ID, "err", lerr)
+		return
+	}
+	effectivelyMerged := pr.State == "merged" || landed
+	evMergeSHA, _ := e.Data["merge_sha"].(string)
+	mergeSHA := ""
+	if effectivelyMerged {
+		mergeSHA = s.resolvePRMergeSHA(ctx, pr, evMergeSHA)
 	}
 	nowMS := s.nowMS()
 	type subRow struct {
-		id        int64
-		sessionID int64
-		userID    int64
-		note      string
-		updatedAt int64
+		id         int64
+		sessionID  int64
+		userID     int64
+		t3ThreadID string
+		note       string
+		updatedAt  int64
 	}
 	var lastID int64
 	for {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT id, session_id, user_id, note, updated_at
+		rows, err := s.db.R.QueryContext(ctx, `SELECT id, session_id, user_id, t3_thread_id, note, updated_at
 			FROM pr_merge_subscriptions
 			WHERE pr_id = ? AND state = ? AND expires_at > ? AND id > ?
 			ORDER BY id ASC LIMIT ?`, prID, PRMergeSubWaiting, nowMS, lastID, prMergeNotifyBatchMax)
@@ -330,7 +424,7 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 		var subs []subRow
 		for rows.Next() {
 			var r subRow
-			if serr := rows.Scan(&r.id, &r.sessionID, &r.userID, &r.note, &r.updatedAt); serr != nil {
+			if serr := rows.Scan(&r.id, &r.sessionID, &r.userID, &r.t3ThreadID, &r.note, &r.updatedAt); serr != nil {
 				s.log.WarnContext(ctx, "pr merge notify: scan subscription", "pr", prID, "err", serr)
 				continue
 			}
@@ -343,59 +437,77 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 		if len(subs) == 0 {
 			return
 		}
+		settle := func(sub subRow, nextState, why string) {
+			n, err := s.writeRows(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
+				nextState, nowMS, sub.id, PRMergeSubWaiting)
+			if err != nil {
+				s.log.WarnContext(ctx, "pr merge notify: settle ineligible subscription", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", err)
+			} else if n > 0 {
+				s.log.InfoContext(ctx, "pr merge notify: skipped ineligible subscription", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "state", nextState, "why", why)
+			}
+		}
 		for _, sub := range subs {
 			lastID = sub.id
-			targetSessionID := sub.sessionID
-			live, lerr := s.sessionLiveForWakeup(ctx, targetSessionID)
-			if lerr != nil {
-				s.log.WarnContext(ctx, "pr merge notify: check session live (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", lerr)
+
+			// 1. Verify subscriber account & PR read authority first (leave
+			// waiting on transient DB faults; cancel only on definitive denial).
+			u, uerr := s.userByID(ctx, s.db.R, sub.userID)
+			if uerr != nil {
+				if !errors.Is(uerr, ErrNotFound) && !errors.Is(uerr, sql.ErrNoRows) {
+					s.log.WarnContext(ctx, "pr merge notify: read subscriber user (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "user", sub.userID, "err", uerr)
+					continue
+				}
+				settle(sub, PRMergeSubCancelled, "subscriber not found")
 				continue
 			}
-			if !live {
-				succ, serr := s.findLiveT3ThreadSuccessor(ctx, sub.userID, sub.sessionID)
+			if u == nil || u.Disabled {
+				settle(sub, PRMergeSubCancelled, "subscriber disabled")
+				continue
+			}
+			if _, aerr := s.prAuthority(ctx, &Actor{User: u}, pr, RoleViewer); aerr != nil {
+				if !errors.Is(aerr, ErrForbidden) && !errors.Is(aerr, ErrUnauthorized) && !errors.Is(aerr, ErrNotFound) {
+					s.log.WarnContext(ctx, "pr merge notify: check subscriber authority (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "user", sub.userID, "err", aerr)
+					continue
+				}
+				settle(sub, PRMergeSubCancelled, "subscriber unauthorized")
+				continue
+			}
+
+			// 2. Resolve delivery session (leave waiting on transient DB faults;
+			// keep T3-bound watches waiting when no session is live yet so a
+			// post-merge reconnect still receives the wakeup; expire non-T3
+			// ended or left-alone watches).
+			st, lerr := s.readSessionWakeState(ctx, sub.sessionID)
+			if lerr != nil {
+				s.log.WarnContext(ctx, "pr merge notify: read session wake state (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", lerr)
+				continue
+			}
+			if st.leftAlone {
+				settle(sub, PRMergeSubExpired, "session left alone")
+				continue
+			}
+			t3Thread := cmp(cleanT3ThreadID(sub.t3ThreadID), st.t3Thread)
+			var targetSessionID int64
+			if st.pushLive {
+				targetSessionID = sub.sessionID
+			} else if t3Thread != "" {
+				succ, serr := s.findLiveSessionForT3Thread(ctx, sub.userID, t3Thread)
 				if serr != nil {
 					s.log.WarnContext(ctx, "pr merge notify: lookup T3 successor (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", serr)
 					continue
 				}
-				if succ > 0 {
-					targetSessionID = succ
-					live = true
+				if succ == 0 {
+					s.log.DebugContext(ctx, "pr merge notify: T3 thread offline; leaving waiting for reconnect", "pr", pr.ID, "subscription", sub.id, "t3_thread", t3Thread)
+					continue
 				}
-			}
-			allowed := false
-			if live {
-				u, uerr := s.userByID(ctx, s.db.R, sub.userID)
-				if uerr != nil {
-					if !errors.Is(uerr, ErrNotFound) && !errors.Is(uerr, sql.ErrNoRows) {
-						s.log.WarnContext(ctx, "pr merge notify: read subscriber user (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "user", sub.userID, "err", uerr)
-						continue
-					}
-				} else if u != nil && !u.Disabled {
-					_, aerr := s.prAuthority(ctx, &Actor{User: u}, pr, RoleViewer)
-					if aerr == nil {
-						allowed = true
-					} else if !errors.Is(aerr, ErrForbidden) && !errors.Is(aerr, ErrUnauthorized) && !errors.Is(aerr, ErrNotFound) {
-						s.log.WarnContext(ctx, "pr merge notify: check subscriber authority (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "user", sub.userID, "err", aerr)
-						continue
-					}
-				}
-			}
-			if !live || !allowed {
-				nextState, why := PRMergeSubExpired, "session ended or left alone"
-				if live && !allowed {
-					nextState, why = PRMergeSubCancelled, "subscriber unauthorized or disabled"
-				}
-				n, err := s.writeRows(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
-					nextState, nowMS, sub.id, PRMergeSubWaiting)
-				if err != nil {
-					s.log.WarnContext(ctx, "pr merge notify: settle ineligible subscription", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", err)
-				} else if n > 0 {
-					s.log.InfoContext(ctx, "pr merge notify: skipped ineligible subscription", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "state", nextState, "why", why)
-				}
+				targetSessionID = succ
+			} else {
+				settle(sub, PRMergeSubExpired, "session ended")
 				continue
 			}
-			stepKey := fmt.Sprintf("pr_merge:%d:%d:%s:%d", pr.ID, targetSessionID, pr.State, sub.updatedAt)
-			body := prMergeNotifyText(pr, mergeSHA, sub.note)
+
+			stepKey := fmt.Sprintf("pr_merge:%d:%d:%s:%d", pr.ID, sub.id, pr.State, sub.updatedAt)
+			body := prMergeNotifyText(pr, landed, mergeSHA, sub.note)
 			queued := false
 			err := s.write(ctx, SystemActor(), func(t *tx) error {
 				res, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, fired_at = ?, updated_at = ?
@@ -435,24 +547,34 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 	}
 }
 
-func prMergeNotifyText(pr *PullRequest, mergeSHA, note string) string {
+func prMergeNotifyText(pr *PullRequest, landed bool, mergeSHA, note string) string {
 	title := strings.TrimSpace(pr.Title)
 	titlePart := ""
 	if title != "" {
-		titlePart = fmt.Sprintf(" (%s)", title)
+		// Forge PR titles are untrusted outside text (c11780).
+		titlePart = fmt.Sprintf(" (%s)", promptPRTitle(title))
+	}
+	basePart := ""
+	if pr.BaseRef != "" {
+		basePart = " into " + pr.BaseRef
 	}
 	var msg string
-	if pr.State == "merged" {
+	switch {
+	case pr.State == "merged":
 		shaPart := ""
-		if landed := cmp(strings.TrimSpace(mergeSHA), pr.HeadSHA); landed != "" {
-			shaPart = " at " + short(landed)
-		}
-		basePart := ""
-		if pr.BaseRef != "" {
-			basePart = " into " + pr.BaseRef
+		if sha := cmp(strings.TrimSpace(mergeSHA), pr.HeadSHA); sha != "" {
+			shaPart = " at " + short(sha)
 		}
 		msg = fmt.Sprintf("Pull request %s#%d%s merged%s%s: %s", pr.Repo, pr.Number, titlePart, basePart, shaPart, pr.URL)
-	} else {
+	case landed:
+		// landPR closed the PR on the forge after verifying its commits already
+		// landed on base (c11781): never report it as "closed without merging".
+		shaPart := ""
+		if sha := strings.TrimSpace(mergeSHA); sha != "" {
+			shaPart = " at " + short(sha)
+		}
+		msg = fmt.Sprintf("Pull request %s#%d%s landed%s%s (closed on forge): %s", pr.Repo, pr.Number, titlePart, basePart, shaPart, pr.URL)
+	default:
 		msg = fmt.Sprintf("Pull request %s#%d%s closed without merging: %s", pr.Repo, pr.Number, titlePart, pr.URL)
 	}
 	if note = strings.TrimSpace(note); note != "" {
@@ -476,16 +598,30 @@ func (s *Service) expirePRMergeSubscriptions(ctx context.Context) {
 	}
 }
 
-// retryPendingPRMergeSubscriptions sweeps waiting subscriptions whose target PR
-// is already merged or closed (e.g. after a transient notify error or crash) so
-// missed deliveries self-heal on CheckArmedHeads (Audit 5885.2).
+// retryPendingPRMergeSubscriptions sweeps actionable waiting subscriptions
+// whose target PR is already merged or closed (e.g. after a transient notify
+// error, crash, or T3 thread reconnect after merge) so missed deliveries
+// self-heal on repostQueuedNews and CheckArmedHeads (Audit 5885.2, 5900.3).
+// Offline T3 threads waiting to reconnect are skipped in SQL so they never
+// starve other PRs' reconciliation budget.
 func (s *Service) retryPendingPRMergeSubscriptions(ctx context.Context) {
 	nowMS := s.nowMS()
+	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT pr.id, pr.state
 		FROM pr_merge_subscriptions ms
 		JOIN pull_requests pr ON pr.id = ms.pr_id
 		WHERE ms.state = ? AND ms.expires_at > ? AND pr.state IN ('merged', 'closed')
-		ORDER BY pr.id ASC LIMIT ?`, PRMergeSubWaiting, nowMS, prMergeReconcileMax)
+		  AND (
+			ms.t3_thread_id = ''
+			OR EXISTS (
+				SELECT 1 FROM agent_sessions x
+				WHERE x.user_id = ms.user_id AND x.t3_thread_id = ms.t3_thread_id
+				  AND x.ended_at IS NULL AND x.state != ? AND x.left_alone_at IS NULL AND x.last_seen_at > ?
+			)
+			OR EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = ms.session_id AND x.left_alone_at IS NOT NULL)
+			OR EXISTS (SELECT 1 FROM users u WHERE u.id = ms.user_id AND u.disabled = 1)
+		  )
+		ORDER BY pr.id ASC LIMIT ?`, PRMergeSubWaiting, nowMS, SessionEnded, t3Cutoff, prMergeReconcileMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "retry pending pr merge subscriptions: query", "err", err)
 		return

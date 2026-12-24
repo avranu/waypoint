@@ -427,18 +427,13 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 	}
 	if r.sessionID.Valid {
 		sid := r.sessionID.Int64
-		live, lerr := s.sessionLiveForWakeup(ctx, sid)
-		if lerr != nil {
-			s.log.WarnContext(ctx, "request decision wakeup: check session live failed; will retry", "request", r.ID, "session", sid, "err", lerr)
+		st, serr := s.readSessionWakeState(ctx, sid)
+		if serr != nil {
+			s.log.WarnContext(ctx, "request decision wakeup: read session wake state failed; will retry", "request", r.ID, "session", sid, "err", serr)
 			return false
 		}
-		if live {
-			hasT3, terr := s.sessionHasT3Thread(ctx, sid)
-			if terr != nil {
-				s.log.WarnContext(ctx, "request decision wakeup: check session T3 thread failed; will retry", "request", r.ID, "session", sid, "err", terr)
-				return false
-			}
-			if hasT3 {
+		if st.pushLive {
+			if st.t3Thread != "" {
 				s.releaseBatchWaiting(ctx, sid, true)
 				return true
 			}
@@ -449,15 +444,10 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 			return true
 		}
 		// Only hand off to a successor session when the asking session is
-		// explicitly ended/left-alone; a non-T3 terminal session that is merely
-		// idle >24h keeps delivered_at NULL so its own hook delivers the decision
-		// when it resumes (Audit 5842.4).
-		endedOrLeft, eerr := s.sessionEndedOrLeftAlone(ctx, sid)
-		if eerr != nil {
-			s.log.WarnContext(ctx, "request decision wakeup: check session ended failed; will retry", "request", r.ID, "session", sid, "err", eerr)
-			return false
-		}
-		if !endedOrLeft {
+		// explicitly ended (or gone); a non-ended session that is merely idle
+		// >24h or marked leave-alone keeps delivered_at NULL so its own hooks
+		// deliver the decision when it resumes (Audit 5842.4).
+		if !st.ended {
 			return true
 		}
 	}
@@ -477,7 +467,14 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 	if r.DecidedBy != nil && r.DecidedBy.ID > 0 {
 		fromBy = r.DecidedBy.ID
 	}
-	stepKey := fmt.Sprintf("request:%d:decided", r.ID)
+	// Include decided_at so a re-run command request that fails a second time
+	// (resetting delivered_at = NULL with a newer decided_at) is not silently
+	// dropped by session_messages_step uniqueness (c11782).
+	var decidedMS int64
+	if r.DecidedAt != nil {
+		decidedMS = r.DecidedAt.UnixMilli()
+	}
+	stepKey := fmt.Sprintf("request:%d:decided:%d", r.ID, decidedMS)
 	now := s.nowMS()
 	queued := false
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {

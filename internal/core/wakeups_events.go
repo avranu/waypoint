@@ -119,64 +119,48 @@ func sessionWithinWakeupWindow(lastSeenMS, nowMS int64, hasT3 bool) bool {
 	return nowMS-lastSeenMS < sessionEndedAfter.Milliseconds()
 }
 
-// sessionLiveForWakeup reports whether sessionID is live for event-driven
-// wakeups and has not been ended or marked left-alone by its person.
-// A missing session returns (false, nil); DB read errors are returned so callers
-// never mistake a transient fault for an ended session (Audit 5923.1).
-func (s *Service) sessionLiveForWakeup(ctx context.Context, sessionID int64) (bool, error) {
+// sessionWakeState summarizes a session's liveness and delivery eligibility in
+// one authoritative DB read so callers never conflate "explicitly ended" with
+// "quiet past 24h" or "left alone" (WP-2737, c11783, 5842.4).
+type sessionWakeState struct {
+	exists    bool
+	userID    int64
+	ended     bool   // missing, ended_at IS NOT NULL, or state == SessionEnded
+	leftAlone bool   // left_alone_at IS NOT NULL
+	t3Thread  string // canonical cleanT3ThreadID(t3_thread_id)
+	pushLive  bool   // !ended && !leftAlone && within wakeup window (7d T3 / 24h non-T3)
+}
+
+// readSessionWakeState loads sessionID's wake state in one query. A missing
+// session returns (sessionWakeState{ended: true}, nil); DB read errors are
+// returned so callers never mistake a transient fault for an ended session
+// (Audit 5923.1, 5900.4).
+func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (sessionWakeState, error) {
 	if sessionID <= 0 {
-		return false, nil
+		return sessionWakeState{ended: true}, nil
 	}
+	var userID, lastSeen int64
 	var state, rawT3 string
-	var lastSeen int64
 	var endedAt, leftAlone sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions WHERE id = ?`, sessionID).
-		Scan(&state, &lastSeen, &endedAt, &leftAlone, &rawT3); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&userID, &state, &lastSeen, &endedAt, &leftAlone, &rawT3); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
+			return sessionWakeState{ended: true}, nil
 		}
-		return false, err
+		return sessionWakeState{}, err
 	}
-	if endedAt.Valid || leftAlone.Valid || state == SessionEnded {
-		return false, nil
-	}
-	return sessionWithinWakeupWindow(lastSeen, s.nowMS(), cleanT3ThreadID(rawT3) != ""), nil
-}
-
-// sessionEndedOrLeftAlone reports whether sessionID is missing, explicitly ended,
-// or marked left-alone (as opposed to a non-T3 terminal session that is merely
-// silent past 24h whose own hook can still pick up a request decision; Audit 5842.4).
-// DB read errors return (false, err) so callers do not falsely hand off a live
-// session's request decision to a successor.
-func (s *Service) sessionEndedOrLeftAlone(ctx context.Context, sessionID int64) (bool, error) {
-	if sessionID <= 0 {
-		return true, nil
-	}
-	var state string
-	var endedAt, leftAlone sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at, left_alone_at FROM agent_sessions WHERE id = ?`, sessionID).
-		Scan(&state, &endedAt, &leftAlone); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return true, nil
-		}
-		return false, err
-	}
-	return endedAt.Valid || leftAlone.Valid || state == SessionEnded, nil
-}
-
-// sessionHasT3Thread reports whether sessionID has a valid bound T3 Code thread.
-func (s *Service) sessionHasT3Thread(ctx context.Context, sessionID int64) (bool, error) {
-	if sessionID <= 0 {
-		return false, nil
-	}
-	var raw string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT t3_thread_id FROM agent_sessions WHERE id = ?`, sessionID).Scan(&raw); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
-	}
-	return cleanT3ThreadID(raw) != "", nil
+	t3 := cleanT3ThreadID(rawT3)
+	ended := endedAt.Valid || state == SessionEnded
+	left := leftAlone.Valid
+	pushLive := !ended && !left && sessionWithinWakeupWindow(lastSeen, s.nowMS(), t3 != "")
+	return sessionWakeState{
+		exists:    true,
+		userID:    userID,
+		ended:     ended,
+		leftAlone: left,
+		t3Thread:  t3,
+		pushLive:  pushLive,
+	}, nil
 }
 
 // sessionCanSeeIssue checks that sessionID's owner is an active user with read
@@ -274,13 +258,16 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 		}
 	}
 	rows.Close()
+	if firstErr != nil {
+		return nil, firstErr
+	}
 
 	var out []int64
 	if onlyUserID > 0 {
 		for _, c := range cands {
 			out = append(out, c.sid)
 		}
-		return out, firstErr
+		return out, nil
 	}
 	canSee := make(map[int64]bool, len(cands))
 	checked := make(map[int64]bool, len(cands))
@@ -289,10 +276,7 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 			ok, perr := s.sessionCanSeeIssue(ctx, c.uid, projectID, issueID)
 			if perr != nil {
 				s.log.WarnContext(ctx, "live sessions for issue: permission check", "issue", issueID, "user", c.uid, "err", perr)
-				if firstErr == nil {
-					firstErr = perr
-				}
-				continue
+				return nil, perr
 			}
 			checked[c.uid] = true
 			canSee[c.uid] = ok
@@ -301,7 +285,7 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 			out = append(out, c.sid)
 		}
 	}
-	return out, firstErr
+	return out, nil
 }
 
 // scopedLiveSessionsForIssue narrows issue-level wakeups to the issue's owning
@@ -418,19 +402,22 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (
 			firstErr = rerr
 		}
 		rows.Close()
+		if firstErr != nil {
+			return 0, firstErr
+		}
 		for _, c := range cands {
 			if requireT3 && cleanT3ThreadID(c.rawT3) == "" {
 				continue
 			}
-			live, lerr := s.sessionLiveForWakeup(ctx, c.sid)
+			st, lerr := s.readSessionWakeState(ctx, c.sid)
 			if lerr != nil {
 				return 0, lerr
 			}
-			if live {
+			if st.pushLive {
 				return c.sid, nil
 			}
 		}
-		return 0, firstErr
+		return 0, nil
 	}
 	// 1. Live T3-bound session in the same worktree (machine + cwd), excluding
 	// sessions actively working on a different issue.
@@ -565,16 +552,28 @@ func (s *Service) deliverSafetyReleasedWakeup(ctx context.Context, actor *Actor,
 	}
 	who := actorDisplayName(actor)
 	via, _ := e.Data["via"].(string)
-	body := fmt.Sprintf("%s released the safety hold on %s. You can proceed with the task.", who, issueKey)
-	if via == "review" {
+	prevVerdict, _ := e.Data["previous_verdict"].(string)
+	var body string
+	switch {
+	case via == "review" && prevVerdict == SafetyPending:
+		body = fmt.Sprintf("%s reviewed %s and cleared its pending safety screen. You can proceed with the task.", who, issueKey)
+	case via == "review":
 		body = fmt.Sprintf("%s reviewed %s and lifted its safety hold. You can proceed with the task.", who, issueKey)
+	case prevVerdict == SafetyPending:
+		body = fmt.Sprintf("%s released the safety screen on %s. You can proceed with the task.", who, issueKey)
+	default:
+		body = fmt.Sprintf("%s released the safety hold on %s. You can proceed with the task.", who, issueKey)
 	}
+	at := dataInt(e, "at")
 	// Waypoint-generated system wakeup: leave created_by NULL (FromPerson=false)
 	// so automated notifications never lift quota/command guards or forge human
 	// prompt provenance (Audit 5839.3).
 	allOK := true
 	for _, sid := range sessions {
 		stepKey := fmt.Sprintf("safety_release:%d:%d:%s", e.IssueID, sid, hash)
+		if at > 0 {
+			stepKey = fmt.Sprintf("safety_release:%d:%d:%s:%d", e.IssueID, sid, hash, at)
+		}
 		m, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false)
 		if err != nil {
 			s.log.WarnContext(ctx, "safety release wakeup: queue message", "issue", issueKey, "session", sid, "err", err)
@@ -615,39 +614,37 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 	seen := map[int64]bool{}
 	var targets []int64
 	hadErr := false
-	addTarget := func(sid int64) bool {
+	addTarget := func(sid int64, allowQuietOpen bool) (endedOwner int64) {
 		if sid <= 0 || seen[sid] {
-			return seen[sid]
+			return 0
 		}
-		live, lerr := s.sessionLiveForWakeup(ctx, sid)
+		st, lerr := s.readSessionWakeState(ctx, sid)
 		if lerr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: check live session", "issue", e.IssueID, "session", sid, "err", lerr)
+			s.log.WarnContext(ctx, "stage abort wakeup: read session wake state", "issue", e.IssueID, "session", sid, "err", lerr)
 			hadErr = true
-			return false
+			return 0
 		}
-		if !live {
-			return false
+		if st.ended {
+			return st.userID
 		}
-		var uid int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT user_id FROM agent_sessions WHERE id = ?`, sid).Scan(&uid); err != nil {
-			if !errors.Is(err, sql.ErrNoRows) {
-				s.log.WarnContext(ctx, "stage abort wakeup: read session user", "issue", e.IssueID, "session", sid, "err", err)
-				hadErr = true
-			}
-			return false
+		if st.leftAlone {
+			return 0
 		}
-		canSee, perr := s.sessionCanSeeIssue(ctx, uid, e.ProjectID, e.IssueID)
+		if !allowQuietOpen && !st.pushLive {
+			return 0
+		}
+		canSee, perr := s.sessionCanSeeIssue(ctx, st.userID, e.ProjectID, e.IssueID)
 		if perr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "session", sid, "user", uid, "err", perr)
+			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "session", sid, "user", st.userID, "err", perr)
 			hadErr = true
-			return false
+			return 0
 		}
 		if !canSee {
-			return false
+			return 0
 		}
 		seen[sid] = true
 		targets = append(targets, sid)
-		return true
+		return 0
 	}
 	var endedOwnerUsers []int64
 	hadRecordedSessions := false
@@ -658,17 +655,8 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 					continue
 				}
 				hadRecordedSessions = true
-				if !addTarget(sid) {
-					var uid int64
-					err := s.db.R.QueryRowContext(ctx, `SELECT user_id FROM agent_sessions WHERE id = ?`, sid).Scan(&uid)
-					if err == nil && uid > 0 {
-						if !slices.Contains(endedOwnerUsers, uid) {
-							endedOwnerUsers = append(endedOwnerUsers, uid)
-						}
-					} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-						s.log.WarnContext(ctx, "stage abort wakeup: read ended stage session owner", "issue", e.IssueID, "session", sid, "err", err)
-						hadErr = true
-					}
+				if uid := addTarget(sid, true); uid > 0 && !slices.Contains(endedOwnerUsers, uid) {
+					endedOwnerUsers = append(endedOwnerUsers, uid)
 				}
 			}
 		} else {
@@ -682,9 +670,10 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		sids, lerr := s.liveSessionsForIssue(ctx, e.IssueID, e.ProjectID, uid)
 		if lerr != nil {
 			hadErr = true
+			continue
 		}
 		for _, sid := range sids {
-			addTarget(sid)
+			addTarget(sid, false)
 		}
 	}
 	if !hadRecordedSessions {
@@ -694,7 +683,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			hadErr = true
 		}
 		for _, sid := range sids {
-			addTarget(sid)
+			addTarget(sid, false)
 		}
 	}
 	if len(targets) == 0 {

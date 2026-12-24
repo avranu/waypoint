@@ -971,6 +971,10 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if expectedHash != "" && in.hash != expectedHash {
 			return fmt.Errorf("the task's unreviewed text changed since you loaded it; reload and check it before releasing the safety screen: %w", ErrConflict)
 		}
+		beforeSafety, err := s.IssueSafety(ctx, t, i.ID)
+		if err != nil {
+			return err
+		}
 		var curHash, curVerdict, curReason string
 		hasRow := true
 		err = t.QueryRowContext(ctx, `SELECT text_hash, verdict, reason FROM task_safety WHERE issue_id = ?`, i.ID).
@@ -980,18 +984,9 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		} else if err != nil {
 			return err
 		}
-		wasHeld := false
 		if hasRow && curHash == in.hash {
 			if curVerdict == SafetyReleased || curVerdict == SafetyClear {
 				return nil
-			}
-			wasHeld = curVerdict == SafetyHold
-			if !wasHeld {
-				// Match IssueSafety: when the AI screen is unconfigured, a pending
-				// in-flight row with matching deterministic rules is already held.
-				if configured, cfgErr := s.screenConfigured(ctx); cfgErr == nil && !configured && screenVerdict(in.rules(), nil) == SafetyHold {
-					wasHeld = true
-				}
 			}
 			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, released_by = ?, released_at = ?, updated_at = ? WHERE issue_id = ?`,
 				SafetyReleased, me, now, now, i.ID); err != nil {
@@ -1003,7 +998,6 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 			if cfgErr == nil && !configured && len(rules) == 0 {
 				return nil
 			}
-			wasHeld = cfgErr == nil && !configured && screenVerdict(rules, nil) == SafetyHold
 			curReason = strings.Join(rules, "; ")
 			rj, _ := json.Marshal(rules)
 			if _, err := t.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, error, attempts, released_by, released_at, created_at, updated_at)
@@ -1027,9 +1021,9 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if curReason != "" {
 			detail += ": " + strings.TrimSuffix(curReason, ".")
 		}
-		// Only wake bound agents when a SafetyHold was actually lifted, not when
-		// clearing a SafetyPending screen that never held the task (Audit 5842.10).
-		if wasHeld {
+		// Wake bound agents whenever IssueSafety was blocking agent work
+		// (SafetyHold or SafetyPending, matching safetyWait; 5900.7).
+		if safetyBlocks(beforeSafety) {
 			t.emit(&Event{
 				Kind:      EvProjectUpdated,
 				ProjectID: i.ProjectID,
@@ -1037,7 +1031,7 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 				IssueKey:  i.Key,
 				Field:     "safety_released",
 				New:       SafetyReleased,
-				Data:      map[string]any{"hash": in.hash},
+				Data:      map[string]any{"hash": in.hash, "previous_verdict": beforeSafety.Verdict, "at": now},
 			})
 		}
 		t.audit(AuditEntry{Action: "safety.release", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
@@ -1078,6 +1072,12 @@ func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*T
 		return ts, nil
 	}
 	return &TaskSafety{Verdict: SafetyPending, Hash: in.hash}, nil
+}
+
+// safetyBlocks reports whether ts prevents agents from taking the task (held
+// for a person or waiting on a pending screen; matches safetyDetail).
+func safetyBlocks(ts *TaskSafety) bool {
+	return ts != nil && ts.Verdict != SafetyClear && ts.Verdict != SafetyReleased
 }
 
 // safetyWait says why agents can't take i yet, or "" when they can: the

@@ -99,7 +99,7 @@ func (s *Service) ExpireRequests(ctx context.Context) (int, error) {
 		}{
 			{`EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = r.session_id AND e.kind = 'prompt' AND e.created_at > r.created_at)`, nil, expiredNewPrompt, false},
 			{`r.session_id IN (SELECT id FROM agent_sessions WHERE state = 'ended')`, nil, expiredEnded, true},
-			{`r.session_id IN (SELECT id FROM agent_sessions WHERE last_seen_at < ?)`, []any{now - sessionEndedAfter.Milliseconds()}, expiredQuiet, true},
+			{`r.session_id IN (SELECT id FROM agent_sessions WHERE (t3_thread_id != '' AND last_seen_at < ?) OR (t3_thread_id = '' AND last_seen_at < ?))`, []any{now - t3WakeupAfter.Milliseconds(), now - sessionEndedAfter.Milliseconds()}, expiredQuiet, true},
 		}
 		for _, p := range passes {
 			c, err := s.expireRequests(ctx, t, p.where, p.args, p.reason, p.ended, now)
