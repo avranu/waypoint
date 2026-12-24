@@ -595,7 +595,8 @@ func stripModelContext(s string) string {
 // claudeModelMatches reports whether a usage_hours canonical Claude model id
 // (e.g. "claude-opus-5-5" or "claude-opus-5-5-20260501") matches a runner job's
 // configured or escalated Claude model string (a pinned id like
-// "claude-opus-5-5[1m]" or a bare family alias like "opus", "opus[1m]").
+// "claude-opus-5-5[1m]" or a bare family alias like "opus", "opus[1m]",
+// "fable", or any future bare Claude family alias).
 // Pinned version ids match strictly (allowing only a dated suffix after "-"),
 // so distinct versions such as claude-opus-5-5 and claude-opus-5-6 never collide.
 func claudeModelMatches(usageModel, jobModel string) bool {
@@ -612,6 +613,18 @@ func claudeModelMatches(usageModel, jobModel string) bool {
 	}
 	if slices.Contains(fanoutFamilies, jm) {
 		return modelFamily(um) == jm
+	}
+	// Match bare Claude family aliases beyond fanoutFamilies (e.g. a future
+	// family configured at runtime without a code change) against concrete
+	// claude-<family>-* usage rows.
+	if !strings.ContainsAny(jm, "-/.:") {
+		umBase := um
+		if i := strings.LastIndex(umBase, "/"); i >= 0 {
+			umBase = umBase[i+1:]
+		}
+		if umBase == "claude-"+jm || strings.HasPrefix(umBase, "claude-"+jm+"-") {
+			return true
+		}
 	}
 	return false
 }

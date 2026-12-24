@@ -63,6 +63,23 @@ type cliDriver struct {
 	calls       *callClock
 	close       func()
 	servedModel func() string
+	modelUsage  func() map[string]map[string]any
+}
+
+// setServedModel records the model that answered in a job's result. Only
+// opencode's ids are OpenLLMs routes, so only they take its provider prefix.
+func setServedModel(res map[string]any, drv *cliDriver, cliName string) {
+	if drv.servedModel == nil {
+		return
+	}
+	sm := strings.TrimSpace(drv.servedModel())
+	if sm == "" {
+		return
+	}
+	if cliName == "opencode" && !opencode.IsOpenLLMs(sm) {
+		sm = openLLMsProviderPrefix + sm
+	}
+	res["served_model"] = sm
 }
 
 // runnerCacheDir is where clones and work trees live.
@@ -347,15 +364,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 				res["poll_calls"] = n
 			}
 		}
-		if drv.servedModel != nil {
-			if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
-				if opencode.IsOpenLLMs(sm) {
-					res["served_model"] = sm
-				} else {
-					res["served_model"] = openLLMsProviderPrefix + sm
-				}
-			}
-		}
+		setServedModel(res, drv, in.CLI)
 		if preConflict != nil && len(preConflict.files) > 0 {
 			res["pre_round_conflicts"] = preConflict.files
 		}
@@ -771,13 +780,12 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			result["poll_calls"] = n
 		}
 	}
-	if drv != nil && drv.servedModel != nil {
-		if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
-			if opencode.IsOpenLLMs(sm) {
-				result["served_model"] = sm
-			} else {
-				result["served_model"] = openLLMsProviderPrefix + sm
-			}
+	if drv != nil {
+		setServedModel(result, drv, in.CLI)
+	}
+	if drv != nil && drv.modelUsage != nil {
+		if mu := drv.modelUsage(); len(mu) > 0 {
+			result["model_usage"] = mu
 		}
 	}
 	if preConflict != nil && len(preConflict.files) > 0 {

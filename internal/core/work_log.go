@@ -758,13 +758,13 @@ var reviewCountSchema = map[string]any{
 // own it uses the automations' (most installs set only that).
 const workLogAITask = "work_log"
 
-func (s *Service) workLogChain(ctx context.Context) (string, bool) {
+func (s *Service) workLogChain(ctx context.Context) ([]ChainModel, bool) {
 	for _, task := range []string{workLogAITask, "automation"} {
 		if chain, err := s.taskChain(ctx, task); err == nil && len(chain) > 0 {
-			return task, true
+			return chain, true
 		}
 	}
-	return "", false
+	return nil, false
 }
 
 // RunWorkLog is the minute tick of work logs: it ends the rounds nothing
@@ -819,7 +819,7 @@ func (s *Service) countReport(ctx context.Context, id int64) error {
 	items, ok := countByRules(body)
 	by := readByRules
 	if !ok {
-		task, has := s.workLogChain(ctx)
+		chain, has := s.workLogChain(ctx)
 		if !has {
 			if now-ended > reviewReadMaxAge.Milliseconds() {
 				return s.readGiveUp(ctx, id, issue, "no AI model is set up to count it")
@@ -830,7 +830,7 @@ func (s *Service) countReport(ctx context.Context, id int64) error {
 		var out struct {
 			Items []WorkIssue `json:"items"`
 		}
-		model, err := s.runAI(ctx, task, reviewCountSystem, "The report:\n\n"+clipText(body, reviewReportMax), reviewCountSchema, &out)
+		model, err := s.runAIWith(ctx, workLogAITask, chain, reviewCountSystem, "The report:\n\n"+clipText(body, reviewReportMax), reviewCountSchema, &out)
 		var wait *aiWaitError
 		switch {
 		case errors.As(err, &wait):
@@ -845,7 +845,7 @@ func (s *Service) countReport(ctx context.Context, id int64) error {
 			_, uerr := s.db.W.ExecContext(ctx, `UPDATE work_log SET read_tries = ?, read_at = ? WHERE id = ?`, tries, now+backoff.Milliseconds(), id)
 			return uerr
 		}
-		items, by = cleanIssues(out.Items), cmp(model, task)
+		items, by = cleanIssues(out.Items), cmp(model, workLogAITask)
 	}
 	found, fixed, rejected := len(items), 0, 0
 	for _, it := range items {

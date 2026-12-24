@@ -49,7 +49,7 @@ How to attack, in this order:
 
 Severity is what it costs when it happens: critical (data lost or exposed, a security hole, an outage), high (wrong results people will meet in ordinary use), medium (wrong in some cases), low (minor). Don't raise a severity to be heard.
 
-Verify before you report: open the file and read the code, and run the read-only command where you can run commands. If you can run helpers in parallel (subagents), give each one slice of the change or one claim to check, and report only what survives the check.
+Verify before you report: open the file and read the code. Only run read-only shell commands if a shell tool is available in this session; if you only have file read/search tools (Read, Grep, Glob), verify directly from the files in the checkout and do not attempt shell commands. If parallel subagents are available in this session, give each one slice of the change or one claim to check, and report only what survives the check.
 
 Not findings: style, naming, structure, "consider adding", and anything you would have done differently that works.`
 
@@ -228,22 +228,48 @@ func (s *Service) ReviewModelOptions(ctx context.Context, a *Actor) (*ReviewMode
 		return nil, err
 	}
 	seen := map[string]bool{}
+	seenVal := map[string]bool{}
 	for _, r := range runners {
 		if r.Owner.ID != a.ID() {
 			continue
 		}
 		for _, c := range r.CLIs {
-			if !slices.Contains(runnerCLIs, c.Name) || seen[c.Name] || (c.SignedIn != nil && !*c.SignedIn) {
+			if !slices.Contains(runnerCLIs, c.Name) || (c.SignedIn != nil && !*c.SignedIn) {
 				continue
 			}
-			seen[c.Name] = true
-			models := runnerReviewModels[c.Name]
-			if len(models) == 0 {
-				out.Runners = append(out.Runners, ReviewModelOption{Value: c.Name, Label: upperFirst(c.Name) + " (its default model)", Note: "on " + r.Name})
-				continue
+			if !seen[c.Name] {
+				seen[c.Name] = true
+				models := runnerReviewModels[c.Name]
+				if len(models) == 0 {
+					val := c.Name
+					if !seenVal[val] {
+						seenVal[val] = true
+						out.Runners = append(out.Runners, ReviewModelOption{Value: val, Label: upperFirst(c.Name) + " (its default model)", Note: "on " + r.Name})
+					}
+				}
+				for _, m := range models {
+					val := c.Name + "/" + m
+					if !seenVal[val] {
+						seenVal[val] = true
+						out.Runners = append(out.Runners, ReviewModelOption{Value: val, Label: fmt.Sprintf("%s: %s", upperFirst(c.Name), m), Note: "on your runners"})
+					}
+				}
 			}
-			for _, m := range models {
-				out.Runners = append(out.Runners, ReviewModelOption{Value: c.Name + "/" + m, Label: fmt.Sprintf("%s: %s", upperFirst(c.Name), m), Note: "on your runners"})
+			for _, m := range c.Models {
+				id := strings.TrimSpace(m.ID)
+				if id == "" || !modelRE.MatchString(id) {
+					continue
+				}
+				val := c.Name + "/" + id
+				if seenVal[val] {
+					continue
+				}
+				seenVal[val] = true
+				lbl := m.Label
+				if lbl == "" {
+					lbl = id
+				}
+				out.Runners = append(out.Runners, ReviewModelOption{Value: val, Label: fmt.Sprintf("%s: %s", upperFirst(c.Name), lbl), Note: "discovered on " + r.Name})
 			}
 		}
 	}

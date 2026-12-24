@@ -61,7 +61,7 @@ design: design*.go
 spec: spec.go spec_*.go
 provenance: provenance.go provenance_*.go
 agent: agent*.go
-usage: usage*.go
+usage: usage*.go model_registry.go
 notify: notify.go notify_*.go
 pr: pr_*.go pulls*.go
 requests: request*.go
@@ -99,7 +99,7 @@ experiments: experiments.go experiments_*.go
 server: server*.go
 unpushed: unpushed.go unpushed_*.go
 fanout: fanout*.go
-review: review*.go outside_diff.go verdict_replies.go
+review: review*.go outside_diff.go verdict_replies.go helper_gateway.go
 test: test_evidence.go bench_evidence.go
 objective: objective*.go
 search: search*.go

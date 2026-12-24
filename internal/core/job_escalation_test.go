@@ -2019,3 +2019,66 @@ func TestOpenLLMsFailedAttemptWithServedModelAdvancesChain(t *testing.T) {
 		t.Fatalf("slot 1 attempt = %+v, want escalated to Fable", got.Attempts[1])
 	}
 }
+
+// Configuring claude/fable resolves dynamically at claim time to the latest
+// Fable version tracked by model_alias_history (WP-2677 + WP-2723), while
+// native Claude CLI aliases ("sonnet", "opus", "haiku") stay bare.
+func TestJobEscalationResolvesRegistryAliasAtClaimTime(t *testing.T) {
+	be := escalationBabysit(t, inEscalationWindow, "")
+	on := true
+	target := claudeCLI + "/fable"
+	setEscalation(t, be.s, be.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+
+	// Before any newer Fable is observed, claude/fable resolves to default fallback claude-fable-5-2.
+	be.finish(be.jobs()[0], false)
+	j1, in1 := be.claimAs(be.escalationBox("laptop"))
+	wantModel(t, "strong round resolves bare fable alias to fallback", in1, testFableModel, babysitModel)
+	if in1.CLI != claudeCLI {
+		t.Fatalf("cli = %q, want %q", in1.CLI, claudeCLI)
+	}
+	be.finish(j1.ID, false)
+
+	// Once an admin observes claude-fable-5-3, the next complex job automatically
+	// resolves claude/fable to claude-fable-5-3 with zero setting or code changes.
+	be.s.observeModel(be.ctx, "claude-fable-5-3", "job", inEscalationWindow)
+	ae := newAgentEnv(t)
+	ae.setClock(inEscalationWindow)
+	ae.s.observeModel(ae.ctx, "claude-fable-5-3", "job", inEscalationWindow)
+	setEscalation(t, ae.s, ae.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+	ae.box = ae.escalationBox("laptop")
+	_ = ae.escalationAudit("feat", trustedAuditBar, "", AgentModel{CLI: claudeCLI, Model: "sonnet"})
+	_, in2 := ae.claimAs(ae.box)
+	wantModel(t, "audit resolves bare fable alias to observed 5-3", in2, "claude-fable-5-3", "sonnet")
+
+	// Native Claude CLI aliases (opus/sonnet/haiku) remain bare rather than
+	// rewriting to pinned version IDs.
+	opusTarget := claudeCLI + "/opus"
+	setEscalation(t, ae.s, ae.admin, JobEscalationSettingsInput{Enabled: &on, Target: &opusTarget})
+	ae.s.observeModel(ae.ctx, "claude-opus-5-7", "job", inEscalationWindow)
+	_ = ae.escalationAudit("feat2", trustedAuditBar, "", AgentModel{CLI: claudeCLI, Model: "sonnet"})
+	_, in3 := ae.claimAs(ae.box)
+	wantModel(t, "native opus alias stays bare", in3, "opus", "sonnet")
+}
+
+// claudeModelMatches matches bare Claude family aliases (including fable and
+// future families beyond fanoutFamilies) against concrete usage_hours IDs
+// without colliding across pinned versions.
+func TestClaudeModelMatchesBareFamilyAliases(t *testing.T) {
+	for _, tc := range []struct {
+		usage, job string
+		want       bool
+	}{
+		{"claude-fable-5-3", "fable", true},
+		{"anthropic/claude-fable-5-3", "fable[1m]", true},
+		{"claude-mythos-5-2", "mythos", true},
+		{"claude-aurora-6-0", "aurora", true},
+		{"anthropic/claude-aurora-6-0-20261224", "aurora", true},
+		{"claude-opus-5-6", "claude-opus-5-5", false},
+		{"claude-opus-5-5-20260501", "claude-opus-5-5", true},
+		{"claude-sonnet-5-6", "aurora", false},
+	} {
+		if got := claudeModelMatches(tc.usage, tc.job); got != tc.want {
+			t.Errorf("claudeModelMatches(%q, %q) = %v, want %v", tc.usage, tc.job, got, tc.want)
+		}
+	}
+}

@@ -117,7 +117,7 @@ func (p *runnerProc) reapInterruptedStarts(ctx context.Context) {
 // the machine, "autopilot_t3" needs the t3 CLI, so autopilot picks a runner
 // that can start the requested session kind.
 func runnerFeatureList() []string {
-	out := []string{core.FeatureWorkClock, "confine", "autopilot", "audit", "audit-scope", "autopilot_review", "request_lane", "message_lane", "gateway_agent", "gateway_lane", "task_kickoff", core.FeatureAgentLane, core.FeatureLightLane, core.FeatureTieredHelpers, core.FeatureStaggerDrain, core.FeatureEscalatedModel, core.FeatureUnreported}
+	out := []string{core.FeatureWorkClock, "confine", "autopilot", "audit", "audit-scope", "autopilot_review", "request_lane", "message_lane", "gateway_agent", "gateway_lane", "task_kickoff", core.FeatureAgentLane, core.FeatureLightLane, core.FeatureTieredHelpers, core.FeatureStaggerDrain, core.FeatureEscalatedModel, core.FeatureUnreported, core.FeatureGatewayHelpers}
 	if _, err := exec.LookPath("tmux"); err == nil {
 		out = append(out, "autopilot_start", core.FeatureTmuxMessage)
 	}
