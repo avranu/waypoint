@@ -20,9 +20,10 @@ const safetyFloorBar = reviewFloorBar
 // no_model_at_bar so weak models below the floor never clear untrusted input).
 func safetyRouting(kind string) *gatewayRouting {
 	return &gatewayRouting{
-		prefix:  safetyRequestPrefix(kind),
-		paid:    "never",
-		weakest: safetyFloorBar,
+		prefix:      safetyRequestPrefix(kind),
+		paid:        "never",
+		weakest:     safetyFloorBar,
+		safetyFloor: true,
 	}
 }
 
@@ -30,16 +31,17 @@ func safetyRouting(kind string) *gatewayRouting {
 // zero-capacity-impact task_safety work (calibration, daily drill probes).
 func safetySurplusRouting(kind string) *gatewayRouting {
 	return &gatewayRouting{
-		prefix:   safetyRequestPrefix(kind),
-		paid:     "never",
-		priority: prioritySurplus,
-		weakest:  safetyFloorBar,
+		prefix:      safetyRequestPrefix(kind),
+		paid:        "never",
+		priority:    prioritySurplus,
+		weakest:     safetyFloorBar,
+		safetyFloor: true,
 	}
 }
 
 // safetyCrossCheckRouting returns surplus-priority gateway routing for
 // cross-family shadow checks whose per-row exclude list may empty the bar
-// pool without reflecting global surplus exhaustion (c11795).
+// pool: a no_model_at_bar parks nothing, so the next row is asked (c11795).
 func safetyCrossCheckRouting() *gatewayRouting {
 	r := safetySurplusRouting("xcheck")
 	r.perRequestExclude = true

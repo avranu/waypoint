@@ -3,6 +3,7 @@ package core
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1735,6 +1736,39 @@ func TestSafetyBabysitRound1BehavioralFixes(t *testing.T) {
 		g.mu.Unlock()
 		if after-before != 1 {
 			t.Fatalf("maybeSafetyDrillProbe made %d calls on no_model_at_bar, want 1", after-before)
+		}
+		if !e.s.surplusAllowed(e.ctx) {
+			t.Fatal("drill probe no_model_at_bar parked global surplus")
+		}
+	})
+
+	// 5979.1: a missed safety floor is not spare capacity gone, at either
+	// priority, even when the gateway names a Retry-After.
+	t.Run("no_model_at_bar with Retry-After does not hold back surplus work", func(t *testing.T) {
+		for name, ask := range map[string]func(*testing.T, *env){
+			"drill probe": func(_ *testing.T, e *env) { e.s.maybeSafetyDrillProbe(e.ctx) },
+			"live screen": func(t *testing.T, e *env) {
+				var out screenAnswer
+				var wait *aiWaitError
+				if _, _, err := e.s.runSafetyAI(e.ctx, "issue", "sys", "prompt", screenSchema, &out); !errors.As(err, &wait) {
+					t.Fatalf("runSafetyAI err = %v, want a wait", err)
+				}
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				g := &safetyGateway{noBarRetryAfter: "300", noBarFn: func(_ map[string]any) bool { return true }}
+				e := newSafetyGatewayEnv(t, g)
+				ask(t, e)
+				g.mu.Lock()
+				asked := len(g.bodies)
+				g.mu.Unlock()
+				if asked == 0 {
+					t.Fatal("the gateway was never asked")
+				}
+				if !e.s.surplusAllowed(e.ctx) {
+					t.Fatal("no_model_at_bar held back all surplus work")
+				}
+			})
 		}
 	})
 

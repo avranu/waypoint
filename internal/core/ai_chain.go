@@ -538,8 +538,9 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			if le := new(llmError); a.status == 0 && errors.As(err, &le) {
 				a.status = le.status // as recordAICall reads it when the transport saw none
 			}
-			excludedNoBar := routing != nil && routing.perRequestExclude && isSafetyNoModelAtBar(err)
-			refused := surplus && surplusRefusal(err) && !excludedNoBar
+			floorMiss := routing != nil && routing.safetyFloor && isSafetyNoModelAtBar(err)
+			excludedNoBar := floorMiss && routing.perRequestExclude
+			refused := surplus && surplusRefusal(err) && !floorMiss
 			if refused {
 				a.Outcome = "refused"
 			}

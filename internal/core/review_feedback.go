@@ -21,6 +21,10 @@ type gatewayRouting struct {
 	priority          string
 	weakest           string
 	perRequestExclude bool
+	// safetyFloor: weakest is the safety floor, so a no_model_at_bar answer
+	// says no model met it, not that capacity is short: it never holds back
+	// surplus work (5979.1).
+	safetyFloor bool
 }
 
 type gatewayRoutingKey struct{}
