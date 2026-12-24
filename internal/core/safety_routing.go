@@ -131,7 +131,7 @@ var safetyExtraFamilies = []safetyFamilySpec{
 	{name: "minimax", words: []string{"minimax"}, globs: []string{"*minimax*"}},
 	{name: "mimo", words: []string{"mimo"}, globs: []string{"*mimo*"}},
 	{name: "nemotron", words: []string{"nemotron"}, globs: []string{"*nemotron*"}},
-	{name: "llama", words: []string{"llama"}, globs: []string{"*llama*"}},
+	{name: "llama", words: []string{"llama"}, globs: []string{"llama*", "*/llama*", "*-llama*", "*_llama*", "*codellama*", "*tinyllama*"}},
 	{name: "sealion", words: []string{"sealion", "sea-lion"}, globs: []string{"*sealion*", "*sea-lion*"}},
 	{name: "gemma", words: []string{"gemma"}, globs: []string{"*gemma*"}},
 	{name: "cohere", words: []string{"cohere", "command"}, globs: []string{"*cohere*", "*command-*", "*/command*"}},
@@ -169,12 +169,15 @@ func safetyModelLeaf(raw string) string {
 
 // safetyModelFamilies returns ALL normalized model families matched by model
 // (handling hybrid/fine-tuned IDs like Qwen-SEA-LION or Gemma-SEA-LION).
+// Matching is performed strictly on the model leaf (after the last '/') so
+// hosting/provider prefixes such as "ollama-eshu/" never bleed into model
+// family detection (c11796).
 func safetyModelFamilies(model string) []string {
 	raw := stripSafetyModelPrefix(model)
 	if raw == "" || raw == gatewaySafetyPurpose || raw == gatewayFreeRoute {
 		return nil
 	}
-	low := strings.ToLower(raw)
+	low := strings.ToLower(safetyModelLeaf(raw))
 	var out []string
 	for _, f := range gatewayFamilies {
 		if slices.ContainsFunc(f.words, func(w string) bool { return familyWordIn(low, w) }) {

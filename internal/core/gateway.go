@@ -491,9 +491,15 @@ func (s *Service) setGatewaySetting(ctx context.Context, key, value string) erro
 func (s *Service) setGatewayChain(ctx context.Context, pid int64, task string, lead []string, rest []ChainModel) error {
 	var chain []ChainModel
 	for _, m := range lead {
-		chain = append(chain, ChainModel{ProviderID: pid, Model: m})
+		cm := ChainModel{ProviderID: pid, Model: m}
+		if !slices.Contains(chain, cm) {
+			chain = append(chain, cm)
+		}
 	}
 	for _, cm := range rest {
+		if slices.Contains(chain, cm) {
+			continue
+		}
 		if _, err := s.aiProvider(ctx, cm.ProviderID); err == nil || !errors.Is(err, ErrNotFound) {
 			chain = append(chain, cm)
 		}

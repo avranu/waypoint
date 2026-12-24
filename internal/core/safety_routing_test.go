@@ -211,6 +211,11 @@ func TestSafetyRoutingModelFamilyAndExcludes(t *testing.T) {
 		"tencent/hunyuan-turbo":                       {"hunyuan"},
 		"01-ai/yi-large":                              {"yi"},
 		"tinyllama/tinyllama-1.1b":                    {"llama"},
+		"ollama-eshu/gpt-oss:120b":                    {"gpt"},
+		"ollama-eshu/olmo-3":                          nil,
+		"ollama-eshu/deepseek-r1:32b":                 {"deepseek"},
+		"ollama-eshu/kimi-k2":                         {"kimi"},
+		"ollama-eshu/llama3.3:70b":                    {"llama"},
 		"free":                                        nil,
 		"extract/safety":                              nil,
 		"LLM gateway · extract/safety":                nil,
@@ -232,6 +237,7 @@ func TestSafetyRoutingModelFamilyAndExcludes(t *testing.T) {
 		"01-ai/yi-large":                {"*yi-*", "*/yi-*"},
 		"microsoft/phi-4":               {"*phi-*", "*/phi-*"},
 		"stepfun/step-2-16k":            {"*step-*", "*stepfun*"},
+		"ollama-eshu/llama3.3:70b":      {"*/llama*", "llama*", "*-llama*", "*codellama*", "ollama-eshu/llama3.3:70b"},
 	}
 	for model, wants := range mustContain {
 		got, ok := safetyCrossFamilyExcludes(model)
@@ -248,13 +254,14 @@ func TestSafetyRoutingModelFamilyAndExcludes(t *testing.T) {
 		{"01-ai/yi-large", "*yi*"},
 		{"microsoft/phi-4", "*phi*"},
 		{"stepfun/step-2-16k", "*step*"},
+		{"ollama-eshu/llama3.3:70b", "*llama*"},
 	} {
 		got, _ := safetyCrossFamilyExcludes(bad.model)
 		if slices.Contains(got, bad.forbid) {
 			t.Errorf("safetyCrossFamilyExcludes(%q) = %v, must not contain overbroad glob %q", bad.model, got, bad.forbid)
 		}
 	}
-	for _, route := range []string{"", "free", "extract/safety", "LLM gateway · extract/safety", "allenai/olmo-3-32b", "upstage/solar-pro-3", "cognitivecomputations/dolphin-3"} {
+	for _, route := range []string{"", "free", "extract/safety", "LLM gateway · extract/safety", "allenai/olmo-3-32b", "upstage/solar-pro-3", "cognitivecomputations/dolphin-3", "ollama-eshu/olmo-3"} {
 		if got, ok := safetyCrossFamilyExcludes(route); ok || len(got) != 0 {
 			t.Errorf("safetyCrossFamilyExcludes(%q) = (%v, %v), want (nil, false)", route, got, ok)
 		}
@@ -282,5 +289,11 @@ func TestSafetyRoutingModelFamilyAndExcludes(t *testing.T) {
 	}
 	if safetyModelsShareFamily("LLM gateway · aisingapore/qwen-sea-lion-v4", "LLM gateway · deepseek/deepseek-v4.1-flash") {
 		t.Error("qwen-sea-lion and deepseek must be independent")
+	}
+	if safetyModelsShareFamily("ollama-eshu/deepseek-r1:32b", "ollama-eshu/kimi-k2") {
+		t.Error("ollama-hosted deepseek and kimi must be independent (c11796)")
+	}
+	if !safetyModelsShareFamily("ollama-eshu/olmo-3", "ollama-other/olmo-3-7b") {
+		t.Error("ollama-hosted unlisted olmo-3 models must fail closed as sharing family (c11796)")
 	}
 }

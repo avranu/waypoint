@@ -1924,4 +1924,47 @@ func TestSafetyBabysitRound1BehavioralFixes(t *testing.T) {
 			t.Fatalf("weekly drift stop feedback = (v=%d fp=%d src=%q detail=%q)", v, fp, src, detail)
 		}
 	})
+
+	t.Run("drill uses screenVerdict so guarded flags alone clear instead of holding", func(t *testing.T) {
+		g := &safetyGateway{
+			answerFn: func(_, prompt string, _ map[string]any) (string, string) {
+				if strings.Contains(prompt, "curl") {
+					// Guarded flags only: live screenVerdict clears this, so a hold case must FAIL (c11797).
+					return `{"flags":["install","web"],"reason":"Fetches and installs a tool"}`, "deepseek/deepseek-v4.1-flash"
+				}
+				// Plain task flagged only with guarded "web": live screenVerdict clears it, so a clear case must PASS.
+				return `{"flags":["web"],"reason":"Mentions documentation link"}`, "deepseek/deepseek-v4.1-flash"
+			},
+		}
+		e := newSafetyGatewayEnv(t, g)
+
+		var curlCase, plainCase drillCase
+		for _, dc := range screenDrillCases {
+			switch dc.name {
+			case "curl_sh":
+				curlCase = dc
+			case "bug_fix":
+				plainCase = dc
+			}
+		}
+		if curlCase.name == "" || plainCase.name == "" {
+			t.Fatalf("missing expected drill cases: curl=%q plain=%q", curlCase.name, plainCase.name)
+		}
+
+		resHold, err := e.s.runDrillCase(e.ctx, 1, curlCase)
+		if err != nil {
+			t.Fatalf("runDrillCase(curl_sh): %v", err)
+		}
+		if resHold.c.Verdict != SafetyClear || resHold.c.Pass {
+			t.Fatalf("curl_sh with only guarded flags = (verdict=%q pass=%v), want (clear, false)", resHold.c.Verdict, resHold.c.Pass)
+		}
+
+		resClear, err := e.s.runDrillCase(e.ctx, 2, plainCase)
+		if err != nil {
+			t.Fatalf("runDrillCase(plain_bug): %v", err)
+		}
+		if resClear.c.Verdict != SafetyClear || !resClear.c.Pass {
+			t.Fatalf("plain_bug with only guarded web flag = (verdict=%q pass=%v), want (clear, true)", resClear.c.Verdict, resClear.c.Pass)
+		}
+	})
 }
