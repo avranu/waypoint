@@ -71,6 +71,8 @@ type guard struct {
 	subFinds      []int         // find source IDs emitted by c.Subs for the current command
 	subFetched    bool          // a substitution of the current command emitted fetched output
 	foundDepth    int           // recursion guard for nested foundSource resolution
+	evaluating    bool          // inside a script the shell evaluates from text
+	dynamicCmd    bool          // that script has a command word the guard can't read
 }
 
 const maxGuardAltDirs = 8
@@ -875,6 +877,11 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		if h == nil {
 			var out scriptOutput
 			h, out, ranBody = g.simple(c, name, args, depth)
+			simpleOut.merge(out)
+		}
+		if h == nil {
+			var out scriptOutput
+			h, out = g.evaluatedCmd(c, rest, restOpen, depth, activeFetch, activeFinds, activeScripts)
 			simpleOut.merge(out)
 		}
 		g.pipeFetch = prevPipeFetch
@@ -2450,119 +2457,94 @@ func refersToUnknownVar(raw string, vars map[string][]string) bool {
 	return false
 }
 
-// onlyBoundVars reports whether every shell variable reference in word names a
-// variable explicitly bound to a static value earlier in the same script.
-func onlyBoundVars(word string, bound map[string]bool) bool {
-	if len(bound) == 0 {
-		return false
-	}
-	found := false
+// cmdWordValues returns what a command word built from shell variables (`$S`,
+// `${S:+$T}`) may expand to. It reports false unless every variable named,
+// operator operands included, holds only values the guard read.
+func (g *guard) cmdWordValues(word string) ([]string, bool) {
+	vars := g.cmdVars()
 	for i := 0; i < len(word); i++ {
 		if word[i] != '$' {
 			continue
 		}
-		if i+1 >= len(word) {
-			continue
+		j := i + 1
+		if j < len(word) && word[j] == '{' {
+			j++
 		}
-		switch {
-		case word[i+1] == '{':
-			end := strings.IndexByte(word[i+2:], '}')
-			if end < 0 {
-				return false
-			}
-			inner := word[i+2 : i+2+end]
-			if strings.HasPrefix(inner, "!") {
-				return false
-			}
-			k := 0
-			for k < len(inner) && (k == 0 && isShellVarStart(inner[k]) || k > 0 && isShellVarChar(inner[k])) {
-				k++
-			}
-			if k == 0 || !bound[inner[:k]] {
-				return false
-			}
-			found = true
-			i = i + 2 + end
-		case isShellVarStart(word[i+1]):
-			j := i + 2
-			for j < len(word) && isShellVarChar(word[j]) {
-				j++
-			}
-			if !bound[word[i+1:j]] {
-				return false
-			}
-			found = true
-			i = j - 1
-		case isShellSpecialVar(word[i+1]):
-			return false
+		if j >= len(word) || !isShellVarStart(word[j]) {
+			return nil, false
 		}
-	}
-	return found
-}
-
-// hasDynamicScriptCmd reports whether script executes a command whose command
-// word itself depends on an unexpanded shell variable or command substitution
-// (e.g. `$S`, `$(cat /tmp/payload)`, `exec "$S"`) not statically bound earlier
-// in script.
-func hasDynamicScriptCmd(script string) bool {
-	cmds := parseShell(script)
-	bound := map[string]bool{}
-	for _, c := range cmds {
-		if len(c.Words) == 0 {
-			continue
+		k := j + 1
+		for k < len(word) && isShellVarChar(word[k]) {
+			k++
 		}
-		if allShellAssigns(c.Words) {
-			for _, w := range c.Words {
-				name, val, ok := strings.Cut(w, "=")
-				name = strings.TrimSuffix(name, "+")
-				if ok && isShellVarName(name) && !strings.Contains(val, "$") && !strings.Contains(val, subPlaceholder) {
-					bound[name] = true
-				}
-			}
-			continue
-		}
-		i := 0
-		for i < len(c.Words) && isAssignment(c.Words[i]) {
-			i++
-		}
-		for i < len(c.Words) {
-			b := path.Base(c.Words[i])
-			if b == "command" || b == "builtin" || b == "exec" || b == "time" || b == "nohup" {
-				i++
-				for i < len(c.Words) && strings.HasPrefix(c.Words[i], "-") {
-					i++
-				}
+		name := word[j:k]
+		vs, tracked := vars[name]
+		if !tracked {
+			if name == "HOME" && g.site.home != "" || isKnownPathEnvName(name) && strings.TrimSpace(os.Getenv(name)) != "" {
 				continue
 			}
-			break
+			return nil, false
 		}
-		if i >= len(c.Words) {
-			continue
-		}
-		cmdWord := c.Words[i]
-		if cmdWord == "for" && i+1 < len(c.Words) && isShellVarName(c.Words[i+1]) {
-			staticList := len(c.Words) > i+3 && c.Words[i+2] == "in"
-			if staticList {
-				for _, item := range c.Words[i+3:] {
-					if strings.Contains(item, "$") || strings.Contains(item, subPlaceholder) {
-						staticList = false
-						break
-					}
-				}
-			}
-			if staticList {
-				bound[c.Words[i+1]] = true
-			}
-			continue
-		}
-		if strings.Contains(cmdWord, subPlaceholder) {
-			return true
-		}
-		if strings.Contains(cmdWord, "$") && !onlyBoundVars(cmdWord, bound) {
-			return true
+		// A full list may have dropped a later value.
+		if len(vs) == 0 || len(vs) >= maxGuardVarValues || slices.ContainsFunc(vs, func(v string) bool {
+			return v == guardUnknownVal || v == guardFetchMark || strings.HasPrefix(v, guardFoundPrefix)
+		}) {
+			return nil, false
 		}
 	}
-	return false
+	exps, fit := expandShellVars(word, g.site.home, vars, false, &g.expandSteps)
+	if !fit || slices.ContainsFunc(exps, func(e string) bool { return strings.Contains(e, "$") }) {
+		return nil, false
+	}
+	return exps, true
+}
+
+// evaluatedCmd checks a command in an evaluated script whose command word is
+// built from variables (after wrappers, in `rest`): it checks the command for
+// each value the word may hold, and marks the script unreadable otherwise.
+func (g *guard) evaluatedCmd(c *guardCmd, rest []string, open []bool, depth int, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
+	var out scriptOutput
+	if !g.evaluating || len(rest) == 0 || !strings.Contains(rest[0], "$") {
+		return nil, out
+	}
+	values, ok := g.cmdWordValues(rest[0])
+	if !ok {
+		g.dynamicCmd = true
+		return nil, out
+	}
+	for _, v := range values {
+		run := *c
+		// An unquoted expansion splits into words.
+		run.Words = append(strings.Fields(v), rest[1:]...)
+		run.Open = nil
+		if len(open) == len(rest) {
+			run.Open = append(make([]bool, len(run.Words)-len(rest)+1), open[1:]...)
+		}
+		run.Group, run.PipeIn = nil, false
+		h, o := g.childIn([]*guardCmd{&run}, depth+1, inFetch, inFinds, inScripts)
+		out.merge(o)
+		if h != nil {
+			return h, out
+		}
+	}
+	return nil, out
+}
+
+// runEvaluated runs a script the shell evaluates from text (sh -c, eval, a
+// stdin script) and fails closed when one of its command words can't be read.
+func (g *guard) runEvaluated(what, script string, run func() (*guardHit, scriptOutput)) (*guardHit, scriptOutput) {
+	evaluating, dynamic := g.evaluating, g.dynamicCmd
+	g.evaluating, g.dynamicCmd = true, false
+	defer func() { g.evaluating, g.dynamicCmd = evaluating, dynamic }()
+	h, out := run()
+	if h == nil && g.dynamicCmd {
+		h = g.keep(unreadableScriptHit(what, script))
+	}
+	return h, out
+}
+
+func unreadableScriptHit(what, script string) *guardHit {
+	return hit(ruleGuard, "running a shell script the guard can't read", what, cut(script, 60))
 }
 
 // runExpandedScripts runs execFn on raw script and, when script references
@@ -2570,8 +2552,14 @@ func hasDynamicScriptCmd(script string) bool {
 // (and optionally extraVars) so `S='echo x > /etc/hosts'; bash -c "$S"`,
 // `eval "$S"`, `wp --check "$S"`, `sh <<EOF\n$S\nEOF`, and `sh <<< "$S"` are
 // checked. It fails closed with ruleGuard when the evaluated script depends on
-// an unknown/overflow variable or an unexpanded dynamic command word.
+// an unknown/overflow variable or an unreadable command word.
 func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map[string][]string, execFn func(string) (*guardHit, scriptOutput)) (*guardHit, scriptOutput) {
+	return g.runEvaluated(what, script, func() (*guardHit, scriptOutput) {
+		return g.expandAndRun(what, script, outerVars, extraVars, execFn)
+	})
+}
+
+func (g *guard) expandAndRun(what, script string, outerVars, extraVars map[string][]string, execFn func(string) (*guardHit, scriptOutput)) (*guardHit, scriptOutput) {
 	h, out := execFn(script)
 	if h != nil {
 		return h, out
@@ -2580,7 +2568,6 @@ func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map
 		return nil, out
 	}
 	seenExec := map[string]bool{script: true}
-	var expanded []string
 	overflow := false
 	tryVars := func(vars map[string][]string) *guardHit {
 		exps, fit := expandShellVars(script, g.site.home, vars, false, &g.expandSteps)
@@ -2593,9 +2580,6 @@ func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map
 					return hit
 				}
 				continue
-			}
-			if !slices.Contains(expanded, exp) {
-				expanded = append(expanded, exp)
 			}
 			if seenExec[exp] {
 				continue
@@ -2618,15 +2602,8 @@ func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map
 		}
 	}
 	if overflow || refersToUnknownVar(script, outerVars) || refersToUnknownVar(script, extraVars) {
-		if h = g.keep(hit(ruleGuard, "running a shell script the guard can't read", what, cut(script, 60))); h != nil {
+		if h = g.keep(unreadableScriptHit(what, script)); h != nil {
 			return h, out
-		}
-	}
-	for _, exp := range expanded {
-		if hasDynamicScriptCmd(exp) {
-			if h = g.keep(hit(ruleGuard, "running a shell script the guard can't read", what, cut(script, 60))); h != nil {
-				return h, out
-			}
 		}
 	}
 	return nil, out
@@ -2649,17 +2626,22 @@ func (g *guard) runStdinScripts(name string, scripts []stdinScript, depth int) (
 		}
 		var h *guardHit
 		var sOut scriptOutput
+		what := name + " <<<"
+		if sc.isHeredoc {
+			what = name + " <<EOF"
+		}
+		run := func(s string) (*guardHit, scriptOutput) {
+			return g.childIn(parseShell(s), depth+1, false, nil, nil)
+		}
 		if sc.expands {
-			what := name + " <<<"
 			if sc.isHeredoc {
 				body = unescapeHeredoc(body)
-				what = name + " <<EOF"
 			}
-			h, sOut = g.runExpandedScripts(what, body, g.cmdVars(), nil, func(s string) (*guardHit, scriptOutput) {
-				return g.childIn(parseShell(s), depth+1, false, nil, nil)
-			})
+			h, sOut = g.runExpandedScripts(what, body, g.cmdVars(), nil, run)
 		} else {
-			h, sOut = g.childIn(parseShell(body), depth+1, false, nil, nil)
+			// Quoting only stops the outer shell expanding it; the inner
+			// shell still evaluates the text.
+			h, sOut = g.runEvaluated(what, body, func() (*guardHit, scriptOutput) { return run(body) })
 		}
 		out.merge(sOut)
 		if h != nil {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3735,6 +3736,11 @@ func TestGuardAudit5949StdinScriptsAndConditionalDirs(t *testing.T) {
 	}
 	tenWithEtc := nineConds.String() + "if true; then cd /etc; fi; "
 
+	// More values than the guard tracks for one variable.
+	var overfull strings.Builder
+	for i := range maxGuardVarValues {
+		fmt.Fprintf(&overfull, "S=v%d; ", i)
+	}
 	for _, tc := range []struct{ cmd, want string }{
 		// 5949.1: compound-command stdin scripts (heredocs and here-strings)
 		// reach inner shells, nested groups, and piped cat.
@@ -3814,6 +3820,36 @@ func TestGuardAudit5949StdinScriptsAndConditionalDirs(t *testing.T) {
 		{`S='echo hi'; bash -c 'echo "$S"'`, ""},
 		{`for c in ls pwd; do bash -c "$c"; done`, ""},
 		{`for c in $(cat cmds.txt); do bash -c "$c"; done`, ruleGuard},
+
+		// 5958.1: a command word is judged by every value its variable may
+		// hold, and a later unreadable overwrite is not forgotten.
+		{`bash -c 'S=sudo; $S id'`, ruleRoot},
+		{`bash -c 'S="sudo id"; $S'`, ruleRoot},
+		{`bash -c 'S=ls; S=sudo; $S id'`, ruleRoot},
+		{`bash -c 'S=sh; echo "sudo id" | $S'`, ""},
+		{`bash -c 'S=ls; S=$(cat /tmp/payload); $S'`, ruleGuard},
+		{`bash -c 'S=ls; read S; $S'`, ruleGuard},
+		{`bash -c 'S=ls; export S=$(cat /tmp/payload); $S'`, ruleGuard},
+		{"bash -c '" + overfull.String() + "S=sudo; $S id'", ruleGuard},
+		{`bash -c 'S=ls; $S -l'`, ""},
+		{`bash -c '$HOME/bin/tool'`, ""},
+		// 5958.2: every wrapper, valued flags included.
+		{`bash -c 'S=$(cat /tmp/payload); env $S'`, ruleGuard},
+		{`bash -c 'S=$(cat /tmp/payload); exec -a foo $S'`, ruleGuard},
+		{`bash -c 'S=$(cat /tmp/payload); nice -n 5 $S'`, ruleGuard},
+		{`bash -c 'S=$(cat /tmp/payload); timeout 5 $S'`, ruleGuard},
+		{`bash -c 'S=$(cat /tmp/payload); xargs $S'`, ruleGuard},
+		{`bash -c 'S=sudo; env $S id'`, ruleRoot},
+		// 5958.3: a quoted heredoc is still evaluated by the inner shell.
+		{"sh <<'EOF'\n$(cat /tmp/payload)\nEOF", ruleGuard},
+		{"cat <<'EOF' | sh\n$(cat /tmp/payload)\nEOF", ruleGuard},
+		{"sh <<'EOF'\n$UNKNOWN\nEOF", ruleGuard},
+		{`sh <<< '$UNKNOWN'`, ruleGuard},
+		{"sh <<'EOF'\nS=sudo\n$S id\nEOF", ruleRoot},
+		{"sh <<'EOF'\nx=$(date)\necho \"$x\"\nEOF", ""},
+		// 5958.4: operands of a parameter operator are read too.
+		{`bash -c 'S=ls; T=$(cat /tmp/payload); ${S:+$T}'`, ruleGuard},
+		{`bash -c 'S=ls; T=sudo; ${S:+$T} id'`, ruleRoot},
 
 		// 5949.6: npx checks every candidate directory after conditional cd.
 		{`npx left-pad`, ""},
