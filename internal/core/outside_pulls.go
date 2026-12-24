@@ -626,6 +626,33 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 	if isSourcePerson {
 		sourceKind = strings.ToLower(strings.TrimSpace(f.Kind))
 	}
+	forgeCache := map[int64]*Forge{}
+	if ferr == nil && f != nil {
+		forgeCache[forgeID] = f
+	}
+	voices := map[int64]*prVoice{}
+	if isSourcePerson && sourceKind == "github" {
+		fids, err := queryIDs(ctx, s.db.R, `SELECT DISTINCT forge_id FROM pull_requests
+			WHERE outside = 1 AND author = ? COLLATE NOCASE AND forge_author != '' AND lower(forge_author) != lower(author)`, login)
+		if err != nil {
+			return err
+		}
+		for _, fid := range fids {
+			pf, ok := forgeCache[fid]
+			if !ok {
+				var err error
+				pf, err = s.forgeByID(ctx, fid)
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				forgeCache[fid] = pf
+			}
+			voices[fid] = s.prVoice(ctx, pf)
+		}
+	}
 	type releasedPR struct {
 		id, forgeID int64
 	}
@@ -726,18 +753,16 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 			if err := mrows.Err(); err != nil {
 				return err
 			}
-			forgeCache := map[int64]*Forge{}
 			for _, c := range mcands {
-				pf, ok := forgeCache[c.forgeID]
-				if !ok {
-					pf, _ = s.forgeByID(ctx, c.forgeID)
-					forgeCache[c.forgeID] = pf
-				}
-				if pf == nil {
+				v := voices[c.forgeID]
+				if v == nil {
 					continue
 				}
-				out, err := s.prVoice(ctx, pf).authorOutsideErr(ctx, t, c.forgeAuthor, c.author)
-				if err != nil || out {
+				out, err := v.authorOutsideErr(ctx, t, c.forgeAuthor, c.author)
+				if err != nil {
+					return err
+				}
+				if out {
 					continue
 				}
 				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
@@ -763,16 +788,8 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 		return err
 	}
 	if len(released) > 0 {
-		forgeCache := map[int64]*Forge{}
-		if ferr == nil && f != nil {
-			forgeCache[forgeID] = f
-		}
 		for _, r := range released {
-			pf, ok := forgeCache[r.forgeID]
-			if !ok {
-				pf, _ = s.forgeByID(ctx, r.forgeID)
-				forgeCache[r.forgeID] = pf
-			}
+			pf := forgeCache[r.forgeID]
 			if pf == nil {
 				continue
 			}
