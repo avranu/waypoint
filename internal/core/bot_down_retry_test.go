@@ -31,7 +31,7 @@ func TestReviewRunWithEveryModelDownIsQueuedAgain(t *testing.T) {
 	if got := done[0].notBefore; got != want.UnixMilli() {
 		t.Errorf("not_before = %v, want %v", got, want.UnixMilli())
 	}
-	if e := done[0].Error; !strings.HasPrefix(e, providersDownText) || !strings.Contains(e, want.UTC().Format("15:04")) || !strings.Contains(e, "2 of 3") || strings.Contains(e, downGaveUp) {
+	if e := done[0].Error; !strings.HasPrefix(e, providersDownText) || !strings.Contains(e, want.UTC().Format("15:04")) || !strings.Contains(e, "2 of 3") || strings.Contains(e, "not retrying") {
 		t.Errorf("waiting text = %q", e)
 	}
 	if len(pe.drain()) != 0 {
@@ -45,7 +45,7 @@ func TestReviewRunWithEveryModelDownIsQueuedAgain(t *testing.T) {
 	}
 	pe.setClock(second.Add(2*botRetryAfter + time.Second))
 	done = pe.drain()
-	if len(done) != 1 || done[0].Status != "failed" || !strings.HasSuffix(done[0].Error, downGaveUp) {
+	if len(done) != 1 || done[0].Status != "failed" || !strings.Contains(done[0].Error, "not retrying") || !strings.HasSuffix(done[0].Error, downGaveUp) {
 		t.Fatalf("third attempt: %+v", done)
 	}
 	if got := pe.fg.reactions[len(pe.fg.reactions)-1]; got != "+confused@pr" {

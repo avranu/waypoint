@@ -288,14 +288,15 @@ func TestClipTitle(t *testing.T) {
 	if got := clipTitle("Fix it. Then ship it."); got != "Fix it. Then ship it." {
 		t.Errorf("short stays whole: got %q", got)
 	}
+	const wantTitleMax = 160
 	checkClipInvariants := func(name, in, got string) {
 		t.Helper()
 		trimmed := strings.TrimSuffix(got, "...")
 		if !strings.HasSuffix(got, "...") {
 			t.Errorf("%s: missing ellipsis suffix in %q", name, got)
 		}
-		if len(trimmed) > titleMax {
-			t.Errorf("%s: trimmed length %d > titleMax %d (%q)", name, len(trimmed), titleMax, got)
+		if len(trimmed) > wantTitleMax {
+			t.Errorf("%s: trimmed length %d > %d (%q)", name, len(trimmed), wantTitleMax, got)
 		}
 		if !strings.HasPrefix(in, trimmed) {
 			t.Errorf("%s: trimmed output is not a prefix of input:\n got %q\n  in %q", name, trimmed, in)
@@ -313,7 +314,7 @@ func TestClipTitle(t *testing.T) {
 			[]string{"reduce token usage?"}, []string{"For instance"}, 0},
 		{"abbreviation and version are no sentence end", "Waiting on small things, e.g. the wp.go flag in v0.2.1 that everyone keeps tripping over in practice, and then more of it. Second sentence here.",
 			[]string{"e.g.", "v0.2.1", "more of it"}, []string{"Second sentence"}, 0},
-		{"no sentence end, cut at a word", long, []string{"word..."}, nil, titleMax - len("word")},
+		{"no sentence end, cut at a word", long, []string{"word..."}, nil, wantTitleMax - len("word")},
 		{"list number", "1. Add a reports page that shows token usage per repo over time." + more,
 			[]string{"1. Add a reports page", "over time"}, []string{"carry on"}, 0},
 		{"title at the start", "Dr. Smith asked for a rebuilt runbook covering every region we run in." + more,
@@ -327,9 +328,9 @@ func TestClipTitle(t *testing.T) {
 		{"etc. can end a sentence", "Clean the caches, the logs, the temporary files, the old builds, etc." + more,
 			[]string{"etc..."}, []string{"carry on"}, 0},
 		{"a long token isn't lost", "See " + strings.Repeat("a", 200),
-			[]string{"See aaa"}, nil, titleMax},
+			[]string{"See aaa"}, nil, wantTitleMax},
 		{"only punctuation before a long token", ": " + strings.Repeat("a", 200),
-			[]string{": aaa"}, nil, titleMax},
+			[]string{": aaa"}, nil, wantTitleMax},
 	} {
 		got := clipTitle(c.in)
 		checkClipInvariants(c.name, c.in, got)

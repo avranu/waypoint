@@ -9,7 +9,6 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core"
-	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // TestNextAdaptsOutputToToolLimit proves that wp next trims lower-priority
@@ -84,14 +83,8 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 	t.Setenv("CLAUDECODE", "")
 	t.Setenv("CODEX_SANDBOX", "")
 	humanOut := s.wp("next", issue.Key)
-	agLimit := harness.ShellOutputLimit(func(k string) string {
-		if k == "ANTIGRAVITY_AGENT" {
-			return "1"
-		}
-		return ""
-	})
-	if len(humanOut) <= agLimit.MaxBytes {
-		t.Fatalf("test fixture too small: human output is %d bytes, want > %d bytes so Antigravity budgeting triggers:\n%s", len(humanOut), agLimit.MaxBytes, humanOut)
+	if len(humanOut) <= 8800 {
+		t.Fatalf("test fixture too small: human output is %d bytes, want > 8800 bytes so Antigravity budgeting triggers:\n%s", len(humanOut), humanOut)
 	}
 	for _, want := range []string{descStart, descEnd, "ADR9 decision", "A weaker model", "Is a WIP: title a draft?", "Code, best first:", taskClosing} {
 		if !strings.Contains(humanOut, want) {
@@ -135,8 +128,8 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 	// description, checkout, and closing instructions while shedding task prep first.
 	t.Setenv("ANTIGRAVITY_AGENT", "1")
 	agOut := s.wp("next", issue2.Key)
-	if len(agOut) > agLimit.MaxBytes {
-		t.Errorf("antigravity wp next is %d bytes, exceeds limit %d:\n%s", len(agOut), agLimit.MaxBytes, agOut)
+	if len(agOut) > 8800 {
+		t.Errorf("antigravity wp next is %d bytes, exceeds limit 8800:\n%s", len(agOut), agOut)
 	}
 	for _, want := range []string{descStart, descEnd, "COMMENT_3_MARKER", "Checkout", taskClosing} {
 		if !strings.Contains(agOut, want) {
@@ -186,21 +179,13 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 		t.Errorf("printed task prep (with no glossary terms) was not marked shown_at on server")
 	}
 
-	// 5. Claude Code with a tight BASH_MAX_OUTPUT_LENGTH adapts to that exact budget,
-	// dropping task prep, brief, and comments while preserving the full task description.
+	// 5. Claude Code with a tight BASH_MAX_OUTPUT_LENGTH (6000 raw -> 5400 safe bytes)
+	// adapts to that exact budget, dropping task prep, brief, and comments while preserving
+	// the full task description.
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "6000")
-	claudeTightLimit := harness.ShellOutputLimit(func(k string) string {
-		switch k {
-		case "CLAUDECODE":
-			return "1"
-		case "BASH_MAX_OUTPUT_LENGTH":
-			return "6000"
-		}
-		return ""
-	})
 	claudeTight := s.wp("next", issue2.Key)
-	if len(claudeTight) > claudeTightLimit.MaxBytes {
-		t.Errorf("claude tight output is %d bytes, exceeds limit %d:\n%s", len(claudeTight), claudeTightLimit.MaxBytes, claudeTight)
+	if len(claudeTight) > 5400 {
+		t.Errorf("claude tight output is %d bytes, exceeds limit 5400:\n%s", len(claudeTight), claudeTight)
 	}
 	for _, want := range []string{descStart, descEnd, taskClosing} {
 		if !strings.Contains(claudeTight, want) {
@@ -211,21 +196,13 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 		t.Errorf("claude tight output kept task prep:\n%s", claudeTight)
 	}
 
-	// 6. Extreme budget smaller than the description itself still preserves a
-	// substantial word-clipped prefix of a long single-line paragraph + closing.
+	// 6. Extreme budget (3000 raw -> 2700 safe bytes) smaller than the description
+	// itself still preserves a substantial word-clipped prefix of a long single-line
+	// paragraph + closing.
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3000")
-	claudeExtremeLimit := harness.ShellOutputLimit(func(k string) string {
-		switch k {
-		case "CLAUDECODE":
-			return "1"
-		case "BASH_MAX_OUTPUT_LENGTH":
-			return "3000"
-		}
-		return ""
-	})
 	claudeExtreme := s.wp("next", issue2.Key)
-	if len(claudeExtreme) > claudeExtremeLimit.MaxBytes {
-		t.Errorf("claude extreme output is %d bytes, exceeds limit %d", len(claudeExtreme), claudeExtremeLimit.MaxBytes)
+	if len(claudeExtreme) > 2700 {
+		t.Errorf("claude extreme output is %d bytes, exceeds limit 2700", len(claudeExtreme))
 	}
 	if !strings.Contains(claudeExtreme, descStart) || !strings.Contains(claudeExtreme, "Requirement detail for `merge.go`") || !strings.Contains(claudeExtreme, taskClosing) {
 		t.Errorf("claude extreme output dropped paragraph body or closing:\n%s", claudeExtreme)
@@ -276,18 +253,12 @@ func TestNextCodexLineAndHugeBodyTrimming(t *testing.T) {
 
 	// Codex: enforces both 9,200 bytes AND 240 lines.
 	t.Setenv("CODEX_SANDBOX", "seatbelt")
-	codexLimit := harness.ShellOutputLimit(func(k string) string {
-		if k == "CODEX_SANDBOX" {
-			return "seatbelt"
-		}
-		return ""
-	})
 	out := s.wp("next", child.Key)
-	if len(out) > codexLimit.MaxBytes {
-		t.Errorf("codex output is %d bytes, exceeds %d", len(out), codexLimit.MaxBytes)
+	if len(out) > 9200 {
+		t.Errorf("codex output is %d bytes, exceeds 9200", len(out))
 	}
-	if lines := countTextLines(out); lines > codexLimit.MaxLines {
-		t.Errorf("codex output is %d lines, exceeds %d", lines, codexLimit.MaxLines)
+	if lines := countTextLines(out); lines > 240 {
+		t.Errorf("codex output is %d lines, exceeds 240", lines)
 	}
 	for _, want := range []string{descMarker, "THREAD_COMMENT_14", "Checkout", taskClosing} {
 		if !strings.Contains(out, want) {
@@ -438,17 +409,8 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 	t.Setenv("CLAUDECODE", "1")
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3520")
 	medOut := s.wp("next", issue.Key)
-	medLimit := harness.ShellOutputLimit(func(k string) string {
-		switch k {
-		case "CLAUDECODE":
-			return "1"
-		case "BASH_MAX_OUTPUT_LENGTH":
-			return "3520"
-		}
-		return ""
-	})
-	if len(medOut) > medLimit.MaxBytes {
-		t.Errorf("medium output is %d bytes, exceeds limit %d:\n%s", len(medOut), medLimit.MaxBytes, medOut)
+	if len(medOut) > 3168 {
+		t.Errorf("medium output is %d bytes, exceeds limit 3168:\n%s", len(medOut), medOut)
 	}
 	for _, want := range []string{
 		descMarker,
@@ -481,17 +443,8 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 	// files, and closing all survive.
 	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3010")
 	tightOut := s.wp("next", issue.Key)
-	tightLimit := harness.ShellOutputLimit(func(k string) string {
-		switch k {
-		case "CLAUDECODE":
-			return "1"
-		case "BASH_MAX_OUTPUT_LENGTH":
-			return "3010"
-		}
-		return ""
-	})
-	if len(tightOut) > tightLimit.MaxBytes {
-		t.Errorf("tight output is %d bytes, exceeds limit %d:\n%s", len(tightOut), tightLimit.MaxBytes, tightOut)
+	if len(tightOut) > 2709 {
+		t.Errorf("tight output is %d bytes, exceeds limit 2709:\n%s", len(tightOut), tightOut)
 	}
 	for _, want := range []string{
 		descMarker,
@@ -1017,8 +970,9 @@ func TestNextOlderServerPlainTextPrintsWhole(t *testing.T) {
 		t.Fatal(err)
 	}
 	out = buf.String()
-	if len(out) > 1400 {
-		t.Errorf("sectioned output %d > 1400:\n%s", len(out), out)
+	// BASH_MAX_OUTPUT_LENGTH=1400 -> Claude safe MaxBytes = 1400 - 200 = 1200.
+	if len(out) > 1200 {
+		t.Errorf("sectioned output %d > 1200:\n%s", len(out), out)
 	}
 	for _, want := range []string{"WP-77", "DESC_HEAD_77", taskClosing, "truncated to fit tool output"} {
 		if !strings.Contains(out, want) {
@@ -1067,8 +1021,9 @@ func TestNextNamesEveryOmittedSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	if len(out) > 900 {
-		t.Errorf("output %d > 900:\n%s", len(out), out)
+	// BASH_MAX_OUTPUT_LENGTH=900 -> Claude safe MaxBytes = 900 - 200 = 700.
+	if len(out) > 700 {
+		t.Errorf("output %d > 700:\n%s", len(out), out)
 	}
 	for _, want := range []string{"WP-5", "DESC_HEAD_5", "Omitted to fit tool output:", "closing instructions", "session warnings"} {
 		if !strings.Contains(out, want) {

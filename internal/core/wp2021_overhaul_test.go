@@ -1041,7 +1041,7 @@ func TestEnsureCLISessionCapWarnsInsteadOfSilentBypass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Notice == "" || !strings.Contains(res.Notice, activeCapErr) {
+	if res.Notice == "" || !strings.Contains(strings.ToLower(res.Notice), "session limit") {
 		t.Fatalf("OpenPullRequest silently bypassed review on CLI session cap: res=%+v", res)
 	}
 	var noteCount int
@@ -1060,7 +1060,7 @@ func TestEnsureCLISessionCapWarnsInsteadOfSilentBypass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res2.Notice, activeCapErr) {
+	if !strings.Contains(strings.ToLower(res2.Notice), "session limit") {
 		t.Fatalf("ShipReview on CLI session cap did not report session limit: res=%+v", res2)
 	}
 }
@@ -1175,8 +1175,8 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 	if got := a.s.EnsureCLISession(a.ctx, over, "ag-over-active-cap", "runner1", "antigravity", "/work/app"); got != 0 {
 		t.Fatalf("expected 65th active non-Claude session to hit cap, got sid=%d", got)
 	}
-	if !strings.Contains(over.SessionErr, activeCapErr) {
-		t.Fatalf("SessionErr = %q, want %q", over.SessionErr, activeCapErr)
+	if !strings.Contains(strings.ToLower(over.SessionErr), "session limit") || !strings.Contains(over.SessionErr, "30m") {
+		t.Fatalf("SessionErr = %q, want active session limit mentioning 30m", over.SessionErr)
 	}
 
 	// An already-registered session still refreshes even while at the 64-session
@@ -1215,8 +1215,8 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ag := &Actor{User: a.admin.User, Agent: "openai/codex"}
-	if got := a.s.EnsureCLISession(a.ctx, ag, "idle-one", "runner1", "codex", "/w"); got != 0 || ag.SessionErr != activeCapErr {
-		t.Fatalf("revival past the cap: sid=%d err=%q, want 0 and %q", got, ag.SessionErr, activeCapErr)
+	if got := a.s.EnsureCLISession(a.ctx, ag, "idle-one", "runner1", "codex", "/w"); got != 0 || !strings.Contains(strings.ToLower(ag.SessionErr), "session limit") {
+		t.Fatalf("revival past the cap: sid=%d err=%q, want 0 and session limit notice", got, ag.SessionErr)
 	}
 	var st string
 	if err := a.s.db.W.QueryRow(`SELECT state FROM agent_sessions WHERE cli_id = 'idle-one'`).Scan(&st); err != nil {
@@ -1232,8 +1232,8 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 		t.Fatal("SessionForHeader didn't find the idle row")
 	}
 	ag2 := &Actor{User: a.admin.User, Agent: "openai/codex"}
-	if got := a.s.EnsureCLISession(a.ctx, ag2, "idle-one", "runner1", "codex", "/w"); got != 0 || ag2.SessionErr != activeCapErr {
-		t.Fatalf("write after a cached read skipped the cap: sid=%d err=%q, want 0 and %q", got, ag2.SessionErr, activeCapErr)
+	if got := a.s.EnsureCLISession(a.ctx, ag2, "idle-one", "runner1", "codex", "/w"); got != 0 || !strings.Contains(strings.ToLower(ag2.SessionErr), "session limit") {
+		t.Fatalf("write after a cached read skipped the cap: sid=%d err=%q", got, ag2.SessionErr)
 	}
 
 	// Below the cap the same idle row is revived and its id returned.
