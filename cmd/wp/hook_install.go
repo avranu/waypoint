@@ -75,10 +75,10 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		home, _ := os.UserHomeDir()
 		path = adapter.ConfigPath(home, os.Getenv)
 	}
-	if path == "" {
+	if path == "" || runsAnotherWp(path, exe) {
 		return
 	}
-	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
+	res, err := installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
 	if err != nil || !res.Present {
 		return
 	}
@@ -108,7 +108,7 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 		return fmt.Errorf("could not determine hook config path for %s", adapter.Label())
 	}
 	exe := hookExe()
-	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
+	res, err := installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
 	if err != nil {
 		return err
 	}

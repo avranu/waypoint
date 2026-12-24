@@ -415,7 +415,7 @@ func (c *cli) runSetup(p *setupPlan) error {
 			continue
 		}
 		exe := hookExe()
-		res, err := eh.adapter.Install(eh.path, harness.InstallOpts{Exe: exe, NoPrompts: eh.noPrompts, KeepNoPrompts: true})
+		res, err := installHarnessHooks(eh.adapter, eh.path, harness.InstallOpts{Exe: exe, NoPrompts: eh.noPrompts, KeepNoPrompts: true})
 		if err != nil {
 			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+err.Error()+").")
 			continue
