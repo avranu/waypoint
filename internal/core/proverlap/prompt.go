@@ -789,14 +789,14 @@ func splitSectionHunks(text string) (header string, hunks []diffHunk) {
 }
 
 // markConflicting sets hot and focus on a hunk using the exact same conflict
-// rule DetectHunkConflicts uses: base-file line spans when the two diffs share
-// compatible base blobs, or cross-base distinctive anchor matching when the
+// rule DetectHunkConflicts uses: base-file line spans when byLine says the two
+// diffs' line numbers are comparable (lineNumbersComparable), or cross-base distinctive anchor matching when the
 // base branch moved between their merge bases (c11098).
-func (h *diffHunk) markConflicting(selfBlob string, otherFile parsedDiffFile) {
+func (h *diffHunk) markConflicting(byLine bool, otherFile parsedDiffFile) {
 	if len(otherFile.hunks) == 0 {
 		return
 	}
-	if blobsCompatible(selfBlob, otherFile.oldBlob) {
+	if byLine {
 		var otherSpans []lineSpan
 		for _, oh := range otherFile.hunks {
 			otherSpans = append(otherSpans, oh.spans...)
@@ -899,8 +899,9 @@ func focusSection(sec diffSection, selfFile, otherFile parsedDiffFile, room int)
 	}
 	header, hunks := splitSectionHunks(sec.text)
 	var hot []int
+	byLine := lineNumbersComparable(selfFile, otherFile)
 	for i := range hunks {
-		hunks[i].markConflicting(selfFile.oldBlob, otherFile)
+		hunks[i].markConflicting(byLine, otherFile)
 		if hunks[i].hot {
 			hot = append(hot, i)
 		}

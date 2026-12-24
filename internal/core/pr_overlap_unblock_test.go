@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -996,4 +997,84 @@ func TestPROverlapNoiseGatingAndMigrationConflicts(t *testing.T) {
 			t.Fatalf("c11696: expected forge_conflict detected when #662 mergeable flipped false, got %+v", ovMerge)
 		}
 	})
+}
+
+// overlapStaleRefForge reports an old head for the diff of the listed PRs.
+type overlapStaleRefForge struct {
+	*shipForge
+	stale map[int]string
+}
+
+func (f *overlapStaleRefForge) PRDiffHead(_ context.Context, _ *Forge, _ string, number int) (string, error) {
+	if sha, ok := f.stale[number]; ok {
+		return sha, nil
+	}
+	return "", ErrUnsupported
+}
+
+// c11884: a diff the forge still serves for the previous head must not settle
+// the new head as clean; the conflict shows once the forge catches up.
+func TestPROverlapStaleForgeDiffIsNotRememberedAsClean(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	forge := &overlapStaleRefForge{shipForge: be.sg, stale: map[int]string{}}
+	be.s.Forges = forge
+	diff := func(blob string, line int) string {
+		return fmt.Sprintf("diff --git a/lag.go b/lag.go\nindex aaa1111..%s 100644\n--- a/lag.go\n+++ b/lag.go\n@@ -%d,2 +%d,3 @@\n+func f%s() {}\n", blob, line, line, blob)
+	}
+	openOverlapPR(be, 670, "670aaa", diff("b670b67", 1))
+	openOverlapPR(be, 671, "671bbb", diff("b671b67", 100))
+
+	setOverlapDiff(be, "671ddd", diff("b671b67", 100)) // still the old head's
+	forge.stale[671] = "671bbb"
+	pushed := ForgePR{
+		Number: 671, Title: "PR 671", Author: "claude",
+		Body:    "PR 671\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-671", HeadRepo: "me/app", HeadSHA: "671ddd", State: "open",
+	}
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+
+	be.fg.setPR(be.f, "me/app", pushed, diff("c671c67", 1))
+	delete(forge.stale, 671)
+	be.s.CheckPROverlaps(be.ctx)
+	be.s.Wait()
+	if ov := overlapRowByPair(t, be, 670, 671); !slices.Equal(ov.ConflictFiles, []string{"lag.go"}) {
+		t.Fatalf("conflict pushed to #671 not detected: %+v", ov)
+	}
+}
+
+// c11885: time with agents paused can use up the deferral budget, but the row
+// still gets an attempt, and fails only when that one can't dispatch either.
+func TestPROverlapExpiredBudgetStillGetsAnAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		online bool
+		want   string
+	}{{"runner_back", true, PROverlapStatusQueued}, {"runner_still_offline", false, PROverlapStatusFailed}} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newOverlapEnv(t)
+			now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+			be.setClock(now)
+			conflict := "diff --git a/late.go b/late.go\n--- a/late.go\n+++ b/late.go\n@@ -1,2 +1,3 @@\n+func p() {}\n"
+			openOverlapPR(be, 672, "672aaa", conflict)
+			openOverlapPR(be, 673, "673bbb", conflict)
+			if ov := overlapRowByPair(t, be, 672, 673); ov.Status != PROverlapStatusDetected || ov.DeferCount != 1 {
+				t.Fatalf("want one deferral with no runner, got status=%q defer_count=%d", ov.Status, ov.DeferCount)
+			}
+			be.pauseAgents(true)
+			be.setClock(now.Add(prReconcileAssessDeferMax + 15*time.Minute))
+			be.s.CheckPROverlaps(be.ctx)
+			be.s.Wait()
+			if tc.online {
+				be.runnerOnline()
+			}
+			be.pauseAgents(false)
+			be.s.CheckPROverlaps(be.ctx)
+			be.s.Wait()
+			if ov := overlapRowByPair(t, be, 672, 673); ov.Status != tc.want {
+				t.Fatalf("status = %q, want %q (note %q)", ov.Status, tc.want, ov.OutcomeNote)
+			}
+		})
+	}
 }

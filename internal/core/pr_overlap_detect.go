@@ -368,6 +368,14 @@ func (s *Service) readPRDiffForOverlap(ctx context.Context, pr *PullRequest) (st
 	}
 	dctx, cancel := context.WithTimeout(ctx, prReconcileDiffTimeout)
 	defer cancel()
+	// Forgejo serves the previous head's diff for a moment after a push
+	// (WP-2567). Read as this head's, it could be remembered as "no overlap".
+	if dh, ok := cl.(prDiffHeadChecker); ok {
+		sha, herr := dh.PRDiffHead(dctx, f, pr.Repo, pr.Number)
+		if (herr != nil && !errors.Is(herr, ErrUnsupported)) || (herr == nil && !sameSHA(sha, pr.HeadSHA)) {
+			return "", false
+		}
+	}
 	diff, err := cl.PRDiff(dctx, f, pr.Repo, &ForgePR{
 		Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef,
 	})

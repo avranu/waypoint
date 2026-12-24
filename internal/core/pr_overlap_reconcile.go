@@ -269,8 +269,7 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 		return errPROverlapDispatchOff
 	}
 
-	// Pick target, other, and Stage-2 gated PRs before checking blockers or
-	// deferral expiry so healthy, bounded in-flight blockers (active sibling
+	// Pick target, other, and Stage-2 gated PRs before checking blockers, so healthy, bounded in-flight blockers (active sibling
 	// reconciliation, running babysit round, or active babysit_held push) take
 	// precedence and never burn or expire the deferral budget (5926.1, c11694).
 	var targetPR, otherPR *PullRequest
@@ -324,19 +323,10 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 		}
 	}
 
-	if overlapDeferralExpired(row, s.now()) {
-		note := "reconciliation deferral budget exhausted"
-		if row.OutcomeNote != "" {
-			note = fmt.Sprintf("reconciliation deferral budget exhausted (%s)", excerpt(row.OutcomeNote, 250))
-		}
-		if err := s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed, note); err != nil {
-			return err
-		}
-		s.log.InfoContext(ctx, "PR overlap deferral budget exhausted", "overlap", row.ID, "stage", row.Stage, "defer_count", row.DeferCount)
-		s.nudgeBabysit(row.LowPRID, false)
-		s.nudgeBabysit(row.HighPRID, false)
-		return nil
-	}
+	// An expired budget doesn't fail the row here: time when nothing could be
+	// dispatched (paused agents, an outage) counts toward it, so each row gets
+	// this attempt, and deferOverlapPreEnqueueCAS fails it if that defers too
+	// (c11885).
 
 	// Defer if a live interactive session is actively editing either PR.
 	if who, active := s.liveSessionOnPRQ(ctx, s.db.R, nil, prA); active {

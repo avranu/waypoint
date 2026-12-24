@@ -559,16 +559,16 @@ new file mode 100644
 // plain repo-relative paths and keeps a real top-level a/ or b/ directory, and
 // a header loses only its own side's prefix, once (comment 10786).
 func TestOverlapPathsKeepTopLevelABDirs(t *testing.T) {
-	// Different files that only looked alike once "a/" and "b/" were stripped.
-	a := PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-a", Files: []string{"a/x.go", "a/b/foo.go"}}
+	// Different files that only looked alike once "a/" and "b/" were stripped. The
+	// forge conflict makes any one shared file an overlap (c11887).
+	unmergeable := false
+	a := PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-a", Mergeable: &unmergeable, Files: []string{"a/x.go", "a/b/foo.go"}}
 	b := PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "feat-b", Files: []string{"x.go", "foo.go", "b/x.go"}}
 	if sig := DetectOverlap(a, b, nil, "", ""); sig != nil {
 		t.Errorf("a/x.go, a/b/foo.go share nothing with x.go, foo.go, b/x.go; got %+v", sig)
 	}
 	// The same file under a top-level a/ is shared, and named in full.
 	b.Files = []string{"a/b/foo.go"}
-	unmergeable := false
-	a.Mergeable = &unmergeable
 	sig := DetectOverlap(a, b, nil, "", "")
 	if sig == nil || len(sig.SharedFiles) != 1 || sig.SharedFiles[0] != "a/b/foo.go" {
 		t.Fatalf("a/b/foo.go is shared under its own name, got %+v", sig)
@@ -668,6 +668,8 @@ func TestStage1PromptIncludesPrioritizedDiffsAndOmitsGitShellCommands(t *testing
 // edits whose context meets, but which are far enough apart for git to merge
 // them cleanly, are not a conflict; the spans are those of the changed lines.
 func TestDetectHunkConflictsMeasuresChangedLinesNotContext(t *testing.T) {
+	// Every diff is of one base blob, so only line numbers decide.
+	made := 0
 	hunk := func(start int, body ...string) string {
 		olds, news := 0, 0
 		for _, l := range body {
@@ -680,8 +682,9 @@ func TestDetectHunkConflictsMeasuresChangedLinesNotContext(t *testing.T) {
 				news++
 			}
 		}
-		return fmt.Sprintf("diff --git a/f.go b/f.go\n--- a/f.go\n+++ b/f.go\n@@ -%d,%d +%d,%d @@\n%s\n",
-			start, olds, start, news, strings.Join(body, "\n"))
+		made++
+		return fmt.Sprintf("diff --git a/f.go b/f.go\nindex aaa1111..%07x 100644\n--- a/f.go\n+++ b/f.go\n@@ -%d,%d +%d,%d @@\n%s\n",
+			made, start, olds, start, news, strings.Join(body, "\n"))
 	}
 	ctx3 := []string{" c", " c", " c"}
 	edit := func(changeAt int, change ...string) string {
@@ -1774,6 +1777,11 @@ func TestDetectOverlapUnknownBaseBlobsNeverDropped(t *testing.T) {
 		{"one_side_has_blobs", head + index + names + hunkA, head + names + hunkB, true},
 		{"same_known_base_is_disjoint", head + index + names + hunkA, head + "index aaa1111..ccc3333 100644\n" + names + hunkB, false},
 		{"mode_change_has_no_content_to_meet", head + "old mode 100644\nnew mode 100755\n", head + index + names + hunkB, false},
+		{"mode_change_and_binary_change", head + "old mode 100644\nnew mode 100755\n", head + index + "Binary files a/pkg/service.go and b/pkg/service.go differ\n", false},
+		{"mode_change_with_edit", head + "old mode 100644\nnew mode 100755\n" + names + hunkA, head + index + names + hunkB, true},
+		// c11886: GitLab leaves out a collapsed or too-large file's change.
+		{"collapsed_file_shows_no_change", head + names, head + index + names + hunkB, true},
+		{"file_missing_from_diff", "diff --git a/z.go b/z.go\n--- a/z.go\n+++ b/z.go\n@@ -1 +1 @@\n-a\n+b\n", head + index + names + hunkB, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, d := range [][2]string{{tc.diffA, tc.diffB}, {tc.diffB, tc.diffA}} {
@@ -1783,6 +1791,22 @@ func TestDetectOverlapUnknownBaseBlobsNeverDropped(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 6000.2: without base blobs, two edits at the same line numbers are a hunk
+// conflict only while the base text both diffs quote agrees.
+func TestDetectHunkConflictsUnknownBaseChecksQuotedText(t *testing.T) {
+	diff := func(fn, arg string) string {
+		return "diff --git a/pkg/s.go b/pkg/s.go\n--- a/pkg/s.go\n+++ b/pkg/s.go\n" +
+			"@@ -19,3 +19,3 @@ func " + fn + "Handler() {\n \t" + fn + "Setup(ctx, req)\n" +
+			"-\t" + fn + "Compute(oldArg)\n+\t" + fn + "Compute(" + arg + ")\n \t" + fn + "Finish(ctx)\n"
+	}
+	if hc := DetectHunkConflicts(diff("alpha", "x"), diff("beta", "y")); len(hc) != 0 {
+		t.Errorf("unrelated functions at the same lines of two bases conflict: %+v", hc)
+	}
+	if hc := DetectHunkConflicts(diff("alpha", "x"), diff("alpha", "y")); len(hc) != 1 {
+		t.Errorf("edits of one line don't conflict: %+v", hc)
 	}
 }
 

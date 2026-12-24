@@ -166,7 +166,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 
 	var hunkConflicts []HunkConflict
 	var conflictFiles []string
-	hasCrossBaseShared := false
+	hasUnprovenShared := false
 	if nonLockShared > 0 && diffA != "" && diffB != "" {
 		filesA := parseDiffFiles(diffA)
 		filesB := parseDiffFiles(diffB)
@@ -185,19 +185,20 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 		// intervening base commit may have shifted line numbers or edited a
 		// context line, or the hunks may have only short lines — 5981.2). Never
 		// suppress a single shared non-noise file unless both diffs name the
-		// same base blob (GitLab's name none — 5990.1) or both PRs leave the
-		// file with identical final content.
+		// same base blob (GitLab's may name none — 5990.1) or both PRs leave the
+		// file with identical final content. A diff that doesn't show the file's
+		// change (GitLab leaves out collapsed and too-large ones) proves nothing.
 		for _, p := range shared {
 			if IsNoisePath(p) {
 				continue
 			}
 			fa, okA := filesA[p]
 			fb, okB := filesB[p]
-			if !okA || !okB || filesHaveIdenticalResult(fa, fb) {
+			if fa.noContent || fb.noContent || (okA && okB && filesHaveIdenticalResult(fa, fb)) {
 				continue
 			}
-			if !sameKnownBase(fa.oldBlob, fb.oldBlob) {
-				hasCrossBaseShared = true
+			if !okA || !okB || !sameKnownBase(fa.oldBlob, fb.oldBlob) {
+				hasUnprovenShared = true
 				break
 			}
 		}
@@ -211,7 +212,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	if len(conflictFiles) > 0 {
 		reasons = append(reasons, ReasonHunkConflict)
 	}
-	if len(conflictFiles) > 0 || (nonNoiseShared > 0 && (len(explicitRels) > 0 || forgeConflict || isMultiFileOverlap || hasCrossBaseShared)) {
+	if len(conflictFiles) > 0 || (nonNoiseShared > 0 && (len(explicitRels) > 0 || forgeConflict || isMultiFileOverlap || hasUnprovenShared)) {
 		reasons = append(reasons, ReasonFileOverlap)
 	} else if len(shared) > 0 && hasRelates {
 		reasons = append(reasons, ReasonRelatesOverlap)
@@ -228,7 +229,7 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	switch {
 	case len(conflictFiles) > 0 || (len(explicitRels) > 0 && nonNoiseShared > 0) || nonNoiseShared >= 3:
 		sev = SeverityHigh
-	case len(explicitRels) > 0 || isMultiFileOverlap || hasCrossBaseShared || (forgeConflict && nonNoiseShared > 0):
+	case len(explicitRels) > 0 || isMultiFileOverlap || hasUnprovenShared || (forgeConflict && nonNoiseShared > 0):
 		sev = SeverityMedium
 	}
 
@@ -435,6 +436,9 @@ func detectHunkConflictsParsed(filesA, filesB map[string]parsedDiffFile) []HunkC
 	for _, p := range paths {
 		fa := filesA[p]
 		fb := filesB[p]
+		if fa.noContent || fb.noContent {
+			continue
+		}
 		if hc, ok := detectFileHunkConflict(p, fa, fb); ok {
 			out = append(out, hc)
 		}
@@ -478,7 +482,7 @@ func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, b
 			Overlap: true,
 		}, true
 	}
-	if blobsCompatible(fa.oldBlob, fb.oldBlob) {
+	if lineNumbersComparable(fa, fb) {
 		for _, ha := range fa.hunks {
 			for _, sa := range ha.spans {
 				for _, hb := range fb.hunks {
@@ -513,6 +517,25 @@ func detectFileHunkConflict(path string, fa, fb parsedDiffFile) (HunkConflict, b
 		}
 	}
 	return HunkConflict{}, false
+}
+
+// lineNumbersComparable reports whether two diffs of one file may be compared by
+// line number. When either names no base blob, the text both quote decides: a
+// line that differs between them at the same number shows two bases (6000.2).
+func lineNumbersComparable(fa, fb parsedDiffFile) bool {
+	if fa.oldBlob != "" && fb.oldBlob != "" {
+		return blobsCompatible(fa.oldBlob, fb.oldBlob)
+	}
+	for _, ha := range fa.hunks {
+		for _, hb := range fb.hunks {
+			for n := max(ha.first, hb.first); n < min(ha.first+len(ha.old), hb.first+len(hb.old)); n++ {
+				if ha.old[n-ha.first] != hb.old[n-hb.first] {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func spansIntersect(a, b lineSpan) bool {
@@ -678,7 +701,10 @@ type parsedDiffFile struct {
 	newBlob string
 	binary  bool
 	deleted bool
-	hunks   []parsedHunk
+	// noContent: the diff says the file's text is unchanged (a mode change or a
+	// pure rename), so there is nothing for another change to meet.
+	noContent bool
+	hunks     []parsedHunk
 }
 
 // hunkScan follows one hunk's body and collects the base-file line spans it
@@ -836,6 +862,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			if curDeleted {
 				f.deleted = true
 			}
+			f.noContent = false
 			f.hunks = append(f.hunks, hunk.hunk())
 			out[curFile] = f
 		}
@@ -855,6 +882,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 		if deleted || curDeleted {
 			f.deleted = true
 		}
+		f.noContent = false
 		f.binary = true
 		out[p] = f
 	}
@@ -899,6 +927,11 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			curDiffPath = parseDiffGitHeaderPath(line)
 			curOldBlob, curNewBlob = "", ""
 			curDeleted = false
+		case strings.HasPrefix(line, "new mode "), strings.TrimRight(line, "\r") == "similarity index 100%":
+			// Hunks or a binary marker, if any follow, clear this.
+			if curFile == "" && curDiffPath != "" {
+				out[curDiffPath] = parsedDiffFile{noContent: true}
+			}
 		case strings.HasPrefix(line, "rename to "):
 			if curFile == "" {
 				if p := diffSidePath(line[len("rename to "):], ""); p != "" {
