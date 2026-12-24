@@ -42,7 +42,7 @@ var aiTasks = []AITask{
 	{Task: "estimate", Label: "Estimate story points", Description: "Suggests points for an issue from its text and the project's past estimates."},
 	{Task: "title", Label: "Write issue titles", Description: "Writes a short title for a new issue whose title is a long sentence or more, and keeps the text as its description."},
 	{Task: "prep", Label: "Prepare tasks for agents", Description: "Before an agent takes a queued task, picks the files and functions it needs from the code a runner gathered, the earlier tasks and terms, and what the task leaves open, so the agent starts without searching; it points, never advises (WP-212)."},
-	{Task: "task_safety", Label: "Screen tasks and human requests", Description: "Before an agent takes a task that holds text another agent wrote and no person has reviewed, names anything that text would have it do beyond in-repo work (installing software, other machines, secrets, production, the web); any flag holds the task for a person. Without a model, fixed rules alone decide (WP-ADR10). With an LLM gateway that has a decision model (Jev), it first clears the tasks it is sure are plain, and only the rest reach this model (WP-298). The same model also provides advisory safety notices on human requests (WP-2498) and reads agents' pull requests and each week's work against the project's approved goals; a flag holds the merge for a person (WP-559)."},
+	{Task: "task_safety", Label: "Screen tasks and human requests", Description: "Before an agent takes a task that holds text another agent wrote and no person has reviewed, names anything that text would have it do beyond in-repo work (installing software, other machines, secrets, production, the web); any flag holds the task for a person. Without a model, fixed rules alone decide (WP-ADR10). With an LLM gateway that has a decision model (Jev), it first clears the tasks it is sure are plain, and only the rest reach this model (WP-298). The same model also provides advisory safety notices on human requests (WP-2498) and reads agents' pull requests and each week's work against the project's approved goals; a flag holds the merge for a person (WP-559). With an LLM gateway that has routes, calls go to the gateway's extract/safety purpose (with gateway routing.paid=never at the review floor bar) so OpenLLMs ranks models on safety feedback (WP-2716)."},
 	{Task: "story", Label: "Write plan stories", Description: "Reads a long plan an agent wrote, with the person's prompt that asked for it and its tasks, and writes a short user story (who, what, why and a few outcomes, no implementation) that the plan's page shows first. Approving the plan keeps only the story as the person's intent; a person edits it like any text. Without a model of its own it uses the Automations model (WP-190)."},
 	{Task: "breakdown", Label: "Suggest sub-tasks", Description: "Proposes a short list of sub-tasks for a bigger issue."},
 	{Task: "review", Label: "Review pull requests", Description: "Reviews pull requests on attached repos, for automations with the review action.", skipDefault: true},
@@ -426,8 +426,25 @@ func (s *Service) runAIAnswer(ctx context.Context, task string, chain []ChainMod
 			return "", "", wait
 		}
 		var be *badOutputError
-		if len(attempts) == 1 && errors.As(err, &be) {
-			return "", "", invalid("the AI model's answer didn't fit: %v", be.err)
+		if errors.As(err, &be) {
+			// Preserve the served model and gateway X-Request-ID from the last
+			// bad_output attempt so callers (such as safety drills) can report
+			// schema/contract failures to OpenLLMs feedback.
+			for i := len(attempts) - 1; i >= 0; i-- {
+				if attempts[i].Outcome == "bad_output" {
+					a := attempts[i]
+					name = a.Model
+					if p, perr := s.aiProvider(ctx, a.providerID); perr == nil {
+						name = p.Name + " · " + a.Model
+					}
+					requestID = a.RequestID
+					break
+				}
+			}
+			if len(attempts) == 1 {
+				return name, requestID, invalid("the AI model's answer didn't fit: %v", be.err)
+			}
+			return name, requestID, invalid("the AI model failed: %s", aiPublicError(be))
 		}
 		cause := errors.Unwrap(err)
 		if cause == nil {

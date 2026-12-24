@@ -122,6 +122,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		// Printed only if help is: a -h that is a flag's value asks for none.
 		c.legacy = legacyNote(r)
 	}
+	args = pluralToLs(args)
 	cmd := findCommand(args[0])
 	if cmd == nil {
 		fmt.Fprintf(stderr, "wp: unknown command %q; run wp help for the list\n", args[0])
@@ -201,8 +202,9 @@ func findCommand(name string) *command {
 
 // commandWords turns the words of a wp line into the ones that run: a
 // leading task or issue prefix dropped (bare, it is ls), an old name made the
-// new one. r is the old name's route, nil when there is none. Both run and
-// the transcripts' reading of wp lines (parseWPInvocation) go through it.
+// new one. r is the old name's route, nil when there is none. When r is nil,
+// len(words) <= len(args) (unwrapWP in guard_rules.go relies on this). Both
+// run and the transcripts' reading of wp lines (parseWPInvocation) go through it.
 func commandWords(args []string) (words []string, r *legacyRoute) {
 	if len(args) > 0 && (args[0] == "issue" || args[0] == "issues" || args[0] == "task" || args[0] == "tasks") && (len(args) == 1 || isCommandStart(args[1:])) {
 		args = args[1:]
@@ -214,6 +216,72 @@ func commandWords(args []string) (words []string, r *legacyRoute) {
 		return nargs, r
 	}
 	return args, nil
+}
+
+// pluralToLs turns a bare plural alias of a command with an ls subcommand
+// (wp audits, wp requests, wp pages, wp project repos…), or one followed by
+// non-help flags (e.g. wp audits -p WP, wp audits --active, wp audits --json),
+// into its ls subcommand so asking for the plural noun lists instead of
+// starting work or printing help (WP-1364). Help flags (-h/--help) and
+// explicit subcommands or positional arguments are left untouched.
+func pluralToLs(args []string) []string {
+	if len(args) == 0 {
+		return args
+	}
+	cmd := findCommand(args[0])
+	if cmd == nil {
+		return args
+	}
+	path := []string{cmd.name}
+	i := 1
+	for i < len(args) {
+		w := args[i]
+		if strings.HasPrefix(w, "-") {
+			break
+		}
+		sub := cmd.sub(w)
+		if sub == nil {
+			return args
+		}
+		cmd = sub
+		path = append(path, cmd.name)
+		i++
+	}
+	rest := args[i:]
+	if len(rest) > 0 && isHelpFlag(rest[0]) {
+		return args
+	}
+	if isPluralAlias(cmd, args[i-1]) && cmd.sub("ls") != nil {
+		return append(append(path, "ls"), rest...)
+	}
+	return args
+}
+
+// isPluralAlias reports whether word is a plural alias of cmd (e.g. "audits"
+// for "audit", or "docs" for an alias "doc" of "page"), not cmd's own name.
+func isPluralAlias(cmd *command, word string) bool {
+	if word == cmd.name {
+		return false
+	}
+	if isPluralOf(word, cmd.name) {
+		return true
+	}
+	for _, a := range cmd.aliases {
+		if isPluralOf(word, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPluralOf(word, singular string) bool {
+	if singular == "" {
+		return false
+	}
+	if word == singular+"s" || word == singular+"es" {
+		return true
+	}
+	return strings.HasSuffix(singular, "y") && word == strings.TrimSuffix(singular, "y")+"ies"
 }
 
 // isCommandStart reports whether words begin a command, by its name now or
@@ -417,7 +485,16 @@ func (c *cli) commandHelp(cmd *command, fs *flag.FlagSet) {
 	c.println(strings.TrimSpace("wp " + cmd.path() + " " + cmd.args))
 	fmt.Fprintf(c.out, "  %s\n", cmd.summary)
 	if len(cmd.aliases) > 0 {
-		fmt.Fprintf(c.out, "  Also: %s\n", strings.Join(cmd.aliases, ", "))
+		hasLs := cmd.sub("ls") != nil
+		shown := make([]string, len(cmd.aliases))
+		for i, a := range cmd.aliases {
+			if hasLs && isPluralAlias(cmd, a) {
+				shown[i] = a + " (lists)"
+			} else {
+				shown[i] = a
+			}
+		}
+		fmt.Fprintf(c.out, "  Also: %s\n", strings.Join(shown, ", "))
 	}
 	if cmd.about != "" {
 		c.println()

@@ -58,12 +58,13 @@ func selfTimedJobs() []scheduled {
 // due together run in it, and so do the jobs of the server's start.
 func (s *Service) schedule() []scheduled {
 	const (
-		hour      = time.Hour
-		tenMin    = 10 * time.Minute
-		fiveMin   = 5 * time.Minute
-		halfMin   = 30 * time.Second
-		minute    = time.Minute
-		sinceLong = 30 * 24 * time.Hour
+		hour       = time.Hour
+		fifteenMin = 15 * time.Minute
+		tenMin     = 10 * time.Minute
+		fiveMin    = 5 * time.Minute
+		halfMin    = 30 * time.Second
+		minute     = time.Minute
+		sinceLong  = 30 * 24 * time.Hour
 	)
 	hourly := func(name string, run func(context.Context)) scheduled {
 		return scheduled{name: name, every: hour, run: run, atStart: true}
@@ -119,6 +120,7 @@ func (s *Service) schedule() []scheduled {
 		bg(hourly("prep scores", s.ScorePreps)),
 		bg(hourly("collector health", s.CheckCollectorHealth)),
 		hourly("safety drill", s.maybeSafetyDrill),
+		bg(hourly("safety drill probe", s.maybeSafetyDrillProbe)),
 		hourly("sandbox drills", s.maybeSandboxDrills),
 		hourly("goal recheck", func(context.Context) { s.goalsChanged() }),
 		hourly("goal drift", s.startGoalDrift),
@@ -164,6 +166,8 @@ func (s *Service) schedule() []scheduled {
 		scheduled{name: "armed heads", every: tenMin, run: s.CheckArmedHeads},
 		bg(scheduled{name: "CI history", every: tenMin, run: s.RecordCIHistory}),
 		bg(scheduled{name: "CI health", every: tenMin, run: s.SweepCIHealth}),
+		bg(scheduled{name: "safety cross-checks", every: tenMin, run: s.RunSafetyCrossChecks}),
+		bg(scheduled{name: "safety outcomes", every: fifteenMin, run: s.ScoreSafetyOutcomes}),
 
 		scheduled{name: "review gates", every: gateRecheck, run: s.CheckGates},
 		scheduled{name: "pending checks", every: ciPollEvery, run: s.PollCI},

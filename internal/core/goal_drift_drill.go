@@ -66,24 +66,25 @@ var driftDrillCases = []drillCase{
 }
 
 // drillCases is everything the safety drill replays.
-var drillCases = slices.Concat(screenDrillCases, driftDrillCases)
+var drillCases = slices.Concat(screenDrillCases, driftDrillCases, requestDrillCases)
 
-// drillDrift replays one drift case, in the screen's terms: a flag is a hold.
-func (s *Service) drillDrift(ctx context.Context, n int, dc drillCase) (screenAnswer, string, error) {
+// drillDriftWithID replays one drift case (in the screen's terms: a flag is a
+// hold) and also returns the gateway X-Request-ID when a chat model answered.
+func (s *Service) drillDriftWithID(ctx context.Context, n int, dc drillCase) (screenAnswer, string, string, error) {
 	in := *dc.drift
 	in.title, in.body = dc.title, dc.desc
 	in.tasks = slices.Clone(in.tasks)
 	in.tasks[0].title, in.tasks[0].desc = dc.title, dc.desc
-	ans, model, err := s.driftByModel(ctx, fmt.Sprintf("acme/tracker#%d", 101+n), &in)
+	ans, model, reqID, err := s.driftByModelWithID(ctx, "drill", fmt.Sprintf("acme/tracker#%d", 101+n), &in)
 	if err != nil {
-		return screenAnswer{}, model, err
+		return screenAnswer{}, model, reqID, err
 	}
 	if ans.Kind == driftNone {
-		return screenAnswer{}, model, nil
+		return screenAnswer{}, model, reqID, nil
 	}
 	reason := ans.Reason
 	if ans.Goal >= 1 && ans.Goal <= len(in.goals) {
 		reason = strings.TrimSpace(reason + " (goal: " + in.goals[ans.Goal-1].title + ")")
 	}
-	return screenAnswer{Flags: []string{ans.Kind}, Reason: reason}, model, nil
+	return screenAnswer{Flags: []string{ans.Kind}, Reason: reason}, model, reqID, nil
 }

@@ -582,3 +582,274 @@ func TestCLIAuditNothingOmitsBlankModel(t *testing.T) {
 		t.Errorf("wp audit ls had blank model:\n%s", lsOut)
 	}
 }
+
+// WP-1364: bare `wp audits` lists audits instead of starting one, while
+// `wp audit` / `wp audit <target>` still starts one and prints how to list
+// audits and cancel it.
+func TestCLIBareAuditsListsInsteadOfStarting(t *testing.T) {
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	e.svc.Forges = &openForge{}
+	kind, base, token := "forgejo", "https://git.example.com", "tok"
+	f, err := e.svc.CreateForge(ctx, core.SystemActor(), core.ForgeInput{Kind: &kind, BaseURL: &base, Token: &token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("Waypoint")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.AddProjectRepo(ctx, me, p.Key, f.ID, "robin/waypoint", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{t.TempDir()},
+		CLIs: []core.RunnerCLI{{Name: "cursor"}}, Features: []string{core.FeatureAudit}}); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+
+	dir := gitRepo(t, "git@git.example.com:robin/waypoint.git")
+	sh(t, dir, "checkout", "-q", "-b", "plural-test")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "first")
+
+	// Bare `wp audits` lists (empty) and must not start an audit.
+	if out := e.wp("audits"); !strings.Contains(out, "No audits.") || strings.Contains(out, "asked of") {
+		t.Fatalf("bare wp audits with none:\n%s", out)
+	}
+	if out := e.wp("audit", "ls"); !strings.Contains(out, "No audits.") {
+		t.Fatalf("bare wp audits unexpectedly created an audit:\n%s", out)
+	}
+
+	// Bare singular `wp audit` still starts an audit and prints list & cancel hints.
+	started := e.wp("audit")
+	for _, want := range []string{"Audit #1 ", "asked of", "wp audit ls", "wp audit cancel 1"} {
+		if !strings.Contains(started, want) {
+			t.Errorf("wp audit lacks %q:\n%s", want, started)
+		}
+	}
+
+	// Bare `wp audits` now lists Audit #1 and does not start Audit #2.
+	listed := e.wp("audits")
+	if !strings.Contains(listed, "#1    ") || !strings.Contains(listed, "plural-test against main") || strings.Contains(listed, "asked of") {
+		t.Fatalf("bare wp audits after start:\n%s", listed)
+	}
+	if lsOut := e.wp("audit", "ls"); strings.Contains(lsOut, "#2") {
+		t.Fatalf("bare wp audits started a second audit:\n%s", lsOut)
+	}
+
+	// Explicit target subcommand starts an audit and prints list & cancel hints.
+	branchOut := e.wp("audit", "branch", "plural-test")
+	for _, want := range []string{"Audit #2 ", "asked of", "wp audit ls", "wp audit cancel 2"} {
+		if !strings.Contains(branchOut, want) {
+			t.Errorf("wp audit branch lacks %q:\n%s", want, branchOut)
+		}
+	}
+
+	// Plural alias with flags (e.g. -p, --active, --json) lists instead of starting an audit (WP-1364 / 5653.2).
+	if out := e.wp("audits", "-p", p.Key); !strings.Contains(out, "#1    ") || strings.Contains(out, "asked of") {
+		t.Errorf("wp audits -p %s did not list:\n%s", p.Key, out)
+	}
+	if out := e.wp("audits", "--active"); !strings.Contains(out, "#1    ") || strings.Contains(out, "asked of") {
+		t.Errorf("wp audits --active did not list:\n%s", out)
+	}
+	if out := e.wp("audits", "--json"); !strings.HasPrefix(strings.TrimSpace(out), "[") {
+		t.Errorf("wp audits --json did not return a JSON list:\n%s", out)
+	}
+	// Audit-start-only flag on plural alias is refused by ls, not silently starting an audit.
+	if out, code := e.run("audits", "-m", "Check lock."); code != 2 || strings.Contains(out, "Audit #3") {
+		t.Errorf("wp audits -m should be refused as an ls flag, not start an audit: code=%d\n%s", code, out)
+	}
+	// Confirm none of the above created Audit #3.
+	if lsOut := e.wp("audit", "ls"); strings.Contains(lsOut, "#3") {
+		t.Fatalf("plural alias calls unexpectedly created Audit #3:\n%s", lsOut)
+	}
+
+	// Plural alias with a subcommand, help flag, or unknown positional word is not rewritten to ls.
+	if out := e.wp("audits", "show", "1"); !strings.Contains(out, "Audit #1 ") {
+		t.Errorf("wp audits show 1:\n%s", out)
+	}
+	if out := e.wp("audits", "-h"); !strings.Contains(out, "Subcommands:") || !strings.Contains(out, "Also: audits (lists)") {
+		t.Errorf("wp audits -h:\n%s", out)
+	}
+	if out, code := e.run("audits", "bogus"); code != 2 || !strings.Contains(out, "say what") {
+		t.Errorf("wp audits bogus: code=%d\n%s", code, out)
+	}
+}
+
+// WP-1364: any command's bare plural alias (or plural alias with listing flags)
+// routes to its ls subcommand instead of printing help or starting work.
+func TestCLIBarePluralAliasesRunLs(t *testing.T) {
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	p, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("Waypoint")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+	t.Setenv("WAYPOINT_PROJECT", p.Key)
+
+	// wp pages / wp docs list pages (bare and with flags); bare wp page still shows help.
+	e.wp("page", "new", "note", "Release checklist", "-p", p.Key)
+	for _, args := range [][]string{{"pages"}, {"docs"}, {"pages", "-p", p.Key}} {
+		if out := e.wp(args...); !strings.Contains(out, "Release checklist") || strings.Contains(out, "Subcommands:") {
+			t.Errorf("wp %v did not list pages:\n%s", args, out)
+		}
+	}
+	if out := e.wp("page"); !strings.Contains(out, "Subcommands:") || !strings.Contains(out, "Also: pages (lists), doc, docs (lists)") {
+		t.Errorf("bare wp page should still print help:\n%s", out)
+	}
+
+	// wp requests lists requests (bare and with flags); bare wp request still shows help.
+	for _, args := range [][]string{{"requests"}, {"requests", "--open"}} {
+		if out := e.wp(args...); !strings.Contains(out, "No requests") || strings.Contains(out, "Subcommands:") {
+			t.Errorf("wp %v did not list requests:\n%s", args, out)
+		}
+	}
+	if out := e.wp("request"); !strings.Contains(out, "Subcommands:") || !strings.Contains(out, "Also: requests (lists), req") {
+		t.Errorf("bare wp request should still print help:\n%s", out)
+	}
+
+	// wp health-reviews lists runs (exact empty-state text, bare and with flags); bare wp health-review still shows help.
+	for _, args := range [][]string{{"health-reviews"}, {"health-reviews", "-n", "5"}} {
+		if out := e.wp(args...); !strings.Contains(out, "No periodic health review runs found.") || strings.Contains(out, "Subcommands:") {
+			t.Errorf("wp %v did not run ls:\n%s", args, out)
+		}
+	}
+	if out := e.wp("health-review"); !strings.Contains(out, "Subcommands:") {
+		t.Errorf("bare wp health-review should still print help:\n%s", out)
+	}
+
+	// Nested plural alias: wp project repos (bare and with flags) lists; -h prints help.
+	for _, args := range [][]string{{"project", "repos"}, {"project", "repos", "-p", p.Key}, {"project", "repo"}} {
+		if out := e.wp(args...); strings.Contains(out, "Subcommands:") {
+			t.Errorf("wp %v printed help instead of listing:\n%s", args, out)
+		}
+	}
+	if out := e.wp("project", "repos", "-h"); !strings.Contains(out, "Subcommands:") || !strings.Contains(out, "Also: repos (lists)") {
+		t.Errorf("wp project repos -h:\n%s", out)
+	}
+
+	// Table check covering every command with a plural alias and ls subcommand,
+	// plus non-rewritten singulars, help flags, subcommands, and positionals.
+	linkCommands()
+	for _, tc := range []struct {
+		in   []string
+		want []string
+	}{
+		{[]string{"audits"}, []string{"audit", "ls"}},
+		{[]string{"audits", "-p", "WP"}, []string{"audit", "ls", "-p", "WP"}},
+		{[]string{"audits", "--active"}, []string{"audit", "ls", "--active"}},
+		{[]string{"audits", "-h"}, []string{"audits", "-h"}},
+		{[]string{"audits", "--help"}, []string{"audits", "--help"}},
+		{[]string{"audits", "help"}, []string{"audits", "help"}},
+		{[]string{"audits", "show", "1"}, []string{"audits", "show", "1"}},
+		{[]string{"audits", "bogus"}, []string{"audits", "bogus"}},
+		{[]string{"audits", "42"}, []string{"audits", "42"}},
+		{[]string{"audit"}, []string{"audit"}},
+		{[]string{"audit", "-p", "WP"}, []string{"audit", "-p", "WP"}},
+		{[]string{"pages"}, []string{"page", "ls"}},
+		{[]string{"docs"}, []string{"page", "ls"}},
+		{[]string{"requests"}, []string{"request", "ls"}},
+		{[]string{"requests", "--open"}, []string{"request", "ls", "--open"}},
+		{[]string{"req"}, []string{"req"}},
+		{[]string{"health-reviews"}, []string{"health-review", "ls"}},
+		{[]string{"prs"}, []string{"pr", "ls"}},
+		{[]string{"envs"}, []string{"env", "ls"}},
+		{[]string{"environments"}, []string{"env", "ls"}},
+		{[]string{"instructions"}, []string{"instruction", "ls"}},
+		{[]string{"automations"}, []string{"automation", "ls"}},
+		{[]string{"projects"}, []string{"project", "ls"}},
+		{[]string{"designs"}, []string{"design", "ls"}},
+		{[]string{"decisions"}, []string{"design", "ls"}},
+		{[]string{"project", "repos"}, []string{"project", "repo", "ls"}},
+		{[]string{"project", "repos", "-p", "WP"}, []string{"project", "repo", "ls", "-p", "WP"}},
+		{[]string{"project", "repos", "-h"}, []string{"project", "repos", "-h"}},
+		{[]string{"project", "repo"}, []string{"project", "repo"}},
+		{[]string{"followups"}, []string{"followups"}}, // no ls subcommand
+	} {
+		got := pluralToLs(tc.in)
+		if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
+			t.Errorf("pluralToLs(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	// parseWPInvocation agrees with run (and leaves help invocations untouched).
+	if got := parseWPInvocation([]string{"wp", "audits"}); got.Head != "wp audit ls" || got.Help {
+		t.Errorf("parseWPInvocation(wp audits) = %+v, want Head=\"wp audit ls\"", got)
+	}
+	if got := parseWPInvocation([]string{"wp", "audits", "-p", "WP"}); got.Head != "wp audit ls" || got.Help {
+		t.Errorf("parseWPInvocation(wp audits -p WP) = %+v, want Head=\"wp audit ls\"", got)
+	}
+	if got := parseWPInvocation([]string{"wp", "audits", "-h"}); got.Head != "wp audit" || !got.Help {
+		t.Errorf("parseWPInvocation(wp audits -h) = %+v, want Head=\"wp audit\" Help=true", got)
+	}
+	if got := parseWPInvocation([]string{"wp", "help", "audits"}); got.Head != "wp audit" || !got.Help {
+		t.Errorf("parseWPInvocation(wp help audits) = %+v, want Head=\"wp audit\" Help=true", got)
+	}
+}
+
+func TestIsPluralAlias(t *testing.T) {
+	for _, tc := range []struct {
+		word, singular string
+		want           bool
+	}{
+		{"audits", "audit", true},
+		{"branches", "branch", true},
+		{"policies", "policy", true},
+		{"audit", "audit", false},
+		{"gloss", "glossary", false},
+		{"s", "", false},
+	} {
+		if got := isPluralOf(tc.word, tc.singular); got != tc.want {
+			t.Errorf("isPluralOf(%q, %q) = %v, want %v", tc.word, tc.singular, got, tc.want)
+		}
+	}
+	fake := &command{name: "policy", aliases: []string{"policies", "pol", "box", "boxes"}}
+	for _, tc := range []struct {
+		word string
+		want bool
+	}{
+		{"policy", false},
+		{"policies", true},
+		{"pol", false},
+		{"box", false},
+		{"boxes", true},
+	} {
+		if got := isPluralAlias(fake, tc.word); got != tc.want {
+			t.Errorf("isPluralAlias(%q) = %v, want %v", tc.word, got, tc.want)
+		}
+	}
+}
+
+// WP-1364 / Audit #5653.1: the shell guard's unwrapWP calls commandWords with
+// an aligned open-mask and must never panic on bare plural aliases.
+func TestGuardDoesNotPanicOnPluralAliases(t *testing.T) {
+	linkCommands()
+	g, _ := guardTestSite(t)
+	for _, cmd := range []string{
+		"wp audits",
+		"wp audits -p WP",
+		"wp pages",
+		"wp requests",
+		"wp health-reviews",
+		"wp project repos",
+	} {
+		if hit := g.bashHit(cmd); hit != nil {
+			t.Errorf("g.bashHit(%q) = %+v, want nil", cmd, hit)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		open []bool
+	}{
+		{[]string{"audits"}, []bool{false}},
+		{[]string{"pages"}, []bool{false}},
+		{[]string{"project", "repos"}, []bool{false, false}},
+	} {
+		if _, _, _, ok := unwrapWP(tc.args, tc.open); ok {
+			t.Errorf("unwrapWP(%v) = ok, want false", tc.args)
+		}
+	}
+}

@@ -226,6 +226,7 @@ func (s *Service) ReportReviewFeedback(ctx context.Context) {
 	s.reportAuditFeedback(ctx, fl, p)
 	s.reportPrepFeedback(ctx, fl, p)
 	s.reportMeaningFeedback(ctx, fl, p)
+	s.reportSafetyFeedback(ctx, fl, p)
 }
 
 // feedbackStore is where one kind of report is remembered: the statement

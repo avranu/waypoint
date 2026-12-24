@@ -144,6 +144,9 @@ func parseWPInvocation(words []string) cliInvocation {
 			// replaced it, as run takes them.
 			resolved = true
 			rest, _ := commandWords(args[i:])
+			if !inv.Help {
+				rest = pluralToLs(rest)
+			}
 			args = append(slices.Clone(args[:i]), rest...)
 		}
 		a := args[i]
