@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
@@ -126,6 +127,112 @@ func schemaRequired(schema string) []string {
 	}
 	_ = json.Unmarshal([]byte(schema), &s)
 	return s.Required
+}
+
+// runnerNoBashEnv marks a read-only runner job whose CLI tool list excludes
+// shell/Bash (e.g. Claude Code launched with --tools Read,Grep,Glob or
+// --tools ""). Unlike runnerReadJobEnv (which also covers Codex --sandbox
+// read-only jobs that retain a shell), hooks use isNoBashRunnerJob to omit
+// shell suggestions such as grep -n and wp code show (WP-2687).
+const runnerNoBashEnv = "WAYPOINT_RUNNER_NO_BASH"
+
+// isNoBashRunnerJob reports whether this hook is running inside a read-only
+// runner job with no shell/Bash tool available (Claude read-only jobs marked
+// by runnerNoBashEnv, or Antigravity read-only jobs where runnerReadOnlyEnv
+// denies shell commands).
+func isNoBashRunnerJob() bool {
+	return os.Getenv(runnerNoBashEnv) != "" || os.Getenv(runnerReadOnlyEnv) != ""
+}
+
+// relaxAuditSchema relaxes nullable required fields ONLY for core.AuditSchema
+// on non-strict JSON Schema CLI drivers (Claude Code and Antigravity). Other
+// schemas (such as Scout's LeafSchemaJSON and DedupSchemaJSON, whose Go
+// validators require every declared key even when null) are returned verbatim
+// so their schema-to-validator contract stays exact (WP-2687).
+func relaxAuditSchema(schema string) string {
+	if schema != core.AuditSchema {
+		return schema
+	}
+	return relaxNullableRequired(schema)
+}
+
+// relaxNullableRequired returns a JSON schema with nullable properties (those
+// whose "type" array contains "null", used by OpenAI strict mode to mark
+// optional fields) removed from their enclosing object's "required" list.
+// Non-strict JSON Schema validators such as Claude Code's --json-schema reject
+// answers that omit a property listed in "required", whereas OpenAI/Codex
+// strict mode requires every property to be listed (WP-2687). Returns schema
+// unchanged when it is not valid JSON or has no nullable required properties.
+func relaxNullableRequired(schema string) string {
+	var root any
+	if err := json.Unmarshal([]byte(schema), &root); err != nil {
+		return schema
+	}
+	changed := false
+	isNullable := func(prop any) bool {
+		m, ok := prop.(map[string]any)
+		if !ok {
+			return false
+		}
+		ts, ok := m["type"].([]any)
+		if !ok {
+			return false
+		}
+		for _, t := range ts {
+			if s, ok := t.(string); ok && s == "null" {
+				return true
+			}
+		}
+		return false
+	}
+	var walk func(n any)
+	walk = func(n any) {
+		m, ok := n.(map[string]any)
+		if !ok {
+			return
+		}
+		props, _ := m["properties"].(map[string]any)
+		if req, ok := m["required"].([]any); ok && len(props) > 0 {
+			kept := make([]any, 0, len(req))
+			for _, r := range req {
+				name, _ := r.(string)
+				if name != "" && isNullable(props[name]) {
+					changed = true
+					continue
+				}
+				kept = append(kept, r)
+			}
+			if len(kept) != len(req) {
+				if len(kept) == 0 {
+					delete(m, "required")
+				} else {
+					m["required"] = kept
+				}
+			}
+		}
+		for _, p := range props {
+			walk(p)
+		}
+		if items, ok := m["items"]; ok {
+			walk(items)
+		}
+		for _, k := range []string{"anyOf", "oneOf", "allOf"} {
+			if alts, ok := m[k].([]any); ok {
+				for _, a := range alts {
+					walk(a)
+				}
+			}
+		}
+	}
+	walk(root)
+	if !changed {
+		return schema
+	}
+	b, err := json.Marshal(root)
+	if err != nil {
+		return schema
+	}
+	return string(b)
 }
 
 // jsonAnswer is the JSON value in text (bare or in a code fence), if it is one.
@@ -970,7 +1077,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--effort", in.Effort)
 	}
 	if in.JSONSchema != "" {
-		args = append(args, "--json-schema", in.JSONSchema)
+		args = append(args, "--json-schema", relaxAuditSchema(in.JSONSchema))
 	}
 	if in.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
@@ -988,6 +1095,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	switch in.perm() {
 	case "read":
 		env[runnerReadJobEnv] = "1"
+		env[runnerNoBashEnv] = "1"
 		if in.NoTools {
 			args = append(args, "--tools", "", "--permission-mode", "dontAsk")
 			env[claudeDisablePromptCachingEnv] = "1"
@@ -1799,7 +1907,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if f == "" {
 			f = filepath.Join(work, "..", filepath.Base(work)+".schema.json")
 		}
-		if err := os.WriteFile(f, []byte(in.JSONSchema), 0o600); err != nil { // #nosec G304 G703 -- runner-owned schema path
+		if err := os.WriteFile(f, []byte(relaxAuditSchema(in.JSONSchema)), 0o600); err != nil { // #nosec G304 G703 -- runner-owned schema path
 			return nil, err
 		}
 		args = append(args, "--json-schema", f)

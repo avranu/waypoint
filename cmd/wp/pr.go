@@ -862,6 +862,11 @@ func cmdPRList(c *cli, args []string) error {
 		return err
 	}
 	if len(pos) > 0 {
+		if c.cur != nil {
+			if hint := suggestCommand(pos[0], c.cur.subs); hint != "" {
+				return c.usage("unknown subcommand %q; did you mean %q?", pos[0], hint)
+			}
+		}
 		return c.usage("unknown subcommand %q", pos[0])
 	}
 	q := url.Values{"state": {*state}, "days": {strconv.Itoa(*days)}}

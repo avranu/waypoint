@@ -73,7 +73,7 @@ func TestMain(m *testing.M) {
 // leaves out the hints and kit notes (WP-2486).
 func interactiveSession(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{runnerJobEnv, runnerReadJobEnv, runnerReadOnlyEnv} {
+	for _, k := range []string{runnerJobEnv, runnerReadJobEnv, runnerReadOnlyEnv, runnerNoBashEnv} {
 		t.Setenv(k, "")
 	}
 }

@@ -307,4 +307,30 @@ func TestBurnPricesRespectServerDeletions(t *testing.T) {
 	if p, known := burnPriceKnown(mixed, "gpt-5-mini"); !known || p.Model != "gpt-5-mini" {
 		t.Errorf("burnPriceKnown(gpt-5-mini) = (%+v, %v), want (gpt-5-mini, true)", p, known)
 	}
+
+	// Claude dot/dash spellings and Bedrock wrappers honor tombstones and colon variants stay distinct (Audit #5845.1/#5845.2).
+	for _, deleted := range []string{"claude-opus-5.5", "anthropic/claude-opus-5.5", "us.anthropic.claude-opus-5.5-v1:0"} {
+		if p, basis := burnGuardPrice(prices, deleted); basis != burnUnpriced || p != (burnPrice{}) {
+			t.Errorf("burnGuardPrice(%q) = (%+v, basis=%d), want unpriced after claude-opus-5-5 deletion", deleted, p, basis)
+		}
+	}
+	if p, basis := burnGuardPrice(nil, "claude-opus-5.5:free"); basis != burnUnpriced || p != (burnPrice{}) {
+		t.Errorf("unlisted claude-opus-5.5:free = (%+v, basis=%d), want burnUnpriced", p, basis)
+	}
+	withFree := []burnPrice{{Model: "claude-opus-5-5:free", Input: 0.01, Output: 0.05}}
+	if p, basis := burnGuardPrice(withFree, "claude-opus-5.5:free"); basis != burnListed || p.Output != 0.05 {
+		t.Errorf("listed claude-opus-5.5:free = (%+v, basis=%d), want burnListed 0.05", p, basis)
+	}
+}
+
+func TestLiteLLMRatesCanonicalizeClaudeDotsAndBedrock(t *testing.T) {
+	raw := []byte(`{
+		"bedrock/us.anthropic.claude-opus-5.7-v1:0": {"input": 9, "output": 90},
+		"us.anthropic.claude-opus-5.7-v1:0": {"input": 6, "output": 60},
+		"anthropic/claude-opus-5.7": {"input": 4, "output": 20}
+	}`)
+	rates := parseLiteLLMRates(raw)
+	if len(rates) != 1 || rates[0].Model != "claude-opus-5-7" || rates[0].Input != 4 {
+		t.Fatalf("rates = %+v, want single canonical claude-opus-5-7 at Input=4", rates)
+	}
 }

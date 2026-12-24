@@ -103,18 +103,23 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) (any, err
 	}{req, created}, nil
 }
 
+func requestCtx(r *http.Request) context.Context {
+	return core.WithRequestProject(r.Context(), r.URL.Query().Get("project"))
+}
+
 // getRequest reads one; ?wait=SECONDS holds an open request that long (at
 // most 25) until it is decided. ?peek=1 only looks: an agent's answer read
 // that way still counts as not yet told.
 func (s *Server) getRequest(w http.ResponseWriter, r *http.Request) (any, error) {
+	ctx := requestCtx(r)
 	if queryBool(r, "peek") {
-		return s.svc.PeekRequest(r.Context(), actorFrom(r), r.PathValue("ref"))
+		return s.svc.PeekRequest(ctx, actorFrom(r), r.PathValue("ref"))
 	}
 	wait := time.Duration(min(max(queryInt(r, "wait", 0), 0), 25)) * time.Second
 	if wait > 0 {
 		waits(r)
 	}
-	return s.svc.GetRequest(r.Context(), actorFrom(r), r.PathValue("ref"), wait)
+	return s.svc.GetRequest(ctx, actorFrom(r), r.PathValue("ref"), wait)
 }
 
 // watchRequest adds a condition that closes the request when it holds:
@@ -124,13 +129,13 @@ func (s *Server) watchRequest(w http.ResponseWriter, r *http.Request) (any, erro
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	return s.svc.AddRequestWatch(r.Context(), actorFrom(r), r.PathValue("ref"), in)
+	return s.svc.AddRequestWatch(requestCtx(r), actorFrom(r), r.PathValue("ref"), in)
 }
 
 // reviewRequest triggers or retries the asynchronous adversarial review on an
 // open human request (WP-2499).
 func (s *Server) reviewRequest(w http.ResponseWriter, r *http.Request) (any, error) {
-	return s.svc.ReviewRequest(r.Context(), actorFrom(r), r.PathValue("ref"))
+	return s.svc.ReviewRequest(requestCtx(r), actorFrom(r), r.PathValue("ref"))
 }
 
 func (s *Server) decideRequest(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -138,7 +143,7 @@ func (s *Server) decideRequest(w http.ResponseWriter, r *http.Request) (any, err
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	return s.svc.DecideRequest(r.Context(), actorFrom(r), r.PathValue("ref"), in)
+	return s.svc.DecideRequest(requestCtx(r), actorFrom(r), r.PathValue("ref"), in)
 }
 
 // snoozeRequest hides a request until a time: {"until": RFC 3339}, or
@@ -156,7 +161,7 @@ func (s *Server) snoozeRequest(w http.ResponseWriter, r *http.Request) (any, err
 		t := time.Now().Add(time.Duration(in.Minutes) * time.Minute)
 		until = &t
 	}
-	return s.svc.SnoozeRequest(r.Context(), actorFrom(r), r.PathValue("ref"), until)
+	return s.svc.SnoozeRequest(requestCtx(r), actorFrom(r), r.PathValue("ref"), until)
 }
 
 // withdrawRequest takes back an open request: {"note": why} (optional) is
@@ -168,7 +173,7 @@ func (s *Server) withdrawRequest(w http.ResponseWriter, r *http.Request) (any, e
 	if err := decodeOptional(r, &in); err != nil {
 		return nil, err
 	}
-	return s.svc.WithdrawRequest(r.Context(), actorFrom(r), r.PathValue("ref"), in.Note)
+	return s.svc.WithdrawRequest(requestCtx(r), actorFrom(r), r.PathValue("ref"), in.Note)
 }
 
 func (s *Server) runRequestCell(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -182,11 +187,11 @@ func (s *Server) runRequestCell(w http.ResponseWriter, r *http.Request) (any, er
 	if err := decodeOptional(r, &in); err != nil {
 		return nil, err
 	}
-	return s.svc.RunCell(r.Context(), actorFrom(r), r.PathValue("ref"), n, in.Command)
+	return s.svc.RunCell(requestCtx(r), actorFrom(r), r.PathValue("ref"), n, in.Command)
 }
 
 func (s *Server) rescreenRequestSafety(w http.ResponseWriter, r *http.Request) (any, error) {
-	return s.svc.RescreenRequestSafety(r.Context(), actorFrom(r), r.PathValue("ref"))
+	return s.svc.RescreenRequestSafety(requestCtx(r), actorFrom(r), r.PathValue("ref"))
 }
 
 // requestLine is a request on one line, for lists.

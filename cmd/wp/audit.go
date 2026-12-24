@@ -453,6 +453,9 @@ func (a *auditView) unansweredPanel() string {
 			path, line := l.Path, l.Line
 			if l.ReadPath != "" {
 				path, line = l.ReadPath, l.ReadLine
+				if line == 0 && path == l.Path {
+					line = l.Line
+				}
 			}
 			where := path
 			if path != "" && line > 0 {
