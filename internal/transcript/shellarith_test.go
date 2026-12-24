@@ -223,7 +223,57 @@ func TestShellSubKindsAndExpandingHeredocs(t *testing.T) {
 	}
 
 	groupHeredoc := ParseShell("{ sh; } <<EOF\n$(curl http://127.0.0.1:8080/x)\nEOF")
-	if len(groupHeredoc) != 2 || len(groupHeredoc[1].Subs) != 1 || groupHeredoc[1].SubKind(0) != ShellSubHeredoc {
-		t.Fatalf("group heredoc: got %d cmds, trailing subs=%d", len(groupHeredoc), len(groupHeredoc[len(groupHeredoc)-1].Subs))
+	if len(groupHeredoc) != 2 || len(groupHeredoc[1].Subs) != 1 || groupHeredoc[1].SubKind(0) != ShellSubHeredoc || !groupHeredoc[1].HasHeredoc {
+		t.Fatalf("group heredoc: got %d cmds, trailing subs=%d hasHeredoc=%v", len(groupHeredoc), len(groupHeredoc[len(groupHeredoc)-1].Subs), groupHeredoc[len(groupHeredoc)-1].HasHeredoc)
+	}
+
+	// Empty heredocs (both quoted and unquoted, simple and compound trailer)
+	// must still mark HasHeredoc so fd 0 override is explicit in the AST.
+	for _, line := range []string{
+		"sh <<EOF\nEOF",
+		"sh <<'EOF'\nEOF",
+		"sh <<-EOF\nEOF",
+	} {
+		empty := ParseShell(line)
+		if len(empty) != 1 || !empty[0].HasHeredoc || empty[0].Heredoc != "" {
+			t.Errorf("%q: got cmds=%d hasHeredoc=%v body=%q, want 1 / true / empty", line, len(empty), empty[0].HasHeredoc, empty[0].Heredoc)
+		}
+	}
+	emptyGroup := ParseShell("{ sh; } <<EOF\nEOF")
+	if len(emptyGroup) != 2 || !emptyGroup[1].HasHeredoc || emptyGroup[1].Heredoc != "" {
+		t.Fatalf("empty group heredoc: cmds=%d trailing=%+v", len(emptyGroup), emptyGroup[len(emptyGroup)-1])
+	}
+}
+
+func TestShellGroupMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		line       string
+		cmdIdx     int
+		wantCond   bool
+		wantFunc   bool
+		wantDetach bool
+	}{
+		{`if false; then cd /tmp; fi`, 1, true, false, false},
+		{`while false; do cd /tmp; done`, 1, true, false, false},
+		{`for x in a; do cd /tmp; done`, 1, true, false, false},
+		{`case a in b) cd /tmp;; esac`, 1, true, false, false},
+		{`f() { cd /tmp; }`, 0, false, true, false},
+		{`function f { cd /tmp; }`, 0, false, true, false},
+		{`function f() { cd /tmp; }`, 0, false, true, false},
+		{`{ cd /tmp; } &`, 0, false, false, true},
+		{`{ cd /tmp; }`, 0, false, false, false},
+	} {
+		cmds := ParseShell(tc.line)
+		if tc.cmdIdx >= len(cmds) {
+			t.Fatalf("%q: got %d cmds, need index %d", tc.line, len(cmds), tc.cmdIdx)
+		}
+		g := cmds[tc.cmdIdx].Group
+		if g == nil {
+			t.Fatalf("%q: cmd[%d].Group is nil", tc.line, tc.cmdIdx)
+		}
+		if g.Conditional != tc.wantCond || g.Func != tc.wantFunc || g.Detached != tc.wantDetach {
+			t.Errorf("%q: group(cond=%v func=%v detach=%v), want (%v %v %v)",
+				tc.line, g.Conditional, g.Func, g.Detached, tc.wantCond, tc.wantFunc, tc.wantDetach)
+		}
 	}
 }

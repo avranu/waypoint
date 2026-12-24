@@ -315,7 +315,7 @@ func shellParsed(parsed []*ShellCmd, cwd string, depth int, vars map[string]stri
 		}
 		var chain []*ShellGroup
 		for x := g.Group; x != nil; x = x.Parent {
-			if x.Subshell || x.PipeIn || x.PipeOut {
+			if x.Subshell || x.PipeIn || x.PipeOut || x.Detached || x.Func {
 				chain = append(chain, x)
 			}
 		}

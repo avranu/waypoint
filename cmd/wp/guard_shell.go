@@ -6,11 +6,9 @@ import trscript "git.jmann.me/claude/waypoint/internal/transcript"
 // write recogniser needs it too.
 type guardCmd = trscript.ShellCmd
 type guardGroup = trscript.ShellGroup
-type guardSubKind = trscript.ShellSubKind
 
 const (
 	subPlaceholder = trscript.ShellSubPlaceholder
-	subNormal      = trscript.ShellSubNormal
 	subOut         = trscript.ShellSubOut
 	subHeredoc     = trscript.ShellSubHeredoc
 )

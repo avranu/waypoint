@@ -40,6 +40,9 @@ type ShellCmd struct {
 	// byte range for each <<< here-string attached to this command.
 	HereStrings     []string
 	HereStringSpans [][2]int
+	// HasHeredoc: stdin (fd 0) is redirected from a heredoc (<< or <<-),
+	// even when its body is empty.
+	HasHeredoc bool
 	// HeredocExpands: a heredoc's delimiter was unquoted (<<EOF, not
 	// <<'EOF'), so the shell expands $ and substitutions in its text.
 	HeredocExpands bool
@@ -67,11 +70,14 @@ type ShellCmd struct {
 // ShellGroup is a ( ) subshell or compound command; Parent is the group around
 // it. Groups nested deeper than shellMaxGroups share the one outside them.
 type ShellGroup struct {
-	Parent   *ShellGroup
-	Subshell bool // true for ( ), whose cd and variables end with it
-	PipeIn   bool // true when the group is entered via | or |&
-	PipeOut  bool // true when the group's stdout is piped via | or |&
-	depth    int
+	Parent      *ShellGroup
+	Subshell    bool // true for ( ), whose cd and variables end with it
+	PipeIn      bool // true when the group is entered via | or |&
+	PipeOut     bool // true when the group's stdout is piped via | or |&
+	Conditional bool // true for if, while/until/for/select, case (body may not execute)
+	Func        bool // true for a function definition body (does not execute at definition time)
+	Detached    bool // true when the group runs in the background (&)
+	depth       int
 }
 
 const shellMaxGroups = 64
@@ -209,7 +215,8 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	closedGroup := false // a ( ) or { } group just closed, so && / | after it still chains
 	closedPipe := false  // any compound command just closed, so | after it still chains
 	var closedObj *ShellGroup
-	cut := false // a (( )) not joined by && stands between cur and the command before
+	cut := false          // a (( )) not joined by && stands between cur and the command before
+	nextFuncBody := false // a function header (f() or function f) precedes the next compound command
 	hasPendingHeredoc := func(c *ShellCmd) bool {
 		for _, h := range p.pending {
 			if h.cmd == c {
@@ -219,18 +226,29 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		return false
 	}
 	hasPending := func() bool {
-		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || math || hasPendingHeredoc(cur)
+		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || cur.RedirIn || cur.HasHeredoc || math || hasPendingHeredoc(cur)
 	}
 	pushGroup := func(kind byte, subshell bool) {
+		cond := kind == 'i' || kind == 'l' || kind == 'c'
+		fn := nextFuncBody
+		nextFuncBody = false
 		outerGrp := grp
 		if grp == nil || grp.depth < shellMaxGroups {
 			d := 0
 			if grp != nil {
 				d = grp.depth
 			}
-			grp = &ShellGroup{Parent: grp, Subshell: subshell, PipeIn: pipe, depth: d + 1}
-		} else if pipe {
-			grp.PipeIn = true
+			grp = &ShellGroup{Parent: grp, Subshell: subshell, PipeIn: pipe, Conditional: cond, Func: fn, depth: d + 1}
+		} else {
+			if pipe {
+				grp.PipeIn = true
+			}
+			if cond {
+				grp.Conditional = true
+			}
+			if fn {
+				grp.Func = true
+			}
 		}
 		stack = append(stack, openGroup{
 			kind:      kind,
@@ -276,8 +294,10 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	}
 	flush := func(nextPipe bool) bool {
 		added := false
-		// A command of only an input redirect is kept too: $(< F) reads F.
-		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || hasPendingHeredoc(cur) {
+		// A command of only an input redirect is kept too: $(< F) reads F, and
+		// compound trailers like `{ sh; } <<< "$S"` or `{ sh; } < /dev/null`
+		// override the group's stdin.
+		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || cur.RedirIn || cur.HasHeredoc || hasPendingHeredoc(cur) {
 			groupRedir := closedGroup && len(cur.Words) == 0
 			pipeRedir := closedPipe && len(cur.Words) == 0
 			if pipeRedir && nextPipe && closedObj != nil {
@@ -336,23 +356,30 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			}
 		case c == ';':
 			p.i++
+			nextFuncBody = false
 			flush(false)
 			listStart = len(out)
 		case c == '&' && p.peek(1) == '&':
 			p.i += 2
+			nextFuncBody = false
 			and = flush(false)
 		case c == '&' && p.peek(1) == '>':
 			p.i++
 			p.redirect(cur)
 		case c == '&':
 			p.i++
+			nextFuncBody = false
 			flush(false)
 			for _, x := range out[listStart:] {
 				x.Detached = true
+				for xg := x.Group; xg != nil && xg != grp; xg = xg.Parent {
+					xg.Detached = true
+				}
 			}
 			listStart = len(out)
 		case c == '|':
 			p.i++
+			nextFuncBody = false
 			switch p.peek(0) {
 			case '|':
 				p.i++
@@ -366,6 +393,20 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		case c == '(' && p.arithCommand(cur):
 			math = true
 		case c == '(':
+			isFuncName := (len(cur.Words) == 1 && !strings.Contains(cur.Words[0], "=")) ||
+				(len(cur.Words) == 2 && cur.Words[0] == "function")
+			if !math && isFuncName && len(cur.Redirs) == 0 && len(cur.Subs) == 0 && len(cur.Ins) == 0 && !hasPendingHeredoc(cur) {
+				j := p.i + 1
+				for j < len(p.s) && (p.s[j] == ' ' || p.s[j] == '\t') {
+					j++
+				}
+				if j < len(p.s) && p.s[j] == ')' {
+					p.i = j + 1
+					cur.Words, cur.WordSpans, cur.Open = nil, nil, nil
+					nextFuncBody = true
+					continue
+				}
+			}
 			p.i++
 			if hasPending() {
 				flush(false)
@@ -400,6 +441,9 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			if !quoted && compoundOpeners[w] && beforeCompound(cur.Words) {
 				// time while …, function f { …: what opens here is read as it
 				// is at the start of a command.
+				if cur.Words[0] == "function" {
+					nextFuncBody = true
+				}
 				cur.Words, cur.WordSpans, cur.Open = nil, nil, nil
 			}
 			if end == '}' && !quoted && len(cur.Words) == 0 {
@@ -456,6 +500,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 					continue
 				}
 			}
+			nextFuncBody = false
 			cur.Words = append(cur.Words, w)
 			cur.WordSpans = append(cur.WordSpans, [2]int{wStart, wEnd})
 			cur.Open = append(cur.Open, p.open)
@@ -505,6 +550,7 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 		p.skipSpaces()
 		d, quoted := p.word(cur)
 		if isStdin {
+			cur.HasHeredoc = true
 			cur.HeredocExpands = cur.HeredocExpands || !quoted
 		}
 		p.pending = append(p.pending, shellHeredoc{cmd: cur, delim: d, strip: strip, isStdin: isStdin, expands: !quoted})
