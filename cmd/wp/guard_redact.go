@@ -225,28 +225,30 @@ func collectShellRedactions(s string, cmds []*trscript.ShellCmd, spans *[]guardS
 			collectShellRedactions(s, sub, spans, depth)
 		}
 		subSpansEnd := len(*spans)
+		// Omit heredoc and here-string payloads structurally (consistent with
+		// Write/Edit, which only log paths and never file bodies). The command
+		// line, delimiter, and rule hit stay readable without feeding arbitrary
+		// multi-language file content through shell/text heuristics.
 		for _, hs := range cmd.HeredocSpans {
 			if hs[0] < hs[1] && hs[1] <= len(s) {
 				body := s[hs[0]:hs[1]]
-				if red, ok := redactHeredocBody(body, depth); ok {
-					*spans = append(*spans, guardSpan{start: hs[0], end: hs[1], repl: red})
+				repl := "***"
+				if strings.HasSuffix(body, "\n") {
+					repl = "***\n"
+				}
+				if body != repl {
+					*spans = append(*spans, guardSpan{start: hs[0], end: hs[1], repl: repl})
 				}
 			}
 		}
-		for i, hs := range cmd.HereStrings {
-			if i >= len(cmd.HereStringSpans) {
-				break
-			}
-			sp := cmd.HereStringSpans[i]
+		for i, sp := range cmd.HereStringSpans {
 			if sp[0] >= sp[1] || sp[1] > len(s) {
 				continue
 			}
-			raw := s[sp[0]:sp[1]]
-			encoded, ws := encodeWordSubs(raw, hs, sp, cmd.SubSpans)
-			if red := redactNestedWord(encoded, depth); red != encoded {
-				repl := restoreWordSubs(quoteForRaw(raw, red), s, (*spans)[:subSpansEnd], ws)
-				*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: repl})
+			if i < len(cmd.HereStrings) && strings.TrimSpace(cmd.HereStrings[i]) == "***" {
+				continue
 			}
+			*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: "***"})
 		}
 
 		// Handle continuation of an unquoted semicolon-separated Cookie value.
@@ -277,7 +279,7 @@ func redactScript(s string, depth int) string {
 	return redactGuardText(redactGuardShell(s, depth+1))
 }
 
-// redactNestedWord redacts a decoded word or here-string on its own content.
+// redactNestedWord redacts a decoded word on its own content.
 // The passes compose (none stops another): a script holding a URL password
 // and a -u credential loses both.
 func redactNestedWord(w string, depth int) string {
@@ -288,8 +290,10 @@ func redactNestedWord(w string, depth int) string {
 		return red // the whole value is gone, the auth scheme kept
 	}
 	if strings.HasPrefix(w, "-") {
-		if flag, val, ok := strings.Cut(w, "="); ok && isScriptText(val) {
+		if flag, val, ok := strings.Cut(w, "="); ok && !strings.ContainsAny(flag, " \t\n\r") && isScriptText(val) {
 			w = flag + "=" + redactScript(val, depth)
+		} else if isScriptText(w) {
+			w = redactScript(w, depth)
 		}
 	} else if isScriptText(w) && !json.Valid([]byte(w)) {
 		w = redactScript(w, depth)
@@ -304,16 +308,6 @@ func redactNestedWord(w string, depth int) string {
 // (bash -c, eval, ssh, env -S, watch and any other wrapper).
 func isScriptText(w string) bool {
 	return strings.ContainsAny(w, " \t\n\r;")
-}
-
-// redactHeredocBody redacts a heredoc body. Any body may be a script (cat
-// <<EOF > deploy.sh), so every one gets the shell walk.
-func redactHeredocBody(body string, depth int) (string, bool) {
-	if red, ok := redactJSONWord(body, depth); ok {
-		return red, true
-	}
-	red := redactScript(body, depth)
-	return red, red != body
 }
 
 func isUnquotedCookiePair(s, word string, span [2]int) bool {
@@ -464,9 +458,53 @@ func collectCmdWords(s string, words []string, wspans [][2]int, cmdSubs []trscri
 		return emitted[idx]
 	}
 
+	// emitBracketed handles an unquoted bracketed value (`[...]`, `{...}`, `(...)`)
+	// that ParseShell split across multiple words (e.g. `--password ["a", "b"]` or
+	// `PASSWORD=["a", "b"]`). Returns the last word index consumed and true if it
+	// emitted a multi-word span.
+	emitBracketed := func(startWordIdx, valStart int) (int, bool) {
+		if valStart >= len(s) || !isBracketOpener(s[valStart]) {
+			return startWordIdx, false
+		}
+		bv := scanBracketedValue(s[valStart:])
+		if bv == "" {
+			return startWordIdx, false
+		}
+		end := valStart + len(bv)
+		if end <= wspans[startWordIdx][1] {
+			return startWordIdx, false
+		}
+		spanStart := wspans[startWordIdx][0]
+		repl := s[spanStart:valStart] + "***"
+		if n, ok := emitted[startWordIdx]; ok {
+			(*spans)[n] = guardSpan{start: spanStart, end: end, repl: repl}
+		} else {
+			emitted[startWordIdx] = len(*spans)
+			*spans = append(*spans, guardSpan{start: spanStart, end: end, repl: repl})
+		}
+		last := startWordIdx
+		for last+1 < len(wspans) && wspans[last+1][0] < end {
+			last++
+		}
+		return last, true
+	}
+
 	// Pass 1: self-contained word content (nested scripts, JSON, HTTP headers,
 	// URLs, assignments/forms).
-	for i, w := range words {
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		if isEnvWord(w) {
+			k, _, _ := strings.Cut(w, "=")
+			if isSecretKeyOrInvite(k) {
+				sp := wspans[i]
+				if eq := strings.IndexByte(s[sp[0]:sp[1]], '='); eq >= 0 {
+					if last, ok := emitBracketed(i, sp[0]+eq+1); ok {
+						i = last
+						continue
+					}
+				}
+			}
+		}
 		if red := redactNestedWord(w, depth); red != w {
 			emitWord(i, red)
 		}
@@ -566,8 +604,23 @@ func collectCmdWords(s string, words []string, wspans [][2]int, cmdSubs []trscri
 					if red, ok := redactHeaderWord(val); ok {
 						emitWord(i, flag+"="+red)
 					}
+				case isHTTPDataTool(tool) && isHTTPDataLongFlag(name):
+					if val != "" && val != "***" && !isDataFileRef(val) {
+						emitWord(i, flag+"=***")
+					}
+				case isHTTPDataTool(tool) && isHTTPFormLongFlag(name):
+					if val != "" && val != "***" {
+						emitWord(i, flag+"=***")
+					}
 				case isSecretKeyOrInvite(name):
 					if val != "" {
+						sp := wspans[i]
+						if eq := strings.IndexByte(s[sp[0]:sp[1]], '='); eq >= 0 {
+							if last, ok := emitBracketed(i, sp[0]+eq+1); ok {
+								i = last
+								continue
+							}
+						}
 						emitWord(i, flag+"=***")
 					}
 				}
@@ -597,8 +650,24 @@ func collectCmdWords(s string, words []string, wspans [][2]int, cmdSubs []trscri
 						i++
 					}
 					continue
+				case isHTTPDataTool(tool) && isHTTPDataLongFlag(name):
+					if next != "" && next != "***" && !isDataFileRef(next) {
+						emitWord(i+1, "***")
+					}
+					i++
+					continue
+				case isHTTPDataTool(tool) && isHTTPFormLongFlag(name):
+					if next != "" && next != "***" {
+						emitWord(i+1, "***")
+					}
+					i++
+					continue
 				case isSecretKeyOrInvite(name):
 					if next != "" {
+						if last, ok := emitBracketed(i+1, wspans[i+1][0]); ok {
+							i = last
+							continue
+						}
 						emitWord(i+1, "***")
 					}
 					i++
@@ -647,11 +716,24 @@ func collectCmdWords(s string, words []string, wspans [][2]int, cmdSubs []trscri
 			return "***", true
 		}
 
-		// curl short flags: -u, -U, -b (including combined clusters like -sSu, -su, -sSb).
+		// curl short flags: -u, -U, -b, -d, -F (including combined clusters like -sSu, -su, -sSb, -sd).
 		if tool == "curl" {
 			const curlBoolFlags = "sSfLkiIvgNOJRq460123G#:"
+			redactData := func(v string) (string, bool) {
+				if v == "" || v == "***" || isDataFileRef(v) {
+					return v, false
+				}
+				return "***", true
+			}
 			if redactShort('u', true, curlBoolFlags, false, func(v string) (string, bool) { return redactUserCred(v, false) }) ||
-				redactShort('U', true, curlBoolFlags, false, func(v string) (string, bool) { return redactUserCred(v, false) }) {
+				redactShort('U', true, curlBoolFlags, false, func(v string) (string, bool) { return redactUserCred(v, false) }) ||
+				redactShort('d', true, curlBoolFlags, false, redactData) ||
+				redactShort('F', true, curlBoolFlags, false, func(v string) (string, bool) {
+					if v == "" || v == "***" {
+						return v, false
+					}
+					return "***", true
+				}) {
 				continue
 			}
 			if prefix, val, sep, ok := matchShortFlagWord(w, 'b', true, curlBoolFlags); ok {
@@ -967,13 +1049,53 @@ func redactJSONWord(w string, depth int) (string, bool) {
 	return strings.TrimRight(buf.String(), "\n"), true
 }
 
+func isHTTPDataTool(tool string) bool {
+	switch tool {
+	case "curl", "wget", "http", "https", "httpie", "xh":
+		return true
+	}
+	return false
+}
+
+func isHTTPDataLongFlag(name string) bool {
+	switch name {
+	case "data", "data-raw", "data-binary", "data-ascii", "data-urlencode", "json", "post-data", "body-data":
+		return true
+	}
+	return false
+}
+
+func isHTTPFormLongFlag(name string) bool {
+	return name == "form" || name == "form-string"
+}
+
+// isDataFileRef reports whether an HTTP data flag value is a stdin/file
+// reference like `@-` or `@payload.json` rather than an inline body.
+func isDataFileRef(v string) bool {
+	return len(v) > 1 && v[0] == '@' && !strings.ContainsAny(v, " \t\n\r")
+}
+
+func isHeaderFieldName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func redactHeaderWord(w string) (string, bool) {
 	k, v, ok := strings.Cut(w, ":")
 	if !ok || strings.HasPrefix(v, "//") { // scheme://, not a header
 		return w, false
 	}
 	kTrim := strings.TrimSpace(k)
-	if kTrim == "" || strings.ContainsAny(kTrim, " \t\r\n") {
+	if !isHeaderFieldName(kTrim) {
 		return w, false
 	}
 	vTrim := strings.TrimSpace(v)
@@ -1021,11 +1143,14 @@ func redactURLWord(w string) (string, bool) {
 }
 
 func redactFormOrKVWord(w string) (string, bool) {
+	if strings.ContainsAny(w, "\r\n") {
+		return w, false
+	}
 	parts := strings.Split(w, "&")
 	changed := false
 	for i, p := range parts {
 		k, v, ok := strings.Cut(p, "=")
-		if !ok || v == "" {
+		if !ok || v == "" || v == "***" || strings.ContainsAny(k, " \t") {
 			continue
 		}
 		if isSecretKeyOrInvite(k) {
@@ -1091,7 +1216,7 @@ func redactTextValues(s string, re *lazyre.Regexp, kv bool) string {
 		}
 		val := guardTextValueRE.FindString(s[at:])
 		quote := val[:len(val)-len(strings.TrimLeft(val, `\"'`))]
-		if kv && quote == "" && at < len(s) && (s[at] == '[' || s[at] == '{') {
+		if quote == "" && at < len(s) && isBracketOpener(s[at]) {
 			val = scanBracketedValue(s[at:])
 		} else if kv && quote == "" && strings.HasSuffix(strings.ToLower(name), "cookie") && strings.Contains(s[ix[4]:ix[5]], ":") {
 			val = guardTextCookieRE.FindString(s[at:]) // every pair of a Cookie header
@@ -1116,21 +1241,50 @@ func redactTextValues(s string, re *lazyre.Regexp, kv bool) string {
 	return b.String()
 }
 
-// scanBracketedValue reads a balanced [...] or {...} value starting at s[0]
-// (or to the end of the line if unclosed) so a secret key holding a JSON
-// array or object in plain text does not leave its body unredacted.
+func isBracketOpener(c byte) bool {
+	return c == '[' || c == '{' || c == '('
+}
+
+// scanBracketedValue reads a balanced [...], {...}, or (...) value starting at
+// s[0] so a secret key or flag holding an array/object/tuple in plain text
+// does not leave its body unredacted. Comments (#, //, /* ... */) outside
+// quotes are ignored so apostrophes or closing brackets inside comments do not
+// break nesting; an unclosed bracket fails closed to the end of s rather than
+// leaking lines after the opener.
 func scanBracketedValue(s string) string {
-	open, close := s[0], byte(']')
-	if open == '{' {
+	open := s[0]
+	var close byte
+	switch open {
+	case '[':
+		close = ']'
+	case '{':
 		close = '}'
+	case '(':
+		close = ')'
+	default:
+		return ""
 	}
 	depth := 0
-	firstNL := -1
 	var q byte
+	escQuote := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if (c == '\r' || c == '\n') && firstNL < 0 {
-			firstNL = i
+		if escQuote {
+			if c == '\\' {
+				bs := 1
+				for i+bs < len(s) && s[i+bs] == '\\' {
+					bs++
+				}
+				if i+bs < len(s) && s[i+bs] == '"' {
+					if bs == 1 {
+						escQuote = false
+					}
+					i += bs
+					continue
+				}
+				i += bs - 1
+			}
+			continue
 		}
 		if q != 0 {
 			if c == '\\' && i+1 < len(s) {
@@ -1143,8 +1297,30 @@ func scanBracketedValue(s string) string {
 			continue
 		}
 		switch c {
+		case '#':
+			for i+1 < len(s) && s[i+1] != '\n' && s[i+1] != '\r' {
+				i++
+			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '/' {
+				for i+1 < len(s) && s[i+1] != '\n' && s[i+1] != '\r' {
+					i++
+				}
+			} else if i+1 < len(s) && s[i+1] == '*' {
+				i += 2
+				for i < len(s) {
+					if s[i] == '*' && i+1 < len(s) && s[i+1] == '/' {
+						i++
+						break
+					}
+					i++
+				}
+			}
 		case '\\':
-			if i+1 < len(s) {
+			if i+1 < len(s) && s[i+1] == '"' {
+				escQuote = true
+				i++
+			} else if i+1 < len(s) {
 				i++
 			}
 		case '"', '\'':
@@ -1158,9 +1334,8 @@ func scanBracketedValue(s string) string {
 			}
 		}
 	}
-	if firstNL >= 0 {
-		return s[:firstNL]
-	}
+	// Fail closed: an unclosed bracketed secret value redacts to the end of s
+	// rather than dropping only the opening line and leaking subsequent lines.
 	return s
 }
 

