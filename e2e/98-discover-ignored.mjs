@@ -205,6 +205,28 @@ for (const [width, scheme] of looks(
     `${tag} enabling automatic projects leaves ignored repo ignored without opening picker`,
   );
 
+  // A repo the server couldn't attach is named, with why, and the picker closes.
+  // The reply is stood in for: a real one needs a failing database write.
+  const discoverURL = `**/api/v1/forges/${f.id}/discover`;
+  const why = `gone/${tag}-old (internal error; see the server log)`;
+  await page.route(discoverURL, (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ json: { added: 0, failed: [why] } })
+      : route.continue(),
+  );
+  await row.getByRole("button", { name: `Actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: "Discover repositories" }).click();
+  await dialog.getByRole("button", { name: "Offer again" }).click();
+  await dialog.getByRole("button", { name: "Create 1 project" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await page.getByText(`Couldn't attach from ${name}: ${why}`).waitFor();
+  ok(
+    !(await page.getByText(`No new repositories on ${name}`).isVisible()),
+    `${tag} a failed attach is named, not reported as nothing new`,
+  );
+  await page.screenshot({ path: `${out}/failed-${width}-${scheme}.png` });
+  await page.unroute(discoverURL);
+
   // Confirming an offered-again repo attaches it and clears its ignore.
   await row.getByRole("button", { name: `Actions for ${name}` }).click();
   await page.getByRole("menuitem", { name: "Discover repositories" }).click();
