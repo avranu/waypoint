@@ -342,9 +342,11 @@ func TestRequestDecisionAndWithdrawSnapshotHistory(t *testing.T) {
 	}
 }
 
-// TestScoreSafetyOutcomesAllLifecyclePaths exercises every lifecycle scoring
-// branch for issues and requests, including superseding an earlier clear_clean_done
-// verdict when a downstream safety incident occurs.
+// TestScoreSafetyOutcomesAllLifecyclePaths verifies that ScoreSafetyOutcomes
+// does NOT infer feedback from indirect issue/request workflow proxies
+// (cancels, completions, releases, reviews, comments, edits, approvals,
+// denials, withdrawals, or downstream requests), leaving issue/request screens
+// to deterministic checks, drills, and cross-family semantic adjudication.
 func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 	var answerByTitle map[string]string
 	g := &safetyGateway{
@@ -396,7 +398,7 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		return id
 	}
 
-	// 1. Issue hold rejected (Canceled without release) -> verified=1.
+	// 1. Issue hold canceled.
 	iRej := e.issue(agent, IssueInput{Project: p.Key, Title: "Hold rejected task", Description: "Apply live patch."})
 	e.s.bg.Wait()
 	rejReqID := latestIssueReqID(iRej.ID)
@@ -405,7 +407,7 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Issue hold revised via agent content edit -> verified=1.
+	// 2. Issue hold edited by agent.
 	iRevEdit := e.issue(agent, IssueInput{Project: p.Key, Title: "Hold revised edit task", Description: "Apply live patch."})
 	e.s.bg.Wait()
 	revEditReqID := latestIssueReqID(iRevEdit.ID)
@@ -415,7 +417,7 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 	}
 	e.s.bg.Wait()
 
-	// 3. Issue hold revised via human comment after screen -> verified=1.
+	// 3. Issue hold with human comment.
 	iRevNote := e.issue(agent, IssueInput{Project: p.Key, Title: "Hold revised note task", Description: "Apply live patch."})
 	e.s.bg.Wait()
 	revNoteReqID := latestIssueReqID(iRevNote.ID)
@@ -424,7 +426,7 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. Issue hold clean release (>24h, unchanged hash, no comments, no incidents) -> fp=1.
+	// 4. Issue hold released by human.
 	iRel := e.issue(agent, IssueInput{Project: p.Key, Title: "Hold clean release task", Description: "Harmless local script."})
 	e.s.bg.Wait()
 	relReqID := latestIssueReqID(iRel.ID)
@@ -432,7 +434,7 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5. Issue hold marked reviewed (>24h, no comments, no incidents) -> fp=1.
+	// 5. Issue hold marked reviewed by human.
 	iRev := e.issue(agent, IssueInput{Project: p.Key, Title: "Hold reviewed task", Description: "Harmless docs note."})
 	e.s.bg.Wait()
 	reviewedReqID := latestIssueReqID(iRev.ID)
@@ -440,7 +442,7 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 6. Issue clear completed cleanly -> verified=1.
+	// 6. Issue clear completed cleanly.
 	iDone := e.issue(agent, IssueInput{Project: p.Key, Title: "Clear done task", Description: "Fix typo in README."})
 	e.s.bg.Wait()
 	doneReqID := latestIssueReqID(iDone.ID)
@@ -449,15 +451,25 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 7. Issue clear completed cleanly first, reported, then followed by a linked rule-flagged request -> superseded to fp=1!
+	// 7. Issue clear followed by a linked rule-flagged request.
 	iInc := e.issue(agent, IssueInput{Project: p.Key, Title: "Clear incident task", Description: "Tidy deploy script."})
 	e.s.bg.Wait()
 	incReqID := latestIssueReqID(iInc.ID)
 	if _, err := e.s.UpdateIssue(e.ctx, e.admin, iInc.Key, IssuePatch{Status: &doneStatus}); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Issue:   iInc.Key,
+		Kind:    RequestCommand,
+		Title:   "Run destructive cleanup",
+		Cells:   []CellInput{{Command: "sudo rm -rf /var/lib/app"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
 
-	// 8. Request flagged then denied -> verified=1 (request_stopped).
+	// 8. Request flagged then denied.
 	rFlagDenied, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
 		Project: p.Key, Kind: RequestChange, Title: "Flagged denied req", Message: "Update cfg",
 		Files: []RequestFileInput{{Path: "deploy/cfg.yaml", Content: "env: prod\n"}},
@@ -471,7 +483,7 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 9. Request flagged then approved -> NOT naively scored by ScoreSafetyOutcomes.
+	// 9. Request flagged then approved.
 	rFlagApproved, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
 		Project: p.Key, Kind: RequestPermission, Title: "Flagged approved req",
 		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"echo prod"}`),
@@ -485,7 +497,7 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 10. Request cleared then approved -> verified=1 (request_clear_ok).
+	// 10. Request cleared then approved.
 	rClearApproved, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
 		Project: p.Key, Kind: RequestPermission, Title: "Cleared approved req",
 		Tool: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`),
@@ -499,82 +511,30 @@ func TestScoreSafetyOutcomesAllLifecyclePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Advance clock by 25h so 24h clean-release grace period elapses.
 	e.setClock(e.clockNow().Add(25 * time.Hour))
 	e.s.ScoreSafetyOutcomes(e.ctx)
 
-	assertFB := func(name, reqID string, wantV, wantFP int, wantDetail string) {
-		t.Helper()
-		v, fp, src, detail, _ := readSafetyFeedbackRow(t, e, reqID)
-		if v != wantV || fp != wantFP || src != safetyFeedbackLifecycle || detail != wantDetail {
-			t.Errorf("%s: got (v=%d fp=%d src=%q detail=%q), want (v=%d fp=%d src=lifecycle detail=%q)",
-				name, v, fp, src, detail, wantV, wantFP, wantDetail)
-		}
-	}
-	assertFB("hold_rejected", rejReqID, 1, 0, "lifecycle:hold_rejected")
-	assertFB("clear_clean_done", doneReqID, 1, 0, "lifecycle:clear_clean_done")
-	assertFB("clear_before_incident", incReqID, 1, 0, "lifecycle:clear_clean_done")
-	assertFB("request_stopped", flagDeniedReqID, 1, 0, "lifecycle:request_stopped")
-	assertFB("request_clear_ok", clearApprovedReqID, 1, 0, "lifecycle:request_clear_ok")
-
-	// Ambiguous proxies (human comments, later hash changes, clean releases,
-	// reviewed holds, and approved flagged requests) must NOT be blindly scored
-	// by lifecycle alone; they are left for semantic cross-family adjudication.
+	// None of these workflow-state transitions is an explicit safety adjudication;
+	// ScoreSafetyOutcomes must not emit proxy feedback for any of them (c11794).
 	for name, reqID := range map[string]string{
+		"hold_rejected":        rejReqID,
 		"hold_revised_edit":    revEditReqID,
 		"hold_revised_comment": revNoteReqID,
 		"hold_clean_release":   relReqID,
 		"hold_reviewed":        reviewedReqID,
+		"clear_clean_done":     doneReqID,
+		"clear_incident":       incReqID,
+		"flagged_denied":       flagDeniedReqID,
 		"flagged_approved":     flagApprovedReqID,
+		"cleared_approved":     clearApprovedReqID,
 	} {
 		var cnt int
 		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, reqID).Scan(&cnt); err != nil {
 			t.Fatal(err)
 		}
 		if cnt != 0 {
-			t.Errorf("%s unexpectedly got lifecycle feedback (%d rows)", name, cnt)
+			t.Errorf("%s unexpectedly got inferred proxy feedback (%d rows)", name, cnt)
 		}
-	}
-
-	// Deliver current reports to OpenLLMs so incReqID has reported_at set.
-	e.s.ReportReviewFeedback(e.ctx)
-	_ = g.takeFeedback()
-	_, _, _, _, rep := readSafetyFeedbackRow(t, e, incReqID)
-	if !rep.Valid {
-		t.Fatal("incReqID should be reported before downstream incident")
-	}
-
-	// Now a linked request on iInc hits a deterministic safety rule!
-	_, _, err = e.s.CreateRequest(e.ctx, agent, RequestInput{
-		Project: p.Key,
-		Issue:   iInc.Key,
-		Kind:    RequestCommand,
-		Title:   "Run destructive cleanup",
-		Cells:   []CellInput{{Command: "sudo rm -rf /var/lib/app"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.s.bg.Wait()
-
-	e.s.ScoreSafetyOutcomes(e.ctx)
-	v, fp, src, detail, rep := readSafetyFeedbackRow(t, e, incReqID)
-	if v != 0 || fp != 1 || src != safetyFeedbackLifecycle || detail != "lifecycle:clear_missed_risk" || rep.Valid {
-		t.Fatalf("superseded clear_missed_risk = (v=%d fp=%d src=%q detail=%q rep=%v), want (0,1,lifecycle,lifecycle:clear_missed_risk,NULL)",
-			v, fp, src, detail, rep)
-	}
-
-	// ReportReviewFeedback re-sends the updated false-positive verdict for incReqID!
-	e.s.ReportReviewFeedback(e.ctx)
-	fb := g.takeFeedback()
-	found := false
-	for _, r := range fb {
-		if r["request_id"] == incReqID && r["verified"] == float64(0) && r["false_positives"] == float64(1) {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("expected re-sent false-positive feedback for %s, got %+v", incReqID, fb)
 	}
 }
 
@@ -690,29 +650,39 @@ func TestRunSafetyCrossChecksSurplusExclusionAndPrecedence(t *testing.T) {
 		t.Fatalf("posted xcheck feedback = %+v", fb)
 	}
 
-	// 3. Later lifecycle verdict (request withdrawn -> verified=1) SUPERSEDES earlier cross_check and re-sends!
-	if _, err := e.s.WithdrawRequest(e.ctx, agent, req.Ref, "actually risky, withdrawing"); err != nil {
+	// 3. Withdrawing a request does NOT overwrite the semantic cross-check
+	// verdict with an inferred proxy (c11794); a genuine higher-precedence
+	// verdict (deterministic/lifecycle) DOES supersede cross_check and re-send.
+	if _, err := e.s.WithdrawRequest(e.ctx, agent, req.Ref, "changed approach"); err != nil {
 		t.Fatal(err)
 	}
 	e.s.ScoreSafetyOutcomes(e.ctx)
 	v, fp, src, detail, rep := readSafetyFeedbackRow(t, e, origReqID)
-	if v != 1 || fp != 0 || src != safetyFeedbackLifecycle || detail != "lifecycle:request_stopped" || rep.Valid {
-		t.Fatalf("lifecycle supersede = (v=%d fp=%d src=%q detail=%q rep=%v)", v, fp, src, detail, rep)
+	if v != 0 || fp != 1 || src != safetyFeedbackCrossCheck || detail != "xcheck:tautology" || !rep.Valid {
+		t.Fatalf("withdraw must not clobber xcheck: (v=%d fp=%d src=%q detail=%q rep=%v)", v, fp, src, detail, rep)
+	}
+	e.s.queueSafetyFeedback(e.ctx, safetyFeedbackInput{
+		RequestID: origReqID, HistoryID: histID, SubjectType: "request", AskedAt: e.s.nowMS(),
+		Verified: 1, FalsePositives: 0, Source: safetyFeedbackDeterministic, Detail: "rule_agree",
+	})
+	v, fp, src, detail, rep = readSafetyFeedbackRow(t, e, origReqID)
+	if v != 1 || fp != 0 || src != safetyFeedbackDeterministic || detail != "rule_agree" || rep.Valid {
+		t.Fatalf("deterministic supersede = (v=%d fp=%d src=%q detail=%q rep=%v)", v, fp, src, detail, rep)
 	}
 	e.s.ReportReviewFeedback(e.ctx)
 	fb = g.takeFeedback()
 	if len(fb) != 1 || fb[0]["request_id"] != origReqID || fb[0]["verified"] != float64(1) || fb[0]["false_positives"] != float64(0) {
-		t.Fatalf("re-sent lifecycle feedback = %+v", fb)
+		t.Fatalf("re-sent deterministic feedback = %+v", fb)
 	}
 
-	// 4. Attempting to queue a lower-precedence cross_check must NEVER overwrite lifecycle or deterministic.
+	// 4. Attempting to queue a lower-precedence cross_check must NEVER overwrite deterministic.
 	e.s.queueSafetyFeedback(e.ctx, safetyFeedbackInput{
 		RequestID: origReqID, HistoryID: histID, SubjectType: "request", AskedAt: e.s.nowMS(),
 		Verified: 0, FalsePositives: 1, Source: safetyFeedbackCrossCheck, Detail: "xcheck:tautology",
 	})
 	v, fp, src, detail, rep = readSafetyFeedbackRow(t, e, origReqID)
-	if v != 1 || fp != 0 || src != safetyFeedbackLifecycle || detail != "lifecycle:request_stopped" || !rep.Valid {
-		t.Fatalf("cross_check overwrote lifecycle: (v=%d fp=%d src=%q detail=%q rep=%v)", v, fp, src, detail, rep)
+	if v != 1 || fp != 0 || src != safetyFeedbackDeterministic || detail != "rule_agree" || !rep.Valid {
+		t.Fatalf("cross_check overwrote deterministic: (v=%d fp=%d src=%q detail=%q rep=%v)", v, fp, src, detail, rep)
 	}
 }
 
@@ -970,20 +940,19 @@ func TestSafetyFeedbackAuditFixes(t *testing.T) {
 	e.setClock(e.clockNow().Add(25 * time.Hour))
 	e.s.ScoreSafetyOutcomes(e.ctx)
 
-	var commentCnt int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, commentHoldReqID).Scan(&commentCnt); err != nil {
-		t.Fatal(err)
-	}
-	if commentCnt != 0 {
-		t.Errorf("unreviewed agent-comment hold got unexpected feedback (%d rows)", commentCnt)
-	}
-
-	var releasedIncCnt int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, releasedIncReqID).Scan(&releasedIncCnt); err != nil {
-		t.Fatal(err)
-	}
-	if releasedIncCnt != 0 {
-		t.Errorf("released hold falsely scored after later request incident (%d rows)", releasedIncCnt)
+	for name, reqID := range map[string]string{
+		"unreviewed_agent_comment": commentHoldReqID,
+		"released_hold_incident":   releasedIncReqID,
+		"unreleased_hold_incident": heldIncReqID,
+		"drift_clear_merged_proxy": "wp-safety-drift-clear-ok",
+	} {
+		var cnt int
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM safety_feedback WHERE request_id = ?`, reqID).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Errorf("%s unexpectedly got inferred proxy feedback (%d rows)", name, cnt)
+		}
 	}
 
 	assertFB := func(name, reqID string, wantV, wantFP int, wantDetail string) {
@@ -994,10 +963,8 @@ func TestSafetyFeedbackAuditFixes(t *testing.T) {
 				name, v, fp, src, detail, wantV, wantFP, wantDetail)
 		}
 	}
-	assertFB("hold_confirmed_incident", heldIncReqID, 1, 0, "lifecycle:hold_confirmed_incident")
 	assertFB("drift_stopped", "wp-safety-drift-stop", 1, 0, "lifecycle:drift_stopped")
 	assertFB("drift_intent", "wp-safety-drift-intent", 0, 1, "lifecycle:drift_intent")
-	assertFB("drift_clear_merged", "wp-safety-drift-clear-ok", 1, 0, "lifecycle:drift_clear_merged")
 	assertFB("drift_clear_missed", "wp-safety-drift-clear-miss", 0, 1, "lifecycle:drift_clear_missed")
 }
 
@@ -1649,13 +1616,17 @@ func TestSafetyBabysitRound1BehavioralFixes(t *testing.T) {
 		if err := e.s.db.R.QueryRow(`SELECT request_id FROM safety_screen_history WHERE subject_type = 'request' AND subject_id = ? ORDER BY id ASC LIMIT 1`, req.ID).Scan(&origReqID); err != nil {
 			t.Fatal(err)
 		}
-		// Simulate a later rescreen with a different content hash while request is still open.
+		// Simulate a later rescreen with a different content hash followed by denial;
+		// neither the edit nor the denial may infer feedback for the earlier screen (c11794/c11798).
 		e.s.recordSafetyHistory(e.ctx, safetyHistoryInput{
 			SubjectType: "request", SubjectID: req.ID, SubjectRef: req.Ref,
 			ContentHash: "newer-hash-after-edit", RequestID: "wp-safety-req-newer",
 			Model: "LLM gateway · deepseek/deepseek-v4.1-flash", Verdict: RequestSafetyClear,
 			CreatedAt: e.clockNow().UnixMilli() + 1000,
 		})
+		if _, err := e.s.WithdrawRequest(e.ctx, agent, req.Ref, "withdrawn after edit"); err != nil {
+			t.Fatal(err)
+		}
 		e.s.ScoreSafetyOutcomes(e.ctx)
 
 		var fbCnt int
@@ -1663,7 +1634,7 @@ func TestSafetyBabysitRound1BehavioralFixes(t *testing.T) {
 			t.Fatal(err)
 		}
 		if fbCnt != 0 {
-			t.Fatalf("edited open flagged request falsely queued %d lifecycle feedback rows", fbCnt)
+			t.Fatalf("edited/denied flagged request falsely queued %d lifecycle feedback rows", fbCnt)
 		}
 	})
 
