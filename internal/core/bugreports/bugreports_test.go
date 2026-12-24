@@ -1931,7 +1931,7 @@ func TestLongAgentNameClippedConsistently(t *testing.T) {
 	robin := h.env.User("robin", false)
 	h.setRole(pid, robin.ID(), kernel.RoleOwner)
 
-	longName := strings.Repeat("a", 130)
+	longName := strings.Repeat("a", MaxAgent+10)
 	sess := h.addSession(t, robin.ID(), "anthropic/claude-sonnet-5-5")
 	longAgent := agentActor(robin, longName, sess)
 

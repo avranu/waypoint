@@ -24,7 +24,7 @@ func TestInvalid(t *testing.T) {
 
 func TestNotFound(t *testing.T) {
 	err := NotFound("issue")
-	if !errors.Is(err, ErrNotFound) || err.Error() != "issue not found" {
+	if !errors.Is(err, ErrNotFound) || err.Error() != "issue "+ErrNotFound.Error() {
 		t.Fatalf("%v", err)
 	}
 }
