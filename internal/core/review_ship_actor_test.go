@@ -97,15 +97,15 @@ func TestServerShipStopsWhenAuthorityIsGone(t *testing.T) {
 			}
 			var body string
 			_ = e.s.db.R.QueryRow(`SELECT body FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&body)
-			if body == "" {
-				t.Errorf("the round recorded no reason")
+			if !strings.Contains(body, "did not open") {
+				t.Errorf("the round says %q, not why it did not open", body)
 			}
 			if strings.Contains(tc.name, "no token") && !strings.Contains(body, "deactivated") {
 				t.Errorf("the round says %q, not that the person is deactivated", body)
 			}
 			e.tickAll(time.Hour)
 			var n int
-			_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ?`, NotifyAutopilot).Scan(&n)
+			_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ? AND title LIKE '%pull request not opened%'`, NotifyAutopilot).Scan(&n)
 			if n != 1 {
 				t.Errorf("told %d times, want once", n)
 			}

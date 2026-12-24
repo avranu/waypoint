@@ -456,7 +456,7 @@ func TestBuildReviewAndVerifyPrompts(t *testing.T) {
 	}
 	toggledTasks := cfg
 	toggledTasks.AutoFileTasks = !cfg.AutoFileTasks
-	if tp := BuildReviewPrompt("WP", "Waypoint", CadenceDaily, toggledTasks, snap, delta); strings.Contains(tp, "auto_file_tasks=true") || !strings.Contains(tp, "Do NOT") {
+	if tp := BuildReviewPrompt("WP", "Waypoint", CadenceDaily, toggledTasks, snap, delta); strings.Contains(tp, "auto_file_tasks=true") || !strings.Contains(tp, "auto_file_tasks=false") || !strings.Contains(tp, "Do NOT create new tasks automatically") {
 		t.Fatalf("disabling AutoFileTasks did not forbid task creation")
 	}
 	toggledReqs := cfg
@@ -481,8 +481,7 @@ func TestBuildReviewAndVerifyPrompts(t *testing.T) {
 	// Gateway review prompt forbids filing/auto-fixing and points to recommended_action.
 	gwPrompt := BuildGatewayReviewPrompt("WP", "Waypoint", CadenceDaily, cfg, snap, delta)
 	for _, want := range []string{
-		"filed_items",
-		"auto_fixes",
+		"Leave `filed_items` and `auto_fixes` empty",
 		"findings[].recommended_action",
 		`<deterministic_snapshot untrusted="true">`,
 	} {
@@ -1037,8 +1036,8 @@ func TestServerWidePromptRule(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AutoFileTasks = true
 	defaultServer := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{})
-	if !strings.Contains(defaultServer, "read-only") {
-		t.Errorf("default server-wide review prompt lacks read-only notice")
+	if !strings.Contains(defaultServer, "read-only Waypoint token") {
+		t.Errorf("default server-wide review prompt lacks read-only token notice")
 	}
 	cfg.AllowServerWideAutoFile = true
 	optInServer := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{})

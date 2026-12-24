@@ -649,6 +649,9 @@ func TestStage1PromptIncludesPrioritizedDiffsAndOmitsGitShellCommands(t *testing
 	prompt := RenderReconcilePrompt(ctx, ModeAssessAndApply, func(s string) string {
 		return strings.ReplaceAll(s, "</untrusted>", "<\\/untrusted>")
 	})
+	if strings.Contains(prompt, "git merge-tree") || strings.Contains(prompt, "`git diff`") {
+		t.Errorf("Stage-1 read-only prompt must not instruct agent to run git shell commands:\n%s", prompt)
+	}
 	for _, want := range []string{"DIFF_A_SHARED_MARKER", "DIFF_B_SHARED_MARKER", "unrelated.go", "shared.go"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("Stage-1 prompt missing %q", want)

@@ -150,6 +150,10 @@ func TestBuildStagePromptBlindAndReflexion(t *testing.T) {
 	if !strings.HasPrefix(prompt, "## Deliverable: "+st.StageName) || strings.Contains(prompt, "1/5") {
 		t.Fatalf("blind prompt leaked workflow position or dropped deliverable header:\n%s", prompt)
 	}
+	lower := strings.ToLower(prompt)
+	if strings.Contains(lower, "adversarial review") || strings.Contains(lower, "next stage") {
+		t.Fatalf("blind prompt leaked workflow review/next-stage details:\n%s", prompt)
+	}
 	if strings.Contains(prompt, st.Reflexion[0].Model) || strings.Contains(prompt, "grok") {
 		t.Fatalf("blind prompt named the reviewer:\n%s", prompt)
 	}
