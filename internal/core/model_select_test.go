@@ -562,4 +562,129 @@ func TestModelSelectInFlightSessionsPenalizeBusyPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker"}), ms3P, msClaude)
+
+	// An active Antigravity session with an empty model must not penalize the
+	// Gemini pool, because Antigravity spans both gemini and 3p.
+	e2 := newEnv(t)
+	now2 := e2.clockNow()
+	e2.seedWeek(QuotaPoolAntigravityGemini, 10, 50, now2) // headroom 40
+	e2.seedWeek(QuotaPoolAntigravity3P, 12, 50, now2)     // headroom 38
+	e2.seedWeek(QuotaPoolClaude, 90, 50, now2)            // held
+	now2MS := now2.UnixMilli()
+	if _, err := e2.s.db.W.ExecContext(e2.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, state, started_at, last_seen_at)
+		VALUES (?, 'box', 'active-agy-unknown', 'antigravity', 'google/antigravity', '', 'working', ?, ?)`,
+		e2.admin.ID(), now2MS, now2MS); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, e2.route(ModelSelectRequest{Role: "worker"}), msHelium, ms3P)
+}
+
+// Effort-suffixed discovered CLI ids, empty discovered labels falling back to
+// curated display names, and quota-hold enforcement for callers whose runners
+// have not reported a policy model (Audit 5933.1, 5933.2, c11750).
+func TestModelSelectCatalogBaseLookupEmptyLabelAndNoFailOpen(t *testing.T) {
+	e := newEnv(t)
+	signedIn := true
+	_, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name:    "agy-box",
+		Version: "v0.212.0",
+		CLIs: []RunnerCLI{{
+			Name: "antigravity", SignedIn: &signedIn,
+			Models: []RunnerModel{
+				{ID: "claude-sonnet-5-7-high", Label: "Claude Sonnet 5.7"},
+				{ID: "gemini-5-preview-high", Label: "Orchestrator (Carbon Preview)"},
+				{ID: "gemini-5-nova-high", Label: "Gemini 5 Nova"},
+			},
+		}},
+		Features: []string{FeatureAutopilotT3},
+		T3Models: []RunnerT3Model{
+			// Empty label must not overwrite curated "Orchestrator (Neon)" with the slug.
+			{Provider: "antigravity", ID: "gemini-pro-orchestrator-neon", Label: ""},
+			{Provider: "antigravity", ID: "gemini-5-nova", Label: "Gemini 5 Nova"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = e.s.SetModelSelectPolicy(e.ctx, e.admin, ModelSelectPolicyUpdate{
+		ModelSelectPolicy: ModelSelectPolicy{
+			Roles: map[string]ModelSelectRoleConfig{
+				"worker": {Candidates: []ModelSelectCandidateSpec{
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "claude-sonnet-5-7", Surfaces: []string{"cli"}},
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-preview", Surfaces: []string{"cli"}},
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-nova", Surfaces: []string{"cli"}},
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-pro-orchestrator-neon", Surfaces: []string{"t3"}},
+					{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-nova", Surfaces: []string{"t3"}},
+				}},
+			},
+			Exclusions: []ModelSelectExclusionRule{
+				{Pattern: "*carbon preview*", Reason: "plan ban"},
+				{Pattern: "*orchestrator (neon)*", Reason: "curated display name ban"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := e.clockNow()
+	e.seedWeek(QuotaPoolAntigravityGemini, 10, 60, now)
+	e.seedWeek(QuotaPoolAntigravity3P, 95, 50, now) // held
+
+	// 1. Base-name CLI candidates find effort-suffixed discovered rows:
+	// claude-sonnet-5-7 is held (antigravity:3p) and gemini-5-preview is
+	// excluded by its discovered display name.
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Surface: "cli"}), "antigravity/gemini-5-nova")
+
+	// 2. Empty discovered label on gemini-pro-orchestrator-neon lets the
+	// curated human label "Orchestrator (Neon)" populate DisplayName so the
+	// display-name exclusion matches.
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Surface: "t3"}), "antigravity/gemini-5-nova")
+
+	// 3. Another user with NO runners still enforces quota holds on policy
+	// candidates that omit pool (never fails open to unmetered).
+	sam := e.user("sam", false)
+	seedFor := func(uid int64, pool string, pct, even float64) {
+		t.Helper()
+		reset := now.Add(time.Duration((1 - even/100) * float64(7*24*time.Hour)))
+		if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			uid, now.UnixMilli(), pool, "seven_day", pct, reset.UnixMilli(), "box"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedFor(sam.ID(), QuotaPoolAntigravityGemini, 95, 50) // held
+	seedFor(sam.ID(), QuotaPoolAntigravity3P, 95, 50)     // held
+	res, err := e.s.ResolveModelSelect(e.ctx, sam, ModelSelectRequest{Role: "worker", Surface: "cli"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Candidates) != 0 {
+		t.Errorf("caller with no runners got unheld candidates %+v when all pools are held", res.Candidates)
+	}
+}
+
+// Repo resolves to a uniquely matched visible project in-process so CLI
+// callers apply project autopilot limits without a second HTTP round-trip.
+func TestModelSelectResolvesProjectFromRepo(t *testing.T) {
+	e := newEnv(t)
+	e.seedWeek(QuotaPoolAntigravityGemini, 55, 50, e.clockNow())
+	e.seedWeek(QuotaPoolClaude, 10, 50, e.clockNow())
+	e.seedWeek(QuotaPoolAntigravity3P, 10, 50, e.clockNow())
+	p := e.project(e.admin, "App", "")
+	e.s.Forges = newMemForge()
+	f := e.forge("github", "", false)
+	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, p.Key, f.ID, "acme/app", false); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	if _, err := e.s.SetAutopilot(e.ctx, e.admin, p.Key, AutopilotSettingInput{Merge: true, Limits: AutopilotLimits{WeekAhead: ptrOf(1.0)}}); err != nil {
+		t.Fatal(err)
+	}
+	// Under user defaults, Gemini (5 points ahead) is still eligible.
+	// With Repo="acme/app", the project's tighter WeekAhead=1 holds Gemini.
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker"}), msClaude, ms3P, msHelium)
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/app"}), msClaude, ms3P)
+	// Unknown repo silently falls back to user limits.
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/unknown"}), msClaude, ms3P, msHelium)
 }

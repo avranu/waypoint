@@ -39,15 +39,17 @@ func wantModels(t *testing.T, res ms.ResolveResult, want ...string) {
 	}
 }
 
-// poolPolicy gives the role one claude candidate per pool, model named for it.
+// poolPolicy gives the role one candidate per pool, model named for it.
+// An empty pool uses an unmetered CLI (opencode) because metered CLIs always
+// fall back to their structural quota pool.
 func poolPolicy(role string, pools ...string) *ms.Policy {
 	var cands []ms.CandidateSpec
 	for _, p := range pools {
-		name := "m-" + p
+		cli, name := "claude", "m-"+p
 		if p == "" {
-			name = "m-free"
+			cli, name = "codex", "m-free"
 		}
-		cands = append(cands, ms.CandidateSpec{CLI: "claude", Model: name, Pool: p})
+		cands = append(cands, ms.CandidateSpec{CLI: cli, Model: name, Pool: p})
 	}
 	return &ms.Policy{Roles: map[string]ms.RoleConfig{role: {Candidates: cands}}}
 }
@@ -345,7 +347,7 @@ func TestConfined(t *testing.T) {
 		cands = append(cands, ms.CandidateSpec{CLI: cli, Model: "openllms/" + cli})
 	}
 	p := &ms.Policy{Roles: map[string]ms.RoleConfig{ms.RoleWorker: {Candidates: cands}}}
-	wantModels(t, resolve(t, ms.ResolveInput{Role: ms.RoleWorker, Policy: p, Confined: true}), "openllms/claude", "openllms/opencode")
+	wantModels(t, resolve(t, ms.ResolveInput{Role: ms.RoleWorker, Policy: p, Confined: true}), "openllms/opencode", "openllms/claude")
 
 	res := resolve(t, ms.ResolveInput{Role: ms.RoleReasoning, Confined: true, Pools: []ms.PoolState{{Pool: "antigravity:gemini", Held: true}}})
 	wantModels(t, res, "sonnet")
@@ -540,4 +542,73 @@ func TestNormalizePolicy(t *testing.T) {
 	if len(stored.Roles) != 1 {
 		t.Errorf("input was changed: %+v", stored.Roles)
 	}
+}
+
+// Base-name policy candidates match effort-suffixed catalog rows (such as agy
+// models' -high/-low rows), inheriting pool, display name, family, and
+// confinability (Audit 5933.1).
+func TestCatalogLookupMatchesEffortSuffixedCatalogEntries(t *testing.T) {
+	p := &ms.Policy{
+		Roles: map[string]ms.RoleConfig{ms.RoleWorker: {Candidates: []ms.CandidateSpec{
+			{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "claude-sonnet-5-7", Surfaces: []string{ms.SurfaceCLI}},
+			{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-preview", Surfaces: []string{ms.SurfaceCLI}},
+			{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-nova", Surfaces: []string{ms.SurfaceCLI}},
+		}}},
+		Exclusions: []ms.ExclusionRule{{Pattern: "*carbon preview*", Reason: "plan ban"}},
+	}
+	cat := ms.StaticCatalog{
+		{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "claude-sonnet-5-7-low", Pool: "antigravity:3p", Family: "claude", DisplayName: "Claude Sonnet 5.7", Surfaces: []string{ms.SurfaceCLI}, Confinable: false},
+		{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "claude-sonnet-5-7-high", Pool: "antigravity:3p", Family: "claude", DisplayName: "Claude Sonnet 5.7", Surfaces: []string{ms.SurfaceCLI}, Confinable: false},
+		{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-preview-high", Pool: "antigravity:gemini", Family: "gemini", DisplayName: "Orchestrator (Carbon Preview)", Surfaces: []string{ms.SurfaceCLI}, Confinable: false},
+		{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-5-nova-high", Pool: "antigravity:gemini", Family: "gemini", DisplayName: "Gemini 5 Nova", Surfaces: []string{ms.SurfaceCLI}, Confinable: false},
+	}
+	res := resolve(t, ms.ResolveInput{
+		Role: ms.RoleWorker, Surface: ms.SurfaceCLI, Policy: p, Catalog: cat,
+		Pools: []ms.PoolState{
+			{Pool: "antigravity:3p", Held: true},
+			{Pool: "antigravity:gemini", Headroom: 20},
+		},
+	})
+	wantModels(t, res, "gemini-5-nova")
+}
+
+// -max after codex (gpt-5.1-codex-max) is a model variant, not an effort
+// suffix, so it must not match or inherit metadata/exclusions from
+// gpt-5.1-codex (Audit 5933.3).
+func TestCodexMaxNotStrippedAsEffort(t *testing.T) {
+	p := &ms.Policy{
+		Roles: map[string]ms.RoleConfig{ms.RoleWorker: {Candidates: []ms.CandidateSpec{
+			{CLI: "codex", ProviderInstanceID: "codex", Model: "gpt-5.1-codex-max"},
+		}}},
+		Exclusions: []ms.ExclusionRule{{Pattern: "Codex Base", Reason: "base excluded"}},
+	}
+	cat := ms.StaticCatalog{
+		{CLI: "codex", ProviderInstanceID: "codex", Model: "gpt-5.1-codex", DisplayName: "Codex Base", Confinable: false},
+	}
+	res := resolve(t, ms.ResolveInput{Role: ms.RoleWorker, Policy: p, Catalog: cat})
+	wantModels(t, res, "gpt-5.1-codex-max")
+}
+
+// Policy candidates on metered CLIs that omit pool must never fail open to
+// unmetered when the caller's catalog does not contain the model (c11750).
+func TestDefaultPoolPreventsFailOpenWithoutCatalog(t *testing.T) {
+	p := &ms.Policy{
+		Roles: map[string]ms.RoleConfig{ms.RoleWorker: {Candidates: []ms.CandidateSpec{
+			{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "claude-sonnet-9-9"},
+			{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "claude-sonnet-9-9"},
+			{CLI: "antigravity", ProviderInstanceID: "antigravity", Model: "gemini-9-nova"},
+			{CLI: "cursor", ProviderInstanceID: "cursor", Model: "grok-9"},
+			{CLI: "opencode", ProviderInstanceID: "opencode", Model: "openllms/free"},
+		}}},
+	}
+	res := resolve(t, ms.ResolveInput{
+		Role: ms.RoleWorker, Policy: p,
+		Pools: []ms.PoolState{
+			{Pool: "claude", Held: true},
+			{Pool: "antigravity:3p", Held: true},
+			{Pool: "antigravity:gemini", Held: true},
+			{Pool: "cursor", Held: true},
+		},
+	})
+	wantModels(t, res, "openllms/free")
 }

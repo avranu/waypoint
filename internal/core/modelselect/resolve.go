@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 // Candidate is one model the caller may launch.
@@ -227,32 +228,82 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 		return normalize(cli) + "\x00" + normalize(provider) + "\x00" + normalize(model)
 	}
 	known := map[string]ModelEntry{}
+	knownBase := map[string]ModelEntry{}
 	byCLIModel := map[string]ModelEntry{}
 	ambiguousCLIModel := map[string]bool{}
+	byCLIModelBase := map[string]ModelEntry{}
+	ambiguousCLIModelBase := map[string]bool{}
+	mergeEntry := func(dst *ModelEntry, src ModelEntry) {
+		if dst.DisplayName == "" && src.DisplayName != "" {
+			dst.DisplayName = src.DisplayName
+		}
+		if dst.Pool == "" && src.Pool != "" {
+			dst.Pool = src.Pool
+		}
+		if dst.Family == "" && src.Family != "" {
+			dst.Family = src.Family
+		}
+	}
 	for _, m := range discovered {
 		if !onSurface(m.Surfaces) {
 			continue
 		}
 		k := key(m.CLI, m.ProviderInstanceID, m.Model)
-		if _, ok := known[k]; !ok {
+		if prev, ok := known[k]; !ok {
 			known[k] = m
+		} else {
+			mergeEntry(&prev, m)
+			known[k] = prev
 		}
+		base, _ := strength.SplitEffort(m.Model)
+		bk := key(m.CLI, m.ProviderInstanceID, base)
+		if prev, ok := knownBase[bk]; !ok {
+			knownBase[bk] = m
+		} else {
+			// Prefer an unsuffixed exact entry as the base representative while
+			// still filling any missing metadata from effort-suffixed variants.
+			if normalize(m.Model) == base && normalize(prev.Model) != base {
+				cur := m
+				mergeEntry(&cur, prev)
+				knownBase[bk] = cur
+			} else {
+				mergeEntry(&prev, m)
+				knownBase[bk] = prev
+			}
+		}
+
 		ck := key(m.CLI, "", m.Model)
 		if prev, ok := byCLIModel[ck]; !ok {
 			byCLIModel[ck] = m
 		} else if normalize(prev.ProviderInstanceID) != normalize(m.ProviderInstanceID) {
 			ambiguousCLIModel[ck] = true
+		} else {
+			mergeEntry(&prev, m)
+			byCLIModel[ck] = prev
+		}
+
+		cbk := key(m.CLI, "", base)
+		if prev, ok := byCLIModelBase[cbk]; !ok {
+			byCLIModelBase[cbk] = m
+		} else if normalize(prev.ProviderInstanceID) != normalize(m.ProviderInstanceID) {
+			ambiguousCLIModelBase[cbk] = true
+		} else {
+			mergeEntry(&prev, m)
+			byCLIModelBase[cbk] = prev
 		}
 	}
 	lookup := func(cli, provider, model string) ModelEntry {
 		if m, ok := known[key(cli, provider, model)]; ok {
 			return m
 		}
-		bare := trimEffort(normalize(model))
+		bare, _ := strength.SplitEffort(model)
 		if bare != normalize(model) {
 			if m, ok := known[key(cli, provider, bare)]; ok {
 				return m
 			}
+		}
+		if m, ok := knownBase[key(cli, provider, bare)]; ok {
+			return m
 		}
 		if normalize(provider) == "" {
 			if ck := key(cli, "", model); !ambiguousCLIModel[ck] {
@@ -265,6 +316,11 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 					if m, ok := byCLIModel[ck]; ok {
 						return m
 					}
+				}
+			}
+			if cbk := key(cli, "", bare); !ambiguousCLIModelBase[cbk] {
+				if m, ok := byCLIModelBase[cbk]; ok {
+					return m
 				}
 			}
 		}
@@ -281,7 +337,7 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 		m := lookup(c.CLI, c.ProviderInstanceID, c.Model)
 		e := ModelEntry{
 			CLI: c.CLI, ProviderInstanceID: c.ProviderInstanceID, Model: c.Model, Effort: c.Effort,
-			Pool:        cmp.Or(c.Pool, m.Pool),
+			Pool:        cmp.Or(c.Pool, m.Pool, DefaultPool(c.CLI, c.ProviderInstanceID, c.Model)),
 			Family:      familyFor(cmp.Or(c.Family, m.Family), c.Model),
 			DisplayName: cmp.Or(c.DisplayName, m.DisplayName),
 			Surfaces:    c.Surfaces,
@@ -303,6 +359,7 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 			continue
 		}
 		listed[k] = true
+		m.Pool = cmp.Or(m.Pool, DefaultPool(m.CLI, m.ProviderInstanceID, m.Model))
 		m.Family = familyFor(m.Family, m.Model)
 		out = append(out, m)
 	}
@@ -315,7 +372,6 @@ func familyFor(declared, model string) string {
 
 var (
 	modelPrefixes = []string{"t3/", "antigravity/", "antigravity-gemini/", "antigravity-claude/", "claudeagent/", "claude/", "opencode/", "cursor/", "codex/", "orcarouter/"}
-	effortSuffix  = []string{"-low", "-medium", "-high", "-xhigh", "-max"}
 	// familyWords are matched as whole tokens (matching internal/core/strength's
 	// word-boundary rules) so names like "mistral-flash-small" or "carbonated"
 	// are not misclassified.
@@ -330,15 +386,6 @@ var (
 		{familyGemini, []string{"gemini", "neon", "helium", "hydrogen", "carbon", "argon"}},
 	}
 )
-
-func trimEffort(model string) string {
-	for _, s := range effortSuffix {
-		if bare, ok := strings.CutSuffix(model, s); ok {
-			return bare
-		}
-	}
-	return model
-}
 
 // FamilyOf names the model family behind a model name, whichever CLI or
 // provider serves it: antigravity/claude-sonnet-5-5 is "claude". An OpenLLMs
@@ -356,7 +403,7 @@ func FamilyOf(model string) string {
 	if strings.HasPrefix(m, familyOpenLLMs+"/") {
 		return familyOpenLLMs
 	}
-	m = trimEffort(m)
+	m, _ = strength.SplitEffort(m)
 	if m == "flash" {
 		return familyGemini
 	}

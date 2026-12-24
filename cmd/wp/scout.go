@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -895,7 +897,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		}
 		if rl {
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if scoutSetupFailure(stderrTail.String(), cause) {
+		} else if cliFailedBeforeWork(cause, tokenUse{}, drv.calls.Total(), "", nil) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		return resp, cause
@@ -918,7 +920,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 			resp.RateLimited = true
 			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if scoutSetupFailure(stderrTail.String(), ferr) {
+		} else if cliFailedBeforeWork(runErr, tokens, drv.calls.Total(), answer, structured) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		if runErr != nil && stderrTail.String() != "" {
@@ -933,7 +935,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 			resp.RateLimited = true
 			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if scoutSetupFailure(stderrTail.String(), runErr) {
+		} else if cliFailedBeforeWork(runErr, tokens, drv.calls.Total(), answer, structured) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		return resp, fmt.Errorf("%s exited with error: %w (%s)", bin, runErr, excerpt(stderrTail.String(), 200))
@@ -942,34 +944,15 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	return resp, nil
 }
 
-var scoutSetupPhrases = []string{
-	"not logged in",
-	"authentication required",
-	"authentication_error",
-	"please login",
-	"please log in",
-	"please run /login",
-	"unauthorized",
-	"invalid api key",
-	"invalid x-api-key",
-	"missing api key",
-	"openllms configuration",
-	"executable file not found",
-}
-
-// scoutSetupFailure says whether a failed CLI reported that it can't work as
-// set up. text is its stderr, never the model's answer.
-func scoutSetupFailure(text string, cause error) bool {
-	low := strings.ToLower(text)
-	if cause != nil {
-		low += "\n" + strings.ToLower(cause.Error())
-	}
-	for _, p := range scoutSetupPhrases {
-		if strings.Contains(low, p) {
-			return true
-		}
-	}
-	return false
+// cliFailedBeforeWork reports whether a CLI process exited with an error
+// before producing any model work (zero tool calls, zero tokens, zero output).
+// Such startup, auth, or configuration failures fail over to a cross-provider
+// fallback without brittle stderr prose matching (WP-2722).
+func cliFailedBeforeWork(runErr error, tokens tokenUse, toolCalls int, answer string, structured json.RawMessage) bool {
+	return runErr != nil &&
+		toolCalls == 0 &&
+		tokens.Input == 0 && tokens.Output == 0 && tokens.CacheRead == 0 && tokens.CostUSD == 0 &&
+		len(structured) == 0 && strings.TrimSpace(answer) == ""
 }
 
 func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) scout.TokenUsage {
@@ -1085,10 +1068,7 @@ func (c *cli) scoutParentSession(cwd string) string {
 
 // Auto-routing: which models to scout with when none were named (WP-2722).
 
-var (
-	scoutRouteTimeout   = 2 * time.Second
-	scoutProjectTimeout = 500 * time.Millisecond
-)
+var scoutRouteTimeout = 2 * time.Second
 
 const (
 	scoutRouteCacheTTL  = 10 * time.Minute
@@ -1154,9 +1134,9 @@ func scoutLocalReady(ctx context.Context, m scout.ModelSpec, confine bool) bool 
 }
 
 // routeScout picks the scout model and a fallback on another CLI (nil when
-// there is none): from the server's candidates when the server answered (never
-// overriding a server hold with local defaults), else its recent answer, then
-// what is set up here.
+// there is none): from the server's candidates when the server (or a fresh
+// cached server response for this exact scope and token) answered — never
+// overriding a server hold with local defaults — else what is set up here.
 func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.ModelSpec, fallback *scout.ModelSpec, err error) {
 	var picked []scout.ModelSpec
 	// add takes the first usable model, then the first on another CLI.
@@ -1174,16 +1154,16 @@ func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.Model
 			}
 		}
 	}
-	specs, serverAnswered := c.scoutRouteCandidates(confine)
+	specs, authoritative := c.scoutRouteCandidates(confine)
 	add(specs...)
-	if !serverAnswered {
-		// Only when the server couldn't be reached (or isn't configured) do
-		// local defaults back up a missing/stale cache or supply a second CLI.
+	if !authoritative {
+		// Only when no server is configured, or the server could not be reached
+		// with no fresh cache for this scope, fall back to local defaults.
 		add("opencode/"+scout.DefaultOpenLLMsDeepSeekModel, "claude/haiku")
 	}
 	switch len(picked) {
 	case 0:
-		if serverAnswered {
+		if authoritative {
 			return scout.ModelSpec{}, nil, errors.New("no eligible scout model from the server can run on this machine (configure another CLI or override with --models)")
 		}
 		return scout.ModelSpec{}, nil, errors.New("no scout model can run here: sign in to claude, or install opencode and configure OpenLLMs (or name one with --models)")
@@ -1193,82 +1173,65 @@ func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.Model
 	return picked[0], &picked[1], nil
 }
 
-// scoutRouteCandidates asks the server for scout candidates (returning
-// serverAnswered=true whenever the server gave a valid JSON response, even an
-// empty one when all pools are held), or falls back to the last cached answer
-// within scoutRouteCacheTTL when the server can't be reached.
-func (c *cli) scoutRouteCandidates(confine bool) (specs []string, serverAnswered bool) {
+// scoutRouteCandidates asks the server for scout candidates in a single
+// request (passing local project or repo so project limits apply server-side),
+// caching every valid JSON response — including an empty list when all pools
+// are held — keyed by server, auth token fingerprint, confinement, and local
+// scope. authoritative is true for both a live answer and a fresh cache hit.
+func (c *cli) scoutRouteCandidates(confine bool) (specs []string, authoritative bool) {
 	if c.server() == "" {
 		return nil, false
 	}
-	// Give optional project lookup its own short budget so a slow
-	// /api/v1/projects call never eats the resolve call's timeout.
-	pctx, pcancel := context.WithTimeout(context.Background(), scoutProjectTimeout)
-	project := c.scoutRouteProject(pctx)
-	pcancel()
-
+	project, repo := c.scoutRouteLocalScope()
 	q := url.Values{"role": {"scout"}, "surface": {"cli"}, "confined": {strconv.FormatBool(confine)}}
 	if project != "" {
 		q.Set("project", project)
+	} else if repo != "" {
+		q.Set("repo", repo)
 	}
-	// An answer is only good for the server and project that gave it.
-	key := fmt.Sprintf("confined=%t project=%s server=%s", confine, project, c.server())
+	key := fmt.Sprintf("confined=%t project=%s repo=%s server=%s auth=%s", confine, project, repo, c.server(), c.scoutRouteAuthKey())
 
 	ctx, cancel := context.WithTimeout(context.Background(), scoutRouteTimeout)
 	defer cancel()
 	var resp scoutRouteResponse
 	raw, err := c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
 	if err == nil && json.Unmarshal(raw, &resp) == nil {
-		serverAnswered = true
-		if len(resp.Candidates) > 0 {
-			writeScoutRouteCache(key, resp)
-		}
+		authoritative = true
+		writeScoutRouteCache(key, resp)
 	} else {
-		resp = scoutRouteResponse{}
 		entries := readScoutRouteCache()
 		if e, ok := entries[key]; ok && time.Since(e.CachedAt) < scoutRouteCacheTTL {
 			resp = e.Response
-		} else if project == "" {
-			// When offline inside a repo, scoutRouteProject can't ask the
-			// server which project owns the repo; reuse the newest fresh entry
-			// for the same confinement mode and server.
-			prefix := fmt.Sprintf("confined=%t project=", confine)
-			suffix := fmt.Sprintf(" server=%s", c.server())
-			var newest time.Time
-			for k, e := range entries {
-				if strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) && time.Since(e.CachedAt) < scoutRouteCacheTTL && e.CachedAt.After(newest) {
-					newest = e.CachedAt
-					resp = e.Response
-				}
-			}
+			authoritative = true
 		}
 	}
 	for _, cand := range resp.Candidates {
 		specs = append(specs, cand.CLI+"/"+cand.Model)
 	}
-	return specs, serverAnswered
+	return specs, authoritative
 }
 
-// scoutRouteProject is the project the work here belongs to, "" when that
-// isn't plain: routing works without one, so nothing about it fails.
-func (c *cli) scoutRouteProject(ctx context.Context) string {
-	ref := os.Getenv("WAYPOINT_PROJECT")
-	if ref != "" {
-		return ref
+// scoutRouteLocalScope returns the local project key or git repo slug without
+// any network call, so online resolution and offline cache lookup share one
+// deterministic scope key.
+func (c *cli) scoutRouteLocalScope() (project, repo string) {
+	if ref := strings.TrimSpace(os.Getenv("WAYPOINT_PROJECT")); ref != "" {
+		return ref, ""
 	}
-	repo, inRepo := gitRepoHere()
+	r, inRepo := gitRepoHere()
 	if !inRepo {
-		return c.cfg.Project
+		return strings.TrimSpace(c.cfg.Project), ""
 	}
-	if repo == "" {
-		return ""
+	return "", r
+}
+
+func (c *cli) scoutRouteAuthKey() string {
+	tok := strings.TrimSpace(c.token())
+	if tok == "" {
+		return "anon"
 	}
-	raw, err := c.callCtx(ctx, "GET", "/api/v1/projects?repo="+url.QueryEscape(repo), nil)
-	var ps []scopeProject
-	if err != nil || json.Unmarshal(raw, &ps) != nil || len(ps) != 1 || ps[0].MatchedBy == "" {
-		return ""
-	}
-	return ps[0].Key
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:8])
 }
 
 func scoutRouteCachePath() (string, error) {

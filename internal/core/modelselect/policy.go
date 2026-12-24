@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -38,6 +39,7 @@ const (
 	cliClaude      = "claude"
 	cliOpenCode    = "opencode"
 	cliAntigravity = "antigravity"
+	cliCursor      = "cursor"
 	providerClaude = "claudeAgent"
 )
 
@@ -46,6 +48,7 @@ const (
 	poolClaude            = "claude"
 	poolAntigravityGemini = "antigravity:gemini"
 	poolAntigravity3P     = "antigravity:3p"
+	poolCursor            = "cursor"
 )
 
 const (
@@ -297,7 +300,7 @@ func IsExcluded(policy Policy, entry ModelEntry) (bool, string) {
 func matchKeys(e ModelEntry) []string {
 	cli, provider, pool := normalize(e.CLI), normalize(e.ProviderInstanceID), normalize(e.Pool)
 	models := []string{normalize(e.Model)}
-	if bare := trimEffort(models[0]); bare != models[0] {
+	if bare, _ := strength.SplitEffort(models[0]); bare != models[0] {
 		models = append(models, bare)
 	}
 	keys := []string{cli, provider, pool, normalize(e.DisplayName)}
@@ -310,6 +313,29 @@ func matchKeys(e ModelEntry) []string {
 		}
 	}
 	return slices.DeleteFunc(keys, func(k string) bool { return k == "" })
+}
+
+// DefaultPool returns the canonical quota pool for a known metered CLI/provider
+// and model, or "" for unmetered CLIs (such as opencode or codex) or when an
+// antigravity model is empty (antigravity splits between gemini and 3p by model).
+func DefaultPool(cli, provider, model string) string {
+	c, p := normalize(cli), normalize(provider)
+	switch {
+	case c == cliClaude || p == normalize(providerClaude):
+		return poolClaude
+	case c == cliCursor || p == cliCursor:
+		return poolCursor
+	case c == cliAntigravity || p == cliAntigravity:
+		m := normalize(model)
+		if m == "" {
+			return ""
+		}
+		if fam := FamilyOf(m); fam == familyClaude || fam == familyOpenAI {
+			return poolAntigravity3P
+		}
+		return poolAntigravityGemini
+	}
+	return ""
 }
 
 // glob matches s against pattern, where "*" stands for any run of characters.

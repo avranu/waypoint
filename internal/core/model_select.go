@@ -41,6 +41,9 @@ type ModelSelectRequest struct {
 	// Project, when given, is the project whose autopilot limits apply on top
 	// of the person's own; the caller needs to be able to see it.
 	Project string
+	// Repo, when Project is empty, resolves to a uniquely matched visible
+	// project so callers inside a checkout apply project limits in one request.
+	Repo string
 	// Confined keeps only models whose CLI can be confined.
 	Confined bool
 	// ParentModel's family is softly deprioritized for a cross-family opinion
@@ -204,14 +207,14 @@ func (s *Service) modelSelectCatalog(ctx context.Context, uid int64) (modelselec
 				if err != nil {
 					continue
 				}
-				pool := cmp(spec.QuotaPool, quotaPoolForCLI(spec.CLI, spec.Model))
+				pool := cmp(spec.QuotaPool, modelselect.DefaultPool(spec.CLI, spec.Provider, spec.Model))
 				addEntry(modelselect.ModelEntry{
 					CLI:                spec.CLI,
 					ProviderInstanceID: spec.Provider,
 					Model:              spec.Model,
 					Pool:               pool,
 					Family:             modelselect.FamilyOf(spec.Model),
-					DisplayName:        cmp(strings.TrimSpace(dm.Label), spec.Model),
+					DisplayName:        strings.TrimSpace(dm.Label),
 					Surfaces:           []string{modelselect.SurfaceT3},
 					Confinable:         modelselect.DefaultConfinable(spec.CLI),
 				})
@@ -233,17 +236,14 @@ func (s *Service) modelSelectCatalog(ctx context.Context, uid int64) (modelselec
 				if cliName == claudeCLI {
 					provider = "claudeAgent"
 				}
-				pool := quotaPoolForCLI(cliName, model)
-				if cliName == assessorCLI {
-					pool = quotaPoolForT3(assessorCLI, model)
-				}
+				pool := modelselect.DefaultPool(cliName, provider, model)
 				addEntry(modelselect.ModelEntry{
 					CLI:                cliName,
 					ProviderInstanceID: provider,
 					Model:              model,
 					Pool:               pool,
 					Family:             modelselect.FamilyOf(model),
-					DisplayName:        cmp(strings.TrimSpace(dm.Label), model),
+					DisplayName:        strings.TrimSpace(dm.Label),
 					Surfaces:           []string{modelselect.SurfaceCLI},
 					Confinable:         modelselect.DefaultConfinable(cliName),
 				})
@@ -264,7 +264,7 @@ func (s *Service) modelSelectCatalog(ctx context.Context, uid int64) (modelselec
 		if provider == "" && spec.CLI == "claude" {
 			provider = "claudeAgent" // Claude Code in tmux runs under the same instance
 		}
-		pool := cmp(spec.QuotaPool, quotaPoolForCLI(spec.CLI, spec.Model))
+		pool := cmp(spec.QuotaPool, modelselect.DefaultPool(spec.CLI, provider, spec.Model))
 		addEntry(modelselect.ModelEntry{
 			CLI: spec.CLI, ProviderInstanceID: provider, Model: spec.Model, Pool: pool,
 			Family: modelselect.FamilyOf(spec.Model), DisplayName: label,
@@ -295,6 +295,7 @@ func modelSelectPools(policy modelselect.Policy, catalog modelselect.StaticCatal
 	for _, cfg := range policy.Roles {
 		for _, c := range cfg.Candidates {
 			add(c.Pool)
+			add(modelselect.DefaultPool(c.CLI, c.ProviderInstanceID, c.Model))
 		}
 	}
 	for _, m := range catalog {
@@ -357,6 +358,10 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 			return nil, err
 		}
 		projectID = p.ID
+	} else if repo := strings.TrimSpace(req.Repo); repo != "" {
+		if ps, err := s.FindProjects(ctx, actor, repo, true); err == nil && len(ps) == 1 && ps[0].MatchedBy != "" {
+			projectID = ps[0].ID
+		}
 	}
 	uid, now := actor.ID(), s.now()
 
@@ -475,7 +480,7 @@ func (s *Service) inFlightQuotaPools(ctx context.Context, uid int64, now time.Ti
 			rows.Close()
 			return nil, err
 		}
-		if pool := quotaPoolForCLI(cmp(cliName, claudeCLI), model); pool != "" {
+		if pool := modelselect.DefaultPool(cmp(cliName, claudeCLI), "", model); pool != "" {
 			counts[pool]++
 		}
 	}
@@ -501,7 +506,7 @@ func (s *Service) inFlightQuotaPools(ctx context.Context, uid int64, now time.Ti
 			Model string `json:"model"`
 		}
 		_ = json.Unmarshal([]byte(rawInput), &in)
-		if pool := quotaPoolForCLI(cliName, in.Model); pool != "" {
+		if pool := modelselect.DefaultPool(cliName, "", in.Model); pool != "" {
 			counts[pool]++
 		}
 	}

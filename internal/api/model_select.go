@@ -30,7 +30,7 @@ type modelSelectResolveResponse struct {
 func (s *Server) resolveModelSelect(w http.ResponseWriter, r *http.Request) (any, error) {
 	v := r.URL.Query()
 	req := core.ModelSelectRequest{
-		Role: v.Get("role"), Surface: v.Get("surface"), Project: v.Get("project"),
+		Role: v.Get("role"), Surface: v.Get("surface"), Project: v.Get("project"), Repo: v.Get("repo"),
 		ParentModel: v.Get("parent_model"), ExcludeFamily: v.Get("exclude_family"),
 	}
 	if req.Role == "" {
