@@ -3274,6 +3274,76 @@ func TestGuardFetchAndFindFlowIntoNestedInput(t *testing.T) {
 		{`find . -name '*.tmp' -delete`, ""},
 		{`find . -name '.*.swp' -delete`, ""},
 		{`find . -size +10M -delete`, ""},
+
+		// Audit #5937 (5937.1): fetch state carried through substitutions,
+		// output process substitutions >(...), and expanding heredocs.
+		{`echo "$(` + fetch + `)" | sh`, ruleWebCode},
+		{`{ echo "$(` + fetch + `)"; true; } | sh`, ruleWebCode},
+		{fetch + ` | tee >(sh)`, ruleWebCode},
+		{fetch + ` > >(sh)`, ruleWebCode},
+		{`tee >(sh) < <(` + fetch + `)`, ruleWebCode},
+		{`{ echo "$(` + fetch + `)"; } > >(sh)`, ruleWebCode},
+		{`{ cat; } < <(` + fetch + `) > >(sh)`, ruleWebCode},
+		{fetch + ` | tee >(cat | sh)`, ruleWebCode},
+		{"sh <<EOF\n$(" + fetch + ")\nEOF", ruleWebCode},
+		{"sh <<-EOF\n\t$(" + fetch + ")\nEOF", ruleWebCode},
+		{"sh <<EOF\necho $(" + fetch + ")\nEOF", ruleWebCode},
+		{"sh <<'EOF'\n$(" + fetch + ")\nEOF", ruleWebCode},
+		{"cat <<EOF | sh\n$(" + fetch + ")\nEOF", ruleWebCode},
+		{"{ sh; } <<EOF\n$(" + fetch + ")\nEOF", ruleWebCode},
+		{"python3 <<EOF\n$(" + fetch + ")\nEOF", ruleWebCode},
+		{`echo "$(` + fetch + `)" | python3 -m json.tool`, ""},
+		{fetch + ` | tee >(cat > /tmp/out.sh)`, ""},
+		{"python3 -m json.tool <<EOF\n$(" + fetch + ")\nEOF", ""},
+		{"sh <<'EOF'\necho \"$(" + fetch + ")\"\nEOF", ""},
+		{"sh <<EOF\n\\$(" + fetch + ")\nEOF", ""},
+
+		// Audit #5937 (5937.3): locally piped code inside bash -c / wp --check
+		// does not inherit outer fetched stdin over its own inner pipe.
+		{fetch + ` | bash -c 'echo "print(1)" | python3'`, ""},
+		{fetch + ` | bash -c 'echo hi | sh'`, ""},
+		{fetch + ` | wp ship --check 'echo "print(1)" | python3'`, ""},
+		{fetch + ` | wp ship --check 'echo hi | sh'`, ""},
+		{fetch + ` | bash -c 'echo "$(date)" | sh'`, ""},
+		{fetch + ` | bash -c 'echo hi' | sh`, ""},
+		{fetch + ` | bash -c 'cat' | sh`, ruleWebCode},
+		{fetch + ` | bash -c 'echo "$(cat)" | sh'`, ruleWebCode},
+		{fetch + ` | bash -c 'true; sh'`, ruleWebCode},
+
+		// Audit #5937 (5937.4): nested shell wrappers inside substitutions
+		// propagate fetch output without a duplicate shallow AST walker.
+		{`sh < <(bash -c '` + fetch + `')`, ruleWebCode},
+		{`sh <<< "$(bash -c '` + fetch + `')"`, ruleWebCode},
+		{`sh -c "$(bash -c '` + fetch + `')"`, ruleWebCode},
+		{`eval "$(bash -c '` + fetch + `')"`, ruleWebCode},
+		{`wp ship --check "$(bash -c '` + fetch + `')"`, ruleWebCode},
+		{`{ sh; } < <(bash -c '` + fetch + `')`, ruleWebCode},
+		{`bash -c '` + fetch + `' | sh`, ruleWebCode},
+		{`eval '` + fetch + `' | sh`, ruleWebCode},
+		{"sh <<EOF\n$(bash -c '" + fetch + "')\nEOF", ruleWebCode},
+
+		// Audit #5937 (5937.2): fail-closed boolean find expression evaluator
+		// catches -o/, widening, -false, pre-filter actions, and glob tautologies.
+		{`find . \( -name '*.tmp' -o -name '*' \) -delete`, ruleGuard},
+		{`find . -false -o -delete`, ruleGuard},
+		{`find . -name '*.tmp' -o -delete`, ruleGuard},
+		{`find . -name '*.tmp' , -delete`, ruleGuard},
+		{`find . -delete -name '*.tmp'`, ruleGuard},
+		{`find . -print0 -name '*.tmp' | xargs -0 rm -rf`, ruleGuard},
+		{`find . -exec rm -rf {} + -name '*.tmp'`, ruleGuard},
+		{`find . -path ./.git -prune -o -delete`, ruleGuard},
+		{`find . -name '[a-z]*' -delete`, ruleGuard},
+		{`find . -name '*.*' -delete`, ruleGuard},
+		{`find . -size -100G -delete`, ruleGuard},
+		{`find . -mtime -99999 -delete`, ruleGuard},
+		{`find . \( -name '*.tmp' -o -name '*.bak' \) -delete`, ""},
+		{`find . -path ./node_modules -prune -o -name '*.tmp' -delete`, ""},
+		{`find . -mtime +7 -delete`, ""},
+		{`find . -empty -delete`, ""},
+		// Process substitution and heredoc find propagation siblings.
+		{`find ~/.claude | tee >(xargs rm -rf)`, ruleGuard},
+		{`find ~/.claude > >(xargs rm -rf)`, ruleGuard},
+		{"xargs rm -rf <<EOF\n$(find ~/.claude)\nEOF", ruleGuard},
 	} {
 		g := *g0
 		g.dir = g.site.cwd

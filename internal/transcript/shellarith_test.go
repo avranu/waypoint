@@ -197,3 +197,33 @@ func TestShellGroupChainFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestShellSubKindsAndExpandingHeredocs(t *testing.T) {
+	cmds := ParseShell(`tee >(sh) < <(curl http://127.0.0.1:8080/x)`)
+	if len(cmds) != 1 || len(cmds[0].Subs) != 2 {
+		t.Fatalf("got %d cmds / %d subs, want 1 / 2", len(cmds), len(cmds[0].Subs))
+	}
+	if cmds[0].SubKind(0) != ShellSubOut || cmds[0].SubKind(1) != ShellSubNormal {
+		t.Errorf("SubKinds = [%v, %v], want [Out, Normal]", cmds[0].SubKind(0), cmds[0].SubKind(1))
+	}
+
+	unquoted := ParseShell("sh <<EOF\n$(curl http://127.0.0.1:8080/x)\nEOF")
+	if len(unquoted) != 1 || len(unquoted[0].Subs) != 1 || unquoted[0].SubKind(0) != ShellSubHeredoc {
+		t.Fatalf("unquoted heredoc: cmds=%d subs=%d kind=%v, want 1 / 1 / Heredoc", len(unquoted), len(unquoted[0].Subs), unquoted[0].SubKind(0))
+	}
+
+	quoted := ParseShell("sh <<'EOF'\n$(curl http://127.0.0.1:8080/x)\nEOF")
+	if len(quoted) != 1 || len(quoted[0].Subs) != 0 {
+		t.Fatalf("quoted heredoc: cmds=%d subs=%d, want 1 / 0", len(quoted), len(quoted[0].Subs))
+	}
+
+	escaped := ParseShell("sh <<EOF\n\\$(curl http://127.0.0.1:8080/x)\nEOF")
+	if len(escaped) != 1 || len(escaped[0].Subs) != 0 {
+		t.Fatalf("escaped heredoc: cmds=%d subs=%d, want 1 / 0", len(escaped), len(escaped[0].Subs))
+	}
+
+	groupHeredoc := ParseShell("{ sh; } <<EOF\n$(curl http://127.0.0.1:8080/x)\nEOF")
+	if len(groupHeredoc) != 2 || len(groupHeredoc[1].Subs) != 1 || groupHeredoc[1].SubKind(0) != ShellSubHeredoc {
+		t.Fatalf("group heredoc: got %d cmds, trailing subs=%d", len(groupHeredoc), len(groupHeredoc[len(groupHeredoc)-1].Subs))
+	}
+}

@@ -65,6 +65,7 @@ type guard struct {
 	argFoundID    int           // 1-based foundSource ID for positional params ($@, $1, `for f; do`)
 	pipeFinds     []int         // incoming piped find source IDs for the current command
 	subFinds      []int         // find source IDs emitted by c.Subs for the current command
+	subFetched    bool          // a substitution of the current command emitted fetched output
 	foundDepth    int           // recursion guard for nested foundSource resolution
 }
 
@@ -173,17 +174,57 @@ func appendUniqueInts(dst []int, src ...int) []int {
 	return dst
 }
 
+// scriptOutput summarizes tainted stdout emitted by a script or command:
+// whether it may contain downloaded web content and which find sources' paths
+// it may have printed.
+type scriptOutput struct {
+	fetched bool
+	finds   []int
+}
+
+func (o *scriptOutput) merge(other scriptOutput) {
+	if other.fetched {
+		o.fetched = true
+	}
+	if len(other.finds) > 0 {
+		o.finds = appendUniqueInts(o.finds, other.finds...)
+	}
+}
+
+func hasSubKind(c *guardCmd, kind guardSubKind) bool {
+	for i := range c.Subs {
+		if c.SubKind(i) == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// stdinIgnoringCmds are builtins and utilities that never read standard input
+// and therefore do not forward an incoming pipe or inherited stdin to stdout.
+var stdinIgnoringCmds = map[string]bool{
+	"echo": true, "printf": true, "true": true, "false": true, ":": true,
+	"date": true, "pwd": true, "id": true, "uname": true, "whoami": true,
+	"hostname": true, "basename": true, "dirname": true, "realpath": true,
+	"readlink": true, "seq": true, "mktemp": true, "ls": true,
+	"cd": true, "pushd": true, "popd": true, "export": true, "unset": true,
+	"local": true, "declare": true, "typeset": true, "readonly": true,
+	"shift": true, "test": true, "[": true, "[[": true,
+}
+
+func ignoresStdin(name string) bool { return stdinIgnoringCmds[name] }
+
 // script checks a list of simple commands.
 func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 	h, _ := g.scriptOut(cmds, depth, false, nil)
 	return h
 }
 
-// scriptOut checks cmds with optional incoming piped fetch/find state and
-// returns any guard hit along with find source IDs emitted to stdout.
-func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []int) (*guardHit, []int) {
+// scriptOut checks cmds with optional incoming stdin fetch/find state and
+// returns any guard hit along with the tainted stdout summary.
+func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []int) (*guardHit, scriptOutput) {
 	if depth > guardMaxDepth {
-		return hit(ruleGuard, "shell nesting too deep for the guard to read", "…"), nil
+		return hit(ruleGuard, "shell nesting too deep for the guard to read", "…"), scriptOutput{}
 	}
 	// Never inherit a caller's per-command argVars snapshot into a nested
 	// script (such as `eval` executing parsed commands in the current shell).
@@ -215,9 +256,9 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 	}
 	fetch := false
 	var pipeFinds []int
-	var allOutFinds []int
+	var allOut scriptOutput
 	var checkedSubs map[int]bool
-	leaveGroups := func(target *guardGroup) {
+	leaveGroups := func(target *guardGroup) (leftFetch bool, leftFinds []int) {
 		for len(stack) > 0 && !inGroup(target, stack[len(stack)-1].group) {
 			f := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
@@ -228,31 +269,35 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				g.dir, g.lost, g.vars = f.dir, f.lost, f.vars
 				g.installedDirs = mergeDirSet(f.installedDirs, g.installedDirs)
 			}
-			// Any fetch inside a compound command writes to the group's stdout,
-			// so a trailing command like `{ curl URL; true; } | sh` or
-			// `(curl URL; true) | sh` still pipes fetched content.
+			// Any fetch or find output inside a compound command writes to the
+			// group's stdout, so `{ curl URL; true; } | sh` still pipes it.
 			if f.outFetched {
 				fetch = true
+				leftFetch = true
+				allOut.fetched = true
 				if len(stack) > 0 {
 					stack[len(stack)-1].outFetched = true
 				}
 			}
 			if len(f.outFinds) > 0 {
 				pipeFinds = appendUniqueInts(pipeFinds, f.outFinds...)
+				leftFinds = appendUniqueInts(leftFinds, f.outFinds...)
+				allOut.finds = appendUniqueInts(allOut.finds, f.outFinds...)
 				if len(stack) > 0 {
 					stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, f.outFinds...)
 				}
 			}
 		}
+		return leftFetch, leftFinds
 	}
-	defer leaveGroups(nil)
+	defer func() { _, _ = leaveGroups(nil) }()
 
 	var pipeInstalledDirs map[string]bool
 	for i, c := range cmds {
 		// Leave finished groups before applying the `;`/`||`/`&&`/`|` boundary,
 		// and enter new groups after it so `;`/`||` resets installedDirs before
 		// the new group's frame snapshots it (preventing stale resurrection).
-		leaveGroups(c.Group)
+		leftFetch, leftFinds := leaveGroups(c.Group)
 		var top *guardGroup
 		if len(stack) > 0 {
 			top = stack[len(stack)-1].group
@@ -290,49 +335,57 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		}
 		for j := len(toPush) - 1; j >= 0; j-- {
 			grp := toPush[j]
-			grpInFetch := incomingFetch
+			// Exact POSIX fd-0 inheritance for compound groups: a trailing
+			// redirect overrides; otherwise PipeIn takes the pipe; otherwise
+			// inherit from the enclosing group or script.
+			var grpInFetch bool
 			var grpInFinds []int
-			if len(incomingFinds) > 0 {
-				grpInFinds = appendUniqueInts(grpInFinds, incomingFinds...)
-			}
-			if len(stack) > 0 {
+			switch {
+			case grp.PipeIn:
+				grpInFetch = incomingFetch
+				grpInFinds = appendUniqueInts(nil, incomingFinds...)
+			case len(stack) > 0:
 				parent := stack[len(stack)-1]
-				grpInFetch = grpInFetch || parent.inFetched
-				if len(parent.inFinds) > 0 {
-					grpInFinds = appendUniqueInts(grpInFinds, parent.inFinds...)
-				}
+				grpInFetch = parent.inFetched
+				grpInFinds = appendUniqueInts(nil, parent.inFinds...)
+			default:
+				grpInFetch = inFetch
+				grpInFinds = appendUniqueInts(nil, inFinds...)
 			}
-			// Check for a trailing input redirect on this compound command
-			// (e.g. `while read -r f; do ...; done < <(find ...)` or
-			// `{ sh; } < <(curl ...)`).
+			// Check for a trailing input redirect or heredoc on this compound
+			// command (e.g. `while read -r f; do ...; done < <(find ...)`,
+			// `{ sh; } < <(curl ...)`, `{ sh; } <<EOF`).
 			k := i + 1
 			for k < len(cmds) && inGroup(cmds[k].Group, grp) {
 				k++
 			}
-			if k < len(cmds) && !checkedSubs[k] && len(cmds[k].Words) == 0 && cmds[k].RedirIn && len(cmds[k].Subs) > 0 &&
-				cmds[k].Group == grp.Parent {
+			if k < len(cmds) && !checkedSubs[k] && len(cmds[k].Words) == 0 && cmds[k].Group == grp.Parent &&
+				(cmds[k].RedirIn || cmds[k].Heredoc != "" || hasSubKind(cmds[k], subHeredoc)) {
 				if checkedSubs == nil {
 					checkedSubs = map[int]bool{}
 				}
 				checkedSubs[k] = true
-				for _, sub := range cmds[k].Subs {
-					if g.hasFetcher(sub) {
+				grpInFetch = false
+				grpInFinds = nil
+				for idx, sub := range cmds[k].Subs {
+					if cmds[k].SubKind(idx) == subOut {
+						continue
+					}
+					h, out := g.childOut(sub, depth+1)
+					if h != nil {
+						return h, scriptOutput{}
+					}
+					if out.fetched {
 						grpInFetch = true
 					}
-					h, finds := g.childOut(sub, depth+1)
-					if h != nil {
-						return h, nil
-					}
-					grpInFinds = appendUniqueInts(grpInFinds, finds...)
+					grpInFinds = appendUniqueInts(grpInFinds, out.finds...)
 				}
 			}
 			frame := groupFrame{
-				group:      grp,
-				subshell:   grp.Subshell || grp.PipeIn || grp.PipeOut,
-				inFetched:  grpInFetch,
-				outFetched: grpInFetch,
-				inFinds:    grpInFinds,
-				outFinds:   append([]int(nil), grpInFinds...),
+				group:     grp,
+				subshell:  grp.Subshell || grp.PipeIn || grp.PipeOut,
+				inFetched: grpInFetch,
+				inFinds:   grpInFinds,
 			}
 			if frame.subshell {
 				frame.dir, frame.lost = g.dir, g.lost
@@ -341,35 +394,72 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 			}
 			stack = append(stack, frame)
 		}
-		var subFinds []int
+		// Exact POSIX fd-0 inheritance for this simple command: own stdin
+		// redirect/heredoc overrides; else incoming pipe; else enclosing group
+		// or script stdin.
+		hasOwnStdin := c.RedirIn || c.Heredoc != "" || hasSubKind(c, subHeredoc)
+		var inheritedFetch bool
+		var inheritedFinds []int
+		switch {
+		case c.PipeIn:
+			inheritedFetch = fetch
+			inheritedFinds = appendUniqueInts(nil, pipeFinds...)
+		case len(stack) > 0:
+			inheritedFetch = stack[len(stack)-1].inFetched
+			inheritedFinds = appendUniqueInts(nil, stack[len(stack)-1].inFinds...)
+		default:
+			inheritedFetch = inFetch
+			inheritedFinds = appendUniqueInts(nil, inFinds...)
+		}
+		var baseInFetch bool
+		var baseInFinds []int
+		if !hasOwnStdin {
+			baseInFetch = inheritedFetch
+			baseInFinds = inheritedFinds
+		}
+		var subFetched, heredocFetched bool
+		var subFinds, heredocFinds []int
 		if !checkedSubs[i] {
-			for _, sub := range c.Subs {
-				h, finds := g.childOut(sub, depth+1)
-				if h != nil {
-					return h, nil
+			for idx, sub := range c.Subs {
+				kind := c.SubKind(idx)
+				if kind == subOut {
+					continue
 				}
-				subFinds = appendUniqueInts(subFinds, finds...)
+				subInFetch, subInFinds := baseInFetch, baseInFinds
+				if kind == subHeredoc {
+					subInFetch, subInFinds = inheritedFetch, inheritedFinds
+				}
+				h, out := g.childIn(sub, depth+1, subInFetch, subInFinds)
+				if h != nil {
+					return h, scriptOutput{}
+				}
+				if kind == subHeredoc {
+					if out.fetched {
+						heredocFetched = true
+					}
+					heredocFinds = appendUniqueInts(heredocFinds, out.finds...)
+				} else {
+					if out.fetched {
+						subFetched = true
+					}
+					subFinds = appendUniqueInts(subFinds, out.finds...)
+				}
 			}
 		}
-		// A redirect may feed stdin a download: sh < <(curl …), sh <<< "$(curl …)".
-		stdinFetch := c.RedirIn && slices.ContainsFunc(c.Subs, g.hasFetcher)
-		activeFetch := inFetch || (fetch && c.PipeIn) || stdinFetch
-		if len(stack) > 0 && stack[len(stack)-1].inFetched {
-			activeFetch = true
+		// A redirect or expanding heredoc may feed stdin a download:
+		// sh < <(curl …), sh <<< "$(curl …)", sh <<EOF\n$(curl …)\nEOF.
+		stdinFetch := (c.RedirIn && subFetched) || heredocFetched
+		activeFetch := baseInFetch || stdinFetch
+		allSubFinds := appendUniqueInts(append([]int(nil), subFinds...), heredocFinds...)
+		activeFinds := append([]int(nil), baseInFinds...)
+		if c.RedirIn && len(subFinds) > 0 {
+			activeFinds = appendUniqueInts(activeFinds, subFinds...)
 		}
-		var activeFinds []int
-		if len(inFinds) > 0 {
-			activeFinds = appendUniqueInts(activeFinds, inFinds...)
+		if len(heredocFinds) > 0 {
+			activeFinds = appendUniqueInts(activeFinds, heredocFinds...)
 		}
-		if c.PipeIn && len(pipeFinds) > 0 {
-			activeFinds = appendUniqueInts(activeFinds, pipeFinds...)
-		}
-		if len(stack) > 0 && len(stack[len(stack)-1].inFinds) > 0 {
-			activeFinds = appendUniqueInts(activeFinds, stack[len(stack)-1].inFinds...)
-		}
-		// The paths substitutions list may also arrive on stdin (< <(find …),
-		// <<< "$(find …)") or in xargs's argument file (-a <(find …)).
-		if len(subFinds) > 0 && (c.RedirIn || slices.ContainsFunc(c.Words, func(w string) bool { return path.Base(w) == "xargs" })) {
+		// xargs -a <(find …) reads paths from its argument file.
+		if len(subFinds) > 0 && slices.ContainsFunc(c.Words, func(w string) bool { return path.Base(w) == "xargs" }) {
 			activeFinds = appendUniqueInts(activeFinds, subFinds...)
 		}
 		// Standalone piped or detached commands run in their own subshell and
@@ -378,21 +468,22 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		// visible within the group and are restored when the group closes.
 		inSubshell := c.Detached || (c.PipeIn && len(toPush) == 0) ||
 			(i+1 < len(cmds) && cmds[i+1].PipeIn && inGroup(cmds[i+1].Group, c.Group))
-		prevSubFinds := g.subFinds
-		g.subFinds = subFinds
+		prevSubFinds, prevSubFetched := g.subFinds, g.subFetched
+		g.subFinds = allSubFinds
+		g.subFetched = subFetched || heredocFetched
 		// Pure shell assignments (including NAME+=val) apply after evaluating
 		// redirects on the same command, and union with prior values so
 		// conditional/branch overwrites never hide an earlier target (WP-2182).
 		if len(c.Words) > 0 && allShellAssigns(c.Words) {
 			if h := g.writes(c, "", nil); h != nil {
-				g.subFinds = prevSubFinds
-				return h, nil
+				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+				return h, scriptOutput{}
 			}
 			for _, w := range c.Words {
 				if isAssignment(w) {
 					if h := g.keep(g.assignHit(w)); h != nil {
-						g.subFinds = prevSubFinds
-						return h, nil
+						g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+						return h, scriptOutput{}
 					}
 				}
 			}
@@ -400,17 +491,28 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				g.recordAssigns(c.Words, true)
 			}
 			if h := g.writes(c, "", nil); h != nil {
-				g.subFinds = prevSubFinds
-				return h, nil
+				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+				return h, scriptOutput{}
 			}
-			g.subFinds = prevSubFinds
+			for idx, sub := range c.Subs {
+				if c.SubKind(idx) != subOut {
+					continue
+				}
+				if h, _ := g.childIn(sub, depth+1, subFetched || heredocFetched, allSubFinds); h != nil {
+					g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+					return h, scriptOutput{}
+				}
+			}
+			fetch = false
+			pipeFinds = nil
+			g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 			continue
 		}
 		dirBefore, lostBefore := g.dir, g.lost
 		rest, restOpen, assigns, extraScripts, inChild, h := g.unwrap(c.Words, c.Open)
 		if h != nil {
-			g.subFinds = prevSubFinds
-			return h, nil
+			g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+			return h, scriptOutput{}
 		}
 		var name string
 		var args []string
@@ -420,8 +522,8 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		if isFetcher(name) {
 			for _, w := range assigns {
 				if h := fetchHomeHit(w); h != nil {
-					g.subFinds = prevSubFinds
-					return h, nil
+					g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+					return h, scriptOutput{}
 				}
 			}
 		}
@@ -432,8 +534,8 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		// D=/etc inside the child shell).
 		if len(assigns) > 0 {
 			if h := g.writes(c, name, args); h != nil {
-				g.subFinds = prevSubFinds
-				return h, nil
+				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+				return h, scriptOutput{}
 			}
 		}
 		var savedVars map[string][]string
@@ -458,8 +560,8 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 			if h = g.keep(g.gitConfigEnvHit()); h != nil {
 				g.vars = savedVars
 				g.argVars, g.hasArgVars = prevArgVars, prevHasArgVars
-				g.subFinds = prevSubFinds
-				return h, nil
+				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+				return h, scriptOutput{}
 			}
 		}
 		prev := g.open
@@ -472,18 +574,25 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		prevPipeFinds := g.pipeFinds
 		g.pipeFetch = activeFetch
 		g.pipeFinds = activeFinds
+		var simpleOut scriptOutput
+		ranBody := false
 		for _, sh := range extraScripts {
-			if h = g.wpShellHit(c, "wp", sh, depth); h != nil {
+			var shOut scriptOutput
+			h, shOut = g.wpShellHit("wp", sh, depth)
+			simpleOut.merge(shOut)
+			if h != nil {
 				break
 			}
 		}
 		if h == nil {
-			h = g.simple(c, name, args, depth)
+			var out scriptOutput
+			h, out, ranBody = g.simple(c, name, args, depth)
+			simpleOut.merge(out)
 		}
 		g.pipeFetch = prevPipeFetch
 		g.pipeFinds = prevPipeFinds
 		g.open = prev
-		g.subFinds = prevSubFinds
+		g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 		if inChild {
 			g.dir, g.lost = dirBefore, lostBefore
 		}
@@ -497,33 +606,25 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		// mutate outer shell variables without a tracked `NAME=val` assignment.
 		if !inChild {
 			readFinds := activeFinds
-			if c.RedirIn {
-				readFinds = subFinds
+			if hasOwnStdin {
+				readFinds = allSubFinds
 			}
 			g.recordVarMutations(name, args, readFinds)
 		}
 		if h != nil {
-			return h, nil
+			return h, scriptOutput{}
 		}
 		if g.expandSteps > maxGuardTotalSteps {
-			return hit(ruleGuard, "too much shell expansion for the guard to read", name), nil
+			return hit(ruleGuard, "too much shell expansion for the guard to read", name), scriptOutput{}
 		}
-		switch {
-		case isFetcher(name):
-			fetch = true
-			if len(stack) > 0 {
-				stack[len(stack)-1].outFetched = true
+		if strings.Contains(name, subPlaceholder) && (subFetched || heredocFetched) {
+			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name)); h != nil {
+				return h, scriptOutput{}
 			}
-		case activeFetch && readsStdinAsCode(name, args):
+		}
+		if activeFetch && readsStdinAsCode(name, args) {
 			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
-				return h, nil
-			}
-		}
-		// What reads a downloaded stdin may pass it on: cat < <(curl …) | sh.
-		if stdinFetch {
-			fetch = true
-			if len(stack) > 0 {
-				stack[len(stack)-1].outFetched = true
+				return h, scriptOutput{}
 			}
 		}
 		// The roots last the whole pipeline (and any piped compound group):
@@ -532,33 +633,64 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		if len(activeFinds) > 0 && usesXargs(c.Words, name) {
 			for _, id := range activeFinds {
 				if h := g.onFound(xargsWords(c.Words, rest, id), nil, id, depth+1); h != nil {
-					return h, nil
+					return h, scriptOutput{}
 				}
 			}
 		}
-		if len(activeFinds) > 0 {
-			allOutFinds = appendUniqueInts(allOutFinds, activeFinds...)
+		// Compute what this command's stdout may carry: fetched content and/or
+		// find paths. Trailing redirects after a closed compound group (empty
+		// Words, e.g. `{ curl …; } > >(sh)`) carry what the group emitted.
+		var cmdOut scriptOutput
+		if len(c.Words) == 0 {
+			cmdOut.fetched = leftFetch || subFetched || heredocFetched
+			cmdOut.finds = appendUniqueInts(append([]int(nil), leftFinds...), allSubFinds...)
+		} else {
+			readsPipe := !ranBody && (usesXargs(c.Words, name) || !ignoresStdin(name))
+			cmdOut.fetched = isFetcher(name) || simpleOut.fetched || subFetched || heredocFetched || (activeFetch && readsPipe)
+			cmdOut.merge(simpleOut)
+			if len(allSubFinds) > 0 {
+				cmdOut.finds = appendUniqueInts(cmdOut.finds, allSubFinds...)
+			}
+			if len(activeFinds) > 0 && readsPipe {
+				cmdOut.finds = appendUniqueInts(cmdOut.finds, activeFinds...)
+			}
+			if name == "find" {
+				roots, exprIdx := findRoots(args)
+				if id := g.addFoundSource(roots, findHasFilter(args, exprIdx)); id > 0 {
+					cmdOut.finds = appendUniqueInts(cmdOut.finds, id)
+				}
+			}
 		}
-		// A command may print what its substitutions listed: echo $(find …).
-		if len(subFinds) > 0 {
-			pipeFinds = appendUniqueInts(pipeFinds, subFinds...)
-			allOutFinds = appendUniqueInts(allOutFinds, subFinds...)
+		// Output process substitutions `>(cmd)` receive this command's output
+		// on their stdin (e.g. `curl … | tee >(sh)`, `curl … > >(sh)`).
+		for idx, sub := range c.Subs {
+			if c.SubKind(idx) != subOut {
+				continue
+			}
+			if h, _ := g.childIn(sub, depth+1, cmdOut.fetched, cmdOut.finds); h != nil {
+				return h, scriptOutput{}
+			}
+		}
+		if cmdOut.fetched {
+			fetch = true
+			allOut.fetched = true
 			if len(stack) > 0 {
-				stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, subFinds...)
+				stack[len(stack)-1].outFetched = true
 			}
+		} else {
+			fetch = false
 		}
-		if name == "find" {
-			roots, exprIdx := findRoots(args)
-			if id := g.addFoundSource(roots, findHasFilter(args, exprIdx)); id > 0 {
-				pipeFinds = appendUniqueInts(pipeFinds, id)
-				allOutFinds = appendUniqueInts(allOutFinds, id)
-				if len(stack) > 0 {
-					stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, id)
-				}
+		if len(cmdOut.finds) > 0 {
+			pipeFinds = append([]int(nil), cmdOut.finds...)
+			allOut.finds = appendUniqueInts(allOut.finds, cmdOut.finds...)
+			if len(stack) > 0 {
+				stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, cmdOut.finds...)
 			}
+		} else {
+			pipeFinds = nil
 		}
 	}
-	return nil, allOutFinds
+	return nil, allOut
 }
 
 func cloneVars(src map[string][]string) map[string][]string {
@@ -581,15 +713,15 @@ func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
 	return h
 }
 
-func (g *guard) childOut(cmds []*guardCmd, depth int) (*guardHit, []int) {
+func (g *guard) childOut(cmds []*guardCmd, depth int) (*guardHit, scriptOutput) {
 	return g.childIn(cmds, depth, false, nil)
 }
 
-func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int) (*guardHit, []int) {
+func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int) (*guardHit, scriptOutput) {
 	dir, lost := g.dir, g.lost
 	installedDirs := cloneDirSet(g.installedDirs)
 	inherit, pipeFetch := g.inherit, g.pipeFetch
-	pipeFinds, subFinds := g.pipeFinds, g.subFinds
+	pipeFinds, subFinds, subFetched := g.pipeFinds, g.subFinds, g.subFetched
 	savedVars := cloneVars(g.vars)
 	argVars, hasArgVars := g.argVars, g.hasArgVars
 	g.installedDirs = cloneDirSet(g.installedDirs)
@@ -597,10 +729,11 @@ func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int
 	g.pipeFetch = false
 	g.pipeFinds = nil
 	g.subFinds = nil
+	g.subFetched = false
 	g.argVars, g.hasArgVars = nil, false
 	defer func() {
 		g.dir, g.lost, g.installedDirs, g.inherit, g.pipeFetch = dir, lost, installedDirs, inherit, pipeFetch
-		g.pipeFinds, g.subFinds = pipeFinds, subFinds
+		g.pipeFinds, g.subFinds, g.subFetched = pipeFinds, subFinds, subFetched
 		g.vars = savedVars
 		g.argVars, g.hasArgVars = argVars, hasArgVars
 	}()
@@ -764,22 +897,6 @@ var (
 )
 
 func isFetcher(name string) bool { return fetchers[name] }
-
-// hasFetcher: a command of cmds, or of the substitutions in them, downloads.
-func (g *guard) hasFetcher(cmds []*guardCmd) bool {
-	for _, c := range cmds {
-		rest, _, _, _, _, _ := g.unwrap(c.Words, c.Open)
-		if len(rest) > 0 && isFetcher(path.Base(rest[0])) {
-			return true
-		}
-		for _, sub := range c.Subs {
-			if g.hasFetcher(sub) {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 // runsSub: the code a command runs is a substitution: sh -c "$(…)", bash <(…),
 // eval "$(…)", source <(…).
@@ -1764,59 +1881,68 @@ func scanArgs(args []string, shortVal string, longVal ...string) argScan {
 }
 
 // simple checks one simple command whose name and arguments are given.
-func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guardHit {
+// ranBody reports whether simple executed an inline script body (shell -c,
+// eval, or a shell heredoc) whose returned scriptOutput already reflects any
+// stdin forwarding.
+func (g *guard) simple(c *guardCmd, name string, args []string, depth int) (*guardHit, scriptOutput, bool) {
 	if h := g.writes(c, name, args); h != nil {
-		return h
+		return h, scriptOutput{}, false
 	}
 	if name == "" {
-		return nil
+		return nil, scriptOutput{}, false
 	}
 	if harness.IsApplyPatch(name) {
 		if h := g.patchHit(c, name, args); h != nil {
-			return h
+			return h, scriptOutput{}, false
 		}
 	}
+	var out scriptOutput
+	ranBody := false
 	if shellNames[name] && c.Heredoc != "" {
-		if h := g.child(parseShell(c.Heredoc), depth+1); h != nil {
-			return h
+		h, hOut := g.childIn(parseShell(c.Heredoc), depth+1, false, nil)
+		out.merge(hOut)
+		ranBody = true
+		if h != nil {
+			return h, out, true
 		}
 	}
-	if (codeRunners[name] || rePython.MatchString(name)) && runsSub(name, args) {
-		for _, sub := range c.Subs {
-			if g.hasFetcher(sub) {
-				if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name, "$(curl …)")); h != nil {
-					return h
-				}
-			}
+	if (codeRunners[name] || rePython.MatchString(name)) && runsSub(name, args) && g.subFetched {
+		if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name, "$(curl …)")); h != nil {
+			return h, out, ranBody
 		}
 	}
 	if name == "wp" {
 		if h := g.keep(wpHit(args)); h != nil {
-			return h
+			return h, out, ranBody
 		}
-		return g.wpCheckHit(c, args, depth)
+		h, wpOut := g.wpCheckHit(args, depth)
+		out.merge(wpOut)
+		return h, out, ranBody
 	}
 	for _, rule := range []func(string, []string) *guardHit{rootHit, g.installHit, remoteHit, hostHit, g.looseHit, g.downloadHit} {
 		if h := g.keep(rule(name, args)); h != nil {
-			return h
+			return h, out, ranBody
 		}
 	}
 	switch {
 	case shellNames[name]:
-		return g.shellBody(args, depth)
+		h, shOut, ran := g.shellBody(args, depth)
+		out.merge(shOut)
+		return h, out, ranBody || ran
 	case name == "eval":
-		h, _ := g.scriptOut(parseShell(strings.Join(args, " ")), depth+1, g.pipeFetch, g.pipeFinds)
-		return h
+		h, evOut := g.scriptOut(parseShell(strings.Join(args, " ")), depth+1, g.pipeFetch, g.pipeFinds)
+		out.merge(evOut)
+		return h, out, true
 	case name == "find":
-		return g.findExec(args, depth)
+		return g.findExec(args, depth), out, ranBody
 	case name == "cd" || name == "pushd":
 		g.chdir(args)
 	case name == "for":
 		g.recordFor(args)
 	case name == "git":
-		return g.keep(g.gitHit(args))
+		return g.keep(g.gitHit(args)), out, ranBody
 	}
-	return nil
+	return nil, out, ranBody
 }
 
 func (g *guard) recordFor(args []string) {
@@ -1992,7 +2118,7 @@ func (g *guard) recordVarMutations(name string, args []string, foundIDs []int) {
 }
 
 // shellBody checks the script given to `bash -c`.
-func (g *guard) shellBody(args []string, depth int) *guardHit {
+func (g *guard) shellBody(args []string, depth int) (*guardHit, scriptOutput, bool) {
 	for i, a := range args {
 		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
 			script := args[i+1]
@@ -2001,11 +2127,11 @@ func (g *guard) shellBody(args []string, depth int) *guardHit {
 				script = rePositional.ReplaceAllLiteralString(script, guardFoundToken(g.argFoundID))
 			}
 			// The script's commands share the caller's stdin, as eval's do.
-			h, _ := g.childIn(parseShell(script), depth+1, g.pipeFetch, g.pipeFinds)
-			return h
+			h, out := g.childIn(parseShell(script), depth+1, g.pipeFetch, g.pipeFinds)
+			return h, out, true
 		}
 	}
-	return nil
+	return nil, scriptOutput{}, false
 }
 
 // guardFoundPrefix is the prefix of sentinel tokens standing for a path find
@@ -2189,32 +2315,30 @@ func wpHit(args []string) *guardHit {
 }
 
 // wpShellHit judges a shell script executed by a wp flag (--setup, --check).
-func (g *guard) wpShellHit(c *guardCmd, what, script string, depth int) *guardHit {
-	if strings.Contains(script, subPlaceholder) {
-		for _, sub := range c.Subs {
-			if g.hasFetcher(sub) {
-				if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", what, "$(curl …)")); h != nil {
-					return h
-				}
-			}
+func (g *guard) wpShellHit(what, script string, depth int) (*guardHit, scriptOutput) {
+	if strings.Contains(script, subPlaceholder) && g.subFetched {
+		if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", what, "$(curl …)")); h != nil {
+			return h, scriptOutput{}
 		}
 	}
-	h, _ := g.childIn(parseShell(script), depth+1, g.pipeFetch, g.pipeFinds)
-	return h
+	return g.childIn(parseShell(script), depth+1, g.pipeFetch, g.pipeFinds)
 }
 
 // wpCheckHit checks commands run by `wp ship --check CMD` (and its aliases).
-func (g *guard) wpCheckHit(c *guardCmd, args []string, depth int) *guardHit {
+func (g *guard) wpCheckHit(args []string, depth int) (*guardHit, scriptOutput) {
 	wpWords, _ := commandWords(args)
 	if len(wpWords) == 0 || findCommand(wpWords[0]) != shipCmd {
-		return nil
+		return nil, scriptOutput{}
 	}
+	var out scriptOutput
 	for _, cmd := range wpFlagValues(wpWords[1:], shipValuedFlags, "check") {
-		if h := g.wpShellHit(c, "wp ship --check", cmd, depth); h != nil {
-			return h
+		h, cOut := g.wpShellHit("wp ship --check", cmd, depth)
+		out.merge(cOut)
+		if h != nil {
+			return h, out
 		}
 	}
-	return nil
+	return nil, out
 }
 
 // setsBoolFlag: a is Go's boolean flag name, set (-name, --name) or given a
@@ -5163,71 +5287,281 @@ var findNonFilterOneArg = map[string]bool{
 	"-fls": true, "-files0-from": true,
 }
 
-// findHasFilter reports whether args[exprIdx:] contains a narrowing predicate
-// (such as -name, -path, -mtime, -size, -empty) rather than only traversal,
-// type/depth, boolean, or action primaries.
-func findHasFilter(args []string, exprIdx int) bool {
-	negated := false
-	for i := exprIdx; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "!" || a == "-not":
-			negated = !negated
-		case a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir":
-			negated = false
-			for i+1 < len(args) && args[i+1] != ";" && args[i+1] != "+" {
-				i++
-			}
-			if i+1 < len(args) {
-				i++
-			}
-		case a == "-fprintf":
-			negated = false
-			i += 2
-		case findNonFilterOneArg[a]:
-			negated = false
-			i++
-		case a == "-delete" || a == "-print" || a == "-print0" || a == "-ls" || a == "-quit" ||
-			a == "-depth" || a == "-d" || a == "-mount" || a == "-xdev" || a == "-prune" ||
-			a == "-follow" || a == "-daystart" || a == "-warn" || a == "-nowarn" ||
-			a == "-ignore_readdir_race" || a == "-noignore_readdir_race" ||
-			a == "(" || a == ")" || a == "-a" || a == "-and" || a == "-o" || a == "-or" ||
-			a == "," || a == "-true":
-			negated = false
-		case findOneArgPreds[a] || (strings.HasPrefix(a, "-newer") && len(a) == 8):
-			if !negated && (i+1 >= len(args) || !findMatchesAll(a, args[i+1])) {
-				return true
-			}
-			negated = false
-			i++
-		default:
-			if !negated {
-				return true
-			}
-			negated = false
+// findZeroArgNonFilter are known zero-argument find primaries that do not
+// narrow which entries are matched and are not destructive/emitting actions.
+var findZeroArgNonFilter = map[string]bool{
+	"-true": true, "-false": true, "-prune": true, "-quit": true,
+	"-depth": true, "-d": true, "-mount": true, "-xdev": true,
+	"-follow": true, "-daystart": true, "-noleaf": true,
+	"-warn": true, "-nowarn": true,
+	"-ignore_readdir_race": true, "-noignore_readdir_race": true,
+	"-readable": true, "-writable": true, "-executable": true,
+	"-nouser": true, "-nogroup": true,
+}
+
+// findZeroArgActions are zero-argument find actions that delete or emit paths.
+var findZeroArgActions = map[string]bool{
+	"-delete": true, "-print": true, "-print0": true, "-ls": true,
+}
+
+// findOneArgActions are one-argument find actions that emit paths.
+var findOneArgActions = map[string]bool{
+	"-printf": true, "-fprint": true, "-fprint0": true, "-fls": true,
+}
+
+type findEval struct {
+	narrows         bool // expression is provably narrower than matching all entries
+	unguardedAction bool // an action ran without a preceding narrowing filter
+	ok              bool // expression parsed cleanly with only known primaries
+}
+
+type findExprParser struct {
+	args  []string
+	i     int
+	depth int
+}
+
+func (p *findExprParser) peek() string {
+	if p.i < len(p.args) {
+		return p.args[p.i]
+	}
+	return ""
+}
+
+// parseOr evaluates disjunctions (`-o` / `-or`). A disjunction narrows only
+// when EVERY branch narrows, and fails if any branch runs an unguarded action.
+func (p *findExprParser) parseOr() findEval {
+	res := p.parseAnd()
+	if !res.ok {
+		return findEval{}
+	}
+	for p.i < len(p.args) {
+		tok := p.peek()
+		if tok != "-o" && tok != "-or" {
+			break
 		}
+		p.i++
+		rhs := p.parseAnd()
+		if !rhs.ok {
+			return findEval{}
+		}
+		res.narrows = res.narrows && rhs.narrows
+		res.unguardedAction = res.unguardedAction || rhs.unguardedAction
+	}
+	return res
+}
+
+// parseAnd evaluates left-to-right conjunctions (explicit `-a`/`-and` or
+// implicit juxtaposition). An action on the right is guarded iff a preceding
+// term in the conjunction already narrowed.
+func (p *findExprParser) parseAnd() findEval {
+	res := p.parseUnary()
+	if !res.ok {
+		return findEval{}
+	}
+	for p.i < len(p.args) {
+		tok := p.peek()
+		if tok == ")" || tok == "-o" || tok == "-or" || tok == "," {
+			break
+		}
+		if tok == "-a" || tok == "-and" {
+			p.i++
+		}
+		rhs := p.parseUnary()
+		if !rhs.ok {
+			return findEval{}
+		}
+		if !res.narrows && rhs.unguardedAction {
+			res.unguardedAction = true
+		}
+		res.narrows = res.narrows || rhs.narrows
+	}
+	return res
+}
+
+// parseUnary evaluates negation (`!` / `-not`) and parenthesized sub-expressions.
+// Negation never counts as narrowing and still propagates any unguarded action.
+func (p *findExprParser) parseUnary() findEval {
+	if p.i >= len(p.args) || p.depth > 64 {
+		return findEval{}
+	}
+	tok := p.peek()
+	if tok == "!" || tok == "-not" {
+		p.i++
+		p.depth++
+		inner := p.parseUnary()
+		p.depth--
+		if !inner.ok {
+			return findEval{}
+		}
+		return findEval{narrows: false, unguardedAction: inner.unguardedAction, ok: true}
+	}
+	if tok == "(" {
+		p.i++
+		p.depth++
+		inner := p.parseOr()
+		p.depth--
+		if !inner.ok || p.peek() != ")" {
+			return findEval{}
+		}
+		p.i++
+		return inner
+	}
+	return p.parsePrimary()
+}
+
+func (p *findExprParser) parsePrimary() findEval {
+	if p.i >= len(p.args) {
+		return findEval{}
+	}
+	a := p.args[p.i]
+	switch {
+	case a == ")" || a == "-a" || a == "-and" || a == "-o" || a == "-or" || a == ",":
+		return findEval{}
+	case a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir":
+		p.i++
+		for p.i < len(p.args) && p.args[p.i] != ";" && p.args[p.i] != "+" {
+			p.i++
+		}
+		if p.i >= len(p.args) {
+			return findEval{}
+		}
+		p.i++
+		return findEval{unguardedAction: true, ok: true}
+	case a == "-fprintf":
+		if p.i+2 >= len(p.args) {
+			return findEval{}
+		}
+		p.i += 3
+		return findEval{unguardedAction: true, ok: true}
+	case a == "-empty":
+		p.i++
+		return findEval{narrows: true, ok: true}
+	case findZeroArgActions[a]:
+		p.i++
+		return findEval{unguardedAction: true, ok: true}
+	case findZeroArgNonFilter[a]:
+		p.i++
+		return findEval{ok: true}
+	case findOneArgActions[a]:
+		if p.i+1 >= len(p.args) {
+			return findEval{}
+		}
+		p.i += 2
+		return findEval{unguardedAction: true, ok: true}
+	case findNonFilterOneArg[a]:
+		if p.i+1 >= len(p.args) {
+			return findEval{}
+		}
+		p.i += 2
+		return findEval{ok: true}
+	case findOneArgPreds[a] || (strings.HasPrefix(a, "-newer") && len(a) == 8):
+		if p.i+1 >= len(p.args) {
+			return findEval{}
+		}
+		val := p.args[p.i+1]
+		p.i += 2
+		return findEval{narrows: findPrimaryNarrows(a, val), ok: true}
+	default:
+		// Fail closed on any unknown primary so its arity or semantics can
+		// never mis-parse the expression or spoof a narrowing filter.
+		return findEval{}
+	}
+}
+
+// findHasFilter reports whether args[exprIdx:] is a provably narrowing find(1)
+// expression with no unguarded destructive/emitting action. Fails closed on
+// comma operators, disjunctions with an unfiltered branch, negations, unknown
+// primaries, syntax errors, and tautological predicates (e.g. -name '*',
+// -false -o -delete, -delete -name '*.tmp', -size +0).
+func findHasFilter(args []string, exprIdx int) bool {
+	if exprIdx >= len(args) {
+		return false
+	}
+	p := findExprParser{args: args[exprIdx:]}
+	res := p.parseOr()
+	if !res.ok || p.i != len(p.args) {
+		return false
+	}
+	return res.narrows && !res.unguardedAction
+}
+
+// findPrimaryNarrows is a strict positive allow-list of find primaries that
+// provably restrict the matched set without matching the whole tree.
+func findPrimaryNarrows(pred, val string) bool {
+	if val == "" || strings.Contains(val, "$") || strings.Contains(val, subPlaceholder) {
+		return false
+	}
+	switch pred {
+	case "-name", "-iname":
+		return hasLiteralAlnumGlob(val)
+	case "-path", "-ipath", "-wholename", "-iwholename":
+		v := val
+		for strings.HasPrefix(v, "./") {
+			v = v[2:]
+		}
+		return hasLiteralAlnumGlob(v)
+	case "-size":
+		rest, ok := strings.CutPrefix(val, "+")
+		if !ok || rest == "" {
+			return false
+		}
+		unit := rest[len(rest)-1]
+		if strings.IndexByte("bcwkMG", unit) >= 0 {
+			rest = rest[:len(rest)-1]
+		}
+		n, err := strconv.Atoi(rest)
+		return err == nil && n > 0
+	case "-mtime", "-atime", "-ctime", "-mmin", "-amin", "-cmin":
+		rest, ok := strings.CutPrefix(val, "+")
+		if !ok || rest == "" {
+			return false
+		}
+		n, err := strconv.Atoi(rest)
+		return err == nil && n > 0
 	}
 	return false
 }
 
-// findMatchesAll: the predicate holds for (all but) every entry, so it narrows
-// nothing: -name '*', -path './*', -regex '.*', -size +0.
-func findMatchesAll(pred, val string) bool {
-	switch pred {
-	case "-name", "-iname":
-		return strings.Contains(val, "*") && strings.Trim(val, "*?") == "" && strings.Count(val, "?") <= 1
-	case "-path", "-ipath", "-wholename", "-iwholename":
-		v := strings.TrimPrefix(val, "./")
-		return v == ".*" || strings.Contains(v, "*") && strings.Trim(v, "*/") == ""
-	case "-regex", "-iregex":
-		v := strings.TrimSuffix(strings.TrimPrefix(val, "^"), "$")
-		v = strings.TrimPrefix(strings.TrimPrefix(v, `\./`), "./")
-		return v == ".*" || v == ".+" || v == ".*/.*"
-	case "-size":
-		rest, ok := strings.CutPrefix(val, "+0")
-		return ok && strings.Trim(rest, "bcwkMG") == ""
+// hasLiteralAlnumGlob reports whether glob pattern s contains at least one
+// literal ASCII letter or digit outside `[...]` character classes (and has no
+// unclosed `[`), rejecting match-all patterns like `*`, `?*`, `*.*`, `[a-z]*`.
+func hasLiteralAlnumGlob(s string) bool {
+	hasAlnum := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) {
+				i++
+				c := s[i]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+					hasAlnum = true
+				}
+			}
+		case '[':
+			j := i + 1
+			if j < len(s) && (s[j] == '!' || s[j] == '^') {
+				j++
+			}
+			if j < len(s) && s[j] == ']' {
+				j++
+			}
+			for j < len(s) && s[j] != ']' {
+				j++
+			}
+			if j >= len(s) {
+				return false
+			}
+			i = j
+		case '*', '?':
+		default:
+			c := s[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+				hasAlnum = true
+			}
+		}
 	}
-	return false
+	return hasAlnum
 }
 
 // findWriteTargets extracts write targets for find(1) actions: `-delete`

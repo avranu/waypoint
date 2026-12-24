@@ -2,13 +2,23 @@ package transcript
 
 import "strings"
 
+// ShellSubKind classifies a substitution in ShellCmd.Subs.
+type ShellSubKind uint8
+
+const (
+	ShellSubNormal  ShellSubKind = iota // $(...), `...`, ${ ...; }, $((...)), <(...)
+	ShellSubOut                         // >(...) output process substitution (receives command output on stdin)
+	ShellSubHeredoc                     // substitution expanded inside a stdin heredoc (<<EOF)
+)
+
 // ShellCmd is one simple command of a parsed shell line. The guard, the
 // usage heads and the write recogniser all read lines with this parser.
 type ShellCmd struct {
-	Words  []string
-	Open   []bool
-	Subs   [][]*ShellCmd
-	Redirs []string
+	Words    []string
+	Open     []bool
+	Subs     [][]*ShellCmd
+	SubKinds []ShellSubKind
+	Redirs   []string
 	// Appends are the Redirs written with >> (the text is added to what the
 	// file holds); NotOut are those of a numbered descriptor other than 1
 	// (2> F: the file gets the errors, not what the command prints).
@@ -52,10 +62,25 @@ type ShellGroup struct {
 
 const shellMaxGroups = 64
 
+func (c *ShellCmd) addSub(sub []*ShellCmd, kind ShellSubKind) {
+	c.Subs = append(c.Subs, sub)
+	c.SubKinds = append(c.SubKinds, kind)
+}
+
+// SubKind reports the ShellSubKind of c.Subs[i].
+func (c *ShellCmd) SubKind(i int) ShellSubKind {
+	if i >= 0 && i < len(c.SubKinds) {
+		return c.SubKinds[i]
+	}
+	return ShellSubNormal
+}
+
 type shellHeredoc struct {
-	cmd   *ShellCmd
-	delim string
-	strip bool
+	cmd     *ShellCmd
+	delim   string
+	strip   bool
+	isStdin bool
+	expands bool
 }
 
 type shellParser struct {
@@ -171,8 +196,16 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	closedPipe := false  // any compound command just closed, so | after it still chains
 	var closedObj *ShellGroup
 	cut := false // a (( )) not joined by && stands between cur and the command before
+	hasPendingHeredoc := func(c *ShellCmd) bool {
+		for _, h := range p.pending {
+			if h.cmd == c {
+				return true
+			}
+		}
+		return false
+	}
 	hasPending := func() bool {
-		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || math
+		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || math || hasPendingHeredoc(cur)
 	}
 	pushGroup := func(kind byte, subshell bool) {
 		outerGrp := grp
@@ -230,7 +263,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	flush := func(nextPipe bool) bool {
 		added := false
 		// A command of only an input redirect is kept too: $(< F) reads F.
-		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 {
+		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 || hasPendingHeredoc(cur) {
 			groupRedir := closedGroup && len(cur.Words) == 0
 			pipeRedir := closedPipe && len(cur.Words) == 0
 			if pipeRedir && nextPipe && closedObj != nil {
@@ -449,15 +482,10 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 		}
 		p.skipSpaces()
 		d, quoted := p.word(cur)
-		target := cur
 		if isStdin {
 			cur.HeredocExpands = cur.HeredocExpands || !quoted
-		} else {
-			// Consume non-stdin heredoc bodies from the stream without treating
-			// them as stdin (prevents decoy 3<<'EOF' + pipe bypasses).
-			target = nil
 		}
-		p.pending = append(p.pending, shellHeredoc{cmd: target, delim: d, strip: strip})
+		p.pending = append(p.pending, shellHeredoc{cmd: cur, delim: d, strip: strip, isStdin: isStdin, expands: !quoted})
 		return
 	case c == '<' && p.peek(0) == '&':
 		p.i++
@@ -525,10 +553,55 @@ func (p *shellParser) readHeredocs() {
 			b.WriteByte('\n')
 		}
 		if h.cmd != nil {
-			h.cmd.Heredoc += b.String()
+			body := b.String()
+			if h.isStdin {
+				h.cmd.Heredoc += body
+			}
+			if h.expands {
+				kind := ShellSubNormal
+				if h.isStdin {
+					kind = ShellSubHeredoc
+				}
+				p.parseHeredocSubs(body, h.cmd, kind)
+			}
 		}
 	}
 	p.pending = nil
+}
+
+// parseHeredocSubs extracts command/arithmetic substitutions expanded by the
+// shell inside an unquoted heredoc body (<<EOF), respecting \$, \`, \\ and
+// \<newline> escapes while treating quotes as literal characters.
+func (p *shellParser) parseHeredocSubs(body string, cur *ShellCmd, kind ShellSubKind) {
+	sp := shellParser{s: body, nest: p.nest, scan: p.scan}
+	var scratch ShellCmd
+	var b strings.Builder
+	for sp.i < len(sp.s) {
+		c := sp.s[sp.i]
+		switch {
+		case c == '\\' && sp.i+1 < len(sp.s):
+			n := sp.s[sp.i+1]
+			if n == '$' || n == '`' || n == '\\' || n == '\n' {
+				sp.i += 2
+			} else {
+				sp.i++
+			}
+		case sp.substitution(&b, &scratch):
+		case c == '$' && sp.peek(1) == '{':
+			sp.i += 2
+			sp.braced(&b, &scratch)
+		default:
+			sp.i++
+		}
+	}
+	p.scan = sp.scan
+	if sp.cut {
+		p.cut = true
+		cur.Cut = true
+	}
+	for _, sub := range scratch.Subs {
+		cur.addSub(sub, kind)
+	}
 }
 
 // ShellSubPlaceholder stands for a substitution in a word.
@@ -600,7 +673,11 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			p.i++
 		case (c == '<' || c == '>') && p.peek(1) == '(' && b.Len() == 0:
 			p.i += 2
-			cur.Subs = append(cur.Subs, p.list(')'))
+			kind := ShellSubNormal
+			if c == '>' {
+				kind = ShellSubOut
+			}
+			cur.addSub(p.list(')'), kind)
 			b.WriteString(ShellSubPlaceholder)
 		case braces == 0 && (isShellMeta(c) || (c == '`' && p.end == '`')):
 			p.open = open
@@ -707,7 +784,7 @@ func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd) bool {
 	default:
 		return false
 	}
-	cur.Subs = append(cur.Subs, p.list(end))
+	cur.addSub(p.list(end), ShellSubNormal)
 	b.WriteString(ShellSubPlaceholder)
 	return true
 }
