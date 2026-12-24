@@ -338,6 +338,7 @@ type Service struct {
 	babysitLocks                    keyedLocks
 	overlapLocks                    keyedLocks
 	overlapPRDispatchLocks          keyedLocks
+	overlapClean                    overlapCleanCache
 	overlapBeforeDispatchCommitHook func(overlapID, jobID int64)                                                               // tests: runs after EnqueueRunnerJob and before the dispatch CAS UPDATE
 	heldBeforeHook                  func(ctx context.Context, pr *PullRequest, ref string, files []string) ([]heldFile, error) // tests: stands in for heldBefore's forge reads
 	babysitSweep                    sweepMark                                                                                  // the babysit sweep that is running, if one is (CheckBabysits)

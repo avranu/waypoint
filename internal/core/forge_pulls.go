@@ -765,9 +765,36 @@ func (c *httpForgeClient) ListPRs(ctx context.Context, f *Forge, repo string) ([
 	return out, nil
 }
 
-// glDiff rebuilds a unified diff from the merge request's per-file diffs.
+// glIndexLines maps each "diff --git" header of a merge request to its
+// "index old..new" line. Only the raw diff has them, and it stops short on a
+// large merge request, so it isn't used as the diff itself. A file (or a whole
+// request, on a GitLab without the endpoint) that is missing has no line.
+func (c *httpForgeClient) glIndexLines(ctx context.Context, f *Forge, repo string, number int) map[string]string {
+	raw, err := c.raw(ctx, f, fmt.Sprintf("%s/merge_requests/%d/raw_diffs", glProject(repo), number), "text/plain", maxDiffBytes)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	header := ""
+	// A hunk's body lines all start with ' ', '+', '-' or '\', so neither
+	// prefix can be file content.
+	for line := range strings.SplitSeq(raw, "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			header = line
+		case header != "" && strings.HasPrefix(line, "index "):
+			out[header] = line
+			header = ""
+		}
+	}
+	return out
+}
+
+// glDiff rebuilds a unified diff from the merge request's per-file diffs, with
+// the blob hashes PR overlap detection compares bases by (audit #6000).
 func (c *httpForgeClient) glDiff(ctx context.Context, f *Forge, repo string, number int) (string, error) {
 	var b strings.Builder
+	index := c.glIndexLines(ctx, f, repo, number)
 	for page := 1; page <= maxForgePages; page++ {
 		var files []struct {
 			OldPath     string `json:"old_path"`
@@ -787,7 +814,12 @@ func (c *httpForgeClient) glDiff(ctx context.Context, f *Forge, repo string, num
 			if d.DeletedFile {
 				nw = "/dev/null"
 			}
-			fmt.Fprintf(&b, "diff --git a/%s b/%s\n--- %s\n+++ %s\n%s", d.OldPath, d.NewPath, old, nw, d.Diff)
+			header := fmt.Sprintf("diff --git a/%s b/%s", d.OldPath, d.NewPath)
+			b.WriteString(header + "\n")
+			if line := index[header]; line != "" {
+				b.WriteString(line + "\n")
+			}
+			fmt.Fprintf(&b, "--- %s\n+++ %s\n%s", old, nw, d.Diff)
 			if !strings.HasSuffix(d.Diff, "\n") {
 				b.WriteByte('\n')
 			}

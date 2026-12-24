@@ -14,6 +14,19 @@ func reasonConflict(base string) string {
 	return "has conflicts with " + cmp(base, "its base")
 }
 
+// queueableReason reports whether one readiness reason is handled by the merge
+// line itself: being behind its base, or being a Waypoint-managed draft.
+func queueableReason(pr *PullRequest, reason string) bool {
+	switch reason {
+	case reasonBehind(pr.BaseRef):
+		return true
+	case reasonDraft:
+		return pr.WipAuto
+	default:
+		return false
+	}
+}
+
 // queueable: what keeps pr from merging is only what the line deals with:
 // being a Waypoint draft, or being behind its base. A conflict is a round's.
 func queueable(pr *PullRequest, reasons []string) bool {
@@ -21,17 +34,29 @@ func queueable(pr *PullRequest, reasons []string) bool {
 		return false
 	}
 	for _, r := range reasons {
-		switch r {
-		case reasonBehind(pr.BaseRef):
-		case reasonDraft:
-			if !pr.WipAuto {
-				return false
-			}
-		default:
+		if !queueableReason(pr, r) {
 			return false
 		}
 	}
 	return true
+}
+
+// watchingWaitReason returns the first non-queueable blocker from reasons so
+// armed wip_auto drafts surface the actual hold (for example PR overlap
+// reconciliation or a running footprint audit) instead of "still a draft" or
+// "behind <base>" (WP-2658). Falls back to reasons[0] when every reason is
+// queueable.
+func watchingWaitReason(pr *PullRequest, reasons []string) string {
+	if len(reasons) == 0 {
+		return ""
+	}
+	for _, r := range reasons {
+		if queueableReason(pr, r) {
+			continue
+		}
+		return r
+	}
+	return reasons[0]
 }
 
 // queueAhead lists the pull requests ahead of pr in its line, front first;
