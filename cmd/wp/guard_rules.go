@@ -302,9 +302,9 @@ var stdinIgnoringCmds = map[string]bool{
 
 func ignoresStdin(name string) bool { return stdinIgnoringCmds[name] }
 
-// guardFetchToken is a sentinel stored in g.vars when a shell variable may
+// guardFetchMark is a sentinel stored in g.vars when a shell variable may
 // hold downloaded web content (analogous to guardFoundToken for find paths).
-const guardFetchToken = "__wp_fetched__"
+const guardFetchMark = "__wp_fetched__"
 
 func (g *guard) markFetchedVar(name string) {
 	if name == "" {
@@ -312,11 +312,11 @@ func (g *guard) markFetchedVar(name string) {
 	}
 	vs, ok := g.vars[name]
 	if !ok {
-		g.setVarValues(name, []string{guardFetchToken}, true)
+		g.setVarValues(name, []string{guardFetchMark}, true)
 		return
 	}
-	if !slices.Contains(vs, guardFetchToken) {
-		g.vars[name] = append(slices.Clip(vs), guardFetchToken)
+	if !slices.Contains(vs, guardFetchMark) {
+		g.vars[name] = append(slices.Clip(vs), guardFetchMark)
 	}
 }
 
@@ -356,7 +356,7 @@ func (g *guard) wordsTaint(words []string) scriptOutput {
 		}
 		exps, _ := expandShellVars(w, g.site.home, vars, false, &g.expandSteps)
 		for _, exp := range exps {
-			if strings.Contains(exp, guardFetchToken) {
+			if strings.Contains(exp, guardFetchMark) {
 				out.fetched = true
 			}
 			if ids := extractFoundTokens(exp); len(ids) > 0 {
@@ -390,7 +390,7 @@ func mergeVars(a, b map[string][]string) map[string][]string {
 			if slices.Contains(cur, v) {
 				continue
 			}
-			isSentinel := v == guardUnknownVal || v == guardFetchToken || strings.HasPrefix(v, guardFoundPrefix)
+			isSentinel := v == guardUnknownVal || v == guardFetchMark || strings.HasPrefix(v, guardFoundPrefix)
 			if !isSentinel && len(cur) >= maxGuardVarValues {
 				continue
 			}
@@ -1173,7 +1173,7 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 		var foundIDs []int
 		var resolved []string
 		for _, exp := range exps {
-			if strings.Contains(exp, guardFetchToken) {
+			if strings.Contains(exp, guardFetchMark) {
 				fetched = true
 				unknown = true
 				continue
@@ -1191,7 +1191,7 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 					prev = []string{""}
 				}
 				for _, p := range prev {
-					if p == guardFetchToken {
+					if p == guardFetchMark {
 						fetched = true
 						unknown = true
 						continue
@@ -2588,7 +2588,7 @@ func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map
 			overflow = true
 		}
 		for _, exp := range exps {
-			if strings.Contains(exp, guardFetchToken) {
+			if strings.Contains(exp, guardFetchMark) {
 				if hit := g.keep(hit(ruleWebCode, "running code downloaded from the web", what, cut(script, 60))); hit != nil {
 					return hit
 				}
@@ -2776,7 +2776,7 @@ func (g *guard) recordFor(args []string) {
 		exps, fit := expandShellVars(raw, g.site.home, g.vars, false, &g.expandSteps)
 		unknown = unknown || !fit
 		for _, e := range exps {
-			if strings.Contains(e, guardFetchToken) {
+			if strings.Contains(e, guardFetchMark) {
 				fetched = true
 				unknown = true
 				continue
@@ -5701,7 +5701,7 @@ func directTargets(paths []string) []writeTarget {
 // pathBaseLiteral returns the final path element of s when s is a concrete,
 // non-variable file/dir name (not empty, ".", "..", or "/").
 func pathBaseLiteral(s string) string {
-	if s == "" || strings.Contains(s, "$") || strings.Contains(s, subPlaceholder) || strings.Contains(s, guardFoundPrefix) || strings.Contains(s, guardFetchToken) {
+	if s == "" || strings.Contains(s, "$") || strings.Contains(s, subPlaceholder) || strings.Contains(s, guardFoundPrefix) || strings.Contains(s, guardFetchMark) {
 		return ""
 	}
 	b := filepath.Base(strings.TrimRight(s, "/"))
@@ -5740,7 +5740,7 @@ func (g *guard) checkWriteTargets(targets []writeTarget) *guardHit {
 		// it would turn a staged path into an absolute one.
 		skipStripAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
 		for _, exp := range exps {
-			if strings.Contains(exp, guardFetchToken) {
+			if strings.Contains(exp, guardFetchMark) {
 				continue
 			}
 			cleaned := filepath.Clean(exp)
@@ -5787,7 +5787,7 @@ func (g *guard) checkWriteTargets(targets []writeTarget) *guardHit {
 		}
 		if strings.Contains(t, "$") || strings.Contains(t, subPlaceholder) {
 			for _, stripped := range g.expandPaths(t, true) {
-				if stripped == "" || strings.Contains(stripped, guardFetchToken) || (skipStripAbs && strings.HasPrefix(stripped, "/")) {
+				if stripped == "" || strings.Contains(stripped, guardFetchMark) || (skipStripAbs && strings.HasPrefix(stripped, "/")) {
 					continue
 				}
 				for _, baseDir := range baseDirs {
