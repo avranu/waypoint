@@ -361,8 +361,9 @@ type CodeAuditFinding struct {
 
 // AuditAttempt is one model's go at an audit.
 type AuditAttempt struct {
-	Model        string `json:"model"`         // as the chain names it
-	Ran          string `json:"ran,omitempty"` // what it ran on when Waypoint raised it from Model (WP-2405)
+	Model        string `json:"model"`               // as the chain names it
+	Ran          string `json:"ran,omitempty"`       // what it ran on when Waypoint raised it (WP-2405) or served_model for opencode/openllms
+	Escalated    bool   `json:"escalated,omitempty"` // true when claim-time escalation rewrote this attempt's job (WP-2723)
 	Job          int64  `json:"job,omitempty"`
 	Round        int    `json:"round"`                   // 0, then 1… for each retry of a busy chain
 	Outcome      string `json:"outcome"`                 // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
@@ -1741,6 +1742,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		return
 	}
 	att.Ran = escalated
+	att.Escalated = escalated != ""
 	servedModel := ""
 	// The alias history is shared by everyone: see ownerSharesModels.
 	shares := s.ownerSharesModels(ctx, a.ownerID)
@@ -1750,8 +1752,8 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 				sm = opencode.OpenLLMsPrefix + sm
 			}
 			servedModel = auditModelName(AgentModel{CLI: m.CLI, Model: sm})
-			// Ran says the attempt ran on another model than its slot names (an
-			// escalation, or OpenLLMs' pick): refusedEscalation reads it so.
+			// Ran records the actual served model for opencode/openllms slots;
+			// att.Escalated distinguishes claim-time escalations for refusedEscalation.
 			if att.Ran == "" {
 				att.Ran = servedModel
 			}
@@ -1919,7 +1921,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		att.Outage = att.Outcome == "busy" || att.Outcome == "spent" ||
 			m.CLI == GatewayCLI && anyString(j.Result["gateway_error"]) == gatewayServerError
 		if refusedEscalation(att) {
-			// Fable couldn't be had; the model the chain names still may be.
+			// Escalated model couldn't be had; the model the chain names still may be.
 			a.Attempts = append(a.Attempts, att)
 			s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
 			return
@@ -5143,6 +5145,28 @@ func auditSpentPoolKey(cli, model string) string {
 	}
 }
 
+// openLLMsAuditRouting returns the OpenLLMs capability-bar and family-exclusion
+// routing fields for audit a. Shared between native opencode/openllms/* audit
+// slots (auditJobForSlot) and claim-time escalation to opencode/openllms/*
+// (applyEscalation) so escalated audits never lose their capability bar or
+// family excludes (WP-2538, WP-2723).
+func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string) {
+	if a.Weakest != "" {
+		weakest = a.Weakest
+		paid = "fallback"
+	}
+	if a.targetFamily != "" {
+		for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
+			if !slices.Contains(exclude, g) && len(exclude) < 32 {
+				exclude = append(exclude, g)
+			}
+		}
+	} else if ex := authorFamilyExclude(a); len(ex) > 0 {
+		exclude = slices.Clone(ex)
+	}
+	return weakest, paid, exclude
+}
+
 // auditJobForSlot builds the AgentJob for audit slot m, including OpenLLMs
 // capability-bar and family-exclusion fields on opencode/openllms/* slots so
 // both advanceAuditNow and hasRunnableOtherCLI validate the exact same
@@ -5150,19 +5174,7 @@ func auditSpentPoolKey(cli, model string) string {
 func auditJobForSlot(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
 	in := auditJob(a, repo, m)
 	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
-		if a.Weakest != "" {
-			in.GatewayWeakest = a.Weakest
-			in.GatewayPaid = "fallback"
-		}
-		if a.targetFamily != "" {
-			for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
-				if !slices.Contains(in.GatewayExclude, g) && len(in.GatewayExclude) < 32 {
-					in.GatewayExclude = append(in.GatewayExclude, g)
-				}
-			}
-		} else if ex := authorFamilyExclude(a); len(ex) > 0 {
-			in.GatewayExclude = slices.Clone(ex)
-		}
+		in.GatewayWeakest, in.GatewayPaid, in.GatewayExclude = openLLMsAuditRouting(a)
 	}
 	return in
 }
