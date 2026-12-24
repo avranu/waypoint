@@ -413,7 +413,12 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 	// Re-check under PR dispatch locks before enqueuing a runner job if the row
 	// changed or another pair sharing prA/prB acquired an active job during slow
 	// forge diff I/O.
-	if cur, cerr := s.prOverlapByID(ctx, s.db.R, row.ID); cerr != nil || !snap.matches(cur) {
+	if cur, cerr := s.prOverlapByID(ctx, s.db.R, row.ID); cerr != nil {
+		if missingOrDenied(cerr) {
+			return nil
+		}
+		return cerr
+	} else if !snap.matches(cur) {
 		return nil
 	}
 	if active, _ := s.activePROverlapFor(ctx, prA.ID); active != nil && active.ID != row.ID {

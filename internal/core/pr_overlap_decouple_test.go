@@ -1289,14 +1289,18 @@ func TestPROverlapRoundInStage2GapQueuesBehindApply(t *testing.T) {
 	}
 }
 
-// A consolidation waiting for one PR's running round holds the other PR's
-// rounds, or the two would alternate and the apply would never start.
+// A consolidation waiting for one PR's running round holds new pushes on BOTH
+// gated PRs: the sibling (so the two don't alternate and starve Stage-2) and
+// the PR itself (so a second push such as an approved held edit cannot enqueue
+// on top of the running round while Stage-2 waits for it, c11873). Once that
+// running round finishes, Stage-2 dispatches and the gate clears.
 func TestPROverlapDeferredConsolidateHoldsSiblingPush(t *testing.T) {
 	be := newOverlapEnv(t)
 	be.runnerOnline()
 	be.sharedLogins()
+	var round int64
 	keep, closing, ov := overlapApplyPair(t, be, 936, 937, PROverlapActionConsolidate, func(closing *PullRequest) {
-		round := failingCIRound(t, be, be.pr(936))
+		round = failingCIRound(t, be, be.pr(936))
 		if round == 0 {
 			t.Fatal("no babysit round")
 		}
@@ -1308,9 +1312,76 @@ func TestPROverlapDeferredConsolidateHoldsSiblingPush(t *testing.T) {
 	if wait := be.s.holdPushForPROverlapApply(be.ctx, closing.ID); wait != prOverlapWait(keep.Number) {
 		t.Fatalf("sibling push wait = %q", wait)
 	}
-	// The PR whose own round runs isn't held for it.
+	// c11873: a new push on the PR whose own round is running must also wait
+	// while Stage-2 is deferred behind that running round.
+	if wait := be.s.holdPushForPROverlapApply(be.ctx, keep.ID); wait != prOverlapWait(closing.Number) {
+		t.Fatalf("own new-push wait = %q, want %q", wait, prOverlapWait(closing.Number))
+	}
+	// Behavioral check: an approved held edit on keep must NOT enqueue a
+	// babysit_held push job while keep's round is running and Stage-2 waits.
+	bKeep, err := be.s.activeBabysit(be.ctx, be.s.db.R, keep.ID)
+	if err != nil || bKeep == nil || len(bKeep.Rounds) == 0 {
+		t.Fatalf("activeBabysit(keep): %+v err=%v", bKeep, err)
+	}
+	bKeep.Rounds[len(bKeep.Rounds)-1].Held = &HeldEdit{
+		State: heldAsked,
+		Files: []string{"Makefile"},
+		Patch: "diff --git a/Makefile b/Makefile\n--- a/Makefile\n+++ b/Makefile\n@@ -1 +1 @@\n-a\n+b\n",
+	}
+	be.s.applyHeld(be.ctx, bKeep, keep, &bKeep.Rounds[len(bKeep.Rounds)-1], true)
+	if h := bKeep.Rounds[len(bKeep.Rounds)-1].Held; h.State != heldAsked || h.Job != 0 {
+		t.Fatalf("c11873: applyHeld on keep enqueued a push while Stage-2 waited on keep's running round: %+v", h)
+	}
+
+	// Once keep's running round ends, holding dispatches Stage-2 and allows a
+	// new push to queue behind it.
+	overlapExec(t, be, `UPDATE runner_jobs SET state = 'done', result = '{"pushed":false}' WHERE id = ?`, round)
 	if wait := be.s.holdPushForPROverlapApply(be.ctx, keep.ID); wait != "" {
-		t.Fatalf("own push wait = %q", wait)
+		t.Fatalf("push wait after running round ended = %q", wait)
+	}
+	got, err := be.s.GetPROverlap(be.ctx, be.admin, ov.ID)
+	if err != nil || got.RunnerJobID == 0 {
+		t.Fatalf("expected Stage-2 apply dispatched once running round ended, got %+v err=%v", got, err)
+	}
+}
+
+// Claim-time mutual exclusion also gates babysit_held push jobs whose babysit
+// row was ended by restart-resume (resumeEnded), matching hasActiveBabysitHeldJob.
+func TestPROverlapClaimGatesResumedEndedHeldPush(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	_, child, ov := overlapApplyPair(t, be, 944, 945, PROverlapActionStack, nil)
+	if ov.RunnerJobID == 0 {
+		t.Fatalf("expected queued Stage-2 apply job, got %+v", ov)
+	}
+	be.start(child)
+	b, err := be.s.activeBabysit(be.ctx, be.s.db.R, child.ID)
+	if err != nil || b == nil {
+		t.Fatalf("activeBabysit: %+v err=%v", b, err)
+	}
+	// Mark babysit ended (as on restart-resume) while a babysit_held push job is active.
+	overlapExec(t, be, `UPDATE babysits SET ended_at = ?, state = ?, end_reason = ? WHERE id = ?`,
+		be.clockNow().UnixMilli(), BabysitStopped, resumeEnded, b.ID)
+	heldJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAgent, OwnerID: be.admin.User.ID,
+		Input:  json.RawMessage(`{"cli":"claude","prompt":"apply","repo":"https://git.example.com/me/app.git","branch":"feat-945","push":true}`),
+		Source: babysitHeldSource, SourceID: b.ID, Timeout: 600, ProjectID: be.p.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage-2 running -> queued babysit_held job on ended babysit is deferred.
+	overlapExec(t, be, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, ov.RunnerJobID)
+	if prID, deferring := be.s.babysitJobOverlapApplyQ(be.ctx, be.s.db.R, heldJob.ID); !deferring || prID != child.ID {
+		t.Fatalf("babysitJobOverlapApplyQ(resumeEnded heldJob) = (%d, %v), want (%d, true)", prID, deferring, child.ID)
+	}
+
+	// Stage-2 queued, babysit_held running -> queued Stage-2 is deferred.
+	overlapExec(t, be, `UPDATE runner_jobs SET state = 'queued' WHERE id = ?`, ov.RunnerJobID)
+	overlapExec(t, be, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, heldJob.ID)
+	if prID, deferring := be.s.reconcileJobBabysitPushQ(be.ctx, be.s.db.R, ov.RunnerJobID); !deferring || prID != child.ID {
+		t.Fatalf("reconcileJobBabysitPushQ(resumeEnded heldJob) = (%d, %v), want (%d, true)", prID, deferring, child.ID)
 	}
 }
 
