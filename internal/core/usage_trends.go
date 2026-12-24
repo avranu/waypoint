@@ -426,12 +426,8 @@ func (s *Service) attributeScouts(ctx context.Context, sc *usageScope, a *taskAt
 	return rows.Err()
 }
 
-// taskAt returns the task a session was on at exact timestamp at (ms), falling
-// back to the containing hour bucket when the run started slightly after.
-func (a *taskAttribution) taskAt(k sessKeyAt, at int64) int64 {
-	return taskAtSpans(a.runs[k], at)
-}
-
+// taskAtSpans returns the task in spans active at exact timestamp at (ms),
+// falling back to the containing hour bucket when the run started slightly after.
 func taskAtSpans(spans []runSpan, at int64) int64 {
 	if len(spans) == 0 {
 		return 0
