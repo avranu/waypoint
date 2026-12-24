@@ -1,7 +1,9 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -1330,5 +1332,96 @@ func TestPROverlapStage2ClaimRecordsHeads(t *testing.T) {
 	got, err := be.s.GetPROverlap(be.ctx, be.admin, ov.ID)
 	if err != nil || got.LowHeadSHA != "938bbb" {
 		t.Fatalf("parent head not recorded at claim: %+v err=%v", got, err)
+	}
+}
+
+// Audit 5966.1: a dispatch that returns without giving an owed Stage-2 apply a
+// job (here its CAS loses to a head change) holds the push, whatever wait note
+// the row was left with. One parked for another reason, or in a project that
+// reconciles no more, doesn't.
+func TestPROverlapUndispatchedStage2ApplyHoldsPush(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	parent, child, ov := overlapApplyPair(t, be, 940, 941, PROverlapActionStack, nil)
+	overlapExec(t, be, `UPDATE runner_jobs SET state = 'cancelled' WHERE id = ?`, ov.RunnerJobID)
+	gap := func(note string, retry any) {
+		overlapExec(t, be, `UPDATE pr_overlaps SET runner_job_id = NULL, outcome_note = ?, next_retry_at = ? WHERE id = ?`, note, retry, ov.ID)
+	}
+	moves := 0
+	be.s.overlapBeforeDispatchCommitHook = func(overlapID, _ int64) {
+		moves++
+		overlapExec(t, be, `UPDATE pr_overlaps SET low_head_sha = ? WHERE id = ?`, fmt.Sprint("moved", moves), overlapID)
+	}
+	defer func() { be.s.overlapBeforeDispatchCommitHook = nil }()
+
+	for _, tc := range []struct {
+		name, note string
+		retry      any
+	}{
+		{"never deferred", "", nil},
+		{"retry due", "no runner", be.clockNow().Add(-time.Minute).UnixMilli()},
+		{"ended babysit push", prOverlapWaitBabysitPrefix + " #1 on #941", be.clockNow().Add(time.Minute).UnixMilli()},
+	} {
+		gap(tc.note, tc.retry)
+		before := moves
+		if wait := be.s.holdPushForPROverlapApply(be.ctx, child.ID); wait != prOverlapWait(parent.Number) {
+			t.Fatalf("%s: push wait = %q", tc.name, wait)
+		}
+		if moves == before {
+			t.Fatalf("%s: dispatch never reached its commit", tc.name)
+		}
+	}
+
+	gap("no runner", be.clockNow().Add(time.Hour).UnixMilli())
+	if wait := be.s.holdPushForPROverlapApply(be.ctx, child.ID); wait != "" {
+		t.Fatalf("parked apply held the push: %q", wait)
+	}
+
+	gap("", nil)
+	overlapExec(t, be, `DELETE FROM project_repos`)
+	if wait := be.s.holdPushForPROverlapApply(be.ctx, child.ID); wait != "" {
+		t.Fatalf("detached repository held the push: %q", wait)
+	}
+	if err := be.s.dispatchPROverlapReconcile(be.ctx, ov.ID); err != nil {
+		t.Fatalf("dispatch for a detached repository: %v", err)
+	}
+}
+
+// Audit 5966.2: a push gate that can't be read is closed, when a push is
+// queued and when a runner claims one.
+func TestPROverlapUnreadablePushGatesHold(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+	var round int64
+	_, child, ov := overlapApplyPair(t, be, 942, 943, PROverlapActionStack, func(child *PullRequest) {
+		if round = failingCIRound(t, be, child); round == 0 {
+			t.Fatal("no babysit round")
+		}
+	})
+	if ov.RunnerJobID == 0 {
+		t.Fatalf("expected a queued Stage-2 job, got %+v", ov)
+	}
+
+	restore := be.breakTable("pr_overlaps")
+	wait := be.s.holdPushForPROverlapApply(be.ctx, child.ID)
+	_, roundHeld := be.s.babysitJobOverlapApplyQ(be.ctx, be.s.db.R, round)
+	_, applyHeld := be.s.reconcileJobBabysitPushQ(be.ctx, be.s.db.R, ov.RunnerJobID)
+	restore()
+	if wait != prOverlapWait(0) || !roundHeld || !applyHeld {
+		t.Fatalf("unreadable overlaps: wait=%q round held=%v apply held=%v", wait, roundHeld, applyHeld)
+	}
+
+	restore = be.breakTable("babysits")
+	_, err := be.s.blockingBabysitPushForOverlap(be.ctx, []*PullRequest{child})
+	restore()
+	if err == nil {
+		t.Fatal("an unreadable babysit read as no running push")
+	}
+
+	old := lookupRunnerJob
+	defer func() { lookupRunnerJob = old }()
+	lookupRunnerJob = func(context.Context, *Service, int64) (*RunnerJob, error) { return nil, errors.New("database is gone") }
+	if _, err := be.s.blockingBabysitPushForOverlap(be.ctx, []*PullRequest{child}); err == nil {
+		t.Fatal("an unreadable job read as no running push")
 	}
 }
