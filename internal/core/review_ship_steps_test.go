@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -30,7 +31,7 @@ func TestShipArmIsPinnedToTheReviewedHead(t *testing.T) {
 	sh := shipThroughOpen(t, e, round)
 	e.exec(`UPDATE pull_requests SET head_sha = ? WHERE id = ?`, tipPushed, sh.res.Pull.ID)
 	e.s.shipArm(e.ctx, sh)
-	if sh.armed {
+	if sh.armed || !strings.Contains(strings.Join(sh.notes, ";"), "not armed") {
 		t.Fatalf("armed = %v, notes = %q: an arm at a head the review didn't read", sh.armed, sh.notes)
 	}
 	var armed int
