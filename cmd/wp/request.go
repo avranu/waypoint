@@ -1337,16 +1337,32 @@ func requestCodes(pos []string) ([]string, error) {
 }
 
 func parseRequestCodes(pos []string, allowProjectShorthand bool) ([]string, error) {
-	codes := listArgs(pos)
+	var codes []string
+	prefix := ""
+	for _, arg := range pos {
+		for _, raw := range strings.Split(arg, ",") {
+			tok := strings.TrimSpace(raw)
+			if tok == "" {
+				continue
+			}
+			if isDigits(tok) {
+				if prefix != "" {
+					codes = append(codes, prefix+tok)
+				} else {
+					codes = append(codes, "R-"+tok)
+				}
+				continue
+			}
+			norm, ok := normalizeRequestCode(tok, allowProjectShorthand)
+			if !ok {
+				return nil, fmt.Errorf("expected a request code like R-12, not %q", tok)
+			}
+			codes = append(codes, norm)
+			prefix = strings.TrimRight(norm, "0123456789")
+		}
+	}
 	if len(codes) == 0 {
 		return nil, errors.New("expected a request code, like R-12")
-	}
-	for i, code := range codes {
-		norm, ok := normalizeRequestCode(code, allowProjectShorthand)
-		if !ok {
-			return nil, fmt.Errorf("expected a request code like R-12, not %q", code)
-		}
-		codes[i] = norm
 	}
 	return codes, nil
 }

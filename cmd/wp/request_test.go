@@ -1317,12 +1317,12 @@ func TestRequestSafetyCLIOutput(t *testing.T) {
 }
 
 func TestRequestCodesFlexibleFormats(t *testing.T) {
-	// Read-only show accepts all unambiguous forms including project shorthands and colon comma lists.
-	got, err := requestShowCodes([]string{"211", "R-139", "WP-677", "WP:123,456", "WP:R-789", "WP900", "R555", "me:3", "me:R-9"})
+	// Read-only show accepts all unambiguous forms including project shorthands and comma lists (c11723).
+	got, err := requestShowCodes([]string{"211", "R-139", "WP-677", "WP:123,456", "WP:R-789", "WP900,901", "R555,556", "me:3,4", "me:R-9"})
 	if err != nil {
 		t.Fatalf("requestShowCodes valid: %v", err)
 	}
-	want := []string{"R-211", "R-139", "WP:R-677", "WP:R-123", "WP:R-456", "WP:R-789", "WP:R-900", "R-555", "me:R-3", "me:R-9"}
+	want := []string{"R-211", "R-139", "WP:R-677", "WP:R-123", "WP:R-456", "WP:R-789", "WP:R-900", "WP:R-901", "R-555", "R-556", "me:R-3", "me:R-4", "me:R-9"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("requestShowCodes = %v, want %v", got, want)
 	}

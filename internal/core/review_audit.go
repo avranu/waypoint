@@ -1264,7 +1264,8 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 // (ownWithPanel): apart from a hook's capture and from a report attached by
 // hand (ownReviewAttached). Its prompt column holds the round's key, which
 // says it was written for that round (once).
-const ownReviewPanel = "Waypoint's automated checks, confirmed against the code; no reviewing model answered"
+// Stored in work_log.reason and queried by exact value — do not rename without migrating existing rows.
+const ownReviewPanel = "Waypoint's Haiku checks, confirmed against the code; no reviewing model answered"
 
 // panelDedupLines is how close two confirmed leads from different checks on
 // the same file may be to merge as duplicates when no reviewer answered

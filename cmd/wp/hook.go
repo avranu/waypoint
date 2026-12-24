@@ -560,7 +560,7 @@ const ralphCommand = `---
 description: Run a progressive-disclosure self-verifying loop until genuinely done (installed by wp hook claude)
 argument-hint: "[--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
 ---
-If no loop is active, run ` + "`wp loop start`" + ` with any flags and goal from ` + "`$ARGUMENTS`" + ` (or ` + "`wp loop status`" + ` / ` + "`wp loop stop`" + `).
+For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if no loop is active, run ` + "`wp loop start`" + ` with any flags and goal from ` + "`$ARGUMENTS`" + `.
 ` + loopGoalDirective + `
 `
 
@@ -571,7 +571,7 @@ const doCommand = `---
 description: Claim a Waypoint task, implement, independently verify, and ship end-to-end (installed by wp hook claude)
 argument-hint: "TASK-KEY [extra guidance] | status | stop"
 ---
-For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if no loop is active, run ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` with ` + "`$ARGUMENTS`" + `.
+For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if no loop is active, run ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` with any extra guidance from ` + "`$ARGUMENTS`" + ` (excluding the task key).
 Claim with ` + "`wp next <TASK-KEY> --no-worktree`" + ` (in a worktree) or ` + "`wp next <TASK-KEY>`" + `. ` + loopTaskDirective + `
 `
 

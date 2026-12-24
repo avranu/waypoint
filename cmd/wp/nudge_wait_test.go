@@ -90,7 +90,7 @@ func TestSleepLoopText(t *testing.T) {
 		{`(wp testsum -- go test ./cmd/wp -run Guard > out.txt 2>&1 &); while pgrep -f '[w]p testsum' >/dev/null; do sleep 10; done`, callerFg,
 			[]string{"Run it as `wp testsum -- go test ./cmd/wp -run Guard`"}},
 		{`timeout 175 bash -c 'until [ -s /tmp/x/b.output ]; do sleep 5; done'; tail /tmp/x/b.output`, callerFg,
-			[]string{"gives up after 175s", "`timeout 590 bash -c 'until [ -s /tmp/x/b.output ]; do sleep 5; done'`", "600000"}},
+			[]string{"gives up after 175s", "a turn each time: ", "`timeout 590 bash -c 'until [ -s /tmp/x/b.output ]; do sleep 5; done'`", "600000"}},
 		{`until grep -q "ready" /tmp/x/run.log; do sleep 15; done`, callerBg,
 			[]string{"run_in_background", "`timeout 590 bash -c 'until grep -q \"ready\" /tmp/x/run.log; do sleep 5; done'`"}},
 		{`until grep -q "ready" /tmp/x/run.log; do sleep 15; done`, callerMain,

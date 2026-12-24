@@ -173,7 +173,7 @@ func (s *Service) fileRunnerFault(ctx context.Context, userID int64, at faultSub
 
 // runnerFaultTaskText is what the task asks of the agent that takes it.
 func runnerFaultTaskText(f *RunnerFault) string {
-	return "CI jobs are failing due to " + f.What + " (infra fault, not code). Waypoint retries them automatically while babysat PRs hold their merge-queue place.\n\n" +
+	return "CI jobs are failing because " + f.What + " (infra fault, not code). Waypoint retries them automatically while babysat PRs hold their merge-queue place.\n\n" +
 		"1. Check `wp ci doctor`, `wp ci status -v`, and the failed job logs below.\n" +
 		"2. Summarize findings; if infra changes are needed, file a draft task (`wp new \"…\" -p PROJECT --draft`) with evidence, then finish this task.\n\n" +
 		"Do not SSH, manually delete/prune/restart on hosts, or edit/PR the infra repo (use only configured deterministic tools like `tidy`). Later sightings append as comments.\n\n"
