@@ -937,6 +937,9 @@ type claudeEvent struct {
 	Subtype   string `json:"subtype"`
 	SessionID string `json:"session_id"`
 	Message   struct {
+		// Model is "<synthetic>" on a message Claude Code wrote itself,
+		// such as "Not logged in".
+		Model   string `json:"model"`
 		Content []struct {
 			Type  string         `json:"type"`
 			Text  string         `json:"text"`
@@ -1141,6 +1144,9 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		}
 		switch ev.Type {
 		case "assistant":
+			if len(ev.Message.Content) > 0 && ev.Message.Model != "<synthetic>" {
+				d.spoke = true
+			}
 			for _, c := range ev.Message.Content {
 				switch c.Type {
 				case "text":
@@ -1519,6 +1525,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		}
 		switch ev.Type {
 		case "text":
+			d.spoke = d.spoke || strings.TrimSpace(ev.Part.Text) != ""
 			texts = append(texts, ev.Part.Text)
 			fmt.Fprintf(out, "%s\n", strings.TrimSpace(ev.Part.Text))
 		case "tool_use":
@@ -1762,6 +1769,7 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		case "assistant":
 			for _, c := range ev.Message.Content {
 				if t := strings.TrimSpace(c.Text); c.Type == "text" && t != "" {
+					d.spoke = true
 					fmt.Fprintf(out, "%s\n", t)
 				}
 			}
@@ -1973,6 +1981,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 				d.sessionID = u.ConversationID
 			}
 			if u.TextDelta != "" {
+				d.spoke = d.spoke || u.StepType == "agent_response"
 				fmt.Fprintf(out, "%s", u.TextDelta)
 			}
 			if over := u.State == "DONE"; u.ToolName != "" && (over || u.State == "ACTIVE") {

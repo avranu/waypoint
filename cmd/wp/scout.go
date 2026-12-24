@@ -903,7 +903,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		}
 		if rl {
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if cliFailedBeforeWork(cause, nil, tokenUse{}, drv.calls.Total(), nil) {
+		} else if printed := !drv.isStream && strings.TrimSpace(stdout.String()) != ""; cliFailedBeforeWork(cause, nil, tokenUse{}, drv.calls.Total(), drv.spoke || printed, nil) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		return resp, cause
@@ -926,7 +926,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 			resp.RateLimited = true
 			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if cliFailedBeforeWork(runErr, ferr, tokens, drv.calls.Total(), structured) {
+		} else if cliFailedBeforeWork(runErr, ferr, tokens, drv.calls.Total(), drv.spoke, structured) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		if runErr != nil && stderrTail.String() != "" {
@@ -941,7 +941,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 			resp.RateLimited = true
 			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
-		} else if cliFailedBeforeWork(runErr, nil, tokens, drv.calls.Total(), structured) {
+		} else if cliFailedBeforeWork(runErr, nil, tokens, drv.calls.Total(), drv.spoke, structured) {
 			resp.ErrorKind = scout.StatusSetupError
 		}
 		return resp, fmt.Errorf("%s exited with error: %w (%s)", bin, runErr, excerpt(stderrTail.String(), 200))
@@ -1005,16 +1005,17 @@ func (r *cliScoutRunner) reportScoutSession(model scout.ModelSpec, workDir, sess
 }
 
 // cliFailedBeforeWork reports whether a CLI process failed before producing
-// any model work (zero tool calls, zero tokens, zero cost, no structured
-// output). Either a non-zero exit (runErr != nil) or an explicit CLI error
+// any model work (no streamed model output, zero tool calls, zero tokens, zero
+// cost, no structured output). Either a non-zero exit (runErr != nil) or an explicit CLI error
 // result (errors.Is(drvErr, errCLIError)) counts as a failure; a clean exit
-// with empty output does not. When a driver returns an error, any answer text
-// is the CLI's own error payload rather than model output (WP-2722).
-func cliFailedBeforeWork(runErr, drvErr error, tokens tokenUse, toolCalls int, structured json.RawMessage) bool {
+// with empty output does not. The driver's answer isn't looked at: on an error
+// it can hold the CLI's own error text, so spoke (cliDriver.spoke) says
+// whether the model wrote anything (WP-2722).
+func cliFailedBeforeWork(runErr, drvErr error, tokens tokenUse, toolCalls int, spoke bool, structured json.RawMessage) bool {
 	if runErr == nil && !errors.Is(drvErr, errCLIError) {
 		return false
 	}
-	return toolCalls == 0 &&
+	return !spoke && toolCalls == 0 &&
 		tokens.Input == 0 && tokens.Output == 0 && tokens.CacheRead == 0 &&
 		tokens.CacheWrite == 0 && tokens.CacheWrite5m == 0 && tokens.CacheWrite1h == 0 &&
 		tokens.CostUSD == 0 &&

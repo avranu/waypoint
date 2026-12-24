@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -915,6 +916,14 @@ if [ -n "$FAKE_CLAUDE_AFTER_TOOL_FAIL" ]; then
   echo "$FAKE_CLAUDE_AFTER_TOOL_FAIL" >&2
   exit 1
 fi
+if [ -n "$FAKE_CLAUDE_AFTER_TEXT_FAIL" ]; then
+  echo '{"type":"assistant","message":{"model":"claude-haiku","content":[{"type":"text","text":"Checking the token validation."}]}}'
+  exit 1
+fi
+if [ -n "$FAKE_CLAUDE_SYNTHETIC_FAIL" ]; then
+  echo '{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]}}'
+  exit 1
+fi
 if [ -n "$FAKE_CLAUDE_EMPTY_OK" ]; then
   exit 0
 fi
@@ -965,12 +974,12 @@ func newScoutRouteEnv(t *testing.T) *scoutRouteEnv {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("OPENLLMS_BASE_URL", "https://openllms.example.test")
 	t.Setenv("OPENLLMS_API_KEY", "test-openllms-secret")
-	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_PROJECT", "WP_TASK", "WP_SCOUT_PARENT_SESSION", "FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_AFTER_TOOL_FAIL", "FAKE_CLAUDE_EMPTY_OK", "FAKE_CLAUDE_ERROR_RESULT", "FAKE_CLAUDE_ERROR_EXIT", "FAKE_CLAUDE_ERROR_AFTER_TOKENS"} {
+	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_PROJECT", "WP_TASK", "WP_SCOUT_PARENT_SESSION", "FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_AFTER_TOOL_FAIL", "FAKE_CLAUDE_AFTER_TEXT_FAIL", "FAKE_CLAUDE_SYNTHETIC_FAIL", "FAKE_CLAUDE_EMPTY_OK", "FAKE_CLAUDE_ERROR_RESULT", "FAKE_CLAUDE_ERROR_EXIT", "FAKE_CLAUDE_ERROR_AFTER_TOKENS"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("FAKE_CLAUDE_OUT", e.claudeRec)
 	t.Setenv("FAKE_OPENCODE_OUT", e.opencodeRec)
-	passTestEnv(t, "FAKE_CLAUDE_OUT", "FAKE_OPENCODE_OUT", "FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_AFTER_TOOL_FAIL", "FAKE_CLAUDE_EMPTY_OK", "FAKE_CLAUDE_ERROR_RESULT", "FAKE_CLAUDE_ERROR_EXIT", "FAKE_CLAUDE_ERROR_AFTER_TOKENS")
+	passTestEnv(t, "FAKE_CLAUDE_OUT", "FAKE_OPENCODE_OUT", "FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_AFTER_TOOL_FAIL", "FAKE_CLAUDE_AFTER_TEXT_FAIL", "FAKE_CLAUDE_SYNTHETIC_FAIL", "FAKE_CLAUDE_EMPTY_OK", "FAKE_CLAUDE_ERROR_RESULT", "FAKE_CLAUDE_ERROR_EXIT", "FAKE_CLAUDE_ERROR_AFTER_TOKENS")
 
 	bin := t.TempDir()
 	for name, script := range map[string]string{"claude": scoutFakeClaude, "opencode": scoutFakeOpencode} {
@@ -1344,6 +1353,54 @@ func TestScoutCLIRunnerClassifiesSetupErrors(t *testing.T) {
 			t.Errorf("after-tool failure status = %q, want %q (err %q)", got, scout.StatusError, b.Slices[0].Error)
 		}
 	})
+	t.Run("failure after streamed model text stays error; the CLI's own message does not count", func(t *testing.T) {
+		for env, want := range map[string]string{
+			"FAKE_CLAUDE_AFTER_TEXT_FAIL": scout.StatusError,
+			"FAKE_CLAUDE_SYNTHETIC_FAIL":  scout.StatusSetupError,
+		} {
+			e := newScoutRouteEnv(t)
+			t.Setenv(env, "1")
+			code, out, errOut := e.wp("scout", e.manifest, "--models", "haiku", "--no-dedup", "--json")
+			var b scout.Bundle
+			if err := json.Unmarshal([]byte(out), &b); err != nil || len(b.Slices) != 1 {
+				t.Fatalf("%s: scout exit %d, bundle: %v\nout=%s err=%s", env, code, err, out, errOut)
+			}
+			if got := b.Slices[0].Status; got != want {
+				t.Errorf("%s: status = %q, want %q (err %q)", env, got, want, b.Slices[0].Error)
+			}
+		}
+	})
+	t.Run("every streaming driver marks model output", func(t *testing.T) {
+		oldGuard := agyReadGuard
+		agyReadGuard = func() error { return nil }
+		t.Cleanup(func() { agyReadGuard = oldGuard })
+		job := agentJob{ReadOnly: true, Permission: "read"}
+		curWork := filepath.Join(t.TempDir(), "job1-test")
+		if err := os.MkdirAll(curWork, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		agy, err := antigravityDriver(job, "hi", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, err := cursorDriver(job, "hi", curWork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, c := range map[string]struct {
+			drv  *cliDriver
+			line string
+		}{
+			"antigravity": {agy, `{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"partial"}}`},
+			"cursor":      {cur, `{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}]}}`},
+		} {
+			c.drv.line([]byte(c.line), newLogSink())
+			_, st, tok, ferr := c.drv.finish(nil)
+			if cliFailedBeforeWork(errors.New("exit status 1"), ferr, tok, 0, c.drv.spoke, st) {
+				t.Errorf("%s: partial model output classified as failed before work (spoke=%t)", name, c.drv.spoke)
+			}
+		}
+	})
 	t.Run("zero-exit without output is error not setup_error", func(t *testing.T) {
 		e := newScoutRouteEnv(t)
 		t.Setenv("FAKE_CLAUDE_EMPTY_OK", "1")
@@ -1418,7 +1475,7 @@ func TestScoutCLIRunnerClassifiesSetupErrors(t *testing.T) {
 		}
 		agy.line([]byte(`{"event":"result","result":{"status":"ERROR","response":"Please sign in","error":"auth failed"}}`), sink)
 		ans, st, tok, ferr := agy.finish(nil)
-		if ans == "" || !cliFailedBeforeWork(nil, ferr, tok, 0, st) {
+		if ans == "" || !cliFailedBeforeWork(nil, ferr, tok, 0, agy.spoke, st) {
 			t.Errorf("antigravity error result: ans=%q ferr=%v -> cliFailedBeforeWork=false, want true", ans, ferr)
 		}
 
@@ -1432,7 +1489,7 @@ func TestScoutCLIRunnerClassifiesSetupErrors(t *testing.T) {
 		}
 		cur.line([]byte(`{"type":"result","is_error":true,"result":"Unauthorized"}`), sink)
 		ans, st, tok, ferr = cur.finish(nil)
-		if ans == "" || !cliFailedBeforeWork(nil, ferr, tok, 0, st) {
+		if ans == "" || !cliFailedBeforeWork(nil, ferr, tok, 0, cur.spoke, st) {
 			t.Errorf("cursor error result: ans=%q ferr=%v -> cliFailedBeforeWork=false, want true", ans, ferr)
 		}
 
@@ -1446,7 +1503,7 @@ func TestScoutCLIRunnerClassifiesSetupErrors(t *testing.T) {
 			t.Errorf("codex sessionID = %q, want thr-1", cx.sessionID)
 		}
 		_, st, tok, ferr = cx.finish(nil)
-		if !cliFailedBeforeWork(nil, ferr, tok, 0, st) {
+		if !cliFailedBeforeWork(nil, ferr, tok, 0, cx.spoke, st) {
 			t.Errorf("codex error result: ferr=%v -> cliFailedBeforeWork=false, want true", ferr)
 		}
 	})
