@@ -112,8 +112,9 @@ func isMinorVersionTail(rest string) bool {
 // carry on the number (so claude-fable-5-20260101 stays on claude-fable-5
 // instead of matching claude-fable-5-2), a major-only prefix ending in a
 // digit does not match a different minor version (so claude-opus-5-6 does not
-// falsely match claude-opus-5, WP-2677), and a colon-tagged variant (:free,
-// :exacto, :nitro) does not falsely match the bare parent row.
+// falsely match claude-opus-5, WP-2677), a colon-tagged variant (:free,
+// :exacto, :nitro) does not falsely match the bare parent row, and a free id
+// (:free or -free) matches only a free row.
 func PriceIDMatches(lowID, prefix string) bool {
 	lowID = strength.NormalizeClaudeDots(lowID)
 	prefix = strength.NormalizeClaudeDots(prefix)
@@ -124,7 +125,7 @@ func PriceIDMatches(lowID, prefix string) bool {
 	if rest == "" {
 		return true
 	}
-	if rest[0] == ':' {
+	if rest[0] == ':' || (strength.IsFreeModel(lowID) && !strength.IsFreeModel(prefix)) {
 		return false
 	}
 	if prefix[len(prefix)-1] < '0' || prefix[len(prefix)-1] > '9' {
