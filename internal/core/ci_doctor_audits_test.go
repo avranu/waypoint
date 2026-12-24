@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -1135,9 +1136,10 @@ func TestCIDoctorRecoversCancelledTaskStrandedRunningJob(t *testing.T) {
 	}
 	cancelAt := ae.clockNow()
 
-	// Immediately after cancel (< gatewayPollStaleAfter): still active while runner reports finish.
-	if slots, err := ae.s.gatewaySlotState(ae.ctx); err != nil || slots.active != 1 || slots.unreachable != 0 {
-		t.Fatalf("slots right after cancel = %+v (%v), want active=1 unreachable=0", slots, err)
+	// Immediately after cancel (< gatewayPollStaleAfter): remote gateway slot
+	// is freed immediately (active=0) while job is healthy (unreachable=0).
+	if slots, err := ae.s.gatewaySlotState(ae.ctx); err != nil || slots.active != 0 || slots.unreachable != 0 {
+		t.Fatalf("slots right after cancel = %+v (%v), want active=0 unreachable=0", slots, err)
 	}
 
 	// Past gatewayPollStaleAfter (5m): classified as silent poll, releasing the active slot.
@@ -1160,4 +1162,262 @@ func TestCIDoctorRecoversCancelledTaskStrandedRunningJob(t *testing.T) {
 	if len(got.Attempts) != 1 || got.Attempts[0].GatewayError != "unreachable" {
 		t.Fatalf("recovered stranded cancel attempt = %+v, want unreachable", got.Attempts)
 	}
+}
+
+// c11719: a gateway audit job whose runner cancelled its gateway task (on
+// gateway_stalled, queued_too_long, or unreachable) and is still finishing its
+// local helper panel (hx.finish() waiting on <-pj.done) must NOT be flagged as
+// silent-poll at 5m, cancelled as an unreachable sibling, or killed by
+// CheckAudits at 15m — both when remote cancel succeeded ('cancelled') and when
+// remote cancel failed ('cancelling'). Meanwhile, its remote gateway slot is
+// freed immediately, and a truly stranded job is still recovered once the
+// helper panel grace expires.
+func TestCIDoctorPreservesHelperPanelAfterGatewayCancel(t *testing.T) {
+	t.Run("cancelled gateway task with helper panel is preserved while hx.finish runs", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		_ = taskGateway(t, ae.s)
+		gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		cursorBox := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}}
+			r.Features = []string{FeatureAudit, FeatureConfine}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free", "cursor/grok-4.7-medium"},
+			helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Panel: []PanelCheck{{Name: "security", Ask: "check"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		claim := ae.takeOn(gwBox)
+		_ = ae.startTask(claim.ID)
+
+		// Runner cancels stalled/queued task at the gateway and now waits in hx.finish().
+		if err := ae.s.CancelGatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		cancelAt := ae.clockNow()
+
+		// Right after cancel: remote gateway slot is already free (active=0) and job is healthy (unreachable=0).
+		if slots, err := ae.s.gatewaySlotState(ae.ctx); err != nil || slots.active != 0 || slots.unreachable != 0 {
+			t.Fatalf("slots right after cancel = %+v (%v), want active=0 unreachable=0", slots, err)
+		}
+
+		// At +6m (> gatewayPollStaleAfter) and +20m (> gatewayServerSilentPollRecover):
+		// job must stay healthy, unflagged, uncancelled by siblings, and untouched by CheckAudits.
+		for _, dt := range []time.Duration{gatewayPollStaleAfter + time.Minute, gatewayServerSilentPollRecover + 5*time.Minute} {
+			ae.setClock(cancelAt.Add(dt))
+			if slots, err := ae.s.gatewaySlotState(ae.ctx); err != nil || slots.active != 0 || slots.unreachable != 0 {
+				t.Fatalf("at +%s: slots = %+v (%v), want active=0 unreachable=0", dt, slots, err)
+			}
+			rep, err := ae.s.inspectGatewayAudits(ae.ctx, 0, ae.clockNow())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rep.flagged) != 0 || len(rep.recoverable) != 0 {
+				t.Fatalf("at +%s: helper-finishing job falsely flagged: %+v", dt, rep)
+			}
+			if ae.s.isQueuedOrUnreachableGatewayAudit(ae.ctx, ae.audit(a.ID)) {
+				t.Fatalf("at +%s: helper-finishing job must not look queued/unreachable to siblings", dt)
+			}
+			ae.s.CheckAudits(ae.ctx)
+			ae.work()
+			if got := ae.audit(a.ID); got.Status != AuditRunning {
+				t.Fatalf("at +%s: CheckAudits killed healthy helper-panel job: status=%s attempts=%+v", dt, got.Status, got.Attempts)
+			}
+		}
+
+		// Once the helper panel finishes at +20m, runner reports gateway_stalled and fails over cleanly.
+		ae.finish(claim.ID, "failed", map[string]any{"cli": GatewayCLI, "gateway_error": GatewayStalled}, "stalled")
+		ae.work()
+		nextClaim := ae.takeOn(cursorBox)
+		if in := agentJobOf(t, nextClaim); in.CLI != "cursor" || in.Model != "grok-4.7-medium" {
+			t.Fatalf("expected failover to cursor/grok-4.7-medium, got %+v", in)
+		}
+		got := ae.audit(a.ID)
+		if len(got.Attempts) != 1 || got.Attempts[0].GatewayError != GatewayStalled {
+			t.Fatalf("attempt = %+v, want gateway_stalled preserved (not clobbered by unreachable)", got.Attempts)
+		}
+	})
+
+	t.Run("unreachable cancel error still protects helper panel and retries remote cancel on finish", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free"},
+			helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Panel: []PanelCheck{{Name: "security", Ask: "check"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		claim := ae.takeOn(gwBox)
+		v := ae.startTask(claim.ID)
+
+		// Sustained gateway outage triggers unreachable fail-fast on runner.
+		t0 := ae.clockNow()
+		ae.s.gwHealth.notePollUnreachable(t0, claim.ID, v.ID, "503 Service Unavailable")
+		ae.setClock(t0.Add(gatewayPollStaleAfter + time.Minute))
+		ae.s.gwHealth.notePollUnreachable(ae.clockNow(), claim.ID, v.ID, "503 Service Unavailable")
+
+		// Runner calls CancelGatewayTask while gateway is still down: remote CancelTask fails.
+		gw.mu.Lock()
+		gw.cancelErr = errors.New("503 Service Unavailable")
+		gw.mu.Unlock()
+		if err := ae.s.CancelGatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		cancelAt := ae.clockNow()
+
+		// 20m later while hx.finish() runs: neither gwJobUnreachable nor gwJobSilentPoll may kill it.
+		ae.setClock(cancelAt.Add(gatewayServerSilentPollRecover + 5*time.Minute))
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		if got := ae.audit(a.ID); got.Status != AuditRunning {
+			t.Fatalf("CheckAudits killed helper-panel job after failed remote cancel: status=%s attempts=%+v", got.Status, got.Attempts)
+		}
+
+		// Gateway recovers; runner finishes hx.finish() and reports unreachable; server retries CancelTask.
+		gw.mu.Lock()
+		gw.cancelErr = nil
+		gw.mu.Unlock()
+		ae.finish(claim.ID, "failed", map[string]any{"cli": GatewayCLI, "gateway_error": "unreachable"}, "unreachable")
+		ae.work()
+		gw.mu.Lock()
+		cancels := slices.Clone(gw.cancels)
+		gw.mu.Unlock()
+		if !slices.Contains(cancels, v.ID) {
+			t.Fatalf("expected settleAuditMode to retry remote CancelTask for %s after failed runner cancel, got %v", v.ID, cancels)
+		}
+	})
+
+	t.Run("stranded helper-panel job is still recovered past panel grace", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		_ = taskGateway(t, ae.s)
+		gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		cursorBox := ae.runner(ae.admin, "cursorbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}}
+			r.Features = []string{FeatureAudit, FeatureConfine}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free", "cursor/grok-4.7-medium"},
+			helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Panel: []PanelCheck{{Name: "security", Ask: "check"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		claim := ae.takeOn(gwBox)
+		_ = ae.startTask(claim.ID)
+		if err := ae.s.CancelGatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		cancelAt := ae.clockNow()
+
+		// Past gatewayTerminalPanelGrace (45m) + recovery margin (10m) = 55m: recovered cleanly.
+		ae.setClock(cancelAt.Add(gatewayTerminalPanelGrace + gatewayServerSilentPollRecover - gatewayPollStaleAfter + time.Minute))
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		nextClaim := ae.takeOn(cursorBox)
+		if in := agentJobOf(t, nextClaim); in.CLI != "cursor" || in.Model != "grok-4.7-medium" {
+			t.Fatalf("expected failover after stranded helper-panel cancel, got %+v", in)
+		}
+		if got := ae.audit(a.ID); len(got.Attempts) != 1 || got.Attempts[0].GatewayError != "unreachable" {
+			t.Fatalf("recovered stranded helper-panel attempt = %+v, want unreachable", got.Attempts)
+		}
+	})
+
+	t.Run("terminal succeeded and failed tasks respect helper and resend budgets", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		// Job 1: succeeded WITH Verify helper (hx.join() running) -> protected at +20m.
+		aVerify, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free"},
+			helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Verify: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Job 2: succeeded WITHOUT helpers (footprint check has nil helpers), runner crashes -> recovered at +16m.
+		aPlain, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			purpose: AuditFootprint,
+			Models:  []string{"gateway/free"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Job 3: failed (interrupted resend possible up to 22m) WITHOUT helpers -> protected at +20m.
+		aFailed, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		cVerify := ae.takeOn(gwBox)
+		cPlain := ae.takeOn(gwBox)
+		cFailed := ae.takeOn(gwBox)
+		vVerify := ae.startTask(cVerify.ID)
+		vPlain := ae.startTask(cPlain.ID)
+		vFailed := ae.startTask(cFailed.ID)
+
+		gw.ends(vVerify.ID, GatewayTaskSucceeded, "vendor/m1", "", map[string]any{"summary": "ok", "findings": []any{}})
+		gw.ends(vPlain.ID, GatewayTaskSucceeded, "vendor/m1", "", map[string]any{"summary": "ok", "findings": []any{}})
+		gw.ends(vFailed.ID, GatewayTaskFailed, "vendor/m1", "interrupted", nil)
+		_ = ae.task(cVerify.ID)
+		_ = ae.task(cPlain.ID)
+		_ = ae.task(cFailed.ID)
+		doneAt := ae.clockNow()
+
+		// At +16m: plain succeeded (no helpers) is recovered, while verify-helper succeeded
+		// and interrupted-resend failed remain running.
+		ae.setClock(doneAt.Add(gatewayServerSilentPollRecover + time.Minute))
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		if got := ae.audit(aPlain.ID); got.Status == AuditRunning {
+			t.Fatalf("stranded succeeded job without helpers should have been recovered at +16m: %+v", got)
+		}
+		if got := ae.audit(aVerify.ID); got.Status != AuditRunning {
+			t.Fatalf("succeeded job running hx.join(verify) was falsely killed at +16m: %+v", got)
+		}
+		if got := ae.audit(aFailed.ID); got.Status != AuditRunning {
+			t.Fatalf("failed job possibly resending interrupted task was falsely killed at +16m: %+v", got)
+		}
+
+		// At +41m (> gatewayTerminalFailedGrace 30m + 10m margin): failed job is recovered,
+		// while verify-helper succeeded job is still protected (60m grace).
+		ae.setClock(doneAt.Add(gatewayTerminalFailedGrace + gatewayServerSilentPollRecover - gatewayPollStaleAfter + time.Minute))
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		if got := ae.audit(aFailed.ID); got.Status == AuditRunning {
+			t.Fatalf("stranded failed job should have been recovered past failed grace: %+v", got)
+		}
+		if got := ae.audit(aVerify.ID); got.Status != AuditRunning {
+			t.Fatalf("succeeded job running hx.join(verify) was falsely killed at +41m: %+v", got)
+		}
+
+		// At +71m (> gatewayTerminalJoinGrace 60m + 10m margin): stranded verify-helper job is recovered.
+		ae.setClock(doneAt.Add(gatewayTerminalJoinGrace + gatewayServerSilentPollRecover - gatewayPollStaleAfter + time.Minute))
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		if got := ae.audit(aVerify.ID); got.Status == AuditRunning {
+			t.Fatalf("stranded verify-helper job should have been recovered past join grace: %+v", got)
+		}
+	})
 }

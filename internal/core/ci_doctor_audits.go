@@ -787,12 +787,11 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 	rep := gatewayAuditHealthReport{limit: s.gatewayTaskLimit(ctx)}
 	rep.globalErrs, rep.lastErr, rep.bpUntil, rep.bpKind = s.gwHealth.globalSummary(now)
 
+	// #nosec G202 -- gatewayJobInputColsSQL is a fixed SQL constant.
 	runQuery := `SELECT j.id, CASE WHEN j.source = ? THEN j.source_id ELSE 0 END,
 		coalesce(j.started_at, j.created_at),
 		coalesce(gt.task_id, ''), coalesce(gt.status, ''),
-		coalesce(gt.created_at, 0), coalesce(gt.running_at, 0), coalesce(gt.polled_at, 0),
-		CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_queue_max') AS INTEGER), 0) ELSE 0 END,
-		CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_run_max') AS INTEGER), 0) ELSE 0 END
+		coalesce(gt.created_at, 0), coalesce(gt.running_at, 0), coalesce(gt.polled_at, 0),` + gatewayJobInputColsSQL + `
 		FROM runner_jobs j
 		LEFT JOIN gateway_tasks gt ON gt.rowid = (
 			SELECT g2.rowid FROM gateway_tasks g2
@@ -813,45 +812,56 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 		return rep, err
 	}
 	for rows.Next() {
-		var jobID, auditID, startedAt, createdAt, runningAt, polledAt, queueMaxSecs, runMaxSecs int64
-		var taskID, status string
-		if serr := rows.Scan(&jobID, &auditID, &startedAt, &taskID, &status, &createdAt, &runningAt, &polledAt, &queueMaxSecs, &runMaxSecs); serr != nil {
+		var auditID int64
+		var snap gatewayJobSnapshot
+		var hasPanel, hasPost int
+		if serr := rows.Scan(&snap.jobID, &auditID, &snap.startedAt, &snap.taskID, &snap.status, &snap.createdAt, &snap.runningAt, &snap.polledAt, &snap.queueMaxSecs, &snap.runMaxSecs, &hasPanel, &hasPost); serr != nil {
 			_ = rows.Close()
 			return rep, serr
 		}
+		snap.hasHelperPanel = hasPanel != 0
+		snap.hasHelperPost = hasPost != 0
 		rep.totalRunning++
-		cl := s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, runningAt, polledAt, queueMaxSecs, runMaxSecs)
+		cl := s.classifyGatewayJob(now, snap)
 		var w wedgedGatewayJob
 		flagged := false
 		switch cl.class {
 		case gwJobUnreachable:
 			w = wedgedGatewayJob{
-				jobID:       jobID,
+				jobID:       snap.jobID,
 				auditID:     auditID,
-				taskID:      taskID,
+				taskID:      snap.taskID,
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("The gateway stayed unreachable for task %s (%s, %d errors; last: %s).", cmp(taskID, "unknown"), ShortDuration(cl.dur), cl.unreachCount, cmp(cl.unreachErr, "unreachable")),
+				why:         fmt.Sprintf("The gateway stayed unreachable for task %s (%s, %d errors; last: %s).", cmp(snap.taskID, "unknown"), ShortDuration(cl.dur), cl.unreachCount, cmp(cl.unreachErr, "unreachable")),
 				recoverable: cl.dur >= gatewayServerUnreachRecover,
 			}
 			flagged = true
 		case gwJobSilentPoll:
+			recoverAfter := cl.recoverAfter
+			if recoverAfter <= 0 {
+				recoverAfter = gatewayServerSilentPollRecover
+			}
+			why := fmt.Sprintf("Gateway task %s had no successful status poll for %s.", snap.taskID, ShortDuration(cl.dur))
+			if isGatewayRunnerDoneStatus(snap.status) {
+				why = fmt.Sprintf("Gateway task %s ended (%s) %s ago without the runner finishing the job.", snap.taskID, snap.status, ShortDuration(cl.dur))
+			}
 			w = wedgedGatewayJob{
-				jobID:       jobID,
+				jobID:       snap.jobID,
 				auditID:     auditID,
-				taskID:      taskID,
+				taskID:      snap.taskID,
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("Gateway task %s had no successful status poll for %s.", taskID, ShortDuration(cl.dur)),
-				recoverable: cl.dur >= gatewayServerSilentPollRecover,
+				why:         why,
+				recoverable: cl.dur >= recoverAfter,
 			}
 			flagged = true
 		case gwJobQueued:
 			if cl.dur >= gatewayDoctorQueuedStall {
 				w = wedgedGatewayJob{
-					jobID:       jobID,
+					jobID:       snap.jobID,
 					auditID:     auditID,
-					taskID:      taskID,
+					taskID:      snap.taskID,
 					errKind:     gatewayQueuedTooLong,
-					why:         fmt.Sprintf("Gateway task %s stayed queued for %s without starting.", taskID, ShortDuration(cl.dur)),
+					why:         fmt.Sprintf("Gateway task %s stayed queued for %s without starting.", snap.taskID, ShortDuration(cl.dur)),
 					recoverable: cl.dur >= gatewayServerQueuedRecover,
 				}
 				flagged = true
@@ -859,24 +869,28 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 		case gwJobRunningStalled:
 			rep.active++
 			w = wedgedGatewayJob{
-				jobID:       jobID,
+				jobID:       snap.jobID,
 				auditID:     auditID,
-				taskID:      taskID,
+				taskID:      snap.taskID,
 				errKind:     GatewayStalled,
-				why:         fmt.Sprintf("Gateway task %s stayed %s for %s without finishing (limit %s).", taskID, cmp(status, "running"), ShortDuration(cl.dur), ShortDuration(cl.runMax)),
+				why:         fmt.Sprintf("Gateway task %s stayed %s for %s without finishing (limit %s).", snap.taskID, cmp(snap.status, "running"), ShortDuration(cl.dur), ShortDuration(cl.runMax)),
 				recoverable: cl.dur >= cl.runMax+gatewayServerRunRecoverGrace,
 			}
 			flagged = true
 		case gwJobNoTask:
 			w = wedgedGatewayJob{
-				jobID:       jobID,
+				jobID:       snap.jobID,
 				auditID:     auditID,
 				taskID:      "",
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("Gateway audit job #%d ran for %s without creating a gateway task.", jobID, ShortDuration(cl.dur)),
+				why:         fmt.Sprintf("Gateway audit job #%d ran for %s without creating a gateway task.", snap.jobID, ShortDuration(cl.dur)),
 				recoverable: true,
 			}
 			flagged = true
+		case gwJobFinishing:
+			// Gateway task already ended (or runner requested cancel); runner
+			// is finishing local post-task work or reporting finish within
+			// budget, and no longer holds an active OpenLLMs slot.
 		case gwJobActive:
 			rep.active++
 		}

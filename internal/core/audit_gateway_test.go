@@ -21,15 +21,16 @@ import (
 // whatever LLM the environment had.
 type taskLLM struct {
 	LLM
-	mu      sync.Mutex
-	specs   []gatewayTaskSpec
-	sizes   []int64
-	refuse  []error
-	tasks   map[string]*gatewayTask
-	taskErr error
-	cancels []string
-	reports []feedbackReport
-	report  error
+	mu        sync.Mutex
+	specs     []gatewayTaskSpec
+	sizes     []int64
+	refuse    []error
+	tasks     map[string]*gatewayTask
+	taskErr   error
+	cancelErr error
+	cancels   []string
+	reports   []feedbackReport
+	report    error
 	// limits and limitsErr are what the key's task_limits answer;
 	// limitsCalls counts the asks.
 	limits      GatewayLimits
@@ -87,6 +88,9 @@ func (l *taskLLM) Task(ctx context.Context, p *AIProvider, id string) (*gatewayT
 func (l *taskLLM) CancelTask(ctx context.Context, p *AIProvider, id string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.cancelErr != nil {
+		return l.cancelErr
+	}
 	l.cancels = append(l.cancels, id)
 	return nil
 }
@@ -3686,5 +3690,13 @@ func TestGatewayTimeoutHierarchyInvariants(t *testing.T) {
 	}
 	if gatewayTaskRunMax > gatewayAuditTimeout-gatewayTaskSlack {
 		t.Fatalf("gatewayTaskRunMax = %ds > gatewayAuditTimeout-slack (%ds)", gatewayTaskRunMax, gatewayAuditTimeout-gatewayTaskSlack)
+	}
+	if gatewayTerminalFailedGrace <= GatewayAdmitWait+GatewayRunnerUploadTimeout {
+		t.Fatalf("gatewayTerminalFailedGrace (%s) must exceed GatewayAdmitWait (%s) + GatewayRunnerUploadTimeout (%s)",
+			gatewayTerminalFailedGrace, GatewayAdmitWait, GatewayRunnerUploadTimeout)
+	}
+	if gatewayTerminalJoinGrace <= gatewayTerminalPanelGrace {
+		t.Fatalf("gatewayTerminalJoinGrace (%s) must exceed gatewayTerminalPanelGrace (%s)",
+			gatewayTerminalJoinGrace, gatewayTerminalPanelGrace)
 	}
 }
