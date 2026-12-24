@@ -1380,13 +1380,28 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusFailed, note+" (apply attempts exhausted)")
 			return true
 		}
+		// The run's own push may not have reached pull_requests yet: record the
+		// pushed commit, or the re-run would read it as someone else's. A
+		// finished push also resolved the conflicts detection recorded, so a
+		// re-run with nothing left to merge must not fail for not pushing.
+		lowSHA, highSHA := prA.HeadSHA, prB.HeadSHA
+		if pushed && pushedSHA != "" && checkedOutPR != nil {
+			switch checkedOutPR.ID {
+			case prA.ID:
+				lowSHA = pushedSHA
+			case prB.ID:
+				highSHA = pushedSHA
+			}
+		}
 		var requeued bool
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
 			res, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 				SET status = ?, stage = ?, low_head_sha = ?, high_head_sha = ?,
+				    conflict_files_json = CASE WHEN ? THEN '[]' ELSE conflict_files_json END,
 				    runner_job_id = NULL, outcome_note = ?, next_retry_at = NULL, updated_at = ?
 				WHERE id = ? AND runner_job_id = ? AND status != ?`,
-				proverlap.StatusApplying, proverlap.StageApply, prA.HeadSHA, prB.HeadSHA,
+				proverlap.StatusApplying, proverlap.StageApply, lowSHA, highSHA,
+				pushed && state == "done",
 				excerpt(note, 500), s.nowMS(), row.ID, jobID, proverlap.StatusDismissed)
 			if err != nil {
 				return err
@@ -1400,6 +1415,12 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			return true
 		}
 		if requeued {
+			if pushed && checkedOutPR != nil {
+				s.refreshFromForge(ctx, checkedOutPR.ID)
+				if pushedSHA == "" {
+					s.syncOverlapHeadSHA(ctx, row.ID, checkedOutPR.ID, checkedOutPR.HeadSHA)
+				}
+			}
 			suppressNudge(stackChild.ID)
 			bg := withoutLineLocks(context.WithoutCancel(ctx))
 			s.goBG(func() {
@@ -1499,36 +1520,30 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		}
 	}
 
+	// headsChanged already excuses the job's own push, so what is left is a
+	// commit the run may not have seen: on the stack parent (not gated while
+	// Stage 2 runs) or on the branch it pushed to. Pushing doesn't change that,
+	// so a pushed run is never finalized over it (5931.1).
 	if (baseMismatch || headsChanged) && row.Stage == proverlap.StageApply && !hasHeldProtected {
-		alreadyStackedChildPush := !baseMismatch && dec.Action == proverlap.ActionStack && pushed &&
-			(prA.BaseRef == prB.HeadRef || prB.BaseRef == prA.HeadRef) &&
-			(checkedOutPR == nil || pushedSHA == "" || sameSHA(checkedOutPR.HeadSHA, pushedSHA) ||
-				(checkedOutPR.ID == prA.ID && sameSHA(checkedOutPR.HeadSHA, row.LowHeadSHA)) ||
-				(checkedOutPR.ID == prB.ID && sameSHA(checkedOutPR.HeadSHA, row.HighHeadSHA)))
-		if !alreadyStackedChildPush {
-			if holdUnfinishedStage2Push(dec, "heads or base changed while Stage-2 reconciliation was applying after pushing commits; human review needed") {
-				return
-			}
-			if baseMismatch {
-				if pushed && checkedOutPR != nil {
-					s.refreshFromForge(ctx, checkedOutPR.ID)
-				}
-				s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusResolved, "pull requests no longer target the expected base branch")
-				if prA.BaseRef == prB.BaseRef {
-					recheckPRID = prA.ID
-				}
-				return
-			}
-			if !pushed && requeueStackedApplyAfterHeadChange("heads changed while stacked reconciliation was applying; re-running integration") {
-				return
-			}
-			if pushed && checkedOutPR != nil {
-				s.refreshFromForge(ctx, checkedOutPR.ID)
-			}
-			s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusResolved, "heads changed while reconciliation was applying; re-checking")
-			recheckPRID = prA.ID
+		if holdUnfinishedStage2Push(dec, "heads or base changed while Stage-2 reconciliation was applying after pushing commits; human review needed") {
 			return
 		}
+		if !baseMismatch && requeueStackedApplyAfterHeadChange("heads changed while stacked reconciliation was applying; re-running integration") {
+			return
+		}
+		if pushed && checkedOutPR != nil {
+			s.refreshFromForge(ctx, checkedOutPR.ID)
+		}
+		if baseMismatch {
+			s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusResolved, "pull requests no longer target the expected base branch")
+			if prA.BaseRef == prB.BaseRef {
+				recheckPRID = prA.ID
+			}
+			return
+		}
+		s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusResolved, "heads changed while reconciliation was applying; re-checking")
+		recheckPRID = prA.ID
+		return
 	}
 
 	f, err := s.forgeByID(ctx, prA.ForgeID)

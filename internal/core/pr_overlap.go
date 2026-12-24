@@ -178,8 +178,8 @@ const overlapStage2TargetSQL = `COALESCE(NULLIF(o.target_pr_id, 0), NULLIF(o.chi
 // overlapStage2GatedPRSQL returns a SQL predicate on table alias o matching
 // every PR that must not receive concurrent babysit pushes while a Stage-2
 // apply job is running or awaiting finish handling (WP-2735, 5834.3):
-//   - ActionStack: only the child PR (parent stays unblocked; parent pushes
-//     during Stage-2 are safely handled by alreadyStackedChildPush and
+//   - ActionStack: only the child PR (parent stays unblocked; a parent push
+//     during Stage-2 re-runs it, whether or not the run pushed:
 //     requeueStackedApplyAfterHeadChange).
 //   - ActionConsolidate: both keep_pr_id and close_pr_id (low_pr_id and
 //     high_pr_id), because close_pr_id is being folded into keep_pr_id and
