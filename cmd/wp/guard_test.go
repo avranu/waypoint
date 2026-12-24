@@ -3872,6 +3872,12 @@ func TestGuardAudit5949StdinScriptsAndConditionalDirs(t *testing.T) {
 		{`cd /etc | { cat; }; echo x > hosts`, ""},
 		{`bash -c 'S=cd; ($S /etc); echo x > hosts'`, ""},
 
+		// eval checks its script as written and expanded: a relative cd in it
+		// still applies once.
+		{`cd /etc/ssh; S=cd; eval '$S ..'; echo x > passwd`, ruleHost},
+		{`cd /etc/ssh; D=..; eval 'cd $D'; echo x > passwd`, ruleHost},
+		{`cd /etc/ssh; D=..; eval "cd $D"; echo x > passwd`, ruleHost},
+
 		// 5949.6: npx checks every candidate directory after conditional cd.
 		{`npx left-pad`, ""},
 		{`if true; then cd /tmp; fi; npx left-pad`, ruleInstall},

@@ -2583,6 +2583,10 @@ func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map
 }
 
 func (g *guard) expandAndRun(what, script string, outerVars, extraVars map[string][]string, execFn func(string) (*guardHit, scriptOutput)) (*guardHit, scriptOutput) {
+	// The script runs once, however many readings of it are checked. eval's
+	// run in this shell, so each starts from the same directory: a relative
+	// cd must not apply twice.
+	dir, altDirs := g.dir, append([]string(nil), g.altDirs...)
 	h, out := execFn(script)
 	if h != nil {
 		return h, out
@@ -2608,8 +2612,13 @@ func (g *guard) expandAndRun(what, script string, outerVars, extraVars map[strin
 				continue
 			}
 			seenExec[exp] = true
+			reached := g.candidateDirs()
+			g.dir, g.altDirs = dir, append([]string(nil), altDirs...)
 			eh, eOut := execFn(exp)
 			out.merge(eOut)
+			var over bool
+			g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, reached...)
+			g.dirOverflow = g.dirOverflow || over
 			if eh != nil {
 				return eh
 			}
