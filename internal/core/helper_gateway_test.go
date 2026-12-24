@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -174,6 +175,7 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 	type upstreamReq struct {
 		Auth          string
 		Model         string
+		Fallbacks     []string
 		Weakest       string
 		Paid          string
 		HasTools      bool
@@ -191,8 +193,9 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 		}
 		raw, _ := io.ReadAll(r.Body)
 		var body struct {
-			Model   string `json:"model"`
-			Routing struct {
+			Model     string   `json:"model"`
+			Fallbacks []string `json:"fallbacks"`
+			Routing   struct {
 				Weakest string `json:"weakest"`
 				Paid    string `json:"paid"`
 			} `json:"routing"`
@@ -206,6 +209,7 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 		seen = append(seen, upstreamReq{
 			Auth:          r.Header.Get("Authorization"),
 			Model:         body.Model,
+			Fallbacks:     body.Fallbacks,
 			Weakest:       body.Routing.Weakest,
 			Paid:          body.Routing.Paid,
 			HasTools:      len(body.Tools) > 0,
@@ -378,13 +382,13 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 			t.Errorf("req[%d] paid = %q, want fallback", i, r.Paid)
 		}
 	}
-	if reqs[0].Model != gatewayReviewRoute || reqs[0].Weakest != reviewFloorBar || !reqs[0].HasTools {
+	if reqs[0].Model != gatewayReviewRoute || !slices.Equal(reqs[0].Fallbacks, []string{gatewayFreeRoute}) || reqs[0].Weakest != reviewFloorBar || !reqs[0].HasTools {
 		t.Errorf("panel upstream req = %+v", reqs[0])
 	}
-	if reqs[1].Model != gatewayReviewRoute || reqs[1].Weakest != elevatedAuditBar {
+	if reqs[1].Model != gatewayReviewRoute || !slices.Equal(reqs[1].Fallbacks, []string{gatewayFreeRoute}) || reqs[1].Weakest != elevatedAuditBar {
 		t.Errorf("judge upstream req = %+v", reqs[1])
 	}
-	if reqs[2].Model != gatewayVerifyRoute || reqs[2].Weakest != reviewFloorBar {
+	if reqs[2].Model != gatewayVerifyRoute || !slices.Equal(reqs[2].Fallbacks, []string{gatewayFreeRoute}) || reqs[2].Weakest != reviewFloorBar {
 		t.Errorf("verify upstream req = %+v", reqs[2])
 	}
 
@@ -622,13 +626,18 @@ func TestGatewayHelperChatLimitsClampsAndErrors(t *testing.T) {
 	}
 }
 
-// TestGatewayHelperChatHonorsAndUpdatesAIBudget proves (5858.1, 5858.2, 5858.3, c11630):
+// TestGatewayHelperChatHonorsAndUpdatesAIBudget proves (5858.1, 5858.2, 5858.3, 5929.1, c11630):
 //   - A parked gateway key (from another AI call's daily-quota 429) short-circuits
 //     GatewayHelperChat with ErrorKind="quota" without sending upstream or consuming calls.
 //   - A helper-originated daily-quota 429 parks the gateway key via noteWait so
 //     both subsequent helper calls and server-side AI calls see gatewayParked != nil.
-//   - A helper-originated 429 with Retry-After parks the route via noteWait so
-//     subsequent asks on that route return rate_limit without hitting upstream.
+//   - With GatewayRoutes + GatewayFallbacks, helper requests share exact aiBudget
+//     cooldown keys ("review-verify,free" and "review,free") and upstream fallbacks
+//     with normal runChain requests in both directions (helper->normal and normal->helper).
+//   - Without GatewayFallbacks, helper requests omit fallbacks and share bare route
+//     cooldown keys ("review-verify") with normal runChain requests.
+//   - With GatewayKey when the key still has daily request room (WP-2137), an
+//     upstream quota 429 downgrades ErrorKind to "rate_limit" and does not park the key.
 //   - gatewayHelperCallTimeout stays strictly below llmHeaderTimeout (6m) and
 //     gatewayHelperMaxCallsPerJob covers a full expanded audit (>= 3500 calls).
 //   - openLLMsHelperRunnersForQ(ctx, q, nil) returns nil without querying DB.
@@ -647,10 +656,25 @@ func TestGatewayHelperChatHonorsAndUpdatesAIBudget(t *testing.T) {
 
 	var mu sync.Mutex
 	var upstreamHits int
+	var lastModel string
+	var lastFallbacks []string
 	mode := "ok"
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/key" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"key_x","policy":{"limits":{"rpm":60,"rpd":1000}},"usage":{"day_requests":10}}`)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			Model     string   `json:"model"`
+			Fallbacks []string `json:"fallbacks"`
+		}
+		_ = json.Unmarshal(raw, &body)
 		mu.Lock()
 		upstreamHits++
+		lastModel = body.Model
+		lastFallbacks = body.Fallbacks
 		cur := mode
 		mu.Unlock()
 		switch cur {
@@ -658,6 +682,11 @@ func TestGatewayHelperChatHonorsAndUpdatesAIBudget(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"error":{"type":"insufficient_quota","code":"quota","message":"daily request limit reached"}}`)
+		case "upstream_quota_retry_after":
+			w.Header().Set("Retry-After", "600")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"type":"insufficient_quota","code":"quota","message":"upstream provider quota"}}`)
 		case "busy_retry_after":
 			w.Header().Set("Retry-After", "600")
 			w.Header().Set("Content-Type", "application/json")
@@ -669,8 +698,9 @@ func TestGatewayHelperChatHonorsAndUpdatesAIBudget(t *testing.T) {
 		}
 	}))
 	defer gw.Close()
-	// Omit GatewayKey so noteWait parks the key directly on daily-quota 429 without /key probe.
-	setupHelperGateway(t, be.s, gw.URL, "olm_budget_key", []string{GatewayRoutes, GatewayRouting})
+	// Omit GatewayKey first so daily-quota 429 parks the key directly without /key probe,
+	// while including GatewayFallbacks to match production GatewayExtensions (5929.1).
+	setupHelperGateway(t, be.s, gw.URL, "olm_budget_key", []string{GatewayRoutes, GatewayFallbacks, GatewayRouting})
 	pid := be.s.gatewayID(be.ctx)
 
 	yes := true
@@ -718,7 +748,7 @@ func TestGatewayHelperChatHonorsAndUpdatesAIBudget(t *testing.T) {
 		t.Fatalf("parked key incremented call count to %d, want 0", callsAfterParked)
 	}
 
-	// Clear park and test route-level Retry-After parking.
+	// Clear park and test route-level Retry-After parking across helper <-> normal chains (5929.1).
 	be.s.aib.mu.Lock()
 	delete(be.s.aib.parked, pid)
 	be.s.aib.mu.Unlock()
@@ -730,18 +760,129 @@ func TestGatewayHelperChatHonorsAndUpdatesAIBudget(t *testing.T) {
 	if err != nil || busyResp1.ErrorKind != "rate_limit" {
 		t.Fatalf("busyResp1 = %+v, %v", busyResp1, err)
 	}
+	mu.Lock()
+	gotModel, gotFallbacks := lastModel, slices.Clone(lastFallbacks)
+	mu.Unlock()
+	if gotModel != gatewayVerifyRoute || !slices.Equal(gotFallbacks, []string{gatewayFreeRoute}) {
+		t.Fatalf("helper verify asked model=%q fallbacks=%v, want %q [%q]", gotModel, gotFallbacks, gatewayVerifyRoute, gatewayFreeRoute)
+	}
+	// Follow-up helper verify call short-circuits without hitting upstream.
 	busyResp2, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "verify", Messages: []json.RawMessage{userMsg}})
 	if err != nil || busyResp2.ErrorKind != "rate_limit" {
 		t.Fatalf("busyResp2 = %+v, %v", busyResp2, err)
 	}
-	mu.Lock()
-	hitsAfterBusy := upstreamHits
-	mu.Unlock()
-	if hitsAfterBusy != 1 {
-		t.Fatalf("upstream hit %d times on parked verify route, want 1", hitsAfterBusy)
+	gatewayOnly := func(chain []ChainModel) []ChainModel {
+		var out []ChainModel
+		for _, cm := range chain {
+			if cm.CLI == "" && cm.ProviderID == pid {
+				out = append(out, cm)
+			}
+		}
+		return out
 	}
 
-	// 2. Helper-originated daily-quota 429 parks the whole gateway key for everyone.
+	// Normal verify_review chain MUST observe the helper-originated cooldown without hitting upstream (5929.1).
+	verifyChainRaw, err := be.s.taskChain(be.ctx, "verify_review")
+	verifyChain := gatewayOnly(verifyChainRaw)
+	if err != nil || len(verifyChain) != 2 || verifyChain[0].Model != gatewayVerifyRoute || verifyChain[1].Model != gatewayFreeRoute {
+		t.Fatalf("taskChain(verify_review) gateway entries = %+v, %v", verifyChain, err)
+	}
+	var verifyOut struct{}
+	_, verifyAttempts, verifyErr := be.s.runChain(aiContext(be.ctx, "verify_review"), verifyChain, "sys", "prompt", map[string]any{"type": "object"}, &verifyOut, time.Minute)
+	var verifyWait *aiWaitError
+	if !errors.As(verifyErr, &verifyWait) || verifyWait.why != "busy" || len(verifyAttempts) == 0 || verifyAttempts[0].Outcome != "rate_limit" {
+		t.Fatalf("normal verify_review after helper park: err=%v attempts=%+v, want busy aiWaitError", verifyErr, verifyAttempts)
+	}
+	mu.Lock()
+	hitsAfterHelperVerifyPark := upstreamHits
+	mu.Unlock()
+	if hitsAfterHelperVerifyPark != 1 {
+		t.Fatalf("upstream hit %d times across helper+normal verify park, want 1", hitsAfterHelperVerifyPark)
+	}
+
+	// Reverse direction (5929.1): normal review chain 429+Retry-After parks "review,free",
+	// and helper panel/judge calls MUST observe it without hitting upstream or consuming helper calls.
+	reviewChainRaw, err := be.s.taskChain(be.ctx, "review")
+	reviewChain := gatewayOnly(reviewChainRaw)
+	if err != nil || len(reviewChain) != 2 || reviewChain[0].Model != gatewayReviewRoute || reviewChain[1].Model != gatewayFreeRoute {
+		t.Fatalf("taskChain(review) gateway entries = %+v, %v", reviewChain, err)
+	}
+	var revOut struct{}
+	_, _, revErr := be.s.runChain(aiContext(be.ctx, "review"), reviewChain, "sys", "prompt", map[string]any{"type": "object"}, &revOut, time.Minute)
+	var revWait *aiWaitError
+	if !errors.As(revErr, &revWait) || revWait.why != "busy" {
+		t.Fatalf("normal review chain busy err = %v, want busy aiWaitError", revErr)
+	}
+	be.s.runners.mu.Lock()
+	callsBeforePanel := be.s.runners.gatewayHelperCalls[job.ID]
+	be.s.runners.mu.Unlock()
+	for _, role := range []string{"panel", "judge", "combine"} {
+		rParked, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: role, Messages: []json.RawMessage{userMsg}})
+		if err != nil || rParked.ErrorKind != "rate_limit" || rParked.HTTPStatus != http.StatusTooManyRequests {
+			t.Fatalf("helper %s after normal review park = %+v, %v; want rate_limit 429", role, rParked, err)
+		}
+	}
+	mu.Lock()
+	hitsAfterNormalReviewPark := upstreamHits
+	mu.Unlock()
+	if hitsAfterNormalReviewPark != 2 {
+		t.Fatalf("upstream hit %d times after normal review park + 3 helper calls, want 2", hitsAfterNormalReviewPark)
+	}
+	be.s.runners.mu.Lock()
+	callsAfterPanel := be.s.runners.gatewayHelperCalls[job.ID]
+	be.s.runners.mu.Unlock()
+	if callsAfterPanel != callsBeforePanel {
+		t.Fatalf("parked helper calls incremented counter from %d to %d", callsBeforePanel, callsAfterPanel)
+	}
+
+	// Clear busy parks and test without GatewayFallbacks: helper omits fallbacks and shares bare route key.
+	be.s.aib.mu.Lock()
+	clear(be.s.aib.busy)
+	be.s.aib.mu.Unlock()
+	if err := be.s.setGatewayExtensions(be.ctx, []string{GatewayRoutes, GatewayRouting}); err != nil {
+		t.Fatalf("setGatewayExtensions(no fallbacks): %v", err)
+	}
+	bareResp, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "verify", Messages: []json.RawMessage{userMsg}})
+	if err != nil || bareResp.ErrorKind != "rate_limit" {
+		t.Fatalf("bare verify resp = %+v, %v", bareResp, err)
+	}
+	mu.Lock()
+	bareModel, bareFallbacks := lastModel, slices.Clone(lastFallbacks)
+	mu.Unlock()
+	if bareModel != gatewayVerifyRoute || len(bareFallbacks) != 0 {
+		t.Fatalf("no-fallbacks helper verify asked model=%q fallbacks=%v, want %q nil", bareModel, bareFallbacks, gatewayVerifyRoute)
+	}
+	// Normal verify_review chain without GatewayFallbacks also observes bare "review-verify" park (only its first entry hits the parked route; free would try next).
+	if w := be.s.askParkedTask(pid, gatewayVerifyRoute, "", "verify_review"); w == nil || w.why != "busy" {
+		t.Fatalf("askParkedTask(review-verify) without GatewayFallbacks = %+v, want busy", w)
+	}
+
+	// Restore GatewayFallbacks + add GatewayKey: upstream quota 429 while key still has daily room
+	// must NOT park the whole gateway key and must downgrade ErrorKind to "rate_limit" (WP-2137).
+	be.s.aib.mu.Lock()
+	clear(be.s.aib.busy)
+	be.s.aib.mu.Unlock()
+	if err := be.s.setGatewayExtensions(be.ctx, []string{GatewayRoutes, GatewayFallbacks, GatewayRouting, GatewayKey}); err != nil {
+		t.Fatalf("setGatewayExtensions(with key): %v", err)
+	}
+	mu.Lock()
+	mode = "upstream_quota_retry_after"
+	mu.Unlock()
+	upResp, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "verify", Messages: []json.RawMessage{userMsg}})
+	if err != nil || upResp.ErrorKind != "rate_limit" {
+		t.Fatalf("upstream quota with key room resp = %+v, %v; want error_kind=rate_limit", upResp, err)
+	}
+	if w := be.s.gatewayParked(be.ctx, pid); w != nil {
+		t.Fatalf("gatewayParked after upstream quota with key room = %+v, want nil", w)
+	}
+
+	// 2. Without GatewayKey, helper-originated daily-quota 429 parks the whole gateway key for everyone.
+	be.s.aib.mu.Lock()
+	clear(be.s.aib.busy)
+	be.s.aib.mu.Unlock()
+	if err := be.s.setGatewayExtensions(be.ctx, []string{GatewayRoutes, GatewayFallbacks, GatewayRouting}); err != nil {
+		t.Fatalf("setGatewayExtensions(without key): %v", err)
+	}
 	mu.Lock()
 	mode = "daily_quota"
 	mu.Unlock()
@@ -760,7 +901,7 @@ func TestGatewayHelperChatHonorsAndUpdatesAIBudget(t *testing.T) {
 	mu.Lock()
 	hitsAfterQuota := upstreamHits
 	mu.Unlock()
-	if hitsAfterQuota != 2 {
-		t.Fatalf("upstream hit %d times after helper daily-quota 429, want 2 (1 busy + 1 quota)", hitsAfterQuota)
+	if hitsAfterQuota != 5 {
+		t.Fatalf("upstream hit %d times total, want 5 (verify busy + review busy + bare verify busy + upstream quota w/ room + daily quota)", hitsAfterQuota)
 	}
 }

@@ -282,7 +282,11 @@ func (s *Service) reserveGatewayHelperCall(jobID int64) bool {
 	return true
 }
 
-func gatewayHelperRouteAndBar(role string, h *AuditHelpers, exts []string, defaultModel string) (model, bar string) {
+// gatewayHelperAsk maps a helper role to the canonical gateway model,
+// fallbacks, aiBudget cooldown key (matching ai_chain.go's
+// strings.Join(asked, ",")), and capability bar using gatewayModels(task) as
+// the single source of truth (WP-2742, 5929.1).
+func gatewayHelperAsk(role string, h *AuditHelpers, exts []string, defaultModel string) (model string, fallbacks []string, names, bar string) {
 	weakest := reviewFloorBar
 	judgeWeakest := elevatedAuditBar
 	if h != nil {
@@ -293,18 +297,24 @@ func gatewayHelperRouteAndBar(role string, h *AuditHelpers, exts []string, defau
 			judgeWeakest = jw
 		}
 	}
+	task := "review"
+	bar = weakest
 	switch role {
 	case "read", "verify":
-		model, bar = gatewayVerifyRoute, weakest
+		task = "verify_review"
 	case "judge":
-		model, bar = gatewayReviewRoute, judgeWeakest
-	default:
-		model, bar = gatewayReviewRoute, weakest
+		bar = judgeWeakest
 	}
 	if !slices.Contains(exts, GatewayRoutes) {
-		model = defaultModel
+		return defaultModel, nil, defaultModel, bar
 	}
-	return model, bar
+	asked := gatewayModels(task)
+	model = asked[0]
+	if slices.Contains(exts, GatewayFallbacks) && len(asked) > 1 {
+		fallbacks = asked[1:]
+		return model, fallbacks, strings.Join(asked, ","), bar
+	}
+	return model, nil, model, bar
 }
 
 // GatewayHelperChat proxies one OpenAI-compatible chat/completions turn for a
@@ -329,9 +339,9 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 		}, nil
 	}
 
-	model, bar := gatewayHelperRouteAndBar(req.Role, j.in.Helpers, exts, defaultModel)
+	model, fallbacks, names, bar := gatewayHelperAsk(req.Role, j.in.Helpers, exts, defaultModel)
 	aiCtx := aiContext(ctx, "audit_helper:"+req.Role)
-	if w := s.aiWait(aiCtx, p.ID, model); w != nil {
+	if w := s.aiWait(aiCtx, p.ID, names); w != nil {
 		kind := "rate_limit"
 		if w.why == "quota" {
 			kind = "quota"
@@ -361,6 +371,9 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 		"messages":   req.Messages,
 		"max_tokens": maxTok,
 	}
+	if len(fallbacks) > 0 {
+		body["fallbacks"] = fallbacks
+	}
 	if len(req.Tools) > 0 {
 		body["tools"] = req.Tools
 		if req.ToolChoice != "" {
@@ -389,15 +402,20 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 
 	resp, err := cl.GatewayHelperChat(cctx, p, body)
 	if err != nil {
-		var waitErr *aiWaitError
-		if ctx.Err() == nil {
-			waitErr = s.noteWait(aiCtx, p.ID, model, err)
-		}
 		out := gatewayHelperErrorResponse(err)
-		if waitErr != nil && waitErr.why == "quota" {
-			out.ErrorKind = "quota"
-			if out.HTTPStatus == 0 {
-				out.HTTPStatus = http.StatusTooManyRequests
+		if ctx.Err() == nil {
+			waitErr := s.noteWait(aiCtx, p.ID, names, err)
+			var le *llmError
+			if waitErr != nil && waitErr.why == "quota" {
+				out.ErrorKind = "quota"
+				if out.HTTPStatus == 0 {
+					out.HTTPStatus = http.StatusTooManyRequests
+				}
+			} else if errors.As(err, &le) && le.dailyQuota() {
+				// Key still has daily request room, so this 429 came from an
+				// upstream provider rather than exhausting our key's daily
+				// limit (matching ai_chain.go / WP-2137).
+				out.ErrorKind = "rate_limit"
 			}
 		}
 		return out, nil
