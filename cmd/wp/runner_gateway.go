@@ -148,30 +148,21 @@ func effectiveGatewayTaskSince(now, taskSince time.Time, serverNowMS, serverCrea
 	return best
 }
 
-// effectiveGatewayRunningSince resolves the conservative earliest known start
-// of a gateway task's running phase in the runner's local clock domain from
-// all available evidence:
+// effectiveGatewayRunningSince resolves the earliest observed start of a
+// gateway task's running phase in the runner's local clock domain strictly
+// from running-phase evidence:
 //   - the runner's already-observed runningSince (including checkpoint state),
 //   - the server's persisted RunningAt converted via server-clock elapsed
 //     duration (ServerNow - RunningAt), avoiding cross-machine clock skew,
-//   - queuedSince + queueMax (or taskSince / server CreatedAt + queueMax) once
-//     past that bound, protecting queued->running transitions across downtime
-//     even against older servers,
-//   - now if none of the above apply yet.
-func effectiveGatewayRunningSince(now, runningSince, queuedSince, taskSince time.Time, serverNowMS, serverRunningAtMS, serverCreatedAtMS int64, queueMax time.Duration) time.Time {
+//   - now if neither has observed the task running yet.
+//
+// Queue time (queuedSince / taskSince / CreatedAt + queueMax) is never
+// blended into runningSince so a task that enters running never has queue
+// wait counted as running time (c11875, Audit #5892.5).
+func effectiveGatewayRunningSince(now, runningSince time.Time, serverNowMS, serverRunningAtMS int64) time.Time {
 	best := runningSince
 	if srv := serverTimestampAsLocal(now, serverNowMS, serverRunningAtMS); !srv.IsZero() && (best.IsZero() || srv.Before(best)) {
 		best = srv
-	}
-	if queueMax > 0 {
-		srvCreated := serverTimestampAsLocal(now, serverNowMS, serverCreatedAtMS)
-		for _, qStart := range []time.Time{queuedSince, taskSince, srvCreated} {
-			if !qStart.IsZero() {
-				if est := qStart.Add(queueMax); !est.After(now) && (best.IsZero() || est.Before(best)) {
-					best = est
-				}
-			}
-		}
 	}
 	if best.IsZero() {
 		return now
@@ -430,7 +421,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			case "queued":
 				queuedSince = taskSince
 			case "running":
-				runningSince = effectiveGatewayRunningSince(now, time.Time{}, time.Time{}, taskSince, view.ServerNow, view.RunningAt, view.CreatedAt, queueMax)
+				runningSince = effectiveGatewayRunningSince(now, time.Time{}, view.ServerNow, view.RunningAt)
 			}
 		}
 
@@ -548,12 +539,15 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			}
 			switch view.Status {
 			case "running":
-				runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, taskSince, view.ServerNow, view.RunningAt, view.CreatedAt, queueMax)
+				runningSince = effectiveGatewayRunningSince(now, runningSince, view.ServerNow, view.RunningAt)
 				queuedSince = time.Time{}
 				if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
 					return cancelStalled(ran)
 				}
 			case "queued":
+				if !serverTimestampAsLocal(now, view.ServerNow, view.RunningAt).IsZero() {
+					runningSince = effectiveGatewayRunningSince(now, runningSince, view.ServerNow, view.RunningAt)
+				}
 				if runningSince.IsZero() {
 					queuedSince = effectiveGatewayTaskSince(now, queuedSince, view.ServerNow, view.CreatedAt)
 					if !taskSince.IsZero() && taskSince.Before(queuedSince) {
@@ -580,7 +574,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				hasServerRunning := !serverTimestampAsLocal(now, view.ServerNow, view.RunningAt).IsZero()
 				switch {
 				case !runningSince.IsZero() || hasServerRunning:
-					runningSince = effectiveGatewayRunningSince(now, runningSince, queuedSince, taskSince, view.ServerNow, view.RunningAt, view.CreatedAt, queueMax)
+					runningSince = effectiveGatewayRunningSince(now, runningSince, view.ServerNow, view.RunningAt)
 					queuedSince = time.Time{}
 					if ran := now.Sub(runningSince); runMax > 0 && ran >= runMax {
 						return cancelStalled(ran)

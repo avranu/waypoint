@@ -1152,6 +1152,79 @@ func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 			t.Fatalf("brief unknown inside queueMax then running must finish: outcome=%+v cancels=%d", o, cancels)
 		}
 	})
+
+	// c11875 / Audit #5892.5: effectiveGatewayRunningSince must derive running
+	// start strictly from runningSince / server RunningAt, never backdating it
+	// to taskSince+queueMax or queuedSince+queueMax when a task enters running
+	// past queueMax (e.g. after a brief unreachable blip).
+	t.Run("task entering running after brief unreachable blip past queueMax gets full GatewayRunMax", func(t *testing.T) {
+		// AuditCheck-like bounds: queueMax=5m, runMax=15m.
+		// t=0: queued; t=4m: queued; t=11m (7m blip < 10m fail-fast): running (RunningAt=11m);
+		// t=16m (ran 5m), t=21m (ran 10m), t=25m (ran 14m): still < 15m runMax;
+		// t=26m: succeeded!
+		// With created_at+queueMax backdating (5m), t=21m counted as 16m >= 15m and cancelled early.
+		times := []time.Time{
+			base,
+			base.Add(4 * time.Minute),
+			base.Add(11 * time.Minute),
+			base.Add(16 * time.Minute),
+			base.Add(21 * time.Minute),
+			base.Add(25 * time.Minute),
+			base.Add(26 * time.Minute),
+		}
+		mkView := func(at time.Time, status string, runAt time.Time) gatewayTaskView {
+			v := gatewayTaskView{
+				ID:        "task_no_backdate",
+				Status:    status,
+				Model:     "m/ok",
+				ServerNow: at.UnixMilli(),
+				CreatedAt: base.UnixMilli(),
+			}
+			if !runAt.IsZero() {
+				v.RunningAt = runAt.UnixMilli()
+			}
+			if status == "succeeded" {
+				v.Text = "Clean."
+			}
+			return v
+		}
+		runStart := base.Add(11 * time.Minute)
+		relay := &fakeRelay{
+			starts: []any{mkView(times[0], "queued", time.Time{})},
+			polls: []any{
+				mkView(times[1], "queued", time.Time{}),
+				mkView(times[2], "running", runStart),
+				mkView(times[3], "running", runStart),
+				mkView(times[4], "running", runStart),
+				mkView(times[5], "running", runStart),
+				mkView(times[6], "succeeded", runStart),
+			},
+		}
+		relay.serve(t)
+		p := newTestProc(t)
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		p.now = func() time.Time {
+			_, asked, _ := relay.counts()
+			if asked >= len(times) {
+				return times[len(times)-1]
+			}
+			return times[asked]
+		}
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		in := agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 300, GatewayRunMax: 900}
+		o := p.execGatewayAudit(ctx, newRun(30*time.Second), in, work, nil, map[string]any{"cli": gatewayCLI})
+		_, _, cancels := relay.counts()
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("running clock must not backdate to taskSince+queueMax: outcome=%+v cancels=%d", o, cancels)
+		}
+	})
 }
 
 // gatewayMissTracker charges each unanswered poll the wall time since the

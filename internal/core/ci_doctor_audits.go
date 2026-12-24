@@ -855,14 +855,19 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 			}
 			flagged = true
 		case gwJobQueued:
-			if cl.dur >= gatewayDoctorQueuedStall {
+			qMax := cl.queueMax
+			if qMax <= 0 {
+				qMax = gatewayDoctorQueuedStall
+			}
+			qRecover := qMax + (gatewayServerQueuedRecover - gatewayDoctorQueuedStall)
+			if cl.dur >= qMax {
 				w = wedgedGatewayJob{
 					jobID:       snap.jobID,
 					auditID:     auditID,
 					taskID:      snap.taskID,
 					errKind:     gatewayQueuedTooLong,
 					why:         fmt.Sprintf("Gateway task %s stayed queued for %s without starting.", snap.taskID, ShortDuration(cl.dur)),
-					recoverable: cl.dur >= gatewayServerQueuedRecover,
+					recoverable: cl.dur >= qRecover,
 				}
 				flagged = true
 			}

@@ -3514,21 +3514,20 @@ func TestGatewayRunMaxAndStalledFailover(t *testing.T) {
 	})
 }
 
-// Audit #5878.1: when a queued gateway task transitions to running during
-// runner downtime (DB still status='queued', running_at=0), the first
-// GatewayTask poll must bound running_at by min(now, created_at + job.queueMax)
-// rather than stamping now and resetting GatewayRunMax.
-func TestGatewayTaskRunningAtBoundedAcrossDowntime(t *testing.T) {
-	t.Run("queued->running during downtime bounds running_at by created_at+GatewayQueueMax", func(t *testing.T) {
+// c11875 / c11757: running_at must honestly record the first instant
+// status='running' is observed — never backdated to created_at + queueMax —
+// and remain immutable across subsequent polls and running->queued flaps;
+// excluded-model rewrites in gatewayView must persist status='failed'.
+func TestGatewayTaskRunningAtHonestFirstObserved(t *testing.T) {
+	t.Run("queued->running past queueMax stamps honest first observed running_at", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		gw := taskGateway(t, ae.s)
 		box := ae.gatewayBox()
 
-		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
 			Project: ae.p.Key,
 			Models:  []string{"gateway/free", "cursor/grok-4.7-medium"},
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatal(err)
 		}
 		ae.work()
@@ -3536,41 +3535,48 @@ func TestGatewayTaskRunningAtBoundedAcrossDowntime(t *testing.T) {
 		v := ae.startTask(c.ID)
 		t0 := ae.clockNow()
 
-		// Simulate runner downtime: task stays status='queued' in DB while
-		// transitioning to running at the gateway, then runner resumes at
-		// T0 + GatewayQueueMax + GatewayFreeRunMax + 1m.
+		// Task enters running after GatewayQueueMax (e.g. after a poll gap).
+		// Server must stamp running_at = resumedAt, never backdating to
+		// t0 + GatewayQueueMax and never flagging it stalled immediately.
 		gw.mu.Lock()
 		gw.tasks[v.ID].Status = "running"
 		gw.mu.Unlock()
-		resumedAt := t0.Add(GatewayQueueMax + GatewayFreeRunMax + time.Minute)
+		resumedAt := t0.Add(GatewayQueueMax + 10*time.Minute)
 		ae.setClock(resumedAt)
 
 		polled, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantRunningAt := t0.Add(GatewayQueueMax).UnixMilli()
-		if polled.RunningAt != wantRunningAt {
-			t.Fatalf("GatewayTask.RunningAt = %d, want %d (created_at + GatewayQueueMax, not resume now %d)",
-				polled.RunningAt, wantRunningAt, resumedAt.UnixMilli())
+		if polled.RunningAt != resumedAt.UnixMilli() {
+			t.Fatalf("GatewayTask.RunningAt = %d, want honest first observed %d (not backdated %d)",
+				polled.RunningAt, resumedAt.UnixMilli(), t0.Add(GatewayQueueMax).UnixMilli())
 		}
 		var dbRunningAt int64
 		if err := ae.s.db.R.QueryRow(`SELECT running_at FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&dbRunningAt); err != nil {
 			t.Fatal(err)
 		}
-		if dbRunningAt != wantRunningAt {
-			t.Fatalf("db running_at = %d, want %d", dbRunningAt, wantRunningAt)
+		if dbRunningAt != resumedAt.UnixMilli() {
+			t.Fatalf("db running_at = %d, want %d", dbRunningAt, resumedAt.UnixMilli())
 		}
-		// Server-side classifier / doctor must also immediately see the task
-		// as stalled past GatewayFreeRunMax.
+		// Immediately after entering running, doctor must NOT flag it stalled.
 		findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, resumedAt)
-		if err != nil || len(findings) != 1 || !strings.Contains(findings[0].Detail, "stayed running") {
-			t.Fatalf("doctor after downtime resume = %+v (%v), want stalled running finding", findings, err)
+		if err != nil || len(findings) != 0 {
+			t.Fatalf("doctor right after first observed running = %+v (%v), want none", findings, err)
 		}
-		_ = a
+		// Once GatewayFreeRunMax elapses from resumedAt, doctor flags it stalled.
+		stalledAt := resumedAt.Add(GatewayFreeRunMax + time.Minute)
+		ae.setClock(stalledAt)
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		findings, err = ae.s.doctorGatewayAudits(ae.ctx, ae.admin, stalledAt)
+		if err != nil || len(findings) != 1 || !strings.Contains(findings[0].Detail, "stayed running") {
+			t.Fatalf("doctor past GatewayFreeRunMax from resumedAt = %+v (%v), want stalled running finding", findings, err)
+		}
 	})
 
-	t.Run("normal queued->running before queueMax stamps exact transition time", func(t *testing.T) {
+	t.Run("normal queued->running stamps exact transition time and stays immutable across flaps", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		gw := taskGateway(t, ae.s)
 		box := ae.gatewayBox()
@@ -3599,18 +3605,21 @@ func TestGatewayTaskRunningAtBoundedAcrossDowntime(t *testing.T) {
 		if polled.RunningAt != startedAt.UnixMilli() {
 			t.Fatalf("normal transition RunningAt = %d, want exact %d", polled.RunningAt, startedAt.UnixMilli())
 		}
-		// Subsequent poll past created_at + GatewayQueueMax preserves startedAt.
+		// Subsequent poll past created_at + GatewayQueueMax and running->queued flap preserve startedAt.
+		gw.mu.Lock()
+		gw.tasks[v.ID].Status = "queued"
+		gw.mu.Unlock()
 		ae.setClock(t0.Add(GatewayQueueMax + 5*time.Minute))
 		polled2, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if polled2.RunningAt != startedAt.UnixMilli() {
-			t.Fatalf("later poll RunningAt = %d, want preserved %d", polled2.RunningAt, startedAt.UnixMilli())
+			t.Fatalf("flapped poll RunningAt = %d, want preserved %d", polled2.RunningAt, startedAt.UnixMilli())
 		}
 	})
 
-	t.Run("AuditCheck downtime uses per-job checkGatewayQueueMax", func(t *testing.T) {
+	t.Run("AuditCheck entering running past checkGatewayQueueMax is not backdated", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		gw := taskGateway(t, ae.s)
 		box := ae.gatewayBox()
@@ -3634,16 +3643,44 @@ func TestGatewayTaskRunningAtBoundedAcrossDowntime(t *testing.T) {
 		gw.mu.Lock()
 		gw.tasks[v.ID].Status = "running"
 		gw.mu.Unlock()
-		resumedAt := t0.Add(checkGatewayQueueMax + checkGatewayRunMax + time.Minute)
+		resumedAt := t0.Add(checkGatewayQueueMax + 7*time.Minute)
 		ae.setClock(resumedAt)
 
 		polled, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantRunningAt := t0.Add(checkGatewayQueueMax).UnixMilli()
-		if polled.RunningAt != wantRunningAt {
-			t.Fatalf("AuditCheck RunningAt = %d, want %d (created_at + checkGatewayQueueMax)", polled.RunningAt, wantRunningAt)
+		if polled.RunningAt != resumedAt.UnixMilli() {
+			t.Fatalf("AuditCheck RunningAt = %d, want honest %d (not backdated %d)",
+				polled.RunningAt, resumedAt.UnixMilli(), t0.Add(checkGatewayQueueMax).UnixMilli())
+		}
+	})
+
+	t.Run("excluded model rewrite persists status failed in gateway_tasks", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project:     ae.p.Key,
+			Via:         "system",
+			purpose:     AuditReview,
+			chain:       []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			authorModel: "claude-opus-5-5",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c := ae.takeOn(box)
+		v := ae.startTask(c.ID)
+		gw.ends(v.ID, GatewayTaskSucceeded, "anthropic/claude-sonnet-5-5", "", map[string]any{"summary": "ok", "findings": []any{}})
+		polled, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
+		if err != nil || polled.Status != GatewayTaskFailed || polled.ErrorKind != gatewayExcludedModel {
+			t.Fatalf("excluded model poll = %+v (%v), want failed/%s", polled, err, gatewayExcludedModel)
+		}
+		var dbStatus string
+		if err := ae.s.db.R.QueryRow(`SELECT status FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&dbStatus); err != nil || dbStatus != GatewayTaskFailed {
+			t.Fatalf("gateway_tasks.status for excluded model = %q (%v), want %q", dbStatus, err, GatewayTaskFailed)
 		}
 	})
 }

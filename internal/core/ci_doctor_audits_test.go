@@ -950,10 +950,11 @@ func TestCIDoctorRecoversStalledRunningGatewayAuditAndFailsOver(t *testing.T) {
 	}
 }
 
-// Audit #5851.1 / #5851.5: a pre-migration running gateway task (running_at=0)
-// may have waited up to GatewayQueueMax before entering running, so the server
-// must not charge its queue wait as running time, while still recovering
-// genuinely wedged pre-migration tasks past GatewayQueueMax + runMax + grace.
+// Audit #5851.1 / c11875: a pre-migration running gateway task (running_at=0)
+// must never charge unknown prior queue wait as running time; silent
+// non-polling pre-migration tasks are still recovered via gwJobSilentPoll, and
+// actively polled ones stamp running_at=now on their next poll and recover
+// cleanly once GatewayRunMax + grace elapses from that observed start.
 func TestCIDoctorLegacyRunningAtZeroDoesNotChargeQueueWait(t *testing.T) {
 	ae := newAgentEnv(t)
 	gw := taskGateway(t, ae.s)
@@ -969,42 +970,39 @@ func TestCIDoctorLegacyRunningAtZeroDoesNotChargeQueueWait(t *testing.T) {
 		}
 	}
 	ae.work()
-	cHealthy, cWedged := ae.takeOn(box), ae.takeOn(box)
-	vHealthy, vWedged := ae.startTask(cHealthy.ID), ae.startTask(cWedged.ID)
+	cHealthy, cSilent := ae.takeOn(box), ae.takeOn(box)
+	vHealthy, vSilent := ae.startTask(cHealthy.ID), ae.startTask(cSilent.ID)
 	now := ae.clockNow()
 
-	// Pre-migration healthy task: created 30m ago (e.g. 18m queued + 12m running),
-	// running_at=0 (unknown exact transition time), freshly polled.
+	// Pre-migration actively polled task: created 30m ago, running_at=0, freshly polled.
 	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, running_at = 0, polled_at = ? WHERE task_id = ?`,
 		now.Add(-30*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), vHealthy.ID); err != nil {
 		t.Fatal(err)
 	}
-	// Pre-migration wedged task: created 60m ago (>= 20m queue + 25m free run + 5m grace),
-	// running_at=0, freshly polled.
+	// Pre-migration silent/abandoned task: running_at=0, no poll for >15m.
 	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, running_at = 0, polled_at = ? WHERE task_id = ?`,
-		now.Add(-60*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), vWedged.ID); err != nil {
+		now.Add(-60*time.Minute).UnixMilli(), now.Add(-gatewayServerSilentPollRecover-time.Minute).UnixMilli(), vSilent.ID); err != nil {
 		t.Fatal(err)
 	}
 
-	// Read-only doctor must flag ONLY the wedged task, never the 30m-old task.
+	// Read-only doctor must flag ONLY the silent task, never the freshly-polled task.
 	findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, now)
-	if err != nil || len(findings) != 1 || !strings.Contains(findings[0].Detail, vWedged.ID) || strings.Contains(findings[0].Detail, vHealthy.ID) {
-		t.Fatalf("doctorGatewayAudits = %+v (%v), want only %s flagged (not %s)", findings, err, vWedged.ID, vHealthy.ID)
+	if err != nil || len(findings) != 1 || !strings.Contains(findings[0].Detail, vSilent.ID) || strings.Contains(findings[0].Detail, vHealthy.ID) {
+		t.Fatalf("doctorGatewayAudits = %+v (%v), want only %s flagged (not %s)", findings, err, vSilent.ID, vHealthy.ID)
 	}
 
-	// CheckAudits recovers the wedged task and leaves the 30m-old healthy task running.
+	// CheckAudits recovers the silent task and leaves the actively-polled task running.
 	ae.s.CheckAudits(ae.ctx)
 	ae.work()
-	var stHealthy, stWedged string
+	var stHealthy, stSilent string
 	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, cHealthy.ID).Scan(&stHealthy); err != nil || stHealthy != "running" {
 		t.Fatalf("healthy pre-migration job state = %q (%v), want running", stHealthy, err)
 	}
-	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, cWedged.ID).Scan(&stWedged); err != nil || stWedged != "failed" {
-		t.Fatalf("wedged pre-migration job state = %q (%v), want failed", stWedged, err)
+	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, cSilent.ID).Scan(&stSilent); err != nil || stSilent != "failed" {
+		t.Fatalf("silent pre-migration job state = %q (%v), want failed", stSilent, err)
 	}
 
-	// Polling the healthy pre-migration task stamps running_at conservatively at
-	// min(now, created_at + GatewayQueueMax) = 10m ago (NOT created_at = 30m ago).
+	// Next poll stamps running_at honestly at now (never backdating to created_at + GatewayQueueMax).
 	gw.mu.Lock()
 	gw.tasks[vHealthy.ID].Status = "running"
 	gw.mu.Unlock()
@@ -1012,16 +1010,27 @@ func TestCIDoctorLegacyRunningAtZeroDoesNotChargeQueueWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRunningAt := now.Add(-30 * time.Minute).Add(GatewayQueueMax).UnixMilli()
+	wantRunningAt := now.UnixMilli()
 	var gotRunningAt int64
 	if err := ae.s.db.R.QueryRow(`SELECT running_at FROM gateway_tasks WHERE task_id = ?`, vHealthy.ID).Scan(&gotRunningAt); err != nil {
 		t.Fatal(err)
 	}
 	if gotRunningAt != wantRunningAt {
-		t.Fatalf("running_at after poll = %d, want %d (created_at + GatewayQueueMax)", gotRunningAt, wantRunningAt)
+		t.Fatalf("running_at after poll = %d, want honest now %d", gotRunningAt, wantRunningAt)
 	}
 	if view.RunningAt != wantRunningAt {
 		t.Fatalf("GatewayTaskView.RunningAt = %d, want %d", view.RunningAt, wantRunningAt)
+	}
+
+	// Once GatewayFreeRunMax + grace elapses from that stamped running_at, CheckAudits recovers it.
+	ae.setClock(now.Add(GatewayFreeRunMax + gatewayServerRunRecoverGrace + time.Minute))
+	if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, cHealthy.ID); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.CheckAudits(ae.ctx)
+	ae.work()
+	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, cHealthy.ID).Scan(&stHealthy); err != nil || stHealthy != "failed" {
+		t.Fatalf("pre-migration job past runMax+grace state = %q (%v), want failed", stHealthy, err)
 	}
 }
 
@@ -1418,6 +1427,145 @@ func TestCIDoctorPreservesHelperPanelAfterGatewayCancel(t *testing.T) {
 		ae.work()
 		if got := ae.audit(aVerify.ID); got.Status == AuditRunning {
 			t.Fatalf("stranded verify-helper job should have been recovered past join grace: %+v", got)
+		}
+	})
+
+	// c11757 (1): GatewayTask returning failed on 4xx or no_gateway must
+	// persist status='failed' and polled_at=now (and clear gwHealth) so a
+	// runner waiting in hx.finish() for its helper panel gets Phase 2 panel
+	// grace instead of being killed at 15m as gwJobSilentPoll.
+	t.Run("4xx and no_gateway poll failures enter finishing phase and preserve helper panel", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			fail func(ae *agentEnv, gw *taskLLM, taskID string)
+		}{
+			{
+				name: "gateway 404 not_found",
+				fail: func(ae *agentEnv, gw *taskLLM, taskID string) {
+					gw.mu.Lock()
+					delete(gw.tasks, taskID)
+					gw.mu.Unlock()
+				},
+			},
+			{
+				name: "no_gateway configured mid-poll after unreachable streak",
+				fail: func(ae *agentEnv, gw *taskLLM, taskID string) {
+					ae.s.LLM = nil
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ae := newAgentEnv(t)
+				gw := taskGateway(t, ae.s)
+				gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+					r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+				})
+				a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+					Project: ae.p.Key,
+					Models:  []string{"gateway/free"},
+					helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Panel: []PanelCheck{{Name: "security", Ask: "check"}}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ae.work()
+				claim := ae.takeOn(gwBox)
+				v := ae.startTask(claim.ID)
+				gw.mu.Lock()
+				gw.tasks[v.ID].Status = "running"
+				gw.mu.Unlock()
+				if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+					t.Fatal(err)
+				}
+				// Seed an unreachable streak before the terminal failure.
+				ae.s.gwHealth.notePollUnreachable(ae.clockNow().Add(-gatewayPollStaleAfter-time.Minute), claim.ID, v.ID, "502")
+
+				tc.fail(ae, gw, v.ID)
+				failView, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID)
+				if err != nil || failView.Status != GatewayTaskFailed {
+					t.Fatalf("GatewayTask on %s = %+v (%v), want failed", tc.name, failView, err)
+				}
+				failAt := ae.clockNow()
+
+				var dbStatus string
+				if err := ae.s.db.R.QueryRow(`SELECT status FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&dbStatus); err != nil || dbStatus != GatewayTaskFailed {
+					t.Fatalf("gateway_tasks.status = %q (%v), want %q", dbStatus, err, GatewayTaskFailed)
+				}
+
+				// Runner now blocks in hx.finish() for 20m (> 15m silent-poll recover, < 45m panel grace).
+				ae.setClock(failAt.Add(gatewayServerSilentPollRecover + 5*time.Minute))
+				ae.s.CheckAudits(ae.ctx)
+				ae.work()
+				if got := ae.audit(a.ID); got.Status != AuditRunning {
+					t.Fatalf("helper-panel job after %s was falsely killed at +20m: %+v", tc.name, got)
+				}
+			})
+		}
+	})
+
+	// c11757 (2): a running task that briefly flaps back to status='queued'
+	// (e.g. OpenLLMs model retry/re-queue) after running past 25m must stay
+	// in the running lifecycle (bounded by running_at + runMax), NOT be
+	// killed early as queued_too_long against created_at.
+	t.Run("running to queued flap past gatewayServerQueuedRecover is not killed as queued_too_long", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/audit"}, // GatewayRunMax = 30m
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		claim := ae.takeOn(gwBox)
+		v := ae.startTask(claim.ID)
+		t0 := ae.clockNow()
+
+		// Enters running at t0+1m.
+		runStart := t0.Add(time.Minute)
+		ae.setClock(runStart)
+		gw.mu.Lock()
+		gw.tasks[v.ID].Status = "running"
+		gw.mu.Unlock()
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// At t0+26m (> 25m gatewayServerQueuedRecover, < 31m running_at+30m):
+		// OpenLLMs briefly re-queues the task during retry.
+		ae.setClock(t0.Add(26 * time.Minute))
+		gw.mu.Lock()
+		gw.tasks[v.ID].Status = "queued"
+		gw.mu.Unlock()
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Must NOT be flagged/recovered as queued_too_long and must NOT be
+		// cancellable by a sibling reviewer.
+		if ae.s.isQueuedOrUnreachableGatewayAudit(ae.ctx, ae.audit(a.ID)) {
+			t.Fatal("running->queued flap within GatewayRunMax must not be treated as never-started queued")
+		}
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		if got := ae.audit(a.ID); got.Status != AuditRunning {
+			t.Fatalf("healthy running->queued flap at +26m was falsely killed: %+v", got)
+		}
+
+		// Once past running_at + GatewayRunMax (30m) + grace (5m) = t0+37m,
+		// CheckAudits still recovers it as GatewayStalled.
+		ae.setClock(runStart.Add(GatewayRunMax + gatewayServerRunRecoverGrace + time.Minute))
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		if got := ae.audit(a.ID); len(got.Attempts) != 1 || got.Attempts[0].GatewayError != GatewayStalled {
+			t.Fatalf("stalled running->queued flap past runMax+grace = %+v, want gateway_stalled", got.Attempts)
 		}
 	})
 }

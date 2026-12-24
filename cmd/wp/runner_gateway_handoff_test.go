@@ -913,15 +913,44 @@ func TestGatewayCheckpointResumeWithoutRunningSince(t *testing.T) {
 		}
 
 		// Runner checkpoints while queued; during downtime the gateway promotes
-		// the task to running and stalls past queueMax + runMax.
+		// the task to running. First poll after resume stamps running_at=now
+		// (never backdating to created_at+queueMax, c11875), gives the task
+		// its full GatewayFreeRunMax window, and cancels once GatewayFreeRunMax
+		// elapses from that observed running start.
 		gwStatus.Store("running")
+		resumedAt := base.Add(core.GatewayQueueMax + 5*time.Minute)
 		mu.Lock()
-		now = base.Add(core.GatewayQueueMax + core.GatewayFreeRunMax + time.Minute)
+		now = resumedAt
 		mu.Unlock()
+
+		var pollSteps atomic.Int32
+		stepClk := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		e.svc.SetClock(stepClk)
 
 		p := newTestProc(t)
 		p.c.dir = e.dir
-		p.now = clk
+		p.now = func() time.Time {
+			n := pollSteps.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			// Advance clock across polls past GatewayFreeRunMax (25m):
+			// first observed running is at resumedAt, then +10m, +20m, +26m.
+			switch {
+			case n <= 2:
+				now = resumedAt
+			case n <= 4:
+				now = resumedAt.Add(10 * time.Minute)
+			case n <= 6:
+				now = resumedAt.Add(20 * time.Minute)
+			default:
+				now = resumedAt.Add(core.GatewayFreeRunMax + time.Minute)
+			}
+			return now
+		}
 		cp := gatewayCheckpoint{
 			Job:         claimedJob{ID: jobID, Kind: "audit", Timeout: work.Job.Timeout, Input: work.Job.Input},
 			Lane:        laneGateway,
@@ -939,15 +968,33 @@ func TestGatewayCheckpointResumeWithoutRunningSince(t *testing.T) {
 		o := p.execResumedGatewayAudit(rctx, run, cp)
 		res, _ := o.Result.(map[string]any)
 		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || gwCancels.Load() != 1 {
-			t.Fatalf("real GatewayTask handler resume past queueMax+runMax should cancel immediately: outcome=%+v res=%v cancels=%d", o, res, gwCancels.Load())
+			t.Fatalf("real GatewayTask handler resume should cancel once GatewayFreeRunMax elapses from observed running start: outcome=%+v res=%v cancels=%d", o, res, gwCancels.Load())
+		}
+		// Verify through the real GatewayTask handler that running_at was stamped
+		// honestly at resumedAt (first observed running), not backdated to base+queueMax.
+		afterView, err := e.svc.GatewayTask(ctx, me, jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterView.RunningAt != resumedAt.UnixMilli() {
+			t.Fatalf("GatewayTask.RunningAt = %d, want honest first observed %d (not backdated created_at+queueMax)", afterView.RunningAt, resumedAt.UnixMilli())
 		}
 	})
 
-	t.Run("queued checkpoint promoted to running still enforces QueuedSince+queueMax if server stamps RunningAt=now", func(t *testing.T) {
+	t.Run("queued checkpoint promoted to running honors server RunningAt without backdating to QueuedSince+queueMax", func(t *testing.T) {
 		resumedAt := base.Add(46 * time.Minute)
-		// Simulate an older/skewed server that stamped running_at=now at poll time.
-		running := gatewayTaskView{ID: "task_q_to_r_srvnow", Status: "running", Model: "vendor/m1", ServerNow: resumedAt.UnixMilli(), RunningAt: resumedAt.UnixMilli()}
-		relay := &fakeRelay{polls: []any{running}}
+		// Server observed running at base+40m (only 6m ago, < 25m runMax):
+		// runner must NOT backdate runningSince to base+20m (26m ago) and cancel.
+		running := gatewayTaskView{
+			ID:        "task_q_to_r_srv_honest",
+			Status:    "running",
+			Model:     "vendor/m1",
+			ServerNow: resumedAt.UnixMilli(),
+			CreatedAt: base.UnixMilli(),
+			RunningAt: base.Add(40 * time.Minute).UnixMilli(),
+		}
+		done := gatewayTaskView{ID: "task_q_to_r_srv_honest", Status: "succeeded", Model: "vendor/m1", Text: "OK", JSON: json.RawMessage(`{"summary":"OK","findings":[]}`)}
+		relay := &fakeRelay{polls: []any{running, done}}
 		relay.serve(t)
 
 		p := newTestProc(t)
@@ -959,17 +1006,16 @@ func TestGatewayCheckpointResumeWithoutRunningSince(t *testing.T) {
 			WorkDir:     t.TempDir(),
 			Prompt:      "Audit it.",
 			Result:      map[string]any{"cli": gatewayCLI},
-			View:        gatewayTaskView{ID: "task_q_to_r_srvnow", Status: "queued"},
+			View:        gatewayTaskView{ID: "task_q_to_r_srv_honest", Status: "queued"},
 			QueuedSince: base,
 			StartedAt:   base,
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		o := p.execResumedGatewayAudit(ctx, newRun(time.Duration(core.AuditGatewayTimeoutSecs)*time.Second), cp)
-		res, _ := o.Result.(map[string]any)
 		_, asked, cancels := relay.counts()
-		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || cancels != 1 || asked != 1 {
-			t.Fatalf("queued->running resume past queueMax+runMax should cancel even when server returns RunningAt=now: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		if o.State != "done" || cancels != 0 || asked != 2 {
+			t.Fatalf("queued->running resume with recent server RunningAt must not backdate and cancel early: outcome=%+v asked=%d cancels=%d", o, asked, cancels)
 		}
 	})
 
@@ -1092,7 +1138,7 @@ func TestGatewayCheckpointResumeWithoutRunningSince(t *testing.T) {
 		p1 := newTestProc(t)
 		p1.now = func() time.Time {
 			_, asked, _ := relay1.counts()
-			return base.Add(time.Duration(asked) * 10 * time.Minute)
+			return base.Add(time.Duration(min(asked, 1)) * 10 * time.Minute)
 		}
 		if err := os.MkdirAll(p1.cacheDir(), 0o750); err != nil {
 			t.Fatal(err)
