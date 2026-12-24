@@ -1089,6 +1089,7 @@ func (s *Service) babysitJobFinished(ctx context.Context, e *Event) {
 		unlock := s.babysitLocks.lock(prID)
 		s.recordRoundOutcome(bg, bid, jobID)
 		unlock()
+		s.resumeDeferredPROverlapApplyForPR(bg, prID)
 		s.babysitStep(bg, prID, true)
 		s.judgeHeld(bg, prID)
 	})
@@ -1872,11 +1873,8 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 						return
 					}
 				}
-				if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
-					wait := "waiting for PR overlap reconciliation"
-					if otherNum > 0 {
-						wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
-					}
+				if active, otherNum := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
+					wait := prOverlapWait(otherNum)
 					if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: "+wait+".", babysitRoundsWithdrawn) {
 						s.setState(ctx, b, pr, BabysitWatching, wait)
 						return
@@ -1905,6 +1903,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			b = fresh
 		}
 		b.JobID = 0
+		s.resumeDeferredPROverlapApplyForPR(ctx, prID)
 	}
 afterQueuedJob:
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {
@@ -2040,12 +2039,8 @@ afterQueuedJob:
 			s.deferToLiveSession(ctx, b, pr, "step", who)
 			return
 		}
-		if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
-			wait := "waiting for PR overlap reconciliation"
-			if otherNum > 0 {
-				wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
-			}
-			s.setState(ctx, b, pr, BabysitWatching, wait)
+		if active, otherNum := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
+			s.setState(ctx, b, pr, BabysitWatching, prOverlapWait(otherNum))
 			return
 		}
 		if faults == nil && s.rerunForFlake(ctx, b, pr, failed) {
@@ -2068,12 +2063,8 @@ afterQueuedJob:
 		if periodic && !sync && b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait) {
 			return
 		}
-		if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
-			wait := "waiting for PR overlap reconciliation"
-			if otherNum > 0 {
-				wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
-			}
-			s.setState(ctx, b, pr, BabysitWatching, wait)
+		if active, otherNum := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
+			s.setState(ctx, b, pr, BabysitWatching, prOverlapWait(otherNum))
 			return
 		}
 		s.settleHandoffs(ctx, b, pr, handoffFellBack)
@@ -2535,11 +2526,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
 		return
 	}
-	if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
-		wait := "waiting for PR overlap reconciliation"
-		if otherNum > 0 {
-			wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
-		}
+	if wait := s.holdPushForPROverlapApply(ctx, pr.ID); wait != "" {
 		if b.early != nil {
 			b.early.outcome, b.early.wait = roundHeld, wait
 			return
