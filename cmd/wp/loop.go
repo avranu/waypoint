@@ -199,7 +199,7 @@ func init() {
 			name: "reassess", aliases: []string{"pivot"}, args: "--summary TEXT [--handoff-model M]",
 			summary: "record an architectural reassessment or cross-family handoff checkpoint",
 			examples: []string{
-				`wp loop reassess --summary "Replaced regex parsing with AST walk after heuristic churn" --handoff-model gemini-4-neon`,
+				`wp loop reassess --summary "Replaced regex parsing with AST walk after heuristic churn" --handoff-model gemini`,
 			},
 			run: cmdLoopReassess,
 		},
