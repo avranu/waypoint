@@ -23,13 +23,6 @@ type ShellCmd struct {
 	NotOut  []string
 	Ins     []string // files it reads with <
 	Heredoc string
-	// HeredocSpans holds the [start, end) byte range in the input string for
-	// each heredoc body attached to this command.
-	HeredocSpans [][2]int
-	// HereStrings and HereStringSpans hold the unquoted word and [start, end)
-	// byte range for each <<< here-string attached to this command.
-	HereStrings     []string
-	HereStringSpans [][2]int
 	// HeredocExpands: a heredoc's delimiter was unquoted (<<EOF, not
 	// <<'EOF'), so the shell expands $ and substitutions in its text.
 	HeredocExpands bool
@@ -65,28 +58,44 @@ const shellMaxGroups = 64
 
 type shellHeredoc struct {
 	cmd   *ShellCmd
-	owner *ShellCmd
 	delim string
 	strip bool
 }
 
 type shellParser struct {
-	s       string
-	i       int
-	end     byte
-	nest    int
-	pending []shellHeredoc
-	open    bool
-	cut     bool
-	fd      string // the descriptor number just read before a redirect (2 in 2> F)
-	scan    int    // the bytes arithEnd may still look at
-	looped  bool   // what is read now stands in a loop
+	s        string
+	i        int
+	end      byte
+	nest     int
+	pending  []shellHeredoc
+	payloads []ShellPayload
+	open     bool
+	cut      bool
+	fd       string // the descriptor number just read before a redirect (2 in 2> F)
+	scan     int    // the bytes arithEnd may still look at
+	looped   bool   // what is read now stands in a loop
 }
 
 const shellMaxNest = 12
 
+// ShellPayload is the text a command line feeds to a command: a heredoc's body
+// or a <<< here-string's word. Start..End is its byte range in the input, and
+// Word is a here-string's unquoted word ("" for a heredoc).
+type ShellPayload struct {
+	Start, End int
+	Word       string
+}
+
 // ParseShell reads a command line into simple commands.
 func ParseShell(s string) []*ShellCmd {
+	out, _ := ParseShellPayloads(s)
+	return out
+}
+
+// ParseShellPayloads is ParseShell that also gives every payload on the line.
+// They are listed apart from the commands: a redirect after a compound
+// command's closer (done <<EOF, } <<< x) stands on no command.
+func ParseShellPayloads(s string) ([]*ShellCmd, []ShellPayload) {
 	p := &shellParser{s: s, scan: 4*len(s) + 1024}
 	out := p.list(0)
 	if p.cut {
@@ -95,7 +104,7 @@ func ParseShell(s string) []*ShellCmd {
 		}
 		out[len(out)-1].Cut = true
 	}
-	return out
+	return out, p.payloads
 }
 
 // shellKeywords begin a command without being one.
@@ -350,8 +359,7 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 			hsStart := p.i
 			hs, _ := p.word(cur)
 			if p.i > hsStart {
-				cur.HereStrings = append(cur.HereStrings, hs)
-				cur.HereStringSpans = append(cur.HereStringSpans, [2]int{hsStart, p.i})
+				p.payloads = append(p.payloads, ShellPayload{Start: hsStart, End: p.i, Word: hs})
 			}
 			return
 		}
@@ -369,7 +377,7 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 			// them as stdin (prevents decoy 3<<'EOF' + pipe bypasses).
 			target = nil
 		}
-		p.pending = append(p.pending, shellHeredoc{cmd: target, owner: cur, delim: d, strip: strip})
+		p.pending = append(p.pending, shellHeredoc{cmd: target, delim: d, strip: strip})
 		return
 	case c == '<' && p.peek(0) == '&':
 		p.i++
@@ -444,8 +452,8 @@ func (p *shellParser) readHeredocs() {
 		if h.cmd != nil {
 			h.cmd.Heredoc += b.String()
 		}
-		if h.owner != nil && bodyEnd > bodyStart {
-			h.owner.HeredocSpans = append(h.owner.HeredocSpans, [2]int{bodyStart, bodyEnd})
+		if bodyEnd > bodyStart {
+			p.payloads = append(p.payloads, ShellPayload{Start: bodyStart, End: bodyEnd})
 		}
 	}
 	p.pending = nil

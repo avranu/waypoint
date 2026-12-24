@@ -110,6 +110,11 @@ func isSecretKeyName(name string) bool {
 	if s == "" {
 		return false
 	}
+	// sshpass -e reads SSHPASS; matched as the variable only, so the tool's
+	// name in a message ("sshpass: not found") is left alone.
+	if strings.TrimSpace(name) == "SSHPASS" {
+		return true
+	}
 	// Exact or suffix matches that never appear as benign prefixes.
 	for _, suf := range []string{
 		"token", "secret", "secret_key", "secret-key",
@@ -206,12 +211,25 @@ func redactGuardShell(s string, depth int) string {
 	if s == "" || depth > 4 {
 		return s
 	}
-	cmds := trscript.ParseShell(s)
-	if len(cmds) == 0 {
-		return s
-	}
+	cmds, payloads := trscript.ParseShellPayloads(s)
 	var spans []guardSpan
 	collectShellRedactions(s, cmds, &spans, depth)
+	// Omit heredoc and here-string payloads structurally (consistent with
+	// Write/Edit, which only log paths and never file bodies). The command
+	// line, delimiter, and rule hit stay readable without feeding arbitrary
+	// multi-language file content through shell/text heuristics.
+	for _, pl := range payloads {
+		if pl.Start >= pl.End || pl.End > len(s) || strings.TrimSpace(pl.Word) == "***" {
+			continue
+		}
+		repl := "***"
+		if strings.HasSuffix(s[pl.Start:pl.End], "\n") {
+			repl = "***\n"
+		}
+		if s[pl.Start:pl.End] != repl {
+			spans = append(spans, guardSpan{start: pl.Start, end: pl.End, repl: repl})
+		}
+	}
 	return applyGuardSpans(s, spans)
 }
 
@@ -225,32 +243,6 @@ func collectShellRedactions(s string, cmds []*trscript.ShellCmd, spans *[]guardS
 			collectShellRedactions(s, sub, spans, depth)
 		}
 		subSpansEnd := len(*spans)
-		// Omit heredoc and here-string payloads structurally (consistent with
-		// Write/Edit, which only log paths and never file bodies). The command
-		// line, delimiter, and rule hit stay readable without feeding arbitrary
-		// multi-language file content through shell/text heuristics.
-		for _, hs := range cmd.HeredocSpans {
-			if hs[0] < hs[1] && hs[1] <= len(s) {
-				body := s[hs[0]:hs[1]]
-				repl := "***"
-				if strings.HasSuffix(body, "\n") {
-					repl = "***\n"
-				}
-				if body != repl {
-					*spans = append(*spans, guardSpan{start: hs[0], end: hs[1], repl: repl})
-				}
-			}
-		}
-		for i, sp := range cmd.HereStringSpans {
-			if sp[0] >= sp[1] || sp[1] > len(s) {
-				continue
-			}
-			if i < len(cmd.HereStrings) && strings.TrimSpace(cmd.HereStrings[i]) == "***" {
-				continue
-			}
-			*spans = append(*spans, guardSpan{start: sp[0], end: sp[1], repl: "***"})
-		}
-
 		// Handle continuation of an unquoted semicolon-separated Cookie value.
 		if cookieSpanIdx >= 0 {
 			if len(cmd.Words) > 0 && len(cmd.WordSpans) == len(cmd.Words) && isUnquotedCookiePair(s, cmd.Words[0], cmd.WordSpans[0]) {
@@ -839,7 +831,9 @@ func handleHeaderFlagVal(s string, words []string, wspans [][2]int, valIdx int, 
 			return true
 		}
 	}
-	return true
+	// Not a header: the flag means something else to this tool (sudo -H curl),
+	// so the word is still to be read.
+	return false
 }
 
 func isNonLoginTool(tool, firstArg string) bool {

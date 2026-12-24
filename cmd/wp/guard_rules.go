@@ -1591,7 +1591,7 @@ func firstWords(args []string, n int) string {
 	}
 	quoted := make([]string, len(args))
 	for i, a := range args {
-		if strings.ContainsAny(a, " \t\n\r") {
+		if strings.ContainsAny(a, " \t\n\r;&|<>()'\"`$") {
 			quoted[i] = quoteArg(a)
 		} else {
 			quoted[i] = a

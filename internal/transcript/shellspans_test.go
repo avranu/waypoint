@@ -1,13 +1,16 @@
 package transcript
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseShellWordAndHeredocSpans(t *testing.T) {
 	in := `if curl '-u' "admin:pw" $(echo hi) https://example.com; then cat <<'EOF'
 secret line
 EOF
 fi`
-	cmds := ParseShell(in)
+	cmds, payloads := ParseShellPayloads(in)
 	if len(cmds) != 2 {
 		t.Fatalf("got %d cmds, want 2", len(cmds))
 	}
@@ -30,30 +33,33 @@ fi`
 		t.Errorf("sub spans = %v", sub.WordSpans)
 	}
 
-	c1 := cmds[1]
-	if len(c1.HeredocSpans) != 1 {
-		t.Fatalf("cmd1 heredoc spans = %v, want 1", c1.HeredocSpans)
-	}
-	if got := in[c1.HeredocSpans[0][0]:c1.HeredocSpans[0][1]]; got != "secret line\n" {
-		t.Errorf("heredoc span = %q, want %q", got, "secret line\n")
+	if len(payloads) != 1 || in[payloads[0].Start:payloads[0].End] != "secret line\n" {
+		t.Errorf("heredoc payloads = %+v", payloads)
 	}
 
 	hsIn := `curl -d @- <<< '{"password":"secret"}'`
-	hsCmds := ParseShell(hsIn)
-	if len(hsCmds) != 1 || len(hsCmds[0].HereStrings) != 1 || len(hsCmds[0].HereStringSpans) != 1 {
-		t.Fatalf("herestring cmds = %+v", hsCmds)
+	_, hs := ParseShellPayloads(hsIn)
+	if len(hs) != 1 || hs[0].Word != `{"password":"secret"}` || hsIn[hs[0].Start:hs[0].End] != `'{"password":"secret"}'` {
+		t.Errorf("herestring payloads = %+v", hs)
 	}
-	if hsCmds[0].HereStrings[0] != `{"password":"secret"}` {
-		t.Errorf("herestring = %q", hsCmds[0].HereStrings[0])
-	}
-	if got := hsIn[hsCmds[0].HereStringSpans[0][0]:hsCmds[0].HereStringSpans[0][1]]; got != `'{"password":"secret"}'` {
-		t.Errorf("herestring span = %q", got)
+
+	// A redirect after a compound command's closer stands on no command.
+	for _, in := range []string{
+		"while read u; do :; done <<EOF\nsecret\nEOF",
+		"{ cat; } <<EOF\nsecret\nEOF",
+		"(cat) <<< secret",
+		"if true; then cat; fi <<EOF\nsecret\nEOF",
+	} {
+		_, got := ParseShellPayloads(in)
+		if len(got) != 1 || strings.TrimSpace(in[got[0].Start:got[0].End]) != "secret" {
+			t.Errorf("ParseShellPayloads(%q) = %+v", in, got)
+		}
 	}
 }
 
 func TestParseShellSubSpans(t *testing.T) {
 	in := `echo "lit \$(…) $(curl -u a:b h) ` + "`echo x`" + ` $((1 + $(id)))" <<< "$(echo hs)"`
-	cmds := ParseShell(in)
+	cmds, hs := ParseShellPayloads(in)
 	if len(cmds) != 1 {
 		t.Fatalf("got %d cmds, want 1", len(cmds))
 	}
@@ -69,7 +75,7 @@ func TestParseShellSubSpans(t *testing.T) {
 		}
 		word := c.Words[1]
 		if i == 3 {
-			word = c.HereStrings[0]
+			word = hs[0].Word
 		}
 		if sp.WordOff+len(ShellSubPlaceholder) > len(word) || word[sp.WordOff:sp.WordOff+len(ShellSubPlaceholder)] != ShellSubPlaceholder {
 			t.Errorf("SubSpans[%d] WordOff=%d does not point to placeholder in %q", i, sp.WordOff, word)
