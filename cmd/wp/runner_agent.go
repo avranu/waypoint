@@ -2136,17 +2136,6 @@ func (p *runnerProc) mergeTargetCleanly(ctx context.Context, run *jobRun, bare, 
 	}, nil
 }
 
-// checkPreRoundConflict inspects whether baseSHA conflicts with in.Target
-// without mutating the worktree (if in.Target is not already in the local bare
-// cache, resolveBase may fetch it from origin). It returns nil when the branch
-// is up to date, merges cleanly, the target cannot be resolved, or merge-tree
-// fails for any reason other than conflicts.
-func (p *runnerProc) checkPreRoundConflict(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, baseSHA string) *preRoundConflict {
-	in.MergeTarget = false
-	conflict, _, _ := p.preparePreRoundBase(ctx, run, bare, work, env, in, baseSHA)
-	return conflict
-}
-
 // preparePreRoundBase checks baseSHA against in.Target before the agent starts:
 // when behind and merging cleanly with in.MergeTarget enabled, it commits the
 // clean merge into work so the round edits, tests and pushes on up-to-date
