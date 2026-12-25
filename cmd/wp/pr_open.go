@@ -853,7 +853,6 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 			}
 			if sha, err := localGit("rev-parse", "HEAD"); err == nil {
 				if sha = strings.TrimSpace(sha); sha != "" {
-					headSHA = sha
 					req["head_sha"] = sha
 				}
 			}
