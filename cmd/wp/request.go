@@ -1161,6 +1161,7 @@ func requestLs(c *cli, args []string) error {
 	alias(fs, "any-status", "all")
 	mine := fs.Bool("mine", false, "only those for you")
 	state := fs.String("state", "", "one `STATE` (approved, applied, failed, withdrawn…)")
+	review := fs.String("review", "", "adversarial review filter (`clear`, `flagged`, `appropriate`, `concerns`, `misdirected`)")
 	_ = open
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -1177,6 +1178,9 @@ func requestLs(c *cli, args []string) error {
 		q.Set("state", "answered")
 	case *all:
 		q.Set("state", "all")
+	}
+	if *review != "" {
+		q.Set("review", *review)
 	}
 	if *mine || c.agentHeader() != "" {
 		q.Set("mine", "1")
@@ -1238,7 +1242,10 @@ func requestLs(c *cli, args []string) error {
 			}
 			flag := ""
 			if r.Safety != nil && r.Safety.Verdict == "flagged" {
-				flag = "  [safety: flagged]"
+				flag += "  [safety: flagged]"
+			}
+			if r.AdversarialReview != nil && (r.AdversarialReview.Verdict == "concerns" || r.AdversarialReview.Verdict == "misdirected") {
+				flag += "  [review: " + r.AdversarialReview.Verdict + "]"
 			}
 			fmt.Fprintf(&b, "%-10s %-9s %-10s %s%s%s\n", r.Ref, r.State, r.Kind, strings.ReplaceAll(r.Title, "…?", "…"), where, flag)
 		}

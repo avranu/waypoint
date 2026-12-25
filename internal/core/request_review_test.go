@@ -168,12 +168,17 @@ func TestRequestReviewDispatchesViaOpenLLMsAndExcludesFilingFamily(t *testing.T)
 		t.Fatalf("SuggestedAlternative should be populated")
 	}
 
+	// Misdirected request is held out of primary WaitingOnYou.Requests / Total
+	// and surfaced in FlaggedRequests instead (WP-2857).
 	w, err := r.s.WaitingOnYou(r.ctx, r.ana)
 	if err != nil {
 		t.Fatalf("WaitingOnYou: %v", err)
 	}
-	if len(w.Requests) != 1 || w.Requests[0].AdversarialReview == nil || w.Requests[0].AdversarialReview.Verdict != RequestVerdictMisdirected {
-		t.Fatalf("WaitingOnYou did not hydrate adversarial review: %+v", w.Requests)
+	if len(w.Requests) != 0 || w.Total != 0 {
+		t.Fatalf("misdirected request should be held out of primary WaitingOnYou: requests=%d total=%d", len(w.Requests), w.Total)
+	}
+	if len(w.FlaggedRequests) != 1 || w.FlaggedCount != 1 || w.FlaggedRequests[0].AdversarialReview == nil || w.FlaggedRequests[0].AdversarialReview.Verdict != RequestVerdictMisdirected {
+		t.Fatalf("WaitingOnYou did not surface flagged adversarial review: %+v", w.FlaggedRequests)
 	}
 }
 
@@ -531,12 +536,16 @@ func TestRequestReviewToolsFallsBackFromUnpushedBranchToDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tc := r.s.requestReviewTools(r.ctx, loaded)
+	var in requestreview.Input
+	tc := r.s.requestReviewTools(r.ctx, loaded, &in)
 	if tc == nil {
 		t.Fatal("expected requestReviewTools to attach tools pinned to verified default branch")
 	}
 	if !strings.Contains(tc.toolSystem, `"main"`) {
 		t.Errorf("toolSystem should name fallback ref main, got: %s", tc.toolSystem)
+	}
+	if !in.BranchFallback || in.InspectedRef != "main" {
+		t.Errorf("expected BranchFallback=true InspectedRef=main, got fallback=%v ref=%q", in.BranchFallback, in.InspectedRef)
 	}
 	out := tc.exec(r.ctx, "read_file", json.RawMessage(`{"path":"README.md"}`))
 	if !strings.Contains(out, "hello from main") {
@@ -546,7 +555,7 @@ func TestRequestReviewToolsFallsBackFromUnpushedBranchToDefault(t *testing.T) {
 	// When neither session branch nor default branch exists on the forge,
 	// attach no tools rather than returning false not-found answers.
 	ff.branches = map[string]string{}
-	if tc2 := r.s.requestReviewTools(r.ctx, loaded); tc2 != nil {
+	if tc2 := r.s.requestReviewTools(r.ctx, loaded, nil); tc2 != nil {
 		t.Fatalf("expected nil tools when no branch exists on forge, got %+v", tc2)
 	}
 }
@@ -879,8 +888,8 @@ func TestRequestReviewCorruptFindingsDoesNotBreakInboxOrList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WaitingOnYou failed on corrupt findings row: %v", err)
 	}
-	if len(waiting.Requests) != 2 {
-		t.Fatalf("WaitingOnYou returned %d requests, want 2", len(waiting.Requests))
+	if len(waiting.Requests) != 0 || len(waiting.FlaggedRequests) != 2 || waiting.FlaggedCount != 2 {
+		t.Fatalf("WaitingOnYou returned requests=%d flagged=%d (count=%d), want 0 primary and 2 flagged", len(waiting.Requests), len(waiting.FlaggedRequests), waiting.FlaggedCount)
 	}
 
 	listed, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key})
@@ -977,5 +986,459 @@ func TestRequestReviewQueueDedupeAndInFlightCap(t *testing.T) {
 	r.s.Wait()
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("gateway calls = %d, want 1 (deduped)", got)
+	}
+}
+
+// WP-2857: request adversarial review resolves Waypoint issues mentioned in text
+// (respecting project visibility), loads linked PRs, surfaces session title and
+// branch-fallback warnings so unpushed branches and tracked issues are not
+// falsely flagged as non-existent/misdirected.
+func TestRequestReviewResolvesMentionedIssuesPRsAndFallbackBranch(t *testing.T) {
+	r := newReqEnv(t)
+
+	// Create two visible issues in r.p (one with a comment & linked PR) plus
+	// one private issue in another project owned by bob that ana cannot view.
+	iss1, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{
+		Project:     r.p.Key,
+		Title:       "Cost meter for main threads",
+		Description: "Implements run_meter cost tracking on unpushed branch.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.AddComment(r.ctx, r.ana, iss1.Key, "Implemented cmd/wp/run_meter.go on branch worktree-wp-1400."); err != nil {
+		t.Fatal(err)
+	}
+	iss2, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{
+		Project: r.p.Key,
+		Title:   "Offer worker handoff for large review fixes",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Draft issue in the SAME project owned by ana must NEVER leak into the
+	// reviewer prompt (HidesDrafts invariant).
+	draftIss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{
+		Project:     r.p.Key,
+		Title:       "SECRET_DRAFT_ISSUE_TITLE",
+		Description: "SECRET_DRAFT_ISSUE_BODY",
+		Draft:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	privProj := r.project(r.bob, "Private Ops", "kanban")
+	privIss, err := r.s.CreateIssue(r.ctx, r.bob, IssueInput{
+		Project:     privProj.Key,
+		Title:       "TOP_SECRET_PRIVATE_TITLE",
+		Description: "TOP_SECRET_PRIVATE_DESCRIPTION",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attach forge + repo + PR linked to iss1; session branch is unpushed so
+	// tools fall back to main.
+	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'fg-ctx', 'https://git.example', 1000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _ := forgeRes.LastInsertId()
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 1000)`, r.p.ID, fid); err != nil {
+		t.Fatal(err)
+	}
+	prURL := "https://git.example/acme/app/pulls/42"
+	nowMS := r.s.nowMS()
+	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+		VALUES (?, 'acme/app', 42, 'Add run_meter command', 'ana', ?, 'main', 'worktree-wp-1400', 'deadbeef', 'open', ?, ?)`,
+		fid, prURL, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		VALUES (?, 'forgejo', 'pull', ?, 'acme/app', 42, 'Add run_meter command', 'open', ?)`,
+		iss1.ID, prURL, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'acme/app', branch = 'worktree-wp-1400', title = 'Run meter experiment' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Forges = &fakeBranchForge{
+		defaultBranch: "main",
+		branches:      map[string]string{"main": "abc123"},
+		files:         map[string]map[string]string{"abc123": {"README.md": "main readme\n"}},
+	}
+
+	var mu sync.Mutex
+	var calls []capturedGatewayCall
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, body capturedGatewayCall) {
+		mu.Lock()
+		calls = append(calls, body)
+		mu.Unlock()
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictAppropriate,
+			Summary: "Clear triage decision referencing tracked issues.",
+		})
+	})
+
+	// File request WITHOUT --issue; mention iss1, iss2, draftIss, and privIss in text only.
+	r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestQuestion,
+		Title:   "Should we close " + iss2.Key + " as covered by " + iss1.Key + "?",
+		Body:    "Evaluating " + iss1.Key + " run_meter overlap with " + iss2.Key + " (and ignoring " + privIss.Key + " and " + draftIss.Key + ").",
+		Questions: []Question{{
+			Question: "Close " + iss2.Key + " or retarget it based on " + iss1.Key + "?",
+			Choices: []Choice{
+				{Label: "Close " + iss2.Key, Description: "Already covered by run_meter"},
+				{Label: "Retarget", Description: "Keep open with narrower scope"},
+			},
+		}},
+	})
+	r.s.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 {
+		t.Fatalf("gateway calls = %d, want 1", len(calls))
+	}
+	sysMsg := calls[0].Messages[0].Content
+	userMsg := calls[0].Messages[1].Content
+
+	for _, want := range []string{
+		`requesting branch "worktree-wp-1400" was not found on the forge`,
+		`inspecting "main" instead`,
+		"outside the git repository",
+	} {
+		if !strings.Contains(sysMsg, want) {
+			t.Errorf("system prompt missing %q:\n%s", want, sysMsg)
+		}
+	}
+	for _, want := range []string{
+		"Session title:\n<untrusted>\nRun meter experiment\n</untrusted>",
+		"- Inspected repo ref: acme/app @ main (fallback: branch worktree-wp-1400 is not pushed to the forge)",
+		"Referenced issues (from Waypoint tracker):",
+		iss1.Key,
+		"Implemented cmd/wp/run_meter.go on branch worktree-wp-1400.",
+		iss2.Key,
+		"Related pull requests:",
+		"acme/app#42 [open] Add run_meter command (worktree-wp-1400 -> main)",
+	} {
+		if !strings.Contains(userMsg, want) {
+			t.Errorf("user prompt missing %q:\n%s", want, userMsg)
+		}
+	}
+	for _, secret := range []string{"TOP_SECRET_PRIVATE_TITLE", "TOP_SECRET_PRIVATE_DESCRIPTION", "SECRET_DRAFT_ISSUE_TITLE", "SECRET_DRAFT_ISSUE_BODY"} {
+		if strings.Contains(userMsg, secret) {
+			t.Errorf("user prompt leaked private or draft issue text %q", secret)
+		}
+	}
+}
+
+// WP-2857: system/babysit-park requests have session_id IS NULL; adversarial
+// review must still resolve the parked PR from tool_use_id and attach repo tools
+// pinned to the PR's head branch.
+func TestRequestReviewAttachesPRToolsForBabysitParkRequest(t *testing.T) {
+	r := newReqEnv(t)
+	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'fg-park', 'https://git.example', 1000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _ := forgeRes.LastInsertId()
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/infra', 1000)`, r.p.ID, fid); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := r.s.nowMS()
+	res, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+		VALUES (?, 'acme/infra', 174, 'Bump rclone to 1.73.1', 'ana', 'https://git.example/acme/infra/pulls/174', 'main', 'feat/rclone-bump', 'sha174', 'open', ?, ?)`,
+		fid, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prID, _ := res.LastInsertId()
+	bres, err := r.s.db.W.Exec(`INSERT INTO babysits(pr_id, owner_id, state, round, rounds, created_at, updated_at) VALUES (?, ?, ?, 1, '[]', ?, ?)`,
+		prID, r.ana.ID(), BabysitNeedsPerson, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid, _ := bres.LastInsertId()
+	r.s.Forges = &fakeBranchForge{
+		defaultBranch: "main",
+		branches:      map[string]string{"feat/rclone-bump": "sha174", "main": "shamain"},
+		files:         map[string]map[string]string{"sha174": {"roles/rclone/defaults/main.yml": "rclone_version: 1.73.1\n"}},
+	}
+
+	// Enable a ToolLLM stub before filing so background review/safety use the live test server.
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{Verdict: RequestVerdictAppropriate, Summary: "ok"})
+	})
+
+	// File request as system babysit actor (no session).
+	req, _, err := r.s.CreateRequest(r.ctx, &Actor{User: r.ana.User, Agent: "waypoint/babysit"}, RequestInput{
+		Project:   r.p.Key,
+		Kind:      RequestQuestion,
+		Title:     "acme/infra#174: Verify rclone checksums",
+		Body:      "WP-ADR10 egress guard blocks outbound fetches to rclone.org during unattended babysit rounds.",
+		Questions: []Question{{Question: "Please verify rclone v1.73.1 SHA256SUMS and confirm hashes."}},
+		ToolUseID: parkRequestKey + itoa64(bid) + ":1",
+		Followup:  "never",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+	loaded, err := r.s.loadRequestForReview(r.ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := r.s.buildRequestReviewInput(r.ctx, loaded)
+	if len(in.PullRequests) != 1 || in.PullRequests[0].Number != 174 || in.PullRequests[0].HeadRef != "feat/rclone-bump" {
+		t.Fatalf("expected parked PR in review input, got %+v", in.PullRequests)
+	}
+	tc := r.s.requestReviewTools(r.ctx, loaded, &in)
+	if tc == nil {
+		t.Fatal("expected requestReviewTools to attach tools for sessionless babysit-park request via PR head branch")
+	}
+	if in.InspectedRepo != "acme/infra" || in.InspectedRef != "feat/rclone-bump" || in.BranchFallback {
+		t.Fatalf("unexpected inspected ref metadata: repo=%q ref=%q fallback=%v", in.InspectedRepo, in.InspectedRef, in.BranchFallback)
+	}
+	out := tc.exec(r.ctx, "read_file", json.RawMessage(`{"path":"roles/rclone/defaults/main.yml"}`))
+	if !strings.Contains(out, "rclone_version: 1.73.1") {
+		t.Fatalf("read_file on parked PR head returned %q", out)
+	}
+}
+
+// WP-2857: concerns and misdirected verdicts hold open requests out of the
+// primary human inbox (WaitingOnYou.Requests / Total) into FlaggedRequests,
+// bounce structured findings back to live asking sessions (skipping ended
+// sessions, passive for followup=never), cancel queued bounces when settled,
+// and still allow a person to override and decide the request directly.
+func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T) {
+	r := newReqEnv(t)
+
+	// Make a second session that is ended.
+	endedRes, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{hook("box-ended", "cli-ended", "SessionStart", func(h *HookEvent) { h.Branch = "main" })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endedSess := endedRes.Session
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET state = 'ended' WHERE id = ?`, endedSess); err != nil {
+		t.Fatal(err)
+	}
+
+	var forceAppropriate atomic.Bool
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, body capturedGatewayCall) {
+		prompt := body.Messages[len(body.Messages)-1].Content
+		if forceAppropriate.Load() {
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+				Verdict: RequestVerdictAppropriate,
+				Summary: "Verified on re-run.",
+			})
+			return
+		}
+		switch {
+		case strings.Contains(prompt, "APPROPRIATE_REQ"):
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+				Verdict: RequestVerdictAppropriate,
+				Summary: "Clear human decision.",
+			})
+		case strings.Contains(prompt, "CONCERNS_REQ"):
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+				Verdict: RequestVerdictConcerns,
+				Summary: "Hook exemption is overly broad across all subcommands.",
+				Findings: []requestreview.Finding{{
+					Severity: requestreview.SeverityHigh,
+					Category: requestreview.CategoryRisk,
+					Title:    "Overly broad prose flag exemption",
+					Detail:   "Scope the exemption to the 4 tested subcommands.",
+				}},
+				SuggestedAlternative: "Restrict the allowlist to specific subcommands and re-file.",
+			})
+		case strings.Contains(prompt, "PASSIVE_CONCERNS_REQ"):
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+				Verdict: RequestVerdictConcerns,
+				Summary: "Missing verification of container memory limit.",
+			})
+		default:
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+				Verdict: RequestVerdictMisdirected,
+				Summary: "Targets wrong compose profile.",
+			})
+		}
+	})
+
+	reqAppropriate := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "APPROPRIATE_REQ: restart service",
+		Cells:   []CellInput{{Command: "systemctl restart app"}},
+	})
+	reqConcerns := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "CONCERNS_REQ: relax hook guard",
+		Cells:   []CellInput{{Command: "echo relax"}},
+	})
+	reqPassive := r.ask(RequestInput{
+		Project:  r.p.Key,
+		Kind:     RequestCommand,
+		Title:    "PASSIVE_CONCERNS_REQ: bump lint memory",
+		Cells:    []CellInput{{Command: "echo bump"}},
+		Followup: "never",
+	})
+	endedAgent := &Actor{User: r.ana.User, Agent: "anthropic/claude-code", Session: endedSess}
+	reqMisdirected, _, err := r.s.CreateRequest(r.ctx, endedAgent, RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "MISDIRECTED_REQ: edit wrong compose",
+		Cells:   []CellInput{{Command: "echo compose"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+
+	// WaitingOnYou: only the appropriate request is in primary Requests / Total;
+	// concerns and misdirected requests are held in FlaggedRequests.
+	w, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatalf("WaitingOnYou: %v", err)
+	}
+	if len(w.Requests) != 1 || w.Requests[0].ID != reqAppropriate.ID || w.Total != 1 {
+		t.Fatalf("primary WaitingOnYou = len(%d) total=%d, want only reqAppropriate", len(w.Requests), w.Total)
+	}
+	if len(w.FlaggedRequests) != 3 || w.FlaggedCount != 3 {
+		t.Fatalf("FlaggedRequests = %d (count=%d), want 3", len(w.FlaggedRequests), w.FlaggedCount)
+	}
+
+	// ListRequests review filters work accurately while unfiltered remains backward-compatible.
+	clearPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "clear"})
+	if err != nil || len(clearPage.Requests) != 1 || clearPage.Requests[0].ID != reqAppropriate.ID {
+		t.Fatalf("ListRequests(review=clear) = %+v, err=%v", clearPage, err)
+	}
+	flaggedPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "flagged"})
+	if err != nil || len(flaggedPage.Requests) != 3 {
+		t.Fatalf("ListRequests(review=flagged) = %+v, err=%v", flaggedPage, err)
+	}
+	allOpen, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen})
+	if err != nil || len(allOpen.Requests) != 4 {
+		t.Fatalf("ListRequests(review='') = %+v, err=%v (want 4)", allOpen, err)
+	}
+
+	// Live asking session received a queued automated (created_by IS NULL) bounce
+	// message for reqConcerns, with findings and withdraw/show guidance.
+	var bounceBody, bounceState string
+	var bounceBy any
+	var bouncePassive bool
+	if err := r.s.db.R.QueryRow(`SELECT body, state, created_by, passive FROM session_messages WHERE session_id = ? AND step_key = ?`,
+		r.session, requestReviewBounceKey(reqConcerns.ID, 1)).Scan(&bounceBody, &bounceState, &bounceBy, &bouncePassive); err != nil {
+		t.Fatalf("expected bounce message for reqConcerns: %v", err)
+	}
+	if bounceState != MessageQueued || bounceBy != nil || bouncePassive {
+		t.Fatalf("unexpected bounce message metadata: state=%q by=%v passive=%v", bounceState, bounceBy, bouncePassive)
+	}
+	for _, want := range []string{
+		reqConcerns.Ref,
+		"as concerns",
+		"Overly broad prose flag exemption",
+		"Restrict the allowlist to specific subcommands",
+		"wp request show " + reqConcerns.Ref,
+		"wp request withdraw " + reqConcerns.Ref,
+	} {
+		if !strings.Contains(bounceBody, want) {
+			t.Errorf("bounce message missing %q:\n%s", want, bounceBody)
+		}
+	}
+
+	// Mid-turn SessionBundle surfaces the queued reqrev: bounce to the asking agent
+	// with dedicated reqrev framing (not "your next task") and untrusted fencing.
+	bundle, err := r.s.SessionBundle(r.ctx, r.agent)
+	if err != nil {
+		t.Fatalf("SessionBundle: %v", err)
+	}
+	if bundle.Empty() || !strings.Contains(bundle.Text, "Overly broad prose flag exemption") {
+		t.Fatalf("SessionBundle did not include reqrev bounce message: %+v", bundle)
+	}
+	if !strings.Contains(bundle.Text, "Waypoint, adversarial review flagged your open request:") || !strings.Contains(bundle.Text, "<untrusted>") {
+		t.Fatalf("SessionBundle missing reqrev framing or untrusted fence:\n%s", bundle.Text)
+	}
+	if strings.Contains(bundle.Text, "your next task") {
+		t.Fatalf("SessionBundle fell through to 'your next task' framing:\n%s", bundle.Text)
+	}
+
+	// Flagged request's unread NotifyRequest notification was marked read so
+	// held requests don't leave lingering unread notifications.
+	var unreadNotif int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ? AND url = ? AND read_at IS NULL`,
+		NotifyRequest, "/requests/"+reqConcerns.Ref).Scan(&unreadNotif); err != nil {
+		t.Fatal(err)
+	}
+	if unreadNotif != 0 {
+		t.Fatalf("expected 0 unread NotifyRequest notifications for flagged request, got %d", unreadNotif)
+	}
+
+	// Request with followup=never queued a passive bounce message (never wakes idle session).
+	var pPassive bool
+	if err := r.s.db.R.QueryRow(`SELECT passive FROM session_messages WHERE session_id = ? AND step_key = ?`,
+		r.session, requestReviewBounceKey(reqPassive.ID, 1)).Scan(&pPassive); err != nil {
+		t.Fatalf("expected passive bounce message for reqPassive: %v", err)
+	}
+	if !pPassive {
+		t.Errorf("expected passive=true for followup=never flagged request")
+	}
+
+	// Ended session did NOT receive a bounce message.
+	var endedCount int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ?`, endedSess).Scan(&endedCount); err != nil {
+		t.Fatal(err)
+	}
+	if endedCount != 0 {
+		t.Fatalf("ended session received %d bounce messages, want 0", endedCount)
+	}
+
+	// Withdrawing reqConcerns cancels its undelivered bounce message.
+	if _, err := r.s.WithdrawRequest(r.ctx, r.agent, reqConcerns.Ref, "Tightening scope before re-filing"); err != nil {
+		t.Fatalf("WithdrawRequest: %v", err)
+	}
+	r.s.Wait()
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`,
+		r.session, requestReviewBounceKey(reqConcerns.ID, 1)).Scan(&bounceState); err != nil {
+		t.Fatal(err)
+	}
+	if bounceState != "cancelled" {
+		t.Fatalf("bounce message state after withdraw = %q, want cancelled", bounceState)
+	}
+
+	// Manual re-run that flips concerns -> appropriate restores reqPassive to primary
+	// WaitingOnYou AND cancels the stale attempt-1 bounce message.
+	forceAppropriate.Store(true)
+	if _, err := r.s.ReviewRequest(r.ctx, r.ana, reqPassive.Ref); err != nil {
+		t.Fatalf("ReviewRequest(reqPassive): %v", err)
+	}
+	r.s.Wait()
+	w2, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatalf("WaitingOnYou after re-run: %v", err)
+	}
+	if len(w2.Requests) != 2 || w2.Total != 2 || w2.FlaggedCount != 1 {
+		t.Fatalf("after concerns->appropriate re-run: requests=%d total=%d flagged=%d, want 2/2/1",
+			len(w2.Requests), w2.Total, w2.FlaggedCount)
+	}
+	var passiveStateAfterClear string
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`,
+		r.session, requestReviewBounceKey(reqPassive.ID, 1)).Scan(&passiveStateAfterClear); err != nil {
+		t.Fatal(err)
+	}
+	if passiveStateAfterClear != "cancelled" {
+		t.Fatalf("reqPassive stale bounce state after appropriate re-run = %q, want cancelled", passiveStateAfterClear)
+	}
+
+	// Human can still inspect and decide a flagged request directly (WP-2499 / WP-ADR96).
+	decided, err := r.s.DecideRequest(r.ctx, r.ana, reqMisdirected.Ref, RequestDecision{Decision: "done", Note: "Handled manually"})
+	if err != nil {
+		t.Fatalf("DecideRequest on flagged request failed: %v", err)
+	}
+	if decided.State != RequestDone {
+		t.Fatalf("decided state = %q, want done", decided.State)
 	}
 }

@@ -147,6 +147,96 @@ func TestClosingLines(t *testing.T) {
 	}
 }
 
+func TestClosingLinesAndAskAboutParkPreserveLongQuestionBeyond500Chars(t *testing.T) {
+	// Reproduces ULINF:R-220: an assessor Question longer than 500 characters
+	// containing release URL and SHA256 verification details must NOT be
+	// silently truncated at 500 chars.
+	longQuestion := "Please verify the upstream rclone v1.73.1 release checksums from https://downloads.rclone.org/v1.73.1/SHA256SUMS " +
+		"and confirm whether we should pin linux-amd64 sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa " +
+		"and linux-arm64 sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb in roles/rclone/defaults/main.yml. " +
+		"The unattended runner blocked outbound fetches to rclone.org and github.com under WP-ADR10, so please also verify the GPG " +
+		"signature against the official rclone release key 0x1234567890ABCDEF and reply with the exact confirmed checksums so we can resume and merge."
+	if len(longQuestion) <= 600 {
+		t.Fatalf("test fixture too short (%d bytes)", len(longQuestion))
+	}
+	longBecause := "Unattended babysit runners cannot fetch https://downloads.rclone.org or https://github.com/rclone/rclone/releases " +
+		"directly because WP-ADR10 egress guard blocks outbound downloads during automated PR maintenance rounds; only a human or an " +
+		"explicitly approved verification step can fetch the upstream SHA256SUMS and GPG signature, compare them against the " +
+		"upstream release manifest for both amd64 and arm64 archives, and vouch for the exact release hashes before merging this " +
+		"infrastructure version bump to production hosts."
+	if len(longBecause) <= 500 {
+		t.Fatalf("because fixture too short (%d bytes)", len(longBecause))
+	}
+
+	answer := "Checked the PR diff and runner logs.\n\nQuestion: " + longQuestion + "\nBecause: " + longBecause
+	q, why, _ := closingLines(answer)
+	if q != longQuestion {
+		t.Fatalf("closingLines truncated Question (got %d bytes, want %d):\n%q", len(q), len(longQuestion), q)
+	}
+	if why != longBecause {
+		t.Fatalf("closingLines truncated Because (got %d bytes, want %d):\n%q", len(why), len(longBecause), why)
+	}
+
+	// Extreme >12KB lines are safely capped with valid UTF-8 and a single trailing
+	// ellipsis (no double ellipsis), while 4KB-12KB questions pass through
+	// closingLines and are preserved in full in Body by askAboutPark.
+	huge := "Question: " + strings.Repeat("é", 7000) // 14000 bytes
+	hq, _, _ := closingLines(huge)
+	if len(hq) > maxClosingLineBytes {
+		t.Fatalf("huge closingLines exceeded %d bytes: got %d", maxClosingLineBytes, len(hq))
+	}
+	if strings.HasSuffix(hq, "……") {
+		t.Fatalf("huge closingLines produced double ellipsis")
+	}
+
+	// Behavioral end-to-end: askAboutPark stores the full >500-char question intact.
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	b := be.start(pr)
+	round := &BabysitRound{N: 1, Question: q, Because: why}
+	be.s.askAboutPark(be.ctx, b, pr, round, q)
+
+	page, err := be.s.ListRequests(be.ctx, be.admin, RequestQuery{State: RequestOpen})
+	if err != nil || len(page.Requests) != 1 {
+		t.Fatalf("ListRequests = %v, err=%v", page, err)
+	}
+	got, err := be.s.PeekRequest(be.ctx, be.admin, page.Requests[0].Ref)
+	if err != nil {
+		t.Fatalf("PeekRequest: %v", err)
+	}
+	if len(got.Questions) != 1 || got.Questions[0].Question != longQuestion {
+		t.Fatalf("stored park question truncated or mismatched:\ngot (%d bytes):  %q\nwant (%d bytes): %q",
+			len(got.Questions[0].Question), got.Questions[0].Question, len(longQuestion), longQuestion)
+	}
+	if !strings.Contains(got.Body, "infrastructure version bump to production hosts.") {
+		t.Fatalf("stored park body lost tail of Because:\n%s", got.Body)
+	}
+
+	// >4000-byte assessor question via closingLines -> askAboutPark fits within
+	// checkQuestions's 4000-byte limit and preserves the full text in Body.
+	over4k := strings.Repeat("checksum-line-0123456789 ", 180) + "TAIL_MARKER_END" // ~4515 bytes
+	q4k, _, _ := closingLines("Question: " + over4k)
+	if !strings.HasSuffix(q4k, "TAIL_MARKER_END") {
+		t.Fatalf("closingLines lost tail of 4.5KB question")
+	}
+	be.s.askAboutPark(be.ctx, b, pr, &BabysitRound{N: 2, Question: q4k, Because: "needs verification"}, q4k)
+	page2, err := be.s.ListRequests(be.ctx, be.admin, RequestQuery{State: RequestOpen})
+	if err != nil || len(page2.Requests) != 2 {
+		t.Fatalf("ListRequests after 4.5KB park = %d, err=%v", len(page2.Requests), err)
+	}
+	got4k, err := be.s.PeekRequest(be.ctx, be.admin, page2.Requests[0].Ref)
+	if err != nil {
+		t.Fatalf("PeekRequest(4.5KB): %v", err)
+	}
+	if len(got4k.Questions) != 1 || len(got4k.Questions[0].Question) > maxRequestQuestionBytes {
+		t.Fatalf("4.5KB park question length = %d, want <= %d", len(got4k.Questions[0].Question), maxRequestQuestionBytes)
+	}
+	if !strings.Contains(got4k.Body, "TAIL_MARKER_END") {
+		t.Fatalf("4.5KB park request body did not preserve full question tail")
+	}
+}
+
 // Rounds that make progress don't count against the budget; three that
 // don't send the next round to the assessor.
 func TestPlanRoundBudget(t *testing.T) {

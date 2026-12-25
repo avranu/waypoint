@@ -39,7 +39,7 @@ func (s *Server) listRequests(w http.ResponseWriter, r *http.Request) (any, erro
 	v := r.URL.Query()
 	return s.svc.ListRequests(r.Context(), actorFrom(r), core.RequestQuery{
 		State: v.Get("state"), Mine: queryBool(r, "mine"), Session: int64(queryInt(r, "session", 0)), Project: v.Get("project"),
-		Kind: v.Get("kind"), Agent: v.Get("agent"), Limit: queryInt(r, "limit", 50), Offset: queryInt(r, "offset", 0),
+		Kind: v.Get("kind"), Agent: v.Get("agent"), Review: v.Get("review"), Limit: queryInt(r, "limit", 50), Offset: queryInt(r, "offset", 0),
 	})
 }
 
@@ -200,7 +200,11 @@ func requestLine(r *core.Request) string {
 	if r.Project != nil {
 		who = " [" + r.Project.Key + "]"
 	}
-	return fmt.Sprintf("%s  %s  %s  %s%s", r.Ref, r.State, r.Kind, r.Title, who)
+	review := ""
+	if r.AdversarialReview != nil && r.AdversarialReview.IsFlagged() {
+		review = " [review: " + r.AdversarialReview.Verdict + "]"
+	}
+	return fmt.Sprintf("%s  %s  %s  %s%s%s", r.Ref, r.State, r.Kind, r.Title, who, review)
 }
 
 // requestText is a request for an agent to read.
@@ -232,6 +236,23 @@ func requestText(r *core.Request) string {
 	}
 	if r.Body != "" && r.State == core.RequestOpen {
 		b.WriteString("\n" + r.Body + "\n")
+	}
+	if rv := r.AdversarialReview; rv != nil && rv.HasAssessment() {
+		fmt.Fprintf(&b, "\nAdversarial review: %s\n", rv.Verdict)
+		if rv.Summary != "" {
+			b.WriteString("  " + strings.TrimSpace(rv.Summary) + "\n")
+		}
+		for _, f := range rv.Findings {
+			cat := strings.ReplaceAll(f.Category, "_", " ")
+			fmt.Fprintf(&b, "  - [%s · %s] %s", f.Severity, cat, f.Title)
+			if f.Detail != "" {
+				fmt.Fprintf(&b, ": %s", f.Detail)
+			}
+			b.WriteByte('\n')
+		}
+		if rv.SuggestedAlternative != "" {
+			fmt.Fprintf(&b, "  Suggested alternative: %s\n", strings.TrimSpace(rv.SuggestedAlternative))
+		}
 	}
 	for _, c := range r.Cells {
 		if len(c.Runs) == 0 {

@@ -123,7 +123,8 @@ function PauseButton({ project }: { project: Project }) {
 }
 
 function Requests({ project, onOpen }: { project: string; onOpen: (ref: string) => void }) {
-  const list = useQuery(requestsQuery({ project, state: 'open' })).data?.requests ?? []
+  const list =
+    useQuery(requestsQuery({ project, state: 'open', review: 'clear' })).data?.requests ?? []
   if (!list.length) return null
   return (
     <Block title="Needs you" count={list.length}>

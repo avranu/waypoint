@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -348,6 +349,24 @@ func parkedOn(b *Babysit, head string) bool {
 // line starts one too, its text on the lines after.
 var closingRE = lazyre.New(`(?i)^[\s*_#-]*(question|because|wait)[*_]*\s*(?::[*_\s]*(.*)|[*_\s]*)$`)
 
+// maxClosingLineBytes bounds assessor Question/Because/Wait lines so they are
+// never silently truncated at 500 chars (WP-2857) while staying bounded in
+// babysit round JSON. askAboutPark fits Questions[0].Question into
+// maxRequestQuestionBytes (matching checkQuestions's 4000-byte limit) and
+// preserves any longer question in the request body.
+const (
+	maxClosingLineBytes     = 12000
+	maxRequestQuestionBytes = 4000
+)
+
+func cleanClosingLine(s string, maxBytes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= maxBytes {
+		return s
+	}
+	return kernel.TruncateBytes(s, maxBytes)
+}
+
 // closingLines reads how an assessor's answer ended: its question for a
 // person, its reason no agent can settle that, and what it is waiting for
 // outside the pull request. Each is the last one written, "" when there is
@@ -359,7 +378,7 @@ func closingLines(answer string) (question, because, waiting string) {
 	var text string
 	end := func() {
 		if into != nil && text != "" {
-			*into = excerpt(text, 500)
+			*into = cleanClosingLine(text, maxClosingLineBytes)
 		}
 		into, text = nil, ""
 	}
@@ -942,8 +961,16 @@ func (s *Service) askAboutPark(ctx context.Context, b *Babysit, pr *PullRequest,
 	}
 	body.WriteString("If nobody answers, it stays out of the merge line and the rest merge without it. " +
 		"Answer in plain words and Waypoint carries it out, or close the pull request to drop it.\n\n" + pr.URL)
+	qText := strings.TrimSpace(question)
+	if len(qText) > maxRequestQuestionBytes {
+		const prefix = "\n\nFull question:\n\n"
+		if body.Len()+len(prefix)+len(qText) <= maxRequestBody {
+			body.WriteString(prefix + qText)
+		}
+		qText = cleanClosingLine(qText, maxRequestQuestionBytes)
+	}
 	in := RequestInput{Kind: RequestQuestion, Title: fmt.Sprintf("%s#%d: %s", pr.Repo, pr.Number, excerpt(question, 120)), Body: body.String(),
-		Questions: []Question{{Question: question}}, ToolUseID: key, Followup: "never"}
+		Questions: []Question{{Question: qText}}, ToolUseID: key, Followup: "never"}
 	projectKey, err := s.attachedProjectKey(ctx, pr.ForgeID, pr.Repo)
 	if readFault(err) {
 		s.log.WarnContext(ctx, "read the project to ask about a parked pull request", "repo", pr.Repo, "number", pr.Number, "err", err)

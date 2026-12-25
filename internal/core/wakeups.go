@@ -701,7 +701,7 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
 		)
 		AND m.created_at < ?
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'reqrev:%')
 		AND m.session_id > ?
 		GROUP BY m.session_id
 		ORDER BY m.session_id ASC LIMIT ?`,

@@ -992,6 +992,14 @@ func MessagesText(list []*SessionMessage) string {
 			parts = append(parts, "Waypoint, findings from your adversarial review:\n\n"+m.Body)
 			continue
 		}
+		if strings.HasPrefix(m.stepKey, "reqrev:") {
+			if m.passive {
+				parts = append(parts, "Waypoint, adversarial review flagged your open request (for your next turn):\n\n"+m.Body)
+			} else {
+				parts = append(parts, "Waypoint, adversarial review flagged your open request:\n\n"+m.Body)
+			}
+			continue
+		}
 		if strings.HasPrefix(m.stepKey, "ci:") {
 			parts = append(parts, "Waypoint, the checks of your pull request failed (the change is yours, so the fix is yours):\n\n"+m.Body)
 			continue
@@ -1256,6 +1264,11 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 		if err == nil {
 			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
 		}
+	case "reqrev":
+		bound = true
+		if err == nil {
+			_ = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
+		}
 	case "shipped", "review":
 		bound = true
 		if err == nil {
@@ -1334,7 +1347,7 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.state = 'queued'
 		AND ((x.ended_at IS NOT NULL AND x.ended_at < ?) OR (x.cli != '' AND x.cli != 'claude' AND x.ended_at IS NULL AND x.last_seen_at < ?))
-		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`,
+		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'shipped:%' OR m.step_key LIKE 'reqrev:%') LIMIT 100`,
 		now-orphanMessageAge.Milliseconds(), now-sessionEndedAfter.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "orphan news to expire", "err", err)

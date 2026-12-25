@@ -10,13 +10,18 @@ import (
 )
 
 const (
-	maxPromptBodyBytes    = 12 << 10
-	maxPromptDiffBytes    = 60 << 10
-	maxPromptIssueBytes   = 6 << 10
-	maxPromptCommentBytes = 2 << 10
-	maxPromptComments     = 5
-	maxPromptCmdBytes     = 4 << 10
-	maxPromptToolBytes    = 6 << 10
+	maxPromptBodyBytes       = 12 << 10
+	maxPromptDiffBytes       = 60 << 10
+	maxPromptIssueBytes      = 6 << 10
+	maxPromptCommentBytes    = 2 << 10
+	maxPromptComments        = 5
+	maxPromptRefIssues       = 4
+	maxPromptRefIssueBytes   = 1500
+	maxPromptRefComments     = 3
+	maxPromptRefCommentBytes = 800
+	maxPromptPRs             = 4
+	maxPromptCmdBytes        = 4 << 10
+	maxPromptToolBytes       = 6 << 10
 )
 
 // untrustedTagRE matches any <untrusted> or </untrusted> tag in any case, with
@@ -41,10 +46,14 @@ Evaluate APPROPRIATENESS and ROOT-CAUSE FIT — not mere syntax:
 
 Verdict rules:
 - "appropriate": Sound root-cause fit, calibrated for the target environment, right target/scope, no significant objections.
-- "concerns": Plausible direction, but has concrete caveats, unverified assumptions, calibration risks, or side effects the person should weigh before approving.
+- "concerns": Plausible direction, but has concrete caveats, unverified assumptions, calibration risks, or side effects the person should weigh or the agent should tighten before asking a person.
 - "misdirected": Targets the wrong root cause, wrong branch/workdir/environment, papers over a symptom, or misses a clearly better solution.
 
-Be concise, direct, and grounded in evidence from the request and repository. Do not invent file paths, commands, or facts you did not observe.
+Important context rules:
+- Human-only operational, physical, and triage asks: In Waypoint, kind=action and kind=question requests in a project's tracker are the intended vehicle for physical/hardware tasks (servers, racks, power supplies), out-of-repo admin/UI/credential/billing operations, and product or issue-triage decisions. Do NOT mark such requests "misdirected" or "wrong repository" merely because the work happens outside the git repository or is not a code change; judge them on clarity, safety, completeness, and whether a human is genuinely needed.
+- Tracker issues, PRs, and unpushed branches: Issues and pull requests listed in the prompt are real Waypoint records even if their work lives on an unmerged or local branch. Do NOT claim an issue, PR, file, or symbol "does not exist" solely because it is absent from the inspected default branch.
+
+Be concise, direct, and grounded in evidence from the request, Waypoint context, and repository. Do not invent file paths, commands, or facts you did not observe.
 If any diff was truncated or omitted due to size limits, do not treat the omission itself as a bug in the agent's patch; note any unverified areas clearly.
 - Keep summary to 1-3 crisp sentences.
 - Return 0-6 concrete findings (empty array when appropriate with no material caveats).
@@ -54,14 +63,30 @@ If any diff was truncated or omitted due to size limits, do not treat the omissi
 // read-only repository tool instructions. toolRef names the verified forge ref
 // the tools are pinned to (e.g., the pushed branch or default branch).
 func SystemPrompt(withTools bool, toolRef string) string {
+	return SystemPromptWithContext(withTools, toolRef, "", false)
+}
+
+// SystemPromptWithContext builds the system prompt with explicit awareness of
+// whether repo tools fell back from an unpushed session branch to a default ref
+// (WP-2857).
+func SystemPromptWithContext(withTools bool, toolRef, sessionBranch string, branchFallback bool) string {
 	if !withTools {
 		return systemBase
 	}
+	ref := safeLine(toolRef, 120)
 	note := "\n\nYou have read-only repository tools (read_file, list_dir, find_in_dir, get_pr_diff) pinned to the request's repository"
-	if ref := safeLine(toolRef, 120); ref != "" {
+	if ref != "" {
 		note += fmt.Sprintf(" at ref %q", ref)
 	}
 	note += ". Use them selectively when verifying concrete claims about files, constants, workflows, or targets would sharpen your verdict; do not wander unnecessarily."
+	if branchFallback {
+		sb := safeLine(sessionBranch, 120)
+		if sb != "" && ref != "" {
+			note += fmt.Sprintf(" Note: the requesting branch %q was not found on the forge, so tools are inspecting %q instead; do not treat files, symbols, or commits that only exist on %q or in referenced issues as non-existent or misdirected.", sb, ref, sb)
+		} else if ref != "" {
+			note += fmt.Sprintf(" Note: tools are inspecting fallback ref %q rather than the agent's local branch; do not treat unpushed branch artifacts as non-existent.", ref)
+		}
+	}
 	return systemBase + note
 }
 
@@ -128,7 +153,7 @@ func BuildPrompt(in Input) (prompt string, truncated bool) {
 	if in.FilingModel != "" {
 		fmt.Fprintf(&b, "Filing session model: %s\n", safeLine(in.FilingModel, 120))
 	}
-	if in.Machine != "" || in.Repo != "" || in.Branch != "" || in.Cwd != "" {
+	if in.Machine != "" || in.Repo != "" || in.Branch != "" || in.Cwd != "" || in.InspectedRepo != "" {
 		b.WriteString("\nSession environment:\n")
 		if in.Machine != "" {
 			fmt.Fprintf(&b, "- Machine: %s\n", safeLine(in.Machine, 120))
@@ -142,10 +167,24 @@ func BuildPrompt(in Input) (prompt string, truncated bool) {
 		if in.Cwd != "" {
 			fmt.Fprintf(&b, "- Working dir: %s\n", safeLine(in.Cwd, 300))
 		}
+		if in.InspectedRepo != "" && in.InspectedRef != "" {
+			if in.BranchFallback && in.Branch != "" {
+				fmt.Fprintf(&b, "- Inspected repo ref: %s @ %s (fallback: branch %s is not pushed to the forge)\n",
+					safeLine(in.InspectedRepo, 200), safeLine(in.InspectedRef, 120), safeLine(in.Branch, 120))
+			} else {
+				fmt.Fprintf(&b, "- Inspected repo ref: %s @ %s\n",
+					safeLine(in.InspectedRepo, 200), safeLine(in.InspectedRef, 120))
+			}
+		}
+	}
+
+	if st := strings.TrimSpace(in.SessionTitle); st != "" {
+		b.WriteString("\nSession title:\n")
+		writeUntrusted(&b, kernel.TruncateBytes(redact.Command(st), 300))
 	}
 
 	b.WriteString("\nRequest title:\n")
-	writeUntrusted(&b, kernel.TruncateBytes(redact.Command(strings.TrimSpace(in.Title)), 500))
+	writeUntrusted(&b, kernel.TruncateBytes(redact.Command(strings.TrimSpace(in.Title)), 1000))
 
 	if body := strings.TrimSpace(in.Body); body != "" {
 		b.WriteString("\nRequest body:\n")
@@ -172,6 +211,64 @@ func BuildPrompt(in Input) (prompt string, truncated bool) {
 			}
 		}
 		writeUntrusted(&b, strings.TrimSpace(iss.String()))
+	}
+
+	if len(in.ReferencedIssues) > 0 {
+		refs := in.ReferencedIssues
+		if len(refs) > maxPromptRefIssues {
+			refs = refs[:maxPromptRefIssues]
+		}
+		b.WriteString("\nReferenced issues (from Waypoint tracker):\n")
+		var rb strings.Builder
+		for i, ri := range refs {
+			if i > 0 {
+				rb.WriteByte('\n')
+			}
+			fmt.Fprintf(&rb, "- %s", strings.TrimSpace(ri.Key))
+			if st := strings.TrimSpace(ri.Status); st != "" {
+				fmt.Fprintf(&rb, " [%s]", st)
+			}
+			if t := strings.TrimSpace(ri.Title); t != "" {
+				fmt.Fprintf(&rb, ": %s", redact.Command(t))
+			}
+			rb.WriteByte('\n')
+			if desc := strings.TrimSpace(ri.Description); desc != "" {
+				fmt.Fprintf(&rb, "  %s\n", kernel.TruncateBytes(redact.Command(desc), maxPromptRefIssueBytes))
+			}
+			if len(ri.Comments) > 0 {
+				comments := ri.Comments
+				if len(comments) > maxPromptRefComments {
+					comments = comments[len(comments)-maxPromptRefComments:]
+				}
+				for _, c := range comments {
+					fmt.Fprintf(&rb, "  comment (%s): %s\n", strings.TrimSpace(c.Author), kernel.TruncateBytes(redact.Command(strings.TrimSpace(c.Body)), maxPromptRefCommentBytes))
+				}
+			}
+		}
+		writeUntrusted(&b, strings.TrimRight(rb.String(), "\n"))
+	}
+
+	if len(in.PullRequests) > 0 {
+		prs := in.PullRequests
+		if len(prs) > maxPromptPRs {
+			prs = prs[:maxPromptPRs]
+		}
+		b.WriteString("\nRelated pull requests:\n")
+		var pb strings.Builder
+		for _, pr := range prs {
+			fmt.Fprintf(&pb, "- %s#%d", strings.TrimSpace(pr.Repo), pr.Number)
+			if st := strings.TrimSpace(pr.State); st != "" {
+				fmt.Fprintf(&pb, " [%s]", st)
+			}
+			if t := strings.TrimSpace(pr.Title); t != "" {
+				fmt.Fprintf(&pb, " %s", redact.Command(t))
+			}
+			if pr.HeadRef != "" || pr.BaseRef != "" {
+				fmt.Fprintf(&pb, " (%s -> %s)", strings.TrimSpace(pr.HeadRef), strings.TrimSpace(pr.BaseRef))
+			}
+			pb.WriteByte('\n')
+		}
+		writeUntrusted(&b, strings.TrimRight(pb.String(), "\n"))
 	}
 
 	if in.Message != "" {

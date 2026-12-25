@@ -334,6 +334,9 @@ export interface RequestPage {
 
 export interface Waiting {
   requests: WRequest[]
+  /** open requests flagged concerns/misdirected by adversarial review; held out of primary inbox and total (WP-2857) */
+  flagged_requests?: WRequest[]
+  flagged_count?: number
   /** design notes and edits to approve */
   design: number
   /** agent-written text to review */
@@ -369,6 +372,7 @@ export interface RequestFilters {
   project?: string
   kind?: RequestKind | ''
   agent?: string
+  review?: 'clear' | 'flagged' | AdversarialReviewVerdict
   limit?: number
 }
 
@@ -391,6 +395,7 @@ export const requestsQuery = (f: RequestFilters = {}) =>
           project: f.project,
           kind: f.kind || undefined,
           agent: f.agent,
+          review: f.review || undefined,
           limit: f.limit,
         })}`,
       ),

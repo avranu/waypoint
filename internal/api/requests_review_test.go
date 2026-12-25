@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -98,12 +99,42 @@ func TestRequestAdversarialReviewAPI(t *testing.T) {
 		t.Fatalf("missing findings/alternative: %+v", after.AdversarialReview)
 	}
 
-	// /api/v1/waiting also surfaces the review verdict.
+	// /api/v1/waiting holds concerns/misdirected requests out of primary Requests/Total
+	// and exposes them in FlaggedRequests so humans can still inspect or override (WP-2857).
 	var waiting core.Waiting
 	if code := e.person.json("GET", "/api/v1/waiting", nil, &waiting); code != http.StatusOK {
 		t.Fatalf("waiting status = %d", code)
 	}
-	if len(waiting.Requests) != 1 || waiting.Requests[0].AdversarialReview == nil || waiting.Requests[0].AdversarialReview.Verdict != core.RequestVerdictConcerns {
-		t.Fatalf("waiting request missing review: %+v", waiting.Requests)
+	if len(waiting.Requests) != 0 || waiting.Total != 0 {
+		t.Fatalf("flagged request leaked into primary waiting inbox: requests=%d total=%d", len(waiting.Requests), waiting.Total)
+	}
+	if len(waiting.FlaggedRequests) != 1 || waiting.FlaggedCount != 1 || waiting.FlaggedRequests[0].AdversarialReview == nil || waiting.FlaggedRequests[0].AdversarialReview.Verdict != core.RequestVerdictConcerns {
+		t.Fatalf("waiting flagged requests missing review: %+v", waiting.FlaggedRequests)
+	}
+
+	// /api/v1/requests?review=clear vs ?review=flagged.
+	var clearPage, flaggedPage core.RequestPage
+	if code := e.person.json("GET", "/api/v1/requests?state=open&review=clear", nil, &clearPage); code != http.StatusOK || len(clearPage.Requests) != 0 {
+		t.Fatalf("review=clear status=%d len=%d, want 200/0", code, len(clearPage.Requests))
+	}
+	if code := e.person.json("GET", "/api/v1/requests?state=open&review=flagged", nil, &flaggedPage); code != http.StatusOK || len(flaggedPage.Requests) != 1 {
+		t.Fatalf("review=flagged status=%d len=%d, want 200/1", code, len(flaggedPage.Requests))
+	}
+
+	// MCP requestLine / requestText surface adversarial review verdict & findings so
+	// asking agents reading via MCP see why their request was flagged.
+	line := requestLine(&after)
+	if !strings.Contains(line, "[review: concerns]") {
+		t.Errorf("requestLine missing flagged verdict: %q", line)
+	}
+	txt := requestText(&after)
+	for _, want := range []string{
+		"Adversarial review: concerns",
+		"No backup before destructive command",
+		"Run wp backup first",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("requestText missing %q:\n%s", want, txt)
+		}
 	}
 }

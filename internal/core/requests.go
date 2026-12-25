@@ -879,9 +879,18 @@ type RequestQuery struct {
 	Project string
 	Kind    string
 	Agent   string
+	Review  string // clear, flagged, appropriate, concerns, misdirected
 	Limit   int
 	Offset  int
 }
+
+// flaggedReviewSQL matches requests whose persisted adversarial review verdict
+// carries actionable objections (concerns or misdirected) and is therefore held
+// out of the primary human inbox until revised or overridden (WP-2857).
+const (
+	flaggedReviewSQL   = `EXISTS (SELECT 1 FROM request_reviews rr WHERE rr.request_id = r.id AND rr.verdict IN ('concerns', 'misdirected'))`
+	unflaggedReviewSQL = `NOT ` + flaggedReviewSQL
+)
 
 // RequestPage is a page of requests, newest first.
 type RequestPage struct {
@@ -952,6 +961,17 @@ func (s *Service) ListRequests(ctx context.Context, actor *Actor, q RequestQuery
 	}
 	if q.Agent != "" {
 		where, args = append(where, "lower(r.agent) LIKE ?"), append(args, "%"+strings.ToLower(q.Agent)+"%")
+	}
+	switch strings.ToLower(strings.TrimSpace(q.Review)) {
+	case "":
+	case "clear":
+		where = append(where, unflaggedReviewSQL)
+	case "flagged":
+		where = append(where, flaggedReviewSQL)
+	case RequestVerdictAppropriate, RequestVerdictConcerns, RequestVerdictMisdirected:
+		where, args = append(where, `EXISTS (SELECT 1 FROM request_reviews rr WHERE rr.request_id = r.id AND rr.verdict = ?)`), append(args, strings.ToLower(strings.TrimSpace(q.Review)))
+	default:
+		return nil, invalid("review must be clear, flagged, appropriate, concerns, or misdirected")
 	}
 	cond := strings.Join(where, " AND ")
 	page := &RequestPage{Requests: []*Request{}}
@@ -2697,7 +2717,13 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 
 // Waiting is everything waiting on the actor, in one place (WP-D16).
 type Waiting struct {
-	Requests []*Request `json:"requests"` // open requests for you, newest first
+	Requests []*Request `json:"requests"` // open requests clear of adversarial review flags, newest first
+	// FlaggedRequests holds open requests whose adversarial review returned
+	// concerns or misdirected (WP-2857). They are held out of the primary inbox
+	// and Total badge while awaiting agent revision, while remaining reachable
+	// for human inspection or override.
+	FlaggedRequests []*Request `json:"flagged_requests,omitempty"`
+	FlaggedCount    int        `json:"flagged_count,omitempty"`
 	// Design counts the design notes and edits to approve; Review the
 	// agent-written content to review. Pulls would count pull requests
 	// asking for your review; Waypoint doesn't hold that yet, so it is 0.
@@ -2734,7 +2760,7 @@ func (s *Service) waitingOnYou(ctx context.Context, actor *Actor, project, agent
 		return nil, ErrUnauthorized
 	}
 	w := &Waiting{Requests: []*Request{}, Hooks: []*HookProblem{}}
-	list, err := s.loadRequests(ctx, actor, false, `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) ORDER BY r.id DESC LIMIT 50`, actor.ID(), s.nowMS())
+	list, err := s.loadRequests(ctx, actor, false, `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) AND `+unflaggedReviewSQL+` ORDER BY r.id DESC LIMIT 50`, actor.ID(), s.nowMS())
 	if err != nil {
 		return nil, err
 	}
@@ -2747,9 +2773,26 @@ func (s *Service) waitingOnYou(ctx context.Context, actor *Actor, project, agent
 		}
 		w.Requests = append(w.Requests, r)
 	}
+	flaggedList, err := s.loadRequests(ctx, actor, false, `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) AND `+flaggedReviewSQL+` ORDER BY r.id DESC LIMIT 50`, actor.ID(), s.nowMS())
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range flaggedList {
+		if project != "" && (r.Project == nil || !strings.EqualFold(r.Project.Key, project)) {
+			continue
+		}
+		if agent != "" && !AgentMatches(agent, r.Agent) {
+			continue
+		}
+		w.FlaggedRequests = append(w.FlaggedRequests, r)
+	}
 	open := len(w.Requests)
+	w.FlaggedCount = len(w.FlaggedRequests)
 	if project == "" && agent == "" {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE user_id = ? AND state = 'open' AND (snoozed_until IS NULL OR snoozed_until <= ?)`, actor.ID(), s.nowMS()).Scan(&open); err != nil {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) AND `+unflaggedReviewSQL, actor.ID(), s.nowMS()).Scan(&open); err != nil {
+			return nil, err
+		}
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) AND `+flaggedReviewSQL, actor.ID(), s.nowMS()).Scan(&w.FlaggedCount); err != nil {
 			return nil, err
 		}
 	}
