@@ -199,6 +199,9 @@ func TestAntigravityCodec(t *testing.T) {
 	if a.Caps().StopSystemMessage {
 		t.Fatal("antigravity Caps().StopSystemMessage = true, want false (Stop wire schema only supports decision+reason on continue)")
 	}
+	if ByName("opencode").Caps().StopSystemMessage {
+		t.Error("opencode Caps().StopSystemMessage = true, want false (non-continuing Stop systemMessage is deferred by dispatch)")
+	}
 	for _, name := range []string{"claude", "codex", "gemini-cli"} {
 		if !ByName(name).Caps().StopSystemMessage {
 			t.Errorf("%s Caps().StopSystemMessage = false, want true", name)

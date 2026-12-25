@@ -198,6 +198,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if in.HookEventName == harness.EventSessionStart {
 			// A subagent's conversation is no session of its own: it is reported on
 			// its parent's (WP-2282), and its instructions come with that SubagentStart.
+			if in.AgentID != "" {
+				writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionStart, RawEvent: in.RawEvent})
+				return
+			}
 			// Because Antigravity fires SessionStart before the subagent's first
 			// PreInvocation can bind it, defer SessionStart while an unbound
 			// invoke_subagent launch is in flight and flush it on PreInvocation if
@@ -688,6 +692,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			subagentStopped(c, adapter, in, ev, stdout, noPrompts)
 			return
 		}
+		if in.AgentID != "" {
+			writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventStop, RawEvent: in.RawEvent})
+			return
+		}
 		if adapter.Name() == "antigravity" {
 			c.clearPendingSessionStart(in.SessionID)
 		}
@@ -713,7 +721,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		_ = c.takeDeferredStop(in.SessionID)
 		// Run the stateless protected-path git-diff backstop unless the session
 		// is already stopped by quota/budget guardrails (WP-2517 / WP-ADR175).
-		if c.guardStopped(in.SessionID) == "" {
+		if !rep.StopTurn && c.guardStopped(in.SessionID) == "" {
 			if over, _ := c.fanoutSessionOver(in.SessionID); !over {
 				applyProtectedDiffStop(c, &rep, in)
 			}
@@ -736,6 +744,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.clearHarnessPrompt(in.SessionID)
 			c.clearHarnessContinuation(in.SessionID)
 		}
+		if !caps.StopSystemMessage && rep.Decision != "continue" && rep.SystemMessage != "" && (caps.DeferredContextHook || caps.PostToolContext) {
+			if !c.addDeferredHookNote(in.SessionID, rep.SystemMessage) {
+				c.countDrop("deferred_stop_note", harness.EventStop, 1)
+			}
+		}
 		if rep.Event == "" {
 			rep.Event = harness.EventStop
 		}
@@ -751,6 +764,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		c.refreshHarnessHooks(adapter)
 
 	case harness.KindSessionEnd:
+		if in.AgentID != "" {
+			writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionEnd, RawEvent: in.RawEvent})
+			return
+		}
 		// As at Stop: SessionEnd has 2 s, so it is sent before the usage
 		// report's requests, which run on in a process of their own.
 		c.clearHarnessPrompt(in.SessionID)

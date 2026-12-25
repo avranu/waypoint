@@ -971,7 +971,7 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 	t.Run("opencode warns without hooks", func(t *testing.T) {
 		t.Setenv("OPENCODE", "1")
 		out := runHeldShip(t, "--no-wait")
-		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "omit --no-wait") {
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "Omit --no-wait") {
 			t.Fatalf("expected opencode warning, got:\n%s", out)
 		}
 	})

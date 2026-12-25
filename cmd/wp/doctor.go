@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -258,23 +257,6 @@ func (c *cli) checkKit(add addCheck) {
 	}
 }
 
-// opencodeInstalledFn reports whether OpenCode appears installed on this
-// machine (tests swap it so host binaries don't leak into doctor assertions).
-var opencodeInstalledFn = func() bool {
-	if os.Getenv("OPENCODE") != "" {
-		return true
-	}
-	if _, err := exec.LookPath("opencode"); err == nil {
-		return true
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if fi, err := os.Stat(filepath.Join(home, ".config", "opencode")); err == nil && fi.IsDir() {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *cli) checkHooks(add addCheck) {
 	if !claudeInstalled() {
 		add(checkInfo, "hooks", "Claude Code isn't installed here")
@@ -343,9 +325,6 @@ func (c *cli) checkHooks(add addCheck) {
 				add(checkWarn, label, "not installed in %s (missing wp hook run): wp hook %s", res.Path, a.Name())
 			}
 		}
-	}
-	if opencodeInstalledFn() {
-		add(checkWarn, "opencode hooks", "opencode has no wp hook run adapter yet (WP-2543); local OpenCode sessions lack dev-time protected-file hooks")
 	}
 	c.checkRepoLegacyHooks(add)
 }

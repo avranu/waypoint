@@ -555,6 +555,7 @@ var (
 		antigravityAdapter{},
 		geminiAdapter{},
 		codexAdapter{},
+		opencodeAdapter{},
 	}
 
 	envSpecs = []EnvSpec{
@@ -582,7 +583,7 @@ var (
 			Name:          "opencode",
 			Label:         "opencode",
 			AgentIdentity: "opencode",
-			Detect:        func(g func(string) string) bool { return g("OPENCODE") != "" },
+			Detect:        func(g func(string) string) bool { return g("OPENCODE") != "" || g("OPENCODE_SESSION_ID") != "" },
 		},
 		{
 			Name:          "codex",
@@ -702,6 +703,11 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 			return raw, cliName
 		}
 	}
+	if cliName == "opencode" {
+		if raw := strings.TrimSpace(getenv("OPENCODE_SESSION_ID")); raw != "" {
+			return SanitizeSessionID(raw), cliName
+		}
+	}
 	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {
 		if s := sanitizeSessionToken(getenv(k)); s != "" {
 			out := cliName + "-" + s
@@ -785,8 +791,13 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 		}
 	}
 	if getenv != nil {
-		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS"} {
+		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_PLUGIN"} {
 			if s := strings.TrimSpace(getenv(envKey)); s != "" && p == filepath.Clean(s) {
+				return true
+			}
+		}
+		if d := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); d != "" {
+			if withinDir(filepath.Join(filepath.Clean(d), "opencode"), p) {
 				return true
 			}
 		}
@@ -818,6 +829,9 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 		return true
 	}
 	if base == "cli.json" && dirBase == ".cursor" {
+		return true
+	}
+	if base == "opencode.json" || base == "opencode.jsonc" || dirBase == ".opencode" || strings.Contains(filepath.ToSlash(p), "/.opencode/") {
 		return true
 	}
 	if home != "" {

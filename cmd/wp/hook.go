@@ -119,9 +119,9 @@ func isOurClaudeHookCommand(cmd string) bool {
 }
 
 var hookCmd = &command{
-	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|all [--uninstall]",
+	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|opencode|all [--uninstall]",
 	summary:  "install coding-agent hooks for Waypoint",
-	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook all", "wp hook antigravity --uninstall"},
+	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook opencode", "wp hook all", "wp hook antigravity --uninstall"},
 }
 
 func init() {
@@ -232,6 +232,19 @@ newly installed or updated hooks with /hooks before they run, so wp does not
 rewrite Codex hooks automatically in the background.`,
 			examples: []string{"wp hook codex", "wp hook codex --uninstall"},
 			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "codex", args) }},
+		{name: "opencode", aliases: []string{"open-code"}, args: "[--uninstall] [--no-prompts]",
+			summary: "install OpenCode v2 hooks plugin in ~/.config/opencode/plugins/waypoint/index.js",
+			about: `Installs Waypoint's local OpenCode v2 plugin in ~/.config/opencode/plugins/waypoint/index.js
+(or $XDG_CONFIG_HOME/opencode/plugins/waypoint/index.js). The plugin forwards session lifecycle,
+prompt/slash commands, PreToolUse/PostToolUse guards, and shell environment bindings to
+canonical wp hook run. Requires OpenCode 2.x. It also bridges OpenCode's permission
+evaluation to your permission classifier script when one is present
+(~/.gemini/config/hooks/pre_tool_guard.py or ~/.claude/hooks/pre_tool_guard.py, or
+$WP_PERMISSION_CLASSIFIER): the classifier's auto_approve lets safe calls run without
+a prompt, and its deny blocks the call with its reason. Set WP_PERMISSION_CLASSIFIER
+to an empty string to disable the bridge.`,
+			examples: []string{"wp hook opencode", "wp hook opencode --uninstall"},
+			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "opencode", args) }},
 		{name: "all", args: "[--uninstall] [--no-prompts]",
 			summary:  "install (or uninstall) hooks for every coding-agent harness found on this machine",
 			examples: []string{"wp hook all", "wp hook all --uninstall"},
