@@ -958,12 +958,144 @@ func TestStructuredFallbackStillEnforcesMandatoryReview(t *testing.T) {
 				if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&r1State); err != nil || r1State != RoundDone {
 					t.Fatalf("settled round 1 state = (%q, %v), want %q", r1State, err, RoundDone)
 				}
+				if bp1 := roundBeforePR(a.ctx, a.s.db.R, roundID); bp1 == nil || !bp1.ShipDone {
+					t.Fatalf("superseded round 1 must set ship_done=true so shipSettledRounds ignores it: %+v", bp1)
+				}
+				// Running shipSettledRounds while round 2 is pending must not
+				// resurrect round 1 or open a PR / schedule a spurious round 3.
+				a.s.shipSettledRounds(a.ctx)
+				if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND issue_id = ?`, task.ID).Scan(&rounds); err != nil || rounds != 2 {
+					t.Fatalf("review rounds after shipSettledRounds = (%d, %v), want 2", rounds, err)
+				}
+				if created, _, _, _ := g.snapshot(); len(created) != 0 {
+					t.Fatalf("shipSettledRounds opened %d PRs from superseded round 1, want 0", len(created))
+				}
 				var commitChecks int
 				if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key LIKE ?`, fmt.Sprintf(checkAuditKey, roundID)+":%").Scan(&commitChecks); err != nil || commitChecks != 0 {
 					t.Fatalf("commit-keyed mark checks = (%d, %v), want 0", commitChecks, err)
 				}
 			})
 		}
+
+		// Non-cliPolled (Claude) session with a decided RoundRunning round must
+		// also schedule a full new review round on ShipReview with a new commit
+		// instead of returning "already under way".
+		t.Run("Claude session decided RoundRunning ShipReview schedules new round", func(t *testing.T) {
+			a, _, g := firstEnv(t)
+			task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Claude decided running", Agent: "claude"})
+			if _, err := a.s.AgentTake(a.ctx, a.ag, task.Key, ""); err != nil {
+				t.Fatal(err)
+			}
+			insertStructuredFallback(t, a, task.ID)
+			res, err := a.ship(task.Key, ShipAuto)
+			if err != nil || res.Held == "" {
+				t.Fatalf("initial ship = (%+v, %v)", res, err)
+			}
+			var roundID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
+				t.Fatal(err)
+			}
+			now := a.s.nowMS()
+			var forgeID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+				t.Fatal(err)
+			}
+			var auditID int64
+			if err := a.s.db.W.QueryRow(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, title, instructions, models,
+				post_comment, fix, status, model, summary, owner_id, request_key, created_at, started_at, finished_at, purpose)
+				VALUES (?, ?, 'acme/app', 'branch', 'wp-1-first', 'main', ?, 'review', 'review', '["cursor/test"]', 0, 0, 'done', 'cursor/test', 'ok', ?, ?, ?, ?, ?, ?) RETURNING id`,
+				a.p.ID, forgeID, shippedHead, a.admin.User.ID, fmt.Sprintf("review-round:%d", roundID), now-2000, now-2000, now-1000, AuditReview).Scan(&auditID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, note, decided_at)
+				VALUES (?, 1, 'Finding', 'a.go', 1, 'low', 'Detail.', 'rejected', 'guarded', ?)`, auditID, now-500); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, issue_id, project_id, audit_id, findings, fixed, rejected, left_open, filed, round_index, yield_p, checked, arm, created_at)
+				VALUES (?, ?, ?, ?, 1, 0, 1, 0, 0, 1, 0, 'not_asked', ?, ?)`,
+				roundID, task.ID, a.p.ID, auditID, AgainRejected, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET audit_id = ?, state = 'running', started_at = ?, updated_at = ?, before_pr = json_set(before_pr, '$.decided_head_sha', ?) WHERE id = ?`,
+				auditID, now-2000, now, shippedHead, roundID); err != nil {
+				t.Fatal(err)
+			}
+			newSHA := "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+			g.heads["wp-1-first"] = newSHA
+			res2, err := a.ship(task.Key, ShipReview, func(in *OpenPRInput) {
+				in.HeadSHA = newSHA
+				in.HeadTime = now/1000 + 60
+			})
+			if err != nil {
+				t.Fatalf("Claude ShipReview on moved commit: %v", err)
+			}
+			if res2.Pull != nil || !strings.Contains(res2.Held, "end your turn") || strings.Contains(res2.Notice, "already under way") {
+				t.Fatalf("expected new full review round on Claude decided RoundRunning, got %+v", res2)
+			}
+			var rounds int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND issue_id = ?`, task.ID).Scan(&rounds); err != nil || rounds != 2 {
+				t.Fatalf("rounds = (%d, %v), want 2", rounds, err)
+			}
+		})
+
+		// Zero-finding own-report with an active/disagreed checkLeftOut mark
+		// check must NOT be treated as settled and abandoned when a fix commit
+		// is pushed.
+		t.Run("zero-finding own-report with active check audit is not abandoned", func(t *testing.T) {
+			branch := "wp-2834-own-check-inflight"
+			a, g, ag, task := setupCLIPolledStructuredEnv(t, branch)
+			res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Initial.",
+				Issue: task.Key, For: task.Key, Review: ShipAuto,
+				HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+			})
+			if err != nil || res.Held == "" {
+				t.Fatalf("initial ship = (%+v, %v)", res, err)
+			}
+			var roundID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
+				t.Fatal(err)
+			}
+			ended := a.s.nowMS()
+			var forgeID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'done', started_at = ?, ended_at = ?, read_state = 'done', updated_at = ? WHERE id = ?`,
+				ended-2000, ended, ended, roundID); err != nil {
+				t.Fatal(err)
+			}
+			// Own-report audit with 0 findings + a running checkLeftOut check audit.
+			if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, title, instructions, models,
+				post_comment, fix, status, model, summary, owner_id, request_key, created_at, started_at, finished_at, purpose)
+				VALUES (?, ?, 'acme/app', 'branch', ?, 'main', ?, 'own', 'own', '[{"cli":"session"}]', 0, 0, 'done', ?, 'clean', ?, ?, ?, ?, ?, ?)`,
+				a.p.ID, forgeID, branch, shippedHead, ownReportModel, a.admin.User.ID, fmt.Sprintf(ownReportKey, roundID), ended-1500, ended-1500, ended-1000, AuditReview); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, title, instructions, models,
+				post_comment, fix, status, model, summary, owner_id, request_key, created_at, started_at, purpose)
+				VALUES (?, ?, 'acme/app', 'branch', ?, 'main', '', 'check', 'check', '["cursor/test"]', 0, 0, 'running', 'cursor/test', '', ?, ?, ?, ?, ?)`,
+				a.p.ID, forgeID, branch, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), ended-500, ended-500, AuditCheck); err != nil {
+				t.Fatal(err)
+			}
+			fixSHA := "efefefefefefefefefefefefefefefefefefefef"
+			g.heads[branch] = fixSHA
+			res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Fix.",
+				Issue: task.Key, For: task.Key, Review: ShipAuto,
+				HeadSHA: fixSHA, HeadTime: ended/1000 + 60,
+			})
+			if err != nil {
+				t.Fatalf("ship while own-report check running: %v", err)
+			}
+			if res2.Pull != nil || !strings.Contains(res2.Held, "checking") {
+				t.Fatalf("expected mark-check hold on running own-report check, got %+v", res2)
+			}
+			var rounds int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND issue_id = ?`, task.ID).Scan(&rounds); err != nil || rounds != 1 {
+				t.Fatalf("own-report check round abandoned into %d rounds, want 1", rounds)
+			}
+		})
 	})
 
 	// Audit #6207.2: undecided RoundDone rounds (after shipAudited or Claude Stop)
@@ -1315,6 +1447,115 @@ func TestStructuredFallbackStillEnforcesMandatoryReview(t *testing.T) {
 						t.Fatalf("decideRound(settled %s) = %+v, want doFinish", tc.mode, out)
 					}
 				})
+			}
+		})
+
+		// Audit #6278.2: a superseded Round 1 on an open PR whose Round 2
+		// successor is RoundDone (undecided) or RoundInterrupted must still
+		// defer PROpen (doWait) instead of firing doFinish on Round 1.
+		t.Run("superseded round on open PR waits when successor is done/interrupted (6278.2)", func(t *testing.T) {
+			branch := "wp-2834-superseded-open-pr"
+			a, g, ag, task := setupCLIPolledStructuredEnv(t, branch)
+			repos, err := a.s.ListProjectRepos(a.ctx, a.admin, a.p.Key)
+			if err != nil || len(repos) == 0 {
+				t.Fatal(err)
+			}
+			f, err := a.s.forgeByID(a.ctx, repos[0].ForgeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fp := &ForgePR{
+				Number: 83, Title: "Open PR", State: "open",
+				HeadRef: branch, HeadSHA: shippedHead, BaseRef: "main",
+				URL: "https://git.example/acme/app/pulls/83",
+			}
+			g.prs[mk(f, "acme/app", fp.Number)] = fp
+			if _, err := a.s.recordPR(a.ctx, f, "acme/app", fp, false); err != nil {
+				t.Fatal(err)
+			}
+			r1, audit1 := deliverOneFindingRound(t, a, ag, task, branch)
+			now := a.s.nowMS()
+			var runID int64
+			var rawBP string
+			if err := a.s.db.R.QueryRow(`SELECT run_id, before_pr FROM work_log WHERE id = ?`, r1).Scan(&runID, &rawBP); err != nil {
+				t.Fatal(err)
+			}
+			var r2 int64
+			if err := a.s.db.W.QueryRow(`INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, user_id, agent, prompt, before_pr, started_at, ended_at, created_at, updated_at)
+				VALUES (?, ?, 'review', 'done', ?, ?, ?, 'google/antigravity', 'round 2', ?, ?, ?, ?, ?) RETURNING id`,
+				task.ID, a.p.ID, ag.Session, runID, a.admin.User.ID, rawBP, now-500, now, now-500, now).Scan(&r2); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'done', ended_at = ?, updated_at = ? WHERE id = ?`, now-600, now-600, r1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, issue_id, project_id, audit_id, findings, fixed, rejected, left_open, filed, round_index, yield_p, checked, arm, next_round_id, created_at)
+				VALUES (?, ?, ?, ?, 1, 1, 0, 0, 0, 1, 0.5, 'scored', ?, ?, ?)`,
+				r1, task.ID, a.p.ID, audit1, AgainReview, r2, now-600); err != nil {
+				t.Fatal(err)
+			}
+			in, err := a.s.roundInOf(a.ctx, r1)
+			if err != nil {
+				t.Fatalf("roundInOf(r1): %v", err)
+			}
+			if !in.Superseded || in.SuccessorLive || in.PROpen {
+				t.Fatalf("superseded round 1 facts = (Superseded=%v, SuccessorLive=%v, PROpen=%v), want (true, false, false)", in.Superseded, in.SuccessorLive, in.PROpen)
+			}
+			if out := decideRound(in); out.Do != doWait {
+				t.Fatalf("decideRound(superseded r1) = %+v, want doWait", out)
+			}
+		})
+
+		// Audit #6278.3: when a newer CheckErr supersedes an earlier clean
+		// AuditDone check audit (AAA), roundSettledCoverage must prefer
+		// DecidedHeadSHA (BBB) so CreatePR retries at BBB do not re-review.
+		t.Run("newer CheckErr supersedes stale AuditDone check ToSHA in roundSettledCoverage (6278.3)", func(t *testing.T) {
+			branch := "wp-2834-checkerr-supersedes-check"
+			a, g, ag, task := setupCLIPolledStructuredEnv(t, branch)
+			roundID, auditID := deliverOneFindingRound(t, a, ag, task, branch)
+			if _, err := a.s.MarkAuditFindings(a.ctx, ag, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", auditID)}, State: "rejected", Note: "verified",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			now := a.s.nowMS()
+			var projID, forgeID int64
+			if err := a.s.db.R.QueryRow(`SELECT project_id, forge_id FROM code_audits WHERE id = ?`, auditID).Scan(&projID, &forgeID); err != nil {
+				t.Fatal(err)
+			}
+			// Earlier clean check #1 finished at shippedHead (AAA) at T1 = now-2000.
+			if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, title, instructions, models,
+				post_comment, fix, status, model, summary, owner_id, request_key, created_at, started_at, finished_at, settled_at, purpose)
+				VALUES (?, ?, 'acme/app', 'branch', ?, 'main', ?, 'check', 'check', '["cursor/test"]', 0, 0, 'done', 'cursor/test', 'ok', ?, ?, ?, ?, ?, ?, ?)`,
+				projID, forgeID, branch, shippedHead, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), now-2000, now-2000, now-1500, now-1500, AuditCheck); err != nil {
+				t.Fatal(err)
+			}
+			decidedSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			if _, err := a.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, issue_id, project_id, audit_id, findings, fixed, rejected, left_open, filed, round_index, yield_p, checked, arm, created_at)
+				VALUES (?, ?, ?, ?, 1, 0, 1, 0, 0, 1, 0, 'passed', ?, ?)`,
+				roundID, task.ID, projID, auditID, AgainRejected, now); err != nil {
+				t.Fatal(err)
+			}
+			// Newer CheckErr at T2 = now-500 >= T1 superseded check #1, with DecidedHeadSHA = BBB.
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'done', ended_at = ?, updated_at = ?, before_pr = json_set(before_pr, '$.check_err', 'runner offline', '$.check_err_at', ?, '$.decided_head_sha', ?) WHERE id = ?`,
+				now, now, now-500, decidedSHA, roundID); err != nil {
+				t.Fatal(err)
+			}
+			g.heads[branch] = decidedSHA
+			resRetry, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Retry BBB.",
+				Issue: task.Key, For: task.Key, Review: ShipAuto,
+				HeadSHA: decidedSHA, HeadTime: now/1000 + 5,
+			})
+			if err != nil {
+				t.Fatalf("OpenPullRequest retry at DecidedHeadSHA: %v", err)
+			}
+			if strings.Contains(resRetry.Notice, "another is scheduled") {
+				t.Fatalf("stale AuditDone check ToSHA overrode newer CheckErr/DecidedHeadSHA and scheduled new review: %+v", resRetry)
+			}
+			var rounds int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND issue_id = ?`, task.ID).Scan(&rounds); err != nil || rounds != 1 {
+				t.Fatalf("rounds = (%d, %v), want 1 (must not schedule full Round 2 on exact DecidedHeadSHA retry)", rounds, err)
 			}
 		})
 	})

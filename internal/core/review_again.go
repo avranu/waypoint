@@ -739,7 +739,7 @@ func (s *Service) roundAuditFinishedAt(ctx context.Context, auditID int64) (int6
 // RoundRunning. When settled is true, coveredSHA is the commit SHA the settled
 // round covers (empty if unavailable) and refTime (ms) is the fallback
 // completion timestamp when SHA comparison is unavailable (WP-2834).
-func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64) (settled bool, coveredSHA string, refTime int64, err error) {
+func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, allowCapReset bool) (settled bool, coveredSHA string, refTime int64, err error) {
 	var decisions int
 	var nextRound, decidedAt int64
 	var decidedArm string
@@ -755,7 +755,7 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64) 
 		if nextRound != 0 {
 			return false, "", 0, nil
 		}
-		if decidedArm == AgainCap && storedBP != nil && storedBP.CapBlocking > 0 {
+		if !allowCapReset && decidedArm == AgainCap && storedBP != nil && storedBP.CapBlocking > 0 {
 			return false, "", 0, nil
 		}
 		auditID, err := s.effectiveRoundAuditID(ctx, s.db.R, round)
@@ -767,6 +767,7 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64) 
 			return false, "", 0, err
 		}
 		var ca *CodeAudit
+		var checkCreated int64
 		if cid != 0 {
 			ca, err = s.auditRow(ctx, cid)
 			if err != nil && !errors.Is(err, ErrNotFound) {
@@ -784,11 +785,10 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64) 
 					if len(todo) > 0 {
 						return false, "", 0, nil
 					}
-					var created int64
-					if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&created); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+					if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
 						return false, "", 0, qerr
 					}
-					fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, auditID, cid, created)
+					fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, auditID, cid, checkCreated)
 					if ferr != nil {
 						return false, "", 0, ferr
 					}
@@ -798,12 +798,13 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64) 
 				}
 			}
 		}
-		// Prefer the latest clean check audit's ToSHA (e.g. a verified
-		// post-decision commit check), then DecidedHeadSHA (covering
+		// Prefer the latest clean check audit's ToSHA unless a newer CheckErr
+		// superseded it (Audit #6278.3), then DecidedHeadSHA (covering
 		// check_err / failed-initial-check CreatePR retries on the exact
 		// decided commit, Audit #2825.6 & #2864.2), then the round audit's SHA.
+		checkSupersededByErr := storedBP != nil && storedBP.CheckErr != "" && (storedBP.CheckErrAt == 0 || storedBP.CheckErrAt >= checkCreated)
 		switch {
-		case ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "":
+		case !checkSupersededByErr && ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "":
 			coveredSHA = strings.TrimSpace(ca.ToSHA)
 		case storedBP != nil && strings.TrimSpace(storedBP.DecidedHeadSHA) != "":
 			coveredSHA = strings.TrimSpace(storedBP.DecidedHeadSHA)
@@ -820,8 +821,16 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64) 
 		return false, "", 0, err
 	}
 	// Undecided rounds still awaiting their review or any findings marks/checks
-	// are in-flight and must go to reviewAgain rather than being abandoned.
+	// (including own-report zero-finding checkLeftOut audits) are in-flight and
+	// must go to reviewAgain rather than being abandoned.
 	if !in.reviewed() || in.Undecided > 0 || in.Decided > 0 {
+		return false, "", 0, nil
+	}
+	cid, err := s.latestRoundCheckID(ctx, s.db.R, round)
+	if err != nil {
+		return false, "", 0, err
+	}
+	if cid != 0 {
 		return false, "", 0, nil
 	}
 	coveredSHA, err = s.roundAuditReviewedSHA(ctx, round, in.AuditID)
@@ -876,8 +885,8 @@ func (s *Service) settledHeadMoved(ctx context.Context, actor *Actor, bp beforeP
 // being shipped. Undecided rounds with findings return (false, nil) so
 // reviewAgain and checkMarks handle their fixes and marks without abandoning
 // them (WP-2834).
-func (s *Service) roundSettledNeedsNewReview(ctx context.Context, actor *Actor, bp beforePR, round, ended, headTime int64, headSHA string, strict bool) (bool, error) {
-	settled, coveredSHA, refTime, err := s.roundSettledCoverage(ctx, round, ended)
+func (s *Service) roundSettledNeedsNewReview(ctx context.Context, actor *Actor, bp beforePR, round, ended, headTime int64, headSHA string, strict, allowCapReset bool) (bool, error) {
+	settled, coveredSHA, refTime, err := s.roundSettledCoverage(ctx, round, ended, allowCapReset)
 	if err != nil || !settled {
 		return false, err
 	}

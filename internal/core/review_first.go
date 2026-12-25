@@ -840,7 +840,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	scheduleSettled := func() error {
 		finish := int64(0)
-		if state == RoundRunning {
+		if state == RoundRunning || state == RoundDone {
 			finish = id
 		}
 		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, 0, finish, "", "", assess())
@@ -944,7 +944,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			}
 		}
 		if in.requireReview && !in.byWaypoint && id != 0 && roundDecidable(state, started) {
-			needsNew, err := s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, true)
+			needsNew, err := s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, true, false)
 			if err != nil {
 				return false, "", "", err
 			}
@@ -1108,18 +1108,20 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		}
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
-		if cliPolledSession(g.x) && hasBeforePR {
-			if !in.byWaypoint && id != 0 {
-				needsNew, err := s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, in.requireReview)
-				if err != nil {
+		if hasBeforePR && !in.byWaypoint && id != 0 {
+			needsNew, err := s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, in.requireReview, true)
+			if err != nil {
+				return false, "", "", err
+			}
+			if needsNew {
+				if err := scheduleSettled(); err != nil {
 					return false, "", "", err
 				}
-				if needsNew {
-					if err := scheduleSettled(); err != nil {
-						return false, "", "", err
-					}
-					return false, waitHeld(), "A review already finished on this change; another is scheduled for what was committed since.", nil
-				}
+				return false, waitHeld(), "A review already finished on this change; another is scheduled for what was committed since.", nil
+			}
+		}
+		if cliPolledSession(g.x) && hasBeforePR {
+			if !in.byWaypoint && id != 0 {
 				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 			}
 			held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
@@ -1136,11 +1138,11 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		err = schedule(id, "")
 	case state == RoundDone && in.Force:
 		notice = "A review already finished on this change; another is scheduled, as asked."
-		err = schedule(0, "")
+		err = scheduleSettled()
 	case state == RoundDone:
 		needsNew := false
 		if !in.byWaypoint {
-			needsNew, err = s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, in.requireReview)
+			needsNew, err = s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, in.requireReview, true)
 			if err != nil {
 				return false, "", "", err
 			}
@@ -1161,7 +1163,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			return true, "", notice, nil
 		}
 		notice = "A review already finished on this change; another is scheduled for what was committed since."
-		err = schedule(0, "")
+		err = scheduleSettled()
 	default:
 		err = schedule(0, "")
 	}
@@ -1541,6 +1543,9 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 				if err := s.stopRoundStep(ctx, t, g.x.ID, finishSettled, "another adversarial review starts for newer commits"); err != nil {
 					return err
 				}
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, finishSettled); err != nil {
+				return err
 			}
 		}
 		id, err := s.newReviewRoundIn(ctx, t, g.x, g.run, g.issueID, g.taskPID, g.lim.reviewPrompt(), at)

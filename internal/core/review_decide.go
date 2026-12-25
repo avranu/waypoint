@@ -559,8 +559,9 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		// via doFinish (or settles as open in decideEnded) instead of falling
 		// into endOf/RoundFailed or doReleaseAfterRunEnded (WP-2834).
 		awaitingReview := in.State == RoundPending ||
-			in.SuccessorLive ||
+			in.Superseded ||
 			in.Check == checkQueued || in.Check == checkRunning || in.Check == checkDisagreed || in.Check == checkResolvedFixed ||
+			(in.Check == checkResolvedNoFix && in.Session && in.SessionWorking && in.SinceChange < heldScreenWait) ||
 			((in.State == RoundRunning || in.State == RoundDone) && (!in.reviewed() || in.Undecided > 0)) ||
 			(in.State == RoundRunning && in.Decided > 0 && in.Decisions == 0 && in.Check == checkAbsent && bp.CheckErr == "")
 		if awaitingReview {
