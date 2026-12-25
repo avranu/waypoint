@@ -35,14 +35,18 @@ const (
 )
 
 // faultRerun is a head's runner-fault re-runs, kept as "sha n first last
-// streak kinds" (ms): first when its fault was first seen, last its latest
-// re-run, streak the re-runs in a row that failed with these kinds.
+// [streak kinds [cancelErrs]]" (ms): first when its fault was first seen, last
+// its latest re-run, streak the re-runs in a row that failed with these kinds,
+// and cancelErrs the consecutive transient forge errors when trying to re-run
+// cancelled-only checks (isolated from runner-fault streak and successful n;
+// WP-2734, audit 5896.1).
 type faultRerun struct {
 	sha         string
 	n           int
 	first, last int64
 	streak      int
 	kinds       string
+	cancelErrs  int
 }
 
 func parseFaultRerun(v string) faultRerun {
@@ -63,13 +67,19 @@ func parseFaultRerun(v string) faultRerun {
 			r.kinds = f[5]
 		}
 	}
+	if len(f) >= 7 {
+		r.cancelErrs, _ = strconv.Atoi(f[6])
+	}
 	return r
 }
 
 func (r faultRerun) String() string {
 	s := fmt.Sprintf("%s %d %d %d", r.sha, r.n, r.first, r.last)
-	if r.streak > 0 || r.kinds != "" {
+	if r.streak > 0 || r.kinds != "" || r.cancelErrs > 0 {
 		s += fmt.Sprintf(" %d %s", r.streak, stdcmp.Or(r.kinds, "-"))
+	}
+	if r.cancelErrs > 0 {
+		s += fmt.Sprintf(" %d", r.cancelErrs)
 	}
 	return s
 }

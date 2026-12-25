@@ -23,8 +23,9 @@ const (
 	runnerQueuedMax  = 200
 	runnerMaxTimeout = 2 * 3600
 	// runnerAuditMaxTimeout: an audit's job may run longer, for the gateway's
-	// agent (gatewayAuditTimeout); its models read a repository slowly. The
-	// runner's Haiku helpers around the model add to it (WP-1320).
+	// outer wall-clock ceiling across resends (gatewayAuditTimeout; individual
+	// tasks are bounded tighter by GatewayRunMax). The runner's Haiku helpers
+	// around the model add to it (WP-1320, WP-2743).
 	runnerAuditMaxTimeout = gatewayAuditTimeout + helpersMaxExtra
 	runnerInputMax        = 4 << 20
 )
@@ -293,6 +294,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 					in.GatewayTargetFamily = fam
 				}
 				in.GatewayQueueMax = max(in.GatewayQueueMax, 0)
+				in.GatewayRunMax = max(in.GatewayRunMax, 0)
 				if in.GatewayPurpose != "" {
 					p := strings.ToLower(strings.TrimSpace(in.GatewayPurpose))
 					if !gatewayPurposeRE.MatchString(p) {
@@ -339,14 +341,14 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
-				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", "", false, 0
+				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
 					addJobFeature(&n.feature, FeatureOpenLLMs)
 				}
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
-				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", false, 0
+				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			}
 			// The gateway's limits are Waypoint's to write (EnqueueRunnerJob
@@ -386,7 +388,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		} else {
 			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude = "", 0, nil, nil
 			in.DiffOver, in.OverPrompt = "", ""
-			in.GatewayArm, in.GatewayQueueMax = "", 0
+			in.GatewayArm, in.GatewayQueueMax, in.GatewayRunMax = "", 0, 0
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
@@ -1417,6 +1419,7 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	t.emit(&Event{Kind: EvRunnerJobUpdated, UserID: owner, Data: upd})
 	t.s.runners.mu.Lock()
 	delete(t.s.runners.lastEmit, id)
+	delete(t.s.runners.gatewayHelperCalls, id)
 	t.s.runners.mu.Unlock()
 	t.s.gwHealth.clearJob(id)
 	return true, nil

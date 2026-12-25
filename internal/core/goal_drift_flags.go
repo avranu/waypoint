@@ -246,22 +246,35 @@ func (s *Service) decideDriftClear(ctx context.Context, key string, in *driftInp
 	return model
 }
 
-// driftByModel asks the models about one change, the decision model first.
-// The safety drill replays its corpus through this.
-func (s *Service) driftByModel(ctx context.Context, key string, in *driftInput) (driftAnswer, string, error) {
+// driftByModelWithID asks the models about one change (the decision model
+// first) and also returns the gateway X-Request-ID when the chat safety model
+// answered through a routing-enabled gateway.
+func (s *Service) driftByModelWithID(ctx context.Context, kind, key string, in *driftInput) (driftAnswer, string, string, error) {
 	if w := s.screenAIWait(ctx); w != nil {
-		return driftAnswer{}, "", w
+		return driftAnswer{}, "", "", w
 	}
 	if model := s.decideDriftClear(ctx, key, in); model != "" {
-		return driftAnswer{Kind: driftNone}, model, nil
+		return driftAnswer{Kind: driftNone}, model, "", nil
+	}
+	return s.driftChatWithID(ctx, kind, key, in)
+}
+
+// driftChatWithID asks the chat safety model directly about one change without
+// consulting the Jev decision fast-path, so safety drills always exercise and
+// grade the chat screener (5856.5 / 5894.4).
+func (s *Service) driftChatWithID(ctx context.Context, kind, key string, in *driftInput) (driftAnswer, string, string, error) {
+	if priorityOf(ctx) != prioritySurplus {
+		if w := s.screenAIWait(ctx); w != nil {
+			return driftAnswer{}, "", "", w
+		}
 	}
 	var ans driftAnswer
-	model, err := s.runAI(ctx, "task_safety", driftSystem, driftPrompt(key, in), driftSchema, &ans)
+	model, requestID, err := s.runSafetyAI(ctx, kind, driftSystem, driftPrompt(key, in), driftSchema, &ans)
 	if err != nil {
-		return ans, model, err
+		return ans, model, requestID, err
 	}
 	ans, err = in.settle(ans)
-	return ans, model, err
+	return ans, model, requestID, err
 }
 
 // settle applies what the code knows to a model's answer. A flag it can't
@@ -661,7 +674,7 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		return err
 	}
 	var ans driftAnswer
-	var model string
+	var model, requestID string
 	var in *driftInput
 	if len(goals) == 0 {
 		ans.Kind = driftNone
@@ -669,15 +682,41 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		if in, err = s.prDriftInput(ctx, pr, projectID, goals); err != nil {
 			return err
 		}
-		ans, model, err = s.driftByModel(ctx, fmt.Sprintf("%s#%d", pr.Repo, pr.Number), in)
+		ans, model, requestID, err = s.driftByModelWithID(ctx, "drift", fmt.Sprintf("%s#%d", pr.Repo, pr.Number), in)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if requestID != "" {
+			// The chat model answered but failed settle() contract checks.
+			nowMS := s.nowMS()
+			histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+				SubjectType: "drift",
+				SubjectID:   pr.ID,
+				SubjectRef:  fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
+				ContentHash: c.hash,
+				RequestID:   requestID,
+				Model:       model,
+				Verdict:     driftError,
+				Reason:      clipRunes(err.Error(), 300),
+				CreatedAt:   nowMS,
+			})
+			s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+				RequestID:      requestID,
+				HistoryID:      histID,
+				SubjectType:    "drift",
+				AskedAt:        nowMS,
+				Verified:       0,
+				FalsePositives: 1,
+				Source:         safetyFeedbackDeterministic,
+				Detail:         "drift_invalid",
+			})
+		}
 		s.driftFailed(ctx, pr.ID, c, err)
 		return err
 	}
+	var recorded bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		var verdict, hash string
 		if err := t.QueryRowContext(ctx, `SELECT verdict, input_hash FROM pr_goal_checks WHERE pr_id = ?`, prID).Scan(&verdict, &hash); err != nil {
@@ -686,6 +725,7 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		if verdict != driftPending || hash != c.hash {
 			return nil
 		}
+		recorded = true
 		if ans.Kind == driftNone {
 			_, err := t.ExecContext(ctx, `UPDATE pr_goal_checks SET verdict = ?, error = '', updated_at = ? WHERE pr_id = ?`, driftClear, s.nowMS(), prID)
 			return err
@@ -694,7 +734,7 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		for i, task := range in.tasks {
 			ids[i] = task.id
 		}
-		flagID, err := s.insertDriftFlag(ctx, t, projectID, prID, ans, model, goals, ids)
+		flagID, err := s.insertDriftFlag(ctx, t, projectID, prID, c.hash, ans, model, goals, ids)
 		if err != nil {
 			return err
 		}
@@ -704,6 +744,26 @@ func (s *Service) runDriftCheck(ctx context.Context, prID int64) error {
 		t.emit(&Event{Kind: EvGoalDrift, ProjectID: projectID, New: "flagged", Data: map[string]any{"flag": flagID, "pr_id": prID}})
 		return nil
 	})
+	if err == nil && recorded && model != "" {
+		verdict := driftClear
+		var flags []string
+		if ans.Kind != driftNone {
+			verdict = driftFlag
+			flags = []string{ans.Kind}
+		}
+		s.recordSafetyHistory(ctx, safetyHistoryInput{
+			SubjectType: "drift",
+			SubjectID:   pr.ID,
+			SubjectRef:  fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
+			ContentHash: c.hash,
+			RequestID:   requestID,
+			Model:       model,
+			Verdict:     verdict,
+			Flags:       flags,
+			Reason:      ans.Reason,
+			CreatedAt:   s.nowMS(),
+		})
+	}
 	return err
 }
 
@@ -730,7 +790,7 @@ func (s *Service) driftFailed(ctx context.Context, prID int64, c *prGoalCheck, c
 }
 
 // insertDriftFlag records a flag and the tasks it is about.
-func (s *Service) insertDriftFlag(ctx context.Context, t *tx, projectID, prID int64, a driftAnswer, model string, goals []driftGoal, issues []int64) (int64, error) {
+func (s *Service) insertDriftFlag(ctx context.Context, t *tx, projectID, prID int64, inputHash string, a driftAnswer, model string, goals []driftGoal, issues []int64) (int64, error) {
 	var goalID any
 	title := ""
 	if a.Goal >= 1 && a.Goal <= len(goals) {
@@ -740,8 +800,8 @@ func (s *Service) insertDriftFlag(ctx context.Context, t *tx, projectID, prID in
 	if prID != 0 {
 		pr = prID
 	}
-	res, err := t.ExecContext(ctx, `INSERT INTO goal_drift_flags(project_id, pr_id, kind, goal_id, goal_title, reason, model, created_at) VALUES (?,?,?,?,?,?,?,?)`,
-		projectID, pr, a.Kind, goalID, title, a.Reason, model, s.nowMS())
+	res, err := t.ExecContext(ctx, `INSERT INTO goal_drift_flags(project_id, pr_id, kind, goal_id, goal_title, reason, model, input_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+		projectID, pr, a.Kind, goalID, title, a.Reason, model, inputHash, s.nowMS())
 	if err != nil {
 		return 0, err
 	}
@@ -1090,18 +1150,50 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 		s.log.WarnContext(ctx, "goal drift week", "project", projectID, "err", err)
 		return failed
 	}
+	prompt := driftWeekPrompt(goals, work, raised, answers)
+	sum := sha256.Sum256([]byte(prompt))
+	inputHash := hex.EncodeToString(sum[:12])
 	var ans driftWeekAnswer
-	model, err := s.runAI(ctx, "task_safety", driftWeekSystem, driftWeekPrompt(goals, work, raised, answers), driftWeekSchema, &ans)
+	model, requestID, err := s.runSafetyAI(ctx, "drift-weekly", driftWeekSystem, prompt, driftWeekSchema, &ans)
 	if err != nil {
 		s.log.Info("goal drift week failed", "project", projectID, "err", err)
+		if ctx.Err() == nil && requestID != "" {
+			errAt := s.nowMS()
+			histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+				SubjectType: "drift_weekly",
+				SubjectID:   projectID,
+				SubjectRef:  fmt.Sprintf("project:%d", projectID),
+				ContentHash: inputHash,
+				RequestID:   requestID,
+				Model:       model,
+				Verdict:     driftError,
+				Reason:      clipRunes(err.Error(), 300),
+				CreatedAt:   errAt,
+			})
+			s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+				RequestID:      requestID,
+				HistoryID:      histID,
+				SubjectType:    "drift_weekly",
+				AskedAt:        errAt,
+				Verified:       0,
+				FalsePositives: 1,
+				Source:         safetyFeedbackDeterministic,
+				Detail:         "drift_weekly_invalid",
+			})
+		}
 		return failed
 	}
 	byKey := make(map[string]driftTaskRow, len(work))
 	for _, r := range work {
 		byKey[strings.ToUpper(r.key)] = r
 	}
+	recorded := 0
+	dropped := 0
+	var recordedKinds []string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		recorded := 0
+		recorded = 0
+		dropped = 0
+		recordedKinds = nil
 		for _, f := range ans.Flags {
 			if recorded >= driftWeekFlags {
 				break
@@ -1117,13 +1209,15 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 			validGoal := a.Goal >= 1 && a.Goal <= len(goals)
 			if len(ids) < 2 || a.Reason == "" || (a.Kind != DriftRun && a.Kind != DriftUntraced) || (a.Kind == DriftRun && !validGoal) {
 				s.log.Info("goal drift week: dropped a flag", "project", projectID, "kind", a.Kind, "goal", a.Goal, "items", len(ids))
+				dropped++
 				continue
 			}
-			id, err := s.insertDriftFlag(ctx, t, projectID, 0, a, model, goals, ids)
+			id, err := s.insertDriftFlag(ctx, t, projectID, 0, inputHash, a, model, goals, ids)
 			if err != nil {
 				return err
 			}
 			recorded++
+			recordedKinds = append(recordedKinds, a.Kind)
 			t.emit(&Event{Kind: EvGoalDrift, ProjectID: projectID, New: "weekly", Data: map[string]any{"flag": id}})
 		}
 		return nil
@@ -1131,6 +1225,36 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 	if err != nil {
 		s.log.WarnContext(ctx, "goal drift week", "project", projectID, "err", err)
 		return failed
+	}
+	if model != "" {
+		verdict := driftClear
+		if recorded > 0 {
+			verdict = driftFlag
+		}
+		at := s.nowMS()
+		histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+			SubjectType: "drift_weekly",
+			SubjectID:   projectID,
+			SubjectRef:  fmt.Sprintf("project:%d", projectID),
+			ContentHash: inputHash,
+			RequestID:   requestID,
+			Model:       model,
+			Verdict:     verdict,
+			Flags:       recordedKinds,
+			CreatedAt:   at,
+		})
+		if requestID != "" && dropped > 0 && recorded == 0 {
+			s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+				RequestID:      requestID,
+				HistoryID:      histID,
+				SubjectType:    "drift_weekly",
+				AskedAt:        at,
+				Verified:       0,
+				FalsePositives: 1,
+				Source:         safetyFeedbackDeterministic,
+				Detail:         "drift_weekly_invalid",
+			})
+		}
 	}
 	if len(work) >= driftWeekItems {
 		return fmt.Sprintf("The weekly read of the work against the goals stopped at %d items, so the rest of the week wasn't read.", driftWeekItems)

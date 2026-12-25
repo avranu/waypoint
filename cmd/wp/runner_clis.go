@@ -12,16 +12,18 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // runnerCLI is a coding-agent CLI found on this machine and whether it is
 // signed in, as reported to the server.
 type runnerCLI struct {
-	Name                string `json:"name"`
-	Version             string `json:"version,omitempty"`
-	SignedIn            *bool  `json:"signed_in"`
-	Detail              string `json:"detail,omitempty"`
+	Name                string             `json:"name"`
+	Version             string             `json:"version,omitempty"`
+	SignedIn            *bool              `json:"signed_in"`
+	Detail              string             `json:"detail,omitempty"`
+	Models              []core.RunnerModel `json:"models,omitempty"`
 	excludeDynamic      bool
 	excludeDynamicKnown bool
 }
@@ -83,6 +85,9 @@ func keepKnownSignIn(prev, next []runnerCLI) []runnerCLI {
 		}
 		if c.Detail == probeUnfinished {
 			out[i].SignedIn, out[i].Detail = prev[j].SignedIn, prev[j].Detail
+		}
+		if (c.Detail == probeUnfinished || c.SignedIn == nil) && len(out[i].Models) == 0 && len(prev[j].Models) > 0 {
+			out[i].Models = slices.Clone(prev[j].Models)
 		}
 		if c.Version == "" {
 			out[i].Version = prev[j].Version
@@ -193,7 +198,7 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 				c.Detail = "no saved credentials (free models only)"
 			}
 		case "antigravity":
-			c.SignedIn, c.Detail = antigravityStatus(ctx, path)
+			c.SignedIn, c.Detail, c.Models = antigravityStatusModels(ctx, path)
 		}
 		out = append(out, c)
 	}
@@ -211,12 +216,30 @@ var agyModelIDRE = lazyre.New(`^[a-z][a-z0-9]*(?:[-.][a-z0-9]+)+$`)
 // Orchestrator (Carbon)"): error words joined by dashes ("not-signed-in")
 // have neither.
 func agyModelRow(line string) bool {
+	_, _, ok := parseAgyModelRow(line)
+	return ok
+}
+
+func parseAgyModelRow(line string) (id, label string, ok bool) {
 	line = strings.TrimLeftFunc(line, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 	words := strings.Fields(line)
 	if len(words) == 0 || !agyModelIDRE.MatchString(words[0]) {
-		return false
+		return "", "", false
 	}
-	return strings.ContainsAny(words[0], "0123456789") || len(words) > 1 && unicode.IsUpper([]rune(words[1])[0])
+	if !strings.ContainsAny(words[0], "0123456789") && (len(words) <= 1 || !unicode.IsUpper([]rune(words[1])[0])) {
+		return "", "", false
+	}
+	id = words[0]
+	if rest := strings.TrimSpace(strings.TrimPrefix(line, id)); rest != "" {
+		// Tab- or multi-space-separated display label in `agy models` output.
+		if tab := strings.IndexByte(rest, '\t'); tab >= 0 {
+			rest = strings.TrimSpace(rest[:tab])
+		} else if gap := strings.Index(rest, "  "); gap >= 0 {
+			rest = strings.TrimSpace(rest[:gap])
+		}
+		label = rest
+	}
+	return id, label, true
 }
 
 // agySignedOutPhrases are what agy says when it has no sign-in; dashes and
@@ -227,29 +250,36 @@ var agySignedOutPhrases = []string{"not logged in", "not signed in", "please sig
 // proves the Google subscription is signed in; a non-zero exit or auth error
 // means signed out, and anything else is unknown.
 func antigravityStatus(ctx context.Context, path string) (*bool, string) {
+	signedIn, detail, _ := antigravityStatusModels(ctx, path)
+	return signedIn, detail
+}
+
+func antigravityStatusModels(ctx context.Context, path string) (*bool, string, []core.RunnerModel) {
 	o, code := cliProbe(ctx, path, "models")
 	if code == probeKilled {
-		return nil, probeUnfinished
+		return nil, probeUnfinished, nil
 	}
 	low := strings.NewReplacer("-", " ", "_", " ").Replace(strings.ToLower(o))
 	if code != 0 || slices.ContainsFunc(agySignedOutPhrases, func(p string) bool { return strings.Contains(low, p) }) {
-		return boolp(false), cmpStr(statusLine(o), "Not signed in")
+		return boolp(false), cmpStr(statusLine(o), "Not signed in"), nil
 	}
-	models := 0
+	var models []core.RunnerModel
+	seen := map[string]bool{}
 	for _, line := range strings.Split(o, "\n") {
 		line = strings.TrimSpace(line)
 		// Strip spinner fragments ("Fetching available models...") emitted before the table.
 		if idx := strings.LastIndex(line, "\r"); idx >= 0 {
 			line = strings.TrimSpace(line[idx+1:])
 		}
-		if agyModelRow(line) {
-			models++
+		if id, label, ok := parseAgyModelRow(line); ok && !seen[id] {
+			seen[id] = true
+			models = append(models, core.RunnerModel{ID: id, Label: label})
 		}
 	}
-	if models > 0 {
-		return boolp(true), fmt.Sprintf("%d models available", models)
+	if len(models) > 0 {
+		return boolp(true), fmt.Sprintf("%d models available", len(models)), models
 	}
-	return nil, statusLine(o)
+	return nil, statusLine(o), nil
 }
 
 // cursorStatus asks cursor-agent whether it is signed in and, when it is,

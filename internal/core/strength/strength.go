@@ -30,12 +30,12 @@ const (
 // same provider lineage, and reasoning effort compared across any pair in the
 // same tier).
 //
-// Tier 1 (fast/small):  haiku, gemini-flash, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
+// Tier 1 (fast/small):  haiku, gemini-flash, gemini-helium, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
 // Tier 2 (mid/pro):     sonnet, gemini-carbon, gemini-argon, gemini-orchestrator, gemini-pro, grok, gpt-4
 // Tier 3 (flagship):    opus, gemini-neon, gemini-hydrogen, gpt (GPT-5+ / Codex), o-series (o3/o4)
 // Tier 4 (apex):        fable, mythos
 var tiers = [][]string{
-	{"haiku", "gemini-flash", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
+	{"haiku", "gemini-flash", "gemini-helium", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
 	{"sonnet", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "grok", "gpt-4"},
 	{"opus", "gemini-neon", "gemini-hydrogen", "gpt", "o-series"},
 	{"fable", "mythos"},
@@ -58,7 +58,7 @@ var rank, lineage = func() (map[string]int, map[string]string) {
 		}
 	}
 	// Versions are comparable within one provider, not just one family.
-	for _, f := range []string{"gemini-flash", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "gemini-neon", "gemini-hydrogen"} {
+	for _, f := range []string{"gemini-flash", "gemini-helium", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "gemini-neon", "gemini-hydrogen"} {
 		l[f] = "gemini"
 	}
 	for _, f := range []string{"gpt-mini", "gpt-oss", "o-mini", "gpt-4", "gpt", "o-series"} {
@@ -160,6 +160,8 @@ func matchFamily(low string) (fam string, at, kwLen int) {
 			return "gemini-hydrogen", i, len("gemini")
 		case hasWord(low, "flash"):
 			return "gemini-flash", i, len("gemini")
+		case hasWord(low, "helium"):
+			return "gemini-helium", i, len("gemini")
 		case hasWord(low, "carbon"):
 			return "gemini-carbon", i, len("gemini")
 		case hasWord(low, "argon"):
@@ -309,7 +311,7 @@ func StripProviderPrefixes(model string) string {
 			break
 		}
 		switch strings.ToLower(strings.TrimSpace(head)) {
-		case "gateway", "openllms", "cursor", "claude", "anthropic", "anthropic-credits", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
+		case "gateway", "openllms", "cursor", "claude", "anthropic", "anthropic-credits", "bedrock", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
 			s = strings.TrimSpace(rest)
 			continue
 		}

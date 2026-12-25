@@ -284,7 +284,11 @@ func RenderMarkdown(b *Bundle) string {
 	}
 	for _, sr := range b.Slices {
 		if sr.Status == StatusOK && sr.FallbackFrom != "" {
-			uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Slice %s: ran on fallback %s after %s hit rate/plan limit", mdCodeSpan(sr.SliceID), mdCodeSpan(sr.Model), mdCodeSpan(sr.FallbackFrom)))
+			why := "hit rate/plan limit"
+			if sr.FallbackReason == StatusSetupError {
+				why = "failed setup/auth"
+			}
+			uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Slice %s: ran on fallback %s after %s %s", mdCodeSpan(sr.SliceID), mdCodeSpan(sr.Model), mdCodeSpan(sr.FallbackFrom), why))
 		}
 		if sr.Output != nil {
 			for _, nc := range sr.Output.NotChecked {

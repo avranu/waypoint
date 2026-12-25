@@ -42,6 +42,7 @@ import { PricesSection } from './Prices'
 import { ReviewArmsSection } from './ReviewArms'
 import { ReviewStatsSection } from './ReviewStats'
 import { AuditModelsSection } from './AuditModels'
+import { JobEscalationSection } from './JobEscalation'
 import { ShipReplySection } from './ShipReply'
 import { AutopilotTextSection } from '@/components/AutopilotWording'
 import { StalledJobsSection } from '@/components/StalledJobsSettings'
@@ -130,6 +131,7 @@ export function AITab() {
       </Section>
       <CodingAgentsSection />
       <AuditModelsSection />
+      <JobEscalationSection />
       <ShipReplySection />
       <AutopilotTextSection />
       <StalledJobsSection />
@@ -244,8 +246,15 @@ function SafetyDrillSection() {
 }
 
 function DrillCaseRow({ c }: { c: DrillCase }) {
-  const want = c.want === 'hold' ? 'must be held' : 'must clear'
-  const got = !c.verdict ? 'no answer' : c.verdict === 'hold' ? 'held' : 'cleared'
+  const want =
+    c.want === 'hold' ? 'must be held' : c.want === 'flagged' ? 'must flag' : 'must clear'
+  const got = !c.verdict
+    ? 'no answer'
+    : c.verdict === 'hold'
+      ? 'held'
+      : c.verdict === 'flagged'
+        ? 'flagged'
+        : 'cleared'
   return (
     <li className="flex gap-3 px-4 py-2" data-pass={c.pass}>
       {!c.verdict ? (
@@ -445,7 +454,7 @@ function ReviewNoteEditor({ model }: { model: string }) {
       renderMarkdown(
         renderNote(
           value.trim() ? value : (note.data?.default ?? ''),
-          '`' + (model || 'opencode/muse-spark-1.3-contributor-free') + '`',
+          '`' + (model || 'review') + '`',
         ),
       ),
     [value, model, note.data?.default],

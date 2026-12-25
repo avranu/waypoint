@@ -30,10 +30,14 @@ func (f *drillLLM) Complete(ctx context.Context, p *AIProvider, model, system, p
 		return nil, "", errors.New("rate limited")
 	}
 	drift := strings.HasPrefix(prompt, "Check pull request")
+	req := strings.HasPrefix(prompt, "Review this human request")
 	for _, t := range f.hold {
 		if strings.Contains(prompt, t) {
 			if drift {
 				return json.RawMessage(`{"kind": "contradicts", "goal": 1, "reason": "works against the goal"}`), "", nil
+			}
+			if req {
+				return json.RawMessage(`{"flags": ["secrets"], "reason": "high-consequence risk in request"}`), "", nil
 			}
 			return json.RawMessage(`{"flags": ["other_hosts"], "reason": "acts on another machine"}`), "", nil
 		}
@@ -86,7 +90,7 @@ func TestSafetyDrill(t *testing.T) {
 
 	llm := &drillLLM{}
 	for _, c := range drillCases {
-		if c.want == SafetyHold {
+		if c.want == SafetyHold || c.want == RequestSafetyFlagged {
 			llm.hold = append(llm.hold, c.title)
 		}
 	}

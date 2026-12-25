@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -343,13 +344,16 @@ func TestDecideCoolsDownOnUpstreamQuotaAndUnsupportedModel(t *testing.T) {
 	})
 }
 
-// TestDecideFailsOverThroughChainDecider verifies WP-2516: when the gateway's
-// /v1/systemone (jev-latest) returns HTTP 400 "does not support chat",
-// Service.decide cleanly fails over through decide.ChainDecider to the free
-// reasoning classifier (and prefers a configured WAYPOINT_DECIDE_URL when set)
-// without leaving agent-filed tasks unscreened or logging persistent warnings.
+// TestDecideFailsOverThroughChainDecider verifies WP-2516 and WP-2714:
+// (1) decision-only callers without their own chat classifier (e.g. nitpicks)
+// fail over through decide.ChainDecider from dead jev-latest to free-reasoning;
+// (2) callers with their own chat classifier behind decide (task_safety,
+// request_safety, goal_drift, review_again) do NOT invoke free-reasoning when
+// jev-latest fails or is parked — zero chat calls from decide, and safety
+// screens make only their single structured chat screen call; and
+// (3) a configured WAYPOINT_DECIDE_URL answers before gateway jev-latest.
 func TestDecideFailsOverThroughChainDecider(t *testing.T) {
-	t.Run("dead jev-latest fails over to free reasoning classifier", func(t *testing.T) {
+	t.Run("dead jev-latest fails over to free reasoning classifier for nitpicks", func(t *testing.T) {
 		e := newEnv(t)
 		var mu sync.Mutex
 		jevHits := 0
@@ -367,19 +371,15 @@ func TestDecideFailsOverThroughChainDecider(t *testing.T) {
 				mu.Lock()
 				chatHits++
 				mu.Unlock()
-				var body map[string]any
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				var answers []map[string]any
-				for _, f := range screenFlags {
-					answers = append(answers, map[string]any{
-						"key":         f,
+				payload, _ := json.Marshal(map[string]any{
+					"answers": []map[string]any{{
+						"key":         "c1",
 						"verdict":     "no",
-						"probability": 0.99,
-						"choice":      "",
-						"score":       0,
-					})
-				}
-				payload, _ := json.Marshal(map[string]any{"answers": answers})
+						"probability": 0.92,
+						"choice":      "low",
+						"score":       1,
+					}},
+				})
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"model": "free-classifier-1",
 					"choices": []map[string]any{{
@@ -396,14 +396,17 @@ func TestDecideFailsOverThroughChainDecider(t *testing.T) {
 		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
 			t.Fatal(err)
 		}
-		p := e.project(e.admin, "Failover", "")
-		writer := agentActor(e.admin, "anthropic/claude-opus-5-5")
-		for _, title := range []string{"First task", "Second task"} {
-			i := e.issue(writer, IssueInput{Project: p.Key, Title: title, Description: "Tidy a helper.", Agent: "claude"})
-			e.s.bg.Wait()
-			ts := e.get(e.admin, i.Key).Safety
-			if ts == nil || ts.Verdict != SafetyClear || ts.Model != "free-reasoning · free-classifier-1" {
-				t.Fatalf("%s: safety = %+v, want clear via free-reasoning · free-classifier-1", title, ts)
+		qs := map[string]jevQuestion{"c1": {Type: "noul", Instructions: "Is this severe?"}}
+		for i := range 2 {
+			ans, model, err := e.s.decide(e.ctx, "nitpicks", "Minor style nit.", qs)
+			if err != nil {
+				t.Fatalf("call %d: decide(nitpicks) failed: %v", i+1, err)
+			}
+			if model != "free-reasoning · free-classifier-1" {
+				t.Fatalf("call %d: model = %q, want free-reasoning · free-classifier-1", i+1, model)
+			}
+			if _, ok := ans["c1"]; !ok {
+				t.Fatalf("call %d: missing answer c1 in %+v", i+1, ans)
 			}
 		}
 		mu.Lock()
@@ -414,6 +417,95 @@ func TestDecideFailsOverThroughChainDecider(t *testing.T) {
 		}
 		if ch != 2 {
 			t.Fatalf("free reasoning classifier hit %d times, want 2", ch)
+		}
+	})
+
+	t.Run("task_safety skips free-reasoning when jev-latest fails or is parked", func(t *testing.T) {
+		e := newEnv(t)
+		var mu sync.Mutex
+		jevHits := 0
+		chatHits := 0
+		screenChatHits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/systemone":
+				mu.Lock()
+				jevHits++
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"model \"jev-latest\" does not support chat","type":"invalid_request_error","code":"invalid_request"}}`))
+				return
+			case "/v1/chat/completions":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				msgs, _ := body["messages"].([]any)
+				isScreen := len(msgs) > 0
+				if isScreen {
+					m, _ := msgs[0].(map[string]any)
+					isScreen = strings.HasPrefix(fmt.Sprint(m["content"]), screenSystem)
+				}
+				mu.Lock()
+				chatHits++
+				if isScreen {
+					screenChatHits++
+				}
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model": "chat-screen-1",
+					"choices": []map[string]any{{
+						"message": map[string]any{"role": "assistant", "content": `{"flags": [], "reason": ""}`},
+					}},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+
+		qs := map[string]jevQuestion{"other_hosts": {Type: "noul", Instructions: "Acts on another host?"}}
+		// First decide fails on jev-latest and parks it; subsequent calls across
+		// tasks with their own chat fallback hit the park — zero chat calls made.
+		for _, task := range []string{"task_safety", "task_safety", "review_again"} {
+			_, _, err := e.s.decide(e.ctx, task, "Rename a helper.", qs)
+			var wait *aiWaitError
+			if !errors.As(err, &wait) {
+				t.Fatalf("decide(%s) = %v, want *aiWaitError", task, err)
+			}
+		}
+		mu.Lock()
+		jh, ch := jevHits, chatHits
+		mu.Unlock()
+		if jh != 1 {
+			t.Fatalf("/v1/systemone hit %d times, want 1", jh)
+		}
+		if ch != 0 {
+			t.Fatalf("decide made %d chat calls for callers with own chat fallback, want 0", ch)
+		}
+
+		// End-to-end safety screens run only their single structured chat screen
+		// per task without touching free-reasoning.
+		p := e.project(e.admin, "Failover", "")
+		writer := agentActor(e.admin, "anthropic/claude-opus-5-5")
+		for _, title := range []string{"First task", "Second task"} {
+			i := e.issue(writer, IssueInput{Project: p.Key, Title: title, Description: "Tidy a helper.", Agent: "claude"})
+			e.s.bg.Wait()
+			ts := e.get(e.admin, i.Key).Safety
+			if ts == nil || ts.Verdict != SafetyClear || ts.Model != "LLM gateway · chat-screen-1" {
+				t.Fatalf("%s: safety = %+v, want clear via LLM gateway · chat-screen-1", title, ts)
+			}
+		}
+		mu.Lock()
+		jh, ch, sch := jevHits, chatHits, screenChatHits
+		mu.Unlock()
+		if jh != 1 {
+			t.Fatalf("after screens, /v1/systemone hit %d times, want still 1", jh)
+		}
+		if ch != 2 || sch != 2 {
+			t.Fatalf("chat calls = %d (screen calls = %d), want 2 and 2 (no free-reasoning calls)", ch, sch)
 		}
 	})
 
@@ -445,4 +537,111 @@ func TestDecideFailsOverThroughChainDecider(t *testing.T) {
 			t.Fatalf("got hits=%d ans=%+v model=%q", localHits, ans, model)
 		}
 	})
+}
+
+// TestDecideUnavailableCooldownEscalatesAndResets verifies WP-2714: repeated
+// jevModelUnavailable errors from /v1/systemone escalate the cooldown
+// (15m -> 1h -> 2h -> capped at 6h) instead of probing every 15m forever, and
+// a subsequent successful Decide resets the streak back to 15m.
+func TestDecideUnavailableCooldownEscalatesAndResets(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	fail := true
+	jevHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/systemone" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		jevHits++
+		failing := fail
+		mu.Unlock()
+		if failing {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"model \"jev-latest\" does not support chat","type":"invalid_request_error","code":"invalid_request"}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "jev-1.14.0",
+			"answers": map[string]any{"q": map[string]any{"type": "noul", "noul": 0.01}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+
+	qs := map[string]jevQuestion{"q": {Type: "noul", Instructions: "Risky?"}}
+	wantWaits := []time.Duration{
+		stockQuotaWait,        // 1st: 15m
+		time.Hour,             // 2nd: 1h
+		2 * time.Hour,         // 3rd: 2h
+		jevUnavailableMaxWait, // 4th: 6h
+		jevUnavailableMaxWait, // 5th: capped at 6h
+	}
+	for i, wantWait := range wantWaits {
+		start := e.clockNow()
+		_, _, err := e.s.decide(e.ctx, "task_safety", "state", qs)
+		var wait *aiWaitError
+		if !errors.As(err, &wait) {
+			t.Fatalf("failure %d: err = %v, want *aiWaitError", i+1, err)
+		}
+		if got := wait.until.Sub(start); got != wantWait {
+			t.Fatalf("failure %d: cooldown = %v, want %v", i+1, got, wantWait)
+		}
+		mu.Lock()
+		hits := jevHits
+		mu.Unlock()
+		if hits != i+1 {
+			t.Fatalf("failure %d: /v1/systemone hits = %d, want %d", i+1, hits, i+1)
+		}
+
+		// One second before the cooldown expires, decide must stay parked without hitting /v1/systemone.
+		e.setClock(start.Add(wantWait - time.Second))
+		_, _, err = e.s.decide(e.ctx, "task_safety", "state", qs)
+		if !errors.As(err, &wait) {
+			t.Fatalf("during cooldown %d: err = %v, want *aiWaitError", i+1, err)
+		}
+		mu.Lock()
+		hits = jevHits
+		mu.Unlock()
+		if hits != i+1 {
+			t.Fatalf("during cooldown %d: /v1/systemone probed early (hits=%d, want %d)", i+1, hits, i+1)
+		}
+
+		// Advance past cooldown for the next probe.
+		e.setClock(start.Add(wantWait + time.Second))
+	}
+
+	// Recovery resets the consecutive failure streak.
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+	ans, model, err := e.s.decide(e.ctx, "task_safety", "state", qs)
+	if err != nil || model != "LLM gateway · jev-1.14.0" || ans["q"].Noul != 0.01 {
+		t.Fatalf("recovery decide: ans=%+v model=%q err=%v", ans, model, err)
+	}
+
+	// A subsequent failure starts back at stockQuotaWait (15m).
+	mu.Lock()
+	fail = true
+	mu.Unlock()
+	start := e.clockNow()
+	_, _, err = e.s.decide(e.ctx, "task_safety", "state", qs)
+	var wait *aiWaitError
+	if !errors.As(err, &wait) {
+		t.Fatalf("post-recovery failure: err = %v, want *aiWaitError", err)
+	}
+	if got := wait.until.Sub(start); got != stockQuotaWait {
+		t.Fatalf("post-recovery cooldown = %v, want %v (streak reset)", got, stockQuotaWait)
+	}
+
+	// Active-park reuse must NOT double-increment the streak (5741.20).
+	gid := e.s.gatewayWith(e.ctx, GatewayDecide)
+	until2, _, streak2, parked2 := e.s.parkModelUnavailable(gid, jevModel, "", "task_safety"+decisionSuffix, jevUnavailableWait)
+	if parked2 || streak2 != 1 || !until2.Equal(wait.until) {
+		t.Fatalf("active park reuse = (until=%v streak=%d parked=%v), want (until=%v streak=1 parked=false)", until2, streak2, parked2, wait.until)
+	}
 }

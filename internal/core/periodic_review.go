@@ -1302,7 +1302,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 			inChain[m.Label()] = true
 		}
 		if !inChain[rec.Model] {
-			for _, sf := range periodicQuotaSafetyPrimary {
+			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
 				if !inChain[sf.Label()] {
 					chain = append(chain, sf)
 					inChain[sf.Label()] = true

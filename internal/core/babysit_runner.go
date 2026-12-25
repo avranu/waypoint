@@ -272,9 +272,10 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 			considerClaude()
 		}
 
-		candidates := []string{assessorModel, antigravitySonnetAuditModel.Model}
+		agSonnet := s.antigravitySonnetAuditModelFor(ctx, b.ownerID).Model
+		candidates := []string{assessorModel, agSonnet}
 		if r == rungBase {
-			candidates = []string{antigravitySonnetAuditModel.Model, assessorModel}
+			candidates = []string{agSonnet, assessorModel}
 		}
 		for _, m := range candidates {
 			pool := quotaPoolForCLI(assessorCLI, m)

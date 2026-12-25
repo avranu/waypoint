@@ -345,6 +345,12 @@ type AgentJob struct {
 	// (GatewayQueueMax, WP-2101, WP-2362); when 0 (older servers), the runner
 	// enforces its own default (core.GatewayQueueMax).
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
+	// GatewayRunMax, for such a job (seconds): how long its task may stay in
+	// the gateway's running state before the runner cancels it and reports
+	// gateway_error gateway_stalled so the audit fails over to the next model
+	// slot (WP-2743). When 0 (older servers), the runner enforces its own
+	// default (core.GatewayRunMax).
+	GatewayRunMax int64 `json:"gateway_run_max,omitempty"`
 	// GatewayPurpose, GatewayPriorFamilies, GatewayWarmKey, and
 	// GatewayWarmSession are optional routing hints forwarded to OpenLLMs under
 	// routing.* so the gateway can own purpose-aware pacing, cross-family

@@ -1230,7 +1230,23 @@ func (c *cli) clearHarnessModel(sessionID string) {
 
 func resolveHarnessHookModel(cliName string, in hookEventInput, allowTranscript bool) (model, effort string) {
 	if m := normalizeObservedModel(in.Model); m != "" {
-		return m, cmpStr(in.effortLevel(), strength.Parse(m, "").Effort)
+		eff := cmpStr(in.effortLevel(), strength.Parse(m, "").Effort)
+		// If the hook reported only an unversioned alias (e.g. "opus", "sonnet")
+		// and the transcript has a concrete versioned ID of the same family
+		// (e.g. "claude-opus-5-6"), prefer the concrete ID so records never rot
+		// across future releases (WP-2677).
+		if allowTranscript {
+			pm := strength.Parse(m, "")
+			if pm.Known() && pm.Major == 0 {
+				if tm, te := harnessLatestModel(cliName, in.SessionID, in.TranscriptPath); tm != "" {
+					tp := strength.Parse(tm, "")
+					if tp.Known() && tp.Major > 0 && tp.Family == pm.Family {
+						return tm, cmpStr(eff, te)
+					}
+				}
+			}
+		}
+		return m, eff
 	}
 	if !allowTranscript {
 		return "", ""
