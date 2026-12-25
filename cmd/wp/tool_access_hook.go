@@ -582,11 +582,11 @@ func parsePythonArgs(args []string) (code string, hasCode, hasModule, hasScript 
 		a := args[i]
 		switch {
 		case a == "--":
-			if i+1 < len(args) && args[i+1] != "-" {
+			if i+1 < len(args) && !isStdinPath(args[i+1]) {
 				hasScript = true
 			}
 			return
-		case a == "-":
+		case isStdinPath(a):
 			return
 		case strings.HasPrefix(a, "--"):
 			name, _, has := strings.Cut(a, "=")
@@ -670,7 +670,7 @@ func (g *guard) accessNamed(name string, args []string, stdin bool, depth int) (
 				g.accessLost = true
 				continue
 			}
-			if h := g.simple(&guardCmd{}, path.Base(words[0]), append(slices.Clone(words[1:]), args...), depth); h != nil {
+			if h, _, _ := g.simple(&guardCmd{}, path.Base(words[0]), append(slices.Clone(words[1:]), args...), depth); h != nil {
 				return h, true
 			}
 		}
@@ -850,7 +850,7 @@ func (g *guard) connectsWith(script string, depth int) *guardHit {
 func (g *guard) accessAssign(name, val string) *guardHit {
 	switch name {
 	case "DOCKER_HOST":
-		if val != "" && !strings.HasPrefix(val, "unix://") {
+		if val != "" && !strings.HasPrefix(strings.ToLower(val), "unix://") {
 			return g.accessHit("docker", []string{"--host", val}, false)
 		}
 	case "GIT_SSH", "GIT_SSH_COMMAND", "RSYNC_RSH":

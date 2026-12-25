@@ -495,6 +495,9 @@ func installClaudeHooks(path string, o hookInstallOpts) (hookInstallResult, erro
 		if err := json.Unmarshal(raw, &settings); err != nil {
 			return res, fmt.Errorf("%s isn't valid JSON, so it was left alone: %w", path, err)
 		}
+		if settings == nil {
+			settings = map[string]any{}
+		}
 	}
 	res.present = hasOurHooks(settings)
 	if o.onlyIfInstalled && !res.present {

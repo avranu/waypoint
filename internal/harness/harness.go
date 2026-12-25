@@ -863,6 +863,59 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 	return false
 }
 
+// ProtectedConfigRoots returns the user-global protected harness config files
+// and directories corresponding to IsProtectedConfigPath. Used to detect when
+// a recursive/subtree write targets an ancestor of protected harness configs
+// (e.g. $HOME, ~/.config, ~/.claude, ~/.gemini, ~/.codex, /).
+func ProtectedConfigRoots(home string, getenv func(string) string) []string {
+	var roots []string
+	add := func(p string) {
+		if p != "" {
+			roots = append(roots, filepath.Clean(p))
+		}
+	}
+	if home != "" {
+		add(filepath.Join(home, ".claude.json"))
+		add(filepath.Join(home, ".claude"))
+		add(filepath.Join(home, ".cursor"))
+		add(filepath.Join(home, ".cursor", "hooks.json"))
+		geminiDir := filepath.Join(home, ".gemini")
+		for _, sub := range []string{
+			"settings.json", "mcp_config.json", "hooks", "plugins", "extensions", "policies",
+			"antigravity", filepath.Join("config", "hooks.json"), filepath.Join("config", "settings.json"),
+			filepath.Join("config", "hooks"),
+		} {
+			add(filepath.Join(geminiDir, sub))
+		}
+		codexDir := filepath.Join(home, ".codex")
+		if getenv != nil {
+			if d := strings.TrimSpace(getenv("CODEX_HOME")); d != "" {
+				codexDir = filepath.Clean(d)
+			}
+		}
+		add(codexDir)
+	}
+	if d := opencodeConfigDir(home, getenv); d != "" {
+		add(d)
+	}
+	if getenv != nil {
+		for _, envKey := range []string{
+			"CLAUDE_CONFIG_DIR", "CODEX_HOME",
+			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS",
+		} {
+			if v := strings.TrimSpace(getenv(envKey)); v != "" {
+				add(v)
+			}
+		}
+	}
+	for _, a := range All() {
+		if cfg := a.ConfigPath(home, getenv); cfg != "" {
+			add(cfg)
+		}
+	}
+	return roots
+}
+
 func withinDir(dir, p string) bool {
 	if dir == "" {
 		return false

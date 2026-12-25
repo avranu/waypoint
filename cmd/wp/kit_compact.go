@@ -165,11 +165,17 @@ func mergeCompact(raw []byte, plan kitPlan) ([]byte, error) {
 		if err := json.Unmarshal(raw, &top); err != nil {
 			return nil, fmt.Errorf("settings.local.json isn't JSON: %w", err)
 		}
+		if top == nil {
+			top = map[string]json.RawMessage{}
+		}
 	}
 	models := map[string]map[string]json.RawMessage{}
 	if cur, ok := top["modelSettings"]; ok {
 		if err := json.Unmarshal(cur, &models); err != nil {
 			return nil, fmt.Errorf("settings.local.json modelSettings isn't an object of objects: %w", err)
+		}
+		if models == nil {
+			models = map[string]map[string]json.RawMessage{}
 		}
 	}
 	for _, a := range acts {

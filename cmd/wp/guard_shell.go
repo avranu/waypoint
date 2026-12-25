@@ -7,7 +7,11 @@ import trscript "git.jmann.me/claude/waypoint/internal/transcript"
 type guardCmd = trscript.ShellCmd
 type guardGroup = trscript.ShellGroup
 
-const subPlaceholder = trscript.ShellSubPlaceholder
+const (
+	subPlaceholder = trscript.ShellSubPlaceholder
+	subOut         = trscript.ShellSubOut
+	subHeredoc     = trscript.ShellSubHeredoc
+)
 
 func parseShell(s string) []*guardCmd { return trscript.ParseShell(s) }
 

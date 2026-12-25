@@ -159,6 +159,19 @@ func claudeHome() string {
 	return ""
 }
 
+func resolvedGuardEnv(k string) string {
+	v := os.Getenv(k)
+	if v == "" {
+		return ""
+	}
+	switch k {
+	case "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME",
+		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS":
+		return realPath(v)
+	}
+	return v
+}
+
 // loosensGuard: p is a file that would loosen the guard: any harness's
 // settings, hooks, commands, agents, skills or plugins file.
 func loosensGuard(p string) bool {
@@ -173,19 +186,7 @@ func loosensGuard(p string) bool {
 	if home != "" {
 		resolvedHome = realPath(home)
 	}
-	resolvedEnv := func(k string) string {
-		v := os.Getenv(k)
-		if v == "" {
-			return ""
-		}
-		switch k {
-		case "CLAUDE_CONFIG_DIR", "CODEX_HOME",
-			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS":
-			return realPath(v)
-		}
-		return v
-	}
-	if harness.IsProtectedConfigPath(p, resolvedHome, resolvedEnv) {
+	if harness.IsProtectedConfigPath(p, resolvedHome, resolvedGuardEnv) {
 		return true
 	}
 	for _, a := range harness.All() {
@@ -207,7 +208,7 @@ func isWaypointState(p string) bool {
 	if abs, err := filepath.Abs(d); err == nil {
 		d = abs
 	}
-	for _, f := range []string{"state.json", pauseFile, "guard_trips.json", toolAccessFile} {
+	for _, f := range []string{"state.json", pauseFile, "guard_trips.json", "guard.log", "guard.log.1", "config.json", toolAccessFile} {
 		if p == realPath(filepath.Join(d, f)) {
 			return true
 		}
@@ -247,6 +248,70 @@ func isProtectedGuardDir(dir string) bool {
 // Waypoint's local state files (WP-2182).
 func isWaypointStateDir(dir string) bool {
 	return isWaypointState(filepath.Join(dir, "state.json"))
+}
+
+// containsProtectedGuardPath reports whether p is equal to or an ancestor of
+// any user-global protected harness config file or directory (such as $HOME,
+// ~/.config, ~/.claude, ~/.gemini, ~/.codex, ~/.cursor, or /). Used for
+// recursive/subtree directory operations (rm -r, cp -r, tar -x, unzip, mv,
+// kustomize localize/cfg/fn) that can delete or overwrite nested protected
+// paths beneath p without blocking single-file writes in $HOME.
+func containsProtectedGuardPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	home, _ := os.UserHomeDir()
+	for _, root := range harness.ProtectedConfigRoots(home, os.Getenv) {
+		if within(p, root) {
+			return true
+		}
+		if r := realPath(root); r != root && within(p, r) {
+			return true
+		}
+	}
+	if home != "" {
+		if rh := realPath(home); rh != home {
+			for _, root := range harness.ProtectedConfigRoots(rh, resolvedGuardEnv) {
+				if within(p, root) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// containsWaypointState reports whether p is equal to or an ancestor of
+// Waypoint's config/state directory (e.g. ~/.config/waypoint, ~/.config, ~, /).
+func containsWaypointState(p string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	d, err := configDir()
+	if err != nil || d == "" {
+		return false
+	}
+	if abs, err := filepath.Abs(d); err == nil {
+		d = abs
+	}
+	return within(p, filepath.Clean(d)) || within(p, realPath(d))
+}
+
+// containsHostPath reports whether p is equal to or an ancestor of a protected
+// host system directory (e.g. /, /var, /etc, /usr, /opt, /var/lib).
+func containsHostPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	for _, d := range hostDirs {
+		if within(p, d) {
+			return true
+		}
+	}
+	return false
 }
 
 // Limits on tracked shell variables and expansion work so adversarial
@@ -430,6 +495,11 @@ func expandShellVarsOne(raw, home string, vars map[string]string, stripUnknown b
 			}
 			name, rest := inner[:k], inner[k:]
 			if name != "" {
+				if strings.HasPrefix(rest, "[") {
+					if closeIdx := strings.IndexByte(rest, ']'); closeIdx >= 0 {
+						rest = rest[closeIdx+1:]
+					}
+				}
 				val, ok := lookup(name)
 				switch {
 				case rest == "":
@@ -2066,13 +2136,22 @@ func (s guardSite) confined(p string) bool {
 			}
 		}
 	}
-	// Antigravity agents write conversation plans/tasks under brain/ artifacts.
+	// Antigravity agents write conversation plans/tasks/scratch under brain/ artifacts.
 	agyRoots := []string{
-		os.Getenv("ANTIGRAVITY_APP_DATA_DIR"),
-		os.Getenv("ANTIGRAVITY_APPDATA_DIR"),
+		strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")),
+		strings.TrimSpace(os.Getenv("ANTIGRAVITY_APPDATA_DIR")),
 	}
 	if s.home != "" {
-		agyRoots = append(agyRoots, filepath.Join(s.home, ".gemini", "antigravity"))
+		for _, sub := range []string{"antigravity", "antigravity-cli", "antigravity-ide"} {
+			agyRoots = append(agyRoots, filepath.Join(s.home, ".gemini", sub))
+		}
+		// T3 Code hosts Antigravity ACP artifacts under ~/.t3/userdata/providers/antigravity/<id>/antigravity-acp/brain/.
+		if rel, ok := strings.CutPrefix(p, realPath(filepath.Join(s.home, ".t3", "userdata", "providers", "antigravity"))+"/"); ok {
+			parts := strings.Split(rel, "/")
+			if len(parts) >= 4 && parts[0] != "" && parts[1] == "antigravity-acp" && parts[2] == "brain" {
+				return true
+			}
+		}
 	}
 	for _, root := range agyRoots {
 		if root == "" {

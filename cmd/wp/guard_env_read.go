@@ -73,17 +73,21 @@ var (
 )
 
 // methodHeader: a header that asks the server to treat the request as
-// another method (X-HTTP-Method-Override and its kin), or headers read from
-// a file the guard can't see.
+// another method (X-HTTP-Method-Override and its kin), headers read from
+// a file the guard can't see, or a header name built from shell expansion
+// that could produce either (values after ":" may still carry $TOKEN).
 func methodHeader(h string) bool {
 	name, _, _ := strings.Cut(h, ":")
-	return strings.HasPrefix(h, "@") || strings.Contains(strings.ToLower(name), "method")
+	return strings.HasPrefix(h, "@") || strings.Contains(strings.ToLower(name), "method") ||
+		strings.Contains(name, "$") || strings.Contains(name, subPlaceholder)
 }
 
 // writeOutFormat: a curl --write-out format that writes a file (%output{},
-// curl 8.3 and later) or is read from one, where it could (@file).
+// curl 8.3 and later), is read from one (@file), or expands shell variables
+// that could produce either.
 func writeOutFormat(v string) bool {
-	return strings.HasPrefix(v, "@") || strings.Contains(strings.ToLower(v), "%output")
+	return strings.HasPrefix(v, "@") || strings.Contains(strings.ToLower(v), "%output") ||
+		strings.Contains(v, "$") || strings.Contains(v, subPlaceholder)
 }
 
 // dataFileArg: a curl -d/--data/--data-ascii value that reads from a file or
@@ -226,7 +230,7 @@ func envChange(name string, args []string) string {
 			}
 			switch {
 			case item[i] == '=' && next == '=' && (i+2 >= len(item) || (item[i+2] != '@' && item[i+2] != '$' && !strings.HasPrefix(item[i+2:], subPlaceholder))):
-			case item[i] == ':' && next != '=' && next != '@' && !methodHeader(item):
+			case item[i] == ':' && next != '=' && next != '@' && next != '$' && !strings.HasPrefix(item[i+1:], subPlaceholder) && !methodHeader(item):
 			default:
 				return item
 			}

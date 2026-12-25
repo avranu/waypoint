@@ -112,12 +112,12 @@ or a time (UTC); --since defaults to 24h. --by groups them (default task);
 }
 
 // quotaGuardCmd is the control for the quota guard; bare, it reads like
-// wp report usage guard.
+// wp report usage guard, and `wp guard stats` summarizes local guard.log entries.
 var quotaGuardCmd = &command{
 	name: "guard", group: "Tasks", args: usageGuardCmd.args,
-	summary: "show the quota guard, or change or lift its hold on automation",
+	summary: "show the quota guard, change or lift its hold, or summarize local guard.log stats",
 	run:     cmdUsageGuard,
-	subs:    []*command{usageGuardSetCmd, usageGuardLiftCmd},
+	subs:    []*command{usageGuardSetCmd, usageGuardLiftCmd, guardStatsCmd},
 }
 
 // reportSubjects is each report's behavior topics, in the order wp report
@@ -140,8 +140,8 @@ func init() {
 	reportBehaviorCmd.subs = []*command{usageCLICmd, usageRiskyCmd, usageStalledCmd, usageWarmCmd, usageCompactCmd,
 		usageDelegationCmd, usageSubagentsCmd, usageSuggestCmd, usageGoalContextCmd, usageFactsCmd, usageAlignmentCmd}
 	usageTranscriptCmd.group = "Tasks"
-	quotaGuardCmd.about = usageGuardCmd.about
-	quotaGuardCmd.examples = []string{"wp guard", "wp guard set --churn 40 --session 150", "wp guard lift --for 6h"}
+	quotaGuardCmd.about = usageGuardCmd.about + "\n\nUse `wp guard stats` to summarize local claude-guard denials from guard.log."
+	quotaGuardCmd.examples = []string{"wp guard", "wp guard set --churn 40 --session 150", "wp guard lift --for 6h", "wp guard stats --days 7"}
 	usageGuardCmd.examples = []string{"wp report usage guard", "wp report usage guard --now --hours", "wp report usage guard --days 30"}
 	// The reports that take a window take it as --since or as --days.
 	windowed := []*command{reportUsageCmd, reportAICmd, reportHealthCmd, reportRequestsCmd, usageGuardCmd, quotaGuardCmd, activityCmd, qualityEscapesCmd, qualityReviewsCmd,
