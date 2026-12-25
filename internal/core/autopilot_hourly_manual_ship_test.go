@@ -418,6 +418,28 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		if ra2, _ := a2.roundAuditRow(a2.newestRoundID()); ra2.id != 0 {
 			t.Fatalf("untouched autopilot session with withheld non-human prompt bypassed hourly pause: %+v", ra2)
 		}
+
+		// Case 3 (Round 2): late born.next_session binding after putStep recorded
+		// owned=0 must still engage autopilot's runaway pause once autopilotOwns
+		// becomes true for the untouched session.
+		a3, _, _ := firstEnv(t)
+		a3.personsOwn() // born.next_session not bound yet when putStep runs
+		task3 := a3.issue(a3.admin, IssueInput{Project: a3.p.Key, Title: "Late bind ship", Agent: "claude"})
+		if _, err := a3.s.AgentTake(a3.ctx, a3.ag, task3.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res3, err := a3.ship(task3.Key, ShipAuto); err != nil || res3.Held == "" {
+			t.Fatalf("ship = %+v, %v", res3, err)
+		}
+		if st3 := a3.step(); !st3.owned.Valid || st3.owned.Int64 != 0 {
+			t.Fatalf("expected owned=0 before late bind, got %+v", st3.owned)
+		}
+		a3.autopilotStarted(a3.session) // late bind of born.next_session while untouched
+		seedClaudeOverHourly(a3)
+		a3.tick(time.Second)
+		if ra3, _ := a3.roundAuditRow(a3.newestRoundID()); ra3.id != 0 {
+			t.Fatalf("late-bound untouched autopilot session bypassed hourly pause: %+v", ra3)
+		}
 	})
 }
 

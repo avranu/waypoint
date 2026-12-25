@@ -952,7 +952,7 @@ func (s *Service) putStep(ctx context.Context, t *tx, x *AgentSession, projectID
 			created_at = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.created_at ELSE excluded.created_at END,
 			next_issue = NULL, job_id = NULL, stage_run_id = NULL,
 			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END,
-			owned = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.owned ELSE excluded.owned END
+			owned = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN coalesce(autopilot_steps.owned, excluded.owned) ELSE excluded.owned END
 		WHERE autopilot_steps.state != 'starting'`,
 		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review, owned)
 	return err
@@ -1609,8 +1609,8 @@ func (s *Service) autopilotHoldsRunaway(ctx context.Context, st *stepRow, x *Age
 	if st != nil && st.asked {
 		return true
 	}
-	if st != nil && st.owned.Valid {
-		return st.owned.Int64 != 0
+	if st != nil && st.owned.Valid && st.owned.Int64 != 0 {
+		return true
 	}
 	if x == nil || x.ID == 0 {
 		return true
