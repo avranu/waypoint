@@ -25,11 +25,14 @@ import (
 // each sub-agent by its own model. The unattended guard (guard.go) is separate
 // and comes after; WP_GUARD doesn't turn this off.
 //
-// It is a rule at the hook, not a sandbox: a shell command is read the way the
-// guard reads it, so what a script or a program does inside isn't seen. The
-// same goes for this machine's copy of the policy. The plain ways to change it
-// are refused with a reason; any other way leaves a copy whose checksum is
-// wrong, and the next call asks the server for the policy again.
+// It is a guardrail at the hook, not a same-UID kernel sandbox: a shell
+// command is read the way the guard reads it, so what a script or program does
+// inside isn't seen (for a hard boundary, keep keys off the machine or run in
+// a Contained sandbox). The same goes for this machine's copy of the policy:
+// plain writes to it or to harness hook configs are refused with a reason, and
+// its SHA-256 checksum catches corruption or naive edits (triggering a server
+// re-fetch, or failing closed while offline), though it is not a cryptographic
+// signature against a hostile same-UID process.
 
 // toolAccessFile is this machine's copy of the policy. It doesn't expire: with
 // the server away the last answer stands, and before the first one Waypoint's
@@ -41,6 +44,9 @@ const toolAccessFile = "tool-access.json"
 type toolPolicyCopy struct {
 	Sum    string          `json:"sum"`
 	Policy json.RawMessage `json:"policy"`
+	// StandIn is when the defaults were saved because the server gave no
+	// answer. Such a copy is asked for again every toolPolicyRetry.
+	StandIn *time.Time `json:"stand_in,omitempty"`
 }
 
 func toolPolicySum(raw json.RawMessage) string {
@@ -52,8 +58,12 @@ func toolPolicySum(raw json.RawMessage) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// errToolPolicyStandIn is a copy that is only the defaults, due to be asked for.
+var errToolPolicyStandIn = errors.New("it is only the defaults")
+
 // loadToolPolicy reads this machine's copy of the policy. The error is
-// os.ErrNotExist when there is none, and another when it isn't as wp wrote it.
+// os.ErrNotExist when there is none, errToolPolicyStandIn when it is time to
+// ask the server for the real one, and another when it isn't as wp wrote it.
 func (c *cli) loadToolPolicy() (toolaccess.Policy, error) {
 	var p toolaccess.Policy
 	b, err := os.ReadFile(filepath.Join(c.dir, toolAccessFile))
@@ -73,12 +83,21 @@ func (c *cli) loadToolPolicy() (toolaccess.Policy, error) {
 	if len(p.Tools) == 0 {
 		return p, errors.New("it has no tools")
 	}
+	if file.StandIn != nil {
+		if age := time.Since(*file.StandIn); age < 0 || age >= toolPolicyRetry {
+			return p, errToolPolicyStandIn
+		}
+	}
 	return p, nil
 }
 
 // toolPolicyWait is how long a call waits for the server when this machine's
 // copy of the policy can't be used.
 const toolPolicyWait = 3 * time.Second
+
+// toolPolicyRetry is how often a call asks for the policy while this machine
+// has only ever had the defaults.
+const toolPolicyRetry = time.Minute
 
 // restoreToolPolicy replaces a copy that is missing or damaged with the
 // server's policy. With the server away, a missing one becomes the defaults
@@ -94,11 +113,12 @@ func (c *cli) restoreToolPolicy(bad error) (toolaccess.Policy, error) {
 			}
 		}
 	}
-	if !errors.Is(bad, os.ErrNotExist) {
+	if !errors.Is(bad, os.ErrNotExist) && !errors.Is(bad, errToolPolicyStandIn) {
 		return toolaccess.Policy{}, bad
 	}
 	p := toolaccess.Resolve(toolaccess.Settings{})
-	c.writeToolPolicy(p)
+	now := time.Now()
+	c.writeToolPolicyFile(p, &now)
 	return p, nil
 }
 
@@ -116,7 +136,9 @@ func (c *cli) saveToolPolicy(raw json.RawMessage) {
 // stands for.
 func (c *cli) syncToolPolicy(v toolaccess.View) { c.writeToolPolicy(v.Policy()) }
 
-func (c *cli) writeToolPolicy(p toolaccess.Policy) {
+func (c *cli) writeToolPolicy(p toolaccess.Policy) { c.writeToolPolicyFile(p, nil) }
+
+func (c *cli) writeToolPolicyFile(p toolaccess.Policy, standIn *time.Time) {
 	if c.dir == "" || len(p.Tools) == 0 {
 		return
 	}
@@ -124,12 +146,14 @@ func (c *cli) writeToolPolicy(p toolaccess.Policy) {
 	if err != nil {
 		return
 	}
-	if cur, err := c.loadToolPolicy(); err == nil {
-		if b, err := json.Marshal(cur); err == nil && bytes.Equal(b, raw) {
+	next := toolPolicyCopy{Sum: toolPolicySum(raw), Policy: raw, StandIn: standIn}
+	if b, err := os.ReadFile(filepath.Join(c.dir, toolAccessFile)); err == nil && standIn == nil {
+		var cur toolPolicyCopy
+		if json.Unmarshal(b, &cur) == nil && cur.StandIn == nil && cur.Sum == next.Sum && toolPolicySum(cur.Policy) == next.Sum {
 			return
 		}
 	}
-	_ = writeJSON(filepath.Join(c.dir, toolAccessFile), toolPolicyCopy{Sum: toolPolicySum(raw), Policy: raw})
+	_ = writeJSON(filepath.Join(c.dir, toolAccessFile), next)
 }
 
 // toolAccess judges one session's calls.
@@ -138,10 +162,23 @@ type toolAccess struct {
 	policyErr error
 	file      string // this machine's copy of it
 	caller    func() (model, effort string)
+	// unguarded: an unattended session in a harness where the guard doesn't
+	// run, so the policy's autopilot switch is judged here.
+	unguarded bool
+	// guardCoversHooks: the unattended guard is active in deny mode on this
+	// harness and will refuse edits to harness hook configs with ruleGuard.
+	guardCoversHooks bool
 }
 
 func (c *cli) toolAccessFor(in hookEventInput) *toolAccess {
 	a := &toolAccess{caller: sync.OnceValues(func() (string, string) { return c.callingModel(in) })}
+	h := harness.ByName(in.Harness)
+	toolOnly := h != nil && h.Caps().ToolAccessOnly
+	if toolOnly {
+		a.unguarded = c.guardActive(in.SessionID)
+	} else {
+		a.guardCoversHooks = guardMode() == "deny" && c.guardActive(in.SessionID)
+	}
 	if c.dir == "" {
 		a.policy = toolaccess.Resolve(toolaccess.Settings{})
 		return a
@@ -211,6 +248,12 @@ func withRecorded(model, effort, m, e string) (string, string) {
 
 // use is a refusal if the caller may not use t.
 func (a *toolAccess) use(t *toolaccess.ToolPolicy, what string) *guardHit {
+	if t != nil && a.unguarded && t.Unattended && !t.Autopilot {
+		h := hit(ruleAccess, "using "+t.ID+" in autopilot", what)
+		h.text = fmt.Sprintf("Waypoint tool access: %s (`%s`) is turned off for unattended sessions. This is the person's setting, so don't look for another way to do it: "+
+			"file `wp request run \"<the command>\" -d \"why\"` for a person to run it, or go on without it.", t.Label, cut(what, 120))
+		return h
+	}
 	if t == nil || !t.Limited() {
 		return nil
 	}
@@ -807,12 +850,21 @@ func (g *guard) accessAssign(name, val string) *guardHit {
 }
 
 // namesPolicy: raw, a path as the shell or a tool has it, is this machine's
-// copy of the policy or the directory it is in.
+// copy of the policy, the directory it is in, or a harness hook config file
+// (editing hook settings would disable tool access without running
+// `wp hook ... --uninstall`).
 func (g *guard) namesPolicy(raw string) bool {
-	if g.access == nil || g.access.file == "" || raw == "" {
+	if g.access == nil || raw == "" {
 		return false
 	}
-	policy := realPath(g.access.file)
+	policy := ""
+	if g.access.file != "" {
+		policy = realPath(g.access.file)
+	}
+	var hookFiles []string
+	if !g.access.guardCoversHooks {
+		hookFiles = harnessHookConfigFiles()
+	}
 	exps := g.expandPaths(raw, false)
 	if len(exps) == 0 {
 		exps = []string{raw}
@@ -823,23 +875,56 @@ func (g *guard) namesPolicy(raw string) bool {
 		}
 		if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) || g.lost && !path.IsAbs(exp) {
 			// Somewhere unknown: only the name can say.
-			if path.Base(exp) == toolAccessFile {
+			if policy != "" && path.Base(exp) == toolAccessFile {
 				return true
 			}
 			continue
 		}
 		p := g.site.resolveLiteral(g.dir, exp)
-		if ok, _ := path.Match(p, policy); ok || p == policy || p == filepath.Dir(policy) {
-			return true
+		if policy != "" {
+			if ok, _ := path.Match(p, policy); ok || p == policy || p == filepath.Dir(policy) {
+				return true
+			}
+		}
+		for _, hf := range hookFiles {
+			if ok, _ := path.Match(p, hf); ok || p == hf {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// accessReaders may name the policy file: they don't write it.
+// harnessHookConfigFiles returns the resolved hook config file paths for all
+// supported harnesses (e.g. ~/.claude/settings.json, ~/.cursor/hooks.json,
+// ~/.config/opencode/plugins/waypoint.js), excluding project-local dirs and
+// non-hook customization folders like skills or commands.
+func harnessHookConfigFiles() []string {
+	home, _ := harnessHomeFn()
+	var out []string
+	for _, a := range harness.All() {
+		if cfg := a.ConfigPath(home, os.Getenv); cfg != "" {
+			r := realPath(cfg)
+			if !slices.Contains(out, r) {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
+}
+
+// accessReaders may name the policy or hook config files: they don't write them.
 var accessReaders = map[string]bool{"cat": true, "less": true, "head": true, "tail": true, "jq": true, "grep": true, "rg": true, "ls": true,
-	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "git": true, "echo": true, "printf": true, "wp": true,
+	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "echo": true, "printf": true, "wp": true,
 	"sha256sum": true, "md5sum": true, "nl": true, "bat": true, "test": true, "[": true, "[[": true}
+
+// gitReadOnlySubcommands are git subcommands that never write arbitrary paths
+// named in their arguments (unlike apply, archive -o, config -f, checkout, rm).
+var gitReadOnlySubcommands = map[string]bool{
+	"status": true, "diff": true, "log": true, "show": true, "blame": true, "grep": true,
+	"rev-parse": true, "ls-files": true, "branch": true, "tag": true, "describe": true,
+	"shortlog": true, "reflog": true, "cat-file": true, "for-each-ref": true,
+}
 
 // onlyReads: name with args changes no file it names.
 func onlyReads(name string, args []string) bool {
@@ -853,8 +938,33 @@ func onlyReads(name string, args []string) bool {
 		return !writes("-i", "--in-place")
 	case "find":
 		return !writes("-delete", "-exec", "-ok", "-fprint", "-fls")
+	case "git":
+		sub := gitSubcommand(args)
+		return sub != "" && gitReadOnlySubcommands[sub] && !writes("-o", "--output")
 	}
 	return accessReaders[name]
+}
+
+// gitSubcommand finds the git subcommand name, skipping leading global flags.
+func gitSubcommand(args []string) string {
+	valFlags := map[string]bool{
+		"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
+		"--namespace": true, "--super-prefix": true, "--config-env": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return ""
+		}
+		if strings.HasPrefix(a, "-") {
+			if valFlags[a] {
+				i++
+			}
+			continue
+		}
+		return a
+	}
+	return ""
 }
 
 // accessHit judges running name with args.

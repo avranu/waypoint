@@ -487,6 +487,18 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				return
 			}
 		}
+		if caps.ToolAccessOnly {
+			if in.ToolName == "" { // a payload whose form changed can't be judged
+				rep.Decision, rep.Reason = "deny", "Waypoint tool access: this call names no tool, so it can't be checked. This wp may be too old for this "+adapter.Label()+"."
+				writeAdapterReply(stdout, adapter, rep)
+				return
+			}
+			denied, post, _ := evalToolAccess(c, in)
+			denied.RawEvent = in.RawEvent
+			writeAdapterReply(stdout, adapter, denied)
+			runPostWrite(post, func() { c.refreshHarnessHooks(adapter) })
+			return
+		}
 		// PreToolUse matches "*" on Antigravity so read-only jobs reach every
 		// tool; in normal sessions, unwatched tools fast-path to silence.
 		watched := preToolWatched(in.ToolName)

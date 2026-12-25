@@ -514,6 +514,7 @@ func TestToolPolicyChangedCopyIsNotTrusted(t *testing.T) {
 	never := toolaccess.Settings{Levels: map[string]map[string]toolaccess.Level{"web": {"haiku": toolaccess.Never}}}
 	up, asked := true, 0
 	h.policyServer(never, &up, &asked)
+	h.policy(func(s *toolaccess.Settings) { *s = never })
 	web := func() string { return h.call("claude-haiku-5-5", "", "WebFetch", map[string]any{}) }
 	other := func() string { return h.bash("claude-haiku-5-5", "", "go test ./...") }
 

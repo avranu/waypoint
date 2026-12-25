@@ -88,11 +88,11 @@ func (c *cli) noWaitHookNotice(so shipOpts, canWait bool) string {
 		return ""
 	}
 	a := harness.ByName(spec.Name)
-	if a == nil || !a.Caps().Hooks {
+	if a == nil || !a.Caps().Hooks || a.Caps().ToolAccessOnly {
 		if canWait {
-			return fmt.Sprintf("Notice: --no-wait skips waiting, and %s has no Waypoint hooks to deliver review findings to an idle session; omit --no-wait so wp ship waits and prints findings here.", spec.Label)
+			return fmt.Sprintf("Notice: --no-wait skips waiting, and %s has no Waypoint hook that delivers review findings to an idle session; omit --no-wait so wp ship waits and prints findings here.", spec.Label)
 		}
-		return fmt.Sprintf("Notice: %s has no Waypoint hooks to deliver review findings or CI failures to an idle session.", spec.Label)
+		return fmt.Sprintf("Notice: %s has no Waypoint hook that delivers review findings or CI failures to an idle session.", spec.Label)
 	}
 	home, _ := os.UserHomeDir()
 	path := a.ConfigPath(home, os.Getenv)

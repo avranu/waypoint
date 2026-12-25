@@ -225,11 +225,12 @@ func (g *guard) plainJump(sc argScan) bool {
 }
 
 func (g *guard) plainSCP(args []string, open []bool) bool {
-	// scp takes no option after "--" or the first file.
+	// scp takes no option after "--" or the first operand (including bare "-").
 	n := 0
 	optEnd := 0
-	for n < len(args) && strings.HasPrefix(args[n], "-") {
-		if args[n] == "--" {
+	for n < len(args) {
+		a := args[n]
+		if a == "--" {
 			if open[n] {
 				return false
 			}
@@ -237,7 +238,22 @@ func (g *guard) plainSCP(args []string, open []bool) bool {
 			n++
 			break
 		}
-		if j := strings.IndexAny(args[n][1:], scpValShort); j >= 0 && j == len(args[n])-2 {
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		if strings.HasPrefix(a, "--") {
+			return false
+		}
+		takesVal := false
+		for j := 1; j < len(a); j++ {
+			if strings.IndexByte(scpValShort, a[j]) >= 0 {
+				if j == len(a)-1 {
+					takesVal = true
+				}
+				break
+			}
+		}
+		if takesVal {
 			n++
 		}
 		n++
@@ -255,7 +271,7 @@ func (g *guard) plainRsync(args []string, open []bool) bool {
 	var placesOpen []bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--" {
+		if a == "--" || a == "-" {
 			return false
 		}
 		if !strings.HasPrefix(a, "-") {

@@ -20,6 +20,10 @@ func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string
 		return normalizeGeminiTool(rawTool, rawArgs)
 	case "codex":
 		return normalizeCodexTool(rawTool, rawArgs)
+	case "opencode":
+		return normalizeOpencodeTool(rawTool, rawArgs)
+	case "cursor":
+		return normalizeCursorTool(rawTool, rawArgs)
 	default:
 		return rawTool, rawArgs
 	}

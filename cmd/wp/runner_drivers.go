@@ -1382,6 +1382,9 @@ func opencodeOutOfUsage(line []byte) error {
 var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits", "no_model_at_bar", "nothing at the quality bar"}
 
 func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, path, work string) (*cliDriver, error) {
+	if err := toolAccessHook("opencode", in); err != nil {
+		return nil, err
+	}
 	flags := p.opencodeFlags(ctx, path)
 	args := []string{"run"}
 	if flags.standalone {
@@ -1737,6 +1740,9 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return nil, fmt.Errorf("can't limit cursor-agent to reading: %w", err)
 		}
 	}
+	if err := toolAccessHook("cursor", in); err != nil {
+		return nil, err
+	}
 	args := []string{"-p", "--output-format", "stream-json", "--trust"}
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
@@ -1912,6 +1918,33 @@ var agyReadGuard = func() error {
 		return errors.New("wp's Antigravity hooks, which keep it from writing, aren't installed or are out of date: run wp hook antigravity")
 	case !harness.AntigravityHookEnabled(path):
 		return errors.New("wp's Antigravity hooks are disabled in " + path + ": enable them or run wp hook antigravity")
+	}
+	return nil
+}
+
+// toolAccessHook puts in place the hook by which a job on this harness obeys
+// the person's tool access (WP-2808). A job with tools doesn't run without it.
+func toolAccessHook(name string, in agentJob) error {
+	if in.NoTools {
+		return nil
+	}
+	home, err := harnessHomeFn()
+	if err != nil {
+		return err
+	}
+	a := harness.ByName(name)
+	path, opts := a.ConfigPath(home, os.Getenv), harness.InstallOpts{Exe: hookExe()}
+	if opts.Exe == "wp" || throwawayBuild(opts.Exe) { // a test build doesn't take over a hook that is there
+		if res, err := a.Install(path, harness.InstallOpts{Exe: opts.Exe, DryRun: true}); err == nil && res.Present {
+			return nil
+		}
+	}
+	res, err := a.Install(path, opts)
+	if err != nil {
+		return fmt.Errorf("can't run a job in %s without wp's tool-access hook (wp hook %s): %w", a.Label(), name, err)
+	}
+	if res.Changed {
+		fmt.Fprintf(os.Stderr, "installed wp's tool-access hook for %s in %s\n", a.Label(), res.Path)
 	}
 	return nil
 }

@@ -384,6 +384,8 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 			return p
 		}
 		return codexTranscriptOfSession(sessionID)
+	case "cursor":
+		return cursorChatOfSession(sessionID)
 	}
 	return ""
 }
@@ -413,6 +415,8 @@ func resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath string, la
 			} else {
 				model, effort = codexTranscriptModel(p)
 			}
+		case "cursor":
+			model = cursorChatModel(p)
 		default:
 			return "", ""
 		}

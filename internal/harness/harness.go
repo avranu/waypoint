@@ -108,11 +108,15 @@ type Capabilities struct {
 	// stop. Harnesses without it (Antigravity) only support decision+reason
 	// when continuing, and receive tool-time warnings via DeferredContextHook.
 	StopSystemMessage bool
+	// ToolAccessOnly reports that Waypoint only asks this harness's hook whether
+	// the calling model may use a tool: it installs no other hook there, and the
+	// guard, hints and session reports don't run.
+	ToolAccessOnly bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.
 type Event struct {
-	Harness         string // canonical harness name: claude, antigravity, gemini-cli, codex
+	Harness         string // canonical harness name: claude, antigravity, gemini-cli, codex, opencode, cursor
 	Event           string // canonical event name (EventSessionStart, ...)
 	RawEvent        string // wire event name as sent by the harness
 	SessionID       string
@@ -555,6 +559,8 @@ var (
 		antigravityAdapter{},
 		geminiAdapter{},
 		codexAdapter{},
+		opencodeAdapter{},
+		cursorAdapter{},
 	}
 
 	envSpecs = []EnvSpec{
@@ -850,7 +856,7 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 		if p == filepath.Join(home, ".cursor", "hooks.json") {
 			return true
 		}
-		if withinDir(filepath.Join(home, ".config", "opencode"), p) {
+		if d := opencodeConfigDir(home, getenv); d != "" && withinDir(d, p) {
 			return true
 		}
 	}
@@ -925,22 +931,26 @@ func configTarget(path string) string {
 // writing the update, so the update was not written.
 var errConfigChanged = errors.New("changed while wp was updating it, so it was left alone; run the command again")
 
-// writeJSONFile replaces path with v, atomically. prev is the content Install
+// writeJSONFile is writeConfigFile for v as JSON.
+func writeJSONFile(path string, v any, prev []byte) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeConfigFile(path, append(b, '\n'), prev)
+}
+
+// writeConfigFile replaces path with b, atomically. prev is the content Install
 // read (nil when the file did not exist); if the file no longer holds it, a
 // concurrent save would be lost, so nothing is written. The check runs just
 // before the rename, with the new content already on disk, but it isn't a
 // lock: the harnesses save these files without taking one, so a save that
 // lands between the check and the rename is still replaced.
-func writeJSONFile(path string, v any, prev []byte) error {
+func writeConfigFile(path string, b, prev []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
 	f, err := os.CreateTemp(dir, ".wp-hook-*.tmp")
 	if err != nil {
 		return err

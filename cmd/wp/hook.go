@@ -124,9 +124,9 @@ func isOurClaudeHookCommand(cmd string) bool {
 }
 
 var hookCmd = &command{
-	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|all [--uninstall]",
+	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|opencode|cursor|all [--uninstall]",
 	summary:  "install coding-agent hooks for Waypoint",
-	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook all", "wp hook antigravity --uninstall"},
+	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook opencode", "wp hook cursor", "wp hook all", "wp hook antigravity --uninstall"},
 }
 
 func init() {
@@ -237,6 +237,23 @@ newly installed or updated hooks with /hooks before they run, so wp does not
 rewrite Codex hooks automatically in the background.`,
 			examples: []string{"wp hook codex", "wp hook codex --uninstall"},
 			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "codex", args) }},
+		{name: "opencode", args: "[--uninstall]",
+			summary: "install the OpenCode plugin that applies tool access",
+			about: `Writes a plugin, plugins/waypoint.js in OpenCode's config folder, that asks wp
+before every tool call whether the calling model may use the tool (Settings →
+Tool access). It does only that: no session reports, guidance or guards. A
+check that can't run refuses the call. OpenCode loads plugins when it starts,
+so restart running sessions and servers; one started with --pure loads none.`,
+			examples: []string{"wp hook opencode", "wp hook opencode --uninstall"},
+			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "opencode", args) }},
+		{name: "cursor", aliases: []string{"cursor-agent"}, args: "[--uninstall]",
+			summary: "install the Cursor hook that applies tool access in ~/.cursor/hooks.json",
+			about: `Adds a preToolUse hook to ~/.cursor/hooks.json (preserving your other hooks,
+with a backup) that asks wp before every tool call whether the calling model
+may use the tool (Settings → Tool access). It does only that: no session
+reports, guidance or guards. A check that can't run refuses the call.`,
+			examples: []string{"wp hook cursor", "wp hook cursor --uninstall"},
+			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "cursor", args) }},
 		{name: "all", args: "[--uninstall] [--no-prompts]",
 			summary:  "install (or uninstall) hooks for every coding-agent harness found on this machine",
 			examples: []string{"wp hook all", "wp hook all --uninstall"},
