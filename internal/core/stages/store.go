@@ -796,19 +796,63 @@ func (s *Store) AdvanceStage(ctx context.Context, actor *kernel.Actor, doneStage
 	return advanced, err
 }
 
-// UnbindSession clears session_id on active structured stages for an issue when
-// the session releases the task (2525.1).
+// UnbindSession clears session_id on active or failed structured stages for an
+// issue when the session releases or ends the task (2525.1, WP-2679).
 func (s *Store) UnbindSession(ctx context.Context, actor *kernel.Actor, issueID, sessionID int64) error {
 	if issueID == 0 || sessionID == 0 {
 		return nil
 	}
-	now := s.k.NowMS()
 	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
-			WHERE issue_id = ? AND session_id = ? AND state IN (?, ?, ?)`,
-			now, issueID, sessionID, StateWorking, StateReviewing, StateRevising)
-		return err
+		return s.UnbindSessionTx(ctx, t, issueID, sessionID)
 	})
+}
+
+// UnbindSessionTx clears session_id on active or failed structured stages
+// inside an existing write transaction. Pass issueID=0 to unbind every stage
+// held by sessionID (e.g. on SessionEnd), or sessionID=0 to unbind every stage
+// on issueID (e.g. when stranding a task without a recorded session).
+func (s *Store) UnbindSessionTx(ctx context.Context, t *kernel.Tx, issueID, sessionID int64) error {
+	if issueID == 0 && sessionID == 0 {
+		return nil
+	}
+	now := s.k.NowMS()
+	switch {
+	case issueID > 0 && sessionID > 0:
+		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
+			WHERE issue_id = ? AND session_id = ? AND state IN (?, ?, ?, ?)`,
+			now, issueID, sessionID, StateWorking, StateReviewing, StateRevising, StateFailed)
+		return err
+	case sessionID > 0:
+		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
+			WHERE session_id = ? AND state IN (?, ?, ?, ?)`,
+			now, sessionID, StateWorking, StateReviewing, StateRevising, StateFailed)
+		return err
+	default:
+		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
+			WHERE issue_id = ? AND session_id IS NOT NULL AND state IN (?, ?, ?, ?)`,
+			now, issueID, StateWorking, StateReviewing, StateRevising, StateFailed)
+		return err
+	}
+}
+
+// UnbindLapsedIssueTx clears session_id on working, revising, or failed stages
+// of issueID when its claim lease expires, except when the bound session is
+// actively waiting on its person (state='waiting' seen after waitingCutoff)
+// so permission-prompt sessions keep lapsed-hold protection (WP-2679).
+func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, waitingCutoff int64) error {
+	if issueID == 0 {
+		return nil
+	}
+	now := s.k.NowMS()
+	_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
+		WHERE issue_id = ? AND session_id IS NOT NULL AND state IN (?, ?, ?)
+		  AND NOT EXISTS (
+			SELECT 1 FROM agent_sessions x
+			WHERE x.id = structured_stage_runs.session_id
+			  AND x.ended_at IS NULL AND x.state = 'waiting' AND x.last_seen_at > ?
+		  )`,
+		now, issueID, StateWorking, StateRevising, StateFailed, waitingCutoff)
+	return err
 }
 
 // ActiveStage returns the currently active (working, reviewing, or revising)

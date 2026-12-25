@@ -552,7 +552,7 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 
 	// Only the bound session / claiming agent (or a direct human) may submit an
 	// active stage so another agent cannot consume rounds or hijack session_id.
-	if err := stageHolderErr(actor, iss, cur); err != nil {
+	if err := s.stageHolderErr(ctx, actor, iss, cur); err != nil {
 		return nil, err
 	}
 
@@ -1607,7 +1607,7 @@ func (s *Service) fallbackStageToShipReviewFrom(ctx context.Context, actor *Acto
 		}
 		ship.Worktree = kernel.FirstNonEmpty(ship.Worktree, cur.Worktree)
 		ship.ArtifactRef = kernel.FirstNonEmpty(ship.ArtifactRef, cur.ArtifactRef)
-		if ship.SessionID == nil {
+		if cur.SessionID != nil && *cur.SessionID > 0 && (ship.SessionID == nil || expectedState == stages.StateFailed) {
 			ship.SessionID = cur.SessionID
 		}
 		ship.StartedAt = &now
@@ -2059,7 +2059,7 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
 	if stage.SessionID != nil && *stage.SessionID > 0 {
-		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil && x != nil && x.EndedAt == nil {
+		if x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now); err == nil && x != nil && x.EndedAt == nil && x.State != SessionEnded {
 			return x
 		}
 	}
@@ -2482,9 +2482,132 @@ func isAutoRecoveredBatch(runs []StructuredStageRun) bool {
 	return hasAutoRecovered
 }
 
+// issueClaimLive reports whether iss currently has an active claim held by a
+// live (or session-less) agent. A claim whose lease has expired, or whose
+// latest holding run belongs to a session that has ended (SessionEnd or >=24h
+// silent) with no other live session holding an open run on iss, is not live.
+func (s *Service) issueClaimLive(ctx context.Context, iss *Issue) bool {
+	return s.issueClaimLiveTx(ctx, s.db.R, iss, s.nowMS())
+}
+
+func (s *Service) issueClaimLiveTx(ctx context.Context, q queryer, iss *Issue, now int64) bool {
+	if iss == nil || iss.ClaimedBy == "" {
+		return false
+	}
+	if iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() <= now {
+		return false
+	}
+	var sessID sql.NullInt64
+	var state string
+	var seen int64
+	var endedAt sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT r.session_id, coalesce(x.state, ''), coalesce(x.last_seen_at, 0), x.ended_at
+		FROM agent_runs r LEFT JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.id = (`+holdingRun+`)`, iss.ID, iss.ClaimedBy).Scan(&sessID, &state, &seen, &endedAt)
+	if err != nil || !sessID.Valid {
+		// Fail closed when there is no holding run or no session on record
+		// (e.g. token-only claim, autopilot reservation before session start, or DB error).
+		return true
+	}
+	if state != "" && !endedAt.Valid && sessionState(state, seen, now) != SessionEnded {
+		return true
+	}
+	// The claiming session ended (or is missing). Keep the claim live only if
+	// another live session currently holds an open run on this issue.
+	var otherLive bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.issue_id = ? AND r.ended_at IS NULL AND r.session_id != ?
+		  AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?)`,
+		iss.ID, sessID.Int64, SessionEnded, now-sessionEndedAfter.Milliseconds()).Scan(&otherLive); err != nil {
+		return true
+	}
+	return otherLive
+}
+
+// sessionHoldsIssueRun reports whether sessionID owns the latest holding run
+// (open or paused) for claimedBy on issueID.
+func (s *Service) sessionHoldsIssueRun(ctx context.Context, issueID int64, claimedBy string, sessionID int64) (bool, error) {
+	if issueID == 0 || claimedBy == "" || sessionID <= 0 {
+		return false, nil
+	}
+	var runSess sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT session_id FROM agent_runs WHERE id = (`+holdingRun+`)`, issueID, claimedBy).Scan(&runSess)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return runSess.Valid && runSess.Int64 == sessionID, nil
+}
+
+// stageBoundSessionLive reports whether session boundID is still actively
+// holding a structured stage on iss. It returns false when boundID is missing,
+// has ended (explicitly or after sessionEndedAfter silence), moved on to
+// another issue without an open run here, or went idle (not waiting on its
+// person) after the issue's claim lease lapsed with no fresh open run (WP-2679).
+// Fails closed (returns true) on unexpected DB read errors.
+func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID, now int64) bool {
+	var state string
+	var seen int64
+	var endedAt, sessIssue sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, issue_id FROM agent_sessions WHERE id = ?`, boundID).
+		Scan(&state, &seen, &endedAt, &sessIssue)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	if endedAt.Valid || sessionState(state, seen, now) == SessionEnded {
+		return false
+	}
+	var boundOpenRunStart sql.NullInt64
+	err = s.db.R.QueryRowContext(ctx, `SELECT max(started_at) FROM agent_runs WHERE issue_id = ? AND session_id = ? AND ended_at IS NULL`, iss.ID, boundID).Scan(&boundOpenRunStart)
+	if err != nil {
+		return true
+	}
+	hasOpenRun := boundOpenRunStart.Valid
+	if sessIssue.Valid && sessIssue.Int64 != iss.ID && !hasOpenRun {
+		return false
+	}
+	if state != SessionWaiting && now-seen >= sessionIdleAfter.Milliseconds() && !s.issueClaimLive(ctx, iss) {
+		if !hasOpenRun || now-boundOpenRunStart.Int64 >= ClaimLease.Milliseconds() {
+			var anyRun bool
+			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs WHERE issue_id = ? AND session_id = ?)`, iss.ID, boundID).Scan(&anyRun); err != nil {
+				return true
+			}
+			if anyRun || (iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() <= now) || now-seen >= strandedIdle.Milliseconds() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// hasLiveOpenRunOnIssue reports whether issueID currently has an open agent_run
+// belonging to a session that is still live (or to a session-less caller).
+func (s *Service) hasLiveOpenRunOnIssue(ctx context.Context, issueID, now int64) (bool, error) {
+	var count int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs r
+		LEFT JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.issue_id = ? AND r.ended_at IS NULL
+		  AND (r.session_id IS NULL OR (
+			x.id IS NOT NULL AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
+			AND (x.state = ? OR r.started_at > ? OR x.last_seen_at > ?)
+		  ))`,
+		issueID, SessionEnded, now-sessionEndedAfter.Milliseconds(),
+		SessionWaiting, now-ClaimLease.Milliseconds(), now-sessionIdleAfter.Milliseconds()).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 // staleFailedStageStatus reports whether iss's latest structured workflow batch
 // has a failed stage and whether it is eligible for bounded autonomous recovery
-// by a fresh session reclaiming a To Do issue (WP-2353).
+// by a fresh session reclaiming the issue (WP-2353, WP-2679).
 func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, claimingAgent string, iss *Issue) (hasFailed bool, recoverable bool, failed *StructuredStageRun) {
 	if s.stages == nil || iss == nil || iss.ID == 0 {
 		return false, false, nil
@@ -2505,38 +2628,67 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 	if failed == nil {
 		return false, false, nil
 	}
-	if iss.Status.Category != CatTodo {
-		return true, false, failed
-	}
 	// A direct person's rejection and any failed final stage stay reserved for
 	// a person; any other automated failure (blind or visible) can be
 	// auto-recovered on reclaim.
 	if stages.RequiresPersonOnFailure(runs, failedIdx) {
 		return true, false, failed
 	}
+	switch iss.Status.Category {
+	case CatTodo:
+	case CatInProgress:
+		if s.outOnPR(ctx, s.db.R, iss) != nil {
+			return true, false, failed
+		}
+		if handed, herr := s.handedOn(ctx, s.db.R, iss); herr != nil || handed {
+			return true, false, failed
+		}
+	default:
+		return true, false, failed
+	}
+	now := s.nowMS()
 	adoptingReservation := false
-	if iss.ClaimedBy != "" && iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() > s.nowMS() {
+	if s.issueClaimLive(ctx, iss) {
 		if claimingAgent == "" || !AgentMatches(iss.ClaimedBy, claimingAgent) {
+			return true, false, failed
+		}
+		// Only To Do autopilot reservations are adopted here; an active In Progress
+		// claim held by the same agent identity may still belong to a live session.
+		if iss.Status.Category != CatTodo {
 			return true, false, failed
 		}
 		adoptingReservation = true
 	}
+	// Prevent the session that failed the stage from self-resetting its own
+	// failure via AgentTake, even if UnbindSession already cleared session_id.
+	if actor != nil && actor.Session > 0 {
+		if failed.SessionID != nil && *failed.SessionID == actor.Session {
+			return true, false, failed
+		}
+		if failed.SessionID == nil || *failed.SessionID <= 0 {
+			failCutoff := failed.UpdatedAt.UnixMilli()
+			if failed.FinishedAt != nil {
+				failCutoff = failed.FinishedAt.UnixMilli()
+			}
+			var ownRun int
+			if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND session_id = ? AND started_at <= ?`, iss.ID, actor.Session, failCutoff).Scan(&ownRun); err != nil || ownRun > 0 {
+				return true, false, failed
+			}
+		}
+	}
 	if failed.SessionID != nil && *failed.SessionID > 0 {
-		if actor != nil && actor.Session == *failed.SessionID {
-			return true, false, failed
-		}
-		var endedAt sql.NullInt64
-		err := s.db.R.QueryRowContext(ctx, `SELECT ended_at FROM agent_sessions WHERE id = ?`, *failed.SessionID).Scan(&endedAt)
-		if err == nil && !endedAt.Valid {
-			return true, false, failed
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if s.stageBoundSessionLive(ctx, iss, *failed.SessionID, now) {
 			return true, false, failed
 		}
 	}
-	if failed.SessionID == nil || *failed.SessionID <= 0 || adoptingReservation {
+	if adoptingReservation {
 		var activeRuns int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND ended_at IS NULL`, iss.ID).Scan(&activeRuns); err != nil || activeRuns > 0 {
+			return true, false, failed
+		}
+	} else if failed.SessionID == nil || *failed.SessionID <= 0 {
+		liveOpen, lerr := s.hasLiveOpenRunOnIssue(ctx, iss.ID, now)
+		if lerr != nil || liveOpen {
 			return true, false, failed
 		}
 	}
@@ -2624,22 +2776,45 @@ func (s *Service) stageBlocksTake(ctx context.Context, iss *Issue) bool {
 // stageHolderErr refuses an agent that doesn't hold cur, so another agent
 // can't submit it or recover it (2547.10). An agent with no session (a token
 // or MCP call) or no name proves nothing by its absence: it must be the bound
-// session or hold the claim (2562.1).
-func stageHolderErr(actor *Actor, iss *Issue, cur StructuredStageRun) error {
+// session or hold the claim (2562.1). When the previously bound session has
+// ended, gone stale after claim lease expiry, or been legitimately superseded
+// by actor's active claim and run, stage ownership releases for takeover (WP-2679).
+func (s *Service) stageHolderErr(ctx context.Context, actor *Actor, iss *Issue, cur StructuredStageRun) error {
 	if !actor.IsAgent() {
 		return nil
 	}
-	bound := cur.SessionID != nil && *cur.SessionID > 0
-	holdsClaim := iss.ClaimedBy != "" && actor.AgentName() != "" && AgentMatches(iss.ClaimedBy, actor.AgentName())
+	now := s.nowMS()
+	claimLive := s.issueClaimLive(ctx, iss)
+	holdsClaim := claimLive && actor.AgentName() != "" && AgentMatches(iss.ClaimedBy, actor.AgentName())
+
+	bound := false
+	if cur.SessionID != nil && *cur.SessionID > 0 {
+		if actor.Session > 0 && *cur.SessionID == actor.Session {
+			if claimLive && !holdsClaim {
+				return kernel.Forbidden("issue %s is claimed by %s; cannot submit stage as %s", iss.Key, iss.ClaimedBy, kernel.FirstNonEmpty(actor.AgentName(), "an unnamed agent"))
+			}
+			return nil
+		}
+		superseded := false
+		if actor.Session > 0 && holdsClaim {
+			held, herr := s.sessionHoldsIssueRun(ctx, iss.ID, iss.ClaimedBy, actor.Session)
+			if herr != nil {
+				return herr
+			}
+			superseded = held
+		}
+		if !superseded {
+			bound = s.stageBoundSessionLive(ctx, iss, *cur.SessionID, now)
+		}
+	}
+
 	switch {
 	case bound && actor.Session > 0:
-		if *cur.SessionID != actor.Session {
-			return kernel.Forbidden("stage %q on %s is bound to another session", cur.StageName, iss.Key)
-		}
-	case iss.ClaimedBy == "" && !bound && actor.Session > 0:
-		// An unbound stage of an unclaimed task binds to the first
-		// session that submits it (a person's restart leaves it so).
-	case iss.ClaimedBy == "":
+		return kernel.Forbidden("stage %q on %s is bound to another session", cur.StageName, iss.Key)
+	case !claimLive && !bound && actor.Session > 0:
+		// An unbound (or dead/lapsed-session) stage of an unclaimed/lapsed task
+		// binds to the session that submits or recovers it.
+	case !claimLive:
 		return kernel.Forbidden("stage %q on %s isn't this session's: take the task first (wp take %s)", cur.StageName, iss.Key, iss.Key)
 	case !holdsClaim:
 		return kernel.Forbidden("issue %s is claimed by %s; cannot submit stage as %s", iss.Key, iss.ClaimedBy, kernel.FirstNonEmpty(actor.AgentName(), "an unnamed agent"))
@@ -2648,12 +2823,13 @@ func stageHolderErr(actor *Actor, iss *Issue, cur StructuredStageRun) error {
 }
 
 type failedStageRecovery struct {
-	p       *Project
-	iss     *Issue
-	runs    []StructuredStageRun
-	idx     int
-	cur     StructuredStageRun
-	auditID int64
+	p            *Project
+	iss          *Issue
+	runs         []StructuredStageRun
+	idx          int
+	cur          StructuredStageRun
+	auditID      int64
+	actorSession int64
 }
 
 // planFailedStageRecoveryForShip validates (without mutating state) whether
@@ -2691,7 +2867,7 @@ func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Act
 	if stages.RequiresPersonOnFailure(runs, idx) {
 		return nil, ""
 	}
-	if err := stageHolderErr(actor, iss, cur); err != nil {
+	if err := s.stageHolderErr(ctx, actor, iss, cur); err != nil {
 		return nil, fmt.Sprintf("Cannot ship %s: %s", iss.Key, err)
 	}
 	if reviewMode == ShipSkip {
@@ -2725,7 +2901,11 @@ func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Act
 				iss.Key, cur.StageName, len(ids), strings.Join(ids, ", "), iss.Key)
 		}
 	}
-	return &failedStageRecovery{p: p, iss: iss, runs: runs, idx: idx, cur: cur, auditID: auditID}, ""
+	var actorSess int64
+	if actor != nil {
+		actorSess = actor.Session
+	}
+	return &failedStageRecovery{p: p, iss: iss, runs: runs, idx: idx, cur: cur, auditID: auditID, actorSession: actorSess}, ""
 }
 
 // validateFailedStageRecoveries checks that every planned recovery matches the
@@ -2753,8 +2933,13 @@ func (s *Service) commitFailedStageRecoveries(ctx context.Context, plans []*fail
 		return err
 	}
 	for _, rec := range plans {
-		why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", rec.cur.StageName)
-		res, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), rec.p, rec.iss, rec.runs, rec.idx, rec.cur, rec.auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed)
+		cur := rec.cur
+		if rec.actorSession > 0 {
+			sid := rec.actorSession
+			cur.SessionID = &sid
+		}
+		why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", cur.StageName)
+		res, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), rec.p, rec.iss, rec.runs, rec.idx, cur, rec.auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed)
 		if ferr != nil {
 			s.log.WarnContext(ctx, "structured stage: recover failed stage on ship", "issue", rec.iss.Key, "stage", rec.cur.StageID, "err", ferr)
 			return ferr

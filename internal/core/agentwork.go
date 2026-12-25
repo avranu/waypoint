@@ -208,8 +208,9 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 		}
 		// Do not re-evaluate/convert an already-held in-progress task into a
 		// structured workflow mid-work (2547.8); agentTaskOpts still loads any
-		// existing active structured stage when evaluateStrategy is false.
-		t, err := s.agentTaskOpts(ctx, actor, iid, true, "", false)
+		// existing active structured stage when evaluateStrategy is false, and
+		// rebinds stage ownership when resuming after an ended session (WP-2679).
+		t, err := s.agentTaskOpts(ctx, actor, iid, true, "", false, !q.Peek)
 		if err != nil {
 			return nil, err
 		}
@@ -263,7 +264,7 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 		if q.Peek {
 			via = ""
 		}
-		t, err := s.agentTaskOpts(ctx, actor, i.ID, true, via, !q.Peek)
+		t, err := s.agentTaskOpts(ctx, actor, i.ID, true, via, !q.Peek, !q.Peek)
 		if t != nil {
 			t.Why, t.Skipped = why, skipped
 		}
@@ -355,7 +356,7 @@ func (s *Service) AgentTake(ctx context.Context, actor *Actor, ref, agent string
 	// Do not re-evaluate/convert an already-in-progress task held (or just
 	// lease-lapsed) by the same agent into a structured workflow mid-work (2547.8),
 	// except when we just auto-recovered a stale failed stage batch (WP-2353).
-	t, err := s.agentTaskOpts(ctx, actor, i.ID, true, "take", !sameAgent || recovered)
+	t, err := s.agentTaskOpts(ctx, actor, i.ID, true, "take", !sameAgent || recovered, true)
 	if err != nil {
 		return nil, err
 	}
@@ -711,12 +712,16 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 		return err
 	}
 	mayBindActive := false
+	deadClaimTakeover := false
 	if explicit {
 		if i.Closed() {
 			return invalid("%s is already %s; reopen it first", i.Key, i.Status.Name)
 		}
 		if i.ClaimedBy != "" && i.ClaimedBy != id && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now {
-			return invalid("%s is being worked on by %s (claimed until %s)", i.Key, i.ClaimedBy, i.ClaimedUntil.Format("15:04 MST"))
+			if s.issueClaimLiveTx(ctx, t, i, now) {
+				return invalid("%s is being worked on by %s (claimed until %s)", i.Key, i.ClaimedBy, i.ClaimedUntil.Format("15:04 MST"))
+			}
+			deadClaimTakeover = true
 		}
 		allowed, mayBind, err := s.activeDispatchAllowsExplicitTake(ctx, t, i.ID, actor.ID(), actor.Session, actor.RunnerJob, now)
 		if err != nil {
@@ -775,15 +780,25 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 			return err
 		}
 	}
+	prevClaimer := id
+	if deadClaimTakeover && i.ClaimedBy != "" {
+		prevClaimer = i.ClaimedBy
+	}
 	res, err := t.ExecContext(ctx, `UPDATE issues SET claimed_at = CASE WHEN claimed_by = ? AND claimed_until > ? AND claimed_at IS NOT NULL THEN claimed_at ELSE ? END,
 		claimed_by = ?, claimed_until = ?
-		WHERE id = ? AND (claimed_by = '' OR claimed_until IS NULL OR claimed_until < ? OR claimed_by = ?)`,
-		id, now, now, id, now+ClaimLease.Milliseconds(), i.ID, now, id)
+		WHERE id = ? AND (claimed_by = '' OR claimed_until IS NULL OR claimed_until < ? OR claimed_by = ? OR claimed_by = ?)`,
+		id, now, now, id, now+ClaimLease.Milliseconds(), i.ID, now, id, prevClaimer)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return errAlreadyClaimed
+	}
+	if deadClaimTakeover && i.ClaimedBy != "" && i.ClaimedBy != id {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET outcome = 'expired', end_inferred = 1, ended_at = ?
+			WHERE issue_id = ? AND agent = ? AND ended_at IS NULL AND NOT `+runHeldForReview, now, i.ID, i.ClaimedBy); err != nil {
+			return err
+		}
 	}
 	if live := i.ClaimedBy == id && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now; !live {
 		var until any
@@ -1030,10 +1045,10 @@ func (s *Service) agentTask(ctx context.Context, actor *Actor, issueID int64) (*
 // context arm is drawn only when nearby is true (WP-1035); via is how the
 // agent got the task (next, take).
 func (s *Service) agentTaskWith(ctx context.Context, actor *Actor, issueID int64, nearby bool, via string) (*AgentTask, error) {
-	return s.agentTaskOpts(ctx, actor, issueID, nearby, via, nearby && via != "")
+	return s.agentTaskOpts(ctx, actor, issueID, nearby, via, nearby && via != "", via != "")
 }
 
-func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64, nearby bool, via string, evaluateStrategy bool) (*AgentTask, error) {
+func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64, nearby bool, via string, evaluateStrategy, bindStage bool) (*AgentTask, error) {
 	d, err := s.GetIssue(ctx, actor, itoa64(issueID))
 	if err != nil {
 		return nil, err
@@ -1077,7 +1092,7 @@ func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64
 		}
 	} else if s.stages != nil {
 		if activeStage, err := s.stages.ActiveStage(ctx, issueID); err == nil && activeStage != nil {
-			if via != "" && actor != nil && actor.Session > 0 && !actor.ReadOnly && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
+			if bindStage && actor != nil && actor.Session > 0 && !actor.ReadOnly && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
 				sid := actor.Session
 				activeStage.SessionID = &sid
 				if uerr := s.stages.BindSession(ctx, SystemActor(), *activeStage, sid, activeStage.State); uerr != nil {
@@ -1661,6 +1676,13 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 	})
 	if err != nil {
 		return "", err
+	}
+	if s.stages != nil && actor != nil && actor.Session > 0 && !actor.ReadOnly {
+		if activeStage, serr := s.stages.ActiveStage(ctx, i.ID); serr == nil && activeStage != nil && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
+			if uerr := s.stages.BindSession(ctx, SystemActor(), *activeStage, actor.Session, activeStage.State); uerr != nil {
+				s.log.WarnContext(ctx, "structured stage: bind resumed session", "issue_id", i.ID, "session", actor.Session, "err", uerr)
+			}
+		}
 	}
 	// The snapshot is stored whole; what the resumed session is shown is what
 	// its own token may read.

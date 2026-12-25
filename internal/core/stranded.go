@@ -525,6 +525,11 @@ func (s *Service) strand(ctx context.Context, t *tx, i *Issue, agent string, ope
 			return err
 		}
 	}
+	if s.stages != nil {
+		if err := s.stages.UnbindSessionTx(ctx, t.Tx, i.ID, session); err != nil {
+			return err
+		}
+	}
 	sys := SystemActor()
 	moved := false
 	if i.WorkflowID == nil || i.Step == "" {
