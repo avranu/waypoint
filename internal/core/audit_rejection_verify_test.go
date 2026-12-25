@@ -233,6 +233,9 @@ func TestCrossFamilyVerificationStrongRejecterTransientErrorRefuses(t *testing.T
 	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "temporarily unavailable") {
 		t.Fatalf("strong rejecter with transient verifier error: err = %v", err)
 	}
+	if strings.Contains(err.Error(), "stronger family") {
+		t.Fatalf("runtime refusal cites the AtLeast strength reason as the can't-reject cause: %v", err)
+	}
 	if f := re.finding(1); f.State != "open" {
 		t.Fatalf("state = %q, want open", f.State)
 	}
@@ -312,6 +315,85 @@ func TestCrossFamilyVerificationExcludesStageAuthorFamily(t *testing.T) {
 			excludes = append(excludes, s)
 		}
 	}
+	if !slices.Contains(excludes, "*claude*") || !slices.Contains(excludes, "*gemini*") {
+		t.Fatalf("gateway exclude = %v, want *claude* and *gemini*", excludes)
+	}
+}
+
+func gatewayExcludeList(g *fakeGateway) []string {
+	var excludes []string
+	for _, raw := range sliceAny(g.bodies[0]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			excludes = append(excludes, s)
+		}
+	}
+	return excludes
+}
+
+// 6055.2: an author in the gpt family also excludes the OpenAI o-series
+// globs (as a gpt rejecter would), not just *gpt*/*codex*.
+func TestCrossFamilyVerificationAuthorGPTExcludesOSeries(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	re.exec(`UPDATE code_audits SET author_model = 'gpt-5.2-codex' WHERE id = ?`, re.audit)
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock"); err != nil {
+		t.Fatalf("verified rejection with gpt author: %v", err)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.bodies) != 1 {
+		t.Fatalf("gateway calls = %d, want 1", len(g.bodies))
+	}
+	excludes := gatewayExcludeList(g)
+	if !slices.Contains(excludes, "*claude*") || !slices.Contains(excludes, "*gpt*") || !slices.Contains(excludes, "*openai/o3*") {
+		t.Fatalf("gateway exclude = %v, want *claude*, *gpt* and *openai/o3*", excludes)
+	}
+}
+
+// 6055.1: for a stage-review audit whose author_model snapshot is empty,
+// the author family is resolved live at rejection time from the stage's
+// session (and issue claimed-by), as settleStageFromAudit resolves it.
+func TestCrossFamilyVerificationLiveStageAuthorExcluded(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	re.exec(`UPDATE code_audits SET purpose = ? WHERE id = ?`, AuditStageReview, re.audit)
+
+	author := re.session("gemini-4-neon-high", "")
+	var projectKey string
+	var projectID int64
+	if err := re.s.db.R.QueryRow(`SELECT key, id FROM projects LIMIT 1`).Scan(&projectKey, &projectID); err != nil {
+		t.Fatal(err)
+	}
+	task := re.issue(re.admin, IssueInput{Project: projectKey, Title: "The stage task"})
+	if _, err := re.s.db.W.Exec(`INSERT INTO structured_stage_runs(project_id, issue_id, repo, stage_index, stage_id, stage_name, state, audit_id, session_id, updated_at)
+		VALUES (?, ?, 'me/app', 0, 'plan', '1. Plan', 'reviewing', ?, ?, 0)`,
+		projectID, task.ID, re.audit, author.Session); err != nil {
+		t.Fatal(err)
+	}
+
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "audit author's model family") {
+		t.Fatalf("live-resolved author-family verifier not refused fail-closed: err = %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.bodies) != 1 {
+		t.Fatalf("gateway calls = %d, want 1", len(g.bodies))
+	}
+	excludes := gatewayExcludeList(g)
 	if !slices.Contains(excludes, "*claude*") || !slices.Contains(excludes, "*gemini*") {
 		t.Fatalf("gateway exclude = %v, want *claude* and *gemini*", excludes)
 	}

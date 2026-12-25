@@ -670,7 +670,13 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 		// weighed here — refuse fail-closed rather than accept unverified.
 		note := unavailable[r]
 		if note == "" {
-			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, reason, "cross-family verification didn't complete for this finding; retry the rejection")
+			// As in verification refusals (WP-6055.3): an AtLeast strength
+			// reason is not why a strong rejecter's rejection is refused here.
+			refusalReason := reason
+			if verdict != strength.Weaker {
+				refusalReason = "independent cross-family verification"
+			}
+			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, refusalReason, "cross-family verification didn't complete for this finding; retry the rejection")
 		}
 		if verdict == strength.Weaker {
 			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, reason, note)

@@ -27,12 +27,60 @@ const (
 )
 
 type rejectionVerifyItem struct {
-	ref         findingRef
-	finder      strength.Model
-	bar         strength.Model
-	reason      string
-	verdict     strength.Verdict
-	authorModel string
+	ref            findingRef
+	finder         strength.Model
+	bar            strength.Model
+	reason         string
+	verdict        strength.Verdict
+	authorFamilies []string
+}
+
+// refusalReason is the can't-reject cause cited in a verification refusal:
+// for a weaker rejecter the strength comparison itself, otherwise the
+// cross-family verification — an AtLeast strength reason ("opus is a stronger
+// family than sonnet") is not why a strong rejecter's rejection is refused
+// when verification fails or disagrees (WP-6055.3).
+func (item rejectionVerifyItem) refusalReason() string {
+	if item.verdict == strength.Weaker {
+		return item.reason
+	}
+	return "independent cross-family verification"
+}
+
+// authorFamiliesOf returns the deduped canonical gateway families of the
+// given author source strings (models, agent names, claimed-by values).
+func authorFamiliesOf(sources ...string) []string {
+	var out []string
+	for _, src := range sources {
+		if fam := modelFamilyOf(src); fam != "" && !slices.Contains(out, fam) {
+			out = append(out, fam)
+		}
+	}
+	return out
+}
+
+// auditAuthorFamilies resolves the families a cross-family verifier must not
+// come from for an audit (WP-6055.1): the recorded author_model snapshot,
+// plus — for stage-review audits, whose snapshot may be empty or stale — the
+// live stage author as settleStageFromAudit resolves it: the stage session's
+// agent+model and the issue's claimed-by.
+func (s *Service) auditAuthorFamilies(ctx context.Context, auditID int64, purpose, authorModel string) []string {
+	sources := []string{authorModel}
+	if purpose == AuditStageReview && s.stages != nil {
+		if run, err := s.stages.StageByAuditID(ctx, auditID); err == nil && run != nil {
+			if run.SessionID != nil && *run.SessionID > 0 {
+				var agent, model string
+				_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *run.SessionID).Scan(&agent, &model)
+				sources = append(sources, agent, model)
+			}
+			if run.IssueID > 0 {
+				var claimedBy string
+				_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(claimed_by, '') FROM issues WHERE id = ?`, run.IssueID).Scan(&claimedBy)
+				sources = append(sources, claimedBy)
+			}
+		}
+	}
+	return authorFamiliesOf(sources...)
 }
 
 // expandLinkedFindings expands multi-model council sibling links
@@ -138,7 +186,7 @@ func (s *Service) filterChainForItem(ctx context.Context, chain []ChainModel, gw
 	for _, m := range chain {
 		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
 		if !isGateway {
-			if sameModelFamily(AgentModel{CLI: m.CLI, Model: m.Model}, item.authorModel) {
+			if fam := modelFamilyOf(m.CLI + "/" + m.Model); fam != "" && slices.Contains(item.authorFamilies, fam) {
 				continue
 			}
 			parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
@@ -171,9 +219,10 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	var rejecter *strength.Model
 	var pending []rejectionVerifyItem
 	var missingRef *findingRef
+	authorFamsByAudit := map[int64][]string{}
 	for _, r := range allRefs {
-		var key, authorModel string
-		if err := s.db.R.QueryRowContext(ctx, `SELECT request_key, coalesce(author_model, '') FROM code_audits WHERE id = ?`, r.audit).Scan(&key, &authorModel); err != nil {
+		var key, authorModel, purpose string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT request_key, coalesce(author_model, ''), coalesce(purpose, '') FROM code_audits WHERE id = ?`, r.audit).Scan(&key, &authorModel, &purpose); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				if !propagated[r] && missingRef == nil {
 					rc := r
@@ -211,8 +260,13 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 			}
 			rejecter = &m
 		}
+		authorFamilies, cached := authorFamsByAudit[r.audit]
+		if !cached {
+			authorFamilies = s.auditAuthorFamilies(ctx, r.audit, purpose, authorModel)
+			authorFamsByAudit[r.audit] = authorFamilies
+		}
 		verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
-		pending = append(pending, rejectionVerifyItem{ref: r, finder: finder, bar: bar, reason: reason, verdict: verdict, authorModel: authorModel})
+		pending = append(pending, rejectionVerifyItem{ref: r, finder: finder, bar: bar, reason: reason, verdict: verdict, authorFamilies: authorFamilies})
 	}
 	if missingRef != nil {
 		return nil, nil, 0, notFound(fmt.Sprintf("finding %d.%d", missingRef.audit, missingRef.n))
@@ -320,17 +374,16 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 }
 
 type rejectionAuditMeta struct {
-	id          int64
-	forgeID     int64
-	prID        sql.NullInt64
-	repo        string
-	target      string
-	ref         string
-	base        string
-	toSHA       string
-	model       string
-	weakest     string
-	authorModel string
+	id      int64
+	forgeID int64
+	prID    sql.NullInt64
+	repo    string
+	target  string
+	ref     string
+	base    string
+	toSHA   string
+	model   string
+	weakest string
 }
 
 type rejectionFindingMeta struct {
@@ -356,12 +409,12 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 	id := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
 	var am rejectionAuditMeta
 	var fm rejectionFindingMeta
-	err := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.forge_id, a.pr_id, a.repo, a.target, a.ref, a.base, a.to_sha, a.model, a.weakest, coalesce(a.author_model, ''),
+	err := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.forge_id, a.pr_id, a.repo, a.target, a.ref, a.base, a.to_sha, a.model, a.weakest,
 			f.title, f.severity, f.path, f.line, f.problem, f.confirm
 		FROM code_audit_findings f
 		JOIN code_audits a ON a.id = f.audit_id
 		WHERE f.audit_id = ? AND f.ordinal = ?`, item.ref.audit, item.ref.n).
-		Scan(&am.id, &am.forgeID, &am.prID, &am.repo, &am.target, &am.ref, &am.base, &am.toSHA, &am.model, &am.weakest, &am.authorModel,
+		Scan(&am.id, &am.forgeID, &am.prID, &am.repo, &am.target, &am.ref, &am.base, &am.toSHA, &am.model, &am.weakest,
 			&fm.title, &fm.severity, &fm.path, &fm.line, &fm.problem, &fm.confirm)
 	if err != nil {
 		return verifiedRejection{}, "", err
@@ -369,7 +422,7 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 
 	tc, snippet, diffExcerpt, auditedRef, prHeadRef := s.rejectionVerifierRepoContext(ctx, am, fm)
 	if tc == nil && snippet == "" {
-		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			"cross-family verification requires read access to the repository at the audited commit, which is unavailable")
 	}
 	fc := auditreject.FindingContext{
@@ -396,11 +449,17 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 	prompt := auditreject.BuildPrompt(fc)
 
 	barName := strength.VerifierBar(item.finder, item.bar, trustedAuditBar, trustedAuditBar, "gemini-4-neon", arbiterWeakestModelName)
-	// Exclude the rejecter's family and the audit author's family alike
-	// (WP-6053.2): a verdict from either cannot count.
+	// Exclude the rejecter's family and every audit-author family alike
+	// (WP-6053.2, WP-6055.1): a verdict from any of them cannot count. A gpt
+	// author family also excludes the OpenAI o-series, as a gpt rejecter
+	// would be excluded (WP-6055.2).
 	excludes := rejectionGatewayExclude(rejecter.Name)
-	if fam := modelFamilyOf(am.authorModel); fam != "" {
-		for _, g := range gatewayExcludeForFamilies([]string{fam}) {
+	for _, fam := range item.authorFamilies {
+		globs := gatewayExcludeForFamilies([]string{fam})
+		if fam == "gpt" {
+			globs = append(globs, gatewayGPTOSeriesGlobs...)
+		}
+		for _, g := range globs {
 			if !slices.Contains(excludes, g) {
 				excludes = append(excludes, g)
 			}
@@ -421,32 +480,25 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 	var ans auditreject.Answer
 	used, _, err := s.runChain(callCtx, chain, auditreject.SystemPrompt, prompt, rejectionVerifySchema, &ans, rejectionVerifyPerCallTime)
 	if err != nil {
-		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			fmt.Sprintf("cross-family verification is temporarily unavailable (%s; retry later)", kernel.Excerpt(err.Error(), 200)))
 	}
 	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, rejecter.Name) {
-		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			fmt.Sprintf("cross-family verification answered from the rejecting agent's own model family (%s) and doesn't count", used.Model))
 	}
-	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, am.authorModel) {
-		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+	if fam := modelFamilyOf(used.CLI + "/" + used.Model); fam != "" && slices.Contains(item.authorFamilies, fam) {
+		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			fmt.Sprintf("cross-family verification answered from the audit author's model family (%s) and doesn't count", used.Model))
 	}
 	verifierStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
 	if ok, why := auditreject.VerifierMeetsStrength(verifierStrength, item.finder, item.bar); !ok {
-		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			fmt.Sprintf("cross-family verification failed strength check (%s)", why))
 	}
 	verdict := ans.Settle(used.Model)
 	if !verdict.Accepted {
-		// For a rejecter at least as strong as the finder, the strength
-		// reason ("opus is a stronger family than sonnet") is not why this
-		// rejection is refused — name the verification instead (WP-6053.4).
-		reason := item.reason
-		if item.verdict != strength.Weaker {
-			reason = "independent cross-family verification"
-		}
-		return verifiedRejection{}, "", &rejectionDisagreementRefusal{rejectionRefusalWithVerify(rejecter, item.finder, id, reason,
+		return verifiedRejection{}, "", &rejectionDisagreementRefusal{rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			fmt.Sprintf("cross-family verifier (%s) disagreed: %s", used.Model, verdict.Reason))}
 	}
 	s.log.InfoContext(ctx, "audit finding rejection verified cross-family",

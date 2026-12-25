@@ -1760,14 +1760,13 @@ func (s *Service) stageRequiresDifferentAgent(ctx context.Context, iss *Issue, n
 // launchStageReviewAudit creates and enqueues a real independent code_audits
 // job for the stage (C5, 2465.6, 2465.19, 2465.34, 2465.36, 2525.3, 2525.6, 2525.12).
 func (s *Service) launchStageReviewAudit(ctx context.Context, actor *Actor, p *Project, iss *Issue, cur *StructuredStageRun, round int, planText, authorSummary string, redTestsOK, noCodeChange bool) (*CodeAudit, string, error) {
-	var authorModel string
-	if cur.SessionID != nil && *cur.SessionID > 0 {
-		err := s.db.R.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&authorModel)
-		// Unknown is not "any family may review": fail rather than guess.
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, "", fmt.Errorf("read the author's model: %w", err)
-		}
-	}
+	// Resolve the author as settlement does (WP-6055.1): the stage session's
+	// model, falling back to the issue's claimed-by when it names a known
+	// family — so the audit's author_model snapshot isn't empty for
+	// sessionless stages, even though rejection-time resolution re-derives
+	// the live author regardless. The helper swallows read errors (the
+	// previous inline read failed the launch instead).
+	authorModel := s.resolveStageAuthorModel(ctx, *cur, iss, 0)
 	chain, weakest, label := s.stageReviewChain(ctx, cur, round, authorModel)
 	target := "repo"
 	ref := ""
