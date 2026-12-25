@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"strings"
@@ -2143,16 +2144,6 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 			t.Fatalf("undealtComments = %+v, want alice's comment %s to keep holding merge", undealt, cAlice.Ref)
 		}
 
-		// 6020.3: Mallory's comment is blanked in review_comments AND held in outside_pr_text.
-		cMallory := be.comment("rc-mallory")
-		if cMallory == nil || !cMallory.Gone || cMallory.Body != "" {
-			t.Fatalf("stranger review comment not blanked: %+v", cMallory)
-		}
-		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
-		if err != nil || len(held) != 1 || held[0].Author != "mallory" || !strings.Contains(held[0].Body, "stranger text") {
-			t.Fatalf("expected quarantined stranger review comment in ListOutsidePR, got %+v %v", held, err)
-		}
-
 		// 6020.5: Surviving coderabbitai[bot] comment got relayed_from='github' so
 		// checkedAgain verifies its fix without waiting for syncReviewComments.
 		cCR := be.comment("rc-cr.1")
@@ -2178,9 +2169,45 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 		if who, ok := be.s.checkedAgain(be.ctx, pr, cCR, []*PRReviewComment{cCR}); !ok || who != "coderabbitai[bot]" {
 			t.Fatalf("checkedAgain before syncReviewComments = (%q, %v), want (coderabbitai[bot], true)", who, ok)
 		}
+
+		// 6025.1 / c11920: Mallory's comment is blanked in review_comments without
+		// inserting a lossy excerpt into outside_pr_text while the forge read fails.
+		// Once the forge recovers and syncReviewComments runs, outside_pr_text gets
+		// the exact raw multi-line forge body & hash, and ApproveOutsidePR sticks.
+		cMallory := be.comment("rc-mallory")
+		if cMallory == nil || !cMallory.Gone || cMallory.Body != "" {
+			t.Fatalf("stranger review comment not blanked: %+v", cMallory)
+		}
+		if held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID); err != nil || len(held) != 0 {
+			t.Fatalf("expected no synthetic excerpt row in outside_pr_text before forge sync, got %+v %v", held, err)
+		}
+		rawMallory := "**mallory** commented on GitHub:\n\nLine one.\nLine two.\n\n<!-- forge-sync:comment github 60251 -->"
+		be.sg.setNotes(PRNote{ID: "rc-mallory", Kind: "comment", Author: "forge-sync", At: be.clockNow(), Body: rawMallory})
+		be.s.Forges = be.sg
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+		if err != nil || len(held) != 1 || held[0].Author != "mallory" || held[0].Body != rawMallory {
+			t.Fatalf("expected raw multi-line forge comment in ListOutsidePR, got %+v %v", held, err)
+		}
+		if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		// Subsequent syncReviewComments must keep approval and restore the comment.
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		if heldAfter, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID); err != nil || len(heldAfter) != 0 {
+			t.Fatalf("approval reverted back to held after syncReviewComments: %+v %v", heldAfter, err)
+		}
+		if restored := be.comment("rc-mallory"); restored == nil || restored.Gone || !strings.Contains(restored.Body, "Line two.") {
+			t.Fatalf("approved quarantined comment was not restored: %+v", restored)
+		}
 	})
 
-	t.Run("6020.3 SetTrustedRelayedReviewBots holds revoked bot comment in outside_pr_text before blanking", func(t *testing.T) {
+	t.Run("6025.1 SetTrustedRelayedReviewBots blanks revoked bot and raw forge sync makes approval stick", func(t *testing.T) {
 		be := newBabysitEnvOn(t, "forgejo")
 		fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
 		if err != nil {
@@ -2197,13 +2224,14 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 		}
 		fg := &failingNotesShipForge{shipForge: be.sg}
 		be.s.Forges = fg
-		be.sg.setNotes(PRNote{ID: "60203", Kind: "comment", Author: "mirror", At: be.clockNow(),
-			Body: "**custom-reviewer[bot]** commented on GitHub:\n\nCheck lock order.\n\n<!-- forge-sync:comment github 60203 -->"})
+		rawBody := "**custom-reviewer[bot]** commented on GitHub:\n\nCheck lock order.\nSecond line.\n\n<!-- forge-sync:comment github 60203 -->"
+		be.sg.setNotes(PRNote{ID: "60203", Kind: "comment", Author: "mirror", At: be.clockNow(), Body: rawBody})
 		pr := be.open()
 		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
 			t.Fatal(err)
 		}
-		// Revoke while forge notes API fails -> comment must be blanked AND held in outside_pr_text.
+		// Revoke while forge notes API fails -> comment is blanked immediately,
+		// without inserting a mismatched excerpt into outside_pr_text.
 		fg.fail = true
 		if _, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, nil); err != nil {
 			t.Fatal(err)
@@ -2212,50 +2240,91 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 		if c := be.comment("60203"); c == nil || !c.Gone || c.Body != "" {
 			t.Fatalf("revoked bot comment not blanked: %+v", c)
 		}
+		if held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID); err != nil || len(held) != 0 {
+			t.Fatalf("unexpected synthetic excerpt row before forge sync: %+v %v", held, err)
+		}
+		// Once forge recovers, syncReviewComments holds the raw multi-line body
+		// with true body_hash, and ApproveOutsidePR sticks across subsequent syncs.
+		fg.fail = false
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
 		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
-		if err != nil || len(held) != 1 || held[0].Author != "custom-reviewer[bot]" || !strings.Contains(held[0].Body, "Check lock order.") {
-			t.Fatalf("revoked bot comment not held in outside_pr_text: %+v %v", held, err)
+		if err != nil || len(held) != 1 || held[0].Author != "custom-reviewer[bot]" || held[0].Body != rawBody {
+			t.Fatalf("revoked bot comment not held with raw text after sync: %+v %v", held, err)
+		}
+		if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		if heldAfter, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID); err != nil || len(heldAfter) != 0 {
+			t.Fatalf("approved revoked bot comment reverted back to held: %+v %v", heldAfter, err)
+		}
+		if c := be.comment("60203"); c == nil || c.Gone || !strings.Contains(c.Body, "Check lock order.") {
+			t.Fatalf("approved revoked bot comment not restored: %+v", c)
 		}
 	})
 
-	t.Run("6020.2 quarantineMirrorImports keeps person-approved comment with stale mirror agent across resync", func(t *testing.T) {
+	t.Run("6025.2 quarantineMirrorImports fails closed on unflagged mirror comments and keeps outside_approved comments", func(t *testing.T) {
 		w := newOutsideWorld(t)
 		e := w.e
 		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
 			t.Fatal(err)
 		}
+		key := w.issue(602, "Published issue", "Native body.", "me")
+		// Mirror is unlisted initially: comment 6021 is held and explicitly approved
+		// by a person via ApproveOutside (sets outside_approved=1).
+		bodyApproved := "**mallory** commented on GitHub:\n\nExplicitly approved comment.\n\n<!-- forge-sync:comment github 6021 -->"
+		w.comment(602, 6021, "created", bodyApproved, "mirror")
+		held := w.outside(key)
+		if len(held) != 1 {
+			t.Fatalf("expected 1 held comment before approval, got %+v", held)
+		}
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		// Now list mirror as an agent account and import TWO unapproved stranger
+		// comments (one with agent='forge/mirror', one with agent=''), plus an
+		// extra edit-approval audit_log row that must NOT promote either of them.
 		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
 			{Login: "mirror", Agent: true},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		key := w.issue(602, "Published issue", "Native body.", "owner")
-		// Import comment while mirror is listed as an agent account (sets agent='forge/mirror').
-		body := "**mallory** commented on GitHub:\n\nPreviously approved comment.\n\n<!-- forge-sync:comment github 6021 -->"
-		w.comment(602, 6021, "created", body, "mirror")
-		// Record an outside.approve audit row for this comment, simulating pre-WP-2705 approval.
+		bodyUnapproved1 := "**mallory** commented on GitHub:\n\nUnapproved laundered comment 1.\n\n<!-- forge-sync:comment github 6022 -->"
+		bodyUnapproved2 := "**mallory** commented on GitHub:\n\nUnapproved empty-agent comment 2.\n\n<!-- forge-sync:comment github 6023 -->"
+		w.comment(602, 6022, "created", bodyUnapproved1, "mirror")
+		w.comment(602, 6023, "created", bodyUnapproved2, "mirror")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET agent = '' WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '6023')`); err != nil {
+			t.Fatal(err)
+		}
 		iss := e.get(e.admin, key)
 		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO audit_log(user_id, action, category, project_id, target_type, target_id, target, detail, created_at)
-			VALUES (?, 'outside.approve', 'approval', ?, 'issue', ?, ?, 'approved a comment by mirror from outside', ?)`,
+			VALUES (?, 'outside.approve', 'approval', ?, 'issue', ?, ?, 'approved an edit to a comment by mirror from outside', ?)`,
 			e.admin.ID(), iss.ProjectID, iss.ID, iss.Key, e.s.nowMS()+1000); err != nil {
 			t.Fatal(err)
 		}
+		// Configure MirrorAccount: only comment 6021 (outside_approved=1) survives;
+		// BOTH unapproved comments (6022 and 6023) are quarantined into outside_text.
 		if _, err := e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("mirror")}); err != nil {
 			t.Fatal(err)
 		}
-		if cs := e.comments(key); len(cs) != 1 || !strings.Contains(cs[0].Body, "Previously approved comment.") {
-			t.Fatalf("approved mirror comment was deleted by quarantineMirrorImports: %+v", cs)
+		if cs := e.comments(key); len(cs) != 1 || !strings.Contains(cs[0].Body, "Explicitly approved comment.") {
+			t.Fatalf("expected only approved comment 6021 to remain in comments, got %+v", cs)
 		}
-		if held := w.outside(key); len(held) != 0 {
-			t.Fatalf("approved mirror comment was re-held in outside_text: %+v", held)
+		if heldAfter := w.outside(key); len(heldAfter) != 2 {
+			t.Fatalf("expected both unapproved mirror comments to be held in outside_text, got %+v", heldAfter)
 		}
-		// Re-deliver the same comment on sync: must stay published and not re-hold.
-		w.comment(602, 6021, "created", body, "mirror")
+		// Re-delivering the approved comment on sync keeps it published without re-holding.
+		w.comment(602, 6021, "created", bodyApproved, "mirror")
 		if cs := e.comments(key); len(cs) != 1 {
 			t.Fatalf("approved mirror comment lost on resync: %+v", cs)
 		}
-		if held := w.outside(key); len(held) != 0 {
-			t.Fatalf("approved mirror comment re-held on resync: %+v", held)
+		if heldAfter := w.outside(key); len(heldAfter) != 2 {
+			t.Fatalf("approved mirror comment re-held on resync: %+v", heldAfter)
 		}
 	})
 
@@ -2369,7 +2438,15 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 				t.Fatalf("isFindingReplyAuthor(%s, approved) = (%v, %v), want (false, nil)", tc.name, ok, err)
 			}
 		}
-		// Source-forge listed agent account requesting changes via mirror does not hold changesRequestedBy.
+		// Source-forge listed agent account requesting changes via mirror does not hold changesRequestedBy,
+		// while a mapped source-forge Waypoint person DOES hold changesRequestedBy (c11919).
+		if _, err := be.s.SetForgePeople(be.ctx, be.admin, gh.ID, []ForgePersonInput{
+			{Login: "gh-agent", Agent: true},
+			{Login: "alice", User: be.admin.User.Username, PersonOnly: true},
+			{Login: "helper-bot", User: be.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
 		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
 			number: pr.Number, kind: "changes_requested", sha: pr.HeadSHA,
 			ForgeComment: ForgeComment{ID: "ev-gh-agent-cr", Author: "mirror",
@@ -2377,6 +2454,144 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 		})
 		if who, err := be.s.changesRequestedBy(be.ctx, pr.ID); err != nil || len(who) != 0 {
 			t.Fatalf("changesRequestedBy for source-forge agent account = %v (%v), want empty", who, err)
+		}
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "changes_requested", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{ID: "ev-gh-alice-cr", Author: "mirror",
+				Body: "**alice** requested changes on GitHub:\n\nPlease fix this.\n\n<!-- forge-sync:review github 13 -->"},
+		})
+		if who, err := be.s.changesRequestedBy(be.ctx, pr.ID); err != nil || !slices.Equal(who, []string{"alice"}) {
+			t.Fatalf("changesRequestedBy for mapped source-forge person = %v (%v), want [alice]", who, err)
+		}
+
+		// 6025.3: Mapped Waypoint people whose logins look like bots (e.g. helper-bot)
+		// CAN author finding-thread replies on BOTH mirror and native forges.
+		mappedBotMirror := ThreadComment{
+			ID: "r-mapped-helper-bot", Author: "mirror",
+			Body: "**helper-bot** replied in the thread on `app/a.go` line 5 on GitHub:\n\nCan you explain this?\n\n<!-- forge-sync:line github 14 -->",
+		}
+		if ok, err := be.s.isFindingReplyAuthor(be.ctx, be.s.db.R, fj, pr.ID, mappedBotMirror); err != nil || !ok {
+			t.Fatalf("isFindingReplyAuthor(mapped helper-bot via mirror) = (%v, %v), want (true, nil)", ok, err)
+		}
+		th := ReviewThread{ID: "th-60253", Comments: []ThreadComment{
+			{ID: "root", Author: "waypoint", Body: "<!-- waypoint-finding run=1 n=1 -->\nFinding"},
+			mappedBotMirror,
+		}}
+		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, th, 1); err != nil || !ok || got.ID != mappedBotMirror.ID {
+			t.Fatalf("lastUnansweredPersonReply(mapped helper-bot via mirror) = (%+v, %v, %v), want %s", got, ok, err, mappedBotMirror.ID)
+		}
+		// Same for a native forge mapped person with a bot-like login.
+		if _, err := be.s.SetForgePeople(be.ctx, be.admin, fj.ID, []ForgePersonInput{
+			{Login: "helper-bot", User: be.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mappedBotNative := ThreadComment{ID: "r-native-helper-bot", Author: "helper-bot", Body: "Native question?"}
+		thNative := ReviewThread{ID: "th-60253-native", Comments: []ThreadComment{
+			{ID: "root", Author: "waypoint", Body: "<!-- waypoint-finding run=1 n=2 -->\nFinding"},
+			mappedBotNative,
+		}}
+		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, thNative, 1); err != nil || !ok || got.ID != mappedBotNative.ID {
+			t.Fatalf("lastUnansweredPersonReply(mapped helper-bot native) = (%+v, %v, %v), want %s", got, ok, err, mappedBotNative.ID)
+		}
+	})
+
+	t.Run("c11921 unmapping a GitHub person does not re-draft their unchanged mirrored issue", func(t *testing.T) {
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		fj, err := e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.f = fj
+		gh, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Name: str("gh-c11921"), Kind: str("github"), BaseURL: str("https://github.com")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, gh.ID, []ForgePersonInput{
+			{Login: "alice", User: e.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		body := "_Opened on GitHub by **alice** as [#921](https://github.com/org/app/issues/921)._\n\nLegitimate issue body."
+		key := w.issue(921, "Alice mirrored issue", body, "mirror")
+		agentActor := (&draftWorld{e: e, p: w.p}).agents()["agent"]
+		if d := e.get(agentActor, key); d.Draft || d.Outside {
+			t.Fatalf("expected mapped-person mirrored issue to be published: %+v", d.Issue)
+		}
+		// Remove alice from GitHub forge_people and re-sync the unchanged issue.
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, gh.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		w.issue(921, "Alice mirrored issue", body, "mirror")
+		if d := e.get(agentActor, key); d.Draft || d.Outside {
+			t.Fatalf("unchanged previously admitted mirrored issue was re-drafted after unmapping author: draft=%v outside=%v", d.Draft, d.Outside)
+		}
+		// A subsequent edit from outside IS held in outside_text while the issue stays published.
+		w.issue(921, "Alice mirrored issue", "_Opened on GitHub by **alice** as [#921](https://github.com/org/app/issues/921)._\n\nEdited later.", "mirror")
+		if d := e.get(agentActor, key); d.Draft || d.Outside || !strings.Contains(d.Description, "Legitimate issue body.") {
+			t.Fatalf("published mirrored issue should keep approved text while edit waits: %+v", d.Issue)
+		}
+		if held := w.outside(key); len(held) != 1 || !strings.Contains(held[0].Body, "Edited later.") {
+			t.Fatalf("expected edited text held in outside_text, got %+v", held)
+		}
+	})
+
+	t.Run("c11922 discarded pre-upgrade outside_pr_text and outside_text stay discarded when relayed_from is backfilled", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.f = fj
+		pr := be.open()
+		noteBody := "**mallory** commented on GitHub:\n\nSpam comment.\n\n<!-- forge-sync:comment github 11922 -->"
+		// Simulate a pre-upgrade discarded outside_pr_text row with relayed_from = ''.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, body, body_hash, state, decided_by, created_at, updated_at)
+			VALUES (?, 'c-11922', 'comment', 'mirror', '', ?, ?, 'discarded', ?, 10, 10)`,
+			pr.ID, noteBody, textHash(noteBody), be.admin.ID()); err != nil {
+			t.Fatal(err)
+		}
+		be.s.screenNotes(be.ctx, fj, pr, []PRNote{{ID: "c-11922", Kind: "comment", Author: "mirror", Body: noteBody}})
+		var state, relayedFrom string
+		var decidedBy sql.NullInt64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state, relayed_from, decided_by FROM outside_pr_text WHERE pr_id = ? AND external_id = 'c-11922'`, pr.ID).
+			Scan(&state, &relayedFrom, &decidedBy); err != nil {
+			t.Fatal(err)
+		}
+		if state != "discarded" || relayedFrom != "github" || !decidedBy.Valid || decidedBy.Int64 != be.admin.ID() {
+			t.Fatalf("discarded PR row mutated on relayed_from backfill: state=%q relayed_from=%q decided_by=%+v", state, relayedFrom, decidedBy)
+		}
+
+		// Sibling: pre-upgrade discarded outside_text row with relayed_from = '' must stay discarded.
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		w.f, err = e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := w.issue(11922, "Base title", "Base body.", "me")
+		iss := e.get(e.admin, key)
+		editBody := "_Opened on GitHub by **mallory** as [#11922](https://github.com/org/app/issues/11922)._\n\nSpam edit."
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO outside_text(issue_id, forge_id, external_id, author, relayed_from, title, body, created_at, updated_at, discarded)
+			VALUES (?, ?, '', 'mirror', '', 'Base title', ?, 10, 10, 1)`, iss.ID, w.f.ID, editBody); err != nil {
+			t.Fatal(err)
+		}
+		w.issue(11922, "Base title", editBody, "mirror")
+		var disc bool
+		var issueRelayedFrom string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT discarded, relayed_from FROM outside_text WHERE issue_id = ? AND external_id = ''`, iss.ID).
+			Scan(&disc, &issueRelayedFrom); err != nil {
+			t.Fatal(err)
+		}
+		if !disc || issueRelayedFrom != "github" {
+			t.Fatalf("discarded outside_text row mutated on relayed_from backfill: discarded=%v relayed_from=%q", disc, issueRelayedFrom)
 		}
 	})
 }

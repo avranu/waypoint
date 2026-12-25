@@ -140,7 +140,10 @@ type ShippingRun struct {
 // request asked for changes. Mirrored reviews are keyed by (relayed_from,
 // relay_author) so distinct source-forge reviewers never collapse onto the
 // shared mirror transport account; unattributed mirror transport rows
-// (relay_author=”) are never attributed to the mirror account itself (WP-2705).
+// (relay_author=”) are never attributed to the mirror account itself, and
+// source-forge listed agent accounts (user_id IS NULL, not mapped to a person)
+// are excluded just like native agent accounts while mapped people and
+// unmapped human reviewers hold merge fail-safely (WP-2705).
 func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.relay_author, e.relayed_from, e.kind FROM pr_events e
 		JOIN pull_requests p ON p.id = e.pr_id
@@ -150,17 +153,17 @@ func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string,
 			AND CASE
 				WHEN fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
 				THEN e.relay_author != '' AND e.relayed_from NOT IN ('', 'mirror')
-					AND NOT (
+					AND (
 						EXISTS (
 							SELECT 1 FROM forge_people sfp
 							JOIN forges sg ON sg.id = sfp.forge_id
-							WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NULL
+							WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NOT NULL
 								AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(sfp.login))
 						)
-						AND NOT EXISTS (
+						OR NOT EXISTS (
 							SELECT 1 FROM forge_people sfp
 							JOIN forges sg ON sg.id = sfp.forge_id
-							WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NOT NULL
+							WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NULL
 								AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(sfp.login))
 						)
 					)

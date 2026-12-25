@@ -164,7 +164,10 @@ func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldP
 	now := s.nowMS()
 	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, path, line, body, body_hash, created_at, updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, relayed_from = excluded.relayed_from, url = excluded.url, path = excluded.path,
-			line = excluded.line, body = excluded.body, body_hash = excluded.body_hash, state = 'held', decided_by = NULL, updated_at = excluded.updated_at
+			line = excluded.line, body = excluded.body, body_hash = excluded.body_hash,
+			state = CASE WHEN outside_pr_text.body_hash != excluded.body_hash THEN 'held' ELSE outside_pr_text.state END,
+			decided_by = CASE WHEN outside_pr_text.body_hash != excluded.body_hash THEN NULL ELSE outside_pr_text.decided_by END,
+			updated_at = CASE WHEN outside_pr_text.body_hash != excluded.body_hash THEN excluded.updated_at ELSE outside_pr_text.updated_at END
 		WHERE outside_pr_text.body_hash != excluded.body_hash OR outside_pr_text.relayed_from != excluded.relayed_from`,
 		prID, h.externalID, h.kind, h.author, h.relayedFrom, h.url, h.path, h.line, clipText(strings.TrimSpace(h.body), 20000), hash, now, now); err != nil {
 		s.log.WarnContext(ctx, "hold text from outside", "pr", prID, "err", err)
@@ -344,14 +347,19 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 	now := s.nowMS()
 	if _, err := t.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, title, body, body_hash, head_sha, created_at, updated_at)
 		VALUES (?, '', 'pull', ?,?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, relayed_from = excluded.relayed_from, url = excluded.url,
-			title = excluded.title, head_sha = excluded.head_sha, updated_at = excluded.updated_at,
+			title = excluded.title, head_sha = excluded.head_sha,
+			updated_at = CASE
+				WHEN outside_pr_text.title != excluded.title OR outside_pr_text.head_sha != excluded.head_sha OR outside_pr_text.state = 'approved'
+					OR (? AND outside_pr_text.body_hash != excluded.body_hash)
+				THEN excluded.updated_at ELSE outside_pr_text.updated_at END,
 			body = CASE WHEN ? THEN excluded.body ELSE outside_pr_text.body END,
 			body_hash = CASE WHEN ? THEN excluded.body_hash ELSE outside_pr_text.body_hash END,
-			state = CASE WHEN outside_pr_text.state = 'approved' THEN 'held' ELSE outside_pr_text.state END, decided_by = NULL
+			state = CASE WHEN outside_pr_text.state = 'approved' THEN 'held' ELSE outside_pr_text.state END,
+			decided_by = CASE WHEN outside_pr_text.state = 'approved' THEN NULL ELSE outside_pr_text.decided_by END
 		WHERE outside_pr_text.title != excluded.title OR outside_pr_text.head_sha != excluded.head_sha OR outside_pr_text.state = 'approved'
 			OR outside_pr_text.relayed_from != excluded.relayed_from
 			OR (? AND outside_pr_text.body_hash != excluded.body_hash)`,
-		pr.ID, pr.Author, relayedFrom, pr.URL, title, excerpt(body, 20000), hash, pr.HeadSHA, now, now, body != "", body != "", body != ""); err != nil {
+		pr.ID, pr.Author, relayedFrom, pr.URL, title, excerpt(body, 20000), hash, pr.HeadSHA, now, now, body != "", body != "", body != "", body != ""); err != nil {
 		return err
 	}
 	wasArmed := pr.ArmedAt != nil

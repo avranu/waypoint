@@ -226,49 +226,10 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 		reread = append(reread, restoreIDs...)
 		// Immediately quarantine live review_comments from bots removed from
 		// the allowlist (unless person-approved or mapped as a source-forge
-		// person) — holding them in outside_pr_text first so people can still
-		// review/approve them if the background reread fails.
+		// person) by blanking and marking them gone; rereadReviewComments
+		// below fetches the exact raw forge text and holds it in outside_pr_text
+		// with its true body_hash (same invariant as 0079_outside_pulls.sql).
 		now := s.nowMS()
-		// #nosec G202 -- botPlaceholders is fixed '?' placeholders only; values are bound
-		holdRows, err := t.QueryContext(ctx, `SELECT c.pr_id, c.kind, c.ext_id, c.author, c.relay_author, c.relayed_from, c.url, c.path, coalesce(c.line, 0), c.body, c.created_at, c.updated_at
-			FROM review_comments c
-			WHERE c.gone_at IS NULL AND c.kind != 'finding' AND c.finding_id IS NULL
-				AND c.bot = 1 AND c.relay_author != ''
-				AND EXISTS (
-					SELECT 1 FROM pull_requests p
-					JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-					WHERE p.id = c.pr_id
-						AND lower(c.author) = lower(g.mirror_account)
-				)
-				AND lower(c.relay_author) NOT IN (`+botPlaceholders+`)
-				AND NOT EXISTS (
-					SELECT 1 FROM outside_pr_text o
-					WHERE o.pr_id = c.pr_id AND o.state = 'approved' AND o.external_id != ''
-						AND (o.external_id = c.ext_id
-							OR (c.kind = 'relayed' AND c.ext_id LIKE o.external_id || '.%'))
-				)
-				AND NOT (
-					c.relayed_from NOT IN ('', 'mirror')
-					AND EXISTS (
-						SELECT 1 FROM forge_people fp
-						JOIN forges sg ON sg.id = fp.forge_id
-						WHERE sg.kind = c.relayed_from
-							AND fp.login = c.relay_author COLLATE NOCASE
-							AND fp.user_id IS NOT NULL
-							AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(fp.login))
-					)
-				)
-			ORDER BY c.pr_id, CASE WHEN c.kind = 'relayed' THEN 1 ELSE 0 END, c.id`, botArgs...)
-		if err != nil {
-			return err
-		}
-		toHold, err := scanQuarantinedReviewComments(holdRows)
-		if err != nil {
-			return err
-		}
-		if err := holdQuarantinedReviewComments(ctx, t, toHold, now); err != nil {
-			return err
-		}
 		revokeArgs := append([]any{now}, botArgs...)
 		// #nosec G202 -- botPlaceholders is fixed '?' placeholders only; values are bound
 		revokedIDs, err := queryIDs(ctx, t, `UPDATE review_comments

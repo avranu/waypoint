@@ -402,19 +402,24 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 
 // isFindingReplyAuthor reports whether c is a finding-thread reply Waypoint
 // should answer: written by a mapped Waypoint person (user_id IS NOT NULL), or
-// an outsider comment a person explicitly approved in outside_pr_text. Listed
-// forge agent accounts (user_id NULL) return false.
+// a non-bot outsider comment a person explicitly approved in outside_pr_text.
+// Mapped people take precedence over login-name bot heuristics, while listed
+// forge agent accounts (user_id NULL), allowlisted bots, unmapped bot logins,
+// and headerless mirror posts return false.
 func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge, prID int64, c ThreadComment) (bool, error) {
 	if isMirrorAccount(f, c.Author) {
 		res, err := s.screenForgeContentErr(ctx, q, f, c.Author, c.Body, relayContentComment, true)
 		if err != nil {
 			return false, err
 		}
-		if !res.RelayValid || res.TrustedBot || isBotLogin(res.Author) {
+		if !res.RelayValid || res.TrustedBot {
 			return false, nil
 		}
 		if res.Person {
 			return true, nil
+		}
+		if isBotLogin(res.Author) {
+			return false, nil
 		}
 		isAgent, err := s.relayedAgentAccountErr(ctx, q, f, res.SourceKind, res.Author)
 		if err != nil {
@@ -435,6 +440,9 @@ func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge,
 	case forgeLoginAgentAcct:
 		return false, nil
 	default:
+		if isBotLogin(c.Author) {
+			return false, nil
+		}
 		return s.isOutsidePRApprovedErr(ctx, q, prID, c.ID, c.Body)
 	}
 }
@@ -452,11 +460,7 @@ func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *F
 		if isWaypointText(c.Body) {
 			return ThreadComment{}, false, nil
 		}
-		if isMirrorAccount(f, c.Author) {
-			if isBotText(c.Body) {
-				continue
-			}
-		} else if !isPersonComment(c) {
+		if isBotText(c.Body) {
 			continue
 		}
 		ok, err := s.isFindingReplyAuthor(ctx, q, f, prID, c)

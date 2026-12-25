@@ -56,7 +56,7 @@ WHERE draft = 0 AND outside = 0
       WHERE el.issue_id = issues.id AND el.mirror = 1
         AND (lower(issues.text_agent) = 'forge/' || lower(f.mirror_account)
              OR lower(issues.reporter_agent) = 'forge/' || lower(f.mirror_account)
-             OR instr(ltrim(issues.description), '_Opened on GitHub by **') = 1)
+             OR instr(ltrim(issues.description, ' ' || char(9) || char(10) || char(13)), '_Opened on GitHub by **') = 1)
   )
   AND NOT EXISTS (
       SELECT 1 FROM audit_log a
@@ -64,63 +64,13 @@ WHERE draft = 0 AND outside = 0
         AND (a.detail LIKE 'approved an issue %' OR a.detail LIKE 'approved a new title and description %')
   );
 
--- Promote legacy pre-WP-2705 person-approved mirror comments to
--- outside_approved = 1 (at most as many comments per issue as unaccounted
--- person outside.approve audit rows on that issue, preferring comments with
--- empty agent and matching audit timestamp so one approval never exempts
--- unapproved laundered mirror comments on the same issue).
-WITH approvals AS (
-    SELECT a.target_id AS issue_id,
-           lower(trim(replace(replace(replace(lower(a.detail),
-               'approved an edit to a comment by ', ''),
-               'approved a comment by ', ''),
-               ' from outside', ''))) AS approved_author,
-           count(*) AS total_approvals,
-           max(a.created_at) AS max_approved_at
-    FROM audit_log a
-    WHERE a.action = 'outside.approve' AND a.target_type = 'issue'
-      AND a.user_id IS NOT NULL
-      AND (lower(a.detail) LIKE 'approved a comment by % from outside'
-           OR lower(a.detail) LIKE 'approved an edit to a comment by % from outside')
-    GROUP BY a.target_id, approved_author
-), existing AS (
-    SELECT c.issue_id, lower(c.external_author) AS author, count(*) AS already_marked
-    FROM comments c
-    JOIN comment_links l ON l.comment_id = c.id AND l.origin = 1
-    JOIN forges f ON f.id = l.forge_id AND f.mirror_account != ''
-    WHERE c.outside_approved = 1 AND lower(c.external_author) = lower(f.mirror_account)
-    GROUP BY c.issue_id, lower(c.external_author)
-), ranked AS (
-    SELECT c.id,
-           ap.total_approvals - coalesce(ex.already_marked, 0) AS remaining,
-           row_number() OVER (
-               PARTITION BY c.issue_id, lower(c.external_author)
-               ORDER BY CASE WHEN c.agent = '' THEN 0 ELSE 1 END,
-                        CASE WHEN EXISTS (
-                            SELECT 1 FROM audit_log a
-                            WHERE a.action = 'outside.approve' AND a.target_type = 'issue'
-                              AND a.target_id = c.issue_id AND a.user_id IS NOT NULL
-                              AND a.created_at = c.updated_at
-                              AND lower(a.detail) IN (
-                                  'approved a comment by ' || lower(c.external_author) || ' from outside',
-                                  'approved an edit to a comment by ' || lower(c.external_author) || ' from outside'
-                              )
-                        ) THEN 0 ELSE 1 END,
-                        c.id
-           ) AS rn
-    FROM comments c
-    JOIN comment_links l ON l.comment_id = c.id AND l.origin = 1
-    JOIN forges f ON f.id = l.forge_id AND f.mirror_account != ''
-    JOIN approvals ap ON ap.issue_id = c.issue_id AND ap.approved_author = lower(c.external_author)
-    LEFT JOIN existing ex ON ex.issue_id = c.issue_id AND ex.author = lower(c.external_author)
-    WHERE c.outside_approved = 0
-      AND lower(c.external_author) = lower(f.mirror_account)
-      AND c.created_at <= ap.max_approved_at
-)
-UPDATE comments
-SET outside_approved = 1
-WHERE id IN (SELECT id FROM ranked WHERE rn <= remaining);
-
+-- Quarantine pre-WP-2705 mirror-account issue comments that have not been
+-- explicitly marked outside_approved = 1 (same fail-closed pattern as
+-- 0077_outside_text.sql: audit_log does not carry comment_id, so guessing per-
+-- comment legacy approvals from audit rows would risk promoting unapproved
+-- stranger comments). Resetting last_synced_at below causes SyncRepo to
+-- immediately re-release mapped source-forge humans' comments while strangers
+-- remain safely held in outside_text for human approval.
 CREATE TEMP TABLE wp2705_mirror_comments AS
 SELECT c.id AS comment_id, c.issue_id, l.forge_id, l.external_id, l.url, c.external_author, c.body, c.created_at, c.updated_at
 FROM comments c
@@ -306,77 +256,50 @@ WHERE kind != 'finding' AND finding_id IS NULL
 -- Quarantine previously imported mirror-account PR review comments that were
 -- not explicitly approved in outside_pr_text, are not from an allowlisted
 -- trusted relayed review bot, and are not from a mapped Waypoint person on
--- their source forge. Live quarantined comments are held in outside_pr_text
--- BEFORE review_comments.body is blanked so people can review and approve them
--- immediately without waiting for syncReviewComments.
-CREATE TEMP TABLE wp2705_mirror_review_comments AS
-SELECT c.id, c.pr_id, c.kind, c.ext_id,
-    CASE WHEN c.kind = 'relayed' AND instr(c.ext_id, '.') > 1
-         THEN substr(c.ext_id, 1, instr(c.ext_id, '.') - 1)
-         ELSE c.ext_id END AS parent_ext_id,
-    CASE WHEN c.relay_author != '' THEN c.relay_author ELSE c.author END AS hold_author,
-    CASE WHEN c.relayed_from != '' THEN c.relayed_from ELSE 'mirror' END AS hold_relayed_from,
-    c.url, c.path, coalesce(c.line, 0) AS line, c.body, c.created_at, c.updated_at, c.gone_at
-FROM review_comments c
-JOIN pull_requests p ON p.id = c.pr_id
-JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-WHERE c.kind != 'finding' AND c.finding_id IS NULL
-  AND lower(c.author) = lower(g.mirror_account)
-  AND NOT EXISTS (
-      SELECT 1 FROM outside_pr_text o
-      WHERE o.pr_id = c.pr_id AND o.state = 'approved' AND o.external_id != ''
-        AND (o.external_id = c.ext_id
-             OR (c.kind = 'relayed' AND c.ext_id LIKE o.external_id || '.%'))
-  )
-  AND NOT (
-      c.relay_author != ''
-      AND c.relayed_from NOT IN ('', 'mirror')
-      AND EXISTS (
-          SELECT 1 FROM json_each(coalesce(
-              (SELECT value FROM server_settings WHERE key = 'trusted_relayed_review_bots' AND trim(value) != '' AND json_valid(value) AND json_type(value) = 'array'),
-              '["coderabbitai[bot]"]'
-          )) WHERE lower(trim(value)) = lower(c.relay_author)
-      )
-  )
-  AND NOT (
-      c.relay_author != ''
-      AND c.relayed_from NOT IN ('', 'mirror')
-      AND EXISTS (
-          SELECT 1 FROM forge_people fp
-          JOIN forges sg ON sg.id = fp.forge_id
-          WHERE sg.kind = c.relayed_from
-            AND fp.login = c.relay_author COLLATE NOCASE
-            AND fp.user_id IS NOT NULL
-            AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(fp.login))
-      )
-  );
-
-INSERT OR IGNORE INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, path, line, body, body_hash, created_at, updated_at)
-SELECT pr_id, parent_ext_id,
-    CASE WHEN min(CASE WHEN kind = 'relayed' THEN 1 ELSE 0 END) = 1 THEN 'review' ELSE min(CASE WHEN kind != 'relayed' THEN kind END) END,
-    min(hold_author),
-    min(hold_relayed_from),
-    max(url),
-    CASE WHEN max(CASE WHEN kind = 'relayed' THEN 1 ELSE 0 END) = 1 THEN '' ELSE max(path) END,
-    CASE WHEN max(CASE WHEN kind = 'relayed' THEN 1 ELSE 0 END) = 1 THEN 0 ELSE max(line) END,
-    substr(group_concat(body, char(10) || char(10)), 1, 20000),
-    '',
-    min(created_at),
-    max(updated_at)
-FROM (
-    SELECT * FROM wp2705_mirror_review_comments
-    WHERE gone_at IS NULL AND parent_ext_id != '' AND trim(body) != ''
-    ORDER BY pr_id, parent_ext_id, CASE WHEN kind = 'relayed' THEN 1 ELSE 0 END, id
-)
-GROUP BY pr_id, parent_ext_id;
-
+-- their source forge. Following 0079_outside_pulls.sql, review_comments.body
+-- is an excerpted/split copy and cannot produce a valid raw-text body_hash for
+-- outside_pr_text; blanking and marking them gone hides them immediately, and
+-- the next forge read (syncReviewComments) holds the exact raw forge text with
+-- its true body_hash so person approval sticks.
 UPDATE review_comments
 SET body = '',
     bot = 0,
     gone_at = coalesce(gone_at, CAST(strftime('%s', 'now') AS INTEGER) * 1000)
-WHERE id IN (SELECT id FROM wp2705_mirror_review_comments);
-
-DROP TABLE wp2705_mirror_review_comments;
+WHERE kind != 'finding' AND finding_id IS NULL
+  AND EXISTS (
+      SELECT 1 FROM pull_requests p
+      JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
+      WHERE p.id = review_comments.pr_id
+        AND lower(review_comments.author) = lower(g.mirror_account)
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM outside_pr_text o
+      WHERE o.pr_id = review_comments.pr_id AND o.state = 'approved' AND o.external_id != ''
+        AND (o.external_id = review_comments.ext_id
+             OR (review_comments.kind = 'relayed' AND review_comments.ext_id LIKE o.external_id || '.%'))
+  )
+  AND NOT (
+      review_comments.relay_author != ''
+      AND review_comments.relayed_from NOT IN ('', 'mirror')
+      AND EXISTS (
+          SELECT 1 FROM json_each(coalesce(
+              (SELECT value FROM server_settings WHERE key = 'trusted_relayed_review_bots' AND trim(value) != '' AND json_valid(value) AND json_type(value) = 'array'),
+              '["coderabbitai[bot]"]'
+          )) WHERE lower(trim(value)) = lower(review_comments.relay_author)
+      )
+  )
+  AND NOT (
+      review_comments.relay_author != ''
+      AND review_comments.relayed_from NOT IN ('', 'mirror')
+      AND EXISTS (
+          SELECT 1 FROM forge_people fp
+          JOIN forges sg ON sg.id = fp.forge_id
+          WHERE sg.kind = review_comments.relayed_from
+            AND fp.login = review_comments.relay_author COLLATE NOCASE
+            AND fp.user_id IS NOT NULL
+            AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(fp.login))
+      )
+  );
 
 -- Recompute bot on surviving live mirror review comments so mapped human
 -- reviewers (previously stored with bot=1 under a bot-named mirror) count as

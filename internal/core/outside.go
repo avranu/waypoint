@@ -225,7 +225,14 @@ func (s *Service) holdOutside(ctx context.Context, t *tx, f *Forge, h heldText) 
 	res, err := t.ExecContext(ctx, `INSERT INTO outside_text(issue_id, comment_id, forge_id, external_id, url, author, relayed_from, title, body, created_at, updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id, forge_id, external_id) DO UPDATE SET
 		comment_id = excluded.comment_id, url = excluded.url, author = excluded.author, relayed_from = excluded.relayed_from, title = excluded.title, body = excluded.body,
-		updated_at = excluded.updated_at, discarded = 0
+		updated_at = CASE
+			WHEN outside_text.body != excluded.body OR outside_text.title != excluded.title
+				OR coalesce(outside_text.comment_id, 0) != coalesce(excluded.comment_id, 0)
+			THEN excluded.updated_at ELSE outside_text.updated_at END,
+		discarded = CASE
+			WHEN outside_text.body != excluded.body OR outside_text.title != excluded.title
+				OR coalesce(outside_text.comment_id, 0) != coalesce(excluded.comment_id, 0)
+			THEN 0 ELSE outside_text.discarded END
 		WHERE outside_text.body != excluded.body OR outside_text.title != excluded.title
 			OR outside_text.relayed_from != excluded.relayed_from
 			OR coalesce(outside_text.comment_id, 0) != coalesce(excluded.comment_id, 0)`,
@@ -275,8 +282,7 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 		return s.write(ctx, SystemActor(), func(t *tx) error { return s.releaseOutsideIssue(ctx, t, cur.ID, agent) })
 	case outside && f != nil && f.MirrorAccount != "" &&
 		(strings.EqualFold(cur.TextAgent, forgeLoginAgent(f.MirrorAccount)) ||
-			strings.EqualFold(cur.ReporterAgent, forgeLoginAgent(f.MirrorAccount)) ||
-			(relayedFrom != "" && strings.HasPrefix(strings.TrimLeft(cur.Description, " \t\r\n"), "_Opened on GitHub by **"))):
+			strings.EqualFold(cur.ReporterAgent, forgeLoginAgent(f.MirrorAccount))):
 		approved, err := s.hasApprovedOutsideIssue(ctx, s.db.R, cur.ID)
 		if err != nil {
 			return err
@@ -723,7 +729,7 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 		      WHERE el.issue_id = issues.id AND el.mirror = 1 AND r.forge_id = ?
 		  )
 		  AND (lower(text_agent) = lower(?) OR lower(reporter_agent) = lower(?)
-		       OR instr(ltrim(description), '_Opened on GitHub by **') = 1)
+		       OR instr(ltrim(description, ' ' || char(9) || char(10) || char(13)), '_Opened on GitHub by **') = 1)
 		  AND NOT EXISTS (
 		      SELECT 1 FROM audit_log a
 		      WHERE a.action = 'outside.approve' AND a.target_type = 'issue' AND a.target_id = issues.id
@@ -736,56 +742,6 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 		extID, url, author   string
 		body                 string
 		createdAt, updatedAt int64
-	}
-	if _, err := t.ExecContext(ctx, `WITH approvals AS (
-			SELECT a.target_id AS issue_id,
-			       count(*) AS total_approvals,
-			       max(a.created_at) AS max_approved_at
-			FROM audit_log a
-			WHERE a.action = 'outside.approve' AND a.target_type = 'issue'
-			  AND a.user_id IS NOT NULL
-			  AND lower(a.detail) IN (
-			      'approved a comment by ' || lower(?) || ' from outside',
-			      'approved an edit to a comment by ' || lower(?) || ' from outside'
-			  )
-			GROUP BY a.target_id
-		), existing AS (
-			SELECT c.issue_id, count(*) AS already_marked
-			FROM comments c
-			JOIN comment_links l ON l.comment_id = c.id AND l.origin = 1
-			WHERE l.forge_id = ? AND lower(c.external_author) = lower(?) AND c.outside_approved = 1
-			GROUP BY c.issue_id
-		), ranked AS (
-			SELECT c.id,
-			       ap.total_approvals - coalesce(ex.already_marked, 0) AS remaining,
-			       row_number() OVER (
-			           PARTITION BY c.issue_id
-			           ORDER BY CASE WHEN c.agent = '' THEN 0 ELSE 1 END,
-			                    CASE WHEN EXISTS (
-			                        SELECT 1 FROM audit_log a
-			                        WHERE a.action = 'outside.approve' AND a.target_type = 'issue'
-			                          AND a.target_id = c.issue_id AND a.user_id IS NOT NULL
-			                          AND a.created_at = c.updated_at
-			                          AND lower(a.detail) IN (
-			                              'approved a comment by ' || lower(?) || ' from outside',
-			                              'approved an edit to a comment by ' || lower(?) || ' from outside'
-			                          )
-			                    ) THEN 0 ELSE 1 END,
-			                    c.id
-			       ) AS rn
-			FROM comments c
-			JOIN comment_links l ON l.comment_id = c.id AND l.origin = 1
-			JOIN approvals ap ON ap.issue_id = c.issue_id
-			LEFT JOIN existing ex ON ex.issue_id = c.issue_id
-			WHERE l.forge_id = ? AND lower(c.external_author) = lower(?)
-			  AND c.outside_approved = 0
-			  AND c.created_at <= ap.max_approved_at
-		)
-		UPDATE comments
-		SET outside_approved = 1
-		WHERE id IN (SELECT id FROM ranked WHERE rn <= remaining)`,
-		account, account, forgeID, account, account, account, forgeID, account); err != nil {
-		return nil, err
 	}
 	rows, err := t.QueryContext(ctx, `SELECT c.id, c.issue_id, l.external_id, l.url, c.external_author, c.body, c.created_at, c.updated_at
 		FROM comments c
@@ -954,50 +910,6 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 		  AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ?)`, account, account, forgeID, account, forgeID); err != nil {
 		return nil, err
 	}
-	holdRows, err := t.QueryContext(ctx, `SELECT c.pr_id, c.kind, c.ext_id, c.author, c.relay_author, c.relayed_from, c.url, c.path, coalesce(c.line, 0), c.body, c.created_at, c.updated_at
-		FROM review_comments c
-		WHERE c.gone_at IS NULL AND c.kind != 'finding' AND c.finding_id IS NULL
-		  AND lower(c.author) = lower(?)
-		  AND c.pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ?)
-		  AND NOT EXISTS (
-		      SELECT 1 FROM outside_pr_text o
-		      WHERE o.pr_id = c.pr_id AND o.state = 'approved' AND o.external_id != ''
-		        AND (o.external_id = c.ext_id
-		             OR (c.kind = 'relayed' AND c.ext_id LIKE o.external_id || '.%'))
-		  )
-		  AND NOT (
-		      c.relay_author != ''
-		      AND c.relayed_from NOT IN ('', 'mirror')
-		      AND EXISTS (
-		          SELECT 1 FROM json_each(coalesce(
-		              (SELECT value FROM server_settings WHERE key = ? AND trim(value) != '' AND json_valid(value) AND json_type(value) = 'array'),
-		              '["coderabbitai[bot]"]'
-		          )) WHERE lower(trim(value)) = lower(c.relay_author)
-		      )
-		  )
-		  AND NOT (
-		      c.relay_author != ''
-		      AND c.relayed_from NOT IN ('', 'mirror')
-		      AND EXISTS (
-		          SELECT 1 FROM forge_people fp
-		          JOIN forges sg ON sg.id = fp.forge_id
-		          WHERE sg.kind = c.relayed_from
-		            AND fp.login = c.relay_author COLLATE NOCASE
-		            AND fp.user_id IS NOT NULL
-		            AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(fp.login))
-		      )
-		  )
-		ORDER BY c.pr_id, CASE WHEN c.kind = 'relayed' THEN 1 ELSE 0 END, c.id`, account, forgeID, trustedRelayedReviewBotsSetting)
-	if err != nil {
-		return nil, err
-	}
-	toHold, err := scanQuarantinedReviewComments(holdRows)
-	if err != nil {
-		return nil, err
-	}
-	if err := holdQuarantinedReviewComments(ctx, t, toHold, now); err != nil {
-		return nil, err
-	}
 	rereadPRs, err := queryIDs(ctx, t, `UPDATE review_comments
 		SET body = '',
 		    bot = 0,
@@ -1053,127 +965,6 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 		return nil, err
 	}
 	return rereadPRs, nil
-}
-
-type quarantinedReviewComment struct {
-	prID        int64
-	kind        string
-	extID       string
-	author      string
-	relayAuthor string
-	relayedFrom string
-	url         string
-	path        string
-	line        int
-	body        string
-	createdAt   int64
-	updatedAt   int64
-}
-
-func scanQuarantinedReviewComments(rows *sql.Rows) ([]quarantinedReviewComment, error) {
-	defer rows.Close()
-	var out []quarantinedReviewComment
-	for rows.Next() {
-		var r quarantinedReviewComment
-		if err := rows.Scan(&r.prID, &r.kind, &r.extID, &r.author, &r.relayAuthor, &r.relayedFrom, &r.url, &r.path, &r.line, &r.body, &r.createdAt, &r.updatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// holdQuarantinedReviewComments inserts live quarantined PR review comments
-// into outside_pr_text (grouped by parent external_id for split kind='relayed'
-// reviews) before review_comments.body is blanked, so people can review and
-// approve them immediately without waiting for syncReviewComments.
-func holdQuarantinedReviewComments(ctx context.Context, t *tx, list []quarantinedReviewComment, now int64) error {
-	type groupKey struct {
-		prID  int64
-		extID string
-	}
-	type groupVal struct {
-		prID        int64
-		extID       string
-		kind        string
-		author      string
-		relayedFrom string
-		url         string
-		path        string
-		line        int
-		bodies      []string
-		split       bool
-		createdAt   int64
-		updatedAt   int64
-	}
-	var order []groupKey
-	groups := map[groupKey]*groupVal{}
-	for _, r := range list {
-		body := strings.TrimSpace(r.body)
-		if body == "" {
-			continue
-		}
-		extID := r.extID
-		kind := r.kind
-		path, line := r.path, r.line
-		split := false
-		if r.kind == "relayed" {
-			if dot := strings.IndexByte(r.extID, '.'); dot > 0 {
-				extID = r.extID[:dot]
-			}
-			kind, path, line, split = "review", "", 0, true
-		}
-		if extID == "" {
-			continue
-		}
-		k := groupKey{prID: r.prID, extID: extID}
-		g, ok := groups[k]
-		if !ok {
-			g = &groupVal{
-				prID:        r.prID,
-				extID:       extID,
-				kind:        kind,
-				author:      cmp(r.relayAuthor, r.author),
-				relayedFrom: cmp(r.relayedFrom, "mirror"),
-				url:         r.url,
-				path:        path,
-				line:        line,
-				split:       split,
-				createdAt:   orMS(r.createdAt, now),
-				updatedAt:   orMS(r.updatedAt, now),
-			}
-			groups[k] = g
-			order = append(order, k)
-		} else {
-			if split {
-				g.split, g.path, g.line = true, "", 0
-			}
-			if g.url == "" {
-				g.url = r.url
-			}
-			if r.createdAt > 0 && r.createdAt < g.createdAt {
-				g.createdAt = r.createdAt
-			}
-			if r.updatedAt > g.updatedAt {
-				g.updatedAt = r.updatedAt
-			}
-		}
-		g.bodies = append(g.bodies, body)
-	}
-	for _, k := range order {
-		g := groups[k]
-		joined := strings.Join(g.bodies, "\n\n")
-		hash := ""
-		if !g.split && len(g.bodies) == 1 {
-			hash = textHash(joined)
-		}
-		if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, path, line, body, body_hash, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			g.prID, g.extID, g.kind, g.author, g.relayedFrom, g.url, g.path, g.line, clipText(joined, 20000), hash, g.createdAt, g.updatedAt); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // forgePeople lists a forge's logins that are Waypoint people or agents'
