@@ -47,13 +47,19 @@ func (item rejectionVerifyItem) refusalReason() string {
 	return "independent cross-family verification"
 }
 
-// authorFamiliesOf returns the deduped canonical gateway families of the
-// given author source strings (models, agent names, claimed-by values).
+// authorFamiliesOf returns the deduped canonical gateway families present
+// in the given author source strings (models, agent names, claimed-by
+// values). Every family present in a source counts — a composite
+// author_model like "gemini-4-neon-high claude" names both (WP-6066.2) —
+// matching the way gatewayExcludeForFamilies matches family words.
 func authorFamiliesOf(sources ...string) []string {
 	var out []string
 	for _, src := range sources {
-		if fam := modelFamilyOf(src); fam != "" && !slices.Contains(out, fam) {
-			out = append(out, fam)
+		low := strings.ToLower(src)
+		for _, f := range gatewayFamilies {
+			if slices.ContainsFunc(f.words, func(w string) bool { return familyWordIn(low, w) }) && !slices.Contains(out, f.name) {
+				out = append(out, f.name)
+			}
 		}
 	}
 	return out
@@ -63,24 +69,38 @@ func authorFamiliesOf(sources ...string) []string {
 // come from for an audit (WP-6055.1): the recorded author_model snapshot,
 // plus — for stage-review audits, whose snapshot may be empty or stale — the
 // live stage author as settleStageFromAudit resolves it: the stage session's
-// agent+model and the issue's claimed-by.
-func (s *Service) auditAuthorFamilies(ctx context.Context, auditID int64, purpose, authorModel string) []string {
+// agent+model and the issue's claimed-by. The stage run is looked up in any
+// state (WP-6066.1): after settle it sits in revising/failed with audit_id
+// retained, and agents are told to reject findings in exactly those states.
+// Read errors propagate; a missing session/issue row (ErrNoRows) is treated
+// as absent, not failed.
+func (s *Service) auditAuthorFamilies(ctx context.Context, auditID int64, purpose, authorModel string) ([]string, error) {
 	sources := []string{authorModel}
 	if purpose == AuditStageReview && s.stages != nil {
-		if run, err := s.stages.StageByAuditID(ctx, auditID); err == nil && run != nil {
+		run, err := s.stages.StageRunByAuditID(ctx, auditID)
+		if err != nil {
+			return nil, err
+		}
+		if run != nil {
 			if run.SessionID != nil && *run.SessionID > 0 {
 				var agent, model string
-				_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *run.SessionID).Scan(&agent, &model)
+				err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *run.SessionID).Scan(&agent, &model)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
 				sources = append(sources, agent, model)
 			}
 			if run.IssueID > 0 {
 				var claimedBy string
-				_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(claimed_by, '') FROM issues WHERE id = ?`, run.IssueID).Scan(&claimedBy)
+				err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(claimed_by, '') FROM issues WHERE id = ?`, run.IssueID).Scan(&claimedBy)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
 				sources = append(sources, claimedBy)
 			}
 		}
 	}
-	return authorFamiliesOf(sources...)
+	return authorFamiliesOf(sources...), nil
 }
 
 // expandLinkedFindings expands multi-model council sibling links
@@ -181,10 +201,14 @@ func (s *Service) crossFamilyRejectionChain(ctx context.Context, rejecterModel s
 // next eligible fallback, WP-6060.1; a verified record naming the author's
 // own family as verifier would not clear the stage, WP-6053.2; gateway
 // route/pool names with no family stay, the routing excludes handle them) —
-// and non-gateway entries whose concrete model cannot meet
-// VerifierMeetsStrength for item (including unranked non-gateway models such
-// as opencode/muse-spark-* or direct provider models), so multi-entry chains
-// fall through directly to eligible ranked models or the gateway.
+// and entries whose concrete model cannot meet VerifierMeetsStrength for
+// item: every non-gateway entry (including unranked ones such as
+// opencode/muse-spark-* or direct provider models), and gateway entries
+// naming a concrete ranked model (parsed Known(), WP-6066.3 — a weak
+// concrete gateway entry ahead of a strong fallback would otherwise fail
+// closed instead of falling through). Gateway route/pool names (parsed
+// unknown) keep passing through to routing. Multi-entry chains thus fall
+// through directly to eligible ranked models or the gateway.
 func (s *Service) filterChainForItem(ctx context.Context, chain []ChainModel, gwID int64, item rejectionVerifyItem) []ChainModel {
 	out := make([]ChainModel, 0, len(chain))
 	for _, m := range chain {
@@ -192,8 +216,8 @@ func (s *Service) filterChainForItem(ctx context.Context, chain []ChainModel, gw
 			continue
 		}
 		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
-		if !isGateway {
-			parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
+		parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
+		if !isGateway || parsed.Known() {
 			if ok, _ := auditreject.VerifierMeetsStrength(parsed, item.finder, item.bar); !ok {
 				continue
 			}
@@ -266,7 +290,11 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 		}
 		authorFamilies, cached := authorFamsByAudit[r.audit]
 		if !cached {
-			authorFamilies = s.auditAuthorFamilies(ctx, r.audit, purpose, authorModel)
+			families, err := s.auditAuthorFamilies(ctx, r.audit, purpose, authorModel)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			authorFamilies = families
 			authorFamsByAudit[r.audit] = authorFamilies
 		}
 		verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
