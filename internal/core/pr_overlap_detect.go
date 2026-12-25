@@ -313,7 +313,7 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		detected = append(detected, rec)
 	}
 	if len(unchecked) > 0 {
-		return detected, kernel.Invalid("#%d could not be compared with %s: the forge doesn't serve both diffs at their current heads. What was decided for them still stands; check again in a minute", pr.Number, strings.Join(unchecked, ", "))
+		return detected, kernel.Invalid("#%d could not be compared with %s: the forge doesn't serve both diffs at their current heads, or one is too large. A decision to keep them separate still stands; check again once both diffs can be read", pr.Number, strings.Join(unchecked, ", "))
 	}
 	return detected, nil
 }

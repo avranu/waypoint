@@ -779,17 +779,34 @@ func TestPROverlapRelationAddedDuringAssessmentReopens(t *testing.T) {
 // The evidence an agent's clearance records is read by everyone who can view
 // the project, so it names no issue that some of them can't see.
 func TestPROverlapAgentClearHidesUnseenRelations(t *testing.T) {
-	for name, hide := range map[string]func(*bsEnv) error{
-		"draft": func(be *bsEnv) error {
+	for name, hide := range map[string]func(*bsEnv, *Actor) error{
+		"draft": func(be *bsEnv, _ *Actor) error {
 			_, err := be.s.db.W.ExecContext(be.ctx, `UPDATE issues SET draft = 1 WHERE title = 'Task 61'`)
 			return err
 		},
-		"other project": func(be *bsEnv) error {
+		"other project": func(be *bsEnv, _ *Actor) error {
 			other, err := be.s.CreateProject(be.ctx, be.admin, ProjectInput{Key: new("HID"), Name: new("Hidden")})
 			if err != nil {
 				return err
 			}
 			_, err = be.s.db.W.ExecContext(be.ctx, `UPDATE issues SET project_id = ? WHERE title = 'Task 61'`, other.ID)
+			return err
+		},
+		// The agent works only in the repository's second project; readers of
+		// the first see the note, readers of the second the audit entry.
+		"second project of the repository": func(be *bsEnv, agent *Actor) error {
+			other, err := be.s.CreateProject(be.ctx, be.admin, ProjectInput{Key: new("HID"), Name: new("Hidden")})
+			if err != nil {
+				return err
+			}
+			agent.User = be.user("bob", false).User
+			if err := be.s.SetMember(be.ctx, be.admin, other.Key, "bob", "editor"); err != nil {
+				return err
+			}
+			if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'me/app', 0)`, other.ID, be.f.ID); err != nil {
+				return err
+			}
+			_, err = be.s.db.W.ExecContext(be.ctx, `UPDATE issues SET project_id = ? WHERE title IN ('Task 60', 'Task 61')`, other.ID)
 			return err
 		},
 	} {
@@ -799,18 +816,22 @@ func TestPROverlapAgentClearHidesUnseenRelations(t *testing.T) {
 			if len(ov.Relations) != 1 {
 				t.Fatalf("setup: relations = %+v, want one", ov.Relations)
 			}
-			if err := hide(be); err != nil {
+			agent := &Actor{User: be.admin.User, Agent: "claude"}
+			if err := hide(be, agent); err != nil {
 				t.Fatal(err)
 			}
-			got, err := be.s.DismissPROverlap(be.ctx, &Actor{User: be.admin.User, Agent: "claude"}, ov.ID, "independent")
-			if err != nil {
+			be.detectOverlap(t) // records the relation under the issues' present keys
+			if ov = be.overlap(t); len(ov.Relations) != 1 {
+				t.Fatalf("after hiding: relations = %+v, want one", ov.Relations)
+			}
+			if _, err := be.s.DismissPROverlap(be.ctx, agent, ov.ID, "independent"); err != nil {
 				t.Fatal(err)
 			}
 			var detail string
 			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT detail FROM audit_log WHERE action = 'pr.reconcile' ORDER BY id DESC LIMIT 1`).Scan(&detail); err != nil {
 				t.Fatal(err)
 			}
-			for where, text := range map[string]string{"note": got.OutcomeNote, "audit entry": detail} {
+			for where, text := range map[string]string{"note": be.overlap(t).OutcomeNote, "audit entry": detail} {
 				if !strings.Contains(text, "a.go") || strings.Contains(text, "follows") {
 					t.Errorf("%s %q should give the evidence without the hidden relation", where, text)
 				}

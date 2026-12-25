@@ -764,7 +764,15 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 		if evidence, err = s.routineOverlapEvidence(ctx, r); err != nil {
 			return nil, err
 		}
-		evidence.named = s.filterOverlapRelationsForActor(ctx, actor, projectID, evidence.relations)
+		// The note is read in the repository's first project, the audit entry
+		// in the one that lets the actor edit: name what both may see.
+		first, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+		if err != nil {
+			return nil, err
+		}
+		if first == projectID {
+			evidence.named = s.filterOverlapRelationsForActor(ctx, actor, projectID, evidence.relations)
+		}
 		cleanNote = fmt.Sprintf("cleared by agent %s (%s): %s", actor.CreditAgent(), evidence, cleanNote)
 	case cleanNote == "":
 		cleanNote = "dismissed by " + actorName(actor)
