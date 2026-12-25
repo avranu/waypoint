@@ -954,22 +954,41 @@ func (s *Service) askAboutPark(ctx context.Context, b *Babysit, pr *PullRequest,
 	if err != nil || u.Disabled {
 		return
 	}
-	var body strings.Builder
-	fmt.Fprintf(&body, "%s#%d (%q) can't merge until you answer this.\n\nWhy no agent can settle it, as the assessor put it:\n\n> %s\n\n", pr.Repo, pr.Number, pr.Title, strings.ReplaceAll(strings.TrimSpace(r.Because), "\n", "\n> "))
-	if comments := s.commentsAskedAbout(ctx, pr, r); len(comments) > 0 {
-		body.WriteString(quoteComments(comments) + "\n")
-	}
-	body.WriteString("If nobody answers, it stays out of the merge line and the rest merge without it. " +
-		"Answer in plain words and Waypoint carries it out, or close the pull request to drop it.\n\n" + pr.URL)
 	qText := strings.TrimSpace(question)
+	fullQuestionBlock := ""
 	if len(qText) > maxRequestQuestionBytes {
-		const prefix = "\n\nFull question:\n\n"
-		if body.Len()+len(prefix)+len(qText) <= maxRequestBody {
-			body.WriteString(prefix + qText)
-		}
+		fullQuestionBlock = "\n\nFull question:\n\n" + qText
 		qText = cleanClosingLine(qText, maxRequestQuestionBytes)
 	}
-	in := RequestInput{Kind: RequestQuestion, Title: fmt.Sprintf("%s#%d: %s", pr.Repo, pr.Number, excerpt(question, 120)), Body: body.String(),
+	const footerLead = "If nobody answers, it stays out of the merge line and the rest merge without it. " +
+		"Answer in plain words and Waypoint carries it out, or close the pull request to drop it.\n\n"
+	footer := footerLead + pr.URL + fullQuestionBlock
+
+	var header strings.Builder
+	fmt.Fprintf(&header, "%s#%d (%q) can't merge until you answer this.\n\nWhy no agent can settle it, as the assessor put it:\n\n> %s\n\n", pr.Repo, pr.Number, pr.Title, strings.ReplaceAll(strings.TrimSpace(r.Because), "\n", "\n> "))
+	var quoted string
+	if comments := s.commentsAskedAbout(ctx, pr, r); len(comments) > 0 {
+		quoted = quoteComments(comments) + "\n"
+	}
+	// Keep the assembled body within maxRequestBody (40 KB), prioritizing the
+	// full question over quoted review comments so long questions never lose
+	// their tail or fail CreateRequest validation (WP-2857).
+	rem := maxRequestBody - header.Len() - len(footer)
+	if rem <= 0 {
+		quoted = ""
+		if budget := maxRequestBody - len(footer) - 2; budget > 0 {
+			headerStr := kernel.TruncateBytes(header.String(), budget) + "\n\n"
+			header.Reset()
+			header.WriteString(headerStr)
+		}
+	} else if len(quoted) > rem {
+		quoted = kernel.TruncateBytes(quoted, rem-1) + "\n"
+	}
+	bodyStr := header.String() + quoted + footer
+	if len(bodyStr) > maxRequestBody {
+		bodyStr = kernel.TruncateBytes(bodyStr, maxRequestBody)
+	}
+	in := RequestInput{Kind: RequestQuestion, Title: fmt.Sprintf("%s#%d: %s", pr.Repo, pr.Number, excerpt(question, 120)), Body: bodyStr,
 		Questions: []Question{{Question: qText}}, ToolUseID: key, Followup: "never"}
 	projectKey, err := s.attachedProjectKey(ctx, pr.ForgeID, pr.Repo)
 	if readFault(err) {

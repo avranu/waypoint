@@ -1442,3 +1442,97 @@ func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T
 		t.Fatalf("decided state = %q, want done", decided.State)
 	}
 }
+
+// WP-2857 regression: when a session sits on an unpushed local branch of repo R
+// and the request references a pushed PR on the SAME repo R, requestReviewTools
+// must try the PR's head branch before falling back to the default branch. Also
+// verify markFlaggedRequestNotificationRead scopes to user_id for me:R-N refs,
+// and buildRequestReviewInput fails closed when the owner cannot be resolved.
+func TestRequestReviewSameRepoPRBranchPriorityAndNotificationScoping(t *testing.T) {
+	r := newReqEnv(t)
+	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'fg-same', 'https://git.example', 1000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _ := forgeRes.LastInsertId()
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 1000)`, r.p.ID, fid); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := r.s.nowMS()
+	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+		VALUES (?, 'acme/app', 99, 'Real PR on same repo', 'ana', 'https://git.example/acme/app/pulls/99', 'main', 'feat/pushed-pr', 'sha99', 'open', ?, ?)`,
+		fid, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'acme/app', branch = 'local-unpushed' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Forges = &fakeBranchForge{
+		defaultBranch: "main",
+		branches:      map[string]string{"feat/pushed-pr": "sha99", "main": "shamain"},
+		files: map[string]map[string]string{
+			"sha99":   {"feature.go": "package app // from pushed PR\n"},
+			"shamain": {"README.md": "main only\n"},
+		},
+	}
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{Verdict: RequestVerdictAppropriate, Summary: "ok"})
+	})
+
+	req := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestQuestion,
+		Title:   "Question about acme/app#99 feature.go",
+		Body:    "Should acme/app#99 keep the new flag on by default?",
+		Questions: []Question{{
+			Question: "Keep feature.go flag enabled in acme/app#99?",
+			Choices:  []Choice{{Label: "Yes", Description: "Keep enabled"}, {Label: "No", Description: "Disable by default"}},
+		}},
+	})
+	r.s.Wait()
+	loaded, err := r.s.loadRequestForReview(r.ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := r.s.buildRequestReviewInput(r.ctx, loaded)
+	tc := r.s.requestReviewTools(r.ctx, loaded, &in)
+	if tc == nil {
+		t.Fatal("expected tools to attach")
+	}
+	if in.InspectedRef != "feat/pushed-pr" || in.BranchFallback {
+		t.Fatalf("expected tools to resolve same-repo PR head feat/pushed-pr without fallback, got ref=%q fallback=%v", in.InspectedRef, in.BranchFallback)
+	}
+	out := tc.exec(r.ctx, "read_file", json.RawMessage(`{"path":"feature.go"}`))
+	if !strings.Contains(out, "from pushed PR") {
+		t.Fatalf("read_file returned %q, want pushed PR content", out)
+	}
+
+	// Primary linked-issue gate fails closed when owner cannot be resolved.
+	privProj := r.project(r.bob, "PrivFailClosed", "kanban")
+	privIss, err := r.s.CreateIssue(r.ctx, r.bob, IssueInput{Project: privProj.Key, Title: "SECRET_PRIMARY", Description: "SECRET_DESC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unresolved := *loaded
+	unresolved.userID = 9999999
+	unresolved.Issue = &IssueRef{ID: privIss.ID, Key: privIss.Key, Title: privIss.Title}
+	inClosed := r.s.buildRequestReviewInput(r.ctx, &unresolved)
+	if inClosed.IssueKey != "" || inClosed.IssueDescription != "" {
+		t.Fatalf("expected primary issue to fail closed when owner unresolved, got key=%q desc=%q", inClosed.IssueKey, inClosed.IssueDescription)
+	}
+
+	// Personal me:R-1 notification mark-read is scoped by user_id (never touches another user's me:R-1).
+	if _, err := r.s.db.W.Exec(`INSERT INTO notifications(user_id, kind, title, body, url, created_at) VALUES
+		(?, ?, 'R-1 ana', 'ana ask', '/requests/me:R-1', ?),
+		(?, ?, 'R-1 bob', 'bob ask', '/requests/me:R-1', ?)`,
+		r.ana.ID(), NotifyRequest, nowMS, r.bob.ID(), NotifyRequest, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	r.s.markFlaggedRequestNotificationRead(r.ctx, &Request{ID: 1, Ref: "me:R-1", userID: r.ana.ID()})
+	var anaUnread, bobUnread int
+	_ = r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND url = '/requests/me:R-1' AND read_at IS NULL`, r.ana.ID()).Scan(&anaUnread)
+	_ = r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND url = '/requests/me:R-1' AND read_at IS NULL`, r.bob.ID()).Scan(&bobUnread)
+	if anaUnread != 0 || bobUnread != 1 {
+		t.Fatalf("notification scoping wrong: anaUnread=%d bobUnread=%d, want 0/1", anaUnread, bobUnread)
+	}
+}

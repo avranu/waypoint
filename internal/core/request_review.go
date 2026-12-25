@@ -647,9 +647,9 @@ func (s *Service) buildRequestReviewInput(ctx context.Context, r *Request) reque
 	ownerActor := s.requestReviewOwnerActor(ctx, r.userID)
 	var resolvedIssueIDs []int64
 	if r.Issue != nil {
-		// Verify the recipient (as a non-draft-seeing reviewer actor) can view
-		// the primary linked issue before loading its text or linked PRs.
-		canSeePrimary := ownerActor == nil
+		// Fail closed: require a resolved recipient actor (with HidesDrafts)
+		// that can view the primary linked issue before loading its text/PRs.
+		canSeePrimary := false
 		if ownerActor != nil {
 			if iss, _, err := s.getIssueFor(ctx, s.db.R, ownerActor, r.Issue.Key, RoleViewer, false); err == nil && iss != nil {
 				canSeePrimary = true
@@ -807,22 +807,27 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		return nil
 	}
 	type candidate struct {
-		repo   string
-		branch string
+		repo     string
+		branches []string
 	}
-	var cands []candidate
-	seenRepo := map[string]bool{}
+	var cands []*candidate
+	byRepo := map[string]*candidate{}
 	addCand := func(repo, branch string) {
 		repo = strings.TrimSpace(repo)
 		if repo == "" {
 			return
 		}
 		k := strings.ToLower(repo)
-		if seenRepo[k] {
-			return
+		c := byRepo[k]
+		if c == nil {
+			c = &candidate{repo: repo}
+			byRepo[k] = c
+			cands = append(cands, c)
 		}
-		seenRepo[k] = true
-		cands = append(cands, candidate{repo: repo, branch: strings.TrimSpace(branch)})
+		branch = strings.TrimSpace(branch)
+		if branch != "" && !slices.ContainsFunc(c.branches, func(b string) bool { return strings.EqualFold(b, branch) }) {
+			c.branches = append(c.branches, branch)
+		}
 	}
 	if r.Session != nil {
 		addCand(r.Session.Repo, r.Session.Branch)
@@ -885,7 +890,7 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 			s.log.WarnContext(ctx, "request review: repo default branch lookup failed", "repo", cand.repo, "err", derr)
 			continue
 		}
-		ref, label := resolveRequestReviewRef(ctx, cl, f, sr.Repo, cand.branch, baseRef)
+		ref, label := resolveRequestReviewRefs(ctx, cl, f, sr.Repo, cand.branches, baseRef)
 		if ref == "" {
 			continue
 		}
@@ -893,7 +898,12 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		if err != nil {
 			continue
 		}
-		branchFallback := cand.branch != "" && !strings.EqualFold(label, cand.branch)
+		matchedCand := slices.ContainsFunc(cand.branches, func(b string) bool { return strings.EqualFold(b, label) })
+		branchFallback := len(cand.branches) > 0 && !matchedCand
+		primaryBranch := ""
+		if len(cand.branches) > 0 {
+			primaryBranch = cand.branches[0]
+		}
 		if in != nil {
 			in.InspectedRepo = sr.Repo
 			in.InspectedRef = label
@@ -901,8 +911,8 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 			if in.Repo == "" {
 				in.Repo = sr.Repo
 			}
-			if in.Branch == "" && cand.branch != "" {
-				in.Branch = cand.branch
+			if in.Branch == "" && primaryBranch != "" {
+				in.Branch = primaryBranch
 			}
 		}
 		var files []fileDiff
@@ -915,7 +925,7 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		return &llmToolConfig{
 			tools:      rt.defs(),
 			exec:       rt.exec,
-			toolSystem: requestreview.SystemPromptWithContext(true, label, cand.branch, branchFallback),
+			toolSystem: requestreview.SystemPromptWithContext(true, label, primaryBranch, branchFallback),
 		}
 	}
 	return nil
@@ -926,11 +936,21 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 // branch to baseRef (audit #4907.1). Returns ("", "") if no verified ref can be
 // read on the forge.
 func resolveRequestReviewRef(ctx context.Context, cl ForgePRs, f *Forge, repo, sessionBranch, baseRef string) (ref, label string) {
-	candidates := make([]string, 0, 2)
+	var branches []string
 	if sessionBranch != "" {
-		candidates = append(candidates, sessionBranch)
+		branches = []string{sessionBranch}
 	}
-	if baseRef != "" && baseRef != sessionBranch {
+	return resolveRequestReviewRefs(ctx, cl, f, repo, branches, baseRef)
+}
+
+func resolveRequestReviewRefs(ctx context.Context, cl ForgePRs, f *Forge, repo string, branches []string, baseRef string) (ref, label string) {
+	candidates := make([]string, 0, len(branches)+1)
+	for _, br := range branches {
+		if br != "" && !slices.Contains(candidates, br) {
+			candidates = append(candidates, br)
+		}
+	}
+	if baseRef != "" && !slices.Contains(candidates, baseRef) {
 		candidates = append(candidates, baseRef)
 	}
 	if len(candidates) == 0 {
@@ -1286,11 +1306,11 @@ func (s *Service) cancelRequestReviewBounce(ctx context.Context, requestID int64
 // concerns/misdirected request as read so held requests do not leave lingering
 // unread notifications or contribute to notification fatigue (WP-2857).
 func (s *Service) markFlaggedRequestNotificationRead(ctx context.Context, r *Request) {
-	if r == nil || r.Ref == "" {
+	if r == nil || r.Ref == "" || r.userID <= 0 {
 		return
 	}
-	res, err := s.db.W.ExecContext(ctx, `UPDATE notifications SET read_at = ? WHERE kind = ? AND url = ? AND read_at IS NULL`,
-		s.nowMS(), NotifyRequest, "/requests/"+r.Ref)
+	res, err := s.db.W.ExecContext(ctx, `UPDATE notifications SET read_at = ? WHERE user_id = ? AND kind = ? AND url = ? AND read_at IS NULL`,
+		s.nowMS(), r.userID, NotifyRequest, "/requests/"+r.Ref)
 	if err != nil {
 		s.log.WarnContext(ctx, "request review: mark flagged notification read", "request", r.ID, "err", err)
 		return
