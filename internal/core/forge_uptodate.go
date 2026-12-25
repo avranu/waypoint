@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1" // #nosec G505 -- git's object ids, not a security hash
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -381,6 +382,12 @@ func (s *Service) syncBranchBeforeRerun(ctx context.Context, b *Babysit, pr *Pul
 	if active, _ := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
 		return syncSkip
 	}
+	if s.hasPendingReviewRoundOnBranch(ctx, pr.Repo, pr.HeadRef) {
+		return syncSkip
+	}
+	if s.updatePendingForHead(pr) {
+		return syncWaiting
+	}
 	if !forceOnDraft && pr.State == "draft" && pr.WipAuto {
 		if f, err := s.forgeByID(ctx, pr.ForgeID); err == nil {
 			parent, perr := s.stackParent(ctx, s.db.R, pr)
@@ -410,6 +417,53 @@ func (s *Service) syncBranchBeforeRerun(ctx context.Context, b *Babysit, pr *Pul
 	default:
 		return syncSkip
 	}
+}
+
+// updatePendingForHead reports whether Waypoint already asked the forge to
+// update pr's branch from its current head within updateRetry.
+func (s *Service) updatePendingForHead(pr *PullRequest) bool {
+	if pr == nil || pr.HeadSHA == "" {
+		return false
+	}
+	prefix := fmt.Sprintf("%d@", pr.ID)
+	now := s.now()
+	pending := false
+	s.baseUpdated.Range(func(k, v any) bool {
+		key, _ := k.(string)
+		if was, ok := v.(baseUpdate); ok && strings.HasPrefix(key, prefix) && was.outcome == upUpdated && sameSHA(was.from, pr.HeadSHA) && now.Sub(was.at) < updateRetry {
+			pending = true
+			return false
+		}
+		return true
+	})
+	return pending
+}
+
+// hasPendingReviewRoundOnBranch reports whether repo/branch currently has a
+// pending or running ship review round whose head must not be moved by a
+// server-side branch update.
+func (s *Service) hasPendingReviewRoundOnBranch(ctx context.Context, repo, branch string) bool {
+	if repo == "" || branch == "" {
+		return false
+	}
+	var found int
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM work_log w
+		WHERE w.kind = 'review'
+		  AND w.state IN ('pending', 'running')
+		  AND w.before_pr != ''
+		  AND json_valid(w.before_pr)
+		  AND json_extract(w.before_pr, '$.repo') = ? COLLATE NOCASE
+		  AND `+roundBranchSQL("w")+` = ?
+		  AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+		  AND coalesce(json_extract(w.before_pr, '$.quota_deferred'), 0) = 0
+		LIMIT 1`, repo, branch).Scan(&found)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && readFault(err) {
+			s.log.WarnContext(ctx, "read pending review round before syncing branch", "repo", repo, "head", branch, "err", err)
+		}
+		return false
+	}
+	return found == 1
 }
 
 // dropLineForConflict leaves the merge line if queued and starts a conflict

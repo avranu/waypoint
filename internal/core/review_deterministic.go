@@ -69,17 +69,66 @@ func (s *Service) PreflightShip(ctx context.Context, actor *Actor, in PreflightS
 	if err != nil {
 		return nil, err
 	}
-	if rep != nil && forgeID > 0 && repo != "" && strings.TrimSpace(in.Head) != "" {
-		var existingBase string
-		if qerr := s.db.R.QueryRowContext(ctx, `SELECT base_ref FROM pull_requests
-			WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open','draft')
-			  AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
-			ORDER BY id DESC LIMIT 1`, forgeID, repo, strings.TrimSpace(in.Head)).Scan(&existingBase); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) && readFault(qerr) {
-			s.log.WarnContext(ctx, "read existing pull request base for preflight", "repo", repo, "head", in.Head, "err", qerr)
+	if rep != nil && repo != "" && strings.TrimSpace(in.Head) != "" {
+		headBranch := strings.TrimSpace(in.Head)
+		if forgeID > 0 {
+			var existingBase string
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT base_ref FROM pull_requests
+				WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open','draft')
+				  AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
+				ORDER BY id DESC LIMIT 1`, forgeID, repo, headBranch).Scan(&existingBase); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) && readFault(qerr) {
+				s.log.WarnContext(ctx, "read existing pull request base for preflight", "repo", repo, "head", headBranch, "err", qerr)
+			}
+			rep.ExistingBase = strings.TrimSpace(existingBase)
 		}
-		rep.ExistingBase = strings.TrimSpace(existingBase)
+		rep.SkipBaseSync = s.reviewLocksHeadForBaseSync(ctx, repo, headBranch, in.HeadSHA)
 	}
 	return rep, nil
+}
+
+// reviewLocksHeadForBaseSync reports whether repo/branch has a non-closed
+// pre-PR review round that owns or has already reviewed headSHA (or is still
+// pending/running on this branch), so wp ship / wp pr open must not auto-merge
+// base and move the reviewed head before posting OpenPullRequest.
+func (s *Service) reviewLocksHeadForBaseSync(ctx context.Context, repo, branch, headSHA string) bool {
+	if repo == "" || branch == "" {
+		return false
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	var found int
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM work_log w
+		WHERE w.kind = 'review'
+		  AND w.state IN ('pending', 'running', 'done')
+		  AND w.before_pr != ''
+		  AND json_valid(w.before_pr)
+		  AND json_extract(w.before_pr, '$.repo') = ? COLLATE NOCASE
+		  AND `+roundBranchSQL("w")+` = ?
+		  AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+		  AND coalesce(json_extract(w.before_pr, '$.quota_deferred'), 0) = 0
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pull_requests p
+		      WHERE p.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
+		        AND p.head_ref = ?
+		        AND p.state IN ('merged', 'closed')
+		        AND p.updated_at >= w.created_at
+		  )
+		  AND (
+		      (w.state IN ('pending', 'running') AND (? = '' OR coalesce(json_extract(w.before_pr, '$.head_sha'), '') = '' OR lower(json_extract(w.before_pr, '$.head_sha')) = lower(?)))
+		      OR (? != '' AND (
+		          lower(coalesce(json_extract(w.before_pr, '$.head_sha'), '')) = lower(?)
+		          OR lower(coalesce(json_extract(w.before_pr, '$.decided_head_sha'), '')) = lower(?)
+		          OR EXISTS (SELECT 1 FROM code_audits a WHERE `+reviewRoundKeyMatchSQL+` AND a.to_sha != '' AND lower(a.to_sha) = lower(?))
+		      ))
+		  )
+		LIMIT 1`,
+		repo, branch, branch, headSHA, headSHA, headSHA, headSHA, headSHA, headSHA).Scan(&found)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && readFault(err) {
+			s.log.WarnContext(ctx, "read active review round for preflight", "repo", repo, "head", branch, "err", err)
+		}
+		return false
+	}
+	return found == 1
 }
 
 // evalShipDeterministic evaluates all configured deterministic pre-ship gates

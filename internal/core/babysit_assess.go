@@ -749,10 +749,6 @@ func (s *Service) restOver(ctx context.Context, b *Babysit, pr *PullRequest) boo
 		if len(r.ParkedChecks) > 0 {
 			switch s.syncBranchBeforeRerun(ctx, b, pr, true) {
 			case syncUpdated, syncWaiting, syncLanded:
-				r.RerunAt = now
-				if !save() {
-					r.RerunAt = time.Time{}
-				}
 				return false
 			case syncConflict:
 				r.Reply = "Rest ended: " + reasonConflict(pr.BaseRef) + "."

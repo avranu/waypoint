@@ -93,6 +93,7 @@ type DeterministicReport struct {
 	Warnings     []string              `json:"warnings,omitempty"`
 	Failures     []string              `json:"failures,omitempty"`
 	ExistingBase string                `json:"existing_base,omitempty"`
+	SkipBaseSync bool                  `json:"skip_base_sync,omitempty"`
 }
 
 // --- Secret Scanner (unbounded, zero test/doc exemptions, redacted output) ---

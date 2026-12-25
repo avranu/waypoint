@@ -134,6 +134,27 @@ func TestSyncBeforeRerun_RestedChecksUpdatesBehindBranchAndHandlesConflict(t *te
 		if len(be.retries()) != retriesBefore {
 			t.Fatalf("expected no new RetryChecks on stale head, before=%d after=%v", retriesBefore, be.retries())
 		}
+		// Advancing past faultRerunSettle (3m) while waiting for the async
+		// branch update must NOT falsely end rest as failedAgain or launch a
+		// round on the stale head (audit #6130.2).
+		if r := lastRound(be.babysit()); r == nil || !r.RerunAt.IsZero() {
+			t.Fatalf("expected RerunAt to remain zero after base sync, got %+v", r)
+		}
+		be.setClock(now.Add(restFirst + time.Minute + faultRerunSettle + time.Minute))
+		be.runnerOnline()
+		be.step()
+		if r := lastRound(be.babysit()); r == nil || !r.RerunAt.IsZero() || r.Reply != "" {
+			t.Fatalf("expected rest to wait for updated head without failedAgain reply, got %+v", r)
+		}
+		if len(be.jobs()) != 0 {
+			t.Fatalf("expected no round launched on stale head during updateRetry wait, jobs=%d", len(be.jobs()))
+		}
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected no duplicate UpdateBranch within updateRetry, updates=%d", be.sg.updated())
+		}
+		if len(be.retries()) != retriesBefore {
+			t.Fatalf("expected no RetryChecks on stale head while waiting for branch update, before=%d after=%v", retriesBefore, be.retries())
+		}
 	})
 
 	t.Run("conflict lifts rest into conflict round", func(t *testing.T) {
@@ -606,4 +627,92 @@ func TestRetryCI_SyncGuardsAndOutputs(t *testing.T) {
 			t.Fatalf("unexpected outputs during active held edit: %+v", st.Outputs)
 		}
 	})
+
+	t.Run("skips UpdateBranch when a ship review round is active on the branch", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		pr := ae.openPR5()
+		ae.sg.behind = map[string]bool{pr.HeadSHA: true}
+		now := ae.s.nowMS()
+		bp := `{"repo":"` + pr.Repo + `","branch":"` + pr.HeadRef + `","head_sha":"` + pr.HeadSHA + `"}`
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'running', ?, ?, ?)`,
+			bp, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		st := runRetry(t, ae)
+		if ae.sg.updated() != 0 {
+			t.Fatalf("expected 0 UpdateBranch during active review round, got %d", ae.sg.updated())
+		}
+		if _, _, _, retries := ae.sg.snapshot(); len(retries) != 1 {
+			t.Fatalf("expected fallback to RetryChecks during active review round, got %v", retries)
+		}
+		if st.Outputs["Updated"] != false || st.Outputs["Landed"] != false {
+			t.Fatalf("unexpected outputs during active review round: %+v", st.Outputs)
+		}
+	})
+}
+
+// PreflightShip sets SkipBaseSync when repo/branch has a pending, running, or
+// done pre-PR review round matching head_sha (so direct post-review `wp ship`
+// does not auto-merge base and move the reviewed head), and clears it when new
+// commits are shipped after a done round.
+func TestPreflightShip_SkipBaseSyncForPrePRReviewRounds(t *testing.T) {
+	ae := newAgentEnv(t)
+	now := ae.s.nowMS()
+	const (
+		branch = "feat-reviewed"
+		h1     = "1111111111111111111111111111111111111111"
+		h2     = "2222222222222222222222222222222222222222"
+	)
+
+	preflight := func(sha string) bool {
+		t.Helper()
+		rep, err := ae.s.PreflightShip(ae.ctx, ae.admin, PreflightShipInput{
+			Project: ae.p.Key,
+			Repo:    "me/app",
+			Head:    branch,
+			HeadSHA: sha,
+		})
+		if err != nil {
+			t.Fatalf("PreflightShip(%s): %v", sha, err)
+		}
+		return rep.SkipBaseSync
+	}
+
+	if preflight(h1) {
+		t.Fatalf("expected SkipBaseSync=false before any review round")
+	}
+
+	// Pending round at h1 -> SkipBaseSync=true for h1.
+	bp := `{"repo":"me/app","branch":"` + branch + `","head_sha":"` + h1 + `"}`
+	res, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'pending', ?, ?, ?)`,
+		bp, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundID, _ := res.LastInsertId()
+	if !preflight(h1) {
+		t.Fatalf("expected SkipBaseSync=true for pending review round at h1")
+	}
+
+	// Done round at h1 -> SkipBaseSync=true for h1, false for new commit h2.
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE work_log SET state = 'done', before_pr = ? WHERE id = ?`,
+		`{"repo":"me/app","branch":"`+branch+`","head_sha":"`+h1+`","decided_head_sha":"`+h1+`"}`, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if !preflight(h1) {
+		t.Fatalf("expected SkipBaseSync=true for done review round at h1")
+	}
+	if preflight(h2) {
+		t.Fatalf("expected SkipBaseSync=false when shipping new commit h2 after done review at h1")
+	}
+
+	// Once ship_done=1, SkipBaseSync returns false.
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`,
+		`{"repo":"me/app","branch":"`+branch+`","head_sha":"`+h1+`","ship_done":true}`, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if preflight(h1) {
+		t.Fatalf("expected SkipBaseSync=false after ship_done=true")
+	}
 }

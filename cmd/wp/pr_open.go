@@ -761,7 +761,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	if text == "" {
 		text = defaultPRTitle(branch, f.summary, commits)
 	}
-	if !*f.noPush {
+	if !*f.noPush && !headAlreadyPushed(branch) {
 		c.mergeBaseIfForkedTwice(base)
 	}
 	c.flushShipTranscript()
@@ -824,25 +824,28 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	if b, err := json.Marshal(req); err == nil && len(b) > maxOpenRequest {
 		return nil, nil, c.usage("the pull request is too large to send (%d bytes with its description; the server takes at most %d): shorten the description or leave -f/--body out and let Waypoint write it", len(b), maxOpenRequest)
 	}
-	existingBase, err := c.preflightBeforePushWithBase(project, repo, branch, *f.base, base, key, f.finishing, headSHA, ch)
+	pre, err := c.preflightServer(project, repo, branch, *f.base, key, f.finishing, headSHA, ch)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !*f.noPush {
+	prevHeadSHA := headSHA
+	mergedBase := false
+	if !*f.noPush && !headAlreadyPushed(branch) && !pre.skipBaseSync {
 		syncTarget := base
 		switch {
-		case *f.base != "":
-			syncTarget = base
-		case existingBase != "" && codeindex.CheckRef(existingBase) == nil:
-			syncTarget = "origin/" + existingBase
+		case *f.base != "" && codeindex.CheckRef(*f.base) == nil:
+			syncTarget = "origin/" + *f.base
+		case pre.existingBase != "" && codeindex.CheckRef(pre.existingBase) == nil:
+			syncTarget = "origin/" + pre.existingBase
 		case len(stacked) > 0 && codeindex.CheckRef(stacked[0]) == nil:
 			syncTarget = "origin/" + stacked[0]
 		}
-		merged, err := c.syncBaseBeforePush(syncTarget)
-		if err != nil {
-			return nil, nil, err
+		var serr error
+		mergedBase, serr = c.syncBaseBeforePush(syncTarget)
+		if serr != nil {
+			return nil, nil, serr
 		}
-		if merged {
+		if mergedBase {
 			if ct, err := localGit("log", "-1", "--format=%ct", "HEAD"); err == nil {
 				if t, err := strconv.ParseInt(strings.TrimSpace(ct), 10, 64); err == nil {
 					req["head_time"] = t
@@ -850,10 +853,19 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 			}
 			if sha, err := localGit("rev-parse", "HEAD"); err == nil {
 				if sha = strings.TrimSpace(sha); sha != "" {
+					headSHA = sha
 					req["head_sha"] = sha
 				}
 			}
 		}
+	}
+	if err := c.scanPushedHistorySecrets(pre.secretsMode, *f.base, base); err != nil {
+		if mergedBase && prevHeadSHA != "" {
+			_, _ = localGit("reset", "--hard", "--quiet", prevHeadSHA)
+		}
+		return nil, nil, err
+	}
+	if !*f.noPush {
 		if _, err := localGit("push", "--set-upstream", "origin", branch); err != nil {
 			return nil, nil, err
 		}
@@ -873,16 +885,25 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	return &o, raw, nil
 }
 
+type preflightInfo struct {
+	existingBase string
+	secretsMode  string
+	skipBaseSync bool
+}
+
 // preflightBeforePush runs deterministic pre-ship gates on the server AND a
 // full per-commit local secret scan of the commits the push uploads BEFORE git push so
 // blocked changes — including secrets committed and later deleted in branch
 // history or in >256KiB diffs — never reach the remote forge (WP-2069).
 func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase string, issue, finishing, headSHA string, ch map[string]any) error {
-	_, err := c.preflightBeforePushWithBase(project, repo, branch, base, resolvedBase, issue, finishing, headSHA, ch)
-	return err
+	pre, err := c.preflightServer(project, repo, branch, base, issue, finishing, headSHA, ch)
+	if err != nil {
+		return err
+	}
+	return c.scanPushedHistorySecrets(pre.secretsMode, base, resolvedBase)
 }
 
-func (c *cli) preflightBeforePushWithBase(project, repo, branch, base, resolvedBase string, issue, finishing, headSHA string, ch map[string]any) (string, error) {
+func (c *cli) preflightServer(project, repo, branch, base, issue, finishing, headSHA string, ch map[string]any) (preflightInfo, error) {
 	preReq := map[string]any{
 		"repo":     repo,
 		"head":     branch,
@@ -894,33 +915,37 @@ func (c *cli) preflightBeforePushWithBase(project, repo, branch, base, resolvedB
 	if ch != nil {
 		preReq["change"] = ch
 	}
-	secretsMode := "block"
-	existingBase := ""
+	info := preflightInfo{secretsMode: "block"}
 	raw, err := c.call("POST", "/api/v1/projects/"+esc(project)+"/pulls/preflight", preReq)
 	if err != nil {
 		var ae *apiError
 		if errors.As(err, &ae) && (ae.status == http.StatusNotFound || ae.status == http.StatusMethodNotAllowed) {
 			// Older server without /pulls/preflight: still scan commit history locally.
 		} else {
-			return "", err
+			return info, err
 		}
 	} else {
 		var rep core.PipelineDeterministicReport
 		if jerr := jsonInto(raw, &rep); jerr != nil {
-			return "", fmt.Errorf("pre-ship preflight returned unreadable response: %w", jerr)
+			return info, fmt.Errorf("pre-ship preflight returned unreadable response: %w", jerr)
 		}
-		existingBase = strings.TrimSpace(rep.ExistingBase)
+		info.existingBase = strings.TrimSpace(rep.ExistingBase)
+		info.skipBaseSync = rep.SkipBaseSync
 		for _, r := range rep.Results {
 			if r.Check == "secrets" && r.Mode != "" {
-				secretsMode = r.Mode
+				info.secretsMode = r.Mode
 			}
 		}
 		if rep.Blocked {
-			return "", fmt.Errorf("pre-ship quality gate blocked before push: %s", strings.Join(rep.Failures, "; "))
+			return info, fmt.Errorf("pre-ship quality gate blocked before push: %s", strings.Join(rep.Failures, "; "))
 		}
 	}
+	return info, nil
+}
+
+func (c *cli) scanPushedHistorySecrets(secretsMode, base, resolvedBase string) error {
 	if secretsMode == "off" {
-		return existingBase, nil
+		return nil
 	}
 	ref := strings.TrimSpace(resolvedBase)
 	if ref == "" {
@@ -931,9 +956,9 @@ func (c *cli) preflightBeforePushWithBase(project, repo, branch, base, resolvedB
 	}
 	if ref == "" {
 		if secretsMode == "block" {
-			return "", fmt.Errorf("pre-ship quality gate blocked before push: [secrets] could not determine base ref for local commit-history secret scan")
+			return fmt.Errorf("pre-ship quality gate blocked before push: [secrets] could not determine base ref for local commit-history secret scan")
 		}
-		return existingBase, nil
+		return nil
 	}
 	// Scan every commit being pushed (not just the net diff) so a secret added in
 	// commit 1 and removed in commit 2 is still caught before reaching the remote.
@@ -948,12 +973,12 @@ func (c *cli) preflightBeforePushWithBase(project, repo, branch, base, resolvedB
 	historyDiff, derr := pushedHistoryDiff(revs)
 	if derr != nil {
 		if secretsMode == "block" {
-			return "", fmt.Errorf("pre-ship quality gate blocked before push: [secrets] local git history scan failed: %w", derr)
+			return fmt.Errorf("pre-ship quality gate blocked before push: [secrets] local git history scan failed: %w", derr)
 		}
 		if !c.asJSON {
 			_, _ = fmt.Fprintf(c.err, "Quality warning: [secrets] local git history scan failed: %v\n", derr)
 		}
-		return existingBase, nil
+		return nil
 	}
 	if findings := core.PipelineScanDiffLeaks(historyDiff); len(findings) > 0 {
 		msg := fmt.Sprintf("found %d potential credential leak(s) in the commits to push: %s", len(findings), findings[0].Message)
@@ -962,13 +987,13 @@ func (c *cli) preflightBeforePushWithBase(project, repo, branch, base, resolvedB
 		}
 		msg += " (rewrite history if a secret was added in an earlier commit and later deleted, or add `wp:allow-secret` for intentional synthetic fixtures)"
 		if secretsMode == "block" {
-			return "", fmt.Errorf("pre-ship quality gate blocked before push: [secrets] %s", msg)
+			return fmt.Errorf("pre-ship quality gate blocked before push: [secrets] %s", msg)
 		}
 		if !c.asJSON {
 			_, _ = fmt.Fprintf(c.err, "Quality warning: [secrets] %s\n", msg)
 		}
 	}
-	return existingBase, nil
+	return nil
 }
 
 // pushedHistoryDiff is the patch of every commit revs names, merges as what
@@ -1226,16 +1251,36 @@ func (c *cli) mergeBaseIfForkedTwice(base string) {
 	_, _ = fmt.Fprintf(c.err, "Merged %s in: this branch forked from it at %d commits, so its diff would have shown other pull requests' changes.\n", base, n)
 }
 
-// syncBaseBeforePush fetches target (the PR's base branch, main or a stacked
-// parent) and merges it into HEAD before pushing when HEAD is behind and the
-// merge is completely clean (verified first with git merge-tree --write-tree
-// without mutating the worktree). This avoids triggering CI on stale code that
-// would immediately need another run once base is merged. Dirty tracked files,
-// an in-progress merge, a failed fetch, or any conflict leave the working tree
-// untouched. An error is returned only if a direct merge failed and could not
-// be cleanly aborted, so openPR refuses to push from a conflicted checkout.
+// headAlreadyPushed reports whether HEAD is already at refs/remotes/origin/<branch>,
+// meaning this ship/open has no unpushed commits and must not mutate HEAD by
+// auto-merging base (which would move an already-reviewed or already-pushed head).
+func headAlreadyPushed(branch string) bool {
+	if branch == "" || codeindex.CheckRef(branch) != nil {
+		return false
+	}
+	head, err := localGit("rev-parse", "--verify", "-q", "HEAD^{commit}")
+	if err != nil || strings.TrimSpace(head) == "" {
+		return false
+	}
+	remote, err := localGit("rev-parse", "--verify", "-q", "refs/remotes/origin/"+branch+"^{commit}")
+	if err != nil || strings.TrimSpace(remote) == "" {
+		return false
+	}
+	return strings.TrimSpace(head) == strings.TrimSpace(remote)
+}
+
+// syncBaseBeforePush fetches target (an origin/<branch> base ref: main or a
+// stacked parent) and merges it into HEAD before pushing when HEAD is behind
+// and the merge is completely clean (verified first with git merge-tree
+// --write-tree without mutating the worktree). Only remote-tracking origin/*
+// refs are merged so unpushed local-only branches are never pulled into HEAD.
+// Dirty tracked files, an in-progress merge, a failed fetch, or any conflict
+// leave the working tree untouched. An error is returned only if a direct merge
+// failed and could not be cleanly aborted, so openPR refuses to push from a
+// conflicted checkout.
 func (c *cli) syncBaseBeforePush(target string) (bool, error) {
-	if target == "" || codeindex.CheckRef(target) != nil {
+	name, ok := strings.CutPrefix(target, "origin/")
+	if !ok || name == "" || codeindex.CheckRef(target) != nil || codeindex.CheckRef(name) != nil {
 		return false, nil
 	}
 	if _, err := localGit("rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
@@ -1244,11 +1289,8 @@ func (c *cli) syncBaseBeforePush(target string) (bool, error) {
 	if status, err := localGit("status", "--porcelain", "--untracked-files=no"); err != nil || status != "" {
 		return false, nil
 	}
-	if name, ok := strings.CutPrefix(target, "origin/"); ok && codeindex.CheckRef(name) == nil {
-		if _, err := localGit("fetch", "-q", "origin", name); err != nil {
-			_, _ = fmt.Fprintf(c.err, "Notice: couldn't fetch %s before pushing (%v); skipping automatic base merge.\n", target, err)
-			return false, nil
-		}
+	if _, err := localGit("fetch", "-q", "origin", name); err != nil {
+		return false, nil
 	}
 	if _, err := localGit("rev-parse", "-q", "--verify", target+"^{commit}"); err != nil {
 		return false, nil

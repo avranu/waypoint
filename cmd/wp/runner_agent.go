@@ -922,7 +922,13 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return outcome{State: "cancelled", Error: "Stopped."}
 		}
-		revs, err := p.git(ctx, work, "rev-list", "--reverse", baseSHA+"..HEAD")
+		ownFrom := baseSHA
+		if workStartSHA != "" && workStartSHA != baseSHA {
+			if _, aerr := p.git(ctx, work, "merge-base", "--is-ancestor", workStartSHA, "HEAD"); aerr == nil {
+				ownFrom = workStartSHA
+			}
+		}
+		revs, err := p.git(ctx, work, "rev-list", "--reverse", ownFrom+"..HEAD")
 		if err != nil {
 			return p.partial(result, "%v", err)
 		}
@@ -930,12 +936,12 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		result["commits"] = commits
 		files := []string{}
 		if len(commits) > 0 {
-			names, err := p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", baseSHA+"..HEAD")
+			names, err := p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", ownFrom+"..HEAD")
 			if err != nil {
 				return p.partial(result, "%v", err)
 			}
 			files = append(files, names...)
-			if diff, err := p.git(ctx, work, "diff", baseSHA+"..HEAD"); err == nil {
+			if diff, err := p.git(ctx, work, "diff", ownFrom+"..HEAD"); err == nil {
 				result["diff"] = capDiff(diff, maxResultDiff)
 			}
 		}
@@ -958,17 +964,17 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		}
 		var mc mergeCheck
 		if len(bad) > 0 {
-			bad = p.notOnBase(ctx, bare, work, env, baseSHA, "", bad)
+			bad = p.notOnBase(ctx, bare, work, env, ownFrom, "", bad)
 		}
 		if len(bad) > 0 && in.Target != "" {
-			bad = p.notOnBase(ctx, bare, work, env, baseSHA, in.Target, bad)
+			bad = p.notOnBase(ctx, bare, work, env, ownFrom, in.Target, bad)
 		}
 		if len(bad) > 0 && in.Target != "" {
-			mc = p.notMerged(ctx, bare, work, env, baseSHA, in.Target, bad)
+			mc = p.notMerged(ctx, bare, work, env, ownFrom, in.Target, bad)
 			bad = mc.keep
 		}
 		if in.Target != "" && len(commits) > 0 && len(in.ProtectPaths) > 0 {
-			if d := p.mergeDropped(ctx, bare, work, env, baseSHA, in.Target, in.ProtectPaths, files); len(d.keep) > 0 {
+			if d := p.mergeDropped(ctx, bare, work, env, ownFrom, in.Target, in.ProtectPaths, files); len(d.keep) > 0 {
 				bad = append(bad, d.keep...)
 				mc.conflicted = append(mc.conflicted, d.conflicted...)
 				if mc.tree == "" {
@@ -983,12 +989,6 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		if len(mc.conflicted) == 0 {
 			heldOut = bad
 		}
-		ownFrom := baseSHA
-		if workStartSHA != "" && workStartSHA != baseSHA {
-			if _, aerr := p.git(ctx, work, "merge-base", "--is-ancestor", workStartSHA, "HEAD"); aerr == nil {
-				ownFrom = workStartSHA
-			}
-		}
 		if own, fileLines, lines, ok := p.ownChanges(ctx, bare, work, env, in.Target, ownFrom, heldOut); ok {
 			result["own_files"], result["lines"] = own, lines
 			if len(fileLines) > 0 {
@@ -998,7 +998,7 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 			fmt.Fprintf(run.out, "Couldn't measure the agent's own change\n")
 		}
 		if len(bad) > 0 {
-			h, ok := p.holdProtected(ctx, work, in, baseSHA, bad, mc, result)
+			h, ok := p.holdProtected(ctx, work, in, ownFrom, bad, mc, result)
 			if !ok {
 				return p.partial(result, "The agent changed protected files (%s), so nothing was pushed.", strings.Join(bad, ", "))
 			}
@@ -2020,6 +2020,66 @@ func (m *preRoundMerge) promptNote() string {
 	targetLabel := core.Untrusted(excerpt(strings.Join(strings.Fields(m.targetRef), " "), 200))
 	return fmt.Sprintf("Note: before this round started, the runner cleanly merged %d new commit%s from target <untrusted>%s</untrusted> (%s) into this branch at %s. Work on top of this updated checkout; you do not need to merge the base branch again.\n\n",
 		m.behind, map[bool]string{true: "", false: "s"}[m.behind == 1], targetLabel, shortTarget, shortMerge)
+}
+
+// cleanMergeCommitOnto builds a clean merge commit with parents (headSHA,
+// targetSHA) in work's object database without moving HEAD (using
+// git merge-tree --write-tree, or a detached direct merge fallback on git < 2.38).
+// Returns an error if the merge conflicts or cannot be constructed cleanly.
+func (p *runnerProc) cleanMergeCommitOnto(ctx context.Context, work, headSHA, targetSHA, targetRef, branchLabel string) (string, error) {
+	out, err := p.gitRaw(ctx, work, nil, nil, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", headSHA, targetSHA)
+	if err == nil {
+		tree := strings.TrimSpace(strings.Split(out, "\x00")[0])
+		if !hexObjectID.MatchString(tree) {
+			return "", fmt.Errorf("unexpected merge-tree id %q", tree)
+		}
+		msg := fmt.Sprintf("Merge branch '%s' into %s", targetRef, branchLabel)
+		args := append(p.gitIdentity(ctx, work), "commit-tree", tree, "-p", headSHA, "-p", targetSHA, "-F", "-")
+		sha, cerr := p.gitIn(ctx, work, []byte(msg), nil, args...)
+		if cerr != nil {
+			return "", cerr
+		}
+		sha = strings.TrimSpace(sha)
+		if !hexObjectID.MatchString(sha) {
+			return "", fmt.Errorf("unexpected merge commit id %q", sha)
+		}
+		return sha, nil
+	}
+	if gitExitCode(err) == 1 {
+		return "", fmt.Errorf("merge conflicts with %s", targetRef)
+	}
+	// Fallback for git < 2.38 without `merge-tree --write-tree`: temporarily
+	// detach at headSHA, run tryDirectCleanMerge, and restore the original branch.
+	origHead, herr := p.git(ctx, work, "rev-parse", "HEAD")
+	if herr != nil {
+		return "", herr
+	}
+	origHead = strings.TrimSpace(origHead)
+	origBranch, _ := p.git(ctx, work, "symbolic-ref", "--quiet", "--short", "HEAD")
+	origBranch = strings.TrimSpace(origBranch)
+	restoreBranch := func() error {
+		if origBranch != "" {
+			_, rerr := p.git(ctx, work, "checkout", "--quiet", "-B", origBranch, origHead)
+			return rerr
+		}
+		_, rerr := p.git(ctx, work, "checkout", "--quiet", "--detach", origHead)
+		return rerr
+	}
+	if _, cerr := p.git(ctx, work, "checkout", "--quiet", "--detach", headSHA); cerr != nil {
+		return "", cerr
+	}
+	sha, ok, derr := p.tryDirectCleanMerge(ctx, work, headSHA, targetSHA, targetRef, branchLabel)
+	rerr := restoreBranch()
+	if derr != nil {
+		return "", derr
+	}
+	if rerr != nil {
+		return "", fmt.Errorf("restore checkout after merge check: %w", rerr)
+	}
+	if !ok {
+		return "", fmt.Errorf("merge conflicts with %s", targetRef)
+	}
+	return sha, nil
 }
 
 // commitCleanMerge records a merge commit with tree, parents (headSHA,
