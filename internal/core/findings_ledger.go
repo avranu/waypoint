@@ -707,7 +707,7 @@ func (s *Service) classifyLiveRound(ctx context.Context, b *Babysit, pr *PullReq
 	}
 	in.Earlier = append(in.Earlier, s.earlierFindings(ctx, pr.ID, t.Findings)...)
 	if len(t.Checks) > 0 {
-		_, red, err := s.baseFailing(ctx, pr)
+		red, err := s.baseFailingForLedger(ctx, pr)
 		if err != nil {
 			s.log.WarnContext(ctx, "read what fails on the base for a round's ledger", "pr", pr.ID, "err", err)
 		}

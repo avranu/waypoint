@@ -100,7 +100,7 @@ func roundIsBaseOnly(r BabysitRound) bool {
 	}
 	if len(r.Ledger) > 0 {
 		for _, e := range r.Ledger {
-			if e.Class != RoundBase {
+			if e.Kind != "check" || e.Class != RoundBase {
 				return false
 			}
 		}

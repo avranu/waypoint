@@ -1927,40 +1927,42 @@ afterQueuedJob:
 			s.closeCovered(ctx, b, pr, comments)
 		}
 	}
-	if parkedOn(b, pr.HeadSHA) && !s.settledWhileParked(ctx, b, pr) && !s.restOver(ctx, b, pr) {
+	if parkedOn(b, pr.HeadSHA) && !s.settledWhileParked(ctx, b, pr) {
 		if s.unparkBaseRed(ctx, b, pr) {
 			return
 		}
-		if r := lastRound(b); resting(r) {
-			// A first failure on the head is ruled out as a flake while it
-			// rests too: no round runs on it meanwhile (WP-1853).
-			// A re-run that passed is filed as the flake it was; the rest
-			// ends by its own rules, not by that.
-			s.flakeProven(ctx, b, pr)
-			if s.restFlakeRerun(ctx, b, pr) {
-				return
+		if !s.restOver(ctx, b, pr) {
+			if r := lastRound(b); resting(r) {
+				// A first failure on the head is ruled out as a flake while it
+				// rests too: no round runs on it meanwhile (WP-1853).
+				// A re-run that passed is filed as the flake it was; the rest
+				// ends by its own rules, not by that.
+				s.flakeProven(ctx, b, pr)
+				if s.restFlakeRerun(ctx, b, pr) {
+					return
+				}
+				s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
+			} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
+				reasonKind := needsperson.ReasonParkedQuestion
+				if len(r.WaitsOn) > 0 {
+					reasonKind = needsperson.ReasonParkedWaitsOnRequest
+				}
+				s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(cmp(r.Question, "what should happen to it?"), 200), reasonKind, needsperson.SiteBabysitParkedRepair)
+			} else if b.NeedsPersonReasonKind == "" {
+				// Backfill legacy post-upgrade parked rows in place without writing
+				// a duplicate babysit_waits transition row (WP-2734, audit 5895.4).
+				reasonKind := needsperson.ReasonParkedQuestion
+				if len(r.WaitsOn) > 0 {
+					reasonKind = needsperson.ReasonParkedWaitsOnRequest
+				}
+				s.backfillNeedsPersonMeta(ctx, b, reasonKind, needsperson.SiteBabysitParkedRepair)
 			}
-			s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
-		} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
-			reasonKind := needsperson.ReasonParkedQuestion
-			if len(r.WaitsOn) > 0 {
-				reasonKind = needsperson.ReasonParkedWaitsOnRequest
+			if pr.QueuedAt != nil {
+				s.leaveQueueWhy(ctx, pr, b.Wait)
+				s.nudgeLine(ctx, pr)
 			}
-			s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(cmp(r.Question, "what should happen to it?"), 200), reasonKind, needsperson.SiteBabysitParkedRepair)
-		} else if b.NeedsPersonReasonKind == "" {
-			// Backfill legacy post-upgrade parked rows in place without writing
-			// a duplicate babysit_waits transition row (WP-2734, audit 5895.4).
-			reasonKind := needsperson.ReasonParkedQuestion
-			if len(r.WaitsOn) > 0 {
-				reasonKind = needsperson.ReasonParkedWaitsOnRequest
-			}
-			s.backfillNeedsPersonMeta(ctx, b, reasonKind, needsperson.SiteBabysitParkedRepair)
+			return
 		}
-		if pr.QueuedAt != nil {
-			s.leaveQueueWhy(ctx, pr, b.Wait)
-			s.nudgeLine(ctx, pr)
-		}
-		return
 	}
 	if pr.HeadSHA == "" {
 		s.setState(ctx, b, pr, BabysitWatching, "its head isn't known yet")
@@ -1993,6 +1995,7 @@ afterQueuedJob:
 		s.faultSpellOver(ctx, b, pr)
 		s.sharedTimeoutOver(ctx, b)
 		s.depAgeOver(ctx, b)
+		s.baseRedHoldOver(ctx, b)
 	}
 	s.cancelStaleFootprints(ctx, pr)
 	s.invalidateFalseCarry(ctx, pr)
@@ -2060,7 +2063,7 @@ afterQueuedJob:
 		if len(findings) == 0 && s.waitForDepAge(ctx, b, pr, failed) {
 			return
 		}
-		if len(findings) == 0 && s.waitForBaseRed(ctx, b, pr, failed, nil) {
+		if len(findings) == 0 && s.waitForBaseRed(ctx, b, pr, failed, rw.churn) {
 			return
 		}
 		if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
@@ -3911,6 +3914,7 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 // post verdicts nobody reads (WP-2620). A job already ended is left as it is,
 // so ending twice cancels nothing twice.
 func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string) error {
+	prevWait := b.Wait
 	var cancelledJob int64
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		cancelledJob = 0
@@ -3947,9 +3951,14 @@ func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, s
 		b.State, b.EndReason, b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = state, reason, "", ""
 		return nil
 	})
-	if err == nil && cancelledJob != 0 {
-		s.log.InfoContext(ctx, "babysit ended; cancelled active round", "pr", pr.ID, "job", cancelledJob, "state", state, "reason", reason)
-		s.kickRunners() // a runner at work on the round stops its agent now
+	if err == nil {
+		if strings.HasPrefix(prevWait, baseRedWaitPrefix) {
+			s.baseRedHoldOver(ctx, b)
+		}
+		if cancelledJob != 0 {
+			s.log.InfoContext(ctx, "babysit ended; cancelled active round", "pr", pr.ID, "job", cancelledJob, "state", state, "reason", reason)
+			s.kickRunners() // a runner at work on the round stops its agent now
+		}
 	}
 	return err
 }
