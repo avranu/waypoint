@@ -246,7 +246,9 @@ func weakerEffort(a, b string) string {
 }
 
 // weakerRejecter reports whether a is strictly weaker than b as a rejecter.
-// An unranked rejecter is weaker than any ranked model.
+// An unranked rejecter is weaker than any ranked model; at equal tier and
+// version, a known effort is weaker (stricter) than an empty effort, which
+// skips effort checks in strength.CompareWithBar.
 func weakerRejecter(a, b strength.Model) bool {
 	if !a.Known() {
 		return b.Known()
@@ -254,8 +256,13 @@ func weakerRejecter(a, b strength.Model) bool {
 	if !b.Known() {
 		return false
 	}
-	v, _ := strength.Compare(a, b)
-	return v == strength.Weaker
+	if v, _ := strength.Compare(a, b); v == strength.Weaker {
+		return true
+	}
+	if rev, _ := strength.Compare(b, a); rev == strength.Weaker {
+		return false
+	}
+	return a.Effort != "" && b.Effort == ""
 }
 
 // currentVersion gives a bare haiku, sonnet or opus (the claude CLI's short
@@ -291,76 +298,55 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 	return strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort), createdAt, nil
 }
 
-type sessionModelCand struct {
-	model string
-	atMS  int64
+type rejecterSource int
+
+const (
+	sourceJob      rejecterSource = iota // runner_jobs.input (direct or spawned_by_job)
+	sourceSession                        // agent_sessions.model
+	sourceObserved                       // session_observed (kind='model')
+	sourceSnapshot                       // session_snapshots.model
+)
+
+type rejecterCandidate struct {
+	source rejecterSource
+	raw    string
+	atMS   int64
 }
 
-// sessionModelCandidates collects every model recorded for sessionID across
-// agent_sessions, session_observed, and (when allowUnanchoredSnapshots is true
-// or a model was already established in the first two) session_snapshots.
-func sessionModelCandidates(ctx context.Context, q queryer, sessionID int64, allowUnanchoredSnapshots bool) ([]sessionModelCand, error) {
-	var sessModel string
-	var sessStarted int64
-	err := q.QueryRowContext(ctx, `SELECT model, started_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&sessModel, &sessStarted)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	var candidates []sessionModelCand
-	if m := strings.TrimSpace(sessModel); m != "" {
-		candidates = append(candidates, sessionModelCand{model: m, atMS: sessStarted})
-	}
-	rows, err := q.QueryContext(ctx, `SELECT value, at FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''`, sessionID)
+type rejecterProvenance struct {
+	candidates []rejecterCandidate
+	effort     string // weakest explicitly recorded effort across jobs and linked sessions
+}
+
+// sessionModelCandidates collects every model recorded for sessionID with its
+// provenance across agent_sessions, session_observed, and session_snapshots.
+func sessionModelCandidates(ctx context.Context, q queryer, sessionID int64) ([]rejecterCandidate, error) {
+	rows, err := q.QueryContext(ctx, `SELECT ?, model, started_at FROM agent_sessions WHERE id = ? AND model != ''
+		UNION ALL
+		SELECT ?, value, at FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''
+		UNION ALL
+		SELECT ?, model, at FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`,
+		sourceSession, sessionID, sourceObserved, sessionID, sourceSnapshot, sessionID)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
+	var out []rejecterCandidate
 	for rows.Next() {
-		var m string
+		var src rejecterSource
+		var raw string
 		var at int64
-		if err := rows.Scan(&m, &at); err != nil {
-			_ = rows.Close()
+		if err := rows.Scan(&src, &raw, &at); err != nil {
 			return nil, err
 		}
-		if m = strings.TrimSpace(m); m != "" {
-			candidates = append(candidates, sessionModelCand{model: m, atMS: at})
+		if raw = strings.TrimSpace(raw); raw != "" {
+			out = append(out, rejecterCandidate{source: src, raw: raw, atMS: at})
 		}
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return nil, err
 	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	// Only include session_snapshots.model for an empty-model session once a
-	// model has been established in agent_sessions or session_observed, so an
-	// unvalidated snapshot cannot grant rejection authority while a weaker
-	// snapshot still lowers rank (including downgrading a bare job alias).
-	if len(candidates) > 0 || allowUnanchoredSnapshots {
-		srows, err := q.QueryContext(ctx, `SELECT model, at FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, sessionID)
-		if err != nil {
-			return nil, err
-		}
-		for srows.Next() {
-			var m string
-			var at int64
-			if err := srows.Scan(&m, &at); err != nil {
-				_ = srows.Close()
-				return nil, err
-			}
-			if m = strings.TrimSpace(m); m != "" {
-				candidates = append(candidates, sessionModelCand{model: m, atMS: at})
-			}
-		}
-		if err := srows.Err(); err != nil {
-			_ = srows.Close()
-			return nil, err
-		}
-		if err := srows.Close(); err != nil {
-			return nil, err
-		}
-	}
-	return candidates, nil
+	return out, nil
 }
 
 // sessionWeakestEffort returns the weakest valid effort recorded for sessionID
@@ -372,20 +358,16 @@ func sessionWeakestEffort(ctx context.Context, q queryer, sessionID int64) (stri
 	if err != nil {
 		return "", err
 	}
+	defer rows.Close()
 	var effort string
 	for rows.Next() {
 		var e string
 		if err := rows.Scan(&e); err != nil {
-			_ = rows.Close()
 			return "", err
 		}
 		effort = weakerEffort(effort, e)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return "", err
-	}
-	if err := rows.Close(); err != nil {
 		return "", err
 	}
 	return effort, nil
@@ -403,154 +385,131 @@ func liveJobSessions(ctx context.Context, q queryer, jobID int64) ([]int64, erro
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	return ids, nil
 }
 
-// rejecterModel is the model and effort the live actor runs as: a runner job's
-// own input (direct or via agent_sessions.spawned_by_job), else the weakest
-// model and effort recorded for the session across agent_sessions,
-// session_observed and (once a model has been established in those)
-// session_snapshots so a session cannot spoof a stronger model via hooks or
-// unvalidated snapshots before rejecting findings (WP-2036, WP-2335). When a
-// runner job requested a bare alias (such as "sonnet") or higher effort and
-// its live session(s) observed a concrete older version or weaker effort, the
-// weaker version/effort wins (WP-2677, WP-2741).
-func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model, error) {
-	var model, effort string
-	var modelAt int64
+// collectRejecterProvenance gathers every model candidate (with source
+// provenance and observation timestamp) and the weakest explicit effort across
+// all runner jobs and linked sessions for actor.
+func collectRejecterProvenance(ctx context.Context, q queryer, actor *Actor) (rejecterProvenance, error) {
+	var prov rejecterProvenance
+	var jobIDs []int64
 	if actor.RunnerJob != 0 {
-		var err error
-		model, effort, modelAt, err = runnerJobModel(ctx, q, actor.RunnerJob)
-		if err != nil {
-			return strength.Model{}, err
-		}
+		jobIDs = append(jobIDs, actor.RunnerJob)
 	}
 	if actor.Session != 0 {
 		var spawnedBy sql.NullInt64
 		err := q.QueryRowContext(ctx, `SELECT spawned_by_job FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&spawnedBy)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return strength.Model{}, err
+			return prov, err
 		}
-		if spawnedBy.Valid && spawnedBy.Int64 != 0 && (model == "" || effort == "") {
-			jm, je, jat, err := runnerJobModel(ctx, q, spawnedBy.Int64)
-			if err != nil {
-				return strength.Model{}, err
-			}
-			if model == "" {
-				model = jm
-				modelAt = jat
-			}
-			if effort == "" {
-				effort = je
-			}
+		if spawnedBy.Valid && spawnedBy.Int64 != 0 && !slices.Contains(jobIDs, spawnedBy.Int64) {
+			jobIDs = append(jobIDs, spawnedBy.Int64)
 		}
 	}
-	if model != "" {
-		var sessionIDs []int64
-		if actor.Session != 0 {
-			sessionIDs = append(sessionIDs, actor.Session)
+	for _, jid := range jobIDs {
+		jm, je, jat, err := runnerJobModel(ctx, q, jid)
+		if err != nil {
+			return prov, err
 		}
-		if actor.RunnerJob != 0 {
-			live, err := liveJobSessions(ctx, q, actor.RunnerJob)
-			if err != nil {
-				return strength.Model{}, err
-			}
-			for _, sid := range live {
-				if !slices.Contains(sessionIDs, sid) {
-					sessionIDs = append(sessionIDs, sid)
-				}
-			}
+		if jm != "" {
+			prov.candidates = append(prov.candidates, rejecterCandidate{source: sourceJob, raw: jm, atMS: jat})
 		}
-		for _, sid := range sessionIDs {
-			se, err := sessionWeakestEffort(ctx, q, sid)
-			if err != nil {
-				return strength.Model{}, err
-			}
-			effort = weakerEffort(effort, se)
-		}
-		rawJob := strength.Parse(model, "")
-		jobAliasOnly := rawJob.Major == 0 && rawJob.Known()
-		best := resolveStrengthAtQ(ctx, q, rawJob, modelAt)
-		if effort != "" {
-			best.Effort = weakerEffort(best.Effort, effort)
-		}
-		if jobAliasOnly {
-			for _, sid := range sessionIDs {
-				candidates, err := sessionModelCandidates(ctx, q, sid, true)
-				if err != nil {
-					return strength.Model{}, err
-				}
-				for _, c := range candidates {
-					raw := strength.Parse(c.model, "")
-					if raw.Major <= 0 || raw.Family != rawJob.Family {
-						continue
-					}
-					cand := resolveStrengthAtQ(ctx, q, raw, c.atMS)
-					if effort != "" {
-						cand.Effort = weakerEffort(cand.Effort, effort)
-					}
-					if weakerRejecter(cand, best) {
-						best = cand
-					}
-				}
-			}
-		}
-		return best, nil
+		prov.effort = weakerEffort(prov.effort, je)
 	}
+
+	var sessionIDs []int64
 	if actor.Session != 0 {
-		// A non-Claude session that stopped before any model was known
-		// stays unknown, whatever was claimed for it later (WP-2228).
-		// Claude sessions are never locked (recordObserved, WP-2335).
-		locked, err := found(q.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, actor.Session))
+		sessionIDs = append(sessionIDs, actor.Session)
+	}
+	if actor.RunnerJob != 0 {
+		live, err := liveJobSessions(ctx, q, actor.RunnerJob)
 		if err != nil {
-			return strength.Model{}, err
+			return prov, err
 		}
-		if !locked {
-			candidates, err := sessionModelCandidates(ctx, q, actor.Session, false)
-			if err != nil {
-				return strength.Model{}, err
-			}
-			if len(candidates) > 0 {
-				weakest := resolveStrengthAtQ(ctx, q, strength.Parse(candidates[0].model, ""), candidates[0].atMS)
-				weakestAt := candidates[0].atMS
-				for _, c := range candidates[1:] {
-					parsed := resolveStrengthAtQ(ctx, q, strength.Parse(c.model, ""), c.atMS)
-					if weakerRejecter(parsed, weakest) {
-						weakest = parsed
-						weakestAt = c.atMS
-					}
-				}
-				model = weakest.Name
-				modelAt = weakestAt
+		for _, sid := range live {
+			if !slices.Contains(sessionIDs, sid) {
+				sessionIDs = append(sessionIDs, sid)
 			}
 		}
-		se, err := sessionWeakestEffort(ctx, q, actor.Session)
+	}
+	for _, sid := range sessionIDs {
+		se, err := sessionWeakestEffort(ctx, q, sid)
 		if err != nil {
-			return strength.Model{}, err
+			return prov, err
 		}
-		effort = weakerEffort(effort, se)
+		prov.effort = weakerEffort(prov.effort, se)
+
+		// A non-Claude session that stopped before any model was known stays
+		// unknown regardless of later claims (WP-2228). Claude sessions are
+		// never locked (recordObserved, WP-2335).
+		locked, err := found(q.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, sid))
+		if err != nil {
+			return prov, err
+		}
+		if locked {
+			continue
+		}
+		cands, err := sessionModelCandidates(ctx, q, sid)
+		if err != nil {
+			return prov, err
+		}
+		prov.candidates = append(prov.candidates, cands...)
 	}
-	parsed := resolveStrengthAtQ(ctx, q, strength.Parse(strings.TrimSpace(model), ""), modelAt)
-	if effort != "" {
-		parsed.Effort = weakerEffort(parsed.Effort, effort)
+	return prov, nil
+}
+
+// resolveWeakestRejecter applies a single weakest-wins rule over all collected
+// candidates, requiring an anchored source (runner job, agent_sessions, or
+// session_observed) before unvalidated session_snapshots.model can participate.
+func resolveWeakestRejecter(ctx context.Context, q queryer, prov rejecterProvenance) strength.Model {
+	anchored := slices.ContainsFunc(prov.candidates, func(c rejecterCandidate) bool {
+		return c.source != sourceSnapshot
+	})
+	var best strength.Model
+	hasBest := false
+	for _, c := range prov.candidates {
+		if !anchored && c.source == sourceSnapshot {
+			continue
+		}
+		cand := resolveStrengthAtQ(ctx, q, strength.Parse(c.raw, ""), c.atMS)
+		if prov.effort != "" {
+			cand.Effort = weakerEffort(cand.Effort, prov.effort)
+		}
+		if !hasBest || weakerRejecter(cand, best) {
+			best = cand
+			hasBest = true
+		}
 	}
-	return parsed, nil
+	if !hasBest {
+		best.Effort = prov.effort
+	}
+	return best
+}
+
+// rejecterModel is the model and effort the live actor runs as: it collects
+// every candidate across runner_jobs (direct or spawned_by_job),
+// agent_sessions, session_observed, and (once anchored by one of those)
+// session_snapshots, then applies a single weakest-wins rule over models and
+// efforts (WP-2036, WP-2228, WP-2335, WP-2677, WP-2741).
+func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model, error) {
+	prov, err := collectRejecterProvenance(ctx, q, actor)
+	if err != nil {
+		return strength.Model{}, err
+	}
+	return resolveWeakestRejecter(ctx, q, prov), nil
 }
 
 // auditTargetSHA returns the commit SHA an audit read (to_sha when recorded,
@@ -659,6 +618,35 @@ func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, ver
 	return refusal
 }
 
+// ownRoundRejectionRecord computes best-effort provenance for an own-round
+// rejection. Own-round rejections are never refused on strength (WP-750), so
+// provenance read errors (in either findingFinder or rejecterModel) never
+// abort the rejection; leaving the record empty fails closed at
+// verifierRejectedFindingsQualify (WP-2741).
+func ownRoundRejectionRecord(ctx context.Context, q queryer, actor *Actor, r findingRef, rejecter **strength.Model, failed *bool) (rejectionRecord, bool) {
+	finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
+	if err != nil {
+		return rejectionRecord{}, false
+	}
+	if *rejecter == nil {
+		if *failed {
+			return rejectionRecord{}, false
+		}
+		m, err := rejecterModel(ctx, q, actor)
+		if err != nil {
+			*failed = true
+			return rejectionRecord{}, false
+		}
+		*rejecter = &m
+	}
+	verdict, reason := strength.CompareWithBar(**rejecter, finder, bar)
+	return rejectionRecord{
+		model:    (*rejecter).Name,
+		effort:   (*rejecter).Effort,
+		strength: string(verdict) + ": " + reason,
+	}, true
+}
+
 // weighRejections holds an agent's rejection of findings to the updated
 // rejection policy (WP:R-569, WP-1825, WP-2564): outside the round's own, it
 // gives evidence and either satisfies strength.CompareWithBar unilaterally or
@@ -668,6 +656,7 @@ func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, ver
 func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef, verified map[findingRef]verifiedRejection) (map[findingRef]rejectionRecord, error) {
 	out := map[findingRef]rejectionRecord{}
 	var rejecter *strength.Model
+	var ownRejecterFailed bool
 	for _, r := range refs {
 		var key string
 		if err := q.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, r.audit).Scan(&key); err != nil {
@@ -679,25 +668,12 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			}
 			// Own-round rejections are never refused on strength or missing
 			// evidence (WP-750). Still record honest model/effort/strength
-			// provenance at write time so downstream verifying-audit gates can
-			// trust authoritative own-round rejections and fail closed on weak
-			// or unrecorded ones (WP-2741).
-			finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
+			// provenance at write time when readable so downstream
+			// verifying-audit gates can trust authoritative own-round
+			// rejections and fail closed on weak or unrecorded ones (WP-2741).
+			if rec, ok := ownRoundRejectionRecord(ctx, q, actor, r, &rejecter, &ownRejecterFailed); ok {
+				out[r] = rec
 			}
-			if err != nil {
-				return nil, err
-			}
-			if rejecter == nil {
-				m, err := rejecterModel(ctx, q, actor)
-				if err != nil {
-					return nil, err
-				}
-				rejecter = &m
-			}
-			verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
-			out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 			continue
 		}
 		finder, bar, err := findingFinder(ctx, q, r.audit, r.n)

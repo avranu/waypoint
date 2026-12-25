@@ -1,7 +1,10 @@
 package core
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -756,5 +759,225 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 				t.Fatalf("non-own-round RunnerJob rejection without Session bypassed job-session downgrade: err = %v", err)
 			}
 		})
+
+		t.Run("own-round provenance errors never abort rejection while non-own-round fails closed (c11894)", func(t *testing.T) {
+			be, pr, _ := setupCarried(t)
+			vid := insertVerifyAudit(t, be, pr, "claude/sonnet", "", "confirmed")
+			b := be.babysit()
+
+			// Runner job with malformed JSON input causes rejecterModel -> runnerJobModel to error.
+			jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at)
+				VALUES (?, 'agent', '{not-json', 'running', ?, ?, 3600, ?, ?)`,
+				be.admin.User.ID, babysitSource, b.ID, be.s.nowMS(), be.s.nowMS())
+			if err != nil {
+				t.Fatal(err)
+			}
+			badJobID, _ := jres.LastInsertId()
+			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = %d WHERE pr_id = %d`, badJobID, pr.ID))
+			round := *be.admin
+			round.Agent, round.RunnerJob = "claude", badJobID
+
+			// Own-round rejection must NOT abort on the provenance error, and
+			// empty provenance must remain fail-closed at the verifying-audit gate.
+			if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Disagree", Evidence: "guard.go:237",
+			}); err != nil {
+				t.Fatalf("own-round rejection aborted on rejecterModel error: %v", err)
+			}
+			au, err := be.s.GetAudit(be.ctx, be.admin, vid)
+			if err != nil || len(au.Findings) != 1 || au.Findings[0].State != "rejected" || au.Findings[0].DecidedStrength != "" {
+				t.Fatalf("own-round finding after provenance error = %+v (%v), want rejected with empty decided_strength", au, err)
+			}
+			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+				t.Fatalf("empty provenance after own-round error falsely cleared verify hold: %q", r)
+			}
+
+			// Outside the round, the exact same provenance error must still fail closed.
+			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = NULL WHERE pr_id = %d`, pr.ID))
+			be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET state = 'open' WHERE audit_id = %d AND ordinal = 1`, vid))
+			if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Disagree", Evidence: "guard.go:237",
+			}); err == nil {
+				t.Fatal("non-own-round rejection succeeded despite rejecterModel error")
+			}
+		})
 	})
+}
+
+type failOnSQLQueryer struct {
+	queryer
+	failSubstr string
+	err        error
+}
+
+func (f failOnSQLQueryer) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	if strings.Contains(q, f.failSubstr) {
+		return nil, f.err
+	}
+	return f.queryer.QueryContext(ctx, q, args...)
+}
+
+func (f failOnSQLQueryer) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	return f.queryer.QueryRowContext(ctx, q, args...)
+}
+
+// TestWeighRejectionsOwnRoundIgnoresProvenanceDBErrors proves c11894 for both
+// rejecterModel and findingFinder DB errors in weighRejections: own-round
+// rejections succeed with empty provenance, while non-own-round rejections
+// (including in a mixed batch) still return the DB error.
+func TestWeighRejectionsOwnRoundIgnoresProvenanceDBErrors(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	re.exec(`UPDATE code_audit_findings SET lead = 'improve.1' WHERE audit_id = ? AND ordinal = 1`, re.audit)
+	re.exec(`INSERT INTO audit_helper_runs(audit_id, check_name, state, model, created_at) VALUES (?, 'improve', 'done', 'sonnet', 1)`, re.audit)
+
+	// Set up an own-round babysit job for re.audit, plus a second non-own audit.
+	jres, err := re.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, timeout, created_at) VALUES (?, 'agent', '{"model":"claude-opus-5-5","effort":"high"}', 60, 0)`, re.admin.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := jres.LastInsertId()
+	if res, err := re.s.db.W.Exec(`UPDATE babysits SET job_id = ?, ended_at = NULL WHERE pr_id = ?`, jobID, re.pr(7).ID); err != nil {
+		t.Fatal(err)
+	} else if n, _ := res.RowsAffected(); n == 0 {
+		re.exec(`INSERT INTO babysits(pr_id, job_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, 0, 0)`, re.pr(7).ID, jobID, re.admin.User.ID)
+	}
+	ares, err := re.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, owner_id, created_at)
+		SELECT project_id, forge_id, repo, 'branch', 'other', 'done', 'claude/sonnet', owner_id, 2 FROM code_audits WHERE id = ?`, re.audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAudit, _ := ares.LastInsertId()
+	re.exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem) VALUES (?, 1, 'Other', 'x.go', 1, 'high', 'p')`, otherAudit)
+
+	actor := *re.admin
+	actor.Agent, actor.RunnerJob = "claude", jobID
+
+	injected := errors.New("injected provenance db error")
+	ownRef := findingRef{audit: re.audit, n: 1}
+	otherRef := findingRef{audit: otherAudit, n: 1}
+
+	// 1. DB error inside rejecterModel (reading liveJobSessions / agent_sessions):
+	//    own-round succeeds with empty record; mixed batch still errors on non-own.
+	qRejErr := failOnSQLQueryer{queryer: re.s.db.R, failSubstr: "FROM agent_sessions", err: injected}
+	recs, err := weighRejections(re.ctx, qRejErr, &actor, "a.go:1", []findingRef{ownRef}, nil)
+	if err != nil {
+		t.Fatalf("own-round weighRejections failed on rejecterModel DB error: %v", err)
+	}
+	if rec := recs[ownRef]; rec != (rejectionRecord{}) {
+		t.Fatalf("own-round record on rejecterModel error = %+v, want empty", rec)
+	}
+	if _, err := weighRejections(re.ctx, qRejErr, &actor, "a.go:1", []findingRef{ownRef, otherRef}, nil); !errors.Is(err, injected) {
+		t.Fatalf("mixed-batch weighRejections err = %v, want injected error on non-own finding", err)
+	}
+
+	// 2. DB error inside findingFinder (reading audit_helper_runs):
+	//    own-round succeeds with empty record; non-own returns the error.
+	qFindErr := failOnSQLQueryer{queryer: re.s.db.R, failSubstr: "FROM audit_helper_runs", err: injected}
+	recs, err = weighRejections(re.ctx, qFindErr, &actor, "a.go:1", []findingRef{ownRef}, nil)
+	if err != nil {
+		t.Fatalf("own-round weighRejections failed on findingFinder DB error: %v", err)
+	}
+	if rec := recs[ownRef]; rec != (rejectionRecord{}) {
+		t.Fatalf("own-round record on findingFinder error = %+v, want empty", rec)
+	}
+	re.exec(`UPDATE code_audit_findings SET lead = 'improve.1' WHERE audit_id = ? AND ordinal = 1`, otherAudit)
+	if _, err := weighRejections(re.ctx, qFindErr, &actor, "a.go:1", []findingRef{otherRef}, nil); !errors.Is(err, injected) {
+		t.Fatalf("non-own weighRejections on findingFinder DB error = %v, want injected error", err)
+	}
+}
+
+// TestRejecterModelUnifiedWeakestWins proves c11893: rejecterModel collects all
+// candidates with provenance and applies one weakest-wins rule across concrete
+// jobs, bare aliases, linked sessions, snapshots, and effort suffixes.
+func TestRejecterModelUnifiedWeakestWins(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	now := e.clockNow().UnixMilli()
+
+	// 1. Concrete strong runner job whose linked session actually ran a weaker
+	//    model is downgraded by the single weakest-wins rule (not only bare aliases).
+	jres, err := s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, source, source_id, state, input, timeout, created_at)
+		VALUES ('agent', ?, 'test', 0, 'running', '{"cli":"claude","model":"claude-opus-5-5","effort":"high"}', 60, ?)`,
+		e.admin.ID(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := jres.LastInsertId()
+	sres, err := s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, runner_job, started_at, last_seen_at)
+		VALUES (?, 'dev', 'cli-concrete-downgrade', 'claude-haiku-5-5', ?, ?, ?)`,
+		e.admin.ID(), jobID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := sres.LastInsertId()
+	actor := *e.admin
+	actor.Agent, actor.RunnerJob = "claude", jobID
+	got, err := rejecterModel(e.ctx, s.db.R, &actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Family != "haiku" || got.Major != 5 || got.Minor != 5 || got.Effort != "high" {
+		t.Fatalf("concrete opus job + haiku linked session = %+v, want haiku 5.5 (high)", got)
+	}
+	// Stronger snapshot on the same session cannot raise rank back up.
+	if _, err := s.db.W.Exec(`INSERT INTO session_snapshots(session_id, at, trigger_event, model) VALUES (?, ?, 'test', 'claude-fable-5-2')`, sid, now); err != nil {
+		t.Fatal(err)
+	}
+	if got2, err := rejecterModel(e.ctx, s.db.R, &actor); err != nil || got2.Family != "haiku" {
+		t.Fatalf("after stronger snapshot: got = %+v (%v), want haiku", got2, err)
+	}
+
+	// 2. Equal model with empty effort vs explicit embedded effort picks the
+	//    stricter known effort even when no separate effort rows exist.
+	sres2, err := s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, started_at, last_seen_at)
+		VALUES (?, 'dev', 'cli-effort-tiebreak', 'claude-sonnet-5-5', ?, ?)`,
+		e.admin.ID(), now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid2, _ := sres2.LastInsertId()
+	if _, err := s.db.W.Exec(`INSERT INTO session_observed(session_id, at, kind, value, source) VALUES (?, ?, 'model', 'claude-sonnet-5-5-low', 'test')`, sid2, now); err != nil {
+		t.Fatal(err)
+	}
+	actor2 := *e.admin
+	actor2.Agent, actor2.Session = "claude", sid2
+	got, err = rejecterModel(e.ctx, s.db.R, &actor2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Family != "sonnet" || got.Major != 5 || got.Minor != 5 || got.Effort != "low" {
+		t.Fatalf("sonnet-5-5 + sonnet-5-5-low = %+v, want sonnet 5.5 (low)", got)
+	}
+
+	// 3. Snapshot anchored by a runner job downgrades, while an unanchored
+	//    snapshot-only session stays unknown.
+	sres3, err := s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, started_at, last_seen_at)
+		VALUES (?, 'dev', 'cli-snap-unanchored', '', ?, ?)`,
+		e.admin.ID(), now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid3, _ := sres3.LastInsertId()
+	if _, err := s.db.W.Exec(`INSERT INTO session_snapshots(session_id, at, trigger_event, model) VALUES (?, ?, 'test', 'claude-sonnet-5-5')`, sid3, now); err != nil {
+		t.Fatal(err)
+	}
+	actor3 := *e.admin
+	actor3.Agent, actor3.Session = "claude", sid3
+	if got, err := rejecterModel(e.ctx, s.db.R, &actor3); err != nil || got.Known() || got.Name != "" {
+		t.Fatalf("unanchored snapshot-only session = %+v (%v), want unknown", got, err)
+	}
+	// Linking sid3 to a runner job anchors the snapshot so the weaker snapshot downgrades the job.
+	jres2, err := s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, source, source_id, state, input, timeout, created_at)
+		VALUES ('agent', ?, 'test', 0, 'running', '{"cli":"claude","model":"claude-opus-5-5"}', 60, ?)`,
+		e.admin.ID(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID2, _ := jres2.LastInsertId()
+	if _, err := s.db.W.Exec(`UPDATE agent_sessions SET spawned_by_job = ? WHERE id = ?`, jobID2, sid3); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rejecterModel(e.ctx, s.db.R, &actor3); err != nil || got.Family != "sonnet" || got.Major != 5 || got.Minor != 5 {
+		t.Fatalf("job-anchored weaker snapshot = %+v (%v), want sonnet 5.5", got, err)
+	}
 }
