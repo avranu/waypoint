@@ -158,19 +158,19 @@ func TestDelegationRoundLine(t *testing.T) {
 	}
 	// A row drawn before the harness was recorded ('') is Claude Code's.
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'scouts', 'thompson', 1)`, i.ID)
-	wantClaudeScouts := "Delegation (arm scouts): Haiku workers may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+	wantClaudeScouts := "Haiku workers (`haiku-worker`) can check findings against the code; decide each verdict and make the fixes yourself."
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != wantClaudeScouts {
 		t.Errorf("claude scouts =\n%q\nwant:\n%q", got, wantClaudeScouts)
 	}
 	e.exec(`UPDATE delegation_assignments SET arm = 'manager' WHERE issue_id = ?`, i.ID)
-	wantClaudeManager := "Delegation (arm manager): hand the findings you judge real to your Sonnet worker (or a new sonnet-worker) to write the failing test and the fix, read its diff, and record each verdict yourself."
+	wantClaudeManager := "Hand findings you judge real to your Sonnet worker (`sonnet-worker`) to write tests and fixes, review its diff, and record each verdict yourself."
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != wantClaudeManager {
 		t.Errorf("claude manager =\n%q\nwant:\n%q", got, wantClaudeManager)
 	}
 
 	// A session-less round (shipping cleared the claim) speaks to the harness
 	// the arm was drawn for; the claim and old runs are not consulted.
-	const wantAgyMgrRound = `Gemini 4 Neon implementer (native invoke_subagent with model: "inherit", or a fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send)`
+	const wantAgyMgrRound = `an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send)`
 	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity' WHERE issue_id = ?`, i.ID)
 	e.exec(`UPDATE issues SET claimed_by = 'openai/codex' WHERE id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "Sonnet worker") {
@@ -490,19 +490,15 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		return i
 	}
 
-	// Claude Code keeps exact existing text and arm keys (independent literal
-	// constants so edits to legacyDelegArmDefs cannot slip past the test).
+	// Claude Code keeps concise, trial-free text with Claude subagent primitives.
 	const (
-		wantClaudeScouts = "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku): " +
-			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
-			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " +
-			"A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
-			"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
-		wantClaudeManager = "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku) do the searching, reading and summarizing of files, logs and test output, and review slices of the diff. " +
-			"One Sonnet subagent (sonnet-worker, or the Agent tool with model sonnet) implements: give it the plan, the files, and the tests to write first, and send what tests and reviews find back to the same worker (SendMessage) rather than fixing it yourself. " +
-			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " +
-			"A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
-			"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
+		wantClaudeScouts = "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel to search, verify, or summarize. " +
+			"This allows wide investigations while you stay focused. " +
+			"A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
+		wantClaudeManager = "Delegate searching, verifying, and summarizing to Haiku subagents (`haiku-worker` or `Agent` with model `haiku`), " +
+			"and delegate code changes and fixes to a Sonnet subagent (`sonnet-worker` or `Agent` with model `sonnet`, reusing it via `SendMessage`). " +
+			"Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " +
+			"A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
 	)
 	for _, tc := range []struct {
 		arm  string
@@ -525,12 +521,12 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		if ds == nil || ds.Arm != delegArmScouts {
 			t.Fatalf("%s scouts: got %+v", actor.Agent, ds)
 		}
-		for _, want := range []string{"arm scouts", "delegate_task", "claudeAgent/claude-sonnet-5-5", "fanout-coordinator", "claudeAgent/claude-haiku-5-5", "invoke_subagent"} {
+		for _, want := range []string{"fanout-coordinator", "delegate_task to sonnet", "leads, not facts"} {
 			if !strings.Contains(ds.Text, want) {
 				t.Errorf("%s scouts text missing %q:\n%s", actor.Agent, want, ds.Text)
 			}
 		}
-		for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
+		for _, bad := range []string{"trial", "arm scouts", "cost by model", "5-5", "4-neon", "haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
 			if strings.Contains(ds.Text, bad) {
 				t.Errorf("%s scouts text must not contain %q:\n%s", actor.Agent, bad, ds.Text)
 			}
@@ -542,13 +538,11 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 			t.Fatalf("%s manager: got %+v", actor.Agent, dm)
 		}
 		for _, want := range []string{
-			"arm manager",
-			"delegate_task",
-			"claudeAgent/claude-sonnet-5-5",
 			"fanout-coordinator",
-			"antigravity/gemini-4-neon",
-			`native invoke_subagent with model: "inherit"`,
-			"fresh delegate_task to antigravity/gemini-4-neon (not t3_thread_send)",
+			"delegate_task to sonnet",
+			`invoke_subagent with model: "inherit"`,
+			"fresh delegate_task",
+			"not t3_thread_send",
 		} {
 			if !strings.Contains(dm.Text, want) {
 				t.Errorf("%s manager text missing %q:\n%s", actor.Agent, want, dm.Text)
@@ -558,14 +552,14 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		if !hasImpl {
 			t.Errorf("%s manager text missing code-changes directive:\n%s", actor.Agent, dm.Text)
 		} else {
-			if !strings.Contains(implSection, "antigravity/gemini-4-neon") || !strings.Contains(implSection, `model: "inherit"`) {
-				t.Errorf("%s manager code-changes section must direct implementation to Gemini 4 Neon:\n%s", actor.Agent, implSection)
+			if !strings.Contains(implSection, `model: "inherit"`) || !strings.Contains(implSection, "fresh delegate_task") {
+				t.Errorf("%s manager code-changes section must direct implementation to inherit/delegate_task:\n%s", actor.Agent, implSection)
 			}
-			if strings.Contains(implSection, "claudeAgent/claude-sonnet-5-5") {
-				t.Errorf("%s manager code-changes section must not direct code changes to claudeAgent/claude-sonnet-5-5:\n%s", actor.Agent, implSection)
+			if strings.Contains(implSection, "sonnet") {
+				t.Errorf("%s manager code-changes section must not direct code changes to sonnet:\n%s", actor.Agent, implSection)
 			}
 		}
-		for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
+		for _, bad := range []string{"trial", "arm manager", "cost by model", "5-5", "4-neon", "haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
 			if strings.Contains(dm.Text, bad) {
 				t.Errorf("%s manager text must not contain %q:\n%s", actor.Agent, bad, dm.Text)
 			}
@@ -741,9 +735,13 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 				if pair.text == "" {
 					t.Errorf("%s %s %s is empty", tc.harness, def.Key, pair.kind)
 				}
-				for _, bad := range []string{"haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"} {
+				badList := []string{"cost by model", "5-5", "4-neon", "haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"}
+				if def.Key == delegArmScouts || def.Key == delegArmManager {
+					badList = append(badList, "trial", "arm scouts", "arm manager")
+				}
+				for _, bad := range badList {
 					if strings.Contains(pair.text, bad) {
-						t.Errorf("%s %s %s leaked Claude primitive %q:\n%s", tc.harness, def.Key, pair.kind, bad, pair.text)
+						t.Errorf("%s %s %s leaked forbidden phrase %q:\n%s", tc.harness, def.Key, pair.kind, bad, pair.text)
 					}
 				}
 			}
@@ -759,8 +757,8 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 		wantParts []string
 		forbid    []string
 	}{
-		{delegArmScouts, []string{"arm scouts", "delegate_task", "fanout-coordinator", "claudeAgent/claude-haiku-5-5"}, nil},
-		{delegArmManager, []string{"arm manager", `native invoke_subagent with model: "inherit"`, "fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send"}, []string{"claudeAgent/claude-sonnet-5-5"}},
+		{delegArmScouts, []string{"delegate_task to sonnet", "fanout-coordinator"}, []string{"trial", "arm scouts", "5-5"}},
+		{delegArmManager, []string{`invoke_subagent with model: "inherit"`, "fresh delegate_task"}, []string{"trial", "arm manager", "sonnet", "4-neon"}},
 		{delegArmScouts2, []string{"arm scouts-2", "use wp scout"}, []string{"claudeAgent/", "gemini-4-neon"}},
 		{delegArmManager2, []string{"arm manager-2", "use wp scout", `delegate_task (role: "implementation", target: { routing: "auto" }`}, []string{"claudeAgent/", "gemini-4-neon"}},
 	} {
@@ -981,23 +979,23 @@ func TestDelegationLegacyAliasResolutionAndStaticCurrentArms(t *testing.T) {
 		return i
 	}
 
-	// Legacy Antigravity scouts & manager resolve live aliases.
+	// Legacy Antigravity scouts & manager stay version-free and slug-free.
 	legacyScouts := withArm(delegArmScouts)
 	ds := e.delegation(ag, legacyScouts, true)
-	if ds == nil || !strings.Contains(ds.Text, "claudeAgent/claude-sonnet-5-6") || !strings.Contains(ds.Text, "claudeAgent/claude-haiku-5-6") {
-		t.Errorf("legacy antigravity scouts did not resolve live aliases: %+v", ds)
+	if ds == nil || !strings.Contains(ds.Text, "delegate_task to sonnet") || strings.Contains(ds.Text, "claude-sonnet-5-6") {
+		t.Errorf("legacy antigravity scouts text unexpected: %+v", ds)
 	}
-	if round := e.s.delegationRoundLine(e.ctx, legacyScouts.ID, ag.Session); !strings.Contains(round, "claudeAgent/claude-sonnet-5-6") || !strings.Contains(round, "claudeAgent/claude-haiku-5-6") {
-		t.Errorf("legacy antigravity scouts round did not resolve live aliases: %q", round)
+	if round := e.s.delegationRoundLine(e.ctx, legacyScouts.ID, ag.Session); !strings.Contains(round, "delegate_task to sonnet") || strings.Contains(round, "claude-sonnet-5-6") {
+		t.Errorf("legacy antigravity scouts round unexpected: %q", round)
 	}
 
 	legacyMgr := withArm(delegArmManager)
 	dm := e.delegation(ag, legacyMgr, true)
-	if dm == nil || !strings.Contains(dm.Text, "claudeAgent/claude-sonnet-5-6") || !strings.Contains(dm.Text, "antigravity/gemini-5-neon") {
-		t.Errorf("legacy antigravity manager did not resolve live aliases: %+v", dm)
+	if dm == nil || !strings.Contains(dm.Text, "fresh delegate_task") || strings.Contains(dm.Text, "gemini-5-neon") {
+		t.Errorf("legacy antigravity manager text unexpected: %+v", dm)
 	}
-	if round := e.s.delegationRoundLine(e.ctx, legacyMgr.ID, ag.Session); !strings.Contains(round, "antigravity/gemini-5-neon") {
-		t.Errorf("legacy antigravity manager round did not resolve live alias: %q", round)
+	if round := e.s.delegationRoundLine(e.ctx, legacyMgr.ID, ag.Session); !strings.Contains(round, "fresh delegate_task") || strings.Contains(round, "gemini-5-neon") {
+		t.Errorf("legacy antigravity manager round unexpected: %q", round)
 	}
 
 	// Active arms (scouts-2, manager-2) stay completely static and slug-free.

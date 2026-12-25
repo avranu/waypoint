@@ -833,7 +833,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	switch out := decideRound(in); out.Do {
 	case doWait:
 		bp.facts.idleHeld()
-		return fmt.Sprintf("audit #%d, %s's adversarial review round, is still going: end your turn, and Waypoint carries the round on when it ends: it opens the pull request itself, or gives you what it found. Nothing more to run.", audit, g.label()), "", nil
+		return fmt.Sprintf("Audit #%d (%s) is still running; Waypoint will open the PR or deliver findings when done. Nothing more to run: end your turn.", audit, g.label()), "", nil
 	case doTell:
 		if out.Need == needMarks {
 			todo, lines, err := s.againTodoLines(ctx, audit)
@@ -1061,7 +1061,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	}
 	if probe {
 		d.arm = AgainProbe
-		why = fmt.Sprintf("the findings scored under the bar for a change of %s stakes (worst %.1f/10, under %.1f), but a new one of medium or worse stood, and rounds after such rounds are still being measured", d.tier, d.worst, bar.worst)
+		why = fmt.Sprintf("a new medium-or-higher finding stood on %s stakes", d.tier)
 	}
 	var auditHead, checkHead string
 	if a, err := s.auditRow(ctx, audit); err == nil && a != nil {
@@ -1204,7 +1204,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	if errors.Is(err, ErrConflict) || errors.Is(err, errRoundDecided) {
 		s.log.InfoContext(ctx, "ship raced a server-side change of its round", "round", round, "task", g.label(), "err", err)
 		bp.facts.idleHeld()
-		return fmt.Sprintf("Pushed %s. Waypoint moved %s's adversarial review on while this ship ran, and carries it from where it stands: it opens the pull request itself, or tells this session what is left. Nothing more to run: end your turn.", head, g.label()), "", nil
+		return fmt.Sprintf("Pushed %s. Waypoint already advanced %s's review and will open the PR or deliver remaining findings. Nothing more to run: end your turn.", head, g.label()), "", nil
 	}
 	if err != nil {
 		return "", "", err
@@ -1218,7 +1218,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		}
 		escNote += "."
 	}
-	held = fmt.Sprintf("Pushed %s. %s, so review round %d of %s runs before the pull request.%s Waypoint opens the pull request itself if it finds nothing; its findings come to this session. Nothing more to run: end your turn.",
+	held = fmt.Sprintf("Pushed %s. %s; review round %d of %s is running.%s Waypoint will open the PR if clean or deliver findings here. Nothing more to run: end your turn.",
 		head, upperFirst(why), index+1, g.label(), escNote)
 	return held, "", nil
 }
@@ -3304,7 +3304,7 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 				}
 				if disputedChecks >= checkSpinDiagnosisCount {
 					s.log.InfoContext(ctx, "review round: intra-round check-spin diagnosis injected", "round", round, "audit", id, "disputed_checks", disputedChecks)
-					spinNote = fmt.Sprintf("\n\nLoop diagnosis: mark verification has already disputed fixes %d times in this review round. Stop making incremental surface patches—reproduce the failure with a targeted behavioral test, diagnose the root architectural cause, and fix it structurally (or consult a different model family / escalate via `wp request ask` if requirements are unclear).", disputedChecks)
+					spinNote = fmt.Sprintf("\n\nLoop diagnosis: mark verification disputed fixes %d times this round. Reproduce the failure with a targeted behavioral test and fix the root cause (or use `wp request ask` if requirements are unclear).", disputedChecks)
 				}
 				return nil, 0, fmt.Sprintf("The check of your marks on %s's adversarial review round (audit #%d) found %s still to decide, %s:\n%s\nMark each (%s), then run `wp ship`.%s",
 					g.label(), id, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands"), spinNote), false, false, nil
@@ -3512,7 +3512,7 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 // the check just started or still goes: nothing is left to run, since
 // Waypoint carries the round on when the check ends (WP-1370).
 func checkingText(branch, key, what string, check int64) string {
-	return fmt.Sprintf("Pushed %s. Waypoint is checking %s of %s's adversarial review round against the code (audit #%d). If the check agrees, Waypoint opens the pull request itself, or starts another review round when the findings call for one; marks it disagrees with come to this session. Nothing more to run: end your turn.",
+	return fmt.Sprintf("Pushed %s. Waypoint is checking %s for %s (audit #%d) and will open the PR or send back any disagreements. Nothing more to run: end your turn.",
 		branch, what, key, check)
 }
 

@@ -1116,7 +1116,7 @@ func (s *Service) bareAuditShipHold(ctx context.Context, st *stepRow, review *ro
 		if next.rv != nil {
 			gone = s.reviewerLabel(ctx, next.rv) + " gave no review to go by"
 		}
-		return fmt.Sprintf("%s's audit #%d ended without Waypoint's Haiku checks, and %s, so Waypoint asks a fresh review to run them and the review waits for it. You have nothing to decide in audit #%d now.",
+		return fmt.Sprintf("%s's audit #%d ended without Waypoint's automated checks, and %s, so Waypoint asks a fresh review to run them and the review waits for it. You have nothing to decide in audit #%d now.",
 			label, a.ID, gone, a.ID), nil
 	}
 	return "", nil

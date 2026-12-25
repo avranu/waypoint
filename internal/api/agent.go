@@ -46,10 +46,22 @@ func (s *Server) agentIndex(w http.ResponseWriter, r *http.Request) (any, error)
 	return textResponse(t), nil
 }
 
+func agentHelpTopics() []string {
+	var topics []string
+	for _, sec := range strings.Split("\n"+agentHelpText, "\n# ")[1:] {
+		name, _, _ := strings.Cut(sec, "\n")
+		name = strings.TrimSpace(name)
+		if name != "" && !strings.EqualFold(name, "index") {
+			topics = append(topics, name)
+		}
+	}
+	return topics
+}
+
 func (s *Server) agentHelpTopic(w http.ResponseWriter, r *http.Request) (any, error) {
 	t, ok := agentHelp(r.PathValue("topic"))
 	if !ok {
-		return nil, fmt.Errorf("%w: topics are next, batch, done, workflow, design, glossary, search, pages, provenance, usage, requests, cli", core.ErrNotFound)
+		return nil, fmt.Errorf("%w: topics are %s", core.ErrNotFound, strings.Join(agentHelpTopics(), ", "))
 	}
 	return textResponse(t), nil
 }
@@ -86,7 +98,8 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 		return nil, err
 	}
 	answered := s.svc.AnsweredRequests(r.Context(), actorFrom(r))
-	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered)
+	sameProj := q.CrossProject == "" && q.Project != "" && t != nil && t.Issue != nil && strings.EqualFold(q.Project, t.Issue.ProjectKey)
+	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered, sameProj)
 	warning := ""
 	if !q.Peek && t != nil {
 		s.svc.NoteCrossProject(r.Context(), actorFrom(r), q.CrossProject, t)
@@ -335,7 +348,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 
 	own := 0
 	if desc := strings.TrimSpace(d.Description); desc != "" {
-		desc = core.ClipText(desc, 4000, "… (truncated; GET /api/v1/issues/"+d.Key+" for all)")
+		desc = core.ClipText(desc, 4000, "… (truncated; `wp show "+d.Key+"` for all)")
 		own = len(desc)
 		emit(TaskSection{Kind: "desc", Raw: "\n" + desc + "\n"})
 	}
@@ -345,7 +358,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 	if parentRaw := parentSection(d, t.ParentText, own+len(comments)); parentRaw != "" {
 		compact := ""
 		if d.Parent != nil && !strings.Contains(parentRaw, "(Its description is in `wp show ") {
-			ptr := fmt.Sprintf("\nPart of %s %q:\n(Parent description omitted; `wp show %s` has it.)\n", d.Parent.Key, d.Parent.Title, d.Parent.Key)
+			ptr := fmt.Sprintf("\nPart of %s %q (details: `wp show %s`).\n", d.Parent.Key, d.Parent.Title, d.Parent.Key)
 			if len(ptr) < len(parentRaw) {
 				compact = ptr
 			}
@@ -410,7 +423,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 				relKeys = append(relKeys, i.Key)
 			}
 		}
-		compact := fmt.Sprintf("\nRelated: %s (`wp show KEY1 KEY2...` for titles/details)\n", strings.Join(relKeys, ", "))
+		compact := fmt.Sprintf("\nRelated: %s (`wp show KEY...`)\n", strings.Join(relKeys, ", "))
 		if len(compact) >= len(relRaw) {
 			compact = ""
 		}
@@ -433,7 +446,7 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 				s += " (proposed)"
 			}
 			if n.Tension {
-				s += " (in tension with this task: weigh both)"
+				s += " (in tension: weigh both)"
 			}
 			notes = append(notes, s)
 		}
@@ -441,17 +454,21 @@ func agentTaskSections(t *core.AgentTask, o taskText) (sections []TaskSection, c
 	}
 	emit(TaskSection{Kind: "pages_design", Raw: pdBuf.String()})
 
-	if nearRaw := nearbyText(t.Nearby); nearRaw != "" {
+	if nearRaw := nearbyText(d.Key, t.Nearby); nearRaw != "" {
 		var nearKeys []string
 		seen := map[string]bool{}
 		for _, h := range t.Nearby {
 			k := oneLine(h.Ref)
 			if k != "" && !seen[k] {
 				seen[k] = true
-				nearKeys = append(nearKeys, k)
+				if tid := oneLine(h.SessionThreadID); tid != "" {
+					nearKeys = append(nearKeys, k+" (thread "+tid+")")
+				} else {
+					nearKeys = append(nearKeys, k)
+				}
 			}
 		}
-		compact := fmt.Sprintf("\nIn progress nearby: %s (`wp graph %s` for details)\n", strings.Join(nearKeys, ", "), d.Key)
+		compact := fmt.Sprintf("\nConcurrent sessions: %s (`wp graph %s`)\n", strings.Join(nearKeys, ", "), d.Key)
 		if len(compact) >= len(nearRaw) {
 			compact = ""
 		}
@@ -516,11 +533,11 @@ func taskClosing(d *core.IssueDetail, o taskText, now time.Time) string {
 	if o.ReviewFirst {
 		ship += " --review"
 	}
-	s := fmt.Sprintf("Assess and complete the task as appropriate. When done, run `%s -m \"what you did\" --summary \"your reply to the person\"`; if it ships cleanly, that reply ends your turn (add `--check \"CMD\"` to run your checks first, and `--shot URL` for each new frontend change).", ship)
+	s := fmt.Sprintf("Assess the task and complete it as you see fit. When done, run `%s -m \"what you did\" --summary \"your reply\"` (add `--check \"CMD\"` for checks, `--shot URL` for frontend changes); if it ships cleanly, end your turn.", ship)
 	if why := declineReasons(d, now); why != "" {
-		s += fmt.Sprintf(" This task %s: if it's stale, poorly designed, superseded by recent work, or in conflict with other tasks or project goals, tell the user and decline it with `wp hold%s -m \"why\"`, which keeps it out of autopilot until someone lifts the hold.", why, key)
+		s += fmt.Sprintf(" This task %s; if stale, superseded, or misaligned, explain why and hold it with `wp hold%s -m \"why\"`.", why, key)
 	}
-	return s + fmt.Sprintf(" File questions with `wp ask \"question\"`, and if you need to give the task back, use `wp release%s -m \"why\"`.", key)
+	return s + fmt.Sprintf(" File questions with `wp ask \"question\"`; give it back with `wp release%s -m \"why\"`.", key)
 }
 
 // declineReasons says why a task may not be worth doing as written, "" when
@@ -548,7 +565,7 @@ func taskComments(key string, cs []core.Comment) string {
 	if len(cs) == 0 {
 		return ""
 	}
-	return "\nComments, oldest first (they can change the task; read them):\n" + core.TaskCommentLines(key, cs)
+	return "\nComments, oldest first:\n" + core.TaskCommentLines(key, cs)
 }
 
 func contains(list []string, v string) bool {

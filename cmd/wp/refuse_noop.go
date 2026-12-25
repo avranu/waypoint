@@ -122,7 +122,7 @@ func splitLiteral(cmd string) (segs [][]string, ok bool) {
 // the session. Each states the reason, and none names Monitor, which does not
 // keep a subagent's run open. c may be nil.
 func (c *cli) noopRefusalText(in hookEventInput) string {
-	const why = "This command does nothing, and each call re-reads your whole context. "
+	const why = "No-op command wastes a turn. "
 	children := c.hasLiveChildren(in.SessionID, in.AgentID)
 	if !children && !bgTaskRunning(in.SessionID) {
 		return ""
@@ -131,19 +131,19 @@ func (c *cli) noopRefusalText(in hookEventInput) string {
 	if children {
 		switch who {
 		case callerBg:
-			return why + "Your agents are still running and you are told when each finishes: run `wp agents wait` with run_in_background: true and end your turn."
+			return why + "Agents are still running: run `wp agents wait` with run_in_background: true and end your turn."
 		case callerFg:
-			return why + "Your agents are still running: run `wp agents wait` in the foreground with the Bash timeout set to 600000; it blocks until they have all finished. Ending your turn instead ends your run and stops them."
+			return why + "Agents are still running: run `wp agents wait` in foreground Bash (timeout 600000); ending your turn stops them."
 		}
-		return why + "The agents you started are still running; you are told when each finishes."
+		return why + "Agents are still running; you'll be notified when each finishes."
 	}
 	switch who {
 	case callerBg:
-		return why + "A background command is still running: end your turn and you are woken when it exits."
+		return why + "A background command is still running: end your turn to be woken on exit."
 	case callerFg:
-		return why + "A background command is still running: wait for it in ONE foreground Bash call with the timeout set to 600000 (`timeout 590 bash -c 'until CHECK; do sleep 5; done'`). Ending your turn instead ends your run and stops it."
+		return why + "A background command is still running: wait in one foreground Bash call with timeout 600000 (`timeout 590 bash -c 'until CHECK; do sleep 5; done'`); ending your turn stops it."
 	}
-	return why + "A background command is still running; you are told when it exits."
+	return why + "A background command is still running; you'll be notified on exit."
 }
 
 // hasLiveChildren says whether agent (empty: the main thread) of session

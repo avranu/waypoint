@@ -1165,7 +1165,7 @@ func TestCLIKnowledge(t *testing.T) {
 
 	asAgent()
 	out = e.wp("take", task.Key)
-	if !strings.Contains(out, "Assess and complete") || !strings.Contains(out, "Design: #1 Map page") {
+	if !strings.Contains(out, taskClosing) || !strings.Contains(out, "Design: #1 Map page") {
 		t.Errorf("take:\n%s", out)
 	}
 	if out = e.wp("release", "-m", "Need the colours"); !strings.Contains(out, "Released") {

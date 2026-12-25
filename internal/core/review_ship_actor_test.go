@@ -98,7 +98,7 @@ func TestServerShipStopsWhenAuthorityIsGone(t *testing.T) {
 			var body string
 			_ = e.s.db.R.QueryRow(`SELECT body FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&body)
 			if !strings.Contains(body, "did not open the pull request") {
-				t.Errorf("the round says %q", body)
+				t.Errorf("the round says %q, not why it did not open", body)
 			}
 			if strings.Contains(tc.name, "no token") && !strings.Contains(body, "deactivated") {
 				t.Errorf("the round says %q, not that the person is deactivated", body)

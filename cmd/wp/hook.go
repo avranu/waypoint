@@ -655,10 +655,10 @@ Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with
 // hooks are inactive).
 const ralphCommand = `---
 description: Run a progressive-disclosure self-verifying loop until genuinely done (installed by wp hook claude)
-argument-hint: "[--max-rounds N] [--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
+argument-hint: "[--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
 ---
-If hook context did not already confirm ` + "`Loop active`" + `, run ` + "`wp loop start`" + ` passing any leading flags from ` + "`$ARGUMENTS`" + ` and the remaining goal text (or ` + "`wp loop status`" + ` / ` + "`wp loop stop`" + ` for control subcommands).
-Own the goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.
+For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if hook context did not already confirm ` + "`Loop active`" + `, run ` + "`wp loop start`" + ` with any flags and goal from ` + "`$ARGUMENTS`" + `.
+` + loopGoalDirective + `
 `
 
 // doCommand is /do (WP-2537): claims a Waypoint task and runs the
@@ -668,11 +668,11 @@ const doCommand = `---
 description: Claim a Waypoint task, implement, independently verify, and ship end-to-end (installed by wp hook claude)
 argument-hint: "TASK-KEY [extra guidance] | status | stop"
 ---
-If ` + "`$ARGUMENTS`" + ` is ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop.
+For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop.
 Otherwise, the user explicitly instructed you to claim and complete the task named in ` + "`$ARGUMENTS`" + `:
 1. Immediately run ` + "`wp next <TASK-KEY> --no-worktree`" + ` (if already in a worktree) or ` + "`wp next <TASK-KEY>`" + ` as your first action — do not stop to debate whether to claim it (if ` + "`wp next`" + ` refuses due to a safety hold, report the hold and stop).
 2. If hook context did not already confirm ` + "`Loop active`" + `, arm the loop with ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` (plus any extra guidance from ` + "`$ARGUMENTS`" + `).
-3. Own the full problem end-to-end, prove fixes with behavioral tests and real verification, and finish only when the task author would genuinely be satisfied.
+3. ` + loopTaskDirective + `
 `
 
 // slashCommands are the command files wp installs beside the settings

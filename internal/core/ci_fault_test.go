@@ -116,7 +116,7 @@ func TestBabysitWaitsForRunner(t *testing.T) {
 			t.Errorf("task text still says %q:\n%s", banned, task.text)
 		}
 	}
-	for _, want := range []string{"`ci / test` on runner `runner2`: `", "Seen on `me/app#7`", "runner2: doesn't report", "can't re-run them itself", "wp ci doctor", "file a draft task", "Don't ssh to a host", "`tidy`"} {
+	for _, want := range []string{"`ci / test` on runner `runner2`: `", "Seen on `me/app#7`", "runner2: doesn't report", "can't re-run them itself", "wp ci doctor", "file a draft task", "Do not SSH", "`tidy`"} {
 		if !strings.Contains(task.text, want) {
 			t.Errorf("task text lacks %q:\n%s", want, task.text)
 		}
@@ -221,7 +221,7 @@ func TestRunnerFaultTaskFiledBefore(t *testing.T) {
 		t.Fatalf("task %q, open %+v", task, tasks)
 	}
 	text := tasks[0].text
-	if tasks[0].title != runnerFaultTitle(be.f.Name, f) || strings.Contains(text, "over ssh") || !strings.Contains(text, "Don't ssh to a host") ||
+	if tasks[0].title != runnerFaultTitle(be.f.Name, f) || strings.Contains(text, "over ssh") || !strings.Contains(text, "Do not SSH") ||
 		!strings.Contains(text, "Seen on `me/app#1`") || !strings.Contains(text, "Seen again. Seen on `me/app#2`") {
 		t.Fatalf("task: %+v", tasks[0])
 	}

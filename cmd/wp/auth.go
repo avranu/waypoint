@@ -20,7 +20,7 @@ for this machine. With --agent provider/model the token is that agent's.
 WAYPOINT_SERVER, WAYPOINT_TOKEN and WAYPOINT_AGENT override saved settings.`,
 	examples: []string{
 		"wp auth login https://waypoint.example.com",
-		"wp auth login --agent anthropic/claude-opus-5-5",
+		"wp auth login --agent anthropic/claude-opus",
 		"wp auth status",
 	},
 }
@@ -28,13 +28,13 @@ WAYPOINT_SERVER, WAYPOINT_TOKEN and WAYPOINT_AGENT override saved settings.`,
 func init() {
 	authCmd.subs = []*command{
 		{name: "login", args: "[SERVER] [FLAGS]", summary: "log in by approving a code in the browser",
-			examples: []string{"wp auth login https://waypoint.example.com", "wp auth login --agent anthropic/claude-opus-5-5 --no-browser"}, run: authLogin},
+			examples: []string{"wp auth login https://waypoint.example.com", "wp auth login --agent anthropic/claude-opus --no-browser"}, run: authLogin},
 		{name: "status", args: "", aliases: []string{"whoami"}, summary: "show the server and who you're logged in as",
 			examples: []string{"wp auth status"}, run: authStatus},
 		{name: "logout", args: "", summary: "forget the token on this machine",
 			examples: []string{"wp auth logout"}, run: authLogout},
 		{name: "token", args: "wpt_TOKEN", summary: "save a token from Settings → API tokens",
-			examples: []string{"wp auth token wpt_abc123 --agent anthropic/claude-opus-5-5"}, run: authToken},
+			examples: []string{"wp auth token wpt_abc123 --agent anthropic/claude-opus"}, run: authToken},
 	}
 }
 

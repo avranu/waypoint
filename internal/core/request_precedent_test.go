@@ -1565,3 +1565,106 @@ func TestAudit5094PrecedentDeflectionRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestPrecedentHidesDraftIssueKey(t *testing.T) {
+	r := newReqEnv(t)
+	draftIss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{
+		Project: r.p.Key,
+		Title:   "Secret draft migration plan",
+		Draft:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qReq, created, err := r.s.CreateRequest(r.ctx, r.ana, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Issue:     draftIss.Key,
+		Title:     "Should billing webhooks retry with exponential backoff?",
+		Questions: []Question{{Question: "Should billing webhooks retry with exponential backoff?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("create request: created=%v err=%v", created, err)
+	}
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, qReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Yes, use exponential backoff up to 5 attempts."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent actors hide drafts: precedent lookup, relevant answered requests, and
+	// formatted Related requests must omit the linked draft issue key.
+	agentRes, err := r.s.LookupPrecedent(r.ctx, r.agent, PrecedentLookupInput{
+		Project:      r.p.Key,
+		Title:        "Should billing webhooks retry with exponential backoff?",
+		AnsweredOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("agent LookupPrecedent: %v", err)
+	}
+	if len(agentRes.Hits) == 0 {
+		t.Fatalf("expected answered precedent hit for agent, got none")
+	}
+	for _, h := range agentRes.Hits {
+		if h.IssueKey != "" {
+			t.Fatalf("agent precedent hit leaked draft issue key %q (draft=%s): %+v", h.IssueKey, draftIss.Key, h)
+		}
+	}
+
+	rel, err := r.s.RelevantAnsweredRequests(r.ctx, r.agent, RelevantAnsweredQuery{
+		Project: r.p.Key,
+		Title:   "Should billing webhooks retry with exponential backoff?",
+	})
+	if err != nil {
+		t.Fatalf("agent RelevantAnsweredRequests: %v", err)
+	}
+	if len(rel) == 0 {
+		t.Fatalf("expected relevant answered request for agent, got none")
+	}
+	for _, it := range rel {
+		if it.IssueKey != "" {
+			t.Fatalf("agent RelevantAnsweredRequests leaked draft issue key %q: %+v", it.IssueKey, it)
+		}
+	}
+	if block := FormatAnsweredBlockForProject("Related requests:", r.p.Key, rel, 3, 500); strings.Contains(block, draftIss.Key) {
+		t.Fatalf("Related requests block leaked draft issue key %s:\n%s", draftIss.Key, block)
+	}
+
+	// Human actors see drafts and continue to get the linked issue key.
+	humanRes, err := r.s.LookupPrecedent(r.ctx, r.ana, PrecedentLookupInput{
+		Project:      r.p.Key,
+		Title:        "Should billing webhooks retry with exponential backoff?",
+		AnsweredOnly: true,
+	})
+	if err != nil || len(humanRes.Hits) == 0 {
+		t.Fatalf("human LookupPrecedent = %+v, %v", humanRes, err)
+	}
+	if humanRes.Hits[0].IssueKey != draftIss.Key {
+		t.Fatalf("human precedent hit IssueKey = %q, want %q", humanRes.Hits[0].IssueKey, draftIss.Key)
+	}
+
+	// Personal request linked to a draft issue: PromoteRequest must not leak the
+	// draft issue's project key to an agent actor when no project is specified.
+	persReq, created, err := r.s.CreateRequest(r.ctx, r.ana, RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Personal question linked to draft",
+		Questions: []Question{{Question: "Personal question linked to draft?"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("create personal request: created=%v err=%v", created, err)
+	}
+	if _, err := r.s.db.W.ExecContext(r.ctx, `UPDATE requests SET issue_id = ? WHERE id = ?`, draftIss.ID, persReq.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, persReq.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: "Use HMAC-SHA256."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sessionlessAgent := agentActor(r.ana, "anthropic/claude-code")
+	if _, err := r.s.PromoteRequest(r.ctx, sessionlessAgent, persReq.Ref, PromoteRequestInput{To: "decision"}); err == nil {
+		t.Fatalf("agent PromoteRequest without -p silently inherited draft issue project %s", r.p.Key)
+	}
+}

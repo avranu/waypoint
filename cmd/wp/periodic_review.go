@@ -213,7 +213,7 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	title := fs.String("title", "", "`TEXT`: title for --add-check or --check")
 	removeCheckID := fs.String("remove-check", "", "`ID`: remove a custom check")
 
-	model := fs.String("model", "", "`CLI/MODEL`: primary reviewer model (e.g. antigravity/gemini-4-neon)")
+	model := fs.String("model", "", "`CLI/MODEL`: primary reviewer model (e.g. antigravity/gemini)")
 	effort := fs.String("effort", "", "`LEVEL`: primary reviewer reasoning effort (e.g. high)")
 	verifyCov := fs.Bool("verify-coverage", false, "enable Haiku coverage verification after each run")
 	noVerifyCov := fs.Bool("no-verify-coverage", false, "disable coverage verification")
@@ -311,7 +311,7 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 		cliName = strings.TrimSpace(cliName)
 		modelName = strings.TrimSpace(modelName)
 		if !ok || cliName == "" || modelName == "" {
-			return c.usage("--model must be CLI/MODEL (for example antigravity/gemini-4-neon)")
+			return c.usage("--model must be CLI/MODEL (for example antigravity/gemini)")
 		}
 		cfg.Model.CLI = cliName
 		cfg.Model.Model = modelName

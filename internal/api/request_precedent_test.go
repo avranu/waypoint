@@ -72,16 +72,18 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 		t.Fatalf("expected 1 undelivered_answered_requests in JSON, got %+v", undelJSON["undelivered_answered_requests"])
 	}
 
-	// 3. POST /api/v1/agent/take/{key} surfaces compact answered requests in text and JSON.
+	// 3. POST /api/v1/agent/take/{key} surfaces compact answered requests in text and JSON,
+	// keeping the project-qualified ref (e.g. PROJ:R-1) because take-by-key does not know checkout project.
 	code, txt := e.agent.do("POST", "/api/v1/agent/take/"+iss.Key, nil)
 	if code != 200 {
 		t.Fatalf("agent take: %d %s", code, txt)
 	}
-	if !strings.Contains(string(txt), q.Ref) || !strings.Contains(string(txt), "5 minute TTL") {
-		t.Fatalf("agent take text missing compact answered request:\n%s", txt)
+	if !strings.Contains(string(txt), q.Ref) || !strings.Contains(string(txt), "5 minute TTL") || !strings.Contains(string(txt), "wp request show "+q.Ref) {
+		t.Fatalf("agent take text missing qualified answered request:\n%s", txt)
 	}
 
-	// Mark delivered via GetRequest, then POST /api/v1/agent/next still surfaces it under "Relevant answered requests".
+	// Mark delivered via GetRequest, then POST /api/v1/agent/next still surfaces it under "Related requests:"
+	// with a project-qualified footer ref (even when project matches, so a session's own me:R-1 can't shadow it).
 	if code, _ := e.agent.do("GET", "/api/v1/requests/"+q.Ref, nil); code != 200 {
 		t.Fatalf("get request: %d", code)
 	}
@@ -89,8 +91,16 @@ func TestRequestPrecedentPromoteAndReportEndpoints(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("agent next: %d %s", code, nextTxt)
 	}
-	if !strings.Contains(string(nextTxt), "Relevant answered requests") || !strings.Contains(string(nextTxt), q.Ref) {
-		t.Fatalf("agent next missing relevant answered requests:\n%s", nextTxt)
+	if !strings.Contains(string(nextTxt), "Related requests:") || !strings.Contains(string(nextTxt), "R-1") || !strings.Contains(string(nextTxt), "wp request show "+q.Ref) {
+		t.Fatalf("agent next missing related requests or qualified show footer:\n%s", nextTxt)
+	}
+	// GET /api/v1/agent/next without ?project= (like `wp next --peek -A`) must keep project prefix in both line and footer.
+	code, peekAllTxt := e.agent.do("GET", "/api/v1/agent/next", nil)
+	if code != 200 {
+		t.Fatalf("agent next peek-all: %d %s", code, peekAllTxt)
+	}
+	if !strings.Contains(string(peekAllTxt), "  - "+q.Ref) || !strings.Contains(string(peekAllTxt), "wp request show "+q.Ref) {
+		t.Fatalf("agent next peek-all dropped project prefix:\n%s", peekAllTxt)
 	}
 
 	var nextJSON map[string]any

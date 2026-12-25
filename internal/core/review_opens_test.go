@@ -525,7 +525,7 @@ func TestSessionAndServerShipsReachTheSameOutcome(t *testing.T) {
 			return opens
 		case strings.Contains(res.Held, "No pull request yet"), strings.Contains(res.Held, "still to decide"):
 			return session
-		case strings.Contains(res.Held, "still going"):
+		case strings.Contains(res.Held, "still running") || strings.Contains(res.Held, "still going"):
 			return wait
 		}
 		return "other: " + clipText(res.Held, 80)

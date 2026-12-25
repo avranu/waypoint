@@ -496,7 +496,7 @@ func TestOwnReportCheckedAgainstReviewer(t *testing.T) {
 			t.Fatal(err)
 		}
 		res, err := a.ship(key, ShipPR)
-		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your report that the review raised nothing of "+key) {
+		if err != nil || res.Pull != nil || !a.heldForCheck(res) || !strings.Contains(res.Held, "raised nothing") || !strings.Contains(res.Held, key) {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		_, most, prompt := checkOf(a, round)
@@ -666,7 +666,7 @@ func TestOwnReportCheckedAgainstReviewer(t *testing.T) {
 			t.Fatal(err)
 		}
 		res, err := a.ship(key, ShipPR)
-		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your report that the review raised nothing of "+key) {
+		if err != nil || res.Pull != nil || !a.heldForCheck(res) || !strings.Contains(res.Held, "raised nothing") || !strings.Contains(res.Held, key) {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 	})
