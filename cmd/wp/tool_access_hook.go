@@ -1,16 +1,19 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/toolaccess"
 	"git.jmann.me/claude/waypoint/internal/harness"
@@ -23,82 +26,110 @@ import (
 // and comes after; WP_GUARD doesn't turn this off.
 //
 // It is a rule at the hook, not a sandbox: a shell command is read the way the
-// guard reads it, so what a script or a program does inside isn't seen.
+// guard reads it, so what a script or a program does inside isn't seen. The
+// same goes for this machine's copy of the policy. The plain ways to change it
+// are refused with a reason; any other way leaves a copy whose checksum is
+// wrong, and the next call asks the server for the policy again.
 
 // toolAccessFile is this machine's copy of the policy. It doesn't expire: with
 // the server away the last answer stands, and before the first one Waypoint's
 // defaults do.
 const toolAccessFile = "tool-access.json"
 
-// loadToolPolicy reads this machine's copy of the policy. Before the first
-// sync (file absent), Waypoint's built-in defaults apply. If the copy exists
-// but cannot be read, isn't valid JSON, or has no tools, it returns an error
-// so hooks fail closed instead of silently reopening tightened tools.
+// toolPolicyCopy is what the file holds. Sum is over the policy's own bytes,
+// so versions of wp that know different fields agree on it.
+type toolPolicyCopy struct {
+	Sum    string          `json:"sum"`
+	Policy json.RawMessage `json:"policy"`
+}
+
+func toolPolicySum(raw json.RawMessage) string {
+	var b bytes.Buffer
+	if json.Compact(&b, raw) != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b.Bytes())
+	return hex.EncodeToString(sum[:])
+}
+
+// loadToolPolicy reads this machine's copy of the policy. The error is
+// os.ErrNotExist when there is none, and another when it isn't as wp wrote it.
 func (c *cli) loadToolPolicy() (toolaccess.Policy, error) {
-	if c.dir == "" {
-		return toolaccess.Resolve(toolaccess.Settings{}), nil
-	}
-	b, err := os.ReadFile(filepath.Join(c.dir, toolAccessFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return toolaccess.Resolve(toolaccess.Settings{}), nil
-	}
-	if err != nil {
-		return toolaccess.Policy{}, fmt.Errorf("cannot read %s: %w", toolAccessFile, err)
-	}
 	var p toolaccess.Policy
-	if err := json.Unmarshal(b, &p); err != nil {
-		return toolaccess.Policy{}, fmt.Errorf("%s is not valid JSON: %w", toolAccessFile, err)
+	b, err := os.ReadFile(filepath.Join(c.dir, toolAccessFile))
+	if err != nil {
+		return p, err
+	}
+	var file toolPolicyCopy
+	if err := json.Unmarshal(b, &file); err != nil {
+		return p, fmt.Errorf("it is not valid JSON: %w", err)
+	}
+	if file.Sum == "" || file.Sum != toolPolicySum(file.Policy) {
+		return p, errors.New("something other than wp changed it")
+	}
+	if err := json.Unmarshal(file.Policy, &p); err != nil {
+		return p, fmt.Errorf("it can't be read: %w", err)
 	}
 	if len(p.Tools) == 0 {
-		return toolaccess.Policy{}, fmt.Errorf("%s has no tools", toolAccessFile)
+		return p, errors.New("it has no tools")
 	}
+	return p, nil
+}
+
+// toolPolicyWait is how long a call waits for the server when this machine's
+// copy of the policy can't be used.
+const toolPolicyWait = 3 * time.Second
+
+// restoreToolPolicy replaces a copy that is missing or damaged with the
+// server's policy. With the server away, a missing one becomes the defaults
+// until an answer brings the policy; a damaged one stays an error, so
+// tightened tools don't reopen.
+func (c *cli) restoreToolPolicy(bad error) (toolaccess.Policy, error) {
+	if c.cfg.Token != "" {
+		if raw, err := c.callTimeout(toolPolicyWait, "GET", toolAccessPath, nil); err == nil {
+			var v toolaccess.View
+			if json.Unmarshal(raw, &v) == nil && len(v.Tools) > 0 {
+				c.syncToolPolicy(v)
+				return v.Policy(), nil
+			}
+		}
+	}
+	if !errors.Is(bad, os.ErrNotExist) {
+		return toolaccess.Policy{}, bad
+	}
+	p := toolaccess.Resolve(toolaccess.Settings{})
+	c.writeToolPolicy(p)
 	return p, nil
 }
 
 // saveToolPolicy keeps the policy the server sent. Absent or null leaves the
 // copy: an older server, or one that couldn't read it.
 func (c *cli) saveToolPolicy(raw json.RawMessage) {
-	if c.dir == "" || len(raw) == 0 || string(raw) == "null" {
-		return
-	}
 	var p toolaccess.Policy
-	if json.Unmarshal(raw, &p) != nil || len(p.Tools) == 0 {
+	if len(raw) == 0 || json.Unmarshal(raw, &p) != nil {
 		return
 	}
 	c.writeToolPolicy(p)
 }
 
-// syncToolPolicy writes the policy represented by a View (from `wp tool-access`
-// show/set/reset/add/rm) to this machine's local copy, repairing a damaged copy.
-func (c *cli) syncToolPolicy(v toolaccess.View) {
-	p := v.Policy()
-	if len(p.Tools) == 0 {
-		return
-	}
-	c.writeToolPolicy(p)
-}
+// syncToolPolicy keeps the policy that a View, the answer to `wp tool-access`,
+// stands for.
+func (c *cli) syncToolPolicy(v toolaccess.View) { c.writeToolPolicy(v.Policy()) }
 
 func (c *cli) writeToolPolicy(p toolaccess.Policy) {
 	if c.dir == "" || len(p.Tools) == 0 {
 		return
 	}
-	file := filepath.Join(c.dir, toolAccessFile)
-	var cur json.RawMessage
-	if readJSON(file, &cur) == nil && sameJSON(cur, p) {
+	raw, err := json.Marshal(p)
+	if err != nil {
 		return
 	}
-	_ = writeJSON(file, p)
-}
-
-// sameJSON: raw already says what p would be written as.
-func sameJSON(raw json.RawMessage, p toolaccess.Policy) bool {
-	var old toolaccess.Policy
-	if json.Unmarshal(raw, &old) != nil {
-		return false
+	if cur, err := c.loadToolPolicy(); err == nil {
+		if b, err := json.Marshal(cur); err == nil && bytes.Equal(b, raw) {
+			return
+		}
 	}
-	a, errA := json.Marshal(old)
-	b, errB := json.Marshal(p)
-	return errA == nil && errB == nil && string(a) == string(b)
+	_ = writeJSON(filepath.Join(c.dir, toolAccessFile), toolPolicyCopy{Sum: toolPolicySum(raw), Policy: raw})
 }
 
 // toolAccess judges one session's calls.
@@ -110,12 +141,14 @@ type toolAccess struct {
 }
 
 func (c *cli) toolAccessFor(in hookEventInput) *toolAccess {
-	file := ""
-	if c.dir != "" {
-		file = filepath.Join(c.dir, toolAccessFile)
+	a := &toolAccess{caller: sync.OnceValues(func() (string, string) { return c.callingModel(in) })}
+	if c.dir == "" {
+		a.policy = toolaccess.Resolve(toolaccess.Settings{})
+		return a
 	}
-	p, err := c.loadToolPolicy()
-	return &toolAccess{policy: p, policyErr: err, file: file, caller: sync.OnceValues(func() (string, string) { return c.callingModel(in) })}
+	a.file = filepath.Join(c.dir, toolAccessFile)
+	a.policy, a.policyErr = c.loadToolPolicy()
+	return a
 }
 
 // callingModel is the model and effort making this call. Claude Code says
@@ -215,8 +248,11 @@ func evalToolAccess(c *cli, in hookEventInput) (harness.Reply, func(), bool) {
 func (c *cli) toolAccessHit(in hookEventInput) *guardHit {
 	a := c.toolAccessFor(in)
 	if a.policyErr != nil {
+		a.policy, a.policyErr = c.restoreToolPolicy(a.policyErr)
+	}
+	if a.policyErr != nil {
 		h := hit(ruleAccess, "unreadable tool-access policy", a.file)
-		h.text = fmt.Sprintf("Waypoint tool access: this machine's policy copy (`%s`) is unreadable or damaged (%s), so tool calls are refused until it is restored. Run `wp tool-access show` in your terminal to refresh it.", toolAccessFile, a.policyErr)
+		h.text = fmt.Sprintf("Waypoint tool access: this machine's copy of the policy (`%s`) can't be trusted (%s) and Waypoint can't be reached for a new one, so tool calls are refused until it can. `wp tool-access show` in a terminal tries again.", toolAccessFile, a.policyErr)
 		return h
 	}
 	for _, t := range a.policy.ByName(in.ToolName) {
@@ -235,7 +271,7 @@ func (c *cli) toolAccessHit(in hookEventInput) *guardHit {
 		g := c.newGuard(in)
 		g.access = a
 		for _, p := range append(ti.FilePaths, ti.FilePath, ti.NotebookPath) {
-			if p != "" && g.isPolicyPath(p) {
+			if p != "" && g.namesPolicy(p) {
 				return accessTamper(p)
 			}
 		}
@@ -308,7 +344,7 @@ func (g *guard) crudeAccess(text string) *guardHit {
 	text = strings.ReplaceAll(text, ":-", " ") // ${SSH:-ssh}
 	words := reCrudeWord.FindAllString(text, -1)
 	for i, w := range words {
-		if g.isPolicyTarget(w, false) || g.isExactPolicyDir(w) {
+		if g.namesPolicy(w) {
 			return accessTamper(w)
 		}
 		if h := g.accessHit(path.Base(w), words[i+1:min(len(words), i+20)], false); h != nil {
@@ -397,7 +433,7 @@ func (g *guard) carried(k carrier, args []string, depth int) *guardHit {
 // accessSimple is what simple does first when judging tool access.
 func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int) *guardHit {
 	for _, r := range c.Redirs {
-		if g.isPolicyTarget(r, false) {
+		if g.namesPolicy(r) {
 			return accessTamper("> " + r)
 		}
 	}
@@ -434,11 +470,7 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 			g.accessLost = true
 		}
 	case "git":
-		return g.gitRuns(c, args, depth)
-	case "patch":
-		if h := g.accessGNUPatchHit(c, args); h != nil {
-			return h
-		}
+		return g.gitRuns(args, depth)
 	case "parallel":
 		g.accessLost = g.accessLost || pipeOrRedir
 	}
@@ -631,7 +663,7 @@ var builtinAccessCommands = func() []string {
 	return out
 }()
 
-// globIndirectCommands are shells, interpreters, carriers, and file mutators:
+// globIndirectCommands are shells, interpreters and carriers:
 // a globbed command name matching any of these falls back to crudeAccess.
 var globIndirectCommands = func() []string {
 	seen := map[string]bool{}
@@ -650,8 +682,7 @@ var globIndirectCommands = func() []string {
 	for k := range carriers {
 		add(k)
 	}
-	add("python", "python3", "node", "deno", "perl", "ruby", "php", "eval", "exec", "env", "xargs", "find",
-		"rm", "rmdir", "mv", "cp", "sed", "tee", "patch", "apply_patch")
+	add("python", "python3", "node", "deno", "perl", "ruby", "php", "eval", "exec", "env", "xargs", "find")
 	return out
 }()
 
@@ -678,37 +709,10 @@ func (g *guard) accessGlobCandidates() []string {
 }
 
 // gitRuns judges the commands git is given to run: a ! alias, submodule
-// foreach, bisect run, rebase --exec, what it connects with, and git
-// subcommands that can write files outside the repo (apply, config -f, archive -o).
-func (g *guard) gitRuns(c *guardCmd, args []string, depth int) *guardHit {
-	baseDir := g.dir
-	verb := ""
-	subIdx := len(args)
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if verb == "" {
-			switch {
-			case a == "-C" && i+1 < len(args):
-				if p := g.site.resolveLiteral(baseDir, args[i+1]); p != "" {
-					baseDir = p
-				}
-				i++
-				continue
-			case strings.HasPrefix(a, "-C") && len(a) > 2:
-				if p := g.site.resolveLiteral(baseDir, a[2:]); p != "" {
-					baseDir = p
-				}
-				continue
-			case a == "-c" && i+1 < len(args):
-				i++
-				a = args[i]
-			case strings.HasPrefix(a, "-c") && len(a) > 2:
-				a = a[2:]
-			case !strings.HasPrefix(a, "-"):
-				verb = a
-				subIdx = i + 1
-			}
-		}
+// foreach, bisect run, rebase --exec, and what it connects with.
+func (g *guard) gitRuns(args []string, depth int) *guardHit {
+	for i, a := range args {
+		a = strings.TrimPrefix(a, "-c") // -calias.x=…
 		script := ""
 		key, val, _ := strings.Cut(a, "=")
 		switch {
@@ -734,62 +738,6 @@ func (g *guard) gitRuns(c *guardCmd, args []string, depth int) *guardHit {
 			if h := g.child(parseShell(script), depth+1); h != nil {
 				return h
 			}
-		}
-	}
-	subArgs := args[subIdx:]
-	switch verb {
-	case "apply":
-		if h := g.accessGitApplyHit(c, baseDir, subArgs); h != nil {
-			return h
-		}
-	case "config":
-		sc := scanArgs(subArgs, "f", "--file")
-		for _, f := range sc.values("-f", "--file") {
-			if g.isPolicyTargetFrom(baseDir, f, false) {
-				return accessTamper("git config -f " + f)
-			}
-		}
-	case "archive":
-		sc := scanArgs(subArgs, "o", "--output")
-		for _, f := range sc.values("-o", "--output") {
-			if g.isPolicyTargetFrom(baseDir, f, false) {
-				return accessTamper("git archive -o " + f)
-			}
-		}
-	}
-	return nil
-}
-
-func (g *guard) accessGitApplyHit(c *guardCmd, baseDir string, args []string) *guardHit {
-	policy := g.policyReal()
-	if policy == "" {
-		return nil
-	}
-	sc := scanArgs(args, "pC", "--directory")
-	if within(realPath(baseDir), policy) {
-		return accessTamper("git apply in " + baseDir)
-	}
-	for _, d := range sc.values("--directory") {
-		if g.isPolicyTargetFrom(baseDir, d, true) {
-			return accessTamper("git apply --directory " + d)
-		}
-	}
-	if c.PipeIn {
-		g.accessLost = true
-	}
-	if c.Heredoc != "" && g.diffTextTouchesPolicy(c.Heredoc) {
-		return accessTamper("git apply " + toolAccessFile)
-	}
-	for _, in := range append(slices.Clone(sc.pos), c.Ins...) {
-		if in == "-" {
-			continue
-		}
-		touches, ok := g.patchFileTouchesPolicy(g.dir, in)
-		if touches {
-			return accessTamper("git apply " + in)
-		}
-		if !ok {
-			g.accessLost = true
 		}
 	}
 	return nil
@@ -843,70 +791,13 @@ func (g *guard) accessAssign(name, val string) *guardHit {
 	return nil
 }
 
-func (g *guard) policyReal() string {
-	if g.access == nil || g.access.file == "" {
-		return ""
-	}
-	return realPath(g.access.file)
-}
-
-// isPolicyPath reports whether a literal file-tool or patch path resolves to
-// this machine's tool-access policy file.
-func (g *guard) isPolicyPath(raw string) bool {
-	policy := g.policyReal()
-	if policy == "" || raw == "" {
+// namesPolicy: raw, a path as the shell or a tool has it, is this machine's
+// copy of the policy or the directory it is in.
+func (g *guard) namesPolicy(raw string) bool {
+	if g.access == nil || g.access.file == "" || raw == "" {
 		return false
 	}
-	if !path.IsAbs(raw) && !strings.HasPrefix(raw, "~") && g.lost {
-		return path.Base(raw) == toolAccessFile
-	}
-	if p := g.site.resolveLiteral(g.dir, raw); p != "" && realPath(p) == policy {
-		return true
-	}
-	if exp, ok := g.site.expandHomePrefix(raw); ok {
-		if p := g.site.resolveLiteral(g.dir, exp); p != "" && realPath(p) == policy {
-			return true
-		}
-	}
-	return false
-}
-
-// isExactPolicyDir reports whether raw resolves specifically to the directory
-// holding tool-access.json (used in crudeAccess for inline scripts like rmtree).
-func (g *guard) isExactPolicyDir(raw string) bool {
-	policy := g.policyReal()
-	if policy == "" || raw == "" {
-		return false
-	}
-	policyDir := filepath.Dir(policy)
-	if p := g.site.resolveLiteral(g.dir, raw); p != "" && realPath(p) == policyDir {
-		return true
-	}
-	if exp, ok := g.site.expandHomePrefix(raw); ok {
-		if p := g.site.resolveLiteral(g.dir, exp); p != "" && realPath(p) == policyDir {
-			return true
-		}
-	}
-	return false
-}
-
-// isPolicyTarget reports whether a shell path operand (which may contain
-// variables, globs, the policy directory itself, or parent directories when
-// recursive is true) could touch this machine's tool-access policy file.
-func (g *guard) isPolicyTarget(raw string, recursive bool) bool {
-	return g.isPolicyTargetFrom(g.dir, raw, recursive)
-}
-
-func (g *guard) isPolicyTargetFrom(baseDir, raw string, recursive bool) bool {
-	policy := g.policyReal()
-	if policy == "" || raw == "" {
-		return false
-	}
-	if baseDir == "" {
-		baseDir = g.dir
-	}
-	policyDir := filepath.Dir(policy)
-	policyDirBase := filepath.Base(policyDir)
+	policy := realPath(g.access.file)
 	exps := g.expandPaths(raw, false)
 	if len(exps) == 0 {
 		exps = []string{raw}
@@ -915,435 +806,41 @@ func (g *guard) isPolicyTargetFrom(baseDir, raw string, recursive bool) bool {
 		if h, ok := g.site.expandHomePrefix(exp); ok {
 			exp = h
 		}
-		if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) {
-			slash := filepath.ToSlash(exp)
-			trimmed := strings.TrimRight(slash, "/")
-			firstSeg, _, _ := strings.Cut(strings.TrimPrefix(trimmed, "/"), "/")
-			base := path.Base(trimmed)
-			if !strings.HasPrefix(slash, "/") && (strings.Contains(firstSeg, "$") || strings.Contains(firstSeg, subPlaceholder)) {
-				if base == toolAccessFile || globMatchesName(base, toolAccessFile) {
-					return true
-				}
-				continue
-			}
-			if dir := concreteDirPrefix(baseDir, exp); dir != "" {
-				if dir == policyDir {
-					return true
-				}
-				if within(dir, policy) && (recursive || base == toolAccessFile || globMatchesName(base, toolAccessFile) ||
-					(filepath.Dir(policyDir) == dir && (base == policyDirBase || globMatchesName(base, policyDirBase)))) {
-					return true
-				}
-			}
-			continue
-		}
-		if strings.ContainsAny(exp, "*?[") {
-			if g.lost && !path.IsAbs(exp) {
-				if globMatchesName(path.Base(exp), toolAccessFile) {
-					return true
-				}
-			}
-			if g.globTouchesPolicyFrom(baseDir, exp, policy, policyDir, recursive) {
-				return true
-			}
-			continue
-		}
-		p := g.site.resolveLiteral(baseDir, exp)
-		if p == "" || (g.lost && !path.IsAbs(exp)) {
+		if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) || g.lost && !path.IsAbs(exp) {
+			// Somewhere unknown: only the name can say.
 			if path.Base(exp) == toolAccessFile {
 				return true
 			}
 			continue
 		}
-		rp := realPath(p)
-		if rp == policy || rp == policyDir || (recursive && within(rp, policy)) {
+		p := g.site.resolveLiteral(g.dir, exp)
+		if ok, _ := path.Match(p, policy); ok || p == policy || p == filepath.Dir(policy) {
 			return true
-		}
-	}
-	return false
-}
-
-func globMatchesName(pattern, name string) bool {
-	ok, err := path.Match(pattern, name)
-	return err == nil && ok
-}
-
-func (g *guard) globTouchesPolicyFrom(cwd, exp, policy, policyDir string, recursive bool) bool {
-	slash := strings.TrimRight(filepath.ToSlash(exp), "/")
-	abs := strings.HasPrefix(slash, "/")
-	parts := strings.Split(strings.TrimPrefix(slash, "/"), "/")
-	splitAt := 0
-	for splitAt < len(parts) && !strings.ContainsAny(parts[splitAt], "*?[") {
-		splitAt++
-	}
-	var prefix string
-	if abs {
-		prefix = "/" + strings.Join(parts[:splitAt], "/")
-	} else if splitAt == 0 {
-		prefix = cwd
-	} else {
-		prefix = filepath.Join(cwd, filepath.FromSlash(strings.Join(parts[:splitAt], "/")))
-	}
-	baseDir := realPath(prefix)
-	if !within(baseDir, policy) {
-		return false
-	}
-	patSegs := parts[splitAt:]
-	if baseDir == policyDir {
-		return len(patSegs) == 0 || globMatchesName(patSegs[0], toolAccessFile)
-	}
-	rel, err := filepath.Rel(baseDir, policy)
-	if err != nil {
-		return false
-	}
-	relSegs := strings.Split(filepath.ToSlash(rel), "/")
-	if matchPathSegments(patSegs, relSegs, recursive) {
-		return true
-	}
-	// Also match globs naming policyDir itself (e.g. cp x ~/.config/waypoin*/).
-	if len(relSegs) > 1 {
-		return matchPathSegments(patSegs, relSegs[:len(relSegs)-1], false)
-	}
-	return false
-}
-
-func matchPathSegments(pat, target []string, prefixOK bool) bool {
-	if len(pat) == 0 {
-		return len(target) == 0 || prefixOK
-	}
-	if pat[0] == "**" {
-		for i := 0; i <= len(target); i++ {
-			if matchPathSegments(pat[1:], target[i:], prefixOK) {
-				return true
-			}
-		}
-		return false
-	}
-	if len(target) == 0 {
-		return false
-	}
-	if !globMatchesName(pat[0], target[0]) {
-		return false
-	}
-	return matchPathSegments(pat[1:], target[1:], prefixOK)
-}
-
-// findIsReader reports whether a find invocation only lists/tests files and
-// performs no deletion, command execution, or file writing.
-func findIsReader(args []string) bool {
-	for _, a := range args {
-		switch a {
-		case "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls":
-			return false
-		}
-	}
-	return true
-}
-
-func isRecursiveOp(name string, args []string) bool {
-	switch name {
-	case "mv", "rmdir", "find":
-		return true
-	case "rm":
-		for _, a := range args {
-			if a == "--recursive" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rR")) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// recordWritten remembers files redirected or written earlier in the same
-// Bash command so patch/apply_patch fail closed when reading them.
-func (g *guard) recordWritten(c *guardCmd, name string, args []string) {
-	targets := append([]string(nil), c.Redirs...)
-	if name != "" {
-		targets = append(targets, writeTargets(name, args)...)
-	}
-	for _, raw := range targets {
-		exps := g.expandPaths(raw, false)
-		if len(exps) == 0 {
-			exps = []string{raw}
-		}
-		for _, exp := range exps {
-			if h, ok := g.site.expandHomePrefix(exp); ok {
-				exp = h
-			}
-			if p := g.site.resolveLiteral(g.dir, exp); p != "" {
-				if g.written == nil {
-					g.written = map[string]bool{}
-				}
-				g.written[realPath(p)] = true
-			}
-		}
-	}
-}
-
-// dirWriteTargets returns destination directories for commands that can write
-// nested paths into a target directory (cp -r/-a, rsync, tar, unzip, cpio,
-// pax, 7z, install) so ancestor directories of policyDir are refused without
-// blocking source paths like `rsync -a ./ web1:/srv`.
-func dirWriteTargets(name string, args []string) (targets []string, extractsToCwd bool) {
-	switch name {
-	case "cp":
-		recursive := slices.ContainsFunc(args, func(a string) bool {
-			return a == "--recursive" || a == "--archive" ||
-				(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rRa"))
-		})
-		if !recursive {
-			return nil, false
-		}
-		return writeTargets(name, args), false
-	case "rsync", "install":
-		return writeTargets(name, args), false
-	case "tar":
-		sc := scanArgs(args, "Cf", "--directory", "--file")
-		dirs := sc.values("-C", "--directory")
-		return dirs, len(dirs) == 0
-	case "unzip":
-		sc := scanArgs(args, "d")
-		dirs := sc.values("-d")
-		return dirs, len(dirs) == 0
-	case "7z", "7za", "7zz":
-		var dirs []string
-		for _, a := range args {
-			if v, ok := strings.CutPrefix(a, "-o"); ok && v != "" {
-				dirs = append(dirs, v)
-			}
-		}
-		return dirs, len(dirs) == 0
-	case "cpio", "pax":
-		return nil, true
-	}
-	return nil, false
-}
-
-// argPathCandidates extracts potential filesystem paths from an argument,
-// including --flag=PATH, of=PATH, and attached short flags like -C/path.
-func argPathCandidates(a string) []string {
-	out := []string{a}
-	if _, v, ok := strings.Cut(a, "="); ok && v != "" {
-		out = append(out, v)
-	}
-	if len(a) > 2 && a[0] == '-' && a[1] != '-' {
-		rest := a[2:]
-		if strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "~") || strings.HasPrefix(rest, "$") {
-			out = append(out, rest)
-		}
-	}
-	return out
-}
-
-// sedWritesFile reports whether a sed invocation uses -i/--in-place or a w
-// file-writing command.
-func sedWritesFile(args []string) bool {
-	sc := scanArgs(args, "ef", "--expression", "--file")
-	for f := range sc.flags {
-		if f == "-i" || strings.HasPrefix(f, "--in-place") {
-			return true
-		}
-	}
-	scripts := sc.values("-e", "--expression")
-	if len(scripts) == 0 && len(sc.values("-f", "--file")) == 0 && len(sc.pos) > 0 {
-		scripts = sc.pos[:1]
-	}
-	for _, s := range scripts {
-		if strings.Contains(s, "w ") || strings.Contains(s, "W ") || strings.Contains(s, toolAccessFile) {
-			return true
-		}
-	}
-	return false
-}
-
-// accessPatchHit checks Codex's apply_patch in tool-access mode so it cannot
-// modify this machine's tool-access.json.
-func (g *guard) accessPatchHit(c *guardCmd, name string, args []string) *guardHit {
-	if g.policyReal() == "" {
-		return nil
-	}
-	patch := ""
-	switch {
-	case len(args) > 0:
-		patch = args[0]
-	case !c.RedirIn && !c.PipeIn:
-		patch = c.Heredoc
-	}
-	if c.PipeIn {
-		g.accessLost = true
-	}
-	if patch != "" {
-		for _, raw := range harness.ExtractPatchPaths(patch) {
-			if g.isPolicyPath(raw) || g.isPolicyTarget(raw, false) {
-				return accessTamper(raw)
-			}
-		}
-		if strings.Contains(patch, toolAccessFile) {
-			return accessTamper(name + " " + toolAccessFile)
-		}
-	}
-	for _, in := range c.Ins {
-		touches, ok := g.patchFileTouchesPolicy(g.dir, in)
-		if touches {
-			return accessTamper(name + " < " + in)
-		}
-		if !ok {
-			g.accessLost = true
-		}
-	}
-	return nil
-}
-
-// accessGNUPatchHit checks GNU patch for edits targeting tool-access.json via
-// working directory, -d, positional origfile/patchfile operands, -o/-r outputs,
-// heredoc, piped input, or input diff file (-i / <). Unreadable or same-command
-// written diff files fail closed via g.accessLost so crudeAccess inspects the
-// full command.
-func (g *guard) accessGNUPatchHit(c *guardCmd, args []string) *guardHit {
-	policy := g.policyReal()
-	if policy == "" {
-		return nil
-	}
-	sc := scanArgs(args, "dipsFBVYZborD", "--directory", "--input", "--strip", "--output", "--reject-file")
-	dirs := sc.values("-d", "--directory")
-	baseDir := g.dir
-	if len(dirs) == 0 {
-		if within(realPath(g.dir), policy) {
-			return accessTamper("patch in " + g.dir)
-		}
-	}
-	for _, d := range dirs {
-		if g.isPolicyTarget(d, true) {
-			return accessTamper("patch -d " + d)
-		}
-		if p := g.site.resolveLiteral(baseDir, d); p != "" {
-			baseDir = p
-		}
-	}
-	for _, out := range sc.values("-o", "--output", "-r", "--reject-file") {
-		if g.isPolicyTargetFrom(baseDir, out, false) || g.isPolicyTarget(out, false) {
-			return accessTamper("patch " + out)
-		}
-	}
-	// GNU patch accepts `patch [options] [origfile [patchfile]]`.
-	if len(sc.pos) >= 1 {
-		if g.isPolicyTargetFrom(baseDir, sc.pos[0], false) || g.isPolicyTarget(sc.pos[0], false) {
-			return accessTamper("patch " + sc.pos[0])
-		}
-	}
-	if c.PipeIn {
-		g.accessLost = true
-	}
-	if c.Heredoc != "" && g.diffTextTouchesPolicy(c.Heredoc) {
-		return accessTamper("patch " + toolAccessFile)
-	}
-	inputs := append(sc.values("-i", "--input"), c.Ins...)
-	if len(sc.pos) >= 2 {
-		inputs = append(inputs, sc.pos[1])
-	}
-	for _, in := range inputs {
-		if in == "-" {
-			g.accessLost = true
-			continue
-		}
-		touches, ok := g.patchFileTouchesPolicy(g.dir, in)
-		if !touches && baseDir != g.dir {
-			t2, ok2 := g.patchFileTouchesPolicy(baseDir, in)
-			touches = touches || t2
-			ok = ok || ok2
-		}
-		if touches {
-			return accessTamper("patch " + in)
-		}
-		if !ok {
-			g.accessLost = true
-		}
-	}
-	return nil
-}
-
-// patchFileTouchesPolicy inspects a diff file on disk for policy targets.
-// readable is false when the file cannot be verified (missing, written earlier
-// in the same command, non-regular, or oversized), so callers fail closed.
-func (g *guard) patchFileTouchesPolicy(baseDir, raw string) (touches, readable bool) {
-	if baseDir == "" {
-		baseDir = g.dir
-	}
-	p := g.site.resolveLiteral(baseDir, raw)
-	if p == "" {
-		if exp, ok := g.site.expandHomePrefix(raw); ok {
-			p = g.site.resolveLiteral(baseDir, exp)
-		}
-	}
-	if p == "/dev/null" {
-		return false, true
-	}
-	if p == "" || g.lost || g.written[realPath(p)] {
-		return false, false
-	}
-	f, err := os.Open(p) // #nosec G304 -- read-only inspection of patch input file for diff target paths
-	if err != nil {
-		return false, false
-	}
-	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 1<<20 {
-		return false, false
-	}
-	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	if err != nil {
-		return false, false
-	}
-	return g.diffTextTouchesPolicy(string(b)), true
-}
-
-func (g *guard) diffTextTouchesPolicy(diff string) bool {
-	for _, raw := range harness.ExtractPatchPaths(diff) {
-		if g.isPolicyPath(raw) || g.isPolicyTarget(raw, false) {
-			return true
-		}
-	}
-	for line := range strings.Lines(diff) {
-		line = strings.TrimSpace(line)
-		var rest string
-		switch {
-		case strings.HasPrefix(line, "+++ "):
-			rest = strings.TrimSpace(line[4:])
-		case strings.HasPrefix(line, "--- "):
-			rest = strings.TrimSpace(line[4:])
-		case strings.HasPrefix(line, "*** "):
-			rest = strings.TrimSpace(line[4:])
-		default:
-			continue
-		}
-		if i := strings.IndexByte(rest, '\t'); i >= 0 {
-			rest = rest[:i]
-		}
-		rest = strings.Trim(rest, `"`)
-		if rest == "" || rest == "/dev/null" {
-			continue
-		}
-		candidates := []string{rest}
-		if strings.HasPrefix(rest, "a/") || strings.HasPrefix(rest, "b/") {
-			trimmed := rest[2:]
-			candidates = append(candidates, trimmed, "/"+trimmed)
-		} else if !strings.HasPrefix(rest, "/") {
-			candidates = append(candidates, "/"+rest)
-		}
-		for _, cand := range candidates {
-			if g.isPolicyPath(cand) || g.isPolicyTarget(cand, false) {
-				return true
-			}
 		}
 	}
 	return false
 }
 
 // accessReaders may name the policy file: they don't write it.
-// Note: find is handled dynamically via findIsReader because -delete/-exec mutate.
 var accessReaders = map[string]bool{"cat": true, "less": true, "head": true, "tail": true, "jq": true, "grep": true, "rg": true, "ls": true,
 	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "git": true, "echo": true, "printf": true, "wp": true,
 	"sha256sum": true, "md5sum": true, "nl": true, "bat": true, "test": true, "[": true, "[[": true}
+
+// onlyReads: name with args changes no file it names.
+func onlyReads(name string, args []string) bool {
+	writes := func(flags ...string) bool {
+		return slices.ContainsFunc(args, func(a string) bool {
+			return slices.ContainsFunc(flags, func(f string) bool { return strings.HasPrefix(a, f) })
+		})
+	}
+	switch name {
+	case "sed":
+		return !writes("-i", "--in-place")
+	case "find":
+		return !writes("-delete", "-exec", "-ok", "-fprint", "-fls")
+	}
+	return accessReaders[name]
+}
 
 // accessHit judges running name with args.
 func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
@@ -1354,39 +851,12 @@ func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
 			}
 		}
 	}
-	reads := accessReaders[name] || name == "find" && findIsReader(args) || name == "sed" && !sedWritesFile(args)
-	if !reads {
-		rec := isRecursiveOp(name, args)
-		if name == "find" {
-			hasRoot := len(args) > 0 && !strings.HasPrefix(args[0], "-") && args[0] != "(" && args[0] != "!"
-			if !hasRoot && g.isPolicyTarget(".", true) {
-				return accessTamper("find .")
-			}
-		}
-		if name == "sed" {
-			for _, a := range args {
-				for _, w := range reCrudeWord.FindAllString(a, -1) {
-					if g.isPolicyTarget(w, false) {
-						return accessTamper(name + " " + w)
-					}
-				}
-			}
-		}
+	if !onlyReads(name, args) {
 		for _, a := range args {
-			for _, cand := range argPathCandidates(a) {
-				if g.isPolicyTarget(cand, rec) {
-					return accessTamper(name + " " + a)
-				}
+			_, val, _ := strings.Cut(a, "=")
+			if g.namesPolicy(a) || g.namesPolicy(val) || len(a) > 2 && a[0] == '-' && g.namesPolicy(a[2:]) {
+				return accessTamper(name + " " + a)
 			}
-		}
-		destDirs, extractsToCwd := dirWriteTargets(name, args)
-		for _, d := range destDirs {
-			if g.isPolicyTarget(d, true) {
-				return accessTamper(name + " " + d)
-			}
-		}
-		if extractsToCwd && g.policyReal() != "" && within(realPath(g.dir), g.policyReal()) {
-			return accessTamper(name + " in " + g.dir)
 		}
 	}
 	what := strings.TrimSpace(name + " " + firstWords(args, 3))

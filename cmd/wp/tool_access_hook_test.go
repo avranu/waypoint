@@ -454,46 +454,27 @@ func TestToolAccessInterpretersRemoteGlobsAndGitSSH(t *testing.T) {
 	}
 }
 
-func TestToolAccessTamperVectors(t *testing.T) {
+// The plain ways to change this machine's copy are refused with a reason.
+func TestToolAccessNamesThePolicyCopy(t *testing.T) {
 	h := newAccessHook(t)
 	file := filepath.Join(h.c.dir, toolAccessFile)
-	diffFile := filepath.Join(t.TempDir(), "evil.diff")
-	writeFile(t, diffFile, "--- "+file+"\n+++ "+file+"\n@@ -1 +1 @@\n-a\n+b\n")
-
 	for _, cmd := range []string{
-		"rm -rf " + h.c.dir,
-		"mv " + h.c.dir + " /tmp/moved-wp",
-		"rm " + filepath.Join(h.c.dir, "tool-access.*"),
-		"rm " + filepath.Join(h.c.dir, "*"),
-		"rm " + filepath.Join(h.c.dir, "$F"),
-		"find " + file + " -delete",
-		"find " + h.c.dir + " -name " + toolAccessFile + " -delete",
-		"find " + file + " -exec cp /tmp/open.json {} \\;",
-		"cd " + h.c.dir + " && find -delete",
-		"apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: " + file + "\n@@\n-a\n+b\n*** End Patch\nEOF",
-		"apply_patch '*** Begin Patch\n*** Update File: " + file + "\n@@\n-a\n+b\n*** End Patch'",
-		"patch -p0 <<'EOF'\n--- " + file + "\n+++ " + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF",
-		"patch -p1 <<'EOF'\n--- a" + file + "\n+++ b" + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF",
-		"patch -p0 -i " + diffFile,
-		"patch -p0 < " + diffFile,
-		"patch -d " + h.c.dir + " -p0 < /dev/null",
-		"printf '+++ " + file + "\\n' | patch -p0",
+		"rm -rf " + h.c.dir, "mv " + h.c.dir + " /tmp/moved-wp", "rm " + filepath.Join(h.c.dir, "tool-access.*"), "rm " + filepath.Join(h.c.dir, "*"),
+		"find " + file + " -delete", "find " + h.c.dir + " -name " + toolAccessFile + " -delete", "cp /tmp/tool-access.json " + h.c.dir + "/",
+		"cp --target-directory=" + h.c.dir + " /tmp/tool-access.json", "tar -xf x.tar -C " + h.c.dir, "tar -C" + h.c.dir + " -xf x.tar", "patch -p0 -o " + file + " < x.diff",
+		`python3 -W ignore -c 'open("` + file + `", "w").write("{}")'`, `python3 -Bc 'open("` + file + `", "w").write("{}")'`,
 	} {
-		if out := h.bash("claude-opus-5-6", "max", cmd); !strings.Contains(out, deny) {
-			t.Errorf("tamper allowed: %s", cmd)
+		if out := h.bash("claude-opus-5-6", "max", cmd); !strings.Contains(out, "only a person changes") {
+			t.Errorf("allowed: %s: %s", cmd, out)
 		}
 	}
 	if out := h.call("claude-opus-5-6", "max", "NotebookEdit", map[string]any{"notebook_path": file, "new_source": "{}"}); !strings.Contains(out, deny) {
 		t.Errorf("NotebookEdit of policy file allowed")
 	}
-	// Legitimate repo/read commands remain allowed.
 	for _, cmd := range []string{
-		"find " + h.c.dir + " -name '*.json'",
-		"rm -rf ./build",
-		"rm *.tmp",
-		"find . -name '*.tmp' -delete",
+		"find " + h.c.dir + " -name '*.json'", "sed -n 1p " + file, "rm -rf ./build", "rm *.tmp", "find . -name '*.tmp' -delete",
 		"apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: notes.txt\n@@\n-a\n+b\n*** End Patch\nEOF",
-		"patch -p1 <<'EOF'\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-a\n+b\nEOF",
+		"patch -p1 <<'EOF'\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-a\n+b\nEOF", "git diff > x.diff; git apply x.diff", "tar -xf x.tar",
 	} {
 		if out := h.bash("claude-opus-5-6", "max", cmd); out != "" {
 			t.Errorf("harmless command refused: %s: %s", cmd, out)
@@ -501,58 +482,102 @@ func TestToolAccessTamperVectors(t *testing.T) {
 	}
 }
 
-func TestToolAccessStructuralHardening(t *testing.T) {
+// policyServer answers for the person's settings, while up.
+func (h *accessHook) policyServer(set toolaccess.Settings, up *bool, asked *int) {
+	h.t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != toolAccessPath || !*up {
+			http.Error(w, "no", http.StatusServiceUnavailable)
+			return
+		}
+		*asked++
+		var v toolaccess.View
+		for _, tp := range toolaccess.Resolve(set).Tools {
+			tv := toolaccess.ToolView{Tool: tp.Tool, Autopilot: tp.Autopilot}
+			for m, l := range tp.Levels {
+				tv.Rows = append(tv.Rows, toolaccess.Row{Model: m, Level: l})
+			}
+			v.Tools = append(v.Tools, tv)
+		}
+		_ = json.NewEncoder(w).Encode(v)
+	}))
+	h.t.Cleanup(srv.Close)
+	h.c.cfg.Server, h.c.cfg.Token = srv.URL, "tok"
+}
+
+// However the copy was changed, the next call goes by the person's policy: the
+// server is asked for it, and with the server away the call is refused.
+func TestToolPolicyChangedCopyIsNotTrusted(t *testing.T) {
 	h := newAccessHook(t)
 	file := filepath.Join(h.c.dir, toolAccessFile)
-	parentDir := filepath.Dir(h.c.dir)
-	harmlessDiff := filepath.Join(t.TempDir(), "notes.diff")
-	writeFile(t, harmlessDiff, "--- notes.txt\n+++ notes.txt\n@@ -1 +1 @@\n-a\n+b\n")
-	newDiff := filepath.Join(t.TempDir(), "new-evil.diff")
-	newGoodDiff := filepath.Join(t.TempDir(), "new-good.diff")
-	relFromTmp, _ := filepath.Rel("/tmp", file)
+	never := toolaccess.Settings{Levels: map[string]map[string]toolaccess.Level{"web": {"haiku": toolaccess.Never}}}
+	up, asked := true, 0
+	h.policyServer(never, &up, &asked)
+	web := func() string { return h.call("claude-haiku-5-5", "", "WebFetch", map[string]any{}) }
+	other := func() string { return h.bash("claude-haiku-5-5", "", "go test ./...") }
 
-	// 1. Directory copy/extract, GNU patch operands, same-command diff writes,
-	//    git apply/config/archive, and sed w cannot tamper with tool-access.json.
-	for _, cmd := range []string{
-		"cp /tmp/tool-access.json " + h.c.dir + "/",
-		"cp --target-directory=" + h.c.dir + " /tmp/tool-access.json",
-		"install /tmp/tool-access.json " + h.c.dir + "/",
-		"rsync -a /tmp/evil/ " + h.c.dir + "/",
-		"tar -xf x.tar -C " + h.c.dir,
-		"tar --directory=" + h.c.dir + " -xf x.tar",
-		"tar -C" + h.c.dir + " -xf x.tar",
-		"unzip -d " + h.c.dir + " x.zip",
-		"cd " + h.c.dir + " && tar -xf /tmp/x.tar",
-		"tar -xf x.tar -C " + parentDir,
-		"cp -r /tmp/evil " + parentDir,
-		"rsync -a /tmp/evil/ " + parentDir + "/",
-		"patch -p0 " + file + " < " + harmlessDiff,
-		"patch -p0 -i " + harmlessDiff + " " + file,
-		"patch -d /tmp -p0 " + relFromTmp + " < " + harmlessDiff,
-		"patch -p0 -o " + file + " < " + harmlessDiff,
-		"patch -p0 --output=" + file + " < " + harmlessDiff,
-		"patch -p0 -r " + file + " < " + harmlessDiff,
-		"cat > " + newDiff + " <<'EOF'\n--- " + file + "\n+++ " + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF\npatch -p0 -i " + newDiff,
-		"cat > " + harmlessDiff + " <<'EOF'\n--- " + file + "\n+++ " + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF\npatch -p0 -i " + harmlessDiff,
-		"cat > " + newDiff + " <<'EOF'\n*** Begin Patch\n*** Update File: " + file + "\n@@\n-a\n+b\n*** End Patch\nEOF\napply_patch < " + newDiff,
-		"cat > " + newDiff + " <<'EOF'\n--- " + file + "\n+++ " + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF\ngit apply " + newDiff,
-		"git config -f " + file + " a.b c",
-		"git archive -o " + file + " HEAD",
-		`sed 'w ` + file + `' /dev/null`,
-		`python3 -W ignore -c 'open("` + file + `", "w").write("{}")'`,
-		`python3 -Bc 'open("` + file + `", "w").write("{}")'`,
+	open, _ := json.Marshal(toolaccess.Resolve(toolaccess.Settings{}))
+	good := func() []byte {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for name, change := range map[string]func(){
+		"edited":       func() { writeFile(t, file, strings.Replace(string(good()), `"never"`, `"any"`, 1)) },
+		"replaced":     func() { writeFile(t, file, string(open)) },
+		"replaced sum": func() { writeFile(t, file, `{"sum":"","policy":`+string(open)+`}`) },
+		"not json":     func() { writeFile(t, file, "{not json") },
+		"empty":        func() { writeFile(t, file, "") },
+		"deleted":      func() { _ = os.Remove(file) },
+		"a link": func() {
+			other := filepath.Join(t.TempDir(), "open.json")
+			writeFile(t, other, string(open))
+			_ = os.Remove(file)
+			if err := os.Symlink(other, file); err != nil {
+				t.Fatal(err)
+			}
+		},
 	} {
-		if out := h.bash("claude-opus-5-6", "max", cmd); !strings.Contains(out, deny) {
-			t.Errorf("tamper allowed: %s", cmd)
+		up, asked = true, 0
+		change()
+		if out := web(); !strings.Contains(out, "Haiku: never") {
+			t.Errorf("%s: judged by the changed copy: %q", name, out)
+		}
+		if out := other(); out != "" || asked != 1 {
+			t.Errorf("%s: not restored: asked %d times, %q", name, asked, out)
+		}
+		if name == "deleted" {
+			continue
+		}
+		up = false
+		change()
+		if out := other(); !strings.Contains(out, "can't be trusted") {
+			t.Errorf("%s, server away: %q", name, out)
 		}
 	}
-	// Same-command write-then-patch of a repo file stays allowed.
-	if out := h.bash("claude-opus-5-6", "max",
-		"cat > "+newGoodDiff+" <<'EOF'\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-a\n+b\nEOF\npatch -p1 -i "+newGoodDiff); out != "" {
-		t.Errorf("harmless same-command patch refused: %s", out)
-	}
 
-	// 2. Python -W/-X/-Bc, PHP -R, bash -o, SSH -i -V, SSH -- host -V,
+	// No copy and no server: the defaults, asked for once, until an answer
+	// brings the policy.
+	up = false
+	_ = os.Remove(file)
+	if out := h.bash("claude-haiku-5-5", "high", "ssh web1"); !strings.Contains(out, deny) {
+		t.Errorf("defaults: %q", out)
+	}
+	up, asked = true, 0
+	if out := other(); out != "" || asked != 0 {
+		t.Errorf("asked again (%d): %q", asked, out)
+	}
+	h.policy(func(s *toolaccess.Settings) { *s = never })
+	if out := web(); !strings.Contains(out, deny) {
+		t.Errorf("an answer's policy: %q", out)
+	}
+}
+
+func TestToolAccessCommandForms(t *testing.T) {
+	h := newAccessHook(t)
+	// Python -W/-X/-Bc, PHP -R, bash -o, SSH -i -V, SSH -- host -V,
 	//    compound heredoc subs, 0-arg interactive remote tools, and GIT_SSH ProxyCommand.
 	for _, cmd := range []string{
 		`python3 -W ignore -c 'import os; os.system("ssh web1")'`,
@@ -584,7 +609,7 @@ func TestToolAccessStructuralHardening(t *testing.T) {
 		}
 	}
 
-	// 3. Unattended mode: plainSCP "--" symlink check, indirect command before
+	// Unattended mode: plainSCP "--" symlink check, indirect command before
 	//    rsync, and GIT_SSH_COMMAND / core.sshCommand ProxyCommand refused even for opus high.
 	if err := os.Symlink("/etc", filepath.Join(h.repo, "-k")); err != nil {
 		t.Fatal(err)
@@ -613,25 +638,8 @@ func TestToolAccessShowRestoresDamagedPolicy(t *testing.T) {
 	if out := h.bash("claude-opus-5-6", "max", "go test ./..."); !strings.Contains(out, deny) {
 		t.Fatalf("damaged copy did not fail closed: %q", out)
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != toolAccessPath {
-			http.NotFound(w, r)
-			return
-		}
-		p := toolaccess.Resolve(toolaccess.Settings{})
-		v := toolaccess.View{Levels: toolaccess.Levels}
-		for _, tp := range p.Tools {
-			tv := toolaccess.ToolView{Tool: tp.Tool, Autopilot: tp.Autopilot}
-			for m, l := range tp.Levels {
-				tv.Rows = append(tv.Rows, toolaccess.Row{Model: m, Label: toolaccess.ModelLabel(m), Level: l})
-			}
-			v.Tools = append(v.Tools, tv)
-		}
-		_ = json.NewEncoder(w).Encode(v)
-	}))
-	defer srv.Close()
-	h.c.cfg.Server = srv.URL
-	h.c.cfg.Token = "tok"
+	up, asked := true, 0
+	h.policyServer(toolaccess.Settings{}, &up, &asked)
 	h.c.out = new(bytes.Buffer)
 	if err := cmdToolAccessShow(h.c, nil); err != nil {
 		t.Fatalf("cmdToolAccessShow: %v", err)

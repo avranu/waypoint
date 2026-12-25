@@ -61,13 +61,10 @@ type guard struct {
 	expandSteps int
 	// access: judge only which tools the command uses, by the person's policy
 	// (WP-2808), not the guard's own rules. accessLost: part of it couldn't be
-	// read. carries counts what carriers were found to run. written tracks
-	// files written earlier in the same command so patch/apply_patch fail
-	// closed when reading a file written in-flight.
+	// read. carries counts what carriers were found to run.
 	access     *toolAccess
 	accessLost bool
 	carries    int
-	written    map[string]bool
 	// fed: a command there is given words from elsewhere (xargs, parallel).
 	fed bool
 	// unattended is that policy when the guard's rules are judged: it may let
@@ -237,9 +234,6 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			if h := g.writes(c, "", nil); h != nil {
 				return h
 			}
-			if g.access != nil {
-				g.recordWritten(c, "", nil)
-			}
 			continue
 		}
 		dirBefore, lostBefore := g.dir, g.lost
@@ -307,9 +301,6 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		if h != nil {
 			return h
-		}
-		if g.access != nil {
-			g.recordWritten(c, name, args)
 		}
 		if g.expandSteps > maxGuardTotalSteps {
 			return hit(ruleGuard, "too much shell expansion for the guard to read", name)
@@ -1344,12 +1335,8 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 	if name == "" {
 		return nil
 	}
-	if harness.IsApplyPatch(name) {
-		if g.access != nil {
-			if h := g.accessPatchHit(c, name, args); h != nil {
-				return h
-			}
-		} else if h := g.patchHit(c, name, args); h != nil {
+	if harness.IsApplyPatch(name) && g.access == nil {
+		if h := g.patchHit(c, name, args); h != nil {
 			return h
 		}
 	}
