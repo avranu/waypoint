@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/core/project"
@@ -201,15 +202,20 @@ func TestCLISettingsProjectAndLocal(t *testing.T) {
 		}
 	}
 
-	// Verify status-name lookup and stalled_jobs partial JSON overlay, trailing
-	// garbage rejection, and reset.
+	// Verify status-name lookup and stalled_jobs partial JSON overlay inheriting
+	// an admin global policy, trailing garbage rejection, and reset.
+	if _, err := s.svc.SetStallPolicy(context.Background(), s.me, &core.StallPolicy{
+		Off: true, MinAge: 45, Quiet: 25, SkipTimeout: 90, Early: 15, ColdWake: 120, Fixed: true,
+	}); err != nil {
+		t.Fatalf("SetStallPolicy: %v", err)
+	}
 	out = s.wp("settings", "set", "default_status_id", "Done", "-p", key)
 	if !strings.Contains(out, "Done") {
 		t.Errorf("set default_status_id by name: %s", out)
 	}
 	out = s.wp("settings", "set", "stalled_jobs", `{"min_age":20}`, "-p", key)
-	if !strings.Contains(out, `"min_age":20`) || !strings.Contains(out, `"quiet":15`) {
-		t.Errorf("partial stalled_jobs overlay should preserve default quiet=15: %s", out)
+	if !strings.Contains(out, `"min_age":20`) || !strings.Contains(out, `"quiet":25`) || !strings.Contains(out, `"off":true`) {
+		t.Errorf("partial stalled_jobs overlay should inherit admin quiet=25 & off=true: %s", out)
 	}
 	if errOut, code := s.run("settings", "set", "stalled_jobs", `{"min_age":20} trailing`, "-p", key); code != 2 || !strings.Contains(errOut, "no trailing") {
 		t.Errorf("trailing JSON garbage should fail with exit 2: code=%d out=%s", code, errOut)
@@ -225,10 +231,14 @@ func TestCLISettingsProjectAndLocal(t *testing.T) {
 	}
 
 	// Full value returned by `get` for long UTF-8 autopilot_prompt, while `ls` clips rune-safely.
-	longPrompt := strings.Repeat("é", 40) + " {next}"
+	longPrompt := strings.Repeat("é", 50) + " {next}"
 	s.wp("settings", "set", "autopilot_prompt", longPrompt, "-p", key)
 	if out = s.wp("settings", "get", "autopilot_prompt", "-p", key); !strings.Contains(out, longPrompt) {
 		t.Errorf("get autopilot_prompt should not truncate: %q", out)
+	}
+	lsOut := s.wp("settings", "ls", "-p", key)
+	if !utf8.ValidString(lsOut) || !strings.Contains(lsOut, "…") {
+		t.Errorf("settings ls should clip long UTF-8 rune-safely: valid=%v out=%q", utf8.ValidString(lsOut), lsOut)
 	}
 	s.wp("settings", "set", "autopilot_prompt", "-p", key)
 
@@ -237,7 +247,36 @@ func TestCLISettingsProjectAndLocal(t *testing.T) {
 		t.Errorf("get server -p should be refused: code=%d out=%s", code, errOut)
 	}
 
-	// 6. Local CLI settings work through both `wp settings` and `wp settings cli` (and `wp config`).
+	// Non-owner cannot change project settings via CLI and writes no audit entry.
+	editorUser, err := s.svc.CreateUser(context.Background(), s.me, core.CreateUserInput{
+		Username: "ed", Email: "ed@example.com", Password: "correct horse battery",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := s.svc.SetMember(context.Background(), s.me, key, editorUser.Username, "editor"); err != nil {
+		t.Fatalf("SetMember: %v", err)
+	}
+	edTok, _, err := s.svc.CreateAPIToken(context.Background(), &core.Actor{User: editorUser}, "ed", false, 0)
+	if err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	beforeEditorAudit := len(func() []*core.AuditRecord {
+		p, _ := s.svc.ListAudit(context.Background(), s.me, core.AuditQuery{Project: key, Category: core.AuditSettings, Limit: 50})
+		return p.Entries
+	}())
+	t.Setenv("WAYPOINT_TOKEN", edTok)
+	if _, code := s.run("settings", "set", "pr_overlap_reconcile", "off", "-p", key); code == 0 {
+		t.Error("editor succeeded in changing project settings via CLI")
+	}
+	afterEditorAudit, _ := s.svc.ListAudit(context.Background(), s.me, core.AuditQuery{Project: key, Category: core.AuditSettings, Limit: 50})
+	if len(afterEditorAudit.Entries) != beforeEditorAudit {
+		t.Errorf("rejected editor wrote an audit entry: before=%d after=%d", beforeEditorAudit, len(afterEditorAudit.Entries))
+	}
+	s.asHuman()
+
+	// 6. Local CLI settings work through both `wp settings` and `wp settings cli` (and `wp config`),
+	// masking tokens in JSON and reporting token_cleared when changing server.
 	s.wp("settings", "set", "project", key)
 	if out = s.wp("settings", "get", "project"); strings.TrimSpace(out) != key {
 		t.Errorf("settings get project = %q, want %q", out, key)
@@ -247,6 +286,24 @@ func TestCLISettingsProjectAndLocal(t *testing.T) {
 	}
 	if out = s.wp("config", "get", "project"); strings.TrimSpace(out) != key {
 		t.Errorf("config get project = %q, want %q", out, key)
+	}
+	secretTok := "wp_secret_1234567890_fulltoken"
+	t.Setenv("WAYPOINT_TOKEN", "")
+	setTokJSON := s.wp("settings", "set", "token", secretTok, "--json")
+	if strings.Contains(setTokJSON, secretTok) || !strings.Contains(setTokJSON, "wp_secret_12…") || !strings.Contains(setTokJSON, `"token_set": true`) {
+		t.Errorf("set token --json should mask token: %s", setTokJSON)
+	}
+	getTokJSON := s.wp("settings", "get", "token", "--json")
+	if strings.Contains(getTokJSON, secretTok) || !strings.Contains(getTokJSON, "wp_secret_12…") || !strings.Contains(getTokJSON, `"token_set": true`) {
+		t.Errorf("get token --json should mask token: %s", getTokJSON)
+	}
+	srvChangeJSON := s.wp("config", "set", "server", "https://other.example.com", "--json")
+	if !strings.Contains(srvChangeJSON, `"token_cleared": true`) {
+		t.Errorf("config set server --json should report token_cleared=true: %s", srvChangeJSON)
+	}
+	clearedTokJSON := s.wp("settings", "get", "token", "--json")
+	if !strings.Contains(clearedTokJSON, `"value": ""`) || !strings.Contains(clearedTokJSON, `"token_set": false`) {
+		t.Errorf("unset token --json should report empty string and token_set=false: %s", clearedTokJSON)
 	}
 	// Clear local CLI project setting.
 	s.wp("settings", "set", "project")

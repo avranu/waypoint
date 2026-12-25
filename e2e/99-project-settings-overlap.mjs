@@ -64,6 +64,14 @@ try {
         `${tag}: toggling off->on clears dirty state`,
       );
 
+      // Record the newest audit ID before saving so each viewport iteration
+      // proves its own save wrote a fresh audit entry.
+      const beforeAuditResp = await page.request.get(`${base}/api/v1/audit?project=WAYP&category=settings`, {
+        headers: H,
+      });
+      const beforeAuditEntries = (await beforeAuditResp.json()).entries ?? [];
+      const beforeAuditId = beforeAuditEntries.reduce((m, e) => Math.max(m, e.id ?? 0), 0);
+
       // Toggle both PR overlap and agent instructions off and save.
       await overlapToggle.click();
       await instrToggle.click();
@@ -85,16 +93,17 @@ try {
         `${tag}: no sideways scroll`,
       );
 
-      // Confirm audit entry recorded both setting transitions.
+      // Confirm a NEW audit entry recorded both setting transitions.
       const auditResp = await page.request.get(`${base}/api/v1/audit?project=WAYP&category=settings`, { headers: H });
       const auditData = await auditResp.json();
       const foundAudit = (auditData.entries ?? []).some(
         (e) =>
+          (e.id ?? 0) > beforeAuditId &&
           e.action === "project.settings" &&
           String(e.detail).includes("pr_overlap_reconcile: on -> off") &&
           String(e.detail).includes("agent_instructions: on -> off"),
       );
-      ok(foundAudit, `${tag}: project.settings audit entry recorded for both toggles`);
+      ok(foundAudit, `${tag}: fresh project.settings audit entry recorded for both toggles`);
 
       await overlapToggle.scrollIntoViewIfNeeded();
       await page.screenshot({ path: `${out}/project-settings-overlap-${tag}.png` });

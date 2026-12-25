@@ -501,12 +501,16 @@ var projectSettingDefs = []projectSettingDef{
 			if !hasVal || v == "" || strings.EqualFold(v, "default") || strings.EqualFold(v, "clear") || strings.EqualFold(v, "null") {
 				return nil, nil
 			}
-			// Seed from the project's current override (or default timings) so
-			// partial JSON like {"min_age":20} overlays instead of zeroing fields.
-			sp := cliStallPolicy{MinAge: 30, Quiet: 15, SkipTimeout: 60, Early: 10, ColdWake: 60}
-			if p, err := c.fetchProjectForSettings(projectKey); err == nil && p.Settings.StalledJobs != nil {
-				sp = *p.Settings.StalledJobs
+			// Seed from the project's effective stalled-jobs policy (project
+			// override -> admin global policy -> built-in default) so partial
+			// JSON overlays inherit admin settings instead of clobbering them.
+			var eff struct {
+				Policy cliStallPolicy `json:"policy"`
 			}
+			if err := c.do("GET", "/api/v1/projects/"+esc(projectKey)+"/stalled-jobs", nil, &eff); err != nil {
+				return nil, fmt.Errorf("read current stalled_jobs policy: %w", err)
+			}
+			sp := eff.Policy
 			dec := json.NewDecoder(bytes.NewReader([]byte(v)))
 			dec.DisallowUnknownFields()
 			if err := dec.Decode(&sp); err != nil {
@@ -990,7 +994,7 @@ func (c *cli) cliConfigPayload() map[string]any {
 	return map[string]any{
 		"config_path": filepath.Join(c.dir, "config.json"),
 		"server":      c.server(),
-		"token":       maskToken(c.token()),
+		"token":       maskTokenJSON(c.token()),
 		"token_set":   c.token() != "",
 		"project":     c.cfg.Project,
 		"agent":       c.agentHeader(),
@@ -1003,16 +1007,17 @@ func (c *cli) emitCLIGet(key string) error {
 		return err
 	}
 	if c.asJSON {
-		shown := v
-		if key == "token" {
-			shown = maskToken(v)
-		}
-		return c.emitValue(map[string]any{
+		out := map[string]any{
 			"scope":       "cli",
 			"key":         key,
-			"value":       shown,
+			"value":       v,
 			"config_path": filepath.Join(c.dir, "config.json"),
-		})
+		}
+		if key == "token" {
+			out["value"] = maskTokenJSON(v)
+			out["token_set"] = v != ""
+		}
+		return c.emitValue(out)
 	}
 	c.println(v)
 	return nil

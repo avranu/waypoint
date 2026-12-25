@@ -793,9 +793,6 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		return nil, err
 	}
 	sets, args := []string{}, []any{}
-	var agentsPaused *bool
-	var settingsDiff []string
-	autoEstimateOn := false
 	targetName, targetKey := p.Name, p.Key
 	if in.Name != nil {
 		if strings.TrimSpace(*in.Name) == "" {
@@ -847,58 +844,82 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		}
 		sets, args = append(sets, "parent_id = ?"), append(args, kernel.NullInt(parent))
 	}
-	if in.Settings != nil {
-		st := *in.Settings
-		if in.settingsJSON != nil {
-			st = p.Settings
-			if err := strictUnmarshal(in.settingsJSON, &st); err != nil {
-				return nil, kernel.Invalid("settings: %v", err)
-			}
-		}
-		if st.Mode == "" {
-			st.Mode = p.Settings.Mode
-		}
-		if st.SprintDays == 0 {
-			st.SprintDays = p.Settings.SprintDays
-		}
-		if st.VelocityWeeks == 0 {
-			st.VelocityWeeks = p.Settings.VelocityWeeks
-		}
-		if st.DoneVisibleDays == 0 {
-			st.DoneVisibleDays = p.Settings.DoneVisibleDays
-		}
-		if err := st.validate(); err != nil {
-			return nil, err
-		}
-		st.fill()
-		if st.DefaultStatusID != 0 {
-			var n int
-			if err := s.st.k.DB.R.QueryRowContext(ctx, `SELECT count(*) FROM statuses WHERE id = ? AND project_id = ?`, st.DefaultStatusID, p.ID).Scan(&n); err != nil {
-				return nil, err
-			}
-			if n == 0 {
-				return nil, kernel.Invalid("default status is not in this project")
-			}
-		} else {
-			st.DefaultStatusID = p.Settings.DefaultStatusID
-		}
-		b, _ := json.Marshal(st)
-		sets, args = append(sets, "settings = ?"), append(args, string(b))
-		if st.AgentsPaused != p.Settings.AgentsPaused {
-			agentsPaused = &st.AgentsPaused
-		}
-		settingsDiff = diffProjectSettings(p.Settings, st)
-		autoEstimateOn = st.AutoEstimate && !p.Settings.AutoEstimate
-	}
-	if len(sets) > 0 {
+	if len(sets) > 0 || in.Settings != nil {
 		err := s.st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+			sets2 := append([]string(nil), sets...)
+			args2 := append([]any(nil), args...)
+			var agentsPaused *bool
+			var settingsDiff []string
+			autoEstimateOn := false
+			curName, curKey := targetName, targetKey
+
+			if in.Settings != nil {
+				// Re-read current settings inside the serialized write tx so
+				// concurrent partial PATCHes merge without losing updates.
+				var dbName, dbKey, rawSettings string
+				if err := t.QueryRowContext(ctx, `SELECT name, key, settings FROM projects WHERE id = ?`, p.ID).Scan(&dbName, &dbKey, &rawSettings); err != nil {
+					return err
+				}
+				if in.Name == nil {
+					curName = dbName
+				}
+				if in.Key == nil {
+					curKey = dbKey
+				}
+				var curSettings Settings
+				_ = json.Unmarshal([]byte(rawSettings), &curSettings)
+				curSettings.fill()
+
+				st := *in.Settings
+				if in.settingsJSON != nil {
+					st = curSettings
+					if err := strictUnmarshal(in.settingsJSON, &st); err != nil {
+						return kernel.Invalid("settings: %v", err)
+					}
+				}
+				if st.Mode == "" {
+					st.Mode = curSettings.Mode
+				}
+				if st.SprintDays == 0 {
+					st.SprintDays = curSettings.SprintDays
+				}
+				if st.VelocityWeeks == 0 {
+					st.VelocityWeeks = curSettings.VelocityWeeks
+				}
+				if st.DoneVisibleDays == 0 {
+					st.DoneVisibleDays = curSettings.DoneVisibleDays
+				}
+				if err := st.validate(); err != nil {
+					return err
+				}
+				st.fill()
+				if st.DefaultStatusID != 0 {
+					var n int
+					if err := t.QueryRowContext(ctx, `SELECT count(*) FROM statuses WHERE id = ? AND project_id = ?`, st.DefaultStatusID, p.ID).Scan(&n); err != nil {
+						return err
+					}
+					if n == 0 {
+						return kernel.Invalid("default status is not in this project")
+					}
+				} else {
+					st.DefaultStatusID = curSettings.DefaultStatusID
+				}
+				b, _ := json.Marshal(st)
+				sets2, args2 = append(sets2, "settings = ?"), append(args2, string(b))
+				if st.AgentsPaused != curSettings.AgentsPaused {
+					agentsPaused = &st.AgentsPaused
+				}
+				settingsDiff = diffProjectSettings(curSettings, st)
+				autoEstimateOn = st.AutoEstimate && !curSettings.AutoEstimate
+			}
+
 			if in.Key != nil && !strings.EqualFold(*in.Key, p.Key) {
 				if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO issue_aliases(project_key, number, issue_id)
 					SELECT ?, number, id FROM issues WHERE project_id = ?`, p.Key, p.ID); err != nil {
 					return err
 				}
 			}
-			sets2, args2 := append(sets, "updated_at = ?"), append(args, s.st.k.NowMS(), p.ID)
+			sets2, args2 = append(sets2, "updated_at = ?"), append(args2, s.st.k.NowMS(), p.ID)
 			_, err := t.ExecContext(ctx, `UPDATE projects SET `+strings.Join(sets2, ", ")+` WHERE id = ?`, args2...)
 			if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 				return kernel.Invalid("that project key is already used")
@@ -915,7 +936,7 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 						action, detail = "project.agents_paused", "agents take no new work here"
 					}
 					t.Audit(kernel.AuditEntry{Action: action, Category: kernel.AuditControl, ProjectID: p.ID, TargetType: "project",
-						TargetID: p.ID, Target: targetName, URL: "/p/" + targetKey + "/settings", Detail: detail})
+						TargetID: p.ID, Target: curName, URL: "/p/" + curKey + "/settings", Detail: detail})
 				}
 				if len(settingsDiff) > 0 {
 					for _, chunk := range chunkAuditDetails(settingsDiff, 280) {
@@ -925,8 +946,8 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 							ProjectID:  p.ID,
 							TargetType: "project",
 							TargetID:   p.ID,
-							Target:     targetName,
-							URL:        "/p/" + targetKey + "/settings",
+							Target:     curName,
+							URL:        "/p/" + curKey + "/settings",
 							Detail:     chunk,
 						})
 					}

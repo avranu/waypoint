@@ -346,16 +346,64 @@ func TestAuditRecordsProjectSettingsChanges(t *testing.T) {
 
 	// Changing many settings at once chunks audit details so later fields like
 	// pr_overlap_reconcile are never silently truncated past 300 runes.
-	many := `{"settings":{"mode":"sprints","sprint_days":21,"velocity_weeks":8,"default_points":5,"done_visible_days":30,"auto_estimate":true,"auto_title":false,"auto_prep":false,"auto_relate":true,"audit_prs":true,"ci_runners":true,"no_shared_setup":true,"no_agent_instructions":true,"no_recurring_checks":true,"no_pr_overlap_reconcile":true}}`
+	beforeCount := len(e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 50}).Entries)
+	many := `{"settings":{"mode":"sprints","sprint_days":21,"velocity_weeks":8,"default_points":5,"done_visible_days":30,"auto_estimate":true,"auto_title":true,"auto_prep":true,"auto_relate":true,"audit_prs":true,"ci_runners":true,"no_shared_setup":true,"no_agent_instructions":true,"no_recurring_checks":true,"no_pr_overlap_reconcile":true}}`
 	if err := patch(e.admin, many); err != nil {
 		t.Fatal(err)
 	}
-	allSettingsAudit := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 20})
+	afterEntries := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 50}).Entries
+	newEntries := afterEntries[:len(afterEntries)-beforeCount]
+	if len(newEntries) < 2 {
+		t.Fatalf("expected multi-setting change to span multiple chunks, got %d entry(s): %+v", len(newEntries), newEntries)
+	}
 	var combined strings.Builder
-	for _, entry := range allSettingsAudit.Entries {
+	for _, entry := range newEntries {
+		if n := len([]rune(entry.Detail)); n > 300 {
+			t.Errorf("chunk exceeded 300 runes (%d): %q", n, entry.Detail)
+		}
+		if strings.Contains(entry.Detail, "…") {
+			t.Errorf("chunk was truncated: %q", entry.Detail)
+		}
 		combined.WriteString(entry.Detail + "\n")
 	}
-	if !strings.Contains(combined.String(), "pr_overlap_reconcile: on -> off") || !strings.Contains(combined.String(), "mode: kanban -> sprints") {
-		t.Errorf("multi-setting audit lost transitions:\n%s", combined.String())
+	for _, want := range []string{
+		"mode: kanban -> sprints",
+		"sprint_days: 7 -> 21",
+		"velocity_weeks: 6 -> 8",
+		"default_points: 0 -> 5",
+		"done_visible_days: 14 -> 30",
+		"auto_estimate: off -> on",
+		"auto_title: off -> on",
+		"auto_prep: off -> on",
+		"auto_relate: off -> on",
+		"audit_prs: off -> on",
+		"ci_runners: off -> on",
+		"shared_setup: on -> off",
+		"agent_instructions: on -> off",
+		"recurring_checks: on -> off",
+		"pr_overlap_reconcile: on -> off",
+	} {
+		if !strings.Contains(combined.String(), want) {
+			t.Errorf("new chunked audit entries missing %q:\n%s", want, combined.String())
+		}
+	}
+
+	// Concurrent partial PATCHes serialize inside UpdateProject's write tx so
+	// neither update is lost.
+	done := make(chan error, 2)
+	go func() { done <- patch(e.admin, `{"settings":{"sprint_days":10}}`) }()
+	go func() { done <- patch(e.admin, `{"settings":{"no_pr_overlap_reconcile":false}}`) }()
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent patch: %v", err)
+		}
+	}
+	finalProj, err := e.s.GetProject(e.ctx, e.admin, p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalProj.Settings.SprintDays != 10 || finalProj.Settings.NoPROverlapReconcile {
+		t.Errorf("concurrent partial PATCH lost an update: sprint_days=%d no_pr_overlap_reconcile=%v",
+			finalProj.Settings.SprintDays, finalProj.Settings.NoPROverlapReconcile)
 	}
 }

@@ -1063,18 +1063,24 @@ func (c *cli) setConfig(key, value string) error {
 	if err := c.saveConfig(); err != nil {
 		return err
 	}
+	if c.asJSON {
+		jsonVal := value
+		out := map[string]any{
+			"scope":         "cli",
+			"key":           key,
+			"value":         jsonVal,
+			"token_cleared": tokenCleared,
+			"config_path":   filepath.Join(c.dir, "config.json"),
+		}
+		if key == "token" {
+			out["value"] = maskTokenJSON(value)
+			out["token_set"] = value != ""
+		}
+		return c.emitValue(out)
+	}
 	shown := value
 	if key == "token" {
 		shown = maskToken(value)
-	}
-	if c.asJSON {
-		return c.emitValue(map[string]any{
-			"scope":         "cli",
-			"key":           key,
-			"value":         shown,
-			"token_cleared": tokenCleared,
-			"config_path":   filepath.Join(c.dir, "config.json"),
-		})
 	}
 	fmt.Fprintf(c.out, "%s = %s\n", key, orDash(shown))
 	if tokenCleared {
@@ -1093,6 +1099,18 @@ func orDash(s string) string {
 func maskToken(t string) string {
 	if len(t) <= 12 {
 		return orDash(t)
+	}
+	return t[:12] + "…"
+}
+
+// maskTokenJSON masks tokens for JSON responses while preserving "" for unset
+// tokens (instead of text-display "-").
+func maskTokenJSON(t string) string {
+	if t == "" {
+		return ""
+	}
+	if len(t) <= 12 {
+		return t
 	}
 	return t[:12] + "…"
 }
