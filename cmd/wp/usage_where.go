@@ -58,19 +58,23 @@ func (p *whParts) add(o whParts) {
 
 // whCall is one deduplicated model call.
 type whCall struct {
-	session, kind, project string
-	file                   string
-	main                   bool
-	ts                     int64
-	model, trigger         string
-	blocks                 [][]string // the classes of each tool block
-	cmds                   [][]whCmd  // the commands of each tool block
-	sub                    string     // what kind of meta message woke the call
-	blockIDs               map[string]bool
-	ctx, size              int64
-	parts                  whParts
-	ships                  int  // wp ship commands the call ran
-	assumed                bool // no price is known for the model
+	session, sessionKey, kind, project string
+	file                               string
+	main                               bool
+	ts                                 int64
+	model, trigger                     string
+	blocks                             [][]string // the classes of each tool block
+	cmds                               [][]whCmd  // the commands of each tool block
+	sub                                string     // what kind of meta message woke the call
+	blockIDs                           map[string]bool
+	ctx, size                          int64
+	parts                              whParts
+	ships                              int  // wp ship commands the call ran
+	assumed                            bool // no price is known for the model
+}
+
+func whSessionKey(harness, id string) string {
+	return cmpStr(harness, "claude") + "\x00" + id
 }
 
 func (c *whCall) classes() []string {
@@ -557,10 +561,11 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 			dirName = filepath.Base(filepath.Dir(d))
 		}
 	}
-	ses := sc.sessions[f.Session]
+	skey := whSessionKey("claude", f.Session)
+	ses := sc.sessions[skey]
 	if ses == nil {
 		ses = &whSession{id: f.Session, harness: "claude", models: map[string]float64{}}
-		sc.sessions[f.Session] = ses
+		sc.sessions[skey] = ses
 	}
 	if ses.harness == "" {
 		ses.harness = "claude"
@@ -796,7 +801,7 @@ func (sc *whScan) assistant(l *rawLine, f usageFile, ses *whSession, line int, t
 	}
 	call := sc.calls[key]
 	if call == nil {
-		call = &whCall{session: f.Session, file: f.Path, kind: f.Kind, main: f.Main, ts: ts, trigger: trig, sub: sub, blockIDs: map[string]bool{}, project: ses.project}
+		call = &whCall{session: f.Session, sessionKey: whSessionKey("claude", f.Session), file: f.Path, kind: f.Kind, main: f.Main, ts: ts, trigger: trig, sub: sub, blockIDs: map[string]bool{}, project: ses.project}
 		if trig == "" {
 			call.trigger = "session start"
 		}
@@ -830,10 +835,11 @@ func (sc *whScan) assistant(l *rawLine, f usageFile, ses *whSession, line int, t
 // applyHarnessCall records one normalized call from a non-Claude harness
 // (Antigravity, Codex, OpenCode, Gemini CLI) into the whScan accumulator.
 func (sc *whScan) applyHarnessCall(hc harnessCall, prices []burnPrice) {
-	ses := sc.sessions[hc.Session]
+	skey := whSessionKey(hc.Harness, hc.Session)
+	ses := sc.sessions[skey]
 	if ses == nil {
 		ses = &whSession{id: hc.Session, harness: hc.Harness, models: map[string]float64{}}
-		sc.sessions[hc.Session] = ses
+		sc.sessions[skey] = ses
 	}
 	if ses.harness == "" {
 		ses.harness = hc.Harness
@@ -881,14 +887,15 @@ func (sc *whScan) applyHarnessCall(hc harnessCall, prices []burnPrice) {
 			trig = "session start"
 		}
 		call = &whCall{
-			session:  hc.Session,
-			file:     hc.File,
-			kind:     cmpStr(hc.Kind, "main"),
-			main:     hc.Main,
-			ts:       hc.TS,
-			trigger:  trig,
-			blockIDs: map[string]bool{},
-			project:  ses.project,
+			session:    hc.Session,
+			sessionKey: skey,
+			file:       hc.File,
+			kind:       cmpStr(hc.Kind, "main"),
+			main:       hc.Main,
+			ts:         hc.TS,
+			trigger:    trig,
+			blockIDs:   map[string]bool{},
+			project:    ses.project,
 		}
 		sc.calls[key] = call
 		sc.order = append(sc.order, call)
@@ -1078,7 +1085,7 @@ func (sc *whScan) report(top int) *whReport {
 	assumed := map[string]bool{}
 	sessSeen := map[string]bool{}
 	for _, c := range sc.order {
-		ses := sc.sessions[c.session]
+		ses := sc.sessions[c.sessionKey]
 		// a ship after --until is not yet a ship as far as this window goes
 		if c.main && c.ships > 0 && c.ts < sc.end && (ses.firstShip == 0 || c.ts < ses.firstShip) {
 			ses.firstShip = c.ts
@@ -1088,12 +1095,12 @@ func (sc *whScan) report(top int) *whReport {
 		if !sc.in(c.ts) {
 			continue
 		}
-		ses := sc.sessions[c.session]
+		ses := sc.sessions[c.sessionKey]
 		cost := c.parts.total()
 		r.Cost += cost
 		r.Calls++
 		r.Parts.add(c.parts)
-		sessSeen[c.session] = true
+		sessSeen[c.sessionKey] = true
 		ses.cost += cost
 		ses.calls++
 		if c.assumed {
@@ -1253,52 +1260,52 @@ func (sc *whScan) report(top int) *whReport {
 		if !c.main || !sc.in(c.ts) {
 			continue
 		}
-		s := sc.sessions[c.session]
+		s := sc.sessions[c.sessionKey]
 		if s.firstShip != 0 && c.ts > s.firstShip {
-			after[c.session] += c.parts.total()
+			after[c.sessionKey] += c.parts.total()
 		} else {
-			before[c.session] += c.parts.total()
+			before[c.sessionKey] += c.parts.total()
 		}
 	}
-	for id := range sessSeen {
-		s := sc.sessions[id]
+	for skey := range sessSeen {
+		s := sc.sessions[skey]
 		if s.mainCost == 0 {
 			continue
 		}
 		if s.firstShip == 0 {
 			r.Phase.NoShipSession++
-			r.Phase.NoShipCost += before[id]
+			r.Phase.NoShipCost += before[skey]
 			continue
 		}
 		r.Phase.Shipped++
 		r.Phase.Ships += s.ships
-		r.Phase.Before += before[id]
-		r.Phase.After += after[id]
-		r.Phase.Sessions = append(r.Phase.Sessions, whPhaseRow{Session: shortID(id), Project: s.project, Ships: s.ships, Before: before[id], After: after[id], FirstShipBeforeWindow: s.firstShip < sc.since})
+		r.Phase.Before += before[skey]
+		r.Phase.After += after[skey]
+		r.Phase.Sessions = append(r.Phase.Sessions, whPhaseRow{Session: shortID(s.id), Project: s.project, Ships: s.ships, Before: before[skey], After: after[skey], FirstShipBeforeWindow: s.firstShip < sc.since})
 		if s.firstShip < sc.since {
 			r.Phase.BeforeWindow++
 		}
 	}
 	sort.Slice(r.Phase.Sessions, func(i, j int) bool { return r.Phase.Sessions[i].After > r.Phase.Sessions[j].After })
 
-	var ids []string
-	for id := range sessSeen {
-		ids = append(ids, id)
+	var skeys []string
+	for skey := range sessSeen {
+		skeys = append(skeys, skey)
 	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, b := sc.sessions[ids[i]], sc.sessions[ids[j]]
+	sort.Slice(skeys, func(i, j int) bool {
+		a, b := sc.sessions[skeys[i]], sc.sessions[skeys[j]]
 		if a.cost != b.cost {
 			return a.cost > b.cost
 		}
-		return ids[i] < ids[j]
+		return skeys[i] < skeys[j]
 	})
-	r.Sessions = len(ids)
-	for i, id := range ids {
+	r.Sessions = len(skeys)
+	for i, skey := range skeys {
 		if top > 0 && i >= top {
 			break
 		}
-		s := sc.sessions[id]
-		row := whTopRow{Session: shortID(id), Harness: cmpStr(s.harness, "claude"), Project: s.project, Launch: s.launch, Cost: s.cost, Main: s.mainCost, Calls: s.calls, Ships: s.ships, Prompt: truncRunes(strings.Join(strings.Fields(s.prompt), " "), 100)}
+		s := sc.sessions[skey]
+		row := whTopRow{Session: shortID(s.id), Harness: cmpStr(s.harness, "claude"), Project: s.project, Launch: s.launch, Cost: s.cost, Main: s.mainCost, Calls: s.calls, Ships: s.ships, Prompt: truncRunes(strings.Join(strings.Fields(s.prompt), " "), 100)}
 		for m, cost := range s.models {
 			if row.Model == "" || cost > s.models[row.Model] || cost == s.models[row.Model] && m < row.Model {
 				row.Model = m

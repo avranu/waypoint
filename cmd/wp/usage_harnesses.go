@@ -59,16 +59,25 @@ type harnessToolCall struct {
 
 // resolveHarnessCost computes list-price USD parts for a harness call using one
 // shared policy across wp report usage (guardFallback=false) and --session
-// (guardFallback=true). A known/listed model price (including an explicit $0
-// row) always wins; CostHint is used only when the model has no listed price.
+// (guardFallback=true). An exact listed model price (including an explicit $0
+// row) always wins; CostHint beats guessed family/vendor fallbacks when present;
+// family-inherited matches report assumedAs in --session (matching burnTree.price).
 func resolveHarnessCost(prices []burnPrice, model string, in, out, cw5, cw1, cr int64, costHint float64, guardFallback bool) (parts whParts, assumed bool, assumedAs string) {
-	p, _, known, deleted := burnPriceLookup(prices, model)
-	if known {
+	p, exact, known, deleted := burnPriceLookup(prices, model)
+	if exact {
 		inUSD, outUSD, cw5USD, cw1USD, crUSD := p.costParts(model, in, out, cw5, cw1, cr)
 		return whParts{Input: inUSD, Output: outUSD, Write5m: cw5USD, Write1h: cw1USD, Read: crUSD}, false, ""
 	}
 	if !deleted && costHint > 0 {
 		return whParts{Input: costHint}, false, ""
+	}
+	if known {
+		inUSD, outUSD, cw5USD, cw1USD, crUSD := p.costParts(model, in, out, cw5, cw1, cr)
+		parts = whParts{Input: inUSD, Output: outUSD, Write5m: cw5USD, Write1h: cw1USD, Read: crUSD}
+		if guardFallback {
+			return parts, true, p.Model
+		}
+		return parts, false, ""
 	}
 	if guardFallback {
 		gp, basis := burnGuardPrice(prices, model)
@@ -137,27 +146,25 @@ func discoverReportUsageFiles(dir string, since time.Duration) ([]usageFile, err
 }
 
 func hasNonClaudeHarnessRoot(home string) bool {
-	if home != "" {
-		for _, root := range antigravityBrainRoots(home) {
-			if fi, err := os.Stat(root); err == nil && fi.IsDir() { // #nosec G703 -- local brain root
-				return true
-			}
+	for _, root := range antigravityBrainRoots(home) {
+		if fi, err := os.Stat(root); err == nil && fi.IsDir() { // #nosec G703 -- local brain root
+			return true
 		}
-		if root := codexHomeDir(home); root != "" {
-			for _, sub := range []string{"sessions", "archived_sessions"} {
-				if fi, err := os.Stat(filepath.Join(root, sub)); err == nil && fi.IsDir() { // #nosec G703 -- local CODEX_HOME
-					return true
-				}
-			}
-		}
-		if gdir := geminiCLIHomeDir(home); gdir != "" {
-			if fi, err := os.Stat(filepath.Join(gdir, "tmp")); err == nil && fi.IsDir() { // #nosec G703 -- local Gemini CLI dir
+	}
+	if root := codexHomeDir(home); root != "" {
+		for _, sub := range []string{"sessions", "archived_sessions"} {
+			if fi, err := os.Stat(filepath.Join(root, sub)); err == nil && fi.IsDir() { // #nosec G703 -- local CODEX_HOME
 				return true
 			}
 		}
 	}
+	if gdir := geminiCLIHomeDir(home); gdir != "" {
+		if fi, err := os.Stat(filepath.Join(gdir, "tmp")); err == nil && fi.IsDir() { // #nosec G703 -- local Gemini CLI dir
+			return true
+		}
+	}
 	if p := openCodeDBPath(); p != "" {
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 { // #nosec G703 -- local OpenCode DB
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- local OpenCode DB
 			return true
 		}
 	}
@@ -340,15 +347,23 @@ const (
 	openCodeSchemaV2
 )
 
-func detectOpenCodeSchema(db *sql.DB) openCodeSchema {
+func detectOpenCodeSchema(db *sql.DB) (openCodeSchema, error) {
 	var name string
-	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'`).Scan(&name); err == nil && name == "session_v2" {
-		return openCodeSchemaV2
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'`).Scan(&name)
+	if err == nil && name == "session_v2" {
+		return openCodeSchemaV2, nil
 	}
-	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='session'`).Scan(&name); err == nil && name == "session" {
-		return openCodeSchemaLegacy
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return openCodeSchemaNone, err
 	}
-	return openCodeSchemaNone
+	err = db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='session'`).Scan(&name)
+	if err == nil && name == "session" {
+		return openCodeSchemaLegacy, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return openCodeSchemaNone, err
+	}
+	return openCodeSchemaNone, nil
 }
 
 func openCodeSessionExists(dbPath, id string) bool {
@@ -365,7 +380,11 @@ func openCodeSessionExists(dbPath, id string) bool {
 	}
 	defer func() { _ = db.Close() }()
 	var got string
-	switch detectOpenCodeSchema(db) {
+	schema, err := detectOpenCodeSchema(db)
+	if err != nil {
+		return false
+	}
+	switch schema {
 	case openCodeSchemaV2:
 		return db.QueryRow(`SELECT id FROM session_v2 WHERE id = ? LIMIT 1`, id).Scan(&got) == nil && got == id
 	case openCodeSchemaLegacy:
@@ -698,28 +717,28 @@ func newestOpenCodeSessionAtCwd(dbPath, cleanCwd string) (string, time.Time) {
 	}
 	defer func() { _ = db.Close() }()
 	// Filter by directory in SQL (matching both exact and trailing-slash forms)
-	// and order by effective update timestamp across session + messages + parts,
-	// preferring top-level sessions over subagents.
+	// and pick the root session whose subtree (parent + descendants) has the
+	// freshest effective update timestamp across session + messages + parts.
+	schema, err := detectOpenCodeSchema(db)
+	if err != nil {
+		return "", time.Time{}
+	}
 	var rows *sql.Rows
-	switch detectOpenCodeSchema(db) {
+	switch schema {
 	case openCodeSchemaV2:
 		rows, err = db.Query(`SELECT s.id, coalesce(s.parent_id,''),
 				MAX(coalesce(s.time_updated,0), coalesce(s.time_created,0), coalesce(m.max_u,0), coalesce(p.max_u,0)) AS eff_updated
 			FROM session_v2 s
 			LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u FROM session_message GROUP BY session_id) m ON m.session_id = s.id
 			LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u FROM session_part GROUP BY session_id) p ON p.session_id = s.id
-			WHERE rtrim(coalesce(s.directory,''), '/') = rtrim(?, '/')
-			ORDER BY CASE WHEN coalesce(s.parent_id,'') = '' THEN 0 ELSE 1 END, eff_updated DESC
-			LIMIT 1`, cleanCwd)
+			WHERE rtrim(coalesce(s.directory,''), '/') = rtrim(?, '/')`, cleanCwd)
 	case openCodeSchemaLegacy:
 		rows, err = db.Query(`SELECT s.id, coalesce(s.parent_id,''),
 				MAX(coalesce(s.time_updated,0), coalesce(s.time_created,0), coalesce(m.max_u,0), coalesce(p.max_u,0)) AS eff_updated
 			FROM session s
 			LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u FROM message GROUP BY session_id) m ON m.session_id = s.id
 			LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u FROM part GROUP BY session_id) p ON p.session_id = s.id
-			WHERE rtrim(coalesce(s.directory,''), '/') = rtrim(?, '/')
-			ORDER BY CASE WHEN coalesce(s.parent_id,'') = '' THEN 0 ELSE 1 END, eff_updated DESC
-			LIMIT 1`, cleanCwd)
+			WHERE rtrim(coalesce(s.directory,''), '/') = rtrim(?, '/')`, cleanCwd)
 	default:
 		return "", time.Time{}
 	}
@@ -727,12 +746,46 @@ func newestOpenCodeSessionAtCwd(dbPath, cleanCwd string) (string, time.Time) {
 		return "", time.Time{}
 	}
 	defer func() { _ = rows.Close() }()
-	if rows.Next() {
+	type cwdRow struct {
+		parent string
+		ts     int64
+	}
+	byID := map[string]cwdRow{}
+	for rows.Next() {
 		var id, parent string
 		var ts int64
 		if rows.Scan(&id, &parent, &ts) == nil && id != "" {
-			return id, time.UnixMilli(ts)
+			byID[id] = cwdRow{parent: parent, ts: ts}
 		}
+	}
+	if len(byID) == 0 {
+		return "", time.Time{}
+	}
+	rootOf := func(id string) string {
+		cur := id
+		seen := map[string]bool{id: true}
+		for {
+			r, ok := byID[cur]
+			if !ok || r.parent == "" || seen[r.parent] {
+				return cur
+			}
+			if _, exists := byID[r.parent]; !exists {
+				return cur
+			}
+			seen[r.parent] = true
+			cur = r.parent
+		}
+	}
+	bestID := ""
+	var bestTS int64
+	for id, r := range byID {
+		root := rootOf(id)
+		if bestID == "" || r.ts > bestTS || (r.ts == bestTS && root < bestID) {
+			bestID, bestTS = root, r.ts
+		}
+	}
+	if bestID != "" {
+		return bestID, time.UnixMilli(bestTS)
 	}
 	return "", time.Time{}
 }
@@ -1471,7 +1524,7 @@ func normalizeGeminiToolCall(callID, name string, args json.RawMessage, status s
 	return harnessToolCall{CallID: callID, Name: cn, Input: normIn, Outcome: out}
 }
 
-const maxGeminiJSONBytes = 128 << 20
+var maxGeminiJSONBytes int64 = 128 << 20
 
 func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 	sessID := f.Session
@@ -1480,12 +1533,112 @@ func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 		cwd = geminiProjectRoot(filepath.Dir(filepath.Dir(f.Path)))
 	}
 
-	var msgs []geminiCLIMsg
 	var topTokens *geminiCLITokens
 	var topModel, topTS string
 
+	prompt := ""
+	trig := ""
+	lastTool := ""
+	var at int64
+	emitted := 0
+	msgIdx := 0
+	processMsg := func(m geminiCLIMsg) {
+		i := msgIdx
+		msgIdx++
+		ts := parseTS(m.Timestamp)
+		if ts == 0 {
+			ts = at
+		}
+		at = ts
+		role := strings.ToLower(cmpStr(m.Type, m.Role))
+		if role == "user" {
+			if text := strings.TrimSpace(codexContentText(m.Content)); text != "" && prompt == "" {
+				prompt = text
+			}
+			trig = "typed prompt"
+			lastTool = ""
+			return
+		}
+		if role == "error" {
+			if text := strings.TrimSpace(codexContentText(m.Content)); text != "" {
+				emit(harnessCall{
+					Session: sessID, AgentID: "main", Kind: "main", Main: true,
+					Harness: "gemini-cli", File: f.Path, Cwd: cwd, TS: ts, Error: text,
+				})
+			}
+			trig = ""
+			lastTool = ""
+			return
+		}
+		if m.Tokens == nil {
+			trig = ""
+			lastTool = ""
+			return
+		}
+		tok := *m.Tokens
+		cached := min(max(tok.Cached, 0), max(tok.Input, 0))
+		uncachedIn := max(tok.Input-cached, 0) + max(tok.Tool, 0)
+		outTok := geminiOutputTokens(tok)
+		if uncachedIn+cached+outTok == 0 {
+			return
+		}
+		model := cleanModel(cmpStr(m.Model, topModel))
+		if model == "" {
+			// Avoid "gemini" / "gemini-*", which burnFallbackAliases/burnVendors map to Gemini pricing.
+			model = "unknown"
+		}
+		tools := make([]harnessToolCall, 0, len(m.ToolCalls))
+		for _, tc := range m.ToolCalls {
+			if tc.Name != "" {
+				tools = append(tools, normalizeGeminiToolCall(tc.ID, tc.Name, tc.Args, tc.Status))
+			}
+		}
+		callTrig := trig
+		if callTrig == "" {
+			if lastTool != "" {
+				callTrig = "tool result: " + lastTool
+			} else {
+				callTrig = "session start"
+			}
+		}
+		msgKey := m.ID
+		if msgKey == "" {
+			msgKey = fmt.Sprintf("msg-%d", i)
+		}
+		if sessID == "" {
+			stem := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(f.Path), ".jsonl"), ".json")
+			sessID = sanitizeTranscriptSession(stem)
+		}
+		emit(harnessCall{
+			Key:     fmt.Sprintf("%s\x00gemini-%s", f.Path, msgKey),
+			Session: sessID,
+			AgentID: "main",
+			Kind:    "main",
+			Main:    true,
+			Harness: "gemini-cli",
+			File:    f.Path,
+			Cwd:     cwd,
+			Prompt:  prompt,
+			TS:      ts,
+			Model:   model,
+			Input:   uncachedIn,
+			Output:  outTok,
+			CR:      cached,
+			Trigger: callTrig,
+			Tools:   tools,
+		})
+		emitted++
+		if len(tools) > 0 {
+			lastTool = tools[len(tools)-1].Name
+			trig = ""
+		} else {
+			lastTool = ""
+			trig = "continuation"
+		}
+	}
+
 	if strings.HasSuffix(f.Path, ".jsonl") {
-		// Stream JSONL line by line without loading the entire file at once.
+		// Stream JSONL line by line in O(1) memory without buffering the whole file.
 		fh, err := openTranscriptFile(f.Path)
 		if err != nil {
 			return err
@@ -1523,7 +1676,7 @@ func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 				}
 				var m geminiCLIMsg
 				if json.Unmarshal(trimmed, &m) == nil && (m.Type != "" || m.Role != "" || m.Tokens != nil) {
-					msgs = append(msgs, m)
+					processMsg(m)
 				}
 			}
 			if errors.Is(rerr, io.EOF) {
@@ -1543,7 +1696,7 @@ func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 		if err != nil {
 			return err
 		}
-		if len(b) > maxGeminiJSONBytes {
+		if int64(len(b)) > maxGeminiJSONBytes {
 			return fmt.Errorf("gemini transcript %s exceeds %d bytes", f.Path, maxGeminiJSONBytes)
 		}
 		trimmed := bytes.TrimSpace(b)
@@ -1569,108 +1722,17 @@ func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 		if c := cmpStr(doc.ProjectRoot, doc.Cwd); c != "" {
 			cwd = c
 		}
-		msgs = doc.Messages
 		topTokens = doc.Tokens
 		topModel = doc.Model
 		topTS = cmpStr(doc.LastUpdated, doc.StartTime)
+		for _, m := range doc.Messages {
+			processMsg(m)
+		}
 	}
 
 	if sessID == "" {
 		stem := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(f.Path), ".jsonl"), ".json")
 		sessID = sanitizeTranscriptSession(stem)
-	}
-	prompt := ""
-	trig := ""
-	lastTool := ""
-	var at int64
-	emitted := 0
-	for i, m := range msgs {
-		ts := parseTS(m.Timestamp)
-		if ts == 0 {
-			ts = at
-		}
-		at = ts
-		role := strings.ToLower(cmpStr(m.Type, m.Role))
-		if role == "user" {
-			if text := strings.TrimSpace(codexContentText(m.Content)); text != "" && prompt == "" {
-				prompt = text
-			}
-			trig = "typed prompt"
-			lastTool = ""
-			continue
-		}
-		if role == "error" {
-			if text := strings.TrimSpace(codexContentText(m.Content)); text != "" {
-				emit(harnessCall{
-					Session: sessID, AgentID: "main", Kind: "main", Main: true,
-					Harness: "gemini-cli", File: f.Path, Cwd: cwd, TS: ts, Error: text,
-				})
-			}
-			trig = ""
-			lastTool = ""
-			continue
-		}
-		if m.Tokens == nil {
-			trig = ""
-			lastTool = ""
-			continue
-		}
-		tok := *m.Tokens
-		cached := min(max(tok.Cached, 0), max(tok.Input, 0))
-		uncachedIn := max(tok.Input-cached, 0) + max(tok.Tool, 0)
-		outTok := geminiOutputTokens(tok)
-		if uncachedIn+cached+outTok == 0 {
-			continue
-		}
-		model := cleanModel(cmpStr(m.Model, topModel))
-		if model == "" {
-			// Avoid "gemini" / "gemini-*", which burnFallbackAliases/burnVendors map to Gemini pricing.
-			model = "unknown"
-		}
-		tools := make([]harnessToolCall, 0, len(m.ToolCalls))
-		for _, tc := range m.ToolCalls {
-			if tc.Name != "" {
-				tools = append(tools, normalizeGeminiToolCall(tc.ID, tc.Name, tc.Args, tc.Status))
-			}
-		}
-		callTrig := trig
-		if callTrig == "" {
-			if lastTool != "" {
-				callTrig = "tool result: " + lastTool
-			} else {
-				callTrig = "session start"
-			}
-		}
-		msgKey := m.ID
-		if msgKey == "" {
-			msgKey = fmt.Sprintf("msg-%d", i)
-		}
-		emit(harnessCall{
-			Key:     fmt.Sprintf("%s\x00gemini-%s", f.Path, msgKey),
-			Session: sessID,
-			AgentID: "main",
-			Kind:    "main",
-			Main:    true,
-			Harness: "gemini-cli",
-			File:    f.Path,
-			Cwd:     cwd,
-			Prompt:  prompt,
-			TS:      ts,
-			Model:   model,
-			Input:   uncachedIn,
-			Output:  outTok,
-			CR:      cached,
-			Trigger: callTrig,
-			Tools:   tools,
-		})
-		emitted++
-		if len(tools) > 0 {
-			lastTool = tools[len(tools)-1].Name
-			trig = ""
-		} else {
-			lastTool = ""
-			trig = "continuation"
-		}
 	}
 
 	// Fallback for summary-only headless JSON with top-level tokens.
@@ -1894,7 +1956,10 @@ func parseOpenCodeDB(dbPath, onlySession string, sinceMS int64, emit func(harnes
 	}
 	defer func() { _ = db.Close() }()
 
-	schema := detectOpenCodeSchema(db)
+	schema, err := detectOpenCodeSchema(db)
+	if err != nil {
+		return err
+	}
 	if schema == openCodeSchemaNone {
 		return nil
 	}

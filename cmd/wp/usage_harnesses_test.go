@@ -611,3 +611,293 @@ func TestReportUsageAdversarialEdgeCases(t *testing.T) {
 		t.Fatalf("path-traversal childID was not rejected: %+v", subs)
 	}
 }
+
+func TestReportUsagePanelBoundariesAndErrors(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-10 * time.Minute)
+	tsStr := ts.Format(time.RFC3339)
+
+	// 1. All harness roots missing -> explicit error; empty non-Claude root present -> clean 0-call report.
+	t.Run("missing_vs_empty_harness_roots", func(t *testing.T) {
+		home := t.TempDir()
+		isolateHarnessEnv(t, home)
+		var out bytes.Buffer
+		c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+		if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err == nil || !strings.Contains(err.Error(), "no local transcripts found") {
+			t.Fatalf("all-missing roots err = %v, want 'no local transcripts found'", err)
+		}
+		if err := os.MkdirAll(filepath.Join(home, ".codex", "sessions"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+			t.Fatalf("empty non-Claude root failed: %v", err)
+		}
+		var rep whReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.Calls != 0 || rep.Sessions != 0 {
+			t.Fatalf("empty non-Claude root report = %+v, want 0 calls / 0 sessions", rep)
+		}
+	})
+
+	// 2. Codex reasoning heuristic (excluded vs included vs output=0) and decreasing cumulative reset.
+	t.Run("codex_reasoning_and_reset_totals", func(t *testing.T) {
+		home := t.TempDir()
+		isolateHarnessEnv(t, home)
+		p := filepath.Join(home, ".codex", "sessions", "2026", "12", "25", "rollout-reset-cx2.jsonl")
+		whWrite(t, p, strings.Join([]string{
+			`{"timestamp":"` + tsStr + `","type":"session_meta","payload":{"id":"cx2","cwd":"/work/cx2"}}`,
+			`{"timestamp":"` + tsStr + `","type":"turn_context","payload":{"cwd":"/work/cx2","model":"gpt-oss-120b"}}`,
+			// Call 1: total == in + out + reasoning -> reasoning excluded from output -> billable out = 1000 + 500 = 1500.
+			`{"timestamp":"` + tsStr + `","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"cached_input_tokens":0,"output_tokens":1000,"reasoning_output_tokens":500,"total_tokens":101500}}}}`,
+			// Call 2: decreasing total (counter reset) without last_token_usage, with output=0 & reasoning=2000 -> billable out = 2000.
+			`{"timestamp":"` + ts.Add(time.Minute).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50000,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":2000,"total_tokens":52000}}}}`,
+			// Call 3: monotonic advance with reasoning already included in output (total == in + out) -> delta in=50k, out=1000 (not 1400).
+			`{"timestamp":"` + ts.Add(2*time.Minute).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"cached_input_tokens":0,"output_tokens":1000,"reasoning_output_tokens":2400,"total_tokens":101000}}}}`,
+		}, "\n")+"\n")
+		var out bytes.Buffer
+		c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+		if err := cmdReportUsage(c, []string{"--session", "cx2", "--json"}); err != nil {
+			t.Fatalf("codex reset burn failed: %v", err)
+		}
+		var rep burnReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		// gpt-oss-120b (0.2/0.8 per 1M):
+		//   Call 1: in=100k ($0.02), out=1.5k ($0.0012) = $0.0212
+		//   Call 2: in=50k ($0.01), out=2k ($0.0016) = $0.0116
+		//   Call 3: in=50k ($0.01), out=1k ($0.0008) = $0.0108
+		// Total = $0.0436
+		if rep.Calls != 3 || math.Abs(rep.Cost-0.0436) > 1e-6 {
+			t.Fatalf("codex reset/reasoning burn: calls=%d cost=%.6f, want 3 / 0.0436", rep.Calls, rep.Cost)
+		}
+	})
+
+	// 3. Gemini CLI error paths (malformed, empty, oversized) and summary-only fallback vs message tokens.
+	t.Run("gemini_errors_and_summary_fallback", func(t *testing.T) {
+		home := t.TempDir()
+		isolateHarnessEnv(t, home)
+		chats := filepath.Join(home, ".gemini", "tmp", "proj1", "chats")
+		badPath := filepath.Join(chats, "session-bad.json")
+		whWrite(t, badPath, `{not valid json`)
+		emptyPath := filepath.Join(chats, "session-empty.json")
+		whWrite(t, emptyPath, "   \n")
+		// Summary-only headless JSON: fires fallback once.
+		sumPath := filepath.Join(chats, "session-sum.json")
+		whWrite(t, sumPath, `{"sessionId":"gem-sum","lastUpdated":"`+tsStr+`","model":"gemini-3.8-flash","tokens":{"input":100000,"cached":0,"output":2000,"thoughts":0,"total":102000}}`)
+		// Both messages AND top-level tokens: must NOT double-count top-level tokens.
+		bothPath := filepath.Join(chats, "session-both.json")
+		whWrite(t, bothPath, `{"sessionId":"gem-both","lastUpdated":"`+tsStr+`","model":"gemini-3.8-flash","tokens":{"input":100000,"cached":0,"output":2000,"total":102000},"messages":[{"id":"m1","timestamp":"`+tsStr+`","type":"gemini","model":"gemini-3.8-flash","tokens":{"input":100000,"cached":0,"output":2000,"total":102000}}]}`)
+
+		var out bytes.Buffer
+		c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+		if err := cmdReportUsage(c, []string{"--session", badPath, "--json"}); err == nil {
+			t.Fatal("malformed Gemini JSON should error in --session")
+		}
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--session", emptyPath, "--json"}); err != nil {
+			t.Fatalf("empty Gemini JSON should not error: %v", err)
+		}
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--session", sumPath, "--json"}); err != nil {
+			t.Fatalf("summary-only Gemini JSON failed: %v", err)
+		}
+		var sumRep burnReport
+		if err := json.Unmarshal(out.Bytes(), &sumRep); err != nil {
+			t.Fatal(err)
+		}
+		// gemini-3.8-flash (0.3/2.5): 100k in ($0.03) + 2k out ($0.005) = $0.035
+		if sumRep.Calls != 1 || math.Abs(sumRep.Cost-0.035) > 1e-6 {
+			t.Fatalf("summary-only Gemini burn: calls=%d cost=%.6f, want 1 / 0.035", sumRep.Calls, sumRep.Cost)
+		}
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--session", bothPath, "--json"}); err != nil {
+			t.Fatalf("messages+summary Gemini JSON failed: %v", err)
+		}
+		var bothRep burnReport
+		if err := json.Unmarshal(out.Bytes(), &bothRep); err != nil {
+			t.Fatal(err)
+		}
+		if bothRep.Calls != 1 || math.Abs(bothRep.Cost-0.035) > 1e-6 {
+			t.Fatalf("messages+summary Gemini double-counted: calls=%d cost=%.6f, want 1 / 0.035", bothRep.Calls, bothRep.Cost)
+		}
+
+		// Window scan reports malformed JSON in unreadable_files while still counting valid ones.
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+			t.Fatalf("window scan with malformed Gemini JSON failed: %v", err)
+		}
+		var wh whReport
+		if err := json.Unmarshal(out.Bytes(), &wh); err != nil {
+			t.Fatal(err)
+		}
+		if wh.NotKnown.UnreadableCnt != 1 || wh.Calls != 2 {
+			t.Fatalf("window scan malformed Gemini: unreadable=%d calls=%d, want 1 / 2", wh.NotKnown.UnreadableCnt, wh.Calls)
+		}
+
+		// Oversized Gemini JSON file returns explicit exceeds-bytes error.
+		oldMax := maxGeminiJSONBytes
+		maxGeminiJSONBytes = 32
+		t.Cleanup(func() { maxGeminiJSONBytes = oldMax })
+		if err := cmdReportUsage(c, []string{"--session", sumPath, "--json"}); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("oversized Gemini JSON err = %v, want exceeds error", err)
+		}
+	})
+
+	// 4. Legacy OpenCode ref non-SQLite rejection + newestHarnessSessionAtCwd 64-file Codex cap and early-break.
+	t.Run("opencode_legacy_ref_and_codex_cwd_cap", func(t *testing.T) {
+		home := t.TempDir()
+		isolateHarnessEnv(t, home)
+
+		notDB := filepath.Join(t.TempDir(), "fake.db")
+		whWrite(t, notDB, "plain text not sqlite")
+		if _, _, ok := parseOpenCodeSessionRef(notDB + "#ses_1"); ok {
+			t.Fatal("parseOpenCodeSessionRef accepted non-SQLite legacy ref")
+		}
+		realDB := writeTestOpenCodeV2Fixture(t, home, "ses_real", "ses_real_sub", "/work/ocref", ts)
+		if p, sid, ok := parseOpenCodeSessionRef(realDB + "#ses_real"); !ok || p != realDB || sid != "ses_real" {
+			t.Fatalf("parseOpenCodeSessionRef(real sqlite) = (%q, %q, %v)", p, sid, ok)
+		}
+
+		// Create 65 newer unrelated Codex files and 1 older target Codex file (66th):
+		// the 64-file bound must stop before reading the 66th file.
+		oldTarget := filepath.Join(home, ".codex", "sessions", "2026", "12", "25", "rollout-target.jsonl")
+		whWrite(t, oldTarget, `{"timestamp":"`+tsStr+`","type":"session_meta","payload":{"id":"cx-old","cwd":"/work/capped"}}`+"\n")
+		oldTime := now.Add(-3 * time.Hour)
+		_ = os.Chtimes(oldTarget, oldTime, oldTime)
+		for i := range 65 {
+			fp := filepath.Join(home, ".codex", "sessions", "2026", "12", "25", "rollout-other-"+jsonInt(int64(i))+".jsonl")
+			whWrite(t, fp, `{"timestamp":"`+tsStr+`","type":"session_meta","payload":{"id":"cx-o","cwd":"/work/other"}}`+"\n")
+			mt := now.Add(-time.Duration(i+1) * time.Minute)
+			_ = os.Chtimes(fp, mt, mt)
+		}
+		if got := newestHarnessSessionAtCwd("/work/capped"); got != "" {
+			t.Fatalf("66th Codex file should be past 64-file cap, got %q", got)
+		}
+
+		// Early break: a newer Claude transcript for /work/race wins over an older Codex transcript.
+		raceCwd := "/work/race"
+		cxRace := filepath.Join(home, ".codex", "sessions", "2026", "12", "25", "rollout-race.jsonl")
+		whWrite(t, cxRace, `{"timestamp":"`+tsStr+`","type":"session_meta","payload":{"id":"cx-race","cwd":"`+raceCwd+`"}}`+"\n")
+		_ = os.Chtimes(cxRace, now.Add(-30*time.Minute), now.Add(-30*time.Minute))
+		clRace := filepath.Join(home, ".claude", "projects", projectDirName(raceCwd), "cl-race.jsonl")
+		whWrite(t, clRace, `{"type":"user","timestamp":"`+tsStr+`","cwd":"`+raceCwd+`","message":{"role":"user","content":"hi"}}`+"\n")
+		_ = os.Chtimes(clRace, now.Add(-1*time.Minute), now.Add(-1*time.Minute))
+		if got := newestHarnessSessionAtCwd(raceCwd); got != clRace {
+			t.Fatalf("newestHarnessSessionAtCwd(%s) = %q, want newer Claude %q", raceCwd, got, clRace)
+		}
+	})
+
+	// 5. Post-fix review regressions: family-inherited CostHint + assumed_prices, fresh OpenCode
+	//    subagent subtree under stale parent, cross-harness session ID collision, zero-byte
+	//    OpenCode DB clean 0-call report, and corrupt OpenCode DB surfaced as unreadable.
+	t.Run("review_round2_regressions", func(t *testing.T) {
+		home := t.TempDir()
+		isolateHarnessEnv(t, home)
+
+		// (a) Zero-byte OpenCode DB counts as initialized harness root -> clean 0-call report.
+		zeroDB := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+		whWrite(t, zeroDB, "")
+		var out bytes.Buffer
+		c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+		if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+			t.Fatalf("zero-byte OpenCode DB should not error: %v", err)
+		}
+
+		// (b) Corrupt OpenCode DB (SQLite header + garbage) surfaces in unreadable_files.
+		whWrite(t, zeroDB, "SQLite format 3\x00corrupt-garbage-bytes")
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+			t.Fatalf("window scan on corrupt OpenCode DB failed: %v", err)
+		}
+		var corruptRep whReport
+		if err := json.Unmarshal(out.Bytes(), &corruptRep); err != nil {
+			t.Fatal(err)
+		}
+		if corruptRep.NotKnown.UnreadableCnt != 1 {
+			t.Fatalf("corrupt OpenCode DB unreadable_count = %d, want 1", corruptRep.NotKnown.UnreadableCnt)
+		}
+
+		// (c) Family-inherited model (claude-opus-5-6 -> claude-opus-5-5):
+		//     - with CostHint=9.99: honors recorded $9.99 (assumed=[]),
+		//     - with CostHint=0: uses family price and reports assumed_prices in --session.
+		//     Also fresh subagent under stale parent wins newestHarnessSessionAtCwd.
+		_ = os.Remove(zeroDB)
+		db, err := sql.Open("sqlite", zeroDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{
+			`CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text, parent_id text, slug text, directory text, title text, version text, agent text, model text, cost real DEFAULT 0, tokens_input integer DEFAULT 0, tokens_output integer DEFAULT 0, tokens_reasoning integer DEFAULT 0, tokens_cache_read integer DEFAULT 0, tokens_cache_write integer DEFAULT 0, time_created integer, time_updated integer)`,
+			`CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, seq integer, time_created integer, time_updated integer, data text)`,
+			`CREATE TABLE session_part (message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text)`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t1h := now.Add(-1 * time.Hour).UnixMilli()
+		t3d := now.Add(-72 * time.Hour).UnixMilli()
+		t1m := now.Add(-1 * time.Minute).UnixMilli()
+		_, _ = db.Exec(`INSERT INTO session_v2 (id, parent_id, directory, title, time_created, time_updated) VALUES ('ses_A', '', '/work/subfresh', 'A', ?, ?)`, t1h, t1h)
+		_, _ = db.Exec(`INSERT INTO session_v2 (id, parent_id, directory, title, time_created, time_updated) VALUES ('ses_B', '', '/work/subfresh', 'B', ?, ?)`, t3d, t3d)
+		_, _ = db.Exec(`INSERT INTO session_v2 (id, parent_id, directory, title, time_created, time_updated) VALUES ('ses_Bsub', 'ses_B', '/work/subfresh', 'Bsub', ?, ?)`, t1m, t1m)
+		_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_hint', 'ses_A', 'assistant', 1, ?, ?, '{"model":{"id":"claude-opus-5-6","providerID":"anthropic"},"cost":9.99,"tokens":{"input":100000,"output":1000,"reasoning":0,"cache":{"read":0,"write":0}}}')`, t1h, t1h)
+		_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_fam', 'ses_Bsub', 'assistant', 1, ?, ?, '{"model":{"id":"claude-opus-5-6","providerID":"anthropic"},"cost":0,"tokens":{"input":100000,"output":1000,"reasoning":0,"cache":{"read":0,"write":0}}}')`, t1m, t1m)
+		_ = db.Close()
+
+		// Fresh subagent under stale parent -> root ses_B wins.
+		if got := newestHarnessSessionAtCwd("/work/subfresh"); !strings.HasSuffix(got, "#ses_B") {
+			t.Fatalf("newestHarnessSessionAtCwd(/work/subfresh) = %q, want #ses_B", got)
+		}
+		// ses_A with CostHint=9.99 on unlisted family version uses $9.99.
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--session", "ses_A", "--json"}); err != nil {
+			t.Fatal(err)
+		}
+		var hintBurn burnReport
+		if err := json.Unmarshal(out.Bytes(), &hintBurn); err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(hintBurn.Cost-9.99) > 1e-6 || len(hintBurn.AssumedPrices) != 0 {
+			t.Fatalf("family CostHint burn = %+v, want $9.99 with no assumed_prices", hintBurn)
+		}
+		// ses_B with CostHint=0 on claude-opus-5-6 uses family price AND reports assumed_prices.
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--session", "ses_B", "--json"}); err != nil {
+			t.Fatal(err)
+		}
+		var famBurn burnReport
+		if err := json.Unmarshal(out.Bytes(), &famBurn); err != nil {
+			t.Fatal(err)
+		}
+		if len(famBurn.AssumedPrices) != 1 || !strings.Contains(famBurn.AssumedPrices[0], "claude-opus-5-6 as claude-opus-5-5") {
+			t.Fatalf("family burn missing assumed_prices: %+v", famBurn)
+		}
+
+		// (d) Cross-harness session-ID collision ("dup1" in both Claude and Codex) stays 2 separate sessions.
+		var w whLines
+		w.user(tsStr, "claude dup")
+		w.call(tsStr, "dm1", "dr1", "claude-sonnet-5-5", 1000)
+		whWrite(t, filepath.Join(home, ".claude", "projects", "-work-cl", "dup1.jsonl"), w.b.String())
+		writeTestCodexFixture(t, home, "dup1", "/work/cx", ts)
+		out.Reset()
+		if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+			t.Fatal(err)
+		}
+		var dupRep whReport
+		if err := json.Unmarshal(out.Bytes(), &dupRep); err != nil {
+			t.Fatal(err)
+		}
+		gotH := map[string]whGroupRow{}
+		for _, h := range dupRep.Harnesses {
+			gotH[h.Name] = h
+		}
+		if gotH["claude"].Sessions != 1 || gotH["codex"].Sessions != 1 {
+			t.Fatalf("cross-harness session ID collision merged sessions: %+v", dupRep.Harnesses)
+		}
+	})
+}
