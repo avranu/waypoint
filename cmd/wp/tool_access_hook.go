@@ -171,8 +171,11 @@ func (c *cli) callingModel(in hookEventInput) (model, effort string) {
 			if cliName == "claude" {
 				read = harnessSessionModel
 			}
-			if m, e := read(cliName, in.SessionID, in.TranscriptPath); model == "" || m == model {
-				model, effort = m, cmpStr(effort, e)
+			// Antigravity's calls name the model without its effort
+			// ("gemini-4-neon"); its transcript has both.
+			m, e := read(cliName, in.SessionID, in.TranscriptPath)
+			if same, full := sameObservedModel(model, m); same || model == "" {
+				model, effort = full, cmpStr(effort, e)
 			}
 		}
 		return model, effort
@@ -849,6 +852,9 @@ func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
 			if s := toolAccessCmd.sub(words[1]); s != nil && s.name != "show" && s.name != "check" {
 				return accessTamper("wp " + firstWords(words, 3))
 			}
+		} else if len(words) > 1 && findCommand(words[0]) == hookCmd && slices.ContainsFunc(words[1:], func(a string) bool { return setsBoolFlag(a, "uninstall") }) {
+			// Without the hooks nothing applies the policy.
+			return accessTamper("wp " + firstWords(words, 3))
 		}
 	}
 	if !onlyReads(name, args) {

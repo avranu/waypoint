@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -206,13 +207,13 @@ func TestToolAccessOtherToolsAndCustomOnes(t *testing.T) {
 func TestToolAccessIsOnlyAPersonsToChange(t *testing.T) {
 	h := newAccessHook(t)
 	file := filepath.Join(h.c.dir, toolAccessFile)
-	for _, cmd := range []string{"wp tool-access set ssh sonnet any", "wp tool-access reset ssh", "rm " + file, "echo {} > " + file, "sed -i s/never/any/ " + file,
+	for _, cmd := range []string{"wp tool-access set ssh sonnet any", "wp tool-access reset ssh", "wp hook claude --uninstall", "wp hook all -uninstall=true", "rm " + file, "echo {} > " + file, "sed -i s/never/any/ " + file,
 		"cd " + h.c.dir + " && rm " + toolAccessFile, "cp x " + file, "echo x | tee " + file, "sudo rm " + file, "rm $X/" + toolAccessFile} {
 		if out := h.bash("claude-opus-5-6", "max", cmd); !strings.Contains(out, deny) {
 			t.Errorf("allowed: %s", cmd)
 		}
 	}
-	for _, cmd := range []string{"wp tool-access", "wp tool-access show ssh", "wp tool-access check opus", "cat " + file} {
+	for _, cmd := range []string{"wp tool-access", "wp tool-access show ssh", "wp tool-access check opus", "wp hook claude", "cat " + file} {
 		if out := h.bash("claude-opus-5-6", "max", cmd); out != "" {
 			t.Errorf("refused: %s: %s", cmd, out)
 		}
@@ -649,5 +650,43 @@ func TestToolAccessShowRestoresDamagedPolicy(t *testing.T) {
 	}
 	if out := h.bash("claude-sonnet-5-6", "high", "ssh web1"); !strings.Contains(out, deny) {
 		t.Errorf("after wp tool-access show, sonnet ssh allowed: %q", out)
+	}
+}
+
+// Antigravity names the model without its effort in each call; the effort is
+// in its transcript.
+func TestToolAccessAntigravityEffortFromTranscript(t *testing.T) {
+	h := newAccessHook(t)
+	for _, task := range []string{"", "WP-1"} {
+		t.Setenv("WP_TASK", task)
+		for i, tc := range []struct {
+			wire       string
+			transcript []string
+			allowed    bool
+		}{
+			{"gemini-4-neon", []string{"gemini-4-neon-high"}, true},
+			{"gemini-4-neon", []string{"gemini-4-neon-medium"}, true},
+			{"gemini-4-neon", []string{"gemini-4-neon-low"}, false},
+			{"gemini-4-neon", []string{"gemini-4-neon-high", "gemini-4-neon-low"}, false},
+			{"gemini-4-neon-low", []string{"gemini-4-neon-high"}, false},
+			{"gemini-3.8-flash", []string{"gemini-4-neon-high"}, false},
+			{"deepseek-v4", []string{"gemini-4-neon-high"}, false},
+			{"gemini-4-neon", nil, false},
+			{"auto", []string{"gemini-4-neon-high"}, true},
+			{"", []string{"gemini-4-neon-high"}, true},
+		} {
+			conv := fmt.Sprintf("aaaa1111-1111-4111-8111-%012d", i)
+			payload, _ := json.Marshal(map[string]any{
+				"conversationId": conv, "workspacePaths": []string{h.repo}, "cwd": h.repo,
+				"transcriptPath": writeAgyTranscript(t, t.TempDir(), conv, tc.transcript...),
+				"hookEventName":  "PreToolUse", "modelName": tc.wire,
+				"toolCall": map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "ssh web1.example uptime"}},
+			})
+			var out bytes.Buffer
+			hookRun(h.c, harness.ByName("antigravity"), harness.KindPreTool, bytes.NewReader(payload), &out, false)
+			if denied := strings.Contains(out.String(), `"decision":"deny"`); denied == tc.allowed {
+				t.Errorf("WP_TASK=%q call %q, transcript %v: allowed = %v, want %v: %s", task, tc.wire, tc.transcript, !denied, tc.allowed, out.String())
+			}
+		}
 	}
 }

@@ -227,7 +227,7 @@ function ModelRow({
     <li className="flex items-center gap-2 px-4 py-2">
       <span
         className={clsx(
-          'min-w-0 flex-1 truncate text-[13px]',
+          'min-w-0 flex-1 break-words text-[13px]',
           row.inherited ? 'text-muted' : 'text-fg',
         )}
       >
