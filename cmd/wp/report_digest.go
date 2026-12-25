@@ -51,6 +51,7 @@ const (
 	digestLowDiskGiB      = 10
 	digestLineMaxRunes    = 240
 	digestMaxRequestPages = 20
+	digestMaxPullsCap     = 300 // matches internal/core.maxPRList
 )
 
 var digestDigitsRE = regexp.MustCompile(`\d+`)
@@ -384,7 +385,11 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	if prErr != nil {
 		unavailable = append(unavailable, "pulls: "+compactErr(prErr))
 	} else {
-		statusParts = append(statusParts, fmt.Sprintf("PRs: %d open, %d CI failed", prTotal, len(prItems)))
+		prCountLabel := strconv.Itoa(prTotal)
+		if len(prTruncatedMsgs) > 0 {
+			prCountLabel += "+"
+		}
+		statusParts = append(statusParts, fmt.Sprintf("PRs: %s open, %d CI failed", prCountLabel, len(prItems)))
 		sets["prs"] = prItems
 		if len(prTruncatedMsgs) > 0 {
 			partialHeadings["prs"] = true
@@ -646,6 +651,12 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 				scopeLabel = proj
 			}
 			truncated = append(truncated, fmt.Sprintf("pulls (%s) truncated: showing %d of %d open PRs", scopeLabel, len(d.Pulls), d.Totals.OpenNow))
+		} else if len(d.Pulls) >= digestMaxPullsCap {
+			scopeLabel := "all"
+			if proj != "" {
+				scopeLabel = proj
+			}
+			truncated = append(truncated, fmt.Sprintf("pulls (%s) hit server cap (%d): older open PRs may be omitted", scopeLabel, digestMaxPullsCap))
 		}
 		for _, p := range d.Pulls {
 			if p.Repo != "" {

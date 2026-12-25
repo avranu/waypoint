@@ -350,7 +350,7 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 		mu          sync.Mutex
 		apStatus    = http.StatusOK
 		quotaPaused = ""
-		pullsTotal  = 0
+		pullsCount  = 0
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -413,9 +413,20 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 				},
 			})
 		case "/api/v1/pulls":
+			pulls := make([]map[string]any, 0, pullsCount)
+			for i := 1; i <= pullsCount; i++ {
+				pulls = append(pulls, map[string]any{
+					"repo":   "Jess/empty",
+					"number": i,
+					"state":  "open",
+					"title":  fmt.Sprintf("PR %d", i),
+					"ci":     "passed",
+				})
+			}
+			// Match production ListPullRequests: totals.open_now is counted from the capped slice (<= 300).
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"pulls":  []any{},
-				"totals": map[string]any{"open_now": pullsTotal},
+				"pulls":  pulls,
+				"totals": map[string]any{"open_now": len(pulls)},
 			})
 		case "/api/v1/requests":
 			_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
@@ -504,22 +515,22 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 		t.Fatalf("recovery tick while same pause persists should stay QUIET (exit 0), got exit=%d out=%s", code, out.String())
 	}
 
-	// 5. Truncated /api/v1/pulls (totals.open_now > len(pulls)) must surface in Unavailable (non-quiet)
-	// and report open_now total rather than silently undercounting.
+	// 5. Server-capped /api/v1/pulls (len(pulls) == 300, totals.open_now == 300 — matching ListPullRequests)
+	// must surface in Unavailable (non-quiet) and show 300+ open PRs rather than silently returning QUIET.
 	mu.Lock()
 	quotaPaused = ""
-	pullsTotal = 305
+	pullsCount = digestMaxPullsCap
 	mu.Unlock()
 	out.Reset()
 	errBuf.Reset()
 	if code := run([]string{"report", "digest", "-p", "EMPTY", "--exit-code", "--json"}, &out, &errBuf); code != 2 {
-		t.Fatalf("truncated pulls exit=%d, want 2 (out=%s)", code, out.String())
+		t.Fatalf("capped pulls exit=%d, want 2 (out=%s)", code, out.String())
 	}
 	var truncRes digestResult
 	if err := json.Unmarshal(out.Bytes(), &truncRes); err != nil {
 		t.Fatalf("unmarshal trunc JSON: %v", err)
 	}
-	if truncRes.Quiet || !strings.Contains(truncRes.StatusLine, "PRs: 305 open") || !strings.Contains(strings.Join(truncRes.Unavailable, ";"), "truncated") {
-		t.Fatalf("expected truncated pulls warning and 305 count, got %+v", truncRes)
+	if truncRes.Quiet || !strings.Contains(truncRes.StatusLine, "PRs: 300+ open") || !strings.Contains(strings.Join(truncRes.Unavailable, ";"), "hit server cap (300)") {
+		t.Fatalf("expected server-cap warning and 300+ count, got %+v", truncRes)
 	}
 }
