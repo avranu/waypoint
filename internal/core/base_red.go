@@ -163,6 +163,20 @@ func allFailedBaseRed(failed []string, baseRed map[string]bool) bool {
 	return true
 }
 
+// anyFailedBaseRed reports whether any check in failed matches a job currently
+// failing on the base branch.
+func anyFailedBaseRed(failed []string, baseRed map[string]bool) bool {
+	if len(failed) == 0 || len(baseRed) == 0 {
+		return false
+	}
+	for _, name := range failed {
+		if baseRed[checkJob(name)] {
+			return true
+		}
+	}
+	return false
+}
+
 const baseRedWaitPrefix = "waiting for failing base check"
 
 func baseRedWaitText(baseRef string, failed []string) string {
@@ -480,13 +494,35 @@ func (s *Service) prChurnTripped(ctx context.Context, pr *PullRequest, churn *PR
 	return churn != nil && churn.HoldActive && churn.Report.Tripped
 }
 
+// syncAfterBaseRecovery merges pr's recovered base branch into pr before
+// falling through to flake retries or LLM rounds, so a PR held or unparked on
+// a broken base picks up the green base fix cleanly with zero LLM rounds.
+func (s *Service) syncAfterBaseRecovery(ctx context.Context, b *Babysit, pr *PullRequest) bool {
+	base := cmp(pr.BaseRef, "its base")
+	switch s.syncBranchBeforeRerun(ctx, b, pr, true) {
+	case syncUpdated, syncWaiting:
+		s.setState(ctx, b, pr, BabysitWatching, checksWait+" after merging "+base+" into it")
+		return true
+	case syncLanded:
+		s.setState(ctx, b, pr, BabysitWatching, "its work is already on "+base+"; finishing it")
+		return true
+	case syncConflict:
+		s.dropLineForConflict(ctx, b, pr)
+		return true
+	default:
+		return false
+	}
+}
+
 // waitForBaseRed holds a pull request in BabysitWatching (leaving the merge
 // line and returning a WipAuto front PR to draft if needed) while
 // effectiveBaseRed covers every failing check on pr and the PR is not itself
 // fixing the base, avoiding futile runner rounds and needs_person parking
 // (WP-2832, audits 6107.5, 6122.4, 6145.2, 6160.1). While already holding, it
 // periodically re-reads the base tip so a missed webhook turning the base
-// green releases the hold (audit 6107.6).
+// green releases the hold (audit 6107.6); when the base settles and recovers,
+// it syncs a behind PR onto the green base before falling through to retries
+// or runner rounds.
 func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullRequest, failed []string, churn *PRChurnStatus) bool {
 	if pr.Outside || len(failed) == 0 || (b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait)) {
 		return false
@@ -497,17 +533,31 @@ func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullReques
 		return false
 	}
 	if tip == "" {
+		if s.updatePendingForHead(pr) && !s.prChurnTripped(ctx, pr, churn) {
+			return s.syncAfterBaseRecovery(ctx, b, pr)
+		}
 		return false
 	}
-	if b.State == BabysitWatching && strings.HasPrefix(b.Wait, baseRedWaitPrefix) {
-		s.refreshBaseTipIfStale(ctx, pr, tip, parkReread)
-	}
+	waitingBaseRed := b.State == BabysitWatching && strings.HasPrefix(b.Wait, baseRedWaitPrefix)
 	tip, refTip, baseRed, pending, err := s.effectiveBaseRed(ctx, pr, true)
 	if err != nil {
 		s.log.WarnContext(ctx, "read what fails on the base before dispatching a round", "pr", pr.ID, "err", err)
 		return false
 	}
-	if tip == "" || !allFailedBaseRed(failed, baseRed) || s.prChurnTripped(ctx, pr, churn) {
+	if waitingBaseRed && tip != "" && allFailedBaseRed(failed, baseRed) && s.refreshBaseTipIfStale(ctx, pr, tip, parkReread) {
+		tip, refTip, baseRed, pending, err = s.effectiveBaseRed(ctx, pr, true)
+		if err != nil {
+			s.log.WarnContext(ctx, "read what fails on the base after refreshing base tip", "pr", pr.ID, "err", err)
+			return false
+		}
+	}
+	if tip == "" || s.prChurnTripped(ctx, pr, churn) {
+		return false
+	}
+	if !allFailedBaseRed(failed, baseRed) {
+		if (waitingBaseRed && !pending && !anyFailedBaseRed(failed, baseRed)) || s.updatePendingForHead(pr) {
+			return s.syncAfterBaseRecovery(ctx, b, pr)
+		}
 		return false
 	}
 	fixes, err := s.fixesBase(ctx, pr, refTip, baseRed)
@@ -685,6 +735,10 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	if coveredByBase || len(seedPending) > 0 {
 		s.baseRed.LoadOrStore(baseRedRereadKey(pr.ForgeID, pr.Repo, tip), s.now())
+	} else if tip != "" && !pending && !anyFailedBaseRed(failed, baseRed) {
+		if s.syncAfterBaseRecovery(ctx, b, pr) {
+			return true
+		}
 	}
 	s.holdBaseRed(ctx, b, pr, msg)
 	return true

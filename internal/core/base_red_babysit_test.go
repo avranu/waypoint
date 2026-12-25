@@ -1259,3 +1259,290 @@ func TestBaseRedRerunOnBrokenTipAndPartialPendingFailures(t *testing.T) {
 		}
 	})
 }
+
+// Integrated behavior between base-red holds (PR #902 / WP-2832) and
+// syncBranchBeforeRerun (PR #903): while base is red or pending, neither
+// waitForBaseRed nor unparkBaseRed (even on elapsed rest before restOver)
+// triggers UpdateBranch; once base settles green ahead of the PR, releasing
+// the hold or park syncs the recovered base cleanly with 0 LLM rounds (even
+// with existing check streaks or an unparked round reply) and routes conflicts
+// into a conflict-resolution round.
+func TestBaseRedSyncsRecoveredBaseBeforeRerun(t *testing.T) {
+	t.Run("waitForBaseRedNoSyncWhileRedOrPendingThenSyncsOnRecoveryWithStreak", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+		seedBaseChecks(t, be, pr, "47c9cb3", "ci / e2e shard 2 (push)")
+
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess},
+			CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		// Simulate prior streak so rerunForFlake alone would skip syncing.
+		b := be.babysit()
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"streaks": `{"ci / e2e shard 2 (pull_request)":2}`}); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		// While main is red, waitForBaseRed holds without calling UpdateBranch.
+		be.step()
+		b = be.babysit()
+		if b.State != BabysitWatching || !strings.HasPrefix(b.Wait, baseRedWaitPrefix) {
+			t.Fatalf("expected base-red wait while main is red, got state=%q wait=%q", b.State, b.Wait)
+		}
+		if be.sg.updated() != 0 || len(be.retries()) != 0 || b.Round != 0 || b.JobID != 0 {
+			t.Fatalf("expected 0 updates/retries/rounds while main is red, updates=%d retries=%v round=%d job=%d", be.sg.updated(), be.retries(), b.Round, b.JobID)
+		}
+
+		// While a new main tip is still pending, hold continues with 0 updates.
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'pendingtip_sync1', before_sha = '47c9cb3', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		b = be.babysit()
+		if b.State != BabysitWatching || !strings.Contains(b.Wait, "CI is still pending") {
+			t.Fatalf("expected pending base-red wait, got state=%q wait=%q", b.State, b.Wait)
+		}
+		if be.sg.updated() != 0 || len(be.retries()) != 0 || b.Round != 0 || b.JobID != 0 {
+			t.Fatalf("expected 0 updates/retries/rounds while main is pending, updates=%d retries=%v round=%d job=%d", be.sg.updated(), be.retries(), b.Round, b.JobID)
+		}
+
+		// Once main settles green, releasing the hold merges main cleanly with 0 LLM rounds.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, 'pendingtip_sync1', 'passed', ?)
+			ON CONFLICT(forge_id, repo, sha) DO UPDATE SET state = 'passed'`, pr.ForgeID, pr.Repo, now); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		b = be.babysit()
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected 1 UpdateBranch after base recovered green, got %d (state=%q wait=%q)", be.sg.updated(), b.State, b.Wait)
+		}
+		if len(be.retries()) != 0 {
+			t.Fatalf("expected 0 RetryChecks after base sync, got %v", be.retries())
+		}
+		if b.State != BabysitWatching || !strings.Contains(b.Wait, "after merging main into it") {
+			t.Fatalf("expected watching wait after merging main, got state=%q wait=%q", b.State, b.Wait)
+		}
+		if b.Round != 0 || b.JobID != 0 {
+			t.Fatalf("expected 0 LLM rounds after clean base sync, got round=%d job=%d", b.Round, b.JobID)
+		}
+
+		// A follow-up sweep while the async UpdateBranch is still settling must
+		// stay watching without duplicate updates or dispatching an LLM round.
+		be.step()
+		b = be.babysit()
+		if be.sg.updated() != 1 || b.Round != 0 || b.JobID != 0 || b.State != BabysitWatching {
+			t.Fatalf("expected pending UpdateBranch wait on follow-up sweep, updates=%d state=%q round=%d job=%d wait=%q", be.sg.updated(), b.State, b.Round, b.JobID, b.Wait)
+		}
+	})
+
+	t.Run("waitForBaseRedConflictOnRecoveryLaunchesConflictRound", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+		seedBaseChecks(t, be, pr, "47c9cb3", "ci / e2e shard 2 (push)")
+
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+		be.step()
+		if be.sg.updated() != 0 {
+			t.Fatalf("expected 0 updates while main is red, got %d", be.sg.updated())
+		}
+
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'greentip_conflict', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, 'greentip_conflict', 'passed', ?)`, pr.ForgeID, pr.Repo, now); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.setChecks("greentip_conflict", CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckSuccess})
+		be.sg.updateErr = &forgeAPIError{method: "POST", path: "/repos/me/app/pulls/7/update", status: 409, body: "merge conflict"}
+		be.step()
+
+		b := be.babysit()
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected 1 UpdateBranch attempt on recovery, got %d", be.sg.updated())
+		}
+		if len(be.retries()) != 0 {
+			t.Fatalf("expected 0 RetryChecks on conflict, got %v", be.retries())
+		}
+		if b.Round != 1 || b.JobID == 0 || b.State != BabysitWorking {
+			t.Fatalf("expected conflict-resolution round after 409 on base recovery, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+		}
+	})
+
+	t.Run("unparkBaseRedNoSyncWhileRedOrPending", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			pendingTip  string
+			elapsedRest bool
+		}{
+			{name: "elapsedRestWhileBaseRed", elapsedRest: true},
+			{name: "parkedWhileBasePending", pendingTip: "pendingtip_unpark"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				be := newBabysitEnv(t)
+				be.runnerOnline()
+				pr := openPRWithBase(be, "main")
+				be.start(pr)
+				seedBaseChecks(t, be, pr, "47c9cb3", "ci / e2e shard 2 (push)")
+				be.sg.setChecks(pr.HeadSHA,
+					CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+				)
+				if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+
+				round := BabysitRound{
+					N:            1,
+					SHA:          pr.HeadSHA,
+					Assessor:     true,
+					Checks:       []string{"ci / e2e shard 2 (pull_request)"},
+					Parked:       "3 assessor rounds and still more to fix",
+					ParkSHA:      pr.HeadSHA,
+					ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
+					Class:        RoundNothingPushed,
+					WorkClass:    RoundBase,
+					Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundBase}},
+				}
+				if tc.elapsedRest {
+					round.RestedAt = be.clockNow().Add(-2 * time.Hour)
+					round.RestUntil = be.clockNow().Add(-time.Hour)
+				}
+				b := be.babysit()
+				b.Rounds = []BabysitRound{round}
+				b.Round = 1
+				b.RoundSHA = pr.HeadSHA
+				raw, err := json.Marshal(b.Rounds)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.elapsedRest {
+					be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+				} else {
+					be.s.setNeedsPerson(be.ctx, b, pr, parkWait+"what should happen?", "", "")
+				}
+
+				if tc.pendingTip != "" {
+					now := be.clockNow().UnixMilli()
+					if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = ?, before_sha = '47c9cb3', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, tc.pendingTip, now, pr.ForgeID, pr.Repo); err != nil {
+						t.Fatal(err)
+					}
+				}
+				be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+				be.step()
+
+				b = be.babysit()
+				if b.State != BabysitWatching || !strings.HasPrefix(b.Wait, baseRedWaitPrefix) {
+					t.Fatalf("expected unparkBaseRed to hold in base-red watching, got state=%q wait=%q", b.State, b.Wait)
+				}
+				if be.sg.updated() != 0 || len(be.retries()) != 0 || b.Round != 1 || b.JobID != 0 {
+					t.Fatalf("expected 0 UpdateBranch/retries/new rounds while base is red/pending, updates=%d retries=%v round=%d job=%d", be.sg.updated(), be.retries(), b.Round, b.JobID)
+				}
+			})
+		}
+	})
+
+	t.Run("unparkBaseRedSyncsRecoveredGreenBaseWithZeroNewRounds", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+		seedBaseChecks(t, be, pr, "47c9cb3", "ci / e2e shard 2 (push)")
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess},
+			CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		b := be.babysit()
+		b.Rounds = []BabysitRound{{
+			N:            1,
+			SHA:          pr.HeadSHA,
+			Assessor:     true,
+			Checks:       []string{"ci / e2e shard 2 (pull_request)"},
+			Parked:       "3 assessor rounds and still more to fix",
+			ParkSHA:      pr.HeadSHA,
+			ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
+			Class:        RoundNothingPushed,
+			WorkClass:    RoundBase,
+			Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundBase}},
+		}}
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw), "streaks": `{"ci / e2e shard 2 (pull_request)":2}`}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setNeedsPerson(be.ctx, b, pr, parkWait+"what should happen?", "", "")
+
+		// Main has already moved ahead to a settled green tip.
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'greentip_unpark', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+			t.Fatal(err)
+		}
+		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, 'greentip_unpark', 'passed', ?)`, pr.ForgeID, pr.Repo, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, 'ci / e2e shard 2 (push)', 'success', ?)`, id, now); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		be.step()
+
+		b = be.babysit()
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected unparkBaseRed on settled green base to call UpdateBranch once, got %d (state=%q wait=%q)", be.sg.updated(), b.State, b.Wait)
+		}
+		if len(be.retries()) != 0 {
+			t.Fatalf("expected 0 RetryChecks after base sync, got %v", be.retries())
+		}
+		if b.State != BabysitWatching || !strings.Contains(b.Wait, "after merging main into it") {
+			t.Fatalf("expected watching wait after merging main, got state=%q wait=%q", b.State, b.Wait)
+		}
+		if b.Rounds[0].Reply == "" {
+			t.Errorf("expected unparkBaseRed to persist Reply before syncing")
+		}
+		if b.Round != 1 || b.JobID != 0 {
+			t.Fatalf("expected 0 new LLM rounds after unparkBaseRed synced green base, got round=%d job=%d", b.Round, b.JobID)
+		}
+
+		// Follow-up sweep while UpdateBranch is still settling (now with
+		// r.Reply != "") must NOT launch an unnecessary Assessor round.
+		be.step()
+		b = be.babysit()
+		if be.sg.updated() != 1 || b.Round != 1 || b.JobID != 0 || b.State != BabysitWatching {
+			t.Fatalf("expected follow-up sweep after unpark sync to stay watching with 0 new rounds, updates=%d state=%q round=%d job=%d wait=%q", be.sg.updated(), b.State, b.Round, b.JobID, b.Wait)
+		}
+	})
+}
