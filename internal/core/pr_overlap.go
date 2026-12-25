@@ -764,6 +764,7 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 		if evidence, err = s.routineOverlapEvidence(ctx, r); err != nil {
 			return nil, err
 		}
+		evidence.named = s.filterOverlapRelationsForActor(ctx, actor, projectID, evidence.relations)
 		cleanNote = fmt.Sprintf("cleared by agent %s (%s): %s", actor.CreditAgent(), evidence, cleanNote)
 	case cleanNote == "":
 		cleanNote = "dismissed by " + actorName(actor)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
 
@@ -193,6 +194,9 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 	}
 
 	var detected []*PROverlap
+	// Decided pairs a forced check couldn't compare. Later sweeps keep the
+	// decision, so whoever asked has to ask again.
+	var unchecked []string
 	now := s.now()
 	for _, sib := range siblings {
 		if ctx.Err() != nil {
@@ -221,9 +225,10 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		// how many) and is active, terminal (StatusResolved only when decided by
 		// keep_separate — stale-resolved rows re-open if the pair becomes
 		// eligible again), or cooling down.
-		hasActiveRow := false
+		hasActiveRow, decided := false, false
 		if cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID)); err == nil {
 			hasActiveRow = !proverlap.IsTerminal(cur.Status)
+			decided = overlapKeptSeparate(cur)
 			if !forceRecheck {
 				sameHeads := sameSHA(cur.LowHeadSHA, low.HeadSHA) && sameSHA(cur.HighHeadSHA, high.HeadSHA)
 				sameRels := sameOverlapRelations(rels, cur.Relations)
@@ -253,6 +258,8 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 			if low.filesKnown && high.filesKnown {
 				s.resolveOverlapPairIfNoLongerOverlapping(ctx, low.ID, high.ID, "overlap/conflict signals are no longer present")
 				s.dropWeighedFromSeparatePair(ctx, low, high, rels)
+			} else if forceRecheck && decided {
+				unchecked = append(unchecked, fmt.Sprintf("#%d", sib.Number))
 			}
 			continue
 		}
@@ -271,6 +278,9 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 				// conflicts": doing so would downgrade an existing conflict record
 				// or advance a dismissed row's head SHAs and permanently skip new
 				// conflicts on these heads. Retry on the next sweep instead.
+				if forceRecheck && decided {
+					unchecked = append(unchecked, fmt.Sprintf("#%d", sib.Number))
+				}
 				continue
 			}
 		}
@@ -301,6 +311,9 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		}
 		s.populateOverlapNumbers(ctx, rec)
 		detected = append(detected, rec)
+	}
+	if len(unchecked) > 0 {
+		return detected, kernel.Invalid("#%d could not be compared with %s: the forge doesn't serve both diffs at their current heads. What was decided for them still stands; check again in a minute", pr.Number, strings.Join(unchecked, ", "))
 	}
 	return detected, nil
 }

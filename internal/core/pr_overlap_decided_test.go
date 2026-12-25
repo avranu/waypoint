@@ -775,3 +775,65 @@ func TestPROverlapRelationAddedDuringAssessmentReopens(t *testing.T) {
 	be.detectOverlap(t)
 	be.wantDecided(t, "after a decision that did")
 }
+
+// The evidence an agent's clearance records is read by everyone who can view
+// the project, so it names no issue that some of them can't see.
+func TestPROverlapAgentClearHidesUnseenRelations(t *testing.T) {
+	for name, hide := range map[string]func(*bsEnv) error{
+		"draft": func(be *bsEnv) error {
+			_, err := be.s.db.W.ExecContext(be.ctx, `UPDATE issues SET draft = 1 WHERE title = 'Task 61'`)
+			return err
+		},
+		"other project": func(be *bsEnv) error {
+			other, err := be.s.CreateProject(be.ctx, be.admin, ProjectInput{Key: new("HID"), Name: new("Hidden")})
+			if err != nil {
+				return err
+			}
+			_, err = be.s.db.W.ExecContext(be.ctx, `UPDATE issues SET project_id = ? WHERE title = 'Task 61'`, other.ID)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := decidedOverlapEnv(t, true)
+			ov := be.overlap(t)
+			if len(ov.Relations) != 1 {
+				t.Fatalf("setup: relations = %+v, want one", ov.Relations)
+			}
+			if err := hide(be); err != nil {
+				t.Fatal(err)
+			}
+			got, err := be.s.DismissPROverlap(be.ctx, &Actor{User: be.admin.User, Agent: "claude"}, ov.ID, "independent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var detail string
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT detail FROM audit_log WHERE action = 'pr.reconcile' ORDER BY id DESC LIMIT 1`).Scan(&detail); err != nil {
+				t.Fatal(err)
+			}
+			for where, text := range map[string]string{"note": got.OutcomeNote, "audit entry": detail} {
+				if !strings.Contains(text, "a.go") || strings.Contains(text, "follows") {
+					t.Errorf("%s %q should give the evidence without the hidden relation", where, text)
+				}
+			}
+		})
+	}
+}
+
+// A forced check that can't compare a decided pair says so: no later sweep
+// reopens the decision in its place.
+func TestPROverlapForcedCheckReportsUnreadableDecidedPair(t *testing.T) {
+	be := decidedOverlapEnv(t, false)
+	be.keepSeparate(t)
+	be.s.Forges = &lagging60Forge{shipForge: be.sg, sha: "60aaa"}
+	be.pushOverlap(t, 60, "60bbb", 12, "a.go", "b.go")
+	if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err == nil || !strings.Contains(err.Error(), "#61") {
+		t.Fatalf("forced check while #60's diff lags: err = %v, want one naming the pair not checked", err)
+	}
+	be.s.Forges = be.sg
+	setOverlapDiffNow(be, "60bbb", overlapTouch(12, "a.go", "b.go"))
+	if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.wantReopened(t, "once the diff can be read")
+}

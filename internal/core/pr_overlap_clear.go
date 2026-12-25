@@ -17,6 +17,9 @@ type overlapEvidence struct {
 	low, high *PullRequest
 	shared    []string
 	relations []proverlap.RelationSignal
+	// named is the relations String may name: its text is read by everyone who
+	// can view the project.
+	named []proverlap.RelationSignal
 }
 
 func (e *overlapEvidence) String() string {
@@ -28,7 +31,7 @@ func (e *overlapEvidence) String() string {
 			files += fmt.Sprintf(" and %d more", n-most)
 		}
 	}
-	for _, r := range e.relations {
+	for _, r := range e.named {
 		files += fmt.Sprintf("; %s %s %s", r.SourceIssue, r.Kind, r.TargetIssue)
 	}
 	return fmt.Sprintf("no hunk conflict found between #%d at %s and #%d at %s on %s; %s",
