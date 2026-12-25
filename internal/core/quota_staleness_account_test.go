@@ -258,6 +258,123 @@ func TestMultiAccountQuotaLinesAndTripwirePreserved(t *testing.T) {
 	}
 }
 
+// TestSingleNamedAccountNotShadowedByUnkeyedLaterResetAccount verifies that
+// with one named account (100%, reset +24h) and an unkeyed legacy writer from
+// a different account (10%, reset +72h), the unkeyed later-reset sample does
+// not merge into the named account or shadow its 100% exhaustion (WP-2683).
+func TestSingleNamedAccountNotShadowedByUnkeyedLaterResetAccount(t *testing.T) {
+	a := newAPEnv(t)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, "", AutopilotSettingInput{
+		Limits: AutopilotLimits{Model: ptrOf("claude")},
+		Merge:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := a.clockNow()
+	earlyReset := base.Add(24 * time.Hour).UnixMilli()
+	lateReset := base.Add(72 * time.Hour).UnixMilli()
+
+	// Named account A reports 100% (resets +24h).
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "eshu", Account: "acct-a", Session: "claude-cache",
+		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: earlyReset},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 5m later, unkeyed legacy client from another account reports 10% (resets +72h).
+	a.setClock(base.Add(5 * time.Minute))
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "old-box", Session: "legacy-tui",
+		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: lateReset},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ov, err := a.s.AutopilotOverview(a.ctx, a.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.Meter.WeekPercent == nil || *ov.Meter.WeekPercent != 100 {
+		t.Fatalf("WeekPercent = %v, want 100 (unkeyed later-reset sample must not shadow single named account)", ov.Meter.WeekPercent)
+	}
+	if ov.Meter.PausedBecause == "" {
+		t.Fatalf("expected Claude autopilot paused at 100%%, got %q", ov.Meter.PausedBecause)
+	}
+}
+
+// TestUnkeyedJumpTriggersAlertWhenFoldedIntoMultiAccount verifies checkQuotaJump
+// still fires when an unkeyed (account="") reading is folded into a matching
+// named account in a multi-account setup (WP-2683).
+func TestUnkeyedJumpTriggersAlertWhenFoldedIntoMultiAccount(t *testing.T) {
+	a := newAPEnv(t)
+	base := a.clockNow()
+	resetA := base.Add(24 * time.Hour).UnixMilli()
+	resetB := base.Add(72 * time.Hour).UnixMilli()
+
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "box-a", Account: "acct-a", Session: "s-a",
+		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: resetA},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "box-b", Account: "acct-b", Session: "s-b",
+		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: resetB},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy unkeyed client posts a +25% jump matching Account B's reset.
+	a.setClock(base.Add(10 * time.Minute))
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "legacy-box", Session: "legacy-tui",
+		SevenDay: &QuotaWindow{Percent: 35, ResetsAt: resetB},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var alertAt int64
+	if err := a.s.db.R.QueryRow(`SELECT at FROM quota_alerts WHERE user_id = ?`, a.admin.User.ID).Scan(&alertAt); err != nil || alertAt == 0 {
+		t.Fatalf("expected quota_alerts row for folded unkeyed +25%% jump, got at=%d err=%v", alertAt, err)
+	}
+}
+
+// TestQuotaGuardMultiAccountSeesExhaustedAccountPhase verifies that when
+// Account A is 100% exhausted (reset +24h) and Account B is at 10% (reset +72h),
+// Quota Guard's check and guardPhase report Account A's 100% / GuardPhaseOver
+// rather than letting Account B's later reset mask it (WP-2683).
+func TestQuotaGuardMultiAccountSeesExhaustedAccountPhase(t *testing.T) {
+	a := newAPEnv(t)
+	base := a.clockNow().UTC().Truncate(time.Hour)
+	a.setClock(base)
+	resetA := base.Add(24 * time.Hour).UnixMilli()
+	resetB := base.Add(72 * time.Hour).UnixMilli()
+
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "eshu", Account: "acct-a", Session: "s-a",
+		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: resetA},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "box-b", Account: "acct-b", Session: "s-b",
+		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: resetB},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	a.setClock(base.Add(2 * time.Hour))
+	check, err := a.s.quotaGuardCheck(a.ctx, a.admin.User.ID, base, base.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check.WeekPercent == nil || *check.WeekPercent != 100 {
+		t.Fatalf("quotaGuardCheck WeekPercent = %v, want 100 (must not be masked by later-reset Account B)", check.WeekPercent)
+	}
+	if len(check.Hours) < 2 || check.Hours[1].Phase != GuardPhaseOver {
+		t.Fatalf("quotaGuardCheck hour[1].Phase = %+v, want %q", check.Hours, GuardPhaseOver)
+	}
+}
+
 // TestRollingUpgradeLegacyEmptyAccountMergesWithKeyedAccount verifies that an
 // un-upgraded idle TUI session (account="") repeating 10% on the same window
 // cannot overwrite or shadow an upgraded runner's 100% reading (account="uuid").

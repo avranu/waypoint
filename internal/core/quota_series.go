@@ -122,7 +122,7 @@ func quotaLinesByAccount(ctx context.Context, q queryer, uid int64, pool, span s
 		return nil, 0, nil
 	}
 	length := quotaLength(span)
-	if len(named) <= 1 {
+	if len(named) == 0 {
 		rs := make([]quota.Reading, len(all))
 		for i, kr := range all {
 			rs[i] = kr.r
@@ -134,7 +134,8 @@ func quotaLinesByAccount(ctx context.Context, q queryer, uid int64, pool, span s
 		return map[string][]*quota.Line{"": lines}, maxAt, nil
 	}
 
-	// Multiple distinct accounts: keep their series separate so a second
+	// At least one named account: keep distinct accounts (and any unkeyed
+	// readings whose reset does not match a named account) separate so a second
 	// account with a later resets_at never drops or shadows an active account.
 	acctResets := make(map[string][]int64, len(named))
 	for _, kr := range all {
@@ -276,14 +277,33 @@ func selectCurrentQuotaLine(byAcct map[string][]*quota.Line, nowMS int64) (strin
 
 // quotaLinesForAccount reads one OAuth account's lines of a pool and span in
 // [since, before). Used by checkQuotaJump so a rise on one account is measured
-// strictly against that account's own series.
-func quotaLinesForAccount(ctx context.Context, q queryer, uid int64, pool, account, span string, since, before int64) ([]*quota.Line, error) {
+// strictly against that account's own series. When an unkeyed (account == "")
+// reading was folded into a named account by matching resetsAt, falls back to
+// the bucket containing resetsAt (within 1h).
+func quotaLinesForAccount(ctx context.Context, q queryer, uid int64, pool, account, span string, resetsAt, since, before int64) ([]*quota.Line, error) {
 	byAcct, _, err := quotaLinesByAccount(ctx, q, uid, pool, span, since, before)
 	if err != nil || len(byAcct) == 0 {
 		return nil, err
 	}
 	if lines, ok := byAcct[account]; ok {
 		return lines, nil
+	}
+	if account == "" && resetsAt > 0 {
+		hour := time.Hour.Milliseconds()
+		var matched []*quota.Line
+		matches := 0
+		for _, lines := range byAcct {
+			for _, l := range lines {
+				if l.Reset >= resetsAt-hour && l.Reset <= resetsAt+hour {
+					matched = lines
+					matches++
+					break
+				}
+			}
+		}
+		if matches == 1 {
+			return matched, nil
+		}
 	}
 	if len(byAcct) == 1 {
 		for _, lines := range byAcct {

@@ -105,7 +105,7 @@ func usageHook(c *cli, stdin io.Reader, dir string) {
 	if tp := usageOr(in.TranscriptPath, in.AgyTranscript); tp != "" && strings.HasSuffix(tp, ".jsonl") {
 		_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir, Files: []string{tp}})
 	}
-	if in.SessionID != "" || in.TranscriptPath != "" {
+	if in.SessionID != "" || in.TranscriptPath != "" || in.AgySessionID != "" || in.AgyTranscript != "" {
 		hctx, hcancel := context.WithTimeout(context.Background(), claudeRunnerQuotaTimeout)
 		syncClaudeQuota(hctx, c, dir, claudeQuotaHookEvery)
 		hcancel()

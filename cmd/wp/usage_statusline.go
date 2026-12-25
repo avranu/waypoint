@@ -196,7 +196,7 @@ func makeStatusPostedSig(info *statusInfo) statusPostedSig {
 }
 
 func statusHasActivityCounter(info *statusInfo) bool {
-	return info.SessionID != "" && (info.Context.Total > 0 || info.contextTokens() > 0)
+	return info.SessionID != ""
 }
 
 func readStatusPostedMap(dir string) map[string]statusPostedSig {

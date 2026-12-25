@@ -39,7 +39,7 @@ func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid int64, account 
 	// then says whether it is one, or a reading from before an older reset.
 	rise, lowAt := 0.0, at
 	for _, back := range []time.Duration{24 * time.Hour, quotaWeek} {
-		lines, err := quotaLinesForAccount(ctx, t, uid, QuotaPoolClaude, account, "seven_day", at-back.Milliseconds(), at+1)
+		lines, err := quotaLinesForAccount(ctx, t, uid, QuotaPoolClaude, account, "seven_day", resetsAt, at-back.Milliseconds(), at+1)
 		// The alert is best effort: a failed read skips it rather than
 		// failing the reading being stored.
 		if err != nil || len(lines) == 0 {

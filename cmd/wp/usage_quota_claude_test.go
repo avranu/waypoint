@@ -314,6 +314,74 @@ func TestStatuslineSkipsIdleRepeatsAndSendsAccount(t *testing.T) {
 	if spawned != 3 || len(posts) != 3 {
 		t.Fatalf("after new turn in A: spawned=%d posts=%d, want 3, 3", spawned, len(posts))
 	}
+
+	// Zero-token / post-/clear session suppresses identical idle redraws, yet still posts when rate_limits changes.
+	ageStamp()
+	payloadZero1 := `{"session_id":"s-zero","model":{"id":"claude-opus-5-5"},"rate_limits":{"seven_day":{"used_percentage":10,"resets_at":1798304400}}}`
+	runStatusline(t, c, payloadZero1)
+	if spawned != 4 {
+		t.Fatalf("zero-token initial post: spawned=%d, want 4", spawned)
+	}
+	ageStamp()
+	runStatusline(t, c, payloadZero1)
+	if spawned != 4 {
+		t.Fatalf("zero-token idle redraw re-posted: spawned=%d, want 4", spawned)
+	}
+	ageStamp()
+	payloadZero2 := `{"session_id":"s-zero","model":{"id":"claude-opus-5-5"},"rate_limits":{"seven_day":{"used_percentage":15,"resets_at":1798304400}}}`
+	runStatusline(t, c, payloadZero2)
+	if spawned != 5 {
+		t.Fatalf("zero-token quota change did not post: spawned=%d, want 5", spawned)
+	}
+}
+
+func TestUsageHookSyncsT3ClaudeCacheOnAntigravityHook(t *testing.T) {
+	now := time.Date(2026, 12, 25, 19, 45, 0, 0, time.UTC)
+	origNow := claudeQuotaNow
+	origT3 := t3ClaudeCachePathFunc
+	origAgy := runAgyUsage
+	claudeQuotaNow = func() time.Time { return now }
+	runAgyUsage = func(context.Context) ([]byte, error) { return nil, nil }
+	t.Cleanup(func() {
+		claudeQuotaNow = origNow
+		t3ClaudeCachePathFunc = origT3
+		runAgyUsage = origAgy
+	})
+
+	t3Home := t.TempDir()
+	t3Cache := filepath.Join(t3Home, "caches", "claudeAgent.json")
+	if err := os.MkdirAll(filepath.Dir(t3Cache), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t3Raw, _ := json.Marshal(map[string]any{
+		"usageLimits": map[string]any{
+			"checkedAt": now.Add(-5 * time.Minute).UTC().Format(time.RFC3339),
+			"windows": []map[string]any{
+				{"id": "seven_day", "kind": "weekly", "usedPercent": 100, "resetsAt": now.Add(24 * time.Hour).UTC().Format(time.RFC3339)},
+			},
+		},
+	})
+	if err := os.WriteFile(t3Cache, t3Raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t3ClaudeCachePathFunc = func() string { return t3Cache }
+
+	var posted []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/usage/quota" && r.Method == "POST" {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			posted = append(posted, body)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c := &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}}
+	usageHook(c, strings.NewReader(`{"conversationId":"agy-conv-1"}`), t.TempDir())
+	if len(posted) != 1 || posted[0]["pool"] != core.QuotaPoolClaude {
+		t.Fatalf("Antigravity/T3 hook did not sync T3 Claude cache: posted=%+v", posted)
+	}
 }
 
 func TestAutopilotTextSurfacesStaleQuotaReading(t *testing.T) {
