@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -879,4 +880,529 @@ func TestChangesRequestedByUnattributedMirrorRow(t *testing.T) {
 	if len(got) != 1 || got[0] != "alice" {
 		t.Fatalf("changesRequestedBy = %v, want [alice]", got)
 	}
+}
+
+// Regression tests for Audit #6093 findings:
+//   - 6093.1: passOrHold propagates SELECT/INSERT errors so syncReviewComments
+//     never clears pull_requests.reread_comments when a hold was not stored.
+//   - 6093.2: preserveApprovedMirrorComments preserves multiple approvals of
+//     the same author within 250ms and slow ApproveOutside writes (>250ms),
+//     while failing closed when an unapproved decoy shares the window.
+//   - 6093.3: relayedAgentAccountErr honors a person mapping on another forge
+//     of the same kind so changesRequestedBy keeps holding merge.
+//   - 6093.4: ReconcileMirrorImports and UpdateForge release mapped held
+//     outside_text rows atomically inside the reconcile transaction.
+//   - 6093.5: upsertForgeComment preserves trailing mirror relay markers when
+//     truncating >50kB comments, and reconcile heals pre-fix truncated bodies.
+func TestAudit6093MirrorFixes(t *testing.T) {
+	t.Run("6093.1 hold write error keeps reread_comments set and blocks merge", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		pr := be.open()
+		if _, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")}); err != nil {
+			t.Fatal(err)
+		}
+		at := be.clockNow()
+		strangerBody := "**mallory** commented on GitHub:\n\nHold me.\n\n<!-- forge-sync:comment github 60931 -->"
+		// Simulate a blanked mirror review comment waiting for forge re-read.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, author, body, bot, gone_at, created_at, updated_at, seen_at)
+			VALUES (?, 'comment', 'n-60931', 'mirror', '', 0, ?, ?, ?, ?)`,
+			pr.ID, at.UnixMilli(), at.UnixMilli(), at.UnixMilli(), at.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET reread_comments = 1 WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.setNotes(PRNote{
+			ID: "n-60931", Kind: "comment", Author: "mirror", Body: strangerBody, At: at,
+		})
+
+		// Force outside_pr_text INSERT to fail while PRNotes succeeds.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `CREATE TEMP TRIGGER fail_hold_insert BEFORE INSERT ON outside_pr_text
+			BEGIN SELECT RAISE(ABORT, 'simulated hold insert failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		curPR, err := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.syncReviewComments(be.ctx, curPR); err == nil {
+			t.Fatal("expected syncReviewComments to fail when holding into outside_pr_text fails")
+		}
+		var reread int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT reread_comments FROM pull_requests WHERE id = ?`, pr.ID).Scan(&reread); err != nil {
+			t.Fatal(err)
+		}
+		if reread != 1 {
+			t.Fatalf("reread_comments = %d after hold insert failure, want 1", reread)
+		}
+		var heldCount int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM outside_pr_text WHERE pr_id = ? AND external_id = 'n-60931'`, pr.ID).Scan(&heldCount); err != nil {
+			t.Fatal(err)
+		}
+		if heldCount != 0 {
+			t.Fatalf("expected 0 held rows after failed insert, got %d", heldCount)
+		}
+		curPR, err = be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rd, err := be.s.readinessFor(be.ctx, curPR, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rd.Ready {
+			t.Fatalf("merge must stay blocked while reread_comments=1; got ready=%v reasons=%v", rd.Ready, rd.Reasons)
+		}
+
+		// Also verify passOrHold propagates non-ErrNoRows SELECT errors.
+		canceledCtx, cancel := context.WithCancel(be.ctx)
+		cancel()
+		if _, _, err := be.s.passOrHold(canceledCtx, be.s.db.R, pr.ID, heldPR{
+			externalID: "n-60931", kind: "comment", author: "mallory", relayedFrom: "github", body: strangerBody,
+		}); err == nil {
+			t.Fatal("expected passOrHold to propagate SELECT error on canceled context")
+		}
+
+		// Recovery: drop trigger, sync succeeds, stores held row, clears reread_comments.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DROP TRIGGER fail_hold_insert`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.syncReviewComments(be.ctx, curPR); err != nil {
+			t.Fatalf("syncReviewComments after recovery: %v", err)
+		}
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT reread_comments FROM pull_requests WHERE id = ?`, pr.ID).Scan(&reread); err != nil {
+			t.Fatal(err)
+		}
+		if reread != 0 {
+			t.Fatalf("reread_comments = %d after recovery sync, want 0", reread)
+		}
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM outside_pr_text WHERE pr_id = ? AND external_id = 'n-60931' AND state = 'held'`, pr.ID).Scan(&heldCount); err != nil {
+			t.Fatal(err)
+		}
+		if heldCount != 1 {
+			t.Fatalf("expected 1 held row after recovery sync, got %d", heldCount)
+		}
+	})
+
+	t.Run("6093.2 preserves rapid same-author approvals and slow ApproveOutside writes while failing closed on decoys", func(t *testing.T) {
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		key := w.issue(20, "Approval window issue", "Body.", "me")
+		body1 := "**mallory** commented on GitHub:\n\nRapid approval 1.\n\n<!-- forge-sync:comment github 609321 -->"
+		body2 := "**mallory** commented on GitHub:\n\nRapid approval 2.\n\n<!-- forge-sync:comment github 609322 -->"
+		body3 := "**mallory** commented on GitHub:\n\nSlow write approval 3.\n\n<!-- forge-sync:comment github 609323 -->"
+		w.comment(20, 609321, "created", body1, "forge-sync")
+		w.comment(20, 609322, "created", body2, "forge-sync")
+		w.comment(20, 609323, "created", body3, "forge-sync")
+		held := w.outside(key)
+		if len(held) != 3 {
+			t.Fatalf("expected 3 held comments, got %+v", held)
+		}
+		// Approve 1 and 2 within 250ms (50ms apart).
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.pass(50 * time.Millisecond)
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held[1].ID); err != nil {
+			t.Fatal(err)
+		}
+		// Approve 3 later, then simulate a slow FTS reindex (600ms between event and audit).
+		e.pass(30 * time.Second)
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held[2].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE audit_log SET created_at = created_at + 600
+			WHERE id = (SELECT max(id) FROM audit_log WHERE action = 'outside.approve')`); err != nil {
+			t.Fatal(err)
+		}
+		// Reset to pre-0416 shape and run ReconcileMirrorImports.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET outside_approved = 0, external_author = 'forge-sync'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
+			t.Fatalf("ReconcileMirrorImports: %v", err)
+		}
+		e.s.Wait()
+		cs := e.comments(key)
+		if len(cs) != 3 {
+			t.Fatalf("expected all 3 approved comments preserved, got %d: %+v", len(cs), cs)
+		}
+
+		// Fail-closed check: 1 approval + 1 unapproved decoy in the same 250ms window must not leak the decoy.
+		key2 := w.issue(21, "Ambiguous decoy issue", "Body.", "me")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = '' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		dApproved := "**mallory** commented on GitHub:\n\nApproved one.\n\n<!-- forge-sync:comment github 609324 -->"
+		dDecoy := "**mallory** commented on GitHub:\n\nUnapproved decoy.\n\n<!-- forge-sync:comment github 609325 -->"
+		w.comment(21, 609324, "created", dApproved, "forge-sync")
+		held2 := w.outside(key2)
+		if len(held2) != 1 {
+			t.Fatalf("expected 1 held comment on key2, got %+v", held2)
+		}
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held2[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		// Import decoy in the same millisecond (before mirror_account enforcement) with agent=''.
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w.comment(21, 609325, "created", dDecoy, "forge-sync")
+		key2ID := e.get(e.admin, key2).ID
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET outside_approved = 0, agent = '', external_author = 'forge-sync'
+			WHERE issue_id = ?`, key2ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
+			t.Fatalf("ReconcileMirrorImports decoy: %v", err)
+		}
+		e.s.Wait()
+		for _, c := range e.comments(key2) {
+			if strings.Contains(c.Body, "Unapproved decoy.") {
+				t.Fatalf("unapproved decoy leaked into live comments: %+v", c)
+			}
+		}
+		heldDecoy := w.outside(key2)
+		var decoyHeld bool
+		for _, h := range heldDecoy {
+			if strings.Contains(h.Body, "Unapproved decoy.") {
+				decoyHeld = true
+			}
+		}
+		if !decoyHeld {
+			t.Fatalf("expected unapproved decoy quarantined into outside_text, got %+v", heldDecoy)
+		}
+
+		// Deleted-approved-comment check: approving Cx (later deleted on forge)
+		// plus a burst approval and an unapproved same-author decoy must NOT
+		// let the deleted comment's audit hijack a candidate and promote the decoy.
+		key3 := w.issue(22, "Deleted approved comment issue", "Body.", "me")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = '' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w.comment(22, 609326, "created", "**mallory** commented on GitHub:\n\nLive approved.\n\n<!-- forge-sync:comment github 609326 -->", "forge-sync")
+		w.comment(22, 609327, "created", "**mallory** commented on GitHub:\n\nDeleted approved.\n\n<!-- forge-sync:comment github 609327 -->", "forge-sync")
+		held3 := w.outside(key3)
+		if len(held3) != 2 {
+			t.Fatalf("expected 2 held comments on key3, got %+v", held3)
+		}
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held3[1].ID); err != nil {
+			t.Fatal(err)
+		}
+		// Delete Cx on the forge (leaving its issue.commented event + outside.approve audit).
+		w.comment(22, 609327, "deleted", "", "forge-sync")
+		e.pass(100 * time.Millisecond)
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held3[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		// Import unapproved decoy with agent='' and place its event 50ms before the second approval.
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w.comment(22, 609328, "created", "**mallory** commented on GitHub:\n\nDeleted-burst decoy.\n\n<!-- forge-sync:comment github 609328 -->", "forge-sync")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE events SET created_at = created_at - 50
+			WHERE kind = 'issue.commented'
+			  AND CAST(json_extract(data, '$.comment_id') AS INTEGER) = (SELECT comment_id FROM comment_links WHERE external_id = '609328')`); err != nil {
+			t.Fatal(err)
+		}
+		key3ID := e.get(e.admin, key3).ID
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET outside_approved = 0, agent = '', external_author = 'forge-sync'
+			WHERE issue_id = ?`, key3ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
+			t.Fatalf("ReconcileMirrorImports deleted-burst: %v", err)
+		}
+		e.s.Wait()
+		for _, c := range e.comments(key3) {
+			if strings.Contains(c.Body, "Deleted-burst decoy.") {
+				t.Fatalf("deleted-burst decoy leaked into live comments: %+v", c)
+			}
+		}
+	})
+
+	t.Run("6093.3 relayedAgentAccountErr honors person mapping on another forge of same kind", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		ghPerson, err := be.s.CreateForge(be.ctx, be.admin, ForgeInput{Name: str("gh-person"), Kind: str("github"), BaseURL: str("https://github.com")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ghAgent, err := be.s.CreateForge(be.ctx, be.admin, ForgeInput{Name: str("gh-agent"), Kind: str("github"), BaseURL: str("https://ghe.example.com")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.SetForgePeople(be.ctx, be.admin, ghPerson.ID, []ForgePersonInput{
+			{Login: "alice", User: be.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.SetForgePeople(be.ctx, be.admin, ghAgent.ID, []ForgePersonInput{
+			{Login: "alice", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.open()
+		at := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_events(pr_id, kind, actor, bot, relay_author, relayed_from, body, ext_id, created_at)
+			VALUES (?, 'changes_requested', 'mirror', 1, '', '', '**alice** requested changes on GitHub: hold it', 'ev-60933', ?)`,
+			pr.ID, at); err != nil {
+			t.Fatal(err)
+		}
+		got, err := be.s.changesRequestedBy(be.ctx, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0] != "alice" {
+			t.Fatalf("changesRequestedBy = %v, want [alice]", got)
+		}
+		curPR, err := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rd, err := be.s.readinessFor(be.ctx, curPR, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rd.Ready {
+			t.Fatalf("expected mapped person's changes_requested to hold merge; reasons=%v", rd.Reasons)
+		}
+	})
+
+	t.Run("6093.4 mapped held comments release atomically inside reconcile transaction", func(t *testing.T) {
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		gh, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Name: str("gh-60934"), Kind: str("github"), BaseURL: str("https://github.com")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, gh.ID, []ForgePersonInput{
+			{Login: "alice", User: e.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		key := w.issue(30, "Atomic release issue", "Body.", "me")
+		aliceBody := "**alice** commented on GitHub:\n\nShould release atomically.\n\n<!-- forge-sync:comment github 60934 -->"
+		w.comment(30, 60934, "created", aliceBody, "forge-sync")
+		// Turn sync_issues OFF and ensure held row is in pre-reconcile mirror shape.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE project_repos SET sync_issues = 0 WHERE forge_id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE outside_text SET author = 'forge-sync', relayed_from = 'mirror' WHERE external_id = '60934'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+			t.Fatal(err)
+		}
+
+		// Force comment insertion to fail during release: reconcile must roll back
+		// and keep mirror_rescreen_pending set.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `CREATE TEMP TRIGGER fail_release_comment BEFORE INSERT ON comments
+			BEGIN SELECT RAISE(ABORT, 'simulated release failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.ReconcileMirrorImports(e.ctx); err == nil {
+			t.Fatal("expected ReconcileMirrorImports to fail when atomic release fails")
+		}
+		flag, err := e.s.serverSetting(e.ctx, e.s.db.R, mirrorRescreenSetting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if flag != "0416" {
+			t.Fatalf("mirror_rescreen_pending = %q after failed release, want '0416'", flag)
+		}
+		if len(w.outside(key)) != 1 {
+			t.Fatalf("expected held row rolled back intact, got %+v", w.outside(key))
+		}
+
+		// Drop trigger and retry: flag clears and comment is released live on sync_issues=0 repo.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `DROP TRIGGER fail_release_comment`); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
+			t.Fatalf("ReconcileMirrorImports retry: %v", err)
+		}
+		e.s.Wait()
+		if flag, err := e.s.serverSetting(e.ctx, e.s.db.R, mirrorRescreenSetting); err != nil || flag != "" {
+			t.Fatalf("mirror_rescreen_pending = %q, %v; want empty", flag, err)
+		}
+		if len(w.outside(key)) != 0 {
+			t.Fatalf("expected held comment released, still held: %+v", w.outside(key))
+		}
+		if cs := e.comments(key); len(cs) != 1 || !strings.Contains(cs[0].Body, "Should release atomically.") {
+			t.Fatalf("expected released comment live on sync_issues=0 repo, got %+v", cs)
+		}
+
+		// Same atomicity for UpdateForge mirror_account activation.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE project_repos SET sync_issues = 1 WHERE forge_id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = '' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		aliceBody2 := "**alice** commented on GitHub:\n\nAtomic UpdateForge release.\n\n<!-- forge-sync:comment github 609342 -->"
+		w.comment(30, 609342, "created", aliceBody2, "forge-sync")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE project_repos SET sync_issues = 0 WHERE forge_id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE outside_text SET author = 'forge-sync', relayed_from = 'mirror' WHERE external_id = '609342'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `CREATE TEMP TRIGGER fail_release_comment2 BEFORE INSERT ON comments
+			BEGIN SELECT RAISE(ABORT, 'simulated updateforge release failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("forge-sync")}); err == nil {
+			t.Fatal("expected UpdateForge to fail and roll back when atomic release fails")
+		}
+		if fCur, err := e.s.forgeByID(e.ctx, w.f.ID); err != nil || fCur.MirrorAccount != "" {
+			t.Fatalf("mirror_account = %q after rolled-back UpdateForge, want empty (err=%v)", fCur.MirrorAccount, err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `DROP TRIGGER fail_release_comment2`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("forge-sync")}); err != nil {
+			t.Fatalf("UpdateForge retry: %v", err)
+		}
+		e.s.Wait()
+		if len(w.outside(key)) != 0 || len(e.comments(key)) != 2 {
+			t.Fatalf("UpdateForge retry did not release held comment: outside=%+v comments=%+v", w.outside(key), e.comments(key))
+		}
+	})
+
+	t.Run("6093.5 long >50kB relayed comments preserve marker on ingest and survive reconcile", func(t *testing.T) {
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		gh, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Name: str("gh-60935"), Kind: str("github"), BaseURL: str("https://github.com")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, gh.ID, []ForgePersonInput{
+			{Login: "alice", User: e.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		key := w.issue(40, "Long comment issue", "Body.", "me")
+
+		// A) Legacy already-truncated stored comment (no marker, ends with "…")
+		// imported under external_author='forge-sync' before WP-2705.
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		longRaw := "**alice** commented on GitHub:\n\n" + strings.Repeat("a", maxCommentLen+500) + "\n\n<!-- forge-sync:comment github 609351 -->"
+		legacyTruncated := truncateBytes(strings.TrimSpace(longRaw), maxCommentLen)
+		if _, ok := parseRelay(legacyTruncated); ok {
+			t.Fatal("test setup error: legacyTruncated should not match parseRelay")
+		}
+		// Seed pre-fix comment with the marker-less truncated body, then turn sync_issues OFF.
+		w.comment(40, 609351, "created", "**alice** commented on GitHub:\n\nseed\n\n<!-- forge-sync:comment github 609351 -->", "forge-sync")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET body = ?, external_author = 'forge-sync'
+			WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '609351')`, legacyTruncated); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE project_repos SET sync_issues = 0 WHERE forge_id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// B) New ingest of a >50kB mapped relayed comment preserves the trailing marker.
+		if _, err := e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("forge-sync")}); err != nil {
+			t.Fatalf("UpdateForge: %v", err)
+		}
+		e.s.Wait()
+		if len(w.outside(key)) != 0 {
+			t.Fatalf("legacy truncated comment by mapped person was quarantined: %+v", w.outside(key))
+		}
+		var extAuthor string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT external_author FROM comments
+			WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '609351')`).Scan(&extAuthor); err != nil {
+			t.Fatal(err)
+		}
+		if extAuthor != "alice" {
+			t.Fatalf("legacy truncated external_author = %q, want alice", extAuthor)
+		}
+
+		// Re-enable sync_issues briefly for webhook ingest of the second >50kB comment, then turn it back off.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE project_repos SET sync_issues = 1 WHERE forge_id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		longRaw2 := "**alice** commented on GitHub:\n\n" + strings.Repeat("b", maxCommentLen+500) + "\n\n<!-- forge-sync:comment github 609352 -->"
+		w.comment(40, 609352, "created", longRaw2, "forge-sync")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE project_repos SET sync_issues = 0 WHERE forge_id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		var stored2 string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT body FROM comments
+			WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '609352')`).Scan(&stored2); err != nil {
+			t.Fatal(err)
+		}
+		if len(stored2) > maxCommentLen {
+			t.Fatalf("stored truncated comment len=%d > maxCommentLen=%d", len(stored2), maxCommentLen)
+		}
+		if r, ok := parseRelay(stored2); !ok || r.author != "alice" || r.forge != "github" {
+			t.Fatalf("marker-preserving truncated comment failed parseRelay: ok=%v r=%+v", ok, r)
+		}
+		// Even if external_author were reset to mirror and reconciled again, it stays live.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET external_author = 'forge-sync'
+			WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '609352')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
+			t.Fatalf("ReconcileMirrorImports second pass: %v", err)
+		}
+		e.s.Wait()
+		if len(w.outside(key)) != 0 || len(e.comments(key)) != 2 {
+			t.Fatalf("long comments did not survive reconcile: outside=%+v comments=%d", w.outside(key), len(e.comments(key)))
+		}
+	})
 }

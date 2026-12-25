@@ -450,6 +450,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	ours := s.waypointPosters(ctx, f)
 	var in []rcIn
 	admittedExt := map[string]bool{}
+	seenExt := map[string]bool{}
 	var seq uint64 // which read of the forge this is
 	var readForge bool
 	if th, ok := s.Forges.(ForgeThreads); ok {
@@ -458,8 +459,19 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		if err != nil {
 			return 0, fmt.Errorf("read review threads: %w", err)
 		}
+		for _, t := range threads {
+			for _, c := range t.Comments {
+				if c.ID != "" {
+					seenExt[c.ID] = true
+				}
+			}
+		}
+		screened, err := s.screenThreads(ctx, f, pr, threads)
+		if err != nil {
+			return 0, fmt.Errorf("screen review threads: %w", err)
+		}
 		readForge = true
-		for _, t := range s.screenThreads(ctx, f, pr, threads) {
+		for _, t := range screened {
 			for _, c := range t.Comments {
 				if c.ID != "" {
 					admittedExt[c.ID] = true
@@ -491,6 +503,15 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		if err != nil {
 			return 0, fmt.Errorf("read reviews and comments: %w", err)
 		}
+		for _, n := range notes {
+			if n.ID != "" && strings.TrimSpace(n.Body) != "" {
+				seenExt[n.ID] = true
+			}
+		}
+		screened, err := s.screenNotes(ctx, f, pr, notes)
+		if err != nil {
+			return 0, fmt.Errorf("screen review notes: %w", err)
+		}
 		readForge = true
 		whole := map[string]bool{}
 		if prior, err := s.reviewComments(ctx, s.db.R, pr.ID); err == nil {
@@ -509,7 +530,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			}
 		}
 		own := s.ownCommentIDs(ctx, pr.ID)
-		for _, n := range s.screenNotes(ctx, f, pr, notes) {
+		for _, n := range screened {
 			if n.ID != "" {
 				admittedExt[n.ID] = true
 			}
@@ -729,10 +750,26 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "comments", Data: map[string]any{"pr_id": pr.ID}})
 		}
 		if readForge {
-			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET reread_comments = 0 WHERE id = ? AND reread_comments != 0`, pr.ID); err != nil {
-				return err
+			allHeldCovered := true
+			for extID := range seenExt {
+				if admittedExt[extID] {
+					continue
+				}
+				var covered bool
+				if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_pr_text WHERE pr_id = ? AND external_id = ?)`, pr.ID, extID).Scan(&covered); err != nil {
+					return err
+				}
+				if !covered {
+					allHeldCovered = false
+					break
+				}
 			}
-			pr.rereadComments = false
+			if allHeldCovered {
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET reread_comments = 0 WHERE id = ? AND reread_comments != 0`, pr.ID); err != nil {
+					return err
+				}
+				pr.rereadComments = false
+			}
 		}
 		unapply = s.noteReviewsApplied(pr.ID, seq)
 		return nil

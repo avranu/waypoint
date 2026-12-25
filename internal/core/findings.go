@@ -284,7 +284,10 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 	if err != nil {
 		return nil, err
 	}
-	threads = s.screenThreads(ctx, f, pr, threads)
+	threads, err = s.screenThreads(ctx, f, pr, threads)
+	if err != nil {
+		return nil, err
+	}
 	res.threads = threads
 	findings, err := s.prFindings(ctx, s.db.R, pr.ID)
 	if err != nil {
@@ -860,7 +863,12 @@ func (s *Service) reopenFindingThread(ctx context.Context, pr *PullRequest, fnd 
 		return err
 	}
 	ours := s.waypointPosters(ctx, f)
-	for _, th := range s.screenThreads(ctx, f, pr, threads) {
+	screened, err := s.screenThreads(ctx, f, pr, threads)
+	if err != nil {
+		s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr, "screen_err", err)
+		return invalid("the forge didn't reopen the finding's thread (%v) and its threads couldn't be screened (%v): try again", uerr, err)
+	}
+	for _, th := range screened {
 		if len(th.Comments) == 0 {
 			continue
 		}

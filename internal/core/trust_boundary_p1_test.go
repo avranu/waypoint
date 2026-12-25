@@ -667,8 +667,8 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		be := newBabysitEnv(t)
 		pr := be.open()
 		raw := "\n  line one\n\n  line   two  \n"
-		if _, ok := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-1", kind: "comment", author: "mallory", body: raw}); ok {
-			t.Fatal("unapproved comment passed")
+		if _, ok, err := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-1", kind: "comment", author: "mallory", body: raw}); err != nil || ok {
+			t.Fatalf("unapproved comment passed or errored: ok=%v err=%v", ok, err)
 		}
 		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
 		if err != nil || len(held) != 1 {
@@ -681,14 +681,16 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		shown, ok := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-1", kind: "comment", author: "mallory", body: raw})
-		if !ok || shown != want {
-			t.Fatalf("approved passOrHold = (%q, %v), want (%q, true)", shown, ok, want)
+		shown, ok, err := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-1", kind: "comment", author: "mallory", body: raw})
+		if err != nil || !ok || shown != want {
+			t.Fatalf("approved passOrHold = (%q, %v, %v), want (%q, true, nil)", shown, ok, err, want)
 		}
 
 		// Cap at 20,000 runes ending with "…".
 		longRaw := "  " + strings.Repeat("a", 20050) + "TAIL"
-		be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-2", kind: "comment", author: "mallory", body: longRaw})
+		if _, _, err := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: "shape-2", kind: "comment", author: "mallory", body: longRaw}); err != nil {
+			t.Fatal(err)
+		}
 		var stored string
 		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT body FROM outside_pr_text WHERE pr_id = ? AND external_id = 'shape-2'`, pr.ID).Scan(&stored); err != nil {
 			t.Fatal(err)
@@ -736,7 +738,9 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if ok, err := be.s.isFindingReplyAuthor(be.ctx, be.s.db.R, f, pr.ID, strangerReply); err != nil || ok {
 			t.Fatalf("unapproved stranger mirror reply = (%v, %v), want (false, nil)", ok, err)
 		}
-		be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: strangerReply.ID, kind: "inline", author: "mallory", body: strangerReply.Body})
+		if _, _, err := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: strangerReply.ID, kind: "inline", author: "mallory", body: strangerReply.Body}); err != nil {
+			t.Fatal(err)
+		}
 		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
 		if err != nil || len(held) != 1 {
 			t.Fatalf("held = %+v %v", held, err)
@@ -985,13 +989,16 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR REPLACE INTO server_settings(key, value) VALUES (?, 'not-valid-json')`, trustedRelayedReviewBotsSetting); err != nil {
 			t.Fatal(err)
 		}
-		threads := be.s.screenThreads(be.ctx, f, pr, []ReviewThread{{
+		threads, err := be.s.screenThreads(be.ctx, f, pr, []ReviewThread{{
 			ID: "t-cr-err", Path: "app/a.go", Line: 10, Resolved: true, ResolvedBy: "mirror",
 			Comments: []ThreadComment{
 				{ID: "941", Author: "mirror", At: at, Body: "**coderabbitai[bot]** commented on `app/a.go` line 10 on GitHub:\n\nFix.\n\n<!-- forge-sync:line github 941 -->"},
 				{ID: "942", Author: "alice", At: at, Body: "Done."},
 			},
 		}})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(threads) != 1 || !threads[0].resolveUnchecked || threads[0].Resolved {
 			t.Fatalf("expected resolveUnchecked=true and Resolved=false on malformed setting, got %+v", threads)
 		}
@@ -1214,10 +1221,12 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.s.screenNotes(e.ctx, fj, nativePR, []PRNote{{
+		if _, err := e.s.screenNotes(e.ctx, fj, nativePR, []PRNote{{
 			ID: "652", Kind: "comment", Author: "forge-sync", At: at,
 			Body: "**alex** commented on GitHub:\n\nGitHub alex PR note.\n\n<!-- forge-sync:comment github 652 -->",
-		}})
+		}}); err != nil {
+			t.Fatal(err)
+		}
 		if !e.get(e.admin, ghKey).Outside || len(w.outside(mine)) != 1 || !mirroredPR.Outside {
 			t.Fatalf("expected all GitHub-relayed items held initially")
 		}
@@ -2415,7 +2424,9 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 		pr := be.open()
 		approveHeld := func(c ThreadComment, author string) {
 			t.Helper()
-			be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: author, relayedFrom: "github", body: c.Body})
+			if _, _, err := be.s.passOrHold(be.ctx, be.s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: author, relayedFrom: "github", body: c.Body}); err != nil {
+				t.Fatal(err)
+			}
 			held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -2575,7 +2586,9 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 			pr.ID, noteBody, textHash(noteBody), be.admin.ID()); err != nil {
 			t.Fatal(err)
 		}
-		be.s.screenNotes(be.ctx, fj, pr, []PRNote{{ID: "c-11922", Kind: "comment", Author: "mirror", Body: noteBody}})
+		if _, err := be.s.screenNotes(be.ctx, fj, pr, []PRNote{{ID: "c-11922", Kind: "comment", Author: "mirror", Body: noteBody}}); err != nil {
+			t.Fatal(err)
+		}
 		var state, relayedFrom string
 		var decidedBy sql.NullInt64
 		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state, relayed_from, decided_by FROM outside_pr_text WHERE pr_id = ? AND external_id = 'c-11922'`, pr.ID).

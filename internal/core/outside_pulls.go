@@ -151,15 +151,15 @@ type heldPR struct {
 // passOrHold reports whether a person approved this very text and returns the
 // stored text they saw (capped at 20,000 chars so unseen trailing bytes never
 // pass approval); otherwise it is held for one (a text they discarded stays out).
-func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldPR) (string, bool) {
+func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldPR) (string, bool, error) {
 	hash := textHash(h.body)
 	var state, was, shown string
 	err := q.QueryRowContext(ctx, `SELECT state, body_hash, body FROM outside_pr_text WHERE pr_id = ? AND external_id = ?`, prID, h.externalID).Scan(&state, &was, &shown)
 	if err == nil && was == hash && state == outsideApproved {
-		return shown, true
+		return shown, true, nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", false
+		return "", false, err
 	}
 	now := s.nowMS()
 	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, path, line, body, body_hash, created_at, updated_at)
@@ -171,8 +171,9 @@ func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldP
 		WHERE outside_pr_text.body_hash != excluded.body_hash OR outside_pr_text.relayed_from != excluded.relayed_from`,
 		prID, h.externalID, h.kind, h.author, h.relayedFrom, h.url, h.path, h.line, clipText(strings.TrimSpace(h.body), 20000), hash, now, now); err != nil {
 		s.log.WarnContext(ctx, "hold text from outside", "pr", prID, "err", err)
+		return "", false, err
 	}
-	return "", false
+	return "", false, nil
 }
 
 // isOutsidePRApprovedErr reports whether a person explicitly approved this
@@ -193,7 +194,7 @@ func (s *Service) isOutsidePRApprovedErr(ctx context.Context, q queryer, prID in
 // screenThreads leaves out of a pull request's review threads what someone
 // from outside wrote and no person approved, holding it for a person. Every
 // reader of the forge's threads goes through it.
-func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, threads []ReviewThread) []ReviewThread {
+func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, threads []ReviewThread) ([]ReviewThread, error) {
 	v := s.prVoice(ctx, f)
 	out := make([]ReviewThread, 0, len(threads)) // the caller's read may be kept for another
 	for _, t := range threads {
@@ -201,8 +202,11 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 		var kept []ThreadComment
 		for _, c := range t.Comments {
 			if res := v.screenComment(ctx, s.db.R, c.Author, c.Body, true); res.Outside {
-				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: res.Author,
+				shown, ok, err := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: res.Author,
 					relayedFrom: res.SourceKind, url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body})
+				if err != nil {
+					return nil, err
+				}
 				if !ok {
 					continue
 				}
@@ -252,18 +256,21 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 			out = append(out, t)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // screenNotes does the same for reviews and conversation comments.
-func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, notes []PRNote) []PRNote {
+func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, notes []PRNote) ([]PRNote, error) {
 	v := s.prVoice(ctx, f)
-	out := notes[:0]
+	out := make([]PRNote, 0, len(notes))
 	for _, n := range notes {
 		if strings.TrimSpace(n.Body) != "" {
 			if res := v.screenComment(ctx, s.db.R, n.Author, n.Body, true); res.Outside {
-				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
+				shown, ok, err := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
 					author: res.Author, relayedFrom: res.SourceKind, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
+				if err != nil {
+					return nil, err
+				}
 				if !ok {
 					continue
 				}
@@ -272,7 +279,7 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 		}
 		out = append(out, n)
 	}
-	return out
+	return out, nil
 }
 
 // screenPull decides, as recordPR stores a pull request, whether it waits

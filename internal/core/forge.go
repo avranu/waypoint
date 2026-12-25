@@ -396,18 +396,6 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		if err != nil {
 			return nil, err
 		}
-		for _, oid := range recon.releaseOutsideText {
-			o, err := s.outsideRow(ctx, s.db.R, oid)
-			if errors.Is(err, ErrNotFound) {
-				continue
-			} else if err != nil {
-				s.log.WarnContext(ctx, "mirror reconcile: read releasable outside comment", "outside", oid, "err", err)
-				continue
-			}
-			if err := s.letInOutside(ctx, SystemActor(), o, true); err != nil {
-				s.log.WarnContext(ctx, "mirror reconcile: release mapped outside comment", "outside", oid, "err", err)
-			}
-		}
 		s.rereadReviewComments(ctx, recon.rereadPRs)
 		if newMirrorAccount != "" {
 			// Re-read synced repos in the background to pick up any headerless

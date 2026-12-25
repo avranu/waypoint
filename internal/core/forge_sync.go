@@ -138,7 +138,7 @@ func hostOf(raw string) string {
 }
 
 func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int64, action string, c ForgeComment) error {
-	body := truncateBytes(strings.TrimSpace(c.Body), maxCommentLen)
+	body := truncateForgeCommentBody(c.Body, maxCommentLen)
 	screen := s.screenForgeComment(ctx, s.db.R, f, c.Author, c.Body, false)
 	outside, agent, author := screen.Outside, screen.Agent, screen.Author
 	sys := forgeSyncActor(f, author, agent)
