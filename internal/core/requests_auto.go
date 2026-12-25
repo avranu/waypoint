@@ -459,6 +459,15 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 	if successorID == 0 {
 		return true
 	}
+	// The rule a kept wakeup is moved by: not to someone who may no longer read it.
+	current, _, cerr := s.threadWakeupCurrent(ctx, r.userID, fmt.Sprintf("request:%d", r.ID))
+	if cerr != nil {
+		s.log.WarnContext(ctx, "request decision wakeup: check access failed; will retry", "request", r.ID, "err", cerr)
+		return false
+	}
+	if !current {
+		return true
+	}
 	body := DecisionsText([]*Request{r})
 	if strings.TrimSpace(body) == "" {
 		return true

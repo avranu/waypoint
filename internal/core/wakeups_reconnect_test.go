@@ -963,3 +963,38 @@ func TestStageRetryDroppedOnceSuperseded(t *testing.T) {
 		t.Fatal("the prompt of an aborted stage was retried")
 	}
 }
+
+// Audit 6029.1's sibling: the direct hand-off of a decision to a successor
+// checks the person may still read the request, as a moved wakeup does.
+func TestHandedDecisionChecksAccess(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	collab := a.user("handaccess", false)
+	if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	ag := &Actor{User: collab.User, Agent: "google/antigravity"}
+	old := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "hand-old", "box", "antigravity", "/work/h", "gemini-4-neon", "high", "thr-hand", "")
+	ag.Session, ag.SessionMachine = old, "box"
+	req, _, err := a.s.CreateRequest(a.ctx, ag, RequestInput{Kind: RequestAction, Project: a.p.Key, Title: "Ask"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, old)
+	if err := a.s.RemoveMember(a.ctx, a.admin, a.p.Key, collab.User.Username); err != nil {
+		t.Fatal(err)
+	}
+	a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "hand-new", "box", "antigravity", "/work/h", "gemini-4-neon", "high", "thr-hand", "")
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Done"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	var queued, delivered int
+	if err := a.s.db.R.QueryRow(`SELECT (SELECT count(*) FROM session_messages WHERE step_key LIKE 'request:%'),
+		(SELECT count(*) FROM requests WHERE id = ? AND delivered_at IS NOT NULL)`, req.ID).Scan(&queued, &delivered); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 0 || delivered != 0 {
+		t.Fatalf("revoked user was handed the decision: %d messages, delivered %d", queued, delivered)
+	}
+}
