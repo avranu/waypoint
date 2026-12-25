@@ -742,9 +742,38 @@ func TestAudit6029_1_WakeupsFollowWorktreeRestart(t *testing.T) {
 		}
 		return id
 	}
+	n := 0
+	// watch is the same restart with the merge still to come.
+	watch := func(nextTask int64) (moved bool) {
+		t.Helper()
+		n++
+		cwd := fmt.Sprintf("/work/watch-%d", n)
+		old := sess(fmt.Sprintf("watch-old-%d", n), cwd, waiting.ID)
+		execWake(t, a, `INSERT INTO pr_merge_subscriptions(pr_id, session_id, user_id, state, created_at, updated_at, expires_at)
+			SELECT id, ?, ?, 'waiting', 1, 1, ? FROM pull_requests WHERE number = 99`, old, a.admin.ID(), a.clockNow().UnixMilli()+100000)
+		endWake(t, a, old)
+		next := sess(fmt.Sprintf("watch-next-%d", n), cwd, nextTask)
+		x, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, next), a.clockNow().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.write(a.ctx, SystemActor(), func(t *tx) error { return a.s.moveOrphanMessages(a.ctx, t, x) }); err != nil {
+			t.Fatal(err)
+		}
+		var on int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM pr_merge_subscriptions WHERE session_id IN (?, ?)`, old, next).Scan(&on); err != nil {
+			t.Fatal(err)
+		}
+		return on == next
+	}
+	if !watch(0) {
+		t.Error("a merge watch did not follow a plain restart")
+	}
+	if watch(other.ID) {
+		t.Error("a merge watch moved to a session on another task")
+	}
 	// run queues key on a session on waiting that then ends, starts the next
 	// one on nextTask, and returns where the message is and its state.
-	n := 0
 	run := func(key string, nextTask int64) (moved bool, state string) {
 		t.Helper()
 		n++

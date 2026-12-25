@@ -1238,7 +1238,24 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 		}
 		s.log.InfoContext(ctx, "session message moved to the next session", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID)
 	}
-	return nil
+	return s.moveOrphanMergeWatches(ctx, t, x, mine)
+}
+
+// moveOrphanMergeWatches hands the merge watches of a session that ended in
+// x's worktree to x, by the rule its wakeups go by: without a T3 thread to
+// follow, a watch expires with its session when the pull request merges.
+func (s *Service) moveOrphanMergeWatches(ctx context.Context, t *tx, x *AgentSession, mine sql.NullInt64) error {
+	on := mine
+	if !on.Valid {
+		on = x.issueID
+	}
+	// OR IGNORE: x may already watch that pull request.
+	_, err := t.ExecContext(ctx, `UPDATE OR IGNORE pr_merge_subscriptions SET session_id = ?
+		WHERE state = ? AND user_id = ? AND t3_thread_id = '' AND session_id IN (SELECT id FROM agent_sessions
+			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ? AND state = 'ended' AND ended_at > ?
+			AND (? IS NULL OR issue_id IS NULL OR issue_id = ?))`,
+		x.ID, PRMergeSubWaiting, x.userID, x.userID, x.Machine, x.Cwd, x.ID, s.nowMS()-orphanMessageAge.Milliseconds(), on, on)
+	return err
 }
 
 // isWakeupKey: the step key is news the session asked or waits to be told of
