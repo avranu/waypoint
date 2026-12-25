@@ -37,8 +37,9 @@ func (e *modelUnknownRefusal) Unwrap() error { return e.error }
 // rejectionDisagreementRefusal is the refusal of a rejection an eligible
 // cross-family verifier disagreed with (WP-2829). Disagreement is
 // authoritative — the rejection is refused regardless of the rejecter's
-// strength — told apart from verification being unavailable (which falls
-// back to the strength gate) so prepareAgentRejections can cancel the batch.
+// strength — told apart from structural unavailability (no eligible verifier
+// configured, or the rejecter's family unknown, which falls back to the
+// strength gate) so prepareAgentRejections can cancel the batch.
 type rejectionDisagreementRefusal struct{ error }
 
 func (e *rejectionDisagreementRefusal) Unwrap() error { return e.error }
@@ -586,16 +587,20 @@ func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, ver
 }
 
 // weighRejections holds an agent's rejection of findings to the updated
-// rejection policy (WP:R-569, WP-1825, WP-2564, WP-2829): outside the round's
-// own, it gives evidence and carries a verified cross-family confirmation
-// (verified) bound to the exact rejecter and finder whenever verification
-// could run (a verifier's disagreement is refused earlier, in
-// prepareAgentRejections, regardless of strength). Only when verification
-// was genuinely unavailable (unavailable's note for the finding) does the
+// rejection policy (WP:R-569, WP-1825, WP-2564, WP-2829, WP-6053.1): outside
+// the round's own, it gives evidence and carries a verified cross-family
+// confirmation (verified) bound to the exact rejecter and finder whenever
+// verification could run (a verifier's disagreement, and any runtime
+// verification failure, are refused earlier, in prepareAgentRejections,
+// regardless of strength). Only structural unavailability — no eligible
+// verifier configured (globally or for the finding) or the rejecter's model
+// family unknown, recorded as unavailable's note for the finding — lets the
 // strength gate apply: satisfying strength.CompareWithBar accepts with an
-// at_least record, otherwise the refusal carries the unavailable note. It
-// returns what to keep with each verdict. It reads on the transaction that
-// writes the verdicts, so what it weighed is what is kept.
+// at_least record, otherwise the refusal carries the unavailable note. A
+// finding with neither a bound verified record nor a structural unavailable
+// note (binding mismatch, or a sibling linked after prepare) fails closed
+// (WP-6053.3). It returns what to keep with each verdict. It reads on the
+// transaction that writes the verdicts, so what it weighed is what is kept.
 func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef, verified map[findingRef]verifiedRejection, unavailable map[findingRef]string) (map[findingRef]rejectionRecord, error) {
 	out := map[findingRef]rejectionRecord{}
 	var rejecter *strength.Model
@@ -659,8 +664,16 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			out[r] = vr.record
 			continue
 		}
+		// No bound verified record: only a structural unavailable note may
+		// fall back to the strength gate (WP-6053.3). Neither means
+		// verification didn't complete for this finding under the models
+		// weighed here — refuse fail-closed rather than accept unverified.
+		note := unavailable[r]
+		if note == "" {
+			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, reason, "cross-family verification didn't complete for this finding; retry the rejection")
+		}
 		if verdict == strength.Weaker {
-			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, reason, unavailable[r])
+			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, reason, note)
 		}
 		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 	}

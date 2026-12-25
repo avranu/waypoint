@@ -60,12 +60,15 @@ with an independent cross-family model (a trusted model from a separate model
 family, with read-only repo access) whenever a verifier can run, and a
 verifier's disagreement refuses the rejection regardless of the rejecting
 model's strength — routing the same claim through a stronger agent doesn't
-change the outcome. The strength rule applies only when no eligible verifier or
-repository access is available: a known model at least as strong as the finder
-(or a trusted tier 2+ model for unranked free/bar-bounded gateway finders,
-tier 3+ flagship for other recorded unranked finders, or fable/mythos for
-unrecorded finders). Never ask a person to run wp audit mark rejected on an
-agent's behalf. People are held to neither.`,
+change the outcome. The strength rule applies only when no eligible verifier
+is configured (or this session's model family is unknown) — a known model at
+least as strong as the finder (or a trusted tier 2+ model for unranked
+free/bar-bounded gateway finders, tier 3+ flagship for other recorded unranked
+finders, or fable/mythos for unrecorded finders). When a verifier runs but
+cannot complete — repository access unavailable, verifier unreachable or
+ineligible — the rejection is refused until a retry can verify it. Never ask
+a person to run wp audit mark rejected on an agent's behalf. People are held
+to neither.`,
 			examples: []string{"wp audit mark 12.1 12.3 confirmed", "wp audit mark 12.4 confirmed --issue WP-401", "wp audit mark 12.1 fixed -m \"checked in abc1234\"", `wp audit mark 12.2 rejected -m "the caller holds the lock" --evidence "internal/x.go:40 takes the lock before the call"`}, run: auditMark},
 		{name: "report", args: "[KEY] -f FILE | --none -m SUMMARY", summary: "record what the adversarial review you ran yourself found, as your task's review round",
 			about: `For an agent session whose review round was its own to run (wp ship
