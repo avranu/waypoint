@@ -1928,6 +1928,9 @@ afterQueuedJob:
 		}
 	}
 	if parkedOn(b, pr.HeadSHA) && !s.settledWhileParked(ctx, b, pr) && !s.restOver(ctx, b, pr) {
+		if s.unparkBaseRed(ctx, b, pr) {
+			return
+		}
 		if r := lastRound(b); resting(r) {
 			// A first failure on the head is ruled out as a flake while it
 			// rests too: no round runs on it meanwhile (WP-1853).

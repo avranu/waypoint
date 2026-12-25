@@ -3,9 +3,12 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // baseFailing reads the jobs that fail on pr's base's tip, as its CI last
@@ -136,14 +139,119 @@ func allFailedBaseRed(failed []string, baseRed map[string]bool) bool {
 	return true
 }
 
+const baseRedWaitPrefix = "waiting for failing base check"
+
 func baseRedWaitText(baseRef string, failed []string) string {
-	return fmt.Sprintf("waiting for failing base check%s on %s to pass: %s", plural(len(failed)), cmp(baseRef, "its base"), joinAnd(failed))
+	return fmt.Sprintf("%s%s on %s to pass: %s", baseRedWaitPrefix, plural(len(failed)), cmp(baseRef, "its base"), joinAnd(failed))
 }
 
-// waitForBaseRed holds a pull request in BabysitWatching when its only failed
-// checks already fail on pr.BaseRef (RoundBase) and the PR is not itself
-// fixing the base, avoiding futile runner rounds and needs_person parking
-// (WP-2832).
+func baseRedPendingWaitText(baseRef, tip string, failed []string) string {
+	base := cmp(baseRef, "its base")
+	return fmt.Sprintf("%s (new %s tip %s CI is still pending)", baseRedWaitText(baseRef, failed), base, short(tip))
+}
+
+func splitJoinAnd(s string) []string {
+	if s == "" {
+		return nil
+	}
+	if i := strings.LastIndex(s, " and "); i >= 0 {
+		out := strings.Split(s[:i], ", ")
+		return append(out, s[i+5:])
+	}
+	return []string{s}
+}
+
+// baseRedWaitCovers reports whether every failed check's job is already named
+// in a base-red wait message, so a new non-base failure is never held while
+// waiting for a new base tip's CI to settle.
+func baseRedWaitCovers(wait string, failed []string) bool {
+	if len(failed) == 0 || !strings.HasPrefix(wait, baseRedWaitPrefix) {
+		return false
+	}
+	_, rest, ok := strings.Cut(wait, ": ")
+	if !ok {
+		return false
+	}
+	if strings.HasSuffix(rest, " CI is still pending)") {
+		if i := strings.LastIndex(rest, " (new "); i >= 0 {
+			rest = rest[:i]
+		}
+	}
+	jobs := map[string]bool{}
+	for _, name := range splitJoinAnd(rest) {
+		jobs[checkJob(strings.TrimSpace(name))] = true
+	}
+	for _, name := range failed {
+		if !jobs[checkJob(name)] {
+			return false
+		}
+	}
+	return true
+}
+
+func baseRedRereadKey(forgeID int64, repo, tip string) string {
+	return "reread:" + strconv.FormatInt(forgeID, 10) + ":" + strings.ToLower(repo) + ":" + tip
+}
+
+// refreshBaseTipIfStale re-reads tip's CI from the forge at most once per
+// every interval across all PRs waiting on that base tip (audit 6107.6).
+func (s *Service) refreshBaseTipIfStale(ctx context.Context, pr *PullRequest, tip string, every time.Duration) bool {
+	key := baseRedRereadKey(pr.ForgeID, pr.Repo, tip)
+	now := s.now()
+	if at, ok := s.baseRed.Load(key); ok && now.Sub(at.(time.Time)) < every {
+		return false
+	}
+	s.baseRed.Store(key, now)
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return false
+	}
+	if err := s.refreshHead(ctx, f, pr.Repo, tip); err != nil {
+		s.log.DebugContext(ctx, "refresh base tip checks", "repo", pr.Repo, "tip", short(tip), "err", err)
+		return false
+	}
+	return true
+}
+
+// baseTipCISettled reports whether tip has a settled CI state stored in
+// ci_heads (passed, failed, or none). Missing or pending rows return false so
+// an existing base-red hold is not dropped when the base moves before the new
+// tip's CI completes (audit 6107.5).
+func (s *Service) baseTipCISettled(ctx context.Context, pr *PullRequest, tip string) (bool, error) {
+	var state string
+	err := s.db.R.QueryRowContext(ctx, `SELECT state FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`,
+		pr.ForgeID, pr.Repo, tip).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return state == CIPassed || state == CIFailed || state == CINone, nil
+}
+
+func (s *Service) holdBaseRed(ctx context.Context, b *Babysit, pr *PullRequest, msg string) {
+	if pr.QueuedAt != nil {
+		s.leaveQueueWhy(ctx, pr, msg)
+		pr.QueuedAt = nil
+		s.nudgeLine(ctx, pr)
+	}
+	s.setState(ctx, b, pr, BabysitWatching, msg)
+}
+
+func (s *Service) prChurnTripped(ctx context.Context, pr *PullRequest, churn *PRChurnStatus) bool {
+	if churn == nil {
+		churn = s.prChurnStatus(ctx, pr)
+	}
+	return churn != nil && churn.HoldActive && churn.Report.Tripped
+}
+
+// waitForBaseRed holds a pull request in BabysitWatching (leaving the merge
+// line if queued) when its only failed checks already fail on pr.BaseRef
+// (RoundBase) and the PR is not itself fixing the base, avoiding futile runner
+// rounds and needs_person parking (WP-2832). While already holding, it
+// periodically re-reads the base tip (audit 6107.6) and keeps holding if the
+// base moved to a new tip whose CI has not settled yet (audit 6107.5).
 func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullRequest, failed []string, churn *PRChurnStatus) bool {
 	if pr.Outside || len(failed) == 0 || (b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait)) {
 		return false
@@ -153,13 +261,32 @@ func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullReques
 		s.log.WarnContext(ctx, "read what fails on the base before dispatching a round", "pr", pr.ID, "err", err)
 		return false
 	}
-	if tip == "" || !allFailedBaseRed(failed, baseRed) {
+	if tip == "" {
 		return false
 	}
-	if churn == nil {
-		churn = s.prChurnStatus(ctx, pr)
+	waitingBaseRed := b.State == BabysitWatching && strings.HasPrefix(b.Wait, baseRedWaitPrefix)
+	if waitingBaseRed && s.refreshBaseTipIfStale(ctx, pr, tip, parkReread) {
+		baseRed, err = s.baseFailingAt(ctx, pr, tip)
+		if err != nil {
+			s.log.WarnContext(ctx, "re-read what fails on the base after refresh", "pr", pr.ID, "err", err)
+			return false
+		}
 	}
-	if churn != nil && churn.HoldActive && churn.Report.Tripped {
+	if !allFailedBaseRed(failed, baseRed) {
+		if waitingBaseRed && baseRedWaitCovers(b.Wait, failed) {
+			settled, serr := s.baseTipCISettled(ctx, pr, tip)
+			if serr != nil {
+				s.log.WarnContext(ctx, "read base tip CI state before dropping base-red hold", "pr", pr.ID, "tip", short(tip), "err", serr)
+				return false
+			}
+			if !settled && !s.prChurnTripped(ctx, pr, churn) {
+				s.holdBaseRed(ctx, b, pr, baseRedPendingWaitText(pr.BaseRef, tip, failed))
+				return true
+			}
+		}
+		return false
+	}
+	if s.prChurnTripped(ctx, pr, churn) {
 		return false
 	}
 	fixes, err := s.fixesBase(ctx, pr, tip, baseRed)
@@ -170,6 +297,62 @@ func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullReques
 	if fixes {
 		return false
 	}
-	s.setState(ctx, b, pr, BabysitWatching, baseRedWaitText(pr.BaseRef, failed))
+	s.baseRed.LoadOrStore(baseRedRereadKey(pr.ForgeID, pr.Repo, tip), s.now())
+	s.holdBaseRed(ctx, b, pr, baseRedWaitText(pr.BaseRef, failed))
+	return true
+}
+
+// unparkBaseRed releases a PR already parked solely over failed checks when
+// every currently failing check on its head also fails on pr.BaseRef and the
+// PR has no other actionable work, conflict, churn hold, or base fix
+// (audit 6107.2, WP-2832).
+func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest) bool {
+	r := lastRound(b)
+	if r == nil || pr.Outside || r.Parked == "" || r.Reply != "" || r.Conflict ||
+		len(r.ParkedOn) > 0 || len(r.ParkNamed) > 0 || r.ParkedChurn || r.ParkedAuditVerify ||
+		len(r.ParkedChecks) == 0 || len(r.Comments) > 0 || len(r.Findings) > 0 {
+		return false
+	}
+	if pr.ciSHA != pr.HeadSHA || pr.CIState != CIFailed {
+		return false
+	}
+	checks, err := s.prChecks(ctx, pr)
+	if err != nil {
+		return false
+	}
+	var failed []string
+	for _, c := range checks {
+		if c.State == CheckFailed && !cancelledCheck(c.Description) {
+			failed = append(failed, c.Name)
+		}
+	}
+	if len(failed) == 0 || s.roundConflict(ctx, pr) || len(s.auditRoundWork(ctx, b, pr.ID)) > 0 {
+		return false
+	}
+	comments, err := s.reviewComments(ctx, s.db.R, pr.ID)
+	if err != nil {
+		return false
+	}
+	if work, _, _ := s.commentWork(ctx, pr, b, comments); len(work) > 0 {
+		return false
+	}
+	tip, baseRed, err := s.baseFailing(ctx, pr)
+	if err != nil || tip == "" || !allFailedBaseRed(failed, baseRed) || s.prChurnTripped(ctx, pr, nil) {
+		return false
+	}
+	fixes, err := s.fixesBase(ctx, pr, tip, baseRed)
+	if err != nil || fixes {
+		return false
+	}
+	msg := baseRedWaitText(pr.BaseRef, failed)
+	r.Reply = capText(fmt.Sprintf("Released from park: %s.", msg), 4000)
+	raw, _ := json.Marshal(b.Rounds)
+	if err := s.setBabysit(ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
+		r.Reply = ""
+		return false
+	}
+	s.withdrawParkRequest(ctx, b, r)
+	s.baseRed.LoadOrStore(baseRedRereadKey(pr.ForgeID, pr.Repo, tip), s.now())
+	s.holdBaseRed(ctx, b, pr, msg)
 	return true
 }

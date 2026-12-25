@@ -92,6 +92,7 @@ func (s *Service) refreshStaleChecks(ctx context.Context, prID int64) bool {
 
 func watchingStaleChecks(wait string) bool {
 	return strings.HasPrefix(wait, checksWait) || strings.HasPrefix(wait, checksUnreadWait) ||
+		strings.HasPrefix(wait, baseRedWaitPrefix) ||
 		(strings.HasPrefix(wait, joinLineWait) && strings.HasSuffix(wait, joinLineChecksError))
 }
 
