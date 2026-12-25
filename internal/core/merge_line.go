@@ -1589,18 +1589,22 @@ func (s *Service) lineUpdateAct(ctx context.Context, ls *lineState, a lineAction
 		}
 		if err := s.markDraft(ctx, pr); err != nil {
 			s.log.WarnContext(ctx, "revert draft after failed branch update", "repo", pr.Repo, "pr", pr.Number, "err", err)
-		} else {
-			pr.State, pr.ReadyAt = "draft", nil
+			return
 		}
+		pr.State, pr.ReadyAt = "draft", nil
 		cancelOldHeadRuns()
 	}
 	switch s.updateIfBehindThen(ctx, pr, before) {
 	case upToDate:
 		before()
 	case upUpdated:
-		// The branch update pushed a new merge commit; cancel any full-tier
-		// edited run that readyForUpdate fired on the superseded oldHead.
-		cancelOldHeadRuns()
+		// Cancel any full-tier edited run that readyForUpdate fired on the
+		// superseded oldHead, only after confirming the forge actually moved
+		// the PR head (a forge may answer 200 to UpdateBranch without pushing
+		// a new commit; cancelling oldHead then would kill the live run).
+		if promoted && oldHead != "" && s.headMovedOnForge(ctx, ls.f, pr, oldHead) {
+			cancelOldHeadRuns()
+		}
 	case upConflict:
 		rollbackPromotion()
 		s.lineDrop(ctx, ls.ref, pr, reasonConflict(pr.BaseRef)+"; a round resolves it")
@@ -1610,6 +1614,24 @@ func (s *Service) lineUpdateAct(ctx context.Context, ls *lineState, a lineAction
 			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base")+": couldn't bring the branch up to date; trying again")
 		}
 	}
+}
+
+// headMovedOnForge reports whether the forge currently shows pr at a commit
+// other than oldHead. It fails closed (false) if the forge cannot be queried
+// or does not confirm a new head SHA.
+func (s *Service) headMovedOnForge(ctx context.Context, f *Forge, pr *PullRequest, oldHead string) bool {
+	if f == nil || pr == nil || oldHead == "" {
+		return false
+	}
+	prc, ok := s.Forges.(ForgePRs)
+	if !ok {
+		return false
+	}
+	fp, err := prc.GetPR(ctx, f, pr.Repo, pr.Number)
+	if err != nil || fp == nil || fp.HeadSHA == "" {
+		return false
+	}
+	return !sameSHA(fp.HeadSHA, oldHead)
 }
 
 // readyForUpdate marks pr's draft ready before an update of its branch. It

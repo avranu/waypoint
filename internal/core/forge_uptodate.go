@@ -332,6 +332,7 @@ func (s *Service) updateIfBehindThen(ctx context.Context, pr *PullRequest, befor
 const (
 	syncSkip = iota
 	syncUpdated
+	syncWaiting
 	syncLanded
 	syncConflict
 )
@@ -361,13 +362,21 @@ func (s *Service) syncBranchBeforeRerun(ctx context.Context, b *Babysit, pr *Pul
 	if s.inCandidate(ctx, pr.ID) {
 		return syncSkip
 	}
-	if b != nil {
-		if _, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+	if b == nil {
+		var err error
+		b, err = s.activeBabysit(ctx, s.db.R, pr.ID)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read active babysit before syncing branch for rerun", "pr", pr.ID, "err", err)
+			}
 			return syncSkip
 		}
-		if hasActiveHeldEdit(b, pr.HeadSHA) {
-			return syncSkip
-		}
+	}
+	if _, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+		return syncSkip
+	}
+	if b != nil && hasActiveHeldEdit(b, pr.HeadSHA) {
+		return syncSkip
 	}
 	if active, _ := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
 		return syncSkip
@@ -390,8 +399,10 @@ func (s *Service) syncBranchBeforeRerun(ctx context.Context, b *Babysit, pr *Pul
 		}
 	}
 	switch s.updateIfBehind(ctx, pr) {
-	case upUpdated, upWaiting:
+	case upUpdated:
 		return syncUpdated
+	case upWaiting:
+		return syncWaiting
 	case upLanded:
 		return syncLanded
 	case upConflict:

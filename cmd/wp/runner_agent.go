@@ -595,7 +595,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	var preConflict *preRoundConflict
 	var preMerged *preRoundMerge
 	if !in.ReadOnly && in.Push && in.Target != "" && in.Target != in.Branch {
-		preConflict, preMerged = p.preparePreRoundBase(ctx, run, bare, work, env, in, baseSHA)
+		var perr error
+		preConflict, preMerged, perr = p.preparePreRoundBase(ctx, run, bare, work, env, in, baseSHA)
+		if perr != nil {
+			return failed("pre-round sync of %s failed to restore clean checkout: %v", in.Target, perr)
+		}
 		if preMerged != nil {
 			workStartSHA = preMerged.mergeSHA
 			in.Prompt = preMerged.promptNote() + in.Prompt
@@ -1380,7 +1384,11 @@ func (p *runnerProc) execPatch(ctx context.Context, run *jobRun, in agentJob) ou
 	commits := []string{sha}
 	headSHA := sha
 	if in.MergeTarget && in.Target != "" && in.Target != in.Branch {
-		if merged := p.mergeTargetCleanly(ctx, run, bare, work, env, in, sha); merged != nil {
+		merged, merr := p.mergeTargetCleanly(ctx, run, bare, work, env, in, sha)
+		if merr != nil {
+			return failed("pre-push sync of %s failed to restore clean checkout: %v", in.Target, merr)
+		}
+		if merged != nil {
 			commits = append(commits, merged.mergeSHA)
 			headSHA = merged.mergeSHA
 		}
@@ -2033,42 +2041,61 @@ func (p *runnerProc) commitCleanMerge(ctx context.Context, work, headSHA, target
 	return sha, nil
 }
 
-// tryDirectCleanMerge performs a clean merge of targetSHA into work using
-// `git merge --no-edit` (aborting cleanly if it conflicts) as a fallback when
-// `git merge-tree --write-tree` isn't supported (git < 2.38).
-func (p *runnerProc) tryDirectCleanMerge(ctx context.Context, work, targetSHA, targetRef, branchLabel string) (string, bool) {
+// tryDirectCleanMerge performs a clean merge of targetSHA into headSHA in work
+// using `git merge --no-ff` (aborting and resetting cleanly to headSHA on any
+// failure) as a fallback when `git merge-tree --write-tree` isn't supported
+// (git < 2.38). A non-nil error means the worktree could not be restored to a
+// clean state at headSHA.
+func (p *runnerProc) tryDirectCleanMerge(ctx context.Context, work, headSHA, targetSHA, targetRef, branchLabel string) (string, bool, error) {
+	restore := func(cause error) error {
+		_, _ = p.git(ctx, work, "merge", "--abort")
+		if _, err := p.git(ctx, work, "reset", "--hard", "--quiet", headSHA); err != nil {
+			return fmt.Errorf("%v; reset to %s failed: %w", cause, headSHA[:min(len(headSHA), 12)], err)
+		}
+		if _, err := p.git(ctx, work, "clean", "-fdq"); err != nil {
+			return fmt.Errorf("%v; clean failed: %w", cause, err)
+		}
+		if _, err := p.git(ctx, work, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+			return fmt.Errorf("%v; MERGE_HEAD still present after reset", cause)
+		}
+		cur, err := p.git(ctx, work, "rev-parse", "HEAD")
+		if err != nil || strings.TrimSpace(cur) != headSHA {
+			return fmt.Errorf("%v; HEAD is %q after reset, want %s", cause, strings.TrimSpace(cur), headSHA)
+		}
+		return nil
+	}
 	msg := fmt.Sprintf("Merge branch '%s' into %s", targetRef, branchLabel)
 	args := append(p.gitIdentity(ctx, work), "merge", "--quiet", "--no-ff", "-m", msg, targetSHA)
 	if _, err := p.gitIn(ctx, work, nil, nil, args...); err != nil {
-		_, _ = p.git(ctx, work, "merge", "--abort")
-		return "", false
+		return "", false, restore(err)
 	}
 	sha, err := p.git(ctx, work, "rev-parse", "HEAD")
 	if err != nil {
-		return "", false
+		return "", false, restore(err)
 	}
 	sha = strings.TrimSpace(sha)
 	if !hexObjectID.MatchString(sha) {
-		return "", false
+		return "", false, restore(fmt.Errorf("unexpected HEAD id %q", sha))
 	}
-	return sha, true
+	return sha, true, nil
 }
 
 // mergeTargetCleanly merges in.Target into headSHA in work when in.Target is
-// ahead of headSHA and merges with zero conflicts. Returns nil when already up
-// to date, conflicted, or target cannot be resolved.
-func (p *runnerProc) mergeTargetCleanly(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, headSHA string) *preRoundMerge {
+// ahead of headSHA and merges with zero conflicts. Returns (nil, nil) when
+// already up to date, conflicted, or target cannot be resolved; returns a
+// non-nil error only if a direct merge fallback failed and left work dirty.
+func (p *runnerProc) mergeTargetCleanly(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, headSHA string) (*preRoundMerge, error) {
 	targetSHA, err := p.resolveBase(ctx, bare, in.Target, env)
 	if err != nil || targetSHA == "" || targetSHA == headSHA {
-		return nil
+		return nil, nil
 	}
 	behindOut, err := p.git(ctx, work, "rev-list", "--count", headSHA+".."+targetSHA)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	behind, err := strconv.Atoi(strings.TrimSpace(behindOut))
 	if err != nil || behind <= 0 {
-		return nil
+		return nil, nil
 	}
 	branchLabel := orStr(in.Branch, in.Base)
 	shortTarget := targetSHA[:min(len(targetSHA), 12)]
@@ -2078,22 +2105,25 @@ func (p *runnerProc) mergeTargetCleanly(ctx context.Context, run *jobRun, bare, 
 	case err == nil:
 		tree := strings.TrimSpace(strings.Split(out, "\x00")[0])
 		if !hexObjectID.MatchString(tree) {
-			return nil
+			return nil, nil
 		}
 		var merr error
 		mergeSHA, merr = p.commitCleanMerge(ctx, work, headSHA, targetSHA, tree, in.Target, branchLabel)
 		if merr != nil {
 			fmt.Fprintf(run.out, "Pre-round sync: couldn't commit clean merge of %s: %v\n", in.Target, merr)
-			return nil
+			return nil, nil
 		}
 	case gitExitCode(err) == 1:
-		return nil
+		return nil, nil
 	default:
 		// Older git without `merge-tree --write-tree`: attempt direct clean
-		// merge and abort cleanly on any conflict.
+		// merge and abort/reset cleanly on any conflict or error.
 		var ok bool
-		if mergeSHA, ok = p.tryDirectCleanMerge(ctx, work, targetSHA, in.Target, branchLabel); !ok {
-			return nil
+		var derr error
+		if mergeSHA, ok, derr = p.tryDirectCleanMerge(ctx, work, headSHA, targetSHA, in.Target, branchLabel); derr != nil {
+			return nil, derr
+		} else if !ok {
+			return nil, nil
 		}
 	}
 	fmt.Fprintf(run.out, "Pre-round sync: merged %s (%s, %d commit%s behind) cleanly into %s\n",
@@ -2103,7 +2133,7 @@ func (p *runnerProc) mergeTargetCleanly(ctx context.Context, run *jobRun, bare, 
 		targetSHA: targetSHA,
 		mergeSHA:  mergeSHA,
 		behind:    behind,
-	}
+	}, nil
 }
 
 // checkPreRoundConflict inspects whether baseSHA conflicts with in.Target
@@ -2113,7 +2143,7 @@ func (p *runnerProc) mergeTargetCleanly(ctx context.Context, run *jobRun, bare, 
 // fails for any reason other than conflicts.
 func (p *runnerProc) checkPreRoundConflict(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, baseSHA string) *preRoundConflict {
 	in.MergeTarget = false
-	conflict, _ := p.preparePreRoundBase(ctx, run, bare, work, env, in, baseSHA)
+	conflict, _, _ := p.preparePreRoundBase(ctx, run, bare, work, env, in, baseSHA)
 	return conflict
 }
 
@@ -2121,18 +2151,19 @@ func (p *runnerProc) checkPreRoundConflict(ctx context.Context, run *jobRun, bar
 // when behind and merging cleanly with in.MergeTarget enabled, it commits the
 // clean merge into work so the round edits, tests and pushes on up-to-date
 // code; when conflicted, it returns the conflict list without mutating work.
-func (p *runnerProc) preparePreRoundBase(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, baseSHA string) (*preRoundConflict, *preRoundMerge) {
+// A non-nil error means a direct merge fallback failed and left work dirty.
+func (p *runnerProc) preparePreRoundBase(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, baseSHA string) (*preRoundConflict, *preRoundMerge, error) {
 	targetSHA, err := p.resolveBase(ctx, bare, in.Target, env)
 	if err != nil || targetSHA == "" || targetSHA == baseSHA {
-		return nil, nil
+		return nil, nil, nil
 	}
 	behindOut, err := p.git(ctx, work, "rev-list", "--count", baseSHA+".."+targetSHA)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	behind, err := strconv.Atoi(strings.TrimSpace(behindOut))
 	if err != nil || behind <= 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out, err := p.gitRaw(ctx, work, nil, nil, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", baseSHA, targetSHA)
 	shortTarget := targetSHA[:min(len(targetSHA), 12)]
@@ -2148,22 +2179,26 @@ func (p *runnerProc) preparePreRoundBase(ctx context.Context, run *jobRun, bare,
 					targetSHA: targetSHA,
 					mergeSHA:  mergeSHA,
 					behind:    behind,
-				}
+				}, nil
 			} else {
 				fmt.Fprintf(run.out, "Pre-round sync: couldn't commit clean merge of %s: %v\n", in.Target, merr)
 			}
 		}
 		fmt.Fprintf(run.out, "Pre-round check: %s is %d commit%s behind %s (%s) — merges cleanly with no conflicts\n",
 			branchLabel, behind, map[bool]string{true: "", false: "s"}[behind == 1], in.Target, shortTarget)
-		return nil, nil
+		return nil, nil, nil
 	}
 	if gitExitCode(err) != 1 {
 		// Exit 1 is merge-tree's "conflicts"; anything else (an old git without
 		// merge-tree --write-tree, a missing object, a killed process) says
 		// nothing about conflicts, though MergeTarget can still try a clean
-		// direct merge (aborting cleanly on conflict).
+		// direct merge (aborting/resetting cleanly on conflict).
 		if in.MergeTarget {
-			if mergeSHA, ok := p.tryDirectCleanMerge(ctx, work, targetSHA, in.Target, branchLabel); ok {
+			mergeSHA, ok, derr := p.tryDirectCleanMerge(ctx, work, baseSHA, targetSHA, in.Target, branchLabel)
+			if derr != nil {
+				return nil, nil, derr
+			}
+			if ok {
 				fmt.Fprintf(run.out, "Pre-round sync: merged %s (%s, %d commit%s behind) cleanly into %s\n",
 					in.Target, shortTarget, behind, map[bool]string{true: "", false: "s"}[behind == 1], branchLabel)
 				return nil, &preRoundMerge{
@@ -2171,17 +2206,17 @@ func (p *runnerProc) preparePreRoundBase(ctx context.Context, run *jobRun, bare,
 					targetSHA: targetSHA,
 					mergeSHA:  mergeSHA,
 					behind:    behind,
-				}
+				}, nil
 			}
 		}
 		fmt.Fprintf(run.out, "Pre-round check against %s skipped: %v\n", in.Target, err)
-		return nil, nil
+		return nil, nil, nil
 	}
 	fields := strings.Split(out, "\x00")
 	tree := strings.TrimSpace(fields[0])
 	conflicted := slices.DeleteFunc(fields[1:], func(f string) bool { return f == "" })
 	if !hexObjectID.MatchString(tree) || len(conflicted) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	slices.Sort(conflicted)
 	conflicted = slices.Compact(conflicted)
@@ -2203,7 +2238,7 @@ func (p *runnerProc) preparePreRoundBase(ctx context.Context, run *jobRun, bare,
 		behind:    behind,
 		files:     conflicted,
 		protected: prot,
-	}, nil
+	}, nil, nil
 }
 
 func safeMergeRef(ref, fallbackSHA string) string {

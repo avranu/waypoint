@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -72,7 +73,10 @@ func TestPreparePreRoundBase_CleanMergeAndConflict(t *testing.T) {
 		p, bare, work, baseSHA, defBranch := setupRepo(t, false)
 		run := newRun(time.Minute)
 		in := agentJob{Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true, Push: true}
-		conflict, merged := p.preparePreRoundBase(context.Background(), run, bare, work, p.gitProtocolEnv(), in, baseSHA)
+		conflict, merged, err := p.preparePreRoundBase(context.Background(), run, bare, work, p.gitProtocolEnv(), in, baseSHA)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if conflict != nil {
 			t.Fatalf("unexpected conflict: %+v", conflict)
 		}
@@ -109,7 +113,10 @@ func TestPreparePreRoundBase_CleanMergeAndConflict(t *testing.T) {
 		p, bare, work, baseSHA, defBranch := setupRepo(t, true)
 		run := newRun(time.Minute)
 		in := agentJob{Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true, Push: true}
-		conflict, merged := p.preparePreRoundBase(context.Background(), run, bare, work, p.gitProtocolEnv(), in, baseSHA)
+		conflict, merged, err := p.preparePreRoundBase(context.Background(), run, bare, work, p.gitProtocolEnv(), in, baseSHA)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if merged != nil {
 			t.Fatalf("expected nil merged on conflict, got %+v", merged)
 		}
@@ -121,6 +128,63 @@ func TestPreparePreRoundBase_CleanMergeAndConflict(t *testing.T) {
 			if conflict == nil || len(conflict.files) != 1 || conflict.files[0] != "a.txt" {
 				t.Fatalf("expected conflict on a.txt, got %+v", conflict)
 			}
+		}
+	})
+
+	t.Run("direct merge fallback restores clean checkout if merge --abort fails and errors if reset fails", func(t *testing.T) {
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Case 1: merge-tree exits 129, direct merge conflicts, merge --abort fails,
+		// reset --hard recovers the worktree cleanly back to baseSHA.
+		p, bare, work, baseSHA, defBranch := setupRepo(t, true)
+		fakeBin := t.TempDir()
+		script := "#!/bin/sh\n" +
+			"for a in \"$@\"; do\n" +
+			"  case \"$a\" in\n" +
+			"    merge-tree) exit 129 ;;\n" +
+			"    --abort) echo 'abort refused' >&2; exit 1 ;;\n" +
+			"  esac\n" +
+			"done\n" +
+			"exec " + realGit + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(fakeBin, "git"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+		run := newRun(time.Minute)
+		in := agentJob{Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true, Push: true}
+		_, merged, perr := p.preparePreRoundBase(context.Background(), run, bare, work, p.gitProtocolEnv(), in, baseSHA)
+		if perr != nil || merged != nil {
+			t.Fatalf("expected clean reset recovery, merged=%+v err=%v", merged, perr)
+		}
+		if _, err := p.git(context.Background(), work, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+			t.Fatal("MERGE_HEAD still present after direct merge fallback recovery")
+		}
+		if head, err := p.git(context.Background(), work, "rev-parse", "HEAD"); err != nil || head != baseSHA {
+			t.Fatalf("HEAD = %q (%v), want %s", head, err, baseSHA)
+		}
+		if b, err := os.ReadFile(filepath.Join(work, "a.txt")); err != nil || string(b) != "feat-a\n" {
+			t.Fatalf("a.txt not cleanly restored: %q (%v)", b, err)
+		}
+
+		// Case 2: both merge --abort and reset --hard fail -> returns error so
+		// the runner refuses to start an agent on a conflicted checkout.
+		scriptFailReset := "#!/bin/sh\n" +
+			"for a in \"$@\"; do\n" +
+			"  case \"$a\" in\n" +
+			"    merge-tree) exit 129 ;;\n" +
+			"    --abort) echo 'abort refused' >&2; exit 1 ;;\n" +
+			"    reset) echo 'reset refused' >&2; exit 1 ;;\n" +
+			"  esac\n" +
+			"done\n" +
+			"exec " + realGit + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(fakeBin, "git"), []byte(scriptFailReset), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, _, perr = p.preparePreRoundBase(context.Background(), run, bare, work, p.gitProtocolEnv(), in, baseSHA)
+		if perr == nil || !strings.Contains(perr.Error(), "reset to ") {
+			t.Fatalf("expected recovery error when abort and reset fail, got %v", perr)
 		}
 	})
 }

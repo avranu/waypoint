@@ -109,7 +109,7 @@ func (s *Service) rerunForFlake(ctx context.Context, b *Babysit, pr *PullRequest
 	resting := restingOn(b, pr)
 	base := cmp(pr.BaseRef, "its base")
 	switch s.syncBranchBeforeRerun(ctx, b, pr, false) {
-	case syncUpdated:
+	case syncUpdated, syncWaiting:
 		s.flakeState(ctx, b, pr, checksWait+" after merging "+base+" into it")
 		return true
 	case syncLanded:

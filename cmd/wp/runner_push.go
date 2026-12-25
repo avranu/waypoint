@@ -66,7 +66,11 @@ func (p *runnerProc) pushMoved(ctx context.Context, run *jobRun, bare, work stri
 	}
 	if in.MergeTarget && in.Target != "" && in.Target != in.Branch && bare != "" {
 		if head, herr := p.git(ctx, work, "rev-parse", "HEAD"); herr == nil && head != "" {
-			if merged := p.mergeTargetCleanly(ctx, run, bare, work, env, in, head); merged != nil {
+			merged, merr := p.mergeTargetCleanly(ctx, run, bare, work, env, in, head)
+			if merr != nil {
+				return fmt.Errorf("syncing %s after rebase failed to restore clean checkout: %w", in.Target, merr)
+			}
+			if merged != nil {
 				commits = append(commits, merged.mergeSHA)
 				result["pre_round_merged"] = merged.targetSHA
 				if mnames, merr := p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", tip+"..HEAD"); merr == nil {

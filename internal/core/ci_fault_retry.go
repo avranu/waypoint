@@ -475,7 +475,7 @@ func (s *Service) rerunRunnerFaults(ctx context.Context, b *Babysit, pr *PullReq
 	}
 	base := cmp(pr.BaseRef, "its base")
 	switch s.syncBranchBeforeRerun(ctx, b, pr, false) {
-	case syncUpdated:
+	case syncUpdated, syncWaiting:
 		s.setState(ctx, b, pr, BabysitWatching, checksWait+" after merging "+base+" into it")
 		return report, true
 	case syncLanded:

@@ -838,7 +838,11 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		case len(stacked) > 0 && codeindex.CheckRef(stacked[0]) == nil:
 			syncTarget = "origin/" + stacked[0]
 		}
-		if c.syncBaseBeforePush(syncTarget) {
+		merged, err := c.syncBaseBeforePush(syncTarget)
+		if err != nil {
+			return nil, nil, err
+		}
+		if merged {
 			if ct, err := localGit("log", "-1", "--format=%ct", "HEAD"); err == nil {
 				if t, err := strconv.ParseInt(strings.TrimSpace(ct), 10, 64); err == nil {
 					req["head_time"] = t
@@ -1227,40 +1231,60 @@ func (c *cli) mergeBaseIfForkedTwice(base string) {
 // merge is completely clean (verified first with git merge-tree --write-tree
 // without mutating the worktree). This avoids triggering CI on stale code that
 // would immediately need another run once base is merged. Dirty tracked files,
-// an in-progress merge, or any conflict leave the working tree untouched.
-func (c *cli) syncBaseBeforePush(target string) bool {
+// an in-progress merge, a failed fetch, or any conflict leave the working tree
+// untouched. An error is returned only if a direct merge failed and could not
+// be cleanly aborted, so openPR refuses to push from a conflicted checkout.
+func (c *cli) syncBaseBeforePush(target string) (bool, error) {
 	if target == "" || codeindex.CheckRef(target) != nil {
-		return false
+		return false, nil
 	}
 	if _, err := localGit("rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
-		return false
+		return false, nil
 	}
 	if status, err := localGit("status", "--porcelain", "--untracked-files=no"); err != nil || status != "" {
-		return false
+		return false, nil
 	}
 	if name, ok := strings.CutPrefix(target, "origin/"); ok && codeindex.CheckRef(name) == nil {
-		_, _ = localGit("fetch", "-q", "origin", name)
+		if _, err := localGit("fetch", "-q", "origin", name); err != nil {
+			_, _ = fmt.Fprintf(c.err, "Notice: couldn't fetch %s before pushing (%v); skipping automatic base merge.\n", target, err)
+			return false, nil
+		}
 	}
 	if _, err := localGit("rev-parse", "-q", "--verify", target+"^{commit}"); err != nil {
-		return false
+		return false, nil
 	}
 	behindOut, err := localGit("rev-list", "--count", "HEAD.."+target)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	behind, err := strconv.Atoi(strings.TrimSpace(behindOut))
 	if err != nil || behind <= 0 {
-		return false
+		return false, nil
+	}
+	if _, err := localGit("merge-tree", "--write-tree", "--no-messages", "HEAD", target); err != nil {
+		if gitExitCode(err) == 1 {
+			_, _ = fmt.Fprintf(c.err, "Notice: %s is %d commit%s ahead of this branch with conflicts; skipping automatic merge before push (resolve with git merge %s).\n",
+				target, behind, map[bool]string{true: "", false: "s"}[behind == 1], shellJoin([]string{target}))
+			return false, nil
+		}
+		// Older git without `merge-tree --write-tree`: fall through to direct
+		// merge with verified abort below.
 	}
 	if _, err := localGit("merge", "-q", "--no-edit", target); err != nil {
-		_, _ = localGit("merge", "--abort")
-		_, _ = fmt.Fprintf(c.err, "Notice: %s is %d commit%s ahead of this branch with conflicts; skipping automatic merge before push (resolve with git merge %s).\n",
-			target, behind, map[bool]string{true: "", false: "s"}[behind == 1], shellJoin([]string{target}))
-		return false
+		abortErr := error(nil)
+		if _, aerr := localGit("merge", "--abort"); aerr != nil {
+			abortErr = aerr
+		}
+		if _, mhErr := localGit("rev-parse", "-q", "--verify", "MERGE_HEAD"); mhErr == nil {
+			return false, fmt.Errorf("automatic merge of %s before push failed (%v) and could not be aborted cleanly (%v): resolve or abort the merge before pushing", target, err, abortErr)
+		}
+		_, _ = fmt.Fprintf(c.err, "Notice: %s is %d commit%s ahead of this branch, and automatic merge before push failed (%v); skipping (resolve with git merge %s).\n",
+			target, behind, map[bool]string{true: "", false: "s"}[behind == 1], err, shellJoin([]string{target}))
+		return false, nil
 	}
 	_, _ = fmt.Fprintf(c.err, "Merged %s in (%d commit%s behind) before pushing.\n",
 		target, behind, map[bool]string{true: "", false: "s"}[behind == 1])
-	return true
+	return true, nil
 }
 
 // stackBranches are the branch names of the refs a branch is stacked on

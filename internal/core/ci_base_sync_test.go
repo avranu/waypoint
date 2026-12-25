@@ -155,6 +155,29 @@ func TestSyncBeforeRerun_RestedChecksUpdatesBehindBranchAndHandlesConflict(t *te
 			t.Fatalf("expected round launched after conflict lifted rest, jobs=%d state=%q wait=%q", len(be.jobs()), be.babysit().State, be.babysit().Wait)
 		}
 	})
+
+	t.Run("conflict while resting does not call RetryChecks on stale head", func(t *testing.T) {
+		be, pr, _ := setupRest(t)
+		// Clear the setup's prior flake rerun so restFlakeRerun actually enters
+		// rerunForFlake -> syncBranchBeforeRerun on this head while resting.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET flake_rerun = '' WHERE pr_id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		retriesBefore := len(be.retries())
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+		be.sg.updateErr = &forgeAPIError{method: "POST", path: "/repos/me/app/pulls/7/update", status: 409, body: "merge conflict"}
+		be.step()
+
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected UpdateBranch attempt while resting, updates=%d", be.sg.updated())
+		}
+		if len(be.retries()) != retriesBefore {
+			t.Fatalf("expected no RetryChecks on conflicting rested head, before=%d after=%v", retriesBefore, be.retries())
+		}
+		if b := be.babysit(); b.State != BabysitResting {
+			t.Fatalf("expected PR to remain resting on conflict, got %s (%q)", b.State, b.Wait)
+		}
+	})
 }
 
 // Cancelled-only checks on a head behind base sync base instead of re-running
@@ -342,20 +365,24 @@ func TestLineFrontFacts_OpenNonWipAutoOnTipMergesWithoutRedundantCandidate(t *te
 // back to draft and cancel the wasted full-tier CI run on the old head; when
 // UpdateBranch succeeds, it cancels any superseded pre-update CI run on oldHead.
 func TestLineUpdateAct_RollsBackDraftAndCancelsRunsOnConflictAndUpdate(t *testing.T) {
-	setupBranchFront := func(t *testing.T, updateErr error) (*stackEnv, *PullRequest) {
+	setupBranchFront := func(t *testing.T, updateErr error, updateHead string) (*stackEnv, *PullRequest) {
 		t.Helper()
 		se := newStackEnv(t)
 		// Force branch mode by using a draft-first workflow without wp-queue/** candidates.
 		se.sg.files[".forgejo/workflows/ci.yml"] = ciOnEdit
 		se.sg.behind = map[string]bool{head7s: true}
 		se.sg.updateErr = updateErr
+		se.sg.updateHead = updateHead
+		se.sg.mu.Lock()
+		se.sg.prs[mk(se.f, "me/app", 7)] = &ForgePR{Number: 7, HeadSHA: head7s}
+		se.sg.mu.Unlock()
 		se.draftGreen(head7s, 5)
 		se.step()
 		return se, se.pr(7)
 	}
 
 	t.Run("conflict reverts draft and cancels old head runs", func(t *testing.T) {
-		se, _ := setupBranchFront(t, &forgeAPIError{method: "POST", path: "/repos/me/app/pulls/7/update", status: 409, body: "merge conflict"})
+		se, _ := setupBranchFront(t, &forgeAPIError{method: "POST", path: "/repos/me/app/pulls/7/update", status: 409, body: "merge conflict"}, "")
 
 		se.line()
 
@@ -371,8 +398,8 @@ func TestLineUpdateAct_RollsBackDraftAndCancelsRunsOnConflictAndUpdate(t *testin
 		}
 	})
 
-	t.Run("clean update cancels superseded old head runs", func(t *testing.T) {
-		se, _ := setupBranchFront(t, nil)
+	t.Run("clean update cancels superseded old head runs when head moved", func(t *testing.T) {
+		se, _ := setupBranchFront(t, nil, "9999999newhead")
 
 		se.line()
 
@@ -383,7 +410,24 @@ func TestLineUpdateAct_RollsBackDraftAndCancelsRunsOnConflictAndUpdate(t *testin
 		cancelled := slices.Clone(se.sg.cancelled)
 		se.sg.sm.Unlock()
 		if !slices.Contains(cancelled, head7s) {
-			t.Fatalf("expected CancelRunsAt on superseded old head %s after branch update, cancelled=%v", head7s, cancelled)
+			t.Fatalf("expected CancelRunsAt on superseded old head %s after branch update moved head, cancelled=%v", head7s, cancelled)
+		}
+	})
+
+	t.Run("no-op update without head move does not cancel live old head runs", func(t *testing.T) {
+		// Forge answers 200 OK to UpdateBranch while GetPR still reports oldHead.
+		se, _ := setupBranchFront(t, nil, "")
+
+		se.line()
+
+		if se.sg.updated() != 1 {
+			t.Fatalf("expected UpdateBranch call, updates=%d", se.sg.updated())
+		}
+		se.sg.sm.Lock()
+		cancelled := slices.Clone(se.sg.cancelled)
+		se.sg.sm.Unlock()
+		if slices.Contains(cancelled, head7s) {
+			t.Fatalf("must not CancelRunsAt when forge did not move head off %s, cancelled=%v", head7s, cancelled)
 		}
 	})
 }
@@ -439,4 +483,127 @@ func TestPreflightShip_ReturnsExistingBase(t *testing.T) {
 	if rep.ExistingBase != "stack-parent" {
 		t.Fatalf("ExistingBase = %q, want %q", rep.ExistingBase, "stack-parent")
 	}
+}
+
+// retry_ci respects live-session and active held-edit guards even when called
+// without a babysit handle, and reports Retried=0 with Updated/Landed flags
+// when syncing or landing instead of calling RetryChecks.
+func TestRetryCI_SyncGuardsAndOutputs(t *testing.T) {
+	runRetry := func(t *testing.T, ae *agentEnv) *RunStep {
+		t.Helper()
+		a := ae.addAuto(ae.p, "Retry-"+t.Name(), prRule(
+			Action{Type: "retry_ci", ID: "retry", Extra: map[string]any{"pr": "{{.Inputs.pr}}"}},
+		))
+		run := ae.manual(a, map[string]any{"pr": "5"})
+		ae.work()
+		r := ae.runStatus(run)
+		if r.Status != RunSucceeded {
+			t.Fatalf("status = %s (%s)", r.Status, r.Error)
+		}
+		return stepByID(r, "retry")
+	}
+
+	t.Run("behind PR updates branch with Retried=0 Updated=true, waiting reports Updated=false", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		pr := ae.openPR5()
+		ae.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		st := runRetry(t, ae)
+		if ae.sg.updated() != 1 {
+			t.Fatalf("expected 1 UpdateBranch, got %d", ae.sg.updated())
+		}
+		if _, _, _, retries := ae.sg.snapshot(); len(retries) != 0 {
+			t.Fatalf("expected 0 RetryChecks, got %v", retries)
+		}
+		if st.Outputs["Retried"] != float64(0) || st.Outputs["Updated"] != true || st.Outputs["Landed"] != false {
+			t.Fatalf("unexpected outputs on update: %+v", st.Outputs)
+		}
+
+		// Calling retry_ci again while the previous update is still waiting
+		// does not report Updated=true or Retried=1 and does not fire RetryChecks.
+		st2 := runRetry(t, ae)
+		if ae.sg.updated() != 1 {
+			t.Fatalf("expected no duplicate UpdateBranch while waiting, got %d", ae.sg.updated())
+		}
+		if _, _, _, retries := ae.sg.snapshot(); len(retries) != 0 {
+			t.Fatalf("expected 0 RetryChecks while waiting, got %v", retries)
+		}
+		if st2.Outputs["Retried"] != float64(0) || st2.Outputs["Updated"] != false || st2.Outputs["Landed"] != false {
+			t.Fatalf("unexpected outputs while waiting: %+v", st2.Outputs)
+		}
+	})
+
+	t.Run("landed PR finishes with Retried=0 Landed=true", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		lf := newLandForge(ae.shipEnv)
+		pr := ae.openPR5()
+		ae.sg.behind = map[string]bool{pr.HeadSHA: true}
+		// Ahead(baseTip, headSHA) == 0 marks head's commits as already on base.
+		lf.contained["tip-1..."+pr.HeadSHA] = true
+
+		st := runRetry(t, ae)
+		ae.s.Wait()
+		if ae.sg.updated() != 0 {
+			t.Fatalf("expected 0 UpdateBranch on landed PR, got %d", ae.sg.updated())
+		}
+		if _, _, _, retries := ae.sg.snapshot(); len(retries) != 0 {
+			t.Fatalf("expected 0 RetryChecks on landed PR, got %v", retries)
+		}
+		if st.Outputs["Retried"] != float64(0) || st.Outputs["Updated"] != false || st.Outputs["Landed"] != true {
+			t.Fatalf("unexpected outputs on landed PR: %+v", st.Outputs)
+		}
+	})
+
+	t.Run("skips UpdateBranch when a live session is working on the branch", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		pr := ae.openPR5()
+		ae.sg.behind = map[string]bool{pr.HeadSHA: true}
+		now := ae.s.nowMS()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, title, repo, branch, state, started_at, last_seen_at)
+			VALUES (?, 'box', 'live-retry-ci', 'antigravity', 'google/antigravity', 'Live work', ?, ?, 'working', ?, ?)`,
+			ae.admin.User.ID, pr.Repo, pr.HeadRef, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		st := runRetry(t, ae)
+		if ae.sg.updated() != 0 {
+			t.Fatalf("expected 0 UpdateBranch during live session, got %d", ae.sg.updated())
+		}
+		if _, _, _, retries := ae.sg.snapshot(); len(retries) != 1 {
+			t.Fatalf("expected fallback to RetryChecks during live session, got %v", retries)
+		}
+		if st.Outputs["Updated"] != false || st.Outputs["Landed"] != false {
+			t.Fatalf("unexpected outputs during live session: %+v", st.Outputs)
+		}
+	})
+
+	t.Run("skips UpdateBranch when an active held protected-file edit is pending", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		pr := ae.openPR5()
+		ae.sg.behind = map[string]bool{pr.HeadSHA: true}
+		b, err := ae.s.StartBabysit(ae.ctx, ae.admin, pr.ID, BabysitInput{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Rounds = []BabysitRound{{
+			N:   1,
+			SHA: pr.HeadSHA,
+			Held: &HeldEdit{
+				State: heldJudging,
+				Files: []string{".forgejo/workflows/ci.yml"},
+			},
+		}}
+		ae.s.saveRounds(ae.ctx, b)
+
+		st := runRetry(t, ae)
+		if ae.sg.updated() != 0 {
+			t.Fatalf("expected 0 UpdateBranch during active held edit, got %d", ae.sg.updated())
+		}
+		if _, _, _, retries := ae.sg.snapshot(); len(retries) != 1 {
+			t.Fatalf("expected fallback to RetryChecks during active held edit, got %v", retries)
+		}
+		if st.Outputs["Updated"] != false || st.Outputs["Landed"] != false {
+			t.Fatalf("unexpected outputs during active held edit: %+v", st.Outputs)
+		}
+	})
 }

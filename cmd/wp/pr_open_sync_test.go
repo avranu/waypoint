@@ -2,7 +2,9 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -48,9 +50,9 @@ func TestSyncBaseBeforePush(t *testing.T) {
 	t.Run("cleanly merges behind base after fetching", func(t *testing.T) {
 		dir, _ := setup(t)
 		var errb strings.Builder
-		merged := (&cli{err: &errb}).syncBaseBeforePush("origin/main")
-		if !merged {
-			t.Fatalf("expected clean merge, err=%q", errb.String())
+		merged, err := (&cli{err: &errb}).syncBaseBeforePush("origin/main")
+		if err != nil || !merged {
+			t.Fatalf("expected clean merge, merged=%v err=%v stderr=%q", merged, err, errb.String())
 		}
 		if !strings.Contains(errb.String(), "Merged origin/main in") {
 			t.Errorf("unexpected output: %q", errb.String())
@@ -66,11 +68,13 @@ func TestSyncBaseBeforePush(t *testing.T) {
 	t.Run("up to date is a no-op", func(t *testing.T) {
 		setup(t)
 		var errb strings.Builder
-		(&cli{err: &errb}).syncBaseBeforePush("origin/main")
+		if _, err := (&cli{err: &errb}).syncBaseBeforePush("origin/main"); err != nil {
+			t.Fatal(err)
+		}
 		head, _ := localGit("rev-parse", "HEAD")
 		errb.Reset()
-		if merged := (&cli{err: &errb}).syncBaseBeforePush("origin/main"); merged {
-			t.Fatalf("expected no-op when already up to date, err=%q", errb.String())
+		if merged, err := (&cli{err: &errb}).syncBaseBeforePush("origin/main"); err != nil || merged {
+			t.Fatalf("expected no-op when already up to date, merged=%v err=%v stderr=%q", merged, err, errb.String())
 		}
 		if now, _ := localGit("rev-parse", "HEAD"); now != head || errb.Len() != 0 {
 			t.Fatalf("HEAD moved %s -> %s or printed %q", head, now, errb.String())
@@ -89,8 +93,8 @@ func TestSyncBaseBeforePush(t *testing.T) {
 
 		head, _ := localGit("rev-parse", "HEAD")
 		var errb strings.Builder
-		if merged := (&cli{err: &errb}).syncBaseBeforePush("origin/main"); merged {
-			t.Fatalf("expected false on conflict")
+		if merged, err := (&cli{err: &errb}).syncBaseBeforePush("origin/main"); err != nil || merged {
+			t.Fatalf("expected false, nil on conflict; got merged=%v err=%v", merged, err)
 		}
 		if now, _ := localGit("rev-parse", "HEAD"); now != head {
 			t.Fatalf("HEAD moved on conflict: %s -> %s", head, now)
@@ -110,11 +114,65 @@ func TestSyncBaseBeforePush(t *testing.T) {
 		}
 		head, _ := localGit("rev-parse", "HEAD")
 		var errb strings.Builder
-		if merged := (&cli{err: &errb}).syncBaseBeforePush("origin/main"); merged {
-			t.Fatal("expected skip with dirty tracked file")
+		if merged, err := (&cli{err: &errb}).syncBaseBeforePush("origin/main"); err != nil || merged {
+			t.Fatalf("expected skip with dirty tracked file, merged=%v err=%v", merged, err)
 		}
 		if now, _ := localGit("rev-parse", "HEAD"); now != head {
 			t.Fatalf("HEAD moved with dirty tracked file: %s -> %s", head, now)
+		}
+	})
+
+	t.Run("failed fetch skips merging stale local origin ref", func(t *testing.T) {
+		dir, _ := setup(t)
+		// Fetch once so local origin/main is ahead of HEAD, then break the origin remote.
+		sh(t, dir, "fetch", "-q", "origin", "main")
+		sh(t, dir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+		head, _ := localGit("rev-parse", "HEAD")
+		var errb strings.Builder
+		merged, err := (&cli{err: &errb}).syncBaseBeforePush("origin/main")
+		if err != nil || merged {
+			t.Fatalf("expected skip on failed fetch, merged=%v err=%v stderr=%q", merged, err, errb.String())
+		}
+		if now, _ := localGit("rev-parse", "HEAD"); now != head {
+			t.Fatalf("HEAD moved despite failed fetch: %s -> %s", head, now)
+		}
+		if !strings.Contains(errb.String(), "couldn't fetch origin/main") {
+			t.Errorf("expected fetch notice, got %q", errb.String())
+		}
+	})
+
+	t.Run("failed merge abort returns error so openPR refuses to push", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell wrapper test is unix-only")
+		}
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, bare := setup(t)
+		write(t, dir, "base.txt", "feat-side\n")
+		other := gitRepo(t, bare)
+		sh(t, other, "fetch", "-q", "origin", "main")
+		sh(t, other, "checkout", "-q", "-b", "main", "origin/main")
+		write(t, other, "base.txt", "main-side\n")
+		sh(t, other, "push", "-q", "origin", "main")
+		t.Chdir(dir)
+
+		// Wrap git so merge-tree reports unsupported (exit 129) and merge --abort fails.
+		fakeBin := t.TempDir()
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"merge-tree\" ]; then exit 129; fi\n" +
+			"if [ \"$1\" = \"merge\" ] && [ \"$2\" = \"--abort\" ]; then echo 'abort refused' >&2; exit 1; fi\n" +
+			"exec " + realGit + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(fakeBin, "git"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+
+		var errb strings.Builder
+		merged, serr := (&cli{err: &errb}).syncBaseBeforePush("origin/main")
+		if merged || serr == nil || !strings.Contains(serr.Error(), "could not be aborted cleanly") {
+			t.Fatalf("expected error on failed abort, merged=%v err=%v stderr=%q", merged, serr, errb.String())
 		}
 	})
 }
