@@ -346,7 +346,15 @@ type errWriter struct{ err error }
 func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		apStatus    = http.StatusOK
+		quotaPaused = ""
+		pullsTotal  = 0
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/projects":
@@ -360,20 +368,37 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 					{"id": 1, "key": "WP", "name": "waypoint", "matched_by": "key"},
 				})
 			}
+		case "/api/v1/projects/WP/repos":
+			// Shared repo Jess/shared is attached to WP (even though /ci attributes it to OPEN first).
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"repo": "Jess/waypoint"},
+				{"repo": "Jess/shared"},
+			})
+		case "/api/v1/projects/EMPTY/repos":
+			_ = json.NewEncoder(w).Encode([]any{})
 		case "/api/v1/autopilot":
+			if apStatus != http.StatusOK {
+				http.Error(w, `{"error":"autopilot down"}`, apStatus)
+				return
+			}
+			meter := map[string]any{"combined_week_percent": 20.0, "combined_pool_count": 2, "combined_week_even": 40.0}
+			if quotaPaused != "" {
+				meter["paused_because"] = quotaPaused
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"meter": map[string]any{"combined_week_percent": 20.0, "combined_pool_count": 2, "combined_week_even": 40.0},
+				"meter": meter,
 				"projects": []map[string]any{
 					{"project_key": "WP", "steps": []any{}},
 					{"project_key": "OPEN", "steps": []map[string]any{{"id": 99, "state": "failed", "detail": "other project"}}},
 				},
 			})
 		case "/api/v1/ci":
-			// Production /api/v1/ci in JSON mode returns ALL visible repos across projects.
+			// Production /api/v1/ci in JSON mode returns ALL visible repos, attributing shared repos to the first project by key (OPEN < WP).
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"summary": map[string]any{"running": 0, "capacity": 10, "waiting": 0, "blocked": 0},
 				"repos": []map[string]any{
 					{"repo": "Jess/waypoint", "project": "WP"},
+					{"repo": "Jess/shared", "project": "OPEN"},
 					{"repo": "Jess/openllms", "project": "OPEN"},
 				},
 			})
@@ -383,11 +408,15 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 				"bottleneck": map[string]any{"kind": "stalled", "repo": "Jess/openllms", "base": "main", "summary": "openllms stalled"},
 				"findings": []map[string]any{
 					{"level": "problem", "kind": "main_red", "repo": "Jess/openllms", "title": "Jess/openllms main failed"},
+					{"level": "problem", "kind": "main_red", "repo": "Jess/shared", "title": "Jess/shared main failed"},
 					{"level": "warn", "kind": "green_unarmed_draft", "repo": "Jess/waypoint", "pr": 77, "title": "Jess/waypoint#77 green draft"},
 				},
 			})
 		case "/api/v1/pulls":
-			_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"pulls":  []any{},
+				"totals": map[string]any{"open_now": pullsTotal},
+			})
 		case "/api/v1/requests":
 			_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
 		case "/api/v1/server/problems":
@@ -402,7 +431,8 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 	t.Setenv("WAYPOINT_SERVER", srv.URL)
 	t.Setenv("WAYPOINT_TOKEN", "test-tok")
 
-	// 1. -p WP must exclude Jess/openllms doctor bottleneck/findings and OPEN autopilot stops.
+	// 1. -p WP must exclude Jess/openllms doctor bottleneck/findings and OPEN autopilot stops,
+	// while STILL catching shared repo Jess/shared via /api/v1/projects/WP/repos.
 	var out, errBuf bytes.Buffer
 	code := run([]string{"report", "digest", "-p", "WP", "--json"}, &out, &errBuf)
 	if code != 0 {
@@ -411,8 +441,8 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "other project") {
 		t.Fatalf("-p WP leaked OPEN project items:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "Jess/waypoint#77") {
-		t.Fatalf("-p WP missing WP finding:\n%s", out.String())
+	if !strings.Contains(out.String(), "Jess/waypoint#77") || !strings.Contains(out.String(), "Jess/shared main failed") {
+		t.Fatalf("-p WP missing WP or shared-repo finding:\n%s", out.String())
 	}
 
 	// 2. -p EMPTY (project with zero repos in CI/pulls) must NOT fail open to Jess/openllms or Jess/waypoint.
@@ -435,5 +465,61 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 	}
 	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
 		t.Fatalf("state file %s must not be written when --json stdout delivery fails", statePath)
+	}
+
+	// 4. Incomplete autopilot tick during an ongoing quota pause must preserve quota_paused state
+	// (no false Cleared=1 during outage, no duplicate re-escalation on recovery).
+	pauseState := filepath.Join(t.TempDir(), "pause-state.json")
+	mu.Lock()
+	quotaPaused = "the last hour cost $80, over the $75 limit"
+	mu.Unlock()
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"report", "digest", "-p", "EMPTY", "--state", pauseState, "--exit-code", "--json"}, &out, &errBuf); code != 2 {
+		t.Fatalf("pause tick 1 exit=%d, want 2", code)
+	}
+	mu.Lock()
+	apStatus = http.StatusInternalServerError
+	mu.Unlock()
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"report", "digest", "-p", "EMPTY", "--state", pauseState, "--exit-code", "--json"}, &out, &errBuf); code != 2 {
+		t.Fatalf("autopilot outage tick exit=%d, want 2", code)
+	}
+	var outageRes digestResult
+	if err := json.Unmarshal(out.Bytes(), &outageRes); err != nil {
+		t.Fatalf("unmarshal outage JSON: %v", err)
+	}
+	for _, sec := range outageRes.Sections {
+		if sec.Name == "system" && sec.Cleared > 0 {
+			t.Fatalf("autopilot outage falsely marked system quota_paused as cleared: %+v", sec)
+		}
+	}
+	mu.Lock()
+	apStatus = http.StatusOK
+	mu.Unlock()
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"report", "digest", "-p", "EMPTY", "--state", pauseState, "--exit-code", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("recovery tick while same pause persists should stay QUIET (exit 0), got exit=%d out=%s", code, out.String())
+	}
+
+	// 5. Truncated /api/v1/pulls (totals.open_now > len(pulls)) must surface in Unavailable (non-quiet)
+	// and report open_now total rather than silently undercounting.
+	mu.Lock()
+	quotaPaused = ""
+	pullsTotal = 305
+	mu.Unlock()
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"report", "digest", "-p", "EMPTY", "--exit-code", "--json"}, &out, &errBuf); code != 2 {
+		t.Fatalf("truncated pulls exit=%d, want 2 (out=%s)", code, out.String())
+	}
+	var truncRes digestResult
+	if err := json.Unmarshal(out.Bytes(), &truncRes); err != nil {
+		t.Fatalf("unmarshal trunc JSON: %v", err)
+	}
+	if truncRes.Quiet || !strings.Contains(truncRes.StatusLine, "PRs: 305 open") || !strings.Contains(strings.Join(truncRes.Unavailable, ";"), "truncated") {
+		t.Fatalf("expected truncated pulls warning and 305 count, got %+v", truncRes)
 	}
 }

@@ -235,17 +235,20 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	}
 
 	var (
-		apRes   callResult
-		ciRes   callResult
-		docRes  callResult
-		probRes callResult
-		prItems map[string]digestItem
-		prRepos map[string]bool
-		prTotal int
-		prErr   error
-		reqData digestRequestData
-		reqErr  error
-		wg      sync.WaitGroup
+		apRes           callResult
+		ciRes           callResult
+		docRes          callResult
+		probRes         callResult
+		prItems         map[string]digestItem
+		prRepos         map[string]bool
+		prTotal         int
+		prTruncatedMsgs []string
+		prErr           error
+		reqData         digestRequestData
+		reqErr          error
+		projRepos       map[string]bool
+		projReposErr    error
+		wg              sync.WaitGroup
 	)
 	fetch := func(dst *callResult, path string) {
 		wg.Add(1)
@@ -262,7 +265,7 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		prTotal, prItems, prRepos, prErr = c.fetchDigestPulls(ctx, opt)
+		prTotal, prItems, prRepos, prTruncatedMsgs, prErr = c.fetchDigestPulls(ctx, opt)
 	}()
 
 	wg.Add(1)
@@ -271,12 +274,22 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		reqData, reqErr = c.fetchDigestRequests(ctx, opt)
 	}()
 
+	if !opt.allProjects && len(opt.projectKeys) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			projRepos, projReposErr = c.fetchDigestProjectRepos(ctx, opt)
+		}()
+	}
+
 	wg.Wait()
 
 	var statusParts []string
 	var unavailable []string
 	sets := map[string]map[string]digestItem{}
+	partialHeadings := map[string]bool{}
 	systemItems := map[string]digestItem{}
+	autopilotOK := false
 
 	// 1. Autopilot quota & stopped/failed steps.
 	if apRes.err != nil {
@@ -286,6 +299,7 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		if err != nil {
 			unavailable = append(unavailable, "autopilot: "+err.Error())
 		} else {
+			autopilotOK = true
 			statusParts = append(statusParts, qPart)
 			sets["stops"] = stops
 			if paused != "" {
@@ -298,10 +312,16 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		}
 	}
 
-	// 2. CI status (and scoped repo discovery when -p is set).
+	// 2. CI status (and authoritative scoped repo discovery when -p is set).
 	scopedRepos := map[string]bool{}
+	for r := range projRepos {
+		scopedRepos[r] = true
+	}
 	for r := range prRepos {
 		scopedRepos[r] = true
+	}
+	if projReposErr != nil {
+		unavailable = append(unavailable, "project repos: "+compactErr(projReposErr))
 	}
 	if ciRes.err != nil {
 		unavailable = append(unavailable, "ci status: "+compactErr(ciRes.err))
@@ -327,6 +347,9 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		} else {
 			statusParts = append(statusParts, dPart)
 			sets["doctor"] = items
+			if len(missing) > 0 || (!opt.allProjects && (projReposErr != nil || (ciRes.err != nil && len(projRepos) == 0))) {
+				partialHeadings["doctor"] = true
+			}
 			for _, m := range missing {
 				unavailable = append(unavailable, "ci doctor partial: "+clipDigestLine(m, 160))
 			}
@@ -363,6 +386,10 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	} else {
 		statusParts = append(statusParts, fmt.Sprintf("PRs: %d open, %d CI failed", prTotal, len(prItems)))
 		sets["prs"] = prItems
+		if len(prTruncatedMsgs) > 0 {
+			partialHeadings["prs"] = true
+			unavailable = append(unavailable, prTruncatedMsgs...)
+		}
 	}
 
 	// 7. Local disk headroom.
@@ -456,8 +483,13 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 			held = len(fresh) - opt.capItems
 		}
 		cleared := 0
-		if !first && !opt.showAll {
+		if !first && !opt.showAll && !partialHeadings[spec.key] {
 			for k := range prevSet {
+				// If autopilot could not be read, never treat previously-seen
+				// quota_paused holds as cleared.
+				if spec.key == "system" && !autopilotOK && strings.HasPrefix(k, "quota_paused:") {
+					continue
+				}
 				if _, still := cur[k]; !still {
 					cleared++
 				}
@@ -465,9 +497,26 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		}
 
 		// Persist ALL currently-active keys so overflow never drips onto the next tick.
+		// On partial/incomplete readings, preserve prior seen keys so outages never
+		// drop state and trigger duplicate escalations on recovery.
 		if canSave {
-			allKeys := make([]string, 0, len(cur))
+			merged := make(map[string]bool, len(cur)+len(prevSet))
 			for k := range cur {
+				merged[k] = true
+			}
+			if partialHeadings[spec.key] {
+				for k := range prevSet {
+					merged[k] = true
+				}
+			} else if spec.key == "system" && !autopilotOK {
+				for k := range prevSet {
+					if strings.HasPrefix(k, "quota_paused:") {
+						merged[k] = true
+					}
+				}
+			}
+			allKeys := make([]string, 0, len(merged))
+			for k := range merged {
 				allKeys = append(allKeys, k)
 			}
 			slices.Sort(allKeys)
@@ -529,7 +578,32 @@ type digestRequestData struct {
 	items map[string]digestItem
 }
 
-func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map[string]digestItem, map[string]bool, error) {
+func (c *cli) fetchDigestProjectRepos(ctx context.Context, opt digestOptions) (map[string]bool, error) {
+	repos := map[string]bool{}
+	var errs []error
+	for _, proj := range opt.projectKeys {
+		raw, err := c.callCtxTimeout(ctx, opt.timeout, "GET", "/api/v1/projects/"+esc(proj)+"/repos", nil)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", proj, err))
+			continue
+		}
+		var list []struct {
+			Repo string `json:"repo"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", proj, err))
+			continue
+		}
+		for _, r := range list {
+			if strings.TrimSpace(r.Repo) != "" {
+				repos[strings.ToLower(strings.TrimSpace(r.Repo))] = true
+			}
+		}
+	}
+	return repos, errors.Join(errs...)
+}
+
+func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map[string]digestItem, map[string]bool, []string, error) {
 	projects := []string{""}
 	if !opt.allProjects && len(opt.projectKeys) > 0 {
 		projects = opt.projectKeys
@@ -537,6 +611,8 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 	seenAll := map[string]bool{}
 	items := map[string]digestItem{}
 	repos := map[string]bool{}
+	reportedOpenNow := 0
+	var truncated []string
 	for _, proj := range projects {
 		q := url.Values{"state": {"open"}, "days": {"3650"}}
 		if proj != "" {
@@ -544,7 +620,7 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 		}
 		raw, err := c.callCtxTimeout(ctx, opt.timeout, "GET", "/api/v1/pulls?"+q.Encode(), nil)
 		if err != nil {
-			return 0, nil, nil, err
+			return 0, nil, nil, nil, err
 		}
 		var d struct {
 			Pulls []struct {
@@ -554,9 +630,22 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 				Title  string `json:"title"`
 				CI     string `json:"ci"`
 			} `json:"pulls"`
+			Totals struct {
+				OpenNow int `json:"open_now"`
+			} `json:"totals"`
 		}
 		if err := json.Unmarshal(raw, &d); err != nil {
-			return 0, nil, nil, err
+			return 0, nil, nil, nil, err
+		}
+		if d.Totals.OpenNow > 0 {
+			reportedOpenNow += d.Totals.OpenNow
+		}
+		if d.Totals.OpenNow > len(d.Pulls) {
+			scopeLabel := "all"
+			if proj != "" {
+				scopeLabel = proj
+			}
+			truncated = append(truncated, fmt.Sprintf("pulls (%s) truncated: showing %d of %d open PRs", scopeLabel, len(d.Pulls), d.Totals.OpenNow))
 		}
 		for _, p := range d.Pulls {
 			if p.Repo != "" {
@@ -571,7 +660,7 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 			items[k] = digestItem{Key: k, Line: strings.Join(strings.Fields(line), " "), Kind: "pr_ci_failed", Level: "warn", Repo: p.Repo}
 		}
 	}
-	return len(seenAll), items, repos, nil
+	return max(len(seenAll), reportedOpenNow), items, repos, truncated, nil
 }
 
 func (c *cli) fetchDigestRequests(ctx context.Context, opt digestOptions) (digestRequestData, error) {
