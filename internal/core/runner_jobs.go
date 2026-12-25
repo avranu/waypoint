@@ -264,6 +264,26 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		if kind == JobReview {
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
 			in.Confine = true
+			if len(in.ReviewDiff) > 0 {
+				if len(in.ReviewDiff) > runnerReviewDiffMaxFiles {
+					return n, "", nil, invalid("a review job can carry at most %d diff files", runnerReviewDiffMaxFiles)
+				}
+				seen := map[string]bool{}
+				total := 0
+				for _, f := range in.ReviewDiff {
+					if !relPath(f.Path) || seen[f.Path] {
+						return n, "", nil, invalid("review diff path %q isn't a unique path inside the repository", f.Path)
+					}
+					seen[f.Path] = true
+					total += len(f.Diff)
+				}
+				if total > runnerReviewDiffMax {
+					return n, "", nil, invalid("a review job's diff files can be at most %d MB", runnerReviewDiffMax>>20)
+				}
+				addJobFeature(&n.feature, FeatureReviewDiff)
+			}
+		} else {
+			in.ReviewDiff = nil
 		}
 		openllmsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
 		if kind == JobAudit {
@@ -840,14 +860,13 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 		case (needs.kind == JobReview || needs.kind == JobAudit) && slices.ContainsFunc(candidates, func(r *Runner) bool {
 			n := needs
 			n.kind = ""
+			n.feature = ""
 			return runnerCanTake(r, n)
 		}):
 			if needs.kind == JobAudit {
 				return nil, invalid("%s", oldAuditRunnerWhy(candidates, needs.cli))
 			}
-			n := needs
-			n.kind = ""
-			return nil, invalid("%s", oldRunnerWhy(candidates, n))
+			return nil, invalid("%s", oldRunnerWhy(candidates, needs))
 		case needs.cli != "":
 			return nil, invalid("no runner has %s installed and signed in", needs.cli)
 		}

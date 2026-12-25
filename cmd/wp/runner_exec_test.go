@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -642,6 +643,56 @@ func TestReviewJobIsReadOnly(t *testing.T) {
 	}
 	if got := gitOut(t, remote, "branch", "--list", "x"); got != "" {
 		t.Errorf("branch pushed: %q", got)
+	}
+}
+
+// WP-2862: a review job carrying ReviewDiff writes `.waypoint-review/`
+// (files.txt, change.diff, and diff/<path>.diff) inside the confined checkout
+// so a single agentic review session can read arbitrarily large PR diffs, and
+// runnerFeatureList advertises core.FeatureReviewDiff.
+func TestReviewJobWritesReviewDiffIntoCheckout(t *testing.T) {
+	if !slices.Contains(runnerFeatureList(), core.FeatureReviewDiff) {
+		t.Fatalf("runnerFeatureList missing %q: %v", core.FeatureReviewDiff, runnerFeatureList())
+	}
+	remote := newGitRepo(t)
+	p := newTestProc(t)
+	fakeCLI(t, "claude", `#!/bin/sh
+cat >/dev/null
+if [ ! -f .waypoint-review/files.txt ] || [ ! -f .waypoint-review/change.diff ] || [ ! -f .waypoint-review/diff/pkg/foo.go.diff ]; then
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"missing .waypoint-review files"}'
+  exit 1
+fi
+grep -q '+ 2| func Foo()' .waypoint-review/diff/pkg/foo.go.diff || {
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"diff content mismatch"}'
+  exit 1
+}
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","structured_output":{"findings":[]}}'
+`)
+	o := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+		CLI:        "claude",
+		Prompt:     "Review full PR.",
+		Repo:       remote,
+		JSONSchema: `{"type":"object"}`,
+		ReviewDiff: []reviewDiffFile{
+			{Path: "pkg/foo.go", Diff: "diff --git a/pkg/foo.go b/pkg/foo.go\n@@ -1,1 +1,2 @@\n+ 2| func Foo() {}\n"},
+			{Path: "pkg/bar.go", Diff: "diff --git a/pkg/bar.go b/pkg/bar.go\n@@ -1,1 +1,2 @@\n+ 2| func Bar() {}\n"},
+		},
+	})
+	if o.State != "done" {
+		t.Fatalf("outcome = %+v, want done", o)
+	}
+
+	// Hostile traversal path is rejected without escaping the checkout.
+	bad := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+		CLI:    "claude",
+		Prompt: "Review full PR.",
+		Repo:   remote,
+		ReviewDiff: []reviewDiffFile{
+			{Path: "../escape.go", Diff: "+ 1| bad\n"},
+		},
+	})
+	if bad.State != "failed" || !strings.Contains(bad.Error, "safe repository path") {
+		t.Fatalf("traversal ReviewDiff outcome = %+v, want failed", bad)
 	}
 }
 

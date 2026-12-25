@@ -465,6 +465,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if kind != "audit" {
 		in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude = "", 0, nil, nil
 	}
+	if kind != "review" {
+		in.ReviewDiff = nil
+	}
 	if kind != "audit" || in.DiffFrom == "" {
 		in.DiffOver, in.OverPrompt = "", ""
 	}
@@ -604,6 +607,18 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			return failed("can't make the checkout safe to read: %v", err)
 		} else if len(gone) > 0 {
 			fmt.Fprintf(run.out, "Removed %d symbolic link%s that left the checkout: %s\n", len(gone), map[bool]string{true: "", false: "s"}[len(gone) == 1], excerpt(strings.Join(gone, ", "), 200))
+		}
+	}
+	if kind == "review" && len(in.ReviewDiff) > 0 {
+		perFile, err := writeReviewChange(work, in.ReviewDiff)
+		if err != nil {
+			return failed("can't put the pull request diff in the checkout: %v", err)
+		}
+		if perFile {
+			fmt.Fprintf(run.out, "Wrote %d pull request diff file%s into %s\n", len(in.ReviewDiff), map[bool]string{true: "", false: "s"}[len(in.ReviewDiff) == 1], reviewChangeDir)
+		} else {
+			fmt.Fprintf(run.out, "Wrote %d pull request diff file%s into %s/change.diff (per-file diffs omitted)\n", len(in.ReviewDiff), map[bool]string{true: "", false: "s"}[len(in.ReviewDiff) == 1], reviewChangeDir)
+			in.Prompt += fmt.Sprintf("\nNote: per-file diff files under %s/diff/ could not be written in this checkout; read %s/change.diff and %s/files.txt instead.\n", reviewChangeDir, reviewChangeDir, reviewChangeDir)
 		}
 	}
 	origPrompt := in.Prompt
@@ -1028,6 +1043,11 @@ const auditStatMax = 12 << 10
 // repository finds the code, not these copies.
 const auditChangeDir = ".waypoint-audit"
 
+// reviewChangeDir is where in a pull request review's checkout the runner
+// writes the full annotated PR diff when it exceeds the inline prompt budget
+// (WP-2862): change.diff, files.txt, and diff/<path>.diff for each file.
+const reviewChangeDir = ".waypoint-review"
+
 // auditNoise are files a diff for a model leaves out, the ones a pull
 // request review leaves out (core.NoisePaths, WP-936): lockfiles, generated
 // and minified code, source maps and encrypted secrets say little and take a
@@ -1255,6 +1275,48 @@ func writeAuditChange(work, diff, stat string, names []string) (perFile bool, er
 		}
 		if root.MkdirAll(filepath.Dir(file), 0o750) != nil || root.WriteFile(file, []byte(strings.TrimRight(parts[i], "\n")+"\n"), 0o600) != nil {
 			_ = root.RemoveAll(filepath.Join(auditChangeDir, "diff"))
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// writeReviewChange writes a pull request review's per-file annotated diffs
+// into the checkout's reviewChangeDir, replacing anything previously there and
+// never escaping work (WP-2862). perFile reports whether per-file
+// `diff/<path>.diff` files were written alongside `change.diff` and `files.txt`.
+func writeReviewChange(work string, files []reviewDiffFile) (perFile bool, err error) {
+	root, err := os.OpenRoot(work)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.RemoveAll(reviewChangeDir); err != nil {
+		return false, err
+	}
+	if err := root.MkdirAll(reviewChangeDir, 0o750); err != nil {
+		return false, err
+	}
+	var list, full strings.Builder
+	for _, f := range files {
+		if !filepath.IsLocal(f.Path) || strings.ContainsAny(f.Path, "\x00\\") || slices.ContainsFunc(strings.Split(f.Path, "/"), func(seg string) bool {
+			return seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git")
+		}) {
+			return false, fmt.Errorf("review diff path %q isn't a safe repository path", f.Path)
+		}
+		fmt.Fprintf(&list, "%s (%d bytes)\n", f.Path, len(f.Diff))
+		full.WriteString(strings.TrimRight(f.Diff, "\n") + "\n")
+	}
+	if err := root.WriteFile(filepath.Join(reviewChangeDir, "files.txt"), []byte(list.String()), 0o600); err != nil {
+		return false, err
+	}
+	if err := root.WriteFile(filepath.Join(reviewChangeDir, "change.diff"), []byte(full.String()), 0o600); err != nil {
+		return false, err
+	}
+	for _, f := range files {
+		file := filepath.Join(reviewChangeDir, "diff", filepath.FromSlash(f.Path)+".diff")
+		if root.MkdirAll(filepath.Dir(file), 0o750) != nil || root.WriteFile(file, []byte(strings.TrimRight(f.Diff, "\n")+"\n"), 0o600) != nil {
+			_ = root.RemoveAll(filepath.Join(reviewChangeDir, "diff"))
 			return false, nil
 		}
 	}

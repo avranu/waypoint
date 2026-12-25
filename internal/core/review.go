@@ -319,6 +319,20 @@ const (
 	reviewMaxChunks    = 16
 	reviewMaxChunk     = 60_000
 	reviewDefaultShown = 8
+
+	// Agentic checkout-backed runner review limits (WP-2862): confined runners
+	// (claude, opencode) have full repository checkouts and large context
+	// windows, so they review the whole PR in one coherent session instead of
+	// splitting into 35 KB HTTP chunks. Prompts stay safely inside
+	// checkRunnerInput's 200 KB cap; diffs larger than the inline budget are
+	// written into `.waypoint-review/` when the runner advertises
+	// FeatureReviewDiff, or packed into runner-sized chunks on older runners.
+	runnerReviewPromptCap    = 190_000
+	runnerReviewInlineChars  = 150_000
+	runnerReviewMinInline    = 16_000
+	runnerReviewManifestMax  = 12 << 10
+	runnerReviewDiffMax      = 2 << 20
+	runnerReviewDiffMaxFiles = 1000
 )
 
 // placementLater is the placement of a finding kept but not posted: it is
@@ -336,6 +350,19 @@ type reviewChunk struct {
 // chunkDiff packs files into chunks greedily, in diff order. Files beyond
 // the last chunk are returned as dropped.
 func chunkDiff(files []fileDiff) (chunks []reviewChunk, dropped []string) {
+	return chunkDiffSized(files, reviewChunkChars, reviewMaxChunk, reviewMaxChunks)
+}
+
+func chunkDiffSized(files []fileDiff, targetChars, maxChunk, maxChunks int) (chunks []reviewChunk, dropped []string) {
+	if targetChars <= 0 {
+		targetChars = reviewChunkChars
+	}
+	if maxChunk <= 0 {
+		maxChunk = reviewMaxChunk
+	}
+	if maxChunks <= 0 {
+		maxChunks = reviewMaxChunks
+	}
 	var cur reviewChunk
 	size := 0
 	push := func() {
@@ -346,15 +373,15 @@ func chunkDiff(files []fileDiff) (chunks []reviewChunk, dropped []string) {
 	}
 	for _, f := range files {
 		ann := annotate(f.text)
-		if size > 0 && size+len(ann) > reviewChunkChars {
+		if size > 0 && size+len(ann) > targetChars {
 			push()
 		}
-		if len(chunks) >= reviewMaxChunks {
+		if len(chunks) >= maxChunks {
 			dropped = append(dropped, f.path)
 			continue
 		}
-		if len(ann) > reviewMaxChunk {
-			ann = ann[:reviewMaxChunk] + "\n… (the rest of this file's diff was cut)\n"
+		if len(ann) > maxChunk {
+			ann = ann[:maxChunk] + "\n… (the rest of this file's diff was cut)\n"
 			f.diffCut = true
 			cur.cut = true
 		}
@@ -363,15 +390,151 @@ func chunkDiff(files []fileDiff) (chunks []reviewChunk, dropped []string) {
 		size += len(ann)
 	}
 	push()
-	if len(chunks) > reviewMaxChunks {
-		for _, c := range chunks[reviewMaxChunks:] {
+	if len(chunks) > maxChunks {
+		for _, c := range chunks[maxChunks:] {
 			for _, f := range c.files {
 				dropped = append(dropped, f.path)
 			}
 		}
-		chunks = chunks[:reviewMaxChunks]
+		chunks = chunks[:maxChunks]
 	}
 	return chunks, dropped
+}
+
+// runnerReviewPlan describes how an agentic checkout-backed runner reviews a
+// set of changed files (WP-2862).
+type runnerReviewPlan struct {
+	chunks     []reviewChunk
+	reviewDiff []ReviewDiffFile // non-nil only when overflow diffs are written into `.waypoint-review/`
+	manifest   string           // non-empty when reviewDiff holds the full diff set
+	dropped    []string         // files that could not fit even within runner limits
+	cut        bool             // true only if any diff text had to be truncated
+}
+
+// planRunnerReview builds a single-session review plan for an agentic runner
+// with checkout access:
+//   - If the entire annotated diff fits within inlineBudget, all files go into
+//     one unified chunk with no runner-side diff files needed.
+//   - If it exceeds inlineBudget and checkoutDiff is true (FeatureReviewDiff),
+//     all files (up to runnerReviewDiffMax) go into one unified session: a
+//     complete file manifest plus as many whole files as fit inline, and the
+//     full annotated diffs in ReviewDiff (`.waypoint-review/`).
+//   - If it exceeds inlineBudget and checkoutDiff is false (pre-upgrade
+//     runner), files are packed into runner-sized chunks up to inlineBudget.
+func planRunnerReview(files []fileDiff, inlineBudget int, checkoutDiff bool) runnerReviewPlan {
+	if len(files) == 0 {
+		return runnerReviewPlan{}
+	}
+	if inlineBudget < 0 {
+		inlineBudget = 0
+	}
+	anns := make([]string, len(files))
+	totalAnn := 0
+	for i, f := range files {
+		anns[i] = annotate(f.text)
+		totalAnn += len(anns[i])
+	}
+	if inlineBudget > 0 && totalAnn <= inlineBudget {
+		var b strings.Builder
+		b.Grow(totalAnn)
+		for _, a := range anns {
+			b.WriteString(a)
+		}
+		return runnerReviewPlan{
+			chunks: []reviewChunk{{
+				files: slices.Clone(files),
+				text:  b.String(),
+			}},
+		}
+	}
+	if !checkoutDiff {
+		chunkBudget := max(inlineBudget, 1024)
+		chunks, dropped := chunkDiffSized(files, chunkBudget, chunkBudget, reviewMaxChunks)
+		cut := slices.ContainsFunc(chunks, func(c reviewChunk) bool { return c.cut })
+		return runnerReviewPlan{chunks: chunks, dropped: dropped, cut: cut}
+	}
+
+	var rd []ReviewDiffFile
+	var covered []fileDiff
+	var dropped []string
+	idxByPath := map[string]int{}
+	totalDiff := 0
+	for i, f := range files {
+		ann := anns[i]
+		if !relPath(f.path) {
+			dropped = append(dropped, f.path)
+			continue
+		}
+		if idx, dup := idxByPath[f.path]; dup {
+			if totalDiff+len(ann) > runnerReviewDiffMax {
+				for k := range covered {
+					if covered[k].path == f.path {
+						covered[k].diffCut = true
+					}
+				}
+				dropped = append(dropped, f.path)
+				continue
+			}
+			rd[idx].Diff += ann
+			totalDiff += len(ann)
+			covered = append(covered, f)
+			continue
+		}
+		if len(rd) >= runnerReviewDiffMaxFiles || totalDiff+len(ann) > runnerReviewDiffMax {
+			dropped = append(dropped, f.path)
+			continue
+		}
+		idxByPath[f.path] = len(rd)
+		rd = append(rd, ReviewDiffFile{Path: f.path, Diff: ann})
+		totalDiff += len(ann)
+		covered = append(covered, f)
+	}
+	if len(rd) == 0 {
+		chunkBudget := max(inlineBudget, 1024)
+		chunks, chunkDropped := chunkDiffSized(files, chunkBudget, chunkBudget, reviewMaxChunks)
+		cut := slices.ContainsFunc(chunks, func(c reviewChunk) bool { return c.cut })
+		return runnerReviewPlan{chunks: chunks, dropped: chunkDropped, cut: cut}
+	}
+
+	manifestBudget := min(runnerReviewManifestMax, max(0, inlineBudget/4))
+	inlineDiffAvail := max(0, inlineBudget-manifestBudget-1024)
+	inlined := make(map[string]bool, len(rd))
+	var inlineText strings.Builder
+	for _, f := range rd {
+		if inlineText.Len()+len(f.Diff) <= inlineDiffAvail {
+			inlineText.WriteString(f.Diff)
+			inlined[f.Path] = true
+		}
+	}
+	var manifest strings.Builder
+	if manifestBudget > 0 {
+		truncatedManifest := false
+		for _, f := range rd {
+			where := ".waypoint-review/diff/" + f.Path + ".diff"
+			if inlined[f.Path] {
+				where = "inline"
+			}
+			line := fmt.Sprintf("- %s (%d bytes, %s)\n", f.Path, len(f.Diff), where)
+			if manifest.Len()+len(line) > manifestBudget {
+				truncatedManifest = true
+				break
+			}
+			manifest.WriteString(line)
+		}
+		if truncatedManifest {
+			manifest.WriteString("… (remaining files listed in .waypoint-review/files.txt)\n")
+		}
+	}
+	return runnerReviewPlan{
+		chunks: []reviewChunk{{
+			files: covered,
+			text:  inlineText.String(),
+		}},
+		reviewDiff: rd,
+		manifest:   manifest.String(),
+		dropped:    dropped,
+		cut:        slices.ContainsFunc(covered, func(f fileDiff) bool { return f.diffCut }),
+	}
 }
 
 // Severities, most severe first, with the badges people know from Codex
@@ -491,13 +654,13 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 		fmt.Fprintf(&b, promptRules, untrusted(rules))
 	}
 	if focus != "" {
-		fmt.Fprintf(&b, promptFocus, focus)
+		fmt.Fprintf(&b, promptFocus, excerpt(focus, 4000))
 	}
 	if intent != "" {
-		fmt.Fprintf(&b, promptIntent, untrusted(intent))
+		fmt.Fprintf(&b, promptIntent, untrusted(excerpt(intent, 8000)))
 	}
 	if history != "" {
-		fmt.Fprintf(&b, promptHistory, history)
+		fmt.Fprintf(&b, promptHistory, excerpt(history, 12000))
 	}
 	b.WriteString(promptLimit)
 	b.WriteString(promptEvidence)
@@ -505,7 +668,7 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 		fmt.Fprintf(&b, promptConversation, untrusted(conversation), conversationRules)
 	}
 	if churn != "" {
-		fmt.Fprintf(&b, promptChurn, untrusted(churn))
+		fmt.Fprintf(&b, promptChurn, untrusted(excerpt(churn, 12000)))
 	}
 	if parts > 1 {
 		fmt.Fprintf(&b, promptPart, part, parts)
@@ -520,6 +683,71 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 	b.WriteString(promptDiff)
 	b.WriteString(ch.text)
 	return b.String()
+}
+
+// reviewPromptForRunner builds a PR review prompt for an agentic checkout-backed
+// runner (claude, opencode). Unlike reviewPrompt, it omits filesSection (the
+// runner already has the repository checked out at the PR head with native
+// file-reading tools) and supports an optional PR file manifest pointing to
+// `.waypoint-review/` when the full PR diff exceeds the inline prompt cap
+// (WP-2862).
+func reviewPromptForRunner(pr *ForgePR, rules, focus, conversation, intent, history, churn, manifest string, ch reviewChunk, part, parts int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, promptTitle, untrusted(excerpt(oneLine(pr.Title), 200)))
+	if d := strings.TrimSpace(pr.Body); d != "" {
+		fmt.Fprintf(&b, promptBody, untrusted(excerpt(d, 2000)))
+	}
+	if rules != "" {
+		fmt.Fprintf(&b, promptRules, untrusted(rules))
+	}
+	if focus != "" {
+		fmt.Fprintf(&b, promptFocus, excerpt(focus, 4000))
+	}
+	if intent != "" {
+		fmt.Fprintf(&b, promptIntent, untrusted(excerpt(intent, 8000)))
+	}
+	if history != "" {
+		fmt.Fprintf(&b, promptHistory, excerpt(history, 12000))
+	}
+	b.WriteString(promptLimit)
+	b.WriteString(promptEvidence)
+	if conversation != "" {
+		fmt.Fprintf(&b, promptConversation, untrusted(conversation), conversationRules)
+	}
+	if churn != "" {
+		fmt.Fprintf(&b, promptChurn, untrusted(excerpt(churn, 12000)))
+	}
+	if parts > 1 {
+		fmt.Fprintf(&b, promptPart, part, parts)
+	}
+	if ch.cut {
+		b.WriteString(promptCut)
+	}
+	b.WriteString(ruleHitsSection(ch.hits))
+	if manifest != "" {
+		fmt.Fprintf(&b, promptReviewManifest, untrusted(manifest))
+	}
+	if ch.text != "" {
+		b.WriteString(promptDiff)
+		b.WriteString(ch.text)
+	}
+	return b.String()
+}
+
+// runnerInlineBudget computes how many bytes of inline annotated diff fit in a
+// runner review prompt without exceeding runnerReviewPromptCap (safely below
+// checkRunnerInput's 200 KB cap).
+func runnerInlineBudget(pr *ForgePR, rules, focus, conversation, intent, history, churn string, hits []Finding) int {
+	header := reviewPromptForRunner(pr, rules, focus, conversation, intent, history, churn, "", reviewChunk{hits: hits}, 1, 1)
+	overhead := len(reviewSystemRunner) + 2 + len(header) + len(promptDiff) + len(promptReviewManifest) + 512
+	avail := runnerReviewPromptCap - overhead
+	if avail > runnerReviewInlineChars {
+		avail = runnerReviewInlineChars
+	}
+	if avail < 0 {
+		avail = 0
+	}
+	return avail
 }
 
 // reviewRules finds the review section of AGENTS.md or REVIEW.md: a heading

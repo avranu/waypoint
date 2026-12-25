@@ -583,3 +583,47 @@ func extraChain(v any) []ChainModel {
 		return (c.CLI == "" && c.ProviderID == 0) || (c.CLI == "" && strings.TrimSpace(c.Model) == "")
 	})
 }
+
+// splitLeadingRunner splits chain into its leading runner CLI entries and the
+// remaining entries (WP-2862).
+func splitLeadingRunner(chain []ChainModel) (runners, rest []ChainModel) {
+	i := 0
+	for i < len(chain) && chain[i].CLI != "" {
+		i++
+	}
+	return chain[:i], chain[i:]
+}
+
+// splitLeadingHTTP splits chain into its leading non-CLI (HTTP/provider)
+// entries and the remaining entries starting at the first CLI entry (WP-2862).
+func splitLeadingHTTP(chain []ChainModel) (httpEntries, rest []ChainModel) {
+	i := 0
+	for i < len(chain) && chain[i].CLI == "" {
+		i++
+	}
+	return chain[:i], chain[i:]
+}
+
+// remainingChunkFiles returns the uncut original fileDiff entries in files
+// that were not part of chunks[:fromChunk] (including chunks[fromChunk:] and
+// any tail files chunkDiff dropped past reviewMaxChunks) (WP-2862).
+func remainingChunkFiles(files []fileDiff, chunks []reviewChunk, fromChunk int) []fileDiff {
+	if fromChunk <= 0 {
+		return files
+	}
+	done := map[string]bool{}
+	for _, ch := range chunks[:min(fromChunk, len(chunks))] {
+		for _, fd := range ch.files {
+			if !fd.diffCut {
+				done[fd.path] = true
+			}
+		}
+	}
+	out := make([]fileDiff, 0, len(files))
+	for _, fd := range files {
+		if !done[fd.path] {
+			out = append(out, fd)
+		}
+	}
+	return out
+}

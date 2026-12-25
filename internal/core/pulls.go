@@ -1726,15 +1726,14 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if s.hygieneEnabledForPR(ctx, r.ProjectID, pr.Repo) {
 		ruleFound = hygieneFindings(files)
 	}
-	chunks, dropped := chunkDiff(files)
-	o.dropped = dropped
 	vchain := opts.Verifier
 	if len(vchain) == 0 && !opts.NoVerify {
 		if vchain, err = s.taskChain(ctx, "verify_review"); err != nil {
 			return res, err
 		}
 	}
-	chains := reviewerChains(chain, opts.Reviewers, s.gatewayWith(ctx, GatewayExclude))
+	origChains := reviewerChains(chain, opts.Reviewers, s.gatewayWith(ctx, GatewayExclude))
+	chains := slices.Clone(origChains)
 	arms := s.drawArms(ctx, len(vchain) > 0 && !opts.NoVerify, len(chains))
 	rec := &runRecord{set: true, arm: arms[0].key(), strategy: arms[0].strategy.name, promptVersion: arms[0].strategy.promptVersion()}
 	defer func() { s.saveRunRecord(context.WithoutCancel(ctx), r.ID, rec) }()
@@ -1808,82 +1807,299 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			byReviewer[i] = append(byReviewer[i], fnd)
 		}
 	}
-	var fbCtx context.Context
-	var fbOwnerID int64
-	var fbChain []ChainModel
-	var useFallback, fallbackFailed bool
-	answered := 0
-	for n, ch := range chunks {
-		if n > 0 {
-			if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
-				return res, &errSkip{why}
+	churnFor := func(fs []fileDiff) string {
+		if churnStatus == nil || !churnStatus.Report.Tripped {
+			return ""
+		}
+		ps := make([]string, len(fs))
+		for i, fd := range fs {
+			ps[i] = fd.path
+		}
+		return prchurn.RenderReviewerSection(churnStatus.Report, ps)
+	}
+	covered := make(map[string]bool, len(files))
+	uncut := make(map[string]bool, len(files))
+	markCovered := func(ch reviewChunk) {
+		for _, fd := range ch.files {
+			covered[fd.path] = true
+			if !fd.diffCut {
+				uncut[fd.path] = true
 			}
 		}
-		o.cut = o.cut || ch.cut
-		ch.hits = hitsIn(ruleFound, ch.files)
-		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
-		churnText := ""
-		if churnStatus != nil && churnStatus.Report.Tripped {
-			chPaths := make([]string, len(ch.files))
-			for i, fd := range ch.files {
-				chPaths[i] = fd.path
+	}
+	allCovered := func(fs []fileDiff) bool {
+		for _, fd := range fs {
+			if !covered[fd.path] {
+				return false
 			}
-			churnText = prchurn.RenderReviewerSection(churnStatus.Report, chPaths)
 		}
-		prompts := make([]string, len(chains))
-		for i := range chains {
-			prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
+		return true
+	}
+	type runnerChunkAns struct {
+		ch  reviewChunk
+		ans reviewerAnswer
+	}
+	type runnerReviewOutcome struct {
+		results      []runnerChunkAns
+		failedChunks int
+		log          []ModelAttempt
+		err          error
+	}
+	runRunnerChain := func(runCtx context.Context, runnerChain []ChainModel, targetFiles []fileDiff) runnerReviewOutcome {
+		var out runnerReviewOutcome
+		if len(targetFiles) == 0 {
+			return out
 		}
-		var answers []reviewerAnswer
-		reviewed := false
-		if useFallback && !fallbackFailed {
-			fbAns := s.reviewOnce(withLLMTools(aiContext(fbCtx, "review"), reviewToolCfg), fbChain, prompts[0])
-			res.log = append(res.log, fbAns.log...)
-			if ctx.Err() != nil {
-				return res, ctx.Err()
+		allHits := hitsIn(ruleFound, targetFiles)
+		allConv := reviewConversationFor(earlier, sr.threads, targetFiles)
+		allChurn := churnFor(targetFiles)
+		inlineBudget := runnerInlineBudget(fp, rules, opts.Focus, allConv, intent, history, allChurn, allHits)
+		canCheckoutDiff := s.runnerSupportsReviewDiff(runCtx, runnerChain)
+		plan := planRunnerReview(targetFiles, inlineBudget, canCheckoutDiff)
+		for n, ch := range plan.chunks {
+			if n > 0 {
+				if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+					out.err = &errSkip{why}
+					return out
+				}
 			}
-			if fbAns.err == nil {
-				recordAnswer(0, fbAns)
-				reviewed = true
+			var conv, churn string
+			if len(plan.chunks) == 1 {
+				ch.hits, conv, churn = allHits, allConv, allChurn
 			} else {
-				fallbackFailed = true
-				answers = []reviewerAnswer{fbAns}
+				ch.hits = hitsIn(ruleFound, ch.files)
+				conv = reviewConversationFor(earlier, sr.threads, ch.files)
+				churn = churnFor(ch.files)
 			}
+			manifest := ""
+			if n == 0 && len(plan.chunks) == 1 {
+				manifest = plan.manifest
+			}
+			prompt := reviewPromptForRunner(fp, rules, opts.Focus, conv, intent, history, churn, manifest, ch, n+1, len(plan.chunks))
+			callCtx := withLLMTools(aiContext(runCtx, "review"), reviewToolCfg)
+			if n == 0 && len(plan.reviewDiff) > 0 {
+				callCtx = withRunnerReviewDiff(callCtx, plan.reviewDiff)
+			}
+			ans := s.reviewOnce(callCtx, runnerChain, prompt)
+			out.log = append(out.log, ans.log...)
+			if ctx.Err() != nil {
+				out.err = ctx.Err()
+				return out
+			}
+			out.results = append(out.results, runnerChunkAns{ch: ch, ans: ans})
+			if ans.err != nil {
+				out.failedChunks++
+				if n == 0 && len(plan.chunks) > 1 && providersDown([]reviewerAnswer{ans}) {
+					break
+				}
+			}
+		}
+		return out
+	}
+
+	// Phase A: run any reviewer slot whose leading entries are agentic runner
+	// CLIs (claude, opencode) in one unified whole-PR session instead of
+	// splitting the diff into 35 KB HTTP chunks (WP-2862). If a slot's leading
+	// runner entries fail (e.g. fork/non-member gate or runner offline) and the
+	// slot has HTTP fallback entries after them, those HTTP entries run in
+	// Phase B.
+	slotDone := make([]bool, len(chains))
+	type leadJob struct {
+		slot    int
+		runners []ChainModel
+		rest    []ChainModel
+		out     runnerReviewOutcome
+	}
+	var leadJobs []leadJob
+	for i := range chains {
+		runners, rest := splitLeadingRunner(chains[i])
+		if len(runners) > 0 {
+			leadJobs = append(leadJobs, leadJob{slot: i, runners: runners, rest: rest})
+		}
+	}
+	if len(leadJobs) == 1 {
+		leadJobs[0].out = runRunnerChain(ctx, leadJobs[0].runners, files)
+	} else if len(leadJobs) > 1 {
+		var wg sync.WaitGroup
+		for j := range leadJobs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				leadJobs[j].out = runRunnerChain(ctx, leadJobs[j].runners, files)
+			}()
+		}
+		wg.Wait()
+	}
+	answered := 0
+	var runnerFailedChunks, httpFailedChunks int
+	var failedRunnerAnswers []reviewerAnswer
+	for _, lj := range leadJobs {
+		res.log = append(res.log, lj.out.log...)
+		if lj.out.err != nil {
+			return res, lj.out.err
+		}
+		slotAnswered := 0
+		for _, rc := range lj.out.results {
+			if rc.ans.err == nil {
+				recordAnswer(lj.slot, rc.ans)
+				markCovered(rc.ch)
+				slotAnswered++
+			} else {
+				failedRunnerAnswers = append(failedRunnerAnswers, rc.ans)
+			}
+		}
+		if slotAnswered > 0 {
+			answered += slotAnswered
+			runnerFailedChunks += lj.out.failedChunks
+			slotDone[lj.slot] = true
+		} else if len(lj.rest) > 0 {
+			chains[lj.slot] = lj.rest
 		} else {
-			answers = s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chains, prompts)
-			for i, a := range answers {
+			slotDone[lj.slot] = true
+		}
+	}
+
+	// Phase B: run remaining HTTP/provider reviewer slots with chunkDiff, and
+	// if HTTP fails over to a trailing CLI entry or localReviewFallback, review
+	// all remaining files in one unified runner session instead of spawning one
+	// cold-started runner job per chunk (WP-2862).
+	hasHTTPSlots := false
+	httpChains := make([][]ChainModel, len(chains))
+	trailingRunners := make([][]ChainModel, len(chains))
+	for i := range chains {
+		if slotDone[i] {
+			continue
+		}
+		httpChains[i], trailingRunners[i] = splitLeadingHTTP(chains[i])
+		if len(httpChains[i]) > 0 {
+			hasHTTPSlots = true
+		}
+	}
+	if !hasHTTPSlots {
+		if answered == 0 {
+			if w := quotaWait(failedRunnerAnswers); w != nil {
+				return res, w
+			}
+			if providersDown(failedRunnerAnswers) {
+				return res, &errProvidersDown{noBar: anyNoBar(failedRunnerAnswers)}
+			}
+			return res, errAllModelsFailed
+		}
+	} else {
+		chunks, _ := chunkDiff(files)
+		var fallbackFailed bool
+		for n, ch := range chunks {
+			if n > 0 {
+				if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+					return res, &errSkip{why}
+				}
+			}
+			var activeSlots []int
+			for i := range chains {
+				if !slotDone[i] && len(httpChains[i]) > 0 {
+					activeSlots = append(activeSlots, i)
+				}
+			}
+			if len(activeSlots) == 0 {
+				break
+			}
+			ch.hits = hitsIn(ruleFound, ch.files)
+			conversation := reviewConversationFor(earlier, sr.threads, ch.files)
+			churnText := churnFor(ch.files)
+			chunkChains := make([][]ChainModel, len(activeSlots))
+			chunkPrompts := make([]string, len(activeSlots))
+			for k, i := range activeSlots {
+				chunkChains[k] = httpChains[i]
+				chunkPrompts[k] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
+			}
+			answers := s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chunkChains, chunkPrompts)
+			reviewed := false
+			for k, a := range answers {
+				i := activeSlots[k]
 				res.log = append(res.log, a.log...)
 				if a.err != nil {
 					continue
 				}
 				reviewed = true
 				recordAnswer(i, a)
+				markCovered(ch)
 			}
 			if ctx.Err() != nil {
 				return res, ctx.Err()
 			}
-			if !reviewed && !fallbackFailed {
-				cands, ownerID, draining := s.localReviewFallback(ctx, cur, chains)
-				if len(cands) > 0 {
-					if fbCtx == nil || fbOwnerID != ownerID {
-						fbCtx = withRunnerFallback(ctx, ownerID)
-						fbOwnerID = ownerID
-					}
-					fbChain = cands
-					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
-						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", fbChain[0].CLI, "model", fbChain[0].Model, "candidates", len(fbChain), "owner", ownerID)
-					fbAns := s.reviewOnce(withLLMTools(aiContext(fbCtx, "review"), reviewToolCfg), fbChain, prompts[0])
-					res.log = append(res.log, fbAns.log...)
-					if ctx.Err() != nil {
-						return res, ctx.Err()
-					}
-					if fbAns.err == nil {
-						recordAnswer(0, fbAns)
-						reviewed = true
-						useFallback = true
+			// Any slot whose HTTP prefix failed on this chunk and has trailing
+			// CLI entries runs its runner entries once on all remaining files.
+			for k, a := range answers {
+				i := activeSlots[k]
+				if a.err == nil || len(trailingRunners[i]) == 0 {
+					continue
+				}
+				trRunners, trRest := splitLeadingRunner(trailingRunners[i])
+				trOut := runRunnerChain(ctx, trRunners, remainingChunkFiles(files, chunks, n))
+				res.log = append(res.log, trOut.log...)
+				if trOut.err != nil {
+					return res, trOut.err
+				}
+				trAnswered := 0
+				for _, rc := range trOut.results {
+					if rc.ans.err == nil {
+						recordAnswer(i, rc.ans)
+						markCovered(rc.ch)
+						trAnswered++
 					} else {
-						fallbackFailed = true
+						answers = append(answers, rc.ans)
 					}
+				}
+				if trAnswered > 0 {
+					reviewed = true
+					answered += trAnswered
+					runnerFailedChunks += trOut.failedChunks
+					slotDone[i] = true
+				} else if len(trRest) > 0 {
+					httpChains[i], trailingRunners[i] = splitLeadingHTTP(trRest)
+					if len(httpChains[i]) > 0 {
+						fbAns := s.reviewOnce(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), httpChains[i], chunkPrompts[k])
+						res.log = append(res.log, fbAns.log...)
+						if ctx.Err() != nil {
+							return res, ctx.Err()
+						}
+						if fbAns.err == nil {
+							reviewed = true
+							recordAnswer(i, fbAns)
+							markCovered(ch)
+						} else {
+							answers = append(answers, fbAns)
+						}
+					}
+				} else {
+					trailingRunners[i] = nil
+				}
+			}
+			if !reviewed && !fallbackFailed && (answered == 0 || !allCovered(ch.files)) {
+				cands, ownerID, draining := s.localReviewFallback(ctx, cur, origChains)
+				if len(cands) > 0 {
+					fbCtx := withRunnerFallback(ctx, ownerID)
+					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
+						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", cands[0].CLI, "model", cands[0].Model, "candidates", len(cands), "owner", ownerID)
+					fbOut := runRunnerChain(fbCtx, cands, remainingChunkFiles(files, chunks, n))
+					res.log = append(res.log, fbOut.log...)
+					if fbOut.err != nil {
+						return res, fbOut.err
+					}
+					fbAnswered := 0
+					for _, rc := range fbOut.results {
+						if rc.ans.err == nil {
+							recordAnswer(0, rc.ans)
+							markCovered(rc.ch)
+							fbAnswered++
+						}
+					}
+					if fbAnswered > 0 {
+						answered += fbAnswered
+						runnerFailedChunks += fbOut.failedChunks
+						break
+					}
+					fallbackFailed = true
 				} else if draining {
 					s.log.InfoContext(ctx, "review provider chain failed; local confined runner is draining, deferring",
 						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "owner", ownerID)
@@ -1892,24 +2108,34 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					}
 				}
 			}
+			if !reviewed {
+				if answered > 0 && allCovered(ch.files) {
+					break
+				}
+				if w := quotaWait(answers); w != nil {
+					return res, w
+				}
+				if providersDown(answers) {
+					return res, &errProvidersDown{noBar: anyNoBar(answers)}
+				}
+				httpFailedChunks++
+				continue
+			}
+			answered++
 		}
-		if !reviewed {
-			if w := quotaWait(answers); w != nil {
-				return res, w
-			}
-			if providersDown(answers) {
-				return res, &errProvidersDown{noBar: anyNoBar(answers)}
-			}
-			o.failedChunks++
-			for _, fd := range ch.files {
-				o.dropped = append(o.dropped, fd.path)
-			}
-			continue
-		}
-		answered++
 	}
 	if answered == 0 {
 		return res, errAllModelsFailed
+	}
+	for _, fd := range files {
+		if !covered[fd.path] {
+			o.dropped = append(o.dropped, fd.path)
+		} else if !uncut[fd.path] {
+			o.cut = true
+		}
+	}
+	if len(o.dropped) > 0 {
+		o.failedChunks = httpFailedChunks + runnerFailedChunks
 	}
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
 	// The rules' findings join the reviewers' as they are: neither is dropped or

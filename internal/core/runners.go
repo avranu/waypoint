@@ -190,7 +190,12 @@ const FeatureGatewayHelpers = "gateway_helpers"
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+// FeatureReviewDiff: the runner's wp writes AgentJob.ReviewDiff into
+// `.waypoint-review/` inside a read-only review checkout so one agentic review
+// session can inspect PR diffs larger than the inline prompt cap (WP-2862).
+const FeatureReviewDiff = "review_diff"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -1143,6 +1148,7 @@ var claimOrder = []string{
 // are comma-separated and checked by runnerHasFeatures.
 const jobFeatureCol = `trim(` +
 	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN kind = '` + JobReview + `' AND coalesce(json_array_length(json_extract(input, '$.review_diff')), 0) > 0 THEN '` + FeatureReviewDiff + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`AND (coalesce(json_extract(input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(input, '$.gateway_exclude')), 0) > 0) ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
@@ -1153,6 +1159,7 @@ const jobFeatureCol = `trim(` +
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
 const jobFeatureColJ = `trim(` +
 	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind = '` + JobReview + `' AND coalesce(json_array_length(json_extract(j.input, '$.review_diff')), 0) > 0 THEN '` + FeatureReviewDiff + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`AND (coalesce(json_extract(j.input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(j.input, '$.gateway_exclude')), 0) > 0) ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +

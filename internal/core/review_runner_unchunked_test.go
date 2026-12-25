@@ -1,0 +1,664 @@
+package core
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func botRunCoverage(t *testing.T, s *Service, runID int64) (dropped int, diffCut bool) {
+	t.Helper()
+	var cut int
+	if err := s.db.R.QueryRow(`SELECT dropped_files, diff_cut FROM bot_runs WHERE id = ?`, runID).Scan(&dropped, &cut); err != nil {
+		t.Fatal(err)
+	}
+	return dropped, cut != 0
+}
+
+// makeMultiFileDiff generates n distinct Go files in one unified diff, each
+// roughly bodyBytes large so chunkDiff (35 KB target) splits them into n
+// separate chunks.
+func makeMultiFileDiff(n, bodyBytes int) (string, map[string]string) {
+	var diff strings.Builder
+	files := make(map[string]string, n)
+	pad := strings.Repeat("a", max(1, bodyBytes-120))
+	for i := 0; i < n; i++ {
+		path := fmt.Sprintf("pkg/mod%02d/handler.go", i)
+		line2 := fmt.Sprintf("var payload%02d = %q", i, pad)
+		line3 := fmt.Sprintf("func Handle%02d() int { return %d }", i, i)
+		head := "package mod\n" + line2 + "\n" + line3 + "\n"
+		files[path] = head
+		fmt.Fprintf(&diff, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,3 @@\n+package mod\n+%s\n+%s\n",
+			path, path, path, line2, line3)
+	}
+	return diff.String(), files
+}
+
+// WP-2862: an explicit agentic runner reviewer (opencode/claude) reviews a
+// multi-chunk PR in a single unified job without chunkDiff splitting or
+// filesSection duplication, while a fork PR falling through to an HTTP model
+// still uses chunkDiff.
+func TestReviewPRUnchunkedForExplicitRunnerWithinInlineBudget(t *testing.T) {
+	ae, _ := runnerChainEnv(t)
+	list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	if rule == nil {
+		t.Fatal("no review rule")
+	}
+	r := rule.Rule
+	r.Actions[0].Models = []ChainModel{{CLI: "claude", Model: "sonnet"}, {ProviderID: ae.providerID(), Model: museModel}}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+
+	diff, headFiles := makeMultiFileDiff(4, 28_000)
+	if chunks, dropped := chunkDiff(splitDiff(diff)); len(chunks) != 4 || len(dropped) != 0 {
+		t.Fatalf("precondition failed: chunkDiff produced %d chunks, %d dropped (want 4, 0)", len(chunks), len(dropped))
+	}
+	ae.fg.mu.Lock()
+	for k, v := range headFiles {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{
+		"1111111aaaa": diff,
+		"2222222bbbb": diff,
+	}
+
+	// 1. Member non-fork PR -> 1 single runner job covering all 4 files.
+	memberPR := ForgePR{Number: 41, Title: "Big refactor", Author: "robin", HeadRef: "big", HeadSHA: "1111111aaaa", State: "open", HeadRepo: "me/app"}
+	ae.pullHook("opened", memberPR)
+	done := make(chan []*BotRun, 1)
+	go func() { done <- ae.drain() }()
+
+	claim := ae.takeSoon()
+	in := agentJobOf(t, claim)
+	if claim.Kind != JobReview || in.CLI != "claude" {
+		t.Fatalf("claim = %s %+v", claim.Kind, in)
+	}
+	if len(in.Prompt) > 200<<10 {
+		t.Fatalf("runner prompt exceeded 200 KB: %d bytes", len(in.Prompt))
+	}
+	if len(in.ReviewDiff) != 0 {
+		t.Errorf("expected inline diff with empty ReviewDiff for 112 KB PR, got %d files", len(in.ReviewDiff))
+	}
+	if strings.Contains(in.Prompt, "This is part ") {
+		t.Errorf("single-session runner prompt must not contain chunk part marker")
+	}
+	if strings.Contains(in.Prompt, "The changed files as they are at the head") {
+		t.Errorf("checkout-backed runner prompt must omit redundant filesSection")
+	}
+	for i := 0; i < 4; i++ {
+		want := fmt.Sprintf("pkg/mod%02d/handler.go", i)
+		if !strings.Contains(in.Prompt, want) {
+			t.Errorf("runner prompt missing file %s", want)
+		}
+	}
+
+	ae.finish(claim.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{
+		map[string]any{"file": "pkg/mod00/handler.go", "line": 3, "severity": "high", "claim": "Bug in first file.", "suggestion": "", "evidence": "func Handle00() int { return 0 }"},
+		map[string]any{"file": "pkg/mod03/handler.go", "line": 3, "severity": "high", "claim": "Bug in last file.", "suggestion": "", "evidence": "func Handle03() int { return 3 }"},
+	}}}, "")
+	runs := <-done
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("member PR runs = %+v", runs)
+	}
+	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+		t.Fatalf("expected exactly 1 runner job, found extra queued job %+v", w.Job)
+	}
+	var jobCount int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = 'bot_run' AND source_id = ?`, runs[0].ID).Scan(&jobCount); err != nil {
+		t.Fatal(err)
+	}
+	if jobCount != 1 {
+		t.Fatalf("runner_jobs count = %d, want 1", jobCount)
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+
+	// 2. Fork PR with the same 4-file diff falls back to HTTP museModel, which
+	// still receives 4 separate chunkDiff calls.
+	ae.llm.answers[museModel] = `{"findings":[]}`
+	ae.llm.calls = nil
+	ae.llm.prompts = nil
+	forkPR := ForgePR{Number: 42, Title: "Fork refactor", Author: "robin", HeadRef: "fork-big", HeadSHA: "2222222bbbb", State: "open", HeadRepo: "stranger/app"}
+	ae.pullHook("opened", forkPR)
+	forkRuns := ae.drain()
+	if len(forkRuns) != 1 || forkRuns[0].Status != "done" {
+		t.Fatalf("fork PR runs = %+v", forkRuns)
+	}
+	if len(ae.llm.calls) != 4 {
+		t.Fatalf("HTTP fallback got %d calls, want 4 chunked calls", len(ae.llm.calls))
+	}
+	for i, p := range ae.llm.prompts {
+		wantPart := fmt.Sprintf("This is part %d of 4 of the diff.", i+1)
+		if !strings.Contains(p, wantPart) {
+			t.Errorf("HTTP chunk %d prompt missing %q", i+1, wantPart)
+		}
+	}
+}
+
+// WP-2862: a 12-chunk (~360 KB) PR failing over from the HTTP gateway to a
+// local confined runner (opencode) with FeatureReviewDiff runs ONE single
+// unified runner job with a complete file manifest and AgentJob.ReviewDiff,
+// instead of spawning 12 cold-started chunk jobs.
+func TestReviewPROversizedDiffUsesSingleRunnerJobWithCheckoutDiff(t *testing.T) {
+	clearModelLists(t)
+	oldPoll := runnerPollEvery
+	runnerPollEvery = 5 * time.Millisecond
+	t.Cleanup(func() { runnerPollEvery = oldPoll })
+
+	pe := newPREnv(t, "forgejo")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "review", "free": true}, {"id": "free", "free": true}}})
+		case "/v1/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k", "policy": map[string]any{"limits": map[string]any{"rpd": 20000}}, "usage": map[string]any{"day_requests": 100}})
+		default:
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar","type":"api_error","code":"no_model_at_bar"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pe.s.gatewayID(pe.ctx), "review", []ChainModel{{ProviderID: pe.s.gatewayID(pe.ctx), Model: "free"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
+		Name:     "eshu-opencode",
+		CLIs:     []RunnerCLI{{Name: "opencode"}},
+		Features: []string{FeatureConfine, FeatureReviewDiff},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	diff, headFiles := makeMultiFileDiff(12, 30_000)
+	if chunks, _ := chunkDiff(splitDiff(diff)); len(chunks) != 12 {
+		t.Fatalf("precondition failed: want 12 HTTP chunks, got %d", len(chunks))
+	}
+	pe.fg.mu.Lock()
+	for k, v := range headFiles {
+		pe.fg.files[k] = v
+	}
+	pe.fg.mu.Unlock()
+	pe.diffs = map[string]string{"1212121aaaa": diff}
+
+	stop := make(chan struct{})
+	claimsCh := make(chan []*RunnerClaim, 1)
+	go func() {
+		var claims []*RunnerClaim
+		defer func() { claimsCh <- claims }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			zero := 0.0
+			w, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{Runner: box.ID, Wait: &zero})
+			if err == nil && w != nil && w.Job != nil {
+				claims = append(claims, w.Job)
+				resJSON, _ := json.Marshal(map[string]any{"structured": map[string]any{"findings": []any{
+					map[string]any{
+						"file":       "pkg/mod11/handler.go",
+						"line":       3,
+						"severity":   "high",
+						"claim":      "Defect in final overflow file.",
+						"suggestion": "",
+						"evidence":   "func Handle11() int { return 11 }",
+					},
+				}}})
+				_, _ = pe.s.FinishRunnerJob(pe.ctx, pe.admin, w.Job.ID, RunnerFinish{State: "done", Result: resJSON})
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	pe.pullHook("opened", ForgePR{
+		Number:   112,
+		Title:    "12-part feature PR",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "twelve-part",
+		HeadRepo: "me/app",
+		HeadSHA:  "1212121aaaa",
+		State:    "open",
+	})
+	runs := pe.drain()
+	close(stop)
+	claims := <-claimsCh
+
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("runs = %+v, want 1 done run", runs)
+	}
+	if len(claims) != 1 {
+		t.Fatalf("enqueued %d runner jobs for 12-chunk PR, want 1 unified job", len(claims))
+	}
+	var aj AgentJob
+	if err := json.Unmarshal(claims[0].Input, &aj); err != nil {
+		t.Fatal(err)
+	}
+	if aj.CLI != "opencode" {
+		t.Fatalf("CLI = %q, want opencode", aj.CLI)
+	}
+	if len(aj.Prompt) > 200<<10 {
+		t.Fatalf("prompt exceeded 200 KB: %d bytes", len(aj.Prompt))
+	}
+	if strings.Contains(aj.Prompt, "This is part ") {
+		t.Errorf("unified runner prompt should not contain part marker")
+	}
+	if !strings.Contains(aj.Prompt, ".waypoint-review/diff/pkg/mod11/handler.go.diff") {
+		t.Errorf("manifest missing overflow diff path for pkg/mod11/handler.go")
+	}
+	if len(aj.ReviewDiff) != 12 {
+		t.Fatalf("ReviewDiff has %d files, want all 12 files", len(aj.ReviewDiff))
+	}
+	if !strings.Contains(aj.ReviewDiff[11].Diff, "+ 3| func Handle11() int { return 11 }") {
+		t.Errorf("ReviewDiff[11] missing annotated diff lines: %q", aj.ReviewDiff[11].Diff[:min(200, len(aj.ReviewDiff[11].Diff))])
+	}
+	if dropped, diffCut := botRunCoverage(t, pe.s, runs[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+	reviews := pe.fg.reviewsOn(pe.f, "me/app", 112)
+	if len(reviews) != 1 || !strings.Contains(reviews[0], "1 finding inline") {
+		t.Fatalf("reviews = %q, want 1 inline finding from overflow file", reviews)
+	}
+}
+
+// WP-2862: when an online runner predates FeatureReviewDiff (only FeatureConfine),
+// a 12-chunk (~360 KB) PR packs into ~150 KB runner-sized chunks (3 jobs instead
+// of 12) while staying safely under checkRunnerInput's 200 KB cap.
+func TestReviewPROversizedDiffBackwardCompatWithoutFeatureReviewDiff(t *testing.T) {
+	ae, _ := runnerChainEnv(t) // box registers with FeatureConfine only
+	list, _ := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	r := rule.Rule
+	r.Actions[0].Models = []ChainModel{{CLI: "claude", Model: "sonnet"}}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+
+	diff, headFiles := makeMultiFileDiff(12, 30_000)
+	ae.fg.mu.Lock()
+	for k, v := range headFiles {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{"3434343cccc": diff}
+
+	stop := make(chan struct{})
+	claimsCh := make(chan []*RunnerClaim, 1)
+	go func() {
+		var claims []*RunnerClaim
+		defer func() { claimsCh <- claims }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w := ae.rpoll(ae.admin, ae.box)
+			if w != nil && w.Job != nil {
+				claims = append(claims, w.Job)
+				ae.finish(w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	ae.pullHook("opened", ForgePR{Number: 43, Title: "Old runner big PR", Author: "robin", HeadRef: "old-runner", HeadSHA: "3434343cccc", State: "open", HeadRepo: "me/app"})
+	runs := ae.drain()
+	close(stop)
+	claims := <-claimsCh
+
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("runs = %+v", runs)
+	}
+	if len(claims) < 2 || len(claims) > 4 {
+		t.Fatalf("pre-FeatureReviewDiff runner got %d jobs for 360 KB PR, want 2-4 (far fewer than 12)", len(claims))
+	}
+	for i, c := range claims {
+		in := agentJobOf(t, c)
+		if len(in.Prompt) > 200<<10 {
+			t.Errorf("job %d prompt exceeded 200 KB: %d", i, len(in.Prompt))
+		}
+		if len(in.ReviewDiff) != 0 {
+			t.Errorf("job %d sent ReviewDiff to runner without FeatureReviewDiff", i)
+		}
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+}
+
+// WP-2862: when HTTP succeeds on chunk 0 and fails on chunk 1, localReviewFallback
+// reviews ALL remaining files in ONE runner job instead of spawning one job per
+// remaining chunk.
+func TestReviewPRMidStreamFallbackReviewsRemainingFilesInOneJob(t *testing.T) {
+	clearModelLists(t)
+	oldPoll := runnerPollEvery
+	runnerPollEvery = 5 * time.Millisecond
+	t.Cleanup(func() { runnerPollEvery = oldPoll })
+
+	pe := newPREnv(t, "forgejo")
+	var mu sync.Mutex
+	chatCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "review", "free": true}}})
+		case "/v1/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k", "policy": map[string]any{"limits": map[string]any{"rpd": 20000}}, "usage": map[string]any{"day_requests": 100}})
+		default:
+			mu.Lock()
+			chatCalls++
+			n := chatCalls
+			mu.Unlock()
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model":   "review-model",
+					"choices": []map[string]any{{"message": map[string]any{"content": `{"findings":[]}`}}},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar","type":"api_error","code":"no_model_at_bar"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pe.s.gatewayID(pe.ctx), "review", nil); err != nil {
+		t.Fatal(err)
+	}
+	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
+		Name:     "midstream-box",
+		CLIs:     []RunnerCLI{{Name: "opencode"}},
+		Features: []string{FeatureConfine, FeatureReviewDiff},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	diff, headFiles := makeMultiFileDiff(5, 28_000)
+	pe.fg.mu.Lock()
+	for k, v := range headFiles {
+		pe.fg.files[k] = v
+	}
+	pe.fg.mu.Unlock()
+	pe.diffs = map[string]string{"5555555eeee": diff}
+
+	stop := make(chan struct{})
+	claimsCh := make(chan []*RunnerClaim, 1)
+	go func() {
+		var claims []*RunnerClaim
+		defer func() { claimsCh <- claims }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			zero := 0.0
+			w, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{Runner: box.ID, Wait: &zero})
+			if err == nil && w != nil && w.Job != nil {
+				claims = append(claims, w.Job)
+				resJSON, _ := json.Marshal(map[string]any{"structured": map[string]any{"findings": []any{}}})
+				_, _ = pe.s.FinishRunnerJob(pe.ctx, pe.admin, w.Job.ID, RunnerFinish{State: "done", Result: resJSON})
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	pe.pullHook("opened", ForgePR{
+		Number:   56,
+		Title:    "Midstream failover",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "midstream",
+		HeadRepo: "me/app",
+		HeadSHA:  "5555555eeee",
+		State:    "open",
+	})
+	runs := pe.drain()
+	close(stop)
+	claims := <-claimsCh
+
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("runs = %+v", runs)
+	}
+	if len(claims) != 1 {
+		t.Fatalf("midstream failover enqueued %d runner jobs, want 1 covering remaining 4 files", len(claims))
+	}
+	var aj AgentJob
+	if err := json.Unmarshal(claims[0].Input, &aj); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(aj.Prompt, "pkg/mod00/handler.go") {
+		t.Errorf("midstream failover re-sent already-reviewed chunk 0 file pkg/mod00/handler.go")
+	}
+	for i := 1; i < 5; i++ {
+		want := fmt.Sprintf("pkg/mod%02d/handler.go", i)
+		if !strings.Contains(aj.Prompt, want) {
+			t.Errorf("midstream failover prompt missing remaining file %s", want)
+		}
+	}
+	if dropped, diffCut := botRunCoverage(t, pe.s, runs[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+}
+
+// WP-2862: a mixed HTTP-first, runner-second chain ([HTTP, opencode]) runs the
+// runner fallback ONCE on the whole PR instead of once per chunk, and when a
+// second reviewer slot is a runner that already succeeded, an HTTP failure on
+// slot 0 does not abort the run.
+func TestReviewPRTrailingRunnerAndMixedSlots(t *testing.T) {
+	ae, _ := runnerChainEnv(t)
+	list, _ := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	diff, headFiles := makeMultiFileDiff(4, 28_000)
+	ae.fg.mu.Lock()
+	for k, v := range headFiles {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{
+		"6666666ffff": diff,
+		"7777777aaaa": diff,
+	}
+
+	// Subcase 1: [HTTP (fails), claude (runner)] -> 1 runner job for 4-chunk PR.
+	r := rule.Rule
+	r.Actions[0].Models = []ChainModel{{ProviderID: ae.providerID(), Model: museModel}, {CLI: "claude", Model: "sonnet"}}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+	ae.llm.answers[museModel] = "!429"
+
+	ae.pullHook("opened", ForgePR{Number: 61, Title: "Trailing runner", Author: "robin", HeadRef: "trail", HeadSHA: "6666666ffff", State: "open", HeadRepo: "me/app"})
+	done := make(chan []*BotRun, 1)
+	go func() { done <- ae.drain() }()
+	claim := ae.takeSoon()
+	in := agentJobOf(t, claim)
+	for i := 0; i < 4; i++ {
+		if !strings.Contains(in.Prompt, fmt.Sprintf("pkg/mod%02d/handler.go", i)) {
+			t.Errorf("trailing runner prompt missing pkg/mod%02d/handler.go", i)
+		}
+	}
+	ae.finish(claim.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+	runs := <-done
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("trailing runner runs = %+v", runs)
+	}
+	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+		t.Fatalf("trailing runner spawned extra job: %+v", w.Job)
+	}
+
+	// Subcase 2: slot 0 = HTTP (fails with 503), slot 1 = claude runner (succeeds).
+	// Run must finish done with claude's finding, not fail with errProvidersDown.
+	r2 := rule.Rule
+	r2.Actions[0].Models = []ChainModel{{ProviderID: ae.providerID(), Model: museModel}}
+	r2.Actions[0].Extra = map[string]any{
+		"second_models": []any{map[string]any{"cli": "claude", "model": "sonnet"}},
+	}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r2}); err != nil {
+		t.Fatal(err)
+	}
+	ae.pullHook("opened", ForgePR{Number: 62, Title: "Mixed slots", Author: "robin", HeadRef: "mixed", HeadSHA: "7777777aaaa", State: "open", HeadRepo: "me/app"})
+	done2 := make(chan []*BotRun, 1)
+	go func() { done2 <- ae.drain() }()
+	claim2 := ae.takeSoon()
+	ae.finish(claim2.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{
+		map[string]any{"file": "pkg/mod02/handler.go", "line": 3, "severity": "high", "claim": "Mixed slot bug.", "suggestion": "", "evidence": "func Handle02() int { return 2 }"},
+	}}}, "")
+	runs2 := <-done2
+	if len(runs2) != 1 || runs2[0].Status != "done" {
+		t.Fatalf("mixed slots runs = %+v, want done", runs2)
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs2[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("mixed slots coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+}
+
+// WP-2862: checkRunnerInput validates AgentJob.ReviewDiff paths/size, requires
+// FeatureReviewDiff on JobReview, and strips ReviewDiff on non-review kinds.
+func TestCheckRunnerInputValidatesReviewDiff(t *testing.T) {
+	mk := func(files []ReviewDiffFile) json.RawMessage {
+		b, _ := json.Marshal(AgentJob{
+			CLI:        "opencode",
+			Prompt:     "review",
+			Repo:       "https://git.example.com/me/app.git",
+			ReviewDiff: files,
+		})
+		return b
+	}
+	needs, _, _, err := checkRunnerInput(JobReview, mk([]ReviewDiffFile{{Path: "pkg/a.go", Diff: "+ 1| a\n"}}))
+	if err != nil {
+		t.Fatalf("valid ReviewDiff rejected: %v", err)
+	}
+	if !strings.Contains(needs.feature, FeatureReviewDiff) {
+		t.Fatalf("needs.feature = %q, want %q", needs.feature, FeatureReviewDiff)
+	}
+	for name, bad := range map[string][]ReviewDiffFile{
+		"traversal": {{Path: "../secret.txt", Diff: "x"}},
+		"git dir":   {{Path: ".git/config", Diff: "x"}},
+		"duplicate": {{Path: "a.go", Diff: "1"}, {Path: "a.go", Diff: "2"}},
+		"oversized": {{Path: "big.go", Diff: strings.Repeat("x", runnerReviewDiffMax+1)}},
+	} {
+		if _, _, _, err := checkRunnerInput(JobReview, mk(bad)); err == nil {
+			t.Errorf("%s: expected error, got nil", name)
+		}
+	}
+	needsAgent, _, stored, err := checkRunnerInput(JobAgent, mk([]ReviewDiffFile{{Path: "pkg/a.go", Diff: "+ 1| a\n"}}))
+	if err != nil {
+		t.Fatalf("JobAgent with ReviewDiff returned error: %v", err)
+	}
+	if strings.Contains(needsAgent.feature, FeatureReviewDiff) {
+		t.Errorf("JobAgent wrongly required %q", FeatureReviewDiff)
+	}
+	var out AgentJob
+	if err := json.Unmarshal(stored, &out); err != nil || len(out.ReviewDiff) != 0 {
+		t.Errorf("JobAgent did not strip ReviewDiff: %+v %v", out.ReviewDiff, err)
+	}
+}
+
+// WP-2862: a JobReview with ReviewDiff must only be claimed by runners that
+// advertise FeatureReviewDiff (enforced by jobFeatureCol at claim time), and a
+// mixed fleet where the primary CLI lacks FeatureReviewDiff falls back to
+// runner-sized chunks instead of failing unavailable.
+func TestReviewDiffFeatureRequiredAtClaimTime(t *testing.T) {
+	ae, _ := runnerChainEnv(t) // ae.box has FeatureConfine only (no FeatureReviewDiff)
+	newBox, err := ae.s.RegisterRunner(ae.ctx, ae.admin, RunnerRegistration{
+		Name:     "upgraded-box",
+		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
+		Features: []string{FeatureConfine, FeatureReviewDiff},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _ := json.Marshal(AgentJob{
+		CLI:        "opencode",
+		Prompt:     "review whole PR",
+		Repo:       "https://git.example.com/me/app.git",
+		ReviewDiff: []ReviewDiffFile{{Path: "pkg/a.go", Diff: "+ 1| a\n"}},
+	})
+	job, err := ae.s.EnqueueRunnerJob(ae.ctx, ae.admin, RunnerJobInput{Kind: JobReview, Input: raw})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob: %v", err)
+	}
+
+	// Old runner (FeatureConfine only) MUST NOT claim the job.
+	if w := ae.rpoll(ae.admin, ae.box); w != nil && w.Job != nil {
+		t.Fatalf("pre-FeatureReviewDiff runner wrongly claimed ReviewDiff job #%d", w.Job.ID)
+	}
+	// Upgraded runner (FeatureConfine + FeatureReviewDiff) claims it cleanly.
+	w := ae.rpoll(ae.admin, newBox)
+	if w == nil || w.Job == nil || w.Job.ID != job.ID {
+		t.Fatalf("upgraded runner poll = %+v, want job #%d", w, job.ID)
+	}
+}
+
+// WP-2862: huge focus/churn metadata and >2 MB single-file diffs never exceed
+// checkRunnerInput's 200 KB prompt cap or leave planRunnerReview with zero chunks.
+func TestRunnerPromptCapAndOversizedSingleFileFallback(t *testing.T) {
+	pr := &ForgePR{Title: "Huge PR", Body: strings.Repeat("b", 5000)}
+	hugeFocus := strings.Repeat("focus ", 40_000)
+	hugeChurn := strings.Repeat("churn ", 40_000)
+	budget := runnerInlineBudget(pr, strings.Repeat("r", 4000), hugeFocus, strings.Repeat("c", 6000), strings.Repeat("i", 20_000), strings.Repeat("h", 20_000), hugeChurn, nil)
+	if budget <= 0 {
+		t.Fatalf("runnerInlineBudget = %d, want > 0 with bounded sections", budget)
+	}
+	hugeFile := fileDiff{
+		path: "pkg/giant.go",
+		text: "diff --git a/pkg/giant.go b/pkg/giant.go\n@@ -1,1 +1,1 @@\n+" + strings.Repeat("x", runnerReviewDiffMax+1024) + "\n",
+	}
+	plan := planRunnerReview([]fileDiff{hugeFile}, budget, true)
+	if len(plan.chunks) != 1 || !plan.cut {
+		t.Fatalf("plan for >2MB single file = chunks:%d cut:%v, want 1 cut chunk", len(plan.chunks), plan.cut)
+	}
+	prompt := reviewPromptForRunner(pr, strings.Repeat("r", 4000), hugeFocus, strings.Repeat("c", 6000), strings.Repeat("i", 20_000), strings.Repeat("h", 20_000), hugeChurn, plan.manifest, plan.chunks[0], 1, len(plan.chunks))
+	full := strings.TrimSpace(reviewSystemRunner + "\n\n" + prompt)
+	if len(full) > 200<<10 {
+		t.Fatalf("full runner prompt exceeded 200 KB: %d bytes", len(full))
+	}
+}
