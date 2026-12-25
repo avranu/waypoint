@@ -307,7 +307,7 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 			if tc.reviewer == "finding" && !strings.Contains(plan.prompt, "Lost update on merge") {
 				t.Fatalf("the reviewer's finding isn't put to the session: %+v", plan)
 			}
-			if (tc.reviewer == "running" || tc.reviewer == "unsettled") && !strings.Contains(plan.wait, reviewerLabel(rv)) {
+			if (tc.reviewer == "running" || tc.reviewer == "unsettled") && !strings.Contains(plan.wait, a.s.reviewerLabel(a.ctx, rv)) {
 				t.Fatalf("the round doesn't wait for its reviewer: %+v", plan)
 			}
 		})
@@ -492,8 +492,8 @@ func TestLowQuotaWithdrawnReviewerIsAskedAgainOnceQuotaRecovers(t *testing.T) {
 	if err != nil || fresh == nil || fresh.ID == withdrawn.ID || !reviewerIdle(fresh) {
 		t.Fatalf("reviewer = %+v (%v), want a fresh one queued after #%d", fresh, err, withdrawn.ID)
 	}
-	if !strings.Contains(p.wait, reviewerLabel(fresh)) {
-		t.Fatalf("plan = %+v, want it waiting for %s", p, reviewerLabel(fresh))
+	if !strings.Contains(p.wait, a.s.reviewerLabel(a.ctx, fresh)) {
+		t.Fatalf("plan = %+v, want it waiting for %s", p, a.s.reviewerLabel(a.ctx, fresh))
 	}
 	var events int
 	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ?`, roundID).Scan(&events); err != nil {

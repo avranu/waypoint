@@ -130,6 +130,53 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 		}
 	})
 
+	t.Run("trims fallbacks to 10 when prepending gateway free to a full 10-fallback chain", func(t *testing.T) {
+		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
+		tenFallbacks := `[` +
+			`{"provider_id":2,"model":"m0"},` +
+			`{"provider_id":2,"model":"m1"},` +
+			`{"provider_id":2,"model":"m2"},` +
+			`{"provider_id":2,"model":"m3"},` +
+			`{"provider_id":2,"model":"m4"},` +
+			`{"provider_id":2,"model":"m5"},` +
+			`{"provider_id":2,"model":"m6"},` +
+			`{"provider_id":2,"model":"m7"},` +
+			`{"provider_id":2,"model":"m8"},` +
+			`{"provider_id":2,"model":"m9"}]`
+		for _, q := range []string{
+			`INSERT INTO ai_providers(id, name, kind, base_url, api_key, created_at) VALUES (2, 'Other', 'openai', 'http://other/v1', 'k', 1), (9, 'LLM gateway', 'openai', 'http://gw/v1', 'k', 1)`,
+			`INSERT INTO server_settings(key, value) VALUES ('llm_gateway_provider', '9'), ('llm_gateway_extensions', 'routes,routing,feedback')`,
+			`INSERT INTO ai_tasks(task, provider_id, model, fallbacks) VALUES ('task_safety', 9, 'free', '` + tenFallbacks + `')`,
+		} {
+			if _, err := w.ExecContext(ctx, q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+		if err := apply(ctx, w, "0403_safety_screening_feedback.sql", body); err != nil {
+			t.Fatal(err)
+		}
+		var gotModel, gotFB string
+		if err := w.QueryRowContext(ctx, `SELECT model, fallbacks FROM ai_tasks WHERE task = 'task_safety'`).Scan(&gotModel, &gotFB); err != nil {
+			t.Fatal(err)
+		}
+		if gotModel != "extract/safety" {
+			t.Fatalf("upgraded task_safety model = %q, want extract/safety", gotModel)
+		}
+		var fbs []struct {
+			ProviderID int64  `json:"provider_id"`
+			Model      string `json:"model"`
+		}
+		if err := json.Unmarshal([]byte(gotFB), &fbs); err != nil {
+			t.Fatalf("unmarshal fallbacks %q: %v", gotFB, err)
+		}
+		if len(fbs) != 10 {
+			t.Fatalf("upgraded fallbacks len = %d, want 10 (max SetAITask limit): %+v", len(fbs), fbs)
+		}
+		if fbs[0].ProviderID != 9 || fbs[0].Model != "free" || fbs[1].Model != "m0" || fbs[9].Model != "m8" {
+			t.Fatalf("upgraded fallbacks order = %+v, want [{9 free} {2 m0} ... {2 m8}]", fbs)
+		}
+	})
+
 	t.Run("leaves free untouched when gateway has no routes extension", func(t *testing.T) {
 		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
 		for _, q := range []string{

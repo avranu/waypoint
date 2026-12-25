@@ -19,14 +19,32 @@ ALTER TABLE goal_drift_flags ADD COLUMN input_hash TEXT NOT NULL DEFAULT '';
 UPDATE ai_tasks
 SET model = 'extract/safety',
     fallbacks = CASE
-        WHEN trim(fallbacks) IN ('', '[]') THEN '[{"provider_id":' || provider_id || ',"model":"free"}]'
-        WHEN json_valid(fallbacks) AND EXISTS (
+        WHEN NOT json_valid(fallbacks) OR json_type(fallbacks) != 'array' OR json_array_length(fallbacks) = 0
+            THEN json_array(json_object('provider_id', provider_id, 'model', 'free'))
+        WHEN EXISTS (
             SELECT 1 FROM json_each(fallbacks)
             WHERE json_extract(value, '$.provider_id') = ai_tasks.provider_id
               AND json_extract(value, '$.model') = 'free'
               AND COALESCE(json_extract(value, '$.cli'), '') = ''
-        ) THEN fallbacks
-        ELSE '[{"provider_id":' || provider_id || ',"model":"free"},' || substr(trim(fallbacks), 2)
+        ) THEN (
+            SELECT json_group_array(json(value))
+            FROM (
+                SELECT value FROM json_each(ai_tasks.fallbacks)
+                ORDER BY CAST(key AS INTEGER)
+                LIMIT 10
+            )
+        )
+        ELSE (
+            SELECT json_group_array(json(val))
+            FROM (
+                SELECT json_object('provider_id', ai_tasks.provider_id, 'model', 'free') AS val, -1 AS ord
+                UNION ALL
+                SELECT value AS val, CAST(key AS INTEGER) AS ord
+                FROM json_each(ai_tasks.fallbacks)
+                ORDER BY ord
+                LIMIT 10
+            )
+        )
     END
 WHERE task = 'task_safety'
   AND model = 'free'

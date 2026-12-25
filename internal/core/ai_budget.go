@@ -120,6 +120,9 @@ type askPark struct {
 type busyPark struct {
 	until time.Time
 	task  string
+	// floorMiss: only a missed safety floor parked the ask, so it is no sign
+	// that capacity is short (normalWaits).
+	floorMiss bool
 }
 
 // nextUTCMidnight is when the gateway's day resets.
@@ -176,6 +179,11 @@ func (s *Service) parkAI(pid int64, until time.Time) {
 
 // parkAsk stops requests asking for names at priority until `until`.
 func (s *Service) parkAsk(pid int64, names, priority, task string, until time.Time) {
+	s.park(pid, names, priority, task, until, false)
+}
+
+// park is parkAsk that can mark the wait as a missed safety floor's.
+func (s *Service) park(pid int64, names, priority, task string, until time.Time, floorMiss bool) {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -183,9 +191,14 @@ func (s *Service) parkAsk(pid int64, names, priority, task string, until time.Ti
 		b.busy = map[askPark]busyPark{}
 	}
 	k := askPark{pid, names, priority}
-	if until.After(b.busy[k].until) {
-		b.busy[k] = busyPark{until: until, task: task}
+	bp := b.busy[k]
+	// It stays a floor miss only while nothing else holds the same ask.
+	floorMiss = floorMiss && (bp.floorMiss || !s.now().Before(bp.until))
+	if until.After(bp.until) {
+		bp.until, bp.task = until, task
 	}
+	bp.floorMiss = floorMiss
+	b.busy[k] = bp
 	s.log.Info("the AI gateway asked to wait", "task", task, "models", names, "priority", priority, "until", until.UTC().Format(time.RFC3339))
 }
 
@@ -273,7 +286,8 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 		wait = maxBusyWait
 	}
 	until := now.Add(wait)
-	s.parkAsk(pid, names, priorityOf(ctx), aiTaskOf(ctx), until)
+	r := gatewayRoutingOf(ctx)
+	s.park(pid, names, priorityOf(ctx), aiTaskOf(ctx), until, r != nil && r.safetyFloor && le.noModelAtBar())
 	return &aiWaitError{until: until, why: "busy"}
 }
 
@@ -360,7 +374,7 @@ func (s *Service) normalWaits(pid int64) bool {
 		return true
 	}
 	for k, bp := range b.busy {
-		if k.pid == pid && k.priority == "" && k.names != jevModel && !strings.HasSuffix(bp.task, decisionSuffix) && now.Before(bp.until) {
+		if k.pid == pid && k.priority == "" && k.names != jevModel && !bp.floorMiss && !strings.HasSuffix(bp.task, decisionSuffix) && now.Before(bp.until) {
 			return true
 		}
 	}

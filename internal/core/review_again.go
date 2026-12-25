@@ -2790,6 +2790,8 @@ var againTrustSeeds = []string{
 	"claude-haiku-5-5",
 	"claude-sonnet-5-5",
 	"claude-opus-5-5",
+	"claude-fable-5-1",
+	"claude-mythos-5-1",
 	"grok-4.7",
 	"muse-spark-1.3",
 	"deepseek-4.1-flash",
@@ -2808,7 +2810,8 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		return false, s.againTrustFault
 	}
 	var model, key string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT model, request_key FROM code_audits WHERE id = ?`, audit).Scan(&model, &key); err != nil || strings.TrimSpace(model) == "" {
+	var auditAt int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT model, request_key, created_at FROM code_audits WHERE id = ?`, audit).Scan(&model, &key, &auditAt); err != nil || strings.TrimSpace(model) == "" {
 		return false, err
 	}
 	if model == ownReportModel && strings.HasSuffix(key, ":own") {
@@ -2822,7 +2825,11 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	name := againRecordOf(rt, model)
+	var auditTime time.Time
+	if auditAt > 0 {
+		auditTime = msTime(auditAt)
+	}
+	name := againRecordOfAt(rt, model, auditTime)
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.model, f.state, a.created_at FROM code_audits a JOIN code_audit_findings f ON f.audit_id = a.id
 		WHERE a.created_at >= ? AND a.id != ? AND f.state IN ('fixed', 'confirmed', 'rejected')
@@ -2841,7 +2848,11 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		if err := rows.Scan(&m, &state, &at); err != nil {
 			return false, err
 		}
-		if againRecordOf(rt, m) != name {
+		var atTime time.Time
+		if at > 0 {
+			atTime = msTime(at)
+		}
+		if againRecordOfAt(rt, m, atTime) != name {
 			continue
 		}
 		judged++
@@ -2860,12 +2871,18 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	return rt.trusts(name), nil
 }
 
-// againRecordOf is the name a reviewer's record is kept under; a runner's
-// short name ("claude/sonnet") is the model it stands for.
-func againRecordOf(rt reviewerTrust, model string) string {
-	name, _ := rt.recordOf(model)
+// againRecordOfAt is the name a reviewer's record is kept under; a runner's
+// short name ("claude/sonnet") is the model it stood for at the time.
+func againRecordOfAt(rt reviewerTrust, model string, at time.Time) string {
+	name, _ := rt.recordOfAt(model, at)
+	if rt.resolveAlias != nil {
+		if full := rt.resolveAlias(name, at); full != "" {
+			name, _ = rt.recordOfAt(full, at)
+			return name
+		}
+	}
 	if full, ok := runnerAliases[name]; ok {
-		name, _ = rt.recordOf(full)
+		name, _ = rt.recordOfAt(full, at)
 	}
 	return name
 }
@@ -2949,6 +2966,14 @@ var checkChain = []AgentModel{{CLI: claudeCLI, Model: "haiku"}}
 // checkPatience (30m) expires (WP-2538).
 const checkGatewayQueueMax = 5 * time.Minute
 
+// checkGatewayLastSlotQueueMax caps how long a last-slot AuditCheck (with no
+// fallback behind gateway/audit) waits in OpenLLMs's queue so queue +
+// checkGatewayRunMax (15m) stays below checkPatience (30m) (Audit #5892.3).
+// These are per-phase failover limits, not a promise the check finishes:
+// checkPatience counts from the audit's creation, claim wait, clone and upload
+// included, and passes over a check that outlives it.
+const checkGatewayLastSlotQueueMax = 10 * time.Minute
+
 // checkAuditChain builds the model chain for an AuditCheck (WP-2514, WP-2538):
 //  1. OpenLLMs gateway/audit (with reviewFloorBar capability floor) when the
 //     LLM gateway supports tasks and owner has an online gateway-audit runner.
@@ -3021,7 +3046,7 @@ func (s *Service) checkAuditChainErr(ctx context.Context, owner, projectID int64
 	}
 	if hasCLI(assessorCLI) {
 		var fresh, all []AgentModel
-		for _, fb := range []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel} {
+		for _, fb := range []AgentModel{s.antigravitySonnetAuditModelFor(ctx, owner), antigravityAuditModel} {
 			all = append(all, fb)
 			if !s.auditModelSpent(ctx, owner, fb, now) {
 				fresh = append(fresh, fb)

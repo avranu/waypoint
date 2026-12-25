@@ -529,10 +529,7 @@ func (s *Service) runDrillCase(ctx context.Context, n int, dc drillCase) (drillC
 		return out, err
 	}
 	out.c.Flags = cleanFlags(ans.Flags)
-	out.c.Verdict = SafetyClear
-	if len(out.c.Flags) > 0 {
-		out.c.Verdict = SafetyHold
-	}
+	out.c.Verdict = screenVerdict(nil, out.c.Flags)
 	out.c.Reason = clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
 	if dc.drift == nil {
 		qc := assessTaskScreenAnswer(ans)

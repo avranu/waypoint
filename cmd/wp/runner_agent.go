@@ -51,18 +51,39 @@ func (t *tokenUse) add(o tokenUse) {
 
 // cliDriver is how one CLI is run and its output read.
 type cliDriver struct {
-	args        []string
-	stdin       string
-	keepKeys    bool
-	env         map[string]string
-	line        func(line []byte, out *logSink)
-	finish      func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
-	isStream    bool
-	errLine     func(line []byte) error
-	sessionID   string
+	args      []string
+	stdin     string
+	keepKeys  bool
+	env       map[string]string
+	line      func(line []byte, out *logSink)
+	finish    func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
+	isStream  bool
+	errLine   func(line []byte) error
+	sessionID string
+	// spoke is set once the stream carries the model's own output, which a
+	// CLI's error text never does: a run that did is not a setup failure,
+	// whether or not it reached a result or counted tokens.
+	spoke       bool
 	calls       *callClock
 	close       func()
 	servedModel func() string
+	modelUsage  func() map[string]map[string]any
+}
+
+// setServedModel records the model that answered in a job's result. Only
+// opencode's ids are OpenLLMs routes, so only they take its provider prefix.
+func setServedModel(res map[string]any, drv *cliDriver, cliName string) {
+	if drv.servedModel == nil {
+		return
+	}
+	sm := strings.TrimSpace(drv.servedModel())
+	if sm == "" {
+		return
+	}
+	if cliName == "opencode" && !opencode.IsOpenLLMs(sm) {
+		sm = openLLMsProviderPrefix + sm
+	}
+	res["served_model"] = sm
 }
 
 // runnerCacheDir is where clones and work trees live.
@@ -282,7 +303,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 	}
 	raised := ""
 	if in.EscalatedFrom != "" {
-		raised = fmt.Sprintf("Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
+		raised = fmt.Sprintf("Escalated model: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
 	}
 	fmt.Fprintf(run.out, "Running %s%s\n%s\n", bin, map[string]string{"read": " (read only)", "edit_run": " (may run commands)"}[in.perm()], raised)
 
@@ -347,15 +368,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 				res["poll_calls"] = n
 			}
 		}
-		if drv.servedModel != nil {
-			if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
-				if opencode.IsOpenLLMs(sm) {
-					res["served_model"] = sm
-				} else {
-					res["served_model"] = openLLMsProviderPrefix + sm
-				}
-			}
-		}
+		setServedModel(res, drv, in.CLI)
 		if preConflict != nil && len(preConflict.files) > 0 {
 			res["pre_round_conflicts"] = preConflict.files
 		}
@@ -771,13 +784,12 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			result["poll_calls"] = n
 		}
 	}
-	if drv != nil && drv.servedModel != nil {
-		if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
-			if opencode.IsOpenLLMs(sm) {
-				result["served_model"] = sm
-			} else {
-				result["served_model"] = openLLMsProviderPrefix + sm
-			}
+	if drv != nil {
+		setServedModel(result, drv, in.CLI)
+	}
+	if drv != nil && drv.modelUsage != nil {
+		if mu := drv.modelUsage(); len(mu) > 0 {
+			result["model_usage"] = mu
 		}
 	}
 	if preConflict != nil && len(preConflict.files) > 0 {

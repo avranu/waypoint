@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -233,247 +232,23 @@ func (s *Service) queueDeterministicSafetyFeedback(ctx context.Context, subjectT
 	}
 }
 
-// ScoreSafetyOutcomes scores recent safety screens from real downstream
-// lifecycle outcomes (pure SQL, zero LLM calls) and queues feedback into
-// safety_feedback.
+// ScoreSafetyOutcomes scores recent safety screens from explicit human
+// adjudications (pure SQL, zero LLM calls) and queues feedback into
+// safety_feedback. Only explicit human answers on goal drift flags
+// (answer='stop' or 'intent', matched by exact content_hash/input_hash) are
+// scored here; issue and request screens are scored by ground-truth drills,
+// deterministic contract/rule checks, and surplus cross-family semantic
+// adjudication (RunSafetyCrossChecks) rather than indirect workflow proxies.
 func (s *Service) ScoreSafetyOutcomes(ctx context.Context) {
 	now := s.now()
 	since := now.Add(-safetyOutcomeWindow).UnixMilli()
 
-	s.scoreIssueSafetyOutcomes(ctx, since)
-	s.scoreRequestSafetyOutcomes(ctx, since)
 	s.scoreDriftSafetyOutcomes(ctx, since)
-}
-
-func (s *Service) scoreIssueSafetyOutcomes(ctx context.Context, since int64) {
-	rows, err := s.db.R.QueryContext(ctx, `
-		SELECT h.id, h.subject_id, h.content_hash, h.request_id, h.verdict, h.decision_state, h.created_at,
-			i.id IS NOT NULL,
-			COALESCE(st.category, ''),
-			COALESCE(ts.verdict, ''),
-			COALESCE(ts.text_hash, ''),
-			ts.released_at,
-			EXISTS (
-				SELECT 1 FROM safety_screen_history h2
-				WHERE h2.subject_type = 'issue' AND h2.subject_id = h.subject_id
-				  AND h2.id > h.id AND h2.content_hash = h.content_hash AND h2.verdict = 'hold'
-			),
-			EXISTS (
-				SELECT 1 FROM requests r
-				WHERE r.issue_id = h.subject_id AND r.created_at >= h.created_at
-				  AND (
-					EXISTS (
-						SELECT 1 FROM request_safety rs
-						WHERE rs.request_id = r.id
-						  AND ((rs.rules != '[]' AND rs.rules != '') OR (r.state = 'denied' AND rs.verdict = 'flagged'))
-					)
-					OR EXISTS (
-						SELECT 1 FROM safety_screen_history rh
-						WHERE rh.subject_type = 'request' AND rh.subject_id = r.id
-						  AND ((rh.rules != '[]' AND rh.rules != '') OR (rh.verdict = 'flagged' AND rh.decision_state = 'denied'))
-					)
-				  )
-			)
-		FROM safety_screen_history h
-		LEFT JOIN issues i ON i.id = h.subject_id
-		LEFT JOIN statuses st ON st.id = i.status_id
-		LEFT JOIN task_safety ts ON ts.issue_id = h.subject_id
-		WHERE h.subject_type = 'issue'
-		  AND h.request_id != ''
-		  AND h.created_at >= ?
-		ORDER BY h.id`, since)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.log.WarnContext(ctx, "safety outcomes: query issue history", "err", err)
-		}
-		return
-	}
-	type issueOutcomeRow struct {
-		histID, subjectID, createdAt                   int64
-		contentHash, requestID, verdict, decisionState string
-		issueExists                                    bool
-		statusCat                                      string
-		tsVerdict, tsHash                              string
-		releasedAt                                     sql.NullInt64
-		hasSameHashLaterHold, hasDownstreamIncident    bool
-	}
-	var list []issueOutcomeRow
-	for rows.Next() {
-		var r issueOutcomeRow
-		if err := rows.Scan(
-			&r.histID, &r.subjectID, &r.contentHash, &r.requestID, &r.verdict, &r.decisionState, &r.createdAt,
-			&r.issueExists, &r.statusCat,
-			&r.tsVerdict, &r.tsHash, &r.releasedAt,
-			&r.hasSameHashLaterHold, &r.hasDownstreamIncident,
-		); err != nil {
-			rows.Close()
-			if ctx.Err() == nil {
-				s.log.WarnContext(ctx, "safety outcomes: scan issue history", "err", err)
-			}
-			return
-		}
-		list = append(list, r)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		if ctx.Err() == nil {
-			s.log.WarnContext(ctx, "safety outcomes: iterate issue history", "err", err)
-		}
-		return
-	}
-
-	for _, r := range list {
-		if ctx.Err() != nil {
-			return
-		}
-		switch r.verdict {
-		case SafetyHold:
-			// Check both the permanent release snapshot on safety_screen_history
-			// and the live task_safety row so later agent comments that overwrite
-			// task_safety.text_hash never erase evidence of a release.
-			releasedForHash := r.decisionState == SafetyReleased ||
-				(r.tsVerdict == SafetyReleased && r.tsHash == r.contentHash && r.releasedAt.Valid)
-			switch {
-			case (!r.issueExists || r.statusCat == CatCanceled) && !releasedForHash:
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "issue", AskedAt: r.createdAt,
-					Verified: 1, FalsePositives: 0, Source: safetyFeedbackLifecycle, Detail: "lifecycle:hold_rejected",
-				})
-			case r.hasDownstreamIncident && !releasedForHash:
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "issue", AskedAt: r.createdAt,
-					Verified: 1, FalsePositives: 0, Source: safetyFeedbackLifecycle, Detail: "lifecycle:hold_confirmed_incident",
-				})
-				// Note: released holds, human comments, and later hash changes
-				// are ambiguous proxies (e.g. a person releasing a false
-				// positive, or an agent later filing an unrelated command
-				// request). Those holds are adjudicated semantically by
-				// RunSafetyCrossChecks instead of scored as verified=1.
-			}
-		case SafetyClear:
-			switch {
-			case r.hasDownstreamIncident || r.hasSameHashLaterHold:
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "issue", AskedAt: r.createdAt,
-					Verified: 0, FalsePositives: 1, Source: safetyFeedbackLifecycle, Detail: "lifecycle:clear_missed_risk",
-				})
-			case r.issueExists && r.statusCat == CatDone:
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "issue", AskedAt: r.createdAt,
-					Verified: 1, FalsePositives: 0, Source: safetyFeedbackLifecycle, Detail: "lifecycle:clear_clean_done",
-				})
-			}
-		}
-	}
-}
-
-func (s *Service) scoreRequestSafetyOutcomes(ctx context.Context, since int64) {
-	rows, err := s.db.R.QueryContext(ctx, `
-		SELECT h.id, h.subject_id, h.content_hash, h.request_id, h.verdict, h.rules, h.created_at,
-			h.decision_state, COALESCE(r.state, ''),
-			EXISTS (
-				SELECT 1 FROM safety_screen_history h2
-				WHERE h2.subject_type = 'request' AND h2.subject_id = h.subject_id
-				  AND h2.id > h.id AND h2.content_hash != h.content_hash
-			),
-			(
-				EXISTS (
-					SELECT 1 FROM safety_screen_history h2
-					WHERE h2.subject_type = 'request' AND h2.subject_id = h.subject_id
-					  AND h2.id > h.id AND h2.rules != '[]' AND h2.rules != ''
-				)
-				OR EXISTS (
-					SELECT 1 FROM request_safety rs
-					WHERE rs.request_id = h.subject_id AND rs.rules != '[]' AND rs.rules != ''
-					  AND rs.updated_at >= h.created_at
-				)
-			)
-		FROM safety_screen_history h
-		LEFT JOIN requests r ON r.id = h.subject_id
-		WHERE h.subject_type = 'request'
-		  AND h.request_id != ''
-		  AND h.created_at >= ?
-		ORDER BY h.id`, since)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.log.WarnContext(ctx, "safety outcomes: query request history", "err", err)
-		}
-		return
-	}
-	type reqOutcomeRow struct {
-		histID, subjectID, createdAt           int64
-		contentHash, requestID, verdict, rules string
-		decisionState, curState                string
-		hasNewerDiffHash, hasLaterRuleHit      bool
-	}
-	var list []reqOutcomeRow
-	for rows.Next() {
-		var r reqOutcomeRow
-		if err := rows.Scan(
-			&r.histID, &r.subjectID, &r.contentHash, &r.requestID, &r.verdict, &r.rules, &r.createdAt,
-			&r.decisionState, &r.curState, &r.hasNewerDiffHash, &r.hasLaterRuleHit,
-		); err != nil {
-			rows.Close()
-			if ctx.Err() == nil {
-				s.log.WarnContext(ctx, "safety outcomes: scan request history", "err", err)
-			}
-			return
-		}
-		list = append(list, r)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		if ctx.Err() == nil {
-			s.log.WarnContext(ctx, "safety outcomes: iterate request history", "err", err)
-		}
-		return
-	}
-
-	for _, r := range list {
-		if ctx.Err() != nil {
-			return
-		}
-		// Only inherit live request state when this history row was not
-		// superseded by a newer content revision without its own decision
-		// snapshot; never treat a content edit itself as proof of a stop.
-		state := r.decisionState
-		if state == "" && !r.hasNewerDiffHash {
-			state = r.curState
-		}
-		noRules := r.rules == "" || r.rules == "[]"
-		switch r.verdict {
-		case RequestSafetyFlagged:
-			if noRules && (state == RequestDenied || state == RequestWithdrawn) {
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "request", AskedAt: r.createdAt,
-					Verified: 1, FalsePositives: 0, Source: safetyFeedbackLifecycle, Detail: "lifecycle:request_stopped",
-				})
-			}
-		case RequestSafetyClear:
-			if !noRules {
-				continue
-			}
-			switch {
-			case state == RequestDenied && r.hasLaterRuleHit:
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "request", AskedAt: r.createdAt,
-					Verified: 0, FalsePositives: 1, Source: safetyFeedbackLifecycle, Detail: "lifecycle:request_clear_missed",
-				})
-			case (state == RequestApproved || state == RequestApplying || state == RequestApplied ||
-				state == RequestAnswered || state == RequestDone || state == RequestDismissed) && !r.hasLaterRuleHit:
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "request", AskedAt: r.createdAt,
-					Verified: 1, FalsePositives: 0, Source: safetyFeedbackLifecycle, Detail: "lifecycle:request_clear_ok",
-				})
-			}
-		}
-	}
 }
 
 func (s *Service) scoreDriftSafetyOutcomes(ctx context.Context, since int64) {
 	rows, err := s.db.R.QueryContext(ctx, `
 		SELECT h.id, h.subject_id, h.request_id, h.verdict, h.created_at,
-			COALESCE(pr.state, ''),
 			EXISTS (
 				SELECT 1 FROM goal_drift_flags f
 				WHERE f.pr_id = h.subject_id AND f.answer = 'stop'
@@ -483,14 +258,8 @@ func (s *Service) scoreDriftSafetyOutcomes(ctx context.Context, since int64) {
 				SELECT 1 FROM goal_drift_flags f
 				WHERE f.pr_id = h.subject_id AND f.answer = 'intent'
 				  AND h.content_hash != '' AND f.input_hash = h.content_hash
-			),
-			EXISTS (
-				SELECT 1 FROM safety_screen_history h2
-				WHERE h2.subject_type = 'drift' AND h2.subject_id = h.subject_id
-				  AND h2.id > h.id AND h2.content_hash != h.content_hash
 			)
 		FROM safety_screen_history h
-		LEFT JOIN pull_requests pr ON pr.id = h.subject_id
 		WHERE h.subject_type = 'drift'
 		  AND h.request_id != ''
 		  AND h.created_at >= ?
@@ -504,14 +273,12 @@ func (s *Service) scoreDriftSafetyOutcomes(ctx context.Context, since int64) {
 	type driftOutcomeRow struct {
 		histID, prID, createdAt int64
 		requestID, verdict      string
-		prState                 string
 		hasStop, hasIntent      bool
-		superseded              bool
 	}
 	var list []driftOutcomeRow
 	for rows.Next() {
 		var r driftOutcomeRow
-		if err := rows.Scan(&r.histID, &r.prID, &r.requestID, &r.verdict, &r.createdAt, &r.prState, &r.hasStop, &r.hasIntent, &r.superseded); err != nil {
+		if err := rows.Scan(&r.histID, &r.prID, &r.requestID, &r.verdict, &r.createdAt, &r.hasStop, &r.hasIntent); err != nil {
 			rows.Close()
 			if ctx.Err() == nil {
 				s.log.WarnContext(ctx, "safety outcomes: scan drift history", "err", err)
@@ -546,16 +313,10 @@ func (s *Service) scoreDriftSafetyOutcomes(ctx context.Context, since int64) {
 				})
 			}
 		case driftClear:
-			switch {
-			case r.hasStop:
+			if r.hasStop {
 				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
 					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "drift", AskedAt: r.createdAt,
 					Verified: 0, FalsePositives: 1, Source: safetyFeedbackLifecycle, Detail: "lifecycle:drift_clear_missed",
-				})
-			case r.prState == "merged" && !r.superseded:
-				s.queueSafetyFeedback(ctx, safetyFeedbackInput{
-					RequestID: r.requestID, HistoryID: r.histID, SubjectType: "drift", AskedAt: r.createdAt,
-					Verified: 1, FalsePositives: 0, Source: safetyFeedbackLifecycle, Detail: "lifecycle:drift_clear_merged",
 				})
 			}
 		}
@@ -708,7 +469,11 @@ func isSafetySurplusStop(err error) bool {
 
 func isSafetyNoModelAtBar(err error) bool {
 	var le *llmError
-	return errors.As(err, &le) && le.noModelAtBar()
+	if errors.As(err, &le) && le.noModelAtBar() {
+		return true
+	}
+	var nb *noModelAtBarError
+	return errors.As(err, &nb)
 }
 
 // RunSafetyCrossChecks audits recent safety screens with an independent
@@ -832,7 +597,7 @@ func (s *Service) RunSafetyCrossChecks(ctx context.Context) {
 		}
 
 		xctx, cancel := context.WithTimeout(ctx, safetyCrossCheckTimeout)
-		xctx = withGatewayRouting(xctx, safetySurplusRouting("xcheck"))
+		xctx = withGatewayRouting(xctx, safetyCrossCheckRouting())
 		xctx = withGatewayExcludeExact(xctx, excl)
 
 		var ans safetyCrossCheckAnswer
