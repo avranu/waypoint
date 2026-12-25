@@ -1332,10 +1332,16 @@ func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
 		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE id = ?`, a.session); err != nil {
 			t.Fatal(err)
 		}
+		// Advance the service clock monotonically with wall time so the
+		// real-time linger timer always sees s.now() >= e.until when it fires,
+		// regardless of goroutine scheduling delays.
+		a.s.Wait()
+		base := a.clockNow()
+		wallStart := time.Now()
+		a.s.SetClock(func() time.Time { return base.Add(time.Since(wallStart)) })
+
 		end := a.s.openShipWait(a.session, held.ID)
 		end()
-		// Advance test clock past linger so the timer's shipWaitLapsed sees it expired.
-		a.setClock(a.clockNow().Add(shipWaitLinger + time.Second))
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			a.s.Wait()
