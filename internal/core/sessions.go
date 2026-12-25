@@ -1807,7 +1807,18 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				return err
 			}
 			last := n == len(evs)-1
-			if last && (ev.Event == "SessionStart" || ev.Event == "SubagentStart") {
+			deliverInstr := false
+			if last {
+				switch ev.Event {
+				case "SessionStart", "SubagentStart":
+					deliverInstr = true
+				case "UserPromptSubmit":
+					deliverInstr = ev.kept == "" && !ev.quiet && res.DowngradeStop == nil && strings.TrimSpace(ev.AgentID) == ""
+				case "PostModelSwitch":
+					deliverInstr = ev.Source == "context" && res.DowngradeStop == nil && strings.TrimSpace(ev.AgentID) == ""
+				}
+			}
+			if deliverInstr {
 				text, err := s.deliverInstructions(ctx, t, x, &ev)
 				if err != nil {
 					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

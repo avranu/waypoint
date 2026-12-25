@@ -658,6 +658,11 @@ type RunnerClaim struct {
 	// start or restart a Claude Code session; the runner picks the set for
 	// the session's repo.
 	Launch *SessionPrefs `json:"launch,omitempty"`
+	// Instructions carries matching main-thread agent instructions (design #552)
+	// for headless agent/review/audit jobs so CLIs without active hooks (such as
+	// cursor, unreported jobs, or runners without hooks installed) still receive
+	// model-targeted guidance without duplicating hook-delivered instructions.
+	Instructions string `json:"instructions,omitempty"`
 }
 
 // launchesSession says whether a job of kind starts Claude Code sessions.
@@ -1478,6 +1483,27 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 						if c.Sandbox, err = signer.sign(ctx, t, s.now(), &c, project.Int64); err != nil {
 							s.log.WarnContext(ctx, "sandbox spec", "job", c.ID, "err", err)
 							c.Sandbox = nil
+						}
+					}
+				}
+				if c.Kind == JobAgent || c.Kind == JobReview || c.Kind == JobAudit {
+					var aj struct {
+						CLI           string `json:"cli"`
+						Model         string `json:"model"`
+						Patch         string `json:"patch"`
+						Unreported    bool   `json:"unreported"`
+						ResumeSession string `json:"resume_session"`
+					}
+					if json.Unmarshal(c.Input, &aj) == nil && aj.Patch == "" && aj.CLI != GatewayCLI && aj.ResumeSession == "" {
+						// Record RunnerJob delivery telemetry when hooks cannot
+						// report sessions (cursor has no hook adapter; unreported
+						// jobs suppress hook reporting). Hook-capable CLIs record
+						// their own session-scoped telemetry on SessionStart/context.
+						recordTel := aj.CLI == "cursor" || aj.Unreported
+						if instr, ierr := s.runnerJobInstructions(ctx, t, project, aj.CLI, aj.Model, recordTel); ierr != nil {
+							s.log.WarnContext(ctx, "runner job instructions", "job", c.ID, "err", ierr)
+						} else {
+							c.Instructions = instr
 						}
 					}
 				}

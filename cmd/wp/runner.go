@@ -329,6 +329,9 @@ type claimedJob struct {
 	// Launch is the owner's session settings, with a job that starts a
 	// session (WP-1265); nil from an older server.
 	Launch *sessionPrefs `json:"launch"`
+	// Instructions carries matching main-thread agent instructions (design #552)
+	// for headless agent/review/audit jobs.
+	Instructions string `json:"instructions"`
 }
 
 type pollAnswer struct {

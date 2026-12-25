@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -1314,5 +1315,256 @@ func TestArchiveAgainConcurrencyAndFullPassHandoff(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(c.dir, archiveAgain)); err == nil {
 		t.Fatalf("usage-archive.again should be consumed and removed")
+	}
+}
+
+func TestOpenCodePluginModelPropagationCompactionAndContextSync(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+
+	oldVer := harness.OpenCodeVersionFn
+	harness.OpenCodeVersionFn = func() string { return "opencode v2.6.7" }
+	t.Cleanup(func() { harness.OpenCodeVersionFn = oldVer })
+
+	dir := t.TempDir()
+	pluginPath := filepath.Join(dir, "index.js")
+	a := harness.ByName("opencode")
+	if a == nil {
+		t.Fatal("opencode adapter not registered")
+	}
+
+	logPath := filepath.Join(dir, "wp.log")
+	wpScript := filepath.Join(dir, "fake-wp.sh")
+	script := "#!/bin/sh\n" +
+		"input=$(cat)\n" +
+		"kind=\"\"; prev=\"\"\n" +
+		"for arg in \"$@\"; do if [ \"$prev\" = \"--kind\" ]; then kind=\"$arg\"; fi; prev=\"$arg\"; done\n" +
+		"printf '%s\\t%s\\n' \"$kind\" \"$input\" >> \"$WP_FAKE_LOG\"\n" +
+		"if printf '%s' \"$input\" | grep -q '\"source\":\"compact\"'; then\n" +
+		"  printf '{\"additionalContext\":\"COMPACT-INSTR\"}\\n'\n" +
+		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"PostModelSwitch\"'; then\n" +
+		"  printf '{\"additionalContext\":\"CONTEXT-MODEL-INSTR\"}\\n'\n" +
+		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"SubagentStart\"'; then\n" +
+		"  if printf '%s' \"$input\" | grep -q '\"source\":\"context\"'; then\n" +
+		"    printf '{\"additionalContext\":\"SUB-MODEL-INSTR\"}\\n'\n" +
+		"  else\n" +
+		"    printf '{\"additionalContext\":\"SUB-GENERIC-INSTR\"}\\n'\n" +
+		"  fi\n" +
+		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"SessionStart\"'; then\n" +
+		"  printf '{\"additionalContext\":\"START-INSTR\"}\\n'\n" +
+		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"UserPromptSubmit\"'; then\n" +
+		"  if printf '%s' \"$input\" | grep -q 'deepseek'; then\n" +
+		"    printf '{\"additionalContext\":\"PROMPT-DEEPSEEK-INSTR\"}\\n'\n" +
+		"  else\n" +
+		"    printf '{}\\n'\n" +
+		"  fi\n" +
+		"else\n" +
+		"  printf '{}\\n'\n" +
+		"fi\n"
+	if err := os.WriteFile(wpScript, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Install(pluginPath, harness.InstallOpts{Exe: wpScript}); err != nil {
+		t.Fatal(err)
+	}
+
+	driver := filepath.Join(dir, "driver.mjs")
+	driverSrc := `
+import plugin from "./index.js";
+
+const handlers = { permission: {}, tool: {}, session: {}, shell: {} };
+let pushEvent;
+const queue = [];
+const ctx = {
+  permission: { hook: async (name, fn) => { handlers.permission[name] = fn; return { dispose: async () => {} }; } },
+  tool: { hook: async (name, fn) => { handlers.tool[name] = fn; return { dispose: async () => {} }; } },
+  session: {
+    hook: async (name, fn) => { handlers.session[name] = fn; return { dispose: async () => {} }; },
+    get: async ({ sessionID }) => {
+      if (sessionID === "child-late") return { parentID: "ses-late", agent: "worker", location: { directory: "/repo" } };
+      return { location: { directory: "/repo" } };
+    },
+  },
+  shell: { hook: async (name, fn) => { handlers.shell[name] = fn; return { dispose: async () => {} }; } },
+  event: {
+    subscribe: async (opts) => {
+      console.log("SUB=" + JSON.stringify(opts.types));
+      return {
+        [Symbol.asyncIterator]: async function* () {
+          while (true) {
+            if (queue.length > 0) {
+              const ev = queue.shift();
+              if (ev === null) return;
+              yield ev;
+            } else {
+              await new Promise((r) => { pushEvent = r; });
+            }
+          }
+        },
+      };
+    },
+  },
+  directory: "/repo",
+};
+const emit = async (ev) => {
+  queue.push(ev);
+  if (pushEvent) { const r = pushEvent; pushEvent = null; r(); }
+  await new Promise((r) => setTimeout(r, 40));
+};
+
+const dispose = await plugin.setup(ctx);
+
+// 1. session.created WITH model object -> propagates model + effort; same-model session.context does not re-sync.
+await emit({
+  type: "session.created",
+  data: { sessionID: "ses-known", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" }, location: { directory: "/repo" } },
+});
+const evKnown = { sessionID: "ses-known", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" }, system: [] };
+await handlers.session.context(evKnown);
+console.log("KNOWN_SYS=" + JSON.stringify(evKnown.system.map((s) => s.text)));
+
+// 2. session.model.selected -> session.prompt sends new model -> context flushes without extra PostModelSwitch.
+await emit({
+  type: "session.model.selected",
+  data: { sessionID: "ses-known", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } },
+});
+await handlers.session.prompt({ sessionID: "ses-known", prompt: { text: "check" } });
+const evSwitch = { sessionID: "ses-known", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" }, system: [] };
+await handlers.session.context(evSwitch);
+console.log("SWITCH_SYS=" + JSON.stringify(evSwitch.system.map((s) => s.text)));
+
+// 3. session.compaction.ended -> emits SessionStart(source=compact) with model -> next context flushes COMPACT-INSTR.
+await emit({
+  type: "session.compaction.ended",
+  data: { sessionID: "ses-known", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } },
+});
+const evCompact = { sessionID: "ses-known", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" }, system: [] };
+await handlers.session.context(evCompact);
+console.log("COMPACT_SYS=" + JSON.stringify(evCompact.system.map((s) => s.text)));
+
+// 4. session.created WITHOUT model (opencode run --standalone pattern):
+// session.context resolves ev.model, runs PostModelSwitch(source=context), and injects BOTH Start + Model instructions immediately.
+await emit({ type: "session.created", data: { sessionID: "ses-late", location: { directory: "/repo" } } });
+await handlers.session.prompt({ sessionID: "ses-late", prompt: { text: "audit this" } });
+const evLate1 = { sessionID: "ses-late", model: { providerID: "openllms", id: "deepseek-v4.1-flash" }, system: [] };
+await handlers.session.context(evLate1);
+console.log("LATE1_SYS=" + JSON.stringify(evLate1.system.map((s) => s.text)));
+const evLate2 = { sessionID: "ses-late", model: { providerID: "openllms", id: "deepseek-v4.1-flash" }, system: [] };
+await handlers.session.context(evLate2);
+console.log("LATE2_SYS=" + JSON.stringify(evLate2.system.map((s) => s.text)));
+
+// 5. Child session created without model -> session.context syncs SubagentStart(source=context) with model.
+await emit({ type: "session.created", data: { sessionID: "child-late", parentID: "ses-late", agent: "worker", location: { directory: "/repo" } } });
+const evChild1 = { sessionID: "child-late", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, system: [] };
+await handlers.session.context(evChild1);
+console.log("CHILD1_SYS=" + JSON.stringify(evChild1.system.map((s) => s.text)));
+const evChild2 = { sessionID: "child-late", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, system: [] };
+await handlers.session.context(evChild2);
+console.log("CHILD2_SYS=" + JSON.stringify(evChild2.system.map((s) => s.text)));
+
+await emit(null);
+if (dispose) await dispose();
+`
+	if err := os.WriteFile(driver, []byte(driverSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, driver)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "HOME="+dir, "WP_FAKE_LOG="+logPath)
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("driver failed: %v\n%s", err, outBytes)
+	}
+	out := string(outBytes)
+	for _, want := range []string{
+		`"session.compaction.ended"`,
+		`"session.model.selected"`,
+		`KNOWN_SYS=["START-INSTR"]`,
+		`SWITCH_SYS=["PROMPT-DEEPSEEK-INSTR"]`,
+		`COMPACT_SYS=["COMPACT-INSTR"]`,
+		`LATE1_SYS=["START-INSTR\n\nCONTEXT-MODEL-INSTR"]`,
+		`LATE2_SYS=[]`,
+		`CHILD1_SYS=["SUB-GENERIC-INSTR\n\nSUB-MODEL-INSTR"]`,
+		`CHILD2_SYS=[]`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("driver output missing %q:\n%s", want, out)
+		}
+	}
+
+	rawLog, _ := os.ReadFile(logPath)
+	var postSwitchCount, childContextStarts int
+	sawKnownStart, sawCompactStart, sawSwitchPrompt := false, false, false
+	for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+		_, body, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		var p map[string]any
+		if json.Unmarshal([]byte(body), &p) != nil {
+			continue
+		}
+		switch p["hook_event_name"] {
+		case "SessionStart":
+			if p["session_id"] == "ses-known" && p["source"] == nil && p["model"] == "opencode-go/muse-ember-1.1" {
+				sawKnownStart = true
+			}
+			if p["session_id"] == "ses-known" && p["source"] == "compact" && p["model"] == "opencode-go/deepseek-v4.1-flash" {
+				sawCompactStart = true
+			}
+		case "UserPromptSubmit":
+			if p["session_id"] == "ses-known" && p["model"] == "opencode-go/deepseek-v4.1-flash" {
+				sawSwitchPrompt = true
+			}
+		case "PostModelSwitch":
+			postSwitchCount++
+			if p["session_id"] != "ses-late" || p["source"] != "context" || p["to_model"] != "openllms/deepseek-v4.1-flash" {
+				t.Errorf("unexpected PostModelSwitch payload: %v", p)
+			}
+		case "SubagentStart":
+			if p["session_id"] == "ses-late" && p["agent_id"] == "child-late" && p["source"] == "context" && p["model"] == "opencode-go/muse-ember-1.1" {
+				childContextStarts++
+			}
+		}
+	}
+	if !sawKnownStart {
+		t.Errorf("SessionStart missing opencode-go/muse-ember-1.1:\n%s", rawLog)
+	}
+	if !sawSwitchPrompt {
+		t.Errorf("UserPromptSubmit missing switched opencode-go/deepseek-v4.1-flash:\n%s", rawLog)
+	}
+	if !sawCompactStart {
+		t.Errorf("compaction SessionStart missing source=compact + model:\n%s", rawLog)
+	}
+	if postSwitchCount != 1 {
+		t.Errorf("PostModelSwitch count = %d, want 1 (only for ses-late first context):\n%s", postSwitchCount, rawLog)
+	}
+	if childContextStarts != 1 {
+		t.Errorf("child SubagentStart(source=context) count = %d, want 1:\n%s", childContextStarts, rawLog)
+	}
+}
+
+func TestOpenCodeSessionModelReadsSessionV2(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "opencode.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT);
+		INSERT INTO session_v2(id, model) VALUES
+			('ses_v2_json', '{"id":"muse-ember-1.1","providerID":"opencode-go","variant":"high"}'),
+			('ses_v2_plain', 'openllms/deepseek-v4.1-flash');`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	t.Setenv("WP_OPENCODE_DB", dbPath)
+	if m, eff := harnessSessionModel("opencode", "ses_v2_json", ""); m != "opencode-go/muse-ember-1.1" || eff != "high" {
+		t.Errorf("ses_v2_json = (%q, %q), want (%q, %q)", m, eff, "opencode-go/muse-ember-1.1", "high")
+	}
+	if m, eff := harnessSessionModel("opencode", "ses_v2_plain", ""); m != "openllms/deepseek-v4.1-flash" || eff != "" {
+		t.Errorf("ses_v2_plain = (%q, %q), want (%q, %q)", m, eff, "openllms/deepseek-v4.1-flash", "")
 	}
 }

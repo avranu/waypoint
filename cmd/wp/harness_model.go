@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -388,6 +389,75 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 	return ""
 }
 
+// parseOpenCodeStoredModel normalizes the model column from opencode.db, which
+// may hold either a JSON object ({"providerID":"opencode-go","id":"muse-ember-1.1","variant":"high"})
+// in OpenCode v2's session_v2 table or a plain "provider/model" string.
+func parseOpenCodeStoredModel(raw string) (model, effort string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(raw, "{") {
+		var obj struct {
+			ID         string `json:"id"`
+			ModelID    string `json:"modelID"`
+			ProviderID string `json:"providerID"`
+			Variant    string `json:"variant"`
+		}
+		if json.Unmarshal([]byte(raw), &obj) == nil {
+			id := strings.TrimSpace(cmpStr(obj.ID, obj.ModelID))
+			prov := strings.TrimSpace(obj.ProviderID)
+			if id != "" {
+				if prov != "" && !strings.HasPrefix(id, prov+"/") {
+					model = prov + "/" + id
+				} else {
+					model = id
+				}
+			}
+			v := strings.ToLower(strings.TrimSpace(obj.Variant))
+			if slices.Contains(strength.Efforts, v) {
+				effort = v
+			}
+			return normalizeObservedModel(model), effort
+		}
+	}
+	return normalizeObservedModel(raw), ""
+}
+
+// opencodeSessionModel reads the model recorded for sessionID in opencode.db
+// (strictly read-only), checking v2's session_v2 table first and falling back
+// to v1's session table.
+func opencodeSessionModel(sessionID string) (model, effort string) {
+	if sessionID == "" || !reSafeID.MatchString(sessionID) {
+		return "", ""
+	}
+	dbPath := openCodeDBPath()
+	if dbPath == "" {
+		return "", ""
+	}
+	fi, err := os.Lstat(dbPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return "", ""
+	}
+	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(dbPath))
+	dsn := "file:" + esc + "?mode=ro&_pragma=busy_timeout(200)&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return "", ""
+	}
+	defer func() { _ = db.Close() }()
+	for _, table := range []string{"session_v2", "session"} {
+		var raw string
+		// #nosec G202 -- table name is from a fixed allowlist above
+		if err := db.QueryRow(`SELECT coalesce(model, '') FROM `+table+` WHERE id = ? LIMIT 1`, sessionID).Scan(&raw); err == nil {
+			if m, e := parseOpenCodeStoredModel(raw); m != "" {
+				return m, e
+			}
+		}
+	}
+	return "", ""
+}
+
 // resolveHarnessTranscriptModel reads a harness transcript and returns
 // (model, effort), filling effort from the model suffix when the
 // transcript did not carry a separate effort field. When latest is false, it
@@ -395,6 +465,13 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 // WP-2228); when latest is true, it scans only the tail for the most recent
 // model (for mid-session switch detection, WP-2283).
 func resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath string, latest bool) (model, effort string) {
+	if cliName == "opencode" {
+		model, effort = opencodeSessionModel(sessionID)
+		if effort == "" && model != "" {
+			effort = strength.Parse(model, "").Effort
+		}
+		return model, effort
+	}
 	if p := harnessTranscriptPath(cliName, sessionID, transcriptPath); p != "" {
 		switch cliName {
 		case "claude":

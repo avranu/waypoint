@@ -25,6 +25,11 @@ const (
 	// runnerUnreportedEnv marks a job whose session wp's hooks don't report:
 	// its last message holds what the project's members may not all read.
 	runnerUnreportedEnv = "WAYPOINT_RUNNER_UNREPORTED"
+	// runnerInstructionsDeliveredEnv marks a runner job whose matching agent
+	// instructions (design #552) were already delivered directly by the runner
+	// (because hooks are absent/disabled, the CLI has no hooks, or the job is
+	// unreported), so any hook that still runs does not duplicate them.
+	runnerInstructionsDeliveredEnv = "WAYPOINT_RUNNER_INSTRUCTIONS_DELIVERED"
 )
 
 // pictureReadAllowed: path is an image file of the user's that the session

@@ -759,7 +759,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	var git gitFacts
 	if filepath.IsAbs(in.Cwd) {
 		switch in.HookEventName {
-		case "SessionStart", "UserPromptSubmit", "Stop", "PostCompact", "ConfigChange":
+		case "SessionStart", "UserPromptSubmit", "Stop", "PostCompact", "ConfigChange", "PostModelSwitch":
 			git = gitFactsAt(in.Cwd)
 			ev.Repo, ev.Branch, ev.Worktree, ev.Root = git.Repo, git.Branch, git.Worktree, filepath.ToSlash(git.Root)
 		}
@@ -949,12 +949,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			if ev.AgentDescription != "" {
 				ev.AgentDescription, _, _ = redactTextCounted(ev.AgentDescription, known)
 			}
-		} else if cliName == "antigravity" {
-			// Its agents have no definition files; the model is what the
-			// subagent's own hook or resolved parent model says (never "inherit").
-			ev.AgentModel = concreteSubagentModel(in.Model)
 		} else {
-			ev.AgentModel = c.subagentModel(in)
+			ev.Source = in.Source
+			ev.AgentModel = c.resolveSubagentHookModel(cliName, in)
 		}
 	case "SessionEnd":
 		ev.EndReason = in.Reason
@@ -1067,13 +1064,21 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if res.Instructions != "" {
 			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
 		}
+	case "PostModelSwitch":
+		if res.Instructions != "" && !runnerInstructionsAlreadyDelivered() {
+			return harness.Reply{Event: harness.EventPostModelSwitch, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
+		}
 	case "UserPromptSubmit":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
 		if res.Block != "" {
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, StopTurn: true, StopReason: res.Block}, nil
 		}
-		if text := joinParts(shipText, res.Text); text != "" {
-			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: text}, nil
+		instr := res.Instructions
+		if runnerInstructionsAlreadyDelivered() {
+			instr = ""
+		}
+		if text := joinParts(instr, shipText, res.Text); text != "" {
+			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, text)}, nil
 		}
 	case "Stop":
 		if rule := c.guardStopped(in.SessionID); rule != "" {
@@ -1120,7 +1125,11 @@ func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, r
 		if res == nil {
 			return harness.Reply{}
 		}
-		text := strings.TrimSpace(joinParts(res.Instructions, joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), res.Text)))
+		instr := res.Instructions
+		if runnerInstructionsAlreadyDelivered() {
+			instr = ""
+		}
+		text := strings.TrimSpace(joinParts(instr, joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), res.Text)))
 		if text == "" {
 			return harness.Reply{}
 		}
@@ -1784,6 +1793,40 @@ func isReadOnlyRunnerJob() bool {
 // isRunnerSession reports whether this hook is running inside any headless
 // runner job (writable or read-only).
 func isRunnerSession() bool { return isRunnerJob() || isReadOnlyRunnerJob() }
+
+// runnerInstructionsAlreadyDelivered reports whether the runner process itself
+// already injected matching agent instructions into the job's prompt/system
+// prompt (for CLIs without active hooks or unreported jobs), so hooks must not
+// deliver them a second time.
+func runnerInstructionsAlreadyDelivered() bool {
+	return os.Getenv(runnerInstructionsDeliveredEnv) != ""
+}
+
+// resolveSubagentHookModel resolves the concrete model for a SubagentStart
+// hook across all harnesses without leaking Claude-only settings
+// (CLAUDE_CODE_SUBAGENT_MODEL / ~/.claude/agents/*.md) into non-Claude
+// harnesses (OpenCode, Codex, Gemini CLI, Antigravity).
+func (c *cli) resolveSubagentHookModel(cliName string, in hookEventInput) string {
+	if m := concreteSubagentModel(in.Model); m != "" {
+		return m
+	}
+	switch cliName {
+	case "claude", "":
+		return c.subagentModel(in)
+	case "antigravity":
+		return ""
+	default:
+		if a, ok := c.loadState().Agents[in.SessionID][in.AgentID]; ok {
+			if m := concreteSubagentModel(a.Model); m != "" {
+				return m
+			}
+		}
+		if m, _ := harnessSessionModel(cliName, in.AgentID, in.AgentTranscript); m != "" {
+			return concreteSubagentModel(m)
+		}
+		return ""
+	}
+}
 
 // sessionID is the agent session this process belongs to, as
 // addSessionHeaders finds it: empty for a person at a terminal.

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -305,5 +306,208 @@ func TestInstructionAccess(t *testing.T) {
 	}
 	if len(e.deliveries(mine.ID)) != 0 {
 		t.Error("a preview was recorded as a delivery")
+	}
+}
+
+// Late-bound model discovery, mid-session model switches, compaction epochs,
+// and OpenCode subagent context sync deliver matching instructions once per
+// epoch without duplicating already-sent instructions (WP-2869 / design #552).
+func TestInstructionsLateModelDiscoverySwitchAndCompactionEpoch(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Alpha", "kanban")
+	all := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("All"), Body: sp("ALL-BODY")})
+	muse := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Muse"), Body: sp("MUSE-BODY"), Scope: sp("main"), Models: &[]string{"muse-ember"}})
+	deep := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Deep"), Body: sp("DEEP-BODY"), Scope: sp("main"), Models: &[]string{"deepseek"}})
+	afterCompact := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Compact"), Body: sp("COMPACT-BODY"), Scope: sp("main"), Moment: sp("compact")})
+	subMuse := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("SubMuse"), Body: sp("SUB-MUSE-BODY"), Scope: sp("subagent"), Models: &[]string{"muse-ember"}})
+	agent := agentActor(e.admin, "opencode")
+
+	// 1. SessionStart with unknown model sends only model-independent instructions.
+	res := e.hookIn(agent, p, "oc-1", "SessionStart", func(ev *HookEvent) { ev.CLI, ev.Source = "opencode", "startup" })
+	if res.Instructions != "ALL-BODY" {
+		t.Fatalf("SessionStart(model=''): got %q, want %q", res.Instructions, "ALL-BODY")
+	}
+	// UserPromptSubmit with still-unknown model returns nothing and does not spam unknown_model.
+	res = e.hookIn(agent, p, "oc-1", "UserPromptSubmit", func(ev *HookEvent) { ev.CLI, ev.Prompt = "opencode", "hello" })
+	if res.Instructions != "" {
+		t.Fatalf("UserPromptSubmit(model=''): got %q, want empty", res.Instructions)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 1 || got[0] != "SessionStart:startup::NULL:unknown_model" {
+		t.Fatalf("muse deliveries after unknown prompt: %v", got)
+	}
+
+	// 2. First UserPromptSubmit with concrete model delivers only newly matching model-targeted instructions.
+	res = e.hookIn(agent, p, "oc-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "work", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "MUSE-BODY" {
+		t.Fatalf("UserPromptSubmit(muse-ember): got %q, want %q", res.Instructions, "MUSE-BODY")
+	}
+	// Repeating prompt with same model produces zero duplicates.
+	res = e.hookIn(agent, p, "oc-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "more", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("second UserPromptSubmit(muse-ember): got %q, want empty", res.Instructions)
+	}
+
+	// 3. Inferred detached PostModelSwitch does NOT consume instructions; synchronous context PostModelSwitch DOES.
+	res = e.hookIn(agent, p, "oc-1", "PostModelSwitch", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.FromModel, ev.Model = "opencode", "inferred", "opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("PostModelSwitch(inferred): got %q, want empty", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "oc-1", "PostModelSwitch", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.FromModel, ev.Model = "opencode", "context", "opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash"
+	})
+	if res.Instructions != "DEEP-BODY" {
+		t.Fatalf("PostModelSwitch(context deepseek): got %q, want %q", res.Instructions, "DEEP-BODY")
+	}
+	// Second context switch with same model produces zero duplicates.
+	res = e.hookIn(agent, p, "oc-1", "PostModelSwitch", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "context", "opencode-go/deepseek-v4.1-flash"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("repeat PostModelSwitch(context deepseek): got %q, want empty", res.Instructions)
+	}
+
+	// 4. Compaction starts a new epoch: re-delivers start+compact instructions
+	// for the session's current model (x.Model = opencode-go/deepseek-v4.1-flash).
+	res = e.hookIn(agent, p, "oc-1", "SessionStart", func(ev *HookEvent) { ev.CLI, ev.Source, ev.Model = "opencode", "compact", "" })
+	if res.Instructions != "ALL-BODY\n\nDEEP-BODY\n\nCOMPACT-BODY" {
+		t.Fatalf("SessionStart(compact): got %q", res.Instructions)
+	}
+	// Switching to muse-ember after compaction delivers MUSE-BODY for the new
+	// post-compaction epoch without repeating ALL-BODY or COMPACT-BODY.
+	res = e.hookIn(agent, p, "oc-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "continue", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "MUSE-BODY" {
+		t.Fatalf("post-compact UserPromptSubmit(muse-ember): got %q, want %q", res.Instructions, "MUSE-BODY")
+	}
+	// Resume on muse-ember in the same post-compaction epoch delivers nothing.
+	res = e.hookIn(agent, p, "oc-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "resume", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("post-compact SessionStart(resume muse-ember): got %q, want empty", res.Instructions)
+	}
+	if got := e.deliveries(all.ID); len(got) != 2 {
+		t.Errorf("ALL deliveries = %v, want 2 (startup + compact)", got)
+	}
+	if got := e.deliveries(afterCompact.ID); len(got) != 1 {
+		t.Errorf("COMPACT deliveries = %v, want 1", got)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 3 { // startup unknown_model + pre-compact sent + post-compact sent
+		t.Errorf("MUSE deliveries = %v, want 3", got)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 3 { // startup unknown_model + pre-compact sent + compact sent
+		t.Errorf("DEEP deliveries = %v, want 3", got)
+	}
+
+	// 5. Subagent late model sync via source="context" delivers only unsent model-targeted subagent instructions.
+	res = e.hookIn(agent, p, "oc-1", "SubagentStart", func(ev *HookEvent) {
+		ev.CLI, ev.AgentID, ev.AgentType = "opencode", "child-1", "worker"
+	})
+	if res.Instructions != "ALL-BODY" {
+		t.Fatalf("SubagentStart(unknown model): got %q, want %q", res.Instructions, "ALL-BODY")
+	}
+	res = e.hookIn(agent, p, "oc-1", "SubagentStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.AgentID, ev.AgentType, ev.AgentModel = "opencode", "context", "child-1", "worker", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "SUB-MUSE-BODY" {
+		t.Fatalf("SubagentStart(source=context muse-ember): got %q, want %q", res.Instructions, "SUB-MUSE-BODY")
+	}
+	res = e.hookIn(agent, p, "oc-1", "SubagentStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.AgentID, ev.AgentType, ev.AgentModel = "opencode", "context", "child-1", "worker", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("repeat SubagentStart(source=context): got %q, want empty", res.Instructions)
+	}
+	if got := e.deliveries(subMuse.ID); len(got) != 2 || !strings.HasSuffix(got[0], ":unknown_model") || !strings.HasSuffix(got[1], ":sent") {
+		t.Errorf("subMuse deliveries = %v", got)
+	}
+}
+
+func TestRunnerClaimInstructionsAndTelemetry(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Alpha", "kanban")
+	all := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("All"), Body: sp("ALL-RUNNER")})
+	muse := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Muse"), Body: sp("MUSE-RUNNER"), Scope: sp("main"), Models: &[]string{"muse-ember"}})
+	deep := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Deep"), Body: sp("DEEP-RUNNER"), Scope: sp("main"), Models: &[]string{"deepseek"}})
+
+	r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name:     "box",
+		CLIs:     []RunnerCLI{{Name: "cursor"}, {Name: "opencode"}, {Name: "claude"}},
+		Features: []string{FeatureConfine, FeatureAudit, FeatureUnreported, FeatureOpenLLMs},
+		MaxJobs:  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueAndClaim := func(aj AgentJob) *RunnerClaim {
+		t.Helper()
+		raw, _ := json.Marshal(aj)
+		if _, err := e.s.EnqueueRunnerJob(e.ctx, e.admin, RunnerJobInput{
+			Kind:      JobAudit,
+			OwnerID:   e.admin.ID(),
+			ProjectID: p.ID,
+			Input:     raw,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID})
+		if err != nil || w == nil || w.Job == nil {
+			t.Fatalf("RunnerPoll: %v, work=%+v", err, w)
+		}
+		return w.Job
+	}
+
+	// Cursor has no hooks: server attaches matching instructions AND records RunnerJob telemetry.
+	c1 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; c1.Instructions != want {
+		t.Fatalf("cursor claim instructions = %q, want %q", c1.Instructions, want)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 1 || got[0] != "RunnerJob:cursor::muse-ember-1.1:sent" {
+		t.Errorf("cursor muse telemetry = %v", got)
+	}
+
+	// Hook-capable opencode job (reported): server attaches fallback instructions
+	// without pre-recording RunnerJob telemetry (session hooks record telemetry).
+	c2 := queueAndClaim(AgentJob{CLI: "opencode", Model: "openllms/deepseek-v4.1-flash", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if want := "ALL-RUNNER\n\nDEEP-RUNNER"; c2.Instructions != want {
+		t.Fatalf("opencode claim instructions = %q, want %q", c2.Instructions, want)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 0 {
+		t.Errorf("reported opencode job should not pre-record RunnerJob telemetry, got %v", got)
+	}
+
+	// Unreported claude job: hooks cannot report, so RunnerJob telemetry IS recorded.
+	c3 := queueAndClaim(AgentJob{CLI: "claude", Model: "deepseek-v4.1-flash", Prompt: "audit", Repo: "https://git.example/o/r.git", Unreported: true})
+	if want := "ALL-RUNNER\n\nDEEP-RUNNER"; c3.Instructions != want {
+		t.Fatalf("unreported claude claim instructions = %q, want %q", c3.Instructions, want)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 1 || got[0] != "RunnerJob:claude::deepseek-v4.1-flash:sent" {
+		t.Errorf("unreported claude telemetry = %v", got)
+	}
+
+	// Warm resumed audit skips Instructions so resumed sessions don't get duplicates.
+	c4 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "follow-up", Repo: "https://git.example/o/r.git", WarmKey: "k1", ResumeSession: "ses-warm"})
+	if c4.Instructions != "" {
+		t.Fatalf("warm resume claim instructions = %q, want empty", c4.Instructions)
+	}
+
+	// Respects project NoAgentInstructions setting.
+	set := ProjectSettings{NoAgentInstructions: true}
+	if _, err := e.s.UpdateProject(e.ctx, e.admin, p.Key, ProjectInput{Settings: &set}); err != nil {
+		t.Fatal(err)
+	}
+	c5 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if c5.Instructions != "" {
+		t.Fatalf("disabled project claim instructions = %q, want empty", c5.Instructions)
+	}
+	if got := e.deliveries(all.ID); len(got) != 2 { // c1 (cursor) + c3 (unreported claude)
+		t.Errorf("all deliveries = %v, want 2", got)
 	}
 }

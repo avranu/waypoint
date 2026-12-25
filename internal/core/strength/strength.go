@@ -309,7 +309,7 @@ func StripProviderPrefixes(model string) string {
 			break
 		}
 		switch strings.ToLower(strings.TrimSpace(head)) {
-		case "gateway", "openllms", "cursor", "claude", "anthropic", "anthropic-credits", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
+		case "gateway", "openllms", "cursor", "claude", "anthropic", "anthropic-credits", "google", "openai", "opencode", "opencode-go", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
 			s = strings.TrimSpace(rest)
 			continue
 		}
