@@ -150,6 +150,20 @@ func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string,
 			AND CASE
 				WHEN fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
 				THEN e.relay_author != '' AND e.relayed_from NOT IN ('', 'mirror')
+					AND NOT (
+						EXISTS (
+							SELECT 1 FROM forge_people sfp
+							JOIN forges sg ON sg.id = sfp.forge_id
+							WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NULL
+								AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(sfp.login))
+						)
+						AND NOT EXISTS (
+							SELECT 1 FROM forge_people sfp
+							JOIN forges sg ON sg.id = sfp.forge_id
+							WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NOT NULL
+								AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(sfp.login))
+						)
+					)
 				ELSE NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL)
 			END
 		ORDER BY e.created_at, e.id`, prID)

@@ -193,16 +193,21 @@ func prHistory(old, cur *PullRequest, actor string, now int64) []prEventRow {
 // row) and records people's merges in the audit log.
 func (s *Service) savePREvents(ctx context.Context, t *tx, pr *PullRequest, rows []prEventRow, projectID int64, audit bool) error {
 	for _, r := range rows {
+		body := excerpt(strings.TrimSpace(r.body), 500)
 		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO pr_events(pr_id, kind, actor, relay_author, relayed_from, bot, own, sha, url, body, ext_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			pr.ID, r.kind, r.actor, r.relayAuthor, r.relayedFrom, boolInt(r.bot), boolInt(r.own), r.sha, r.url, excerpt(strings.TrimSpace(r.body), 500), r.extID, r.at)
+			pr.ID, r.kind, r.actor, r.relayAuthor, r.relayedFrom, boolInt(r.bot), boolInt(r.own), r.sha, r.url, body, r.extID, r.at)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			if r.extID != "" && r.relayAuthor != "" {
-				if _, err := t.ExecContext(ctx, `UPDATE pr_events SET relay_author = ?, relayed_from = ?, bot = ?
-					WHERE pr_id = ? AND kind = ? AND ext_id = ? AND relay_author = ''`,
-					r.relayAuthor, r.relayedFrom, boolInt(r.bot), pr.ID, r.kind, r.extID); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE pr_events
+					SET relay_author = ?, relayed_from = ?, bot = ?,
+					    body = CASE WHEN body = '' AND ? != '' THEN ? ELSE body END
+					WHERE pr_id = ? AND kind = ? AND ext_id = ?
+					  AND (relay_author = '' OR (lower(relay_author) = lower(?) AND lower(relayed_from) = lower(?) AND body = '' AND ? != ''))`,
+					r.relayAuthor, r.relayedFrom, boolInt(r.bot), body, body,
+					pr.ID, r.kind, r.extID, r.relayAuthor, r.relayedFrom, body); err != nil {
 					return err
 				}
 			}

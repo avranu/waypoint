@@ -410,11 +410,18 @@ func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge,
 		if err != nil {
 			return false, err
 		}
-		if res.TrustedBot {
+		if !res.RelayValid || res.TrustedBot || isBotLogin(res.Author) {
 			return false, nil
 		}
 		if res.Person {
 			return true, nil
+		}
+		isAgent, err := s.relayedAgentAccountErr(ctx, q, f, res.SourceKind, res.Author)
+		if err != nil {
+			return false, err
+		}
+		if isAgent {
+			return false, nil
 		}
 		return s.isOutsidePRApprovedErr(ctx, q, prID, c.ID, c.Body)
 	}
