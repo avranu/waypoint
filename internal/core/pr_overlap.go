@@ -803,6 +803,13 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 				return err
 			}
 		}
+		// A person's dismissal isn't a keep_separate decision, whatever an
+		// earlier, reopened one left on the row.
+		if evidence == nil && cur.Action == proverlap.ActionKeepSeparate {
+			if _, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET action = '' WHERE id = ?`, id); err != nil {
+				return err
+			}
+		}
 		if proverlap.IsActive(cur.Status) && cur.RunnerJobID != 0 {
 			cancelJobID = cur.RunnerJobID
 		}

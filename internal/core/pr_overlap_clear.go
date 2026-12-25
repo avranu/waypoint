@@ -60,8 +60,8 @@ func overlapStaleRefusal(id int64, number int, why string) error {
 }
 
 // routineOverlapEvidence compares the pair r records at its current heads. It
-// refuses when r isn't a routine hold, when either side can't be read, and when
-// the two diffs have a hunk conflict.
+// refuses when r isn't a routine hold, when either side can't be read or doesn't
+// show its change to a shared file, and when the two diffs have a hunk conflict.
 func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (*overlapEvidence, error) {
 	if err := overlapAgentMayClear(r); err != nil {
 		return nil, err
@@ -91,6 +91,9 @@ func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (
 	ev.shared = proverlap.SharedPaths(sums[0].Files, sums[1].Files)
 	if sig := proverlap.DetectOverlap(sums[0], sums[1], nil, diffs[0], diffs[1]); sig != nil && len(sig.ConflictFiles) > 0 {
 		return nil, overlapConflictRefusal(r.ID, sig.ConflictFiles)
+	}
+	if hidden := proverlap.UnshownPaths(ev.shared, diffs[0], diffs[1]); len(hidden) > 0 {
+		return nil, forbidden("PR overlap #%d can't be cleared by an agent: a diff doesn't show the change to %s (renamed, or left out by the forge), so it can't be checked for conflicts. Ask a person with `wp request ask`", r.ID, strings.Join(hidden, ", "))
 	}
 	return ev, nil
 }

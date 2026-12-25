@@ -252,6 +252,7 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		if prelim == nil && !needsDiff {
 			if low.filesKnown && high.filesKnown {
 				s.resolveOverlapPairIfNoLongerOverlapping(ctx, low.ID, high.ID, "overlap/conflict signals are no longer present")
+				s.dropWeighedFromSeparatePair(ctx, low, high, rels)
 			}
 			continue
 		}
@@ -277,6 +278,7 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		if sig == nil {
 			if low.filesKnown && high.filesKnown {
 				s.resolveOverlapPairIfNoLongerOverlapping(ctx, low.ID, high.ID, "overlap/conflict signals are no longer present")
+				s.dropWeighedFromSeparatePair(ctx, low, high, rels)
 				if cacheable {
 					s.overlapClean.set(pairKey, cleanFP)
 				}
@@ -301,6 +303,43 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		detected = append(detected, rec)
 	}
 	return detected, nil
+}
+
+// dropWeighedFromSeparatePair forgets the conflicts, and the relations now gone,
+// that a kept-separate pair was decided with once the pair no longer overlaps,
+// so either coming back counts as new. Its shared files stay, as they do while
+// the pair still overlaps.
+func (s *Service) dropWeighedFromSeparatePair(ctx context.Context, low, high *PullRequest, rels []proverlap.RelationSignal) {
+	// No files may be a diff the forge hasn't made yet.
+	if len(low.files) == 0 || len(high.files) == 0 {
+		return
+	}
+	read := func(q queryer) *prOverlapRow {
+		cur, err := scanPROverlap(q.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID))
+		if err != nil || !overlapKeptSeparate(cur) || (len(cur.ConflictFiles) == 0 && !hasNewOverlapRelation(cur.Relations, rels)) {
+			return nil
+		}
+		return cur
+	}
+	if read(s.db.R) == nil {
+		return
+	}
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		cur := read(t)
+		if cur == nil {
+			return nil
+		}
+		// One that is new here was never weighed, so it isn't recorded.
+		relsJSON, _ := json.Marshal(slices.DeleteFunc(cur.Relations, func(r proverlap.RelationSignal) bool {
+			return hasNewOverlapRelation([]proverlap.RelationSignal{r}, rels)
+		}))
+		_, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET conflict_files_json = '[]', relations_json = ?, updated_at = ? WHERE id = ?`,
+			string(relsJSON), s.nowMS(), cur.ID)
+		return err
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "forget what a separate PR overlap was decided with", "low", low.ID, "high", high.ID, "err", err)
+	}
 }
 
 func prEligibleForOverlap(pr *PullRequest) bool {

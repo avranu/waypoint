@@ -1836,3 +1836,27 @@ func TestDetectHunkConflictsIdenticalResultIsClean(t *testing.T) {
 		t.Fatalf("5980.2: distinct abbreviated binary blobs must conflict, got %+v", hc)
 	}
 }
+
+func TestIsRoutineHold(t *testing.T) {
+	for _, tc := range []struct {
+		status, stage string
+		request       int64
+		want          bool
+	}{
+		{StatusDetected, StageAssess, 0, true},
+		{StatusQueued, StageAssess, 0, true},
+		{StatusRunning, StageAssess, 0, true},
+		{StatusQueued, StageAssess, 7, false},
+		{StatusDetected, StageApply, 0, false},
+		{StatusRunning, StageApply, 0, false},
+		{StatusApplying, StageApply, 0, false},
+		{StatusApplying, StageRetarget, 0, false},
+		{StatusNeedsPerson, StageAssess, 0, false},
+		{StatusResolved, StageAssess, 0, false},
+		{StatusDismissed, StageAssess, 0, false},
+	} {
+		if got := IsRoutineHold(&Record{Status: tc.status, Stage: tc.stage, RequestID: tc.request}); got != tc.want {
+			t.Errorf("%s/%s request %d: routine = %v, want %v", tc.status, tc.stage, tc.request, got, tc.want)
+		}
+	}
+}

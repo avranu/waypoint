@@ -337,6 +337,22 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 	return b.ID, a.ID, fmt.Sprintf("#%d has the earlier PR number", b.Number)
 }
 
+// UnshownPaths is the shared files, lockfiles aside, whose change one of the two
+// diffs doesn't show: a renamed file's hunks are under its new name, and a forge
+// may leave out a collapsed file. No conflict found says nothing about them.
+func UnshownPaths(shared []string, diffA, diffB string) []string {
+	filesA, filesB := parseDiffFiles(diffA), parseDiffFiles(diffB)
+	var out []string
+	for _, p := range shared {
+		_, okA := filesA[p]
+		_, okB := filesB[p]
+		if !IsLockfile(p) && (!okA || !okB) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // SharedPaths is the files both pull requests change. The lists are plain
 // repo-relative paths (PRSummary.Files), so nothing is stripped from them: a
 // diff's a/ and b/ prefixes belong to diff headers only, and a real top-level
