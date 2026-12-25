@@ -2324,9 +2324,25 @@ func (s *Service) queueStageSessionMessage(ctx context.Context, iss *Issue, stag
 	// agent-written Reflexion notes), so created_by must stay NULL (FromPerson=false;
 	// Audit 5839.3) and never lift quota-guard stops or disarm command guards.
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		_, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
+		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
 			VALUES (?,?,?,NULL,?,0,'',NULL)`, sessionID, body, stepKey, now)
-		return err
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			// If parkStageMessage queued this exact step_key on an ended session
+			// and it has not been sent yet, move it onto the live session now so
+			// delivery succeeds immediately rather than stranding until rehome
+			// (Audit 6016.2).
+			if _, err := t.ExecContext(ctx, `UPDATE session_messages
+				SET session_id = ?, body = ?, batch_until = NULL
+				WHERE step_key = ? AND state = 'queued' AND session_id != ?
+				  AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = session_messages.session_id AND (x.ended_at IS NOT NULL OR x.state = ?))`,
+				sessionID, body, stepKey, sessionID, SessionEnded); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		s.log.WarnContext(ctx, "structured stage: queue session prompt failed; will retry", "session", sessionID, "stage", stage.ID, "err", err)
 		return false

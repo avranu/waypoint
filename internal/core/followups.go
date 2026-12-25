@@ -1273,7 +1273,7 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 		if err == nil {
 			_ = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM work_log WHERE id = ?`, n).Scan(&task)
 		}
-	case "ci":
+	case "ci", "pr_merge":
 		bound = true
 		if err == nil {
 			task = prTaskID(ctx, q, n)

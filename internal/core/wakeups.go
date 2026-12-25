@@ -749,21 +749,29 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 		s.log.WarnContext(ctx, "queued news to post again: read them", "err", err)
 		return
 	}
-	if len(ids) < repostNewsScanMax {
-		// The end of the list: the next pass starts again from the first session.
-		s.repostNewsAfterID.Store(0)
-	} else {
-		s.repostNewsAfterID.Store(ids[len(ids)-1])
-	}
 	posted := 0
+	var lastTried int64
 	for i, id := range ids {
+		if ctx.Err() != nil {
+			if i > 0 {
+				s.repostNewsAfterID.Store(lastTried)
+			}
+			return
+		}
 		if posted >= repostNewsBatchMax {
 			// Resume after the last session this pass tried.
-			s.repostNewsAfterID.Store(ids[i-1])
+			s.repostNewsAfterID.Store(lastTried)
 			return
 		}
 		if s.postToSession(ctx, id, true) {
 			posted++
 		}
+		lastTried = id
+	}
+	if len(ids) < repostNewsScanMax {
+		// The end of the list: the next pass starts again from the first session.
+		s.repostNewsAfterID.Store(0)
+	} else {
+		s.repostNewsAfterID.Store(lastTried)
 	}
 }

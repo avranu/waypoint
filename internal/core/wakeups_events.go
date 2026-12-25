@@ -122,12 +122,20 @@ func sessionWithinWakeupWindow(lastSeenMS, nowMS int64, hasT3 bool) bool {
 	return nowMS-lastSeenMS < sessionEndedAfter.Milliseconds()
 }
 
+// threadKey uniquely identifies a logical T3 Code conversation for a user across
+// session reconnects (WP-2737, Audit 6016.1).
+type threadKey struct {
+	userID int64
+	thread string
+}
+
 // sessionWakeState summarizes a session's liveness and delivery eligibility in
 // one authoritative DB read so callers never conflate "explicitly ended" with
 // "quiet past 24h" or "left alone" (WP-2737, c11783, 5842.4).
 type sessionWakeState struct {
 	exists    bool
 	userID    int64
+	lastSeen  int64
 	ended     bool   // missing, ended_at IS NOT NULL, or state == SessionEnded
 	leftAlone bool   // left_alone_at IS NOT NULL
 	t3Thread  string // canonical cleanT3ThreadID(t3_thread_id)
@@ -159,6 +167,7 @@ func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (se
 	return sessionWakeState{
 		exists:    true,
 		userID:    userID,
+		lastSeen:  lastSeen,
 		ended:     ended,
 		leftAlone: left,
 		t3Thread:  t3,
@@ -296,12 +305,7 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 	return out, nil
 }
 
-// scopedLiveSessionsForIssue narrows issue-level wakeups to the issue's owning
-// user (assignee first, then acting person) so releasing a hold or aborting an
-// unassigned workflow does not interrupt unrelated collaborators' sessions
-// (Audit 5842.5). If neither has a live session, it wakes at most the single
-// newest live session bound to the issue.
-func (s *Service) scopedLiveSessionsForIssue(ctx context.Context, issueID, projectID, actorUserID int64) ([]int64, error) {
+func (s *Service) issueAssigneeIDs(ctx context.Context, issueID int64) ([]int64, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT user_id FROM issue_assignees WHERE issue_id = ? ORDER BY user_id ASC`, issueID)
 	if err != nil {
 		return nil, err
@@ -322,6 +326,19 @@ func (s *Service) scopedLiveSessionsForIssue(ctx context.Context, issueID, proje
 		return nil, rerr
 	}
 	rows.Close()
+	return assignees, nil
+}
+
+// scopedLiveSessionsForIssue narrows issue-level wakeups to the issue's owning
+// user (assignee first, then acting person) so releasing a hold or aborting an
+// unassigned workflow does not interrupt unrelated collaborators' sessions
+// (Audit 5842.5). If neither has a live session, it wakes at most the single
+// newest live session bound to the issue.
+func (s *Service) scopedLiveSessionsForIssue(ctx context.Context, issueID, projectID, actorUserID int64) ([]int64, error) {
+	assignees, err := s.issueAssigneeIDs(ctx, issueID)
+	if err != nil {
+		return nil, err
+	}
 	if len(assignees) > 0 {
 		var out []int64
 		seen := map[int64]bool{}
@@ -502,8 +519,8 @@ func cloneWakeupEvent(e *Event) *Event {
 	cp := *e
 	if e.Data != nil {
 		cp.Data = maps.Clone(e.Data)
-		if sids, ok := e.Data["session_ids"].([]int64); ok {
-			cp.Data["session_ids"] = slices.Clone(sids)
+		if sids, ok := dataIntSlice(e, "session_ids"); ok && len(sids) > 0 {
+			cp.Data["session_ids"] = sids
 		}
 	}
 	return &cp
@@ -546,14 +563,9 @@ func (s *Service) onSafetyReleasedWakeup(ctx context.Context, actor *Actor, e *E
 }
 
 func (s *Service) deliverSafetyReleasedWakeup(ctx context.Context, actor *Actor, e *Event, hash string) bool {
-	sessions, err := s.scopedLiveSessionsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID())
+	sessions, parked, err := s.issueWakeTargets(ctx, e.IssueID, e.ProjectID, actor.ID())
 	if err != nil {
-		s.log.WarnContext(ctx, "safety release wakeup: lookup live sessions failed; will retry", "issue", e.IssueID, "err", err)
-		return false
-	}
-	parked, err := s.parkTargetsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID(), sessions)
-	if err != nil {
-		s.log.WarnContext(ctx, "safety release wakeup: lookup waiting threads failed; will retry", "issue", e.IssueID, "err", err)
+		s.log.WarnContext(ctx, "safety release wakeup: lookup wake targets failed; will retry", "issue", e.IssueID, "err", err)
 		return false
 	}
 	if len(sessions)+len(parked) == 0 {
@@ -629,10 +641,16 @@ func (s *Service) onStageAbortedWakeup(ctx context.Context, actor *Actor, e *Eve
 func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e *Event) bool {
 	seen := map[int64]bool{}
 	var targets, parked []int64
-	// Recorded sessions that can't be woken now but may be later: ended T3
-	// ones (by owner) and leave-alone ones.
-	ended := map[int64][]int64{}
-	woken := map[int64]bool{}
+	// Track live and leave-alone sessions by (userID, t3Thread) so sibling T3
+	// threads of the same user stay independent while duplicate sessions on the
+	// same thread collapse to one wakeup (Audit 6016.1).
+	wokenThreads := map[threadKey]bool{}
+	parkedThreads := map[threadKey]bool{}
+	type endedT3 struct {
+		sid      int64
+		lastSeen int64
+	}
+	endedByThread := map[threadKey]endedT3{}
 	hadErr := false
 	addTarget := func(sid int64, allowQuietOpen bool) (endedOwner int64) {
 		if sid <= 0 || seen[sid] {
@@ -646,7 +664,11 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		}
 		if st.ended {
 			if allowQuietOpen && st.t3Thread != "" {
-				ended[st.userID] = append(ended[st.userID], sid)
+				tk := threadKey{userID: st.userID, thread: st.t3Thread}
+				cur, ok := endedByThread[tk]
+				if !ok || st.lastSeen > cur.lastSeen || (st.lastSeen == cur.lastSeen && sid > cur.sid) {
+					endedByThread[tk] = endedT3{sid: sid, lastSeen: st.lastSeen}
+				}
 			}
 			return st.userID
 		}
@@ -667,28 +689,35 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		}
 		seen[sid] = true
 		if st.leftAlone {
+			if st.t3Thread != "" {
+				tk := threadKey{userID: st.userID, thread: st.t3Thread}
+				if wokenThreads[tk] || parkedThreads[tk] {
+					return 0
+				}
+				parkedThreads[tk] = true
+			}
 			parked = append(parked, sid)
 			return 0
 		}
-		woken[st.userID] = true
+		if st.t3Thread != "" {
+			wokenThreads[threadKey{userID: st.userID, thread: st.t3Thread}] = true
+		}
 		targets = append(targets, sid)
 		return 0
 	}
 	var endedOwnerUsers []int64
 	hadRecordedSessions := false
-	if raw, exists := e.Data["session_ids"]; exists && raw != nil {
-		if sids, ok := raw.([]int64); ok {
-			for _, sid := range sids {
-				if sid <= 0 {
-					continue
-				}
-				hadRecordedSessions = true
-				if uid := addTarget(sid, true); uid > 0 && !slices.Contains(endedOwnerUsers, uid) {
-					endedOwnerUsers = append(endedOwnerUsers, uid)
-				}
-			}
-		} else {
-			s.log.WarnContext(ctx, "stage abort wakeup: unexpected session_ids payload type", "issue", e.IssueID, "type", fmt.Sprintf("%T", raw))
+	rawSids, sidsOK := dataIntSlice(e, "session_ids")
+	if !sidsOK {
+		s.log.WarnContext(ctx, "stage abort wakeup: unexpected session_ids payload type", "issue", e.IssueID, "type", fmt.Sprintf("%T", e.Data["session_ids"]))
+	}
+	for _, sid := range rawSids {
+		if sid <= 0 {
+			continue
+		}
+		hadRecordedSessions = true
+		if uid := addTarget(sid, true); uid > 0 && !slices.Contains(endedOwnerUsers, uid) {
+			endedOwnerUsers = append(endedOwnerUsers, uid)
 		}
 	}
 	// If any aborted stage's session already ended, fall back only to live
@@ -704,32 +733,53 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			addTarget(sid, false)
 		}
 	}
-	for uid, old := range ended {
-		if woken[uid] {
+	type endedItem struct {
+		tk  threadKey
+		rec endedT3
+	}
+	endedItems := make([]endedItem, 0, len(endedByThread))
+	for tk, rec := range endedByThread {
+		endedItems = append(endedItems, endedItem{tk: tk, rec: rec})
+	}
+	slices.SortFunc(endedItems, func(a, b endedItem) int {
+		if a.rec.sid < b.rec.sid {
+			return -1
+		}
+		if a.rec.sid > b.rec.sid {
+			return 1
+		}
+		return 0
+	})
+	for _, item := range endedItems {
+		if wokenThreads[item.tk] || parkedThreads[item.tk] {
 			continue
 		}
-		ok, perr := s.sessionCanSeeIssue(ctx, uid, e.ProjectID, e.IssueID)
+		if succ, serr := s.findLiveSessionForT3Thread(ctx, item.tk.userID, item.tk.thread); serr != nil {
+			s.log.WarnContext(ctx, "stage abort wakeup: lookup T3 successor", "issue", e.IssueID, "user", item.tk.userID, "t3_thread", item.tk.thread, "err", serr)
+			hadErr = true
+			continue
+		} else if succ > 0 {
+			addTarget(succ, false)
+			if wokenThreads[item.tk] {
+				continue
+			}
+		}
+		ok, perr := s.sessionCanSeeIssue(ctx, item.tk.userID, e.ProjectID, e.IssueID)
 		if perr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", uid, "err", perr)
+			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", item.tk.userID, "err", perr)
 			hadErr = true
 		} else if ok {
-			parked = append(parked, slices.Max(old))
+			parkedThreads[item.tk] = true
+			parked = append(parked, item.rec.sid)
 		}
 	}
 	if !hadRecordedSessions {
-		sids, lerr := s.scopedLiveSessionsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID())
+		live, waiting, lerr := s.issueWakeTargets(ctx, e.IssueID, e.ProjectID, actor.ID())
 		if lerr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: scoped live sessions lookup failed; will retry", "issue", e.IssueID, "err", lerr)
+			s.log.WarnContext(ctx, "stage abort wakeup: wake targets lookup failed; will retry", "issue", e.IssueID, "err", lerr)
 			hadErr = true
 		}
-		for _, sid := range sids {
-			addTarget(sid, false)
-		}
-		waiting, werr := s.parkTargetsForIssue(ctx, e.IssueID, e.ProjectID, actor.ID(), targets)
-		if werr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: lookup waiting threads failed; will retry", "issue", e.IssueID, "err", werr)
-			hadErr = true
-		}
+		targets = append(targets, live...)
 		parked = append(parked, waiting...)
 	}
 	if len(targets)+len(parked) == 0 {
