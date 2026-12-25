@@ -133,7 +133,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if kind == harness.KindPermission {
 				evName = harness.EventPermission
 			}
-			if isReadOnlyRunnerJob() {
+			roBlocked := os.Getenv(runnerReadOnlyEnv) != ""
+			if kind == harness.KindPermission {
+				roBlocked = isReadOnlyRunnerJob()
+			}
+			if roBlocked {
 				writeAdapterReply(stdout, adapter, harness.Reply{
 					Event:    evName,
 					Decision: "deny",
@@ -142,7 +146,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				return
 			}
 			if kind == harness.KindPermission {
-				writeAdapterReply(stdout, adapter, harness.Reply{Event: evName})
+				rep := harness.Reply{Event: evName}
+				if resolvePermissionClassifier() != "" {
+					rep.Decision = "ask"
+				}
+				writeAdapterReply(stdout, adapter, rep)
 				return
 			}
 			rep, post := c.evalGuardUnreadable(why)
@@ -166,7 +174,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if kind == harness.KindPermission {
 				evName = harness.EventPermission
 			}
-			if isReadOnlyRunnerJob() {
+			roBlocked := os.Getenv(runnerReadOnlyEnv) != ""
+			if kind == harness.KindPermission {
+				roBlocked = isReadOnlyRunnerJob()
+			}
+			if roBlocked {
 				writeAdapterReply(stdout, adapter, harness.Reply{
 					Event:    evName,
 					Decision: "deny",
@@ -175,7 +187,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				return
 			}
 			if kind == harness.KindPermission {
-				writeAdapterReply(stdout, adapter, harness.Reply{Event: evName})
+				rep := harness.Reply{Event: evName}
+				if resolvePermissionClassifier() != "" {
+					rep.Decision = "ask"
+				}
+				writeAdapterReply(stdout, adapter, rep)
 				return
 			}
 			rep, post := c.evalGuardUnreadable(why)
@@ -500,7 +516,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 
 	case harness.KindPreTool:
 		rep := harness.Reply{Event: harness.EventPreToolUse, RawEvent: in.RawEvent}
-		if isReadOnlyRunnerJob() {
+		// Keep KindPreTool strictly gated on WAYPOINT_RUNNER_READ_ONLY (never
+		// WAYPOINT_RUNNER_READ_JOB): per cmd/wp/read_pictures.go, Codex read-only
+		// jobs set WAYPOINT_RUNNER_READ_JOB=1 and rely on shell reads.
+		if os.Getenv(runnerReadOnlyEnv) != "" {
 			if in.ToolName == "" {
 				rep.Decision = "deny"
 				rep.Reason = "This is a read-only job, and this call names no tool."
@@ -747,21 +766,28 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		if classifierPath := resolvePermissionClassifier(); classifierPath != "" {
 			calls := canonicalClassifierCalls(ev)
-			if len(calls) > 0 {
-				dec, reason := evalPermissionClassifier(context.Background(), classifierPath, toolIn.SessionID, toolIn.Cwd, toolIn.ToolUseID, calls)
-				switch dec {
-				case "deny":
-					rep.Decision = "deny"
-					rep.Reason = reason
-					writeAdapterReply(stdout, adapter, rep)
-					runPostWrite(postFns...)
-					return
-				case "auto_approve":
+			dec, reason := evalPermissionClassifier(context.Background(), classifierPath, toolIn.SessionID, toolIn.Cwd, toolIn.ToolUseID, calls)
+			switch dec {
+			case "deny":
+				rep.Decision = "deny"
+				rep.Reason = reason
+				writeAdapterReply(stdout, adapter, rep)
+				runPostWrite(postFns...)
+				return
+			case "auto_approve":
+				rep.Decision = "allow"
+			default:
+				// Classifier could not approve (ask, timeout, error, or missing
+				// required arguments such as a cache-miss write without body).
+				// Unless Waypoint explicitly allowed the call, downgrade any
+				// pre-existing ev.effect="allow" to "ask" so nothing fails open.
+				if wpDecision == "allow" {
 					rep.Decision = "allow"
+				} else {
+					rep.Decision = "ask"
 				}
 			}
-		}
-		if rep.Decision == "" && wpDecision == "allow" {
+		} else if wpDecision == "allow" {
 			rep.Decision = "allow"
 		}
 		writeAdapterReply(stdout, adapter, rep)

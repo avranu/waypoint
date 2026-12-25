@@ -193,7 +193,8 @@ else:
 		}
 	}
 
-	// 6. Unknown cache-miss action fails safe (leaves ask untouched, never auto-approves).
+	// 6. Unknown cache-miss action fails safe with explicit "ask" when classifier is active
+	// (so pre-existing ev.effect="allow" is downgraded instead of failing open; c11961).
 	rep = evalPerm(map[string]any{
 		"session_id":           "ses-1",
 		"cwd":                  repo,
@@ -202,11 +203,68 @@ else:
 		"from_cache":           false,
 		"permission_action":    "future_unknown_scope",
 		"permission_resources": []string{"x"},
+		"permission_effect":    "allow",
+	})
+	if rep["decision"] != "ask" {
+		t.Fatalf("unknown cache-miss action = %v, want explicit ask decision", rep)
+	}
+
+	// 6b. OpenCode cache-miss write lacks body Content -> fails safe to "ask" (never auto-approved; c11964/6102.2),
+	// while a cache-miss write targeting a protected path is still denied by Waypoint's guard.
+	rep = evalPerm(map[string]any{
+		"session_id":           "ses-1",
+		"cwd":                  repo,
+		"hook_event_name":      "PermissionEvaluate",
+		"tool_use_id":          "miss-write-no-body",
+		"from_cache":           false,
+		"permission_action":    "write",
+		"permission_resources": []string{filepath.Join(repo, "ok.go")},
+		"permission_effect":    "allow",
+	})
+	if rep["decision"] != "ask" {
+		t.Fatalf("cache-miss write without body = %v, want explicit ask (never auto_approve)", rep)
+	}
+	rep = evalPerm(map[string]any{
+		"session_id":           "ses-1",
+		"cwd":                  repo,
+		"hook_event_name":      "PermissionEvaluate",
+		"tool_use_id":          "miss-write-protected",
+		"from_cache":           false,
+		"permission_action":    "write",
+		"permission_resources": []string{filepath.Join(repo, "AGENTS.md")},
 		"permission_effect":    "ask",
 	})
-	if rep["decision"] != nil {
-		t.Fatalf("unknown cache-miss action = %v, want empty decision", rep)
+	if rep["decision"] != "deny" || !strings.Contains(strVal(rep["reason"]), "AGENTS.md") {
+		t.Fatalf("cache-miss protected write = %v, want Waypoint deny naming AGENTS.md", rep)
 	}
+
+	// 6c. Lossy/missing required arguments fail safe (never fabricate empty targets; c11962).
+	if calls := canonicalClassifierCalls(harness.Event{ToolName: harness.ToolRead, ToolInput: json.RawMessage(`{}`), FromCache: true}); len(calls) != 0 {
+		t.Fatalf("empty Read should return nil calls (fail safe), got %+v", calls)
+	}
+	if calls := canonicalClassifierCalls(harness.Event{
+		ToolName:     harness.ToolRead,
+		RawToolName:  "read_many_files",
+		RawToolInput: json.RawMessage(`{"paths":["a.go","secret.key"]}`),
+		FromCache:    true,
+	}); len(calls) != 2 || calls[1].Args["AbsolutePath"] != "secret.key" {
+		t.Fatalf("Gemini read_many_files should extract all paths, got %+v", calls)
+	}
+
+	// 6d. c11960: KindPreTool respects WAYPOINT_RUNNER_READ_JOB (Codex read-only jobs rely on shell reads),
+	// while WAYPOINT_RUNNER_READ_ONLY still blocks non-read tools in KindPreTool.
+	t.Setenv(runnerReadJobEnv, "1")
+	codexReadJobShell := runHarnessHook(t, c, "codex", harness.KindPreTool, map[string]any{
+		"session_id":      "codex-ro-job",
+		"cwd":             repo,
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "shell",
+		"tool_input":      map[string]any{"command": "echo hi"},
+	}, false)
+	if strings.Contains(codexReadJobShell, `"permissionDecision":"deny"`) {
+		t.Fatalf("WAYPOINT_RUNNER_READ_JOB must not deny Codex shell reads in KindPreTool: %s", codexReadJobShell)
+	}
+	t.Setenv(runnerReadJobEnv, "")
 
 	// 7. Read-only runner jobs (both WAYPOINT_RUNNER_READ_ONLY and WAYPOINT_RUNNER_READ_JOB)
 	// deny webfetch and cache-miss external_directory even when classifier would approve.
@@ -255,7 +313,7 @@ else:
 		}
 		t.Setenv(envKey, "")
 	}
-	// Normal session: cache-miss external_directory fails safe (stays ask, never auto-approved as read).
+	// Normal session: cache-miss external_directory fails safe to explicit "ask" (never auto-approved as read).
 	rep = evalPerm(map[string]any{
 		"session_id":           "ses-1",
 		"cwd":                  repo,
@@ -264,10 +322,10 @@ else:
 		"from_cache":           false,
 		"permission_action":    "external_directory",
 		"permission_resources": []string{"/other-repo/secret.go"},
-		"permission_effect":    "ask",
+		"permission_effect":    "allow",
 	})
-	if rep["decision"] != nil {
-		t.Fatalf("normal cache-miss external_directory = %v, want empty (fail safe to ask)", rep)
+	if rep["decision"] != "ask" {
+		t.Fatalf("normal cache-miss external_directory = %v, want explicit ask", rep)
 	}
 
 	// 7b. Codex and Gemini CLI PreToolUse also invoke the canonical permission classifier
@@ -433,6 +491,13 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permission
 		t.Fatalf("classifier-off cache-miss protected edit = %v, want Waypoint deny naming AGENTS.md", rep)
 	}
 	// Cache-miss Read of a project image triggers Waypoint's canonical image-Read allow nudge.
+	// Ensure repo (and its temp parent) is private regardless of CI runner umask (pathPrivate).
+	if err := os.Chmod(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(repo), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	pic := filepath.Join(repo, "shot.png")
 	if err := os.WriteFile(pic, []byte("png"), 0o600); err != nil {
 		t.Fatal(err)
@@ -483,7 +548,7 @@ func TestOpenCodePluginStopContinuationContextAndPermissionForwarding(t *testing
 		"elif [ \"$kind\" = \"event\" ]; then\n" +
 		"  printf '{\"additionalContext\":\"hello-note\"}\\n'\n" +
 		"elif [ \"$kind\" = \"permission\" ]; then\n" +
-		"  if printf '%s' \"$input\" | grep -q 'deny-me'; then printf '{\"decision\":\"deny\",\"reason\":\"blocked\"}\\n'; else printf '{\"decision\":\"allow\"}\\n'; fi\n" +
+		"  if printf '%s' \"$input\" | grep -q 'deny-me'; then printf '{\"decision\":\"deny\",\"reason\":\"blocked\"}\\n'; elif printf '%s' \"$input\" | grep -q 'ask-me'; then printf '{\"decision\":\"ask\"}\\n'; else printf '{\"decision\":\"allow\"}\\n'; fi\n" +
 		"else printf '{}\\n'; fi\n"
 	if err := os.WriteFile(wpScript, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -549,6 +614,10 @@ if (mode === "created-child") {
   const evDeny = { sessionID: "child-1", action: "shell", resources: ["deny-me"], source: { id: "c-miss" }, effect: "ask" };
   await handlers.permission.evaluate(evDeny);
   console.log("deny=" + evDeny.effect + ":" + (evDeny.message || ""));
+  // Explicit ask reply downgrades a pre-existing allow effect to ask (c11961).
+  const evDowngrade = { sessionID: "ses-1", action: "shell", resources: ["ask-me"], source: { id: "c-ask" }, effect: "allow" };
+  await handlers.permission.evaluate(evDowngrade);
+  console.log("downgrade=" + evDowngrade.effect);
 } else {
   process.exit(2);
 }
@@ -613,16 +682,34 @@ if (dispose) await dispose();
 		t.Fatalf("context output:\n%s", out)
 	}
 
-	// Permission hook forwards cached tool_input and subagent cache-miss identity cleanly.
+	// Permission hook forwards cached tool_input, downgrades allow->ask on ask verdict (c11961),
+	// and attributes subagent cache misses to the root session_id on the exact cache-miss payload (c11965).
 	out, rawLog = run("permission")
-	if !strings.Contains(out, "allow=allow") || !strings.Contains(out, "deny=deny:blocked") {
+	if !strings.Contains(out, "allow=allow") || !strings.Contains(out, "deny=deny:blocked") || !strings.Contains(out, "downgrade=ask") {
 		t.Fatalf("permission output:\n%s", out)
 	}
-	if !strings.Contains(rawLog, `"from_cache":true`) || !strings.Contains(rawLog, `"from_cache":false`) {
-		t.Fatalf("permission log missing cache hit/miss payloads:\n%s", rawLog)
+	var sawCacheHit, sawChildCacheMiss bool
+	for _, line := range strings.Split(strings.TrimSpace(rawLog), "\n") {
+		kind, body, ok := strings.Cut(line, "\t")
+		if !ok || kind != "permission" {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal([]byte(body), &payload) != nil {
+			continue
+		}
+		if fc, _ := payload["from_cache"].(bool); fc && payload["tool_use_id"] == "c1" {
+			sawCacheHit = true
+		}
+		if fc, _ := payload["from_cache"].(bool); !fc && payload["tool_use_id"] == "c-miss" {
+			if payload["session_id"] != "ses-1" || payload["agent_id"] != "child-1" {
+				t.Fatalf("cache-miss permission payload has wrong identity: %v", payload)
+			}
+			sawChildCacheMiss = true
+		}
 	}
-	if !strings.Contains(rawLog, `"session_id":"ses-1"`) || !strings.Contains(rawLog, `"agent_id":"child-1"`) {
-		t.Fatalf("permission log missing root/subagent attribution on cache miss:\n%s", rawLog)
+	if !sawCacheHit || !sawChildCacheMiss {
+		t.Fatalf("missing cache-hit (%v) or child cache-miss (%v) permission payload in:\n%s", sawCacheHit, sawChildCacheMiss, rawLog)
 	}
 
 	// session.created omitting parentID must still query ctx.session.get and emit SubagentStart.
@@ -668,6 +755,14 @@ func TestEvalPermissionClassifierConcurrentMultiTarget(t *testing.T) {
 	}
 	if maxSeen.Load() < 2 {
 		t.Fatalf("expected concurrent multi-target classification (max concurrent = %d, elapsed = %v)", maxSeen.Load(), elapsed)
+	}
+
+	// Timeout/cancelled targets fail safe to explicit "ask" (never auto_approve or empty; 6102.1/c11961).
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	dec, _ = evalPermissionClassifier(ctx, "/fake/classifier.py", "ses-1", "/repo", "c2", calls)
+	if dec != "ask" {
+		t.Fatalf("timed-out multi-target decision = %q, want ask", dec)
 	}
 }
 
@@ -735,5 +830,14 @@ func TestUsageHookOpenCodeArchivesOnlyNamedSession(t *testing.T) {
 		if len(st.Files) != 0 {
 			t.Fatalf("OpenCode hook should not scan/archive Claude files, got %d files", len(st.Files))
 		}
+	}
+
+	// c11963: When another OpenCode session finds usage-archive.lock busy, it records its
+	// session ID in usage-archive.again so the lock holder's follow-up round archives it too.
+	recordArchiveAgain(filepath.Join(c.dir, archiveAgain), "ses_recent_2")
+	usageHook(c, bytes.NewBufferString(`{"harness":"opencode","session_id":"ses_recent_1"}`), claudeRoot)
+	got2 := archived(t, e, me, "opencode-ses_recent_2", "opencode/session.jsonl")
+	if !strings.Contains(got2, "still-active-other") {
+		t.Fatalf("expected queued again-marker OpenCode session ses_recent_2 archived, got:\n%s", got2)
 	}
 }

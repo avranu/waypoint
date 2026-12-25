@@ -276,27 +276,66 @@ func archiveFileFromState(p string, fs *archiveFileState) usageFile {
 }
 
 type archiver struct {
-	ctx         context.Context
-	c           *cli
-	st          archiveState
-	res         *archiveResult
-	dry         bool
-	deadline    time.Time
-	fails       int
-	known       []string
-	stop        string
-	full        bool
-	quiet       bool
-	hook        bool
-	hookSession string
-	syncStart   time.Time
-	pieceCap    int
+	ctx          context.Context
+	c            *cli
+	st           archiveState
+	res          *archiveResult
+	dry          bool
+	deadline     time.Time
+	fails        int
+	known        []string
+	stop         string
+	full         bool
+	quiet        bool
+	hook         bool
+	hookSessions map[string]bool
+	syncStart    time.Time
+	pieceCap     int
 }
 
-// hookSessionMatches reports whether id is the session a hook sync named
-// (sanitized, as it arrived from the hook payload).
+func (a *archiver) addHookSession(id string) {
+	if s := strings.TrimSpace(id); s != "" {
+		if a.hookSessions == nil {
+			a.hookSessions = map[string]bool{}
+		}
+		a.hookSessions[harness.SanitizeSessionID(s)] = true
+	}
+}
+
+func (a *archiver) hasHookSessions() bool {
+	return len(a.hookSessions) > 0
+}
+
+// hookSessionMatches reports whether id is any session queued for immediate
+// hook archiving (either the caller's session or one handed off via the again
+// marker while this process held usage-archive.lock).
 func (a *archiver) hookSessionMatches(id string) bool {
-	return a.hookSession != "" && harness.SanitizeSessionID(id) == a.hookSession
+	return len(a.hookSessions) > 0 && a.hookSessions[harness.SanitizeSessionID(id)]
+}
+
+func recordArchiveAgain(path, hookSession string) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- our own lock-sibling marker
+	if err != nil {
+		return
+	}
+	if s := strings.TrimSpace(hookSession); s != "" {
+		_, _ = f.WriteString(s + "\n")
+	}
+	_ = f.Close()
+}
+
+func consumeArchiveAgain(path string) (found bool, sessions []string) {
+	b, err := os.ReadFile(path) // #nosec G304 -- our own lock-sibling marker
+	if err != nil {
+		return false, nil
+	}
+	_ = os.Remove(path)
+	for _, line := range strings.Split(string(b), "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			sessions = append(sessions, s)
+		}
+	}
+	return true, sessions
 }
 
 // bound is the caller's context for the pass, or the background one.
@@ -346,21 +385,26 @@ func usageArchive(c *cli, o usageSyncOptions, root string, syncStart time.Time) 
 	started := archiveNow()
 	res := &archiveResult{Dropped: map[string]int64{}}
 	again := filepath.Join(c.dir, archiveAgain)
+	var initialQueued []string
 	if !o.DryRun {
 		unlock, ok := tryLock(filepath.Join(c.dir, "usage-archive.lock"), 30*time.Minute)
 		if !ok {
-			_ = os.WriteFile(again, nil, 0o600)
+			recordArchiveAgain(again, o.HookSession)
 			res.Stopped = archiveBusy
 			return res, nil
 		}
 		defer unlock()
-		_ = os.Remove(again)
+		_, initialQueued = consumeArchiveAgain(again)
 	}
 	st, err := loadArchiveState(c.dir)
 	if err != nil {
 		return res, err
 	}
-	a := &archiver{ctx: o.ctx(), c: c, st: st, res: res, dry: o.DryRun, known: []string{c.token()}, hook: o.Hook, hookSession: o.HookSession, syncStart: syncStart}
+	a := &archiver{ctx: o.ctx(), c: c, st: st, res: res, dry: o.DryRun, known: []string{c.token()}, hook: o.Hook, syncStart: syncStart}
+	a.addHookSession(o.HookSession)
+	for _, sid := range initialQueued {
+		a.addHookSession(sid)
+	}
 	if st.reset {
 		a.drop("state_reset")
 	}
@@ -391,10 +435,13 @@ func usageArchive(c *cli, o usageSyncOptions, root string, syncStart time.Time) 
 		if o.DryRun || a.stop != "" || a.bound().Err() != nil || !time.Now().Before(a.deadline) {
 			return false
 		}
-		if _, err := os.Stat(again); err != nil {
+		found, queued := consumeArchiveAgain(again)
+		if !found {
 			return false
 		}
-		_ = os.Remove(again)
+		for _, sid := range queued {
+			a.addHookSession(sid)
+		}
 		return true
 	}
 	for round := 0; ; round++ {
@@ -566,7 +613,7 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 			res.PendingFiles++
 		}
 	}
-	if includeHarnesses || (o.OnlyFiles && a.hookSession != "") {
+	if includeHarnesses || (o.OnlyFiles && a.hasHookSessions()) {
 		a.archiveOpenCode(o, since)
 	}
 	res.OlderFiles, res.OlderBytes = 0, 0

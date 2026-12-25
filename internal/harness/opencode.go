@@ -259,8 +259,15 @@ func (opencodeAdapter) Encode(r Reply) []byte {
 		return append(b, '\n')
 	}
 	switch r.Event {
-	case EventPreToolUse, EventPermission:
+	case EventPreToolUse:
 		if r.Decision == "deny" || r.Decision == "allow" {
+			out["decision"] = r.Decision
+			if r.Reason != "" {
+				out["reason"] = r.Reason
+			}
+		}
+	case EventPermission:
+		if r.Decision == "deny" || r.Decision == "allow" || r.Decision == "ask" {
 			out["decision"] = r.Decision
 			if r.Reason != "" {
 				out["reason"] = r.Reason
@@ -328,11 +335,18 @@ function runWaypointHook(kind, payload, timeoutMs) {
   if (NO_PROMPTS && kind === "event") {
     args.push("--no-prompts");
   }
-  const failClosed = () =>
-    (kind === "pre-tool" || kind === "permission") &&
-    (process.env.WAYPOINT_RUNNER_READ_ONLY === "1" || process.env.WAYPOINT_RUNNER_READ_JOB === "1")
-      ? { decision: "deny", reason: "Waypoint read-only guard hook failed closed." }
-      : {};
+  const failClosed = () => {
+    if (
+      (kind === "pre-tool" || kind === "permission") &&
+      (process.env.WAYPOINT_RUNNER_READ_ONLY === "1" || process.env.WAYPOINT_RUNNER_READ_JOB === "1")
+    ) {
+      return { decision: "deny", reason: "Waypoint read-only guard hook failed closed." };
+    }
+    if (kind === "permission" && payload?.permission_effect === "allow" && process.env.WP_PERMISSION_CLASSIFIER !== "") {
+      return { decision: "ask" };
+    }
+    return {};
+  };
   return new Promise((resolve) => {
     let settled = false;
     const done = (val) => {
@@ -757,6 +771,10 @@ export default {
           }
           if (rep.decision === "allow") {
             ev.effect = "allow";
+            return;
+          }
+          if (rep.decision === "ask") {
+            ev.effect = "ask";
           }
         }));
       } catch (_) {

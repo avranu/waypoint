@@ -504,7 +504,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		}
 	}
 	matchesHookTree := func(id string) bool {
-		if a.hookSession == "" {
+		if !a.hasHookSessions() {
 			return false
 		}
 		cur := id
@@ -518,7 +518,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	}
 	for _, s := range sessions {
 		inHookTree := matchesHookTree(s.ID)
-		if o.OnlyFiles && a.hookSession != "" && !inHookTree {
+		if o.OnlyFiles && a.hasHookSessions() && !inHookTree {
 			continue
 		}
 		est := max(s.EstBytes, 1)

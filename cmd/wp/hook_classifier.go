@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	permissionClassifierTimeout        = 60 * time.Second
-	permissionClassifierTotalTimeout   = 90 * time.Second
+	permissionClassifierTimeout        = 45 * time.Second
+	permissionClassifierTotalTimeout   = 100 * time.Second
 	permissionClassifierMaxConcurrency = 4
 )
 
@@ -115,10 +115,13 @@ func runPermissionClassifierScript(ctx context.Context, scriptPath string, paylo
 
 // canonicalClassifierCalls translates a canonical harness.Event into one or
 // more Antigravity-wire toolCall payloads for the user's permission classifier.
-// Multi-file edits (apply_patch, multiedit) and multi-resource permissions emit
-// one call per target so every affected path or resource is evaluated.
-// Returns nil for unrecognized cache-miss permission actions so callers fail
-// safe without auto-approving unknown permission scopes.
+//
+// Invariant: NEVER fabricate missing required tool arguments (path, command,
+// write body, query, url, prompt). Whenever a required argument cannot be
+// extracted cleanly (e.g. an OpenCode cache-miss write whose body content is
+// unavailable, or a tool whose arguments were not normalized), return nil so
+// callers fail safe to "ask" rather than asking the classifier to approve an
+// empty string.
 func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 	var m map[string]any
 	if len(ev.ToolInput) > 0 {
@@ -144,31 +147,45 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		}
 		return ""
 	}
-	rawStr := func(keys ...string) string {
+	// lookupString returns (value, found) even when the value is an explicit
+	// empty string in the wire payload, distinguishing "explicitly empty" from
+	// "absent/unavailable".
+	lookupString := func(keys ...string) (string, bool) {
 		for _, k := range keys {
-			if v, ok := m[k].(string); ok && v != "" {
-				return v
+			if v, ok := m[k].(string); ok {
+				return v, true
 			}
 		}
 		for _, k := range keys {
-			if v, ok := rawMap[k].(string); ok && v != "" {
-				return v
+			if v, ok := rawMap[k].(string); ok {
+				return v, true
 			}
 		}
-		return ""
+		return "", false
 	}
-	strSlice := func(key string) []string {
-		raw, ok := m[key].([]any)
-		if !ok {
-			return nil
-		}
-		var out []string
-		for _, item := range raw {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, s)
+	strSliceFrom := func(src map[string]any, keys ...string) []string {
+		for _, key := range keys {
+			raw, ok := src[key].([]any)
+			if !ok {
+				continue
+			}
+			var out []string
+			for _, item := range raw {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, s)
+				}
+			}
+			if len(out) > 0 {
+				return out
 			}
 		}
-		return out
+		return nil
+	}
+	strSlice := func(keys ...string) []string {
+		if out := strSliceFrom(m, keys...); len(out) > 0 {
+			return out
+		}
+		return strSliceFrom(rawMap, keys...)
 	}
 	nonEmptyResources := func() []string {
 		var out []string
@@ -180,17 +197,14 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		return out
 	}
 	filePaths := func() []string {
-		paths := strSlice("file_paths")
+		paths := strSlice("file_paths", "paths", "files")
 		if len(paths) == 0 {
-			if p := str("file_path", "filePath", "path"); p != "" {
+			if p := str("file_path", "filePath", "path", "AbsolutePath", "TargetFile"); p != "" {
 				paths = []string{p}
 			}
 		}
 		if len(paths) == 0 && !ev.FromCache {
 			paths = nonEmptyResources()
-		}
-		if len(paths) == 0 {
-			return []string{""}
 		}
 		return paths
 	}
@@ -207,7 +221,7 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 			}
 		}
 		if len(cmds) == 0 {
-			cmds = []string{""}
+			return nil
 		}
 		calls := make([]classifierToolCall, 0, len(cmds))
 		for _, cmd := range cmds {
@@ -220,6 +234,9 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 
 	case harness.ToolRead:
 		paths := filePaths()
+		if len(paths) == 0 {
+			return nil
+		}
 		calls := make([]classifierToolCall, 0, len(paths))
 		for _, p := range paths {
 			calls = append(calls, classifierToolCall{
@@ -230,8 +247,17 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		return calls
 
 	case harness.ToolWrite:
-		content := rawStr("content", "Content", "CodeContent", "text")
 		paths := filePaths()
+		if len(paths) == 0 {
+			return nil
+		}
+		// Require the actual write body to be present so a content-inspecting
+		// classifier is never asked to approve a cache-miss write whose body
+		// was not forwarded.
+		content, hasContent := lookupString("content", "Content", "CodeContent", "text")
+		if !hasContent {
+			return nil
+		}
 		calls := make([]classifierToolCall, 0, len(paths))
 		for _, p := range paths {
 			calls = append(calls, classifierToolCall{
@@ -243,11 +269,19 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 
 	case harness.ToolEdit, harness.ToolMultiEdit, harness.ToolNotebookEdit:
 		paths := filePaths()
+		if len(paths) == 0 {
+			return nil
+		}
+		replacement := str("new_string", "newString", "patchText", "patch", "input")
 		calls := make([]classifierToolCall, 0, len(paths))
 		for _, p := range paths {
+			args := map[string]any{"Path": p, "TargetFile": p}
+			if replacement != "" {
+				args["ReplacementContent"] = replacement
+			}
 			calls = append(calls, classifierToolCall{
 				Name: "replace_file_content",
-				Args: map[string]any{"Path": p, "TargetFile": p},
+				Args: args,
 			})
 		}
 		return calls
@@ -258,13 +292,12 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 			searchPath = strings.TrimSpace(ev.Cwd)
 		}
 		q := str("pattern", "query", "Query")
-		args := map[string]any{"Pattern": q, "Query": q}
-		if searchPath != "" {
-			args["SearchPath"] = searchPath
+		if q == "" || searchPath == "" {
+			return nil
 		}
 		return []classifierToolCall{{
 			Name: "grep_search",
-			Args: args,
+			Args: map[string]any{"Pattern": q, "Query": q, "SearchPath": searchPath},
 		}}
 
 	case harness.ToolGlob:
@@ -272,24 +305,24 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		if searchDir == "" {
 			searchDir = strings.TrimSpace(ev.Cwd)
 		}
-		args := map[string]any{"Pattern": str("pattern", "Pattern", "glob")}
-		if searchDir != "" {
-			args["SearchDirectory"] = searchDir
+		pat := str("pattern", "Pattern", "glob")
+		if pat == "" || searchDir == "" {
+			return nil
 		}
 		return []classifierToolCall{{
 			Name: "find_by_name",
-			Args: args,
+			Args: map[string]any{"Pattern": pat, "SearchDirectory": searchDir},
 		}}
 
 	case harness.ToolAgent, harness.ToolTask:
-		prompts := []string{}
+		var prompts []string
 		if p := str("prompt", "message", "task"); p != "" {
 			prompts = []string{p}
 		} else if !ev.FromCache {
 			prompts = nonEmptyResources()
 		}
 		if len(prompts) == 0 {
-			prompts = []string{""}
+			return nil
 		}
 		calls := make([]classifierToolCall, 0, len(prompts))
 		for _, p := range prompts {
@@ -307,14 +340,14 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		}}
 
 	case harness.ToolWebFetch:
-		urls := []string{}
+		var urls []string
 		if u := str("url", "Url"); u != "" {
 			urls = []string{u}
 		} else if !ev.FromCache {
 			urls = nonEmptyResources()
 		}
 		if len(urls) == 0 {
-			urls = []string{""}
+			return nil
 		}
 		calls := make([]classifierToolCall, 0, len(urls))
 		for _, u := range urls {
@@ -326,14 +359,14 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		return calls
 
 	case harness.ToolWebSearch:
-		queries := []string{}
+		var queries []string
 		if q := str("query", "Query"); q != "" {
 			queries = []string{q}
 		} else if !ev.FromCache {
 			queries = nonEmptyResources()
 		}
 		if len(queries) == 0 {
-			queries = []string{""}
+			return nil
 		}
 		calls := make([]classifierToolCall, 0, len(queries))
 		for _, q := range queries {
@@ -345,17 +378,13 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		return calls
 
 	case "":
-		// Unrecognized cache-miss permission action: fail safe and let the
-		// harness keep its default prompt behavior.
+		// Unrecognized cache-miss permission action: fail safe to "ask".
 		return nil
 
 	default:
 		args := m
-		if len(ev.RawToolInput) > 0 {
-			var rawMap map[string]any
-			if json.Unmarshal(ev.RawToolInput, &rawMap) == nil && rawMap != nil {
-				args = rawMap
-			}
+		if rawMap != nil {
+			args = rawMap
 		}
 		name := ev.RawToolName
 		if name == "" {
@@ -370,13 +399,16 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 
 // evalPermissionClassifier runs the configured classifier across every call in
 // calls (concurrently up to permissionClassifierMaxConcurrency within an
-// overall deadline). Any "deny" cancels remaining targets and immediately
-// returns ("deny", reason). Returns ("auto_approve", "") only when every target
-// is explicitly auto_approved; any error, timeout, or non-approve verdict fails
-// safe to ("", "").
+// overall deadline). It returns a tri-state outcome:
+//   - ("deny", reason): any target denied (cancels remaining workers immediately)
+//   - ("auto_approve", ""): every target explicitly auto_approved
+//   - ("ask", ""): any target errored, timed out, returned ask/other, or calls was empty
 func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, cwd, callID string, calls []classifierToolCall) (decision, reason string) {
-	if scriptPath == "" || len(calls) == 0 {
+	if scriptPath == "" {
 		return "", ""
+	}
+	if len(calls) == 0 {
+		return "ask", ""
 	}
 	var workspaces []string
 	if strings.TrimSpace(cwd) != "" {
@@ -400,11 +432,11 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 			},
 		})
 		if err != nil {
-			return "", ""
+			return "ask", ""
 		}
 		rep, ok := classifierExecFn(evalCtx, scriptPath, b)
 		if !ok {
-			return "", ""
+			return "ask", ""
 		}
 		dec, rsn := rep.normalized()
 		if dec == "deny" {
@@ -414,15 +446,14 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 			}
 			return "deny", rsn
 		}
-		return dec, rsn
+		if dec == "auto_approve" {
+			return "auto_approve", ""
+		}
+		return "ask", ""
 	}
 
 	if len(calls) == 1 {
-		dec, rsn := evalOne(calls[0])
-		if dec == "deny" || dec == "auto_approve" {
-			return dec, rsn
-		}
-		return "", ""
+		return evalOne(calls[0])
 	}
 
 	type targetResult struct {
@@ -440,6 +471,7 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-evalCtx.Done():
+				results[idx] = targetResult{decision: "ask"}
 				return
 			}
 			dec, rsn := evalOne(call)
@@ -463,5 +495,5 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 	if allApproved {
 		return "auto_approve", ""
 	}
-	return "", ""
+	return "ask", ""
 }
