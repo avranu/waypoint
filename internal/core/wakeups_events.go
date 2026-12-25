@@ -212,12 +212,16 @@ func (s *Service) findLiveWorktreeSuccessor(ctx context.Context, fromID int64, s
 	nowMS := s.nowMS()
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
+	// Match moveOrphanWakeup's effective task rule: an open agent_runs row takes
+	// precedence over agent_sessions.issue_id so a session actively working on a
+	// different task never receives another task's worktree wakeup.
+	const effIssueSQL = `coalesce((SELECT r.issue_id FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.ended_at IS NULL ORDER BY r.started_at DESC, r.id DESC LIMIT 1), issue_id)`
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM agent_sessions
 		WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
-		  AND (? = 0 OR issue_id IS NULL OR issue_id = ?)
+		  AND (? = 0 OR `+effIssueSQL+` IS NULL OR `+effIssueSQL+` = ?)
 		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
 		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
-		ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+		ORDER BY CASE WHEN ? > 0 AND `+effIssueSQL+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
 		st.userID, st.machine, st.cwd, fromID, issueID, issueID, SessionEnded, t3Cutoff, endedCutoff, issueID, issueID)
 	if err != nil {
 		return 0, err
@@ -738,21 +742,17 @@ func (s *Service) onStageAbortedWakeup(ctx context.Context, actor *Actor, e *Eve
 }
 
 func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e *Event) bool {
-	seen := map[int64]bool{}
-	var targets, parked []int64
-	// Track live and leave-alone sessions by (userID, t3Thread) so sibling T3
-	// threads of the same user stay independent while duplicate sessions on the
-	// same thread collapse to one wakeup (Audit 6016.1), and track non-T3
-	// worktrees so ended non-T3 stage sessions hand off to a worktree restart
-	// instead of dropping (Audit 6036.2).
+	// Resolve live and waiting/parked stage targets through the shared
+	// order-independent wakeTargetSet so T3 thread coverage and non-T3 worktree
+	// coverage enforce one consistent rule across issueWakeTargets and
+	// deliverStageAbortedWakeup (Audit 6016.1, Audit 6036.2, Audit 6044.3).
 	nowMS := s.nowMS()
-	wokenThreads := map[threadKey]bool{}
-	parkedThreads := map[threadKey]bool{}
-	wokenWorktrees := map[worktreeKey]bool{}
-	parkedWorktrees := map[worktreeKey]bool{}
+	ts := newWakeTargetSet()
+	seenInspected := map[int64]bool{}
 	type endedT3 struct {
 		sid      int64
 		lastSeen int64
+		st       sessionWakeState
 	}
 	type endedWT struct {
 		sid int64
@@ -761,8 +761,8 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 	endedByThread := map[threadKey]endedT3{}
 	endedByWorktree := map[worktreeKey]endedWT{}
 	hadErr := false
-	addTarget := func(sid int64, allowQuietOpen bool) (endedOwner int64) {
-		if sid <= 0 || seen[sid] {
+	addTarget := func(sid int64, allowWaitingOpen bool) (endedOwner int64) {
+		if sid <= 0 || seenInspected[sid] {
 			return 0
 		}
 		st, lerr := s.readSessionWakeState(ctx, sid)
@@ -771,13 +771,14 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			hadErr = true
 			return 0
 		}
+		seenInspected[sid] = true
 		if st.ended {
-			if allowQuietOpen {
+			if allowWaitingOpen {
 				if st.t3Thread != "" {
 					tk := threadKey{userID: st.userID, thread: st.t3Thread}
 					cur, ok := endedByThread[tk]
 					if !ok || st.lastSeen > cur.lastSeen || (st.lastSeen == cur.lastSeen && sid > cur.sid) {
-						endedByThread[tk] = endedT3{sid: sid, lastSeen: st.lastSeen}
+						endedByThread[tk] = endedT3{sid: sid, lastSeen: st.lastSeen, st: st}
 					}
 				} else if st.exists && st.cwd != "" {
 					wk := worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}
@@ -789,10 +790,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			}
 			return st.userID
 		}
-		if st.leftAlone && !allowQuietOpen {
-			return 0
-		}
-		if !allowQuietOpen && !st.pushLive {
+		if !allowWaitingOpen && !st.pushLive {
 			return 0
 		}
 		canSee, perr := s.sessionCanSeeIssue(ctx, st.userID, e.ProjectID, e.IssueID)
@@ -804,31 +802,13 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		if !canSee {
 			return 0
 		}
-		seen[sid] = true
-		if st.leftAlone {
-			if st.t3Thread != "" {
-				tk := threadKey{userID: st.userID, thread: st.t3Thread}
-				if wokenThreads[tk] || parkedThreads[tk] {
-					return 0
-				}
-				parkedThreads[tk] = true
-			} else if st.cwd != "" {
-				parkedWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
-			}
-			parked = append(parked, sid)
-			return 0
+		if st.pushLive {
+			ts.addLive(sid, st)
+		} else {
+			// Open but left-alone or quiet past the push window: park unless a
+			// live sibling covers the same T3 thread or worktree (Audit 6044.3).
+			ts.addParked(sid, st)
 		}
-		if st.t3Thread != "" {
-			tk := threadKey{userID: st.userID, thread: st.t3Thread}
-			if wokenThreads[tk] {
-				return 0
-			}
-			wokenThreads[tk] = true
-		}
-		if st.cwd != "" {
-			wokenWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
-		}
-		targets = append(targets, sid)
 		return 0
 	}
 	var endedOwnerUsers []int64
@@ -877,7 +857,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		return 0
 	})
 	for _, item := range endedItems {
-		if wokenThreads[item.tk] || parkedThreads[item.tk] {
+		if ts.coveredThreads[item.tk] {
 			continue
 		}
 		if succ, serr := s.findLiveSessionForT3Thread(ctx, item.tk.userID, item.tk.thread); serr != nil {
@@ -886,7 +866,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			continue
 		} else if succ > 0 {
 			addTarget(succ, false)
-			if wokenThreads[item.tk] {
+			if ts.coveredThreads[item.tk] {
 				continue
 			}
 		}
@@ -895,8 +875,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", item.tk.userID, "err", perr)
 			hadErr = true
 		} else if ok {
-			parkedThreads[item.tk] = true
-			parked = append(parked, item.rec.sid)
+			ts.addParked(item.rec.sid, item.rec.st)
 		}
 	}
 	type endedWTItem struct {
@@ -917,7 +896,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		return 0
 	})
 	for _, item := range endedWTItems {
-		if wokenWorktrees[item.wk] || parkedWorktrees[item.wk] {
+		if ts.coveredWorktrees[item.wk] {
 			continue
 		}
 		if succ, serr := s.findLiveWorktreeSuccessor(ctx, item.rec.sid, item.rec.st, e.IssueID); serr != nil {
@@ -926,7 +905,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			continue
 		} else if succ > 0 {
 			addTarget(succ, false)
-			if wokenWorktrees[item.wk] {
+			if ts.coveredWorktrees[item.wk] {
 				continue
 			}
 		}
@@ -938,21 +917,10 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", item.wk.userID, "err", perr)
 			hadErr = true
 		} else if ok {
-			parkedWorktrees[item.wk] = true
-			parked = append(parked, item.rec.sid)
+			ts.addParked(item.rec.sid, item.rec.st)
 		}
 	}
-	parked = slices.DeleteFunc(parked, func(sid int64) bool {
-		st, lerr := s.readSessionWakeState(ctx, sid)
-		if lerr != nil {
-			hadErr = true
-			return true
-		}
-		if st.t3Thread != "" {
-			return wokenThreads[threadKey{userID: st.userID, thread: st.t3Thread}]
-		}
-		return st.ended && st.cwd != "" && wokenWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}]
-	})
+	targets, parked := ts.finalize(0)
 	if !hadRecordedSessions {
 		live, waiting, lerr := s.issueWakeTargets(ctx, e.IssueID, e.ProjectID, actor.ID())
 		if lerr != nil {

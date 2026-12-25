@@ -777,9 +777,20 @@ func roundPRGone(ctx context.Context, q queryer, bp *beforePR, created int64) (b
 func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string, paused, continuing bool, room int) ([]*SessionMessage, error) {
 	// Always re-home orphaned messages at SessionStart even when decisions
 	// filled the start budget (room == 0), so they belong to x for later hooks.
+	// On prompt/stop hooks (when active and not left alone), also recover any
+	// orphaned wakeups/merge watches stranded on a recently ended session in
+	// this worktree (e.g. start-first /clear after a transient read fault;
+	// Audit 6044.1).
 	if via == "start" && x.Cwd != "" {
 		if err := s.moveOrphanMessages(ctx, t, x); err != nil {
 			return nil, err
+		}
+	} else if x.Cwd != "" && !paused {
+		left, lerr := sessionLeftAloneErr(ctx, t, x.ID)
+		if lerr == nil && !left {
+			if err := s.moveOrphanWakeups(ctx, t, x); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if room == 0 && (via != "prompt" || !cliPolledSession(x)) {
@@ -1186,9 +1197,10 @@ func (s *Service) linkSpawned(ctx context.Context, t *tx, actor *Actor, x *Agent
 // stays with its babysit, which only /clear hands on (carryOverClear). A
 // wakeup the session waits for goes by its own rule (moveOrphanWakeup).
 func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession) error {
-	rows, err := t.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m
+	rows, err := t.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id, s.t3_thread_id
+		FROM session_messages m JOIN agent_sessions s ON s.id = m.session_id
 		WHERE m.state = 'queued' AND m.step_key NOT LIKE 'babysit:%'
-		AND m.session_id IN (SELECT id FROM agent_sessions WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ? AND state = 'ended' AND ended_at > ?)`,
+		  AND s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.id != ? AND s.state = 'ended' AND s.ended_at > ?`,
 		x.userID, x.Machine, x.Cwd, x.ID, s.nowMS()-orphanMessageAge.Milliseconds())
 	if err != nil {
 		return err
@@ -1196,11 +1208,12 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 	type cand struct {
 		id, from int64
 		key      string
+		fromT3   string
 	}
 	var list []cand
 	for rows.Next() {
 		var c cand
-		if err := rows.Scan(&c.id, &c.key, &c.from); err != nil {
+		if err := rows.Scan(&c.id, &c.key, &c.from, &c.fromT3); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -1215,8 +1228,14 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM agent_runs WHERE session_id = ? AND ended_at IS NULL ORDER BY started_at DESC, id DESC LIMIT 1`, x.ID).Scan(&mine); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	xT3 := cleanT3ThreadID(x.T3ThreadID)
 	for _, c := range list {
 		if isWakeupKey(c.key) {
+			// Ended T3 sessions' wakeups belong to their T3 thread and must not
+			// be stolen by another T3 thread or non-T3 checkout.
+			if fromT3 := cleanT3ThreadID(c.fromT3); fromT3 != "" && fromT3 != xT3 {
+				continue
+			}
 			if err := s.moveOrphanWakeup(ctx, t, x, mine, c.id, c.from, c.key); err != nil {
 				return err
 			}
@@ -1238,6 +1257,54 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 			return err
 		}
 		s.log.InfoContext(ctx, "session message moved to the next session", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID)
+	}
+	return s.moveOrphanMergeWatches(ctx, t, x, mine)
+}
+
+// moveOrphanWakeups recovers queued event wakeups and waiting non-T3 merge
+// watches left on a recently ended session in x's worktree (e.g. after a
+// start-first /clear or SessionStart hit a transient read error; Audit 6044.1).
+func (s *Service) moveOrphanWakeups(ctx context.Context, t *tx, x *AgentSession) error {
+	rows, err := t.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id, s.t3_thread_id
+		FROM session_messages m JOIN agent_sessions s ON s.id = m.session_id
+		WHERE m.state = 'queued' AND m.passive = 0
+		  AND (m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%')
+		  AND s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.id != ? AND s.state = 'ended' AND s.ended_at > ?`,
+		x.userID, x.Machine, x.Cwd, x.ID, s.nowMS()-orphanMessageAge.Milliseconds())
+	if err != nil {
+		return err
+	}
+	type cand struct {
+		id, from int64
+		key      string
+		fromT3   string
+	}
+	var list []cand
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.id, &c.key, &c.from, &c.fromT3); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		list = append(list, c)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return err
+	}
+	var mine sql.NullInt64
+	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM agent_runs WHERE session_id = ? AND ended_at IS NULL ORDER BY started_at DESC, id DESC LIMIT 1`, x.ID).Scan(&mine); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	xT3 := cleanT3ThreadID(x.T3ThreadID)
+	for _, c := range list {
+		if fromT3 := cleanT3ThreadID(c.fromT3); fromT3 != "" && fromT3 != xT3 {
+			continue
+		}
+		if err := s.moveOrphanWakeup(ctx, t, x, mine, c.id, c.from, c.key); err != nil {
+			return err
+		}
 	}
 	return s.moveOrphanMergeWatches(ctx, t, x, mine)
 }
@@ -1318,14 +1385,11 @@ func (s *Service) transferQueuedWakeup(ctx context.Context, t *tx, userID, toSes
 	return nil
 }
 
-// moveOrphanWakeup hands a wakeup left on an ended session to x, the next one
-// in its worktree. It follows a plain restart, before x has started a task,
-// and stays only when x is on another task than the one that waits: the held
-// task, the request's, the stage's, or for a subscribed merge the subscriber's
-// own (not the pull request's, which is often the task being waited on). One
-// that no longer applies, or that the person may no longer read, is cancelled
-// (threadWakeupCurrent).
-func (s *Service) moveOrphanWakeup(ctx context.Context, t *tx, x *AgentSession, mine sql.NullInt64, id, from int64, key string) error {
+// wakeupTaskID resolves the task an event wakeup belongs to (the held task,
+// the request's, the stage's, or for a subscribed merge the subscriber's own
+// task on fromSessionID — not the PR's task). Shared by moveOrphanWakeup and
+// rehomeWorktreeWakeups so hook-time and periodic rehoming use one rule.
+func wakeupTaskID(ctx context.Context, q queryer, key string, fromSessionID int64) (int64, error) {
 	kind, ref := stepKeySource(key)
 	n, _ := strconv.ParseInt(ref, 10, 64)
 	var task int64
@@ -1334,13 +1398,28 @@ func (s *Service) moveOrphanWakeup(ctx context.Context, t *tx, x *AgentSession, 
 	case "safety_release":
 		task = n
 	case "request":
-		err = t.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
+		err = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
 	case "pr_merge":
-		err = t.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM agent_sessions WHERE id = ?`, from).Scan(&task)
+		err = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM agent_sessions WHERE id = ?`, fromSessionID).Scan(&task)
 	case "stage":
-		err = t.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
+		err = q.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return task, err
+}
+
+// moveOrphanWakeup hands a wakeup left on an ended session to x, the next one
+// in its worktree. It follows a plain restart, before x has started a task,
+// and stays only when x is on another task than the one that waits: the held
+// task, the request's, the stage's, or for a subscribed merge the subscriber's
+// own (not the pull request's, which is often the task being waited on). One
+// that no longer applies, or that the person may no longer read, is cancelled
+// (threadWakeupCurrent).
+func (s *Service) moveOrphanWakeup(ctx context.Context, t *tx, x *AgentSession, mine sql.NullInt64, id, from int64, key string) error {
+	task, err := wakeupTaskID(ctx, t, key, from)
+	if err != nil {
 		return err
 	}
 	on := mine

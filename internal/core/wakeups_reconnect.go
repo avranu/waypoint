@@ -4,9 +4,130 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 )
+
+type wakeTargetCandidate struct {
+	sid int64
+	st  sessionWakeState
+}
+
+// wakeTargetSet resolves live (push immediately) and parked (queue for resume,
+// reconnect, or worktree restart) session targets under one order-independent
+// channel-coverage rule shared by issueWakeTargets and
+// deliverStageAbortedWakeup (WP-2737, Audit 6044.2, Audit 6044.3):
+//   - At most one wakeup per T3 thread (userID, t3Thread): a live session
+//     covers the thread and suppresses any parked sibling on that thread.
+//   - A live session in a worktree (userID, machine, cwd) covers that worktree
+//     and suppresses any waiting/parked non-T3 sibling (leave-alone, quiet, or
+//     ended) in the same worktree.
+//   - Among parked candidates, at most one session per uncovered T3 thread and
+//     at most one non-T3 session per uncovered worktree is kept (preferring
+//     open over ended, T3 over non-T3, newest last_seen_at first).
+type wakeTargetSet struct {
+	seenLive         map[int64]bool
+	seenParked       map[int64]bool
+	coveredThreads   map[threadKey]bool
+	coveredWorktrees map[worktreeKey]bool
+	live             []int64
+	parkedCands      []wakeTargetCandidate
+}
+
+func newWakeTargetSet() *wakeTargetSet {
+	return &wakeTargetSet{
+		seenLive:         map[int64]bool{},
+		seenParked:       map[int64]bool{},
+		coveredThreads:   map[threadKey]bool{},
+		coveredWorktrees: map[worktreeKey]bool{},
+	}
+}
+
+func (w *wakeTargetSet) addLive(sid int64, st sessionWakeState) bool {
+	if sid <= 0 || w.seenLive[sid] {
+		return false
+	}
+	if st.t3Thread != "" {
+		tk := threadKey{userID: st.userID, thread: st.t3Thread}
+		if w.coveredThreads[tk] {
+			return false
+		}
+		w.coveredThreads[tk] = true
+	}
+	if st.cwd != "" {
+		w.coveredWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
+	}
+	w.seenLive[sid] = true
+	w.live = append(w.live, sid)
+	return true
+}
+
+func (w *wakeTargetSet) addParked(sid int64, st sessionWakeState) {
+	if sid <= 0 || w.seenParked[sid] {
+		return
+	}
+	w.seenParked[sid] = true
+	w.parkedCands = append(w.parkedCands, wakeTargetCandidate{sid: sid, st: st})
+}
+
+func (w *wakeTargetSet) finalize(parkLimit int) (live, parked []int64) {
+	slices.SortFunc(w.parkedCands, func(a, b wakeTargetCandidate) int {
+		if a.st.ended != b.st.ended {
+			if !a.st.ended {
+				return -1
+			}
+			return 1
+		}
+		aT3, bT3 := a.st.t3Thread != "", b.st.t3Thread != ""
+		if aT3 != bT3 {
+			if aT3 {
+				return -1
+			}
+			return 1
+		}
+		if a.st.lastSeen != b.st.lastSeen {
+			if a.st.lastSeen > b.st.lastSeen {
+				return -1
+			}
+			return 1
+		}
+		if a.sid > b.sid {
+			return -1
+		}
+		if a.sid < b.sid {
+			return 1
+		}
+		return 0
+	})
+	parkedThreads := map[threadKey]bool{}
+	parkedWorktrees := map[worktreeKey]bool{}
+	for _, c := range w.parkedCands {
+		if parkLimit > 0 && len(parked) >= parkLimit {
+			break
+		}
+		if w.seenLive[c.sid] {
+			continue
+		}
+		if c.st.t3Thread != "" {
+			tk := threadKey{userID: c.st.userID, thread: c.st.t3Thread}
+			if w.coveredThreads[tk] || parkedThreads[tk] {
+				continue
+			}
+			parkedThreads[tk] = true
+		} else if c.st.cwd != "" {
+			wk := worktreeKey{userID: c.st.userID, machine: c.st.machine, cwd: c.st.cwd}
+			if w.coveredWorktrees[wk] || parkedWorktrees[wk] {
+				continue
+			}
+			parkedWorktrees[wk] = true
+		} else if c.st.ended {
+			continue
+		}
+		parked = append(parked, c.sid)
+	}
+	return w.live, parked
+}
 
 // An event-driven wakeup that finds nobody to wake is kept, not dropped
 // (WP-2737): the message is queued on the waiting T3 session (ended or
@@ -96,14 +217,16 @@ func (s *Service) waitingSessionsForIssue(ctx context.Context, issueID, projectI
 			if coveredThreads[tk] || seenThreads[tk] {
 				continue
 			}
-		} else if c.ended {
-			if c.cwd == "" {
-				continue
-			}
+		} else if c.cwd != "" {
+			// Any waiting non-T3 session (leave-alone, quiet >24h, or ended)
+			// is suppressed when its worktree is already covered by a live
+			// sibling or a newer waiting session (Audit 6044.2).
 			wk := worktreeKey{userID: c.uid, machine: c.machine, cwd: c.cwd}
 			if coveredWorktrees[wk] || seenWorktrees[wk] {
 				continue
 			}
+		} else if c.ended {
+			continue
 		}
 		if onlyUserID == 0 {
 			if !checked[c.uid] {
@@ -120,7 +243,7 @@ func (s *Service) waitingSessionsForIssue(ctx context.Context, issueID, projectI
 		}
 		if t3 != "" {
 			seenThreads[threadKey{userID: c.uid, thread: t3}] = true
-		} else if c.ended {
+		} else if c.cwd != "" {
 			seenWorktrees[worktreeKey{userID: c.uid, machine: c.machine, cwd: c.cwd}] = true
 		}
 		out = append(out, c.sid)
@@ -136,102 +259,68 @@ func (s *Service) waitingSessionsForIssue(ctx context.Context, issueID, projectI
 // non-T3 within orphanMessageAge) to park an issue-level wakeup on, using one
 // owner-scoping rule (assignees -> acting person -> newest single visible
 // session/thread). Coverage is tracked per (userID, t3Thread) and per
-// (userID, machine, cwd) worktree (WP-2737, Audit 6016.1, Audit 6036.2).
+// (userID, machine, cwd) worktree via wakeTargetSet (WP-2737, Audit 6016.1,
+// Audit 6036.2, Audit 6044.2).
 func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, actorUserID int64) (live, parked []int64, err error) {
 	assignees, err := s.issueAssigneeIDs(ctx, issueID)
 	if err != nil {
 		return nil, nil, err
 	}
-	resolveWaiting := func(sid int64, seenLive map[int64]bool, coveredThreads map[threadKey]bool, coveredWorktrees map[worktreeKey]bool) (liveID, parkID int64, err error) {
+	resolveWaiting := func(sid int64, ts *wakeTargetSet) error {
 		st, err := s.readSessionWakeState(ctx, sid)
 		if err != nil {
-			return 0, 0, err
+			return err
 		}
 		// If an ended non-T3 session already has a live successor in its
 		// worktree (not bound to another issue), wake that successor directly.
 		if st.ended && st.t3Thread == "" && st.cwd != "" {
 			succ, serr := s.findLiveWorktreeSuccessor(ctx, sid, st, issueID)
 			if serr != nil {
-				return 0, 0, serr
+				return serr
 			}
 			if succ > 0 {
-				if seenLive[succ] {
-					return 0, 0, nil
-				}
 				succSt, serr := s.readSessionWakeState(ctx, succ)
 				if serr != nil {
-					return 0, 0, serr
+					return serr
 				}
-				if succSt.t3Thread != "" {
-					tk := threadKey{userID: succSt.userID, thread: succSt.t3Thread}
-					if coveredThreads[tk] {
-						return 0, 0, nil
-					}
-					coveredThreads[tk] = true
-				}
-				seenLive[succ] = true
-				coveredWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
-				return succ, 0, nil
+				ts.addLive(succ, succSt)
+				ts.coveredWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
+				return nil
 			}
 		}
-		return 0, sid, nil
+		ts.addParked(sid, st)
+		return nil
 	}
 	collectOwners := func(owners []int64) ([]int64, []int64, error) {
-		var lv, pk []int64
-		seenLive := map[int64]bool{}
-		coveredThreads := map[threadKey]bool{}
-		coveredWorktrees := map[worktreeKey]bool{}
+		ts := newWakeTargetSet()
 		for _, uid := range owners {
 			sids, err := s.liveSessionsForIssue(ctx, issueID, projectID, uid)
 			if err != nil {
 				return nil, nil, err
 			}
 			for _, sid := range sids {
-				if seenLive[sid] {
+				if ts.seenLive[sid] {
 					continue
 				}
 				st, err := s.readSessionWakeState(ctx, sid)
 				if err != nil {
 					return nil, nil, err
 				}
-				seenLive[sid] = true
-				// One wakeup a thread: the first of its session rows (the newest).
-				if st.t3Thread != "" {
-					tk := threadKey{userID: st.userID, thread: st.t3Thread}
-					if coveredThreads[tk] {
-						continue
-					}
-					coveredThreads[tk] = true
-				}
-				if st.cwd != "" {
-					coveredWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
-				}
-				lv = append(lv, sid)
+				ts.addLive(sid, st)
 			}
 		}
 		for _, uid := range owners {
-			if len(pk) >= maxIssueWakeSessions {
-				break
-			}
-			waiting, err := s.waitingSessionsForIssue(ctx, issueID, projectID, uid, coveredThreads, coveredWorktrees)
+			waiting, err := s.waitingSessionsForIssue(ctx, issueID, projectID, uid, ts.coveredThreads, ts.coveredWorktrees)
 			if err != nil {
 				return nil, nil, err
 			}
 			for _, sid := range waiting {
-				liveID, parkID, err := resolveWaiting(sid, seenLive, coveredThreads, coveredWorktrees)
-				if err != nil {
+				if err := resolveWaiting(sid, ts); err != nil {
 					return nil, nil, err
-				}
-				if liveID > 0 {
-					lv = append(lv, liveID)
-				} else if parkID > 0 {
-					pk = append(pk, parkID)
-					if len(pk) >= maxIssueWakeSessions {
-						break
-					}
 				}
 			}
 		}
+		lv, pk := ts.finalize(maxIssueWakeSessions)
 		return lv, pk, nil
 	}
 	if len(assignees) > 0 {
@@ -264,16 +353,12 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 		return nil, nil, err
 	}
 	if len(waiting) > 0 {
-		liveID, parkID, err := resolveWaiting(waiting[0], map[int64]bool{}, map[threadKey]bool{}, map[worktreeKey]bool{})
-		if err != nil {
+		ts := newWakeTargetSet()
+		if err := resolveWaiting(waiting[0], ts); err != nil {
 			return nil, nil, err
 		}
-		if liveID > 0 {
-			return []int64{liveID}, nil, nil
-		}
-		if parkID > 0 {
-			return nil, []int64{parkID}, nil
-		}
+		lv, pk := ts.finalize(1)
+		return lv, pk, nil
 	}
 	return nil, nil, nil
 }
@@ -307,14 +392,61 @@ func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage Struct
 		s.log.WarnContext(ctx, "structured stage: keep message for session", "stage", stage.ID, "session", sid, "err", err)
 		return false
 	}
-	if st.t3Thread != "" {
-		s.rehomeThreadWakeups(ctx)
-	}
+	s.rehomeThreadWakeups(ctx)
 	return true
 }
 
-// rehomeThreadWakeups moves wakeup messages still queued on an ended T3
-// session to the live session now on the same thread, and posts them there.
+// rehomeOneWakeup verifies currency and visibility for a parked wakeup on from
+// and either cancels it (stale/unauthorized) or moves it to live session to,
+// rebinding any active structured stage and waking to when the row moved.
+func (s *Service) rehomeOneWakeup(ctx context.Context, id, from, to, userID int64, key, via string) {
+	current, stageIssueID, err := s.threadWakeupCurrent(ctx, userID, key)
+	if err != nil {
+		s.log.WarnContext(ctx, "rehome parked wakeup: check it still applies", "via", via, "message", id, "key", key, "err", err)
+		return
+	}
+	moved := false
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if !current {
+			_, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, id)
+			return err
+		}
+		res, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ?, batch_until = NULL WHERE id = ? AND state = 'queued'`, to, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			moved = true
+		}
+		if stageIssueID <= 0 {
+			return nil
+		}
+		_, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
+			WHERE session_id = ? AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`, to, from, stageIssueID)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "rehome parked wakeup: write", "via", via, "message", id, "key", key, "err", err)
+		return
+	}
+	if !current {
+		s.log.InfoContext(ctx, "rehome parked wakeup: cancelled a stale one", "via", via, "message", id, "key", key)
+		return
+	}
+	if moved {
+		s.log.InfoContext(ctx, "rehome parked wakeup: moved to live session", "via", via, "message", id, "key", key, "from_session", from, "to_session", to)
+		s.stopWaits.wake(to)
+		s.postToSession(ctx, to, true)
+	}
+}
+
+// rehomeThreadWakeups moves parked wakeup messages and waiting non-T3 merge
+// watches from ended sessions to their live replacements:
+//  1. Ended T3 sessions -> live session on the same (user_id, t3_thread_id).
+//  2. Ended non-T3 sessions within orphanMessageAge -> live worktree successor
+//     matching the wakeup's task (self-heals transient read faults during
+//     /clear or worktree restart, plus park-vs-start races; Audit 6044.1).
+//  3. Ended non-T3 sessions' waiting pr_merge_subscriptions -> live worktree
+//     successor (self-heals transient transferPRMergeWatches faults).
 func (s *Service) rehomeThreadWakeups(ctx context.Context) {
 	nowMS := s.nowMS()
 	cutoff := nowMS - t3WakeupAfter.Milliseconds()
@@ -328,71 +460,214 @@ func (s *Service) rehomeThreadWakeups(ctx context.Context) {
 		ORDER BY m.id LIMIT ?`, cutoff, SessionEnded, SessionEnded, cutoff, threadWakeupBatchMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "move thread wakeups: query", "err", err)
+	} else {
+		type waiting struct {
+			id, from, user int64
+			key, thread    string
+		}
+		var list []waiting
+		for rows.Next() {
+			var w waiting
+			if err := rows.Scan(&w.id, &w.key, &w.from, &w.user, &w.thread); err != nil {
+				s.log.WarnContext(ctx, "move thread wakeups: scan", "err", err)
+				continue
+			}
+			list = append(list, w)
+		}
+		if err := rows.Err(); err != nil {
+			s.log.WarnContext(ctx, "move thread wakeups: iterate", "err", err)
+		}
+		rows.Close()
+		for _, w := range list {
+			if ctx.Err() != nil {
+				return
+			}
+			thread := cleanT3ThreadID(w.thread)
+			if thread == "" {
+				continue
+			}
+			to, err := s.findLiveSessionForT3Thread(ctx, w.user, thread)
+			if err != nil {
+				s.log.WarnContext(ctx, "move thread wakeups: find successor", "message", w.id, "err", err)
+				continue
+			}
+			if to == 0 {
+				continue
+			}
+			s.rehomeOneWakeup(ctx, w.id, w.from, to, w.user, w.key, "move thread wakeups")
+		}
+	}
+	s.rehomeWorktreeWakeups(ctx)
+	s.rehomeWorktreeMergeWatches(ctx)
+}
+
+// rehomeWorktreeWakeups moves queued wakeups left on ended non-T3 sessions
+// (e.g. after a transient read fault in carryOverClear or moveOrphanMessages,
+// or a race between parking and SessionStart) to a live session in the same
+// worktree that is not working on a different task (Audit 6044.1).
+func (s *Service) rehomeWorktreeWakeups(ctx context.Context) {
+	nowMS := s.nowMS()
+	orphanCutoff := nowMS - orphanMessageAge.Milliseconds()
+	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
+	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
+	startAfter := s.worktreeWakeupAfterID.Load()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, x.id, x.user_id, x.machine, x.cwd
+		FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
+		WHERE m.id > ? AND m.state = 'queued' AND m.passive = 0
+		  AND (m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%')
+		  AND x.t3_thread_id = '' AND x.cwd != ''
+		  AND x.ended_at IS NOT NULL AND x.ended_at > ?
+		  AND EXISTS (SELECT 1 FROM agent_sessions y
+			WHERE y.user_id = x.user_id AND y.machine = x.machine AND y.cwd = x.cwd AND y.id != x.id
+			  AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL
+			  AND ((y.t3_thread_id != '' AND y.last_seen_at > ?) OR y.last_seen_at > ?))
+		ORDER BY m.id LIMIT ?`,
+		startAfter, orphanCutoff, SessionEnded, t3Cutoff, endedCutoff, threadWakeupBatchMax)
+	if err != nil {
+		s.log.WarnContext(ctx, "move worktree wakeups: query", "err", err)
 		return
 	}
 	type waiting struct {
 		id, from, user int64
-		key, thread    string
+		key            string
+		machine, cwd   string
 	}
 	var list []waiting
 	for rows.Next() {
 		var w waiting
-		if err := rows.Scan(&w.id, &w.key, &w.from, &w.user, &w.thread); err != nil {
-			s.log.WarnContext(ctx, "move thread wakeups: scan", "err", err)
+		if err := rows.Scan(&w.id, &w.key, &w.from, &w.user, &w.machine, &w.cwd); err != nil {
+			s.log.WarnContext(ctx, "move worktree wakeups: scan", "err", err)
 			continue
 		}
 		list = append(list, w)
 	}
 	if err := rows.Err(); err != nil {
-		s.log.WarnContext(ctx, "move thread wakeups: iterate", "err", err)
+		s.log.WarnContext(ctx, "move worktree wakeups: iterate", "err", err)
 	}
 	rows.Close()
-	for _, w := range list {
+	if len(list) == 0 {
+		if startAfter > 0 {
+			s.worktreeWakeupAfterID.Store(0)
+		}
+		return
+	}
+	var lastDone int64
+	for i, w := range list {
 		if ctx.Err() != nil {
+			if i > 0 {
+				s.worktreeWakeupAfterID.Store(lastDone)
+			}
 			return
 		}
-		thread := cleanT3ThreadID(w.thread)
-		if thread == "" {
+		taskID, terr := wakeupTaskID(ctx, s.db.R, w.key, w.from)
+		if terr != nil {
+			s.log.WarnContext(ctx, "move worktree wakeups: task lookup", "message", w.id, "key", w.key, "err", terr)
+			lastDone = w.id
 			continue
 		}
-		to, err := s.findLiveSessionForT3Thread(ctx, w.user, thread)
+		to, err := s.findLiveWorktreeSuccessor(ctx, w.from, sessionWakeState{
+			exists:  true,
+			userID:  w.user,
+			machine: w.machine,
+			cwd:     w.cwd,
+		}, taskID)
 		if err != nil {
-			s.log.WarnContext(ctx, "move thread wakeups: find successor", "message", w.id, "err", err)
+			s.log.WarnContext(ctx, "move worktree wakeups: find successor", "message", w.id, "err", err)
+			lastDone = w.id
 			continue
 		}
-		if to == 0 {
+		if to > 0 {
+			s.rehomeOneWakeup(ctx, w.id, w.from, to, w.user, w.key, "move worktree wakeups")
+		}
+		lastDone = w.id
+	}
+	if len(list) < threadWakeupBatchMax {
+		s.worktreeWakeupAfterID.Store(0)
+	} else {
+		s.worktreeWakeupAfterID.Store(lastDone)
+	}
+}
+
+// rehomeWorktreeMergeWatches moves waiting non-T3 PR-merge watches left on
+// ended sessions (e.g. after a transient read fault in carryOverClear or
+// moveOrphanMergeWatches) to a live worktree successor (Audit 6044.1).
+func (s *Service) rehomeWorktreeMergeWatches(ctx context.Context) {
+	nowMS := s.nowMS()
+	orphanCutoff := nowMS - orphanMessageAge.Milliseconds()
+	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
+	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
+	startAfter := s.worktreeWatchAfterID.Load()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT ms.id, ms.pr_id, ms.expires_at, x.id, x.user_id, x.machine, x.cwd, coalesce(x.issue_id, 0)
+		FROM pr_merge_subscriptions ms JOIN agent_sessions x ON x.id = ms.session_id
+		WHERE ms.id > ? AND ms.state = ? AND ms.t3_thread_id = '' AND ms.expires_at > ?
+		  AND x.cwd != '' AND x.ended_at IS NOT NULL AND x.ended_at > ?
+		  AND EXISTS (SELECT 1 FROM agent_sessions y
+			WHERE y.user_id = x.user_id AND y.machine = x.machine AND y.cwd = x.cwd AND y.id != x.id
+			  AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL
+			  AND ((y.t3_thread_id != '' AND y.last_seen_at > ?) OR y.last_seen_at > ?))
+		ORDER BY ms.id LIMIT ?`,
+		startAfter, PRMergeSubWaiting, nowMS, orphanCutoff, SessionEnded, t3Cutoff, endedCutoff, threadWakeupBatchMax)
+	if err != nil {
+		s.log.WarnContext(ctx, "move worktree merge watches: query", "err", err)
+		return
+	}
+	type waitingWatch struct {
+		sub          mergeWatchTransfer
+		from, user   int64
+		machine, cwd string
+		fromIssueID  int64
+	}
+	var list []waitingWatch
+	for rows.Next() {
+		var w waitingWatch
+		if err := rows.Scan(&w.sub.id, &w.sub.prID, &w.sub.expiresAt, &w.from, &w.user, &w.machine, &w.cwd, &w.fromIssueID); err != nil {
+			s.log.WarnContext(ctx, "move worktree merge watches: scan", "err", err)
 			continue
 		}
-		current, stageIssueID, err := s.threadWakeupCurrent(ctx, w.user, w.key)
+		list = append(list, w)
+	}
+	if err := rows.Err(); err != nil {
+		s.log.WarnContext(ctx, "move worktree merge watches: iterate", "err", err)
+	}
+	rows.Close()
+	if len(list) == 0 {
+		if startAfter > 0 {
+			s.worktreeWatchAfterID.Store(0)
+		}
+		return
+	}
+	var lastDone int64
+	for i, w := range list {
+		if ctx.Err() != nil {
+			if i > 0 {
+				s.worktreeWatchAfterID.Store(lastDone)
+			}
+			return
+		}
+		to, err := s.findLiveWorktreeSuccessor(ctx, w.from, sessionWakeState{
+			exists:  true,
+			userID:  w.user,
+			machine: w.machine,
+			cwd:     w.cwd,
+		}, w.fromIssueID)
 		if err != nil {
-			s.log.WarnContext(ctx, "move thread wakeups: check it still applies", "message", w.id, "err", err)
+			s.log.WarnContext(ctx, "move worktree merge watches: find successor", "subscription", w.sub.id, "err", err)
+			lastDone = w.sub.id
 			continue
 		}
-		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			if !current {
-				_, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, w.id)
-				return err
+		if to > 0 {
+			if err := s.write(ctx, SystemActor(), func(t *tx) error {
+				return s.transferPRMergeWatches(ctx, t, w.user, to, []mergeWatchTransfer{w.sub})
+			}); err != nil {
+				s.log.WarnContext(ctx, "move worktree merge watches: write", "subscription", w.sub.id, "err", err)
 			}
-			if _, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ?, batch_until = NULL WHERE id = ? AND state = 'queued'`, to, w.id); err != nil {
-				return err
-			}
-			if stageIssueID <= 0 {
-				return nil
-			}
-			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
-				WHERE session_id = ? AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`, to, w.from, stageIssueID)
-			return err
-		}); err != nil {
-			s.log.WarnContext(ctx, "move thread wakeups: write", "message", w.id, "err", err)
-			continue
 		}
-		if !current {
-			s.log.InfoContext(ctx, "move thread wakeups: cancelled a stale one", "message", w.id, "key", w.key)
-			continue
-		}
-		s.log.InfoContext(ctx, "move thread wakeups: moved to the thread's live session", "message", w.id, "key", w.key, "from_session", w.from, "to_session", to)
-		s.stopWaits.wake(to)
-		s.postToSession(ctx, to, true)
+		lastDone = w.sub.id
+	}
+	if len(list) < threadWakeupBatchMax {
+		s.worktreeWatchAfterID.Store(0)
+	} else {
+		s.worktreeWatchAfterID.Store(lastDone)
 	}
 }
 

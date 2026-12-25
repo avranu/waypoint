@@ -1541,3 +1541,409 @@ func TestAudit6036_3_ClearAndRestartRecheckWakeupsAndMergeWatches(t *testing.T) 
 		t.Fatalf("moveOrphanMergeWatches revoked user: session=%d state=%q, want cancelled on %d", subOn, subState, rOld)
 	}
 }
+
+// TestAudit6044_1_StartFirstClearAndWorktreeFaultRecovery proves Audit 6044.1:
+// when SessionStart(source=clear) arrives before SessionEnd(reason=clear) and
+// threadWakeupCurrent hits a transient read fault during carryOverClear,
+// queued wakeups and waiting non-T3 merge watches are NOT stranded forever on
+// the ended session: once the fault clears, both periodic repostQueuedNews
+// (rehomeWorktreeWakeups / rehomeWorktreeMergeWatches) and the replacement
+// session's next UserPromptSubmit hook (moveOrphanWakeups) recover them, while
+// still enforcing task isolation and T3 thread isolation.
+func TestAudit6044_1_StartFirstClearAndWorktreeFaultRecovery(t *testing.T) {
+	t.Run("StartFirstClearRecoversOnRepostQueuedNews", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		attachTestRepo(t, a.env, a.p, "me/app")
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Clear recovery task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+		execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
+			VALUES ((SELECT min(id) FROM forges), 'me/app', 84, 'https://git.example.com/me/app/pulls/84', 'open', 'PR 84', 1, 1)`)
+		var pr84 int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 84`).Scan(&pr84); err != nil {
+			t.Fatal(err)
+		}
+
+		ag := &Actor{User: a.admin.User, Agent: "anthropic/claude"}
+		oldRes, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "clr-6044-old-a", CLI: "claude", Cwd: "/work/clr-6044-a", Event: "SessionStart"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldID := oldRes.Session
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, oldID)
+		agOld := *ag
+		agOld.Session, agOld.SessionMachine = oldID, "box"
+		if _, err := a.s.SubscribePRMerge(a.ctx, &agOld, pr84, PRMergeNotifyInput{Note: "rebase after 84"}); err != nil {
+			t.Fatal(err)
+		}
+		safeKey := fmt.Sprintf("safety_release:%d:%d:h1", iss.ID, oldID)
+		prKey := fmt.Sprintf("pr_merge:%d:1:merged:1", pr84)
+		if _, err := a.s.queueMessage(a.ctx, oldID, "Safety released.", safeKey, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.queueMessage(a.ctx, oldID, "PR merged.", prKey, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Start replacement session BEFORE ending the old one (start-first /clear).
+		newRes, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "clr-6044-new-a", CLI: "claude", Cwd: "/work/clr-6044-a", Event: "SessionStart", Source: "clear"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		newID := newRes.Session
+		a.s.Wait()
+
+		// Inject a transient DB read fault so threadWakeupCurrent fails during SessionEnd's carryOverClear.
+		setFail := installReadFault(t, a.s)
+		setFail("FROM users")
+		if _, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "clr-6044-old-a", CLI: "claude", Cwd: "/work/clr-6044-a", Event: "SessionEnd", EndReason: "clear"}}); err != nil {
+			t.Fatal(err)
+		}
+		setFail("")
+
+		// While faulted, carryOverClear failed closed and kept rows queued/waiting on oldID.
+		for _, key := range []string{safeKey, prKey} {
+			var on int64
+			var st string
+			if err := a.s.db.R.QueryRow(`SELECT session_id, state FROM session_messages WHERE step_key = ?`, key).Scan(&on, &st); err != nil {
+				t.Fatal(err)
+			}
+			if on != oldID || st != MessageQueued {
+				t.Fatalf("after faulted carryOverClear %s: session=%d state=%q, want queued on %d", key, on, st, oldID)
+			}
+		}
+		var subOn int64
+		var subState string
+		if err := a.s.db.R.QueryRow(`SELECT session_id, state FROM pr_merge_subscriptions WHERE pr_id = ?`, pr84).Scan(&subOn, &subState); err != nil {
+			t.Fatal(err)
+		}
+		if subOn != oldID || subState != PRMergeSubWaiting {
+			t.Fatalf("after faulted carryOverClear watch: session=%d state=%q, want waiting on %d", subOn, subState, oldID)
+		}
+
+		// Once the fault clears, repostQueuedNews self-heals both wakeups and the waiting watch onto newID.
+		a.s.repostQueuedNews(a.ctx)
+		for _, key := range []string{safeKey, prKey} {
+			var on int64
+			var st string
+			if err := a.s.db.R.QueryRow(`SELECT session_id, state FROM session_messages WHERE step_key = ?`, key).Scan(&on, &st); err != nil {
+				t.Fatal(err)
+			}
+			if on != newID || (st != MessageQueued && st != MessageSending && st != MessageDelivered) {
+				t.Fatalf("after repostQueuedNews %s: session=%d state=%q, want active on %d", key, on, st, newID)
+			}
+		}
+		if err := a.s.db.R.QueryRow(`SELECT session_id, state FROM pr_merge_subscriptions WHERE pr_id = ?`, pr84).Scan(&subOn, &subState); err != nil {
+			t.Fatal(err)
+		}
+		if subOn != newID || subState != PRMergeSubWaiting {
+			t.Fatalf("after repostQueuedNews watch: session=%d state=%q, want waiting on %d", subOn, subState, newID)
+		}
+	})
+
+	t.Run("StartFirstClearRecoversOnNextHookBeforeTick", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		attachTestRepo(t, a.env, a.p, "me/app")
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Hook recovery task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+		execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
+			VALUES ((SELECT min(id) FROM forges), 'me/app', 85, 'https://git.example.com/me/app/pulls/85', 'open', 'PR 85', 1, 1)`)
+		var pr85 int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 85`).Scan(&pr85); err != nil {
+			t.Fatal(err)
+		}
+
+		ag := &Actor{User: a.admin.User, Agent: "anthropic/claude"}
+		oldRes, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "clr-6044-old-b", CLI: "claude", Cwd: "/work/clr-6044-b", Event: "SessionStart"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldID := oldRes.Session
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, oldID)
+		agOld := *ag
+		agOld.Session, agOld.SessionMachine = oldID, "box"
+		if _, err := a.s.SubscribePRMerge(a.ctx, &agOld, pr85, PRMergeNotifyInput{}); err != nil {
+			t.Fatal(err)
+		}
+		safeKey := fmt.Sprintf("safety_release:%d:%d:h2", iss.ID, oldID)
+		if _, err := a.s.queueMessage(a.ctx, oldID, "Safety released for hook test.", safeKey, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Start replacement session BEFORE ending old session.
+		newRes, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "clr-6044-new-b", CLI: "claude", Cwd: "/work/clr-6044-b", Event: "SessionStart", Source: "clear"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		newID := newRes.Session
+		a.s.Wait()
+
+		setFail := installReadFault(t, a.s)
+		setFail("FROM users")
+		if _, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "clr-6044-old-b", CLI: "claude", Cwd: "/work/clr-6044-b", Event: "SessionEnd", EndReason: "clear"}}); err != nil {
+			t.Fatal(err)
+		}
+		setFail("")
+
+		// Without waiting for repostQueuedNews, the next UserPromptSubmit hook on newID recovers and delivers the wakeup.
+		promptRes, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "clr-6044-new-b", CLI: "claude", Cwd: "/work/clr-6044-b", Event: "UserPromptSubmit", Prompt: "continue"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(promptRes.Text, "Safety released for hook test.") {
+			t.Fatalf("UserPromptSubmit text = %q, want recovered safety_release wakeup", promptRes.Text)
+		}
+		var on int64
+		var st string
+		if err := a.s.db.R.QueryRow(`SELECT session_id, state FROM session_messages WHERE step_key = ?`, safeKey).Scan(&on, &st); err != nil {
+			t.Fatal(err)
+		}
+		if on != newID || st != MessageDelivered {
+			t.Fatalf("after UserPromptSubmit %s: session=%d state=%q, want delivered on %d", safeKey, on, st, newID)
+		}
+		var subOn int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM pr_merge_subscriptions WHERE pr_id = ?`, pr85).Scan(&subOn); err != nil {
+			t.Fatal(err)
+		}
+		if subOn != newID {
+			t.Fatalf("after UserPromptSubmit watch: session=%d, want %d", subOn, newID)
+		}
+	})
+
+	t.Run("WorktreeRehomePreservesTaskAndT3ThreadIsolation", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		issA, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Task A"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Task B"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+
+		// 1. Ended non-T3 session on Task A must NOT hand its wakeup to a live worktree session on Task B.
+		ag := &Actor{User: a.admin.User, Agent: "anthropic/claude"}
+		oldA, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "iso-a", CLI: "claude", Cwd: "/work/iso", Event: "SessionStart"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		liveB, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "iso-b", CLI: "claude", Cwd: "/work/iso", Event: "SessionStart"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issA.ID, oldA.Session)
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issB.ID, liveB.Session)
+		keyA := fmt.Sprintf("safety_release:%d:%d:iso", issA.ID, oldA.Session)
+		if _, err := a.s.queueMessage(a.ctx, oldA.Session, "Task A released.", keyA, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+		endWake(t, a, oldA.Session)
+		a.s.repostQueuedNews(a.ctx)
+		var on int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, keyA).Scan(&on); err != nil {
+			t.Fatal(err)
+		}
+		if on != oldA.Session {
+			t.Fatalf("Task A wakeup moved to Task B session %d, want kept on %d", on, oldA.Session)
+		}
+
+		// 2. Ended T3 thread A wakeup must NOT be stolen by sibling T3 thread B starting in the same worktree.
+		thrA := t3Session(t, a, "iso-t3-a", "/work/iso-t3", "thr-iso-a", issA.ID)
+		keyT3 := fmt.Sprintf("safety_release:%d:%d:t3iso", issA.ID, thrA.Session)
+		if _, err := a.s.queueMessage(a.ctx, thrA.Session, "Thread A released.", keyT3, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+		endWake(t, a, thrA.Session)
+		thrB := t3Session(t, a, "iso-t3-b", "/work/iso-t3", "thr-iso-b", 0)
+		xB, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, thrB.Session), a.clockNow().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error { return a.s.moveOrphanMessages(a.ctx, tx, xB) }); err != nil {
+			t.Fatal(err)
+		}
+		a.s.repostQueuedNews(a.ctx)
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, keyT3).Scan(&on); err != nil {
+			t.Fatal(err)
+		}
+		if on != thrA.Session {
+			t.Fatalf("T3 thread A wakeup stolen by sibling thread B session %d, want kept on %d", on, thrA.Session)
+		}
+	})
+}
+
+// TestAudit6044_2_IssueWakeupSkipsOpenWaitingSiblingsInCoveredWorktree proves
+// Audit 6044.2: when an issue has a push-live non-T3 session in a worktree,
+// safety-release wakeups do NOT also park duplicate messages on open
+// leave-alone or quiet (>24h) non-T3 siblings in that same checkout; and in an
+// uncovered worktree with multiple waiting non-T3 siblings, only one is parked.
+func TestAudit6044_2_IssueWakeupSkipsOpenWaitingSiblingsInCoveredWorktree(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	held, err := a.s.CreateIssue(a.ctx, agentActor(a.admin, "anthropic/claude"), IssueInput{
+		Project: a.p.Key, Title: "Covered worktree safety hold", Agent: "anthropic/claude",
+		Description: "Run `sudo systemctl restart openllms` on host.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+
+	ag := agentActor(a.admin, "openai/codex")
+	nowMS := a.clockNow().UnixMilli()
+	// Covered worktree /work/cov: one push-live, one open leave-alone, one open quiet (>24h).
+	live := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "cov-live", "box", "codex", "/work/cov", "gpt-5", "high", "", "")
+	left := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "cov-left", "box", "codex", "/work/cov", "gpt-5", "high", "", "")
+	quiet := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "cov-quiet", "box", "codex", "/work/cov", "gpt-5", "high", "", "")
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id IN (?, ?, ?)`, held.ID, live, left, quiet)
+	execWake(t, a, `UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, nowMS, left)
+	execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS-(25*time.Hour).Milliseconds(), quiet)
+
+	// Uncovered worktree /work/uncov: two open waiting non-T3 siblings (leave-alone + quiet) -> only one parked.
+	uncovLeft := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "uncov-left", "box", "codex", "/work/uncov", "gpt-5", "high", "", "")
+	uncovQuiet := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "uncov-quiet", "box", "codex", "/work/uncov", "gpt-5", "high", "", "")
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id IN (?, ?)`, held.ID, uncovLeft, uncovQuiet)
+	execWake(t, a, `UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, nowMS, uncovLeft)
+	execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS-(25*time.Hour).Milliseconds(), uncovQuiet)
+
+	det, err := a.s.GetIssue(a.ctx, a.admin, held.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, held.Key, det.Safety.Hash); err != nil || !ok {
+		t.Fatalf("ReleaseSafetyScreen = (%v, %v)", ok, err)
+	}
+	a.s.Wait()
+
+	countOn := func(sid int64) int {
+		var n int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key LIKE 'safety_release:%'`, sid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if got := countOn(live); got != 1 {
+		t.Fatalf("live session safety_release count = %d, want 1", got)
+	}
+	if got := countOn(left); got != 0 {
+		t.Fatalf("6044.2: leave-alone sibling in covered worktree got %d safety_release rows, want 0", got)
+	}
+	if got := countOn(quiet); got != 0 {
+		t.Fatalf("6044.2: quiet (>24h) sibling in covered worktree got %d safety_release rows, want 0", got)
+	}
+	if totalUncov := countOn(uncovLeft) + countOn(uncovQuiet); totalUncov != 1 {
+		t.Fatalf("6044.2: uncovered worktree with two open waiting siblings got %d safety_release rows (left=%d, quiet=%d), want 1",
+			totalUncov, countOn(uncovLeft), countOn(uncovQuiet))
+	}
+}
+
+// TestAudit6044_3_StageAbortSkipsOpenWaitingSiblingsInCoveredWorktree proves
+// Audit 6044.3: deliverStageAbortedWakeup enforces order-independent worktree
+// coverage via wakeTargetSet, so a leave-alone or quiet (>24h) non-T3 session
+// in the same worktree as a live woken session (whether recorded before,
+// after, or resolved via live fallback) never receives a duplicate abort notice.
+func TestAudit6044_3_StageAbortSkipsOpenWaitingSiblingsInCoveredWorktree(t *testing.T) {
+	t.Run("RecordedLeaveAloneAndQuietWithLiveSibling", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableStructuredWake(t, a)
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Stage abort worktree dedup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag := agentActor(a.admin, "openai/codex")
+		nowMS := a.clockNow().UnixMilli()
+		left := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "ab-left", "box", "codex", "/work/ab-wt", "gpt-5", "high", "", "")
+		quiet := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "ab-quiet", "box", "codex", "/work/ab-wt", "gpt-5", "high", "", "")
+		live := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "ab-live", "box", "codex", "/work/ab-wt", "gpt-5", "high", "", "")
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id IN (?, ?, ?)`, iss.ID, left, quiet, live)
+		execWake(t, a, `UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, nowMS, left)
+		execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS-(25*time.Hour).Milliseconds(), quiet)
+
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/ab-wt", "/work/ab-wt")
+		if err != nil || len(runs) < 3 {
+			t.Fatalf("StartStructuredWorkflow: runs=%d err=%v", len(runs), err)
+		}
+		// Record leave-alone first, quiet second, live third so order-independence is exercised.
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, left, runs[0].ID)
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, quiet, runs[1].ID)
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, live, runs[2].ID)
+
+		if _, err := a.s.AbortStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "covered worktree abort"); err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+
+		countAbort := func(sid int64) int {
+			var n int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key LIKE 'stage:%:aborted:%'`, sid).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		if got := countAbort(live); got != 1 {
+			t.Fatalf("live session stage abort count = %d, want 1", got)
+		}
+		if got := countAbort(left); got != 0 {
+			t.Fatalf("6044.3: leave-alone sibling in covered worktree got %d abort messages, want 0", got)
+		}
+		if got := countAbort(quiet); got != 0 {
+			t.Fatalf("6044.3: quiet (>24h) sibling in covered worktree got %d abort messages, want 0", got)
+		}
+	})
+
+	t.Run("RecordedLeaveAloneWithLiveFallbackSibling", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableStructuredWake(t, a)
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Stage abort fallback dedup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag := agentActor(a.admin, "openai/codex")
+		nowMS := a.clockNow().UnixMilli()
+		left := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "abf-left", "box", "codex", "/work/abf-wt", "gpt-5", "high", "", "")
+		ended := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "abf-ended", "box", "codex", "/work/abf-wt", "gpt-5", "high", "", "")
+		live := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "abf-live", "box", "codex", "/work/abf-wt", "gpt-5", "high", "", "")
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id IN (?, ?, ?)`, iss.ID, left, ended, live)
+		execWake(t, a, `UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, nowMS, left)
+		endWake(t, a, ended)
+
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/abf-wt", "/work/abf-wt")
+		if err != nil || len(runs) < 2 {
+			t.Fatalf("StartStructuredWorkflow: runs=%d err=%v", len(runs), err)
+		}
+		// Only leave-alone and ended sessions are recorded; live is discovered via fallback.
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, left, runs[0].ID)
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, ended, runs[1].ID)
+
+		if _, err := a.s.AbortStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "fallback worktree abort"); err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+
+		countAbort := func(sid int64) int {
+			var n int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key LIKE 'stage:%:aborted:%'`, sid).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		if got := countAbort(live); got != 1 {
+			t.Fatalf("live fallback session stage abort count = %d, want 1", got)
+		}
+		if got := countAbort(left); got != 0 {
+			t.Fatalf("6044.3: leave-alone sibling got %d abort messages after live fallback woke its worktree, want 0", got)
+		}
+		if got := countAbort(ended); got != 0 {
+			t.Fatalf("6044.3: ended sibling got %d abort messages after live fallback woke its worktree, want 0", got)
+		}
+	})
+}

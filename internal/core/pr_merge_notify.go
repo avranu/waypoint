@@ -560,6 +560,7 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 			if queued {
 				if parkedEnded {
 					s.log.InfoContext(ctx, "pr merge notify: parked wakeup on ended session for worktree restart", "pr", pr.ID, "subscription", sub.id, "session", targetSessionID, "pr_state", pr.State)
+					s.rehomeThreadWakeups(ctx)
 				} else {
 					s.log.InfoContext(ctx, "pr merge notify: queued wakeup", "pr", pr.ID, "subscription", sub.id, "session", targetSessionID, "pr_state", pr.State)
 					s.stopWaits.wake(targetSessionID)

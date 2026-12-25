@@ -212,6 +212,11 @@ type Service struct {
 	// orphanDecisionAfterID is the last request id retryOrphanedDecisions
 	// checked.
 	orphanDecisionAfterID atomic.Int64
+	// worktreeWakeupAfterID and worktreeWatchAfterID are the last ids checked
+	// by rehomeWorktreeWakeups and rehomeWorktreeMergeWatches so mismatched-task
+	// rows on ended sessions cannot starve later rows (Audit 6044.1).
+	worktreeWakeupAfterID atomic.Int64
+	worktreeWatchAfterID  atomic.Int64
 
 	rnd             func() float64
 	beta            func(a, b float64) float64

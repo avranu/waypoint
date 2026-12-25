@@ -2142,7 +2142,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
 			WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
 			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
-			ORDER BY last_seen_at DESC, id DESC LIMIT 20`,
+			ORDER BY last_seen_at DESC, id DESC`,
 			iss.ID, SessionEnded, t3Cutoff, endedCutoff)
 	}
 	if err != nil {
