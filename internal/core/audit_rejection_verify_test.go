@@ -174,6 +174,49 @@ func sliceAny(v any) []any {
 	return s
 }
 
+// A rejecter stronger than the finder no longer succeeds unilaterally when
+// an eligible cross-family verifier disagrees (WP-2829): routing the same
+// claim through a stronger agent must not bypass verification.
+func TestCrossFamilyVerificationStrongRejecterDisagreementRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: `{"accept_rejection":false,"claims_verified":true,"finding_valid":true,"tests_checked":true,"reason":"error return at a.go:12 leaks lock"}`,
+		served: "gemini-4-neon",
+	})
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "disagreed") || !strings.Contains(err.Error(), "error return at a.go:12 leaks lock") {
+		t.Fatalf("strong rejecter with disagreeing verifier: err = %v", err)
+	}
+	if strings.Contains(err.Error(), "stronger agent") {
+		t.Fatalf("refusal still nudges routing through a stronger agent: %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// The same strong rejecter is accepted when the verifier agrees, recorded
+// with cross-family provenance naming the proposer as decided model.
+func TestCrossFamilyVerificationStrongRejecterAgreedAccepted(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"a.go:4 acquires mu.Lock() before state mutation"}`,
+		served: "gemini-4-neon",
+	})
+
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("strong rejecter with agreeing verifier: %v", err)
+	}
+	f := re.finding(1)
+	if !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gemini-4-neon") {
+		t.Fatalf("decided_strength = %q, want verified_cross_family prefix", f.DecidedStrength)
+	}
+	if f.DecidedModel != "claude-opus-5-5" {
+		t.Fatalf("decided_model = %q, want proposer claude-opus-5-5", f.DecidedModel)
+	}
+}
+
 func TestCrossFamilyVerificationDisagreesAndFailsClosed(t *testing.T) {
 	t.Run("verifier_disagrees_finding_valid", func(t *testing.T) {
 		re := newRejectionEnv(t, "claude/sonnet")

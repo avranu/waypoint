@@ -148,11 +148,16 @@ func (s *Service) filterChainForItem(ctx context.Context, chain []ChainModel, gw
 // wplint writeclosure): it checks whether any finding in refs (plus linked
 // council siblings) needs independent cross-family verification, and if so
 // verifies each one against the code using a trusted model from a separate
-// model family with read-only repo tools.
-func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs []findingRef, note, evidence string) (map[findingRef]verifiedRejection, int, error) {
+// model family with read-only repo tools. Every non-own-round agent rejection
+// is queued (WP-2829): a verifier's agreement yields a verified record, its
+// disagreement (a rejectionDisagreementRefusal) refuses the whole batch
+// regardless of the rejecter's strength, and verification being genuinely
+// unavailable yields a per-finding note in the second map so weighRejections
+// can fall back to the strength gate.
+func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs []findingRef, note, evidence string) (map[findingRef]verifiedRejection, map[findingRef]string, int, error) {
 	allRefs, propagated, err := expandLinkedFindings(ctx, s.db.R, refs)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	var rejecter *strength.Model
 	var pending []rejectionVerifyItem
@@ -167,11 +172,11 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 				}
 				continue
 			}
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 		if own, err := rejectsOwnRound(ctx, s.db.R, actor, r.audit, key); err != nil || own {
 			if err != nil {
-				return nil, 0, err
+				return nil, nil, 0, err
 			}
 			continue
 		}
@@ -184,43 +189,47 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 			continue
 		}
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 		id := fmt.Sprintf("%d.%d", r.audit, r.n)
 		if evidence == "" {
-			return nil, len(allRefs), kernel.Invalid("rejecting a finding of a pull request you aren't working on takes evidence: wp audit mark %s rejected -m WHY --evidence \"the file and line, or the command output, that shows it\"", id)
+			return nil, nil, len(allRefs), kernel.Invalid("rejecting a finding of a pull request you aren't working on takes evidence: wp audit mark %s rejected -m WHY --evidence \"the file and line, or the command output, that shows it\"", id)
 		}
 		if rejecter == nil {
 			m, err := rejecterModel(ctx, s.db.R, actor)
 			if err != nil {
-				return nil, 0, err
+				return nil, nil, 0, err
 			}
 			rejecter = &m
 		}
-		verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
-		if verdict == strength.Weaker {
-			pending = append(pending, rejectionVerifyItem{ref: r, finder: finder, bar: bar, reason: reason})
-		}
+		_, reason := strength.CompareWithBar(*rejecter, finder, bar)
+		pending = append(pending, rejectionVerifyItem{ref: r, finder: finder, bar: bar, reason: reason})
 	}
 	if missingRef != nil {
-		return nil, 0, notFound(fmt.Sprintf("finding %d.%d", missingRef.audit, missingRef.n))
+		return nil, nil, 0, notFound(fmt.Sprintf("finding %d.%d", missingRef.audit, missingRef.n))
 	}
 	if len(pending) == 0 {
-		return nil, 0, nil
+		return nil, nil, 0, nil
 	}
-	firstID := fmt.Sprintf("%d.%d", pending[0].ref.audit, pending[0].ref.n)
+	// Verification genuinely unavailable at the batch level: every pending
+	// finding falls back to the strength gate in weighRejections with this
+	// note, and the batch cap doesn't apply (no verification will run).
+	unavailable := make(map[findingRef]string, len(pending))
+	unavailableAll := func(note string) (map[findingRef]verifiedRejection, map[findingRef]string, int, error) {
+		for _, item := range pending {
+			unavailable[item.ref] = note
+		}
+		return nil, unavailable, 0, nil
+	}
 	if rejecter.Name == "" || modelFamilyOf(rejecter.Name) == "" {
-		return nil, len(allRefs), rejectionRefusal(*rejecter, pending[0].finder, firstID, pending[0].reason)
+		return unavailableAll("cross-family verification is unavailable (Waypoint doesn't know which model family this session runs, so it can't exclude that family)")
 	}
 	chain, gwID, err := s.crossFamilyRejectionChain(ctx, rejecter.Name)
 	if err != nil {
-		return nil, len(allRefs), kernel.Forbidden("cross-family verification couldn't load the review chain (%s): retry later or use a stronger agent — do not ask a person to run wp audit mark rejected on your behalf", kernel.Excerpt(err.Error(), 160))
+		return unavailableAll(fmt.Sprintf("cross-family verification couldn't load the review chain (%s)", kernel.Excerpt(err.Error(), 160)))
 	}
 	if len(chain) == 0 {
-		return nil, len(allRefs), rejectionRefusal(*rejecter, pending[0].finder, firstID, pending[0].reason)
-	}
-	if len(pending) > maxCrossFamilyBatchVerify {
-		return nil, len(allRefs), kernel.Invalid("at most %d findings can be cross-family verified in one mark call; split into smaller batches", maxCrossFamilyBatchVerify)
+		return unavailableAll("cross-family verification is unavailable (no eligible verifier is configured)")
 	}
 	type itemPlan struct {
 		item  rejectionVerifyItem
@@ -230,19 +239,30 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	for _, item := range pending {
 		itemChain := s.filterChainForItem(ctx, chain, gwID, item)
 		if len(itemChain) == 0 {
-			itemID := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
-			return nil, len(allRefs), rejectionRefusal(*rejecter, item.finder, itemID, item.reason)
+			unavailable[item.ref] = "cross-family verification is unavailable (no eligible verifier for this finding)"
+			continue
 		}
 		plans = append(plans, itemPlan{item: item, chain: itemChain})
 	}
+	if len(plans) == 0 {
+		return nil, unavailable, 0, nil
+	}
+	// The cap applies only now that verification will actually be attempted.
+	if len(plans) > maxCrossFamilyBatchVerify {
+		return nil, nil, len(allRefs), kernel.Invalid("at most %d findings can be cross-family verified in one mark call; split into smaller batches", maxCrossFamilyBatchVerify)
+	}
 	verified := make(map[findingRef]verifiedRejection, len(plans))
 	if len(plans) == 1 {
-		vr, verr := s.verifyFindingRejection(ctx, plans[0].item, *rejecter, note, evidence, plans[0].chain)
+		vr, unavailNote, verr := s.verifyFindingRejection(ctx, plans[0].item, *rejecter, note, evidence, plans[0].chain)
 		if verr != nil {
-			return nil, len(allRefs), verr
+			return nil, nil, len(allRefs), verr
+		}
+		if unavailNote != "" {
+			unavailable[plans[0].item.ref] = unavailNote
+			return nil, unavailable, 0, nil
 		}
 		verified[plans[0].item.ref] = vr
-		return verified, 0, nil
+		return verified, unavailable, 0, nil
 	}
 	batchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -260,14 +280,22 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 			case <-batchCtx.Done():
 				return
 			}
-			vr, verr := s.verifyFindingRejection(batchCtx, p.item, *rejecter, note, evidence, p.chain)
+			vr, unavailNote, verr := s.verifyFindingRejection(batchCtx, p.item, *rejecter, note, evidence, p.chain)
 			mu.Lock()
 			defer mu.Unlock()
 			if verr != nil {
+				// A disagreement is authoritative (and a hard error is not
+				// retryable here): cancel the batch and refuse atomically.
+				// Unavailability is the note, never an error, so it continues
+				// to the strength fallback below.
 				if firstErr == nil {
 					firstErr = verr
 					cancel()
 				}
+				return
+			}
+			if unavailNote != "" {
+				unavailable[p.item.ref] = unavailNote
 				return
 			}
 			verified[p.item.ref] = vr
@@ -275,9 +303,9 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	}
 	wg.Wait()
 	if firstErr != nil {
-		return nil, len(allRefs), firstErr
+		return nil, nil, len(allRefs), firstErr
 	}
-	return verified, 0, nil
+	return verified, unavailable, 0, nil
 }
 
 type rejectionAuditMeta struct {
@@ -302,7 +330,12 @@ type rejectionFindingMeta struct {
 	confirm  string
 }
 
-func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVerifyItem, rejecter strength.Model, note, evidence string, chain []ChainModel) (verifiedRejection, error) {
+// verifyFindingRejection classifies one verification into exactly one
+// outcome (WP-2829): verified (the record, no note, no error), disagreement
+// (a rejectionDisagreementRefusal error, authoritative — no record, no note),
+// or unavailable (a short note, no record, no error — the caller falls back
+// to the strength gate). A hard DB error is returned as-is.
+func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVerifyItem, rejecter strength.Model, note, evidence string, chain []ChainModel) (verifiedRejection, string, error) {
 	id := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
 	var am rejectionAuditMeta
 	var fm rejectionFindingMeta
@@ -314,13 +347,12 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 		Scan(&am.id, &am.forgeID, &am.prID, &am.repo, &am.target, &am.ref, &am.base, &am.toSHA, &am.model, &am.weakest,
 			&fm.title, &fm.severity, &fm.path, &fm.line, &fm.problem, &fm.confirm)
 	if err != nil {
-		return verifiedRejection{}, err
+		return verifiedRejection{}, "", err
 	}
 
 	tc, snippet, diffExcerpt, auditedRef, prHeadRef := s.rejectionVerifierRepoContext(ctx, am, fm)
 	if tc == nil && snippet == "" {
-		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
-			"cross-family verification requires read access to the repository at the audited commit, which is unavailable")
+		return verifiedRejection{}, "cross-family verification requires read access to the repository at the audited commit, which is unavailable", nil
 	}
 	fc := auditreject.FindingContext{
 		FindingID:      id,
@@ -361,22 +393,19 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 	var ans auditreject.Answer
 	used, _, err := s.runChain(callCtx, chain, auditreject.SystemPrompt, prompt, rejectionVerifySchema, &ans, rejectionVerifyPerCallTime)
 	if err != nil {
-		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
-			fmt.Sprintf("cross-family verification is temporarily unavailable (%s; retry later)", kernel.Excerpt(err.Error(), 200)))
+		return verifiedRejection{}, fmt.Sprintf("cross-family verification is temporarily unavailable (%s; retry later)", kernel.Excerpt(err.Error(), 200)), nil
 	}
 	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, rejecter.Name) {
-		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
-			fmt.Sprintf("cross-family verification answered from the rejecting agent's own model family (%s) and doesn't count", used.Model))
+		return verifiedRejection{}, fmt.Sprintf("cross-family verification answered from the rejecting agent's own model family (%s) and doesn't count", used.Model), nil
 	}
 	verifierStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
 	if ok, why := auditreject.VerifierMeetsStrength(verifierStrength, item.finder, item.bar); !ok {
-		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
-			fmt.Sprintf("cross-family verification failed strength check (%s)", why))
+		return verifiedRejection{}, fmt.Sprintf("cross-family verification failed strength check (%s)", why), nil
 	}
 	verdict := ans.Settle(used.Model)
 	if !verdict.Accepted {
-		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
-			fmt.Sprintf("cross-family verifier (%s) disagreed: %s", used.Model, verdict.Reason))
+		return verifiedRejection{}, "", &rejectionDisagreementRefusal{rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
+			fmt.Sprintf("cross-family verifier (%s) disagreed: %s", used.Model, verdict.Reason))}
 	}
 	s.log.InfoContext(ctx, "audit finding rejection verified cross-family",
 		"finding", id, "rejecter", rejecter.Name, "verifier", used.Model, "finder", item.finder.Name)
@@ -390,7 +419,7 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 			effort:   rejecter.Effort,
 			strength: verdict.DecidedStrength,
 		},
-	}, nil
+	}, "", nil
 }
 
 // rejectionVerifierRepoContext builds read-only repo tools (when ToolLLM and
