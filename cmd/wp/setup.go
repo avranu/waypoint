@@ -447,7 +447,12 @@ func (c *cli) runSetup(p *setupPlan) error {
 			continue
 		}
 		if eh.adapter.Name() == "antigravity" {
-			if skillCh, sErr := syncAntigravityHookSkills(false, false); sErr == nil && skillCh {
+			skillCh, sErr := syncAntigravityHookSkills(false, false)
+			if sErr != nil {
+				summary = append(summary, eh.adapter.Label()+" hooks: skills sync failed ("+sErr.Error()+").")
+				continue
+			}
+			if skillCh {
 				res.Changed = true
 			}
 		}

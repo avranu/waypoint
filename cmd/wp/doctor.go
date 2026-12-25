@@ -275,21 +275,44 @@ var opencodeInstalledFn = func() bool {
 	return false
 }
 
+// hookLookPath resolves bare PATH-based hook commands (tests swap it so host
+// PATH entries don't leak into doctor assertions).
+var hookLookPath = exec.LookPath
+
 // brokenHookBinary inspects Waypoint hook commands in path and returns a
-// human-readable warning when any referenced wp binary is missing on disk or
-// points at a temporary/worktree build (WP-2795).
+// human-readable warning when any referenced wp binary is missing on disk,
+// missing on PATH, relative, or points at a temporary/worktree build (WP-2795).
 func brokenHookBinary(path string, match func(string) bool, currentExe string) string {
 	exes := harness.InstalledHookExes(path, match)
 	_, curErr := os.Stat(currentExe)
 	currentExists := curErr == nil
 	for _, exe := range exes {
+		if !strings.ContainsAny(exe, `/\`) {
+			if throwawayBuild(exe) {
+				return fmt.Sprintf("temporary/worktree hook binary (%s) in %s", exe, path)
+			}
+			resolved, err := hookLookPath(exe)
+			if err != nil {
+				return fmt.Sprintf("missing hook binary (%s not found on PATH) in %s", exe, path)
+			}
+			if ephemeralHookExe(resolved) {
+				return fmt.Sprintf("temporary/worktree hook binary (%s -> %s) in %s", exe, resolved, path)
+			}
+			continue
+		}
 		if ephemeralHookExe(exe) {
 			if _, err := os.Stat(exe); err != nil {
 				return fmt.Sprintf("broken hook binary (deleted temporary build %s) in %s", exe, path)
 			}
 			return fmt.Sprintf("temporary/worktree hook binary (%s) in %s", exe, path)
 		}
-		if (currentExists || exe != currentExe) && filepath.IsAbs(exe) {
+		if !filepath.IsAbs(exe) {
+			if _, err := os.Stat(exe); err != nil {
+				return fmt.Sprintf("missing hook binary (%s) in %s", exe, path)
+			}
+			return fmt.Sprintf("relative hook binary (%s) in %s", exe, path)
+		}
+		if currentExists || exe != currentExe {
 			if _, err := os.Stat(exe); err != nil {
 				return fmt.Sprintf("missing hook binary (%s) in %s", exe, path)
 			}

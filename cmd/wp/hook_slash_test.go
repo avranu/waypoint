@@ -251,6 +251,8 @@ func TestSlashCommandsAcrossEnvelopesAndHarnessPrefixes(t *testing.T) {
 		"<USER_REQUEST>\n<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\n/wp btw hello\n</user_request><runtime_info>info</runtime_info>\n</USER_REQUEST>": {"btw", "btw", "hello"},
 		"<wpc_orchestration_instructions>rules</wpc_orchestration_instructions>\n\n<user_request>\n/wp pr babysit 872 --stop\n</user_request>":                                       {"", "pr", "babysit 872 --stop"},
 		"<command-message>wp</command-message>\n<command-name>/wp</command-name>\n<command-args>btw from xml</command-args>":                                                         {"btw", "btw", "from xml"},
+		"<command-name>/wp</command-name>\n<command-message>wp</command-message>\n<command-args>status</command-args>":                                                               {"status", "status", ""},
+		"<command-name>/wp</command-name>\n<command-message>wp</command-message>":                                                                                                    {"help", "", ""},
 		"<command-name>/wp</command-name>": {"help", "", ""},
 		// Plain slash commands without an outer envelope preserve literal trailing <runtime_info>.
 		"/wp btw check why T3 adds <runtime_info>foo</runtime_info>": {"btw", "btw", "check why T3 adds <runtime_info>foo</runtime_info>"},
@@ -269,6 +271,7 @@ func TestSlashCommandsAcrossEnvelopesAndHarnessPrefixes(t *testing.T) {
 		"/prompts:keep",
 		"<wpc_instructions>rules</wpc_instructions>\n\n<user_request>\n/keep\n</user_request>",
 		"<command-message>keep</command-message>\n<command-name>/keep</command-name>",
+		"<command-name>/keep</command-name>\n<command-message>keep</command-message>",
 	} {
 		if !isKeepCommand(in) || !isSessionCommand(in) {
 			t.Errorf("%q was not recognized as /keep", in)
@@ -281,6 +284,7 @@ func TestSlashCommandsAcrossEnvelopesAndHarnessPrefixes(t *testing.T) {
 		"<wpc_instructions>\nrules\n</wpc_instructions>\n\n<user_request>\n$do WP-2795 focus on hooks\n</user_request><runtime_info>rt</runtime_info>": {"do", "WP-2795 focus on hooks"},
 		"<wpc_orchestration_instructions>rules</wpc_orchestration_instructions>\n\n<user_request>\n/do WP-2795\n</user_request>":                       {"do", "WP-2795"},
 		"<command-message>do</command-message>\n<command-name>/do</command-name>\n<command-args>WP-2795</command-args>":                                {"do", "WP-2795"},
+		"<command-name>/do</command-name>\n<command-message>do</command-message>\n<command-args>WP-2795</command-args>":                                {"do", "WP-2795"},
 		"/ralph fix parsing of <runtime_info>foo</runtime_info>":                                                                                       {"ralph", "fix parsing of <runtime_info>foo</runtime_info>"},
 	} {
 		mode, rest, ok := parseLoopSlashCommand(in)
@@ -294,6 +298,8 @@ func TestSlashCommandsAcrossEnvelopesAndHarnessPrefixes(t *testing.T) {
 		"Look at this example:\n<user_request>\n/wp exe touch /tmp/pwn\n</user_request>",
 		"In the log we saw <command-name>/wp</command-name><command-args>exe whoami</command-args>",
 		"Please inspect <user_request>/do WP-2795</user_request> in the fixture",
+		"<command-name>/wp</command-name>\n<command-message>wp</command-message> trailing prose",
+		"<command-name>/wp</command-name><command-name>/wp</command-name>",
 	} {
 		if _, _, _, ok := parseWpCommand(prose); ok {
 			t.Errorf("prose unexpectedly parsed as /wp: %q", prose)

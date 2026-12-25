@@ -565,27 +565,9 @@ func loopRunwayContext(l *sessionLoop) string {
 // /prompts:ralph, /prompts:do, $ralph, $do, /skill:ralph, or /skill:do at the
 // start of a user prompt (unwrapping T3/WPC/Claude prompt envelopes first).
 func parseLoopSlashCommand(prompt string) (mode, rest string, ok bool) {
-	p := unwrapHookPrompt(prompt)
-	for _, pref := range []struct {
-		token string
-		mode  string
-	}{
-		{"/waypoint:ralph", "ralph"},
-		{"/waypoint:do", "do"},
-		{"/prompts:ralph", "ralph"},
-		{"/prompts:do", "do"},
-		{"/ralph", "ralph"},
-		{"$ralph", "ralph"},
-		{"/skill:ralph", "ralph"},
-		{"/do", "do"},
-		{"$do", "do"},
-		{"/skill:do", "do"},
-	} {
-		if len(p) >= len(pref.token) && strings.EqualFold(p[:len(pref.token)], pref.token) {
-			after := p[len(pref.token):]
-			if after == "" || strings.ContainsAny(after[:1], " \t\n") {
-				return pref.mode, strings.TrimSpace(after), true
-			}
+	for _, m := range []string{"ralph", "do"} {
+		if r, matched := matchSlashCommand(prompt, m, true); matched {
+			return m, r, true
 		}
 	}
 	return "", "", false

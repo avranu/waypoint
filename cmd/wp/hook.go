@@ -414,10 +414,16 @@ func isTestBinary(exe string) bool {
 			if r, err := filepath.EvalSymlinks(cur); err == nil {
 				cur = r
 			}
-			if r, err := filepath.EvalSymlinks(exe); err == nil {
-				exe = r
+			cand := exe
+			if strings.ContainsAny(cand, `/\`) && !filepath.IsAbs(cand) {
+				if abs, err := filepath.Abs(cand); err == nil {
+					cand = abs
+				}
 			}
-			if exe == cur {
+			if r, err := filepath.EvalSymlinks(cand); err == nil {
+				cand = r
+			}
+			if cand == cur {
 				return true
 			}
 		}
@@ -438,8 +444,14 @@ func throwawayBuild(exe string) bool {
 // being poisoned by repro/dev binaries that get deleted shortly after.
 func ephemeralHookExe(exe string) bool {
 	exe = strings.TrimSpace(exe)
-	if exe == "" || exe == "wp" || throwawayBuild(exe) {
+	if exe == "" || throwawayBuild(exe) {
 		return true
+	}
+	// Bare PATH-resolved command names (e.g. "wp") have no path separator and
+	// are not ephemeral build paths on disk; callers that resolve PATH or skip
+	// fallback "wp" handle them explicitly.
+	if !strings.ContainsAny(exe, `/\`) {
+		return false
 	}
 	check := func(p string) bool {
 		p = filepath.ToSlash(filepath.Clean(p))
@@ -449,7 +461,9 @@ func ephemeralHookExe(exe string) bool {
 			"/antigravity-tmp/",
 			"/.t3/worktrees/",
 			"/.claude/worktrees/",
-			"/.cache/waypoint/runner-work/",
+			"/.worktrees/",
+			"/waypoint/runner/work/",
+			"/waypoint/runner-work/",
 		} {
 			if strings.Contains(lower, seg) {
 				return true
@@ -467,7 +481,11 @@ func ephemeralHookExe(exe string) bool {
 				return true
 			}
 		}
-		for _, td := range []string{os.TempDir(), os.Getenv("TMPDIR"), os.Getenv("TEMP"), os.Getenv("TMP")} {
+		roots := []string{os.TempDir(), os.Getenv("TMPDIR"), os.Getenv("TEMP"), os.Getenv("TMP")}
+		if rc := strings.TrimSpace(os.Getenv("WAYPOINT_RUNNER_CACHE")); rc != "" {
+			roots = append(roots, filepath.Join(rc, "work"))
+		}
+		for _, td := range roots {
 			td = strings.TrimSpace(td)
 			if td == "" {
 				continue
@@ -488,8 +506,19 @@ func ephemeralHookExe(exe string) bool {
 	if check(exe) {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != exe && check(resolved) {
-		return true
+	cand := exe
+	if !filepath.IsAbs(cand) {
+		if abs, err := filepath.Abs(cand); err == nil {
+			cand = abs
+			if throwawayBuild(cand) || check(cand) {
+				return true
+			}
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(cand); err == nil && resolved != cand {
+		if throwawayBuild(resolved) || check(resolved) {
+			return true
+		}
 	}
 	return false
 }
@@ -735,7 +764,7 @@ func (c *cli) recordHooks(settingsPath string, res hookInstallResult, exe string
 func (c *cli) refreshHooks() {
 	defer func() { _ = recover() }()
 	exe := hookExe()
-	if ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
+	if exe == "wp" || ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
 		return
 	}
 	due := func(h *hooksInstalled) bool {
@@ -745,7 +774,7 @@ func (c *cli) refreshHooks() {
 	if !due(c.state.Hooks) {
 		return
 	}
-	var path string
+	var savedPath string
 	claimed := false
 	_ = c.updateState(func(s *State) {
 		if !due(s.Hooks) {
@@ -755,16 +784,18 @@ func (c *cli) refreshHooks() {
 			s.Hooks = &hooksInstalled{}
 		}
 		s.Hooks.Tried = time.Now()
-		path, claimed = s.Hooks.Settings, true
+		savedPath, claimed = s.Hooks.Settings, true
 	})
 	if !claimed {
 		return
 	}
+	canonical, err := claudeSettingsPath()
+	if err != nil && savedPath == "" {
+		return
+	}
+	path := preferCanonicalConfigPath(savedPath, canonical)
 	if path == "" {
-		var err error
-		if path, err = claudeSettingsPath(); err != nil {
-			return
-		}
+		return
 	}
 	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, keepNoPrompts: true, onlyIfInstalled: true})
 	if err != nil || !res.present {

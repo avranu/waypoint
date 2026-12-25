@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -334,5 +335,47 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 		if !strings.Contains(brokenOut, want) {
 			t.Errorf("broken-binary doctor missing %q in:\n%s", want, brokenOut)
 		}
+	}
+
+	// 6. WP-2795: bare PATH-resolved "wp" hooks resolve via PATH instead of
+	//    being misclassified as deleted temporary builds; relative "./wp" and
+	//    Waypoint runner/work worktree binaries are caught accurately.
+	oldLookPath := hookLookPath
+	t.Cleanup(func() { hookLookPath = oldLookPath })
+
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"wp hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hookLookPath = func(file string) (string, error) { return "/usr/local/bin/wp", nil }
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); got != "" {
+		t.Errorf("bare wp resolved on PATH falsely flagged: %q", got)
+	}
+	hookLookPath = func(file string) (string, error) { return "", exec.ErrNotFound }
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "missing hook binary (wp not found on PATH)") {
+		t.Errorf("missing bare wp = %q, want missing on PATH warning", got)
+	}
+	hookLookPath = func(file string) (string, error) { return "/tmp/repro/wp", nil }
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "temporary/worktree hook binary (wp -> /tmp/repro/wp)") {
+		t.Errorf("ephemeral bare wp = %q, want temporary/worktree warning", got)
+	}
+
+	runnerWorkExe := "/home/claude/.cache/waypoint/runner/work/job1-abc/wp"
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"`+runnerWorkExe+` hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "deleted temporary build "+runnerWorkExe) {
+		t.Errorf("runner worktree exe = %q, want deleted temporary build warning", got)
+	}
+
+	relDir := t.TempDir()
+	t.Chdir(relDir)
+	if err := os.WriteFile(filepath.Join(relDir, "wp"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"./wp hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "temporary/worktree hook binary (./wp)") {
+		t.Errorf("relative ./wp inside temp dir = %q, want temporary/worktree warning", got)
 	}
 }

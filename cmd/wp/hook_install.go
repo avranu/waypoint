@@ -4,10 +4,38 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
+
+// preferCanonicalConfigPath returns canonical when saved is empty or resolves
+// to the same file as canonical (for example when pre-PR wp setup persisted a
+// dotfiles symlink target in State instead of ~/.codex/hooks.json or
+// ~/.gemini/settings.json). Using the harness's symlink path ensures generated
+// slash-command/skill files land inside the harness directory rather than a
+// dotfiles repository (WP-2795).
+func preferCanonicalConfigPath(saved, canonical string) string {
+	if saved == "" {
+		return canonical
+	}
+	if canonical == "" || saved == canonical {
+		return saved
+	}
+	canonTarget, err := filepath.EvalSymlinks(canonical)
+	if err != nil {
+		return saved
+	}
+	savedTarget := saved
+	if r, err := filepath.EvalSymlinks(saved); err == nil {
+		savedTarget = r
+	}
+	if filepath.Clean(canonTarget) == filepath.Clean(savedTarget) {
+		return canonical
+	}
+	return saved
+}
 
 func (c *cli) recordHarnessHooks(name, path string, res harness.InstallResult, exe string, uninstall bool) {
 	_ = c.updateState(func(s *State) {
@@ -36,7 +64,7 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		return
 	}
 	exe := hookExe()
-	if ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
+	if exe == "wp" || ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
 		return
 	}
 	name := adapter.Name()
@@ -48,7 +76,7 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	if !due(c.state.HarnessHooks[name]) {
 		return
 	}
-	var path string
+	var savedPath string
 	claimed := false
 	_ = c.updateState(func(s *State) {
 		if s.HarnessHooks == nil {
@@ -61,15 +89,14 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 			s.HarnessHooks[name] = &hooksInstalled{}
 		}
 		s.HarnessHooks[name].Tried = time.Now()
-		path, claimed = s.HarnessHooks[name].Settings, true
+		savedPath, claimed = s.HarnessHooks[name].Settings, true
 	})
 	if !claimed {
 		return
 	}
-	if path == "" {
-		home, _ := os.UserHomeDir()
-		path = adapter.ConfigPath(home, os.Getenv)
-	}
+	home, _ := os.UserHomeDir()
+	canonical := adapter.ConfigPath(home, os.Getenv)
+	path := preferCanonicalConfigPath(savedPath, canonical)
 	if path == "" {
 		return
 	}
@@ -81,7 +108,24 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		if name == "codex" {
 			dry, err := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true, DryRun: true})
 			if err == nil && dry.Present {
-				_, _ = harness.SyncCodexSlashFiles(path, false, false)
+				if _, err := harness.SyncCodexSlashFiles(path, false, false); err != nil {
+					return
+				}
+				// Re-check whether hooks.json itself still needs user-approved
+				// `wp hook codex`. If only slash files were missing, record the
+				// refreshed schema; otherwise heal any dotfiles target path in
+				// state without advancing Schema so doctor/refresh still know
+				// hooks.json needs attention.
+				after, aErr := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true, DryRun: true})
+				if aErr == nil && after.Present && !after.Changed {
+					c.recordHarnessHooks(name, path, after, exe, false)
+				} else if path != savedPath {
+					_ = c.updateState(func(s *State) {
+						if s.HarnessHooks != nil && s.HarnessHooks[name] != nil {
+							s.HarnessHooks[name].Settings = path
+						}
+					})
+				}
 			}
 		}
 		return
