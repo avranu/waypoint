@@ -121,3 +121,55 @@ func (s *Service) fixesBase(ctx context.Context, pr *PullRequest, tip string, fa
 	s.baseRed.Store(key, holds)
 	return holds, nil
 }
+
+// allFailedBaseRed reports whether failed is non-empty and every check in it
+// matches a job already failing on the base branch.
+func allFailedBaseRed(failed []string, baseRed map[string]bool) bool {
+	if len(failed) == 0 || len(baseRed) == 0 {
+		return false
+	}
+	for _, name := range failed {
+		if !baseRed[checkJob(name)] {
+			return false
+		}
+	}
+	return true
+}
+
+func baseRedWaitText(baseRef string, failed []string) string {
+	return fmt.Sprintf("waiting for failing base check%s on %s to pass: %s", plural(len(failed)), cmp(baseRef, "its base"), joinAnd(failed))
+}
+
+// waitForBaseRed holds a pull request in BabysitWatching when its only failed
+// checks already fail on pr.BaseRef (RoundBase) and the PR is not itself
+// fixing the base, avoiding futile runner rounds and needs_person parking
+// (WP-2832).
+func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullRequest, failed []string, churn *PRChurnStatus) bool {
+	if pr.Outside || len(failed) == 0 || (b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait)) {
+		return false
+	}
+	tip, baseRed, err := s.baseFailing(ctx, pr)
+	if err != nil {
+		s.log.WarnContext(ctx, "read what fails on the base before dispatching a round", "pr", pr.ID, "err", err)
+		return false
+	}
+	if tip == "" || !allFailedBaseRed(failed, baseRed) {
+		return false
+	}
+	if churn == nil {
+		churn = s.prChurnStatus(ctx, pr)
+	}
+	if churn != nil && churn.HoldActive && churn.Report.Tripped {
+		return false
+	}
+	fixes, err := s.fixesBase(ctx, pr, tip, baseRed)
+	if err != nil {
+		s.log.WarnContext(ctx, "check whether a pull request fixes the base before holding for base-red checks", "pr", pr.ID, "err", err)
+		return false
+	}
+	if fixes {
+		return false
+	}
+	s.setState(ctx, b, pr, BabysitWatching, baseRedWaitText(pr.BaseRef, failed))
+	return true
+}

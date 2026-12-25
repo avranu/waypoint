@@ -2057,6 +2057,9 @@ afterQueuedJob:
 		if len(findings) == 0 && s.waitForDepAge(ctx, b, pr, failed) {
 			return
 		}
+		if len(findings) == 0 && s.waitForBaseRed(ctx, b, pr, failed, nil) {
+			return
+		}
 		if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 			s.deferToLiveSession(ctx, b, pr, "step", who)
 			return
@@ -2585,6 +2588,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		return
 	}
 	if r := activeHeldRound(b, pr.HeadSHA); forced == nil && r != nil && r.PushSHA != "" && kernel.SameSHA(r.PushSHA, pr.HeadSHA) && s.heldWait(ctx, b, pr, r) {
+		return
+	}
+	if forced == nil && b.early == nil && !conflict && len(comments) == 0 && len(findings) == 0 && !churnHold && s.waitForBaseRed(ctx, b, pr, failed, churn) {
 		return
 	}
 	stuck := false

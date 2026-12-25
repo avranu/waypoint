@@ -92,15 +92,36 @@ func lastRound(b *Babysit) *BabysitRound {
 	return nil
 }
 
+// roundIsBaseOnly reports whether a round's work consisted solely of checks
+// already failing on the base branch (RoundBase).
+func roundIsBaseOnly(r BabysitRound) bool {
+	if r.Conflict || r.ChurnHold || len(r.Comments) > 0 || len(r.Findings) > 0 {
+		return false
+	}
+	if len(r.Ledger) > 0 {
+		for _, e := range r.Ledger {
+			if e.Class != RoundBase {
+				return false
+			}
+		}
+		return true
+	}
+	return r.WorkClass == RoundBase
+}
+
 // stalled counts the rounds since the last assessor round or answer that
 // made no progress: the same point again, a point on the last round's own
-// change, or nothing pushed.
+// change, or nothing pushed (excluding nothing-pushed rounds whose work was
+// solely RoundBase).
 func stalled(b *Babysit) int {
 	n := 0
 	for i := len(b.Rounds) - 1; i >= 0; i-- {
 		r := b.Rounds[i]
 		if r.Assessor || r.Reply != "" {
 			break
+		}
+		if r.Class == RoundNothingPushed && roundIsBaseOnly(r) {
+			continue
 		}
 		if r.Class == RoundRepeat || r.Class == RoundCaused || r.Class == RoundNothingPushed {
 			n++
@@ -290,9 +311,13 @@ func assessorBlockedFor(b *Babysit, head string, round *BabysitRound, churn *PRC
 	since := sinceAnswer(b)
 	var assessors []BabysitRound
 	for _, r := range since {
-		if r.Assessor {
-			assessors = append(assessors, r)
+		if !r.Assessor {
+			continue
 		}
+		if r.Class == RoundNothingPushed && roundIsBaseOnly(r) {
+			continue
+		}
+		assessors = append(assessors, r)
 	}
 	if len(assessors) == 0 {
 		return ""
