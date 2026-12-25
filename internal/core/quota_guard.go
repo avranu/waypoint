@@ -584,17 +584,9 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 	now := msTime(h)
 	m := &AutopilotMeter{WeekResetsAt: ptrOf(msTime(w.Reset))}
 	p, e := ptrOf(round1(pct)), ptrOf(round1(even))
-	var f *quota.Line
-	for _, x := range five {
-		if h >= x.Start && h < x.Reset {
-			f = x
-		}
-	}
-	if f != nil {
-		if k, ok := f.Seen(h); ok {
-			if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && k.Pct >= c {
-				return GuardPhaseOver, p, e
-			}
+	if _, fk, ok := guardActiveLineAt(five, h); ok {
+		if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && fk.Pct >= c {
+			return GuardPhaseOver, p, e
 		}
 	}
 	if c := weekCap(m, lim, now); c > 0 && pct >= c {
@@ -1567,10 +1559,12 @@ func (s *Service) guardEarlySpend(ctx context.Context, uid int64, c *QuotaGuardC
 		if err := rows.Scan(&at, &key); err != nil {
 			return err
 		}
-		var w *quota.Line
-		for _, x := range weeks {
-			if at >= x.Start && at < x.Reset {
-				w = x
+		w, _, ok := guardActiveLineAt(weeks, at)
+		if !ok {
+			for _, x := range weeks {
+				if at >= x.Start && at < x.Reset {
+					w = x
+				}
 			}
 		}
 		if w == nil {

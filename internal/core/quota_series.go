@@ -285,24 +285,37 @@ func quotaLinesForAccount(ctx context.Context, q queryer, uid int64, pool, accou
 	if err != nil || len(byAcct) == 0 {
 		return nil, err
 	}
-	if lines, ok := byAcct[account]; ok {
-		return lines, nil
-	}
-	if account == "" && resetsAt > 0 {
-		hour := time.Hour.Milliseconds()
-		var matched []*quota.Line
-		matches := 0
-		for _, lines := range byAcct {
-			for _, l := range lines {
-				if l.Reset >= resetsAt-hour && l.Reset <= resetsAt+hour {
-					matched = lines
-					matches++
-					break
+	if account != "" {
+		if lines, ok := byAcct[account]; ok {
+			return lines, nil
+		}
+	} else {
+		// Check for a uniquely reset-matching named account BEFORE byAcct[""]:
+		// quotaLinesByAccount folds matching unkeyed readings into that named
+		// account even when byAcct[""] still exists from unmatched prior-week
+		// or other-account unkeyed rows.
+		if resetsAt > 0 {
+			hour := time.Hour.Milliseconds()
+			var matched []*quota.Line
+			matches := 0
+			for acct, lines := range byAcct {
+				if acct == "" {
+					continue
+				}
+				for _, l := range lines {
+					if l.Reset >= resetsAt-hour && l.Reset <= resetsAt+hour {
+						matched = lines
+						matches++
+						break
+					}
 				}
 			}
+			if matches == 1 {
+				return matched, nil
+			}
 		}
-		if matches == 1 {
-			return matched, nil
+		if lines, ok := byAcct[""]; ok {
+			return lines, nil
 		}
 	}
 	if len(byAcct) == 1 {

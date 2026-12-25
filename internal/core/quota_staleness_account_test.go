@@ -375,6 +375,91 @@ func TestQuotaGuardMultiAccountSeesExhaustedAccountPhase(t *testing.T) {
 	}
 }
 
+// TestUnkeyedJumpAlertWithOtherUnkeyedWindowPresent verifies 6264.1: when
+// byAcct[""] exists (e.g. from an unmatched prior-week unkeyed reading) and a
+// legacy unkeyed jump folds into a matching named account, quotaLinesForAccount
+// returns the folded named account's lines so checkQuotaJump still alerts.
+func TestUnkeyedJumpAlertWithOtherUnkeyedWindowPresent(t *testing.T) {
+	a := newAPEnv(t)
+	base := a.clockNow()
+	priorReset := base.Add(-48 * time.Hour).UnixMilli()
+	curReset := base.Add(72 * time.Hour).UnixMilli()
+
+	// Prior-week unkeyed reading stays in byAcct[""] during the 7d pass.
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, account) VALUES (?,?,?,?,?,?,?,?,?)`,
+		a.admin.User.ID, base.Add(-72*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 40, priorReset, "old-box", "old-tui", ""); err != nil {
+		t.Fatal(err)
+	}
+	// Current week named account starts at 10%.
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "eshu", Account: "acct-a", Session: "claude-cache",
+		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: curReset},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Unkeyed legacy client posts a +25% jump matching acct-a's current week reset.
+	a.setClock(base.Add(10 * time.Minute))
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "old-box", Session: "legacy-tui",
+		SevenDay: &QuotaWindow{Percent: 35, ResetsAt: curReset},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var alertAt int64
+	if err := a.s.db.R.QueryRow(`SELECT at FROM quota_alerts WHERE user_id = ?`, a.admin.User.ID).Scan(&alertAt); err != nil || alertAt == 0 {
+		t.Fatalf("expected quota_alerts row despite unmatched prior-week unkeyed row in byAcct[\"\"], got at=%d err=%v", alertAt, err)
+	}
+}
+
+// TestQuotaGuardMultiAccountFiveHourAndEarlySpend verifies 6264.2: guardPhase
+// checks five_hour via guardActiveLineAt (not last reset-sorted line) and
+// guardEarlySpend selects the active week line via guardActiveLineAt.
+func TestQuotaGuardMultiAccountFiveHourAndEarlySpend(t *testing.T) {
+	a := newAPEnv(t)
+	base := a.clockNow().UTC().Truncate(time.Hour)
+	a.setClock(base)
+
+	// Account A: 5h at 100% (resets +2h), 7d at 50% (resets +4h, inside 12h spend-left window).
+	// Account B: 5h at 10% (resets +5h), 7d at 10% (resets +72h, outside spend-left window).
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine:  "eshu",
+		Account:  "acct-a",
+		Session:  "s-a",
+		FiveHour: &QuotaWindow{Percent: 100, ResetsAt: base.Add(2 * time.Hour).UnixMilli()},
+		SevenDay: &QuotaWindow{Percent: 50, ResetsAt: base.Add(4 * time.Hour).UnixMilli()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine:  "box-b",
+		Account:  "acct-b",
+		Session:  "s-b",
+		FiveHour: &QuotaWindow{Percent: 10, ResetsAt: base.Add(5 * time.Hour).UnixMilli()},
+		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: base.Add(72 * time.Hour).UnixMilli()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record a spend-left autopilot start at base+30m (3.5h before Account A's reset -> legitimate!).
+	if _, err := a.s.db.W.Exec(`INSERT INTO autopilot_steps(user_id, project_id, state, reason, stop_at, created_at, due_at, updated_at, spend) VALUES (?,?,?,?,?,?,?,?,1)`,
+		a.admin.User.ID, a.p.ID, StepStarted, "", base.Add(30*time.Minute).UnixMilli(), base.Add(30*time.Minute).UnixMilli(), base.Add(30*time.Minute).UnixMilli(), base.Add(30*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	a.setClock(base.Add(2 * time.Hour))
+	check, err := a.s.quotaGuardCheck(a.ctx, a.admin.User.ID, base, base.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(check.Hours) < 2 || check.Hours[1].Phase != GuardPhaseOver {
+		t.Fatalf("five_hour 100%% on Account A masked by Account B: hours=%+v, want hour[1].Phase=%q", check.Hours, GuardPhaseOver)
+	}
+	if len(check.EarlySpend) != 0 {
+		t.Fatalf("legitimate spend-left start on Account A falsely flagged as EarlySpend: %+v", check.EarlySpend)
+	}
+}
+
 // TestRollingUpgradeLegacyEmptyAccountMergesWithKeyedAccount verifies that an
 // un-upgraded idle TUI session (account="") repeating 10% on the same window
 // cannot overwrite or shadow an upgraded runner's 100% reading (account="uuid").
