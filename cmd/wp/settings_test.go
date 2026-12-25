@@ -1,0 +1,256 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/project"
+)
+
+// Every JSON field on project.Settings must have a matching entry in
+// projectSettingDefs (and vice versa) so `wp settings` never drifts behind.
+func TestProjectSettingDefsCoverAllProjectSettingsFields(t *testing.T) {
+	want := map[string]bool{}
+	rt := reflect.TypeOf(project.Settings{})
+	for i := 0; i < rt.NumField(); i++ {
+		tag := rt.Field(i).Tag.Get("json")
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		want[name] = true
+	}
+
+	got := map[string]bool{}
+	seenKey := map[string]bool{}
+	for _, d := range projectSettingDefs {
+		if seenKey[d.key] {
+			t.Errorf("duplicate CLI setting key %q", d.key)
+		}
+		seenKey[d.key] = true
+		if got[d.jsonKey] {
+			t.Errorf("duplicate JSON setting key %q", d.jsonKey)
+		}
+		got[d.jsonKey] = true
+		if !want[d.jsonKey] {
+			t.Errorf("projectSettingDefs has unknown jsonKey %q not on project.Settings", d.jsonKey)
+		}
+		if d.description == "" {
+			t.Errorf("setting %q has empty description", d.key)
+		}
+		if strings.HasPrefix(d.key, "no_") {
+			t.Errorf("canonical CLI setting key %q should be positive, not no_*", d.key)
+		}
+	}
+	for name := range want {
+		if !got[name] {
+			t.Errorf("project.Settings field %q is missing from projectSettingDefs", name)
+		}
+	}
+}
+
+func TestCLISettingsProjectAndLocal(t *testing.T) {
+	s := newSessionEnv(t)
+	key := s.project.Key
+
+	// 1. Listing shows all settings including omitempty defaults with descriptions.
+	s.asHuman()
+	out := s.wp("settings", "-p", key)
+	for _, want := range []string{
+		"Settings for " + key,
+		"pr_overlap_reconcile",
+		"agent_instructions",
+		"shared_setup",
+		"recurring_checks",
+		"ci_runners",
+		"agents_paused",
+		"mode",
+		"(default)",
+		"Local CLI settings (wp settings cli):",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("wp settings output missing %q:\n%s", want, out)
+		}
+	}
+
+	// JSON listing includes every setting even when at default.
+	jsonOut := s.wp("settings", "-p", key, "--json")
+	var listResp struct {
+		Project  string         `json:"project"`
+		Settings []settingItem  `json:"settings"`
+		CLI      map[string]any `json:"cli"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &listResp); err != nil {
+		t.Fatalf("unmarshal settings --json: %v\n%s", err, jsonOut)
+	}
+	if listResp.Project != key {
+		t.Errorf("json project = %q, want %q", listResp.Project, key)
+	}
+	if len(listResp.Settings) != len(projectSettingDefs) {
+		t.Errorf("json settings count = %d, want %d", len(listResp.Settings), len(projectSettingDefs))
+	}
+
+	// 2. Reading one setting works by canonical name, hyphenated alias, or raw no_* key.
+	out = s.wp("settings", "get", "pr_overlap_reconcile", "-p", key)
+	if !strings.Contains(out, "pr_overlap_reconcile = on (default)") {
+		t.Errorf("get pr_overlap_reconcile: %s", out)
+	}
+	out = s.wp("settings", "pr-overlap-reconcile", "-p", key)
+	if !strings.Contains(out, "pr_overlap_reconcile = on (default)") {
+		t.Errorf("shorthand pr-overlap-reconcile: %s", out)
+	}
+	out = s.wp("settings", "get", "no_pr_overlap_reconcile", "-p", key)
+	if !strings.Contains(out, "pr_overlap_reconcile = on") || !strings.Contains(out, "no_pr_overlap_reconcile=false") {
+		t.Errorf("get no_pr_overlap_reconcile: %s", out)
+	}
+
+	// 3. Writing raw inverted no_* keys is refused so on/off never reads backwards.
+	if errOut, code := s.run("settings", "set", "no_pr_overlap_reconcile", "true", "-p", key); code != 2 || !strings.Contains(errOut, "wp settings set pr_overlap_reconcile off") {
+		t.Errorf("set no_pr_overlap_reconcile: code=%d out=%s", code, errOut)
+	}
+
+	// 4. Changing one setting leaves others alone, explains the effect, and audits it.
+	s.wp("settings", "set", "sprint_days", "7", "-p", key)
+	out = s.wp("settings", "set", "pr_overlap_reconcile", "off", "-p", key)
+	if !strings.Contains(out, "PR overlap reconciliation is off for "+key) || !strings.Contains(out, "pre-push merge holds are released") {
+		t.Errorf("set pr_overlap_reconcile off: %s", out)
+	}
+	// Verify both settings persisted and other defaults stayed intact.
+	out = s.wp("settings", "get", "pr_overlap_reconcile", "-p", key, "--json")
+	var oneResp struct {
+		Project   string `json:"project"`
+		Key       string `json:"key"`
+		APIKey    string `json:"api_key"`
+		Value     bool   `json:"value"`
+		IsDefault bool   `json:"is_default"`
+	}
+	if err := json.Unmarshal([]byte(out), &oneResp); err != nil {
+		t.Fatalf("unmarshal get --json: %v\n%s", err, out)
+	}
+	if oneResp.Value || oneResp.IsDefault || oneResp.APIKey != "no_pr_overlap_reconcile" {
+		t.Errorf("get after off = %+v", oneResp)
+	}
+	if out = s.wp("settings", "get", "sprint_days", "-p", key); !strings.Contains(out, "sprint_days = 7") {
+		t.Errorf("sprint_days should be preserved after changing pr_overlap_reconcile: %s", out)
+	}
+
+	// 5. Agents with project owner access can also toggle settings (WP-2798 #7848),
+	// and the change is recorded in the audit log with agent attribution.
+	s.asAgent()
+	out = s.wp("settings", "set", "pr_overlap_reconcile", "on", "-p", key)
+	if !strings.Contains(out, "PR overlap reconciliation is on for "+key) || !strings.Contains(out, "rechecked") {
+		t.Errorf("agent set pr_overlap_reconcile on: %s", out)
+	}
+	out = s.wp("settings", "set", "agent_instructions", "off", "-p", key)
+	if !strings.Contains(out, "Agent instructions are off for "+key) {
+		t.Errorf("set agent_instructions off: %s", out)
+	}
+	// Legacy `wp instruction delivery on` continues to work.
+	s.wp("instruction", "delivery", "on", "-p", key)
+	if out = s.wp("settings", "get", "agent_instructions", "-p", key); !strings.Contains(out, "agent_instructions = on (default)") {
+		t.Errorf("agent_instructions after legacy delivery on: %s", out)
+	}
+
+	// Verify clearable string setting (set + clear with no value).
+	s.asHuman()
+	s.wp("settings", "set", "dev_env_url", "https://{name}.dev.example.com", "-p", key)
+	if out = s.wp("settings", "get", "dev_env_url", "-p", key); !strings.Contains(out, "https://{name}.dev.example.com") {
+		t.Errorf("dev_env_url set: %s", out)
+	}
+	s.wp("settings", "set", "dev_env_url", "-p", key)
+	if out = s.wp("settings", "get", "dev_env_url", "-p", key); !strings.Contains(out, "dev_env_url = - (default)") {
+		t.Errorf("dev_env_url cleared: %s", out)
+	}
+
+	// Verify audit entries were recorded via the server's audit log.
+	auditPage, err := s.svc.ListAudit(context.Background(), s.me, core.AuditQuery{
+		Project:  key,
+		Category: core.AuditSettings,
+		Limit:    50,
+	})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	var details []string
+	var sawAgentAudit bool
+	for _, r := range auditPage.Entries {
+		if r.Action == "project.settings" {
+			details = append(details, r.Detail)
+			if r.Agent != "" && strings.Contains(r.Detail, "pr_overlap_reconcile: off -> on") {
+				sawAgentAudit = true
+			}
+		}
+	}
+	if !sawAgentAudit {
+		t.Errorf("expected agent-attributed audit entry for pr_overlap_reconcile: off -> on; entries: %+v", auditPage.Entries)
+	}
+	joined := strings.Join(details, "\n")
+	for _, want := range []string{
+		"sprint_days: 14 -> 7",
+		"pr_overlap_reconcile: on -> off",
+		"pr_overlap_reconcile: off -> on",
+		"agent_instructions: on -> off",
+		"agent_instructions: off -> on",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("audit log missing %q; got:\n%s", want, joined)
+		}
+	}
+
+	// Verify status-name lookup and stalled_jobs partial JSON overlay, trailing
+	// garbage rejection, and reset.
+	out = s.wp("settings", "set", "default_status_id", "Done", "-p", key)
+	if !strings.Contains(out, "Done") {
+		t.Errorf("set default_status_id by name: %s", out)
+	}
+	out = s.wp("settings", "set", "stalled_jobs", `{"min_age":20}`, "-p", key)
+	if !strings.Contains(out, `"min_age":20`) || !strings.Contains(out, `"quiet":15`) {
+		t.Errorf("partial stalled_jobs overlay should preserve default quiet=15: %s", out)
+	}
+	if errOut, code := s.run("settings", "set", "stalled_jobs", `{"min_age":20} trailing`, "-p", key); code != 2 || !strings.Contains(errOut, "no trailing") {
+		t.Errorf("trailing JSON garbage should fail with exit 2: code=%d out=%s", code, errOut)
+	}
+	s.wp("settings", "set", "stalled_jobs", "default", "-p", key)
+	if out = s.wp("settings", "get", "stalled_jobs", "-p", key); !strings.Contains(out, "(inherited) (default)") {
+		t.Errorf("get stalled_jobs after reset: %s", out)
+	}
+
+	// Reject NaN/Inf for default_points as usage errors.
+	if errOut, code := s.run("settings", "set", "default_points", "NaN", "-p", key); code != 2 || !strings.Contains(errOut, "default_points") {
+		t.Errorf("NaN default_points: code=%d out=%s", code, errOut)
+	}
+
+	// Full value returned by `get` for long UTF-8 autopilot_prompt, while `ls` clips rune-safely.
+	longPrompt := strings.Repeat("é", 40) + " {next}"
+	s.wp("settings", "set", "autopilot_prompt", longPrompt, "-p", key)
+	if out = s.wp("settings", "get", "autopilot_prompt", "-p", key); !strings.Contains(out, longPrompt) {
+		t.Errorf("get autopilot_prompt should not truncate: %q", out)
+	}
+	s.wp("settings", "set", "autopilot_prompt", "-p", key)
+
+	// Reject -p on local CLI keys for both get and set.
+	if errOut, code := s.run("settings", "get", "server", "-p", key); code != 2 || !strings.Contains(errOut, "local CLI setting") {
+		t.Errorf("get server -p should be refused: code=%d out=%s", code, errOut)
+	}
+
+	// 6. Local CLI settings work through both `wp settings` and `wp settings cli` (and `wp config`).
+	s.wp("settings", "set", "project", key)
+	if out = s.wp("settings", "get", "project"); strings.TrimSpace(out) != key {
+		t.Errorf("settings get project = %q, want %q", out, key)
+	}
+	if out = s.wp("settings", "cli", "get", "project"); strings.TrimSpace(out) != key {
+		t.Errorf("settings cli get project = %q, want %q", out, key)
+	}
+	if out = s.wp("config", "get", "project"); strings.TrimSpace(out) != key {
+		t.Errorf("config get project = %q, want %q", out, key)
+	}
+	// Clear local CLI project setting.
+	s.wp("settings", "set", "project")
+	if out = s.wp("settings", "cli", "--json"); !strings.Contains(out, `"project": ""`) {
+		t.Errorf("settings cli --json after clear: %s", out)
+	}
+}

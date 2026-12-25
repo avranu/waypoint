@@ -954,8 +954,9 @@ func detectHarness(getenv func(string) string) string {
 
 var configCmd = &command{
 	name: "config", group: "Setup", args: "[get KEY | set KEY [VALUE]]",
-	summary: "show or change settings",
-	about: `Settings live in config.json in your config directory (WAYPOINT_CONFIG_DIR).
+	summary: "local CLI settings (same as wp settings cli)",
+	about: `Local CLI settings live in config.json in your config directory (WAYPOINT_CONFIG_DIR).
+For project settings (or both together), use "wp settings".
 Keys:
   server   the Waypoint URL (changing it forgets the token)
   token    the API token (wp auth login sets it)
@@ -969,8 +970,8 @@ No arguments shows them all.`,
 
 func init() {
 	configCmd.subs = []*command{
-		{name: "get", args: "KEY", summary: "print one setting", examples: []string{"wp config get project"}, run: configGet},
-		{name: "set", args: "KEY [VALUE]", summary: "change a setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus-5-5"}, run: configSet},
+		{name: "get", args: "KEY", summary: "print one local CLI setting", examples: []string{"wp config get project"}, run: configGet},
+		{name: "set", args: "KEY [VALUE]", summary: "change a local CLI setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus-5-5"}, run: configSet},
 		{name: "server", args: "URL", summary: "set the server (same as set server URL)", examples: []string{"wp config server https://waypoint.example.com"}, hidden: true,
 			run: func(c *cli, args []string) error { return configSet(c, append([]string{"server"}, args...)) }},
 		{name: "doctor", summary: "the same as wp setup doctor", hidden: true, run: setupDoctorCmd.run},
@@ -985,6 +986,9 @@ func configShow(c *cli, args []string) error {
 	}
 	if len(pos) > 0 {
 		return c.usage("no config command %q", pos[0])
+	}
+	if c.asJSON {
+		return c.emitValue(c.cliConfigPayload())
 	}
 	fmt.Fprintf(c.out, "config: %s\n", filepath.Join(c.dir, "config.json"))
 	fmt.Fprintf(c.out, "server:  %s\n", orDash(c.server()))
@@ -1002,12 +1006,7 @@ func configGet(c *cli, args []string) error {
 	if len(pos) != 1 {
 		return c.usage("expected one KEY: %s", strings.Join(configKeys, ", "))
 	}
-	v, err := c.getConfig(pos[0])
-	if err != nil {
-		return err
-	}
-	c.println(v)
-	return nil
+	return c.emitCLIGet(pos[0])
 }
 
 func configSet(c *cli, args []string) error {
@@ -1040,6 +1039,7 @@ func (c *cli) getConfig(key string) (string, error) {
 
 func (c *cli) setConfig(key, value string) error {
 	value = strings.TrimSpace(value)
+	tokenCleared := false
 	switch key {
 	case "server":
 		value = strings.TrimRight(value, "/")
@@ -1048,7 +1048,7 @@ func (c *cli) setConfig(key, value string) error {
 		}
 		if value != c.cfg.Server && c.cfg.Token != "" {
 			c.cfg.Token = ""
-			defer c.println("Forgot the token for the old server; run wp auth login.")
+			tokenCleared = true
 		}
 		c.cfg.Server = value
 	case "token":
@@ -1063,10 +1063,23 @@ func (c *cli) setConfig(key, value string) error {
 	if err := c.saveConfig(); err != nil {
 		return err
 	}
+	shown := value
 	if key == "token" {
-		value = maskToken(value)
+		shown = maskToken(value)
 	}
-	fmt.Fprintf(c.out, "%s = %s\n", key, orDash(value))
+	if c.asJSON {
+		return c.emitValue(map[string]any{
+			"scope":         "cli",
+			"key":           key,
+			"value":         shown,
+			"token_cleared": tokenCleared,
+			"config_path":   filepath.Join(c.dir, "config.json"),
+		})
+	}
+	fmt.Fprintf(c.out, "%s = %s\n", key, orDash(shown))
+	if tokenCleared {
+		c.println("Forgot the token for the old server; run wp auth login.")
+	}
 	return nil
 }
 

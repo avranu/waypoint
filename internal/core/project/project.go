@@ -794,18 +794,22 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 	}
 	sets, args := []string{}, []any{}
 	var agentsPaused *bool
+	var settingsDiff []string
 	autoEstimateOn := false
+	targetName, targetKey := p.Name, p.Key
 	if in.Name != nil {
 		if strings.TrimSpace(*in.Name) == "" {
 			return nil, kernel.Invalid("project name is required")
 		}
-		sets, args = append(sets, "name = ?"), append(args, strings.TrimSpace(*in.Name))
+		targetName = strings.TrimSpace(*in.Name)
+		sets, args = append(sets, "name = ?"), append(args, targetName)
 	}
 	if in.Key != nil && !strings.EqualFold(*in.Key, p.Key) {
 		k := strings.ToUpper(strings.TrimSpace(*in.Key))
 		if !keyRE.MatchString(k) {
 			return nil, kernel.Invalid("project key must be 2-10 capital letters or digits, starting with a letter")
 		}
+		targetKey = k
 		sets, args = append(sets, "key = ?"), append(args, k)
 	}
 	if in.Description != nil {
@@ -883,6 +887,7 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		if st.AgentsPaused != p.Settings.AgentsPaused {
 			agentsPaused = &st.AgentsPaused
 		}
+		settingsDiff = diffProjectSettings(p.Settings, st)
 		autoEstimateOn = st.AutoEstimate && !p.Settings.AutoEstimate
 	}
 	if len(sets) > 0 {
@@ -910,7 +915,21 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 						action, detail = "project.agents_paused", "agents take no new work here"
 					}
 					t.Audit(kernel.AuditEntry{Action: action, Category: kernel.AuditControl, ProjectID: p.ID, TargetType: "project",
-						TargetID: p.ID, Target: p.Name, Detail: detail})
+						TargetID: p.ID, Target: targetName, URL: "/p/" + targetKey + "/settings", Detail: detail})
+				}
+				if len(settingsDiff) > 0 {
+					for _, chunk := range chunkAuditDetails(settingsDiff, 280) {
+						t.Audit(kernel.AuditEntry{
+							Action:     "project.settings",
+							Category:   kernel.AuditSettings,
+							ProjectID:  p.ID,
+							TargetType: "project",
+							TargetID:   p.ID,
+							Target:     targetName,
+							URL:        "/p/" + targetKey + "/settings",
+							Detail:     chunk,
+						})
+					}
 				}
 			}
 			return err
@@ -920,6 +939,127 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		}
 	}
 	return s.GetProject(ctx, actor, kernel.Itoa64(p.ID))
+}
+
+func onOff(v bool) string {
+	if v {
+		return "on"
+	}
+	return "off"
+}
+
+func stallPolicyEqual(a, b *StallPolicy) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// diffProjectSettings returns human-readable transitions for each Settings
+// field that changed, excluding AgentsPaused (audited separately under
+// AuditControl as project.agents_paused / project.agents_resumed).
+func diffProjectSettings(old, next Settings) []string {
+	var out []string
+	if old.Mode != next.Mode {
+		out = append(out, "mode: "+old.Mode+" -> "+next.Mode)
+	}
+	if old.SprintDays != next.SprintDays {
+		out = append(out, "sprint_days: "+strconv.Itoa(old.SprintDays)+" -> "+strconv.Itoa(next.SprintDays))
+	}
+	if old.VelocityWeeks != next.VelocityWeeks {
+		out = append(out, "velocity_weeks: "+strconv.Itoa(old.VelocityWeeks)+" -> "+strconv.Itoa(next.VelocityWeeks))
+	}
+	if old.DefaultPoints != next.DefaultPoints {
+		out = append(out, "default_points: "+strconv.FormatFloat(old.DefaultPoints, 'f', -1, 64)+" -> "+strconv.FormatFloat(next.DefaultPoints, 'f', -1, 64))
+	}
+	if old.DoneVisibleDays != next.DoneVisibleDays {
+		out = append(out, "done_visible_days: "+strconv.Itoa(old.DoneVisibleDays)+" -> "+strconv.Itoa(next.DoneVisibleDays))
+	}
+	if old.DefaultStatusID != next.DefaultStatusID {
+		out = append(out, "default_status_id: "+strconv.FormatInt(old.DefaultStatusID, 10)+" -> "+strconv.FormatInt(next.DefaultStatusID, 10))
+	}
+	addBool := func(name string, prev, cur bool) {
+		if prev != cur {
+			out = append(out, name+": "+onOff(prev)+" -> "+onOff(cur))
+		}
+	}
+	addBool("auto_estimate", old.AutoEstimate, next.AutoEstimate)
+	addBool("auto_title", old.AutoTitle, next.AutoTitle)
+	addBool("auto_prep", old.AutoPrep, next.AutoPrep)
+	addBool("auto_relate", old.AutoRelate, next.AutoRelate)
+	addBool("audit_prs", old.AuditPRs, next.AuditPRs)
+	addBool("ci_runners", old.CIRunners, next.CIRunners)
+	addBool("shared_setup", !old.NoSharedSetup, !next.NoSharedSetup)
+	addBool("agent_instructions", !old.NoAgentInstructions, !next.NoAgentInstructions)
+	addBool("recurring_checks", !old.NoRecurringChecks, !next.NoRecurringChecks)
+	addBool("pr_overlap_reconcile", !old.NoPROverlapReconcile, !next.NoPROverlapReconcile)
+	if old.DevEnvURL != next.DevEnvURL {
+		if next.DevEnvURL == "" {
+			out = append(out, "dev_env_url: cleared")
+		} else {
+			out = append(out, "dev_env_url: "+clipRunes(next.DevEnvURL, 80))
+		}
+	}
+	if old.AutopilotPrompt != next.AutopilotPrompt {
+		if next.AutopilotPrompt == "" {
+			out = append(out, "autopilot_prompt: cleared")
+		} else {
+			out = append(out, "autopilot_prompt: updated")
+		}
+	}
+	if old.AutopilotDone != next.AutopilotDone {
+		if next.AutopilotDone == "" {
+			out = append(out, "autopilot_done: cleared")
+		} else {
+			out = append(out, "autopilot_done: updated")
+		}
+	}
+	if !stallPolicyEqual(old.StalledJobs, next.StalledJobs) {
+		if next.StalledJobs == nil {
+			out = append(out, "stalled_jobs: cleared")
+		} else {
+			out = append(out, "stalled_jobs: updated")
+		}
+	}
+	return out
+}
+
+func clipRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}
+
+// chunkAuditDetails packs diff items into comma-separated strings each at most
+// maxRunes long so kernel.Tx.Audit's 300-rune excerpt limit never silently
+// drops later changed settings.
+func chunkAuditDetails(items []string, maxRunes int) []string {
+	var chunks []string
+	var cur strings.Builder
+	curRunes := 0
+	for _, it := range items {
+		itRunes := len([]rune(it))
+		if curRunes > 0 && curRunes+2+itRunes > maxRunes {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+			curRunes = 0
+		}
+		if curRunes > 0 {
+			cur.WriteString(", ")
+			curRunes += 2
+		}
+		cur.WriteString(it)
+		curRunes += itRunes
+	}
+	if curRunes > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
 }
 
 // DeleteProject permanently removes a project and its issues (owner only).

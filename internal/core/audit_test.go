@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -275,5 +276,86 @@ func TestAuditSkipsAutomations(t *testing.T) {
 	got := e.audit(e.admin, AuditQuery{})
 	if len(got.Entries) != 1 || got.Entries[0].User != nil || got.Entries[0].Actor != "robin" {
 		t.Errorf("forge entry = %+v", got.Entries)
+	}
+}
+
+func TestAuditRecordsProjectSettingsChanges(t *testing.T) {
+	e := newEnv(t)
+	sam := e.user("sam", false)
+	p := e.project(e.admin, "OverlapAudit", "")
+	if err := e.s.SetMember(e.ctx, e.admin, p.Key, "sam", "editor"); err != nil {
+		t.Fatal(err)
+	}
+
+	patch := func(actor *Actor, body string) error {
+		var in ProjectInput
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.s.UpdateProject(e.ctx, actor, p.Key, in)
+		return err
+	}
+
+	// Non-owner is rejected and writes no audit entry.
+	if err := patch(sam, `{"settings":{"no_pr_overlap_reconcile":true}}`); err == nil {
+		t.Fatal("editor updated project settings, expected forbidden")
+	}
+
+	// Turning PR overlap reconcile off writes a project.settings audit entry.
+	if err := patch(e.admin, `{"settings":{"no_pr_overlap_reconcile":true}}`); err != nil {
+		t.Fatal(err)
+	}
+	// No-op repeat writes no additional audit entry.
+	if err := patch(e.admin, `{"settings":{"no_pr_overlap_reconcile":true}}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent acting through an owner's token can also change settings and is audited.
+	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "agent-owner", Agent: "google/gemini-4-neon"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentActor, err := e.s.TokenActor(e.ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := patch(agentActor, `{"settings":{"no_pr_overlap_reconcile":false,"sprint_days":7,"agents_paused":true}}`); err != nil {
+		t.Fatal(err)
+	}
+
+	got := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings})
+	if len(got.Entries) != 2 {
+		t.Fatalf("settings audit count = %d, want 2: %+v", len(got.Entries), got.Entries)
+	}
+	// Newest first: agentActor's update, then admin's update.
+	newest := got.Entries[0]
+	if newest.Action != "project.settings" || newest.Agent != "google/gemini-4-neon" || newest.URL != "/p/"+p.Key+"/settings" ||
+		!strings.Contains(newest.Detail, "sprint_days: 14 -> 7") || !strings.Contains(newest.Detail, "pr_overlap_reconcile: off -> on") {
+		t.Errorf("newest settings audit = %+v", newest)
+	}
+	older := got.Entries[1]
+	if older.Action != "project.settings" || older.Agent != "" || older.Detail != "pr_overlap_reconcile: on -> off" || older.Target != p.Name {
+		t.Errorf("older settings audit = %+v", older)
+	}
+
+	// agents_paused still writes its dedicated control audit entry.
+	ctrl := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditControl})
+	if len(ctrl.Entries) != 1 || ctrl.Entries[0].Action != "project.agents_paused" || ctrl.Entries[0].Agent != "google/gemini-4-neon" {
+		t.Errorf("control audit = %+v", ctrl.Entries)
+	}
+
+	// Changing many settings at once chunks audit details so later fields like
+	// pr_overlap_reconcile are never silently truncated past 300 runes.
+	many := `{"settings":{"mode":"sprints","sprint_days":21,"velocity_weeks":8,"default_points":5,"done_visible_days":30,"auto_estimate":true,"auto_title":false,"auto_prep":false,"auto_relate":true,"audit_prs":true,"ci_runners":true,"no_shared_setup":true,"no_agent_instructions":true,"no_recurring_checks":true,"no_pr_overlap_reconcile":true}}`
+	if err := patch(e.admin, many); err != nil {
+		t.Fatal(err)
+	}
+	allSettingsAudit := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 20})
+	var combined strings.Builder
+	for _, entry := range allSettingsAudit.Entries {
+		combined.WriteString(entry.Detail + "\n")
+	}
+	if !strings.Contains(combined.String(), "pr_overlap_reconcile: on -> off") || !strings.Contains(combined.String(), "mode: kanban -> sprints") {
+		t.Errorf("multi-setting audit lost transitions:\n%s", combined.String())
 	}
 }

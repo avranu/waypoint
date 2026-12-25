@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"strconv"
@@ -315,7 +316,7 @@ func (p *Settings) validate() error {
 		return kernel.Invalid("velocity window must be 1-52 weeks")
 	case p.DoneVisibleDays < 0 || p.DoneVisibleDays > 365:
 		return kernel.Invalid("done issues can stay visible for 1-365 days")
-	case p.DefaultPoints < 0 || p.DefaultPoints > 1000:
+	case math.IsNaN(p.DefaultPoints) || math.IsInf(p.DefaultPoints, 0) || p.DefaultPoints < 0 || p.DefaultPoints > 1000:
 		return kernel.Invalid("default points must be 0-1000")
 	}
 	for _, part := range []struct {
