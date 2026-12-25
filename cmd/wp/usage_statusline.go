@@ -153,8 +153,119 @@ func cmdStatusline(c *cli, args []string) error {
 	return nil
 }
 
+type statusPostedSig struct {
+	Session     string  `json:"session"`
+	TotalTokens int64   `json:"total_tokens"`
+	CtxTokens   int64   `json:"ctx_tokens"`
+	FivePct     float64 `json:"five_pct"`
+	FiveReset   int64   `json:"five_reset"`
+	SevenPct    float64 `json:"seven_pct"`
+	SevenReset  int64   `json:"seven_reset"`
+	UpdatedAt   int64   `json:"updated_at,omitempty"`
+}
+
+func (s statusPostedSig) sameState(other statusPostedSig) bool {
+	return s.Session == other.Session &&
+		s.TotalTokens == other.TotalTokens &&
+		s.CtxTokens == other.CtxTokens &&
+		s.FivePct == other.FivePct &&
+		s.FiveReset == other.FiveReset &&
+		s.SevenPct == other.SevenPct &&
+		s.SevenReset == other.SevenReset
+}
+
+const statusPostedMaxSessions = 32
+
+func makeStatusPostedSig(info *statusInfo) statusPostedSig {
+	sig := statusPostedSig{
+		Session:     info.SessionID,
+		TotalTokens: info.Context.Total,
+		CtxTokens:   info.contextTokens(),
+	}
+	if info.Rate != nil {
+		if w := info.Rate.Five; w != nil && w.Used != nil {
+			sig.FivePct = *w.Used
+			sig.FiveReset = resetMS(w.ResetsAt)
+		}
+		if w := info.Rate.Seven; w != nil && w.Used != nil {
+			sig.SevenPct = *w.Used
+			sig.SevenReset = resetMS(w.ResetsAt)
+		}
+	}
+	return sig
+}
+
+func statusHasActivityCounter(info *statusInfo) bool {
+	return info.SessionID != "" && (info.Context.Total > 0 || info.contextTokens() > 0)
+}
+
+func readStatusPostedMap(dir string) map[string]statusPostedSig {
+	if dir == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "statusline.posted")) // #nosec G304 -- wp state dir
+	if err != nil {
+		return nil
+	}
+	var m map[string]statusPostedSig
+	if json.Unmarshal(raw, &m) == nil && m != nil {
+		return m
+	}
+	return nil
+}
+
+func recordStatusPostedSig(dir string, sig statusPostedSig) {
+	if dir == "" || sig.Session == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	m := readStatusPostedMap(dir)
+	if m == nil {
+		m = map[string]statusPostedSig{}
+	}
+	sig.UpdatedAt = time.Now().UnixMilli()
+	m[sig.Session] = sig
+	for len(m) > statusPostedMaxSessions {
+		var oldestKey string
+		var oldestAt int64
+		for k, v := range m {
+			if oldestKey == "" || v.UpdatedAt < oldestAt {
+				oldestKey, oldestAt = k, v.UpdatedAt
+			}
+		}
+		delete(m, oldestKey)
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "statusline.posted.*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	_ = os.Chmod(tmpName, 0o600)
+	if err := os.Rename(tmpName, filepath.Join(dir, "statusline.posted")); err != nil {
+		_ = os.Remove(tmpName)
+	}
+}
+
 // maybePostStatus hands the report to a detached process when a minute has
 // passed since the last one: the status line itself never waits for it.
+// An idle session whose cumulative token counts and rate_limits have not moved
+// since its last successful post is skipped so it cannot fabricate fresh
+// quota_sampled_at readings while sitting open in a terminal (WP-2683).
 func maybePostStatus(c *cli, payload []byte, info *statusInfo) {
 	if info.Rate == nil || (info.Rate.Five == nil && info.Rate.Seven == nil) || c.server() == "" || c.token() == "" || len(payload) > 1<<16 {
 		return
@@ -165,6 +276,16 @@ func maybePostStatus(c *cli, payload []byte, info *statusInfo) {
 	}
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return
+	}
+	if statusHasActivityCounter(info) {
+		if m := readStatusPostedMap(c.dir); m != nil {
+			if prev, ok := m[info.SessionID]; ok && prev.sameState(makeStatusPostedSig(info)) {
+				// Refresh stamp so repeated idle renders within statusPostEvery
+				// short-circuit on os.Stat without re-reading statusline.posted.
+				_ = os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0o600)
+				return
+			}
+		}
 	}
 	if err := os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0o600); err != nil {
 		return
@@ -184,6 +305,9 @@ func statusPost(c *cli, payload []byte) {
 		return
 	}
 	body := map[string]any{"machine": machineName(), "session": info.SessionID, "model": usageOr(info.modelID(), info.modelName())}
+	if acct := claudeAccountUUID(""); acct != "" {
+		body["account"] = acct
+	}
 	for name, w := range map[string]*statusWindow{"five_hour": info.Rate.Five, "seven_day": info.Rate.Seven} {
 		if w == nil || w.Used == nil {
 			continue
@@ -201,7 +325,9 @@ func statusPost(c *cli, payload []byte) {
 	was := c.hookTimeout
 	c.hookTimeout = statusPostWait
 	defer func() { c.hookTimeout = was }()
-	_, _ = c.call("POST", "/api/v1/usage/quota", body)
+	if _, err := c.call("POST", "/api/v1/usage/quota", body); err == nil && statusHasActivityCounter(&info) {
+		recordStatusPostedSig(c.dir, makeStatusPostedSig(&info))
+	}
 }
 
 // contextTokens is the context the session's last call carried, 0 when

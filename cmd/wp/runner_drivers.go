@@ -975,6 +975,7 @@ type claudeEvent struct {
 		CacheWrite1hTokens       int64   `json:"cacheCreationEphemeral1hInputTokens"`
 		CostUSD                  float64 `json:"costUSD"`
 	} `json:"modelUsage"`
+	RateLimitInfo *claudeRateLimitInfo `json:"rate_limit_info"`
 }
 
 // errCLIError marks an error explicitly reported by a CLI's own structured
@@ -1130,9 +1131,11 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--tools", claudeEditTools, "--permission-mode", "acceptEdits")
 	}
 	var res *claudeEvent
+	var quotaFive, quotaSeven *core.QuotaWindow
 	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}
 	d.servedModel = func() string { return claudePrimaryServedModel(res, in.Model) }
 	d.modelUsage = func() map[string]map[string]any { return claudeModelUsageMap(res) }
+	d.quota = func() (*core.QuotaWindow, *core.QuotaWindow) { return quotaFive, quotaSeven }
 	d.line = func(line []byte, out *logSink) {
 		var ev claudeEvent
 		if json.Unmarshal(line, &ev) != nil {
@@ -1143,6 +1146,14 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			d.sessionID = ev.SessionID
 		}
 		switch ev.Type {
+		case "rate_limit_event":
+			f5, f7 := parseClaudeRateLimitEvent(ev.RateLimitInfo)
+			if f5 != nil {
+				quotaFive = f5
+			}
+			if f7 != nil {
+				quotaSeven = f7
+			}
 		case "assistant":
 			if len(ev.Message.Content) > 0 && ev.Message.Model != "<synthetic>" {
 				d.spoke = true

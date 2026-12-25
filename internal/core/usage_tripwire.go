@@ -26,7 +26,7 @@ const (
 // the week rose over the last hour and, when that reaches the person's
 // threshold and none was reported in the last hour, emits EvQuotaJump. A
 // reset gives nothing back and a reading from before one is no rise.
-func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid, at int64, resetsAt int64) error {
+func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid int64, account string, at int64, resetsAt int64) error {
 	u, err := s.userByID(ctx, s.db.R, uid)
 	if err != nil {
 		return nil
@@ -39,14 +39,14 @@ func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid, at int64, rese
 	// then says whether it is one, or a reading from before an older reset.
 	rise, lowAt := 0.0, at
 	for _, back := range []time.Duration{24 * time.Hour, quotaWeek} {
-		lines, err := quotaLines(ctx, t, uid, "seven_day", at-back.Milliseconds(), at+1)
+		lines, err := quotaLinesForAccount(ctx, t, uid, QuotaPoolClaude, account, "seven_day", at-back.Milliseconds(), at+1)
 		// The alert is best effort: a failed read skips it rather than
 		// failing the reading being stored.
 		if err != nil || len(lines) == 0 {
 			return nil
 		}
-		l := lines[len(lines)-1]
-		if max(l.Reset-resetsAt, resetsAt-l.Reset) > time.Hour.Milliseconds() {
+		_, l := pickAccountCurrentLine(lines, at)
+		if l == nil || max(l.Reset-resetsAt, resetsAt-l.Reset) > time.Hour.Milliseconds() {
 			return nil
 		}
 		rise, lowAt = 0.0, at

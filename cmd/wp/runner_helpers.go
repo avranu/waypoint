@@ -2250,7 +2250,7 @@ func (e *helperEnv) claudeRunModelMetrics(parent context.Context, model, prompt,
 	cmd.Stdin = strings.NewReader(drv.stdin)
 	lw := &lineWriter{fn: func(l []byte) {
 		trace.observe(l)
-		if bytes.Contains(l, []byte(`"type":"result"`)) || bytes.Contains(l, []byte(`"type":"system"`)) {
+		if bytes.Contains(l, []byte(`"type":"result"`)) || bytes.Contains(l, []byte(`"type":"system"`)) || bytes.Contains(l, []byte(`"type":"rate_limit_event"`)) {
 			drv.line(l, sink)
 		}
 	}}
@@ -2261,6 +2261,15 @@ func (e *helperEnv) claudeRunModelMetrics(parent context.Context, model, prompt,
 	lw.flush()
 	if drv.sessionID != "" {
 		e.noteSession(drv.sessionID)
+	}
+	if e.p != nil && e.p.c != nil && e.p.c.server() != "" && e.p.c.token() != "" && drv.quota != nil {
+		if f5, f7 := drv.quota(); f5 != nil || f7 != nil {
+			dir := claudeDir(e.p.opts.UsageDir)
+			sessID := drv.sessionID
+			cliClient := e.p.c
+			bg := context.WithoutCancel(parent)
+			go postClaudeRunnerQuota(bg, cliClient, dir, sessID, model, f5, f7)
+		}
 	}
 	if ctx.Err() != nil {
 		if errors.Is(parent.Err(), context.Canceled) {

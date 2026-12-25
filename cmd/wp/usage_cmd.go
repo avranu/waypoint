@@ -75,6 +75,7 @@ func cmdUsageSync(c *cli, args []string) error {
 	}
 	res, err := usageSync(c, o)
 	if !*dry {
+		syncClaudeQuota(context.Background(), c, o.Dir, 0)
 		syncAntigravityQuota(context.Background(), c, 0)
 		syncCursorQuota(context.Background(), c, 0)
 	}
@@ -103,6 +104,11 @@ func usageHook(c *cli, stdin io.Reader, dir string) {
 	}
 	if tp := usageOr(in.TranscriptPath, in.AgyTranscript); tp != "" && strings.HasSuffix(tp, ".jsonl") {
 		_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir, Files: []string{tp}})
+	}
+	if in.SessionID != "" || in.TranscriptPath != "" {
+		hctx, hcancel := context.WithTimeout(context.Background(), claudeRunnerQuotaTimeout)
+		syncClaudeQuota(hctx, c, dir, claudeQuotaHookEvery)
+		hcancel()
 	}
 	// Antigravity's quota doesn't hang on its transcript: a hook with no
 	// .jsonl path still refreshes the pools (throttled).

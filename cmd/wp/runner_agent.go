@@ -68,6 +68,7 @@ type cliDriver struct {
 	close       func()
 	servedModel func() string
 	modelUsage  func() map[string]map[string]any
+	quota       func() (fiveHour, sevenDay *core.QuotaWindow)
 }
 
 // setServedModel records the model that answered in a job's result. Only
@@ -358,6 +359,34 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 	}
 	if errLines != nil {
 		errLines.flush()
+	}
+	if in.CLI == "claude" && p.c != nil && p.c.server() != "" && p.c.token() != "" {
+		dir := claudeDir(p.opts.UsageDir)
+		var f5, f7 *core.QuotaWindow
+		if drv.quota != nil {
+			f5, f7 = drv.quota()
+		}
+		model := in.Model
+		if drv.servedModel != nil {
+			if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
+				model = sm
+			}
+		}
+		sessID := drv.sessionID
+		cliClient := p.c
+		bg := context.WithoutCancel(ctx)
+		// Best-effort async quota upload so runner job completion never blocks
+		// on a slow server; skip cache sync if stream-json already gave both windows.
+		go func() {
+			qctx, qcancel := context.WithTimeout(bg, claudeRunnerQuotaTimeout)
+			defer qcancel()
+			if f5 != nil || f7 != nil {
+				postClaudeRunnerQuota(qctx, cliClient, dir, sessID, model, f5, f7)
+			}
+			if f5 == nil || f7 == nil {
+				syncClaudeQuota(qctx, cliClient, dir, 0)
+			}
+		}()
 	}
 	attachJobTelemetry := func(res map[string]any) {
 		if drv.calls != nil {
