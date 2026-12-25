@@ -73,6 +73,7 @@ import type { AgentFileContent, AgentSetup } from './agent-setup'
 import type { EmailSettings } from './email'
 import type { ShipReply } from './ship-reply'
 import type { AuditModelSettings } from './code-audits'
+import type { JobEscalationSettings } from './runners'
 import type { AutopilotText } from './autopilot-text'
 import type { StallPolicies } from './stalled-jobs'
 import type { SandboxChange, SandboxKey, SandboxMachine, SandboxPolicy } from './sandbox'
@@ -457,6 +458,12 @@ export const q = {
       queryKey: ['admin', 'audit-models'],
       queryFn: () => api.get<AuditModelSettings>('/admin/audit-models'),
     }),
+  /** Admins: runtime claim-time escalation for complex Claude runner jobs. */
+  jobEscalation: () =>
+    queryOptions({
+      queryKey: ['admin', 'job-escalation'],
+      queryFn: () => api.get<JobEscalationSettings>('/admin/job-escalation'),
+    }),
   /** Autopilot's wording for every project (WP-308). */
   autopilotText: () =>
     queryOptions({
@@ -475,6 +482,19 @@ export const q = {
     queryOptions({
       queryKey: ['autopilot', 'models'],
       queryFn: () => api.get<AutopilotModelOptions>('/autopilot/models'),
+      staleTime: 5 * MIN,
+    }),
+  /** Live discovered models (T3, CLI, gateway) and current family aliases (WP-2677). */
+  modelCatalog: () =>
+    queryOptions({
+      queryKey: ['models', 'catalog'],
+      queryFn: () =>
+        api.get<{
+          aliases: Record<string, string>
+          t3: { provider: string; model_id: string; label?: string; default?: boolean }[]
+          cli: { provider: string; model_id: string; label?: string; default?: boolean }[]
+          gateway: { provider: string; model_id: string; label?: string; free?: boolean }[]
+        }>('/models/catalog'),
       staleTime: 5 * MIN,
     }),
   /** Autopilot's wording as a project uses it, with what it inherits. */

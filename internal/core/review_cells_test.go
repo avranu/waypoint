@@ -63,7 +63,7 @@ func (e *loopEnv) prBodies() string {
 func (e *loopEnv) shipChecked1(round int64, found ...string) {
 	e.t.Helper()
 	e.mark(round, "rejected")
-	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 		e.t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for the check of my marks.")
@@ -112,7 +112,7 @@ func TestCheckAgreesAfterTheSessionEnded(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
 	e.mark(r1, "rejected")
-	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for the check of my marks.")

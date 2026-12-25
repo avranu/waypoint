@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -53,7 +54,7 @@ func (s *Service) protectedHandoff(ctx context.Context, b *Babysit, pr *PullRequ
 		wait += "; " + key + " asks a session to push it"
 		who = key + " asks a session to push it"
 	}
-	s.setState(ctx, b, pr, BabysitNeedsPerson, wait)
+	s.setNeedsPerson(ctx, b, pr, wait, needsperson.ReasonProtectedFilesHandoff, needsperson.SiteProtectedHandoff)
 	s.babysitTell(ctx, b, pr, "stuck@"+pr.HeadSHA, fmt.Sprintf("%s#%d: babysitting round %d's fix changes protected files (%s), which rounds may not push (WP-D14); still %s on %s. %s: on branch %s, `wp pr todo %d`, fix, push. Waypoint carries on from the push.",
 		pr.Repo, pr.Number, r.N, files, what, short(pr.HeadSHA), who, pr.HeadRef, pr.Number))
 }
