@@ -70,12 +70,44 @@ func (p *runnerProc) pushMoved(ctx context.Context, run *jobRun, bare, work stri
 		_, _ = p.gitIn(ctx, work, nil, env, "rebase", "--abort")
 		return fmt.Errorf("%s moved while the round ran and its commits don't rebase onto the new tip: %v", in.Branch, err)
 	}
+	heldPatch, _ := result["held_patch"].(string)
 	revs, err := p.git(ctx, work, "rev-list", "--reverse", rebaseOnto+"..HEAD")
 	if err != nil {
 		return err
 	}
 	commits := strings.Fields(revs)
 	if len(commits) == 0 {
+		if heldPatch != "" {
+			// A held protected-file patch was computed against rebaseFrom
+			// (which includes targetParent). If we merged targetParent onto
+			// tip (rebaseOnto != tip), push rebaseOnto as long as heldPatch
+			// still applies cleanly to it so execPatch can apply heldPatch on
+			// the forge tip. Otherwise verify heldPatch still applies to tip.
+			if _, aerr := p.gitIn(ctx, work, []byte(heldPatch), nil, "apply", "--check", "--binary", "-"); aerr != nil {
+				return fmt.Errorf("%s moved while the round ran and the held protected-file change no longer applies cleanly: %v", in.Branch, aerr)
+			}
+			if rebaseOnto != tip {
+				if _, perr := p.gitIn(ctx, work, nil, env, "push", "origin", ref+":"+ref); perr != nil {
+					return perr
+				}
+				result["commits"], result["files"], result["commit"], result["rebased"] = []string{rebaseOnto}, []string{}, rebaseOnto, true
+				if mergedBaseIntoTip != "" {
+					result["pre_round_merged"] = mergedBaseIntoTip
+				}
+				delete(result, "diff")
+				if v, ok := result["pre_push"].(string); ok {
+					result["pre_push"] = "not run on the pushed commits: they were rebased onto the moved branch after it (it had " + v + ")"
+				}
+				return nil
+			}
+			result["commits"], result["files"], result["rebased"] = []string{}, []string{}, true
+			delete(result, "commit")
+			delete(result, "diff")
+			delete(result, "own_files")
+			delete(result, "lines")
+			delete(result, "pre_round_merged")
+			return errOnBranch
+		}
 		// The rebase dropped every commit: the new tip has them, or the
 		// same changes. Reset back to tip so we don't leave a merge-only HEAD.
 		if rebaseOnto != tip {
@@ -102,7 +134,14 @@ func (p *runnerProc) pushMoved(ctx context.Context, run *jobRun, bare, work stri
 	if mergedBaseIntoTip != "" {
 		result["pre_round_merged"] = mergedBaseIntoTip
 	}
-	if in.MergeTarget && in.Target != "" && in.Target != in.Branch && bare != "" {
+	if heldPatch != "" {
+		// Do not merge a newer Target commit after holdProtected computed
+		// held_patch, and verify held_patch still applies cleanly onto the
+		// rebased HEAD before pushing.
+		if _, aerr := p.gitIn(ctx, work, []byte(heldPatch), nil, "apply", "--check", "--binary", "-"); aerr != nil {
+			return fmt.Errorf("%s moved while the round ran and the held protected-file change no longer applies cleanly: %v", in.Branch, aerr)
+		}
+	} else if in.MergeTarget && in.Target != "" && in.Target != in.Branch && bare != "" {
 		if head, herr := p.git(ctx, work, "rev-parse", "HEAD"); herr == nil && head != "" {
 			merged, merr := p.mergeTargetCleanly(ctx, run, bare, work, env, in, head)
 			if merr != nil {

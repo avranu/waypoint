@@ -715,4 +715,35 @@ func TestPreflightShip_SkipBaseSyncForPrePRReviewRounds(t *testing.T) {
 	if preflight(h1) {
 		t.Fatalf("expected SkipBaseSync=false after ship_done=true")
 	}
+
+	// ShipBaseSync reports the same ExistingBase and SkipBaseSync without
+	// evaluating deterministic gates.
+	info, err := ae.s.ShipBaseSync(ae.ctx, ae.admin, ShipBaseSyncInput{
+		Project: ae.p.Key,
+		Repo:    "me/app",
+		Head:    branch,
+		HeadSHA: h1,
+	})
+	if err != nil {
+		t.Fatalf("ShipBaseSync: %v", err)
+	}
+	if info.SkipBaseSync {
+		t.Fatalf("expected ShipBaseSync.SkipBaseSync=false after ship_done=true")
+	}
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE work_log SET state = 'running', before_pr = ? WHERE id = ?`,
+		`{"repo":"me/app","branch":"`+branch+`","head_sha":"`+h1+`"}`, roundID); err != nil {
+		t.Fatal(err)
+	}
+	info, err = ae.s.ShipBaseSync(ae.ctx, ae.admin, ShipBaseSyncInput{
+		Project: ae.p.Key,
+		Repo:    "me/app",
+		Head:    branch,
+		HeadSHA: h1,
+	})
+	if err != nil {
+		t.Fatalf("ShipBaseSync running: %v", err)
+	}
+	if !info.SkipBaseSync {
+		t.Fatalf("expected ShipBaseSync.SkipBaseSync=true while review round is running")
+	}
 }

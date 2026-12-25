@@ -460,6 +460,7 @@ func (s *Service) hasPendingReviewRoundOnBranch(ctx context.Context, repo, branc
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) && readFault(err) {
 			s.log.WarnContext(ctx, "read pending review round before syncing branch", "repo", repo, "head", branch, "err", err)
+			return true
 		}
 		return false
 	}

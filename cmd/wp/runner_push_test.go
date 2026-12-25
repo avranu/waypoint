@@ -413,3 +413,234 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 		}
 	})
 }
+
+// When preparePreRoundBase cleanly merges Target before the agent runs and the
+// agent edits protected files, held_patch must always apply cleanly to the
+// branch as the round leaves it on the forge — both when the agent only edited
+// protected files (clean base merge pushed, held_patch contains only the
+// agent's own edit) and when a conflicted protected-file resolution holds the
+// entire round (held_all=true, nothing pushed, held_patch diffed from baseSHA).
+func TestRoundPreRoundBaseMergeWithHeldProtectedFiles(t *testing.T) {
+	t.Run("protected-only edit on pre-round merge pushes clean merge and held_patch applies in execPatch", func(t *testing.T) {
+		fakeCLI(t, "claude", `#!/bin/sh
+cat > /dev/null
+printf 'v2\nagent-fix\n' > .forgejo/workflows/ci.yml
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`)
+		remote := newGitRepo(t)
+		gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+		defBranch := gitOut(t, remote, "symbolic-ref", "--short", "HEAD")
+		if err := os.MkdirAll(filepath.Join(remote, ".forgejo", "workflows"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "add ci v1")
+		gitOut(t, remote, "branch", "feat")
+
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "main updates ci to v2")
+		mainTip := gitOut(t, remote, "rev-parse", defBranch)
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		o := p.execAgent(context.Background(), run, "agent", agentJob{
+			CLI: "claude", Prompt: "Fix workflow.", Repo: remote,
+			Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true,
+			ProtectPaths: []string{".forgejo/**"},
+			Push:         true, CommitMessage: "Fix workflow",
+		})
+		if o.State != "done" {
+			t.Fatalf("execAgent outcome = %+v\n%s", o, run.out.text())
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["pushed"] != true {
+			t.Fatalf("expected clean pre-round merge pushed, result=%v", res)
+		}
+		patch, _ := res["held_patch"].(string)
+		if patch == "" {
+			t.Fatalf("expected held_patch, result=%v", res)
+		}
+		if strings.Contains(patch, "-v1") || !strings.Contains(patch, "+agent-fix") {
+			t.Fatalf("held_patch should hold only agent's own edit on top of v2, got:\n%s", patch)
+		}
+		if got := gitOut(t, remote, "show", "feat:.forgejo/workflows/ci.yml"); got != "v2" {
+			t.Fatalf("remote feat ci.yml before execPatch = %q, want v2", got)
+		}
+
+		// Feeding held_patch into execPatch must apply cleanly onto feat.
+		po := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			Repo: remote, Base: "feat", Branch: "feat", Target: defBranch,
+			MergeTarget: true, Push: true, Patch: patch, CommitMessage: "Apply held workflow fix",
+		})
+		if po.State != "done" {
+			t.Fatalf("execPatch failed: %+v\npatch:\n%s", po, patch)
+		}
+		if got := gitOut(t, remote, "show", "feat:.forgejo/workflows/ci.yml"); got != "v2\nagent-fix" {
+			t.Fatalf("remote feat ci.yml after execPatch = %q, want v2\\nagent-fix", got)
+		}
+		if gitOut(t, remote, "merge-base", mainTip, "feat") != mainTip {
+			t.Fatalf("feat does not contain mainTip %s after execPatch", mainTip)
+		}
+	})
+
+	t.Run("conflicted protected resolution after pre-round merge diffs held_all patch from baseSHA", func(t *testing.T) {
+		remote := newGitRepo(t)
+		gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+		defBranch := gitOut(t, remote, "symbolic-ref", "--short", "HEAD")
+		if err := os.MkdirAll(filepath.Join(remote, ".forgejo", "workflows"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("line: v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "add ci v1")
+		gitOut(t, remote, "checkout", "-q", "-b", "feat")
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("line: feat-v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "feat edits ci")
+		featStart := gitOut(t, remote, "rev-parse", "feat")
+
+		// Advance main on a disjoint file so preparePreRoundBase performs a clean merge (W).
+		gitOut(t, remote, "checkout", "-q", defBranch)
+		if err := os.WriteFile(filepath.Join(remote, "from_main.txt"), []byte("hello from main\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "main adds from_main.txt")
+
+		// During the round, main moves again changing ci.yml (conflicting with
+		// W's feat-v1), and the agent merges main with a non-union resolution.
+		t.Setenv("MOVE_REMOTE", remote)
+		t.Setenv("MOVE_DEF", defBranch)
+		passTestEnv(t, "MOVE_REMOTE", "MOVE_DEF")
+		fakeCLI(t, "claude", `#!/bin/sh
+cat > /dev/null
+(cd "$MOVE_REMOTE" && printf 'line: main-v3\n' > .forgejo/workflows/ci.yml && git -c user.name=a -c user.email=a@example.com commit -qam 'main v3')
+git fetch -q origin "+refs/heads/$MOVE_DEF:refs/remotes/origin/$MOVE_DEF"
+git -c user.name=a -c user.email=a@example.com merge -q --no-edit "refs/remotes/origin/$MOVE_DEF" || true
+printf 'line: v3-custom\n' > .forgejo/workflows/ci.yml
+git add .forgejo/workflows/ci.yml
+git -c user.name=a -c user.email=a@example.com commit -q --no-edit
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`)
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		o := p.execAgent(context.Background(), run, "agent", agentJob{
+			CLI: "claude", Prompt: "Resolve conflict.", Repo: remote,
+			Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true,
+			ProtectPaths: []string{".forgejo/**"},
+			Push:         true, CommitMessage: "Resolve",
+		})
+		if o.State != "done" {
+			t.Fatalf("execAgent outcome = %+v\n%s", o, run.out.text())
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["pushed"] == true || res["held_all"] != true {
+			t.Fatalf("expected pushed=false held_all=true, got %v", res)
+		}
+		if _, hasMerged := res["pre_round_merged"]; hasMerged {
+			t.Errorf("pre_round_merged should be cleared when nothing is pushed: %v", res)
+		}
+		if got := gitOut(t, remote, "rev-parse", "feat"); got != featStart {
+			t.Fatalf("remote feat moved despite held_all: %s != %s", got, featStart)
+		}
+		patch, _ := res["held_patch"].(string)
+		if patch == "" {
+			t.Fatalf("expected held_patch, got %v", res)
+		}
+
+		// Feeding held_patch into execPatch must apply cleanly onto baseSHA (featStart)
+		// and preserve both from_main.txt (from baseSHA..workStartSHA) and ci.yml.
+		po := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			Repo: remote, Base: "feat", Branch: "feat", Target: defBranch,
+			MergeTarget: true, Push: true, Patch: patch, CommitMessage: "Apply held all",
+		})
+		if po.State != "done" {
+			t.Fatalf("execPatch failed on held_all patch: %+v\npatch:\n%s", po, patch)
+		}
+		if got := gitOut(t, remote, "show", "feat:.forgejo/workflows/ci.yml"); got != "line: v3-custom" {
+			t.Fatalf("feat ci.yml after execPatch = %q, want line: v3-custom", got)
+		}
+		if got := gitOut(t, remote, "show", "feat:from_main.txt"); got != "hello from main" {
+			t.Fatalf("feat from_main.txt after execPatch = %q, want hello from main", got)
+		}
+	})
+
+	t.Run("protected-only edit on pre-round merge survives concurrent remote push via pushMoved", func(t *testing.T) {
+		remote := newGitRepo(t)
+		gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+		defBranch := gitOut(t, remote, "symbolic-ref", "--short", "HEAD")
+		if err := os.MkdirAll(filepath.Join(remote, ".forgejo", "workflows"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "add ci v1")
+		gitOut(t, remote, "branch", "feat")
+
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "main v2")
+		mainTip := gitOut(t, remote, "rev-parse", defBranch)
+
+		t.Setenv("MOVE_REMOTE", remote)
+		passTestEnv(t, "MOVE_REMOTE")
+		fakeCLI(t, "claude", `#!/bin/sh
+cat > /dev/null
+printf 'v2\nagent-fix\n' > .forgejo/workflows/ci.yml
+R="$MOVE_REMOTE"
+blob=$(echo "concurrent" | git -C "$R" hash-object -w --stdin)
+tree=$( (git -C "$R" ls-tree feat | grep -v "	other.txt$"; printf '100644 blob %s\t%s\n' "$blob" "other.txt") | git -C "$R" mktree)
+c=$(git -C "$R" -c user.name=t -c user.email=t@t commit-tree "$tree" -p feat -m "someone else pushed")
+git -C "$R" update-ref refs/heads/feat "$c"
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`)
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		o := p.execAgent(context.Background(), run, "agent", agentJob{
+			CLI: "claude", Prompt: "Fix workflow.", Repo: remote,
+			Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true,
+			ProtectPaths: []string{".forgejo/**"},
+			Push:         true, CommitMessage: "Fix workflow",
+		})
+		if o.State != "done" {
+			t.Fatalf("execAgent outcome = %+v\n%s", o, run.out.text())
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["pushed"] != true || res["rebased"] != true {
+			t.Fatalf("expected pushed=true rebased=true, got %v", res)
+		}
+		patch, _ := res["held_patch"].(string)
+		po := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			Repo: remote, Base: "feat", Branch: "feat", Target: defBranch,
+			MergeTarget: true, Push: true, Patch: patch, CommitMessage: "Apply held workflow fix",
+		})
+		if po.State != "done" {
+			t.Fatalf("execPatch after pushMoved failed: %+v\npatch:\n%s", po, patch)
+		}
+		if got := gitOut(t, remote, "show", "feat:.forgejo/workflows/ci.yml"); got != "v2\nagent-fix" {
+			t.Fatalf("feat ci.yml = %q", got)
+		}
+		if got := gitOut(t, remote, "show", "feat:other.txt"); got != "concurrent" {
+			t.Fatalf("feat other.txt = %q", got)
+		}
+		if gitOut(t, remote, "merge-base", mainTip, "feat") != mainTip {
+			t.Fatalf("feat does not contain mainTip %s", mainTip)
+		}
+	})
+}

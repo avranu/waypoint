@@ -926,6 +926,8 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		if workStartSHA != "" && workStartSHA != baseSHA {
 			if _, aerr := p.git(ctx, work, "merge-base", "--is-ancestor", workStartSHA, "HEAD"); aerr == nil {
 				ownFrom = workStartSHA
+			} else {
+				delete(result, "pre_round_merged")
 			}
 		}
 		revs, err := p.git(ctx, work, "rev-list", "--reverse", ownFrom+"..HEAD")
@@ -998,8 +1000,9 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 			fmt.Fprintf(run.out, "Couldn't measure the agent's own change\n")
 		}
 		if len(bad) > 0 {
-			h, ok := p.holdProtected(ctx, work, in, ownFrom, bad, mc, result)
+			h, ok := p.holdProtected(ctx, work, in, baseSHA, ownFrom, bad, mc, result)
 			if !ok {
+				delete(result, "pre_round_merged")
 				return p.partial(result, "The agent changed protected files (%s), so nothing was pushed.", strings.Join(bad, ", "))
 			}
 			if h == nil {
@@ -1037,6 +1040,7 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 					return outcome{State: "done", Result: result}
 				}
 				if err != nil {
+					delete(result, "pre_round_merged")
 					return p.partial(result, "pushing %s failed: %v", in.Branch, err)
 				}
 			}
@@ -1534,22 +1538,31 @@ type held struct{ commits, files []string }
 // holdProtected holds back what the round's agent changed in the protected
 // files bad (WP-ADR138). result gets held_patch, a patch of that change that
 // applies to the branch as the round leaves it on the forge, and held_files.
+// baseSHA is the branch tip currently on the forge; ownFrom is where the
+// agent's own commits start (workStartSHA when a clean pre-round base merge
+// preceded the agent, else baseSHA).
+//
 // Without a conflict the round's other changes go as one commit with those
 // files as the merge or the branch had them (the returned held), and the
 // patch is from there to what the agent made: a round that merged its target
-// pushes the target's side of them, so the patch holds only the agent's own,
-// and the commit keeps the merge's parents, the job's start and what it took
-// of the target (WP-2082). A conflict settled otherwise than by keeping both
-// sides can't be split from the merge it settles, so nothing is pushed and
-// the patch is the round's whole change from where it started (the returned
-// held is nil). ok is false when the change can't be held: too large, or git
-// failed; result then carries nothing of what was held.
-func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob, baseSHA string, bad []string, mc mergeCheck, result map[string]any) (*held, bool) {
+// (either itself or via the pre-round base merge at ownFrom) pushes the
+// target's side of them, so the patch holds only the agent's own edits and
+// applies cleanly to the pushed tip (WP-2082). A conflict settled otherwise
+// than by keeping both sides can't be split from the merge it settles, so
+// nothing is pushed and the patch is the round's whole change from baseSHA
+// (the remote tip as the round leaves it on the forge; the returned held is
+// nil). ok is false when the change can't be held: too large, or git failed;
+// result then carries nothing of what was held.
+func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob, baseSHA, ownFrom string, bad []string, mc mergeCheck, result map[string]any) (*held, bool) {
+	if ownFrom == "" {
+		ownFrom = baseSHA
+	}
 	if len(mc.conflicted) > 0 {
 		patch, err := p.gitRaw(ctx, work, nil, nil, "-c", "core.quotepath=off", "diff", "--binary", "--no-renames", baseSHA, "HEAD")
 		if err != nil || len(patch) > heldPatchMax || patch == "" {
 			return nil, false
 		}
+		delete(result, "pre_round_merged")
 		result["held_patch"], result["held_files"], result["held_all"] = patch, bad, true
 		if mc.tree != "" {
 			margs := append([]string{"-c", "core.quotepath=off", "--literal-pathspecs", "diff", "--no-renames", mc.tree, "HEAD", "--"}, mc.conflicted...)
@@ -1559,11 +1572,11 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 		}
 		return nil, true
 	}
-	src, merged := baseSHA, ""
+	src, merged := ownFrom, ""
 	if mc.tree != "" {
 		if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", mc.main, "HEAD"); err == nil {
 			src = mc.tree
-			if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", mc.main, baseSHA); err != nil {
+			if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", mc.main, ownFrom); err != nil {
 				merged = mc.main
 			}
 		}
@@ -1573,7 +1586,7 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 	if err != nil || len(patch) > heldPatchMax || patch == "" {
 		return nil, false
 	}
-	if _, err := p.git(ctx, work, "reset", "--soft", baseSHA); err != nil {
+	if _, err := p.git(ctx, work, "reset", "--soft", ownFrom); err != nil {
 		return nil, false
 	}
 	for _, f := range bad {
@@ -1602,7 +1615,7 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 			if err != nil {
 				return nil, false
 			}
-			args := append(p.gitIdentity(ctx, work), "commit-tree", strings.TrimSpace(tree), "-p", baseSHA, "-p", merged, "-F", "-")
+			args := append(p.gitIdentity(ctx, work), "commit-tree", strings.TrimSpace(tree), "-p", ownFrom, "-p", merged, "-F", "-")
 			sha, err := p.gitIn(ctx, work, []byte(msg), nil, args...)
 			if err != nil {
 				return nil, false
@@ -1613,15 +1626,21 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 		} else if _, err := p.commit(ctx, work, msg, true); err != nil {
 			return nil, false
 		}
-		revs, err := p.git(ctx, work, "rev-list", "--reverse", baseSHA+"..HEAD")
+		revs, err := p.git(ctx, work, "rev-list", "--reverse", ownFrom+"..HEAD")
 		if err != nil {
 			return nil, false
 		}
 		h.commits = strings.Fields(revs)
-		if h.files, err = p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", baseSHA+"..HEAD"); err != nil {
+		if h.files, err = p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", ownFrom+"..HEAD"); err != nil {
 			return nil, false
 		}
-		diff, _ = p.git(ctx, work, "diff", baseSHA+"..HEAD")
+		diff, _ = p.git(ctx, work, "diff", ownFrom+"..HEAD")
+	} else if ownFrom != baseSHA {
+		// The agent changed only protected files on top of the clean pre-round
+		// base merge at ownFrom. Push ownFrom (matching WP-2082's clean merge
+		// push) so the remote tip matches src and held_patch contains only the
+		// agent's own protected-file edits and applies cleanly in execPatch.
+		h.commits = []string{ownFrom}
 	}
 	result["held_patch"], result["held_files"] = patch, bad
 	delete(result, "diff")

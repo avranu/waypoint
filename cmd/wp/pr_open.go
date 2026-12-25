@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -761,23 +762,67 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	if text == "" {
 		text = defaultPRTitle(branch, f.summary, commits)
 	}
+	stacked := []string(nil)
+	if *f.base == "" {
+		stacked = stackBranches(parents)
+	}
+	preSyncHeadSHA, _ := localGit("rev-parse", "HEAD")
+	preSyncHeadSHA = strings.TrimSpace(preSyncHeadSHA)
+	preSyncTree, _ := localGit("rev-parse", "HEAD^{tree}")
+	preSyncTree = strings.TrimSpace(preSyncTree)
+	trackedStatus, statusErr := localGit("status", "--porcelain", "--untracked-files=no")
+	cleanTracked := statusErr == nil && trackedStatus == ""
+	var syncInfo shipBaseSyncPlan
 	if !*f.noPush && !headAlreadyPushed(branch) {
-		c.mergeBaseIfForkedTwice(base)
+		var berr error
+		syncInfo, berr = c.shipBaseSyncInfo(project, repo, branch, preSyncHeadSHA)
+		if berr != nil {
+			return nil, nil, berr
+		}
+		if !syncInfo.skipBaseSync {
+			c.mergeBaseIfForkedTwice(base)
+			syncTarget := base
+			switch {
+			case *f.base != "" && codeindex.CheckRef(*f.base) == nil:
+				syncTarget = "origin/" + *f.base
+			case syncInfo.existingBase != "" && codeindex.CheckRef(syncInfo.existingBase) == nil:
+				syncTarget = "origin/" + syncInfo.existingBase
+			case len(stacked) > 0 && codeindex.CheckRef(stacked[0]) == nil:
+				syncTarget = "origin/" + stacked[0]
+			}
+			if _, serr := c.syncBaseBeforePush(syncTarget); serr != nil {
+				return nil, nil, serr
+			}
+		}
+	}
+	headAfterSync, _ := localGit("rev-parse", "HEAD")
+	headAfterSync = strings.TrimSpace(headAfterSync)
+	headMovedBySync := preSyncHeadSHA != "" && headAfterSync != "" && headAfterSync != preSyncHeadSHA
+	rollbackSync := func() {
+		if headMovedBySync && cleanTracked {
+			_, _ = localGit("reset", "--hard", "--quiet", preSyncHeadSHA)
+		}
 	}
 	c.flushShipTranscript()
-	tested := c.sendTestEvidence(project, repo, key, f.summary)
+	fallbackTree := ""
+	if headMovedBySync {
+		fallbackTree = preSyncTree
+	}
+	tested := c.sendTestEvidenceWithFallback(project, repo, key, f.summary, fallbackTree)
 	body := *f.body
 	var bodyInputs *prBodyInputs
 	switch {
 	case *f.file == "-":
 		b, err := readAll(os.Stdin)
 		if err != nil {
+			rollbackSync()
 			return nil, nil, err
 		}
 		body = b
 	case *f.file != "":
 		b, err := os.ReadFile(*f.file) // #nosec G304 -- the file the user named
 		if err != nil {
+			rollbackSync()
 			return nil, nil, err
 		}
 		body = string(b)
@@ -785,6 +830,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		summary := summarize(commits, f.summary)
 		body, err = c.renderPRBody(key, text, summary, *f.check, tested)
 		if err != nil {
+			rollbackSync()
 			return nil, nil, err
 		}
 		bodyInputs = &prBodyInputs{Summary: summary, Message: strings.TrimSpace(f.summary)}
@@ -794,10 +840,6 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		if tested != nil {
 			bodyInputs.Tested = tested.Line
 		}
-	}
-	stacked := []string(nil)
-	if *f.base == "" {
-		stacked = stackBranches(parents)
 	}
 	req := map[string]any{"stacked_on": stacked, "head": branch, "base": *f.base, "title": text, "body": body, "draft": *f.draft, "ready": *f.ready, "issue": key, "for": f.finishing, "also": f.also, "repo": repo, "urgent": *f.urgent,
 		"allow_duplicate": f.allowDuplicate != nil && *f.allowDuplicate, "review": intent, "reason": strings.TrimSpace(*f.skipReview), "force": *f.force}
@@ -814,7 +856,17 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 			req["head_sha"] = sha
 		}
 	}
-	ch := changeFacts(*f.base)
+	effectiveBase := *f.base
+	resolvedBase := base
+	if effectiveBase == "" && syncInfo.existingBase != "" && codeindex.CheckRef(syncInfo.existingBase) == nil {
+		if ref := baseRef(syncInfo.existingBase); ref != "" {
+			if _, err := localGit("rev-parse", "--verify", "-q", ref+"^{commit}"); err == nil {
+				effectiveBase = syncInfo.existingBase
+				resolvedBase = ref
+			}
+		}
+	}
+	ch := changeFacts(effectiveBase)
 	if ch != nil {
 		req["change"] = ch
 	}
@@ -822,50 +874,16 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		req["body_inputs"] = bodyInputs
 	}
 	if b, err := json.Marshal(req); err == nil && len(b) > maxOpenRequest {
+		rollbackSync()
 		return nil, nil, c.usage("the pull request is too large to send (%d bytes with its description; the server takes at most %d): shorten the description or leave -f/--body out and let Waypoint write it", len(b), maxOpenRequest)
 	}
-	pre, err := c.preflightServer(project, repo, branch, *f.base, key, f.finishing, headSHA, ch)
-	if err != nil {
-		return nil, nil, err
-	}
-	prevHeadSHA := headSHA
-	mergedBase := false
-	if !*f.noPush && !headAlreadyPushed(branch) && !pre.skipBaseSync {
-		syncTarget := base
-		switch {
-		case *f.base != "" && codeindex.CheckRef(*f.base) == nil:
-			syncTarget = "origin/" + *f.base
-		case pre.existingBase != "" && codeindex.CheckRef(pre.existingBase) == nil:
-			syncTarget = "origin/" + pre.existingBase
-		case len(stacked) > 0 && codeindex.CheckRef(stacked[0]) == nil:
-			syncTarget = "origin/" + stacked[0]
-		}
-		var serr error
-		mergedBase, serr = c.syncBaseBeforePush(syncTarget)
-		if serr != nil {
-			return nil, nil, serr
-		}
-		if mergedBase {
-			if ct, err := localGit("log", "-1", "--format=%ct", "HEAD"); err == nil {
-				if t, err := strconv.ParseInt(strings.TrimSpace(ct), 10, 64); err == nil {
-					req["head_time"] = t
-				}
-			}
-			if sha, err := localGit("rev-parse", "HEAD"); err == nil {
-				if sha = strings.TrimSpace(sha); sha != "" {
-					req["head_sha"] = sha
-				}
-			}
-		}
-	}
-	if err := c.scanPushedHistorySecrets(pre.secretsMode, *f.base, base); err != nil {
-		if mergedBase && prevHeadSHA != "" {
-			_, _ = localGit("reset", "--hard", "--quiet", prevHeadSHA)
-		}
+	if err := c.preflightBeforePush(project, repo, branch, *f.base, resolvedBase, key, f.finishing, headSHA, ch); err != nil {
+		rollbackSync()
 		return nil, nil, err
 	}
 	if !*f.noPush {
 		if _, err := localGit("push", "--set-upstream", "origin", branch); err != nil {
+			rollbackSync()
 			return nil, nil, err
 		}
 	}
@@ -884,10 +902,46 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	return &o, raw, nil
 }
 
-type preflightInfo struct {
+type shipBaseSyncPlan struct {
 	existingBase string
-	secretsMode  string
 	skipBaseSync bool
+}
+
+func (c *cli) shipBaseSyncInfo(project, repo, branch, headSHA string) (shipBaseSyncPlan, error) {
+	q := url.Values{}
+	if repo != "" {
+		q.Set("repo", repo)
+	}
+	if branch != "" {
+		q.Set("head", branch)
+	}
+	if headSHA != "" {
+		q.Set("head_sha", headSHA)
+	}
+	path := "/api/v1/projects/" + esc(project) + "/pulls/base-sync"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	raw, err := c.call("GET", path, nil)
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && (ae.status == http.StatusNotFound || ae.status == http.StatusMethodNotAllowed) {
+			return shipBaseSyncPlan{}, nil
+		}
+		return shipBaseSyncPlan{}, err
+	}
+	var resp core.ShipBaseSyncInfo
+	if jerr := jsonInto(raw, &resp); jerr != nil {
+		return shipBaseSyncPlan{}, fmt.Errorf("base-sync check returned unreadable response: %w", jerr)
+	}
+	return shipBaseSyncPlan{
+		existingBase: strings.TrimSpace(resp.ExistingBase),
+		skipBaseSync: resp.SkipBaseSync,
+	}, nil
+}
+
+type preflightInfo struct {
+	secretsMode string
 }
 
 // preflightBeforePush runs deterministic pre-ship gates on the server AND a
@@ -928,8 +982,6 @@ func (c *cli) preflightServer(project, repo, branch, base, issue, finishing, hea
 		if jerr := jsonInto(raw, &rep); jerr != nil {
 			return info, fmt.Errorf("pre-ship preflight returned unreadable response: %w", jerr)
 		}
-		info.existingBase = strings.TrimSpace(rep.ExistingBase)
-		info.skipBaseSync = rep.SkipBaseSync
 		for _, r := range rep.Results {
 			if r.Check == "secrets" && r.Mode != "" {
 				info.secretsMode = r.Mode
