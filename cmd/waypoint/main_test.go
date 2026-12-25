@@ -167,11 +167,16 @@ func TestChatURL(t *testing.T) {
 // vars log a deprecation warning at startup and are ignored; escalation is off
 // by default and configured at runtime in Admin -> AI / wp runner escalation.
 func TestLegacyEscalationEnvVarsWarnAndIgnore(t *testing.T) {
-	// Migrate once and reuse the DB across subtests (WP-2648): db.Open on an
-	// already-migrated file skips re-running all migrations.
-	dbPath := filepath.Join(t.TempDir(), "waypoint.db")
 	for _, envVar := range []string{"WAYPOINT_FABLE_ESCALATE_UNTIL", "WAYPOINT_NEON_ESCALATE_UNTIL"} {
 		t.Run(envVar, func(t *testing.T) {
+			// Seed from the pre-migrated template DB so open() does not re-run
+			// all migrations from scratch under -race (WP-2648).
+			dbPath := filepath.Join(t.TempDir(), "waypoint.db")
+			if seed, err := db.OpenFresh(context.Background(), dbPath); err != nil {
+				t.Fatal(err)
+			} else if err := seed.Close(); err != nil {
+				t.Fatal(err)
+			}
 			t.Setenv("WAYPOINT_DB", dbPath)
 			t.Setenv(envVar, "2099-01-01T00:00:00Z")
 			var logs strings.Builder
