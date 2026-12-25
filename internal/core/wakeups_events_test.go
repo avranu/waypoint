@@ -805,7 +805,9 @@ func TestAudit5839_T3WakeupsSurvive25HoursIdle(t *testing.T) {
 	if _, err := se.s.SubscribePRMerge(se.ctx, ag3, pr6.ID, PRMergeNotifyInput{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := se.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, se.clockNow().UnixMilli(), sid2); err != nil {
+	// End sid2 past orphanMessageAge so no worktree restart can inherit its
+	// watch (5839.8/c11789/6036.2); sid3 stays open and leave-alone (5999.3).
+	if _, err := se.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, se.clockNow().Add(-orphanMessageAge-time.Minute).UnixMilli(), sid2); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := se.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, se.clockNow().UnixMilli(), sid3); err != nil {
@@ -814,8 +816,9 @@ func TestAudit5839_T3WakeupsSurvive25HoursIdle(t *testing.T) {
 	pr6Merged := pr6In
 	pr6Merged.State = "merged"
 	se.pullHook("closed", pr6Merged)
-	// An ended non-T3 session can never be woken again; a leave-alone one is
-	// still open, so its watch waits for /wp continue (Audit 5999.3).
+	// A non-T3 session ended past orphanMessageAge can never be woken or
+	// inherited by a worktree restart; a leave-alone one is still open, so its
+	// watch waits for /wp continue (Audit 5999.3, Audit 6036.2).
 	for sid, want := range map[int64]string{sid2: PRMergeSubExpired, sid3: PRMergeSubWaiting} {
 		var subState string
 		if err := se.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, pr6.ID, sid).Scan(&subState); err != nil {
@@ -2306,7 +2309,7 @@ func TestAudit5923_TransientDBFaultsPreserveWakeupsAndRetry(t *testing.T) {
 		// 2d. Request decision wakeup under transient agent_sessions read fault must
 		// neither misroute nor drop the wakeup, and must deliver on repostQueuedNews.
 		jobsBefore = len(a.jobs)
-		setFail("SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions")
+		setFail("SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id")
 		if _, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Approved under read fault."}); err != nil {
 			setFail("")
 			t.Fatal(err)

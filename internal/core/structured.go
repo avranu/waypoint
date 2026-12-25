@@ -2095,12 +2095,14 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	now := s.nowMS()
 	var origUserID int64
 	var origAgent string
+	var origX *AgentSession
 	if stage.SessionID != nil && *stage.SessionID > 0 {
 		x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
 		if x != nil {
+			origX = x
 			origUserID = x.userID
 			origAgent = x.Agent
 			if x.EndedAt == nil && x.stored != SessionEnded {
@@ -2192,6 +2194,18 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 				break
 			}
 		}
+	}
+	if fallbackID == 0 && origX != nil && origX.Cwd != "" {
+		succ, serr := s.findLiveWorktreeSuccessor(ctx, origX.ID, sessionWakeState{
+			exists:  true,
+			userID:  origX.userID,
+			machine: origX.Machine,
+			cwd:     origX.Cwd,
+		}, iss.ID)
+		if serr != nil {
+			return nil, serr
+		}
+		fallbackID = succ
 	}
 	if fallbackID == 0 {
 		return nil, nil

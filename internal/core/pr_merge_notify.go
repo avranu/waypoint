@@ -478,7 +478,11 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 
 			// 2. Resolve delivery session (leave waiting on transient DB faults,
 			// while the session is leave-alone or quiet, and while a T3 thread
-			// has no live session; expire only an ended non-T3 watch).
+			// has no live session). For an ended non-T3 session, deliver to a
+			// live worktree successor if one already exists, park the pr_merge:
+			// wakeup on the ended session while a worktree restart can still
+			// inherit it via moveOrphanMessages (within orphanMessageAge; Audit
+			// 6036.2), and expire only once no restart can inherit it.
 			st, lerr := s.readSessionWakeState(ctx, sub.sessionID)
 			if lerr != nil {
 				s.log.WarnContext(ctx, "pr merge notify: read session wake state (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", lerr)
@@ -491,6 +495,7 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 			}
 			t3Thread := cmp(cleanT3ThreadID(sub.t3ThreadID), st.t3Thread)
 			var targetSessionID int64
+			parkedEnded := false
 			if st.pushLive {
 				targetSessionID = sub.sessionID
 			} else if t3Thread != "" {
@@ -507,8 +512,20 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 			} else if !st.ended {
 				continue
 			} else {
-				settle(sub, PRMergeSubExpired, "session ended")
-				continue
+				succ, serr := s.findLiveWorktreeSuccessor(ctx, sub.sessionID, st, st.issueID)
+				if serr != nil {
+					s.log.WarnContext(ctx, "pr merge notify: lookup worktree successor (leaving waiting for retry)", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", serr)
+					continue
+				}
+				if succ > 0 {
+					targetSessionID = succ
+				} else if st.worktreeRestartable(nowMS) {
+					targetSessionID = sub.sessionID
+					parkedEnded = true
+				} else {
+					settle(sub, PRMergeSubExpired, "session ended")
+					continue
+				}
 			}
 
 			stepKey := fmt.Sprintf("pr_merge:%d:%d:%s:%d", pr.ID, sub.id, pr.State, sub.updatedAt)
@@ -541,9 +558,13 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 				continue
 			}
 			if queued {
-				s.log.InfoContext(ctx, "pr merge notify: queued wakeup", "pr", pr.ID, "subscription", sub.id, "session", targetSessionID, "pr_state", pr.State)
-				s.stopWaits.wake(targetSessionID)
-				s.postToSession(ctx, targetSessionID, true)
+				if parkedEnded {
+					s.log.InfoContext(ctx, "pr merge notify: parked wakeup on ended session for worktree restart", "pr", pr.ID, "subscription", sub.id, "session", targetSessionID, "pr_state", pr.State)
+				} else {
+					s.log.InfoContext(ctx, "pr merge notify: queued wakeup", "pr", pr.ID, "subscription", sub.id, "session", targetSessionID, "pr_state", pr.State)
+					s.stopWaits.wake(targetSessionID)
+					s.postToSession(ctx, targetSessionID, true)
+				}
 			}
 		}
 		if len(subs) < prMergeNotifyBatchMax {
@@ -586,6 +607,70 @@ func prMergeNotifyText(pr *PullRequest, landed bool, mergeSHA, note string) stri
 		msg += "\nNote: " + note
 	}
 	return msg
+}
+
+// mergeWatchTransfer holds a waiting pr_merge_subscriptions row being moved
+// from an ended/cleared session to its replacement.
+type mergeWatchTransfer struct {
+	id        int64
+	prID      int64
+	expiresAt int64
+}
+
+// transferPRMergeWatches moves waiting PR-merge watches to toSessionID after
+// re-checking expiry and subscriber read authority (threadWakeupCurrent),
+// cancelling unauthorized or duplicate watches rather than carrying them over
+// blindly (Audit 6036.3). Shared by carryOverClear and moveOrphanMergeWatches.
+func (s *Service) transferPRMergeWatches(ctx context.Context, t *tx, userID, toSessionID int64, subs []mergeWatchTransfer) error {
+	nowMS := s.nowMS()
+	for _, sub := range subs {
+		if sub.expiresAt <= nowMS {
+			if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
+				PRMergeSubExpired, nowMS, sub.id, PRMergeSubWaiting); err != nil {
+				return err
+			}
+			continue
+		}
+		current, _, err := s.threadWakeupCurrent(ctx, userID, fmt.Sprintf("pr_merge:%d", sub.prID))
+		if err != nil {
+			// Fail closed without failing the hook: leave waiting on the old session.
+			s.log.WarnContext(ctx, "merge watch handoff: check it still applies", "subscription", sub.id, "pr", sub.prID, "err", err)
+			continue
+		}
+		if !current {
+			if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
+				PRMergeSubCancelled, nowMS, sub.id, PRMergeSubWaiting); err != nil {
+				return err
+			}
+			s.log.InfoContext(ctx, "merge watch handoff: cancelled stale or unauthorized watch", "subscription", sub.id, "pr", sub.prID, "to_session", toSessionID)
+			continue
+		}
+		var existingID, existingExp int64
+		var existingState string
+		err = t.QueryRowContext(ctx, `SELECT id, state, expires_at FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, sub.prID, toSessionID).
+			Scan(&existingID, &existingState, &existingExp)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && existingID != sub.id {
+			if existingState == PRMergeSubWaiting && existingExp > nowMS {
+				// Destination already has a live watch on this PR: retire the duplicate.
+				if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
+					PRMergeSubCancelled, nowMS, sub.id, PRMergeSubWaiting); err != nil {
+					return err
+				}
+				continue
+			}
+			if _, err := t.ExecContext(ctx, `DELETE FROM pr_merge_subscriptions WHERE id = ?`, existingID); err != nil {
+				return err
+			}
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET session_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
+			toSessionID, nowMS, sub.id, PRMergeSubWaiting); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // expirePRMergeSubscriptions transitions expired waiting PR-merge subscriptions

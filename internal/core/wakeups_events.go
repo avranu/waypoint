@@ -131,6 +131,15 @@ type threadKey struct {
 	thread string
 }
 
+// worktreeKey uniquely identifies a user's worktree on a machine so ended
+// non-T3 sessions can hand wakeups to a later restart in the same checkout
+// without duplicating across older ended rows (WP-2737, Audit 6036.2).
+type worktreeKey struct {
+	userID  int64
+	machine string
+	cwd     string
+}
+
 // sessionWakeState summarizes a session's liveness and delivery eligibility in
 // one authoritative DB read so callers never conflate "explicitly ended" with
 // "quiet past 24h" or "left alone" (WP-2737, c11783, 5842.4).
@@ -138,10 +147,22 @@ type sessionWakeState struct {
 	exists    bool
 	userID    int64
 	lastSeen  int64
-	ended     bool   // missing, ended_at IS NOT NULL, or state == SessionEnded
-	leftAlone bool   // left_alone_at IS NOT NULL
+	endedAt   int64 // 0 when ended_at IS NULL
+	ended     bool  // missing, ended_at IS NOT NULL, or state == SessionEnded
+	leftAlone bool  // left_alone_at IS NOT NULL
+	machine   string
+	cwd       string
+	issueID   int64
 	t3Thread  string // canonical cleanT3ThreadID(t3_thread_id)
 	pushLive  bool   // !ended && !leftAlone && within wakeup window (7d T3 / 24h non-T3)
+}
+
+// worktreeRestartable reports whether an ended non-T3 session can still hand
+// queued wakeups to a later session starting in the same worktree via
+// moveOrphanMessages (within orphanMessageAge of ended_at).
+func (st sessionWakeState) worktreeRestartable(nowMS int64) bool {
+	return st.exists && st.ended && st.t3Thread == "" && st.cwd != "" &&
+		st.endedAt > nowMS-orphanMessageAge.Milliseconds()
 }
 
 // readSessionWakeState loads sessionID's wake state in one query. A missing
@@ -152,11 +173,11 @@ func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (se
 	if sessionID <= 0 {
 		return sessionWakeState{ended: true}, nil
 	}
-	var userID, lastSeen int64
-	var state, rawT3 string
+	var userID, lastSeen, issueID int64
+	var state, rawT3, machine, cwd string
 	var endedAt, leftAlone sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions WHERE id = ?`, sessionID).
-		Scan(&userID, &state, &lastSeen, &endedAt, &leftAlone, &rawT3); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id, machine, cwd, coalesce(issue_id, 0) FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&userID, &state, &lastSeen, &endedAt, &leftAlone, &rawT3, &machine, &cwd, &issueID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return sessionWakeState{ended: true}, nil
 		}
@@ -170,11 +191,68 @@ func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (se
 		exists:    true,
 		userID:    userID,
 		lastSeen:  lastSeen,
+		endedAt:   endedAt.Int64,
 		ended:     ended,
 		leftAlone: left,
+		machine:   machine,
+		cwd:       cwd,
+		issueID:   issueID,
 		t3Thread:  t3,
 		pushLive:  pushLive,
 	}, nil
+}
+
+// findLiveWorktreeSuccessor returns the newest push-live session owned by
+// st.userID in the same worktree (machine + cwd) that is not bound to a
+// different issue than issueID (0 = any), or (0, nil) if none is live.
+func (s *Service) findLiveWorktreeSuccessor(ctx context.Context, fromID int64, st sessionWakeState, issueID int64) (int64, error) {
+	if !st.exists || st.userID <= 0 || st.cwd == "" {
+		return 0, nil
+	}
+	nowMS := s.nowMS()
+	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
+	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM agent_sessions
+		WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
+		  AND (? = 0 OR issue_id IS NULL OR issue_id = ?)
+		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
+		ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+		st.userID, st.machine, st.cwd, fromID, issueID, issueID, SessionEnded, t3Cutoff, endedCutoff, issueID, issueID)
+	if err != nil {
+		return 0, err
+	}
+	var cands []int64
+	var firstErr error
+	for rows.Next() {
+		var sid int64
+		if serr := rows.Scan(&sid); serr != nil {
+			if firstErr == nil {
+				firstErr = serr
+			}
+			continue
+		}
+		if sid > 0 {
+			cands = append(cands, sid)
+		}
+	}
+	if rerr := rows.Err(); rerr != nil && firstErr == nil {
+		firstErr = rerr
+	}
+	rows.Close()
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	for _, sid := range cands {
+		candSt, lerr := s.readSessionWakeState(ctx, sid)
+		if lerr != nil {
+			return 0, lerr
+		}
+		if candSt.pushLive {
+			return sid, nil
+		}
+	}
+	return 0, nil
 }
 
 // sessionCanSeeIssue checks that sessionID's owner is an active user with read
@@ -609,20 +687,29 @@ func (s *Service) deliverSafetyReleasedWakeup(ctx context.Context, actor *Actor,
 	// so automated notifications never lift quota/command guards or forge human
 	// prompt provenance (Audit 5839.3).
 	allOK := true
-	for _, sid := range slices.Concat(sessions, parked) {
+	queue := func(sid int64, push bool) {
 		stepKey := fmt.Sprintf("safety_release:%d:%d:%s", e.IssueID, sid, hash)
 		m, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false)
 		if err != nil {
 			s.log.WarnContext(ctx, "safety release wakeup: queue message", "issue", issueKey, "session", sid, "err", err)
 			allOK = false
-			continue
+			return
 		}
 		if m != nil && m.State == MessageQueued {
 			s.log.InfoContext(ctx, "safety release wakeup: queued", "issue", issueKey, "session", sid)
-			s.postToSession(ctx, sid, true)
+			if push {
+				s.stopWaits.wake(sid)
+				s.postToSession(ctx, sid, true)
+			}
 		} else {
 			s.log.DebugContext(ctx, "safety release wakeup: already delivered or sending", "issue", issueKey, "session", sid, "step_key", stepKey)
 		}
+	}
+	for _, sid := range sessions {
+		queue(sid, true)
+	}
+	for _, sid := range parked {
+		queue(sid, false)
 	}
 	if len(parked) > 0 {
 		s.rehomeThreadWakeups(ctx)
@@ -655,14 +742,24 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 	var targets, parked []int64
 	// Track live and leave-alone sessions by (userID, t3Thread) so sibling T3
 	// threads of the same user stay independent while duplicate sessions on the
-	// same thread collapse to one wakeup (Audit 6016.1).
+	// same thread collapse to one wakeup (Audit 6016.1), and track non-T3
+	// worktrees so ended non-T3 stage sessions hand off to a worktree restart
+	// instead of dropping (Audit 6036.2).
+	nowMS := s.nowMS()
 	wokenThreads := map[threadKey]bool{}
 	parkedThreads := map[threadKey]bool{}
+	wokenWorktrees := map[worktreeKey]bool{}
+	parkedWorktrees := map[worktreeKey]bool{}
 	type endedT3 struct {
 		sid      int64
 		lastSeen int64
 	}
+	type endedWT struct {
+		sid int64
+		st  sessionWakeState
+	}
 	endedByThread := map[threadKey]endedT3{}
+	endedByWorktree := map[worktreeKey]endedWT{}
 	hadErr := false
 	addTarget := func(sid int64, allowQuietOpen bool) (endedOwner int64) {
 		if sid <= 0 || seen[sid] {
@@ -675,11 +772,19 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			return 0
 		}
 		if st.ended {
-			if allowQuietOpen && st.t3Thread != "" {
-				tk := threadKey{userID: st.userID, thread: st.t3Thread}
-				cur, ok := endedByThread[tk]
-				if !ok || st.lastSeen > cur.lastSeen || (st.lastSeen == cur.lastSeen && sid > cur.sid) {
-					endedByThread[tk] = endedT3{sid: sid, lastSeen: st.lastSeen}
+			if allowQuietOpen {
+				if st.t3Thread != "" {
+					tk := threadKey{userID: st.userID, thread: st.t3Thread}
+					cur, ok := endedByThread[tk]
+					if !ok || st.lastSeen > cur.lastSeen || (st.lastSeen == cur.lastSeen && sid > cur.sid) {
+						endedByThread[tk] = endedT3{sid: sid, lastSeen: st.lastSeen}
+					}
+				} else if st.exists && st.cwd != "" {
+					wk := worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}
+					cur, ok := endedByWorktree[wk]
+					if !ok || st.lastSeen > cur.st.lastSeen || (st.lastSeen == cur.st.lastSeen && sid > cur.sid) {
+						endedByWorktree[wk] = endedWT{sid: sid, st: st}
+					}
 				}
 			}
 			return st.userID
@@ -707,6 +812,8 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 					return 0
 				}
 				parkedThreads[tk] = true
+			} else if st.cwd != "" {
+				parkedWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
 			}
 			parked = append(parked, sid)
 			return 0
@@ -717,6 +824,9 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 				return 0
 			}
 			wokenThreads[tk] = true
+		}
+		if st.cwd != "" {
+			wokenWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
 		}
 		targets = append(targets, sid)
 		return 0
@@ -789,13 +899,59 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			parked = append(parked, item.rec.sid)
 		}
 	}
+	type endedWTItem struct {
+		wk  worktreeKey
+		rec endedWT
+	}
+	endedWTItems := make([]endedWTItem, 0, len(endedByWorktree))
+	for wk, rec := range endedByWorktree {
+		endedWTItems = append(endedWTItems, endedWTItem{wk: wk, rec: rec})
+	}
+	slices.SortFunc(endedWTItems, func(a, b endedWTItem) int {
+		if a.rec.sid < b.rec.sid {
+			return -1
+		}
+		if a.rec.sid > b.rec.sid {
+			return 1
+		}
+		return 0
+	})
+	for _, item := range endedWTItems {
+		if wokenWorktrees[item.wk] || parkedWorktrees[item.wk] {
+			continue
+		}
+		if succ, serr := s.findLiveWorktreeSuccessor(ctx, item.rec.sid, item.rec.st, e.IssueID); serr != nil {
+			s.log.WarnContext(ctx, "stage abort wakeup: lookup worktree successor", "issue", e.IssueID, "user", item.wk.userID, "session", item.rec.sid, "err", serr)
+			hadErr = true
+			continue
+		} else if succ > 0 {
+			addTarget(succ, false)
+			if wokenWorktrees[item.wk] {
+				continue
+			}
+		}
+		if !item.rec.st.worktreeRestartable(nowMS) {
+			continue
+		}
+		ok, perr := s.sessionCanSeeIssue(ctx, item.wk.userID, e.ProjectID, e.IssueID)
+		if perr != nil {
+			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", item.wk.userID, "err", perr)
+			hadErr = true
+		} else if ok {
+			parkedWorktrees[item.wk] = true
+			parked = append(parked, item.rec.sid)
+		}
+	}
 	parked = slices.DeleteFunc(parked, func(sid int64) bool {
 		st, lerr := s.readSessionWakeState(ctx, sid)
 		if lerr != nil {
 			hadErr = true
 			return true
 		}
-		return st.t3Thread != "" && wokenThreads[threadKey{userID: st.userID, thread: st.t3Thread}]
+		if st.t3Thread != "" {
+			return wokenThreads[threadKey{userID: st.userID, thread: st.t3Thread}]
+		}
+		return st.ended && st.cwd != "" && wokenWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}]
 	})
 	if !hadRecordedSessions {
 		live, waiting, lerr := s.issueWakeTargets(ctx, e.IssueID, e.ProjectID, actor.ID())
@@ -831,20 +987,29 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		who, issueKey, abortedCount, reasonSuffix)
 	// Waypoint-generated system wakeup: leave created_by NULL (FromPerson=false)
 	// per Audit 5839.3.
-	for _, sid := range slices.Concat(targets, parked) {
+	queue := func(sid int64, push bool) {
 		stepKey := fmt.Sprintf("stage:%d:aborted:%d", stageRunID, sid)
 		m, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false)
 		if err != nil {
 			s.log.WarnContext(ctx, "stage abort wakeup: queue message", "issue", issueKey, "session", sid, "err", err)
 			hadErr = true
-			continue
+			return
 		}
 		if m != nil && m.State == MessageQueued {
 			s.log.InfoContext(ctx, "stage abort wakeup: queued", "issue", issueKey, "session", sid)
-			s.postToSession(ctx, sid, true)
+			if push {
+				s.stopWaits.wake(sid)
+				s.postToSession(ctx, sid, true)
+			}
 		} else {
 			s.log.DebugContext(ctx, "stage abort wakeup: already delivered or sending", "issue", issueKey, "session", sid, "step_key", stepKey)
 		}
+	}
+	for _, sid := range targets {
+		queue(sid, true)
+	}
+	for _, sid := range parked {
+		queue(sid, false)
 	}
 	if len(parked) > 0 {
 		s.rehomeThreadWakeups(ctx)

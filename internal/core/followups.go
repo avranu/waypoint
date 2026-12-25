@@ -765,7 +765,8 @@ func roundPRGone(ctx context.Context, q queryer, bp *beforePR, created int64) (b
 // but along with what does continue it (WP-209, or when continuing is true
 // because a decided request already continues the stop, WP-1869): that turn is
 // paid for anyway. Active Waypoint news/notifications (promptNewsSQL: babysit,
-// stalled, crossrepo, fanout, ci, deferred, stage) also bundle into
+// stalled, crossrepo, fanout, ci, deferred, stage, safety_release, pr_merge,
+// request) also bundle into
 // UserPromptSubmit across all harnesses when the session is not paused or left
 // alone via /wp stop, and unheld review:/check: findings bundle on prompt for
 // CLI-polled harnesses (WP-2139). Explicit "tell it what's next" work still
@@ -1242,35 +1243,87 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 }
 
 // moveOrphanMergeWatches hands the merge watches of a session that ended in
-// x's worktree to x, by the rule its wakeups go by: without a T3 thread to
-// follow, a watch expires with its session when the pull request merges.
+// x's worktree to x, by the rule its wakeups go by: re-checking expiry and PR
+// read authority via transferPRMergeWatches (Audit 6036.3).
 func (s *Service) moveOrphanMergeWatches(ctx context.Context, t *tx, x *AgentSession, mine sql.NullInt64) error {
 	on := mine
 	if !on.Valid {
 		on = x.issueID
 	}
-	// OR IGNORE: x may already watch that pull request.
-	_, err := t.ExecContext(ctx, `UPDATE OR IGNORE pr_merge_subscriptions SET session_id = ?
+	rows, err := t.QueryContext(ctx, `SELECT id, pr_id, expires_at FROM pr_merge_subscriptions
 		WHERE state = ? AND user_id = ? AND t3_thread_id = '' AND session_id IN (SELECT id FROM agent_sessions
 			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ? AND state = 'ended' AND ended_at > ?
-			AND (? IS NULL OR issue_id IS NULL OR issue_id = ?))`,
-		x.ID, PRMergeSubWaiting, x.userID, x.userID, x.Machine, x.Cwd, x.ID, s.nowMS()-orphanMessageAge.Milliseconds(), on, on)
-	return err
+			AND (? IS NULL OR issue_id IS NULL OR issue_id = ?))
+		ORDER BY id`,
+		PRMergeSubWaiting, x.userID, x.userID, x.Machine, x.Cwd, x.ID, s.nowMS()-orphanMessageAge.Milliseconds(), on, on)
+	if err != nil {
+		return err
+	}
+	var subs []mergeWatchTransfer
+	for rows.Next() {
+		var sub mergeWatchTransfer
+		if serr := rows.Scan(&sub.id, &sub.prID, &sub.expiresAt); serr != nil {
+			_ = rows.Close()
+			return serr
+		}
+		subs = append(subs, sub)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return err
+	}
+	return s.transferPRMergeWatches(ctx, t, x.userID, x.ID, subs)
 }
 
 // isWakeupKey: the step key is news the session asked or waits to be told of
-// (a safety release, a request decision, a subscribed PR's merge; WP-2737).
+// (a safety release, a request decision, a subscribed PR's merge, or a
+// structured stage prompt/notice; WP-2737).
 func isWakeupKey(stepKey string) bool {
 	kind, _ := stepKeySource(stepKey)
-	return kind == "safety_release" || kind == "request" || kind == "pr_merge"
+	return kind == "safety_release" || kind == "request" || kind == "pr_merge" || kind == "stage"
+}
+
+// transferQueuedWakeup re-checks that a queued wakeup message still applies and
+// that userID still has read authority (threadWakeupCurrent) before moving it
+// from fromSessionID to toSessionID; stale or unauthorized wakeups are
+// cancelled, and transient read errors leave the row untouched (fail-closed;
+// Audit 6036.3). When rebindStage is true and the wakeup is for an active
+// structured stage, structured_stage_runs.session_id is rebound too.
+func (s *Service) transferQueuedWakeup(ctx context.Context, t *tx, userID, toSessionID, id, fromSessionID int64, key string, rebindStage bool) error {
+	current, stageIssueID, err := s.threadWakeupCurrent(ctx, userID, key)
+	if err != nil {
+		// Left queued: a later start or sweep checks again. It must not fail this hook.
+		s.log.WarnContext(ctx, "session wakeup: check it still applies", "message", id, "key", key, "err", err)
+		return nil
+	}
+	if !current {
+		if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, id); err != nil {
+			return err
+		}
+		s.log.InfoContext(ctx, "session wakeup no longer applies", "message", id, "key", key, "from_session", fromSessionID)
+		return nil
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ?, batch_until = NULL WHERE id = ? AND state = 'queued'`, toSessionID, id); err != nil {
+		return err
+	}
+	if rebindStage && stageIssueID > 0 {
+		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
+			WHERE session_id = ? AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`,
+			toSessionID, fromSessionID, stageIssueID); err != nil {
+			return err
+		}
+	}
+	s.log.InfoContext(ctx, "session wakeup moved to the next session", "message", id, "key", key, "from_session", fromSessionID, "to_session", toSessionID)
+	return nil
 }
 
 // moveOrphanWakeup hands a wakeup left on an ended session to x, the next one
 // in its worktree. It follows a plain restart, before x has started a task,
 // and stays only when x is on another task than the one that waits: the held
-// task, the request's, or for a subscribed merge the subscriber's own (not the
-// pull request's, which is often the task being waited on). One that no longer
-// applies, or that the person may no longer read, is cancelled
+// task, the request's, the stage's, or for a subscribed merge the subscriber's
+// own (not the pull request's, which is often the task being waited on). One
+// that no longer applies, or that the person may no longer read, is cancelled
 // (threadWakeupCurrent).
 func (s *Service) moveOrphanWakeup(ctx context.Context, t *tx, x *AgentSession, mine sql.NullInt64, id, from int64, key string) error {
 	kind, ref := stepKeySource(key)
@@ -1284,6 +1337,8 @@ func (s *Service) moveOrphanWakeup(ctx context.Context, t *tx, x *AgentSession, 
 		err = t.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
 	case "pr_merge":
 		err = t.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM agent_sessions WHERE id = ?`, from).Scan(&task)
+	case "stage":
+		err = t.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -1296,24 +1351,7 @@ func (s *Service) moveOrphanWakeup(ctx context.Context, t *tx, x *AgentSession, 
 		s.log.InfoContext(ctx, "session wakeup stays with its task", "message", id, "key", key, "from_session", from, "to_session", x.ID, "its_task", task, "session_task", on.Int64)
 		return nil
 	}
-	current, _, err := s.threadWakeupCurrent(ctx, x.userID, key)
-	if err != nil {
-		// Left queued: a later start checks again. It must not fail this one.
-		s.log.WarnContext(ctx, "session wakeup: check it still applies", "message", id, "key", key, "err", err)
-		return nil
-	}
-	if !current {
-		if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, id); err != nil {
-			return err
-		}
-		s.log.InfoContext(ctx, "session wakeup no longer applies", "message", id, "key", key, "from_session", from)
-		return nil
-	}
-	if _, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ?, batch_until = NULL WHERE id = ? AND state = 'queued'`, x.ID, id); err != nil {
-		return err
-	}
-	s.log.InfoContext(ctx, "session wakeup moved to the next session", "message", id, "key", key, "from_session", from, "to_session", x.ID)
-	return nil
+	return s.transferQueuedWakeup(ctx, t, x.userID, x.ID, id, from, key, true)
 }
 
 // stepKeySource is what a message's step key says it is news of: the kind
@@ -1515,6 +1553,25 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 		} else if n > 0 {
 			s.log.InfoContext(ctx, "session message expired: its review round ended", "message", c.id, "key", c.key, "session", c.session)
 		}
+	}
+	// Cancel abandoned parked wakeups on ended sessions once their handoff
+	// window has elapsed (orphanMessageAge for non-T3 worktree restarts,
+	// t3WakeupAfter for T3 thread reconnects).
+	if n, werr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+		WHERE id IN (
+			SELECT m.id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
+			WHERE m.state = 'queued'
+			  AND (m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%' OR m.step_key LIKE 'stage:%')
+			  AND (
+				(x.t3_thread_id = '' AND x.ended_at IS NOT NULL AND x.ended_at < ?)
+				OR (x.t3_thread_id != '' AND (x.ended_at IS NOT NULL OR x.state = ?) AND m.created_at <= ?)
+			  )
+			LIMIT 100
+		) AND state = 'queued'`,
+		now-orphanMessageAge.Milliseconds(), SessionEnded, now-t3WakeupAfter.Milliseconds()); werr != nil {
+		s.log.WarnContext(ctx, "expire abandoned parked wakeups", "err", werr)
+	} else if n > 0 {
+		s.log.InfoContext(ctx, "expired abandoned parked wakeups", "count", n)
 	}
 }
 

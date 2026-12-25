@@ -17,12 +17,13 @@ import (
 // retryOrphanedDecisions.
 const threadWakeupBatchMax = 100
 
-// waitingT3SessionsForIssue returns the newest waiting T3 session (non-ended
-// leave-alone preferred over ended, then newest last_seen_at/id) for each
-// distinct (user_id, t3_thread_id) bound to issueID that is not already in
-// covered, optionally filtered to onlyUserID (> 0) and checked for visibility
-// (WP-2737, Audit 6016.1).
-func (s *Service) waitingT3SessionsForIssue(ctx context.Context, issueID, projectID, onlyUserID int64, covered map[threadKey]bool) ([]int64, error) {
+// waitingSessionsForIssue returns the newest waiting session for each
+// uncovered T3 thread (ended or leave-alone within t3WakeupAfter) and each
+// uncovered non-T3 session (open quiet/leave-alone within t3WakeupAfter, or
+// ended within orphanMessageAge with a worktree cwd) bound to issueID,
+// optionally filtered to onlyUserID (> 0) and checked for visibility
+// (WP-2737, Audit 6016.1, Audit 6036.2).
+func (s *Service) waitingSessionsForIssue(ctx context.Context, issueID, projectID, onlyUserID int64, coveredThreads map[threadKey]bool, coveredWorktrees map[worktreeKey]bool) ([]int64, error) {
 	if issueID <= 0 {
 		return nil, nil
 	}
@@ -35,27 +36,46 @@ func (s *Service) waitingT3SessionsForIssue(ctx context.Context, issueID, projec
 			return nil, nil
 		}
 	}
-	cutoff := s.nowMS() - t3WakeupAfter.Milliseconds()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id, t3_thread_id FROM agent_sessions
-		WHERE issue_id = ? AND (? = 0 OR user_id = ?) AND t3_thread_id != '' AND last_seen_at > ?
-		  AND (ended_at IS NOT NULL OR state = ? OR left_alone_at IS NOT NULL)
-		ORDER BY CASE WHEN ended_at IS NULL AND state != ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC`,
-		issueID, onlyUserID, onlyUserID, cutoff, SessionEnded, SessionEnded)
+	nowMS := s.nowMS()
+	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
+	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
+	orphanCutoff := nowMS - orphanMessageAge.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id, t3_thread_id, machine, cwd, ended_at, state FROM agent_sessions
+		WHERE issue_id = ? AND (? = 0 OR user_id = ?)
+		  AND (
+			(t3_thread_id != '' AND last_seen_at > ? AND (ended_at IS NOT NULL OR state = ? OR left_alone_at IS NOT NULL))
+			OR (t3_thread_id = '' AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND (left_alone_at IS NOT NULL OR last_seen_at <= ?))
+			OR (t3_thread_id = '' AND (ended_at IS NOT NULL OR state = ?) AND cwd != '' AND ended_at > ?)
+		  )
+		ORDER BY CASE WHEN ended_at IS NULL AND state != ? THEN 0 ELSE 1 END,
+		         CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END,
+		         last_seen_at DESC, id DESC`,
+		issueID, onlyUserID, onlyUserID,
+		t3Cutoff, SessionEnded,
+		SessionEnded, t3Cutoff, endedCutoff,
+		SessionEnded, orphanCutoff,
+		SessionEnded)
 	if err != nil {
 		return nil, err
 	}
 	type cand struct {
-		sid   int64
-		uid   int64
-		rawT3 string
+		sid     int64
+		uid     int64
+		rawT3   string
+		machine string
+		cwd     string
+		ended   bool
 	}
 	var cands []cand
 	for rows.Next() {
 		var c cand
-		if err := rows.Scan(&c.sid, &c.uid, &c.rawT3); err != nil {
+		var endedAt sql.NullInt64
+		var state string
+		if err := rows.Scan(&c.sid, &c.uid, &c.rawT3, &c.machine, &c.cwd, &endedAt, &state); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		c.ended = endedAt.Valid || state == SessionEnded
 		cands = append(cands, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -65,17 +85,25 @@ func (s *Service) waitingT3SessionsForIssue(ctx context.Context, issueID, projec
 	rows.Close()
 
 	seenThreads := map[threadKey]bool{}
+	seenWorktrees := map[worktreeKey]bool{}
 	canSee := map[int64]bool{}
 	checked := map[int64]bool{}
 	var out []int64
 	for _, c := range cands {
 		t3 := cleanT3ThreadID(c.rawT3)
-		if t3 == "" {
-			continue
-		}
-		tk := threadKey{userID: c.uid, thread: t3}
-		if covered[tk] || seenThreads[tk] {
-			continue
+		if t3 != "" {
+			tk := threadKey{userID: c.uid, thread: t3}
+			if coveredThreads[tk] || seenThreads[tk] {
+				continue
+			}
+		} else if c.ended {
+			if c.cwd == "" {
+				continue
+			}
+			wk := worktreeKey{userID: c.uid, machine: c.machine, cwd: c.cwd}
+			if coveredWorktrees[wk] || seenWorktrees[wk] {
+				continue
+			}
 		}
 		if onlyUserID == 0 {
 			if !checked[c.uid] {
@@ -90,7 +118,11 @@ func (s *Service) waitingT3SessionsForIssue(ctx context.Context, issueID, projec
 				continue
 			}
 		}
-		seenThreads[tk] = true
+		if t3 != "" {
+			seenThreads[threadKey{userID: c.uid, thread: t3}] = true
+		} else if c.ended {
+			seenWorktrees[worktreeKey{userID: c.uid, machine: c.machine, cwd: c.cwd}] = true
+		}
 		out = append(out, c.sid)
 		if len(out) == maxIssueWakeSessions {
 			break
@@ -100,20 +132,55 @@ func (s *Service) waitingT3SessionsForIssue(ctx context.Context, issueID, projec
 }
 
 // issueWakeTargets resolves both live sessions to wake immediately and waiting
-// T3 sessions (ended or leave-alone) to park an issue-level wakeup on, using
-// one owner-scoping rule (assignees -> acting person -> newest single visible
-// session/thread). Coverage is tracked per (userID, t3Thread) so a user with
-// multiple T3 threads on the same issue keeps every waiting thread covered even
-// when another of their sessions is live (WP-2737, Audit 6016.1).
+// sessions (T3 ended/leave-alone, open non-T3 quiet/leave-alone, or ended
+// non-T3 within orphanMessageAge) to park an issue-level wakeup on, using one
+// owner-scoping rule (assignees -> acting person -> newest single visible
+// session/thread). Coverage is tracked per (userID, t3Thread) and per
+// (userID, machine, cwd) worktree (WP-2737, Audit 6016.1, Audit 6036.2).
 func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, actorUserID int64) (live, parked []int64, err error) {
 	assignees, err := s.issueAssigneeIDs(ctx, issueID)
 	if err != nil {
 		return nil, nil, err
 	}
+	resolveWaiting := func(sid int64, seenLive map[int64]bool, coveredThreads map[threadKey]bool, coveredWorktrees map[worktreeKey]bool) (liveID, parkID int64, err error) {
+		st, err := s.readSessionWakeState(ctx, sid)
+		if err != nil {
+			return 0, 0, err
+		}
+		// If an ended non-T3 session already has a live successor in its
+		// worktree (not bound to another issue), wake that successor directly.
+		if st.ended && st.t3Thread == "" && st.cwd != "" {
+			succ, serr := s.findLiveWorktreeSuccessor(ctx, sid, st, issueID)
+			if serr != nil {
+				return 0, 0, serr
+			}
+			if succ > 0 {
+				if seenLive[succ] {
+					return 0, 0, nil
+				}
+				succSt, serr := s.readSessionWakeState(ctx, succ)
+				if serr != nil {
+					return 0, 0, serr
+				}
+				if succSt.t3Thread != "" {
+					tk := threadKey{userID: succSt.userID, thread: succSt.t3Thread}
+					if coveredThreads[tk] {
+						return 0, 0, nil
+					}
+					coveredThreads[tk] = true
+				}
+				seenLive[succ] = true
+				coveredWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
+				return succ, 0, nil
+			}
+		}
+		return 0, sid, nil
+	}
 	collectOwners := func(owners []int64) ([]int64, []int64, error) {
 		var lv, pk []int64
 		seenLive := map[int64]bool{}
-		covered := map[threadKey]bool{}
+		coveredThreads := map[threadKey]bool{}
+		coveredWorktrees := map[worktreeKey]bool{}
 		for _, uid := range owners {
 			sids, err := s.liveSessionsForIssue(ctx, issueID, projectID, uid)
 			if err != nil {
@@ -131,10 +198,13 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 				// One wakeup a thread: the first of its session rows (the newest).
 				if st.t3Thread != "" {
 					tk := threadKey{userID: st.userID, thread: st.t3Thread}
-					if covered[tk] {
+					if coveredThreads[tk] {
 						continue
 					}
-					covered[tk] = true
+					coveredThreads[tk] = true
+				}
+				if st.cwd != "" {
+					coveredWorktrees[worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}] = true
 				}
 				lv = append(lv, sid)
 			}
@@ -143,14 +213,22 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 			if len(pk) >= maxIssueWakeSessions {
 				break
 			}
-			waiting, err := s.waitingT3SessionsForIssue(ctx, issueID, projectID, uid, covered)
+			waiting, err := s.waitingSessionsForIssue(ctx, issueID, projectID, uid, coveredThreads, coveredWorktrees)
 			if err != nil {
 				return nil, nil, err
 			}
 			for _, sid := range waiting {
-				pk = append(pk, sid)
-				if len(pk) >= maxIssueWakeSessions {
-					break
+				liveID, parkID, err := resolveWaiting(sid, seenLive, coveredThreads, coveredWorktrees)
+				if err != nil {
+					return nil, nil, err
+				}
+				if liveID > 0 {
+					lv = append(lv, liveID)
+				} else if parkID > 0 {
+					pk = append(pk, parkID)
+					if len(pk) >= maxIssueWakeSessions {
+						break
+					}
 				}
 			}
 		}
@@ -181,19 +259,29 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 	if len(sids) > 0 {
 		return sids[:1], nil, nil
 	}
-	waiting, err := s.waitingT3SessionsForIssue(ctx, issueID, projectID, 0, nil)
+	waiting, err := s.waitingSessionsForIssue(ctx, issueID, projectID, 0, nil, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(waiting) > 0 {
-		return nil, waiting[:1], nil
+		liveID, parkID, err := resolveWaiting(waiting[0], map[int64]bool{}, map[threadKey]bool{}, map[worktreeKey]bool{})
+		if err != nil {
+			return nil, nil, err
+		}
+		if liveID > 0 {
+			return []int64{liveID}, nil, nil
+		}
+		if parkID > 0 {
+			return nil, []int64{parkID}, nil
+		}
 	}
 	return nil, nil, nil
 }
 
 // parkStageMessage keeps a stage prompt or notice that found no live session
-// when the stage's session is an ended T3 one. It reports false on a fault
-// worth retrying.
+// when the stage's session is an ended T3 session (for thread reconnect) or an
+// ended non-T3 session within orphanMessageAge with a worktree cwd (for
+// moveOrphanMessages; Audit 6036.2). It reports false on a fault worth retrying.
 func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {
 	if stage.SessionID == nil || *stage.SessionID <= 0 {
 		return true
@@ -204,7 +292,7 @@ func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage Struct
 		s.log.WarnContext(ctx, "structured stage: read session to keep a message for", "stage", stage.ID, "session", sid, "err", err)
 		return false
 	}
-	if !st.ended || st.t3Thread == "" {
+	if !st.ended || (st.t3Thread == "" && !st.worktreeRestartable(s.nowMS())) {
 		return true
 	}
 	ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
@@ -216,10 +304,12 @@ func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage Struct
 		return true
 	}
 	if _, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false); err != nil {
-		s.log.WarnContext(ctx, "structured stage: keep message for T3 thread", "stage", stage.ID, "session", sid, "err", err)
+		s.log.WarnContext(ctx, "structured stage: keep message for session", "stage", stage.ID, "session", sid, "err", err)
 		return false
 	}
-	s.rehomeThreadWakeups(ctx)
+	if st.t3Thread != "" {
+		s.rehomeThreadWakeups(ctx)
+	}
 	return true
 }
 

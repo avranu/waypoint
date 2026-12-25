@@ -2613,11 +2613,7 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 	}
 	for _, q := range []string{
 		`UPDATE babysits SET session_id = ? WHERE session_id = ? AND ended_at IS NULL`,
-		`UPDATE session_messages SET session_id = ? WHERE session_id = ? AND state = 'queued' AND (step_key LIKE 'babysit:%' OR step_key LIKE 'stage:%'
-			OR step_key LIKE 'safety_release:%' OR step_key LIKE 'request:%' OR step_key LIKE 'pr_merge:%')`,
-		// The merge watches go too: a non-T3 one expires with its session.
-		// OR IGNORE: the new session may already watch that pull request.
-		`UPDATE OR IGNORE pr_merge_subscriptions SET session_id = ? WHERE session_id = ? AND state = 'waiting'`,
+		`UPDATE session_messages SET session_id = ? WHERE session_id = ? AND state = 'queued' AND step_key LIKE 'babysit:%'`,
 		`UPDATE structured_stage_runs SET session_id = ? WHERE session_id = ? AND state IN ('working', 'reviewing', 'revising')`,
 		`UPDATE agent_runs SET session_id = ? WHERE session_id = ? AND (ended_at IS NULL OR (outcome = 'paused'
 			AND id = (SELECT max(id) FROM agent_runs r WHERE r.issue_id = agent_runs.issue_id AND r.agent = agent_runs.agent)))`,
@@ -2626,7 +2622,60 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 			return err
 		}
 	}
-	return nil
+	// Re-check queued wakeups (stage, safety_release, request, pr_merge) and
+	// waiting PR-merge watches against threadWakeupCurrent before carrying them
+	// across /clear, matching moveOrphanMessages and rehomeThreadWakeups
+	// (Audit 6036.3).
+	wrows, err := t.QueryContext(ctx, `SELECT id, step_key FROM session_messages
+		WHERE session_id = ? AND state = 'queued'
+		  AND (step_key LIKE 'stage:%' OR step_key LIKE 'safety_release:%' OR step_key LIKE 'request:%' OR step_key LIKE 'pr_merge:%')
+		ORDER BY id`, from)
+	if err != nil {
+		return err
+	}
+	type clearMsg struct {
+		id  int64
+		key string
+	}
+	var wakeups []clearMsg
+	for wrows.Next() {
+		var m clearMsg
+		if serr := wrows.Scan(&m.id, &m.key); serr != nil {
+			_ = wrows.Close()
+			return serr
+		}
+		wakeups = append(wakeups, m)
+	}
+	err = wrows.Err()
+	_ = wrows.Close()
+	if err != nil {
+		return err
+	}
+	for _, m := range wakeups {
+		if err := s.transferQueuedWakeup(ctx, t, x.userID, to, m.id, from, m.key, false); err != nil {
+			return err
+		}
+	}
+	srows, err := t.QueryContext(ctx, `SELECT id, pr_id, expires_at FROM pr_merge_subscriptions
+		WHERE session_id = ? AND user_id = ? AND state = ? ORDER BY id`, from, x.userID, PRMergeSubWaiting)
+	if err != nil {
+		return err
+	}
+	var subs []mergeWatchTransfer
+	for srows.Next() {
+		var sub mergeWatchTransfer
+		if serr := srows.Scan(&sub.id, &sub.prID, &sub.expiresAt); serr != nil {
+			_ = srows.Close()
+			return serr
+		}
+		subs = append(subs, sub)
+	}
+	err = srows.Err()
+	_ = srows.Close()
+	if err != nil {
+		return err
+	}
+	return s.transferPRMergeWatches(ctx, t, x.userID, to, subs)
 }
 
 // afterDispatch runs the parts of dispatch that belong to agent sessions and
