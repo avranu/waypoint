@@ -4848,15 +4848,86 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
 		e.s.Wait()
 
-		// Advance 35 minutes (> sessionIdleAfter=30m, < strandedIdle=4h): actor2 must NOT be hijacked by actor3
-		// just because actor1's old claim on iss is expired!
+		// Advance 35 minutes (> sessionIdleAfter=30m, < strandedIdle=4h), run expireRuns for actor1's
+		// old claim, and verify actor2 STILL keeps stage binding and refuses actor3 hijack!
 		e.setClock(e.clockNow().Add(35 * time.Minute))
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatalf("expireRuns after actor2 takeover: %v", err)
+		}
+		runsAfterExpire, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runsAfterExpire[0].SessionID == nil || *runsAfterExpire[0].SessionID != actor2.Session {
+			t.Fatalf("expireRuns wiped replacement session %d binding, got %v", actor2.Session, runsAfterExpire[0].SessionID)
+		}
 		sess3 := insertAgentSession(t, e, e.admin.User.ID, "cli-rev-3", "openai/gpt-5.2-codex", "gpt-5.2-codex", false)
 		actor3 := &Actor{User: e.admin.User, Agent: "openai/gpt-5.2-codex", Session: sess3}
 		if _, err := e.s.FinishStructuredStage(e.ctx, actor3, a.p.Key, iss.Key, StageFinishInput{
 			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "hijack after 35m",
 		}); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("expected replacement session actor2 to stay protected past 30m idle, got %v", err)
+		}
+	})
+
+	t.Run("agent_resume_same_agent_after_clean_session_end_recovers_failed_stage", func(t *testing.T) {
+		a, iss, actor1, actor1b, _, _ := setupFailedInProgress(t)
+		e := a.env
+
+		// Clean SessionEnd leaves issues.claimed_by = actor1.Agent with ClaimedUntil > now,
+		// while UnbindSessionTx clears failed.SessionID = NULL.
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-fail-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd: %v", err)
+		}
+		// Same-agent replacement session actor1b calls AgentResume -> must archive failed batch and start fresh working stage.
+		if _, err := e.s.AgentResume(e.ctx, actor1b, iss.Key, ""); err != nil {
+			t.Fatalf("AgentResume same-agent after clean SessionEnd failed: %v", err)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if len(runs) == 0 || runs[0].State != StructuredStageWorking {
+			t.Fatalf("expected AgentResume to archive failed batch and start fresh working stage, got %+v", runs)
+		}
+		if runs[0].SessionID == nil || *runs[0].SessionID != actor1b.Session {
+			t.Fatalf("expected fresh working stage bound to %d, got %v", actor1b.Session, runs[0].SessionID)
+		}
+	})
+
+	t.Run("anti_self_reset_blocks_finish_only_takeover_session_after_unbind", func(t *testing.T) {
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+
+		// actor1 ends; actor2 takes over via FinishStructuredStage (no agent_run for actor2) and hits MaxRounds=2 -> StateFailed.
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd actor1: %v", err)
+		}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Round 2 by actor2",
+		}); err != nil {
+			t.Fatalf("actor2 FinishStructuredStage: %v", err)
+		}
+		aud2ID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		llm := &stageArbiterMockLLM{
+			served: "claude-opus-5-5",
+			answer: `{"decision":"fail","claims_verified":true,"blocking_defects_remain":true,"reason":"Still broken.","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "claude-opus-5-5")
+		aud2, _ := e.s.auditRow(e.ctx, aud2ID)
+		aud2.Model = "cursor/grok-4.7-high"
+		e.s.endAudit(e.ctx, aud2, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "a_test.go", Line: 20, Title: "Broken test"}},
+		})
+		e.s.Wait()
+		// End actor2 so failed.SessionID becomes NULL.
+		if _, err := e.s.SessionHook(e.ctx, actor2, []HookEvent{hook("box", "cli-rev-2", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd actor2: %v", err)
+		}
+		// actor2 (the failing session, despite having no agent_run) must NOT self-reset via AgentTake!
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err == nil {
+			t.Fatalf("FinishStructuredStage-only failing session actor2 must NOT self-reset after unbind")
 		}
 	})
 

@@ -1647,6 +1647,22 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 		if where := s.heldElsewhere(ctx, actor, i.ID, id); where != "" {
 			return "", invalid("%s: %s", i.Key, where)
 		}
+		// Route through claimIssueRecoverable when the claiming session ended
+		// cleanly (leaving ClaimedBy set) or a failed stage needs recovery, so
+		// stale failed-batch archival and anti-self-reset always run (WP-2679).
+		if !s.issueClaimLive(ctx, i) || s.hasFailedStage(ctx, i.ID) {
+			held = false
+		} else if s.stages != nil && actor != nil && actor.IsAgent() {
+			if active, serr := s.stages.ActiveStage(ctx, i.ID); serr == nil && active != nil && active.SessionID != nil && *active.SessionID > 0 && actor.Session != *active.SessionID {
+				sameLiveToken := actor.Session == 0 && i.ClaimedBy == id && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now
+				if !sameLiveToken && s.stageBoundSessionLive(ctx, i, *active.SessionID, active.UpdatedAt.UnixMilli(), now) {
+					if active.Blind {
+						return "", invalid("Cannot resume %s: deliverable %q is still held by another live session", i.Key, active.StageName)
+					}
+					return "", invalid("Cannot resume %s: active stage %q is still held by another live session", i.Key, active.StageName)
+				}
+			}
+		}
 	}
 	recovered := false
 	if !held {

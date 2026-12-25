@@ -1233,10 +1233,11 @@ func (s *Service) expireLapsedClaims(ctx context.Context, now int64) error {
 			s.log.WarnContext(ctx, "handoff: list lapsed claims", "err", err)
 		}
 		waitingCutoff := now - sessionEndedAfter.Milliseconds()
+		idleCutoff := now - sessionIdleAfter.Milliseconds()
 		for _, it := range items {
 			s.snapshotHandoffTx(ctx, t, it.issueID, it.agent, it.sessionID, HandoffTriggerLapsed)
 			if s.stages != nil {
-				if uerr := s.stages.UnbindLapsedIssueTx(ctx, t.Tx, it.issueID, waitingCutoff); uerr != nil {
+				if uerr := s.stages.UnbindLapsedIssueTx(ctx, t.Tx, it.issueID, it.sessionID, waitingCutoff, idleCutoff); uerr != nil {
 					s.log.WarnContext(ctx, "structured stage: unbind session on claim lapse", "issue_id", it.issueID, "err", uerr)
 				}
 			}

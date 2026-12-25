@@ -465,9 +465,21 @@ func (s *Store) ListStages(ctx context.Context, issueID int64) ([]StageRun, erro
 // state so concurrent aborts cannot be overwritten), skips remaining pending
 // stages in the same batch, and records OutcomeFailed on the decision (C5, 2465.17).
 func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun, reason string, addRounds, addFindings int, expectedStates ...string) (bool, error) {
-	ref := st.Reflexion
-	if ref == nil {
-		ref = []ReflexionEntry{}
+	ref := make([]ReflexionEntry, len(st.Reflexion))
+	copy(ref, st.Reflexion)
+	if st.SessionID != nil && *st.SessionID > 0 {
+		if len(ref) > 0 {
+			if ref[len(ref)-1].AuthorSession == 0 {
+				ref[len(ref)-1].AuthorSession = *st.SessionID
+			}
+		} else {
+			ref = append(ref, ReflexionEntry{
+				Round:         st.ReviewRound,
+				Kind:          "failed",
+				AuthorSession: *st.SessionID,
+				At:            s.k.NowMS(),
+			})
+		}
 	}
 	refJSON, err := json.Marshal(ref)
 	if err != nil {
@@ -836,22 +848,26 @@ func (s *Store) UnbindSessionTx(ctx context.Context, t *kernel.Tx, issueID, sess
 }
 
 // UnbindLapsedIssueTx clears session_id on working, revising, or failed stages
-// of issueID when its claim lease expires, except when the bound session is
-// actively waiting on its person (state='waiting' seen after waitingCutoff)
-// so permission-prompt sessions keep lapsed-hold protection (WP-2679).
-func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, waitingCutoff int64) error {
+// of issueID when its claim lease expires. When lapsedSessionID > 0, only that
+// session's binding is cleared so a live replacement session that took over
+// directly via FinishStructuredStage is never wiped. It also preserves any
+// live session seen after idleCutoff or actively waiting on its person
+// (state='waiting' seen after waitingCutoff) (WP-2679).
+func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, lapsedSessionID, waitingCutoff, idleCutoff int64) error {
 	if issueID == 0 {
 		return nil
 	}
 	now := s.k.NowMS()
 	_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
 		WHERE issue_id = ? AND session_id IS NOT NULL AND state IN (?, ?, ?)
+		  AND (? = 0 OR session_id = ?)
 		  AND NOT EXISTS (
 			SELECT 1 FROM agent_sessions x
 			WHERE x.id = structured_stage_runs.session_id
-			  AND x.ended_at IS NULL AND x.state = 'waiting' AND x.last_seen_at > ?
+			  AND x.ended_at IS NULL AND x.state != 'ended'
+			  AND ((x.state = 'waiting' AND x.last_seen_at > ?) OR x.last_seen_at > ?)
 		  )`,
-		now, issueID, StateWorking, StateRevising, StateFailed, waitingCutoff)
+		now, issueID, StateWorking, StateRevising, StateFailed, lapsedSessionID, lapsedSessionID, waitingCutoff, idleCutoff)
 	return err
 }
 

@@ -2597,8 +2597,10 @@ func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID
 			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(
 				SELECT 1 FROM agent_runs
 				WHERE issue_id = ? AND session_id = ? AND ended_at IS NOT NULL
-				  AND outcome != 'paused' AND ended_at >= ?
-			)`, iss.ID, boundID, stageUpdatedAt).Scan(&lapsedRun); err != nil {
+				  AND outcome != 'paused'
+				  AND id = (SELECT max(id) FROM agent_runs WHERE issue_id = ?)
+				  AND (ended_at >= ? OR outcome = 'expired')
+			)`, iss.ID, boundID, iss.ID, stageUpdatedAt).Scan(&lapsedRun); err != nil {
 				return true
 			}
 			if lapsedRun {
@@ -2689,27 +2691,48 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 		if actor.Session > 0 && failed.SessionID != nil && *failed.SessionID == actor.Session {
 			return true, false, failed
 		}
-		if actor.Session == 0 || failed.SessionID == nil || *failed.SessionID <= 0 {
-			failCutoff := failed.UpdatedAt.UnixMilli()
-			if failed.FinishedAt != nil {
-				failCutoff = failed.FinishedAt.UnixMilli()
+		var failedAuthorSess int64
+		for i := len(failed.Reflexion) - 1; i >= 0; i-- {
+			if failed.Reflexion[i].AuthorSession > 0 {
+				failedAuthorSess = failed.Reflexion[i].AuthorSession
+				break
 			}
-			var lastSess sql.NullInt64
-			var lastAgent string
-			rerr := s.db.R.QueryRowContext(ctx, `SELECT session_id, agent FROM agent_runs
-				WHERE issue_id = ? AND started_at <= ? ORDER BY started_at DESC, id DESC LIMIT 1`, iss.ID, failCutoff).Scan(&lastSess, &lastAgent)
-			if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+		}
+		if actor.Session > 0 && failedAuthorSess > 0 {
+			if failedAuthorSess == actor.Session {
 				return true, false, failed
 			}
-			if rerr == nil {
-				if actor.Session > 0 {
-					if lastSess.Valid && lastSess.Int64 == actor.Session {
+		} else if actor.Session == 0 || (failed.SessionID == nil || *failed.SessionID <= 0) {
+			if actor.Session == 0 && failedAuthorSess > 0 {
+				var failedAgent string
+				if serr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, '') FROM agent_sessions WHERE id = ?`, failedAuthorSess).Scan(&failedAgent); serr == nil {
+					callerAgent := kernel.FirstNonEmpty(claimingAgent, actor.AgentName())
+					if callerAgent == "" || failedAgent == "" || AgentMatches(failedAgent, callerAgent) {
 						return true, false, failed
 					}
-				} else {
-					callerAgent := kernel.FirstNonEmpty(claimingAgent, actor.AgentName())
-					if callerAgent == "" || lastAgent == "" || AgentMatches(lastAgent, callerAgent) {
-						return true, false, failed
+				}
+			} else {
+				failCutoff := failed.UpdatedAt.UnixMilli()
+				if failed.FinishedAt != nil {
+					failCutoff = failed.FinishedAt.UnixMilli()
+				}
+				var lastSess sql.NullInt64
+				var lastAgent string
+				rerr := s.db.R.QueryRowContext(ctx, `SELECT session_id, agent FROM agent_runs
+					WHERE issue_id = ? AND started_at <= ? ORDER BY started_at DESC, id DESC LIMIT 1`, iss.ID, failCutoff).Scan(&lastSess, &lastAgent)
+				if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+					return true, false, failed
+				}
+				if rerr == nil {
+					if actor.Session > 0 {
+						if lastSess.Valid && lastSess.Int64 == actor.Session {
+							return true, false, failed
+						}
+					} else {
+						callerAgent := kernel.FirstNonEmpty(claimingAgent, actor.AgentName())
+						if callerAgent == "" || lastAgent == "" || AgentMatches(lastAgent, callerAgent) {
+							return true, false, failed
+						}
 					}
 				}
 			}
