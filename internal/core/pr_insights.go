@@ -334,8 +334,16 @@ func (s *Service) fillPRs(ctx context.Context, actor *Actor, prs []*PRSummary) e
 	}
 	in := idList(len(ids))
 	// #nosec G202 -- in is placeholders only; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id, kind, bot, CASE WHEN relay_author != '' THEN relay_author ELSE actor END, count(*), max(created_at)
-		FROM pr_events WHERE pr_id IN (`+in+`) GROUP BY pr_id, kind, bot, CASE WHEN relay_author != '' THEN relay_author ELSE actor END`, ids...)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT e.pr_id, e.kind, e.bot,
+		CASE WHEN fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
+			THEN CASE WHEN e.relayed_from NOT IN ('', 'mirror') THEN e.relay_author ELSE '' END
+			ELSE CASE WHEN e.relay_author != '' THEN e.relay_author ELSE e.actor END
+		END AS who,
+		count(*), max(e.created_at)
+		FROM pr_events e
+		JOIN pull_requests p ON p.id = e.pr_id
+		JOIN forges fg ON fg.id = p.forge_id
+		WHERE e.pr_id IN (`+in+`) GROUP BY e.pr_id, e.kind, e.bot, who`, ids...)
 	if err != nil {
 		return err
 	}
@@ -355,20 +363,20 @@ func (s *Service) fillPRs(ctx context.Context, actor *Actor, prs []*PRSummary) e
 		case "commented":
 			if bot {
 				p.Comments.Bots += n
-			} else {
+			} else if who != "" {
 				p.Comments.People += n
 			}
 		case "reviewed", "approved", "changes_requested":
 			if bot {
 				p.Reviews.Bots += n
-			} else {
+			} else if who != "" {
 				p.Reviews.People += n
-			}
-			if !bot && kind == "approved" && !slices.Contains(p.Approvals, who) {
-				p.Approvals = append(p.Approvals, who)
-			}
-			if !bot && kind == "changes_requested" {
-				p.ChangesRequested += n
+				if kind == "approved" && !slices.Contains(p.Approvals, who) {
+					p.Approvals = append(p.Approvals, who)
+				}
+				if kind == "changes_requested" {
+					p.ChangesRequested += n
+				}
 			}
 		}
 		if t := msTime(last); t.After(p.LastActivity) {

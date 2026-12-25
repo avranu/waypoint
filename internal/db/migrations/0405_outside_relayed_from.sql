@@ -99,10 +99,44 @@ DROP TABLE wp2705_mirror_comments;
 UPDATE project_repos SET last_synced_at = NULL
 WHERE sync_issues = 1 AND forge_id IN (SELECT id FROM forges WHERE mirror_account != '');
 
+-- Quarantine previously imported mirror-account PR review comments that were
+-- not explicitly approved in outside_pr_text and are not from an allowlisted
+-- trusted relayed review bot (same pattern as 0079_outside_pulls.sql).
+-- Clearing body and setting gone_at hides them from all readers immediately;
+-- the next syncReviewComments re-screens them against the forge and restores
+-- trusted comments with their verdicts intact.
+UPDATE review_comments
+SET body = '',
+    bot = 0,
+    gone_at = coalesce(gone_at, CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+WHERE kind != 'finding' AND finding_id IS NULL
+  AND EXISTS (
+      SELECT 1 FROM pull_requests p
+      JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
+      WHERE p.id = review_comments.pr_id
+        AND lower(review_comments.author) = lower(g.mirror_account)
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM outside_pr_text o
+      WHERE o.pr_id = review_comments.pr_id AND o.state = 'approved' AND o.external_id != ''
+        AND (o.external_id = review_comments.ext_id
+             OR (review_comments.kind = 'relayed' AND review_comments.ext_id LIKE o.external_id || '.%'))
+  )
+  AND NOT (
+      review_comments.relay_author != ''
+      AND EXISTS (
+          SELECT 1 FROM json_each(coalesce(
+              (SELECT value FROM server_settings WHERE key = 'trusted_relayed_review_bots' AND trim(value) != '' AND json_valid(value) AND json_type(value) = 'array'),
+              '["coderabbitai[bot]"]'
+          )) WHERE lower(trim(value)) = lower(review_comments.relay_author)
+      )
+  );
+
 -- Name the reviewer behind history rows the mirror posted before the relay
--- columns, from the header at the start of the stored excerpt. Left unnamed,
--- a mirrored "changes requested" is keyed by the mirror account, and no later
--- relayed review, even that reviewer's approval, would ever replace it.
+-- columns, from the header at the start of the stored excerpt, and recompute
+-- bot from the trusted relayed review-bot allowlist so pre-upgrade human
+-- reviews (stored with bot=1 while mirror_account was listed as an agent)
+-- hold merges and count as people again.
 WITH head(forge, tail) AS (
     SELECT f.column1, ' ' || v.column1 || ' on ' || f.column2 || p.column1
     FROM (VALUES ('reviewed'), ('commented'), ('replied'), ('approved'), ('requested changes')) v,
@@ -120,5 +154,26 @@ WITH head(forge, tail) AS (
     SELECT m.id, m.author, head.forge
     FROM mirrored m JOIN head ON substr(m.rest, 1, length(head.tail)) = head.tail
 )
-UPDATE pr_events SET relay_author = named.author, relayed_from = named.forge
+UPDATE pr_events
+SET relay_author = named.author,
+    relayed_from = named.forge,
+    bot = CASE WHEN EXISTS (
+        SELECT 1 FROM json_each(coalesce(
+            (SELECT value FROM server_settings WHERE key = 'trusted_relayed_review_bots' AND trim(value) != '' AND json_valid(value) AND json_type(value) = 'array'),
+            '["coderabbitai[bot]"]'
+        )) WHERE lower(trim(value)) = lower(named.author)
+    ) THEN 1 ELSE 0 END
 FROM named WHERE pr_events.id = named.id;
+
+-- Tag remaining unattributed historical mirror history rows (blanked or
+-- headerless bodies) with relayed_from='mirror' so transport rows never
+-- masquerade as human reviewers or permanently wedge changesRequestedBy.
+UPDATE pr_events
+SET relayed_from = 'mirror'
+WHERE relay_author = '' AND relayed_from = ''
+  AND EXISTS (
+      SELECT 1 FROM pull_requests pr
+      JOIN forges g ON g.id = pr.forge_id AND g.mirror_account != ''
+      WHERE pr.id = pr_events.pr_id
+        AND lower(pr_events.actor) = lower(g.mirror_account)
+  );

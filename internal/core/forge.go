@@ -367,14 +367,17 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		sets, args = append(sets, "mirror_account = ?"), append(args, account)
 	}
 	if len(sets) > 0 {
+		var rereadPRs []int64
 		err := s.write(ctx, actor, func(t *tx) error {
+			rereadPRs = nil
 			// #nosec G202 -- only fixed column names and ? placeholders are joined in; values are bound
 			if _, err := t.ExecContext(ctx, `UPDATE forges SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, id)...); err != nil {
 				return err
 			}
 			if newMirrorAccount != "" {
-				if err := s.quarantineMirrorImports(ctx, t, id, newMirrorAccount); err != nil {
-					return err
+				var qerr error
+				if rereadPRs, qerr = s.quarantineMirrorImports(ctx, t, id, newMirrorAccount); qerr != nil {
+					return qerr
 				}
 			}
 			if len(changes) > 0 {
@@ -393,6 +396,7 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		if err != nil {
 			return nil, err
 		}
+		s.rereadReviewComments(ctx, rereadPRs)
 	}
 	return s.forgeByID(ctx, id)
 }

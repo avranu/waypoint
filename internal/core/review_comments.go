@@ -439,6 +439,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	}
 	ours := s.waypointPosters(ctx, f)
 	var in []rcIn
+	admittedExt := map[string]bool{}
 	var seq uint64 // which read of the forge this is
 	if th, ok := s.Forges.(ForgeThreads); ok {
 		var threads []ReviewThread
@@ -448,6 +449,9 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		}
 		for _, t := range s.screenThreads(ctx, f, pr, threads) {
 			for _, c := range t.Comments {
+				if c.ID != "" {
+					admittedExt[c.ID] = true
+				}
 				if !isReviewComment(pr, c.Author, c.Body, "inline", "") {
 					continue
 				}
@@ -493,6 +497,9 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		}
 		own := s.ownCommentIDs(ctx, pr.ID)
 		for _, n := range s.screenNotes(ctx, f, pr, notes) {
+			if n.ID != "" {
+				admittedExt[n.ID] = true
+			}
 			if !isReviewComment(pr, n.Author, n.Body, n.Kind, n.State) {
 				continue
 			}
@@ -677,6 +684,11 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			delete(have, key)
 			if c.resolved && !slices.Contains([]string{VerdictFixed, VerdictVerified, VerdictDismissed, VerdictRejected, VerdictResolved, VerdictDeferred}, verdicts[id]) {
 				dismiss = append(dismiss, change{id: id, to: VerdictDismissed, who: cmp(c.resolvedBy, "someone")})
+			}
+		}
+		for extID := range admittedExt {
+			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'held'`, pr.ID, extID); err != nil {
+				return err
 			}
 		}
 		for _, id := range have {
@@ -992,7 +1004,10 @@ func (s *Service) checkedAgain(ctx context.Context, pr *PullRequest, rc *PRRevie
 	}
 	if rc.Bot {
 		for _, o := range all {
-			if o.id != rc.id && o.mirrored() == rc.mirrored() && strings.EqualFold(cmp(o.relayAuthor, o.Author), reviewer) && o.CreatedAt.UnixMilli() > fixedAt &&
+			if o.id != rc.id && o.mirrored() == rc.mirrored() &&
+				(!rc.mirrored() || strings.EqualFold(o.relayedFrom, rc.relayedFrom)) &&
+				strings.EqualFold(cmp(o.relayAuthor, o.Author), reviewer) &&
+				o.CreatedAt.UnixMilli() > fixedAt &&
 				(rc.Path == "" || o.Path == rc.Path) && similarText(o.Body, rc.Body) {
 				return "", false
 			}

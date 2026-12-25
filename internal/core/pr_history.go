@@ -188,8 +188,9 @@ func prHistory(old, cur *PullRequest, actor string, now int64) []prEventRow {
 	return out
 }
 
-// savePREvents stores history rows (a repeated delivery is ignored) and
-// records people's merges in the audit log. It reports which were new.
+// savePREvents stores history rows (a repeated delivery is ignored, except that
+// a redelivery carrying a relay_author backfills a prior unattributed mirror
+// row) and records people's merges in the audit log.
 func (s *Service) savePREvents(ctx context.Context, t *tx, pr *PullRequest, rows []prEventRow, projectID int64, audit bool) error {
 	for _, r := range rows {
 		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO pr_events(pr_id, kind, actor, relay_author, relayed_from, bot, own, sha, url, body, ext_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -197,7 +198,17 @@ func (s *Service) savePREvents(ctx context.Context, t *tx, pr *PullRequest, rows
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 || !audit || r.bot || r.actor == "" {
+		if n, _ := res.RowsAffected(); n == 0 {
+			if r.extID != "" && r.relayAuthor != "" {
+				if _, err := t.ExecContext(ctx, `UPDATE pr_events SET relay_author = ?, relayed_from = ?, bot = ?
+					WHERE pr_id = ? AND kind = ? AND ext_id = ? AND relay_author = ''`,
+					r.relayAuthor, r.relayedFrom, boolInt(r.bot), pr.ID, r.kind, r.extID); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if !audit || r.bot || r.actor == "" || r.relayedFrom == "mirror" {
 			continue
 		}
 		e := AuditEntry{Category: AuditApproval, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,

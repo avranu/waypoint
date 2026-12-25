@@ -193,14 +193,90 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 			detail = "set to " + strings.Join(cleaned, ", ")
 			effective = cleaned
 		}
-		for _, bot := range effective {
-			ids, err := queryIDs(ctx, t, `DELETE FROM outside_pr_text
-				WHERE state = 'held' AND external_id != '' AND relayed_from != '' AND relayed_from != 'mirror'
-					AND author = ? COLLATE NOCASE RETURNING pr_id`, bot)
-			if err != nil {
-				return err
-			}
-			reread = append(reread, ids...)
+		botPlaceholders := strings.Repeat("?,", len(effective))
+		botPlaceholders = botPlaceholders[:len(botPlaceholders)-1]
+		botArgs := make([]any, len(effective))
+		for i, b := range effective {
+			botArgs[i] = strings.ToLower(b)
+		}
+		// Keep held outside_pr_text rows intact until syncReviewComments
+		// atomically ingests them into review_comments; just record which PRs
+		// need rereading so a crash or failed sync never loses held comments.
+		// #nosec G202 -- botPlaceholders is fixed '?' placeholders only; values are bound
+		letInIDs, err := queryIDs(ctx, t, `SELECT DISTINCT pr_id FROM outside_pr_text
+			WHERE state = 'held' AND external_id != '' AND relayed_from NOT IN ('', 'mirror')
+				AND lower(author) IN (`+botPlaceholders+`)`, botArgs...)
+		if err != nil {
+			return err
+		}
+		reread = append(reread, letInIDs...)
+		// Also reread open/draft PRs whose comments for a newly-allowed bot
+		// were quarantined earlier without a subsequent sync.
+		// #nosec G202 -- botPlaceholders is fixed '?' placeholders only; values are bound
+		restoreIDs, err := queryIDs(ctx, t, `SELECT DISTINCT c.pr_id FROM review_comments c
+			JOIN pull_requests p ON p.id = c.pr_id
+			JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
+			WHERE c.gone_at IS NOT NULL AND c.kind != 'finding' AND c.finding_id IS NULL
+				AND p.state IN ('open', 'draft')
+				AND lower(c.author) = lower(g.mirror_account)
+				AND c.relay_author != '' AND lower(c.relay_author) IN (`+botPlaceholders+`)`, botArgs...)
+		if err != nil {
+			return err
+		}
+		reread = append(reread, restoreIDs...)
+		// Immediately quarantine live review_comments from bots removed from
+		// the allowlist (unless person-approved or mapped as a source-forge
+		// person) so revoked bot text is hidden before the next sync runs.
+		revokeArgs := append([]any{s.nowMS()}, botArgs...)
+		// #nosec G202 -- botPlaceholders is fixed '?' placeholders only; values are bound
+		revokedIDs, err := queryIDs(ctx, t, `UPDATE review_comments
+			SET body = '', bot = 0, gone_at = ?
+			WHERE gone_at IS NULL AND kind != 'finding' AND finding_id IS NULL
+				AND bot = 1 AND relay_author != ''
+				AND EXISTS (
+					SELECT 1 FROM pull_requests p
+					JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
+					WHERE p.id = review_comments.pr_id
+						AND lower(review_comments.author) = lower(g.mirror_account)
+				)
+				AND lower(relay_author) NOT IN (`+botPlaceholders+`)
+				AND NOT EXISTS (
+					SELECT 1 FROM outside_pr_text o
+					WHERE o.pr_id = review_comments.pr_id AND o.state = 'approved' AND o.external_id != ''
+						AND (o.external_id = review_comments.ext_id
+							OR (review_comments.kind = 'relayed' AND review_comments.ext_id LIKE o.external_id || '.%'))
+				)
+				AND NOT (
+					relayed_from NOT IN ('', 'mirror')
+					AND EXISTS (
+						SELECT 1 FROM forge_people fp
+						JOIN forges sg ON sg.id = fp.forge_id
+						WHERE sg.kind = review_comments.relayed_from
+							AND fp.login = review_comments.relay_author COLLATE NOCASE
+							AND fp.user_id IS NOT NULL
+							AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(fp.login))
+					)
+				)
+			RETURNING pr_id`, revokeArgs...)
+		if err != nil {
+			return err
+		}
+		reread = append(reread, revokedIDs...)
+		// Keep pr_events.bot in sync with the allowlist for attributed mirrored
+		// review events.
+		evArgs := append(append([]any{}, botArgs...), botArgs...)
+		// #nosec G202 -- botPlaceholders is fixed '?' placeholders only; values are bound
+		if _, err := t.ExecContext(ctx, `UPDATE pr_events
+			SET bot = CASE WHEN lower(relay_author) IN (`+botPlaceholders+`) THEN 1 ELSE 0 END
+			WHERE relay_author != '' AND relayed_from NOT IN ('', 'mirror')
+				AND EXISTS (
+					SELECT 1 FROM pull_requests p
+					JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
+					WHERE p.id = pr_events.pr_id
+						AND lower(pr_events.actor) = lower(g.mirror_account)
+				)
+				AND bot != CASE WHEN lower(relay_author) IN (`+botPlaceholders+`) THEN 1 ELSE 0 END`, evArgs...); err != nil {
+			return err
 		}
 		t.audit(AuditEntry{Action: "settings.relayed_review_bots", Category: AuditSettings, TargetType: "settings", Target: trustedRelayedReviewBotsSetting, Detail: detail})
 		return nil

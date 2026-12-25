@@ -139,15 +139,19 @@ type ShippingRun struct {
 // changesRequestedBy lists the people whose latest review of the pull
 // request asked for changes. Mirrored reviews are keyed by (relayed_from,
 // relay_author) so distinct source-forge reviewers never collapse onto the
-// shared mirror transport account (WP-2705).
+// shared mirror transport account; unattributed mirror transport rows
+// (relay_author=”) are never attributed to the mirror account itself (WP-2705).
 func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.relay_author, e.relayed_from, e.kind FROM pr_events e
 		JOIN pull_requests p ON p.id = e.pr_id
 		JOIN forges fg ON fg.id = p.forge_id
 		LEFT JOIN forge_people fp ON fp.forge_id = p.forge_id AND fp.login = e.actor
 		WHERE e.pr_id = ? AND e.bot = 0 AND e.actor != '' AND e.kind IN ('approved','changes_requested')
-			AND NOT (e.relayed_from = '' AND fp.forge_id IS NOT NULL AND fp.user_id IS NULL
-				AND (fg.mirror_account = '' OR lower(fg.mirror_account) != lower(e.actor)))
+			AND CASE
+				WHEN fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
+				THEN e.relay_author != '' AND e.relayed_from NOT IN ('', 'mirror')
+				ELSE NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL)
+			END
 		ORDER BY e.created_at, e.id`, prID)
 	if err != nil {
 		return nil, err

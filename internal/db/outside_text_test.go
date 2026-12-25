@@ -116,11 +116,20 @@ func TestMirrorQuarantineMigration0405(t *testing.T) {
 		`INSERT INTO audit_log(user_id, action, category, project_id, target_type, target_id, target, detail, created_at) VALUES
 			(1, 'outside.approve', 'approval', 1, 'issue', 2, 'WP-2', 'approved a comment by forge-sync from outside', 20)`,
 		`INSERT INTO pull_requests(id, forge_id, repo, number, created_at, updated_at) VALUES (1, 4, 'me/web', 7, 0, 0)`,
-		`INSERT INTO pr_events(pr_id, kind, actor, body, ext_id, created_at) VALUES
-			(1, 'changes_requested', 'forge-sync', '**alice** requested changes on GitHub: Hold it.', 'a', 1),
-			(1, 'approved', 'forge-sync', '**bo-b** approved on Forgejo.', 'b', 2),
-			(1, 'commented', 'forge-sync', 'no header: **eve** approved on GitHub.', 'c', 3),
-			(1, 'approved', 'me', '**alice** approved on GitHub: typed by me', 'd', 4)`,
+		`INSERT INTO outside_pr_text(pr_id, external_id, kind, author, body, body_hash, state, created_at, updated_at) VALUES
+			(1, 'rc-approved', 'comment', 'mallory', 'approved text', 'h1', 'approved', 1, 1)`,
+		`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at) VALUES
+			(1, 'comment', 'rc-stranger', 'forge-sync', 0, '**mallory** commented on GitHub: secret prompt injection', 'mallory', 1, 1, 1),
+			(1, 'comment', 'rc-approved', 'forge-sync', 0, 'approved text', 'mallory', 2, 2, 2),
+			(1, 'relayed', 'rc-cr.1', 'forge-sync', 1, '**coderabbitai[bot]** reviewed on a.go: fix nil', 'coderabbitai[bot]', 3, 3, 3),
+			(1, 'comment', 'rc-native', 'me', 0, 'native human review', '', 4, 4, 4)`,
+		`INSERT INTO pr_events(pr_id, kind, actor, bot, body, ext_id, created_at) VALUES
+			(1, 'changes_requested', 'forge-sync', 1, '**alice** requested changes on GitHub: Hold it.', 'a', 1),
+			(1, 'approved', 'forge-sync', 1, '**bo-b** approved on Forgejo.', 'b', 2),
+			(1, 'commented', 'forge-sync', 0, 'no header: **eve** approved on GitHub.', 'c', 3),
+			(1, 'approved', 'me', 0, '**alice** approved on GitHub: typed by me', 'd', 4),
+			(1, 'reviewed', 'forge-sync', 0, '**coderabbitai[bot]** reviewed on GitHub: Look here.', 'e', 5),
+			(1, 'changes_requested', 'forge-sync', 0, '', 'f', 6)`,
 		`INSERT INTO events(issue_id, kind, new_value, data, created_at) VALUES (3, 'issue.commented', 'zebra_laundered', '{"comment_id":1}', 15)`,
 		`INSERT INTO issue_search(rowid, key, title, body) VALUES (3, 'WP-3', 'Native', 'Written natively. zebra_laundered native human note')`,
 	} {
@@ -157,8 +166,16 @@ func TestMirrorQuarantineMigration0405(t *testing.T) {
 	check(`SELECT draft, outside FROM issues WHERE id = 2`, int64(0), int64(0))
 	check(`SELECT draft, outside, text_agent, reporter_agent FROM issues WHERE id = 3`, int64(0), int64(0), "forge/me", "forge/me")
 	check(`SELECT group_concat(body, '; ') FROM (SELECT body FROM comments ORDER BY id)`, "native human note; approved mirrored note")
-	check(`SELECT group_concat(ext_id || '=' || relay_author || '@' || relayed_from, ' ') FROM (SELECT * FROM pr_events ORDER BY id)`,
-		"a=alice@github b=bo-b@forgejo c=@ d=@")
+	// 6004.1: pre-upgrade stranger mirrored review_comments are blanked & marked gone,
+	// while approved, allowlisted coderabbitai[bot], and native comments stay intact.
+	check(`SELECT body, bot, gone_at IS NOT NULL FROM review_comments WHERE ext_id = 'rc-stranger'`, "", int64(0), int64(1))
+	check(`SELECT body, gone_at IS NULL FROM review_comments WHERE ext_id = 'rc-approved'`, "approved text", int64(1))
+	check(`SELECT body, bot, gone_at IS NULL FROM review_comments WHERE ext_id = 'rc-cr.1'`, "**coderabbitai[bot]** reviewed on a.go: fix nil", int64(1), int64(1))
+	check(`SELECT body, gone_at IS NULL FROM review_comments WHERE ext_id = 'rc-native'`, "native human review", int64(1))
+	// 6004.2 & 6004.6: relay_author, relayed_from, and bot are all backfilled cleanly,
+	// and unattributed/blank mirror rows are tagged relayed_from='mirror'.
+	check(`SELECT group_concat(ext_id || '=' || relay_author || '@' || relayed_from || ':' || bot, ' ') FROM (SELECT * FROM pr_events ORDER BY id)`,
+		"a=alice@github:0 b=bo-b@forgejo:0 c=@mirror:0 d=@:0 e=coderabbitai[bot]@github:1 f=@mirror:0")
 	check(`SELECT outside_quarantined FROM issues WHERE id = 1`, int64(1))
 	check(`SELECT issue_id, forge_id, external_id, author, relayed_from FROM outside_text`, int64(3), int64(4), "81", "forge-sync", "mirror")
 	check(`SELECT new_value FROM events WHERE kind = 'issue.commented'`, "")
