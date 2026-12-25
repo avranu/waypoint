@@ -231,6 +231,19 @@ func offers(labels, runsOn []string) bool {
 	return true
 }
 
+// simJobEarlier reports whether job a (ready at start) should be scheduled
+// ahead of job b (ready at bStart): earliest start first, then higher-priority
+// runner lane (urgent > priority > normal), then lowest Forgejo job ID.
+func simJobEarlier(start time.Time, a simJob, bStart time.Time, b simJob) bool {
+	if !start.Equal(bStart) {
+		return start.Before(bStart)
+	}
+	if ar, br := ciJobLaneRank(a.runsOn), ciJobLaneRank(b.runsOn); ar != br {
+		return ar < br
+	}
+	return a.id < b.id
+}
+
 // simulate plays the queue forward from now. Running jobs hold a slot of a
 // runner that offers their labels (the most specialised runners are kept
 // for the jobs only they can take) until their end. Then, whenever a slot
@@ -309,7 +322,7 @@ func simulate(now time.Time, pool []CIPoolRunner, jobs []simJob) {
 					k, start = n, st
 				}
 			}
-			if bi < 0 || start.Before(bStart) || (start.Equal(bStart) && (ciJobLaneRank(j.runsOn) < ciJobLaneRank(jobs[bi].runsOn) || (ciJobLaneRank(j.runsOn) == ciJobLaneRank(jobs[bi].runsOn) && j.id < jobs[bi].id))) {
+			if bi < 0 || simJobEarlier(start, *j, bStart, jobs[bi]) {
 				bi, bk, bStart = i, k, start
 			}
 		}

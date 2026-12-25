@@ -1454,7 +1454,7 @@ func (s *Service) ciRef(snap *ciSnapshot, d *ciRepoData, ok bool, key string, ru
 	if pr, found := snap.prs[ciPRKey(d.ref.forge.ID, d.ref.repo, r.SHA)]; found {
 		r.PR = &pr
 	}
-	r.Urgent = isUrgentStackBranch(r.Ref) || (r.PR != nil && r.PR.Urgent)
+	r.Urgent = ciRefWantsUrgent(r)
 	if !ok {
 		return CIRef{ForgeID: r.ForgeID, Hidden: true, Workflow: r.Workflow, Event: r.Event, Created: r.Created}
 	}
@@ -1597,6 +1597,22 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 		if r.Error != "" && !r.Hidden {
 			out = append(out, CIAlert{Level: "warn", Title: "Couldn't read Actions of " + r.Repo, Body: r.Error})
 		}
+	}
+	missed, routed := ciUrgentLaneAudit(b)
+	ciUrgentLaneRuns.WithLabelValues("routed").Set(float64(routed))
+	ciUrgentLaneRuns.WithLabelValues("missed").Set(float64(len(missed)))
+	for _, r := range missed {
+		what := r.Ref
+		if r.PR != nil {
+			what = fmt.Sprintf("#%d", r.PR.Number)
+		}
+		out = append(out, CIAlert{
+			Level: "warn",
+			Title: fmt.Sprintf("%s run #%d (%s) is urgent but its jobs are not on %s", r.Repo, r.RunNumber, what, ciUrgentRunnerLabel),
+			Body:  "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
+			URL:   r.URL,
+			key:   fmt.Sprintf("urgent_lane_missed:%d:%s:%d", r.ForgeID, strings.ToLower(r.Repo), r.RunID),
+		})
 	}
 	return out
 }

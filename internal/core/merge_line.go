@@ -1394,6 +1394,11 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 		return
 	}
 	st.ID, _ = res.LastInsertId()
+	lane := "normal"
+	if urgent {
+		lane = "urgent"
+	}
+	ciUrgentCandidatesTotal.WithLabelValues(lane).Inc()
 	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip), "urgent", urgent)
 }
 

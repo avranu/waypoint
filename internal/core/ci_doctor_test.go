@@ -733,8 +733,43 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(d.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" && f.Repo == "acme/app" }) {
-		t.Fatalf("expected urgent_lane_missed finding, got %+v", d.Findings)
+	var missed, dupPool int
+	for _, f := range d.Findings {
+		if f.Kind == "urgent_lane_missed" && f.Repo == "acme/app" {
+			missed++
+		}
+		if f.Kind == "pool" && strings.Contains(f.Title, "not on "+ciUrgentRunnerLabel) {
+			dupPool++
+		}
+	}
+	if missed != 1 || dupPool != 0 {
+		t.Fatalf("expected 1 urgent_lane_missed and 0 duplicate pool findings, got missed=%d dupPool=%d (%+v)", missed, dupPool, d.Findings)
+	}
+	// wp ci status (CIBoard.Alerts) surfaces the same warning directly.
+	b, err := e.s.CIBoard(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasAlert(b, "not on "+ciUrgentRunnerLabel) {
+		t.Errorf("CIBoard missing urgent_lane_missed alert: %+v", b.Alerts)
+	}
+
+	// Event mismatch: a push to main matching an urgent PR SHA or a non-push PR
+	// run on a branch named wp-queue/...-urgent without ci-urgent must not fire.
+	dMismatch := &CIDoctor{}
+	doctorFindings(dMismatch, &CIBoard{
+		Pools: []CIPool{{ForgeID: f.ID, Runners: []CIPoolRunner{{Name: "legba", Labels: []string{"forgejo-ci-urgent"}, Capacity: 2}}}},
+		Runs: []CIRun{
+			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 201, RunNumber: 8171, Event: "push", Ref: "main", PR: &CIPRRef{Number: 900, Urgent: true}}},
+			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 202, RunNumber: 8172, Event: "pull_request", Ref: "wp-queue/main/900-abc-urgent"}},
+		},
+		Queued: []CIJob{
+			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 201}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
+			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 202}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
+		},
+	}, now)
+	if slices.ContainsFunc(dMismatch.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" }) {
+		t.Errorf("unexpected urgent_lane_missed on event mismatch: %+v", dMismatch.Findings)
 	}
 
 	// Once routed to forgejo-ci-urgent, the finding disappears.

@@ -2848,6 +2848,9 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			Next: "wp ci status"})
 	}
 	for _, a := range b.Alerts {
+		if strings.HasPrefix(a.key, "urgent_lane_missed:") {
+			continue // surfaced as Kind "urgent_lane_missed" by doctorUrgentLaneRouting below
+		}
 		level := map[string]string{"error": "problem", "warn": "warn"}[a.Level]
 		if level == "" {
 			continue
@@ -2980,61 +2983,8 @@ func doctorBottleneck(d *CIDoctor) {
 // forge whose pool advertises forgejo-ci-urgent, yet none of its active jobs
 // asks for forgejo-ci-urgent (WP-2851).
 func doctorUrgentLaneRouting(b *CIBoard, add func(CIFinding)) {
-	urgentForge := map[int64]bool{}
-	for _, pool := range b.Pools {
-		for _, rn := range pool.Runners {
-			if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
-				urgentForge[pool.ForgeID] = true
-				break
-			}
-		}
-	}
-	if len(urgentForge) == 0 {
-		return
-	}
-	type runKey struct {
-		forge int64
-		repo  string
-		id    int64
-	}
-	type laneCheck struct {
-		active, urgent bool
-	}
-	lanes := map[runKey]*laneCheck{}
-	record := func(j CIJob) {
-		if j.Hidden || !ciPending(j.Status) || len(j.RunsOn) == 0 {
-			return
-		}
-		k := runKey{j.ForgeID, strings.ToLower(j.Repo), j.RunID}
-		lc := lanes[k]
-		if lc == nil {
-			lc = &laneCheck{}
-			lanes[k] = lc
-		}
-		if j.Status == "running" || j.Status == "waiting" {
-			lc.active = true
-		}
-		if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
-			lc.urgent = true
-		}
-	}
-	for _, j := range b.Running {
-		record(j)
-	}
-	for _, j := range b.Queued {
-		record(j)
-	}
-	for _, r := range b.Runs {
-		if r.Hidden || !urgentForge[r.ForgeID] {
-			continue
-		}
-		if !isUrgentStackBranch(r.Ref) && (r.PR == nil || !r.PR.Urgent) {
-			continue
-		}
-		lc := lanes[runKey{r.ForgeID, strings.ToLower(r.Repo), r.RunID}]
-		if lc == nil || !lc.active || lc.urgent {
-			continue
-		}
+	missed, _ := ciUrgentLaneAudit(b)
+	for _, r := range missed {
 		what := r.Ref
 		prNum := 0
 		if r.PR != nil {

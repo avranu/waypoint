@@ -7,6 +7,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
 
@@ -18,6 +21,92 @@ const (
 	ciUrgentRunnerLabel   = "forgejo-ci-urgent"
 	ciPriorityRunnerLabel = "forgejo-ci-priority"
 )
+
+var (
+	ciUrgentCandidatesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "waypoint_ci_urgent_candidates_total",
+		Help: "Merge-line candidates started by lane (urgent or normal).",
+	}, []string{"lane"})
+	ciUrgentLaneRuns = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "waypoint_ci_urgent_lane_runs",
+		Help: "Active urgent CI runs by routing status (routed or missed).",
+	}, []string{"status"})
+)
+
+// ciRefWantsUrgent reports whether r should be routed to forgejo-ci-urgent,
+// matching .forgejo/workflows/ci.yml: push runs on wp-queue/...-urgent branches
+// and non-push runs for ci-urgent pull requests (WP-2851).
+func ciRefWantsUrgent(r CIRef) bool {
+	if r.Event == "push" || r.Event == "" {
+		return isUrgentStackBranch(r.Ref)
+	}
+	return r.PR != nil && r.PR.Urgent
+}
+
+// ciUrgentLaneAudit checks active non-hidden urgent runs on forges whose pool
+// advertises forgejo-ci-urgent, returning those whose active jobs did not ask
+// for forgejo-ci-urgent and the count of urgent runs routed onto it.
+func ciUrgentLaneAudit(b *CIBoard) (missed []CIRun, routed int) {
+	urgentForge := map[int64]bool{}
+	for _, pool := range b.Pools {
+		for _, rn := range pool.Runners {
+			if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
+				urgentForge[pool.ForgeID] = true
+				break
+			}
+		}
+	}
+	if len(urgentForge) == 0 {
+		return nil, 0
+	}
+	type runKey struct {
+		forge int64
+		repo  string
+		id    int64
+	}
+	type laneCheck struct {
+		active, urgent bool
+	}
+	lanes := map[runKey]*laneCheck{}
+	record := func(j CIJob) {
+		if j.Hidden || !ciPending(j.Status) || len(j.RunsOn) == 0 {
+			return
+		}
+		k := runKey{j.ForgeID, strings.ToLower(j.Repo), j.RunID}
+		lc := lanes[k]
+		if lc == nil {
+			lc = &laneCheck{}
+			lanes[k] = lc
+		}
+		if j.Status == "running" || j.Status == "waiting" {
+			lc.active = true
+		}
+		if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+			lc.urgent = true
+		}
+	}
+	for _, j := range b.Running {
+		record(j)
+	}
+	for _, j := range b.Queued {
+		record(j)
+	}
+	for _, r := range b.Runs {
+		if r.Hidden || !urgentForge[r.ForgeID] || !ciRefWantsUrgent(r.CIRef) {
+			continue
+		}
+		lc := lanes[runKey{r.ForgeID, strings.ToLower(r.Repo), r.RunID}]
+		if lc == nil || !lc.active {
+			continue
+		}
+		if lc.urgent {
+			routed++
+		} else {
+			missed = append(missed, r)
+		}
+	}
+	return missed, routed
+}
 
 func hasLabel(labels []string, name string) bool {
 	return slices.ContainsFunc(labels, func(l string) bool { return strings.EqualFold(l, name) })
