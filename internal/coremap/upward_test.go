@@ -159,6 +159,30 @@ func TestSamePathCanonicalizesSpellings(t *testing.T) {
 	if !samePath(missingTarget, throughAlias) {
 		t.Errorf("relative dangling symlink via symlinked parent %q did not match %q", throughAlias, missingTarget)
 	}
+	// A ".." immediately after a symlink component resolves against the symlink
+	// target's parent (POSIX semantics), not lexically against the symlink name.
+	sep := string(os.PathSeparator)
+	dotDotExisting := subAlias + sep + ".." + sep + "upward.txt"
+	if !samePath(target, dotDotExisting) {
+		t.Errorf("symlink/.. existing path %q did not match %q", dotDotExisting, target)
+	}
+	if samePath(filepath.Join(aliasParent, "upward.txt"), dotDotExisting) {
+		t.Errorf("symlink/.. %q collapsed lexically against symlink name", dotDotExisting)
+	}
+	dotDotMissing := subAlias + sep + ".." + sep + "missing.txt"
+	if !samePath(missingTarget, dotDotMissing) {
+		t.Errorf("symlink/.. missing path %q did not match %q", dotDotMissing, missingTarget)
+	}
+	// Relative spelling with ".." after a symlink (both from aliasParent and with cwd inside the symlink).
+	t.Chdir(aliasParent)
+	relDotDot := "sub-alias" + sep + ".." + sep + "upward.txt"
+	if !samePath(target, relDotDot) {
+		t.Errorf("relative symlink/.. %q did not match %q", relDotDot, target)
+	}
+	t.Chdir(subAlias)
+	if !samePath(target, ".."+sep+"upward.txt") {
+		t.Errorf("relative ../upward.txt from symlinked cwd did not match %q", target)
+	}
 	// Symlink cycles terminate cleanly rather than looping forever.
 	loopA := filepath.Join(dir, "loop-a.txt")
 	loopB := filepath.Join(dir, "loop-b.txt")
@@ -183,19 +207,44 @@ func TestWriteUpwardRecoversFromMergeConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	up := filepath.Join(dir, "upward.txt")
-	conflict := "<<<<<<< HEAD\nagent>ci\n=======\nagent>code\n>>>>>>> branch\n"
-	if err := os.WriteFile(up, []byte(conflict), 0o600); err != nil {
+
+	// 1. Conflicted baseline that already lists every current pair (pr>issues):
+	// plain -write-upward must still refuse on the parse error rather than
+	// falling through to lenient parsing and silently overwriting the conflict.
+	conflictWithCurrent := "<<<<<<< HEAD\npr>issues\n=======\nagent>code\n>>>>>>> branch\n"
+	if err := os.WriteFile(up, []byte(conflictWithCurrent), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Plain -write-upward refuses an unparseable file so it cannot silently approve new pairs.
-	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", up}, io.Discard, io.Discard); err == nil {
-		t.Fatalf("plain -write-upward silently overwrote conflicted upward.txt without -allow-new-upward")
+	err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-upward", up}, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "could not be parsed") {
+		t.Fatalf("plain -write-upward on conflicted file containing all current pairs: got %v, want parse-error refusal", err)
 	}
-	if b, err := os.ReadFile(up); err != nil || string(b) != conflict {
+	if b, err := os.ReadFile(up); err != nil || string(b) != conflictWithCurrent {
 		t.Fatalf("refused recovery modified conflicted file: %v %q", err, b)
 	}
-	// With -allow-new-upward, recovery warns, names newly added pairs absent from either conflict side, and regenerates upward.txt.
+	// With -allow-new-upward, recovery warns, regenerates cleanly, and does not
+	// claim pr>issues was newly added since it was present in one conflict side.
 	var stderr strings.Builder
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-allow-new-upward", "-upward", up}, io.Discard, &stderr); err != nil {
+		t.Fatalf("Run -allow-new-upward failed on conflicted upward.txt with current pair: %v", err)
+	}
+	if b, err := os.ReadFile(up); err != nil || !strings.Contains(string(b), "\npr>issues\n") || strings.Contains(string(b), "<<<<<<<") {
+		t.Errorf("conflicted file was not cleanly regenerated: %v\n%s", err, b)
+	}
+	if !strings.Contains(stderr.String(), "warning") {
+		t.Errorf("expected warning on stderr when recovering unparseable upward.txt, got:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "added pr>issues") {
+		t.Errorf("stderr falsely reported already-listed pr>issues as newly added:\n%s", stderr.String())
+	}
+
+	// 2. Conflicted baseline missing a current pair: -allow-new-upward warns,
+	// names pairs absent from both conflict sides, and regenerates upward.txt.
+	conflictMissing := "<<<<<<< HEAD\nagent>ci\n=======\nagent>code\n>>>>>>> branch\n"
+	if err := os.WriteFile(up, []byte(conflictMissing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
 	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-allow-new-upward", "-upward", up}, io.Discard, &stderr); err != nil {
 		t.Fatalf("Run -allow-new-upward failed on conflicted upward.txt: %v", err)
 	}
@@ -341,16 +390,33 @@ func TestWriteUpwardProtectsRepoBaselineFromSubdirAndSymlink(t *testing.T) {
 
 	// From outside any git/go.mod tree, targeting repoUpward with foreign -dir must still be refused.
 	outside := t.TempDir()
+	linkSub := filepath.Join(outside, "sub")
+	if err := os.MkdirAll(linkSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	internalLink := filepath.Join(linkSub, "link")
+	if err := os.Symlink(filepath.Join(repo, "internal"), internalLink); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(os.PathSeparator)
+	dotDotUpward := internalLink + sep + ".." + sep + defaultUpward
+	relDotDotUpward := "sub" + sep + "link" + sep + ".." + sep + defaultUpward
 	t.Chdir(outside)
 	assertGuardRefuses("outside-repo foreign -dir", "-dir", absFixture, "-groups", groups, "-upward", repoUpward)
 	assertGuardRefuses("outside-repo symlink", "-dir", absFixture, "-groups", groups, "-upward", link)
+	assertGuardRefuses("outside-repo symlink/.. abs", "-dir", absFixture, "-groups", groups, "-upward", dotDotUpward)
+	assertGuardRefuses("outside-repo symlink/.. rel", "-dir", absFixture, "-groups", groups, "-upward", relDotDotUpward)
+	if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
+		t.Fatalf("symlink/.. write modified repo upward.txt: %v %q", err, b)
+	}
 
-	// A dangling symlink targeting a not-yet-created repo upward.txt must also be refused with a foreign -dir.
+	// A dangling symlink or symlink/.. targeting a not-yet-created repo upward.txt must also be refused with a foreign -dir.
 	t.Chdir(repo)
 	if err := os.Remove(repoUpward); err != nil {
 		t.Fatal(err)
 	}
 	assertGuardRefuses("dangling symlink", "-dir", absFixture, "-groups", groups, "-upward", link)
+	assertGuardRefuses("dangling symlink/..", "-dir", absFixture, "-groups", groups, "-upward", dotDotUpward)
 	if _, err := os.Stat(repoUpward); err == nil {
 		t.Fatalf("dangling symlink wrote through to repo upward.txt")
 	}
@@ -392,6 +458,18 @@ func TestWriteUpwardThroughRunRefusesUnplacedAndBrokenPackage(t *testing.T) {
 	}
 	if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
 		t.Errorf("refused unplaced write modified upward.txt: %v %q", err, b)
+	}
+	// Spelling the committed baseline through symlink/.. must still enforce requirePlaced.
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(filepath.Join(repo, "internal"), linkDir); err != nil {
+		t.Fatal(err)
+	}
+	dotDotUpward := linkDir + string(os.PathSeparator) + ".." + string(os.PathSeparator) + defaultUpward
+	if err := Run([]string{"-write-upward", "-allow-new-upward", "-upward", dotDotUpward}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "zebra") {
+		t.Errorf("Run -write-upward via symlink/.. on unplaced file: got %v, want unplaced refusal", err)
+	}
+	if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
+		t.Errorf("refused symlink/.. unplaced write modified upward.txt: %v %q", err, b)
 	}
 
 	// 2. Broken package (compile/type error) fails through Run and leaves upward.txt untouched.

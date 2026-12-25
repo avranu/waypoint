@@ -199,34 +199,57 @@ func samePath(a, b string) bool {
 	return canonicalPath(a) == canonicalPath(b)
 }
 
+// canonicalPath resolves p component by component without cleaning it lexically
+// first, so ".." immediately after a symlink resolves against the symlink
+// target's parent (POSIX semantics) and dangling symlinks or not-yet-created
+// targets still resolve to their canonical destination path.
 func canonicalPath(p string) string {
-	cur, err := filepath.Abs(p)
-	if err != nil {
-		return filepath.Clean(p)
-	}
-	// Follow dangling symlinks so a symlink to a not-yet-created file resolves
-	// to its target path rather than the symlink's own name (40 hops matches
-	// Linux's MAXSYMLINKS / SYMLOOP_MAX cap against cycles).
-	for range 40 {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			return resolved
-		}
-		target, err := os.Readlink(cur)
+	sep := string(os.PathSeparator)
+	p = filepath.FromSlash(p)
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
 		if err != nil {
-			break
+			return filepath.Clean(p)
 		}
-		if !filepath.IsAbs(target) {
-			dir := filepath.Dir(cur)
-			if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
-				dir = resolvedDir
-			}
-			target = filepath.Join(dir, target)
-		}
-		cur = filepath.Clean(target)
+		p = wd + sep + p
 	}
-	// Target does not exist yet: resolve symlinks in its parent directory.
-	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(cur)); err == nil {
-		return filepath.Join(resolvedDir, filepath.Base(cur))
+	vol := filepath.VolumeName(p)
+	cur := vol + sep
+	rest := strings.TrimPrefix(p[len(vol):], sep)
+	parts := strings.Split(rest, sep)
+	const maxSymlinks = 40 // matches Linux MAXSYMLINKS / SYMLOOP_MAX
+	links := 0
+	for len(parts) > 0 {
+		seg := parts[0]
+		parts = parts[1:]
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, seg)
+		if links < maxSymlinks {
+			if info, err := os.Lstat(next); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				if target, err := os.Readlink(next); err == nil {
+					links++
+					target = filepath.FromSlash(target)
+					var targetParts []string
+					if filepath.IsAbs(target) {
+						tvol := filepath.VolumeName(target)
+						cur = tvol + sep
+						trest := strings.TrimPrefix(target[len(tvol):], sep)
+						targetParts = strings.Split(trest, sep)
+					} else {
+						targetParts = strings.Split(target, sep)
+					}
+					parts = append(targetParts, parts...)
+					continue
+				}
+			}
+		}
+		cur = next
 	}
 	return cur
 }
