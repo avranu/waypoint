@@ -24,6 +24,11 @@ type Row struct {
 	// Inherited: nothing is set for this model, so Level is what its less
 	// specific match gives it.
 	Inherited bool `json:"inherited,omitempty"`
+	// InheritedFrom is the label of the key this row falls back to when unset
+	// (e.g. "Every other model", "Claude", "Gemini (others)").
+	InheritedFrom string `json:"inherited_from,omitempty"`
+	// Custom is true for extra model keys added beyond the built-in Models list.
+	Custom bool `json:"custom,omitempty"`
 }
 
 // ToolView is one tool for the settings page.
@@ -57,13 +62,19 @@ func view(s Settings) *View {
 		}
 		slices.Sort(extra)
 		for _, k := range append(append(keys, extra...), Other) {
-			r := Row{Model: k, Label: ModelLabel(k), Default: def.Levels[k]}
+			r := Row{Model: k, Label: ModelLabel(k), Default: def.Levels[k], Custom: k != Other && !slices.Contains(keys, k)}
 			_, r.Changed = s.Levels[t.ID][k]
 			if l, ok := t.Levels[k]; ok {
 				r.Level = l
+				if k != Other && !r.Custom {
+					from, _ := t.levelForExcept(k, k)
+					r.InheritedFrom = ModelLabel(from)
+				}
 			} else {
-				_, r.Level = t.levelFor(k)
+				from, l := t.levelFor(k)
+				r.Level = l
 				r.Inherited = true
+				r.InheritedFrom = ModelLabel(from)
 			}
 			tv.Changed = tv.Changed || r.Changed
 			tv.Rows = append(tv.Rows, r)
@@ -71,6 +82,24 @@ func view(s Settings) *View {
 		v.Tools = append(v.Tools, tv)
 	}
 	return v
+}
+
+// Policy reconstructs the hook enforcement Policy represented by v.
+func (v View) Policy() Policy {
+	p := Policy{Tools: make([]ToolPolicy, 0, len(v.Tools))}
+	for _, tv := range v.Tools {
+		levels := make(map[string]Level, len(tv.Rows))
+		for _, r := range tv.Rows {
+			if !r.Inherited {
+				levels[r.Model] = r.Level
+			}
+		}
+		if _, ok := levels[Other]; !ok {
+			levels[Other] = Any
+		}
+		p.Tools = append(p.Tools, ToolPolicy{Tool: tv.Tool, Levels: levels, Autopilot: tv.Autopilot})
+	}
+	return p
 }
 
 // ToolAccess is the actor's own tool access.

@@ -61,10 +61,13 @@ type guard struct {
 	expandSteps int
 	// access: judge only which tools the command uses, by the person's policy
 	// (WP-2808), not the guard's own rules. accessLost: part of it couldn't be
-	// read. carries counts what carriers were found to run.
+	// read. carries counts what carriers were found to run. written tracks
+	// files written earlier in the same command so patch/apply_patch fail
+	// closed when reading a file written in-flight.
 	access     *toolAccess
 	accessLost bool
 	carries    int
+	written    map[string]bool
 	// fed: a command there is given words from elsewhere (xargs, parallel).
 	fed bool
 	// unattended is that policy when the guard's rules are judged: it may let
@@ -234,6 +237,9 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			if h := g.writes(c, "", nil); h != nil {
 				return h
 			}
+			if g.access != nil {
+				g.recordWritten(c, "", nil)
+			}
 			continue
 		}
 		dirBefore, lostBefore := g.dir, g.lost
@@ -301,6 +307,9 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		if h != nil {
 			return h
+		}
+		if g.access != nil {
+			g.recordWritten(c, name, args)
 		}
 		if g.expandSteps > maxGuardTotalSteps {
 			return hit(ruleGuard, "too much shell expansion for the guard to read", name)
@@ -509,24 +518,34 @@ func runsSub(name string, args []string) bool {
 // readsStdinAsCode: the interpreter would run what is piped into it (no
 // script, no -c): `curl … | sh`, not `curl … | python3 -m json.tool`.
 func readsStdinAsCode(name string, args []string) bool {
+	if rePython.MatchString(name) {
+		_, hasCode, hasModule, hasScript := parsePythonArgs(args)
+		return !hasCode && !hasModule && !hasScript
+	}
+	var sc argScan
 	inline := ""
 	switch {
 	case shellNames[name]:
+		sc = scanArgs(args, "co")
 		inline = "c"
-	case rePython.MatchString(name):
-		inline = "cm"
-	case name == "node" || name == "deno":
+	case name == "node":
+		sc = scanArgs(args, "eprC", "--eval", "--print", "--require", "--import", "--loader", "--conditions", "--experimental-loader", "--env-file", "--title", "--cpu-prof-dir", "--heap-prof-dir")
+		inline = "ep"
+	case name == "deno":
+		sc = scanArgs(args, "")
 		inline = "ep"
 	case name == "perl":
+		sc = scanArgs(args, "eEIMmx")
 		inline = "eEnp"
 	case name == "ruby":
+		sc = scanArgs(args, "eIrCEKW")
 		inline = "e"
 	case name == "php":
-		inline = "r"
+		sc = scanArgs(args, "rRBEFdcz")
+		inline = "rRBEF"
 	default:
 		return false
 	}
-	sc := scanArgs(args, "")
 	for _, l := range inline {
 		if sc.flags["-"+string(l)] {
 			return false
@@ -554,6 +573,10 @@ func (g *guard) assignHit(w string) *guardHit {
 	switch {
 	case name == "DOCKER_HOST" && val != "":
 		return hit(ruleRemote, "pointing Docker at another machine", w)
+	case name == "GIT_SSH" || name == "GIT_SSH_COMMAND" || name == "RSYNC_RSH":
+		if !g.isPlainTransportScript(val) {
+			return hit(ruleRemote, "pointing git or rsync at a custom remote transport", w)
+		}
 	case name == "WP_GUARD":
 		return hit(ruleGuard, "changing the guard", w)
 	case guardMarkers[name] && (val == "" || val == "0" || val == "false"):
@@ -2704,7 +2727,16 @@ func (g *guard) gitHit(args []string) *guardHit {
 				workDir = ps[0]
 				dirs = append(dirs, ps...)
 			}
-		case a == "-c" || a == "--config-env" || a == "--namespace" || a == "--exec-path":
+		case a == "-c" && i+1 < len(args):
+			i++
+			if h := g.gitConfigHit(args[i]); h != nil {
+				return h
+			}
+		case strings.HasPrefix(a, "-c") && len(a) > 2:
+			if h := g.gitConfigHit(a[2:]); h != nil {
+				return h
+			}
+		case a == "--config-env" || a == "--namespace" || a == "--exec-path":
 			i++
 		case (a == "--git-dir" || a == "--work-tree") && i+1 < len(args):
 			i++
@@ -2743,6 +2775,14 @@ func (g *guard) gitHit(args []string) *guardHit {
 			h.ask = true
 			return h
 		}
+	}
+	return nil
+}
+
+func (g *guard) gitConfigHit(kv string) *guardHit {
+	key, val, ok := strings.Cut(kv, "=")
+	if ok && strings.EqualFold(key, "core.sshCommand") && !g.isPlainTransportScript(val) {
+		return hit(ruleRemote, "pointing git at a custom SSH command", "git -c", kv)
 	}
 	return nil
 }

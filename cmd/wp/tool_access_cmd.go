@@ -61,12 +61,14 @@ func cmdToolAccessShow(c *cli, args []string) error {
 	return c.emitToolAccess(raw, strings.Join(pos, ""))
 }
 
-// emitToolAccess prints the tools, or only the one called only.
+// emitToolAccess prints the tools, or only the one called only, and keeps this
+// machine's local policy copy in sync (restoring it if it was damaged).
 func (c *cli) emitToolAccess(raw []byte, only string) error {
 	var v toolaccess.View
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return err
 	}
+	c.syncToolPolicy(v)
 	found := only == ""
 	for _, t := range v.Tools {
 		found = found || t.ID == only

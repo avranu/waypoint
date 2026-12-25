@@ -105,7 +105,11 @@ for (const [width, scheme] of looks([
   await card.getByRole("button", { name: "Another model" }).click();
   await page.getByRole("textbox", { name: "Model to add to SSH and other machines" }).fill("Opus 5.6");
   await card.getByRole("button", { name: "Add", exact: true }).click();
-  await card.getByRole("combobox", { name: "SSH and other machines: Opus 5.6" }).waitFor();
+  const opus56Box = card.getByRole("combobox", { name: "SSH and other machines: Opus 5.6" });
+  await opus56Box.waitFor();
+  await opus56Box.click();
+  ok((await page.getByRole("option", { name: "Same as others", exact: true }).count()) === 0, `${tag} custom model row omits misleading "Same as others"`);
+  await page.keyboard.press("Escape");
   prompt();
   ok(ssh("claude-opus-5-6", "high") && !ssh("claude-opus-5-5", "high"), `${tag} a version's own level wins over its family's`);
 
@@ -120,6 +124,12 @@ for (const [width, scheme] of looks([
   await pick("Terraform: Every other model", "Never");
   await page.screenshot({ path: `${out}/custom-${width}.png`, fullPage: true });
   await noSideways("changed");
+  // Re-adding an existing custom tool warns and offers "Replace commands".
+  await page.getByRole("button", { name: "Add a tool" }).click();
+  await dialog.getByLabel("Name").fill("terraform");
+  ok(await dialog.getByText(/already exists/i).isVisible(), `${tag} duplicate custom tool warns before replacing`);
+  ok(await dialog.getByRole("button", { name: "Replace commands", exact: true }).isVisible(), `${tag} duplicate custom tool labels button Replace commands`);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   prompt();
   const tf = hook(["claude-guard"], { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "terraform apply" }, model: "grok-5" });
   ok(tf.includes('"deny"'), `${tag} a tool of their own is limited`);

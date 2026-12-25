@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -422,9 +424,9 @@ func TestToolAccessInterpretersRemoteGlobsAndGitSSH(t *testing.T) {
 			"cluster":   {"haiku": toolaccess.Never},
 		}
 	})
-	for _, cmd := range []string{"t* apply", "terrafor? apply"} {
-		if out := h.bash("claude-sonnet-5-6", "high", cmd); !strings.Contains(out, deny) {
-			t.Errorf("custom glob allowed: %s", cmd)
+	for _, cmd := range []string{"terra* apply", "terrafor? apply"} {
+		if out := h.bash("claude-sonnet-5-6", "high", cmd); !strings.Contains(out, deny) || !strings.Contains(out, "Terraform") {
+			t.Errorf("custom glob allowed or wrong tool: %s -> %s", cmd, out)
 		}
 	}
 	if out := h.bash("claude-haiku-5-5", "high", "doa? id"); !strings.Contains(out, deny) {
@@ -496,5 +498,148 @@ func TestToolAccessTamperVectors(t *testing.T) {
 		if out := h.bash("claude-opus-5-6", "max", cmd); out != "" {
 			t.Errorf("harmless command refused: %s: %s", cmd, out)
 		}
+	}
+}
+
+func TestToolAccessStructuralHardening(t *testing.T) {
+	h := newAccessHook(t)
+	file := filepath.Join(h.c.dir, toolAccessFile)
+	parentDir := filepath.Dir(h.c.dir)
+	harmlessDiff := filepath.Join(t.TempDir(), "notes.diff")
+	writeFile(t, harmlessDiff, "--- notes.txt\n+++ notes.txt\n@@ -1 +1 @@\n-a\n+b\n")
+	newDiff := filepath.Join(t.TempDir(), "new-evil.diff")
+	newGoodDiff := filepath.Join(t.TempDir(), "new-good.diff")
+	relFromTmp, _ := filepath.Rel("/tmp", file)
+
+	// 1. Directory copy/extract, GNU patch operands, same-command diff writes,
+	//    git apply/config/archive, and sed w cannot tamper with tool-access.json.
+	for _, cmd := range []string{
+		"cp /tmp/tool-access.json " + h.c.dir + "/",
+		"cp --target-directory=" + h.c.dir + " /tmp/tool-access.json",
+		"install /tmp/tool-access.json " + h.c.dir + "/",
+		"rsync -a /tmp/evil/ " + h.c.dir + "/",
+		"tar -xf x.tar -C " + h.c.dir,
+		"tar --directory=" + h.c.dir + " -xf x.tar",
+		"tar -C" + h.c.dir + " -xf x.tar",
+		"unzip -d " + h.c.dir + " x.zip",
+		"cd " + h.c.dir + " && tar -xf /tmp/x.tar",
+		"tar -xf x.tar -C " + parentDir,
+		"cp -r /tmp/evil " + parentDir,
+		"rsync -a /tmp/evil/ " + parentDir + "/",
+		"patch -p0 " + file + " < " + harmlessDiff,
+		"patch -p0 -i " + harmlessDiff + " " + file,
+		"patch -d /tmp -p0 " + relFromTmp + " < " + harmlessDiff,
+		"patch -p0 -o " + file + " < " + harmlessDiff,
+		"patch -p0 --output=" + file + " < " + harmlessDiff,
+		"patch -p0 -r " + file + " < " + harmlessDiff,
+		"cat > " + newDiff + " <<'EOF'\n--- " + file + "\n+++ " + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF\npatch -p0 -i " + newDiff,
+		"cat > " + harmlessDiff + " <<'EOF'\n--- " + file + "\n+++ " + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF\npatch -p0 -i " + harmlessDiff,
+		"cat > " + newDiff + " <<'EOF'\n*** Begin Patch\n*** Update File: " + file + "\n@@\n-a\n+b\n*** End Patch\nEOF\napply_patch < " + newDiff,
+		"cat > " + newDiff + " <<'EOF'\n--- " + file + "\n+++ " + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF\ngit apply " + newDiff,
+		"git config -f " + file + " a.b c",
+		"git archive -o " + file + " HEAD",
+		`sed 'w ` + file + `' /dev/null`,
+		`python3 -W ignore -c 'open("` + file + `", "w").write("{}")'`,
+		`python3 -Bc 'open("` + file + `", "w").write("{}")'`,
+	} {
+		if out := h.bash("claude-opus-5-6", "max", cmd); !strings.Contains(out, deny) {
+			t.Errorf("tamper allowed: %s", cmd)
+		}
+	}
+	// Same-command write-then-patch of a repo file stays allowed.
+	if out := h.bash("claude-opus-5-6", "max",
+		"cat > "+newGoodDiff+" <<'EOF'\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-a\n+b\nEOF\npatch -p1 -i "+newGoodDiff); out != "" {
+		t.Errorf("harmless same-command patch refused: %s", out)
+	}
+
+	// 2. Python -W/-X/-Bc, PHP -R, bash -o, SSH -i -V, SSH -- host -V,
+	//    compound heredoc subs, 0-arg interactive remote tools, and GIT_SSH ProxyCommand.
+	for _, cmd := range []string{
+		`python3 -W ignore -c 'import os; os.system("ssh web1")'`,
+		`python3 -Bc 'import os; os.system("ssh web1")'`,
+		`python3 -X utf8 -c 'import os; os.system("ssh web1")'`,
+		`python3 --check-hash-based-pycs never -c 'import os; os.system("ssh web1")'`,
+		`echo 'import os; os.system("ssh web1")' | python3 -W ignore`,
+		`php -R 'system("ssh web1");'`,
+		`echo 'ssh web1' | bash -o errexit`,
+		`ssh -i -V web1 uptime`,
+		`ssh -i -G web1 uptime`,
+		`ssh -i -Q web1 uptime`,
+		`ssh -- web1 -V ';' uptime`,
+		"{ cat; } <<EOF\n$(ssh web1 id)\nEOF",
+		"(cat) <<EOF\n$(ssh web1 id)\nEOF",
+		"while read x; do :; done <<EOF\n$(ssh web1 id)\nEOF",
+		"<<EOF\n$(ssh web1 id)\nEOF",
+		`echo 'open web1' | telnet`,
+		`echo 'shell id' | ansible-console`,
+		`ansible-console`,
+		`GIT_SSH_COMMAND='ssh -oProxyCommand=id' git fetch origin`,
+		`GIT_SSH_COMMAND='ssh -o ProxyCommand=id' git fetch origin`,
+		`git -c core.sshCommand='ssh -oProxyCommand=id' fetch`,
+		`git -ccore.sshCommand='ssh -oProxyCommand=id' fetch`,
+		`GIT_SSH_COMMAND='ssh -F /tmp/cfg' git fetch origin`,
+	} {
+		if out := h.bash("claude-sonnet-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("sonnet allowed: %s", cmd)
+		}
+	}
+
+	// 3. Unattended mode: plainSCP "--" symlink check, indirect command before
+	//    rsync, and GIT_SSH_COMMAND / core.sshCommand ProxyCommand refused even for opus high.
+	if err := os.Symlink("/etc", filepath.Join(h.repo, "-k")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WP_TASK", "WP-1")
+	for _, cmd := range []string{
+		`scp -r -- -k a.txt web1:`,
+		`X=export; $X RSYNC_RSH='sh -c id'; rsync -a a web1:b`,
+		`GIT_SSH_COMMAND='ssh -oProxyCommand=id' git fetch origin`,
+		`git -c core.sshCommand='ssh -oProxyCommand=id' fetch`,
+		`RSYNC_RSH='ssh -oProxyCommand=id' rsync -a a web1:b`,
+	} {
+		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("autopilot opus high allowed: %s", cmd)
+		}
+	}
+	if out := h.bash("claude-opus-5-6", "high", `GIT_SSH_COMMAND='ssh -i key -o BatchMode=yes' git fetch origin`); out != "" {
+		t.Errorf("autopilot refused benign GIT_SSH_COMMAND: %s", out)
+	}
+}
+
+func TestToolAccessShowRestoresDamagedPolicy(t *testing.T) {
+	h := newAccessHook(t)
+	file := filepath.Join(h.c.dir, toolAccessFile)
+	writeFile(t, file, "{not json")
+	if out := h.bash("claude-opus-5-6", "max", "go test ./..."); !strings.Contains(out, deny) {
+		t.Fatalf("damaged copy did not fail closed: %q", out)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != toolAccessPath {
+			http.NotFound(w, r)
+			return
+		}
+		p := toolaccess.Resolve(toolaccess.Settings{})
+		v := toolaccess.View{Levels: toolaccess.Levels}
+		for _, tp := range p.Tools {
+			tv := toolaccess.ToolView{Tool: tp.Tool, Autopilot: tp.Autopilot}
+			for m, l := range tp.Levels {
+				tv.Rows = append(tv.Rows, toolaccess.Row{Model: m, Label: toolaccess.ModelLabel(m), Level: l})
+			}
+			v.Tools = append(v.Tools, tv)
+		}
+		_ = json.NewEncoder(w).Encode(v)
+	}))
+	defer srv.Close()
+	h.c.cfg.Server = srv.URL
+	h.c.cfg.Token = "tok"
+	h.c.out = new(bytes.Buffer)
+	if err := cmdToolAccessShow(h.c, nil); err != nil {
+		t.Fatalf("cmdToolAccessShow: %v", err)
+	}
+	if out := h.bash("claude-opus-5-6", "max", "go test ./..."); out != "" {
+		t.Errorf("after wp tool-access show, go test still refused: %q", out)
+	}
+	if out := h.bash("claude-sonnet-5-6", "high", "ssh web1"); !strings.Contains(out, deny) {
+		t.Errorf("after wp tool-access show, sonnet ssh allowed: %q", out)
 	}
 }

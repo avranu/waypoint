@@ -2303,6 +2303,10 @@ export interface ToolAccessRow {
   changed: boolean
   /** nothing is set for it: `level` is what applies */
   inherited?: boolean
+  /** label of the less specific key this row falls back to when unset */
+  inherited_from?: string
+  /** true for extra user-added model keys beyond the standard list */
+  custom?: boolean
 }
 
 export interface ToolAccessTool {

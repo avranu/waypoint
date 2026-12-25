@@ -194,7 +194,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			p.i++
 			flush(false)
 			listStart = len(out)
-			p.readHeredocs()
+			p.readHeredocs(&out, grp)
 		case c == '#':
 			// A word that begins with # begins a comment, wherever on the line
 			// (a # inside a word is read by word, and never comes here).
@@ -394,7 +394,8 @@ func (p *shellParser) skipSpaces() {
 
 // readHeredocs takes the bodies of the heredocs started on the line just
 // ended: lines up to the one that is the delimiter.
-func (p *shellParser) readHeredocs() {
+func (p *shellParser) readHeredocs(out *[]*ShellCmd, grp *ShellGroup) {
+	var orphan []*ShellCmd
 	for _, h := range p.pending {
 		var b strings.Builder
 		for p.i < len(p.s) {
@@ -416,13 +417,30 @@ func (p *shellParser) readHeredocs() {
 			b.WriteByte('\n')
 		}
 		if h.owner != nil && !h.lit {
+			before := len(h.owner.Subs)
 			p.heredocSubs(h.owner, b.String())
+			if len(h.owner.Subs) > before && !containsCmd(*out, h.owner) && !containsCmd(orphan, h.owner) {
+				h.owner.Group, h.owner.InLoop = grp, p.looped
+				orphan = append(orphan, h.owner)
+			}
 		}
 		if h.cmd != nil {
 			h.cmd.Heredoc += b.String()
 		}
 	}
+	if len(orphan) > 0 {
+		*out = append(*out, orphan...)
+	}
 	p.pending = nil
+}
+
+func containsCmd(cmds []*ShellCmd, target *ShellCmd) bool {
+	for _, c := range cmds {
+		if c == target {
+			return true
+		}
+	}
+	return false
 }
 
 // heredocSubs reads the code the substitutions in a heredoc's text run into

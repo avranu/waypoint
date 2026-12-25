@@ -68,7 +68,11 @@ export function ToolAccessTab() {
           Add a tool
         </Button>
       )}
-      <AddTool open={adding} onClose={() => setAdding(false)} />
+      <AddTool
+        open={adding}
+        existingTools={access.data?.tools ?? []}
+        onClose={() => setAdding(false)}
+      />
     </div>
   )
 }
@@ -211,8 +215,14 @@ function ModelRow({
   onLevel: (l: ToolLevel | null) => void
 }) {
   const other = tool.rows[tool.rows.length - 1]
-  // Without a default of its own a model goes by "Every other model".
-  const follows = row !== other && !row.default
+  // Standard rows can inherit from a less specific key; custom added rows are
+  // removed via the icon button rather than showing a misleading "Same as others"
+  // option that would fall back to their family instead of Every other model.
+  const follows = row.inherited || (!row.custom && row !== other && !row.default)
+  const inheritLabel =
+    row.inherited_from && row.inherited_from !== other.label
+      ? `Same as ${row.inherited_from}`
+      : 'Same as others'
   return (
     <li className="flex items-center gap-2 px-4 py-2">
       <span
@@ -225,10 +235,10 @@ function ModelRow({
       </span>
       {row.changed && (
         <IconButton
-          label={`Undo the change for ${row.label}`}
+          label={row.custom ? `Remove ${row.label}` : `Undo the change for ${row.label}`}
           onClick={() => onLevel(null)}
           disabled={busy}
-          icon={<RotateCcw className="size-3.5" />}
+          icon={row.custom ? <X className="size-3.5" /> : <RotateCcw className="size-3.5" />}
         />
       )}
       <Select
@@ -238,7 +248,7 @@ function ModelRow({
         disabled={busy}
         onChange={(e) => onLevel((e.target.value || null) as ToolLevel | null)}
       >
-        {follows && <option value="">Same as others</option>}
+        {follows && <option value="">{inheritLabel}</option>}
         {levels.map((l) => (
           <option key={l} value={l}>
             {LEVEL[l]}
@@ -383,7 +393,23 @@ function CheckModel() {
   )
 }
 
-function AddTool({ open, onClose }: { open: boolean; onClose: () => void }) {
+function normalizeToolId(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+
+function AddTool({
+  open,
+  existingTools,
+  onClose,
+}: {
+  open: boolean
+  existingTools: ToolAccessTool[]
+  onClose: () => void
+}) {
   const [name, setName] = useState('')
   const [matches, setMatches] = useState('')
   const change = useChangeToolAccess()
@@ -391,12 +417,20 @@ function AddTool({ open, onClose }: { open: boolean; onClose: () => void }) {
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
+  const id = normalizeToolId(name)
+  const existing = id ? existingTools.find((t) => t.id === id) : undefined
+  const isBuiltinConflict = Boolean(existing && !existing.custom)
+  const isCustomReplace = Boolean(existing && existing.custom)
   const save = () =>
     change.mutate(
       { tool: name.trim(), add: lines },
       {
         onSuccess: () => {
-          toast(`${name.trim()} added: every model may use it until you choose`)
+          toast(
+            isCustomReplace && existing
+              ? `${existing.label} updated: its model levels were kept`
+              : `${name.trim()} added: every model may use it until you choose`,
+          )
           setName('')
           setMatches('')
           onClose()
@@ -416,11 +450,11 @@ function AddTool({ open, onClose }: { open: boolean; onClose: () => void }) {
           </Button>
           <Button
             variant="primary"
-            disabled={!name.trim() || !lines.length}
+            disabled={!name.trim() || !lines.length || isBuiltinConflict}
             loading={change.isPending}
             onClick={save}
           >
-            Add
+            {isCustomReplace ? 'Replace commands' : 'Add'}
           </Button>
         </>
       }
@@ -434,6 +468,17 @@ function AddTool({ open, onClose }: { open: boolean; onClose: () => void }) {
             placeholder="Terraform"
             onChange={(e) => setName(e.target.value)}
           />
+          {isBuiltinConflict && existing && (
+            <p className="mt-1 text-xs text-danger">
+              {existing.label} is one of Waypoint&apos;s own tools. Choose another name.
+            </p>
+          )}
+          {isCustomReplace && existing && (
+            <p className="mt-1 text-xs text-warn">
+              {existing.label} already exists ({existing.covers}). Saving replaces its commands and
+              keeps its saved model levels.
+            </p>
+          )}
         </Field>
         <Field
           label="Commands and tools, one per line"

@@ -51,7 +51,7 @@ func typedCommands(cmds []*guardCmd) map[*guardCmd]bool {
 	var walk func(cmds []*guardCmd) bool
 	walk = func(cmds []*guardCmd) bool {
 		for _, c := range cmds {
-			if c.Cut || setsClientEnv(c.Words) {
+			if c.Cut || setsClientEnv(c.Words, c.Open) {
 				return false
 			}
 			typed[c] = true
@@ -74,7 +74,7 @@ var reClientEnv = lazyre.New(`^(?:RSYNC_|SSH_|GIT_SSH|DISPLAY\b)`)
 
 var reClientEnvDefault = lazyre.New(`\$\{(?:RSYNC_|SSH_|GIT_SSH|DISPLAY\b)\w*:?=`)
 
-func setsClientEnv(words []string) bool {
+func setsClientEnv(words []string, open []bool) bool {
 	leading := true
 	for i, w := range words {
 		if reClientEnvDefault.MatchString(w) {
@@ -93,6 +93,9 @@ func setsClientEnv(words []string) bool {
 			continue // time export X=y sets it here
 		}
 		leading = false
+		if !literal(w, openAt(open, i)) || strings.ContainsAny(w, "*?[") {
+			return true // an indirect command name could be export, declare, eval, …
+		}
 		switch w {
 		case "eval", "source", ".", "alias", "enable", "env", "exec", "builtin", "trap":
 			return true // what they run or set isn't read here
@@ -192,18 +195,17 @@ func plainOptions(opts []string, open []bool, valShort, plain string) (argScan, 
 }
 
 func (g *guard) plainSSH(args []string, open []bool) bool {
-	at, opts, rest := sshDestination(args)
-	ended := rest > 0 && args[rest-1] == "--" && !slices.Contains(opts, rest-1)
-	if at < 0 || open[at] || !g.otherMachine(args[at]) {
+	p := parseSSH(args)
+	if p.dashDashBefore || p.dest < 0 || open[p.dest] || !g.otherMachine(args[p.dest]) {
 		return false
 	}
 	// The first word after the machine could still turn out to be an option.
-	if rest < len(args) && !ended && (args[rest] == "" || strings.ContainsAny(args[rest][:1], "$`{*?[-@!+")) {
+	if p.rest < len(args) && !p.ended && (args[p.rest] == "" || strings.ContainsAny(args[p.rest][:1], "$`{*?[-@!+")) {
 		return false
 	}
 	var words []string
 	var wordsOpen []bool
-	for _, i := range opts {
+	for _, i := range p.opts {
 		words, wordsOpen = append(words, args[i]), append(wordsOpen, open[i])
 	}
 	sc, ok := plainOptions(words, wordsOpen, sshValShort, sshPlainShort)
@@ -223,18 +225,28 @@ func (g *guard) plainJump(sc argScan) bool {
 }
 
 func (g *guard) plainSCP(args []string, open []bool) bool {
-	// scp takes no option after the first file.
+	// scp takes no option after "--" or the first file.
 	n := 0
+	optEnd := 0
 	for n < len(args) && strings.HasPrefix(args[n], "-") {
+		if args[n] == "--" {
+			if open[n] {
+				return false
+			}
+			optEnd = n
+			n++
+			break
+		}
 		if j := strings.IndexAny(args[n][1:], scpValShort); j >= 0 && j == len(args[n])-2 {
 			n++
 		}
 		n++
+		optEnd = n
 	}
 	if n > len(args) {
 		return false
 	}
-	sc, ok := plainOptions(args[:n], open[:n], scpValShort, scpPlainShort)
+	sc, ok := plainOptions(args[:optEnd], open[:optEnd], scpValShort, scpPlainShort)
 	return ok && g.plainJump(sc) && g.plainCopy(args[n:], open[n:])
 }
 
@@ -293,17 +305,50 @@ func (g *guard) plainRsync(args []string, open []bool) bool {
 	return g.plainCopy(places, placesOpen)
 }
 
-// plainShellOption: rsync's -e is ssh and options of it.
+// plainSSHTransport reports whether words is a benign SSH transport command
+// with no destination and only plain options (or "true"/"false").
+func (g *guard) plainSSHTransport(words []string, open []bool) bool {
+	if len(words) == 0 {
+		return false
+	}
+	base := path.Base(words[0])
+	if base == "false" || base == "true" {
+		return len(words) == 1
+	}
+	if base != "ssh" {
+		return false
+	}
+	args := words[1:]
+	argsOpen := sliceOpen(open, 1)
+	if len(argsOpen) != len(args) {
+		argsOpen = make([]bool, len(args))
+	}
+	p := parseSSH(args)
+	if p.dest >= 0 || p.dashDashBefore || p.ended {
+		return false
+	}
+	sc, ok := plainOptions(args, argsOpen, sshValShort, sshPlainShort)
+	return ok && g.plainJump(sc)
+}
+
+// isPlainTransportScript reports whether script is empty or a single plain SSH
+// transport command (used by GIT_SSH, GIT_SSH_COMMAND, RSYNC_RSH, and
+// core.sshCommand).
+func (g *guard) isPlainTransportScript(script string) bool {
+	if strings.TrimSpace(script) == "" {
+		return true
+	}
+	cmds := parseShell(script)
+	return len(cmds) == 1 && len(cmds[0].Subs) == 0 && g.plainSSHTransport(cmds[0].Words, cmds[0].Open)
+}
+
+// plainShellOption: rsync's -e is ssh and plain options of it.
 func (g *guard) plainShellOption(v string) bool {
 	words := strings.Fields(v)
 	if len(words) == 0 || words[0] != "ssh" || strings.ContainsAny(v, `'"\`) {
 		return false
 	}
-	if at, _, _ := sshDestination(words[1:]); at >= 0 {
-		return false
-	}
-	sc, ok := plainOptions(words[1:], make([]bool, len(words)-1), sshValShort, sshPlainShort)
-	return ok && g.plainJump(sc)
+	return g.plainSSHTransport(words, nil)
 }
 
 // plainCopy: each place is on another machine, or here among the files the
@@ -333,32 +378,60 @@ func (g *guard) plainCopy(places []string, open []bool) bool {
 	return remote && len(places) > 1
 }
 
-// sshDestination finds the machine in ssh's arguments (-1 when there is none),
-// the options, which ssh also takes after the machine, and where what it runs
-// there starts.
-func sshDestination(args []string) (at int, opts []int, rest int) {
-	at = -1
+// sshParsed is OpenSSH's argv split into destination, option token indices,
+// parsed flag letters (never option values), and remote-command start.
+type sshParsed struct {
+	dest           int
+	opts           []int
+	flags          map[string]bool
+	rest           int
+	ended          bool
+	dashDashBefore bool // "--" appeared before the destination
+}
+
+// parseSSH finds the machine in ssh's arguments (-1 when there is none),
+// its option tokens (including options after the machine before the remote
+// command), the actual option flags (excluding option values), and where the
+// remote command starts. OpenSSH stops option parsing at "--" whether it
+// appears before or after the host.
+func parseSSH(args []string) sshParsed {
+	p := sshParsed{dest: -1, flags: map[string]bool{}, rest: len(args)}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--":
-			if at >= 0 {
-				return at, opts, i + 1
+			p.ended = true
+			if p.dest >= 0 {
+				p.rest = i + 1
+				return p
 			}
+			p.dashDashBefore = true
+			if i+1 < len(args) {
+				p.dest = i + 1
+				p.rest = i + 2
+			}
+			return p
 		case !strings.HasPrefix(a, "-") || a == "-":
-			if at >= 0 {
-				return at, opts, i
+			if p.dest >= 0 {
+				p.rest = i
+				return p
 			}
-			at = i
+			p.dest = i
 		default:
-			opts = append(opts, i)
-			if j := strings.IndexAny(a[1:], sshValShort); j >= 0 && j == len(a)-2 && i+1 < len(args) {
-				i++
-				opts = append(opts, i)
+			p.opts = append(p.opts, i)
+			for j := 1; j < len(a); j++ {
+				p.flags["-"+a[j:j+1]] = true
+				if strings.IndexByte(sshValShort, a[j]) >= 0 {
+					if j == len(a)-1 && i+1 < len(args) {
+						i++
+						p.opts = append(p.opts, i)
+					}
+					break
+				}
 			}
 		}
 	}
-	return at, opts, len(args)
+	return p
 }
 
 // remotePlace is the machine in scp's or rsync's HOST:PATH.
@@ -433,10 +506,19 @@ var ownNames = sync.OnceValue(func() []string {
 	return names
 })
 
+// interactiveRemotePrograms take targets or remote commands from stdin even
+// when invoked with no arguments.
+var interactiveRemotePrograms = map[string]bool{
+	"telnet": true, "sftp": true, "ansible-console": true, "virsh": true, "lftp": true,
+}
+
 // reachesOut: name with args is one of the many ways to SSH or a console on
 // another machine.
-func (g *guard) reachesOut(name string, args []string) bool {
+func (g *guard) reachesOut(name string, args []string, stdin bool) bool {
 	if len(args) == 0 && !g.fed {
+		if name == "ansible-console" || (stdin && interactiveRemotePrograms[name]) {
+			return true
+		}
 		return false // no machine named: ssh) in a case, or a list of names
 	}
 	if len(args) == 1 && (args[0] == "--version" || args[0] == "--help" || args[0] == "-h") {
@@ -445,14 +527,12 @@ func (g *guard) reachesOut(name string, args []string) bool {
 	switch name {
 	case "ssh":
 		// Asking about this machine's client reaches nothing.
-		at, opts, _ := sshDestination(args)
-		if at >= 0 && !strings.HasPrefix(args[at], "ssh://") && strings.Contains(args[at], "/") && !strings.ContainsAny(args[at], "$`{") {
+		p := parseSSH(args)
+		if p.dest >= 0 && !strings.HasPrefix(args[p.dest], "ssh://") && strings.Contains(args[p.dest], "/") && !strings.ContainsAny(args[p.dest], "$`{") {
 			return false // a path, so ssh is a word here and not a command
 		}
-		for i, o := range opts {
-			if (i == 0 || opts[i-1] != o-1 || strings.HasPrefix(args[o], "-")) && slices.Contains([]string{"-V", "-Q", "-G"}, args[o]) {
-				return false
-			}
+		if p.flags["-V"] || p.flags["-Q"] || p.flags["-G"] {
+			return false
 		}
 		return true
 	case "scp":

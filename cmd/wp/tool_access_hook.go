@@ -65,6 +65,23 @@ func (c *cli) saveToolPolicy(raw json.RawMessage) {
 	if json.Unmarshal(raw, &p) != nil || len(p.Tools) == 0 {
 		return
 	}
+	c.writeToolPolicy(p)
+}
+
+// syncToolPolicy writes the policy represented by a View (from `wp tool-access`
+// show/set/reset/add/rm) to this machine's local copy, repairing a damaged copy.
+func (c *cli) syncToolPolicy(v toolaccess.View) {
+	p := v.Policy()
+	if len(p.Tools) == 0 {
+		return
+	}
+	c.writeToolPolicy(p)
+}
+
+func (c *cli) writeToolPolicy(p toolaccess.Policy) {
+	if c.dir == "" || len(p.Tools) == 0 {
+		return
+	}
 	file := filepath.Join(c.dir, toolAccessFile)
 	var cur json.RawMessage
 	if readJSON(file, &cur) == nil && sameJSON(cur, p) {
@@ -294,7 +311,7 @@ func (g *guard) crudeAccess(text string) *guardHit {
 		if g.isPolicyTarget(w, false) || g.isExactPolicyDir(w) {
 			return accessTamper(w)
 		}
-		if h := g.accessHit(path.Base(w), words[i+1:min(len(words), i+20)]); h != nil {
+		if h := g.accessHit(path.Base(w), words[i+1:min(len(words), i+20)], false); h != nil {
 			return h
 		}
 	}
@@ -387,14 +404,15 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 	if name == "" {
 		return nil
 	}
+	stdin := c.PipeIn || c.RedirIn || c.Heredoc != ""
 	g.fed = g.fed || slices.ContainsFunc(c.Words, func(w string) bool { return path.Base(w) == "xargs" || path.Base(w) == "parallel" })
-	if h, done := g.accessNamed(name, args, depth); done {
+	if h, done := g.accessNamed(name, args, stdin, depth); done {
 		return h
 	}
-	if h := g.accessHit(name, args); h != nil {
+	if h := g.accessHit(name, args, stdin); h != nil {
 		return h
 	}
-	stdin := c.PipeIn || c.RedirIn
+	pipeOrRedir := c.PipeIn || c.RedirIn
 	switch name {
 	case "export", "declare", "typeset", "readonly", "local":
 		for _, a := range args {
@@ -416,16 +434,16 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 			g.accessLost = true
 		}
 	case "git":
-		return g.gitRuns(args, depth)
+		return g.gitRuns(c, args, depth)
 	case "patch":
 		if h := g.accessGNUPatchHit(c, args); h != nil {
 			return h
 		}
 	case "parallel":
-		g.accessLost = g.accessLost || stdin
+		g.accessLost = g.accessLost || pipeOrRedir
 	}
 	if isCodeInterpreter(name) {
-		if (stdin || c.Heredoc != "") && readsStdinAsCode(name, args) {
+		if (pipeOrRedir || c.Heredoc != "") && readsStdinAsCode(name, args) {
 			g.accessLost = true // a script that isn't in the command as one
 			if c.Heredoc != "" {
 				if h := g.crudeAccess(c.Heredoc); h != nil {
@@ -455,29 +473,66 @@ func isCodeInterpreter(name string) bool {
 		name == "node" || name == "deno" || name == "perl" || name == "ruby" || name == "php"
 }
 
+// parsePythonArgs scans Python CLI options, handling value-taking flags
+// (-W, -X, -Q, --check-hash-based-pycs) and clustered short flags (-Bc),
+// stopping at -c (returning the inline code), -m (module), --, -, or the
+// first script operand.
+func parsePythonArgs(args []string) (code string, hasCode, hasModule, hasScript bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			if i+1 < len(args) && args[i+1] != "-" {
+				hasScript = true
+			}
+			return
+		case a == "-":
+			return
+		case strings.HasPrefix(a, "--"):
+			name, _, has := strings.Cut(a, "=")
+			if !has && name == "--check-hash-based-pycs" && i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(a, "-"):
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'c':
+					if j+1 < len(a) {
+						code = a[j+1:]
+					} else if i+1 < len(args) {
+						code = args[i+1]
+					}
+					hasCode = true
+					return
+				case 'm':
+					hasModule = true
+					return
+				case 'W', 'X', 'Q':
+					if j+1 == len(a) && i+1 < len(args) {
+						i++
+					}
+					j = len(a) // rest of token is the flag's argument
+				}
+			}
+		default:
+			hasScript = true
+			return
+		}
+	}
+	return
+}
+
 // inlineCodeArgs extracts code strings passed inline to scripting interpreters
-// (e.g. python -c, node -e/-p/--eval/--print, perl -e/-E, ruby -e, php -r, deno eval).
+// (e.g. python -c, node -e/-p/--eval/--print, perl -e/-E, ruby -e, php -r/-R/-B/-E, deno eval).
 func inlineCodeArgs(name string, args []string) []string {
 	var out []string
 	switch {
 	case rePython.MatchString(name):
-		for i := 0; i < len(args); i++ {
-			a := args[i]
-			if a == "--" || !strings.HasPrefix(a, "-") || a == "-" {
-				break
-			}
-			if a == "-c" && i+1 < len(args) {
-				return append(out, args[i+1])
-			}
-			if strings.HasPrefix(a, "-c") && len(a) > 2 {
-				return append(out, a[2:])
-			}
-			if a == "-m" {
-				break
-			}
+		if code, ok, _, _ := parsePythonArgs(args); ok && code != "" {
+			out = append(out, code)
 		}
 	case name == "node":
-		sc := scanArgs(args, "ep", "--eval", "--print")
+		sc := scanArgs(args, "eprC", "--eval", "--print", "--require", "--import", "--loader", "--conditions", "--experimental-loader", "--env-file", "--title", "--cpu-prof-dir", "--heap-prof-dir")
 		out = append(out, sc.values("-e", "-p", "--eval", "--print")...)
 	case name == "deno":
 		sc := scanArgs(args, "")
@@ -485,14 +540,14 @@ func inlineCodeArgs(name string, args []string) []string {
 			out = append(out, sc.pos[1])
 		}
 	case name == "perl":
-		sc := scanArgs(args, "eE")
+		sc := scanArgs(args, "eEIMmx")
 		out = append(out, sc.values("-e", "-E")...)
 	case name == "ruby":
-		sc := scanArgs(args, "e")
+		sc := scanArgs(args, "eIrCEKW")
 		out = append(out, sc.values("-e")...)
 	case name == "php":
-		sc := scanArgs(args, "r")
-		out = append(out, sc.values("-r")...)
+		sc := scanArgs(args, "rRBEFdcz")
+		out = append(out, sc.values("-r", "-R", "-B", "-E")...)
 	}
 	return out
 }
@@ -500,7 +555,7 @@ func inlineCodeArgs(name string, args []string) []string {
 // accessNamed judges a command whose name the shell makes up: S=ssh; $S host.
 // done: name is no name to judge as it stands. One that can't be worked out
 // has the whole command judged by its words.
-func (g *guard) accessNamed(name string, args []string, depth int) (h *guardHit, done bool) {
+func (g *guard) accessNamed(name string, args []string, stdin bool, depth int) (h *guardHit, done bool) {
 	switch {
 	case name == "[" || name == "[[":
 		return nil, false
@@ -530,7 +585,7 @@ func (g *guard) accessNamed(name string, args []string, depth int) (h *guardHit,
 		}
 		for _, cand := range g.accessGlobCandidates() {
 			if ok, _ := path.Match(name, cand); ok {
-				if h := g.accessHit(cand, args); h != nil {
+				if h := g.accessHit(cand, args, stdin); h != nil {
 					return h, true
 				}
 			}
@@ -623,9 +678,37 @@ func (g *guard) accessGlobCandidates() []string {
 }
 
 // gitRuns judges the commands git is given to run: a ! alias, submodule
-// foreach, bisect run, rebase --exec, and what it connects with.
-func (g *guard) gitRuns(args []string, depth int) *guardHit {
-	for i, a := range args {
+// foreach, bisect run, rebase --exec, what it connects with, and git
+// subcommands that can write files outside the repo (apply, config -f, archive -o).
+func (g *guard) gitRuns(c *guardCmd, args []string, depth int) *guardHit {
+	baseDir := g.dir
+	verb := ""
+	subIdx := len(args)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if verb == "" {
+			switch {
+			case a == "-C" && i+1 < len(args):
+				if p := g.site.resolveLiteral(baseDir, args[i+1]); p != "" {
+					baseDir = p
+				}
+				i++
+				continue
+			case strings.HasPrefix(a, "-C") && len(a) > 2:
+				if p := g.site.resolveLiteral(baseDir, a[2:]); p != "" {
+					baseDir = p
+				}
+				continue
+			case a == "-c" && i+1 < len(args):
+				i++
+				a = args[i]
+			case strings.HasPrefix(a, "-c") && len(a) > 2:
+				a = a[2:]
+			case !strings.HasPrefix(a, "-"):
+				verb = a
+				subIdx = i + 1
+			}
+		}
 		script := ""
 		key, val, _ := strings.Cut(a, "=")
 		switch {
@@ -653,30 +736,96 @@ func (g *guard) gitRuns(args []string, depth int) *guardHit {
 			}
 		}
 	}
+	subArgs := args[subIdx:]
+	switch verb {
+	case "apply":
+		if h := g.accessGitApplyHit(c, baseDir, subArgs); h != nil {
+			return h
+		}
+	case "config":
+		sc := scanArgs(subArgs, "f", "--file")
+		for _, f := range sc.values("-f", "--file") {
+			if g.isPolicyTargetFrom(baseDir, f, false) {
+				return accessTamper("git config -f " + f)
+			}
+		}
+	case "archive":
+		sc := scanArgs(subArgs, "o", "--output")
+		for _, f := range sc.values("-o", "--output") {
+			if g.isPolicyTargetFrom(baseDir, f, false) {
+				return accessTamper("git archive -o " + f)
+			}
+		}
+	}
+	return nil
+}
+
+func (g *guard) accessGitApplyHit(c *guardCmd, baseDir string, args []string) *guardHit {
+	policy := g.policyReal()
+	if policy == "" {
+		return nil
+	}
+	sc := scanArgs(args, "pC", "--directory")
+	if within(realPath(baseDir), policy) {
+		return accessTamper("git apply in " + baseDir)
+	}
+	for _, d := range sc.values("--directory") {
+		if g.isPolicyTargetFrom(baseDir, d, true) {
+			return accessTamper("git apply --directory " + d)
+		}
+	}
+	if c.PipeIn {
+		g.accessLost = true
+	}
+	if c.Heredoc != "" && g.diffTextTouchesPolicy(c.Heredoc) {
+		return accessTamper("git apply " + toolAccessFile)
+	}
+	for _, in := range append(slices.Clone(sc.pos), c.Ins...) {
+		if in == "-" {
+			continue
+		}
+		touches, ok := g.patchFileTouchesPolicy(g.dir, in)
+		if touches {
+			return accessTamper("git apply " + in)
+		}
+		if !ok {
+			g.accessLost = true
+		}
+	}
 	return nil
 }
 
 // connectsWith judges the command git or rsync connects with. Plain ssh with
-// only options (or false/true) is how git configures its transport; ssh to a
-// machine named there, or a wrapper/other program, is judged as SSH.
+// only safe options (or false/true) is how git configures its transport; ssh
+// with non-plain options (like ProxyCommand), a machine named there, or a
+// wrapper/other program is judged as SSH (and any ProxyCommand/LocalCommand is
+// judged too).
 func (g *guard) connectsWith(script string, depth int) *guardHit {
 	if strings.TrimSpace(script) == "" {
 		return nil
 	}
-	cmds := parseShell(script)
-	if len(cmds) == 1 && len(cmds[0].Subs) == 0 && len(cmds[0].Words) > 0 {
-		base := path.Base(cmds[0].Words[0])
-		if base == "false" || base == "true" {
-			return nil
-		}
-		if base == "ssh" {
-			if at, _, _ := sshDestination(cmds[0].Words[1:]); at < 0 {
-				return nil
-			}
-		}
+	if g.isPlainTransportScript(script) {
+		return nil
 	}
+	cmds := parseShell(script)
 	if h := g.child(cmds, depth+1); h != nil {
 		return h
+	}
+	for _, c := range cmds {
+		if len(c.Words) > 1 && path.Base(c.Words[0]) == "ssh" {
+			sc := scanArgs(c.Words[1:], sshValShort)
+			for _, o := range sc.val["-o"] {
+				if i := strings.IndexAny(o, "= \t"); i > 0 {
+					k := strings.ToLower(o[:i])
+					v := strings.TrimSpace(o[i+1:])
+					if (k == "proxycommand" || k == "localcommand") && v != "" {
+						if h := g.child(parseShell(v), depth+1); h != nil {
+							return h
+						}
+					}
+				}
+			}
+		}
 	}
 	return g.access.use(g.access.policy.Tool(toolaccess.SSH), script)
 }
@@ -686,7 +835,7 @@ func (g *guard) accessAssign(name, val string) *guardHit {
 	switch name {
 	case "DOCKER_HOST":
 		if val != "" && !strings.HasPrefix(val, "unix://") {
-			return g.accessHit("docker", []string{"--host", val})
+			return g.accessHit("docker", []string{"--host", val}, false)
 		}
 	case "GIT_SSH", "GIT_SSH_COMMAND", "RSYNC_RSH":
 		return g.connectsWith(val, 0)
@@ -742,14 +891,22 @@ func (g *guard) isExactPolicyDir(raw string) bool {
 }
 
 // isPolicyTarget reports whether a shell path operand (which may contain
-// variables, globs, or parent directories when recursive is true) could touch
-// this machine's tool-access policy file.
+// variables, globs, the policy directory itself, or parent directories when
+// recursive is true) could touch this machine's tool-access policy file.
 func (g *guard) isPolicyTarget(raw string, recursive bool) bool {
+	return g.isPolicyTargetFrom(g.dir, raw, recursive)
+}
+
+func (g *guard) isPolicyTargetFrom(baseDir, raw string, recursive bool) bool {
 	policy := g.policyReal()
 	if policy == "" || raw == "" {
 		return false
 	}
+	if baseDir == "" {
+		baseDir = g.dir
+	}
 	policyDir := filepath.Dir(policy)
+	policyDirBase := filepath.Base(policyDir)
 	exps := g.expandPaths(raw, false)
 	if len(exps) == 0 {
 		exps = []string{raw}
@@ -760,19 +917,21 @@ func (g *guard) isPolicyTarget(raw string, recursive bool) bool {
 		}
 		if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) {
 			slash := filepath.ToSlash(exp)
-			firstSeg, _, _ := strings.Cut(strings.TrimPrefix(slash, "/"), "/")
-			base := path.Base(slash)
+			trimmed := strings.TrimRight(slash, "/")
+			firstSeg, _, _ := strings.Cut(strings.TrimPrefix(trimmed, "/"), "/")
+			base := path.Base(trimmed)
 			if !strings.HasPrefix(slash, "/") && (strings.Contains(firstSeg, "$") || strings.Contains(firstSeg, subPlaceholder)) {
 				if base == toolAccessFile || globMatchesName(base, toolAccessFile) {
 					return true
 				}
 				continue
 			}
-			if dir := concreteDirPrefix(g.dir, exp); dir != "" {
+			if dir := concreteDirPrefix(baseDir, exp); dir != "" {
 				if dir == policyDir {
 					return true
 				}
-				if within(dir, policy) && (recursive || base == toolAccessFile || globMatchesName(base, toolAccessFile)) {
+				if within(dir, policy) && (recursive || base == toolAccessFile || globMatchesName(base, toolAccessFile) ||
+					(filepath.Dir(policyDir) == dir && (base == policyDirBase || globMatchesName(base, policyDirBase)))) {
 					return true
 				}
 			}
@@ -784,12 +943,12 @@ func (g *guard) isPolicyTarget(raw string, recursive bool) bool {
 					return true
 				}
 			}
-			if g.globTouchesPolicy(exp, policy, policyDir, recursive) {
+			if g.globTouchesPolicyFrom(baseDir, exp, policy, policyDir, recursive) {
 				return true
 			}
 			continue
 		}
-		p := g.site.resolveLiteral(g.dir, exp)
+		p := g.site.resolveLiteral(baseDir, exp)
 		if p == "" || (g.lost && !path.IsAbs(exp)) {
 			if path.Base(exp) == toolAccessFile {
 				return true
@@ -797,7 +956,7 @@ func (g *guard) isPolicyTarget(raw string, recursive bool) bool {
 			continue
 		}
 		rp := realPath(p)
-		if rp == policy || (recursive && within(rp, policy)) {
+		if rp == policy || rp == policyDir || (recursive && within(rp, policy)) {
 			return true
 		}
 	}
@@ -809,8 +968,8 @@ func globMatchesName(pattern, name string) bool {
 	return err == nil && ok
 }
 
-func (g *guard) globTouchesPolicy(exp, policy, policyDir string, recursive bool) bool {
-	slash := filepath.ToSlash(exp)
+func (g *guard) globTouchesPolicyFrom(cwd, exp, policy, policyDir string, recursive bool) bool {
+	slash := strings.TrimRight(filepath.ToSlash(exp), "/")
 	abs := strings.HasPrefix(slash, "/")
 	parts := strings.Split(strings.TrimPrefix(slash, "/"), "/")
 	splitAt := 0
@@ -821,9 +980,9 @@ func (g *guard) globTouchesPolicy(exp, policy, policyDir string, recursive bool)
 	if abs {
 		prefix = "/" + strings.Join(parts[:splitAt], "/")
 	} else if splitAt == 0 {
-		prefix = g.dir
+		prefix = cwd
 	} else {
-		prefix = filepath.Join(g.dir, filepath.FromSlash(strings.Join(parts[:splitAt], "/")))
+		prefix = filepath.Join(cwd, filepath.FromSlash(strings.Join(parts[:splitAt], "/")))
 	}
 	baseDir := realPath(prefix)
 	if !within(baseDir, policy) {
@@ -831,14 +990,21 @@ func (g *guard) globTouchesPolicy(exp, policy, policyDir string, recursive bool)
 	}
 	patSegs := parts[splitAt:]
 	if baseDir == policyDir {
-		return len(patSegs) > 0 && globMatchesName(patSegs[0], toolAccessFile)
+		return len(patSegs) == 0 || globMatchesName(patSegs[0], toolAccessFile)
 	}
 	rel, err := filepath.Rel(baseDir, policy)
 	if err != nil {
 		return false
 	}
 	relSegs := strings.Split(filepath.ToSlash(rel), "/")
-	return matchPathSegments(patSegs, relSegs, recursive)
+	if matchPathSegments(patSegs, relSegs, recursive) {
+		return true
+	}
+	// Also match globs naming policyDir itself (e.g. cp x ~/.config/waypoin*/).
+	if len(relSegs) > 1 {
+		return matchPathSegments(patSegs, relSegs[:len(relSegs)-1], false)
+	}
+	return false
 }
 
 func matchPathSegments(pat, target []string, prefixOK bool) bool {
@@ -888,6 +1054,108 @@ func isRecursiveOp(name string, args []string) bool {
 	return false
 }
 
+// recordWritten remembers files redirected or written earlier in the same
+// Bash command so patch/apply_patch fail closed when reading them.
+func (g *guard) recordWritten(c *guardCmd, name string, args []string) {
+	targets := append([]string(nil), c.Redirs...)
+	if name != "" {
+		targets = append(targets, writeTargets(name, args)...)
+	}
+	for _, raw := range targets {
+		exps := g.expandPaths(raw, false)
+		if len(exps) == 0 {
+			exps = []string{raw}
+		}
+		for _, exp := range exps {
+			if h, ok := g.site.expandHomePrefix(exp); ok {
+				exp = h
+			}
+			if p := g.site.resolveLiteral(g.dir, exp); p != "" {
+				if g.written == nil {
+					g.written = map[string]bool{}
+				}
+				g.written[realPath(p)] = true
+			}
+		}
+	}
+}
+
+// dirWriteTargets returns destination directories for commands that can write
+// nested paths into a target directory (cp -r/-a, rsync, tar, unzip, cpio,
+// pax, 7z, install) so ancestor directories of policyDir are refused without
+// blocking source paths like `rsync -a ./ web1:/srv`.
+func dirWriteTargets(name string, args []string) (targets []string, extractsToCwd bool) {
+	switch name {
+	case "cp":
+		recursive := slices.ContainsFunc(args, func(a string) bool {
+			return a == "--recursive" || a == "--archive" ||
+				(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rRa"))
+		})
+		if !recursive {
+			return nil, false
+		}
+		return writeTargets(name, args), false
+	case "rsync", "install":
+		return writeTargets(name, args), false
+	case "tar":
+		sc := scanArgs(args, "Cf", "--directory", "--file")
+		dirs := sc.values("-C", "--directory")
+		return dirs, len(dirs) == 0
+	case "unzip":
+		sc := scanArgs(args, "d")
+		dirs := sc.values("-d")
+		return dirs, len(dirs) == 0
+	case "7z", "7za", "7zz":
+		var dirs []string
+		for _, a := range args {
+			if v, ok := strings.CutPrefix(a, "-o"); ok && v != "" {
+				dirs = append(dirs, v)
+			}
+		}
+		return dirs, len(dirs) == 0
+	case "cpio", "pax":
+		return nil, true
+	}
+	return nil, false
+}
+
+// argPathCandidates extracts potential filesystem paths from an argument,
+// including --flag=PATH, of=PATH, and attached short flags like -C/path.
+func argPathCandidates(a string) []string {
+	out := []string{a}
+	if _, v, ok := strings.Cut(a, "="); ok && v != "" {
+		out = append(out, v)
+	}
+	if len(a) > 2 && a[0] == '-' && a[1] != '-' {
+		rest := a[2:]
+		if strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "~") || strings.HasPrefix(rest, "$") {
+			out = append(out, rest)
+		}
+	}
+	return out
+}
+
+// sedWritesFile reports whether a sed invocation uses -i/--in-place or a w
+// file-writing command.
+func sedWritesFile(args []string) bool {
+	sc := scanArgs(args, "ef", "--expression", "--file")
+	for f := range sc.flags {
+		if f == "-i" || strings.HasPrefix(f, "--in-place") {
+			return true
+		}
+	}
+	scripts := sc.values("-e", "--expression")
+	if len(scripts) == 0 && len(sc.values("-f", "--file")) == 0 && len(sc.pos) > 0 {
+		scripts = sc.pos[:1]
+	}
+	for _, s := range scripts {
+		if strings.Contains(s, "w ") || strings.Contains(s, "W ") || strings.Contains(s, toolAccessFile) {
+			return true
+		}
+	}
+	return false
+}
+
 // accessPatchHit checks Codex's apply_patch in tool-access mode so it cannot
 // modify this machine's tool-access.json.
 func (g *guard) accessPatchHit(c *guardCmd, name string, args []string) *guardHit {
@@ -915,22 +1183,30 @@ func (g *guard) accessPatchHit(c *guardCmd, name string, args []string) *guardHi
 		}
 	}
 	for _, in := range c.Ins {
-		if g.patchFileTouchesPolicy(in) {
+		touches, ok := g.patchFileTouchesPolicy(g.dir, in)
+		if touches {
 			return accessTamper(name + " < " + in)
+		}
+		if !ok {
+			g.accessLost = true
 		}
 	}
 	return nil
 }
 
 // accessGNUPatchHit checks GNU patch for edits targeting tool-access.json via
-// working directory, -d, heredoc, piped input, or input diff file (-i / <).
+// working directory, -d, positional origfile/patchfile operands, -o/-r outputs,
+// heredoc, piped input, or input diff file (-i / <). Unreadable or same-command
+// written diff files fail closed via g.accessLost so crudeAccess inspects the
+// full command.
 func (g *guard) accessGNUPatchHit(c *guardCmd, args []string) *guardHit {
 	policy := g.policyReal()
 	if policy == "" {
 		return nil
 	}
-	sc := scanArgs(args, "dipsFBVYZb", "--directory", "--input", "--strip")
+	sc := scanArgs(args, "dipsFBVYZborD", "--directory", "--input", "--strip", "--output", "--reject-file")
 	dirs := sc.values("-d", "--directory")
+	baseDir := g.dir
 	if len(dirs) == 0 {
 		if within(realPath(g.dir), policy) {
 			return accessTamper("patch in " + g.dir)
@@ -940,6 +1216,20 @@ func (g *guard) accessGNUPatchHit(c *guardCmd, args []string) *guardHit {
 		if g.isPolicyTarget(d, true) {
 			return accessTamper("patch -d " + d)
 		}
+		if p := g.site.resolveLiteral(baseDir, d); p != "" {
+			baseDir = p
+		}
+	}
+	for _, out := range sc.values("-o", "--output", "-r", "--reject-file") {
+		if g.isPolicyTargetFrom(baseDir, out, false) || g.isPolicyTarget(out, false) {
+			return accessTamper("patch " + out)
+		}
+	}
+	// GNU patch accepts `patch [options] [origfile [patchfile]]`.
+	if len(sc.pos) >= 1 {
+		if g.isPolicyTargetFrom(baseDir, sc.pos[0], false) || g.isPolicyTarget(sc.pos[0], false) {
+			return accessTamper("patch " + sc.pos[0])
+		}
 	}
 	if c.PipeIn {
 		g.accessLost = true
@@ -947,38 +1237,64 @@ func (g *guard) accessGNUPatchHit(c *guardCmd, args []string) *guardHit {
 	if c.Heredoc != "" && g.diffTextTouchesPolicy(c.Heredoc) {
 		return accessTamper("patch " + toolAccessFile)
 	}
-	for _, in := range append(sc.values("-i", "--input"), c.Ins...) {
-		if g.patchFileTouchesPolicy(in) {
+	inputs := append(sc.values("-i", "--input"), c.Ins...)
+	if len(sc.pos) >= 2 {
+		inputs = append(inputs, sc.pos[1])
+	}
+	for _, in := range inputs {
+		if in == "-" {
+			g.accessLost = true
+			continue
+		}
+		touches, ok := g.patchFileTouchesPolicy(g.dir, in)
+		if !touches && baseDir != g.dir {
+			t2, ok2 := g.patchFileTouchesPolicy(baseDir, in)
+			touches = touches || t2
+			ok = ok || ok2
+		}
+		if touches {
 			return accessTamper("patch " + in)
+		}
+		if !ok {
+			g.accessLost = true
 		}
 	}
 	return nil
 }
 
-func (g *guard) patchFileTouchesPolicy(raw string) bool {
-	p := g.site.resolveLiteral(g.dir, raw)
+// patchFileTouchesPolicy inspects a diff file on disk for policy targets.
+// readable is false when the file cannot be verified (missing, written earlier
+// in the same command, non-regular, or oversized), so callers fail closed.
+func (g *guard) patchFileTouchesPolicy(baseDir, raw string) (touches, readable bool) {
+	if baseDir == "" {
+		baseDir = g.dir
+	}
+	p := g.site.resolveLiteral(baseDir, raw)
 	if p == "" {
 		if exp, ok := g.site.expandHomePrefix(raw); ok {
-			p = g.site.resolveLiteral(g.dir, exp)
+			p = g.site.resolveLiteral(baseDir, exp)
 		}
 	}
-	if p == "" {
-		return false
+	if p == "/dev/null" {
+		return false, true
+	}
+	if p == "" || g.lost || g.written[realPath(p)] {
+		return false, false
 	}
 	f, err := os.Open(p) // #nosec G304 -- read-only inspection of patch input file for diff target paths
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 1<<20 {
-		return false
+		return false, false
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {
-		return false
+		return false, false
 	}
-	return g.diffTextTouchesPolicy(string(b))
+	return g.diffTextTouchesPolicy(string(b)), true
 }
 
 func (g *guard) diffTextTouchesPolicy(diff string) bool {
@@ -1030,7 +1346,7 @@ var accessReaders = map[string]bool{"cat": true, "less": true, "head": true, "ta
 	"sha256sum": true, "md5sum": true, "nl": true, "bat": true, "test": true, "[": true, "[[": true}
 
 // accessHit judges running name with args.
-func (g *guard) accessHit(name string, args []string) *guardHit {
+func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
 	if name == "wp" {
 		if words, _ := commandWords(args); len(words) > 1 && findCommand(words[0]) == toolAccessCmd {
 			if s := toolAccessCmd.sub(words[1]); s != nil && s.name != "show" && s.name != "check" {
@@ -1038,9 +1354,7 @@ func (g *guard) accessHit(name string, args []string) *guardHit {
 			}
 		}
 	}
-	reads := accessReaders[name] || name == "find" && findIsReader(args) || name == "sed" && !slices.ContainsFunc(args, func(a string) bool {
-		return strings.HasPrefix(a, "--in-place") || strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "i")
-	})
+	reads := accessReaders[name] || name == "find" && findIsReader(args) || name == "sed" && !sedWritesFile(args)
 	if !reads {
 		rec := isRecursiveOp(name, args)
 		if name == "find" {
@@ -1049,14 +1363,34 @@ func (g *guard) accessHit(name string, args []string) *guardHit {
 				return accessTamper("find .")
 			}
 		}
-		for _, a := range args {
-			if g.isPolicyTarget(strings.TrimPrefix(a, "of="), rec) {
-				return accessTamper(name + " " + a)
+		if name == "sed" {
+			for _, a := range args {
+				for _, w := range reCrudeWord.FindAllString(a, -1) {
+					if g.isPolicyTarget(w, false) {
+						return accessTamper(name + " " + w)
+					}
+				}
 			}
+		}
+		for _, a := range args {
+			for _, cand := range argPathCandidates(a) {
+				if g.isPolicyTarget(cand, rec) {
+					return accessTamper(name + " " + a)
+				}
+			}
+		}
+		destDirs, extractsToCwd := dirWriteTargets(name, args)
+		for _, d := range destDirs {
+			if g.isPolicyTarget(d, true) {
+				return accessTamper(name + " " + d)
+			}
+		}
+		if extractsToCwd && g.policyReal() != "" && within(realPath(g.dir), g.policyReal()) {
+			return accessTamper(name + " in " + g.dir)
 		}
 	}
 	what := strings.TrimSpace(name + " " + firstWords(args, 3))
-	for _, id := range g.shellTools(name, args) {
+	for _, id := range g.shellTools(name, args, stdin) {
 		if h := g.access.use(g.access.policy.Tool(id), what); h != nil {
 			return h
 		}
@@ -1070,9 +1404,9 @@ func (g *guard) accessHit(name string, args []string) *guardHit {
 }
 
 // shellTools are Waypoint's own tools that running name with args uses.
-func (g *guard) shellTools(name string, args []string) []string {
+func (g *guard) shellTools(name string, args []string, stdin bool) []string {
 	var ids []string
-	if g.reachesOut(name, args) {
+	if g.reachesOut(name, args, stdin) {
 		ids = append(ids, toolaccess.SSH)
 	}
 	switch name {

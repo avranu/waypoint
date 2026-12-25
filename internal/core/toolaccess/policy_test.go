@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -189,5 +190,69 @@ func TestStoreCorruptSettingsReturnsError(t *testing.T) {
 	}
 	if _, err := st.Policy(ctx, 1); err == nil {
 		t.Error("expected error for corrupt tool_access_settings JSON")
+	}
+}
+
+func TestMakerWideOverridesAndInheritedView(t *testing.T) {
+	// Setting "ssh claude never" supersedes Waypoint's default opus/fable entries.
+	s := Settings{Levels: map[string]map[string]Level{SSH: {"claude": Never}}}
+	p := Resolve(s)
+	for _, model := range []string{"claude-opus-5-6", "claude-fable-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"} {
+		if d := p.Tool(SSH).Decide(model, "max"); d.Allowed || d.Key != "claude" {
+			t.Errorf("ssh claude never for %s: %+v", model, d)
+		}
+	}
+	if !p.Tool(SSH).Decide("gemini-4-neon-medium", "").Allowed {
+		t.Error("ssh claude never unexpectedly blocked gemini-4-neon")
+	}
+	// Explicit family override alongside maker-wide setting still wins.
+	s.Levels[SSH]["opus"] = "max"
+	p = Resolve(s)
+	if !p.Tool(SSH).Decide("claude-opus-5-6", "max").Allowed || p.Tool(SSH).Decide("claude-fable-5-6", "max").Allowed {
+		t.Error("explicit opus:max with claude:never should allow opus max and deny fable")
+	}
+	// Setting "ssh gemini never" supersedes default neon:medium.
+	sGem := Settings{Levels: map[string]map[string]Level{SSH: {"gemini": Never}}}
+	if d := Resolve(sGem).Tool(SSH).Decide("gemini-4-neon-high", ""); d.Allowed || d.Key != "gemini" {
+		t.Errorf("ssh gemini never for neon: %+v", d)
+	}
+
+	// Inherited rows in view() agree with hook Decide() for maker-level rules.
+	sView := Settings{Levels: map[string]map[string]Level{
+		Web: {"gemini": Never},
+		SSH: {"claude": Any, "opus 5 6": Never},
+	}}
+	v := view(sView)
+	findRow := func(toolID, modelKey string) Row {
+		t.Helper()
+		for _, tv := range v.Tools {
+			if tv.ID != toolID {
+				continue
+			}
+			for _, r := range tv.Rows {
+				if r.Model == modelKey {
+					return r
+				}
+			}
+		}
+		t.Fatalf("row %s/%s not found", toolID, modelKey)
+		return Row{}
+	}
+	neonWeb := findRow(Web, "neon")
+	if !neonWeb.Inherited || neonWeb.Level != Never || neonWeb.InheritedFrom != "Gemini (others)" {
+		t.Errorf("web/neon row = %+v, want inherited Never from Gemini (others)", neonWeb)
+	}
+	sonnetSSH := findRow(SSH, "sonnet")
+	if !sonnetSSH.Inherited || sonnetSSH.Level != Any || sonnetSSH.InheritedFrom != "Claude" {
+		t.Errorf("ssh/sonnet row = %+v, want inherited Any from Claude", sonnetSSH)
+	}
+	opus56 := findRow(SSH, "opus 5 6")
+	if !opus56.Custom || opus56.Inherited || opus56.Level != Never {
+		t.Errorf("ssh/opus 5 6 row = %+v, want custom non-inherited Never", opus56)
+	}
+
+	// View.Policy() round-trips Resolve(s) exactly.
+	if got, want := v.Policy(), Resolve(sView); !reflect.DeepEqual(got, want) {
+		t.Errorf("View.Policy() mismatch:\ngot:  %+v\nwant: %+v", got, want)
 	}
 }

@@ -120,15 +120,21 @@ type Policy struct {
 	Tools []ToolPolicy `json:"tools"`
 }
 
-// Resolve lays s over the defaults.
+// Resolve lays s over the defaults. A person's maker-wide setting (such as
+// "claude" or "gemini") supersedes Waypoint's default entries for that maker's
+// families unless the person also set that family explicitly.
 func Resolve(s Settings) Policy {
 	var p Policy
 	for _, t := range append(slices.Clone(builtin), s.Custom...) {
 		tp := ToolPolicy{Tool: t, Levels: map[string]Level{Other: Any}, Autopilot: t.autopilot}
+		user := s.Levels[t.ID]
 		for m, l := range t.levels {
+			if m != Other && overriddenByUserMaker(m, user) {
+				continue
+			}
 			tp.Levels[m] = l
 		}
-		for m, l := range s.Levels[t.ID] {
+		for m, l := range user {
 			tp.Levels[m] = l
 		}
 		if on, ok := s.Autopilot[t.ID]; ok && t.Unattended {
@@ -137,6 +143,29 @@ func Resolve(s Settings) Policy {
 		p.Tools = append(p.Tools, tp)
 	}
 	return p
+}
+
+func overriddenByUserMaker(defKey string, user map[string]Level) bool {
+	if len(user) == 0 {
+		return false
+	}
+	if _, ok := user[defKey]; ok {
+		return false
+	}
+	words := modelWords(defKey)
+	for uk := range user {
+		if uk == Other {
+			continue
+		}
+		fields := strings.Fields(uk)
+		if len(fields) == 0 || slices.ContainsFunc(fields, func(w string) bool { return !makers[w] }) {
+			continue
+		}
+		if matches(fields, words, "") {
+			return true
+		}
+	}
+	return false
 }
 
 // Tool is the policy for the tool with this id, nil when there is none.
@@ -226,6 +255,10 @@ func (t *ToolPolicy) Decide(model, effort string) Decision {
 // levelFor is the level of the most specific key that matches model; of two
 // equally specific, the stricter.
 func (t *ToolPolicy) levelFor(model string) (string, Level) {
+	return t.levelForExcept(model, "")
+}
+
+func (t *ToolPolicy) levelForExcept(model, skip string) (string, Level) {
 	key, level, best := Other, Never, 0
 	if l, ok := t.Levels[Other]; ok {
 		level = l
@@ -233,9 +266,9 @@ func (t *ToolPolicy) levelFor(model string) (string, Level) {
 	if model == "" {
 		return key, level
 	}
-	name := nameWords(model)
+	name := modelWords(model)
 	for k, l := range t.Levels {
-		if k == Other {
+		if k == Other || k == skip {
 			continue
 		}
 		w := weight(k)
@@ -271,6 +304,41 @@ func nameWords(model string) []string {
 // makers say who makes a model. Alone one means all of that maker's models;
 // beside another word it adds nothing ("claude opus" is opus).
 var makers = map[string]bool{"claude": true, "anthropic": true, "gemini": true, "google": true, "openai": true}
+
+// familyMakers associates bare model family keys and maker aliases with the
+// maker keys that cover them, so maker-wide settings apply consistently to
+// bare keys (like "neon" or "sonnet") and full model IDs alike.
+var familyMakers = map[string][]string{
+	"fable":     {"claude", "anthropic"},
+	"opus":      {"claude", "anthropic"},
+	"sonnet":    {"claude", "anthropic"},
+	"haiku":     {"claude", "anthropic"},
+	"claude":    {"anthropic"},
+	"anthropic": {"claude"},
+	"neon":      {"gemini", "google"},
+	"gemini":    {"google"},
+	"google":    {"gemini"},
+	"gpt":       {"openai"},
+}
+
+// modelWords splits a model name into words and prepends any implied maker
+// words not already present, preserving adjacency between family and version
+// tokens.
+func modelWords(model string) []string {
+	words := nameWords(model)
+	var extra []string
+	for _, w := range words {
+		for _, m := range familyMakers[w] {
+			if !slices.Contains(words, m) && !slices.Contains(extra, m) {
+				extra = append(extra, m)
+			}
+		}
+	}
+	if len(extra) == 0 {
+		return words
+	}
+	return append(extra, words...)
+}
 
 // ModelKey is the key for a model as a person writes it ("Gemini Neon",
 // "claude-opus-5-6", "opus 5.6"), "" when there is nothing to go by.
