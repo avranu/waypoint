@@ -310,10 +310,6 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 // so either coming back counts as new. Its shared files stay, as they do while
 // the pair still overlaps.
 func (s *Service) dropWeighedFromSeparatePair(ctx context.Context, low, high *PullRequest, rels []proverlap.RelationSignal) {
-	// No files may be a diff the forge hasn't made yet.
-	if len(low.files) == 0 || len(high.files) == 0 {
-		return
-	}
 	read := func(q queryer) *prOverlapRow {
 		cur, err := scanPROverlap(q.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID))
 		if err != nil || !overlapKeptSeparate(cur) || (len(cur.ConflictFiles) == 0 && !hasNewOverlapRelation(cur.Relations, rels)) {
@@ -329,7 +325,8 @@ func (s *Service) dropWeighedFromSeparatePair(ctx context.Context, low, high *Pu
 		if cur == nil {
 			return nil
 		}
-		// One that is new here was never weighed, so it isn't recorded.
+		// Keeps the weighed relations that are still there. A new one was
+		// never weighed, so it isn't added.
 		relsJSON, _ := json.Marshal(slices.DeleteFunc(cur.Relations, func(r proverlap.RelationSignal) bool {
 			return hasNewOverlapRelation([]proverlap.RelationSignal{r}, rels)
 		}))
@@ -397,11 +394,12 @@ func (s *Service) readPRDiffForOverlapCached(ctx context.Context, pr *PullReques
 	return s.readPRDiffForOverlap(ctx, pr)
 }
 
-// loadOverlapFiles is loadPRFiles without files that may be another head's:
-// a pair is never compared, resolved or moved to new heads on those.
+// loadOverlapFiles is loadPRFiles without files that may not be this head's: a
+// pair is never compared, resolved or moved to new heads on those. An open pull
+// request with no files may be a diff the forge hasn't made yet.
 func (s *Service) loadOverlapFiles(ctx context.Context, pr *PullRequest) {
 	s.loadPRFiles(ctx, pr)
-	if pr.filesLag {
+	if pr.filesLag || len(pr.files) == 0 {
 		pr.files, pr.filesKnown = nil, false
 	}
 }
@@ -608,9 +606,7 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		newRels := hasNewOverlapRelation(sig.Relations, cur.Relations)
 		relsChanged := newRels || hasNewOverlapRelation(cur.Relations, sig.Relations)
 
-		// An open pull request with no files may be a diff the forge hasn't
-		// made yet, so it proves nothing about a decided pair.
-		filesKnown := low.filesKnown && high.filesKnown && len(low.files) > 0 && len(high.files) > 0
+		filesKnown := low.filesKnown && high.filesKnown
 
 		// updateKeptSeparate moves a decided row to the current heads and
 		// relations. Its shared files stay the ones the decision weighed: later
@@ -720,9 +716,10 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		switch cur.Status {
 		case proverlap.StatusResolved, proverlap.StatusDismissed:
 			// A keep_separate decision outlives pushes until the pair has
-			// something it didn't weigh (WP-2770).
+			// something it didn't weigh (WP-2770). A lockfile both now change
+			// isn't that: sharing one was never an overlap.
 			if keptSeparate && !forceRecheck && cur.BaseRef == low.BaseRef && !newRels &&
-				!hasNewPath(sig.SharedFiles, cur.SharedFiles) && !hasNewPath(sig.ConflictFiles, cur.ConflictFiles) {
+				!hasNewPath(slices.DeleteFunc(slices.Clone(sig.SharedFiles), proverlap.IsLockfile), cur.SharedFiles) && !hasNewPath(sig.ConflictFiles, cur.ConflictFiles) {
 				if !filesKnown {
 					// Stay at the heads last compared, so a later sweep or
 					// push still finds what this one brought.

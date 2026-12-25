@@ -337,20 +337,28 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 	return b.ID, a.ID, fmt.Sprintf("#%d has the earlier PR number", b.Number)
 }
 
-// UnshownPaths is the shared files, lockfiles aside, whose change one of the two
-// diffs doesn't show: a renamed file's hunks are under its new name, and a forge
-// may leave out a collapsed file. No conflict found says nothing about them.
-func UnshownPaths(shared []string, diffA, diffB string) []string {
+// UncheckedPaths is the paths, lockfiles aside, about which finding no
+// hunk conflict proves nothing. Of the hidden ones a diff doesn't show the whole
+// change: a renamed file's hunks are under its new name, and a forge may leave
+// out a collapsed file. The rebased ones aren't known to start from one version
+// of the file, so their line numbers may not count in the same text.
+func UncheckedPaths(paths []string, diffA, diffB string) (hidden, rebased []string) {
 	filesA, filesB := parseDiffFiles(diffA), parseDiffFiles(diffB)
-	var out []string
-	for _, p := range shared {
-		_, okA := filesA[p]
-		_, okB := filesB[p]
-		if !IsLockfile(p) && (!okA || !okB) {
-			out = append(out, p)
+	for _, p := range slices.Compact(slices.Sorted(slices.Values(paths))) {
+		if IsLockfile(p) {
+			continue
+		}
+		fa, okA := filesA[p]
+		fb, okB := filesB[p]
+		switch {
+		case !okA || !okB || fa.moved || fb.moved:
+			hidden = append(hidden, p)
+		case fa.noContent || fb.noContent || filesHaveIdenticalResult(fa, fb):
+		case !sameKnownBase(fa.oldBlob, fb.oldBlob):
+			rebased = append(rebased, p)
 		}
 	}
-	return out
+	return hidden, rebased
 }
 
 // SharedPaths is the files both pull requests change. The lists are plain
@@ -720,6 +728,7 @@ type parsedDiffFile struct {
 	// noContent: the diff says the file's text is unchanged (a mode change or a
 	// pure rename), so there is nothing for another change to meet.
 	noContent bool
+	moved     bool // a pure rename or copy to this path
 	hunks     []parsedHunk
 }
 
@@ -944,9 +953,9 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			curOldBlob, curNewBlob = "", ""
 			curDeleted = false
 		case strings.HasPrefix(line, "new mode "), strings.TrimRight(line, "\r") == "similarity index 100%":
-			// Hunks or a binary marker, if any follow, clear this.
+			// Hunks or a binary marker, if any follow, clear noContent.
 			if curFile == "" && curDiffPath != "" {
-				out[curDiffPath] = parsedDiffFile{noContent: true}
+				out[curDiffPath] = parsedDiffFile{noContent: true, moved: line[0] == 's'}
 			}
 		case strings.HasPrefix(line, "rename to "):
 			if curFile == "" {

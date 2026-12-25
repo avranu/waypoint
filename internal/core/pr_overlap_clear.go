@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
@@ -60,8 +61,9 @@ func overlapStaleRefusal(id int64, number int, why string) error {
 }
 
 // routineOverlapEvidence compares the pair r records at its current heads. It
-// refuses when r isn't a routine hold, when either side can't be read or doesn't
-// show its change to a shared file, and when the two diffs have a hunk conflict.
+// refuses when r isn't a routine hold, when either side can't be read, when the
+// two diffs have a hunk conflict, and when they can't show there is none
+// (proverlap.UncheckedPaths).
 func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (*overlapEvidence, error) {
 	if err := overlapAgentMayClear(r); err != nil {
 		return nil, err
@@ -92,8 +94,13 @@ func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (
 	if sig := proverlap.DetectOverlap(sums[0], sums[1], nil, diffs[0], diffs[1]); sig != nil && len(sig.ConflictFiles) > 0 {
 		return nil, overlapConflictRefusal(r.ID, sig.ConflictFiles)
 	}
-	if hidden := proverlap.UnshownPaths(ev.shared, diffs[0], diffs[1]); len(hidden) > 0 {
+	// The recorded files count too: one a diff no longer lists wasn't compared.
+	hidden, rebased := proverlap.UncheckedPaths(slices.Concat(r.SharedFiles, ev.shared), diffs[0], diffs[1])
+	if len(hidden) > 0 {
 		return nil, forbidden("PR overlap #%d can't be cleared by an agent: a diff doesn't show the change to %s (renamed, or left out by the forge), so it can't be checked for conflicts. Ask a person with `wp request ask`", r.ID, strings.Join(hidden, ", "))
+	}
+	if len(rebased) > 0 {
+		return nil, forbidden("PR overlap #%d can't be cleared by an agent: #%d and #%d may start from different versions of %s, so their diffs can't show they don't conflict. Merge %s into both and push, or ask a person with `wp request ask`", r.ID, low.Number, high.Number, strings.Join(rebased, ", "), r.BaseRef)
 	}
 	return ev, nil
 }
@@ -101,6 +108,9 @@ func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (
 // matches: r and both pull requests, as they are now, are still at the heads
 // and base the evidence compared.
 func (e *overlapEvidence) matches(r *prOverlapRow, low, high *PullRequest) error {
+	if low == nil || high == nil {
+		return notFound("pull request")
+	}
 	if !sameSHA(r.LowHeadSHA, e.low.HeadSHA) || !sameSHA(r.HighHeadSHA, e.high.HeadSHA) ||
 		!sameSHA(low.HeadSHA, e.low.HeadSHA) || !sameSHA(high.HeadSHA, e.high.HeadSHA) ||
 		r.BaseRef != e.low.BaseRef || low.BaseRef != r.BaseRef || high.BaseRef != r.BaseRef ||

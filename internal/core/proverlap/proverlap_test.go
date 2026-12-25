@@ -1860,3 +1860,29 @@ func TestIsRoutineHold(t *testing.T) {
 		}
 	}
 }
+
+func TestUncheckedPaths(t *testing.T) {
+	edit := func(path, base, blob string) string {
+		return "diff --git a/" + path + " b/" + path + "\nindex " + base + ".." + blob + " 100644\n--- a/" + path + "\n+++ b/" + path + "\n@@ -1,1 +1,2 @@\n ctx\n+x\n"
+	}
+	mode := "diff --git a/a.go b/a.go\nold mode 100644\nnew mode 100755\n"
+	for _, tc := range []struct {
+		name, path, a, b string
+		hidden, rebased  bool
+	}{
+		{name: "one base version", path: "a.go", a: edit("a.go", "1111111", "aaaaaaa"), b: edit("a.go", "1111111", "bbbbbbb")},
+		{name: "two base versions", path: "a.go", a: edit("a.go", "1111111", "aaaaaaa"), b: edit("a.go", "2222222", "bbbbbbb"), rebased: true},
+		{name: "two base versions, one result", path: "a.go", a: edit("a.go", "1111111", "aaaaaaa"), b: edit("a.go", "2222222", "aaaaaaa")},
+		{name: "mode change", path: "a.go", a: mode, b: edit("a.go", "1111111", "bbbbbbb")},
+		{name: "renamed here", path: "a.go", a: "diff --git a/o.go b/a.go\nsimilarity index 100%\nrename from o.go\nrename to a.go\n", b: edit("a.go", "1111111", "bbbbbbb"), hidden: true},
+		{name: "left out", path: "a.go", a: edit("c.go", "1111111", "aaaaaaa"), b: edit("a.go", "1111111", "bbbbbbb"), hidden: true},
+		{name: "lockfile", path: "go.sum", a: edit("c.go", "1111111", "aaaaaaa"), b: edit("go.sum", "1111111", "bbbbbbb")},
+	} {
+		for _, d := range [][2]string{{tc.a, tc.b}, {tc.b, tc.a}} {
+			hidden, rebased := UncheckedPaths([]string{tc.path, tc.path}, d[0], d[1])
+			if want := map[bool]int{true: 1}; len(hidden) != want[tc.hidden] || len(rebased) != want[tc.rebased] {
+				t.Errorf("%s: hidden %v, rebased %v; want hidden=%v rebased=%v", tc.name, hidden, rebased, tc.hidden, tc.rebased)
+			}
+		}
+	}
+}

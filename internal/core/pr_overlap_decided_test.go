@@ -5,16 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
 
-// overlapTouch is a diff adding a line at the given line of each file.
+// overlapBlob numbers the blobs overlapTouch's diffs leave, so no two are equal.
+var overlapBlob atomic.Int64
+
+// overlapTouch is a diff adding a line at the given line of each file, all from
+// one base version.
 func overlapTouch(line int, files ...string) string {
 	var b strings.Builder
 	for _, f := range files {
-		fmt.Fprintf(&b, "diff --git a/%[1]s b/%[1]s\n--- a/%[1]s\n+++ b/%[1]s\n@@ -%[2]d,2 +%[2]d,3 @@\n ctx\n+line%[2]d\n ctx2\n", f, line)
+		fmt.Fprintf(&b, "diff --git a/%[1]s b/%[1]s\nindex 1111111..%[3]07x 100644\n--- a/%[1]s\n+++ b/%[1]s\n@@ -%[2]d,2 +%[2]d,3 @@\n ctx\n+line%[2]d\n ctx2\n", f, line, 0xa000000+overlapBlob.Add(1))
 	}
 	return b.String()
 }
@@ -337,6 +342,18 @@ func TestPROverlapAgentCannotClearOtherHolds(t *testing.T) {
 		}},
 		{name: "renamed and edited", want: "doesn't show", setup: func(t *testing.T, be *bsEnv) {
 			setOverlapDiffNow(be, "60aaa", "diff --git a/a.go b/moved.go\nsimilarity index 90%\nrename from a.go\nrename to moved.go\n--- a/a.go\n+++ b/moved.go\n@@ -300,2 +300,3 @@\n ctx\n+mine\n ctx2\n")
+		}},
+		{name: "renamed onto a shared file", want: "doesn't show", setup: func(t *testing.T, be *bsEnv) {
+			setOverlapDiffNow(be, "60aaa", "diff --git a/old.go b/a.go\nsimilarity index 100%\nrename from old.go\nrename to a.go\n"+overlapTouch(10, "b.go"))
+		}},
+		{name: "recorded files gone from the diff", want: "doesn't show", setup: func(t *testing.T, be *bsEnv) {
+			setOverlapDiffNow(be, "60aaa", overlapTouch(10, "only60.go"))
+		}},
+		{name: "other base version", want: "different versions", setup: func(t *testing.T, be *bsEnv) {
+			setOverlapDiffNow(be, "60aaa", strings.ReplaceAll(overlapTouch(10, "a.go", "b.go"), "index 1111111", "index 2222222"))
+		}},
+		{name: "unnamed base version", want: "different versions", setup: func(t *testing.T, be *bsEnv) {
+			setOverlapDiffNow(be, "60aaa", strings.ReplaceAll(overlapTouch(10, "a.go", "b.go"), "index ", "x "))
 		}},
 		{name: "too large", want: "too large", setup: func(t *testing.T, be *bsEnv) { be.setDiffErr("60aaa", errDiffTooLarge) }},
 		{name: "no reason", want: "-m", reason: "-"},
@@ -674,4 +691,25 @@ func TestPROverlapPersonDismissalOfReopenedRowStands(t *testing.T) {
 	if ov := be.overlap(t); ov.Status != proverlap.StatusDismissed {
 		t.Fatalf("overlap = %s, want the person's dismissal kept", ov.Status)
 	}
+}
+
+// An open pull request whose diff reads empty is one the forge hasn't made yet:
+// it doesn't end an undecided hold.
+func TestPROverlapEmptyDiffKeepsUndecidedHold(t *testing.T) {
+	be := decidedOverlapEnv(t, false)
+	setOverlapDiff(be, "60bbb", "")
+	be.overlapPush(60, "60bbb")
+	be.wantReopened(t, "after a push whose diff is still empty")
+	setOverlapDiffNow(be, "60bbb", overlapTouch(10, "only60.go"))
+	be.detectOverlap(t)
+	be.wantHeld(t, false, "once the diff shows nothing shared")
+}
+
+// Both changing a lockfile was never an overlap, so it doesn't undo a decision.
+func TestPROverlapKeepSeparateSurvivesSharedLockfile(t *testing.T) {
+	be := decidedOverlapEnv(t, true)
+	be.keepSeparate(t)
+	be.pushOverlap(t, 60, "60bbb", 10, "a.go", "b.go", "go.sum")
+	be.pushOverlap(t, 61, "61bbb", 300, "a.go", "b.go", "go.sum")
+	be.wantDecided(t, "after both changed go.sum")
 }

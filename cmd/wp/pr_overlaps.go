@@ -22,7 +22,8 @@ Subcommands:
 
 A person can dismiss any active hold. An agent can clear a routine one itself:
 a Stage-1 (assess) hold with no hunk conflict and no open request, giving -m.
-Waypoint compares both diffs again first and records who cleared it and why.
+Waypoint compares both diffs again first, refuses if they can't show there is no
+conflict, and records who cleared it and why.
 Everything else is for a person: ask with wp request ask.`,
 	examples: []string{
 		"wp pr overlaps 12",
