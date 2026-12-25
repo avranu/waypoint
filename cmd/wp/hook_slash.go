@@ -44,12 +44,153 @@ func wpServerCommand(cmd string) bool {
 	return false
 }
 
-// parseWpCommand reads a /wp prompt: the command ("" for an unknown one),
-// the word typed for it, and what follows. ok is false for any other prompt.
+// unwrapHookPrompt strips known transport envelopes around a user prompt before
+// slash-command matching: Claude Code <pasted_content>, T3 Code / WP Chat
+// <USER_REQUEST> / <t3_code_instructions> / <wpc_instructions> /
+// <wpc_orchestration_instructions> + <user_request> + <runtime_info>, and
+// Claude Code <command-name> XML. Envelopes are unwrapped strictly only when
+// they span the entire prompt with zero surrounding prose so quoted tags inside
+// ordinary text can never trigger a slash command (WP-2795).
+func unwrapHookPrompt(prompt string) string {
+	p := strings.TrimSpace(core.UnwrapPasted(prompt))
+	if inner, ok := unwrapExactTag(p, "USER_REQUEST"); ok {
+		p = strings.TrimSpace(inner)
+	}
+	if prefix, ok := stripTrailingExactTag(p, "runtime_info"); ok {
+		p = strings.TrimSpace(prefix)
+	}
+	for _, instrTag := range []string{"t3_code_instructions", "wpc_instructions", "wpc_orchestration_instructions"} {
+		if rest, ok := stripLeadingExactTag(p, instrTag); ok {
+			if inner, ok := unwrapExactTag(strings.TrimSpace(rest), "user_request"); ok {
+				p = strings.TrimSpace(core.UnwrapPasted(inner))
+			}
+			break
+		}
+	}
+	if inner, ok := unwrapExactTag(p, "user_request"); ok {
+		p = strings.TrimSpace(core.UnwrapPasted(inner))
+	}
+	if cmd, ok := unwrapClaudeCommandXML(p); ok {
+		return cmd
+	}
+	return p
+}
+
+func unwrapExactTag(s, tag string) (string, bool) {
+	open := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	if !strings.HasPrefix(s, open) || !strings.HasSuffix(s, closeTag) {
+		return "", false
+	}
+	if len(s) < len(open)+len(closeTag) {
+		return "", false
+	}
+	inner := s[len(open) : len(s)-len(closeTag)]
+	if strings.Contains(inner, closeTag) {
+		return "", false
+	}
+	return inner, true
+}
+
+func stripLeadingExactTag(s, tag string) (string, bool) {
+	open := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	if !strings.HasPrefix(s, open) {
+		return "", false
+	}
+	end := strings.Index(s[len(open):], closeTag)
+	if end < 0 {
+		return "", false
+	}
+	return s[len(open)+end+len(closeTag):], true
+}
+
+func stripTrailingExactTag(s, tag string) (string, bool) {
+	open := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	if !strings.HasSuffix(s, closeTag) {
+		return "", false
+	}
+	start := strings.LastIndex(s, open)
+	if start < 0 {
+		return "", false
+	}
+	inner := s[start+len(open) : len(s)-len(closeTag)]
+	if strings.Contains(inner, closeTag) {
+		return "", false
+	}
+	return s[:start], true
+}
+
+// unwrapClaudeCommandXML converts Claude Code's exact slash-command XML block
+// (<command-message>...</command-message> <command-name>/wp</command-name>
+// <command-args>...</command-args>) back into "/wp ..." when it spans the
+// entire prompt.
+func unwrapClaudeCommandXML(s string) (string, bool) {
+	rest := strings.TrimSpace(s)
+	if !strings.HasPrefix(rest, "<command-message>") && !strings.HasPrefix(rest, "<command-name>") {
+		return "", false
+	}
+	if after, ok := stripLeadingExactTag(rest, "command-message"); ok {
+		rest = strings.TrimSpace(after)
+	}
+	const nameOpen, nameClose = "<command-name>", "</command-name>"
+	if !strings.HasPrefix(rest, nameOpen) {
+		return "", false
+	}
+	nameEnd := strings.Index(rest[len(nameOpen):], nameClose)
+	if nameEnd < 0 {
+		return "", false
+	}
+	name := strings.TrimSpace(rest[len(nameOpen) : len(nameOpen)+nameEnd])
+	if !strings.HasPrefix(name, "/") {
+		return "", false
+	}
+	tail := strings.TrimSpace(rest[len(nameOpen)+nameEnd+len(nameClose):])
+	if tail == "" {
+		return name, true
+	}
+	args, ok := unwrapExactTag(tail, "command-args")
+	if !ok {
+		return "", false
+	}
+	args = strings.TrimSpace(args)
+	if args == "" {
+		return name, true
+	}
+	return name + " " + args, true
+}
+
+// isKeepCommand reports whether prompt invokes Waypoint's /keep command
+// across any supported harness prefix (/keep, /waypoint:keep, /skill:keep,
+// /prompts:keep).
+func isKeepCommand(prompt string) bool {
+	p := unwrapHookPrompt(prompt)
+	for _, tok := range []string{"/keep", "/waypoint:keep", "/skill:keep", "/prompts:keep"} {
+		if strings.EqualFold(p, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseWpCommand reads a /wp prompt (including /waypoint:wp, /skill:wp, and
+// Codex's /prompts:wp): the command ("" for an unknown one), the word typed
+// for it, and what follows. ok is false for any other prompt.
 func parseWpCommand(prompt string) (cmd, word, rest string, ok bool) {
-	p := strings.TrimSpace(prompt)
-	after, found := strings.CutPrefix(p, "/wp")
-	if !found || (after != "" && !strings.ContainsAny(after[:1], " \t\n")) {
+	p := unwrapHookPrompt(prompt)
+	var after string
+	var found bool
+	for _, pref := range []string{"/waypoint:wp", "/skill:wp", "/prompts:wp", "/wp"} {
+		if len(p) >= len(pref) && strings.EqualFold(p[:len(pref)], pref) {
+			after = p[len(pref):]
+			if after == "" || strings.ContainsAny(after[:1], " \t\n") {
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
 		return "", "", "", false
 	}
 	after = strings.TrimSpace(after)
@@ -92,7 +233,7 @@ func isSessionCommand(prompt string) bool {
 			return tail == ""
 		}
 	}
-	return strings.EqualFold(strings.TrimSpace(prompt), "/keep")
+	return isKeepCommand(prompt)
 }
 
 const wpHelp = `Waypoint session commands. None starts a turn: the agent reads the /wp line and its answer with its next prompt.
@@ -298,7 +439,7 @@ func evalHookSlash(c *cli, in hookEventInput) harness.Reply {
 	if in.SessionID == "" {
 		return harness.Reply{}
 	}
-	in.Prompt = core.UnwrapPasted(in.Prompt)
+	in.Prompt = unwrapHookPrompt(in.Prompt)
 	p := strings.TrimSpace(in.Prompt)
 	if mode, rest, ok := parseLoopSlashCommand(p); ok {
 		rep := c.handleLoopSlash(in, mode, rest)
@@ -311,7 +452,7 @@ func evalHookSlash(c *cli, in hookEventInput) harness.Reply {
 	}
 	cmd, word, rest, ok := parseWpCommand(p)
 	if !ok {
-		if strings.EqualFold(p, "/keep") || core.IsKeepWarmPing(p) || p == "/compact" {
+		if isKeepCommand(p) || core.IsKeepWarmPing(p) || p == "/compact" {
 			return harness.Reply{}
 		}
 		if note := c.takeNotes(in.SessionID, in.TranscriptPath); note != "" {

@@ -41,12 +41,15 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		return
 	}
 	exe := hookExe()
-	if exe == "wp" || throwawayBuild(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
+	if ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
 		return
 	}
 	name := adapter.Name()
 	wantSchema := adapter.SchemaVersion()
 	due := func(h *hooksInstalled) bool {
+		if h != nil && ephemeralHookExe(h.Exe) {
+			return true
+		}
 		stale := h == nil || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe)
 		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
 	}
@@ -82,16 +85,30 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	if err != nil || !res.Present {
 		return
 	}
-	if name == "antigravity" && res.Changed {
+	if name == "antigravity" {
 		_, _ = syncAntigravityHookSkills(false, false)
 	}
 	c.recordHarnessHooks(name, path, res, exe, false)
+}
+
+func harnessConfigEnvOverridden(name string) bool {
+	switch name {
+	case "antigravity":
+		return os.Getenv("WP_ANTIGRAVITY_HOOKS") != ""
+	case "gemini-cli":
+		return os.Getenv("WP_GEMINI_SETTINGS") != ""
+	case "codex":
+		return os.Getenv("WP_CODEX_HOOKS") != ""
+	default:
+		return false
+	}
 }
 
 func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 	fs := c.flags()
 	uninstall := fs.Bool("uninstall", false, "remove the hooks")
 	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports")
+	force := fs.Bool("force", false, "allow installing hooks pointing at a temporary or worktree wp binary")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -108,6 +125,9 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 		return fmt.Errorf("could not determine hook config path for %s", adapter.Label())
 	}
 	exe := hookExe()
+	if !*uninstall && !*force && !harnessConfigEnvOverridden(adapter.Name()) && ephemeralHookExe(exe) {
+		return fmt.Errorf("refusing to install %s hooks pointing at temporary/worktree binary %s (install wp first or pass --force)", adapter.Label(), exe)
+	}
 	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
 	if err != nil {
 		return err
@@ -152,6 +172,7 @@ func hookAllCmd(c *cli, args []string) error {
 	fs := c.flags()
 	uninstall := fs.Bool("uninstall", false, "remove the hooks")
 	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports")
+	force := fs.Bool("force", false, "allow installing hooks pointing at a temporary or worktree wp binary")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -161,6 +182,9 @@ func hookAllCmd(c *cli, args []string) error {
 	}
 	if *noPrompts {
 		pass = append(pass, "--no-prompts")
+	}
+	if *force {
+		pass = append(pass, "--force")
 	}
 	found := 0
 	var errs []error

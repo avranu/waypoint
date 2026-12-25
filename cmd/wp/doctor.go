@@ -275,7 +275,31 @@ var opencodeInstalledFn = func() bool {
 	return false
 }
 
+// brokenHookBinary inspects Waypoint hook commands in path and returns a
+// human-readable warning when any referenced wp binary is missing on disk or
+// points at a temporary/worktree build (WP-2795).
+func brokenHookBinary(path string, match func(string) bool, currentExe string) string {
+	exes := harness.InstalledHookExes(path, match)
+	_, curErr := os.Stat(currentExe)
+	currentExists := curErr == nil
+	for _, exe := range exes {
+		if ephemeralHookExe(exe) {
+			if _, err := os.Stat(exe); err != nil {
+				return fmt.Sprintf("broken hook binary (deleted temporary build %s) in %s", exe, path)
+			}
+			return fmt.Sprintf("temporary/worktree hook binary (%s) in %s", exe, path)
+		}
+		if (currentExists || exe != currentExe) && filepath.IsAbs(exe) {
+			if _, err := os.Stat(exe); err != nil {
+				return fmt.Sprintf("missing hook binary (%s) in %s", exe, path)
+			}
+		}
+	}
+	return ""
+}
+
 func (c *cli) checkHooks(add addCheck) {
+	curExe := hookExe()
 	if !claudeInstalled() {
 		add(checkInfo, "hooks", "Claude Code isn't installed here")
 	} else {
@@ -283,10 +307,13 @@ func (c *cli) checkHooks(add addCheck) {
 		if err != nil {
 			add(checkWarn, "hooks", "%v", err)
 		} else {
-			res, err := installClaudeHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+			res, err := installClaudeHooks(path, hookInstallOpts{exe: curExe, keepNoPrompts: true, dryRun: true})
+			broken := brokenHookBinary(res.path, isOurClaudeHookCommand, curExe)
 			switch {
 			case err != nil:
 				add(checkWarn, "hooks", "%v", err)
+			case broken != "":
+				add(checkWarn, "hooks", "%s: wp hook claude", broken)
 			case res.legacyDrift:
 				add(checkWarn, "hooks", "drifted legacy protect_files.py hook in %s: wp hook claude", res.path)
 			case !res.changed:
@@ -311,11 +338,24 @@ func (c *cli) checkHooks(add addCheck) {
 		if path == "" {
 			continue
 		}
-		res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, DryRun: true})
+		res, err := a.Install(path, harness.InstallOpts{Exe: curExe, KeepNoPrompts: true, DryRun: true})
+		if err == nil && res.Present && a.Name() == "antigravity" {
+			if skillCh, sErr := syncAntigravityHookSkills(false, true); sErr == nil && skillCh {
+				res.Changed = true
+			}
+		}
+		marker := "hook run --harness " + a.Name()
+		broken := brokenHookBinary(res.Path, func(cmd string) bool { return strings.Contains(cmd, marker) }, curExe)
 		label := a.Name() + " hooks"
 		switch {
 		case err != nil:
 			add(checkWarn, label, "%v", err)
+		case broken != "":
+			if a.Caps().RequiresHookTrust {
+				add(checkWarn, label, "%s: wp hook %s, then approve with /hooks", broken, a.Name())
+			} else {
+				add(checkWarn, label, "%s: wp hook %s", broken, a.Name())
+			}
 		case res.LegacyDrift:
 			if a.Caps().RequiresHookTrust {
 				add(checkWarn, label, "drifted legacy protect_files.py hook in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())

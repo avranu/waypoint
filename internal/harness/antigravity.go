@@ -13,7 +13,7 @@ import (
 
 const (
 	antigravityHookKey    = "waypoint"
-	antigravityHookSchema = 2
+	antigravityHookSchema = 3
 	// Match every tool on PreToolUse so read-only runner jobs deny MCP tools,
 	// subagents, and future tools too (non-read-only sessions fast-path
 	// unwatched tools to {"decision":"allow"}). Match every tool on

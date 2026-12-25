@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/api"
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // The hook set has a version (hookSchema) that hooks compare to bring an
@@ -38,9 +39,13 @@ func TestHookSchemaFollowsTheHooks(t *testing.T) {
 	if hookSchema >= 13 {
 		b.WriteString(wpCommand)
 	}
+	if hookSchema >= 22 {
+		b.WriteString(ralphCommand)
+		b.WriteString(doCommand)
+	}
 	sum := sha256.Sum256([]byte(b.String()))
 	got := hex.EncodeToString(sum[:8])
-	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4"}
+	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4", 22: "e594f9fd21796324"}
 	if pinned[hookSchema] != got {
 		t.Errorf("the hooks changed (fingerprint %s): bump hookSchema to %d and pin %q to it here", got, hookSchema+1, got)
 	}
@@ -185,10 +190,74 @@ func TestHooksRefreshThemselves(t *testing.T) {
 
 	_ = c.updateState(func(s *State) { s.Hooks = nil })
 	_ = os.WriteFile(path, []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/x/wp hook claude-report"}]}]}}`), 0o600)
-	swapHookExe(t, "/tmp/go-build123/b001/wp.test")
-	newCLIq().refreshHooks()
-	if got := readSettings(t, path); !strings.Contains(got, "/x/wp") {
-		t.Errorf("a test binary refreshed the hooks: %s", got)
+	for _, ephemeral := range []string{
+		"/tmp/go-build123/b001/wp.test",
+		"/tmp/mw-repro-123/wp",
+		"/var/tmp/dev-wp/wp",
+		"/home/claude/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-oM3fDX/mw-r6-repro-y8cu5bb8/wp",
+		"/home/claude/.t3/worktrees/waypoint/t3-abc/wp",
+		"/home/claude/.claude/worktrees/agent-1/wp",
+		"/home/claude/.cache/waypoint/runner-work/job1/wp",
+	} {
+		swapHookExe(t, ephemeral)
+		newCLIq().refreshHooks()
+		if got := readSettings(t, path); !strings.Contains(got, "/x/wp") || strings.Contains(got, ephemeral) {
+			t.Errorf("ephemeral binary %q refreshed the hooks: %s", ephemeral, got)
+		}
+	}
+}
+
+// WP-2795: explicit `wp hook claude` and `wp hook antigravity` refuse to write
+// an ephemeral/worktree binary path into real user settings unless --force is
+// passed, and refreshHarnessHooks never rewrites non-Claude hook configs to an
+// ephemeral binary.
+func TestHookInstallAndRefreshRefuseEphemeralBinary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "")
+	t.Setenv("WP_CLAUDE_SETTINGS", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("WP_ANTIGRAVITY_HOOKS", "")
+	t.Setenv("WP_GEMINI_SETTINGS", "")
+	t.Setenv("WP_CODEX_HOOKS", "")
+
+	badExe := "/home/claude/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-oM3fDX/mw-r6-repro-y8cu5bb8/wp"
+	swapHookExe(t, badExe)
+
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hookClaude(c, nil); err == nil || !strings.Contains(err.Error(), "temporary/worktree binary") {
+		t.Fatalf("hookClaude with ephemeral exe = %v, want refusal", err)
+	}
+	if err := hookInstallHarnessCmd(c, "antigravity", nil); err == nil || !strings.Contains(err.Error(), "temporary/worktree binary") {
+		t.Fatalf("hook antigravity with ephemeral exe = %v, want refusal", err)
+	}
+
+	// Install valid hooks first, then verify refreshHarnessHooks ignores the ephemeral exe.
+	agyPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	swapHookExe(t, "/opt/wp/bin/wp")
+	if err := hookInstallHarnessCmd(c, "antigravity", nil); err != nil {
+		t.Fatalf("hook antigravity with real exe: %v", err)
+	}
+	_ = c.updateState(func(s *State) {
+		s.HarnessHooks["antigravity"].Tried = time.Now().Add(-25 * time.Hour)
+	})
+	swapHookExe(t, badExe)
+	c2, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.refreshHarnessHooks(harness.ByName("antigravity"))
+	if got := readSettings(t, agyPath); !strings.Contains(got, "/opt/wp/bin/wp") || strings.Contains(got, badExe) {
+		t.Fatalf("refreshHarnessHooks poisoned antigravity hooks.json:\n%s", got)
+	}
+
+	// --force explicitly overrides the guard when intentional.
+	if err := hookClaude(c2, []string{"--force"}); err != nil {
+		t.Fatalf("hookClaude --force: %v", err)
 	}
 }
 

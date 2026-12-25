@@ -720,7 +720,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			if cmd == "review" {
 				slashArg = wpReviewKey(rest)
 			}
-		} else if strings.EqualFold(strings.TrimSpace(in.Prompt), "/keep") {
+		} else if isKeepCommand(in.Prompt) {
 			slash = "keep"
 		}
 	}
@@ -795,7 +795,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Key = newHookKey()
 		if slash != "" {
 			ev.Prompt = strings.TrimSpace("/wp " + slash + " " + slashArg)
-			if slash == "keep" && strings.EqualFold(p, "/keep") {
+			if slash == "keep" && isKeepCommand(p) {
 				ev.Prompt = "/keep"
 			}
 		} else if key, ok := c.pastedPromptKey(in.SessionID, p); ok {

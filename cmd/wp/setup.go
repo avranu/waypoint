@@ -235,6 +235,11 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 				p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: path, state: "skip", err: err.Error()})
 				continue
 			}
+			if a.Name() == "antigravity" {
+				if skillCh, sErr := syncAntigravityHookSkills(false, true); sErr == nil && skillCh {
+					res.Changed = true
+				}
+			}
 			state := "install"
 			switch {
 			case res.Disabled:
@@ -419,6 +424,11 @@ func (c *cli) runSetup(p *setupPlan) error {
 		if err != nil {
 			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+err.Error()+").")
 			continue
+		}
+		if eh.adapter.Name() == "antigravity" {
+			if skillCh, sErr := syncAntigravityHookSkills(false, false); sErr == nil && skillCh {
+				res.Changed = true
+			}
 		}
 		c.recordHarnessHooks(eh.adapter.Name(), eh.path, res, exe, false)
 		if !res.Changed {

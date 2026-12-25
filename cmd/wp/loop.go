@@ -549,7 +549,7 @@ func loopRunwayContext(l *sessionLoop) string {
 	var b strings.Builder
 	if l.Mode == "do" && l.TaskKey != "" {
 		fmt.Fprintf(&b, "Loop active (`%s`, round %d/%d, task `%s`).\n", l.Mode, l.Round, l.MaxRounds, l.TaskKey)
-		fmt.Fprintf(&b, "Start by claiming `%s` (`wp next %s --no-worktree` if already in a worktree, otherwise `wp next %s`).\n", l.TaskKey, l.TaskKey, l.TaskKey)
+		fmt.Fprintf(&b, "The user explicitly invoked `/do %s`. Claim `%s` immediately as your first action (`wp next %s --no-worktree` if already in a worktree, otherwise `wp next %s`) — do not stop to debate whether to claim it (if `wp next` refuses due to a safety hold, report the hold and stop).\n", l.TaskKey, l.TaskKey, l.TaskKey, l.TaskKey)
 		b.WriteString("Own the task end-to-end: solve root causes directly, prove behavior with real tests (failing before fix, passing after) and real end-to-end verification (not just mocks), and finish only when the task author would genuinely be satisfied.")
 	} else {
 		fmt.Fprintf(&b, "Loop active (`%s`, round %d/%d).\n", l.Mode, l.Round, l.MaxRounds)
@@ -562,15 +562,18 @@ func loopRunwayContext(l *sessionLoop) string {
 }
 
 // parseLoopSlashCommand parses /ralph, /do, /waypoint:ralph, /waypoint:do,
-// $ralph, $do, /skill:ralph, or /skill:do at the start of a user prompt.
+// /prompts:ralph, /prompts:do, $ralph, $do, /skill:ralph, or /skill:do at the
+// start of a user prompt (unwrapping T3/WPC/Claude prompt envelopes first).
 func parseLoopSlashCommand(prompt string) (mode, rest string, ok bool) {
-	p := strings.TrimSpace(prompt)
+	p := unwrapHookPrompt(prompt)
 	for _, pref := range []struct {
 		token string
 		mode  string
 	}{
 		{"/waypoint:ralph", "ralph"},
 		{"/waypoint:do", "do"},
+		{"/prompts:ralph", "ralph"},
+		{"/prompts:do", "do"},
 		{"/ralph", "ralph"},
 		{"$ralph", "ralph"},
 		{"/skill:ralph", "ralph"},

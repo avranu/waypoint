@@ -309,6 +309,7 @@ func hookClaude(c *cli, args []string) error {
 	fs := c.flags()
 	uninstall := fs.Bool("uninstall", false, "remove the hooks")
 	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports (no digest of it either; the session title is still sent: wp hook claude -h)")
+	force := fs.Bool("force", false, "allow installing hooks pointing at a temporary or worktree wp binary")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -317,6 +318,9 @@ func hookClaude(c *cli, args []string) error {
 		return err
 	}
 	exe := hookExe()
+	if !*uninstall && !*force && os.Getenv("WP_CLAUDE_SETTINGS") == "" && ephemeralHookExe(exe) {
+		return fmt.Errorf("refusing to install Claude Code hooks pointing at temporary/worktree binary %s (install wp first or pass --force)", exe)
+	}
 	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, noPrompts: *noPrompts, uninstall: *uninstall})
 	if err != nil {
 		return err
@@ -351,7 +355,7 @@ func hookClaude(c *cli, args []string) error {
 // usage hooks and the status line. Bump it whenever they change (the test
 // TestHookSchemaFollowsTheHooks fails until it is): hooks that an older wp
 // installed then bring themselves up to date the next time one runs.
-const hookSchema = 21
+const hookSchema = 22
 
 // hookRefreshEvery is how often a hook may try to bring the hooks up to date.
 const hookRefreshEvery = 24 * time.Hour
@@ -424,6 +428,63 @@ func isTestBinary(exe string) bool {
 // throwawayBuild is a binary that won't be there tomorrow: go run, go test.
 func throwawayBuild(exe string) bool {
 	return strings.Contains(exe, "go-build") || isTestBinary(exe)
+}
+
+// ephemeralHookExe reports whether exe lives in a temporary, test, build,
+// worktree, or runner scratch location that must not be persisted into user
+// harness hook configs (WP-2795). Unlike throwawayBuild (which only gates
+// detached self-spawns where tests intentionally run scripts in t.TempDir()),
+// this protects ~/.claude/settings.json and other harness hook configs from
+// being poisoned by repro/dev binaries that get deleted shortly after.
+func ephemeralHookExe(exe string) bool {
+	exe = strings.TrimSpace(exe)
+	if exe == "" || exe == "wp" || throwawayBuild(exe) {
+		return true
+	}
+	check := func(p string) bool {
+		p = filepath.ToSlash(filepath.Clean(p))
+		lower := strings.ToLower(p)
+		for _, seg := range []string{
+			"/go-build",
+			"/antigravity-tmp/",
+			"/.t3/worktrees/",
+			"/.claude/worktrees/",
+			"/.cache/waypoint/runner-work/",
+		} {
+			if strings.Contains(lower, seg) {
+				return true
+			}
+		}
+		for _, pref := range []string{
+			"/tmp/",
+			"/var/tmp/",
+			"/private/tmp/",
+			"/private/var/tmp/",
+			"/var/folders/",
+		} {
+			if strings.HasPrefix(lower, pref) {
+				return true
+			}
+		}
+		for _, td := range []string{os.TempDir(), os.Getenv("TMPDIR"), os.Getenv("TEMP"), os.Getenv("TMP")} {
+			td = strings.TrimSpace(td)
+			if td == "" {
+				continue
+			}
+			tdSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(td)), "/"))
+			if tdSlash != "" && (lower == tdSlash || strings.HasPrefix(lower, tdSlash+"/")) {
+				return true
+			}
+		}
+		return false
+	}
+	if check(exe) {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != exe && check(resolved) {
+		return true
+	}
+	return false
 }
 
 // startDetached starts cmd, a run of this wp's own binary, in a session of its
@@ -540,7 +601,7 @@ const keepCommand = `---
 description: Keep this session from Waypoint autopilot (installed by wp hook claude)
 disable-model-invocation: true
 ---
-Waypoint's hooks didn't answer /keep, so autopilot wasn't told. Reply with one line, "Nothing kept: Waypoint's hooks didn't answer.", and do nothing else.
+Waypoint's hooks didn't answer /keep, so autopilot wasn't told. Reply with one line, "Nothing kept: Waypoint's hooks didn't answer /keep (run ` + "`wp doctor`" + ` or ` + "`wp hook claude`" + ` to repair).", and do nothing else.
 `
 
 // wpCommand is /wp (WP-562), the same way: its hooks answer every /wp
@@ -550,7 +611,7 @@ description: Waypoint session commands, answered by its hooks (installed by wp h
 argument-hint: next | stop | continue | status | review [KEY] | keep | btw MESSAGE | exe "COMMAND" | help
 disable-model-invocation: true
 ---
-Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with one line, "Nothing done: Waypoint's hooks didn't answer /wp.", and do nothing else.
+Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with one line, "Nothing done: Waypoint's hooks didn't answer /wp (run ` + "`wp doctor`" + ` or ` + "`wp hook claude`" + ` to repair).", and do nothing else.
 `
 
 // ralphCommand is /ralph (WP-2537): arms a progressive-disclosure verification
@@ -560,7 +621,7 @@ const ralphCommand = `---
 description: Run a progressive-disclosure self-verifying loop until genuinely done (installed by wp hook claude)
 argument-hint: "[--max-rounds N] [--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
 ---
-If a Waypoint loop is not already active for this prompt, run ` + "`wp loop start`" + ` passing any leading flags from ` + "`$ARGUMENTS`" + ` and the remaining goal text (or ` + "`wp loop status`" + ` / ` + "`wp loop stop`" + ` for control subcommands).
+If hook context did not already confirm ` + "`Loop active`" + `, run ` + "`wp loop start`" + ` passing any leading flags from ` + "`$ARGUMENTS`" + ` and the remaining goal text (or ` + "`wp loop status`" + ` / ` + "`wp loop stop`" + ` for control subcommands).
 Own the goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.
 `
 
@@ -571,8 +632,11 @@ const doCommand = `---
 description: Claim a Waypoint task, implement, independently verify, and ship end-to-end (installed by wp hook claude)
 argument-hint: "TASK-KEY [extra guidance] | status | stop"
 ---
-If ` + "`$ARGUMENTS`" + ` is ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if a Waypoint loop is not already active for this task, run ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` with the task key and any optional guidance from ` + "`$ARGUMENTS`" + `.
-Claim the task (` + "`wp next <TASK-KEY> --no-worktree`" + ` if already in a worktree, otherwise ` + "`wp next <TASK-KEY>`" + `), own the full problem end-to-end, prove fixes with behavioral tests and real verification, and finish only when the task author would genuinely be satisfied.
+If ` + "`$ARGUMENTS`" + ` is ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop.
+Otherwise, the user explicitly instructed you to claim and complete the task named in ` + "`$ARGUMENTS`" + `:
+1. Immediately run ` + "`wp next <TASK-KEY> --no-worktree`" + ` (if already in a worktree) or ` + "`wp next <TASK-KEY>`" + ` as your first action — do not stop to debate whether to claim it (if ` + "`wp next`" + ` refuses due to a safety hold, report the hold and stop).
+2. If hook context did not already confirm ` + "`Loop active`" + `, arm the loop with ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` (plus any extra guidance from ` + "`$ARGUMENTS`" + `).
+3. Own the full problem end-to-end, prove fixes with behavioral tests and real verification, and finish only when the task author would genuinely be satisfied.
 `
 
 // slashCommands are the command files wp installs beside the settings
@@ -664,10 +728,13 @@ func (c *cli) recordHooks(settingsPath string, res hookInstallResult, exe string
 func (c *cli) refreshHooks() {
 	defer func() { _ = recover() }()
 	exe := hookExe()
-	if exe == "wp" || throwawayBuild(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
+	if ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
 		return
 	}
 	due := func(h *hooksInstalled) bool {
+		if h != nil && ephemeralHookExe(h.Exe) {
+			return true
+		}
 		stale := h == nil || h.Schema < hookSchema || h.Schema == hookSchema && h.Exe != exe
 		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
 	}
@@ -1119,7 +1186,7 @@ func (c *cli) resumeTaskClock(sessionID, cwd, prompt string) string {
 	if sessionID == "" || !filepath.IsAbs(cwd) || c.server() == "" || c.token() == "" {
 		return ""
 	}
-	prompt = core.UnwrapPasted(prompt)
+	prompt = unwrapHookPrompt(prompt)
 	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
 		return ""
 	}

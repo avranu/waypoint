@@ -315,4 +315,24 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	if err != nil || dryAfterUninstall.legacyDrift {
 		t.Fatalf("claude dry-run after uninstall should have legacyDrift=false: %+v (%v)", dryAfterUninstall, err)
 	}
+
+	// 5. WP-2795: doctor explicitly flags hooks pointing at a deleted temporary
+	//    or worktree wp binary instead of quietly treating them as normal drift.
+	deadTmp := "/home/claude/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-oM3fDX/mw-r6-repro-y8cu5bb8/wp"
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"`+deadTmp+` hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agyPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	if err := os.WriteFile(agyPath, []byte(`{"waypoint":{"enabled":true,"PreInvocation":[{"type":"command","command":"`+deadTmp+` hook run --harness antigravity --kind pre-invocation"}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brokenOut := e.wp("doctor", "setup")
+	for _, want := range []string{
+		"broken hook binary (deleted temporary build " + deadTmp + ") in " + claudePath,
+		"broken hook binary (deleted temporary build " + deadTmp + ") in " + agyPath,
+	} {
+		if !strings.Contains(brokenOut, want) {
+			t.Errorf("broken-binary doctor missing %q in:\n%s", want, brokenOut)
+		}
+	}
 }

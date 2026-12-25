@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	geminiHookSchema = 3
+	geminiHookSchema = 4
 	geminiHookMarker = "hook run --harness gemini-cli"
 )
 
@@ -29,6 +29,7 @@ func (geminiAdapter) Caps() Capabilities {
 		PreToolContext:      false, // Gemini CLI BeforeTool does not accept additionalContext
 		PostToolContext:     true,  // AfterTool accepts hookSpecificOutput.additionalContext
 		DeferredContextHook: false, // BeforeTool notes defer to AfterTool/BeforeAgent via PostToolContext
+		SlashCommandFiles:   true,  // Gemini CLI requires ~/.gemini/commands/*.toml for custom /commands
 		StopSystemMessage:   true,
 	}
 }
@@ -242,13 +243,22 @@ var geminiHookSpecs = []hookEntrySpec{
 }
 
 func (geminiAdapter) Install(path string, opts InstallOpts) (InstallResult, error) {
-	return installGroupedJSONHooks(path, opts, groupedInstallSpec{
+	res, err := installGroupedJSONHooks(path, opts, groupedInstallSpec{
 		harnessName: "gemini-cli",
 		marker:      geminiHookMarker,
 		wrapHooks:   true,
 		includeName: true,
 		entries:     geminiHookSpecs,
 	})
+	if err != nil || (opts.OnlyIfInstalled && !res.Present) {
+		return res, err
+	}
+	ch, err := syncManagedFiles(filepath.Dir(res.Path), geminiSlashFiles, opts.Uninstall, opts.DryRun)
+	if err != nil {
+		return res, err
+	}
+	res.Changed = res.Changed || ch
+	return res, nil
 }
 
 type groupedInstallSpec struct {
