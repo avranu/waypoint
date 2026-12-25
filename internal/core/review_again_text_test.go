@@ -16,7 +16,7 @@ func TestAgainReadErrorSaysWhatHappensNext(t *testing.T) {
 		t.Errorf("session's ship: %v", mine)
 	}
 	ours := againReadError("WP-1", true, cause)
-	if strings.Contains(ours.Error(), "wp ship") || !strings.Contains(ours.Error(), "Waypoint tries again") || !errors.Is(ours, errAgainRead) {
+	if strings.Contains(ours.Error(), "run wp ship again") || !strings.Contains(ours.Error(), "Waypoint tries again") || !errors.Is(ours, errAgainRead) {
 		t.Errorf("Waypoint's ship: %v", ours)
 	}
 }

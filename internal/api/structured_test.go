@@ -357,12 +357,8 @@ func TestStructuredFinishStageMCPAndFinalStage(t *testing.T) {
 	if code, b := web.do("POST", "/api/v1/projects/STR/issues/"+iss.Key+"/stages/start", map[string]any{"repo": "robin/str-app"}); code != 200 {
 		t.Fatalf("start: %d %s", code, b)
 	}
-	var takeFirst map[string]any
-	if code := agent.json("POST", "/api/v1/agent/take/"+iss.Key+"?format=json", map[string]any{}, &takeFirst); code != 200 || takeFirst["structured_stage"] == nil {
-		t.Fatalf("take of a first stage: %d %+v", code, takeFirst)
-	}
-	if sp, _ := takeFirst["stage_prompt"].(string); strings.Contains(sp, "Assess and complete the task") {
-		t.Fatalf("take of a first stage got final prompt: %q", sp)
+	if code, b := agent.do("POST", "/api/v1/agent/take/"+iss.Key, map[string]any{}); code != 200 || strings.Contains(string(b), "Assess and complete the task") {
+		t.Fatalf("take of a first stage: %d %s", code, b)
 	}
 
 	// finish calls the tool and checks that it failed with want in its

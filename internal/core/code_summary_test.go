@@ -10,12 +10,11 @@ import (
 func TestReviewPromptCarriesHistory(t *testing.T) {
 	pr := &ForgePR{Title: "Fix it"}
 	ch := reviewChunk{text: "diff"}
-	hist := "- core/pulls.go: a hotspot (changes a lot)\n"
-	with := reviewPrompt(pr, "", "", "", "", hist, "", ch, 1, 1, strategyDiff, nil, 0)
+	with := reviewPrompt(pr, "", "", "", "", "- core/pulls.go: a hotspot (changes a lot)\n", "", ch, 1, 1, strategyDiff, nil, 0)
 	if !strings.Contains(with, "core/pulls.go: a hotspot") || !strings.Contains(with, "history says about the changed files") {
 		t.Errorf("history missing:\n%s", with)
 	}
-	if without := reviewPrompt(pr, "", "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0); strings.Contains(without, "history says about the changed files") {
+	if without := reviewPrompt(pr, "", "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0); strings.Contains(without, "history says") {
 		t.Errorf("empty history still mentioned:\n%s", without)
 	}
 }
@@ -38,7 +37,7 @@ func TestCodeSummaryUploadReadAndReviewNotes(t *testing.T) {
 		},
 		CoChange: []CodePair{{A: "core/review.go", B: "core/pulls.go", Weight: 2, Support: 7}}}
 
-	if _, err := e.s.UploadCodeSummary(e.ctx, e.admin, p.Key, r.ID, up); !IsInvalid(err) || !strings.Contains(err.Error(), "forge id") {
+	if _, err := e.s.UploadCodeSummary(e.ctx, e.admin, p.Key, r.ID, up); err == nil || !strings.Contains(err.Error(), "forge id") {
 		t.Fatalf("upload without a forge repo id: %v", err)
 	}
 	if _, err := e.s.db.W.Exec(`UPDATE project_repos SET forge_repo_id = 77 WHERE id = ?`, r.ID); err != nil {

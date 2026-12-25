@@ -45,7 +45,7 @@ func TestStallFromHistory(t *testing.T) {
 		t.Errorf("slow repo: %s %q", after, basis)
 	}
 	after, basis = stallFromHistory(fullAndDraft(10, 5, 6, 6, 7, 7, 8))
-	if after != 20*min || !strings.Contains(basis, "20m minimum") {
+	if after != stallFloor || !strings.Contains(basis, "20m minimum") {
 		t.Errorf("floor: %s %q", after, basis)
 	}
 	after, basis = stallFromHistory(fullAndDraft(30, 30, 31))
@@ -142,7 +142,7 @@ func TestDraftFirstStallFollowsMeasuredRuns(t *testing.T) {
 	}
 	be.setClock(be.clockNow().Add(4 * time.Minute))
 	m := be.s.fullRunStalled(be.ctx, be.pr(7))
-	if !strings.Contains(m, "full run hasn't finished") || !strings.Contains(m, "25m") || !strings.Contains(m, "17m") || !strings.Contains(m, "6 full runs") {
+	if !strings.Contains(m, "full run hasn't finished") || !strings.Contains(m, " in 25m (1.5 × the 17m p90 of its last 6 full runs)") {
 		t.Fatalf("message %q", m)
 	}
 	reads := af.reads

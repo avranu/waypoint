@@ -39,15 +39,10 @@ func TestAgentActivityAPI(t *testing.T) {
 		len(act.Runs) != 1 || act.Runs[0].Model != "claude-opus-5-5" {
 		t.Fatalf("activity = %+v", act)
 	}
-	var act30 core.Activity
-	if code := agent.json("GET", "/api/v1/agents/activity?agent=claude", nil, &act30); code != 200 ||
-		act30.Totals.TasksDone != 1 || act30.Totals.Runs != 1 || len(act30.Agents) != 1 ||
-		act30.Agents[0].Identity != "anthropic/claude-code" || act30.Agents[0].Done != 1 {
-		t.Fatalf("activity 30d: %d %+v", code, act30)
-	}
 	code, b = agent.do("GET", "/api/v1/agents/activity?format=text&agent=claude", nil)
-	if code != 200 || !strings.Contains(string(b), "30 days") || !strings.Contains(string(b), "1 task done") ||
-		!strings.Contains(string(b), "anthropic/claude-code: 1 done") || !strings.Contains(string(b), "claude-opus-5-5") || !strings.Contains(string(b), key) {
+	if code != 200 || !strings.Contains(string(b), "Agents matching claude, last 30 days: 1 task done in 1 run") ||
+		!strings.Contains(string(b), "anthropic/claude-code: 1 done") || !strings.Contains(string(b), "(claude-opus-5-5)") ||
+		!strings.Contains(string(b), key) {
 		t.Fatalf("text: %d %s", code, b)
 	}
 	if code, b := agent.do("GET", "/api/v1/agents/activity?project=NOPE", nil); code != 404 {

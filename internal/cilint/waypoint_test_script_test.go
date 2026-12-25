@@ -89,7 +89,7 @@ func TestWaypointTestScriptRefusesUnsafeGoPaths(t *testing.T) {
 		// An empty PATH but for the shell's tools: no step can run go or make.
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "WP_TEST_CHANGED=" + list, "HOME=" + t.TempDir()}
 		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "changed Go file") || !strings.Contains(string(out), "nothing was checked") {
+		if err == nil || !strings.Contains(string(out), "nothing was checked: rename it") {
 			t.Errorf("%q: want a refusal, got %v: %s", path, err, out)
 		}
 	}
@@ -108,7 +108,7 @@ func TestWaypointTestScriptRefusesUnsafeBase(t *testing.T) {
 		cmd := exec.Command("sh", script)
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "WP_TEST_CHANGED=" + list, "WP_TEST_BASE=" + base, "HOME=" + t.TempDir()}
 		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "WP_TEST_BASE") || !strings.Contains(string(out), "unsafe") {
+		if err == nil || !strings.Contains(string(out), "WP_TEST_BASE has unsafe characters") {
 			t.Errorf("%q: want a refusal, got %v: %s", base, err, out)
 		}
 	}
@@ -501,7 +501,7 @@ func TestWaypointTestScriptAcceptsRealBaseRefs(t *testing.T) {
 		cmd := exec.Command("sh", script)
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "WP_TEST_CHANGED=" + list, "WP_TEST_BASE=" + base, "HOME=" + t.TempDir()}
 		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "WP_TEST_BASE") || !strings.Contains(string(out), "unsafe") {
+		if err == nil || !strings.Contains(string(out), "WP_TEST_BASE has unsafe characters") {
 			t.Errorf("%q: want a refusal, got %v: %s", base, err, out)
 		}
 	}

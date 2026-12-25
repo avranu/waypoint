@@ -18,20 +18,18 @@ func TestBenchTargetDecidesTheExitCode(t *testing.T) {
 	slotEnv(t)
 	tempRepo(t)
 	var out, errb bytes.Buffer
-	if code := run([]string{"bench", "--json", "-n", "3", "--target", "10s", "--", "sh", "-c", "true"}, &out, &errb); code != 0 {
+	if code := run([]string{"bench", "-n", "3", "--target", "10s", "--", "sh", "-c", "true"}, &out, &errb); code != 0 {
 		t.Fatalf("exit %d, want 0\n%s%s", code, out.String(), errb.String())
 	}
-	var met benchResult
-	if err := json.Unmarshal(out.Bytes(), &met); err != nil || met.Met == nil || !*met.Met || met.Target == nil || *met.Target != 10 {
-		t.Errorf("expected target 10s met: %v %+v\n%s", err, met, out.String())
+	if !strings.Contains(out.String(), "target wall 10.0s: met") {
+		t.Errorf("no met line:\n%s", out.String())
 	}
 	out.Reset()
-	if code := run([]string{"bench", "--json", "-n", "2", "--target", "1ms", "--", "sh", "-c", "sleep 0.05"}, &out, &errb); code != 1 {
+	if code := run([]string{"bench", "-n", "2", "--target", "1ms", "--", "sh", "-c", "sleep 0.05"}, &out, &errb); code != 1 {
 		t.Fatalf("exit %d, want 1\n%s%s", code, out.String(), errb.String())
 	}
-	var missed benchResult
-	if err := json.Unmarshal(out.Bytes(), &missed); err != nil || missed.Met == nil || *missed.Met {
-		t.Errorf("expected target not met: %v %+v\n%s", err, missed, out.String())
+	if !strings.Contains(out.String(), "not met") {
+		t.Errorf("no not-met line:\n%s", out.String())
 	}
 }
 
@@ -333,11 +331,8 @@ func TestBenchFlagsATreeThatMovedDuringTheRuns(t *testing.T) {
 		t.Errorf("kept %+v", recs)
 	}
 	out.Reset()
-	if code := run([]string{"bench", "-n", "2", "--setup", "touch built2", "--", "true"}, &out, &errb); code != 0 {
+	if code := run([]string{"bench", "-n", "2", "--setup", "touch built2", "--", "true"}, &out, &errb); code != 0 || strings.Contains(out.String(), "changed during") {
 		t.Errorf("setup output counted as an edit (exit %d):\n%s", code, out.String())
-	}
-	if recs := readBenchRecords(benchPath()); len(recs) != 2 || recs[1].Moved {
-		t.Errorf("setup-only run flagged as moved: %+v", recs)
 	}
 }
 
@@ -361,7 +356,7 @@ func TestBenchKeepsNothingWhenATreeReadFails(t *testing.T) {
 		}
 		var out, errb bytes.Buffer
 		code := run([]string{"bench", "-n", "2", "--", "true"}, &out, &errb)
-		if code != 0 {
+		if code != 0 || strings.Contains(out.String(), "changed during") {
 			t.Errorf("read %d failing: exit %d\n%s%s", fail, code, out.String(), errb.String())
 		}
 		if recs := readBenchRecords(benchPath()); len(recs) != 0 {

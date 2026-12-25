@@ -182,7 +182,7 @@ func TestClassifyNoBuildNoteAndSummary(t *testing.T) {
 			t.Errorf("ClassifyNoBuildNote(%q) = %q, want %q", note, got, want)
 		}
 	}
-	if line := ProofText("no_build", nil, "", "", "./x_test.go:1: undefined: helperFn"); !strings.Contains(line, "unexported symbol") {
+	if line := ProofText("no_build", nil, "", "", "./x_test.go:1: undefined: helperFn"); !strings.Contains(line, "tests new unexported symbol") {
 		t.Errorf("ProofText(no_build) = %q", line)
 	}
 

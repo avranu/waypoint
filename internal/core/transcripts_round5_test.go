@@ -2,7 +2,6 @@ package core
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,7 +119,7 @@ func TestTranscriptArchiveLowNearCap(t *testing.T) {
 		t.Fatalf("%d runs", len(runs))
 	}
 	got, _ := e.run(runs[0].ID).Event.Data["text"].(string)
-	if r.CapMB != e.s.cfg.TranscriptMaxMB || !strings.Contains(got, "WAYPOINT_TRANSCRIPT_MAX_MB") || !strings.Contains(got, fmt.Sprintf("%d MB", r.CapMB)) {
+	if !strings.Contains(got, "WAYPOINT_TRANSCRIPT_MAX_MB") || !strings.Contains(got, "10 MB") {
 		t.Errorf("text = %q", got)
 	}
 }

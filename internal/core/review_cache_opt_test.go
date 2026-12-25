@@ -284,16 +284,16 @@ func TestFilesSectionSkipsNewDeletedAndFullyCoveredFiles(t *testing.T) {
 	if !ok {
 		t.Fatalf("prompt missing diff delimiter")
 	}
-	if strings.Contains(fsec, "new_test.go") {
+	if strings.Contains(fsec, "=== new_test.go") {
 		t.Errorf("filesSection duplicated brand-new file:\n%s", fsec)
 	}
-	if strings.Contains(fsec, "old.go") {
+	if strings.Contains(fsec, "=== old.go") {
 		t.Errorf("filesSection included deleted file:\n%s", fsec)
 	}
-	if strings.Contains(fsec, "tiny.go") {
+	if strings.Contains(fsec, "=== tiny.go") {
 		t.Errorf("filesSection duplicated file already 100%% in diff:\n%s", fsec)
 	}
-	if !strings.Contains(fsec, "mod.go") || !strings.Contains(fsec, "func Helper() int") {
+	if !strings.Contains(fsec, "=== mod.go ===") || !strings.Contains(fsec, "func Helper() int") {
 		t.Errorf("filesSection dropped modified file with unseen context:\n%s", fsec)
 	}
 }
@@ -397,7 +397,7 @@ func TestFilesSectionCutChunkBehavior(t *testing.T) {
 
 	// Large budget (> reviewMaxChunk): preserves lines past the 60k diff cut.
 	gotLarge := filesSection(chunks[0], head, 200_000)
-	if !strings.Contains(gotLarge, "big_new_test.go") || !strings.Contains(gotLarge, "1599| func TestBig1599()") {
+	if !strings.Contains(gotLarge, "=== big_new_test.go") || !strings.Contains(gotLarge, "1599| func TestBig1599()") {
 		t.Errorf("large budget dropped lines past 60k diff cut (len=%d)", len(gotLarge))
 	}
 }

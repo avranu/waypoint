@@ -326,12 +326,12 @@ func TestHeldShipPrintsTheHeldNotesWhenDone(t *testing.T) {
 		t.Fatalf("done %v err %v", done, err)
 	}
 	s := out.String()
-	for _, want := range []string{"a notice", "a warning", "a claim", "wp pr urgent 12 --off", "the findings"} {
+	for _, want := range []string{"Notice: a notice", "Warning: a warning", "Warning: a claim", "wp pr urgent 12 --off", "the findings"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in:\n%s", want, s)
 		}
 	}
-	if strings.Contains(s, "Nothing more.") || strings.Index(s, "a notice") > strings.Index(s, "the findings") {
+	if strings.Contains(s, "Nothing more.") || strings.Index(s, "Notice: a notice") > strings.Index(s, "the findings") {
 		t.Errorf("output:\n%s", s)
 	}
 }

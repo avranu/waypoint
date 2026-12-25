@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 
@@ -66,18 +65,8 @@ func TestSessionStateAPIAndResumeInjection(t *testing.T) {
 	}
 
 	// Format=text returns the compact text directly, preserving GET checkout status params.
-	var got core.SessionHandoffState
-	query := "/api/v1/sessions/state?key=STA-1&branch=feat/sta-1&worktree=/tmp/wt-sta-1&file_count=1&unpushed=2&file=M+dirty.go"
-	if code := agent.json("GET", query, nil, &got); code != 200 || got.IssueKey != "STA-1" || got.Branch != "feat/sta-1" || got.Unpushed != 2 || !slices.Contains(got.Uncommitted, "M dirty.go") {
-		t.Fatalf("GET /sessions/state: code=%d got=%+v", code, got)
-	}
-	code, txt := agent.do("GET", query+"&format=text", nil)
-	if code != 200 || string(txt) != got.CompactText+"\n" ||
-		!strings.Contains(string(txt), "Session handoff") ||
-		!strings.Contains(string(txt), "STA-1") ||
-		!strings.Contains(string(txt), "branch=feat/sta-1") ||
-		!strings.Contains(string(txt), "unpushed=2") ||
-		!strings.Contains(string(txt), "M dirty.go") {
+	code, txt := agent.do("GET", "/api/v1/sessions/state?key=STA-1&format=text&branch=feat/sta-1&worktree=/tmp/wt-sta-1&file_count=1&unpushed=2&file=M+dirty.go", nil)
+	if code != 200 || !strings.Contains(string(txt), "Session handoff (STA-1") || !strings.Contains(string(txt), "branch=feat/sta-1") || !strings.Contains(string(txt), "unpushed=2") || !strings.Contains(string(txt), "M dirty.go") {
 		t.Errorf("GET /sessions/state?format=text: %d %s", code, txt)
 	}
 
@@ -115,7 +104,7 @@ func TestSessionStateAPIAndResumeInjection(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("resume: %d %s", code, resumed)
 	}
-	if !strings.Contains(string(resumed), st.IssueKey) || !strings.Contains(string(resumed), st.Branch) || !strings.Contains(string(resumed), st.Uncommitted[0]) {
+	if !strings.HasPrefix(string(resumed), "STA-1 resumed.") || !strings.Contains(string(resumed), "branch=feat/sta-1") || !strings.Contains(string(resumed), "M internal/core/session_handoff.go") {
 		t.Errorf("resume missing injected handoff state:\n%s", resumed)
 	}
 }

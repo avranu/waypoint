@@ -1249,7 +1249,7 @@ func TestMultiModelCouncilPatienceAndPerOwnerCap(t *testing.T) {
 		pipeline.CategoryMultiModel, iss.ID).Scan(&skippedVerdict, &skippedSummary); err != nil {
 		t.Fatalf("2459.11 violated: expected skipped telemetry row for deferred deepseek, err=%v", err)
 	}
-	if skippedVerdict != pipeline.VerdictSkipped || !strings.Contains(skippedSummary, "deferred") || !strings.Contains(skippedSummary, "concurrency cap") {
+	if skippedVerdict != pipeline.VerdictSkipped || !strings.Contains(skippedSummary, "deferred past patience by gateway concurrency cap") {
 		t.Fatalf("2459.11: unexpected skipped telemetry (%q, %q)", skippedVerdict, skippedSummary)
 	}
 

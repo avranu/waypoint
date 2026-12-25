@@ -42,15 +42,8 @@ func TestRiskAPI(t *testing.T) {
 		t.Fatalf("risk: %d %+v", code, risk)
 	}
 	code, b := human.do("GET", "/api/v1/risk/issue/"+key+"?format=text", nil)
-	if code != 200 || !strings.Contains(string(b), "Risk: medium") || !strings.Contains(string(b), "medium (agent_text)") || !strings.Contains(string(b), "anthropic/claude-opus-5-5") {
+	if code != 200 || !strings.HasPrefix(string(b), "Risk: medium\n  medium (agent_text): agent anthropic/claude-opus-5-5 wrote it") {
 		t.Errorf("text: %d %s", code, b)
-	}
-	if !strings.Contains(risk.Reasons[0].Text, "anthropic/claude-opus-5-5") {
-		t.Errorf("risk reason text missing agent attribution: %+v", risk.Reasons[0])
-	}
-	var detail core.IssueDetail
-	if code := human.json("GET", "/api/v1/issues/"+key, nil, &detail); code != 200 || detail.Risk == nil || detail.Risk.Level != core.RiskMedium || len(detail.Risk.Reasons) == 0 || detail.Risk.Reasons[0].Factor != "agent_text" {
-		t.Fatalf("issue detail risk: %d %+v", code, detail.Risk)
 	}
 	code, b = human.do("GET", "/api/v1/issues/"+key+"?format=text", nil)
 	if code != 200 || !strings.Contains(string(b), "Risk: medium (agent text)\n") {

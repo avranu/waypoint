@@ -421,8 +421,8 @@ func TestLowClaudeQuotaNoCompetentModelPushesAndFilesIdempotentFollowup(t *testi
 	// Before quota reset (including 1s before exact reset): follow-up task must
 	// refuse with the hold error (Audit #4629.18).
 	a.setClock(fiveReset.Add(-time.Second))
-	if _, err := a.s.AgentTake(a.ctx, &Actor{User: a.admin.User, Agent: "claude"}, followupKey, "claude"); !IsInvalid(err) || !strings.Contains(err.Error(), "is on hold") {
-		t.Fatalf("AgentTake at fiveReset-1s err = %v, want invalid hold refusal", err)
+	if _, err := a.s.AgentTake(a.ctx, &Actor{User: a.admin.User, Agent: "claude"}, followupKey, "claude"); err == nil || !strings.Contains(err.Error(), "is on hold") {
+		t.Fatalf("AgentTake at fiveReset-1s err = %v, want 'is on hold' refusal", err)
 	}
 
 	// At exact quota reset instant: hold lifts automatically, follow-up is
@@ -775,7 +775,7 @@ func TestOverdueRoundOnShortHoldFailsInsteadOfDeferring(t *testing.T) {
 	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
 		t.Fatal(err)
 	}
-	if state != RoundFailed || !strings.Contains(strings.ToLower(reason), "a usage limit held it") {
+	if state != RoundFailed || !strings.Contains(reason, "a usage limit held it") {
 		t.Fatalf("round = (%q, %q), want failed on the short usage limit", state, reason)
 	}
 	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.QuotaDeferred || bp.ShipStop != "" || bp.QuotaFollowup != "" {

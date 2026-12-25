@@ -649,7 +649,7 @@ func TestApproveChangeThroughTheForge(t *testing.T) {
 		t.Fatalf("pr: %+v", pr)
 	}
 	res := r.stop()
-	if len(res.Deliver) != 1 || !strings.Contains(res.Text, "pulls/7") {
+	if len(res.Deliver) != 1 || !strings.Contains(res.Text, "pulls/7") || !strings.Contains(res.Text, "not in your worktree") {
 		t.Fatalf("delivery: %q", res.Text)
 	}
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: "approve"}); !IsInvalid(err) {
@@ -675,7 +675,7 @@ func TestApproveChangeWithoutAPRIsNotApplied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != RequestFailed || got.Result.PRURL != "" || got.Result.Branch == "" || !strings.Contains(got.Error, got.Result.Branch) {
+	if got.State != RequestFailed || got.Result.PRURL != "" || got.Result.Branch == "" || !strings.Contains(got.Error, "could not open the PR") || !strings.Contains(got.Error, got.Result.Branch) {
 		t.Fatalf("a pushed branch without a PR: %s %+v %q", got.State, got.Result, got.Error)
 	}
 	fake.failPR = false
@@ -811,7 +811,7 @@ func TestApproveChangeOnTheRunner(t *testing.T) {
 		t.Fatalf("after the job: %s %+v", got.State, got.Result)
 	}
 	res := r.stop()
-	if len(res.Deliver) != 1 || !strings.Contains(res.Text, "abcdef01") {
+	if len(res.Deliver) != 1 || !strings.Contains(res.Text, "applied in your worktree as commit abcdef01") {
 		t.Fatalf("delivery: %q", res.Text)
 	}
 	run.finish(r, 1, RunnerJob{State: "failed", Error: "boom"})
@@ -871,7 +871,7 @@ func TestNoRunnerOnTheMachine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != RequestFailed || !strings.Contains(got.Error, "box") {
+	if got.State != RequestFailed || got.Error != "No runner online on box; connect one or open a PR instead" {
 		t.Fatalf("explicit runner: %s %q", got.State, got.Error)
 	}
 	fake := r.forgejo(map[string]string{"CLAUDE.md": udiff.GitBlobSHA("# a\n")})
@@ -965,7 +965,7 @@ func TestCommandCells(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := r.stop()
-	if !strings.Contains(res.Text, "$ make migrate") || !strings.Contains(res.Text, "exit 0") {
+	if !strings.Contains(res.Text, "$ make migrate") || !strings.Contains(res.Text, "(exit 0)") {
 		t.Fatalf("delivery: %q", res.Text)
 	}
 	if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, ""); !IsInvalid(err) {
@@ -1010,7 +1010,7 @@ func TestFailedRunGoesBackToTheAgent(t *testing.T) {
 		t.Fatalf("sent back: %s %q %+v", got.State, got.Error, got.DecidedBy)
 	}
 	res := r.stop()
-	if !strings.Contains(res.Text, "exit 1") || !strings.Contains(res.Text, "STOP: this checkout has uncommitted changes.") {
+	if !strings.Contains(res.Text, "ran it and it failed (exit 1)") || !strings.Contains(res.Text, "STOP: this checkout has uncommitted changes.") {
 		t.Fatalf("delivery: %q", res.Text)
 	}
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: "done"}); !IsInvalid(err) {
@@ -1036,11 +1036,11 @@ func TestRunCellWithoutARunner(t *testing.T) {
 	run.noRunner = true
 	q := r.ask(RequestInput{Kind: RequestCommand, Title: "x", Cells: []CellInput{{Command: "ls"}}})
 	_, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, "")
-	if !IsInvalid(err) || !strings.Contains(err.Error(), "box") {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "No runner online on box") {
 		t.Fatalf("no runner: %v", err)
 	}
 	got, _ := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0)
-	if len(got.Cells[0].Runs) != 1 || got.Cells[0].Runs[0].State != "failed" || !strings.Contains(got.Cells[0].Runs[0].Error, "box") {
+	if len(got.Cells[0].Runs) != 1 || got.Cells[0].Runs[0].State != "failed" || !strings.Contains(got.Cells[0].Runs[0].Error, "No runner online") {
 		t.Fatalf("the failed run isn't kept: %+v", got.Cells[0].Runs)
 	}
 }

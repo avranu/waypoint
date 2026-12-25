@@ -40,7 +40,7 @@ func TestMergeAfterLetsTheOtherGoFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(d.MergeAfter) != 1 || d.MergeAfter[0].Number != 8 || !d.MergeAfter[0].Set {
+	if len(d.MergeAfter) != 1 || d.MergeAfter[0].Number != 8 || !d.MergeAfter[0].Set || !strings.HasPrefix(d.MergeAfter[0].Why, "set by ") {
 		t.Fatalf("merge after: %+v", d.MergeAfter)
 	}
 	be.draftChecks(head7, CommitCheck{State: CheckSuccess, ID: 5, Description: "Successful in 4m"}, CommitCheck{State: CheckSuccess, ID: 6, Description: "Has been skipped"})
@@ -219,7 +219,7 @@ func TestMergeAfterPersonMergesNow(t *testing.T) {
 		t.Fatal(err)
 	}
 	rd, err := se.s.PRReadiness(se.ctx, se.admin, id)
-	if err != nil || rd.Ready || !rd.OnlyWaiting || len(rd.Reasons) != 1 || !strings.Contains(rd.Reasons[0], "#6") {
+	if err != nil || rd.Ready || !rd.OnlyWaiting || len(rd.Reasons) != 1 || !strings.HasPrefix(rd.Reasons[0], "merges after #6, which is still open") {
 		t.Fatalf("readiness: %+v %v", rd, err)
 	}
 	if _, err := se.s.MergePR(se.ctx, se.admin, id, MergeInput{}); err != nil {
@@ -287,7 +287,7 @@ func TestMergeAfterLongerLoop(t *testing.T) {
 	if _, err := be.s.SetPRMergeAfter(be.ctx, be.admin, be.pr(9).ID, "", 7, false); err != nil {
 		t.Fatal(err)
 	}
-	if got := mergeWaitIn(be.readinessOf(7).Reasons); !strings.Contains(got, "#8") {
+	if got := mergeWaitIn(be.readinessOf(7).Reasons); !strings.HasPrefix(got, "merges after #8") {
 		t.Fatalf("#7 after the loop broke: %q", got)
 	}
 }
@@ -395,7 +395,7 @@ func TestSetPRMergeAfterIsRecorded(t *testing.T) {
 	}
 	set(true)
 	e := next()
-	if e == nil || e.Data["on"] != true || e.Data["was_set"] != false || count() != 1 {
+	if e == nil || e.Old != "not set" || !strings.HasPrefix(e.New, "merge after ") || e.Data["on"] != true || e.Data["was_set"] != false || count() != 1 {
 		t.Fatalf("set: %+v (audit rows %d)", e, count())
 	}
 	set(true)
@@ -404,7 +404,7 @@ func TestSetPRMergeAfterIsRecorded(t *testing.T) {
 	}
 	set(false)
 	e = next()
-	if e == nil || e.Data["on"] != false || e.Data["was_set"] != true || e.Data["was_created_at"] == nil || count() != 2 {
+	if e == nil || e.New != "merge after cleared" || !strings.HasPrefix(e.Old, "merge after ") || e.Data["on"] != false || e.Data["was_set"] != true || e.Data["was_created_at"] == nil || count() != 2 {
 		t.Fatalf("clear: %+v (audit rows %d)", e, count())
 	}
 }

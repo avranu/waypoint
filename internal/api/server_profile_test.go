@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -30,19 +29,9 @@ func profileClients(t *testing.T) (admin, sam *client) {
 
 func TestServerProfileGoroutineAdminOnly(t *testing.T) {
 	admin, sam := profileClients(t)
-	req, err := http.NewRequest("GET", admin.base+"/api/v1/server/profile?kind=goroutine", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+admin.token)
-	resp, err := admin.http.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") || !strings.Contains(string(b), "TestServerProfileGoroutineAdminOnly") {
-		t.Fatalf("admin: %d %q %.200s", resp.StatusCode, resp.Header.Get("Content-Type"), b)
+	code, b := admin.do("GET", "/api/v1/server/profile?kind=goroutine", nil)
+	if code != 200 || !strings.Contains(string(b), "goroutine ") {
+		t.Fatalf("admin: %d %.200s", code, b)
 	}
 	if code, b := sam.do("GET", "/api/v1/server/profile?kind=goroutine", nil); code != 403 {
 		t.Fatalf("non-admin: %d %s", code, b)

@@ -61,14 +61,7 @@ func TestPanelProblemsText(t *testing.T) {
 		{ID: "goals.2", Title: "refuted"},
 	}}}
 	text, n := panelProblemsText(runs, 9)
-	if n != 1 ||
-		!strings.Contains(text, "[goals]") ||
-		!strings.Contains(text, "Read title") ||
-		!strings.Contains(text, "b.go:9") ||
-		!strings.Contains(text, "high") ||
-		!strings.Contains(text, "> read problem") ||
-		!strings.Contains(text, "> b.go:9 shows it") ||
-		strings.Contains(text, "refuted") {
+	if n != 1 || !strings.Contains(text, "[goals] Read title (b.go:9, high):\n> read problem") || !strings.Contains(text, "Evidence:\n> b.go:9 shows it") || strings.Contains(text, "refuted") {
 		t.Errorf("n=%d text=%q", n, text)
 	}
 	if text, n := panelProblemsText(nil, 9); n != 0 || text != "" {
@@ -222,7 +215,7 @@ func TestPanelProblemsTextBounded(t *testing.T) {
 		t.Fatalf("n = %d, len = %d (max %d)", n, len(text), reviewReportMax)
 	}
 	shown := strings.Count(text, "[goals]")
-	if shown == 0 || shown == 60 || !strings.Contains(text, fmt.Sprintf("%d more", 60-shown)) || !strings.Contains(text, "#41") {
+	if !strings.Contains(text, fmt.Sprintf("%d more are in audit #41.", 60-shown)) || shown == 0 || shown == 60 {
 		t.Errorf("shown %d; tail: %q", shown, text[max(0, len(text)-80):])
 	}
 }

@@ -32,7 +32,7 @@ func TestEstimatePromptCarriesCodeHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"History of code", "internal/core/pulls.go", "40 commits", "hotspot", "6 past bug fixes", "14 importers", "internal/core/review.go"} {
+	for _, want := range []string{"History of code the work item names", "internal/core/pulls.go: 40 commits, a hotspot, 6 past bug fixes, 14 importers", "usually changes with internal/core/review.go"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, got)
 		}

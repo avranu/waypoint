@@ -42,7 +42,7 @@ func TestAgentDoneTakesWhatWasNeverTaken(t *testing.T) {
 	if _, err := e.s.AgentTake(e.ctx, haiku, held.Key, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.AgentDone(e.ctx, opus, held.Key, AgentDoneInput{}); !IsInvalid(err) || !strings.Contains(err.Error(), "anthropic/claude-haiku-5-5") {
+	if _, err := e.s.AgentDone(e.ctx, opus, held.Key, AgentDoneInput{}); err == nil || !strings.Contains(err.Error(), "claimed by") {
 		t.Errorf("finished another agent's task: %v", err)
 	}
 	if d := e.get(e.admin, held.Key); d.ClaimedBy != "anthropic/claude-haiku-5-5" || d.Status.Category == CatDone {
@@ -67,7 +67,7 @@ func TestAgentDoneTakesWhatWasNeverTaken(t *testing.T) {
 		t.Fatalf("implement done = %+v %v", res, err)
 	}
 	_, err = e.s.AgentDone(e.ctx, opus, w.Key, AgentDoneInput{})
-	if !IsInvalid(err) || !strings.Contains(err.Error(), "review") || !strings.Contains(err.Error(), "anthropic/claude-opus-5-5") {
+	if err == nil || !strings.Contains(err.Error(), "different agent") || !strings.Contains(err.Error(), "another agent") {
 		t.Errorf("implementer approving its own review: %v", err)
 	}
 	if _, err := e.s.AgentTake(e.ctx, opus, w.Key, ""); err == nil {

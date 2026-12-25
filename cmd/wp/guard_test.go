@@ -595,7 +595,7 @@ func TestGuardMessages(t *testing.T) {
 		t.Fatalf("not refused as %s: %+v", ruleInstall, h)
 	}
 	msg := h.message()
-	for _, w := range []string{"WP-ADR10", "apt-get install -y jq", "wp request run", "wp release"} {
+	for _, w := range []string{"Waypoint guard", "WP-ADR10", "installing software", "apt-get install -y jq", "wp request run", "wp release"} {
 		if !strings.Contains(msg, w) {
 			t.Errorf("message %q lacks %q", msg, w)
 		}

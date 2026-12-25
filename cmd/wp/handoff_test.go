@@ -19,7 +19,10 @@ func TestDoneStartsNothing(t *testing.T) {
 	t.Setenv("WP_TASK", first)
 	rec := fakeCLI(t, "claude", fakeClaudeStart)
 	s.wp("next", first)
-	s.wp("done", first, "-m", "done")
+	out := s.wp("done", first, "-m", "done")
+	if strings.Contains(out, "Stop here") || strings.Contains(out, "--next") {
+		t.Errorf("output:\n%s", out)
+	}
 	if _, err := os.Stat(filepath.Join(rec, "args")); err == nil {
 		t.Error("wp done started a session")
 	}

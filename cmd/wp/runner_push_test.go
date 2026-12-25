@@ -129,7 +129,7 @@ func TestAgentJobFaultsBeforeTheAgentStarts(t *testing.T) {
 	fakeCLI(t, "claude", fakeClaude)
 	p := newTestProc(t)
 	o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{CLI: "claude", Prompt: "x", Repo: "/no/such/repository"})
-	if res, _ := o.Result.(map[string]any); o.State != "failed" || res["fault"] != "checkout" {
+	if res, _ := o.Result.(map[string]any); o.State != "failed" || res["fault"] != "checkout" || !strings.Contains(o.Error, "can't get the repository") {
 		t.Fatalf("clone failure = %+v", o)
 	}
 	no := false

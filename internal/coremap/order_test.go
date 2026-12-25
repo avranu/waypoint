@@ -193,15 +193,8 @@ func TestStemPlacedFilesAreNamed(t *testing.T) {
 		}
 		var out strings.Builder
 		WriteReport(&out, a.Report(0))
-		var found bool
-		for line := range strings.SplitSeq(out.String(), "\n") {
-			if strings.Contains(line, "stem") && strings.Contains(line, strconv.Itoa(len(want))) && strings.Contains(line, strings.Join(want, " ")) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("report lacks stem-placed line for %d (%v):\n%s", len(want), want, out.String())
+		if line := "by their stem (" + strconv.Itoa(len(want)) + "): " + strings.Join(want, " "); !strings.Contains(out.String(), line) {
+			t.Errorf("report lacks %q:\n%s", line, out.String())
 		}
 	}
 }

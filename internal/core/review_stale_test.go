@@ -160,7 +160,7 @@ func TestSkipStaleRuns(t *testing.T) {
 		name, status, change, why string
 	}{
 		{"running, current", "running", `UPDATE pull_requests SET title = title`, ""},
-		{"running, head moved", "running", `UPDATE pull_requests SET head_sha = 'bbbbbbb2222'`, short("bbbbbbb2222")},
+		{"running, head moved", "running", `UPDATE pull_requests SET head_sha = 'bbbbbbb2222'`, "newer push (bbbbbbb"},
 		{"running, superseded", "running", `UPDATE pull_requests SET superseded_at = 1`, "superseded"},
 		{"queued, superseded", "queued", `UPDATE pull_requests SET superseded_at = 1`, "superseded"},
 	} {

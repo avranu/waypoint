@@ -25,25 +25,17 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 	}
 
 	// 1. Agent files an open question; repeating it dedups and suggests --new; --new overrides.
-	openCount := func() int {
-		t.Helper()
-		pg, err := s.svc.ListRequests(ctx, s.me, core.RequestQuery{State: "open", Project: s.project.Key})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return len(pg.Requests)
-	}
 	s.asAgent()
 	out := s.wp("ask", "Which cache eviction strategy should we use?", "--issue", iss.Key)
-	if openCount() != 1 {
-		t.Fatalf("first ask did not create 1 open request:\n%s", out)
+	if !strings.Contains(out, "Filed ") {
+		t.Fatalf("first ask: %s", out)
 	}
 	dupOut := s.wp("ask", "Which cache eviction strategy should we use?", "--issue", iss.Key)
-	if openCount() != 1 || !strings.Contains(dupOut, "--new") {
+	if !strings.Contains(dupOut, "Already filed as") || !strings.Contains(dupOut, "--new") {
 		t.Fatalf("duplicate ask should dedup and suggest --new:\n%s", dupOut)
 	}
 	newOut := s.wp("ask", "--new", "Which cache eviction strategy should we use?", "--issue", iss.Key)
-	if openCount() != 2 {
+	if !strings.Contains(newOut, "Filed ") {
 		t.Fatalf("--new ask should file a separate request:\n%s", newOut)
 	}
 
@@ -65,25 +57,25 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 
 	// 2. Now asking a matching question deflects with compact precedent hint without filing!
 	deflectOut := s.wp("request", "ask", "Which cache eviction strategy should we use?", "--issue", iss.Key)
-	if openCount() != 0 || !strings.Contains(deflectOut, req1.Ref) || !strings.Contains(deflectOut, "--new") {
-		t.Fatalf("expected precedent deflection (open=%d):\n%s", openCount(), deflectOut)
+	if !strings.Contains(deflectOut, "Existing precedent matches") || !strings.Contains(deflectOut, req1.Ref) || !strings.Contains(deflectOut, "--new") {
+		t.Fatalf("expected precedent deflection:\n%s", deflectOut)
 	}
 
 	// 5087.1: Same title with -d details that narrow/change the question must NOT deflect.
 	bodyOut := s.wp("request", "ask", "Which cache eviction strategy should we use?", "--issue", iss.Key, "-d", "for unit tests only")
-	if openCount() != 1 {
-		t.Fatalf("ask with -d details should not deflect (open=%d):\n%s", openCount(), bodyOut)
+	if !strings.Contains(bodyOut, "Filed ") {
+		t.Fatalf("ask with -d details should not deflect:\n%s", bodyOut)
 	}
 
 	// Re-running with --new overrides precedent and files anyway.
 	overrideOut := s.wp("request", "ask", "--new", "Which cache eviction strategy should we use?", "--issue", iss.Key)
-	if openCount() != 2 {
-		t.Fatalf("--new should override precedent deflection (open=%d):\n%s", openCount(), overrideOut)
+	if !strings.Contains(overrideOut, "Filed ") {
+		t.Fatalf("--new should override precedent deflection:\n%s", overrideOut)
 	}
 
 	// 3. wp brief KEY surfaces compact relevant answered requests.
 	briefOut := s.wp("brief", iss.Key)
-	if !strings.Contains(briefOut, req1.Ref) || !strings.Contains(briefOut, "LRU") {
+	if !strings.Contains(briefOut, "Relevant answered requests") || !strings.Contains(briefOut, req1.Ref) || !strings.Contains(briefOut, "LRU") {
 		t.Fatalf("wp brief missing relevant answered requests:\n%s", briefOut)
 	}
 
@@ -193,7 +185,7 @@ func TestFileRequestPrecedentDeflectionAndErrors(t *testing.T) {
 	if err := c.fileRequest(reqBody); err != nil {
 		t.Fatalf("409 precedent_match text: %v", err)
 	}
-	if !strings.Contains(outB.String(), "WP:R-1") || !strings.Contains(outB.String(), "--new") {
+	if !strings.Contains(outB.String(), "Existing precedent matches") || !strings.Contains(outB.String(), "WP:R-1") || !strings.Contains(outB.String(), "--new") {
 		t.Fatalf("unexpected text deflection output:\n%s", outB.String())
 	}
 

@@ -28,7 +28,7 @@ func TestPutOffSentences(t *testing.T) {
 	}
 	long := strings.Repeat("word ", 80) + "only if needed " + strings.Repeat("tail ", 40)
 	got := putOffSentences(long)
-	if len(got) != 1 || !strings.Contains(got[0], "only if needed") || !strings.HasPrefix(got[0], "…") || len([]rune(got[0])) > 180 {
+	if len(got) != 1 || !strings.Contains(got[0], "only if needed") || !strings.HasPrefix(got[0], "…") || len([]rune(got[0])) > putOffQuote {
 		t.Errorf("long quote: %q", got)
 	}
 }

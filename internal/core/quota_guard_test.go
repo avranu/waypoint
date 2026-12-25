@@ -103,11 +103,11 @@ func TestQuotaGuardBreach(t *testing.T) {
 	if c.ByPhase[GuardPhaseOver] != 7 {
 		t.Errorf("by phase %v", c.ByPhase)
 	}
-	if !c.Breach || len(c.Reasons) != 1 || !strings.Contains(c.Reasons[0], "7.0") || !strings.Contains(c.Reasons[0], "3 hour") {
+	if !c.Breach || len(c.Reasons) != 1 || !strings.Contains(c.Reasons[0], "7.0 points of the week in 3 hours") {
 		t.Errorf("breach %v %q", c.Breach, c.Reasons)
 	}
 	if len(c.Sources) != 2 || c.Sources[0].Kind != "session" || c.Sources[0].ID != auto || c.Sources[0].Points != 6 || c.Sources[0].Over != 6 ||
-		c.Sources[1].Kind != "job" || c.Sources[1].Points != 1 || !strings.Contains(c.Sources[1].Title, "PR #3") {
+		c.Sources[1].Kind != "job" || c.Sources[1].Points != 1 || c.Sources[1].Title != "review: review PR #3" {
 		t.Errorf("sources %+v", c.Sources)
 	}
 	h2 := c.Hours[2]
@@ -128,7 +128,7 @@ func TestQuotaGuardBreach(t *testing.T) {
 	}
 	var title, body, link string
 	_ = g.s.db.R.QueryRow(`SELECT count(*), max(title), max(body), max(url) FROM notifications WHERE user_id = ? AND kind = ?`, g.me.User.ID, NotifyQuota).Scan(&n, &title, &body, &link)
-	if n != 1 || title == "" || !strings.Contains(body, "7.0") || !strings.Contains(link, "tab=autopilot") {
+	if n != 1 || !strings.Contains(title, "Automation used quota") || !strings.Contains(body, "7.0 points") || !strings.Contains(link, "tab=autopilot") {
 		t.Errorf("notifications %d %q %q %q", n, title, body, link)
 	}
 	g.setClock(g.clockNow().Add(24 * time.Hour))

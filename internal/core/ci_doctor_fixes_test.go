@@ -191,8 +191,8 @@ func TestRerunPullRequestJobNeedingAnotherIsInvalid(t *testing.T) {
 	be.s.Forges = &realRerunForge{shipForge: be.sg, cl: cl, f: f}
 
 	_, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, "e2e")
-	if err == nil {
-		t.Fatal("expected error for job needing another failed job")
+	if err == nil || !strings.Contains(err.Error(), "needs another failed job") {
+		t.Fatalf("error %v, want the job needing another failed job", err)
 	}
 	if !IsInvalid(err) {
 		t.Errorf("not invalid: %T %v", err, err)

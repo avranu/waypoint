@@ -223,9 +223,9 @@ func TestRequestsAPI(t *testing.T) {
 	if time.Since(start) > 8*time.Second {
 		t.Fatal("wait took the whole time")
 	}
-	var nextJSON map[string]any
-	if code := e.agent.json("GET", "/api/v1/agent/next?format=json", nil, &nextJSON); code != 200 || nextJSON["answered_requests"] != float64(0) {
-		t.Fatalf("next after reading: %d %+v", code, nextJSON)
+	code, b := e.agent.do("POST", "/api/v1/agent/next", nil)
+	if code != 200 || strings.Contains(string(b), "answered request") {
+		t.Fatalf("next after reading: %d %s", code, b)
 	}
 
 	var sn core.Request
@@ -257,7 +257,7 @@ func TestNextMentionsAnsweredRequests(t *testing.T) {
 	e.agent.json("POST", "/api/v1/requests", map[string]any{"kind": "action", "title": "Set the secret"}, &q)
 	e.person.do("POST", "/api/v1/requests/"+q.Ref+"/decide", map[string]any{"decision": "done"})
 	code, b := e.agent.do("POST", "/api/v1/agent/next", nil)
-	if code != 200 || !strings.Contains(string(b), "wp request ls --answered") {
+	if code != 200 || !strings.Contains(string(b), "1 answered request: wp request ls --answered") {
 		t.Fatalf("next: %d %s", code, b)
 	}
 	var js map[string]any
@@ -272,12 +272,11 @@ func TestNextMentionsAnsweredRequests(t *testing.T) {
 	}
 	var res core.HookResult
 	e.agent.json("POST", "/api/v1/sessions/hook", map[string]any{"events": []map[string]any{{"event": "Stop", "session_id": "cli-1", "machine": "box"}}}, &res)
-	if len(res.Deliver) != 1 || res.Deliver[0].Ref != q.Ref || res.Deliver[0].Decision != "done" {
+	if len(res.Deliver) != 1 || !strings.Contains(res.Text, "did it") {
 		t.Fatalf("stop: %+v", res)
 	}
-	js = nil
-	if code := e.agent.json("GET", "/api/v1/agent/next?format=json", nil, &js); code != 200 || js["answered_requests"] != float64(0) {
-		t.Fatalf("next after delivery: %d %+v", code, js)
+	if code, b := e.agent.do("POST", "/api/v1/agent/next", nil); code != 200 || strings.Contains(string(b), "answered request") {
+		t.Fatalf("next after delivery: %d %s", code, b)
 	}
 }
 
@@ -298,7 +297,7 @@ func TestRequestMCPTools(t *testing.T) {
 		return out.Result.Content[0].Text, out.Result.IsError
 	}
 	text, isErr := call("create_request", map[string]any{"kind": "question", "title": "Tabs or spaces?", "choices": []string{"tabs", "spaces"}})
-	if isErr || !strings.Contains(text, "me:R-1") {
+	if isErr || !strings.Contains(text, "Filed me:R-1") {
 		t.Fatalf("create_request: %v %s", isErr, text)
 	}
 	text, _ = call("create_request", map[string]any{"kind": "change", "title": "Edit the rules", "files": []map[string]any{{"path": "CLAUDE.md", "content": "# New\n"}}, "message": "docs"})
@@ -333,19 +332,8 @@ func TestAgentHelpHasRequests(t *testing.T) {
 	if !ok || !strings.Contains(topic, "wp request ask") || !strings.Contains(topic, "Only people decide") {
 		t.Fatalf("topic: %v %q", ok, topic)
 	}
-	if idx, _ := agentHelp("index"); idx == "" {
-		t.Fatal("agentHelp index is empty")
-	} else {
-		found := false
-		for _, line := range strings.Split(idx, "\n") {
-			trimmed := strings.TrimPrefix(strings.TrimSpace(line), "- ")
-			if name, _, _ := strings.Cut(trimmed, ":"); name == "requests" {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("the index doesn't list topic requests:\n%s", idx)
-		}
+	if idx, _ := agentHelp("index"); !strings.Contains(idx, "requests:") {
+		t.Fatal("the index doesn't mention requests")
 	}
 }
 

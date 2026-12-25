@@ -187,7 +187,7 @@ func TestMergeQueueFrontOnlyAPersonCanMoveStepsAside(t *testing.T) {
 		stop func(be *bsEnv)
 		wait string
 	}{
-		{"a person said stop", func(be *bsEnv) { be.driftFlagged(7, DriftAnswerStop) }, "a person said to stop this"},
+		{"a person said stop", func(be *bsEnv) { be.driftFlagged(7, DriftAnswerStop) }, "stop this"},
 		{"a person's own draft", func(be *bsEnv) {
 			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET wip_auto = 0 WHERE id = ?`, be.pr(7).ID); err != nil {
 				be.t.Fatal(err)

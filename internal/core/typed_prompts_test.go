@@ -264,7 +264,7 @@ func TestTypedPromptMarkWithoutRecordIsLogged(t *testing.T) {
 		t.Fatalf("kind = %q", k)
 	}
 	out := logs.String()
-	for _, want := range []string{"level=WARN", "session=", "kind_guess=review", "length=", "sum=" + PromptSum(secret)} {
+	for _, want := range []string{"matches nothing Waypoint typed", "session=", "kind_guess=review", "length=", "sum=" + PromptSum(secret)} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log lacks %q:\n%s", want, out)
 		}
@@ -1036,7 +1036,7 @@ func TestTypedMissWithPendingRecordsIsLogged(t *testing.T) {
 	a.s.log = slog.New(slog.NewTextHandler(logs, nil))
 	a.record(TypedInbox, "Waypoint's text, as sent")
 	a.recognise("Waypoint's text, as Claude Code changed it")
-	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "pending=1") {
+	if !strings.Contains(logs.String(), "matches nothing Waypoint typed") || !strings.Contains(logs.String(), "pending=1") {
 		t.Fatalf("no log of the miss:\n%s", logs)
 	}
 }

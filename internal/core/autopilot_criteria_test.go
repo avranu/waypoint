@@ -85,7 +85,7 @@ func TestAutopilotPace(t *testing.T) {
 	}
 	a.tick(61 * time.Second)
 	st := a.step()
-	if st.state != StepWaiting || st.reason != WaitPace || st.dueAt != started+30*time.Minute.Milliseconds() {
+	if st.state != StepWaiting || st.reason != WaitPace || st.dueAt != started+30*time.Minute.Milliseconds() || !strings.HasPrefix(st.detail, "paused: it starts tasks here 30 minutes apart") {
 		t.Fatalf("spacing: step %+v (want due %d)", st, started+30*time.Minute.Milliseconds())
 	}
 	if err := a.s.AutopilotStepAction(a.ctx, a.admin, st.id, "now"); err != nil {
@@ -98,7 +98,7 @@ func TestAutopilotPace(t *testing.T) {
 	a.tick(61 * time.Second)
 	st = a.step()
 	midnight := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC).UnixMilli()
-	if st.state != StepWaiting || st.reason != WaitPace || st.dueAt != midnight {
+	if st.state != StepWaiting || st.reason != WaitPace || st.dueAt != midnight || !strings.Contains(st.detail, "it started 2 tasks here today, the most it starts in a day; it starts again tomorrow at 00:00 UTC") {
 		t.Fatalf("per day: step %+v", st)
 	}
 	if err := a.s.AutopilotStepAction(a.ctx, a.admin, st.id, "now"); err != nil {

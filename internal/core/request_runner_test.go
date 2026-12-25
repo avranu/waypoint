@@ -137,7 +137,7 @@ func TestApprovedChangeAppliesThroughARealRunnerJob(t *testing.T) {
 		t.Fatalf("after the job: %s %+v", got.State, got.Result)
 	}
 	res := r.stop()
-	if len(res.Deliver) != 1 || !strings.Contains(res.Text, "abcdef01") {
+	if len(res.Deliver) != 1 || !strings.Contains(res.Text, "applied in your worktree as commit abcdef01") {
 		t.Fatalf("delivery: %q", res.Text)
 	}
 }
@@ -159,10 +159,10 @@ func TestApplyJobBaseMismatchEndsAsConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0)
-	if got.State != RequestConflict || len(got.Result.Conflicts) != 1 || got.Result.Conflicts[0] != "CLAUDE.md" || !strings.Contains(got.Result.Reason, "CLAUDE.md") || !strings.Contains(got.Result.Reason, "changed") {
+	if got.State != RequestConflict || len(got.Result.Conflicts) != 1 || got.Result.Conflicts[0] != "CLAUDE.md" || !strings.Contains(got.Result.Reason, "CLAUDE.md (changed)") {
 		t.Fatalf("conflict: %s %+v", got.State, got.Result)
 	}
-	if res := r.stop(); len(res.Deliver) != 1 || !strings.Contains(strings.ToLower(res.Text), "files changed since you made it") {
+	if res := r.stop(); len(res.Deliver) != 1 || !strings.Contains(res.Text, "files changed since you made it") {
 		t.Fatalf("delivery: %q", res.Text)
 	}
 	q2 := claudeMDChange(r, "# a\n", "# c\n")

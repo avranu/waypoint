@@ -147,7 +147,7 @@ func TestReviewRoundAuditFirst(t *testing.T) {
 		t.Fatalf("typed the review before the audit (%q): %+v", ra.note, a.jobs)
 	}
 	st := a.step()
-	if st.state != StepWaiting || st.reason != WaitAudit {
+	if st.state != StepWaiting || st.reason != WaitAudit || !strings.Contains(st.detail, "another model's audit") {
 		t.Fatalf("step = %+v", st)
 	}
 	ra, au := a.roundAuditRow(roundID)
@@ -216,7 +216,7 @@ func TestReviewRoundAuditFoundNothing(t *testing.T) {
 	a.endAudit(box, "done")
 	a.tick(time.Second)
 	r := a.round(roundID)
-	if r.state != RoundDone || r.readState != readDone {
+	if r.state != RoundDone || !strings.Contains(r.body, "found nothing") || r.readState != readDone {
 		t.Fatalf("round = %+v", r)
 	}
 	var in AutopilotJob
@@ -258,7 +258,7 @@ func TestReviewRoundWithoutAGateway(t *testing.T) {
 	a.s.Wait()
 	a.tick(time.Second)
 	ra2, _ := a.roundAuditRow(id)
-	if ra2.id != ra.id || ra2.alt != "" {
+	if ra2.id != ra.id || ra2.alt != "" || !strings.Contains(ra2.note, "Grok's audit #") {
 		t.Fatalf("round = %+v", ra2)
 	}
 	if len(a.jobs) != 0 || !strings.Contains(a.step().detail, "Sonnet review #") {
@@ -399,7 +399,7 @@ func TestReviewRoundAuditOnAnotherCursorEffortIsNotAskedAgain(t *testing.T) {
 			a.s.Wait()
 			a.tick(time.Second)
 			ra, au := a.roundAuditRow(id)
-			if au.Status != AuditFailed || ra.alt != "" {
+			if au.Status != AuditFailed || ra.alt != "" || !strings.Contains(ra.note, "Another model's audit #") {
 				t.Fatalf("round = %+v, audit = %s %v %+v", ra, au.Status, au.Models, au.Attempts)
 			}
 			// What runs next is the round's Claude reviewer, not a second
@@ -440,7 +440,7 @@ func TestReviewRoundGatewayFails(t *testing.T) {
 	}
 	a.tick(time.Second)
 	ra, au := a.roundAuditRow(id)
-	if au.Status != AuditFailed || len(au.Attempts) != 2 || ra.alt != "" {
+	if au.Status != AuditFailed || len(au.Attempts) != 2 || ra.alt != "" || !strings.Contains(ra.note, "Another model's audit #") {
 		t.Fatalf("round = %+v, audit = %s %+v", ra, au.Status, au.Attempts)
 	}
 	if len(a.jobs) != 0 {
@@ -1000,7 +1000,7 @@ func TestReviewRoundAfterACursorAudit(t *testing.T) {
 	}
 	a.endAudit(box, "failed")
 	a.tick(time.Second)
-	if ra2, _ := a.roundAuditRow(id); ra2.id != ra.id {
+	if ra2, _ := a.roundAuditRow(id); ra2.id != ra.id || !strings.Contains(ra2.note, "Another model's audit #") {
 		t.Fatalf("round = %+v", ra2)
 	}
 }

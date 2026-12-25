@@ -86,8 +86,8 @@ func TestEnvLagAlerts(t *testing.T) {
 	}
 	advance(20 * time.Minute)
 	a := alerts()
-	if len(a) != 1 || !strings.Contains(a[0], "production") || !strings.Contains(a[0], "50m") || !strings.Contains(a[0], "ccccccc") ||
-		!strings.Contains(a[0], "aaaaaaa") || !strings.Contains(a[0], "v1") {
+	if len(a) != 1 || !strings.Contains(a[0], "production is 50m behind main") || !strings.Contains(a[0], "main is at ccccccc") ||
+		!strings.Contains(a[0], "still runs aaaaaaa (v1)") {
 		t.Fatalf("after 50 minutes: %v", a)
 	}
 	ev := hasEvent(x.events(), EvEnvLagging)
@@ -99,7 +99,7 @@ func TestEnvLagAlerts(t *testing.T) {
 		t.Fatalf("repeated within the day: %v", a)
 	}
 	advance(envLagRepeat)
-	if a = alerts(); len(a) != 2 || !strings.Contains(strings.ToLower(a[1]), "still behind") {
+	if a = alerts(); len(a) != 2 || !strings.HasPrefix(strings.SplitN(a[1], " | ", 2)[1], "Still behind.") {
 		t.Fatalf("a day later: %v", a)
 	}
 

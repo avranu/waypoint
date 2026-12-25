@@ -64,8 +64,8 @@ func TestObjectiveDiagnoseSendsWhatWasGiven(t *testing.T) {
 		{"objective", "diagnose", key, "-m", "the target is out of reach", "--ask"},
 		{"objective", "diagnose", key, "-f", "d.md"},
 	} {
-		if out, code := e.run(args...); code != 0 {
-			t.Errorf("%v failed (%d): %q", args, code, out)
+		if out := e.wp(args...); !strings.Contains(out, "diagnosis recorded") {
+			t.Errorf("%v printed %q", args, out)
 		}
 	}
 	type body struct {

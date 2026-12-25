@@ -42,7 +42,7 @@ func TestFlakeRerunFilesTheFlake(t *testing.T) {
 	be.sg.sm.Unlock()
 	be.checks("7777777aaaa", CommitCheck{Name: "ci / test", State: CheckFailed, Description: "Failing after 9m", URL: "https://ci.example.com/run/1"})
 	b := be.babysit()
-	if b.Round != 0 || len(be.jobs()) != 0 || len(be.retries()) != 1 || b.State != BabysitWatching {
+	if b.Round != 0 || len(be.jobs()) != 0 || len(be.retries()) != 1 || b.State != BabysitWatching || !strings.Contains(b.Wait, "re-ran 1 job once to rule out a flaky test") {
 		t.Fatalf("no re-run first: %+v retries %v", b, be.retries())
 	}
 	fr := parseFlakeRerun(b.flakeRerun)
@@ -50,7 +50,7 @@ func TestFlakeRerunFilesTheFlake(t *testing.T) {
 		t.Fatalf("the log before the re-run: %+v", fr)
 	}
 	be.step()
-	if b := be.babysit(); b.Round != 0 || len(be.retries()) != 1 {
+	if b := be.babysit(); b.Round != 0 || !strings.Contains(b.Wait, "waiting for the results") || len(be.retries()) != 1 {
 		t.Fatalf("before the re-run's statuses: %+v", b)
 	}
 
@@ -78,11 +78,11 @@ func TestFlakeRerunFilesTheFlake(t *testing.T) {
 		t.Fatal(err)
 	}
 	if d.Type != "bug" || d.Agent != "claude" || !slices.ContainsFunc(d.Labels, func(l Label) bool { return l.Name == "flaky" }) ||
-		!strings.Contains(d.Description, "me/app#7") || !strings.Contains(d.Description, "\nWARNING: DATA RACE\n") ||
+		!strings.Contains(d.Description, "me/app#7") || !strings.Contains(d.Description, "\nWARNING: DATA RACE\n") || !strings.Contains(d.Description, "Fix it on main") ||
 		!strings.Contains(d.Description, "wp testsum --repeat 30 -- go test -run '^TestAgentActivity$' ./...") {
 		t.Errorf("bug: %+v\n%s", d.Issue, d.Description)
 	}
-	if told := strings.Join(be.told(), "\n"); !strings.Contains(told, key) {
+	if told := strings.Join(be.told(), "\n"); !strings.Contains(told, "filed as "+key) || !strings.Contains(told, "don't fix it in this pull request") {
 		t.Errorf("told: %s", told)
 	}
 	be.step()
@@ -101,7 +101,7 @@ func TestFlakeRerunFilesTheFlake(t *testing.T) {
 		t.Fatalf("a second bug: %v", bugs)
 	}
 	cs, err := be.s.ListComments(be.ctx, be.admin, key)
-	if err != nil || len(cs) != 1 || !strings.Contains(cs[0].Body, "me/app#8") || !strings.Contains(cs[0].Body, "8888888") {
+	if err != nil || len(cs) != 1 || !strings.Contains(cs[0].Body, "Flaky again") || !strings.Contains(cs[0].Body, "me/app#8") || !strings.Contains(cs[0].Body, "8888888") {
 		t.Fatalf("comments: %v %+v", err, cs)
 	}
 }
@@ -397,7 +397,7 @@ func TestFlakeRerunBeforeARoundForAFinding(t *testing.T) {
 	if todo, err := be.s.auditTodoErr(be.ctx, pr.ID); err != nil || len(todo) != 1 {
 		t.Fatalf("no open finding: %+v %v", todo, err)
 	}
-	if b.Round != 0 || len(be.jobs()) != 0 || len(be.retries()) != 1 {
+	if b.Round != 0 || len(be.jobs()) != 0 || len(be.retries()) != 1 || !strings.Contains(b.Wait, "re-ran 1 job once") {
 		t.Fatalf("no re-run before the round: %+v retries %v jobs %v", b, be.retries(), be.jobs())
 	}
 }

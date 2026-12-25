@@ -75,6 +75,9 @@ func TestFactsTextNamesWhatItCounts(t *testing.T) {
 			t.Errorf("output has no %q:\n%s", want, out)
 		}
 	}
+	if strings.Contains(out, "tests written") {
+		t.Errorf("old label is still there")
+	}
 }
 
 // The changes line carries seven different counts: distinct values so that

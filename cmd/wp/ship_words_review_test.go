@@ -38,13 +38,12 @@ func answers(t *testing.T, status int, ctype, body string, n *int) {
 // The note says what was dropped, and only that.
 func TestPostOpenNoteNamesWhatWasDropped(t *testing.T) {
 	for name, tc := range map[string]struct {
-		req   map[string]any
-		has   []string
-		hasnt string
+		req        map[string]any
+		has, hasnt string
 	}{
-		"only -m":        {map[string]any{"head": "b", "message": "m"}, []string{"-m"}, "--summary"},
-		"only --summary": {map[string]any{"head": "b", "summary": "s"}, []string{"--summary"}, "-m"},
-		"both":           {map[string]any{"head": "b", "message": "m", "summary": "s"}, []string{"-m", "--summary"}, "zzz"},
+		"only -m":        {map[string]any{"head": "b", "message": "m"}, "-m", "--summary"},
+		"only --summary": {map[string]any{"head": "b", "summary": "s"}, "--summary", "-m"},
+		"both":           {map[string]any{"head": "b", "message": "m", "summary": "s"}, "-m and --summary", "zzz"},
 	} {
 		var seen []map[string]any
 		oldServer(t, &seen)
@@ -53,14 +52,8 @@ func TestPostOpenNoteNamesWhatWasDropped(t *testing.T) {
 		if _, old, err := c.postOpen("WP", tc.req); err != nil || !old {
 			t.Fatalf("%s: old=%v err=%v", name, old, err)
 		}
-		note := errb.String()
-		for _, want := range tc.has {
-			if !strings.Contains(note, want) {
-				t.Errorf("%s: note %q should name %q", name, note, want)
-			}
-		}
-		if strings.Contains(note, tc.hasnt) {
-			t.Errorf("%s: note %q should not name %q", name, note, tc.hasnt)
+		if !strings.Contains(errb.String(), tc.has) || strings.Contains(errb.String(), tc.hasnt) {
+			t.Errorf("%s: note %q should name %q and not %q", name, errb.String(), tc.has, tc.hasnt)
 		}
 	}
 }
@@ -85,7 +78,7 @@ func TestPostOpenRetryFailsSaysNothingOfOldServer(t *testing.T) {
 	var errb bytes.Buffer
 	c, _ := newCLI(new(bytes.Buffer), &errb)
 	_, old, err := c.postOpen("WP", map[string]any{"head": "b", "message": "m"})
-	if err == nil || old || errb.Len() != 0 || n != 2 {
+	if err == nil || old || strings.Contains(errb.String(), "Note") || n != 2 {
 		t.Errorf("err=%v old=%v asked=%d said %q", err, old, n, errb.String())
 	}
 }

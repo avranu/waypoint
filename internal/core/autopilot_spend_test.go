@@ -62,7 +62,7 @@ func TestSpendLeftStartsPastAtOnce(t *testing.T) {
 	if !p.InWindow || !p.Start || p.Running != 1 || p.Target != 100 || p.Projected == nil || *p.Projected > 80 {
 		t.Fatalf("plan = %+v", p)
 	}
-	if !strings.Contains(p.Why, "72%") {
+	if !strings.Contains(p.Why, "on pace for 72%") {
 		t.Errorf("why = %q", p.Why)
 	}
 	a.tick(time.Minute)
@@ -145,7 +145,7 @@ func TestSpendLeftLeavesRoom(t *testing.T) {
 	}
 	a.weekAt(85, 1, 8*time.Hour)
 	p := a.plan()
-	if !p.PersonActive || p.Target != 90 || p.Start || p.Wants || !strings.Contains(p.Why, "10 points") {
+	if !p.PersonActive || p.Target != 90 || p.Start || p.Wants || !strings.Contains(p.Why, "leaves you 10 points") {
 		t.Fatalf("active, 8 h left: %+v", p)
 	}
 	// The same week, 50 minutes before its reset.

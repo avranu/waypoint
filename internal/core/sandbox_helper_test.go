@@ -246,7 +246,7 @@ func TestSandboxOps(t *testing.T) {
 		t.Errorf("expired op sent: %+v", w.Sandbox)
 	}
 	ms, _ = e.s.SandboxMachines(e.ctx, web)
-	if o := ms[0].Ops[0]; o.State != "failed" {
+	if o := ms[0].Ops[0]; o.State != "failed" || !strings.Contains(o.Error, "within an hour") {
 		t.Errorf("expired op = %+v", o)
 	}
 }

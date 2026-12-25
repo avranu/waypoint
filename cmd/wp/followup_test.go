@@ -33,7 +33,10 @@ func TestFollowupCommands(t *testing.T) {
 	}
 	prompt := filepath.Join(t.TempDir(), "next.md")
 	_ = os.WriteFile(prompt, []byte("Review what the last agent did"), 0o600)
-	s.wp("followup", "set", "--tell", "Now write the tests", "--fresh", "opus", "-f", prompt, "--permission-mode", "auto")
+	out = s.wp("followup", "set", "--tell", "Now write the tests", "--fresh", "opus", "-f", prompt, "--permission-mode", "auto")
+	if !strings.Contains(out, "Queued 2 steps") {
+		t.Fatalf("set: %s", out)
+	}
 	fu, err := s.svc.GetFollowUp(ctx, s.me, sid)
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +47,7 @@ func TestFollowupCommands(t *testing.T) {
 		t.Fatalf("queued: %+v", fu)
 	}
 	out = s.wp("followup", "show")
-	if !strings.Contains(out, "armed") || !strings.Contains(out, "Now write the tests") || !strings.Contains(out, "opus") || !strings.Contains(out, "Review") {
+	if !strings.Contains(out, "armed") || !strings.Contains(out, "1. tell the agent: Now write the tests") || !strings.Contains(out, "2. start a fresh agent (opus): Review") {
 		t.Fatalf("show: %s", out)
 	}
 
@@ -73,7 +76,9 @@ func TestFollowupCommands(t *testing.T) {
 		t.Fatalf("an unknown session: %s", out)
 	}
 
-	s.wp("followup", "clear")
+	if out := s.wp("followup", "clear"); !strings.Contains(out, "Cleared") {
+		t.Fatalf("clear: %s", out)
+	}
 	if fu, _ = s.svc.GetFollowUp(ctx, s.me, sid); fu.State != "none" {
 		t.Fatalf("after clear: %+v", fu)
 	}

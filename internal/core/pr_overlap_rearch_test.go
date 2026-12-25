@@ -1502,7 +1502,7 @@ func TestPROverlapBabysitHeldWaitNotOverwritten(t *testing.T) {
 	if !be.s.heldWait(be.ctx, b, pr, &b.Rounds[0]) {
 		t.Fatal("expected heldWait to return true while overlap reconciliation is active")
 	}
-	if !isPROverlapWait(b.Wait) || strings.Contains(b.Wait, "owner's access") {
+	if !strings.Contains(b.Wait, "waiting for PR overlap reconciliation") || strings.Contains(b.Wait, "owner's access") {
 		t.Fatalf("5525.7: heldWait overwrote overlap wait on heldVerified: got %q", b.Wait)
 	}
 }

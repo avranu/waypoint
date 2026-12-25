@@ -66,7 +66,7 @@ func TestUnrankedGatewayFreeAndBarModelsRejectedByTrustedModels(t *testing.T) {
 	re2.exec(`UPDATE code_audits SET weakest = ? WHERE id = ?`, reviewFloorBar, re2.audit)
 	if err := re2.reject(re2.session("claude-haiku-5-5", "high"), 1, "a.go:1"); err == nil {
 		t.Fatal("haiku unilaterally rejected unranked openllms finder without verifier")
-	} else if strings.Contains(err.Error(), "or a person") {
+	} else if strings.Contains(err.Error(), "only fable or mythos") || strings.Contains(err.Error(), "or a person") {
 		t.Fatalf("refusal still contains old fable/person nudge: %v", err)
 	}
 	if err := re2.reject(re2.session("claude-sonnet-5-5", ""), 1, "a.go:1"); err != nil {
@@ -844,6 +844,9 @@ func TestCrossFamilyVerificationDisagreesAndFailsClosed(t *testing.T) {
 		err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:4 holds lock")
 		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "disagreed") || !strings.Contains(err.Error(), "error return at a.go:12 leaks lock") {
 			t.Fatalf("err = %v", err)
+		}
+		if strings.Contains(err.Error(), "leave it for a stronger agent or a person") {
+			t.Fatalf("refusal nudged human escalation: %v", err)
 		}
 		if f := re.finding(1); f.State != "open" {
 			t.Fatalf("state = %q, want open", f.State)

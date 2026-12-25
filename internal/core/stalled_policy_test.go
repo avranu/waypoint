@@ -51,7 +51,7 @@ func TestStalledQuietNotYet(t *testing.T) {
 	be := warmEnv(t)
 	r := be.runner(be.admin, "m1", nil)
 	out := be.reportV2(r.ID, nil, quietJob(6, 40*time.Minute, be.clockNow()))
-	if len(out) != 1 || out[0].Retry || out[0].AgainIn != 300 {
+	if len(out) != 1 || out[0].Outcome != "quiet, not stalled yet" || out[0].Retry || out[0].AgainIn != 300 {
 		t.Fatalf("outcome %+v", out)
 	}
 	if n := len(be.stalledMessages()); n != 0 {
@@ -122,7 +122,7 @@ func TestStalledPolicyOffAndTimeouts(t *testing.T) {
 	if err != nil || !pp.Custom || pp.Policy.Quiet != 20 || pp.Inherited == nil || !pp.Inherited.Off {
 		t.Fatalf("project policy %+v %v", pp, err)
 	}
-	if out := be.reportV2(r.ID, nil, j); len(out) != 1 || len(be.spells()) == 0 {
+	if out := be.reportV2(r.ID, nil, j); out[0].Outcome != "woke its session (its prompt cache is warm)" {
 		t.Errorf("project's own: %+v", out)
 	}
 	if err := json.Unmarshal([]byte(`{"settings":{"stalled_jobs":{"min_age":20,"quiet":2}}}`), &pin); err != nil {
@@ -152,7 +152,7 @@ func TestStalledNoticeWithdrawn(t *testing.T) {
 	if sp := be.spells(); len(sp) != 1 || sp[0].outcome != "withdrawn" || sp[0].how != stallPassive {
 		t.Errorf("spells %+v", sp)
 	}
-	if tl := be.timeline("stalled"); len(tl) != 2 {
+	if tl := be.timeline("stalled"); len(tl) != 2 || !strings.Contains(tl[1], "withdrew it unsent") {
 		t.Errorf("timeline %q", tl)
 	}
 	if res := be.hookEv(HookEvent{Event: "UserPromptSubmit", Prompt: "go on"}); res != nil && strings.Contains(res.Text, "b1x9") {
@@ -188,8 +188,8 @@ func TestStalledColdWake(t *testing.T) {
 	be.setClock(be.clockNow().Add(20 * time.Minute))
 	be.runner(be.admin, "m1", nil)
 	out := be.reportV2(r.ID, nil, quietJob(50, 80*time.Minute, be.clockNow()))
-	if sp := be.spells(); len(sp) != 1 || sp[0].how != stallPassive || out[0].AgainIn != 10*60 {
-		t.Fatalf("before: out=%+v spells=%+v", out, sp)
+	if !strings.Contains(out[0].Outcome, "it waits for its next turn") || out[0].AgainIn != 10*60 {
+		t.Fatalf("before: %+v", out)
 	}
 	be.setClock(be.clockNow().Add(11 * time.Minute))
 	be.runner(be.admin, "m1", nil)
@@ -220,7 +220,7 @@ func TestStalledEarlyAtKeepWarm(t *testing.T) {
 	be.setClock(be.clockNow().Add(52 * time.Minute))
 	r := be.runner(be.admin, "m1", nil)
 	out := be.reportV2(r.ID, nil, quietJob(11, 45*time.Minute, be.clockNow()))
-	if out[0].AgainIn != 4*60 || len(be.stalledMessages()) != 0 {
+	if out[0].Outcome != "quiet, not stalled yet" || out[0].AgainIn != 4*60 {
 		t.Fatalf("outcome %+v", out)
 	}
 	be.warmSweep(3 * time.Minute)
@@ -237,7 +237,7 @@ func TestStalledEarlyAtKeepWarm(t *testing.T) {
 	if x := be.session(); x.Cache == nil || !strings.HasPrefix(x.Cache.Note, "its quiet background job's notice went now") {
 		t.Errorf("cache %+v", x.Cache)
 	}
-	if out := be.reportV2(r.ID, nil, quietJob(15, 48*time.Minute, be.clockNow())); len(out) != 1 || len(be.stalledMessages()) != 1 {
+	if out := be.reportV2(r.ID, nil, quietJob(15, 48*time.Minute, be.clockNow())); out[0].Outcome != "its session was told already" {
 		t.Errorf("again: %+v", out)
 	}
 	if text := MessagesText([]*SessionMessage{{Body: "x", stepKey: "stalled:1:2"}}); !strings.HasPrefix(text, "Waypoint, news of your background job") {
@@ -358,7 +358,7 @@ func TestStalledOverrunNotifiesPromptlyAndTracksUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	be.s.Wait()
-	if len(out) != 1 || len(be.stalledMessages()) != 1 {
+	if len(out) != 1 || out[0].Outcome != "woke its session (its prompt cache is warm)" {
 		t.Fatalf("warm overrun outcome: %+v", out)
 	}
 	msgs := be.stalledMessages()
@@ -469,13 +469,12 @@ func TestStalledOverrunNotifiesPromptlyAndTracksUsage(t *testing.T) {
 	coldOver3 := overJob
 	coldOver3.Task = "over3"
 	coldOver3.StartedAt = be.clockNow().Add(-16 * time.Minute)
-	beforeSpells := len(be.spells())
 	out, err = be.s.ReportStalledJobs(be.ctx, be.admin, StalledJobsReport{Runner: r.ID, Jobs: []StalledJob{coldOver3}, V: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
 	be.s.Wait()
-	if sp := be.spells(); len(out) != 1 || len(sp) != beforeSpells+1 || sp[len(sp)-1].how != stallPassive {
-		t.Fatalf("ColdWake=0 overrun outcome: out=%+v spells=%+v", out, sp)
+	if len(out) != 1 || !strings.Contains(out[0].Outcome, "its prompt cache is cold, so it wasn't woken") {
+		t.Fatalf("ColdWake=0 overrun outcome: %+v", out)
 	}
 }

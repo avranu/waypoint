@@ -402,16 +402,7 @@ func TestSubagentDiscoverAndMeasure(t *testing.T) {
 		t.Fatalf("--session: %+v", only)
 	}
 	out := saText(rep, true)
-	var noopLabel string
-	for _, p := range rep.Patterns {
-		if p.Key == patNoop && p.Calls > 0 {
-			noopLabel = p.Label
-		}
-	}
-	if noopLabel == "" {
-		t.Fatalf("missing %s row in report patterns: %+v", patNoop, rep.Patterns)
-	}
-	for _, want := range []string{fmt.Sprintf("%d transcripts", rep.Transcripts), "gzipped", noopLabel, "sonnet-worker d", "echo waiting"} {
+	for _, want := range []string{"4 transcripts read, 1 of them gzipped", "no-op poll", "sonnet-worker d", "echo waiting"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("text lacks %q:\n%s", want, out)
 		}

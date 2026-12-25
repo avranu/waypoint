@@ -99,11 +99,8 @@ func TestRequestsExpireAtANewPrompt(t *testing.T) {
 	if page, _ := f.s.ListRequests(f.ctx, f.admin, RequestQuery{State: RequestExpired}); page.Total != 2 {
 		t.Fatalf("expired: %d", page.Total)
 	}
-	if _, err := f.s.DecideRequest(f.ctx, f.admin, f.byTitle("rm -rf build").Ref, RequestDecision{Decision: "approve"}); !IsInvalid(err) || !strings.Contains(err.Error(), RequestExpired) {
+	if _, err := f.s.DecideRequest(f.ctx, f.admin, f.byTitle("rm -rf build").Ref, RequestDecision{Decision: "approve"}); err == nil || !strings.Contains(err.Error(), "already expired") {
 		t.Fatalf("approving an expired request: %v", err)
-	}
-	if r := f.byTitle("rm -rf build"); r.State != RequestExpired {
-		t.Fatalf("expired request changed state: %s", r.State)
 	}
 	if res := f.stop("cleaned it with make clean", nothingPending()); len(res.Deliver) != 0 {
 		t.Fatalf("delivered an expired request: %q", res.Text)

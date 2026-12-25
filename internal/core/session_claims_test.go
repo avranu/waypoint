@@ -52,7 +52,7 @@ func TestNextLeavesAnotherSessionsTask(t *testing.T) {
 	if err != nil || task == nil || task.Issue.Key != y.Key || task.Resumed {
 		t.Fatalf("b next = %+v, %v", task, err)
 	}
-	if len(task.Skipped) != 1 || !strings.HasPrefix(task.Skipped[0], x.Key+" ") || !strings.Contains(task.Skipped[0], "/work/a") || !strings.Contains(task.Skipped[0], "m1") {
+	if len(task.Skipped) != 1 || !strings.HasPrefix(task.Skipped[0], x.Key+" (another session of yours in /work/a on m1") {
 		t.Errorf("skipped = %q", task.Skipped)
 	}
 	if again, _ := e.s.AgentNext(e.ctx, a, AgentQuery{}); again == nil || again.Issue.Key != x.Key || !again.Resumed {
@@ -97,8 +97,7 @@ func TestNextLeavesAQuietSessionsTask(t *testing.T) {
 	if err != nil || task == nil || task.Issue.Key != y.Key || task.Resumed {
 		t.Fatalf("b next while a is quiet = %+v, %v", task, err)
 	}
-	if len(task.Skipped) != 1 || !strings.HasPrefix(task.Skipped[0], x.Key+" ") ||
-		!strings.Contains(task.Skipped[0], "/work/a") || !strings.Contains(task.Skipped[0], "m1") || !strings.Contains(task.Skipped[0], "35m") {
+	if len(task.Skipped) != 1 || task.Skipped[0] != x.Key+" (another session of yours in /work/a on m1 holds it, last heard from 35m ago)" {
 		t.Errorf("skipped = %q", task.Skipped)
 	}
 	if _, err := e.s.AgentResume(e.ctx, b, x.Key, ""); err == nil || !strings.Contains(err.Error(), "/work/a") {
@@ -120,8 +119,7 @@ func TestNextLeavesAQuietSessionsTask(t *testing.T) {
 	}
 	ready, waiting, err := e.s.agentWork(e.ctx, b, []string{b.Agent}, AgentQuery{Agent: b.Agent, Peek: true})
 	if err != nil || len(ready) != 0 || len(waiting) != 1 || waiting[0].reason != WaitClaimed ||
-		!strings.Contains(waiting[0].detail, "/work/a") || !strings.Contains(waiting[0].detail, "m1") ||
-		!strings.Contains(waiting[0].detail, "2h36m") || !strings.Contains(waiting[0].detail, "lapsed") {
+		!strings.HasPrefix(waiting[0].detail, "Another session of yours in /work/a on m1 holds it, last heard from 2h36m ago; its claim lapsed") {
 		t.Fatalf("b's queue after a's lease ran out: ready %d, waiting %d %q, %v", len(ready), len(waiting), waiting[0].detail, err)
 	}
 
@@ -263,7 +261,7 @@ func TestNextLeavesAnotherSessionsPausedTask(t *testing.T) {
 	if err != nil || task == nil || task.Issue.Key != y.Key || task.Resumed {
 		t.Fatalf("b next while a is idle = %+v, %v", task, err)
 	}
-	if len(task.Skipped) != 1 || !strings.HasPrefix(task.Skipped[0], x.Key+" ") || !strings.Contains(task.Skipped[0], "/work/a") {
+	if len(task.Skipped) != 1 || !strings.HasPrefix(task.Skipped[0], x.Key+" (another session of yours in /work/a") {
 		t.Errorf("skipped = %q", task.Skipped)
 	}
 

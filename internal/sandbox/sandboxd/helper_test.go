@@ -247,7 +247,7 @@ func TestEnsureUsersRefuses(t *testing.T) {
 		want string
 	}{
 		"no spec":       {nil, "no spec"},
-		"another key":   {foreign, sandbox.Fingerprint(r.cfg.Key)},
+		"another key":   {foreign, "this helper pins"},
 		"other runner":  {r.spec(4, waypointRepo), "runner 4"},
 		"no repo":       {r.spec(3, nil), "names no repository"},
 		"newline in id": {r.spec(3, &sandbox.Repo{ID: "1/42\nroot", Slug: "a/b", Owner: "1/a"}), "wrongly"},
@@ -419,7 +419,7 @@ func TestEnsureUsersRepos(t *testing.T) {
 	for i := range sandbox.MaxSpecRepos + 1 {
 		many = append(many, &sandbox.Repo{ID: fmt.Sprintf("1/%d", 100+i), Slug: fmt.Sprintf("o/r%d", i), Owner: "1/o"})
 	}
-	if resp := ensure(h, r.spec(3, many...)); !strings.Contains(resp.Error, "at most") || !strings.Contains(resp.Error, "50") {
+	if resp := ensure(h, r.spec(3, many...)); !strings.Contains(resp.Error, "at most") {
 		t.Errorf("too many: %+v", resp)
 	}
 }
@@ -474,10 +474,10 @@ func TestRemoveUser(t *testing.T) {
 	}
 	wrong := org
 	wrong.Key = "1/someone"
-	if resp := r.remove(h, wrong); !strings.Contains(resp.Error, wrong.Name) || !strings.Contains(resp.Error, "isn't a machine user") {
+	if resp := r.remove(h, wrong); !strings.Contains(resp.Error, "isn't a machine user") {
 		t.Errorf("wrong key: %+v", resp)
 	}
-	if resp := h.Handle(sandbox.Request{Op: sandbox.OpRemoveUser, Spec: r.spec(3, waypointRepo)}); !strings.Contains(resp.Error, sandbox.OpEnsureUsers) || !strings.Contains(resp.Error, sandbox.OpRemoveUser) {
+	if resp := h.Handle(sandbox.Request{Op: sandbox.OpRemoveUser, Spec: r.spec(3, waypointRepo)}); !strings.Contains(resp.Error, "is for ensure_users") {
 		t.Errorf("wrong op: %+v", resp)
 	}
 

@@ -142,8 +142,8 @@ func TestBabysitHasItDistinguishesDepAgeRestFromPersonHandoff(t *testing.T) {
 	if strings.Contains(msg, "handed it to a person") {
 		t.Fatalf("dep-age rest must not say 'handed it to a person': %q", msg)
 	}
-	if strings.Contains(msg, "downgrade") {
-		t.Fatalf("dep-age rest must not contradict dependencyAgeRule by telling agent to downgrade: %q", msg)
+	if strings.Contains(msg, "pin an older") || strings.Contains(msg, "downgrade") {
+		t.Fatalf("dep-age rest must not contradict dependencyAgeRule by telling agent to downgrade/pin: %q", msg)
 	}
 	if !strings.Contains(msg, "dependency age gate") || !strings.Contains(msg, "leave dependency versions alone") {
 		t.Fatalf("expected dep-age wait message consistent with dependencyAgeRule, got: %q", msg)
@@ -381,7 +381,7 @@ func TestReviewNonDefectFilterKeepsHighSeverityAndBlocksSignOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, a := range list {
-		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) == 1 && a.Rule.Actions[0].Type == "review" && a.Rule.Actions[0].Focus == "" && len(a.Rule.Actions[0].Extra) == 0 {
+		if a.Name == "Review pull requests" {
 			r := a.Rule
 			r.Actions[0].Extra = map[string]any{"no_verify": true}
 			if _, err := pe.s.UpdateAutomation(pe.ctx, pe.admin, a.ID, AutomationInput{Rule: &r}); err != nil {

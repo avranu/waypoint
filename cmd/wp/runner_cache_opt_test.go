@@ -155,7 +155,7 @@ func TestMergeLeadsCutsOnlyExactRepeats(t *testing.T) {
 	if len(eh.Leads) != 2 || len(eh.Cut) != 1 || eh.DetSkipped != 1 {
 		t.Fatalf("error_handling = %+v", eh)
 	}
-	if !strings.Contains(eh.Cut[0].Why, "goals") || eh.Cut[0].Line != 20 {
+	if eh.Cut[0].Why != "repeats a lead of the goals check" || eh.Cut[0].Line != 20 {
 		t.Errorf("cut = %+v", eh.Cut[0])
 	}
 }

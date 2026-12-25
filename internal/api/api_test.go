@@ -703,31 +703,11 @@ func TestAgentAPIAndDeviceLogin(t *testing.T) {
 	if code != 200 || !strings.Contains(string(b), "next") || len(b) > 2500 {
 		t.Errorf("index: %d (%d bytes)", code, len(b))
 	}
-	code, b = agent.do("POST", "/api/v1/agent/next?format=json", nil)
-	var next struct {
-		Task struct {
-			Key   string `json:"key"`
-			Title string `json:"title"`
-		} `json:"task"`
-		Workflow struct {
-			Steps []struct {
-				Name string `json:"name"`
-			} `json:"steps"`
-		} `json:"workflow"`
-		Step struct {
-			Name string `json:"name"`
-		} `json:"step"`
-	}
-	if code != 200 || json.Unmarshal(b, &next) != nil {
+	code, b = agent.do("POST", "/api/v1/agent/next", nil)
+	if code != 200 || !strings.Contains(string(b), "Write the parser") || !strings.Contains(string(b), "Step 1/5") || strings.Contains(string(b), "Human chore") {
 		t.Fatalf("next: %d %s", code, b)
 	}
-	key := next.Task.Key
-	if key == "" || next.Task.Title != "Write the parser" || strings.Contains(string(b), "Human chore") {
-		t.Fatalf("next task: %+v (%s)", next, b)
-	}
-	if len(next.Workflow.Steps) != 5 || next.Step.Name != next.Workflow.Steps[0].Name {
-		t.Fatalf("next expected step 1/5 (%+v): %+v", next.Workflow.Steps, next.Step)
-	}
+	key := strings.Fields(string(b))[0]
 	code, b = agent.do("POST", "/api/v1/agent/done/"+key, map[string]any{"comment": "Planned.", "usage": map[string]any{"input_tokens": 10}})
 	if code != 200 || !strings.Contains(string(b), "verify") {
 		t.Errorf("done: %d %s", code, b)

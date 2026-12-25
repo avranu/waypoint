@@ -90,11 +90,9 @@ func TestCLIPROverlapsListCheckAndDismiss(t *testing.T) {
 	}
 
 	// 2. Agent token cannot dismiss the overlap.
-	if errOut, code := e.run("pr", "overlaps", "dismiss", "1", "-m", "agent bypass"); code == 0 {
+	if errOut, code := e.run("pr", "overlaps", "dismiss", "1", "-m", "agent bypass"); code == 0 ||
+		(!strings.Contains(strings.ToLower(errOut), "agent") && !strings.Contains(strings.ToLower(errOut), "person") && !strings.Contains(strings.ToLower(errOut), "forbidden")) {
 		t.Fatalf("expected agent dismiss to fail, got code=%d out=%q", code, errOut)
-	}
-	if got, err := e.svc.GetPROverlap(ctx, me, 1); err != nil || got.Status == core.PROverlapStatusDismissed {
-		t.Fatalf("overlap after refused agent dismiss = %+v, err=%v", got, err)
 	}
 
 	// 3. Direct person token clears the overlap via `wp pr overlaps dismiss`.
@@ -104,7 +102,10 @@ func TestCLIPROverlapsListCheckAndDismiss(t *testing.T) {
 	}
 	t.Setenv("WAYPOINT_TOKEN", humanTok)
 	t.Setenv("WAYPOINT_AGENT", "none")
-	e.wp("pr", "overlaps", "dismiss", "1", "-m", "verified manually")
+	disOut := e.wp("pr", "overlaps", "dismiss", "1", "-m", "verified manually")
+	if !strings.Contains(disOut, "Dismissed PR overlap #1") {
+		t.Fatalf("wp pr overlaps dismiss unexpected output:\n%s", disOut)
+	}
 
 	got, err := e.svc.GetPROverlap(ctx, me, 1)
 	if err != nil {

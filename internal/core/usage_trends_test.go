@@ -157,7 +157,7 @@ func TestUsageTrendsByDayRepoAndTask(t *testing.T) {
 	if r, ok := byRepo["acme/web"]; !ok || r.Project != alpha.Key || r.Series["messages"][last] != 7 || r.Series["sessions"][last] != 1 {
 		t.Errorf("acme/web: %+v", r)
 	}
-	if r, ok := byRepo[""]; !ok || r.Series["messages"][last] != 4 {
+	if r, ok := byRepo[""]; !ok || r.Label != "(no repository)" || r.Series["messages"][last] != 4 {
 		t.Errorf("no repo: %+v", r)
 	}
 	if len(o.PRs) != 1 || o.PRs[0].Number != 7 {

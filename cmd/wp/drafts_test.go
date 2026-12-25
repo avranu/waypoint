@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -43,22 +42,14 @@ func TestDraftsStayOutOfAgentShells(t *testing.T) {
 
 	shell(false)
 	key := p.Key + "-1"
-	e.wp("new", "Half a thought", "-p", p.Key, "--draft")
-	if iss, err := e.svc.GetIssue(ctx, me, key); err != nil || !iss.Draft {
-		t.Errorf("new --draft: %v %+v", err, iss)
+	if out := e.wp("new", "Half a thought", "-p", p.Key, "--draft"); !strings.Contains(out, "Created "+key) || !strings.Contains(out, "draft") {
+		t.Errorf("new --draft: %s", out)
 	}
-	e.wp("page", "new", "idea", "Loose idea", "-p", p.Key, "--draft")
-	if pgs, err := e.svc.ListPages(ctx, me, core.PageQuery{Project: p.Key}); err != nil || len(pgs) != 1 || !pgs[0].Draft {
-		t.Errorf("page new --draft: %v %+v", err, pgs)
+	if out := e.wp("page", "new", "idea", "Loose idea", "-p", p.Key, "--draft"); !strings.Contains(out, "draft") {
+		t.Errorf("page new --draft: %s", out)
 	}
-	var draftList struct {
-		Issues []struct {
-			Key   string `json:"key"`
-			Draft bool   `json:"draft"`
-		} `json:"issues"`
-	}
-	if err := json.Unmarshal([]byte(e.wp("ls", "is:draft", "--json")), &draftList); err != nil || len(draftList.Issues) != 1 || draftList.Issues[0].Key != key || !draftList.Issues[0].Draft {
-		t.Errorf("ls is:draft --json: %v %+v", err, draftList)
+	if out := e.wp("ls", "is:draft"); !strings.Contains(out, key) || !strings.Contains(out, " draft") {
+		t.Errorf("ls is:draft: %s", out)
 	}
 
 	shell(true)
@@ -76,19 +67,11 @@ func TestDraftsStayOutOfAgentShells(t *testing.T) {
 	}
 
 	shell(false)
-	e.wp("publish", key)
-	if iss, err := e.svc.GetIssue(ctx, me, key); err != nil || iss.Draft {
-		t.Errorf("publish left draft set: %v %+v", err, iss)
+	if out := e.wp("publish", key); !strings.Contains(out, "Published "+key) {
+		t.Errorf("publish: %s", out)
 	}
 	shell(true)
-	var pubList struct {
-		Issues []struct {
-			Key   string `json:"key"`
-			Title string `json:"title"`
-			Draft bool   `json:"draft"`
-		} `json:"issues"`
-	}
-	if err := json.Unmarshal([]byte(e.wp("ls", "--json")), &pubList); err != nil || len(pubList.Issues) != 1 || pubList.Issues[0].Key != key || pubList.Issues[0].Draft {
-		t.Errorf("published, agent shell ls --json: %v %+v", err, pubList)
+	if out := e.wp("ls"); !strings.Contains(out, "Half a thought") || strings.Contains(out, " draft") {
+		t.Errorf("published, agent shell ls: %s", out)
 	}
 }

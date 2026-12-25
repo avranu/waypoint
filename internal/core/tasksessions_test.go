@@ -129,7 +129,7 @@ func TestYourSessionGetsOneNoteAfterAFinishedTask(t *testing.T) {
 		t.Errorf("a second note: %q", n)
 	}
 	w := te.take(b.Key, SessionHint{ContextTokens: 210_000})
-	if !strings.Contains(w, a.Key) || !strings.Contains(w, "done") || !strings.Contains(w, "210k") || !strings.Contains(w, b.Key+" is claimed anyway") {
+	if !strings.Contains(w, a.Key+" is done and this session holds 210k") || !strings.Contains(w, b.Key+" is claimed anyway") {
 		t.Errorf("warning = %q", w)
 	}
 	if got := te.get(te.admin, b.Key); got.ClaimedBy == "" {
@@ -139,7 +139,7 @@ func TestYourSessionGetsOneNoteAfterAFinishedTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := te.issue(te.admin, IssueInput{Project: p.Key, Title: "Third", Agent: "claude"})
-	if w := te.take(c.Key, SessionHint{}); !strings.Contains(w, b.Key) || !strings.Contains(w, "done") || !strings.Contains(w, "190k") {
+	if w := te.take(c.Key, SessionHint{}); !strings.Contains(w, b.Key+" is done and this session holds 190k") {
 		t.Errorf("warning from the stored context = %q", w)
 	}
 	if n := te.stop(200_000); !strings.HasPrefix(n, b.Key+" is done") {

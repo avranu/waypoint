@@ -51,7 +51,7 @@ func TestAutomationParallelRaceFreeAndUniquePositions(t *testing.T) {
 	}
 	if _, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
 		Name: parallelStrPtr("Bad retry"), Rule: &badRetry, Enabled: parallelBoolPtr(true),
-	}); !IsInvalid(err) || !strings.Contains(err.Error(), "on_error=retry") {
+	}); err == nil || !strings.Contains(err.Error(), "parallel blocks do not support on_error=retry") {
 		t.Fatalf("expected parallel retry-specific error, got: %v", err)
 	}
 

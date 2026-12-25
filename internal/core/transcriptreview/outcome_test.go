@@ -378,15 +378,10 @@ func TestFailedRunIsRedAndTheTimelineSaysWhy(t *testing.T) {
 		})
 	}
 	t.Run("the reviewer is asked to tell a missing-symbol red from a test that never loaded", func(t *testing.T) {
-		low := strings.ToLower(ReviewSystemPrompt)
-		if !strings.Contains(ReviewSystemPrompt, "Red-phase runs") {
-			t.Fatalf("the cross-family prompt must reference the Red-phase runs section")
-		}
-		if !strings.Contains(low, "compile") || !strings.Contains(low, "red phase") {
-			t.Fatalf("the cross-family prompt must classify missing-symbol compile failures as a red phase")
-		}
-		if !strings.Contains(low, "syntax error") {
-			t.Fatalf("the cross-family prompt must distinguish test syntax errors from real red phases")
+		for _, want := range []string{"Red-phase runs", "does not compile because it calls a function, type or field the fix has not added yet, IS a red phase", "a syntax error in the test itself"} {
+			if !strings.Contains(ReviewSystemPrompt, want) {
+				t.Fatalf("the cross-family prompt must say %q", want)
+			}
 		}
 	})
 }

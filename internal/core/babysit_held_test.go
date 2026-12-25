@@ -704,7 +704,7 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 			b := be.babysit()
 			next := &BabysitRound{N: len(b.Rounds) + 1}
 			prompt := babysitPrompt(pr, b, next, &PRTodo{}, nil)
-			if !strings.Contains(prompt, h.Why) {
+			if !strings.Contains(prompt, "were not pushed, and why") || !strings.Contains(prompt, h.Why) {
 				t.Errorf("next round prompt missing rejection feedback:\n%s", prompt)
 			}
 		})
@@ -750,7 +750,7 @@ func TestHeldEscalateRequiresValidPolicyCategory(t *testing.T) {
 			if err := be.s.db.R.QueryRow(`SELECT body FROM requests WHERE id = ?`, h.Request).Scan(&body); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(body, cat) {
+			if !strings.Contains(body, "Policy category: `"+cat+"`.") {
 				t.Errorf("request body missing policy category %q:\n%s", cat, body)
 			}
 		})

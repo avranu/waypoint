@@ -104,11 +104,11 @@ func TestCompleteSalvagesOnlyWhenAsked(t *testing.T) {
 
 func TestReviewBodyNotesSalvagedAnswers(t *testing.T) {
 	one := reviewBody("abc1234", reviewOutcome{salvagedAnswers: 1, salvagedFindings: 3})
-	if !strings.Contains(one, "cut off") || !strings.Contains(one, "3 findings") || strings.Contains(one, "reviewers") {
+	if !strings.Contains(one, "a reviewer's answer was cut off at its length limit; kept the 3 findings it had finished") {
 		t.Errorf("one:\n%s", one)
 	}
 	two := reviewBody("abc1234", reviewOutcome{salvagedAnswers: 2, salvagedFindings: 1})
-	if !strings.Contains(two, "cut off") || !strings.Contains(two, "2 reviewers") || !strings.Contains(two, "1 finding") || strings.Contains(two, "1 findings") {
+	if !strings.Contains(two, "2 reviewers' answers were cut off at their length limit; kept the 1 finding they had finished") {
 		t.Errorf("two:\n%s", two)
 	}
 	if none := reviewBody("abc1234", reviewOutcome{}); strings.Contains(none, "cut off") {

@@ -48,7 +48,7 @@ func TestShippedTaskLeavesTheAgentsQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(q.Waiting) != 1 || q.Waiting[0].Issue.Key != shipped.Key || q.Waiting[0].Reason != WaitReview || !strings.Contains(q.Waiting[0].Detail, "me/web#7") || !strings.Contains(q.Waiting[0].Detail, "open") {
+	if len(q.Waiting) != 1 || q.Waiting[0].Issue.Key != shipped.Key || q.Waiting[0].Reason != WaitReview || !strings.Contains(q.Waiting[0].Detail, "me/web#7 is open") {
 		t.Errorf("waiting = %+v", q.Waiting)
 	}
 

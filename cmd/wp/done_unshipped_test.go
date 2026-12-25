@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,8 +26,8 @@ func TestDoneRefusesUnshippedCode(t *testing.T) {
 	if code == 0 || !strings.Contains(out, "has 1 uncommitted file. To ship it, stage") || !strings.Contains(out, "--no-ship") {
 		t.Fatalf("uncommitted: exit %d\n%s", code, out)
 	}
-	if d, err := s.svc.GetIssue(context.Background(), s.me, first); err != nil || d.Status.Category == "done" {
-		t.Errorf("refused, yet finished: issue=%+v err=%v", d, err)
+	if out := s.wp("show", first); strings.Contains(out, "Done") {
+		t.Errorf("refused, yet finished:\n%s", out)
 	}
 
 	bare := t.TempDir()

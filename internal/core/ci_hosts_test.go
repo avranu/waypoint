@@ -259,7 +259,7 @@ func TestCIHostReports(t *testing.T) {
 		t.Fatalf("stale: %+v", hosts[be.f.ID])
 	}
 
-	if _, err := be.s.ReportCIHost(be.ctx, be.agent, CIHostReport{Forge: "nowhere.example", Host: "x"}); !IsInvalid(err) {
+	if _, err := be.s.ReportCIHost(be.ctx, be.agent, CIHostReport{Forge: "nowhere.example", Host: "x"}); err == nil || !strings.Contains(err.Error(), "no forge") {
 		t.Fatalf("unknown forge: %v", err)
 	}
 	limited := *be.admin

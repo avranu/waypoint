@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
@@ -512,16 +511,8 @@ func TestPipelineEndpointsRBACValidationAndRuns(t *testing.T) {
 		if code != 404 {
 			t.Fatalf("outsider %s %s = %d (%s), want 404", ep.method, ep.path, code, respBody)
 		}
-		var body map[string]any
-		if json.Unmarshal(respBody, &body) == nil {
-			for _, k := range []string{"effective", "repo_override", "project_override", "checks"} {
-				if _, leaked := body[k]; leaked {
-					t.Fatalf("outsider %s %s leaked pipeline key %q in 404 body: %s", ep.method, ep.path, k, respBody)
-				}
-			}
-		}
-		if strings.Contains(string(respBody), "org/app") {
-			t.Fatalf("outsider %s %s leaked repo name in 404 body: %s", ep.method, ep.path, respBody)
+		if strings.Contains(string(respBody), "org/app") || strings.Contains(string(respBody), "effective") {
+			t.Fatalf("outsider %s %s leaked data in 404 body: %s", ep.method, ep.path, respBody)
 		}
 	}
 

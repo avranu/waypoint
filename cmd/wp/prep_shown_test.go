@@ -43,13 +43,8 @@ func TestPrepRecordsOnlyThePrintedTermsAsShown(t *testing.T) {
 
 	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-code")
 	out := c.renderPrepShown("WP-12", p, nil, 4000, true)
-	shown := prepShownItems("WP-12", p, out, true)
-	var shownRefs []string
-	for _, it := range shown {
-		shownRefs = append(shownRefs, it.Ref)
-	}
-	if strings.Join(shownRefs, ",") != "A,B,C" {
-		t.Fatalf("compact prep printed terms %v, want [A B C]:\n%s", shownRefs, out)
+	if strings.Contains(out, "D: d") || !strings.Contains(out, "C: c") {
+		t.Fatalf("compact prep printed the wrong terms:\n%s", out)
 	}
 	if len(bodies) != 1 || bodies[0] != "prep glossary:A@WP,glossary:B@WP,glossary:C@WP" {
 		t.Errorf("recorded %q, want the three printed terms", bodies)

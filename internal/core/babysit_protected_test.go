@@ -111,10 +111,10 @@ func TestBabysitProtectedFileHandoff(t *testing.T) {
 	if err := be.s.db.R.QueryRow(`SELECT ts.template_hash FROM task_safety ts JOIN issues i ON i.id = ts.issue_id WHERE i.title LIKE 'Push the protected-file fix%'`).Scan(&stamp); err != nil || stamp == "" {
 		t.Errorf("handoff not stamped as Waypoint's template: %q %v", stamp, err)
 	}
-	if !strings.Contains(b.Wait, ".github/scripts/run.py") || !strings.Contains(b.Wait, key) {
+	if !strings.Contains(b.Wait, "protected files (.github/scripts/run.py)") || !strings.Contains(b.Wait, key) {
 		t.Errorf("wait %q", b.Wait)
 	}
-	if m := lastOf(be.told()); !strings.Contains(m, key) || !strings.Contains(m, "add-export") {
+	if m := lastOf(be.told()); !strings.Contains(m, key) || !strings.Contains(m, "branch add-export") {
 		t.Errorf("told %q", m)
 	}
 	var agent string

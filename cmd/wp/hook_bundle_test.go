@@ -85,7 +85,7 @@ func TestHookBundleDeliversMidTurnAndEliminatesStopReprompt(t *testing.T) {
 	for _, want := range []string{
 		"Allow the edit: Cloudflare tick",
 		"yes, approved.",
-		"Add step kind 'check' in stepgate.py",
+		"Details: Add step kind 'check' in stepgate.py",
 	} {
 		if !strings.Contains(ctxText, want) {
 			t.Errorf("PostToolUse additionalContext missing %q:\n%s", want, ctxText)

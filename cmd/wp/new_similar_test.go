@@ -41,11 +41,9 @@ func TestCLINewSimilarIssues(t *testing.T) {
 
 	out, code := e.run("new", "Rank models by published benchmarks for each purpose", "-p", p.Key,
 		"-d", "The gateway should rank models by benchmark scores per purpose.")
-	if code == 0 || !strings.Contains(out, key) || !strings.Contains(out, ", or file this anyway with --new") || !strings.Contains(out, "wp next "+key) {
+	if code == 0 || strings.Contains(out, "Created") || !strings.Contains(out, "not filed: "+key+" [To Do]") ||
+		!strings.Contains(out, "Take it with wp next "+key+", or file this anyway with --new") {
 		t.Errorf("same work (%d):\n%s", code, out)
-	}
-	if _, err := e.svc.GetIssue(ctx, me, p.Key+"-7"); err == nil {
-		t.Errorf("duplicate issue %s-7 was created despite refusal", p.Key)
 	}
 	out = e.wp("new", "Rank models by published benchmarks for each purpose", "-p", p.Key, "--new")
 	if !strings.Contains(out, "Created "+p.Key+"-7") || !strings.Contains(out, "Open issues like it:\n  "+key+" [To Do]") ||

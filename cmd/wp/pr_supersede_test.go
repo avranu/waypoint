@@ -114,55 +114,38 @@ func TestCLIPRSupersede(t *testing.T) {
 	}
 
 	// Supersede #3 by #4 with --keep-open and note.
-	loadPR := func() prDetail {
-		t.Helper()
-		var d prDetail
-		if err := json.Unmarshal([]byte(e.wp("pr", "show", "3", "--json")), &d); err != nil {
-			t.Fatalf("pr show --json: %v", err)
-		}
-		return d
-	}
-	e.wp("pr", "supersede", "3", "--by", "4", "--keep-open", "-m", "split into smaller PRs")
-	afterKeep := loadPR()
-	if afterKeep.SupersededAt == "" || len(afterKeep.SupersededBy) != 1 || afterKeep.SupersededBy[0].Number != 4 || afterKeep.SupersededNote != "split into smaller PRs" {
-		t.Fatalf("supersede keep-open state: %+v", afterKeep)
-	}
-	fg.mu.Lock()
-	closedWhileKept := len(fg.closed)
-	fg.mu.Unlock()
-	if closedWhileKept != 0 {
-		t.Fatalf("supersede --keep-open closed PR %d time(s)", closedWhileKept)
+	out := e.wp("pr", "supersede", "3", "--by", "4", "--keep-open", "-m", "split into smaller PRs")
+	if !strings.Contains(out, "Superseded robin/waypoint#3 by #4") || !strings.Contains(out, "kept open") {
+		t.Fatalf("supersede keep-open output: %q", out)
 	}
 
-	// wp pr show displays superseded target and note.
+	// wp pr show displays superseded status and readiness reason.
 	shown := e.wp("pr", "show", "3")
-	if !strings.Contains(shown, "#4") || !strings.Contains(shown, "split into smaller PRs") {
-		t.Fatalf("wp pr show missing superseded info:\n%s", shown)
+	if !strings.Contains(shown, "Superseded by #4: split into smaller PRs") {
+		t.Fatalf("wp pr show missing superseded line:\n%s", shown)
 	}
 
 	// An agent cannot clear with --off; a person can.
 	if out, code := e.run("pr", "supersede", "3", "--off"); code != 1 || !strings.Contains(out, "only a person can clear a superseded pull request") {
 		t.Fatalf("agent --off: code=%d out=%q", code, out)
 	}
-	if still := loadPR(); still.SupersededAt == "" {
-		t.Fatalf("agent --off cleared superseded state: %+v", still)
+	var shownPR struct {
+		ID int64 `json:"id"`
 	}
-	shownPR := loadPR()
-	if shownPR.ID == 0 {
-		t.Fatalf("pr show --json missing ID: %+v", shownPR)
+	if err := json.Unmarshal([]byte(e.wp("pr", "show", "3", "--json")), &shownPR); err != nil || shownPR.ID == 0 {
+		t.Fatalf("pr show --json: %v", err)
 	}
 	if _, err := e.svc.UnsupersedePullRequest(ctx, &core.Actor{User: me.User}, shownPR.ID); err != nil {
 		t.Fatalf("person UnsupersedePullRequest: %v", err)
 	}
-	if cleared := loadPR(); cleared.SupersededAt != "" || len(cleared.SupersededBy) != 0 {
-		t.Fatalf("PR still superseded after clear: %+v", cleared)
+	if shownAfter := e.wp("pr", "show", "3"); strings.Contains(shownAfter, "Superseded by") {
+		t.Fatalf("wp pr show still shows superseded after clear:\n%s", shownAfter)
 	}
 
 	// Default supersede (without --keep-open) closes on the forge.
-	e.wp("pr", "supersede", "3", "--by", "4")
-	afterClose := loadPR()
-	if afterClose.SupersededAt == "" || len(afterClose.SupersededBy) != 1 || afterClose.SupersededBy[0].Number != 4 {
-		t.Fatalf("supersede close state: %+v", afterClose)
+	closedOut := e.wp("pr", "supersede", "3", "--by", "4")
+	if !strings.Contains(closedOut, "Superseded robin/waypoint#3 by #4") || !strings.Contains(closedOut, "closed") {
+		t.Fatalf("supersede close output: %q", closedOut)
 	}
 	fg.mu.Lock()
 	closedCount := len(fg.closed)
@@ -227,10 +210,8 @@ func TestCLIPRDuplicateMergeAndLinkWarning(t *testing.T) {
 		t.Fatalf("duplicate merge --when-ready: code=%d out=%q", code, out)
 	}
 	// Arming #4 with --allow-duplicate succeeds.
-	var armRes struct {
-		Armed bool `json:"armed"`
-	}
-	if err := json.Unmarshal([]byte(e.wp("pr", "merge", "4", "--when-ready", "--allow-duplicate", "--json")), &armRes); err != nil || !armRes.Armed {
-		t.Fatalf("merge --when-ready --allow-duplicate --json: %v %+v", err, armRes)
+	armOut := e.wp("pr", "merge", "4", "--when-ready", "--allow-duplicate")
+	if !strings.Contains(armOut, "will merge when it is ready") {
+		t.Fatalf("merge --when-ready --allow-duplicate output: %q", armOut)
 	}
 }

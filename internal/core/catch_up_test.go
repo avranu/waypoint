@@ -94,7 +94,7 @@ func TestCatchUp(t *testing.T) {
 	if d.Status.Category != CatTodo || d.CloseUnreviewed {
 		t.Errorf("not finished: %+v", d.Issue)
 	}
-	if got := e.comments(a.Key); len(got) == 0 || !strings.Contains(got[len(got)-1].Body, "The page is blank on a phone.") {
+	if got := e.comments(a.Key); len(got) == 0 || got[len(got)-1].Body != "Not finished: The page is blank on a phone." {
 		t.Errorf("comments: %+v", got)
 	}
 	if _, err := e.s.NotFinished(e.ctx, e.admin, a.Key, ""); !IsInvalid(err) {
@@ -108,15 +108,14 @@ func TestCatchUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bug.Type != "bug" || bug.Title != "Button overlaps the title" {
+	if bug.Type != "bug" || bug.Title != "Button overlaps the title" || !strings.Contains(bug.Description, "Found while checking "+b.Key) {
 		t.Errorf("bug: %+v", bug.Issue)
 	}
 	if len(bug.Relations) != 1 || bug.Relations[0].Issue.Key != b.Key {
 		t.Errorf("relations: %+v", bug.Relations)
 	}
 	bare, err := e.s.ReportProblem(e.ctx, e.admin, b.Key, "")
-	if err != nil || !strings.Contains(bare.Title, b.Key) || !strings.Contains(bare.Title, "Second") ||
-		len(bare.Relations) != 1 || bare.Relations[0].Issue.Key != b.Key {
+	if err != nil || bare.Title != "Problem with "+b.Key+": Second" {
 		t.Errorf("bare problem: %+v %v", bare, err)
 	}
 	if _, err := e.s.ReportProblem(e.ctx, agent, b.Key, "x"); !errors.Is(err, ErrForbidden) {

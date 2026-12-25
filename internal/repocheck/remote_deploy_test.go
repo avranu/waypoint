@@ -78,7 +78,7 @@ exit 99
 		t.Fatalf("expected deploy to abort when backup fails, output:\n%s", out)
 	}
 	var exitErr *exec.ExitError
-	if !strings.Contains(string(out), "not enough free space") || !strings.Contains(string(out), "backup") || !strings.Contains(string(out), "aborting") {
+	if !strings.Contains(string(out), "not enough free space") || !strings.Contains(string(out), "aborting deploy before changing anything") {
 		t.Errorf("output missing clear backup abort reason:\n%s", out)
 	}
 	if ok := func() bool {
@@ -130,7 +130,7 @@ exit 99
 	if err == nil {
 		t.Fatalf("expected fallback disk-full failure to abort deploy, output:\n%s", out)
 	}
-	if !strings.Contains(string(out), "predates backup") || !strings.Contains(string(out), "database or disk is full") {
+	if !strings.Contains(string(out), "running container predates backup pruning") || !strings.Contains(string(out), "database or disk is full") {
 		t.Errorf("unexpected output:\n%s", out)
 	}
 	if _, statErr := os.Stat(filepath.Join(root, "waypoint.prev")); !os.IsNotExist(statErr) {
@@ -193,7 +193,7 @@ exit 99
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 		t.Fatalf("err = %v, want exit 1, output:\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "Cannot connect to the Docker daemon") || !strings.Contains(string(out), "running") || !strings.Contains(string(out), "aborting") {
+	if !strings.Contains(string(out), "Cannot connect to the Docker daemon") || !strings.Contains(string(out), "aborting deploy before changing anything") {
 		t.Errorf("output missing the abort reason:\n%s", out)
 	}
 	if _, statErr := os.Stat(filepath.Join(root, "waypoint.prev")); !os.IsNotExist(statErr) {
@@ -215,7 +215,7 @@ func TestRemoteDeployFirstDeploySkipsBackup(t *testing.T) {
 	cmd := exec.Command("bash", script, "deploy", "v0.162.2", "--staged")
 	cmd.Env = os.Environ()
 	out, _ := cmd.CombinedOutput() // the fake docker fails the deploy itself
-	if !strings.Contains(string(out), "skipping") || !strings.Contains(string(out), "deploying v0.162.2") {
+	if !strings.Contains(string(out), "skipping pre-deploy database copy") || !strings.Contains(string(out), "deploying v0.162.2") {
 		t.Errorf("first deploy did not get past the backup step:\n%s", out)
 	}
 	calls, _ := os.ReadFile(callsLog)

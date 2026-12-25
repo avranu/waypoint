@@ -98,20 +98,8 @@ func TestKnowledgeAPI(t *testing.T) {
 	if code != 200 || !strings.Contains(string(b), "Design: #") || !strings.Contains(string(b), "Assess and complete") {
 		t.Errorf("take: %d %s", code, b)
 	}
-	var searchAll core.AllResult
-	if code := agent.json("GET", "/api/v1/search/all?q=board&project=WID", nil, &searchAll); code != 200 {
-		t.Errorf("search all json: %d %+v", code, searchAll)
-	} else {
-		counts := map[string]int{}
-		for _, grp := range searchAll.Groups {
-			counts[grp.Kind] = len(grp.Hits)
-		}
-		if counts["issue"] != 1 || counts["design"] != 1 || counts["glossary"] != 1 {
-			t.Errorf("search all group counts = %v", counts)
-		}
-	}
-	if code, b := agent.do("GET", "/api/v1/search/all?q=board&project=WID&format=text", nil); code != 200 ||
-		!strings.Contains(string(b), "Issues (1)") || !strings.Contains(string(b), "Design notes (1)") || !strings.Contains(string(b), "Glossary (1)") {
+	code, b = agent.do("GET", "/api/v1/search/all?q=board&project=WID&format=text", nil)
+	if code != 200 || !strings.Contains(string(b), "Issues (1)") || !strings.Contains(string(b), "Design notes (1)") || !strings.Contains(string(b), "Glossary (1)") {
 		t.Errorf("search text: %d %s", code, b)
 	}
 	var res core.AllResult

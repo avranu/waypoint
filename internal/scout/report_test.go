@@ -41,10 +41,10 @@ func TestScoutReportFlattensAndFencesModelText(t *testing.T) {
 	if !strings.Contains(md, "``x := `raw` ⏎ y := '`'``") {
 		t.Errorf("quote with backticks should use a longer fence on one line:\n%s", md)
 	}
-	if !strings.Contains(md, "[VERIFY FAILED: no verdict]") || !strings.Contains(md, "0 inconclusive") || !strings.Contains(md, "1 failed") {
+	if !strings.Contains(md, "[VERIFY FAILED: no verdict]") || !strings.Contains(md, "0 inconclusive, 1 failed") {
 		t.Errorf("verify record without a verdict should count and show as failed:\n%s", md)
 	}
-	if !strings.Contains(md, "Checkpoint") || !strings.Contains(md, "disk full") {
+	if !strings.Contains(md, "Checkpoint write failed") {
 		t.Errorf("checkpoint errors should be listed:\n%s", md)
 	}
 }

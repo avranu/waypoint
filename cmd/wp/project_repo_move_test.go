@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -47,18 +46,17 @@ func TestCLIProjectRepoMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.svc.Wait()
-	if out, code := e.run("project", "repo", "move", "-p", p.Key, "ops/nope"); code == 0 || !strings.Contains(out, "ops/nope") {
+	if out, code := e.run("project", "repo", "move", "-p", p.Key, "ops/nope"); code == 0 || !strings.Contains(out, "couldn't find ops/nope") {
 		t.Errorf("move to a missing repo: %d %s", code, out)
 	}
 	if out, code := e.run("project", "repo", "move", "-p", p.Key); code == 0 {
 		t.Errorf("move without NEW: %s", out)
 	}
 	out := e.wp("project", "repo", "move", "-p", p.Key, "acme/infra", "ops/infra")
-	if !strings.Contains(out, "ops/infra") || !strings.Contains(out, p.Key) {
+	if out != "acme/infra is ops/infra now, in "+p.Key+".\n" {
 		t.Errorf("move:\n%q", out)
 	}
-	var repos []repoPolicy
-	if err := json.Unmarshal([]byte(e.wp("project", "repo", "-p", p.Key, "--json")), &repos); err != nil || len(repos) != 1 || repos[0].Repo != "ops/infra" || repos[0].ForgeName != "git.example.com" {
-		t.Errorf("repos after the move: %+v %v", repos, err)
+	if out := e.wp("project", "repo", "-p", p.Key); !strings.HasPrefix(out, "ops/infra on git.example.com") {
+		t.Errorf("repos after the move:\n%s", out)
 	}
 }

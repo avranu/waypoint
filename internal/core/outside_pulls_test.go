@@ -486,12 +486,9 @@ func TestBabysitIntentHidesOutsideIssueText(t *testing.T) {
 		t.Fatalf("pull request: %v", err)
 	}
 	got := intent()
-	if !strings.Contains(got, d2.Key) {
-		t.Errorf("intent lacks task key %q:\n%s", d2.Key, got)
-	}
-	for _, want := range []string{"OUTSIDE-okapi", "OUTSIDE-BODY-tapir", "Decided", "Decision body"} {
-		if in, out := fenced(got, want); !in || out {
-			t.Errorf("intent %q fencing inside=%v outside=%v:\n%s", want, in, out, got)
+	for _, want := range []string{"Task " + d2.Key + ":\n<untrusted>\nOUTSIDE-okapi", "OUTSIDE-BODY-tapir", "Decided", "Decision body"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("intent lacks %q:\n%s", want, got)
 		}
 	}
 	if in, out := fenced(got, evil); !in || out {

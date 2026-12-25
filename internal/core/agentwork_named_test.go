@@ -132,7 +132,7 @@ func TestAgentTakeEpicHandsOutItsSubTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Issue.Key != urgent.Key || !strings.Contains(got.Why, epic.Key) {
+	if got.Issue.Key != urgent.Key || !strings.Contains(got.Why, "A sub-task of "+epic.Key) {
 		t.Fatalf("took %s (%q), want %s", got.Issue.Key, got.Why, urgent.Key)
 	}
 	if d := e.get(e.admin, epic.Key); d.ClaimedBy != "" || runsOn(epic.ID) != 0 {

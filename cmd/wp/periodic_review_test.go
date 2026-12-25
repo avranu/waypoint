@@ -263,7 +263,7 @@ func TestReportHealthCLI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("wp report health failed: code=%d err=%s", code, errb)
 	}
-	if !strings.Contains(out, "Health Snapshot") || !strings.Contains(out, "WP") || !strings.Contains(out, "14d") {
+	if !strings.Contains(out, "# Health Snapshot: WP (window: 14d)") {
 		t.Errorf("unexpected text snapshot output:\n%s", out)
 	}
 

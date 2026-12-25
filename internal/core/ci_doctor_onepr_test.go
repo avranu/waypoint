@@ -99,11 +99,11 @@ func TestDoctorJobFailsWithOnePR(t *testing.T) {
 		t.Fatalf("findings = %+v", d.Findings)
 	}
 	got := d.Findings[i]
-	if got.Repo != repo || got.PR != 272 || !strings.Contains(got.Title, job) || !strings.Contains(got.Title, "#272") || !strings.Contains(got.Title, d.Jobs[0].Tests[0]) {
-		t.Errorf("finding = %+v", got)
+	if want := "Robin/waypoint e2e shard 2 fails only with #272 in it: 62-audits.mjs: the runner gets an audit job (command)"; got.Title != want {
+		t.Errorf("title = %q, want %q", got.Title, want)
 	}
-	if d.Jobs[0].Unreliable || d.Jobs[0].OnePR != 272 || got.Next != `wp ci log --repo Robin/waypoint --run 1695 --job "e2e shard 2"` {
-		t.Errorf("job = %+v, finding = %+v", d.Jobs[0], got)
+	if got.PR != 272 || got.Next != `wp ci log --repo Robin/waypoint --run 1695 --job "e2e shard 2"` || !strings.Contains(got.Detail, "not a flaky job") {
+		t.Errorf("finding = %+v", got)
 	}
 
 	tasks = append(tasks, ActionTask{ID: 16970, RunNumber: 1697, WorkflowID: "ci.yml", Name: job, SHA: "other9", Event: "push", Status: "failure", Started: m(-9), Updated: m(-5)})

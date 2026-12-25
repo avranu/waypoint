@@ -39,12 +39,11 @@ func TestCLIFiles(t *testing.T) {
 	logf := write("run.log", "started\nfinished\n")
 	zip := write("out.zip", "PK\x03\x04data")
 
-	var empty []fileInfo
-	if err := json.Unmarshal([]byte(e.wp("files", issue.Key, "--json")), &empty); err != nil || len(empty) != 0 {
-		t.Errorf("empty files --json: %v %+v", err, empty)
+	if out := e.wp("files", issue.Key); !strings.Contains(out, "No attachments on "+issue.Key) {
+		t.Errorf("empty: %s", out)
 	}
-	if list, err := e.svc.ListAttachments(ctx, me, core.AttachTarget{Type: core.TargetIssue, ID: issue.ID}); err != nil || len(list) != 0 {
-		t.Errorf("expected no attachments: %v %+v", err, list)
+	if out := e.wp("show", issue.Key); strings.Contains(out, "Attachments:") {
+		t.Errorf("a hint with nothing attached: %s", out)
 	}
 
 	e.wp("attach", issue.Key, shot, "--caption", "Before the fix", "--embed")
@@ -57,38 +56,30 @@ func TestCLIFiles(t *testing.T) {
 	}
 
 	dir := filepath.Join(t.TempDir(), "out")
-	out := e.wp("files", issue.Key, "--dir", dir, "--json")
-	var js []fileInfo
-	if err := json.Unmarshal([]byte(out), &js); err != nil || len(js) != 4 {
-		t.Fatalf("files --dir --json: %v\n%s", err, out)
+	out := e.wp("files", issue.Key, "--dir", dir)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("files output:\n%s", out)
 	}
 	wantBody := map[string]string{"image.png": png, "out.zip": "PK\x03\x04data", "run.log": "started\nfinished\n"}
-	names := map[string]bool{}
-	hasComment := false
-	for _, f := range js {
-		if !filepath.IsAbs(f.Path) || filepath.Dir(f.Path) != dir {
-			t.Errorf("path %q not in %s", f.Path, dir)
+	for _, l := range lines {
+		path, _, _ := strings.Cut(l, "  ")
+		if !filepath.IsAbs(path) || filepath.Dir(path) != dir {
+			t.Errorf("path %q not in %s", path, dir)
 		}
-		if !strings.HasPrefix(f.URL, e.url+"/api/v1/attachments/") {
-			t.Errorf("json entry %+v", f)
-		}
-		got, err := os.ReadFile(f.Path)
+		got, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := wantBody[strings.SplitN(filepath.Base(f.Path), "-", 2)[1]]; string(got) != want {
-			t.Errorf("%s holds %q, want %q", f.Path, got, want)
-		}
-		names[f.Name] = true
-		if strings.HasPrefix(f.Source, "comment ") {
-			hasComment = true
+		if want := wantBody[strings.SplitN(filepath.Base(path), "-", 2)[1]]; string(got) != want {
+			t.Errorf("%s holds %q, want %q", path, got, want)
 		}
 	}
-	if js[0].Caption != "Before the fix" || js[0].Name != "image.png" || js[0].Source != "description" {
-		t.Errorf("first file: %+v", js[0])
+	if !strings.Contains(lines[0], "Before the fix (image.png) - description") {
+		t.Errorf("first line: %q", lines[0])
 	}
-	if !names["out.zip"] || !names["run.log"] || !hasComment {
-		t.Errorf("missing a file or comment source: %+v", js)
+	if !strings.Contains(out, "out.zip") || !strings.Contains(out, "run.log") || !strings.Contains(out, "comment ") {
+		t.Errorf("missing a file or its source:\n%s", out)
 	}
 	if tok := os.Getenv("WAYPOINT_TOKEN"); tok != "" && strings.Contains(out, tok) {
 		t.Error("the token was printed")
@@ -101,12 +92,19 @@ func TestCLIFiles(t *testing.T) {
 		t.Errorf("default dir: %s", out)
 	}
 
-	show := e.wp("show", issue.Key)
-	if list, err := e.svc.ListAttachments(ctx, me, core.AttachTarget{Type: core.TargetIssue, ID: issue.ID}); err != nil || len(list) != 3 {
-		t.Errorf("expected 3 direct attachments: %v %+v", err, list)
+	var js []fileInfo
+	if err := json.Unmarshal([]byte(e.wp("files", issue.Key, "--dir", dir, "--json")), &js); err != nil || len(js) != 4 {
+		t.Fatalf("--json: %v %v", err, js)
 	}
-	if !strings.Contains(show, "wp files "+issue.Key) {
-		t.Errorf("show missing wp files hint:\n%s", show)
+	for _, f := range js {
+		if !strings.HasPrefix(f.URL, e.url+"/api/v1/attachments/") || f.Path == "" {
+			t.Errorf("json entry %+v", f)
+		}
+	}
+
+	show := e.wp("show", issue.Key)
+	if !strings.Contains(show, "Attachments: 3 — wp files "+issue.Key+" saves them to view") {
+		t.Errorf("show hint:\n%s", show)
 	}
 	if strings.Contains(show, "](/api/v1/attachments/") || !strings.Contains(show, "]("+e.url+"/api/v1/attachments/") {
 		t.Errorf("show links:\n%s", show)

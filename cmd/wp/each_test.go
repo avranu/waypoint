@@ -63,17 +63,14 @@ func TestSeveralTargets(t *testing.T) {
 			t.Errorf("show lacks %q:\n%s", want, out)
 		}
 	}
-	s.wp("edit", k+"-1", k+"-2", "--priority", "low")
-	for _, key := range []string{k + "-1", k + "-2"} {
-		if d, err := s.svc.GetIssue(ctx, s.me, key); err != nil || d.Priority != 1 {
-			t.Errorf("edit %s: priority=%v err=%v, want 1", key, d, err)
-		}
+	if out = s.wp("edit", k+"-1", k+"-2", "--priority", "low"); strings.Count(out, "Updated") != 2 {
+		t.Errorf("edit: %s", out)
 	}
 	if out, code := s.run("edit", k+"-1", k+"-2", "--title", "Same"); code != 2 {
 		t.Errorf("one title for two issues: %d %s", code, out)
 	}
 	out, code := s.run("mv", k+"-1", k+"-99", k+"-3", "done")
-	if code != 1 || !strings.Contains(out, k+"-99") {
+	if code != 1 || strings.Count(out, "Moved") != 2 || !strings.Contains(out, k+"-99") {
 		t.Errorf("mv with a missing key: %d %s", code, out)
 	}
 	for _, key := range []string{k + "-1", k + "-3"} {
@@ -89,10 +86,8 @@ func TestSeveralTargets(t *testing.T) {
 	if out = s.wp("request", "show", "1", "2"); !strings.Contains(out, "One?") || !strings.Contains(out, "Two?") {
 		t.Errorf("request show 1 2: %s", out)
 	}
-	s.wp("request", "withdraw", "R-1,", "3")
-	withdrawn, err := s.svc.ListRequests(ctx, s.me, core.RequestQuery{State: core.RequestWithdrawn})
-	if err != nil || len(withdrawn.Requests) != 2 {
-		t.Errorf("withdrawn: %+v err=%v, want 2", withdrawn, err)
+	if out = s.wp("request", "withdraw", "R-1,", "3"); strings.Count(out, "Withdrew") != 2 {
+		t.Errorf("withdraw: %s", out)
 	}
 	page, _ := s.svc.ListRequests(ctx, s.me, core.RequestQuery{State: "open"})
 	if len(page.Requests) != 1 || page.Requests[0].Title != "Two?" {
@@ -156,10 +151,8 @@ func TestRequestRejectsMalformedCodesBeforeMutating(t *testing.T) {
 
 	// Valid multi-target and flagged calls still work.
 	s.asHuman()
-	s.wp("request", "deny", "R-3", "-m", "option 2")
-	denied, err := s.svc.ListRequests(ctx, s.me, core.RequestQuery{State: core.RequestDenied})
-	if err != nil || len(denied.Requests) != 1 || denied.Requests[0].Code != "R-3" {
-		t.Errorf("after valid deny R-3: denied=%+v err=%v", denied, err)
+	if out := s.wp("request", "deny", "R-3", "-m", "option 2"); !strings.Contains(out, "R-3 is now denied") {
+		t.Errorf("valid deny with -m: %s", out)
 	}
 	page, _ := s.svc.ListRequests(ctx, s.me, core.RequestQuery{State: "open"})
 	if len(page.Requests) != 2 {

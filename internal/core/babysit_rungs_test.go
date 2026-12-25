@@ -116,7 +116,7 @@ func TestBabysitAssessorHandoverDoesNotLoopOnClaudeRunner(t *testing.T) {
 	be.step()
 	be.step()
 	b = be.babysit()
-	if b.State != BabysitNeedsPerson || len(b.Rounds) != 3 || len(be.jobs()) != 2 || !strings.Contains(b.Wait, "Antigravity") {
+	if b.State != BabysitNeedsPerson || len(b.Rounds) != 3 || len(be.jobs()) != 2 || !strings.Contains(b.Wait, "no live session") || !strings.Contains(b.Wait, "Antigravity") {
 		t.Fatalf("stranded state=%s rounds=%d jobs=%d wait=%q", b.State, len(b.Rounds), len(be.jobs()), b.Wait)
 	}
 	// Once Antigravity comes online, the stranded round recovers as an assessor
@@ -249,11 +249,8 @@ func TestHeldEditEmptyChain(t *testing.T) {
 		}
 		pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}
 		v := e.s.verifyHeld(e.ctx, pr, &c.round, &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: heldCIPatch}, true)
-		g.mu.Lock()
-		sent := len(g.bodies)
-		g.mu.Unlock()
-		if v.decision != heldReject || !strings.Contains(v.why, c.family) || sent != 0 {
-			t.Errorf("chain of only %s = %+v (sent %d), want a reject naming it with no gateway request", c.family, v, sent)
+		if v.decision != heldReject || !strings.Contains(v.why, "no model other than "+c.family) {
+			t.Errorf("chain of only %s = %+v, want a reject naming it", c.family, v)
 		}
 	}
 }

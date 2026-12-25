@@ -34,7 +34,7 @@ func TestRefreshKeepsKnownSignIn(t *testing.T) {
 	if c := p.clis[0]; c.SignedIn == nil || *c.SignedIn || !p.clisDirty {
 		t.Fatalf("signed out wasn't reported: %+v", c)
 	}
-	if out := p.c.out.(*bytes.Buffer).String(); !strings.Contains(out, "claude") || !strings.Contains(out, "signed out") || !strings.Contains(out, "Not logged in") {
+	if out := p.c.out.(*bytes.Buffer).String(); !strings.Contains(out, "claude: signed out (was signed in): Not logged in") {
 		t.Errorf("logged %q", out)
 	}
 }

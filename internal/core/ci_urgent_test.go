@@ -34,7 +34,7 @@ func TestTaskTagMakesPRUrgent(t *testing.T) {
 	if len(created) != 1 || !slices.Equal(created[0].Labels, []string{CIUrgentLabel}) || len(ops) != 0 {
 		t.Errorf("first run isn't on the lane: created %+v label ops %v", created, ops)
 	}
-	if !res.Pull.Urgent || !strings.Contains(res.Notice, tagged.Key) || !strings.Contains(res.Notice, CIUrgentLabel) || !strings.Contains(res.Notice, "--off") {
+	if !res.Pull.Urgent || !strings.Contains(res.Notice, tagged.Key+" is tagged ci-urgent") || !strings.Contains(res.Notice, "--off") {
 		t.Errorf("tagged task: urgent=%v notice %q", res.Pull.Urgent, res.Notice)
 	}
 

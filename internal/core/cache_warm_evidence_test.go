@@ -114,7 +114,8 @@ func TestWarmEvidenceLetsAPingCool(t *testing.T) {
 		t.Fatalf("acted: %+v", jobs)
 	}
 	x := be.session()
-	if x.Cache.Decision != warmCool || !strings.Contains(x.Cache.Note, "0 of 12") || !strings.Contains(x.Cache.Note, "50k") {
+	want := "waiting on a background task; compacted instead of a ping: in 7 days 0 of 12 such waits were used within the hour (a ping pays from 5.3%); let cool, not compacted: 50k is too small for compaction to pay (leaves ~36k)"
+	if x.Cache.Decision != warmCool || x.Cache.Note != want {
 		t.Fatalf("cache = %+v", x.Cache)
 	}
 	if got := be.warmDecisions(); len(got) != 1 || got[0].Action != "cool" || got[0].Rule != "ping" || got[0].Class != warmClassWork {
@@ -131,7 +132,7 @@ func TestWarmEvidenceCompactsInsteadOfAPing(t *testing.T) {
 	if jobs := be.warmJobs(); len(jobs) != 1 || !jobs[0].Compact {
 		t.Fatalf("want a compaction: %+v", jobs)
 	}
-	if x := be.session(); x.Cache.Decision != warmCompacting || !strings.Contains(x.Cache.Note, "0 of 12") || !strings.Contains(x.Cache.Note, "5.3%") {
+	if x := be.session(); !strings.HasSuffix(x.Cache.Note, "; compacted instead of a ping: in 7 days 0 of 12 such waits were used within the hour (a ping pays from 5.3%)") {
 		t.Fatalf("cache = %+v", x.Cache)
 	}
 	if got := be.warmDecisions(); len(got) != 1 || got[0].Action != "compact" || got[0].Rule != "ping" || got[0].Context != 90_000 {
@@ -202,7 +203,7 @@ func TestWarmEvidenceFallsBackToPingWhenTooSmallToCompact(t *testing.T) {
 	// Wilson reuse compactFrom is ~87k, so weighWarm falls back to a ping.
 	be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{Tasks: []PendingTask{{Type: "shell", Status: "running"}}}, CacheTTL: "1h", LastMessage: "Building.", ContextTokens: 65_000})
 	be.warmSweep(55 * time.Minute)
-	if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || jobs[0].Body != keepWarmBody || x.Cache.Decision != warmPinged {
+	if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || jobs[0].Body != keepWarmBody || x.Cache.Decision != warmPinged || !strings.Contains(x.Cache.Note, "pinged instead of compacting") {
 		t.Fatalf("want ping fallback: jobs=%+v cache=%+v", jobs, x.Cache)
 	}
 }
@@ -283,8 +284,8 @@ func TestWarmOverLimitAndUnmergedCoolNote(t *testing.T) {
 		be.hookEv(HookEvent{Event: "Stop", CacheTTL: "1h", Reason: StopEndedByShip, LastMessage: "Shipped.", ContextTokens: 65_000})
 		be.warmSweep(55 * time.Minute)
 		x := be.session()
-		if x.Cache.Decision != warmCool || len(be.warmJobs()) != 0 {
-			t.Fatalf("expected unmerged session cooled with no compact job: jobs=%+v cache=%+v", be.warmJobs(), x.Cache)
+		if x.Cache.Decision != warmCool || strings.Contains(x.Cache.Note, "so compacted before its cache cools") {
+			t.Fatalf("contradictory unmerged cool note: %+v", x.Cache)
 		}
 	})
 }

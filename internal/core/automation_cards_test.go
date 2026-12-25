@@ -97,7 +97,7 @@ func TestAgentActivityAndTheDigestCard(t *testing.T) {
 	ns, _, _ := e.s.ListNotifications(e.ctx, e.admin, false, 10)
 	var told bool
 	for _, n := range ns {
-		told = told || (strings.Contains(n.Title, "Agents") && strings.Contains(n.Title, "Digest") && n.Body == "One task done.")
+		told = told || (strings.HasPrefix(n.Title, "Agents: yesterday in Digest") && n.Body == "One task done.")
 	}
 	if !told {
 		t.Errorf("notifications = %+v", ns)

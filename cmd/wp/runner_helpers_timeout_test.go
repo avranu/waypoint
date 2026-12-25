@@ -86,7 +86,7 @@ exec sleep 30
 		t.Errorf("timeout error %v does not wrap errHelperTimedOut", err)
 	}
 	msg := err.Error()
-	for _, want := range []string{"2 turns", "2 tool calls", "Read internal/catalog/breaker.go"} {
+	for _, want := range []string{"time limit", "2 turns", "2 tool calls", "Read internal/catalog/breaker.go"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("timeout error %q missing diagnostic %q", msg, want)
 		}
@@ -140,6 +140,12 @@ func TestHelperTraceDeduplicatesStreamChunksAndHandlesEmptyID(t *testing.T) {
 	tr.observe([]byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"Glob","input":{"pattern":"*.go"}}]}}`))
 	if tr.turns != 2 || tr.toolCalls != 3 || tr.lastTool != "Glob *.go" {
 		t.Errorf("trace = turns:%d toolCalls:%d lastTool:%q, want 2, 3, %q", tr.turns, tr.toolCalls, tr.lastTool, "Glob *.go")
+	}
+	got := tr.summary()
+	for _, want := range []string{"2 turns", "3 tool calls", "last: Glob *.go"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("trace summary = %q, want %q", got, want)
+		}
 	}
 }
 

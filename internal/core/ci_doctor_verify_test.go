@@ -183,10 +183,10 @@ func TestCIDoctorVerifyAuditHolds(t *testing.T) {
 		t.Fatalf("audit_hold_slow findings = %d (%+v), want 3 (#81, #84, #85)", len(slow), slow)
 	}
 	fs, fr, fp := slow[0], slow[1], slow[2]
-	if fp.PR != 85 || !strings.Contains(fp.Detail, "pass 2") || !strings.Contains(fp.Detail, "1 ended") || strings.Contains(fp.Detail, "waiting on retry") {
+	if fp.PR != 85 || !strings.Contains(fp.Detail, "on pass 2 of its chain: 1 ended without an answer") || strings.Contains(fp.Detail, "waiting on retry") {
 		t.Errorf("second-pass slow finding = %+v, want #85 audit #%d on pass 2 with 1 ended", fp, secondPassID)
 	}
-	if fr.PR != 84 || !strings.Contains(fr.Detail, "retry 2") || !strings.Contains(fr.Detail, "20m") || !strings.Contains(fr.Title, fmt.Sprintf("#%d", retryingID)) {
+	if fr.PR != 84 || !strings.Contains(fr.Detail, "waiting on retry 2, scheduled in 20m") || !strings.Contains(fr.Title, fmt.Sprintf("#%d", retryingID)) {
 		t.Errorf("retrying slow finding = %+v, want #84 audit #%d noting retry 2 in 20m", fr, retryingID)
 	}
 	if fs.Level != "warn" || fs.Repo != "me/app" || fs.PR != 81 {

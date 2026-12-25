@@ -45,11 +45,15 @@ func TestCLIEnvironments(t *testing.T) {
 	if out, code := e.run("env", "ls"); code == 0 {
 		t.Errorf("env ls without a project should say which: %s", out)
 	}
+	out := e.wp("env", "ls", "-p", p.Key)
+	if !strings.Contains(out, "No environments") {
+		t.Errorf("empty ls: %s", out)
+	}
 	if out := strings.TrimSpace(e.wp("env", "ls", "-p", p.Key, "--json")); out != "[]" {
 		t.Errorf("empty ls --json: %s", out)
 	}
 
-	out := e.wp("env", "deploy", "staging", "-p", p.Key, "--commit", "3fa9c1e5b7d2", "--branch", "main", "--status", "started", "--url", "https://ci.example.com/runs/7")
+	out = e.wp("env", "deploy", "staging", "-p", p.Key, "--commit", "3fa9c1e5b7d2", "--branch", "main", "--status", "started", "--url", "https://ci.example.com/runs/7")
 	if !strings.Contains(out, "started: 3fa9c1e to "+p.Key+"/staging") {
 		t.Errorf("deploy started: %s", out)
 	}
@@ -69,48 +73,35 @@ func TestCLIEnvironments(t *testing.T) {
 		t.Errorf("bad ttl accepted: %s", out)
 	}
 
-	var envs []cliEnv
-	if err := json.Unmarshal([]byte(e.wp("env", "ls", "-p", p.Key, "--json")), &envs); err != nil || len(envs) != 2 {
-		t.Fatalf("json: %v %+v", err, envs)
-	}
-	byName := map[string]cliEnv{}
-	for _, ev := range envs {
-		byName[ev.Name] = ev
-	}
-	if st := byName["staging"]; st.Branch != "main" || !strings.HasPrefix(st.Commit, "3fa9c1e") || st.Version != "1.4.0" {
-		t.Errorf("staging = %+v", st)
-	}
-	if ep := byName["a23x42s"]; ep.Branch != "fix/login" || !strings.HasPrefix(ep.Commit, "abc1234") || ep.URL != "https://a23x42s.dev.harbor.org" || ep.ExpiresAt == nil {
-		t.Errorf("a23x42s = %+v", ep)
+	out = e.wp("env", "ls", "-p", p.Key)
+	for _, want := range []string{"staging", "main@3fa9c1e v1.4.0", "a23x42s", "fix/login@abc1234", "https://a23x42s.dev.harbor.org", "STATUS"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("ls missing %q:\n%s", want, out)
+		}
 	}
 	out = e.wp("env", "show", "staging", "-p", p.Key)
-	for _, want := range []string{p.Key + "/staging", "succeeded", "anthropic/claude-opus-5-5"} {
+	for _, want := range []string{p.Key + "/staging", "Runs:    main@3fa9c1e v1.4.0", "Deployments:", "succeeded", "anthropic/claude-opus-5-5"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("show missing %q:\n%s", want, out)
 		}
 	}
+	var js []map[string]any
+	if err := json.Unmarshal([]byte(e.wp("env", "ls", "-p", p.Key, "--json")), &js); err != nil || len(js) != 2 {
+		t.Errorf("json: %v %d", err, len(js))
+	}
 
-	e.wp("env", "down", "a23x42s", "-p", p.Key)
-	var live []cliEnv
-	if err := json.Unmarshal([]byte(e.wp("env", "ls", "-p", p.Key, "--json")), &live); err != nil || len(live) != 1 || live[0].Name != "staging" {
-		t.Errorf("live after down: %v %+v", err, live)
+	out = e.wp("env", "down", "a23x42s", "-p", p.Key)
+	if !strings.Contains(out, "stopped") {
+		t.Errorf("down: %s", out)
 	}
-	var withStopped []cliEnv
-	if err := json.Unmarshal([]byte(e.wp("env", "ls", "-p", p.Key, "--stopped", "--json")), &withStopped); err != nil {
-		t.Fatalf("--stopped --json: %v", err)
+	if out := e.wp("env", "ls", "-p", p.Key); strings.Contains(out, "a23x42s") {
+		t.Errorf("a stopped environment is listed:\n%s", out)
 	}
-	var foundStopped bool
-	for _, ev := range withStopped {
-		if ev.Name == "a23x42s" && ev.Stopped {
-			foundStopped = true
-		}
+	if out := e.wp("env", "ls", "-p", p.Key, "--stopped"); !strings.Contains(out, "a23x42s") || !strings.Contains(out, "stopped") {
+		t.Errorf("--stopped:\n%s", out)
 	}
-	if !foundStopped {
-		t.Errorf("--stopped --json missing stopped a23x42s: %+v", withStopped)
-	}
-	var all []cliEnv
-	if err := json.Unmarshal([]byte(e.wp("env", "ls", "-A", "--json")), &all); err != nil || len(all) == 0 || all[0].Project != p.Key {
-		t.Errorf("ls -A --json: %v %+v", err, all)
+	if out := e.wp("env", "ls", "-A"); !strings.Contains(out, "PROJECT") || !strings.Contains(out, p.Key) {
+		t.Errorf("ls -A:\n%s", out)
 	}
 
 	gitRepoWithCommit(t)

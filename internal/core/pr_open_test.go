@@ -471,7 +471,7 @@ func stackedPairWith(t *testing.T, state string, arm bool) (se *shipEnv, parent,
 // its review. The parent's merge moves it onto the parent's base, still
 // armed, same head and reviews, and it is held no longer.
 func TestStackedChildWaitsForParent(t *testing.T) {
-	se, _, _ := stackedPair(t)
+	se, parent, _ := stackedPair(t)
 	before := se.pr(6)
 	for range 2 {
 		se.poll()
@@ -520,9 +520,8 @@ func TestStackedChildWaitsForParent(t *testing.T) {
 	if !slices.Equal(se.sg.baseEdits, []string{"6:main"}) {
 		t.Errorf("base edits %v", se.sg.baseEdits)
 	}
-	var n int
-	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT count(*) FROM audit_log WHERE action = 'pr.edit' AND target_id = ?`, c.ID).Scan(&n); err != nil || n != 1 {
-		t.Errorf("%d audit entries for the move (err=%v)", n, err)
+	if n := se.auditCount("pr.edit", "moved the base from "+parent.HeadRef+" to main of"); n != 1 {
+		t.Errorf("%d audit entries for the move", n)
 	}
 }
 

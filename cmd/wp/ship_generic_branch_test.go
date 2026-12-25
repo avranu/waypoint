@@ -113,21 +113,8 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		}
 		return wp("pr", "show", strconv.Itoa(n))
 	}
-	statusOf := func(key string) string {
-		t.Helper()
-		var d struct {
-			Status struct {
-				Name string `json:"name"`
-			} `json:"status"`
-		}
-		raw := wp("show", key, "--json")
-		if err := json.Unmarshal([]byte(raw), &d); err != nil {
-			t.Fatalf("wp show %s --json: %v\n%s", key, err, raw)
-		}
-		return d.Status.Name
-	}
-	inReview := func(key string) bool { return statusOf(key) == "In Review" }
-	isDone := func(key string) bool { return statusOf(key) == "Done" }
+	inReview := func(key string) bool { return strings.Contains(wp("show", key), "[In Review]") }
+	isDone := func(key string) bool { return strings.Contains(wp("show", key), "[Done]") }
 	openedSince := func(before int) int { return len(fg.created) - before }
 	hasHeldEntry := func(branch string) bool {
 		var st struct {

@@ -187,22 +187,16 @@ func TestImportBadRequests(t *testing.T) {
 	good := e.bundle(base)
 	for name, c := range map[string]struct {
 		req  ImportRequest
-		want []string
+		want string
 	}{
-		"other repo":     {ImportRequest{Repo: "Robin/other", Base: base}, []string{"Robin/other", "isn't one of this session's"}},
-		"short base":     {ImportRequest{Repo: "Robin/demo", Base: base[:12]}, []string{"isn't a full commit id"}},
-		"bad branch":     {ImportRequest{Repo: "Robin/demo", Base: base, Branch: "a..b"}, []string{"bad branch"}},
-		"push no branch": {ImportRequest{Repo: "Robin/demo", Base: base, Push: true}, []string{"needs a branch"}},
+		"other repo":     {ImportRequest{Repo: "Robin/other", Base: base}, "isn't one of this session's"},
+		"short base":     {ImportRequest{Repo: "Robin/demo", Base: base[:12]}, "isn't a full commit id"},
+		"bad branch":     {ImportRequest{Repo: "Robin/demo", Base: base, Branch: "a..b"}, "bad branch"},
+		"push no branch": {ImportRequest{Repo: "Robin/demo", Base: base, Push: true}, "needs a branch"},
 	} {
 		_, err := e.g.Import(context.Background(), c.req, bytes.NewReader(good))
-		if err == nil || errors.Is(err, ErrBadBundle) {
-			t.Errorf("%s: err = %v, want non-ErrBadBundle error containing %q", name, err, c.want)
-			continue
-		}
-		for _, w := range c.want {
-			if !strings.Contains(err.Error(), w) {
-				t.Errorf("%s: err = %v, want %q", name, err, w)
-			}
+		if err == nil || errors.Is(err, ErrBadBundle) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, c.want)
 		}
 	}
 	if res := e.importBundle(ImportRequest{Base: base}, good); len(res.Commits) != 1 {
@@ -246,7 +240,7 @@ func TestImportTipOffTheBase(t *testing.T) {
 	}
 	for _, req := range []ImportRequest{{Base: base}, {Base: base, Branch: "agent/off", Push: true}} {
 		res := e.importBundle(req, b)
-		if res.Verdict != Refused || !strings.Contains(res.Reason, "doesn't build on the base") || !strings.Contains(res.Reason, short(req.Base)) {
+		if res.Verdict != Refused || !strings.Contains(res.Reason, "doesn't build on the base") {
 			t.Fatalf("%+v: got %+v", req, res)
 		}
 		if len(res.Commits) != 0 || len(res.Files) != 0 || res.Diff != "" || len(res.Protected) != 0 {

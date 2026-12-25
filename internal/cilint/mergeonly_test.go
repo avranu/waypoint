@@ -337,70 +337,70 @@ func TestMergeOnlyStep(t *testing.T) {
 		name  string
 		setup func(t *testing.T, r *fakeRepo) result
 		want  string
-		log   []string
+		log   string
 	}{
 		{"a clean merge of the base over passed checks", func(t *testing.T, r *fakeRepo) result {
 			return merged(t, r, green(false), nil)
-		}, "true", []string{"::notice", "skip"}},
+		}, "true", "the checks skip"},
 		{"the first parent's passed statuses were posted with no Actions run behind them", func(t *testing.T, r *fakeRepo) result {
 			res := merged(t, r, green(false), nil)
 			res.runs = map[int]fakeRun{}
 			return res
-		}, "false", []string{"no run 1", "ci.yml"}},
+		}, "false", "Actions has no run 1 of ci.yml"},
 		{"the first parent's statuses point at a run on another commit", func(t *testing.T, r *fakeRepo) result {
 			res := merged(t, r, green(false), nil)
 			res.runs = map[int]fakeRun{1: passedRun(r.p2)}
 			return res
-		}, "false", []string{"no run 1", "ci.yml"}},
+		}, "false", "Actions has no run 1 of ci.yml"},
 		{"the first parent's backend status says success over a failed job", func(t *testing.T, r *fakeRepo) result {
 			res := merged(t, r, green(false), nil)
 			run := passedRun(r.p1)
 			run.jobs["backend"] = "failure"
 			res.runs = map[int]fakeRun{1: run}
 			return res
-		}, "false", []string{"backend", "run 1", "failure"}},
+		}, "false", "its job in run 1 is failure"},
 		{"the first parent was a skipped run and not a merge", func(t *testing.T, r *fakeRepo) result {
 			return merged(t, r, green(true), nil)
-		}, "false", []string{"no real checks"}},
+		}, "false", "no real checks and"},
 		{"a real failure, then a later draft run's skipped successes over it", func(t *testing.T, r *fakeRepo) result {
 			return merged(t, r, append(slices.Clone(failed), skippedRun(8)...), nil)
-		}, "false", []string{"not all passed"}},
+		}, "false", "have not all passed"},
 		{"a chain of two skipped merges over a root that passed", func(t *testing.T, r *fakeRepo) result {
 			return chain(t, r, 2, green(false))
-		}, "true", []string{"2 merge-only"}},
+		}, "true", "back 2 merge-only"},
 		{"a chain of two skipped merges over a root that failed", func(t *testing.T, r *fakeRepo) result {
 			return chain(t, r, 2, failed)
-		}, "false", []string{"not all passed"}},
+		}, "false", "have not all passed"},
 		{"a chain of skipped merges over a root that never ran", func(t *testing.T, r *fakeRepo) result {
 			return chain(t, r, 2, nil)
-		}, "false", []string{"no real checks"}},
+		}, "false", "no real checks and"},
 		{"a chain longer than 10", func(t *testing.T, r *fakeRepo) result {
 			return chain(t, r, 11, green(false))
-		}, "false", []string{"10 merge-only"}},
+		}, "false", "10 merge-only commits"},
 		{"the merge commit changed a file itself", func(t *testing.T, r *fakeRepo) result {
 			return merged(t, r, green(false), func() { write(t, r.work, "b.txt", "feature, edited in the merge\n") })
-		}, "false", []string{"merge commit", "changed"}},
+		}, "false", "changed something itself"},
 		{"the first parent's checks failed", func(t *testing.T, r *fakeRepo) result {
 			return merged(t, r, failed, nil)
-		}, "false", []string{"not all passed"}},
+		}, "false", "have not all passed"},
 		{"the first parent's checks are still running", func(t *testing.T, r *fakeRepo) result {
 			l := green(false)
 			l = append(l, map[string]any{"id": 9, "context": "ci / backend (pull_request)", "status": "pending", "target_url": "/actions/runs/1/jobs/1"})
 			return merged(t, r, l, nil)
-		}, "false", []string{"not all passed"}},
+		}, "false", "have not all passed"},
 		{"the first parent never ran its checks", func(t *testing.T, r *fakeRepo) result {
 			return merged(t, r, nil, nil)
-		}, "false", []string{"no real checks"}},
+		}, "false", "no real checks and"},
 		{"the first parent has no lint status", func(t *testing.T, r *fakeRepo) result {
 			return merged(t, r, green(false)[:2], nil)
-		}, "false", []string{"not all passed"}},
+		}, "false", "have not all passed"},
 		{"the head is not a merge, and the origin is never read", func(t *testing.T, r *fakeRepo) result {
 			r.push(t, r.p1)
 			if err := os.RemoveAll(r.bare); err != nil {
 				t.Fatal(err)
 			}
 			return result{r.p1, map[string][]map[string]any{r.p1: green(false)}, nil}
-		}, "false", []string{"1 parent", "merge"}},
+		}, "false", "not the two of a merge"},
 		{"the second parent is a branch commit, not on the base", func(t *testing.T, r *fakeRepo) result {
 			git(t, r.work, "checkout", "-q", "-b", "other", r.p2)
 			write(t, r.work, "c.txt", "other\n")
@@ -410,19 +410,19 @@ func TestMergeOnlyStep(t *testing.T) {
 			h := r.mergeInto(t, r.p1, other, nil)
 			r.push(t, h)
 			return result{h, map[string][]map[string]any{r.p1: green(false)}, nil}
-		}, "false", []string{"not on main"}},
+		}, "false", "is not on main"},
 		{"the pull request moved on", func(t *testing.T, r *fakeRepo) result {
 			res := merged(t, r, green(false), nil)
 			r.push(t, r.p1)
 			return res
-		}, "false", []string{"moved on"}},
+		}, "false", "has moved on"},
 		{"the origin can't be read", func(t *testing.T, r *fakeRepo) result {
 			res := merged(t, r, green(false), nil)
 			if err := os.RemoveAll(r.bare); err != nil {
 				t.Fatal(err)
 			}
 			return res
-		}, "false", []string{"fetch", "failed"}},
+		}, "false", "fetching the base and the head failed"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -436,13 +436,8 @@ func TestMergeOnlyStep(t *testing.T) {
 			srv := forgeServer(t, r, res.statuses, runs)
 			got, log := runStep(t, script, r, res.head, srv)
 			t.Logf("%s", log)
-			if got != c.want {
-				t.Errorf("tested = %q, want %q", got, c.want)
-			}
-			for _, want := range c.log {
-				if !strings.Contains(log, want) {
-					t.Errorf("log missing %q:\n%s", want, log)
-				}
+			if got != c.want || !strings.Contains(log, c.log) {
+				t.Errorf("tested = %q, want %q, with %q in the log", got, c.want, c.log)
 			}
 		})
 	}

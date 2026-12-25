@@ -21,9 +21,8 @@ func TestReviewStatsText(t *testing.T) {
 			Posted: core.Judged{False: 1, Unjudged: 1, Precision: f(0), Low: f(0.025), High: f(0.776)}, DropAccuracy: f(1), DropLow: f(0.224), DropHigh: f(0.975), Runs: 4, Tokens: 900}},
 	}
 	out := reviewStatsText(st)
-	for _, want := range []string{"WP", "90 days", "gpt-oss-120b", "groq", "ollama-eshu", "diff", "abc123def456",
-		"8 useful", "2 false", "5 unjudged", "80%", "53–92%",
-		"1,234,567", "154,321", "glm-5", "zai", "dropped 3", "100%", "22–98%", "no verifier"} {
+	for _, want := range []string{"WP, last 90 days", "gpt-oss-120b (groq, ollama-eshu) · diff · abc123def456", "8 useful, 2 false, 5 unjudged: precision 80% (53–92%)",
+		"1,234,567 tokens, 154,321 per useful finding", "glm-5 (zai)", "dropped 3, 2 posted anyway", "drops right 100% (22–98%)", "no verifier"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}

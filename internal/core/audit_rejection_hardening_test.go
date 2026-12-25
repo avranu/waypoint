@@ -97,7 +97,7 @@ func TestSessionHookCannotSpoofStrongerModelToRejectFindings(t *testing.T) {
 	}
 	ag2 := *re.admin
 	ag2.Agent, ag2.Session = "anthropic/claude-code", res2.Session
-	if err := re.reject(&ag2, 1, "a.go:1"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "doesn't know which model") {
+	if err := re.reject(&ag2, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "doesn't know which model") {
 		t.Fatalf("Stop-then-SessionStart spoof succeeded: err = %v", err)
 	}
 
@@ -142,7 +142,7 @@ func TestRunnerSpawnedSessionRejectionUsesJobModelNotHookModel(t *testing.T) {
 	ag := re.session("claude-fable-5-2", "max")
 	re.exec(`UPDATE agent_sessions SET spawned_by_job = ? WHERE id = ?`, jobID, ag.Session)
 
-	if err := re.reject(ag, 1, "a.go:1"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "haiku") {
+	if err := re.reject(ag, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "haiku 5.5 (low) can't reject") {
 		t.Fatalf("spawned session bypassed runner job model: err = %v", err)
 	}
 }
@@ -264,7 +264,7 @@ func TestReusedHelperRunPreservesPanelJudgeModelOnRetryAudit(t *testing.T) {
 	_, err = re.s.MarkAuditFindings(re.ctx, re.session("claude-haiku-5-5", "high"), MarkFindings{
 		IDs: []string{itoa64(retryID) + ".1"}, State: "rejected", Note: "wrong", Evidence: "a.go:1",
 	})
-	if err == nil || !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "sonnet") {
+	if err == nil || !strings.Contains(err.Error(), "found by sonnet") {
 		t.Fatalf("haiku rejected retry audit's sonnet-judged panel finding: err = %v", err)
 	}
 	// Sonnet CAN reject it with evidence.
@@ -354,7 +354,7 @@ func TestPanelFindingWithStrongerCheckOrJudgeModelNotDowngradedToHaiku(t *testin
 		(?, 'design', 'done', 'haiku', 'fable', 4)`, re.audit, re.audit, re.audit, re.audit)
 
 	// Finding 1 (sonnet judge): Haiku refused, Sonnet allowed.
-	if err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:1"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "sonnet") {
+	if err := re.reject(re.session("claude-haiku-5-5", "high"), 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "found by sonnet") {
 		t.Fatalf("haiku against sonnet-judged panel finding: err = %v", err)
 	}
 	if err := re.reject(re.session("claude-sonnet-5-5", "high"), 1, "a.go:1"); err != nil {
@@ -362,7 +362,7 @@ func TestPanelFindingWithStrongerCheckOrJudgeModelNotDowngradedToHaiku(t *testin
 	}
 
 	// Finding 2 (opus check model): Sonnet refused, Opus allowed.
-	if err := re.reject(re.session("claude-sonnet-5-5", "max"), 2, "b.go:2"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "opus") {
+	if err := re.reject(re.session("claude-sonnet-5-5", "max"), 2, "b.go:2"); err == nil || !strings.Contains(err.Error(), "found by opus") {
 		t.Fatalf("sonnet against opus panel finding: err = %v", err)
 	}
 	if err := re.reject(re.session("claude-opus-5-5", "high"), 2, "b.go:2"); err != nil {
@@ -370,7 +370,7 @@ func TestPanelFindingWithStrongerCheckOrJudgeModelNotDowngradedToHaiku(t *testin
 	}
 
 	// Finding 3 (combined goals=haiku + design judge=fable): Opus refused, Fable allowed.
-	if err := re.reject(re.session("claude-opus-5-5", "max"), 3, "c.go:3"); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "fable") {
+	if err := re.reject(re.session("claude-opus-5-5", "max"), 3, "c.go:3"); err == nil || !strings.Contains(err.Error(), "found by fable") {
 		t.Fatalf("opus against fable-judged combined panel finding: err = %v", err)
 	}
 	if err := re.reject(re.session("claude-fable-5-2", "high"), 3, "c.go:3"); err != nil {

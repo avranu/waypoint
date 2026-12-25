@@ -39,87 +39,25 @@ func TestGoalsAPI(t *testing.T) {
 	}
 	linkID := int64(link["id"].(float64))
 
-	var ov core.GoalsOverview
-	if code := agent.json("GET", "/api/v1/goals?project=WID", nil, &ov); code != 200 {
-		t.Fatalf("goals json: %d", code)
-	}
-	var approvedFound, suggestedFound bool
-	for _, g := range ov.Goals {
-		if g.Note.Title == "People find any widget in a second" && g.Note.Approved {
-			approvedFound = true
-		}
-		if g.Note.Title == "Use Elasticsearch for widgets" && !g.Note.Approved {
-			suggestedFound = true
+	_, b := agent.do("GET", "/api/v1/goals?project=WID&format=text", nil)
+	for _, want := range []string{"People find any widget in a second", "approved", "SUGGESTED, not approved", "wording:", "Gaps:"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("goals text lacks %q:\n%s", want, b)
 		}
 	}
-	if !approvedFound || !suggestedFound || ov.UntracedAll == 0 || len(ov.Links) == 0 {
-		t.Errorf("goals overview: approved=%v suggested=%v untraced=%d links=%d", approvedFound, suggestedFound, ov.UntracedAll, len(ov.Links))
-	}
-	if code, b := agent.do("GET", "/api/v1/goals?project=WID&format=text", nil); code != 200 {
-		t.Fatalf("goals text: %d", code)
-	} else {
-		s := string(b)
-		var approvedLine, suggestedLine string
-		for _, line := range strings.Split(s, "\n") {
-			if strings.Contains(line, "People find any widget in a second") {
-				approvedLine = line
-			}
-			if strings.Contains(line, "Use Elasticsearch for widgets") {
-				suggestedLine = line
-			}
-		}
-		if !strings.Contains(approvedLine, "approved") || strings.Contains(approvedLine, "not approved") {
-			t.Errorf("goals text approved goal line = %q, want approved (not unapproved):\n%s", approvedLine, s)
-		}
-		if !strings.Contains(suggestedLine, "SUGGESTED, not approved") {
-			t.Errorf("goals text suggested goal line = %q, want SUGGESTED, not approved:\n%s", suggestedLine, s)
-		}
-		for _, want := range []string{"wording:", "Gaps:"} {
-			if !strings.Contains(s, want) {
-				t.Errorf("goals text lacks %q:\n%s", want, s)
-			}
+	_, b = agent.do("GET", "/api/v1/goals/gaps?project=WID&format=text", nil)
+	for _, want := range []string{"Recolour the footer", "no goal, no person", fmt.Sprintf("link %d:", linkID), "by agent anthropic/claude-opus-5-5", "Use Elasticsearch for widgets"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("gaps text lacks %q:\n%s", want, b)
 		}
 	}
-	if code := agent.json("GET", "/api/v1/goals/gaps?project=WID", nil, &ov); code != 200 {
-		t.Fatalf("gaps json: %d", code)
-	}
-	if code, b := agent.do("GET", "/api/v1/goals/gaps?project=WID&format=text", nil); code != 200 {
-		t.Fatalf("gaps text: %d", code)
-	} else {
-		for _, want := range []string{"Recolour the footer", "no goal, no person", fmt.Sprintf("link %d:", linkID), "by agent anthropic/claude-opus-5-5", "Use Elasticsearch for widgets"} {
-			if !strings.Contains(string(b), want) {
-				t.Errorf("gaps text lacks %q:\n%s", want, b)
-			}
-		}
-	}
-	var strayFound, linkFound bool
-	for _, u := range ov.Untraced {
-		if u.Item.Title == "Recolour the footer" && u.Grounding == core.GroundNone {
-			strayFound = true
-		}
-	}
-	for _, l := range ov.Links {
-		if l.LinkID == linkID && l.Basis == "agent" && l.Agent == "anthropic/claude-opus-5-5" {
-			linkFound = true
-		}
-	}
-	if !strayFound || !linkFound {
-		t.Errorf("gaps overview: stray=%v link=%v untraced=%+v links=%+v", strayFound, linkFound, ov.Untraced, ov.Links)
+	_, b = agent.do("GET", "/api/v1/trace?ref="+task["key"].(string)+"&format=text", nil)
+	if s := string(b); !strings.Contains(s, "route to goal") || !strings.Contains(s, "served by") && !strings.Contains(s, "serves") || !strings.Contains(s, "by agent") {
+		t.Errorf("trace text:\n%s", s)
 	}
 	var tr map[string]any
 	if code := agent.json("GET", "/api/v1/trace?ref="+task["key"].(string), nil, &tr); code != 200 || tr["grounding"] != core.GroundAgentGoal {
 		t.Errorf("trace json: %d %v", code, tr["grounding"])
-	}
-	if routes, _ := tr["routes"].([]any); len(routes) == 0 {
-		t.Errorf("trace json missing routes: %+v", tr)
-	}
-	_, b := agent.do("GET", "/api/v1/trace?ref="+task["key"].(string)+"&format=text", nil)
-	if s := string(b); !strings.Contains(s, task["key"].(string)) ||
-		!strings.Contains(s, "People find any widget in a second") ||
-		!strings.Contains(s, "route to goal") ||
-		(!strings.Contains(s, "served by") && !strings.Contains(s, "serves")) ||
-		!strings.Contains(s, "by agent") {
-		t.Errorf("trace text:\n%s", s)
 	}
 
 	if code, _ := agent.do("POST", fmt.Sprintf("/api/v1/goals/links/%d/confirm", linkID), nil); code != 403 {

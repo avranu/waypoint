@@ -90,8 +90,8 @@ func TestEndTellsOfCommitsLeftOnPRBranch(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("comments = %q", got)
 	}
-	for _, want := range []string{"#7", "1 commit", "/work/app", "m1", "app-1-ship",
-		"its session was exited", "git -C /work/app push"} {
+	for _, want := range []string{"Pull request #7 hadn't got commits its session left", "1 commit not pushed in `/work/app` on m1, branch `app-1-ship`",
+		"its session was exited", "and no push has reached it since", "`git -C /work/app push` (nothing to do if they already were)"} {
 		if !strings.Contains(got[0], want) {
 			t.Errorf("comment lacks %q:\n%s", want, got[0])
 		}
@@ -218,7 +218,7 @@ func TestStartHearsOfUnpushedAndNoTaskNotifies(t *testing.T) {
 	if err := n.s.db.R.QueryRow(`SELECT count(*), coalesce(max(body), '') FROM notifications WHERE kind = ?`, NotifyUnpushed).Scan(&count, &body); err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 || !strings.Contains(body, "feature-x") {
+	if count != 1 || !strings.Contains(body, "branch `feature-x`") {
 		t.Errorf("notifications = %d %q", count, body)
 	}
 }

@@ -63,7 +63,7 @@ func TestReviewRulesForLoadsFilesForMergeReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, "; "), "Backend review") {
+	if rd.Ready || !strings.Contains(strings.Join(rd.Reasons, "; "), "waiting for Waypoint's “Backend review”") {
 		t.Fatalf("paths-filtered rule was skipped in MergeReadiness: ready=%v reasons=%v", rd.Ready, rd.Reasons)
 	}
 	if len(se.sg.merged()) != 0 {

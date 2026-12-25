@@ -1084,7 +1084,7 @@ func TestRunnerJobGitRefAndBranchValidation(t *testing.T) {
 	enqueue := func(kind string, in AgentJob) error {
 		in.CLI = cmp(in.CLI, "claude")
 		in.Prompt = cmp(in.Prompt, "Check")
-		in.Repo = cmp(in.Repo, "https://git.example.com/example/infrastructure.git")
+		in.Repo = cmp(in.Repo, "https://git.example.com/homelab/infrastructure.git")
 		raw, _ := json.Marshal(in)
 		_, err := e.s.EnqueueRunnerJob(e.ctx, e.admin, RunnerJobInput{Kind: kind, Input: raw})
 		return err

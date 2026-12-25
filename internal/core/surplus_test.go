@@ -156,8 +156,8 @@ func TestPrepAheadAtSurplus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Allowed || len(rep.Calls) != 1 || rep.Calls[0].OK != 1 || rep.Calls[0].Refused != 1 {
-		t.Errorf("report = %+v\n%s", rep, rep.String())
+	if txt := rep.String(); !strings.Contains(txt, "held now") || !strings.Contains(txt, "1 ok, 1 refused") {
+		t.Errorf("report:\n%s", txt)
 	}
 	e.setClock(e.clockNow().Add(surplusRetry + time.Second))
 	if !e.s.surplusAllowed(e.ctx) {

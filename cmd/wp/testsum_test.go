@@ -564,6 +564,9 @@ func TestTestsumCutOutputIsKept(t *testing.T) {
 	if n := strings.Count(got, "\n"); n > testsumMaxLines {
 		t.Errorf("%d lines, cap %d", n, testsumMaxLines)
 	}
+	if strings.Contains(got, "run the tests directly") {
+		t.Errorf("still tells the agent to run the tests outside the slot:\n%s", got)
+	}
 	m := regexp.MustCompile(`Full output: (\S+) \((\d+) lines\)\n$`).FindStringSubmatch(got)
 	if m == nil {
 		t.Fatalf("no path on the last line:\n%s", got)

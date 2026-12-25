@@ -174,7 +174,7 @@ exec sleep 60
 		p := newTestProc(t, dir)
 		run := newRun(1200 * time.Millisecond)
 		o := p.execCommand(context.Background(), run, commandJob{Dir: dir, Command: cmdStr})
-		if o.State != "failed" || resultOf(o)["timed_out"] != true {
+		if o.State != "failed" || !strings.Contains(o.Error, "timed out") {
 			t.Fatalf("expected timeout failure, got %+v\n%s", o, run.out.text())
 		}
 		gpid, _, _ := readPIDFile(t, pidFile)

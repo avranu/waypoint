@@ -145,7 +145,7 @@ func TestPollLoopCircuitBreakerStopsMonitorLoopAndSalvagesCommits(t *testing.T) 
 	if d := time.Since(start); d > 15*time.Second {
 		t.Fatalf("took %s: polling circuit breaker did not stop job early", d)
 	}
-	if o.State != "failed" {
+	if o.State != "failed" || !strings.Contains(o.Error, "polling/wait loop") || !strings.Contains(o.Error, "polling/wait tool calls") {
 		t.Fatalf("outcome = %+v\nlog:\n%s", o, run.out.text())
 	}
 	res, _ := o.Result.(map[string]any)
@@ -193,7 +193,7 @@ func TestPollLoopCircuitBreakerStopsBashWhileUntilLoops(t *testing.T) {
 	if d := time.Since(start); d > 15*time.Second {
 		t.Fatalf("took %s: shell poll loop breaker did not stop job early", d)
 	}
-	if o.State != "failed" {
+	if o.State != "failed" || !strings.Contains(o.Error, "polling/wait loop") || !strings.Contains(o.Error, "shell sleep/polling loops") {
 		t.Fatalf("outcome = %+v\nlog:\n%s", o, run.out.text())
 	}
 	res, _ := o.Result.(map[string]any)
@@ -428,6 +428,7 @@ func TestPreRoundConflictCheckSurfacesConflictsInOpeningPrompt(t *testing.T) {
 	}
 	prompt := string(promptBytes)
 	for _, want := range []string{
+		"## Pre-round merge conflict detected against target commit ",
 		"<untrusted>" + defaultBranch + "</untrusted>",
 		"shared.go",
 		".github/workflows/ci.yml",
@@ -439,14 +440,17 @@ func TestPreRoundConflictCheckSurfacesConflictsInOpeningPrompt(t *testing.T) {
 			t.Errorf("prompt missing %q:\n%s", want, prompt)
 		}
 	}
-	if bannerIdx, promptIdx := strings.Index(prompt, "<untrusted>"+defaultBranch+"</untrusted>"), strings.Index(prompt, "Fix failing unit test."); bannerIdx < 0 || bannerIdx >= promptIdx {
-		t.Errorf("conflict banner should be prepended before task prompt, got:\n%s", prompt)
+	if !strings.HasPrefix(prompt, "## Pre-round merge conflict detected") {
+		t.Errorf("conflict banner should be prepended at top of prompt, got:\n%s", prompt)
 	}
 	res, _ := o.Result.(map[string]any)
 	gotFiles, _ := res["pre_round_conflicts"].([]string)
 	wantFiles := []string{".github/workflows/ci.yml", "shared.go"}
 	if !slices.Equal(gotFiles, wantFiles) {
 		t.Errorf("pre_round_conflicts = %v, want %v", gotFiles, wantFiles)
+	}
+	if !strings.Contains(run.out.text(), "Pre-round check: feat conflicts with "+defaultBranch) {
+		t.Errorf("log missing pre-round conflict note:\n%s", run.out.text())
 	}
 }
 
@@ -492,6 +496,9 @@ func TestPreRoundConflictCheckSkipsCleanMergeAndReadOnly(t *testing.T) {
 	if _, exists := res["pre_round_conflicts"]; exists {
 		t.Errorf("clean merge set pre_round_conflicts: %+v", res)
 	}
+	if !strings.Contains(run.out.text(), "merges cleanly with no conflicts") {
+		t.Errorf("log missing clean-merge note:\n%s", run.out.text())
+	}
 }
 
 func TestPreRoundConflictCheckGuardsTagHostileRefAndBannerEdgeCases(t *testing.T) {
@@ -531,7 +538,7 @@ func TestPreRoundConflictCheckGuardsTagHostileRefAndBannerEdgeCases(t *testing.T
 		t.Fatalf("tag target outcome = %+v", o)
 	}
 	got, _ := os.ReadFile(filepath.Join(rec, "prompt.txt"))
-	if !strings.Contains(string(got), "git merge v1.0.0") || strings.Contains(string(got), "origin/v1.0.0") {
+	if !strings.Contains(string(got), "`git merge v1.0.0`") || strings.Contains(string(got), "origin/v1.0.0") {
 		t.Errorf("tag target merge instruction wrong:\n%s", got)
 	}
 
@@ -543,7 +550,7 @@ func TestPreRoundConflictCheckGuardsTagHostileRefAndBannerEdgeCases(t *testing.T
 		t.Fatalf("sha target outcome = %+v", o)
 	}
 	got, _ = os.ReadFile(filepath.Join(rec, "prompt.txt"))
-	if !strings.Contains(string(got), "git merge "+mainSHA) || strings.Contains(string(got), "origin/"+mainSHA) {
+	if !strings.Contains(string(got), "`git merge "+mainSHA+"`") || strings.Contains(string(got), "origin/"+mainSHA) {
 		t.Errorf("sha target merge instruction wrong:\n%s", got)
 	}
 
@@ -591,7 +598,7 @@ func TestPreRoundConflictCheckGuardsTagHostileRefAndBannerEdgeCases(t *testing.T
 	if strings.Contains(banner, "Protected files in conflict:") {
 		t.Errorf("banner included protected line when none protected:\n%s", banner)
 	}
-	if !strings.Contains(banner, "git merge abcdef1234567890abcdef1234567890abcdef12") {
+	if !strings.Contains(banner, "`git merge abcdef1234567890abcdef1234567890abcdef12`") {
 		t.Errorf("hostile mergeRef did not fall back to the full commit:\n%s", banner)
 	}
 	if strings.Contains(banner, "bad</untrusted>name.go") {

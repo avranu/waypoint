@@ -789,10 +789,10 @@ func TestQuotaAdviceNamesThePoolAndItsModels(t *testing.T) {
 		{Key: "gemini-4-neon", Label: "gemini-4-neon", UsageTotals: UsageTotals{Output: 300}},
 		{Key: "gpt-5.4", Label: "gpt-5.4", UsageTotals: UsageTotals{Output: 100}},
 	}
-	for _, tc := range []struct{ pool, label, wantTitle, model, share, notBlamed string }{
-		{QuotaPoolClaude, "Claude Code", "7-day quota", "claude-sonnet-5-5", "100%", "gemini"},
-		{QuotaPoolAntigravityGemini, "Antigravity · Gemini", "Antigravity · Gemini", "gemini-4-neon", "100%", "claude"},
-		{QuotaPoolAntigravity3P, "Antigravity · 3P", "Antigravity · 3P", "claude-sonnet-5-5", "90%", "gemini"},
+	for _, tc := range []struct{ pool, label, title, blamed, notBlamed string }{
+		{QuotaPoolClaude, "Claude Code", "On pace to run out of the 7-day quota", "claude-sonnet-5-5 did 100%", "gemini"},
+		{QuotaPoolAntigravityGemini, "Antigravity · Gemini", "On pace to run out of the Antigravity · Gemini 7-day quota", "gemini-4-neon did 100%", "claude"},
+		{QuotaPoolAntigravity3P, "Antigravity · 3P", "On pace to run out of the Antigravity · 3P 7-day quota", "claude-sonnet-5-5 did 90%", "gemini"},
 	} {
 		a := adviceQuota(&UsageOverview{Models: models, Quota: &UsageQuota{Windows: []UsageQuotaWindow{{
 			Pool: tc.pool, PoolLabel: tc.label, Span: "seven_day", Status: "will_run_out", RunsOutAt: &runsOut, ResetsAt: runsOut,
@@ -801,8 +801,8 @@ func TestQuotaAdviceNamesThePoolAndItsModels(t *testing.T) {
 			t.Fatalf("%s: no advice", tc.pool)
 		}
 		ev := strings.Join(a.Evidence, "\n")
-		if !strings.Contains(a.Title, tc.wantTitle) || !strings.Contains(ev, tc.model) || !strings.Contains(ev, tc.share) || strings.Contains(ev, tc.notBlamed) {
-			t.Errorf("%s: title %q, evidence %q; want title containing %q blaming %s (%s)", tc.pool, a.Title, ev, tc.wantTitle, tc.model, tc.share)
+		if a.Title != tc.title || !strings.Contains(ev, tc.blamed) || strings.Contains(ev, tc.notBlamed) {
+			t.Errorf("%s: title %q, evidence %q; want title %q blaming %q", tc.pool, a.Title, ev, tc.title, tc.blamed)
 		}
 	}
 	if !modelInQuotaPool("gemini-4-neon", QuotaPoolAntigravityGemini) || modelInQuotaPool("claude-sonnet-5-5", QuotaPoolAntigravityGemini) {
@@ -815,20 +815,19 @@ func TestQuotaAdviceNamesThePoolAndItsModels(t *testing.T) {
 // totals pick the smallest machine, then repo, so the alert is stable (4588.14).
 func TestQuotaTripwireFallbackAndTieBreak(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		rows    [][4]any // machine, repo, model, output
-		machine string
-		repo    string
+		name  string
+		rows  [][4]any // machine, repo, model, output
+		blame string
 	}{
 		{"unlabelled fallback", [][4]any{
 			{"gemini-box", "g-repo", "gemini-4-neon", 50_000_000},
 			{"legacy-box", "l-repo", "", 10_000},
-		}, "legacy-box", "l-repo"},
+		}, "legacy-box, l-repo"},
 		{"tie break", [][4]any{
 			{"box-b", "r", "claude-sonnet-5-5", 10_000},
 			{"box-a", "z", "claude-sonnet-5-5", 10_000},
 			{"box-a", "y", "claude-sonnet-5-5", 10_000},
-		}, "box-a", "y"},
+		}, "box-a, y"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newAnalyticsEnv(t)
@@ -852,8 +851,8 @@ func TestQuotaTripwireFallbackAndTieBreak(t *testing.T) {
 			if err := e.s.db.R.QueryRow(`SELECT body FROM notifications WHERE kind = ? AND user_id = ?`, NotifyQuota, uid).Scan(&body); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(body, tc.machine) || !strings.Contains(body, tc.repo) {
-				t.Fatalf("alert %q, want it to name %q and %q", body, tc.machine, tc.repo)
+			if !strings.Contains(body, tc.blame) {
+				t.Fatalf("alert %q, want it to name %q", body, tc.blame)
 			}
 		})
 	}

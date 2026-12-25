@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 )
 
@@ -49,7 +48,7 @@ func TestRemoveRelationKeepsWhatWasRemoved(t *testing.T) {
 	if len(olds) != 1 {
 		t.Fatalf("want one removal event, got %v", olds)
 	}
-	if !strings.Contains(olds[0], "followed_by") || !strings.Contains(olds[0], "fix") || !strings.Contains(olds[0], a.Key) {
+	if olds[0] != "followed_by (fix) "+a.Key {
 		t.Errorf("old = %q", olds[0])
 	}
 	d := datas[0]
@@ -118,8 +117,7 @@ func TestReplacedTextRelationKeepsWhatWasRemoved(t *testing.T) {
 		t.Fatalf("removal events = %v", olds)
 	}
 	d := datas[0]
-	reason, _ := d["reason"].(string)
-	if !strings.Contains(reason, "replaced") || !strings.Contains(reason, "relates") || d["basis"] != "inferred" || d["other"] != b.Key || d["relation_id"] == nil {
+	if d["reason"] != "replaced by relates" || d["basis"] != "inferred" || d["other"] != b.Key || d["relation_id"] == nil {
 		t.Errorf("data = %v", d)
 	}
 	if _, ok := d["by"]; ok {

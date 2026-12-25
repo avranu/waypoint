@@ -194,7 +194,7 @@ func TestGraphNeighbourhood(t *testing.T) {
 	}
 	hits := hitsByRef(v)
 	child := hits[f.child.Key]
-	if child.Hops != 1 || len(child.Path) != 1 || child.Path[0].Kind != "subtask_of" || child.Path[0].To != child.Node || child.Path[0].Basis != "person" {
+	if child.Hops != 1 || len(child.Path) != 1 || child.Path[0].Label != "parent of" || child.Path[0].Basis != "person" {
 		t.Errorf("child: %+v", child)
 	}
 	goal := hits["#"+itoa64(f.goal.ID)]
@@ -274,11 +274,11 @@ func TestGraphPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var kinds []string
+	var labels []string
 	for _, ed := range p.Path {
-		kinds = append(kinds, ed.Kind)
+		labels = append(labels, ed.Label)
 	}
-	if !p.Found || !slices.Equal(kinds, []string{"worked_in", "changes", "changes", "worked_in"}) || p.Nodes[2].Ref != "tiles/cache.go" || p.Nodes[1].Ref != "acme/maps#1" {
+	if !p.Found || strings.Join(labels, ", ") != "worked in, changes, changed by, works on" || p.Nodes[2].Ref != "tiles/cache.go" || p.Nodes[1].Ref != "acme/maps#1" {
 		t.Errorf("path = %+v", p)
 	}
 	if fp, err := e.s.Path(e.ctx, e.admin, "tiles/cache.go", f.prB.Key, f.project, false); err != nil || !fp.Found || fp.Hops != 2 {
@@ -294,7 +294,7 @@ func TestGraphPath(t *testing.T) {
 	if err := e.s.AddRelation(e.ctx, e.admin, lone.Key, "blocks", f.prA.Key); err != nil {
 		t.Fatal(err)
 	}
-	if np, err := e.s.Path(e.ctx, e.admin, f.prA.Key, lone.Key, "", false); err != nil || !np.Found || np.Path[0].Kind != "blocks" {
+	if np, err := e.s.Path(e.ctx, e.admin, f.prA.Key, lone.Key, "", false); err != nil || !np.Found || np.Path[0].Label != "blocked by" {
 		t.Errorf("after relating: %+v %v", np, err)
 	}
 }

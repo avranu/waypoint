@@ -196,7 +196,7 @@ func TestReviewTypedAfterBlockingNews(t *testing.T) {
 	}
 	a.endAudit(box, "done", "Nil map write")
 	a.tick(reviewAuditRecheck + time.Second)
-	if st := a.step(); len(a.jobs) != 0 || st.reason != WaitNews || !strings.Contains(st.detail, first.Key) {
+	if st := a.step(); len(a.jobs) != 0 || st.reason != WaitNews || !strings.Contains(st.detail, first.Key+"'s adversarial review") {
 		t.Fatalf("typed before the news: jobs %d, step %+v", len(a.jobs), st)
 	}
 	if _, err := a.s.db.W.Exec(`UPDATE session_messages SET state = 'delivered' WHERE session_id = ?`, a.session); err != nil {

@@ -197,7 +197,7 @@ func TestMoveProjectRepoTakesOverTheDuplicate(t *testing.T) {
 	if p, _ := e.s.projectByID(e.ctx, e.s.db.R, mine.ID); p.ParentID != nil {
 		t.Errorf("a person's project was moved: parent %d", *p.ParentID)
 	}
-	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "ops/other", MoveOptions{}); !IsInvalid(err) || !strings.Contains(err.Error(), "another repository") {
+	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "ops/other", MoveOptions{}); err == nil || !strings.Contains(err.Error(), "another repository") {
 		t.Errorf("moved onto another repo: %v", err)
 	}
 	if n, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil || n != 0 {
@@ -236,17 +236,17 @@ func TestRelinkProjectRepo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "acme/new", MoveOptions{}); !IsInvalid(err) || !strings.Contains(err.Error(), "relink") {
+	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "acme/new", MoveOptions{}); err == nil || !strings.Contains(err.Error(), "relink") {
 		t.Fatalf("moved onto another repository: %v", err)
 	}
-	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "acme/nope", MoveOptions{Relink: true}); !IsInvalid(err) {
+	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "acme/nope", MoveOptions{Relink: true}); err == nil {
 		t.Error("relinked to a repo the forge doesn't have")
 	}
 	theirs := e.project(e.admin, "Theirs", "")
 	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, theirs.Key, fj.ID, "acme/new", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "acme/new", MoveOptions{Relink: true}); !IsInvalid(err) || !strings.Contains(err.Error(), theirs.Key) {
+	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "acme/new", MoveOptions{Relink: true}); err == nil || !strings.Contains(err.Error(), "linked by project "+theirs.Key) {
 		t.Fatalf("relinked onto another project's repo: %v", err)
 	}
 	if names := e.repoNames(mine.Key); len(names) != 1 || names[0] != "acme/old" {

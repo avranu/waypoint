@@ -160,12 +160,12 @@ func TestSessionHandoffPersistsOnPauseAndInjectsOnResume(t *testing.T) {
 		"PR: #42 (open)",
 		"ci=pass",
 		"audit=done(claude-sonnet-5-5)",
-		"Open findings",
-		fmt.Sprintf("%d.2 internal/core/session_handoff.go:99 High open bug", auditID),
+		"Open findings (2):",
+		fmt.Sprintf("[high] %d.2 internal/core/session_handoff.go:99 High open bug", auditID),
 		"Tests: pass (tree-matched tree=treehas): 3 packages passed (go test)",
-		"M internal/core/session_handoff.go, A cmd/wp/session_state.go",
-		related.Key,
-		"Decisions",
+		"Uncommitted (2): M internal/core/session_handoff.go, A cmd/wp/session_state.go",
+		"Linked tasks: " + related.Key,
+		"Decisions:",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("AgentResume output missing %q:\n%s", want, msg)
@@ -499,7 +499,7 @@ func TestSessionHandoffReviewRegressions(t *testing.T) {
 	if !truncated || len(compact) > 600 {
 		t.Fatalf("expected truncated<=600, got truncated=%v len=%d", truncated, len(compact))
 	}
-	if !strings.Contains(compact, "Tests: pass (tree-matched") || !strings.Contains(compact, "M main.go") {
+	if !strings.Contains(compact, "Tests: pass (tree-matched") || !strings.Contains(compact, "Uncommitted (1): M main.go") {
 		t.Errorf("FormatCompact dropped Tests/Uncommitted before findings:\n%s", compact)
 	}
 }

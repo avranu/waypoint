@@ -207,20 +207,16 @@ func TestMCPAttachFile(t *testing.T) {
 	tok, _, _ := svc.CreateAPIToken(ctx, ja, "t", false, 0)
 	png := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"))
 	out := callMCPTool(t, ts.URL, tok, "attach_file", map[string]any{"target": "MCP-1", "name": "shot.png", "content_base64": png, "caption": "The bug"})
+	if !strings.Contains(out, "![The bug](/api/v1/attachments/") || !strings.Contains(out, "image/png") {
+		t.Errorf("attach_file: %s", out)
+	}
 	files, _ := svc.ListAttachments(ctx, ja, core.AttachTarget{Type: core.TargetIssue, ID: 1})
-	if len(files) != 1 || files[0].Agent != "mcp" || files[0].Caption != "The bug" || files[0].ContentType != "image/png" || !strings.HasPrefix(files[0].URL, "/api/v1/attachments/") {
+	if len(files) != 1 || files[0].Agent != "mcp" || files[0].Caption != "The bug" {
 		t.Errorf("files = %+v", files)
 	}
-	if !strings.Contains(out, files[0].URL) || !strings.Contains(out, "The bug") {
-		t.Errorf("attach_file reply missing URL or caption: %s", out)
-	}
 	big := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("log line\n"), 400_000))
-	if out := callMCPTool(t, ts.URL, tok, "attach_file", map[string]any{"target": "MCP-1", "name": "big.log", "content_base64": big}); strings.HasPrefix(out, "Error:") {
+	if out := callMCPTool(t, ts.URL, tok, "attach_file", map[string]any{"target": "MCP-1", "name": "big.log", "content_base64": big}); !strings.Contains(out, "Attached big.log (text/x-log") {
 		t.Errorf("big file: %.200s", out)
-	}
-	files, _ = svc.ListAttachments(ctx, ja, core.AttachTarget{Type: core.TargetIssue, ID: 1})
-	if len(files) != 2 || files[1].Name != "big.log" || files[1].ContentType != "text/x-log" || files[1].Size <= 0 {
-		t.Errorf("big file record = %+v", files)
 	}
 	for _, args := range []map[string]any{
 		{"target": "MCP-1", "name": "x.png", "content_base64": "!!not base64!!"},

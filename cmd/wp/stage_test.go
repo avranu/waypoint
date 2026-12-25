@@ -640,7 +640,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
 				"state": "working", "blind": true, "non_diff_review": true, "review_enabled": false,
 			}},
-			wantSub:   []string{"Plan", "working", "wp stage done WP-2521 --plan"},
+			wantSub:   []string{"Plan", "[working]", "Next:", "wp stage done WP-2521 --plan"},
 			forbidSub: []string{"wp ship"},
 		},
 		{
@@ -649,7 +649,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
 				"state": "failed", "blind": true, "action_hint": "ship_review",
 			}},
-			wantSub:   []string{"Plan", "failed", "wp ship --review WP-2521"},
+			wantSub:   []string{"Plan", "[failed]", "Next:", "wp ship --review WP-2521"},
 			forbidSub: []string{"Unblock the stage", "Verify & Ship", "wp request ask", "wp stage abort"},
 		},
 		{
@@ -658,7 +658,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
 				"state": "failed", "blind": true, "action_hint": "person_stop",
 			}},
-			wantSub:   []string{"Plan", "failed", "wp request ask", "concrete options"},
+			wantSub:   []string{"Plan", "[failed]", "Next:", "wp request ask", "concrete options"},
 			forbidSub: []string{"Unblock the stage", "Verify & Ship"},
 		},
 		{
@@ -667,7 +667,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				"stage_index": 0, "stage_id": "plan", "stage_name": "Plan",
 				"state": "failed", "blind": false, "last_summary": "failed after 3/3 rounds",
 			}},
-			wantSub: []string{"Plan", "failed", "wp stage abort WP-2521", "wp stage start WP-2521"},
+			wantSub: []string{"Plan", "[failed]", "wp stage abort WP-2521", "wp stage start WP-2521"},
 		},
 		{
 			name: "fallback_with_ship_working_requires_ship_review",
@@ -675,7 +675,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				{"stage_index": 0, "stage_id": "plan", "stage_name": "Plan", "state": "fallback", "blind": false},
 				{"stage_index": 1, "stage_id": "ship", "stage_name": "Verify & Ship", "state": "working", "blind": false},
 			},
-			wantSub: []string{"Verify & Ship", "working", "wp ship --review WP-2521"},
+			wantSub: []string{"Verify & Ship", "[working]", "wp ship --review WP-2521"},
 		},
 		{
 			name: "skipped_terminal_without_failure_directs_to_ship",
@@ -683,7 +683,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				{"stage_index": 0, "stage_id": "plan", "stage_name": "Plan", "state": "done", "blind": false},
 				{"stage_index": 1, "stage_id": "ship", "stage_name": "Verify & Ship", "state": "skipped", "blind": false},
 			},
-			wantSub: []string{"Verify & Ship", "skipped", "wp ship WP-2521"},
+			wantSub: []string{"Verify & Ship", "[skipped]", "Next:", "wp ship WP-2521"},
 		},
 		{
 			name: "blind_reviewing_instructs_wait",
@@ -700,7 +700,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				"stage_index": 0, "stage_id": "verify_ship", "stage_name": "Verify & Ship",
 				"state": "working", "blind": true, "action_hint": "ship",
 			}},
-			wantSub:   []string{"Verify & Ship", "working", "wp ship WP-2521"},
+			wantSub:   []string{"Verify & Ship", "[working]", "wp ship WP-2521"},
 			forbidSub: []string{"wp stage done"},
 		},
 		{
@@ -709,7 +709,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				"stage_index": 0, "stage_id": "ship", "stage_name": "Ship",
 				"state": "working", "blind": true, "action_hint": "stage_done",
 			}},
-			wantSub:   []string{"Ship", "working", "wp stage done WP-2521"},
+			wantSub:   []string{"Ship", "[working]", "wp stage done WP-2521"},
 			forbidSub: []string{"wp ship"},
 		},
 		{
@@ -718,7 +718,7 @@ func TestStageStatusRecoveryGuidanceWP2521(t *testing.T) {
 				"stage_index": 0, "stage_id": "ship", "stage_name": "Verify & Ship",
 				"state": "working", "blind": true, "action_hint": "ship_review",
 			}},
-			wantSub: []string{"Verify & Ship", "working", "wp ship --review WP-2521"},
+			wantSub: []string{"Verify & Ship", "[working]", "wp ship --review WP-2521"},
 		},
 		{
 			name: "post_ship_fallback_reports_complete",

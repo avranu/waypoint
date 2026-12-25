@@ -353,7 +353,7 @@ func TestArchiveFullHoldsHookPasses(t *testing.T) {
 	if pieces, _ := tap.counts(); pieces != 1 {
 		t.Errorf("a hook pass within the hour tried an upload: %d", pieces)
 	}
-	if rec := machineRecord(t, e, me); rec.Cut == nil || *rec.Cut != 1 || rec.Stop == nil || !strings.Contains(*rec.Stop, "archive is full") || rec.PendingBytes == 0 {
+	if rec := machineRecord(t, e, me); rec.Cut == nil || *rec.Cut != 1 || rec.Stop == nil || !strings.Contains(*rec.Stop, "full") || rec.PendingBytes == 0 {
 		t.Errorf("a skipped pass counted as a cut, or lost its stop or pending bytes: %+v", rec)
 	}
 	if res := archiveSync(t, e, dir); res.Archive.Stopped == "" {

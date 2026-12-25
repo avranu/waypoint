@@ -81,7 +81,7 @@ func TestDeferredSecondShipWhileTextWaitsShipsAndKeepsTheBatch(t *testing.T) {
 	d.compactJob("done", true)
 	d.sweep()
 	q := d.queued()
-	if len(q) != 1 || !strings.Contains(q[0], first.Key) || !strings.Contains(q[0], second.Key) || !strings.Contains(q[0], "2 tasks") {
+	if len(q) != 1 || !strings.Contains(q[0], first.Key) || !strings.Contains(q[0], second.Key) || !strings.HasPrefix(q[0], "Waypoint: you filed 2 tasks after the ship") {
 		t.Fatalf("queued = %q", q)
 	}
 }

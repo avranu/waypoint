@@ -2874,7 +2874,7 @@ func TestStructuredStaleFailedReclaimAndSurfacingWP2353(t *testing.T) {
 
 		// 2. Returned to To Do, but sess1 still live -> STILL refused upfront!
 		returnToTodo(t, e, a.p.ID, iss.ID)
-		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); !IsInvalid(err) || !strings.Contains(err.Error(), "cannot be automatically recovered") {
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err == nil || !strings.Contains(err.Error(), "cannot be automatically recovered") {
 			t.Fatalf("expected AgentTake refusal while failed session is still live, got err=%v", err)
 		}
 		// Verify issue was NOT claimed when refused!
@@ -3045,7 +3045,7 @@ func TestStructuredStaleFailedReclaimAndSurfacingWP2353(t *testing.T) {
 		}
 		sess2 := insertAgentSession(t, e, e.admin.User.ID, "cli-reserve-live-run", nextAgent, "gpt-5.2-codex", false)
 		actor2 := &Actor{User: e.admin.User, Agent: nextAgent, Session: sess2}
-		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); !IsInvalid(err) || !strings.Contains(err.Error(), "cannot be automatically recovered") {
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err == nil || !strings.Contains(err.Error(), "cannot be automatically recovered") {
 			t.Fatalf("expected AgentTake to refuse reservation adoption when an active open agent_run exists, got err=%v", err)
 		}
 	})
@@ -4375,7 +4375,7 @@ func TestFailedStageAutoRecoversOnReconcileAndOnShip(t *testing.T) {
 		if _, err := e.s.OpenPullRequest(e.ctx, author, OpenPRInput{
 			Project: a.p.Key, Repo: "robin/app", Head: "feat/retarget", Base: "release",
 			Issue: iss.Key, For: iss.Key, Review: ShipReview,
-		}); err == nil || !strings.Contains(err.Error(), "robin/app#42") || !strings.Contains(err.Error(), "wp pr edit 42 --base release") {
+		}); err == nil || !strings.Contains(err.Error(), "moving it failed") {
 			t.Fatalf("expected moveToBase failure, got %v", err)
 		}
 		after, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)

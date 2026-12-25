@@ -28,7 +28,7 @@ func TestDailyGrokAuditBecomesATaskForClaude(t *testing.T) {
 	claim := ae.take()
 	in := agentJobOf(t, claim)
 	if claim.Kind != JobAudit || in.CLI != "cursor" || in.Model != "grok-4.7-medium" || in.Permission != AgentRead || in.Branch != "" || in.JSONSchema == "" ||
-		!strings.Contains(in.Prompt, "security: missing or wrong access checks") {
+		!strings.Contains(in.Prompt, "Focus: security: missing or wrong access checks") {
 		t.Fatalf("audit job = %s %+v", claim.Kind, in)
 	}
 	ae.finish(claim.ID, "done", auditResult("One hole.", map[string]any{"title": "The export handler skips the project check", "path": "internal/api/export.go",
@@ -104,7 +104,7 @@ func TestAskGrokToAuditABranch(t *testing.T) {
 	ae.work()
 	claim := ae.take()
 	in := agentJobOf(t, claim)
-	if in.Base != "wp-222-queue" || in.DiffFrom != "main" || in.Permission != AgentRead || !strings.Contains(in.Prompt, "races in the merge queue") {
+	if in.Base != "wp-222-queue" || in.DiffFrom != "main" || in.Permission != AgentRead || !strings.Contains(in.Prompt, "What to look for: races in the merge queue") {
 		t.Fatalf("audit job = %+v", in)
 	}
 	ae.finish(claim.ID, "done", auditResult("", map[string]any{"title": "Two merges can take the same slot", "severity": "high", "problem": "x"}), "")
@@ -116,7 +116,7 @@ func TestAskGrokToAuditABranch(t *testing.T) {
 	}
 	id, _ := step.Outputs["AuditID"].(float64)
 	a, err := ae.s.GetAudit(ae.ctx, ae.admin, int64(id))
-	if err != nil || a.Repo != "me/app" || a.Ref != "wp-222-queue" || a.Base != "main" || a.Counts.Total != 1 || a.Automation != "Ask Grok" {
+	if err != nil || a.Title != "me/app branch wp-222-queue (against main)" || a.Counts.Total != 1 || a.Automation != "Ask Grok" {
 		t.Fatalf("audit = %+v %v", a, err)
 	}
 	if ns, _, _ := ae.s.ListNotifications(ae.ctx, ae.admin, false, 5); len(ns) == 0 || ns[0].Kind != NotifyAudit {

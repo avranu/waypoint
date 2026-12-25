@@ -185,7 +185,7 @@ func TestParseStackLog(t *testing.T) {
 	if tree, why := parseStackLog("waypoint-stack #7 7777777aaaa\nwaypoint-stack-tree "+treeA+"\n", heads); tree != "" || !strings.Contains(why, "merged 1 heads") {
 		t.Errorf("short log: %q %q", tree, why)
 	}
-	if tree, why := parseStackLog("waypoint-stack #8 8888888cccc\nwaypoint-stack #7 7777777aaaa\nwaypoint-stack-tree "+treeA+"\n", heads); tree != "" || !strings.Contains(why, "#8") || !strings.Contains(why, "#7") {
+	if tree, why := parseStackLog("waypoint-stack #8 8888888cccc\nwaypoint-stack #7 7777777aaaa\nwaypoint-stack-tree "+treeA+"\n", heads); tree != "" || !strings.Contains(why, "where the stack has #7") {
 		t.Errorf("out of order: %q %q", tree, why)
 	}
 	if tree, why := parseStackLog("no marker here", heads); tree != "" || why != "" {

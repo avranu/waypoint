@@ -177,45 +177,25 @@ func TestRun(t *testing.T) {
 	if text != run() {
 		t.Error("two runs differ")
 	}
-	hasLine := func(out string, must ...string) bool {
-		for line := range strings.SplitSeq(out, "\n") {
-			ok := true
-			for _, m := range must {
-				if !strings.Contains(line, m) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return true
-			}
-		}
-		return false
-	}
-	for _, want := range [][]string{
-		{"cross-group", "15", "down 12"},
-		{"pr > issues", "3 refs", "2 calls"},
-		{"extra", "unplaced"},
-		{"cycle", "issues pr"},
-	} {
-		if !hasLine(text, want...) {
-			t.Errorf("report lacks line with %q:\n%s", want, text)
+	for _, want := range []string{"cross-group references: 15; down 12", "1. pr > issues: 3 refs, 2 calls", "extra (unplaced)", "cycle (2): issues pr"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("report lacks %q:\n%s", want, text)
 		}
 	}
 	var r Report
 	if err := json.Unmarshal([]byte(run("-json")), &r); err != nil || r.Summary.Up != 3 {
 		t.Errorf("json: %v %+v", err, r.Summary)
 	}
-	if out := run("-edge", "pr>issues"); !hasLine(out, "pr_open.go:16", "notify", "func call") {
+	if out := run("-edge", "pr>issues"); !strings.Contains(out, "pr_open.go:16  notify  func call") {
 		t.Errorf("-edge:\n%s", out)
 	}
-	if out := run("-group", "pr"); !hasLine(out, "pr", "needs from other groups") || !strings.Contains(out, "UP") {
+	if out := run("-group", "pr"); !strings.Contains(out, "pr needs from other groups") || !strings.Contains(out, "UP") {
 		t.Errorf("-group:\n%s", out)
 	}
-	if out := run("-kernel-candidates", "-min-groups", "3"); !hasLine(out, "3 other groups", ": 1") || strings.Contains(out, "Service.tick") {
+	if out := run("-kernel-candidates", "-min-groups", "3"); !strings.Contains(out, "at least 3 other groups: 1") || strings.Contains(out, "Service.tick") {
 		t.Errorf("-kernel-candidates:\n%s", out)
 	}
-	if out := run("-suggest-order"); !strings.Contains(out, "kernel issues pr extra\n") {
+	if out := run("-suggest-order"); !strings.Contains(out, "order: kernel issues pr extra\n") {
 		t.Errorf("-suggest-order:\n%s", out)
 	}
 	if out := run("-affinity"); !strings.Contains(out, "top peers") || !strings.Contains(out, "pr 5 (56%)") {
@@ -224,7 +204,7 @@ func TestRun(t *testing.T) {
 	if out := run("-per-file", "-group", "issues_close"); !strings.Contains(out, "from core") || strings.Contains(out, "from core UP") {
 		t.Errorf("-per-file -group:\n%s", out)
 	}
-	if out := run("-top", "0"); strings.Contains(out, "pr > issues") {
+	if out := run("-top", "0"); strings.Contains(out, "1. pr > issues") {
 		t.Errorf("-top 0 lists an edge:\n%s", out)
 	}
 	if out := run("-h"); out != "" {

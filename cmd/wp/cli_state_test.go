@@ -198,9 +198,8 @@ func TestGateQueueFailClosedOnUnreadableState(t *testing.T) {
 
 func TestQueueTimedOutTextUnreadableState(t *testing.T) {
 	got := queueTimedOutText(queueResult{waited: 4 * time.Minute, unknown: true}, 20)
-	known := queueTimedOutText(queueResult{waited: 4 * time.Minute, unknown: false}, 20)
-	if got == known || strings.Contains(got, "20") {
-		t.Fatalf("text = %q (known = %q)", got, known)
+	if !strings.Contains(got, "could not be read") || strings.Contains(got, "20 agents are running") {
+		t.Fatalf("text = %q", got)
 	}
 	q := slotQueue{limit: 20, bound: time.Second, poll: time.Second,
 		w: gateWaits{now: func() func() time.Time {

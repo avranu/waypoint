@@ -409,13 +409,13 @@ func TestPromptAndAutomationRisk(t *testing.T) {
 	if a, err = f.s.UpdateAutomation(f.ctx, f.admin, a.ID, AutomationInput{Enabled: &on}); err != nil {
 		t.Fatal(err)
 	}
-	if r := level(RiskKindAutomation, a.ID); r.Level != RiskMedium || len(r.Reasons) == 0 || r.Reasons[0].Factor != riskAgentText || !strings.Contains(r.Reasons[0].Text, agent.Agent) {
-		t.Errorf("turned on by a person = %+v", r)
+	if r := level(RiskKindAutomation, a.ID); r.Level != RiskMedium || !strings.Contains(r.Summary(), "agent anthropic/claude-opus-5-5 wrote its rule") {
+		t.Errorf("turned on by a person = %s", r.Summary())
 	}
 	f.manual(a, nil)
 	f.work()
 	res := f.stop("halfway", running("go build"))
-	if len(res.Messages) != 1 || !strings.Contains(res.Text, agent.Agent) || !strings.Contains(res.Text, "no person") {
+	if len(res.Messages) != 1 || !strings.Contains(res.Text, "agent anthropic/claude-opus-5-5 wrote it and no person has reviewed it") {
 		t.Fatalf("the session reads: %q", res.Text)
 	}
 	theirs := res.Messages[0]

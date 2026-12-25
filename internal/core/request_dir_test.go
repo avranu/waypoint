@@ -151,7 +151,7 @@ func TestCommandFromRunnerJobNeverGuessesADirectory(t *testing.T) {
 	}
 	// The failure is on the run, for the person who pressed Run.
 	var msg string
-	if err := r.s.db.R.QueryRow(`SELECT error FROM request_cell_runs WHERE state = 'failed' ORDER BY id DESC LIMIT 1`).Scan(&msg); err != nil || !strings.Contains(msg, jobWorktree) || !strings.Contains(msg, "--dir") {
+	if err := r.s.db.R.QueryRow(`SELECT error FROM request_cell_runs WHERE state = 'failed' ORDER BY id DESC LIMIT 1`).Scan(&msg); err != nil || !strings.HasPrefix(msg, "Couldn't choose where to run it: it was filed in runner job worktree "+jobWorktree) {
 		t.Errorf("run error = %q (%v)", msg, err)
 	}
 }
@@ -203,7 +203,7 @@ func TestRequestShowsWhereRunRunsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := r.s.GetRequest(r.ctx, r.ana, q2.Ref, 0)
-	if err != nil || got.Cells[0].RunsIn != "" || got.Cells[0].CantRunIn == "" || !strings.Contains(got.Cells[0].CantRunIn, "file it again with --dir") {
+	if err != nil || got.Cells[0].RunsIn != "" || !strings.Contains(got.Cells[0].CantRunIn, "file it again with --dir") {
 		t.Errorf("cell: %+v (%v)", got.Cells[0], err)
 	}
 }

@@ -474,7 +474,7 @@ func TestObjectiveDiagnoseCommand(t *testing.T) {
 			t.Errorf("%v: exit %d, %q", args, code, out)
 		}
 	}
-	if out := e.wp("help", "objective", "diagnose"); !strings.Contains(out, "-f") || !strings.Contains(out, "-m") || !strings.Contains(out, "KEY (-f FILE | -m TEXT) [--ask]") {
+	if out := e.wp("help", "objective", "diagnose"); !strings.Contains(out, "KEY (-f FILE | -m TEXT) [--ask]") {
 		t.Errorf("help:\n%s", out)
 	}
 }

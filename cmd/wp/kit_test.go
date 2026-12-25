@@ -380,13 +380,13 @@ func TestKitSessionStart(t *testing.T) {
 		t.Fatalf("sync not started (%d tries):\n%s", refused, text)
 	}
 
-	out := sessionStartOutput(strings.Repeat("x", maxSessionContext-2500), "From the agent kit:\n- "+strings.Repeat("é", 2000))
+	out := sessionStartOutput(strings.Repeat("x", 7500), "From the agent kit:\n- "+strings.Repeat("é", 2000))
 	var v struct {
 		H struct {
 			Ctx string `json:"additionalContext"`
 		} `json:"hookSpecificOutput"`
 	}
-	if err := json.Unmarshal(out, &v); err != nil || len(v.H.Ctx) > 10000 || !strings.HasSuffix(v.H.Ctx, "…") || !strings.Contains(v.H.Ctx, sessionHint) {
+	if err := json.Unmarshal(out, &v); err != nil || len(v.H.Ctx) > maxSessionContext || !strings.HasSuffix(v.H.Ctx, "…") || !strings.Contains(v.H.Ctx, sessionHint) {
 		t.Fatalf("capped: %d %v", len(v.H.Ctx), err)
 	}
 
@@ -401,8 +401,8 @@ func TestKitSessionStart(t *testing.T) {
 	if err := json.Unmarshal(bigOut, &big); err != nil {
 		t.Fatalf("oversized unmarshal: %v", err)
 	}
-	if len(big.H.Ctx) > 10000 {
-		t.Fatalf("oversized SessionStart len = %d, want <= 10000", len(big.H.Ctx))
+	if len(big.H.Ctx) > maxSessionContext {
+		t.Fatalf("oversized SessionStart len = %d, want <= %d", len(big.H.Ctx), maxSessionContext)
 	}
 	if !strings.Contains(big.H.Ctx, contextCutNote) || !strings.Contains(big.H.Ctx, sessionHint) || strings.Contains(big.H.Ctx, "From the agent kit") {
 		t.Fatalf("oversized SessionStart should mark truncation, preserve sessionHint, and drop overflowing kit; len=%d", len(big.H.Ctx))

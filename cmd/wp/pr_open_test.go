@@ -211,10 +211,10 @@ func TestCLIPROpenAndShip(t *testing.T) {
 		}
 	}
 	out := e.wp("pr", "open", "--review")
-	if !strings.Contains(out, "adversarial review") || !strings.Contains(out, "without it") {
+	if !strings.Contains(out, "Notice: No adversarial review can be scheduled here: this isn't an agent session, so the pull request opens without it.") {
 		t.Errorf("pr open --review:\n%s", out)
 	}
-	if !strings.Contains(out, "robin/waypoint#41") || !strings.Contains(out, "Fix the redirect") || !strings.Contains(out, iss.Key) {
+	if !strings.Contains(out, "Opened robin/waypoint#41  Fix the redirect") || !strings.Contains(out, "Linked to "+iss.Key) {
 		t.Errorf("wp pr open:\n%s", out)
 	}
 	if len(fg.created) != 1 {
@@ -265,7 +265,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	}
 	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-opus")
 	out = e.wp("ship")
-	if !strings.Contains(out, "Reply template") || !strings.Contains(out, iss.Key) || !strings.Contains(out, "PR #41") || !strings.Contains(out, "cleared without losing work") {
+	if !strings.Contains(out, "Reply template (adapt it where it doesn't fit):") || !strings.Contains(out, iss.Key+" shipped in PR #41 (") || !strings.Contains(out, "The session can be cleared without losing work.") {
 		t.Errorf("agent ship reply:\n%s", out)
 	}
 	if strings.Contains(out, "Before you reply") {
@@ -273,7 +273,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	}
 	for _, args := range [][]string{{"ship", "--pr"}, {"ship", "--pr", "--skip-review", "tested by hand"}} {
 		got, code := e.run(args...)
-		if code != 0 || !strings.Contains(got, "Reply template") || !strings.Contains(got, iss.Key) || !strings.Contains(got, "PR #41") {
+		if code != 0 || !strings.Contains(got, "Reply template (adapt it where it doesn't fit):") || !strings.Contains(got, iss.Key+" shipped in PR #41 (") {
 			t.Errorf("wp %s: exit %d, want what wp ship gives:\n%s", strings.Join(args, " "), code, got)
 		}
 	}
@@ -282,8 +282,8 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	}
 	out = e.wp("ship")
 	prompt, reply, _ := strings.Cut(out, "Reply template")
-	if !strings.Contains(prompt, iss.Key) || !strings.Contains(prompt, "Step 2 only if real users still loop.") ||
-		!strings.Contains(prompt, "--parent "+iss.Key) || !strings.Contains(reply, "cleared") {
+	if !strings.Contains(prompt, "Before you reply: "+iss.Key+" mentions steps that may not be done") || !strings.Contains(prompt, `"Step 2 only if real users still loop."`) ||
+		!strings.Contains(prompt, "--parent "+iss.Key) || !strings.Contains(reply, "The session can be cleared") {
 		t.Errorf("put-off prompt:\n%s", out)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("changed"), 0o644); err != nil {
@@ -323,7 +323,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 		t.Fatal(err)
 	}
 	out = e.wp("pr", "open", "--draft", "--title", "Experiment", "-f", "body.md")
-	if !strings.Contains(out, "robin/waypoint#42") || !strings.Contains(out, "Experiment") || strings.Contains(out, "Linked to") {
+	if !strings.Contains(out, "Opened robin/waypoint#42  Experiment") || strings.Contains(out, "Linked to") {
 		t.Errorf("draft:\n%s", out)
 	}
 	if in := fg.created[1]; !in.Draft || in.Body != "My own words.\n" {
@@ -510,7 +510,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	if out = e.wp("pr", "show", n); !strings.Contains(out, "Linked issues:") || !strings.Contains(out, task.Key) || !strings.Contains(out, "In Review") || !strings.Contains(out, "Shipped then unlinked") {
 		t.Errorf("pr show lacks the linked issue:\n%s", out)
 	}
-	if out = e.wp("pr", "unlink", n); !strings.Contains(out, "robin/waypoint#"+n) || !strings.Contains(out, task.Key) || !strings.Contains(out, "Unlinked") {
+	if out = e.wp("pr", "unlink", n); !strings.Contains(out, "Unlinked robin/waypoint#"+n+" from "+task.Key) {
 		t.Errorf("pr unlink:\n%s", out)
 	}
 	if out = e.wp("show", task.Key); !strings.Contains(out, was) || strings.Contains(out, "In Review") {
@@ -549,7 +549,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	}
 	e.wp("take", review.Key)
 	out = e.wp("ship", "--urgent", "-m", "Looks right")
-	if !strings.Contains(out, viaDone.Key) || !strings.Contains(out, "'s work, so not armed or babysat") || !strings.Contains(out, "babysat") || len(fg.created) != before+1 {
+	if !strings.Contains(out, "it is "+viaDone.Key+"'s work, so not armed or babysat") || len(fg.created) != before+1 {
 		t.Errorf("another task's pull request:\n%s", out)
 	}
 	if !strings.Contains(out, "cut the line") {
@@ -625,7 +625,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	claimAt(dir, shipped.Key)
 	branch("no-key-11")
 	out, code = e.run("pr", "open")
-	if code != 0 || strings.Contains(out, "Linked to") || !strings.Contains(out, "Not linking "+shipped.Key) || !strings.Contains(out, "#9") || !strings.Contains(out, "merged") {
+	if code != 0 || strings.Contains(out, "Linked to") || !strings.Contains(out, "Not linking "+shipped.Key+" (the task taken here): its pull request #9 already merged") {
 		t.Errorf("a claim whose pull request merged linked (%d):\n%s", code, out)
 	}
 	sh(t, dir, "checkout", "-q", "main")
@@ -682,8 +682,8 @@ func TestCLIPROpenAndShip(t *testing.T) {
 		t.Errorf("base edits %v, want %v", fg.bases(), want)
 	}
 
-	hasUrgentNote := func(out string, n int) bool {
-		return strings.Contains(out, "This pull request is marked urgent") && strings.Contains(out, fmt.Sprintf("wp pr urgent %d --off", n))
+	note := func(n int) string {
+		return fmt.Sprintf("This pull request is marked urgent, so it delays other CI runs to cut the line; if you didn't intend that, run `wp pr urgent %d --off`.", n)
 	}
 	if err := c.updateState(func(s *State) { s.Claims = nil }); err != nil {
 		t.Fatal(err)
@@ -692,14 +692,14 @@ func TestCLIPROpenAndShip(t *testing.T) {
 		branch(fmt.Sprintf("urgent-%d", i))
 		out := e.wp(args...)
 		n := 40 + len(fg.created)
-		if !hasUrgentNote(out, n) {
+		if !strings.Contains(out, note(n)) {
 			t.Errorf("wp %v doesn't warn:\n%s", args, out)
 		}
 		if out := e.wp("pr", "open"); strings.Contains(out, "cut the line") {
 			t.Errorf("wp pr open without --urgent repeats the note:\n%s", out)
 		}
 	}
-	if out := e.wp("pr", "urgent", "41"); !hasUrgentNote(out, 41) {
+	if out := e.wp("pr", "urgent", "41"); !strings.Contains(out, note(41)) {
 		t.Errorf("wp pr urgent doesn't warn:\n%s", out)
 	}
 	if out := e.wp("pr", "urgent", "41", "--off"); strings.Contains(out, "cut the line") {

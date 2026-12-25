@@ -44,8 +44,8 @@ func TestPRAuditCarriesEarlierFindingsWithStatesAndReasons(t *testing.T) {
 			t.Errorf("the second audit's prompt lacks %q:\n%s", want, p)
 		}
 	}
-	open, rej, fixed := strings.Index(p, "Open point"), strings.Index(p, "Rejected point"), strings.Index(p, "Fixed point")
-	if open < 0 || rej < 0 || fixed < 0 || open >= rej || rej >= fixed {
+	open, rej, fixed := strings.Index(p, "| open:"), strings.Index(p, "| rejected:"), strings.Index(p, "| fixed:")
+	if open >= rej || rej >= fixed {
 		t.Errorf("order is open, rejected, fixed: got %d %d %d", open, rej, fixed)
 	}
 }

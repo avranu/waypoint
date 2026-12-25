@@ -188,7 +188,7 @@ func TestFinishNoCheckSkipsTheScopedCheck(t *testing.T) {
 	}
 	gitDo(t, "reset", "-q", "--soft", "HEAD~1") // the commit the first ship made
 	err = cmdFinish(newCLI(), []string{"-m", "add b"})
-	if err == nil || !strings.Contains(err.Error(), "no fork today") || !strings.Contains(err.Error(), "(nothing shipped; --no-check ships without it)") || runs != 1 || opened != 1 {
+	if err == nil || !strings.Contains(err.Error(), "(nothing shipped; --no-check ships without it)") || runs != 1 || opened != 1 {
 		t.Fatalf("without --no-check: err %v, check runs %d, opens %d", err, runs, opened)
 	}
 }

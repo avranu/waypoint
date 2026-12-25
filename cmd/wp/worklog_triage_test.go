@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -92,14 +91,10 @@ func TestChangeFacts(t *testing.T) {
 func TestCLIWorklogTriage(t *testing.T) {
 	e := newEnv(t)
 	e.login()
-	var tr struct {
-		Days  int          `json:"days"`
-		Total triageTotals `json:"total"`
-	}
-	if out := e.wp("worklog", "triage", "--days", "7", "--json"); json.Unmarshal([]byte(out), &tr) != nil || tr.Days != 7 || tr.Total.Assessed != 0 {
+	if out := e.wp("worklog", "triage", "--days", "7"); !strings.Contains(out, "No changes assessed in the last 7 days") {
 		t.Fatalf("%s", out)
 	}
-	if out, code := e.run("worklog", "triage", "--days", "0"); code != 2 || !strings.Contains(out, "--days") || !strings.Contains(out, "365") {
+	if out, code := e.run("worklog", "triage", "--days", "0"); code != 2 || !strings.Contains(out, "--days must be 1 to 365") {
 		t.Fatalf("%d %s", code, out)
 	}
 	if out := e.wp("worklog", "triage", "--json", "--rows"); !strings.Contains(out, `"version"`) {

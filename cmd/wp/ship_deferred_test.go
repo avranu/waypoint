@@ -117,7 +117,7 @@ func TestShipStopsOnceForDeferredTasks(t *testing.T) {
 	}{{`{"tasks":[],"text":""}`, 200}, {`{"error":"no"}`, 404}} {
 		reply, status = tc.reply, tc.status
 		out, _ = e.run(ship...)
-		if !strings.Contains(git("log", "--format=%s", "-1"), "Did it") {
+		if strings.Contains(out, "Not shipped yet") || !strings.Contains(git("log", "--format=%s", "-1"), "Did it") {
 			t.Errorf("status %d: the ship was stopped:\n%s", tc.status, out)
 		}
 		git("reset", "-q", "--soft", "HEAD~1")
@@ -128,7 +128,7 @@ func TestShipStopsOnceForDeferredTasks(t *testing.T) {
 	reply, status = `{"tasks":[{"key":"WP-9"}],"text":"Not shipped yet."}`, 200
 	t.Setenv("WAYPOINT_SESSION", "")
 	out, _ = e.run(ship...)
-	if len(asks) != asked || !strings.Contains(git("log", "--format=%s", "-1"), "Did it") {
+	if len(asks) != asked || strings.Contains(out, "Not shipped yet") {
 		t.Errorf("asked with no session: %d\n%s", len(asks)-asked, out)
 	}
 }
@@ -202,7 +202,7 @@ func TestShipAfterATextOfferShips(t *testing.T) {
 		t.Fatalf("the offer: %d\n%s", code, out)
 	}
 	out, _ = e.run(ship...)
-	if !strings.Contains(git("log", "--format=%s", "-1"), "Did it") || *asks != 2 {
+	if strings.Contains(out, "Not shipped yet") || !strings.Contains(git("log", "--format=%s", "-1"), "Did it") || *asks != 2 {
 		t.Fatalf("the second ship didn't ship (%d asks):\n%s", *asks, out)
 	}
 }

@@ -640,12 +640,12 @@ func TestFindSymbolUsesAndTrim(t *testing.T) {
 	if many == nil || len(many.Hits) != symbolPerFile || many.More <= 0 {
 		t.Fatalf("many: %+v", many)
 	}
-	if out := res.Render(); !strings.Contains(out, fmt.Sprintf("+%d more", many.More)) {
+	if out := res.Render(); !strings.Contains(out, fmt.Sprintf("… +%d more lines in this file", many.More)) {
 		t.Errorf("no more-lines note:\n%s", out)
 	}
 
 	res, err = ix.Find(ctx, "Span", FindOptions{Mode: ModeSymbol})
-	if err != nil || res.Files[0].Hits[0].End != 6 || !strings.Contains(res.Render(), "line 6") {
+	if err != nil || res.Files[0].Hits[0].End != 6 || !strings.Contains(res.Render(), "[to line 6]") {
 		t.Errorf("definition span: %v\n%s", err, res.Render())
 	}
 

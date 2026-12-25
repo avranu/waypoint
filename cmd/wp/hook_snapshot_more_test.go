@@ -358,8 +358,7 @@ func TestSnapshotCapsLongListsSoTheRestSurvives(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
 	writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model": "opus"}`)
 	writeFile(t, filepath.Join(home, ".claude.json"), `{"mcpServers": {"fs": {}}}`)
-	const totalSkills = 3000
-	for i := 0; i < totalSkills; i++ {
+	for i := 0; i < 3000; i++ {
 		if err := os.MkdirAll(filepath.Join(home, ".claude", "skills", fmt.Sprintf("a-rather-long-skill-name-%04d", i)), 0o755); err != nil {
 			t.Fatal(err)
 		}

@@ -328,7 +328,7 @@ func TestChainEntriesWithACLIAreChecked(t *testing.T) {
 	}
 	var rule *Automation
 	for _, a := range list {
-		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) > 0 && a.Rule.Actions[0].Type == "review" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) == 1 && a.Rule.Actions[0].Type == "review" && a.Rule.Actions[0].Focus == "" && len(a.Rule.Actions[0].Extra) == 0 {
 			rule = a
 		}
 	}
@@ -383,7 +383,7 @@ func TestReviewRuleOnARunner(t *testing.T) {
 	list, _ := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
 	var rule *Automation
 	for _, a := range list {
-		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) > 0 && a.Rule.Actions[0].Type == "review" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) == 1 && a.Rule.Actions[0].Type == "review" && a.Rule.Actions[0].Focus == "" && len(a.Rule.Actions[0].Extra) == 0 {
 			rule = a
 		}
 	}
@@ -497,7 +497,7 @@ func TestBotReviewSkipsRemovedAndDisabledRunnerOwner(t *testing.T) {
 	}
 	var rule *Automation
 	for _, a := range list {
-		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) > 0 && a.Rule.Actions[0].Type == "review" {
+		if a.Rule.Trigger.Event == "pr_updated" && len(a.Rule.Actions) == 1 && a.Rule.Actions[0].Type == "review" && a.Rule.Actions[0].Focus == "" && len(a.Rule.Actions[0].Extra) == 0 {
 			rule = a
 		}
 	}

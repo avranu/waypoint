@@ -230,7 +230,7 @@ func TestRerunPullRequestRefusesClosedNoTokenAndStrangers(t *testing.T) {
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET token = '' WHERE id = ?`, pr.ForgeID); err != nil {
 		t.Fatal(err)
 	}
-	if err := ask(be.agent); !IsInvalid(err) || !strings.Contains(err.Error(), "can't re-run jobs") {
+	if err := ask(be.agent); err == nil || !IsInvalid(err) || !strings.Contains(err.Error(), "can't re-run jobs") {
 		t.Errorf("no token: %v", err)
 	}
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET token = 'tok' WHERE id = ?`, pr.ForgeID); err != nil {

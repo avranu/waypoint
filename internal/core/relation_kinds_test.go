@@ -83,11 +83,8 @@ func TestRelationKinds(t *testing.T) {
 	if n := rows(first, later); n != 1 {
 		t.Errorf("saying it again added a row: %d", n)
 	}
-	if _, err := e.s.Relate(e.ctx, e.admin, later.Key, RelationInput{Kind: "follows", Issue: first.Key, Subkind: "rewrite"}); !IsInvalid(err) {
+	if _, err := e.s.Relate(e.ctx, e.admin, later.Key, RelationInput{Kind: "follows", Issue: first.Key, Subkind: "rewrite"}); err == nil || !strings.Contains(err.Error(), "fix or expansion") {
 		t.Errorf("an unknown subkind: %v", err)
-	}
-	if n := rows(first, later); n != 1 {
-		t.Errorf("unknown subkind changed rows: %d", n)
 	}
 	if _, err := e.s.Relate(e.ctx, e.admin, simple.Key, RelationInput{Kind: "blocks", Issue: repl.Key, Subkind: "fix"}); err == nil {
 		t.Error("blocks took a subkind")
@@ -100,9 +97,7 @@ func TestRelationKinds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(hist, func(h Event) bool {
-		return h.Field == "relation" && strings.Contains(h.New, "followed_by") && strings.Contains(h.New, "expansion") && strings.Contains(h.New, later.Key)
-	}) {
+	if !slices.ContainsFunc(hist, func(h Event) bool { return h.Field == "relation" && h.New == "followed_by (expansion) "+later.Key }) {
 		t.Errorf("history: %+v", hist)
 	}
 

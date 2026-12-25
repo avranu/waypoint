@@ -39,7 +39,7 @@ func TestOutcomesOfProviderErrors(t *testing.T) {
 func TestRunErrorSaysWhatHappened(t *testing.T) {
 	log := []ModelAttempt{{Outcome: "rate_limit", Error: "secret-host:4096"}, {Outcome: "rate_limit"}, {Outcome: "server"}, {Outcome: "unavailable"}}
 	got := runErrorText(&errProvidersDown{}, log)
-	if !strings.Contains(got, "rate limited (2)") || !strings.Contains(got, "server errors (1)") || !strings.Contains(got, "unavailable (1)") || strings.Contains(got, "secret") {
+	if !strings.Contains(got, "rate limited (2), server errors (1), unavailable (1)") || strings.Contains(got, "secret") {
 		t.Errorf("providers down: %q", got)
 	}
 	if got := runErrorText(errAllModelsFailed, []ModelAttempt{{Outcome: "bad_output"}, {Outcome: "error"}}); got != "every model failed: bad answers (1), other errors (1)" {

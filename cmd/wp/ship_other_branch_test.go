@@ -90,15 +90,7 @@ func TestShipOnBranchNamedForAnotherTask(t *testing.T) {
 		}
 		return e.wp("pr", "show", m[1]+m[2])
 	}
-	issueStatus := func(key string) string {
-		t.Helper()
-		iss, err := e.svc.GetIssue(ctx, me, key)
-		if err != nil {
-			t.Fatalf("GetIssue(%s): %v", key, err)
-		}
-		return iss.Status.Name
-	}
-	inReview := func(key string) bool { return issueStatus(key) == "In Review" }
+	inReview := func(key string) bool { return strings.Contains(e.wp("show", key), "[In Review]") }
 
 	given := task("Given by key")
 	pushed("Older copies stay private (" + given + ")")
@@ -120,8 +112,8 @@ func TestShipOnBranchNamedForAnotherTask(t *testing.T) {
 	if links := prLinks(out); !strings.Contains(links, held) || strings.Contains(links, other) {
 		t.Errorf("linked to the wrong task:\n%s", links)
 	}
-	if st := issueStatus(other); st == "In Review" {
-		t.Errorf("the branch's task moved to %q", st)
+	if show := e.wp("show", other); strings.Contains(show, "In Review") {
+		t.Errorf("the branch's task moved:\n%s", show)
 	}
 
 	review := task("A review with no code")
@@ -130,8 +122,8 @@ func TestShipOnBranchNamedForAnotherTask(t *testing.T) {
 	if len(fg.created) != 2 || !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp pr open --issue "+review) {
 		t.Errorf("commits naming nothing (%d opened):\n%s", len(fg.created), out)
 	}
-	if st := issueStatus(review); st != "Done" {
-		t.Errorf("the task didn't finish: status %q", st)
+	if show := e.wp("show", review); !strings.Contains(show, "[Done]") {
+		t.Errorf("the task didn't finish:\n%s", show)
 	}
 
 	mentioned := task("Only mentioned")
@@ -150,7 +142,7 @@ func TestShipOnBranchNamedForAnotherTask(t *testing.T) {
 	again := task("Finished already")
 	pushed("The work (" + again + ")")
 	e.wp("ship", again, "-m", "First", "--no-ship")
-	if out, code := e.run("ship", again, "-m", "Again"); code == 0 || len(fg.created) != 2 {
+	if out, code := e.run("ship", again, "-m", "Again"); len(fg.created) != 2 || !strings.Contains(out, "already Done") {
 		t.Errorf("a finished task's commit shipped again (%d opened, exit %d):\n%s", len(fg.created), code, out)
 	}
 
@@ -162,14 +154,14 @@ func TestShipOnBranchNamedForAnotherTask(t *testing.T) {
 		t.Errorf("a failed lookup (%d opened, exit %d):\n%s", len(fg.created), code, out)
 	}
 	unreadable.Store("")
-	if st := issueStatus(unread); st == "Done" {
-		t.Errorf("finished on a failed lookup: status %q", st)
+	if show := e.wp("show", unread); strings.Contains(show, "[Done]") {
+		t.Errorf("finished on a failed lookup:\n%s", show)
 	}
 	unreadable.Store(unread)
 	e.wp("ship", unread, "-m", "Not its", "--no-ship")
 	unreadable.Store("")
-	if st := issueStatus(unread); st != "Done" {
-		t.Errorf("--no-ship didn't finish it: status %q", st)
+	if show := e.wp("show", unread); !strings.Contains(show, "[Done]") {
+		t.Errorf("--no-ship didn't finish it:\n%s", show)
 	}
 
 	mixed := task("One commit of several")
@@ -208,11 +200,11 @@ func TestShipOnBranchNamedForAnotherTask(t *testing.T) {
 	one, two := task("One of two"), task("Two of two")
 	pushed("Fix it (" + one + ")")
 	out = e.wp("done", one, two, "-m", "Reviewed")
-	if len(fg.created) != 3 || !strings.Contains(out, "wp pr open --issue "+one) || !strings.Contains(out, "wp pr open --issue "+two) || strings.Contains(out, "--issue KEY") {
+	if len(fg.created) != 3 || !strings.Contains(out, "wp pr open --issue "+one+" or wp pr open --issue "+two) || strings.Contains(out, "--issue KEY") {
 		t.Errorf("finishing several (%d opened):\n%s", len(fg.created), out)
 	}
-	if st := issueStatus(one); st != "Done" {
-		t.Errorf("the task didn't finish: status %q", st)
+	if show := e.wp("show", one); !strings.Contains(show, "[Done]") {
+		t.Errorf("the task didn't finish:\n%s", show)
 	}
 
 	quiet := task("In JSON")

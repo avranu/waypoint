@@ -96,18 +96,17 @@ func TestNoTaskText(t *testing.T) {
 func TestCLIUsageTaskNone(t *testing.T) {
 	e := newEnv(t)
 	e.login()
-	var r7 noTaskReport
-	if err := json.Unmarshal([]byte(e.wp("report", "usage", "--no-task", "--days", "7", "--json")), &r7); err != nil || r7.Days != 7 || r7.NoTaskUSD != 0 {
-		t.Errorf("report json: %+v, %v", r7, err)
+	out := e.wp("report", "usage", "--no-task", "--days", "7")
+	if !strings.Contains(out, "Spend, last 7 days") || !strings.Contains(out, "on no task $0.00") {
+		t.Errorf("text: %s", out)
 	}
 	var r noTaskReport
 	if err := json.Unmarshal([]byte(e.wp("usage", "task", "--none", "--json")), &r); err != nil || r.Days != 30 {
 		t.Errorf("json: %+v, %v", r, err)
 	}
 	// The old name still runs it.
-	var rOld noTaskReport
-	if err := json.Unmarshal([]byte(e.wp("usage", "task", "--none", "--days", "7", "--json")), &rOld); err != nil || rOld.Days != 7 {
-		t.Errorf("old name json: %+v, %v", rOld, err)
+	if out := e.wp("usage", "task", "--none", "--days", "7"); !strings.Contains(out, "Spend, last 7 days") {
+		t.Errorf("old name: %s", out)
 	}
 	if out, code := e.run("report", "usage", "--no-task", "--task", "WP-1"); code == 0 || !strings.Contains(out, "leave out --task and --session") {
 		t.Errorf("--task with --no-task: %d %s", code, out)

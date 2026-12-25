@@ -55,7 +55,7 @@ func TestGoalTraces(t *testing.T) {
 	agent.Agent = "anthropic/claude-opus-5-5"
 
 	o := e.goals(e.admin, p.Key)
-	if o.Scoped || len(o.Goals) != 0 || len(o.Ask) == 0 || !strings.Contains(o.Ask[0], p.Name) || !strings.Contains(o.Ask[0], "?") {
+	if o.Scoped || len(o.Goals) != 0 || len(o.Ask) == 0 || !strings.Contains(o.Ask[0], "What should Alpha do") {
 		t.Fatalf("empty view = %+v", o)
 	}
 
@@ -262,7 +262,7 @@ func TestGoalDrift(t *testing.T) {
 	}
 	var body string
 	_ = e.s.db.R.QueryRow(`SELECT body FROM notifications WHERE kind = ?`, NotifyGoals).Scan(&body)
-	if !strings.Contains(body, "1 open task") || !strings.Contains(body, "goal") || !strings.Contains(body, "no person asked for") {
+	if !strings.Contains(body, "1 open task traces to no approved goal") || !strings.Contains(body, "no person asked for") {
 		t.Errorf("body = %q", body)
 	}
 	e.s.maybeGoalDrift(e.ctx)

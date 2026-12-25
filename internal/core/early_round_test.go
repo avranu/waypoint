@@ -49,7 +49,7 @@ func TestEarlyRoundNamesRunningChecks(t *testing.T) {
 	}
 	p := be.jobInput(jobs[0]).Prompt
 	for _, want := range []string{"CI has not finished on this head: ci / test still running", "Run the tests of what you change",
-		"Failed checks", "ci / lint"} {
+		"## Failed checks", "### ci / lint"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("the prompt lacks %q:\n%s", want, p)
 		}

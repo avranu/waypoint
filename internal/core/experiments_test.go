@@ -225,11 +225,11 @@ func TestExperimentCompare(t *testing.T) {
 	}
 
 	r := experimentCompare(d, run(5, 5), map[string][]*expTask{"brief": synthTasks(5, true, spread(1)), "none": synthTasks(5, true, spread(1))}, "done", now)
-	if r.Kind != "few" {
+	if r.Kind != "few" || !strings.Contains(r.Verdict, "Too few") {
 		t.Errorf("few: %s %s", r.Kind, r.Verdict)
 	}
 	r = experimentCompare(d, run(60, 60), map[string][]*expTask{"brief": synthTasks(60, true, spread(1)), "none": synthTasks(60, true, spread(1))}, "done", now)
-	if r.Kind != "none" || r.MDE == nil || r.PerArm == 0 {
+	if r.Kind != "none" || r.MDE == nil || r.PerArm == 0 || !strings.Contains(r.Verdict, "not the same as no difference") {
 		t.Errorf("same: %s %s %v", r.Kind, r.Verdict, r.MDE)
 	}
 	st := r.Arms[1].Stats[metricIndex("cost_usd")]

@@ -113,7 +113,7 @@ func TestRoundAuditOutlivesTheRound(t *testing.T) {
 		}
 		var title string
 		_ = a.s.db.R.QueryRow(`SELECT title FROM issues WHERE id = ?`, st.fixIssue).Scan(&title)
-		if !strings.Contains(title, itoa64(audit)) {
+		if !strings.Contains(title, "Check audit #"+itoa64(audit)) {
 			t.Errorf("fix task = %q", title)
 		}
 		a.s.sweepRounds(a.ctx)
@@ -187,7 +187,7 @@ func TestRoundOutwaitsItsAudit(t *testing.T) {
 	if st.reason != WaitAudit || len(a.jobs) != 0 {
 		t.Fatalf("gave up within its patience: %+v %+v", st, a.jobs)
 	}
-	if !strings.Contains(st.detail, "Sonnet") {
+	if !strings.Contains(st.detail, "a Sonnet review in a new session starts beside it in ") {
 		t.Errorf("the wait doesn't say when the Sonnet review starts: %q", st.detail)
 	}
 	a.tick(reviewAuditPatience)

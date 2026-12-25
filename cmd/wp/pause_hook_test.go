@@ -37,18 +37,10 @@ func TestSessionPauseHooks(t *testing.T) {
 
 	c.savePause(json.RawMessage(nil))
 	c.savePause(json.RawMessage(testPause))
-	var hookOut struct {
-		H struct {
-			Decision string `json:"permissionDecision"`
-			Reason   string `json:"permissionDecisionReason"`
-			Context  string `json:"additionalContext"`
-		} `json:"hookSpecificOutput"`
-	}
-	if g := gate(); json.Unmarshal([]byte(g), &hookOut) != nil || hookOut.H.Decision != "deny" || !strings.Contains(hookOut.H.Reason, "Robin") || !strings.Contains(hookOut.H.Reason, "41% of the week") {
+	if g := gate(); !strings.Contains(g, `"permissionDecision":"deny"`) || !strings.Contains(g, "Robin paused agents") || !strings.Contains(g, "41% of the week") {
 		t.Errorf("gate while paused: %s", g)
 	}
-	hookOut.H.Decision, hookOut.H.Reason, hookOut.H.Context = "", "", ""
-	if n := nudge("s1"); n == "" || json.Unmarshal([]byte(n), &hookOut) != nil || hookOut.H.Decision != "" || !strings.Contains(hookOut.H.Context, "Robin") {
+	if n := nudge("s1"); !strings.Contains(n, "note what is left") || strings.Contains(n, `"permissionDecision":"deny"`) {
 		t.Errorf("first nudge: %s", n)
 	}
 	if n := nudge("s1"); n != "" {

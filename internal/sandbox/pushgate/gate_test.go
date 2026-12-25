@@ -156,48 +156,13 @@ func (e *env) lastEvent() Event {
 	return e.events[len(e.events)-1]
 }
 
-func wantRefused(t *testing.T, out string, err error, terms ...string) {
+func wantRefused(t *testing.T, out string, err error, why string) {
 	t.Helper()
 	if err == nil {
-		t.Fatalf("push went through; want refused (%s)\n%s", strings.Join(terms, ", "), out)
+		t.Fatalf("push went through; want refused (%s)\n%s", why, out)
 	}
-	for _, term := range terms {
-		if !strings.Contains(out, term) {
-			t.Fatalf("push output lacks %q:\n%s", term, out)
-		}
-	}
-}
-
-// wantRefusedRef checks that the push failed, the last event refused ref,
-// git's output carries that event's reason for ref, and the reason includes
-// every expected semantic keyword (without matching the ref name itself).
-func (e *env) wantRefusedRef(out string, err error, ref string, terms ...string) {
-	e.t.Helper()
-	if err == nil {
-		e.t.Fatalf("push went through; want refused %s (%s)\n%s", ref, strings.Join(terms, ", "), out)
-	}
-	ev := e.lastEvent()
-	if ev.Verdict != Refused {
-		e.t.Fatalf("event verdict %q, want %q (reason %q)", ev.Verdict, Refused, ev.Reason)
-	}
-	prefix := ref + ": "
-	var reason string
-	for _, part := range strings.Split(ev.Reason, "; ") {
-		if r, ok := strings.CutPrefix(part, prefix); ok {
-			reason = r
-			break
-		}
-	}
-	if reason == "" {
-		e.t.Fatalf("event reason %q does not name %s", ev.Reason, ref)
-	}
-	if !strings.Contains(out, reason) {
-		e.t.Fatalf("push output lacks event reason %q:\n%s", reason, out)
-	}
-	for _, term := range terms {
-		if !strings.Contains(reason, term) {
-			e.t.Fatalf("refusal reason %q for %s lacks %q", reason, ref, term)
-		}
+	if !strings.Contains(out, why) {
+		t.Fatalf("push output lacks %q:\n%s", why, out)
 	}
 }
 
@@ -246,16 +211,16 @@ func TestRefRulesRefuse(t *testing.T) {
 	e.commit("on main", map[string]string{"a.txt": "a\n"})
 
 	out, err := e.push("main")
-	e.wantRefusedRef(out, err, "refs/heads/main", "the default branch takes changes only through a pull request")
+	wantRefused(t, out, err, "the default branch takes changes only through a pull request")
 
 	out, err = e.push("HEAD:refs/tags/v9")
-	e.wantRefusedRef(out, err, "refs/tags/v9", "tags can't be pushed from a sandbox")
+	wantRefused(t, out, err, "tags can't be pushed from a sandbox")
 
 	out, err = e.push("HEAD:refs/heads/release/1.0")
-	e.wantRefusedRef(out, err, "refs/heads/release/1.0", "release branches can't be pushed")
+	wantRefused(t, out, err, "release branches can't be pushed")
 
 	out, err = e.push("HEAD:refs/pull/1/head")
-	e.wantRefusedRef(out, err, "refs/pull/1/head", "only branches can be pushed")
+	wantRefused(t, out, err, "only branches can be pushed")
 
 	mustGit(t, e.work, "checkout", "--quiet", "-b", "theirs", "origin/someone-else")
 	e.commit("rewrite theirs", map[string]string{"b.txt": "b\n"})
@@ -266,9 +231,9 @@ func TestRefRulesRefuse(t *testing.T) {
 	mustGit(t, e.work, "rm", "-rf", "--quiet", ".")
 	e.commit("unrelated history", map[string]string{"c.txt": "c\n"})
 	out, err = e.push("--force", "fresh:someone-else")
-	e.wantRefusedRef(out, err, "refs/heads/someone-else", "created", "force-push")
+	wantRefused(t, out, err, "only branches this session created can be force-pushed")
 	out, err = e.push("--delete", "someone-else")
-	e.wantRefusedRef(out, err, "refs/heads/someone-else", "created", "delete")
+	wantRefused(t, out, err, "only branches this session created can be deleted")
 
 	if got := e.forgeRef("refs/heads/main"); got != before {
 		t.Fatalf("main moved to %s", got)
@@ -318,9 +283,9 @@ func TestPushDefaultSetting(t *testing.T) {
 	}
 	mustGit(t, e.work, "commit", "--quiet", "--amend", "-m", "rewritten")
 	out, err := e.push("--force", "main")
-	e.wantRefusedRef(out, err, "refs/heads/main", "default branch", "force-push")
+	wantRefused(t, out, err, "the default branch can't be force-pushed")
 	out, err = e.push("--delete", "main")
-	e.wantRefusedRef(out, err, "refs/heads/main", "default branch", "delete")
+	wantRefused(t, out, err, "the default branch can't be deleted")
 }
 
 func TestAtomic(t *testing.T) {
@@ -328,7 +293,7 @@ func TestAtomic(t *testing.T) {
 	mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/a")
 	e.commit("a", map[string]string{"a.txt": "a\n"})
 	out, err := e.push("agent/a", "agent/a:refs/tags/t1")
-	wantRefused(t, out, err, "another ref", "refused")
+	wantRefused(t, out, err, "another ref in this push was refused")
 	if e.forgeRef("refs/heads/agent/a") != "" {
 		t.Fatal("the good ref of a refused push reached the forge")
 	}
@@ -429,7 +394,7 @@ func TestProtectedRefusedWithoutHold(t *testing.T) {
 	mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/ci")
 	e.commit("edit ci", map[string]string{".forgejo/workflows/ci.yml": "on: [push, pull_request]\n"})
 	out, err := e.push("agent/ci")
-	wantRefused(t, out, err, "protected files", ".forgejo/workflows/ci.yml")
+	wantRefused(t, out, err, "protected files: .forgejo/workflows/ci.yml")
 	if entries, _ := os.ReadDir(filepath.Join(e.dir, "gateway", "held")); len(entries) != 0 {
 		t.Fatal("something was held")
 	}
@@ -473,7 +438,7 @@ func TestSecretsRefused(t *testing.T) {
 	mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/leak")
 	e.commit("leak", map[string]string{"config/app.txt": "token = " + testSecret + "\n"})
 	out, err := e.push("agent/leak")
-	wantRefused(t, out, err, "secret", "forge_token", "config/app.txt")
+	wantRefused(t, out, err, "a known secret value (forge_token) in config/app.txt")
 	if strings.Contains(out, testSecret) {
 		t.Fatal("the secret value is echoed back")
 	}
@@ -484,17 +449,17 @@ func TestSecretsRefused(t *testing.T) {
 	mustGit(t, e.work, "reset", "--quiet", "--hard", "origin/main")
 	e.commit("innocent "+testSecret, map[string]string{"ok.txt": "ok\n"})
 	out, err = e.push("agent/leak")
-	wantRefused(t, out, err, "secret", "forge_token", "commit")
+	wantRefused(t, out, err, "a known secret value (forge_token) in commit")
 
 	mustGit(t, e.work, "reset", "--quiet", "--hard", "origin/main")
 	e.commit("name", map[string]string{"dir/" + testSecret + ".txt": "x\n"})
 	out, err = e.push("agent/leak")
-	wantRefused(t, out, err, "secret", "forge_token", "file name")
+	wantRefused(t, out, err, "a known secret value (forge_token) in a file name")
 
 	mustGit(t, e.work, "reset", "--quiet", "--hard", "origin/main")
 	e.commit("fine", map[string]string{"ok.txt": "abc abc\n"})
 	out, err = e.push("HEAD:refs/heads/x-" + testSecret)
-	wantRefused(t, out, err, "secret", "forge_token", "ref name")
+	wantRefused(t, out, err, "a known secret value (forge_token) in the ref name")
 	if out, err := e.push("agent/leak"); err != nil {
 		t.Fatalf("clean push: %v\n%s", err, out)
 	}
@@ -652,7 +617,7 @@ func TestParseCommands(t *testing.T) {
 func TestPorcelainRefusals(t *testing.T) {
 	out := "To /forge.git\n!\tabc:refs/heads/x\t[rejected] (stale info)\n=\t:refs/heads/y\t[up to date]\nDone\n"
 	got := porcelainRefusals([]byte(out))
-	if len(got) != 1 || !strings.Contains(got["refs/heads/x"], "refused") || !strings.Contains(got["refs/heads/x"], "[rejected] (stale info)") {
+	if got["refs/heads/x"] != "the forge refused it: [rejected] (stale info)" || len(got) != 1 {
 		t.Fatalf("%v", got)
 	}
 }

@@ -167,7 +167,7 @@ func TestSweepFilesOnceAndMeasuresRecurrence(t *testing.T) {
 		t.Fatalf("one task, got %d", len(got))
 	}
 	task := got[0]
-	if !strings.Contains(task.Title, "merge queue") || !strings.Contains(task.Description, file) || !strings.Contains(task.Description, first.Key) || !strings.Contains(task.Description, "3 times") || !strings.Contains(task.Description, "Won't Do") {
+	if !strings.Contains(task.Title, "merge queue") || !strings.Contains(task.Description, file) || !strings.Contains(task.Description, first.Key) || !strings.Contains(task.Description, "came up 3 times") || !strings.Contains(task.Description, "Won't Do") {
 		t.Fatalf("the task: %q\n%s", task.Title, task.Description)
 	}
 	if PriorityName(task.Priority) != "low" {
@@ -485,7 +485,7 @@ func TestFlakeCauseKeysTheFailureNotThePath(t *testing.T) {
 	if k := key("cmd/juno/main.go:16:2: could not import x/y (-: " + compiler + ": signal: killed) (typecheck)"); !strings.Contains(k, "killed") {
 		t.Errorf("the key lost the cause: %q", k)
 	}
-	if _, name := flakeCause("Flaky in CI: CI / go", "**CI / go (pull_request)** (/r/1)\n\n````text\ncmd/a.go:1:1: compile: signal: killed\n````\n"); !strings.Contains(name, "CI / go") || !strings.Contains(name, "compile: signal: killed") {
+	if _, name := flakeCause("Flaky in CI: CI / go", "**CI / go (pull_request)** (/r/1)\n\n````text\ncmd/a.go:1:1: compile: signal: killed\n````\n"); name != "CI / go keeps failing: compile: signal: killed" {
 		t.Errorf("name %q", name)
 	}
 }

@@ -118,7 +118,7 @@ func TestSafetyScreenAsksTheDecisionModelFirst(t *testing.T) {
 	}
 
 	ts := screen("Tidy the queue code", "Split queue.go's long function.")
-	if ts == nil || ts.Verdict != SafetyClear || !strings.Contains(ts.Model, "jev-1.14.0") || g.screens() != 0 || j.asked() != 1 {
+	if ts == nil || ts.Verdict != SafetyClear || ts.Model != "LLM gateway · jev-1.14.0" || g.screens() != 0 || j.asked() != 1 {
 		t.Fatalf("plain task: %+v, chat screens %d, decisions %d", ts, g.screens(), j.asked())
 	}
 	b := j.bodies[0]
@@ -145,7 +145,7 @@ func TestSafetyScreenAsksTheDecisionModelFirst(t *testing.T) {
 	j.yes, j.status = nil, 403
 	g.answer = `{"flags": [], "reason": ""}`
 	ts = screen("Rename a helper", "Rename fooBar to foo.")
-	if ts == nil || ts.Verdict != SafetyClear || strings.Contains(ts.Model, "jev-1.14.0") || g.screens() != 3 {
+	if ts == nil || ts.Verdict != SafetyClear || ts.Model == "LLM gateway · jev-1.14.0" || g.screens() != 3 {
 		t.Fatalf("refused: %+v, chat screens %d", ts, g.screens())
 	}
 }
@@ -302,7 +302,7 @@ func TestDecideCoolsDownOnUpstreamQuotaAndUnsupportedModel(t *testing.T) {
 			mu.Unlock()
 			e.setClock(e.clockNow().Add(stockQuotaWait + time.Second))
 			ts3 := screen("Third task")
-			if ts3 == nil || ts3.Verdict != SafetyClear || !strings.Contains(ts3.Model, "jev-1.14.0") {
+			if ts3 == nil || ts3.Verdict != SafetyClear || ts3.Model != "LLM gateway · jev-1.14.0" {
 				t.Fatalf("after cooldown, jev should recover and clear task: %+v", ts3)
 			}
 		})

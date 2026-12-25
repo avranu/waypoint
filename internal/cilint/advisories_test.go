@@ -76,34 +76,12 @@ func TestAdvisoriesScript(t *testing.T) {
 	a := write("a.json", npmReport("GHSA-a"))
 	clean := write("clean.json", `{"vulnerabilities":{}}`)
 
-	hasLine := func(out string, must []string, forbid ...string) bool {
-		for line := range strings.SplitSeq(out, "\n") {
-			ok := true
-			for _, m := range must {
-				if !strings.Contains(line, m) {
-					ok = false
-					break
-				}
-			}
-			for _, f := range forbid {
-				if strings.Contains(line, f) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return true
-			}
-		}
-		return false
-	}
-
 	out, code := run([]string{"check", "npm", "pr"}, ab, a)
-	if code == 0 || !hasLine(out, []string{"::error", "GHSA-b"}, "GHSA-a") || strings.Contains(out, "GHSA-a") {
+	if code == 0 || !strings.Contains(out, "this change adds GHSA-b over main") || strings.Contains(out, "adds GHSA-a") {
 		t.Errorf("tree A,B over main A: want failure naming only GHSA-b, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "pr"}, a, a)
-	if code != 0 || !hasLine(out, []string{"::warning", "on main", "GHSA-a"}, "fixed") {
+	if code != 0 || !strings.Contains(out, "::warning title=Advisory on main::") || !strings.Contains(out, "GHSA-a") {
 		t.Errorf("tree A over main A: want a pass with the warning, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "pr"}, clean, "")
@@ -111,7 +89,7 @@ func TestAdvisoriesScript(t *testing.T) {
 		t.Errorf("clean tree: want a silent pass, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "main"}, a, "")
-	if code == 0 || !hasLine(out, []string{"::error", "npm", "GHSA-a"}) {
+	if code == 0 || !strings.Contains(out, "::error title=Advisories on main::npm: GHSA-a") {
 		t.Errorf("main with a finding: want failure, got %d: %s", code, out)
 	}
 	gov := write("gov.json", `{"config":{}}
@@ -121,36 +99,36 @@ func TestAdvisoriesScript(t *testing.T) {
 {"finding":{"osv":"GO-2","trace":[{"function":"F","module":"m"}]}}
 `)
 	out, code = run([]string{"check", "go", "pr"}, gov, write("empty.json", ""))
-	if code == 0 || !hasLine(out, []string{"::error", "GO-2"}) || strings.Contains(out, "GO-1") {
+	if code == 0 || !strings.Contains(out, "adds GO-2 over main") || strings.Contains(out, "GO-1") {
 		t.Errorf("govulncheck: want GO-2 only, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "go", "pr"}, gov, gov)
-	if code != 0 || !hasLine(out, []string{"::warning", "on main", "go", "GO-2"}, "fixed") {
+	if code != 0 || !strings.Contains(out, "::warning title=Advisory on main::go: GO-2 also on main") {
 		t.Errorf("govulncheck, also on main: want a pass with the warning, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "go", "main"}, gov, "")
-	if code == 0 || !hasLine(out, []string{"::error", "go", "GO-2"}) {
+	if code == 0 || !strings.Contains(out, "::error title=Advisories on main::go: GO-2") {
 		t.Errorf("govulncheck on main: want failure, got %d: %s", code, out)
 	}
 
 	out, code = run([]string{"check", "npm", "pr"}, ab, clean, "ADVISORIES_BASE_JSON="+ab)
-	if code != 0 || !hasLine(out, []string{"::warning", "fixed on main", "npm", "GHSA-a,GHSA-b"}) {
+	if code != 0 || !strings.Contains(out, "::warning title=Advisory fixed on main::npm: GHSA-a,GHSA-b") {
 		t.Errorf("stale branch: want a pass with the warning, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "pr"}, ab, clean, "ADVISORIES_BASE_JSON="+a)
-	if code == 0 || !hasLine(out, []string{"::error", "GHSA-b"}, "GHSA-a") || !hasLine(out, []string{"::warning", "fixed on main", "npm", "GHSA-a"}, "GHSA-b") {
+	if code == 0 || !strings.Contains(out, "this change adds GHSA-b over main") || !strings.Contains(out, "Advisory fixed on main::npm: GHSA-a ") {
 		t.Errorf("stale branch that adds one: want failure naming only GHSA-b, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "pr"}, write("aa.json", npmReport("GHSA-a", "GHSA-a")), a)
-	if code != 0 || strings.Contains(out, "::error") {
+	if code != 0 || strings.Contains(out, "this change adds") {
 		t.Errorf("an id on two packages, on main once: want a pass, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "pr"}, write("low.json", npmReport("GHSA-m/moderate", "GHSA-l/low")), "")
-	if code != 0 || !hasLine(out, []string{"npm", "none"}) || strings.Contains(out, "::warning") || strings.Contains(out, "::error") {
+	if code != 0 || !strings.Contains(out, "npm advisories: none") {
 		t.Errorf("moderate and low: want a silent pass, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "pr"}, write("crit.json", npmReport("GHSA-c/critical")), clean)
-	if code == 0 || !hasLine(out, []string{"::error", "GHSA-c"}) {
+	if code == 0 || !strings.Contains(out, "this change adds GHSA-c over main") {
 		t.Errorf("critical: want failure, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "pr"}, write("err.json", `{"error":{"code":"ENOAUDIT","summary":"registry down"}}`), clean)
@@ -158,11 +136,11 @@ func TestAdvisoriesScript(t *testing.T) {
 		t.Errorf("npm audit error: want failure, got %d: %s", code, out)
 	}
 	out, code = run([]string{"check", "npm", "pr"}, ab, a, "ADVISORIES_AUDIT_CMD=true")
-	if code != 0 || !hasLine(out, []string{"::warning", "Waived", "npm", "GHSA-b"}) {
+	if code != 0 || !strings.Contains(out, "::warning title=Waived advisories::npm: this change adds GHSA-b over main") {
 		t.Errorf("added with its waiver: want a pass with the warning, got %d: %s", code, out)
 	}
 	out, _ = run([]string{"check", "npm", "pr"}, write("sub.json", npmReport("GHSA-a", "GHSA-ab")), write("ab2.json", npmReport("GHSA-ab")))
-	if !hasLine(out, []string{"::error", "GHSA-a"}, "GHSA-ab") || strings.Contains(out, "GHSA-ab") {
+	if !strings.Contains(out, "this change adds GHSA-a over main") || strings.Contains(out, "-GHSA-ab <1") {
 		t.Errorf("an id inside another: want only GHSA-a's detail, got: %s", out)
 	}
 
@@ -498,48 +476,28 @@ func TestAdvisoriesGit(t *testing.T) {
 		}
 		return string(out), code
 	}
-	hasLine := func(out string, must []string, forbid ...string) bool {
-		for line := range strings.SplitSeq(out, "\n") {
-			ok := true
-			for _, m := range must {
-				if !strings.Contains(line, m) {
-					ok = false
-					break
-				}
-			}
-			for _, f := range forbid {
-				if strings.Contains(line, f) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return true
-			}
-		}
-		return false
-	}
+	fixedWarn := "::warning title=Advisory fixed on main::"
 
 	branch("stale", map[string]string{"web/package-lock.json": npmReport("GHSA-x", "GHSA-low/low")})
 	for name, env := range map[string][]string{"merge-base": nil, "ADVISORIES_BASE_SHA": {"ADVISORIES_BASE_SHA=" + c1}} {
 		out, code := run("npm", env...)
-		if code != 0 || !hasLine(out, []string{"::warning", "fixed on main", "npm", "GHSA-x"}) {
+		if code != 0 || !strings.Contains(out, fixedWarn+"npm: GHSA-x ") {
 			t.Errorf("npm, stale branch (%s): want a pass with the fixed-on-main warning, got %d: %s", name, code, out)
 		}
 	}
 	branch("adds", map[string]string{"web/package-lock.json": npmReport("GHSA-x", "GHSA-y")})
 	out, code := run("npm")
-	if code != 1 || !hasLine(out, []string{"::error", "GHSA-y"}, "GHSA-x") {
+	if code != 1 || !strings.Contains(out, "this change adds GHSA-y over main") || strings.Contains(out, "adds GHSA-x") {
 		t.Errorf("npm, branch adding Y: want failure naming Y only, got %d: %s", code, out)
 	}
 	branch("no-deps", map[string]string{"web/audit.json": npmReport("GHSA-y"), "README": "x"})
 	out, code = run("npm")
-	if code != 0 || !hasLine(out, []string{"npm", "web/package.json", "web/package-lock.json", "unchanged"}) {
+	if code != 0 || !strings.Contains(out, "npm advisories: web/package.json and web/package-lock.json unchanged from main; nothing this change could add") {
 		t.Errorf("npm, dependency files unchanged: want the unchanged line and a pass, got %d: %s", code, out)
 	}
 	branch("deps", map[string]string{"web/audit.json": npmReport("GHSA-y"), "web/package.json": `{"x":1}`})
 	out, code = run("npm")
-	if code != 1 || !hasLine(out, []string{"::error", "GHSA-y"}) {
+	if code != 1 || !strings.Contains(out, "this change adds GHSA-y over main") {
 		t.Errorf("npm, package.json changed: want the scan to fail for Y, got %d: %s", code, out)
 	}
 	gitIn(t, repo, "checkout", "-q", "no-deps")
@@ -551,11 +509,11 @@ func TestAdvisoriesGit(t *testing.T) {
 
 	branch("go-stale", map[string]string{"README": "go"})
 	out, code = run("go")
-	if code != 0 || !hasLine(out, []string{"::warning", "fixed on main", "go", "GO-X"}) {
+	if code != 0 || !strings.Contains(out, fixedWarn+"go: GO-X ") {
 		t.Errorf("go, stale branch: want a pass with the fixed-on-main warning, got %d: %s", code, out)
 	}
 	out, code = run("go", "ADVISORIES_BASE_SHA="+c1)
-	if code != 0 || !hasLine(out, []string{"::warning", "fixed on main", "go", "GO-X"}) {
+	if code != 0 || !strings.Contains(out, fixedWarn+"go: GO-X ") {
 		t.Errorf("go, stale branch, ADVISORIES_BASE_SHA: want a pass with the warning, got %d: %s", code, out)
 	}
 	if wt := gitIn(t, repo, "worktree", "list", "--porcelain"); strings.Count(wt, "worktree ") != 1 {
@@ -566,7 +524,7 @@ func TestAdvisoriesGit(t *testing.T) {
 	}
 	branch("go-adds", map[string]string{"vuln.json": goY})
 	out, code = run("go")
-	if code != 1 || !hasLine(out, []string{"::error", "GO-Y"}, "GO-X") {
+	if code != 1 || !strings.Contains(out, "this change adds GO-Y over main") || strings.Contains(out, "adds GO-X") {
 		t.Errorf("go, branch adding Y: want failure naming GO-Y only, got %d: %s", code, out)
 	}
 	if left, _ := filepath.Glob(filepath.Join(tmp, "*")); len(left) != 0 {

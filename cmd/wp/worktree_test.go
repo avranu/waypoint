@@ -57,9 +57,9 @@ func TestWorktreePlaceNudge(t *testing.T) {
 		cmd, dir string
 		want     string
 	}{
-		{"git worktree add ../repo-x -b x", f.repo, "git worktree add " + home + "/x -b x"},
-		{"git worktree add -b feat ../repo-feat origin/main", f.repo, "git worktree add -b feat " + home + "/feat origin/main"},
-		{"cd /tmp && git -C " + f.repo + " worktree add ../repo-y", "/", "git -C " + f.repo + " worktree add " + home + "/y"},
+		{"git worktree add ../repo-x -b x", f.repo, "`git worktree add " + home + "/x -b x`"},
+		{"git worktree add -b feat ../repo-feat origin/main", f.repo, "`git worktree add -b feat " + home + "/feat origin/main`"},
+		{"cd /tmp && git -C " + f.repo + " worktree add ../repo-y", "/", "`git -C " + f.repo + " worktree add " + home + "/y`"},
 		{"cd " + f.repo + " && git worktree add " + parent + "/elsewhere", "/", home + "/elsewhere"},
 		{"bash --norc -c 'git worktree add ../repo-z'", f.repo, "worktree add " + home + "/z"},
 		{"bash -o pipefail -c 'git worktree add ../repo-w'", f.repo, "worktree add " + home + "/w"},
@@ -74,7 +74,7 @@ func TestWorktreePlaceNudge(t *testing.T) {
 		{"sudo git worktree add ../repo-x", f.repo, home + "/x"},
 		{"command git worktree add ../repo-x", f.repo, home + "/x"},
 		{"echo $(git worktree add ../repo-y)", f.repo, home + "/y"},
-		{"git worktree move .claude/worktrees/z ../repo-z", f.repo, "git worktree move .claude/worktrees/z " + home + "/z"},
+		{"git worktree move .claude/worktrees/z ../repo-z", f.repo, "`git worktree move .claude/worktrees/z " + home + "/z`"},
 		{"git worktree move ../repo-z .claude/worktrees/z", f.repo, ""},
 		{"git worktree add --orphan ../repo-w", f.repo, home + "/w"},
 		{"export WP_WORKTREE_ANYWHERE=1; git worktree add ../repo-x", f.repo, ""},

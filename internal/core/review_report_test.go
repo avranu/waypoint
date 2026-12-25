@@ -129,7 +129,7 @@ func TestReviewJobWarningKeptOnTheStep(t *testing.T) {
 	e := sessionLoopEnv(t, nil)
 	e.sessionRoundWith(AutopilotJobResult{Outcome: "reviewing", Detail: "typed while the registry said busy", Warning: "the session's screen didn't show it starting the review within 15s; check it"})
 	st := e.step()
-	if st.reason != WaitReviewing || !strings.Contains(st.detail, "typed while the registry said busy") || !strings.Contains(st.detail, "the session's screen didn't show it starting") {
+	if st.reason != WaitReviewing || !strings.Contains(st.detail, "(typed while the registry said busy)") || !strings.Contains(st.detail, "; the session's screen didn't show it starting") {
 		t.Fatalf("step = %+v", st)
 	}
 }
@@ -1084,7 +1084,7 @@ func TestReportRoundOfTwoBranches(t *testing.T) {
 
 // A confirmed panel problem the session's report doesn't list is read
 // against it: the panel's own-review row is part of what the session's
-// reviewer said, so the check is told to report it "left out" (G9, E3).
+// reviewer said, so the check is told to report it "[left out]" (G9, E3).
 func TestReportLeavesOutPanelProblem(t *testing.T) {
 	a, _, _ := firstEnv(t)
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})

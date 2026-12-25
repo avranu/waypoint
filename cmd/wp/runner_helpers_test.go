@@ -385,6 +385,10 @@ func TestAuditWithoutHelpers(t *testing.T) {
 			t.Errorf("%s ran", f)
 		}
 	}
+	prompt, _ := os.ReadFile(filepath.Join(rec, "reviewer-prompt"))
+	if strings.Contains(string(prompt), "Leads from the panel") {
+		t.Error("a leads section with no panel")
+	}
 }
 
 // A job that isn't an audit never runs helpers, even if it names them.

@@ -211,12 +211,7 @@ func TestProvingTestsSaysWhatItLeftOut(t *testing.T) {
 	if !slices.Equal(dirs, []string{"z", "a", "b", "c", "d", "e"}) {
 		t.Fatalf("dirs = %v", dirs)
 	}
-	if !strings.Contains(note, "left out") || !strings.Contains(note, "f (1)") || !strings.Contains(note, "g (1)") {
-		t.Fatalf("note = %q, want left-out notice naming f (1) and g (1)", note)
-	}
-	for _, ran := range dirs {
-		if strings.Contains(note, ran+" (") {
-			t.Fatalf("note %q falsely lists ran package %q as left out", note, ran)
-		}
+	if note != "only part of the fix's tests ran; left out: f (1), g (1)" {
+		t.Fatalf("note = %q", note)
 	}
 }

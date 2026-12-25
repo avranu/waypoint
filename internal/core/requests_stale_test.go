@@ -125,7 +125,7 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 		be.pullHook("synchronize", p)
 		be.s.Wait()
 		got := be.request(req.ID)
-		if got.State != RequestDismissed || got.Decision != closedByWatch {
+		if got.State != RequestDismissed || got.Decision != closedByWatch || !strings.Contains(got.Note, "newer commit") {
 			t.Fatalf("after newer head: state=%s decision=%q note=%q", got.State, got.Decision, got.Note)
 		}
 		// Audit 2939.1: closing a held request as stale must also move the
@@ -361,8 +361,8 @@ func TestStaleBabysitParkAndPersonRequestsAutoClose(t *testing.T) {
 
 		// Pushing a new commit to the PR supersedes the parked question immediately.
 		be.push("deadbeef1234")
-		if got := be.request(reqID); got.State != RequestDismissed || got.Decision != closedByWatch {
-			t.Fatalf("parked question after push: state=%s decision=%q note=%q", got.State, got.Decision, got.Note)
+		if got := be.request(reqID); got.State != RequestDismissed || !strings.Contains(got.Note, "newer commit") {
+			t.Fatalf("parked question after push: state=%s note=%q", got.State, got.Note)
 		}
 
 		// Round reply and round advance also close a parked question.
@@ -378,8 +378,8 @@ func TestStaleBabysitParkAndPersonRequestsAutoClose(t *testing.T) {
 		b.Rounds[len(b.Rounds)-1].Reply = "Keep it."
 		be.s.saveRounds(be.ctx, b)
 		be.s.CheckRequestWatches(be.ctx)
-		if got := be.request(req2ID); got.State != RequestDismissed || got.Decision != closedByWatch {
-			t.Fatalf("parked question after reply: state=%s decision=%q note=%q", got.State, got.Decision, got.Note)
+		if got := be.request(req2ID); got.State != RequestDismissed || !strings.Contains(got.Note, "already moved on") {
+			t.Fatalf("parked question after reply: state=%s note=%q", got.State, got.Note)
 		}
 
 		// Moving to round 4 closes round 3's parked question; stopping babysit closes round 4's.
@@ -437,8 +437,8 @@ func TestStaleBabysitParkAndPersonRequestsAutoClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		be.s.CheckRequestWatches(be.ctx)
-		if got := be.request(firstID); got.State != RequestDismissed || got.Decision != closedByWatch {
-			t.Fatalf("person comment request after settle: state=%s decision=%q note=%q", got.State, got.Decision, got.Note)
+		if got := be.request(firstID); got.State != RequestDismissed || !strings.Contains(got.Note, "no review comments") {
+			t.Fatalf("person comment request after settle: state=%s note=%q", got.State, got.Note)
 		}
 		// Reopening the comment allows askAboutPersonComments to file a fresh request.
 		if _, err := be.s.db.W.Exec(`UPDATE review_comments SET resolved = 0 WHERE pr_id = ?`, pr.ID); err != nil {
@@ -797,8 +797,8 @@ func TestStaleBranchRequestClosesOnClosedPRAndIgnoresForks(t *testing.T) {
 	pr2.State = "closed"
 	be.pullHook("closed", pr2)
 	be.s.Wait()
-	if got := be.request(q.ID); got.State != RequestDismissed || got.Decision != closedByWatch || got.DeliveredAt == nil {
-		t.Fatalf("after branch PR closed: state=%s decision=%q delivered=%v note=%q", got.State, got.Decision, got.DeliveredAt, got.Note)
+	if got := be.request(q.ID); got.State != RequestDismissed || got.DeliveredAt == nil || !strings.Contains(got.Note, "closed without merging") {
+		t.Fatalf("after branch PR closed: state=%s delivered=%v note=%q", got.State, got.DeliveredAt, got.Note)
 	}
 	if got := be.request(act.ID); got.State != RequestOpen {
 		t.Fatalf("action closed when branch PR closed: state=%s note=%q", got.State, got.Note)

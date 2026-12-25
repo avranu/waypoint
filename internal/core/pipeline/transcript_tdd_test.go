@@ -155,7 +155,7 @@ func TestEvalTDDTranscriptGate(t *testing.T) {
 			},
 		})
 		res := findDetResult(t, rep, "tdd_transcript")
-		if res.Verdict != VerdictWarn || !strings.Contains(strings.ToLower(res.Summary), "failure modes were considered in reasoning") {
+		if res.Verdict != VerdictWarn || !strings.Contains(res.Summary, "failure modes were considered in reasoning") {
 			t.Fatalf("expected considered_failure_mode note in summary; got %+v", res)
 		}
 	})

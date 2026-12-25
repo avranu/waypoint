@@ -348,8 +348,9 @@ func TestRequestConvertedStateAndDelivery(t *testing.T) {
 		t.Fatalf("UserPromptSubmit delivered %d requests, want 2 (qNever and qOnApproved)", len(promptRes.Deliver))
 	}
 	for _, ref := range []string{r.p.Key + ":B-14", r.p.Key + ":B-16"} {
-		if !strings.Contains(promptRes.Text, ref) || !strings.Contains(promptRes.Text, "converted to ") {
-			t.Fatalf("UserPromptSubmit text missing conversion for %q:\n%s", ref, promptRes.Text)
+		want := "converted to " + ref + " for investigation"
+		if !strings.Contains(promptRes.Text, want) {
+			t.Fatalf("UserPromptSubmit text missing %q:\n%s", want, promptRes.Text)
 		}
 	}
 
@@ -449,15 +450,16 @@ checkedConvertEv:
 	if len(res.Deliver) != 2 {
 		t.Fatalf("Stop delivered %d requests (%+v), want 2 (q and qOnConverted)", len(res.Deliver), res.Deliver)
 	}
-	if !strings.Contains(res.Text, bugRef) || !strings.Contains(res.Text, "converted to ") {
-		t.Fatalf("Stop delivery text missing conversion for %q:\n%s", bugRef, res.Text)
+	wantText := "converted to " + bugRef + " for investigation"
+	if !strings.Contains(res.Text, wantText) {
+		t.Fatalf("Stop delivery text missing %q:\n%s", wantText, res.Text)
 	}
 	if !strings.Contains(res.Text, "Tracked as a sighting for investigation.") {
 		t.Fatalf("Stop delivery text missing note:\n%s", res.Text)
 	}
-	wantOnRef := r.p.Key + ":B-15"
-	if !strings.Contains(res.Text, wantOnRef) || !strings.Contains(res.Text, "converted to ") {
-		t.Fatalf("Stop delivery text missing conversion for %q:\n%s", wantOnRef, res.Text)
+	wantOnText := "converted to " + r.p.Key + ":B-15 for investigation"
+	if !strings.Contains(res.Text, wantOnText) {
+		t.Fatalf("Stop delivery text missing %q:\n%s", wantOnText, res.Text)
 	}
 
 	// Second Stop does not redeliver already-delivered conversions.
@@ -472,7 +474,7 @@ checkedConvertEv:
 		Title: "Fallback conversion",
 		State: RequestConverted,
 	}})
-	if !strings.Contains(fallback, "converted") || !strings.Contains(fallback, "bug") {
+	if !strings.Contains(fallback, "converted to a bug report for investigation by a person.") {
 		t.Fatalf("DecisionsText fallback = %q", fallback)
 	}
 	if decisionWord(RequestDecisionConvert, RequestConverted) != RequestConverted || decisionWord(RequestConverted, RequestConverted) != RequestConverted {

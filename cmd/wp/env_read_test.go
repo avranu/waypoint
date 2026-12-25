@@ -110,20 +110,15 @@ func TestCLIEnvReadVouch(t *testing.T) {
 	if out, code := e.run("env", "read", "staging", "/healthz", "-p", p.Key); code == 0 || !strings.Contains(out, "wp env vouch staging") {
 		t.Errorf("agent's environment: %s", out)
 	}
-	if out := e.wp("env", "show", "staging", "-p", p.Key); !strings.Contains(out, "wp env vouch staging") {
+	if out := e.wp("env", "show", "staging", "-p", p.Key); !strings.Contains(out, "`wp env vouch staging`") {
 		t.Errorf("show: %s", out)
 	}
 	out = e.wp("env", "vouch", "staging", "-d", "check the queue", "-p", p.Key)
-	page, err := e.svc.ListRequests(ctx, me, core.RequestQuery{Project: p.Key, State: "open"})
-	if err != nil {
-		t.Fatal(err)
+	if !strings.Contains(out, "Asked a person: "+p.Key+":R-") || !strings.Contains(out, "wp env read staging") {
+		t.Errorf("vouch: %s", out)
 	}
-	if len(page.Requests) != 1 || !strings.Contains(out, page.Requests[0].Ref) || !strings.Contains(out, "wp env read staging") {
-		t.Errorf("vouch: %d open requests, out:\n%s", len(page.Requests), out)
-	}
-	e.wp("env", "vouch", "staging", "-p", p.Key)
-	if again, err := e.svc.ListRequests(ctx, me, core.RequestQuery{Project: p.Key, State: "open"}); err != nil || len(again.Requests) != 1 {
-		t.Errorf("vouch again created duplicate request: err=%v count=%d", err, len(again.Requests))
+	if out := e.wp("env", "vouch", "staging", "-p", p.Key); !strings.Contains(out, "Already asked") {
+		t.Errorf("vouch again: %s", out)
 	}
 	if out := e.wp("env", "vouch", "production", "-p", p.Key); !strings.Contains(out, "agents may read from") {
 		t.Errorf("vouched already: %s", out)

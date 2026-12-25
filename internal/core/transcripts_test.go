@@ -220,8 +220,7 @@ func TestTranscriptDetectsDamage(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b bytes.Buffer
-	var pf *pieceFault
-	if err := e.s.ReadTranscript(e.ctx, e.admin, TranscriptQuery{Session: "s1", File: "main"}, &b); !errors.As(err, &pf) {
+	if err := e.s.ReadTranscript(e.ctx, e.admin, TranscriptQuery{Session: "s1", File: "main"}, &b); err == nil || !strings.Contains(err.Error(), "hash") {
 		t.Errorf("damaged piece: %v", err)
 	}
 }

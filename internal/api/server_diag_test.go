@@ -1,7 +1,6 @@
 package api
 
 import (
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,11 +14,11 @@ func TestServerLogTextReach(t *testing.T) {
 	since := time.Date(2026, 11, 11, 7, 0, 0, 0, time.UTC)
 	oldest := since.Add(2 * time.Hour)
 	l := &core.ServerLog{Records: []core.LogRecord{{At: oldest, Level: "INFO", Msg: "merge hold", Attrs: "pr=me/app#377"}}, Matched: 1, Since: &oldest}
-	if got := serverLogText(l, since); !strings.Contains(got, "11-11 09:00:00") || !strings.Contains(got, "INFO") || !strings.Contains(got, "merge hold pr=me/app#377") || !strings.Contains(got, "11-11 09:00 UTC") || !strings.Contains(got, "48h") || !strings.Contains(got, "50,000") {
+	if got := serverLogText(l, since); !strings.Contains(got, "11-11 09:00:00 INFO  merge hold pr=me/app#377") || !strings.Contains(got, "goes back to 11-11 09:00 UTC only (it keeps 48h, or 50,000 records, since the last start)") {
 		t.Errorf("memory only:\n%s", got)
 	}
 	l.KeepDays = 30
-	if got := serverLogText(l, since); !strings.Contains(got, "30 days") {
+	if got := serverLogText(l, since); !strings.Contains(got, "(it keeps 30 days)") {
 		t.Errorf("with files:\n%s", got)
 	}
 }
@@ -41,14 +40,14 @@ func TestServerStatusTextJobsAndProblems(t *testing.T) {
 	}, ProblemsOpen: 3, ProblemsPersistent: 2}
 	out := serverStatusText(st, now)
 	for _, want := range []string{
-		"2 persistent", "3 open", "wp server problems",
-		"#7", "warn", "forge sync", "repo sync failed", "acme/app", "290×", "2d0h", "11-18 12:00", "3m ago", "persistent",
-		"1 more",
-		"Scheduled jobs", "wp server job NAME",
-		"10m", "144", "4m ago", "2 skipped",
-		"autopilot", "1440", "30s ago", "12ms", "800ms",
-		"CI history", "3h00m ago", "running 2h00m", "500ms", "STUCK",
-		"pull requests", "start", "0ms",
+		"Problems: 2 persistent and unacknowledged, of 3 open (wp server problems):",
+		"  #7 warn  forge sync: repo sync failed (acme/app); 290× over 2d0h (since 11-18 12:00), last 3m ago; persistent\n",
+		"  and 1 more\n",
+		"Scheduled jobs (every, runs, last run, took, longest, last result; wp server job NAME for one over time):",
+		"  forge sync    10m      144  4m ago     1m           1m     warned: repo sync failed (2 skipped)\n",
+		"  autopilot     1m      1440  30s ago    12ms         800ms\n",
+		"  CI history    10m        9  3h00m ago  running 2h00m 500ms  STUCK\n",
+		"  pull requests start      0  -          -            0ms\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -60,7 +59,7 @@ func TestServerStatusTextJobsAndProblems(t *testing.T) {
 		}
 	}
 	st.ProblemsPersistent, st.Problems = 0, st.Problems[2:]
-	if out := serverStatusText(st, now); !strings.Contains(out, "3 open") || !strings.Contains(out, "none persistent") || !strings.Contains(out, "wp server problems") || strings.Contains(out, "#9") {
+	if out := serverStatusText(st, now); !strings.Contains(out, "Problems: 3 open, none persistent and unacknowledged (wp server problems).\n") || strings.Contains(out, "#9") {
 		t.Errorf("no persistent problem:\n%s", out)
 	}
 	st.ProblemsOpen, st.Problems = 0, nil
@@ -78,9 +77,9 @@ func TestServerProblemsText(t *testing.T) {
 		{ID: 9, Source: "hourly", Message: "prune backup", Level: "warn", StreakCount: 2, StreakSince: now.Add(-72 * time.Hour), StreakUpMS: 72 * 3600000, LastAt: now.Add(-50 * time.Hour), ClearedAt: at(25 * time.Hour)},
 	}, true, now)
 	for _, want := range []string{
-		"#7", "forge sync", "repo sync failed", "acme/app", "290×", "2d0h", "11-18 12:00", "3m ago", "persistent", "repo=acme/app err=404 Not Found",
-		"#8", "error", "events", "push failed", "4×", "1d6h", "11-19 06:00", "1h00m ago", "acknowledged by robin", "the phone is off",
-		"#9", "hourly", "prune backup", "2×", "3d0h", "11-17 12:00", "2d2h ago", "over 1d1h ago",
+		"#7 warn  forge sync: repo sync failed (acme/app); 290× over 2d0h (since 11-18 12:00), last 3m ago; persistent\n    repo=acme/app err=404 Not Found\n",
+		"#8 error events: push failed; 4× over 1d6h (since 11-19 06:00), last 1h00m ago; acknowledged by robin: the phone is off\n",
+		"#9 warn  hourly: prune backup; 2× over 3d0h (since 11-17 12:00), last 2d2h ago; over 1d1h ago\n",
 		"wp server ack N -m WHY",
 	} {
 		if !strings.Contains(out, want) {
@@ -90,7 +89,7 @@ func TestServerProblemsText(t *testing.T) {
 	if out := serverProblemsText(nil, false, now); !strings.Contains(out, "Nothing is going wrong") || !strings.Contains(out, "--all") {
 		t.Errorf("none open: %s", out)
 	}
-	if out := serverProblemsText(nil, true, now); !strings.Contains(out, "No problems") {
+	if out := serverProblemsText(nil, true, now); out != "No problems are recorded.\n" {
 		t.Errorf("none at all: %s", out)
 	}
 }
@@ -106,36 +105,27 @@ func TestServerJobText(t *testing.T) {
 		}}
 	out := serverJobText(h, now)
 	for _, want := range []string{
-		"forge sync", "every 10m", "144 runs", "2 skipped",
-		"4m ago", "warned", "repo sync failed", "2d2h ago",
-		"11-19 12:00",
-		"#7", "acme/app",
+		"forge sync: a scheduled job, every 10m; 144 runs, 2 skipped\n",
+		"Last run 4m ago, took 1m: warned (repo sync failed). Last clean run 2d2h ago.\n",
+		"By hour (UTC) since 11-19 12:00: runs, not clean, skipped, warnings, errors, noted (failures logged below a warning or of work that was called off), average, longest\n",
+		"  11-20 10:00      6     6     1     12      0      3  1m      1m\n",
+		"Problems, past ones too:\n  #7 warn  forge sync: repo sync failed (acme/app)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	var spanRow string
-	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "11-20 10:00") {
-			spanRow = line
-			break
-		}
-	}
-	if wantCols := []string{"11-20", "10:00", "6", "6", "1", "12", "0", "3", "1m", "1m"}; !slices.Equal(strings.Fields(spanRow), wantCols) {
-		t.Errorf("hour row = %q (fields %v), want %v\nfull output:\n%s", spanRow, strings.Fields(spanRow), wantCols, out)
-	}
 	h.Job.RunningSince, h.Job.State, h.Job.LastCleanAt = at(2*time.Hour), "stuck", nil
-	if out := serverJobText(h, now); !strings.Contains(out, "2h00m") || !strings.Contains(out, "STUCK") {
+	if out := serverJobText(h, now); !strings.Contains(out, "Running for 2h00m. No run of it has been clean. STUCK: this run has gone on too long.\n") {
 		t.Errorf("stuck:\n%s", out)
 	}
 	h.Job = &core.JobStatus{Name: "pull requests", State: "silent"}
 	h.Spans, h.By = nil, "day"
-	if out := serverJobText(h, now); !strings.Contains(out, "pull requests") || !strings.Contains(out, "0 runs") || !strings.Contains(out, "SILENT") || !strings.Contains(out, "11-19 12:00") {
+	if out := serverJobText(h, now); !strings.Contains(out, "pull requests: a scheduled job, once, when the server starts; 0 runs\nIt has not run. SILENT: it should have started and hasn't.\n") || !strings.Contains(out, "Nothing counted since 11-19 12:00.") {
 		t.Errorf("silent, at startup:\n%s", out)
 	}
 	h.Job, h.Source = nil, "requests"
-	if out := serverJobText(h, now); !strings.HasPrefix(out, "requests:") || !strings.Contains(out, "not a scheduled job") {
+	if out := serverJobText(h, now); !strings.HasPrefix(out, "requests: what is logged there, not a scheduled job\n") {
 		t.Errorf("a source:\n%s", out)
 	}
 }
@@ -148,14 +138,14 @@ func TestServerStatusTextRunsAndHealthCheck(t *testing.T) {
 	st := &core.ServerStatus{Version: "x", Started: now.Add(-time.Hour), HealthCheckedAt: at(20 * time.Second),
 		Previous: &core.PreviousRun{LastAlive: now.Add(-time.Hour - 40*time.Second), Clean: true, AwayS: 40}}
 	out := serverStatusText(st, now)
-	for _, want := range []string{"stopped cleanly", "10:59", "40s", "Job health", "20s ago"} {
+	for _, want := range []string{"Before this start: stopped cleanly 10:59, away 40s.\n", "Job health checked 20s ago.\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
 	st.Previous.Clean, st.Previous.AwayS, st.HealthCheckedAt = false, 180, at(14*time.Minute)
 	out = serverStatusText(st, now)
-	for _, want := range []string{"DID NOT SHUT DOWN", "10:59", "3m", "NOT CHECKED", "14m", "wp server log"} {
+	for _, want := range []string{"Before this start: DID NOT SHUT DOWN (last alive 10:59), away 3m.\n", "Job health NOT CHECKED for 14m: the check itself is stuck (wp server log).\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
@@ -176,13 +166,12 @@ func TestServerStatusTextMeaning(t *testing.T) {
 	since, ok, retry := now.Add(-2*24*time.Hour), now.Add(-50*time.Hour), now.Add(20*time.Minute)
 	st.Meaning = &core.MeaningHealth{State: "down", DownSince: &since, LastOK: &ok, Failures: 7, RetryAt: &retry, LastError: "context deadline exceeded"}
 	out := serverStatusText(st, now)
-	for _, want := range []string{"Meaning service", "DOWN", "11-18 12:00 UTC", "2d0h", "7 calls", "12:20 UTC", "11-18 10:00 UTC", "2d2h", "context deadline exceeded"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in:\n%s", want, out)
-		}
+	want := "Meaning service: DOWN since 11-18 12:00 UTC (2d0h ago), 7 calls unanswered in a row; next try 12:20 UTC; last answered 11-18 10:00 UTC (2d2h ago)\n  context deadline exceeded\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("missing %q in:\n%s", want, out)
 	}
 	st.Meaning = &core.MeaningHealth{State: "up", LastOK: &ok}
-	if out := serverStatusText(st, now); !strings.Contains(out, "Meaning service") || !strings.Contains(out, "answering") {
+	if out := serverStatusText(st, now); !strings.Contains(out, "Meaning service: answering, last answered") {
 		t.Errorf("up:\n%s", out)
 	}
 }
@@ -196,17 +185,12 @@ func TestServerStatusTextHookDrops(t *testing.T) {
 	}
 	st.HookDrops = []core.HookDrop{{User: core.UserRef{ID: 2, Username: "ana"}, Machine: "box", Reason: "overflow", Event: "UserPromptSubmit", Dropped: 5, Last: now.Add(-3 * time.Hour)}}
 	out := serverStatusText(st, now)
-	if !strings.Contains(out, "\nHook data dropped (person, machine, reason/event, count, last):\n") {
-		t.Errorf("missing header in:\n%s", out)
-	}
-	var dropRow string
-	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "overflow/UserPromptSubmit") {
-			dropRow = line
-			break
+	for _, want := range []string{
+		"\nHook data dropped (person, machine, reason/event, count, last):\n",
+		"  ana          box              overflow/UserPromptSubmit               5  3h00m ago\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
 		}
-	}
-	if wantCols := []string{"ana", "box", "overflow/UserPromptSubmit", "5", "3h00m", "ago"}; !slices.Equal(strings.Fields(dropRow), wantCols) {
-		t.Errorf("hook drop row = %q (fields %v), want %v\nfull output:\n%s", dropRow, strings.Fields(dropRow), wantCols, out)
 	}
 }

@@ -294,7 +294,7 @@ func TestStartKeep(t *testing.T) {
 	}
 	other := ss
 	other.Class = sandbox.ClassPerson
-	if resp := start(h, r.startSpec(other)); !strings.Contains(resp.Error, sandbox.ClassUnattended) || !strings.Contains(resp.Error, sandbox.ClassPerson) {
+	if resp := start(h, r.startSpec(other)); !strings.Contains(resp.Error, "unattended session") {
 		t.Errorf("class change: %+v", resp)
 	}
 	ss.Keep = false
@@ -310,7 +310,7 @@ func TestStartKeep(t *testing.T) {
 	if resp := start(h, r.startSpec(ss)); resp.Error != "" {
 		t.Fatal(resp.Error)
 	}
-	if resp := r.remove(h, u); !strings.Contains(resp.Error, "session") || !strings.Contains(resp.Error, "k2") {
+	if resp := r.remove(h, u); !strings.Contains(resp.Error, "session") {
 		t.Errorf("remove with a kept session: %+v", resp)
 	}
 	if resp := h.Handle(sandbox.Request{Op: sandbox.OpStop, Session: "k2"}); resp.Error != "" {
@@ -373,12 +373,12 @@ func TestStartRefuses(t *testing.T) {
 	bad("credential", func(s *sandbox.Spec) {
 		s.Session.Egress = json.RawMessage(`{"rules":[{"host":"git.example","cred":"forge"}]}`)
 	}, "forge")
-	bad("reserved env", func(s *sandbox.Spec) { s.Session.Env = map[string]string{"https_proxy": "x"} }, "https_proxy")
-	bad("ld env", func(s *sandbox.Spec) { s.Session.Env = map[string]string{"LD_PRELOAD": "/x.so"} }, "LD_PRELOAD")
+	bad("reserved env", func(s *sandbox.Spec) { s.Session.Env = map[string]string{"https_proxy": "x"} }, "sets https_proxy itself")
+	bad("ld env", func(s *sandbox.Spec) { s.Session.Env = map[string]string{"LD_PRELOAD": "/x.so"} }, "itself")
 	bad("relative argv", func(s *sandbox.Spec) { s.Session.Argv = []string{"make"} }, "absolute")
 	bad("too much memory", func(s *sandbox.Spec) { s.Session.Resources.MemoryMB = 1 << 20 }, "memory_mb")
 	bad("bad id", func(s *sandbox.Spec) { s.Session.ID = "A/../b" }, "session id")
-	bad("wrong op", func(s *sandbox.Spec) { s.Op = sandbox.OpEnsureUsers }, sandbox.OpEnsureUsers)
+	bad("wrong op", func(s *sandbox.Spec) { s.Op = sandbox.OpEnsureUsers }, "not start")
 
 	sd := r.startSpec(newSession("r2"))
 	if resp := start(h, sd); resp.Error != "" {

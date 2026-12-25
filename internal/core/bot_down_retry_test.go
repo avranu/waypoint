@@ -31,7 +31,7 @@ func TestReviewRunWithEveryModelDownIsQueuedAgain(t *testing.T) {
 	if got := done[0].notBefore; got != want.UnixMilli() {
 		t.Errorf("not_before = %v, want %v", got, want.UnixMilli())
 	}
-	if e := done[0].Error; !strings.HasPrefix(e, "every review model ") || !strings.Contains(e, want.UTC().Format("15:04")) || !strings.Contains(e, "attempt 2 of 3") || strings.Contains(e, "not retrying") {
+	if e := done[0].Error; !strings.HasPrefix(e, providersDownText) || !strings.Contains(e, "trying again at "+want.UTC().Format("15:04")+" UTC (attempt 2 of 3)") || strings.Contains(e, "not retrying") {
 		t.Errorf("waiting text = %q", e)
 	}
 	if len(pe.drain()) != 0 {
@@ -40,7 +40,7 @@ func TestReviewRunWithEveryModelDownIsQueuedAgain(t *testing.T) {
 	pe.setClock(want.Add(time.Second))
 	second := pe.clockNow()
 	done = pe.drain()
-	if len(done) != 1 || done[0].Status != "queued" || done[0].notBefore != second.Add(2*botRetryAfter).UnixMilli() || !strings.Contains(done[0].Error, "attempt 3 of 3") {
+	if len(done) != 1 || done[0].Status != "queued" || done[0].notBefore != second.Add(2*botRetryAfter).UnixMilli() || !strings.Contains(done[0].Error, "(attempt 3 of 3)") {
 		t.Fatalf("second attempt: %+v", done)
 	}
 	pe.setClock(second.Add(2*botRetryAfter + time.Second))

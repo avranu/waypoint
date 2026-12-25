@@ -93,7 +93,7 @@ func TestHoldOnARequestWaitsForItsOutcome(t *testing.T) {
 	a.s.CheckHoldConditions(a.ctx)
 	a.s.CheckHoldConditions(a.ctx)
 	h := a.hold(expired.Key)
-	if h == nil || h.When == nil || !h.When.Person || len(h.When.Requests) != 0 || !strings.Contains(h.Note, r.Ref+" expired unanswered") {
+	if h == nil || !strings.Contains(h.Waits, "a person lifts it") || strings.Contains(h.Waits, r.Ref) || !strings.Contains(h.Note, r.Ref+" expired unanswered") {
 		t.Fatalf("hold after the request expired = %+v", h)
 	}
 	if _, err := a.s.LiftHold(a.ctx, a.ag, expired.Key); !errors.Is(err, ErrForbidden) {

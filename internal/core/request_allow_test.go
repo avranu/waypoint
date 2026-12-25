@@ -189,9 +189,8 @@ func TestDisallowedDirReportsAllowedRootsAndFallsBackToPR(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := r.s.RunCell(r.ctx, r.ana, cmdReq.Ref, 1, ""); !IsInvalid(err) ||
-		!strings.Contains(err.Error(), "/srv/acme/router") ||
-		!strings.Contains(err.Error(), "runner1") ||
-		!strings.Contains(err.Error(), "/projects") ||
+		!strings.Contains(err.Error(), "no runner allows /srv/acme/router") ||
+		!strings.Contains(err.Error(), "runner1 allows /projects") ||
 		!strings.Contains(err.Error(), "start the runner with --allow") {
 		t.Fatalf("RunCell error = %v", err)
 	}
@@ -243,9 +242,7 @@ func TestDisallowedDirReportsAllowedRootsAndFallsBackToPR(t *testing.T) {
 	// Picking the runner is refused before anything is recorded, saying what
 	// it allows and what to do instead (audit 5211.2).
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, repoChg.Ref, RequestDecision{Decision: "approve", ApplyPath: "runner"}); !IsInvalid(err) ||
-		!strings.Contains(err.Error(), "/srv/acme/router") ||
-		!strings.Contains(err.Error(), "/projects") ||
-		!strings.Contains(err.Error(), "--apply pr") {
+		!strings.Contains(err.Error(), "doesn't allow /srv/acme/router (it allows /projects)") || !strings.Contains(err.Error(), "--apply pr") {
 		t.Fatalf("explicit runner apply in a disallowed dir: %v", err)
 	}
 	if still, _ := r.s.GetRequest(r.ctx, r.ana, repoChg.Ref, 0); still.State != RequestOpen {

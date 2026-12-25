@@ -295,7 +295,7 @@ func TestSnapshotCallerCancel(t *testing.T) {
 	waitFor(t, func() bool { return e.s.snapshots.joined.Load() == 2 })
 	cancel()
 	g := (<-gone).snap
-	if len(g.Errors) != 1 || g.Errors[0].Source != "snapshot" || !strings.Contains(g.Errors[0].Error, context.Canceled.Error()) {
+	if len(g.Errors) != 1 || g.Errors[0].Source != "snapshot" || !strings.Contains(g.Errors[0].Error, "canceled") {
 		t.Fatalf("cancelled caller's snapshot errors = %+v", g.Errors)
 	}
 	select {
@@ -365,7 +365,7 @@ func TestSnapshotOverallDeadline(t *testing.T) {
 		t.Fatal("snapshot past its deadline recorded no error")
 	}
 	for _, ce := range snap.Errors {
-		if !strings.Contains(ce.Error, context.DeadlineExceeded.Error()) {
+		if !strings.Contains(ce.Error, "deadline exceeded") {
 			t.Errorf("error %s: %q does not name the deadline", ce.Source, ce.Error)
 		}
 	}

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -60,21 +59,10 @@ func TestCLIPRChurnHoldAndDiagnose(t *testing.T) {
 		t.Fatalf("wp pr todo missing CHURN HOLD banner:\n%s", todoOut)
 	}
 
-	// 2. wp pr status <N> --json reports hold_active and text prints the banner.
-	loadPR := func() prDetail {
-		t.Helper()
-		var d prDetail
-		if err := json.Unmarshal([]byte(e.wp("pr", "status", "3", "--json")), &d); err != nil {
-			t.Fatalf("pr status --json: %v", err)
-		}
-		return d
-	}
-	if d := loadPR(); d.Churn == nil || !d.Churn.HoldActive {
-		t.Fatalf("expected churn hold active before diagnose: %+v", d.Churn)
-	}
+	// 2. wp pr status <N> prints CHURN HOLD banner at top.
 	statusOut := e.wp("pr", "status", "3")
-	if !strings.Contains(statusOut, "internal/extract.go") {
-		t.Fatalf("wp pr status missing file:\n%s", statusOut)
+	if !strings.Contains(statusOut, "CHURN HOLD — ARCHITECTURAL DIAGNOSIS REQUIRED") || !strings.Contains(statusOut, "internal/extract.go") {
+		t.Fatalf("wp pr status missing CHURN HOLD banner:\n%s", statusOut)
 	}
 
 	// Missing --verdict fails with usage exit code 2.
@@ -83,17 +71,19 @@ func TestCLIPRChurnHoldAndDiagnose(t *testing.T) {
 	}
 
 	// 3. wp pr diagnose <N> records verdict and lifts hold.
-	e.wp("pr", "diagnose", "3", "--verdict", "rearchitect", "-m", "Replace regex-on-prose with structured JSON schema\x1b]0;owned\x07\u202e")
+	diagOut := e.wp("pr", "diagnose", "3", "--verdict", "rearchitect", "-m", "Replace regex-on-prose with structured JSON schema\x1b]0;owned\x07\u202e")
+	if !strings.Contains(diagOut, "Recorded architectural diagnosis (rearchitect)") || !strings.Contains(diagOut, "churn hold cleared") {
+		t.Fatalf("unexpected wp pr diagnose output:\n%s", diagOut)
+	}
 
-	// 4. Subsequent wp pr status <N> --json shows hold cleared and diagnosis recorded.
-	after := loadPR()
-	if after.Churn == nil || after.Churn.HoldActive {
-		t.Fatalf("expected churn hold cleared after wp pr diagnose: %+v", after.Churn)
-	}
-	if after.Churn.LatestDiagnosis == nil || after.Churn.LatestDiagnosis.Verdict != "rearchitect" {
-		t.Fatalf("expected recorded diagnosis verdict rearchitect: %+v", after.Churn.LatestDiagnosis)
-	}
+	// 4. Subsequent wp pr status <N> shows recorded diagnosis without CHURN HOLD banner.
 	statusAfter := e.wp("pr", "status", "3")
+	if strings.Contains(statusAfter, "CHURN HOLD — ARCHITECTURAL DIAGNOSIS REQUIRED") {
+		t.Fatalf("expected CHURN HOLD banner cleared after wp pr diagnose:\n%s", statusAfter)
+	}
+	if !strings.Contains(statusAfter, "Architectural diagnosis (rearchitect") {
+		t.Fatalf("expected recorded diagnosis line in wp pr status:\n%s", statusAfter)
+	}
 	if !strings.Contains(statusAfter, "structured JSON schema]0;owned\n") || strings.ContainsAny(statusAfter, "\x1b\x07\u202e") {
 		t.Fatalf("wp pr status printed the diagnosis's control characters (c9143):\n%q", statusAfter)
 	}

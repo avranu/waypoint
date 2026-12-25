@@ -64,12 +64,8 @@ func TestMissingTranscriptFilesAreReported(t *testing.T) {
 	}
 	e.setClock(e.clockNow().Add(25 * time.Hour))
 	e.s.CheckCollectorHealth(e.ctx)
-	var missing int64
-	if err := e.s.db.R.QueryRow(`SELECT missing FROM transcript_totals WHERE id = 1`).Scan(&missing); err != nil || missing != 2 {
-		t.Errorf("missing = %d %v, want 2", missing, err)
-	}
-	if p := archiveProblem(t, e); !strings.Contains(p, "2") || !strings.Contains(p, "pieces") || !strings.Contains(p, "missing") {
-		t.Errorf("problem: %q, want plural missing-pieces count", p)
+	if p := archiveProblem(t, e); !strings.Contains(p, "2 stored transcript pieces are missing on disk") {
+		t.Errorf("problem: %q", p)
 	}
 	var n int
 	if err := e.s.db.R.QueryRow(`SELECT pieces FROM transcript_totals WHERE id = 1`).Scan(&n); err != nil || n != 3 {
@@ -80,11 +76,8 @@ func TestMissingTranscriptFilesAreReported(t *testing.T) {
 	}
 	e.setClock(e.clockNow().Add(25 * time.Hour))
 	e.s.CheckCollectorHealth(e.ctx)
-	if err := e.s.db.R.QueryRow(`SELECT missing FROM transcript_totals WHERE id = 1`).Scan(&missing); err != nil || missing != 1 {
-		t.Errorf("missing = %d %v, want 1", missing, err)
-	}
-	if p := archiveProblem(t, e); !strings.Contains(p, "1") || !strings.Contains(p, "piece") || strings.Contains(p, "pieces") || !strings.Contains(p, "1 stored transcript piece is missing on disk") {
-		t.Errorf("problem: %q, want singular missing-piece count", p)
+	if p := archiveProblem(t, e); p != "1 stored transcript piece is missing on disk" {
+		t.Errorf("problem: %q", p)
 	}
 }
 

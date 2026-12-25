@@ -2150,7 +2150,7 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		noMoreJobs(ae, box)
 		got := ae.audit(prim.ID)
 		if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
-			return x.Model == "claude/sonnet" && x.Outcome == "skipped"
+			return x.Outcome == "skipped" && strings.Contains(x.Error, "sibling review-round audit")
 		}) {
 			t.Fatalf("expected skipped attempt for duplicated claude/sonnet slot (sibling #%d), got %+v", sib.ID, got.Attempts)
 		}
@@ -2257,7 +2257,7 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		ae.finish(next.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
 		got := ae.audit(prim.ID)
 		if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
-			return x.Model == "cursor/grok-4.7-high" && x.Outcome == "skipped"
+			return x.Model == "cursor/grok-4.7-high" && x.Outcome == "skipped" && strings.Contains(x.Error, "sibling review-round audit")
 		}) {
 			t.Fatalf("expected skipped attempt for duplicate cursor/grok-4.7-high (sibling #%d), got %+v", sib.ID, got.Attempts)
 		}

@@ -119,9 +119,9 @@ func TestNoteParts(t *testing.T) {
 	}
 
 	ps := noteParts(note("4", crReview), false, "mirror", posters{})
-	if p0 := ps[0]; p0.relayAuthor != "coderabbitai[bot]" || p0.path != "app/a.go" || p0.line != 12 || !strings.Contains(p0.body, "promise rejection") ||
-		strings.Contains(p0.body, "Keep the old check") || strings.Contains(p0.body, "Actionable") {
-		t.Errorf("first finding = %+v", p0)
+	if b := ps[0].body; !strings.HasPrefix(b, "**coderabbitai[bot]** reviewed on `app/a.go` line 12:") || !strings.Contains(b, "promise rejection") ||
+		strings.Contains(b, "Keep the old check") || strings.Contains(b, "Actionable") {
+		t.Errorf("first finding's body = %q", b)
 	}
 	if b := ps[1].body; !strings.Contains(b, "(before the change)") || !strings.Contains(b, "lets nil through") || strings.Contains(b, "mirror:review") {
 		t.Errorf("second finding's body = %q", b)

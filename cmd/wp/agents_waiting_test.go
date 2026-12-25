@@ -158,7 +158,7 @@ func TestWaitingAgents(t *testing.T) {
 			c.trackSubagent(hookEventInput{SessionID: "s", AgentID: "boss", AgentType: "x", HookEventName: "SubagentStart"})
 			c.trackSubagent(stopWith("s", "boss", `[]`))
 		}()
-		if err := cmdAgentsWait(c, []string{"--timeout", "5s"}); err != nil || !strings.Contains(o.String(), "boss") {
+		if err := cmdAgentsWait(c, []string{"--timeout", "5s"}); err != nil || !strings.Contains(o.String(), "boss: ran") {
 			t.Errorf("after the last stop: %v %q", err, o.String())
 		}
 	})

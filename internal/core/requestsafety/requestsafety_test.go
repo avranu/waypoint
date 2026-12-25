@@ -493,10 +493,10 @@ func TestUserPromptEscapingAndCap(t *testing.T) {
 	if !strings.Contains(p, `header="Style"`) {
 		t.Fatalf("question header missing from prompt")
 	}
-	if !strings.Contains(p, "default: A") {
+	if !strings.Contains(p, "  default: A\n") {
 		t.Fatalf("question default missing from prompt")
 	}
-	if !strings.Contains(p, "A: runs safe check") {
+	if !strings.Contains(p, "  - A: runs safe check\n") {
 		t.Fatalf("choice description missing from prompt")
 	}
 	if !strings.Contains(p, `<watch kind="url-ok">https://internal.example/ready</watch>`) {

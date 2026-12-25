@@ -347,7 +347,7 @@ func TestOutstandingLines(t *testing.T) {
 	}
 	r := &Request{Ref: "WP:R-4", Kind: "question", Title: "Squash the migrations?", State: RequestAnswered, Answer: "No, keep them apart.", DecidedBy: &UserRef{DisplayName: "Sam"}}
 	got = outstandingLines(&SessionOutstanding{decisions: []*Request{r}})
-	for _, want := range []string{"WP:R-4", "Sam", "No, keep them apart."} {
+	for _, want := range []string{"WP:R-4", "Sam answered:\nNo, keep them apart."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the answer lacks %q:\n%s", want, got)
 		}

@@ -312,7 +312,7 @@ func TestCancelAndRequeueOnMovedHead(t *testing.T) {
 
 	// Requeueing #repl now must fail cleanly because third head already has #thirdID,
 	// and #repl must remain untouched.
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, repl.ID, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, repl.ID, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "already covers this head") {
 		t.Fatalf("requeue onto already-audited head err = %v, want invalid already covers", err)
 	}
 	curRepl, err := be.s.GetAudit(be.ctx, be.admin, repl.ID)
@@ -362,7 +362,7 @@ func TestCancelAndRequeueForgeMergedOrHeadMovedInFlight(t *testing.T) {
 			return &cp, nil
 		},
 	}
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "is merged") {
 		t.Fatalf("forge-merged requeue err = %v, want invalid is merged", err)
 	}
 	if got, err := be.s.GetAudit(be.ctx, be.admin, id); err != nil || got.Status == AuditCancelled {
@@ -382,7 +382,7 @@ func TestCancelAndRequeueForgeMergedOrHeadMovedInFlight(t *testing.T) {
 			return fp, nil
 		},
 	}
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "moved to") {
 		t.Fatalf("in-flight head move err = %v, want invalid moved to", err)
 	}
 	be.s.Forges = origForge
@@ -428,7 +428,7 @@ func TestCancelAndRequeueFailureLeavesOriginalAuditIntact(t *testing.T) {
 
 	// 3. Merged PR refuses requeue and leaves original audit intact.
 	be.exec(`UPDATE pull_requests SET state = 'merged' WHERE id = ` + itoa64(pr.ID))
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "is merged") {
 		t.Fatalf("requeue on merged PR err = %v", err)
 	}
 	be.exec(`UPDATE pull_requests SET state = 'open' WHERE id = ` + itoa64(pr.ID))
@@ -437,7 +437,7 @@ func TestCancelAndRequeueFailureLeavesOriginalAuditIntact(t *testing.T) {
 	// and non-persons receive ErrForbidden on AuditObjective.
 	for _, purpose := range []string{AuditFootprint, AuditCheck, AuditReview} {
 		be.exec(`UPDATE code_audits SET purpose = '` + purpose + `' WHERE id = ` + itoa64(id))
-		if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) {
+		if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "managed by Waypoint") {
 			t.Fatalf("requeue on %s audit err = %v", purpose, err)
 		}
 	}
@@ -445,7 +445,7 @@ func TestCancelAndRequeueFailureLeavesOriginalAuditIntact(t *testing.T) {
 	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.agent, id, "cli"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("agent requeue on objective audit err = %v, want ErrForbidden", err)
 	}
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, id, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "managed by Waypoint") {
 		t.Fatalf("person requeue on objective audit err = %v, want invalid", err)
 	}
 	be.exec(`UPDATE code_audits SET purpose = '' WHERE id = ` + itoa64(id))
@@ -484,7 +484,7 @@ func TestCancelAndRequeueRefusesManagedKeyedAudits(t *testing.T) {
 	}
 
 	roundID := insert("review-round:42")
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, roundID, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, roundID, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "review round") {
 		t.Fatalf("review-round requeue err = %v, want invalid review round", err)
 	}
 	if got, err := be.s.GetAudit(be.ctx, be.admin, roundID); err != nil || got.Status != AuditRunning {
@@ -492,7 +492,7 @@ func TestCancelAndRequeueRefusesManagedKeyedAudits(t *testing.T) {
 	}
 
 	autoID := insert("auto:7:step1")
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, autoID, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, autoID, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "automation") {
 		t.Fatalf("automation-keyed requeue err = %v, want invalid automation", err)
 	}
 	if got, err := be.s.GetAudit(be.ctx, be.admin, autoID); err != nil || got.Status != AuditRunning {
@@ -824,14 +824,14 @@ func TestCancelAndRequeueManualPRAuditRefusesMergedOrClosedPR(t *testing.T) {
 			return &cp, nil
 		},
 	}
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, manual.ID, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, manual.ID, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "is closed") {
 		t.Fatalf("manual PR requeue on forge-closed PR err = %v, want invalid is closed", err)
 	}
 	be.s.Forges = origForge
 
 	// 2. DB says merged -> refused inside tx, manual intact.
 	be.exec(`UPDATE pull_requests SET state = 'merged' WHERE id = ` + itoa64(pr.ID))
-	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, manual.ID, "cli"); !IsInvalid(err) {
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, manual.ID, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "is merged") {
 		t.Fatalf("manual PR requeue on DB-merged PR err = %v, want invalid is merged", err)
 	}
 	got, err := be.s.GetAudit(be.ctx, be.admin, manual.ID)

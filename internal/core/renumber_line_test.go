@@ -171,19 +171,8 @@ func TestRenumberLineStepStartsNothingOnAMovingHead(t *testing.T) {
 	if len(se.made) != 0 {
 		t.Fatalf("candidates made on a head that was renamed: %v", se.madeHeads())
 	}
-	var deleted, added bool
-	if len(se.sg.union.commits) == 1 {
-		for _, fc := range se.sg.union.commits[0] {
-			if fc.Path == rnDir+"0002_new_thing.sql" && fc.Delete {
-				deleted = true
-			}
-			if fc.Path == rnDir+"0003_new_thing.sql" && !fc.Delete {
-				added = true
-			}
-		}
-	}
-	if len(se.sg.union.commits) != 1 || !deleted || !added {
-		t.Fatalf("commits = %+v (log = %q)", se.sg.union.commits, se.sg.union.log)
+	if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0002_new_thing.sql to 0003_new_thing.sql") {
+		t.Fatalf("calls = %q", se.sg.union.log)
 	}
 	// Nothing changed: the next step starts nothing and asks nothing.
 	d, _ := renumberBase.Load(se.sg)

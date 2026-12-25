@@ -80,7 +80,7 @@ func TestAskPersonWaitsForTheirDecision(t *testing.T) {
 	r.s.DrainAutomationRuns(r.ctx)
 	r.setClock(r.clockNow().Add(time.Hour))
 	r.s.DrainAutomationRuns(r.ctx)
-	if got := r.run(run4.ID); got.Status != RunFailed || !strings.Contains(got.Error, "10m") || !strings.Contains(got.Error, "answered") {
+	if got := r.run(run4.ID); got.Status != RunFailed || !strings.Contains(got.Error, "nobody answered") {
 		t.Errorf("strict run = %s %q", got.Status, got.Error)
 	}
 }
@@ -130,7 +130,7 @@ func TestAskPersonForAnActionAndCreateRequest(t *testing.T) {
 		{Type: "create_request", Extra: map[string]any{"user": "nosuchperson", "title": "Hi"}}}})
 	run3 := r.manual(c, nil)
 	r.s.DrainAutomationRuns(r.ctx)
-	if got := r.run(run3.ID); got.Status != RunFailed || !strings.Contains(got.Error, "nosuchperson") {
+	if got := r.run(run3.ID); got.Status != RunFailed || !strings.Contains(got.Error, "no one to ask") {
 		t.Errorf("nobody: %s %q", got.Status, got.Error)
 	}
 }

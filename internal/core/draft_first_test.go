@@ -635,7 +635,7 @@ func TestDraftFirstFullRunStalls(t *testing.T) {
 	be.runnerOnline()
 	be.step()
 	b := be.babysit()
-	if b.State != BabysitNeedsPerson || !isFullRunReason(b.Wait) {
+	if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "full run hasn't finished") {
 		t.Fatalf("%+v", b)
 	}
 }

@@ -161,7 +161,7 @@ func TestHeldReviewFailsOpen(t *testing.T) {
 	}
 	a.tick(2 * time.Minute)
 	created, _, _, _ := g.snapshot()
-	if len(created) != 1 {
+	if len(created) != 1 || !strings.Contains(created[0].Body, "without an adversarial review") || !strings.Contains(created[0].Body, "What changed.") {
 		t.Fatalf("created = %+v", created)
 	}
 	var armed, babysat int
@@ -188,7 +188,7 @@ func TestHeldReviewFailsOpen(t *testing.T) {
 	if !ended.Valid || outcome != "done" {
 		t.Errorf("run = %v %q", ended, outcome)
 	}
-	if n := a.lastNotice(); !strings.Contains(n, "tmux went away") {
+	if n := a.lastNotice(); !strings.Contains(n, "without its adversarial review") || !strings.Contains(n, "tmux went away") {
 		t.Errorf("notice = %q", n)
 	}
 	var in AutopilotJob
@@ -257,7 +257,7 @@ func TestHeldReviewFailsOpenUrgent(t *testing.T) {
 	a.tick(2 * time.Minute)
 	var n string
 	_ = a.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%without its adversarial review'`).Scan(&n)
-	if !strings.Contains(n, "--off") {
+	if !strings.Contains(n, "cut the line") || !strings.Contains(n, "--off") {
 		t.Errorf("notice = %q", n)
 	}
 }
@@ -355,7 +355,7 @@ func TestHeldReviewNoRunner(t *testing.T) {
 	a.s.Wait()
 	a.setClock(a.clockNow().Add(heldNoRunnerWait))
 	a.s.RunAutopilot(a.ctx)
-	if r := a.round(id); r.state != RoundFailed {
+	if r := a.round(id); r.state != RoundFailed || !strings.Contains(a.reason(id), "no runner was online") {
 		t.Fatalf("round = %+v %q", r, a.reason(id))
 	}
 	if created, _, _, _ := g.snapshot(); len(created) != 1 {
@@ -479,7 +479,7 @@ func TestHeldReviewAutopilotOffAfterFailure(t *testing.T) {
 	if created, _, _, _ := g.snapshot(); len(created) != 1 {
 		t.Fatalf("opened %+v", created)
 	}
-	if n := a.lastNotice(); n == "" {
+	if n := a.lastNotice(); !strings.Contains(n, "opened without its adversarial review") {
 		t.Errorf("notice = %q", n)
 	}
 	if st := a.step(); st.state != StepStopped || st.reason != "off" {
@@ -852,7 +852,8 @@ func TestReviewRoundAfterPRAutopilotOff(t *testing.T) {
 	if st := a.step(); st.state != StepDue || st.reviewID.Int64 != id {
 		t.Fatalf("the switch stopped the round's step: %+v", st)
 	}
-	if n := a.lastNotice(); !strings.Contains(n, first.Key) {
+	if n := a.lastNotice(); !strings.Contains(n, first.Key+"'s adversarial review") || !strings.Contains(n, "still runs") ||
+		strings.Contains(n, "held") || !strings.Contains(n, "no pull request waits") {
 		t.Errorf("notice = %q", n)
 	}
 	a.stopWith("Answered a question.")
@@ -974,7 +975,7 @@ func TestReviewOwedAutopilotOffNoRunner(t *testing.T) {
 	a.s.Wait()
 	a.setClock(a.clockNow().Add(heldNoRunnerWait))
 	a.s.RunAutopilot(a.ctx)
-	if r := a.round(id); r.state != RoundFailed {
+	if r := a.round(id); r.state != RoundFailed || !strings.Contains(a.reason(id), "no runner was online") {
 		t.Fatalf("round = %+v %q", r, a.reason(id))
 	}
 	a.s.Wait()

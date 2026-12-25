@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -204,7 +203,7 @@ func TestRefusedCallRule(t *testing.T) {
 		t.Fatalf("the top rule's example should be the newest call it covers, not %d", show12.ID)
 	}
 
-	if _, err := se.s.AllowRefusedCall(se.ctx, ag, show12.ID, "Bash(wp pr show *)"); !errors.Is(err, ErrForbidden) {
+	if _, err := se.s.AllowRefusedCall(se.ctx, ag, show12.ID, "Bash(wp pr show *)"); err == nil || !strings.Contains(err.Error(), "a person picks") {
 		t.Fatalf("an agent picked a rule: %v", err)
 	}
 	for _, bad := range []string{"Bash(wp *)", "Bash(rm -rf *)", "WebFetch(domain:example.com)"} {

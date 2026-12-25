@@ -116,21 +116,21 @@ func TestBabysitWaitsForRunner(t *testing.T) {
 			t.Errorf("task text still says %q:\n%s", banned, task.text)
 		}
 	}
-	for _, want := range []string{"`ci / test` on runner `runner2`: `", "Seen on `me/app#7`", "runner2: doesn't report", "wp ci doctor", "file a draft task", "Don't ssh to a host", "`tidy`"} {
+	for _, want := range []string{"`ci / test` on runner `runner2`: `", "Seen on `me/app#7`", "runner2: doesn't report", "can't re-run them itself", "wp ci doctor", "file a draft task", "Don't ssh to a host", "`tidy`"} {
 		if !strings.Contains(task.text, want) {
 			t.Errorf("task text lacks %q:\n%s", want, task.text)
 		}
 	}
 	if len(be.jobs()) != 0 || b.Round != 0 || b.State != BabysitWatching || !strings.Contains(b.Wait, "failed on the CI runner, not the code") ||
-		!strings.Contains(b.Wait, "(runner2)") || !strings.Contains(b.Wait, task.key) {
+		!strings.Contains(b.Wait, "(runner2)") || !strings.Contains(b.Wait, task.key+" tracks it") {
 		t.Fatalf("after a runner fault: %+v jobs %v", b, be.jobs())
 	}
 	var state, note string
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state, note FROM requests WHERE tool_use_id LIKE ?`, runnerFaultRequestKey+"%").Scan(&state, &note); err != nil ||
-		state != RequestDone || !strings.Contains(note, task.key) {
+		state != RequestDone || note != "Moved to "+task.key+", which tracks this fault." {
 		t.Fatalf("the request asked before: %v %q %q", err, state, note)
 	}
-	if m := lastOf(be.told()); !strings.Contains(m, task.key) || !strings.Contains(m, "don't push to re-run") {
+	if m := lastOf(be.told()); !strings.Contains(m, "tracks it in "+task.key) || !strings.Contains(m, "don't push to re-run") {
 		t.Errorf("told %q", m)
 	}
 	be.step()

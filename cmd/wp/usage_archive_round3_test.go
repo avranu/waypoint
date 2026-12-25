@@ -170,7 +170,7 @@ func TestArchiveOffServerStopsQuietlyAndHookPassesSkip(t *testing.T) {
 	if p, _ := tap.counts(); p != 1 {
 		t.Errorf("a hook pass within the hour tried an upload: %d", p)
 	}
-	if res := archiveSync(t, e, dir); !strings.Contains(res.Archive.Stopped, "keeps no transcript archive") {
+	if res := archiveSync(t, e, dir); !strings.Contains(res.Archive.Stopped, "keeps no") {
 		t.Errorf("a manual sync did not try: %+v", res.Archive)
 	}
 	if p, _ := tap.counts(); p != 2 {

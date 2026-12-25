@@ -1,7 +1,6 @@
 package core
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -33,8 +32,9 @@ func TestBabysitJoinGateRefusesHeadWithoutPassedChecks(t *testing.T) {
 	if p := se.pr(7); p.QueuedAt != nil {
 		t.Fatalf("#7 joined the line with no checks passed on its head: %+v", p)
 	}
-	if b := se.babysitOf(7); b.State != BabysitWatching || !strings.Contains(b.Wait, "merge line for main") || !strings.Contains(b.Wait, "checks haven't passed on its head") {
-		t.Fatalf("#7's babysit: %s %q, want watching, checks not passed", b.State, b.Wait)
+	want := "waiting to join the merge line for main: its checks haven't passed on its head"
+	if b := se.babysitOf(7); b.State != BabysitWatching || b.Wait != want {
+		t.Fatalf("#7's babysit: %s %q, want watching %q", b.State, b.Wait, want)
 	}
 	if n := len(se.stacks()); n != 0 {
 		t.Errorf("a candidate was made for a pull request that hasn't joined: %d", n)

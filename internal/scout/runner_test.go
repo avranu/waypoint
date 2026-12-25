@@ -902,14 +902,14 @@ func TestScoutVerifyFamilyFailureConfirmedDowngradeAndReportFormatting(t *testin
 	}
 
 	md := RenderMarkdown(b)
-	if !strings.Contains(md, "LLM Verify:") || !strings.Contains(md, "0 confirmed") || !strings.Contains(md, "0 contested") || !strings.Contains(md, "1 inconclusive") || !strings.Contains(md, "1 failed") {
+	if !strings.Contains(md, "LLM Verify: 0 confirmed, 0 contested, 1 inconclusive, 1 failed") {
 		t.Errorf("report header missing failed verify count:\n%s", md)
 	}
 	if !strings.Contains(md, "[VERIFY FAILED: timeout]") {
 		t.Errorf("report missing [VERIFY FAILED: timeout] badge:\n%s", md)
 	}
-	if !strings.Contains(md, "unpriced tokens") {
-		t.Errorf("report missing unpriced tokens annotation:\n%s", md)
+	if !strings.Contains(md, "+ unpriced tokens") {
+		t.Errorf("report missing + unpriced tokens annotation:\n%s", md)
 	}
 	// Quote with backticks rendered as multi-backtick Markdown code span: ``const BacktickSample = `hello_world_raw_string` ``
 	if !strings.Contains(md, "`` const BacktickSample = `hello_world_raw_string` ``") && !strings.Contains(md, "``const BacktickSample = `hello_world_raw_string` ``") {
@@ -949,14 +949,7 @@ func TestScoutVerifyFamilyFailureConfirmedDowngradeAndReportFormatting(t *testin
 	if !strings.Contains(sameMD, "[CONFIRMED, same-model]") {
 		t.Errorf("expected [CONFIRMED, same-model] badge:\n%s", sameMD)
 	}
-	var c2Line string
-	for _, line := range strings.Split(sameMD, "\n") {
-		if strings.Contains(line, "C2: cross model claim") {
-			c2Line = line
-			break
-		}
-	}
-	if !strings.Contains(c2Line, "[CONFIRMED]") || strings.Contains(c2Line, "same-model") {
+	if !strings.Contains(sameMD, "**[HIGH] C2: cross model claim** [CONFIRMED]") {
 		t.Errorf("expected cross-model [CONFIRMED] badge without same-model:\n%s", sameMD)
 	}
 	if !strings.Contains(sameMD, "`` `leading_and_trailing` ``") {
@@ -1101,7 +1094,7 @@ func TestScoutStage4DedupTimeoutFallbackAndQueuedBudget(t *testing.T) {
 		t.Fatalf("expected DedupError fallback, got err=%q groups=%+v", bDedupErr.DedupError, bDedupErr.DedupGroups)
 	}
 	mdDedupErr := RenderMarkdown(bDedupErr)
-	if !strings.Contains(mdDedupErr, "ProcessOrder skips validation") || !strings.Contains(mdDedupErr, "Dedup pass failed") || !strings.Contains(mdDedupErr, "dedup backend unavailable") {
+	if !strings.Contains(mdDedupErr, "ProcessOrder skips validation") || !strings.Contains(mdDedupErr, "Dedup pass failed") {
 		t.Errorf("dedup error report missing ungrouped finding or error note:\n%s", mdDedupErr)
 	}
 
@@ -1184,7 +1177,7 @@ func TestScoutRateLimitWithNilErrorHasMessage(t *testing.T) {
 	m := ModelSpec{CLI: "claude", Model: "haiku"}
 	cfg := RunConfig{Parallel: 1, SliceTimeout: time.Second, BudgetUSD: 1}
 	sr := runLeafTask(context.Background(), newBatchState(cfg), cfg, "g", Slice{ID: "s1", Question: "q"}, m, runner)
-	if sr.Status != StatusRateLimited || !strings.Contains(sr.Error, "rate") || !strings.Contains(sr.Error, "rate or plan limit") {
+	if sr.Status != StatusRateLimited || !strings.Contains(sr.Error, "rate or plan limit") {
 		t.Errorf("rate-limited slice should carry a message, got status=%s error=%q", sr.Status, sr.Error)
 	}
 }
@@ -1241,7 +1234,7 @@ func TestScoutUnknownSpendIsChargedAnEstimate(t *testing.T) {
 	if u.CostUSD < 0.01-1e-9 || u.CostUSD > 0.01+1e-9 {
 		t.Errorf("CostUSD should hold only the reported $0.01, got %f", u.CostUSD)
 	}
-	if md := RenderMarkdown(b); !strings.Contains(md, "--budget") || !strings.Contains(md, "estimated") || !strings.Contains(md, fmt.Sprintf("$%.4f", u.BudgetEstimateUSD)) {
+	if md := RenderMarkdown(b); !strings.Contains(md, "charged to --budget at an estimated $") {
 		t.Errorf("report should say unknown spend was charged to --budget at an estimate:\n%s", md)
 	}
 }

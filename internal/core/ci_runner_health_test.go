@@ -16,7 +16,7 @@ import (
 func TestTimeLimitIsItsOwnFault(t *testing.T) {
 	log := `⚙️ [runner]: context deadline exceeded\nunable to copy "/var/run/act/workflow/SUMMARY.md" from container`
 	f := logRunnerFault("--- running tests\n" + log + "\n")
-	if f == nil || f.Kind != faultTimeLimit {
+	if f == nil || f.Kind != faultTimeLimit || !strings.Contains(f.What, "time limit") {
 		t.Fatalf("time limit: %+v", f)
 	}
 	if !strings.Contains(f.Advice(), "timeout-minutes") {
@@ -123,7 +123,7 @@ func TestBabysitAlternatingFaultsBackOff(t *testing.T) {
 	be.setClock(be.clockNow().Add(faultRerunSettle))
 	be.runnerOnline()
 	be.step()
-	if b := be.babysit(); len(be.retries()) != 2 {
+	if b := be.babysit(); len(be.retries()) != 2 || !strings.Contains(b.Wait, "failed again after attempt 2") {
 		t.Fatalf("disk again: retries %v wait %q", be.retries(), b.Wait)
 	}
 	be.setClock(be.clockNow().Add(faultBackoffBase))
@@ -406,7 +406,7 @@ func TestFaultHostsWithOneReader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || !strings.Contains(got[0].Detail, "runner2") {
+	if len(got) != 1 || !strings.Contains(got[0].Detail, "On runner2.") {
 		t.Fatalf("time limits: %+v (%v)", got, ctx.Err())
 	}
 }

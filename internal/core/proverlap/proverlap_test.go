@@ -1175,17 +1175,7 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 
 	// c10950: Stage-2 prompt must document clean escalate path on failure.
 	p2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
-	var escalateLine string
-	for _, line := range strings.Split(strings.ToLower(p2), "\n") {
-		if strings.Contains(line, `"escalate"`) && strings.Contains(line, "needs_human_reason") {
-			escalateLine = line
-			break
-		}
-	}
-	hasClean := slices.ContainsFunc(strings.Fields(escalateLine), func(w string) bool {
-		return strings.Trim(w, ".,;:!?()[]`\"'") == "clean"
-	})
-	if escalateLine == "" || !strings.Contains(escalateLine, "leave the working tree clean") || !hasClean {
+	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(p2, "do NOT commit broken or partial changes") || !strings.Contains(p2, "leave the working tree clean") {
 		t.Errorf("c10950: Stage-2 prompt missing escalate/clean-tree failure contract:\n%s", p2[:min(len(p2), 2000)])
 	}
 	for _, want := range []string{"WP-100", "WP-200", "WP-204"} {

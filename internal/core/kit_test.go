@@ -486,13 +486,10 @@ func TestKitAddOpensAPullRequest(t *testing.T) {
 		t.Fatalf("skill: %+v", res)
 	}
 	c := k.fake.commit[0]
-	msg := c["message"].(string)
-	if c["branch"] != "main" || c["new_branch"] != res.Branch || !strings.Contains(msg, "tidy") || !strings.Contains(msg, "waypoint") || !strings.Contains(msg, "Branch hygiene") {
+	if c["branch"] != "main" || c["new_branch"] != res.Branch || !strings.HasPrefix(c["message"].(string), "Add skill tidy to waypoint\n\nBranch hygiene") {
 		t.Fatalf("commit: %+v", c)
 	}
-	pr := k.fake.prs[0]
-	prBody := pr["body"].(string)
-	if pr["base"] != "main" || !strings.Contains(prBody, "anthropic/claude-code") || !strings.Contains(prBody, "sam") {
+	if pr := k.fake.prs[0]; pr["base"] != "main" || !strings.Contains(pr["body"].(string), "anthropic/claude-code (for sam)") {
 		t.Fatalf("pr: %+v", pr)
 	}
 
