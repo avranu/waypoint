@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/transcript"
+	"git.jmann.me/claude/waypoint/internal/transcript/wire"
 )
 
 const (
@@ -30,31 +31,14 @@ const (
 // factsRunBytes is a variable so a test can lower it.
 var factsRunBytes int64 = factsRunBytesDefault
 
-// claudeTranscriptWhereSQL excludes non-Claude harness transcripts
-// (antigravity, codex, opencode) from Claude Code's session-facts derivation
-// and status counts. Claude subagents live under subagents/% and may have
-// arbitrary agentType kinds, so they are always kept.
-const claudeTranscriptWhereSQL = `coalesce(p.file, '') NOT LIKE 'antigravity/%'
-		AND coalesce(p.file, '') NOT LIKE 'codex/%'
-		AND coalesce(p.file, '') NOT LIKE 'opencode/%'
-		AND (coalesce(p.file, '') LIKE 'subagents/%' OR (
-			coalesce(p.kind, '') NOT IN ('antigravity', 'antigravity_compact', 'codex', 'opencode')
-			AND coalesce(p.kind, '') NOT LIKE 'antigravity/%'
-			AND coalesce(p.kind, '') NOT LIKE 'codex/%'
-			AND coalesce(p.kind, '') NOT LIKE 'opencode/%'
-		))`
-
-// factsWaitingSQL selects the Claude Code files due to be derived: one row per
-// (user, machine, session, file, gen) with the end offset, raw bytes and newest
-// piece time. Non-Claude harnesses (antigravity, codex, opencode) are archived
-// losslessly in transcript_pieces for future parsers without feeding them to
-// Claude Code's transcript parser. ?1 is the newest piece time allowed
-// (now - quiet), ?2 the parser version, ?3 the time before which a failed
-// attempt may be retried.
+// factsWaitingSQL selects archived transcript files (Claude Code, Antigravity,
+// Codex, OpenCode) due to be derived: one row per (user, machine, session,
+// file, gen) with the end offset, raw bytes and newest piece time. ?1 is the
+// newest piece time allowed (now - quiet), ?2 the parser version, ?3 the time
+// before which a failed attempt may be retried.
 const factsWaitingSQL = `SELECT p.user_id, p.machine, p.session, p.file, p.gen, MAX(p.to_off) AS end_off, SUM(p.raw_bytes) AS raw, MAX(p.created_at) AS newest
 	FROM transcript_pieces p
 	LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
-	WHERE ` + claudeTranscriptWhereSQL + `
 	GROUP BY p.user_id, p.machine, p.session, p.file, p.gen
 	HAVING MAX(p.created_at) <= ?1 AND (f.user_id IS NULL OR f.parser_version < ?2 OR f.attempted_to < MAX(p.to_off)
 		OR (f.error IS NOT NULL AND f.error_at <= ?3))`
@@ -103,7 +87,7 @@ func (s *Service) DeriveSessionFacts(ctx context.Context) (FactsRun, error) {
 	}
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, factsWaitingSQL+`
-		ORDER BY (f.user_id IS NULL) DESC, MAX(p.created_at) DESC LIMIT ?4`,
+		ORDER BY (f.user_id IS NULL) DESC, (p.file = 'antigravity/transcript_full.jsonl') DESC, MAX(p.created_at) DESC LIMIT ?4`,
 		now.Add(-factsQuiet).UnixMilli(), transcript.ParserVersion, now.Add(-factsRetry).UnixMilli(), factsRunFiles)
 	if err != nil {
 		return run, err
@@ -148,7 +132,79 @@ func (s *Service) DeriveSessionFacts(ctx context.Context) (FactsRun, error) {
 			}
 		}
 	}
+	if ctx.Err() == nil {
+		if berr := s.backfillSessionFactFileMetadata(ctx, 200); berr != nil && ctx.Err() == nil {
+			s.log.WarnContext(ctx, "session facts: metadata backfill", "err", berr)
+		}
+	}
 	return run, nil
+}
+
+// backfillSessionFactFileMetadata lazily populates canonical_session, harness,
+// session_kind, and repo for pre-existing session_fact_files rows in bounded
+// batches (avoiding a startup-blocking mass UPDATE in the migration; WP-2845).
+func (s *Service) backfillSessionFactFileMetadata(ctx context.Context, limit int) error {
+	if limit <= 0 {
+		return nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.user_id, f.machine, f.session, f.file, f.gen,
+			coalesce((SELECT p.kind FROM transcript_pieces p WHERE p.user_id = f.user_id AND p.machine = f.machine AND p.session = f.session AND p.file = f.file AND p.gen = f.gen LIMIT 1), '')
+		FROM session_fact_files f
+		WHERE f.harness IS NULL OR f.session_kind IS NULL OR f.canonical_session IS NULL
+		LIMIT ?`, limit)
+	if err != nil {
+		return err
+	}
+	type item struct {
+		userID                       int64
+		machine, session, file, kind string
+		gen                          int
+	}
+	var batch []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.userID, &it.machine, &it.session, &it.file, &it.gen, &it.kind); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		batch = append(batch, it)
+	}
+	if err := closeRows(rows); err != nil || len(batch) == 0 {
+		return err
+	}
+	type resolved struct {
+		it                             item
+		canon, harness, sessKind, repo string
+	}
+	updates := make([]resolved, 0, len(batch))
+	for _, it := range batch {
+		h := wire.DetectHarness(it.file, it.kind, nil)
+		canon := wire.CanonicalSession(h, it.session)
+		sk, err := s.ClassifySessionKind(ctx, s.db.R, it.userID, it.machine, it.session, canon, it.file, it.kind, false)
+		if err != nil {
+			return err
+		}
+		repo := s.resolveSessionRepo(ctx, s.db.R, it.userID, it.machine, it.session, canon, "")
+		updates = append(updates, resolved{it: it, canon: canon, harness: h, sessKind: sk, repo: repo})
+	}
+	return s.write(ctx, nil, func(t *tx) error {
+		for _, u := range updates {
+			if _, err := t.ExecContext(ctx, `UPDATE session_fact_files
+				SET canonical_session = ?, harness = ?, session_kind = ?, repo = CASE WHEN coalesce(repo, '') = '' THEN ? ELSE repo END
+				WHERE user_id = ? AND machine = ? AND session = ? AND file = ? AND gen = ?`,
+				u.canon, u.harness, u.sessKind, nullEmpty(u.repo), u.it.userID, u.it.machine, u.it.session, u.it.file, u.it.gen); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func nullEmpty(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
 }
 
 // factFault is a failure about the file itself: what is recorded on its
@@ -193,6 +249,13 @@ func (s *Service) deriveFactFile(ctx context.Context, f factFile) (int, error) {
 	if !d.Complete {
 		return 0, faultf("the archive has a hole: its pieces do not join")
 	}
+	pieceKind := ""
+	for _, p := range ps {
+		if p.kind != "" {
+			pieceKind = p.kind
+			break
+		}
+	}
 	pr, pw := io.Pipe()
 	copied := make(chan error, 1)
 	go func() {
@@ -201,7 +264,7 @@ func (s *Service) deriveFactFile(ctx context.Context, f factFile) (int, error) {
 		copied <- err
 	}()
 	start := time.Now()
-	res, err := transcript.Parse(pr, f.file)
+	res, err := transcript.ParseForHarness(pr, f.file, pieceKind, f.session)
 	_ = pr.CloseWithError(err)
 	if cerr := <-copied; cerr != nil {
 		var pf *pieceFault
@@ -214,6 +277,26 @@ func (s *Service) deriveFactFile(ctx context.Context, f factFile) (int, error) {
 		return 0, err
 	}
 	parseMS := time.Since(start).Milliseconds()
+	harnessName := wire.DetectHarness(f.file, pieceKind, nil)
+	canonicalSession := wire.CanonicalSession(harnessName, f.session)
+	wireSub := false
+	metaRepo := ""
+	if res.Meta != nil {
+		if res.Meta.Harness != "" {
+			harnessName = res.Meta.Harness
+		}
+		if res.Meta.CanonicalSession != "" {
+			canonicalSession = res.Meta.CanonicalSession
+		}
+		wireSub = res.Meta.IsSubagent
+		metaRepo = res.Meta.Repo
+	}
+	sessKind, err := s.ClassifySessionKind(ctx, s.db.R, f.userID, f.machine, f.session, canonicalSession, f.file, pieceKind, wireSub)
+	if err != nil {
+		return 0, err
+	}
+	repo := s.resolveSessionRepo(ctx, s.db.R, f.userID, f.machine, f.session, canonicalSession, metaRepo)
+
 	var kept, produced int
 	err = s.write(ctx, nil, func(t *tx) error {
 		for _, tbl := range factTables {
@@ -231,13 +314,14 @@ func (s *Service) deriveFactFile(ctx context.Context, f factFile) (int, error) {
 		unknown, _ := json.Marshal(res.Unknown)
 		ignored, _ := json.Marshal(res.Ignored)
 		_, err = t.ExecContext(ctx, `INSERT INTO session_fact_files (user_id, machine, session, file, gen, parser_version, attempted_to, derived_to, lines, bytes, rows, kept,
-				unknown, ignored, parse_ms, derived_at, error, error_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+				unknown, ignored, parse_ms, derived_at, error, error_at, canonical_session, harness, session_kind, repo)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
 			ON CONFLICT (user_id, machine, session, file, gen) DO UPDATE SET parser_version = excluded.parser_version, attempted_to = excluded.attempted_to,
 				derived_to = excluded.derived_to, lines = excluded.lines, bytes = excluded.bytes, rows = excluded.rows, kept = excluded.kept,
-				unknown = excluded.unknown, ignored = excluded.ignored, parse_ms = excluded.parse_ms, derived_at = excluded.derived_at, error = NULL, error_at = NULL`,
+				unknown = excluded.unknown, ignored = excluded.ignored, parse_ms = excluded.parse_ms, derived_at = excluded.derived_at, error = NULL, error_at = NULL,
+				canonical_session = excluded.canonical_session, harness = excluded.harness, session_kind = excluded.session_kind, repo = excluded.repo`,
 			f.userID, f.machine, f.session, f.file, f.gen, transcript.ParserVersion, f.end, f.end, res.Lines, res.Bytes, produced, kept,
-			string(unknown), string(ignored), parseMS, s.nowMS())
+			string(unknown), string(ignored), parseMS, s.nowMS(), canonicalSession, harnessName, sessKind, nullEmpty(repo))
 		return err
 	})
 	if err != nil {

@@ -43,26 +43,29 @@ func (b *inventoryBuilder) add(kind, name, scope, detail string) {
 func collectInventory(root string, cwds []string) []usageInventoryItem {
 	b := &inventoryBuilder{seen: map[string]bool{}}
 	projects := projectRoots(cwds)
-	cfg := filepath.Join(root, ".claude.json")
-	if filepath.Base(root) == ".claude" {
-		cfg = filepath.Join(filepath.Dir(root), ".claude.json")
-	}
-	var top map[string]any
-	_ = readJSON(cfg, &top)
-	for name := range asMap(top["mcpServers"]) {
-		b.add("mcp", name, "user", "")
-	}
-	for dir, v := range asMap(top["projects"]) {
-		if projects[dir] {
-			for name := range asMap(asMap(v)["mcpServers"]) {
-				b.add("mcp", name, "project:"+filepath.Base(dir), "local")
+	if root != "" {
+		cfg := filepath.Join(root, ".claude.json")
+		if filepath.Base(root) == ".claude" {
+			cfg = filepath.Join(filepath.Dir(root), ".claude.json")
+		}
+		var top map[string]any
+		_ = readJSON(cfg, &top)
+		for name := range asMap(top["mcpServers"]) {
+			b.add("mcp", name, "user", "")
+		}
+		for dir, v := range asMap(top["projects"]) {
+			if projects[dir] {
+				for name := range asMap(asMap(v)["mcpServers"]) {
+					b.add("mcp", name, "project:"+filepath.Base(dir), "local")
+				}
 			}
 		}
+		var settings map[string]any
+		_ = readJSON(filepath.Join(root, "settings.json"), &settings)
+		collectHooks(b, settings, "user")
+		collectDir(b, root, "user", "")
+		collectPlugins(b, root, asMap(settings["enabledPlugins"]))
 	}
-	var settings map[string]any
-	_ = readJSON(filepath.Join(root, "settings.json"), &settings)
-	collectHooks(b, settings, "user")
-	collectDir(b, root, "user", "")
 	for dir := range projects {
 		scope := "project:" + filepath.Base(dir)
 		var mcp struct {
@@ -79,9 +82,12 @@ func collectInventory(root string, cwds []string) []usageInventoryItem {
 		}
 		collectDir(b, filepath.Join(dir, ".claude"), scope, "")
 	}
-	collectPlugins(b, root, asMap(settings["enabledPlugins"]))
-	if filepath.Base(root) == ".claude" {
+	if root != "" && filepath.Base(root) == ".claude" {
 		collectAntigravityInventory(b, filepath.Join(filepath.Dir(root), ".gemini", "config"))
+	} else if root == "" {
+		if home, err := harnessHomeFn(); err == nil && home != "" {
+			collectAntigravityInventory(b, filepath.Join(home, ".gemini", "config"))
+		}
 	}
 	sort.Slice(b.items, func(i, j int) bool {
 		x, y := b.items[i], b.items[j]

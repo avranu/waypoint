@@ -321,11 +321,20 @@ func (s *Service) SessionFacts(ctx context.Context, actor *Actor, q FactsQuery) 
 			return nil, invalid("a session id is required")
 		}
 		out.Scope, out.Key = "session", q.Session
-		sc := factScope{machine: strings.TrimSpace(q.Machine), session: q.Session}
+		var uid int64
 		if !everyone {
-			sc.userID = uids[0]
+			uid = uids[0]
 		}
-		scopes = []factScope{sc}
+		matched, err := s.resolveFactSessionCandidates(ctx, uid, strings.TrimSpace(q.Machine), q.Session)
+		if err != nil {
+			return nil, err
+		}
+		for _, sess := range matched {
+			scopes = append(scopes, factScope{userID: uid, machine: strings.TrimSpace(q.Machine), session: sess})
+		}
+		if len(scopes) == 0 {
+			scopes = []factScope{{userID: uid, machine: strings.TrimSpace(q.Machine), session: q.Session}}
+		}
 	} else {
 		out.Scope, out.Key = "task", q.Task
 		iss, _, err := s.getIssueFor(ctx, s.db.R, actor, strings.ToUpper(q.Task), RoleViewer, false)
@@ -413,6 +422,76 @@ func (s *Service) sessionTraceStarts(ctx context.Context, userID int64, machine,
 	return out, rows.Err()
 }
 
+// resolveFactSessionCandidates finds all raw transcript_pieces.session keys
+// matching a user-supplied session ID — exact match, canonical_session in
+// session_fact_files, or pre-derivation harness prefixes (agy-<id>,
+// opencode-<id>, codex-<id>, codex-%-<uuid>) so factsStatus reports
+// FilesWaiting accurately even before first derivation (WP-2845).
+func (s *Service) resolveFactSessionCandidates(ctx context.Context, userID int64, machine, session string) ([]string, error) {
+	var conds []string
+	var args []any
+	if userID != 0 {
+		conds = append(conds, "user_id = ?")
+		args = append(args, userID)
+	}
+	if machine != "" {
+		conds = append(conds, "machine = ?")
+		args = append(args, machine)
+	}
+	prefix := ""
+	if len(conds) > 0 {
+		prefix = strings.Join(conds, " AND ") + " AND "
+	}
+	likeEsc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(session)
+	pArgs := append(append([]any{}, args...),
+		session, "agy-"+session, "opencode-"+session, "codex-"+session, "codex-%-"+likeEsc)
+	// #nosec G202 -- prefix is built from fixed column conditions; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT session FROM transcript_pieces
+		WHERE `+prefix+`(session IN (?, ?, ?, ?) OR session LIKE ? ESCAPE '\')`, pArgs...)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	if err := closeRows(rows); err != nil {
+		return nil, err
+	}
+	fArgs := append(append([]any{}, args...), session)
+	// #nosec G202 -- prefix is built from fixed column conditions; values are bound
+	frows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT session FROM session_fact_files
+		WHERE `+prefix+`canonical_session = ?`, fArgs...)
+	if err != nil {
+		return nil, err
+	}
+	for frows.Next() {
+		var s string
+		if err := frows.Scan(&s); err != nil {
+			_ = frows.Close()
+			return nil, err
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	if err := closeRows(frows); err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // factsStatus counts the files of the scopes' sessions and where they stand:
 // each is derived, failed or waiting, and the three add up to the files.
 func (s *Service) factsStatus(ctx context.Context, scopes []factScope, st *FactsStatus) error {
@@ -430,7 +509,7 @@ func (s *Service) factsStatus(ctx context.Context, scopes []factScope, st *Facts
 	rows, err := s.db.R.QueryContext(ctx, `SELECT MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL, f.unknown, f.ignored
 		FROM transcript_pieces p
 		LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
-		WHERE `+w+` AND `+claudeTranscriptWhereSQL+`
+		WHERE `+w+`
 		GROUP BY p.user_id, p.machine, p.session, p.file, p.gen`, args...)
 	if err != nil {
 		return err

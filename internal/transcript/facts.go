@@ -13,7 +13,7 @@ package transcript
 // ParserVersion is stored on every row the parser produced; a bump re-derives
 // every archived file. Change it whenever the parser would produce different
 // rows from the same bytes.
-const ParserVersion = 8 // 8: api-request-route, context_sections, auto_mode_rules, pdf_reference
+const ParserVersion = 9 // 9: multi-harness facts via internal/transcript/wire (antigravity, codex, opencode)
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"
@@ -54,6 +54,7 @@ type Result struct {
 	Injected    []InjectedFile
 	Spawns      []Spawn
 	Settings    []Setting
+	Meta        *SessionMeta `json:"-"`
 }
 
 // UnknownTotal is the number of records not understood.

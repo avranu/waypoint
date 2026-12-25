@@ -1,0 +1,235 @@
+package wire
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestClaudeBlockLevelSeparation(t *testing.T) {
+	input := strings.Join([]string{
+		`{"type":"user","uuid":"u1","timestamp":"2026-12-25T10:00:00Z","cwd":"/repo","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tc1","content":"secret stdout output","is_error":true},{"type":"text","text":"please fix the build"}]}}`,
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-25T10:00:02Z","message":{"id":"msg_1","model":"claude-opus-5-5","stop_reason":"tool_use","usage":{"input_tokens":100,"output_tokens":40,"cache_read_input_tokens":50},"content":[{"type":"thinking","thinking":"let me inspect"},{"type":"text","text":"Checking now."},{"type":"tool_use","id":"tc2","name":"Bash","input":{"command":"go test ./..."}}]}}`,
+		`{"type":"assistant","uuid":"a2","timestamp":"2026-12-25T10:00:03Z","message":{"id":"msg_syn","model":"<synthetic>","content":[{"type":"tool_use","id":"tc3","name":"Edit","input":{"file_path":"foo.go"}}]}}`,
+	}, "\n") + "\n"
+
+	blocks, st, err := DecodeAll(strings.NewReader(input), Options{File: "main", RawSession: "s1"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	if st.Harness != HarnessClaude {
+		t.Fatalf("harness = %q, want claude", st.Harness)
+	}
+
+	var userProse, assistProse, thinking []string
+	var toolUses []*ToolUseBlock
+	var toolResults []*ToolResultBlock
+	var usages []*UsageBlock
+	for _, b := range blocks {
+		switch b.Kind {
+		case BlockUserProse:
+			if b.Role != RoleUser {
+				t.Errorf("UserProse role = %q, want user", b.Role)
+			}
+			userProse = append(userProse, b.Text)
+		case BlockAssistantProse:
+			if b.Role != RoleAssistant {
+				t.Errorf("AssistantProse role = %q, want assistant", b.Role)
+			}
+			assistProse = append(assistProse, b.Text)
+		case BlockThinking:
+			thinking = append(thinking, b.Text)
+		case BlockToolUse:
+			if b.Role != RoleTool {
+				t.Errorf("ToolUse role = %q, want tool", b.Role)
+			}
+			toolUses = append(toolUses, b.Tool)
+		case BlockToolResult:
+			if b.Role != RoleTool {
+				t.Errorf("ToolResult role = %q, want tool", b.Role)
+			}
+			toolResults = append(toolResults, b.Result)
+		case BlockUsage:
+			usages = append(usages, b.Usage)
+		}
+	}
+
+	if len(userProse) != 1 || userProse[0] != "please fix the build" {
+		t.Fatalf("userProse = %v, tool_result must never bleed into UserProse", userProse)
+	}
+	if len(toolResults) != 1 || toolResults[0].ToolUseID != "tc1" || toolResults[0].Output != "secret stdout output" {
+		t.Fatalf("toolResults = %+v", toolResults)
+	}
+	if len(assistProse) != 1 || assistProse[0] != "Checking now." {
+		t.Fatalf("assistProse = %v", assistProse)
+	}
+	if len(thinking) != 1 || thinking[0] != "let me inspect" {
+		t.Fatalf("thinking = %v", thinking)
+	}
+	if len(toolUses) != 2 || toolUses[0].Name != "Bash" || toolUses[0].ByScript || toolUses[1].Name != "Edit" || !toolUses[1].ByScript {
+		t.Fatalf("toolUses = %+v", toolUses)
+	}
+	if len(usages) != 1 || usages[0].Input == nil || *usages[0].Input != 100 {
+		t.Fatalf("usages = %+v", usages)
+	}
+}
+
+func TestAntigravityStepIndexDeltaAndLastRecordWins(t *testing.T) {
+	input := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-25T10:00:00Z","content":"run tests"}`,
+		// Step 1, initial partial emit: 1 tool call, partial thinking & tokens.
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:01Z","model":"gemini-4-neon-high","thinking":"partial thought","input_tokens":500,"output_tokens":10,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test ./...\""}}]}`,
+		// Step 1, rewritten with tool_calls[0] repeated + new tool_calls[1] (reading SKILL.md), updated thinking/response/tokens.
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:02Z","model":"gemini-4-neon-high","thinking":"final thought","response":"Running tests now.","input_tokens":1000,"cache_read_tokens":400,"output_tokens":120,"thinking_tokens":30,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test ./...\""}},{"name":"read_file","args":{"Path":"\"/home/user/.gemini/config/skills/pr-workflow/SKILL.md\""}}]}`,
+		`{"step_index":2,"type":"COMMAND_STATUS","status":"DONE","created_at":"2026-12-25T10:00:05Z","exit_code":0,"output":"ok\tpkg\t0.1s"}`,
+	}, "\n") + "\n"
+
+	blocks, st, err := DecodeAll(strings.NewReader(input), Options{
+		File:       "antigravity/transcript_full.jsonl",
+		Kind:       "antigravity",
+		RawSession: "agy-conv-42",
+	})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	if st.Harness != HarnessAntigravity {
+		t.Fatalf("harness = %q", st.Harness)
+	}
+
+	var tools []*ToolUseBlock
+	var results []*ToolResultBlock
+	var thinkings, responses []string
+	var usages []*UsageBlock
+	for _, b := range blocks {
+		switch b.Kind {
+		case BlockToolUse:
+			tools = append(tools, b.Tool)
+		case BlockToolResult:
+			results = append(results, b.Result)
+		case BlockThinking:
+			thinkings = append(thinkings, b.Text)
+		case BlockAssistantProse:
+			responses = append(responses, b.Text)
+		case BlockUsage:
+			usages = append(usages, b.Usage)
+		}
+	}
+
+	if len(tools) != 2 {
+		t.Fatalf("got %d tool calls, want 2 (delta only, no duplication): %+v", len(tools), tools)
+	}
+	if tools[0].Name != "Bash" || tools[0].Command != "go test ./..." || tools[0].ID != "agy-step-1-tc-0" {
+		t.Fatalf("tools[0] = %+v", tools[0])
+	}
+	if tools[1].Name != "Read" || tools[1].SkillName != "pr-workflow" || tools[1].ID != "agy-step-1-tc-1" {
+		t.Fatalf("tools[1] = %+v", tools[1])
+	}
+	if len(thinkings) != 1 || thinkings[0] != "final thought" {
+		t.Fatalf("thinkings = %v, want last-record-wins [final thought]", thinkings)
+	}
+	if len(responses) != 1 || responses[0] != "Running tests now." {
+		t.Fatalf("responses = %v", responses)
+	}
+	if len(usages) != 1 || *usages[0].Input != 1000 || *usages[0].Output != 150 || *usages[0].CacheRead != 400 {
+		t.Fatalf("usages = %+v", usages)
+	}
+	if len(results) != 1 || results[0].ToolUseID != "agy-step-1-tc-0" || results[0].ExitCode == nil || *results[0].ExitCode != 0 {
+		t.Fatalf("results = %+v", results)
+	}
+}
+
+func TestCodexUUIDAndSessionMetaSubagentFork(t *testing.T) {
+	rawSess := "codex-rollout-2026-11-28T12-00-00-019d792c-3d21-7a91-b3c1-445566778899"
+	if got := ExtractCodexUUID(rawSess); got != "019d792c-3d21-7a91-b3c1-445566778899" {
+		t.Fatalf("ExtractCodexUUID = %q", got)
+	}
+	if got := CanonicalSession(HarnessCodex, rawSess); got != "019d792c-3d21-7a91-b3c1-445566778899" {
+		t.Fatalf("CanonicalSession = %q", got)
+	}
+
+	input := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-25T10:00:00Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566778899","cwd":"/work/repo","cli_version":"0.22.0","forked_from_id":"parent-fork-1","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent-main-1"}}},"git":{"branch":"feat/x"}}}`,
+		`{"type":"turn_context","timestamp":"2026-12-25T10:00:01Z","payload":{"cwd":"/work/repo","model":"gpt-5.4"}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"apply the fix"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:03Z","payload":{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"go test ./...\"}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:04Z","payload":{"type":"function_call_output","call_id":"call_1","output":"Process exited with code 0\nOutput:\nok"}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:05Z","payload":{"type":"custom_tool_call","call_id":"call_2","name":"apply_patch","input":"*** Begin Patch\n*** Update File: main.go\n*** End Patch"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-25T10:00:06Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":90,"reasoning_output_tokens":20}}}}`,
+	}, "\n") + "\n"
+
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "codex/main.jsonl", Kind: "codex", RawSession: rawSess})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var meta *SessionMetaBlock
+	var tools []*ToolUseBlock
+	var usage *UsageBlock
+	for _, b := range blocks {
+		switch b.Kind {
+		case BlockSessionMeta:
+			meta = b.Meta
+		case BlockToolUse:
+			tools = append(tools, b.Tool)
+		case BlockUsage:
+			usage = b.Usage
+		}
+	}
+	if meta == nil || !meta.IsSubagent || !meta.IsFork || meta.ParentSession != "parent-main-1" || meta.CanonicalSession != "019d792c-3d21-7a91-b3c1-445566778899" {
+		t.Fatalf("meta = %+v", meta)
+	}
+	if len(tools) != 2 || tools[0].Name != "Bash" || tools[0].Command != "go test ./..." || tools[1].Name != "Edit" || len(tools[1].FilePaths) != 1 || tools[1].FilePaths[0] != "main.go" {
+		t.Fatalf("tools = %+v", tools)
+	}
+	if usage == nil || *usage.Input != 800 || *usage.Output != 90 || *usage.CacheRead != 200 {
+		t.Fatalf("usage = %+v", usage)
+	}
+}
+
+func TestOpenCodeLegacyAndAppendOnlyDeltaDecodeIdentically(t *testing.T) {
+	legacy := strings.Join([]string{
+		`{"type":"opencode_session","id":"ses_1","parent_id":"ses_parent","directory":"/repo","title":"fix","version":"1.2","model":"gpt-5","time_created":1000,"time_updated":2000}`,
+		`{"type":"opencode_message","id":"msg_1","session_id":"ses_1","time_created":1000,"time_updated":1000,"data":{"role":"user"}}`,
+		`{"type":"opencode_part","id":"prt_1","message_id":"msg_1","session_id":"ses_1","time_created":1000,"time_updated":1000,"data":{"type":"text","text":"check tests"}}`,
+		`{"type":"opencode_message","id":"msg_2","session_id":"ses_1","time_created":1500,"time_updated":2000,"data":{"role":"assistant","modelID":"gpt-5","tokens":{"input":300,"output":50,"reasoning":10,"cache":{"read":100,"write":20}}}}`,
+		`{"type":"opencode_part","id":"prt_2","message_id":"msg_2","session_id":"ses_1","time_created":1500,"time_updated":2000,"data":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"go test ./..."},"output":"PASS","metadata":{"exit":0}}}}`,
+	}, "\n") + "\n"
+
+	// Append-only delta: line-1 opencode_session_init + initial pending part_2 + later completed part_2.
+	delta := strings.Join([]string{
+		`{"type":"opencode_session_init","id":"ses_1","parent_id":"ses_parent","directory":"/repo","time_created":1000}`,
+		`{"type":"opencode_message","id":"msg_1","session_id":"ses_1","time_created":1000,"time_updated":1000,"data":{"role":"user"}}`,
+		`{"type":"opencode_part","id":"prt_1","message_id":"msg_1","session_id":"ses_1","time_created":1000,"time_updated":1000,"data":{"type":"text","text":"check tests"}}`,
+		`{"type":"opencode_message","id":"msg_2","session_id":"ses_1","time_created":1500,"time_updated":1600,"data":{"role":"assistant","modelID":"gpt-5"}}`,
+		`{"type":"opencode_part","id":"prt_2","message_id":"msg_2","session_id":"ses_1","time_created":1500,"time_updated":1600,"data":{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"go test ./..."}}}}`,
+		// Later delta append updates msg_2 tokens and settles prt_2 to completed.
+		`{"type":"opencode_message","id":"msg_2","session_id":"ses_1","time_created":1500,"time_updated":2000,"data":{"role":"assistant","modelID":"gpt-5","tokens":{"input":300,"output":50,"reasoning":10,"cache":{"read":100,"write":20}}}}`,
+		`{"type":"opencode_part","id":"prt_2","message_id":"msg_2","session_id":"ses_1","time_created":1500,"time_updated":2000,"data":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"go test ./..."},"output":"PASS","metadata":{"exit":0}}}}`,
+	}, "\n") + "\n"
+
+	opts := Options{File: "opencode/session.jsonl", Kind: "opencode_subagent", RawSession: "opencode-ses_1"}
+	bLegacy, _, err := DecodeAll(strings.NewReader(legacy), opts)
+	if err != nil {
+		t.Fatalf("legacy DecodeAll: %v", err)
+	}
+	bDelta, _, err := DecodeAll(strings.NewReader(delta), opts)
+	if err != nil {
+		t.Fatalf("delta DecodeAll: %v", err)
+	}
+	if len(bLegacy) != len(bDelta) {
+		t.Fatalf("block count mismatch: legacy=%d delta=%d", len(bLegacy), len(bDelta))
+	}
+	for i := range bLegacy {
+		a, b := bLegacy[i], bDelta[i]
+		if a.Kind != b.Kind || a.Role != b.Role || a.UID != b.UID || a.Text != b.Text {
+			t.Fatalf("block[%d] mismatch:\n legacy=%+v\n  delta=%+v", i, a, b)
+		}
+		if a.Meta != nil && (a.Meta.CanonicalSession != b.Meta.CanonicalSession || !a.Meta.IsSubagent || !b.Meta.IsSubagent || a.Meta.ParentSession != "ses_parent") {
+			t.Fatalf("meta mismatch: legacy=%+v delta=%+v", a.Meta, b.Meta)
+		}
+		if a.Tool != nil && (a.Tool.Name != "Bash" || b.Tool.Name != "Bash" || a.Tool.Command != b.Tool.Command) {
+			t.Fatalf("tool mismatch: legacy=%+v delta=%+v", a.Tool, b.Tool)
+		}
+		if a.Result != nil && (a.Result.Output != "PASS" || b.Result.Output != "PASS" || *a.Result.ExitCode != 0 || *b.Result.ExitCode != 0) {
+			t.Fatalf("result mismatch: legacy=%+v delta=%+v", a.Result, b.Result)
+		}
+	}
+}

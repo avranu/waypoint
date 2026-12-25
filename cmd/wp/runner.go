@@ -1499,8 +1499,18 @@ func (p *runnerProc) syncUsage(ctx context.Context) {
 	var lastErr string
 	for {
 		dir := claudeDir(p.opts.UsageDir)
-		if fi, err := os.Stat(dir); dir != "" && err == nil && fi.IsDir() {
-			res, err := usageSync(p.c, usageSyncOptions{Since: defaultSyncSince, Dir: dir, Inventory: true})
+		hasClaude := false
+		if dir != "" {
+			if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+				hasClaude = true
+			}
+		}
+		if hasClaude || (p.opts.UsageDir == "" && hasHarnessTranscriptSources()) {
+			syncDir := ""
+			if hasClaude {
+				syncDir = dir
+			}
+			res, err := usageSync(p.c, usageSyncOptions{Since: defaultSyncSince, Dir: syncDir, Inventory: true})
 			switch {
 			case errors.Is(err, errUsageBusy):
 			case err != nil:
@@ -1511,7 +1521,11 @@ func (p *runnerProc) syncUsage(ctx context.Context) {
 			default:
 				lastErr = ""
 				if res.Accepted > 0 {
-					p.logf("Uploaded usage from %s: %d new batch%s", dir, res.Accepted, map[bool]string{true: "", false: "es"}[res.Accepted == 1])
+					src := syncDir
+					if src == "" {
+						src = "harnesses"
+					}
+					p.logf("Uploaded usage from %s: %d new batch%s", src, res.Accepted, map[bool]string{true: "", false: "es"}[res.Accepted == 1])
 				}
 			}
 		}

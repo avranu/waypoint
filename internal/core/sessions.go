@@ -2490,7 +2490,15 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if err := s.recordTaskSummary(ctx, t, actor, x, ev, at); err != nil {
 			s.log.WarnContext(ctx, "task summary", "session", x.ID, "err", err)
 		}
-		res, err := t.ExecContext(ctx, `DELETE FROM session_events WHERE session_id = ? AND kind != ? AND id < (SELECT id FROM session_events WHERE session_id = ? AND kind != ? ORDER BY id DESC LIMIT 1 OFFSET ?)`,
+		// Exempt prompt, typed_kind, and subagent rows (alongside outstanding)
+		// from the 1,500-row rolling cap so durable SessionKind and
+		// TypedCarriesPerson vs TypedWaypointAlone provenance survive long
+		// sessions (WP-2845, WP-ADR181).
+		res, err := t.ExecContext(ctx, `DELETE FROM session_events
+			WHERE session_id = ? AND kind NOT IN (?, 'prompt', 'subagent') AND typed_kind = ''
+			  AND id < (SELECT id FROM session_events
+			    WHERE session_id = ? AND kind NOT IN (?, 'prompt', 'subagent') AND typed_kind = ''
+			    ORDER BY id DESC LIMIT 1 OFFSET ?)`,
 			x.ID, outstandingKind, x.ID, outstandingKind, sessionEventsKept)
 		if err != nil {
 			return err

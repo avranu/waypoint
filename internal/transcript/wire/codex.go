@@ -1,0 +1,461 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
+)
+
+type codexDecoder struct {
+	opts       Options
+	st         *Stats
+	metaSent   bool
+	isSubagent bool
+	cwd        string
+	model      string
+	usageSeq   int
+}
+
+func newCodexDecoder(opts Options, st *Stats) *codexDecoder {
+	return &codexDecoder{
+		opts:       opts,
+		st:         st,
+		isSubagent: IsSubagentFile(opts.File, opts.Kind),
+	}
+}
+
+type codexEnvelope struct {
+	Type      string          `json:"type"`
+	Timestamp string          `json:"timestamp"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+type codexSessionMeta struct {
+	ID              string          `json:"id"`
+	Timestamp       string          `json:"timestamp"`
+	Cwd             string          `json:"cwd"`
+	Originator      string          `json:"originator"`
+	CLIVersion      string          `json:"cli_version"`
+	Source          json.RawMessage `json:"source"`
+	ParentSessionID string          `json:"parent_session_id"`
+	ParentID        string          `json:"parent_id"`
+	ParentThreadID  string          `json:"parent_thread_id"`
+	ForkedFromID    string          `json:"forked_from_id"`
+	IsSubagent      bool            `json:"is_subagent"`
+	Subagent        json.RawMessage `json:"subagent"`
+	Git             *struct {
+		Branch        string `json:"branch"`
+		RepositoryURL string `json:"repository_url"`
+	} `json:"git"`
+}
+
+type codexPayload struct {
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	Role      string          `json:"role"`
+	CallID    string          `json:"call_id"`
+	Name      string          `json:"name"`
+	Arguments string          `json:"arguments"`
+	Input     string          `json:"input"`
+	Output    string          `json:"output"`
+	Content   json.RawMessage `json:"content"`
+	Summary   json.RawMessage `json:"summary"`
+	Text      string          `json:"text"`
+	// turn_context / event_msg fields
+	Cwd   string `json:"cwd"`
+	Model string `json:"model"`
+	Info  *struct {
+		LastTokenUsage *struct {
+			InputTokens           *int64 `json:"input_tokens"`
+			CachedInputTokens     *int64 `json:"cached_input_tokens"`
+			OutputTokens          *int64 `json:"output_tokens"`
+			ReasoningOutputTokens *int64 `json:"reasoning_output_tokens"`
+			TotalTokens           *int64 `json:"total_tokens"`
+		} `json:"last_token_usage"`
+	} `json:"info"`
+}
+
+var codexExitRE = lazyre.New(`(?m)^(?:Exit code:?|Process exited with code)\s+(-?\d+)\b`)
+
+func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error {
+	var env codexEnvelope
+	if err := json.Unmarshal(line, &env); err != nil {
+		d.st.Unknown["(unreadable)"]++
+		return nil
+	}
+	ts := parseTS(env.Timestamp)
+	thread := MainThread
+	if d.isSubagent {
+		thread = "subagent"
+	}
+
+	switch env.Type {
+	case "session_meta":
+		var sm codexSessionMeta
+		if err := json.Unmarshal(env.Payload, &sm); err != nil {
+			d.st.Ignored["undecoded/session_meta"]++
+			return nil
+		}
+		if sm.Cwd != "" {
+			d.cwd = sm.Cwd
+		}
+		canon := firstNonEmpty(sm.ID, CanonicalSession(HarnessCodex, d.opts.RawSession))
+		parent := firstNonEmpty(sm.ParentSessionID, sm.ParentID, sm.ParentThreadID)
+		isSub, subParent, subSrc := detectCodexSubagent(&sm)
+		if parent == "" {
+			parent = subParent
+		}
+		isFork := strings.TrimSpace(sm.ForkedFromID) != ""
+		if isSub {
+			d.isSubagent = true
+			thread = "subagent"
+		}
+		var branch string
+		if sm.Git != nil {
+			branch = sm.Git.Branch
+		}
+		d.metaSent = true
+		return emit(Block{
+			Kind:           BlockSessionMeta,
+			Harness:        HarnessCodex,
+			Role:           RoleSystem,
+			Seq:            seq,
+			At:             ts,
+			UID:            "codex-meta",
+			Thread:         thread,
+			Sidechain:      d.isSubagent,
+			Cwd:            sm.Cwd,
+			GitBranch:      branch,
+			HarnessVersion: sm.CLIVersion,
+			RawType:        "session_meta",
+			Meta: &SessionMetaBlock{
+				CanonicalSession: canon,
+				RawSession:       d.opts.RawSession,
+				ParentSession:    parent,
+				IsSubagent:       d.isSubagent,
+				IsFork:           isFork,
+				SubagentSource:   subSrc,
+				Cwd:              sm.Cwd,
+				GitBranch:        branch,
+				HarnessVersion:   sm.CLIVersion,
+			},
+		})
+
+	case "turn_context":
+		var pl codexPayload
+		if json.Unmarshal(env.Payload, &pl) == nil {
+			if pl.Cwd != "" {
+				d.cwd = pl.Cwd
+			}
+			if pl.Model != "" {
+				d.model = pl.Model
+			}
+		}
+		d.st.Ignored["turn_context"]++
+		return nil
+
+	case "event_msg":
+		var pl codexPayload
+		if err := json.Unmarshal(env.Payload, &pl); err != nil {
+			d.st.Ignored["undecoded/event_msg"]++
+			return nil
+		}
+		if pl.Type == "token_count" && pl.Info != nil && pl.Info.LastTokenUsage != nil {
+			d.usageSeq++
+			u := pl.Info.LastTokenUsage
+			return emit(Block{
+				Kind:      BlockUsage,
+				Harness:   HarnessCodex,
+				Role:      RoleAssistant,
+				Seq:       seq,
+				At:        ts,
+				UID:       fmt.Sprintf("codex-usage-%d", d.usageSeq),
+				Thread:    thread,
+				Sidechain: d.isSubagent,
+				Model:     d.model,
+				Cwd:       d.cwd,
+				RawType:   "event_msg/token_count",
+				Usage: &UsageBlock{
+					Model:     d.model,
+					Input:     u.InputTokens,
+					Output:    u.OutputTokens,
+					Thinking:  u.ReasoningOutputTokens,
+					CacheRead: u.CachedInputTokens,
+					Total:     u.TotalTokens,
+				},
+			})
+		}
+		d.st.Ignored["event_msg/"+pl.Type]++
+		return nil
+
+	case "response_item":
+		if !d.metaSent {
+			d.metaSent = true
+			if err := emit(Block{
+				Kind:      BlockSessionMeta,
+				Harness:   HarnessCodex,
+				Role:      RoleSystem,
+				Seq:       seq,
+				At:        ts,
+				UID:       "codex-meta",
+				Thread:    thread,
+				Sidechain: d.isSubagent,
+				Meta: &SessionMetaBlock{
+					CanonicalSession: CanonicalSession(HarnessCodex, d.opts.RawSession),
+					RawSession:       d.opts.RawSession,
+					IsSubagent:       d.isSubagent,
+				},
+			}); err != nil {
+				return err
+			}
+		}
+		var pl codexPayload
+		if err := json.Unmarshal(env.Payload, &pl); err != nil {
+			d.st.Ignored["undecoded/response_item"]++
+			return nil
+		}
+		switch pl.Type {
+		case "message":
+			txt := strings.TrimSpace(firstNonEmpty(extractCodexText(pl.Content), pl.Text))
+			if txt == "" {
+				return nil
+			}
+			uid := firstNonEmpty(pl.ID, fmt.Sprintf("codex-msg-%d", seq))
+			switch strings.ToLower(strings.TrimSpace(pl.Role)) {
+			case "user":
+				return emit(Block{
+					Kind:       BlockUserProse,
+					Harness:    HarnessCodex,
+					Role:       RoleUser,
+					Seq:        seq,
+					At:         ts,
+					UID:        uid,
+					Thread:     thread,
+					Sidechain:  d.isSubagent,
+					Text:       txt,
+					Cwd:        d.cwd,
+					TurnOrigin: "human",
+					RawType:    "response_item/message",
+				})
+			case "assistant":
+				return emit(Block{
+					Kind:      BlockAssistantProse,
+					Harness:   HarnessCodex,
+					Role:      RoleAssistant,
+					Seq:       seq,
+					At:        ts,
+					UID:       uid,
+					Thread:    thread,
+					Sidechain: d.isSubagent,
+					Text:      txt,
+					Model:     d.model,
+					Cwd:       d.cwd,
+					RawType:   "response_item/message",
+				})
+			default:
+				return emit(Block{
+					Kind:    BlockSystem,
+					Harness: HarnessCodex,
+					Role:    RoleSystem,
+					Seq:     seq,
+					At:      ts,
+					UID:     uid,
+					Thread:  thread,
+					Text:    txt,
+					RawType: "response_item/message/" + pl.Role,
+					System:  &SystemBlock{Subtype: pl.Role},
+				})
+			}
+
+		case "reasoning":
+			txt := strings.TrimSpace(firstNonEmpty(extractCodexText(pl.Content), extractCodexText(pl.Summary), pl.Text))
+			if txt == "" {
+				return nil
+			}
+			uid := firstNonEmpty(pl.ID, fmt.Sprintf("codex-reason-%d", seq))
+			return emit(Block{
+				Kind:      BlockThinking,
+				Harness:   HarnessCodex,
+				Role:      RoleAssistant,
+				Seq:       seq,
+				At:        ts,
+				UID:       uid,
+				Thread:    thread,
+				Sidechain: d.isSubagent,
+				Text:      txt,
+				Model:     d.model,
+				Cwd:       d.cwd,
+				RawType:   "response_item/reasoning",
+			})
+
+		case "function_call", "custom_tool_call":
+			callID := firstNonEmpty(pl.CallID, pl.ID, fmt.Sprintf("codex-tc-%d", seq))
+			rawArgs := json.RawMessage(firstNonEmpty(pl.Arguments, pl.Input))
+			return emit(Block{
+				Kind:      BlockToolUse,
+				Harness:   HarnessCodex,
+				Role:      RoleTool,
+				Seq:       seq,
+				At:        ts,
+				UID:       callID,
+				Thread:    thread,
+				Sidechain: d.isSubagent,
+				Model:     d.model,
+				Cwd:       d.cwd,
+				RawType:   "response_item/" + pl.Type,
+				Tool:      NormalizeTool(HarnessCodex, callID, pl.Name, rawArgs, false),
+			})
+
+		case "function_call_output", "custom_tool_call_output":
+			callID := firstNonEmpty(pl.CallID, pl.ID)
+			uid := fmt.Sprintf("codex-res-%d", seq)
+			if callID != "" {
+				uid = callID + ":result"
+			}
+			exitCode, body, hasExit := parseCodexOutputExit(pl.Output)
+			outBytes := int64(len(body))
+			res := &ToolResultBlock{
+				ToolUseID:   callID,
+				Output:      body,
+				OutputBytes: &outBytes,
+			}
+			if hasExit {
+				res.ExitCode = &exitCode
+				isErr := exitCode != 0
+				res.IsError = &isErr
+				if isErr {
+					res.Error = body
+				}
+			}
+			return emit(Block{
+				Kind:      BlockToolResult,
+				Harness:   HarnessCodex,
+				Role:      RoleTool,
+				Seq:       seq,
+				At:        ts,
+				UID:       uid,
+				Thread:    thread,
+				Sidechain: d.isSubagent,
+				Text:      body,
+				Cwd:       d.cwd,
+				RawType:   "response_item/" + pl.Type,
+				Result:    res,
+			})
+
+		default:
+			if txt := strings.TrimSpace(pl.Text); txt != "" {
+				return emit(Block{
+					Kind:      BlockAssistantProse,
+					Harness:   HarnessCodex,
+					Role:      RoleAssistant,
+					Seq:       seq,
+					At:        ts,
+					UID:       fmt.Sprintf("codex-item-%d", seq),
+					Thread:    thread,
+					Sidechain: d.isSubagent,
+					Text:      txt,
+					RawType:   "response_item",
+				})
+			}
+			d.st.Ignored["response_item/"+pl.Type]++
+			return nil
+		}
+
+	default:
+		if env.Type == "" {
+			d.st.Unknown["(no type)"]++
+		} else {
+			d.st.Ignored[env.Type]++
+		}
+		return nil
+	}
+}
+
+func (d *codexDecoder) finish(emit func(Block) error) error { return nil }
+
+func detectCodexSubagent(sm *codexSessionMeta) (isSub bool, parent, source string) {
+	if sm.IsSubagent {
+		return true, firstNonEmpty(sm.ParentSessionID, sm.ParentID, sm.ParentThreadID), "codex_session_meta"
+	}
+	if sm.ParentSessionID != "" || sm.ParentID != "" || sm.ParentThreadID != "" {
+		return true, firstNonEmpty(sm.ParentSessionID, sm.ParentID, sm.ParentThreadID), "codex_session_meta"
+	}
+	if len(bytes.TrimSpace(sm.Subagent)) > 0 && string(bytes.TrimSpace(sm.Subagent)) != "null" && string(bytes.TrimSpace(sm.Subagent)) != "false" {
+		return true, "", "codex_session_meta"
+	}
+	rawSrc := bytes.TrimSpace(sm.Source)
+	if len(rawSrc) == 0 {
+		return false, "", ""
+	}
+	var srcStr string
+	if json.Unmarshal(rawSrc, &srcStr) == nil {
+		if strings.Contains(strings.ToLower(srcStr), "subagent") {
+			return true, "", "codex_session_meta"
+		}
+		return false, "", ""
+	}
+	var srcObj map[string]any
+	if json.Unmarshal(rawSrc, &srcObj) == nil {
+		if sub, ok := srcObj["subagent"]; ok && sub != nil {
+			var p string
+			if subMap, ok := sub.(map[string]any); ok {
+				p = firstNonEmpty(strField(subMap, "parent_thread_id"), strField(subMap, "parent_session_id"), strField(subMap, "parent_id"))
+				if ts, ok := subMap["thread_spawn"].(map[string]any); ok && p == "" {
+					p = firstNonEmpty(strField(ts, "parent_thread_id"), strField(ts, "parent_session_id"))
+				}
+			}
+			return true, p, "codex_session_meta"
+		}
+	}
+	return false, "", ""
+}
+
+func extractCodexText(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var arr []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &arr) == nil {
+		var parts []string
+		for _, item := range arr {
+			if t := strings.TrimSpace(item.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func parseCodexOutputExit(out string) (code int64, body string, ok bool) {
+	trimmed := strings.TrimSpace(out)
+	if strings.HasPrefix(trimmed, "{") {
+		var js struct {
+			Output   string `json:"output"`
+			Metadata *struct {
+				ExitCode *int64 `json:"exit_code"`
+			} `json:"metadata"`
+		}
+		if json.Unmarshal([]byte(trimmed), &js) == nil && js.Metadata != nil && js.Metadata.ExitCode != nil {
+			return *js.Metadata.ExitCode, js.Output, true
+		}
+	}
+	if m := codexExitRE.FindStringSubmatch(trimmed); len(m) == 2 {
+		if c, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			return c, out, true
+		}
+	}
+	return 0, out, false
+}

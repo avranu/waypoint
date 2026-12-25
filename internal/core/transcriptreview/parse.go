@@ -80,6 +80,7 @@ func ParseEvents(r io.Reader, opts ParseOptions) ([]Event, error) {
 		pending:      newPendingCalls(),
 		agyStepCalls: map[int]int{},
 		ocMsgRoles:   map[string]string{},
+		ocSeenParts:  map[string]bool{},
 	}
 	for {
 		line, err := readBoundedLine(br, maxParseLineBytes)
@@ -152,6 +153,7 @@ type streamParser struct {
 	// Antigravity re-emits a step with its earlier calls and new ones.
 	agyStepCalls map[int]int
 	ocMsgRoles   map[string]string // opencode message_id -> role
+	ocSeenParts  map[string]bool   // opencode settled part ids (for append-only delta logs)
 	agyActive    *pendingCall      // the Antigravity command awaiting its COMMAND_STATUS
 	cwd          string            // the session's working directory, when its records say
 	root         string            // the first of them: see setCwd
@@ -302,6 +304,7 @@ type rawEnvelope struct {
 	// OpenCode fields
 	ID          string          `json:"id"`
 	MessageID   string          `json:"message_id"`
+	Directory   string          `json:"directory"`
 	TimeCreated int64           `json:"time_created"`
 	Data        json.RawMessage `json:"data"`
 }
@@ -315,6 +318,10 @@ func (p *streamParser) parseLine(line []byte) {
 		return
 	}
 	switch {
+	case env.Type == "opencode_session" || env.Type == "opencode_session_init":
+		if env.Directory != "" {
+			p.setCwd(env.Directory)
+		}
 	case env.Type == "opencode_part" || env.Type == "opencode_message":
 		p.parseOpenCode(env)
 	case env.Type == "response_item" && len(env.Payload) > 0:
@@ -699,15 +706,34 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 		if part.State == nil {
 			return
 		}
-		// OpenCode keeps a tool call and its result in one part, so the
-		// failure is settled here, plain shell commands included (PR #756).
-		call, _ := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input)
-		outText := strings.TrimSpace(firstNonEmpty(part.State.Error, part.State.Output))
-		if st := strings.ToLower(strings.TrimSpace(part.State.Status)); st == "pending" || st == "running" {
-			// A part saved before its tool finished holds no result.
-			settleUnknown(call)
+		if env.ID != "" && p.ocSeenParts[env.ID] {
 			return
 		}
+		st := strings.ToLower(strings.TrimSpace(part.State.Status))
+		if st == "pending" || st == "running" {
+			// In append-only delta logs, a part may arrive running first and
+			// later be appended again as completed with the same part ID.
+			if env.ID != "" {
+				if _, already := p.pending.byID[env.ID]; !already {
+					p.recordToolUse("opencode", at, env.ID, part.Tool, part.State.Input)
+				}
+			} else {
+				call, _ := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input)
+				settleUnknown(call)
+			}
+			return
+		}
+		var call *pendingCall
+		if env.ID != "" {
+			if existing, ok := p.pending.take(env.ID); ok {
+				call = existing
+			}
+			p.ocSeenParts[env.ID] = true
+		}
+		if call == nil {
+			call, _ = p.recordToolUse("opencode", at, "", part.Tool, part.State.Input)
+		}
+		outText := strings.TrimSpace(firstNonEmpty(part.State.Error, part.State.Output))
 		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || part.State.Error != "" || outputIndicatesFailure(outText, false)
 		// "error" is the tool's own failure (a refused permission, an abort),
 		// not a test outcome; a command that ran is "completed" with its exit.

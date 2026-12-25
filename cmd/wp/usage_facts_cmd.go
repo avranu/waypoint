@@ -5,28 +5,41 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 var usageFactsCmd = &command{
-	name: "facts", args: "SESSION|TASK-KEY | --session ID | --task KEY [--machine M] [--user NAME]",
-	summary: "what a session or task did, counted from its archived transcript",
+	name: "facts", args: "SESSION|TASK-KEY | --across [FILTERS] [--group-by DIM] [--machine M] [--user NAME]",
+	summary: "what a session, task, or filtered set of sessions did, counted from archived transcripts",
 	about: `Turns by what started them, model calls and tokens, tool calls, what was put
 into the context (instruction and memory files, with sizes), documentation read,
 files and lines changed, test files edited, repeated tool calls, thinking tokens,
 compactions, sub-agents and cache expiry. A task key counts the stretches of
-sessions the task's traces cover. The server derives the facts 10 to 15 minutes
-after a transcript stops growing: a session still running, or archived recently,
-may not be counted yet, and the output says how much of the archive it covers.
+sessions the task's traces cover. With --across, filters and groups derived
+per-session facts across Claude Code, Antigravity, Codex, and OpenCode sessions
+by tool, skill, inline REPL scripts (--by-script), canonical session kind,
+harness, machine, repo, and --since.
+The server derives the facts 10 to 15 minutes after a transcript stops growing:
+a session still running, or archived recently, may not be counted yet, and the
+output says how much of the archive it covers.
 A bare argument that looks like a task key (APP-12) is one; for a session id
 that looks like a key, use --session.
 A value the transcript did not carry is shown as unknown, never 0; cache expiry
-is inferred from timing, and says so. Your own person's sessions, also from an agent (which sees repeated commands redacted);
-an admin (a person, not an agent) can read anyone's with --user.`,
-	examples: []string{"wp report behavior facts 0b1c…", "wp report behavior facts WP-1467 --json", "wp report behavior facts --session abc123"},
-	run:      cmdUsageFacts,
+is inferred from timing, and says so. Your own person's sessions, also from an
+agent (which sees command targets redacted); an admin (a person, not an agent)
+can read anyone's with --user.`,
+	examples: []string{
+		"wp report behavior facts 0b1c…",
+		"wp report behavior facts WP-1467 --json",
+		"wp report behavior facts --session abc123",
+		"wp report behavior facts --across --group-by session_kind --since 30d",
+		"wp report behavior facts --across --skill pr-workflow --group-by harness --json",
+	},
+	run: cmdUsageFacts,
 }
 
 // factsTarget says which of --task, --session or the bare argument names what
@@ -53,19 +66,93 @@ func factsTarget(task, session string, pos []string) (kind, value string, err er
 func cmdUsageFacts(c *cli, args []string) error {
 	fs := c.flags()
 	machine := fs.String("machine", "", "only this `MACHINE`")
-	user := fs.String("user", "", "admins: whose (a `USERNAME`)")
+	user := fs.String("user", "", "admins: whose (a `USERNAME`, or all)")
 	task := fs.String("task", "", "the task `KEY` to read")
 	session := fs.String("session", "", "the session `ID` to read (for an id that looks like a task key)")
+	across := fs.Bool("across", false, "query and group facts across sessions")
+	tool := fs.String("tool", "", "across: only sessions using canonical `TOOL` (e.g. Bash, Edit, Skill)")
+	skill := fs.String("skill", "", "across: only sessions loading `SKILL`")
+	byScript := fs.String("by-script", "", "across: filter by inline/REPL script calls (true or false)")
+	kind := fs.String("kind", "", "across: canonical session kind (human|autopilot|review|subagent|runner|automation|unknown)")
+	sessionKind := fs.String("session-kind", "", "across: alias for --kind")
+	harnessName := fs.String("harness", "", "across: harness (claude|antigravity|codex|opencode)")
+	repo := fs.String("repo", "", "across: repository (owner/repo)")
+	since := fs.String("since", "", "across: window (e.g. 30d, 12h, 2w, or RFC3339 timestamp)")
+	groupBy := fs.String("group-by", "", "across: group by session_kind|harness|machine|repo|tool|skill|model")
+	limit := fs.Int("limit", 50, "across: maximum sessions to return (up to 500)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
 	}
-	kind, value, err := factsTarget(*task, *session, pos)
+	effKind := *sessionKind
+	if effKind == "" {
+		effKind = *kind
+	}
+	isAcross := *across || *tool != "" || *skill != "" || *byScript != "" || effKind != "" || *harnessName != "" || *repo != "" || *since != "" || *groupBy != ""
+	if isAcross {
+		if *task != "" || *session != "" || len(pos) > 0 {
+			return c.usage("--across cannot be combined with a session id or task key")
+		}
+		q := url.Values{}
+		if *machine != "" {
+			q.Set("machine", *machine)
+		}
+		if *user != "" {
+			q.Set("user", *user)
+		}
+		if *tool != "" {
+			q.Set("tool", *tool)
+		}
+		if *skill != "" {
+			q.Set("skill", *skill)
+		}
+		if *byScript != "" {
+			b, err := strconv.ParseBool(strings.TrimSpace(*byScript))
+			if err != nil {
+				return c.usage("--by-script must be true or false")
+			}
+			q.Set("by_script", strconv.FormatBool(b))
+		}
+		if effKind != "" {
+			q.Set("session_kind", effKind)
+		}
+		if *harnessName != "" {
+			q.Set("harness", *harnessName)
+		}
+		if *repo != "" {
+			q.Set("repo", *repo)
+		}
+		if *since != "" {
+			ms, err := parseSinceFlagMS(*since)
+			if err != nil {
+				return c.usage("%v", err)
+			}
+			q.Set("since", strconv.FormatInt(ms, 10))
+		}
+		if *groupBy != "" {
+			q.Set("group_by", *groupBy)
+		}
+		if *limit > 0 {
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		raw, err := c.call("GET", "/api/v1/usage/facts/query?"+q.Encode(), nil)
+		if err != nil {
+			return err
+		}
+		var res core.CrossSessionFactsResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return err
+		}
+		return c.emit(raw, func() string {
+			return crossFactsRender(&res)
+		})
+	}
+	kindTarget, value, err := factsTarget(*task, *session, pos)
 	if err != nil {
 		return c.usage("%s", err)
 	}
 	q := url.Values{}
-	q.Set(kind, value)
+	q.Set(kindTarget, value)
 	if *machine != "" {
 		q.Set("machine", *machine)
 	}
@@ -85,6 +172,59 @@ func cmdUsageFacts(c *cli, args []string) error {
 	return c.emit(raw, func() string {
 		return factsRender(&f, !factsHaveShellEdits(raw))
 	})
+}
+
+func parseSinceFlagMS(raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UnixMilli(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UnixMilli(), nil
+	}
+	if d, err := parseSince(raw); err == nil && d > 0 {
+		return time.Now().Add(-d).UnixMilli(), nil
+	}
+	return 0, fmt.Errorf("--since must be a duration (e.g. 30d, 12h, 2w) or RFC3339 timestamp")
+}
+
+func crossFactsRender(r *core.CrossSessionFactsResult) string {
+	var b strings.Builder
+	p := func(format string, a ...any) { _, _ = fmt.Fprintf(&b, format+"\n", a...) }
+	t := r.Totals
+	p("sessions: %d | turns: %d | model calls: %d | tool calls: %d (%d errors, %d by script)",
+		t.Sessions, t.Turns, t.ModelCalls, t.ToolCalls, t.ToolErrors, t.ByScriptCalls)
+	p("edits: %d | shell edits: %d | skill loads: %d | subagents: %d | compactions: %d",
+		t.Edits, t.ShellEdits, t.SkillLoads, t.Subagents, t.Compactions)
+	p("tokens: in %d | out %d | cache_read %d | cache_write %d",
+		t.InputTokens, t.OutputTokens, t.CacheReadTokens, t.CacheWriteTokens)
+	p("archive coverage: %d files (%d derived, %d waiting, %d failed)",
+		r.Coverage.FilesArchived, r.Coverage.FilesDerived, r.Coverage.FilesWaiting, r.Coverage.FilesFailed)
+	if len(r.Groups) > 0 {
+		p("")
+		p("grouped by %s:", r.Filters.GroupBy)
+		for _, g := range r.Groups {
+			p("  %-24s sessions=%-4d tools=%-5d skills=%-4d edits=%-4d by_script=%-4d out_tokens=%d",
+				g.Key, g.Sessions, g.ToolCalls, g.SkillLoads, g.Edits, g.ByScriptCalls, g.OutputTokens)
+		}
+	}
+	if len(r.Sessions) > 0 {
+		p("")
+		p("sessions (%d shown):", len(r.Sessions))
+		for _, s := range r.Sessions {
+			repoPart := ""
+			if s.Repo != "" {
+				repoPart = " repo=" + s.Repo
+			}
+			skillPart := ""
+			if len(s.Skills) > 0 {
+				skillPart = " skills=" + strings.Join(s.Skills, ",")
+			}
+			p("  %-12s %-10s %-10s %s%s tools=%d edits=%d by_script=%d%s",
+				s.Harness, s.SessionKind, s.Machine, s.CanonicalSession, repoPart, s.ToolCalls, s.Edits, s.ByScriptCalls, skillPart)
+		}
+	}
+	return b.String()
 }
 
 // factsHaveShellEdits is whether the reply's changes carry shell_edits at

@@ -191,57 +191,80 @@ func jobSessionLink(in agentJob, drv *cliDriver, extra, disk []string) map[strin
 	return link
 }
 
-// keepTranscripts is what a job that ran Claude (main driver or Claude helpers)
-// does as it ends, before its checkout is removed. It returns o with the
-// session id(s) and directory in the result. It never fails the job: a
-// transcript it can't keep is logged and the job's outcome stands.
+// keepTranscripts keeps and uploads a job's transcripts as it ends, before its
+// checkout is removed. Claude jobs (and jobs using Claude helpers) use Claude's
+// project directory + sidecar; non-Claude drivers (antigravity, codex, opencode)
+// locate transcripts by driver session ID and upload them cleanly without
+// polluting Claude's session_ids quota list (WP-2845). It never fails the job.
 func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJob, work string, started time.Time, drv *cliDriver, o outcome, extraSessions ...string) outcome {
 	usesClaudeHelpers := in.Helpers != nil && in.Helpers.CLI == "claude"
 	extra := mergeSessionIDs(extraSessions)
-	if in.CLI != "claude" && !usesClaudeHelpers && len(extra) == 0 {
+	isNonClaudeDriver := in.CLI != "claude" && drv != nil && drv.sessionID != ""
+	if in.CLI != "claude" && !usesClaudeHelpers && len(extra) == 0 && !isNonClaudeDriver {
 		return o
 	}
-	dir := claudeDir(p.opts.UsageDir)
-	if dir == "" {
-		return withLink(o, jobSessionLink(in, drv, extra, nil))
-	}
-	proj := jobProjectDir(dir, work)
-	if proj == "" {
-		if drv != nil {
-			fmt.Fprintf(run.out, "No transcript found for this job (session id %q) under %s\n", drv.sessionID, filepath.Join(dir, "projects"))
+	var harnessFiles []string
+	var openCodeSess string
+	if isNonClaudeDriver {
+		switch in.CLI {
+		case "antigravity", "codex":
+			harnessFiles = locateHarnessSessionFiles(in.CLI, drv.sessionID)
+		case "opencode":
+			openCodeSess = drv.sessionID
 		}
-		return withLink(o, jobSessionLink(in, drv, extra, nil))
 	}
-	mains := jobTranscripts(proj)
-	o = settleOutcome(ctx, run.cancelled, o)
-	meta := jobMeta{
-		Job: run.id, Kind: run.kind, Title: run.title, CLI: in.CLI, Model: in.Model, Effort: in.Effort,
-		EscalatedFrom: in.EscalatedFrom, EscalatedReason: in.EscalatedReason,
-		Repo: in.Repo, Base: in.Base, Branch: in.Branch,
-		Started: started.UTC().Format(time.RFC3339), Ended: time.Now().UTC().Format(time.RFC3339),
-		State: o.State, Error: o.Error, Sessions: []string{}, Work: work, WPVersion: version,
-	}
-	if drv != nil {
-		meta.SessionID = drv.sessionID
-	}
-	disk := sessionsSince(mains, started)
-	if merged := mergeSessionIDs(disk, extra); len(merged) > 0 {
-		meta.Sessions = merged
-	}
-	writeSidecar := func() {
-		if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
-			if err := writeFileAtomic(filepath.Join(proj, jobSidecarFile), append(b, '\n'), 0o600); err != nil {
-				fmt.Fprintf(run.out, "Couldn't write %s beside the transcripts: %v\n", jobSidecarFile, err)
+
+	dir := claudeDir(p.opts.UsageDir)
+	var mains []string
+	var disk []string
+	var proj string
+	if in.CLI == "claude" || usesClaudeHelpers || len(extra) > 0 {
+		if dir != "" {
+			proj = jobProjectDir(dir, work)
+			if proj == "" && in.CLI == "claude" && drv != nil {
+				fmt.Fprintf(run.out, "No transcript found for this job (session id %q) under %s\n", drv.sessionID, filepath.Join(dir, "projects"))
+			}
+			if proj != "" {
+				mains = jobTranscripts(proj)
+				disk = sessionsSince(mains, started)
 			}
 		}
 	}
-	writeSidecar()
+
+	o = settleOutcome(ctx, run.cancelled, o)
+	var meta jobMeta
+	writeSidecar := func() {}
+	if proj != "" {
+		meta = jobMeta{
+			Job: run.id, Kind: run.kind, Title: run.title, CLI: in.CLI, Model: in.Model, Effort: in.Effort,
+			EscalatedFrom: in.EscalatedFrom, EscalatedReason: in.EscalatedReason,
+			Repo: in.Repo, Base: in.Base, Branch: in.Branch,
+			Started: started.UTC().Format(time.RFC3339), Ended: time.Now().UTC().Format(time.RFC3339),
+			State: o.State, Error: o.Error, Sessions: []string{}, Work: work, WPVersion: version,
+		}
+		if drv != nil {
+			meta.SessionID = drv.sessionID
+		}
+		if merged := mergeSessionIDs(disk, extra); len(merged) > 0 {
+			meta.Sessions = merged
+		}
+		writeSidecar = func() {
+			if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
+				if err := writeFileAtomic(filepath.Join(proj, jobSidecarFile), append(b, '\n'), 0o600); err != nil {
+					fmt.Fprintf(run.out, "Couldn't write %s beside the transcripts: %v\n", jobSidecarFile, err)
+				}
+			}
+		}
+		writeSidecar()
+	}
 	resettle := func() {
 		if n := settleOutcome(ctx, run.cancelled, o); n.State != o.State || n.Error != o.Error {
 			o = n
-			meta.State, meta.Error = o.State, o.Error
-			writeSidecar()
-			fmt.Fprintf(run.out, "The job was cancelled during the upload; %s on this machine now says %s.\n", jobSidecarFile, o.State)
+			if proj != "" {
+				meta.State, meta.Error = o.State, o.Error
+				writeSidecar()
+				fmt.Fprintf(run.out, "The job was cancelled during the upload; %s on this machine now says %s.\n", jobSidecarFile, o.State)
+			}
 		}
 	}
 	link := jobSessionLink(in, drv, extra, disk)
@@ -252,10 +275,11 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 	if len(mains) > 0 {
 		fmt.Fprintf(run.out, "Transcripts kept in %s (%d session%s)\n", proj, len(mains), plural(len(mains)))
 	}
-	if drv != nil && (meta.SessionID == "" || len(mains) == 0) {
+	if in.CLI == "claude" && drv != nil && proj != "" && (meta.SessionID == "" || len(mains) == 0) {
 		fmt.Fprintf(run.out, "claude ran but filed no session id or no transcript for this job (session id %q, %d transcript%s in %s)\n", meta.SessionID, len(mains), plural(len(mains)), proj)
 	}
-	if len(mains) == 0 {
+	uploadFiles := append(append([]string(nil), mains...), harnessFiles...)
+	if len(uploadFiles) == 0 && openCodeSess == "" {
 		return o
 	}
 	if p.opts.NoUsageSync {
@@ -267,7 +291,11 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 	if p.stopCtx != nil {
 		defer context.AfterFunc(p.stopCtx, cancel)()
 	}
-	res, err := p.uploadTranscripts(uctx, dir, mains)
+	uploadDir := dir
+	if len(mains) == 0 {
+		uploadDir = ""
+	}
+	res, err := p.uploadTranscripts(uctx, uploadDir, uploadFiles, openCodeSess)
 	resettle()
 	const rest = "the next usage sync sends the rest."
 	unfinished := err != nil || res.ArchiveError != "" || (res.Archive != nil && res.Archive.Stopped != "")
@@ -291,11 +319,11 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 // uploadTranscripts sends the job's sessions and their sub-agents (usageSync
 // with those files only, outdated transcripts and the archive pass's backlog
 // left out), within ctx. It looks again while another sync holds the lock.
-func (p *runnerProc) uploadTranscripts(ctx context.Context, dir string, mains []string) (*usageSyncResult, error) {
+func (p *runnerProc) uploadTranscripts(ctx context.Context, dir string, files []string, openCodeSession string) (*usageSyncResult, error) {
 	var err error
 	for try := 0; try < transcriptBusyTries; try++ {
 		var res *usageSyncResult
-		res, err = usageSync(p.c, usageSyncOptions{Dir: dir, Files: mains, Ctx: ctx, OnlyFiles: true})
+		res, err = usageSync(p.c, usageSyncOptions{Dir: dir, Files: files, OpenCodeSession: openCodeSession, Ctx: ctx, OnlyFiles: true})
 		if !errors.Is(err, errUsageBusy) {
 			return res, err
 		}

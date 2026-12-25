@@ -19,15 +19,23 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// archiveOpenCodeState tracks the last archived snapshot of one OpenCode
-// session exported from opencode.db.
+// archiveOpenCodeState tracks the append-only archive state of one OpenCode
+// session exported from opencode.db. Line 1 is an immutable opencode_session_init
+// header (hashed as BaseFP); subsequent passes append only opencode_message and
+// opencode_part rows updated past the watermark into the SAME server gen from Off.
 type archiveOpenCodeState struct {
-	Updated int64  `json:"updated"`        // effective max time_updated (ms) across session/message/part
-	Hash    string `json:"hash,omitempty"` // SHA-256 of exported JSONL to skip redundant generations
-	Gen     int    `json:"gen,omitempty"`  // server generation of the last uploaded snapshot
-	SentAt  int64  `json:"sent_at,omitempty"`
-	Held    string `json:"held,omitempty"`
-	HeldAt  int64  `json:"held_at,omitempty"`
+	Updated    int64           `json:"updated"`               // effective max time_updated (ms) across session/message/part
+	MsgCursor  int64           `json:"msg_cursor,omitempty"`  // max message.time_updated already appended
+	PartCursor int64           `json:"part_cursor,omitempty"` // max part.time_updated already appended
+	MsgAtCur   map[string]bool `json:"msg_at_cur,omitempty"`  // message IDs already sent at exact MsgCursor ms
+	PartAtCur  map[string]bool `json:"part_at_cur,omitempty"` // part IDs already sent at exact PartCursor ms
+	BaseFP     string          `json:"base_fp,omitempty"`     // immutable hash of line 1 (opencode_session_init)
+	Off        int64           `json:"off,omitempty"`         // raw byte offset where server's copy of Gen ends
+	Hash       string          `json:"hash,omitempty"`        // legacy snapshot hash (for pre-delta state migration)
+	Gen        int             `json:"gen,omitempty"`         // server generation of the active stream
+	SentAt     int64           `json:"sent_at,omitempty"`
+	Held       string          `json:"held,omitempty"`
+	HeldAt     int64           `json:"held_at,omitempty"`
 }
 
 // Overridable hooks for tests so harness discovery stays isolated from the
@@ -39,19 +47,25 @@ var (
 )
 
 func shouldArchiveHarnesses(o usageSyncOptions, root string) bool {
-	if archiveHarnessesForce {
-		return !o.OnlyFiles
-	}
 	if o.OnlyFiles {
 		return false
 	}
+	if archiveHarnessesForce {
+		return true
+	}
+	// When no explicit --dir was passed (including non-Claude hosts where
+	// claudeDir("") is empty or ~/.claude does not exist), always include
+	// non-Claude harnesses (WP-2845).
+	if o.Dir == "" {
+		return true
+	}
 	def := claudeDir("")
-	return def != "" && filepath.Clean(root) == filepath.Clean(def)
+	return def != "" && root != "" && filepath.Clean(root) == filepath.Clean(def)
 }
 
 func isHarnessFile(f usageFile) bool {
 	switch f.Kind {
-	case "antigravity", "antigravity_compact", "codex", "opencode":
+	case "antigravity", "antigravity_compact", "antigravity_subagent", "codex", "codex_subagent", "opencode", "opencode_subagent":
 		return true
 	}
 	return strings.HasPrefix(f.FileKey, "antigravity/") ||
@@ -159,11 +173,13 @@ func antigravityBrainRoots(home string) []string {
 	if dir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")); dir != "" {
 		raw = append(raw, filepath.Join(dir, "brain"))
 	}
-	if matches, err := filepath.Glob(filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")); err == nil {
-		raw = append(raw, matches...)
-	}
-	for _, sub := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
-		raw = append(raw, filepath.Join(home, ".gemini", sub, "brain"))
+	if home != "" {
+		if matches, err := filepath.Glob(filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")); err == nil {
+			raw = append(raw, matches...)
+		}
+		for _, sub := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
+			raw = append(raw, filepath.Join(home, ".gemini", sub, "brain"))
+		}
 	}
 	seen := map[string]bool{}
 	var roots []string
@@ -186,11 +202,16 @@ func discoverAntigravityTranscripts(home string) []usageFile {
 		if err != nil {
 			continue
 		}
+		// Structural subagent detection via conversation_summaries.db:
+		// conversations with a non-empty parent_conversation_id are archived
+		// with kind="antigravity_subagent" (WP-2845).
+		meta := loadAntigravityConvMeta(brainDir)
 		for _, ent := range entries {
 			if !ent.IsDir() {
 				continue
 			}
 			convID := ent.Name()
+			isSub := meta[convID].ParentID != ""
 			logsDir := filepath.Join(brainDir, convID, ".system_generated", "logs")
 			for _, spec := range []struct {
 				name, kind, fileKey string
@@ -198,11 +219,15 @@ func discoverAntigravityTranscripts(home string) []usageFile {
 				{"transcript_full.jsonl", "antigravity", "antigravity/transcript_full.jsonl"},
 				{"transcript.jsonl", "antigravity_compact", "antigravity/transcript.jsonl"},
 			} {
+				kind := spec.kind
+				if isSub {
+					kind = "antigravity_subagent"
+				}
 				p := filepath.Join(logsDir, spec.name)
 				out = append(out, usageFile{
 					Path:    p,
 					Session: sanitizeTranscriptSession("agy-" + convID),
-					Kind:    spec.kind,
+					Kind:    kind,
 					FileKey: spec.fileKey,
 				})
 			}
@@ -252,6 +277,55 @@ func discoverCodexTranscripts(home string) []usageFile {
 	return out
 }
 
+// locateHarnessSessionFiles finds the local transcript file(s) belonging to a
+// non-Claude runner job keyed by its driver session ID (not Claude's checkout
+// directory slug).
+func locateHarnessSessionFiles(cliName, sessionID string) []string {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	home, _ := harnessHomeFn()
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if seen[p] {
+			return
+		}
+		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	switch cliName {
+	case "antigravity":
+		for _, brainDir := range antigravityBrainRoots(home) {
+			logsDir := filepath.Join(brainDir, sessionID, ".system_generated", "logs")
+			add(filepath.Join(logsDir, "transcript_full.jsonl"))
+			add(filepath.Join(logsDir, "transcript.jsonl"))
+		}
+	case "codex":
+		codexRoot := codexHomeDir(home)
+		if codexRoot == "" {
+			return nil
+		}
+		wantSuffix := sessionID + ".jsonl"
+		for _, sub := range []string{"sessions", "archived_sessions"} {
+			dir := filepath.Join(codexRoot, sub)
+			_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error { // #nosec G703 -- walking user's local CODEX_HOME
+				if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+					return nil
+				}
+				if d.Name() == wantSuffix || strings.HasSuffix(d.Name(), "-"+wantSuffix) || strings.Contains(d.Name(), sessionID) {
+					add(p)
+				}
+				return nil
+			})
+		}
+	}
+	return out
+}
+
 // antigravityConvOfPath splits an Antigravity transcript path,
 // <brain>/<conversation>/.system_generated/logs/<file>, into its brain
 // directory and conversation id. It counts back from the last
@@ -273,15 +347,25 @@ func antigravityConvOfPath(p string) (brainDir, convID string, ok bool) {
 }
 
 // harnessFileOfPath reconstructs a non-Claude usageFile from a path stored in
-// usage-archive.json when saved metadata is absent (legacy state files).
+// usage-archive.json when saved metadata is absent (legacy state files) or for
+// OnlyFiles uploads.
 func harnessFileOfPath(p string) (usageFile, bool) {
 	slash := filepath.ToSlash(p)
-	if _, convID, ok := antigravityConvOfPath(p); ok {
+	if brainDir, convID, ok := antigravityConvOfPath(p); ok {
+		isSub := loadAntigravityConvMeta(brainDir)[convID].ParentID != ""
 		switch filepath.Base(p) {
 		case "transcript_full.jsonl":
-			return usageFile{Path: p, Session: sanitizeTranscriptSession("agy-" + convID), Kind: "antigravity", FileKey: "antigravity/transcript_full.jsonl"}, true
+			kind := "antigravity"
+			if isSub {
+				kind = "antigravity_subagent"
+			}
+			return usageFile{Path: p, Session: sanitizeTranscriptSession("agy-" + convID), Kind: kind, FileKey: "antigravity/transcript_full.jsonl"}, true
 		case "transcript.jsonl":
-			return usageFile{Path: p, Session: sanitizeTranscriptSession("agy-" + convID), Kind: "antigravity_compact", FileKey: "antigravity/transcript.jsonl"}, true
+			kind := "antigravity_compact"
+			if isSub {
+				kind = "antigravity_subagent"
+			}
+			return usageFile{Path: p, Session: sanitizeTranscriptSession("agy-" + convID), Kind: kind, FileKey: "antigravity/transcript.jsonl"}, true
 		}
 	}
 	if strings.HasSuffix(slash, ".jsonl") {
@@ -319,9 +403,184 @@ func openCodeDSN(dbPath string) string {
 	return "file:" + esc + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)"
 }
 
+type ocSession struct {
+	ID          string
+	ParentID    string
+	Directory   string
+	TimeCreated int64
+	TimeUpdated int64
+	EffUpdated  int64
+	EstBytes    int64
+}
+
+func openCodeSessionInitLine(s ocSession) ([]byte, error) {
+	line, err := json.Marshal(struct {
+		Type        string `json:"type"`
+		ID          string `json:"id"`
+		Directory   string `json:"directory"`
+		ParentID    string `json:"parent_id,omitempty"`
+		TimeCreated int64  `json:"time_created"`
+	}{
+		Type:        "opencode_session_init",
+		ID:          s.ID,
+		Directory:   s.Directory,
+		ParentID:    s.ParentID,
+		TimeCreated: s.TimeCreated,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return append(line, '\n'), nil
+}
+
+func openCodeBaseFP(initLine []byte) string {
+	b := bytes.TrimSuffix(initLine, []byte("\n"))
+	if len(b) > 256 {
+		b = b[:256]
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
+}
+
+type ocExportedDelta struct {
+	raw        []byte
+	msgCursor  int64
+	partCursor int64
+	msgAtCur   map[string]bool
+	partAtCur  map[string]bool
+}
+
+// exportOpenCodeDelta exports either a full append-only initial stream
+// (includeInit=true: immutable line-1 opencode_session_init + all existing
+// messages and parts) or an incremental delta (includeInit=false: ONLY message
+// and part rows updated past the persisted cursors).
+func exportOpenCodeDelta(ctx context.Context, db *sql.DB, s ocSession, includeInit bool, msgCur, partCur int64, msgAtCur, partAtCur map[string]bool) (ocExportedDelta, error) {
+	var buf bytes.Buffer
+	writeLine := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+		return nil
+	}
+	if includeInit {
+		initLine, err := openCodeSessionInitLine(s)
+		if err != nil {
+			return ocExportedDelta{}, err
+		}
+		buf.Write(initLine)
+		msgCur, partCur = -1, -1
+		msgAtCur, partAtCur = nil, nil
+	}
+
+	nextMsgCur := msgCur
+	nextMsgAt := map[string]bool{}
+	for k := range msgAtCur {
+		nextMsgAt[k] = true
+	}
+	mrows, err := db.QueryContext(ctx, `SELECT id, coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
+		FROM message WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
+		ORDER BY time_updated, time_created, id`, s.ID, max(msgCur, 0))
+	if err != nil {
+		return ocExportedDelta{}, err
+	}
+	for mrows.Next() {
+		var id, data string
+		var created, updated int64
+		if err := mrows.Scan(&id, &created, &updated, &data); err != nil {
+			_ = mrows.Close()
+			return ocExportedDelta{}, err
+		}
+		if !includeInit && updated == msgCur && msgAtCur[id] {
+			continue
+		}
+		msgLine := map[string]any{
+			"type": "opencode_message", "id": id, "session_id": s.ID,
+			"time_created": created, "time_updated": updated,
+		}
+		if json.Valid([]byte(data)) {
+			msgLine["data"] = json.RawMessage(data)
+		} else {
+			msgLine["data"] = data
+		}
+		if err := writeLine(msgLine); err != nil {
+			_ = mrows.Close()
+			return ocExportedDelta{}, err
+		}
+		if updated > nextMsgCur {
+			nextMsgCur = updated
+			nextMsgAt = map[string]bool{id: true}
+		} else if updated == nextMsgCur {
+			nextMsgAt[id] = true
+		}
+	}
+	if err := mrows.Err(); err != nil {
+		_ = mrows.Close()
+		return ocExportedDelta{}, err
+	}
+	_ = mrows.Close()
+
+	nextPartCur := partCur
+	nextPartAt := map[string]bool{}
+	for k := range partAtCur {
+		nextPartAt[k] = true
+	}
+	prows, err := db.QueryContext(ctx, `SELECT id, message_id, coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
+		FROM part WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
+		ORDER BY time_updated, time_created, id`, s.ID, max(partCur, 0))
+	if err != nil {
+		return ocExportedDelta{}, err
+	}
+	for prows.Next() {
+		var pid, mid, pdata string
+		var pcreated, pupdated int64
+		if err := prows.Scan(&pid, &mid, &pcreated, &pupdated, &pdata); err != nil {
+			_ = prows.Close()
+			return ocExportedDelta{}, err
+		}
+		if !includeInit && pupdated == partCur && partAtCur[pid] {
+			continue
+		}
+		partLine := map[string]any{
+			"type": "opencode_part", "id": pid, "message_id": mid, "session_id": s.ID,
+			"time_created": pcreated, "time_updated": pupdated,
+		}
+		if json.Valid([]byte(pdata)) {
+			partLine["data"] = json.RawMessage(pdata)
+		} else {
+			partLine["data"] = pdata
+		}
+		if err := writeLine(partLine); err != nil {
+			_ = prows.Close()
+			return ocExportedDelta{}, err
+		}
+		if pupdated > nextPartCur {
+			nextPartCur = pupdated
+			nextPartAt = map[string]bool{pid: true}
+		} else if pupdated == nextPartCur {
+			nextPartAt[pid] = true
+		}
+	}
+	if err := prows.Err(); err != nil {
+		_ = prows.Close()
+		return ocExportedDelta{}, err
+	}
+	_ = prows.Close()
+
+	return ocExportedDelta{
+		raw:        buf.Bytes(),
+		msgCursor:  max(nextMsgCur, 0),
+		partCursor: max(nextPartCur, 0),
+		msgAtCur:   nextMsgAt,
+		partAtCur:  nextPartAt,
+	}, nil
+}
+
 // archiveOpenCode reads OpenCode sessions from opencode.db (strictly read-only)
-// and uploads any new or updated session as redacted, gzip-compressed JSONL
-// pieces into transcript_pieces (kind="opencode").
+// and appends new or updated message/part rows into transcript_pieces in the
+// same generation from persisted BaseFP/Off (WP-2845).
 func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	if a.stop != "" && !a.dry {
 		return
@@ -354,24 +613,27 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	defer cancel()
 
 	var cutoffMS int64
-	if since > 0 {
+	if since > 0 && o.OpenCodeSession == "" {
 		cutoffMS = archiveNow().Add(-since).UnixMilli()
 	}
-	// Watermark across session, message, and part tables so updates to messages
-	// or parts that don't bump session.time_updated are never missed.
-	rows, err := db.QueryContext(ctx, `SELECT s.id, coalesce(s.project_id, ''), coalesce(s.parent_id, ''), coalesce(s.slug, ''),
-			coalesce(s.directory, ''), coalesce(s.title, ''), coalesce(s.version, ''),
-			coalesce(s.agent, ''), coalesce(s.model, ''),
-			coalesce(s.cost, 0), coalesce(s.tokens_input, 0), coalesce(s.tokens_output, 0),
-			coalesce(s.tokens_reasoning, 0), coalesce(s.tokens_cache_read, 0), coalesce(s.tokens_cache_write, 0),
+	query := `SELECT s.id, coalesce(s.parent_id, ''), coalesce(s.directory, ''),
 			coalesce(s.time_created, 0), coalesce(s.time_updated, 0),
 			MAX(coalesce(s.time_updated, 0), coalesce(m.max_u, 0), coalesce(p.max_u, 0)) AS eff_updated,
 			coalesce(m.bytes, 0) + coalesce(p.bytes, 0) AS est_bytes
 		FROM session s
 		LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u, SUM(length(data)) AS bytes FROM message GROUP BY session_id) m ON m.session_id = s.id
 		LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u, SUM(length(data)) AS bytes FROM part GROUP BY session_id) p ON p.session_id = s.id
-		WHERE MAX(coalesce(s.time_updated, 0), coalesce(m.max_u, 0), coalesce(p.max_u, 0)) >= ?
-		ORDER BY eff_updated DESC`, cutoffMS)
+		WHERE `
+	var qargs []any
+	if o.OpenCodeSession != "" {
+		query += `s.id = ?`
+		qargs = append(qargs, o.OpenCodeSession)
+	} else {
+		query += `MAX(coalesce(s.time_updated, 0), coalesce(m.max_u, 0), coalesce(p.max_u, 0)) >= ?`
+		qargs = append(qargs, cutoffMS)
+	}
+	query += ` ORDER BY eff_updated DESC`
+	rows, err := db.QueryContext(ctx, query, qargs...)
 	if err != nil {
 		if ctx.Err() != nil {
 			a.stop = "time limit; the rest goes next time"
@@ -380,33 +642,10 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		}
 		return
 	}
-	type ocSession struct {
-		ID              string
-		ProjectID       string
-		ParentID        string
-		Slug            string
-		Directory       string
-		Title           string
-		Version         string
-		Agent           string
-		Model           string
-		Cost            float64
-		TokensInput     int64
-		TokensOutput    int64
-		TokensReasoning int64
-		TokensCacheRead int64
-		TokensCacheW    int64
-		TimeCreated     int64
-		TimeUpdated     int64
-		EffUpdated      int64
-		EstBytes        int64
-	}
 	var sessions []ocSession
 	for rows.Next() {
 		var s ocSession
-		if err := rows.Scan(&s.ID, &s.ProjectID, &s.ParentID, &s.Slug, &s.Directory, &s.Title, &s.Version,
-			&s.Agent, &s.Model, &s.Cost, &s.TokensInput, &s.TokensOutput, &s.TokensReasoning,
-			&s.TokensCacheRead, &s.TokensCacheW, &s.TimeCreated, &s.TimeUpdated, &s.EffUpdated, &s.EstBytes); err != nil {
+		if err := rows.Scan(&s.ID, &s.ParentID, &s.Directory, &s.TimeCreated, &s.TimeUpdated, &s.EffUpdated, &s.EstBytes); err != nil {
 			_ = rows.Close()
 			a.drop("unreadable_file")
 			return
@@ -429,7 +668,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	for _, s := range sessions {
 		est := max(s.EstBytes, 1)
 		st := a.st.OpenCode[s.ID]
-		if st != nil && st.Updated >= s.EffUpdated {
+		if st != nil && st.Updated >= s.EffUpdated && st.BaseFP != "" && st.Off > 0 {
 			continue
 		}
 		if st != nil && st.Held != "" && now.Sub(time.UnixMilli(st.HeldAt)) < archiveRetryHeld {
@@ -438,7 +677,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 			a.res.PendingBytes += est
 			continue
 		}
-		if a.hook && s.EffUpdated > quietBefore {
+		if a.hook && o.OpenCodeSession == "" && s.EffUpdated > quietBefore {
 			continue
 		}
 		a.res.Files++
@@ -458,14 +697,36 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 			a.res.PendingBytes += est
 			continue
 		}
-		raw, err := exportOpenCodeSessionJSONL(ctx, db, s.ID, map[string]any{
-			"type": "opencode_session", "id": s.ID, "project_id": s.ProjectID, "parent_id": s.ParentID,
-			"slug": s.Slug, "directory": s.Directory, "title": s.Title, "version": s.Version,
-			"agent": s.Agent, "model": s.Model, "cost": s.Cost,
-			"tokens_input": s.TokensInput, "tokens_output": s.TokensOutput, "tokens_reasoning": s.TokensReasoning,
-			"tokens_cache_read": s.TokensCacheRead, "tokens_cache_write": s.TokensCacheW,
-			"time_created": s.TimeCreated, "time_updated": s.TimeUpdated,
-		})
+		initLine, err := openCodeSessionInitLine(s)
+		if err != nil {
+			a.drop("unreadable_file")
+			continue
+		}
+		baseFP := openCodeBaseFP(initLine)
+		if st == nil {
+			st = &archiveOpenCodeState{}
+		}
+		// Structural subagent tagging: OpenCode child sessions carry parent_id.
+		kind := "opencode"
+		if strings.TrimSpace(s.ParentID) != "" {
+			kind = "opencode_subagent"
+		}
+		sessKey := sanitizeTranscriptSession("opencode-" + s.ID)
+
+		// Append-only mode when we already established this BaseFP and Off;
+		// otherwise start a fresh append-only stream (bumping gen if migrating
+		// from a pre-delta snapshot state).
+		isAppend := st.BaseFP == baseFP && st.Off > 0
+		gen := st.Gen
+		startOff := st.Off
+		if !isAppend {
+			if st.Updated > 0 {
+				gen++
+			}
+			startOff = 0
+		}
+
+		delta, err := exportOpenCodeDelta(ctx, db, s, !isAppend, st.MsgCursor, st.PartCursor, st.MsgAtCur, st.PartAtCur)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				a.stop = "time limit; the rest goes next time"
@@ -476,195 +737,115 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 			}
 			continue
 		}
-		if len(raw) == 0 {
-			continue
-		}
-		if st == nil {
-			st = &archiveOpenCodeState{}
-		}
-		sum := sha256.Sum256(raw)
-		hash := hex.EncodeToString(sum[:])
-		// Skip minting a new generation if exported bytes are identical.
-		if st.Hash != "" && st.Hash == hash {
+		if len(delta.raw) == 0 {
 			st.Updated = s.EffUpdated
 			a.st.OpenCode[s.ID] = st
 			_ = a.save()
 			continue
 		}
-		gen := st.Gen
-		if st.Updated > 0 {
-			gen++
+
+		ok, newOff, actualGen, needFull := a.uploadOpenCodeChunk(sessKey, "opencode/session.jsonl", kind, baseFP, gen, startOff, delta.raw, st)
+		if needFull && isAppend {
+			// Server disagreed with our append offset (e.g. state lost or
+			// purged): rebuild full stream cleanly into a new generation.
+			fullDelta, ferr := exportOpenCodeDelta(ctx, db, s, true, -1, -1, nil, nil)
+			if ferr != nil {
+				a.drop("unreadable_file")
+				continue
+			}
+			a.res.Rewritten++
+			ok, newOff, actualGen, _ = a.uploadOpenCodeChunk(sessKey, "opencode/session.jsonl", kind, baseFP, max(gen, actualGen)+1, 0, fullDelta.raw, st)
+			if ok {
+				delta = fullDelta
+			}
 		}
-		ok, actualGen := a.uploadSyntheticJSONL(sanitizeTranscriptSession("opencode-"+s.ID), "opencode/session.jsonl", "opencode", gen, raw, st)
 		st.Gen = max(st.Gen, actualGen)
 		if ok {
-			st.Updated, st.Hash, st.Gen, st.SentAt, st.Held, st.HeldAt = s.EffUpdated, hash, actualGen, archiveNow().UnixMilli(), "", 0
+			st.Updated = s.EffUpdated
+			st.BaseFP = baseFP
+			st.Off = newOff
+			st.Gen = actualGen
+			st.MsgCursor = delta.msgCursor
+			st.PartCursor = delta.partCursor
+			st.MsgAtCur = delta.msgAtCur
+			st.PartAtCur = delta.partAtCur
+			st.SentAt = archiveNow().UnixMilli()
+			st.Held, st.HeldAt = "", 0
 			a.st.OpenCode[s.ID] = st
 			_ = a.save()
 		} else {
 			a.st.OpenCode[s.ID] = st
 			a.res.PendingFiles++
-			a.res.PendingBytes += int64(len(raw))
+			a.res.PendingBytes += int64(len(delta.raw))
 		}
 	}
 }
 
-func exportOpenCodeSessionJSONL(ctx context.Context, db *sql.DB, sessionID string, header map[string]any) ([]byte, error) {
-	var buf bytes.Buffer
-	writeLine := func(v any) error {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
-		return nil
-	}
-	if err := writeLine(header); err != nil {
-		return nil, err
-	}
-	// Fetch messages ordered deterministically, then stream each message's parts
-	// via its index instead of buffering every part row in a second in-memory map.
-	type msgRow struct {
-		ID      string
-		Created int64
-		Updated int64
-		Data    string
-	}
-	var msgs []msgRow
-	mrows, err := db.QueryContext(ctx, `SELECT id, coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
-		FROM message WHERE session_id = ? ORDER BY time_created, id`, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	for mrows.Next() {
-		var m msgRow
-		if err := mrows.Scan(&m.ID, &m.Created, &m.Updated, &m.Data); err != nil {
-			_ = mrows.Close()
-			return nil, err
-		}
-		msgs = append(msgs, m)
-	}
-	if err := mrows.Err(); err != nil {
-		_ = mrows.Close()
-		return nil, err
-	}
-	_ = mrows.Close()
-
-	for _, m := range msgs {
-		msgLine := map[string]any{
-			"type": "opencode_message", "id": m.ID, "session_id": sessionID,
-			"time_created": m.Created, "time_updated": m.Updated,
-		}
-		if json.Valid([]byte(m.Data)) {
-			msgLine["data"] = json.RawMessage(m.Data)
-		} else {
-			msgLine["data"] = m.Data
-		}
-		if err := writeLine(msgLine); err != nil {
-			return nil, err
-		}
-		prows, err := db.QueryContext(ctx, `SELECT id, coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
-			FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created, id`, sessionID, m.ID)
-		if err != nil {
-			return nil, err
-		}
-		for prows.Next() {
-			var pid, pdata string
-			var pcreated, pupdated int64
-			if err := prows.Scan(&pid, &pcreated, &pupdated, &pdata); err != nil {
-				_ = prows.Close()
-				return nil, err
-			}
-			partLine := map[string]any{
-				"type": "opencode_part", "id": pid, "message_id": m.ID, "session_id": sessionID,
-				"time_created": pcreated, "time_updated": pupdated,
-			}
-			if json.Valid([]byte(pdata)) {
-				partLine["data"] = json.RawMessage(pdata)
-			} else {
-				partLine["data"] = pdata
-			}
-			if err := writeLine(partLine); err != nil {
-				_ = prows.Close()
-				return nil, err
-			}
-		}
-		if err := prows.Err(); err != nil {
-			_ = prows.Close()
-			return nil, err
-		}
-		_ = prows.Close()
-	}
-	return buf.Bytes(), nil
-}
-
-// uploadSyntheticJSONL redacts, chunks, gzips, and uploads an in-memory JSONL
-// stream (such as an exported OpenCode session) through the shared
-// /api/v1/usage/transcript piece uploader, enforcing full server offset and
-// generation synchronization so gaps or partial uploads never silently drop data.
-func (a *archiver) uploadSyntheticJSONL(session, fileKey, kind string, gen int, raw []byte, st *archiveOpenCodeState) (bool, int) {
-	sum := sha256.Sum256(raw)
-	baseFP := hex.EncodeToString(sum[:8])
-	off := int64(0)
+// uploadOpenCodeChunk redacts, chunks, gzips, and appends raw bytes starting at
+// startOff under the stable fingerprint baseFP#gen. On an offset/gen mismatch
+// when startOff > 0, it signals needFull=true so the caller can cleanly rebuild
+// a fresh generation from byte 0.
+func (a *archiver) uploadOpenCodeChunk(session, fileKey, kind, baseFP string, gen int, startOff int64, raw []byte, st *archiveOpenCodeState) (ok bool, endOff int64, actualGen int, needFull bool) {
+	pos := int64(0)
 	size := int64(len(raw))
 	maxLines, shrunk, restarted := 0, false, false
-	for attempts := 0; off < size; attempts++ {
+	for attempts := 0; pos < size; attempts++ {
 		if attempts >= archiveMaxPieces {
 			a.stop = "a file with more pieces than one pass sends; the rest goes next time"
-			return false, gen
+			return false, startOff + pos, gen, false
 		}
 		if err := a.bound().Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) && !time.Now().After(a.deadline) {
 			a.stop = "stopped before the end; the rest goes next time"
-			return false, gen
+			return false, startOff + pos, gen, false
 		}
 		if time.Now().After(a.deadline) || a.bound().Err() != nil {
 			a.stop = "time limit; the rest goes next time"
-			return false, gen
+			return false, startOff + pos, gen, false
 		}
 		var piece archivePiece
-		pos := off
-		for pos < size && len(piece.data) < archivePieceSize {
+		cur := pos
+		for cur < size && len(piece.data) < archivePieceSize {
 			if maxLines > 0 && len(piece.lines) >= maxLines {
 				break
 			}
-			nl := bytes.IndexByte(raw[pos:], '\n')
+			nl := bytes.IndexByte(raw[cur:], '\n')
 			if nl < 0 {
 				break
 			}
-			line := raw[pos : pos+int64(nl)+1]
+			line := raw[cur : cur+int64(nl)+1]
 			n := int64(len(line))
 			over := n > int64(archiveMaxLine)
 			var out []byte
-			var ok bool
+			var rok bool
 			var rc redactCount
 			if !over {
-				out, ok, rc = archiveRedact(line, a.known)
+				out, rok, rc = archiveRedact(line, a.known)
 				over = len(out) > archiveMaxLine
 			}
 			if over {
 				if len(piece.lines) > 0 {
 					break
 				}
-				piece.add(lineTooLargeStub(n), pos+n, "line_too_large", n, redactCount{})
-				pos += n
+				piece.add(lineTooLargeStub(n), startOff+cur+n, "line_too_large", n, redactCount{})
+				cur += n
 				continue
 			}
 			reason := ""
-			if !ok {
+			if !rok {
 				reason = "redaction_failed"
 			}
 			if a.pieceCap > 0 && len(piece.lines) > 0 && len(piece.data)+len(out) > a.pieceCap {
 				break
 			}
-			piece.add(out, pos+n, reason, n, rc)
-			pos += n
+			piece.add(out, startOff+cur+n, reason, n, rc)
+			cur += n
 		}
 		if len(piece.lines) == 0 {
 			break
 		}
 		fp := fmt.Sprintf("%s#%d", baseFP, gen)
-		ans, to, act := a.postTranscriptPiece(session, fileKey, kind, fp, off, &piece, shrunk, func(msg string) {
+		fromOff := startOff + pos
+		ans, to, act := a.postTranscriptPiece(session, fileKey, kind, fp, fromOff, &piece, shrunk, func(msg string) {
 			st.Held, st.HeldAt = msg, archiveNow().UnixMilli()
 		})
 		switch act {
@@ -674,29 +855,33 @@ func (a *archiver) uploadSyntheticJSONL(session, fileKey, kind string, gen int, 
 			shrunk, maxLines = true, (len(piece.lines)+1)/2
 			continue
 		case pieceUploadStop:
-			return false, gen
+			return false, fromOff, gen, false
 		}
 		if ans.Status == "stored" {
 			gen = max(gen, ans.Gen)
-			off = to
+			pos = to - startOff
 			shrunk, maxLines = false, 0
 			continue
 		}
+		if startOff > 0 {
+			// Append-mode mismatch: ask caller to rebuild cleanly from byte 0.
+			return false, fromOff, max(gen, ans.Gen), true
+		}
 		switch {
-		case ans.Status == "behind" && ans.Have > off && ans.Have <= size && ans.Gen <= gen:
+		case ans.Status == "behind" && ans.Have > pos && ans.Have <= size && ans.Gen <= gen:
 			gen = max(gen, ans.Gen)
-			off = ans.Have
+			pos = ans.Have
 			shrunk, maxLines = false, 0
 		case !restarted && (ans.Have > size || ans.Gen > gen || ans.Status == "gap" || ans.Have == 0):
 			gen = max(gen, ans.Gen) + 1
-			off = 0
+			pos = 0
 			restarted = true
 			shrunk, maxLines = false, 0
 			a.res.Rewritten++
 		default:
 			a.drop("out_of_sync")
-			return false, gen
+			return false, startOff + pos, gen, false
 		}
 	}
-	return true, gen
+	return true, startOff + pos, gen, false
 }
