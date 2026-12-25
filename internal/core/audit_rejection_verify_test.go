@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core/auditreject"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 func configureRejectionGateway(t *testing.T, re *rejectionEnv, g http.Handler) {
@@ -593,39 +595,120 @@ func noModelAtBarGateway(onlyWhenClaudeExcluded bool, retryAfter string) http.Ha
 	})
 }
 
-// 6097.1: no_model_at_bar under the constrained verification call (family
-// excludes + weakest floor) means no eligible verifier exists for those
-// constraints — structural unavailability, strength fallback accepts.
+// 6118.1: ranked representative models map onto the gateway families the
+// satisfiability check excludes by.
+func TestRankedFamilyModelsGatewayFamilies(t *testing.T) {
+	want := map[string]bool{"claude": false, "gpt": false, "gemini": false, "grok": false, "deepseek": false}
+	for _, cand := range strength.RankedFamilyModels() {
+		if fam := modelFamilyOf(cand.Name); fam != "" {
+			if _, ok := want[fam]; ok {
+				want[fam] = true
+			}
+		} else {
+			t.Errorf("representative %q has no gateway family", cand.Name)
+		}
+	}
+	for fam, seen := range want {
+		if !seen {
+			t.Errorf("no ranked representative in gateway family %s", fam)
+		}
+	}
+}
+
+// 6118.1a: a Tier-4 finder with the claude family excluded has no satisfiable
+// verifier — resolved statically in prepare, strength fallback accepts and
+// the gateway is never called.
 func TestCrossFamilyVerificationNoModelAtBarStructuralFallback(t *testing.T) {
 	re := newRejectionEnv(t, "claude-fable-5-2")
 	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
-	configureRejectionGateway(t, re, noModelAtBarGateway(false, ""))
+	var calls atomic.Int32
+	inner := noModelAtBarGateway(false, "")
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		inner.ServeHTTP(w, r)
+	}))
 
 	if err := re.reject(re.session("claude-fable-5-2", "high"), 1, "a.go:4 acquires mu.Lock()"); err != nil {
-		t.Fatalf("no_model_at_bar should fall back structurally: %v", err)
+		t.Fatalf("statically unsatisfiable verification should fall back structurally: %v (gateway calls=%d)", err, calls.Load())
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("gateway calls = %d, want 0 (static satisfiability should skip the attempt)", got)
 	}
 	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
 		t.Fatalf("finding = %+v, want rejected with at_least record", f)
 	}
 }
 
-// 6097.3: a no_model_at_bar answer to the constrained verification call must
+// 6118.1b: same static skip when the gateway would have answered with a
+// wrong-tier model — never attempted, strength fallback accepts.
+func TestCrossFamilyVerificationUnsatisfiableSkipsWrongTierVerifier(t *testing.T) {
+	re := newRejectionEnv(t, "claude-fable-5-2")
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	if err := re.reject(re.session("claude-fable-5-2", "high"), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("statically unsatisfiable verification should fall back structurally: %v", err)
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
+		t.Fatalf("finding = %+v, want rejected with at_least record", f)
+	}
+}
+
+// 6118.1c: a satisfiable request whose verifier run fails transiently
+// (no_model_at_bar + Retry-After) fails closed — no strength bypass.
+func TestCrossFamilyVerificationSatisfiableNoModelAtBarRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	configureRejectionGateway(t, re, noModelAtBarGateway(false, "600"))
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 acquires mu.Lock()")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "temporarily unavailable") {
+		t.Fatalf("satisfiable verification with transient no_model_at_bar: err = %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// 6097.3 preserved (6118.1d): the runtime no_model_at_bar refusal above must
 // not park the shared gateway route for unrelated work.
 func TestCrossFamilyVerificationNoModelAtBarDoesNotParkGateway(t *testing.T) {
-	re := newRejectionEnv(t, "claude-fable-5-2")
+	re := newRejectionEnv(t, "claude/sonnet")
 	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
 	configureRejectionGateway(t, re, noModelAtBarGateway(true, "600"))
 
-	err := re.reject(re.session("claude-fable-5-2", "high"), 1, "a.go:4 acquires mu.Lock()")
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 acquires mu.Lock()")
 	pid := re.s.gatewayID(re.ctx)
 	parked := re.s.askParked(pid, "review", "")
 	parkedRoute := re.s.askParked(pid, "review,free", "")
 	waits := re.s.normalWaits(pid)
-	if err != nil {
-		t.Fatalf("no_model_at_bar should fall back structurally: err = %v parked(review)=%v parked(review,free)=%v normalWaits=%v", err, parked, parkedRoute, waits)
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "temporarily unavailable") {
+		t.Fatalf("satisfiable verification with transient no_model_at_bar: err = %v parked(review)=%v parked(review,free)=%v normalWaits=%v", err, parked, parkedRoute, waits)
 	}
 	if parked != nil || parkedRoute != nil || waits {
 		t.Fatalf("constrained no_model_at_bar parked the shared route: parked(review)=%v parked(review,free)=%v normalWaits=%v", parked, parkedRoute, waits)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// 6118.1e: Tier-3 finder with claude (rejecter), claude and gpt (author)
+// excluded leaves no Tier-3+ candidate — static fallback accepts.
+func TestCrossFamilyVerificationTier3AllExcludedStaticFallback(t *testing.T) {
+	re := newRejectionEnv(t, "claude/opus")
+	re.exec(`UPDATE code_audits SET author_model = 'claude gpt' WHERE id = ?`, re.audit)
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gpt-5.2-codex",
+	}
+	configureRejectionGateway(t, re, g)
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1 holds lock"); err != nil {
+		t.Fatalf("all-Tier-3-excluded verification should fall back structurally: %v", err)
 	}
 	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
 		t.Fatalf("finding = %+v, want rejected with at_least record", f)

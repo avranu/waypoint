@@ -44,6 +44,50 @@ var tiers = [][]string{
 // claudeFamilies are the Claude model lines matched by substring.
 var claudeFamilies = []string{"haiku", "sonnet", "opus", "fable", "mythos"}
 
+// rankedRepresentatives names one plain model id per ranked family that
+// Parse reads back as that family (WP-6118.1). "o-mini" parses via "o1-mini"
+// (the o-series matcher keys on the o1/o3/o4 tokens), and "gpt-5"/"gpt-4"
+// pin the version-refined OpenAI tiers.
+var rankedRepresentatives = map[string]string{
+	"haiku":               "claude-haiku",
+	"sonnet":              "claude-sonnet",
+	"opus":                "claude-opus",
+	"fable":               "claude-fable",
+	"mythos":              "claude-mythos",
+	"gemini-flash":        "gemini-flash",
+	"gemini-helium":       "gemini-helium",
+	"gemini-carbon":       "gemini-carbon",
+	"gemini-argon":        "gemini-argon",
+	"gemini-orchestrator": "gemini-orchestrator",
+	"gemini-pro":          "gemini-pro",
+	"gemini-neon":         "gemini-neon",
+	"gemini-hydrogen":     "gemini-hydrogen",
+	"grok":                "grok",
+	"grok-mini":           "grok-mini",
+	"gpt":                 "gpt-5",
+	"gpt-4":               "gpt-4",
+	"gpt-mini":            "gpt-mini",
+	"gpt-oss":             "gpt-oss",
+	"o-series":            "o3",
+	"o-mini":              "o1-mini",
+	"deepseek-flash":      "deepseek-flash",
+}
+
+// RankedFamilyModels returns one parsed Model per ranked family, weakest
+// tier first. Candidates carry no version or effort beyond what their
+// representative name encodes, so tier decides comparisons against them —
+// exactly the existence question cross-family verification satisfiability
+// asks (WP-6118.1).
+func RankedFamilyModels() []Model {
+	out := make([]Model, 0, len(rankedRepresentatives))
+	for _, tier := range tiers {
+		for _, fam := range tier {
+			out = append(out, Parse(rankedRepresentatives[fam], ""))
+		}
+	}
+	return out
+}
+
 // rank maps each ranked family to its 1-based tier rank, and lineage maps
 // families whose version numbers are directly comparable (e.g. fable 5.2 vs
 // mythos 5.0). Version numbers are never compared across different providers

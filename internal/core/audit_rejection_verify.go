@@ -103,6 +103,33 @@ func (s *Service) auditAuthorFamilies(ctx context.Context, auditID int64, purpos
 	return authorFamiliesOf(sources...), nil
 }
 
+// verificationSatisfiable reports whether any ranked verifier candidate
+// outside the excluded families (the rejecter's and the audit author's)
+// passes VerifierMeetsStrength for item (WP-6118.1). Candidates are the
+// strength package's per-family representatives: no version or effort
+// beyond their names, so tier decides — exactly the existence question.
+// When none exists the item is statically unsatisfiable: no call can be
+// made to satisfy it, however the gateway answers.
+func verificationSatisfiable(item rejectionVerifyItem, rejecter strength.Model) bool {
+	excluded := map[string]bool{}
+	if fam := modelFamilyOf(rejecter.Name); fam != "" {
+		excluded[fam] = true
+	}
+	for _, fam := range item.authorFamilies {
+		excluded[fam] = true
+	}
+	for _, cand := range strength.RankedFamilyModels() {
+		fam := modelFamilyOf(cand.Name)
+		if fam == "" || excluded[fam] {
+			continue
+		}
+		if ok, _ := auditreject.VerifierMeetsStrength(cand, item.finder, item.bar); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // expandLinkedFindings expands multi-model council sibling links
 // bidirectionally on q, returning all linked refs and which ones were
 // propagated (not directly requested).
@@ -236,9 +263,10 @@ func (s *Service) filterChainForItem(ctx context.Context, chain []ChainModel, gw
 // disagreement (a rejectionDisagreementRefusal) and any runtime verification
 // failure refuse the whole batch regardless of the rejecter's strength
 // (WP-6053.1), and only structural unavailability — no eligible verifier
-// configured (globally or for the finding) or the rejecter's model family
-// unknown — yields a per-finding note in the second map so weighRejections
-// can fall back to the strength gate.
+// configured (globally or for the finding), the rejecter's model family
+// unknown, or no verifier statically satisfiable outside the excluded
+// families (WP-6118.1) — yields a per-finding note in the second map so
+// weighRejections can fall back to the strength gate.
 func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs []findingRef, note, evidence string) (map[findingRef]verifiedRejection, map[findingRef]unavailableRejection, int, error) {
 	allRefs, propagated, err := expandLinkedFindings(ctx, s.db.R, refs)
 	if err != nil {
@@ -331,6 +359,23 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	if rejecter.Name == "" || modelFamilyOf(rejecter.Name) == "" {
 		return unavailableAll("cross-family verification is unavailable (Waypoint doesn't know which model family this session runs, so it can't exclude that family)")
 	}
+	// Static satisfiability (WP-6118.1), before chain filtering and the batch
+	// cap: an item no candidate verifier can satisfy outside the excluded
+	// families is structural unavailable and is neither planned nor counted
+	// toward maxCrossFamilyBatchVerify. Satisfiable items proceed as before
+	// (virtual routes retained; runtime failures fail closed).
+	remaining := make([]rejectionVerifyItem, 0, len(pending))
+	for _, item := range pending {
+		if verificationSatisfiable(item, *rejecter) {
+			remaining = append(remaining, item)
+			continue
+		}
+		unavailable[item.ref] = boundUnavailable(item, "cross-family verification is unavailable (no verifier of the required strength outside the excluded families)")
+	}
+	if len(remaining) == 0 {
+		return nil, unavailable, 0, nil
+	}
+	pending = remaining
 	chain, gwID, err := s.crossFamilyRejectionChain(ctx, rejecter.Name)
 	if err != nil {
 		return nil, nil, len(allRefs), kernel.Forbidden("cross-family verification couldn't load the review chain (%s): retry later — do not ask a person to run wp audit mark rejected on your behalf", kernel.Excerpt(err.Error(), 160))
@@ -445,9 +490,10 @@ type rejectionFindingMeta struct {
 // error, verifier from the rejecter's or the audit author's family, verifier
 // below the strength bar) as a refusal error — all fail closed, the batch
 // cancels, nothing mutates. The note return is structural unavailability
-// only: no eligible verifier configured (or the rejecter's family unknown),
-// produced in prepare, and a no_model_at_bar answer under this call's
-// constraints (WP-6097.1). A hard DB error is returned as-is.
+// only, produced in prepare (no eligible verifier configured, the
+// rejecter's family unknown, or statically unsatisfiable under the family
+// excludes, WP-6118.1); this function never returns one. A hard DB error is
+// returned as-is.
 func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVerifyItem, rejecter strength.Model, note, evidence string, chain []ChainModel) (verifiedRejection, string, error) {
 	id := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
 	var am rejectionAuditMeta
@@ -530,13 +576,11 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 	var ans auditreject.Answer
 	used, _, err := s.runChain(callCtx, chain, auditreject.SystemPrompt, prompt, rejectionVerifySchema, &ans, rejectionVerifyPerCallTime)
 	if err != nil {
-		// No model at the bar under these constraints (per-request family
-		// excludes + weakest floor) means no eligible verifier exists for
-		// them — structural unavailability, so the strength gate decides
-		// (WP-6097.1). Any other failure stays fail-closed.
-		if isSafetyNoModelAtBar(err) {
-			return verifiedRejection{}, fmt.Sprintf("cross-family verification is unavailable (no model at the required bar outside the excluded families: %s)", kernel.Excerpt(err.Error(), 160)), nil
-		}
+		// Every runChain failure — no_model_at_bar included — is a runtime
+		// failure here and fails closed (WP-6118.1): satisfiability was
+		// decided statically in prepare, so a transient cooldown answer for
+		// a satisfiable request must not bypass verification. The routing
+		// flags above still keep it from parking the shared route (WP-6097.3).
 		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			fmt.Sprintf("cross-family verification is temporarily unavailable (%s; retry later)", kernel.Excerpt(err.Error(), 200)))
 	}
