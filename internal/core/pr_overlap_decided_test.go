@@ -19,7 +19,7 @@ var overlapBlob atomic.Int64
 func overlapTouch(line int, files ...string) string {
 	var b strings.Builder
 	for _, f := range files {
-		fmt.Fprintf(&b, "diff --git a/%[1]s b/%[1]s\nindex 1111111..%[3]07x 100644\n--- a/%[1]s\n+++ b/%[1]s\n@@ -%[2]d,2 +%[2]d,3 @@\n ctx\n+line%[2]d\n ctx2\n", f, line, 0xa000000+overlapBlob.Add(1))
+		fmt.Fprintf(&b, "diff --git a/%[1]s b/%[1]s\nindex 1111111..%[3]x 100644\n--- a/%[1]s\n+++ b/%[1]s\n@@ -%[2]d,2 +%[2]d,3 @@\n ctx\n+line%[2]d\n ctx2\n", f, line, 0xa000000+overlapBlob.Add(1))
 	}
 	return b.String()
 }
