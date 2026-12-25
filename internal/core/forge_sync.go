@@ -511,6 +511,14 @@ func (s *Service) forgeAdmin(ctx context.Context, f *Forge) (*Actor, error) {
 	return &Actor{User: u}, nil
 }
 
+// lockNamespaceTree is held by whoever nests a project under ns's
+// organisation or group projects: an attach that fails deletes the ones it
+// made. It covers the whole top-level organisation or group.
+func lockNamespaceTree(ns string) (unlock func()) {
+	root, _, _ := strings.Cut(strings.ToLower(ns), "/")
+	return forgeLocks.lock("nstree|" + root)
+}
+
 // ensureRepoProject makes sure a repo the forge reported belongs to a
 // project syncing its issues: one already using it on this forge, one using
 // a same-named repo on another forge (a mirror), or a new project nested
@@ -571,8 +579,7 @@ func (s *Service) ensureRepoProjectWith(ctx context.Context, f *Forge, repo stri
 		if ns != "" && s.namespaceIsGroup(ctx, f, ns, group) {
 			// Held until this returns, so no other repo nests under a parent
 			// that may yet be deleted.
-			root, _, _ := strings.Cut(strings.ToLower(ns), "/")
-			unlockTree = forgeLocks.lock("nstree|" + root)
+			unlockTree = lockNamespaceTree(ns)
 			parent, err := s.namespaceProject(ctx, admin, f, ns, &made)
 			if err != nil {
 				return err

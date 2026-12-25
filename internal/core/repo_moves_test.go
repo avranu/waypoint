@@ -2,7 +2,9 @@ package core
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // projectNamed finds a project by name; nil when there's none.
@@ -292,5 +294,70 @@ func TestRelinkProjectRepo(t *testing.T) {
 	}
 	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, mine.Key, r.ID, "acme/new", MoveOptions{Relink: true}); err == nil {
 		t.Error("relinked to what it links already")
+	}
+}
+
+// A repo transferred into an organisation while another of its repos is
+// failing to attach still ends up under the organisation's project, not
+// under one the failed attach takes back.
+func TestRepoTransferDuringFailedAttachKeepsItsOrganisation(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	e.s.Forges = mem
+	f := e.forge("forgejo", "https://git.example.com", false)
+	mem.groups["acme"] = true
+	mem.repos[f.ID] = []ForgeRepo{{ID: 9, Path: "me/tool"}}
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	tool := e.projectNamed("tool")
+	repos, err := e.s.ListProjectRepos(e.ctx, e.admin, tool.Key)
+	if err != nil || len(repos) != 1 {
+		t.Fatalf("repos = %v, %v", repos, err)
+	}
+	mem.mu.Lock()
+	mem.repos[f.ID] = []ForgeRepo{{ID: 9, Path: "me/tool"}, {ID: 10, Path: "acme/new", Group: true}}
+	mem.mu.Unlock()
+	if _, err := e.s.db.W.ExecContext(e.ctx, `CREATE TRIGGER fail_attach BEFORE INSERT ON project_repos WHEN NEW.repo = 'acme/new'
+		BEGIN SELECT RAISE(ABORT, 'disk on fire'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause the attach once it has made its projects, and transfer then.
+	var paused atomic.Bool
+	moved := make(chan error, 1)
+	e.s.SetClock(func() time.Time {
+		var n int
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM projects WHERE name = 'new'`).Scan(&n); err == nil && n > 0 && paused.CompareAndSwap(false, true) {
+			done := make(chan struct{})
+			mem.mu.Lock()
+			mem.repos[f.ID][0] = ForgeRepo{ID: 9, Path: "acme/tool", Group: true}
+			mem.mu.Unlock()
+			go func() {
+				_, err := e.s.MoveProjectRepo(e.ctx, e.admin, tool.Key, repos[0].ID, "acme/tool", MoveOptions{})
+				moved <- err
+				close(done)
+			}()
+			select {
+			case <-done: // it didn't wait for the attach
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		return e.clockNow()
+	})
+	if _, failed, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{"acme/new"}}); err != nil || len(failed) != 1 {
+		t.Fatalf("attach = %q, %v; want acme/new to fail", failed, err)
+	}
+	if !paused.Load() {
+		t.Fatal("the attach was never paused")
+	}
+	if err := <-moved; err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	acme, tool := e.projectNamed("acme"), e.projectNamed("tool")
+	if acme == nil || tool.ParentID == nil || *tool.ParentID != acme.ID {
+		t.Fatalf("tool = %+v under acme %+v; want it under acme", tool, acme)
 	}
 }

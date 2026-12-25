@@ -464,6 +464,8 @@ func (s *Service) followNamespace(ctx context.Context, f *Forge, projectID int64
 	}
 	in, want := ProjectInput{Parent: Opt[string]{Set: true}}, int64(0)
 	if s.namespaceIsGroup(ctx, f, newNS, nil) {
+		// Held until the project is under its parent.
+		defer lockNamespaceTree(newNS)()
 		parent, err := s.namespaceProject(ctx, admin, f, newNS, nil)
 		if err != nil {
 			s.log.WarnContext(ctx, "moved repo's organisation project", "namespace", newNS, "err", err)
