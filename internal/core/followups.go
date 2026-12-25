@@ -1661,7 +1661,7 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 			  AND (m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%' OR m.step_key LIKE 'stage:%')
 			  AND (
 				(x.t3_thread_id = '' AND x.ended_at IS NOT NULL AND x.ended_at < ?)
-				OR (x.t3_thread_id != '' AND (x.ended_at IS NOT NULL OR x.state = ?) AND m.created_at <= ?)
+				OR (x.t3_thread_id != '' AND (x.ended_at IS NOT NULL OR x.state = ? OR NOT `+isCurrentT3ThreadHeadXSQL+`) AND m.created_at <= ?)
 			  )
 			LIMIT 100
 		) AND state = 'queued'`,

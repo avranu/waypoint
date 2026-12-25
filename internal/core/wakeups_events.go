@@ -144,17 +144,18 @@ type worktreeKey struct {
 // one authoritative DB read so callers never conflate "explicitly ended" with
 // "quiet past 24h" or "left alone" (WP-2737, c11783, 5842.4).
 type sessionWakeState struct {
-	exists    bool
-	userID    int64
-	lastSeen  int64
-	endedAt   int64 // 0 when ended_at IS NULL
-	ended     bool  // missing, ended_at IS NOT NULL, or state == SessionEnded
-	leftAlone bool  // left_alone_at IS NOT NULL
-	machine   string
-	cwd       string
-	issueID   int64
-	t3Thread  string // canonical cleanT3ThreadID(t3_thread_id)
-	pushLive  bool   // !ended && !leftAlone && within wakeup window (7d T3 / 24h non-T3)
+	exists     bool
+	userID     int64
+	lastSeen   int64
+	endedAt    int64 // 0 when ended_at IS NULL
+	ended      bool  // missing, ended_at IS NOT NULL, or state == SessionEnded
+	leftAlone  bool  // left_alone_at IS NOT NULL
+	superseded bool  // open T3 session superseded by a newer open session on the same (user_id, t3_thread_id)
+	machine    string
+	cwd        string
+	issueID    int64
+	t3Thread   string // canonical cleanT3ThreadID(t3_thread_id)
+	pushLive   bool   // !ended && !leftAlone && !superseded && within wakeup window (7d T3 / 24h non-T3)
 }
 
 // worktreeRestartable reports whether an ended non-T3 session can still hand
@@ -175,6 +176,37 @@ const (
 	effectiveSessionIssueAgentSessionsSQL = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = agent_sessions.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), agent_sessions.issue_id)`
 	effectiveSessionIssueXSQL             = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = x.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), x.issue_id)`
 	effectiveSessionIssueYSQL             = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = y.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), y.issue_id)`
+	effectiveSessionIssueSSQL             = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = s.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), s.issue_id)`
+	effectiveSessionIssueCurSQL           = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = cur.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), cur.issue_id)`
+
+	// isCurrentT3ThreadHead*SQL matches non-T3 sessions and, for T3-bound
+	// sessions, ONLY the single newest non-ended row on (user_id, t3_thread_id)
+	// ordered by (last_seen_at DESC, id DESC). Older un-ended rows on the same
+	// T3 thread (e.g. non-Claude CLI registrations without SessionEnd) are
+	// superseded and must never be treated as the thread's current state,
+	// bypassing a newer session working on another task or marked left_alone
+	// (WP-2737, Audit 6265.2).
+	isCurrentT3ThreadHeadAgentSessionsSQL = `(agent_sessions.t3_thread_id = '' OR agent_sessions.id = (SELECT h.id FROM agent_sessions h WHERE h.user_id = agent_sessions.user_id AND h.t3_thread_id = agent_sessions.t3_thread_id AND h.ended_at IS NULL AND h.state != 'ended' ORDER BY h.last_seen_at DESC, h.id DESC LIMIT 1))`
+	isCurrentT3ThreadHeadXSQL             = `(x.t3_thread_id = '' OR x.id = (SELECT h.id FROM agent_sessions h WHERE h.user_id = x.user_id AND h.t3_thread_id = x.t3_thread_id AND h.ended_at IS NULL AND h.state != 'ended' ORDER BY h.last_seen_at DESC, h.id DESC LIMIT 1))`
+	isCurrentT3ThreadHeadYSQL             = `(y.t3_thread_id = '' OR y.id = (SELECT h.id FROM agent_sessions h WHERE h.user_id = y.user_id AND h.t3_thread_id = y.t3_thread_id AND h.ended_at IS NULL AND h.state != 'ended' ORDER BY h.last_seen_at DESC, h.id DESC LIMIT 1))`
+	isCurrentT3ThreadHeadSSQL             = `(s.t3_thread_id = '' OR s.id = (SELECT h.id FROM agent_sessions h WHERE h.user_id = s.user_id AND h.t3_thread_id = s.t3_thread_id AND h.ended_at IS NULL AND h.state != 'ended' ORDER BY h.last_seen_at DESC, h.id DESC LIMIT 1))`
+	isCurrentT3ThreadHeadCurSQL           = `(cur.t3_thread_id = '' OR cur.id = (SELECT h.id FROM agent_sessions h WHERE h.user_id = cur.user_id AND h.t3_thread_id = cur.t3_thread_id AND h.ended_at IS NULL AND h.state != 'ended' ORDER BY h.last_seen_at DESC, h.id DESC LIMIT 1))`
+	isCurrentT3ThreadHeadPrevSQL          = `(prev.t3_thread_id = '' OR prev.id = (SELECT h.id FROM agent_sessions h WHERE h.user_id = prev.user_id AND h.t3_thread_id = prev.t3_thread_id AND h.ended_at IS NULL AND h.state != 'ended' ORDER BY h.last_seen_at DESC, h.id DESC LIMIT 1))`
+
+	// inheritedDecisionMatch*SQL enforces one canonical channel and effective-task
+	// isolation rule across pull-side decision delivery (decisionSessionScopeSQL
+	// and pendingSessionsForMachine) matching push-side findRequestSuccessorSession
+	// and retryOrphanedDecisions (WP-2737, Audit 6062.2, Audit 6265.1):
+	//   - Ended/superseded T3 asker (prev.t3_thread_id != ''): only the current
+	//     thread head on the exact same T3 thread whose effective issue is NULL
+	//     or matches the request's issue (or when the request has no issue).
+	//   - Ended non-T3 asker (prev.t3_thread_id = ''): only a non-T3 session in
+	//     the same worktree (machine + cwd) whose effective issue is NULL or
+	//     matches the request's issue (unbound requests never move onto a
+	//     session actively working on a task).
+	inheritedDecisionMatchRCurSQL   = `((prev.t3_thread_id != '' AND cur.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadCurSQL + ` AND (r.issue_id IS NULL OR ` + effectiveSessionIssueCurSQL + ` IS NULL OR ` + effectiveSessionIssueCurSQL + ` = r.issue_id)) OR (prev.t3_thread_id = '' AND cur.t3_thread_id = '' AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd AND (` + effectiveSessionIssueCurSQL + ` IS NULL OR (r.issue_id IS NOT NULL AND ` + effectiveSessionIssueCurSQL + ` = r.issue_id))))`
+	inheritedDecisionMatchReqCurSQL = `((prev.t3_thread_id != '' AND cur.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadCurSQL + ` AND (requests.issue_id IS NULL OR ` + effectiveSessionIssueCurSQL + ` IS NULL OR ` + effectiveSessionIssueCurSQL + ` = requests.issue_id)) OR (prev.t3_thread_id = '' AND cur.t3_thread_id = '' AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd AND (` + effectiveSessionIssueCurSQL + ` IS NULL OR (requests.issue_id IS NOT NULL AND ` + effectiveSessionIssueCurSQL + ` = requests.issue_id))))`
+	inheritedDecisionMatchRSSQL     = `((prev.t3_thread_id != '' AND s.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadSSQL + ` AND (r.issue_id IS NULL OR ` + effectiveSessionIssueSSQL + ` IS NULL OR ` + effectiveSessionIssueSSQL + ` = r.issue_id)) OR (prev.t3_thread_id = '' AND s.t3_thread_id = '' AND s.cwd != '' AND prev.machine = s.machine AND prev.cwd = s.cwd AND (` + effectiveSessionIssueSSQL + ` IS NULL OR (r.issue_id IS NOT NULL AND ` + effectiveSessionIssueSSQL + ` = r.issue_id))))`
 )
 
 // readSessionWakeState loads sessionID's wake state in one query. A missing
@@ -186,10 +218,11 @@ func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (se
 		return sessionWakeState{ended: true}, nil
 	}
 	var userID, lastSeen, issueID int64
+	var notHead int
 	var state, rawT3, machine, cwd string
 	var endedAt, leftAlone sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id, machine, cwd, coalesce(`+effectiveSessionIssueAgentSessionsSQL+`, 0) FROM agent_sessions WHERE id = ?`, sessionID).
-		Scan(&userID, &state, &lastSeen, &endedAt, &leftAlone, &rawT3, &machine, &cwd, &issueID); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id, machine, cwd, coalesce(`+effectiveSessionIssueAgentSessionsSQL+`, 0), CASE WHEN `+isCurrentT3ThreadHeadAgentSessionsSQL+` THEN 0 ELSE 1 END FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&userID, &state, &lastSeen, &endedAt, &leftAlone, &rawT3, &machine, &cwd, &issueID, &notHead); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return sessionWakeState{ended: true}, nil
 		}
@@ -198,19 +231,21 @@ func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (se
 	t3 := cleanT3ThreadID(rawT3)
 	ended := endedAt.Valid || state == SessionEnded
 	left := leftAlone.Valid
-	pushLive := !ended && !left && sessionWithinWakeupWindow(lastSeen, s.nowMS(), t3 != "")
+	superseded := !ended && t3 != "" && notHead == 1
+	pushLive := !ended && !left && !superseded && sessionWithinWakeupWindow(lastSeen, s.nowMS(), t3 != "")
 	return sessionWakeState{
-		exists:    true,
-		userID:    userID,
-		lastSeen:  lastSeen,
-		endedAt:   endedAt.Int64,
-		ended:     ended,
-		leftAlone: left,
-		machine:   machine,
-		cwd:       cwd,
-		issueID:   issueID,
-		t3Thread:  t3,
-		pushLive:  pushLive,
+		exists:     true,
+		userID:     userID,
+		lastSeen:   lastSeen,
+		endedAt:    endedAt.Int64,
+		ended:      ended,
+		leftAlone:  left,
+		superseded: superseded,
+		machine:    machine,
+		cwd:        cwd,
+		issueID:    issueID,
+		t3Thread:   t3,
+		pushLive:   pushLive,
 	}, nil
 }
 
@@ -341,6 +376,7 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
 		WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND (? = 0 OR user_id = ?) AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		  AND `+isCurrentT3ThreadHeadAgentSessionsSQL+`
 		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
 		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC`,
 		issueID, onlyUserID, onlyUserID, SessionEnded, t3Cutoff, endedCutoff)
@@ -534,6 +570,7 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, t3_thread_id FROM agent_sessions
 		WHERE user_id = ? AND `+effectiveSessionIssueAgentSessionsSQL+` = ?
 		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		  AND `+isCurrentT3ThreadHeadAgentSessionsSQL+`
 		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR (t3_thread_id = '' AND last_seen_at > ?))
 		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
 		r.userID, reqIssue, SessionEnded, t3Cutoff, endedCutoff)
@@ -771,7 +808,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			return 0
 		}
 		seenInspected[sid] = true
-		if st.ended {
+		if st.ended || (st.superseded && !st.leftAlone) {
 			if allowWaitingOpen {
 				if st.t3Thread != "" {
 					tk := threadKey{userID: st.userID, thread: st.t3Thread}
@@ -779,7 +816,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 					if !ok || st.lastSeen > cur.lastSeen || (st.lastSeen == cur.lastSeen && sid > cur.sid) {
 						endedByThread[tk] = endedT3{sid: sid, lastSeen: st.lastSeen, st: st}
 					}
-				} else if st.exists && st.cwd != "" {
+				} else if st.ended && st.exists && st.cwd != "" {
 					wk := worktreeKey{userID: st.userID, machine: st.machine, cwd: st.cwd}
 					cur, ok := endedByWorktree[wk]
 					if !ok || st.lastSeen > cur.st.lastSeen || (st.lastSeen == cur.st.lastSeen && sid > cur.sid) {

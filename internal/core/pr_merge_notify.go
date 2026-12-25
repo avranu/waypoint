@@ -131,7 +131,7 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 	if st.leftAlone {
 		return nil, invalid("this session is marked leave-alone and will not receive wakeups")
 	}
-	if !st.pushLive {
+	if st.ended || !sessionWithinWakeupWindow(st.lastSeen, nowMS, st.t3Thread != "") {
 		return nil, invalid("the current session has ended")
 	}
 	t3Thread := st.t3Thread
@@ -354,30 +354,40 @@ func (s *Service) findLiveSessionForT3Thread(ctx context.Context, userID int64, 
 	return s.findLiveSessionForT3ThreadForIssue(ctx, userID, t3Thread, 0)
 }
 
-// findLiveSessionForT3ThreadForIssue returns the newest push-live session owned
-// by userID on t3Thread that is not actively working on a different task. When
-// issueID > 0, candidates must have effective issue NULL or equal to issueID
-// (preferring an exact match over unbound). When issueID <= 0, any push-live
-// session on t3Thread qualifies (WP-2737, Audit 6062.3).
+// findLiveSessionForT3ThreadForIssue resolves the single current head session
+// (newest non-ended row by last_seen_at DESC, id DESC) for (userID, t3Thread)
+// FIRST, and only returns it if that head session is push-live (not left-alone,
+// within t3WakeupAfter) and task-compatible with issueID (issueID <= 0, or head's
+// effective issue is NULL or equals issueID). It never falls back past a newer
+// busy or left-alone session to an older un-ended row on the same thread
+// (WP-2737, Audit 6062.3, Audit 6265.2).
 func (s *Service) findLiveSessionForT3ThreadForIssue(ctx context.Context, userID int64, t3Thread string, issueID int64) (int64, error) {
 	t3Thread = cleanT3ThreadID(t3Thread)
 	if userID <= 0 || t3Thread == "" {
 		return 0, nil
 	}
-	t3Cutoff := s.nowMS() - t3WakeupAfter.Milliseconds()
-	var sid int64
+	var headID int64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 		WHERE user_id = ? AND t3_thread_id = ?
-		  AND (? <= 0 OR `+effectiveSessionIssueAgentSessionsSQL+` IS NULL OR `+effectiveSessionIssueAgentSessionsSQL+` = ?)
-		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL AND last_seen_at > ?
-		ORDER BY CASE WHEN ? > 0 AND `+effectiveSessionIssueAgentSessionsSQL+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 1`,
-		userID, t3Thread, issueID, issueID, SessionEnded, t3Cutoff, issueID, issueID).Scan(&sid); err != nil {
+		  AND ended_at IS NULL AND state != ?
+		ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
+		userID, t3Thread, SessionEnded).Scan(&headID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, nil
 		}
 		return 0, err
 	}
-	return sid, nil
+	st, err := s.readSessionWakeState(ctx, headID)
+	if err != nil {
+		return 0, err
+	}
+	if !st.pushLive {
+		return 0, nil
+	}
+	if issueID > 0 && st.issueID != 0 && st.issueID != issueID {
+		return 0, nil
+	}
+	return headID, nil
 }
 
 // onPRMergeNotify reacts to a pull request merging or closing on the event bus
@@ -734,11 +744,12 @@ func (s *Service) retryPendingPRMergeSubscriptions(ctx context.Context) {
 				SELECT 1 FROM agent_sessions x WHERE x.id = ms.session_id
 				  AND (x.ended_at IS NOT NULL OR x.state = ? OR (x.left_alone_at IS NULL AND x.last_seen_at > ?))
 			))
-			OR (EXISTS (
+			OR (ms.t3_thread_id != '' AND EXISTS (
 				SELECT 1 FROM agent_sessions x
 				WHERE x.user_id = ms.user_id AND x.t3_thread_id = ms.t3_thread_id
 				  AND x.ended_at IS NULL AND x.state != ? AND x.left_alone_at IS NULL AND x.last_seen_at > ?
-			) AND ms.t3_thread_id != '' AND NOT EXISTS (
+				  AND `+isCurrentT3ThreadHeadXSQL+`
+			) AND NOT EXISTS (
 				SELECT 1 FROM agent_sessions x WHERE x.id = ms.session_id
 				  AND x.left_alone_at IS NOT NULL AND x.ended_at IS NULL AND x.state != ?
 			))

@@ -2106,14 +2106,20 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 			origUserID = x.userID
 			origAgent = x.Agent
 			if x.EndedAt == nil && x.stored != SessionEnded {
-				ok, perr := s.sessionCanSeeIssue(ctx, x.userID, iss.ProjectID, iss.ID)
-				if perr != nil {
-					return nil, perr
+				origSt, serr := s.readSessionWakeState(ctx, x.ID)
+				if serr != nil {
+					return nil, serr
 				}
-				if !ok {
-					return nil, nil
+				if !origSt.ended && (origSt.leftAlone || !origSt.superseded) {
+					ok, perr := s.sessionCanSeeIssue(ctx, x.userID, iss.ProjectID, iss.ID)
+					if perr != nil {
+						return nil, perr
+					}
+					if !ok {
+						return nil, nil
+					}
+					return x, nil
 				}
-				return x, nil
 			}
 		}
 	}
@@ -2135,12 +2141,14 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	if origUserID > 0 {
 		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
 			WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND user_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+			  AND `+isCurrentT3ThreadHeadAgentSessionsSQL+`
 			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
 			ORDER BY CASE WHEN ? != '' AND agent = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
 			iss.ID, origUserID, SessionEnded, t3Cutoff, endedCutoff, origAgent, origAgent)
 	} else {
 		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
 			WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+			  AND `+isCurrentT3ThreadHeadAgentSessionsSQL+`
 			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
 			ORDER BY last_seen_at DESC, id DESC`,
 			iss.ID, SessionEnded, t3Cutoff, endedCutoff)

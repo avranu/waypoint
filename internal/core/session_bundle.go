@@ -296,7 +296,7 @@ func (s *Service) SessionBundleAck(ctx context.Context, actor *Actor, reqIDs, ms
 		now := s.nowMS()
 		var reqDelivered, msgDelivered int64
 		if len(reqIDs) > 0 {
-			scopeSQL, scopeArgs := decisionSessionScopeSQL("session_id", actor.Session, actor.ID())
+			scopeSQL, scopeArgs := decisionSessionScopeSQL("requests", actor.Session, actor.ID())
 			args := append([]any{now, actor.ID()}, scopeArgs...)
 			args = append(args, int64Args(reqIDs)...)
 			// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
@@ -396,15 +396,18 @@ func (s *Service) pendingSessionsForMachine(ctx context.Context, actor *Actor, m
 	args = append(args, notAQuestion)
 	// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
 	rows, err := s.db.R.QueryContext(ctx, `SELECT s.id, s.cli_id FROM agent_sessions s
-		WHERE s.user_id = ? AND s.machine = ? AND s.ended_at IS NULL AND s.left_alone_at IS NULL AND s.cli_id != ''`+cliFilter+`
+		WHERE s.user_id = ? AND s.machine = ? AND s.ended_at IS NULL AND s.left_alone_at IS NULL AND s.cli_id != ''
+		AND `+isCurrentT3ThreadHeadSSQL+cliFilter+`
 		AND (
 			EXISTS (
 				SELECT 1 FROM requests r
 				WHERE r.user_id = s.user_id
-					AND (r.session_id = s.id OR (s.cwd != '' AND r.session_id IN (
-						SELECT prev.id FROM agent_sessions prev
-						WHERE prev.user_id = s.user_id AND prev.machine = s.machine AND prev.cwd = s.cwd AND prev.state = 'ended'
-					)))
+					AND (r.session_id = s.id OR EXISTS (
+						SELECT 1 FROM agent_sessions prev
+						WHERE prev.id = r.session_id AND prev.user_id = s.user_id
+							AND (prev.ended_at IS NOT NULL OR prev.state = 'ended' OR (prev.t3_thread_id != '' AND prev.left_alone_at IS NULL AND NOT `+isCurrentT3ThreadHeadPrevSQL+`))
+							AND `+inheritedDecisionMatchRSSQL+`
+					))
 					AND r.decided_at IS NOT NULL AND r.delivered_at IS NULL AND r.via = ''
 					AND r.state IN (`+placeholders(len(decidedStates))+`)
 					AND NOT (r.state = 'dismissed' AND r.decision = 'dismiss' AND (r.note = '' OR r.note = ?) AND r.blocking = 0 AND r.followup != 'on')

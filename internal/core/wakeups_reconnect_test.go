@@ -2712,3 +2712,386 @@ func TestAudit6062_4_StageFallbackUsesEffectiveOpenRun(t *testing.T) {
 		t.Fatalf("6062.4: stale session working issB received issA stage prompt: %v", got)
 	}
 }
+
+// TestAudit6265_1_PullSideDecisionDeliveryEnforcesChannelAndTaskIsolation proves
+// Audit 6265.1: pull-side decision delivery (SessionHook, SessionBundle,
+// SessionBundleAck, SessionOutstanding, SessionDecisionsTold, and
+// pendingSessionsForMachine) enforces the same strict channel and effective-task
+// isolation as push-side findRequestSuccessorSession and retryOrphanedDecisions.
+func TestAudit6265_1_PullSideDecisionDeliveryEnforcesChannelAndTaskIsolation(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	issA, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6265.1 Issue A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6265.1 Issue B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowMS := a.clockNow().UnixMilli()
+
+	// Helper verifying that a bystander cannot read, pulse, bundle, hook, or ack reqID.
+	assertNoPullSteal := func(label string, actor *Actor, cliID, cwd, t3Thread string, reqID int64) {
+		t.Helper()
+		if pending := a.s.pendingSessionsForMachine(a.ctx, actor, "box", []string{cliID}, false); slices.Contains(pending, cliID) {
+			t.Fatalf("6265.1 (%s): pendingSessionsForMachine flagged bystander %q for req %d", label, cliID, reqID)
+		}
+		if b, err := a.s.SessionBundle(a.ctx, actor); err != nil || slices.Contains(b.RequestIDs, reqID) {
+			t.Fatalf("6265.1 (%s): SessionBundle leaked req %d: %+v (err=%v)", label, reqID, b, err)
+		}
+		if o, err := a.s.SessionOutstanding(a.ctx, actor, OutstandingAtWaitBundled); err != nil || slices.Contains(o.RequestIDs, reqID) {
+			t.Fatalf("6265.1 (%s): SessionOutstanding leaked req %d: %+v (err=%v)", label, reqID, o, err)
+		}
+		if err := a.s.SessionBundleAck(a.ctx, actor, []int64{reqID}, nil); err != nil {
+			t.Fatalf("6265.1 (%s): SessionBundleAck error: %v", label, err)
+		}
+		if err := a.s.SessionDecisionsTold(a.ctx, actor, []int64{reqID}); err != nil {
+			t.Fatalf("6265.1 (%s): SessionDecisionsTold error: %v", label, err)
+		}
+		for _, ev := range []string{"UserPromptSubmit", "Stop"} {
+			res, err := a.s.SessionHook(a.ctx, actor, []HookEvent{{
+				Event: ev, SessionID: cliID, Machine: "box", Cwd: cwd, T3ThreadID: t3Thread, Prompt: "continue",
+			}})
+			if err != nil {
+				t.Fatalf("6265.1 (%s): SessionHook(%s) error: %v", label, ev, err)
+			}
+			if res.Text != "" {
+				t.Fatalf("6265.1 (%s): SessionHook(%s) leaked decision text: %q", label, ev, res.Text)
+			}
+		}
+		var delivered sql.NullInt64
+		if err := a.s.db.R.QueryRow(`SELECT delivered_at FROM requests WHERE id = ?`, reqID).Scan(&delivered); err != nil || delivered.Valid {
+			t.Fatalf("6265.1 (%s): bystander stole req %d (delivered_at=%+v, err=%v)", label, reqID, delivered, err)
+		}
+	}
+
+	// 1. Ended T3 asker on thr-a: sibling T3 threads and non-T3 CLI session in
+	// the same cwd must NOT pull or ack reqT3; same thread on another task must
+	// NOT pull it; same thread reconnecting unbound DOES pull and ack it.
+	askA := t3Session(t, a, "agy-6265-1-aska", "/work/6265-1-t3", "thr-6265-1a", issA.ID)
+	reqT3, _, err := a.s.CreateRequest(a.ctx, askA, RequestInput{
+		Kind:     RequestAction,
+		Project:  a.p.Key,
+		Issue:    issA.Key,
+		Title:    "Thread A pull isolation",
+		Body:     "Approve A?",
+		Blocking: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, askA.Session)
+
+	otherUnbound := t3Session(t, a, "agy-6265-1-unb", "/work/6265-1-t3", "thr-6265-1b", 0)
+	otherSameIss := t3Session(t, a, "agy-6265-1-iss", "/work/6265-1-t3", "thr-6265-1c", issA.ID)
+	agCLI := agentActor(a.admin, "anthropic/claude-code")
+	cliBystanderRes, err := a.s.SessionHook(a.ctx, agCLI, []HookEvent{{
+		Event: "SessionStart", SessionID: "cli-6265-1-by", Machine: "box", Cwd: "/work/6265-1-t3",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issA.ID, cliBystanderRes.Session)
+	cliBystander := *agCLI
+	cliBystander.Session, cliBystander.SessionMachine = cliBystanderRes.Session, "box"
+
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, reqT3.Ref, RequestDecision{Decision: "done", Note: "Only for thr-6265-1a"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+
+	assertNoPullSteal("sibling T3 unbound", otherUnbound, "agy-6265-1-unb", "/work/6265-1-t3", "thr-6265-1b", reqT3.ID)
+	assertNoPullSteal("sibling T3 same issue", otherSameIss, "agy-6265-1-iss", "/work/6265-1-t3", "thr-6265-1c", reqT3.ID)
+	assertNoPullSteal("CLI bystander in same cwd", &cliBystander, "cli-6265-1-by", "/work/6265-1-t3", "", reqT3.ID)
+
+	// Reconnecting thr-6265-1a while working on issB via open agent_runs must NOT steal issA's request.
+	sameT3OnB := t3Session(t, a, "agy-6265-1-onb", "/work/6265-1-t3", "thr-6265-1a", 0)
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, issB.ID, sameT3OnB.Session, nowMS)
+	assertNoPullSteal("same T3 on other task B", sameT3OnB, "agy-6265-1-onb", "/work/6265-1-t3", "thr-6265-1a", reqT3.ID)
+	endWake(t, a, sameT3OnB.Session)
+
+	// Reconnecting thr-6265-1a unbound DOES receive reqT3 via pulse + bundle + ack.
+	reconnA := t3Session(t, a, "agy-6265-1-reconn", "/work/6265-1-t3", "thr-6265-1a", 0)
+	if pending := a.s.pendingSessionsForMachine(a.ctx, reconnA, "box", []string{"agy-6265-1-reconn"}, false); !slices.Contains(pending, "agy-6265-1-reconn") {
+		t.Fatalf("6265.1: expected pendingSessionsForMachine to flag reconnected thr-6265-1a, got %v", pending)
+	}
+	b, err := a.s.SessionBundle(a.ctx, reconnA)
+	if err != nil || !slices.Contains(b.RequestIDs, reqT3.ID) {
+		t.Fatalf("6265.1: reconnected thr-6265-1a missed reqT3 in SessionBundle: %+v (err=%v)", b, err)
+	}
+	if err := a.s.SessionBundleAck(a.ctx, reconnA, b.RequestIDs, b.MessageIDs); err != nil {
+		t.Fatal(err)
+	}
+	var delivered sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT delivered_at FROM requests WHERE id = ?`, reqT3.ID).Scan(&delivered); err != nil || !delivered.Valid {
+		t.Fatalf("6265.1: reqT3 not marked delivered after thr-6265-1a ack: %+v (err=%v)", delivered, err)
+	}
+
+	// 2. Ended non-T3 CLI asker: live T3 threads in same cwd and non-T3 CLI
+	// working another task must NOT steal reqCLI; unbound non-T3 successor DOES.
+	cliAskRes, err := a.s.SessionHook(a.ctx, agCLI, []HookEvent{{
+		Event: "SessionStart", SessionID: "cli-6265-1-ask", Machine: "box", Cwd: "/work/6265-1-cli",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issA.ID, cliAskRes.Session)
+	cliAsk := *agCLI
+	cliAsk.Session, cliAsk.SessionMachine = cliAskRes.Session, "box"
+	reqCLI, _, err := a.s.CreateRequest(a.ctx, &cliAsk, RequestInput{
+		Kind:     RequestAction,
+		Project:  a.p.Key,
+		Issue:    issA.Key,
+		Title:    "CLI pull isolation",
+		Body:     "Approve CLI?",
+		Blocking: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, cliAsk.Session)
+
+	t3Unb := t3Session(t, a, "agy-6265-1-t3unb", "/work/6265-1-cli", "thr-6265-1d", 0)
+	t3Iss := t3Session(t, a, "agy-6265-1-t3iss", "/work/6265-1-cli", "thr-6265-1e", issA.ID)
+	cliOtherRes, err := a.s.SessionHook(a.ctx, agCLI, []HookEvent{{
+		Event: "SessionStart", SessionID: "cli-6265-1-other", Machine: "box", Cwd: "/work/6265-1-cli",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'claude', ?, ?)`, issB.ID, cliOtherRes.Session, nowMS)
+	cliOther := *agCLI
+	cliOther.Session, cliOther.SessionMachine = cliOtherRes.Session, "box"
+
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, reqCLI.Ref, RequestDecision{Decision: "done", Note: "Only for CLI"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+
+	assertNoPullSteal("T3 unbound in CLI cwd", t3Unb, "agy-6265-1-t3unb", "/work/6265-1-cli", "thr-6265-1d", reqCLI.ID)
+	assertNoPullSteal("T3 same issue in CLI cwd", t3Iss, "agy-6265-1-t3iss", "/work/6265-1-cli", "thr-6265-1e", reqCLI.ID)
+	assertNoPullSteal("CLI on other task B", &cliOther, "cli-6265-1-other", "/work/6265-1-cli", "", reqCLI.ID)
+
+	// Unbound non-T3 replacement in the same cwd DOES inherit via pulse + bundle + ack.
+	cliNextID := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "cli-6265-1-next", "box", "codex", "/work/6265-1-cli", "o3", "", "", "")
+	cliNext := *agCLI
+	cliNext.Session, cliNext.SessionMachine = cliNextID, "box"
+	if pending := a.s.pendingSessionsForMachine(a.ctx, &cliNext, "box", []string{"cli-6265-1-next"}, false); !slices.Contains(pending, "cli-6265-1-next") {
+		t.Fatalf("6265.1: expected pendingSessionsForMachine to flag non-T3 successor, got %v", pending)
+	}
+	bCLI, err := a.s.SessionBundle(a.ctx, &cliNext)
+	if err != nil || !slices.Contains(bCLI.RequestIDs, reqCLI.ID) {
+		t.Fatalf("6265.1: non-T3 successor missed reqCLI in SessionBundle: %+v (err=%v)", bCLI, err)
+	}
+	if err := a.s.SessionBundleAck(a.ctx, &cliNext, bCLI.RequestIDs, bCLI.MessageIDs); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT delivered_at FROM requests WHERE id = ?`, reqCLI.ID).Scan(&delivered); err != nil || !delivered.Valid {
+		t.Fatalf("6265.1: reqCLI not marked delivered after non-T3 successor ack: %+v (err=%v)", delivered, err)
+	}
+}
+
+// TestAudit6265_2_T3ThreadHeadEnforcedAcrossAllWakeupPaths proves Audit 6265.2:
+// when multiple un-ended rows exist on one (user_id, t3_thread_id), all wakeup
+// paths resolve the thread's single current head (newest non-ended row by
+// last_seen_at DESC, id DESC) first and never fall back to an older un-ended
+// row while the current head is working another task or marked left-alone.
+func TestAudit6265_2_T3ThreadHeadEnforcedAcrossAllWakeupPaths(t *testing.T) {
+	t.Run("current head working other task blocks fallback to older un-ended row", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+		writer := agentActor(a.admin, "google/antigravity")
+		issA, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
+			Project:     a.p.Key,
+			Title:       "Audit 6265.2 Task A",
+			Description: "Run `sudo systemctl restart openllms` on production host.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		detA, err := a.s.GetIssue(a.ctx, a.admin, issA.Key)
+		if err != nil || detA.Safety == nil || detA.Safety.Verdict != SafetyHold {
+			t.Fatalf("expected safety hold on %s: %+v (%v)", issA.Key, detA.Safety, err)
+		}
+		issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6265.2 Task B"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issA.Key, "", "feat/6265-2", "/work/6265-2")
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("StartStructuredWorkflow: %v", err)
+		}
+
+		nowMS := a.clockNow().UnixMilli()
+		sOld := t3Session(t, a, "agy-6265-2-old", "/work/6265-2", "thr-6265-2a", issA.ID)
+		execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS-2*time.Hour.Milliseconds(), sOld.Session)
+		endWake(t, a, sOld.Session)
+
+		// Older un-ended row on thr-6265-2a still bound to issA.
+		sPrev := t3Session(t, a, "agy-6265-2-prev", "/work/6265-2", "thr-6265-2a", issA.ID)
+		execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS-time.Hour.Milliseconds(), sPrev.Session)
+
+		// Current head on thr-6265-2a actively working issB via open agent_runs.
+		sCur := t3Session(t, a, "agy-6265-2-cur", "/work/6265-2", "thr-6265-2a", 0)
+		execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS, sCur.Session)
+		execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, issB.ID, sCur.Session, nowMS)
+
+		// 1. Direct lookup helpers must not fall back to sPrev.
+		if got, err := a.s.findLiveSessionForT3ThreadForIssue(a.ctx, a.admin.ID(), "thr-6265-2a", issA.ID); err != nil || got != 0 {
+			t.Fatalf("6265.2: findLiveSessionForT3ThreadForIssue = (%d, %v), want (0, nil)", got, err)
+		}
+		if live, err := a.s.liveSessionsForIssue(a.ctx, issA.ID, a.p.ID, a.admin.ID()); err != nil || len(live) != 0 {
+			t.Fatalf("6265.2: liveSessionsForIssue = (%v, %v), want empty", live, err)
+		}
+
+		// 2. Stage handoff (bound to sOld) must park and NOT rebind to sPrev or push to thr-6265-2a.
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sOld.Session, runs[0].ID)
+		runs[0].SessionID = &sOld.Session
+		jobsBefore := len(a.jobs)
+		if ok := a.s.tryDeliverStageHandoff(a.ctx, a.p, issA.Issue, runs[0], len(runs), false); !ok {
+			t.Fatal("6265.2: tryDeliverStageHandoff returned false")
+		}
+		a.s.rehomeThreadWakeups(a.ctx)
+		a.s.Wait()
+		if got := threadJobs(t, a, jobsBefore, "thr-6265-2a"); len(got) != 0 {
+			t.Fatalf("6265.2: stage handoff woke thr-6265-2a via sPrev while working issB: %v", got)
+		}
+		var boundSess int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&boundSess); err != nil || boundSess != sOld.Session {
+			t.Fatalf("6265.2: stage session_id = %d (err=%v), want %d (must not rebind to sPrev=%d)", boundSess, err, sOld.Session, sPrev.Session)
+		}
+
+		// 3. Safety release on issA must park and NOT wake thr-6265-2a via sPrev.
+		if ok, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, detA.Key, detA.Safety.Hash); err != nil || !ok {
+			t.Fatalf("release A: %v %v", ok, err)
+		}
+		a.s.rehomeThreadWakeups(a.ctx)
+		a.s.Wait()
+		if got := threadJobs(t, a, jobsBefore, "thr-6265-2a"); len(got) != 0 {
+			t.Fatalf("6265.2: safety release woke thr-6265-2a via sPrev while working issB: %v", got)
+		}
+
+		// 4. Request decision asked by sOld (and by superseded sPrev) must NOT wake thr-6265-2a.
+		reqOld, _, err := a.s.CreateRequest(a.ctx, sOld, RequestInput{
+			Kind: RequestAction, Project: a.p.Key, Issue: issA.Key, Title: "Ask from sOld", Body: "ok?", Blocking: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqPrev, _, err := a.s.CreateRequest(a.ctx, sPrev, RequestInput{
+			Kind: RequestAction, Project: a.p.Key, Issue: issA.Key, Title: "Ask from sPrev", Body: "ok?", Blocking: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.DecideRequest(a.ctx, a.admin, reqOld.Ref, RequestDecision{Decision: "done", Note: "done old"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.DecideRequest(a.ctx, a.admin, reqPrev.Ref, RequestDecision{Decision: "done", Note: "done prev"}); err != nil {
+			t.Fatal(err)
+		}
+		a.s.retryOrphanedDecisions(a.ctx)
+		a.s.repostQueuedNews(a.ctx)
+		a.s.Wait()
+		if got := threadJobs(t, a, jobsBefore, "thr-6265-2a"); len(got) != 0 {
+			t.Fatalf("6265.2: request decision woke thr-6265-2a via sPrev while working issB: %v", got)
+		}
+
+		// 5. Once sCur ends and thr-6265-2a reconnects unbound, parked wakeups
+		// and waiting decisions deliver cleanly onto sFree.
+		endWake(t, a, sCur.Session)
+		a.setClock(a.clockNow().Add(time.Minute))
+		sFree := t3Session(t, a, "agy-6265-2-free", "/work/6265-2", "thr-6265-2a", 0)
+		a.s.rehomeThreadWakeups(a.ctx)
+		a.s.retryOrphanedDecisions(a.ctx)
+		a.s.Wait()
+		if got := threadJobs(t, a, jobsBefore, "thr-6265-2a"); len(got) == 0 {
+			t.Fatalf("6265.2: expected parked wakeups/decisions to deliver after thr-6265-2a became free")
+		}
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&boundSess); err != nil || boundSess != sFree.Session {
+			t.Fatalf("6265.2: stage session_id = %d (err=%v), want rebound to sFree=%d", boundSess, err, sFree.Session)
+		}
+	})
+
+	t.Run("current head left alone blocks fallback to older un-ended row", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		issA, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6265.2 LeftAlone"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowMS := a.clockNow().UnixMilli()
+
+		// Older un-ended row on thr-6265-2b (NOT left alone).
+		sPrev := t3Session(t, a, "agy-6265-2b-prev", "/work/6265-2b", "thr-6265-2b", issA.ID)
+		execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS-time.Hour.Milliseconds(), sPrev.Session)
+
+		// Register PR merge subscription and a request on sPrev before sCur arrives.
+		attachTestRepo(t, a.env, a.p, "me/app")
+		execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at) VALUES ((SELECT min(id) FROM forges), 'me/app', 6265, 'u', 'open', 't', 1, 1)`)
+		var prID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 6265`).Scan(&prID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.SubscribePRMerge(a.ctx, sPrev, prID, PRMergeNotifyInput{Note: "wake on merge"}); err != nil {
+			t.Fatalf("SubscribePRMerge: %v", err)
+		}
+		reqPrev, _, err := a.s.CreateRequest(a.ctx, sPrev, RequestInput{
+			Kind: RequestAction, Project: a.p.Key, Issue: issA.Key, Title: "Ask before left-alone", Body: "ok?", Blocking: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Newer current head on thr-6265-2b marked left_alone (/wp stop).
+		sCur := t3Session(t, a, "agy-6265-2b-cur", "/work/6265-2b", "thr-6265-2b", issA.ID)
+		execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ?, left_alone_at = ? WHERE id = ?`, nowMS, nowMS, sCur.Session)
+
+		if got, err := a.s.findLiveSessionForT3Thread(a.ctx, a.admin.ID(), "thr-6265-2b"); err != nil || got != 0 {
+			t.Fatalf("6265.2: findLiveSessionForT3Thread = (%d, %v), want (0, nil) while head left alone", got, err)
+		}
+		if live, err := a.s.liveSessionsForIssue(a.ctx, issA.ID, a.p.ID, a.admin.ID()); err != nil || len(live) != 0 {
+			t.Fatalf("6265.2: liveSessionsForIssue = (%v, %v), want empty while head left alone", live, err)
+		}
+
+		jobsBefore := len(a.jobs)
+		// PR merges while head sCur is left alone: must stay waiting and send 0 jobs.
+		execWake(t, a, `UPDATE pull_requests SET state = 'merged', merge_sha = 'abc6265' WHERE id = ?`, prID)
+		a.s.onPRMergeNotify(a.ctx, &Event{Kind: evPRStateEnded, Private: true, Data: map[string]any{"pr_id": prID, "state": "merged", "merge_sha": "abc6265"}})
+		a.s.retryPendingPRMergeSubscriptions(a.ctx)
+		// Request decided while head sCur is left alone: must send 0 jobs and not flag sPrev in pulse.
+		if _, err := a.s.DecideRequest(a.ctx, a.admin, reqPrev.Ref, RequestDecision{Decision: "done", Note: "done left-alone"}); err != nil {
+			t.Fatal(err)
+		}
+		a.s.retryOrphanedDecisions(a.ctx)
+		a.s.postToSession(a.ctx, sPrev.Session, true)
+		a.s.repostQueuedNews(a.ctx)
+		a.s.Wait()
+
+		if got := threadJobs(t, a, jobsBefore, "thr-6265-2b"); len(got) != 0 {
+			t.Fatalf("6265.2: left-alone thr-6265-2b was woken via older un-ended sPrev: %v", got)
+		}
+		var subState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ?`, prID).Scan(&subState); err != nil || subState != PRMergeSubWaiting {
+			t.Fatalf("6265.2: PR merge subscription state = %q (err=%v), want %q while head left alone", subState, err, PRMergeSubWaiting)
+		}
+		if pending := a.s.pendingSessionsForMachine(a.ctx, sPrev, "box", []string{"agy-6265-2b-prev", "agy-6265-2b-cur"}, false); len(pending) != 0 {
+			t.Fatalf("6265.2: pendingSessionsForMachine flagged superseded/left-alone sessions: %v", pending)
+		}
+
+		// Clearing left_alone_at on sCur (/wp continue) delivers both PR merge and request decision to sCur.
+		execWake(t, a, `UPDATE agent_sessions SET left_alone_at = NULL WHERE id = ?`, sCur.Session)
+		a.s.retryPendingPRMergeSubscriptions(a.ctx)
+		a.s.retryOrphanedDecisions(a.ctx)
+		a.s.Wait()
+
+		if got := threadJobs(t, a, jobsBefore, "thr-6265-2b"); len(got) < 2 {
+			t.Fatalf("6265.2: expected PR merge and decision jobs after /wp continue on sCur, got %v", got)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ?`, prID).Scan(&subState); err != nil || subState != PRMergeSubNotified {
+			t.Fatalf("6265.2: PR merge subscription state = %q (err=%v), want %q after /wp continue", subState, err, PRMergeSubNotified)
+		}
+	})
+}

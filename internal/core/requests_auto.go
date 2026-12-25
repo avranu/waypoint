@@ -444,10 +444,11 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 			return true
 		}
 		// Only hand off to a successor session when the asking session is
-		// explicitly ended (or gone); a non-ended session that is merely idle
-		// >24h or marked leave-alone keeps delivered_at NULL so its own hooks
-		// deliver the decision when it resumes (Audit 5842.4).
-		if !st.ended {
+		// explicitly ended (or gone), or is an un-ended superseded T3 session
+		// that was NOT explicitly marked leave-alone; an active non-superseded
+		// session or an open leave-alone session keeps delivered_at NULL so its
+		// own hooks/resume handle delivery (Audit 5842.4, Audit 6265.2).
+		if !st.ended && (st.leftAlone || !st.superseded) {
 			return true
 		}
 	}

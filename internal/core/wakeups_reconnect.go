@@ -73,8 +73,10 @@ func (w *wakeTargetSet) addParked(sid int64, st sessionWakeState) {
 
 func (w *wakeTargetSet) finalize(parkLimit int) (live, parked []int64) {
 	slices.SortFunc(w.parkedCands, func(a, b wakeTargetCandidate) int {
-		if a.st.ended != b.st.ended {
-			if !a.st.ended {
+		aEndedOrSup := a.st.ended || a.st.superseded
+		bEndedOrSup := b.st.ended || b.st.superseded
+		if aEndedOrSup != bEndedOrSup {
+			if !aEndedOrSup {
 				return -1
 			}
 			return 1
@@ -164,11 +166,11 @@ func (s *Service) waitingSessionsForIssue(ctx context.Context, issueID, projectI
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id, t3_thread_id, machine, cwd, ended_at, state FROM agent_sessions
 		WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND (? = 0 OR user_id = ?)
 		  AND (
-			(t3_thread_id != '' AND last_seen_at > ? AND (ended_at IS NOT NULL OR state = ? OR left_alone_at IS NOT NULL))
+			(t3_thread_id != '' AND last_seen_at > ? AND (ended_at IS NOT NULL OR state = ? OR left_alone_at IS NOT NULL OR NOT `+isCurrentT3ThreadHeadAgentSessionsSQL+`))
 			OR (t3_thread_id = '' AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND (left_alone_at IS NOT NULL OR last_seen_at <= ?))
 			OR (t3_thread_id = '' AND (ended_at IS NOT NULL OR state = ?) AND cwd != '' AND ended_at > ?)
 		  )
-		ORDER BY CASE WHEN ended_at IS NULL AND state != ? THEN 0 ELSE 1 END,
+		ORDER BY CASE WHEN ended_at IS NULL AND state != ? AND `+isCurrentT3ThreadHeadAgentSessionsSQL+` THEN 0 ELSE 1 END,
 		         CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END,
 		         last_seen_at DESC, id DESC`,
 		issueID, onlyUserID, onlyUserID,
@@ -377,7 +379,7 @@ func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage Struct
 		s.log.WarnContext(ctx, "structured stage: read session to keep a message for", "stage", stage.ID, "session", sid, "err", err)
 		return false
 	}
-	if !st.ended || (st.t3Thread == "" && !st.worktreeRestartable(s.nowMS())) {
+	if (!st.ended && !st.superseded) || (st.t3Thread == "" && !st.worktreeRestartable(s.nowMS())) {
 		return true
 	}
 	ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
@@ -466,9 +468,10 @@ func (s *Service) rehomeThreadWakeups(ctx context.Context) {
 		FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.id > ? AND m.state = 'queued' AND m.passive = 0 AND m.created_at > ?
 		  AND (m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%')
-		  AND x.t3_thread_id != '' AND (x.ended_at IS NOT NULL OR x.state = ?)
+		  AND x.t3_thread_id != '' AND (x.ended_at IS NOT NULL OR x.state = ? OR (x.left_alone_at IS NULL AND NOT `+isCurrentT3ThreadHeadXSQL+`))
 		  AND EXISTS (SELECT 1 FROM agent_sessions y WHERE y.user_id = x.user_id AND y.t3_thread_id = x.t3_thread_id
-			AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL AND y.last_seen_at > ?)
+			AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL AND y.last_seen_at > ?
+			AND `+isCurrentT3ThreadHeadYSQL+`)
 		ORDER BY m.id LIMIT ?`, startAfter, cutoff, SessionEnded, SessionEnded, cutoff, threadWakeupBatchMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "move thread wakeups: query", "err", err)
@@ -822,9 +825,10 @@ func (s *Service) retryOrphanedDecisions(ctx context.Context) {
 		  AND r.followup != 'never' AND r.decision NOT IN ('auto', 'session')
 		  AND (r.kind != 'permission' OR r.blocking = 1)
 		  AND r.state IN ('`+strings.Join(decidedStates, "','")+`')
-		  AND (x.id IS NULL OR x.ended_at IS NOT NULL OR x.state = ?)
+		  AND (x.id IS NULL OR x.ended_at IS NOT NULL OR x.state = ? OR (x.t3_thread_id != '' AND x.left_alone_at IS NULL AND NOT `+isCurrentT3ThreadHeadXSQL+`))
 		  AND EXISTS (SELECT 1 FROM agent_sessions y WHERE y.user_id = r.user_id
 			AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL
+			AND `+isCurrentT3ThreadHeadYSQL+`
 			AND ((y.t3_thread_id != '' AND y.last_seen_at > ?) OR (y.t3_thread_id = '' AND y.last_seen_at > ?))
 			AND (
 				(x.id IS NOT NULL AND x.t3_thread_id != '' AND y.t3_thread_id = x.t3_thread_id

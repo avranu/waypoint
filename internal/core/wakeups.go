@@ -329,6 +329,15 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		skip("its person stopped Waypoint in the session")
 		return false
 	}
+	if t3Thread != "" {
+		var headID int64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+			WHERE user_id = ? AND t3_thread_id = ? AND ended_at IS NULL AND state != ?
+			ORDER BY last_seen_at DESC, id DESC LIMIT 1`, user, t3Thread, SessionEnded).Scan(&headID); err != nil || (headID != 0 && headID != sessionID) {
+			skip("a newer session is active on this T3 thread")
+			return false
+		}
+	}
 	if !runnerOnline(ctx, s, user, machine) {
 		skip("no runner is online on " + machine)
 		return false
@@ -712,6 +721,7 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 	const eligibleSessionSQL = `x.ended_at IS NULL AND x.state != ?
 		AND ((x.t3_thread_id != '' AND x.last_seen_at > ?) OR x.last_seen_at > ?)
 		AND x.left_alone_at IS NULL
+		AND ` + isCurrentT3ThreadHeadXSQL + `
 		AND (
 			((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id != '')
