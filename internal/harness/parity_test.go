@@ -389,4 +389,22 @@ func TestOpenCodeCapabilitiesAndPermissionNormalization(t *testing.T) {
 	if !strings.Contains(enc, `"decision":"deny"`) || !strings.Contains(enc, `"reason":"bad prompt"`) {
 		t.Fatalf("encoded permission deny = %q", enc)
 	}
+
+	// 6121.1: Structured edit/patch/write/read_many_files preservation across harnesses.
+	_, multiIn := NormalizeTool("opencode", "multiedit", json.RawMessage(`{"edits":[{"filePath":"a.go","oldString":"old","newString":"SECRET"},{"filePath":"b.go","oldString":"del","newString":""}]}`))
+	if !strings.Contains(string(multiIn), `"new_string":"SECRET"`) || !strings.Contains(string(multiIn), `"new_string":""`) || !strings.Contains(string(multiIn), `"old_string":"del"`) {
+		t.Fatalf("opencode multiedit lost structured edits: %s", multiIn)
+	}
+	_, codexPatchIn := NormalizeTool("codex", "shell", json.RawMessage(`{"command":["apply_patch","*** Begin Patch\n*** Update File: safe.go\n@@\n-a\n+SECRET_PAYLOAD\n*** End Patch"]}`))
+	if !strings.Contains(string(codexPatchIn), `"edits"`) || !strings.Contains(string(codexPatchIn), `SECRET_PAYLOAD`) {
+		t.Fatalf("codex shell apply_patch lost patch diff: %s", codexPatchIn)
+	}
+	_, gemReadIn := NormalizeTool("gemini-cli", "read_many_files", json.RawMessage(`{"paths":["a.go","secret.key"]}`))
+	if !strings.Contains(string(gemReadIn), `"file_path":"a.go"`) || !strings.Contains(string(gemReadIn), `"secret.key"`) {
+		t.Fatalf("gemini read_many_files lost file_paths: %s", gemReadIn)
+	}
+	_, gemEditIn := NormalizeTool("gemini-cli", "replace", json.RawMessage(`{"file_path":"a.go","old_string":"x","new_string":""}`))
+	if !strings.Contains(string(gemEditIn), `"old_string":"x"`) || !strings.Contains(string(gemEditIn), `"new_string":""`) {
+		t.Fatalf("gemini replace lost old_string/new_string: %s", gemEditIn)
+	}
 }

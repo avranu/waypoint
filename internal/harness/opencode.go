@@ -302,9 +302,24 @@ func opencodePluginSource(exe string, noPrompts bool) string {
 // (~/.config/opencode/plugins/waypoint/index.js) using async child_process.execFile
 // and OpenCode v2's default { id, setup(ctx) } imperative hook API.
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const WP_EXE = %s;
 const NO_PROMPTS = %s;
+
+function hasPermissionClassifier() {
+  if (Object.prototype.hasOwnProperty.call(process.env, "WP_PERMISSION_CLASSIFIER")) {
+    return String(process.env.WP_PERMISSION_CLASSIFIER || "").trim() !== "";
+  }
+  try {
+    const home = homedir();
+    return Boolean(home) && existsSync(join(home, ".gemini", "config", "hooks", "pre_tool_guard.py"));
+  } catch (_) {
+    return false;
+  }
+}
 
 const pendingSystem = new Map();
 const toolCallCache = new Map();
@@ -337,12 +352,12 @@ function runWaypointHook(kind, payload, timeoutMs) {
   }
   const failClosed = () => {
     if (
-      (kind === "pre-tool" || kind === "permission") &&
-      (process.env.WAYPOINT_RUNNER_READ_ONLY === "1" || process.env.WAYPOINT_RUNNER_READ_JOB === "1")
+      (kind === "pre-tool" && process.env.WAYPOINT_RUNNER_READ_ONLY === "1") ||
+      (kind === "permission" && (process.env.WAYPOINT_RUNNER_READ_ONLY === "1" || process.env.WAYPOINT_RUNNER_READ_JOB === "1"))
     ) {
       return { decision: "deny", reason: "Waypoint read-only guard hook failed closed." };
     }
-    if (kind === "permission" && payload?.permission_effect === "allow" && process.env.WP_PERMISSION_CLASSIFIER !== "") {
+    if (kind === "permission" && payload?.permission_effect === "allow" && hasPermissionClassifier()) {
       return { decision: "ask" };
     }
     return {};
@@ -367,7 +382,7 @@ function runWaypointHook(kind, payload, timeoutMs) {
         }
         const trimmed = String(stdout || "").trim();
         if (!trimmed) {
-          done({});
+          done(failClosed());
           return;
         }
         try {

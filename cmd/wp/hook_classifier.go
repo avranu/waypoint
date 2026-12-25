@@ -50,7 +50,14 @@ type classifierReply struct {
 
 func (r classifierReply) normalized() (decision, reason string) {
 	if r.Decision != "" {
-		return r.Decision, r.Reason
+		switch r.Decision {
+		case "allow":
+			return "auto_approve", r.Reason
+		case "deny":
+			return "deny", r.Reason
+		default:
+			return r.Decision, r.Reason
+		}
 	}
 	if r.HookSpecificOutput != nil {
 		switch r.HookSpecificOutput.PermissionDecision {
@@ -199,7 +206,7 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 	filePaths := func() []string {
 		paths := strSlice("file_paths", "paths", "files")
 		if len(paths) == 0 {
-			if p := str("file_path", "filePath", "path", "AbsolutePath", "TargetFile"); p != "" {
+			if p := str("file_path", "filePath", "notebook_path", "NotebookPath", "path", "AbsolutePath", "TargetFile"); p != "" {
 				paths = []string{p}
 			}
 		}
@@ -268,16 +275,112 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		return calls
 
 	case harness.ToolEdit, harness.ToolMultiEdit, harness.ToolNotebookEdit:
+		lookupMapString := func(src map[string]any, keys ...string) (string, bool) {
+			for _, k := range keys {
+				if v, ok := src[k].(string); ok {
+					return v, true
+				}
+			}
+			return "", false
+		}
+		nonEmptyMapString := func(src map[string]any, keys ...string) string {
+			for _, k := range keys {
+				if v, ok := src[k].(string); ok && strings.TrimSpace(v) != "" {
+					return v
+				}
+			}
+			return ""
+		}
+		// Prefer structured per-edit payloads preserved by harness.NormalizeTool
+		// (or Claude/Antigravity multi-edit arrays) so multi-file patches,
+		// multiedits, and deletion edits carry their exact target + content.
+		// Any edit entry missing a path or change content fails safe to nil.
+		var rawEdits []any
+		for _, src := range []map[string]any{m, rawMap} {
+			if src == nil {
+				continue
+			}
+			for _, k := range []string{"edits", "Edits", "ReplacementChunks"} {
+				if list, ok := src[k].([]any); ok && len(list) > 0 {
+					rawEdits = list
+					break
+				}
+			}
+			if len(rawEdits) > 0 {
+				break
+			}
+		}
+		if len(rawEdits) > 0 {
+			topPath := str("file_path", "filePath", "notebook_path", "NotebookPath", "path", "TargetFile")
+			calls := make([]classifierToolCall, 0, len(rawEdits))
+			for _, item := range rawEdits {
+				em, ok := item.(map[string]any)
+				if !ok {
+					return nil
+				}
+				p := nonEmptyMapString(em, "file_path", "filePath", "path", "TargetFile")
+				if p == "" {
+					p = topPath
+				}
+				if p == "" {
+					return nil
+				}
+				args := map[string]any{"Path": p, "TargetFile": p}
+				if patchText := nonEmptyMapString(em, "patch", "patchText"); patchText != "" {
+					args["ReplacementContent"] = patchText
+				} else {
+					oldStr, hasOld := lookupMapString(em, "old_string", "oldString", "TargetContent", "Target")
+					newStr, hasNew := lookupMapString(em, "new_string", "newString", "ReplacementContent", "Replacement")
+					if !hasNew && (!hasOld || strings.TrimSpace(oldStr) == "") {
+						return nil
+					}
+					if hasOld {
+						args["TargetContent"] = oldStr
+					}
+					if hasNew {
+						args["ReplacementContent"] = newStr
+					}
+				}
+				calls = append(calls, classifierToolCall{
+					Name: "replace_file_content",
+					Args: args,
+				})
+			}
+			return calls
+		}
+
 		paths := filePaths()
 		if len(paths) == 0 {
 			return nil
 		}
-		replacement := str("new_string", "newString", "patchText", "patch", "input")
+		patchText := str("patch", "patchText")
+		oldStr, hasOld := lookupString("old_string", "oldString", "TargetContent", "Target")
+		newStr, hasNew := lookupString("new_string", "newString", "ReplacementContent", "Replacement", "new_source", "newSource")
+		if !hasNew && ev.ToolName == harness.ToolNotebookEdit {
+			newStr, hasNew = lookupString("content", "Content")
+		}
+		isNotebookDelete := ev.ToolName == harness.ToolNotebookEdit && strings.EqualFold(str("edit_mode", "editMode"), "delete")
+		// Require actual change content (diff, replacement text including explicit
+		// empty deletion with new_string/old_string, or notebook delete mode) so
+		// cache-miss or contentless edits fail safe to "ask" instead of being
+		// auto-approved unseen.
+		if patchText == "" && !hasNew && !isNotebookDelete {
+			return nil
+		}
 		calls := make([]classifierToolCall, 0, len(paths))
 		for _, p := range paths {
 			args := map[string]any{"Path": p, "TargetFile": p}
-			if replacement != "" {
-				args["ReplacementContent"] = replacement
+			if patchText != "" {
+				args["ReplacementContent"] = patchText
+			} else {
+				if hasOld {
+					args["TargetContent"] = oldStr
+				}
+				if hasNew {
+					args["ReplacementContent"] = newStr
+				} else if isNotebookDelete {
+					args["ReplacementContent"] = ""
+				}
 			}
 			calls = append(calls, classifierToolCall{
 				Name: "replace_file_content",
@@ -402,12 +505,9 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 // overall deadline). It returns a tri-state outcome:
 //   - ("deny", reason): any target denied (cancels remaining workers immediately)
 //   - ("auto_approve", ""): every target explicitly auto_approved
-//   - ("ask", ""): any target errored, timed out, returned ask/other, or calls was empty
+//   - ("ask", ""): scriptPath is empty, calls is empty, or any target errored, timed out, or returned ask/other
 func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, cwd, callID string, calls []classifierToolCall) (decision, reason string) {
-	if scriptPath == "" {
-		return "", ""
-	}
-	if len(calls) == 0 {
+	if strings.TrimSpace(scriptPath) == "" || len(calls) == 0 {
 		return "ask", ""
 	}
 	var workspaces []string

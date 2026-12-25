@@ -114,6 +114,36 @@ func hookRunCmd(c *cli, args []string) error {
 	return nil
 }
 
+// handleUnreadableHookInput handles oversized, unreadable, or invalid-JSON
+// hook payloads for KindPreTool and KindPermission:
+//  1. Read-only runner jobs fail closed with "deny".
+//  2. Unattended sessions run evalGuardUnreadable ("deny" + guard.log / metrics).
+//  3. Interactive KindPermission payloads always fail safe with explicit "ask"
+//     (never an empty decision that could leave an auto-allow effect untouched).
+func handleUnreadableHookInput(c *cli, adapter harness.Adapter, kind string, stdout io.Writer, why error) {
+	evName := harness.EventPreToolUse
+	roBlocked := os.Getenv(runnerReadOnlyEnv) != ""
+	if kind == harness.KindPermission {
+		evName = harness.EventPermission
+		roBlocked = isReadOnlyRunnerJob()
+	}
+	if roBlocked {
+		writeAdapterReply(stdout, adapter, harness.Reply{
+			Event:    evName,
+			Decision: "deny",
+			Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
+		})
+		return
+	}
+	rep, post := c.evalGuardUnreadable(why)
+	rep.Event = evName
+	if kind == harness.KindPermission && rep.Decision == "" {
+		rep.Decision = "ask"
+	}
+	writeAdapterReply(stdout, adapter, rep)
+	runPostWrite(post)
+}
+
 // hookRun decodes one wire hook payload using adapter, executes Waypoint's
 // harness-agnostic policy handlers for kind, routes advisory context according
 // to adapter.Caps(), and encodes the resulting Reply back to stdout.
@@ -129,36 +159,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if why == nil {
 				why = fmt.Errorf("it is over %d MB", maxBytes>>20)
 			}
-			evName := harness.EventPreToolUse
-			if kind == harness.KindPermission {
-				evName = harness.EventPermission
-			}
-			roBlocked := os.Getenv(runnerReadOnlyEnv) != ""
-			if kind == harness.KindPermission {
-				roBlocked = isReadOnlyRunnerJob()
-			}
-			if roBlocked {
-				writeAdapterReply(stdout, adapter, harness.Reply{
-					Event:    evName,
-					Decision: "deny",
-					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
-				})
-				return
-			}
-			if kind == harness.KindPermission {
-				rep := harness.Reply{Event: evName}
-				if resolvePermissionClassifier() != "" {
-					rep.Decision = "ask"
-				}
-				writeAdapterReply(stdout, adapter, rep)
-				return
-			}
-			rep, post := c.evalGuardUnreadable(why)
-			if rep.Event == "" {
-				rep.Event = harness.EventPreToolUse
-			}
-			writeAdapterReply(stdout, adapter, rep)
-			runPostWrite(post)
+			handleUnreadableHookInput(c, adapter, kind, stdout, why)
 			return
 		}
 		var emptyEv harness.Event
@@ -169,37 +170,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	ev, err := adapter.Decode(raw)
 	if err != nil {
 		if kind == harness.KindPreTool || kind == harness.KindPermission {
-			why := fmt.Errorf("it isn't JSON: %w", err)
-			evName := harness.EventPreToolUse
-			if kind == harness.KindPermission {
-				evName = harness.EventPermission
-			}
-			roBlocked := os.Getenv(runnerReadOnlyEnv) != ""
-			if kind == harness.KindPermission {
-				roBlocked = isReadOnlyRunnerJob()
-			}
-			if roBlocked {
-				writeAdapterReply(stdout, adapter, harness.Reply{
-					Event:    evName,
-					Decision: "deny",
-					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
-				})
-				return
-			}
-			if kind == harness.KindPermission {
-				rep := harness.Reply{Event: evName}
-				if resolvePermissionClassifier() != "" {
-					rep.Decision = "ask"
-				}
-				writeAdapterReply(stdout, adapter, rep)
-				return
-			}
-			rep, post := c.evalGuardUnreadable(why)
-			if rep.Event == "" {
-				rep.Event = harness.EventPreToolUse
-			}
-			writeAdapterReply(stdout, adapter, rep)
-			runPostWrite(post)
+			handleUnreadableHookInput(c, adapter, kind, stdout, fmt.Errorf("it isn't JSON: %w", err))
 			return
 		}
 		var emptyEv harness.Event

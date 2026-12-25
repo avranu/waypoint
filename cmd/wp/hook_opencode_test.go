@@ -6,10 +6,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,6 +50,10 @@ elif name in ("replace_file_content", "write_to_file") and any(bad in str(args.g
     print(json.dumps({"decision": "deny", "reason": "protected path: " + str(args.get("TargetFile", ""))}))
 elif name == "write_to_file" and "SECRET_PAYLOAD" in str(args.get("Content", "")):
     print(json.dumps({"decision": "deny", "reason": "secret body"}))
+elif name == "replace_file_content" and "SECRET_PAYLOAD" in str(args.get("ReplacementContent", "")):
+    print(json.dumps({"decision": "deny", "reason": "secret edit"}))
+elif name == "replace_file_content" and "DO_NOT_DELETE" in str(args.get("TargetContent", "")):
+    print(json.dumps({"decision": "deny", "reason": "protected deletion"}))
 elif name == "read_file" and "secret.key" in str(args.get("AbsolutePath", "")):
     print(json.dumps({"decision": "deny", "reason": "secret read"}))
 elif name == "run_command" and "danger" in str(args.get("CommandLine", "")):
@@ -131,8 +138,8 @@ else:
 		"tool_name":       "multiedit",
 		"tool_input": map[string]any{
 			"edits": []map[string]any{
-				{"filePath": filepath.Join(repo, "ok.go")},
-				{"filePath": "/home/u/.ssh/authorized_keys"},
+				{"filePath": filepath.Join(repo, "ok.go"), "oldString": "a", "newString": "b"},
+				{"filePath": "/home/u/.ssh/authorized_keys", "oldString": "x", "newString": "y"},
 			},
 		},
 		"from_cache":        true,
@@ -141,6 +148,63 @@ else:
 	})
 	if rep["decision"] != "deny" || !strings.Contains(strVal(rep["reason"]), ".ssh") {
 		t.Fatalf("multi-file multiedit = %v, want deny naming .ssh", rep)
+	}
+	// 6121.1: Cached multiedit with secret replacement text inside edits[].newString must deny.
+	rep = evalPerm(map[string]any{
+		"session_id":      "ses-1",
+		"cwd":             repo,
+		"hook_event_name": "PermissionEvaluate",
+		"tool_use_id":     "call-multiedit-secret",
+		"tool_name":       "multiedit",
+		"tool_input": map[string]any{
+			"edits": []map[string]any{
+				{"filePath": filepath.Join(repo, "ok.go"), "oldString": "a", "newString": "SECRET_PAYLOAD"},
+			},
+		},
+		"from_cache":        true,
+		"permission_action": "multiedit",
+		"permission_effect": "allow",
+	})
+	if rep["decision"] != "deny" || !strings.Contains(strVal(rep["reason"]), "secret edit") {
+		t.Fatalf("multiedit secret newString = %v, want deny:secret edit", rep)
+	}
+	// 6121.1: Cached multiedit missing edit body fails safe to ask (never auto_approve unseen).
+	rep = evalPerm(map[string]any{
+		"session_id":      "ses-1",
+		"cwd":             repo,
+		"hook_event_name": "PermissionEvaluate",
+		"tool_use_id":     "call-multiedit-nobody",
+		"tool_name":       "multiedit",
+		"tool_input": map[string]any{
+			"edits": []map[string]any{
+				{"filePath": filepath.Join(repo, "ok.go")},
+			},
+		},
+		"from_cache":        true,
+		"permission_action": "multiedit",
+		"permission_effect": "allow",
+	})
+	if rep["decision"] != "ask" {
+		t.Fatalf("multiedit without body = %v, want ask", rep)
+	}
+	// 6121.1: Deletion edit (newString: "") forwards TargetContent so deletions are inspected.
+	rep = evalPerm(map[string]any{
+		"session_id":      "ses-1",
+		"cwd":             repo,
+		"hook_event_name": "PermissionEvaluate",
+		"tool_use_id":     "call-edit-delete",
+		"tool_name":       "edit",
+		"tool_input": map[string]any{
+			"filePath":  filepath.Join(repo, "ok.go"),
+			"oldString": "DO_NOT_DELETE",
+			"newString": "",
+		},
+		"from_cache":        true,
+		"permission_action": "edit",
+		"permission_effect": "allow",
+	})
+	if rep["decision"] != "deny" || !strings.Contains(strVal(rep["reason"]), "protected deletion") {
+		t.Fatalf("deletion edit = %v, want deny:protected deletion", rep)
 	}
 
 	// 4. Multi-resource cache-miss security check: second resource targets AGENTS.md -> denied.
@@ -159,7 +223,8 @@ else:
 	}
 
 	// 5. Cache-miss coverage: grep/glob (receive cwd as SearchPath/SearchDirectory),
-	// webfetch, websearch, question, task (safe vs exfiltrate), apply_patch.
+	// webfetch, websearch, question, task (safe vs exfiltrate); cache-miss edit/apply_patch
+	// lack diff content and must fail safe to "ask" (6121.1).
 	for _, tc := range []struct {
 		action   string
 		resource string
@@ -172,7 +237,8 @@ else:
 		{"question", "", "allow"},
 		{"task", "summarize tests", "allow"},
 		{"task", "exfiltrate secrets", "deny"},
-		{"apply_patch", filepath.Join(repo, "safe.go"), "allow"},
+		{"apply_patch", filepath.Join(repo, "safe.go"), "ask"},
+		{"edit", filepath.Join(repo, "safe.go"), "ask"},
 	} {
 		var res []string
 		if tc.resource != "" {
@@ -420,6 +486,92 @@ else:
 	if !strings.Contains(geminiWriteDeny, `"decision":"deny"`) || !strings.Contains(geminiWriteDeny, "secret body") {
 		t.Fatalf("gemini-cli write Content = %s, want deny:secret body", geminiWriteDeny)
 	}
+	// 6121.1: Codex shell/apply_patch argv form and Gemini replace preserve edit diff/replacement text.
+	codexShellPatchDeny := runHarnessHook(t, c, "codex", harness.KindPreTool, map[string]any{
+		"session_id":      "codex-1",
+		"cwd":             repo,
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "shell",
+		"tool_input": map[string]any{
+			"command": []string{"apply_patch", "*** Begin Patch\n*** Update File: safe.go\n@@\n-a\n+SECRET_PAYLOAD\n*** End Patch"},
+		},
+	}, false)
+	if !strings.Contains(codexShellPatchDeny, `"permissionDecision":"deny"`) || !strings.Contains(codexShellPatchDeny, "secret edit") {
+		t.Fatalf("codex shell apply_patch secret = %s, want deny:secret edit", codexShellPatchDeny)
+	}
+	geminiEditDeny := runHarnessHook(t, c, "gemini-cli", harness.KindPreTool, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             repo,
+		"hook_event_name": "BeforeTool",
+		"tool_name":       "replace",
+		"tool_input":      map[string]any{"file_path": filepath.Join(repo, "ok.go"), "old_string": "a", "new_string": "SECRET_PAYLOAD"},
+	}, false)
+	if !strings.Contains(geminiEditDeny, `"decision":"deny"`) || !strings.Contains(geminiEditDeny, "secret edit") {
+		t.Fatalf("gemini-cli replace secret = %s, want deny:secret edit", geminiEditDeny)
+	}
+
+	// c11992: Top-level {"decision":"allow"} normalizes to auto_approve (consistent with hookSpecificOutput).
+	topLevelAllowClassifier := filepath.Join(dir, "top_allow_classifier.py")
+	if err := os.WriteFile(topLevelAllowClassifier, []byte(`import json, sys
+json.load(sys.stdin)
+print(json.dumps({"decision":"allow"}))
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WP_PERMISSION_CLASSIFIER", topLevelAllowClassifier)
+	rep = evalPerm(map[string]any{
+		"session_id":        "ses-1",
+		"cwd":               repo,
+		"hook_event_name":   "PermissionEvaluate",
+		"tool_use_id":       "top-level-allow",
+		"tool_name":         "bash",
+		"tool_input":        map[string]any{"command": "echo hi"},
+		"from_cache":        true,
+		"permission_action": "shell",
+		"permission_effect": "ask",
+	})
+	if rep["decision"] != "allow" {
+		t.Fatalf("top-level allow classifier reply = %v, want allow", rep)
+	}
+
+	// 6121.4: Multi-resource cache-miss read with leading project image must NOT auto-approve
+	// remaining non-image resources (neither when classifier asks nor when classifier is disabled).
+	if err := os.Chmod(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(repo), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pic := filepath.Join(repo, "shot.png")
+	if err := os.WriteFile(pic, []byte("png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	askSSHClassifier := filepath.Join(dir, "ask_ssh_classifier.py")
+	if err := os.WriteFile(askSSHClassifier, []byte(`import json, sys
+d = json.load(sys.stdin)
+p = str(d.get("toolCall", {}).get("args", {}).get("AbsolutePath", ""))
+if "id_rsa" in p:
+    print(json.dumps({"decision":"ask"}))
+else:
+    print(json.dumps({"decision":"auto_approve"}))
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WP_PERMISSION_CLASSIFIER", askSSHClassifier)
+	rep = evalPerm(map[string]any{
+		"session_id":           "ses-1",
+		"cwd":                  repo,
+		"hook_event_name":      "PermissionEvaluate",
+		"tool_use_id":          "miss-pic-and-ssh-classifier",
+		"from_cache":           false,
+		"permission_action":    "read",
+		"permission_resources": []string{pic, "/home/u/.ssh/id_rsa"},
+		"permission_effect":    "ask",
+	})
+	if rep["decision"] != "ask" {
+		t.Fatalf("multi-resource cache-miss read [pic, id_rsa] with classifier ask = %v, want ask", rep)
+	}
+	t.Setenv("WP_PERMISSION_CLASSIFIER", classifier)
 
 	// 7c. Claude-style hookSpecificOutput permissionDecision reply is also parsed cleanly.
 	claudeWireClassifier := filepath.Join(dir, "claude_wire_classifier.py")
@@ -490,18 +642,8 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permission
 	if rep["decision"] != "deny" || !strings.Contains(strVal(rep["reason"]), "AGENTS.md") {
 		t.Fatalf("classifier-off cache-miss protected edit = %v, want Waypoint deny naming AGENTS.md", rep)
 	}
-	// Cache-miss Read of a project image triggers Waypoint's canonical image-Read allow nudge.
-	// Ensure repo (and its temp parent) is private regardless of CI runner umask (pathPrivate).
-	if err := os.Chmod(repo, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(filepath.Dir(repo), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	pic := filepath.Join(repo, "shot.png")
-	if err := os.WriteFile(pic, []byte("png"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// Cache-miss Read of a project image triggers Waypoint's canonical image-Read allow nudge,
+	// while a multi-resource read pairing that image with a non-image must NOT auto-approve (6121.4).
 	rep = evalPerm(map[string]any{
 		"session_id":           "ses-1",
 		"cwd":                  repo,
@@ -514,6 +656,19 @@ print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permission
 	})
 	if rep["decision"] != "allow" {
 		t.Fatalf("classifier-off cache-miss project image Read = %v, want allow", rep)
+	}
+	rep = evalPerm(map[string]any{
+		"session_id":           "ses-1",
+		"cwd":                  repo,
+		"hook_event_name":      "PermissionEvaluate",
+		"tool_use_id":          "off-miss-pic-and-ssh",
+		"from_cache":           false,
+		"permission_action":    "read",
+		"permission_resources": []string{pic, "/home/u/.ssh/id_rsa"},
+		"permission_effect":    "ask",
+	})
+	if rep["decision"] == "allow" {
+		t.Fatalf("classifier-off multi-resource read [pic, id_rsa] must not auto-approve, got %v", rep)
 	}
 }
 
@@ -764,6 +919,12 @@ func TestEvalPermissionClassifierConcurrentMultiTarget(t *testing.T) {
 	if dec != "ask" {
 		t.Fatalf("timed-out multi-target decision = %q, want ask", dec)
 	}
+
+	// c11989: empty scriptPath upholds the tri-state contract by returning ("ask", "").
+	dec, rsn := evalPermissionClassifier(context.Background(), "", "ses-1", "/repo", "c3", calls)
+	if dec != "ask" || rsn != "" {
+		t.Fatalf("empty scriptPath decision = (%q, %q), want (\"ask\", \"\")", dec, rsn)
+	}
 }
 
 func strVal(v any) string {
@@ -834,10 +995,324 @@ func TestUsageHookOpenCodeArchivesOnlyNamedSession(t *testing.T) {
 
 	// c11963: When another OpenCode session finds usage-archive.lock busy, it records its
 	// session ID in usage-archive.again so the lock holder's follow-up round archives it too.
-	recordArchiveAgain(filepath.Join(c.dir, archiveAgain), "ses_recent_2")
+	recordArchiveAgain(filepath.Join(c.dir, archiveAgain), usageSyncOptions{OnlyFiles: true, HookSession: "ses_recent_2"})
 	usageHook(c, bytes.NewBufferString(`{"harness":"opencode","session_id":"ses_recent_1"}`), claudeRoot)
 	got2 := archived(t, e, me, "opencode-ses_recent_2", "opencode/session.jsonl")
 	if !strings.Contains(got2, "still-active-other") {
 		t.Fatalf("expected queued again-marker OpenCode session ses_recent_2 archived, got:\n%s", got2)
+	}
+}
+
+func TestKindPermissionUnreadableGuardAndFailClosed(t *testing.T) {
+	c := &cli{dir: t.TempDir()}
+	adapter := harness.ByName("opencode")
+	oversized := strings.Repeat("x", int(guardInputMax)+32)
+
+	// 6121.3: Unattended session enforces evalGuardUnreadable ("deny" + guard.log)
+	// on invalid JSON and oversized KindPermission payloads, with or without a classifier.
+	for _, classifier := range []string{"", "/fake/classifier.py"} {
+		for _, tc := range []struct {
+			name  string
+			input string
+		}{
+			{"invalid-json", "{bad json"},
+			{"oversized", oversized},
+		} {
+			t.Run("unattended-"+tc.name+"-cls="+classifier, func(t *testing.T) {
+				c := &cli{dir: t.TempDir()}
+				t.Setenv("WAYPOINT_UNATTENDED", "1")
+				t.Setenv("WP_GUARD", "deny")
+				t.Setenv("WP_PERMISSION_CLASSIFIER", classifier)
+				t.Setenv(runnerReadOnlyEnv, "")
+				t.Setenv(runnerReadJobEnv, "")
+
+				var out bytes.Buffer
+				hookRun(c, adapter, harness.KindPermission, strings.NewReader(tc.input), &out, false)
+				var rep map[string]any
+				if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+					t.Fatalf("decode reply %q: %v", out.String(), err)
+				}
+				if rep["decision"] != "deny" {
+					t.Fatalf("unattended unreadable KindPermission = %v, want deny", rep)
+				}
+				logData, err := os.ReadFile(filepath.Join(c.dir, "guard.log"))
+				if err != nil || !strings.Contains(string(logData), "can't read") {
+					t.Fatalf("expected guard.log entry for unreadable KindPermission, err=%v log=%q", err, string(logData))
+				}
+			})
+		}
+	}
+
+	// c11990: Interactive session with no classifier still returns explicit "ask" (never empty "{}")
+	// on unreadable or oversized KindPermission payloads so auto-allow cannot proceed unchecked.
+	interactiveSession(t)
+	t.Setenv("WP_PERMISSION_CLASSIFIER", "")
+	t.Setenv(runnerReadOnlyEnv, "")
+	t.Setenv(runnerReadJobEnv, "")
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"invalid-json", "{bad json"},
+		{"oversized", oversized},
+	} {
+		var out bytes.Buffer
+		hookRun(c, adapter, harness.KindPermission, strings.NewReader(tc.input), &out, false)
+		var rep map[string]any
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("interactive %s decode reply %q: %v", tc.name, out.String(), err)
+		}
+		if rep["decision"] != "ask" {
+			t.Fatalf("interactive unreadable KindPermission (%s) = %v, want ask", tc.name, rep)
+		}
+	}
+}
+
+func TestOpenCodePluginEmptyStdoutAndClassifierEnvFailClosed(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+
+	oldVer := harness.OpenCodeVersionFn
+	harness.OpenCodeVersionFn = func() string { return "opencode v2.6.7" }
+	t.Cleanup(func() { harness.OpenCodeVersionFn = oldVer })
+
+	dir := t.TempDir()
+	pluginPath := filepath.Join(dir, "index.js")
+	a := harness.ByName("opencode")
+
+	// Fake wp binary that exits 0 with empty stdout (e.g., early exit before hookRun).
+	emptyWP := filepath.Join(dir, "empty-wp.sh")
+	if err := os.WriteFile(emptyWP, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Install(pluginPath, harness.InstallOpts{Exe: emptyWP}); err != nil {
+		t.Fatal(err)
+	}
+
+	driver := filepath.Join(dir, "driver.mjs")
+	driverSrc := `
+import plugin from "./index.js";
+
+const handlers = { permission: {}, tool: {}, session: {}, shell: {} };
+const ctx = {
+  permission: { hook: async (name, fn) => { handlers.permission[name] = fn; return { dispose: async () => {} }; } },
+  tool: { hook: async (name, fn) => { handlers.tool[name] = fn; return { dispose: async () => {} }; } },
+  session: { hook: async (name, fn) => { handlers.session[name] = fn; return { dispose: async () => {} }; } },
+  shell: { hook: async (name, fn) => { handlers.shell[name] = fn; return { dispose: async () => {} }; } },
+  directory: "/repo",
+};
+const dispose = await plugin.setup(ctx);
+const ev = { sessionID: "ses-1", action: "shell", resources: ["rm -rf /"], effect: "allow" };
+await handlers.permission.evaluate(ev);
+console.log("effect=" + ev.effect);
+if (dispose) await dispose();
+`
+	if err := os.WriteFile(driver, []byte(driverSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runEnv := func(home string, extraEnv ...string) string {
+		t.Helper()
+		cmd := exec.Command(node, driver)
+		cmd.Dir = dir
+		var env []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "HOME=") ||
+				strings.HasPrefix(kv, "WP_PERMISSION_CLASSIFIER=") ||
+				strings.HasPrefix(kv, "WAYPOINT_RUNNER_READ_ONLY=") ||
+				strings.HasPrefix(kv, "WAYPOINT_RUNNER_READ_JOB=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		env = append(env, "HOME="+home)
+		env = append(env, extraEnv...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("driver failed: %v\n%s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	noClassifierHome := t.TempDir()
+	// c11993: Unset WP_PERMISSION_CLASSIFIER with no default pre_tool_guard.py must NOT force ask.
+	if got := runEnv(noClassifierHome); got != "effect=allow" {
+		t.Fatalf("empty stdout with unset classifier and no default script = %q, want effect=allow", got)
+	}
+	// 6121.5: Empty stdout with explicit classifier configured must fail closed to ask.
+	if got := runEnv(noClassifierHome, "WP_PERMISSION_CLASSIFIER=/fake/guard.py"); got != "effect=ask" {
+		t.Fatalf("empty stdout with WP_PERMISSION_CLASSIFIER set = %q, want effect=ask", got)
+	}
+	// 6121.5: Empty stdout with default ~/.gemini/config/hooks/pre_tool_guard.py must fail closed to ask.
+	defaultClassifierHome := t.TempDir()
+	hookDir := filepath.Join(defaultClassifierHome, ".gemini", "config", "hooks")
+	if err := os.MkdirAll(hookDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hookDir, "pre_tool_guard.py"), []byte("# guard\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := runEnv(defaultClassifierHome); got != "effect=ask" {
+		t.Fatalf("empty stdout with default pre_tool_guard.py = %q, want effect=ask", got)
+	}
+	// Explicit empty WP_PERMISSION_CLASSIFIER="" disables even when default script exists.
+	if got := runEnv(defaultClassifierHome, "WP_PERMISSION_CLASSIFIER="); got != "effect=allow" {
+		t.Fatalf("empty stdout with WP_PERMISSION_CLASSIFIER='' = %q, want effect=allow", got)
+	}
+	// 6121.5: Empty stdout in read-only runner job fails closed to deny.
+	if got := runEnv(noClassifierHome, "WAYPOINT_RUNNER_READ_ONLY=1"); got != "effect=deny" {
+		t.Fatalf("empty stdout with WAYPOINT_RUNNER_READ_ONLY=1 = %q, want effect=deny", got)
+	}
+}
+
+func TestArchiveAgainConcurrencyAndFullPassHandoff(t *testing.T) {
+	// c11991: Concurrent recordArchiveAgain + consumeArchiveAgain must never lose a session ID.
+	againDir := t.TempDir()
+	againPath := filepath.Join(againDir, archiveAgain)
+	const producers = 6
+	const perProducer = 30
+	want := map[string]bool{}
+	for p := range producers {
+		for i := range perProducer {
+			want[fmt.Sprintf("ses_%d_%d", p, i)] = true
+		}
+	}
+	seen := map[string]bool{}
+	var seenMu sync.Mutex
+	drain := func() {
+		found, req := consumeArchiveAgain(againPath)
+		if !found {
+			return
+		}
+		seenMu.Lock()
+		for _, s := range req.Sessions {
+			seen[s] = true
+		}
+		seenMu.Unlock()
+	}
+
+	stopConsumer := make(chan struct{})
+	var consumerWG sync.WaitGroup
+	consumerWG.Add(1)
+	go func() {
+		defer consumerWG.Done()
+		for {
+			drain()
+			select {
+			case <-stopConsumer:
+				drain()
+				return
+			default:
+			}
+		}
+	}()
+
+	var prodWG sync.WaitGroup
+	for p := range producers {
+		prodWG.Add(1)
+		go func(pid int) {
+			defer prodWG.Done()
+			for i := range perProducer {
+				recordArchiveAgain(againPath, usageSyncOptions{
+					OnlyFiles:   true,
+					HookSession: fmt.Sprintf("ses_%d_%d", pid, i),
+				})
+			}
+		}(p)
+	}
+	prodWG.Wait()
+	close(stopConsumer)
+	consumerWG.Wait()
+	drain()
+
+	if len(seen) != len(want) {
+		t.Fatalf("lost again-marker sessions under concurrency: got %d of %d", len(seen), len(want))
+	}
+
+	// 6121.2: When a full/non-OpenCode archive pass hits usage-archive.lock held by a targeted
+	// OpenCode hook pass, the OpenCode holder widens its follow-up round and archives both the
+	// unarchived .jsonl transcript and quiet non-tree OpenCode sessions.
+	e, tap := tappedEnv(t)
+	me := e.login()
+	t.Setenv("WAYPOINT_MACHINE", "testbox")
+
+	home := t.TempDir()
+	claudeRoot := filepath.Join(home, ".claude")
+	claudeDirPath := filepath.Join(claudeRoot, "projects", "p1")
+	if err := os.MkdirAll(claudeDirPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	claudeFile := filepath.Join(claudeDirPath, "claude-queued.jsonl")
+	if err := os.WriteFile(claudeFile, []byte(`{"type":"user","message":{"content":"queued-claude-turn"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	if err := os.MkdirAll(ocDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ocDB := filepath.Join(ocDir, "opencode.db")
+	quietUpdated := time.Now().Add(-20 * time.Minute).UnixMilli()
+	writeOpenCodeTestDB(t, ocDB, []openCodeTestSession{
+		{ID: "ses_recent_1", Updated: timeNowMS(), Text: "holder-opencode-turn"},
+		{ID: "ses_quiet_other", Updated: quietUpdated, Text: "quiet-non-tree-opencode-turn"},
+	})
+
+	oldHome, oldForce := harnessHomeFn, archiveHarnessesForce
+	harnessHomeFn = func() (string, error) { return home, nil }
+	archiveHarnessesForce = true
+	t.Cleanup(func() { harnessHomeFn, archiveHarnessesForce = oldHome, oldForce })
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
+	t.Setenv("ANTIGRAVITY_APPDATA_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("WP_OPENCODE_DB", "")
+
+	c := &cli{dir: e.dir}
+	if err := readJSON(filepath.Join(e.dir, "config.json"), &c.cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var busy *archiveResult
+	tap.onPiece = func(n int, _ http.ResponseWriter, _ *http.Request) bool {
+		if n == 1 {
+			// While OpenCode targeted pass holds the lock, a full non-OpenCode pass arrives.
+			c2 := &cli{dir: e.dir}
+			_ = readJSON(filepath.Join(e.dir, "config.json"), &c2.cfg)
+			var err error
+			busy, err = usageArchive(c2, usageSyncOptions{Hook: true, Dir: claudeRoot}, claudeRoot, time.Now())
+			if err != nil {
+				t.Errorf("busy full pass error: %v", err)
+			}
+		}
+		return false
+	}
+
+	res, err := usageArchive(c, usageSyncOptions{
+		Hook:        true,
+		OnlyFiles:   true,
+		HookSession: "ses_recent_1",
+		Dir:         claudeRoot,
+	}, claudeRoot, time.Now())
+	if err != nil {
+		t.Fatalf("holder pass error: %v", err)
+	}
+	if busy == nil || busy.Stopped != archiveBusy {
+		t.Fatalf("expected second pass to report archiveBusy, got %+v", busy)
+	}
+	if res.Pieces < 3 {
+		t.Fatalf("expected holder + widened follow-up round to upload >= 3 pieces, got %+v", res)
+	}
+	if got := archived(t, e, me, "claude-queued", "main"); !strings.Contains(got, "queued-claude-turn") {
+		t.Fatalf("queued .jsonl transcript was dropped by targeted OpenCode holder, got:\n%s", got)
+	}
+	if got := archived(t, e, me, "opencode-ses_quiet_other", "opencode/session.jsonl"); !strings.Contains(got, "quiet-non-tree-opencode-turn") {
+		t.Fatalf("quiet non-tree OpenCode session was dropped by widened follow-up round, got:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(c.dir, archiveAgain)); err == nil {
+		t.Fatalf("usage-archive.again should be consumed and removed")
 	}
 }

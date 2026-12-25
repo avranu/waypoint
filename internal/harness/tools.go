@@ -72,7 +72,7 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 		if m != nil {
 			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
 				out := map[string]any{"file_path": p}
-				if c, ok := m["content"].(string); ok {
+				if c, ok := lookupString(m, "content", "Content", "CodeContent", "text"); ok {
 					out["content"] = c
 				}
 				return "Write", marshalToolInput(out)
@@ -85,16 +85,38 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 		}
 		if m != nil {
 			var paths []string
-			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
-				paths = appendUniquePaths(paths, p)
+			topPath := firstString(m, "filePath", "file_path", "path")
+			if topPath != "" {
+				paths = appendUniquePaths(paths, topPath)
 			}
-			if edits, ok := m["edits"].([]any); ok {
-				for _, item := range edits {
-					if em, ok := item.(map[string]any); ok {
-						if ep := firstString(em, "filePath", "file_path", "path"); ep != "" {
-							paths = appendUniquePaths(paths, ep)
-						}
+			var normEdits []map[string]any
+			if rawEdits, ok := m["edits"].([]any); ok {
+				for _, item := range rawEdits {
+					em, ok := item.(map[string]any)
+					if !ok {
+						// Preserve malformed entries as empty maps so downstream
+						// classifiers see an incomplete edit and fail safe to "ask".
+						normEdits = append(normEdits, map[string]any{})
+						continue
 					}
+					ep := firstString(em, "filePath", "file_path", "path")
+					if ep == "" {
+						ep = topPath
+					}
+					if ep != "" {
+						paths = appendUniquePaths(paths, ep)
+					}
+					ne := map[string]any{}
+					if ep != "" {
+						ne["file_path"] = ep
+					}
+					if oldStr, ok := lookupString(em, "oldString", "old_string", "TargetContent", "target_content"); ok {
+						ne["old_string"] = oldStr
+					}
+					if newStr, ok := lookupString(em, "newString", "new_string", "ReplacementContent", "replacement_content"); ok {
+						ne["new_string"] = newStr
+					}
+					normEdits = append(normEdits, ne)
 				}
 			}
 			if len(paths) > 0 {
@@ -102,14 +124,13 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 				if len(paths) > 1 {
 					out["file_paths"] = paths
 				}
-				if oldStr, ok := m["oldString"].(string); ok {
-					out["old_string"] = oldStr
-				} else if oldStr, ok := m["old_string"].(string); ok {
+				if len(normEdits) > 0 {
+					out["edits"] = normEdits
+				}
+				if oldStr, ok := lookupString(m, "oldString", "old_string"); ok {
 					out["old_string"] = oldStr
 				}
-				if newStr, ok := m["newString"].(string); ok {
-					out["new_string"] = newStr
-				} else if newStr, ok := m["new_string"].(string); ok {
+				if newStr, ok := lookupString(m, "newString", "new_string"); ok {
 					out["new_string"] = newStr
 				}
 				return ToolEdit, marshalToolInput(out)
@@ -258,6 +279,18 @@ func firstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
+// lookupString returns the first present string value for keys, including an
+// explicit empty string "", so callers can distinguish explicit deletion or
+// empty content from an absent field.
+func lookupString(m map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok {
+			return s, true
+		}
+	}
+	return "", false
+}
+
 func firstInt(m map[string]any, keys ...string) (int, bool) {
 	for _, k := range keys {
 		if f, ok := m[k].(float64); ok {
@@ -339,17 +372,64 @@ func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, 
 			out["notebook_path"] = p
 			out["file_path"] = p
 		}
+		if src, ok := lookupString(args, "new_source", "newSource", "ReplacementContent", "new_string", "content"); ok {
+			out["new_source"] = src
+		}
+		if mode := firstString(args, "edit_mode", "editMode"); mode != "" {
+			out["edit_mode"] = mode
+		}
 		return ToolNotebookEdit, marshalCanonical(out, rawArgs)
 	case "edit_file", "replace_file_content", "multi_replace_file_content":
 		out := map[string]any{}
-		if p := firstString(args, "Path", "TargetFile", "file_path", "path"); p != "" {
-			out["file_path"] = p
+		topPath := firstString(args, "Path", "TargetFile", "file_path", "path")
+		if topPath != "" {
+			out["file_path"] = topPath
+		}
+		if oldStr, ok := lookupString(args, "TargetContent", "Target", "old_string", "oldString"); ok {
+			out["old_string"] = oldStr
+		}
+		if newStr, ok := lookupString(args, "ReplacementContent", "Replacement", "new_string", "newString"); ok {
+			out["new_string"] = newStr
+		}
+		for _, k := range []string{"ReplacementChunks", "Edits", "edits"} {
+			rawChunks, ok := args[k].([]any)
+			if !ok || len(rawChunks) == 0 {
+				continue
+			}
+			normEdits := make([]map[string]any, 0, len(rawChunks))
+			for _, item := range rawChunks {
+				cm, ok := item.(map[string]any)
+				if !ok {
+					normEdits = append(normEdits, map[string]any{})
+					continue
+				}
+				ne := map[string]any{}
+				if ep := firstString(cm, "Path", "TargetFile", "file_path", "filePath", "path"); ep != "" {
+					ne["file_path"] = ep
+				} else if topPath != "" {
+					ne["file_path"] = topPath
+				}
+				if oldStr, ok := lookupString(cm, "TargetContent", "Target", "old_string", "oldString"); ok {
+					ne["old_string"] = oldStr
+				}
+				if newStr, ok := lookupString(cm, "ReplacementContent", "Replacement", "new_string", "newString"); ok {
+					ne["new_string"] = newStr
+				}
+				normEdits = append(normEdits, ne)
+			}
+			if len(normEdits) > 0 {
+				out["edits"] = normEdits
+			}
+			break
 		}
 		return ToolEdit, marshalCanonical(out, rawArgs)
 	case "write_file", "write_to_file":
 		out := map[string]any{}
 		if p := firstString(args, "Path", "TargetFile", "file_path", "path"); p != "" {
 			out["file_path"] = p
+		}
+		if c, ok := lookupString(args, "CodeContent", "Content", "content", "text"); ok {
+			out["content"] = c
 		}
 		return ToolWrite, marshalCanonical(out, rawArgs)
 	case "invoke_subagent":
@@ -536,6 +616,28 @@ func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.
 		}
 		return ToolRead, marshalCanonical(out, rawArgs)
 	case "read_many_files":
+		if args != nil {
+			var paths []string
+			for _, k := range []string{"paths", "file_paths", "files"} {
+				if rawList, ok := args[k].([]any); ok {
+					for _, item := range rawList {
+						if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+							paths = appendUniquePaths(paths, s)
+						}
+					}
+					if len(paths) > 0 {
+						break
+					}
+				}
+			}
+			if len(paths) > 0 {
+				out := map[string]any{"file_path": paths[0]}
+				if len(paths) > 1 {
+					out["file_paths"] = paths
+				}
+				return ToolRead, marshalCanonical(out, rawArgs)
+			}
+		}
 		return ToolRead, rawArgs
 	case "grep_search", "search_file_content", "grep":
 		return ToolGrep, rawArgs
@@ -546,11 +648,20 @@ func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.
 		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
 			out["file_path"] = p
 		}
+		if c, ok := lookupString(args, "content", "Content", "CodeContent", "text"); ok {
+			out["content"] = c
+		}
 		return ToolWrite, marshalCanonical(out, rawArgs)
 	case "replace", "edit_file", "edit":
 		out := map[string]any{}
 		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
 			out["file_path"] = p
+		}
+		if oldStr, ok := lookupString(args, "old_string", "oldString", "TargetContent"); ok {
+			out["old_string"] = oldStr
+		}
+		if newStr, ok := lookupString(args, "new_string", "newString", "ReplacementContent"); ok {
+			out["new_string"] = newStr
 		}
 		return ToolEdit, marshalCanonical(out, rawArgs)
 	case "ask_user":
@@ -624,11 +735,20 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 		if p := firstString(args, "file_path", "path"); p != "" {
 			out["file_path"] = p
 		}
+		if c, ok := lookupString(args, "content", "Content", "CodeContent", "text"); ok {
+			out["content"] = c
+		}
 		return ToolWrite, marshalCanonical(out, rawArgs)
 	case "edit", "edit_file":
 		out := map[string]any{}
 		if p := firstString(args, "file_path", "path"); p != "" {
 			out["file_path"] = p
+		}
+		if oldStr, ok := lookupString(args, "old_string", "oldString", "TargetContent"); ok {
+			out["old_string"] = oldStr
+		}
+		if newStr, ok := lookupString(args, "new_string", "newString", "ReplacementContent"); ok {
+			out["new_string"] = newStr
 		}
 		return ToolEdit, marshalCanonical(out, rawArgs)
 	case "apply_patch":
@@ -669,18 +789,50 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 
 // codexPatchEdit is an Edit of the paths given and those patch names, the
 // relative ones under cwd when the call has one; with none, an Edit with no
-// path, which the guard refuses for another harness.
+// path, which the guard refuses for another harness. It preserves per-file
+// diff sections under "edits" so classifiers inspect the exact change text.
 func codexPatchEdit(patch string, paths []string, cwd string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	resolvePath := func(p string) string {
+		if cwd != "" && !path.IsAbs(p) {
+			return path.Join(cwd, p)
+		}
+		return p
+	}
+	diffs := ExtractPatchFileDiffs(patch)
 	paths = appendUniquePaths(paths, ExtractPatchPaths(patch)...)
 	for i, p := range paths {
-		if cwd != "" && !path.IsAbs(p) {
-			paths[i] = path.Join(cwd, p)
-		}
+		paths[i] = resolvePath(p)
 	}
 	if len(paths) == 0 {
 		return ToolEdit, json.RawMessage(`{}`)
 	}
-	return ToolEdit, marshalCanonical(map[string]any{"file_path": paths[0], "file_paths": paths}, rawArgs)
+	out := map[string]any{"file_path": paths[0], "file_paths": paths}
+	if len(diffs) > 0 {
+		edits := make([]map[string]any, 0, len(diffs))
+		covered := make(map[string]bool, len(diffs))
+		for _, d := range diffs {
+			rp := resolvePath(d.Path)
+			covered[rp] = true
+			edits = append(edits, map[string]any{
+				"file_path": rp,
+				"patch":     d.Diff,
+			})
+		}
+		if strings.TrimSpace(patch) != "" {
+			for _, p := range paths {
+				if !covered[p] {
+					edits = append(edits, map[string]any{
+						"file_path": p,
+						"patch":     patch,
+					})
+				}
+			}
+		}
+		out["edits"] = edits
+	} else if strings.TrimSpace(patch) != "" {
+		out["patch"] = patch
+	}
+	return ToolEdit, marshalCanonical(out, rawArgs)
 }
 
 // codexShellCommand is a Codex shell call's command as one shell string,
@@ -741,6 +893,115 @@ func shellQuote(s string) string {
 func IsApplyPatch(name string) bool {
 	b := path.Base(name)
 	return b == "apply_patch" || b == "applypatch"
+}
+
+// PatchFileDiff pairs one file path referenced by a patch with its extracted
+// diff section text.
+type PatchFileDiff struct {
+	Path string
+	Diff string
+}
+
+// ExtractPatchFileDiffs parses per-file diff sections from Codex's apply_patch
+// format (`*** Add File:`, `*** Update File:`, `*** Delete File:`, `*** Move to:`)
+// as well as standalone unified diffs (`--- a/...` / `+++ b/...`).
+func ExtractPatchFileDiffs(patch string) []PatchFileDiff {
+	lines := strings.Split(patch, "\n")
+	hasCodexEnvelope := false
+	for _, line := range lines {
+		if strings.TrimRight(line, " \t\r") == "*** Begin Patch" {
+			hasCodexEnvelope = true
+			break
+		}
+	}
+	cleanPatchPath := func(raw string) string {
+		p := strings.TrimSpace(raw)
+		p = strings.Trim(p, `"'`)
+		if p == "" || p == "/dev/null" {
+			return ""
+		}
+		return p
+	}
+	var out []PatchFileDiff
+	var curPaths []string
+	var curLines []string
+	flush := func() {
+		if len(curPaths) == 0 {
+			curLines = nil
+			return
+		}
+		diffText := strings.TrimRight(strings.Join(curLines, "\n"), "\n")
+		for _, p := range curPaths {
+			out = append(out, PatchFileDiff{Path: p, Diff: diffText})
+		}
+		curPaths = nil
+		curLines = nil
+	}
+	sectionPrefixes := []string{
+		"*** Add File:",
+		"*** Update File:",
+		"*** Delete File:",
+	}
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		clean := strings.TrimRight(line, " \t\r")
+		if clean == "*** Begin Patch" {
+			continue
+		}
+		if clean == "*** End Patch" {
+			flush()
+			continue
+		}
+		startedSection := false
+		for _, pref := range sectionPrefixes {
+			if rest, ok := strings.CutPrefix(clean, pref); ok {
+				flush()
+				if p := cleanPatchPath(rest); p != "" {
+					curPaths = []string{p}
+					curLines = []string{clean}
+				}
+				startedSection = true
+				break
+			}
+		}
+		if startedSection {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(clean, "*** Move to:"); ok {
+			if p := cleanPatchPath(rest); p != "" {
+				curPaths = appendUniquePaths(curPaths, p)
+			}
+			if len(curPaths) > 0 {
+				curLines = append(curLines, clean)
+			}
+			continue
+		}
+		if !hasCodexEnvelope && i+1 < len(lines) {
+			oldPath, ok1 := strings.CutPrefix(strings.TrimRight(line, "\r"), "--- ")
+			newPath, ok2 := strings.CutPrefix(strings.TrimRight(lines[i+1], "\r"), "+++ ")
+			if ok1 && ok2 {
+				flush()
+				var ps []string
+				if p := cleanPatchPath(unifiedDiffPath(oldPath, "a/")); p != "" {
+					ps = appendUniquePaths(ps, p)
+				}
+				if p := cleanPatchPath(unifiedDiffPath(newPath, "b/")); p != "" {
+					ps = appendUniquePaths(ps, p)
+				}
+				if len(ps) > 0 {
+					curPaths = ps
+					curLines = []string{strings.TrimRight(line, "\r"), strings.TrimRight(lines[i+1], "\r")}
+				}
+				i++
+				continue
+			}
+		}
+		if len(curPaths) > 0 {
+			curLines = append(curLines, strings.TrimRight(line, "\r"))
+		}
+	}
+	flush()
+	return out
 }
 
 // ExtractPatchPaths parses file paths referenced by Codex's apply_patch format
