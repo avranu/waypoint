@@ -370,7 +370,7 @@ export function LimitsForm({
         {field(
           'max_hourly_usd',
           'Hourly spend ($)',
-          'Pause when the last hour’s spend, at list price across all your sessions, reaches this.',
+          'Pause autopilot when the last hour’s Claude Code spend at list price reaches this (excludes flat-rate Antigravity, OpenCode, Codex, and Cursor sessions).',
           '1',
         )}
         {field(

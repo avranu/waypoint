@@ -351,7 +351,7 @@ export function Readings({ meter, limits }: { meter: AutopilotMeter; limits: Aut
         <Card
           icon={<Wallet />}
           title="Last hour"
-          tip="Spend at list price across all your sessions (Claude Code and Antigravity/Gemini) over the last 60 minutes"
+          tip="Claude Code spend at list price over the last 60 minutes (excludes flat-rate Antigravity, OpenCode, Codex, and Cursor sessions, which are governed by their own quota pools)"
         >
           <div className="mt-0.5 flex items-baseline gap-2">
             <Value>{usd(meter.hourly_usd)}</Value>

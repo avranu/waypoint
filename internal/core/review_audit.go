@@ -1676,17 +1676,22 @@ func (s *Service) claudeGateFor(ctx context.Context, st *stepRow) claudeGate {
 		s.log.WarnContext(ctx, "review round: read the Claude quota", "step", st.id, "err", err)
 		return claudeGate{}
 	}
-	now := s.now()
-	why, recheck := autopilotPaused(m, lim, now)
-	if why == "" || pauseReason(why) == PauseWeek {
-		return claudeGate{}
-	}
-	if !isRunawayPause(pauseReason(why)) && !quotaExhausted(m, why) && (recheck.IsZero() || recheck.Sub(now) <= maxReviewQuotaWait) {
-		return claudeGate{}
-	}
 	var x *AgentSession
 	if st.sessionID != 0 {
 		x = &AgentSession{ID: st.sessionID}
+	}
+	now := s.now()
+	why, recheck, runaway := s.reviewAutopilotPause(ctx, st, x, on, m, lim, now)
+	if why == "" && m.GuardHold != nil && m.GuardHold.Until.After(now) {
+		// Softly steer review audits off Claude while a Claude live guard hold
+		// is active, without hard-blocking manual wp ship reviews (WP-2850).
+		return claudeGate{why: guardPausePrefix + m.GuardHold.Reason, hard: false}
+	}
+	if why == "" || pauseReason(why) == PauseWeek {
+		return claudeGate{}
+	}
+	if !runaway && !quotaExhausted(m, why) && (recheck.IsZero() || recheck.Sub(now) <= maxReviewQuotaWait) {
+		return claudeGate{}
 	}
 	return claudeGate{why: why, hard: s.reviewPromptBlocked(ctx, st, x, on, m, why)}
 }
@@ -1717,7 +1722,7 @@ func (s *Service) sessionBlockedForOwnReview(ctx context.Context, st *stepRow, r
 		return false
 	}
 	now := s.now()
-	why, recheck := autopilotPaused(m, lim, now)
+	why, recheck, _ := s.reviewAutopilotPause(ctx, st, x, on, m, lim, now)
 	return s.reviewQuotaHold(ctx, st, x, on, m, why, recheck).long(now)
 }
 
