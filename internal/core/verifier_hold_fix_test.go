@@ -795,10 +795,12 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			// Outside the round, the exact same provenance error must still fail closed.
 			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = NULL WHERE pr_id = %d`, pr.ID))
 			be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET state = 'open' WHERE audit_id = %d AND ordinal = 1`, vid))
-			if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+			_, err = be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
 				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Disagree", Evidence: "guard.go:237",
-			}); err == nil {
-				t.Fatal("non-own-round rejection succeeded despite rejecterModel error")
+			})
+			var syntaxErr *json.SyntaxError
+			if !errors.As(err, &syntaxErr) || !strings.Contains(err.Error(), fmt.Sprintf("runner job %d's input", badJobID)) {
+				t.Fatalf("non-own-round rejection err = %v, want the runner job's input parse error", err)
 			}
 		})
 	})
