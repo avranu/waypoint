@@ -398,6 +398,10 @@ var hookExe = func() string {
 	return exe
 }
 
+// hookEvalSymlinks resolves symlinks for ephemeralHookExe (tests swap it to
+// exercise non-ephemeral symlink paths without writing outside t.TempDir()).
+var hookEvalSymlinks = filepath.EvalSymlinks
+
 // runningTests is set by TestMain in wp_test.go so isTestBinary also catches
 // renamed test binaries (e.g. `go test -c -o /tmp/runner`) without importing
 // package testing into the production binary.
@@ -515,7 +519,7 @@ func ephemeralHookExe(exe string) bool {
 			}
 		}
 	}
-	if resolved, err := filepath.EvalSymlinks(cand); err == nil && resolved != cand {
+	if resolved, err := hookEvalSymlinks(cand); err == nil && resolved != cand {
 		if throwawayBuild(resolved) || check(resolved) {
 			return true
 		}

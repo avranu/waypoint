@@ -378,4 +378,32 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "temporary/worktree hook binary (./wp)") {
 		t.Errorf("relative ./wp inside temp dir = %q, want temporary/worktree warning", got)
 	}
+
+	// Non-ephemeral symlink pointing into a temp directory must be flagged via
+	// hookEvalSymlinks / filepath.EvalSymlinks, both via PATH and directly.
+	symTarget := filepath.Join(t.TempDir(), "wp")
+	if err := os.WriteFile(symTarget, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realSymLink := filepath.Join(t.TempDir(), "wp-link")
+	if err := os.Symlink(symTarget, realSymLink); err != nil {
+		t.Fatal(err)
+	}
+	const nonEphemeralSym = "/opt/wp/bin/wp-link"
+	oldEval := hookEvalSymlinks
+	hookEvalSymlinks = func(p string) (string, error) {
+		if p == nonEphemeralSym {
+			return filepath.EvalSymlinks(realSymLink)
+		}
+		return filepath.EvalSymlinks(p)
+	}
+	t.Cleanup(func() { hookEvalSymlinks = oldEval })
+
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"wp hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hookLookPath = func(file string) (string, error) { return nonEphemeralSym, nil }
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "temporary/worktree hook binary (wp -> "+nonEphemeralSym+")") {
+		t.Errorf("bare wp resolving to symlinked temp binary = %q, want temporary/worktree warning", got)
+	}
 }

@@ -112,13 +112,6 @@ func readSettings(t *testing.T, path string) string {
 	return string(b)
 }
 
-func swapHookExe(t *testing.T, exe string) {
-	t.Helper()
-	old := hookExe
-	hookExe = func() string { return exe }
-	t.Cleanup(func() { hookExe = old })
-}
-
 // Hooks an older wp installed bring themselves up to date the next time
 // one runs: every hook of the current set, the binary that runs now, and
 // --no-prompts kept. Once a day at most, never in a file without our
@@ -242,26 +235,36 @@ func TestHooksRefreshThemselves(t *testing.T) {
 		t.Errorf("ephemeralHookExe missed relative non-symlink ./wp inside %q", relTmpDir)
 	}
 
-	// Symlink whose own path is not ephemeral (here a relative path "./wp-link")
+	// Symlink whose own absolute path is NOT ephemeral ("/opt/wp/bin/wp-link")
 	// but whose target lives in a temp directory must be detected via
-	// filepath.EvalSymlinks (WP-2795).
+	// hookEvalSymlinks / filepath.EvalSymlinks (WP-2795, 6143.9, 6174.3).
 	tmpTargetDir := t.TempDir()
 	targetBin := filepath.Join(tmpTargetDir, "wp")
 	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	linkDir := filepath.Join(t.TempDir(), "bin")
-	if err := os.MkdirAll(linkDir, 0o700); err != nil {
+	realLink := filepath.Join(t.TempDir(), "wp-link")
+	if err := os.Symlink(targetBin, realLink); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(targetBin, filepath.Join(linkDir, "wp-link")); err != nil {
-		t.Fatal(err)
+	const nonEphemeralLink = "/opt/wp/bin/wp-link"
+	const nonEphemeralReal = "/opt/wp/bin/wp-real"
+	oldEvalSymlinks := hookEvalSymlinks
+	hookEvalSymlinks = func(p string) (string, error) {
+		if p == nonEphemeralLink {
+			return filepath.EvalSymlinks(realLink)
+		}
+		return filepath.EvalSymlinks(p)
 	}
-	t.Chdir(linkDir)
-	if !ephemeralHookExe("./wp-link") {
-		t.Errorf("ephemeralHookExe missed symlink ./wp-link -> %q", targetBin)
+	t.Cleanup(func() { hookEvalSymlinks = oldEvalSymlinks })
+
+	if ephemeralHookExe(nonEphemeralReal) {
+		t.Errorf("ephemeralHookExe(%q) = true, want false for non-ephemeral path", nonEphemeralReal)
 	}
-	swapHookExe(t, "./wp-link")
+	if !ephemeralHookExe(nonEphemeralLink) {
+		t.Errorf("ephemeralHookExe missed non-ephemeral symlink %q -> %q", nonEphemeralLink, targetBin)
+	}
+	swapHookExe(t, nonEphemeralLink)
 	newCLIq().refreshHooks()
 	if got := readSettings(t, path); !strings.Contains(got, "/x/wp") || strings.Contains(got, "wp-link") {
 		t.Errorf("symlinked temp binary refreshed the hooks: %s", got)
