@@ -129,6 +129,22 @@ func workspacePath(u string) string {
 	return ""
 }
 
+// antigravityRootConvID walks parent_conversation_id links in meta to the
+// top-level root conversation (with cycle guard) so depth>=2 subagents group
+// under the same root session in both wp report usage and --session.
+func antigravityRootConvID(meta map[string]agyConvMeta, convID string) string {
+	cur := convID
+	seen := map[string]bool{convID: true}
+	for {
+		parent := meta[cur].ParentID
+		if parent == "" || seen[parent] {
+			return cur
+		}
+		seen[parent] = true
+		cur = parent
+	}
+}
+
 // discoverAntigravityUsageFiles returns one transcript file per Antigravity
 // conversation for usage counting (preferring transcript.jsonl over
 // transcript_full.jsonl so tokens are never double-counted).
@@ -183,9 +199,11 @@ func discoverAntigravityUsageFiles(home string, since time.Duration) []usageFile
 			kind := "main"
 			isMain := true
 			if cm.ParentID != "" {
-				sessID = sanitizeTranscriptSession(cm.ParentID)
-				kind = cmpStr(cm.AgentName, "subagent")
-				isMain = false
+				if rootID := antigravityRootConvID(meta, convID); rootID != convID {
+					sessID = sanitizeTranscriptSession(rootID)
+					kind = cmpStr(cm.AgentName, "subagent")
+					isMain = false
+				}
 			}
 			out = append(out, usageFile{
 				Path:    chosen,
@@ -227,14 +245,17 @@ func antigravityUsageFileOfPath(p string) (usageFile, bool) {
 	if !ok {
 		return usageFile{}, false
 	}
-	cm := loadAntigravityConvMeta(brainDir)[convID]
+	meta := loadAntigravityConvMeta(brainDir)
+	cm := meta[convID]
 	sessID := sanitizeTranscriptSession(convID)
 	kind := "main"
 	isMain := true
 	if cm.ParentID != "" {
-		sessID = sanitizeTranscriptSession(cm.ParentID)
-		kind = cmpStr(cm.AgentName, "subagent")
-		isMain = false
+		if rootID := antigravityRootConvID(meta, convID); rootID != convID {
+			sessID = sanitizeTranscriptSession(rootID)
+			kind = cmpStr(cm.AgentName, "subagent")
+			isMain = false
+		}
 	}
 	return usageFile{
 		Path:    p,

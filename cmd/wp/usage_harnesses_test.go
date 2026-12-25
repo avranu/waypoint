@@ -935,5 +935,57 @@ func TestReportUsagePanelBoundariesAndErrors(t *testing.T) {
 		if len(gotEnvFiles) != 1 || gotEnvFiles[0].Session != "env-conv-1" {
 			t.Fatalf("discoverAntigravityUsageFiles with empty home + env = %+v, want env-conv-1", gotEnvFiles)
 		}
+
+		// (g) Depth>=2 Antigravity nested subagents (root -> child -> grandchild) group
+		//     under root as 1 session in wp report usage, agreeing with --session root.
+		nestHome := t.TempDir()
+		isolateHarnessEnv(t, nestHome)
+		nestBrain := filepath.Join(nestHome, ".gemini", "antigravity-cli", "brain")
+		for _, spec := range []struct {
+			id, model string
+			in, out   int64
+		}{
+			{"nest-root", "gemini-4-neon-high", 100000, 1000},     // 0.25 + 0.015 = $0.265
+			{"nest-child", "gemini-3.8-flash", 100000, 2000},      // 0.03 + 0.005 = $0.035
+			{"nest-grandchild", "gemini-3.8-flash", 200000, 4000}, // 0.06 + 0.010 = $0.070
+		} {
+			p := filepath.Join(nestBrain, spec.id, ".system_generated", "logs", "transcript.jsonl")
+			whWrite(t, p, `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"`+tsStr+`","model":"`+spec.model+`","input_tokens":`+jsonInt(spec.in)+`,"output_tokens":`+jsonInt(spec.out)+`}`+"\n")
+		}
+		ndb, err := sql.Open("sqlite", filepath.Join(filepath.Dir(nestBrain), "conversation_summaries.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ndb.Exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, parent_conversation_id text, agent_name text)`); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = ndb.Exec(`INSERT INTO conversation_summaries VALUES ('nest-root', 'Root', '["file:///work/nest"]', '', '')`)
+		_, _ = ndb.Exec(`INSERT INTO conversation_summaries VALUES ('nest-child', 'Child', '["file:///work/nest"]', 'nest-root', 'research')`)
+		_, _ = ndb.Exec(`INSERT INTO conversation_summaries VALUES ('nest-grandchild', 'Grandchild', '["file:///work/nest"]', 'nest-child', 'scout')`)
+		_ = ndb.Close()
+
+		var nestOut bytes.Buffer
+		nc := &cli{out: &nestOut, dir: t.TempDir(), asJSON: true}
+		if err := cmdReportUsage(nc, []string{"--since", "2h", "--json"}); err != nil {
+			t.Fatalf("nested antigravity window scan failed: %v", err)
+		}
+		var nestWh whReport
+		if err := json.Unmarshal(nestOut.Bytes(), &nestWh); err != nil {
+			t.Fatal(err)
+		}
+		if nestWh.Sessions != 1 || nestWh.Calls != 3 || math.Abs(nestWh.Cost-0.370) > 1e-6 {
+			t.Fatalf("nested antigravity scan: sessions=%d calls=%d cost=%.6f, want 1 / 3 / 0.370", nestWh.Sessions, nestWh.Calls, nestWh.Cost)
+		}
+		nestOut.Reset()
+		if err := cmdReportUsage(nc, []string{"--session", "nest-root", "--json"}); err != nil {
+			t.Fatalf("nested antigravity --session failed: %v", err)
+		}
+		var nestBurn burnReport
+		if err := json.Unmarshal(nestOut.Bytes(), &nestBurn); err != nil {
+			t.Fatal(err)
+		}
+		if len(nestBurn.Agents) != 3 || nestBurn.Calls != 3 || math.Abs(nestBurn.Cost-0.370) > 1e-6 {
+			t.Fatalf("nested antigravity burn: agents=%d calls=%d cost=%.6f, want 3 / 3 / 0.370", len(nestBurn.Agents), nestBurn.Calls, nestBurn.Cost)
+		}
 	})
 }
