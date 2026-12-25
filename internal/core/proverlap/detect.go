@@ -2,6 +2,7 @@ package proverlap
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -339,7 +340,7 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 
 // UncheckedPaths is the paths, lockfiles aside, about which finding no
 // hunk conflict proves nothing. Of the hidden ones a diff doesn't show the whole
-// change: a renamed file's hunks are under its new name, and a forge may leave
+// change: a renamed file has moved away from the other's, and a forge may leave
 // out a collapsed file. The rebased ones aren't known to start from one version
 // of the file, so their line numbers may not count in the same text.
 func UncheckedPaths(paths []string, diffA, diffB string) (hidden, rebased []string) {
@@ -728,8 +729,10 @@ type parsedDiffFile struct {
 	// noContent: the diff says the file's text is unchanged (a mode change or a
 	// pure rename), so there is nothing for another change to meet.
 	noContent bool
-	moved     bool // a pure rename or copy to this path
-	hunks     []parsedHunk
+	// moved: the diff renames or copies the file, unchanged, to this path; or
+	// this is the old path of a file it renames and edits.
+	moved bool
+	hunks []parsedHunk
 }
 
 // hunkScan follows one hunk's body and collects the base-file line spans it
@@ -871,11 +874,14 @@ func parseDiffHunks(diff string) map[string][]lineSpan {
 // hashes (from git "index" headers), binary flag, and changed hunks. It counts
 // every hunk's body off against its header, so a changed line that itself
 // starts "--- " or "+++ " (a removed SQL comment, an added "++ ..." line) is
-// never read as the header of another file.
+// never read as the header of another file. A file renamed and edited is under
+// its old path too: another change to that path meets its hunks.
 func parseDiffFiles(diff string) map[string]parsedDiffFile {
 	out := map[string]parsedDiffFile{}
 	var curFile, curDiffPath, curOldBlob, curNewBlob string
 	curDeleted := false
+	oldPaths := map[string]string{} // a renamed file's old path, by its new one
+	renamedFrom := ""
 	oldLeft, newLeft := 0, 0 // lines of the current hunk's body still to come
 	var hunk hunkScan
 	closeHunk := func() {
@@ -952,15 +958,23 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			curDiffPath = parseDiffGitHeaderPath(line)
 			curOldBlob, curNewBlob = "", ""
 			curDeleted = false
+			renamedFrom = ""
 		case strings.HasPrefix(line, "new mode "), strings.TrimRight(line, "\r") == "similarity index 100%":
 			// Hunks or a binary marker, if any follow, clear noContent.
 			if curFile == "" && curDiffPath != "" {
 				out[curDiffPath] = parsedDiffFile{noContent: true, moved: line[0] == 's'}
 			}
+		case strings.HasPrefix(line, "rename from "):
+			if curFile == "" {
+				renamedFrom = diffSidePath(line[len("rename from "):], "")
+			}
 		case strings.HasPrefix(line, "rename to "):
 			if curFile == "" {
 				if p := diffSidePath(line[len("rename to "):], ""); p != "" {
 					curDiffPath = p
+					if renamedFrom != "" {
+						oldPaths[p] = renamedFrom
+					}
 				}
 			}
 		case strings.HasPrefix(line, "index "):
@@ -997,6 +1011,16 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 		}
 	}
 	closeHunk()
+	renamed := map[string]parsedDiffFile{}
+	for to, from := range oldPaths {
+		f, ok := out[to]
+		// The diff may put another file at the old path; that one is what's there.
+		if _, taken := out[from]; ok && !taken && !f.noContent {
+			f.moved = true
+			renamed[from] = f
+		}
+	}
+	maps.Copy(out, renamed)
 	return out
 }
 

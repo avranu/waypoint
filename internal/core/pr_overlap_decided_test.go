@@ -24,6 +24,13 @@ func overlapTouch(line int, files ...string) string {
 	return b.String()
 }
 
+// overlapMoved is overlapTouch for a file the diff also renames.
+func overlapMoved(line int, from, to string) string {
+	head := fmt.Sprintf("diff --git a/%[1]s b/%[2]s\nsimilarity index 90%%\nrename from %[1]s\nrename to %[2]s\n", from, to)
+	_, body, _ := strings.Cut(overlapTouch(line, from), "\n")
+	return head + strings.Replace(body, "+++ b/"+from, "+++ b/"+to, 1)
+}
+
 // decidedOverlapEnv opens #60 and #61, which share a.go and b.go without a hunk
 // conflict, and leaves their overlap at its queued Stage-1 assessment. With
 // follows, their issues are linked and #61's follows #60's.
@@ -321,27 +328,30 @@ func TestPROverlapAgentCannotClearOtherHolds(t *testing.T) {
 		{name: "unrecorded conflict", want: "hunk conflict", setup: func(t *testing.T, be *bsEnv) {
 			setOverlapDiffNow(be, "60aaa", overlapTouch(300, "a.go", "b.go"))
 		}},
-		{name: "stale recorded head", want: "overlaps check", setup: set(`UPDATE pr_overlaps SET low_head_sha = 'old'`)},
-		{name: "forge moved on", want: "overlaps check", setup: func(t *testing.T, be *bsEnv) {
+		{name: "stale recorded head", want: "every few minutes", setup: set(`UPDATE pr_overlaps SET low_head_sha = 'old'`)},
+		{name: "forge moved on", want: "every few minutes", setup: func(t *testing.T, be *bsEnv) {
 			be.sg.mu.Lock()
 			defer be.sg.mu.Unlock()
 			be.sg.prs[mk(be.f, "me/app", 60)].HeadSHA = "60zzz"
 		}},
-		{name: "forge base moved on", want: "overlaps check", setup: func(t *testing.T, be *bsEnv) {
+		{name: "forge base moved on", want: "every few minutes", setup: func(t *testing.T, be *bsEnv) {
 			be.sg.mu.Lock()
 			defer be.sg.mu.Unlock()
 			be.sg.prs[mk(be.f, "me/app", 60)].BaseRef = "develop"
 		}},
-		{name: "unreadable diff", want: "overlaps check", setup: func(t *testing.T, be *bsEnv) { be.setDiffErr("60aaa", errors.New("down")) }},
-		{name: "empty diff", want: "overlaps check", setup: func(t *testing.T, be *bsEnv) { setOverlapDiffNow(be, "60aaa", "") }},
+		{name: "unreadable diff", want: "every few minutes", setup: func(t *testing.T, be *bsEnv) { be.setDiffErr("60aaa", errors.New("down")) }},
+		{name: "empty diff", want: "every few minutes", setup: func(t *testing.T, be *bsEnv) { setOverlapDiffNow(be, "60aaa", "") }},
 		{name: "binary", want: "hunk conflict", setup: func(t *testing.T, be *bsEnv) {
 			for _, sha := range []string{"60aaa", "61aaa"} {
 				setOverlapDiffNow(be, sha, overlapTouch(10, "only"+sha+".go")+
 					"diff --git a/logo.png b/logo.png\nindex 1111111.."+sha[:2]+"22222 100644\nBinary files a/logo.png and b/logo.png differ\n")
 			}
 		}},
-		{name: "renamed and edited", want: "doesn't show", setup: func(t *testing.T, be *bsEnv) {
-			setOverlapDiffNow(be, "60aaa", "diff --git a/a.go b/moved.go\nsimilarity index 90%\nrename from a.go\nrename to moved.go\n--- a/a.go\n+++ b/moved.go\n@@ -300,2 +300,3 @@\n ctx\n+mine\n ctx2\n")
+		{name: "renamed and edited at the same lines", want: "hunk conflict", setup: func(t *testing.T, be *bsEnv) {
+			setOverlapDiffNow(be, "60aaa", overlapMoved(300, "a.go", "moved.go"))
+		}},
+		{name: "renamed and edited elsewhere", want: "doesn't show", setup: func(t *testing.T, be *bsEnv) {
+			setOverlapDiffNow(be, "60aaa", overlapMoved(10, "a.go", "moved.go"))
 		}},
 		{name: "renamed onto a shared file", want: "doesn't show", setup: func(t *testing.T, be *bsEnv) {
 			setOverlapDiffNow(be, "60aaa", "diff --git a/old.go b/a.go\nsimilarity index 100%\nrename from old.go\nrename to a.go\n"+overlapTouch(10, "b.go"))
@@ -401,7 +411,7 @@ func setOverlapDiffNow(be *bsEnv, sha, diff string) {
 // must still be a routine one.
 func TestPROverlapAgentDismissRefusedWhenPairChangesDuringCheck(t *testing.T) {
 	for _, tc := range []struct{ name, sql, want, status string }{
-		{"head moves", `UPDATE pull_requests SET head_sha = '60zzz' WHERE number = 60`, "overlaps check", proverlap.StatusQueued},
+		{"head moves", `UPDATE pull_requests SET head_sha = '60zzz' WHERE number = 60`, "every few minutes", proverlap.StatusQueued},
 		{"escalated", `UPDATE pr_overlaps SET status = 'needs_person'`, "wp request ask", proverlap.StatusNeedsPerson},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -712,4 +722,17 @@ func TestPROverlapKeepSeparateSurvivesSharedLockfile(t *testing.T) {
 	be.pushOverlap(t, 60, "60bbb", 10, "a.go", "b.go", "go.sum")
 	be.pushOverlap(t, 61, "61bbb", 300, "a.go", "b.go", "go.sum")
 	be.wantDecided(t, "after both changed go.sum")
+}
+
+// A push that renames a shared file is held against the file's old name, where
+// the other pull request still changes it.
+func TestPROverlapKeepSeparateAndRenames(t *testing.T) {
+	be := decidedOverlapEnv(t, true)
+	be.keepSeparate(t)
+	setOverlapDiff(be, "60bbb", overlapMoved(10, "a.go", "moved.go")+overlapTouch(10, "b.go"))
+	be.overlapPush(60, "60bbb")
+	be.wantDecided(t, "after a rename away from #61's lines")
+	setOverlapDiff(be, "60ccc", overlapMoved(300, "a.go", "moved.go")+overlapTouch(10, "b.go"))
+	be.overlapPush(60, "60ccc")
+	be.wantReopened(t, "after a rename that edits #61's lines")
 }

@@ -93,7 +93,7 @@ func TestCLIPROverlapsListCheckAndDismiss(t *testing.T) {
 
 	// 2. An agent cannot dismiss it without a readable diff.
 	if errOut, code := e.run("pr", "overlaps", "dismiss", "1", "-m", "agent bypass"); code == 0 ||
-		!strings.Contains(errOut, "can't be read") || !strings.Contains(errOut, "wp pr overlaps check 3") {
+		!strings.Contains(errOut, "can't be read") || !strings.Contains(errOut, "every few minutes") {
 		t.Fatalf("expected agent dismiss to fail, got code=%d out=%q", code, errOut)
 	}
 

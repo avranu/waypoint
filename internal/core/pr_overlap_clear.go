@@ -56,8 +56,9 @@ func overlapConflictRefusal(id int64, files []string) error {
 }
 
 // overlapStaleRefusal: the evidence is missing or no longer describes the pair.
-func overlapStaleRefusal(id int64, number int, why string) error {
-	return invalid("PR overlap #%d can't be cleared by an agent now: %s. Run `wp pr overlaps check %d` and retry", id, why, number)
+// It doesn't name `wp pr overlaps check`: that reopens the pairs already decided.
+func overlapStaleRefusal(id int64, why string) error {
+	return invalid("PR overlap #%d can't be cleared by an agent now: %s. Waypoint compares open pull requests again every few minutes; retry after that", id, why)
 }
 
 // routineOverlapEvidence compares the pair r records at its current heads. It
@@ -85,7 +86,7 @@ func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (
 			return nil, forbidden("PR overlap #%d can't be cleared by an agent: the diff of #%d is too large to check for conflicts. Ask a person with `wp request ask`", r.ID, pr.Number)
 		}
 		if err != nil || strings.TrimSpace(diff) == "" {
-			return nil, overlapStaleRefusal(r.ID, pr.Number, fmt.Sprintf("the diff of #%d can't be read at %s", pr.Number, short(pr.HeadSHA)))
+			return nil, overlapStaleRefusal(r.ID, fmt.Sprintf("the diff of #%d can't be read at %s", pr.Number, short(pr.HeadSHA)))
 		}
 		sums[i], diffs[i] = prToSummary(pr), diff
 		sums[i].Files = diffFiles(diff).Paths
@@ -115,7 +116,7 @@ func (e *overlapEvidence) matches(r *prOverlapRow, low, high *PullRequest) error
 		!sameSHA(low.HeadSHA, e.low.HeadSHA) || !sameSHA(high.HeadSHA, e.high.HeadSHA) ||
 		r.BaseRef != e.low.BaseRef || low.BaseRef != r.BaseRef || high.BaseRef != r.BaseRef ||
 		!sameOverlapRelations(r.Relations, e.relations) {
-		return overlapStaleRefusal(r.ID, e.low.Number, "a head, base or relation changed since the pair was compared")
+		return overlapStaleRefusal(r.ID, "a head, base or relation changed since the pair was compared")
 	}
 	return nil
 }

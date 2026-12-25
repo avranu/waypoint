@@ -1886,3 +1886,31 @@ func TestUncheckedPaths(t *testing.T) {
 		}
 	}
 }
+
+// A file one side renames and edits meets the other side's change to its old
+// path, unless the diff puts another file there.
+func TestDetectHunkConflictsAcrossRename(t *testing.T) {
+	hunk := func(line string) string { return "@@ -" + line + ",2 +" + line + ",3 @@\n ctx\n+x\n ctx2\n" }
+	moved := func(verb, line string) string {
+		return "diff --git a/old.go b/new.go\nsimilarity index 90%\n" + verb + " from old.go\n" + verb + " to new.go\nindex 1111111..aaaaaaa 100644\n--- a/old.go\n+++ b/new.go\n" + hunk(line)
+	}
+	edit := func(path, line string) string {
+		return "diff --git a/" + path + " b/" + path + "\nindex 1111111..bbbbbbb 100644\n--- a/" + path + "\n+++ b/" + path + "\n" + hunk(line)
+	}
+	added := "diff --git a/old.go b/old.go\nnew file mode 100644\nindex 0000000..ccccccc\n--- /dev/null\n+++ b/old.go\n@@ -0,0 +1,1 @@\n+x\n"
+	for _, tc := range []struct {
+		name, a, b string
+		want       bool
+	}{
+		{"same lines", moved("rename", "300"), edit("old.go", "300"), true},
+		{"other lines", moved("rename", "10"), edit("old.go", "300"), false},
+		{"copied", moved("copy", "300"), edit("old.go", "300"), false},
+		{"another file at the old path", moved("rename", "300") + added, edit("old.go", "300"), false},
+	} {
+		for _, d := range [][2]string{{tc.a, tc.b}, {tc.b, tc.a}} {
+			if got := DetectHunkConflicts(d[0], d[1]); (len(got) > 0) != tc.want {
+				t.Errorf("%s: conflicts = %+v, want any = %v", tc.name, got, tc.want)
+			}
+		}
+	}
+}
