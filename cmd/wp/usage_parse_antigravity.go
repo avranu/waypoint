@@ -133,7 +133,8 @@ func workspacePath(u string) string {
 // conversation for usage counting (preferring transcript.jsonl over
 // transcript_full.jsonl so tokens are never double-counted).
 func discoverAntigravityUsageFiles(home string, since time.Duration) []usageFile {
-	if home == "" {
+	roots := antigravityBrainRoots(home)
+	if len(roots) == 0 {
 		return nil
 	}
 	cut := time.Time{}
@@ -142,7 +143,7 @@ func discoverAntigravityUsageFiles(home string, since time.Duration) []usageFile
 	}
 	var out []usageFile
 	seenConv := map[string]bool{}
-	for _, brainDir := range antigravityBrainRoots(home) {
+	for _, brainDir := range roots {
 		entries, err := os.ReadDir(brainDir)
 		if err != nil {
 			continue

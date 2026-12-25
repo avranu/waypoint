@@ -899,5 +899,30 @@ func TestReportUsagePanelBoundariesAndErrors(t *testing.T) {
 		if gotH["claude"].Sessions != 1 || gotH["codex"].Sessions != 1 {
 			t.Fatalf("cross-harness session ID collision merged sessions: %+v", dupRep.Harnesses)
 		}
+
+		// (e) Admin-deleted tombstone model stays unpriced (assumed=true -> unpriced_models)
+		//     and never falls through to CostHint (audit 6249.1).
+		delPrices := []burnPrice{{Model: "gemini-4-neon", Deleted: true}}
+		parts, assumed, _ := resolveHarnessCost(delPrices, "gemini-4-neon-high", 100000, 1000, 0, 0, 0, 5.0, false)
+		if parts.total() != 0 || !assumed {
+			t.Fatalf("deleted tombstone model: parts=%+v assumed=%v, want $0 / assumed=true", parts, assumed)
+		}
+
+		// (f) Empty home with ANTIGRAVITY_APP_DATA_DIR discovers env-configured Antigravity
+		//     transcripts and does NOT probe cwd-relative .gemini/.t3 paths (audit 6249.2).
+		oldHome := harnessHomeFn
+		harnessHomeFn = func() (string, error) { return "", nil }
+		t.Cleanup(func() { harnessHomeFn = oldHome })
+		if roots := antigravityBrainRoots(""); len(roots) != 0 {
+			t.Fatalf("empty home with no env vars returned cwd-relative brain roots: %v", roots)
+		}
+		envAppData := t.TempDir()
+		envAgy := filepath.Join(envAppData, "brain", "env-conv-1", ".system_generated", "logs", "transcript.jsonl")
+		whWrite(t, envAgy, `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"`+tsStr+`","model":"gemini-4-neon-high","input_tokens":100000,"output_tokens":1000}`+"\n")
+		t.Setenv("ANTIGRAVITY_APP_DATA_DIR", envAppData)
+		gotEnvFiles := discoverAntigravityUsageFiles("", 2*time.Hour)
+		if len(gotEnvFiles) != 1 || gotEnvFiles[0].Session != "env-conv-1" {
+			t.Fatalf("discoverAntigravityUsageFiles with empty home + env = %+v, want env-conv-1", gotEnvFiles)
+		}
 	})
 }

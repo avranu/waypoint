@@ -64,7 +64,7 @@ type harnessToolCall struct {
 // family-inherited matches report assumedAs in --session (matching burnTree.price).
 func resolveHarnessCost(prices []burnPrice, model string, in, out, cw5, cw1, cr int64, costHint float64, guardFallback bool) (parts whParts, assumed bool, assumedAs string) {
 	p, exact, known, deleted := burnPriceLookup(prices, model)
-	if exact {
+	if exact && known && !deleted {
 		inUSD, outUSD, cw5USD, cw1USD, crUSD := p.costParts(model, in, out, cw5, cw1, cr)
 		return whParts{Input: inUSD, Output: outUSD, Write5m: cw5USD, Write1h: cw1USD, Read: crUSD}, false, ""
 	}
