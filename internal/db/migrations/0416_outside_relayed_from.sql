@@ -19,12 +19,14 @@ ALTER TABLE comments ADD COLUMN outside_approved INTEGER NOT NULL DEFAULT 0;
 -- Quarantine previously laundered mirror-forge issues and comments that were
 -- imported while mirror_account was trusted in forge_people and never
 -- explicitly approved by a person (same pattern as 0077_outside_text.sql).
--- Provenance is the stored mirror-agent attribution, never description
--- prose. Resetting last_synced_at causes SyncRepo to re-read them: mapped
--- source-forge humans are released while strangers stay held. The
--- 'mirror_rescreen_pending' flag below makes the server do that re-read at
--- startup (Service.rescreenMirrorImports) instead of leaving it to the
--- periodic sync.
+-- Provenance is the stored mirror-agent attribution; the description
+-- header is only a fallback where that provenance is absent (a mirror once
+-- mapped person-only imported with no agent). Resetting last_synced_at
+-- causes SyncRepo to re-read them: mapped source-forge humans are released
+-- while strangers stay held. The 'mirror_rescreen_pending' flag below makes
+-- the server quarantine and re-read at startup
+-- (Service.RescreenMirrorImports, run synchronously before serving)
+-- instead of leaving it to the periodic sync.
 UPDATE issues
 SET draft = 1,
     outside = 1,
@@ -59,7 +61,9 @@ WHERE draft = 0 AND outside = 0
       JOIN forges f ON f.id = r.forge_id AND f.mirror_account != ''
       WHERE el.issue_id = issues.id AND el.mirror = 1
         AND (lower(issues.text_agent) = 'forge/' || lower(f.mirror_account)
-             OR lower(issues.reporter_agent) = 'forge/' || lower(f.mirror_account))
+             OR lower(issues.reporter_agent) = 'forge/' || lower(f.mirror_account)
+             OR (issues.text_agent = '' AND issues.reporter_agent = ''
+                 AND instr(ltrim(issues.description, ' ' || char(9) || char(10) || char(13)), '_Opened on GitHub by **') = 1))
   )
   AND NOT EXISTS (
       SELECT 1 FROM audit_log a
@@ -113,7 +117,9 @@ WHERE sync_issues = 1 AND forge_id IN (SELECT id FROM forges WHERE mirror_accoun
 -- parsers used at runtime already do (parseRelay, parseStoredRelayHeader).
 -- Duplicating that parsing in SQL diverged from runtime screening every
 -- round (WP-2705 churn), so Service.backfillMirrorRelay does it once, in
--- Go, from rescreenMirrorImports at startup. Until it runs, mirror rows
--- carry relayed_from='' and are treated as unattributed transport rows.
+-- Go, from RescreenMirrorImports — which the server runs synchronously
+-- before it starts serving, so no request observes the unbackfilled rows
+-- (changesRequestedBy also attributes parseable unattributed rows at read
+-- time, in case the boot quarantine failed and the flag is left set).
 INSERT INTO server_settings(key, value) VALUES ('mirror_rescreen_pending', '0416')
     ON CONFLICT(key) DO UPDATE SET value = excluded.value;

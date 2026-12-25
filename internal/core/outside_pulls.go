@@ -452,33 +452,48 @@ func (s *Service) ListOutsidePR(ctx context.Context, actor *Actor, prID int64) (
 	if _, err := s.prAuthority(ctx, actor, pr, RoleViewer); err != nil {
 		return nil, err
 	}
-	// On a mirror forge, a quarantined comment may only exist as a blanked
-	// review_comment until the next forge read holds its raw text (the
-	// 0416 rescreen, a babysit round). Reading the queue is such a read —
-	// as ListReviewComments already is — so the queue is never empty
-	// merely because nothing else has read the forge yet.
-	if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil && strings.TrimSpace(f.MirrorAccount) != "" {
-		if _, err := s.syncReviewComments(ctx, pr); err != nil {
-			s.log.WarnContext(ctx, "read review comments for outside queue", "pr", pr.ID, "err", err)
+	held := func() ([]OutsidePRText, error) {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, author, url, path, line, title, body, head_sha, created_at, updated_at
+			FROM outside_pr_text WHERE pr_id = ? AND state = 'held' ORDER BY external_id != '', created_at, id`, pr.ID)
+		if err != nil {
+			return nil, err
 		}
+		defer rows.Close()
+		out := []OutsidePRText{}
+		for rows.Next() {
+			x := OutsidePRText{PRID: pr.ID}
+			var c, u int64
+			if err := rows.Scan(&x.ID, &x.Kind, &x.Author, &x.URL, &x.Path, &x.Line, &x.Title, &x.Body, &x.HeadSHA, &c, &u); err != nil {
+				return nil, err
+			}
+			x.CreatedAt, x.UpdatedAt = msTime(c), msTime(u)
+			out = append(out, x)
+		}
+		return out, rows.Err()
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, author, url, path, line, title, body, head_sha, created_at, updated_at
-		FROM outside_pr_text WHERE pr_id = ? AND state = 'held' ORDER BY external_id != '', created_at, id`, pr.ID)
+	out, err := held()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []OutsidePRText{}
-	for rows.Next() {
-		x := OutsidePRText{PRID: pr.ID}
-		var c, u int64
-		if err := rows.Scan(&x.ID, &x.Kind, &x.Author, &x.URL, &x.Path, &x.Line, &x.Title, &x.Body, &x.HeadSHA, &c, &u); err != nil {
-			return nil, err
+	if len(out) == 0 {
+		// On a mirror forge, a quarantined comment may only exist as a blanked
+		// review_comment until the next forge read holds its raw text (the
+		// 0416 rescreen, a babysit round). Reading an empty queue is such a
+		// read — as ListReviewComments already is — so the queue is never
+		// empty merely because nothing else has read the forge yet. A
+		// non-empty queue is served as stored, without a forge read per poll.
+		if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil && strings.TrimSpace(f.MirrorAccount) != "" {
+			if _, err := s.syncReviewComments(ctx, pr); err != nil {
+				s.log.WarnContext(ctx, "read review comments for outside queue", "pr", pr.ID, "err", err)
+			} else {
+				out, err = held()
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
-		x.CreatedAt, x.UpdatedAt = msTime(c), msTime(u)
-		out = append(out, x)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 type outsidePRRow struct {

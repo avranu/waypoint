@@ -431,7 +431,7 @@ func TestApproveOutsideMirrorTransportAttribution(t *testing.T) {
 	}
 }
 
-// The 0416 startup rescreen (rescreenMirrorImports) quarantines a mirror
+// The 0416 startup rescreen (RescreenMirrorImports) quarantines a mirror
 // forge's pre-existing PR comments exactly as UpdateForge does, and clears
 // the flag migration 0416 armed: a mapped GitHub person's comment stays
 // live with its relay identity backfilled, a stranger's is blanked.
@@ -453,6 +453,14 @@ func TestRescreenMirrorImports(t *testing.T) {
 			VALUES (?, 'comment', 'rc-alice', 'mirror', 1, '**alice** commented on GitHub: please fix the race', 'alice', ?, ?, ?)`,
 		`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at)
 			VALUES (?, 'comment', 'rc-mallory', 'mirror', 0, '**mallory** commented on GitHub: stranger text', 'mallory', ?, ?, ?)`,
+		`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at)
+			VALUES (?, 'relayed', 'rc-cr.1', 'mirror', 1, '**coderabbitai[bot]** reviewed on a.go: fix nil', 'coderabbitai[bot]', ?, ?, ?)`,
+		`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at)
+			VALUES (?, 'inline', 'rc-alice-inline', 'mirror', 1, '**alice** commented on ` + "`a.go`" + ` line 12 (before the change) on GitHub: nil check', '', ?, ?, ?)`,
+		`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at)
+			VALUES (?, 'comment', 'rc-approved', 'mirror', 0, '**mallory** commented on GitHub: approved earlier', 'mallory', ?, ?, ?)`,
+		`INSERT INTO outside_pr_text(pr_id, external_id, kind, author, body, body_hash, state, created_at, updated_at)
+			VALUES (?, 'rc-approved', 'comment', 'mallory', 'approved text', ?, 'approved', ?, ?)`,
 	} {
 		if _, err := be.s.db.W.ExecContext(be.ctx, q, pr.ID, at, at, at); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -466,7 +474,7 @@ func TestRescreenMirrorImports(t *testing.T) {
 		t.Fatal(err)
 	}
 	be.s.Forges = &failingNotesShipForge{shipForge: be.sg, fail: true}
-	be.s.rescreenMirrorImports(be.ctx)
+	be.s.RescreenMirrorImports(be.ctx)
 	be.s.Wait()
 
 	cAlice := be.comment("rc-alice")
@@ -476,17 +484,88 @@ func TestRescreenMirrorImports(t *testing.T) {
 	if cMallory := be.comment("rc-mallory"); cMallory == nil || !cMallory.Gone || cMallory.Body != "" {
 		t.Fatalf("stranger review comment not blanked by rescreen: %+v", cMallory)
 	}
+	if cCR := be.comment("rc-cr.1"); cCR == nil || cCR.Gone || !cCR.Bot || cCR.relayedFrom != "github" {
+		t.Fatalf("allowlisted bot comment damaged by rescreen: %+v", cCR)
+	}
+	if cInline := be.comment("rc-alice-inline"); cInline == nil || cInline.Gone || cInline.Bot || cInline.relayAuthor != "alice" || cInline.relayedFrom != "github" {
+		t.Fatalf("mapped person inline comment damaged by rescreen: %+v", cInline)
+	}
+	if cApproved := be.comment("rc-approved"); cApproved == nil || cApproved.Gone || cApproved.Body == "" {
+		t.Fatalf("person-approved comment blanked by rescreen: %+v", cApproved)
+	}
 	var flagged int
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM server_settings WHERE key = ?`, mirrorRescreenSetting).Scan(&flagged); err != nil {
 		t.Fatal(err)
 	}
 	if flagged != 0 {
-		t.Fatalf("rescreen flag still set after rescreenMirrorImports")
+		t.Fatalf("rescreen flag still set after RescreenMirrorImports")
 	}
 	// Without the flag the job is a no-op.
-	be.s.rescreenMirrorImports(be.ctx)
+	be.s.RescreenMirrorImports(be.ctx)
 	be.s.Wait()
 	if cAlice := be.comment("rc-alice"); cAlice == nil || cAlice.Gone {
 		t.Fatalf("second rescreen without flag damaged alice's comment: %+v", cAlice)
+	}
+}
+
+// A failed quarantine leaves the rescreen flag set, so the next start
+// retries it instead of silently leaving mirror text unscreened.
+func TestRescreenKeepsFlagOnFailure(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `ALTER TABLE review_comments RENAME TO review_comments_bak`); err != nil {
+		t.Fatal(err)
+	}
+	be.s.RescreenMirrorImports(be.ctx)
+	be.s.Wait()
+	var flagged int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM server_settings WHERE key = ?`, mirrorRescreenSetting).Scan(&flagged); err != nil {
+		t.Fatal(err)
+	}
+	if flagged != 1 {
+		t.Fatalf("flag cleared after failed quarantine")
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `ALTER TABLE review_comments_bak RENAME TO review_comments`); err != nil {
+		t.Fatal(err)
+	}
+	be.s.RescreenMirrorImports(be.ctx)
+	be.s.Wait()
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM server_settings WHERE key = ?`, mirrorRescreenSetting).Scan(&flagged); err != nil {
+		t.Fatal(err)
+	}
+	if flagged != 0 {
+		t.Fatalf("flag still set after successful retry")
+	}
+}
+
+// A mirror changes-requested row recorded before relay identity was stored
+// (bot=1, relay_author=”) still holds the merge: changesRequestedBy
+// attributes it from its stored header at read time. Blank transport rows
+// and trusted-bot headers hold nothing.
+func TestChangesRequestedByUnattributedMirrorRow(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	pr := be.open()
+	at := be.clockNow().UnixMilli()
+	for i, q := range []string{
+		`INSERT INTO pr_events(pr_id, kind, actor, bot, body, ext_id, created_at)
+			VALUES (?, 'changes_requested', 'mirror', 1, '**alice** requested changes on GitHub: hold it', 'ev-alice', ?)`,
+		`INSERT INTO pr_events(pr_id, kind, actor, bot, body, ext_id, created_at)
+			VALUES (?, 'changes_requested', 'mirror', 0, '', 'ev-blank', ?)`,
+		`INSERT INTO pr_events(pr_id, kind, actor, bot, body, ext_id, created_at)
+			VALUES (?, 'changes_requested', 'mirror', 1, '**coderabbitai[bot]** requested changes on GitHub: nit', 'ev-cr', ?)`,
+	} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, q, pr.ID, at+int64(i)); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	got, err := be.s.changesRequestedBy(be.ctx, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "alice" {
+		t.Fatalf("changesRequestedBy = %v, want [alice]", got)
 	}
 }

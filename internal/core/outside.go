@@ -417,7 +417,7 @@ func (s *Service) ListOutside(ctx context.Context, actor *Actor, ref string) ([]
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT o.id, o.comment_id, o.external_id, o.url, o.author, o.title, o.body, o.created_at, o.updated_at,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT o.id, o.comment_id, o.external_id, o.url, o.author, o.title, o.body, o.relayed_from, o.created_at, o.updated_at,
 			f.kind, f.name, coalesce(c.body, '')
 		FROM outside_text o JOIN forges f ON f.id = o.forge_id LEFT JOIN comments c ON c.id = o.comment_id
 		WHERE o.issue_id = ? AND o.discarded = 0 ORDER BY o.created_at, o.id`, i.ID)
@@ -430,10 +430,11 @@ func (s *Service) ListOutside(ctx context.Context, actor *Actor, ref string) ([]
 		var o outsideRow
 		var kind string
 		x := OutsideText{IssueKey: i.Key}
-		if err := rows.Scan(&o.id, &o.commentID, &o.externalID, &o.url, &o.author, &o.title, &o.body, &o.created, &o.updated, &kind, &x.Forge, &x.Was); err != nil {
+		if err := rows.Scan(&o.id, &o.commentID, &o.externalID, &o.url, &o.author, &o.title, &o.body, &o.relayedFrom, &o.created, &o.updated, &kind, &x.Forge, &x.Was); err != nil {
 			return nil, err
 		}
-		x.ID, x.Kind, x.Author, x.Via, x.URL, x.Title, x.Body = o.id, o.kind(), o.author, kindLabel(kind), o.url, o.title, o.body
+		author, _ := relayedAttribution(o.body, o.author, o.relayedFrom)
+		x.ID, x.Kind, x.Author, x.Via, x.URL, x.Title, x.Body = o.id, o.kind(), author, kindLabel(kind), o.url, o.title, o.body
 		x.CreatedAt, x.UpdatedAt = msTime(o.created), msTime(o.updated)
 		out = append(out, x)
 	}
@@ -487,15 +488,16 @@ func (s *Service) DiscardOutside(ctx context.Context, actor *Actor, id int64) er
 			return nil
 		}
 		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+		author, _ := relayedAttribution(o.body, o.author, o.relayedFrom)
 		t.audit(AuditEntry{Action: "outside.discard", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
-			Target: i.Key, URL: "/issue/" + i.Key, Detail: "discarded " + outsideWhat(o) + " from outside"})
+			Target: i.Key, URL: "/issue/" + i.Key, Detail: "discarded " + outsideWhat(o, author) + " from outside"})
 		return nil
 	})
 }
 
-func outsideWhat(o *outsideRow) string {
+func outsideWhat(o *outsideRow, author string) string {
 	what := map[string]string{OutsideComment: "a comment", OutsideCommentEdit: "an edit to a comment", OutsideIssueEdit: "a new title and description"}[o.kind()]
-	return what + " by " + cmp(o.author, "someone")
+	return what + " by " + cmp(author, "someone")
 }
 
 // letInOutside writes outside text where everything reads it, as by its
@@ -579,7 +581,7 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 		}
 		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
 		t.audit(AuditEntry{Action: "outside.approve", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
-			Target: i.Key, URL: "/issue/" + i.Key, Detail: "approved " + outsideWhat(o) + " from outside"})
+			Target: i.Key, URL: "/issue/" + i.Key, Detail: "approved " + outsideWhat(o, author) + " from outside"})
 		return nil
 	})
 }
@@ -714,6 +716,10 @@ func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login strin
 // mirror_account, backfills relay metadata on its historical pr_events, and
 // resets issue sync timestamps so SyncRepo re-screens them (WP-2705). It
 // returns pull request IDs whose quarantined review comments should be reread.
+// An issue matches on stored mirror-agent provenance, or — only where that
+// provenance is absent (a mirror once mapped person-only imported with no
+// agent) — on the mirror header its description starts with. The match is
+// provisional: the re-screen releases mapped authors.
 func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID int64, account string) ([]int64, error) {
 	account = strings.TrimSpace(account)
 	if account == "" {
@@ -732,7 +738,9 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 		      JOIN project_repos r ON r.project_id = issues.project_id AND lower(r.repo) = lower(el.repo)
 		      WHERE el.issue_id = issues.id AND el.mirror = 1 AND r.forge_id = ?
 		  )
-		  AND (lower(text_agent) = lower(?) OR lower(reporter_agent) = lower(?))
+		  AND (lower(text_agent) = lower(?) OR lower(reporter_agent) = lower(?)
+		       OR (text_agent = '' AND reporter_agent = ''
+		           AND instr(ltrim(description, ' ' || char(9) || char(10) || char(13)), '_Opened on GitHub by **') = 1))
 		  AND NOT EXISTS (
 		      SELECT 1 FROM audit_log a
 		      WHERE a.action = 'outside.approve' AND a.target_type = 'issue' AND a.target_id = issues.id

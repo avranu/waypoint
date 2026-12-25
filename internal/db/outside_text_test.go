@@ -100,11 +100,15 @@ func TestMirrorQuarantineMigration0416(t *testing.T) {
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, text_agent, reporter_agent, created_at, updated_at) VALUES
 			(1, 1, 1, 'Laundered', '_Opened on GitHub by **mallory** as #1._\n\nEvil.', 1, NULL, 'forge/forge-sync', 'forge/forge-sync', 10, 10),
 			(2, 1, 2, 'Approved', '_Opened on GitHub by **mallory** as #2._\n\nApproved.', 1, NULL, '', '', 10, 10),
-			(3, 1, 3, 'Native', 'Written natively.', 1, NULL, 'forge/me', 'forge/me', 10, 10)`,
+			(3, 1, 3, 'Native', 'Written natively.', 1, NULL, 'forge/me', 'forge/me', 10, 10),
+			(4, 1, 4, 'Agentless laundered', '_Opened on GitHub by **mallory** as #4._\n\nEvil.', 1, NULL, '', '', 10, 10),
+			(5, 1, 5, 'Agentless native', '_Opened on GitHub by **me** as #5._\n\nWords.', 1, NULL, '', '', 10, 10)`,
 		`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, mirror, created_at) VALUES
 			(1, 'forgejo', 'issue', 'https://git.example.com/me/web/issues/1', 'me/web', 1, 'Laundered', 1, 10),
 			(2, 'forgejo', 'issue', 'https://git.example.com/me/web/issues/2', 'me/web', 2, 'Approved', 1, 10),
-			(3, 'forgejo', 'issue', 'https://git.example.com/me/web/issues/3', 'me/web', 3, 'Native', 1, 10)`,
+			(3, 'forgejo', 'issue', 'https://git.example.com/me/web/issues/3', 'me/web', 3, 'Native', 1, 10),
+			(4, 'forgejo', 'issue', 'https://git.example.com/me/web/issues/4', 'me/web', 4, 'Agentless laundered', 1, 10),
+			(5, 'forgejo', 'issue', 'https://git.example.com/me/web/issues/5', 'me/web', 5, 'Agentless native', 0, 10)`,
 		`INSERT INTO audit_log(user_id, action, category, project_id, target_type, target_id, target, detail, created_at) VALUES
 			(1, 'outside.approve', 'approval', 1, 'issue', 2, 'WP-2', 'approved an issue from outside', 20)`,
 		`INSERT INTO comments(id, issue_id, author_id, body, external_author, external_via, agent, created_at, updated_at) VALUES
@@ -167,6 +171,10 @@ func TestMirrorQuarantineMigration0416(t *testing.T) {
 	check(`SELECT draft, outside, outside_forge, outside_relayed_from, text_agent, reporter_agent FROM issues WHERE id = 1`, int64(1), int64(1), int64(4), "mirror", "", "")
 	check(`SELECT draft, outside FROM issues WHERE id = 2`, int64(0), int64(0))
 	check(`SELECT draft, outside, text_agent, reporter_agent FROM issues WHERE id = 3`, int64(0), int64(0), "forge/me", "forge/me")
+	// Agent-less mirrored issue (mirror once mapped person-only): the
+	// header fallback quarantines it; the same text on a native issue does not.
+	check(`SELECT draft, outside FROM issues WHERE id = 4`, int64(1), int64(1))
+	check(`SELECT draft, outside FROM issues WHERE id = 5`, int64(0), int64(0))
 	check(`SELECT group_concat(body, '; ') FROM (SELECT body FROM comments ORDER BY id)`, "native human note")
 	// PR text is untouched by the migration itself: backfilling relay
 	// identity from excerpted bodies and blanking unapproved mirror
