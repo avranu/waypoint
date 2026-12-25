@@ -137,7 +137,7 @@ func TestMirrorQuarantineMigration0405(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	body, err := migrations.ReadFile("migrations/0405_outside_relayed_from.sql")
+	body, err := migrations.ReadFile("migrations/0416_outside_relayed_from.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
