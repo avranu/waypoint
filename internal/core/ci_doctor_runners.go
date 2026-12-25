@@ -343,7 +343,7 @@ func (s *Service) SweepCIHealth(ctx context.Context) {
 	}
 	var due []CIFinding
 	for _, f := range d.Findings {
-		if d.forgeUnread && (f.Kind == "pool" || f.Kind == "pool_no_progress") {
+		if d.forgeUnread && (f.Kind == "pool" || f.Kind == "pool_no_progress" || f.Kind == "urgent_lane_missed") {
 			continue
 		}
 		if f.Level == "problem" && ciNotifyKinds[f.Kind] {

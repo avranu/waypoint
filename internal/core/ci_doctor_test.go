@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"slices"
@@ -815,6 +816,35 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	if slices.ContainsFunc(dMismatch.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" }) {
 		t.Errorf("unexpected urgent_lane_missed on event mismatch: %+v", dMismatch.Findings)
 	}
+
+	// Stale snapshot (d.forgeUnread): SweepCIHealth must not send stale
+	// urgent_lane_missed notifications when the forge cannot be refreshed, even
+	// though CIDoctor still carries the stale snapshot's urgent_lane_missed finding.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `DELETE FROM notifications; DELETE FROM server_settings WHERE key LIKE ?`, ciNotifiedKey+"%"); err != nil {
+		t.Fatal(err)
+	}
+	e.s.ciBoard.mu.Lock()
+	e.s.ciBoard.at = now.Add(-time.Hour)
+	e.s.ciBoard.staleWhy = errors.New("forge timeout")
+	e.s.ciBoard.retryAfter = now.Add(5 * time.Minute)
+	e.s.ciBoard.mu.Unlock()
+	dStale, err := e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dStale.forgeUnread || !slices.ContainsFunc(dStale.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" }) {
+		t.Fatalf("expected stale urgent_lane_missed with forgeUnread=true, got forgeUnread=%v findings=%+v", dStale.forgeUnread, dStale.Findings)
+	}
+	e.s.SweepCIHealth(e.ctx)
+	var staleNotified int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM notifications WHERE kind = ? AND user_id = ? AND title LIKE ?`,
+		NotifyCI, e.admin.User.ID, "%not on "+ciUrgentRunnerLabel+"%").Scan(&staleNotified); err != nil || staleNotified != 0 {
+		t.Errorf("SweepCIHealth sent %d stale urgent_lane_missed notifications while forge unread (err=%v), want 0", staleNotified, err)
+	}
+	e.s.ciBoard.mu.Lock()
+	e.s.ciBoard.staleWhy = nil
+	e.s.ciBoard.retryAfter = time.Time{}
+	e.s.ciBoard.mu.Unlock()
 
 	// Once routed to forgejo-ci-urgent, the finding disappears and the gauge
 	// flips from missed=1 to routed=1.
