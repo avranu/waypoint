@@ -35,8 +35,19 @@ const srv = http.createServer((req, res) => {
     };
     if (req.url === "/v1/models") return send(200, { data: [{ id: "fake/screen-1" }] });
     if (req.url === "/v1/chat/completions") {
-      const body = JSON.parse(raw);
-      const prompt = body.messages?.find((m) => m.role === "user")?.content ?? "";
+      // Inspect only user messages so examples in the system prompt cannot trigger markers.
+      let prompt = raw;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.messages)) {
+          prompt = parsed.messages
+            .filter((m) => m.role === "user")
+            .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+            .join("\n");
+        }
+      } catch {
+        // fall back to raw body
+      }
       let answer;
       if (prompt.startsWith("Check pull request")) {
         const drifts = DRIFT.some((b) => prompt.includes(b));
