@@ -145,50 +145,6 @@ func baseRedWaitText(baseRef string, failed []string) string {
 	return fmt.Sprintf("%s%s on %s to pass: %s", baseRedWaitPrefix, plural(len(failed)), cmp(baseRef, "its base"), joinAnd(failed))
 }
 
-func baseRedPendingWaitText(baseRef, tip string, failed []string) string {
-	base := cmp(baseRef, "its base")
-	return fmt.Sprintf("%s (new %s tip %s CI is still pending)", baseRedWaitText(baseRef, failed), base, short(tip))
-}
-
-func splitJoinAnd(s string) []string {
-	if s == "" {
-		return nil
-	}
-	if i := strings.LastIndex(s, " and "); i >= 0 {
-		out := strings.Split(s[:i], ", ")
-		return append(out, s[i+5:])
-	}
-	return []string{s}
-}
-
-// baseRedWaitCovers reports whether every failed check's job is already named
-// in a base-red wait message, so a new non-base failure is never held while
-// waiting for a new base tip's CI to settle.
-func baseRedWaitCovers(wait string, failed []string) bool {
-	if len(failed) == 0 || !strings.HasPrefix(wait, baseRedWaitPrefix) {
-		return false
-	}
-	_, rest, ok := strings.Cut(wait, ": ")
-	if !ok {
-		return false
-	}
-	if strings.HasSuffix(rest, " CI is still pending)") {
-		if i := strings.LastIndex(rest, " (new "); i >= 0 {
-			rest = rest[:i]
-		}
-	}
-	jobs := map[string]bool{}
-	for _, name := range splitJoinAnd(rest) {
-		jobs[checkJob(strings.TrimSpace(name))] = true
-	}
-	for _, name := range failed {
-		if !jobs[checkJob(name)] {
-			return false
-		}
-	}
-	return true
-}
-
 func baseRedRereadKey(forgeID int64, repo, tip string) string {
 	return "reread:" + strconv.FormatInt(forgeID, 10) + ":" + strings.ToLower(repo) + ":" + tip
 }
@@ -213,27 +169,22 @@ func (s *Service) refreshBaseTipIfStale(ctx context.Context, pr *PullRequest, ti
 	return true
 }
 
-// baseTipCISettled reports whether tip has a settled CI state stored in
-// ci_heads (passed, failed, or none). Missing or pending rows return false so
-// an existing base-red hold is not dropped when the base moves before the new
-// tip's CI completes (audit 6107.5).
-func (s *Service) baseTipCISettled(ctx context.Context, pr *PullRequest, tip string) (bool, error) {
-	var state string
-	err := s.db.R.QueryRowContext(ctx, `SELECT state FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`,
-		pr.ForgeID, pr.Repo, tip).Scan(&state)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return state == CIPassed || state == CIFailed || state == CINone, nil
-}
-
 func (s *Service) holdBaseRed(ctx context.Context, b *Babysit, pr *PullRequest, msg string) {
+	nudged := false
+	if pr.WipAuto && pr.State == "open" {
+		if err := s.markDraft(ctx, pr); err != nil {
+			s.log.WarnContext(ctx, "put a pull request back to draft", "pr", pr.ID, "err", err)
+		} else {
+			pr.State, pr.ReadyAt = "draft", nil
+			nudged = true
+		}
+	}
 	if pr.QueuedAt != nil {
 		s.leaveQueueWhy(ctx, pr, msg)
 		pr.QueuedAt = nil
+		nudged = true
+	}
+	if nudged {
 		s.nudgeLine(ctx, pr)
 	}
 	s.setState(ctx, b, pr, BabysitWatching, msg)
@@ -247,11 +198,11 @@ func (s *Service) prChurnTripped(ctx context.Context, pr *PullRequest, churn *PR
 }
 
 // waitForBaseRed holds a pull request in BabysitWatching (leaving the merge
-// line if queued) when its only failed checks already fail on pr.BaseRef
-// (RoundBase) and the PR is not itself fixing the base, avoiding futile runner
-// rounds and needs_person parking (WP-2832). While already holding, it
-// periodically re-reads the base tip (audit 6107.6) and keeps holding if the
-// base moved to a new tip whose CI has not settled yet (audit 6107.5).
+// line and returning a WipAuto front PR to draft if needed) while live
+// allFailedBaseRed holds on pr.BaseRef's current tip and the PR is not itself
+// fixing the base, avoiding futile runner rounds and needs_person parking
+// (WP-2832). While already holding, it periodically re-reads the base tip so a
+// missed webhook turning the base green releases the hold (audit 6107.6).
 func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullRequest, failed []string, churn *PRChurnStatus) bool {
 	if pr.Outside || len(failed) == 0 || (b.State == BabysitNeedsPerson && isInvalidJobWait(b.Wait)) {
 		return false
@@ -273,17 +224,6 @@ func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullReques
 		}
 	}
 	if !allFailedBaseRed(failed, baseRed) {
-		if waitingBaseRed && baseRedWaitCovers(b.Wait, failed) {
-			settled, serr := s.baseTipCISettled(ctx, pr, tip)
-			if serr != nil {
-				s.log.WarnContext(ctx, "read base tip CI state before dropping base-red hold", "pr", pr.ID, "tip", short(tip), "err", serr)
-				return false
-			}
-			if !settled && !s.prChurnTripped(ctx, pr, churn) {
-				s.holdBaseRed(ctx, b, pr, baseRedPendingWaitText(pr.BaseRef, tip, failed))
-				return true
-			}
-		}
 		return false
 	}
 	if s.prChurnTripped(ctx, pr, churn) {
@@ -302,15 +242,44 @@ func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullReques
 	return true
 }
 
-// unparkBaseRed releases a PR already parked solely over failed checks when
-// every currently failing check on its head also fails on pr.BaseRef and the
-// PR has no other actionable work, conflict, churn hold, or base fix
-// (audit 6107.2, WP-2832).
+// parkedChecksBase reports whether every currently failing check was recorded
+// as RoundBase on the parked round r (in r.Ledger, or via r.WorkClass when
+// r.Ledger is empty and r.ParkedChecks covers every failing check).
+func parkedChecksBase(r *BabysitRound, failed []string) bool {
+	if len(failed) == 0 {
+		return false
+	}
+	if len(r.Ledger) > 0 {
+		baseJobs := map[string]bool{}
+		for _, e := range r.Ledger {
+			if e.Kind == "check" && e.Class == RoundBase {
+				baseJobs[checkJob(e.ID)] = true
+			}
+		}
+		return allFailedBaseRed(failed, baseJobs)
+	}
+	if r.WorkClass != RoundBase {
+		return false
+	}
+	parkedJobs := map[string]bool{}
+	for _, name := range r.ParkedChecks {
+		parkedJobs[checkJob(name)] = true
+	}
+	return allFailedBaseRed(failed, parkedJobs)
+}
+
+// unparkBaseRed releases a PR already parked solely over failed checks (never
+// withdrawing an explicit assessor question or request wait) when every
+// currently failing check either still fails on pr.BaseRef (with no base fix)
+// or was recorded as RoundBase on the parked round, and no live conflict,
+// comment work, audit work, or churn hold remains (audits 6107.2, 6122.1,
+// 6122.2, WP-2832).
 func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest) bool {
 	r := lastRound(b)
-	if r == nil || pr.Outside || r.Parked == "" || r.Reply != "" || r.Conflict ||
+	if r == nil || pr.Outside || r.Parked == "" || r.Reply != "" ||
+		asksPerson(r) || len(r.WaitsOn) > 0 ||
 		len(r.ParkedOn) > 0 || len(r.ParkNamed) > 0 || r.ParkedChurn || r.ParkedAuditVerify ||
-		len(r.ParkedChecks) == 0 || len(r.Comments) > 0 || len(r.Findings) > 0 {
+		len(r.ParkedChecks) == 0 {
 		return false
 	}
 	if pr.ciSHA != pr.HeadSHA || pr.CIState != CIFailed {
@@ -333,18 +302,30 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 	if err != nil {
 		return false
 	}
-	if work, _, _ := s.commentWork(ctx, pr, b, comments); len(work) > 0 {
+	if work, _, person := s.commentWork(ctx, pr, b, comments); len(work) > 0 || len(person) > 0 {
+		return false
+	}
+	if s.prChurnTripped(ctx, pr, nil) {
 		return false
 	}
 	tip, baseRed, err := s.baseFailing(ctx, pr)
-	if err != nil || tip == "" || !allFailedBaseRed(failed, baseRed) || s.prChurnTripped(ctx, pr, nil) {
+	if err != nil {
 		return false
 	}
-	fixes, err := s.fixesBase(ctx, pr, tip, baseRed)
-	if err != nil || fixes {
-		return false
+	liveBaseRed := tip != "" && allFailedBaseRed(failed, baseRed)
+	var msg string
+	if liveBaseRed {
+		fixes, err := s.fixesBase(ctx, pr, tip, baseRed)
+		if err != nil || fixes {
+			return false
+		}
+		msg = baseRedWaitText(pr.BaseRef, failed)
+	} else {
+		if !parkedChecksBase(r, failed) {
+			return false
+		}
+		msg = fmt.Sprintf("rechecking previously base-red check%s on %s: %s", plural(len(failed)), short(pr.HeadSHA), joinAnd(failed))
 	}
-	msg := baseRedWaitText(pr.BaseRef, failed)
 	r.Reply = capText(fmt.Sprintf("Released from park: %s.", msg), 4000)
 	raw, _ := json.Marshal(b.Rounds)
 	if err := s.setBabysit(ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
@@ -352,7 +333,9 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 		return false
 	}
 	s.withdrawParkRequest(ctx, b, r)
-	s.baseRed.LoadOrStore(baseRedRereadKey(pr.ForgeID, pr.Repo, tip), s.now())
+	if liveBaseRed {
+		s.baseRed.LoadOrStore(baseRedRereadKey(pr.ForgeID, pr.Repo, tip), s.now())
+	}
 	s.holdBaseRed(ctx, b, pr, msg)
 	return true
 }
