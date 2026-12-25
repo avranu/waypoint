@@ -358,6 +358,67 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 			t.Fatalf("wakeQuotaPausedSteps spuriously changed due_at from %d to %d under PauseHourly + 100%% exhaustion", wantDue, gotDue)
 		}
 	})
+
+	t.Run("keep takeover and withheld non-human prompts honor step ownership snapshot", func(t *testing.T) {
+		// Case 1 (audit #6214.1): taking over an autopilot session via /keep
+		// (warmKept, which writes no session_events prompt row) BEFORE shipping,
+		// then typing again AFTER shipping, must stay exempt from PauseHourly.
+		a, _, _ := firstEnv(t)
+		a.setClock(a.clockNow().Add(time.Second))
+		if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+			Machine: "box", SessionID: a.cli, Event: "UserPromptSubmit", Prompt: "/keep", At: a.clockNow().UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		a.setClock(a.clockNow().Add(time.Second))
+		seedClaudeOverHourly(a)
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Kept session ship", Agent: "claude"})
+		if _, err := a.s.AgentTake(a.ctx, a.ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.shipStarted(task.Key, ShipAuto)
+		if err != nil || res.Held == "" {
+			t.Fatalf("shipStarted = %+v, %v", res, err)
+		}
+		roundID := a.newestRoundID()
+		ra, au := a.roundAuditRow(roundID)
+		if ra.id == 0 || au == nil {
+			t.Fatalf("kept session review did not start past hourly limit: step %+v", a.step())
+		}
+		// Typing another prompt AFTER shipping must not flip owned back to true.
+		a.setClock(a.clockNow().Add(time.Second))
+		a.prompt("follow-up in my kept session")
+		if a.s.reviewAuditLocalFallbackBlocked(a.ctx, au) {
+			t.Fatalf("reviewAuditLocalFallbackBlocked re-engaged runaway pause after prompt in /keep-taken session")
+		}
+
+		// Case 2 (audit #6214.1): an untouched autopilot session with a withheld
+		// non-human prompt (--no-prompts) BEFORE shipping still keeps st.owned=1
+		// and pauses on MaxHourlyUSD even if a human asks a question afterwards.
+		a2, _, _ := firstEnv(t)
+		a2.setClock(a2.clockNow().Add(time.Second))
+		if _, err := a2.s.SessionHook(a2.ctx, a2.ag, []HookEvent{{
+			Machine: "box", SessionID: a2.cli, Event: "UserPromptSubmit", Prompt: "", PromptWithheld: true, NonHumanPrompt: true, At: a2.clockNow().UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		a2.setClock(a2.clockNow().Add(time.Second))
+		seedClaudeOverHourly(a2)
+		task2 := a2.issue(a2.admin, IssueInput{Project: a2.p.Key, Title: "Untouched withheld autopilot ship", Agent: "claude"})
+		if _, err := a2.s.AgentTake(a2.ctx, a2.ag, task2.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res2, err := a2.shipStarted(task2.Key, ShipAuto); err != nil || res2.Held == "" {
+			t.Fatalf("shipStarted = %+v, %v", res2, err)
+		}
+		a2.setClock(a2.clockNow().Add(time.Second))
+		a2.prompt("what did you change?")
+		a2.tick(61 * time.Second)
+		if ra2, _ := a2.roundAuditRow(a2.newestRoundID()); ra2.id != 0 {
+			t.Fatalf("untouched autopilot session with withheld non-human prompt bypassed hourly pause: %+v", ra2)
+		}
+	})
 }
 
 // WP-2850: Flat-rate subscription harnesses (Antigravity Gemini, Antigravity 3P,

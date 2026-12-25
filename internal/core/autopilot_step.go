@@ -253,14 +253,15 @@ type stepRow struct {
 	spend                            bool
 	byHand                           bool
 	asked                            bool
+	owned                            sql.NullInt64
 }
 
-const stepCols = `id, user_id, project_id, coalesce(session_id, 0), run_id, stop_at, state, reason, detail, due_at, next_issue, job_id, attempts, notified, created_at, review_id, stage_run_id, updated_at, spend, asked`
+const stepCols = `id, user_id, project_id, coalesce(session_id, 0), run_id, stop_at, state, reason, detail, due_at, next_issue, job_id, attempts, notified, created_at, review_id, stage_run_id, updated_at, spend, asked, owned`
 
 func scanStep(sc interface{ Scan(...any) error }) (*stepRow, error) {
 	var r stepRow
 	err := sc.Scan(&r.id, &r.userID, &r.projectID, &r.sessionID, &r.runID, &r.stopAt, &r.state, &r.reason, &r.detail, &r.dueAt, &r.nextIssue, &r.jobID,
-		&r.attempts, &r.notified, &r.createdAt, &r.reviewID, &r.stageRunID, &r.updatedAt, &r.spend, &r.asked)
+		&r.attempts, &r.notified, &r.createdAt, &r.reviewID, &r.stageRunID, &r.updatedAt, &r.spend, &r.asked, &r.owned)
 	return &r, err
 }
 
@@ -937,16 +938,23 @@ func (s *Service) putStep(ctx context.Context, t *tx, x *AgentSession, projectID
 	if run != 0 {
 		runID = run
 	}
-	_, err := t.ExecContext(ctx, `INSERT INTO autopilot_steps(user_id, project_id, session_id, run_id, stop_at, state, reason, detail, due_at, created_at, updated_at, review_id)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+	var owned any
+	if x != nil && x.ID != 0 {
+		if mine, oerr := autopilotOwns(ctx, t, x.ID); oerr == nil {
+			owned = boolInt(mine)
+		}
+	}
+	_, err := t.ExecContext(ctx, `INSERT INTO autopilot_steps(user_id, project_id, session_id, run_id, stop_at, state, reason, detail, due_at, created_at, updated_at, review_id, owned)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_id) DO UPDATE SET run_id = excluded.run_id, stop_at = excluded.stop_at, state = excluded.state, reason = excluded.reason,
 			detail = excluded.detail, due_at = excluded.due_at, updated_at = excluded.updated_at, review_id = excluded.review_id,
 			attempts = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.review_id IS excluded.review_id THEN autopilot_steps.attempts ELSE 0 END,
 			created_at = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.created_at ELSE excluded.created_at END,
 			next_issue = NULL, job_id = NULL, stage_run_id = NULL,
-			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END
+			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END,
+			owned = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.owned ELSE excluded.owned END
 		WHERE autopilot_steps.state != 'starting'`,
-		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review)
+		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review, owned)
 	return err
 }
 
@@ -1587,12 +1595,13 @@ func (s *Service) reviewPromptBlocked(ctx context.Context, st *stepRow, x *Agent
 
 // autopilotHoldsRunaway says whether autopilot's runaway breakers
 // (MaxHourlyUSD, GuardHold) apply to st's review on x: autopilot must be on
-// in the project, and the step must be asked for or belong to an autopilot
-// session. Asking a follow-up question in an autopilot-started session AFTER
-// its review step was already created keeps the runaway guard on, while a
-// session a person started manually, took over before shipping, or ships
-// with autopilot off is never paused by autopilot's hourly limit or
-// automation guard hold (WP-2850).
+// in the project, and the step must be asked for or have been created while
+// autopilot owned the session (recorded on autopilot_steps.owned at putStep).
+// Asking a follow-up question in an autopilot session AFTER its review step
+// was created keeps st.owned=1, while a session a person started manually or
+// took over before shipping (via keep, empty prompt, or normal prompt) has
+// st.owned=0 and stays exempt even if the person types again later (WP-2850,
+// audit #6214.1).
 func (s *Service) autopilotHoldsRunaway(ctx context.Context, st *stepRow, x *AgentSession, on bool) bool {
 	if !on {
 		return false
@@ -1600,62 +1609,18 @@ func (s *Service) autopilotHoldsRunaway(ctx context.Context, st *stepRow, x *Age
 	if st != nil && st.asked {
 		return true
 	}
+	if st != nil && st.owned.Valid {
+		return st.owned.Int64 != 0
+	}
 	if x == nil || x.ID == 0 {
 		return true
 	}
-	var nextAt, typedAt sql.NullInt64
-	err := s.db.R.QueryRowContext(ctx, `SELECT max(born.next_session_at), x.typed_at
-		FROM autopilot_steps born JOIN agent_sessions x ON x.id = born.next_session
-		WHERE born.next_session = ?`, x.ID).Scan(&nextAt, &typedAt)
+	mine, err := autopilotOwns(ctx, s.db.R, x.ID)
 	if err != nil {
-		s.log.WarnContext(ctx, "autopilot: check session origin for review runaway gate", "session", x.ID, "err", err)
+		s.log.WarnContext(ctx, "autopilot: check session ownership for review runaway gate", "session", x.ID, "err", err)
 		return true
 	}
-	if !nextAt.Valid {
-		return false
-	}
-	if !typedAt.Valid || typedAt.Int64 < nextAt.Int64 {
-		return true
-	}
-	if st == nil || st.createdAt <= 0 || typedAt.Int64 < st.createdAt {
-		return false
-	}
-	// typed_at holds only the latest human prompt timestamp, so typing again
-	// after st.createdAt overwrites an earlier pre-ship takeover timestamp.
-	// Check whether any human prompt already occurred in [nextAt, st.createdAt);
-	// if so, the person already took over the session before this step began
-	// (WP-2850, audit #6204.1).
-	takenOver, err := s.humanPromptedInRange(ctx, x.ID, nextAt.Int64, st.createdAt)
-	if err != nil {
-		s.log.WarnContext(ctx, "autopilot: check pre-step human prompts for review runaway gate", "session", x.ID, "err", err)
-		return true
-	}
-	return !takenOver
-}
-
-// humanPromptedInRange reports whether a person prompted sessionID at any time
-// in [from, before), ignoring Waypoint's own and harness-injected prompts.
-func (s *Service) humanPromptedInRange(ctx context.Context, sessionID, from, before int64) (bool, error) {
-	if before <= from {
-		return false, nil
-	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, data, typed_kind FROM session_events
-		WHERE session_id = ? AND kind = 'prompt' AND created_at >= ? AND created_at < ?`, sessionID, from, before)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var detail, data, typed string
-		if err := rows.Scan(&detail, &data, &typed); err != nil {
-			return false, err
-		}
-		text, _ := parsePromptEventData(detail, data)
-		if !ownPrompt(text, typed) {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
+	return mine
 }
 
 // reviewAutopilotPause evaluates the usage/quota pause that applies to st's

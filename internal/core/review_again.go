@@ -1088,8 +1088,6 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			st := &stepRow{userID: g.x.userID, projectID: g.taskPID, sessionID: g.x.ID}
 			if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE review_id = ? ORDER BY id DESC LIMIT 1`, round)); serr == nil {
 				st = loaded
-			} else if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE session_id = ? ORDER BY id DESC LIMIT 1`, g.x.ID)); serr == nil {
-				st = loaded
 			}
 			gate = s.claudeGateFor(ctx, st)
 		}
