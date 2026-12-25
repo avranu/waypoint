@@ -694,7 +694,7 @@ func cmdHealthReviewCancel(c *cli, args []string) error {
 }
 
 func formatPeriodicModelDisplay(m core.PeriodicReviewModelChoice) string {
-	cli := strings.TrimSpace(m.CLI)
+	cli := strings.ToLower(strings.TrimSpace(m.CLI))
 	model := strings.TrimSpace(m.Model)
 	eff := strings.ToLower(strings.TrimSpace(m.Effort))
 	var base string

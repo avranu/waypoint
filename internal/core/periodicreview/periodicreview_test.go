@@ -1099,6 +1099,7 @@ func TestModelChoiceLabelIncludesEffort(t *testing.T) {
 		{ModelChoice{CLI: "opencode", Model: "openllms/review-verify"}, "opencode/openllms/review-verify"},
 		{ModelChoice{CLI: "opencode"}, "opencode"},
 		{ModelChoice{CLI: "opencode", Effort: "low"}, "opencode:low"},
+		{ModelChoice{CLI: "Claude", Model: "opus", Effort: "HIGH"}, "claude/opus:high"},
 		{ModelChoice{}, DefaultModelCLI + "/" + DefaultModelName + ":" + DefaultModelEffort},
 	}
 	for _, tc := range cases {
