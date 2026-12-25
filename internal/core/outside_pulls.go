@@ -475,21 +475,19 @@ func (s *Service) ListOutsidePR(ctx context.Context, actor *Actor, prID int64) (
 	if err != nil {
 		return nil, err
 	}
-	if len(out) == 0 {
+	if s.hasPendingMirrorReviewReread(ctx, s.db.R, pr.ID) {
 		// On a mirror forge, a quarantined comment may only exist as a blanked
 		// review_comment until the next forge read holds its raw text (the
-		// 0416 rescreen, a babysit round). Reading an empty queue is such a
-		// read — as ListReviewComments already is — so the queue is never
-		// empty merely because nothing else has read the forge yet. A
-		// non-empty queue is served as stored, without a forge read per poll.
-		if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil && strings.TrimSpace(f.MirrorAccount) != "" {
-			if _, err := s.syncReviewComments(ctx, pr); err != nil {
-				s.log.WarnContext(ctx, "read review comments for outside queue", "pr", pr.ID, "err", err)
-			} else {
-				out, err = held()
-				if err != nil {
-					return nil, err
-				}
+		// 0416 rescreen, bot revocation, or mirror_account change). Sync
+		// whenever any such blanked comment is not yet covered by
+		// outside_pr_text — even if the queue already holds other rows (such
+		// as the outside PR title) — and skip the forge read once covered.
+		if _, err := s.syncReviewComments(ctx, pr); err != nil {
+			s.log.WarnContext(ctx, "read review comments for outside queue", "pr", pr.ID, "err", err)
+		} else {
+			out, err = held()
+			if err != nil {
+				return nil, err
 			}
 		}
 	}

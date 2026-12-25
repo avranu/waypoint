@@ -121,5 +121,7 @@ WHERE sync_issues = 1 AND forge_id IN (SELECT id FROM forges WHERE mirror_accoun
 -- before it starts serving, so no request observes the unbackfilled rows
 -- (changesRequestedBy also attributes parseable unattributed rows at read
 -- time, in case the boot quarantine failed and the flag is left set).
-INSERT INTO server_settings(key, value) VALUES ('mirror_rescreen_pending', '0416')
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+INSERT INTO server_settings(key, value)
+SELECT 'mirror_rescreen_pending', '0416'
+WHERE EXISTS (SELECT 1 FROM forges WHERE mirror_account != '')
+ON CONFLICT(key) DO UPDATE SET value = excluded.value;

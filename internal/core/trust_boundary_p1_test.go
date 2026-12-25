@@ -1358,8 +1358,8 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if _, err := e.s.GetIssue(e.ctx, agentActor, strangerKey); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("agent still sees quarantined laundered stranger issue: %v", err)
 		}
-		if cs, err := e.s.ListComments(e.ctx, agentActor, nativeKey); err != nil || len(cs) != 2 || cs[0].Body != okComment || cs[1].Body != "Approved native comment." {
-			t.Fatalf("expected only the two approved comments visible to agent after quarantine, got %+v (%v)", cs, err)
+		if cs, err := e.s.ListComments(e.ctx, agentActor, nativeKey); err != nil || len(cs) != 3 || cs[0].Body != okComment || cs[1].Body != aliceComment || cs[2].Body != "Approved native comment." {
+			t.Fatalf("expected the approved comments and mapped-person alice comment (not mallory) visible to agent after quarantine, got %+v (%v)", cs, err)
 		}
 		if d := e.get(agentActor, okKey); d.Draft || d.Outside {
 			t.Fatalf("approved mirrored issue was wrongly re-held: %+v", d.Issue)

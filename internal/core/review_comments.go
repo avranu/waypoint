@@ -277,6 +277,7 @@ func scanRC(sc interface{ Scan(...any) error }) (*PRReviewComment, error) {
 
 // reviewComments lists a pull request's review comments, oldest first.
 func (s *Service) reviewComments(ctx context.Context, q queryer, prID int64) ([]*PRReviewComment, error) {
+	hideMirror := s.mirrorRescreenPending(ctx, q)
 	rows, err := q.QueryContext(ctx, `SELECT `+rcCols+` FROM `+rcFrom+`
 		WHERE c.pr_id = ? ORDER BY c.created_at, c.id`, prID)
 	if err != nil {
@@ -288,6 +289,9 @@ func (s *Service) reviewComments(ctx context.Context, q queryer, prID int64) ([]
 		rc, err := scanRC(rows)
 		if err != nil {
 			return nil, err
+		}
+		if hideMirror && rc.Kind != "finding" && rc.FindingID == 0 && rc.mirror != "" && strings.EqualFold(rc.Author, rc.mirror) {
+			continue
 		}
 		out = append(out, rc)
 	}
@@ -322,7 +326,13 @@ func (s *Service) reviewComment(ctx context.Context, q queryer, id int64) (*PRRe
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notFound("review comment")
 	}
-	return rc, err
+	if err != nil {
+		return nil, err
+	}
+	if rc.Kind != "finding" && rc.FindingID == 0 && rc.mirror != "" && strings.EqualFold(rc.Author, rc.mirror) && s.mirrorRescreenPending(ctx, q) {
+		return nil, notFound("review comment")
+	}
+	return rc, nil
 }
 
 // undealtComments lists the review comments not yet dealt with on a pull
@@ -986,7 +996,7 @@ func (s *Service) checkedAgain(ctx context.Context, pr *PullRequest, rc *PRRevie
 	if rc.mirrored() {
 		// The same login on another source forge is someone else. The stored
 		// body is an excerpt the relay header can't be read back from.
-		if rc.relayAuthor == "" || rc.relayedFrom == "" {
+		if rc.relayAuthor == "" || rc.relayedFrom == "" || strings.EqualFold(rc.relayedFrom, "mirror") {
 			return "", false
 		}
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ?

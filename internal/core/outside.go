@@ -514,9 +514,13 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 	author, relayedFrom := relayedAttribution(o.body, o.author, o.relayedFrom)
 	var agent string
 	if relayedFrom != "" {
-		if relayedFrom != "mirror" {
+		if o.relayedFrom != "mirror" {
 			if ok, personOnly, err := s.relayedPersonErr(ctx, s.db.R, f, relayedFrom, author); err == nil && ok && !personOnly {
 				agent = forgeLoginAgent(author)
+			}
+		} else if strictAuthor, strictSource, ok := parseRelayAuthor(o.body); ok {
+			if mapped, personOnly, err := s.relayedPersonErr(ctx, s.db.R, f, strictSource, strictAuthor); err == nil && mapped && !personOnly {
+				agent = forgeLoginAgent(strictAuthor)
 			}
 		}
 	} else {
@@ -678,6 +682,31 @@ func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login strin
 	if err != nil {
 		return err
 	}
+	// Also check any mirror-transport rows whose relay header has not been
+	// unwrapped yet (e.g. before RescreenMirrorImports ran).
+	mirrorTextIDs, err := queryIDs(ctx, s.db.R, `SELECT id FROM outside_text WHERE relayed_from = 'mirror' AND discarded = 0 ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	for _, id := range mirrorTextIDs {
+		o, err := s.outsideRow(ctx, s.db.R, id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		var author, src string
+		if o.externalID == "" {
+			if a, k, ok := parseMirrorHeaderAuthor(o.body); ok {
+				author, src = a, k
+			}
+		} else if a, k, ok := parseRelayAuthor(o.body); ok {
+			author, src = a, k
+		}
+		if src == sourceKind && strings.EqualFold(author, login) {
+			relayedTextIDs = append(relayedTextIDs, id)
+		}
+	}
 	for _, id := range relayedTextIDs {
 		o, err := s.outsideRow(ctx, s.db.R, id)
 		if errors.Is(err, ErrNotFound) {
@@ -690,8 +719,34 @@ func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login strin
 		}
 	}
 	relayedIssueIDs, err := queryIDs(ctx, s.db.R, `SELECT id FROM issues WHERE outside = 1 AND outside_relayed_from = ? AND outside_by = ? COLLATE NOCASE ORDER BY id`, sourceKind, login)
-	if err != nil || len(relayedIssueIDs) == 0 {
+	if err != nil {
 		return err
+	}
+	if sourceKind == "github" {
+		mrows, err := s.db.R.QueryContext(ctx, `SELECT id, description FROM issues WHERE outside = 1 AND outside_relayed_from = 'mirror' ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		for mrows.Next() {
+			var id int64
+			var desc string
+			if err := mrows.Scan(&id, &desc); err != nil {
+				mrows.Close()
+				return err
+			}
+			if a, k, ok := parseMirrorHeaderAuthor(desc); ok && k == sourceKind && strings.EqualFold(a, login) {
+				relayedIssueIDs = append(relayedIssueIDs, id)
+			}
+		}
+		if err := mrows.Close(); err != nil {
+			return err
+		}
+		if err := mrows.Err(); err != nil {
+			return err
+		}
+	}
+	if len(relayedIssueIDs) == 0 {
+		return nil
 	}
 	ok, personOnly, err := s.relayedPersonErr(ctx, s.db.R, f, sourceKind, login)
 	if err != nil || !ok {
@@ -725,6 +780,10 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 	if account == "" {
 		return nil, nil
 	}
+	f, err := s.scanForge(t.QueryRowContext(ctx, `SELECT `+forgeCols+` FROM forges WHERE id = ?`, forgeID))
+	if err != nil {
+		return nil, err
+	}
 	now := s.nowMS()
 	forgeAgent := forgeLoginAgent(account)
 	if _, err := t.ExecContext(ctx, `UPDATE issues
@@ -747,6 +806,55 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 		        AND (a.detail LIKE 'approved an issue %' OR a.detail LIKE 'approved a new title and description %')
 		  )`, forgeID, forgeAgent, forgeAgent, now, forgeID, forgeAgent, forgeAgent); err != nil {
 		return nil, err
+	}
+	// Unwrap quarantined mirror issues' real relayed author from their
+	// mirror header, and release mapped source-forge people immediately
+	// (including on sync_issues = 0 repos that SyncRepo never touches).
+	type qIssue struct {
+		id          int64
+		description string
+	}
+	irows, err := t.QueryContext(ctx, `SELECT id, description FROM issues
+		WHERE outside = 1 AND outside_forge = ? AND outside_relayed_from = 'mirror' ORDER BY id`, forgeID)
+	if err != nil {
+		return nil, err
+	}
+	var qIssues []qIssue
+	for irows.Next() {
+		var qi qIssue
+		if err := irows.Scan(&qi.id, &qi.description); err != nil {
+			irows.Close()
+			return nil, err
+		}
+		qIssues = append(qIssues, qi)
+	}
+	if err := irows.Close(); err != nil {
+		return nil, err
+	}
+	if err := irows.Err(); err != nil {
+		return nil, err
+	}
+	for _, qi := range qIssues {
+		author, sourceKind, ok := parseMirrorHeaderAuthor(qi.description)
+		if !ok || author == "" {
+			continue
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE issues SET outside_by = ?, outside_relayed_from = ? WHERE id = ?`, author, sourceKind, qi.id); err != nil {
+			return nil, err
+		}
+		person, personOnly, err := s.relayedPersonErr(ctx, t, f, sourceKind, author)
+		if err != nil {
+			return nil, err
+		}
+		if person {
+			agent := ""
+			if !personOnly {
+				agent = forgeLoginAgent(author)
+			}
+			if err := s.releaseOutsideIssue(ctx, t, qi.id, agent); err != nil {
+				return nil, err
+			}
+		}
 	}
 	type movedComment struct {
 		commentID, issueID   int64
@@ -779,9 +887,31 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 	}
 	reindexed := map[int64]bool{}
 	for _, m := range moved {
-		// Attribute the held comment to its relayed author when the stored
-		// body names one; the resync rewrites it from the raw forge body.
-		author, relayedFrom := relayedAttribution(m.body, m.author, "mirror")
+		// Attribute the comment to its relayed author when the stored body
+		// carries a full mirror relay header+marker. Mapped source-forge
+		// people stay live (even on sync_issues = 0 repos); strangers move
+		// to outside_text under their real relayed author so later mapping
+		// releases them without waiting for a repo sync.
+		author, relayedFrom := m.author, "mirror"
+		if a, k, ok := parseRelayAuthor(m.body); ok {
+			author, relayedFrom = a, k
+		}
+		if relayedFrom != "mirror" {
+			person, personOnly, err := s.relayedPersonErr(ctx, t, f, relayedFrom, author)
+			if err != nil {
+				return nil, err
+			}
+			if person {
+				agent := ""
+				if !personOnly {
+					agent = forgeLoginAgent(author)
+				}
+				if _, err := t.ExecContext(ctx, `UPDATE comments SET external_author = ?, agent = ? WHERE id = ?`, author, agent, m.commentID); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO outside_text(issue_id, forge_id, external_id, url, author, relayed_from, body, created_at, updated_at)
 			VALUES (?,?,?,?,?,?,?,?,?)`, m.issueID, forgeID, m.extID, m.url, author, relayedFrom, m.body, m.createdAt, m.updatedAt); err != nil {
 			return nil, err
@@ -793,6 +923,86 @@ func (s *Service) quarantineMirrorImports(ctx context.Context, t *tx, forgeID in
 			return nil, err
 		}
 		reindexed[m.issueID] = true
+	}
+	// Unwrap outside_text rows migration 0416 quarantined under the mirror
+	// transport login ('mirror'): rewrite parseable rows to their real
+	// relayed author/source so mapping that author later auto-releases them
+	// without SyncRepo, and immediately restore already-mapped people's
+	// comments (including on sync_issues = 0 repos).
+	orows, err := t.QueryContext(ctx, `SELECT id, issue_id, comment_id, external_id, url, author, body, created_at
+		FROM outside_text WHERE forge_id = ? AND relayed_from = 'mirror' AND discarded = 0 ORDER BY id`, forgeID)
+	if err != nil {
+		return nil, err
+	}
+	var heldMirror []outsideRow
+	for orows.Next() {
+		var o outsideRow
+		o.forgeID, o.relayedFrom = forgeID, "mirror"
+		if err := orows.Scan(&o.id, &o.issueID, &o.commentID, &o.externalID, &o.url, &o.author, &o.body, &o.created); err != nil {
+			orows.Close()
+			return nil, err
+		}
+		heldMirror = append(heldMirror, o)
+	}
+	if err := orows.Close(); err != nil {
+		return nil, err
+	}
+	if err := orows.Err(); err != nil {
+		return nil, err
+	}
+	for _, o := range heldMirror {
+		if o.externalID == "" {
+			if author, sourceKind, ok := parseMirrorHeaderAuthor(o.body); ok && author != "" {
+				if _, err := t.ExecContext(ctx, `UPDATE outside_text SET author = ?, relayed_from = ? WHERE id = ?`, author, sourceKind, o.id); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		author, relayedFrom, ok := parseRelayAuthor(o.body)
+		if !ok {
+			continue
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE outside_text SET author = ?, relayed_from = ? WHERE id = ?`, author, relayedFrom, o.id); err != nil {
+			return nil, err
+		}
+		person, personOnly, err := s.relayedPersonErr(ctx, t, f, relayedFrom, author)
+		if err != nil {
+			return nil, err
+		}
+		if !person {
+			continue
+		}
+		agent := ""
+		if !personOnly {
+			agent = forgeLoginAgent(author)
+		}
+		if _, err := t.ExecContext(ctx, `DELETE FROM outside_text WHERE id = ?`, o.id); err != nil {
+			return nil, err
+		}
+		if !o.commentID.Valid {
+			var exists bool
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM comment_links WHERE forge_id = ? AND external_id = ?)`, forgeID, o.externalID).Scan(&exists); err != nil {
+				return nil, err
+			}
+			if !exists {
+				i, err := s.issueByID(ctx, t, o.issueID, false)
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				if err := s.addForgeComment(ctx, t, f, i, author, agent, o.externalID, o.url, truncateBytes(o.body, maxCommentLen), o.created, true); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			if err := s.setForgeCommentBody(ctx, t, o.commentID.Int64, o.body, agent); err != nil {
+				return nil, err
+			}
+			reindexed[o.issueID] = true
+		}
 	}
 	for issueID := range reindexed {
 		if err := s.reindex(ctx, t, issueID); err != nil {

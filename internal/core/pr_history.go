@@ -409,6 +409,11 @@ func (s *Service) learnPR(ctx context.Context, f *Forge, repo string, number int
 // to, so there an open pull request is taken as a webhook would bring it:
 // a new head sets the bots off and CI is followed, a sync later (WP-31).
 func (s *Service) RefreshPullRequests(ctx context.Context) {
+	defer func() {
+		if ctx.Err() == nil {
+			s.retryPendingMirrorReviewRereads(ctx)
+		}
+	}()
 	lister, ok := s.Forges.(ForgePRLister)
 	if !ok {
 		jobSkip(ctx, "the forge client cannot list pull requests")

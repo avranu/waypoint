@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -474,7 +475,9 @@ func TestRescreenMirrorImports(t *testing.T) {
 		t.Fatal(err)
 	}
 	be.s.Forges = &failingNotesShipForge{shipForge: be.sg, fail: true}
-	be.s.RescreenMirrorImports(be.ctx)
+	if err := be.s.RescreenMirrorImports(be.ctx); err != nil {
+		t.Fatalf("RescreenMirrorImports: %v", err)
+	}
 	be.s.Wait()
 
 	cAlice := be.comment("rc-alice")
@@ -501,25 +504,60 @@ func TestRescreenMirrorImports(t *testing.T) {
 		t.Fatalf("rescreen flag still set after RescreenMirrorImports")
 	}
 	// Without the flag the job is a no-op.
-	be.s.RescreenMirrorImports(be.ctx)
+	if err := be.s.RescreenMirrorImports(be.ctx); err != nil {
+		t.Fatalf("second RescreenMirrorImports: %v", err)
+	}
 	be.s.Wait()
 	if cAlice := be.comment("rc-alice"); cAlice == nil || cAlice.Gone {
 		t.Fatalf("second rescreen without flag damaged alice's comment: %+v", cAlice)
 	}
 }
 
-// A failed quarantine leaves the rescreen flag set, so the next start
-// retries it instead of silently leaving mirror text unscreened.
+// A failed quarantine returns an error (so cmd/waypoint refuses to start
+// serving) and leaves the rescreen flag set so the next start retries it.
+// While the flag remains set, BabysitStatus and ListReviewComments do not
+// expose unquarantined mirror review comments (audit 6050.1).
 func TestRescreenKeepsFlagOnFailure(t *testing.T) {
 	be := newBabysitEnvOn(t, "forgejo")
+	pr := be.open()
+	at := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at)
+		VALUES (?, 'comment', 'rc-stranger-6050', 'mirror', 0, '**mallory** commented on GitHub: secret stranger text', 'mallory', ?, ?, ?)`,
+		pr.ID, at, at, at); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
 		t.Fatal(err)
 	}
+	// While the rescreen flag is set and the forge notes API is down, neither
+	// BabysitStatus nor ListReviewComments may leak the pre-upgrade stranger body.
+	be.s.Forges = &failingNotesShipForge{shipForge: be.sg, fail: true}
+	st, err := be.s.BabysitStatus(be.ctx, be.agent, pr.ID)
+	if err != nil {
+		t.Fatalf("BabysitStatus: %v", err)
+	}
+	for _, c := range st.Comments {
+		if strings.Contains(c.Body, "secret stranger text") {
+			t.Fatalf("BabysitStatus leaked pre-quarantine stranger mirror comment: %+v", c)
+		}
+	}
+	list, err := be.s.ListReviewComments(be.ctx, be.agent, pr.ID)
+	if err != nil {
+		t.Fatalf("ListReviewComments: %v", err)
+	}
+	for _, c := range list {
+		if strings.Contains(c.Body, "secret stranger text") {
+			t.Fatalf("ListReviewComments leaked pre-quarantine stranger mirror comment: %+v", c)
+		}
+	}
+
 	if _, err := be.s.db.W.ExecContext(be.ctx, `ALTER TABLE review_comments RENAME TO review_comments_bak`); err != nil {
 		t.Fatal(err)
 	}
-	be.s.RescreenMirrorImports(be.ctx)
+	if err := be.s.RescreenMirrorImports(be.ctx); err == nil {
+		t.Fatalf("RescreenMirrorImports returned nil after quarantine failure; serve() must refuse to start")
+	}
 	be.s.Wait()
 	var flagged int
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM server_settings WHERE key = ?`, mirrorRescreenSetting).Scan(&flagged); err != nil {
@@ -531,7 +569,9 @@ func TestRescreenKeepsFlagOnFailure(t *testing.T) {
 	if _, err := be.s.db.W.ExecContext(be.ctx, `ALTER TABLE review_comments_bak RENAME TO review_comments`); err != nil {
 		t.Fatal(err)
 	}
-	be.s.RescreenMirrorImports(be.ctx)
+	if err := be.s.RescreenMirrorImports(be.ctx); err != nil {
+		t.Fatalf("RescreenMirrorImports retry: %v", err)
+	}
 	be.s.Wait()
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM server_settings WHERE key = ?`, mirrorRescreenSetting).Scan(&flagged); err != nil {
 		t.Fatal(err)
@@ -539,12 +579,233 @@ func TestRescreenKeepsFlagOnFailure(t *testing.T) {
 	if flagged != 0 {
 		t.Fatalf("flag still set after successful retry")
 	}
+	if c := be.comment("rc-stranger-6050"); c == nil || !c.Gone || c.Body != "" {
+		t.Fatalf("stranger comment not blanked after retry: %+v", c)
+	}
+}
+
+type countingNotesShipForge struct {
+	*shipForge
+	fail  bool
+	calls int
+}
+
+func (f *countingNotesShipForge) PRNotes(ctx context.Context, fg *Forge, repo string, n int) ([]PRNote, error) {
+	f.calls++
+	if f.fail {
+		return nil, errors.New("forge temporarily unavailable")
+	}
+	return f.shipForge.PRNotes(ctx, fg, repo, n)
+}
+
+// A quarantined mirror PR comment blanked during rescreen MUST surface in
+// ListOutsidePR even when the PR's outside queue is already non-empty (e.g.
+// the PR itself is from outside and holds an external_id=” title row), and
+// RefreshPullRequests retries interrupted rereads (audit 6050.2).
+func TestListOutsidePRSyncsBlankedMirrorCommentWhenQueueNonEmpty(t *testing.T) {
+	setup := func(t *testing.T) (*bsEnv, *PullRequest, *countingNotesShipForge) {
+		t.Helper()
+		be := newBabysitEnvOn(t, "forgejo")
+		fj, err := be.s.forgeByID(be.ctx, be.f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Open an outside mirrored PR so outside_pr_text already has a held title row (external_id='').
+		be.s.onForgePull(be.ctx, fj, "me/app", &ForgePR{
+			Number: 12, State: "open", Author: "mirror", Title: "Outside PR title",
+			Body:    "_Opened on GitHub by **stranger** as [#12](https://github.com/me/app/pull/12)._\n\nHi.",
+			HeadSHA: "aaaa111", BaseRef: "main", HeadRef: "ext-branch", URL: "https://git.example.com/me/app/pulls/12",
+		})
+		pr, err := be.s.prByNumber(be.ctx, be.s.db.R, fj.ID, "me/app", 12)
+		if err != nil || pr == nil || !pr.Outside {
+			t.Fatalf("expected outside PR #12, got %+v (%v)", pr, err)
+		}
+		at := be.clockNow().UnixMilli()
+		rawBody := "**mallory** commented on GitHub:\n\nStranger review comment.\n\n<!-- mirror:comment github 60502 -->"
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at)
+			VALUES (?, 'comment', 'n-60502', 'mirror', 0, ?, 'mallory', ?, ?, ?)`, pr.ID, rawBody, at, at, at); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.notes = []PRNote{{ID: "n-60502", Kind: "comment", Author: "mirror", Body: rawBody, At: be.clockNow()}}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+			t.Fatal(err)
+		}
+		cf := &countingNotesShipForge{shipForge: be.sg, fail: true}
+		be.s.Forges = cf
+		if err := be.s.RescreenMirrorImports(be.ctx); err != nil {
+			t.Fatalf("RescreenMirrorImports: %v", err)
+		}
+		be.s.Wait()
+		// Quarantine blanked the comment; forge read failed so outside_pr_text only has the held title so far.
+		cf.fail = false
+		cf.calls = 0
+		return be, pr, cf
+	}
+
+	t.Run("ListOutsidePR syncs when outside queue already has held PR title", func(t *testing.T) {
+		be, pr, cf := setup(t)
+		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+		if err != nil {
+			t.Fatalf("ListOutsidePR: %v", err)
+		}
+		if len(held) != 2 {
+			t.Fatalf("ListOutsidePR = %+v, want 2 rows (PR title + quarantined comment)", held)
+		}
+		if held[0].Kind != OutsidePull || held[1].Author != "mallory" {
+			t.Fatalf("unexpected held rows: %+v", held)
+		}
+		if cf.calls != 1 {
+			t.Fatalf("expected 1 forge notes sync, got %d", cf.calls)
+		}
+		// Once held in outside_pr_text, a subsequent ListOutsidePR does not hit the forge again.
+		if _, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID); err != nil {
+			t.Fatalf("second ListOutsidePR: %v", err)
+		}
+		if cf.calls != 1 {
+			t.Fatalf("second ListOutsidePR made redundant forge call: calls=%d", cf.calls)
+		}
+	})
+
+	t.Run("RefreshPullRequests retries blanked mirror comment reread", func(t *testing.T) {
+		be, pr, cf := setup(t)
+		be.s.RefreshPullRequests(be.ctx)
+		if cf.calls == 0 {
+			t.Fatalf("RefreshPullRequests did not retry pending mirror review reread")
+		}
+		// Now the comment is already in outside_pr_text; ListOutsidePR needs no forge call.
+		cf.calls = 0
+		held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+		if err != nil {
+			t.Fatalf("ListOutsidePR: %v", err)
+		}
+		if len(held) != 2 || held[1].Author != "mallory" {
+			t.Fatalf("expected PR title + mallory comment after RefreshPullRequests, got %+v", held)
+		}
+		if cf.calls != 0 {
+			t.Fatalf("ListOutsidePR made redundant forge call after RefreshPullRequests: calls=%d", cf.calls)
+		}
+	})
+}
+
+// On a repo with sync_issues = 0 (and before any SyncRepo), RescreenMirrorImports
+// immediately releases mapped source-forge people's quarantined issues and
+// comments, and rewrites strangers' held outside_text/issues from the transport
+// login ('mirror') to their real relayed author so later SetForgePeople releases
+// them without needing SyncRepo (audits 6050.4 and 6050.5).
+func TestRescreenReleasesMappedAndUnwrapsMirrorOnSyncOffRepo(t *testing.T) {
+	w := newOutsideWorld(t)
+	e := w.e
+	// Turn w.f into a Forgejo mirror forge with sync_issues = 0 on its repo.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo', mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE project_repos SET sync_issues = 0 WHERE forge_id = ?`, w.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	gh, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Name: str("gh-src"), Kind: str("github"), BaseURL: str("https://github.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SetForgePeople(e.ctx, e.admin, gh.ID, []ForgePersonInput{
+		{Login: "alice", User: e.admin.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed issues and outside_text rows in the exact state migration 0416 leaves
+	// behind on a sync_issues = 0 repo.
+	hostKey := e.issue(e.admin, IssueInput{Project: w.p.Key, Title: "Host issue"}).Key
+	hostID := e.get(e.admin, hostKey).ID
+	aliceIssue := e.issue(e.admin, IssueInput{Project: w.p.Key, Title: "Alice mirrored", Description: "_Opened on GitHub by **alice** as #10._\n\nAlice body."})
+	bobIssue := e.issue(e.admin, IssueInput{Project: w.p.Key, Title: "Bob mirrored", Description: "_Opened on GitHub by **bob** as #11._\n\nBob body."})
+	for _, id := range []int64{aliceIssue.ID, bobIssue.ID} {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues
+			SET draft = 1, outside = 1, outside_by = '', outside_forge = ?, outside_relayed_from = 'mirror', outside_quarantined = 1
+			WHERE id = ?`, w.f.ID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceBody := "**alice** commented on GitHub:\n\nAlice comment.\n\n<!-- forge-sync:comment github 501 -->"
+	bobBody := "**bob** commented on GitHub:\n\nBob comment.\n\n<!-- forge-sync:comment github 502 -->"
+	forgedBody := "**bob** commented on GitHub:\n\nForged without marker."
+	for _, row := range []struct{ extID, body string }{
+		{"501", aliceBody},
+		{"502", bobBody},
+		{"503", forgedBody},
+	} {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO outside_text(issue_id, forge_id, external_id, url, author, relayed_from, body, created_at, updated_at)
+			VALUES (?, ?, ?, 'https://git.example.com/c/' || ?, 'forge-sync', 'mirror', ?, 1, 1)`, hostID, w.f.ID, row.extID, row.extID, row.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.RescreenMirrorImports(e.ctx); err != nil {
+		t.Fatalf("RescreenMirrorImports: %v", err)
+	}
+	e.s.Wait()
+
+	// 6050.4: Mapped person alice's issue & comment are released even with sync_issues = 0.
+	if d := e.get(e.admin, aliceIssue.Key); d.Draft || d.Outside {
+		t.Fatalf("mapped person issue stayed hidden on sync_issues=0 repo: %+v", d.Issue)
+	}
+	cs := e.comments(hostKey)
+	if len(cs) != 1 || cs[0].Body != aliceBody || cs[0].Author == nil || cs[0].Author.Username != "alice" {
+		t.Fatalf("mapped person comment not restored on sync_issues=0 repo: %+v", cs)
+	}
+	// 6050.5: Unmapped bob's issue & comment were unwrapped from 'mirror' to ('bob', 'github');
+	// the markerless forged comment stays under ('forge-sync', 'mirror').
+	if d := e.get(e.admin, bobIssue.Key); !d.Draft || !d.Outside || d.OutsideBy != "bob" {
+		t.Fatalf("unmapped bob issue not held with outside_by=bob: %+v", d.Issue)
+	}
+	var bobAuthor, bobFrom, forgedAuthor, forgedFrom string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT author, relayed_from FROM outside_text WHERE issue_id = ? AND external_id = '502'`, hostID).Scan(&bobAuthor, &bobFrom); err != nil {
+		t.Fatal(err)
+	}
+	if bobAuthor != "bob" || bobFrom != "github" {
+		t.Fatalf("held bob comment = (%q, %q), want (bob, github)", bobAuthor, bobFrom)
+	}
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT author, relayed_from FROM outside_text WHERE issue_id = ? AND external_id = '503'`, hostID).Scan(&forgedAuthor, &forgedFrom); err != nil {
+		t.Fatal(err)
+	}
+	if forgedAuthor != "forge-sync" || forgedFrom != "mirror" {
+		t.Fatalf("markerless forged comment = (%q, %q), want (forge-sync, mirror)", forgedAuthor, forgedFrom)
+	}
+
+	// Also insert a raw 'mirror'-tagged row for carol (simulating SetForgePeople before rescreen).
+	carolBody := "**carol** commented on GitHub:\n\nCarol comment.\n\n<!-- forge-sync:comment github 504 -->"
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO outside_text(issue_id, forge_id, external_id, url, author, relayed_from, body, created_at, updated_at)
+		VALUES (?, ?, '504', 'https://git.example.com/c/504', 'forge-sync', 'mirror', ?, 2, 2)`, hostID, w.f.ID, carolBody); err != nil {
+		t.Fatal(err)
+	}
+	// Mapping bob and carol via SetForgePeople WITHOUT SyncRepo releases bob's issue &
+	// comment and carol's raw-'mirror' comment, while keeping the forged markerless row held.
+	if _, err := e.s.SetForgePeople(e.ctx, e.admin, gh.ID, []ForgePersonInput{
+		{Login: "alice", User: e.admin.User.Username, PersonOnly: true},
+		{Login: "bob", User: e.admin.User.Username, PersonOnly: true},
+		{Login: "carol", User: e.admin.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d := e.get(e.admin, bobIssue.Key); d.Draft || d.Outside {
+		t.Fatalf("bob issue not released on SetForgePeople without SyncRepo: %+v", d.Issue)
+	}
+	cs = e.comments(hostKey)
+	if len(cs) != 3 {
+		t.Fatalf("expected alice, bob, carol comments released without SyncRepo, got %+v", cs)
+	}
+	if held := w.outside(hostKey); len(held) != 1 || held[0].Body != forgedBody {
+		t.Fatalf("expected only markerless forged comment to stay held, got %+v", held)
+	}
 }
 
 // A mirror changes-requested row recorded before relay identity was stored
 // (bot=1, relay_author=”) still holds the merge: changesRequestedBy
 // attributes it from its stored header at read time. Blank transport rows
-// and trusted-bot headers hold nothing.
+// (whatever their relayed_from, including non-mirror values like 'github')
+// and trusted-bot headers hold nothing (c11935).
 func TestChangesRequestedByUnattributedMirrorRow(t *testing.T) {
 	be := newBabysitEnvOn(t, "forgejo")
 	pr := be.open()
@@ -554,6 +815,10 @@ func TestChangesRequestedByUnattributedMirrorRow(t *testing.T) {
 			VALUES (?, 'changes_requested', 'mirror', 1, '**alice** requested changes on GitHub: hold it', 'ev-alice', ?)`,
 		`INSERT INTO pr_events(pr_id, kind, actor, bot, body, ext_id, created_at)
 			VALUES (?, 'changes_requested', 'mirror', 0, '', 'ev-blank', ?)`,
+		`INSERT INTO pr_events(pr_id, kind, actor, relay_author, relayed_from, bot, body, ext_id, created_at)
+			VALUES (?, 'changes_requested', 'mirror', '', 'github', 0, '', 'ev-blank-gh', ?)`,
+		`INSERT INTO pr_events(pr_id, kind, actor, relay_author, relayed_from, bot, body, ext_id, created_at)
+			VALUES (?, 'changes_requested', 'mirror', '', 'github', 0, '**bob** requested changes on GitHub: please fix', 'ev-bob-gh', ?)`,
 		`INSERT INTO pr_events(pr_id, kind, actor, bot, body, ext_id, created_at)
 			VALUES (?, 'changes_requested', 'mirror', 1, '**coderabbitai[bot]** requested changes on GitHub: nit', 'ev-cr', ?)`,
 	} {
@@ -565,7 +830,26 @@ func TestChangesRequestedByUnattributedMirrorRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != "alice" {
-		t.Fatalf("changesRequestedBy = %v, want [alice]", got)
+	if len(got) != 2 || got[0] != "alice" || got[1] != "bob" {
+		t.Fatalf("changesRequestedBy = %v, want [alice bob] (never mirror)", got)
+	}
+	// backfillMirrorRelay also normalizes relay_author='' rows with non-mirror relayed_from.
+	if err := be.s.write(be.ctx, SystemActor(), func(t *tx) error {
+		return be.s.backfillMirrorRelay(be.ctx, t, be.f.ID, "mirror")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var blankFrom, bobAuthor, bobFrom string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT relayed_from FROM pr_events WHERE ext_id = 'ev-blank-gh'`).Scan(&blankFrom); err != nil {
+		t.Fatal(err)
+	}
+	if blankFrom != "mirror" {
+		t.Fatalf("ev-blank-gh relayed_from after backfill = %q, want mirror", blankFrom)
+	}
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT relay_author, relayed_from FROM pr_events WHERE ext_id = 'ev-bob-gh'`).Scan(&bobAuthor, &bobFrom); err != nil {
+		t.Fatal(err)
+	}
+	if bobAuthor != "bob" || bobFrom != "github" {
+		t.Fatalf("ev-bob-gh after backfill = (%q, %q), want (bob, github)", bobAuthor, bobFrom)
 	}
 }

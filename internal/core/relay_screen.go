@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -444,7 +445,12 @@ func (s *Service) relayedAgentAccountErr(ctx context.Context, q queryer, f *Forg
 		JOIN forges g ON g.id = fp.forge_id
 		WHERE g.kind = ? AND fp.login = ? COLLATE NOCASE AND fp.user_id IS NULL
 			AND (g.mirror_account = '' OR lower(g.mirror_account) != lower(fp.login))
-	)`, sourceKind, login).Scan(&isAgent)
+	) AND NOT EXISTS(
+		SELECT 1 FROM forge_people fp
+		JOIN forges g ON g.id = fp.forge_id
+		WHERE g.kind = ? AND fp.login = ? COLLATE NOCASE AND fp.user_id IS NOT NULL
+			AND (g.mirror_account = '' OR lower(g.mirror_account) != lower(fp.login))
+	)`, sourceKind, login, sourceKind, login).Scan(&isAgent)
 	return isAgent, err
 }
 
@@ -596,6 +602,18 @@ func parseStoredRelayHeader(body string) (author, sourceKind string, ok bool) {
 	return r.author, r.forge, true
 }
 
+// parseRelayAuthor strictly unwraps a full mirror relay comment (leading
+// header + trailing marker via parseRelay, matching runtime screenForgeComment).
+// Used whenever auto-releasing or promoting relayed content without human approval.
+func parseRelayAuthor(body string) (author, sourceKind string, ok bool) {
+	if r, parsed := parseRelay(body); parsed {
+		if a := strings.TrimSpace(r.author); a != "" {
+			return a, r.forge, true
+		}
+	}
+	return "", "", false
+}
+
 // relayedAttribution unwraps a mirror transport attribution (author is the
 // mirror login, relayedFrom "mirror") to the relayed author and source forge
 // named in body's relay header, when one parses. Text quarantined before a
@@ -606,8 +624,8 @@ func relayedAttribution(body, author, relayedFrom string) (string, string) {
 	if relayedFrom != "mirror" {
 		return author, relayedFrom
 	}
-	if r, ok := parseRelay(body); ok {
-		return strings.TrimSpace(r.author), r.forge
+	if a, src, ok := parseRelayAuthor(body); ok {
+		return a, src
 	}
 	if a, src, ok := parseStoredRelayHeader(body); ok {
 		return a, src
@@ -687,7 +705,7 @@ func (s *Service) backfillMirrorRelay(ctx context.Context, q queryer, forgeID in
 	rows, err := q.QueryContext(ctx, `SELECT e.id, e.body FROM pr_events e
 		JOIN pull_requests pr ON pr.id = e.pr_id
 		WHERE pr.forge_id = ? AND lower(e.actor) = lower(?)
-		  AND e.relay_author = '' AND e.relayed_from IN ('', 'mirror')`, forgeID, account)
+		  AND e.relay_author = ''`, forgeID, account)
 	if err != nil {
 		return err
 	}
@@ -813,41 +831,117 @@ func (s *Service) backfillMirrorRelay(ctx context.Context, q queryer, forgeID in
 // once it has re-screened them from the forge.
 const mirrorRescreenSetting = "mirror_rescreen_pending"
 
+// mirrorRescreenPending reports whether migration 0416's local quarantine has
+// not yet completed (failing closed if the flag cannot be read).
+func (s *Service) mirrorRescreenPending(ctx context.Context, q queryer) bool {
+	v, err := s.serverSetting(ctx, q, mirrorRescreenSetting)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read mirror rescreen flag", "err", err)
+		}
+		return true
+	}
+	return v != ""
+}
+
+// hasPendingMirrorReviewReread reports whether prID has any blanked
+// quarantined mirror review comment that has not yet been re-read from the
+// forge into outside_pr_text (or restored as live).
+func (s *Service) hasPendingMirrorReviewReread(ctx context.Context, q queryer, prID int64) bool {
+	var pending bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM review_comments c
+		JOIN pull_requests p ON p.id = c.pr_id
+		JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
+		WHERE c.pr_id = ? AND c.gone_at IS NOT NULL AND c.body = ''
+		  AND c.kind != 'finding' AND c.finding_id IS NULL
+		  AND lower(c.author) = lower(g.mirror_account)
+		  AND NOT EXISTS (
+		      SELECT 1 FROM outside_pr_text o
+		      WHERE o.pr_id = c.pr_id AND o.external_id != ''
+		        AND (o.external_id = c.ext_id
+		             OR (c.kind = 'relayed' AND instr(c.ext_id, o.external_id || '.') = 1))
+		  )
+	)`, prID).Scan(&pending)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "check pending mirror review reread", "pr", prID, "err", err)
+		}
+		return false
+	}
+	return pending
+}
+
+// retryPendingMirrorReviewRereads re-reads open/draft mirror PRs that still
+// have blanked quarantined review comments without a covering outside_pr_text
+// row (e.g. after a transient forge failure or a process exit before a
+// background reread finished).
+func (s *Service) retryPendingMirrorReviewRereads(ctx context.Context) {
+	ids, err := queryIDs(ctx, s.db.R, `SELECT DISTINCT c.pr_id FROM review_comments c
+		JOIN pull_requests p ON p.id = c.pr_id
+		JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
+		WHERE p.state IN ('open', 'draft')
+		  AND c.gone_at IS NOT NULL AND c.body = ''
+		  AND c.kind != 'finding' AND c.finding_id IS NULL
+		  AND lower(c.author) = lower(g.mirror_account)
+		  AND NOT EXISTS (
+		      SELECT 1 FROM outside_pr_text o
+		      WHERE o.pr_id = c.pr_id AND o.external_id != ''
+		        AND (o.external_id = c.ext_id
+		             OR (c.kind = 'relayed' AND instr(c.ext_id, o.external_id || '.') = 1))
+		  )
+		ORDER BY c.pr_id`)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list pending mirror review rereads", "err", err)
+		}
+		return
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		pr, err := s.prByID(ctx, s.db.R, id)
+		if err != nil {
+			continue
+		}
+		if _, err := s.syncReviewComments(ctx, pr); err != nil && readFault(err) && !errors.Is(err, ErrNotFound) {
+			s.log.WarnContext(ctx, "retry mirror review comment reread", "pr", id, "err", err)
+		}
+	}
+}
+
 // RescreenMirrorImports runs the one-time rescreen migration 0416 arms:
 // for each forge with a mirror account it runs the same local quarantine a
-// forge gaining a mirror account gets (backfill relay identity, blank
-// unapproved mirror review comments) synchronously, clears the flag only
-// when every such forge quarantined successfully, and re-reads issue/PR
-// text from the forge in the background so mapped people's text is
-// released and strangers' is held under their real author — instead of
-// waiting for the periodic sync, which leaves correctly admitted text
-// hidden. The synchronous quarantine is what makes calling this before
-// the HTTP listener starts (cmd/waypoint) safe: no request can observe
-// unquarantined mirror text afterwards. Forge re-read failures do not
-// re-arm the flag: the periodic sync and sync-on-read (ListReviewComments,
-// ListOutsidePR) retry them, and issues on repos with sync off stay
-// drafted for a person to publish, as in 0077. It is a no-op without the
-// flag, safe to rerun after a failure (the flag stays set), and every
-// step keys off rows a previous run left behind.
-func (s *Service) RescreenMirrorImports(ctx context.Context) {
+// forge gaining a mirror account gets (unwrap/release mapped issues &
+// comments, backfill relay identity, blank unapproved mirror review comments)
+// synchronously, clears the flag only when every such forge quarantined
+// successfully, and re-reads issue/PR text from the forge in the background.
+// It returns an error if any local quarantine step fails (leaving the flag
+// set) so cmd/waypoint refuses to start serving while pre-upgrade mirror PR
+// text is still unquarantined. Forge re-read failures do not re-arm the flag:
+// periodic RefreshPullRequests / SyncAllRepos and sync-on-read
+// (ListReviewComments, ListOutsidePR) retry them. It is a no-op without the
+// flag and safe to rerun after a failure.
+func (s *Service) RescreenMirrorImports(ctx context.Context) error {
 	v, err := s.serverSetting(ctx, s.db.R, mirrorRescreenSetting)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read mirror rescreen flag", "err", err)
 		}
-		return
+		return fmt.Errorf("read mirror rescreen flag: %w", err)
 	}
 	if v == "" {
-		return
+		return nil
 	}
 	forges, err := s.forges(ctx)
 	if err != nil {
 		s.log.WarnContext(ctx, "mirror rescreen: list forges", "err", err)
-		return
+		return fmt.Errorf("list forges: %w", err)
 	}
 	var reread []int64
 	var forgeIDs []int64
-	failed := false
+	var firstErr error
 	for _, f := range forges {
 		if strings.TrimSpace(f.MirrorAccount) == "" {
 			continue
@@ -860,22 +954,24 @@ func (s *Service) RescreenMirrorImports(ctx context.Context) {
 		})
 		if err != nil {
 			s.log.WarnContext(ctx, "mirror rescreen: quarantine", "forge", f.ID, "err", err)
-			failed = true
+			if firstErr == nil {
+				firstErr = fmt.Errorf("quarantine forge %d: %w", f.ID, err)
+			}
 			continue
 		}
 		reread = append(reread, ids...)
 		forgeIDs = append(forgeIDs, f.ID)
 	}
-	if failed {
+	if firstErr != nil {
 		s.log.WarnContext(ctx, "mirror rescreen: quarantine failed for a forge; flag left set for the next start")
-		return
+		return firstErr
 	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		_, err := t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, mirrorRescreenSetting)
 		return err
 	}); err != nil {
 		s.log.WarnContext(ctx, "mirror rescreen: clear flag", "err", err)
-		return
+		return fmt.Errorf("clear mirror rescreen flag: %w", err)
 	}
 	bg := context.WithoutCancel(ctx)
 	s.goBG(func() {
@@ -884,6 +980,7 @@ func (s *Service) RescreenMirrorImports(ctx context.Context) {
 			s.syncForgeIssues(bg, id)
 		}
 	})
+	return nil
 }
 
 // syncForgeIssues re-reads a forge's repos' issues and comments now, one

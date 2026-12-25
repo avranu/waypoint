@@ -158,7 +158,7 @@ func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string,
 		LEFT JOIN forge_people fp ON fp.forge_id = p.forge_id AND fp.login = e.actor
 		WHERE e.pr_id = ? AND e.actor != '' AND e.kind IN ('approved','changes_requested')
 			AND (e.bot = 0 OR (fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
-				AND e.relay_author = '' AND e.relayed_from IN ('', 'mirror')))
+				AND e.relay_author = ''))
 			AND CASE
 				WHEN fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
 				THEN e.relay_author = ''
@@ -207,9 +207,10 @@ func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string,
 	for _, r := range evs {
 		who := cmp(r.relayAuthor, r.actor)
 		source := r.relayedFrom
-		if r.relayAuthor == "" && (source == "" || strings.EqualFold(source, "mirror")) && r.mirror != "" && strings.EqualFold(r.actor, r.mirror) {
-			// Unattributed mirror row: attribute it from its stored header
-			// or ignore it (blank transport rows hold nothing).
+		if r.relayAuthor == "" && r.mirror != "" && strings.EqualFold(r.actor, r.mirror) {
+			// Unattributed mirror row (whatever its relayed_from): attribute it
+			// from its stored header or ignore it (blank transport rows hold
+			// nothing and must never fall through to the mirror's own login).
 			author, parsedSource, ok := relayHeaderOf(r.body)
 			if !ok || author == "" {
 				continue

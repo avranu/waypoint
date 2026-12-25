@@ -443,11 +443,13 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	}
 	httpSrv.RegisterOnShutdown(srv.Shutdown)
 	// Run the 0416 mirror rescreen's local quarantine synchronously, before
-	// anything serves: until it runs, pre-upgrade mirror PR text is still
+	// anything serves: until it succeeds, pre-upgrade mirror PR text is still
 	// live in the database exactly as the old trusted-mirror code left it.
-	// The forge re-reads it sets off run in the background. No-op without
-	// the migration's flag.
-	svc.RescreenMirrorImports(ctx)
+	// Fail startup rather than serve unquarantined stranger text. The forge
+	// re-reads it sets off run in the background. No-op without the flag.
+	if err := svc.RescreenMirrorImports(ctx); err != nil {
+		return fmt.Errorf("mirror rescreen: %w", err)
+	}
 	go svc.RunScheduler(ctx)
 	go svc.RunBots(ctx)
 	go svc.RunAutomationRuns(ctx)
