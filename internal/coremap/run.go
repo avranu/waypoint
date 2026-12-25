@@ -219,7 +219,11 @@ func canonicalPath(p string) string {
 			break
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(cur), target)
+			dir := filepath.Dir(cur)
+			if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = resolvedDir
+			}
+			target = filepath.Join(dir, target)
 		}
 		cur = filepath.Clean(target)
 	}

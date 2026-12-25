@@ -140,7 +140,8 @@ func TestSamePathCanonicalizesSpellings(t *testing.T) {
 	if !samePath(target, link) {
 		t.Error("symlink to target did not match")
 	}
-	// Relative dangling symlink resolves against the symlink's parent directory.
+	// Relative dangling symlink resolves against the symlink's parent directory,
+	// even when accessed through a symlinked ancestor directory.
 	missingTarget := filepath.Join(dir, "missing.txt")
 	relLink := filepath.Join(sub, "rel-link.txt")
 	if err := os.Symlink(filepath.Join("..", "missing.txt"), relLink); err != nil {
@@ -148,6 +149,15 @@ func TestSamePathCanonicalizesSpellings(t *testing.T) {
 	}
 	if !samePath(missingTarget, relLink) {
 		t.Errorf("relative dangling symlink %q did not match %q", relLink, missingTarget)
+	}
+	aliasParent := t.TempDir()
+	subAlias := filepath.Join(aliasParent, "sub-alias")
+	if err := os.Symlink(sub, subAlias); err != nil {
+		t.Fatal(err)
+	}
+	throughAlias := filepath.Join(subAlias, "rel-link.txt")
+	if !samePath(missingTarget, throughAlias) {
+		t.Errorf("relative dangling symlink via symlinked parent %q did not match %q", throughAlias, missingTarget)
 	}
 	// Symlink cycles terminate cleanly rather than looping forever.
 	loopA := filepath.Join(dir, "loop-a.txt")

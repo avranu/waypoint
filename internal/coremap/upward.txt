@@ -30,6 +30,7 @@ ai>jev
 ai>outside
 ai>pr
 ai>review
+ai>safety
 ai>search
 ai>server
 ai>surplus
@@ -53,6 +54,7 @@ audit>quota
 audit>review
 audit>runner
 audit>structured
+audit>usage
 audit>verify
 audit>work
 automation>babysit
@@ -86,7 +88,7 @@ autopilot>structured
 autopilot>typed
 autopilot>wakeups
 babysit>drift
-babysit>fable
+babysit>escalation
 babysit>goal
 babysit>late
 babysit>nitpicks
@@ -108,7 +110,7 @@ code>autopilot
 code>babysit
 code>ci
 code>drift
-code>fable
+code>escalation
 code>followups
 code>goal
 code>leftover
@@ -175,6 +177,7 @@ glossary>search
 glossary>session
 glossary>usage
 goal>scheduler
+goal>surplus
 handoff>autopilot
 handoff>session
 hold>task
@@ -228,7 +231,6 @@ kernel>cross
 kernel>delegation
 kernel>env
 kernel>event
-kernel>fable
 kernel>fanout
 kernel>follow
 kernel>followups
@@ -284,6 +286,7 @@ llm>audit
 llm>gateway
 llm>issues
 llm>review
+llm>usage
 merge>babysit
 merge>drift
 merge>goal
@@ -312,7 +315,7 @@ pr>ci
 pr>code
 pr>draft
 pr>drift
-pr>fable
+pr>escalation
 pr>findings
 pr>gate
 pr>goal
@@ -342,7 +345,6 @@ provenance>session
 provenance>task
 provenance>typed
 quota>babysit
-quota>fable
 relayed>review
 requests>automation
 requests>autopilot
@@ -356,6 +358,7 @@ requests>permission
 requests>refs
 requests>refusals
 requests>review
+requests>safety
 requests>search
 requests>server
 requests>session
@@ -390,7 +393,7 @@ runner>cache
 runner>ci
 runner>code
 runner>deferred
-runner>fable
+runner>escalation
 runner>merge
 runner>objective
 runner>pr
@@ -402,7 +405,11 @@ runner>session
 runner>surplus
 runner>task
 runner>typed
+runner>usage
 runner>wakeups
+safety>goal
+safety>review
+safety>surplus
 scheduler>periodic
 search>goal
 search>relation
@@ -432,9 +439,12 @@ task>experiments
 task>goal
 task>leftover
 task>prep
+task>review
+task>safety
 task>server
 task>session
 task>structured
+task>surplus
 timetrack>automation
 transcripts>collector
 typed>cache
