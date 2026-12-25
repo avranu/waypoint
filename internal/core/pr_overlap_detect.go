@@ -225,10 +225,11 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		// how many) and is active, terminal (StatusResolved only when decided by
 		// keep_separate — stale-resolved rows re-open if the pair becomes
 		// eligible again), or cooling down.
-		hasActiveRow, decided := false, false
+		hasActiveRow, decided, newRels := false, false, false
 		if cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID)); err == nil {
 			hasActiveRow = !proverlap.IsTerminal(cur.Status)
 			decided = overlapKeptSeparate(cur)
+			newRels = hasNewOverlapRelation(rels, cur.Relations)
 			if !forceRecheck {
 				sameHeads := sameSHA(cur.LowHeadSHA, low.HeadSHA) && sameSHA(cur.HighHeadSHA, high.HeadSHA)
 				sameRels := sameOverlapRelations(rels, cur.Relations)
@@ -249,6 +250,10 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		}
 
 		s.loadOverlapFiles(ctx, sib)
+		if forceRecheck && decided && !newRels && !(low.filesKnown && high.filesKnown) {
+			unchecked = append(unchecked, fmt.Sprintf("#%d", sib.Number))
+			continue
+		}
 		sumA := prToSummary(low)
 		sumB := prToSummary(high)
 
@@ -258,8 +263,6 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 			if low.filesKnown && high.filesKnown {
 				s.resolveOverlapPairIfNoLongerOverlapping(ctx, low.ID, high.ID, "overlap/conflict signals are no longer present")
 				s.dropWeighedFromSeparatePair(ctx, low, high, rels)
-			} else if forceRecheck && decided {
-				unchecked = append(unchecked, fmt.Sprintf("#%d", sib.Number))
 			}
 			continue
 		}
@@ -620,20 +623,25 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		relsChanged := newRels || hasNewOverlapRelation(cur.Relations, sig.Relations)
 
 		filesKnown := low.filesKnown && high.filesKnown
+		// What a row that isn't assessed afresh records. Without both diffs
+		// sig knows only the relations, so the files last compared stay.
+		severity, keepReasons, keepShared, keepConflicts := sig.Severity, reasonsJSON, sharedJSON, conflictJSON
+		if !filesKnown {
+			severity = cur.Severity
+			keepReasons, _ = json.Marshal(cur.Reasons)
+			keepShared, _ = json.Marshal(cur.SharedFiles)
+			keepConflicts, _ = json.Marshal(cur.ConflictFiles)
+		}
 
 		// updateKeptSeparate moves a decided row to the current heads and
 		// relations. Its shared files stay the ones the decision weighed: later
 		// pushes are compared with those. A conflict that is gone is dropped,
 		// so its return counts as new.
 		updateKeptSeparate := func() error {
-			conflicts, _ := json.Marshal(cur.ConflictFiles)
-			if filesKnown {
-				conflicts = conflictJSON
-			}
 			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 				SET low_head_sha = ?, high_head_sha = ?, conflict_files_json = ?, relations_json = ?,
 				    suggested_parent_pr_id = ?, updated_at = ?
-				WHERE id = ?`, low.HeadSHA, high.HeadSHA, string(conflicts), string(relsJSON), sugParent, now, cur.ID)
+				WHERE id = ?`, low.HeadSHA, high.HeadSHA, string(keepConflicts), string(relsJSON), sugParent, now, cur.ID)
 			return err
 		}
 
@@ -643,13 +651,18 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		// keep status, stage, request_id, roles, and attempts intact so the merge
 		// hold cannot be dropped without a person deciding (c11093, 5525.1).
 		if overlapProtectedFromAutoReset(cur) {
+			lowHead, highHead := low.HeadSHA, high.HeadSHA
+			if !filesKnown {
+				// Stay at the heads last compared, so a later sweep compares these.
+				lowHead, highHead = cur.LowHeadSHA, cur.HighHeadSHA
+			}
 			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 				SET base_ref = ?, low_head_sha = ?, high_head_sha = ?, severity = ?, reasons_json = ?,
 				    shared_files_json = ?, conflict_files_json = ?, relations_json = ?,
 				    suggested_parent_pr_id = ?, updated_at = ?
 				WHERE id = ?`,
-				low.BaseRef, low.HeadSHA, high.HeadSHA, sig.Severity, string(reasonsJSON),
-				string(sharedJSON), string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+				low.BaseRef, lowHead, highHead, severity, string(keepReasons),
+				string(keepShared), string(keepConflicts), string(relsJSON), sugParent, now, cur.ID)
 			if err != nil {
 				return err
 			}
@@ -716,8 +729,8 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 				SET base_ref = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
 				    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?
 				WHERE id = ?`,
-				low.BaseRef, sig.Severity, string(reasonsJSON), string(sharedJSON),
-				string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+				low.BaseRef, severity, string(keepReasons), string(keepShared),
+				string(keepConflicts), string(relsJSON), sugParent, now, cur.ID)
 			if err != nil {
 				return err
 			}
@@ -773,8 +786,8 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 						SET low_head_sha = ?, high_head_sha = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
 						    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?
 						WHERE id = ?`,
-						low.HeadSHA, high.HeadSHA, sig.Severity, string(reasonsJSON), string(sharedJSON),
-						string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+						low.HeadSHA, high.HeadSHA, severity, string(keepReasons), string(keepShared),
+						string(keepConflicts), string(relsJSON), sugParent, now, cur.ID)
 					if err != nil {
 						return err
 					}
@@ -808,8 +821,8 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 					SET severity = ?, reasons_json = ?, shared_files_json = ?,
 					    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?
 					WHERE id = ?`,
-					sig.Severity, string(reasonsJSON), string(sharedJSON),
-					string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+					severity, string(keepReasons), string(keepShared),
+					string(keepConflicts), string(relsJSON), sugParent, now, cur.ID)
 				return err
 			}
 		case proverlap.StatusQueued:

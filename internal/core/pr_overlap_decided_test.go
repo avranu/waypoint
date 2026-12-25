@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -58,19 +59,26 @@ func decidedOverlapEnv(t *testing.T, follows bool) *bsEnv {
 	return be
 }
 
-// relateOverlap links a new issue to each pull request, #61's following #60's.
-func (be *bsEnv) relateOverlap(t *testing.T) {
+// linkOverlapIssues links a new issue to each pull request, #60's first.
+func (be *bsEnv) linkOverlapIssues(t *testing.T) []*IssueDetail {
 	t.Helper()
-	var keys []string
+	var issues []*IssueDetail
 	for _, n := range []int{60, 61} {
 		iss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Type: "task", Title: fmt.Sprintf("Task %d", n)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		linkPRToIssue(t, be, iss.ID, be.pr(n))
-		keys = append(keys, iss.Key)
+		issues = append(issues, iss)
 	}
-	if err := be.s.AddRelation(be.ctx, be.admin, keys[1], "follows", keys[0]); err != nil {
+	return issues
+}
+
+// relateOverlap links a new issue to each pull request, #61's following #60's.
+func (be *bsEnv) relateOverlap(t *testing.T) {
+	t.Helper()
+	issues := be.linkOverlapIssues(t)
+	if err := be.s.AddRelation(be.ctx, be.admin, issues[1].Key, "follows", issues[0].Key); err != nil {
 		t.Fatal(err)
 	}
 	be.s.Wait()
@@ -168,6 +176,12 @@ func TestPROverlapKeepSeparateReopensOnWhatItDidNotWeigh(t *testing.T) {
 		},
 		"new hunk conflict": func(t *testing.T, be *bsEnv) {
 			be.pushOverlap(t, 60, "60bbb", 300, "a.go")
+		},
+		"new shared file on #61": func(t *testing.T, be *bsEnv) {
+			be.pushOverlap(t, 61, "61bbb", 300, "a.go", "b.go", "only60.go")
+		},
+		"new hunk conflict on #61": func(t *testing.T, be *bsEnv) {
+			be.pushOverlap(t, 61, "61bbb", 10, "a.go")
 		},
 		"new relation": func(t *testing.T, be *bsEnv) {
 			be.relateOverlap(t)
@@ -653,14 +667,12 @@ func TestPROverlapKeepSeparateReopensAfterPairStoppedOverlapping(t *testing.T) {
 		be := decidedOverlapEnv(t, false)
 		be.pushOverlap(t, 60, "60bbb", 300, "a.go", "b.go")
 		be.keepSeparate(t)
-		be.relateOverlap(t)
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE issue_relations SET kind = 'relates' WHERE kind = 'follows'`); err != nil {
+		issues := be.linkOverlapIssues(t)
+		be.s.Wait()
+		be.wantDecided(t, "after linking issues without a relation")
+		// Written directly, so no check runs before the push that parts them.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO issue_relations(source_id, target_id, kind, created_at) VALUES (?, ?, 'relates', 1)`, issues[1].ID, issues[0].ID); err != nil {
 			t.Fatal(err)
-		}
-		if ov := be.overlap(t); ov.Status == proverlap.StatusQueued { // the link itself reopened it: decide again without it
-			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = 'resolved', action = 'keep_separate', relations_json = '[]', runner_job_id = NULL`); err != nil {
-				t.Fatal(err)
-			}
 		}
 		be.pushOverlap(t, 60, "60ccc", 300, "only60.go")
 		if ov := be.overlap(t); len(ov.Relations) != 0 || len(ov.ConflictFiles) != 0 {
@@ -843,18 +855,85 @@ func TestPROverlapAgentClearHidesUnseenRelations(t *testing.T) {
 // A forced check that can't compare a decided pair says so: no later sweep
 // reopens the decision in its place.
 func TestPROverlapForcedCheckReportsUnreadableDecidedPair(t *testing.T) {
+	for name, follows := range map[string]bool{"files only": false, "linked issues": true} {
+		t.Run(name, func(t *testing.T) {
+			be := decidedOverlapEnv(t, follows)
+			be.keepSeparate(t)
+			be.s.Forges = &lagging60Forge{shipForge: be.sg, sha: "60aaa"}
+			be.pushOverlap(t, 60, "60bbb", 12, "a.go", "b.go")
+			if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err == nil || !strings.Contains(err.Error(), "#61") {
+				t.Fatalf("forced check while #60's diff lags: err = %v, want one naming the pair not checked", err)
+			}
+			if ov := be.overlap(t); ov.Status != proverlap.StatusResolved || ov.LowHeadSHA != "60aaa" {
+				t.Fatalf("overlap = %s at %s, want the decision kept at 60aaa", ov.Status, ov.LowHeadSHA)
+			}
+			be.s.Forges = be.sg
+			setOverlapDiffNow(be, "60bbb", overlapTouch(12, "a.go", "b.go"))
+			if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
+			be.wantReopened(t, "once the diff can be read")
+		})
+	}
+}
+
+// A new relation needs no diff to reopen a decided pair, so a forced check
+// doesn't wait for one.
+func TestPROverlapForcedCheckReopensOnNewRelationWithoutDiffs(t *testing.T) {
 	be := decidedOverlapEnv(t, false)
 	be.keepSeparate(t)
 	be.s.Forges = &lagging60Forge{shipForge: be.sg, sha: "60aaa"}
 	be.pushOverlap(t, 60, "60bbb", 12, "a.go", "b.go")
-	if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err == nil || !strings.Contains(err.Error(), "#61") {
-		t.Fatalf("forced check while #60's diff lags: err = %v, want one naming the pair not checked", err)
-	}
-	be.s.Forges = be.sg
-	setOverlapDiffNow(be, "60bbb", overlapTouch(12, "a.go", "b.go"))
+	be.relateOverlap(t)
 	if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err != nil {
 		t.Fatal(err)
 	}
-	be.s.Wait()
-	be.wantReopened(t, "once the diff can be read")
+	if ov := be.overlap(t); proverlap.IsTerminal(ov.Status) {
+		t.Fatalf("overlap = %s, want it reopened by the new relation", ov.Status)
+	}
+}
+
+// While a push's diff can't be read yet, a hold that outlives pushes keeps the
+// files a person or a Stage-2 run is to weigh; the files are compared again
+// once the diff can be read.
+func TestPROverlapHeldRowKeepsFilesWhileDiffLags(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set       string
+		recompare bool // no job or stage work intervenes before the next sweep
+	}{
+		"needs_person":    {`status = 'needs_person'`, true},
+		"pushed stack":    {`status = 'needs_person', stage = 'retarget'`, true},
+		"unclaimed apply": {`status = 'applying', stage = 'apply', action = 'stack'`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := decidedOverlapEnv(t, true)
+			be.pushOverlap(t, 60, "60bbb", 300, "a.go", "b.go")
+			want := be.overlap(t)
+			if len(want.ConflictFiles) != 2 || len(want.SharedFiles) != 2 {
+				t.Fatalf("setup: want two conflicts, got %+v", want)
+			}
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET `+tc.set); err != nil {
+				t.Fatal(err)
+			}
+			be.s.Forges = &lagging60Forge{shipForge: be.sg, sha: "60bbb"}
+			be.pushOverlap(t, 60, "60ccc", 300, "a.go")
+			be.detectOverlap(t)
+			got := be.overlap(t)
+			if !slices.Equal(got.SharedFiles, want.SharedFiles) || !slices.Equal(got.ConflictFiles, want.ConflictFiles) ||
+				got.Severity != want.Severity || !slices.Equal(got.Reasons, want.Reasons) {
+				t.Fatalf("while the diff lags: %s, shared %v, conflicts %v, reasons %v; want %s, %v, %v, %v", got.Severity, got.SharedFiles, got.ConflictFiles, got.Reasons,
+					want.Severity, want.SharedFiles, want.ConflictFiles, want.Reasons)
+			}
+			if !tc.recompare {
+				return
+			}
+			be.s.Forges = be.sg
+			setOverlapDiffNow(be, "60ccc", overlapTouch(300, "a.go"))
+			be.detectOverlap(t)
+			if got := be.overlap(t); got.Status != proverlap.StatusNeedsPerson || !slices.Equal(got.ConflictFiles, []string{"a.go"}) || got.LowHeadSHA != "60ccc" {
+				t.Fatalf("once the diff can be read: %s at %s, conflicts %v; want needs_person at 60ccc, conflicts [a.go]", got.Status, got.LowHeadSHA, got.ConflictFiles)
+			}
+		})
+	}
 }
