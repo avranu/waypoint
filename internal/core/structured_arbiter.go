@@ -212,6 +212,7 @@ func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredSta
 // gateway routing.weakest (never a gateway route or provider name).
 func arbiterWeakestModelName(reviewerModel string) string {
 	s := strength.StripProviderPrefixes(reviewerModel)
+	s = strength.NormalizeClaudeDots(strength.StripBedrockClaude(s))
 	if s == "" || !gatewayWeakestRE.MatchString(s) {
 		return ""
 	}

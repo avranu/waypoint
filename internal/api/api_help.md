@@ -1256,6 +1256,11 @@ an agent). Only the owner's work runs on a runner. Jobs: `command`, `apply`, `ag
         (queued, running, succeeded, failed, cancelled), or refused (it took no task;
         retry_after seconds when sending again may work), or unknown (ask again)
     POST /runner/jobs/{id}/gateway/cancel  stop the job's task at the gateway
+    POST /runner/jobs/{id}/gateway/chat    {role: panel|judge|read|verify|combine, messages[], tools[],
+        tool_choice, response_format, max_tokens} → {content, tool_calls[], model, bar, input_tokens,
+        output_tokens, cache_read_tokens, cost_usd, error_kind, error, http_status}: proxy one audit
+        helper chat turn through Waypoint's authenticated LLM gateway using the job's server-enforced
+        OpenLLMs route and capability bar (WP-2742)
     POST /runner/jobs/{id}/cancel  (people) same as POST /runner-jobs/{id}/cancel
     POST /runner/stalled-jobs    {runner, v, jobs[{session, task, pid, group, command, started_at,
         quiet_minutes, timeout_minutes, expected_seconds, elapsed_seconds, overrun, evidence[],

@@ -206,8 +206,11 @@ func TestStructuredStageLaunchesRealAuditAndAutoSettles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load audit 2: %v", err)
 	}
-	if len(aud2.Models) == 0 || aud2.Models[0] != "claude/sonnet" {
-		t.Fatalf("expected round 2 follow-up model claude/sonnet, got %+v", aud2.Models)
+	// 6066.4: the author resolves from the session's agent (claude family,
+	// model unrecorded), so the same-family follow-up model claude/sonnet is
+	// demoted behind grok by authorFamilyLast.
+	if len(aud2.Models) != 2 || aud2.Models[0] != "cursor/grok-4.7-high" || aud2.Models[1] != "claude/sonnet" {
+		t.Fatalf("expected round 2 chain [cursor/grok-4.7-high claude/sonnet] (author family last), got %+v", aud2.Models)
 	}
 	e.s.endAudit(e.ctx, aud2, AuditDone, "claude/sonnet", &auditAnswer{
 		Summary: "Still broken",
@@ -2189,6 +2192,72 @@ func setSessionIdentity(t *testing.T, e *env, sessionID int64, agent, model stri
 	t.Helper()
 	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET agent = ?, model = ? WHERE id = ?`, agent, model, sessionID); err != nil {
 		t.Fatalf("update session identity: %v", err)
+	}
+}
+
+// 6066.4: launchStageReviewAudit records the stage author from an
+// agent-only session (model empty), and falls back to the issue's claimed-by
+// for a sessionless stage — the audit's author_model snapshot must not be
+// left empty in either case.
+func TestLaunchStageReviewAuditRecordsAuthor(t *testing.T) {
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	e := a.env
+	attachTestRepo(t, e, a.p, "robin/app")
+	issDetail := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Launch author test"})
+
+	authorOf := func(t *testing.T, auditID int64) string {
+		t.Helper()
+		var authorModel string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT coalesce(author_model, '') FROM code_audits WHERE id = ?`, auditID).Scan(&authorModel); err != nil {
+			t.Fatal(err)
+		}
+		return authorModel
+	}
+
+	// Agent-only session: model empty, agent recorded.
+	sessID := insertAgentSession(t, e, e.admin.User.ID, "cli-launch-author", "anthropic/claude-code", "", false)
+	iss := &Issue{ID: issDetail.ID, Key: issDetail.Key}
+	cur := &StructuredStageRun{
+		ID: 991, ProjectID: a.p.ID, IssueID: iss.ID, Repo: "robin/app",
+		StageID: "plan", StageName: "Plan", SessionID: &sessID,
+		NonDiffReview: true, MaxRounds: 2,
+	}
+	audit, _, err := e.s.launchStageReviewAudit(e.ctx, e.admin, a.p, iss, cur, 1, "## Plan\nVerify auth.", "", false, false)
+	if err != nil {
+		t.Fatalf("launch with agent-only session: %v", err)
+	}
+	if got := authorOf(t, audit.ID); got != "anthropic/claude-code" {
+		t.Fatalf("author_model from agent-only session = %q, want anthropic/claude-code", got)
+	}
+
+	// Sessionless stage: claimed-by fallback.
+	iss.ClaimedBy = "anthropic/claude-sonnet-5-5"
+	cur.ID = 992
+	cur.SessionID = nil
+	audit2, _, err := e.s.launchStageReviewAudit(e.ctx, e.admin, a.p, iss, cur, 1, "## Plan\nVerify auth.", "", false, false)
+	if err != nil {
+		t.Fatalf("launch sessionless with claimed-by: %v", err)
+	}
+	if got := authorOf(t, audit2.ID); got != "anthropic/claude-sonnet-5-5" {
+		t.Fatalf("author_model from claimed-by = %q, want anthropic/claude-sonnet-5-5", got)
+	}
+
+	// 6097.2: a family-less agent name ("google/antigravity") must not shadow
+	// a claimed-by that does name a family.
+	sessID = insertAgentSession(t, e, e.admin.User.ID, "cli-launch-antigravity", "google/antigravity", "", false)
+	iss.ClaimedBy = "google/gemini-4-neon"
+	cur.ID = 993
+	cur.SessionID = &sessID
+	audit3, _, err := e.s.launchStageReviewAudit(e.ctx, e.admin, a.p, iss, cur, 1, "## Plan\nVerify auth.", "", false, false)
+	if err != nil {
+		t.Fatalf("launch with family-less agent and claimed-by: %v", err)
+	}
+	if got := authorOf(t, audit3.ID); got != "google/gemini-4-neon" {
+		t.Fatalf("author_model from family-less agent + claimed-by = %q, want google/gemini-4-neon", got)
+	}
+	if got := e.s.resolveStageAuthorModel(e.ctx, *cur, iss, audit3.ID); got != "google/gemini-4-neon" {
+		t.Fatalf("resolveStageAuthorModel = %q, want google/gemini-4-neon (not antigravity)", got)
 	}
 }
 

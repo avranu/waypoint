@@ -19,6 +19,10 @@ const jevModel = "jev-latest"
 // jevTimeout bounds one decision; Jev answers in under a second.
 const jevTimeout = 30 * time.Second
 
+// jevUnavailableMaxWait caps the escalating cooldown when /v1/systemone
+// persistently reports jevModelUnavailable (WP-2714).
+const jevUnavailableMaxWait = 6 * time.Hour
+
 const (
 	// jevFailThreshold is how many consecutive non-cancelled /v1/systemone
 	// failures trip a temporary cooldown so outages don't hammer /systemone
@@ -28,6 +32,39 @@ const (
 	// consecutive-failure circuit breaker.
 	jevFailCooldown = 10 * time.Minute
 )
+
+// jevUnavailableWait returns the cooldown duration for the nth consecutive
+// jevModelUnavailable response from /v1/systemone: 15m on the first failure
+// for fast recovery on transient blips, escalating 1h -> 2h -> 6h when the
+// endpoint stays broken (WP-2714).
+func jevUnavailableWait(streak int) time.Duration {
+	switch {
+	case streak <= 1:
+		return stockQuotaWait
+	case streak == 2:
+		return time.Hour
+	case streak == 3:
+		return 2 * time.Hour
+	default:
+		return jevUnavailableMaxWait
+	}
+}
+
+// decideNeedsChatFallback reports whether task needs Service.decide to fall
+// back to the generic free-reasoning chat classifier when fast decision
+// backends (local WAYPOINT_DECIDE_URL or gateway /v1/systemone) fail or are
+// parked. Callers that already run their own structured chat classifier or
+// chat fallback behind Service.decide ("task_safety" for issue/request/drift
+// screening, and "review_again") return false so a broken or parked jev-latest
+// fails fast instead of burning an extra chat call (WP-2714).
+func decideNeedsChatFallback(task string) bool {
+	switch task {
+	case "review_again", "task_safety":
+		return false
+	default:
+		return true
+	}
+}
 
 // jevQuestion is one typed question: "noul" (yes or no) with instructions,
 // or "choice" among criteria (a name for each answer, and what it means).
@@ -118,10 +155,13 @@ const decisionSuffix = "/decision"
 
 // decide asks the configured decision chain (WP-ADR171) questions about state
 // for task: local WAYPOINT_DECIDE_URL first, then the gateway's /v1/systemone
-// (jev-latest), then free reasoning classifier fallback so a broken or cooled-
-// down jev-latest endpoint cleanly fails over across all callers (task_safety,
-// goal_drift_flags, review_again, nitpicks). The model is named as runAI names
-// one ("LLM gateway · jev-1.14.0"). errNoDecider when no backend is set up.
+// (jev-latest), and — for decision-only callers without their own chat
+// fallback (decideNeedsChatFallback, e.g. nitpicks) — the free reasoning
+// classifier fallback (WP-2714). Callers with their own structured chat
+// classifier behind decide (task_safety and review_again) skip free-reasoning
+// so a broken or cooled-down jev-latest fails fast into the caller's single
+// chat screen. The model is named as runAI names one ("LLM gateway · jev-1.14.0").
+// errNoDecider when no backend is set up.
 func (s *Service) decide(ctx context.Context, task, state string, questions map[string]jevQuestion) (map[string]jevAnswer, string, error) {
 	dqs := make(map[string]decide.Question, len(questions))
 	for k, q := range questions {
@@ -143,11 +183,8 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 	}
 
 	var reasoning decide.Decider
-	// review_again runs 3-9 parallel samples and has its own WP-2122 chat
-	// fallback (decideAgainChatFallback) with critical/high floors and
-	// mark-check dispute guards; do not bypass it with the generic free
-	// reasoning classifier.
-	if task != "review_again" && s.LLM != nil {
+	needChatFallback := decideNeedsChatFallback(task)
+	if needChatFallback && s.LLM != nil {
 		if freeChain, err := s.alignmentFreeChain(ctx); err != nil {
 			s.log.WarnContext(ctx, "resolve free decision chain", "task", task, "err", err)
 		} else if len(freeChain) > 0 {
@@ -166,7 +203,7 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 	}
 
 	if _, ok := s.LLM.(deciderLLM); ok && s.gatewayWith(ctx, GatewayDecide) != 0 {
-		backends = append(backends, &gatewayJevDecider{s: s, task: task, hasFallback: reasoning != nil})
+		backends = append(backends, &gatewayJevDecider{s: s, task: task, hasChainFallback: reasoning != nil})
 	}
 	if reasoning != nil {
 		backends = append(backends, reasoning)
@@ -202,9 +239,9 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 // gatewayJevDecider adapts Service.decideGateway (the gateway's /v1/systemone)
 // to decide.Decider for Service.decide's ChainDecider.
 type gatewayJevDecider struct {
-	s           *Service
-	task        string
-	hasFallback bool
+	s                *Service
+	task             string
+	hasChainFallback bool
 }
 
 func (g *gatewayJevDecider) Name() string { return "gateway-jev" }
@@ -221,7 +258,7 @@ func (g *gatewayJevDecider) Decide(ctx context.Context, req decide.Request) (*de
 	}
 	cctx, sink := withUsageSink(ctx)
 	start := time.Now()
-	ans, model, err := g.s.decideGateway(cctx, g.task, req.State, jqs, g.hasFallback)
+	ans, model, err := g.s.decideGateway(cctx, g.task, req.State, jqs, g.hasChainFallback)
 	tin, tout := sink.tokens()
 	if err != nil {
 		return nil, err
@@ -262,7 +299,8 @@ func withJevBurst(ctx context.Context) context.Context {
 // decideGateway asks the gateway's /v1/systemone decision model directly.
 // Callers should use Service.decide (which chains configured local, gateway,
 // and free-reasoning fallbacks via decide.ChainDecider).
-func (s *Service) decideGateway(ctx context.Context, task, state string, questions map[string]jevQuestion, hasFallback bool) (map[string]jevAnswer, string, error) {
+func (s *Service) decideGateway(ctx context.Context, task, state string, questions map[string]jevQuestion, hasChainFallback bool) (map[string]jevAnswer, string, error) {
+	callerHasChat := !decideNeedsChatFallback(task)
 	d, ok := s.LLM.(deciderLLM)
 	id := s.gatewayWith(ctx, GatewayDecide)
 	if !ok || id == 0 {
@@ -311,13 +349,17 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 		var le *llmError
 		if errors.As(err, &le) && jevModelUnavailable(le) {
 			s.resetJevFailures(id)
-			until := s.now().Add(stockQuotaWait)
-			if hasFallback {
-				s.log.InfoContext(ctx, "decision model unavailable; cooling down and failing over", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
-			} else {
-				s.log.WarnContext(ctx, "decision model unavailable; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			until, wait, streak, parked := s.parkModelUnavailable(id, jevModel, priorityOf(ctx), task+decisionSuffix, jevUnavailableWait)
+			if parked {
+				switch {
+				case hasChainFallback:
+					s.log.InfoContext(ctx, "decision model unavailable; cooling down and failing over", "task", task, "model", jevModel, "streak", streak, "wait", wait.String(), "until", until.UTC().Format(time.RFC3339), "err", err)
+				case callerHasChat:
+					s.log.InfoContext(ctx, "decision model unavailable; cooling down (caller uses its own chat fallback)", "task", task, "model", jevModel, "streak", streak, "wait", wait.String(), "until", until.UTC().Format(time.RFC3339), "err", err)
+				default:
+					s.log.WarnContext(ctx, "decision model unavailable; cooling down", "task", task, "model", jevModel, "streak", streak, "wait", wait.String(), "until", until.UTC().Format(time.RFC3339), "err", err)
+				}
 			}
-			s.parkAsk(id, jevModel, priorityOf(ctx), task+decisionSuffix, until)
 			return nil, "", &aiWaitError{until: until, why: "busy"}
 		}
 		if !isJevOutageError(err) {
@@ -330,9 +372,12 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 		if s.noteJevFailure(ctx, id, failEpoch) >= jevFailThreshold {
 			s.resetJevFailures(id)
 			until := s.now().Add(jevFailCooldown)
-			if hasFallback {
+			switch {
+			case hasChainFallback:
 				s.log.InfoContext(ctx, "decision model failing repeatedly; cooling down and failing over", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
-			} else {
+			case callerHasChat:
+				s.log.InfoContext(ctx, "decision model failing repeatedly; cooling down (caller uses its own chat fallback)", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			default:
 				s.log.WarnContext(ctx, "decision model failing repeatedly; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
 			}
 			// Park both normal and surplus priorities so background surplus
@@ -344,6 +389,7 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 		}
 		return nil, "", err
 	}
+	s.resetModelUnavailable(id, jevModel)
 	s.resetJevFailures(id)
 	s.log.Info("AI decision", "task", task, "model", model, "ms", time.Since(start).Milliseconds())
 	return ans, p.Name + " · " + model, nil

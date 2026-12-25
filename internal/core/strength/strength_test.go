@@ -410,9 +410,61 @@ func TestIsVariantDetectsFastAfterEffort(t *testing.T) {
 		{"cursor/grok-4.8-medium", false},
 		{"claude-opus-5-6-high", false},
 		{"gpt-5.1-codex-max", false},
+		{"us.anthropic.claude-opus-5-7-v1:0", false},
 	} {
 		if got := IsVariant(tc.id); got != tc.want {
 			t.Errorf("IsVariant(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}
+
+func TestStripBedrockClaudeAndNormalizeClaudeDots(t *testing.T) {
+	for in, want := range map[string]string{
+		"us.anthropic.claude-opus-5-7":                   "claude-opus-5-7",
+		"eu.anthropic.claude-opus-5.7-v1:0":              "claude-opus-5-7",
+		"apac.anthropic.claude-sonnet-5-6-20261222-v1:0": "claude-sonnet-5-6-20261222",
+		"anthropic.claude-opus-5.5-v1:0":                 "claude-opus-5-5",
+		"qwen3.claude-opus-5-7-distilled":                "qwen3.claude-opus-5-7-distilled",
+		"anthropic/claude-opus-5.5:free":                 "anthropic/claude-opus-5-5:free",
+		"gpt-5.4":                                        "gpt-5.4",
+	} {
+		if got := NormalizeClaudeDots(StripBedrockClaude(in)); got != want {
+			t.Errorf("NormalizeClaudeDots(StripBedrockClaude(%q)) = %q, want %q", in, got, want)
+		}
+	}
+	if got := StripProviderPrefixes("bedrock/us.anthropic.claude-opus-5-6"); got != "us.anthropic.claude-opus-5-6" {
+		t.Errorf("StripProviderPrefixes(bedrock/...) = %q, want us.anthropic.claude-opus-5-6", got)
+	}
+}
+
+// RankedFamilyModels returns one parsed candidate per ranked family, tiers
+// 1..4 all covered (WP-6118.1).
+func TestRankedFamilyModels(t *testing.T) {
+	models := RankedFamilyModels()
+	total := 0
+	for _, tier := range tiers {
+		total += len(tier)
+	}
+	if len(models) != total {
+		t.Fatalf("RankedFamilyModels() = %d models, want one per ranked family (%d)", len(models), total)
+	}
+	seenTier := map[int]bool{}
+	for _, m := range models {
+		if !m.Known() {
+			t.Errorf("representative %q parses unknown (Family=%q)", m.Name, m.Family)
+			continue
+		}
+		// Versions are stripped (WP-6124.1): a versioned representative
+		// ("gpt-5", "o3") would compare weaker than a newer same-lineage
+		// finder and poison satisfiability; tier alone must decide.
+		if m.Major != 0 || m.Minor != 0 {
+			t.Errorf("representative %q carries version %d.%d, want 0.0", m.Name, m.Major, m.Minor)
+		}
+		seenTier[m.Tier()] = true
+	}
+	for tier := TierFast; tier <= TierApex; tier++ {
+		if !seenTier[tier] {
+			t.Errorf("no ranked representative at tier %d in %v", tier, models)
 		}
 	}
 }

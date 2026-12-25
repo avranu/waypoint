@@ -992,3 +992,244 @@ func TestPeriodicSafetyFallbackUsesDiscoveredAntigravitySonnet(t *testing.T) {
 		t.Fatalf("queued fallback periodic job input = %s, want discovered claude-sonnet-5-7", queuedInput)
 	}
 }
+
+// TestClaudeDotDashPriceIdentityAndDeletion proves Audit #5845.1: Claude dot
+// and dash spellings (and Bedrock Claude wrappers) share one price identity
+// across SetModelPrice, DeleteModelPrice, upsertAutoModelPrices, and lookup.
+func TestClaudeDotDashPriceIdentityAndDeletion(t *testing.T) {
+	e := newEnv(t)
+	s, admin := e.s, e.admin
+
+	// Gateway sync with dotted and Bedrock spellings must not insert beside seeded claude-opus-5-5.
+	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
+		{Model: "anthropic/claude-opus-5.5", Input: 99, Output: 99},
+		{Model: "bedrock/us.anthropic.claude-opus-5.5-v1:0", Input: 88, Output: 88},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pb, list, err := s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range list {
+		if row.Model == "claude-opus-5.5" {
+			t.Fatalf("gateway sync inserted duplicate dotted row: %+v", row)
+		}
+	}
+	for _, query := range []string{"claude-opus-5-5", "claude-opus-5.5", "anthropic/claude-opus-5.5", "us.anthropic.claude-opus-5.5-v1:0"} {
+		p, ok := pb.find(query)
+		if !ok || p.Model != "claude-opus-5-5" || p.Input != 4 || p.Output != 20 {
+			t.Errorf("pb.find(%q) = (%+v, ok=%v), want seeded claude-opus-5-5 4/20", query, p, ok)
+		}
+	}
+
+	// Admin edit via dotted spelling updates the canonical dashed row without duplicating.
+	if _, err := s.SetModelPrice(e.ctx, admin, ModelPrice{Model: "claude-opus-5.5", Input: 3, Output: 15}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err = s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"claude-opus-5-5", "claude-opus-5.5"} {
+		p, ok := pb.find(query)
+		if !ok || p.Model != "claude-opus-5-5" || p.Input != 3 || p.Output != 15 {
+			t.Errorf("after admin dotted edit pb.find(%q) = (%+v, ok=%v), want 3/15", query, p, ok)
+		}
+	}
+
+	// Admin deletion blocks re-sync under dot, dash, or Bedrock spellings and stays unpriced.
+	if err := s.DeleteModelPrice(e.ctx, admin, "claude-opus-5-5"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
+		{Model: "claude-opus-5.5", Input: 99, Output: 99},
+		{Model: "anthropic/claude-opus-5.5", Input: 99, Output: 99},
+		{Model: "us.anthropic.claude-opus-5.5-v1:0", Input: 99, Output: 99},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err = s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"claude-opus-5-5", "claude-opus-5.5", "anthropic/claude-opus-5.5", "us.anthropic.claude-opus-5.5-v1:0"} {
+		if p, ok := pb.find(query); ok {
+			t.Errorf("deleted model still priced for %q: %+v", query, p)
+		}
+	}
+}
+
+// TestColonVariantPricesNotBlockedOrConfusedWithParent proves Audit #5845.2:
+// colon-tagged variants (:free, :exacto) are distinct models, not snapshots of
+// the bare parent row.
+func TestColonVariantPricesNotBlockedOrConfusedWithParent(t *testing.T) {
+	e := newEnv(t)
+	s, admin := e.s, e.admin
+
+	if _, err := s.SetModelPrice(e.ctx, admin, ModelPrice{Model: "gpt-5", Input: 2, Output: 10}); err != nil {
+		t.Fatal(err)
+	}
+	// Unlisted :free models are not costed at the paid parent rate.
+	pb, _, err := s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, freeID := range []string{"claude-opus-5-5:free", "claude-opus-5.5:free", "gpt-5:free"} {
+		if p, ok := pb.find(freeID); ok {
+			t.Errorf("unlisted free variant %q falsely costed at parent rate: %+v", freeID, p)
+		}
+	}
+
+	// Auto-sync can record distinct colon-tagged variants even alongside seeded/admin parents.
+	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
+		{Model: "claude-opus-5-5:free", Input: 0.01, Output: 0.05},
+		{Model: "claude-opus-5-6:free", Input: 0.01, Output: 0.05},
+		{Model: "gpt-5:exacto", Input: 4, Output: 20},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err = s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := pb.find("claude-opus-5-5:free"); !ok || p.Model != "claude-opus-5-5:free" || p.Output != 0.05 {
+		t.Fatalf("claude-opus-5-5:free = (%+v, ok=%v), want own 0.01/0.05 row", p, ok)
+	}
+	if p, ok := pb.find("claude-opus-5.5:free"); !ok || p.Model != "claude-opus-5-5:free" || p.Output != 0.05 {
+		t.Fatalf("claude-opus-5.5:free = (%+v, ok=%v), want own 0.01/0.05 row", p, ok)
+	}
+	if p, ok := pb.find("gpt-5:exacto"); !ok || p.Model != "gpt-5:exacto" || p.Output != 20 {
+		t.Fatalf("gpt-5:exacto = (%+v, ok=%v), want own 4/20 row", p, ok)
+	}
+	// Newer paid version claude-opus-5-7 must inherit base claude-opus-5-5, never claude-opus-5-6:free.
+	if p, ok := pb.find("claude-opus-5-7"); !ok || p.Model != "claude-opus-5-5" || p.Output != 20 {
+		t.Fatalf("claude-opus-5-7 = (%+v, ok=%v), want base claude-opus-5-5 4/20", p, ok)
+	}
+	// Deleting gpt-5 does not hide gpt-5:exacto or block a new colon variant.
+	if err := s.DeleteModelPrice(e.ctx, admin, "gpt-5"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", []ModelPrice{
+		{Model: "gpt-5:nitro", Input: 5, Output: 25},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pb, _, err = s.loadPrices(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := pb.find("gpt-5:exacto"); !ok || p.Model != "gpt-5:exacto" {
+		t.Fatalf("gpt-5:exacto hidden after deleting gpt-5: (%+v, ok=%v)", p, ok)
+	}
+	if p, ok := pb.find("gpt-5:nitro"); !ok || p.Model != "gpt-5:nitro" || p.Output != 25 {
+		t.Fatalf("gpt-5:nitro blocked after deleting gpt-5: (%+v, ok=%v)", p, ok)
+	}
+}
+
+// TestSameBatchCacheInheritanceScalesPriorRatesOnInputPriceChange proves
+// Audit #5845.3: when an existing model's Input price changes in a batch while
+// omitting cache rates, a sibling in the same batch (new or healing zero write
+// rates, in either order) inherits the scaled cache rates rather than the
+// unscaled prior rates.
+func TestSameBatchCacheInheritanceScalesPriorRatesOnInputPriceChange(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		preSeed53 bool
+		batch     []ModelPrice
+	}{
+		{
+			name: "existing_before_new_sibling",
+			batch: []ModelPrice{
+				{Model: "grok-5.2", Input: 2, Output: 16},
+				{Model: "grok-5.3", Input: 2, Output: 16},
+			},
+		},
+		{
+			name: "new_sibling_before_existing",
+			batch: []ModelPrice{
+				{Model: "grok-5.3", Input: 2, Output: 16},
+				{Model: "grok-5.2", Input: 2, Output: 16},
+			},
+		},
+		{
+			name:      "healing_zero_write_sibling_same_batch",
+			preSeed53: true,
+			batch: []ModelPrice{
+				{Model: "grok-5.2", Input: 2, Output: 16},
+				{Model: "grok-5.3", Input: 2, Output: 16},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			s := e.s
+			if _, err := s.upsertAutoModelPrices(e.ctx, "runner", []ModelPrice{
+				{Model: "grok-5.2", Input: 1, Output: 8, CacheRead: 0.1, CacheWrite5m: 1.25, CacheWrite1h: 2},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.preSeed53 {
+				if _, err := s.db.W.Exec(`INSERT INTO model_prices(model, input, output, cache_write_5m, cache_write_1h, cache_read, source, updated_at, updated_by)
+					VALUES ('grok-5.3', 1, 8, 0, 0, 0.1, 'runner', 1, NULL)`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.upsertAutoModelPrices(e.ctx, "gateway", tc.batch); err != nil {
+				t.Fatal(err)
+			}
+			pb, _, err := s.loadPrices(e.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"grok-5.2", "grok-5.3"} {
+				got, ok := pb.find(id)
+				if !ok || got.CacheRead != 0.2 || got.CacheWrite5m != 2.5 || got.CacheWrite1h != 4 {
+					t.Errorf("%s = (%+v, ok=%v), want CacheRead=0.2 CacheWrite5m=2.5 CacheWrite1h=4", id, got, ok)
+				}
+			}
+		})
+	}
+}
+
+// TestBedrockIDsInheritSeedTrustAndCanonicalize proves Audit #5845.4: Bedrock
+// Claude IDs (dashed, dotted, regional, with or without -v1:0) inherit seed
+// trust and share canonical trust records with direct Anthropic spellings,
+// while non-Bedrock third-party prefixes (qwen3.claude-...) remain untrusted.
+func TestBedrockIDsInheritSeedTrustAndCanonicalize(t *testing.T) {
+	trust := reviewerTrust{seeds: trustedReviewerSeeds, measured: map[string]bool{}}
+	for _, tc := range []struct {
+		model   string
+		wantRec string
+		wantOK  bool
+	}{
+		{"us.anthropic.claude-opus-5-7", "claude-opus-5-7", true},
+		{"us.anthropic.claude-opus-5.7", "claude-opus-5-7", true},
+		{"bedrock/us.anthropic.claude-opus-5-7-v1:0", "claude-opus-5-7", true},
+		{"eu.anthropic.claude-sonnet-5.6-20261222-v1:0", "claude-sonnet-5-6", true},
+		{"anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5", true},
+		{"us.anthropic.claude-opus-5.5", "claude-opus-5-5", true},
+		{"qwen3.claude-opus-5-7", "qwen3.claude-opus-5-7", false},
+		{"qwen3-claude-5.6-opus-distilled", "qwen3-claude-5.6-opus-distilled", false},
+	} {
+		rec, seeded := trust.recordOf(tc.model)
+		if seeded != tc.wantOK || rec != tc.wantRec {
+			t.Errorf("recordOf(%q) = (%q, %v), want (%q, %v)", tc.model, rec, seeded, tc.wantRec, tc.wantOK)
+		}
+		if got := trust.trusts(tc.model); got != tc.wantOK {
+			t.Errorf("trusts(%q) = %v, want %v", tc.model, got, tc.wantOK)
+		}
+	}
+	revoked := reviewerTrust{seeds: trustedReviewerSeeds, measured: map[string]bool{"claude-opus-5-7": false}}
+	for _, id := range []string{"us.anthropic.claude-opus-5-7", "us.anthropic.claude-opus-5.7", "bedrock/us.anthropic.claude-opus-5-7-v1:0"} {
+		if revoked.trusts(id) {
+			t.Errorf("revoking claude-opus-5-7 must also revoke %q", id)
+		}
+	}
+	if _, _, ok := canonicalObservedAliasModel("qwen3.claude-opus-5-7"); ok {
+		t.Error("canonicalObservedAliasModel must reject non-Bedrock qwen3.claude-opus-5-7")
+	}
+	if alias, conc, ok := canonicalObservedAliasModel("us.anthropic.claude-opus-5.7-v1:0"); !ok || alias != "opus" || conc != "claude-opus-5-7" {
+		t.Errorf("canonicalObservedAliasModel(Bedrock dotted) = (%q, %q, %v), want (opus, claude-opus-5-7, true)", alias, conc, ok)
+	}
+}

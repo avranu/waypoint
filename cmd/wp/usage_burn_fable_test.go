@@ -321,6 +321,8 @@ func TestBurnGuardPriceUnlistedIDsByFamily(t *testing.T) {
 		{"gpt-oss-20b", "gpt-oss-120b", 0.2, 0.8, burnFamily},
 		{"deepseek-v4.1-flash", "", 0, 0, burnUnpriced},
 		{"llama-4-maverick", "", 0, 0, burnUnpriced},
+		// A free id never takes its paid parent's row (audit 5956.1).
+		{"claude-sonnet-5-5-free", "", 0, 0, burnUnpriced},
 	} {
 		p, basis := burnGuardPrice(nil, tc.model)
 		if p.Model != tc.as || p.Input != tc.in || p.Output != tc.out || basis != tc.basis {

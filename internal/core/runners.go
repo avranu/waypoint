@@ -179,23 +179,30 @@ const FeatureEscalatedModel = "escalated_model"
 // opencode-backed openllms/* jobs and audit helpers (WP-2538).
 const FeatureOpenLLMs = "openllms"
 
+// FeatureGatewayHelpers: the runner's wp can run provider-agnostic OpenLLMs
+// audit helpers through Waypoint server's authenticated OpenLLMs gateway proxy
+// (POST /api/v1/runner/jobs/{id}/gateway/chat) without needing local opencode
+// or local OpenLLMs credentials (WP-2742).
+const FeatureGatewayHelpers = "gateway_helpers"
+
 // FeatureUnreported: the runner's wp honours AgentJob.Unreported by setting
 // WAYPOINT_RUNNER_UNREPORTED so the job's CLI hooks do not report its session
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
 type runnerState struct {
-	mu               sync.Mutex
-	wake             chan struct{}
-	lastEmit         map[int64]time.Time
-	pruned           time.Time
-	capacity         map[int64]RunnerCapacity
-	drainLeases      map[int64]drainLease
-	claimBeforeWrite func(attempt int) // test-only hook before claimRunnerJob enters s.write
+	mu                 sync.Mutex
+	wake               chan struct{}
+	lastEmit           map[int64]time.Time
+	gatewayHelperCalls map[int64]int
+	pruned             time.Time
+	capacity           map[int64]RunnerCapacity
+	drainLeases        map[int64]drainLease
+	claimBeforeWrite   func(attempt int) // test-only hook before claimRunnerJob enters s.write
 }
 
 // drainLease records which runner of an owner currently holds permission to
@@ -1272,9 +1279,18 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 					}
 					continue
 				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, c.id); deferring {
+					if prID != 0 && !slices.Contains(deferredPRs, prID) {
+						deferredPRs = append(deferredPRs, prID)
+					}
+					continue
+				}
 			}
 			if c.needs.source == prReconcileSource {
 				if _, deferring := s.reconcileJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+					continue
+				}
+				if _, deferring := s.reconcileJobBabysitPushQ(ctx, s.db.R, c.id); deferring {
 					continue
 				}
 			}
@@ -1310,6 +1326,13 @@ func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRo
 	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, j.kind, j.source, j.label, j.dir, j.cli, `+jobFeatureColJ+`, j.target_runner_id, coalesce(j.project_id, 0)
 		FROM runner_jobs j JOIN babysits b ON b.id = j.source_id JOIN pull_requests p ON p.id = b.pr_id
 		WHERE j.owner_id = ? AND j.state = 'queued' AND j.source = ? AND j.kind != ? AND b.ended_at IS NULL AND `+lineFrontPR+`
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pr_overlaps o
+		      JOIN runner_jobs oj ON oj.id = o.runner_job_id
+		      WHERE o.status = 'applying' AND o.stage = 'apply'
+		        AND oj.state = 'queued' AND oj.id < j.id
+		        AND `+overlapStage2GatedPRSQL("p.id")+`
+		  )
 		ORDER BY coalesce((SELECT max(j2.started_at) FROM runner_jobs j2 JOIN babysits b2 ON b2.id = j2.source_id JOIN pull_requests p2 ON p2.id = b2.pr_id
 			WHERE j2.source = ? AND p2.forge_id = p.forge_id AND lower(p2.repo) = lower(p.repo) AND p2.base_ref = p.base_ref), 0), j.id`,
 		owner, babysitSource, JobAudit, babysitSource)
@@ -1360,6 +1383,12 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 					}
 					continue
 				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, s.db.R, f.id); deferring {
+					if prID != 0 && !slices.Contains(deferredPRs, prID) {
+						deferredPRs = append(deferredPRs, prID)
+					}
+					continue
+				}
 			}
 			ids = append(ids, f.id)
 			if len(ids) == 10 {
@@ -1372,7 +1401,8 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 
 // claimRunnerJob takes the oldest queued job of the runner's owner that
 // this runner may run, atomically. Rounds and audits of urgent pull requests
-// (and audits of urgent pre-PR tasks/branches, WP-2287) go first, then the
+// (and audits of urgent pre-PR tasks/branches, WP-2287, and Stage-2 overlap
+// applies on urgent pull requests' branches) go first, then the
 // round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for
@@ -1468,9 +1498,22 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					s.log.InfoContext(ctx, "deferring queued babysit round while live session is active on PR", "job", id, "pr", prID)
 					continue
 				}
+				if prID, deferring := s.babysitJobOverlapApplyQ(ctx, t, id); deferring {
+					deferred = true
+					if prID != 0 && !slices.Contains(txNudgePRs, prID) {
+						txNudgePRs = append(txNudgePRs, prID)
+					}
+					s.log.InfoContext(ctx, "deferring queued babysit push while Stage-2 PR overlap apply is active on PR", "job", id, "pr", prID)
+					continue
+				}
 				if prID, deferring := s.reconcileJobLiveSessionQ(ctx, t, id); deferring {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring queued PR overlap reconciliation push while live session is active on PR", "job", id, "pr", prID)
+					continue
+				}
+				if prID, deferring := s.reconcileJobBabysitPushQ(ctx, t, id); deferring {
+					deferred = true
+					s.log.InfoContext(ctx, "deferring queued Stage-2 PR overlap apply while babysit push is running on PR", "job", id, "pr", prID)
 					continue
 				}
 				var c RunnerClaim
@@ -1511,6 +1554,11 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					}
 					if json.Unmarshal(c.Input, &in) == nil && in.WorkTimeout > 0 && in.WorkTimeout < c.Timeout {
 						c.Timeout = in.WorkTimeout
+					}
+				}
+				if source == prReconcileSource {
+					if err := recordOverlapApplyHeads(ctx, t, c.ID); err != nil {
+						return err
 					}
 				}
 				if err := s.recordHandedOver(ctx, t, c.Kind, c.Input, source, c.Timeout, r.Owner.ID); err != nil {

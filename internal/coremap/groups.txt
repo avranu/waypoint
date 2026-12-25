@@ -76,6 +76,7 @@ concepts: concepts.go concepts_*.go
 mentions: mentions.go mentions_*.go
 transcripts: transcripts.go transcripts_*.go
 task: task*.go trailing_question.go
+safety: safety_*.go
 handoff: handoff.go handoff_*.go
 session: session*.go
 own: own.go own_*.go
@@ -99,7 +100,7 @@ experiments: experiments.go experiments_*.go
 server: server*.go
 unpushed: unpushed.go unpushed_*.go
 fanout: fanout*.go
-review: review*.go outside_diff.go verdict_replies.go
+review: review*.go outside_diff.go verdict_replies.go helper_gateway.go
 test: test_evidence.go bench_evidence.go
 objective: objective*.go
 search: search*.go

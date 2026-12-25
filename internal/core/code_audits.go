@@ -174,8 +174,9 @@ func (s *Service) hasOnlineRunner(ctx context.Context, ownerID int64, kind strin
 }
 
 // hasOnlineOpenLLMsAuditRunner reports whether ownerID has an online runner
-// that can take audit job in AND run its helpers via opencode/OpenLLMs
-// (WP-2514, WP-2538).
+// that can take audit job in AND run its helpers via OpenLLMs — either through
+// Waypoint server's authenticated OpenLLMs gateway proxy (FeatureGatewayHelpers,
+// WP-2742) or via local opencode + FeatureOpenLLMs (WP-2514, WP-2538).
 func (s *Service) hasOnlineOpenLLMsAuditRunner(ctx context.Context, ownerID int64, in AgentJob) bool {
 	raw, err := json.Marshal(in)
 	if err != nil {
@@ -186,11 +187,12 @@ func (s *Service) hasOnlineOpenLLMsAuditRunner(ctx context.Context, ownerID int6
 		return false
 	}
 	all, err := s.ownerRunners(ctx, ownerID)
-	if err != nil {
+	if err != nil || len(all) == 0 {
 		return false
 	}
+	serverGW := s.hasGatewayHelpers(ctx)
 	return slices.ContainsFunc(all, func(r *Runner) bool {
-		return opencodeOpenLLMsReady(r) && runnerCanTake(r, needs)
+		return openLLMsHelperReady(r, serverGW) && runnerCanTake(r, needs)
 	})
 }
 
@@ -1304,7 +1306,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		}
 		in := auditJobForSlot(a, repo, m)
 		if in.Helpers != nil && in.Helpers.CLI == claudeCLI && s.auditModelSpent(ctx, a.ownerID, AgentModel{CLI: claudeCLI, Model: in.Helpers.Model}, s.now()) {
-			if in.Helpers.FallbackCLI != helperFallbackCLI || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in) {
+			if !helperHasOpenLLMsFallback(in.Helpers) || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in) {
 				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m))
 				in.Helpers = nil
 				in.HelpersOmitted = "quota"
@@ -1419,10 +1421,15 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// slots (WP-2362). Without a local fallback, queued_too_long maps
 			// to busy and requeues cleanly with backoff.
 			qMax := GatewayQueueMax
-			if a.Purpose == AuditCheck && a.Slot < len(a.chain)-1 && checkGatewayQueueMax < qMax {
-				qMax = checkGatewayQueueMax
+			if a.Purpose == AuditCheck {
+				if a.Slot < len(a.chain)-1 {
+					qMax = min(qMax, checkGatewayQueueMax)
+				} else {
+					qMax = min(qMax, checkGatewayLastSlotQueueMax)
+				}
 			}
 			in.GatewayQueueMax = int64(qMax / time.Second)
+			in.GatewayRunMax = int64(gatewayAuditRunMax(a.Purpose, m.Model) / time.Second)
 		}
 		if m.CLI != GatewayCLI {
 			s.applyAuditJobRouting(ctx, a, m, &in, nil)
@@ -1877,6 +1884,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 		att.Outcome, att.Error = "unreadable", err.Error()
 	case "cancelled":
+		if m.CLI == GatewayCLI {
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		if j.Error == runnerStoppedError {
 			att.Outcome, att.Error, att.Outage = "stopped", j.Error, true
 			a.Attempts = append(a.Attempts, att)
@@ -1898,6 +1908,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		s.endAudit(ctx, a, AuditCancelled, att.Error, nil)
 		return
 	case "expired":
+		if m.CLI == GatewayCLI {
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		att.Outcome, att.Error, att.Outage = "unavailable", runnerUntakenError, true
 		switch {
 		case j.StartedAt > 0:
@@ -1907,17 +1920,25 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	default:
 		att.Outcome, att.Error = auditFailureKind(j), excerpt(jobWhy(j), 300)
-		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && kind != "" {
-			att.GatewayError = kind
-			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
+		gwErrKind := anyString(j.Result["gateway_error"])
+		if m.CLI == GatewayCLI && gwErrKind != "" {
+			att.GatewayError = gwErrKind
+			if att.Outcome = gatewayOutcome(gwErrKind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 			}
-			if kind == gatewayQueuedTooLong || kind == "unreachable" {
-				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
+			if gwErrKind == gatewayQueuedTooLong || gwErrKind == GatewayStalled || gwErrKind == "unreachable" {
+				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", gwErrKind, "err", att.Error)
 			}
 		}
+		if m.CLI == GatewayCLI && anyString(j.Result["recovered_by"]) != "server" {
+			// Best-effort remote cancellation backup so a failed gateway job
+			// never leaks an orphaned remote task if the runner's cancel call
+			// failed or timed out (WP-2743). Server-recovered jobs already
+			// issued cancellation in recoverWedgedGatewayJobs.
+			s.cancelGatewayTaskForJob(ctx, jobID)
+		}
 		att.Outage = att.Outcome == "busy" || att.Outcome == "spent" ||
-			m.CLI == GatewayCLI && anyString(j.Result["gateway_error"]) == gatewayServerError
+			m.CLI == GatewayCLI && (gwErrKind == gatewayServerError || gwErrKind == GatewayStalled)
 		if refusedEscalation(att) {
 			// Escalated model couldn't be had; the model the chain names still may be.
 			a.Attempts = append(a.Attempts, att)
@@ -2104,7 +2125,7 @@ func crossFamilyRetriesFailed(a *CodeAudit) bool {
 	}
 	for r := range a.Retries {
 		if !slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-			return x.Round == r && x.Job != 0 && x.Outcome == "busy" && isGatewayAttempt(x)
+			return x.Round == r && x.Job != 0 && (x.Outcome == "busy" || x.GatewayError == GatewayStalled) && isGatewayAttempt(x)
 		}) {
 			return false
 		}
@@ -2598,7 +2619,7 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 		if x.Round != a.Retries || refusedEscalation(x) {
 			continue
 		}
-		busy = busy || x.Outcome == "busy"
+		busy = busy || x.Outcome == "busy" || x.GatewayError == GatewayStalled
 		spent = spent || x.Outcome == "spent"
 		unreadable = unreadable || x.Outcome == "unreadable"
 	}
@@ -4790,10 +4811,11 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		decidedAgent = actor.CreditAgent()
 	}
 	var verified map[ref]verifiedRejection
+	var unavailable map[ref]unavailableRejection
 	if state == "rejected" && asAgent {
 		var verr error
 		var refused int
-		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
+		verified, unavailable, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
 		if verr != nil {
 			if unknown := (*modelUnknownRefusal)(nil); errors.As(verr, &unknown) {
 				s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refused)
@@ -4817,7 +4839,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified, unavailable); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}

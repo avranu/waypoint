@@ -107,7 +107,6 @@ func normalizeAliasKey(raw string) string {
 var (
 	canonicalClaudeRE = lazyre.New(`^claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}(?:-\d{1,2})?$`)
 	canonicalGeminiRE = lazyre.New(`^gemini-\d{1,2}(?:\.\d{1,2})?-(?:neon|hydrogen|helium|carbon|argon|orchestrator)$`)
-	bedrockVersionRE  = lazyre.New(`-v\d+:\d+$`)
 )
 
 // canonicalObservedAliasModel extracts the family alias key and canonical
@@ -120,19 +119,14 @@ func canonicalObservedAliasModel(raw string) (alias, concrete string, ok bool) {
 	if i := strings.LastIndex(s, "/"); i >= 0 {
 		s = s[i+1:]
 	}
-	if i := strings.Index(s, ".claude-"); i >= 0 {
-		s = s[i+1:]
-	}
-	s = bedrockVersionRE.ReplaceAllString(s, "")
+	s = strength.StripBedrockClaude(s)
 	// SplitEffort would also drop a context bracket, which marks a variant.
 	if strings.ContainsAny(s, "[:@") {
 		return "", "", false
 	}
 	base, _ := strength.SplitEffort(s)
 	base = aliasDateSuffixRE.ReplaceAllString(base, "")
-	if strings.HasPrefix(base, "claude-") {
-		base = strings.ReplaceAll(base, ".", "-")
-	}
+	base = strength.NormalizeClaudeDots(base)
 	if !canonicalClaudeRE.MatchString(base) && !canonicalGeminiRE.MatchString(base) {
 		return "", "", false
 	}
