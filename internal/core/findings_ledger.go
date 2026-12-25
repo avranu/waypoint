@@ -169,7 +169,7 @@ func (l *ledger) item(it ledgerItem) LedgerEntry {
 // check classifies a failed check.
 func (l *ledger) check(c ledgerCheck) LedgerEntry {
 	e := LedgerEntry{ID: c.Name, Kind: "check"}
-	if r, ok := l.carried(c.Name); ok {
+	if r, ok := l.carried(c.Name); ok && (r.Class != RoundBase || l.in.BaseRed[checkJob(c.Name)]) {
 		return withPrint(r, e)
 	}
 	if l.in.BaseRed[checkJob(c.Name)] {
