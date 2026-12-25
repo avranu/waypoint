@@ -22,6 +22,8 @@ const (
 	urgentAuditLookback    = 6 * time.Hour
 	maxFleetStalledLines   = 20
 	maxFleetUrgentPRStalls = 20
+	maxFleetGreenDrafts    = 20
+	maxFleetBrokenMains    = 20
 	maxLinePRNumbersShown  = 5
 )
 
@@ -218,6 +220,292 @@ func (s *Service) toMergeLineStatus(ctx context.Context, l CILine, now time.Time
 
 func isAbnormalMergeLine(l periodicreview.MergeLineStatus) bool {
 	return l.Stalled || l.LineFrozen || l.FrontWaiting || l.NoBabysitterCount > 0 || l.NeedsPersonCount > 0 || l.GaveUpCount > 0
+}
+
+// collectGreenUnarmedDrafts reuses ci_doctor's pure-SQLite doctorGreenDrafts
+// analysis (zero forge API calls) to detect reviewed green draft PRs left
+// unarmed past doctorGreenDraftIdle for projectID and, when includeServerWide
+// is true, across other non-archived projects (WP-2853).
+func (s *Service) collectGreenUnarmedDrafts(
+	ctx context.Context,
+	projectID int64,
+	now time.Time,
+	includeServerWide bool,
+) (projectDrafts, fleetDrafts []periodicreview.GreenUnarmedDraft, projErr, fleetErr error) {
+	type repoKey struct {
+		forgeID int64
+		repo    string
+	}
+	projRepos := map[repoKey]string{}
+	allRepos := map[repoKey]string{}
+
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT pr.project_id, p.key, pr.forge_id, pr.repo
+		FROM project_repos pr
+		JOIN projects p ON p.id = pr.project_id
+		WHERE p.archived = 0
+		ORDER BY pr.project_id, pr.forge_id, lower(pr.repo)`)
+	if err != nil {
+		return nil, nil, err, err
+	}
+	for rows.Next() {
+		var pid, fid int64
+		var pkey, repo string
+		if scanErr := rows.Scan(&pid, &pkey, &fid, &repo); scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, scanErr, scanErr
+		}
+		rk := repoKey{forgeID: fid, repo: strings.ToLower(repo)}
+		if pid == projectID {
+			projRepos[rk] = pkey
+		}
+		if _, exists := allRepos[rk]; !exists {
+			allRepos[rk] = pkey
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err, err
+	}
+	_ = rows.Close()
+
+	toDrafts := func(findings []CIFinding, keyFor func(string) string) []periodicreview.GreenUnarmedDraft {
+		out := make([]periodicreview.GreenUnarmedDraft, 0, len(findings))
+		for _, f := range findings {
+			out = append(out, periodicreview.GreenUnarmedDraft{
+				ProjectKey: keyFor(f.Repo),
+				Repo:       f.Repo,
+				Number:     f.PR,
+				Title:      f.Title,
+				URL:        f.URL,
+			})
+		}
+		return out
+	}
+
+	projKeyByRepo := map[string]string{}
+	for rk, pkey := range projRepos {
+		projKeyByRepo[rk.repo] = pkey
+	}
+	findings, err := s.doctorGreenDrafts(ctx, now, func(forgeID int64, repo string) (string, bool) {
+		key, ok := projRepos[repoKey{forgeID: forgeID, repo: strings.ToLower(repo)}]
+		return key, ok
+	})
+	if err != nil {
+		projErr = err
+	} else {
+		projectDrafts = toDrafts(findings, func(repo string) string { return projKeyByRepo[strings.ToLower(repo)] })
+	}
+
+	if includeServerWide {
+		fleetKeyByRepo := map[string]string{}
+		for rk, pkey := range allRepos {
+			if _, inProj := projRepos[rk]; !inProj {
+				fleetKeyByRepo[rk.repo] = pkey
+			}
+		}
+		fleetFindings, err := s.doctorGreenDrafts(ctx, now, func(forgeID int64, repo string) (string, bool) {
+			rk := repoKey{forgeID: forgeID, repo: strings.ToLower(repo)}
+			if _, inProj := projRepos[rk]; inProj {
+				return "", false
+			}
+			key, ok := allRepos[rk]
+			return key, ok
+		})
+		if err != nil {
+			fleetErr = err
+		} else {
+			fleetDrafts = toDrafts(fleetFindings, func(repo string) string { return fleetKeyByRepo[strings.ToLower(repo)] })
+			if len(fleetDrafts) > maxFleetGreenDrafts {
+				fleetDrafts = fleetDrafts[:maxFleetGreenDrafts]
+			}
+		}
+	}
+	return projectDrafts, fleetDrafts, projErr, fleetErr
+}
+
+// collectBrokenDefaultBranches checks the latest finished push run recorded in
+// ci_runs for each tracked repo's default/active base branches using indexed
+// primary-key lookups (zero forge API calls, WP-2853). Runs where only the
+// advisories job failed are skipped to match ci_doctor's main_red semantics.
+func (s *Service) collectBrokenDefaultBranches(
+	ctx context.Context,
+	projectID int64,
+	now time.Time,
+	includeServerWide bool,
+) (projectMains, fleetMains []periodicreview.BrokenDefaultBranch, projErr, fleetErr error) {
+	type repoSpec struct {
+		projectKey string
+		forgeID    int64
+		repo       string
+		inProject  bool
+	}
+	type repoKey struct {
+		forgeID int64
+		repo    string
+	}
+	specs := map[repoKey]*repoSpec{}
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT pr.project_id, p.key, pr.forge_id, pr.repo
+		FROM project_repos pr
+		JOIN projects p ON p.id = pr.project_id
+		WHERE p.archived = 0
+		ORDER BY pr.project_id, pr.forge_id, lower(pr.repo)`)
+	if err != nil {
+		return nil, nil, err, err
+	}
+	for rows.Next() {
+		var pid, fid int64
+		var pkey, repo string
+		if scanErr := rows.Scan(&pid, &pkey, &fid, &repo); scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, scanErr, scanErr
+		}
+		if pid != projectID && !includeServerWide {
+			continue
+		}
+		rk := repoKey{forgeID: fid, repo: strings.ToLower(repo)}
+		sp, exists := specs[rk]
+		if !exists {
+			specs[rk] = &repoSpec{projectKey: pkey, forgeID: fid, repo: repo, inProject: pid == projectID}
+		} else if pid == projectID {
+			sp.inProject = true
+			sp.projectKey = pkey
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err, err
+	}
+	_ = rows.Close()
+
+	// Collect active base branches per repo from open/draft PRs; default to "main".
+	bases := map[repoKey]map[string]bool{}
+	prRows, err := s.db.R.QueryContext(ctx, `
+		SELECT DISTINCT forge_id, repo, base_ref
+		FROM pull_requests
+		WHERE state IN ('open', 'draft') AND base_ref != ''`)
+	if err == nil {
+		for prRows.Next() {
+			var fid int64
+			var repo, base string
+			if scanErr := prRows.Scan(&fid, &repo, &base); scanErr != nil {
+				break
+			}
+			rk := repoKey{forgeID: fid, repo: strings.ToLower(repo)}
+			if _, ok := specs[rk]; !ok {
+				continue
+			}
+			if bases[rk] == nil {
+				bases[rk] = map[string]bool{}
+			}
+			bases[rk][base] = true
+		}
+		_ = prRows.Close()
+	}
+
+	sortedKeys := make([]repoKey, 0, len(specs))
+	for rk := range specs {
+		sortedKeys = append(sortedKeys, rk)
+	}
+	slices.SortFunc(sortedKeys, func(a, b repoKey) int {
+		return stdcmp.Or(strings.Compare(a.repo, b.repo), stdcmp.Compare(a.forgeID, b.forgeID))
+	})
+
+	for _, rk := range sortedKeys {
+		sp := specs[rk]
+		want := bases[rk]
+		if len(want) == 0 {
+			want = map[string]bool{"main": true}
+		}
+		branchNames := make([]string, 0, len(want))
+		for br := range want {
+			branchNames = append(branchNames, br)
+		}
+		slices.Sort(branchNames)
+
+		for _, branch := range branchNames {
+			var runNum int
+			var status, sha string
+			var createdAt int64
+			err := s.db.R.QueryRowContext(ctx, `
+				SELECT number, status, sha, created_at
+				FROM ci_runs
+				WHERE forge_id = ? AND repo = ? AND event = 'push' AND ref = ?
+				ORDER BY number DESC
+				LIMIT 1`,
+				sp.forgeID, sp.repo, branch,
+			).Scan(&runNum, &status, &sha, &createdAt)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				if sp.inProject {
+					projErr = errors.Join(projErr, err)
+				} else {
+					fleetErr = errors.Join(fleetErr, err)
+				}
+				continue
+			}
+			low := strings.ToLower(strings.TrimSpace(status))
+			if low != "failure" && low != "failed" && low != "error" && low != "timed_out" && low != "cancelled" {
+				continue
+			}
+			// Match ci_doctor: skip push runs where only the advisories job failed.
+			if low == "failure" && s.ciRunOnlyAdvisoriesFailed(ctx, sp.forgeID, sp.repo, runNum) {
+				continue
+			}
+			ageSec := int64(0)
+			if createdAt > 0 {
+				ageSec = max(int64(0), int64(now.Sub(msTime(createdAt)).Seconds()))
+			}
+			item := periodicreview.BrokenDefaultBranch{
+				ProjectKey: sp.projectKey,
+				Repo:       sp.repo,
+				Branch:     branch,
+				RunNumber:  runNum,
+				Status:     low,
+				SHA:        sha,
+				AgeSec:     ageSec,
+			}
+			if sp.inProject {
+				projectMains = append(projectMains, item)
+			} else if len(fleetMains) < maxFleetBrokenMains {
+				fleetMains = append(fleetMains, item)
+			}
+		}
+	}
+	return projectMains, fleetMains, projErr, fleetErr
+}
+
+// ciRunOnlyAdvisoriesFailed reports whether the recorded jobs for a ci_runs
+// entry include at least one failed job and every failed job is advisoriesJob.
+func (s *Service) ciRunOnlyAdvisoriesFailed(ctx context.Context, forgeID int64, repo string, runNumber int) bool {
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT name, status
+		FROM ci_jobs
+		WHERE forge_id = ? AND repo = ? AND run_number = ?`,
+		forgeID, repo, runNumber,
+	)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	sawAdvFail := false
+	for rows.Next() {
+		var name, status string
+		if err := rows.Scan(&name, &status); err != nil {
+			return false
+		}
+		if strings.ToLower(strings.TrimSpace(status)) != "failure" {
+			continue
+		}
+		if name != advisoriesJob {
+			return false
+		}
+		sawAdvFail = true
+	}
+	return sawAdvFail && rows.Err() == nil
 }
 
 func linePRNumbers(prs []CILinePR, limit int) []int {

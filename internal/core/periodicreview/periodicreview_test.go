@@ -1086,3 +1086,66 @@ func TestServerWidePromptRule(t *testing.T) {
 		t.Errorf("project-only review prompt carries server-wide notice")
 	}
 }
+
+func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
+	snap := Snapshot{
+		ProjectKey: "WP",
+		CapturedAt: time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC),
+		WindowDays: 7,
+		CI: CISnapshot{
+			BrokenDefaultBranches: []BrokenDefaultBranch{
+				{ProjectKey: "WP", Repo: "Jess/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
+			},
+			FleetBrokenDefaultBranches: []BrokenDefaultBranch{
+				// Duplicate repo/branch should be deduplicated in the anomaly summary.
+				{ProjectKey: "WP", Repo: "jess/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
+				{ProjectKey: "OPEN", Repo: "Jess/openllms", Branch: "main", RunNumber: 88, Status: "cancelled", SHA: "def5678", AgeSec: 7200},
+			},
+			GreenUnarmedDrafts: []GreenUnarmedDraft{
+				{ProjectKey: "WP", Repo: "Jess/waypoint", Number: 901, Title: "Jess/waypoint#901 is a green unarmed draft (idle 3h)"},
+			},
+			FleetGreenUnarmedDrafts: []GreenUnarmedDraft{
+				{ProjectKey: "WP", Repo: "jess/waypoint", Number: 901, Title: "duplicate"},
+				{ProjectKey: "OPEN", Repo: "Jess/openllms", Number: 550, Title: "Jess/openllms#550 is a green unarmed draft (idle 4h)"},
+			},
+		},
+	}
+
+	DetectAnomalies(&snap)
+
+	var mainRed, greenDraft *Anomaly
+	for i := range snap.Anomalies {
+		switch snap.Anomalies[i].Code {
+		case "main_red":
+			mainRed = &snap.Anomalies[i]
+		case "green_unarmed_draft":
+			greenDraft = &snap.Anomalies[i]
+		}
+	}
+	if mainRed == nil {
+		t.Fatalf("expected main_red anomaly, got %+v", snap.Anomalies)
+	}
+	if mainRed.Severity != "high" || mainRed.Value != "2" {
+		t.Fatalf("main_red = %+v, want severity=high value=2", mainRed)
+	}
+	if !strings.Contains(mainRed.Summary, "Jess/waypoint main") || !strings.Contains(mainRed.Summary, "Jess/openllms main") {
+		t.Fatalf("main_red summary missing repos: %q", mainRed.Summary)
+	}
+
+	if greenDraft == nil {
+		t.Fatalf("expected green_unarmed_draft anomaly, got %+v", snap.Anomalies)
+	}
+	if greenDraft.Severity != "medium" || greenDraft.Value != "2" {
+		t.Fatalf("green_unarmed_draft = %+v, want severity=medium value=2", greenDraft)
+	}
+	if !strings.Contains(greenDraft.Summary, "Jess/waypoint#901") || !strings.Contains(greenDraft.Summary, "Jess/openllms#550") {
+		t.Fatalf("green_unarmed_draft summary missing PRs: %q", greenDraft.Summary)
+	}
+
+	md := FormatSnapshotMarkdown(snap, ComputeDelta(nil, snap))
+	for _, want := range []string{"Broken default branches", "Jess/waypoint main", "Green unarmed draft PRs", "Jess/waypoint#901"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("FormatSnapshotMarkdown missing %q:\n%s", want, md)
+		}
+	}
+}

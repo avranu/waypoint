@@ -123,10 +123,41 @@ type CISnapshot struct {
 	// repositories when collected with admin/server-wide telemetry.
 	FleetMergeLines []MergeLineStatus `json:"fleet_merge_lines,omitempty"`
 	// UrgentPRStalls captures armed ci-urgent PRs stalled outside normal
-	// merge-line front detection (e.g. usage-limit wait, audit retry loop,
+	// merge-line progression (e.g. usage-limit wait, audit retry loop,
 	// unaddressed comments, or failed checks with no active round).
 	UrgentPRStalls      []UrgentPRStall `json:"urgent_pr_stalls,omitempty"`
 	FleetUrgentPRStalls []UrgentPRStall `json:"fleet_urgent_pr_stalls,omitempty"`
+	// GreenUnarmedDrafts captures open draft PRs whose checks passed with zero
+	// open findings/comments while remaining unarmed past the idle threshold
+	// (WP-2853, reusing ci_doctor's pure-SQLite doctorGreenDrafts).
+	GreenUnarmedDrafts      []GreenUnarmedDraft `json:"green_unarmed_drafts,omitempty"`
+	FleetGreenUnarmedDrafts []GreenUnarmedDraft `json:"fleet_green_unarmed_drafts,omitempty"`
+	// BrokenDefaultBranches captures repositories whose latest finished push run
+	// on their default/tracked base branch failed or was cancelled (WP-2853).
+	BrokenDefaultBranches      []BrokenDefaultBranch `json:"broken_default_branches,omitempty"`
+	FleetBrokenDefaultBranches []BrokenDefaultBranch `json:"fleet_broken_default_branches,omitempty"`
+}
+
+// GreenUnarmedDraft describes an open draft PR whose checks passed with zero
+// unresolved findings/comments while remaining unarmed past the idle threshold.
+type GreenUnarmedDraft struct {
+	ProjectKey string `json:"project_key,omitempty"`
+	Repo       string `json:"repo"`
+	Number     int    `json:"number"`
+	Title      string `json:"title,omitempty"`
+	URL        string `json:"url,omitempty"`
+}
+
+// BrokenDefaultBranch describes a repository whose latest finished push run on
+// its default/tracked base branch failed or was cancelled.
+type BrokenDefaultBranch struct {
+	ProjectKey string `json:"project_key,omitempty"`
+	Repo       string `json:"repo"`
+	Branch     string `json:"branch"`
+	RunNumber  int    `json:"run_number"`
+	Status     string `json:"status"`
+	SHA        string `json:"sha,omitempty"`
+	AgeSec     int64  `json:"age_sec,omitempty"`
 }
 
 // SlowTest describes one slow test observed in CI/test runs.
@@ -618,6 +649,50 @@ func DetectAnomalies(s *Snapshot) {
 		add("urgent_pr_stalled", "operations", "high",
 			fmt.Sprintf("%d stalled ci-urgent PR(s): %s", len(stalledUrgent), strings.Join(stalledUrgent, "; ")),
 			fmt.Sprintf("%d", len(stalledUrgent)))
+	}
+	var brokenMains []string
+	seenMain := map[string]bool{}
+	inspectMains := func(list []BrokenDefaultBranch) {
+		for _, m := range list {
+			if strings.TrimSpace(m.Repo) == "" || strings.TrimSpace(m.Branch) == "" {
+				continue
+			}
+			k := strings.ToLower(strings.TrimSpace(m.Repo)) + ":" + strings.TrimSpace(m.Branch)
+			if seenMain[k] {
+				continue
+			}
+			seenMain[k] = true
+			brokenMains = append(brokenMains, fmt.Sprintf("%s %s (run #%d %s, %s ago)", m.Repo, m.Branch, m.RunNumber, m.Status, formatStallDuration(m.AgeSec)))
+		}
+	}
+	inspectMains(s.CI.BrokenDefaultBranches)
+	inspectMains(s.CI.FleetBrokenDefaultBranches)
+	if len(brokenMains) > 0 {
+		add("main_red", "operations", "high",
+			fmt.Sprintf("%d broken default branch(es): %s", len(brokenMains), strings.Join(brokenMains, "; ")),
+			fmt.Sprintf("%d", len(brokenMains)))
+	}
+	var greenDrafts []string
+	seenGreen := map[string]bool{}
+	inspectGreen := func(list []GreenUnarmedDraft) {
+		for _, g := range list {
+			if strings.TrimSpace(g.Repo) == "" || g.Number <= 0 {
+				continue
+			}
+			k := fmt.Sprintf("%s#%d", strings.ToLower(strings.TrimSpace(g.Repo)), g.Number)
+			if seenGreen[k] {
+				continue
+			}
+			seenGreen[k] = true
+			greenDrafts = append(greenDrafts, fmt.Sprintf("%s#%d", g.Repo, g.Number))
+		}
+	}
+	inspectGreen(s.CI.GreenUnarmedDrafts)
+	inspectGreen(s.CI.FleetGreenUnarmedDrafts)
+	if len(greenDrafts) > 0 {
+		add("green_unarmed_draft", "operations", "medium",
+			fmt.Sprintf("%d green unarmed draft PR(s) ready to arm or park: %s", len(greenDrafts), strings.Join(greenDrafts, ", ")),
+			fmt.Sprintf("%d", len(greenDrafts)))
 	}
 	if s.CI.QueuedRuns >= 5 || s.CI.QueueWaitP90Sec >= 600 {
 		sev := "medium"
@@ -1381,6 +1456,35 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 		}
 		writeUrgent("Stalled ci-urgent PRs", snap.CI.UrgentPRStalls)
 		writeUrgent("Fleet stalled ci-urgent PRs (other repos)", snap.CI.FleetUrgentPRStalls)
+	}
+	if len(snap.CI.BrokenDefaultBranches) > 0 || len(snap.CI.FleetBrokenDefaultBranches) > 0 {
+		writeMains := func(label string, list []BrokenDefaultBranch) {
+			if len(list) == 0 {
+				return
+			}
+			fmt.Fprintf(&b, "- %s:\n", label)
+			for _, m := range list {
+				fmt.Fprintf(&b, "  - `%s %s`: run #%d %s (%s ago)\n",
+					sanitizeUntrustedLine(m.Repo), sanitizeUntrustedLine(m.Branch),
+					m.RunNumber, sanitizeUntrustedLine(m.Status), formatStallDuration(m.AgeSec))
+			}
+		}
+		writeMains("Broken default branches", snap.CI.BrokenDefaultBranches)
+		writeMains("Fleet broken default branches (other repos)", snap.CI.FleetBrokenDefaultBranches)
+	}
+	if len(snap.CI.GreenUnarmedDrafts) > 0 || len(snap.CI.FleetGreenUnarmedDrafts) > 0 {
+		writeGreen := func(label string, list []GreenUnarmedDraft) {
+			if len(list) == 0 {
+				return
+			}
+			fmt.Fprintf(&b, "- %s:\n", label)
+			for _, g := range list {
+				fmt.Fprintf(&b, "  - `%s#%d`: %s\n",
+					sanitizeUntrustedLine(g.Repo), g.Number, cmpStr(sanitizeUntrustedLine(g.Title), "green unarmed draft"))
+			}
+		}
+		writeGreen("Green unarmed draft PRs", snap.CI.GreenUnarmedDrafts)
+		writeGreen("Fleet green unarmed draft PRs (other repos)", snap.CI.FleetGreenUnarmedDrafts)
 	}
 	if len(snap.CI.SlowestTests) > 0 {
 		b.WriteString("- Slowest tests:\n")
