@@ -2195,17 +2195,25 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 			}
 		}
 	}
-	if fallbackID == 0 && origX != nil && origX.Cwd != "" {
-		succ, serr := s.findLiveWorktreeSuccessor(ctx, origX.ID, sessionWakeState{
-			exists:  true,
-			userID:  origX.userID,
-			machine: origX.Machine,
-			cwd:     origX.Cwd,
-		}, iss.ID)
-		if serr != nil {
-			return nil, serr
+	if fallbackID == 0 && origX != nil {
+		if origT3 := cleanT3ThreadID(origX.T3ThreadID); origT3 != "" {
+			succ, serr := s.findLiveSessionForT3Thread(ctx, origX.userID, origT3)
+			if serr != nil {
+				return nil, serr
+			}
+			fallbackID = succ
+		} else if origX.Cwd != "" {
+			succ, serr := s.findLiveWorktreeSuccessor(ctx, origX.ID, sessionWakeState{
+				exists:  true,
+				userID:  origX.userID,
+				machine: origX.Machine,
+				cwd:     origX.Cwd,
+			}, iss.ID)
+			if serr != nil {
+				return nil, serr
+			}
+			fallbackID = succ
 		}
-		fallbackID = succ
 	}
 	if fallbackID == 0 {
 		return nil, nil

@@ -406,19 +406,28 @@ func (s *Service) rehomeOneWakeup(ctx context.Context, id, from, to, userID int6
 		return
 	}
 	moved := false
+	cancelled := false
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		if !current {
-			_, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, id)
-			return err
+			res, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND session_id = ? AND state = 'queued'`, id, from)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				cancelled = true
+			}
+			return nil
 		}
-		res, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ?, batch_until = NULL WHERE id = ? AND state = 'queued'`, to, id)
+		// Require session_id = from so a sweep never overwrites a wakeup that a
+		// concurrent hook already moved onto another successor (Audit 6051.4).
+		res, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ?, batch_until = NULL WHERE id = ? AND session_id = ? AND state = 'queued'`, to, id, from)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			moved = true
 		}
-		if stageIssueID <= 0 {
+		if !moved || stageIssueID <= 0 {
 			return nil
 		}
 		_, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
@@ -429,7 +438,9 @@ func (s *Service) rehomeOneWakeup(ctx context.Context, id, from, to, userID int6
 		return
 	}
 	if !current {
-		s.log.InfoContext(ctx, "rehome parked wakeup: cancelled a stale one", "via", via, "message", id, "key", key)
+		if cancelled {
+			s.log.InfoContext(ctx, "rehome parked wakeup: cancelled a stale one", "via", via, "message", id, "key", key)
+		}
 		return
 	}
 	if moved {
@@ -508,7 +519,6 @@ func (s *Service) rehomeThreadWakeups(ctx context.Context) {
 func (s *Service) rehomeWorktreeWakeups(ctx context.Context) {
 	nowMS := s.nowMS()
 	orphanCutoff := nowMS - orphanMessageAge.Milliseconds()
-	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	startAfter := s.worktreeWakeupAfterID.Load()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, x.id, x.user_id, x.machine, x.cwd
@@ -519,10 +529,11 @@ func (s *Service) rehomeWorktreeWakeups(ctx context.Context) {
 		  AND x.ended_at IS NOT NULL AND x.ended_at > ?
 		  AND EXISTS (SELECT 1 FROM agent_sessions y
 			WHERE y.user_id = x.user_id AND y.machine = x.machine AND y.cwd = x.cwd AND y.id != x.id
+			  AND y.t3_thread_id = ''
 			  AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL
-			  AND ((y.t3_thread_id != '' AND y.last_seen_at > ?) OR y.last_seen_at > ?))
+			  AND y.last_seen_at > ?)
 		ORDER BY m.id LIMIT ?`,
-		startAfter, orphanCutoff, SessionEnded, t3Cutoff, endedCutoff, threadWakeupBatchMax)
+		startAfter, orphanCutoff, SessionEnded, endedCutoff, threadWakeupBatchMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "move worktree wakeups: query", "err", err)
 		return
@@ -594,19 +605,20 @@ func (s *Service) rehomeWorktreeWakeups(ctx context.Context) {
 func (s *Service) rehomeWorktreeMergeWatches(ctx context.Context) {
 	nowMS := s.nowMS()
 	orphanCutoff := nowMS - orphanMessageAge.Milliseconds()
-	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	startAfter := s.worktreeWatchAfterID.Load()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT ms.id, ms.pr_id, ms.expires_at, x.id, x.user_id, x.machine, x.cwd, coalesce(x.issue_id, 0)
+	effX := effectiveSessionIssueSQL("x")
+	rows, err := s.db.R.QueryContext(ctx, `SELECT ms.id, ms.pr_id, ms.expires_at, x.id, x.user_id, x.machine, x.cwd, coalesce(`+effX+`, 0)
 		FROM pr_merge_subscriptions ms JOIN agent_sessions x ON x.id = ms.session_id
 		WHERE ms.id > ? AND ms.state = ? AND ms.t3_thread_id = '' AND ms.expires_at > ?
-		  AND x.cwd != '' AND x.ended_at IS NOT NULL AND x.ended_at > ?
+		  AND x.t3_thread_id = '' AND x.cwd != '' AND x.ended_at IS NOT NULL AND x.ended_at > ?
 		  AND EXISTS (SELECT 1 FROM agent_sessions y
 			WHERE y.user_id = x.user_id AND y.machine = x.machine AND y.cwd = x.cwd AND y.id != x.id
+			  AND y.t3_thread_id = ''
 			  AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL
-			  AND ((y.t3_thread_id != '' AND y.last_seen_at > ?) OR y.last_seen_at > ?))
+			  AND y.last_seen_at > ?)
 		ORDER BY ms.id LIMIT ?`,
-		startAfter, PRMergeSubWaiting, nowMS, orphanCutoff, SessionEnded, t3Cutoff, endedCutoff, threadWakeupBatchMax)
+		startAfter, PRMergeSubWaiting, nowMS, orphanCutoff, SessionEnded, endedCutoff, threadWakeupBatchMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "move worktree merge watches: query", "err", err)
 		return
@@ -624,6 +636,7 @@ func (s *Service) rehomeWorktreeMergeWatches(ctx context.Context) {
 			s.log.WarnContext(ctx, "move worktree merge watches: scan", "err", err)
 			continue
 		}
+		w.sub.fromSessionID = w.from
 		list = append(list, w)
 	}
 	if err := rows.Err(); err != nil {
@@ -776,6 +789,7 @@ func (s *Service) retryOrphanedDecisions(ctx context.Context) {
 	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	startAfter := s.orphanDecisionAfterID.Load()
+	effY := effectiveSessionIssueSQL("y")
 	// #nosec G202 -- decidedStates is a package constant of fixed request state names.
 	rows, err := s.db.R.QueryContext(ctx, `SELECT r.id FROM requests r LEFT JOIN agent_sessions x ON x.id = r.session_id
 		WHERE r.id > ? AND r.delivered_at IS NULL AND r.via = '' AND r.decided_at > ?
@@ -787,8 +801,8 @@ func (s *Service) retryOrphanedDecisions(ctx context.Context) {
 			AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL
 			AND ((y.t3_thread_id != '' AND y.last_seen_at > ?) OR y.last_seen_at > ?)
 			AND ((x.t3_thread_id != '' AND y.t3_thread_id = x.t3_thread_id)
-				OR (x.cwd != '' AND y.machine = x.machine AND y.cwd = x.cwd AND (r.issue_id IS NULL OR y.issue_id IS NULL OR y.issue_id = r.issue_id))
-				OR (r.issue_id IS NOT NULL AND y.issue_id = r.issue_id AND y.t3_thread_id != '')))
+				OR (x.cwd != '' AND y.machine = x.machine AND y.cwd = x.cwd AND (r.issue_id IS NULL OR `+effY+` IS NULL OR `+effY+` = r.issue_id))
+				OR (r.issue_id IS NOT NULL AND `+effY+` = r.issue_id AND y.t3_thread_id != '')))
 		ORDER BY r.id LIMIT ?`, startAfter, t3Cutoff, SessionEnded, SessionEnded, t3Cutoff, endedCutoff, threadWakeupBatchMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "retry orphaned decisions: query", "err", err)

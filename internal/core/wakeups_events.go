@@ -165,6 +165,14 @@ func (st sessionWakeState) worktreeRestartable(nowMS int64) bool {
 		st.endedAt > nowMS-orphanMessageAge.Milliseconds()
 }
 
+// effectiveSessionIssueSQL returns a SQL scalar expression for alias's
+// effective task: an open agent_runs row takes precedence over
+// agent_sessions.issue_id so a session actively working on a different task
+// never receives another task's worktree or request wakeup (Audit 6051.1).
+func effectiveSessionIssueSQL(alias string) string {
+	return `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = ` + alias + `.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), ` + alias + `.issue_id)`
+}
+
 // readSessionWakeState loads sessionID's wake state in one query. A missing
 // session returns (sessionWakeState{ended: true}, nil); DB read errors are
 // returned so callers never mistake a transient fault for an ended session
@@ -176,7 +184,8 @@ func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (se
 	var userID, lastSeen, issueID int64
 	var state, rawT3, machine, cwd string
 	var endedAt, leftAlone sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id, machine, cwd, coalesce(issue_id, 0) FROM agent_sessions WHERE id = ?`, sessionID).
+	effIssue := effectiveSessionIssueSQL("agent_sessions")
+	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id, machine, cwd, coalesce(`+effIssue+`, 0) FROM agent_sessions WHERE id = ?`, sessionID).
 		Scan(&userID, &state, &lastSeen, &endedAt, &leftAlone, &rawT3, &machine, &cwd, &issueID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return sessionWakeState{ended: true}, nil
@@ -202,27 +211,32 @@ func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (se
 	}, nil
 }
 
-// findLiveWorktreeSuccessor returns the newest push-live session owned by
-// st.userID in the same worktree (machine + cwd) that is not bound to a
-// different issue than issueID (0 = any), or (0, nil) if none is live.
+// findLiveWorktreeSuccessor returns the newest push-live non-T3 session owned
+// by st.userID in the same worktree (machine + cwd) eligible to inherit an
+// ended non-T3 session's worktree wakeups or merge watches (Audit 6051.2,
+// Audit 6051.3):
+//   - Only non-T3 sessions qualify (never deliver a non-T3 worktree wakeup or
+//     merge watch into a T3 Code thread sharing the cwd).
+//   - An unbound candidate (no open agent_runs and issue_id IS NULL) always
+//     qualifies (plain worktree restart).
+//   - A task-bound candidate qualifies only when issueID > 0 matches its
+//     effective task; an unbound wakeup/watch (issueID == 0) never moves onto
+//     a session actively working on a task.
 func (s *Service) findLiveWorktreeSuccessor(ctx context.Context, fromID int64, st sessionWakeState, issueID int64) (int64, error) {
-	if !st.exists || st.userID <= 0 || st.cwd == "" {
+	if !st.exists || st.userID <= 0 || st.cwd == "" || st.t3Thread != "" {
 		return 0, nil
 	}
 	nowMS := s.nowMS()
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
-	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
-	// Match moveOrphanWakeup's effective task rule: an open agent_runs row takes
-	// precedence over agent_sessions.issue_id so a session actively working on a
-	// different task never receives another task's worktree wakeup.
-	const effIssueSQL = `coalesce((SELECT r.issue_id FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.ended_at IS NULL ORDER BY r.started_at DESC, r.id DESC LIMIT 1), issue_id)`
+	effIssue := effectiveSessionIssueSQL("agent_sessions")
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM agent_sessions
 		WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
-		  AND (? = 0 OR `+effIssueSQL+` IS NULL OR `+effIssueSQL+` = ?)
+		  AND t3_thread_id = ''
+		  AND (`+effIssue+` IS NULL OR (? > 0 AND `+effIssue+` = ?))
 		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
-		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
-		ORDER BY CASE WHEN ? > 0 AND `+effIssueSQL+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
-		st.userID, st.machine, st.cwd, fromID, issueID, issueID, SessionEnded, t3Cutoff, endedCutoff, issueID, issueID)
+		  AND last_seen_at > ?
+		ORDER BY CASE WHEN ? > 0 AND `+effIssue+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+		st.userID, st.machine, st.cwd, fromID, issueID, issueID, SessionEnded, endedCutoff, issueID, issueID)
 	if err != nil {
 		return 0, err
 	}
@@ -252,7 +266,7 @@ func (s *Service) findLiveWorktreeSuccessor(ctx context.Context, fromID int64, s
 		if lerr != nil {
 			return 0, lerr
 		}
-		if candSt.pushLive {
+		if candSt.pushLive && candSt.t3Thread == "" {
 			return sid, nil
 		}
 	}
@@ -532,14 +546,16 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (
 		}
 		return 0, nil
 	}
+	effIssue := effectiveSessionIssueSQL("agent_sessions")
 	// 1. Live T3-bound session in the same worktree (machine + cwd), excluding
-	// sessions actively working on a different issue.
+	// sessions actively working on a different issue (checking open agent_runs
+	// before agent_sessions.issue_id; Audit 6051.1).
 	if r.sessionID.Valid && r.sessionID.Int64 > 0 && cwd != "" {
 		sid, err := pick(true, `SELECT id, t3_thread_id FROM agent_sessions
 			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
-			  AND (? = 0 OR issue_id IS NULL OR issue_id = ?)
+			  AND (? = 0 OR `+effIssue+` IS NULL OR `+effIssue+` = ?)
 			  AND t3_thread_id != '' AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+			ORDER BY CASE WHEN ? > 0 AND `+effIssue+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
 			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, t3Cutoff, reqIssue, reqIssue)
 		if err != nil {
 			return 0, err
@@ -551,7 +567,7 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (
 	// 2. Live T3-bound session bound to r's issue.
 	if reqIssue > 0 {
 		sid, err := pick(true, `SELECT id, t3_thread_id FROM agent_sessions
-			WHERE user_id = ? AND issue_id = ? AND t3_thread_id != ''
+			WHERE user_id = ? AND `+effIssue+` = ? AND t3_thread_id != ''
 			  AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
 			ORDER BY last_seen_at DESC, id DESC LIMIT 10`,
 			r.userID, reqIssue, SessionEnded, t3Cutoff)
@@ -563,13 +579,13 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (
 		}
 	}
 	// 3. Live non-T3 session in the same worktree (machine + cwd), excluding
-	// sessions actively working on a different issue.
+	// sessions actively working on a different issue (Audit 6051.1).
 	if r.sessionID.Valid && r.sessionID.Int64 > 0 && cwd != "" {
 		sid, err := pick(false, `SELECT id, t3_thread_id FROM agent_sessions
 			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
-			  AND (? = 0 OR issue_id IS NULL OR issue_id = ?)
+			  AND (? = 0 OR `+effIssue+` IS NULL OR `+effIssue+` = ?)
 			  AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY CASE WHEN ? > 0 AND issue_id = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+			ORDER BY CASE WHEN ? > 0 AND `+effIssue+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
 			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, endedCutoff, reqIssue, reqIssue)
 		if err != nil {
 			return 0, err

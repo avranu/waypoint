@@ -696,7 +696,7 @@ func installReadHook(t *testing.T, s *Service, onQuery func(string)) {
 	drv := base.Driver()
 	_ = base.Close()
 	hooked := sql.OpenDB(&readHookConnector{drv: drv, dsn: dbFile, onQuery: onQuery})
-	hooked.SetMaxOpenConns(1)
+	hooked.SetMaxOpenConns(4)
 	orig := s.db.R
 	s.db.R = hooked
 	t.Cleanup(func() {
@@ -1946,4 +1946,382 @@ func TestAudit6044_3_StageAbortSkipsOpenWaitingSiblingsInCoveredWorktree(t *test
 			t.Fatalf("6044.3: ended sibling got %d abort messages after live fallback woke its worktree, want 0", got)
 		}
 	})
+}
+
+// TestAudit6051_1_RequestSuccessorRespectsOpenAgentRun proves Audit 6051.1:
+// findRequestSuccessorSession and retryOrphanedDecisions treat an open
+// agent_runs row as a candidate session's effective task even when
+// agent_sessions.issue_id is NULL (or points at a stale issue), so a session
+// actively working on task B never steals a decided request for task A, while
+// a live session with an open run on task A does receive it.
+func TestAudit6051_1_RequestSuccessorRespectsOpenAgentRun(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	issA, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6051.1 Task A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6051.1 Task B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	agCLI := agentActor(a.admin, "anthropic/claude-code")
+	asker := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "ask-6051-1", "box", "claude-code", "/work/req-6051", "sonnet", "", "", "")
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issA.ID, asker)
+	askActor := *agCLI
+	askActor.Session, askActor.SessionMachine = asker, "box"
+	req, _, err := a.s.CreateRequest(a.ctx, &askActor, RequestInput{
+		Kind:     RequestAction,
+		Project:  a.p.Key,
+		Issue:    issA.Key,
+		Title:    "Approve Task A step",
+		Body:     "Proceed on A?",
+		Blocking: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, asker)
+
+	nowMS := a.clockNow().UnixMilli()
+	// Live non-T3 and T3 sessions in the same cwd with agent_sessions.issue_id NULL
+	// and an open agent_runs row on issB, plus a T3 session in another cwd with
+	// stale issue_id = issA and an open agent_runs row on issB.
+	nonT3OnB := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "nont3-b-6051", "box", "claude-code", "/work/req-6051", "sonnet", "", "", "")
+	t3OnB := a.s.EnsureCLISessionWithDelivery(a.ctx, agentActor(a.admin, "google/antigravity"), "t3-b-6051", "box", "antigravity", "/work/req-6051", "gemini-4-neon", "high", "thr-6051-b", "")
+	t3StaleAOnB := a.s.EnsureCLISessionWithDelivery(a.ctx, agentActor(a.admin, "google/antigravity"), "t3-stale-6051", "box", "antigravity", "/work/other-6051", "gemini-4-neon", "high", "thr-6051-stale", "")
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issA.ID, t3StaleAOnB)
+	for _, sid := range []int64{nonT3OnB, t3OnB, t3StaleAOnB} {
+		execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'claude-code', ?, ?)`, issB.ID, sid, nowMS)
+	}
+
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Approved A"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	a.s.retryOrphanedDecisions(a.ctx)
+	a.s.Wait()
+
+	var delivered sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT delivered_at FROM requests WHERE id = ?`, req.ID).Scan(&delivered); err != nil {
+		t.Fatal(err)
+	}
+	if delivered.Valid {
+		t.Fatalf("6051.1: request for issA was delivered while only issB open-run sessions were live")
+	}
+	var stolen int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id IN (?, ?, ?) AND step_key LIKE ?`,
+		nonT3OnB, t3OnB, t3StaleAOnB, fmt.Sprintf("request:%d:%%", req.ID)).Scan(&stolen); err != nil || stolen != 0 {
+		t.Fatalf("6051.1: issB open-run session received issA request message: count=%d err=%v", stolen, err)
+	}
+
+	// Now bring up a live T3 session in another cwd with issue_id NULL and an
+	// open agent_runs row on issA -> retryOrphanedDecisions must find and wake it.
+	t3OnA := a.s.EnsureCLISessionWithDelivery(a.ctx, agentActor(a.admin, "google/antigravity"), "t3-a-6051", "box", "antigravity", "/work/a-6051", "gemini-4-neon", "high", "thr-6051-a", "")
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, issA.ID, t3OnA, nowMS)
+	jobsBefore := len(a.jobs)
+	a.s.retryOrphanedDecisions(a.ctx)
+	a.s.Wait()
+
+	if got := threadJobs(t, a, jobsBefore, "thr-6051-a"); len(got) != 1 {
+		t.Fatalf("6051.1: expected 1 wakeup on thr-6051-a (open run on issA), got %v", got)
+	}
+	var gotSess int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key LIKE ?`, fmt.Sprintf("request:%d:%%", req.ID)).Scan(&gotSess); err != nil {
+		t.Fatal(err)
+	}
+	if gotSess != t3OnA {
+		t.Fatalf("6051.1: request wakeup session = %d, want %d", gotSess, t3OnA)
+	}
+}
+
+// TestAudit6051_2_UnboundMergeWatchAndWakeupDoNotMoveToOtherTask proves Audit
+// 6051.2: a waiting merge watch or queued pr_merge: wakeup on an ended unbound
+// session (issue_id IS NULL, no open run) is NOT moved onto a live session in
+// the same cwd that is working on a task (via open agent_runs or issue_id),
+// whether via rehomeWorktreeMergeWatches/rehomeWorktreeWakeups, hook recovery
+// (moveOrphanWakeups/moveOrphanMergeWatches), or onPRMergeNotify. A plain
+// unbound non-T3 restart in the same cwd still inherits them.
+func TestAudit6051_2_UnboundMergeWatchAndWakeupDoNotMoveToOtherTask(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	attachTestRepo(t, a.env, a.p, "me/app")
+	issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6051.2 Other Task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
+		VALUES ((SELECT min(id) FROM forges), 'me/app', 91, 'https://git.example.com/me/app/pulls/91', 'open', 'PR 91', 1, 1),
+		       ((SELECT min(id) FROM forges), 'me/app', 92, 'https://git.example.com/me/app/pulls/92', 'open', 'PR 92', 1, 1)`)
+	var pr91, pr92 int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 91`).Scan(&pr91); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 92`).Scan(&pr92); err != nil {
+		t.Fatal(err)
+	}
+
+	ag := &Actor{User: a.admin.User, Agent: "anthropic/claude"}
+	oldRes, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "unb-old-6051", CLI: "claude", Cwd: "/work/unb-6051", Event: "SessionStart"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID := oldRes.Session
+	agOld := *ag
+	agOld.Session, agOld.SessionMachine = oldID, "box"
+	if _, err := a.s.SubscribePRMerge(a.ctx, &agOld, pr91, PRMergeNotifyInput{Note: "wait 91"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.SubscribePRMerge(a.ctx, &agOld, pr92, PRMergeNotifyInput{Note: "wait 92"}); err != nil {
+		t.Fatal(err)
+	}
+	prMsgKey := fmt.Sprintf("pr_merge:%d:1:merged:1", pr91)
+	if _, err := a.s.queueMessage(a.ctx, oldID, "PR 91 merged.", prMsgKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, oldID)
+
+	// Start a live non-T3 session in the same cwd whose issue_id is NULL but has
+	// an open agent_runs row on issB.
+	workerID := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "unb-worker-6051", "box", "claude-code", "/work/unb-6051", "sonnet", "", "", "")
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'claude-code', ?, ?)`, issB.ID, workerID, a.clockNow().UnixMilli())
+
+	// Periodic sweep and prompt hook on workerB must NOT steal the unbound watch or pr_merge message.
+	a.s.repostQueuedNews(a.ctx)
+	if _, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{Machine: "box", SessionID: "unb-worker-6051", CLI: "claude-code", Cwd: "/work/unb-6051", Event: "UserPromptSubmit", Prompt: "work on B"}}); err != nil {
+		t.Fatal(err)
+	}
+	var subOn, msgOn int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM pr_merge_subscriptions WHERE pr_id = ?`, pr91).Scan(&subOn); err != nil {
+		t.Fatal(err)
+	}
+	if subOn != oldID {
+		t.Fatalf("6051.2: unbound PR 91 watch moved to workerB (%d), want kept on %d", subOn, oldID)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, prMsgKey).Scan(&msgOn); err != nil {
+		t.Fatal(err)
+	}
+	if msgOn != oldID {
+		t.Fatalf("6051.2: unbound pr_merge wakeup moved to workerB (%d), want kept on %d", msgOn, oldID)
+	}
+
+	// Merging PR 92 while only workerB is live must NOT deliver to workerB; it parks on oldID.
+	execWake(t, a, `UPDATE pull_requests SET state = 'merged', updated_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), pr92)
+	a.s.onPRMergeNotify(a.ctx, &Event{Kind: evPRStateEnded, Private: true, Data: map[string]any{"pr_id": pr92, "state": "merged"}})
+	var pr92MsgOn int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key LIKE ?`, fmt.Sprintf("pr_merge:%d:%%", pr92)).Scan(&pr92MsgOn); err != nil {
+		t.Fatal(err)
+	}
+	if pr92MsgOn != oldID {
+		t.Fatalf("6051.2: PR 92 merge wakeup delivered to workerB (%d), want parked on %d", pr92MsgOn, oldID)
+	}
+
+	// A plain unbound non-T3 restart in the same cwd DOES inherit them.
+	plainID := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "unb-plain-6051", "box", "claude-code", "/work/unb-6051", "sonnet", "", "", "")
+	a.s.repostQueuedNews(a.ctx)
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM pr_merge_subscriptions WHERE pr_id = ?`, pr91).Scan(&subOn); err != nil {
+		t.Fatal(err)
+	}
+	if subOn != plainID {
+		t.Fatalf("6051.2: plain unbound restart did not inherit PR 91 watch: session=%d, want %d", subOn, plainID)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, prMsgKey).Scan(&msgOn); err != nil {
+		t.Fatal(err)
+	}
+	if msgOn != plainID {
+		t.Fatalf("6051.2: plain unbound restart did not inherit pr_merge wakeup: session=%d, want %d", msgOn, plainID)
+	}
+}
+
+// TestAudit6051_3_NonT3WorktreeRecoverySkipsT3Sessions proves Audit 6051.3:
+// non-T3 worktree recovery (findLiveWorktreeSuccessor, rehomeWorktreeWakeups,
+// rehomeWorktreeMergeWatches, moveOrphanMessages, moveOrphanWakeups, and
+// moveOrphanMergeWatches) never delivers an ended non-T3 session's wakeups or
+// merge watches to a live T3 thread sharing the same cwd.
+func TestAudit6051_3_NonT3WorktreeRecoverySkipsT3Sessions(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	attachTestRepo(t, a.env, a.p, "me/app")
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6051.3 T3 isolation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
+		VALUES ((SELECT min(id) FROM forges), 'me/app', 93, 'https://git.example.com/me/app/pulls/93', 'open', 'PR 93', 1, 1)`)
+	var pr93 int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 93`).Scan(&pr93); err != nil {
+		t.Fatal(err)
+	}
+
+	agCLI := agentActor(a.admin, "anthropic/claude-code")
+	oldCLI := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "cli-old-6051-3", "box", "claude-code", "/work/t3-iso-6051", "sonnet", "", "", "")
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, oldCLI)
+	agOld := *agCLI
+	agOld.Session, agOld.SessionMachine = oldCLI, "box"
+	if _, err := a.s.SubscribePRMerge(a.ctx, &agOld, pr93, PRMergeNotifyInput{}); err != nil {
+		t.Fatal(err)
+	}
+	safeKey := fmt.Sprintf("safety_release:%d:%d:6051", iss.ID, oldCLI)
+	if _, err := a.s.queueMessage(a.ctx, oldCLI, "Safety released for CLI.", safeKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, oldCLI)
+
+	// Start a live T3 session in the exact same user/machine/cwd bound to the same issue.
+	t3Sess := t3Session(t, a, "t3-live-6051-3", "/work/t3-iso-6051", "thr-6051-3", iss.ID)
+	t3X, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, t3Sess.Session), a.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Periodic sweep, SessionStart (moveOrphanMessages), and prompt/stop (moveOrphanWakeups)
+	// must all leave the non-T3 wakeup and merge watch off the T3 session.
+	jobsBefore := len(a.jobs)
+	a.s.repostQueuedNews(a.ctx)
+	if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error { return a.s.moveOrphanMessages(a.ctx, tx, t3X) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error { return a.s.moveOrphanWakeups(a.ctx, tx, t3X) }); err != nil {
+		t.Fatal(err)
+	}
+	if got := threadJobs(t, a, jobsBefore, "thr-6051-3"); len(got) != 0 {
+		t.Fatalf("6051.3: T3 thread received non-T3 worktree wakeup jobs: %v", got)
+	}
+	var msgOn, subOn int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, safeKey).Scan(&msgOn); err != nil {
+		t.Fatal(err)
+	}
+	if msgOn != oldCLI {
+		t.Fatalf("6051.3: non-T3 safety_release moved to T3 session %d, want kept on %d", msgOn, oldCLI)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM pr_merge_subscriptions WHERE pr_id = ?`, pr93).Scan(&subOn); err != nil {
+		t.Fatal(err)
+	}
+	if subOn != oldCLI {
+		t.Fatalf("6051.3: non-T3 merge watch moved to T3 session %d, want kept on %d", subOn, oldCLI)
+	}
+
+	// Starting a live non-T3 session in the same cwd DOES inherit both.
+	nextCLI := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "cli-next-6051-3", "box", "claude-code", "/work/t3-iso-6051", "sonnet", "", "", "")
+	a.s.repostQueuedNews(a.ctx)
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, safeKey).Scan(&msgOn); err != nil {
+		t.Fatal(err)
+	}
+	if msgOn != nextCLI {
+		t.Fatalf("6051.3: non-T3 replacement did not inherit safety_release: session=%d, want %d", msgOn, nextCLI)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM pr_merge_subscriptions WHERE pr_id = ?`, pr93).Scan(&subOn); err != nil {
+		t.Fatal(err)
+	}
+	if subOn != nextCLI {
+		t.Fatalf("6051.3: non-T3 replacement did not inherit merge watch: session=%d, want %d", subOn, nextCLI)
+	}
+}
+
+// TestAudit6051_4_RehomeOneWakeupDoesNotOverwriteHookHandoff proves Audit
+// 6051.4: if a concurrent hook (moveOrphanWakeups / moveOrphanMergeWatches)
+// moves a parked wakeup or waiting merge watch from an ended session onto
+// successor A while rehomeWorktreeWakeups / rehomeWorktreeMergeWatches is
+// mid-flight toward successor B, the sweep's CAS update does not overwrite A.
+func TestAudit6051_4_RehomeOneWakeupDoesNotOverwriteHookHandoff(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	attachTestRepo(t, a.env, a.p, "me/app")
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6051.4 CAS race"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
+		VALUES ((SELECT min(id) FROM forges), 'me/app', 94, 'https://git.example.com/me/app/pulls/94', 'open', 'PR 94', 1, 1)`)
+	var pr94 int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 94`).Scan(&pr94); err != nil {
+		t.Fatal(err)
+	}
+
+	ag := agentActor(a.admin, "anthropic/claude-code")
+	oldCLI := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "cas-old-6051", "box", "claude-code", "/work/cas-6051", "sonnet", "", "", "")
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, oldCLI)
+	agOld := *ag
+	agOld.Session, agOld.SessionMachine = oldCLI, "box"
+	if _, err := a.s.SubscribePRMerge(a.ctx, &agOld, pr94, PRMergeNotifyInput{}); err != nil {
+		t.Fatal(err)
+	}
+	safeKey := fmt.Sprintf("safety_release:%d:%d:cas", iss.ID, oldCLI)
+	if _, err := a.s.queueMessage(a.ctx, oldCLI, "Safety released CAS.", safeKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, oldCLI)
+
+	nowMS := a.clockNow().UnixMilli()
+	succHook := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "cas-hook-6051", "box", "claude-code", "/work/cas-6051", "sonnet", "", "", "")
+	succSweep := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "cas-sweep-6051", "box", "claude-code", "/work/cas-6051", "sonnet", "", "", "")
+	// Make succSweep newer so findLiveWorktreeSuccessor chooses succSweep.
+	execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS-1000, succHook)
+	execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS+1000, succSweep)
+
+	hookX, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, succHook), nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		phase          atomic.Int32
+		injectedWakeup atomic.Bool
+		injectedWatch  atomic.Bool
+	)
+	installReadHook(t, a.s, func(q string) {
+		switch phase.Load() {
+		case 1:
+			if strings.Contains(q, "SELECT project_id FROM issues WHERE id = ?") && injectedWakeup.CompareAndSwap(false, true) {
+				if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
+					return a.s.moveOrphanWakeups(a.ctx, tx, hookX)
+				}); err != nil {
+					t.Errorf("interleaved moveOrphanWakeups: %v", err)
+				}
+			}
+		case 2:
+			if strings.Contains(q, "FROM agent_sessions WHERE id = ?") && injectedWatch.CompareAndSwap(false, true) {
+				if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
+					return a.s.moveOrphanMergeWatches(a.ctx, tx, hookX, sql.NullInt64{})
+				}); err != nil {
+					t.Errorf("interleaved moveOrphanMergeWatches: %v", err)
+				}
+			}
+		}
+	})
+
+	// 1. Interleave during rehomeWorktreeWakeups: while threadWakeupCurrent
+	// checks the safety_release issue, move the wakeup onto succHook.
+	phase.Store(1)
+	a.s.rehomeWorktreeWakeups(a.ctx)
+	phase.Store(0)
+	if !injectedWakeup.Load() {
+		t.Fatalf("6051.4: expected read hook to trigger during rehomeWorktreeWakeups")
+	}
+	var msgOn int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, safeKey).Scan(&msgOn); err != nil {
+		t.Fatal(err)
+	}
+	if msgOn != succHook {
+		t.Fatalf("6051.4: rehomeOneWakeup overwrote hook handoff: session=%d, want %d (not sweep's %d)", msgOn, succHook, succSweep)
+	}
+
+	// 2. Interleave during rehomeWorktreeMergeWatches: reset the watch onto
+	// oldCLI and, while findLiveWorktreeSuccessor inspects succSweep, move the
+	// watch onto succHook via moveOrphanMergeWatches.
+	execWake(t, a, `UPDATE pr_merge_subscriptions SET session_id = ? WHERE pr_id = ?`, oldCLI, pr94)
+	phase.Store(2)
+	a.s.rehomeWorktreeMergeWatches(a.ctx)
+	phase.Store(0)
+	if !injectedWatch.Load() {
+		t.Fatalf("6051.4: expected read hook to trigger during rehomeWorktreeMergeWatches")
+	}
+	var subOn int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM pr_merge_subscriptions WHERE pr_id = ?`, pr94).Scan(&subOn); err != nil {
+		t.Fatal(err)
+	}
+	if subOn != succHook {
+		t.Fatalf("6051.4: rehomeWorktreeMergeWatches overwrote hook handoff: session=%d, want %d (not sweep's %d)", subOn, succHook, succSweep)
+	}
 }

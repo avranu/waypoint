@@ -613,21 +613,36 @@ func prMergeNotifyText(pr *PullRequest, landed bool, mergeSHA, note string) stri
 // mergeWatchTransfer holds a waiting pr_merge_subscriptions row being moved
 // from an ended/cleared session to its replacement.
 type mergeWatchTransfer struct {
-	id        int64
-	prID      int64
-	expiresAt int64
+	id            int64
+	prID          int64
+	expiresAt     int64
+	fromSessionID int64
 }
 
 // transferPRMergeWatches moves waiting PR-merge watches to toSessionID after
 // re-checking expiry and subscriber read authority (threadWakeupCurrent),
 // cancelling unauthorized or duplicate watches rather than carrying them over
-// blindly (Audit 6036.3). Shared by carryOverClear and moveOrphanMergeWatches.
+// blindly (Audit 6036.3). When fromSessionID is set, updates require the watch
+// to still sit on fromSessionID so concurrent sweeps cannot overwrite a hook
+// handoff (Audit 6051.4). Shared by carryOverClear, moveOrphanMergeWatches,
+// and rehomeWorktreeMergeWatches.
 func (s *Service) transferPRMergeWatches(ctx context.Context, t *tx, userID, toSessionID int64, subs []mergeWatchTransfer) error {
 	nowMS := s.nowMS()
 	for _, sub := range subs {
+		var curSession int64
+		var curState string
+		if err := t.QueryRowContext(ctx, `SELECT session_id, state FROM pr_merge_subscriptions WHERE id = ?`, sub.id).Scan(&curSession, &curState); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		if curState != PRMergeSubWaiting || (sub.fromSessionID > 0 && curSession != sub.fromSessionID) {
+			continue
+		}
 		if sub.expiresAt <= nowMS {
-			if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
-				PRMergeSubExpired, nowMS, sub.id, PRMergeSubWaiting); err != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND session_id = ? AND state = ?`,
+				PRMergeSubExpired, nowMS, sub.id, curSession, PRMergeSubWaiting); err != nil {
 				return err
 			}
 			continue
@@ -639,8 +654,8 @@ func (s *Service) transferPRMergeWatches(ctx context.Context, t *tx, userID, toS
 			continue
 		}
 		if !current {
-			if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
-				PRMergeSubCancelled, nowMS, sub.id, PRMergeSubWaiting); err != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND session_id = ? AND state = ?`,
+				PRMergeSubCancelled, nowMS, sub.id, curSession, PRMergeSubWaiting); err != nil {
 				return err
 			}
 			s.log.InfoContext(ctx, "merge watch handoff: cancelled stale or unauthorized watch", "subscription", sub.id, "pr", sub.prID, "to_session", toSessionID)
@@ -656,8 +671,8 @@ func (s *Service) transferPRMergeWatches(ctx context.Context, t *tx, userID, toS
 		if err == nil && existingID != sub.id {
 			if existingState == PRMergeSubWaiting && existingExp > nowMS {
 				// Destination already has a live watch on this PR: retire the duplicate.
-				if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
-					PRMergeSubCancelled, nowMS, sub.id, PRMergeSubWaiting); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND session_id = ? AND state = ?`,
+					PRMergeSubCancelled, nowMS, sub.id, curSession, PRMergeSubWaiting); err != nil {
 					return err
 				}
 				continue
@@ -666,8 +681,8 @@ func (s *Service) transferPRMergeWatches(ctx context.Context, t *tx, userID, toS
 				return err
 			}
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET session_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
-			toSessionID, nowMS, sub.id, PRMergeSubWaiting); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET session_id = ?, updated_at = ? WHERE id = ? AND session_id = ? AND state = ?`,
+			toSessionID, nowMS, sub.id, curSession, PRMergeSubWaiting); err != nil {
 			return err
 		}
 	}

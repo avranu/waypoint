@@ -2668,6 +2668,7 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 			_ = srows.Close()
 			return serr
 		}
+		sub.fromSessionID = from
 		subs = append(subs, sub)
 	}
 	err = srows.Err()
