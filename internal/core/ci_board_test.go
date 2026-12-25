@@ -500,3 +500,91 @@ func TestCIBoardSlowJobKeptHistory(t *testing.T) {
 		t.Errorf("running = %+v", b.Running)
 	}
 }
+
+// WP-2851: on reported hosts whose labels are the union of general, priority,
+// and urgent runners (like legba), urgent-lane and priority-lane jobs preempt
+// older heavy jobs waiting at the same ready time.
+func TestSimulateCIQueueUrgentAndPriorityPreemptHeavy(t *testing.T) {
+	now := time.Date(2026, 12, 25, 18, 40, 0, 0, time.UTC)
+	m := func(n int) time.Time { return now.Add(time.Duration(n) * time.Minute) }
+	pool := []CIPoolRunner{
+		{Name: "legba", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-priority", "forgejo-ci-urgent"}, Capacity: 2},
+	}
+	jobs := []simJob{
+		{id: 100, runsOn: []string{"forgejo-ci-heavy"}, dur: 20 * time.Minute},
+		{id: 101, runsOn: []string{"forgejo-ci-heavy"}, dur: 20 * time.Minute},
+		{id: 200, runsOn: []string{"forgejo-ci-priority"}, dur: 2 * time.Minute},
+		{id: 300, runsOn: []string{"forgejo-ci-urgent"}, dur: 10 * time.Minute},
+	}
+	simulate(now, pool, jobs)
+	if !jobs[3].start.Equal(m(0)) {
+		t.Errorf("urgent job 300 started at %s, want %s (ahead of older heavy jobs)", jobs[3].start.Format("15:04"), m(0).Format("15:04"))
+	}
+	if !jobs[2].start.Equal(m(0)) {
+		t.Errorf("priority job 200 started at %s, want %s (ahead of older heavy jobs)", jobs[2].start.Format("15:04"), m(0).Format("15:04"))
+	}
+	if !jobs[0].start.Equal(m(2)) {
+		t.Errorf("heavy job 100 started at %s, want %s", jobs[0].start.Format("15:04"), m(2).Format("15:04"))
+	}
+}
+
+// WP-2851: CIBoard ranks an urgent merge-queue candidate push ahead of older
+// heavy jobs on a union-label pool.
+func TestCIBoardUrgentCandidatePriority(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 12, 25, 18, 40, 0, 0, time.UTC)
+	e.setClock(now)
+	p := e.project(e.admin, "Alpha", "kanban")
+	a, _, cl := newAPIFake(t, "forgejo")
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Forges = cl
+	if err := e.s.SetCIPool(e.ctx, e.admin, f.ID, []CIPoolRunner{
+		{Name: "legba", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-priority", "forgejo-ci-urgent"}, Capacity: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	at := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+		{"id": 100, "index_in_repo": 8165, "workflow_id": "ci.yml", "status": "running", "created": at(-10 * time.Minute),
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "aaa", "prettyref": "feat-old", "trigger_event": "pull_request", "title": "Old PR",
+			"html_url": "https://forge/acme/app/actions/runs/8165"},
+		{"id": 200, "index_in_repo": 8170, "workflow_id": "ci.yml", "status": "waiting", "created": at(-1 * time.Minute),
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "bbb", "prettyref": "wp-queue/main/900-my3bj76t-urgent", "trigger_event": "push", "title": "Merge line candidate: main + #900",
+			"html_url": "https://forge/acme/app/actions/runs/8170"},
+	}}
+	a.reply["GET /repos/acme/app/actions/runs/100/jobs"] = []map[string]any{
+		{"id": 1001, "run_id": 100, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
+		{"id": 1002, "run_id": 100, "name": "backend shard 2", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
+	}
+	a.reply["GET /repos/acme/app/actions/runs/200/jobs"] = []map[string]any{
+		{"id": 2001, "run_id": 200, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-urgent"}},
+	}
+	none := map[string]any{"workflow_runs": []map[string]any{}}
+	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = none
+	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = none
+	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = none
+	a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+
+	b, err := e.s.CIBoard(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Queued) != 3 {
+		t.Fatalf("queued = %+v, want 3", b.Queued)
+	}
+	if b.Queued[0].JobID != 2001 || b.Queued[0].Position != 1 {
+		t.Errorf("first queued job = #%d (pos %d), want urgent candidate job 2001 at pos 1", b.Queued[0].JobID, b.Queued[0].Position)
+	}
+	if !b.Queued[0].Urgent {
+		t.Errorf("urgent candidate queued job Urgent = false, want true")
+	}
+	if b.Queued[1].Urgent {
+		t.Errorf("non-urgent PR queued job Urgent = true, want false")
+	}
+}

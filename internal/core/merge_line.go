@@ -299,7 +299,13 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 	}
 	ls.candOK = ls.candOK && s.lineCandidatesOn(ctx, ref) && !s.lineFallback(ctx, ref)
 	for i, p := range ls.order {
-		e := lineEntry{PRID: p.ID, Number: p.Number, Head: p.HeadSHA, Branch: !ls.candOK || !s.stackable(ctx, p, ls.style)}
+		e := lineEntry{
+			PRID:   p.ID,
+			Number: p.Number,
+			Head:   p.HeadSHA,
+			Branch: !ls.candOK || !s.stackable(ctx, p, ls.style),
+			Urgent: p.urgent() || (i == 0 && ls.snap.BaseRed && ls.snap.FrontFixes),
+		}
 		if i == 0 {
 			s.lineFrontFacts(ctx, ls, p, &e)
 		}
@@ -625,7 +631,7 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 		}
 		if ls.snap.TipStale {
 			ls.rows[st.ID] = st
-			ls.snap.Cands = append(ls.snap.Cands, lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, State: candRunning, Merged: 0})
+			ls.snap.Cands = append(ls.snap.Cands, lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, State: candRunning, Merged: 0, Urgent: st.urgent()})
 			continue
 		}
 		m, err := s.candMerged(ctx, ls, st)
@@ -645,7 +651,7 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 			}
 			continue
 		}
-		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0}
+		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0, Urgent: st.urgent()}
 		switch st.State {
 		case stackPassed, stackReady:
 			if st.RerunAt != 0 && st.FlakeRerun != "" {
@@ -1094,7 +1100,7 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 func (s *Service) lineAct(ctx context.Context, ls *lineState, a lineAction) error {
 	switch a.Kind {
 	case lineStart:
-		s.candStart(ctx, ls, a.Heads)
+		s.candStart(ctx, ls, a.Heads, a.Urgent)
 	case lineEnd:
 		if st := ls.rows[a.Cand]; st != nil {
 			reason, note := a.End, a.Why
@@ -1344,8 +1350,10 @@ func (s *Service) candPrefixOutside(ctx context.Context, f *Forge, st *queueStac
 }
 
 // candStart makes a candidate for heads (the line's first places): a branch
-// cut from the base's tip with one commit that lists them.
-func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHead) {
+// cut from the base's tip with one commit that lists them. When urgent is set,
+// the branch carries stackUrgentSuffix under stackPrefix so workflows route
+// the push run to forgejo-ci-urgent (WP-2851).
+func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHead, urgent bool) {
 	last := ls.prs[heads[len(heads)-1].PRID]
 	cm, ok := s.Forges.(ForgeCommitter)
 	if last == nil || !ok || ls.tip == "" || ls.snap.TipStale {
@@ -1360,8 +1368,12 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 	for _, h := range heads {
 		fmt.Fprintf(&body, "%d %s\n", h.Number, h.SHA)
 	}
+	branch := fmt.Sprintf("%s%s/%d-%s", stackPrefix, ls.ref.base, last.Number, strconv.FormatInt(s.nowMS(), 36))
+	if urgent {
+		branch += stackUrgentSuffix
+	}
 	st := &queueStack{ForgeID: ls.ref.forge, Repo: ls.ref.repo, BaseRef: ls.ref.base, PRID: last.ID, BaseSHA: tip, Heads: heads, Pos: len(heads) - 1, State: stackRunning,
-		Branch: fmt.Sprintf("%s%s/%d-%s", stackPrefix, ls.ref.base, last.Number, strconv.FormatInt(s.nowMS(), 36)), CreatedAt: s.now()}
+		Branch: branch, CreatedAt: s.now()}
 	c, err := cm.CommitFiles(ctx, ls.f, ls.ref.repo, CommitInput{Base: ls.ref.base, Branch: st.Branch,
 		Message: "Merge line candidate: " + st.name(), Files: []FileChange{{Path: stackFile, Content: body.String()}}})
 	if err != nil {
@@ -1382,7 +1394,7 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 		return
 	}
 	st.ID, _ = res.LastInsertId()
-	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip))
+	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip), "urgent", urgent)
 }
 
 // candRerun runs a failed candidate's failed jobs again, once; a forge that

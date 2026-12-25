@@ -14,6 +14,11 @@ import (
 // lane.
 const CIUrgentLabel = "ci-urgent"
 
+const (
+	ciUrgentRunnerLabel   = "forgejo-ci-urgent"
+	ciPriorityRunnerLabel = "forgejo-ci-priority"
+)
+
 func hasLabel(labels []string, name string) bool {
 	return slices.ContainsFunc(labels, func(l string) bool { return strings.EqualFold(l, name) })
 }
@@ -310,7 +315,7 @@ func (s *Service) labelPRUrgent(ctx context.Context, actor *Actor, pr *PullReque
 			s.log.WarnContext(ctx, "pr authority failed", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", rerr)
 		}
 	}
-	return s.write(ctx, actor, func(t *tx) error {
+	err = s.write(ctx, actor, func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET labels = ? WHERE id = ?`, string(lb), pr.ID); err != nil {
 			return err
 		}
@@ -319,4 +324,11 @@ func (s *Service) labelPRUrgent(ctx context.Context, actor *Actor, pr *PullReque
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: map[bool]string{true: "urgent", false: "not urgent"}[on], Data: map[string]any{"pr_id": pr.ID}})
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if on && pr.ArmedAt != nil && pr.QueuedAt != nil {
+		s.lineChangedAsync(lineOf(pr))
+	}
+	return nil
 }

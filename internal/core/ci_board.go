@@ -140,6 +140,7 @@ type CIRef struct {
 	URL       string    `json:"url"`
 	Created   time.Time `json:"created"`
 	PR        *CIPRRef  `json:"pr,omitempty"`
+	Urgent    bool      `json:"urgent,omitempty"`
 }
 
 // CIPRRef is the pull request a run is for.
@@ -147,6 +148,7 @@ type CIPRRef struct {
 	Number int    `json:"number"`
 	URL    string `json:"url"`
 	Title  string `json:"title"`
+	Urgent bool   `json:"urgent,omitempty"`
 }
 
 // CIJob is one job: running, queued or finished.
@@ -895,7 +897,7 @@ func ciCarryTasks(read, prev []ActionTask, keep time.Time) []ActionTask {
 // ciPullRequests finds the pull requests the runs are for, by head.
 func (s *Service) ciPullRequests(ctx context.Context, snap *ciSnapshot) {
 	since := s.now().Add(-2 * ciHistoryWindow).UnixMilli()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, url, title, head_sha FROM pull_requests
+	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, url, title, head_sha, labels FROM pull_requests
 		WHERE head_sha != '' AND (state IN ('open','draft') OR updated_at > ?)`, since)
 	if err != nil {
 		return
@@ -903,9 +905,12 @@ func (s *Service) ciPullRequests(ctx context.Context, snap *ciSnapshot) {
 	defer rows.Close()
 	for rows.Next() {
 		var fid int64
-		var repo, sha string
+		var repo, sha, rawLabels string
 		var pr CIPRRef
-		if rows.Scan(&fid, &repo, &pr.Number, &pr.URL, &pr.Title, &sha) == nil {
+		if rows.Scan(&fid, &repo, &pr.Number, &pr.URL, &pr.Title, &sha, &rawLabels) == nil {
+			var labels []string
+			_ = json.Unmarshal([]byte(rawLabels), &labels)
+			pr.Urgent = hasLabel(labels, CIUrgentLabel)
 			snap.prs[ciPRKey(fid, repo, sha)] = pr
 		}
 	}
@@ -1187,6 +1192,14 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 			// they are neither waiting nor scheduled.
 			stuck := runTerminalFailed(jobs)
 			ref := s.ciRef(snap, d, v.ok, v.key, run, true, ActionTask{})
+			if !ref.Hidden && !ref.Urgent {
+				for _, j := range jobs {
+					if ciPending(j.Status) && hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+						ref.Urgent = true
+						break
+					}
+				}
+			}
 			runIx := len(b.Runs)
 			cr := CIRun{CIRef: ref, Jobs: len(jobs), Status: run.Status}
 			idx := map[int64]int{}
@@ -1370,6 +1383,9 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 		if c := x.EstStart.Compare(*y.EstStart); c != 0 {
 			return c
 		}
+		if c := ciJobLaneRank(x.RunsOn) - ciJobLaneRank(y.RunsOn); c != 0 {
+			return c
+		}
 		return cmpInt64(x.JobID, y.JobID)
 	})
 	for i := range b.Queued {
@@ -1438,6 +1454,7 @@ func (s *Service) ciRef(snap *ciSnapshot, d *ciRepoData, ok bool, key string, ru
 	if pr, found := snap.prs[ciPRKey(d.ref.forge.ID, d.ref.repo, r.SHA)]; found {
 		r.PR = &pr
 	}
+	r.Urgent = isUrgentStackBranch(r.Ref) || (r.PR != nil && r.PR.Urgent)
 	if !ok {
 		return CIRef{ForgeID: r.ForgeID, Hidden: true, Workflow: r.Workflow, Event: r.Event, Created: r.Created}
 	}

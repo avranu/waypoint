@@ -204,6 +204,21 @@ func labelRank(labels []string) int {
 	return len(labels)
 }
 
+// ciJobLaneRank orders jobs competing for a slot at the same ready time:
+// urgent-lane jobs first, then priority-lane jobs, then everything else
+// (WP-2851). Reported hosts advertise the union of their general, priority,
+// and urgent runner labels, so without lane ranking newer urgent jobs simulate
+// behind older heavy jobs.
+func ciJobLaneRank(runsOn []string) int {
+	if hasLabel(runsOn, ciUrgentRunnerLabel) {
+		return 0
+	}
+	if hasLabel(runsOn, ciPriorityRunnerLabel) {
+		return 1
+	}
+	return 2
+}
+
 func offers(labels, runsOn []string) bool {
 	if len(labels) == 0 {
 		return true
@@ -294,7 +309,7 @@ func simulate(now time.Time, pool []CIPoolRunner, jobs []simJob) {
 					k, start = n, st
 				}
 			}
-			if bi < 0 || start.Before(bStart) || (start.Equal(bStart) && j.id < jobs[bi].id) {
+			if bi < 0 || start.Before(bStart) || (start.Equal(bStart) && (ciJobLaneRank(j.runsOn) < ciJobLaneRank(jobs[bi].runsOn) || (ciJobLaneRank(j.runsOn) == ciJobLaneRank(jobs[bi].runsOn) && j.id < jobs[bi].id))) {
 				bi, bk, bStart = i, k, start
 			}
 		}

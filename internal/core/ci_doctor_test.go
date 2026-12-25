@@ -691,3 +691,74 @@ func TestCIDoctorStacksBaseRed(t *testing.T) {
 		t.Errorf("below the threshold: %+v", few.Findings)
 	}
 }
+
+// WP-2851: CIDoctor flags when an urgent merge-queue candidate push run is
+// active on a forge that offers forgejo-ci-urgent, yet its waiting/running jobs
+// did not ask for forgejo-ci-urgent.
+func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 12, 25, 18, 40, 0, 0, time.UTC)
+	e.setClock(now)
+	p := e.project(e.admin, "Alpha", "kanban")
+	a, _, cl := newAPIFake(t, "forgejo")
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Forges = cl
+	if err := e.s.SetCIPool(e.ctx, e.admin, f.ID, []CIPoolRunner{
+		{Name: "legba", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-urgent"}, Capacity: 4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	at := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+		{"id": 200, "index_in_repo": 8170, "workflow_id": "ci.yml", "status": "waiting", "created": at(-2 * time.Minute),
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "bbb", "prettyref": "wp-queue/main/900-my3bj76t-urgent", "trigger_event": "push", "title": "Merge line candidate: main + #900",
+			"html_url": "https://forge/acme/app/actions/runs/8170"},
+	}}
+	a.reply["GET /repos/acme/app/actions/runs/200/jobs"] = []map[string]any{
+		{"id": 2001, "run_id": 200, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
+	}
+	none := map[string]any{"workflow_runs": []map[string]any{}}
+	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = none
+	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = none
+	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = none
+	a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+
+	d, err := e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(d.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" && f.Repo == "acme/app" }) {
+		t.Fatalf("expected urgent_lane_missed finding, got %+v", d.Findings)
+	}
+
+	// Once routed to forgejo-ci-urgent, the finding disappears.
+	a.reply["GET /repos/acme/app/actions/runs/200/jobs"] = []map[string]any{
+		{"id": 2001, "run_id": 200, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-urgent"}},
+	}
+	e.setClock(now.Add(2 * time.Minute))
+	d, err = e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(d.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" }) {
+		t.Errorf("unexpected urgent_lane_missed once routed to forgejo-ci-urgent: %+v", d.Findings)
+	}
+
+	// Observed (empty-labels) pools do not advertise forgejo-ci-urgent, so no
+	// false alarm is emitted.
+	dObs := &CIDoctor{}
+	doctorFindings(dObs, &CIBoard{
+		Pools:  []CIPool{{ForgeID: f.ID, Runners: []CIPoolRunner{{Name: "pool", Capacity: 4}}}},
+		Runs:   []CIRun{{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 200, RunNumber: 8170, Ref: "wp-queue/main/900-my3bj76t-urgent", Urgent: true}}},
+		Queued: []CIJob{{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 200, RunNumber: 8170}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}}},
+	}, now)
+	if slices.ContainsFunc(dObs.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" }) {
+		t.Errorf("unexpected urgent_lane_missed on observed pool: %+v", dObs.Findings)
+	}
+}
