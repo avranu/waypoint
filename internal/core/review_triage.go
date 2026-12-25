@@ -693,8 +693,12 @@ const (
 func (s *Service) assessChange(ctx context.Context, actor *Actor, g *reviewGate, projectID int64, in OpenPRInput, repo, head, base, intent string) *triageRow {
 	f := triageFeatures(in.Change)
 	s.addTriageFacts(ctx, actor, f, g, projectID, repo)
+	triageIntent := intent
+	if in.requireReview && triageIntent != ShipSkip {
+		triageIntent = ShipReview
+	}
 	return &triageRow{issueID: g.issueID, projectID: g.taskPID, repo: repo, head: head, base: base, features: f, at: s.nowMS(),
-		decision: decideTriage(f, cmp(valueOf(g.lim.ReviewSkip), DefaultReviewSkip), intent, triageRoll(g.issueID, head))}
+		decision: decideTriage(f, cmp(valueOf(g.lim.ReviewSkip), DefaultReviewSkip), triageIntent, triageRoll(g.issueID, head))}
 }
 
 // addTriageFacts adds what only the server knows: the task's risk and type,

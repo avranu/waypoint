@@ -735,7 +735,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	switch intent {
 	case ShipAuto, ShipReview:
-		if existing && intent != ShipReview {
+		if existing && intent != ShipReview && !in.requireReview {
 			return true, "", "", nil
 		}
 	case ShipSkip:
@@ -745,7 +745,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	default:
 		return false, "", "", invalid("review must be auto, review, pr or skip")
 	}
-	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
+	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview || in.requireReview)
 	if err != nil {
 		return false, "", "", err
 	}
@@ -764,9 +764,9 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 				return true, "", "", nil
 			}
 			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, p.ID, 0, kernel.FirstNonEmpty(in.For, in.Issue), repo, head, in.Reason), nil
-		case intent == ShipReview && existing:
+		case (intent == ShipReview || in.requireReview) && existing:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + "; the pull request stays open.", nil
-		case intent == ShipReview:
+		case intent == ShipReview || in.requireReview:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + ", so the pull request opens without it.", nil
 		case g.wanted && g.issueID != 0 && s.ownReviewed(ctx, g, in.HeadTime):
 			return true, "", "", nil
@@ -900,16 +900,20 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	case ShipAuto:
 		reasked := false
 		if state == RoundSkipped {
-			byRule, err := s.skippedByRule(ctx, id)
-			if err != nil {
-				return false, "", "", err
-			}
-			deferred, err := s.quotaDeferredRound(ctx, id)
-			if err != nil {
-				return false, "", "", err
-			}
-			if byRule || deferred {
+			if in.requireReview {
 				state = ""
+			} else {
+				byRule, err := s.skippedByRule(ctx, id)
+				if err != nil {
+					return false, "", "", err
+				}
+				deferred, err := s.quotaDeferredRound(ctx, id)
+				if err != nil {
+					return false, "", "", err
+				}
+				if byRule || deferred {
+					state = ""
+				}
 			}
 		}
 		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
@@ -923,13 +927,18 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			}
 			againNotice = n
 		}
+		if state == RoundFailed && !started && in.requireReview {
+			state = ""
+		}
 		if state == RoundInterrupted {
-			again, err := askAgainAfterInterruptFor(ctx, s.db.R, g.x.ID, g.issueID, head)
-			if err != nil {
-				return false, "", "", err
-			}
-			if !again {
-				return true, "", fmt.Sprintf("%s's adversarial review was interrupted %d times before it reported, so the pull request goes ahead without it. To review it anyway: `wp ship --review`.", g.label(), reviewInterruptsMax), nil
+			if !in.requireReview {
+				again, err := askAgainAfterInterruptFor(ctx, s.db.R, g.x.ID, g.issueID, head)
+				if err != nil {
+					return false, "", "", err
+				}
+				if !again {
+					return true, "", fmt.Sprintf("%s's adversarial review was interrupted %d times before it reported, so the pull request goes ahead without it. To review it anyway: `wp ship --review`.", g.label(), reviewInterruptsMax), nil
+				}
 			}
 			state, reasked = "", true
 		}
@@ -937,7 +946,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			return true, "", againNotice, nil
 		}
 		var own ownReview
-		if g.issueID != 0 {
+		if !in.requireReview && g.issueID != 0 {
 			own, err = s.ownReviewFor(ctx, g)
 			if err != nil {
 				return false, "", "", err
@@ -995,7 +1004,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			}
 		}
 		if state == "" {
-			if tr := assess(); tr.decision.Action == triageSkip {
+			if tr := assess(); !in.requireReview && tr.decision.Action == triageSkip {
 				if err := schedule(0, tr.roundReason()); err != nil {
 					return false, "", "", err
 				}
@@ -1060,6 +1069,16 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		}
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
+		if cliPolledSession(g.x) {
+			if id != 0 && !in.byWaypoint {
+				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
+			}
+			held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
+			if err != nil || held != "" {
+				return false, held, n, err
+			}
+			return true, "", n, nil
+		}
 		bp.facts.idleHeld()
 		return false, fmt.Sprintf("Pushed %s. %s's adversarial review is this one, under way. Nothing more to run: end your turn, and Waypoint opens the pull request itself when it leaves nothing for you to do.", head, g.label()),
 			"A review of this change is already under way. To start another after this turn anyway: `wp ship --review --force`.", nil

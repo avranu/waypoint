@@ -40,12 +40,17 @@ type OpenPRInput struct {
 	// its pull request (WP-688): ShipAuto, ShipReview, ShipPR (the same as
 	// ShipAuto) or ShipSkip (Reason says why). "" is a CLI from before intents: a held pull
 	// request is its error. Force reviews again a change already reviewed.
-	Review          string
-	Reason          string
-	noSweep         bool
-	facts           *shipFacts
-	byWaypoint      bool
-	holdOnly        bool
+	Review     string
+	Reason     string
+	noSweep    bool
+	facts      *shipFacts
+	byWaypoint bool
+	holdOnly   bool
+	// requireReview enforces mandatory pre-PR adversarial review (e.g. when a
+	// task's structured workflow fell back to full pre-PR review) without
+	// rewriting in.Review to ShipReview, so ShipAuto can still report and
+	// settle an in-flight RoundRunning round via reviewAgain (WP-2834).
+	requireReview   bool
 	expectedHeadSHA string
 	stillMay        func(context.Context) string
 	Force           bool
@@ -208,8 +213,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		if rec != nil {
 			pendingStageRecoveries = append(pendingStageRecoveries, rec)
-			if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
-				in.Review = ShipReview
+			in.requireReview = true
+			if in.Review == "" {
+				in.Review = ShipAuto
 			}
 		} else {
 			if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
@@ -223,8 +229,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				if in.Review == ShipSkip {
 					return nil, permanentShip(skipReviewRefused, iss.Key)
 				}
-				if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
-					in.Review = ShipReview
+				in.requireReview = true
+				if in.Review == "" {
+					in.Review = ShipAuto
 				}
 			}
 		}
@@ -338,7 +345,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				return nil, err
 			}
 		}
-		if in.Review == ShipReview || in.Review == ShipSkip {
+		if in.Review == ShipReview || in.Review == ShipSkip || in.requireReview {
 			pr, err := s.prByID(ctx, s.db.R, existing)
 			if err != nil {
 				return nil, err
