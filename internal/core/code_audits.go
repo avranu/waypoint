@@ -4811,7 +4811,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		decidedAgent = actor.CreditAgent()
 	}
 	var verified map[ref]verifiedRejection
-	var unavailable map[ref]string
+	var unavailable map[ref]unavailableRejection
 	if state == "rejected" && asAgent {
 		var verr error
 		var refused int

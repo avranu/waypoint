@@ -239,7 +239,7 @@ func (s *Service) filterChainForItem(ctx context.Context, chain []ChainModel, gw
 // configured (globally or for the finding) or the rejecter's model family
 // unknown — yields a per-finding note in the second map so weighRejections
 // can fall back to the strength gate.
-func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs []findingRef, note, evidence string) (map[findingRef]verifiedRejection, map[findingRef]string, int, error) {
+func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs []findingRef, note, evidence string) (map[findingRef]verifiedRejection, map[findingRef]unavailableRejection, int, error) {
 	allRefs, propagated, err := expandLinkedFindings(ctx, s.db.R, refs)
 	if err != nil {
 		return nil, nil, 0, err
@@ -309,11 +309,22 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	// Structural unavailability at the batch level: every pending finding
 	// falls back to the strength gate in weighRejections with this note, and
 	// the batch cap doesn't apply (no verification will run). A chain load
-	// error is not structural — it fails closed below (WP-6053.1).
-	unavailable := make(map[findingRef]string, len(pending))
-	unavailableAll := func(note string) (map[findingRef]verifiedRejection, map[findingRef]string, int, error) {
+	// error is not structural — it fails closed below (WP-6053.1). Every
+	// unavailable entry is bound to the rejecter/finder observed here, so a
+	// model change before the write tx cannot inherit the fallback (WP-6097.4).
+	unavailable := make(map[findingRef]unavailableRejection, len(pending))
+	boundUnavailable := func(item rejectionVerifyItem, note string) unavailableRejection {
+		return unavailableRejection{
+			note:           note,
+			rejecterName:   rejecter.Name,
+			rejecterEffort: rejecter.Effort,
+			finderName:     item.finder.Name,
+			barName:        item.bar.Name,
+		}
+	}
+	unavailableAll := func(note string) (map[findingRef]verifiedRejection, map[findingRef]unavailableRejection, int, error) {
 		for _, item := range pending {
-			unavailable[item.ref] = note
+			unavailable[item.ref] = boundUnavailable(item, note)
 		}
 		return nil, unavailable, 0, nil
 	}
@@ -335,7 +346,7 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	for _, item := range pending {
 		itemChain := s.filterChainForItem(ctx, chain, gwID, item)
 		if len(itemChain) == 0 {
-			unavailable[item.ref] = "cross-family verification is unavailable (no eligible verifier for this finding)"
+			unavailable[item.ref] = boundUnavailable(item, "cross-family verification is unavailable (no eligible verifier for this finding)")
 			continue
 		}
 		plans = append(plans, itemPlan{item: item, chain: itemChain})
@@ -354,7 +365,7 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 			return nil, nil, len(allRefs), verr
 		}
 		if unavailNote != "" {
-			unavailable[plans[0].item.ref] = unavailNote
+			unavailable[plans[0].item.ref] = boundUnavailable(plans[0].item, unavailNote)
 			return nil, unavailable, 0, nil
 		}
 		verified[plans[0].item.ref] = vr
@@ -392,7 +403,7 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 				return
 			}
 			if unavailNote != "" {
-				unavailable[p.item.ref] = unavailNote
+				unavailable[p.item.ref] = boundUnavailable(p.item, unavailNote)
 				return
 			}
 			verified[p.item.ref] = vr
@@ -434,9 +445,9 @@ type rejectionFindingMeta struct {
 // error, verifier from the rejecter's or the audit author's family, verifier
 // below the strength bar) as a refusal error — all fail closed, the batch
 // cancels, nothing mutates. The note return is structural unavailability
-// only, which prepare produces (no eligible verifier configured, or the
-// rejecter's family unknown); verifyFindingRejection itself never returns
-// one. A hard DB error is returned as-is.
+// only: no eligible verifier configured (or the rejecter's family unknown),
+// produced in prepare, and a no_model_at_bar answer under this call's
+// constraints (WP-6097.1). A hard DB error is returned as-is.
 func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVerifyItem, rejecter strength.Model, note, evidence string, chain []ChainModel) (verifiedRejection, string, error) {
 	id := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
 	var am rejectionAuditMeta
@@ -497,11 +508,18 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 			}
 		}
 	}
+	// safetyFloor + perRequestExclude (WP-6097.3): weakest here is a hard
+	// floor a verdict must meet to count, and a no_model_at_bar answer under
+	// these per-request family excludes says the constraint set is
+	// unsatisfiable, not that capacity is short — never park the shared
+	// gateway route for it (runChain skips noteWait for excludedNoBar).
 	callCtx := withGatewayExclude(
 		withGatewayRouting(aiContext(ctx, "rejection_verify"), &gatewayRouting{
-			prefix:  fmt.Sprintf("wp-reject-verify-%d-%d", item.ref.audit, item.ref.n),
-			paid:    "allowed",
-			weakest: barName,
+			prefix:            fmt.Sprintf("wp-reject-verify-%d-%d", item.ref.audit, item.ref.n),
+			paid:              "allowed",
+			weakest:           barName,
+			safetyFloor:       true,
+			perRequestExclude: true,
 		}),
 		excludes,
 	)
@@ -512,6 +530,13 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 	var ans auditreject.Answer
 	used, _, err := s.runChain(callCtx, chain, auditreject.SystemPrompt, prompt, rejectionVerifySchema, &ans, rejectionVerifyPerCallTime)
 	if err != nil {
+		// No model at the bar under these constraints (per-request family
+		// excludes + weakest floor) means no eligible verifier exists for
+		// them — structural unavailability, so the strength gate decides
+		// (WP-6097.1). Any other failure stays fail-closed.
+		if isSafetyNoModelAtBar(err) {
+			return verifiedRejection{}, fmt.Sprintf("cross-family verification is unavailable (no model at the required bar outside the excluded families: %s)", kernel.Excerpt(err.Error(), 160)), nil
+		}
 		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			fmt.Sprintf("cross-family verification is temporarily unavailable (%s; retry later)", kernel.Excerpt(err.Error(), 200)))
 	}

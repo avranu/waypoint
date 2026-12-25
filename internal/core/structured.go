@@ -1761,26 +1761,32 @@ func (s *Service) stageRequiresDifferentAgent(ctx context.Context, iss *Issue, n
 // job for the stage (C5, 2465.6, 2465.19, 2465.34, 2465.36, 2525.3, 2525.6, 2525.12).
 func (s *Service) launchStageReviewAudit(ctx context.Context, actor *Actor, p *Project, iss *Issue, cur *StructuredStageRun, round int, planText, authorSummary string, redTestsOK, noCodeChange bool) (*CodeAudit, string, error) {
 	// Resolve the stage author for the audit's author_model snapshot: the
-	// session's model, or its agent when the model is unrecorded, falling
-	// back to the issue's claimed-by when it names a known family — so the
-	// snapshot isn't empty for sessionless or agent-only stages.
+	// first of the session's model, its agent, and the issue's claimed-by
+	// that names a known model family — so the snapshot isn't empty for
+	// sessionless or agent-only stages, and a family-less harness name
+	// (e.g. "google/antigravity") doesn't shadow a claimed-by that does
+	// name a family (WP-6097.2). When none names a family the snapshot
+	// stays empty, as before.
 	// Unknown is not "any family may review": a session read failure fails
 	// the launch rather than guessing (WP-6066.4; rejection-time live
 	// resolution in auditAuthorFamilies is the backstop for older audits).
-	var authorModel string
+	var sessAgent, sessModel string
 	if cur.SessionID != nil && *cur.SessionID > 0 {
-		var agent, model string
-		err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&agent, &model)
+		err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&sessAgent, &sessModel)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, "", fmt.Errorf("read the author's model: %w", err)
 		}
-		authorModel = strings.TrimSpace(model)
-		if authorModel == "" {
-			authorModel = strings.TrimSpace(agent)
-		}
 	}
-	if authorModel == "" && iss != nil && modelFamilyOf(iss.ClaimedBy) != "" {
-		authorModel = strings.TrimSpace(iss.ClaimedBy)
+	var claimedBy string
+	if iss != nil {
+		claimedBy = iss.ClaimedBy
+	}
+	authorModel := ""
+	for _, cand := range []string{sessModel, sessAgent, claimedBy} {
+		if modelFamilyOf(cand) != "" {
+			authorModel = strings.TrimSpace(cand)
+			break
+		}
 	}
 	chain, weakest, label := s.stageReviewChain(ctx, cur, round, authorModel)
 	target := "repo"

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -568,9 +569,74 @@ func TestCrossFamilyVerificationWeakGatewayEntryStructuralFallback(t *testing.T)
 	}
 }
 
-// 6053.3: at weigh time a non-own rejection with neither a bound verified
-// record nor an unavailable note fails closed; with a structural
-// unavailable note the strength fallback still accepts a strong rejecter.
+// noModelAtBarGateway answers 503 no_model_at_bar (optionally only when the
+// request excludes *claude*, optionally with Retry-After).
+func noModelAtBarGateway(onlyWhenClaudeExcluded bool, retryAfter string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if onlyWhenClaudeExcluded {
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Exclude []string `json:"exclude"`
+			}
+			_ = json.Unmarshal(body, &req)
+			if !slices.Contains(req.Exclude, "*claude*") {
+				http.Error(w, "unexpected unexcluded request", http.StatusTeapot)
+				return
+			}
+		}
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"type":"no_model_at_bar","code":"no_model_at_bar","message":"no model at the quality bar"}}`))
+	})
+}
+
+// 6097.1: no_model_at_bar under the constrained verification call (family
+// excludes + weakest floor) means no eligible verifier exists for those
+// constraints — structural unavailability, strength fallback accepts.
+func TestCrossFamilyVerificationNoModelAtBarStructuralFallback(t *testing.T) {
+	re := newRejectionEnv(t, "claude-fable-5-2")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	configureRejectionGateway(t, re, noModelAtBarGateway(false, ""))
+
+	if err := re.reject(re.session("claude-fable-5-2", "high"), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("no_model_at_bar should fall back structurally: %v", err)
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
+		t.Fatalf("finding = %+v, want rejected with at_least record", f)
+	}
+}
+
+// 6097.3: a no_model_at_bar answer to the constrained verification call must
+// not park the shared gateway route for unrelated work.
+func TestCrossFamilyVerificationNoModelAtBarDoesNotParkGateway(t *testing.T) {
+	re := newRejectionEnv(t, "claude-fable-5-2")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	configureRejectionGateway(t, re, noModelAtBarGateway(true, "600"))
+
+	err := re.reject(re.session("claude-fable-5-2", "high"), 1, "a.go:4 acquires mu.Lock()")
+	pid := re.s.gatewayID(re.ctx)
+	parked := re.s.askParked(pid, "review", "")
+	parkedRoute := re.s.askParked(pid, "review,free", "")
+	waits := re.s.normalWaits(pid)
+	if err != nil {
+		t.Fatalf("no_model_at_bar should fall back structurally: err = %v parked(review)=%v parked(review,free)=%v normalWaits=%v", err, parked, parkedRoute, waits)
+	}
+	if parked != nil || parkedRoute != nil || waits {
+		t.Fatalf("constrained no_model_at_bar parked the shared route: parked(review)=%v parked(review,free)=%v normalWaits=%v", parked, parkedRoute, waits)
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
+		t.Fatalf("finding = %+v, want rejected with at_least record", f)
+	}
+}
+
+// 6053.3 + 6097.4: at weigh time a non-own rejection with neither a bound
+// verified record nor a bound structural unavailable note fails closed;
+// with a bound unavailable note the strength fallback still accepts a
+// strong rejecter, but a binding mismatch (rejecter/finder changed since
+// prepare) fails closed even though a note is present.
 func TestWeighRejectionsIncompleteVerificationFailsClosed(t *testing.T) {
 	re := newRejectionEnv(t, "claude/sonnet")
 	actor := re.session("claude-opus-5-5", "high")
@@ -581,12 +647,70 @@ func TestWeighRejectionsIncompleteVerificationFailsClosed(t *testing.T) {
 		t.Fatalf("incomplete verification at weigh: err = %v", err)
 	}
 
-	out, err := weighRejections(re.ctx, re.s.db.R, actor, "a.go:1 holds lock", []findingRef{ref}, nil, map[findingRef]string{ref: "x"})
+	finder, bar, ferr := findingFinder(re.ctx, re.s.db.R, re.audit, 1)
+	if ferr != nil {
+		t.Fatal(ferr)
+	}
+	rejecter, rerr := rejecterModel(re.ctx, re.s.db.R, actor)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	bound := unavailableRejection{
+		note:           "x",
+		rejecterName:   rejecter.Name,
+		rejecterEffort: rejecter.Effort,
+		finderName:     finder.Name,
+		barName:        bar.Name,
+	}
+
+	out, err := weighRejections(re.ctx, re.s.db.R, actor, "a.go:1 holds lock", []findingRef{ref}, nil, map[findingRef]unavailableRejection{ref: bound})
 	if err != nil {
-		t.Fatalf("structural unavailable fallback at weigh: %v", err)
+		t.Fatalf("bound structural unavailable fallback at weigh: %v", err)
 	}
 	if rec := out[ref]; !strings.HasPrefix(rec.strength, "at_least: ") {
 		t.Fatalf("fallback record = %+v, want at_least", rec)
+	}
+
+	// Binding mismatch: the note was captured for an unknown session model
+	// at prepare time; the session now reads as opus. Fail closed.
+	mismatched := bound
+	mismatched.rejecterName = ""
+	mismatched.rejecterEffort = ""
+	_, err = weighRejections(re.ctx, re.s.db.R, actor, "a.go:1 holds lock", []findingRef{ref}, nil, map[findingRef]unavailableRejection{ref: mismatched})
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "didn't complete") {
+		t.Fatalf("binding-mismatched unavailable at weigh: err = %v", err)
+	}
+}
+
+// 6097.4 (behavioral): prepare captures the unavailable binding for the
+// models observed then; a session whose model is populated afterwards does
+// not inherit the strength fallback at weigh time.
+func TestPrepareThenWeighUnavailableBindingMismatchRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: rejectionEchoAnswer,
+		served: "gemini-4-neon",
+	})
+	actor := re.session("", "")
+	ref := findingRef{audit: re.audit, n: 1}
+
+	verified, unavailable, _, err := re.s.prepareAgentRejections(re.ctx, actor, []findingRef{ref}, "wrong", "a.go:1 holds lock")
+	if err != nil {
+		t.Fatalf("prepare with unknown session model: %v", err)
+	}
+	entry, ok := unavailable[ref]
+	if !ok || entry.note == "" {
+		t.Fatalf("prepare should record structural unavailable for unknown rejecter, got %v", unavailable)
+	}
+	if entry.rejecterName != "" {
+		t.Fatalf("unavailable binding rejecterName = %q, want empty (unknown at prepare)", entry.rejecterName)
+	}
+
+	re.exec(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, actor.Session)
+
+	_, err = weighRejections(re.ctx, re.s.db.R, actor, "a.go:1 holds lock", []findingRef{ref}, verified, unavailable)
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "didn't complete") {
+		t.Fatalf("weigh after session model populated post-prepare: err = %v", err)
 	}
 }
 

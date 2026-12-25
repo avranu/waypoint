@@ -2242,6 +2242,23 @@ func TestLaunchStageReviewAuditRecordsAuthor(t *testing.T) {
 	if got := authorOf(t, audit2.ID); got != "anthropic/claude-sonnet-5-5" {
 		t.Fatalf("author_model from claimed-by = %q, want anthropic/claude-sonnet-5-5", got)
 	}
+
+	// 6097.2: a family-less agent name ("google/antigravity") must not shadow
+	// a claimed-by that does name a family.
+	sessID = insertAgentSession(t, e, e.admin.User.ID, "cli-launch-antigravity", "google/antigravity", "", false)
+	iss.ClaimedBy = "google/gemini-4-neon"
+	cur.ID = 993
+	cur.SessionID = &sessID
+	audit3, _, err := e.s.launchStageReviewAudit(e.ctx, e.admin, a.p, iss, cur, 1, "## Plan\nVerify auth.", "", false, false)
+	if err != nil {
+		t.Fatalf("launch with family-less agent and claimed-by: %v", err)
+	}
+	if got := authorOf(t, audit3.ID); got != "google/gemini-4-neon" {
+		t.Fatalf("author_model from family-less agent + claimed-by = %q, want google/gemini-4-neon", got)
+	}
+	if got := e.s.resolveStageAuthorModel(e.ctx, *cur, iss, audit3.ID); got != "google/gemini-4-neon" {
+		t.Fatalf("resolveStageAuthorModel = %q, want google/gemini-4-neon (not antigravity)", got)
+	}
 }
 
 func insertAgentSession(t *testing.T, e *env, userID int64, cliID, agent, model string, ended bool) int64 {

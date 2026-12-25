@@ -567,6 +567,18 @@ type verifiedRejection struct {
 	record         rejectionRecord
 }
 
+// unavailableRejection binds a structural-unavailability note to the exact
+// rejecter and finder observed before the write tx, for the same TOCTOU
+// reason as verifiedRejection (WP-6097.4): the strength fallback is only
+// legitimate for the models prepare actually weighed.
+type unavailableRejection struct {
+	note           string
+	rejecterName   string
+	rejecterEffort string
+	finderName     string
+	barName        string
+}
+
 func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, verifyNote string) error {
 	who := rejecter.String() + " can't"
 	if !rejecter.Known() {
@@ -594,14 +606,16 @@ func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, ver
 // verification failure, are refused earlier, in prepareAgentRejections,
 // regardless of strength). Only structural unavailability — no eligible
 // verifier configured (globally or for the finding) or the rejecter's model
-// family unknown, recorded as unavailable's note for the finding — lets the
-// strength gate apply: satisfying strength.CompareWithBar accepts with an
-// at_least record, otherwise the refusal carries the unavailable note. A
-// finding with neither a bound verified record nor a structural unavailable
-// note (binding mismatch, or a sibling linked after prepare) fails closed
-// (WP-6053.3). It returns what to keep with each verdict. It reads on the
-// transaction that writes the verdicts, so what it weighed is what is kept.
-func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef, verified map[findingRef]verifiedRejection, unavailable map[findingRef]string) (map[findingRef]rejectionRecord, error) {
+// family unknown, recorded as a structural unavailable entry for the
+// finding bound to the rejecter/finder observed at prepare time
+// (WP-6097.4) — lets the strength gate apply: satisfying
+// strength.CompareWithBar accepts with an at_least record, otherwise the
+// refusal carries the unavailable note. A finding with neither a bound
+// verified record nor a bound structural unavailable entry (binding
+// mismatch, or a sibling linked after prepare) fails closed (WP-6053.3).
+// It returns what to keep with each verdict. It reads on the transaction
+// that writes the verdicts, so what it weighed is what is kept.
+func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef, verified map[findingRef]verifiedRejection, unavailable map[findingRef]unavailableRejection) (map[findingRef]rejectionRecord, error) {
 	out := map[findingRef]rejectionRecord{}
 	var rejecter *strength.Model
 	for _, r := range refs {
@@ -664,12 +678,19 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			out[r] = vr.record
 			continue
 		}
-		// No bound verified record: only a structural unavailable note may
-		// fall back to the strength gate (WP-6053.3). Neither means
-		// verification didn't complete for this finding under the models
-		// weighed here — refuse fail-closed rather than accept unverified.
-		note := unavailable[r]
-		if note == "" {
+		// No bound verified record: only a structural unavailable entry
+		// bound to these exact rejecter/finder models may fall back to the
+		// strength gate (WP-6053.3, WP-6097.4). Absent or binding-mismatched
+		// means verification didn't complete for this finding under the
+		// models weighed here — refuse fail-closed rather than accept
+		// unverified.
+		u, hasU := unavailable[r]
+		boundU := hasU &&
+			u.rejecterName == rejecter.Name &&
+			u.rejecterEffort == rejecter.Effort &&
+			u.finderName == finder.Name &&
+			u.barName == bar.Name
+		if !boundU {
 			// As in verification refusals (WP-6055.3): an AtLeast strength
 			// reason is not why a strong rejecter's rejection is refused here.
 			refusalReason := reason
@@ -679,7 +700,7 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, refusalReason, "cross-family verification didn't complete for this finding; retry the rejection")
 		}
 		if verdict == strength.Weaker {
-			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, reason, note)
+			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, reason, u.note)
 		}
 		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 	}
