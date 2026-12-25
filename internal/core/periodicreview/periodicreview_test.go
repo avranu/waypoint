@@ -1148,4 +1148,35 @@ func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
 			t.Fatalf("FormatSnapshotMarkdown missing %q:\n%s", want, md)
 		}
 	}
+
+	// StripServerWide must clear fleet green drafts, fleet broken default branches,
+	// and fleet collector errors so they never leak into non-admin baselines.
+	fleetOnly := Snapshot{
+		ProjectKey: "WP",
+		CapturedAt: time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC),
+		WindowDays: 7,
+		CI: CISnapshot{
+			FleetBrokenDefaultBranches: []BrokenDefaultBranch{
+				{ProjectKey: "OPEN", Repo: "Jess/openllms", Branch: "main", RunNumber: 88, Status: "failure", AgeSec: 3600},
+			},
+			FleetGreenUnarmedDrafts: []GreenUnarmedDraft{
+				{ProjectKey: "OPEN", Repo: "Jess/openllms", Number: 550, Title: "fleet draft"},
+			},
+		},
+		Errors: []CheckError{
+			{Source: "ci.fleet_green_unarmed_drafts", Error: "db timeout"},
+			{Source: "ci.fleet_broken_default_branches", Error: "db timeout"},
+		},
+	}
+	DetectAnomalies(&fleetOnly)
+	if len(fleetOnly.Anomalies) == 0 {
+		t.Fatalf("expected fleet anomalies before StripServerWide")
+	}
+	StripServerWide(&fleetOnly)
+	if len(fleetOnly.CI.FleetBrokenDefaultBranches) != 0 || len(fleetOnly.CI.FleetGreenUnarmedDrafts) != 0 {
+		t.Fatalf("StripServerWide leaked fleet CI slices: mains=%+v drafts=%+v", fleetOnly.CI.FleetBrokenDefaultBranches, fleetOnly.CI.FleetGreenUnarmedDrafts)
+	}
+	if len(fleetOnly.Errors) != 0 || len(fleetOnly.Anomalies) != 0 {
+		t.Fatalf("StripServerWide leaked fleet errors/anomalies: errors=%+v anomalies=%+v", fleetOnly.Errors, fleetOnly.Anomalies)
+	}
 }

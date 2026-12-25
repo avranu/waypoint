@@ -6,24 +6,34 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	var (
 		mu              sync.Mutex
 		doctorFindings  []map[string]any
+		doctorMissing   []string
+		doctorVerdict   = "ok"
+		doctorBN        = map[string]any{"kind": "none", "summary": "Nothing: no merge line has work waiting, and the runners keep up"}
 		serverProblems  []map[string]any
 		problemsStatus  = http.StatusOK
 		doctorStatus    = http.StatusOK
+		quotaPaused     = ""
 		sawProblemsAll1 bool
+		requestsPages   = map[int]map[string]any{
+			0: {"requests": []any{}, "total": 0, "next": 0},
+		}
 	)
 
 	// Start with 5 active server problems to prove --cap 2 records ALL 5 as seen
-	// so warm tick 2 is QUIET (zero 13-tick historical drip, unlike snapshot.py).
+	// so warm tick 2 is QUIET (zero historical drip).
 	for i := 1; i <= 5; i++ {
 		serverProblems = append(serverProblems, map[string]any{
 			"id":         i,
@@ -39,12 +49,16 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/autopilot":
+			meter := map[string]any{
+				"combined_week_percent": 32.0,
+				"combined_pool_count":   3,
+				"combined_week_even":    50.0,
+			}
+			if quotaPaused != "" {
+				meter["paused_because"] = quotaPaused
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"meter": map[string]any{
-					"combined_week_percent": 32.0,
-					"combined_pool_count":   3,
-					"combined_week_even":    50.0,
-				},
+				"meter":    meter,
 				"projects": []any{},
 			})
 		case "/api/v1/ci":
@@ -62,13 +76,21 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"verdict":  "ok",
-				"findings": doctorFindings,
+				"verdict":    doctorVerdict,
+				"bottleneck": doctorBN,
+				"missing":    doctorMissing,
+				"findings":   doctorFindings,
 			})
 		case "/api/v1/pulls":
 			_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
 		case "/api/v1/requests":
-			_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}})
+			off := 0
+			_, _ = fmt.Sscanf(r.URL.Query().Get("offset"), "%d", &off)
+			page, ok := requestsPages[off]
+			if !ok {
+				page = map[string]any{"requests": []any{}, "total": 0, "next": 0}
+			}
+			_ = json.NewEncoder(w).Encode(page)
 		case "/api/v1/server/problems":
 			if r.URL.Query().Get("all") == "1" {
 				sawProblemsAll1 = true
@@ -97,10 +119,14 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 		return code, out.String(), errBuf.String()
 	}
 
-	// 1. Cold run: displays 2 of 5 problems (+ overflow note), exits 2.
+	// 1. Cold run with healthy bottleneck kind="none": displays 2 of 5 problems (+ overflow note),
+	// does NOT emit a phantom BOTTLENECK escalation, exits 2.
 	code, out, errOut := execDigest()
 	if code != 2 {
 		t.Fatalf("cold run exit=%d, want 2 (stdout=%q stderr=%q)", code, out, errOut)
+	}
+	if strings.Contains(out, "BOTTLENECK") || strings.Contains(out, "ESCALATE RECOMMENDED") {
+		t.Fatalf("healthy bottleneck kind=none must not escalate or emit BOTTLENECK:\n%s", out)
 	}
 	if !strings.Contains(out, "and 3 more (recorded as seen") {
 		t.Fatalf("cold run missing overflow seen message:\n%s", out)
@@ -109,7 +135,10 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 		t.Fatal("wp report digest must NOT pass all=1 to /api/v1/server/problems")
 	}
 
-	// 2. Warm run with no changes: MUST be QUIET and exit 0 (overflow did NOT drip!).
+	// 2. Warm run with normal moving bottleneck kind="line": MUST be QUIET and exit 0 (overflow did NOT drip!).
+	mu.Lock()
+	doctorBN = map[string]any{"kind": "line", "repo": "Jess/waypoint", "base": "main", "summary": "Jess/waypoint's merge line: 2 to merge"}
+	mu.Unlock()
 	code, out, errOut = execDigest()
 	if code != 0 {
 		t.Fatalf("warm quiet run exit=%d, want 0 (stdout=%q stderr=%q)", code, out, errOut)
@@ -147,30 +176,103 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 		t.Fatalf("single green_unarmed_draft should be tier-1 handleable (EscalateRecommended=false), got reasons=%v", res.EscalationReasons)
 	}
 
-	// 4. High-judgment delta (main_red): exits 2, EscalateRecommended=true with doctor:main_red.
+	// 4. Uncapped escalation: add 4 new doctor findings (beyond --cap 2) including pr_churn (problem)
+	// and main_red -> escalation MUST inspect ALL uncapped fresh items (doctor:main_red, doctor:pr_churn, doctor_problems:4).
 	mu.Lock()
-	doctorFindings = append(doctorFindings, map[string]any{
-		"level": "problem",
-		"kind":  "main_red",
-		"repo":  "Jess/waypoint",
-		"title": "Jess/waypoint main's latest push run #50 ended failure 1h ago",
-		"next":  "wp ci log --repo Jess/waypoint --run 50",
-	})
+	doctorFindings = append(doctorFindings,
+		map[string]any{"level": "problem", "kind": "main_red", "repo": "Jess/waypoint", "title": "Jess/waypoint main failed"},
+		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Jess/waypoint", "title": "job A near limit"},
+		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Jess/waypoint", "title": "job B near limit"},
+		map[string]any{"level": "problem", "kind": "pr_churn", "repo": "Jess/waypoint", "pr": 897, "title": "Jess/waypoint#897 churn"},
+	)
 	mu.Unlock()
 
 	code, out, errOut = execDigest("--json")
 	if code != 2 {
-		t.Fatalf("main_red run exit=%d, want 2 (stderr=%q)", code, errOut)
+		t.Fatalf("uncapped escalation run exit=%d, want 2 (stderr=%q)", code, errOut)
 	}
 	res = digestResult{}
 	if err := json.Unmarshal([]byte(out), &res); err != nil {
 		t.Fatalf("unmarshal digest JSON: %v\n%s", err, out)
 	}
-	if !res.EscalateRecommended || !strings.Contains(strings.Join(res.EscalationReasons, ","), "doctor:main_red") {
-		t.Fatalf("main_red should recommend escalation with doctor:main_red, got escalate=%v reasons=%v", res.EscalateRecommended, res.EscalationReasons)
+	for _, wantReason := range []string{"doctor:main_red", "doctor:pr_churn", "doctor_problems:4"} {
+		if !slices.Contains(res.EscalationReasons, wantReason) {
+			t.Fatalf("expected uncapped escalation reason %q in %v", wantReason, res.EscalationReasons)
+		}
 	}
 
-	// 5. Outage (500 on ci/doctor): MUST NOT report Quiet=true and MUST preserve previous seen set.
+	// 5. Blind/partial doctor (missing non-empty + doctor_partial): MUST NOT be quiet (exit 2).
+	mu.Lock()
+	doctorVerdict = "warn"
+	doctorMissing = []string{"the forge's runs and jobs (timeout)"}
+	mu.Unlock()
+
+	code, out, errOut = execDigest("--json")
+	if code != 2 {
+		t.Fatalf("partial doctor exit=%d, want 2 (stderr=%q)", code, errOut)
+	}
+	res = digestResult{}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal digest JSON: %v\n%s", err, out)
+	}
+	if res.Quiet || len(res.Unavailable) == 0 {
+		t.Fatalf("partial doctor must not be quiet: quiet=%v unavail=%v", res.Quiet, res.Unavailable)
+	}
+	mu.Lock()
+	doctorVerdict = "ok"
+	doctorMissing = nil
+	mu.Unlock()
+
+	// 6. Quota-paused delta tracking: escalates on tick 1 when pause begins, stays QUIET on tick 2 while unchanged.
+	mu.Lock()
+	quotaPaused = "Claude 5h limit"
+	mu.Unlock()
+	code, out, errOut = execDigest("--json")
+	if code != 2 {
+		t.Fatalf("quota pause tick 1 exit=%d, want 2 (stderr=%q)", code, errOut)
+	}
+	res = digestResult{}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal digest JSON: %v\n%s", err, out)
+	}
+	if !res.EscalateRecommended || !slices.Contains(res.EscalationReasons, "quota_paused") {
+		t.Fatalf("quota pause tick 1 should escalate with quota_paused, got %+v", res.EscalationReasons)
+	}
+	code, out, errOut = execDigest("--json")
+	if code != 0 {
+		t.Fatalf("unchanged quota pause tick 2 exit=%d, want 0 (stdout=%q stderr=%q)", code, out, errOut)
+	}
+	mu.Lock()
+	quotaPaused = ""
+	mu.Unlock()
+
+	// 7. Paginated open requests (2 pages, total=52): reads both pages and reports total=52.
+	mu.Lock()
+	requestsPages = map[int]map[string]any{
+		0: {
+			"requests": []map[string]any{{"ref": "WP:R-1", "kind": "ask", "title": strings.Repeat("é", 300)}},
+			"total":    52,
+			"next":     50,
+		},
+		50: {
+			"requests": []map[string]any{{"ref": "WP:R-52", "kind": "todo", "title": "second page request"}},
+			"total":    52,
+			"next":     0,
+		},
+	}
+	mu.Unlock()
+	code, out, errOut = execDigest()
+	if code != 2 {
+		t.Fatalf("paginated requests run exit=%d, want 2 (stderr=%q)", code, errOut)
+	}
+	if !utf8.ValidString(out) {
+		t.Fatal("digest text output contained invalid UTF-8 after clipping multi-byte runes")
+	}
+	if !strings.Contains(out, "requests: 52 open") || !strings.Contains(out, "WP:R-52") {
+		t.Fatalf("expected paginated requests total=52 and WP:R-52 in output:\n%s", out)
+	}
+
+	// 8. Outage (500 on ci/doctor): MUST NOT report Quiet=true and MUST preserve previous seen set.
 	mu.Lock()
 	doctorStatus = http.StatusInternalServerError
 	mu.Unlock()
@@ -187,7 +289,7 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 		t.Fatalf("outage must set Quiet=false and populate Unavailable, got quiet=%v unavail=%v", res.Quiet, res.Unavailable)
 	}
 
-	// 6. Recovery + non-admin 403 on server/problems: previously-seen doctor items stay seen -> QUIET (exit 0).
+	// 9. Recovery + non-admin 403 on server/problems: previously-seen items stay seen -> QUIET (exit 0).
 	mu.Lock()
 	doctorStatus = http.StatusOK
 	problemsStatus = http.StatusForbidden
@@ -203,5 +305,27 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	}
 	if !res.Quiet || len(res.Unavailable) != 0 {
 		t.Fatalf("expected Quiet=true and 403 ignored, got quiet=%v unavail=%v", res.Quiet, res.Unavailable)
+	}
+
+	// 10. Corrupt state file surfaces in Unavailable (non-quiet) and is NOT overwritten.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var outBuf, errBuf bytes.Buffer
+	code = run([]string{"report", "digest", "-A", "--state", corruptPath, "--exit-code", "--json"}, &outBuf, &errBuf)
+	if code != 2 {
+		t.Fatalf("corrupt state exit=%d, want 2 (stdout=%q stderr=%q)", code, outBuf.String(), errBuf.String())
+	}
+	res = digestResult{}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal corrupt state JSON: %v", err)
+	}
+	if res.Quiet || !strings.Contains(strings.Join(res.Unavailable, ";"), "digest state read") {
+		t.Fatalf("expected corrupt state in unavailable, got quiet=%v unavail=%v", res.Quiet, res.Unavailable)
+	}
+	after, _ := os.ReadFile(corruptPath)
+	if string(after) != "{not-json" {
+		t.Fatalf("corrupt state file was overwritten: %q", string(after))
 	}
 }

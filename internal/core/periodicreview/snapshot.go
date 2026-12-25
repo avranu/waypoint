@@ -1244,6 +1244,8 @@ func StripServerWide(s *Snapshot) {
 	projectStalledJobs = max(0, projectStalledJobs)
 	s.CI.FleetMergeLines = nil
 	s.CI.FleetUrgentPRStalls = nil
+	s.CI.FleetGreenUnarmedDrafts = nil
+	s.CI.FleetBrokenDefaultBranches = nil
 	s.Problems = ProblemsSnapshot{
 		StalledJobs:   projectStalledJobs,
 		StaleBabysits: s.Problems.StaleBabysits,
@@ -1298,6 +1300,8 @@ func isServerWideErrorSource(src string) bool {
 	return s == "problems" || strings.HasPrefix(s, "problems.") ||
 		s == "ci.fleet_merge_lines" ||
 		s == "ci.fleet_urgent_pr_stalls" ||
+		s == "ci.fleet_green_unarmed_drafts" ||
+		s == "ci.fleet_broken_default_branches" ||
 		s == "reviews.fleet_recent_audits" ||
 		s == "resources" || strings.HasPrefix(s, "resources.") ||
 		s == "forge_sync.daemon" ||

@@ -1558,11 +1558,38 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 		t.Fatalf("advisories-only failure must not trigger main_red, got %+v", snap2.CI.BrokenDefaultBranches)
 	}
 
-	// 4. A newer green push run (#52) keeps main_red clear.
+	// 4. A push run (#52) where advisories failed AND another job was cancelled MUST still trigger main_red,
+	// and mixed-case repo in ci_runs/ci_jobs ("jess/waypoint" vs "Jess/waypoint") must still match.
+	twentyMinAgo := now.Add(-20 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'jess/waypoint', 52, 'ci.yml', 'push', 'main', 'sha52', 'failure', ?)`,
+		forgeID, twentyMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
+		VALUES(?, 'jess/waypoint', 5201, 52, 'ci.yml', 'advisories', 'push', 'main', 'sha52', 'failure', ?, ?),
+		      (?, 'jess/waypoint', 5202, 52, 'ci.yml', 'test', 'push', 'main', 'sha52', 'cancelled', ?, ?)`,
+		forgeID, twentyMinAgo, twentyMinAgo+1000,
+		forgeID, twentyMinAgo, twentyMinAgo+1000,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resCancelled, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after advisories+cancelled failure: %v", err)
+	}
+	if len(resCancelled.Snapshot.CI.BrokenDefaultBranches) != 1 || resCancelled.Snapshot.CI.BrokenDefaultBranches[0].RunNumber != 52 || !hasAnomalyCode(resCancelled.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("advisories failure + cancelled test job on mixed-case repo must trigger main_red, got %+v", resCancelled.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 5. A newer green push run (#53) clears main_red.
 	tenMinAgo := now.Add(-10 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 52, 'ci.yml', 'push', 'main', 'sha52', 'success', ?)`,
+		VALUES(?, 'Jess/waypoint', 53, 'ci.yml', 'push', 'main', 'sha53', 'success', ?)`,
 		forgeID, tenMinAgo,
 	); err != nil {
 		t.Fatal(err)
