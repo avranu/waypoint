@@ -27,7 +27,7 @@ type accessHook struct {
 func newAccessHook(t *testing.T) *accessHook {
 	t.Helper()
 	_, repo := guardTestSite(t)
-	for _, k := range []string{"WP_TASK", "WAYPOINT_FOLLOWUP", "WAYPOINT_UNATTENDED", "WP_GUARD"} {
+	for _, k := range []string{"WP_TASK", "WAYPOINT_FOLLOWUP", "WAYPOINT_UNATTENDED", "WP_GUARD", "WAYPOINT_TOKEN", "WAYPOINT_SERVER"} {
 		t.Setenv(k, "")
 	}
 	no := false

@@ -606,8 +606,8 @@ func TestWriteJSONFileRefusesConcurrentChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := writeJSONFile(path, map[string]any{"a": 1, "wp": true}, read)
-	if !errors.Is(err, errConfigChanged) {
-		t.Fatalf("err = %v, want errConfigChanged", err)
+	if !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("err = %v, want ErrConfigChanged", err)
 	}
 	if got := readFile(t, path); string(got) != string(saved) {
 		t.Fatalf("file = %s, want the concurrent save kept", got)
@@ -616,7 +616,7 @@ func TestWriteJSONFileRefusesConcurrentChange(t *testing.T) {
 		t.Fatalf("temp files left: %v", left)
 	}
 	// A file created after a read that found none is also a conflict.
-	if err := writeJSONFile(path, map[string]any{}, nil); !errors.Is(err, errConfigChanged) {
+	if err := writeJSONFile(path, map[string]any{}, nil); !errors.Is(err, ErrConfigChanged) {
 		t.Fatalf("missing-then-created: err = %v", err)
 	}
 	// Unchanged content is replaced.

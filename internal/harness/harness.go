@@ -927,9 +927,9 @@ func configTarget(path string) string {
 	return filepath.Clean(path)
 }
 
-// errConfigChanged: the config file changed between Install reading it and
+// ErrConfigChanged: the config file changed between Install reading it and
 // writing the update, so the update was not written.
-var errConfigChanged = errors.New("changed while wp was updating it, so it was left alone; run the command again")
+var ErrConfigChanged = errors.New("changed while wp was updating it, so it was left alone; run the command again")
 
 // writeJSONFile is writeConfigFile for v as JSON.
 func writeJSONFile(path string, v any, prev []byte) error {
@@ -972,7 +972,7 @@ func writeConfigFile(path string, b, prev []byte) error {
 	}
 	if !fileHolds(path, prev) {
 		_ = os.Remove(tmp) // #nosec G703 -- temp file just created
-		return fmt.Errorf("%s %w", path, errConfigChanged)
+		return fmt.Errorf("%s %w", path, ErrConfigChanged)
 	}
 	if err := os.Rename(tmp, path); err != nil { // #nosec G703 -- atomic replace of user's harness config
 		_ = os.Remove(tmp) // #nosec G703 -- temp file just created

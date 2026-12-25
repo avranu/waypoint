@@ -335,6 +335,41 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 	}
 }
 
+func TestSetupToolAccessOnlyHarnesses(t *testing.T) {
+	e := newEnv(t)
+	e.login()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	swapHookExe(t, "/usr/local/bin/wp")
+
+	oldInstalled, oldClaude, oldCLIs, oldSvc := harnessInstalledFn, claudeInstalled, detectCLIsFn, runnerServiceFn
+	claudeInstalled = func() bool { return false }
+	detectCLIsFn = func(context.Context) []runnerCLI { return nil }
+	runnerServiceFn = func() (bool, bool, string) { return false, false, "" }
+	harnessInstalledFn = func(a harness.Adapter) bool {
+		return a.Name() == "opencode" || a.Name() == "cursor"
+	}
+	t.Cleanup(func() {
+		harnessInstalledFn, claudeInstalled, detectCLIsFn, runnerServiceFn = oldInstalled, oldClaude, oldCLIs, oldSvc
+	})
+
+	out := e.wp("setup", "--yes", "--no-runner")
+	if strings.Contains(out, "(sessions, guards, nudges") {
+		t.Errorf("tool-access-only setup plan mislabeled hooks as sessions/guards/nudges:\n%s", out)
+	}
+	for _, want := range []string{
+		"OpenCode",
+		"Cursor",
+		"(tool access only)",
+		"OpenCode loads it when it starts, so restart any session",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("setup output missing %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestHarnessGuardBypassesAndContinuations(t *testing.T) {
 	_, repo := guardTestSite(t)
 	otherDir := filepath.Join(filepath.Dir(repo), "other-repo")

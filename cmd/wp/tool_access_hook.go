@@ -104,7 +104,7 @@ const toolPolicyRetry = time.Minute
 // until an answer brings the policy; a damaged one stays an error, so
 // tightened tools don't reopen.
 func (c *cli) restoreToolPolicy(bad error) (toolaccess.Policy, error) {
-	if c.cfg.Token != "" {
+	if c.server() != "" && c.token() != "" {
 		if raw, err := c.callTimeout(toolPolicyWait, "GET", toolAccessPath, nil); err == nil {
 			var v toolaccess.View
 			if json.Unmarshal(raw, &v) == nil && len(v.Tools) > 0 {
@@ -165,19 +165,13 @@ type toolAccess struct {
 	// unguarded: an unattended session in a harness where the guard doesn't
 	// run, so the policy's autopilot switch is judged here.
 	unguarded bool
-	// guardCoversHooks: the unattended guard is active in deny mode on this
-	// harness and will refuse edits to harness hook configs with ruleGuard.
-	guardCoversHooks bool
 }
 
 func (c *cli) toolAccessFor(in hookEventInput) *toolAccess {
 	a := &toolAccess{caller: sync.OnceValues(func() (string, string) { return c.callingModel(in) })}
 	h := harness.ByName(in.Harness)
-	toolOnly := h != nil && h.Caps().ToolAccessOnly
-	if toolOnly {
+	if h != nil && h.Caps().ToolAccessOnly {
 		a.unguarded = c.guardActive(in.SessionID)
-	} else {
-		a.guardCoversHooks = guardMode() == "deny" && c.guardActive(in.SessionID)
 	}
 	if c.dir == "" {
 		a.policy = toolaccess.Resolve(toolaccess.Settings{})
@@ -361,8 +355,10 @@ func (c *cli) toolAccessHit(in hookEventInput) *guardHit {
 	return nil
 }
 
+const accessTamperWhy = "changing tool access"
+
 func accessTamper(what string) *guardHit {
-	h := hit(ruleAccess, "changing tool access", what)
+	h := hit(ruleAccess, accessTamperWhy, what)
 	h.text = fmt.Sprintf("Waypoint tool access: only a person changes which models may use which tools (`%s`). They can in Waypoint under Settings → Tool access, or with `wp tool-access` in their own terminal.", cut(what, 120))
 	return h
 }
@@ -505,6 +501,20 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 	}
 	if h := g.accessHit(name, args, stdin); h != nil {
 		return h
+	}
+	if harness.IsApplyPatch(name) {
+		patch := ""
+		switch {
+		case len(args) > 0:
+			patch = args[0]
+		case !c.RedirIn && !c.PipeIn:
+			patch = c.Heredoc
+		}
+		for _, p := range harness.ExtractPatchPaths(patch) {
+			if g.namesPolicy(p) {
+				return accessTamper(name + " " + p)
+			}
+		}
 	}
 	pipeOrRedir := c.PipeIn || c.RedirIn
 	switch name {
@@ -849,10 +859,19 @@ func (g *guard) accessAssign(name, val string) *guardHit {
 	return nil
 }
 
+var hookConfigSuffixes = []string{
+	"/.claude/settings.json",
+	"/.cursor/hooks.json",
+	"/.codex/hooks.json",
+	"/.gemini/settings.json",
+	"/.gemini/config/hooks.json",
+	"/opencode/plugins/waypoint.js",
+}
+
 // namesPolicy: raw, a path as the shell or a tool has it, is this machine's
-// copy of the policy, the directory it is in, or a harness hook config file
-// (editing hook settings would disable tool access without running
-// `wp hook ... --uninstall`).
+// copy of the policy, the directory it is in, or a harness hook config file or
+// its hook directory (editing or removing hook settings would disable tool
+// access without running `wp hook ... --uninstall`).
 func (g *guard) namesPolicy(raw string) bool {
 	if g.access == nil || raw == "" {
 		return false
@@ -861,10 +880,8 @@ func (g *guard) namesPolicy(raw string) bool {
 	if g.access.file != "" {
 		policy = realPath(g.access.file)
 	}
-	var hookFiles []string
-	if !g.access.guardCoversHooks {
-		hookFiles = harnessHookConfigFiles()
-	}
+	hookFiles := harnessHookConfigFiles()
+	hookDirs := harnessHookConfigDirs(hookFiles, g.site.repo.root)
 	exps := g.expandPaths(raw, false)
 	if len(exps) == 0 {
 		exps = []string{raw}
@@ -874,20 +891,39 @@ func (g *guard) namesPolicy(raw string) bool {
 			exp = h
 		}
 		if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) || g.lost && !path.IsAbs(exp) {
-			// Somewhere unknown: only the name can say.
+			// Somewhere unknown: only the name, a protected env var, or a known
+			// harness hook config suffix can say.
 			if policy != "" && path.Base(exp) == toolAccessFile {
 				return true
+			}
+			if rule, _ := protectedPathEnvVar(exp); rule != "" {
+				return true
+			}
+			slash := filepath.ToSlash(exp)
+			for _, suf := range hookConfigSuffixes {
+				if strings.HasSuffix(slash, suf) {
+					return true
+				}
 			}
 			continue
 		}
 		p := g.site.resolveLiteral(g.dir, exp)
 		if policy != "" {
-			if ok, _ := path.Match(p, policy); ok || p == policy || p == filepath.Dir(policy) {
+			policyDir := filepath.Dir(policy)
+			if ok, _ := path.Match(p, policy); ok || p == policy {
+				return true
+			}
+			if ok, _ := path.Match(p, policyDir); ok || p == policyDir {
 				return true
 			}
 		}
 		for _, hf := range hookFiles {
 			if ok, _ := path.Match(p, hf); ok || p == hf {
+				return true
+			}
+		}
+		for _, hd := range hookDirs {
+			if ok, _ := path.Match(p, hd); ok || p == hd {
 				return true
 			}
 		}
@@ -908,6 +944,42 @@ func harnessHookConfigFiles() []string {
 			if !slices.Contains(out, r) {
 				out = append(out, r)
 			}
+		}
+	}
+	return out
+}
+
+// harnessHookConfigDirs returns the protected harness directories holding
+// hookFiles (e.g. ~/.claude, ~/.cursor, ~/.config/opencode/plugins,
+// ~/.config/opencode), excluding broad directories like /, $HOME, ~/.config,
+// temp dirs, or the current repository.
+func harnessHookConfigDirs(hookFiles []string, repo string) []string {
+	home, _ := harnessHomeFn()
+	broad := map[string]bool{"": true, "/": true, ".": true}
+	addBroad := func(p string) {
+		if p != "" {
+			broad[realPath(p)] = true
+		}
+	}
+	addBroad(home)
+	if home != "" {
+		addBroad(filepath.Join(home, ".config"))
+	}
+	addBroad(os.TempDir())
+	addBroad(os.Getenv("XDG_CONFIG_HOME"))
+	addBroad(repo)
+
+	var out []string
+	add := func(d string) {
+		if d != "" && !broad[d] && !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	for _, hf := range hookFiles {
+		d := filepath.Dir(hf)
+		add(d)
+		if b := path.Base(d); b == "plugins" || b == "config" {
+			add(filepath.Dir(d))
 		}
 	}
 	return out

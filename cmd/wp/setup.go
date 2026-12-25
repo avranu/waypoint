@@ -330,6 +330,10 @@ func (c *cli) printPlan(p *setupPlan) {
 		case "current":
 			c.println(label + "the hooks in " + tildePath(eh.path, home) + " are up to date")
 		default:
+			if eh.adapter.Caps().ToolAccessOnly {
+				c.println(label + eh.state + " the hook in " + tildePath(eh.path, home) + " (tool access only)")
+				continue
+			}
 			prompts := "prompts sent"
 			if eh.noPrompts {
 				prompts = "no prompts"
@@ -437,6 +441,9 @@ func (c *cli) runSetup(p *setupPlan) error {
 			} else {
 				summary = append(summary, s+"; they update themselves when wp does.")
 			}
+		}
+		for _, n := range res.Notes {
+			summary = append(summary, "  Also: "+n+".")
 		}
 	}
 

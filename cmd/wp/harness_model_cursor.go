@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -64,37 +64,109 @@ func cursorChatModel(dbPath string) string {
 	return ""
 }
 
-// cursorMessageModel is the model named by the answer in a blob, or "".
+// cursorMessageModel is the model named by the assistant answer in a blob, or "".
+// A Cursor store.db blob is either a standalone JSON message object (starting
+// with '{') or a protobuf chat state blob starting with one or more repeated
+// field-1 32-byte SHA-256 hash entries (tag 0x0a, length 0x20, 32 bytes)
+// followed by an inline assistant JSON message (either directly or in a
+// length-delimited protobuf field).
 func cursorMessageModel(blob []byte) string {
+	if len(blob) == 0 {
+		return ""
+	}
+	if blob[0] == '{' {
+		return parseCursorAssistantJSON(blob)
+	}
+	if len(blob) < 34 || blob[0] != 0x0a || blob[1] != 0x20 {
+		return ""
+	}
+	rest := blob
+	for len(rest) >= 34 && rest[0] == 0x0a && rest[1] == 0x20 {
+		rest = rest[34:]
+	}
+	if len(rest) == 0 {
+		return ""
+	}
+	if rest[0] == '{' {
+		return parseCursorAssistantJSON(rest)
+	}
+	return cursorProtobufModel(rest)
+}
+
+func parseCursorAssistantJSON(raw []byte) string {
 	type options struct {
 		Cursor struct {
 			ModelName string `json:"modelName"`
 		} `json:"cursor"`
 	}
-	for {
-		i := bytes.Index(blob, []byte(`{"`))
-		if i < 0 {
-			return ""
-		}
-		var msg struct {
-			Role    string          `json:"role"`
-			Options options         `json:"providerOptions"`
-			Content json.RawMessage `json:"content"`
-		}
-		if json.NewDecoder(bytes.NewReader(blob[i:])).Decode(&msg) != nil || msg.Role == "" {
-			blob = blob[i+2:]
-			continue
-		}
-		var parts []struct {
-			Options options `json:"providerOptions"`
-		}
-		if msg.Role != "assistant" || json.Unmarshal(msg.Content, &parts) != nil {
-			return ""
-		}
-		model := msg.Options.Cursor.ModelName
-		for _, p := range parts {
-			model = cmpStr(p.Options.Cursor.ModelName, model)
-		}
-		return model
+	var msg struct {
+		Role    string          `json:"role"`
+		Options options         `json:"providerOptions"`
+		Content json.RawMessage `json:"content"`
 	}
+	if json.Unmarshal(raw, &msg) != nil || msg.Role != "assistant" {
+		return ""
+	}
+	var parts []struct {
+		Options options `json:"providerOptions"`
+	}
+	if json.Unmarshal(msg.Content, &parts) != nil {
+		return ""
+	}
+	model := msg.Options.Cursor.ModelName
+	for _, p := range parts {
+		model = cmpStr(p.Options.Cursor.ModelName, model)
+	}
+	return model
+}
+
+// cursorProtobufModel walks strict protobuf wire-format fields after the
+// leading hash entries and returns the assistant model from any length-delimited
+// JSON message payload, rejecting malformed or trailing non-protobuf data.
+func cursorProtobufModel(b []byte) string {
+	model := ""
+	for len(b) > 0 {
+		tag, n := binary.Uvarint(b)
+		if n <= 0 || tag == 0 {
+			return ""
+		}
+		b = b[n:]
+		fieldNum, wireType := tag>>3, tag&0x7
+		if fieldNum == 0 {
+			return ""
+		}
+		switch wireType {
+		case 0: // varint
+			_, vn := binary.Uvarint(b)
+			if vn <= 0 {
+				return ""
+			}
+			b = b[vn:]
+		case 1: // 64-bit
+			if len(b) < 8 {
+				return ""
+			}
+			b = b[8:]
+		case 2: // length-delimited
+			l, ln := binary.Uvarint(b)
+			if ln <= 0 || l > uint64(len(b)-ln) {
+				return ""
+			}
+			payload := b[ln : ln+int(l)]
+			b = b[ln+int(l):]
+			if len(payload) > 0 && payload[0] == '{' {
+				if m := parseCursorAssistantJSON(payload); m != "" {
+					model = m
+				}
+			}
+		case 5: // 32-bit
+			if len(b) < 4 {
+				return ""
+			}
+			b = b[4:]
+		default:
+			return ""
+		}
+	}
+	return model
 }

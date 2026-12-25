@@ -304,10 +304,20 @@ func (g *guard) fileHit(p string) *guardHit {
 // and unattended-session guard rules, returning a canonical harness.Reply
 // plus a postWrite callback for guard/nudge logging so stdout is written first.
 func evalHookGuard(c *cli, in hookEventInput) (harness.Reply, func()) {
-	if rep, post, denied := evalToolAccess(c, in); denied {
-		return rep, post
-	}
 	mode := guardMode()
+	if h := c.toolAccessHit(in); h != nil {
+		// When the unattended guard is active in deny mode and also blocks a
+		// hook-config/policy tamper as ruleGuard, prefer its refusal and log
+		// entry; otherwise tool-access's own refusal still blocks it.
+		if h.reason == accessTamperWhy && mode == "deny" && c.guardActive(in.SessionID) {
+			if gh := c.guardCheck(in); gh != nil && gh.rule == ruleGuard {
+				return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: gh.message()},
+					func() { c.logGuard(in, mode, gh, hookCountWait(hookGuardTimeout)) }
+			}
+		}
+		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: h.message()},
+			func() { c.logGuard(in, "deny", h, hookCountWait(hookGuardTimeout)) }
+	}
 	if kind, text := c.hookRefusalFor(in); kind != "" {
 		var h *guardHit
 		if mode != "off" && c.guardActive(in.SessionID) {

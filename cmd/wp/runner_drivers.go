@@ -1922,6 +1922,8 @@ var agyReadGuard = func() error {
 	return nil
 }
 
+var toolAccessHookMu sync.Mutex
+
 // toolAccessHook puts in place the hook by which a job on this harness obeys
 // the person's tool access (WP-2808). A job with tools doesn't run without it.
 func toolAccessHook(name string, in agentJob) error {
@@ -1932,6 +1934,8 @@ func toolAccessHook(name string, in agentJob) error {
 	if err != nil {
 		return err
 	}
+	toolAccessHookMu.Lock()
+	defer toolAccessHookMu.Unlock()
 	a := harness.ByName(name)
 	path, opts := a.ConfigPath(home, os.Getenv), harness.InstallOpts{Exe: hookExe()}
 	if opts.Exe == "wp" || throwawayBuild(opts.Exe) { // a test build doesn't take over a hook that is there
@@ -1940,6 +1944,9 @@ func toolAccessHook(name string, in agentJob) error {
 		}
 	}
 	res, err := a.Install(path, opts)
+	if errors.Is(err, harness.ErrConfigChanged) {
+		res, err = a.Install(path, opts)
+	}
 	if err != nil {
 		return fmt.Errorf("can't run a job in %s without wp's tool-access hook (wp hook %s): %w", a.Label(), name, err)
 	}
