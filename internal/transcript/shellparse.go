@@ -5,17 +5,10 @@ import "strings"
 // ShellCmd is one simple command of a parsed shell line. The guard, the
 // usage heads and the write recogniser all read lines with this parser.
 type ShellCmd struct {
-	Words []string
-	// WordSpans holds the [start, end) byte range in the input string for each
-	// entry in Words.
-	WordSpans [][2]int
-	Open      []bool
-	Subs      [][]*ShellCmd
-	// SubSpans locates each substitution read inside a word or here-string of
-	// this command: its byte range in the input string and the byte offset of
-	// its ShellSubPlaceholder in the decoded word.
-	SubSpans []ShellSubSpan
-	Redirs   []string
+	Words  []string
+	Open   []bool
+	Subs   [][]*ShellCmd
+	Redirs []string
 	// Appends are the Redirs written with >> (the text is added to what the
 	// file holds); NotOut are those of a numbered descriptor other than 1
 	// (2> F: the file gets the errors, not what the command prints).
@@ -63,39 +56,22 @@ type shellHeredoc struct {
 }
 
 type shellParser struct {
-	s        string
-	i        int
-	end      byte
-	nest     int
-	pending  []shellHeredoc
-	payloads []ShellPayload
-	open     bool
-	cut      bool
-	fd       string // the descriptor number just read before a redirect (2 in 2> F)
-	scan     int    // the bytes arithEnd may still look at
-	looped   bool   // what is read now stands in a loop
+	s       string
+	i       int
+	end     byte
+	nest    int
+	pending []shellHeredoc
+	open    bool
+	cut     bool
+	fd      string // the descriptor number just read before a redirect (2 in 2> F)
+	scan    int    // the bytes arithEnd may still look at
+	looped  bool   // what is read now stands in a loop
 }
 
 const shellMaxNest = 12
 
-// ShellPayload is the text a command line feeds to a command: a heredoc's body
-// or a <<< here-string's word. Start..End is its byte range in the input, and
-// Word is a here-string's unquoted word ("" for a heredoc).
-type ShellPayload struct {
-	Start, End int
-	Word       string
-}
-
 // ParseShell reads a command line into simple commands.
 func ParseShell(s string) []*ShellCmd {
-	out, _ := ParseShellPayloads(s)
-	return out
-}
-
-// ParseShellPayloads is ParseShell that also gives every payload on the line.
-// They are listed apart from the commands: a redirect after a compound
-// command's closer (done <<EOF, } <<< x) stands on no command.
-func ParseShellPayloads(s string) ([]*ShellCmd, []ShellPayload) {
 	p := &shellParser{s: s, scan: 4*len(s) + 1024}
 	out := p.list(0)
 	if p.cut {
@@ -104,7 +80,7 @@ func ParseShellPayloads(s string) ([]*ShellCmd, []ShellPayload) {
 		}
 		out[len(out)-1].Cut = true
 	}
-	return out, p.payloads
+	return out
 }
 
 // shellKeywords begin a command without being one.
@@ -290,13 +266,11 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			flush(false)
 			return out
 		default:
-			wStart := p.i
 			w, quoted := p.word(cur)
-			wEnd := p.i
 			if !quoted && compoundOpeners[w] && beforeCompound(cur.Words) {
 				// time while …, function f { …: what opens here is read as it
 				// is at the start of a command.
-				cur.Words, cur.WordSpans, cur.Open = nil, nil, nil
+				cur.Words, cur.Open = nil, nil
 			}
 			if end == '}' && !quoted && len(cur.Words) == 0 {
 				switch w {
@@ -323,7 +297,6 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 				}
 			}
 			cur.Words = append(cur.Words, w)
-			cur.WordSpans = append(cur.WordSpans, [2]int{wStart, wEnd})
 			cur.Open = append(cur.Open, p.open)
 		}
 	}
@@ -356,11 +329,7 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 				cur.RedirIn = true
 			}
 			p.skipSpaces()
-			hsStart := p.i
-			hs, _ := p.word(cur)
-			if p.i > hsStart {
-				p.payloads = append(p.payloads, ShellPayload{Start: hsStart, End: p.i, Word: hs})
-			}
+			p.word(cur)
 			return
 		}
 		strip := p.peek(0) == '-'
@@ -426,10 +395,7 @@ func (p *shellParser) skipSpaces() {
 func (p *shellParser) readHeredocs() {
 	for _, h := range p.pending {
 		var b strings.Builder
-		bodyStart := p.i
-		bodyEnd := p.i
 		for p.i < len(p.s) {
-			lineStart := p.i
 			line := p.s[p.i:]
 			if j := strings.IndexByte(line, '\n'); j >= 0 {
 				line = line[:j]
@@ -442,29 +408,16 @@ func (p *shellParser) readHeredocs() {
 				t = strings.TrimLeft(line, "\t")
 			}
 			if t == h.delim {
-				bodyEnd = lineStart
 				break
 			}
-			bodyEnd = p.i
 			b.WriteString(line)
 			b.WriteByte('\n')
 		}
 		if h.cmd != nil {
 			h.cmd.Heredoc += b.String()
 		}
-		if bodyEnd > bodyStart {
-			p.payloads = append(p.payloads, ShellPayload{Start: bodyStart, End: bodyEnd})
-		}
 	}
 	p.pending = nil
-}
-
-// ShellSubSpan locates a substitution inside a word or here-string: Start..End
-// is its byte range in the input string, and WordOff is the byte offset of its
-// ShellSubPlaceholder in the decoded word.
-type ShellSubSpan struct {
-	Start, End int
-	WordOff    int
 }
 
 // ShellSubPlaceholder stands for a substitution in a word.
@@ -510,7 +463,7 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			quoted = true
 			p.i++
 			p.dquote(&b, cur)
-		case p.substitution(&b, cur, true):
+		case p.substitution(&b, cur):
 			open = true
 		case c == '$' && p.peek(1) == '\'':
 			quoted = true
@@ -535,10 +488,8 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			b.WriteByte(c)
 			p.i++
 		case (c == '<' || c == '>') && p.peek(1) == '(' && b.Len() == 0:
-			subStart := p.i
 			p.i += 2
 			cur.Subs = append(cur.Subs, p.list(')'))
-			cur.SubSpans = append(cur.SubSpans, ShellSubSpan{Start: subStart, End: p.i, WordOff: b.Len()})
 			b.WriteString(ShellSubPlaceholder)
 		case braces == 0 && (isShellMeta(c) || (c == '`' && p.end == '`')):
 			p.open = open
@@ -572,7 +523,7 @@ func (p *shellParser) dquote(b *strings.Builder, cur *ShellCmd) {
 				b.WriteByte(n)
 			}
 			p.i += 2
-		case p.substitution(b, cur, true):
+		case p.substitution(b, cur):
 		case c == '$' && p.peek(1) == '{':
 			b.WriteString("${")
 			p.i += 2
@@ -610,7 +561,7 @@ func (p *shellParser) braced(b *strings.Builder, cur *ShellCmd) {
 				b.WriteByte(n)
 			}
 			p.i += 2
-		case p.substitution(b, cur, true):
+		case p.substitution(b, cur):
 		case c == '$' && p.peek(1) == '{':
 			depth++
 			b.WriteString("${")
@@ -625,8 +576,7 @@ func (p *shellParser) braced(b *strings.Builder, cur *ShellCmd) {
 // substitution reads the substitution that starts at p.i, if one does: $( ),
 // backticks, ${ cmd; } or $(( )). The code it runs goes into cur.Subs and the
 // placeholder into b.
-func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd, record bool) bool {
-	subStart := p.i
+func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd) bool {
 	var end byte
 	switch c := p.s[p.i]; {
 	case c == '$' && p.peek(1) == '(':
@@ -634,9 +584,6 @@ func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd, record boo
 			if j := p.arithEnd(p.i + 3); j >= 0 {
 				p.i += 3
 				p.arith(cur, j)
-				if record {
-					cur.SubSpans = append(cur.SubSpans, ShellSubSpan{Start: subStart, End: p.i, WordOff: b.Len()})
-				}
 				b.WriteString(ShellSubPlaceholder)
 				return true
 			}
@@ -650,9 +597,6 @@ func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd, record boo
 		return false
 	}
 	cur.Subs = append(cur.Subs, p.list(end))
-	if record {
-		cur.SubSpans = append(cur.SubSpans, ShellSubSpan{Start: subStart, End: p.i, WordOff: b.Len()})
-	}
 	b.WriteString(ShellSubPlaceholder)
 	return true
 }
@@ -744,7 +688,7 @@ func (p *shellParser) arith(cur *ShellCmd, end int) {
 		switch {
 		case p.s[p.i] == '\\':
 			p.i += 2
-		case !p.substitution(&b, cur, false):
+		case !p.substitution(&b, cur):
 			p.i++
 		}
 	}

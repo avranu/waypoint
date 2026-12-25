@@ -67,7 +67,7 @@ func installStatusLine(settings map[string]any, exe string, uninstall bool) (cha
 	ours := quoteArg(exe) + " statusline"
 	raw, present := settings["statusLine"]
 	sl, isMap := raw.(map[string]any)
-	if present && !isMap {
+	if present && raw != nil && !isMap {
 		return false, "", errors.New(`"statusLine" isn't an object`)
 	}
 	cmd, _ := sl["command"].(string)
@@ -83,7 +83,7 @@ func installStatusLine(settings map[string]any, exe string, uninstall bool) (cha
 		return true, "", nil
 	}
 	switch {
-	case !present || len(sl) == 0:
+	case !present || raw == nil || len(sl) == 0:
 		settings["statusLine"] = map[string]any{"type": "command", "command": ours}
 		return true, "show a status line (model, context, quota) that reports your quota to Waypoint", nil
 	case isOurStatusLine(cmd):

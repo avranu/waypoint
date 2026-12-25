@@ -204,9 +204,6 @@ for (const [width, scheme] of looks(
   await railToggle.click();
   await page.getByTestId("sidebar-tucked-list").waitFor();
   await page.getByRole("button", { name: "Expand sidebar" }).click();
-  // The sidebar widens with a transition: a button clicked while it still moves
-  // can get the press but not the release, and its menu never opens.
-  await page.locator("aside").evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
 
   // 9. Unhide all restores Active Two immediately.
   await actions.click();
