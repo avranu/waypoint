@@ -838,6 +838,15 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	schedule := func(replace int64, skip string) error {
 		return scheduleFor(roundReplaced, replace, skip)
 	}
+	scheduleSettled := func() error {
+		finish := int64(0)
+		if state == RoundRunning {
+			finish = id
+		}
+		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, 0, finish, "", "", assess())
+		scheduled = scheduled || err == nil
+		return err
+	}
 	startOver := func() (string, error) {
 		if err := scheduleFor(roundRestarted, id, ""); err != nil {
 			return "", err
@@ -934,13 +943,13 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 				}
 			}
 		}
-		if state == RoundDone && in.requireReview && !in.byWaypoint {
-			needsNew, err := s.roundDoneNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA)
+		if in.requireReview && !in.byWaypoint && id != 0 && roundDecidable(state, started) {
+			needsNew, err := s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, true)
 			if err != nil {
 				return false, "", "", err
 			}
 			if needsNew {
-				if err := schedule(0, ""); err != nil {
+				if err := scheduleSettled(); err != nil {
 					return false, "", "", err
 				}
 				return false, waitHeld(), "A review already finished on this change; another is scheduled for what was committed since.", nil
@@ -1100,7 +1109,17 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
 		if cliPolledSession(g.x) && hasBeforePR {
-			if id != 0 && !in.byWaypoint {
+			if !in.byWaypoint && id != 0 {
+				needsNew, err := s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, in.requireReview)
+				if err != nil {
+					return false, "", "", err
+				}
+				if needsNew {
+					if err := scheduleSettled(); err != nil {
+						return false, "", "", err
+					}
+					return false, waitHeld(), "A review already finished on this change; another is scheduled for what was committed since.", nil
+				}
 				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 			}
 			held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
@@ -1121,12 +1140,15 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	case state == RoundDone:
 		needsNew := false
 		if !in.byWaypoint {
-			needsNew, err = s.roundDoneNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA)
+			needsNew, err = s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, in.requireReview)
 			if err != nil {
 				return false, "", "", err
 			}
 		}
 		if !needsNew {
+			if id != 0 && !in.byWaypoint {
+				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
+			}
 			notice = "A review already finished on this change and nothing was committed since, so the pull request opens now. To review it again anyway: `wp ship --review --force`."
 			if existing {
 				notice = "A review already finished on this change and nothing was committed since; its pull request is open. To review it again anyway: `wp ship --review --force`."
@@ -1484,6 +1506,10 @@ func (s *Service) roundBeforeResume(ctx context.Context, q queryer, session, iss
 // nothing is, so two at once don't schedule two reviews. tr is the round's
 // triage (WP-692), recorded with it.
 func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace int64, replaceWhy, skip string, tr *triageRow) error {
+	return s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, 0, replaceWhy, skip, tr)
+}
+
+func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace, finishSettled int64, replaceWhy, skip string, tr *triageRow) error {
 	raw, _ := json.Marshal(bp)
 	at := s.nowMS()
 	s.raced(ctx)
@@ -1502,6 +1528,19 @@ func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate
 		if moved {
 			if err := s.stopRoundStep(ctx, t, g.x.ID, replace, "its review starts over"); err != nil {
 				return err
+			}
+		}
+		if finishSettled != 0 {
+			res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', ended_at = coalesce(ended_at, ?), updated_at = ? WHERE id = ? AND state = 'running'`,
+				at, at, finishSettled)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				s.emitWorkLog(ctx, t, g.issueID, finishSettled, RoundDone)
+				if err := s.stopRoundStep(ctx, t, g.x.ID, finishSettled, "another adversarial review starts for newer commits"); err != nil {
+					return err
+				}
 			}
 		}
 		id, err := s.newReviewRoundIn(ctx, t, g.x, g.run, g.issueID, g.taskPID, g.lim.reviewPrompt(), at)

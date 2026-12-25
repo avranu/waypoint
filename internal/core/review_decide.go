@@ -465,36 +465,15 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 			coalesce((SELECT max(w.updated_at) FROM chain c JOIN work_log w ON w.id = c.id), 0)`, id).Scan(&in.Superseded, &in.SuccessorLive, &successorUpdated); err != nil {
 		return in, err
 	}
-	if bp := roundBeforePR(ctx, s.db.R, id); bp != nil {
+	bp := roundBeforePR(ctx, s.db.R, id)
+	if bp != nil {
 		in.Unshipped = true
 		in.Halted = bp.ShipStop != ""
-		var openPR bool
-		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&openPR); err != nil {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
 			return in, err
 		}
 		if in.PRGone, err = roundPRGone(ctx, s.db.R, bp, r.createdAt); err != nil {
 			return in, err
-		}
-		// A round scheduled against an already-open PR (bp.PRID != 0) or for a
-		// task with mandatory pre-PR review (structuredRequiresShipReview) must
-		// not short-circuit decideRound to doFinish while the run is still open
-		// and the review round is active, or autopilot ticks will repeatedly
-		// call shipReviewed while findings/checks are in flight (WP-2834).
-		deferPROpen := false
-		if in.RunOpen && openPR {
-			if bp.PRID != 0 {
-				deferPROpen = true
-			} else if reqKey, rerr := s.structuredReviewRequiredKey(ctx, r, bp); rerr != nil {
-				return in, rerr
-			} else if reqKey != "" {
-				deferPROpen = true
-			}
-		}
-		if deferPROpen {
-			in.PROpen = false
-			in.PRGone = false
-		} else {
-			in.PROpen = openPR
 		}
 		if err := s.endedFacts(ctx, r, &in); err != nil {
 			return in, err
@@ -566,6 +545,37 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 			in.SessionWorking = live && (sessState == SessionWorking || in.Subagents)
 		} else {
 			in.Session, in.SessionWorking, in.Subagents = false, false, false
+		}
+	}
+	if bp != nil && in.RunOpen && in.PROpen {
+		// Evaluated after endedFacts, reviewFacts, and roundCheckState so
+		// in.RunOpen, review state, undecided findings, decisions, and mark
+		// checks are all final. An already-open PR must not short-circuit
+		// decideRound to doFinish while a round scheduled against that open PR
+		// (bp.PRID != 0) or on a mandatory-review task is still actively
+		// awaiting its audit, findings, marks, mark check, or live successor
+		// round. Once settled (decided, zero-finding, check agreed, or run
+		// ended/moved on), PROpen stays true so decideRound finishes cleanly
+		// via doFinish (or settles as open in decideEnded) instead of falling
+		// into endOf/RoundFailed or doReleaseAfterRunEnded (WP-2834).
+		awaitingReview := in.State == RoundPending ||
+			in.SuccessorLive ||
+			in.Check == checkQueued || in.Check == checkRunning || in.Check == checkDisagreed || in.Check == checkResolvedFixed ||
+			((in.State == RoundRunning || in.State == RoundDone) && (!in.reviewed() || in.Undecided > 0)) ||
+			(in.State == RoundRunning && in.Decided > 0 && in.Decisions == 0 && in.Check == checkAbsent && bp.CheckErr == "")
+		if awaitingReview {
+			deferPROpen := bp.PRID != 0
+			if !deferPROpen {
+				reqKey, rerr := s.structuredReviewRequiredKey(ctx, r, bp)
+				if rerr != nil {
+					return in, rerr
+				}
+				deferPROpen = reqKey != ""
+			}
+			if deferPROpen {
+				in.PROpen = false
+				in.PRGone = false
+			}
 		}
 	}
 	return in, nil
