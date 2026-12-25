@@ -19,8 +19,12 @@ ALTER TABLE comments ADD COLUMN outside_approved INTEGER NOT NULL DEFAULT 0;
 -- Quarantine previously laundered mirror-forge issues and comments that were
 -- imported while mirror_account was trusted in forge_people and never
 -- explicitly approved by a person (same pattern as 0077_outside_text.sql).
--- Resetting last_synced_at causes SyncRepo to re-read them: mapped source-forge
--- humans are immediately released while strangers stay held.
+-- Provenance is the stored mirror-agent attribution, never description
+-- prose. Resetting last_synced_at causes SyncRepo to re-read them: mapped
+-- source-forge humans are released while strangers stay held. The
+-- 'mirror_rescreen_pending' flag below makes the server do that re-read at
+-- startup (Service.rescreenMirrorImports) instead of leaving it to the
+-- periodic sync.
 UPDATE issues
 SET draft = 1,
     outside = 1,
@@ -55,8 +59,7 @@ WHERE draft = 0 AND outside = 0
       JOIN forges f ON f.id = r.forge_id AND f.mirror_account != ''
       WHERE el.issue_id = issues.id AND el.mirror = 1
         AND (lower(issues.text_agent) = 'forge/' || lower(f.mirror_account)
-             OR lower(issues.reporter_agent) = 'forge/' || lower(f.mirror_account)
-             OR instr(ltrim(issues.description, ' ' || char(9) || char(10) || char(13)), '_Opened on GitHub by **') = 1)
+             OR lower(issues.reporter_agent) = 'forge/' || lower(f.mirror_account))
   )
   AND NOT EXISTS (
       SELECT 1 FROM audit_log a
@@ -66,11 +69,14 @@ WHERE draft = 0 AND outside = 0
 
 -- Quarantine pre-WP-2705 mirror-account issue comments that have not been
 -- explicitly marked outside_approved = 1 (same fail-closed pattern as
--- 0077_outside_text.sql: audit_log does not carry comment_id, so guessing per-
--- comment legacy approvals from audit rows would risk promoting unapproved
--- stranger comments). Resetting last_synced_at below causes SyncRepo to
--- immediately re-release mapped source-forge humans' comments while strangers
--- remain safely held in outside_text for human approval.
+-- 0077_outside_text.sql: audit_log does not carry comment_id, so guessing
+-- per-comment legacy approvals from audit rows would risk promoting
+-- unapproved stranger comments; held text stays visible to people for
+-- re-approval). Their stored author is the mirror transport until the
+-- resync rewrites it from the raw forge body; approval before then parses
+-- the relay header (Service.letInOutside). Resetting last_synced_at below
+-- plus the rescreen flag cause SyncRepo to re-release mapped source-forge
+-- humans' comments while strangers remain held in outside_text.
 CREATE TEMP TABLE wp2705_mirror_comments AS
 SELECT c.id AS comment_id, c.issue_id, l.forge_id, l.external_id, l.url, c.external_author, c.body, c.created_at, c.updated_at
 FROM comments c
@@ -101,220 +107,13 @@ DROP TABLE wp2705_mirror_comments;
 UPDATE project_repos SET last_synced_at = NULL
 WHERE sync_issues = 1 AND forge_id IN (SELECT id FROM forges WHERE mirror_account != '');
 
--- Name the reviewer behind history rows the mirror posted before the relay
--- columns, from the header at the start of the stored excerpt, and recompute
--- bot from the trusted relayed review-bot allowlist so pre-upgrade human
--- reviews (stored with bot=1 while mirror_account was listed as an agent)
--- hold merges and count as people again.
-WITH head(forge, tail) AS (
-    SELECT f.column1, ' ' || v.column1 || ' on ' || f.column2 || p.column1
-    FROM (VALUES ('reviewed'), ('commented'), ('replied'), ('approved'), ('requested changes')) v,
-         (VALUES ('github', 'GitHub'), ('forgejo', 'Forgejo')) f,
-         (VALUES (':'), ('.')) p
-), mirrored AS (
-    SELECT e.id, trim(substr(e.body, 3, instr(substr(e.body, 3), '**') - 1)) AS author,
-        substr(e.body, 4 + instr(substr(e.body, 3), '**')) AS rest
-    FROM pr_events e
-    JOIN pull_requests pr ON pr.id = e.pr_id
-    JOIN forges g ON g.id = pr.forge_id AND g.mirror_account != ''
-    WHERE lower(e.actor) = lower(g.mirror_account)
-      AND substr(e.body, 1, 2) = '**' AND instr(substr(e.body, 3), '**') > 1
-), named AS (
-    SELECT m.id, m.author, head.forge
-    FROM mirrored m JOIN head
-      ON substr(m.rest, 1, length(head.tail)) = head.tail
-     AND (length(m.rest) = length(head.tail) OR substr(m.rest, length(head.tail) + 1, 1) = ' ')
-)
-UPDATE pr_events
-SET relay_author = named.author,
-    relayed_from = named.forge,
-    bot = CASE WHEN EXISTS (
-        SELECT 1 FROM json_each(coalesce(
-            (SELECT value FROM server_settings WHERE key = 'trusted_relayed_review_bots' AND trim(value) != '' AND json_valid(value) AND json_type(value) = 'array'),
-            '["coderabbitai[bot]"]'
-        )) WHERE lower(trim(value)) = lower(named.author)
-    ) THEN 1 ELSE 0 END
-FROM named WHERE pr_events.id = named.id AND named.author != '';
-
--- Tag remaining unattributed historical mirror history rows (blanked or
--- headerless bodies) with relayed_from='mirror' so transport rows never
--- masquerade as human reviewers or permanently wedge changesRequestedBy.
-UPDATE pr_events
-SET relayed_from = 'mirror'
-WHERE relay_author = '' AND relayed_from = ''
-  AND EXISTS (
-      SELECT 1 FROM pull_requests pr
-      JOIN forges g ON g.id = pr.forge_id AND g.mirror_account != ''
-      WHERE pr.id = pr_events.pr_id
-        AND lower(pr_events.actor) = lower(g.mirror_account)
-  );
-
--- Backfill relay_author and relayed_from on pre-upgrade mirrored
--- review_comments from their leading relay header (both simple and inline
--- path headers), then from matching pr_events / relay_id / mirror counterparty
--- kind for rows that already recorded relay_author (such as split kind='relayed'
--- comments whose body omitted "on GitHub:"). This lets mapped source-forge
--- people and allowlisted bots survive upgrade with relayed_from intact.
-WITH mirrored AS (
-    SELECT c.id,
-        trim(substr(c.body, 3, instr(substr(c.body, 3), '**') - 1)) AS author,
-        substr(c.body, 4 + instr(substr(c.body, 3), '**')) AS rest
-    FROM review_comments c
-    JOIN pull_requests pr ON pr.id = c.pr_id
-    JOIN forges g ON g.id = pr.forge_id AND g.mirror_account != ''
-    WHERE c.kind != 'finding' AND c.finding_id IS NULL
-      AND c.relayed_from = ''
-      AND lower(c.author) = lower(g.mirror_account)
-      AND substr(c.body, 1, 2) = '**' AND instr(substr(c.body, 3), '**') > 1
-), simple_head(forge, tail) AS (
-    SELECT f.column1, ' ' || v.column1 || ' on ' || f.column2 || p.column1
-    FROM (VALUES ('reviewed'), ('commented'), ('replied'), ('approved'), ('requested changes')) v,
-         (VALUES ('github', 'GitHub'), ('forgejo', 'Forgejo')) f,
-         (VALUES (':'), ('.')) p
-), inline_prefix(pref) AS (
-    VALUES (' commented on `'), (' replied in the thread on `')
-), inline_raw AS (
-    SELECT m.id, m.author, substr(m.rest, length(ip.pref) + 1) AS after_tick
-    FROM mirrored m
-    JOIN inline_prefix ip ON substr(m.rest, 1, length(ip.pref)) = ip.pref
-), inline_after_path AS (
-    SELECT id, author, substr(after_tick, instr(after_tick, '`') + 1) AS after_path
-    FROM inline_raw
-    WHERE instr(after_tick, '`') > 1
-), inline_after_line AS (
-    SELECT id, author,
-        CASE
-            WHEN after_path LIKE ' line %' AND instr(substr(after_path, 7), ' ') > 1
-                 AND substr(after_path, 7, instr(substr(after_path, 7), ' ') - 1) GLOB '[0-9]*'
-                 AND substr(after_path, 7, instr(substr(after_path, 7), ' ') - 1) NOT GLOB '*[^0-9]*'
-            THEN substr(substr(after_path, 7), instr(substr(after_path, 7), ' '))
-            ELSE after_path
-        END AS after_line
-    FROM inline_after_path
-), inline_tail AS (
-    SELECT id, author,
-        CASE
-            WHEN substr(after_line, 1, 20) = ' (before the change)'
-            THEN substr(after_line, 21)
-            ELSE after_line
-        END AS tail
-    FROM inline_after_line
-), forge_tail(forge, tail) AS (
-    SELECT f.column1, ' on ' || f.column2 || p.column1
-    FROM (VALUES ('github', 'GitHub'), ('forgejo', 'Forgejo')) f,
-         (VALUES (':'), ('.')) p
-), named AS (
-    SELECT m.id, m.author, sh.forge
-    FROM mirrored m JOIN simple_head sh
-      ON substr(m.rest, 1, length(sh.tail)) = sh.tail
-     AND (length(m.rest) = length(sh.tail) OR substr(m.rest, length(sh.tail) + 1, 1) = ' ')
-    UNION
-    SELECT it.id, it.author, ft.forge
-    FROM inline_tail it JOIN forge_tail ft
-      ON substr(it.tail, 1, length(ft.tail)) = ft.tail
-     AND (length(it.tail) = length(ft.tail) OR substr(it.tail, length(ft.tail) + 1, 1) = ' ')
-)
-UPDATE review_comments
-SET relay_author = CASE WHEN review_comments.relay_author = '' THEN named.author ELSE review_comments.relay_author END,
-    relayed_from = named.forge
-FROM named
-WHERE review_comments.id = named.id AND named.author != '';
-
-UPDATE review_comments
-SET relayed_from = coalesce(
-    (SELECT e.relayed_from FROM pr_events e
-     JOIN pull_requests p ON p.id = e.pr_id
-     JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-     WHERE e.pr_id = review_comments.pr_id
-       AND lower(e.actor) = lower(g.mirror_account)
-       AND e.relayed_from NOT IN ('', 'mirror')
-       AND review_comments.kind = 'relayed' AND instr(review_comments.ext_id, '.') > 1
-       AND e.ext_id = substr(review_comments.ext_id, 1, instr(review_comments.ext_id, '.') - 1)
-     ORDER BY e.id DESC LIMIT 1),
-    (SELECT e.relayed_from FROM pr_events e
-     JOIN pull_requests p ON p.id = e.pr_id
-     JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-     WHERE e.pr_id = review_comments.pr_id
-       AND lower(e.actor) = lower(g.mirror_account)
-       AND lower(e.relay_author) = lower(review_comments.relay_author)
-       AND e.relayed_from NOT IN ('', 'mirror')
-     ORDER BY e.id DESC LIMIT 1),
-    CASE WHEN review_comments.relay_id != '' THEN 'github' END,
-    (SELECT CASE WHEN g.kind = 'github' THEN 'forgejo' ELSE 'github' END
-     FROM pull_requests p JOIN forges g ON g.id = p.forge_id
-     WHERE p.id = review_comments.pr_id)
-)
-WHERE kind != 'finding' AND finding_id IS NULL
-  AND relay_author != '' AND relayed_from = ''
-  AND EXISTS (
-      SELECT 1 FROM pull_requests p
-      JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-      WHERE p.id = review_comments.pr_id
-        AND lower(review_comments.author) = lower(g.mirror_account)
-  );
-
--- Quarantine previously imported mirror-account PR review comments that were
--- not explicitly approved in outside_pr_text, are not from an allowlisted
--- trusted relayed review bot, and are not from a mapped Waypoint person on
--- their source forge. Following 0079_outside_pulls.sql, review_comments.body
--- is an excerpted/split copy and cannot produce a valid raw-text body_hash for
--- outside_pr_text; blanking and marking them gone hides them immediately, and
--- the next forge read (syncReviewComments) holds the exact raw forge text with
--- its true body_hash so person approval sticks.
-UPDATE review_comments
-SET body = '',
-    bot = 0,
-    gone_at = coalesce(gone_at, CAST(strftime('%s', 'now') AS INTEGER) * 1000)
-WHERE kind != 'finding' AND finding_id IS NULL
-  AND EXISTS (
-      SELECT 1 FROM pull_requests p
-      JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-      WHERE p.id = review_comments.pr_id
-        AND lower(review_comments.author) = lower(g.mirror_account)
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM outside_pr_text o
-      WHERE o.pr_id = review_comments.pr_id AND o.state = 'approved' AND o.external_id != ''
-        AND (o.external_id = review_comments.ext_id
-             OR (review_comments.kind = 'relayed' AND review_comments.ext_id LIKE o.external_id || '.%'))
-  )
-  AND NOT (
-      review_comments.relay_author != ''
-      AND review_comments.relayed_from NOT IN ('', 'mirror')
-      AND EXISTS (
-          SELECT 1 FROM json_each(coalesce(
-              (SELECT value FROM server_settings WHERE key = 'trusted_relayed_review_bots' AND trim(value) != '' AND json_valid(value) AND json_type(value) = 'array'),
-              '["coderabbitai[bot]"]'
-          )) WHERE lower(trim(value)) = lower(review_comments.relay_author)
-      )
-  )
-  AND NOT (
-      review_comments.relay_author != ''
-      AND review_comments.relayed_from NOT IN ('', 'mirror')
-      AND EXISTS (
-          SELECT 1 FROM forge_people fp
-          JOIN forges sg ON sg.id = fp.forge_id
-          WHERE sg.kind = review_comments.relayed_from
-            AND fp.login = review_comments.relay_author COLLATE NOCASE
-            AND fp.user_id IS NOT NULL
-            AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(fp.login))
-      )
-  );
-
--- Recompute bot on surviving live mirror review comments so mapped human
--- reviewers (previously stored with bot=1 under a bot-named mirror) count as
--- people and allowlisted bots stay bot=1.
-UPDATE review_comments
-SET bot = CASE WHEN relay_author != '' AND relayed_from NOT IN ('', 'mirror') AND EXISTS (
-    SELECT 1 FROM json_each(coalesce(
-        (SELECT value FROM server_settings WHERE key = 'trusted_relayed_review_bots' AND trim(value) != '' AND json_valid(value) AND json_type(value) = 'array'),
-        '["coderabbitai[bot]"]'
-    )) WHERE lower(trim(value)) = lower(relay_author)
-) THEN 1 ELSE 0 END
-WHERE gone_at IS NULL AND kind != 'finding' AND finding_id IS NULL
-  AND EXISTS (
-      SELECT 1 FROM pull_requests p
-      JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-      WHERE p.id = review_comments.pr_id
-        AND lower(review_comments.author) = lower(g.mirror_account)
-  );
+-- PR history (pr_events) and review comments keep their stored bodies here:
+-- relay_author/relayed_from for rows recorded before WP-2705 can only be
+-- recovered by parsing relay headers out of excerpted text, which the Go
+-- parsers used at runtime already do (parseRelay, parseStoredRelayHeader).
+-- Duplicating that parsing in SQL diverged from runtime screening every
+-- round (WP-2705 churn), so Service.backfillMirrorRelay does it once, in
+-- Go, from rescreenMirrorImports at startup. Until it runs, mirror rows
+-- carry relayed_from='' and are treated as unattributed transport rows.
+INSERT INTO server_settings(key, value) VALUES ('mirror_rescreen_pending', '0416')
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value;

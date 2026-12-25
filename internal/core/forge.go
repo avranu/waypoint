@@ -397,6 +397,14 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 			return nil, err
 		}
 		s.rereadReviewComments(ctx, rereadPRs)
+		if newMirrorAccount != "" {
+			// Quarantine hid the forge's previously imported issues and
+			// comments; re-read them now so mapped people's text comes
+			// back and strangers' stays held under its real author,
+			// instead of waiting for the periodic sync.
+			bg := context.WithoutCancel(ctx)
+			s.goBG(func() { s.syncForgeIssues(bg, id) })
+		}
 	}
 	return s.forgeByID(ctx, id)
 }

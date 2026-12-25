@@ -399,3 +399,94 @@ func TestForgeAgentAccount(t *testing.T) {
 		t.Error("the table let an agent's account be person-only")
 	}
 }
+
+// A comment quarantined under the mirror transport alone (relayed_from
+// 'mirror', as migration 0416 and quarantineMirrorImports store it before a
+// resync rewrites it) is approved as the author its relay header names, not
+// as the mirror account (WP-2705 cleanup, audit 6035.4).
+func TestApproveOutsideMirrorTransportAttribution(t *testing.T) {
+	w := newOutsideWorld(t)
+	e := w.e
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo', mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	key := w.issue(1, "Add dark mode", "please", "me")
+	var issueID int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM issues WHERE project_id = ? AND number = 1`, w.p.ID).Scan(&issueID); err != nil {
+		t.Fatal(err)
+	}
+	body := "**mallory** commented on GitHub: zebra\n\n<!-- forge-sync:comment github 42 -->"
+	res, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO outside_text(issue_id, forge_id, external_id, url, author, relayed_from, body, created_at, updated_at)
+		VALUES (?, ?, '42', 'https://git.example.com/c/42', 'forge-sync', 'mirror', ?, 1, 1)`, issueID, w.f.ID, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := res.LastInsertId()
+	if err := e.s.ApproveOutside(e.ctx, e.admin, id); err != nil {
+		t.Fatal(err)
+	}
+	cs := e.comments(key)
+	if len(cs) != 1 || cs[0].Author == nil || cs[0].Author.Username != "mallory" {
+		t.Fatalf("approved comment attributed to %+v, want mallory", cs)
+	}
+}
+
+// The 0416 startup rescreen (rescreenMirrorImports) quarantines a mirror
+// forge's pre-existing PR comments exactly as UpdateForge does, and clears
+// the flag migration 0416 armed: a mapped GitHub person's comment stays
+// live with its relay identity backfilled, a stranger's is blanked.
+func TestRescreenMirrorImports(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	gh, err := be.s.CreateForge(be.ctx, be.admin, ForgeInput{Name: str("gh-src"), Kind: str("github"), BaseURL: str("https://github.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.SetForgePeople(be.ctx, be.admin, gh.ID, []ForgePersonInput{
+		{Login: "alice", User: be.admin.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pr := be.open()
+	at := be.clockNow().UnixMilli()
+	for _, q := range []string{
+		`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at)
+			VALUES (?, 'comment', 'rc-alice', 'mirror', 1, '**alice** commented on GitHub: please fix the race', 'alice', ?, ?, ?)`,
+		`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, body, relay_author, created_at, updated_at, seen_at)
+			VALUES (?, 'comment', 'rc-mallory', 'mirror', 0, '**mallory** commented on GitHub: stranger text', 'mallory', ?, ?, ?)`,
+	} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, q, pr.ID, at, at, at); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	// The state migration 0416 leaves behind: mirror configured, PR rows
+	// untouched, rescreen armed. The forge notes read fails, as in
+	// TestAudit6020AndRound8MirrorFixes, so only the local quarantine runs.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Forges = &failingNotesShipForge{shipForge: be.sg, fail: true}
+	be.s.rescreenMirrorImports(be.ctx)
+	be.s.Wait()
+
+	cAlice := be.comment("rc-alice")
+	if cAlice == nil || cAlice.Gone || cAlice.Bot || cAlice.relayedFrom != "github" || cAlice.Body == "" {
+		t.Fatalf("mapped person review comment damaged by rescreen: %+v", cAlice)
+	}
+	if cMallory := be.comment("rc-mallory"); cMallory == nil || !cMallory.Gone || cMallory.Body != "" {
+		t.Fatalf("stranger review comment not blanked by rescreen: %+v", cMallory)
+	}
+	var flagged int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM server_settings WHERE key = ?`, mirrorRescreenSetting).Scan(&flagged); err != nil {
+		t.Fatal(err)
+	}
+	if flagged != 0 {
+		t.Fatalf("rescreen flag still set after rescreenMirrorImports")
+	}
+	// Without the flag the job is a no-op.
+	be.s.rescreenMirrorImports(be.ctx)
+	be.s.Wait()
+	if cAlice := be.comment("rc-alice"); cAlice == nil || cAlice.Gone {
+		t.Fatalf("second rescreen without flag damaged alice's comment: %+v", cAlice)
+	}
+}

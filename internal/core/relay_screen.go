@@ -596,6 +596,25 @@ func parseStoredRelayHeader(body string) (author, sourceKind string, ok bool) {
 	return r.author, r.forge, true
 }
 
+// relayedAttribution unwraps a mirror transport attribution (author is the
+// mirror login, relayedFrom "mirror") to the relayed author and source forge
+// named in body's relay header, when one parses. Text quarantined before a
+// resync rewrote it (migration 0416, quarantineMirrorImports) carries only
+// the transport identity; approving or listing it must still attribute it to
+// its author.
+func relayedAttribution(body, author, relayedFrom string) (string, string) {
+	if relayedFrom != "mirror" {
+		return author, relayedFrom
+	}
+	if r, ok := parseRelay(body); ok {
+		return strings.TrimSpace(r.author), r.forge
+	}
+	if a, src, ok := parseStoredRelayHeader(body); ok {
+		return a, src
+	}
+	return author, relayedFrom
+}
+
 // screenStoredTimelineBody reports whether a stored pr_events.body must be
 // hidden from an agent reading the PR timeline (c11467). For MirrorAccount
 // rows, structured relay_author/relayed_from columns are authoritative; legacy
@@ -639,6 +658,216 @@ func (v *prVoice) screenStoredTimelineBody(ctx context.Context, q queryer, login
 		return true
 	}
 	return !person
+}
+
+// relayHeaderOf reads the author and source forge a stored mirror body
+// names in its leading relay header, with or without the trailing marker an
+// excerpt may have cut off.
+func relayHeaderOf(body string) (author, source string, ok bool) {
+	if r, parsed := parseRelay(body); parsed {
+		return strings.TrimSpace(r.author), r.forge, true
+	}
+	return parseStoredRelayHeader(body)
+}
+
+// backfillMirrorRelay recovers relay_author/relayed_from (and the pr_events
+// bot flag) for mirror rows recorded before WP-2705 stored them, parsing the
+// relay header out of the stored excerpt with the same parsers runtime
+// screening uses. Unattributed pr_events rows are tagged
+// relayed_from='mirror': transport only, never a reviewer. This is the one
+// implementation behind quarantineMirrorImports (a forge gaining a mirror
+// account) and rescreenMirrorImports (the 0416 upgrade); migration 0416
+// deliberately does not duplicate it in SQL, where header parsing over
+// excerpts diverged from runtime screening every round.
+func (s *Service) backfillMirrorRelay(ctx context.Context, q queryer, forgeID int64, account string) error {
+	type eventRow struct {
+		id   int64
+		body string
+	}
+	rows, err := q.QueryContext(ctx, `SELECT e.id, e.body FROM pr_events e
+		JOIN pull_requests pr ON pr.id = e.pr_id
+		WHERE pr.forge_id = ? AND lower(e.actor) = lower(?)
+		  AND e.relay_author = '' AND e.relayed_from = ''`, forgeID, account)
+	if err != nil {
+		return err
+	}
+	var events []eventRow
+	for rows.Next() {
+		var r eventRow
+		if err := rows.Scan(&r.id, &r.body); err != nil {
+			rows.Close()
+			return err
+		}
+		events = append(events, r)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range events {
+		author, source, ok := relayHeaderOf(r.body)
+		if !ok || author == "" {
+			if _, err := q.ExecContext(ctx, `UPDATE pr_events SET relayed_from = 'mirror' WHERE id = ?`, r.id); err != nil {
+				return err
+			}
+			continue
+		}
+		bot := 0
+		if s.isTrustedRelayedReviewBot(ctx, q, author) {
+			bot = 1
+		}
+		if _, err := q.ExecContext(ctx, `UPDATE pr_events SET relay_author = ?, relayed_from = ?, bot = ? WHERE id = ?`, author, source, bot, r.id); err != nil {
+			return err
+		}
+	}
+
+	var forgeKind string
+	if err := q.QueryRowContext(ctx, `SELECT kind FROM forges WHERE id = ?`, forgeID).Scan(&forgeKind); err != nil {
+		return err
+	}
+	type commentRow struct {
+		id, prID             int64
+		extID, kind, body    string
+		relayAuthor, relayID string
+	}
+	crows, err := q.QueryContext(ctx, `SELECT c.id, c.pr_id, c.ext_id, c.kind, c.body, c.relay_author, c.relay_id
+		FROM review_comments c
+		JOIN pull_requests pr ON pr.id = c.pr_id
+		WHERE pr.forge_id = ? AND c.kind != 'finding' AND c.finding_id IS NULL
+		  AND c.relayed_from = '' AND lower(c.author) = lower(?)`, forgeID, account)
+	if err != nil {
+		return err
+	}
+	var comments []commentRow
+	for crows.Next() {
+		var r commentRow
+		if err := crows.Scan(&r.id, &r.prID, &r.extID, &r.kind, &r.body, &r.relayAuthor, &r.relayID); err != nil {
+			crows.Close()
+			return err
+		}
+		comments = append(comments, r)
+	}
+	if err := crows.Close(); err != nil {
+		return err
+	}
+	if err := crows.Err(); err != nil {
+		return err
+	}
+	for _, r := range comments {
+		author, source := strings.TrimSpace(r.relayAuthor), ""
+		if parsedAuthor, parsedSource, ok := relayHeaderOf(r.body); ok {
+			if author == "" {
+				author = parsedAuthor
+			}
+			source = parsedSource
+		}
+		if source == "" && r.kind == "relayed" {
+			if i := strings.LastIndex(r.extID, "."); i > 0 {
+				_ = q.QueryRowContext(ctx, `SELECT e.relayed_from FROM pr_events e
+					WHERE e.pr_id = ? AND lower(e.actor) = lower(?) AND e.relayed_from NOT IN ('', 'mirror')
+					  AND e.ext_id = ? ORDER BY e.id DESC LIMIT 1`, r.prID, account, r.extID[:i]).Scan(&source)
+			}
+		}
+		if source == "" && author != "" {
+			_ = q.QueryRowContext(ctx, `SELECT e.relayed_from FROM pr_events e
+				WHERE e.pr_id = ? AND lower(e.actor) = lower(?) AND lower(e.relay_author) = lower(?)
+				  AND e.relayed_from NOT IN ('', 'mirror') ORDER BY e.id DESC LIMIT 1`, r.prID, account, author).Scan(&source)
+		}
+		if source == "" && strings.TrimSpace(r.relayID) != "" {
+			source = "github"
+		}
+		if source == "" {
+			if strings.EqualFold(forgeKind, "github") {
+				source = "forgejo"
+			} else {
+				source = "github"
+			}
+		}
+		if author == "" {
+			continue
+		}
+		if _, err := q.ExecContext(ctx, `UPDATE review_comments SET relay_author = ?, relayed_from = ? WHERE id = ?`, author, source, r.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mirrorRescreenSetting is set by migration 0416 when it provisionally hides
+// mirror-imported issues and comments, and cleared by rescreenMirrorImports
+// once it has re-screened them from the forge.
+const mirrorRescreenSetting = "mirror_rescreen_pending"
+
+// rescreenMirrorImports is the one-time startup job migration 0416 arms: for
+// each forge with a mirror account it runs the same quarantine a forge
+// gaining a mirror account gets (backfill relay identity, blank unapproved
+// mirror review comments), then immediately re-reads issue/PR text from the
+// forge so mapped people's text is released and strangers' is held under
+// their real author — instead of waiting for the periodic sync, which
+// leaves correctly admitted text hidden (and, with issue sync off, hidden
+// for good). It is a no-op without the flag, and safe to rerun: every step
+// keys off rows the previous run left behind.
+func (s *Service) rescreenMirrorImports(ctx context.Context) {
+	v, err := s.serverSetting(ctx, s.db.R, mirrorRescreenSetting)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read mirror rescreen flag", "err", err)
+		}
+		return
+	}
+	if v == "" {
+		return
+	}
+	forges, err := s.forges(ctx)
+	if err != nil {
+		s.log.WarnContext(ctx, "mirror rescreen: list forges", "err", err)
+		return
+	}
+	for _, f := range forges {
+		if strings.TrimSpace(f.MirrorAccount) == "" {
+			continue
+		}
+		var reread []int64
+		err := s.write(ctx, SystemActor(), func(t *tx) error {
+			var qerr error
+			reread, qerr = s.quarantineMirrorImports(ctx, t, f.ID, f.MirrorAccount)
+			return qerr
+		})
+		if err != nil {
+			s.log.WarnContext(ctx, "mirror rescreen: quarantine", "forge", f.ID, "err", err)
+			continue
+		}
+		s.rereadReviewComments(ctx, reread)
+		s.syncForgeIssues(ctx, f.ID)
+	}
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, mirrorRescreenSetting)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "mirror rescreen: clear flag", "err", err)
+	}
+}
+
+// syncForgeIssues re-reads a forge's repos' issues and comments now, one
+// after another, so screening that changed (a newly configured mirror
+// account, the 0416 rescreen) applies to already-imported text at once
+// rather than at the next periodic sync.
+func (s *Service) syncForgeIssues(ctx context.Context, forgeID int64) {
+	ids, err := queryIDs(ctx, s.db.R, `SELECT id FROM project_repos WHERE forge_id = ? AND sync_issues = 1 ORDER BY id`, forgeID)
+	if err != nil {
+		s.log.WarnContext(ctx, "mirror resync: list repos", "forge", forgeID, "err", err)
+		return
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.SyncRepo(ctx, id); err != nil && ctx.Err() == nil {
+			s.log.WarnContext(ctx, "mirror resync: sync repo issues", "forge", forgeID, "repo", id, "err", err)
+		}
+	}
 }
 
 // screenComment screens a pull request comment/review/thread comment for prVoice.

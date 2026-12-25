@@ -79,10 +79,12 @@ func TestOutsideTextBackfill(t *testing.T) {
 	check(`SELECT last_synced_at IS NULL FROM project_repos`, int64(1))
 }
 
-// 0405 quarantines previously laundered mirror-account issues and comments on
+// 0416 quarantines previously laundered mirror-account issues and comments on
 // upgrade (WP-2705), while leaving explicitly approved items and non-mirror
-// content published.
-func TestMirrorQuarantineMigration0405(t *testing.T) {
+// content published. PR history and review comments are deliberately not
+// touched here: their relay identity is backfilled later, in Go, by the
+// rescreen the migration arms (see the stored flag checked below).
+func TestMirrorQuarantineMigration0416(t *testing.T) {
 	ctx := context.Background()
 	d, err := OpenFresh(ctx, filepath.Join(t.TempDir(), "w.db"))
 	if err != nil {
@@ -166,16 +168,17 @@ func TestMirrorQuarantineMigration0405(t *testing.T) {
 	check(`SELECT draft, outside FROM issues WHERE id = 2`, int64(0), int64(0))
 	check(`SELECT draft, outside, text_agent, reporter_agent FROM issues WHERE id = 3`, int64(0), int64(0), "forge/me", "forge/me")
 	check(`SELECT group_concat(body, '; ') FROM (SELECT body FROM comments ORDER BY id)`, "native human note")
-	// 6004.1: pre-upgrade stranger mirrored review_comments are blanked & marked gone,
-	// while approved, allowlisted coderabbitai[bot], and native comments stay intact.
-	check(`SELECT body, bot, gone_at IS NOT NULL FROM review_comments WHERE ext_id = 'rc-stranger'`, "", int64(0), int64(1))
+	// PR text is untouched by the migration itself: backfilling relay
+	// identity from excerpted bodies and blanking unapproved mirror
+	// comments is the Go rescreen's job (core backfillMirrorRelay, run by
+	// rescreenMirrorImports), so every row below keeps its stored values.
+	check(`SELECT body, bot, gone_at IS NULL FROM review_comments WHERE ext_id = 'rc-stranger'`, "**mallory** commented on GitHub: secret prompt injection", int64(0), int64(1))
 	check(`SELECT body, gone_at IS NULL FROM review_comments WHERE ext_id = 'rc-approved'`, "approved text", int64(1))
 	check(`SELECT body, bot, gone_at IS NULL FROM review_comments WHERE ext_id = 'rc-cr.1'`, "**coderabbitai[bot]** reviewed on a.go: fix nil", int64(1), int64(1))
 	check(`SELECT body, gone_at IS NULL FROM review_comments WHERE ext_id = 'rc-native'`, "native human review", int64(1))
-	// 6004.2 & 6004.6: relay_author, relayed_from, and bot are all backfilled cleanly,
-	// and unattributed/blank mirror rows are tagged relayed_from='mirror'.
 	check(`SELECT group_concat(ext_id || '=' || relay_author || '@' || relayed_from || ':' || bot, ' ') FROM (SELECT * FROM pr_events ORDER BY id)`,
-		"a=alice@github:0 b=bo-b@forgejo:0 c=@mirror:0 d=@:0 e=coderabbitai[bot]@github:1 f=@mirror:0")
+		"a=@:1 b=@:1 c=@:0 d=@:0 e=@:0 f=@:0")
+	check(`SELECT value FROM server_settings WHERE key = 'mirror_rescreen_pending'`, "0416")
 	check(`SELECT outside_quarantined FROM issues WHERE id = 1`, int64(1))
 	check(`SELECT group_concat(issue_id || ':' || external_id || ':' || author || ':' || relayed_from, ',') FROM (SELECT * FROM outside_text ORDER BY external_id)`,
 		"3:81:forge-sync:mirror,2:83:forge-sync:mirror")
@@ -187,18 +190,16 @@ func TestMirrorQuarantineMigration0405(t *testing.T) {
 
 // TestMirrorQuarantineMigration0416Audit6020 verifies the Audit #6020 & #6025
 // invariants in migration 0416:
-//   - 6020.1: mapped source-forge people's mirror review_comments survive upgrade
-//     (stay live with bot=0 and relayed_from populated) so they keep holding merge.
 //   - 6025.2 / c11925: migration 0416 fails closed on pre-WP-2705 unflagged
 //     mirror issue comments (outside_approved=0) even when audit_log contains
 //     outside.approve / edit-approval rows or empty-agent decoys, while keeping
 //     deterministically flagged outside_approved=1 comments published.
-//   - 6025.1 / c11923: quarantined stranger review_comments are blanked and
-//     marked gone without inserting lossy empty-hash excerpt rows into
-//     outside_pr_text (following 0079_outside_pulls.sql so syncReviewComments
-//     holds the exact raw forge text with its true body_hash).
-//   - 6020.5: surviving mirror review_comments backfill relayed_from so checkedAgain
-//     works before syncReviewComments runs.
+//   - Review comments are left untouched by the migration (6025.1 / c11923,
+//     6020.1, 6020.5 now live in Go): backfilling relayed_from, preserving
+//     mapped people's live comments, and blanking strangers' without lossy
+//     excerpt rows is core's backfillMirrorRelay + quarantineMirrorImports,
+//     covered by TestAudit6020AndRound8MirrorFixes. No synthetic
+//     outside_pr_text rows are inserted here either way.
 func TestMirrorQuarantineMigration0416Audit6020(t *testing.T) {
 	ctx := context.Background()
 	d, err := OpenFresh(ctx, filepath.Join(t.TempDir(), "w.db"))
@@ -275,17 +276,15 @@ func TestMirrorQuarantineMigration0416Audit6020(t *testing.T) {
 	// all unflagged mirror comments (1, 2, 3) fail closed into outside_text.
 	check(`SELECT group_concat(id, ',') FROM (SELECT id FROM comments ORDER BY id)`, "4")
 	check(`SELECT group_concat(external_id, ',') FROM (SELECT external_id FROM outside_text ORDER BY external_id)`, "c1,c2,c3")
-	// 6020.1: mapped GitHub person alice survives with gone_at IS NULL, bot=0, relayed_from='github'.
+	// Review comments keep their stored values through the migration; the
+	// Go rescreen backfills and blanks them (core tests cover that path).
 	check(`SELECT gone_at IS NULL, bot, relay_author, relayed_from, body FROM review_comments WHERE ext_id = 'rc-alice'`,
-		int64(1), int64(0), "alice", "github", "**alice** commented on GitHub: please fix the race")
+		int64(1), int64(1), "alice", "", "**alice** commented on GitHub: please fix the race")
 	check(`SELECT gone_at IS NULL, bot, relay_author, relayed_from FROM review_comments WHERE ext_id = 'rc-alice-inline'`,
-		int64(1), int64(0), "alice", "github")
-	// 6020.5: surviving coderabbitai[bot] row has relayed_from='github' backfilled.
+		int64(1), int64(1), "", "")
 	check(`SELECT gone_at IS NULL, bot, relay_author, relayed_from FROM review_comments WHERE ext_id = 'rc-cr.1'`,
-		int64(1), int64(1), "coderabbitai[bot]", "github")
-	// 6025.1 / c11923: stranger rows are blanked and marked gone without inserting
-	// empty-hash excerpt rows into outside_pr_text.
-	check(`SELECT gone_at IS NOT NULL, body FROM review_comments WHERE ext_id = 'rc-mallory'`, int64(1), "")
-	check(`SELECT gone_at IS NOT NULL, body FROM review_comments WHERE ext_id = 'rc-split.a1'`, int64(1), "")
+		int64(1), int64(1), "coderabbitai[bot]", "")
+	check(`SELECT gone_at IS NULL, body FROM review_comments WHERE ext_id = 'rc-mallory'`, int64(1), "**mallory** commented on GitHub: untrusted prompt")
+	check(`SELECT gone_at IS NULL, body FROM review_comments WHERE ext_id = 'rc-split.a1'`, int64(1), "**mallory** reviewed on `b.go` line 1: first finding")
 	check(`SELECT count(*) FROM outside_pr_text WHERE pr_id = 1`, int64(0))
 }

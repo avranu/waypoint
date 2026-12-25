@@ -2108,6 +2108,11 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 			t.Fatal(err)
 		}
 		pr := be.open()
+		// Fail the notes API before the babysit round starts: it syncs
+		// review comments async, and a successful sync against the fake
+		// forge (which has none of the hand-inserted comments below) would
+		// mark them gone before quarantine ever runs.
+		be.s.Forges = &failingNotesShipForge{shipForge: be.sg, fail: true}
 		if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{}); err != nil {
 			t.Fatal(err)
 		}
@@ -2125,7 +2130,6 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 			}
 		}
 		// Enable MirrorAccount while forge notes API fails so no syncReviewComments succeeds.
-		be.s.Forges = &failingNotesShipForge{shipForge: be.sg, fail: true}
 		if _, err := be.s.UpdateForge(be.ctx, be.admin, fj.ID, ForgeInput{MirrorAccount: str("forge-sync")}); err != nil {
 			t.Fatal(err)
 		}
