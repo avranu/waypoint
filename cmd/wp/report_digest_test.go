@@ -223,9 +223,10 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	doctorMissing = nil
 	mu.Unlock()
 
-	// 6. Quota-paused delta tracking: escalates on tick 1 when pause begins, stays QUIET on tick 2 while unchanged.
+	// 6. Quota-paused delta tracking: escalates on tick 1 when pause begins, stays QUIET on tick 2
+	// even when live numbers inside PausedBecause tick ($78 -> $82), and re-escalates if pause reason changes.
 	mu.Lock()
-	quotaPaused = "Claude 5h limit"
+	quotaPaused = "the last hour cost $78, over the $75 limit"
 	mu.Unlock()
 	code, out, errOut = execDigest("--json")
 	if code != 2 {
@@ -238,9 +239,19 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	if !res.EscalateRecommended || !slices.Contains(res.EscalationReasons, "quota_paused") {
 		t.Fatalf("quota pause tick 1 should escalate with quota_paused, got %+v", res.EscalationReasons)
 	}
+	mu.Lock()
+	quotaPaused = "the last hour cost $82, over the $75 limit"
+	mu.Unlock()
 	code, out, errOut = execDigest("--json")
 	if code != 0 {
-		t.Fatalf("unchanged quota pause tick 2 exit=%d, want 0 (stdout=%q stderr=%q)", code, out, errOut)
+		t.Fatalf("ongoing quota pause with changing dollar figure exit=%d, want 0 (stdout=%q stderr=%q)", code, out, errOut)
+	}
+	mu.Lock()
+	quotaPaused = "the five-hour window is at 95% (the limit is 90% now) until it resets at 21:00 UTC"
+	mu.Unlock()
+	code, out, errOut = execDigest("--json")
+	if code != 2 {
+		t.Fatalf("new pause reason should escalate exit=%d, want 2 (stdout=%q stderr=%q)", code, out, errOut)
 	}
 	mu.Lock()
 	quotaPaused = ""
@@ -327,5 +338,102 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	after, _ := os.ReadFile(corruptPath)
 	if string(after) != "{not-json" {
 		t.Fatalf("corrupt state file was overwritten: %q", string(after))
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/projects":
+			switch strings.ToUpper(r.URL.Query().Get("match")) {
+			case "EMPTY":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 3, "key": "EMPTY", "name": "empty", "matched_by": "key"},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 1, "key": "WP", "name": "waypoint", "matched_by": "key"},
+				})
+			}
+		case "/api/v1/autopilot":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"meter": map[string]any{"combined_week_percent": 20.0, "combined_pool_count": 2, "combined_week_even": 40.0},
+				"projects": []map[string]any{
+					{"project_key": "WP", "steps": []any{}},
+					{"project_key": "OPEN", "steps": []map[string]any{{"id": 99, "state": "failed", "detail": "other project"}}},
+				},
+			})
+		case "/api/v1/ci":
+			// Production /api/v1/ci in JSON mode returns ALL visible repos across projects.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"summary": map[string]any{"running": 0, "capacity": 10, "waiting": 0, "blocked": 0},
+				"repos": []map[string]any{
+					{"repo": "Jess/waypoint", "project": "WP"},
+					{"repo": "Jess/openllms", "project": "OPEN"},
+				},
+			})
+		case "/api/v1/ci/doctor":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"verdict":    "problem",
+				"bottleneck": map[string]any{"kind": "stalled", "repo": "Jess/openllms", "base": "main", "summary": "openllms stalled"},
+				"findings": []map[string]any{
+					{"level": "problem", "kind": "main_red", "repo": "Jess/openllms", "title": "Jess/openllms main failed"},
+					{"level": "warn", "kind": "green_unarmed_draft", "repo": "Jess/waypoint", "pr": 77, "title": "Jess/waypoint#77 green draft"},
+				},
+			})
+		case "/api/v1/pulls":
+			_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+		case "/api/v1/requests":
+			_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+		case "/api/v1/server/problems":
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-tok")
+
+	// 1. -p WP must exclude Jess/openllms doctor bottleneck/findings and OPEN autopilot stops.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"report", "digest", "-p", "WP", "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("scoped digest exit=%d, stderr=%q", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "other project") {
+		t.Fatalf("-p WP leaked OPEN project items:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "Jess/waypoint#77") {
+		t.Fatalf("-p WP missing WP finding:\n%s", out.String())
+	}
+
+	// 2. -p EMPTY (project with zero repos in CI/pulls) must NOT fail open to Jess/openllms or Jess/waypoint.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"report", "digest", "-p", "EMPTY", "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("empty-repo scoped digest exit=%d, stderr=%q", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "Jess/waypoint") {
+		t.Fatalf("-p EMPTY failed open and leaked other projects' repos:\n%s", out.String())
+	}
+
+	// 3. --json stdout write error (broken pipe) must NOT persist --state.
+	statePath := filepath.Join(t.TempDir(), "epipe-state.json")
+	errBuf.Reset()
+	code = run([]string{"report", "digest", "-p", "WP", "--state", statePath, "--json"}, errWriter{err: fmt.Errorf("broken pipe")}, &errBuf)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit on --json stdout write error, got 0")
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("state file %s must not be written when --json stdout delivery fails", statePath)
 	}
 }

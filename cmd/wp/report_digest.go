@@ -289,7 +289,10 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 			statusParts = append(statusParts, qPart)
 			sets["stops"] = stops
 			if paused != "" {
-				k := "quota_paused:" + paused
+				// Normalize live-changing counters (hourly USD, week/5h %, timestamps)
+				// so an unchanged ongoing pause keeps one stable delta key while a
+				// switch to a different pause reason still alerts (WP-2853).
+				k := "quota_paused:" + digestDigitsRE.ReplaceAllString(paused, "N")
 				systemItems[k] = digestItem{Key: k, Line: "Quota paused: " + paused, Kind: "quota_paused", Level: "problem"}
 			}
 		}
@@ -303,7 +306,7 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	if ciRes.err != nil {
 		unavailable = append(unavailable, "ci status: "+compactErr(ciRes.err))
 	} else {
-		cPart, ciRepos, err := parseDigestCIStatus(ciRes.body)
+		cPart, ciRepos, err := parseDigestCIStatus(ciRes.body, opt.allProjects, projectSet)
 		if err != nil {
 			unavailable = append(unavailable, "ci status: "+err.Error())
 		} else {
@@ -818,7 +821,7 @@ func parseDigestAutopilot(raw []byte, allProjects bool, projectSet map[string]bo
 	return quota, paused, stops, nil
 }
 
-func parseDigestCIStatus(raw []byte) (string, map[string]bool, error) {
+func parseDigestCIStatus(raw []byte, allProjects bool, projectSet map[string]bool) (string, map[string]bool, error) {
 	var d struct {
 		Summary struct {
 			Running  int `json:"running"`
@@ -827,7 +830,8 @@ func parseDigestCIStatus(raw []byte) (string, map[string]bool, error) {
 			Blocked  int `json:"blocked"`
 		} `json:"summary"`
 		Repos []struct {
-			Repo string `json:"repo"`
+			Repo    string `json:"repo"`
+			Project string `json:"project"`
 		} `json:"repos"`
 	}
 	if err := json.Unmarshal(raw, &d); err != nil {
@@ -835,9 +839,13 @@ func parseDigestCIStatus(raw []byte) (string, map[string]bool, error) {
 	}
 	repos := make(map[string]bool, len(d.Repos))
 	for _, r := range d.Repos {
-		if r.Repo != "" {
-			repos[strings.ToLower(r.Repo)] = true
+		if r.Repo == "" {
+			continue
 		}
+		if !allProjects && len(projectSet) > 0 && !projectSet[strings.ToLower(strings.TrimSpace(r.Project))] {
+			continue
+		}
+		repos[strings.ToLower(r.Repo)] = true
 	}
 	return fmt.Sprintf("ci: %d/%d busy, %d queued, %d blocked",
 		d.Summary.Running, d.Summary.Capacity, d.Summary.Waiting, d.Summary.Blocked), repos, nil
@@ -866,7 +874,7 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 		return "", nil, nil, err
 	}
 	repoInScope := func(repo string) bool {
-		if allProjects || strings.TrimSpace(repo) == "" || len(scopedRepos) == 0 {
+		if allProjects || strings.TrimSpace(repo) == "" {
 			return true
 		}
 		return scopedRepos[strings.ToLower(strings.TrimSpace(repo))]
