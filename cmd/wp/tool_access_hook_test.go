@@ -653,12 +653,15 @@ func TestToolAccessShowRestoresDamagedPolicy(t *testing.T) {
 	}
 }
 
-// Antigravity names the model without its effort in each call; the effort is
-// in its transcript.
+// Antigravity can name the model without its effort in a call; the effort is
+// in the transcript, a sub-agent's in its own and never its parent's.
 func TestToolAccessAntigravityEffortFromTranscript(t *testing.T) {
 	h := newAccessHook(t)
-	for _, task := range []string{"", "WP-1"} {
-		t.Setenv("WP_TASK", task)
+	for _, run := range []struct {
+		task string
+		sub  bool
+	}{{"", false}, {"WP-1", false}, {"", true}, {"WP-1", true}} {
+		t.Setenv("WP_TASK", run.task)
 		for i, tc := range []struct {
 			wire       string
 			transcript []string
@@ -676,6 +679,14 @@ func TestToolAccessAntigravityEffortFromTranscript(t *testing.T) {
 			{"", []string{"gemini-4-neon-high"}, true},
 		} {
 			conv := fmt.Sprintf("aaaa1111-1111-4111-8111-%012d", i)
+			if run.sub {
+				conv = fmt.Sprintf("bbbb2222-2222-4222-8222-%012d", i)
+				if err := h.c.updateState(func(s *State) {
+					s.SubagentLaunches = append(s.SubagentLaunches, subagentLaunch{Parent: "parent", ParentModel: "gemini-4-neon-high", Session: conv, At: hookNow()})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			payload, _ := json.Marshal(map[string]any{
 				"conversationId": conv, "workspacePaths": []string{h.repo}, "cwd": h.repo,
 				"transcriptPath": writeAgyTranscript(t, t.TempDir(), conv, tc.transcript...),
@@ -685,7 +696,7 @@ func TestToolAccessAntigravityEffortFromTranscript(t *testing.T) {
 			var out bytes.Buffer
 			hookRun(h.c, harness.ByName("antigravity"), harness.KindPreTool, bytes.NewReader(payload), &out, false)
 			if denied := strings.Contains(out.String(), `"decision":"deny"`); denied == tc.allowed {
-				t.Errorf("WP_TASK=%q call %q, transcript %v: allowed = %v, want %v: %s", task, tc.wire, tc.transcript, !denied, tc.allowed, out.String())
+				t.Errorf("%+v call %q, transcript %v: allowed = %v, want %v: %s", run, tc.wire, tc.transcript, !denied, tc.allowed, out.String())
 			}
 		}
 	}

@@ -171,30 +171,42 @@ func (c *cli) callingModel(in hookEventInput) (model, effort string) {
 			if cliName == "claude" {
 				read = harnessSessionModel
 			}
-			// Antigravity's calls name the model without its effort
-			// ("gemini-4-neon"); its transcript has both.
 			m, e := read(cliName, in.SessionID, in.TranscriptPath)
-			if same, full := sameObservedModel(model, m); same || model == "" {
-				model, effort = full, cmpStr(effort, e)
-			}
+			model, effort = withRecorded(model, effort, m, e)
 		}
 		return model, effort
 	}
 	// The session's transcript and state are the parent's: never read a
 	// sub-agent's model from them.
-	if model = normalizeObservedModel(in.Model); model != "" {
-		return model, in.effortLevel()
-	}
+	model, effort = normalizeObservedModel(in.Model), in.effortLevel()
 	if cliName == "antigravity" {
-		if model, effort = harnessLatestModel(cliName, in.AgentID, in.TranscriptPath); model != "" {
-			return model, effort
+		if model == "" || effort == "" {
+			// Its sub-agents' calls come with their own transcript.
+			m, e := harnessLatestModel(cliName, in.AgentID, in.TranscriptPath)
+			model, effort = withRecorded(model, effort, m, e)
 		}
-		if l := c.subagentOf(in.AgentID); l != nil {
-			return resolveAntigravitySubagentModel("", l.Model, l.ParentModel, l.Parent), ""
+		if model == "" {
+			if l := c.subagentOf(in.AgentID); l != nil {
+				model = resolveAntigravitySubagentModel("", l.Model, l.ParentModel, l.Parent)
+			}
 		}
-		return "", ""
+		return model, effort
 	}
-	return normalizeObservedModel(c.subagentModel(in)), in.effortLevel()
+	if model == "" {
+		model = normalizeObservedModel(c.subagentModel(in))
+	}
+	return model, effort
+}
+
+// withRecorded fills in what a call didn't say about its model from what the
+// harness recorded, m and e. Antigravity's calls can name the model without
+// its effort ("gemini-4-neon") when its transcript has both. A record of
+// another model says nothing about this call.
+func withRecorded(model, effort, m, e string) (string, string) {
+	if same, full := sameObservedModel(model, m); same || model == "" {
+		return full, cmpStr(effort, e)
+	}
+	return model, effort
 }
 
 // use is a refusal if the caller may not use t.
