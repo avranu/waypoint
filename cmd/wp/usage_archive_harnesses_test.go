@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -185,5 +186,82 @@ func TestArchiveNonClaudeHarnesses(t *testing.T) {
 	}
 	if !foundEnv {
 		t.Fatalf("discoverHarnessTranscripts missed ANTIGRAVITY_APP_DATA_DIR")
+	}
+}
+
+// A hook-triggered sync normally skips OpenCode sessions updated within the
+// quiet delay (they may still be written to), which always includes the
+// session that just stopped. Naming it via HookSession archives it anyway.
+func TestArchiveOpenCodeHookSessionForcesRecent(t *testing.T) {
+	e := newEnv(t)
+	me := e.login()
+	t.Setenv("WAYPOINT_MACHINE", "testbox")
+
+	home := t.TempDir()
+	claudeRoot := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(filepath.Join(claudeRoot, "projects"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	if err := os.MkdirAll(ocDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ocDB := filepath.Join(ocDir, "opencode.db")
+	db, err := sql.Open("sqlite", ocDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE session (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL, directory text NOT NULL, title text NOT NULL, version text NOT NULL, agent text, model text, cost real DEFAULT 0 NOT NULL, tokens_input integer DEFAULT 0 NOT NULL, tokens_output integer DEFAULT 0 NOT NULL, tokens_reasoning integer DEFAULT 0 NOT NULL, tokens_cache_read integer DEFAULT 0 NOT NULL, tokens_cache_write integer DEFAULT 0 NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL)`,
+		`CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)`,
+		`CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UnixMilli()
+	if _, err := db.Exec(`INSERT INTO session(id, project_id, slug, directory, title, version, agent, model, time_created, time_updated) VALUES ('ses_oc_recent', 'proj1', 'slug1', '/repo', 'Recent', '2.0', 'build', 'gpt-5', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO message(id, session_id, time_created, time_updated, data) VALUES ('msg_1', 'ses_oc_recent', ?, ?, '{"role":"user"}')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO part(id, message_id, session_id, time_created, time_updated, data) VALUES ('prt_1', 'msg_1', 'ses_oc_recent', ?, ?, '{"type":"text","text":"recent hi"}')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	oldHome, oldForce := harnessHomeFn, archiveHarnessesForce
+	harnessHomeFn = func() (string, error) { return home, nil }
+	archiveHarnessesForce = true
+	t.Cleanup(func() {
+		harnessHomeFn, archiveHarnessesForce = oldHome, oldForce
+	})
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("WP_OPENCODE_DB", "")
+
+	c, _ := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+
+	// (a) Plain hook sync: the just-updated session is inside the quiet
+	// delay, so nothing is archived for it.
+	resA, err := usageSync(c, usageSyncOptions{Hook: true, Dir: claudeRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resA.Archive == nil || resA.Archive.Pieces != 0 {
+		t.Fatalf("quiet hook sync archive = %+v, want 0 pieces", resA.Archive)
+	}
+
+	// (b) Naming the session forces its archive despite the quiet delay.
+	resB, err := usageSync(c, usageSyncOptions{Hook: true, Dir: claudeRoot, HookSession: "ses_oc_recent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resB.Archive == nil || resB.Archive.Pieces != 1 {
+		t.Fatalf("forced hook sync archive = %+v, want 1 piece", resB.Archive)
+	}
+	if got := archived(t, e, me, "opencode-ses_oc_recent", "opencode/session.jsonl"); !strings.Contains(got, "recent hi") {
+		t.Fatalf("forced archive missing session content:\n%s", got)
 	}
 }

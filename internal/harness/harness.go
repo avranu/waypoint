@@ -110,8 +110,8 @@ type Capabilities struct {
 	StopSystemMessage bool
 	// StandaloneQuota reports whether this harness has a local usage source
 	// that syncs without a .jsonl transcript path in the hook payload
-	// (OpenCode's opencode.db, Antigravity's quota pools), so Stop/SessionEnd
-	// spawn a usage sync even when no transcript path is present.
+	// (OpenCode's opencode.db), so Stop/SessionEnd spawn a usage sync even
+	// when no transcript path is present.
 	StandaloneQuota bool
 }
 

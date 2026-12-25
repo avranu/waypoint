@@ -125,5 +125,5 @@ func hookAntigravitySync(c *cli, stdin io.Reader, stdout io.Writer) {
 	if err != nil || ev.SessionID == "" || ev.TranscriptPath == "" {
 		return
 	}
-	c.detachUsageSync(ev.SessionID, canonicalAntigravityUsagePath(ev.TranscriptPath), true)
+	c.detachUsageSync(ev.SessionID, canonicalAntigravityUsagePath(ev.TranscriptPath), false)
 }

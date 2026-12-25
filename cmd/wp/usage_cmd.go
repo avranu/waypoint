@@ -114,7 +114,7 @@ func usageHook(c *cli, stdin io.Reader, dir string) {
 	// path to read here): a general hook sync — discovery plus the archive
 	// pass, which reads opencode.db — is what that spawn is for.
 	if in.SessionID != "" && in.AgySessionID == "" && in.AgyTranscript == "" && !strings.HasSuffix(tp, ".jsonl") {
-		_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir})
+		_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir, HookSession: in.SessionID})
 	}
 }
 

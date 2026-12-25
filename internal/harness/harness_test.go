@@ -203,13 +203,11 @@ func TestAntigravityCodec(t *testing.T) {
 		t.Error("opencode Caps().StopSystemMessage = true, want false (non-continuing Stop systemMessage is deferred by dispatch)")
 	}
 	// StandaloneQuota: harnesses whose usage syncs without a .jsonl transcript
-	// path in the hook payload (opencode.db / antigravity quota pools).
-	for _, name := range []string{"opencode", "antigravity"} {
-		if !ByName(name).Caps().StandaloneQuota {
-			t.Errorf("%s Caps().StandaloneQuota = false, want true", name)
-		}
+	// path in the hook payload (opencode.db).
+	if !ByName("opencode").Caps().StandaloneQuota {
+		t.Error("opencode Caps().StandaloneQuota = false, want true")
 	}
-	for _, name := range []string{"claude", "codex", "gemini-cli"} {
+	for _, name := range []string{"claude", "antigravity", "codex", "gemini-cli"} {
 		if ByName(name).Caps().StandaloneQuota {
 			t.Errorf("%s Caps().StandaloneQuota = true, want false", name)
 		}

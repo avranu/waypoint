@@ -438,7 +438,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 			a.res.PendingBytes += est
 			continue
 		}
-		if a.hook && s.EffUpdated > quietBefore {
+		if a.hook && s.EffUpdated > quietBefore && !a.hookSessionMatches(s.ID) {
 			continue
 		}
 		a.res.Files++

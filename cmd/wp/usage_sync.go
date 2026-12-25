@@ -23,15 +23,16 @@ import (
 // usageSyncOptions says what to sync. The runner (WP-D17) calls usageSync
 // with these too.
 type usageSyncOptions struct {
-	All       bool          // every transcript, however old (still only what is new in each)
-	Since     time.Duration // otherwise only transcripts modified this recently
-	Hook      bool          // from a Claude Code hook: stdin names the session; quiet
-	DryRun    bool          // parse and count; upload nothing, remember nothing
-	Dir       string        // the Claude config directory (CLAUDE_CONFIG_DIR, else ~/.claude)
-	Files     []string      // only these transcripts (and their subagents)
-	Inventory bool          // also report what is configured on this machine
-	NoArchive bool          // leave the transcript archive upload out (WP-1466)
-	Out       io.Writer     // progress lines, or nil
+	All         bool          // every transcript, however old (still only what is new in each)
+	Since       time.Duration // otherwise only transcripts modified this recently
+	Hook        bool          // from a Claude Code hook: stdin names the session; quiet
+	HookSession string        // session a hook sync names (OpenCode Stop/SessionEnd): archive it now despite the quiet delay
+	DryRun      bool          // parse and count; upload nothing, remember nothing
+	Dir         string        // the Claude config directory (CLAUDE_CONFIG_DIR, else ~/.claude)
+	Files       []string      // only these transcripts (and their subagents)
+	Inventory   bool          // also report what is configured on this machine
+	NoArchive   bool          // leave the transcript archive upload out (WP-1466)
+	Out         io.Writer     // progress lines, or nil
 	// Ctx bounds the hour counts' upload and every archive upload, and ends the
 	// archive pass at its deadline (nil: no bound but the pass's own limits).
 	Ctx context.Context

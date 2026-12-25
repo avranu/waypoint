@@ -38,7 +38,6 @@ func (antigravityAdapter) Caps() Capabilities {
 		PostToolContext:     false, // PostToolUse expects {}
 		DeferredContextHook: true,  // PreInvocation injects deferred notes via injectSteps
 		StopSystemMessage:   false, // Stop wire schema only accepts decision+reason on "continue"
-		StandaloneQuota:     true,  // quota pools refresh independently of a .jsonl transcript path
 	}
 }
 
