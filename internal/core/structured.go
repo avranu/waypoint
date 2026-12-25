@@ -1607,8 +1607,13 @@ func (s *Service) fallbackStageToShipReviewFrom(ctx context.Context, actor *Acto
 		}
 		ship.Worktree = kernel.FirstNonEmpty(ship.Worktree, cur.Worktree)
 		ship.ArtifactRef = kernel.FirstNonEmpty(ship.ArtifactRef, cur.ArtifactRef)
-		if cur.SessionID != nil && *cur.SessionID > 0 && (ship.SessionID == nil || expectedState == stages.StateFailed) {
-			ship.SessionID = cur.SessionID
+		if cur.SessionID != nil && *cur.SessionID > 0 && s.stageBoundSessionLive(ctx, iss, *cur.SessionID, cur.UpdatedAt.UnixMilli(), now.UnixMilli()) {
+			if ship.SessionID == nil || expectedState == stages.StateFailed {
+				ship.SessionID = cur.SessionID
+			}
+		} else if expectedState == stages.StateFailed {
+			// Do not copy a dead/ended session onto the newly activated ship stage (WP-2679).
+			ship.SessionID = nil
 		}
 		ship.StartedAt = &now
 		ship.FinishedAt = nil
@@ -2546,9 +2551,10 @@ func (s *Service) sessionHoldsIssueRun(ctx context.Context, issueID int64, claim
 // holding a structured stage on iss. It returns false when boundID is missing,
 // has ended (explicitly or after sessionEndedAfter silence), moved on to
 // another issue without an open run here, or went idle (not waiting on its
-// person) after the issue's claim lease lapsed with no fresh open run (WP-2679).
+// person) after its own claim lease lapsed (or after strandedIdle for an
+// unclaimed stage binding without a run of its own) (WP-2679).
 // Fails closed (returns true) on unexpected DB read errors.
-func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID, now int64) bool {
+func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID, stageUpdatedAt, now int64) bool {
 	var state string
 	var seen int64
 	var endedAt, sessIssue sql.NullInt64
@@ -2573,12 +2579,29 @@ func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID
 		return false
 	}
 	if state != SessionWaiting && now-seen >= sessionIdleAfter.Milliseconds() && !s.issueClaimLive(ctx, iss) {
-		if !hasOpenRun || now-boundOpenRunStart.Int64 >= ClaimLease.Milliseconds() {
-			var anyRun bool
-			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs WHERE issue_id = ? AND session_id = ?)`, iss.ID, boundID).Scan(&anyRun); err != nil {
+		// An unclaimed stage binding with no fresh activity past strandedIdle (4h)
+		// is stale regardless of whether the session ever opened an agent_run.
+		if (!hasOpenRun || now-boundOpenRunStart.Int64 >= ClaimLease.Milliseconds()) && now-seen >= strandedIdle.Milliseconds() {
+			return false
+		}
+		// Otherwise release after ClaimLease ONLY when boundID itself has a run
+		// for this stage binding that lapsed (open past ClaimLease, or ended at/after
+		// the stage's last update), never because of another session's expired claim
+		// or a historical run from before boundID took over the stage.
+		if hasOpenRun {
+			if now-boundOpenRunStart.Int64 >= ClaimLease.Milliseconds() {
+				return false
+			}
+		} else {
+			var lapsedRun bool
+			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM agent_runs
+				WHERE issue_id = ? AND session_id = ? AND ended_at IS NOT NULL
+				  AND outcome != 'paused' AND ended_at >= ?
+			)`, iss.ID, boundID, stageUpdatedAt).Scan(&lapsedRun); err != nil {
 				return true
 			}
-			if anyRun || (iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() <= now) || now-seen >= strandedIdle.Milliseconds() {
+			if lapsedRun {
 				return false
 			}
 		}
@@ -2659,25 +2682,41 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 		}
 		adoptingReservation = true
 	}
-	// Prevent the session that failed the stage from self-resetting its own
-	// failure via AgentTake, even if UnbindSession already cleared session_id.
-	if actor != nil && actor.Session > 0 {
-		if failed.SessionID != nil && *failed.SessionID == actor.Session {
+	// Prevent the session (or a sessionless caller of the same failing agent)
+	// that failed the stage from self-resetting its own failure via AgentTake,
+	// even if UnbindSession/UnbindLapsedIssueTx already cleared session_id.
+	if actor != nil && actor.IsAgent() {
+		if actor.Session > 0 && failed.SessionID != nil && *failed.SessionID == actor.Session {
 			return true, false, failed
 		}
-		if failed.SessionID == nil || *failed.SessionID <= 0 {
+		if actor.Session == 0 || failed.SessionID == nil || *failed.SessionID <= 0 {
 			failCutoff := failed.UpdatedAt.UnixMilli()
 			if failed.FinishedAt != nil {
 				failCutoff = failed.FinishedAt.UnixMilli()
 			}
-			var ownRun int
-			if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND session_id = ? AND started_at <= ?`, iss.ID, actor.Session, failCutoff).Scan(&ownRun); err != nil || ownRun > 0 {
+			var lastSess sql.NullInt64
+			var lastAgent string
+			rerr := s.db.R.QueryRowContext(ctx, `SELECT session_id, agent FROM agent_runs
+				WHERE issue_id = ? AND started_at <= ? ORDER BY started_at DESC, id DESC LIMIT 1`, iss.ID, failCutoff).Scan(&lastSess, &lastAgent)
+			if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
 				return true, false, failed
+			}
+			if rerr == nil {
+				if actor.Session > 0 {
+					if lastSess.Valid && lastSess.Int64 == actor.Session {
+						return true, false, failed
+					}
+				} else {
+					callerAgent := kernel.FirstNonEmpty(claimingAgent, actor.AgentName())
+					if callerAgent == "" || lastAgent == "" || AgentMatches(lastAgent, callerAgent) {
+						return true, false, failed
+					}
+				}
 			}
 		}
 	}
 	if failed.SessionID != nil && *failed.SessionID > 0 {
-		if s.stageBoundSessionLive(ctx, iss, *failed.SessionID, now) {
+		if s.stageBoundSessionLive(ctx, iss, *failed.SessionID, failed.UpdatedAt.UnixMilli(), now) {
 			return true, false, failed
 		}
 	}
@@ -2804,7 +2843,7 @@ func (s *Service) stageHolderErr(ctx context.Context, actor *Actor, iss *Issue, 
 			superseded = held
 		}
 		if !superseded {
-			bound = s.stageBoundSessionLive(ctx, iss, *cur.SessionID, now)
+			bound = s.stageBoundSessionLive(ctx, iss, *cur.SessionID, cur.UpdatedAt.UnixMilli(), now)
 		}
 	}
 
