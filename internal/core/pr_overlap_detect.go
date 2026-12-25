@@ -701,6 +701,19 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 				if cur.Status == proverlap.StatusQueued && cur.RunnerJobID != 0 {
 					staleJobToCancel = cur.RunnerJobID
 				}
+				reopenSeverity, reopenReasons := sig.Severity, reasonsJSON
+				if !filesKnown {
+					if cur.Severity == proverlap.SeverityHigh || (cur.Severity == proverlap.SeverityMedium && sig.Severity == proverlap.SeverityLow) {
+						reopenSeverity = cur.Severity
+					}
+					merged := slices.Clone(cur.Reasons)
+					for _, reason := range sig.Reasons {
+						if !slices.Contains(merged, reason) {
+							merged = append(merged, reason)
+						}
+					}
+					reopenReasons, _ = json.Marshal(merged)
+				}
 				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 					SET base_ref = ?, status = ?, stage = ?, action = '', severity = ?, reasons_json = ?,
 					    shared_files_json = ?, conflict_files_json = ?, relations_json = ?,
@@ -708,8 +721,8 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 					    attempts = 0, next_retry_at = NULL, resolved_at = NULL,
 					    stage_started_at = ?, defer_count = 0, updated_at = ?
 					WHERE id = ?`,
-					low.BaseRef, proverlap.StatusDetected, proverlap.StageAssess, sig.Severity,
-					string(reasonsJSON), string(sharedJSON), string(conflictJSON), string(relsJSON),
+					low.BaseRef, proverlap.StatusDetected, proverlap.StageAssess, reopenSeverity,
+					string(reopenReasons), string(keepShared), string(keepConflicts), string(relsJSON),
 					sugParent, now, now, cur.ID)
 				if err != nil {
 					return err

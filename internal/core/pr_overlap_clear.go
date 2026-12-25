@@ -80,6 +80,9 @@ func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (
 	if err := ev.matches(r, low, high); err != nil {
 		return nil, err
 	}
+	if hasNewOverlapRelation(s.issueRelationsBetweenPRs(ctx, low, high), r.Relations) {
+		return nil, overlapStaleRefusal(r.ID, "a head, base or relation changed since the pair was compared")
+	}
 	sums, diffs := make([]proverlap.PRSummary, 2), make([]string, 2)
 	for i, pr := range []*PullRequest{low, high} {
 		dctx, cancel := context.WithTimeout(ctx, prReconcileDiffTimeout)
@@ -93,6 +96,9 @@ func (s *Service) routineOverlapEvidence(ctx context.Context, r *prOverlapRow) (
 		}
 		sums[i], diffs[i] = prToSummary(pr), diff
 		sums[i].Files = diffFiles(diff).Paths
+	}
+	if hasNewOverlapRelation(s.issueRelationsBetweenPRs(ctx, low, high), r.Relations) {
+		return nil, overlapStaleRefusal(r.ID, "a head, base or relation changed since the pair was compared")
 	}
 	ev.shared = proverlap.SharedPaths(sums[0].Files, sums[1].Files)
 	if sig := proverlap.DetectOverlap(sums[0], sums[1], nil, diffs[0], diffs[1]); sig != nil && len(sig.ConflictFiles) > 0 {

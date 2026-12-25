@@ -331,7 +331,7 @@ func (s *Service) readPRFiles(ctx context.Context, pr *PullRequest) (prFiles, bo
 	switch {
 	case errors.Is(err, errDiffTooLarge):
 		return prFiles{TooLarge: true, Lag: lag}, true
-	case errors.Is(err, errPRHeadMoved):
+	case errors.Is(err, errPRHeadMoved), errors.Is(err, ErrUnsupported):
 		return prFiles{}, false
 	case err != nil:
 		s.log.WarnContext(ctx, "read a pull request's diff for its files", "repo", pr.Repo, "number", pr.Number, "err", err)

@@ -353,6 +353,14 @@ func TestPROverlapAgentCannotClearOtherHolds(t *testing.T) {
 			defer be.sg.mu.Unlock()
 			be.sg.prs[mk(be.f, "me/app", 60)].BaseRef = "develop"
 		}},
+		{name: "unrecorded relation", want: "every few minutes", setup: func(t *testing.T, be *bsEnv) {
+			issues := be.linkOverlapIssues(t)
+			if _, err := be.s.db.W.ExecContext(be.ctx,
+				`INSERT INTO issue_relations(source_id, target_id, kind, created_at) VALUES (?, ?, 'follows', 1)`,
+				issues[1].ID, issues[0].ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{name: "unreadable diff", want: "every few minutes", setup: func(t *testing.T, be *bsEnv) { be.setDiffErr("60aaa", errors.New("down")) }},
 		{name: "empty diff", want: "every few minutes", setup: func(t *testing.T, be *bsEnv) { setOverlapDiffNow(be, "60aaa", "") }},
 		{name: "binary", want: "hunk conflict", setup: func(t *testing.T, be *bsEnv) {
@@ -958,5 +966,32 @@ func TestPROverlapHeldRowKeepsFilesWhileDiffLags(t *testing.T) {
 				t.Fatalf("once the diff can be read: %s at %s, conflicts %v; want needs_person at 60ccc, conflicts [a.go]", got.Status, got.LowHeadSHA, got.ConflictFiles)
 			}
 		})
+	}
+}
+
+// Reopening a pair at the same heads when a diff can't be read must not wipe
+// the shared and conflicting files already measured for those exact heads.
+func TestPROverlapSameHeadReopenKeepsFilesWhenDiffUnreadable(t *testing.T) {
+	be := decidedOverlapEnv(t, false)
+	be.pushOverlap(t, 60, "60bbb", 300, "a.go", "b.go")
+	want := be.overlap(t)
+	if len(want.ConflictFiles) != 2 || len(want.SharedFiles) != 2 {
+		t.Fatalf("setup: want two conflicts, got %+v", want)
+	}
+	be.keepSeparate(t)
+	// Simulate an unread/too-large diff on the same heads when a new relation arrives.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET files = '', files_sha = '' WHERE number = 60`); err != nil {
+		t.Fatal(err)
+	}
+	be.setDiffErr("60bbb", errDiffTooLarge)
+	be.relateOverlap(t)
+	be.detectOverlap(t)
+	got := be.overlap(t)
+	if got.Status != proverlap.StatusDetected || got.Stage != proverlap.StageAssess {
+		t.Fatalf("overlap = %s/%s, want detected/assess while diff is unread", got.Status, got.Stage)
+	}
+	if !slices.Equal(got.SharedFiles, want.SharedFiles) || !slices.Equal(got.ConflictFiles, want.ConflictFiles) || got.Severity != want.Severity {
+		t.Fatalf("reopened at same heads with unread diff: severity=%s shared=%v conflicts=%v; want %s %v %v",
+			got.Severity, got.SharedFiles, got.ConflictFiles, want.Severity, want.SharedFiles, want.ConflictFiles)
 	}
 }

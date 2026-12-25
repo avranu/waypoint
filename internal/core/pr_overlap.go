@@ -793,6 +793,8 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 		if proverlap.IsTerminal(cur.Status) && cur.Status != proverlap.StatusNeedsPerson {
 			return invalid("PR overlap #%d is already %s; only active or needs_person overlaps can be dismissed", id, cur.Status)
 		}
+		action := cur.Action
+		shared := cur.SharedFiles
 		if evidence != nil {
 			if err := overlapAgentMayClear(cur); err != nil {
 				return err
@@ -806,19 +808,17 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 			}
 			// Decided on the files just compared, so a later push is held
 			// against those (overlapKeptSeparate).
-			sharedJSON, _ := json.Marshal(evidence.shared)
-			if _, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET action = ?, shared_files_json = ? WHERE id = ?`,
-				proverlap.ActionKeepSeparate, string(sharedJSON), id); err != nil {
-				return err
-			}
+			action = proverlap.ActionKeepSeparate
+			shared = evidence.shared
+		} else if cur.Action == proverlap.ActionKeepSeparate {
+			// A person's dismissal isn't a keep_separate decision, whatever an
+			// earlier, reopened one left on the row.
+			action = ""
 		}
-		// A person's dismissal isn't a keep_separate decision, whatever an
-		// earlier, reopened one left on the row.
-		if evidence == nil && cur.Action == proverlap.ActionKeepSeparate {
-			if _, err := t.ExecContext(ctx, `UPDATE pr_overlaps SET action = '' WHERE id = ?`, id); err != nil {
-				return err
-			}
+		if shared == nil {
+			shared = []string{}
 		}
+		sharedJSON, _ := json.Marshal(shared)
 		if proverlap.IsActive(cur.Status) && cur.RunnerJobID != 0 {
 			cancelJobID = cur.RunnerJobID
 		}
@@ -826,9 +826,9 @@ func (s *Service) DismissPROverlap(ctx context.Context, actor *Actor, id int64, 
 			closeReqID = cur.RequestID
 		}
 		res, err := t.ExecContext(ctx, `UPDATE pr_overlaps
-			SET status = ?, runner_job_id = NULL, outcome_note = ?, next_retry_at = NULL, updated_at = ?, resolved_at = ?
+			SET status = ?, action = ?, shared_files_json = ?, runner_job_id = NULL, outcome_note = ?, next_retry_at = NULL, updated_at = ?, resolved_at = ?
 			WHERE id = ? AND status = ?`,
-			proverlap.StatusDismissed, cleanNote, now, now, id, cur.Status)
+			proverlap.StatusDismissed, action, string(sharedJSON), cleanNote, now, now, id, cur.Status)
 		if err != nil {
 			return err
 		}
