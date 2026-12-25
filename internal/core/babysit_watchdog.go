@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 )
 
 const (
@@ -148,7 +150,7 @@ func (s *Service) checkMissingCIRun(ctx context.Context, prID int64) {
 	}
 	why := fmt.Sprintf("%s%s in %s (the forge may have dropped the push trigger; push a commit or reopen to start CI)", noCIRunWait, short(pr.HeadSHA), fmtMinutes(idle))
 	s.log.WarnContext(ctx, "babysit head has no CI run", "repo", pr.Repo, "number", pr.Number, "head", short(pr.HeadSHA), "idle", idle.Round(time.Minute))
-	s.setState(ctx, b, pr, BabysitNeedsPerson, why)
+	s.setNeedsPerson(ctx, b, pr, why, needsperson.ReasonCINoRun, needsperson.SiteWatchdogCheckMissingCIRun)
 	s.babysitTell(ctx, b, pr, "nocirun@"+pr.HeadSHA, fmt.Sprintf("%s#%d: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
 }
 

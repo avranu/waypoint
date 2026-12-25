@@ -110,12 +110,13 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		limitKey = limitPool
 	}
 	until, known := s.now(), true
-	_, escalated := escalationOf(input)
-	if escalated && !fableMissing(msg) && jobCLI == claudeCLI && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
-		// Fable's limit came with the owner's whole Claude quota spent:
-		// another model would fail the same way, so it waits like any limited
-		// round. A plan with no Fable says nothing of the quota, however full
-		// it reads, so that round goes again at once on its own model.
+	esc, escalated := escalationOf(input)
+	if escalated && !escalatedModelMissing(msg, esc.Model) && jobCLI == claudeCLI && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
+		// The escalated Claude model's limit came with the owner's whole Claude
+		// quota spent: another model would fail the same way, so it waits like
+		// any limited round. A plan without that model says nothing of the
+		// quota, however full it reads, so that round goes again at once on its
+		// own model.
 		escalated = false
 	}
 	if !escalated {

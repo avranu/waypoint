@@ -80,10 +80,16 @@ func (e *aiWaitError) Unwrap() error { return &InvalidError{Msg: e.Error()} }
 
 // aiBudget is what the Service knows of the gateway's waits.
 type aiBudget struct {
-	mu       sync.Mutex
-	parked   map[int64]aiPark
-	busy     map[askPark]busyPark
-	jevFails map[int64]jevFailState
+	mu           sync.Mutex
+	parked       map[int64]aiPark
+	busy         map[askPark]busyPark
+	unavailCount map[modelKey]int
+	jevFails     map[int64]jevFailState
+}
+
+type modelKey struct {
+	pid   int64
+	model string
 }
 
 // jevFailState tracks consecutive /v1/systemone outage bursts per provider.
@@ -114,6 +120,9 @@ type askPark struct {
 type busyPark struct {
 	until time.Time
 	task  string
+	// floorMiss: only a missed safety floor parked the ask, so it is no sign
+	// that capacity is short (normalWaits).
+	floorMiss bool
 }
 
 // nextUTCMidnight is when the gateway's day resets.
@@ -170,6 +179,11 @@ func (s *Service) parkAI(pid int64, until time.Time) {
 
 // parkAsk stops requests asking for names at priority until `until`.
 func (s *Service) parkAsk(pid int64, names, priority, task string, until time.Time) {
+	s.park(pid, names, priority, task, until, false)
+}
+
+// park is parkAsk that can mark the wait as a missed safety floor's.
+func (s *Service) park(pid int64, names, priority, task string, until time.Time, floorMiss bool) {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -177,10 +191,53 @@ func (s *Service) parkAsk(pid int64, names, priority, task string, until time.Ti
 		b.busy = map[askPark]busyPark{}
 	}
 	k := askPark{pid, names, priority}
-	if until.After(b.busy[k].until) {
-		b.busy[k] = busyPark{until: until, task: task}
+	bp := b.busy[k]
+	// It stays a floor miss only while nothing else holds the same ask.
+	floorMiss = floorMiss && (bp.floorMiss || !s.now().Before(bp.until))
+	if until.After(bp.until) {
+		bp.until, bp.task = until, task
 	}
+	bp.floorMiss = floorMiss
+	b.busy[k] = bp
 	s.log.Info("the AI gateway asked to wait", "task", task, "models", names, "priority", priority, "until", until.UTC().Format(time.RFC3339))
+}
+
+// parkModelUnavailable records a persistent model-unavailable failure for
+// (pid, model) and parks asks using waitFn(streak). If an active park for
+// (pid, model, priority) already covers now (e.g. a concurrent in-flight
+// request already parked it), it reuses that park without double-counting the
+// streak (WP-2714).
+func (s *Service) parkModelUnavailable(pid int64, model, priority, task string, waitFn func(streak int) time.Duration) (until time.Time, wait time.Duration, streak int, parked bool) {
+	now := s.now()
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.busy == nil {
+		b.busy = map[askPark]busyPark{}
+	}
+	if b.unavailCount == nil {
+		b.unavailCount = map[modelKey]int{}
+	}
+	ak := askPark{pid: pid, names: model, priority: priority}
+	mk := modelKey{pid: pid, model: model}
+	if bp, ok := b.busy[ak]; ok && now.Before(bp.until) {
+		return bp.until, bp.until.Sub(now), b.unavailCount[mk], false
+	}
+	b.unavailCount[mk]++
+	streak = b.unavailCount[mk]
+	wait = waitFn(streak)
+	until = now.Add(wait)
+	b.busy[ak] = busyPark{until: until, task: task}
+	return until, wait, streak, true
+}
+
+// resetModelUnavailable clears the consecutive model-unavailable failure streak
+// for (pid, model) after a successful response (WP-2714).
+func (s *Service) resetModelUnavailable(pid int64, model string) {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.unavailCount, modelKey{pid: pid, model: model})
 }
 
 // noteWait parks what err says to wait for: the gateway's key when it is its
@@ -229,7 +286,8 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 		wait = maxBusyWait
 	}
 	until := now.Add(wait)
-	s.parkAsk(pid, names, priorityOf(ctx), aiTaskOf(ctx), until)
+	r := gatewayRoutingOf(ctx)
+	s.park(pid, names, priorityOf(ctx), aiTaskOf(ctx), until, r != nil && r.safetyFloor && le.noModelAtBar())
 	return &aiWaitError{until: until, why: "busy"}
 }
 
@@ -316,7 +374,7 @@ func (s *Service) normalWaits(pid int64) bool {
 		return true
 	}
 	for k, bp := range b.busy {
-		if k.pid == pid && k.priority == "" && k.names != jevModel && !strings.HasSuffix(bp.task, decisionSuffix) && now.Before(bp.until) {
+		if k.pid == pid && k.priority == "" && k.names != jevModel && !bp.floorMiss && !strings.HasSuffix(bp.task, decisionSuffix) && now.Before(bp.until) {
 			return true
 		}
 	}

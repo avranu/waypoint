@@ -1981,11 +1981,43 @@ func agentLabel(actor *Actor, cli string) string {
 	return cmp(harness.AgentForCLI(name), name)
 }
 
+// cleanSpawnedBy validates a session's spawned_by claim. For scout:<parent>,
+// it requires a non-empty distinct parent session belonging to actor on the
+// same machine so a caller cannot forge cross-user or self parent claims.
+func (s *Service) cleanSpawnedBy(ctx context.Context, q queryer, actor *Actor, machine, sessionID, raw string) (string, error) {
+	sp := strings.TrimSpace(raw)
+	if sp == "" || len(sp) > 220 {
+		return "", nil
+	}
+	parent, isScout := strings.CutPrefix(sp, ScoutSpawnedByPrefix)
+	if !isScout {
+		return sp, nil
+	}
+	parent = strings.TrimSpace(parent)
+	if parent == "" || parent == strings.TrimSpace(sessionID) {
+		return "", nil
+	}
+	var exists int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`,
+		actor.ID(), machine, parent).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return ScoutSpawnedByPrefix + parent, nil
+}
+
 // touchSession registers the session (or updates its place and last-seen
 // time) for a hook event.
 func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *HookEvent) (*AgentSession, bool, error) {
 	at := s.hookTime(ev)
 	machine := cmp(strings.TrimSpace(ev.Machine), "unknown")
+	sp, err := s.cleanSpawnedBy(ctx, t, actor, machine, ev.SessionID, ev.SpawnedBy)
+	if err != nil {
+		return nil, false, err
+	}
 	x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cli_id = ?`,
 		actor.ID(), machine, ev.SessionID), at)
 	created := false
@@ -2002,7 +2034,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		}
 		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp, spawned_by, t3_thread_id, tmux_pane)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, strings.TrimSpace(ev.SpawnedBy), initT3, initPane)
+			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, sp, initT3, initPane)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2017,7 +2049,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// job's session takes it over.
 	sets, args := seenSets(at)
 	sets, args = append(sets, "runner_job = nullif(?, 0)"), append(args, actor.RunnerJob)
-	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
+	if sp != "" {
 		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
 	}
 	tid := cleanT3ThreadID(ev.T3ThreadID)
