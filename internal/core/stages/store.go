@@ -475,7 +475,7 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 		} else {
 			ref = append(ref, ReflexionEntry{
 				Round:         st.ReviewRound,
-				Kind:          "failed",
+				Kind:          ReflexionKindSessionOwner,
 				AuthorSession: *st.SessionID,
 				At:            s.k.NowMS(),
 			})
@@ -823,11 +823,17 @@ func (s *Store) UnbindSession(ctx context.Context, actor *kernel.Actor, issueID,
 // inside an existing write transaction. Pass issueID=0 to unbind every stage
 // held by sessionID (e.g. on SessionEnd), or sessionID=0 to unbind every stage
 // on issueID (e.g. when stranding a task without a recorded session).
+// For StateReviewing rows, the unbound session_id is preserved as a private
+// ReflexionKindSessionOwner entry before clearing so anti-self-reset still
+// identifies the submitting session if the in-flight audit later fails (WP-2679).
 func (s *Store) UnbindSessionTx(ctx context.Context, t *kernel.Tx, issueID, sessionID int64) error {
 	if issueID == 0 && sessionID == 0 {
 		return nil
 	}
 	now := s.k.NowMS()
+	if err := s.preserveReviewingAuthorTx(ctx, t, issueID, sessionID, now); err != nil {
+		return err
+	}
 	switch {
 	case issueID > 0 && sessionID > 0:
 		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
@@ -847,13 +853,76 @@ func (s *Store) UnbindSessionTx(ctx context.Context, t *kernel.Tx, issueID, sess
 	}
 }
 
+func (s *Store) preserveReviewingAuthorTx(ctx context.Context, t *kernel.Tx, issueID, sessionID, now int64) error {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	switch {
+	case issueID > 0 && sessionID > 0:
+		rows, err = t.QueryContext(ctx, `SELECT id, review_round, session_id, reflexion_json FROM structured_stage_runs
+			WHERE issue_id = ? AND session_id = ? AND state = ?`, issueID, sessionID, StateReviewing)
+	case sessionID > 0:
+		rows, err = t.QueryContext(ctx, `SELECT id, review_round, session_id, reflexion_json FROM structured_stage_runs
+			WHERE session_id = ? AND state = ?`, sessionID, StateReviewing)
+	default:
+		rows, err = t.QueryContext(ctx, `SELECT id, review_round, session_id, reflexion_json FROM structured_stage_runs
+			WHERE issue_id = ? AND session_id IS NOT NULL AND state = ?`, issueID, StateReviewing)
+	}
+	if err != nil {
+		return err
+	}
+	type revRow struct {
+		id      int64
+		round   int
+		sessID  int64
+		refJSON string
+	}
+	var pending []revRow
+	for rows.Next() {
+		var r revRow
+		if err := rows.Scan(&r.id, &r.round, &r.sessID, &r.refJSON); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if r.sessID > 0 {
+			pending = append(pending, r)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, r := range pending {
+		var ref []ReflexionEntry
+		if r.refJSON != "" && r.refJSON != "[]" {
+			_ = json.Unmarshal([]byte(r.refJSON), &ref)
+		}
+		ref = append(ref, ReflexionEntry{
+			Round:         r.round,
+			Kind:          ReflexionKindSessionOwner,
+			AuthorSession: r.sessID,
+			At:            now,
+		})
+		out, err := json.Marshal(ref)
+		if err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET reflexion_json = ?, updated_at = ? WHERE id = ?`,
+			string(out), now, r.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // UnbindLapsedIssueTx clears session_id on working, revising, or failed stages
 // of issueID when its claim lease expires. When lapsedSessionID > 0, only that
-// session's binding is cleared so a live replacement session that took over
-// directly via FinishStructuredStage is never wiped. It also preserves any
-// live session seen after idleCutoff or actively waiting on its person
-// (state='waiting' seen after waitingCutoff) (WP-2679).
-func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, lapsedSessionID, waitingCutoff, idleCutoff int64) error {
+// session's binding is cleared (preserving it if seen after idleCutoff or
+// waiting after waitingCutoff). When lapsedSessionID == 0 (no session on the
+// lapsed claim), any non-ended session seen after strandedCutoff (or waiting
+// after waitingCutoff) is preserved so a replacement session that took over
+// directly via FinishStructuredStage retains full strandedIdle protection (WP-2679).
+func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, lapsedSessionID, waitingCutoff, idleCutoff, strandedCutoff int64) error {
 	if issueID == 0 {
 		return nil
 	}
@@ -865,9 +934,15 @@ func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, 
 			SELECT 1 FROM agent_sessions x
 			WHERE x.id = structured_stage_runs.session_id
 			  AND x.ended_at IS NULL AND x.state != 'ended'
-			  AND ((x.state = 'waiting' AND x.last_seen_at > ?) OR x.last_seen_at > ?)
+			  AND (
+				(x.state = 'waiting' AND x.last_seen_at > ?)
+				OR (? > 0 AND x.last_seen_at > ?)
+				OR (? = 0 AND x.last_seen_at > ?)
+			  )
 		  )`,
-		now, issueID, StateWorking, StateRevising, StateFailed, lapsedSessionID, lapsedSessionID, waitingCutoff, idleCutoff)
+		now, issueID, StateWorking, StateRevising, StateFailed,
+		lapsedSessionID, lapsedSessionID,
+		waitingCutoff, lapsedSessionID, idleCutoff, lapsedSessionID, strandedCutoff)
 	return err
 }
 

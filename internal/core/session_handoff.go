@@ -1234,10 +1234,11 @@ func (s *Service) expireLapsedClaims(ctx context.Context, now int64) error {
 		}
 		waitingCutoff := now - sessionEndedAfter.Milliseconds()
 		idleCutoff := now - sessionIdleAfter.Milliseconds()
+		strandedCutoff := now - strandedIdle.Milliseconds()
 		for _, it := range items {
 			s.snapshotHandoffTx(ctx, t, it.issueID, it.agent, it.sessionID, HandoffTriggerLapsed)
 			if s.stages != nil {
-				if uerr := s.stages.UnbindLapsedIssueTx(ctx, t.Tx, it.issueID, it.sessionID, waitingCutoff, idleCutoff); uerr != nil {
+				if uerr := s.stages.UnbindLapsedIssueTx(ctx, t.Tx, it.issueID, it.sessionID, waitingCutoff, idleCutoff, strandedCutoff); uerr != nil {
 					s.log.WarnContext(ctx, "structured stage: unbind session on claim lapse", "issue_id", it.issueID, "err", uerr)
 				}
 			}

@@ -1829,7 +1829,7 @@ func (s *Service) launchStageReviewAudit(ctx context.Context, actor *Actor, p *P
 	if len(cur.Reflexion) > 0 {
 		var notes strings.Builder
 		for _, r := range cur.Reflexion {
-			if r.Kind == stages.ReflexionKindArbiterWait {
+			if stages.IsInternalReflexionKind(r.Kind) {
 				continue
 			}
 			fmt.Fprintf(&notes, "- Round %d (%s): %s\n", r.Round, kernel.FirstNonEmpty(r.Model, "reviewer"), strings.Join(r.Notes, "; "))

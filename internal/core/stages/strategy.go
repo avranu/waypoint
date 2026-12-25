@@ -246,7 +246,7 @@ func BuildStagePrompt(stage StageRun, issueKey string, totalStages int) string {
 	if stage.State == StateRevising && hasDeliverableReflexion(stage.Reflexion) {
 		b.WriteString("\n### Feedback To Resolve Before Completing\n")
 		for _, entry := range stage.Reflexion {
-			if entry.Kind == "arbiter_wait" || len(entry.Notes) == 0 {
+			if IsInternalReflexionKind(entry.Kind) || len(entry.Notes) == 0 {
 				continue
 			}
 			var header, label string

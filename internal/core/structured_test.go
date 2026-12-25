@@ -4931,6 +4931,53 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		}
 	})
 
+	t.Run("anti_self_reset_preserves_author_when_unbound_during_reviewing", func(t *testing.T) {
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+
+		// actor1 ends; actor2 takes over via FinishStructuredStage (no agent_run) -> enters StateReviewing.
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd actor1: %v", err)
+		}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Round 2 by actor2",
+		}); err != nil {
+			t.Fatalf("actor2 FinishStructuredStage: %v", err)
+		}
+		aud2ID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		// actor2 ends WHILE the stage is still in StateReviewing (clearing session_id = NULL before FailStage!).
+		if _, err := e.s.SessionHook(e.ctx, actor2, []HookEvent{hook("box", "cli-rev-2", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd actor2 during StateReviewing: %v", err)
+		}
+		// Audit finishes and fails stage at MaxRounds=2.
+		llm := &stageArbiterMockLLM{
+			served: "claude-opus-5-5",
+			answer: `{"decision":"fail","claims_verified":true,"blocking_defects_remain":true,"reason":"Still broken.","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "claude-opus-5-5")
+		aud2, _ := e.s.auditRow(e.ctx, aud2ID)
+		aud2.Model = "cursor/grok-4.7-high"
+		e.s.endAudit(e.ctx, aud2, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "a_test.go", Line: 20, Title: "Broken test"}},
+		})
+		e.s.Wait()
+		// Even though actor2 unbound during StateReviewing, anti-self-reset must still block actor2!
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err == nil {
+			t.Fatalf("actor2 unbound during StateReviewing must NOT self-reset after audit fails")
+		}
+		// A genuinely fresh third session CAN auto-recover via AgentTake.
+		sess3 := insertAgentSession(t, e, e.admin.User.ID, "cli-rev-3-fresh", "openai/gpt-5.2-codex", "gpt-5.2-codex", false)
+		actor3 := &Actor{User: e.admin.User, Agent: "openai/gpt-5.2-codex", Session: sess3}
+		if _, err := e.s.AgentTake(e.ctx, actor3, iss.Key, ""); err != nil {
+			t.Fatalf("fresh session actor3 should recover failed stage unbound during reviewing: %v", err)
+		}
+	})
+
 	t.Run("clear_carries_over_failed_stage_and_blocks_self_reset", func(t *testing.T) {
 		a, iss, actor1, _, _ := setupRevisingIssue(t)
 		e := a.env

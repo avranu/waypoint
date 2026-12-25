@@ -1229,12 +1229,13 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	}
 
 	// 2. UnbindLapsedIssueTx preserves an actively waiting or recently active session,
-	// and clears only the lapsed session when lapsedSessionID is specified.
+	// clears only the lapsed session when lapsedSessionID > 0, and uses strandedCutoff
+	// when lapsedSessionID == 0 (token/reservation claim without recorded session_id).
 	if err := st.BindSession(ctx, actor, got[0], sessWaiting, StateFailed); err != nil {
 		t.Fatalf("BindSession waiting: %v", err)
 	}
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
-		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessWaiting, now-1000, now+1000)
+		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessWaiting, now-1000, now+1000, now+1000)
 	}); err != nil {
 		t.Fatalf("UnbindLapsedIssueTx waiting: %v", err)
 	}
@@ -1247,7 +1248,7 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	}
 	// Passing a different lapsedSessionID must NOT wipe sessIdle.
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
-		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessWaiting, now-1000, now+1000)
+		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessWaiting, now-1000, now+1000, now+1000)
 	}); err != nil {
 		t.Fatalf("UnbindLapsedIssueTx other session: %v", err)
 	}
@@ -1255,9 +1256,19 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got[0].SessionID == nil || *got[0].SessionID != sessIdle {
 		t.Fatalf("UnbindLapsedIssueTx must not clear a different session %d, got %v", sessIdle, got[0].SessionID)
 	}
+	// Passing lapsedSessionID == 0 must preserve sessIdle while last_seen_at > strandedCutoff (even if past idleCutoff).
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.UnbindLapsedIssueTx(ctx, tx, issueID, 0, now-1000, now+1000, now-1000)
+	}); err != nil {
+		t.Fatalf("UnbindLapsedIssueTx sessionless within strandedIdle: %v", err)
+	}
+	got, _ = st.ListStages(ctx, issueID)
+	if got[0].SessionID == nil || *got[0].SessionID != sessIdle {
+		t.Fatalf("UnbindLapsedIssueTx(lapsedSessionID=0) must preserve session within strandedCutoff, got %v", got[0].SessionID)
+	}
 	// Passing matching lapsedSessionID once past idleCutoff clears it.
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
-		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessIdle, now-1000, now+1000)
+		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessIdle, now-1000, now+1000, now-1000)
 	}); err != nil {
 		t.Fatalf("UnbindLapsedIssueTx idle: %v", err)
 	}
