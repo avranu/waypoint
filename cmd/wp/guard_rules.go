@@ -1321,8 +1321,12 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 	if name == "" {
 		return nil
 	}
-	if g.access == nil && harness.IsApplyPatch(name) {
-		if h := g.patchHit(c, name, args); h != nil {
+	if harness.IsApplyPatch(name) {
+		if g.access != nil {
+			if h := g.accessPatchHit(c, name, args); h != nil {
+				return h
+			}
+		} else if h := g.patchHit(c, name, args); h != nil {
 			return h
 		}
 	}
@@ -2177,7 +2181,7 @@ func remoteHit(name string, args []string) *guardHit {
 		}
 	case "socat":
 		for _, a := range args {
-			if m := reSocatHost.FindStringSubmatch(a); m != nil && !localHost(m[2]) {
+			if m := reSocatHost.FindStringSubmatch(a); m != nil && !localHost(m[1]) {
 				return h(a)
 			}
 		}
@@ -2193,7 +2197,7 @@ func remoteHit(name string, args []string) *guardHit {
 	return nil
 }
 
-var reSocatHost = lazyre.New(`(?i)^(tcp|udp|sctp|openssl|ssl)[46]?(-connect)?:([^:,]+)`)
+var reSocatHost = lazyre.New(`(?i)^(?:tcp|udp|sctp|openssl|ssl)[46]?(?:-connect)?:([^:,]+)`)
 
 func localHost(h string) bool {
 	h = strings.ToLower(h)

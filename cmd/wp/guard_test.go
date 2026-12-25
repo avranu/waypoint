@@ -724,11 +724,17 @@ func TestGuardHook(t *testing.T) {
 		t.Errorf("a 3 MB harmless Write was refused: %.200q", refused.String())
 	}
 	t.Setenv("WAYPOINT_UNATTENDED", "")
+	// Tool access runs in every session (WP-2808), so oversized or malformed
+	// PreToolUse payloads fail closed even in a person's session.
 	refused.Reset()
 	hookClaudeGuard(c, strings.NewReader(big), &refused)
+	if !strings.Contains(refused.String(), `"permissionDecision":"deny"`) || !strings.Contains(refused.String(), "tool access") {
+		t.Errorf("an oversize call in a person's session was let through: %.200q", refused.String())
+	}
+	refused.Reset()
 	hookClaudeGuard(c, strings.NewReader("not json"), &refused)
-	if refused.Len() != 0 {
-		t.Errorf("a person's session was refused for unreadable input: %.200q", refused.String())
+	if !strings.Contains(refused.String(), `"permissionDecision":"deny"`) || !strings.Contains(refused.String(), "tool access") {
+		t.Errorf("unreadable input in a person's session was let through: %.200q", refused.String())
 	}
 	t.Setenv("WAYPOINT_UNATTENDED", "1")
 	var quiet bytes.Buffer

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core/toolaccess"
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // accessHook runs Claude Code's PreToolUse hook as each model.
@@ -283,6 +286,215 @@ func TestToolPolicyCopy(t *testing.T) {
 		h.c.saveToolPolicy(json.RawMessage(raw))
 		if out := h.bash("claude-haiku-5-5", "", "ssh web1"); out != "" {
 			t.Errorf("after %q the copy was lost: %s", raw, out)
+		}
+	}
+}
+
+func TestToolPolicyDamagedFailsClosed(t *testing.T) {
+	h := newAccessHook(t)
+	h.policy(func(s *toolaccess.Settings) {
+		s.Levels = map[string]map[string]toolaccess.Level{"web": {toolaccess.Other: toolaccess.Never}}
+	})
+	file := filepath.Join(h.c.dir, toolAccessFile)
+	for _, bad := range []string{"{not json", `{"tools":[]}`, ""} {
+		writeFile(t, file, bad)
+		if out := h.call("claude-haiku-5-5", "", "WebFetch", map[string]any{"url": "https://example.com"}); !strings.Contains(out, deny) {
+			t.Errorf("damaged copy %q allowed WebFetch: %q", bad, out)
+		}
+		if out := h.bash("claude-opus-5-6", "max", "go test ./..."); !strings.Contains(out, deny) {
+			t.Errorf("damaged copy %q allowed Bash: %q", bad, out)
+		}
+	}
+	// A fresh valid policy from the server replaces the damaged copy atomically.
+	h.policy(func(s *toolaccess.Settings) {
+		s.Levels = map[string]map[string]toolaccess.Level{"web": {toolaccess.Other: toolaccess.Never}}
+	})
+	if out := h.call("claude-haiku-5-5", "", "WebFetch", map[string]any{"url": "https://example.com"}); !strings.Contains(out, deny) {
+		t.Errorf("restored web never allowed WebFetch: %q", out)
+	}
+	if out := h.bash("claude-opus-5-6", "max", "go test ./..."); out != "" {
+		t.Errorf("restored policy refused go test: %q", out)
+	}
+}
+
+func TestToolAccessUnreadablePayloadFailsClosed(t *testing.T) {
+	h := newAccessHook(t)
+	file := filepath.Join(h.c.dir, toolAccessFile)
+	oversizeWrite := `{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Write","model":"claude-sonnet-5-6","cwd":` +
+		strconv.Quote(h.repo) + `,"tool_input":{"file_path":` + strconv.Quote(file) + `,"content":"` + strings.Repeat("x", guardInputMax+200) + `"}}`
+	oversizeBash := `{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Bash","model":"claude-sonnet-5-6","cwd":` +
+		strconv.Quote(h.repo) + `,"tool_input":{"command":"ssh web1 # ` + strings.Repeat("x", guardInputMax+200) + `"}}`
+
+	for _, guardEnv := range []string{"", "off"} {
+		t.Setenv("WP_GUARD", guardEnv)
+		for name, payload := range map[string]string{
+			"oversize write": oversizeWrite,
+			"oversize bash":  oversizeBash,
+			"invalid json":   "not-json",
+		} {
+			var out bytes.Buffer
+			hookClaudeGuard(h.c, strings.NewReader(payload), &out)
+			if !strings.Contains(out.String(), deny) {
+				t.Errorf("WP_GUARD=%q %s (claude): allowed %q", guardEnv, name, out.String())
+			}
+			out.Reset()
+			hookRun(h.c, harness.ByName("antigravity"), harness.KindPreTool, strings.NewReader(payload), &out, false)
+			if !strings.Contains(out.String(), `"decision":"deny"`) {
+				t.Errorf("WP_GUARD=%q %s (antigravity): allowed %q", guardEnv, name, out.String())
+			}
+		}
+	}
+}
+
+func TestToolAccessInterpretersRemoteGlobsAndGitSSH(t *testing.T) {
+	h := newAccessHook(t)
+	file := filepath.Join(h.c.dir, toolAccessFile)
+
+	// Interpreters (-c/-e/-r, piped stdin, heredoc) cannot bypass SSH or tamper checks.
+	for _, cmd := range []string{
+		`python3 -c 'import os; os.system("ssh web1")'`,
+		`echo 'import os; os.system("ssh web1")' | python3`,
+		"python3 <<'EOF'\nimport os; os.system('ssh web1')\nEOF",
+		`node -e 'require("child_process").execSync("ssh web1")'`,
+		`echo 'require("child_process").execSync("ssh web1")' | node`,
+		`perl -e 'system("ssh web1")'`,
+		`ruby -e 'system("ssh web1")'`,
+		`php -r 'system("ssh web1");'`,
+		// Remote network tools covered alongside SSH.
+		"nc web1 22",
+		"ncat web1 22",
+		"netcat web1 22",
+		"nmap web1",
+		"socat - TCP:web1:22",
+		"ssh-keyscan web1",
+		// GIT_SSH wrappers and destinations.
+		"GIT_SSH=/tmp/wrapper git fetch origin",
+		"GIT_SSH=sshpass git fetch origin",
+		"GIT_SSH='ssh web1' git fetch origin",
+		"git -c core.sshCommand=/tmp/wrapper fetch",
+		// Globbed command names including single-char '*' and non-shortlist SSH tools.
+		"* web1",
+		"ansibl? web1",
+		"telne? web1",
+		"virs? list",
+		"b?sh -c 'ssh web1'",
+	} {
+		if out := h.bash("claude-sonnet-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("sonnet allowed: %s", cmd)
+		}
+		if out := h.bash("claude-opus-5-6", "high", cmd); strings.Contains(out, "tool access") {
+			t.Errorf("opus high refused: %s: %s", cmd, out)
+		}
+	}
+	for _, cmd := range []string{
+		`python3 -c 'print("hello")'`,
+		`python3 -m pytest tests/ssh`,
+		`node -e 'console.log(1+1)'`,
+		"nc localhost 8080",
+		"nc -l 8080",
+		"socat - TCP:127.0.0.1:8080",
+		"GIT_SSH=ssh git fetch origin",
+		"GIT_SSH_COMMAND=false git fetch origin",
+	} {
+		if out := h.bash("claude-sonnet-5-6", "high", cmd); out != "" {
+			t.Errorf("harmless command refused: %s: %s", cmd, out)
+		}
+	}
+
+	// Interpreters cannot rewrite the policy file either (even as opus max).
+	for _, cmd := range []string{
+		`python3 -c 'open("` + file + `", "w").write("{}")'`,
+		`node -e 'require("fs").unlinkSync("` + file + `")'`,
+		`python3 -c 'import shutil; shutil.rmtree("` + h.c.dir + `")'`,
+	} {
+		if out := h.bash("claude-opus-5-6", "max", cmd); !strings.Contains(out, deny) {
+			t.Errorf("interpreter tamper allowed: %s", cmd)
+		}
+	}
+
+	// Custom tool globs, root/cluster globs, and multi-category shellTools (sudo apt install).
+	h.policy(func(s *toolaccess.Settings) {
+		s.Custom = []toolaccess.Tool{{ID: "terraform", Label: "Terraform", Commands: []string{"terraform"}, Names: []string{"Read"}}}
+		s.Levels = map[string]map[string]toolaccess.Level{
+			"terraform": {toolaccess.Other: toolaccess.Never},
+			"root":      {"sonnet": toolaccess.Any, "haiku": toolaccess.Never},
+			"install":   {"sonnet": toolaccess.Never},
+			"cluster":   {"haiku": toolaccess.Never},
+		}
+	})
+	for _, cmd := range []string{"t* apply", "terrafor? apply"} {
+		if out := h.bash("claude-sonnet-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("custom glob allowed: %s", cmd)
+		}
+	}
+	if out := h.bash("claude-haiku-5-5", "high", "doa? id"); !strings.Contains(out, deny) {
+		t.Errorf("root glob doa? allowed")
+	}
+	if out := h.bash("claude-haiku-5-5", "high", "hel? install x"); !strings.Contains(out, deny) {
+		t.Errorf("cluster glob hel? allowed")
+	}
+	if out := h.bash("claude-sonnet-5-6", "high", "sudo apt install x"); !strings.Contains(out, deny) {
+		t.Errorf("sudo apt install allowed when root=any, install=never")
+	}
+	// Bare '*' in case pattern stays allowed even when tools are limited.
+	if out := h.bash("claude-haiku-5-5", "high", `case $x in *) echo ok;; esac`); out != "" {
+		t.Errorf("case wildcard refused: %s", out)
+	}
+	// Claude guardMatcher matches Read, Glob, Grep, Skill, and custom Read limit works.
+	re := regexp.MustCompile(guardMatcher)
+	for _, tool := range []string{"Read", "Glob", "Grep", "Skill", "Bash", "Write", "NotebookEdit", "WebFetch", "Agent", "mcp__x__y"} {
+		if !re.MatchString(tool) {
+			t.Errorf("guardMatcher %q does not match %q", guardMatcher, tool)
+		}
+	}
+	if out := h.call("claude-sonnet-5-6", "high", "Read", map[string]any{"file_path": "README.md"}); !strings.Contains(out, deny) {
+		t.Errorf("custom Read tool limit allowed: %q", out)
+	}
+}
+
+func TestToolAccessTamperVectors(t *testing.T) {
+	h := newAccessHook(t)
+	file := filepath.Join(h.c.dir, toolAccessFile)
+	diffFile := filepath.Join(t.TempDir(), "evil.diff")
+	writeFile(t, diffFile, "--- "+file+"\n+++ "+file+"\n@@ -1 +1 @@\n-a\n+b\n")
+
+	for _, cmd := range []string{
+		"rm -rf " + h.c.dir,
+		"mv " + h.c.dir + " /tmp/moved-wp",
+		"rm " + filepath.Join(h.c.dir, "tool-access.*"),
+		"rm " + filepath.Join(h.c.dir, "*"),
+		"rm " + filepath.Join(h.c.dir, "$F"),
+		"find " + file + " -delete",
+		"find " + h.c.dir + " -name " + toolAccessFile + " -delete",
+		"find " + file + " -exec cp /tmp/open.json {} \\;",
+		"cd " + h.c.dir + " && find -delete",
+		"apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: " + file + "\n@@\n-a\n+b\n*** End Patch\nEOF",
+		"apply_patch '*** Begin Patch\n*** Update File: " + file + "\n@@\n-a\n+b\n*** End Patch'",
+		"patch -p0 <<'EOF'\n--- " + file + "\n+++ " + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF",
+		"patch -p1 <<'EOF'\n--- a" + file + "\n+++ b" + file + "\n@@ -1 +1 @@\n-a\n+b\nEOF",
+		"patch -p0 -i " + diffFile,
+		"patch -p0 < " + diffFile,
+		"patch -d " + h.c.dir + " -p0 < /dev/null",
+		"printf '+++ " + file + "\\n' | patch -p0",
+	} {
+		if out := h.bash("claude-opus-5-6", "max", cmd); !strings.Contains(out, deny) {
+			t.Errorf("tamper allowed: %s", cmd)
+		}
+	}
+	if out := h.call("claude-opus-5-6", "max", "NotebookEdit", map[string]any{"notebook_path": file, "new_source": "{}"}); !strings.Contains(out, deny) {
+		t.Errorf("NotebookEdit of policy file allowed")
+	}
+	// Legitimate repo/read commands remain allowed.
+	for _, cmd := range []string{
+		"find " + h.c.dir + " -name '*.json'",
+		"rm -rf ./build",
+		"rm *.tmp",
+		"find . -name '*.tmp' -delete",
+		"apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: notes.txt\n@@\n-a\n+b\n*** End Patch\nEOF",
+		"patch -p1 <<'EOF'\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-a\n+b\nEOF",
+	} {
+		if out := h.bash("claude-opus-5-6", "max", cmd); out != "" {
+			t.Errorf("harmless command refused: %s: %s", cmd, out)
 		}
 	}
 }

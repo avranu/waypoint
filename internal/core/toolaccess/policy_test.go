@@ -1,8 +1,14 @@
 package toolaccess
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/db"
 )
 
 func level(l Level) *Level { return &l }
@@ -100,5 +106,88 @@ func TestApply(t *testing.T) {
 	must(Change{Tool: "AWS storage", Remove: true})
 	if len(s.Custom) != 0 || len(s.Levels) != 0 {
 		t.Errorf("left behind: %+v", s)
+	}
+}
+
+func TestApplyBoundsAndReplace(t *testing.T) {
+	var s Settings
+	// Text length bounds (maxText = 80).
+	long := strings.Repeat("a", maxText+1)
+	if err := apply(&s, Change{Tool: long, Add: []string{"terraform"}}); err == nil {
+		t.Error("expected error for tool label > maxText")
+	}
+	if err := apply(&s, Change{Tool: "Custom", Add: []string{long}}); err == nil {
+		t.Error("expected error for match > maxText")
+	}
+	if err := apply(&s, Change{Tool: "ssh", Model: long, Level: level(Any)}); err == nil {
+		t.Error("expected error for model > maxText")
+	}
+
+	// Match count bound (maxMatches = 30).
+	tooManyMatches := make([]string, maxMatches+1)
+	for i := range tooManyMatches {
+		tooManyMatches[i] = fmt.Sprintf("cmd%d", i)
+	}
+	if err := apply(&s, Change{Tool: "Many", Add: tooManyMatches}); err == nil {
+		t.Error("expected error for matches > maxMatches")
+	}
+
+	// Model count bound (maxModels = 60).
+	for i := range maxModels {
+		if err := apply(&s, Change{Tool: "ssh", Model: fmt.Sprintf("model%d", i), Level: level(Any)}); err != nil {
+			t.Fatalf("model %d: %v", i, err)
+		}
+	}
+	if err := apply(&s, Change{Tool: "ssh", Model: "model-overflow", Level: level(Any)}); err == nil {
+		t.Error("expected error for models > maxModels")
+	}
+
+	// Custom tool count bound (maxCustom = 30) and in-place replace branch.
+	for i := range maxCustom {
+		if err := apply(&s, Change{Tool: fmt.Sprintf("Tool %d", i), Add: []string{fmt.Sprintf("bin%d", i)}}); err != nil {
+			t.Fatalf("custom %d: %v", i, err)
+		}
+	}
+	if err := apply(&s, Change{Tool: "Tool overflow", Add: []string{"bin-overflow"}}); err == nil {
+		t.Error("expected error for custom tools > maxCustom")
+	}
+	// Replacing an existing custom tool at the cap updates it in place.
+	if err := apply(&s, Change{Tool: "Tool 0", Add: []string{"bin0-new", "mcp__new__*"}}); err != nil {
+		t.Fatalf("replace existing custom tool at cap: %v", err)
+	}
+	if len(s.Custom) != maxCustom {
+		t.Fatalf("len(Custom) = %d, want %d", len(s.Custom), maxCustom)
+	}
+	if got := s.Custom[0].Covers; got != "bin0-new, mcp__new__*" {
+		t.Errorf("replaced Covers = %q, want %q", got, "bin0-new, mcp__new__*")
+	}
+
+	// Serialized resolved policy at max bounds stays small for per-call hook reads.
+	raw, err := json.Marshal(Resolve(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > 128<<10 {
+		t.Errorf("max-bounds policy JSON unexpectedly large: %d bytes", len(raw))
+	}
+}
+
+func TestStoreCorruptSettingsReturnsError(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	k := &kernel.Kernel{DB: d}
+	st := NewStore(k)
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'alice', 'alice@example.com', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO tool_access_settings(user_id, settings, updated_at) VALUES (1, '{not-json', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Policy(ctx, 1); err == nil {
+		t.Error("expected error for corrupt tool_access_settings JSON")
 	}
 }

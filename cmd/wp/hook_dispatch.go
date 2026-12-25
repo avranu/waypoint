@@ -490,7 +490,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// PreToolUse matches "*" on Antigravity so read-only jobs reach every
 		// tool; in normal sessions, unwatched tools fast-path to silence.
 		watched := preToolWatched(in.ToolName)
-		if in.ToolName == "" || !watched && !(&toolAccess{policy: c.toolPolicy()}).watches(in.ToolName) {
+		if in.ToolName == "" || !watched && !c.toolAccessFor(in).watches(in.ToolName) {
 			writeAdapterReply(stdout, adapter, rep)
 			return
 		}

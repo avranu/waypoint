@@ -554,7 +554,9 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 	if !strings.Contains(badOut.String(), `"decision":"deny"`) {
 		t.Errorf("unreadable unattended Antigravity PreTool output = %q, want deny", badOut.String())
 	}
-	// Clean config dir (guard inactive): unreadable PreToolUse emits {"decision":"allow"}, never {}.
+	// Clean config dir (guard inactive): unreadable PreToolUse still fails
+	// closed for tool access (WP-2808) with valid contract JSON, while a
+	// normal allowed PreToolUse emits {"decision":"allow"}, never {}.
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
 	cQuiet, err := newCLI(io.Discard, io.Discard)
 	if err != nil {
@@ -562,8 +564,13 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 	}
 	badOut.Reset()
 	hookRun(cQuiet, agy, harness.KindPreTool, strings.NewReader("not-json"), &badOut, true)
+	if !strings.Contains(badOut.String(), `"decision":"deny"`) {
+		t.Errorf("unreadable inactive-guard Antigravity PreTool output = %q, want deny", badOut.String())
+	}
+	badOut.Reset()
+	hookRun(cQuiet, agy, harness.KindPreTool, strings.NewReader(`{"conversationId":"q1","cwd":`+fmt.Sprintf("%q", repo)+`,"hookEventName":"PreToolUse","toolCall":{"id":"t1","name":"view_file","args":{"AbsolutePath":"x"}}}`), &badOut, true)
 	if strings.TrimSpace(badOut.String()) != `{"decision":"allow"}` {
-		t.Errorf("unreadable inactive-guard Antigravity PreTool output = %q, want {\"decision\":\"allow\"}", badOut.String())
+		t.Errorf("allowed inactive-guard Antigravity PreTool output = %q, want {\"decision\":\"allow\"}", badOut.String())
 	}
 	// Read-only runner jobs fail closed on unreadable PreToolUse.
 	t.Setenv(runnerReadOnlyEnv, "1")
@@ -589,20 +596,27 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 	if strings.TrimSpace(badOut.String()) != `{"decision":"allow"}` {
 		t.Errorf("legacy hookAntigravitySync output = %q, want {\"decision\":\"allow\"}", badOut.String())
 	}
-	// Regression check: unreadable PreToolUse on Claude, Gemini CLI, and Codex
-	// keeps their adapter contracts (empty for Claude/Codex, {} for Gemini).
+	// Regression check: unreadable PreToolUse fails closed across Claude,
+	// Gemini CLI, and Codex, while an allowed call keeps their empty/allow contracts.
 	for _, tc := range []struct {
-		name string
-		want string
+		name      string
+		wantDeny  string
+		allowIn   string
+		wantAllow string
 	}{
-		{"claude", ""},
-		{"codex", ""},
-		{"gemini-cli", "{}"},
+		{"claude", `"permissionDecision":"deny"`, `{"session_id":"q1","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"x"}}`, ""},
+		{"codex", `"permissionDecision":"deny"`, `{"session_id":"q1","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"x"}}`, ""},
+		{"gemini-cli", `"decision":"deny"`, `{"session_id":"q1","hook_event_name":"BeforeTool","tool_name":"read_file","tool_input":{"path":"x"}}`, "{}"},
 	} {
 		badOut.Reset()
 		hookRun(cQuiet, harness.ByName(tc.name), harness.KindPreTool, strings.NewReader("not-json"), &badOut, true)
-		if got := strings.TrimSpace(badOut.String()); got != tc.want {
-			t.Errorf("unreadable %s PreTool output = %q, want %q", tc.name, got, tc.want)
+		if !strings.Contains(badOut.String(), tc.wantDeny) {
+			t.Errorf("unreadable %s PreTool output = %q, want %s", tc.name, badOut.String(), tc.wantDeny)
+		}
+		badOut.Reset()
+		hookRun(cQuiet, harness.ByName(tc.name), harness.KindPreTool, strings.NewReader(tc.allowIn), &badOut, true)
+		if got := strings.TrimSpace(badOut.String()); got != tc.wantAllow {
+			t.Errorf("allowed %s PreTool output = %q, want %q", tc.name, got, tc.wantAllow)
 		}
 	}
 

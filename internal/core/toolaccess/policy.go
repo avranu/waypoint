@@ -86,7 +86,7 @@ var Models = []string{"fable", "opus", "sonnet", "haiku", "neon", "gemini", "gpt
 // limited until a person says otherwise: it needs a strong model that is
 // thinking. Everything else is as it was without a policy.
 var builtin = []Tool{
-	{ID: SSH, Label: "SSH and other machines", Covers: "ssh, scp, sftp, rsync to another machine, mosh, telnet, ansible, virsh",
+	{ID: SSH, Label: "SSH and other machines", Covers: "ssh, scp, sftp, rsync to another machine, mosh, telnet, nc, socat, nmap, ssh-keyscan, ansible, virsh",
 		Unattended: true, autopilot: true,
 		levels: map[string]Level{"fable": "high", "opus": "high", "neon": "medium", "deepseek": Never, Other: Never}},
 	{ID: Cluster, Label: "Clusters and remote containers", Covers: "kubectl, helm, k9s, talosctl, Docker or Podman on another host"},

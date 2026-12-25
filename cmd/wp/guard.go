@@ -360,28 +360,35 @@ func evalHookGuard(c *cli, in hookEventInput) (harness.Reply, func()) {
 }
 
 // evalGuardUnreadable returns a refusal Reply and postWrite callback when a
-// PreToolUse payload could not be decoded and an unattended session is active.
+// PreToolUse payload could not be decoded. Tool access runs in every session
+// regardless of WP_GUARD (WP-2808), so unreadable or oversized calls always
+// fail closed.
 func (c *cli) evalGuardUnreadable(why error) (harness.Reply, func()) {
 	mode := guardMode()
-	if mode == "off" {
-		return harness.Reply{}, nil
+	active := false
+	if mode != "off" {
+		active = c.guardActive("")
+		for id := range c.state.Unattended {
+			active = active || c.state.autopilotDriven(id)
+		}
 	}
-	active := c.guardActive("")
-	for id := range c.state.Unattended {
-		active = active || c.state.autopilotDriven(id)
-	}
-	if !active {
-		return harness.Reply{}, nil
-	}
-	h := hit(ruleGuard, "a call the guard can't read ("+why.Error()+")", "")
-	post := func() {
-		c.logGuard(hookEventInput{}, mode, h, hookCountWait(hookGuardTimeout))
-		c.countNudge("guard_unreadable", hookCountWait(hookGuardTimeout))
-	}
-	if mode == "deny" {
+	if active && mode == "deny" {
+		h := hit(ruleGuard, "a call the guard can't read ("+why.Error()+")", "")
+		post := func() {
+			c.logGuard(hookEventInput{}, mode, h, hookCountWait(hookGuardTimeout))
+			c.countNudge("guard_unreadable", hookCountWait(hookGuardTimeout))
+		}
 		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: h.message()}, post
 	}
-	return harness.Reply{Event: harness.EventPreToolUse, Context: h.message()}, post
+	h := hit(ruleAccess, "a call tool access can't read ("+why.Error()+")", "")
+	h.text = fmt.Sprintf("Waypoint tool access: this call couldn't be read (%s), so Waypoint couldn't verify tool access.", why.Error())
+	post := func() {
+		c.logGuard(hookEventInput{}, "deny", h, hookCountWait(hookGuardTimeout))
+		if active {
+			c.countNudge("guard_unreadable", hookCountWait(hookGuardTimeout))
+		}
+	}
+	return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: h.message()}, post
 }
 
 // hookClaudeGuard handles one PreToolUse event; never fails. First the

@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -27,12 +30,29 @@ import (
 // defaults do.
 const toolAccessFile = "tool-access.json"
 
-func (c *cli) toolPolicy() toolaccess.Policy {
-	var p toolaccess.Policy
-	if c.dir != "" && readJSON(filepath.Join(c.dir, toolAccessFile), &p) == nil && len(p.Tools) > 0 {
-		return p
+// loadToolPolicy reads this machine's copy of the policy. Before the first
+// sync (file absent), Waypoint's built-in defaults apply. If the copy exists
+// but cannot be read, isn't valid JSON, or has no tools, it returns an error
+// so hooks fail closed instead of silently reopening tightened tools.
+func (c *cli) loadToolPolicy() (toolaccess.Policy, error) {
+	if c.dir == "" {
+		return toolaccess.Resolve(toolaccess.Settings{}), nil
 	}
-	return toolaccess.Resolve(toolaccess.Settings{})
+	b, err := os.ReadFile(filepath.Join(c.dir, toolAccessFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return toolaccess.Resolve(toolaccess.Settings{}), nil
+	}
+	if err != nil {
+		return toolaccess.Policy{}, fmt.Errorf("cannot read %s: %w", toolAccessFile, err)
+	}
+	var p toolaccess.Policy
+	if err := json.Unmarshal(b, &p); err != nil {
+		return toolaccess.Policy{}, fmt.Errorf("%s is not valid JSON: %w", toolAccessFile, err)
+	}
+	if len(p.Tools) == 0 {
+		return toolaccess.Policy{}, fmt.Errorf("%s has no tools", toolAccessFile)
+	}
+	return p, nil
 }
 
 // saveToolPolicy keeps the policy the server sent. Absent or null leaves the
@@ -66,9 +86,10 @@ func sameJSON(raw json.RawMessage, p toolaccess.Policy) bool {
 
 // toolAccess judges one session's calls.
 type toolAccess struct {
-	policy toolaccess.Policy
-	file   string // this machine's copy of it
-	caller func() (model, effort string)
+	policy    toolaccess.Policy
+	policyErr error
+	file      string // this machine's copy of it
+	caller    func() (model, effort string)
 }
 
 func (c *cli) toolAccessFor(in hookEventInput) *toolAccess {
@@ -76,7 +97,8 @@ func (c *cli) toolAccessFor(in hookEventInput) *toolAccess {
 	if c.dir != "" {
 		file = filepath.Join(c.dir, toolAccessFile)
 	}
-	return &toolAccess{policy: c.toolPolicy(), file: file, caller: sync.OnceValues(func() (string, string) { return c.callingModel(in) })}
+	p, err := c.loadToolPolicy()
+	return &toolAccess{policy: p, policyErr: err, file: file, caller: sync.OnceValues(func() (string, string) { return c.callingModel(in) })}
 }
 
 // callingModel is the model and effort making this call. Claude Code says
@@ -160,7 +182,7 @@ func accessRefusal(t *toolaccess.ToolPolicy, d toolaccess.Decision, model, what 
 
 // watches: a call to this tool of the agent's own can be refused.
 func (a *toolAccess) watches(name string) bool {
-	return slices.ContainsFunc(a.policy.ByName(name), (*toolaccess.ToolPolicy).Limited)
+	return a.policyErr != nil || slices.ContainsFunc(a.policy.ByName(name), (*toolaccess.ToolPolicy).Limited)
 }
 
 // evalToolAccess refuses a call its model may not make.
@@ -175,32 +197,48 @@ func evalToolAccess(c *cli, in hookEventInput) (harness.Reply, func(), bool) {
 
 func (c *cli) toolAccessHit(in hookEventInput) *guardHit {
 	a := c.toolAccessFor(in)
+	if a.policyErr != nil {
+		h := hit(ruleAccess, "unreadable tool-access policy", a.file)
+		h.text = fmt.Sprintf("Waypoint tool access: this machine's policy copy (`%s`) is unreadable or damaged (%s), so tool calls are refused until it is restored. Run `wp tool-access show` in your terminal to refresh it.", toolAccessFile, a.policyErr)
+		return h
+	}
 	for _, t := range a.policy.ByName(in.ToolName) {
 		if h := a.use(t, in.ToolName); h != nil {
 			return h
 		}
 	}
 	switch in.ToolName {
-	case harness.ToolWrite, harness.ToolEdit, harness.ToolMultiEdit:
+	case harness.ToolWrite, harness.ToolEdit, harness.ToolMultiEdit, harness.ToolNotebookEdit:
 		var ti struct {
-			FilePath  string   `json:"file_path"`
-			FilePaths []string `json:"file_paths"`
+			FilePath     string   `json:"file_path"`
+			FilePaths    []string `json:"file_paths"`
+			NotebookPath string   `json:"notebook_path"`
 		}
 		_ = json.Unmarshal(in.ToolInput, &ti)
-		for _, p := range append(ti.FilePaths, ti.FilePath) {
-			if c.dir != "" && path.Base(p) == toolAccessFile && sameFilePath(filepath.Dir(p), c.dir) {
+		g := c.newGuard(in)
+		g.access = a
+		for _, p := range append(ti.FilePaths, ti.FilePath, ti.NotebookPath) {
+			if p != "" && g.isPolicyPath(p) {
 				return accessTamper(p)
 			}
 		}
 	case harness.ToolBash, harness.ToolMonitor:
 		var ti struct {
 			Command string `json:"command"`
+			Cwd     string `json:"cwd"`
 		}
 		err := json.Unmarshal(in.ToolInput, &ti)
 		g := c.newGuard(in)
 		g.access = a
 		if err != nil {
 			return g.crudeAccess(string(in.ToolInput))
+		}
+		if ti.Cwd != "" {
+			if p := g.site.resolve(g.dir, ti.Cwd); p != "" {
+				g.dir = p
+			} else {
+				g.lost = true
+			}
 		}
 		h := g.bashHit(ti.Command)
 		if h != nil && h.rule != ruleAccess || h == nil && g.accessLost {
@@ -211,8 +249,6 @@ func (c *cli) toolAccessHit(in hookEventInput) *guardHit {
 	}
 	return nil
 }
-
-func sameFilePath(a, b string) bool { return realPath(a) == realPath(b) }
 
 func accessTamper(what string) *guardHit {
 	h := hit(ruleAccess, "changing tool access", what)
@@ -255,6 +291,9 @@ func (g *guard) crudeAccess(text string) *guardHit {
 	text = strings.ReplaceAll(text, ":-", " ") // ${SSH:-ssh}
 	words := reCrudeWord.FindAllString(text, -1)
 	for i, w := range words {
+		if g.isPolicyTarget(w, false) || g.isExactPolicyDir(w) {
+			return accessTamper(w)
+		}
 		if h := g.accessHit(path.Base(w), words[i+1:min(len(words), i+20)]); h != nil {
 			return h
 		}
@@ -341,7 +380,7 @@ func (g *guard) carried(k carrier, args []string, depth int) *guardHit {
 // accessSimple is what simple does first when judging tool access.
 func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int) *guardHit {
 	for _, r := range c.Redirs {
-		if g.isPolicyFile(r) {
+		if g.isPolicyTarget(r, false) {
 			return accessTamper("> " + r)
 		}
 	}
@@ -378,11 +417,30 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 		}
 	case "git":
 		return g.gitRuns(args, depth)
+	case "patch":
+		if h := g.accessGNUPatchHit(c, args); h != nil {
+			return h
+		}
 	case "parallel":
 		g.accessLost = g.accessLost || stdin
 	}
-	if shellNames[name] && (stdin && readsStdinAsCode(name, args) || len(args) > 0 && strings.Contains(args[0], subPlaceholder)) {
-		g.accessLost = true // a script that isn't in the command as one
+	if isCodeInterpreter(name) {
+		if (stdin || c.Heredoc != "") && readsStdinAsCode(name, args) {
+			g.accessLost = true // a script that isn't in the command as one
+			if c.Heredoc != "" {
+				if h := g.crudeAccess(c.Heredoc); h != nil {
+					return h
+				}
+			}
+		}
+		if len(args) > 0 && strings.Contains(args[0], subPlaceholder) {
+			g.accessLost = true
+		}
+		for _, code := range inlineCodeArgs(name, args) {
+			if h := g.crudeAccess(code); h != nil {
+				return h
+			}
+		}
 	}
 	if k, ok := carriers[name]; ok {
 		return g.carried(k, args, depth)
@@ -390,12 +448,61 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 	return nil
 }
 
+// isCodeInterpreter reports whether name is a shell or scripting interpreter
+// that executes code from stdin or inline flags.
+func isCodeInterpreter(name string) bool {
+	return shellNames[name] || rePython.MatchString(name) ||
+		name == "node" || name == "deno" || name == "perl" || name == "ruby" || name == "php"
+}
+
+// inlineCodeArgs extracts code strings passed inline to scripting interpreters
+// (e.g. python -c, node -e/-p/--eval/--print, perl -e/-E, ruby -e, php -r, deno eval).
+func inlineCodeArgs(name string, args []string) []string {
+	var out []string
+	switch {
+	case rePython.MatchString(name):
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" || !strings.HasPrefix(a, "-") || a == "-" {
+				break
+			}
+			if a == "-c" && i+1 < len(args) {
+				return append(out, args[i+1])
+			}
+			if strings.HasPrefix(a, "-c") && len(a) > 2 {
+				return append(out, a[2:])
+			}
+			if a == "-m" {
+				break
+			}
+		}
+	case name == "node":
+		sc := scanArgs(args, "ep", "--eval", "--print")
+		out = append(out, sc.values("-e", "-p", "--eval", "--print")...)
+	case name == "deno":
+		sc := scanArgs(args, "")
+		if len(sc.pos) >= 2 && sc.pos[0] == "eval" {
+			out = append(out, sc.pos[1])
+		}
+	case name == "perl":
+		sc := scanArgs(args, "eE")
+		out = append(out, sc.values("-e", "-E")...)
+	case name == "ruby":
+		sc := scanArgs(args, "e")
+		out = append(out, sc.values("-e")...)
+	case name == "php":
+		sc := scanArgs(args, "r")
+		out = append(out, sc.values("-r")...)
+	}
+	return out
+}
+
 // accessNamed judges a command whose name the shell makes up: S=ssh; $S host.
 // done: name is no name to judge as it stands. One that can't be worked out
 // has the whole command judged by its words.
 func (g *guard) accessNamed(name string, args []string, depth int) (h *guardHit, done bool) {
 	switch {
-	case name == "[" || name == "[[" || len(name) == 1:
+	case name == "[" || name == "[[":
 		return nil, false
 	case strings.ContainsAny(name, "$`"):
 		exps := g.expandPaths(name, false)
@@ -417,15 +524,102 @@ func (g *guard) accessNamed(name string, args []string, depth int) (h *guardHit,
 		g.accessLost = true
 		return nil, true
 	case strings.ContainsAny(name, "*?["):
-		for _, known := range []string{"ssh", "scp", "sftp", "rsync", "mosh", "kubectl", "sudo", "curl", "wget"} {
-			if ok, _ := path.Match(name, known); ok && strings.Trim(name, "*") != "" {
-				if h := g.accessHit(known, args); h != nil {
+		// Bare "*" with no arguments is a case-arm default pattern (`*) ... ;;`).
+		if strings.Trim(name, "*") == "" && len(args) == 0 && !g.fed {
+			return nil, false
+		}
+		for _, cand := range g.accessGlobCandidates() {
+			if ok, _ := path.Match(name, cand); ok {
+				if h := g.accessHit(cand, args); h != nil {
 					return h, true
 				}
 			}
 		}
+		for _, cand := range globIndirectCommands {
+			if ok, _ := path.Match(name, cand); ok {
+				g.accessLost = true
+				break
+			}
+		}
 	}
 	return nil, false
+}
+
+// builtinAccessCommands lists the command names covered by Waypoint's built-in
+// tools (derived alongside sshPrograms/sshSubcommands/shellTools), used when
+// matching globbed command names instead of a narrow hardcoded shortlist.
+var builtinAccessCommands = func() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(names ...string) {
+		for _, n := range names {
+			if !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	add("ssh", "scp", "rsync", "telnet", "nc", "ncat", "netcat", "nmap", "socat")
+	for k := range sshPrograms {
+		add(k)
+	}
+	for k := range sshSubcommands {
+		add(k)
+	}
+	add("kubectl", "helm", "k9s", "talosctl", "docker", "podman", "docker-compose")
+	add("sudo", "su", "doas", "pkexec", "run0", "sudoedit")
+	add("curl", "wget", "fetch", "aria2c", "http", "https", "xh", "lftp")
+	add("apt", "apt-get", "aptitude", "dnf", "dnf5", "microdnf", "yum", "zypper", "brew", "snap", "flatpak", "port",
+		"dpkg", "rpm", "apk", "pacman", "yay", "paru", "nix-env", "nix", "pipx", "uvx", "bunx", "uv", "poetry", "pdm", "rye",
+		"conda", "mamba", "micromamba", "npm", "pnpm", "yarn", "bun", "npx", "go", "cargo", "gem", "composer", "bundle", "pip", "pip3")
+	add("claude", "codex", "cursor-agent", "gemini", "aider", "goose", "opencode")
+	return out
+}()
+
+// globIndirectCommands are shells, interpreters, carriers, and file mutators:
+// a globbed command name matching any of these falls back to crudeAccess.
+var globIndirectCommands = func() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(names ...string) {
+		for _, n := range names {
+			if !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	for k := range shellNames {
+		add(k)
+	}
+	for k := range carriers {
+		add(k)
+	}
+	add("python", "python3", "node", "deno", "perl", "ruby", "php", "eval", "exec", "env", "xargs", "find",
+		"rm", "rmdir", "mv", "cp", "sed", "tee", "patch", "apply_patch")
+	return out
+}()
+
+func (g *guard) accessGlobCandidates() []string {
+	out := builtinAccessCommands
+	if g.access == nil {
+		return out
+	}
+	var extra []string
+	for _, t := range g.access.policy.Tools {
+		for _, cmd := range t.Commands {
+			if f := strings.Fields(cmd); len(f) > 0 {
+				extra = append(extra, f[0])
+			}
+		}
+	}
+	if len(extra) == 0 {
+		return out
+	}
+	combined := make([]string, 0, len(out)+len(extra))
+	combined = append(combined, out...)
+	combined = append(combined, extra...)
+	return combined
 }
 
 // gitRuns judges the commands git is given to run: a ! alias, submodule
@@ -462,16 +656,29 @@ func (g *guard) gitRuns(args []string, depth int) *guardHit {
 	return nil
 }
 
-// connectsWith judges the command git or rsync connects with. ssh with only
-// options is how they do that; ssh to a machine named there is a command run.
+// connectsWith judges the command git or rsync connects with. Plain ssh with
+// only options (or false/true) is how git configures its transport; ssh to a
+// machine named there, or a wrapper/other program, is judged as SSH.
 func (g *guard) connectsWith(script string, depth int) *guardHit {
+	if strings.TrimSpace(script) == "" {
+		return nil
+	}
 	cmds := parseShell(script)
-	if len(cmds) == 1 && len(cmds[0].Subs) == 0 && len(cmds[0].Words) > 0 && path.Base(cmds[0].Words[0]) == "ssh" {
-		if at, _, _ := sshDestination(cmds[0].Words[1:]); at < 0 {
+	if len(cmds) == 1 && len(cmds[0].Subs) == 0 && len(cmds[0].Words) > 0 {
+		base := path.Base(cmds[0].Words[0])
+		if base == "false" || base == "true" {
 			return nil
 		}
+		if base == "ssh" {
+			if at, _, _ := sshDestination(cmds[0].Words[1:]); at < 0 {
+				return nil
+			}
+		}
 	}
-	return g.child(cmds, depth+1)
+	if h := g.child(cmds, depth+1); h != nil {
+		return h
+	}
+	return g.access.use(g.access.policy.Tool(toolaccess.SSH), script)
 }
 
 // accessAssign judges NAME=value: some variables make a program reach out.
@@ -481,25 +688,345 @@ func (g *guard) accessAssign(name, val string) *guardHit {
 		if val != "" && !strings.HasPrefix(val, "unix://") {
 			return g.accessHit("docker", []string{"--host", val})
 		}
-	case "GIT_SSH_COMMAND", "RSYNC_RSH":
+	case "GIT_SSH", "GIT_SSH_COMMAND", "RSYNC_RSH":
 		return g.connectsWith(val, 0)
 	}
 	return nil
 }
 
-// isPolicyFile: raw is, or can't be told not to be, this machine's copy of
-// the policy.
-func (g *guard) isPolicyFile(raw string) bool {
-	if path.Base(raw) != toolAccessFile || g.access.file == "" {
+func (g *guard) policyReal() string {
+	if g.access == nil || g.access.file == "" {
+		return ""
+	}
+	return realPath(g.access.file)
+}
+
+// isPolicyPath reports whether a literal file-tool or patch path resolves to
+// this machine's tool-access policy file.
+func (g *guard) isPolicyPath(raw string) bool {
+	policy := g.policyReal()
+	if policy == "" || raw == "" {
 		return false
 	}
-	p := g.resolve(g.dir, raw)
-	return p == "" || g.lost && !path.IsAbs(raw) || p == realPath(g.access.file)
+	if !path.IsAbs(raw) && !strings.HasPrefix(raw, "~") && g.lost {
+		return path.Base(raw) == toolAccessFile
+	}
+	if p := g.site.resolveLiteral(g.dir, raw); p != "" && realPath(p) == policy {
+		return true
+	}
+	if exp, ok := g.site.expandHomePrefix(raw); ok {
+		if p := g.site.resolveLiteral(g.dir, exp); p != "" && realPath(p) == policy {
+			return true
+		}
+	}
+	return false
+}
+
+// isExactPolicyDir reports whether raw resolves specifically to the directory
+// holding tool-access.json (used in crudeAccess for inline scripts like rmtree).
+func (g *guard) isExactPolicyDir(raw string) bool {
+	policy := g.policyReal()
+	if policy == "" || raw == "" {
+		return false
+	}
+	policyDir := filepath.Dir(policy)
+	if p := g.site.resolveLiteral(g.dir, raw); p != "" && realPath(p) == policyDir {
+		return true
+	}
+	if exp, ok := g.site.expandHomePrefix(raw); ok {
+		if p := g.site.resolveLiteral(g.dir, exp); p != "" && realPath(p) == policyDir {
+			return true
+		}
+	}
+	return false
+}
+
+// isPolicyTarget reports whether a shell path operand (which may contain
+// variables, globs, or parent directories when recursive is true) could touch
+// this machine's tool-access policy file.
+func (g *guard) isPolicyTarget(raw string, recursive bool) bool {
+	policy := g.policyReal()
+	if policy == "" || raw == "" {
+		return false
+	}
+	policyDir := filepath.Dir(policy)
+	exps := g.expandPaths(raw, false)
+	if len(exps) == 0 {
+		exps = []string{raw}
+	}
+	for _, exp := range exps {
+		if h, ok := g.site.expandHomePrefix(exp); ok {
+			exp = h
+		}
+		if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) {
+			slash := filepath.ToSlash(exp)
+			firstSeg, _, _ := strings.Cut(strings.TrimPrefix(slash, "/"), "/")
+			base := path.Base(slash)
+			if !strings.HasPrefix(slash, "/") && (strings.Contains(firstSeg, "$") || strings.Contains(firstSeg, subPlaceholder)) {
+				if base == toolAccessFile || globMatchesName(base, toolAccessFile) {
+					return true
+				}
+				continue
+			}
+			if dir := concreteDirPrefix(g.dir, exp); dir != "" {
+				if dir == policyDir {
+					return true
+				}
+				if within(dir, policy) && (recursive || base == toolAccessFile || globMatchesName(base, toolAccessFile)) {
+					return true
+				}
+			}
+			continue
+		}
+		if strings.ContainsAny(exp, "*?[") {
+			if g.lost && !path.IsAbs(exp) {
+				if globMatchesName(path.Base(exp), toolAccessFile) {
+					return true
+				}
+			}
+			if g.globTouchesPolicy(exp, policy, policyDir, recursive) {
+				return true
+			}
+			continue
+		}
+		p := g.site.resolveLiteral(g.dir, exp)
+		if p == "" || (g.lost && !path.IsAbs(exp)) {
+			if path.Base(exp) == toolAccessFile {
+				return true
+			}
+			continue
+		}
+		rp := realPath(p)
+		if rp == policy || (recursive && within(rp, policy)) {
+			return true
+		}
+	}
+	return false
+}
+
+func globMatchesName(pattern, name string) bool {
+	ok, err := path.Match(pattern, name)
+	return err == nil && ok
+}
+
+func (g *guard) globTouchesPolicy(exp, policy, policyDir string, recursive bool) bool {
+	slash := filepath.ToSlash(exp)
+	abs := strings.HasPrefix(slash, "/")
+	parts := strings.Split(strings.TrimPrefix(slash, "/"), "/")
+	splitAt := 0
+	for splitAt < len(parts) && !strings.ContainsAny(parts[splitAt], "*?[") {
+		splitAt++
+	}
+	var prefix string
+	if abs {
+		prefix = "/" + strings.Join(parts[:splitAt], "/")
+	} else if splitAt == 0 {
+		prefix = g.dir
+	} else {
+		prefix = filepath.Join(g.dir, filepath.FromSlash(strings.Join(parts[:splitAt], "/")))
+	}
+	baseDir := realPath(prefix)
+	if !within(baseDir, policy) {
+		return false
+	}
+	patSegs := parts[splitAt:]
+	if baseDir == policyDir {
+		return len(patSegs) > 0 && globMatchesName(patSegs[0], toolAccessFile)
+	}
+	rel, err := filepath.Rel(baseDir, policy)
+	if err != nil {
+		return false
+	}
+	relSegs := strings.Split(filepath.ToSlash(rel), "/")
+	return matchPathSegments(patSegs, relSegs, recursive)
+}
+
+func matchPathSegments(pat, target []string, prefixOK bool) bool {
+	if len(pat) == 0 {
+		return len(target) == 0 || prefixOK
+	}
+	if pat[0] == "**" {
+		for i := 0; i <= len(target); i++ {
+			if matchPathSegments(pat[1:], target[i:], prefixOK) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(target) == 0 {
+		return false
+	}
+	if !globMatchesName(pat[0], target[0]) {
+		return false
+	}
+	return matchPathSegments(pat[1:], target[1:], prefixOK)
+}
+
+// findIsReader reports whether a find invocation only lists/tests files and
+// performs no deletion, command execution, or file writing.
+func findIsReader(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls":
+			return false
+		}
+	}
+	return true
+}
+
+func isRecursiveOp(name string, args []string) bool {
+	switch name {
+	case "mv", "rmdir", "find":
+		return true
+	case "rm":
+		for _, a := range args {
+			if a == "--recursive" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rR")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// accessPatchHit checks Codex's apply_patch in tool-access mode so it cannot
+// modify this machine's tool-access.json.
+func (g *guard) accessPatchHit(c *guardCmd, name string, args []string) *guardHit {
+	if g.policyReal() == "" {
+		return nil
+	}
+	patch := ""
+	switch {
+	case len(args) > 0:
+		patch = args[0]
+	case !c.RedirIn && !c.PipeIn:
+		patch = c.Heredoc
+	}
+	if c.PipeIn {
+		g.accessLost = true
+	}
+	if patch != "" {
+		for _, raw := range harness.ExtractPatchPaths(patch) {
+			if g.isPolicyPath(raw) || g.isPolicyTarget(raw, false) {
+				return accessTamper(raw)
+			}
+		}
+		if strings.Contains(patch, toolAccessFile) {
+			return accessTamper(name + " " + toolAccessFile)
+		}
+	}
+	for _, in := range c.Ins {
+		if g.patchFileTouchesPolicy(in) {
+			return accessTamper(name + " < " + in)
+		}
+	}
+	return nil
+}
+
+// accessGNUPatchHit checks GNU patch for edits targeting tool-access.json via
+// working directory, -d, heredoc, piped input, or input diff file (-i / <).
+func (g *guard) accessGNUPatchHit(c *guardCmd, args []string) *guardHit {
+	policy := g.policyReal()
+	if policy == "" {
+		return nil
+	}
+	sc := scanArgs(args, "dipsFBVYZb", "--directory", "--input", "--strip")
+	dirs := sc.values("-d", "--directory")
+	if len(dirs) == 0 {
+		if within(realPath(g.dir), policy) {
+			return accessTamper("patch in " + g.dir)
+		}
+	}
+	for _, d := range dirs {
+		if g.isPolicyTarget(d, true) {
+			return accessTamper("patch -d " + d)
+		}
+	}
+	if c.PipeIn {
+		g.accessLost = true
+	}
+	if c.Heredoc != "" && g.diffTextTouchesPolicy(c.Heredoc) {
+		return accessTamper("patch " + toolAccessFile)
+	}
+	for _, in := range append(sc.values("-i", "--input"), c.Ins...) {
+		if g.patchFileTouchesPolicy(in) {
+			return accessTamper("patch " + in)
+		}
+	}
+	return nil
+}
+
+func (g *guard) patchFileTouchesPolicy(raw string) bool {
+	p := g.site.resolveLiteral(g.dir, raw)
+	if p == "" {
+		if exp, ok := g.site.expandHomePrefix(raw); ok {
+			p = g.site.resolveLiteral(g.dir, exp)
+		}
+	}
+	if p == "" {
+		return false
+	}
+	f, err := os.Open(p) // #nosec G304 -- read-only inspection of patch input file for diff target paths
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 1<<20 {
+		return false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return false
+	}
+	return g.diffTextTouchesPolicy(string(b))
+}
+
+func (g *guard) diffTextTouchesPolicy(diff string) bool {
+	for _, raw := range harness.ExtractPatchPaths(diff) {
+		if g.isPolicyPath(raw) || g.isPolicyTarget(raw, false) {
+			return true
+		}
+	}
+	for line := range strings.Lines(diff) {
+		line = strings.TrimSpace(line)
+		var rest string
+		switch {
+		case strings.HasPrefix(line, "+++ "):
+			rest = strings.TrimSpace(line[4:])
+		case strings.HasPrefix(line, "--- "):
+			rest = strings.TrimSpace(line[4:])
+		case strings.HasPrefix(line, "*** "):
+			rest = strings.TrimSpace(line[4:])
+		default:
+			continue
+		}
+		if i := strings.IndexByte(rest, '\t'); i >= 0 {
+			rest = rest[:i]
+		}
+		rest = strings.Trim(rest, `"`)
+		if rest == "" || rest == "/dev/null" {
+			continue
+		}
+		candidates := []string{rest}
+		if strings.HasPrefix(rest, "a/") || strings.HasPrefix(rest, "b/") {
+			trimmed := rest[2:]
+			candidates = append(candidates, trimmed, "/"+trimmed)
+		} else if !strings.HasPrefix(rest, "/") {
+			candidates = append(candidates, "/"+rest)
+		}
+		for _, cand := range candidates {
+			if g.isPolicyPath(cand) || g.isPolicyTarget(cand, false) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // accessReaders may name the policy file: they don't write it.
+// Note: find is handled dynamically via findIsReader because -delete/-exec mutate.
 var accessReaders = map[string]bool{"cat": true, "less": true, "head": true, "tail": true, "jq": true, "grep": true, "rg": true, "ls": true,
-	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "git": true, "find": true, "echo": true, "printf": true, "wp": true,
+	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "git": true, "echo": true, "printf": true, "wp": true,
 	"sha256sum": true, "md5sum": true, "nl": true, "bat": true, "test": true, "[": true, "[[": true}
 
 // accessHit judges running name with args.
@@ -511,12 +1038,19 @@ func (g *guard) accessHit(name string, args []string) *guardHit {
 			}
 		}
 	}
-	reads := accessReaders[name] || name == "sed" && !slices.ContainsFunc(args, func(a string) bool {
+	reads := accessReaders[name] || name == "find" && findIsReader(args) || name == "sed" && !slices.ContainsFunc(args, func(a string) bool {
 		return strings.HasPrefix(a, "--in-place") || strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "i")
 	})
 	if !reads {
+		rec := isRecursiveOp(name, args)
+		if name == "find" {
+			hasRoot := len(args) > 0 && !strings.HasPrefix(args[0], "-") && args[0] != "(" && args[0] != "!"
+			if !hasRoot && g.isPolicyTarget(".", true) {
+				return accessTamper("find .")
+			}
+		}
 		for _, a := range args {
-			if g.isPolicyFile(strings.TrimPrefix(a, "of=")) {
+			if g.isPolicyTarget(strings.TrimPrefix(a, "of="), rec) {
 				return accessTamper(name + " " + a)
 			}
 		}
@@ -553,12 +1087,13 @@ func (g *guard) shellTools(name string, args []string) []string {
 			ids = append(ids, toolaccess.Subagents)
 		}
 	}
-	switch {
-	case rootHit(name, args) != nil:
+	if rootHit(name, args) != nil {
 		ids = append(ids, toolaccess.Root)
-	case g.installHit(name, args) != nil:
+	}
+	if g.installHit(name, args) != nil {
 		ids = append(ids, toolaccess.Install)
-	case g.downloadHit(name, args) != nil:
+	}
+	if g.downloadHit(name, args) != nil {
 		ids = append(ids, toolaccess.Web)
 	}
 	return ids

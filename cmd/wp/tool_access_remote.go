@@ -69,10 +69,10 @@ func typedCommands(cmds []*guardCmd) map[*guardCmd]bool {
 	return typed
 }
 
-// reClientEnv is a variable ssh or rsync takes a program or settings from.
-var reClientEnv = lazyre.New(`^(?:RSYNC_|SSH_|DISPLAY\b)`)
+// reClientEnv is a variable ssh, rsync, or git takes a program or settings from.
+var reClientEnv = lazyre.New(`^(?:RSYNC_|SSH_|GIT_SSH|DISPLAY\b)`)
 
-var reClientEnvDefault = lazyre.New(`\$\{(?:RSYNC_|SSH_|DISPLAY\b)\w*:?=`)
+var reClientEnvDefault = lazyre.New(`\$\{(?:RSYNC_|SSH_|GIT_SSH|DISPLAY\b)\w*:?=`)
 
 func setsClientEnv(words []string) bool {
 	leading := true
@@ -477,6 +477,8 @@ func (g *guard) reachesOut(name string, args []string) bool {
 	case "telnet":
 		pos := scanArgs(args, "abEeln").pos
 		return len(pos) == 0 || !localHost(pos[0])
+	case "nc", "ncat", "netcat", "nmap", "socat":
+		return remoteHit(name, args) != nil
 	case "curl", "wget", "aria2c", "lftp":
 		return slices.ContainsFunc(args, func(a string) bool {
 			a = strings.ToLower(a)
@@ -496,6 +498,6 @@ var sshSubcommands = map[string][]string{"tailscale": {"ssh"}, "tsh": {"ssh", "s
 	"gcloud": {"compute ssh", "compute scp"}, "gh": {"codespace ssh", "cs ssh", "codespace cp", "cs cp"}, "doctl": {"compute ssh"}, "hcloud": {"server ssh"},
 	"aws": {"ssm start-session"}}
 
-var sshPrograms = map[string]bool{"sftp": true, "mosh": true, "mosh-client": true, "telnet": true, "ssh-copy-id": true, "sshpass": true, "autossh": true,
+var sshPrograms = map[string]bool{"sftp": true, "mosh": true, "mosh-client": true, "telnet": true, "ssh-copy-id": true, "ssh-keyscan": true, "sshpass": true, "autossh": true,
 	"sshfs": true, "pssh": true, "parallel-ssh": true, "pscp": true, "pdsh": true, "slogin": true, "rsh": true, "rlogin": true, "ansible": true,
 	"ansible-playbook": true, "ansible-console": true, "virsh": true, "ipmitool": true, "clush": true, "fab": true}

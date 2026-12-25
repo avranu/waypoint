@@ -107,10 +107,10 @@ var claudeHooks = []claudeHook{
 	{event: "Stop", command: hookProtectedDiff, opts: hookOpts{timeout: 5}},
 }
 
-// guardMatcher: what the guard judges, and every tool a person can keep from
-// some models (WP-2808). Anchored, as Claude Code reads it as a regular
-// expression for mcp__.* and would otherwise match inside other names.
-const guardMatcher = `^(Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|Agent|Task|mcp__.*)$`
+// guardMatcher matches every tool so custom tool-access limits (including Read,
+// Glob, Grep, Skill, or any MCP/future tool) are enforced in Claude Code
+// (WP-2808). Non-guard tools fast-path through evalToolAccess.
+const guardMatcher = `.*`
 
 // hookMarker and hookRunClaudeMarker find our entries when removing or
 // scanning them, whichever of the Claude hooks.
