@@ -169,7 +169,7 @@ func (s *Service) hasOnlineRunner(ctx context.Context, ownerID int64, kind strin
 			var aj struct {
 				CLI string `json:"cli"`
 			}
-			if json.Unmarshal(in, &aj) == nil && !slices.Contains(reviewCLIs, aj.CLI) {
+			if json.Unmarshal(in, &aj) != nil || !slices.Contains(reviewCLIs, aj.CLI) {
 				return false
 			}
 		}

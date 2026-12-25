@@ -1256,6 +1256,9 @@ func TestJobReviewEnforcesConfinableCLIs(t *testing.T) {
 			t.Errorf("EnqueueRunnerJob(JobReview, %q) err = %v, want IsInvalid", cli, err)
 		}
 	}
+	if e.s.hasOnlineRunner(e.ctx, e.admin.ID(), JobReview, json.RawMessage(`{bad`)) {
+		t.Error("hasOnlineRunner(JobReview, malformed JSON) = true, want false")
+	}
 
 	// Defense in depth: even if pre-existing queued JobReview rows with an
 	// unconfined or empty CLI exist in SQLite, RunnerPoll must never claim them.

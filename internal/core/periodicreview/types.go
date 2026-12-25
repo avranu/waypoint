@@ -114,7 +114,7 @@ type ModelChoice struct {
 // Label returns a human-readable identifier such as "antigravity/gemini-4-neon:high"
 // (or "claude/haiku" when Effort is empty).
 func (m ModelChoice) Label() string {
-	cli := strings.TrimSpace(m.CLI)
+	cli := strings.ToLower(strings.TrimSpace(m.CLI))
 	model := strings.TrimSpace(m.Model)
 	effort := strings.ToLower(strings.TrimSpace(m.Effort))
 	var base string
