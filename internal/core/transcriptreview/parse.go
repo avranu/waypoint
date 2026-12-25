@@ -304,6 +304,8 @@ type rawEnvelope struct {
 	// OpenCode fields
 	ID          string          `json:"id"`
 	MessageID   string          `json:"message_id"`
+	Role        string          `json:"role"`
+	MsgType     string          `json:"msg_type"`
 	Directory   string          `json:"directory"`
 	TimeCreated int64           `json:"time_created"`
 	Data        json.RawMessage `json:"data"`
@@ -655,25 +657,60 @@ type openCodeMessage struct {
 
 type openCodePart struct {
 	Type  string `json:"type"`
+	ID    string `json:"id"`
 	Text  string `json:"text"`
 	Tool  string `json:"tool"`
+	Name  string `json:"name"`
 	State *struct {
 		Status   string          `json:"status"`
 		Input    json.RawMessage `json:"input"`
 		Output   string          `json:"output"`
-		Error    string          `json:"error"`
+		Content  json.RawMessage `json:"content"`
+		Error    json.RawMessage `json:"error"`
 		Metadata struct {
 			Exit *int `json:"exit"` // the bash tool's exit code
 		} `json:"metadata"`
 	} `json:"state"`
 }
 
+func openCodeStateError(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	if raw[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+		Type    string `json:"type"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.TrimSpace(firstNonEmpty(obj.Message, obj.Error, obj.Type))
+	}
+	return strings.TrimSpace(string(raw))
+}
+
 func (p *streamParser) parseOpenCode(env rawEnvelope) {
 	if env.Type == "opencode_message" {
-		if env.ID != "" && len(env.Data) > 0 {
-			var msg openCodeMessage
-			if json.Unmarshal(env.Data, &msg) == nil && msg.Role != "" {
-				p.ocMsgRoles[env.ID] = strings.ToLower(strings.TrimSpace(msg.Role))
+		if env.ID != "" {
+			var role string
+			if len(env.Data) > 0 {
+				var msg openCodeMessage
+				if json.Unmarshal(env.Data, &msg) == nil && msg.Role != "" {
+					role = msg.Role
+				}
+			}
+			if role == "" {
+				role = firstNonEmpty(env.Role, env.MsgType)
+			}
+			if role != "" {
+				p.ocMsgRoles[env.ID] = strings.ToLower(strings.TrimSpace(role))
 			}
 		}
 		return
@@ -706,38 +743,42 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 		if part.State == nil {
 			return
 		}
-		if env.ID != "" && p.ocSeenParts[env.ID] {
+		toolName := firstNonEmpty(part.Tool, part.Name)
+		partKey := firstNonEmpty(part.ID, env.ID)
+		if partKey != "" && p.ocSeenParts[partKey] {
 			return
 		}
 		st := strings.ToLower(strings.TrimSpace(part.State.Status))
 		if st == "pending" || st == "running" {
 			// In append-only delta logs, a part may arrive running first and
 			// later be appended again as completed with the same part ID.
-			if env.ID != "" {
-				if _, already := p.pending.byID[env.ID]; !already {
-					p.recordToolUse("opencode", at, env.ID, part.Tool, part.State.Input)
+			if partKey != "" {
+				if _, already := p.pending.byID[partKey]; !already {
+					p.recordToolUse("opencode", at, partKey, toolName, part.State.Input)
 				}
 			} else {
-				call, _ := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input)
+				call, _ := p.recordToolUse("opencode", at, "", toolName, part.State.Input)
 				settleUnknown(call)
 			}
 			return
 		}
 		var call *pendingCall
-		if env.ID != "" {
-			if existing, ok := p.pending.take(env.ID); ok {
+		if partKey != "" {
+			if existing, ok := p.pending.take(partKey); ok {
 				call = existing
 			}
-			p.ocSeenParts[env.ID] = true
+			p.ocSeenParts[partKey] = true
 		}
 		if call == nil {
-			call, _ = p.recordToolUse("opencode", at, "", part.Tool, part.State.Input)
+			call, _ = p.recordToolUse("opencode", at, "", toolName, part.State.Input)
 		}
-		outText := strings.TrimSpace(firstNonEmpty(part.State.Error, part.State.Output))
-		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || part.State.Error != "" || outputIndicatesFailure(outText, false)
+		errStr := openCodeStateError(part.State.Error)
+		outStr := firstNonEmpty(part.State.Output, extractContentText(part.State.Content))
+		outText := strings.TrimSpace(firstNonEmpty(errStr, outStr))
+		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || errStr != "" || outputIndicatesFailure(outText, false)
 		// "error" is the tool's own failure (a refused permission, an abort),
 		// not a test outcome; a command that ran is "completed" with its exit.
-		ended := strings.EqualFold(part.State.Status, "completed") && part.State.Error == ""
+		ended := strings.EqualFold(part.State.Status, "completed") && errStr == ""
 		exit := part.State.Metadata.Exit
 		p.settle(call, callEnd{failed: failed || exit != nil && *exit != 0,
 			run: testOutcome(outText, runEnd{exit: exit, ended: ended}), summary: failureSummary(outText, exit), text: outText})
@@ -899,7 +940,7 @@ func openCodeCall(toolName string, raw json.RawMessage) (string, map[string]any)
 	_ = json.Unmarshal(raw, &in)
 	str := func(k string) string { s, _ := in[k].(string); return s }
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "bash":
+	case "bash", "shell":
 		return harness.ToolBash, map[string]any{"command": str("command")}
 	case "edit", "multiedit":
 		return harness.ToolEdit, map[string]any{"file_path": firstNonEmpty(str("filePath"), str("file_path"))}

@@ -115,10 +115,10 @@ func sanitizeTranscriptSession(raw string) string {
 // Codex sessions/ vs archived_sessions/ or multi-root Antigravity copies never
 // collide on the same server transcript key.
 func discoverHarnessTranscripts(since time.Duration) []usageFile {
-	home, err := harnessHomeFn()
-	if err != nil || home == "" {
-		return nil
-	}
+	home, _ := harnessHomeFn()
+	// Do not return early when home == "": explicit env overrides
+	// (ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_APPDATA_DIR, CODEX_HOME) work
+	// independently of UserHomeDir.
 	cut := time.Time{}
 	if since > 0 {
 		cut = archiveNow().Add(-since)
@@ -450,11 +450,36 @@ type ocExportedDelta struct {
 	partAtCur  map[string]bool
 }
 
+type openCodeSchema int
+
+const (
+	openCodeSchemaNone openCodeSchema = iota
+	openCodeSchemaV1                  // session, message, part
+	openCodeSchemaV2                  // session_v2, session_message, session_part (OpenCode v2.6+)
+)
+
+type sqlQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func detectOpenCodeSchema(ctx context.Context, q sqlQueryer) openCodeSchema {
+	var name string
+	if err := q.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_v2' LIMIT 1`).Scan(&name); err == nil && name == "session_v2" {
+		return openCodeSchemaV2
+	}
+	if err := q.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session' LIMIT 1`).Scan(&name); err == nil && name == "session" {
+		return openCodeSchemaV1
+	}
+	return openCodeSchemaNone
+}
+
 // exportOpenCodeDelta exports either a full append-only initial stream
 // (includeInit=true: immutable line-1 opencode_session_init + all existing
 // messages and parts) or an incremental delta (includeInit=false: ONLY message
-// and part rows updated past the persisted cursors).
-func exportOpenCodeDelta(ctx context.Context, db *sql.DB, s ocSession, includeInit bool, msgCur, partCur int64, msgAtCur, partAtCur map[string]bool) (ocExportedDelta, error) {
+// and part rows updated past the persisted cursors). Supports both OpenCode v1
+// (session/message/part) and v2 (session_v2/session_message/session_part).
+func exportOpenCodeDelta(ctx context.Context, q sqlQueryer, schema openCodeSchema, s ocSession, includeInit bool, msgCur, partCur int64, msgAtCur, partAtCur map[string]bool) (ocExportedDelta, error) {
 	var buf bytes.Buffer
 	writeLine := func(v any) error {
 		b, err := json.Marshal(v)
@@ -480,16 +505,24 @@ func exportOpenCodeDelta(ctx context.Context, db *sql.DB, s ocSession, includeIn
 	for k := range msgAtCur {
 		nextMsgAt[k] = true
 	}
-	mrows, err := db.QueryContext(ctx, `SELECT id, coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
-		FROM message WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
-		ORDER BY time_updated, time_created, id`, s.ID, max(msgCur, 0))
+	var mrows *sql.Rows
+	var err error
+	if schema == openCodeSchemaV2 {
+		mrows, err = q.QueryContext(ctx, `SELECT id, coalesce(type, ''), coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
+			FROM session_message WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
+			ORDER BY time_updated, seq, id`, s.ID, max(msgCur, 0))
+	} else {
+		mrows, err = q.QueryContext(ctx, `SELECT id, '', coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
+			FROM message WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
+			ORDER BY time_updated, time_created, id`, s.ID, max(msgCur, 0))
+	}
 	if err != nil {
 		return ocExportedDelta{}, err
 	}
 	for mrows.Next() {
-		var id, data string
+		var id, msgType, data string
 		var created, updated int64
-		if err := mrows.Scan(&id, &created, &updated, &data); err != nil {
+		if err := mrows.Scan(&id, &msgType, &created, &updated, &data); err != nil {
 			_ = mrows.Close()
 			return ocExportedDelta{}, err
 		}
@@ -499,6 +532,10 @@ func exportOpenCodeDelta(ctx context.Context, db *sql.DB, s ocSession, includeIn
 		msgLine := map[string]any{
 			"type": "opencode_message", "id": id, "session_id": s.ID,
 			"time_created": created, "time_updated": updated,
+		}
+		if msgType != "" {
+			msgLine["role"] = msgType
+			msgLine["msg_type"] = msgType
 		}
 		if json.Valid([]byte(data)) {
 			msgLine["data"] = json.RawMessage(data)
@@ -527,18 +564,36 @@ func exportOpenCodeDelta(ctx context.Context, db *sql.DB, s ocSession, includeIn
 	for k := range partAtCur {
 		nextPartAt[k] = true
 	}
-	prows, err := db.QueryContext(ctx, `SELECT id, message_id, coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
-		FROM part WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
-		ORDER BY time_updated, time_created, id`, s.ID, max(partCur, 0))
+	var prows *sql.Rows
+	if schema == openCodeSchemaV2 {
+		prows, err = q.QueryContext(ctx, `SELECT message_id, ordinal, coalesce(type, ''), coalesce(call_id, ''), coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
+			FROM session_part WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
+			ORDER BY time_updated, message_id, ordinal`, s.ID, max(partCur, 0))
+	} else {
+		prows, err = q.QueryContext(ctx, `SELECT id, message_id, coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
+			FROM part WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
+			ORDER BY time_updated, time_created, id`, s.ID, max(partCur, 0))
+	}
 	if err != nil {
 		return ocExportedDelta{}, err
 	}
 	for prows.Next() {
-		var pid, mid, pdata string
+		var pid, mid, ptype, callID, pdata string
+		var ordinal int
+		var hasOrd bool
 		var pcreated, pupdated int64
-		if err := prows.Scan(&pid, &mid, &pcreated, &pupdated, &pdata); err != nil {
-			_ = prows.Close()
-			return ocExportedDelta{}, err
+		if schema == openCodeSchemaV2 {
+			if err := prows.Scan(&mid, &ordinal, &ptype, &callID, &pcreated, &pupdated, &pdata); err != nil {
+				_ = prows.Close()
+				return ocExportedDelta{}, err
+			}
+			pid = fmt.Sprintf("%s:%d", mid, ordinal)
+			hasOrd = true
+		} else {
+			if err := prows.Scan(&pid, &mid, &pcreated, &pupdated, &pdata); err != nil {
+				_ = prows.Close()
+				return ocExportedDelta{}, err
+			}
 		}
 		if !includeInit && pupdated == partCur && partAtCur[pid] {
 			continue
@@ -546,6 +601,15 @@ func exportOpenCodeDelta(ctx context.Context, db *sql.DB, s ocSession, includeIn
 		partLine := map[string]any{
 			"type": "opencode_part", "id": pid, "message_id": mid, "session_id": s.ID,
 			"time_created": pcreated, "time_updated": pupdated,
+		}
+		if hasOrd {
+			partLine["ordinal"] = ordinal
+		}
+		if ptype != "" {
+			partLine["part_type"] = ptype
+		}
+		if callID != "" {
+			partLine["call_id"] = callID
 		}
 		if json.Valid([]byte(pdata)) {
 			partLine["data"] = json.RawMessage(pdata)
@@ -616,13 +680,34 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	if since > 0 && o.OpenCodeSession == "" {
 		cutoffMS = archiveNow().Add(-since).UnixMilli()
 	}
+
+	// Read schema + session list inside a consistent read-only snapshot transaction.
+	listTx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		if ctx.Err() != nil {
+			a.stop = "time limit; the rest goes next time"
+		} else {
+			a.drop("unreadable_file")
+		}
+		return
+	}
+	schema := detectOpenCodeSchema(ctx, listTx)
+	if schema == openCodeSchemaNone {
+		_ = listTx.Rollback()
+		return
+	}
+	sessTbl, msgTbl, partTbl := "session", "message", "part"
+	if schema == openCodeSchemaV2 {
+		sessTbl, msgTbl, partTbl = "session_v2", "session_message", "session_part"
+	}
+	// #nosec G202 -- table names are fixed constants selected by schema version
 	query := `SELECT s.id, coalesce(s.parent_id, ''), coalesce(s.directory, ''),
 			coalesce(s.time_created, 0), coalesce(s.time_updated, 0),
 			MAX(coalesce(s.time_updated, 0), coalesce(m.max_u, 0), coalesce(p.max_u, 0)) AS eff_updated,
 			coalesce(m.bytes, 0) + coalesce(p.bytes, 0) AS est_bytes
-		FROM session s
-		LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u, SUM(length(data)) AS bytes FROM message GROUP BY session_id) m ON m.session_id = s.id
-		LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u, SUM(length(data)) AS bytes FROM part GROUP BY session_id) p ON p.session_id = s.id
+		FROM ` + sessTbl + ` s
+		LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u, SUM(length(data)) AS bytes FROM ` + msgTbl + ` GROUP BY session_id) m ON m.session_id = s.id
+		LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u, SUM(length(data)) AS bytes FROM ` + partTbl + ` GROUP BY session_id) p ON p.session_id = s.id
 		WHERE `
 	var qargs []any
 	if o.OpenCodeSession != "" {
@@ -633,8 +718,9 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		qargs = append(qargs, cutoffMS)
 	}
 	query += ` ORDER BY eff_updated DESC`
-	rows, err := db.QueryContext(ctx, query, qargs...)
+	rows, err := listTx.QueryContext(ctx, query, qargs...)
 	if err != nil {
+		_ = listTx.Rollback()
 		if ctx.Err() != nil {
 			a.stop = "time limit; the rest goes next time"
 		} else {
@@ -647,6 +733,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		var s ocSession
 		if err := rows.Scan(&s.ID, &s.ParentID, &s.Directory, &s.TimeCreated, &s.TimeUpdated, &s.EffUpdated, &s.EstBytes); err != nil {
 			_ = rows.Close()
+			_ = listTx.Rollback()
 			a.drop("unreadable_file")
 			return
 		}
@@ -654,6 +741,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
+		_ = listTx.Rollback()
 		if ctx.Err() != nil {
 			a.stop = "time limit; the rest goes next time"
 		} else {
@@ -662,6 +750,16 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		return
 	}
 	_ = rows.Close()
+	_ = listTx.Rollback()
+
+	exportInReadTx := func(s ocSession, includeInit bool, msgCur, partCur int64, msgAt, partAt map[string]bool) (ocExportedDelta, error) {
+		rtx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return ocExportedDelta{}, err
+		}
+		defer func() { _ = rtx.Rollback() }()
+		return exportOpenCodeDelta(ctx, rtx, schema, s, includeInit, msgCur, partCur, msgAt, partAt)
+	}
 
 	now := archiveNow()
 	quietBefore := now.Add(-openCodeHookQuietDelay).UnixMilli()
@@ -726,7 +824,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 			startOff = 0
 		}
 
-		delta, err := exportOpenCodeDelta(ctx, db, s, !isAppend, st.MsgCursor, st.PartCursor, st.MsgAtCur, st.PartAtCur)
+		delta, err := exportInReadTx(s, !isAppend, st.MsgCursor, st.PartCursor, st.MsgAtCur, st.PartAtCur)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				a.stop = "time limit; the rest goes next time"
@@ -748,7 +846,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		if needFull && isAppend {
 			// Server disagreed with our append offset (e.g. state lost or
 			// purged): rebuild full stream cleanly into a new generation.
-			fullDelta, ferr := exportOpenCodeDelta(ctx, db, s, true, -1, -1, nil, nil)
+			fullDelta, ferr := exportInReadTx(s, true, -1, -1, nil, nil)
 			if ferr != nil {
 				a.drop("unreadable_file")
 				continue
@@ -863,15 +961,26 @@ func (a *archiver) uploadOpenCodeChunk(session, fileKey, kind, baseFP string, ge
 			shrunk, maxLines = false, 0
 			continue
 		}
+		// A retried multi-piece upload hits "duplicate" (or "behind") on
+		// already-stored leading pieces; advance cleanly to the server's Have
+		// offset instead of dropping out_of_sync.
+		if (ans.Status == "duplicate" || ans.Status == "behind") && ans.Gen <= gen && ans.Have > fromOff && ans.Have <= startOff+size {
+			gen = max(gen, ans.Gen)
+			pos = ans.Have - startOff
+			shrunk, maxLines = false, 0
+			continue
+		}
+		if ans.Status == "duplicate" && ans.Gen <= gen && to > fromOff && to <= startOff+size {
+			gen = max(gen, ans.Gen)
+			pos = to - startOff
+			shrunk, maxLines = false, 0
+			continue
+		}
 		if startOff > 0 {
 			// Append-mode mismatch: ask caller to rebuild cleanly from byte 0.
 			return false, fromOff, max(gen, ans.Gen), true
 		}
 		switch {
-		case ans.Status == "behind" && ans.Have > pos && ans.Have <= size && ans.Gen <= gen:
-			gen = max(gen, ans.Gen)
-			pos = ans.Have
-			shrunk, maxLines = false, 0
 		case !restarted && (ans.Have > size || ans.Gen > gen || ans.Status == "gap" || ans.Have == 0):
 			gen = max(gen, ans.Gen) + 1
 			pos = 0

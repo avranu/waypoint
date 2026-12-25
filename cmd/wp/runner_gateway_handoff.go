@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -438,7 +439,18 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 		} else if len(cp.HelperSessionIDs) > 0 {
 			helperIDs = cp.HelperSessionIDs
 		}
-		o = p.keepTranscripts(ctx, run, in, work, startedAt, nil, o, helperIDs...)
+		var handoffDrv *cliDriver
+		if resMap, ok := o.Result.(map[string]any); ok {
+			if sid, _ := resMap["session_id"].(string); strings.TrimSpace(sid) != "" {
+				handoffDrv = &cliDriver{sessionID: strings.TrimSpace(sid)}
+			}
+		}
+		if handoffDrv == nil && cp.Result != nil {
+			if sid, _ := cp.Result["session_id"].(string); strings.TrimSpace(sid) != "" {
+				handoffDrv = &cliDriver{sessionID: strings.TrimSpace(sid)}
+			}
+		}
+		o = p.keepTranscripts(ctx, run, in, work, startedAt, handoffDrv, o, helperIDs...)
 	}()
 	remaining := startedAt.Add(run.timeout).Sub(p.clock())
 	if remaining <= 0 {

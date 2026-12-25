@@ -9,6 +9,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/transcript"
+	"git.jmann.me/claude/waypoint/internal/transcript/wire"
 )
 
 // CrossSessionFactsQuery filters and groups derived per-session facts across
@@ -18,12 +19,12 @@ type CrossSessionFactsQuery struct {
 	Machine     string // optional machine filter
 	Harness     string // optional: claude, antigravity, codex, opencode
 	SessionKind string // optional: human, autopilot, review, subagent, runner, automation, unknown
-	Repo        string // optional repo filter (e.g. Jess/waypoint)
-	Tool        string // optional: only sessions calling this canonical tool (e.g. Bash, Edit, Skill)
+	Repo        string // optional repo filter (e.g. acme/app)
+	Tool        string // optional: only sessions calling this canonical tool (including by_script=1)
 	Skill       string // optional: only sessions loading this skill
 	ByScript    *bool  // optional: true = only sessions with by_script=1 calls; false = only without
-	Since       *int64 // optional Unix ms lower bound (derived_at or event time >= Since)
-	Until       *int64 // optional Unix ms upper bound
+	Since       *int64 // optional Unix ms lower bound (session event timestamps >= Since)
+	Until       *int64 // optional Unix ms upper bound (session event timestamps < Until)
 	GroupBy     string // optional: session_kind, harness, machine, repo, tool, skill, model
 	Limit       int    // max sessions returned (default 50, max 500)
 }
@@ -85,6 +86,7 @@ type SessionFactSummary struct {
 	Harness          string         `json:"harness"`
 	SessionKind      string         `json:"session_kind"`
 	Repo             string         `json:"repo,omitempty"`
+	FirstAt          *int64         `json:"first_at,omitempty"`
 	LastAt           *int64         `json:"last_at,omitempty"`
 	Turns            int            `json:"turns"`
 	ModelCalls       int            `json:"model_calls"`
@@ -122,17 +124,29 @@ type CrossSessionFactsResult struct {
 
 // QuerySessionFacts filters and groups derived per-session facts across
 // sessions (Claude + Antigravity + Codex + OpenCode), strictly enforcing
-// refuseAutomationTranscripts, usageWho, PermTranscriptsRead, and
-// HidesCommandText().
+// refuseAutomationTranscripts, RequirePersonDirect on cross-user queries,
+// usageWho, PermTranscriptsRead, and HidesCommandText().
 func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSessionFactsQuery) (*CrossSessionFactsResult, error) {
-	if actor == nil {
+	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
 	}
 	if err := refuseAutomationTranscripts(actor, "querying session facts"); err != nil {
 		return nil, err
 	}
-	if actor.RunnerJob != 0 {
+	if actor.RunnerJob != 0 || actor.Scope != nil {
 		return nil, forbidden("a runner job's token reaches its project; session facts span the person's")
+	}
+	if actor.Automation != nil {
+		if err := actor.RequirePersonDirect("querying session facts"); err != nil {
+			return nil, err
+		}
+	}
+	// Enforce RequirePersonDirect BEFORE usageWho when naming another user or
+	// "all" so an admin's agent shell cannot probe user existence (403, not 404).
+	if reqUser := strings.TrimSpace(q.User); reqUser != "" && !strings.EqualFold(reqUser, actor.User.Username) {
+		if err := actor.RequirePersonDirect("reading another person's session facts"); err != nil {
+			return nil, forbidden("%v; read your own person's sessions by leaving out --user", err)
+		}
 	}
 	uids, everyone, whoLabel, err := s.usageWho(ctx, actor, q.User)
 	if err != nil {
@@ -143,11 +157,7 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		}
 		return nil, err
 	}
-	if actor.Automation != nil {
-		if err := actor.RequirePersonDirect("querying session facts"); err != nil {
-			return nil, err
-		}
-	}
+	// Re-check on resolved UIDs so aliases or case differences cannot bypass it.
 	if everyone || len(uids) != 1 || uids[0] != actor.User.ID {
 		if err := actor.RequirePersonDirect("reading another person's session facts"); err != nil {
 			return nil, forbidden("%v; read your own person's sessions by leaving out --user", err)
@@ -209,7 +219,9 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		return nil, err
 	}
 
-	// 2. Select distinct derived (user_id, machine, session) rows matching metadata filters.
+	// 2. Select derived session_fact_files rows using SARGable predicates (no
+	// coalesce(...) wrappers on indexed columns, and filtering by actual
+	// session event timestamps first_at/last_at rather than derived_at).
 	var where []string
 	var args []any
 	where = append(where, "f.derived_to IS NOT NULL")
@@ -222,38 +234,25 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		args = append(args, q.Machine)
 	}
 	if q.Harness != "" {
-		where = append(where, "coalesce(f.harness, 'claude') = ?")
-		args = append(args, q.Harness)
-	}
-	if q.SessionKind != "" {
-		where = append(where, "coalesce(f.session_kind, 'unknown') = ?")
-		args = append(args, q.SessionKind)
+		if q.Harness == wire.HarnessClaude {
+			where = append(where, "(f.harness = 'claude' OR (f.harness IS NULL AND f.file NOT LIKE 'antigravity/%' AND f.file NOT LIKE 'codex/%' AND f.file NOT LIKE 'opencode/%'))")
+		} else {
+			where = append(where, "f.harness = ?")
+			args = append(args, q.Harness)
+		}
 	}
 	if q.Repo != "" {
-		where = append(where, "lower(coalesce(f.repo, '')) = lower(?)")
+		where = append(where, "f.repo = ? COLLATE NOCASE")
 		args = append(args, q.Repo)
-	}
-	if q.Since != nil {
-		where = append(where, "coalesce(f.derived_at, 0) >= ?")
-		args = append(args, *q.Since)
-	}
-	if q.Until != nil {
-		where = append(where, "coalesce(f.derived_at, 0) < ?")
-		args = append(args, *q.Until)
 	}
 
 	// #nosec G202 -- where is built from fixed column predicates; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.user_id, coalesce(u.username, ''), f.machine, f.session,
-			MAX(coalesce(f.canonical_session, f.session)),
-			MAX(coalesce(f.harness, 'claude')),
-			MAX(coalesce(f.session_kind, 'unknown')),
-			MAX(coalesce(f.repo, '')),
-			MAX(coalesce(f.derived_at, 0))
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.user_id, coalesce(u.username, ''), f.machine, f.session, f.file,
+			f.canonical_session, f.harness, f.session_kind, f.repo, f.first_at, f.last_at, f.derived_at
 		FROM session_fact_files f
 		LEFT JOIN users u ON u.id = f.user_id
 		WHERE `+strings.Join(where, " AND ")+`
-		GROUP BY f.user_id, f.machine, f.session
-		ORDER BY MAX(coalesce(f.derived_at, 0)) DESC`, args...)
+		ORDER BY coalesce(f.last_at, f.derived_at, 0) DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -264,258 +263,392 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		session string
 	}
 	type sessAcc struct {
-		key        sessKey
-		summary    SessionFactSummary
-		skillSet   map[string]bool
-		skillCount map[string]int
-		modelSet   map[string]bool
-		modelCalls map[string]int
-		modelOut   map[string]int64
-		cmdTargets map[string]int
-		cacheRead  int64
-		cacheWrite int64
+		key          sessKey
+		summary      SessionFactSummary
+		primaryRank  int
+		derivedAt    int64
+		maxDerivedAt int64
+		allTools     map[string]int // both model and by_script=1 calls
+		skillSet     map[string]bool
+		skillCount   map[string]int
+		modelCalls   map[string]int
+		modelOut     map[string]int64
+		cmdTargets   map[string]int
+		cacheRead    int64
+		cacheWrite   int64
 	}
+	fileKindRank := func(file, sk string) int {
+		if file == "main" {
+			return 0
+		}
+		if !strings.HasPrefix(file, "subagents/") && sk != SessionKindSubagent {
+			return 1
+		}
+		if !strings.HasPrefix(file, "subagents/") {
+			return 2
+		}
+		return 3
+	}
+
 	var order []sessKey
 	byKey := map[sessKey]*sessAcc{}
 	for rows.Next() {
 		var uid int64
-		var uname, mach, sess, canon, har, sk, repo string
-		var derivedAt int64
-		if err := rows.Scan(&uid, &uname, &mach, &sess, &canon, &har, &sk, &repo, &derivedAt); err != nil {
+		var uname, mach, sess, file string
+		var canon, har, sk, repo sql.NullString
+		var firstAt, lastAt, derivedAt sql.NullInt64
+		if err := rows.Scan(&uid, &uname, &mach, &sess, &file, &canon, &har, &sk, &repo, &firstAt, &lastAt, &derivedAt); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
+		h := har.String
+		if h == "" {
+			h = wire.DetectHarness(file, "", nil)
+		}
+		cSess := canon.String
+		if cSess == "" {
+			cSess = wire.CanonicalSession(h, sess)
+		}
+		sKind := sk.String
+		if sKind == "" {
+			if wire.IsSubagentFile(file, "") {
+				sKind = SessionKindSubagent
+			} else {
+				sKind = SessionKindUnknown
+			}
+		}
+		rank := fileKindRank(file, sKind)
+
 		k := sessKey{uid, mach, sess}
-		var lastAt *int64
-		if derivedAt > 0 {
-			v := derivedAt
-			lastAt = &v
+		acc := byKey[k]
+		if acc == nil {
+			acc = &sessAcc{
+				key:          k,
+				primaryRank:  rank,
+				derivedAt:    derivedAt.Int64,
+				maxDerivedAt: derivedAt.Int64,
+				summary: SessionFactSummary{
+					User:             uname,
+					Machine:          mach,
+					Session:          sess,
+					CanonicalSession: cSess,
+					Harness:          h,
+					SessionKind:      sKind,
+					Repo:             repo.String,
+					Tools:            map[string]int{},
+				},
+				allTools:   map[string]int{},
+				skillSet:   map[string]bool{},
+				skillCount: map[string]int{},
+				modelCalls: map[string]int{},
+				modelOut:   map[string]int64{},
+				cmdTargets: map[string]int{},
+			}
+			order = append(order, k)
+			byKey[k] = acc
+		} else {
+			// Primary file wins for session_kind/canonical_session/harness so a
+			// Claude human/autopilot/review session with subagents/* files is
+			// NEVER misclassified as "subagent".
+			if rank < acc.primaryRank || (rank == acc.primaryRank && derivedAt.Int64 > acc.derivedAt) {
+				acc.primaryRank = rank
+				acc.derivedAt = derivedAt.Int64
+				acc.summary.SessionKind = sKind
+				acc.summary.CanonicalSession = cSess
+				acc.summary.Harness = h
+			}
+			if derivedAt.Int64 > acc.maxDerivedAt {
+				acc.maxDerivedAt = derivedAt.Int64
+			}
+			if acc.summary.Repo == "" && repo.String != "" {
+				acc.summary.Repo = repo.String
+			}
 		}
-		acc := &sessAcc{
-			key: k,
-			summary: SessionFactSummary{
-				User:             uname,
-				Machine:          mach,
-				Session:          sess,
-				CanonicalSession: canon,
-				Harness:          har,
-				SessionKind:      sk,
-				Repo:             repo,
-				LastAt:           lastAt,
-				Tools:            map[string]int{},
-			},
-			skillSet:   map[string]bool{},
-			skillCount: map[string]int{},
-			modelSet:   map[string]bool{},
-			modelCalls: map[string]int{},
-			modelOut:   map[string]int64{},
-			cmdTargets: map[string]int{},
+		if firstAt.Valid && (acc.summary.FirstAt == nil || firstAt.Int64 < *acc.summary.FirstAt) {
+			v := firstAt.Int64
+			acc.summary.FirstAt = &v
 		}
-		order = append(order, k)
-		byKey[k] = acc
+		if lastAt.Valid && (acc.summary.LastAt == nil || lastAt.Int64 > *acc.summary.LastAt) {
+			v := lastAt.Int64
+			acc.summary.LastAt = &v
+		}
 	}
 	if err := closeRows(rows); err != nil {
 		return nil, err
+	}
+
+	// Filter resolved sessions by primary SessionKind and actual session event
+	// timestamps AFTER merging all files of a session (so a subagent file with
+	// NULL event timestamps cannot bypass Since/Until or override the main
+	// file's SessionKind).
+	if q.SessionKind != "" || q.Since != nil || q.Until != nil {
+		filtered := make([]sessKey, 0, len(order))
+		for _, k := range order {
+			acc := byKey[k]
+			if q.SessionKind != "" && acc.summary.SessionKind != q.SessionKind {
+				delete(byKey, k)
+				continue
+			}
+			effFirst := acc.maxDerivedAt
+			if acc.summary.FirstAt != nil {
+				effFirst = *acc.summary.FirstAt
+			} else if acc.summary.LastAt != nil {
+				effFirst = *acc.summary.LastAt
+			}
+			effLast := acc.maxDerivedAt
+			if acc.summary.LastAt != nil {
+				effLast = *acc.summary.LastAt
+			} else if acc.summary.FirstAt != nil {
+				effLast = *acc.summary.FirstAt
+			}
+			if q.Since != nil && effLast < *q.Since {
+				delete(byKey, k)
+				continue
+			}
+			if q.Until != nil && effFirst >= *q.Until {
+				delete(byKey, k)
+				continue
+			}
+			filtered = append(filtered, k)
+		}
+		order = filtered
 	}
 	if len(order) == 0 {
 		return out, nil
 	}
 
-	// Build scoped WHERE for fact_* tables (bounded by authorized user_id and machine).
-	var fw []string
-	var fargs []any
-	if !everyone {
-		fw = append(fw, "user_id IN ("+placeholders(len(uids))+")")
-		fargs = append(fargs, int64Args(uids)...)
+	// Collect unique matched session IDs so EVERY fact_* query leads with
+	// `session IN (...)` and uses the `fact_*_uid(session, user_id, machine, uid)`
+	// B-tree index (zero full-table scans).
+	uniqSess := make([]string, 0, len(order))
+	seenSess := make(map[string]bool, len(order))
+	for _, k := range order {
+		if !seenSess[k.session] {
+			seenSess[k.session] = true
+			uniqSess = append(uniqSess, k.session)
+		}
 	}
-	if q.Machine != "" {
-		fw = append(fw, "machine = ?")
-		fargs = append(fargs, q.Machine)
-	}
-	fwhere := "1=1"
-	if len(fw) > 0 {
-		fwhere = strings.Join(fw, " AND ")
+
+	const sessChunkSize = 200
+	runChunked := func(fn func(where string, args []any) error) error {
+		for start := 0; start < len(uniqSess); start += sessChunkSize {
+			end := min(start+sessChunkSize, len(uniqSess))
+			chunk := uniqSess[start:end]
+			var fw []string
+			var fargs []any
+			fw = append(fw, "session IN ("+placeholders(len(chunk))+")")
+			for _, s := range chunk {
+				fargs = append(fargs, s)
+			}
+			if !everyone {
+				fw = append(fw, "user_id IN ("+placeholders(len(uids))+")")
+				fargs = append(fargs, int64Args(uids)...)
+			}
+			if q.Machine != "" {
+				fw = append(fw, "machine = ?")
+				fargs = append(fargs, q.Machine)
+			}
+			if err := fn(strings.Join(fw, " AND "), fargs); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	// Turns
-	// #nosec G202 -- fwhere is built from fixed predicates; values are bound
-	trows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, COUNT(*), MAX(at) FROM fact_turns WHERE `+fwhere+` GROUP BY user_id, machine, session`, fargs...)
-	if err != nil {
-		return nil, err
-	}
-	for trows.Next() {
-		var uid int64
-		var mach, sess string
-		var cnt int
-		var maxAt sql.NullInt64
-		if err := trows.Scan(&uid, &mach, &sess, &cnt, &maxAt); err != nil {
-			_ = trows.Close()
-			return nil, err
+	if err := runChunked(func(fwhere string, fargs []any) error {
+		// #nosec G202 -- fwhere is built from fixed predicates; values are bound
+		trows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, COUNT(*), MIN(at), MAX(at) FROM fact_turns WHERE `+fwhere+` GROUP BY user_id, machine, session`, fargs...)
+		if err != nil {
+			return err
 		}
-		if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
-			acc.summary.Turns = cnt
-			if maxAt.Valid {
-				v := maxAt.Int64
-				acc.summary.LastAt = &v
+		for trows.Next() {
+			var uid int64
+			var mach, sess string
+			var cnt int
+			var minAt, maxAt sql.NullInt64
+			if err := trows.Scan(&uid, &mach, &sess, &cnt, &minAt, &maxAt); err != nil {
+				_ = trows.Close()
+				return err
+			}
+			if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
+				acc.summary.Turns += cnt
+				if minAt.Valid && (acc.summary.FirstAt == nil || minAt.Int64 < *acc.summary.FirstAt) {
+					v := minAt.Int64
+					acc.summary.FirstAt = &v
+				}
+				if maxAt.Valid && (acc.summary.LastAt == nil || maxAt.Int64 > *acc.summary.LastAt) {
+					v := maxAt.Int64
+					acc.summary.LastAt = &v
+				}
 			}
 		}
-	}
-	if err := closeRows(trows); err != nil {
+		return closeRows(trows)
+	}); err != nil {
 		return nil, err
 	}
 
 	// Model calls
-	// #nosec G202 -- fwhere is built from fixed predicates; values are bound
-	mrows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, coalesce(model, 'unknown'), COUNT(*),
-			coalesce(SUM(input_tokens), 0), coalesce(SUM(output_tokens), 0),
-			coalesce(SUM(cache_read), 0), coalesce(SUM(cache_write), 0)
-		FROM fact_model_calls WHERE `+fwhere+` GROUP BY user_id, machine, session, coalesce(model, 'unknown')`, fargs...)
-	if err != nil {
-		return nil, err
-	}
-	for mrows.Next() {
-		var uid int64
-		var mach, sess, model string
-		var cnt int
-		var inTok, outTok, crTok, cwTok int64
-		if err := mrows.Scan(&uid, &mach, &sess, &model, &cnt, &inTok, &outTok, &crTok, &cwTok); err != nil {
-			_ = mrows.Close()
-			return nil, err
+	if err := runChunked(func(fwhere string, fargs []any) error {
+		// #nosec G202 -- fwhere is built from fixed predicates; values are bound
+		mrows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, coalesce(model, 'unknown'), COUNT(*),
+				coalesce(SUM(input_tokens), 0), coalesce(SUM(output_tokens), 0),
+				coalesce(SUM(cache_read), 0), coalesce(SUM(cache_write), 0)
+			FROM fact_model_calls WHERE `+fwhere+` GROUP BY user_id, machine, session, coalesce(model, 'unknown')`, fargs...)
+		if err != nil {
+			return err
 		}
-		if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
-			acc.summary.ModelCalls += cnt
-			acc.summary.InputTokens += inTok
-			acc.summary.OutputTokens += outTok
-			acc.cacheRead += crTok
-			acc.cacheWrite += cwTok
-			acc.modelSet[model] = true
-			acc.modelCalls[model] += cnt
-			acc.modelOut[model] += outTok
+		for mrows.Next() {
+			var uid int64
+			var mach, sess, model string
+			var cnt int
+			var inTok, outTok, crTok, cwTok int64
+			if err := mrows.Scan(&uid, &mach, &sess, &model, &cnt, &inTok, &outTok, &crTok, &cwTok); err != nil {
+				_ = mrows.Close()
+				return err
+			}
+			if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
+				acc.summary.ModelCalls += cnt
+				acc.summary.InputTokens += inTok
+				acc.summary.OutputTokens += outTok
+				acc.cacheRead += crTok
+				acc.cacheWrite += cwTok
+				acc.modelCalls[model] += cnt
+				acc.modelOut[model] += outTok
+			}
 		}
-	}
-	if err := closeRows(mrows); err != nil {
+		return closeRows(mrows)
+	}); err != nil {
 		return nil, err
 	}
 
-	// Tool calls (respecting HidesCommandText() on Bash/PowerShell targets).
-	// #nosec G202 -- fwhere is built from fixed predicates; values are bound
-	tcrows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, tool, target, target_kind, is_error, by_script, shell_write
-		FROM fact_tool_calls WHERE `+fwhere, fargs...)
-	if err != nil {
-		return nil, err
-	}
-	for tcrows.Next() {
-		var uid int64
-		var mach, sess, tool string
-		var target, targetKind sql.NullString
-		var isErr, shellWrite sql.NullInt64
-		var byScript int
-		if err := tcrows.Scan(&uid, &mach, &sess, &tool, &target, &targetKind, &isErr, &byScript, &shellWrite); err != nil {
-			_ = tcrows.Close()
-			return nil, err
+	// Tool calls (respecting HidesCommandText() on Bash/PowerShell targets, and
+	// tracking both model and by_script=1 tools in allTools for --tool filtering).
+	if err := runChunked(func(fwhere string, fargs []any) error {
+		// #nosec G202 -- fwhere is built from fixed predicates; values are bound
+		tcrows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, tool, target, target_kind, is_error, by_script, shell_write
+			FROM fact_tool_calls WHERE `+fwhere, fargs...)
+		if err != nil {
+			return err
 		}
-		acc := byKey[sessKey{uid, mach, sess}]
-		if acc == nil {
-			continue
-		}
-		if byScript == 1 {
-			acc.summary.ByScriptCalls++
-		} else {
-			acc.summary.ToolCalls++
-			acc.summary.Tools[tool]++
-			if isErr.Valid && isErr.Int64 == 1 {
-				acc.summary.ToolErrors++
+		for tcrows.Next() {
+			var uid int64
+			var mach, sess, tool string
+			var target, targetKind sql.NullString
+			var isErr, shellWrite sql.NullInt64
+			var byScript int
+			if err := tcrows.Scan(&uid, &mach, &sess, &tool, &target, &targetKind, &isErr, &byScript, &shellWrite); err != nil {
+				_ = tcrows.Close()
+				return err
 			}
-			if transcript.IsEditTool(tool) && (!isErr.Valid || isErr.Int64 == 0) {
-				acc.summary.Edits++
+			acc := byKey[sessKey{uid, mach, sess}]
+			if acc == nil {
+				continue
 			}
-			if tool == "Bash" && shellWrite.Valid && shellWrite.Int64 == 1 {
-				acc.summary.ShellEdits++
+			acc.allTools[tool]++
+			if byScript == 1 {
+				acc.summary.ByScriptCalls++
+			} else {
+				acc.summary.ToolCalls++
+				acc.summary.Tools[tool]++
+				if isErr.Valid && isErr.Int64 == 1 {
+					acc.summary.ToolErrors++
+				}
+				if transcript.IsEditTool(tool) && (!isErr.Valid || isErr.Int64 == 0) {
+					acc.summary.Edits++
+				}
+				if tool == "Bash" && shellWrite.Valid && shellWrite.Int64 == 1 {
+					acc.summary.ShellEdits++
+				}
 			}
-		}
-		if tool == "Skill" && target.Valid && strings.TrimSpace(target.String) != "" {
-			sk := strings.TrimSpace(target.String)
-			if !acc.skillSet[sk] {
+			if tool == "Skill" && target.Valid && strings.TrimSpace(target.String) != "" {
+				sk := strings.TrimSpace(target.String)
 				acc.skillSet[sk] = true
+				acc.skillCount[sk]++
 			}
-			acc.skillCount[sk]++
-		}
-		if target.Valid && strings.TrimSpace(target.String) != "" {
-			isCmd := tool == "Bash" || tool == "PowerShell" || targetKind.String == "command"
-			if !hideCommands || !isCmd {
-				acc.cmdTargets[tool+": "+target.String]++
+			if target.Valid && strings.TrimSpace(target.String) != "" {
+				isCmd := tool == "Bash" || tool == "PowerShell" || targetKind.String == "command"
+				if !hideCommands || !isCmd {
+					acc.cmdTargets[tool+": "+target.String]++
+				}
 			}
 		}
-	}
-	if err := closeRows(tcrows); err != nil {
+		return closeRows(tcrows)
+	}); err != nil {
 		return nil, err
 	}
 
 	// Injected skill loads (fact_injected_files kind='skill')
-	// #nosec G202 -- fwhere is built from fixed predicates; values are bound
-	irows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, coalesce(name, 'unknown'), COUNT(*)
-		FROM fact_injected_files WHERE `+fwhere+` AND kind = 'skill' GROUP BY user_id, machine, session, coalesce(name, 'unknown')`, fargs...)
-	if err != nil {
-		return nil, err
-	}
-	for irows.Next() {
-		var uid int64
-		var mach, sess, name string
-		var cnt int
-		if err := irows.Scan(&uid, &mach, &sess, &name, &cnt); err != nil {
-			_ = irows.Close()
-			return nil, err
+	if err := runChunked(func(fwhere string, fargs []any) error {
+		// #nosec G202 -- fwhere is built from fixed predicates; values are bound
+		irows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, coalesce(name, 'unknown'), COUNT(*)
+			FROM fact_injected_files WHERE `+fwhere+` AND kind = 'skill' GROUP BY user_id, machine, session, coalesce(name, 'unknown')`, fargs...)
+		if err != nil {
+			return err
 		}
-		if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
-			acc.skillSet[name] = true
-			if acc.skillCount[name] < cnt {
-				acc.skillCount[name] = cnt
+		for irows.Next() {
+			var uid int64
+			var mach, sess, name string
+			var cnt int
+			if err := irows.Scan(&uid, &mach, &sess, &name, &cnt); err != nil {
+				_ = irows.Close()
+				return err
+			}
+			if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
+				acc.skillSet[name] = true
+				if acc.skillCount[name] < cnt {
+					acc.skillCount[name] = cnt
+				}
 			}
 		}
-	}
-	if err := closeRows(irows); err != nil {
+		return closeRows(irows)
+	}); err != nil {
 		return nil, err
 	}
 
 	// Compactions & subagent spawns
-	// #nosec G202 -- fwhere is built from fixed predicates; values are bound
-	crows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, COUNT(*) FROM fact_compactions WHERE `+fwhere+` GROUP BY user_id, machine, session`, fargs...)
-	if err != nil {
+	if err := runChunked(func(fwhere string, fargs []any) error {
+		// #nosec G202 -- fwhere is built from fixed predicates; values are bound
+		crows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, COUNT(*) FROM fact_compactions WHERE `+fwhere+` GROUP BY user_id, machine, session`, fargs...)
+		if err != nil {
+			return err
+		}
+		for crows.Next() {
+			var uid int64
+			var mach, sess string
+			var cnt int
+			if err := crows.Scan(&uid, &mach, &sess, &cnt); err != nil {
+				_ = crows.Close()
+				return err
+			}
+			if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
+				acc.summary.Compactions += cnt
+			}
+		}
+		return closeRows(crows)
+	}); err != nil {
 		return nil, err
 	}
-	for crows.Next() {
-		var uid int64
-		var mach, sess string
-		var cnt int
-		if err := crows.Scan(&uid, &mach, &sess, &cnt); err != nil {
-			_ = crows.Close()
-			return nil, err
+	if err := runChunked(func(fwhere string, fargs []any) error {
+		// #nosec G202 -- fwhere is built from fixed predicates; values are bound
+		srows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, COUNT(*) FROM fact_spawns WHERE `+fwhere+` GROUP BY user_id, machine, session`, fargs...)
+		if err != nil {
+			return err
 		}
-		if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
-			acc.summary.Compactions = cnt
+		for srows.Next() {
+			var uid int64
+			var mach, sess string
+			var cnt int
+			if err := srows.Scan(&uid, &mach, &sess, &cnt); err != nil {
+				_ = srows.Close()
+				return err
+			}
+			if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
+				acc.summary.Subagents += cnt
+			}
 		}
-	}
-	if err := closeRows(crows); err != nil {
-		return nil, err
-	}
-	// #nosec G202 -- fwhere is built from fixed predicates; values are bound
-	srows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, COUNT(*) FROM fact_spawns WHERE `+fwhere+` GROUP BY user_id, machine, session`, fargs...)
-	if err != nil {
-		return nil, err
-	}
-	for srows.Next() {
-		var uid int64
-		var mach, sess string
-		var cnt int
-		if err := srows.Scan(&uid, &mach, &sess, &cnt); err != nil {
-			_ = srows.Close()
-			return nil, err
-		}
-		if acc := byKey[sessKey{uid, mach, sess}]; acc != nil {
-			acc.summary.Subagents = cnt
-		}
-	}
-	if err := closeRows(srows); err != nil {
+		return closeRows(srows)
+	}); err != nil {
 		return nil, err
 	}
 
@@ -523,6 +656,10 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 	var matched []*sessAcc
 	for _, k := range order {
 		acc := byKey[k]
+		if acc.summary.LastAt == nil && acc.derivedAt > 0 {
+			v := acc.derivedAt
+			acc.summary.LastAt = &v
+		}
 		for sk, n := range acc.skillCount {
 			acc.summary.SkillLoads += n
 			acc.summary.Skills = append(acc.summary.Skills, sk)
@@ -536,7 +673,7 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		}
 		if q.Tool != "" {
 			hasTool := false
-			for tname := range acc.summary.Tools {
+			for tname := range acc.allTools {
 				if strings.EqualFold(tname, q.Tool) {
 					hasTool = true
 					break
@@ -567,7 +704,7 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		matched = append(matched, acc)
 	}
 
-	// Sort matched sessions newest first.
+	// Sort matched sessions newest first by actual event timestamp.
 	sort.SliceStable(matched, func(i, j int) bool {
 		var ti, tj int64
 		if matched[i].summary.LastAt != nil {
@@ -659,7 +796,7 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 			g.SkillLoads += sm.SkillLoads
 			g.OutputTokens += sm.OutputTokens
 		case "tool":
-			for tname, cnt := range sm.Tools {
+			for tname, cnt := range acc.allTools {
 				g := addGroup(tname)
 				g.Sessions++
 				g.ToolCalls += cnt
@@ -722,7 +859,7 @@ func (s *Service) crossSessionCoverage(ctx context.Context, uids []int64, everyo
 		where = strings.Join(ws, " AND ")
 	}
 	// #nosec G202 -- where is built from fixed column predicates; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.file, MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL
 		FROM transcript_pieces p
 		LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 		WHERE `+where+`
@@ -732,14 +869,16 @@ func (s *Service) crossSessionCoverage(ctx context.Context, uids []int64, everyo
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
+		var file string
 		var end int64
 		var has, failed bool
 		var ver, derived sql.NullInt64
-		if err := rows.Scan(&end, &has, &ver, &derived, &failed); err != nil {
+		if err := rows.Scan(&file, &end, &has, &ver, &derived, &failed); err != nil {
 			return err
 		}
 		cov.FilesArchived++
-		current := has && ver.Valid && ver.Int64 == transcript.ParserVersion
+		wantVer := int64(transcript.ParserVersionFor(wire.DetectHarness(file, "", nil)))
+		current := has && ver.Valid && ver.Int64 == wantVer
 		switch {
 		case failed:
 			cov.FilesFailed++

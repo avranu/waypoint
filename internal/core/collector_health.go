@@ -161,14 +161,14 @@ var collectors = []collector{
 		about:   "the server derives per-event facts (model calls, tool calls, turns, compactions...) from each archived transcript file once it has been quiet for 10 minutes (RunSessionFacts); a file that failed is in session_fact_files.error",
 		waiting: `SELECT COUNT(*), MIN(newest) FROM (` + factsWaitingSQL + `)`,
 		args: func(now time.Time) []any {
-			return []any{now.Add(-factsQuiet).UnixMilli(), transcript.ParserVersion, now.Add(-factsRetry).UnixMilli()}
+			return []any{now.Add(-factsQuiet).UnixMilli(), transcript.ParserVersion, now.Add(-factsRetry).UnixMilli(), transcript.WireParserVersion}
 		},
 		output:  `SELECT MAX(f.derived_at) FROM session_fact_files f`,
 		problem: (*Service).factsProblem,
 		also: map[string]collectorQuery{
 			"failed":    {factsFailedSQL, nil},
-			"unknown":   {factsUnknownSQL, []any{transcript.ParserVersion, "", ""}},
-			"undecoded": {factsIgnoredSQL, []any{transcript.ParserVersion, "undecoded/", "undecoded/"}},
+			"unknown":   {factsUnknownSQL, []any{transcript.ParserVersion, "", "", transcript.WireParserVersion}},
+			"undecoded": {factsIgnoredSQL, []any{transcript.ParserVersion, "undecoded/", "undecoded/", transcript.WireParserVersion}},
 		},
 		scans: map[string]string{
 			"p": "transcript_pieces is read whole, grouped by file, every 5 minutes: one row per stored piece, no index leads with created_at",

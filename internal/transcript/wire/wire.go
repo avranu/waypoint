@@ -17,6 +17,7 @@ import (
 	"io"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -154,6 +155,7 @@ type ToolResultBlock struct {
 	Refused      bool
 	LinesAdded   *int64
 	LinesRemoved *int64
+	Media        json.RawMessage // Antigravity GENERIC media attachments (image/audio URIs)
 	// Spawn result metadata when this result settles an Agent/Task call.
 	AgentID         string
 	AgentType       string
@@ -207,6 +209,14 @@ type SystemBlock struct {
 
 // uuidSuffixRE matches a trailing canonical UUID (v1-v7 / RFC 4122).
 var uuidSuffixRE = lazyre.New(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
+
+// uuidExactRE matches a standalone canonical 36-char RFC 4122 UUID.
+var uuidExactRE = lazyre.New(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// IsUUID reports whether s is a canonical 36-character RFC 4122 UUID.
+func IsUUID(s string) bool {
+	return uuidExactRE.MatchString(strings.TrimSpace(s))
+}
 
 // DetectHarness resolves the harness name from file key, kind, and optionally
 // the first non-empty JSONL line when file/kind do not name a harness.
@@ -488,6 +498,24 @@ func normalizeAntigravityToolWire(rawTool string, rawArgs json.RawMessage) (stri
 				}
 			}
 			return "WebFetch", rawArgs
+		case "send_message":
+			var m map[string]any
+			if json.Unmarshal(rawArgs, &m) == nil {
+				out := map[string]any{}
+				if to := firstNonEmpty(strField(m, "Recipient"), strField(m, "recipient"), strField(m, "to")); to != "" {
+					out["to"] = to
+				}
+				if rk := firstNonEmpty(strField(m, "recipient_kind"), strField(m, "RecipientKind")); rk != "" {
+					out["recipient_kind"] = rk
+				}
+				if msg := firstNonEmpty(strField(m, "Message"), strField(m, "message")); msg != "" {
+					out["message"] = msg
+				}
+				if b, err := json.Marshal(out); err == nil {
+					return "SendMessage", b
+				}
+			}
+			return "SendMessage", rawArgs
 		}
 		if rest, ok := strings.CutPrefix(rawTool, "mcp_"); ok {
 			if server, tool, ok := strings.Cut(rest, "_"); ok && server != "" && tool != "" {
@@ -637,8 +665,8 @@ func populateToolFields(tb *ToolUseBlock, raw json.RawMessage) {
 	case "Skill":
 		tb.SkillName = firstNonEmpty(strField(m, "skill"), strField(m, "name"))
 	case "SendMessage":
-		tb.Recipient = strField(m, "to")
-		tb.Detail = strField(m, "recipient_kind")
+		tb.Recipient = firstNonEmpty(strField(m, "to"), strField(m, "Recipient"), strField(m, "recipient"))
+		tb.Detail = firstNonEmpty(strField(m, "recipient_kind"), strField(m, "RecipientKind"))
 	case "TodoWrite":
 		if todos, ok := m["todos"].([]any); ok {
 			n := int64(len(todos))
@@ -692,6 +720,10 @@ func extractEditPaths(m map[string]any) []string {
 	return nil
 }
 
+// unquoteAgyArgs decodes Antigravity compact transcript.jsonl's JSON-stringified
+// argument values (quoted strings like "\"go test\"", stringified ints/bools
+// like "10000"/"true", and stringified arrays/objects like "[{...}]") so
+// downstream normalizers see real typed JSON values.
 func unquoteAgyArgs(raw json.RawMessage) json.RawMessage {
 	var m map[string]any
 	if json.Unmarshal(raw, &m) != nil {
@@ -699,7 +731,7 @@ func unquoteAgyArgs(raw json.RawMessage) json.RawMessage {
 	}
 	for k, v := range m {
 		if s, ok := v.(string); ok {
-			m[k] = unquoteAgyString(s)
+			m[k] = decodeAgyCompactValue(k, s)
 		}
 	}
 	out, err := json.Marshal(m)
@@ -707,6 +739,59 @@ func unquoteAgyArgs(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	return out
+}
+
+// agyStringKeys are Antigravity tool arg keys that must remain strings even if
+// their text happens to look numeric or boolean (e.g. a Recipient ID or Path).
+var agyStringKeys = map[string]bool{
+	"CommandLine": true, "command": true, "Command": true,
+	"Path": true, "AbsolutePath": true, "TargetFile": true, "file_path": true, "path": true,
+	"Prompt": true, "prompt": true, "Message": true, "message": true,
+	"Recipient": true, "recipient": true, "to": true,
+	"Query": true, "query": true, "Pattern": true, "pattern": true,
+	"Target": true, "Replacement": true, "Content": true,
+	"Cwd": true, "cwd": true, "WorkingDirectory": true,
+	"TypeName": true, "Role": true, "Model": true, "Action": true, "TaskId": true,
+}
+
+func decodeAgyCompactValue(key, s string) any {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return s
+	}
+	// JSON-encoded string literal: "\"foo\"" -> "foo".
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		var unq string
+		if json.Unmarshal([]byte(trimmed), &unq) == nil {
+			return unq
+		}
+	}
+	if agyStringKeys[key] {
+		return s
+	}
+	// JSON-encoded object or array: "[{...}]" or "{...}".
+	if (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']') ||
+		(trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') {
+		var parsed any
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			return parsed
+		}
+	}
+	// JSON-encoded boolean.
+	switch trimmed {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	// JSON-encoded integer/float for non-string keys (e.g. WaitMsBeforeAsync, StartLine, EndLine).
+	if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		return n
+	}
+	if f, err := strconv.ParseFloat(trimmed, 64); err == nil && strings.ContainsAny(trimmed, ".eE") {
+		return f
+	}
+	return s
 }
 
 func unquoteAgyString(s string) string {
@@ -751,6 +836,9 @@ func parseInt64Field(v any) (int64, bool) {
 		return x, true
 	case json.Number:
 		n, err := x.Int64()
+		return n, err == nil
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
 		return n, err == nil
 	}
 	return 0, false

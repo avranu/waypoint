@@ -86,13 +86,13 @@ func TestMultiHarnessFactsDerivationPrefixLookupAndCrossQuery(t *testing.T) {
 	// Record an agent_session for Claude human session and Antigravity review session.
 	ag := agentActor(e.admin, "anthropic/claude-code")
 	if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
-		hook("box1", "claude-human-1", "SessionStart", func(h *HookEvent) { h.Repo = "Jess/waypoint" }),
+		hook("box1", "claude-human-1", "SessionStart", func(h *HookEvent) { h.Repo = "acme/app" }),
 		hook("box1", "claude-human-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "investigate facts" }),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	resRev, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
-		hook("box1", "agy-main-1", "SessionStart", func(h *HookEvent) { h.Repo = "Jess/waypoint" }),
+		hook("box1", "agy-main-1", "SessionStart", func(h *HookEvent) { h.Repo = "acme/app" }),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -247,5 +247,164 @@ func TestMultiHarnessFactsDerivationPrefixLookupAndCrossQuery(t *testing.T) {
 	}
 	if _, err := e.s.QuerySessionFacts(e.ctx, agentTok, CrossSessionFactsQuery{User: "all"}); err == nil {
 		t.Fatal("expected forbidden for agent reading user=all")
+	}
+	// 5. Admin's agent shell naming a nonexistent user must get ErrForbidden (not ErrNotFound user enumeration).
+	agentShell := &Actor{
+		User:        e.admin.User,
+		AgentEnv:    "claude",
+		Permissions: permissionSet([]Permission{PermUsageRead, PermTranscriptsRead}),
+	}
+	if _, err := e.s.QuerySessionFacts(e.ctx, agentShell, CrossSessionFactsQuery{User: "nonexistent-user-xyz"}); err == nil || !strings.Contains(err.Error(), "leaving out --user") {
+		t.Fatalf("admin agent shell reading nonexistent user = %v, want forbidden", err)
+	}
+	// 6. --tool filter must match by_script=1 tool calls (Edit on claude-human-1 ran via <synthetic>).
+	editRes, err := e.s.QuerySessionFacts(e.ctx, e.admin, CrossSessionFactsQuery{Tool: "Edit", Harness: "claude"})
+	if err != nil || editRes.Totals.Sessions != 1 || editRes.Sessions[0].CanonicalSession != "claude-human-1" {
+		t.Fatalf("Tool=Edit should match by_script=1 call on claude-human-1, got %+v err=%v", editRes, err)
+	}
+}
+
+// TestSessionFactsPerHarnessVersionMainKindEventTimeAndIndexes proves:
+// 1. Existing Claude files at ParserVersion=8 are NOT re-derived when DeriveSessionFacts runs.
+// 2. A Claude human session with subagents/agent-1.jsonl still classifies as "human" (never "subagent").
+// 3. Since/Until filter by actual session event timestamps (first_at/last_at), not derived_at.
+// 4. Codex prefix lookup enforces UUID boundary so short strings cannot over-match.
+// 5. backfillSessionFactFileMetadata populates legacy NULL metadata rows and uses the partial index.
+func TestSessionFactsPerHarnessVersionMainKindEventTimeAndIndexes(t *testing.T) {
+	e := newEnv(t)
+	e.s.cfg.TranscriptDir = t.TempDir()
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	e.setClock(base)
+
+	ag := agentActor(e.admin, "anthropic/claude-code")
+	if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{
+		hook("box1", "claude-parent-1", "SessionStart", func(h *HookEvent) { h.Repo = "acme/app" }),
+		hook("box1", "claude-parent-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "do work" }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ingest := func(sess, file, kind, body string) {
+		t.Helper()
+		r, err := e.s.IngestTranscript(e.ctx, e.admin, TranscriptPieceIn{
+			Machine: "box1", Session: sess, File: file, Kind: kind,
+			FP: "fp-" + sess + "-" + file + "#0", From: 0, To: int64(len(body)), Redacted: true, Gzip: gzipTestBytes(t, []byte(body)),
+		})
+		if err != nil || r.Status != "stored" {
+			t.Fatalf("IngestTranscript(%s/%s): %+v %v", sess, file, r, err)
+		}
+	}
+
+	// Main file with an old January 2026 event timestamp + subagent file under the SAME session.
+	ingest("claude-parent-1", "main", "main",
+		`{"type":"user","uuid":"u1","timestamp":"2026-01-15T10:00:00Z","message":{"role":"user","content":"january work"}}`+"\n")
+	ingest("claude-parent-1", "subagents/agent-1.jsonl", "Explore",
+		`{"type":"user","uuid":"u2","timestamp":"2026-01-15T10:01:00Z","isSidechain":true,"agentId":"1","message":{"role":"user","content":"sub work"}}`+"\n")
+	// Codex file with short suffix "-1" to verify UUID boundary check.
+	ingest("codex-rollout-2026-12-25-1", "codex/main.jsonl", "codex",
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:00Z","payload":{"type":"message","role":"user","content":"december work"}}`+"\n")
+
+	e.setClock(base.Add(factsQuiet + time.Minute))
+	run, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || run.Derived != 3 {
+		t.Fatalf("first derive = %+v err=%v, want 3", run, err)
+	}
+
+	// 1. Verify Claude derived at ParserVersion=8 and Codex at WireParserVersion=9,
+	//    and a second DeriveSessionFacts run re-derives ZERO files.
+	var claudeVer, codexVer int
+	if err := e.s.db.R.QueryRow(`SELECT parser_version FROM session_fact_files WHERE session = 'claude-parent-1' AND file = 'main'`).Scan(&claudeVer); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT parser_version FROM session_fact_files WHERE session = 'codex-rollout-2026-12-25-1'`).Scan(&codexVer); err != nil {
+		t.Fatal(err)
+	}
+	if claudeVer != 8 || codexVer != 9 {
+		t.Fatalf("parser versions: claude=%d codex=%d, want 8 and 9", claudeVer, codexVer)
+	}
+	run2, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || run2.Waiting != 0 || run2.Derived != 0 {
+		t.Fatalf("second derive should do zero work, got %+v err=%v", run2, err)
+	}
+
+	// 2. Claude session with subagents/agent-1.jsonl MUST classify as "human", NOT "subagent".
+	humanRes, err := e.s.QuerySessionFacts(e.ctx, e.admin, CrossSessionFactsQuery{Harness: "claude"})
+	if err != nil || len(humanRes.Sessions) != 1 || humanRes.Sessions[0].SessionKind != SessionKindHuman {
+		t.Fatalf("claude session with subagent misclassified: %+v err=%v", humanRes, err)
+	}
+
+	// 3. Since=2026-12-01 excludes the January session even though derived_at is 2026-12-25!
+	dec1 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	decRes, err := e.s.QuerySessionFacts(e.ctx, e.admin, CrossSessionFactsQuery{Since: &dec1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decRes.Totals.Sessions != 1 || decRes.Sessions[0].Harness != "codex" {
+		t.Fatalf("Since=2026-12-01 should include only December codex session (not January claude session derived in Dec): %+v", decRes.Sessions)
+	}
+
+	// 4. Short non-UUID "1" must NOT over-match codex-rollout-2026-12-25-1.
+	if _, err := e.s.SessionFacts(e.ctx, e.admin, FactsQuery{Session: "1"}); err == nil {
+		t.Fatal("short non-UUID '1' should not match codex-rollout-2026-12-25-1")
+	}
+
+	// 5. backfillSessionFactFileMetadata fills legacy NULL metadata rows and uses partial index.
+	if _, err := e.s.db.W.Exec(`UPDATE session_fact_files SET canonical_session = NULL, harness = NULL, session_kind = NULL, first_at = NULL, last_at = NULL WHERE session = 'claude-parent-1' AND file = 'main'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.backfillSessionFactFileMetadata(e.ctx, 50); err != nil {
+		t.Fatal(err)
+	}
+	var gotCanon, gotHarness, gotKind string
+	var gotFirst, gotLast int64
+	if err := e.s.db.R.QueryRow(`SELECT canonical_session, harness, session_kind, first_at, last_at FROM session_fact_files WHERE session = 'claude-parent-1' AND file = 'main'`).Scan(&gotCanon, &gotHarness, &gotKind, &gotFirst, &gotLast); err != nil {
+		t.Fatal(err)
+	}
+	if gotCanon != "claude-parent-1" || gotHarness != "claude" || gotKind != SessionKindHuman || gotFirst <= 0 || gotLast <= 0 {
+		t.Fatalf("backfill metadata = (%q, %q, %q, %d, %d)", gotCanon, gotHarness, gotKind, gotFirst, gotLast)
+	}
+
+	// Verify EXPLAIN QUERY PLAN uses partial index for backfill and fact_*_uid index for fact queries.
+	var detail string
+	rows, err := e.s.db.R.Query(`EXPLAIN QUERY PLAN SELECT f.user_id FROM session_fact_files f WHERE f.canonical_session IS NULL OR f.harness IS NULL OR f.session_kind IS NULL LIMIT 200`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var a, b, c int
+		var d string
+		_ = rows.Scan(&a, &b, &c, &d)
+		detail += d + "\n"
+	}
+	_ = rows.Close()
+	if !strings.Contains(detail, "idx_session_fact_files_needs_meta") {
+		t.Fatalf("backfill query did not use idx_session_fact_files_needs_meta:\n%s", detail)
+	}
+	for _, tc := range []struct {
+		table string
+		idx   string
+	}{
+		{"fact_tool_calls", "fact_tool_calls_uid"},
+		{"fact_turns", "fact_turns_uid"},
+		{"fact_model_calls", "fact_model_calls_uid"},
+		{"fact_injected_files", "fact_injected_files_uid"},
+		{"fact_compactions", "fact_compactions_uid"},
+		{"fact_spawns", "fact_spawns_uid"},
+	} {
+		var factPlan string
+		frows, err := e.s.db.R.Query(`EXPLAIN QUERY PLAN SELECT user_id, machine, session FROM ` + tc.table + ` WHERE session IN ('claude-parent-1') AND user_id IN (1)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for frows.Next() {
+			var a, b, c int
+			var d string
+			_ = frows.Scan(&a, &b, &c, &d)
+			factPlan += d + "\n"
+		}
+		_ = frows.Close()
+		if !strings.Contains(factPlan, tc.idx) || strings.Contains(factPlan, "SCAN "+tc.table) {
+			t.Fatalf("%s query should seek via %s (no full-table scan):\n%s", tc.table, tc.idx, factPlan)
+		}
 	}
 }

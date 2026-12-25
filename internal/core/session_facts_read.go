@@ -11,6 +11,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/transcript"
+	"git.jmann.me/claude/waypoint/internal/transcript/wire"
 )
 
 // FactsQuery names one session, or one task (its key).
@@ -442,12 +443,24 @@ func (s *Service) resolveFactSessionCandidates(ctx context.Context, userID int64
 	if len(conds) > 0 {
 		prefix = strings.Join(conds, " AND ") + " AND "
 	}
-	likeEsc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(session)
-	pArgs := append(append([]any{}, args...),
-		session, "agy-"+session, "opencode-"+session, "codex-"+session, "codex-%-"+likeEsc)
+	// Only use the codex-%-<uuid> suffix LIKE when the caller gave a full
+	// canonical UUID so short IDs cannot over-match arbitrary Codex rollouts.
+	var pQuery string
+	var pArgs []any
+	if wire.IsUUID(session) {
+		likeEsc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(session)
+		pQuery = `SELECT DISTINCT session FROM transcript_pieces
+			WHERE ` + prefix + `(session IN (?, ?, ?, ?) OR session LIKE ? ESCAPE '\')`
+		pArgs = append(append([]any{}, args...),
+			session, "agy-"+session, "opencode-"+session, "codex-"+session, "codex-%-"+likeEsc)
+	} else {
+		pQuery = `SELECT DISTINCT session FROM transcript_pieces
+			WHERE ` + prefix + `session IN (?, ?, ?, ?)`
+		pArgs = append(append([]any{}, args...),
+			session, "agy-"+session, "opencode-"+session, "codex-"+session)
+	}
 	// #nosec G202 -- prefix is built from fixed column conditions; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT session FROM transcript_pieces
-		WHERE `+prefix+`(session IN (?, ?, ?, ?) OR session LIKE ? ESCAPE '\')`, pArgs...)
+	rows, err := s.db.R.QueryContext(ctx, pQuery, pArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -506,7 +519,7 @@ func (s *Service) factsStatus(ctx context.Context, scopes []factScope, st *Facts
 	}
 	w, args := scopesWhere(sessions, "p.")
 	// #nosec G202 -- w is built from fixed conditions; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL, f.unknown, f.ignored
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.file, MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL, f.unknown, f.ignored
 		FROM transcript_pieces p
 		LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 		WHERE `+w+`
@@ -518,15 +531,17 @@ func (s *Service) factsStatus(ctx context.Context, scopes []factScope, st *Facts
 	unknown := map[string]int64{}
 	undecoded := map[string]int64{}
 	for rows.Next() {
+		var file string
 		var end int64
 		var has, failed bool
 		var version, derived sql.NullInt64
 		var unk, ign sql.NullString
-		if err := rows.Scan(&end, &has, &version, &derived, &failed, &unk, &ign); err != nil {
+		if err := rows.Scan(&file, &end, &has, &version, &derived, &failed, &unk, &ign); err != nil {
 			return err
 		}
 		st.FilesArchived++
-		current := has && version.Valid && version.Int64 == transcript.ParserVersion
+		wantVer := int64(transcript.ParserVersionFor(wire.DetectHarness(file, "", nil)))
+		current := has && version.Valid && version.Int64 == wantVer
 		switch {
 		case failed:
 			st.FilesFailed++

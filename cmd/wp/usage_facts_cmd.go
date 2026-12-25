@@ -72,14 +72,15 @@ func cmdUsageFacts(c *cli, args []string) error {
 	across := fs.Bool("across", false, "query and group facts across sessions")
 	tool := fs.String("tool", "", "across: only sessions using canonical `TOOL` (e.g. Bash, Edit, Skill)")
 	skill := fs.String("skill", "", "across: only sessions loading `SKILL`")
-	byScript := fs.String("by-script", "", "across: filter by inline/REPL script calls (true or false)")
-	kind := fs.String("kind", "", "across: canonical session kind (human|autopilot|review|subagent|runner|automation|unknown)")
-	sessionKind := fs.String("session-kind", "", "across: alias for --kind")
-	harnessName := fs.String("harness", "", "across: harness (claude|antigravity|codex|opencode)")
-	repo := fs.String("repo", "", "across: repository (owner/repo)")
-	since := fs.String("since", "", "across: window (e.g. 30d, 12h, 2w, or RFC3339 timestamp)")
-	groupBy := fs.String("group-by", "", "across: group by session_kind|harness|machine|repo|tool|skill|model")
-	limit := fs.Int("limit", 50, "across: maximum sessions to return (up to 500)")
+	byScript := fs.String("by-script", "", "across: filter by inline/REPL script calls (`BOOL`: true or false)")
+	kind := fs.String("kind", "", "across: canonical session `KIND` (human|autopilot|review|subagent|runner|automation|unknown)")
+	sessionKind := fs.String("session-kind", "", "across: alias for --kind (`KIND`)")
+	harnessName := fs.String("harness", "", "across: `HARNESS` (claude|antigravity|codex|opencode)")
+	repo := fs.String("repo", "", "across: repository `OWNER/REPO`")
+	since := fs.String("since", "", "across: lower time bound `WHEN` (e.g. 30d, 12h, 2w, or RFC3339 timestamp)")
+	until := fs.String("until", "", "across: upper time bound `WHEN` (e.g. 1d, 12h, or RFC3339 timestamp)")
+	groupBy := fs.String("group-by", "", "across: group by `DIMENSION` (session_kind|harness|machine|repo|tool|skill|model)")
+	limit := fs.Int("limit", 50, "across: maximum `N` sessions to return (up to 500)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -88,7 +89,7 @@ func cmdUsageFacts(c *cli, args []string) error {
 	if effKind == "" {
 		effKind = *kind
 	}
-	isAcross := *across || *tool != "" || *skill != "" || *byScript != "" || effKind != "" || *harnessName != "" || *repo != "" || *since != "" || *groupBy != ""
+	isAcross := *across || *tool != "" || *skill != "" || *byScript != "" || effKind != "" || *harnessName != "" || *repo != "" || *since != "" || *until != "" || *groupBy != ""
 	if isAcross {
 		if *task != "" || *session != "" || len(pos) > 0 {
 			return c.usage("--across cannot be combined with a session id or task key")
@@ -128,6 +129,13 @@ func cmdUsageFacts(c *cli, args []string) error {
 				return c.usage("%v", err)
 			}
 			q.Set("since", strconv.FormatInt(ms, 10))
+		}
+		if *until != "" {
+			ms, err := parseSinceFlagMS(*until)
+			if err != nil {
+				return c.usage("%v", err)
+			}
+			q.Set("until", strconv.FormatInt(ms, 10))
 		}
 		if *groupBy != "" {
 			q.Set("group_by", *groupBy)

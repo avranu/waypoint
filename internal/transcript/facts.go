@@ -10,10 +10,26 @@
 // appears, so a store can keep it once per session.
 package transcript
 
-// ParserVersion is stored on every row the parser produced; a bump re-derives
-// every archived file. Change it whenever the parser would produce different
-// rows from the same bytes.
-const ParserVersion = 9 // 9: multi-harness facts via internal/transcript/wire (antigravity, codex, opencode)
+// ParserVersion is stored on every Claude Code row the parser produced; a bump
+// re-derives every archived Claude file. Keep Claude at 8 when only non-Claude
+// wire derivation changes so production does not re-derive unchanged Claude
+// transcripts.
+const ParserVersion = 8 // 8: api-request-route, context_sections, auto_mode_rules, pdf_reference
+
+// WireParserVersion is stored on non-Claude harness rows derived via
+// internal/transcript/wire (Antigravity, Codex, OpenCode).
+const WireParserVersion = 9 // 9: multi-harness facts via internal/transcript/wire
+
+// ParserVersionFor returns the current parser version for harness ("claude" or
+// empty uses ParserVersion; Antigravity/Codex/OpenCode use WireParserVersion).
+func ParserVersionFor(harness string) int {
+	switch harness {
+	case "", "claude":
+		return ParserVersion
+	default:
+		return WireParserVersion
+	}
+}
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"

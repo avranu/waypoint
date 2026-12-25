@@ -79,4 +79,26 @@ func TestAPIUsageFactsQueryAndACLs(t *testing.T) {
 	if code, _ := uClient.do("GET", "/api/v1/usage/facts/query", nil); code != http.StatusForbidden {
 		t.Fatalf("usage-only token status = %d, want 403", code)
 	}
+
+	// Unauthenticated request gets 401.
+	anon := &client{t: t, base: a.ts.URL, http: http.DefaultClient}
+	if code, _ := anon.do("GET", "/api/v1/usage/facts/query", nil); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", code)
+	}
+
+	// Agent shell naming a nonexistent user gets 403 (not 404 user-enumeration oracle).
+	resp3, err := a.req("GET", "/api/v1/usage/facts/query?user=does-not-exist", nil, map[string]string{"X-Waypoint-Agent-Env": "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("agent user=does-not-exist status = %d, want 403", resp3.StatusCode)
+	}
+
+	// Until bound filters out newer sessions.
+	var empty core.CrossSessionFactsResult
+	if code := a.human.json("GET", "/api/v1/usage/facts/query?until=1700000000000", nil, &empty); code != http.StatusOK || empty.Totals.Sessions != 0 {
+		t.Fatalf("until=2023 expected 0 sessions, got code=%d totals=%+v", code, empty.Totals)
+	}
 }

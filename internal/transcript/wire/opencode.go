@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -9,7 +10,9 @@ import (
 // openCodeDecoder supports BOTH legacy line-1 snapshot exports
 // ("type":"opencode_session") and new append-only delta exports
 // ("type":"opencode_session_init" + appended opencode_message / opencode_part
-// updates), settling messages and parts by ID using last-wins-by-ID semantics.
+// updates), as well as both OpenCode v1 (session/message/part) and v2.6+
+// (session_v2/session_message/session_part) JSON shapes, settling messages and
+// parts by ID using last-wins-by-ID semantics.
 type openCodeDecoder struct {
 	opts      Options
 	st        *Stats
@@ -49,6 +52,11 @@ type ocRowLine struct {
 	ID          string          `json:"id"`
 	MessageID   string          `json:"message_id"`
 	SessionID   string          `json:"session_id"`
+	Role        string          `json:"role"`      // v2 session_message.type
+	MsgType     string          `json:"msg_type"`  // v2 session_message.type alias
+	PartType    string          `json:"part_type"` // v2 session_part.type
+	CallID      string          `json:"call_id"`   // v2 session_part.call_id
+	Ordinal     *int            `json:"ordinal"`   // v2 session_part.ordinal
 	TimeCreated int64           `json:"time_created"`
 	TimeUpdated int64           `json:"time_updated"`
 	Data        json.RawMessage `json:"data"`
@@ -57,6 +65,7 @@ type ocRowLine struct {
 type ocStoredMsg struct {
 	seq         int
 	id          string
+	roleHint    string
 	timeCreated int64
 	timeUpdated int64
 	data        json.RawMessage
@@ -66,19 +75,24 @@ type ocStoredPart struct {
 	seq         int
 	id          string
 	messageID   string
+	partType    string
+	callID      string
 	timeCreated int64
 	timeUpdated int64
 	data        json.RawMessage
 }
 
 type ocMsgData struct {
-	Role   string `json:"role"`
-	Model  string `json:"modelID"`
-	Model2 string `json:"model"`
-	Tokens *struct {
+	Role    string          `json:"role"`
+	Text    string          `json:"text"`    // v2 user prompt text lives directly on session_message.data
+	ModelID string          `json:"modelID"` // v1 string
+	Model   json.RawMessage `json:"model"`   // v1 string OR v2 object {"id":...,"providerID":...}
+	Tokens  *struct {
 		Input     *int64 `json:"input"`
 		Output    *int64 `json:"output"`
 		Reasoning *int64 `json:"reasoning"`
+		CacheRead *int64 `json:"cacheRead"`
+		CacheW    *int64 `json:"cacheWrite"`
 		Cache     *struct {
 			Read  *int64 `json:"read"`
 			Write *int64 `json:"write"`
@@ -88,17 +102,108 @@ type ocMsgData struct {
 
 type ocPartData struct {
 	Type  string `json:"type"`
+	ID    string `json:"id"`
 	Text  string `json:"text"`
-	Tool  string `json:"tool"`
+	Tool  string `json:"tool"` // v1 tool name
+	Name  string `json:"name"` // v2 tool name
 	State *struct {
 		Status   string          `json:"status"`
 		Input    json.RawMessage `json:"input"`
-		Output   string          `json:"output"`
-		Error    string          `json:"error"`
+		Output   string          `json:"output"`  // v1 string output
+		Content  json.RawMessage `json:"content"` // v2 content array [{type,text}] or string
+		Error    json.RawMessage `json:"error"`   // v1 string OR v2 object {"type":...,"message":...}
 		Metadata struct {
-			Exit *int64 `json:"exit"`
+			Exit     *int64 `json:"exit"`
+			ExitCode *int64 `json:"exit_code"`
 		} `json:"metadata"`
 	} `json:"state"`
+}
+
+// extractOCModel decodes OpenCode's model field whether it is a JSON string
+// (v1) or an object {"id": "...", "providerID": "..."} (v2.6+).
+func extractOCModel(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	if raw[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	if raw[0] == '{' {
+		var obj struct {
+			ID         string `json:"id"`
+			ModelID    string `json:"modelID"`
+			Model      string `json:"model"`
+			ProviderID string `json:"providerID"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			return strings.TrimSpace(firstNonEmpty(obj.ID, obj.ModelID, obj.Model))
+		}
+	}
+	return ""
+}
+
+// extractOCError decodes OpenCode's state.error field whether it is a plain
+// JSON string (v1) or a structured object {"type":..., "message":...} (v2.6+).
+func extractOCError(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	if raw[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	if raw[0] == '{' {
+		var obj struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Error   string `json:"error"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			return strings.TrimSpace(firstNonEmpty(obj.Message, obj.Error, obj.Type))
+		}
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// extractOCContent decodes OpenCode v2's state.content (array of content
+// blocks [{type, text}] or string).
+func extractOCContent(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	if raw[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if raw[0] == '[' {
+		var items []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(raw, &items) == nil {
+			var parts []string
+			for _, it := range items {
+				if it.Text != "" {
+					parts = append(parts, it.Text)
+				}
+			}
+			return strings.Join(parts, "\n")
+		}
+	}
+	return ""
 }
 
 func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) error {
@@ -120,7 +225,6 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 			d.meta = &s
 			d.metaSeq = seq
 		} else {
-			// Merge any richer fields from subsequent metadata updates.
 			if s.ID != "" {
 				d.meta.ID = s.ID
 			}
@@ -161,6 +265,7 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 		d.msgs[id] = ocStoredMsg{
 			seq:         seq,
 			id:          id,
+			roleHint:    strings.ToLower(strings.TrimSpace(firstNonEmpty(row.Role, row.MsgType))),
 			timeCreated: row.TimeCreated,
 			timeUpdated: row.TimeUpdated,
 			data:        append(json.RawMessage(nil), row.Data...),
@@ -175,7 +280,11 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 		}
 		id := row.ID
 		if id == "" {
-			id = fmt.Sprintf("oc-part-%d", seq)
+			if row.MessageID != "" && row.Ordinal != nil {
+				id = fmt.Sprintf("%s:%d", row.MessageID, *row.Ordinal)
+			} else {
+				id = fmt.Sprintf("oc-part-%d", seq)
+			}
 		}
 		if _, exists := d.parts[id]; !exists {
 			d.partOrder = append(d.partOrder, id)
@@ -184,6 +293,8 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 			seq:         seq,
 			id:          id,
 			messageID:   row.MessageID,
+			partType:    strings.ToLower(strings.TrimSpace(row.PartType)),
+			callID:      strings.TrimSpace(row.CallID),
 			timeCreated: row.TimeCreated,
 			timeUpdated: row.TimeUpdated,
 			data:        append(json.RawMessage(nil), row.Data...),
@@ -270,9 +381,13 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 		m := d.msgs[id]
 		var md ocMsgData
 		if json.Unmarshal(m.data, &md) == nil {
-			msgRole[id] = strings.ToLower(strings.TrimSpace(md.Role))
-			msgModel[id] = firstNonEmpty(md.Model, md.Model2, sessionModel)
+			role := strings.ToLower(strings.TrimSpace(firstNonEmpty(md.Role, m.roleHint)))
+			msgRole[id] = role
+			msgModel[id] = firstNonEmpty(md.ModelID, extractOCModel(md.Model), sessionModel)
 			msgData[id] = md
+		} else {
+			msgRole[id] = m.roleHint
+			msgModel[id] = sessionModel
 		}
 	}
 
@@ -287,23 +402,24 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 		}
 	}
 
-	emitPart := func(p ocStoredPart, role, model string) error {
+	emitPart := func(p ocStoredPart, role, model string) (emittedUserText bool, err error) {
 		var pd ocPartData
 		if err := json.Unmarshal(p.data, &pd); err != nil {
 			d.st.Ignored["undecoded/opencode_part"]++
-			return nil
+			return false, nil
 		}
 		var at *int64
 		if p.timeCreated > 0 {
 			at = ptr(p.timeCreated)
 		}
-		switch pd.Type {
+		ptype := strings.ToLower(strings.TrimSpace(firstNonEmpty(pd.Type, p.partType)))
+		switch ptype {
 		case "text":
 			if strings.TrimSpace(pd.Text) == "" {
-				return nil
+				return false, nil
 			}
 			if role == "user" {
-				return emit(Block{
+				return true, emit(Block{
 					Kind:       BlockUserProse,
 					Harness:    HarnessOpenCode,
 					Role:       RoleUser,
@@ -319,7 +435,7 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 					RawType:    "opencode_part/text",
 				})
 			}
-			return emit(Block{
+			return false, emit(Block{
 				Kind:      BlockAssistantProse,
 				Harness:   HarnessOpenCode,
 				Role:      RoleAssistant,
@@ -337,9 +453,9 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 
 		case "reasoning":
 			if strings.TrimSpace(pd.Text) == "" {
-				return nil
+				return false, nil
 			}
-			return emit(Block{
+			return false, emit(Block{
 				Kind:      BlockThinking,
 				Harness:   HarnessOpenCode,
 				Role:      RoleAssistant,
@@ -357,16 +473,18 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 
 		case "tool":
 			if pd.State == nil {
-				return nil
+				return false, nil
 			}
-			tb := NormalizeTool(HarnessOpenCode, p.id, pd.Tool, pd.State.Input, false)
+			toolName := firstNonEmpty(pd.Tool, pd.Name)
+			callID := firstNonEmpty(pd.ID, p.callID, p.id)
+			tb := NormalizeTool(HarnessOpenCode, callID, toolName, pd.State.Input, false)
 			if err := emit(Block{
 				Kind:      BlockToolUse,
 				Harness:   HarnessOpenCode,
 				Role:      RoleTool,
 				Seq:       p.seq,
 				At:        at,
-				UID:       p.id,
+				UID:       callID,
 				Thread:    thread,
 				Sidechain: isSub,
 				MessageID: p.messageID,
@@ -375,29 +493,34 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 				RawType:   "opencode_part/tool",
 				Tool:      tb,
 			}); err != nil {
-				return err
+				return false, err
 			}
 			st := strings.ToLower(strings.TrimSpace(pd.State.Status))
 			if st == "pending" || st == "running" {
-				return nil
+				return false, nil
 			}
-			outText := strings.TrimSpace(firstNonEmpty(pd.State.Error, pd.State.Output))
+			errStr := extractOCError(pd.State.Error)
+			outStr := firstNonEmpty(pd.State.Output, extractOCContent(pd.State.Content))
+			outText := strings.TrimSpace(firstNonEmpty(errStr, outStr))
 			outBytes := int64(len(outText))
 			exit := pd.State.Metadata.Exit
-			isErr := st == "error" || st == "failed" || pd.State.Error != "" || (exit != nil && *exit != 0)
+			if exit == nil {
+				exit = pd.State.Metadata.ExitCode
+			}
+			isErr := st == "error" || st == "failed" || errStr != "" || (exit != nil && *exit != 0)
 			var resAt *int64
 			if p.timeUpdated > 0 {
 				resAt = ptr(p.timeUpdated)
 			} else {
 				resAt = at
 			}
-			return emit(Block{
+			return false, emit(Block{
 				Kind:      BlockToolResult,
 				Harness:   HarnessOpenCode,
 				Role:      RoleTool,
 				Seq:       p.seq,
 				At:        resAt,
-				UID:       p.id + ":result",
+				UID:       callID + ":result",
 				Thread:    thread,
 				Sidechain: isSub,
 				Text:      outText,
@@ -406,19 +529,19 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 				Cwd:       cwd,
 				RawType:   "opencode_part/tool_result",
 				Result: &ToolResultBlock{
-					ToolUseID:   p.id,
+					ToolUseID:   callID,
 					Output:      outText,
 					OutputBytes: &outBytes,
 					IsError:     &isErr,
-					Error:       pd.State.Error,
+					Error:       errStr,
 					ExitCode:    exit,
 					Status:      st,
 				},
 			})
 
 		default:
-			d.st.Ignored["opencode_part/"+pd.Type]++
-			return nil
+			d.st.Ignored["opencode_part/"+ptype]++
+			return false, nil
 		}
 	}
 
@@ -427,20 +550,26 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 		role := msgRole[mid]
 		model := msgModel[mid]
 		md := msgData[mid]
+		var at *int64
+		if m.timeCreated > 0 {
+			at = ptr(m.timeCreated)
+		}
 		if role == "assistant" && md.Tokens != nil {
-			var at *int64
-			if m.timeCreated > 0 {
-				at = ptr(m.timeCreated)
-			}
 			u := &UsageBlock{
-				Model:    model,
-				Input:    md.Tokens.Input,
-				Output:   md.Tokens.Output,
-				Thinking: md.Tokens.Reasoning,
+				Model:      model,
+				Input:      md.Tokens.Input,
+				Output:     md.Tokens.Output,
+				Thinking:   md.Tokens.Reasoning,
+				CacheRead:  md.Tokens.CacheRead,
+				CacheWrite: md.Tokens.CacheW,
 			}
 			if md.Tokens.Cache != nil {
-				u.CacheRead = md.Tokens.Cache.Read
-				u.CacheWrite = md.Tokens.Cache.Write
+				if u.CacheRead == nil {
+					u.CacheRead = md.Tokens.Cache.Read
+				}
+				if u.CacheWrite == nil {
+					u.CacheWrite = md.Tokens.Cache.Write
+				}
 			}
 			if err := emit(Block{
 				Kind:      BlockUsage,
@@ -460,14 +589,40 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 				return err
 			}
 		}
+		sawUserPart := false
 		for _, p := range partsByMsg[mid] {
-			if err := emitPart(p, role, model); err != nil {
+			uText, err := emitPart(p, role, model)
+			if err != nil {
+				return err
+			}
+			if uText {
+				sawUserPart = true
+			}
+		}
+		// OpenCode v2 stores user prompts directly on session_message.data.text
+		// with zero session_part rows.
+		if role == "user" && !sawUserPart && strings.TrimSpace(md.Text) != "" {
+			if err := emit(Block{
+				Kind:       BlockUserProse,
+				Harness:    HarnessOpenCode,
+				Role:       RoleUser,
+				Seq:        m.seq,
+				At:         at,
+				UID:        mid,
+				Thread:     thread,
+				Sidechain:  isSub,
+				Text:       md.Text,
+				MessageID:  mid,
+				Cwd:        cwd,
+				TurnOrigin: "human",
+				RawType:    "opencode_message/user",
+			}); err != nil {
 				return err
 			}
 		}
 	}
 	for _, p := range orphanParts {
-		if err := emitPart(p, msgRole[p.messageID], firstNonEmpty(msgModel[p.messageID], sessionModel)); err != nil {
+		if _, err := emitPart(p, msgRole[p.messageID], firstNonEmpty(msgModel[p.messageID], sessionModel)); err != nil {
 			return err
 		}
 	}

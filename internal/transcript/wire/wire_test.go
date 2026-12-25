@@ -233,3 +233,102 @@ func TestOpenCodeLegacyAndAppendOnlyDeltaDecodeIdentically(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodeV2SchemaDecoding(t *testing.T) {
+	input := strings.Join([]string{
+		`{"type":"opencode_session_init","id":"ses_v2","directory":"/repo","time_created":1798207627000}`,
+		// v2 user message: role on envelope, prompt text in data.text, 0 session_part rows
+		`{"type":"opencode_message","id":"msg_u1","session_id":"ses_v2","role":"user","msg_type":"user","time_created":1798207627000,"time_updated":1798207627000,"data":{"time":{"created":1798207627000},"text":"Review this diff carefully"}}`,
+		// v2 assistant message: model is an OBJECT (not string!)
+		`{"type":"opencode_message","id":"msg_a1","session_id":"ses_v2","role":"assistant","msg_type":"assistant","time_created":1798207627018,"time_updated":1798207637001,"data":{"agent":"plan","model":{"id":"subq-savant-1.4","providerID":"opencode-go"},"tokens":{"input":15544,"output":420,"reasoning":80,"cache":{"read":1000,"write":200}}}}`,
+		// v2 shell tool part: "name":"shell", state.content array, synthesized msg:ordinal id
+		`{"type":"opencode_part","id":"msg_a1:1","ordinal":1,"part_type":"tool","call_id":"call_1","message_id":"msg_a1","session_id":"ses_v2","time_created":1798207636330,"time_updated":1798207636865,"data":{"type":"tool","id":"call_1","name":"shell","state":{"status":"completed","input":{"command":"go test ./..."},"content":[{"type":"text","text":"ok\tpkg\t0.1s"}]}}}`,
+		// v2 tool error part: state.error is an OBJECT (not string!)
+		`{"type":"opencode_part","id":"msg_a1:2","ordinal":2,"part_type":"tool","call_id":"call_2","message_id":"msg_a1","session_id":"ses_v2","time_created":1798207637000,"time_updated":1798207637100,"data":{"type":"tool","id":"call_2","name":"read","state":{"status":"error","input":{"path":"missing.go"},"error":{"type":"tool.execution","message":"File not found: missing.go"}}}}`,
+	}, "\n") + "\n"
+
+	blocks, st, err := DecodeAll(strings.NewReader(input), Options{File: "opencode/session.jsonl", Kind: "opencode", RawSession: "opencode-ses_v2"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	if st.Ignored["undecoded/opencode_part"] > 0 || st.Ignored["undecoded/opencode_message"] > 0 {
+		t.Fatalf("unexpected undecoded counts: %+v", st.Ignored)
+	}
+
+	var userProse []string
+	var usage *UsageBlock
+	var tools []*ToolUseBlock
+	var results []*ToolResultBlock
+	for _, b := range blocks {
+		switch b.Kind {
+		case BlockUserProse:
+			userProse = append(userProse, b.Text)
+		case BlockUsage:
+			usage = b.Usage
+		case BlockToolUse:
+			tools = append(tools, b.Tool)
+		case BlockToolResult:
+			results = append(results, b.Result)
+		}
+	}
+	if len(userProse) != 1 || userProse[0] != "Review this diff carefully" {
+		t.Fatalf("v2 user prompt from data.text missed: %v", userProse)
+	}
+	if usage == nil || usage.Model != "subq-savant-1.4" || usage.Input == nil || *usage.Input != 15544 {
+		t.Fatalf("v2 assistant usage/model object failed: %+v", usage)
+	}
+	if len(tools) != 2 || tools[0].Name != "Bash" || tools[0].Command != "go test ./..." || tools[1].Name != "Read" {
+		t.Fatalf("v2 tools = %+v", tools)
+	}
+	if len(results) != 2 || results[0].Output != "ok\tpkg\t0.1s" || results[1].IsError == nil || !*results[1].IsError || results[1].Error != "File not found: missing.go" {
+		t.Fatalf("v2 results = %+v", results)
+	}
+}
+
+func TestAntigravityACPProseGenericToolResultsAndCompactArgs(t *testing.T) {
+	input := strings.Join([]string{
+		// Live ACP PLANNER_RESPONSE stores assistant prose in "content" + response_id,
+		// plus compact JSON-stringified WaitMsBeforeAsync and send_message Recipient.
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T10:00:01Z","model":"gemini-4-neon-high","response_id":"resp_xyz","content":"Investigating the test failure now.","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test ./...\"","WaitMsBeforeAsync":"500"}},{"name":"send_message","args":{"Recipient":"\"conv-peer-1\"","Message":"\"done\""}}]}`,
+		// GENERIC carries real tool output, exit_code, error, media, and single-L CANCELED — MUST emit as BlockToolResult (RoleTool), NEVER BlockSystem!
+		`{"step_index":2,"type":"GENERIC","status":"CANCELED","created_at":"2026-12-25T10:00:05Z","exit_code":130,"error":"user canceled","content":"secret command stdout","media":[{"uri":"file:///tmp/shot.png","mime_type":"image/png"}]}`,
+	}, "\n") + "\n"
+
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "antigravity/transcript_full.jsonl", Kind: "antigravity", RawSession: "agy-acp-1"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var prose, reqID string
+	var tools []*ToolUseBlock
+	var results []*ToolResultBlock
+	for _, b := range blocks {
+		if b.RawType == "GENERIC" && (b.Kind != BlockToolResult || b.Role != RoleTool) {
+			t.Fatalf("GENERIC leaked outside RoleTool: kind=%s role=%s", b.Kind, b.Role)
+		}
+		switch b.Kind {
+		case BlockAssistantProse:
+			prose = b.Text
+			reqID = b.RequestID
+		case BlockToolUse:
+			tools = append(tools, b.Tool)
+		case BlockToolResult:
+			results = append(results, b.Result)
+		}
+	}
+	if prose != "Investigating the test failure now." || reqID != "resp_xyz" {
+		t.Fatalf("ACP content prose or response_id missed: prose=%q reqID=%q", prose, reqID)
+	}
+	if len(tools) != 2 {
+		t.Fatalf("tools = %+v", tools)
+	}
+	if tools[0].Name != "Bash" || tools[0].Background == nil || !*tools[0].Background {
+		t.Fatalf("compact WaitMsBeforeAsync='500' did not decode to run_in_background=true: %+v", tools[0])
+	}
+	if tools[1].Name != "SendMessage" || tools[1].Recipient != "conv-peer-1" {
+		t.Fatalf("send_message Recipient not normalized: %+v", tools[1])
+	}
+	if len(results) != 1 || results[0].ToolUseID != "agy-step-1-tc-0" || results[0].ExitCode == nil || *results[0].ExitCode != 130 ||
+		results[0].IsError == nil || !*results[0].IsError || results[0].Interrupted == nil || !*results[0].Interrupted || len(results[0].Media) == 0 {
+		t.Fatalf("GENERIC tool result = %+v", results)
+	}
+}

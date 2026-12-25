@@ -13,8 +13,9 @@ import (
 // (session_human_prompts / corpus) so both sides enforce the exact same rules.
 var (
 	// SecretRE finds credentials in text: NAME=value and name: value where the
-	// name holds a secret word, --password-style flags, and Bearer values.
-	SecretRE = lazyre.New(`(?i)([\w-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|credential)[\w-]*["']?\s*[=:]\s*|--(?:token|secret|password|passwd|api[_-]?key|auth|access[_-]?key)\s+|bearer\s+)(["']?)(?:(?:bearer|basic|token|negotiate|ntlm)\s+)?[^\s"']{4,}`)
+	// name holds a secret word, --password-style flags (with space or =),
+	// quoted multi-word values, and Bearer values.
+	SecretRE = lazyre.New(`(?i)([\w-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|credential)[\w-]*["']?\s*[=:]\s*|--(?:token|secret|password|passwd|api[_-]?key|auth|access[_-]?key)(?:\s+|=)|bearer\s+)(?:(')[^'\r\n]{4,}'|(")[^"\r\n]{4,}"|(["']?)(?:(?:bearer|basic|token|negotiate|ntlm)\s+)?[^\s"']{4,})`)
 
 	// TokenLikeRE matches recognizable vendor/format credential shapes.
 	TokenLikeRE = lazyre.New(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{35,}|npm_[A-Za-z0-9]{36,}|pypi-[A-Za-z0-9_-]{16,}|xapp-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})`)
@@ -56,7 +57,18 @@ var Steps = []Step{
 	{URLUserRE, func(sub []string) string { return blankURLUser(sub[0]) }},
 	{DigestAuthRE, func(sub []string) string { return sub[1] + "***" }},
 	{SchemeAuthRE, func(sub []string) string { return sub[1] + "***" }},
-	{SecretRE, func(sub []string) string { return sub[1] + sub[2] + "***" }},
+	{SecretRE, func(sub []string) string {
+		switch {
+		case len(sub) > 2 && sub[2] == "'":
+			return sub[1] + "'***'"
+		case len(sub) > 3 && sub[3] == `"`:
+			return sub[1] + `"***"`
+		case len(sub) > 4:
+			return sub[1] + sub[4] + "***"
+		default:
+			return sub[1] + "***"
+		}
+	}},
 	{TokenLikeRE, func([]string) string { return "***" }},
 }
 
@@ -224,7 +236,7 @@ func TranscriptLineCounted(line []byte, known []string) ([]byte, bool, Count) {
 		switch {
 		case k < len(line) && line[k] == ':':
 			if depth == 0 {
-				pendingSecret = TranscriptSecretKeyRE.Match(lit)
+				pendingSecret = isSecretKeyLiteral(lit)
 			}
 		case pendingSecret || depth > 0:
 			pendingSecret = false
@@ -264,6 +276,19 @@ func TranscriptLineCounted(line []byte, known []string) ([]byte, bool, Count) {
 		return line, true, cnt
 	}
 	return append(out, line[copied:]...), true, cnt
+}
+
+// isSecretKeyLiteral matches a JSON object key literal against
+// TranscriptSecretKeyRE, decoding JSON escapes (\u0074oken -> token) first so
+// unicode-escaped secret keys cannot evade redaction.
+func isSecretKeyLiteral(lit []byte) bool {
+	if bytes.IndexByte(lit, '\\') >= 0 {
+		var decoded string
+		if json.Unmarshal(append(append([]byte{'"'}, lit...), '"'), &decoded) == nil {
+			return TranscriptSecretKeyRE.MatchString(decoded)
+		}
+	}
+	return TranscriptSecretKeyRE.Match(lit)
 }
 
 // MarshalString JSON-encodes s without HTML escaping or a trailing newline.

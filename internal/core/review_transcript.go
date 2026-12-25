@@ -12,6 +12,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/transcriptreview"
+	"git.jmann.me/claude/waypoint/internal/transcript/wire"
 )
 
 const (
@@ -274,7 +275,10 @@ func groupSessionTranscriptPieces(ps []transcriptPiece) [][]transcriptPiece {
 // transcript group, falling back cleanly if a top-ranked file or generation has
 // a gap or unredacted piece.
 func pickMainTranscriptGroup(groups [][]transcriptPiece) []transcriptPiece {
-	rank := func(file string) int {
+	rank := func(file, kind string) int {
+		if wire.IsSubagentFile(file, kind) {
+			return 100
+		}
 		switch file {
 		case "main":
 			return 0
@@ -287,9 +291,6 @@ func pickMainTranscriptGroup(groups [][]transcriptPiece) []transcriptPiece {
 		case "opencode/session.jsonl":
 			return 4
 		default:
-			if strings.HasPrefix(file, "subagents/") {
-				return 100
-			}
 			return 10
 		}
 	}
@@ -301,7 +302,7 @@ func pickMainTranscriptGroup(groups [][]transcriptPiece) []transcriptPiece {
 		if len(g) == 0 {
 			continue
 		}
-		r := rank(g[0].file)
+		r := rank(g[0].file, g[0].kind)
 		if r >= 100 {
 			continue
 		}

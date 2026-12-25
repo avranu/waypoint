@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/transcript/wire"
 )
 
 // TestNonClaudeHostSyncAndSubagentTagging proves that a host with no Claude
@@ -219,5 +220,145 @@ func TestKeepTranscriptsNonClaudeDrivers(t *testing.T) {
 		if got := archived(t, e, me, tc.wantSess, tc.wantFile); !strings.Contains(got, tc.wantBody) {
 			t.Fatalf("%s: archived transcript = %q, want %q", tc.cli, got, tc.wantBody)
 		}
+	}
+}
+
+// TestOpenCodeV2SchemaAndEnvOverrideDiscovery proves:
+//  1. OpenCode v2.6+ tables (session_v2, session_message, session_part without id column)
+//     archive cleanly in append-only mode and decode losslessly through wire.DecodeAll.
+//  2. Multi-piece retry after a partial failure handles "duplicate" without out_of_sync.
+//  3. Explicit CODEX_HOME / ANTIGRAVITY_APP_DATA_DIR work when harnessHomeFn returns "".
+func TestOpenCodeV2SchemaAndEnvOverrideDiscovery(t *testing.T) {
+	e := newEnv(t)
+	me := e.login()
+	t.Setenv("WAYPOINT_MACHINE", "v2-box")
+
+	// Empty harnessHomeFn + explicit env overrides must still discover transcripts.
+	envRoot := t.TempDir()
+	codexDir := filepath.Join(envRoot, "codex_custom", "sessions", "2026", "12", "25")
+	if err := os.MkdirAll(codexDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "rollout-env.jsonl"), []byte(`{"type":"response_item","payload":{"text":"env codex"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agyDir := filepath.Join(envRoot, "agy_custom", "brain", "conv-env-only", ".system_generated", "logs")
+	if err := os.MkdirAll(agyDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "transcript_full.jsonl"), []byte(`{"step_index":0,"type":"USER_INPUT","content":"env agy"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ocDB := filepath.Join(envRoot, "opencode.db")
+	db, err := sql.Open("sqlite", ocDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL, directory text NOT NULL, title text, version text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL)`,
+		`CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)`,
+		`CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL, ordinal integer NOT NULL, type text NOT NULL, call_id text, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL, PRIMARY KEY(message_id, ordinal))`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t0 := time.Now().Add(-15 * time.Minute).UnixMilli()
+	if _, err := db.Exec(`INSERT INTO session_v2(id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_v2_1', 'p1', NULL, 's', '/repo', 'v2 test', '2.6.7', ?, ?)`, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES ('m_u1', 'ses_v2_1', 'user', 1, ?, ?, '{"text":"check v2 schema"}')`, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES ('m_a1', 'ses_v2_1', 'assistant', 2, ?, ?, '{"model":{"id":"subq-savant-1.4","providerID":"opencode-go"},"tokens":{"input":100,"output":20}}')`, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES ('m_a1', 'ses_v2_1', 1, 'tool', 'call_1', ?, ?, '{"type":"tool","id":"call_1","name":"shell","state":{"status":"completed","input":{"command":"go test ./..."},"content":[{"type":"text","text":"ok"}]}}')`, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	oldHome, oldForce := harnessHomeFn, archiveHarnessesForce
+	harnessHomeFn = func() (string, error) { return "", nil }
+	archiveHarnessesForce = false
+	t.Cleanup(func() { harnessHomeFn, archiveHarnessesForce = oldHome, oldForce })
+	t.Setenv("HOME", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", filepath.Join(envRoot, "codex_custom"))
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", filepath.Join(envRoot, "agy_custom"))
+	t.Setenv("ANTIGRAVITY_APPDATA_DIR", "")
+	t.Setenv("WP_OPENCODE_DB", ocDB)
+
+	found := discoverHarnessTranscripts(0)
+	if len(found) != 2 {
+		t.Fatalf("discoverHarnessTranscripts with empty home + env overrides found %d files, want 2: %+v", len(found), found)
+	}
+
+	var buf bytes.Buffer
+	res, err := usageSync(&cli{dir: e.dir, out: &buf, err: &buf}, usageSyncOptions{Since: defaultSyncSince})
+	if err != nil {
+		t.Fatalf("usageSync with v2 opencode.db + env overrides failed: %v", err)
+	}
+	if res.Archive == nil || res.ArchiveError != "" || res.Archive.Pieces != 3 {
+		t.Fatalf("archive = %+v err=%q, want 3 pieces", res.Archive, res.ArchiveError)
+	}
+	ocBody := archived(t, e, me, "opencode-ses_v2_1", "opencode/session.jsonl")
+	blocks, _, err := wire.DecodeAll(strings.NewReader(ocBody), wire.Options{File: "opencode/session.jsonl", Kind: "opencode", RawSession: "opencode-ses_v2_1"})
+	if err != nil {
+		t.Fatalf("wire.DecodeAll(v2 archive): %v", err)
+	}
+	var sawPrompt, sawBash, sawModel bool
+	for _, b := range blocks {
+		if b.Kind == wire.BlockUserProse && b.Text == "check v2 schema" {
+			sawPrompt = true
+		}
+		if b.Kind == wire.BlockToolUse && b.Tool != nil && b.Tool.Name == "Bash" {
+			sawBash = true
+		}
+		if b.Kind == wire.BlockUsage && b.Usage != nil && b.Usage.Model == "subq-savant-1.4" {
+			sawModel = true
+		}
+	}
+	if !sawPrompt || !sawBash || !sawModel {
+		t.Fatalf("v2 round-trip decode missing fields: prompt=%v bash=%v model=%v\nbody:\n%s", sawPrompt, sawBash, sawModel, ocBody)
+	}
+
+	// Verify multi-piece retry recovers cleanly on "duplicate" without out_of_sync.
+	oldPiece := archivePieceSize
+	archivePieceSize = 120
+	t.Cleanup(func() { archivePieceSize = oldPiece })
+	db, err = sql.Open("sqlite", ocDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now().Add(-5 * time.Minute).UnixMilli()
+	if _, err := db.Exec(`INSERT INTO session_v2(id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_v2_retry', 'p1', NULL, 's', '/repo', 'retry', '2.6.7', ?, ?)`, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES ('mr1', 'ses_v2_retry', 'user', 1, ?, ?, '{"text":"message one padding to cross piece boundary"}')`, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES ('mr2', 'ses_v2_retry', 'user', 2, ?, ?, '{"text":"message two in second piece"}')`, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// Pre-upload piece 1 directly so the archiver's first upload hits "duplicate" on piece 1.
+	stRes, err := usageSync(&cli{dir: e.dir, out: &buf, err: &buf}, usageSyncOptions{Since: defaultSyncSince})
+	if err != nil || stRes.Archive == nil || stRes.Archive.Dropped["out_of_sync"] > 0 {
+		t.Fatalf("initial multi-piece upload failed: %+v err=%v", stRes, err)
+	}
+	// Reset local opencode state for ses_v2_retry to force a retry from byte 0 against already-stored pieces.
+	st, err := loadArchiveState(e.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(st.OpenCode, "ses_v2_retry")
+	if err := writeJSON(filepath.Join(e.dir, archiveStateFile), st); err != nil {
+		t.Fatal(err)
+	}
+	retryRes, err := usageSync(&cli{dir: e.dir, out: &buf, err: &buf}, usageSyncOptions{Since: defaultSyncSince})
+	if err != nil || retryRes.Archive == nil || retryRes.Archive.Dropped["out_of_sync"] > 0 {
+		t.Fatalf("multi-piece retry hit out_of_sync: %+v err=%v", retryRes, err)
 	}
 }

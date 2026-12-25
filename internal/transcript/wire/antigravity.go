@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -13,6 +14,7 @@ type agyPendingStep struct {
 	seq             int
 	at              *int64
 	model           string
+	responseID      string
 	thinking        string
 	response        string
 	inputTokens     int64
@@ -24,13 +26,14 @@ type agyPendingStep struct {
 }
 
 type agyDecoder struct {
-	opts      Options
-	st        *Stats
-	metaSent  bool
-	stepCalls map[int]int // step_index -> number of tool_calls already emitted
-	pending   *agyPendingStep
-	activeCmd string // most recent Antigravity shell call ID awaiting COMMAND_STATUS
-	lastAt    *int64
+	opts           Options
+	st             *Stats
+	metaSent       bool
+	stepCalls      map[int]int // step_index -> number of tool_calls already emitted
+	pending        *agyPendingStep
+	pendingToolIDs []string // FIFO tool call IDs emitted by PLANNER_RESPONSE awaiting GENERIC results
+	activeCmd      string   // most recent Antigravity shell call ID awaiting COMMAND_STATUS
+	lastAt         *int64
 }
 
 func newAntigravityDecoder(opts Options, st *Stats) *agyDecoder {
@@ -42,27 +45,29 @@ func newAntigravityDecoder(opts Options, st *Stats) *agyDecoder {
 }
 
 type agyLine struct {
-	StepIndex       *int   `json:"step_index"`
-	Step            *int   `json:"step"`
-	Source          string `json:"source"`
-	Type            string `json:"type"`
-	Role            string `json:"role"`
-	Status          string `json:"status"`
-	CreatedAt       string `json:"created_at"`
-	Timestamp       string `json:"timestamp"`
-	Model           string `json:"model"`
-	Thinking        string `json:"thinking"`
-	Response        string `json:"response"`
-	Content         string `json:"content"`
-	Text            string `json:"text"`
-	Output          string `json:"output"`
-	Error           string `json:"error"`
-	ExitCode        *int64 `json:"exit_code"`
-	InputTokens     int64  `json:"input_tokens"`
-	CacheReadTokens int64  `json:"cache_read_tokens"`
-	OutputTokens    int64  `json:"output_tokens"`
-	ThinkingTokens  int64  `json:"thinking_tokens"`
-	TotalTokens     int64  `json:"total_tokens"`
+	StepIndex       *int            `json:"step_index"`
+	Step            *int            `json:"step"`
+	Source          string          `json:"source"`
+	Type            string          `json:"type"`
+	Role            string          `json:"role"`
+	Status          string          `json:"status"`
+	CreatedAt       string          `json:"created_at"`
+	Timestamp       string          `json:"timestamp"`
+	Model           string          `json:"model"`
+	ResponseID      string          `json:"response_id"`
+	Thinking        string          `json:"thinking"`
+	Response        string          `json:"response"`
+	Content         string          `json:"content"`
+	Text            string          `json:"text"`
+	Output          string          `json:"output"`
+	Error           string          `json:"error"`
+	ExitCode        *int64          `json:"exit_code"`
+	Media           json.RawMessage `json:"media"`
+	InputTokens     int64           `json:"input_tokens"`
+	CacheReadTokens int64           `json:"cache_read_tokens"`
+	OutputTokens    int64           `json:"output_tokens"`
+	ThinkingTokens  int64           `json:"thinking_tokens"`
+	TotalTokens     int64           `json:"total_tokens"`
 	ToolCalls       []struct {
 		Name string         `json:"name"`
 		Args map[string]any `json:"args"`
@@ -75,6 +80,14 @@ func agyOutputTokens(in, cacheRead, out, thinking, total int64) int64 {
 		return out
 	}
 	return out + thinking
+}
+
+func agyIsCanceled(status string) bool {
+	return status == "CANCELED" || status == "CANCELLED"
+}
+
+func agyIsTerminalStatus(status string) bool {
+	return status == "DONE" || status == "ERROR" || status == "FAILED" || agyIsCanceled(status) || status == "COMPLETED"
 }
 
 func (d *agyDecoder) flushPending(emit func(Block) error) error {
@@ -99,6 +112,7 @@ func (d *agyDecoder) flushPending(emit func(Block) error) error {
 			Thread:    thread,
 			Sidechain: sidechain,
 			Text:      txt,
+			RequestID: p.responseID,
 			Model:     p.model,
 			RawType:   "PLANNER_RESPONSE",
 		}); err != nil {
@@ -116,6 +130,7 @@ func (d *agyDecoder) flushPending(emit func(Block) error) error {
 			Thread:    thread,
 			Sidechain: sidechain,
 			Text:      resp,
+			RequestID: p.responseID,
 			Model:     p.model,
 			RawType:   "PLANNER_RESPONSE",
 		}); err != nil {
@@ -148,6 +163,7 @@ func (d *agyDecoder) flushPending(emit func(Block) error) error {
 			Thread:    thread,
 			Sidechain: sidechain,
 			MessageID: fmt.Sprintf("agy-step-%d", p.stepIndex),
+			RequestID: p.responseID,
 			Model:     p.model,
 			RawType:   "PLANNER_RESPONSE",
 			Usage:     u,
@@ -240,12 +256,14 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 					Thread:    thread,
 					Sidechain: sidechain,
 					MessageID: fmt.Sprintf("agy-step-%d", stepIndex),
+					RequestID: l.ResponseID,
 					Model:     l.Model,
 					RawType:   "PLANNER_RESPONSE",
 					Tool:      tb,
 				}); err != nil {
 					return err
 				}
+				d.pendingToolIDs = append(d.pendingToolIDs, callID)
 				if tb.Name == harness.ToolBash && !agyCommandInput(tc.Name, tc.Args) {
 					d.activeCmd = callID
 				}
@@ -254,6 +272,8 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 		}
 
 		// Update pending last-record-wins state for thinking/response/usage.
+		// Live ACP PLANNER_RESPONSE stores assistant prose in "content" (while
+		// older/CLI logs may use "response" or "text").
 		p := d.pending
 		if p == nil || p.stepIndex != stepIndex {
 			p = &agyPendingStep{stepIndex: stepIndex}
@@ -266,10 +286,13 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 		if l.Model != "" {
 			p.model = l.Model
 		}
+		if l.ResponseID != "" {
+			p.responseID = l.ResponseID
+		}
 		if strings.TrimSpace(l.Thinking) != "" {
 			p.thinking = l.Thinking
 		}
-		if resp := firstNonEmpty(l.Response, l.Text); strings.TrimSpace(resp) != "" {
+		if resp := firstNonEmpty(l.Content, l.Response, l.Text); strings.TrimSpace(resp) != "" {
 			p.response = resp
 		}
 		if l.Model != "" || l.InputTokens+l.OutputTokens+l.ThinkingTokens+l.CacheReadTokens+l.TotalTokens > 0 {
@@ -302,17 +325,81 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 			RawType:    firstNonEmpty(l.Type, "user"),
 		})
 
-	case l.Type == "COMMAND_STATUS":
-		outText := strings.TrimSpace(firstNonEmpty(l.Error, l.Output))
+	case l.Type == "GENERIC":
+		// Live Antigravity ACP and CLI logs record tool execution results as
+		// GENERIC steps (with content, exit_code, error, media). They MUST emit
+		// as BlockToolResult (RoleTool) — never BlockSystem — so HidesCommandText()
+		// role != 'tool' isolation is never breached.
+		outText := strings.TrimSpace(firstNonEmpty(l.Error, l.Content, l.Output, l.Text))
 		st := strings.ToUpper(strings.TrimSpace(l.Status))
-		terminal := st == "DONE" || st == "ERROR" || st == "FAILED" || st == "CANCELLED" || st == "COMPLETED" || l.ExitCode != nil || l.Error != ""
+		terminal := agyIsTerminalStatus(st) || l.ExitCode != nil || l.Error != ""
+		var toolID string
+		if len(d.pendingToolIDs) > 0 {
+			toolID = d.pendingToolIDs[0]
+			d.pendingToolIDs = d.pendingToolIDs[1:]
+			if toolID == d.activeCmd {
+				d.activeCmd = ""
+			}
+		} else if d.activeCmd != "" {
+			toolID = d.activeCmd
+			d.activeCmd = ""
+		}
+		outBytes := int64(len(outText))
+		res := &ToolResultBlock{
+			ToolUseID:   toolID,
+			Output:      outText,
+			OutputBytes: &outBytes,
+			Error:       l.Error,
+			ExitCode:    l.ExitCode,
+			Status:      st,
+		}
+		if trimmedMedia := bytes.TrimSpace(l.Media); len(trimmedMedia) > 0 && string(trimmedMedia) != "null" && string(trimmedMedia) != "[]" {
+			res.Media = append(json.RawMessage(nil), trimmedMedia...)
+		}
+		if terminal {
+			isErr := st == "ERROR" || st == "FAILED" || agyIsCanceled(st) || l.Error != "" || (l.ExitCode != nil && *l.ExitCode != 0)
+			res.IsError = &isErr
+			if agyIsCanceled(st) {
+				res.Interrupted = ptr(true)
+			}
+		}
+		uid := fmt.Sprintf("agy-step-%d-res", stepIndex)
+		if toolID != "" {
+			uid = toolID + ":result"
+		}
+		return emit(Block{
+			Kind:      BlockToolResult,
+			Harness:   HarnessAntigravity,
+			Role:      RoleTool,
+			Seq:       seq,
+			At:        ts,
+			UID:       uid,
+			Thread:    thread,
+			Sidechain: sidechain,
+			Text:      outText,
+			RawType:   "GENERIC",
+			Result:    res,
+		})
+
+	case l.Type == "COMMAND_STATUS":
+		outText := strings.TrimSpace(firstNonEmpty(l.Error, l.Output, l.Content))
+		st := strings.ToUpper(strings.TrimSpace(l.Status))
+		terminal := agyIsTerminalStatus(st) || l.ExitCode != nil || l.Error != ""
 		if !terminal {
 			d.st.Ignored["COMMAND_STATUS/running"]++
 			return nil
 		}
-		isErr := st == "ERROR" || st == "FAILED" || l.Error != "" || (l.ExitCode != nil && *l.ExitCode != 0)
+		isErr := st == "ERROR" || st == "FAILED" || agyIsCanceled(st) || l.Error != "" || (l.ExitCode != nil && *l.ExitCode != 0)
 		toolID := d.activeCmd
 		d.activeCmd = ""
+		if toolID != "" {
+			for i, id := range d.pendingToolIDs {
+				if id == toolID {
+					d.pendingToolIDs = append(d.pendingToolIDs[:i], d.pendingToolIDs[i+1:]...)
+					break
+				}
+			}
+		}
 		outBytes := int64(len(outText))
 		res := &ToolResultBlock{
 			ToolUseID:   toolID,
@@ -322,6 +409,9 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 			Error:       l.Error,
 			ExitCode:    l.ExitCode,
 			Status:      st,
+		}
+		if agyIsCanceled(st) {
+			res.Interrupted = ptr(true)
 		}
 		uid := fmt.Sprintf("agy-step-%d-cmd", stepIndex)
 		if toolID != "" {
@@ -342,7 +432,7 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 		})
 
 	case l.Type == "" && strings.EqualFold(l.Role, "assistant"):
-		txt := firstNonEmpty(l.Response, l.Text, l.Content)
+		txt := firstNonEmpty(l.Content, l.Response, l.Text)
 		if strings.TrimSpace(txt) == "" {
 			return nil
 		}
@@ -360,7 +450,7 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 			RawType:   "assistant",
 		})
 
-	case l.Type == "SYSTEM_MESSAGE" || l.Type == "EPHEMERAL_MESSAGE" || l.Type == "CHECKPOINT" || l.Type == "CONVERSATION_HISTORY" || l.Type == "GENERIC" || l.Type == "ERROR_MESSAGE":
+	case l.Type == "SYSTEM_MESSAGE" || l.Type == "EPHEMERAL_MESSAGE" || l.Type == "CHECKPOINT" || l.Type == "CONVERSATION_HISTORY" || l.Type == "ERROR_MESSAGE":
 		d.st.Ignored[l.Type]++
 		return emit(Block{
 			Kind:    BlockSystem,

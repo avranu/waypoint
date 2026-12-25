@@ -14,6 +14,8 @@ func TestTextAndTranscriptLineRedaction(t *testing.T) {
 	}{
 		{"env_secret", "AWS_SECRET_ACCESS_KEY=abcd1234wxyz", "abcd1234wxyz"},                                                    // wp:allow-secret
 		{"flag_password", "cmd --password hunter22", "hunter22"},                                                                // wp:allow-secret
+		{"flag_auth_eq", "cmd --auth=abcd1234", "abcd1234"},                                                                     // wp:allow-secret
+		{"quoted_multiword", "export DB_PASSWORD='my secret passphrase'", "passphrase"},                                         // wp:allow-secret
 		{"bearer", "Authorization: Bearer abcdef123456", "abcdef123456"},                                                        // wp:allow-secret
 		{"url_pw", "postgres://admin:pw1234@db/app", "pw1234"},                                                                  // wp:allow-secret
 		{"github_pat", "ghp_" + strings.Repeat("a1B2", 9), strings.Repeat("a1B2", 9)},                                           // wp:allow-secret
@@ -60,5 +62,12 @@ func TestTranscriptLineSecretKeysAndKnown(t *testing.T) {
 	}
 	if !strings.Contains(got, `"author":"Robin"`) || !strings.Contains(got, `"input_tokens":42`) {
 		t.Fatalf("over-redacted safe fields in %s", got)
+	}
+
+	// Unicode-escaped secret keys (\u0074oken -> token) must still be redacted.
+	escLine := []byte(`{"\u0074oken":"escaped-secret-val","ok":"keep"}` + "\n")
+	escOut, ok, escCnt := TranscriptLineCounted(escLine, nil)
+	if !ok || escCnt.Key != 1 || strings.Contains(string(escOut), "escaped-secret-val") {
+		t.Fatalf("unicode-escaped secret key leaked: out=%s cnt=%+v", escOut, escCnt)
 	}
 }
