@@ -38,12 +38,7 @@ func (s *Server) requestAudit(w http.ResponseWriter, r *http.Request) (any, erro
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	switch via := strings.ToLower(strings.TrimSpace(in.Via)); via {
-	case "web", "cli", "api":
-		in.Via = via
-	default:
-		in.Via = "api"
-	}
+	in.Via = cmpVia(in.Via)
 	return s.svc.RequestAudit(r.Context(), actorFrom(r), in)
 }
 
@@ -150,9 +145,9 @@ func (s *Server) reportReviewBranch(w http.ResponseWriter, r *http.Request) (any
 }
 
 func cmpVia(v string) string {
-	switch v {
+	switch via := strings.ToLower(strings.TrimSpace(v)); via {
 	case "web", "cli", "api":
-		return v
+		return via
 	}
 	return "api"
 }
