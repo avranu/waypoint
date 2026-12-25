@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 )
 
 // t3WakeupAfter is how long an idle, non-ended T3 Code thread remains eligible
@@ -563,6 +565,16 @@ func (s *Service) onSafetyReleasedWakeup(ctx context.Context, actor *Actor, e *E
 }
 
 func (s *Service) deliverSafetyReleasedWakeup(ctx context.Context, actor *Actor, e *Event, hash string) bool {
+	// A retry may run hours after the release, and the task be held again.
+	ts, err := s.IssueSafety(ctx, s.db.R, e.IssueID)
+	if err != nil {
+		s.log.WarnContext(ctx, "safety release wakeup: read task safety failed; will retry", "issue", e.IssueID, "err", err)
+		return false
+	}
+	if safetyBlocks(ts) {
+		s.log.InfoContext(ctx, "safety release wakeup: task is held again; dropping", "issue", e.IssueID)
+		return true
+	}
 	sessions, parked, err := s.issueWakeTargets(ctx, e.IssueID, e.ProjectID, actor.ID())
 	if err != nil {
 		s.log.WarnContext(ctx, "safety release wakeup: lookup wake targets failed; will retry", "issue", e.IssueID, "err", err)
@@ -700,7 +712,11 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			return 0
 		}
 		if st.t3Thread != "" {
-			wokenThreads[threadKey{userID: st.userID, thread: st.t3Thread}] = true
+			tk := threadKey{userID: st.userID, thread: st.t3Thread}
+			if wokenThreads[tk] {
+				return 0
+			}
+			wokenThreads[tk] = true
 		}
 		targets = append(targets, sid)
 		return 0
@@ -773,6 +789,14 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 			parked = append(parked, item.rec.sid)
 		}
 	}
+	parked = slices.DeleteFunc(parked, func(sid int64) bool {
+		st, lerr := s.readSessionWakeState(ctx, sid)
+		if lerr != nil {
+			hadErr = true
+			return true
+		}
+		return st.t3Thread != "" && wokenThreads[threadKey{userID: st.userID, thread: st.t3Thread}]
+	})
 	if !hadRecordedSessions {
 		live, waiting, lerr := s.issueWakeTargets(ctx, e.IssueID, e.ProjectID, actor.ID())
 		if lerr != nil {
@@ -826,6 +850,47 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		s.rehomeThreadWakeups(ctx)
 	}
 	return !hadErr
+}
+
+// stageMessageCurrent reports whether the stage prompt or notice keyed
+// stepKey (stage:<id>:...) still says what is true of its stage. A delayed
+// retry and a wakeup kept for a T3 thread both check it.
+func (s *Service) stageMessageCurrent(ctx context.Context, stepKey string) (bool, error) {
+	parts := strings.Split(stepKey, ":")
+	if len(parts) < 3 {
+		return false, nil
+	}
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return false, nil
+	}
+	var state string
+	var round int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, review_round FROM structured_stage_runs WHERE id = ?`, id).
+		Scan(&state, &round); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	switch parts[2] {
+	case "aborted":
+		// A record of what a person did; it says to check the task's state.
+		return true, nil
+	case "failed":
+		return state == stages.StateFailed, nil
+	case "fallback":
+		return state == stages.StateFallback, nil
+	case "infra", "empty":
+		return state == stages.StateRevising, nil
+	}
+	// A prompt (stage:<id>:r<round>:<state>) is for that round and state.
+	if len(parts) == 4 {
+		if n, err := strconv.Atoi(strings.TrimPrefix(parts[2], "r")); err == nil {
+			return n == round && parts[3] == state, nil
+		}
+	}
+	return state != stages.StateAborted, nil
 }
 
 func actorDisplayName(actor *Actor) string {

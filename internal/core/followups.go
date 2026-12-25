@@ -1182,7 +1182,8 @@ func (s *Service) linkSpawned(ctx context.Context, t *tx, actor *Actor, x *Agent
 // on that task, whoever else started in the directory since (WP-1370). News
 // of another task (an audit's, a check's, a ship's) stays with its session
 // and is dropped by expireOrphanNews when no one takes it up. Babysit news
-// stays with its babysit, which only /clear hands on (carryOverClear).
+// stays with its babysit, which only /clear hands on (carryOverClear). A
+// wakeup the session waits for goes by its own rule (moveOrphanWakeup).
 func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession) error {
 	rows, err := t.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m
 		WHERE m.state = 'queued' AND m.step_key NOT LIKE 'babysit:%'
@@ -1214,6 +1215,12 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 		return err
 	}
 	for _, c := range list {
+		if isWakeupKey(c.key) {
+			if err := s.moveOrphanWakeup(ctx, t, x, mine, c.id, c.from, c.key); err != nil {
+				return err
+			}
+			continue
+		}
 		if task, bound := messageTask(ctx, t, c.key); bound {
 			if task != 0 && (!mine.Valid || task != mine.Int64) {
 				s.log.InfoContext(ctx, "session message stays with its task", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID, "its_task", task, "session_task", mine.Int64)
@@ -1231,6 +1238,64 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 		}
 		s.log.InfoContext(ctx, "session message moved to the next session", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID)
 	}
+	return nil
+}
+
+// isWakeupKey: the step key is news the session asked or waits to be told of
+// (a safety release, a request decision, a subscribed PR's merge; WP-2737).
+func isWakeupKey(stepKey string) bool {
+	kind, _ := stepKeySource(stepKey)
+	return kind == "safety_release" || kind == "request" || kind == "pr_merge"
+}
+
+// moveOrphanWakeup hands a wakeup left on an ended session to x, the next one
+// in its worktree. It follows a plain restart, before x has started a task,
+// and stays only when x is on another task than the one that waits: the held
+// task, the request's, or for a subscribed merge the subscriber's own (not the
+// pull request's, which is often the task being waited on). One that no longer
+// applies, or that the person may no longer read, is cancelled
+// (threadWakeupCurrent).
+func (s *Service) moveOrphanWakeup(ctx context.Context, t *tx, x *AgentSession, mine sql.NullInt64, id, from int64, key string) error {
+	kind, ref := stepKeySource(key)
+	n, _ := strconv.ParseInt(ref, 10, 64)
+	var task int64
+	var err error
+	switch kind {
+	case "safety_release":
+		task = n
+	case "request":
+		err = t.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
+	case "pr_merge":
+		err = t.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM agent_sessions WHERE id = ?`, from).Scan(&task)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	on := mine
+	if !on.Valid {
+		on = x.issueID
+	}
+	if task != 0 && on.Valid && on.Int64 != task {
+		s.log.InfoContext(ctx, "session wakeup stays with its task", "message", id, "key", key, "from_session", from, "to_session", x.ID, "its_task", task, "session_task", on.Int64)
+		return nil
+	}
+	current, _, err := s.threadWakeupCurrent(ctx, x.userID, key)
+	if err != nil {
+		// Left queued: a later start checks again. It must not fail this one.
+		s.log.WarnContext(ctx, "session wakeup: check it still applies", "message", id, "key", key, "err", err)
+		return nil
+	}
+	if !current {
+		if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, id); err != nil {
+			return err
+		}
+		s.log.InfoContext(ctx, "session wakeup no longer applies", "message", id, "key", key, "from_session", from)
+		return nil
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ?, batch_until = NULL WHERE id = ? AND state = 'queued'`, x.ID, id); err != nil {
+		return err
+	}
+	s.log.InfoContext(ctx, "session wakeup moved to the next session", "message", id, "key", key, "from_session", from, "to_session", x.ID)
 	return nil
 }
 
@@ -1256,24 +1321,12 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 		if err == nil {
 			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
 		}
-	case "safety_release":
-		bound = true
-		if err == nil {
-			task = n
-		}
-	case "request":
-		if err == nil {
-			_ = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
-			if task > 0 {
-				bound = true
-			}
-		}
 	case "shipped", "review":
 		bound = true
 		if err == nil {
 			_ = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM work_log WHERE id = ?`, n).Scan(&task)
 		}
-	case "ci", "pr_merge":
+	case "ci":
 		bound = true
 		if err == nil {
 			task = prTaskID(ctx, q, n)

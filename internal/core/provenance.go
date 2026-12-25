@@ -183,11 +183,15 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 	}
 	var beforeScreen *screenInput
 	var beforeSafety *TaskSafety
+	var wasHeld bool
 	if kind == ReviewIssue || kind == ReviewComment {
 		if beforeScreen, err = s.screenText(ctx, t, i.ID); err != nil {
 			return 0, err
 		}
 		if beforeSafety, err = s.IssueSafety(ctx, t, i.ID); err != nil {
+			return 0, err
+		}
+		if wasHeld, err = s.safetyHeld(ctx, t, i.ID, beforeSafety); err != nil {
 			return 0, err
 		}
 	}
@@ -242,7 +246,7 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		// Consult IssueSafety as the single source of truth so both full and
 		// partial comment reviews emit safety_released whenever they lift a
 		// blocking hold/screen (c11788).
-		if safetyBlocks(beforeSafety) {
+		if wasHeld {
 			afterSafety, err := s.IssueSafety(ctx, t, i.ID)
 			if err != nil {
 				return 0, err

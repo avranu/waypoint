@@ -2214,6 +2214,11 @@ func TestAudit5923_TransientDBFaultsPreserveWakeupsAndRetry(t *testing.T) {
 
 		setFail := installReadFault(t, a.s)
 
+		// The hold is released: a retry drops the wakeup of a task still held.
+		if _, err := a.s.db.W.Exec(`UPDATE task_safety SET verdict = ? WHERE issue_id = ?`, SafetyReleased, issSafe.ID); err != nil {
+			t.Fatal(err)
+		}
+
 		// 2a. Safety release wakeup hits transient agent_sessions read fault.
 		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issSafe.ID, sid); err != nil {
 			t.Fatal(err)

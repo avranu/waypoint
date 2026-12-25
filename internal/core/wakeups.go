@@ -384,7 +384,13 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	// fail-loop forever, while still letting direct human messages try (WP-2361, c11784).
 	// A job that ended done but delivered nothing is a failed push too: its
 	// batch goes back to the queue just the same (sessionMessageJobFinished).
-	if isNonClaude && (len(autoMsgs) > 0 || len(reqs) > 0) {
+	// A decision handed to a successor session is a message from its decider
+	// (request:), capped all the same: repostQueuedNews sweeps it.
+	handedDecision := func(m *SessionMessage) bool {
+		kind, _ := stepKeySource(m.stepKey)
+		return kind == "request"
+	}
+	if isNonClaude && (len(autoMsgs) > 0 || len(reqs) > 0 || slices.ContainsFunc(personMsgs, handedDecision)) {
 		var recentFails int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM message_batches b
 			JOIN runner_jobs j ON j.source = ? AND j.source_id = b.id
@@ -395,6 +401,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 				"session", sessionID, "cli", cliName, "recent_failures", recentFails, "queued_auto", len(autoMsgs), "queued_reqs", len(reqs))
 			autoMsgs = nil
 			reqs = nil
+			personMsgs = slices.DeleteFunc(personMsgs, handedDecision)
 		}
 	}
 	// Keep person words/decisions and automated news in separate batches so

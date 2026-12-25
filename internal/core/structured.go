@@ -2232,7 +2232,8 @@ func (s *Service) deliverStageHandoff(ctx context.Context, p *Project, iss *Issu
 		issCopy := *iss
 		stageCopy := stage
 		retryKey := fmt.Sprintf("stage_handoff:%d:r%d:%s", stage.ID, stage.ReviewRound, stage.State)
-		s.enqueuePendingWakeup(retryKey, func(rctx context.Context) bool {
+		stepKey := fmt.Sprintf("stage:%d:r%d:%s", stage.ID, stage.ReviewRound, stage.State)
+		s.enqueueStageRetry(retryKey, stepKey, func(rctx context.Context) bool {
 			return s.tryDeliverStageHandoff(rctx, &pCopy, &issCopy, stageCopy, totalStages, isRevision)
 		})
 	}
@@ -2293,10 +2294,27 @@ func (s *Service) deliverStageMessage(ctx context.Context, iss *Issue, stage Str
 	if !s.tryDeliverStageMessage(ctx, iss, stage, body, stepKey) {
 		issCopy := *iss
 		stageCopy := stage
-		s.enqueuePendingWakeup("stage_msg:"+stepKey, func(rctx context.Context) bool {
+		s.enqueueStageRetry("stage_msg:"+stepKey, stepKey, func(rctx context.Context) bool {
 			return s.tryDeliverStageMessage(rctx, &issCopy, stageCopy, body, stepKey)
 		})
 	}
+}
+
+// enqueueStageRetry retries a stage delivery, dropping it once the workflow
+// has moved past what it says: run holds a snapshot taken up to a day before.
+func (s *Service) enqueueStageRetry(retryKey, stepKey string, run func(context.Context) bool) {
+	s.enqueuePendingWakeup(retryKey, func(ctx context.Context) bool {
+		current, err := s.stageMessageCurrent(ctx, stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "structured stage: check a retried message still applies; will retry", "step_key", stepKey, "err", err)
+			return false
+		}
+		if !current {
+			s.log.InfoContext(ctx, "structured stage: dropped a superseded retry", "step_key", stepKey)
+			return true
+		}
+		return run(ctx)
+	})
 }
 
 func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {

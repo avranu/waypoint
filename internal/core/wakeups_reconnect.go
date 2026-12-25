@@ -128,10 +128,15 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 					return nil, nil, err
 				}
 				seenLive[sid] = true
-				lv = append(lv, sid)
+				// One wakeup a thread: the first of its session rows (the newest).
 				if st.t3Thread != "" {
-					covered[threadKey{userID: st.userID, thread: st.t3Thread}] = true
+					tk := threadKey{userID: st.userID, thread: st.t3Thread}
+					if covered[tk] {
+						continue
+					}
+					covered[tk] = true
 				}
+				lv = append(lv, sid)
 			}
 		}
 		for _, uid := range owners {
@@ -358,18 +363,9 @@ func (s *Service) threadWakeupCurrent(ctx context.Context, userID int64, stepKey
 		}
 		return !safetyBlocks(ts), 0, nil
 	case "stage":
-		var issueID int64
-		var state string
-		var round int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT issue_id, state, review_round FROM structured_stage_runs WHERE id = ?`, id).
-			Scan(&issueID, &state, &round); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return false, 0, nil
-			}
-			return false, 0, err
-		}
-		var project int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&project); err != nil {
+		var issueID, project int64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT r.issue_id, i.project_id FROM structured_stage_runs r JOIN issues i ON i.id = r.issue_id WHERE r.id = ?`, id).
+			Scan(&issueID, &project); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, 0, nil
 			}
@@ -378,17 +374,15 @@ func (s *Service) threadWakeupCurrent(ctx context.Context, userID int64, stepKey
 		if ok, err := s.sessionCanSeeIssue(ctx, userID, project, issueID); err != nil || !ok {
 			return false, 0, err
 		}
-		parts := strings.Split(stepKey, ":")
-		if len(parts) >= 3 && parts[2] == "aborted" {
+		current, err = s.stageMessageCurrent(ctx, stepKey)
+		if err != nil || !current {
+			return false, 0, err
+		}
+		// An abort notice leaves no stage to rebind.
+		if parts := strings.Split(stepKey, ":"); len(parts) >= 3 && parts[2] == "aborted" {
 			return true, 0, nil
 		}
-		// A prompt (stage:<id>:r<round>:<state>) is for that round and state.
-		if len(parts) == 4 {
-			if n, err := strconv.Atoi(strings.TrimPrefix(parts[2], "r")); err == nil {
-				return n == round && parts[3] == state, issueID, nil
-			}
-		}
-		return state != "aborted", issueID, nil
+		return true, issueID, nil
 	case "request":
 		var projectID, issueID int64
 		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(project_id, 0), coalesce(issue_id, 0) FROM requests WHERE id = ?`, id).

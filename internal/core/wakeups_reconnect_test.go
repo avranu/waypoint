@@ -526,33 +526,6 @@ func TestAudit6016_3_RehomeVerifiesPRAuthorityAndResourceExistence(t *testing.T)
 			t.Fatalf("revoked request message state = %q (err=%v), want cancelled", state, err)
 		}
 	})
-
-	t.Run("moveOrphanMessages keeps pr_merge bound to its PR task", func(t *testing.T) {
-		a := newAPEnv(t)
-		enableDeliveryFeatures(t, a)
-		attachTestRepo(t, a.env, a.p, "me/app-orphan")
-		issA, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Task A"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Task B"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
-			VALUES ((SELECT min(id) FROM forges), 'me/app-orphan', 99, 'https://git.example.com/me/app-orphan/pulls/99', 'merged', 'Task A PR', 1, 1)`)
-		var prID int64
-		if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 99`).Scan(&prID); err != nil {
-			t.Fatal(err)
-		}
-		execWake(t, a, `INSERT INTO external_links(issue_id, kind, repo, number, url, created_at) VALUES (?, 'pull', 'me/app-orphan', 99, 'https://git.example.com/me/app-orphan/pulls/99', 1)`, issA.ID)
-		stepKey := fmt.Sprintf("pr_merge:%d:1:merged:1", prID)
-		task, bound := messageTask(a.ctx, a.s.db.R, stepKey)
-		if !bound || task != issA.ID {
-			t.Fatalf("messageTask(%q) = (%d, %v), want (%d, true)", stepKey, task, bound, issA.ID)
-		}
-		_ = issB
-	})
 }
 
 // Audit 6016.4: deliverStageAbortedWakeup accepts []any (and float64 from JSON
@@ -729,4 +702,264 @@ func installReadHook(t *testing.T, s *Service, onQuery func(string)) {
 		s.db.R = orig
 		_ = hooked.Close()
 	})
+}
+
+// Audit 6029.1 and c11912: a wakeup the session waits for follows a restart in
+// its worktree, stays only when the next session is on another task than the
+// one waiting, and is cancelled once it may no longer be read.
+func TestAudit6029_1_WakeupsFollowWorktreeRestart(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	attachTestRepo(t, a.env, a.p, "me/app-orphan")
+	issue := func(title string) *IssueDetail {
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return iss
+	}
+	prTask, waiting, other := issue("PR's task"), issue("Waiting task"), issue("Other task")
+	for n, linked := range map[int]int64{98: 0, 99: prTask.ID} {
+		url := fmt.Sprintf("https://git.example.com/me/app-orphan/pulls/%d", n)
+		execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
+			VALUES ((SELECT min(id) FROM forges), 'me/app-orphan', ?, ?, 'merged', 'PR', 1, 1)`, n, url)
+		if linked != 0 {
+			execWake(t, a, `INSERT INTO external_links(issue_id, kind, repo, number, url, created_at) VALUES (?, 'pull', 'me/app-orphan', ?, ?, 1)`, linked, n, url)
+		}
+	}
+	prKey := func(n int, suffix string) string {
+		var id int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = ?`, n).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("pr_merge:%d:1:merged:%s", id, suffix)
+	}
+	ag := agentActor(a.admin, "openai/codex")
+	sess := func(cliID, cwd string, issueID int64) int64 {
+		id := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, cliID, "box", "codex", cwd, "gpt-5", "high", "", "%2")
+		if issueID != 0 {
+			execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issueID, id)
+		}
+		return id
+	}
+	// run queues key on a session on waiting that then ends, starts the next
+	// one on nextTask, and returns where the message is and its state.
+	n := 0
+	run := func(key string, nextTask int64) (moved bool, state string) {
+		t.Helper()
+		n++
+		cwd := fmt.Sprintf("/work/restart-%d", n)
+		old := sess(fmt.Sprintf("old-%d", n), cwd, waiting.ID)
+		if _, err := a.s.queueMessage(a.ctx, old, "news", key, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+		endWake(t, a, old)
+		next := sess(fmt.Sprintf("next-%d", n), cwd, nextTask)
+		x, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, next), a.clockNow().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.write(a.ctx, SystemActor(), func(t *tx) error { return a.s.moveOrphanMessages(a.ctx, t, x) }); err != nil {
+			t.Fatal(err)
+		}
+		var on int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id, state FROM session_messages WHERE step_key = ?`, key).Scan(&on, &state); err != nil {
+			t.Fatal(err)
+		}
+		return on == next, state
+	}
+	for _, tc := range []struct {
+		name  string
+		key   string
+		next  int64
+		moved bool
+		state string
+	}{
+		{"merge of an unlinked PR, plain restart", prKey(98, "a"), 0, true, "queued"},
+		{"merge of another task's PR, plain restart", prKey(99, "b"), 0, true, "queued"},
+		{"merge of another task's PR, same task", prKey(99, "c"), waiting.ID, true, "queued"},
+		{"merge wakeup, next session on another task", prKey(99, "d"), other.ID, false, "queued"},
+		{"safety release, plain restart", fmt.Sprintf("safety_release:%d:1:h", waiting.ID), 0, true, "queued"},
+		{"safety release, next session on another task", fmt.Sprintf("safety_release:%d:2:h", waiting.ID), other.ID, false, "queued"},
+		{"merge of a PR that is gone", "pr_merge:999999:1:merged:1", 0, false, "cancelled"},
+	} {
+		if moved, state := run(tc.key, tc.next); moved != tc.moved || state != tc.state {
+			t.Errorf("%s: moved=%v state=%q, want %v %q", tc.name, moved, state, tc.moved, tc.state)
+		}
+	}
+}
+
+// The same wakeups go on with the session /clear starts, and so does the merge
+// watch, which would expire with the old session.
+func TestAudit6029_1_ClearCarriesWakeupsAndMergeWatch(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	attachTestRepo(t, a.env, a.p, "me/app")
+	old := t3Session(t, a, "clear-old", "/work/clear", "", 0)
+	next := t3Session(t, a, "clear-new", "/work/clear", "", 0)
+	for i, key := range []string{"safety_release:1:1:h", "request:1:decided:1", "pr_merge:1:1:merged:1"} {
+		if _, err := a.s.queueMessage(a.ctx, old.Session, fmt.Sprint("news ", i), key, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
+		VALUES ((SELECT min(id) FROM forges), 'me/app', 5, 'https://git.example.com/me/app/pulls/5', 'open', 'PR', 1, 1)`)
+	execWake(t, a, `INSERT INTO pr_merge_subscriptions(pr_id, session_id, user_id, state, created_at, updated_at, expires_at)
+		SELECT id, ?, ?, 'waiting', 1, 1, ? FROM pull_requests WHERE number = 5`, old.Session, a.admin.ID(), a.clockNow().UnixMilli()+100000)
+	execWake(t, a, `INSERT INTO session_events(session_id, created_at, kind, detail) VALUES (?, ?, 'started', 'clear')`, next.Session, a.clockNow().UnixMilli())
+	now := a.clockNow().UnixMilli()
+	x, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, old.Session), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.write(a.ctx, SystemActor(), func(t *tx) error { return a.s.carryOverClear(a.ctx, t, x, now, true) }); err != nil {
+		t.Fatal(err)
+	}
+	var msgs, subs int
+	if err := a.s.db.R.QueryRow(`SELECT (SELECT count(*) FROM session_messages WHERE session_id = ?),
+		(SELECT count(*) FROM pr_merge_subscriptions WHERE session_id = ?)`, next.Session, next.Session).Scan(&msgs, &subs); err != nil {
+		t.Fatal(err)
+	}
+	if msgs != 3 || subs != 1 {
+		t.Fatalf("carried %d messages and %d watches, want 3 and 1", msgs, subs)
+	}
+}
+
+// c11914: a decision handed to a successor as a message is under the push
+// failure cap; a person's own words are not.
+func TestHandedDecisionKeepsPushFailureCap(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	registerAuditRunner(a)
+	s := t3Session(t, a, "cap", "/work/cap", "thr-cap", 0)
+	now := a.clockNow().UnixMilli()
+	for i := range maxPushFailuresPerHour {
+		res, err := a.s.db.W.Exec(`INSERT INTO message_batches(session_id, created_at) VALUES (?, ?)`, s.Session, now-int64(i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bid, _ := res.LastInsertId()
+		execWake(t, a, `INSERT INTO runner_jobs(owner_id, kind, title, input, label, timeout, state, result, source, source_id, created_at)
+			VALUES (?, ?, 'fail', '{}', 'box', 60, 'failed', '', ?, ?, ?)`, a.admin.ID(), JobMessage, sessionBatchSource, bid, now)
+	}
+	if _, err := a.s.queueMessage(a.ctx, s.Session, "Decided.", "request:1:decided:1", messageFrom{by: a.admin.ID()}, false); err != nil {
+		t.Fatal(err)
+	}
+	jobs := len(a.jobs)
+	a.s.postToSession(a.ctx, s.Session, true)
+	if got := threadJobs(t, a, jobs, "thr-cap"); len(got) != 0 {
+		t.Fatalf("handed decision pushed past the failure cap: %v", got)
+	}
+	if _, err := a.s.queueMessage(a.ctx, s.Session, "Hello.", "say:1", messageFrom{by: a.admin.ID()}, false); err != nil {
+		t.Fatal(err)
+	}
+	a.s.postToSession(a.ctx, s.Session, true)
+	if got := threadJobs(t, a, jobs, "thr-cap"); len(got) != 1 || strings.Contains(got[0], "Decided.") {
+		t.Fatalf("after a person's message: %v, want only theirs", got)
+	}
+}
+
+// c11916 and c11917: one safety-release prompt a thread however many session
+// rows it has, and none from a retry that finds the task held again.
+func TestSafetyReleaseOncePerThreadAndOnlyWhileReleased(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t3Session(t, a, "dup-1", "/work/d", "thr-dup", iss.ID)
+	t3Session(t, a, "dup-2", "/work/d", "thr-dup", iss.ID)
+	ev := &Event{Kind: EvProjectUpdated, Field: "safety_released", IssueID: iss.ID, IssueKey: iss.Key, ProjectID: a.p.ID}
+	jobs := len(a.jobs)
+	if !a.s.deliverSafetyReleasedWakeup(a.ctx, a.admin, ev, "h1") {
+		t.Fatal("delivery asked to be retried")
+	}
+	if got := threadJobs(t, a, jobs, "thr-dup"); len(got) != 1 {
+		t.Fatalf("thread got %d prompts, want 1: %v", len(got), got)
+	}
+
+	held, err := a.s.CreateIssue(a.ctx, agentActor(a.admin, "google/antigravity"), IssueInput{
+		Project: a.p.Key, Title: "Held", Agent: "google/antigravity", Description: "Run `sudo systemctl restart openllms` on host."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	t3Session(t, a, "held", "/work/h", "thr-held", held.ID)
+	ev = &Event{Kind: EvProjectUpdated, Field: "safety_released", IssueID: held.ID, IssueKey: held.Key, ProjectID: a.p.ID}
+	jobs = len(a.jobs)
+	if !a.s.deliverSafetyReleasedWakeup(a.ctx, a.admin, ev, "h2") {
+		t.Fatal("a held task must drop the retry")
+	}
+	if got := threadJobs(t, a, jobs, "thr-held"); len(got) != 0 {
+		t.Fatalf("held task woke its thread: %v", got)
+	}
+}
+
+// c11913: a pending screen nobody waited on is no news when lifted.
+func TestSafetyHeldOnlyWhenSomeoneCouldWait(t *testing.T) {
+	a := newAPEnv(t)
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := func(verdict string) bool {
+		t.Helper()
+		ok, err := a.s.safetyHeld(a.ctx, a.s.db.R, iss.ID, &TaskSafety{Verdict: verdict, Hash: "h"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	status := func(cat string) {
+		execWake(t, a, `UPDATE issues SET status_id = (SELECT id FROM statuses WHERE project_id = ? AND category = ? LIMIT 1) WHERE id = ?`, a.p.ID, cat, iss.ID)
+	}
+	status(CatTodo)
+	if !held(SafetyPending) || !held(SafetyHold) {
+		t.Error("an unclaimed To Do task is held by a pending screen and by a hold")
+	}
+	status(CatInProgress)
+	if held(SafetyPending) || !held(SafetyHold) {
+		t.Error("in progress: an unasked pending screen holds nobody, a hold does")
+	}
+	execWake(t, a, `INSERT OR REPLACE INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, error, attempts, created_at, updated_at)
+		VALUES (?, 'h', ?, '[]', '[]', '', '', '', 1, 1, 1)`, iss.ID, SafetyPending)
+	if !held(SafetyPending) {
+		t.Error("a screen that was asked for is waited on")
+	}
+	status(CatDone)
+	if held(SafetyPending) || held(SafetyHold) {
+		t.Error("nobody waits on a finished task")
+	}
+}
+
+// c11915: a retried stage message is dropped once the stage moved past it.
+func TestStageRetryDroppedOnceSuperseded(t *testing.T) {
+	a := newAPEnv(t)
+	enableStructuredWake(t, a)
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Stage task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/retry", "/work/s")
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("StartStructuredWorkflow: %v", err)
+	}
+	st := runs[0]
+	key := fmt.Sprintf("stage:%d:r%d:%s", st.ID, st.ReviewRound, st.State)
+	ran := 0
+	retry := func() int {
+		a.s.enqueueStageRetry("test", key, func(context.Context) bool { ran++; return true })
+		a.s.retryPendingEventWakeups(a.ctx)
+		return ran
+	}
+	if retry() != 1 {
+		t.Fatal("a current prompt is retried")
+	}
+	if _, err := a.s.AbortStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	if retry() != 1 {
+		t.Fatal("the prompt of an aborted stage was retried")
+	}
 }
