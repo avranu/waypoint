@@ -94,4 +94,15 @@ func TestCancelAuditRequeueAPI(t *testing.T) {
 	if plain.ID != third.ID || plain.Status != core.AuditCancelled || plain.RequeuedAs != nil {
 		t.Fatalf("plain cancel response = %+v", plain)
 	}
+
+	// API callers cannot forge requested_via="system" (Audit #5827.9).
+	var forged core.CodeAudit
+	if code := cl.json("POST", "/api/v1/audits", map[string]any{
+		"project": p.Key, "repo": "robin/app", "target": "repo", "ref": "main", "via": "system",
+	}, &forged); code != 200 {
+		t.Fatalf("create audit status = %d", code)
+	}
+	if forged.Via != "api" {
+		t.Fatalf("forged via = %q, want %q", forged.Via, "api")
+	}
 }

@@ -459,11 +459,19 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			_ = rows.Close()
 		}
 	}
-	parsed := resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), modelAt)
+	return parseRejecterModelAt(ctx, q, model, effort, modelAt), nil
+}
+
+// parseRejecterModelAt parses a rejecter's recorded model and effort at atMS,
+// resolving bare aliases via the historical model alias timeline (WP-2677)
+// and keeping the weaker of embedded vs separately recorded effort (matching
+// rejecterModel's anti-spoofing rules, WP-2741).
+func parseRejecterModelAt(ctx context.Context, q queryer, model, effort string, atMS int64) strength.Model {
+	parsed := resolveStrengthAtQ(ctx, q, strength.Parse(strings.TrimSpace(model), ""), atMS)
 	if effort != "" {
 		parsed.Effort = weakerEffort(parsed.Effort, effort)
 	}
-	return parsed, nil
+	return parsed
 }
 
 // auditTargetSHA returns the commit SHA an audit read (to_sha when recorded,
@@ -590,6 +598,28 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			if err != nil {
 				return nil, err
 			}
+			// Own-round rejections are never refused on strength or missing
+			// evidence (WP-750). Still record honest model/effort/strength
+			// provenance (including "weaker: …" when the rejecter model is
+			// unknown) so downstream verifying-audit gates never route new
+			// own-round rejections into the pre-WP-2741 babysit fallback
+			// (WP-2741, Audit #5827.2, #5827.6).
+			finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if rejecter == nil {
+				m, err := rejecterModel(ctx, q, actor)
+				if err != nil {
+					return nil, err
+				}
+				rejecter = &m
+			}
+			verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
+			out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 			continue
 		}
 		finder, bar, err := findingFinder(ctx, q, r.audit, r.n)
