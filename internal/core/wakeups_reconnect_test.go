@@ -2016,23 +2016,48 @@ func TestAudit6051_1_RequestSuccessorRespectsOpenAgentRun(t *testing.T) {
 		t.Fatalf("6051.1: issB open-run session received issA request message: count=%d err=%v", stolen, err)
 	}
 
-	// Now bring up a live T3 session in another cwd with issue_id NULL and an
-	// open agent_runs row on issA -> retryOrphanedDecisions must find and wake it.
+	// Now bring up a live non-T3 session in the same cwd with issue_id NULL and
+	// an open agent_runs row on issA -> retryOrphanedDecisions must find and
+	// deliver to it (while leaving T3 sessions untouched per 6062.2).
 	t3OnA := a.s.EnsureCLISessionWithDelivery(a.ctx, agentActor(a.admin, "google/antigravity"), "t3-a-6051", "box", "antigravity", "/work/a-6051", "gemini-4-neon", "high", "thr-6051-a", "")
 	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, issA.ID, t3OnA, nowMS)
+	nonT3OnA := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "nont3-a-6051", "box", "claude-code", "/work/req-6051", "sonnet", "", "", "")
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'claude-code', ?, ?)`, issA.ID, nonT3OnA, nowMS)
 	jobsBefore := len(a.jobs)
 	a.s.retryOrphanedDecisions(a.ctx)
 	a.s.Wait()
 
-	if got := threadJobs(t, a, jobsBefore, "thr-6051-a"); len(got) != 1 {
-		t.Fatalf("6051.1: expected 1 wakeup on thr-6051-a (open run on issA), got %v", got)
+	if got := threadJobs(t, a, jobsBefore, "thr-6051-a"); len(got) != 0 {
+		t.Fatalf("6051.1/6062.2: non-T3 CLI request should not wake T3 thread thr-6051-a, got %v", got)
 	}
 	var gotSess int64
 	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key LIKE ?`, fmt.Sprintf("request:%d:%%", req.ID)).Scan(&gotSess); err != nil {
 		t.Fatal(err)
 	}
-	if gotSess != t3OnA {
-		t.Fatalf("6051.1: request wakeup session = %d, want %d", gotSess, t3OnA)
+	if gotSess != nonT3OnA {
+		t.Fatalf("6051.1: request wakeup session = %d, want %d", gotSess, nonT3OnA)
+	}
+
+	// Also verify sessionless issue-bound request skips stale-issue_id T3
+	// session with an open run on issB and wakes t3OnA (issue_id NULL, open run on issA).
+	reqSessionless, _, err := a.s.CreateRequest(a.ctx, &Actor{User: a.admin.User, Agent: "google/antigravity"}, RequestInput{
+		Kind:     RequestAction,
+		Project:  a.p.Key,
+		Issue:    issA.Key,
+		Title:    "Sessionless Task A step",
+		Body:     "Proceed?",
+		Blocking: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore = len(a.jobs)
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, reqSessionless.Ref, RequestDecision{Decision: "done", Note: "Go A"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	if got := threadJobs(t, a, jobsBefore, "thr-6051-a"); len(got) != 1 {
+		t.Fatalf("6051.1: expected 1 wakeup on thr-6051-a (open run on issA), got %v", got)
 	}
 }
 
@@ -2323,5 +2348,367 @@ func TestAudit6051_4_RehomeOneWakeupDoesNotOverwriteHookHandoff(t *testing.T) {
 	}
 	if subOn != succHook {
 		t.Fatalf("6051.4: rehomeWorktreeMergeWatches overwrote hook handoff: session=%d, want %d (not sweep's %d)", subOn, succHook, succSweep)
+	}
+}
+
+// TestAudit6062_1_IssueWakeupsUseEffectiveOpenRun proves Audit 6062.1:
+// liveSessionsForIssue and waitingSessionsForIssue resolve a session's task
+// via effectiveSessionIssueSQL (open agent_runs taking precedence over stale
+// or NULL agent_sessions.issue_id) so safety releases wake the session
+// actually working the released task and skip one that has moved on.
+func TestAudit6062_1_IssueWakeupsUseEffectiveOpenRun(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	writer := agentActor(a.admin, "google/antigravity")
+	newHeld := func(title string) (*IssueDetail, string) {
+		iss, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
+			Project:     a.p.Key,
+			Title:       title,
+			Description: "Run `sudo systemctl restart openllms` on production host.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		det, err := a.s.GetIssue(a.ctx, a.admin, iss.Key)
+		if err != nil || det.Safety == nil || det.Safety.Verdict != SafetyHold {
+			t.Fatalf("expected safety hold on %s: %+v (%v)", iss.Key, det.Safety, err)
+		}
+		return det, det.Safety.Hash
+	}
+
+	nowMS := a.clockNow().UnixMilli()
+
+	// 1. Live sessions (liveSessionsForIssue).
+	detA, hashA := newHeld("Audit 6062.1 Live A")
+	detB, hashB := newHeld("Audit 6062.1 Live B")
+	// s1 has stale issue_id = A, open agent_runs on B.
+	s1 := t3Session(t, a, "agy-6062-1a", "/work/6062-1a", "thr-6062-1a", detA.ID)
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, detB.ID, s1.Session, nowMS)
+	// s2 has issue_id = NULL, open agent_runs on A.
+	s2 := t3Session(t, a, "agy-6062-1b", "/work/6062-1b", "thr-6062-1b", 0)
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, detA.ID, s2.Session, nowMS)
+
+	jobsBefore := len(a.jobs)
+	if ok, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, detA.Key, hashA); err != nil || !ok {
+		t.Fatalf("release A: %v %v", ok, err)
+	}
+	a.s.Wait()
+	if got := threadJobs(t, a, jobsBefore, "thr-6062-1b"); len(got) != 1 {
+		t.Fatalf("6062.1: live session with NULL issue_id and open run on A missed safety_release: got %v", got)
+	}
+	if got := threadJobs(t, a, jobsBefore, "thr-6062-1a"); len(got) != 0 {
+		t.Fatalf("6062.1: live session with stale issue_id=A but open run on B should not get A's safety_release: got %v", got)
+	}
+
+	jobsBefore = len(a.jobs)
+	if ok, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, detB.Key, hashB); err != nil || !ok {
+		t.Fatalf("release B: %v %v", ok, err)
+	}
+	a.s.Wait()
+	if got := threadJobs(t, a, jobsBefore, "thr-6062-1a"); len(got) != 1 {
+		t.Fatalf("6062.1: live session with stale issue_id=A and open run on B missed B's safety_release: got %v", got)
+	}
+
+	// 2. Waiting ended sessions (waitingSessionsForIssue).
+	detC, hashC := newHeld("Audit 6062.1 Waiting C")
+	detD, hashD := newHeld("Audit 6062.1 Waiting D")
+	w1 := t3Session(t, a, "agy-6062-1c", "/work/6062-1c", "thr-6062-1c", detC.ID)
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, detD.ID, w1.Session, nowMS)
+	endWake(t, a, w1.Session)
+	w2 := t3Session(t, a, "agy-6062-1d", "/work/6062-1d", "thr-6062-1d", 0)
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, detC.ID, w2.Session, nowMS)
+	endWake(t, a, w2.Session)
+
+	if ok, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, detC.Key, hashC); err != nil || !ok {
+		t.Fatalf("release C: %v %v", ok, err)
+	}
+	a.s.Wait()
+	var parkedC int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key LIKE ? AND state = 'queued'`,
+		fmt.Sprintf("safety_release:%d:%%", detC.ID)).Scan(&parkedC); err != nil {
+		t.Fatalf("6062.1: expected parked safety_release for C on w2: %v", err)
+	}
+	if parkedC != w2.Session {
+		t.Fatalf("6062.1: waiting safety_release for C parked on %d, want %d (not stale w1=%d)", parkedC, w2.Session, w1.Session)
+	}
+	var wrongC int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key LIKE ?`,
+		w1.Session, fmt.Sprintf("safety_release:%d:%%", detC.ID)).Scan(&wrongC); err != nil || wrongC != 0 {
+		t.Fatalf("6062.1: stale w1 received parked safety_release for C: count=%d err=%v", wrongC, err)
+	}
+
+	if ok, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, detD.Key, hashD); err != nil || !ok {
+		t.Fatalf("release D: %v %v", ok, err)
+	}
+	a.s.Wait()
+	var parkedD int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key LIKE ? AND state = 'queued'`,
+		fmt.Sprintf("safety_release:%d:%%", detD.ID)).Scan(&parkedD); err != nil {
+		t.Fatalf("6062.1: expected parked safety_release for D on w1: %v", err)
+	}
+	if parkedD != w1.Session {
+		t.Fatalf("6062.1: waiting safety_release for D parked on %d, want %d", parkedD, w1.Session)
+	}
+}
+
+// TestAudit6062_2_RequestSuccessorStrictChannelIsolation proves Audit 6062.2:
+//   - A T3 thread's ended request never wakes a different T3 thread in the same
+//     cwd (whether unbound or on the same issue) or a non-T3 session in the
+//     same cwd; it waits until the original T3 thread reconnects.
+//   - A non-T3 CLI session's ended request never wakes a live T3 thread in the
+//     same cwd (whether unbound or on the same issue); it waits for a non-T3
+//     successor in the same worktree.
+func TestAudit6062_2_RequestSuccessorStrictChannelIsolation(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6062.2 isolation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. T3 asker on thr-a ended; sibling T3 threads (unbound and same-issue)
+	// and a non-T3 CLI session in the same cwd must NOT receive the decision.
+	askA := t3Session(t, a, "agy-6062-2-aska", "/work/6062-2-t3", "thr-6062-2a", iss.ID)
+	reqT3, _, err := a.s.CreateRequest(a.ctx, askA, RequestInput{
+		Kind:     RequestAction,
+		Project:  a.p.Key,
+		Issue:    iss.Key,
+		Title:    "Thread A blocking ask",
+		Body:     "Approve A?",
+		Blocking: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, askA.Session)
+
+	otherUnbound := t3Session(t, a, "agy-6062-2-unb", "/work/6062-2-t3", "thr-6062-2b", 0)
+	otherSameIss := t3Session(t, a, "agy-6062-2-iss", "/work/6062-2-t3", "thr-6062-2c", iss.ID)
+	agCLI := agentActor(a.admin, "anthropic/claude-code")
+	cliBystander := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "cli-6062-2-by", "box", "claude-code", "/work/6062-2-t3", "sonnet", "", "", "")
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, cliBystander)
+
+	jobsBefore := len(a.jobs)
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, reqT3.Ref, RequestDecision{Decision: "done", Note: "Only for thr-a"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	a.s.retryOrphanedDecisions(a.ctx)
+	a.s.Wait()
+
+	if len(a.jobs) != jobsBefore {
+		t.Fatalf("6062.2: decision for thr-a woke bystander thread/session: %d jobs", len(a.jobs)-jobsBefore)
+	}
+	var delivered sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT delivered_at FROM requests WHERE id = ?`, reqT3.ID).Scan(&delivered); err != nil || delivered.Valid {
+		t.Fatalf("6062.2: reqT3 delivered_at = %+v (err=%v), want NULL while thr-a offline", delivered, err)
+	}
+	var stolen int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id IN (?, ?, ?) AND step_key LIKE ?`,
+		otherUnbound.Session, otherSameIss.Session, cliBystander, fmt.Sprintf("request:%d:%%", reqT3.ID)).Scan(&stolen); err != nil || stolen != 0 {
+		t.Fatalf("6062.2: bystander received thr-a request message: count=%d err=%v", stolen, err)
+	}
+
+	// Reconnecting thr-a DOES receive it.
+	_ = t3Session(t, a, "agy-6062-2-reconn", "/work/6062-2-t3", "thr-6062-2a", 0)
+	a.s.retryOrphanedDecisions(a.ctx)
+	a.s.Wait()
+	if got := threadJobs(t, a, jobsBefore, "thr-6062-2a"); len(got) != 1 || !strings.Contains(got[0], "Only for thr-a") {
+		t.Fatalf("6062.2: reconnected thr-a did not receive its decision: got %v", got)
+	}
+
+	// 2. Non-T3 CLI asker ended; live T3 sessions in the same cwd (unbound and
+	// same-issue) must NOT receive the CLI request; a live non-T3 successor does.
+	cliAsk := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "cli-6062-2-ask", "box", "claude-code", "/work/6062-2-cli", "sonnet", "", "", "")
+	execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, cliAsk)
+	cliAskActor := *agCLI
+	cliAskActor.Session, cliAskActor.SessionMachine = cliAsk, "box"
+	reqCLI, _, err := a.s.CreateRequest(a.ctx, &cliAskActor, RequestInput{
+		Kind:     RequestAction,
+		Project:  a.p.Key,
+		Issue:    iss.Key,
+		Title:    "CLI blocking ask",
+		Body:     "Approve CLI?",
+		Blocking: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endWake(t, a, cliAsk)
+
+	t3Unb := t3Session(t, a, "agy-6062-2-t3unb", "/work/6062-2-cli", "thr-6062-2d", 0)
+	t3Iss := t3Session(t, a, "agy-6062-2-t3iss", "/work/6062-2-cli", "thr-6062-2e", iss.ID)
+
+	jobsBefore = len(a.jobs)
+	if _, err := a.s.DecideRequest(a.ctx, a.admin, reqCLI.Ref, RequestDecision{Decision: "done", Note: "Only for CLI"}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	a.s.retryOrphanedDecisions(a.ctx)
+	a.s.Wait()
+
+	if len(a.jobs) != jobsBefore {
+		t.Fatalf("6062.2: CLI request woke a T3 thread in same cwd: %d jobs", len(a.jobs)-jobsBefore)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT delivered_at FROM requests WHERE id = ?`, reqCLI.ID).Scan(&delivered); err != nil || delivered.Valid {
+		t.Fatalf("6062.2: reqCLI delivered_at = %+v (err=%v), want NULL while only T3 threads live", delivered, err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id IN (?, ?) AND step_key LIKE ?`,
+		t3Unb.Session, t3Iss.Session, fmt.Sprintf("request:%d:%%", reqCLI.ID)).Scan(&stolen); err != nil || stolen != 0 {
+		t.Fatalf("6062.2: T3 thread received CLI request message: count=%d err=%v", stolen, err)
+	}
+
+	// Starting a non-T3 replacement in the same cwd DOES inherit the CLI decision.
+	cliNext := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "cli-6062-2-next", "box", "claude-code", "/work/6062-2-cli", "sonnet", "", "", "")
+	a.s.retryOrphanedDecisions(a.ctx)
+	a.s.Wait()
+	var cliMsgOn int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key LIKE ?`, fmt.Sprintf("request:%d:%%", reqCLI.ID)).Scan(&cliMsgOn); err != nil {
+		t.Fatalf("6062.2: expected CLI successor to receive reqCLI: %v", err)
+	}
+	if cliMsgOn != cliNext {
+		t.Fatalf("6062.2: reqCLI delivered to session %d, want non-T3 successor %d", cliMsgOn, cliNext)
+	}
+}
+
+// TestAudit6062_3_EndedT3StageFallbackSkipsThreadOnOtherTask proves Audit 6062.3:
+// when a structured stage's T3 session has ended and the same t3_thread_id
+// reconnects working on a different issue (via issue_id or an open agent_runs
+// row), neither resolveLiveStageSession nor rehomeThreadWakeups rebinds
+// structured_stage_runs.session_id or delivers the stage prompt onto it.
+func TestAudit6062_3_EndedT3StageFallbackSkipsThreadOnOtherTask(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		openRun bool
+	}{{"issue_id on B", false}, {"open agent_runs on B with NULL issue_id", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAPEnv(t)
+			enableDeliveryFeatures(t, a)
+			enableStructuredWake(t, a)
+			issA, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6062.3 Stage A"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6062.3 Stage B"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issA.Key, "", "feat/6062-3", "/work/6062-3")
+			if err != nil || len(runs) == 0 {
+				t.Fatalf("StartStructuredWorkflow: %v", err)
+			}
+			sOld := t3Session(t, a, "agy-6062-3-old", "/work/6062-3", "thr-6062-3", issA.ID)
+			execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sOld.Session, runs[0].ID)
+			runs[0].SessionID = &sOld.Session
+			endWake(t, a, sOld.Session)
+
+			// Reconnect same thread now working on issB.
+			nowMS := a.clockNow().UnixMilli()
+			var sOnB *Actor
+			if tc.openRun {
+				sOnB = t3Session(t, a, "agy-6062-3-b", "/work/6062-3", "thr-6062-3", 0)
+				execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, issB.ID, sOnB.Session, nowMS)
+			} else {
+				sOnB = t3Session(t, a, "agy-6062-3-b", "/work/6062-3", "thr-6062-3", issB.ID)
+			}
+
+			stepKey := fmt.Sprintf("stage:%d:r%d:%s", runs[0].ID, runs[0].ReviewRound, runs[0].State)
+			jobsBefore := len(a.jobs)
+			if ok := a.s.tryDeliverStageHandoff(a.ctx, a.p, issA.Issue, runs[0], len(runs), false); !ok {
+				t.Fatalf("6062.3: tryDeliverStageHandoff returned false")
+			}
+			a.s.rehomeThreadWakeups(a.ctx)
+			a.s.Wait()
+
+			if got := threadJobs(t, a, jobsBefore, "thr-6062-3"); len(got) != 0 {
+				t.Fatalf("6062.3: stage prompt for A was sent to thr-6062-3 while working B: %v", got)
+			}
+			var boundSess int64
+			if err := a.s.db.R.QueryRow(`SELECT session_id FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&boundSess); err != nil {
+				t.Fatal(err)
+			}
+			if boundSess != sOld.Session {
+				t.Fatalf("6062.3: structured_stage_runs.session_id = %d, want %d (must not rebind to B session %d)", boundSess, sOld.Session, sOnB.Session)
+			}
+			var msgSess int64
+			if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ? AND state = 'queued'`, stepKey).Scan(&msgSess); err != nil {
+				t.Fatalf("6062.3: expected stage prompt parked on sOld: %v", err)
+			}
+			if msgSess != sOld.Session {
+				t.Fatalf("6062.3: stage prompt session_id = %d, want parked on %d (not %d)", msgSess, sOld.Session, sOnB.Session)
+			}
+
+			// Once sOnB ends and thr-6062-3 reconnects unbound, rehomeThreadWakeups delivers and rebinds.
+			endWake(t, a, sOnB.Session)
+			sFree := t3Session(t, a, "agy-6062-3-free", "/work/6062-3", "thr-6062-3", 0)
+			a.s.rehomeThreadWakeups(a.ctx)
+			a.s.Wait()
+			if got := threadJobs(t, a, jobsBefore, "thr-6062-3"); len(got) != 1 {
+				t.Fatalf("6062.3: expected 1 stage prompt once thr-6062-3 reconnected unbound, got %v", got)
+			}
+			if err := a.s.db.R.QueryRow(`SELECT session_id FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&boundSess); err != nil {
+				t.Fatal(err)
+			}
+			if boundSess != sFree.Session {
+				t.Fatalf("6062.3: structured_stage_runs.session_id = %d, want rebound to %d", boundSess, sFree.Session)
+			}
+		})
+	}
+}
+
+// TestAudit6062_4_StageFallbackUsesEffectiveOpenRun proves Audit 6062.4:
+// resolveLiveStageSession's issue-scoped fallback uses effectiveSessionIssueSQL,
+// skipping a newer session with stale issue_id = stage issue whose open
+// agent_runs row is on another issue, and choosing the session with NULL
+// issue_id and an open agent_runs row on the stage issue.
+func TestAudit6062_4_StageFallbackUsesEffectiveOpenRun(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	enableStructuredWake(t, a)
+	issA, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6062.4 Stage A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Audit 6062.4 Stage B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issA.Key, "", "feat/6062-4", "/work/6062-4")
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("StartStructuredWorkflow: %v", err)
+	}
+	sEnded := t3Session(t, a, "agy-6062-4-ended", "/work/6062-4", "thr-6062-4-old", issA.ID)
+	execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sEnded.Session, runs[0].ID)
+	runs[0].SessionID = &sEnded.Session
+	endWake(t, a, sEnded.Session)
+
+	nowMS := a.clockNow().UnixMilli()
+	// Real worker on issA: issue_id NULL, open agent_runs on issA.
+	sReal := t3Session(t, a, "agy-6062-4-real", "/work/6062-4-real", "thr-6062-4-real", 0)
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, issA.ID, sReal.Session, nowMS)
+
+	// Stale session: newer last_seen_at, stale issue_id = issA, open agent_runs on issB.
+	sStale := t3Session(t, a, "agy-6062-4-stale", "/work/6062-4-stale", "thr-6062-4-stale", issA.ID)
+	execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, nowMS+5000, sStale.Session)
+	execWake(t, a, `INSERT INTO agent_runs(issue_id, agent, session_id, started_at) VALUES (?, 'antigravity', ?, ?)`, issB.ID, sStale.Session, nowMS)
+
+	jobsBefore := len(a.jobs)
+	if ok := a.s.tryDeliverStageHandoff(a.ctx, a.p, issA.Issue, runs[0], len(runs), false); !ok {
+		t.Fatalf("6062.4: tryDeliverStageHandoff returned false")
+	}
+	a.s.Wait()
+
+	var boundSess int64
+	if err := a.s.db.R.QueryRow(`SELECT session_id FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&boundSess); err != nil {
+		t.Fatal(err)
+	}
+	if boundSess != sReal.Session {
+		t.Fatalf("6062.4: structured_stage_runs.session_id = %d, want %d (not stale %d)", boundSess, sReal.Session, sStale.Session)
+	}
+	if got := threadJobs(t, a, jobsBefore, "thr-6062-4-real"); len(got) != 1 {
+		t.Fatalf("6062.4: expected 1 stage prompt on real worker thr-6062-4-real, got %v", got)
+	}
+	if got := threadJobs(t, a, jobsBefore, "thr-6062-4-stale"); len(got) != 0 {
+		t.Fatalf("6062.4: stale session working issB received issA stage prompt: %v", got)
 	}
 }

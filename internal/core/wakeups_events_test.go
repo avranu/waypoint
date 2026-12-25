@@ -170,9 +170,9 @@ func TestT3RequestResolutionWakeupAndFollowupSemantics(t *testing.T) {
 }
 
 // TestRequestResolutionWakesSuccessorT3SessionWhenAskerEnded verifies WP-2737
-// (OPEN:R-313 pattern): when the asking session ended, resolving a waking
-// request wakes the live T3 session on the same issue (or same worktree) once,
-// while --followup never stays silent.
+// (OPEN:R-313 pattern): when the asking T3 session ended, resolving a waking
+// request wakes the reconnected live session on that T3 thread once (even in a
+// different cwd), while --followup never stays silent.
 func TestRequestResolutionWakesSuccessorT3SessionWhenAskerEnded(t *testing.T) {
 	a := newAPEnv(t)
 	enableDeliveryFeatures(t, a)
@@ -181,8 +181,14 @@ func TestRequestResolutionWakesSuccessorT3SessionWhenAskerEnded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Original asking Claude session files request and then ends.
-	oldActor := &Actor{User: a.admin.User, Agent: "anthropic/claude-code", Session: a.session, SessionMachine: "box"}
+	// Original asking T3 session files request and then ends.
+	oldActor := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	oldID := a.s.EnsureCLISessionWithDelivery(a.ctx, oldActor, "agy-old-1", "box", "antigravity", "/work/old-wt", "gemini-4-neon", "high", "thr-open-893", "")
+	if oldID == 0 {
+		t.Fatalf("EnsureCLISessionWithDelivery failed: %q", oldActor.SessionErr)
+	}
+	oldActor.Session = oldID
+	oldActor.SessionMachine = "box"
 	req, _, err := a.s.CreateRequest(a.ctx, oldActor, RequestInput{
 		Kind:    RequestAction,
 		Project: a.p.Key,
@@ -203,10 +209,10 @@ func TestRequestResolutionWakesSuccessorT3SessionWhenAskerEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 	// End the original asking session.
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, a.clockNow().UnixMilli(), a.session); err != nil {
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, a.clockNow().UnixMilli(), oldID); err != nil {
 		t.Fatal(err)
 	}
-	// Live successor Antigravity T3 session bound to the same issue (different cwd).
+	// Live successor Antigravity T3 session on the same thread (different cwd).
 	succActor := &Actor{User: a.admin.User, Agent: "google/antigravity"}
 	succID := a.s.EnsureCLISessionWithDelivery(a.ctx, succActor, "agy-succ-1", "box", "antigravity", "/work/other-wt", "gemini-4-neon", "high", "thr-open-893", "")
 	if succID == 0 {
@@ -943,12 +949,16 @@ func TestAudit5839_SuccessorOrderAndWorkingClaudeStaleHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Original asking session in /work/old-wt ends.
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cwd = '/work/old-wt' WHERE id = ?`, a.session); err != nil {
-		t.Fatal(err)
+	// Original asking T3 session in /work/old-wt ends (5839.6 + 6062.2:
+	// same-thread T3 reconnect in another cwd beats a same-cwd non-T3 session).
+	oldT3Actor := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	oldT3ID := a.s.EnsureCLISessionWithDelivery(a.ctx, oldT3Actor, "agy-issue-old", "box", "antigravity", "/work/old-wt", "gemini-4-neon", "high", "thr-issue-winner", "")
+	if oldT3ID == 0 {
+		t.Fatalf("EnsureCLISessionWithDelivery failed: %q", oldT3Actor.SessionErr)
 	}
-	oldActor := &Actor{User: a.admin.User, Agent: "anthropic/claude-code", Session: a.session, SessionMachine: "box"}
-	req, _, err := a.s.CreateRequest(a.ctx, oldActor, RequestInput{
+	oldT3Actor.Session = oldT3ID
+	oldT3Actor.SessionMachine = "box"
+	req, _, err := a.s.CreateRequest(a.ctx, oldT3Actor, RequestInput{
 		Kind:    RequestAction,
 		Project: a.p.Key,
 		Issue:   iss.Key,
@@ -957,7 +967,7 @@ func TestAudit5839_SuccessorOrderAndWorkingClaudeStaleHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, now, a.session); err != nil {
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, now, oldT3ID); err != nil {
 		t.Fatal(err)
 	}
 	// Live non-T3 Claude session in the same old cwd (/work/old-wt).
@@ -1645,14 +1655,14 @@ func TestAudit5885_RetrySweepAndInvalidT3ThreadID(t *testing.T) {
 		t.Fatalf("5885.1: unexpected retry job: %+v", mj)
 	}
 
-	// 5885.6: Ended asker on iss; one newer session has invalid t3_thread_id "-bad",
-	// another has a valid T3 thread -> successor must skip "-bad" and pick the valid T3 thread.
+	// 5885.6: Sessionless issue-bound request on iss; one newer session has
+	// invalid t3_thread_id "-bad", another has a valid T3 thread -> successor
+	// must skip "-bad" and pick the valid T3 thread.
 	iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Invalid T3 thread test"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := a.clockNow().UnixMilli()
-	asker := a.s.EnsureCLISessionWithDelivery(a.ctx, agentActor(a.admin, "anthropic/claude-code"), "cli-5885-ask", "box", "claude-code", "/work/badt3", "sonnet", "", "", "")
 	validT3 := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "agy-5885-good", "box", "antigravity", "/work/badt3", "gemini-4-neon", "high", "thr-5885-valid", "")
 	res, err := a.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, cli_id, machine, cli, cwd, agent, state, issue_id, started_at, last_seen_at, t3_thread_id)
 		VALUES (?, 'agy-5885-bad', 'box', 'antigravity', '/work/badt3', 'google/antigravity', ?, ?, ?, ?, '-bad')`,
@@ -1664,10 +1674,7 @@ func TestAudit5885_RetrySweepAndInvalidT3ThreadID(t *testing.T) {
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, last_seen_at = ? WHERE id = ?`, iss.ID, now, validT3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, state = ?, ended_at = ? WHERE id = ?`, iss.ID, SessionEnded, now, asker); err != nil {
-		t.Fatal(err)
-	}
-	askActor := &Actor{User: a.admin.User, Agent: "anthropic/claude-code", Session: asker, SessionMachine: "box"}
+	askActor := &Actor{User: a.admin.User, Agent: "anthropic/claude-code"}
 	req2, _, err := a.s.CreateRequest(a.ctx, askActor, RequestInput{
 		Kind:     RequestAction,
 		Project:  a.p.Key,
@@ -2637,7 +2644,7 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 		// silently dropped on the successor-session path; also a left-alone non-ended
 		// asking session must NOT hand off to a successor.
 		askSid := a.s.EnsureCLISessionWithDelivery(a.ctx, writer, "agy-cmd-ask", "box", "antigravity", "/work/cmd", "gemini-4-neon", "high", "thr-cmd-old", "")
-		succSid := a.s.EnsureCLISessionWithDelivery(a.ctx, writer, "agy-cmd-succ", "box", "antigravity", "/work/cmd", "gemini-4-neon", "high", "thr-cmd-succ", "")
+		succSid := a.s.EnsureCLISessionWithDelivery(a.ctx, writer, "agy-cmd-succ", "box", "antigravity", "/work/cmd", "gemini-4-neon", "high", "thr-cmd-old", "")
 		askActor := *writer
 		askActor.Session, askActor.SessionMachine = askSid, "box"
 		cmdReq, _, err := a.s.CreateRequest(a.ctx, &askActor, RequestInput{
@@ -2695,7 +2702,7 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 			t.Fatalf("c11782: 2nd failed-command decision was silently dropped on successor! got %d jobs, want 2", len(a.jobs)-jobsBefore)
 		}
 		mj2 := decodeMessageJob(t, a.jobs[jobsBefore+1].Input)
-		if mj2.T3ThreadID != "thr-cmd-succ" || !strings.Contains(mj2.Body, "exit 2") {
+		if mj2.T3ThreadID != "thr-cmd-old" || !strings.Contains(mj2.Body, "exit 2") {
 			t.Fatalf("c11782: unexpected 2nd failed-command wakeup: %+v", mj2)
 		}
 		_ = succSid

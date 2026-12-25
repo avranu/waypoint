@@ -2134,13 +2134,13 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	)
 	if origUserID > 0 {
 		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
-			WHERE issue_id = ? AND user_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+			WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND user_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
 			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
 			ORDER BY CASE WHEN ? != '' AND agent = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
 			iss.ID, origUserID, SessionEnded, t3Cutoff, endedCutoff, origAgent, origAgent)
 	} else {
 		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
-			WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+			WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
 			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
 			ORDER BY last_seen_at DESC, id DESC`,
 			iss.ID, SessionEnded, t3Cutoff, endedCutoff)
@@ -2197,7 +2197,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	}
 	if fallbackID == 0 && origX != nil {
 		if origT3 := cleanT3ThreadID(origX.T3ThreadID); origT3 != "" {
-			succ, serr := s.findLiveSessionForT3Thread(ctx, origX.userID, origT3)
+			succ, serr := s.findLiveSessionForT3ThreadForIssue(ctx, origX.userID, origT3, iss.ID)
 			if serr != nil {
 				return nil, serr
 			}

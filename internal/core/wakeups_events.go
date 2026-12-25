@@ -165,13 +165,17 @@ func (st sessionWakeState) worktreeRestartable(nowMS int64) bool {
 		st.endedAt > nowMS-orphanMessageAge.Milliseconds()
 }
 
-// effectiveSessionIssueSQL returns a SQL scalar expression for alias's
-// effective task: an open agent_runs row takes precedence over
-// agent_sessions.issue_id so a session actively working on a different task
-// never receives another task's worktree or request wakeup (Audit 6051.1).
-func effectiveSessionIssueSQL(alias string) string {
-	return `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = ` + alias + `.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), ` + alias + `.issue_id)`
-}
+// Compile-time SQL scalar expressions for a session's effective task: an open
+// agent_runs row takes precedence over agent_sessions.issue_id so a session
+// actively working on a different task never receives another task's worktree,
+// stage, safety, or request wakeup (Audit 6051.1, Audit 6062.1, Audit 6062.4).
+// Kept as compile-time constants (one per table alias) so SQL queries stay
+// static strings under gosec G202.
+const (
+	effectiveSessionIssueAgentSessionsSQL = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = agent_sessions.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), agent_sessions.issue_id)`
+	effectiveSessionIssueXSQL             = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = x.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), x.issue_id)`
+	effectiveSessionIssueYSQL             = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = y.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), y.issue_id)`
+)
 
 // readSessionWakeState loads sessionID's wake state in one query. A missing
 // session returns (sessionWakeState{ended: true}, nil); DB read errors are
@@ -184,8 +188,7 @@ func (s *Service) readSessionWakeState(ctx context.Context, sessionID int64) (se
 	var userID, lastSeen, issueID int64
 	var state, rawT3, machine, cwd string
 	var endedAt, leftAlone sql.NullInt64
-	effIssue := effectiveSessionIssueSQL("agent_sessions")
-	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id, machine, cwd, coalesce(`+effIssue+`, 0) FROM agent_sessions WHERE id = ?`, sessionID).
+	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, state, last_seen_at, ended_at, left_alone_at, t3_thread_id, machine, cwd, coalesce(`+effectiveSessionIssueAgentSessionsSQL+`, 0) FROM agent_sessions WHERE id = ?`, sessionID).
 		Scan(&userID, &state, &lastSeen, &endedAt, &leftAlone, &rawT3, &machine, &cwd, &issueID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return sessionWakeState{ended: true}, nil
@@ -228,14 +231,13 @@ func (s *Service) findLiveWorktreeSuccessor(ctx context.Context, fromID int64, s
 	}
 	nowMS := s.nowMS()
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
-	effIssue := effectiveSessionIssueSQL("agent_sessions")
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM agent_sessions
 		WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
 		  AND t3_thread_id = ''
-		  AND (`+effIssue+` IS NULL OR (? > 0 AND `+effIssue+` = ?))
+		  AND (`+effectiveSessionIssueAgentSessionsSQL+` IS NULL OR (? > 0 AND `+effectiveSessionIssueAgentSessionsSQL+` = ?))
 		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
 		  AND last_seen_at > ?
-		ORDER BY CASE WHEN ? > 0 AND `+effIssue+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+		ORDER BY CASE WHEN ? > 0 AND `+effectiveSessionIssueAgentSessionsSQL+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
 		st.userID, st.machine, st.cwd, fromID, issueID, issueID, SessionEnded, endedCutoff, issueID, issueID)
 	if err != nil {
 		return 0, err
@@ -338,7 +340,7 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
-		WHERE issue_id = ? AND (? = 0 OR user_id = ?) AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND (? = 0 OR user_id = ?) AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
 		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
 		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC`,
 		issueID, onlyUserID, onlyUserID, SessionEnded, t3Cutoff, endedCutoff)
@@ -476,122 +478,103 @@ func (s *Service) scopedLiveSessionsForIssue(ctx context.Context, issueID, proje
 }
 
 // findRequestSuccessorSession locates a live successor session for r when r's
-// original asking session is missing or ended (WP-2737, Audit 5839.6, Audit 5842.4):
-//  0. Live session of r.userID on the asking session's T3 thread.
-//  1. Live T3-bound session of r.userID in the same worktree (machine + cwd) not bound to a different issue.
-//  2. Live T3-bound session of r.userID bound to r's issue.
-//  3. Live non-T3 session of r.userID in the same worktree (machine + cwd) not bound to a different issue.
+// original asking session is missing or ended, enforcing strict channel
+// isolation (WP-2737, Audit 6051.1, Audit 6051.3, Audit 6062.2):
+//   - T3 asking session (non-empty t3_thread_id): only a live session of
+//     r.userID on the exact same T3 thread that is not working on a different
+//     issue. Never crosses to another T3 thread in the same cwd/issue or to a
+//     non-T3 session.
+//   - Non-T3 asking session (empty t3_thread_id): only a live non-T3 worktree
+//     successor of r.userID in the same (machine, cwd) via
+//     findLiveWorktreeSuccessor (never crosses into a T3 thread, and respects
+//     effectiveSessionIssueAgentSessionsSQL).
+//   - Sessionless request (r.sessionID NULL or asking session row deleted):
+//     when r is bound to an issue, a live session of r.userID whose effective
+//     issue matches r.issueID (preferring valid T3 threads over non-T3).
 func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (int64, error) {
 	if r == nil || r.userID <= 0 {
 		return 0, nil
-	}
-	nowMS := s.nowMS()
-	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
-	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
-	var machine, cwd, thread string
-	if r.sessionID.Valid && r.sessionID.Int64 > 0 {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT machine, cwd, t3_thread_id FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).
-			Scan(&machine, &cwd, &thread); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return 0, err
-		}
-	}
-	if sid, err := s.findLiveSessionForT3Thread(ctx, r.userID, cleanT3ThreadID(thread)); err != nil || sid > 0 {
-		return sid, err
 	}
 	var reqIssue int64
 	if r.issueID.Valid {
 		reqIssue = r.issueID.Int64
 	}
-	pick := func(requireT3 bool, query string, args ...any) (int64, error) {
-		rows, err := s.db.R.QueryContext(ctx, query, args...)
-		if err != nil {
+	if r.sessionID.Valid && r.sessionID.Int64 > 0 {
+		var machine, cwd, rawT3 string
+		err := s.db.R.QueryRowContext(ctx, `SELECT machine, cwd, t3_thread_id FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).
+			Scan(&machine, &cwd, &rawT3)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, err
 		}
-		type cand struct {
-			sid   int64
-			rawT3 string
-		}
-		var cands []cand
-		var firstErr error
-		for rows.Next() {
-			var c cand
-			if serr := rows.Scan(&c.sid, &c.rawT3); serr != nil {
-				if firstErr == nil {
-					firstErr = serr
+		if err == nil {
+			if rawT3 != "" {
+				askerT3 := cleanT3ThreadID(rawT3)
+				if askerT3 == "" {
+					return 0, nil
 				}
-				continue
+				return s.findLiveSessionForT3ThreadForIssue(ctx, r.userID, askerT3, reqIssue)
 			}
-			if c.sid > 0 {
-				cands = append(cands, c)
+			if cwd == "" {
+				return 0, nil
 			}
+			return s.findLiveWorktreeSuccessor(ctx, r.sessionID.Int64, sessionWakeState{
+				exists:  true,
+				userID:  r.userID,
+				machine: machine,
+				cwd:     cwd,
+			}, reqIssue)
 		}
-		if rerr := rows.Err(); rerr != nil && firstErr == nil {
-			firstErr = rerr
-		}
-		rows.Close()
-		if firstErr != nil {
-			return 0, firstErr
-		}
-		for _, c := range cands {
-			if requireT3 && cleanT3ThreadID(c.rawT3) == "" {
-				continue
-			}
-			st, lerr := s.readSessionWakeState(ctx, c.sid)
-			if lerr != nil {
-				return 0, lerr
-			}
-			if st.pushLive {
-				return c.sid, nil
-			}
-		}
+	}
+	if reqIssue <= 0 {
 		return 0, nil
 	}
-	effIssue := effectiveSessionIssueSQL("agent_sessions")
-	// 1. Live T3-bound session in the same worktree (machine + cwd), excluding
-	// sessions actively working on a different issue (checking open agent_runs
-	// before agent_sessions.issue_id; Audit 6051.1).
-	if r.sessionID.Valid && r.sessionID.Int64 > 0 && cwd != "" {
-		sid, err := pick(true, `SELECT id, t3_thread_id FROM agent_sessions
-			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
-			  AND (? = 0 OR `+effIssue+` IS NULL OR `+effIssue+` = ?)
-			  AND t3_thread_id != '' AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY CASE WHEN ? > 0 AND `+effIssue+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
-			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, t3Cutoff, reqIssue, reqIssue)
-		if err != nil {
-			return 0, err
+	nowMS := s.nowMS()
+	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
+	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, t3_thread_id FROM agent_sessions
+		WHERE user_id = ? AND `+effectiveSessionIssueAgentSessionsSQL+` = ?
+		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR (t3_thread_id = '' AND last_seen_at > ?))
+		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
+		r.userID, reqIssue, SessionEnded, t3Cutoff, endedCutoff)
+	if err != nil {
+		return 0, err
+	}
+	type cand struct {
+		sid   int64
+		rawT3 string
+	}
+	var cands []cand
+	var firstErr error
+	for rows.Next() {
+		var c cand
+		if serr := rows.Scan(&c.sid, &c.rawT3); serr != nil {
+			if firstErr == nil {
+				firstErr = serr
+			}
+			continue
 		}
-		if sid > 0 {
-			return sid, nil
+		if c.sid > 0 {
+			cands = append(cands, c)
 		}
 	}
-	// 2. Live T3-bound session bound to r's issue.
-	if reqIssue > 0 {
-		sid, err := pick(true, `SELECT id, t3_thread_id FROM agent_sessions
-			WHERE user_id = ? AND `+effIssue+` = ? AND t3_thread_id != ''
-			  AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY last_seen_at DESC, id DESC LIMIT 10`,
-			r.userID, reqIssue, SessionEnded, t3Cutoff)
-		if err != nil {
-			return 0, err
-		}
-		if sid > 0 {
-			return sid, nil
-		}
+	if rerr := rows.Err(); rerr != nil && firstErr == nil {
+		firstErr = rerr
 	}
-	// 3. Live non-T3 session in the same worktree (machine + cwd), excluding
-	// sessions actively working on a different issue (Audit 6051.1).
-	if r.sessionID.Valid && r.sessionID.Int64 > 0 && cwd != "" {
-		sid, err := pick(false, `SELECT id, t3_thread_id FROM agent_sessions
-			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ?
-			  AND (? = 0 OR `+effIssue+` IS NULL OR `+effIssue+` = ?)
-			  AND ended_at IS NULL AND state != ? AND last_seen_at > ? AND left_alone_at IS NULL
-			ORDER BY CASE WHEN ? > 0 AND `+effIssue+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 10`,
-			r.userID, machine, cwd, r.sessionID.Int64, reqIssue, reqIssue, SessionEnded, endedCutoff, reqIssue, reqIssue)
-		if err != nil {
-			return 0, err
+	rows.Close()
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	for _, c := range cands {
+		if c.rawT3 != "" && cleanT3ThreadID(c.rawT3) == "" {
+			continue
 		}
-		if sid > 0 {
-			return sid, nil
+		st, lerr := s.readSessionWakeState(ctx, c.sid)
+		if lerr != nil {
+			return 0, lerr
+		}
+		if st.pushLive {
+			return c.sid, nil
 		}
 	}
 	return 0, nil
@@ -876,7 +859,7 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		if ts.coveredThreads[item.tk] {
 			continue
 		}
-		if succ, serr := s.findLiveSessionForT3Thread(ctx, item.tk.userID, item.tk.thread); serr != nil {
+		if succ, serr := s.findLiveSessionForT3ThreadForIssue(ctx, item.tk.userID, item.tk.thread, e.IssueID); serr != nil {
 			s.log.WarnContext(ctx, "stage abort wakeup: lookup T3 successor", "issue", e.IssueID, "user", item.tk.userID, "t3_thread", item.tk.thread, "err", serr)
 			hadErr = true
 			continue

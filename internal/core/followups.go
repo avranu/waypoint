@@ -1326,11 +1326,10 @@ func (s *Service) moveOrphanMergeWatches(ctx context.Context, t *tx, x *AgentSes
 	if !on.Valid {
 		on = x.issueID
 	}
-	effEnded := effectiveSessionIssueSQL("agent_sessions")
 	rows, err := t.QueryContext(ctx, `SELECT id, pr_id, expires_at, session_id FROM pr_merge_subscriptions
 		WHERE state = ? AND user_id = ? AND t3_thread_id = '' AND session_id IN (SELECT id FROM agent_sessions
 			WHERE user_id = ? AND machine = ? AND cwd = ? AND id != ? AND t3_thread_id = '' AND state = 'ended' AND ended_at > ?
-			AND (? IS NULL OR `+effEnded+` = ?))
+			AND (? IS NULL OR `+effectiveSessionIssueAgentSessionsSQL+` = ?))
 		ORDER BY id`,
 		PRMergeSubWaiting, x.userID, x.userID, x.Machine, x.Cwd, x.ID, s.nowMS()-orphanMessageAge.Milliseconds(), on, on)
 	if err != nil {
@@ -1418,8 +1417,7 @@ func wakeupTaskID(ctx context.Context, q queryer, key string, fromSessionID int6
 	case "request":
 		err = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
 	case "pr_merge":
-		eff := effectiveSessionIssueSQL("agent_sessions")
-		err = q.QueryRowContext(ctx, `SELECT coalesce(`+eff+`, 0) FROM agent_sessions WHERE id = ?`, fromSessionID).Scan(&task)
+		err = q.QueryRowContext(ctx, `SELECT coalesce(`+effectiveSessionIssueAgentSessionsSQL+`, 0) FROM agent_sessions WHERE id = ?`, fromSessionID).Scan(&task)
 	case "stage":
 		err = q.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
 	}

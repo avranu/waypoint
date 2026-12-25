@@ -2597,14 +2597,14 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 	var err error
 	if ended {
 		from = x.ID
-		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.id != ? AND s.ended_at IS NULL
+		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.t3_thread_id = ? AND s.id != ? AND s.ended_at IS NULL
 			AND s.started_at BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id AND e.kind = 'started' AND e.detail = 'clear')
-			ORDER BY s.started_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&to)
+			ORDER BY s.started_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.T3ThreadID, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&to)
 	} else {
 		to = x.ID
-		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.id != ? AND s.state = 'ended'
+		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.t3_thread_id = ? AND s.id != ? AND s.state = 'ended'
 			AND s.ended_at BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id AND e.kind = 'ended' AND e.detail = 'clear')
-			ORDER BY s.ended_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&from)
+			ORDER BY s.ended_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.T3ThreadID, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&from)
 	}
 	if errors.Is(err, sql.ErrNoRows) || x.Cwd == "" {
 		return nil

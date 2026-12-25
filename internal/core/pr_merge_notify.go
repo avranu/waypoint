@@ -351,6 +351,16 @@ func (s *Service) UnsubscribePRMerge(ctx context.Context, actor *Actor, prID int
 // userID on t3Thread, or (0, nil) if none is currently live. Transient DB read
 // errors are returned so callers keep subscriptions waiting for retry (5923.1).
 func (s *Service) findLiveSessionForT3Thread(ctx context.Context, userID int64, t3Thread string) (int64, error) {
+	return s.findLiveSessionForT3ThreadForIssue(ctx, userID, t3Thread, 0)
+}
+
+// findLiveSessionForT3ThreadForIssue returns the newest push-live session owned
+// by userID on t3Thread that is not actively working on a different task. When
+// issueID > 0, candidates must have effective issue NULL or equal to issueID
+// (preferring an exact match over unbound). When issueID <= 0, any push-live
+// session on t3Thread qualifies (WP-2737, Audit 6062.3).
+func (s *Service) findLiveSessionForT3ThreadForIssue(ctx context.Context, userID int64, t3Thread string, issueID int64) (int64, error) {
+	t3Thread = cleanT3ThreadID(t3Thread)
 	if userID <= 0 || t3Thread == "" {
 		return 0, nil
 	}
@@ -358,9 +368,10 @@ func (s *Service) findLiveSessionForT3Thread(ctx context.Context, userID int64, 
 	var sid int64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 		WHERE user_id = ? AND t3_thread_id = ?
+		  AND (? <= 0 OR `+effectiveSessionIssueAgentSessionsSQL+` IS NULL OR `+effectiveSessionIssueAgentSessionsSQL+` = ?)
 		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL AND last_seen_at > ?
-		ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-		userID, t3Thread, SessionEnded, t3Cutoff).Scan(&sid); err != nil {
+		ORDER BY CASE WHEN ? > 0 AND `+effectiveSessionIssueAgentSessionsSQL+` = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 1`,
+		userID, t3Thread, issueID, issueID, SessionEnded, t3Cutoff, issueID, issueID).Scan(&sid); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, nil
 		}
