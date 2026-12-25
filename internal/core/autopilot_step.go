@@ -1587,11 +1587,12 @@ func (s *Service) reviewPromptBlocked(ctx context.Context, st *stepRow, x *Agent
 
 // autopilotHoldsRunaway says whether autopilot's runaway breakers
 // (MaxHourlyUSD, GuardHold) apply to st's review on x: autopilot must be on
-// in the project, and the step must be asked for or belong to a session
-// autopilot started. Asking a follow-up question in an autopilot-started
-// session keeps the runaway guard on for its pending review, while a manual
-// wp ship in a person's own session or with autopilot off is never paused by
-// autopilot's hourly spend limit or automation guard hold (WP-2850).
+// in the project, and the step must be asked for or belong to an autopilot
+// session. Asking a follow-up question in an autopilot-started session AFTER
+// its review step was already created keeps the runaway guard on, while a
+// session a person started manually, took over before shipping, or ships
+// with autopilot off is never paused by autopilot's hourly limit or
+// automation guard hold (WP-2850).
 func (s *Service) autopilotHoldsRunaway(ctx context.Context, st *stepRow, x *AgentSession, on bool) bool {
 	if !on {
 		return false
@@ -1599,15 +1600,24 @@ func (s *Service) autopilotHoldsRunaway(ctx context.Context, st *stepRow, x *Age
 	if st != nil && st.asked {
 		return true
 	}
-	if x == nil {
+	if x == nil || x.ID == 0 {
 		return true
 	}
-	var started bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps WHERE next_session = ?)`, x.ID).Scan(&started); err != nil {
+	var nextAt, typedAt sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT max(born.next_session_at), x.typed_at
+		FROM autopilot_steps born JOIN agent_sessions x ON x.id = born.next_session
+		WHERE born.next_session = ?`, x.ID).Scan(&nextAt, &typedAt)
+	if err != nil {
 		s.log.WarnContext(ctx, "autopilot: check session origin for review runaway gate", "session", x.ID, "err", err)
+		return true
+	}
+	if !nextAt.Valid {
 		return false
 	}
-	return started
+	if !typedAt.Valid || typedAt.Int64 < nextAt.Int64 {
+		return true
+	}
+	return st != nil && st.createdAt > 0 && typedAt.Int64 >= st.createdAt
 }
 
 // reviewAutopilotPause evaluates the usage/quota pause that applies to st's

@@ -661,7 +661,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 // fresh quota reading arrives for pool, so an early reset or lower reading wakes
 // paused steps promptly without polling every 15 minutes (WP-1380).
 func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool string) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT st.id, st.project_id, coalesce(st.session_id, 0), coalesce(st.review_id, 0), coalesce(w.state, ''), st.asked, st.due_at
+	rows, err := s.db.R.QueryContext(ctx, `SELECT st.id, st.project_id, coalesce(st.session_id, 0), coalesce(st.review_id, 0), coalesce(w.state, ''), st.asked, st.due_at, st.created_at
 		FROM autopilot_steps st
 		LEFT JOIN work_log w ON w.id = st.review_id
 		WHERE st.user_id = ? AND st.state = ? AND st.reason IN (?, ?, ?)`,
@@ -671,14 +671,14 @@ func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool stri
 		return
 	}
 	type waitingStep struct {
-		id, projectID, sessionID, reviewID, dueAt int64
-		reviewState                               string
-		asked                                     bool
+		id, projectID, sessionID, reviewID, dueAt, createdAt int64
+		reviewState                                          string
+		asked                                                bool
 	}
 	var list []waitingStep
 	for rows.Next() {
 		var w waitingStep
-		if err := rows.Scan(&w.id, &w.projectID, &w.sessionID, &w.reviewID, &w.reviewState, &w.asked, &w.dueAt); err != nil {
+		if err := rows.Scan(&w.id, &w.projectID, &w.sessionID, &w.reviewID, &w.reviewState, &w.asked, &w.dueAt, &w.createdAt); err != nil {
 			s.log.WarnContext(ctx, "quota wake: scan waiting step", "user", uid, "err", err)
 			continue
 		}
@@ -725,16 +725,18 @@ func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool stri
 		if err != nil {
 			continue
 		}
-		why, recheck := autopilotPaused(m, lim, now)
-		target := nowMS
-		if why != "" {
-			if w.reviewID != 0 && w.reviewState == RoundPending {
-				st := &stepRow{id: w.id, userID: uid, projectID: w.projectID, sessionID: w.sessionID, asked: w.asked}
-				// Timed by what blocks the prompt, as the step itself is.
-				hold := s.reviewQuotaHold(ctx, st, sx, on, m, why, recheck)
-				why, recheck = hold.why, hold.until
-			}
+		var why string
+		var recheck time.Time
+		if w.reviewID != 0 && w.reviewState == RoundPending {
+			st := &stepRow{id: w.id, userID: uid, projectID: w.projectID, sessionID: w.sessionID, asked: w.asked, createdAt: w.createdAt}
+			// Timed by what blocks the prompt, as the step itself is (WP-2850).
+			why, recheck, _ = s.reviewAutopilotPause(ctx, st, sx, on, m, lim, now)
+			hold := s.reviewQuotaHold(ctx, st, sx, on, m, why, recheck)
+			why, recheck = hold.why, hold.until
+		} else {
+			why, recheck = autopilotPaused(m, lim, now)
 		}
+		target := nowMS
 		if why != "" {
 			if recheck.IsZero() {
 				continue

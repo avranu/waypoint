@@ -1111,12 +1111,12 @@ func (s *Service) sessionOnlyQuotaBlock(ctx context.Context, g *reviewGate, repo
 		return "", time.Time{}, nil
 	}
 	now := s.now()
-	pWhy, recheck := autopilotPaused(m, lim, now)
 	var liveStep *stepRow
 	if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE session_id = ? AND state IN (?, ?, ?) ORDER BY id DESC LIMIT 1`,
 		g.x.ID, StepDue, StepWaiting, StepStarting)); serr == nil {
 		liveStep = loaded
 	}
+	pWhy, recheck, _ := s.reviewAutopilotPause(ctx, liveStep, g.x, on, m, lim, now)
 	hold := s.reviewQuotaHold(ctx, liveStep, g.x, on, m, pWhy, recheck)
 	if hold.long(now) {
 		return hold.why, hold.until, m

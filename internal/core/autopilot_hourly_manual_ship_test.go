@@ -199,6 +199,158 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 			t.Fatalf("unreviewed PR opened despite 100%% exhaustion: %+v", created)
 		}
 	})
+
+	t.Run("autopilot off manual ship runs past active GuardHold", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Enabled: ptrOf(false),
+			Merge:   true,
+			Limits:  AutopilotLimits{Review: ptrOf(true)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow()
+		seedGuardHold(t, a.s, a.admin.User.ID, now, now.Add(time.Hour), "automation spent $105 in the last hour")
+
+		ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+		sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-thr-guard", "eshu", "antigravity", "/work/app")
+		ag.Session = sid
+		a.exec2(`UPDATE agent_sessions SET model = 'gemini-4-neon' WHERE id = ?`, sid)
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Manual ship under GuardHold", Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Head: "wp-2850-guard", Title: task.Title, Body: "Changes.",
+			Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		}); err != nil || res.Held == "" {
+			t.Fatalf("OpenPullRequest = %+v, %v", res, err)
+		}
+		a.tick(time.Second)
+		var auditID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE 'review-round:%' ORDER BY id DESC LIMIT 1`).Scan(&auditID); err != nil {
+			t.Fatalf("manual review audit did not start under GuardHold: %v", err)
+		}
+		a.exec2(`UPDATE code_audits SET status = 'done', model = 'gateway/audit', summary = 'Found 1 bug', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID)
+		a.exec2(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+			VALUES (?, 1, 'Leak', 'a.go', 9, 'high', 'Leaks.')`, auditID)
+		a.tick(reviewAuditRecheck + time.Second)
+		news, err := a.s.AwaitShipNews(a.ctx, ag, "antigravity-thr-guard", "eshu", task.Key, 50*time.Millisecond)
+		if err != nil || news.Outcome != ShipNewsFindings {
+			t.Fatalf("AwaitShipNews = %+v, %v; want findings under GuardHold with autopilot off", news, err)
+		}
+	})
+
+	t.Run("taken-over autopilot session ships manually past hourly limit and local fallback is not blocked", func(t *testing.T) {
+		a, box, _ := firstEnv(t)
+		// Person types into the autopilot-started session BEFORE shipping manually.
+		a.setClock(a.clockNow().Add(time.Second))
+		a.prompt("take over this session manually")
+		a.setClock(a.clockNow().Add(time.Second))
+		seedClaudeOverHourly(a)
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Taken over ship", Agent: "claude"})
+		if _, err := a.s.AgentTake(a.ctx, a.ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.shipStarted(task.Key, ShipAuto)
+		if err != nil || res.Held == "" {
+			t.Fatalf("shipStarted = %+v, %v", res, err)
+		}
+		roundID := a.newestRoundID()
+		ra, au := a.roundAuditRow(roundID)
+		if ra.id == 0 || au == nil {
+			t.Fatalf("taken-over session review did not start past hourly limit: step %+v", a.step())
+		}
+		if a.s.reviewAuditLocalFallbackBlocked(a.ctx, au) {
+			t.Fatalf("reviewAuditLocalFallbackBlocked blocked manual taken-over session past hourly limit")
+		}
+		a.stopWith("Waiting for review.")
+		a.endAudit(box, "done", "Nil check")
+		a.tick(61 * time.Second)
+		if len(a.jobs) != 1 {
+			t.Fatalf("taken-over session review job not queued: jobs=%+v step=%+v", a.jobs, a.step())
+		}
+	})
+
+	t.Run("review_model=session manual ship detects 100% pool exhaustion even when hourly spend is over limit", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Enabled: ptrOf(false),
+			Merge:   true,
+			Limits:  AutopilotLimits{Review: ptrOf(true), ReviewModel: ptrOf(ReviewModelSession)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seedClaudeOverHourly(a)
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 100.0, now.Add(3*24*time.Hour).UnixMilli(), "eshu")
+
+		ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+		sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-thr-sessonly", "eshu", "antigravity", "/work/app")
+		ag.Session = sid
+		a.exec2(`UPDATE agent_sessions SET model = 'gemini-4-neon' WHERE id = ?`, sid)
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Session-only exhausted ship", Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		x, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, sid), a.s.nowMS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		why, until, _ := a.s.sessionOnlyQuotaBlock(a.ctx, &reviewGate{x: x, pid: a.p.ID, issueID: task.ID}, "acme/app")
+		if why == "" || until.IsZero() {
+			t.Fatalf("sessionOnlyQuotaBlock = (%q, %v), want 100%% exhaustion block not masked by PauseHourly", why, until)
+		}
+	})
+
+	t.Run("wakeQuotaPausedSteps does not spuriously wake 100% exhausted manual step when hourly is over limit", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Enabled: ptrOf(false),
+			Merge:   true,
+			Limits:  AutopilotLimits{Review: ptrOf(true)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seedClaudeOverHourly(a)
+		now := a.clockNow()
+		resetAt := now.Add(3 * 24 * time.Hour)
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 100.0, resetAt.UnixMilli(), "eshu")
+
+		ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+		sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-thr-wake", "eshu", "antigravity", "/work/app")
+		ag.Session = sid
+		a.exec2(`UPDATE agent_sessions SET model = 'gemini-4-neon' WHERE id = ?`, sid)
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Wake check", Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Head: "wp-2850-wake", Title: task.Title, Body: "Changes.",
+			Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		}); err != nil || res.Held == "" {
+			t.Fatalf("OpenPullRequest = %+v, %v", res, err)
+		}
+		// Park the step in PauseWeekMax until resetAt, then re-record 100% quota.
+		wantDue := resetAt.Add(time.Minute).UnixMilli()
+		a.exec2(`UPDATE autopilot_steps SET state = ?, reason = ?, due_at = ? WHERE session_id = ?`, StepWaiting, PauseWeekMax, wantDue, sid)
+		a.s.wakeQuotaPausedSteps(a.ctx, a.admin.User.ID, QuotaPoolAntigravityGemini)
+		var gotDue int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&gotDue); err != nil {
+			t.Fatal(err)
+		}
+		if gotDue != wantDue {
+			t.Fatalf("wakeQuotaPausedSteps spuriously changed due_at from %d to %d under PauseHourly + 100%% exhaustion", wantDue, gotDue)
+		}
+	})
 }
 
 // WP-2850: Flat-rate subscription harnesses (Antigravity Gemini, Antigravity 3P,
@@ -233,7 +385,20 @@ func TestLastHourSpendExcludesFlatRateSubscriptions(t *testing.T) {
 	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
 		e.admin.User.ID, hour, "eshu", "oc-unreg", "acme/app", "opencode/claude-sonnet-5-5", 10_000_000)
 	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, hour, "eshu", "nested-t3", "acme/app", "t3/antigravity/claude-sonnet-5-5", 10_000_000)
+	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, hour, "eshu", "codex-unreg", "acme/app", "codex/claude-opus-5-5", 5_000_000)
+	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, hour, "eshu", "cursor-unreg", "acme/app", "cursor/claude-sonnet-5-5", 10_000_000)
+	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, hour, "eshu", "antigravity-thr-unreg", "acme/app", "claude-sonnet-5-5", 10_000_000)
+	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, hour, "otel", "agy-3p-sess", "acme/app", "claude-sonnet-5-5", 10_000_000)
+	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
 		e.admin.User.ID, hour, "eshu", "free-sess", "acme/app", "claude-opus-5-5:free", 5_000_000)
+	// Future-skewed hour row must not count in the current rolling 60-minute window.
+	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, hour+3_600_000, "chiron", "future-cc", "acme/app", "claude-opus-5-5", 5_000_000)
 
 	// 4. Genuine Claude Code spend under the $75 limit ($20: 1M output tokens @ $20/M).
 	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,

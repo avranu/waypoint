@@ -17,8 +17,8 @@ import (
 
 // Waypoint's defaults (WP-ADR9 has the numbers behind them).
 const (
-	// DefaultAutopilotHourlyUSD: person-wide spend in the last hour, at list
-	// price. Normal active hours: p50 $11, p99 $127 with X6, $75 only 6 of 219.
+	// DefaultAutopilotHourlyUSD: person-wide Claude Code spend in the last hour,
+	// at list price. Normal active hours: p50 $11, p99 $127 with X6, $75 only 6 of 219.
 	DefaultAutopilotHourlyUSD = 75.0
 	// DefaultAutopilotWeekAhead: points of the week's quota its use may run
 	// ahead of an even pace (elapsed share of the week × 100).
@@ -922,26 +922,73 @@ func (s *Service) readQuotaPoolQ(ctx context.Context, q queryer, uid int64, pool
 	return p, nil
 }
 
+// flatRateHarnessNames are non-Claude flat-rate/subscription harnesses whose
+// synthetic list-price tokens must not count toward Claude's hourly USD breaker.
+var flatRateHarnessNames = []string{"antigravity", "opencode", "opencode-go", "openllms", "cursor", "codex", "gemini-cli"}
+
+// flatRateSessionPrefix reports whether session carries an explicit non-Claude
+// harness ID prefix (e.g. T3/harness-generated "antigravity-thr_...").
+func flatRateSessionPrefix(session string) bool {
+	low := strings.ToLower(strings.TrimSpace(session))
+	for _, pfx := range []string{"antigravity-", "agy-", "opencode-", "codex-", "cursor-", "gemini-cli-"} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
 // countInHourlySpend reports whether a usage_hours row counts toward
 // autopilot's hourly USD runaway limit (MaxHourlyUSD). Flat-rate non-Claude
 // harnesses (Antigravity, OpenCode, Codex, Cursor, Gemini CLI) are governed
 // by their own quota pools or flat-rate plans and must not trip the
 // Claude-calibrated hourly dollar breaker with synthetic API list prices
 // (WP-2850).
-func countInHourlySpend(machine, session, model string, nonClaude map[[2]string]bool) bool {
-	if nonClaude[[2]string{machine, session}] {
+func countInHourlySpend(machine, session, model string, nonClaude map[[2]string]bool, nonClaudeIDs map[string]bool) bool {
+	if nonClaude[[2]string{machine, session}] || nonClaudeIDs[session] || flatRateSessionPrefix(session) {
 		return false
 	}
 	low := strings.ToLower(strings.TrimSpace(model))
 	if low == "" || strength.IsFreeModel(low) {
 		return false
 	}
-	for _, pfx := range []string{"antigravity/", "opencode/", "openllms/", "cursor/", "codex/", "gemini-cli/"} {
-		if strings.HasPrefix(low, pfx) {
-			return false
+	parts := strings.Split(low, "/")
+	for _, seg := range parts[:len(parts)-1] {
+		for _, harness := range flatRateHarnessNames {
+			if seg == harness {
+				return false
+			}
 		}
 	}
 	return isClaudeModel(low)
+}
+
+// nonClaudeHourlySessions returns both exact (machine, cli_id) pairs and
+// session/thread IDs for non-Claude sessions seen since the cutoff so machine
+// name drift (e.g. OTLP host fallback) or T3 thread IDs still exclude flat-rate
+// sessions from lastHourSpendQ.
+func nonClaudeHourlySessions(ctx context.Context, q queryer, uid, since int64) (map[[2]string]bool, map[string]bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT machine, cli_id, t3_thread_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND (ended_at IS NULL OR last_seen_at >= ?)`, uid, since)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	byPair := map[[2]string]bool{}
+	byID := map[string]bool{}
+	for rows.Next() {
+		var machine, cliID, t3Thread string
+		if err := rows.Scan(&machine, &cliID, &t3Thread); err != nil {
+			return nil, nil, err
+		}
+		if cliID != "" {
+			byPair[[2]string{machine, cliID}] = true
+			byID[cliID] = true
+		}
+		if t3Thread != "" {
+			byID[t3Thread] = true
+		}
+	}
+	return byPair, byID, rows.Err()
 }
 
 // lastHourSpend is the person's Claude Code spend over the last 60 minutes at
@@ -961,12 +1008,12 @@ func (s *Service) lastHourSpendQ(ctx context.Context, q queryer, uid int64, now 
 	nowMS := now.UnixMilli()
 	cur := nowMS - nowMS%3_600_000
 	prevShare := 1 - float64(nowMS-cur)/3_600_000
-	nonClaude, err := guardNonClaudeSessionsWith(ctx, q, uid, cur-7*24*time.Hour.Milliseconds())
+	nonClaude, nonClaudeIDs, err := nonClaudeHourlySessions(ctx, q, uid, cur-7*24*time.Hour.Milliseconds())
 	if err != nil {
 		return 0, err
 	}
 	rows, err := q.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
-		FROM usage_hours WHERE user_id = ? AND hour >= ? GROUP BY hour, machine, session, model`, uid, cur-3_600_000)
+		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour <= ? GROUP BY hour, machine, session, model`, uid, cur-3_600_000, cur)
 	if err != nil {
 		return 0, err
 	}
@@ -978,7 +1025,7 @@ func (s *Service) lastHourSpendQ(ctx context.Context, q queryer, uid int64, now 
 		if err := rows.Scan(&hour, &machine, &session, &model, &in, &out, &cw5, &cw1, &cr); err != nil {
 			return 0, err
 		}
-		if !countInHourlySpend(machine, session, model, nonClaude) {
+		if !countInHourlySpend(machine, session, model, nonClaude, nonClaudeIDs) {
 			continue
 		}
 		p, ok := book.find(model)

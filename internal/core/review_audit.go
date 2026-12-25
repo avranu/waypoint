@@ -1682,11 +1682,6 @@ func (s *Service) claudeGateFor(ctx context.Context, st *stepRow) claudeGate {
 	}
 	now := s.now()
 	why, recheck, runaway := s.reviewAutopilotPause(ctx, st, x, on, m, lim, now)
-	if why == "" && m.GuardHold != nil && m.GuardHold.Until.After(now) {
-		// Softly steer review audits off Claude while a Claude live guard hold
-		// is active, without hard-blocking manual wp ship reviews (WP-2850).
-		return claudeGate{why: guardPausePrefix + m.GuardHold.Reason, hard: false}
-	}
 	if why == "" || pauseReason(why) == PauseWeek {
 		return claudeGate{}
 	}

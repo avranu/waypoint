@@ -1085,7 +1085,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		if g.x != nil {
 			userID = g.x.userID
 			authorModel = g.x.Model
-			gate = s.claudeGateFor(ctx, &stepRow{userID: g.x.userID, projectID: g.taskPID, sessionID: g.x.ID})
+			st := &stepRow{userID: g.x.userID, projectID: g.taskPID, sessionID: g.x.ID}
+			if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE session_id = ? AND state IN (?, ?, ?) ORDER BY id DESC LIMIT 1`,
+				g.x.ID, StepDue, StepWaiting, StepStarting)); serr == nil {
+				st = loaded
+			}
+			gate = s.claudeGateFor(ctx, st)
 		}
 		// A reviewer the person chose (a named model, or the session) stands:
 		// nothing rotates it, so nothing says so.
