@@ -399,6 +399,80 @@ func TestCrossFamilyVerificationLiveStageAuthorExcluded(t *testing.T) {
 	}
 }
 
+// rejectionEchoMockLLM answers every call with itself as the served model.
+type rejectionEchoMockLLM struct {
+	mu         sync.Mutex
+	seenModels []string
+}
+
+func (m *rejectionEchoMockLLM) seen() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.seenModels)
+}
+
+func (m *rejectionEchoMockLLM) Models(ctx context.Context, p *AIProvider) ([]AIModel, error) {
+	return []AIModel{
+		{ID: "gemini-4-neon", Name: "Gemini 4 Neon"},
+		{ID: "gpt-5.2-codex", Name: "GPT 5.2 Codex"},
+	}, nil
+}
+
+const rejectionEchoAnswer = `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`
+
+func (m *rejectionEchoMockLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
+	m.mu.Lock()
+	m.seenModels = append(m.seenModels, model)
+	m.mu.Unlock()
+	return json.RawMessage(rejectionEchoAnswer), model, nil
+}
+
+func (m *rejectionEchoMockLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model string, fallbacks []string, system, prompt string, schema map[string]any, tools []ToolDef, exec ToolExec) (json.RawMessage, string, error) {
+	m.mu.Lock()
+	m.seenModels = append(m.seenModels, model)
+	m.mu.Unlock()
+	return json.RawMessage(rejectionEchoAnswer), model, nil
+}
+
+// 6060.1: a concrete gateway-provider chain entry in the audit author's
+// family is dropped from the item chain like any other entry, so
+// verification falls through to the next eligible fallback instead of
+// failing closed on the author's own family.
+func TestCrossFamilyVerificationGatewayAuthorFamilyFallsThrough(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	re.exec(`UPDATE code_audits SET author_model = 'gemini-4-neon-high' WHERE id = ?`, re.audit)
+
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: rejectionEchoAnswer,
+		served: "gemini-4-neon",
+	})
+
+	mock := &rejectionEchoMockLLM{}
+	re.s.LLM = mock
+	pid := re.s.gatewayID(re.ctx)
+	if pid == 0 {
+		t.Fatal("no gateway provider id")
+	}
+	if err := re.s.SetAITask(re.ctx, re.admin, "review", pid, "gemini-4-neon", []ChainModel{
+		{ProviderID: pid, Model: "gemini-4-neon"},
+		{ProviderID: pid, Model: "gpt-5.2-codex"},
+	}); err != nil {
+		t.Fatalf("SetAITask review: %v", err)
+	}
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 acquires mu.Lock()")
+	if err != nil {
+		t.Fatalf("author-family gateway entry should fall through to the next eligible verifier: err = %v seenModels = %v", err, mock.seen())
+	}
+	if !slices.Equal(mock.seen(), []string{"gpt-5.2-codex"}) {
+		t.Fatalf("seenModels = %v, want [gpt-5.2-codex] only", mock.seen())
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v", f)
+	}
+}
+
 // 6053.3: at weigh time a non-own rejection with neither a bound verified
 // record nor an unavailable note fails closed; with a structural
 // unavailable note the strength fallback still accepts a strong rejecter.

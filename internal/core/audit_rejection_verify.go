@@ -175,20 +175,24 @@ func (s *Service) crossFamilyRejectionChain(ctx context.Context, rejecterModel s
 	return chain, gwID, nil
 }
 
-// filterChainForItem drops non-gateway entries whose concrete model cannot
-// meet VerifierMeetsStrength for item (including unranked non-gateway models
-// such as opencode/muse-spark-* or direct provider models), and entries from
-// the audit author's model family (a verified record naming the author's own
-// family as verifier would not clear the stage, WP-6053.2), so multi-entry
-// chains fall through directly to eligible ranked models or the gateway.
+// filterChainForItem drops entries from the audit author's model family —
+// gateway or not (a concrete gateway-provider model in that family would
+// only fail the author-family post-check instead of falling through to the
+// next eligible fallback, WP-6060.1; a verified record naming the author's
+// own family as verifier would not clear the stage, WP-6053.2; gateway
+// route/pool names with no family stay, the routing excludes handle them) —
+// and non-gateway entries whose concrete model cannot meet
+// VerifierMeetsStrength for item (including unranked non-gateway models such
+// as opencode/muse-spark-* or direct provider models), so multi-entry chains
+// fall through directly to eligible ranked models or the gateway.
 func (s *Service) filterChainForItem(ctx context.Context, chain []ChainModel, gwID int64, item rejectionVerifyItem) []ChainModel {
 	out := make([]ChainModel, 0, len(chain))
 	for _, m := range chain {
+		if fam := modelFamilyOf(m.CLI + "/" + m.Model); fam != "" && slices.Contains(item.authorFamilies, fam) {
+			continue
+		}
 		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
 		if !isGateway {
-			if fam := modelFamilyOf(m.CLI + "/" + m.Model); fam != "" && slices.Contains(item.authorFamilies, fam) {
-				continue
-			}
 			parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
 			if ok, _ := auditreject.VerifierMeetsStrength(parsed, item.finder, item.bar); !ok {
 				continue
