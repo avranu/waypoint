@@ -1494,6 +1494,14 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 		lb, _ := json.Marshal(res.log)
 		_, err = s.db.W.ExecContext(done, `UPDATE bot_runs SET status = 'queued', error = ?, log = ?, not_before = ? WHERE id = ? AND status = 'running'`,
 			runErrorText(err, res.log), string(lb), s.now().Add(botRetryAfter).UnixMilli(), r.ID)
+		if err == nil && r.Kind == "review" {
+			// The gate may have passed while the run sat queued past the
+			// review wait; waiting to run again holds it (computeGate).
+			if gerr := s.evalGate(done, r.PR.ID); gerr != nil {
+				s.log.WarnContext(ctx, "review gate", "pull request", r.PR.ID, "err", gerr)
+				s.markGatePending(done, r.PR.ID)
+			}
+		}
 		if err == nil {
 			s.botRunRequeued(r.PR.ID)
 		}

@@ -534,6 +534,128 @@ func TestBabysitUnblocksPastReviewWaitWithReviewGateOn(t *testing.T) {
 			t.Fatalf("computeGate past review wait while retrying = %q (err=%v), want pending", state, err)
 		}
 	})
+
+	t.Run("missing_ci_detected_while_watching_pending_gate", func(t *testing.T) {
+		be, start := setup(t, CheckSuccess)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.pr(7)
+		id, err := be.s.trackHead(be.ctx, pr.ForgeID, pr.Repo, "olderhead111")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE ci_heads SET state = ? WHERE id = ?`, CIPassed, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = head_sha WHERE id = ?`, CINone, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE ci_heads SET state = ? WHERE sha = ?`, CINone, bsPR.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.setChecks(bsPR.HeadSHA)
+		rf := newRunsAtForge(be.sg)
+		be.s.Forges = rf
+
+		be.setClock(start.Add(31 * time.Minute))
+		be.step()
+		if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, "review gate:") {
+			t.Fatalf("gated CINone PR past review wait: state=%s wait=%q, want watching on review gate", b.State, b.Wait)
+		}
+		be.setClock(be.clockNow().Add(2 * time.Hour))
+		be.revive()
+		if b := be.babysit(); b.State != BabysitNeedsPerson || !strings.HasPrefix(b.Wait, noCIRunWait) {
+			t.Fatalf("after 2h missing CI while watching pending gate: state=%s wait=%q, want needs_person (%q)", b.State, b.Wait, noCIRunWait)
+		}
+	})
+
+	t.Run("rest_notice_fires_on_wedged_pending_gate", func(t *testing.T) {
+		be, start := setup(t, CheckSuccess)
+		be.setClock(start.Add(31 * time.Minute))
+		be.step()
+		if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, "review gate:") {
+			t.Fatalf("gated idle PR past review wait: state=%s wait=%q, want watching on review gate", b.State, b.Wait)
+		}
+		// Simulate an orphaned running bot_run past botRunTimeout that wedges GatePending.
+		orphaned := be.clockNow().Add(-(botRunTimeout + time.Minute)).UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE bot_runs SET status = 'running', started_at = ? WHERE pr_id = ? AND kind = 'review'`, orphaned, be.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(25 * time.Hour))
+		be.revive()
+		if state, _, _, _, err := be.s.computeGate(be.ctx, be.pr(7), "medium"); err != nil || state != GatePending {
+			t.Fatalf("computeGate with orphaned running review = %q (err=%v), want pending", state, err)
+		}
+		notices := be.restNotices()
+		if len(notices) != 1 || !strings.Contains(notices[0], "review gate:") {
+			t.Fatalf("restNotices on 25h wedged pending gate = %q, want 1 notice mentioning review gate", notices)
+		}
+	})
+}
+
+// A review run that fails via carryOut's generic retry branch (non-provider
+// error such as invalid model JSON) after the gate had already turned green
+// past ReviewWaitMinutes must re-evaluate the gate back to GatePending before
+// botRunRequeued wakes WaitPullRequest, merge-stack admission, and armed
+// auto-merge (WP-2841).
+func TestGenericRetryReevaluatesReviewGateBeforeWaking(t *testing.T) {
+	for _, armed := range []bool{false, true} {
+		name := "unarmed"
+		if armed {
+			name = "armed"
+		}
+		t.Run(name, func(t *testing.T) {
+			se := newShipEnv(t, "forgejo")
+			se.gate("P2")
+			se.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(30), QuietMinutes: ptr(0)})
+			for m := range se.llm.answers {
+				se.llm.answers[m] = "not valid json"
+			}
+			se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = "not valid json"
+
+			se.sg.setChecks(testPR.HeadSHA, CommitCheck{Name: ciBackendPR, State: CheckSuccess})
+			se.pullHook("opened", testPR)
+			se.s.Wait()
+			se.checks(testPR.HeadSHA, CommitCheck{Name: ciBackendPR, State: CheckSuccess})
+
+			// Advance past ReviewWaitMinutes while the review bot_run is still queued
+			// (e.g. backlog or quota wait), so evalGate computes GateSuccess.
+			se.setClock(se.clockNow().Add(31 * time.Minute))
+			if err := se.s.evalGate(se.ctx, se.pr(5).ID); err != nil {
+				t.Fatal(err)
+			}
+			if got := se.pr(5).GateState; got != GateSuccess {
+				t.Fatalf("gate after queued review waited past ReviewWaitMinutes = %q, want success", got)
+			}
+
+			claimed, err := se.s.claimRun(se.ctx)
+			if err != nil || claimed == nil || claimed.Attempts != 1 {
+				t.Fatalf("claim attempt 1: %+v %v", claimed, err)
+			}
+			if armed {
+				se.arm(5)
+			}
+			// carryOut hits the generic retry branch (non-provider error), requeues, and
+			// wakes callers via botRunRequeued.
+			se.s.carryOut(se.ctx, claimed)
+			se.s.Wait()
+
+			pr := se.pr(5)
+			if pr.GateState != GatePending {
+				t.Errorf("gate after generic retry requeue = %q, want pending", pr.GateState)
+			}
+			if w, err := se.s.prWaitState(se.ctx, pr.ID, ""); err != nil || w.Verdict != PRWaitWaiting {
+				t.Errorf("prWaitState after generic retry requeue = %+v %v, want waiting", w, err)
+			}
+			if why, _ := se.s.unsettled(se.ctx, pr); why == "" {
+				t.Errorf("unsettled after generic retry requeue = %q, want non-empty hold", why)
+			}
+			if armed && strings.HasPrefix(pr.armedNote, mergeFailedNote) {
+				t.Errorf("armed_note after generic retry requeue = %q, must not stamp %q", pr.armedNote, mergeFailedNote)
+			}
+		})
+	}
 }
 
 // A babysitter with failed CI must wait for a retrying review within
