@@ -736,3 +736,42 @@ func TestPROverlapKeepSeparateAndRenames(t *testing.T) {
 	be.overlapPush(60, "60ccc")
 	be.wantReopened(t, "after a rename that edits #61's lines")
 }
+
+// GitLab's diffs (glDiff) name both paths of a renamed file and carry no
+// "rename from" line.
+func TestPROverlapKeepSeparateReopensOnGitLabRename(t *testing.T) {
+	be := decidedOverlapEnv(t, true)
+	be.keepSeparate(t)
+	var diff []string
+	for line := range strings.Lines(overlapMoved(300, "a.go", "moved.go") + overlapTouch(10, "b.go")) {
+		if !strings.HasPrefix(line, "rename ") && !strings.HasPrefix(line, "similarity ") {
+			diff = append(diff, line)
+		}
+	}
+	setOverlapDiff(be, "60bbb", strings.Join(diff, ""))
+	be.overlapPush(60, "60bbb")
+	be.wantReopened(t, "after a rename that edits #61's lines")
+}
+
+// A relation added while the assessment runs isn't one its decision weighed.
+func TestPROverlapRelationAddedDuringAssessmentReopens(t *testing.T) {
+	be := decidedOverlapEnv(t, false)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = 'running'`); err != nil {
+		t.Fatal(err)
+	}
+	be.relateOverlap(t)
+	be.detectOverlap(t)
+	if ov := be.overlap(t); ov.Status != proverlap.StatusRunning {
+		t.Fatalf("overlap = %s, want the running assessment left alone", ov.Status)
+	}
+	be.endRound(be.overlap(t).RunnerJobID, "done", "", map[string]any{
+		"structured": PROverlapDecision{Action: PROverlapActionKeepSeparate, GoalAlignment: "Independent.", ArchitecturePlan: "None.", Summary: "Keep separate."},
+		"pushed":     false,
+	})
+	be.s.Wait()
+	be.detectOverlap(t)
+	be.wantReopened(t, "after a decision that didn't see the relation")
+	be.keepSeparate(t)
+	be.detectOverlap(t)
+	be.wantDecided(t, "after a decision that did")
+}

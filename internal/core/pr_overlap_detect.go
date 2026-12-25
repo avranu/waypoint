@@ -694,6 +694,11 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			if overlapKeptSeparate(cur) {
 				return updateKeptSeparate()
 			}
+			if cur.Status == proverlap.StatusRunning && newRels {
+				// The running assessment's prompt lacks the new relation. Leave
+				// it off the row, so it is still new to the decision.
+				relsJSON, _ = json.Marshal(cur.Relations)
+			}
 			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
 				SET base_ref = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
 				    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?

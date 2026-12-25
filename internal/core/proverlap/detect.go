@@ -881,7 +881,7 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 	var curFile, curDiffPath, curOldBlob, curNewBlob string
 	curDeleted := false
 	oldPaths := map[string]string{} // a renamed file's old path, by its new one
-	renamedFrom := ""
+	renamedFrom, copied := "", false
 	oldLeft, newLeft := 0, 0 // lines of the current hunk's body still to come
 	var hunk hunkScan
 	closeHunk := func() {
@@ -958,12 +958,14 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 			curDiffPath = parseDiffGitHeaderPath(line)
 			curOldBlob, curNewBlob = "", ""
 			curDeleted = false
-			renamedFrom = ""
+			renamedFrom, copied = "", false
 		case strings.HasPrefix(line, "new mode "), strings.TrimRight(line, "\r") == "similarity index 100%":
 			// Hunks or a binary marker, if any follow, clear noContent.
 			if curFile == "" && curDiffPath != "" {
 				out[curDiffPath] = parsedDiffFile{noContent: true, moved: line[0] == 's'}
 			}
+		case strings.HasPrefix(line, "copy from "):
+			copied = true // its source stays as it is
 		case strings.HasPrefix(line, "rename from "):
 			if curFile == "" {
 				renamedFrom = diffSidePath(line[len("rename from "):], "")
@@ -993,6 +995,10 @@ func parseDiffFiles(diff string) map[string]parsedDiffFile {
 		case strings.HasPrefix(line, "+++ "):
 			// A deleted file has no new side, and keeps the name of its old one.
 			if p := diffSidePath(line[4:], "b/"); p != "" {
+				// GitLab's diffs show a rename only by the two sides' names.
+				if curFile != "" && curFile != p && !copied {
+					oldPaths[p] = curFile
+				}
 				curFile = p
 				curDeleted = false
 			} else if curFile != "" {
