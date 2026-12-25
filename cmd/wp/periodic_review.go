@@ -693,6 +693,31 @@ func cmdHealthReviewCancel(c *cli, args []string) error {
 	})
 }
 
+func formatPeriodicModelDisplay(m core.PeriodicReviewModelChoice) string {
+	cli := strings.TrimSpace(m.CLI)
+	model := strings.TrimSpace(m.Model)
+	eff := strings.ToLower(strings.TrimSpace(m.Effort))
+	var base string
+	switch {
+	case cli != "" && model != "":
+		base = cli + "/" + model
+	case cli != "":
+		base = cli
+	case model != "":
+		base = model
+	default:
+		def := core.DefaultPeriodicReviewConfig().Model
+		base = def.CLI + "/" + def.Model
+		if eff == "" {
+			eff = def.Effort
+		}
+	}
+	if eff != "" {
+		return base + " (effort=" + eff + ")"
+	}
+	return base
+}
+
 func formatHealthReviewStatus(view core.PeriodicReviewConfigView, includeChecks bool) string {
 	var b strings.Builder
 	cfg := view.Config
@@ -704,26 +729,18 @@ func formatHealthReviewStatus(view core.PeriodicReviewConfigView, includeChecks 
 	if cfg.Repo != "" {
 		fmt.Fprintf(&b, "  repo:            %s\n", cfg.Repo)
 	}
-	primary := cfg.Model.Label()
-	if cfg.Model.Effort != "" {
-		primary += " (effort=" + cfg.Model.Effort + ")"
-	}
-	fmt.Fprintf(&b, "  primary model:   %s\n", primary)
+	fmt.Fprintf(&b, "  primary model:   %s\n", formatPeriodicModelDisplay(cfg.Model))
 	if len(cfg.FallbackModels) > 0 {
 		fbs := make([]string, 0, len(cfg.FallbackModels))
 		for _, fb := range cfg.FallbackModels {
-			lbl := fb.Label()
-			if fb.Effort != "" {
-				lbl += " (effort=" + fb.Effort + ")"
-			}
-			fbs = append(fbs, lbl)
+			fbs = append(fbs, formatPeriodicModelDisplay(fb))
 		}
 		fmt.Fprintf(&b, "  fallback models: %s\n", strings.Join(fbs, ", "))
 	} else {
 		b.WriteString("  fallback models: none\n")
 	}
 	if cfg.VerifyCoverage {
-		fmt.Fprintf(&b, "  coverage verify: enabled (%s)\n", cfg.VerifyModel.Label())
+		fmt.Fprintf(&b, "  coverage verify: enabled (%s)\n", formatPeriodicModelDisplay(cfg.VerifyModel))
 	} else {
 		b.WriteString("  coverage verify: disabled\n")
 	}

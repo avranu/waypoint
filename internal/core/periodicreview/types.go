@@ -111,20 +111,30 @@ type ModelChoice struct {
 	Effort string `json:"effort,omitempty"`
 }
 
-// Label returns a human-readable identifier such as "antigravity/gemini-4-neon".
+// Label returns a human-readable identifier such as "antigravity/gemini-4-neon:high"
+// (or "claude/haiku" when Effort is empty).
 func (m ModelChoice) Label() string {
 	cli := strings.TrimSpace(m.CLI)
 	model := strings.TrimSpace(m.Model)
+	effort := strings.ToLower(strings.TrimSpace(m.Effort))
+	var base string
 	switch {
 	case cli != "" && model != "":
-		return cli + "/" + model
+		base = cli + "/" + model
 	case cli != "":
-		return cli
+		base = cli
 	case model != "":
-		return model
+		base = model
 	default:
-		return DefaultModelCLI + "/" + DefaultModelName
+		base = DefaultModelCLI + "/" + DefaultModelName
+		if effort == "" {
+			effort = DefaultModelEffort
+		}
 	}
+	if effort != "" {
+		return base + ":" + effort
+	}
+	return base
 }
 
 // CheckConfig defines one review check evaluated on a specific cadence.
@@ -312,7 +322,7 @@ func (c Config) EnabledChecks(cadence string) []CheckConfig {
 	return out
 }
 
-// ModelLabel returns the primary reviewer model label (e.g. "antigravity/gemini-4-neon").
+// ModelLabel returns the primary reviewer model label (e.g. "antigravity/gemini-4-neon:high").
 func (c Config) ModelLabel() string {
 	return c.Model.Label()
 }
