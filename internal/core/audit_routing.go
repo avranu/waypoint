@@ -608,8 +608,18 @@ func chainHasCLI(chain []AgentModel, cli string) bool {
 	})
 }
 
+// localPoolFiveHourTightPct marks a local metered pool's 5-hour window as tight
+// once it comes within cursorBehindMarginPct (10 pts, cursor_quota.go) of
+// DefaultAutopilotFiveHourMax (90%, autopilot.go), so routing avoids steering
+// additional cold audits into a pool about to hit its 5-hour pause.
+const localPoolFiveHourTightPct = DefaultAutopilotFiveHourMax - cursorBehindMarginPct
+
 // localPoolPace summarizes a non-Cursor metered CLI pool's current pace
 // relative to its rolling even-pace line (headroom = WeekEven - WeekPercent).
+// The ±cursorBehindMarginPct (10 pts, defined in cursor_quota.go) soft band
+// sits inside DefaultAutopilotWeekAhead (15 pts, autopilot.go) so routing
+// treats a pool approaching its weekly ahead-of-pace pause as tight before it
+// hits a hard hold.
 type localPoolPace struct {
 	known    bool
 	ahead    bool
@@ -630,7 +640,7 @@ func (s *Service) localPoolPaceFor(ctx context.Context, ownerID int64, m AgentMo
 		return localPoolPace{}
 	}
 	headroom := *p.WeekEven - *p.WeekPercent
-	fiveTight := p.FiveHour != nil && *p.FiveHour >= 80.0
+	fiveTight := p.FiveHour != nil && *p.FiveHour >= localPoolFiveHourTightPct
 	return localPoolPace{
 		known:    true,
 		ahead:    headroom < -cursorBehindMarginPct || fiveTight,
@@ -641,22 +651,14 @@ func (s *Service) localPoolPaceFor(ctx context.Context, ownerID int64, m AgentMo
 
 // warmLeasePoolAllowed reports whether m's provider pool is allowed to be
 // promoted ahead of other models for warm-cache affinity (not spent, Cursor
-// not ahead/exhausted, and no metered pool quota hold).
+// not ahead/exhausted, and no metered pool quota hold). Delegates shared
+// spent/exhausted/hold checks to warmResumeAllowedForRun so both gates stay in
+// sync.
 func (s *Service) warmLeasePoolAllowed(ctx context.Context, ownerID, projectID int64, m AgentModel, cursorPace PoolPace, now time.Time) bool {
-	if s.auditModelSpent(ctx, ownerID, m, now) {
+	if strings.EqualFold(m.CLI, "cursor") && cursorPace.Kind == PoolPaceAhead {
 		return false
 	}
-	if strings.EqualFold(m.CLI, "cursor") {
-		if cursorPace.Kind == PoolPaceAhead || cursorPace.Kind == PoolPaceExhausted {
-			return false
-		}
-	}
-	if pool := auditQuotaPool(m); pool != "" && ownerID != 0 {
-		if hold, err := s.poolQuotaHoldFor(ctx, s.db.R, ownerID, projectID, pool); err == nil && hold != nil {
-			return false
-		}
-	}
-	return true
+	return s.warmResumeAllowedForRun(ctx, ownerID, projectID, m, cursorPace, now)
 }
 
 // warmResumeAllowedForRun reports whether an already-chosen non-gateway audit

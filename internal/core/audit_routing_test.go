@@ -2185,6 +2185,12 @@ func TestWarmCursorResumePreservedUnderPoolPaceAhead(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// warmLeasePoolAllowed must still deny promoting Cursor ahead of
+		// gateway/audit under PoolPaceAhead, while warmResumeAllowedForRun
+		// preserves ResumeSession/WarmKey once gateway fails and Cursor runs.
+		if !slices.Equal(a.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("routed models under PoolPaceAhead = %v, want [gateway/audit cursor/grok-4.7-medium]", a.Models)
+		}
 		be.s.Wait()
 		wGW := be.env.poll(be.admin, gw, RunnerPoll{})
 		if wGW.Job == nil {
@@ -2208,7 +2214,39 @@ func TestWarmCursorResumePreservedUnderPoolPaceAhead(t *testing.T) {
 			t.Fatalf("warm Cursor job = cli:%q resume:%q warm_key:%q, want cursor / sess-warm-keep / pr:%d",
 				jCur.CLI, jCur.ResumeSession, jCur.WarmKey, pr.ID)
 		}
-		_ = a
+	})
+
+	t.Run("PoolPaceExhausted still withholds ResumeSession and WarmKey on explicit Cursor dispatch", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		box := be.runner(be.admin, "curbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		pr := be.openMine()
+		now := be.clockNow()
+		seedCursorQuotaSample(t, be.s, be.admin, now.Add(10*24*time.Hour), 100.0)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at, warm_session, warm_until)
+			VALUES (?, ?, ?, 'pr', 'oldhead', ?, 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?, 'sess-warm-exhausted', ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now.UnixMilli()-120_000, now.UnixMilli()-60_000, now.Add(15*time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, Models: []string{"cursor/grok-4.7-medium"}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		wCur := be.env.poll(be.admin, box, RunnerPoll{})
+		if wCur.Job == nil {
+			t.Fatal("expected explicit Cursor probe job")
+		}
+		var jCur AgentJob
+		if err := json.Unmarshal(wCur.Job.Input, &jCur); err != nil {
+			t.Fatal(err)
+		}
+		if jCur.ResumeSession != "" || jCur.WarmKey != "" {
+			t.Fatalf("exhausted Cursor job must withhold ResumeSession and WarmKey, got resume:%q warm_key:%q", jCur.ResumeSession, jCur.WarmKey)
+		}
 	})
 
 	t.Run("warm Cursor under PoolPaceAhead yields when an abundant behind-pace local pool exists", func(t *testing.T) {
