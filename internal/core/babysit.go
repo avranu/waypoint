@@ -1995,7 +1995,6 @@ afterQueuedJob:
 		s.faultSpellOver(ctx, b, pr)
 		s.sharedTimeoutOver(ctx, b)
 		s.depAgeOver(ctx, b)
-		s.baseRedHoldOver(ctx, b)
 	}
 	s.cancelStaleFootprints(ctx, pr)
 	s.invalidateFalseCarry(ctx, pr)
@@ -3914,7 +3913,6 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 // post verdicts nobody reads (WP-2620). A job already ended is left as it is,
 // so ending twice cancels nothing twice.
 func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string) error {
-	prevWait := b.Wait
 	var cancelledJob int64
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		cancelledJob = 0
@@ -3951,14 +3949,9 @@ func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, s
 		b.State, b.EndReason, b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = state, reason, "", ""
 		return nil
 	})
-	if err == nil {
-		if strings.HasPrefix(prevWait, baseRedWaitPrefix) {
-			s.baseRedHoldOver(ctx, b)
-		}
-		if cancelledJob != 0 {
-			s.log.InfoContext(ctx, "babysit ended; cancelled active round", "pr", pr.ID, "job", cancelledJob, "state", state, "reason", reason)
-			s.kickRunners() // a runner at work on the round stops its agent now
-		}
+	if err == nil && cancelledJob != 0 {
+		s.log.InfoContext(ctx, "babysit ended; cancelled active round", "pr", pr.ID, "job", cancelledJob, "state", state, "reason", reason)
+		s.kickRunners() // a runner at work on the round stops its agent now
 	}
 	return err
 }

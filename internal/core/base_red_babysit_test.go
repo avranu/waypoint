@@ -252,7 +252,10 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 		b.Rounds = []BabysitRound{round}
 		b.Round = 1
 		b.RoundSHA = pr.HeadSHA
-		raw, _ := json.Marshal(b.Rounds)
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
 			t.Fatal(err)
 		}
@@ -333,7 +336,10 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 		}}
 		b.Round = 1
 		b.RoundSHA = pr.HeadSHA
-		raw, _ := json.Marshal(b.Rounds)
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
 			t.Fatal(err)
 		}
@@ -396,7 +402,10 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 		}}
 		b.Round = 1
 		b.RoundSHA = pr.HeadSHA
-		raw, _ := json.Marshal(b.Rounds)
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
 			t.Fatal(err)
 		}
@@ -637,7 +646,10 @@ func TestUnparkBaseRedPreservesAssessorQuestionAndRequestWait(t *testing.T) {
 		}}
 		b.Round = 1
 		b.RoundSHA = pr.HeadSHA
-		raw, _ := json.Marshal(b.Rounds)
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
 			t.Fatal(err)
 		}
@@ -692,7 +704,10 @@ func TestUnparkBaseRedPreservesAssessorQuestionAndRequestWait(t *testing.T) {
 		}}
 		b.Round = 1
 		b.RoundSHA = pr.HeadSHA
-		raw, _ := json.Marshal(b.Rounds)
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
 			t.Fatal(err)
 		}
@@ -740,7 +755,10 @@ func TestUnparkBaseRedPreservesAssessorQuestionAndRequestWait(t *testing.T) {
 		}}
 		b.Round = 1
 		b.RoundSHA = pr.HeadSHA
-		raw, _ := json.Marshal(b.Rounds)
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
 			t.Fatal(err)
 		}
@@ -1022,4 +1040,222 @@ func TestWaitForBaseRedRefreshesStaleBaseTipCI(t *testing.T) {
 	if strings.Contains(b.Wait, "waiting for failing base check") || b.Round != 1 || b.JobID == 0 {
 		t.Fatalf("expected stale base tip refresh to release hold and dispatch round 1, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
 	}
+}
+
+// Re-running CI on a broken base tip whose before_sha was green must preserve
+// pending base-red holds in both waitForBaseRed and unparkBaseRed, and partial
+// failures on a newly pushed unsettled base tip must keep carrying still-pending
+// prior base-red jobs in both waitForBaseRed and classifyLiveRound (audit 6160.1).
+func TestBaseRedRerunOnBrokenTipAndPartialPendingFailures(t *testing.T) {
+	seedGreenThenRedBase := func(t *testing.T, be *bsEnv, pr *PullRequest, greenTip, redTip string, failingChecks ...string) {
+		t.Helper()
+		now := be.clockNow().UnixMilli()
+		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, ?, 'passed', ?)
+			ON CONFLICT(forge_id, repo, sha) DO UPDATE SET state = 'passed'`, pr.ForgeID, pr.Repo, greenTip, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		greenID, err := res.LastInsertId()
+		if err != nil || greenID == 0 {
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`, pr.ForgeID, pr.Repo, greenTip).Scan(&greenID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, n := range failingChecks {
+			if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, ?, 'success', ?)`, greenID, n, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		seedBaseChecks(t, be, pr, redTip, failingChecks...)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET before_sha = ? WHERE forge_id = ? AND repo = ? AND branch = ?`, greenTip, pr.ForgeID, pr.Repo, pr.BaseRef); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("waitForBaseRedHoldsDuringRerunOnBrokenTip", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+		seedGreenThenRedBase(t, be, pr, "greentip0", "47c9cb3", "ci / e2e shard 2 (push)")
+
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess},
+			CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.step()
+
+		if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, "waiting for failing base check") {
+			t.Fatalf("precondition failed: expected base-red wait, got state=%q wait=%q", b.State, b.Wait)
+		}
+
+		// Simulate CI re-run on the broken base tip while before_sha ('greentip0') was green.
+		be.sg.setChecks("47c9cb3",
+			CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckPending},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "47c9cb3"); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.step()
+
+		b := be.babysit()
+		if b.State != BabysitWatching || b.Round != 0 || b.JobID != 0 || !strings.Contains(b.Wait, "CI is still pending") {
+			t.Fatalf("expected base-red hold to stay active while broken tip re-run is pending, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+		}
+		if fr := parseFlakeRerun(b.flakeRerun); fr.SHA != "" {
+			t.Errorf("expected no flake rerun during broken base tip re-run, got %+v", fr)
+		}
+
+		// Once the re-run passes, the hold releases and round 1 dispatches.
+		be.sg.setChecks("47c9cb3",
+			CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckSuccess},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "47c9cb3"); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.step()
+		if fr := parseFlakeRerun(be.babysit().flakeRerun); sameSHA(fr.SHA, pr.HeadSHA) {
+			be.rerunFails()
+		}
+		if b = be.babysit(); b.Round != 1 || b.JobID == 0 || b.State != BabysitWorking {
+			t.Fatalf("expected PR to dispatch once broken base tip re-run passed, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+		}
+	})
+
+	t.Run("unparkBaseRedHoldsDuringRerunOnBrokenTip", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+		seedGreenThenRedBase(t, be, pr, "greentip0", "47c9cb3", "ci / e2e shard 2 (push)")
+
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess},
+			CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		b := be.babysit()
+		b.Rounds = []BabysitRound{{
+			N:            1,
+			SHA:          pr.HeadSHA,
+			Assessor:     true,
+			Checks:       []string{"ci / e2e shard 2 (pull_request)"},
+			Parked:       "3 assessor rounds and still more to fix",
+			ParkSHA:      pr.HeadSHA,
+			ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
+			Class:        RoundNothingPushed,
+			WorkClass:    RoundBase,
+			Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundBase}},
+		}}
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setNeedsPerson(be.ctx, b, pr, parkWait+"what should happen?", "", "")
+
+		// CI is re-run on the broken base tip before any waitForBaseRed sweep ran.
+		be.sg.setChecks("47c9cb3",
+			CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckPending},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "47c9cb3"); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		be.step()
+		b = be.babysit()
+		if b.State != BabysitWatching || !strings.Contains(b.Wait, "CI is still pending") {
+			t.Fatalf("expected unparkBaseRed to release into pending base-red hold, got state=%q wait=%q", b.State, b.Wait)
+		}
+
+		// Subsequent step while re-run is still pending must keep holding.
+		be.step()
+		b = be.babysit()
+		if b.State != BabysitWatching || b.Round != 1 || b.JobID != 0 || !strings.Contains(b.Wait, "CI is still pending") {
+			t.Fatalf("expected PR to stay held while broken base tip re-run is still pending, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+		}
+	})
+
+	t.Run("partialPendingBaseFailureKeepsCarriedJobsInHoldAndLedger", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+		seedBaseChecks(t, be, pr, "47c9cb3", "ci / e2e shard 2 (push)")
+
+		// Advance main to a new tip where fast check 'lint' already failed while
+		// slower 'e2e shard 2' is still pending.
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'pendingtip4', before_sha = '47c9cb3', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.setChecks("pendingtip4",
+			CommitCheck{Name: "ci / lint (push)", State: CheckFailed},
+			CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckPending},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "pendingtip4"); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		// PR fails both the fast new failure and the slower carried failure.
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / lint (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+			CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/2"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.step()
+
+		b := be.babysit()
+		if b.State != BabysitWatching || b.Round != 0 || b.JobID != 0 || !strings.Contains(b.Wait, "CI is still pending") {
+			t.Fatalf("expected hold covering union of live partial failure and carried base-red job, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+		}
+
+		// Ledger must also classify the carried e2e job as RoundBase, not RoundCIConflict.
+		round := BabysitRound{N: 1, SHA: pr.HeadSHA, At: be.clockNow()}
+		be.s.classifyLiveRound(be.ctx, b, be.pr(7), &PRTodo{Checks: []CheckLog{
+			{Name: "ci / lint (pull_request)", Text: "FAIL"},
+			{Name: "ci / e2e shard 2 (pull_request)", Text: "FAIL"},
+		}}, &round)
+		if round.WorkClass != RoundBase || len(round.Ledger) != 2 || round.Ledger[0].Class != RoundBase || round.Ledger[1].Class != RoundBase {
+			t.Fatalf("expected both live and carried base-red jobs to classify as RoundBase, got workClass=%q ledger=%+v", round.WorkClass, round.Ledger)
+		}
+
+		// Once e2e shard 2 itself passes on pendingtip4 (even while another job
+		// stays pending), e2e shard 2 is no longer treated as base-red.
+		be.sg.setChecks("pendingtip4",
+			CommitCheck{Name: "ci / lint (push)", State: CheckFailed},
+			CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckSuccess},
+			CommitCheck{Name: "ci / backend (push)", State: CheckPending},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "pendingtip4"); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.step()
+		if fr := parseFlakeRerun(be.babysit().flakeRerun); sameSHA(fr.SHA, pr.HeadSHA) {
+			be.rerunFails()
+		}
+		if b = be.babysit(); b.Round != 1 || b.JobID == 0 || b.State != BabysitWorking {
+			t.Fatalf("expected hold to release once carried job passed on pendingtip4, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+		}
+	})
 }
