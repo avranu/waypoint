@@ -1,0 +1,613 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func isolateHarnessEnv(t *testing.T, home string) {
+	t.Helper()
+	oldHome := harnessHomeFn
+	harnessHomeFn = func() (string, error) { return home, nil }
+	t.Cleanup(func() { harnessHomeFn = oldHome })
+	for _, k := range []string{
+		"CLAUDE_CONFIG_DIR",
+		"ANTIGRAVITY_APPDATA_DIR",
+		"ANTIGRAVITY_APP_DATA_DIR",
+		"CODEX_HOME",
+		"GEMINI_CLI_HOME",
+		"WP_OPENCODE_DB",
+		"XDG_DATA_HOME",
+		"WAYPOINT_TRANSCRIPT",
+		"WAYPOINT_SESSION",
+		"ANTIGRAVITY_CONVERSATION_ID",
+		"T3CODE_THREAD_ID",
+		"GEMINI_SESSION_ID",
+		"CODEX_THREAD_ID",
+		"OPENCODE_SESSION_ID",
+	} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("HOME", home)
+}
+
+func writeTestAgyFixture(t *testing.T, home, convID, subID, cwd string, ts time.Time) (mainPath, subPath string) {
+	t.Helper()
+	brain := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "prov1", "antigravity-acp", "brain")
+	mainPath = filepath.Join(brain, convID, ".system_generated", "logs", "transcript.jsonl")
+	subPath = filepath.Join(brain, subID, ".system_generated", "logs", "transcript.jsonl")
+	ts1 := ts.Format(time.RFC3339)
+	ts2 := ts.Add(2 * time.Minute).Format(time.RFC3339)
+
+	// Rewritten step_index 1 (last line wins) + step 2 with tool_calls (wp ship) + step 3 GENERIC exit_code:0.
+	mainBody := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","created_at":"` + ts1 + `","content":"<USER_REQUEST><t3_code_instructions>boilerplate</t3_code_instructions><user_request>fix multi-harness usage</user_request></USER_REQUEST>"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"` + ts1 + `","model":"gemini-4-neon-high","input_tokens":10000,"cache_read_tokens":50000,"output_tokens":200,"thinking_tokens":100,"total_tokens":60300,"tool_calls":[{"name":"read_file","args":{"Path":"\"cmd/wp/usage_where.go\""}}]}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"` + ts1 + `","model":"gemini-4-neon-high","input_tokens":100000,"cache_read_tokens":400000,"output_tokens":2000,"thinking_tokens":1000,"total_tokens":503000,"tool_calls":[{"name":"read_file","args":{"Path":"\"cmd/wp/usage_where.go\""}},{"name":"run_command","args":{"CommandLine":"\"go test ./cmd/wp/...\""}}]}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"` + ts2 + `","model":"gemini-4-neon-high","input_tokens":50000,"cache_read_tokens":200000,"output_tokens":1000,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"wp ship -m done\""}}]}`,
+		`{"step_index":3,"type":"GENERIC","status":"DONE","exit_code":0,"created_at":"` + ts2 + `"}`,
+	}, "\n") + "\n"
+	whWrite(t, mainPath, mainBody)
+
+	subBody := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"` + ts2 + `","model":"gemini-3.8-flash","input_tokens":200000,"cache_read_tokens":0,"output_tokens":10000}` + "\n"
+	whWrite(t, subPath, subBody)
+
+	dbPath := filepath.Join(filepath.Dir(brain), "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, parent_conversation_id text, agent_name text)`); err != nil {
+		t.Fatal(err)
+	}
+	uris, _ := json.Marshal([]string{"file://" + cwd})
+	if _, err := db.Exec(`INSERT INTO conversation_summaries VALUES (?, ?, ?, '', '')`, convID, "Fix WP-2852", string(uris)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, 'research')`, subID, "Research parsers", string(uris), convID); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	return mainPath, subPath
+}
+
+func writeTestCodexFixture(t *testing.T, home, threadID, cwd string, ts time.Time) string {
+	t.Helper()
+	p := filepath.Join(home, ".codex", "sessions", "2026", "12", "25", "rollout-2026-12-25T10-00-00-"+threadID+".jsonl")
+	ts1 := ts.Format(time.RFC3339)
+	ts2 := ts.Add(3 * time.Minute).Format(time.RFC3339)
+	ts3 := ts.Add(4 * time.Minute).Format(time.RFC3339)
+	// Includes a duplicate token_count event with identical total_token_usage that MUST NOT be double-counted.
+	lines := []string{
+		`{"timestamp":"` + ts1 + `","type":"session_meta","payload":{"id":"` + threadID + `","cwd":"` + cwd + `","cli_version":"0.2.0"}}`,
+		`{"timestamp":"` + ts1 + `","type":"turn_context","payload":{"cwd":"` + cwd + `","model":"gpt-oss-120b","effort":"high"}}`,
+		`{"timestamp":"` + ts1 + `","type":"event_msg","payload":{"type":"user_message","message":"investigate codex usage"}}`,
+		`{"timestamp":"` + ts1 + `","type":"response_item","payload":{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"go test ./...\"}"}}`,
+		`{"timestamp":"` + ts1 + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500000,"cached_input_tokens":300000,"output_tokens":10000,"reasoning_output_tokens":2000,"total_tokens":510000},"total_token_usage":{"input_tokens":500000,"cached_input_tokens":300000,"output_tokens":10000,"reasoning_output_tokens":2000,"total_tokens":510000}}}}`,
+		`{"timestamp":"` + ts2 + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500000,"cached_input_tokens":300000,"output_tokens":10000,"reasoning_output_tokens":2000,"total_tokens":510000},"total_token_usage":{"input_tokens":500000,"cached_input_tokens":300000,"output_tokens":10000,"reasoning_output_tokens":2000,"total_tokens":510000}}}}`,
+		`{"timestamp":"` + ts3 + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":200000,"cached_input_tokens":100000,"output_tokens":5000,"reasoning_output_tokens":0,"total_tokens":205000},"total_token_usage":{"input_tokens":700000,"cached_input_tokens":400000,"output_tokens":15000,"reasoning_output_tokens":2000,"total_tokens":715000}}}}`,
+	}
+	whWrite(t, p, strings.Join(lines, "\n")+"\n")
+	return p
+}
+
+func writeTestOpenCodeV2Fixture(t *testing.T, home, mainID, subID, cwd string, ts time.Time) string {
+	t.Helper()
+	dbPath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text, parent_id text, slug text, directory text, title text, version text, agent text, model text, cost real DEFAULT 0, tokens_input integer DEFAULT 0, tokens_output integer DEFAULT 0, tokens_reasoning integer DEFAULT 0, tokens_cache_read integer DEFAULT 0, tokens_cache_write integer DEFAULT 0, time_created integer, time_updated integer)`,
+		`CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, seq integer, time_created integer, time_updated integer, data text)`,
+		`CREATE TABLE session_part (message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t0 := ts.UnixMilli()
+	t1 := ts.Add(2 * time.Minute).UnixMilli()
+	if _, err := db.Exec(`INSERT INTO session_v2 (id, parent_id, directory, title, agent, model, time_created, time_updated) VALUES (?, '', ?, 'OpenCode main', 'build', '{"id":"claude-sonnet-5-5","providerID":"anthropic"}', ?, ?)`, mainID, cwd, t0, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_v2 (id, parent_id, directory, title, agent, model, time_created, time_updated) VALUES (?, ?, ?, 'OpenCode sub', 'explore', '{"id":"claude-haiku-5-5","providerID":"anthropic"}', ?, ?)`, subID, mainID, cwd, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('m_u1', ?, 'user', 1, ?, ?, '{"text":"audit opencode usage"}')`, mainID, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('m_a1', ?, 'assistant', 2, ?, ?, '{"model":{"id":"claude-sonnet-5-5","providerID":"anthropic"},"cost":0,"tokens":{"input":100000,"output":2000,"reasoning":1000,"cache":{"read":500000,"write":0}},"time":{"created":`+jsonInt(t0)+`,"completed":`+jsonInt(t1)+`}}')`, mainID, t0, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_part VALUES ('m_a1', ?, 1, 'tool', 'call_oc1', ?, ?, '{"type":"tool","name":"bash","state":{"status":"completed","input":{"command":"go test ./cmd/wp/..."}}}')`, mainID, t0, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('m_s1', ?, 'assistant', 1, ?, ?, '{"model":{"id":"claude-haiku-5-5","providerID":"anthropic"},"cost":0,"tokens":{"input":200000,"output":5000,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":`+jsonInt(t1)+`,"completed":`+jsonInt(t1)+`}}')`, subID, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	return dbPath
+}
+
+func jsonInt(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}
+
+func writeTestGeminiCLIFixture(t *testing.T, home, sessID, cwd string, ts time.Time) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(cwd))
+	projDir := filepath.Join(home, ".gemini", "tmp", hex.EncodeToString(sum[:]))
+	whWrite(t, filepath.Join(projDir, ".project_root"), cwd+"\n")
+	p := filepath.Join(projDir, "chats", "session-2026-12-25-"+sessID+".json")
+	doc := map[string]any{
+		"sessionId":   sessID,
+		"projectHash": hex.EncodeToString(sum[:]),
+		"startTime":   ts.Format(time.RFC3339),
+		"lastUpdated": ts.Add(3 * time.Minute).Format(time.RFC3339),
+		"messages": []any{
+			map[string]any{"id": "g1", "timestamp": ts.Format(time.RFC3339), "type": "user", "content": "check gemini cli usage"},
+			map[string]any{
+				"id":        "g2",
+				"timestamp": ts.Add(2 * time.Minute).Format(time.RFC3339),
+				"type":      "gemini",
+				"model":     "gemini-4-carbon",
+				"content":   "done",
+				"toolCalls": []any{
+					map[string]any{"id": "gt1", "name": "run_shell_command", "args": map[string]any{"command": "git status"}, "status": "success"},
+				},
+				"tokens": map[string]any{
+					"input":    200000,
+					"cached":   100000,
+					"output":   1000,
+					"thoughts": 500,
+					"tool":     0,
+					"total":    201500,
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(doc)
+	whWrite(t, p, string(b))
+	return p
+}
+
+func TestReportUsageSupportsAllHarnessesWithoutClaudeDir(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	// Deliberately do NOT create ~/.claude/projects to reproduce WP-2852 live failure.
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-30 * time.Minute)
+
+	writeTestAgyFixture(t, home, "conv-1111", "sub-2222", "/work/waypoint", ts)
+	writeTestCodexFixture(t, home, "thread-3333", "/work/codexrepo", ts)
+	writeTestOpenCodeV2Fixture(t, home, "ses_oc_4444", "ses_oc_sub_5555", "/work/ocrepo", ts)
+	writeTestGeminiCLIFixture(t, home, "sess-6666", "/work/gemrepo", ts)
+
+	var out bytes.Buffer
+	c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+	if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+		t.Fatalf("wp report usage --since 2h failed without ~/.claude/projects: %v", err)
+	}
+	var rep whReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal report: %v\n%s", err, out.String())
+	}
+
+	// Expected calls:
+	// - Antigravity: 2 main steps (step 1 rewritten, step 2) + 1 subagent step = 3
+	// - Codex: 2 unique token_count events (duplicate skipped) = 2
+	// - OpenCode: 1 main assistant + 1 subagent assistant = 2
+	// - Gemini CLI: 1 gemini message = 1
+	// Total = 8 calls, 4 sessions (main + subagents grouped under their parent session).
+	if rep.Calls != 8 {
+		t.Fatalf("calls = %d, want 8 (models=%+v)", rep.Calls, rep.Models)
+	}
+	if rep.Sessions != 4 {
+		t.Fatalf("sessions = %d, want 4", rep.Sessions)
+	}
+
+	// Verify exact list-price dollar math across all 4 harnesses:
+	// Antigravity:
+	//   step 1 (gemini-4-neon: 2.5/15/0.25): in=100k ($0.25) + cr=400k ($0.10) + out=3k ($0.045) = $0.395
+	//   step 2 (gemini-4-neon): in=50k ($0.125) + cr=200k ($0.05) + out=1k ($0.015) = $0.190
+	//   sub (gemini-3.8-flash: 0.3/2.5/0.03): in=200k ($0.06) + out=10k ($0.025) = $0.085
+	//   subtotal = $0.670
+	// Codex (gpt-oss-120b: 0.2/0.8/0.02):
+	//   call 1: uncached=200k ($0.04) + cr=300k ($0.006) + out=10k ($0.008) = $0.054
+	//   call 2: uncached=100k ($0.02) + cr=100k ($0.002) + out=5k ($0.004) = $0.026
+	//   subtotal = $0.080
+	// OpenCode:
+	//   main (claude-sonnet-5-5: 2/10/0.1): in=100k ($0.20) + cr=500k ($0.05) + out=3k ($0.03) = $0.280
+	//   sub (claude-haiku-5-5: 0.1/0.5/0.01, 5x long-context tier at 200k > 100k): (in=200k $0.02 + out=5k $0.0025) * 5 = $0.1125
+	//   subtotal = $0.3925
+	// Gemini CLI (gemini-4-carbon: 1.25/10/0.125):
+	//   call 1: uncached=100k ($0.125) + cr=100k ($0.0125) + out=1.5k ($0.015) = $0.1525
+	// Total = 0.670 + 0.080 + 0.3925 + 0.1525 = $1.295
+	wantCost := 1.295
+	if math.Abs(rep.Cost-wantCost) > 1e-6 {
+		t.Fatalf("total cost = %.6f, want %.6f (harnesses=%+v models=%+v)", rep.Cost, wantCost, rep.Harnesses, rep.Models)
+	}
+
+	gotHarness := map[string]whGroupRow{}
+	for _, h := range rep.Harnesses {
+		gotHarness[h.Name] = h
+	}
+	for name, want := range map[string]float64{
+		"antigravity": 0.670,
+		"codex":       0.080,
+		"opencode":    0.3925,
+		"gemini-cli":  0.1525,
+	} {
+		if math.Abs(gotHarness[name].Cost-want) > 1e-6 {
+			t.Errorf("harness %s cost = %.6f, want %.6f (row=%+v)", name, gotHarness[name].Cost, want, gotHarness[name])
+		}
+	}
+
+	// Verify Antigravity wp ship detection carried into phase stats and prompt was unwrapped.
+	if rep.Phase.Shipped != 1 || rep.Phase.Ships != 1 {
+		t.Errorf("phase = %+v, want 1 shipped session with 1 ship from Antigravity", rep.Phase)
+	}
+	foundUnwrapped := false
+	for _, top := range rep.Top {
+		if top.Harness == "antigravity" && top.Prompt == "fix multi-harness usage" {
+			foundUnwrapped = true
+		}
+	}
+	if !foundUnwrapped {
+		t.Errorf("expected unwrapped Antigravity prompt in Top sessions: %+v", rep.Top)
+	}
+
+	// Verify human text output renders harness breakdown cleanly.
+	txt := whereText(&rep)
+	for _, want := range []string{"By harness", "antigravity", "codex", "opencode", "gemini-cli"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("whereText missing %q:\n%s", want, txt)
+		}
+	}
+}
+
+func TestReportUsageAllFiveHarnessesAndDirIsolation(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-15 * time.Minute)
+
+	// 1. Claude Code fixture
+	var w whLines
+	w.user(ts.Format(time.RFC3339), "fix claude bug")
+	w.call(ts.Add(time.Minute).Format(time.RFC3339), "m1", "r1", "claude-sonnet-5-5", 1000)
+	claudeRoot := filepath.Join(home, ".claude")
+	whWrite(t, filepath.Join(claudeRoot, "projects", "-work-proj", "claude-sess-1.jsonl"), w.b.String())
+
+	// 2. Non-Claude harnesses
+	writeTestAgyFixture(t, home, "conv-a", "sub-a", "/work/waypoint", ts)
+	writeTestCodexFixture(t, home, "thread-c", "/work/codexrepo", ts)
+	writeTestGeminiCLIFixture(t, home, "sess-g", "/work/gemrepo", ts)
+
+	// 3. OpenCode legacy schema (session/message/part)
+	dbPath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE session (id text PRIMARY KEY, project_id text, parent_id text, slug text, directory text, title text, version text, agent text, model text, cost real DEFAULT 0, tokens_input integer DEFAULT 0, tokens_output integer DEFAULT 0, tokens_reasoning integer DEFAULT 0, tokens_cache_read integer DEFAULT 0, tokens_cache_write integer DEFAULT 0, time_created integer, time_updated integer)`,
+		`CREATE TABLE message (id text PRIMARY KEY, session_id text, time_created integer, time_updated integer, data text)`,
+		`CREATE TABLE part (id text PRIMARY KEY, message_id text, session_id text, time_created integer, time_updated integer, data text)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t0 := ts.UnixMilli()
+	if _, err := db.Exec(`INSERT INTO session (id, directory, title, agent, model, time_created, time_updated) VALUES ('ses_legacy', '/work/legacy', 'Legacy OC', 'build', 'claude-haiku-5-5', ?, ?)`, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO message VALUES ('ml1', 'ses_legacy', ?, ?, '{"role":"assistant","modelID":"claude-haiku-5-5","providerID":"anthropic","tokens":{"input":100000,"output":2000,"reasoning":0,"cache":{"read":0,"write":0}}}')`, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// Default scan (no --dir) sees all 5 harnesses.
+	var out bytes.Buffer
+	c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+	if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+		t.Fatalf("default scan failed: %v", err)
+	}
+	var allRep whReport
+	if err := json.Unmarshal(out.Bytes(), &allRep); err != nil {
+		t.Fatal(err)
+	}
+	if len(allRep.Harnesses) != 5 {
+		t.Fatalf("harnesses count = %d (%+v), want 5", len(allRep.Harnesses), allRep.Harnesses)
+	}
+
+	// Explicit --dir scans ONLY that Claude Code directory.
+	out.Reset()
+	if err := cmdReportUsage(c, []string{"--dir", claudeRoot, "--since", "2h", "--json"}); err != nil {
+		t.Fatalf("--dir scan failed: %v", err)
+	}
+	var dirRep whReport
+	if err := json.Unmarshal(out.Bytes(), &dirRep); err != nil {
+		t.Fatal(err)
+	}
+	if dirRep.Sessions != 1 || dirRep.Calls != 1 || len(dirRep.Harnesses) != 1 || dirRep.Harnesses[0].Name != "claude" {
+		t.Fatalf("--dir leaked non-claude harnesses: sessions=%d calls=%d harnesses=%+v", dirRep.Sessions, dirRep.Calls, dirRep.Harnesses)
+	}
+
+	// Legacy OpenCode session lookup works via --session too.
+	out.Reset()
+	if err := cmdReportUsage(c, []string{"--session", "ses_legacy", "--json"}); err != nil {
+		t.Fatalf("legacy opencode --session failed: %v", err)
+	}
+	var legBurn burnReport
+	if err := json.Unmarshal(out.Bytes(), &legBurn); err != nil {
+		t.Fatal(err)
+	}
+	// claude-haiku-5-5 (0.1/0.5): 100k in ($0.01) + 2k out ($0.001) = $0.011
+	if legBurn.Calls != 1 || math.Abs(legBurn.Cost-0.011) > 1e-6 {
+		t.Fatalf("legacy opencode burn = %+v, want 1 call / $0.011", legBurn)
+	}
+}
+
+func TestReportUsageSessionSupportsAllHarnesses(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-20 * time.Minute)
+
+	writeTestAgyFixture(t, home, "conv-1111", "sub-2222", "/work/waypoint", ts)
+	writeTestCodexFixture(t, home, "thread-3333", "/work/codexrepo", ts)
+	writeTestOpenCodeV2Fixture(t, home, "ses_oc_4444", "ses_oc_sub_5555", "/work/ocrepo", ts)
+	gemPath := writeTestGeminiCLIFixture(t, home, "sess-6666", "/work/gemrepo", ts)
+
+	runSession := func(args ...string) burnReport {
+		t.Helper()
+		var out bytes.Buffer
+		c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+		if err := cmdReportUsage(c, append([]string{"--json"}, args...)); err != nil {
+			t.Fatalf("cmdReportUsage(%v): %v", args, err)
+		}
+		var rep burnReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal burnReport(%v): %v\n%s", args, err, out.String())
+		}
+		return rep
+	}
+
+	// 1. Antigravity: bare UUID AND agy- prefixed ID, including child subagent from conversation_summaries.db.
+	for _, id := range []string{"conv-1111", "agy-conv-1111"} {
+		rep := runSession("--session", id)
+		if rep.Calls != 3 || len(rep.Agents) != 2 || math.Abs(rep.Cost-0.670) > 1e-6 {
+			t.Errorf("antigravity --session %s: calls=%d agents=%d cost=%.6f (want 3, 2, 0.670)", id, rep.Calls, len(rep.Agents), rep.Cost)
+		}
+	}
+
+	// 2. Codex: native thread ID AND codex- prefixed ID, deduplicating repeated token_count.
+	for _, id := range []string{"thread-3333", "codex-thread-3333"} {
+		rep := runSession("--session", id)
+		if rep.Calls != 2 || math.Abs(rep.Cost-0.080) > 1e-6 {
+			t.Errorf("codex --session %s: calls=%d cost=%.6f (want 2, 0.080)", id, rep.Calls, rep.Cost)
+		}
+	}
+
+	// 3. OpenCode v2: bare session ID AND opencode- prefixed ID, including child subagent session.
+	for _, id := range []string{"ses_oc_4444", "opencode-ses_oc_4444"} {
+		rep := runSession("--session", id)
+		if rep.Calls != 2 || len(rep.Agents) != 2 || math.Abs(rep.Cost-0.3925) > 1e-6 {
+			t.Errorf("opencode --session %s: calls=%d agents=%d cost=%.6f (want 2, 2, 0.3925)", id, rep.Calls, len(rep.Agents), rep.Cost)
+		}
+	}
+
+	// 4. Gemini CLI: session ID, gemini- prefixed ID, AND direct .json path.
+	for _, id := range []string{"sess-6666", "gemini-sess-6666", gemPath} {
+		rep := runSession("--session", id)
+		if rep.Calls != 1 || math.Abs(rep.Cost-0.1525) > 1e-6 {
+			t.Errorf("gemini-cli --session %s: calls=%d cost=%.6f (want 1, 0.1525)", id, rep.Calls, rep.Cost)
+		}
+	}
+
+	// 5. Auto-detect current session by cwd when no --session ID is passed.
+	c := &cli{}
+	for _, tc := range []struct {
+		name, cwd, wantSub string
+	}{
+		{"antigravity", "/work/waypoint", "conv-1111"},
+		{"codex", "/work/codexrepo", "thread-3333"},
+		{"opencode", "/work/ocrepo", "ses_oc_4444"},
+		{"gemini-cli", "/work/gemrepo", "sess-6666"},
+	} {
+		got, err := c.currentTranscript("", tc.cwd)
+		if err != nil || !strings.Contains(got, tc.wantSub) {
+			t.Errorf("currentTranscript(cwd=%s [%s]) = %q, %v; want substring %q", tc.cwd, tc.name, got, err, tc.wantSub)
+		}
+	}
+
+	// 6. ANTIGRAVITY_CONVERSATION_ID env auto-detection wins over cwd.
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-1111")
+	if got, err := c.currentTranscript("", "/work/unrelated"); err != nil || !strings.Contains(got, "conv-1111") {
+		t.Errorf("ANTIGRAVITY_CONVERSATION_ID auto-detect = %q, %v; want conv-1111", got, err)
+	}
+}
+
+func TestReportUsageAdversarialEdgeCases(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-10 * time.Minute)
+	tsStr := ts.Format(time.RFC3339)
+
+	// 1. Claude transcript whose first prompt mentions "token_count" & "session_meta"
+	//    must NOT be misclassified as Codex by --session.
+	var cw whLines
+	cw.user(tsStr, `check why "token_count" and "session_meta" failed in parser`)
+	cw.call(ts.Add(time.Minute).Format(time.RFC3339), "cm1", "cr1", "claude-sonnet-5-5", 1000)
+	claudePath := filepath.Join(home, ".claude", "projects", "-work-proj", "claude-keywords.jsonl")
+	whWrite(t, claudePath, cw.b.String())
+
+	runBurn := func(args ...string) burnReport {
+		t.Helper()
+		var out bytes.Buffer
+		c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+		if err := cmdReportUsage(c, append([]string{"--json"}, args...)); err != nil {
+			t.Fatalf("cmdReportUsage(%v): %v", args, err)
+		}
+		var rep burnReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal burn(%v): %v\n%s", args, err, out.String())
+		}
+		return rep
+	}
+
+	if rep := runBurn("--session", "claude-keywords"); rep.Calls != 1 || rep.Cost <= 0 {
+		t.Fatalf("Claude transcript mentioning token_count misclassified: %+v", rep)
+	}
+
+	// 2. Direct Gemini CLI .jsonl path (out-of-tree) + unknown model not priced as gemini-4-carbon.
+	gemJSONL := filepath.Join(t.TempDir(), "custom-chat.jsonl")
+	whWrite(t, gemJSONL, strings.Join([]string{
+		`{"sessionId":"gem-jsonl-1","cwd":"/work/gemjsonl"}`,
+		`{"id":"m1","timestamp":"` + tsStr + `","type":"user","content":"hello jsonl"}`,
+		`{"id":"m2","timestamp":"` + ts.Add(time.Minute).Format(time.RFC3339) + `","type":"gemini","tokens":{"input":100000,"cached":0,"output":1000,"thoughts":0,"total":101000}}`,
+	}, "\n")+"\n")
+	if rep := runBurn("--session", gemJSONL); rep.Calls != 1 || rep.Cost != 0 {
+		t.Fatalf("direct Gemini JSONL: calls=%d cost=%.6f, want 1 call / $0 (unpriced unknown model)", rep.Calls, rep.Cost)
+	}
+
+	// 3. Exported OpenCode JSONL passed directly to --session.
+	ocJSONL := filepath.Join(t.TempDir(), "exported-oc.jsonl")
+	whWrite(t, ocJSONL, strings.Join([]string{
+		`{"type":"opencode_session","id":"ses_exp1","directory":"/work/exp","title":"Exported","model":"claude-haiku-5-5","time_created":` + jsonInt(ts.UnixMilli()) + `}`,
+		`{"type":"opencode_message","id":"em1","session_id":"ses_exp1","time_created":` + jsonInt(ts.UnixMilli()) + `,"data":{"role":"user"}}`,
+		`{"type":"opencode_part","id":"ep1","message_id":"em1","session_id":"ses_exp1","data":{"type":"text","text":"prompt in part"}}`,
+		`{"type":"opencode_message","id":"em2","session_id":"ses_exp1","time_created":` + jsonInt(ts.Add(time.Minute).UnixMilli()) + `,"data":{"role":"assistant","modelID":"claude-haiku-5-5","providerID":"anthropic","tokens":{"input":50000,"output":1000,"reasoning":0,"cache":{"read":0,"write":0}}}}`,
+	}, "\n")+"\n")
+	if rep := runBurn("--session", ocJSONL); rep.Calls != 1 || math.Abs(rep.Cost-0.0055) > 1e-6 {
+		t.Fatalf("exported OpenCode JSONL: calls=%d cost=%.6f, want 1 / 0.0055", rep.Calls, rep.Cost)
+	}
+
+	// 4. Custom non-.db WP_OPENCODE_DB + stale session.time_updated + CostHint scan/burn parity
+	//    + failed wp ship not counted as shipped + prompt text in legacy part table.
+	customDB := filepath.Join(t.TempDir(), "opencode.sqlite3")
+	t.Setenv("WP_OPENCODE_DB", customDB)
+	db, err := sql.Open("sqlite", customDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE session (id text PRIMARY KEY, project_id text, parent_id text, slug text, directory text, title text, version text, agent text, model text, cost real DEFAULT 0, tokens_input integer DEFAULT 0, tokens_output integer DEFAULT 0, tokens_reasoning integer DEFAULT 0, tokens_cache_read integer DEFAULT 0, tokens_cache_write integer DEFAULT 0, time_created integer, time_updated integer)`,
+		`CREATE TABLE message (id text PRIMARY KEY, session_id text, time_created integer, time_updated integer, data text)`,
+		`CREATE TABLE part (id text PRIMARY KEY, message_id text, session_id text, time_created integer, time_updated integer, data text)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldMS := now.Add(-5 * 24 * time.Hour).UnixMilli()
+	newMS := ts.UnixMilli()
+	// Session row has stale time_updated (5 days ago), but message row is 10m ago!
+	if _, err := db.Exec(`INSERT INTO session (id, directory, title, agent, model, time_created, time_updated) VALUES ('ses_stale', '/work/stale', 'Old Title', 'build', 'claude-unknown-9', ?, ?)`, oldMS, oldMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO message VALUES ('sm_u', 'ses_stale', ?, ?, '{"role":"user"}')`, newMS, newMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO part VALUES ('sp_u', 'sm_u', 'ses_stale', ?, ?, '{"type":"text","text":"real prompt from part"}')`, newMS, newMS); err != nil {
+		t.Fatal(err)
+	}
+	// Unlisted model with CostHint = $0.50 -> BOTH scan and burn must report $0.50!
+	if _, err := db.Exec(`INSERT INTO message VALUES ('sm_a', 'ses_stale', ?, ?, '{"role":"assistant","modelID":"claude-unknown-9","cost":0.50,"tokens":{"input":100000,"output":1000,"reasoning":0,"cache":{"read":0,"write":0}}}')`, newMS+1000, newMS+1000); err != nil {
+		t.Fatal(err)
+	}
+	// Failed wp ship must NOT count as shipped.
+	if _, err := db.Exec(`INSERT INTO part VALUES ('sp_t', 'sm_a', 'ses_stale', ?, ?, '{"type":"tool","tool":"bash","state":{"status":"error","error":"exit 1","input":{"command":"wp ship -m broken"}}}')`, newMS+1000, newMS+1000); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// 5. Codex: shell argv ["bash","-lc","wp ship -m fail"] (exit 1 -> not shipped),
+	//    apply_patch raw text, and last-only token_count followed by total-only token_count (no double count).
+	codexEdge := filepath.Join(home, ".codex", "sessions", "2026", "12", "25", "rollout-edge-cx1.jsonl")
+	whWrite(t, codexEdge, strings.Join([]string{
+		`{"timestamp":"` + tsStr + `","type":"session_meta","payload":{"id":"cx1","cwd":"/work/cxedge"}}`,
+		`{"timestamp":"` + tsStr + `","type":"turn_context","payload":{"cwd":"/work/cxedge","model":"gpt-oss-120b"}}`,
+		`{"timestamp":"` + tsStr + `","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"wp ship -m fail\"]}"}}`,
+		`{"timestamp":"` + tsStr + `","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Exit code: 1\nfailed"}}`,
+		`{"timestamp":"` + tsStr + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100000,"cached_input_tokens":0,"output_tokens":1000,"total_tokens":101000}}}}`,
+		`{"timestamp":"` + ts.Add(time.Minute).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150000,"cached_input_tokens":0,"output_tokens":2000,"total_tokens":152000}}}}`,
+	}, "\n")+"\n")
+
+	// Verify CostHint parity: burn on ses_stale == $0.50 (not vendor-dearest fallback $1.05).
+	staleBurn := runBurn("--session", "ses_stale")
+	if staleBurn.Calls != 1 || math.Abs(staleBurn.Cost-0.50) > 1e-6 {
+		t.Fatalf("CostHint burn parity failed: calls=%d cost=%.6f assumed=%v (want 1 / 0.50)", staleBurn.Calls, staleBurn.Cost, staleBurn.AssumedPrices)
+	}
+
+	// Verify Codex last-only -> total-only delta = 150k in + 2k out total (NOT 250k in + 3k out!).
+	// gpt-oss-120b (0.2/0.8): 150k in ($0.03) + 2k out ($0.0016) = $0.0316.
+	cxBurn := runBurn("--session", "cx1")
+	if cxBurn.Calls != 2 || math.Abs(cxBurn.Cost-0.0316) > 1e-6 {
+		t.Fatalf("Codex last-only->total-only burn: calls=%d cost=%.6f (want 2 / 0.0316)", cxBurn.Calls, cxBurn.Cost)
+	}
+
+	// Verify window scan sees ses_stale (despite stale session.time_updated), keeps $0.50 CostHint,
+	// extracts prompt from part, and counts 0 ships (both failed).
+	var out bytes.Buffer
+	c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+	if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+		t.Fatalf("window scan failed: %v", err)
+	}
+	var rep whReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Phase.Shipped != 0 || rep.Phase.Ships != 0 {
+		t.Errorf("failed wp ships must not count as shipped: phase=%+v", rep.Phase)
+	}
+	foundStalePrompt := false
+	for _, top := range rep.Top {
+		if top.Harness == "opencode" && top.Prompt == "real prompt from part" && math.Abs(top.Cost-0.50) < 1e-6 {
+			foundStalePrompt = true
+		}
+	}
+	if !foundStalePrompt {
+		t.Errorf("stale-updated OpenCode session missing or wrong prompt/cost in Top: %+v", rep.Top)
+	}
+
+	// 6. Path-traversal conversation_id in Antigravity conversation_summaries.db is ignored.
+	brain := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	mainAgy := filepath.Join(brain, "safe-main", ".system_generated", "logs", "transcript.jsonl")
+	whWrite(t, mainAgy, `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"`+tsStr+`","model":"gemini-4-neon-high","input_tokens":1000,"output_tokens":100}`+"\n")
+	adb, err := sql.Open("sqlite", filepath.Join(filepath.Dir(brain), "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adb.Exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, parent_conversation_id text, agent_name text)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adb.Exec(`INSERT INTO conversation_summaries VALUES ('../escape', 'bad', '[]', 'safe-main', 'evil')`); err != nil {
+		t.Fatal(err)
+	}
+	_ = adb.Close()
+	if subs := antigravitySubagentFiles(mainAgy); len(subs) != 0 {
+		t.Fatalf("path-traversal childID was not rejected: %+v", subs)
+	}
+}

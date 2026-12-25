@@ -68,7 +68,7 @@ type agyConvMeta struct {
 // strictly read-only. Missing or unreadable DBs return an empty map.
 func loadAntigravityConvMeta(brainDir string) map[string]agyConvMeta {
 	dbPath := filepath.Join(filepath.Dir(brainDir), "conversation_summaries.db")
-	fi, err := os.Lstat(dbPath)
+	fi, err := os.Lstat(dbPath) // #nosec G703 -- conversation_summaries.db beside local Antigravity brainDir
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 		return nil
 	}
