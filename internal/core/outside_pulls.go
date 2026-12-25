@@ -452,46 +452,33 @@ func (s *Service) ListOutsidePR(ctx context.Context, actor *Actor, prID int64) (
 	if _, err := s.prAuthority(ctx, actor, pr, RoleViewer); err != nil {
 		return nil, err
 	}
-	held := func() ([]OutsidePRText, error) {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, author, url, path, line, title, body, head_sha, created_at, updated_at
-			FROM outside_pr_text WHERE pr_id = ? AND state = 'held' ORDER BY external_id != '', created_at, id`, pr.ID)
-		if err != nil {
-			return nil, err
+	if pr.rereadComments {
+		// Mirror screening blanked or admitted review comments on this PR and
+		// owes an authoritative forge re-read before the outside queue is
+		// complete (even when the PR already has a held title/description row).
+		// syncReviewComments clears reread_comments once the read succeeds, so
+		// ordinary polls make no extra forge calls.
+		if _, err := s.syncReviewComments(ctx, pr); err != nil {
+			s.log.WarnContext(ctx, "read review comments for outside queue", "pr", pr.ID, "err", err)
 		}
-		defer rows.Close()
-		out := []OutsidePRText{}
-		for rows.Next() {
-			x := OutsidePRText{PRID: pr.ID}
-			var c, u int64
-			if err := rows.Scan(&x.ID, &x.Kind, &x.Author, &x.URL, &x.Path, &x.Line, &x.Title, &x.Body, &x.HeadSHA, &c, &u); err != nil {
-				return nil, err
-			}
-			x.CreatedAt, x.UpdatedAt = msTime(c), msTime(u)
-			out = append(out, x)
-		}
-		return out, rows.Err()
 	}
-	out, err := held()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, author, url, path, line, title, body, head_sha, created_at, updated_at
+		FROM outside_pr_text WHERE pr_id = ? AND state = 'held' ORDER BY external_id != '', created_at, id`, pr.ID)
 	if err != nil {
 		return nil, err
 	}
-	if s.hasPendingMirrorReviewReread(ctx, s.db.R, pr.ID) {
-		// On a mirror forge, a quarantined comment may only exist as a blanked
-		// review_comment until the next forge read holds its raw text (the
-		// 0416 rescreen, bot revocation, or mirror_account change). Sync
-		// whenever any such blanked comment is not yet covered by
-		// outside_pr_text — even if the queue already holds other rows (such
-		// as the outside PR title) — and skip the forge read once covered.
-		if _, err := s.syncReviewComments(ctx, pr); err != nil {
-			s.log.WarnContext(ctx, "read review comments for outside queue", "pr", pr.ID, "err", err)
-		} else {
-			out, err = held()
-			if err != nil {
-				return nil, err
-			}
+	defer rows.Close()
+	out := []OutsidePRText{}
+	for rows.Next() {
+		x := OutsidePRText{PRID: pr.ID}
+		var c, u int64
+		if err := rows.Scan(&x.ID, &x.Kind, &x.Author, &x.URL, &x.Path, &x.Line, &x.Title, &x.Body, &x.HeadSHA, &c, &u); err != nil {
+			return nil, err
 		}
+		x.CreatedAt, x.UpdatedAt = msTime(c), msTime(u)
+		out = append(out, x)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 type outsidePRRow struct {

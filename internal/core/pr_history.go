@@ -409,14 +409,11 @@ func (s *Service) learnPR(ctx context.Context, f *Forge, repo string, number int
 // to, so there an open pull request is taken as a webhook would bring it:
 // a new head sets the bots off and CI is followed, a sync later (WP-31).
 func (s *Service) RefreshPullRequests(ctx context.Context) {
-	defer func() {
-		if ctx.Err() == nil {
-			s.retryPendingMirrorReviewRereads(ctx)
-		}
-	}()
 	lister, ok := s.Forges.(ForgePRLister)
 	if !ok {
-		jobSkip(ctx, "the forge client cannot list pull requests")
+		if !s.rereadPendingPRComments(ctx) {
+			jobSkip(ctx, "the forge client cannot list pull requests")
+		}
 		return
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo FROM project_repos ORDER BY forge_id, repo`)
@@ -485,6 +482,41 @@ func (s *Service) RefreshPullRequests(ctx context.Context) {
 			s.refreshPRMentions(ctx, f, x.repo, fp)
 		}
 	}
+	s.rereadPendingPRComments(ctx)
+}
+
+// rereadPendingPRComments retries authoritative forge review-comment reads for
+// open/draft PRs marked reread_comments=1 after mirror screening or allowlist
+// changes. It reports whether any pending PRs were found.
+func (s *Service) rereadPendingPRComments(ctx context.Context) bool {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prCols+` FROM pull_requests WHERE reread_comments = 1 AND state IN ('open', 'draft') ORDER BY id`)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "pull request refresh: list pending comment rereads", "err", err)
+		}
+		return false
+	}
+	var pending []*PullRequest
+	for rows.Next() {
+		pr, err := scanPR(rows)
+		if err != nil {
+			s.log.WarnContext(ctx, "pull request refresh: read pending comment reread", "err", err)
+			continue
+		}
+		pending = append(pending, pr)
+	}
+	if cerr := rows.Close(); cerr != nil && readFault(cerr) {
+		s.log.WarnContext(ctx, "pull request refresh: close pending comment rereads", "err", cerr)
+	}
+	for _, pr := range pending {
+		if ctx.Err() != nil {
+			return true
+		}
+		if _, err := s.syncReviewComments(ctx, pr); err != nil && readFault(err) {
+			s.log.WarnContext(ctx, "pull request refresh: reread review comments", "pr", pr.ID, "err", err)
+		}
+	}
+	return len(pending) > 0
 }
 
 // refreshPRMentions records a listed pull request's mentions, as its

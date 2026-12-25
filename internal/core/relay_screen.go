@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -282,6 +281,15 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 				AND bot != CASE WHEN lower(relay_author) IN (`+botPlaceholders+`) THEN 1 ELSE 0 END`, evArgs...); err != nil {
 			return err
 		}
+		if len(reread) > 0 {
+			slices.Sort(reread)
+			reread = slices.Compact(reread)
+			for _, prID := range reread {
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET reread_comments = 1 WHERE id = ?`, prID); err != nil {
+					return err
+				}
+			}
+		}
 		t.audit(AuditEntry{Action: "settings.relayed_review_bots", Category: AuditSettings, TargetType: "settings", Target: trustedRelayedReviewBotsSetting, Detail: detail})
 		return nil
 	})
@@ -445,12 +453,7 @@ func (s *Service) relayedAgentAccountErr(ctx context.Context, q queryer, f *Forg
 		JOIN forges g ON g.id = fp.forge_id
 		WHERE g.kind = ? AND fp.login = ? COLLATE NOCASE AND fp.user_id IS NULL
 			AND (g.mirror_account = '' OR lower(g.mirror_account) != lower(fp.login))
-	) AND NOT EXISTS(
-		SELECT 1 FROM forge_people fp
-		JOIN forges g ON g.id = fp.forge_id
-		WHERE g.kind = ? AND fp.login = ? COLLATE NOCASE AND fp.user_id IS NOT NULL
-			AND (g.mirror_account = '' OR lower(g.mirror_account) != lower(fp.login))
-	)`, sourceKind, login, sourceKind, login).Scan(&isAgent)
+	)`, sourceKind, login).Scan(&isAgent)
 	return isAgent, err
 }
 
@@ -602,18 +605,6 @@ func parseStoredRelayHeader(body string) (author, sourceKind string, ok bool) {
 	return r.author, r.forge, true
 }
 
-// parseRelayAuthor strictly unwraps a full mirror relay comment (leading
-// header + trailing marker via parseRelay, matching runtime screenForgeComment).
-// Used whenever auto-releasing or promoting relayed content without human approval.
-func parseRelayAuthor(body string) (author, sourceKind string, ok bool) {
-	if r, parsed := parseRelay(body); parsed {
-		if a := strings.TrimSpace(r.author); a != "" {
-			return a, r.forge, true
-		}
-	}
-	return "", "", false
-}
-
 // relayedAttribution unwraps a mirror transport attribution (author is the
 // mirror login, relayedFrom "mirror") to the relayed author and source forge
 // named in body's relay header, when one parses. Text quarantined before a
@@ -624,8 +615,8 @@ func relayedAttribution(body, author, relayedFrom string) (string, string) {
 	if relayedFrom != "mirror" {
 		return author, relayedFrom
 	}
-	if a, src, ok := parseRelayAuthor(body); ok {
-		return a, src
+	if r, ok := parseRelay(body); ok {
+		return strings.TrimSpace(r.author), r.forge
 	}
 	if a, src, ok := parseStoredRelayHeader(body); ok {
 		return a, src
@@ -705,7 +696,7 @@ func (s *Service) backfillMirrorRelay(ctx context.Context, q queryer, forgeID in
 	rows, err := q.QueryContext(ctx, `SELECT e.id, e.body FROM pr_events e
 		JOIN pull_requests pr ON pr.id = e.pr_id
 		WHERE pr.forge_id = ? AND lower(e.actor) = lower(?)
-		  AND e.relay_author = ''`, forgeID, account)
+		  AND e.relay_author = '' AND e.relayed_from IN ('', 'mirror')`, forgeID, account)
 	if err != nil {
 		return err
 	}
@@ -733,7 +724,11 @@ func (s *Service) backfillMirrorRelay(ctx context.Context, q queryer, forgeID in
 			continue
 		}
 		bot := 0
-		if s.isTrustedRelayedReviewBot(ctx, q, author) {
+		trustedBot, err := s.isTrustedRelayedReviewBotErr(ctx, q, author)
+		if err != nil {
+			return err
+		}
+		if trustedBot {
 			bot = 1
 		}
 		if _, err := q.ExecContext(ctx, `UPDATE pr_events SET relay_author = ?, relayed_from = ?, bot = ? WHERE id = ?`, author, source, bot, r.id); err != nil {
@@ -826,152 +821,585 @@ func (s *Service) backfillMirrorRelay(ctx context.Context, q queryer, forgeID in
 	return nil
 }
 
-// mirrorRescreenSetting is set by migration 0416 when it provisionally hides
-// mirror-imported issues and comments, and cleared by RescreenMirrorImports
-// once it has re-screened them from the forge.
+// mirrorRescreenSetting is set by migration 0416 and cleared atomically by
+// ReconcileMirrorImports once every mirror forge has been reconciled.
 const mirrorRescreenSetting = "mirror_rescreen_pending"
 
-// mirrorRescreenPending reports whether migration 0416's local quarantine has
-// not yet completed (failing closed if the flag cannot be read).
+// mirrorRescreenPending reports whether the 0416 mirror reconciliation flag is
+// still set. It fails closed (returns true) on read errors so direct callers
+// never expose unscreened pre-upgrade mirror review comments.
 func (s *Service) mirrorRescreenPending(ctx context.Context, q queryer) bool {
 	v, err := s.serverSetting(ctx, q, mirrorRescreenSetting)
 	if err != nil {
 		if readFault(err) {
-			s.log.WarnContext(ctx, "read mirror rescreen flag", "err", err)
+			s.log.WarnContext(ctx, "read mirror reconciliation pending flag", "err", err)
 		}
 		return true
 	}
-	return v != ""
+	return strings.TrimSpace(v) != ""
 }
 
-// hasPendingMirrorReviewReread reports whether prID has any blanked
-// quarantined mirror review comment that has not yet been re-read from the
-// forge into outside_pr_text (or restored as live).
-func (s *Service) hasPendingMirrorReviewReread(ctx context.Context, q queryer, prID int64) bool {
-	var pending bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM review_comments c
-		JOIN pull_requests p ON p.id = c.pr_id
-		JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-		WHERE c.pr_id = ? AND c.gone_at IS NOT NULL AND c.body = ''
-		  AND c.kind != 'finding' AND c.finding_id IS NULL
-		  AND lower(c.author) = lower(g.mirror_account)
-		  AND NOT EXISTS (
-		      SELECT 1 FROM outside_pr_text o
-		      WHERE o.pr_id = c.pr_id AND o.external_id != ''
-		        AND (o.external_id = c.ext_id
-		             OR (c.kind = 'relayed' AND instr(c.ext_id, o.external_id || '.') = 1))
-		  )
-	)`, prID).Scan(&pending)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "check pending mirror review reread", "pr", prID, "err", err)
-		}
-		return false
+// approveTxWindowMS is the maximum elapsed time between writing a comment
+// (or its issue.commented event) and its outside.approve audit_log row inside
+// the same SQLite write transaction in ApproveOutside (letInOutside).
+const approveTxWindowMS = 250
+
+// sqlLowerIn builds a SQL predicate matching lower(col) against vals (case-
+// insensitive). An empty list produces "0" so callers never emit invalid IN ().
+func sqlLowerIn(col string, vals []string) (string, []any) {
+	if len(vals) == 0 {
+		return "0", nil
 	}
-	return pending
+	ph := strings.Repeat("?,", len(vals))
+	ph = ph[:len(ph)-1]
+	args := make([]any, len(vals))
+	for i, v := range vals {
+		args[i] = strings.ToLower(strings.TrimSpace(v))
+	}
+	return "lower(" + col + ") IN (" + ph + ")", args
 }
 
-// retryPendingMirrorReviewRereads re-reads open/draft mirror PRs that still
-// have blanked quarantined review comments without a covering outside_pr_text
-// row (e.g. after a transient forge failure or a process exit before a
-// background reread finished).
-func (s *Service) retryPendingMirrorReviewRereads(ctx context.Context) {
-	ids, err := queryIDs(ctx, s.db.R, `SELECT DISTINCT c.pr_id FROM review_comments c
-		JOIN pull_requests p ON p.id = c.pr_id
-		JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-		WHERE p.state IN ('open', 'draft')
-		  AND c.gone_at IS NOT NULL AND c.body = ''
-		  AND c.kind != 'finding' AND c.finding_id IS NULL
-		  AND lower(c.author) = lower(g.mirror_account)
-		  AND NOT EXISTS (
-		      SELECT 1 FROM outside_pr_text o
-		      WHERE o.pr_id = c.pr_id AND o.external_id != ''
-		        AND (o.external_id = c.ext_id
-		             OR (c.kind = 'relayed' AND instr(c.ext_id, o.external_id || '.') = 1))
-		  )
-		ORDER BY c.pr_id`)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "list pending mirror review rereads", "err", err)
-		}
-		return
+func parseOutsideCommentAuditDetail(detail string) (isEdit bool, author string, ok bool) {
+	const suffix = " from outside"
+	if !strings.HasSuffix(detail, suffix) {
+		return false, "", false
 	}
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			return
+	body := strings.TrimSuffix(detail, suffix)
+	if a, found := strings.CutPrefix(body, "approved a comment by "); found && strings.TrimSpace(a) != "" {
+		return false, strings.TrimSpace(a), true
+	}
+	if a, found := strings.CutPrefix(body, "approved an edit to a comment by "); found && strings.TrimSpace(a) != "" {
+		return true, strings.TrimSpace(a), true
+	}
+	return false, "", false
+}
+
+type mirrorCommentCandidate struct {
+	id, issueID          int64
+	extID, url           string
+	externalAuthor       string
+	agent, body          string
+	outsideApproved      bool
+	createdAt, updatedAt int64
+}
+
+// preserveApprovedMirrorComments identifies pre-WP-2705 mirror issue comments
+// that a person explicitly approved via ApproveOutside (before
+// comments.outside_approved existed). It matches each person outside.approve
+// audit_log row 1-to-1 against agent=” comments on the same issue whose
+// issue.commented event (or updated_at for an approved edit) was written in
+// the same SQLite write transaction (within approveTxWindowMS). Any ambiguity
+// (>1 matching candidate) or unapproved decoy fails closed.
+func preserveApprovedMirrorComments(ctx context.Context, t *tx, byIssue map[int64][]mirrorCommentCandidate) (map[int64]bool, error) {
+	preserved := map[int64]bool{}
+	for issueID, list := range byIssue {
+		hasCandidate := false
+		for _, c := range list {
+			if !c.outsideApproved && c.agent == "" {
+				hasCandidate = true
+				break
+			}
 		}
-		pr, err := s.prByID(ctx, s.db.R, id)
-		if err != nil {
+		if !hasCandidate {
 			continue
 		}
-		if _, err := s.syncReviewComments(ctx, pr); err != nil && readFault(err) && !errors.Is(err, ErrNotFound) {
-			s.log.WarnContext(ctx, "retry mirror review comment reread", "pr", id, "err", err)
+		eventAt := map[int64]int64{}
+		erows, err := t.QueryContext(ctx, `SELECT CAST(json_extract(data, '$.comment_id') AS INTEGER), created_at
+			FROM events
+			WHERE issue_id = ? AND kind = 'issue.commented'
+			  AND json_extract(data, '$.comment_id') IS NOT NULL`, issueID)
+		if err != nil {
+			return nil, err
+		}
+		for erows.Next() {
+			var cid, at int64
+			if err := erows.Scan(&cid, &at); err != nil {
+				erows.Close()
+				return nil, err
+			}
+			eventAt[cid] = at
+		}
+		if err := erows.Close(); err != nil {
+			return nil, err
+		}
+		if err := erows.Err(); err != nil {
+			return nil, err
+		}
+
+		type auditRow struct {
+			detail    string
+			createdAt int64
+		}
+		arows, err := t.QueryContext(ctx, `SELECT detail, created_at
+			FROM audit_log
+			WHERE user_id IS NOT NULL AND action = 'outside.approve'
+			  AND target_type = 'issue' AND target_id = ?
+			  AND (detail LIKE 'approved a comment by % from outside'
+			       OR detail LIKE 'approved an edit to a comment by % from outside')
+			ORDER BY created_at, id`, issueID)
+		if err != nil {
+			return nil, err
+		}
+		var audits []auditRow
+		for arows.Next() {
+			var a auditRow
+			if err := arows.Scan(&a.detail, &a.createdAt); err != nil {
+				arows.Close()
+				return nil, err
+			}
+			audits = append(audits, a)
+		}
+		if err := arows.Close(); err != nil {
+			return nil, err
+		}
+		if err := arows.Err(); err != nil {
+			return nil, err
+		}
+		if len(audits) == 0 {
+			continue
+		}
+		for _, a := range audits {
+			isEdit, auditAuthor, ok := parseOutsideCommentAuditDetail(a.detail)
+			if !ok {
+				continue
+			}
+			var matches []mirrorCommentCandidate
+			for _, c := range list {
+				if c.agent != "" {
+					continue
+				}
+				authorMatch := strings.EqualFold(auditAuthor, cmp(c.externalAuthor, "someone"))
+				if !authorMatch {
+					if ra, _, rok := relayHeaderOf(c.body); rok && strings.EqualFold(auditAuthor, ra) {
+						authorMatch = true
+					}
+				}
+				if !authorMatch {
+					continue
+				}
+				if !isEdit {
+					evAt, hasEv := eventAt[c.id]
+					if !hasEv || a.createdAt < evAt || a.createdAt-evAt > approveTxWindowMS {
+						continue
+					}
+				} else {
+					if a.createdAt < c.updatedAt || a.createdAt-c.updatedAt > approveTxWindowMS {
+						continue
+					}
+				}
+				matches = append(matches, c)
+			}
+			if len(matches) == 1 && !matches[0].outsideApproved {
+				preserved[matches[0].id] = true
+			}
 		}
 	}
+	return preserved, nil
 }
 
-// RescreenMirrorImports runs the one-time rescreen migration 0416 arms:
-// for each forge with a mirror account it runs the same local quarantine a
-// forge gaining a mirror account gets (unwrap/release mapped issues &
-// comments, backfill relay identity, blank unapproved mirror review comments)
-// synchronously, clears the flag only when every such forge quarantined
-// successfully, and re-reads issue/PR text from the forge in the background.
-// It returns an error if any local quarantine step fails (leaving the flag
-// set) so cmd/waypoint refuses to start serving while pre-upgrade mirror PR
-// text is still unquarantined. Forge re-read failures do not re-arm the flag:
-// periodic RefreshPullRequests / SyncAllRepos and sync-on-read
-// (ListReviewComments, ListOutsidePR) retry them. It is a no-op without the
-// flag and safe to rerun after a failure.
-func (s *Service) RescreenMirrorImports(ctx context.Context) error {
+type mirrorReconcileResult struct {
+	rereadPRs          []int64
+	releaseOutsideText []int64
+}
+
+// reconcileForgeMirror is the single Go mirror reconciliation engine shared by
+// startup upgrade reconciliation (ReconcileMirrorImports) and runtime
+// UpdateForge mirror-account activation (WP-2705). Using Go's canonical
+// screenForgeContentErr and relay parsers directly inside one transaction:
+//   - Preserves published mirrored issues & comments whose relayed author is
+//     already a mapped source-forge Waypoint person (even on sync_issues=0
+//     repos), replacing stale mirror-agent attribution in place.
+//   - Preserves pre-upgrade person-approved mirror issue comments via strict
+//     1-to-1 transaction-timestamp matching against audit_log + events.
+//   - Quarantines unmapped/stranger issues and comments under their unwrapped
+//     (author, relayed_from) so mapping the real author via SetForgePeople
+//     releases them immediately without waiting for a repo sync.
+//   - Backfills pr_events and review_comments relay identity, blanks
+//     unapproved stranger review comments, and durably marks affected PRs with
+//     pull_requests.reread_comments = 1.
+func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, account string) (mirrorReconcileResult, error) {
+	var res mirrorReconcileResult
+	account = strings.TrimSpace(account)
+	if f == nil || account == "" {
+		return res, nil
+	}
+	fMirror := *f
+	fMirror.MirrorAccount = account
+	now := s.nowMS()
+	forgeAgent := forgeLoginAgent(account)
+
+	// 1. Mirrored issues: evaluate each candidate with screenForgeContentErr.
+	type issueCandidate struct {
+		id          int64
+		description string
+	}
+	irows, err := t.QueryContext(ctx, `SELECT i.id, i.description
+		FROM issues i
+		WHERE i.draft = 0 AND i.outside = 0
+		  AND EXISTS (
+		      SELECT 1 FROM external_links el
+		      JOIN project_repos r ON r.project_id = i.project_id AND lower(r.repo) = lower(el.repo)
+		      WHERE el.issue_id = i.id AND el.mirror = 1 AND r.forge_id = ?
+		  )
+		  AND (
+		      lower(i.text_agent) = lower(?) OR lower(i.reporter_agent) = lower(?)
+		      OR (i.text_agent = '' AND i.reporter_agent = ''
+		          AND instr(ltrim(i.description, ' ' || char(9) || char(10) || char(13)), '_Opened on GitHub by **') = 1)
+		  )`, f.ID, forgeAgent, forgeAgent)
+	if err != nil {
+		return res, err
+	}
+	var issues []issueCandidate
+	for irows.Next() {
+		var c issueCandidate
+		if err := irows.Scan(&c.id, &c.description); err != nil {
+			irows.Close()
+			return res, err
+		}
+		issues = append(issues, c)
+	}
+	if err := irows.Close(); err != nil {
+		return res, err
+	}
+	if err := irows.Err(); err != nil {
+		return res, err
+	}
+	for _, iss := range issues {
+		approved, err := s.hasApprovedOutsideIssue(ctx, t, iss.id)
+		if err != nil {
+			return res, err
+		}
+		if approved {
+			continue
+		}
+		screen, err := s.screenForgeContentErr(ctx, t, &fMirror, account, iss.description, relayContentItem, false)
+		if err != nil {
+			return res, err
+		}
+		if !screen.Outside {
+			if _, err := t.ExecContext(ctx, `UPDATE issues
+				SET text_agent = CASE WHEN lower(text_agent) = lower(?) THEN ? ELSE text_agent END,
+				    reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN ? ELSE reporter_agent END,
+				    updated_at = ?
+				WHERE id = ?`, forgeAgent, screen.Agent, forgeAgent, screen.Agent, now, iss.id); err != nil {
+				return res, err
+			}
+			continue
+		}
+		outsideBy := ""
+		if screen.RelayValid {
+			outsideBy = screen.Author
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE issues
+			SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?, outside_quarantined = 1,
+			    text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
+			    reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END,
+			    updated_at = ?
+			WHERE id = ?`, outsideBy, f.ID, screen.SourceKind, forgeAgent, forgeAgent, now, iss.id); err != nil {
+			return res, err
+		}
+	}
+
+	// Normalize any pre-existing held outside issues still stored under the
+	// mirror transport login so SetForgePeople can release them by source-forge
+	// identity (and release any whose relayed author is already mapped).
+	ohrows, err := t.QueryContext(ctx, `SELECT id, description
+		FROM issues
+		WHERE outside = 1 AND outside_forge = ?
+		  AND lower(outside_by) = lower(?) AND outside_relayed_from IN ('', 'mirror')`, f.ID, account)
+	if err != nil {
+		return res, err
+	}
+	var heldIssues []issueCandidate
+	for ohrows.Next() {
+		var c issueCandidate
+		if err := ohrows.Scan(&c.id, &c.description); err != nil {
+			ohrows.Close()
+			return res, err
+		}
+		heldIssues = append(heldIssues, c)
+	}
+	if err := ohrows.Close(); err != nil {
+		return res, err
+	}
+	if err := ohrows.Err(); err != nil {
+		return res, err
+	}
+	for _, iss := range heldIssues {
+		screen, err := s.screenForgeContentErr(ctx, t, &fMirror, account, iss.description, relayContentItem, false)
+		if err != nil {
+			return res, err
+		}
+		if !screen.Outside {
+			if err := s.releaseOutsideIssue(ctx, t, iss.id, screen.Agent); err != nil {
+				return res, err
+			}
+			continue
+		}
+		outsideBy := ""
+		if screen.RelayValid {
+			outsideBy = screen.Author
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE issues SET outside_by = ?, outside_relayed_from = ? WHERE id = ? AND outside = 1`, outsideBy, screen.SourceKind, iss.id); err != nil {
+			return res, err
+		}
+	}
+
+	// 2. Mirrored issue comments: preserve pre-upgrade approved comments and
+	// mapped source-forge people's comments; quarantine strangers under their
+	// unwrapped (author, relayed_from).
+	crows, err := t.QueryContext(ctx, `SELECT c.id, c.issue_id, l.external_id, l.url, c.external_author, c.agent, c.body, c.outside_approved, c.created_at, c.updated_at
+		FROM comments c
+		JOIN comment_links l ON l.comment_id = c.id AND l.origin = 1
+		WHERE l.forge_id = ? AND lower(c.external_author) = lower(?)
+		ORDER BY c.issue_id, c.id`, f.ID, account)
+	if err != nil {
+		return res, err
+	}
+	var comments []mirrorCommentCandidate
+	byIssue := map[int64][]mirrorCommentCandidate{}
+	for crows.Next() {
+		var c mirrorCommentCandidate
+		if err := crows.Scan(&c.id, &c.issueID, &c.extID, &c.url, &c.externalAuthor, &c.agent, &c.body, &c.outsideApproved, &c.createdAt, &c.updatedAt); err != nil {
+			crows.Close()
+			return res, err
+		}
+		comments = append(comments, c)
+		byIssue[c.issueID] = append(byIssue[c.issueID], c)
+	}
+	if err := crows.Close(); err != nil {
+		return res, err
+	}
+	if err := crows.Err(); err != nil {
+		return res, err
+	}
+	preserved, err := preserveApprovedMirrorComments(ctx, t, byIssue)
+	if err != nil {
+		return res, err
+	}
+	reindexed := map[int64]bool{}
+	for _, c := range comments {
+		if c.outsideApproved {
+			continue
+		}
+		if preserved[c.id] {
+			extAuthor := c.externalAuthor
+			if ra, _, ok := relayHeaderOf(c.body); ok && ra != "" {
+				extAuthor = ra
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE comments SET outside_approved = 1, external_author = ? WHERE id = ?`, extAuthor, c.id); err != nil {
+				return res, err
+			}
+			continue
+		}
+		screen, err := s.screenForgeContentErr(ctx, t, &fMirror, account, c.body, relayContentComment, false)
+		if err != nil {
+			return res, err
+		}
+		if !screen.Outside {
+			if _, err := t.ExecContext(ctx, `UPDATE comments SET external_author = ?, agent = ? WHERE id = ?`, screen.Author, screen.Agent, c.id); err != nil {
+				return res, err
+			}
+			continue
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO outside_text(issue_id, forge_id, external_id, url, author, relayed_from, body, created_at, updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(issue_id, forge_id, external_id) DO UPDATE SET
+			    author = excluded.author,
+			    relayed_from = excluded.relayed_from
+			WHERE outside_text.relayed_from IN ('', 'mirror') AND excluded.relayed_from NOT IN ('', 'mirror')`,
+			c.issueID, f.ID, c.extID, c.url, screen.Author, screen.SourceKind, c.body, c.createdAt, c.updatedAt); err != nil {
+			return res, err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE events SET new_value = '' WHERE kind = 'issue.commented' AND json_extract(data, '$.comment_id') = ?`, c.id); err != nil {
+			return res, err
+		}
+		if _, err := t.ExecContext(ctx, `DELETE FROM comments WHERE id = ?`, c.id); err != nil {
+			return res, err
+		}
+		reindexed[c.issueID] = true
+	}
+	for issueID := range reindexed {
+		if err := s.reindex(ctx, t, issueID); err != nil {
+			return res, err
+		}
+	}
+
+	// Normalize any pre-existing held outside_text rows still stored under the
+	// mirror transport login so SetForgePeople can release them by source-forge
+	// identity without waiting for a repo sync.
+	type heldRow struct {
+		id          int64
+		author      string
+		relayedFrom string
+		body        string
+		discarded   bool
+	}
+	hrows, err := t.QueryContext(ctx, `SELECT id, author, relayed_from, body, discarded
+		FROM outside_text
+		WHERE forge_id = ? AND external_id != ''
+		  AND lower(author) = lower(?) AND relayed_from IN ('', 'mirror')`, f.ID, account)
+	if err != nil {
+		return res, err
+	}
+	var heldRows []heldRow
+	for hrows.Next() {
+		var h heldRow
+		if err := hrows.Scan(&h.id, &h.author, &h.relayedFrom, &h.body, &h.discarded); err != nil {
+			hrows.Close()
+			return res, err
+		}
+		heldRows = append(heldRows, h)
+	}
+	if err := hrows.Close(); err != nil {
+		return res, err
+	}
+	if err := hrows.Err(); err != nil {
+		return res, err
+	}
+	for _, h := range heldRows {
+		screen, err := s.screenForgeContentErr(ctx, t, &fMirror, account, h.body, relayContentComment, false)
+		if err != nil {
+			return res, err
+		}
+		if screen.Author != h.author || screen.SourceKind != h.relayedFrom {
+			if _, err := t.ExecContext(ctx, `UPDATE outside_text SET author = ?, relayed_from = ? WHERE id = ?`, screen.Author, screen.SourceKind, h.id); err != nil {
+				return res, err
+			}
+		}
+		if !screen.Outside && !h.discarded {
+			res.releaseOutsideText = append(res.releaseOutsideText, h.id)
+		}
+	}
+
+	// 3. PR history and review comments: backfill relay identity in Go, blank
+	// unapproved/unmapped mirror review comments, and durably mark affected PRs
+	// with reread_comments = 1.
+	if err := s.backfillMirrorRelay(ctx, t, f.ID, account); err != nil {
+		return res, err
+	}
+	allowedBots, err := s.trustedRelayedReviewBotsErr(ctx, t)
+	if err != nil {
+		return res, err
+	}
+	botInClause, botArgs := sqlLowerIn("review_comments.relay_author", allowedBots)
+	blankArgs := append([]any{now, account, f.ID}, botArgs...)
+	// #nosec G202 -- botInClause is fixed column name + '?' placeholders; values are bound
+	rereadPRs, err := queryIDs(ctx, t, `UPDATE review_comments
+		SET body = '',
+		    bot = 0,
+		    gone_at = coalesce(gone_at, ?)
+		WHERE kind != 'finding' AND finding_id IS NULL
+		  AND lower(author) = lower(?)
+		  AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ?)
+		  AND (gone_at IS NULL OR body != '')
+		  AND NOT EXISTS (
+		      SELECT 1 FROM outside_pr_text o
+		      WHERE o.pr_id = review_comments.pr_id AND o.state = 'approved' AND o.external_id != ''
+		        AND (o.external_id = review_comments.ext_id
+		             OR (review_comments.kind = 'relayed' AND review_comments.ext_id LIKE o.external_id || '.%'))
+		  )
+		  AND NOT (
+		      review_comments.relay_author != ''
+		      AND review_comments.relayed_from NOT IN ('', 'mirror')
+		      AND `+botInClause+`
+		  )
+		  AND NOT (
+		      review_comments.relay_author != ''
+		      AND review_comments.relayed_from NOT IN ('', 'mirror')
+		      AND EXISTS (
+		          SELECT 1 FROM forge_people fp
+		          JOIN forges sg ON sg.id = fp.forge_id
+		          WHERE sg.kind = review_comments.relayed_from
+		            AND fp.login = review_comments.relay_author COLLATE NOCASE
+		            AND fp.user_id IS NOT NULL
+		            AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(fp.login))
+		      )
+		  )
+		RETURNING pr_id`, blankArgs...)
+	if err != nil {
+		return res, err
+	}
+	botSetClause, botSetArgs := sqlLowerIn("relay_author", allowedBots)
+	updateBotArgs := append(botSetArgs, account, f.ID)
+	// #nosec G202 -- botSetClause is fixed column name + '?' placeholders; values are bound
+	if _, err := t.ExecContext(ctx, `UPDATE review_comments
+		SET bot = CASE WHEN relay_author != '' AND relayed_from NOT IN ('', 'mirror') AND `+botSetClause+` THEN 1 ELSE 0 END
+		WHERE gone_at IS NULL AND kind != 'finding' AND finding_id IS NULL
+		  AND lower(author) = lower(?)
+		  AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ?)`, updateBotArgs...); err != nil {
+		return res, err
+	}
+	if len(rereadPRs) > 0 {
+		slices.Sort(rereadPRs)
+		rereadPRs = slices.Compact(rereadPRs)
+		for _, prID := range rereadPRs {
+			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET reread_comments = 1 WHERE id = ?`, prID); err != nil {
+				return res, err
+			}
+		}
+		res.rereadPRs = rereadPRs
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE project_repos SET last_synced_at = NULL WHERE forge_id = ? AND sync_issues = 1`, f.ID); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// ReconcileMirrorImports runs the one-time mirror reconciliation armed by
+// migration 0416 synchronously and atomically before the server starts
+// serving. Every mirror forge is reconciled and the pending flag is cleared in
+// one database transaction: any error rolls back, leaves the flag set, and is
+// returned so startup fails closed instead of serving unscreened pre-upgrade
+// mirror text. Best-effort background forge re-reads start after commit; PR
+// comment rereads are tracked durably via pull_requests.reread_comments.
+func (s *Service) ReconcileMirrorImports(ctx context.Context) error {
 	v, err := s.serverSetting(ctx, s.db.R, mirrorRescreenSetting)
 	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read mirror rescreen flag", "err", err)
-		}
-		return fmt.Errorf("read mirror rescreen flag: %w", err)
+		return err
 	}
 	if v == "" {
 		return nil
 	}
 	forges, err := s.forges(ctx)
 	if err != nil {
-		s.log.WarnContext(ctx, "mirror rescreen: list forges", "err", err)
-		return fmt.Errorf("list forges: %w", err)
+		return err
 	}
 	var reread []int64
+	var releaseOutside []int64
 	var forgeIDs []int64
-	var firstErr error
-	for _, f := range forges {
-		if strings.TrimSpace(f.MirrorAccount) == "" {
-			continue
-		}
-		var ids []int64
-		err := s.write(ctx, SystemActor(), func(t *tx) error {
-			var qerr error
-			ids, qerr = s.quarantineMirrorImports(ctx, t, f.ID, f.MirrorAccount)
-			return qerr
-		})
-		if err != nil {
-			s.log.WarnContext(ctx, "mirror rescreen: quarantine", "forge", f.ID, "err", err)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("quarantine forge %d: %w", f.ID, err)
-			}
-			continue
-		}
-		reread = append(reread, ids...)
-		forgeIDs = append(forgeIDs, f.ID)
-	}
-	if firstErr != nil {
-		s.log.WarnContext(ctx, "mirror rescreen: quarantine failed for a forge; flag left set for the next start")
-		return firstErr
-	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		reread = nil
+		releaseOutside = nil
+		forgeIDs = nil
+		for _, f := range forges {
+			if strings.TrimSpace(f.MirrorAccount) == "" {
+				continue
+			}
+			res, err := s.reconcileForgeMirror(ctx, t, f, f.MirrorAccount)
+			if err != nil {
+				return err
+			}
+			reread = append(reread, res.rereadPRs...)
+			releaseOutside = append(releaseOutside, res.releaseOutsideText...)
+			forgeIDs = append(forgeIDs, f.ID)
+		}
 		_, err := t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, mirrorRescreenSetting)
 		return err
 	}); err != nil {
-		s.log.WarnContext(ctx, "mirror rescreen: clear flag", "err", err)
-		return fmt.Errorf("clear mirror rescreen flag: %w", err)
+		return err
+	}
+	for _, id := range releaseOutside {
+		o, err := s.outsideRow(ctx, s.db.R, id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		} else if err != nil {
+			s.log.WarnContext(ctx, "mirror reconcile: read releasable outside comment", "outside", id, "err", err)
+			continue
+		}
+		if err := s.letInOutside(ctx, SystemActor(), o, true); err != nil {
+			s.log.WarnContext(ctx, "mirror reconcile: release mapped outside comment", "outside", id, "err", err)
+		}
 	}
 	bg := context.WithoutCancel(ctx)
 	s.goBG(func() {

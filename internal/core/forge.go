@@ -367,16 +367,16 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		sets, args = append(sets, "mirror_account = ?"), append(args, account)
 	}
 	if len(sets) > 0 {
-		var rereadPRs []int64
+		var recon mirrorReconcileResult
 		err := s.write(ctx, actor, func(t *tx) error {
-			rereadPRs = nil
+			recon = mirrorReconcileResult{}
 			// #nosec G202 -- only fixed column names and ? placeholders are joined in; values are bound
 			if _, err := t.ExecContext(ctx, `UPDATE forges SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, id)...); err != nil {
 				return err
 			}
 			if newMirrorAccount != "" {
 				var qerr error
-				if rereadPRs, qerr = s.quarantineMirrorImports(ctx, t, id, newMirrorAccount); qerr != nil {
+				if recon, qerr = s.reconcileForgeMirror(ctx, t, cur, newMirrorAccount); qerr != nil {
 					return qerr
 				}
 			}
@@ -396,12 +396,23 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		if err != nil {
 			return nil, err
 		}
-		s.rereadReviewComments(ctx, rereadPRs)
+		for _, oid := range recon.releaseOutsideText {
+			o, err := s.outsideRow(ctx, s.db.R, oid)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			} else if err != nil {
+				s.log.WarnContext(ctx, "mirror reconcile: read releasable outside comment", "outside", oid, "err", err)
+				continue
+			}
+			if err := s.letInOutside(ctx, SystemActor(), o, true); err != nil {
+				s.log.WarnContext(ctx, "mirror reconcile: release mapped outside comment", "outside", oid, "err", err)
+			}
+		}
+		s.rereadReviewComments(ctx, recon.rereadPRs)
 		if newMirrorAccount != "" {
-			// Quarantine hid the forge's previously imported issues and
-			// comments; re-read them now so mapped people's text comes
-			// back and strangers' stays held under its real author,
-			// instead of waiting for the periodic sync.
+			// Re-read synced repos in the background to pick up any headerless
+			// or truncated items from the forge; mapped people's parseable
+			// issues and comments are already preserved by reconcileForgeMirror.
 			bg := context.WithoutCancel(ctx)
 			s.goBG(func() { s.syncForgeIssues(bg, id) })
 		}

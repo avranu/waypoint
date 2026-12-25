@@ -451,12 +451,14 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	var in []rcIn
 	admittedExt := map[string]bool{}
 	var seq uint64 // which read of the forge this is
+	var readForge bool
 	if th, ok := s.Forges.(ForgeThreads); ok {
 		var threads []ReviewThread
 		threads, seq, err = s.reviewThreads(ctx, th, f, pr, false)
 		if err != nil {
 			return 0, fmt.Errorf("read review threads: %w", err)
 		}
+		readForge = true
 		for _, t := range s.screenThreads(ctx, f, pr, threads) {
 			for _, c := range t.Comments {
 				if c.ID != "" {
@@ -489,6 +491,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		if err != nil {
 			return 0, fmt.Errorf("read reviews and comments: %w", err)
 		}
+		readForge = true
 		whole := map[string]bool{}
 		if prior, err := s.reviewComments(ctx, s.db.R, pr.ID); err == nil {
 			split := map[string]bool{}
@@ -724,6 +727,12 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				return err
 			}
 			t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "comments", Data: map[string]any{"pr_id": pr.ID}})
+		}
+		if readForge {
+			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET reread_comments = 0 WHERE id = ? AND reread_comments != 0`, pr.ID); err != nil {
+				return err
+			}
+			pr.rereadComments = false
 		}
 		unapply = s.noteReviewsApplied(pr.ID, seq)
 		return nil

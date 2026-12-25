@@ -208,9 +208,9 @@ func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string,
 		who := cmp(r.relayAuthor, r.actor)
 		source := r.relayedFrom
 		if r.relayAuthor == "" && r.mirror != "" && strings.EqualFold(r.actor, r.mirror) {
-			// Unattributed mirror row (whatever its relayed_from): attribute it
-			// from its stored header or ignore it (blank transport rows hold
-			// nothing and must never fall through to the mirror's own login).
+			// Unattributed mirror row (regardless of relayed_from): attribute
+			// it from its stored header or ignore it (blank transport rows
+			// hold nothing and must never be attributed to the mirror itself).
 			author, parsedSource, ok := relayHeaderOf(r.body)
 			if !ok || author == "" {
 				continue
@@ -382,6 +382,10 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 	}
 	for _, p := range people {
 		no("%s asked for changes", p)
+	}
+	if pr.rereadComments {
+		no("review comments haven't been re-read from the forge after mirror screening")
+		retry()
 	}
 	undealt, err := s.undealtComments(ctx, pr)
 	if err != nil {

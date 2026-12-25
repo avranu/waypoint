@@ -161,11 +161,6 @@ func (s *Service) schedule() []scheduled {
 		scheduled{name: "forge rechecks", every: halfMin, run: s.CheckMergeRechecks},
 
 		once("pull requests", s.RefreshPullRequests),
-		once("mirror rescreen", func(ctx context.Context) {
-			if err := s.RescreenMirrorImports(ctx); err != nil {
-				s.log.WarnContext(ctx, "mirror rescreen", "err", err)
-			}
-		}),
 		once("resume babysits", s.ResumeBabysits),
 
 		scheduled{name: "forge sync", every: tenMin, run: s.SyncAllRepos},

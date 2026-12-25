@@ -1354,12 +1354,25 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		w.f = fj
 
 		// Immediately after enabling MirrorAccount, stranger's laundered issue and comment
-		// MUST be hidden from agents, while explicitly approved native items stay visible.
+		// MUST be hidden from agents, while explicitly approved items AND already-mapped
+		// GitHub people's mirrored issue/comment stay visible with clean attribution.
 		if _, err := e.s.GetIssue(e.ctx, agentActor, strangerKey); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("agent still sees quarantined laundered stranger issue: %v", err)
 		}
+		if d := e.get(e.admin, strangerKey); !d.Outside || d.OutsideBy != "mallory" {
+			t.Fatalf("stranger issue not quarantined under unwrapped mallory: %+v", d.Issue)
+		}
+		// Add a draft child under the quarantined stranger issue before releasing
+		// it later via mapping/publish to verify outside_quarantined keeps drafts intact.
+		quarantinedChild := e.issue(e.admin, IssueInput{Project: w.p.Key, Title: "Draft under quarantined", Parent: strangerKey, Draft: true}).Key
 		if cs, err := e.s.ListComments(e.ctx, agentActor, nativeKey); err != nil || len(cs) != 3 || cs[0].Body != okComment || cs[1].Body != aliceComment || cs[2].Body != "Approved native comment." {
-			t.Fatalf("expected the approved comments and mapped-person alice comment (not mallory) visible to agent after quarantine, got %+v (%v)", cs, err)
+			t.Fatalf("expected approved comments + mapped alice comment visible to agent after reconcile, got %+v (%v)", cs, err)
+		}
+		if heldNow := w.outside(nativeKey); len(heldNow) != 1 || heldNow[0].Author != "mallory" {
+			t.Fatalf("expected only mallory comment held immediately after reconcile, got %+v", heldNow)
+		}
+		if d := e.get(agentActor, aliceKey); d.Draft || d.Outside || d.TextAgent != "" || d.ReporterAgent != "" {
+			t.Fatalf("mapped GitHub human issue damaged by reconcile: %+v", d.Issue)
 		}
 		if d := e.get(agentActor, okKey); d.Draft || d.Outside {
 			t.Fatalf("approved mirrored issue was wrongly re-held: %+v", d.Issue)
@@ -1368,7 +1381,7 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 			t.Fatalf("explicitly approved issue was wrongly re-held: %+v", d.Issue)
 		}
 
-		// Now run SyncRepo: mapped GitHub human (alice) is immediately restored,
+		// Now run SyncRepo: mapped GitHub human (alice) stays published,
 		// while stranger (mallory) remains held and hidden from agents.
 		w.mem.mu.Lock()
 		w.mem.issues[mk(fj, "me/web")] = []ForgeItem{
@@ -1407,6 +1420,9 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		}
 		if d := e.get(e.admin, childKey); !d.Draft {
 			t.Fatalf("releasing alice's quarantined issue published the draft under it: %+v", d.Issue)
+		}
+		if d := e.get(e.admin, quarantinedChild); !d.Draft {
+			t.Fatalf("draft under quarantined stranger issue should remain draft: %+v", d.Issue)
 		}
 		if d := e.get(agentActor, okKey); d.Draft || d.Outside {
 			t.Fatalf("approved mirrored issue was re-held on SyncRepo: %+v", d.Issue)
