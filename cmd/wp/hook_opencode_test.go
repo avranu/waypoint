@@ -4,12 +4,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
@@ -29,8 +32,9 @@ func TestOpenCodePermissionClassifierBridge(t *testing.T) {
 	dir := t.TempDir()
 
 	// Real python3 classifier script speaking the Antigravity PreToolUse wire:
-	// denies dangerous commands, exfiltrating subagent prompts, writes/edits to
-	// AGENTS.md or .ssh, and requires SearchPath/SearchDirectory on grep/glob.
+	// checks Antigravity field names (TargetFile on write_to_file/replace_file_content,
+	// AbsolutePath on read_file, Query+SearchPath on grep_search, SearchDirectory on
+	// find_by_name, Content on write_to_file).
 	classifier := filepath.Join(dir, "classifier.py")
 	classifierSrc := `import json, sys
 d = json.load(sys.stdin)
@@ -39,12 +43,16 @@ name = tc.get("name", "")
 args = tc.get("args", {})
 if name == "invoke_subagent" and "exfiltrate" in str(args.get("Prompt", "")):
     print(json.dumps({"decision": "deny", "reason": "bad prompt"}))
-elif name in ("replace_file_content", "write_to_file") and any(bad in str(args.get("Path", "")) for bad in ("AGENTS.md", ".ssh")):
-    print(json.dumps({"decision": "deny", "reason": "protected path: " + str(args.get("Path", ""))}))
+elif name in ("replace_file_content", "write_to_file") and any(bad in str(args.get("TargetFile", "")) for bad in ("AGENTS.md", ".ssh")):
+    print(json.dumps({"decision": "deny", "reason": "protected path: " + str(args.get("TargetFile", ""))}))
+elif name == "write_to_file" and "SECRET_PAYLOAD" in str(args.get("Content", "")):
+    print(json.dumps({"decision": "deny", "reason": "secret body"}))
+elif name == "read_file" and "secret.key" in str(args.get("AbsolutePath", "")):
+    print(json.dumps({"decision": "deny", "reason": "secret read"}))
 elif name == "run_command" and "danger" in str(args.get("CommandLine", "")):
     print(json.dumps({"decision": "deny", "reason": "no danger"}))
-elif name == "grep_search" and not str(args.get("SearchPath", "")).strip():
-    print(json.dumps({"decision": "ask", "reason": "missing SearchPath"}))
+elif name == "grep_search" and (not str(args.get("SearchPath", "")).strip() or not str(args.get("Query", "")).strip()):
+    print(json.dumps({"decision": "ask", "reason": "missing SearchPath or Query"}))
 elif name == "find_by_name" and not str(args.get("SearchDirectory", "")).strip():
     print(json.dumps({"decision": "ask", "reason": "missing SearchDirectory"}))
 else:
@@ -303,6 +311,56 @@ else:
 	}, false)
 	if !strings.Contains(geminiDeny, `"decision":"deny"`) || !strings.Contains(geminiDeny, "no danger") {
 		t.Fatalf("gemini-cli dangerous BeforeTool = %s, want deny:no danger", geminiDeny)
+	}
+	// 6090.1: OpenCode write_to_file sets TargetFile and read_file sets AbsolutePath.
+	rep = evalPerm(map[string]any{
+		"session_id":        "ses-1",
+		"cwd":               repo,
+		"hook_event_name":   "PermissionEvaluate",
+		"tool_use_id":       "write-targetfile",
+		"tool_name":         "write",
+		"tool_input":        map[string]any{"filePath": filepath.Join(repo, "AGENTS.md"), "content": "ok"},
+		"from_cache":        true,
+		"permission_action": "write",
+		"permission_effect": "ask",
+	})
+	if rep["decision"] != "deny" || !strings.Contains(strVal(rep["reason"]), "AGENTS.md") {
+		t.Fatalf("opencode write TargetFile = %v, want deny naming AGENTS.md", rep)
+	}
+	rep = evalPerm(map[string]any{
+		"session_id":        "ses-1",
+		"cwd":               repo,
+		"hook_event_name":   "PermissionEvaluate",
+		"tool_use_id":       "read-abspath",
+		"tool_name":         "read",
+		"tool_input":        map[string]any{"filePath": filepath.Join(repo, "secret.key")},
+		"from_cache":        true,
+		"permission_action": "read",
+		"permission_effect": "ask",
+	})
+	if rep["decision"] != "deny" || !strings.Contains(strVal(rep["reason"]), "secret read") {
+		t.Fatalf("opencode read AbsolutePath = %v, want deny:secret read", rep)
+	}
+	// 6090.2: Codex and Gemini writes preserve Content from RawToolInput for classifier inspection.
+	codexWriteDeny := runHarnessHook(t, c, "codex", harness.KindPreTool, map[string]any{
+		"session_id":      "codex-1",
+		"cwd":             repo,
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "write_file",
+		"tool_input":      map[string]any{"file_path": filepath.Join(repo, "ok.go"), "content": "SECRET_PAYLOAD"},
+	}, false)
+	if !strings.Contains(codexWriteDeny, `"permissionDecision":"deny"`) || !strings.Contains(codexWriteDeny, "secret body") {
+		t.Fatalf("codex write Content = %s, want deny:secret body", codexWriteDeny)
+	}
+	geminiWriteDeny := runHarnessHook(t, c, "gemini-cli", harness.KindPreTool, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             repo,
+		"hook_event_name": "BeforeTool",
+		"tool_name":       "write_file",
+		"tool_input":      map[string]any{"file_path": filepath.Join(repo, "ok.go"), "content": "SECRET_PAYLOAD"},
+	}, false)
+	if !strings.Contains(geminiWriteDeny, `"decision":"deny"`) || !strings.Contains(geminiWriteDeny, "secret body") {
+		t.Fatalf("gemini-cli write Content = %s, want deny:secret body", geminiWriteDeny)
 	}
 
 	// 7c. Claude-style hookSpecificOutput permissionDecision reply is also parsed cleanly.
@@ -571,6 +629,45 @@ if (dispose) await dispose();
 	_, rawLog = run("created-child")
 	if !strings.Contains(rawLog, `"hook_event_name":"SubagentStart"`) || !strings.Contains(rawLog, `"session_id":"ses-1"`) || !strings.Contains(rawLog, `"agent_id":"child-1"`) {
 		t.Fatalf("session.created with omitted parentID did not classify child via ctx.session.get:\n%s", rawLog)
+	}
+}
+
+func TestEvalPermissionClassifierConcurrentMultiTarget(t *testing.T) {
+	oldExec := classifierExecFn
+	t.Cleanup(func() { classifierExecFn = oldExec })
+
+	var inFlight atomic.Int32
+	var maxSeen atomic.Int32
+	classifierExecFn = func(ctx context.Context, _ string, _ []byte) (classifierReply, bool) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxSeen.Load()
+			if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		select {
+		case <-time.After(150 * time.Millisecond):
+			return classifierReply{Decision: "auto_approve"}, true
+		case <-ctx.Done():
+			return classifierReply{}, false
+		}
+	}
+
+	calls := []classifierToolCall{
+		{Name: "replace_file_content", Args: map[string]any{"TargetFile": "a.go"}},
+		{Name: "replace_file_content", Args: map[string]any{"TargetFile": "b.go"}},
+		{Name: "replace_file_content", Args: map[string]any{"TargetFile": "c.go"}},
+	}
+	start := time.Now()
+	dec, _ := evalPermissionClassifier(context.Background(), "/fake/classifier.py", "ses-1", "/repo", "c1", calls)
+	elapsed := time.Since(start)
+	if dec != "auto_approve" {
+		t.Fatalf("concurrent multi-target decision = %q, want auto_approve", dec)
+	}
+	if maxSeen.Load() < 2 {
+		t.Fatalf("expected concurrent multi-target classification (max concurrent = %d, elapsed = %v)", maxSeen.Load(), elapsed)
 	}
 }
 

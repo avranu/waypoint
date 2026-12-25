@@ -749,7 +749,7 @@ export default {
             payload.tool_input = cached.input;
             payload.wp_decision = cached.wpDecision;
           }
-          const rep = await runWaypointHook("permission", payload, 90000);
+          const rep = await runWaypointHook("permission", payload, 120000);
           if (rep.decision === "deny") {
             ev.effect = "deny";
             ev.message = rep.reason || "Blocked by Waypoint hook";

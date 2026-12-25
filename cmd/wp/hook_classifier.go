@@ -8,12 +8,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
-const permissionClassifierTimeout = 60 * time.Second
+const (
+	permissionClassifierTimeout        = 60 * time.Second
+	permissionClassifierTotalTimeout   = 90 * time.Second
+	permissionClassifierMaxConcurrency = 4
+)
 
 type classifierToolCall struct {
 	Name string         `json:"name"`
@@ -122,9 +127,31 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 	if m == nil {
 		m = map[string]any{}
 	}
+	var rawMap map[string]any
+	if len(ev.RawToolInput) > 0 {
+		_ = json.Unmarshal(ev.RawToolInput, &rawMap)
+	}
 	str := func(keys ...string) string {
 		for _, k := range keys {
 			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+		for _, k := range keys {
+			if v, ok := rawMap[k].(string); ok && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	rawStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && v != "" {
+				return v
+			}
+		}
+		for _, k := range keys {
+			if v, ok := rawMap[k].(string); ok && v != "" {
 				return v
 			}
 		}
@@ -197,19 +224,19 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		for _, p := range paths {
 			calls = append(calls, classifierToolCall{
 				Name: "read_file",
-				Args: map[string]any{"Path": p},
+				Args: map[string]any{"Path": p, "AbsolutePath": p},
 			})
 		}
 		return calls
 
 	case harness.ToolWrite:
-		content, _ := m["content"].(string)
+		content := rawStr("content", "Content", "CodeContent", "text")
 		paths := filePaths()
 		calls := make([]classifierToolCall, 0, len(paths))
 		for _, p := range paths {
 			calls = append(calls, classifierToolCall{
 				Name: "write_to_file",
-				Args: map[string]any{"Path": p, "Content": content},
+				Args: map[string]any{"Path": p, "TargetFile": p, "Content": content},
 			})
 		}
 		return calls
@@ -226,11 +253,12 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		return calls
 
 	case harness.ToolGrep:
-		searchPath := str("path", "file_path", "search_path", "directory")
+		searchPath := str("path", "file_path", "search_path", "dir_path", "directory")
 		if searchPath == "" {
 			searchPath = strings.TrimSpace(ev.Cwd)
 		}
-		args := map[string]any{"Pattern": str("pattern")}
+		q := str("pattern", "query", "Query")
+		args := map[string]any{"Pattern": q, "Query": q}
 		if searchPath != "" {
 			args["SearchPath"] = searchPath
 		}
@@ -240,11 +268,11 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		}}
 
 	case harness.ToolGlob:
-		searchDir := str("path", "directory", "search_directory")
+		searchDir := str("path", "dir_path", "directory", "search_directory")
 		if searchDir == "" {
 			searchDir = strings.TrimSpace(ev.Cwd)
 		}
-		args := map[string]any{"Pattern": str("pattern")}
+		args := map[string]any{"Pattern": str("pattern", "Pattern", "glob")}
 		if searchDir != "" {
 			args["SearchDirectory"] = searchDir
 		}
@@ -341,9 +369,11 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 }
 
 // evalPermissionClassifier runs the configured classifier across every call in
-// calls. Any "deny" immediately returns ("deny", reason). Returns
-// ("auto_approve", "") only when every target is explicitly auto_approved; any
-// error, timeout, or non-approve verdict fails safe to ("", "").
+// calls (concurrently up to permissionClassifierMaxConcurrency within an
+// overall deadline). Any "deny" cancels remaining targets and immediately
+// returns ("deny", reason). Returns ("auto_approve", "") only when every target
+// is explicitly auto_approved; any error, timeout, or non-approve verdict fails
+// safe to ("", "").
 func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, cwd, callID string, calls []classifierToolCall) (decision, reason string) {
 	if scriptPath == "" || len(calls) == 0 {
 		return "", ""
@@ -354,8 +384,10 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 	} else {
 		workspaces = []string{}
 	}
-	allApproved := true
-	for _, tc := range calls {
+	evalCtx, cancel := context.WithTimeout(ctx, permissionClassifierTotalTimeout)
+	defer cancel()
+
+	evalOne := func(tc classifierToolCall) (string, string) {
 		b, err := json.Marshal(classifierPayload{
 			ConversationID:        conversationID,
 			Cwd:                   cwd,
@@ -368,24 +400,63 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 			},
 		})
 		if err != nil {
-			allApproved = false
-			continue
+			return "", ""
 		}
-		rep, ok := classifierExecFn(ctx, scriptPath, b)
+		rep, ok := classifierExecFn(evalCtx, scriptPath, b)
 		if !ok {
-			allApproved = false
-			continue
+			return "", ""
 		}
 		dec, rsn := rep.normalized()
-		switch dec {
-		case "deny":
-			reason := strings.TrimSpace(rsn)
-			if reason == "" {
-				reason = "Blocked by safety classifier."
+		if dec == "deny" {
+			rsn = strings.TrimSpace(rsn)
+			if rsn == "" {
+				rsn = "Blocked by safety classifier."
 			}
-			return "deny", reason
-		case "auto_approve":
-		default:
+			return "deny", rsn
+		}
+		return dec, rsn
+	}
+
+	if len(calls) == 1 {
+		dec, rsn := evalOne(calls[0])
+		if dec == "deny" || dec == "auto_approve" {
+			return dec, rsn
+		}
+		return "", ""
+	}
+
+	type targetResult struct {
+		decision string
+		reason   string
+	}
+	results := make([]targetResult, len(calls))
+	sem := make(chan struct{}, permissionClassifierMaxConcurrency)
+	var wg sync.WaitGroup
+	for i, tc := range calls {
+		wg.Add(1)
+		go func(idx int, call classifierToolCall) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-evalCtx.Done():
+				return
+			}
+			dec, rsn := evalOne(call)
+			results[idx] = targetResult{decision: dec, reason: rsn}
+			if dec == "deny" {
+				cancel()
+			}
+		}(i, tc)
+	}
+	wg.Wait()
+
+	allApproved := true
+	for _, r := range results {
+		if r.decision == "deny" {
+			return "deny", r.reason
+		}
+		if r.decision != "auto_approve" {
 			allApproved = false
 		}
 	}
