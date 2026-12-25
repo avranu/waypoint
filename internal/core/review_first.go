@@ -156,7 +156,11 @@ type beforePR struct {
 type shipFacts struct {
 	heldIdle, noticeAsks bool
 	holdOnly, capNoOpen  bool
-	released             int64
+	// noUndecidedRelease prevents reviewAgain from silently releasing a round
+	// with undecided findings past heldScreenWait when mandatory review is
+	// enforced (structuredRequiresShipReview) or explicitly requested (WP-2834).
+	noUndecidedRelease bool
+	released           int64
 	// capUnarmed is unused for new WP-2392 cap halts (which never open an
 	// unarmed PR); retained temporarily for pr_open.go compatibility until
 	// post-WP-2378 cleanup removes the legacy branch there.
@@ -803,6 +807,9 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	}
 	var assessed *triageRow
+	if in.facts != nil && (in.requireReview || intent == ShipReview) {
+		in.facts.noUndecidedRelease = true
+	}
 	bp.facts = in.facts
 	waitHeld := func() string { bp.facts.idleHeld(); return wait }
 	assess := func() *triageRow {
@@ -921,6 +928,12 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		}
 		var againNotice string
 		if roundDecidable(state, started) {
+			if state == RoundDone && in.requireReview && !in.byWaypoint && strings.TrimSpace(in.HeadSHA) == "" && in.HeadTime > 0 && (in.HeadTime+1)*1000 > ended {
+				if err := schedule(0, ""); err != nil {
+					return false, "", "", err
+				}
+				return false, waitHeld(), "A review already finished on this change; another is scheduled for what was committed since.", nil
+			}
 			held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
 			if err != nil || held != "" {
 				return false, held, n, err

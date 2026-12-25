@@ -848,6 +848,17 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	case doEnd:
 		return reportHold(g.key, g.label(), index, bp.Base), "", nil
 	case doRelease:
+		if bp.facts != nil && bp.facts.noUndecidedRelease {
+			todo, lines, err := s.againTodoLines(ctx, audit)
+			if err != nil {
+				return "", "", err
+			}
+			if len(todo) > 0 {
+				s.recordShipHold(ctx, actor, g.issueID, g.taskPID, audit, round, holdRound, len(todo))
+				return fmt.Sprintf("%s's adversarial review round is audit #%d, with %s still to decide:\n%s\nMark each (%s), then run `wp ship`.",
+					g.label(), audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
+			}
+		}
 		s.writeLogged(ctx, "record why a round was released at its ship", `UPDATE work_log SET reason = ? WHERE id = ? AND state = ?`, out.Why, round, in.State)
 		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, round, in.AuditID, in.Check)
 		if uerr != nil {
@@ -884,6 +895,20 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	}
 	if len(findings) == 0 && !unread {
 		if own == 0 {
+			if !g.byWaypoint && audit != 0 {
+				headSHA := strings.TrimSpace(bp.HeadSHA)
+				if shortCheckSHA(headSHA) == "" {
+					if tip, terr := s.branchTip(ctx, actor, &bp); terr == nil && shortCheckSHA(tip) != "" {
+						headSHA = tip
+					}
+				}
+				if shortCheckSHA(headSHA) != "" {
+					var toSHA string
+					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, audit).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
+						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), audit, short(toSHA)), "", nil
+					}
+				}
+			}
 			return "", "", nil
 		}
 		return "", "", s.write(ctx, actor, func(t *tx) error {

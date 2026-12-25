@@ -214,7 +214,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if rec != nil {
 			pendingStageRecoveries = append(pendingStageRecoveries, rec)
 			in.requireReview = true
-			if in.Review == "" {
+			if in.Force && (in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR) {
+				in.Review = ShipReview
+			} else if in.Review == "" {
 				in.Review = ShipAuto
 			}
 		} else {
@@ -230,7 +232,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 					return nil, permanentShip(skipReviewRefused, iss.Key)
 				}
 				in.requireReview = true
-				if in.Review == "" {
+				if in.Force && (in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR) {
+					in.Review = ShipReview
+				} else if in.Review == "" {
 					in.Review = ShipAuto
 				}
 			}
