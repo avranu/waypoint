@@ -2966,6 +2966,14 @@ var checkChain = []AgentModel{{CLI: claudeCLI, Model: "haiku"}}
 // checkPatience (30m) expires (WP-2538).
 const checkGatewayQueueMax = 5 * time.Minute
 
+// checkGatewayLastSlotQueueMax caps how long a last-slot AuditCheck (with no
+// fallback behind gateway/audit) waits in OpenLLMs's queue so queue +
+// checkGatewayRunMax (15m) stays below checkPatience (30m) (Audit #5892.3).
+// These are per-phase failover limits, not a promise the check finishes:
+// checkPatience counts from the audit's creation, claim wait, clone and upload
+// included, and passes over a check that outlives it.
+const checkGatewayLastSlotQueueMax = 10 * time.Minute
+
 // checkAuditChain builds the model chain for an AuditCheck (WP-2514, WP-2538):
 //  1. OpenLLMs gateway/audit (with reviewFloorBar capability floor) when the
 //     LLM gateway supports tasks and owner has an online gateway-audit runner.

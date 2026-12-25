@@ -116,7 +116,7 @@ merge: merge*.go renumber.go
 permission: permission.go permission_*.go
 typed: typed.go typed_*.go
 cache: cache.go cache_*.go
-quota: quota*.go cursor_quota.go
+quota: quota*.go cursor_quota.go model_select.go
 delegation: delegation.go delegation_*.go
 branch: branch.go branch_*.go
 babysit: babysit*.go

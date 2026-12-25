@@ -78,7 +78,7 @@ func TestAuditAttemptRecordsOutage(t *testing.T) {
 		kind   string
 		outage bool
 	}{
-		{"server", true}, {"rate_limit", true}, {"unavailable", true}, {"unreachable", true}, {gatewayQueuedTooLong, true}, {"quota", true},
+		{"server", true}, {"rate_limit", true}, {"unavailable", true}, {"unreachable", true}, {gatewayQueuedTooLong, true}, {GatewayStalled, true}, {"quota", true},
 		{"timeout", false}, {"invalid_output", false}, {"body_too_large", false}, {"excluded_model", false},
 	} {
 		t.Run("gateway "+tc.kind, func(t *testing.T) {
@@ -160,6 +160,7 @@ func TestVerifyAuditOutage(t *testing.T) {
 		{"a refusal beside an outage", AuditFailed, []AuditAttempt{out, in(0, "model", false)}, true},
 		{"a paired model passed over beside an outage", AuditFailed, []AuditAttempt{in(0, "skipped", false), out}, true},
 		{"a timeout beside an outage", AuditFailed, []AuditAttempt{in(0, "timeout", false), out}, false},
+		{"a gateway_stalled timeout is an outage", AuditFailed, []AuditAttempt{{Round: 0, Outcome: "timeout", GatewayError: GatewayStalled, Outage: true}}, true},
 		{"an unreadable answer beside an outage", AuditFailed, []AuditAttempt{out, in(0, "unreadable", false)}, false},
 		{"an error beside an outage", AuditFailed, []AuditAttempt{out, in(0, "error", false)}, false},
 		{"refusals only", AuditFailed, []AuditAttempt{in(0, "model", false)}, false},

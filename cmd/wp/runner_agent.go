@@ -51,15 +51,19 @@ func (t *tokenUse) add(o tokenUse) {
 
 // cliDriver is how one CLI is run and its output read.
 type cliDriver struct {
-	args        []string
-	stdin       string
-	keepKeys    bool
-	env         map[string]string
-	line        func(line []byte, out *logSink)
-	finish      func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
-	isStream    bool
-	errLine     func(line []byte) error
-	sessionID   string
+	args      []string
+	stdin     string
+	keepKeys  bool
+	env       map[string]string
+	line      func(line []byte, out *logSink)
+	finish    func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
+	isStream  bool
+	errLine   func(line []byte) error
+	sessionID string
+	// spoke is set once the stream carries the model's own output, which a
+	// CLI's error text never does: a run that did is not a setup failure,
+	// whether or not it reached a result or counted tokens.
+	spoke       bool
 	calls       *callClock
 	close       func()
 	servedModel func() string

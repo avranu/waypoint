@@ -518,8 +518,10 @@ func TestPROverlapStaleReopenAndDiffErrorHandling(t *testing.T) {
 		df := &overlapErrDiffForge{shipForge: be.sg, failDiff: &failDiff}
 		be.s.Forges = df
 
-		nonConflictA := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -1,2 +1,3 @@\n+func a() {}\n"
-		nonConflictB := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -50,2 +50,3 @@\n+func b() {}\n"
+		nonConflictA := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -1,2 +1,3 @@\n+func a() {}\n" +
+			"diff --git a/internal/df2.go b/internal/df2.go\n--- a/internal/df2.go\n+++ b/internal/df2.go\n@@ -1,2 +1,3 @@\n+func a2() {}\n"
+		nonConflictB := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -50,2 +50,3 @@\n+func b() {}\n" +
+			"diff --git a/internal/df2.go b/internal/df2.go\n--- a/internal/df2.go\n+++ b/internal/df2.go\n@@ -50,2 +50,3 @@\n+func b2() {}\n"
 		conflictB := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -1,2 +1,3 @@\n+func conflict() {}\n"
 		setOverlapDiff(be, "264aaa", nonConflictA)
 		setOverlapDiff(be, "265bbb", nonConflictB)
