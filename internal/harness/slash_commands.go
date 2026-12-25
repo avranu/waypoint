@@ -139,6 +139,16 @@ Waypoint's Stop hook progressively discloses deterministic checks (` + "`wp loop
 	},
 }
 
+// SyncCodexSlashFiles installs or removes Codex's non-hook prompt and skill
+// files beside hooksPath without touching hooks.json (so Codex's /hooks trust
+// approval is preserved during background refresh; WP-2795).
+func SyncCodexSlashFiles(hooksPath string, uninstall, dryRun bool) (bool, error) {
+	if hooksPath == "" {
+		return false, nil
+	}
+	return syncManagedFiles(filepath.Dir(hooksPath), codexSlashFiles, uninstall, dryRun)
+}
+
 // syncManagedFiles writes or removes Waypoint-managed slash command / skill
 // files rooted under baseDir without touching user-authored files.
 func syncManagedFiles(baseDir string, files []managedFile, uninstall, dryRun bool) (bool, error) {

@@ -252,6 +252,8 @@ func TestSlashCommandsAcrossEnvelopesAndHarnessPrefixes(t *testing.T) {
 		"<wpc_orchestration_instructions>rules</wpc_orchestration_instructions>\n\n<user_request>\n/wp pr babysit 872 --stop\n</user_request>":                                       {"", "pr", "babysit 872 --stop"},
 		"<command-message>wp</command-message>\n<command-name>/wp</command-name>\n<command-args>btw from xml</command-args>":                                                         {"btw", "btw", "from xml"},
 		"<command-name>/wp</command-name>": {"help", "", ""},
+		// Plain slash commands without an outer envelope preserve literal trailing <runtime_info>.
+		"/wp btw check why T3 adds <runtime_info>foo</runtime_info>": {"btw", "btw", "check why T3 adds <runtime_info>foo</runtime_info>"},
 	}
 	for in, want := range wpCases {
 		cmd, word, rest, ok := parseWpCommand(in)
@@ -279,6 +281,7 @@ func TestSlashCommandsAcrossEnvelopesAndHarnessPrefixes(t *testing.T) {
 		"<wpc_instructions>\nrules\n</wpc_instructions>\n\n<user_request>\n$do WP-2795 focus on hooks\n</user_request><runtime_info>rt</runtime_info>": {"do", "WP-2795 focus on hooks"},
 		"<wpc_orchestration_instructions>rules</wpc_orchestration_instructions>\n\n<user_request>\n/do WP-2795\n</user_request>":                       {"do", "WP-2795"},
 		"<command-message>do</command-message>\n<command-name>/do</command-name>\n<command-args>WP-2795</command-args>":                                {"do", "WP-2795"},
+		"/ralph fix parsing of <runtime_info>foo</runtime_info>":                                                                                       {"ralph", "fix parsing of <runtime_info>foo</runtime_info>"},
 	} {
 		mode, rest, ok := parseLoopSlashCommand(in)
 		if !ok || [2]string{mode, rest} != want {

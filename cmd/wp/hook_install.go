@@ -35,11 +35,6 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		c.refreshHooks()
 		return
 	}
-	// Never silently rewrite hooks for harnesses that require explicit user
-	// trust (e.g. Codex /hooks), as modifying commands would disable them.
-	if adapter.Caps().RequiresHookTrust {
-		return
-	}
 	exe := hookExe()
 	if ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
 		return
@@ -47,10 +42,7 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	name := adapter.Name()
 	wantSchema := adapter.SchemaVersion()
 	due := func(h *hooksInstalled) bool {
-		if h != nil && ephemeralHookExe(h.Exe) {
-			return true
-		}
-		stale := h == nil || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe)
+		stale := h == nil || ephemeralHookExe(h.Exe) || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe)
 		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
 	}
 	if !due(c.state.HarnessHooks[name]) {
@@ -81,27 +73,29 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	if path == "" {
 		return
 	}
+	// Never silently rewrite hook commands for harnesses that require explicit
+	// user trust (e.g. Codex /hooks), as modifying hooks.json disables them.
+	// Still sync Codex's non-hook prompt/skill files when hooks are present so
+	// existing installs receive slash commands without invalidating /hooks trust.
+	if adapter.Caps().RequiresHookTrust {
+		if name == "codex" {
+			dry, err := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true, DryRun: true})
+			if err == nil && dry.Present {
+				_, _ = harness.SyncCodexSlashFiles(path, false, false)
+			}
+		}
+		return
+	}
 	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
 	if err != nil || !res.Present {
 		return
 	}
-	if name == "antigravity" {
-		_, _ = syncAntigravityHookSkills(false, false)
+	if name == "antigravity" && !res.Disabled {
+		if _, err := syncAntigravityHookSkills(false, false); err != nil {
+			return
+		}
 	}
 	c.recordHarnessHooks(name, path, res, exe, false)
-}
-
-func harnessConfigEnvOverridden(name string) bool {
-	switch name {
-	case "antigravity":
-		return os.Getenv("WP_ANTIGRAVITY_HOOKS") != ""
-	case "gemini-cli":
-		return os.Getenv("WP_GEMINI_SETTINGS") != ""
-	case "codex":
-		return os.Getenv("WP_CODEX_HOOKS") != ""
-	default:
-		return false
-	}
 }
 
 func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
@@ -125,7 +119,7 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 		return fmt.Errorf("could not determine hook config path for %s", adapter.Label())
 	}
 	exe := hookExe()
-	if !*uninstall && !*force && !harnessConfigEnvOverridden(adapter.Name()) && ephemeralHookExe(exe) {
+	if !*uninstall && !*force && ephemeralHookExe(exe) {
 		return fmt.Errorf("refusing to install %s hooks pointing at temporary/worktree binary %s (install wp first or pass --force)", adapter.Label(), exe)
 	}
 	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})

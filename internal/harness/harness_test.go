@@ -1160,3 +1160,81 @@ func TestHookCommandExeAndInstalledHookExes(t *testing.T) {
 		t.Fatalf("InstalledHookExes = %#v", got)
 	}
 }
+
+// WP-2795: when ~/.gemini/settings.json or ~/.codex/hooks.json is a symlink
+// into a dotfiles repo, managed slash command / prompt / skill files must be
+// installed beside the original harness config path, not the symlink target.
+func TestGeminiAndCodexSymlinkedConfigInstallsSlashFilesInHarnessDir(t *testing.T) {
+	root := t.TempDir()
+	dotfiles := filepath.Join(root, "dotfiles")
+	geminiDir := filepath.Join(root, ".gemini")
+	codexDir := filepath.Join(root, ".codex")
+	for _, d := range []string{
+		filepath.Join(dotfiles, "gemini"),
+		filepath.Join(dotfiles, "codex"),
+		geminiDir,
+		codexDir,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gemTarget := filepath.Join(dotfiles, "gemini", "settings.json")
+	cdxTarget := filepath.Join(dotfiles, "codex", "hooks.json")
+	if err := os.WriteFile(gemTarget, []byte(`{"theme":"dark"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cdxTarget, []byte(`{}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gemLink := filepath.Join(geminiDir, "settings.json")
+	cdxLink := filepath.Join(codexDir, "hooks.json")
+	if err := os.Symlink(gemTarget, gemLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cdxTarget, cdxLink); err != nil {
+		t.Fatal(err)
+	}
+
+	gem := ByName("gemini-cli")
+	if res, err := gem.Install(gemLink, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil || !res.Changed {
+		t.Fatalf("gemini symlink install = %+v (%v)", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(geminiDir, "commands", "wp.toml")); err != nil {
+		t.Fatalf("expected wp.toml under harness dir %s: %v", geminiDir, err)
+	}
+	if _, err := os.Stat(filepath.Join(dotfiles, "gemini", "commands", "wp.toml")); !os.IsNotExist(err) {
+		t.Fatalf("wp.toml leaked into dotfiles symlink target dir")
+	}
+	if dry, err := gem.Install(gemLink, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true}); err != nil || dry.Changed {
+		t.Fatalf("gemini dry-run after install = %+v (%v), want Changed=false", dry, err)
+	}
+	if res, err := gem.Install(gemLink, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true}); err != nil || !res.Changed {
+		t.Fatalf("gemini symlink uninstall = %+v (%v)", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(geminiDir, "commands", "wp.toml")); !os.IsNotExist(err) {
+		t.Fatalf("expected wp.toml removed from harness dir on uninstall")
+	}
+
+	cdx := ByName("codex")
+	if res, err := cdx.Install(cdxLink, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil || !res.Changed {
+		t.Fatalf("codex symlink install = %+v (%v)", res, err)
+	}
+	for _, rel := range []string{filepath.Join("prompts", "wp.md"), filepath.Join("skills", "do", "SKILL.md")} {
+		if _, err := os.Stat(filepath.Join(codexDir, rel)); err != nil {
+			t.Fatalf("expected %s under harness dir %s: %v", rel, codexDir, err)
+		}
+		if _, err := os.Stat(filepath.Join(dotfiles, "codex", rel)); !os.IsNotExist(err) {
+			t.Fatalf("%s leaked into dotfiles symlink target dir", rel)
+		}
+	}
+	if dry, err := cdx.Install(cdxLink, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true}); err != nil || dry.Changed {
+		t.Fatalf("codex dry-run after install = %+v (%v), want Changed=false", dry, err)
+	}
+	if res, err := cdx.Install(cdxLink, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true}); err != nil || !res.Changed {
+		t.Fatalf("codex symlink uninstall = %+v (%v)", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(codexDir, "prompts", "wp.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected prompts/wp.md removed from harness dir on uninstall")
+	}
+}

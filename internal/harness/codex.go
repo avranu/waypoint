@@ -116,7 +116,7 @@ func (codexAdapter) Install(path string, opts InstallOpts) (InstallResult, error
 	if err != nil || (opts.OnlyIfInstalled && !res.Present) {
 		return res, err
 	}
-	ch, err := syncManagedFiles(filepath.Dir(res.Path), codexSlashFiles, opts.Uninstall, opts.DryRun)
+	ch, err := syncManagedFiles(filepath.Dir(path), codexSlashFiles, opts.Uninstall, opts.DryRun)
 	if err != nil {
 		return res, err
 	}

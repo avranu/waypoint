@@ -253,7 +253,7 @@ func (geminiAdapter) Install(path string, opts InstallOpts) (InstallResult, erro
 	if err != nil || (opts.OnlyIfInstalled && !res.Present) {
 		return res, err
 	}
-	ch, err := syncManagedFiles(filepath.Dir(res.Path), geminiSlashFiles, opts.Uninstall, opts.DryRun)
+	ch, err := syncManagedFiles(filepath.Dir(path), geminiSlashFiles, opts.Uninstall, opts.DryRun)
 	if err != nil {
 		return res, err
 	}

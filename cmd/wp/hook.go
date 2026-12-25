@@ -318,7 +318,7 @@ func hookClaude(c *cli, args []string) error {
 		return err
 	}
 	exe := hookExe()
-	if !*uninstall && !*force && os.Getenv("WP_CLAUDE_SETTINGS") == "" && ephemeralHookExe(exe) {
+	if !*uninstall && !*force && ephemeralHookExe(exe) {
 		return fmt.Errorf("refusing to install Claude Code hooks pointing at temporary/worktree binary %s (install wp first or pass --force)", exe)
 	}
 	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, noPrompts: *noPrompts, uninstall: *uninstall})
@@ -461,6 +461,7 @@ func ephemeralHookExe(exe string) bool {
 			"/private/tmp/",
 			"/private/var/tmp/",
 			"/var/folders/",
+			"/private/var/folders/",
 		} {
 			if strings.HasPrefix(lower, pref) {
 				return true
@@ -470,6 +471,12 @@ func ephemeralHookExe(exe string) bool {
 			td = strings.TrimSpace(td)
 			if td == "" {
 				continue
+			}
+			if resolved, err := filepath.EvalSymlinks(td); err == nil && resolved != td {
+				tdSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(resolved)), "/"))
+				if tdSlash != "" && (lower == tdSlash || strings.HasPrefix(lower, tdSlash+"/")) {
+					return true
+				}
 			}
 			tdSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(td)), "/"))
 			if tdSlash != "" && (lower == tdSlash || strings.HasPrefix(lower, tdSlash+"/")) {
@@ -732,10 +739,7 @@ func (c *cli) refreshHooks() {
 		return
 	}
 	due := func(h *hooksInstalled) bool {
-		if h != nil && ephemeralHookExe(h.Exe) {
-			return true
-		}
-		stale := h == nil || h.Schema < hookSchema || h.Schema == hookSchema && h.Exe != exe
+		stale := h == nil || ephemeralHookExe(h.Exe) || h.Schema < hookSchema || h.Schema == hookSchema && h.Exe != exe
 		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
 	}
 	if !due(c.state.Hooks) {

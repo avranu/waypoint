@@ -53,22 +53,36 @@ func wpServerCommand(cmd string) bool {
 // ordinary text can never trigger a slash command (WP-2795).
 func unwrapHookPrompt(prompt string) string {
 	p := strings.TrimSpace(core.UnwrapPasted(prompt))
+	inEnvelope := false
 	if inner, ok := unwrapExactTag(p, "USER_REQUEST"); ok {
 		p = strings.TrimSpace(inner)
+		inEnvelope = true
 	}
-	if prefix, ok := stripTrailingExactTag(p, "runtime_info"); ok {
-		p = strings.TrimSpace(prefix)
+	// Strip a trailing <runtime_info> only when an outer T3/WPC/Antigravity
+	// envelope is present, so a plain `/wp btw ... <runtime_info>...</runtime_info>`
+	// or `/ralph ... <runtime_info>...</runtime_info>` keeps its literal text.
+	candidate := p
+	strippedRuntime := false
+	if prefix, ok := stripTrailingExactTag(candidate, "runtime_info"); ok {
+		candidate = strings.TrimSpace(prefix)
+		strippedRuntime = true
 	}
+	unwrappedRequest := false
 	for _, instrTag := range []string{"t3_code_instructions", "wpc_instructions", "wpc_orchestration_instructions"} {
-		if rest, ok := stripLeadingExactTag(p, instrTag); ok {
+		if rest, ok := stripLeadingExactTag(candidate, instrTag); ok {
 			if inner, ok := unwrapExactTag(strings.TrimSpace(rest), "user_request"); ok {
 				p = strings.TrimSpace(core.UnwrapPasted(inner))
+				unwrappedRequest = true
 			}
 			break
 		}
 	}
-	if inner, ok := unwrapExactTag(p, "user_request"); ok {
-		p = strings.TrimSpace(core.UnwrapPasted(inner))
+	if !unwrappedRequest {
+		if inner, ok := unwrapExactTag(candidate, "user_request"); ok {
+			p = strings.TrimSpace(core.UnwrapPasted(inner))
+		} else if inEnvelope && strippedRuntime {
+			p = candidate
+		}
 	}
 	if cmd, ok := unwrapClaudeCommandXML(p); ok {
 		return cmd
