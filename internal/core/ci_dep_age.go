@@ -238,6 +238,18 @@ func (s *Service) waitForDepAge(ctx context.Context, b *Babysit, pr *PullRequest
 			// Re-run settled and still failed; hand off to normal babysitting.
 			return false
 		}
+		base := cmp(pr.BaseRef, "its base")
+		switch s.syncBranchBeforeRerun(ctx, b, pr, true) {
+		case syncUpdated:
+			s.setState(ctx, b, pr, BabysitWatching, checksWait+" after merging "+base+" into it")
+			return true
+		case syncLanded:
+			s.setState(ctx, b, pr, BabysitWatching, "its work is already on "+base+"; finishing it")
+			return true
+		case syncConflict:
+			s.dropLineForConflict(ctx, b, pr)
+			return true
+		}
 		if s.retryHeadChecks(ctx, pr) {
 			s.saveDepAgeRerun(ctx, b, depAgeRerun{SHA: pr.HeadSHA, At: s.nowMS()})
 			s.setState(ctx, b, pr, BabysitResting, fmt.Sprintf("%s%s) opened: %s", depAgeRerunPrefix, detail, joinAnd(checks)))

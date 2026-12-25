@@ -20,9 +20,12 @@ var errOnBranch = errors.New("the branch already has the round's changes")
 // refusal for another reason, and a rebase that conflicts, are returned as
 // they are. Protected files are checked again on the new range: a file the
 // round never changed isn't the agent's to change.
-func (p *runnerProc) pushMoved(ctx context.Context, run *jobRun, work string, env []string, in agentJob, baseSHA string, files []string, result map[string]any, pushErr error) error {
+func (p *runnerProc) pushMoved(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, baseSHA, rebaseFrom string, files []string, result map[string]any, pushErr error) error {
 	if !strings.Contains(pushErr.Error(), "[rejected]") {
 		return pushErr
+	}
+	if rebaseFrom == "" {
+		rebaseFrom = baseSHA
 	}
 	ref := "refs/heads/" + in.Branch
 	remote := "refs/remotes/origin/" + in.Branch
@@ -34,7 +37,7 @@ func (p *runnerProc) pushMoved(ctx context.Context, run *jobRun, work string, en
 		return pushErr
 	}
 	fmt.Fprintf(run.out, "%s moved while the round ran; rebasing its commits onto %s\n", in.Branch, tip[:min(len(tip), 12)])
-	if _, err := p.gitIn(ctx, work, nil, env, append(p.gitIdentity(ctx, work), "rebase", "--quiet", "--onto", tip, baseSHA)...); err != nil {
+	if _, err := p.gitIn(ctx, work, nil, env, append(p.gitIdentity(ctx, work), "rebase", "--quiet", "--onto", tip, rebaseFrom)...); err != nil {
 		_, _ = p.gitIn(ctx, work, nil, env, "rebase", "--abort")
 		return fmt.Errorf("%s moved while the round ran and its commits don't rebase onto the new tip: %v", in.Branch, err)
 	}
@@ -60,6 +63,17 @@ func (p *runnerProc) pushMoved(ctx context.Context, run *jobRun, work string, en
 	added := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return slices.Contains(files, n) })
 	if bad := protectedFiles(in.ProtectPaths, added); len(bad) > 0 {
 		return fmt.Errorf("%s moved while the round ran, and its commits now change protected files (%s), so nothing was pushed", in.Branch, strings.Join(bad, ", "))
+	}
+	if in.MergeTarget && in.Target != "" && in.Target != in.Branch && bare != "" {
+		if head, herr := p.git(ctx, work, "rev-parse", "HEAD"); herr == nil && head != "" {
+			if merged := p.mergeTargetCleanly(ctx, run, bare, work, env, in, head); merged != nil {
+				commits = append(commits, merged.mergeSHA)
+				result["pre_round_merged"] = merged.targetSHA
+				if mnames, merr := p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", tip+"..HEAD"); merr == nil {
+					names = mnames
+				}
+			}
+		}
 	}
 	if _, err := p.gitIn(ctx, work, nil, env, "push", "origin", ref+":"+ref); err != nil {
 		return err

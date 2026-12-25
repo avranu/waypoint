@@ -328,6 +328,90 @@ func (s *Service) updateIfBehindThen(ctx context.Context, pr *PullRequest, befor
 	return upUpdated
 }
 
+// Outcomes of syncing a PR branch with its base before triggering a CI re-run.
+const (
+	syncSkip = iota
+	syncUpdated
+	syncLanded
+	syncConflict
+)
+
+// syncBranchBeforeRerun merges pr's base branch (main or a stacked parent PR's
+// branch) into pr before re-running CI on a stale head, so the new CI run tests
+// up-to-date code instead of burning runners on a head that will immediately
+// need another run once base is merged. It never mutates outside PRs, forks,
+// PRs inside a live merge-line candidate, or PRs with a live session, overlap
+// apply, or active held protected-file edit.
+//
+// When forceOnDraft is false (partial single-job flake or runner-fault
+// retries), Waypoint-managed drafts targeting a stackable speculative-candidate
+// line keep their cheap partial retry because the merge line tests them on a
+// fresh candidate merged with base anyway; open PRs, non-candidate branches,
+// and PRs stacked on another open PR sync eagerly.
+func (s *Service) syncBranchBeforeRerun(ctx context.Context, b *Babysit, pr *PullRequest, forceOnDraft bool) int {
+	if pr == nil || pr.Outside || (pr.State != "open" && pr.State != "draft") {
+		return syncSkip
+	}
+	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
+		return syncSkip
+	}
+	if _, ok := s.Forges.(ForgeUpToDate); !ok {
+		return syncSkip
+	}
+	if s.inCandidate(ctx, pr.ID) {
+		return syncSkip
+	}
+	if b != nil {
+		if _, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+			return syncSkip
+		}
+		if hasActiveHeldEdit(b, pr.HeadSHA) {
+			return syncSkip
+		}
+	}
+	if active, _ := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
+		return syncSkip
+	}
+	if !forceOnDraft && pr.State == "draft" && pr.WipAuto {
+		if f, err := s.forgeByID(ctx, pr.ForgeID); err == nil {
+			parent, perr := s.stackParent(ctx, s.db.R, pr)
+			if perr != nil {
+				if readFault(perr) {
+					s.log.WarnContext(ctx, "read stack parent before syncing branch for rerun", "pr", pr.ID, "err", perr)
+				}
+				return syncSkip
+			}
+			stackedOnOpen := parent != nil && (parent.State == "open" || parent.State == "draft")
+			if !stackedOnOpen {
+				if style, ok := s.stacksOn(ctx, f, pr); ok && s.lineCandidatesOn(ctx, lineOf(pr)) && !s.lineFallback(ctx, lineOf(pr)) && s.stackable(ctx, pr, style) {
+					return syncSkip
+				}
+			}
+		}
+	}
+	switch s.updateIfBehind(ctx, pr) {
+	case upUpdated, upWaiting:
+		return syncUpdated
+	case upLanded:
+		return syncLanded
+	case upConflict:
+		return syncConflict
+	default:
+		return syncSkip
+	}
+}
+
+// dropLineForConflict leaves the merge line if queued and starts a conflict
+// resolution round so a behind/conflicting PR doesn't waste CI re-runs.
+func (s *Service) dropLineForConflict(ctx context.Context, b *Babysit, pr *PullRequest) {
+	if pr.QueuedAt != nil {
+		s.leaveQueueWhy(ctx, pr, reasonConflict(pr.BaseRef)+"; a round resolves it")
+		pr.QueuedAt = nil
+		s.nudgeLine(ctx, pr)
+	}
+	s.babysitRound(ctx, b, pr, nil, true, nil, nil)
+}
+
 // updateConflicted: Waypoint's update of pr's branch to its base was refused
 // for conflicts on its current head. The forge's own mergeable flag can still
 // say yes then (Forgejo hasn't re-tested it against the moved base), and a

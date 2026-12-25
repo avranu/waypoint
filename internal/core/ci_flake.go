@@ -107,6 +107,21 @@ func (s *Service) rerunForFlake(ctx context.Context, b *Babysit, pr *PullRequest
 		return false
 	}
 	resting := restingOn(b, pr)
+	base := cmp(pr.BaseRef, "its base")
+	switch s.syncBranchBeforeRerun(ctx, b, pr, false) {
+	case syncUpdated:
+		s.flakeState(ctx, b, pr, checksWait+" after merging "+base+" into it")
+		return true
+	case syncLanded:
+		s.flakeState(ctx, b, pr, "its work is already on "+base+"; finishing it")
+		return true
+	case syncConflict:
+		if !resting {
+			s.dropLineForConflict(ctx, b, pr)
+			return true
+		}
+		return false
+	}
 	checks, err := s.flakeChecks(ctx, pr)
 	if err != nil {
 		s.log.WarnContext(ctx, "read the failed checks before a flake re-run", "pr", pr.ID, "err", err)

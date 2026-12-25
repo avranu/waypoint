@@ -1,0 +1,442 @@
+package core
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// openMainPR opens bsPR with BaseRef="main" so fake GetPR refreshes during
+// sync steps keep pr.BaseRef populated.
+func openMainPR(be *bsEnv) *PullRequest {
+	be.t.Helper()
+	fp := bsPR
+	fp.BaseRef = "main"
+	be.pullHook("opened", fp)
+	be.s.Wait()
+	be.drain()
+	return be.pr(fp.Number)
+}
+
+// A PR waiting on a dependency-age gate that falls behind its base while
+// waiting merges its base branch once the gate opens instead of re-running CI
+// on the stale commit; if the base update conflicts, it launches a conflict
+// resolution round instead of burning CI.
+func TestSyncBeforeRerun_DepAgeGateUpdatesBehindBranch(t *testing.T) {
+	t.Run("clean update replaces stale RetryChecks", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.setClock(time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC))
+		be.runnerOnline()
+		pr := openMainPR(be)
+		be.start(pr)
+		const head = "7777777aaaa"
+		be.sg.logs["ci / test"] = sampleDepAgeLog
+		be.ci(head, CheckFailed)
+		if b := be.babysit(); b.State != BabysitResting {
+			t.Fatalf("expected BabysitResting, got %s (%q)", b.State, b.Wait)
+		}
+
+		// Base moved ahead while waiting for the dep-age gate.
+		be.sg.behind = map[string]bool{head: true}
+		be.setClock(time.Date(2026, 12, 1, 14, 31, 5, 0, time.UTC))
+		be.step()
+
+		if be.sg.updated() != 1 {
+			b := be.babysit()
+			t.Fatalf("expected UpdateBranch to sync stale branch before rerun, updates=%d retries=%v state=%q wait=%q", be.sg.updated(), be.retries(), b.State, b.Wait)
+		}
+		if len(be.retries()) != 0 {
+			t.Fatalf("expected no RetryChecks on stale head after UpdateBranch, retries=%v", be.retries())
+		}
+		if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, "after merging main into it") {
+			t.Fatalf("unexpected state after dep-age sync: %s (%q)", b.State, b.Wait)
+		}
+	})
+
+	t.Run("conflict launches conflict round instead of RetryChecks", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.setClock(time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC))
+		be.runnerOnline()
+		pr := openMainPR(be)
+		be.start(pr)
+		const head = "7777777aaaa"
+		be.sg.logs["ci / test"] = sampleDepAgeLog
+		be.ci(head, CheckFailed)
+
+		be.sg.behind = map[string]bool{head: true}
+		be.sg.updateErr = &forgeAPIError{method: "POST", path: "/repos/me/app/pulls/7/update", status: 409, body: "merge conflict"}
+		be.setClock(time.Date(2026, 12, 1, 14, 31, 5, 0, time.UTC))
+		be.runnerOnline()
+		be.step()
+
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected UpdateBranch attempt, updates=%d", be.sg.updated())
+		}
+		if len(be.retries()) != 0 {
+			t.Fatalf("expected no RetryChecks on conflicting head, retries=%v", be.retries())
+		}
+		if len(be.jobs()) != 1 {
+			t.Fatalf("expected conflict-resolution round, jobs=%d state=%q wait=%q", len(be.jobs()), be.babysit().State, be.babysit().Wait)
+		}
+	})
+}
+
+// A rested PR whose rest ends while behind its base merges base cleanly before
+// re-running CI instead of re-running its stale parked checks; on conflict the
+// rest lifts into a conflict-resolution round.
+func TestSyncBeforeRerun_RestedChecksUpdatesBehindBranchAndHandlesConflict(t *testing.T) {
+	setupRest := func(t *testing.T) (*bsEnv, *PullRequest, time.Time) {
+		t.Helper()
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		be.setClock(now)
+		be.runnerOnline()
+		pr := openMainPR(be)
+		be.start(pr)
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckFailed, URL: "https://ci.example.com/run/1"})
+		be.poll()
+		be.s.Wait()
+		// Clear any round job started during setup so the PR is purely resting.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done' WHERE source = 'babysit'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = NULL WHERE pr_id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		b.JobID = 0
+		b.Rounds = []BabysitRound{{
+			N:            1,
+			SHA:          pr.HeadSHA,
+			Assessor:     true,
+			Parked:       "waiting on upstream",
+			ParkedChecks: []string{"ci / test"},
+			RestedAt:     now,
+			RestUntil:    now.Add(restFirst),
+		}}
+		be.s.saveRounds(be.ctx, b)
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		return be, pr, now
+	}
+
+	t.Run("clean update replaces RetryChecks when rest ends", func(t *testing.T) {
+		be, pr, now := setupRest(t)
+		retriesBefore := len(be.retries())
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+		be.setClock(now.Add(restFirst + time.Minute))
+		be.runnerOnline()
+		be.step()
+
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected UpdateBranch when rest ended behind base, updates=%d", be.sg.updated())
+		}
+		if len(be.retries()) != retriesBefore {
+			t.Fatalf("expected no new RetryChecks on stale head, before=%d after=%v", retriesBefore, be.retries())
+		}
+	})
+
+	t.Run("conflict lifts rest into conflict round", func(t *testing.T) {
+		be, pr, now := setupRest(t)
+		retriesBefore := len(be.retries())
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+		be.sg.updateErr = &forgeAPIError{method: "POST", path: "/repos/me/app/pulls/7/update", status: 409, body: "merge conflict"}
+		be.setClock(now.Add(restFirst + time.Minute))
+		be.runnerOnline()
+		be.step()
+
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected UpdateBranch attempt, updates=%d", be.sg.updated())
+		}
+		if len(be.retries()) != retriesBefore {
+			t.Fatalf("expected no new RetryChecks on conflicting head, before=%d after=%v", retriesBefore, be.retries())
+		}
+		if len(be.jobs()) != 1 {
+			t.Fatalf("expected round launched after conflict lifted rest, jobs=%d state=%q wait=%q", len(be.jobs()), be.babysit().State, be.babysit().Wait)
+		}
+	})
+}
+
+// Cancelled-only checks on a head behind base sync base instead of re-running
+// the stale commit's cancelled jobs.
+func TestSyncBeforeRerun_CancelledChecksUpdatesBehindBranch(t *testing.T) {
+	be := newBabysitEnv(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	be.runnerOnline()
+	pr := openMainPR(be)
+	be.start(pr)
+	be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test (pull_request)", State: CheckFailed, Description: "cancelled"})
+	be.poll()
+	be.s.Wait()
+	be.step()
+
+	// Wait past faultRerunSettle with base having moved ahead.
+	be.sg.behind = map[string]bool{pr.HeadSHA: true}
+	be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+	be.step()
+
+	if be.sg.updated() != 1 {
+		t.Fatalf("expected UpdateBranch before re-running cancelled checks, updates=%d", be.sg.updated())
+	}
+	if len(be.retries()) != 0 {
+		t.Fatalf("expected no RetryChecks after UpdateBranch, retries=%v", be.retries())
+	}
+	if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, "after merging main into it") {
+		t.Fatalf("unexpected state: %s (%q)", b.State, b.Wait)
+	}
+}
+
+// Partial retries (flake and runner fault) sync open PRs and stacked drafts
+// targeting an open parent PR, while preserving cheap partial retries for
+// stackable WipAuto drafts targeting a speculative-candidate line and never
+// updating forks, outside PRs, or PRs inside a live candidate.
+func TestSyncBeforeRerun_FlakeAndFaultRespectScopeAndGuards(t *testing.T) {
+	t.Run("open PR behind base syncs instead of flake RetryChecks", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+		be.ci(pr.HeadSHA, CheckFailed)
+
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected open PR behind base to update branch before flake rerun, updates=%d", be.sg.updated())
+		}
+		if len(be.retries()) != 0 {
+			t.Fatalf("expected no RetryChecks on stale open PR, retries=%v", be.retries())
+		}
+	})
+
+	t.Run("stacked WipAuto draft behind open parent PR syncs instead of flake RetryChecks", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.pullHook("opened", ForgePR{
+			Number: 10, State: "open", Title: "Parent PR", HeadRef: "stack-parent", BaseRef: "main",
+			HeadSHA: "aaaa1111aaaa", Author: "robin", URL: "https://forge.example.com/me/app/pulls/10",
+		})
+		se.s.Wait()
+		se.pullHook("opened", ForgePR{
+			Number: 11, State: "draft", Title: "WIP: Child PR", HeadRef: "stack-child", BaseRef: "stack-parent",
+			HeadSHA: "bbbb2222bbbb", Author: "robin", URL: "https://forge.example.com/me/app/pulls/11",
+		})
+		se.s.Wait()
+		child := se.pr(11)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET wip_auto = 1 WHERE id = ?`, child.ID); err != nil {
+			t.Fatal(err)
+		}
+		child = se.pr(11)
+		se.start(child)
+		se.sg.behind = map[string]bool{child.HeadSHA: true}
+		se.sg.setChecks(child.HeadSHA, CommitCheck{Name: "ci / test (pull_request)", State: CheckFailed})
+		se.poll()
+		se.s.Wait()
+
+		if se.sg.updated() != 1 {
+			t.Fatalf("expected stacked draft PR behind moved open parent to update branch, updates=%d", se.sg.updated())
+		}
+		if len(se.retries()) != 0 {
+			t.Fatalf("expected no RetryChecks on stale stacked draft PR, retries=%v", se.retries())
+		}
+	})
+
+	t.Run("stackable WipAuto draft targeting main keeps cheap 1-job flake RetryChecks", func(t *testing.T) {
+		se := newStackEnv(t)
+		draft := se.pr(7)
+		se.sg.behind = map[string]bool{draft.HeadSHA: true}
+		se.sg.setChecks(draft.HeadSHA, CommitCheck{Name: "ci / test (pull_request)", State: CheckFailed})
+		se.poll()
+		se.s.Wait()
+
+		if se.sg.updated() != 0 {
+			t.Fatalf("expected stackable WipAuto draft targeting main to keep cheap partial retry, updates=%d", se.sg.updated())
+		}
+		if len(se.retries()) != 1 {
+			t.Fatalf("expected 1 RetryChecks for stackable draft flake, retries=%v", se.retries())
+		}
+	})
+
+	t.Run("fork PR and outside PR never call UpdateBranch", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		forkPR := *pr
+		forkPR.headRepo = "stranger/app"
+		if got := be.s.syncBranchBeforeRerun(be.ctx, nil, &forkPR, true); got != syncSkip {
+			t.Fatalf("fork PR sync = %d, want syncSkip", got)
+		}
+
+		outsidePR := *pr
+		outsidePR.Outside = true
+		if got := be.s.syncBranchBeforeRerun(be.ctx, nil, &outsidePR, true); got != syncSkip {
+			t.Fatalf("outside PR sync = %d, want syncSkip", got)
+		}
+
+		if be.sg.updated() != 0 {
+			t.Fatalf("expected 0 UpdateBranch calls for fork/outside PRs, got %d", be.sg.updated())
+		}
+	})
+
+	t.Run("open PR behind base syncs instead of runner-fault RetryChecks", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		be.setClock(now)
+		be.runnerOnline()
+		pr := openMainPR(be)
+		be.start(pr)
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+		be.sg.logs["ci / test"] = "failed to write: no space left on device\n"
+		be.ci(pr.HeadSHA, CheckFailed)
+		// Wait past faultRerunAfter so rerunRunnerFaults attempts the retry.
+		be.setClock(be.clockNow().Add(faultRerunAfter + time.Minute))
+		be.step()
+
+		if be.sg.updated() != 1 {
+			b := be.babysit()
+			t.Fatalf("expected open PR behind base to update branch instead of runner-fault RetryChecks, updates=%d retries=%v state=%q wait=%q", be.sg.updated(), be.retries(), b.State, b.Wait)
+		}
+		if len(be.retries()) != 0 {
+			t.Fatalf("expected no RetryChecks on stale head, retries=%v", be.retries())
+		}
+	})
+}
+
+// An open non-WipAuto PR already at place 1 on base tip with passing full CI
+// merges directly instead of launching a redundant speculative candidate.
+func TestLineFrontFacts_OpenNonWipAutoOnTipMergesWithoutRedundantCandidate(t *testing.T) {
+	se := newStackEnv(t)
+	// Remove the draft fixtures #7/#8/#9 from the line so #10 is at place 1.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET armed_at = NULL, queued_at = NULL WHERE number IN (7, 8, 9)`); err != nil {
+		t.Fatal(err)
+	}
+	const head10 = "aaaa1010aaaa"
+	se.pullHook("opened", ForgePR{
+		Number: 10, State: "open", Title: "Ready PR", HeadRef: "ready-pr", BaseRef: "main",
+		HeadSHA: head10, Author: "robin", URL: "https://forge.example.com/me/app/pulls/10",
+	})
+	se.s.Wait()
+	pr10 := se.pr(10)
+	se.sg.setChecks(head10, CommitCheck{ID: 10, Name: "ci / backend (pull_request)", State: CheckSuccess})
+	se.poll()
+	se.s.Wait()
+	// Arm #10 and place it in the line at place 1 while already on main's tip.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = ?, queued_at = ? WHERE id = ?`,
+		se.s.nowMS(), se.admin.User.ID, se.s.nowMS(), pr10.ID); err != nil {
+		t.Fatal(err)
+	}
+	se.sg.behind = map[string]bool{} // already on main's tip!
+
+	se.s.lineChanged(se.ctx, lineRef{forge: pr10.ForgeID, repo: pr10.Repo, base: "main"})
+	se.s.Wait()
+
+	if len(se.made) != 0 {
+		t.Fatalf("expected 0 redundant speculative candidates for on-tip open PR, made=%v", se.madeHeads())
+	}
+	if m := se.sg.merged(); len(m) != 1 || m[0].HeadSHA != head10 {
+		t.Fatalf("expected direct merge of on-tip open PR without candidate, merges=%+v", m)
+	}
+}
+
+// In branch-mode updates, readyForUpdate promotes a WipAuto draft before calling
+// UpdateBranch. When UpdateBranch conflicts, lineUpdateAct must revert the PR
+// back to draft and cancel the wasted full-tier CI run on the old head; when
+// UpdateBranch succeeds, it cancels any superseded pre-update CI run on oldHead.
+func TestLineUpdateAct_RollsBackDraftAndCancelsRunsOnConflictAndUpdate(t *testing.T) {
+	setupBranchFront := func(t *testing.T, updateErr error) (*stackEnv, *PullRequest) {
+		t.Helper()
+		se := newStackEnv(t)
+		// Force branch mode by using a draft-first workflow without wp-queue/** candidates.
+		se.sg.files[".forgejo/workflows/ci.yml"] = ciOnEdit
+		se.sg.behind = map[string]bool{head7s: true}
+		se.sg.updateErr = updateErr
+		se.draftGreen(head7s, 5)
+		se.step()
+		return se, se.pr(7)
+	}
+
+	t.Run("conflict reverts draft and cancels old head runs", func(t *testing.T) {
+		se, _ := setupBranchFront(t, &forgeAPIError{method: "POST", path: "/repos/me/app/pulls/7/update", status: 409, body: "merge conflict"})
+
+		se.line()
+
+		cur := se.pr(7)
+		if cur.State != "draft" || cur.ReadyAt != nil {
+			t.Fatalf("expected WipAuto draft reverted after 409 conflict, got state=%q readyAt=%v", cur.State, cur.ReadyAt)
+		}
+		se.sg.sm.Lock()
+		cancelled := slices.Clone(se.sg.cancelled)
+		se.sg.sm.Unlock()
+		if !slices.Contains(cancelled, head7s) {
+			t.Fatalf("expected CancelRunsAt on conflicted old head %s, cancelled=%v", head7s, cancelled)
+		}
+	})
+
+	t.Run("clean update cancels superseded old head runs", func(t *testing.T) {
+		se, _ := setupBranchFront(t, nil)
+
+		se.line()
+
+		if se.sg.updated() != 1 {
+			t.Fatalf("expected UpdateBranch call, updates=%d", se.sg.updated())
+		}
+		se.sg.sm.Lock()
+		cancelled := slices.Clone(se.sg.cancelled)
+		se.sg.sm.Unlock()
+		if !slices.Contains(cancelled, head7s) {
+			t.Fatalf("expected CancelRunsAt on superseded old head %s after branch update, cancelled=%v", head7s, cancelled)
+		}
+	})
+}
+
+// Unarmed readyCatchUp updates defer while the forge's CI runner pool is
+// saturated so unarmed PRs do not starve armed PRs in the merge queue.
+func TestReadyCatchUp_DefersWhenPoolSaturated(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	be.disarm(pr.Number)
+	be.sg.behind = map[string]bool{pr.HeadSHA: true}
+	// Mark the forge's CI pool saturated before CI settles so readyCatchUp defers.
+	be.s.poolSat.Store(pr.ForgeID, poolVerdict{saturated: true, at: be.s.now()})
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.step()
+	if be.sg.updated() != 0 {
+		t.Fatalf("expected readyCatchUp to defer while pool is saturated, updates=%d", be.sg.updated())
+	}
+
+	// Clear saturation: unarmed catch-up proceeds normally.
+	be.s.poolSat.Store(pr.ForgeID, poolVerdict{saturated: false, at: be.s.now()})
+	be.step()
+	if be.sg.updated() != 1 {
+		t.Fatalf("expected readyCatchUp to update once pool is no longer saturated, updates=%d", be.sg.updated())
+	}
+}
+
+// PreflightShip returns existing_base when the branch already has an open PR
+// so wp ship merges the right target (including stacked parent PR branches).
+func TestPreflightShip_ReturnsExistingBase(t *testing.T) {
+	se := newStackEnv(t)
+	se.pullHook("opened", ForgePR{
+		Number: 20, State: "open", Title: "Parent", HeadRef: "stack-parent", BaseRef: "main",
+		HeadSHA: "aaaa1111aaaa", Author: "robin", URL: "https://forge.example.com/me/app/pulls/20",
+	})
+	se.pullHook("opened", ForgePR{
+		Number: 21, State: "open", Title: "Child", HeadRef: "stack-child", BaseRef: "stack-parent",
+		HeadSHA: "bbbb2222bbbb", Author: "robin", URL: "https://forge.example.com/me/app/pulls/21",
+	})
+	se.s.Wait()
+
+	rep, err := se.s.PreflightShip(se.ctx, se.admin, PreflightShipInput{
+		Project: se.p.Key,
+		Repo:    "me/app",
+		Head:    "stack-child",
+		HeadSHA: "bbbb2222bbbb",
+	})
+	if err != nil {
+		t.Fatalf("PreflightShip error: %v", err)
+	}
+	if rep.ExistingBase != "stack-parent" {
+		t.Fatalf("ExistingBase = %q, want %q", rep.ExistingBase, "stack-parent")
+	}
+}

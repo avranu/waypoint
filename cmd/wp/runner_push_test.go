@@ -172,3 +172,80 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 		t.Fatalf("remote branch %q rclone.txt = %q", branch, got)
 	}
 }
+
+// A round with MergeTarget enabled merges clean base updates before the agent
+// runs and pushes both the base merge and the agent's commit; when the remote
+// branch moves while the round runs, pushMoved rebases only the agent's own
+// commits onto the new tip without duplicating or failing on the merge commit.
+func TestRoundPreRoundCleanBaseMergeAndMovedBranchRebase(t *testing.T) {
+	t.Run("merges clean base before agent runs and pushes updated branch", func(t *testing.T) {
+		fakeCLI(t, "claude", `#!/bin/sh
+cat > /dev/null
+test -f from-main.txt || exit 42
+echo "agent fix" > fix.txt
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`)
+		remote := newGitRepo(t)
+		gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+		defBranch := gitOut(t, remote, "symbolic-ref", "--short", "HEAD")
+		gitOut(t, remote, "branch", "feat")
+		if err := os.WriteFile(filepath.Join(remote, "from-main.txt"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "main moved ahead")
+		mainTip := gitOut(t, remote, "rev-parse", defBranch)
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		o := p.execAgent(context.Background(), run, "agent", agentJob{
+			CLI: "claude", Prompt: "Fix it.", Repo: remote,
+			Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true,
+			Push: true, CommitMessage: "Apply fix",
+		})
+		if o.State != "done" {
+			t.Fatalf("outcome = %+v\n%s", o, run.out.text())
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["pushed"] != true || res["pre_round_merged"] != mainTip {
+			t.Fatalf("result = %v, want pushed=true pre_round_merged=%s", res, mainTip)
+		}
+		if own, _ := res["own_files"].([]string); !slices.Equal(own, []string{"fix.txt"}) {
+			t.Errorf("own_files = %v, want [fix.txt] (base merge must not inflate footprint)", own)
+		}
+		if gitOut(t, remote, "merge-base", mainTip, "feat") != mainTip {
+			t.Fatalf("pushed feat does not include mainTip %s", mainTip)
+		}
+	})
+
+	t.Run("rebases only agent commits when remote branch moves during round", func(t *testing.T) {
+		p, remote, job := movedBranchJob(t, "other.txt", "theirs")
+		defBranch := gitOut(t, remote, "symbolic-ref", "--short", "HEAD")
+		if err := os.WriteFile(filepath.Join(remote, "from-main.txt"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "main moved ahead")
+		mainTip := gitOut(t, remote, "rev-parse", defBranch)
+		job.Target = defBranch
+		job.MergeTarget = true
+
+		run := newRun(time.Minute)
+		o := p.execAgent(context.Background(), run, "agent", job)
+		if o.State != "done" {
+			t.Fatalf("outcome = %+v\n%s", o, run.out.text())
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["pushed"] != true || res["rebased"] != true {
+			t.Fatalf("result = %v", res)
+		}
+		for _, f := range []string{"made-by-claude.txt", "other.txt", "from-main.txt"} {
+			if gitOut(t, remote, "cat-file", "-t", "feat:"+f) != "blob" {
+				t.Errorf("%s missing on remote feat", f)
+			}
+		}
+		if gitOut(t, remote, "merge-base", mainTip, "feat") != mainTip {
+			t.Fatalf("rebased feat does not include mainTip %s", mainTip)
+		}
+	})
+}

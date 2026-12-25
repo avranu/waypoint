@@ -956,6 +956,14 @@ func init() {
 			if !ok || ferr != nil || f.token == "" {
 				return invalid("the forge has no API token, so Waypoint can't run checks again")
 			}
+			switch c.S.syncBranchBeforeRerun(c.Ctx, nil, pr, true) {
+			case syncUpdated, syncLanded:
+				c.Set("Retried", 1)
+				c.setPROutputs(pr)
+				return nil
+			case syncConflict:
+				return invalid("%s#%d %s: resolve conflicts before re-running CI", pr.Repo, pr.Number, reasonConflict(pr.BaseRef))
+			}
 			c.S.noteCIActive(f.ID, pr.Repo) // a re-run sends no webhook
 			n, err := cl.RetryChecks(c.Ctx, f, pr.Repo, pr.HeadSHA)
 			if err != nil {

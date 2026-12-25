@@ -48,21 +48,38 @@ func (s *Service) PreflightShip(ctx context.Context, actor *Actor, in PreflightS
 	if err != nil {
 		return nil, err
 	}
+	var forgeID int64
 	if repo == "" {
 		if len(repos) == 1 {
 			repo = repos[0].Repo
+			forgeID = repos[0].ForgeID
 		}
 	} else {
 		matched := ""
 		for _, r := range repos {
 			if strings.EqualFold(r.Repo, repo) {
 				matched = r.Repo
+				forgeID = r.ForgeID
 				break
 			}
 		}
 		repo = matched
 	}
-	return s.evalShipDeterministic(ctx, actor, p.ID, repo, cmp(in.For, in.Issue), in.Head, in.HeadSHA, in.Change, false)
+	rep, err := s.evalShipDeterministic(ctx, actor, p.ID, repo, cmp(in.For, in.Issue), in.Head, in.HeadSHA, in.Change, false)
+	if err != nil {
+		return nil, err
+	}
+	if rep != nil && forgeID > 0 && repo != "" && strings.TrimSpace(in.Head) != "" {
+		var existingBase string
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT base_ref FROM pull_requests
+			WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open','draft')
+			  AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
+			ORDER BY id DESC LIMIT 1`, forgeID, repo, strings.TrimSpace(in.Head)).Scan(&existingBase); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) && readFault(qerr) {
+			s.log.WarnContext(ctx, "read existing pull request base for preflight", "repo", repo, "head", in.Head, "err", qerr)
+		}
+		rep.ExistingBase = strings.TrimSpace(existingBase)
+	}
+	return rep, nil
 }
 
 // evalShipDeterministic evaluates all configured deterministic pre-ship gates

@@ -87,11 +87,12 @@ type DeterministicResult struct {
 
 // DeterministicReport aggregates all deterministic pre-ship check results.
 type DeterministicReport struct {
-	Profile  DiffProfile           `json:"profile"`
-	Blocked  bool                  `json:"blocked"`
-	Results  []DeterministicResult `json:"results"`
-	Warnings []string              `json:"warnings,omitempty"`
-	Failures []string              `json:"failures,omitempty"`
+	Profile      DiffProfile           `json:"profile"`
+	Blocked      bool                  `json:"blocked"`
+	Results      []DeterministicResult `json:"results"`
+	Warnings     []string              `json:"warnings,omitempty"`
+	Failures     []string              `json:"failures,omitempty"`
+	ExistingBase string                `json:"existing_base,omitempty"`
 }
 
 // --- Secret Scanner (unbounded, zero test/doc exemptions, redacted output) ---

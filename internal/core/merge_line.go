@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -481,10 +482,12 @@ func (s *Service) lineConflictAhead(ctx context.Context, p *PullRequest) string 
 }
 
 // lineFrontFacts reads what only the front's entry needs: whether its head
-// holds the base's tip and where its full run stands.
+// holds the base's tip and where its full run stands. Open non-WipAuto PRs
+// already on the base's tip with their full run passed (or running) reuse that
+// run directly instead of launching a redundant speculative candidate.
 func (s *Service) lineFrontFacts(ctx context.Context, ls *lineState, p *PullRequest, e *lineEntry) {
 	e.OnTip = !ls.frontBehind && !ls.snap.TipStale
-	if !queueHolder(p) || !e.OnTip {
+	if p.State != "open" || (p.WipAuto && p.ReadyAt == nil) || !e.OnTip {
 		return
 	}
 	checks, err := s.prChecks(ctx, p)
@@ -1563,32 +1566,67 @@ func (s *Service) lineUpdateAct(ctx context.Context, ls *lineState, a lineAction
 		s.log.InfoContext(ctx, "the front left the line before its update", "repo", pr.Repo, "base", pr.BaseRef, "pr", pr.Number)
 		return
 	}
-	before := func() { s.readyForUpdate(ctx, pr) }
+	oldHead := pr.HeadSHA
+	promoted := false
+	before := func() {
+		if s.readyForUpdate(ctx, pr) {
+			promoted = true
+		}
+	}
+	cancelOldHeadRuns := func() {
+		if !promoted || oldHead == "" {
+			return
+		}
+		if cl, ok := s.Forges.(ForgeStacks); ok && ls.f != nil {
+			if _, err := cl.CancelRunsAt(ctx, ls.f, pr.Repo, oldHead); err != nil && !errors.Is(err, ErrUnsupported) {
+				s.log.WarnContext(ctx, "cancel superseded pre-update CI runs", "repo", pr.Repo, "pr", pr.Number, "sha", short(oldHead), "err", err)
+			}
+		}
+	}
+	rollbackPromotion := func() {
+		if !promoted {
+			return
+		}
+		if err := s.markDraft(ctx, pr); err != nil {
+			s.log.WarnContext(ctx, "revert draft after failed branch update", "repo", pr.Repo, "pr", pr.Number, "err", err)
+		} else {
+			pr.State, pr.ReadyAt = "draft", nil
+		}
+		cancelOldHeadRuns()
+	}
 	switch s.updateIfBehindThen(ctx, pr, before) {
 	case upToDate:
 		before()
+	case upUpdated:
+		// The branch update pushed a new merge commit; cancel any full-tier
+		// edited run that readyForUpdate fired on the superseded oldHead.
+		cancelOldHeadRuns()
 	case upConflict:
+		rollbackPromotion()
 		s.lineDrop(ctx, ls.ref, pr, reasonConflict(pr.BaseRef)+"; a round resolves it")
 	case upFailed:
+		rollbackPromotion()
 		if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err == nil && b != nil {
 			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base")+": couldn't bring the branch up to date; trying again")
 		}
 	}
 }
 
-// readyForUpdate marks pr's draft ready before an update of its branch.
-func (s *Service) readyForUpdate(ctx context.Context, pr *PullRequest) {
+// readyForUpdate marks pr's draft ready before an update of its branch. It
+// reports whether pr transitioned from draft to ready.
+func (s *Service) readyForUpdate(ctx context.Context, pr *PullRequest) bool {
 	if pr.State != "draft" || !pr.WipAuto {
-		return
+		return false
 	}
 	if err := s.markReady(ctx, pr); err != nil {
 		s.log.WarnContext(ctx, "mark a draft ready", "pr", pr.ID, "err", err)
-		return
+		return false
 	}
 	if p, err := s.prByID(ctx, s.db.R, pr.ID); err == nil {
 		pr.State, pr.Title, pr.ReadyAt = p.State, p.Title, p.ReadyAt
 		pr.readySHA, pr.readyStatusID, pr.readyChecks, pr.readySkipped = p.readySHA, p.readyStatusID, p.readyChecks, p.readySkipped
 	}
+	return true
 }
 
 // lineWaits says on each babysit where its pull request stands in the line.
