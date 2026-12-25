@@ -671,6 +671,144 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 	return l, unverified, checked, disputed, nil
 }
 
+// roundAuditReviewedSHA returns the commit SHA that auditID reviewed, falling
+// back to the round's stored before_pr.HeadSHA (never ShippedHeadSHA) when
+// code_audits.to_sha is empty (e.g. session own-reports or legacy rows). SQL
+// read errors are returned so callers fail closed rather than skipping
+// moved-head checks (WP-2834).
+func (s *Service) roundAuditReviewedSHA(ctx context.Context, round, auditID int64) (string, error) {
+	if auditID != 0 {
+		var toSHA string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, auditID).Scan(&toSHA); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if sha := strings.TrimSpace(toSHA); sha != "" {
+			return sha, nil
+		}
+	}
+	if storedBP := roundBeforePR(ctx, s.db.R, round); storedBP != nil {
+		if sha := strings.TrimSpace(storedBP.HeadSHA); sha != "" {
+			return sha, nil
+		}
+	}
+	return "", nil
+}
+
+// roundReviewedSHA returns the commit SHA that round's review (or its clean
+// verified mark check at DecidedHeadSHA) read. SQL read errors are returned so
+// callers fail closed rather than skipping moved-head checks (WP-2834).
+func (s *Service) roundReviewedSHA(ctx context.Context, round, auditID int64) (string, error) {
+	storedBP := roundBeforePR(ctx, s.db.R, round)
+	if storedBP != nil && strings.TrimSpace(storedBP.DecidedHeadSHA) != "" && s.checkDidntRun(ctx, round) == "" {
+		cid, err := s.latestRoundCheckID(ctx, s.db.R, round)
+		if err != nil {
+			return "", err
+		}
+		if cid != 0 {
+			ca, cerr := s.auditRow(ctx, cid)
+			if cerr != nil && !errors.Is(cerr, ErrNotFound) {
+				return "", cerr
+			}
+			if ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "" && sameSHA(ca.ToSHA, storedBP.DecidedHeadSHA) {
+				todo, terr := s.checkTodo(ctx, ca)
+				if terr != nil {
+					return "", terr
+				}
+				if len(todo) == 0 {
+					var created int64
+					if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&created); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+						return "", qerr
+					}
+					fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, auditID, cid, created)
+					if ferr != nil {
+						return "", ferr
+					}
+					if !fixedPost {
+						return strings.TrimSpace(ca.ToSHA), nil
+					}
+				}
+			}
+		}
+	}
+	return s.roundAuditReviewedSHA(ctx, round, auditID)
+}
+
+// roundDoneNeedsNewReview reports whether a finished (RoundDone) review round
+// no longer covers the commit being shipped (missing or newer HeadTime, moved
+// commit SHA, or an unverifiable reviewed SHA). Read and branch-tip lookup
+// errors are returned rather than failing open (WP-2834).
+func (s *Service) roundDoneNeedsNewReview(ctx context.Context, actor *Actor, bp beforePR, round, ended, headTime int64, headSHA string) (bool, error) {
+	if headTime <= 0 || (headTime+1)*1000 > ended {
+		return true, nil
+	}
+	auditID, err := s.effectiveRoundAuditID(ctx, s.db.R, round)
+	if err != nil {
+		return false, err
+	}
+	reviewedSHA, err := s.roundReviewedSHA(ctx, round, auditID)
+	if err != nil {
+		return false, err
+	}
+	currentSHA := strings.TrimSpace(headSHA)
+	if currentSHA == "" {
+		tip, terr := s.branchTip(ctx, actor, &bp)
+		if terr != nil {
+			return false, terr
+		}
+		currentSHA = strings.TrimSpace(tip)
+	}
+	if currentSHA == "" || reviewedSHA == "" {
+		return true, nil
+	}
+	return !sameSHA(currentSHA, reviewedSHA), nil
+}
+
+// zeroFindingMovedHeadHold checks whether the branch moved (or cannot be
+// verified as unchanged on a mandatory review) since a zero-finding review
+// audit finished. Runs for both external audits (own == 0) and session
+// own-reports (own != 0), propagating lookup errors instead of failing open
+// (WP-2834).
+func (s *Service) zeroFindingMovedHeadHold(ctx context.Context, actor *Actor, bp beforePR, round, audit int64) (string, error) {
+	strict := bp.facts != nil && bp.facts.noUndecidedRelease
+	reviewedSHA, err := s.roundAuditReviewedSHA(ctx, round, audit)
+	if err != nil {
+		return "", err
+	}
+	headSHA := strings.TrimSpace(bp.HeadSHA)
+	if headSHA == "" {
+		tip, terr := s.branchTip(ctx, actor, &bp)
+		if terr != nil {
+			if strict {
+				return "", terr
+			}
+			tip = ""
+		}
+		headSHA = strings.TrimSpace(tip)
+	}
+	if headSHA != "" && reviewedSHA != "" {
+		if !sameSHA(headSHA, reviewedSHA) {
+			return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), audit, short(reviewedSHA)), nil
+		}
+		return "", nil
+	}
+	var finishedAt int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(finished_at, 0) FROM code_audits WHERE id = ?`, audit).Scan(&finishedAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	var roundEnded int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, 0) FROM work_log WHERE id = ?`, round).Scan(&roundEnded); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	refTime := max(finishedAt, roundEnded)
+	if bp.HeadTime > 0 && refTime > 0 && (bp.HeadTime+1)*1000 > refTime {
+		return fmt.Sprintf("Branch %s has newer commits after audit #%d finished; run `wp ship --review --force` to review the new commits.", bp.Branch, audit), nil
+	}
+	if strict {
+		return fmt.Sprintf("Waypoint cannot verify that branch %s is still at the commit audit #%d reviewed; run `wp ship --review --force` to review the current commits.", bp.Branch, audit), nil
+	}
+	return "", nil
+}
+
 // reviewAgain decides, at a wp ship that would open the pull request after
 // round, the newest review round of the change before it, whether another
 // round comes first. Every such ship comes here, however the round ended:
@@ -731,7 +869,11 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			}
 			headSHA := strings.TrimSpace(bp.HeadSHA)
 			if shortCheckSHA(headSHA) == "" {
-				if tip, terr := s.branchTip(ctx, actor, &bp); terr == nil && shortCheckSHA(tip) != "" {
+				if tip, terr := s.branchTip(ctx, actor, &bp); terr != nil {
+					if !g.byWaypoint && bp.facts != nil && bp.facts.noUndecidedRelease {
+						return "", "", terr
+					}
+				} else if shortCheckSHA(tip) != "" {
 					headSHA = tip
 				}
 			}
@@ -788,9 +930,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 							return fmt.Sprintf("Branch %s moved to %s after round #%d's decision at %s (whose mark check didn't run); run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), round, short(decidedSHA)), "", nil
 						}
 					} else if in.AuditID != 0 {
-						var toSHA string
-						if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-							return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
+						reviewedSHA, rerr := s.roundAuditReviewedSHA(ctx, round, in.AuditID)
+						if rerr != nil {
+							return "", "", rerr
+						}
+						if reviewedSHA != "" && !sameSHA(headSHA, reviewedSHA) {
+							return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(reviewedSHA)), "", nil
 						}
 					}
 				}
@@ -814,9 +959,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				storedBP := roundBeforePR(ctx, s.db.R, round)
 				sameDecidedUnchecked := storedBP != nil && storedBP.CheckErr != "" && storedBP.DecidedHeadSHA != "" && sameSHA(headSHA, storedBP.DecidedHeadSHA)
 				if !sameDecidedUnchecked {
-					var toSHA string
-					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
+					reviewedSHA, rerr := s.roundAuditReviewedSHA(ctx, round, in.AuditID)
+					if rerr != nil {
+						return "", "", rerr
+					}
+					if reviewedSHA != "" && !sameSHA(headSHA, reviewedSHA) {
+						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(reviewedSHA)), "", nil
 					}
 				}
 			}
@@ -894,21 +1042,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return "", "", err
 	}
 	if len(findings) == 0 && !unread {
-		if own == 0 {
-			if !g.byWaypoint && audit != 0 {
-				headSHA := strings.TrimSpace(bp.HeadSHA)
-				if shortCheckSHA(headSHA) == "" {
-					if tip, terr := s.branchTip(ctx, actor, &bp); terr == nil && shortCheckSHA(tip) != "" {
-						headSHA = tip
-					}
-				}
-				if shortCheckSHA(headSHA) != "" {
-					var toSHA string
-					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, audit).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), audit, short(toSHA)), "", nil
-					}
-				}
+		if !g.byWaypoint {
+			if held, err := s.zeroFindingMovedHeadHold(ctx, actor, bp, round, audit); err != nil || held != "" {
+				return held, "", err
 			}
+		}
+		if own == 0 {
 			return "", "", nil
 		}
 		return "", "", s.write(ctx, actor, func(t *tx) error {

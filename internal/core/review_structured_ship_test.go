@@ -337,20 +337,46 @@ func TestStructuredFallbackStillEnforcesMandatoryReview(t *testing.T) {
 			state    string
 			review   string
 			headSHA  string
+			headTime int64 // 0 = ended/1000 + 60, -1 = literal 0
+			emptyTo  bool
 			wantHold string
 		}{
 			{
-				name:     "RoundDone ShipAuto with new SHA",
+				name:     "RoundDone ShipAuto with new SHA schedules full review",
 				state:    RoundDone,
 				review:   ShipAuto,
 				headSHA:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-				wantHold: "moved to",
+				wantHold: "end your turn",
+			},
+			{
+				name:     "RoundDone ShipAuto with empty to_sha and new SHA",
+				state:    RoundDone,
+				review:   ShipAuto,
+				headSHA:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				emptyTo:  true,
+				wantHold: "end your turn",
+			},
+			{
+				name:     "RoundDone ShipAuto with empty HeadSHA and zero HeadTime",
+				state:    RoundDone,
+				review:   ShipAuto,
+				headSHA:  "",
+				headTime: -1,
+				wantHold: "end your turn",
 			},
 			{
 				name:     "RoundRunning cliPolled ShipReview with new SHA",
 				state:    RoundRunning,
 				review:   ShipReview,
 				headSHA:  "cccccccccccccccccccccccccccccccccccccccc",
+				wantHold: "moved to",
+			},
+			{
+				name:     "RoundRunning cliPolled ShipReview with empty to_sha and new SHA",
+				state:    RoundRunning,
+				review:   ShipReview,
+				headSHA:  "cccccccccccccccccccccccccccccccccccccccc",
+				emptyTo:  true,
 				wantHold: "moved to",
 			},
 			{
@@ -382,8 +408,12 @@ func TestStructuredFallbackStillEnforcesMandatoryReview(t *testing.T) {
 					t.Fatal(err)
 				}
 				ended := a.s.nowMS()
+				toSHA := shippedHead
+				if tc.emptyTo {
+					toSHA = ""
+				}
 				if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Looks good', to_sha = ?, finished_at = ? WHERE id = ?`,
-					shippedHead, ended, auditID); err != nil {
+					toSHA, ended, auditID); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, started_at = coalesce(started_at, ?), ended_at = ?, updated_at = ? WHERE id = ?`,
@@ -393,10 +423,14 @@ func TestStructuredFallbackStillEnforcesMandatoryReview(t *testing.T) {
 				if tc.headSHA != "" {
 					g.heads[branch] = tc.headSHA
 				}
+				ht := ended/1000 + 60
+				if tc.headTime == -1 {
+					ht = 0
+				}
 				res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
 					Project: a.p.Key, Head: branch, Title: task.Title, Body: "New changes.",
 					Issue: task.Key, For: task.Key, Review: tc.review,
-					HeadSHA: tc.headSHA, HeadTime: ended/1000 + 60,
+					HeadSHA: tc.headSHA, HeadTime: ht,
 				})
 				if err != nil {
 					t.Fatalf("second ship: %v", err)
@@ -524,6 +558,23 @@ func TestStructuredFallbackStillEnforcesMandatoryReview(t *testing.T) {
 			t.Fatal(err)
 		}
 		roundEx, auditEx := deliverOneFindingRound(t, ae, age, taske, branchEx)
+		// Audit #6175.4: autopilot ticks while finding auditEx.1 is undecided on
+		// an existing PR must wait cleanly (ShipTries == 0, ShipErr == "", no
+		// false "Waypoint can't open" notice, round still RoundRunning).
+		ae.tick(reviewAuditRecheck + time.Second)
+		ae.tick(heldShipRetry + time.Minute)
+		if bpEx := roundBeforePR(ae.ctx, ae.s.db.R, roundEx); bpEx == nil || bpEx.ShipTries != 0 || bpEx.ShipErr != "" {
+			t.Fatalf("existing PR undecided round ticked into ship error: %+v", bpEx)
+		}
+		var stateEx string
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundEx).Scan(&stateEx); err != nil || stateEx != RoundRunning {
+			t.Fatalf("existing PR round state after ticks = (%q, %v), want %q", stateEx, err, RoundRunning)
+		}
+		var alertCount int
+		if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%can''t open%'`).Scan(&alertCount); err != nil || alertCount != 0 {
+			t.Fatalf("false can't-open notifications = (%d, %v), want 0", alertCount, err)
+		}
+
 		if _, err := ae.s.MarkAuditFindings(ae.ctx, age, MarkFindings{
 			IDs: []string{fmt.Sprintf("%d.1", auditEx)}, State: "rejected", Note: "verified safe",
 		}); err != nil {
@@ -547,6 +598,294 @@ func TestStructuredFallbackStillEnforcesMandatoryReview(t *testing.T) {
 				fmt.Sprintf(checkAuditKey, roundEx)).Scan(&checkID); err != nil {
 				t.Fatalf("expected queued mark check on existing PR round %d: %v", roundEx, err)
 			}
+			// Ticking while check audit is running must also not increment ShipTries.
+			ae.tick(reviewAuditRecheck + time.Second)
+			if bpEx := roundBeforePR(ae.ctx, ae.s.db.R, roundEx); bpEx == nil || bpEx.ShipTries != 0 || bpEx.ShipErr != "" {
+				t.Fatalf("existing PR checking round ticked into ship error: %+v", bpEx)
+			}
+		}
+	})
+
+	// Audit #6175.1: pushing a new commit after a completed RoundDone review
+	// with decided findings and a clean mark check must schedule a full new
+	// adversarial review round, never a commit-keyed :check:<sha> mark check.
+	t.Run("new commit after RoundDone decided findings schedules full review instead of mark check", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			sameHeadTime bool
+		}{
+			{name: "newer HeadTime", sameHeadTime: false},
+			{name: "older HeadTime with moved HeadSHA", sameHeadTime: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				branch := "wp-2834-decided-moved-" + strings.ReplaceAll(strings.ToLower(tc.name), " ", "-")
+				a, g, ag, task := setupCLIPolledStructuredEnv(t, branch)
+				roundID, auditID := deliverOneFindingRound(t, a, ag, task, branch)
+				if _, err := a.s.MarkAuditFindings(a.ctx, ag, MarkFindings{
+					IDs: []string{fmt.Sprintf("%d.1", auditID)}, State: "rejected", Note: "guarded",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// Seed a clean mark check and completed RoundDone decision at shippedHead.
+				ended := a.s.nowMS()
+				var projID, forgeID int64
+				if err := a.s.db.R.QueryRow(`SELECT project_id, forge_id FROM code_audits WHERE id = ?`, auditID).Scan(&projID, &forgeID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, title, instructions, models,
+					post_comment, fix, status, model, summary, owner_id, request_key, created_at, started_at, finished_at, settled_at, purpose)
+					VALUES (?, ?, 'acme/app', 'branch', ?, 'main', ?, 'check', 'check', '["cursor/test"]', 0, 0, 'done', 'cursor/test', 'ok', ?, ?, ?, ?, ?, ?, ?)`,
+					projID, forgeID, branch, shippedHead, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), ended-1000, ended-1000, ended, ended, AuditCheck); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, issue_id, project_id, audit_id, findings, fixed, rejected, left_open, filed, round_index, yield_p, checked, arm, created_at)
+					VALUES (?, ?, ?, ?, 1, 0, 1, 0, 0, 1, 0, 'scored', ?, ?)`,
+					roundID, task.ID, projID, auditID, AgainRejected, ended); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'done', ended_at = ?, updated_at = ?, before_pr = json_set(before_pr, '$.decided_head_sha', ?) WHERE id = ?`,
+					ended, ended, shippedHead, roundID); err != nil {
+					t.Fatal(err)
+				}
+
+				newSHA := "dddddddddddddddddddddddddddddddddddddddd"
+				g.heads[branch] = newSHA
+				ht := ended/1000 + 60
+				if tc.sameHeadTime {
+					ht = ended/1000 - 60
+				}
+				res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+					Project: a.p.Key, Head: branch, Title: task.Title, Body: "New feature commit.",
+					Issue: task.Key, For: task.Key, Review: ShipAuto,
+					HeadSHA: newSHA, HeadTime: ht,
+				})
+				if err != nil {
+					t.Fatalf("ship new commit: %v", err)
+				}
+				if res.Pull != nil || !strings.Contains(res.Held, "end your turn") {
+					t.Fatalf("expected full review round hold, got %+v", res)
+				}
+				var rounds int
+				if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND issue_id = ?`, task.ID).Scan(&rounds); err != nil || rounds != 2 {
+					t.Fatalf("review rounds = (%d, %v), want 2 (full new round scheduled)", rounds, err)
+				}
+				var commitChecks int
+				if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key LIKE ?`, fmt.Sprintf(checkAuditKey, roundID)+":%").Scan(&commitChecks); err != nil || commitChecks != 0 {
+					t.Fatalf("commit-keyed mark checks = (%d, %v), want 0", commitChecks, err)
+				}
+			})
+		}
+	})
+
+	// Audit #6175.2: session own-report (own != 0, 0 findings), empty to_sha +
+	// empty before_pr.head_sha, and branchTip errors must never fail open.
+	t.Run("zero-finding own-review, missing SHAs, and branchTip error fail closed", func(t *testing.T) {
+		for _, state := range []string{RoundDone, RoundRunning} {
+			t.Run("own-review "+state, func(t *testing.T) {
+				branch := "wp-2834-own-" + state
+				a, g, ag, task := setupCLIPolledStructuredEnv(t, branch)
+				res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+					Project: a.p.Key, Head: branch, Title: task.Title, Body: "Changes.",
+					Issue: task.Key, For: task.Key, Review: ShipAuto,
+					HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+				})
+				if err != nil || res.Held == "" {
+					t.Fatalf("initial ship = (%+v, %v)", res, err)
+				}
+				var roundID int64
+				if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
+					t.Fatal(err)
+				}
+				ended := a.s.nowMS()
+				if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, started_at = ?, ended_at = CASE WHEN ? = 'done' THEN ? ELSE NULL END, updated_at = ? WHERE id = ?`,
+					state, ended-1000, state, ended, ended, roundID); err != nil {
+					t.Fatal(err)
+				}
+				// Insert an own-report audit with empty to_sha and 0 findings.
+				var forgeID int64
+				if err := a.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, title, instructions, models,
+					post_comment, fix, status, model, summary, owner_id, request_key, created_at, started_at, finished_at, purpose)
+					VALUES (?, ?, 'acme/app', 'branch', ?, 'main', '', 'own', 'own', '[{"cli":"session"}]', 0, 0, 'done', ?, 'clean', ?, ?, ?, ?, ?, ?)`,
+					a.p.ID, forgeID, branch, ownReportModel, a.admin.User.ID, fmt.Sprintf(ownReportKey, roundID), ended-500, ended-500, ended, AuditReview); err != nil {
+					t.Fatal(err)
+				}
+
+				newSHA := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+				g.heads[branch] = newSHA
+				res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+					Project: a.p.Key, Head: branch, Title: task.Title, Body: "New changes.",
+					Issue: task.Key, For: task.Key, Review: ShipAuto,
+					HeadSHA: newSHA, HeadTime: ended/1000 + 60,
+				})
+				if err != nil {
+					t.Fatalf("second ship: %v", err)
+				}
+				if res2.Pull != nil || res2.Held == "" {
+					t.Fatalf("own-review %s allowed unreviewed moved commit: %+v", state, res2)
+				}
+				if created, _, _, _ := g.snapshot(); len(created) != 0 {
+					t.Fatalf("opened %d PRs, want 0", len(created))
+				}
+			})
+		}
+
+		t.Run("missing both to_sha and before_pr head_sha fails closed", func(t *testing.T) {
+			branch := "wp-2834-missing-both-shas"
+			a, g, ag, task := setupCLIPolledStructuredEnv(t, branch)
+			res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Changes.",
+				Issue: task.Key, For: task.Key, Review: ShipAuto,
+				HeadSHA: "", HeadTime: shippedHeadTime,
+			})
+			if err != nil || res.Held == "" {
+				t.Fatalf("initial ship = (%+v, %v)", res, err)
+			}
+			var roundID, auditID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
+				t.Fatal(err)
+			}
+			a.tick(time.Second)
+			a.s.Wait()
+			if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf("review-round:%d%%", roundID)).Scan(&auditID); err != nil {
+				t.Fatal(err)
+			}
+			ended := a.s.nowMS()
+			if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'ok', to_sha = '', finished_at = ? WHERE id = ?`, ended, auditID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'running', started_at = ?, updated_at = ? WHERE id = ?`, ended-1000, ended, roundID); err != nil {
+				t.Fatal(err)
+			}
+			res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Changes.",
+				Issue: task.Key, For: task.Key, Review: ShipAuto,
+				HeadSHA: "ffffffffffffffffffffffffffffffffffffffff", HeadTime: shippedHeadTime,
+			})
+			if err != nil {
+				t.Fatalf("second ship: %v", err)
+			}
+			if res2.Pull != nil || !strings.Contains(res2.Held, "cannot verify") {
+				t.Fatalf("expected fail-closed cannot-verify hold, got %+v", res2)
+			}
+			if created, _, _, _ := g.snapshot(); len(created) != 0 {
+				t.Fatalf("opened %d PRs, want 0", len(created))
+			}
+		})
+
+		t.Run("branchTip error fails closed on mandatory review", func(t *testing.T) {
+			branch := "wp-2834-tip-err"
+			a, g, ag, task := setupCLIPolledStructuredEnv(t, branch)
+			res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Changes.",
+				Issue: task.Key, For: task.Key, Review: ShipAuto,
+				HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+			})
+			if err != nil || res.Held == "" {
+				t.Fatalf("initial ship = (%+v, %v)", res, err)
+			}
+			var roundID, auditID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
+				t.Fatal(err)
+			}
+			a.tick(time.Second)
+			a.s.Wait()
+			if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf("review-round:%d%%", roundID)).Scan(&auditID); err != nil {
+				t.Fatal(err)
+			}
+			ended := a.s.nowMS()
+			if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'ok', to_sha = ?, finished_at = ? WHERE id = ?`, shippedHead, ended, auditID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'running', started_at = ?, updated_at = ? WHERE id = ?`, ended-1000, ended, roundID); err != nil {
+				t.Fatal(err)
+			}
+			g.tipErr = fmt.Errorf("forge 503 unavailable")
+			res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Changes.",
+				Issue: task.Key, For: task.Key, Review: ShipAuto,
+				HeadSHA: "", HeadTime: shippedHeadTime,
+			})
+			if err == nil || res2 != nil {
+				t.Fatalf("expected error on branchTip failure, got (%+v, %v)", res2, err)
+			}
+			if created, _, _, _ := g.snapshot(); len(created) != 0 {
+				t.Fatalf("opened %d PRs despite branchTip error, want 0", len(created))
+			}
+		})
+	})
+
+	// Audit #6175.3: a post-PR review round (before_pr == '') on an open run
+	// must never allow ShipReview or requireReview ShipAuto to open a brand-new
+	// PR unreviewed.
+	t.Run("post-PR round with empty before_pr cannot bypass pre-PR review", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			state  string
+			review string
+		}{
+			{name: "RoundRunning ShipReview", state: RoundRunning, review: ShipReview},
+			{name: "RoundRunning ShipAuto requireReview", state: RoundRunning, review: ShipAuto},
+			{name: "RoundDone ShipAuto requireReview", state: RoundDone, review: ShipAuto},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				branch := "wp-2834-postpr-" + strings.ReplaceAll(strings.ToLower(tc.name), " ", "-")
+				a, g, ag, task := setupCLIPolledStructuredEnv(t, branch)
+				var runID int64
+				if err := a.s.db.R.QueryRow(`SELECT id FROM agent_runs WHERE issue_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1`, task.ID).Scan(&runID); err != nil {
+					t.Fatal(err)
+				}
+				now := a.s.nowMS()
+				if _, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, user_id, agent, prompt, before_pr, started_at, created_at, updated_at)
+					VALUES (?, ?, 'review', ?, ?, ?, ?, 'google/antigravity', 'post-pr review', '', ?, ?, ?)`,
+					task.ID, a.p.ID, tc.state, ag.Session, runID, a.admin.User.ID, now-1000, now-1000, now); err != nil {
+					t.Fatal(err)
+				}
+				res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+					Project: a.p.Key, Head: branch, Title: task.Title, Body: "Changes.",
+					Issue: task.Key, For: task.Key, Review: tc.review,
+					HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+				})
+				if err != nil {
+					t.Fatalf("ship with post-PR round: %v", err)
+				}
+				if res.Pull != nil || res.Held == "" {
+					t.Fatalf("post-PR round bypassed pre-PR review: %+v", res)
+				}
+				if created, _, _, _ := g.snapshot(); len(created) != 0 {
+					t.Fatalf("opened %d PRs unreviewed, want 0", len(created))
+				}
+				var prePRRounds int
+				if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = 'review' AND run_id = ? AND before_pr != ''`, runID).Scan(&prePRRounds); err != nil || prePRRounds != 1 {
+					t.Fatalf("scheduled pre-PR rounds = (%d, %v), want 1", prePRRounds, err)
+				}
+			})
+		}
+	})
+
+	// Review c12028: direct reviewFirstIntent call with in.facts == nil and
+	// requireReview == true must still set noUndecidedRelease and hold past
+	// heldScreenWait instead of silently releasing undecided findings.
+	t.Run("reviewFirstIntent with nil facts still enforces noUndecidedRelease", func(t *testing.T) {
+		branch := "wp-2834-nil-facts"
+		a, _, ag, task := setupCLIPolledStructuredEnv(t, branch)
+		roundID, auditID := deliverOneFindingRound(t, a, ag, task, branch)
+		old := a.clockNow().Add(-heldScreenWait - time.Minute).UnixMilli()
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET started_at = ?, created_at = ? WHERE id = ?`, old, old, roundID); err != nil {
+			t.Fatal(err)
+		}
+		open, held, _, err := a.s.reviewFirstIntent(a.ctx, ag, a.p, OpenPRInput{
+			Project: a.p.Key, Head: branch, Title: task.Title, Body: "Changes.",
+			Issue: task.Key, For: task.Key, Review: ShipAuto, requireReview: true,
+			HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		}, "acme/app", branch, "main", 0)
+		if err != nil {
+			t.Fatalf("reviewFirstIntent: %v", err)
+		}
+		if open || !strings.Contains(held, fmt.Sprintf("audit #%d", auditID)) {
+			t.Fatalf("reviewFirstIntent with nil facts = (open=%v, held=%q), want (false, undecided audit #%d hold)", open, held, auditID)
 		}
 	})
 }

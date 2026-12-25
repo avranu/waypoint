@@ -319,14 +319,14 @@ func (s *Service) reportReviewFor(ctx context.Context, actor *Actor, issueID int
 			}
 			t.audit(AuditEntry{Action: "audit.report.replace", Category: AuditControl, ProjectID: p.ID, TargetType: "code_audit", TargetID: id, Target: label,
 				About: actor.AgentName(), Detail: fmt.Sprintf("a new report of %s's review replaced %s of audit #%d", label, plural1(replaced, "finding"), id)})
-			if _, err := t.ExecContext(ctx, `UPDATE code_audits SET summary = ?, answer = ?, requested_agent = ?, finished_at = ?, settled_at = NULL WHERE id = ?`,
-				summary, clipText(in.Report, ownReportKept), actor.AgentName(), at, id); err != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE code_audits SET summary = ?, answer = ?, requested_agent = ?, finished_at = ?, settled_at = NULL, to_sha = CASE WHEN coalesce(to_sha, '') = '' THEN ? ELSE to_sha END WHERE id = ?`,
+				summary, clipText(in.Report, ownReportKept), actor.AgentName(), at, strings.TrimSpace(bp.HeadSHA), id); err != nil {
 				return err
 			}
-		} else if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, title, instructions, models,
+		} else if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, title, instructions, models,
 				post_comment, fix, status, model, summary, answer, owner_id, requested_agent, requested_via, request_key, created_at, started_at, finished_at, purpose)
-			VALUES (?,?,?,'branch',?,?,?,?,'[{"cli":"session"}]',0,0,?,?,?,?,?,?,'cli',?,?,?,?,?) RETURNING id`,
-			p.ID, repo.Forge.ID, repo.Repo, bp.Branch, bp.Base, title, "The session's report of the adversarial review it ran itself (wp audit report).",
+			VALUES (?,?,?,'branch',?,?,?,?,?,'[{"cli":"session"}]',0,0,?,?,?,?,?,?,'cli',?,?,?,?,?) RETURNING id`,
+			p.ID, repo.Forge.ID, repo.Repo, bp.Branch, bp.Base, strings.TrimSpace(bp.HeadSHA), title, "The session's report of the adversarial review it ran itself (wp audit report).",
 			AuditDone, ownReportModel, summary, clipText(in.Report, ownReportKept), owner, actor.AgentName(), reqKey, at, at, at, AuditReview).Scan(&id); err != nil {
 			return err
 		}
@@ -526,7 +526,7 @@ func (s *Service) reportRoundFor(ctx context.Context, q queryer, session, issueI
 			return &reportRound{}, nil
 		}
 	}
-	id, _, _, _, err := s.roundOfShip(ctx, q, session, issueID, run, branch)
+	id, _, _, _, _, err := s.roundOfShip(ctx, q, session, issueID, run, branch)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && id == 0) {
 		return &reportRound{}, nil
 	}

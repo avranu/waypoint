@@ -468,11 +468,33 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	if bp := roundBeforePR(ctx, s.db.R, id); bp != nil {
 		in.Unshipped = true
 		in.Halted = bp.ShipStop != ""
-		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
+		var openPR bool
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&openPR); err != nil {
 			return in, err
 		}
 		if in.PRGone, err = roundPRGone(ctx, s.db.R, bp, r.createdAt); err != nil {
 			return in, err
+		}
+		// A round scheduled against an already-open PR (bp.PRID != 0) or for a
+		// task with mandatory pre-PR review (structuredRequiresShipReview) must
+		// not short-circuit decideRound to doFinish while the run is still open
+		// and the review round is active, or autopilot ticks will repeatedly
+		// call shipReviewed while findings/checks are in flight (WP-2834).
+		deferPROpen := false
+		if in.RunOpen && openPR {
+			if bp.PRID != 0 {
+				deferPROpen = true
+			} else if reqKey, rerr := s.structuredReviewRequiredKey(ctx, r, bp); rerr != nil {
+				return in, rerr
+			} else if reqKey != "" {
+				deferPROpen = true
+			}
+		}
+		if deferPROpen {
+			in.PROpen = false
+			in.PRGone = false
+		} else {
+			in.PROpen = openPR
 		}
 		if err := s.endedFacts(ctx, r, &in); err != nil {
 			return in, err

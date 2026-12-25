@@ -781,14 +781,22 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	var id, ended int64
 	var state string
-	var started bool
-	id, state, ended, started, err = s.roundOfShip(ctx, s.db.R, g.x.ID, g.issueID, g.run, head)
+	var started, hasBeforePR bool
+	id, state, ended, started, hasBeforePR, err = s.roundOfShip(ctx, s.db.R, g.x.ID, g.issueID, g.run, head)
 	seen, e := s.latestRoundID(ctx, s.db.R, g)
 	if e != nil {
 		return false, "", "", e
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, "", "", err
+	}
+	// A post-PR review round (before_pr == '') is not a pre-PR review of this
+	// branch: againLoopOf returns nil for it, so reviewAgain would return empty
+	// held and let OpenPullRequest open unreviewed. Ignore it when mandatory
+	// review is enforced or explicitly requested, while keeping seen for CAS so
+	// a real pre-PR review round is scheduled (WP-2834).
+	if (in.requireReview || intent == ShipReview) && id != 0 && !hasBeforePR {
+		id, state, ended, started = 0, "", 0, false
 	}
 	asked, stacked := strings.TrimSpace(in.Base), ""
 	if asked == "" && slices.ContainsFunc(in.StackedOn, func(b string) bool { return strings.TrimSpace(b) == base }) {
@@ -807,7 +815,10 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	}
 	var assessed *triageRow
-	if in.facts != nil && (in.requireReview || intent == ShipReview) {
+	if in.requireReview || intent == ShipReview {
+		if in.facts == nil {
+			in.facts = &shipFacts{}
+		}
 		in.facts.noUndecidedRelease = true
 	}
 	bp.facts = in.facts
@@ -923,17 +934,23 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 				}
 			}
 		}
-		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
-			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
-		}
-		var againNotice string
-		if roundDecidable(state, started) {
-			if state == RoundDone && in.requireReview && !in.byWaypoint && strings.TrimSpace(in.HeadSHA) == "" && in.HeadTime > 0 && (in.HeadTime+1)*1000 > ended {
+		if state == RoundDone && in.requireReview && !in.byWaypoint {
+			needsNew, err := s.roundDoneNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA)
+			if err != nil {
+				return false, "", "", err
+			}
+			if needsNew {
 				if err := schedule(0, ""); err != nil {
 					return false, "", "", err
 				}
 				return false, waitHeld(), "A review already finished on this change; another is scheduled for what was committed since.", nil
 			}
+		}
+		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
+			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
+		}
+		var againNotice string
+		if roundDecidable(state, started) {
 			held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
 			if err != nil || held != "" {
 				return false, held, n, err
@@ -1082,7 +1099,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		}
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
-		if cliPolledSession(g.x) {
+		if cliPolledSession(g.x) && hasBeforePR {
 			if id != 0 && !in.byWaypoint {
 				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 			}
@@ -1098,20 +1115,29 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	case state == RoundRunning:
 		notice = "The review under way is replaced: another starts after this turn."
 		err = schedule(id, "")
-	case state == RoundDone && !in.Force && in.HeadTime > 0 && (in.HeadTime+1)*1000 <= ended:
-		notice = "A review already finished on this change and nothing was committed since, so the pull request opens now. To review it again anyway: `wp ship --review --force`."
-		if existing {
-			notice = "A review already finished on this change and nothing was committed since; its pull request is open. To review it again anyway: `wp ship --review --force`."
-		} else if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
-			return false, held, n, err
-		} else if n != "" {
-			notice = joinNotes(notice, n)
-		}
-		return true, "", notice, nil
 	case state == RoundDone && in.Force:
 		notice = "A review already finished on this change; another is scheduled, as asked."
 		err = schedule(0, "")
 	case state == RoundDone:
+		needsNew := false
+		if !in.byWaypoint {
+			needsNew, err = s.roundDoneNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA)
+			if err != nil {
+				return false, "", "", err
+			}
+		}
+		if !needsNew {
+			notice = "A review already finished on this change and nothing was committed since, so the pull request opens now. To review it again anyway: `wp ship --review --force`."
+			if existing {
+				notice = "A review already finished on this change and nothing was committed since; its pull request is open. To review it again anyway: `wp ship --review --force`."
+			}
+			if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+				return false, held, n, err
+			} else if n != "" {
+				notice = joinNotes(notice, n)
+			}
+			return true, "", notice, nil
+		}
 		notice = "A review already finished on this change; another is scheduled for what was committed since."
 		err = schedule(0, "")
 	default:
@@ -1403,10 +1429,10 @@ func (s *Service) latestRoundID(ctx context.Context, q queryer, g *reviewGate) (
 // another session never count. branch "" is the branch of the session's
 // newest round before a pull request of the task, for a caller that isn't
 // told one (a report); id 0 (and sql.ErrNoRows) when there is none.
-func (s *Service) roundOfShip(ctx context.Context, q queryer, session, issueID, run int64, branch string) (id int64, state string, ended int64, started bool, err error) {
+func (s *Service) roundOfShip(ctx context.Context, q queryer, session, issueID, run int64, branch string) (id int64, state string, ended int64, started, hasBeforePR bool, err error) {
 	if issueID == 0 {
 		if branch == "" {
-			return 0, "", 0, false, sql.ErrNoRows
+			return 0, "", 0, false, false, sql.ErrNoRows
 		}
 		err = q.QueryRowContext(ctx, `SELECT w.id, w.state, coalesce(w.ended_at, 0), w.started_at IS NOT NULL FROM work_log w
 			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id = ? AND w.before_pr != ''
@@ -1416,19 +1442,20 @@ func (s *Service) roundOfShip(ctx context.Context, q queryer, session, issueID, 
 				AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
 					AND p.head_ref = ? AND p.state IN ('merged', 'closed') AND p.updated_at >= w.created_at)
 			ORDER BY w.id DESC LIMIT 1`, session, branch, branch).Scan(&id, &state, &ended, &started)
-		return id, state, ended, started, err
+		return id, state, ended, started, err == nil, err
 	}
-	err = q.QueryRowContext(ctx, `SELECT id, state, coalesce(ended_at, 0), started_at IS NOT NULL FROM work_log WHERE kind = 'review' AND run_id = ? ORDER BY id DESC LIMIT 1`, run).Scan(&id, &state, &ended, &started)
+	err = q.QueryRowContext(ctx, `SELECT id, state, coalesce(ended_at, 0), started_at IS NOT NULL, before_pr != '' FROM work_log WHERE kind = 'review' AND run_id = ? ORDER BY id DESC LIMIT 1`, run).Scan(&id, &state, &ended, &started, &hasBeforePR)
 	if !errors.Is(err, sql.ErrNoRows) {
-		return id, state, ended, started, err
+		return id, state, ended, started, hasBeforePR, err
 	}
 	if branch == "" {
 		if err := q.QueryRowContext(ctx, `SELECT coalesce(`+roundBranchSQL("w")+`, '') FROM work_log w WHERE w.kind = 'review' AND w.session_id = ? AND w.issue_id = ? AND w.before_pr != '' ORDER BY w.id DESC LIMIT 1`,
 			session, issueID).Scan(&branch); err != nil {
-			return 0, "", 0, false, err
+			return 0, "", 0, false, false, err
 		}
 	}
-	return s.roundBeforeResume(ctx, q, session, issueID, run, branch)
+	id, state, ended, started, err = s.roundBeforeResume(ctx, q, session, issueID, run, branch)
+	return id, state, ended, started, err == nil, err
 }
 
 // roundBeforeResume is the round of the same change from the task's run
