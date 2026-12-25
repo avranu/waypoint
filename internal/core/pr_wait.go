@@ -421,19 +421,48 @@ func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootpri
 	if err != nil {
 		return false, "", err
 	}
-	if on && (pr.GateState == "" || pr.GateState == GatePending || pr.gateSHA != pr.HeadSHA) {
+	// When the review gate is on, an unevaluated gate always holds; a pending
+	// gate holds non-babysit callers (prWaitState, merge_stack) so required
+	// reviews aren't bypassed, while babysitReviewGoing (notFootprint) checks
+	// bot_runs below so a retrying/timed-out review past reviewWaitOver cannot
+	// block CI or merge-base fix rounds (merge readiness still holds on
+	// GatePending; WP-2841).
+	if on && (pr.GateState == "" || pr.gateSHA != pr.HeadSHA || (!notFootprint && pr.GateState == GatePending)) {
 		return true, "the review gate hasn't been evaluated for this head", nil
 	}
 	var runningFresh, runningRetry, queued int
 	minStarted := s.nowMS() - botRunTimeout.Milliseconds()
-	if err := s.db.R.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN status = 'running' AND attempts <= 1 AND error = '' AND (started_at IS NULL OR started_at > ?) THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'running' AND (attempts > 1 OR error != '') AND (started_at IS NULL OR started_at > ?) THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
-		FROM bot_runs
-		WHERE pr_id = ? AND status IN ('queued','running')
-			AND NOT (kind = 'review' AND ? != '' AND head_sha != '' AND head_sha != ?)`,
-		minStarted, minStarted, pr.ID, pr.HeadSHA, pr.HeadSHA).Scan(&runningFresh, &runningRetry, &queued); err != nil {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT kind, head_sha, status, attempts, error, started_at
+		FROM bot_runs WHERE pr_id = ? AND status IN ('queued','running')`, pr.ID)
+	if err != nil {
+		return false, "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, headSHA, status, errText string
+		var attempts int
+		var startedAt sql.NullInt64
+		if err := rows.Scan(&kind, &headSHA, &status, &attempts, &errText, &startedAt); err != nil {
+			return false, "", err
+		}
+		if kind == "review" && pr.HeadSHA != "" && headSHA != "" && !sameSHA(headSHA, pr.HeadSHA) {
+			continue
+		}
+		switch status {
+		case "running":
+			if startedAt.Valid && startedAt.Int64 <= minStarted {
+				continue
+			}
+			if attempts <= 1 && errText == "" {
+				runningFresh++
+			} else {
+				runningRetry++
+			}
+		case "queued":
+			queued++
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return false, "", err
 	}
 	waitOver := s.reviewWaitOver(ctx, pr)

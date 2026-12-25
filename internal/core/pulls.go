@@ -1158,7 +1158,7 @@ func (s *Service) kickBots() {
 // interrupted go back in the queue.
 func (s *Service) RunBots(ctx context.Context) {
 	ctx = WithLogSource(ctx, sourceBotRuns)
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE bot_runs SET status = 'queued' WHERE status = 'running'`); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE bot_runs SET status = 'queued', attempts = max(attempts - 1, 0) WHERE status = 'running'`); err != nil {
 		s.log.ErrorContext(ctx, "requeue bot runs", "err", err)
 	}
 	tick := time.NewTicker(30 * time.Second)
@@ -1507,15 +1507,17 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 	}
 }
 
-// botRunRequeued wakes pull request waits and active babysits when a running
-// bot run drops back to queued so one past reviewWaitOver releases right away
-// instead of waiting for the next periodic sweep (WP-2841).
+// botRunRequeued wakes pull request waits, active babysits, and armed merge
+// checks when a running bot run drops back to queued so one past
+// reviewWaitOver releases right away instead of waiting for the next periodic
+// sweep (WP-2841).
 func (s *Service) botRunRequeued(prID int64) {
 	if prID == 0 {
 		return
 	}
 	s.prWait.wake(&Event{Data: map[string]any{"pr_id": prID}})
 	s.nudgeBabysit(prID, false)
+	s.goBG(func() { s.maybeAutoMerge(withoutLineLocks(context.Background()), prID) })
 }
 
 // signedOff: an earlier run of this rule (any rule) finished reviewing
