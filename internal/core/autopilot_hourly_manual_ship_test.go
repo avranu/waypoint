@@ -267,6 +267,13 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		if a.s.reviewAuditLocalFallbackBlocked(a.ctx, au) {
 			t.Fatalf("reviewAuditLocalFallbackBlocked blocked manual taken-over session past hourly limit")
 		}
+		// Typing again AFTER shipping in the already taken-over session must NOT
+		// re-enable autopilot's runaway pause (audit #6204.1).
+		a.setClock(a.clockNow().Add(time.Second))
+		a.prompt("follow-up prompt in my taken-over session")
+		if a.s.reviewAuditLocalFallbackBlocked(a.ctx, au) {
+			t.Fatalf("reviewAuditLocalFallbackBlocked re-engaged runaway pause after second human prompt in taken-over session")
+		}
 		a.stopWith("Waiting for review.")
 		a.endAudit(box, "done", "Nil check")
 		a.tick(61 * time.Second)

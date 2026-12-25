@@ -1617,7 +1617,45 @@ func (s *Service) autopilotHoldsRunaway(ctx context.Context, st *stepRow, x *Age
 	if !typedAt.Valid || typedAt.Int64 < nextAt.Int64 {
 		return true
 	}
-	return st != nil && st.createdAt > 0 && typedAt.Int64 >= st.createdAt
+	if st == nil || st.createdAt <= 0 || typedAt.Int64 < st.createdAt {
+		return false
+	}
+	// typed_at holds only the latest human prompt timestamp, so typing again
+	// after st.createdAt overwrites an earlier pre-ship takeover timestamp.
+	// Check whether any human prompt already occurred in [nextAt, st.createdAt);
+	// if so, the person already took over the session before this step began
+	// (WP-2850, audit #6204.1).
+	takenOver, err := s.humanPromptedInRange(ctx, x.ID, nextAt.Int64, st.createdAt)
+	if err != nil {
+		s.log.WarnContext(ctx, "autopilot: check pre-step human prompts for review runaway gate", "session", x.ID, "err", err)
+		return true
+	}
+	return !takenOver
+}
+
+// humanPromptedInRange reports whether a person prompted sessionID at any time
+// in [from, before), ignoring Waypoint's own and harness-injected prompts.
+func (s *Service) humanPromptedInRange(ctx context.Context, sessionID, from, before int64) (bool, error) {
+	if before <= from {
+		return false, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, data, typed_kind FROM session_events
+		WHERE session_id = ? AND kind = 'prompt' AND created_at >= ? AND created_at < ?`, sessionID, from, before)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var detail, data, typed string
+		if err := rows.Scan(&detail, &data, &typed); err != nil {
+			return false, err
+		}
+		text, _ := parsePromptEventData(detail, data)
+		if !ownPrompt(text, typed) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // reviewAutopilotPause evaluates the usage/quota pause that applies to st's
