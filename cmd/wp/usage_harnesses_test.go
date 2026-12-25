@@ -807,18 +807,21 @@ func TestReportUsagePanelBoundariesAndErrors(t *testing.T) {
 			t.Fatalf("zero-byte OpenCode DB should not error: %v", err)
 		}
 
-		// (b) Corrupt OpenCode DB (SQLite header + garbage) surfaces in unreadable_files.
-		whWrite(t, zeroDB, "SQLite format 3\x00corrupt-garbage-bytes")
-		out.Reset()
-		if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
-			t.Fatalf("window scan on corrupt OpenCode DB failed: %v", err)
-		}
-		var corruptRep whReport
-		if err := json.Unmarshal(out.Bytes(), &corruptRep); err != nil {
-			t.Fatal(err)
-		}
-		if corruptRep.NotKnown.UnreadableCnt != 1 {
-			t.Fatalf("corrupt OpenCode DB unreadable_count = %d, want 1", corruptRep.NotKnown.UnreadableCnt)
+		// (b) Corrupt OpenCode DB surfaces in unreadable_files both with a valid SQLite
+		//     header + garbage body AND with a damaged/truncated magic header (audit 6258.2).
+		for _, body := range []string{"SQLite format 3\x00corrupt-garbage-bytes", "truncated"} {
+			whWrite(t, zeroDB, body)
+			out.Reset()
+			if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+				t.Fatalf("window scan on corrupt OpenCode DB (%q) failed: %v", body, err)
+			}
+			var corruptRep whReport
+			if err := json.Unmarshal(out.Bytes(), &corruptRep); err != nil {
+				t.Fatal(err)
+			}
+			if corruptRep.NotKnown.UnreadableCnt != 1 {
+				t.Fatalf("corrupt OpenCode DB (%q) unreadable_count = %d, want 1", body, corruptRep.NotKnown.UnreadableCnt)
+			}
 		}
 
 		// (c) Family-inherited model (claude-opus-5-6 -> claude-opus-5-5):
@@ -901,11 +904,19 @@ func TestReportUsagePanelBoundariesAndErrors(t *testing.T) {
 		}
 
 		// (e) Admin-deleted tombstone model stays unpriced (assumed=true -> unpriced_models)
-		//     and never falls through to CostHint (audit 6249.1).
-		delPrices := []burnPrice{{Model: "gemini-4-neon", Deleted: true}}
+		//     and never falls through to CostHint (audit 6249.1); explicit $0 live row stays
+		//     exact ($0, assumed=false) and beats CostHint (audit 6258.1).
+		delPrices := []burnPrice{
+			{Model: "gemini-4-neon", Deleted: true},
+			{Model: "free-local-model", Input: 0, Output: 0, Deleted: false},
+		}
 		parts, assumed, _ := resolveHarnessCost(delPrices, "gemini-4-neon-high", 100000, 1000, 0, 0, 0, 5.0, false)
 		if parts.total() != 0 || !assumed {
 			t.Fatalf("deleted tombstone model: parts=%+v assumed=%v, want $0 / assumed=true", parts, assumed)
+		}
+		zeroParts, zeroAssumed, _ := resolveHarnessCost(delPrices, "free-local-model", 100000, 1000, 0, 0, 0, 5.0, false)
+		if zeroParts.total() != 0 || zeroAssumed {
+			t.Fatalf("explicit $0 live model: parts=%+v assumed=%v, want $0 / assumed=false", zeroParts, zeroAssumed)
 		}
 
 		// (f) Empty home with ANTIGRAVITY_APP_DATA_DIR discovers env-configured Antigravity

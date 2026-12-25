@@ -64,7 +64,7 @@ type harnessToolCall struct {
 // family-inherited matches report assumedAs in --session (matching burnTree.price).
 func resolveHarnessCost(prices []burnPrice, model string, in, out, cw5, cw1, cr int64, costHint float64, guardFallback bool) (parts whParts, assumed bool, assumedAs string) {
 	p, exact, known, deleted := burnPriceLookup(prices, model)
-	if exact && known && !deleted {
+	if exact && !deleted {
 		inUSD, outUSD, cw5USD, cw1USD, crUSD := p.costParts(model, in, out, cw5, cw1, cr)
 		return whParts{Input: inUSD, Output: outUSD, Write5m: cw5USD, Write1h: cw1USD, Read: crUSD}, false, ""
 	}
@@ -132,6 +132,7 @@ func discoverReportUsageFiles(dir string, since time.Duration) ([]usageFile, err
 				Path:    dbPath,
 				Session: "opencode",
 				Kind:    "main",
+				FileKey: "opencode/db",
 				Harness: "opencode",
 				Main:    true,
 			})
@@ -1950,6 +1951,9 @@ func ocPartOutcome(pd ocPartData) string {
 }
 
 func parseOpenCodeDB(dbPath, onlySession string, sinceMS int64, emit func(harnessCall)) error {
+	if !isSQLiteFile(dbPath) {
+		return fmt.Errorf("opencode database %s is not a valid SQLite file", dbPath)
+	}
 	db, err := sql.Open("sqlite", openCodeDSN(dbPath))
 	if err != nil {
 		return err

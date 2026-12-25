@@ -545,7 +545,7 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 		return parseGeminiCLIHarnessFile(f, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
 	case "opencode":
 		sc.mem = nil
-		if isSQLiteFile(f.Path) {
+		if f.FileKey == "opencode/db" || isSQLiteFile(f.Path) {
 			return parseOpenCodeDB(f.Path, "", sc.since, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
 		}
 		return parseOpenCodeJSONLFile(f, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
