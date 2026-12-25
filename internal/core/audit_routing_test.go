@@ -2434,18 +2434,18 @@ func TestLocalFallbackPrefersFreshFamilyAndHigherHeadroom(t *testing.T) {
 // that runner goes offline.
 func TestWarmResumePinsToPriorRunnerAcrossMultiRunnerFleet(t *testing.T) {
 	be := newBabysitEnv(t)
-	r1 := be.runner(be.admin, "chiron", func(r *RunnerRegistration) {
+	r1 := be.runner(be.admin, "runner1", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}}
 		r.Features = []string{FeatureConfine, FeatureAudit}
 	})
-	r2 := be.runner(be.admin, "legba", func(r *RunnerRegistration) {
+	r2 := be.runner(be.admin, "runner2", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}}
 		r.Features = []string{FeatureConfine, FeatureAudit}
 	})
 	pr := be.openMine()
 	now := be.clockNow()
 
-	// Audit 1 runs on legba (r2) and saves a warm session.
+	// Audit 1 runs on runner2 (r2) and saves a warm session.
 	a1, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -2453,12 +2453,12 @@ func TestWarmResumePinsToPriorRunnerAcrossMultiRunnerFleet(t *testing.T) {
 	be.s.Wait()
 	w1 := be.env.poll(be.admin, r2, RunnerPoll{})
 	if w1.Job == nil {
-		t.Fatal("expected legba to claim audit 1")
+		t.Fatal("expected runner2 to claim audit 1")
 	}
 	warmRes, _ := json.Marshal(map[string]any{
 		"answer":       "Clean.",
 		"structured":   map[string]any{"summary": "Clean.", "findings": []any{}},
-		"warm_session": "sess-legba-1",
+		"warm_session": "sess-runner2-1",
 		"warm_until":   now.Add(20 * time.Minute).UnixMilli(),
 	})
 	if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, w1.Job.ID, RunnerFinish{State: "done", Result: warmRes}); err != nil {
@@ -2467,33 +2467,33 @@ func TestWarmResumePinsToPriorRunnerAcrossMultiRunnerFleet(t *testing.T) {
 	be.s.Wait()
 	_ = a1
 
-	// Audit 2 is a warm follow-up: must pin to legba (r2), NOT chiron (r1).
+	// Audit 2 is a warm follow-up: must pin to runner2 (r2), NOT runner1 (r1).
 	if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID}); err != nil {
 		t.Fatal(err)
 	}
 	be.s.Wait()
-	if wChiron := be.env.poll(be.admin, r1, RunnerPoll{}); wChiron.Job != nil {
-		t.Fatalf("chiron claimed warm-resume job pinned to legba: %+v", wChiron.Job)
+	if wRunner1 := be.env.poll(be.admin, r1, RunnerPoll{}); wRunner1.Job != nil {
+		t.Fatalf("runner1 claimed warm-resume job pinned to runner2: %+v", wRunner1.Job)
 	}
-	wLegba := be.env.poll(be.admin, r2, RunnerPoll{})
-	if wLegba.Job == nil {
-		t.Fatal("expected legba to claim its pinned warm-resume job")
+	wRunner2 := be.env.poll(be.admin, r2, RunnerPoll{})
+	if wRunner2.Job == nil {
+		t.Fatal("expected runner2 to claim its pinned warm-resume job")
 	}
 	var j2 AgentJob
-	if err := json.Unmarshal(wLegba.Job.Input, &j2); err != nil {
+	if err := json.Unmarshal(wRunner2.Job.Input, &j2); err != nil {
 		t.Fatal(err)
 	}
-	if j2.ResumeSession != "sess-legba-1" {
-		t.Fatalf("audit 2 ResumeSession = %q, want sess-legba-1", j2.ResumeSession)
+	if j2.ResumeSession != "sess-runner2-1" {
+		t.Fatalf("audit 2 ResumeSession = %q, want sess-runner2-1", j2.ResumeSession)
 	}
-	if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wLegba.Job.ID, RunnerFinish{State: "done", Result: warmRes}); err != nil {
+	if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wRunner2.Job.ID, RunnerFinish{State: "done", Result: warmRes}); err != nil {
 		t.Fatal(err)
 	}
 	be.s.Wait()
 
-	// Mark legba offline (last_seen_at > runnerOnlineWindow ago): audit 3 must fall
-	// back to unpinned so chiron can claim it without deadlocking.
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE name = 'legba'`, now.Add(-10*time.Minute).UnixMilli()); err != nil {
+	// Mark runner2 offline (last_seen_at > runnerOnlineWindow ago): audit 3 must fall
+	// back to unpinned so runner1 can claim it without deadlocking.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE name = 'runner2'`, now.Add(-10*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID}); err != nil {
@@ -2502,6 +2502,6 @@ func TestWarmResumePinsToPriorRunnerAcrossMultiRunnerFleet(t *testing.T) {
 	be.s.Wait()
 	wFallback := be.env.poll(be.admin, r1, RunnerPoll{})
 	if wFallback.Job == nil {
-		t.Fatal("expected chiron to claim audit 3 once legba went offline")
+		t.Fatal("expected runner1 to claim audit 3 once runner2 went offline")
 	}
 }

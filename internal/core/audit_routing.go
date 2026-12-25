@@ -1211,6 +1211,9 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 	if a == nil || !strings.EqualFold(m.CLI, "cursor") || a.explicitModels || !auditAllowsRouting(a.Purpose, a.requestKey, a.targetFamily) {
 		return cursorYieldDecision{}
 	}
+	if adaptiveCursorSlot(a.chain) < 0 {
+		return cursorYieldDecision{}
+	}
 	if custom, err := s.hasCustomAdminAuditModels(ctx); err != nil || custom {
 		return cursorYieldDecision{}
 	}
