@@ -8,7 +8,19 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 )
+
+func gaugeVal(t *testing.T, g prometheus.Gauge) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := g.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetGauge().GetValue()
+}
 
 func TestMergeSteps(t *testing.T) {
 	at := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
@@ -753,26 +765,59 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	if !hasAlert(b, "not on "+ciUrgentRunnerLabel) {
 		t.Errorf("CIBoard missing urgent_lane_missed alert: %+v", b.Alerts)
 	}
+	// Audit #6237.2: global Prometheus gauge tracks fleet-wide urgent lane runs
+	// from the unfiltered snapshot and is NOT clobbered when a non-admin user
+	// without project access calls CIBoard.
+	if got := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); got != 1 {
+		t.Errorf("missed gauge after admin read = %v, want 1", got)
+	}
+	vera := e.user("vera", false)
+	vb, err := e.s.CIBoard(e.ctx, vera)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasAlert(vb, "not on "+ciUrgentRunnerLabel) {
+		t.Errorf("hidden project leaked urgent_lane_missed alert to non-member: %+v", vb.Alerts)
+	}
+	if got := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); got != 1 {
+		t.Errorf("missed gauge clobbered by non-admin read = %v, want 1", got)
+	}
 
-	// Event mismatch: a push to main matching an urgent PR SHA or a non-push PR
-	// run on a branch named wp-queue/...-urgent without ci-urgent must not fire.
+	// Audit #6237.1: SweepCIHealth automatically notifies admins when urgent
+	// lane routing fails, and deduplicates repeat sweeps.
+	e.s.SweepCIHealth(e.ctx)
+	e.s.SweepCIHealth(e.ctx)
+	var notified int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM notifications WHERE kind = ? AND user_id = ? AND title LIKE ?`,
+		NotifyCI, e.admin.User.ID, "%not on "+ciUrgentRunnerLabel+"%").Scan(&notified); err != nil || notified != 1 {
+		t.Errorf("SweepCIHealth urgent_lane_missed notifications = %d (err=%v), want 1", notified, err)
+	}
+
+	// Audit #6237.3: event mismatches (push to main matching urgent PR SHA,
+	// pull_request on wp-queue/*-urgent without label, workflow_dispatch, and
+	// schedule) must not fire urgent_lane_missed.
 	dMismatch := &CIDoctor{}
 	doctorFindings(dMismatch, &CIBoard{
 		Pools: []CIPool{{ForgeID: f.ID, Runners: []CIPoolRunner{{Name: "legba", Labels: []string{"forgejo-ci-urgent"}, Capacity: 2}}}},
 		Runs: []CIRun{
 			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 201, RunNumber: 8171, Event: "push", Ref: "main", PR: &CIPRRef{Number: 900, Urgent: true}}},
 			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 202, RunNumber: 8172, Event: "pull_request", Ref: "wp-queue/main/900-abc-urgent"}},
+			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 203, RunNumber: 8173, Event: "workflow_dispatch", Ref: "feat-urgent", PR: &CIPRRef{Number: 900, Urgent: true}}},
+			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 204, RunNumber: 8174, Event: "schedule", Ref: "main", PR: &CIPRRef{Number: 900, Urgent: true}}},
 		},
 		Queued: []CIJob{
 			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 201}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
 			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 202}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
+			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 203}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
+			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 204}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
 		},
 	}, now)
 	if slices.ContainsFunc(dMismatch.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" }) {
 		t.Errorf("unexpected urgent_lane_missed on event mismatch: %+v", dMismatch.Findings)
 	}
 
-	// Once routed to forgejo-ci-urgent, the finding disappears.
+	// Once routed to forgejo-ci-urgent, the finding disappears and the gauge
+	// flips from missed=1 to routed=1.
 	a.reply["GET /repos/acme/app/actions/runs/200/jobs"] = []map[string]any{
 		{"id": 2001, "run_id": 200, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-urgent"}},
 	}
@@ -783,6 +828,9 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	}
 	if slices.ContainsFunc(d.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" }) {
 		t.Errorf("unexpected urgent_lane_missed once routed to forgejo-ci-urgent: %+v", d.Findings)
+	}
+	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 1 || gotM != 0 {
+		t.Errorf("gauges once routed = (routed=%v, missed=%v), want (1, 0)", gotR, gotM)
 	}
 
 	// Observed (empty-labels) pools do not advertise forgejo-ci-urgent, so no

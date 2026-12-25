@@ -493,7 +493,8 @@ func (s *Service) buildCISnapshot(ctx context.Context, b *ciBuild) {
 	defer cancel()
 	snap, err = s.readCI(rctx)
 	if err == nil {
-		s.notePoolSaturation(snap) // WP-509
+		s.notePoolSaturation(snap)          // WP-509
+		s.noteUrgentLaneMetrics(rctx, snap) // WP-2851
 	}
 	completed = true
 }
@@ -1598,16 +1599,14 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 			out = append(out, CIAlert{Level: "warn", Title: "Couldn't read Actions of " + r.Repo, Body: r.Error})
 		}
 	}
-	missed, routed := ciUrgentLaneAudit(b)
-	ciUrgentLaneRuns.WithLabelValues("routed").Set(float64(routed))
-	ciUrgentLaneRuns.WithLabelValues("missed").Set(float64(len(missed)))
+	missed, _ := ciUrgentLaneAudit(b)
 	for _, r := range missed {
 		what := r.Ref
 		if r.PR != nil {
 			what = fmt.Sprintf("#%d", r.PR.Number)
 		}
 		out = append(out, CIAlert{
-			Level: "warn",
+			Level: "error",
 			Title: fmt.Sprintf("%s run #%d (%s) is urgent but its jobs are not on %s", r.Repo, r.RunNumber, what, ciUrgentRunnerLabel),
 			Body:  "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
 			URL:   r.URL,

@@ -2991,11 +2991,12 @@ func doctorUrgentLaneRouting(b *CIBoard, add func(CIFinding)) {
 			what = fmt.Sprintf("#%d", r.PR.Number)
 			prNum = r.PR.Number
 		}
-		add(CIFinding{Level: "warn", Kind: "urgent_lane_missed", Repo: r.Repo, PR: prNum,
+		add(CIFinding{Level: "problem", Kind: "urgent_lane_missed", Repo: r.Repo, PR: prNum,
 			Title:  fmt.Sprintf("%s run #%d (%s) is urgent but its jobs are not on %s", r.Repo, r.RunNumber, what, ciUrgentRunnerLabel),
 			Detail: "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
 			Next:   "update the repo's workflow runs-on expression to check both pull_request ci-urgent labels and refs/heads/wp-queue/*-urgent",
-			URL:    r.URL})
+			URL:    r.URL,
+			key:    fmt.Sprintf("urgent_lane_missed:%d:%s:%d", r.ForgeID, strings.ToLower(r.Repo), r.RunID)})
 	}
 }
 

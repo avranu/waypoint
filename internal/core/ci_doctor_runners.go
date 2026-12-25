@@ -316,7 +316,7 @@ const (
 // ciNotifyKinds are the findings worth a notification: a CI job or line
 // that won't move by itself, or a host that is unfit. The rest wait on the
 // board and `wp ci doctor`.
-var ciNotifyKinds = map[string]bool{"line_stalled": true, "host_no_progress": true, "pool_no_progress": true, "pool": true, "gateway_audit_stalled": true}
+var ciNotifyKinds = map[string]bool{"line_stalled": true, "host_no_progress": true, "pool_no_progress": true, "pool": true, "gateway_audit_stalled": true, "urgent_lane_missed": true}
 
 // SweepCIHealth reads the doctor's findings on a clock and tells the admins
 // about the ones nobody would otherwise notice (WP-838).

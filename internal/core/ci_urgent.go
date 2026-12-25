@@ -35,12 +35,91 @@ var (
 
 // ciRefWantsUrgent reports whether r should be routed to forgejo-ci-urgent,
 // matching .forgejo/workflows/ci.yml: push runs on wp-queue/...-urgent branches
-// and non-push runs for ci-urgent pull requests (WP-2851).
+// and pull_request runs for ci-urgent pull requests (WP-2851).
 func ciRefWantsUrgent(r CIRef) bool {
-	if r.Event == "push" || r.Event == "" {
+	switch r.Event {
+	case "push", "":
 		return isUrgentStackBranch(r.Ref)
+	case "pull_request", "pull_request_target":
+		return r.PR != nil && r.PR.Urgent
+	default:
+		return false
 	}
-	return r.PR != nil && r.PR.Urgent
+}
+
+// noteUrgentLaneMetrics updates waypoint_ci_urgent_lane_runs from the full,
+// unfiltered fleet snapshot so per-actor visibility filters and failed reads
+// never clobber global telemetry (WP-2851).
+func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
+	if snap == nil {
+		return
+	}
+	hosts, err := s.ciHosts(ctx)
+	if err != nil {
+		s.log.WarnContext(ctx, "read CI hosts for urgent-lane metrics", "err", err)
+	}
+	urgentForge := map[int64]bool{}
+	for _, d := range snap.repos {
+		if d == nil || d.ref.forge == nil {
+			continue
+		}
+		fid := d.ref.forge.ID
+		if urgentForge[fid] {
+			continue
+		}
+		_, runners := ciPoolModel(snap.pools[fid], snap.runners[fid].list, 1)
+		if rp := reportedPool(hosts[fid], snap.pools[fid], 1); rp != nil {
+			runners = rp
+		}
+		for _, rn := range runners {
+			if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
+				urgentForge[fid] = true
+				break
+			}
+		}
+	}
+	var routed, missed int
+	for _, d := range snap.repos {
+		if d == nil || d.err != nil || d.ref.forge == nil || !urgentForge[d.ref.forge.ID] {
+			continue
+		}
+		fid := d.ref.forge.ID
+		for _, run := range d.active {
+			ref := CIRef{ForgeID: fid, Repo: d.ref.repo, Ref: run.PrettyRef, Event: run.Event, SHA: run.CommitSHA}
+			if pr, found := snap.prs[ciPRKey(fid, d.ref.repo, ref.SHA)]; found {
+				ref.PR = &pr
+			}
+			if !ciRefWantsUrgent(ref) {
+				continue
+			}
+			jobs := d.jobs[run.ID]
+			if runTerminalFailed(jobs) {
+				continue
+			}
+			var active, urgent bool
+			for _, j := range jobs {
+				if !ciPending(j.Status) || len(j.RunsOn) == 0 {
+					continue
+				}
+				if j.Status == "running" || j.Status == "waiting" {
+					active = true
+				}
+				if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+					urgent = true
+				}
+			}
+			if !active {
+				continue
+			}
+			if urgent {
+				routed++
+			} else {
+				missed++
+			}
+		}
+	}
+	ciUrgentLaneRuns.WithLabelValues("routed").Set(float64(routed))
+	ciUrgentLaneRuns.WithLabelValues("missed").Set(float64(missed))
 }
 
 // ciUrgentLaneAudit checks active non-hidden urgent runs on forges whose pool
