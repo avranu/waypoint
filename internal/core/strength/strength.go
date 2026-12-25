@@ -74,15 +74,19 @@ var rankedRepresentatives = map[string]string{
 }
 
 // RankedFamilyModels returns one parsed Model per ranked family, weakest
-// tier first. Candidates carry no version or effort beyond what their
-// representative name encodes, so tier decides comparisons against them —
-// exactly the existence question cross-family verification satisfiability
-// asks (WP-6118.1).
+// tier first. Versions are stripped from every candidate (WP-6124.1): a
+// versioned representative ("gpt-5", "o3") would compare weaker than a
+// newer same-lineage finder and poison satisfiability, so tier alone
+// decides comparisons against candidates — exactly the existence question
+// cross-family verification satisfiability asks (WP-6118.1). Names are
+// kept for gateway-family derivation by callers.
 func RankedFamilyModels() []Model {
 	out := make([]Model, 0, len(rankedRepresentatives))
 	for _, tier := range tiers {
 		for _, fam := range tier {
-			out = append(out, Parse(rankedRepresentatives[fam], ""))
+			m := Parse(rankedRepresentatives[fam], "")
+			m.Major, m.Minor = 0, 0
+			out = append(out, m)
 		}
 	}
 	return out

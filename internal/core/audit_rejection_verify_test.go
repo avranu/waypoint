@@ -615,6 +615,43 @@ func TestRankedFamilyModelsGatewayFamilies(t *testing.T) {
 	}
 }
 
+// 6124.1: an OpenAI finder newer than the versioned gpt/o-series
+// representatives must not make verification statically unsatisfiable —
+// with claude and gemini excluded, a gpt verifier exists and runs.
+func TestCrossFamilyVerificationGPTFinderVersionedCandidateSatisfiable(t *testing.T) {
+	setup := func(t *testing.T, answer string) *rejectionEnv {
+		t.Helper()
+		re := newRejectionEnv(t, "gpt-5.2-codex")
+		re.exec(`UPDATE code_audits SET author_model = 'claude-sonnet-5-5' WHERE id = ?`, re.audit)
+		configureRejectionGateway(t, re, &fakeGateway{
+			answer: answer,
+			served: "gpt-5.2-codex",
+		})
+		return re
+	}
+
+	t.Run("verifier_disagrees_refuses", func(t *testing.T) {
+		re := setup(t, `{"accept_rejection":false,"claims_verified":true,"finding_valid":true,"tests_checked":true,"reason":"real bug"}`)
+		err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1 holds lock")
+		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "disagreed") {
+			t.Fatalf("gpt verifier should have run and disagreed: err = %v", err)
+		}
+		if f := re.finding(1); f.State != "open" {
+			t.Fatalf("state = %q, want open", f.State)
+		}
+	})
+
+	t.Run("verifier_agrees_accepts_verified", func(t *testing.T) {
+		re := setup(t, `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`)
+		if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1 holds lock"); err != nil {
+			t.Fatalf("gpt verifier agreeing: %v", err)
+		}
+		if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+			t.Fatalf("finding = %+v, want verified_cross_family by gpt-5.2-codex", f)
+		}
+	})
+}
+
 // 6118.1a: a Tier-4 finder with the claude family excluded has no satisfiable
 // verifier — resolved statically in prepare, strength fallback accepts and
 // the gateway is never called.
