@@ -92,12 +92,18 @@ one holds (wp ask, run, todo and change take them as --closes-when):
   cmd-ok=COMMAND             exits 0 on a person's runner (people only)`,
 			examples: []string{"wp request watch R-12 pr-merged=#15", "wp request watch R-12 url-ok=https://app.example.com/healthz --check-every 1m"}, run: requestWatch},
 		{name: "withdraw", args: "CODE... [-m WHY]", summary: "take back open requests you no longer need",
-			about: `The agent that asked, or the person it is for, can withdraw an open request.
-Another unrestricted agent on the same account may also withdraw a moot
-agent-filed ask (question) once its asking session has ended, with a non-empty
--m WHY reason (recorded in the note and audit log for the person to review);
-change, permission, command, action, env-vouch and server requests stay asker-
-or person-only.`,
+			about: `The asking session, the person it is for, or a project owner / admin may withdraw
+an open request. Another unrestricted agent on the same account may withdraw any
+agent-filed request (regardless of kind) with a mandatory -m WHY reason when:
+  - the server verifies objective mootness (all commands already exited 0,
+    referenced audit findings settled, linked issue closed/superseded, PR
+    merged/closed, deleted ephemeral runner worktree, or exact duplicate), OR
+  - it is an ended-session agent question, OR
+  - the withdrawing session's model and reasoning effort are at least as strong
+    as the filer's (flagship+ for server-filed/unrecorded requests) AND an
+    independent cross-family safety/reason assessor approves the reason.
+Provenance (model strength, proof or assessor verdict) is recorded on the
+request and in the audit log. Person-filed requests stay person-only.`,
 			examples: []string{"wp request withdraw R-12 -m \"main is pushed, so the repo exists now\"", "wp request withdraw R-12,13,15"}, run: requestWithdraw},
 		{name: "answer", args: `CODE ["TEXT"] [--choice A]...`, summary: "(people) answer a question",
 			examples: []string{`wp request answer R-12 --choice sqlite`, `wp request answer R-12 "Use sqlite for now"`}, run: requestDecide("answer")},
@@ -172,12 +178,18 @@ type reqView struct {
 		} `json:"runs"`
 	} `json:"cells"`
 	Result struct {
-		Commit   string `json:"commit"`
-		Branch   string `json:"branch"`
-		PRURL    string `json:"pr_url"`
-		Reason   string `json:"reason"`
-		NoChange bool   `json:"no_change"`
-		Rule     string `json:"rule"`
+		Commit               string `json:"commit"`
+		Branch               string `json:"branch"`
+		PRURL                string `json:"pr_url"`
+		Reason               string `json:"reason"`
+		NoChange             bool   `json:"no_change"`
+		Rule                 string `json:"rule"`
+		MootPredicate        string `json:"moot_predicate"`
+		MootProof            string `json:"moot_proof"`
+		WithdrawnBy          string `json:"withdrawn_by"`
+		WithdrawerStrength   string `json:"withdrawer_strength"`
+		WithdrawalAssessor   string `json:"withdrawal_assessor"`
+		WithdrawalAssessment string `json:"withdrawal_assessment"`
 	} `json:"result"`
 	// A permission request's allow rules a person may add (WP-233).
 	Rules []struct {
@@ -340,6 +352,15 @@ func (r *reqView) text(diffs bool) string {
 	}
 	if r.Note != "" {
 		b.WriteString("Note: " + r.Note + "\n")
+	}
+	if r.Result.MootProof != "" {
+		fmt.Fprintf(&b, "Verified moot (%s): %s\n", r.Result.MootPredicate, r.Result.MootProof)
+	}
+	if r.Result.WithdrawerStrength != "" {
+		fmt.Fprintf(&b, "Withdrawer strength: %s\n", r.Result.WithdrawerStrength)
+	}
+	if r.Result.WithdrawalAssessor != "" {
+		fmt.Fprintf(&b, "Withdrawal assessed by %s: %s\n", r.Result.WithdrawalAssessor, r.Result.WithdrawalAssessment)
 	}
 	for _, f := range r.Files {
 		mark := "M"
@@ -678,6 +699,8 @@ func requestCells(c *cli, args []string, kind, name string) error {
 	details := fs.String("d", "", "why (`MARKDOWN`)")
 	title := fs.String("title", "", "a shorter `TITLE`")
 	issue := fs.String("issue", "", "the `ISSUE` it is about")
+	forceNew := fs.Bool("new", false, "file a new request even if a duplicate or moot check matches")
+	force := fs.Bool("force", false, "alias for --new")
 	fu := addFollowupFlags(fs)
 	alias(fs, "details", "d")
 	pos, err := c.parse(fs, args)
@@ -714,6 +737,9 @@ func requestCells(c *cli, args []string, kind, name string) error {
 	if err := fu.apply(body); err != nil {
 		return err
 	}
+	if *forceNew || *force {
+		body["force"] = true
+	}
 	return c.fileRequest(body)
 }
 
@@ -742,6 +768,8 @@ func requestChange(c *cli, args []string) error {
 	details := fs.String("d", "", "why (`MARKDOWN`)")
 	title := fs.String("title", "", "a `TITLE` other than the message")
 	issue := fs.String("issue", "", "the `ISSUE` it is about")
+	forceNew := fs.Bool("new", false, "file a new request even if a duplicate or moot check matches")
+	force := fs.Bool("force", false, "alias for --new")
 	fu := addFollowupFlags(fs)
 	alias(fs, "message", "m")
 	alias(fs, "details", "d")
@@ -841,6 +869,9 @@ func requestChange(c *cli, args []string) error {
 	}
 	if err := fu.apply(body); err != nil {
 		return err
+	}
+	if *forceNew || *force {
+		body["force"] = true
 	}
 	if err := c.fileRequest(body); err != nil {
 		return err

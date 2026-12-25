@@ -540,6 +540,10 @@ func (s *Store) CreateToken(ctx context.Context, q kernel.Queryer, actor *kernel
 	if len(agent) > 100 {
 		return "", nil, kernel.Invalid("agent names can be at most 100 characters")
 	}
+	lowAgent := strings.ToLower(agent)
+	if strings.HasPrefix(lowAgent, "waypoint/") || strings.HasPrefix(lowAgent, "automation/") {
+		return "", nil, kernel.Invalid("agent names cannot use the reserved waypoint/ or automation/ prefix")
+	}
 	tok := NewToken("wpt_")
 	now := s.k.NowMS()
 	var exp any

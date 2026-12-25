@@ -758,9 +758,326 @@ func (s *Service) closeStaleRequests(ctx context.Context) int {
 		err := rows.Scan(&id, &key, &status)
 		return id, fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, status), err
 	})
+	n += s.closeStaleSucceededCommands(ctx)
+	n += s.closeStaleMootOpenRequests(ctx)
 	n += s.closeStaleBabysitRequests(ctx)
 	n += s.expireClearedLines(ctx)
 	return n
+}
+
+// closeStaleSucceededCommands closes historical open command requests whose
+// cells all already ran with state='done', exit_code=0, and exact command
+// (WP-2856). Uses RequestDone + stale=true + told=true so old sessions are not
+// woken while recording the command as done.
+func (s *Service) closeStaleSucceededCommands(ctx context.Context) int {
+	total := 0
+	var cursor int64
+	for {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id FROM requests r
+			WHERE r.state = 'open' AND r.kind = 'command' AND r.id > ?
+			  AND EXISTS (SELECT 1 FROM request_cells c WHERE c.request_id = r.id)
+			ORDER BY r.id LIMIT ?`, cursor, staleSweepBatch)
+		if err != nil {
+			s.log.WarnContext(ctx, "find already-succeeded command requests", "err", err)
+			return total
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return total
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return total
+		}
+		for _, id := range ids {
+			cursor = id
+			ok, err := s.allCommandCellsSucceededTx(ctx, s.db.R, id)
+			if err != nil || !ok {
+				continue
+			}
+			var closed bool
+			err = s.write(ctx, SystemActor(), func(t *tx) error {
+				stillOK, err := s.allCommandCellsSucceededTx(ctx, t, id)
+				if err != nil || !stillOK {
+					return err
+				}
+				closed, err = s.finishAutoCloseTx(ctx, t, id, RequestDone, closedByWatch, "Closed automatically: every requested command already ran and exited 0.", true, true)
+				return err
+			})
+			if err != nil {
+				s.log.WarnContext(ctx, "close already-succeeded command request", "request", id, "err", err)
+				continue
+			}
+			if closed {
+				total++
+			}
+		}
+		if len(ids) < staleSweepBatch {
+			return total
+		}
+	}
+}
+
+// closeStaleMootOpenRequests sweeps open manual requests for deterministic
+// mootness conditions not covered by the simple SQL joins above (WP-2856, WP-504):
+//   - referenced audit findings are all decided
+//   - linked or title-named issue is cancelled, superseded by a Done issue, or
+//     duplicate of a resolved issue
+//   - title-named PR merged/closed since asked, or pre-ship action/command on a
+//     Done issue / merged PR
+//   - command filed in an ephemeral runner job worktree after its asking session
+//     ended with an embedded job path, no runnable checkout, or a resolved PR/issue.
+func (s *Service) closeStaleMootOpenRequests(ctx context.Context) int {
+	total := 0
+	var cursor int64
+	now := s.nowMS()
+	for {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.user_id, r.project_id, r.session_id, r.issue_id, r.kind, r.title, r.created_at
+			FROM requests r
+			WHERE r.state = 'open' AND r.tool_use_id = '' AND r.source != 'auto'
+			  AND r.agent != '' AND r.agent NOT LIKE 'waypoint/%'
+			  AND r.id > ?
+			ORDER BY r.id LIMIT ?`, cursor, staleSweepBatch)
+		if err != nil {
+			s.log.WarnContext(ctx, "scan open requests for moot sweep", "err", err)
+			return total
+		}
+		type row struct {
+			id, userID, createdAt int64
+			projectID, sessionID  sql.NullInt64
+			issueID               sql.NullInt64
+			kind, title           string
+		}
+		var list []row
+		for rows.Next() {
+			var x row
+			if err := rows.Scan(&x.id, &x.userID, &x.projectID, &x.sessionID, &x.issueID, &x.kind, &x.title, &x.createdAt); err != nil {
+				rows.Close()
+				return total
+			}
+			list = append(list, x)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return total
+		}
+		for _, x := range list {
+			cursor = x.id
+			if s.staleMootNote(ctx, s.db.R, x.id, x.userID, x.projectID, x.sessionID, x.issueID, x.kind, x.title, x.createdAt, now) == "" {
+				continue
+			}
+			// Re-verify inside the write transaction before closing so a finding
+			// reopened, issue un-cancelled, or PR reopened concurrently never
+			// causes a stale-evidence TOCTOU dismissal.
+			var closed bool
+			err := s.write(ctx, SystemActor(), func(t *tx) error {
+				var curUserID, curCreatedAt int64
+				var curProjectID, curSessionID, curIssueID sql.NullInt64
+				var curKind, curTitle, curAgent, curState string
+				if err := t.QueryRowContext(ctx, `SELECT user_id, project_id, session_id, issue_id, kind, title, agent, state, created_at FROM requests WHERE id = ?`, x.id).
+					Scan(&curUserID, &curProjectID, &curSessionID, &curIssueID, &curKind, &curTitle, &curAgent, &curState, &curCreatedAt); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return nil
+					}
+					return err
+				}
+				if curState != RequestOpen || curAgent == "" || strings.HasPrefix(curAgent, "waypoint/") {
+					return nil
+				}
+				note := s.staleMootNote(ctx, t, x.id, curUserID, curProjectID, curSessionID, curIssueID, curKind, curTitle, curCreatedAt, s.nowMS())
+				if note == "" {
+					return nil
+				}
+				var cerr error
+				closed, cerr = s.closeStaleRequestTx(ctx, t, x.id, note)
+				return cerr
+			})
+			if err != nil {
+				s.log.WarnContext(ctx, "close stale moot request", "request", x.id, "err", err)
+				continue
+			}
+			if closed {
+				total++
+			}
+		}
+		if len(list) < staleSweepBatch {
+			return total
+		}
+	}
+}
+
+func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID int64, projectID, sessionID, issueID sql.NullInt64, kind, title string, createdAt, now int64) string {
+	cells, machine, err := loadRequestCellsTx(ctx, q, reqID)
+	if err != nil {
+		return ""
+	}
+	reqStub := &Request{ID: reqID, userID: userID, projectID: projectID, sessionID: sessionID, issueID: issueID, Kind: kind, Title: title}
+	sessEnded, sess, err := s.askingSessionEndedTx(ctx, q, reqStub, now)
+	if err != nil {
+		return ""
+	}
+
+	// 1. Audit findings explicitly referenced by the request are all settled
+	// (fixed/rejected). Skip permission requests (handled by expiry).
+	if projectID.Valid && kind != RequestPermission {
+		if refs, actionIntent := extractAuditFindingRefs(title, cells); len(refs) > 0 {
+			if decided, maxDecided, summary, err := s.auditFindingsDecidedTx(ctx, q, projectID.Int64, refs); err == nil && decided {
+				if actionIntent || maxDecided >= createdAt {
+					return "Closed automatically: " + summary + ", so this request is moot."
+				}
+			}
+		}
+	}
+
+	// 2. Resolve linked issue (explicit issue_id or single unambiguous title key
+	// within the request's project).
+	targetIssueID := issueID
+	titleResolved := false
+	if !targetIssueID.Valid && projectID.Valid {
+		if iss, err := s.resolveSingleTitleIssueTx(ctx, q, nil, projectID, true, title); err == nil && iss != nil {
+			targetIssueID = sql.NullInt64{Int64: iss.ID, Valid: true}
+			titleResolved = true
+		}
+	}
+	if targetIssueID.Valid {
+		var key, stName, stCat string
+		var resolvedAt sql.NullInt64
+		if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number, st.name, st.category, i.resolved_at
+			FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
+			WHERE i.id = ?`, targetIssueID.Int64).Scan(&key, &stName, &stCat, &resolvedAt); err == nil {
+			resolvedAfterAsk := resolvedAt.Valid && resolvedAt.Int64 >= createdAt
+			// Cancelled issue (including historical requests with issue_id IS NULL)
+			// that was cancelled after the request was filed.
+			if stCat == "canceled" && resolvedAfterAsk {
+				return fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, stName)
+			}
+			// Superseded by a Done issue.
+			var supKey, supStatus string
+			if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || s.number, st.name
+				FROM issue_relations ir
+				JOIN issues s ON s.id = ir.source_id
+				JOIN projects p ON p.id = s.project_id
+				JOIN statuses st ON st.id = s.status_id
+				WHERE ir.kind = 'supersedes' AND ir.target_id = ? AND st.category = 'done'
+				LIMIT 1`, targetIssueID.Int64).Scan(&supKey, &supStatus); err == nil {
+				return fmt.Sprintf("Closed automatically: %s was superseded by %s (%s), so this request is moot.", key, supKey, supStatus)
+			}
+			// Marked duplicate of a resolved issue.
+			var dupKey, dupStatus string
+			if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || t2.number, st.name
+				FROM issue_relations ir
+				JOIN issues t2 ON t2.id = ir.target_id
+				JOIN projects p ON p.id = t2.project_id
+				JOIN statuses st ON st.id = t2.status_id
+				WHERE ir.kind = 'duplicates' AND ir.source_id = ? AND st.category IN ('done', 'canceled')
+				LIMIT 1`, targetIssueID.Int64).Scan(&dupKey, &dupStatus); err == nil {
+				return fmt.Sprintf("Closed automatically: %s duplicates %s (%s), so this request is moot.", key, dupKey, dupStatus)
+			}
+			// Done issue: close pre-ship workflow actions/commands, or title-linked
+			// question/permission/change requests resolved since asked.
+			if stCat == "done" && resolvedAfterAsk {
+				if isPreShipWorkflowRequest(kind, title, cells) || (titleResolved && (kind == RequestQuestion || kind == RequestPermission || kind == RequestChange)) {
+					return fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, stName)
+				}
+			}
+		}
+	}
+
+	// 3. Title explicitly names a single PR (not a post-merge rollout/backport)
+	// that merged or closed since the request was filed.
+	defRepo := s.defaultRepoForRequestTx(ctx, q, projectID, sessionID)
+	if prRepo, prNum, ok := extractSingleTitlePRRef(title, defRepo); ok {
+		if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
+			return fmt.Sprintf("Closed automatically: pull request %s#%d is %s since this was asked, so it is moot.", prRepo, prNum, prState)
+		}
+	}
+
+	// 4. Pre-ship workflow action/command whose linked issue PR or session branch PR merged.
+	if isPreShipWorkflowRequest(kind, title, cells) {
+		if targetIssueID.Valid {
+			if prRepo, prNum, prState, found, err := s.lookupIssueTerminalPRTx(ctx, q, projectID, targetIssueID.Int64, createdAt); err == nil && found && prState == "merged" {
+				return fmt.Sprintf("Closed automatically: pull request %s#%d merged since this was asked, so this pre-ship request is moot.", prRepo, prNum)
+			}
+		}
+		if sess != nil && sess.Repo != "" && sess.Branch != "" {
+			var prRepo string
+			var prNum int
+			if err := q.QueryRowContext(ctx, `SELECT pr.repo, pr.number
+				FROM requests r
+				JOIN agent_sessions x ON x.id = r.session_id
+				JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
+				WHERE r.id = ? AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
+				  AND x.branch != pr.base_ref
+				  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
+				  AND pr.outside = 0
+				  AND `+sessionBranchForgeMatchSQL+`
+				LIMIT 1`, reqID).Scan(&prRepo, &prNum); err == nil {
+				return fmt.Sprintf("Closed automatically: pull request %s#%d merged since this was asked, so this pre-ship request is moot.", prRepo, prNum)
+			}
+		}
+	}
+
+	// 5. Ended ephemeral runner job worktree command (WP-504, WP-2856).
+	if kind == RequestCommand && sessEnded && sess != nil {
+		rn := s.runnerOnMachine(ctx, userID, cmp(machine, sess.Machine))
+		var workDirs []string
+		if rn != nil && rn.WorkDir != "" {
+			workDirs = append(workDirs, rn.WorkDir)
+		}
+		inJobWorktree := false
+		for _, c := range cells {
+			if bad := findEmbeddedJobWorktree(c.Command, workDirs...); bad != "" {
+				return fmt.Sprintf("Closed automatically: command targets deleted runner job worktree %s and its asking session has ended.", bad)
+			}
+			dir := cmp(c.Dir, sess.Cwd)
+			if clean, isJob := isJobWorktree(dir, rn); isJob {
+				inJobWorktree = true
+				if _, derr := s.commandDirOn(ctx, userID, rn, dir, sess.Repo); derr != nil && !errors.Is(derr, ErrNoRunner) {
+					return fmt.Sprintf("Closed automatically: filed in deleted runner job worktree %s with no runnable checkout after the session ended.", clean)
+				}
+			}
+		}
+		if inJobWorktree {
+			// Command came from an ended ephemeral runner job: if its branch PR
+			// merged/closed or its linked issue resolved, the job's command is dead.
+			if sess.Repo != "" && sess.Branch != "" {
+				var prRepo, prState string
+				var prNum int
+				if err := q.QueryRowContext(ctx, `SELECT pr.repo, pr.number, pr.state
+					FROM requests r
+					JOIN agent_sessions x ON x.id = r.session_id
+					JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
+					WHERE r.id = ? AND pr.state IN ('merged', 'closed')
+					  AND x.branch != pr.base_ref
+					  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
+					  AND pr.outside = 0
+					  AND `+sessionBranchForgeMatchSQL+`
+					  AND (pr.state = 'merged' OR NOT EXISTS (
+					    SELECT 1 FROM pull_requests op
+					    WHERE op.forge_id = pr.forge_id AND op.repo = pr.repo COLLATE NOCASE AND op.head_ref = pr.head_ref AND op.state IN ('open', 'draft')
+					      AND (op.head_repo = '' OR op.head_repo = op.repo COLLATE NOCASE) AND op.outside = 0
+					  ))
+					ORDER BY (pr.state = 'merged') DESC, pr.id DESC LIMIT 1`, reqID).Scan(&prRepo, &prNum, &prState); err == nil {
+					return fmt.Sprintf("Closed automatically: ephemeral runner job ended and pull request %s#%d is %s.", prRepo, prNum, prState)
+				}
+			}
+			if targetIssueID.Valid {
+				var key, stName string
+				if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number, st.name
+					FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
+					WHERE i.id = ? AND st.category IN ('done', 'canceled')`, targetIssueID.Int64).Scan(&key, &stName); err == nil {
+					return fmt.Sprintf("Closed automatically: ephemeral runner job ended and %s is %s.", key, stName)
+				}
+			}
+		}
+	}
+
+	return ""
 }
 
 // prStaleNote scans a (request id, repo, number) row into the closing note.

@@ -190,6 +190,18 @@ type RequestResult struct {
 	// ConvertedToRef is the bug report ref (e.g. "WP:B-12") created when a
 	// person converted this request into a bug report (WP-ADR172).
 	ConvertedToRef string `json:"converted_to_ref,omitempty"`
+	// MootPredicate and MootProof record the server-verified objective mootness
+	// evidence when another agent withdraws an objectively moot request (WP-2858).
+	MootPredicate string `json:"moot_predicate,omitempty"`
+	MootProof     string `json:"moot_proof,omitempty"`
+	// WithdrawnBy, WithdrawerStrength, WithdrawalAssessor, and
+	// WithdrawalAssessment record honest provenance when another competent agent
+	// withdraws a request via Waypoint's competence + safety/reason gates
+	// (WP-2858, Jess #7947).
+	WithdrawnBy          string `json:"withdrawn_by,omitempty"`
+	WithdrawerStrength   string `json:"withdrawer_strength,omitempty"`
+	WithdrawalAssessor   string `json:"withdrawal_assessor,omitempty"`
+	WithdrawalAssessment string `json:"withdrawal_assessment,omitempty"`
 }
 
 // RequestSession is the session a request came from, in brief.
@@ -1247,6 +1259,17 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 			}
 		}
 	}
+	if !issueID.Valid && in.Issue == "" && !strings.EqualFold(in.Project, "me") && in.Source != requestAuto && in.ToolUseID == "" && in.envRead == nil {
+		if iss, err := s.resolveSingleTitleIssueTx(ctx, t, actor, projectID, in.Project != "", in.Title); err != nil {
+			return 0, false, err
+		} else if iss != nil {
+			issueID = sql.NullInt64{Int64: iss.ID, Valid: true}
+			// Keep project_id consistent with issue_id whenever in.Project was not explicitly overridden.
+			if in.Project == "" || !projectID.Valid {
+				projectID = sql.NullInt64{Int64: iss.ProjectID, Valid: true}
+			}
+		}
+	}
 	var sessionID sql.NullInt64
 	if sess != nil {
 		sessionID = sql.NullInt64{Int64: sess.ID, Valid: true}
@@ -1278,10 +1301,26 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 			return 0, false, err
 		}
 	}
+	if !in.Force && in.Source != requestAuto && in.ToolUseID == "" && in.envRead == nil {
+		if err := s.checkFilingMootTx(ctx, t, actor, projectID, issueID, sess, in, cells); err != nil {
+			return 0, false, err
+		}
+	}
 	if in.CheckPrecedent && in.Kind == RequestQuestion && !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" {
 		if dupID, ok, err := s.findOpenDuplicateQuestionTx(ctx, t, actor, projectID, issueID, in, at); err != nil {
 			return 0, false, err
 		} else if ok {
+			return dupID, false, nil
+		}
+	}
+	if !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" && (in.Kind == RequestCommand || in.Kind == RequestAction || in.Kind == RequestChange) {
+		machine, sessRepo := "", ""
+		if sess != nil {
+			machine, sessRepo = sess.Machine, sess.Repo
+		}
+		if dupID, _, err := s.findOpenDuplicateNonQuestionTx(ctx, t, actor.ID(), projectID, issueID, in.Kind, in.Title, in.Body, pay.Message, machine, sessRepo, cells, pay.Files, 0, false); err != nil {
+			return 0, false, err
+		} else if dupID != 0 {
 			return dupID, false, nil
 		}
 	}
@@ -2398,10 +2437,9 @@ func hasControlChar(s string) bool {
 	return false
 }
 
-// loadRequestsTx loads one request inside a transaction (so it sees the
-// state the writer holds).
-func (s *Service) loadRequestsTx(ctx context.Context, t *tx, actor *Actor, id int64) (*Request, error) {
-	r, err := s.scanRequest(t.QueryRowContext(ctx, `SELECT `+requestCols+` FROM requests r WHERE r.id = ?`, id))
+// loadRequestsQ loads one request using any queryer (s.db.R or *tx).
+func (s *Service) loadRequestsQ(ctx context.Context, q queryer, actor *Actor, id int64) (*Request, error) {
+	r, err := s.scanRequest(q.QueryRowContext(ctx, `SELECT `+requestCols+` FROM requests r WHERE r.id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notFound("request")
 	}
@@ -2410,17 +2448,23 @@ func (s *Service) loadRequestsTx(ctx context.Context, t *tx, actor *Actor, id in
 	}
 	var key string
 	if r.projectID.Valid {
-		_ = t.QueryRowContext(ctx, `SELECT key FROM projects WHERE id = ?`, r.projectID.Int64).Scan(&key)
+		_ = q.QueryRowContext(ctx, `SELECT key FROM projects WHERE id = ?`, r.projectID.Int64).Scan(&key)
 	}
 	r.Code = fmt.Sprintf("R-%d", r.Number)
 	r.Ref = requestRef(key, r.Number)
 	r.URL = "/requests/" + r.Ref
 	r.User = &UserRef{ID: r.userID}
-	if u, err := s.userByID(ctx, t, r.userID); err == nil {
+	if u, err := s.userByID(ctx, q, r.userID); err == nil {
 		ref := u.Ref()
 		r.User = &ref
 	}
 	return r, nil
+}
+
+// loadRequestsTx loads one request inside a transaction (so it sees the
+// state the writer holds).
+func (s *Service) loadRequestsTx(ctx context.Context, t *tx, actor *Actor, id int64) (*Request, error) {
+	return s.loadRequestsQ(ctx, t, actor, id)
 }
 
 // checkAnswers validates a person's answers against the questions and
@@ -2524,12 +2568,17 @@ const (
 	withdrawEndedMootAsk
 )
 
+// isServerAgent reports whether name uses a reserved Waypoint server-subsystem
+// prefix (case-insensitive).
+func isServerAgent(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(low, "waypoint/") || strings.HasPrefix(low, "automation/")
+}
+
 // canWithdrawEndedAsk reports whether actor (a different agent on the same
 // user's account) may withdraw r as a moot agent-filed question whose asking
-// session has ended (WP-2459). Change, permission, command, action, env-vouch,
-// and server/babysit requests are never withdrawable by another agent. Fails
-// closed if the asking session row is missing.
-func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, r *Request, now int64) (bool, error) {
+// session has ended (WP-2459). Fails closed if the asking session row is missing.
+func (s *Service) canWithdrawEndedAsk(ctx context.Context, q queryer, actor *Actor, r *Request, now int64) (bool, error) {
 	if actor == nil || actor.User == nil || r.userID != actor.ID() {
 		return false, nil
 	}
@@ -2539,11 +2588,11 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 	if r.Kind != RequestQuestion || r.EnvRead != nil {
 		return false, nil
 	}
-	if r.Agent == "" || strings.HasPrefix(r.Agent, "waypoint/") || !r.sessionID.Valid {
+	if r.Agent == "" || isServerAgent(r.Agent) || !r.sessionID.Valid {
 		return false, nil
 	}
 	var toolUseID string
-	if err := t.QueryRowContext(ctx, `SELECT tool_use_id FROM requests WHERE id = ?`, r.ID).Scan(&toolUseID); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT tool_use_id FROM requests WHERE id = ?`, r.ID).Scan(&toolUseID); err != nil {
 		return false, err
 	}
 	if isReservedAutoToolUseID(toolUseID) {
@@ -2552,7 +2601,7 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 	var state string
 	var lastSeen int64
 	var endedAt sql.NullInt64
-	err := t.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&state, &lastSeen, &endedAt)
+	err := q.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&state, &lastSeen, &endedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -2560,6 +2609,64 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 		return false, err
 	}
 	return endedAt.Valid || sessionState(state, lastSeen, now) == SessionEnded, nil
+}
+
+// isSameRequestAsker reports whether actor is the exact authenticated agent
+// (and, when session-bound, the exact session) that filed r, an in-process
+// server subsystem withdrawing its own server-filed request (e.g.
+// waypoint/babysit withdrawing a settled park question), or the person
+// themselves acting directly (or from an unrestricted personal agent shell
+// with no agent session).
+func isSameRequestAsker(actor *Actor, r *Request) bool {
+	if actor == nil || actor.User == nil || r.userID != actor.ID() {
+		return false
+	}
+	if actor.ActsAsPerson() {
+		return true
+	}
+	// Person-filed requests (r.Agent == "") are never withdrawn by agents or agent shells.
+	if r.Agent == "" {
+		return false
+	}
+	// In-process server subsystems (e.g. waypoint/babysit in babysit_assess.go)
+	// have TokenID == 0 and no external agent/session/job/MCP/automation context.
+	if isServerAgent(r.Agent) {
+		return actor.TokenID == 0 && actor.AgentEnv == "" && actor.Session == 0 && !actor.Restricted() && actor.Scope == nil && actor.RunnerJob == 0 && actor.Automation == nil && !actor.MCP && strings.EqualFold(actor.AgentName(), r.Agent)
+	}
+	// Person running `wp request dismiss/withdraw` inside an agent shell with
+	// their own unrestricted token (no agent identity, no agent session, no
+	// scope, job, automation, or MCP) on a regular agent-filed request.
+	if actor.AgentName() == "" && actor.Session == 0 && !actor.Restricted() && actor.Scope == nil && actor.RunnerJob == 0 && actor.Automation == nil && !actor.MCP {
+		return true
+	}
+	// External agent callers must never claim a server agent identity, and
+	// MCP/automation/scoped/job actors cannot bypass via name matching.
+	if isServerAgent(actor.AgentName()) || actor.MCP || actor.Automation != nil {
+		return false
+	}
+	if actor.AgentName() != r.Agent {
+		return false
+	}
+	// When the request was filed from a session, require the exact same session ID.
+	// When sessionless, require the caller also be sessionless and unrestricted so
+	// a weaker agent session sharing a generic harness name cannot bypass gates.
+	if r.sessionID.Valid {
+		return actor.Session == r.sessionID.Int64
+	}
+	return actor.Session == 0 && !actor.Restricted() && actor.Scope == nil && actor.RunnerJob == 0
+}
+
+// isEligibleCrossAgentWithdrawer reports whether actor passes the baseline
+// account and privilege requirements for cross-agent withdrawal on r.
+func isEligibleCrossAgentWithdrawer(actor *Actor, r *Request) bool {
+	if actor == nil || actor.User == nil || r.userID != actor.ID() {
+		return false
+	}
+	if actor.Restricted() || actor.Scope != nil || actor.RunnerJob != 0 || actor.Automation != nil || actor.MCP {
+		return false
+	}
+	// Person-filed requests (r.Agent == "") are never withdrawn by agents.
+	return r.Agent != ""
 }
 
 // requireUnscopedDirectPerson enforces that actor is a signed-in person acting
@@ -2598,15 +2705,110 @@ func (s *Service) canWithdrawOwnerOrAdmin(ctx context.Context, t *tx, actor *Act
 	return role >= RoleOwner, nil
 }
 
-// WithdrawRequest takes back an open request: the agent that asked, the person
+// prepareCrossAgentWithdrawal runs OUTSIDE any SQLite write transaction
+// (wplint writeclosure) when a non-owner agent calls WithdrawRequest on a
+// same-account request. Request kind does NOT restrict withdrawal (WP-2858
+// #7947): any agent-filed request may be withdrawn when:
+//   - server-verified objective mootness holds (fast, deterministic), OR
+//   - it is an ended-session agent question (WP-2459 fast path), OR
+//   - the withdrawing agent's authoritative model & reasoning effort are at
+//     least as strong as the filer's (and >= TierMid; TierFlagship+ for
+//     waypoint/ or unrecorded filers) AND an independent cross-family
+//     safety/reason assessor approves the stated -m WHY reason.
+func (s *Service) prepareCrossAgentWithdrawal(ctx context.Context, actor *Actor, r *Request, reason string) (*withdrawGateApproval, error) {
+	if !isEligibleCrossAgentWithdrawer(actor, r) {
+		return nil, fmt.Errorf("only the agent that asked, the person it is for, a project owner, or an admin can withdraw %s: %w", r.Code, ErrForbidden)
+	}
+	now := s.nowMS()
+
+	// Fast path 1: ended-session agent-filed question (WP-2459).
+	if endedAsk, err := s.canWithdrawEndedAsk(ctx, s.db.R, actor, r, now); err != nil {
+		return nil, err
+	} else if endedAsk {
+		if r.State != RequestOpen {
+			return nil, invalid("%s is already %s", r.Code, r.State)
+		}
+		if reason == "" {
+			return nil, invalid("withdrawing another agent's moot question %s requires a reason (-m WHY)", r.Code)
+		}
+		app := &withdrawGateApproval{endedAsk: true}
+		if wm, werr := rejecterModel(ctx, s.db.R, actor); werr == nil && wm.Known() {
+			app.withdrawerModel = wm.Name
+			app.withdrawerEffort = wm.Effort
+		}
+		return app, nil
+	}
+
+	// Fast path 2: server-verified objective mootness (any request kind, zero LLM).
+	if moot, err := s.evaluateObjectiveMootnessTx(ctx, s.db.R, actor, r, now); err != nil {
+		return nil, err
+	} else if moot != nil {
+		if r.State != RequestOpen {
+			return nil, invalid("%s is already %s", r.Code, r.State)
+		}
+		if reason == "" {
+			return nil, invalid("withdrawing another agent's moot %s request %s requires a reason (-m WHY)", r.Kind, r.Code)
+		}
+		app := &withdrawGateApproval{moot: moot, strengthLabel: "objective_moot"}
+		if wm, werr := rejecterModel(ctx, s.db.R, actor); werr == nil && wm.Known() {
+			app.withdrawerModel = wm.Name
+			app.withdrawerEffort = wm.Effort
+		}
+		return app, nil
+	}
+
+	// Path 3 (WP-2858 #7947): competent model + reasoning effort AND independent
+	// cross-family assessment of the prose reason & safety. Works for any
+	// request kind (question, command, action, change, permission, env-vouch,
+	// waypoint/).
+	withdrawer, err := rejecterModel(ctx, s.db.R, actor)
+	if err != nil {
+		return nil, err
+	}
+	filer, err := filerStrengthTx(ctx, s.db.R, r)
+	if err != nil {
+		return nil, err
+	}
+	isWP := isServerAgent(r.Agent)
+	ok, strengthLabel, why := checkWithdrawerCompetence(withdrawer, filer, isWP)
+	if !ok {
+		return nil, fmt.Errorf("cannot withdraw %s: %s (and no server-verified objective mootness predicate holds): %w", r.Code, why, ErrForbidden)
+	}
+	if r.State != RequestOpen {
+		return nil, invalid("%s is already %s", r.Code, r.State)
+	}
+	if reason == "" {
+		return nil, invalid("withdrawing another agent's %s request %s requires a solid reason (-m WHY)", r.Kind, r.Code)
+	}
+	verdict, err := s.assessAgentWithdrawal(ctx, actor, r, reason, withdrawer, filer, strengthLabel)
+	if err != nil {
+		return nil, err
+	}
+	return &withdrawGateApproval{
+		withdrawerModel:  withdrawer.Name,
+		withdrawerEffort: withdrawer.Effort,
+		strengthLabel:    strengthLabel,
+		assessorModel:    verdict.AssessorModel,
+		assessment:       verdict.Assessment,
+	}, nil
+}
+
+// WithdrawRequest takes back an open request: the asking session, the person
 // it is for, or a project owner / global admin acting directly as a person
-// (WP-1983, WP-ADR172) no longer needs the answer. Another unrestricted agent
-// on the same user's account may also withdraw a moot agent-filed question once
-// its asking session has ended, supplying a non-empty reason (stored on the
-// request note and audited for the person to review, WP-2459); change,
-// permission, command, action, env-vouch, and server-filed requests remain
-// forbidden for other agents. reason, if given, is kept as the request's note
-// for the person to read (WP-198).
+// (WP-1983, WP-ADR172) may withdraw it. Another unrestricted agent on the same
+// user's account may withdraw any agent-filed request (regardless of kind)
+// with a mandatory -m WHY reason when either:
+//   - the server verifies an objective mootness predicate (command already
+//     exited 0, audit findings settled, issue closed/superseded, PR merged/
+//     closed, deleted ephemeral worktree, or exact duplicate), OR
+//   - it is an ended-session agent question (WP-2459), OR
+//   - the withdrawing agent's authoritative model & reasoning effort are at
+//     least as strong as the filer's (and >= TierMid; TierFlagship+ for
+//     waypoint/ or unrecorded filers) AND an independent cross-family safety
+//     and reason assessor approves the withdrawal (WP-2858, Jess #7947).
+//
+// Full provenance (withdrawer model/strength, mootness proof or assessor
+// verdict) is persisted on the request result and audited.
 func (s *Service) WithdrawRequest(ctx context.Context, actor *Actor, ref, reason string) (*Request, error) {
 	return s.withdrawRequest(ctx, actor, ref, reason, withdrawEndedMootAsk)
 }
@@ -2626,6 +2828,23 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 	if err != nil {
 		return nil, err
 	}
+
+	// Pre-flight check outside the write transaction so cross-family reason &
+	// safety assessment never holds the SQLite write lock (wplint writeclosure).
+	var preApproval *withdrawGateApproval
+	if scope == withdrawEndedMootAsk {
+		preReq, perr := s.loadRequestsQ(ctx, s.db.R, actor, id)
+		if perr != nil {
+			return nil, perr
+		}
+		if preReq.userID == actor.ID() && !isSameRequestAsker(actor, preReq) {
+			preApproval, err = s.prepareCrossAgentWithdrawal(ctx, actor, preReq, reason)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	var withdrawnNow int64
 	err = s.write(ctx, actor, func(t *tx) error {
 		r, err := s.loadRequestsTx(ctx, t, actor, id)
@@ -2636,6 +2855,7 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 		withdrawnNow = now
 		crossAgent := false
 		ownerOverride := false
+		var approval *withdrawGateApproval
 		if r.userID != actor.ID() {
 			ok := false
 			if scope == withdrawEndedMootAsk {
@@ -2648,44 +2868,120 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 				return fmt.Errorf("only the agent that asked, the person it is for, a project owner, or an admin can withdraw %s: %w", r.Code, ErrForbidden)
 			}
 			ownerOverride = true
-		} else if (actor.Restricted() || actor.AgentName() != "") && r.Agent != actor.AgentName() {
-			ok := false
-			if scope == withdrawEndedMootAsk {
-				ok, err = s.canWithdrawEndedAsk(ctx, t, actor, r, now)
+		} else if !isSameRequestAsker(actor, r) {
+			if scope != withdrawEndedMootAsk || preApproval == nil || !isEligibleCrossAgentWithdrawer(actor, r) {
+				return fmt.Errorf("only the agent that asked, the person it is for, a project owner, or an admin can withdraw %s: %w", r.Code, ErrForbidden)
+			}
+			// Re-verify gates inside the write transaction to prevent TOCTOU.
+			switch {
+			case preApproval.endedAsk:
+				ok, err := s.canWithdrawEndedAsk(ctx, t, actor, r, now)
 				if err != nil {
 					return err
 				}
+				if !ok {
+					return fmt.Errorf("only the agent that asked, the person it is for, a project owner, or an admin can withdraw %s: %w", r.Code, ErrForbidden)
+				}
+			case preApproval.moot != nil:
+				moot, err := s.evaluateObjectiveMootnessTx(ctx, t, actor, r, now)
+				if err != nil {
+					return err
+				}
+				if moot == nil {
+					return fmt.Errorf("cannot withdraw %s: objective mootness condition no longer holds: %w", r.Code, ErrForbidden)
+				}
+				preApproval.moot = moot
+			default:
+				withdrawer, err := rejecterModel(ctx, t, actor)
+				if err != nil {
+					return err
+				}
+				filer, err := filerStrengthTx(ctx, t, r)
+				if err != nil {
+					return err
+				}
+				ok, strengthLabel, why := checkWithdrawerCompetence(withdrawer, filer, isServerAgent(r.Agent))
+				if !ok {
+					return fmt.Errorf("cannot withdraw %s: %s: %w", r.Code, why, ErrForbidden)
+				}
+				preApproval.strengthLabel = strengthLabel
 			}
-			if !ok {
-				return fmt.Errorf("only the agent that asked, the person it is for, a project owner, or an admin can withdraw %s: %w", r.Code, ErrForbidden)
-			}
+			approval = preApproval
 			crossAgent = true
 		}
 		if r.State != RequestOpen {
 			return invalid("%s is already %s", r.Code, r.State)
 		}
 		if crossAgent && reason == "" {
-			return invalid("withdrawing another agent's moot question %s requires a reason (-m WHY)", r.Code)
+			return invalid("withdrawing another agent's %s request %s requires a reason (-m WHY)", r.Kind, r.Code)
 		}
 		var decidedBy, decidedAt any
 		if ownerOverride {
 			decidedBy = actor.ID()
 			decidedAt = now
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE requests SET state = 'withdrawn', decision = 'withdraw', note = CASE WHEN ? != '' THEN ? ELSE note END, decided_by = ?, decided_at = ?, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ?`,
-			reason, reason, decidedBy, decidedAt, now, now, r.ID); err != nil {
-			return err
+		if approval != nil && (approval.moot != nil || approval.assessorModel != "" || approval.strengthLabel != "") {
+			resObj := r.Result
+			resObj.WithdrawnBy = cmp(actor.AgentName(), approval.withdrawerModel)
+			if approval.strengthLabel != "" {
+				resObj.WithdrawerStrength = approval.strengthLabel
+			}
+			if approval.moot != nil {
+				resObj.MootPredicate = approval.moot.Predicate
+				resObj.MootProof = approval.moot.Proof
+			}
+			if approval.assessorModel != "" {
+				resObj.WithdrawalAssessor = approval.assessorModel
+				resObj.WithdrawalAssessment = approval.assessment
+			}
+			rawResult, err := json.Marshal(resObj)
+			if err != nil {
+				return err
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE requests SET state = 'withdrawn', decision = 'withdraw', note = CASE WHEN ? != '' THEN ? ELSE note END, result = ?, decided_by = ?, decided_at = ?, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ?`,
+				reason, reason, string(rawResult), decidedBy, decidedAt, now, now, r.ID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := t.ExecContext(ctx, `UPDATE requests SET state = 'withdrawn', decision = 'withdraw', note = CASE WHEN ? != '' THEN ? ELSE note END, decided_by = ?, decided_at = ?, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ?`,
+				reason, reason, decidedBy, decidedAt, now, now, r.ID); err != nil {
+				return err
+			}
 		}
 		e := requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, RequestWithdrawn, r.userID, r.projectID, r.sessionID, r.Title, r.Agent)
 		e.Data["decision"] = "withdrawn"
 		if crossAgent {
 			e.Data["withdrawn_by"] = actor.AgentName()
+			if approval != nil {
+				if approval.withdrawerModel != "" {
+					e.Data["withdrawer_model"] = approval.withdrawerModel
+				}
+				if approval.strengthLabel != "" {
+					e.Data["withdrawer_strength"] = approval.strengthLabel
+				}
+				if approval.moot != nil {
+					e.Data["moot_predicate"] = approval.moot.Predicate
+					e.Data["moot_proof"] = approval.moot.Proof
+				}
+				if approval.assessorModel != "" {
+					e.Data["withdrawal_assessor"] = approval.assessorModel
+				}
+			}
 		} else if ownerOverride && actor.User != nil && actor.User.Username != "" {
 			e.Data["withdrawn_by_user"] = actor.User.Username
 		}
 		t.emit(e)
+		auditDetail := reason
+		if approval != nil {
+			switch {
+			case approval.moot != nil:
+				auditDetail = fmt.Sprintf("[%s] %s (%s)", approval.moot.Predicate, reason, approval.moot.Proof)
+			case approval.assessorModel != "":
+				auditDetail = fmt.Sprintf("[%s | assessed by %s] %s (%s)", approval.strengthLabel, approval.assessorModel, reason, approval.assessment)
+			}
+		}
 		t.audit(AuditEntry{Action: "request.withdraw", Category: AuditApproval, ProjectID: derefInt(ptrInt(r.projectID)), TargetType: "request", TargetID: r.ID,
-			Target: r.Ref + " " + r.Title, URL: r.URL, Detail: excerpt(reason, 200), About: r.Agent})
+			Target: r.Ref + " " + r.Title, URL: r.URL, Detail: excerpt(auditDetail, 200), About: r.Agent})
 		return nil
 	})
 	if err != nil {

@@ -1016,12 +1016,21 @@ func TestFailedRunGoesBackToTheAgent(t *testing.T) {
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{Decision: "done"}); !IsInvalid(err) {
 		t.Fatalf("decided a request that went back: %v", err)
 	}
-	run.finish(r, runIt(q.Ref), RunnerJob{State: "done", ExitCode: &zero, Output: "ok\n"})
+	// Running again reopens the failed request while it runs, and once every
+	// cell finishes with exit 0 it auto-completes as done and notifies the agent (WP-2856).
+	jobID := runIt(q.Ref)
 	if got := state(q.Ref); got.State != RequestOpen || got.DecidedAt != nil || got.Error != "" || len(got.Cells[0].Runs) != 4 {
-		t.Fatalf("run again: %s %v %q runs %d", got.State, got.DecidedAt, got.Error, len(got.Cells[0].Runs))
+		t.Fatalf("reopened while running: %s %v %q runs %d", got.State, got.DecidedAt, got.Error, len(got.Cells[0].Runs))
 	}
 	if res := r.stop(); strings.Contains(res.Text, "Roll out devhost") {
-		t.Fatalf("a reopened request was delivered: %q", res.Text)
+		t.Fatalf("a reopened request was delivered before finishing: %q", res.Text)
+	}
+	run.finish(r, jobID, RunnerJob{State: "done", ExitCode: &zero, Output: "ok\n"})
+	if got := state(q.Ref); got.State != RequestDone || got.Decision != "ran" || got.DecidedBy == nil || got.DecidedBy.Username != "ana" || got.DecidedAt == nil || got.Error != "" || len(got.Cells[0].Runs) != 4 {
+		t.Fatalf("after exit 0: %s decision=%q by=%+v at=%v err=%q runs=%d", got.State, got.Decision, got.DecidedBy, got.DecidedAt, got.Error, len(got.Cells[0].Runs))
+	}
+	if res := r.stop(); !strings.Contains(res.Text, "Roll out devhost") || !strings.Contains(res.Text, "(exit 0)") {
+		t.Fatalf("auto-completed command not delivered to agent: %q", res.Text)
 	}
 	a := r.ask(RequestInput{Kind: RequestAction, Title: "Set the secret, then check", Cells: []CellInput{{Command: "make check-secret"}}})
 	run.finish(r, runIt(a.Ref), RunnerJob{State: "failed", ExitCode: &one})
