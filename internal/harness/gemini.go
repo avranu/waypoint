@@ -30,6 +30,7 @@ func (geminiAdapter) Caps() Capabilities {
 		PostToolContext:     true,  // AfterTool accepts hookSpecificOutput.additionalContext
 		DeferredContextHook: false, // BeforeTool notes defer to AfterTool/BeforeAgent via PostToolContext
 		StopSystemMessage:   true,
+		PreToolClassifier:   true,
 	}
 }
 

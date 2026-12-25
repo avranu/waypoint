@@ -1,0 +1,396 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
+)
+
+const permissionClassifierTimeout = 60 * time.Second
+
+type classifierToolCall struct {
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
+}
+
+type classifierPayload struct {
+	ConversationID        string             `json:"conversationId"`
+	Cwd                   string             `json:"cwd"`
+	WorkspacePaths        []string           `json:"workspacePaths"`
+	ArtifactDirectoryPath string             `json:"artifactDirectoryPath"`
+	ToolCall              classifierCallWire `json:"toolCall"`
+}
+
+type classifierCallWire struct {
+	ID   string         `json:"id"`
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
+}
+
+type classifierReply struct {
+	Decision           string `json:"decision"`
+	Reason             string `json:"reason"`
+	HookSpecificOutput *struct {
+		PermissionDecision       string `json:"permissionDecision"`
+		PermissionDecisionReason string `json:"permissionDecisionReason"`
+	} `json:"hookSpecificOutput"`
+}
+
+func (r classifierReply) normalized() (decision, reason string) {
+	if r.Decision != "" {
+		return r.Decision, r.Reason
+	}
+	if r.HookSpecificOutput != nil {
+		switch r.HookSpecificOutput.PermissionDecision {
+		case "allow":
+			return "auto_approve", r.HookSpecificOutput.PermissionDecisionReason
+		case "deny":
+			return "deny", r.HookSpecificOutput.PermissionDecisionReason
+		default:
+			return r.HookSpecificOutput.PermissionDecision, r.HookSpecificOutput.PermissionDecisionReason
+		}
+	}
+	return "", ""
+}
+
+// classifierExecFn executes the user's permission classifier script with
+// Antigravity-wire JSON on stdin and returns its first-line JSON decision.
+// Swapped in tests when needed; defaults to invoking python3 directly.
+var classifierExecFn = runPermissionClassifierScript
+
+// resolvePermissionClassifier returns the path to the user's configured
+// permission classifier script (pre_tool_guard.py), or "" when disabled or
+// absent. Setting WP_PERMISSION_CLASSIFIER="" explicitly disables the bridge.
+func resolvePermissionClassifier() string {
+	if fromEnv, set := os.LookupEnv("WP_PERMISSION_CLASSIFIER"); set {
+		return strings.TrimSpace(fromEnv)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	candidates := []string{
+		filepath.Join(home, ".gemini", "config", "hooks", "pre_tool_guard.py"),
+	}
+	for _, c := range candidates {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func runPermissionClassifierScript(ctx context.Context, scriptPath string, payload []byte) (classifierReply, bool) {
+	ctx, cancel := context.WithTimeout(ctx, permissionClassifierTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", scriptPath) // #nosec G204 -- user's configured local permission classifier script
+	cmd.Stdin = bytes.NewReader(payload)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return classifierReply{}, false
+	}
+	line := strings.TrimSpace(strings.SplitN(stdout.String(), "\n", 2)[0])
+	if line == "" {
+		return classifierReply{}, false
+	}
+	var rep classifierReply
+	if err := json.Unmarshal([]byte(line), &rep); err != nil {
+		return classifierReply{}, false
+	}
+	return rep, true
+}
+
+// canonicalClassifierCalls translates a canonical harness.Event into one or
+// more Antigravity-wire toolCall payloads for the user's permission classifier.
+// Multi-file edits (apply_patch, multiedit) and multi-resource permissions emit
+// one call per target so every affected path or resource is evaluated.
+// Returns nil for unrecognized cache-miss permission actions so callers fail
+// safe without auto-approving unknown permission scopes.
+func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
+	var m map[string]any
+	if len(ev.ToolInput) > 0 {
+		_ = json.Unmarshal(ev.ToolInput, &m)
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	strSlice := func(key string) []string {
+		raw, ok := m[key].([]any)
+		if !ok {
+			return nil
+		}
+		var out []string
+		for _, item := range raw {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	nonEmptyResources := func() []string {
+		var out []string
+		for _, r := range ev.PermissionResources {
+			if s := strings.TrimSpace(r); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	filePaths := func() []string {
+		paths := strSlice("file_paths")
+		if len(paths) == 0 {
+			if p := str("file_path", "filePath", "path"); p != "" {
+				paths = []string{p}
+			}
+		}
+		if len(paths) == 0 && !ev.FromCache {
+			paths = nonEmptyResources()
+		}
+		if len(paths) == 0 {
+			return []string{""}
+		}
+		return paths
+	}
+
+	switch ev.ToolName {
+	case harness.ToolBash:
+		cwd := str("cwd", "workdir", "directory", "working_directory")
+		cmds := strSlice("commands")
+		if len(cmds) == 0 {
+			if cmd := str("command", "cmd"); cmd != "" {
+				cmds = []string{cmd}
+			} else if !ev.FromCache {
+				cmds = nonEmptyResources()
+			}
+		}
+		if len(cmds) == 0 {
+			cmds = []string{""}
+		}
+		calls := make([]classifierToolCall, 0, len(cmds))
+		for _, cmd := range cmds {
+			calls = append(calls, classifierToolCall{
+				Name: "run_command",
+				Args: map[string]any{"CommandLine": cmd, "Cwd": cwd},
+			})
+		}
+		return calls
+
+	case harness.ToolRead:
+		paths := filePaths()
+		calls := make([]classifierToolCall, 0, len(paths))
+		for _, p := range paths {
+			calls = append(calls, classifierToolCall{
+				Name: "read_file",
+				Args: map[string]any{"Path": p},
+			})
+		}
+		return calls
+
+	case harness.ToolWrite:
+		content, _ := m["content"].(string)
+		paths := filePaths()
+		calls := make([]classifierToolCall, 0, len(paths))
+		for _, p := range paths {
+			calls = append(calls, classifierToolCall{
+				Name: "write_to_file",
+				Args: map[string]any{"Path": p, "Content": content},
+			})
+		}
+		return calls
+
+	case harness.ToolEdit, harness.ToolMultiEdit, harness.ToolNotebookEdit:
+		paths := filePaths()
+		calls := make([]classifierToolCall, 0, len(paths))
+		for _, p := range paths {
+			calls = append(calls, classifierToolCall{
+				Name: "replace_file_content",
+				Args: map[string]any{"Path": p, "TargetFile": p},
+			})
+		}
+		return calls
+
+	case harness.ToolGrep:
+		searchPath := str("path", "file_path", "search_path", "directory")
+		if searchPath == "" {
+			searchPath = strings.TrimSpace(ev.Cwd)
+		}
+		args := map[string]any{"Pattern": str("pattern")}
+		if searchPath != "" {
+			args["SearchPath"] = searchPath
+		}
+		return []classifierToolCall{{
+			Name: "grep_search",
+			Args: args,
+		}}
+
+	case harness.ToolGlob:
+		searchDir := str("path", "directory", "search_directory")
+		if searchDir == "" {
+			searchDir = strings.TrimSpace(ev.Cwd)
+		}
+		args := map[string]any{"Pattern": str("pattern")}
+		if searchDir != "" {
+			args["SearchDirectory"] = searchDir
+		}
+		return []classifierToolCall{{
+			Name: "find_by_name",
+			Args: args,
+		}}
+
+	case harness.ToolAgent, harness.ToolTask:
+		prompts := []string{}
+		if p := str("prompt", "message", "task"); p != "" {
+			prompts = []string{p}
+		} else if !ev.FromCache {
+			prompts = nonEmptyResources()
+		}
+		if len(prompts) == 0 {
+			prompts = []string{""}
+		}
+		calls := make([]classifierToolCall, 0, len(prompts))
+		for _, p := range prompts {
+			calls = append(calls, classifierToolCall{
+				Name: "invoke_subagent",
+				Args: map[string]any{"Prompt": p},
+			})
+		}
+		return calls
+
+	case harness.ToolAskUserQuestion:
+		return []classifierToolCall{{
+			Name: "ask_question",
+			Args: map[string]any{},
+		}}
+
+	case harness.ToolWebFetch:
+		urls := []string{}
+		if u := str("url", "Url"); u != "" {
+			urls = []string{u}
+		} else if !ev.FromCache {
+			urls = nonEmptyResources()
+		}
+		if len(urls) == 0 {
+			urls = []string{""}
+		}
+		calls := make([]classifierToolCall, 0, len(urls))
+		for _, u := range urls {
+			calls = append(calls, classifierToolCall{
+				Name: "read_url_content",
+				Args: map[string]any{"Url": u},
+			})
+		}
+		return calls
+
+	case harness.ToolWebSearch:
+		queries := []string{}
+		if q := str("query", "Query"); q != "" {
+			queries = []string{q}
+		} else if !ev.FromCache {
+			queries = nonEmptyResources()
+		}
+		if len(queries) == 0 {
+			queries = []string{""}
+		}
+		calls := make([]classifierToolCall, 0, len(queries))
+		for _, q := range queries {
+			calls = append(calls, classifierToolCall{
+				Name: "search_web",
+				Args: map[string]any{"Query": q},
+			})
+		}
+		return calls
+
+	case "":
+		// Unrecognized cache-miss permission action: fail safe and let the
+		// harness keep its default prompt behavior.
+		return nil
+
+	default:
+		args := m
+		if len(ev.RawToolInput) > 0 {
+			var rawMap map[string]any
+			if json.Unmarshal(ev.RawToolInput, &rawMap) == nil && rawMap != nil {
+				args = rawMap
+			}
+		}
+		name := ev.RawToolName
+		if name == "" {
+			name = ev.ToolName
+		}
+		return []classifierToolCall{{
+			Name: name,
+			Args: args,
+		}}
+	}
+}
+
+// evalPermissionClassifier runs the configured classifier across every call in
+// calls. Any "deny" immediately returns ("deny", reason). Returns
+// ("auto_approve", "") only when every target is explicitly auto_approved; any
+// error, timeout, or non-approve verdict fails safe to ("", "").
+func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, cwd, callID string, calls []classifierToolCall) (decision, reason string) {
+	if scriptPath == "" || len(calls) == 0 {
+		return "", ""
+	}
+	var workspaces []string
+	if strings.TrimSpace(cwd) != "" {
+		workspaces = []string{cwd}
+	} else {
+		workspaces = []string{}
+	}
+	allApproved := true
+	for _, tc := range calls {
+		b, err := json.Marshal(classifierPayload{
+			ConversationID:        conversationID,
+			Cwd:                   cwd,
+			WorkspacePaths:        workspaces,
+			ArtifactDirectoryPath: "",
+			ToolCall: classifierCallWire{
+				ID:   callID,
+				Name: tc.Name,
+				Args: tc.Args,
+			},
+		})
+		if err != nil {
+			allApproved = false
+			continue
+		}
+		rep, ok := classifierExecFn(ctx, scriptPath, b)
+		if !ok {
+			allApproved = false
+			continue
+		}
+		dec, rsn := rep.normalized()
+		switch dec {
+		case "deny":
+			reason := strings.TrimSpace(rsn)
+			if reason == "" {
+				reason = "Blocked by safety classifier."
+			}
+			return "deny", reason
+		case "auto_approve":
+		default:
+			allApproved = false
+		}
+	}
+	if allApproved {
+		return "auto_approve", ""
+	}
+	return "", ""
+}

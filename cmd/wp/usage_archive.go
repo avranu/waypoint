@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -275,20 +276,27 @@ func archiveFileFromState(p string, fs *archiveFileState) usageFile {
 }
 
 type archiver struct {
-	ctx       context.Context
-	c         *cli
-	st        archiveState
-	res       *archiveResult
-	dry       bool
-	deadline  time.Time
-	fails     int
-	known     []string
-	stop      string
-	full      bool
-	quiet     bool
-	hook      bool
-	syncStart time.Time
-	pieceCap  int
+	ctx         context.Context
+	c           *cli
+	st          archiveState
+	res         *archiveResult
+	dry         bool
+	deadline    time.Time
+	fails       int
+	known       []string
+	stop        string
+	full        bool
+	quiet       bool
+	hook        bool
+	hookSession string
+	syncStart   time.Time
+	pieceCap    int
+}
+
+// hookSessionMatches reports whether id is the session a hook sync named
+// (sanitized, as it arrived from the hook payload).
+func (a *archiver) hookSessionMatches(id string) bool {
+	return a.hookSession != "" && harness.SanitizeSessionID(id) == a.hookSession
 }
 
 // bound is the caller's context for the pass, or the background one.
@@ -352,7 +360,7 @@ func usageArchive(c *cli, o usageSyncOptions, root string, syncStart time.Time) 
 	if err != nil {
 		return res, err
 	}
-	a := &archiver{ctx: o.ctx(), c: c, st: st, res: res, dry: o.DryRun, known: []string{c.token()}, hook: o.Hook, syncStart: syncStart}
+	a := &archiver{ctx: o.ctx(), c: c, st: st, res: res, dry: o.DryRun, known: []string{c.token()}, hook: o.Hook, hookSession: o.HookSession, syncStart: syncStart}
 	if st.reset {
 		a.drop("state_reset")
 	}
@@ -558,7 +566,7 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 			res.PendingFiles++
 		}
 	}
-	if includeHarnesses {
+	if includeHarnesses || (o.OnlyFiles && a.hookSession != "") {
 		a.archiveOpenCode(o, since)
 	}
 	res.OlderFiles, res.OlderBytes = 0, 0

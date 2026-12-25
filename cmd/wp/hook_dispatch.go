@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -118,22 +119,30 @@ func hookRunCmd(c *cli, args []string) error {
 // to adapter.Caps(), and encodes the resulting Reply back to stdout.
 func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdout io.Writer, noPrompts bool) {
 	maxBytes := int64(4 << 20)
-	if kind == harness.KindPreTool {
+	if kind == harness.KindPreTool || kind == harness.KindPermission {
 		maxBytes = guardInputMax
 	}
 	raw, err := io.ReadAll(io.LimitReader(stdin, maxBytes+1))
 	if err != nil || int64(len(raw)) > maxBytes {
-		if kind == harness.KindPreTool {
+		if kind == harness.KindPreTool || kind == harness.KindPermission {
 			why := err
 			if why == nil {
 				why = fmt.Errorf("it is over %d MB", maxBytes>>20)
 			}
-			if os.Getenv(runnerReadOnlyEnv) != "" {
+			evName := harness.EventPreToolUse
+			if kind == harness.KindPermission {
+				evName = harness.EventPermission
+			}
+			if isReadOnlyRunnerJob() {
 				writeAdapterReply(stdout, adapter, harness.Reply{
-					Event:    harness.EventPreToolUse,
+					Event:    evName,
 					Decision: "deny",
 					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
 				})
+				return
+			}
+			if kind == harness.KindPermission {
+				writeAdapterReply(stdout, adapter, harness.Reply{Event: evName})
 				return
 			}
 			rep, post := c.evalGuardUnreadable(why)
@@ -151,14 +160,22 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	}
 	ev, err := adapter.Decode(raw)
 	if err != nil {
-		if kind == harness.KindPreTool {
+		if kind == harness.KindPreTool || kind == harness.KindPermission {
 			why := fmt.Errorf("it isn't JSON: %w", err)
-			if os.Getenv(runnerReadOnlyEnv) != "" {
+			evName := harness.EventPreToolUse
+			if kind == harness.KindPermission {
+				evName = harness.EventPermission
+			}
+			if isReadOnlyRunnerJob() {
 				writeAdapterReply(stdout, adapter, harness.Reply{
-					Event:    harness.EventPreToolUse,
+					Event:    evName,
 					Decision: "deny",
 					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
 				})
+				return
+			}
+			if kind == harness.KindPermission {
+				writeAdapterReply(stdout, adapter, harness.Reply{Event: evName})
 				return
 			}
 			rep, post := c.evalGuardUnreadable(why)
@@ -483,7 +500,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 
 	case harness.KindPreTool:
 		rep := harness.Reply{Event: harness.EventPreToolUse, RawEvent: in.RawEvent}
-		if os.Getenv(runnerReadOnlyEnv) != "" {
+		if isReadOnlyRunnerJob() {
 			if in.ToolName == "" {
 				rep.Decision = "deny"
 				rep.Reason = "This is a read-only job, and this call names no tool."
@@ -532,95 +549,120 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			})
 			return
 		}
-		// PreToolUse matches "*" on Antigravity so read-only jobs and downgrade
-		// stops reach every tool; in normal sessions, unwatched tools fast-path
-		// to silence.
-		if in.ToolName == "" || !preToolWatched(in.ToolName) {
+		// PreToolUse matches "*" on Antigravity/Codex/Gemini so read-only jobs,
+		// downgrade stops, and PreToolClassifier harnesses reach every tool.
+		// Unwatched tools only fast-path when no PreToolClassifier is configured.
+		classifierPath := ""
+		if caps.PreToolClassifier {
+			classifierPath = resolvePermissionClassifier()
+		}
+		if in.ToolName == "" || (!preToolWatched(in.ToolName) && classifierPath == "") {
 			writeAdapterReply(stdout, adapter, rep)
 			return
 		}
 		var notes []string
 		var postFns []func()
-		if modelPost := c.deferHarnessModelObservation(adapter, toolIn, caps, false, noPrompts); modelPost != nil {
-			postFns = append(postFns, modelPost)
-		}
-
-		guardRep, guardPost := evalHookGuard(c, toolIn)
-		if guardPost != nil {
-			postFns = append(postFns, guardPost)
-		}
-		if guardRep.Decision == "deny" {
-			if caps.DeferredContextHook && guardRep.StopTurn && guardRep.StopReason != "" && toolIn.AgentID == "" {
-				c.setDeferredStop(in.SessionID, guardRep.StopReason)
+		if preToolWatched(in.ToolName) {
+			if modelPost := c.deferHarnessModelObservation(adapter, toolIn, caps, false, noPrompts); modelPost != nil {
+				postFns = append(postFns, modelPost)
 			}
-			guardRep.Event = harness.EventPreToolUse
-			guardRep.RawEvent = in.RawEvent
-			writeAdapterReply(stdout, adapter, guardRep)
-			runPostWrite(postFns...)
-			return
-		}
-		if guardRep.Context != "" {
-			notes = append(notes, guardRep.Context)
-		}
 
-		if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
-			gateRep := evalHookGate(c, toolIn)
-			if gateRep.Decision == "deny" {
-				if caps.DeferredContextHook && gateRep.StopTurn && gateRep.StopReason != "" && toolIn.AgentID == "" {
-					c.setDeferredStop(in.SessionID, gateRep.StopReason)
+			guardRep, guardPost := evalHookGuard(c, toolIn)
+			if guardPost != nil {
+				postFns = append(postFns, guardPost)
+			}
+			if guardRep.Decision == "deny" {
+				if caps.DeferredContextHook && guardRep.StopTurn && guardRep.StopReason != "" && toolIn.AgentID == "" {
+					c.setDeferredStop(in.SessionID, guardRep.StopReason)
 				}
-				gateRep.Event = harness.EventPreToolUse
-				gateRep.RawEvent = in.RawEvent
-				writeAdapterReply(stdout, adapter, gateRep)
+				guardRep.Event = harness.EventPreToolUse
+				guardRep.RawEvent = in.RawEvent
+				writeAdapterReply(stdout, adapter, guardRep)
 				runPostWrite(postFns...)
 				return
 			}
-			if gateRep.Context != "" {
-				notes = append(notes, gateRep.Context)
+			if guardRep.Context != "" {
+				notes = append(notes, guardRep.Context)
 			}
-		}
 
-		// Record invoke_subagent launches only after guard and gate allow the
-		// tool call, so a denied launch never leaks unbound entries or defers
-		// subsequent top-level SessionStarts.
-		if adapter.Name() == "antigravity" && strings.EqualFold(strings.TrimSpace(ev.RawToolName), "invoke_subagent") {
-			parentModel := concreteSubagentModel(in.Model)
-			if parentModel == "" {
-				parentModel, _ = harnessSessionModel("antigravity", in.SessionID, in.TranscriptPath)
-			}
-			if parentModel == "" && callerLaunch != nil {
-				parentModel = resolveAntigravitySubagentModel("", callerLaunch.Model, callerLaunch.ParentModel, callerLaunch.Parent)
-			}
-			c.noteSubagentLaunches(toolIn.SessionID, in.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
-		}
-
-		if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
-			nudgeRep, nudgePost := evalHookNudge(c, toolIn)
-			if nudgePost != nil {
-				postFns = append(postFns, nudgePost)
-			}
-			if nudgeRep.Decision == "deny" {
-				if caps.DeferredContextHook && nudgeRep.StopTurn && nudgeRep.StopReason != "" && toolIn.AgentID == "" {
-					c.setDeferredStop(in.SessionID, nudgeRep.StopReason)
+			if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
+				gateRep := evalHookGate(c, toolIn)
+				if gateRep.Decision == "deny" {
+					if caps.DeferredContextHook && gateRep.StopTurn && gateRep.StopReason != "" && toolIn.AgentID == "" {
+						c.setDeferredStop(in.SessionID, gateRep.StopReason)
+					}
+					gateRep.Event = harness.EventPreToolUse
+					gateRep.RawEvent = in.RawEvent
+					writeAdapterReply(stdout, adapter, gateRep)
+					runPostWrite(postFns...)
+					return
 				}
-				nudgeRep.Event = harness.EventPreToolUse
-				nudgeRep.RawEvent = in.RawEvent
-				writeAdapterReply(stdout, adapter, nudgeRep)
-				runPostWrite(postFns...)
-				return
+				if gateRep.Context != "" {
+					notes = append(notes, gateRep.Context)
+				}
 			}
-			if nudgeRep.Decision == "allow" {
-				rep.Decision, rep.Reason = nudgeRep.Decision, nudgeRep.Reason
+
+			// Record invoke_subagent launches only after guard and gate allow the
+			// tool call, so a denied launch never leaks unbound entries or defers
+			// subsequent top-level SessionStarts.
+			if adapter.Name() == "antigravity" && strings.EqualFold(strings.TrimSpace(ev.RawToolName), "invoke_subagent") {
+				parentModel := concreteSubagentModel(in.Model)
+				if parentModel == "" {
+					parentModel, _ = harnessSessionModel("antigravity", in.SessionID, in.TranscriptPath)
+				}
+				if parentModel == "" && callerLaunch != nil {
+					parentModel = resolveAntigravitySubagentModel("", callerLaunch.Model, callerLaunch.ParentModel, callerLaunch.Parent)
+				}
+				c.noteSubagentLaunches(toolIn.SessionID, in.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
 			}
-			if nudgeRep.Context != "" {
-				notes = append(notes, nudgeRep.Context)
+
+			if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
+				nudgeRep, nudgePost := evalHookNudge(c, toolIn)
+				if nudgePost != nil {
+					postFns = append(postFns, nudgePost)
+				}
+				if nudgeRep.Decision == "deny" {
+					if caps.DeferredContextHook && nudgeRep.StopTurn && nudgeRep.StopReason != "" && toolIn.AgentID == "" {
+						c.setDeferredStop(in.SessionID, nudgeRep.StopReason)
+					}
+					nudgeRep.Event = harness.EventPreToolUse
+					nudgeRep.RawEvent = in.RawEvent
+					writeAdapterReply(stdout, adapter, nudgeRep)
+					runPostWrite(postFns...)
+					return
+				}
+				if nudgeRep.Decision == "allow" {
+					rep.Decision, rep.Reason = nudgeRep.Decision, nudgeRep.Reason
+				}
+				if nudgeRep.Context != "" {
+					notes = append(notes, nudgeRep.Context)
+				}
+			}
+
+			if in.ToolName == harness.ToolAskUserQuestion {
+				_, evPost := evalHookEvent(c, toolIn, noPrompts)
+				if evPost != nil {
+					postFns = append(postFns, evPost)
+				}
 			}
 		}
 
-		if in.ToolName == harness.ToolAskUserQuestion {
-			_, evPost := evalHookEvent(c, toolIn, noPrompts)
-			if evPost != nil {
-				postFns = append(postFns, evPost)
+		if classifierPath != "" {
+			calls := canonicalClassifierCalls(ev)
+			if len(calls) > 0 {
+				dec, reason := evalPermissionClassifier(context.Background(), classifierPath, toolIn.SessionID, toolIn.Cwd, toolIn.ToolUseID, calls)
+				switch dec {
+				case "deny":
+					rep.Decision = "deny"
+					rep.Reason = reason
+					writeAdapterReply(stdout, adapter, rep)
+					runPostWrite(postFns...)
+					return
+				case "auto_approve":
+					if rep.Decision == "" {
+						rep.Decision = "allow"
+					}
+				}
 			}
 		}
 
@@ -631,6 +673,96 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			} else if caps.DeferredContextHook || caps.PostToolContext {
 				c.addDeferredHookNote(deferredNoteKey(in), combined)
 			}
+		}
+		writeAdapterReply(stdout, adapter, rep)
+		runPostWrite(postFns...)
+
+	case harness.KindPermission:
+		rep := harness.Reply{Event: harness.EventPermission, RawEvent: in.RawEvent}
+		if isReadOnlyRunnerJob() {
+			if in.ToolName == "" || !readJobTool(in.ToolName) {
+				rep.Decision = "deny"
+				rep.Reason = "This is a read-only job: only reading and searching files is allowed, not " + cmpStr(ev.RawToolName, cmpStr(in.ToolName, "this action")) + "."
+				writeAdapterReply(stdout, adapter, rep)
+				return
+			}
+		}
+		toolIn := in
+		if dg := c.downgradeStopped(toolIn.SessionID); dg != nil {
+			reason := formatDowngradeStopReason(dg)
+			writeAdapterReply(stdout, adapter, harness.Reply{
+				Event:      harness.EventPermission,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: reason,
+				Decision:   "deny",
+				Reason:     reason,
+			})
+			return
+		}
+		var postFns []func()
+		wpDecision := ev.WPDecision
+		// On a cache miss (permission.evaluate fired without a prior
+		// tool.execute.before), run Waypoint's canonical pre-tool checks here
+		// so Waypoint deny and allow verdicts still act with full subagent
+		// attribution. On a cache hit, execute.before already ran them.
+		if !ev.FromCache && in.ToolName != "" && preToolWatched(in.ToolName) {
+			guardRep, guardPost := evalHookGuard(c, toolIn)
+			if guardPost != nil {
+				postFns = append(postFns, guardPost)
+			}
+			if guardRep.Decision == "deny" {
+				guardRep.Event = harness.EventPermission
+				guardRep.RawEvent = in.RawEvent
+				writeAdapterReply(stdout, adapter, guardRep)
+				runPostWrite(postFns...)
+				return
+			}
+			if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
+				gateRep := evalHookGate(c, toolIn)
+				if gateRep.Decision == "deny" {
+					gateRep.Event = harness.EventPermission
+					gateRep.RawEvent = in.RawEvent
+					writeAdapterReply(stdout, adapter, gateRep)
+					runPostWrite(postFns...)
+					return
+				}
+			}
+			if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
+				nudgeRep, nudgePost := evalHookNudge(c, toolIn)
+				if nudgePost != nil {
+					postFns = append(postFns, nudgePost)
+				}
+				if nudgeRep.Decision == "deny" {
+					nudgeRep.Event = harness.EventPermission
+					nudgeRep.RawEvent = in.RawEvent
+					writeAdapterReply(stdout, adapter, nudgeRep)
+					runPostWrite(postFns...)
+					return
+				}
+				if nudgeRep.Decision == "allow" {
+					wpDecision = "allow"
+				}
+			}
+		}
+		if classifierPath := resolvePermissionClassifier(); classifierPath != "" {
+			calls := canonicalClassifierCalls(ev)
+			if len(calls) > 0 {
+				dec, reason := evalPermissionClassifier(context.Background(), classifierPath, toolIn.SessionID, toolIn.Cwd, toolIn.ToolUseID, calls)
+				switch dec {
+				case "deny":
+					rep.Decision = "deny"
+					rep.Reason = reason
+					writeAdapterReply(stdout, adapter, rep)
+					runPostWrite(postFns...)
+					return
+				case "auto_approve":
+					rep.Decision = "allow"
+				}
+			}
+		}
+		if rep.Decision == "" && wpDecision == "allow" {
+			rep.Decision = "allow"
 		}
 		writeAdapterReply(stdout, adapter, rep)
 		runPostWrite(postFns...)
@@ -819,7 +951,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		writeAdapterReply(stdout, adapter, rep)
 		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
-			c.detachUsageSync(adapter.Name(), caps.StandaloneQuota, in.SessionID, in.TranscriptPath)
+			c.detachUsageSync(adapter.Name(), caps.StandaloneQuota || caps.StandaloneArchive, in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post, modelPost)
 		c.refreshHarnessHooks(adapter)
@@ -841,7 +973,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		c.clearHarnessModel(in.SessionID)
 		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
-			c.detachUsageSync(adapter.Name(), caps.StandaloneQuota, in.SessionID, in.TranscriptPath)
+			c.detachUsageSync(adapter.Name(), caps.StandaloneQuota || caps.StandaloneArchive, in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post)
 	case harness.KindProtectedDiff:

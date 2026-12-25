@@ -497,7 +497,30 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 
 	now := archiveNow()
 	quietBefore := now.Add(-openCodeHookQuietDelay).UnixMilli()
+	parentByID := make(map[string]string, len(sessions))
 	for _, s := range sessions {
+		if s.ParentID != "" {
+			parentByID[s.ID] = s.ParentID
+		}
+	}
+	matchesHookTree := func(id string) bool {
+		if a.hookSession == "" {
+			return false
+		}
+		cur := id
+		for depth := 0; depth < 16 && cur != ""; depth++ {
+			if a.hookSessionMatches(cur) {
+				return true
+			}
+			cur = parentByID[cur]
+		}
+		return false
+	}
+	for _, s := range sessions {
+		inHookTree := matchesHookTree(s.ID)
+		if o.OnlyFiles && a.hookSession != "" && !inHookTree {
+			continue
+		}
 		est := max(s.EstBytes, 1)
 		st := a.st.OpenCode[s.ID]
 		if st != nil && st.Updated >= s.EffUpdated {
@@ -509,7 +532,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 			a.res.PendingBytes += est
 			continue
 		}
-		if a.hook && s.EffUpdated > quietBefore {
+		if a.hook && s.EffUpdated > quietBefore && !inHookTree {
 			continue
 		}
 		a.res.Files++

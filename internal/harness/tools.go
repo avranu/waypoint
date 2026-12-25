@@ -84,8 +84,24 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 			return normalizeCodexTool("apply_patch", rawArgs)
 		}
 		if m != nil {
+			var paths []string
 			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
-				out := map[string]any{"file_path": p}
+				paths = appendUniquePaths(paths, p)
+			}
+			if edits, ok := m["edits"].([]any); ok {
+				for _, item := range edits {
+					if em, ok := item.(map[string]any); ok {
+						if ep := firstString(em, "filePath", "file_path", "path"); ep != "" {
+							paths = appendUniquePaths(paths, ep)
+						}
+					}
+				}
+			}
+			if len(paths) > 0 {
+				out := map[string]any{"file_path": paths[0]}
+				if len(paths) > 1 {
+					out["file_paths"] = paths
+				}
 				if oldStr, ok := m["oldString"].(string); ok {
 					out["old_string"] = oldStr
 				} else if oldStr, ok := m["old_string"].(string); ok {
@@ -96,14 +112,14 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 				} else if newStr, ok := m["new_string"].(string); ok {
 					out["new_string"] = newStr
 				}
-				return "Edit", marshalToolInput(out)
+				return ToolEdit, marshalToolInput(out)
 			}
 		}
-		return "Edit", rawArgs
+		return ToolEdit, rawArgs
 	case "glob":
-		return "Glob", rawArgs
+		return ToolGlob, rawArgs
 	case "grep":
-		return "Grep", rawArgs
+		return ToolGrep, rawArgs
 	case "subagent", "task", "agent":
 		if m != nil {
 			out := maps.Clone(m)
@@ -117,9 +133,71 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 		}
 		return ToolAgent, rawArgs
 	case "question":
-		return "AskUserQuestion", normalizeOpenCodeQuestions(rawArgs)
+		return ToolAskUserQuestion, normalizeOpenCodeQuestions(rawArgs)
+	case "webfetch", "web_fetch":
+		return ToolWebFetch, rawArgs
+	case "websearch", "web_search":
+		return ToolWebSearch, rawArgs
 	default:
 		return rawTool, rawArgs
+	}
+}
+
+// NormalizeOpenCodePermission translates an OpenCode permission.evaluate action
+// and its resource list into a canonical tool name and tool_input JSON when
+// tool.execute.before did not populate the call cache. Unknown actions return
+// ("", nil) so callers fail safe instead of auto-approving unrecognized scopes.
+func NormalizeOpenCodePermission(action string, resources []string) (string, json.RawMessage) {
+	low := strings.ToLower(strings.TrimSpace(action))
+	var nonEmpty []string
+	for _, r := range resources {
+		if s := strings.TrimSpace(r); s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+	first := ""
+	if len(nonEmpty) > 0 {
+		first = nonEmpty[0]
+	}
+	switch low {
+	case "shell", "bash":
+		out := map[string]any{"command": first}
+		if len(nonEmpty) > 1 {
+			out["commands"] = nonEmpty
+		}
+		return ToolBash, marshalToolInput(out)
+	case "read":
+		out := map[string]any{"file_path": first}
+		if len(nonEmpty) > 1 {
+			out["file_paths"] = nonEmpty
+		}
+		return ToolRead, marshalToolInput(out)
+	case "write":
+		out := map[string]any{"file_path": first}
+		if len(nonEmpty) > 1 {
+			out["file_paths"] = nonEmpty
+		}
+		return ToolWrite, marshalToolInput(out)
+	case "edit", "patch", "apply_patch", "multiedit":
+		out := map[string]any{"file_path": first}
+		if len(nonEmpty) > 1 {
+			out["file_paths"] = nonEmpty
+		}
+		return ToolEdit, marshalToolInput(out)
+	case "grep":
+		return ToolGrep, marshalToolInput(map[string]any{"pattern": first})
+	case "glob":
+		return ToolGlob, marshalToolInput(map[string]any{"pattern": first})
+	case "webfetch", "web_fetch":
+		return ToolWebFetch, marshalToolInput(map[string]any{"url": first})
+	case "websearch", "web_search":
+		return ToolWebSearch, marshalToolInput(map[string]any{"query": first})
+	case "question":
+		return ToolAskUserQuestion, json.RawMessage(`{}`)
+	case "task", "subagent", "agent":
+		return ToolAgent, marshalToolInput(map[string]any{"prompt": first})
+	default:
+		return "", nil
 	}
 }
 
