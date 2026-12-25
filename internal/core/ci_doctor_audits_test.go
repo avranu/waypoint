@@ -1352,24 +1352,39 @@ func TestCIDoctorPreservesHelperPanelAfterGatewayCancel(t *testing.T) {
 		gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
 			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
 		})
-		// Each audit's job is claimed before the next is requested: jobs queued
-		// together can be claimed in either order.
-		launch := func(in AuditInput) (*CodeAudit, *RunnerClaim, *GatewayTaskView) {
-			t.Helper()
-			in.Project, in.Models = ae.p.Key, []string{"gateway/free"}
-			a, err := ae.s.RequestAudit(ae.ctx, ae.admin, in)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := ae.takeOn(gwBox)
-			return a, c, ae.startTask(c.ID)
-		}
 		// Job 1: succeeded WITH Verify helper (hx.join() running) -> protected at +20m.
-		aVerify, cVerify, vVerify := launch(AuditInput{helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Verify: true}})
+		aVerify, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free"},
+			helpers: &AuditHelpers{CLI: claudeCLI, Model: "haiku", Verify: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		// Job 2: succeeded WITHOUT helpers (footprint check has nil helpers), runner crashes -> recovered at +16m.
-		aPlain, cPlain, vPlain := launch(AuditInput{purpose: AuditFootprint})
+		aPlain, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			purpose: AuditFootprint,
+			Models:  []string{"gateway/free"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		// Job 3: failed (interrupted resend possible up to 22m) WITHOUT helpers -> protected at +20m.
-		aFailed, cFailed, vFailed := launch(AuditInput{})
+		aFailed, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		cVerify := ae.takeOn(gwBox)
+		cPlain := ae.takeOn(gwBox)
+		cFailed := ae.takeOn(gwBox)
+		vVerify := ae.startTask(cVerify.ID)
+		vPlain := ae.startTask(cPlain.ID)
+		vFailed := ae.startTask(cFailed.ID)
 
 		gw.ends(vVerify.ID, GatewayTaskSucceeded, "vendor/m1", "", map[string]any{"summary": "ok", "findings": []any{}})
 		gw.ends(vPlain.ID, GatewayTaskSucceeded, "vendor/m1", "", map[string]any{"summary": "ok", "findings": []any{}})

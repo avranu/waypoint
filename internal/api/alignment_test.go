@@ -104,12 +104,14 @@ func TestAlignmentEndpointsAuthAndBehavior(t *testing.T) {
 	unlock := func() { closeOnce.Do(func() { close(release) }) }
 	defer unlock()
 
-	// The drill decides its cases concurrently, so only one may close started.
 	started := make(chan struct{})
-	var startOnce sync.Once
 	svc.SetAlignmentDeps(alignment.Deps{
 		Decider: apiFuncDecider(func(_ context.Context, _ string, preds []alignment.PredicateQuestion, _ alignment.DecideOpts) (*alignment.DecideResult, error) {
-			startOnce.Do(func() { close(started) })
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
 			<-release
 			ans := make(map[string]alignment.DecideAnswer, len(preds))
 			for _, p := range preds {
