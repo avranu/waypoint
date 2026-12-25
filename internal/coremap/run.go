@@ -20,7 +20,7 @@ const (
 
 // Run is the command: it parses args, type-checks the package once and writes
 // the report (or the queries asked for) to stdout; timings go to stderr. When
-// the package has type errors it writes the same and then returns an error,
+// the package has type errors it writes nothing to stdout and returns an error,
 // since the map is incomplete.
 func Run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("coremap", flag.ContinueOnError)
@@ -97,6 +97,9 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	if *writeUpward {
 		return writeBaseline(*upward, a, *suggest || *perFile, writesDefaultBaseline, *allowNewUpward, stderr)
 	}
+	if err := checkComplete(a, false); err != nil {
+		return err
+	}
 
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
@@ -148,13 +151,7 @@ func Run(args []string, stdout, stderr io.Writer) error {
 		}
 		return emit(r, func() { WriteReport(stdout, r) })
 	}
-	if err := write(); err != nil {
-		return err
-	}
-	if ld.TypeErrors > 0 {
-		return fmt.Errorf("%d type errors: the map is incomplete", ld.TypeErrors)
-	}
-	return nil
+	return write()
 }
 
 // defaultBaselineRoot reports whether upwardPath points to a repository's

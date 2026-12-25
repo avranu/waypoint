@@ -292,13 +292,20 @@ func TestLoadIgnoresTheHostTarget(t *testing.T) {
 	}
 }
 
-// A package that does not compile gives no map: go list fails on it before
-// the type check does.
+// A package with type errors gives no map in Run, while Load itself collects
+// dependency export data without compiling the target package so edits to a
+// large target package do not pay a full recompile on every check.
 func TestBrokenPackageFails(t *testing.T) {
 	dir := module(t, map[string]string{
-		"pr.go":     "package m\n\nfunc g() { missing() }\n",
+		"pr.go":     "package m\n\nimport \"fmt\"\n\nfunc g() { _ = fmt.Sprint; missing() }\n",
 		"groups.in": "kernel: pr.go\n",
 	})
+	// Load must not fail in go list by compiling the target package: go/types
+	// reports the error directly via TypeErrors.
+	ld := load(t, dir, "kernel: pr.go\n")
+	if ld.TypeErrors != 1 {
+		t.Errorf("Load TypeErrors = %d, want 1", ld.TypeErrors)
+	}
 	var out bytes.Buffer
 	err := Run([]string{"-dir", dir, "-groups", dir + "/groups.in"}, &out, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "undefined: missing") || out.Len() != 0 {

@@ -114,6 +114,9 @@ func parseUpwardLine(raw string) (line string, nonEmpty, valid bool) {
 // this so neither can pass or regenerate on an incomplete or unplaced map.
 func checkComplete(a *Analysis, requirePlaced bool) error {
 	if n := a.ld.TypeErrors; n > 0 {
+		if a.ld.firstTypeErr != nil {
+			return fmt.Errorf("%d type errors (first: %v): the map is incomplete", n, a.ld.firstTypeErr)
+		}
 		return fmt.Errorf("%d type errors: the map is incomplete", n)
 	}
 	if requirePlaced && (len(a.unplaced) > 0 || len(a.stemPlaced) > 0) {

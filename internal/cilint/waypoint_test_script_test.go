@@ -572,17 +572,31 @@ func TestWaypointTestScriptCoremapGuardTrigger(t *testing.T) {
 		}
 		return readTraceLines(t, traceFile)
 	}
-	for _, path := range []string{"internal/coremap/groups.txt\n", "internal/coremap/upward.txt\n"} {
+	for _, path := range []string{"internal/coremap/groups.txt\n", "internal/coremap/upward.txt\n", "internal/core/issues.go\n"} {
 		lines := run(t, path)
 		tests := filterLines(lines, "go test ")
 		if len(tests) != 1 || !strings.Contains(tests[0], "./internal/coremap") {
 			t.Errorf("changed %q: want guard run including ./internal/coremap, got %q", strings.TrimSpace(path), tests)
 		}
 	}
+	// Test files and subpackages under internal/core do not affect coremap's
+	// intra-package non-test map, so guards must not run ./internal/coremap for them.
+	for _, path := range []string{"internal/core/issues_test.go\n", "internal/core/kernel/errors.go\n"} {
+		lines := run(t, path)
+		tests := filterLines(lines, "go test ")
+		if len(tests) != 1 || strings.Contains(tests[0], "./internal/coremap") {
+			t.Errorf("changed %q: should not trigger ./internal/coremap guard, got %q", strings.TrimSpace(path), tests)
+		}
+	}
 	// When an internal/coremap/*.go file already selects the package, guards must not repeat it.
-	lines := run(t, "internal/coremap/run.go\ninternal/coremap/upward.txt\n")
-	tests := filterLines(lines, "go test ")
-	if len(tests) != 1 || strings.Contains(tests[0], "./internal/coremap") {
-		t.Errorf("changed run.go+upward.txt: guards should not duplicate ./internal/coremap, got %q", tests)
+	for _, changed := range []string{
+		"internal/coremap/run.go\ninternal/coremap/upward.txt\n",
+		"internal/coremap/run.go\ninternal/core/issues.go\n",
+	} {
+		lines := run(t, changed)
+		tests := filterLines(lines, "go test ")
+		if len(tests) != 1 || strings.Contains(tests[0], "./internal/coremap") {
+			t.Errorf("changed %q: guards should not duplicate ./internal/coremap, got %q", strings.TrimSpace(changed), tests)
+		}
 	}
 }
