@@ -934,12 +934,15 @@ func TestReviewRoundWarmCacheAffinityAndColdRotation(t *testing.T) {
 	}
 }
 
-// TestRoutedDemotedCursorLocalFallback verifies the narrow local-fallback
-// contract when routeAuditChain reorders a default chain from
+// TestRoutedDemotedCursorLocalFallback verifies the local-fallback contract
+// when routeAuditChain reorders a default chain from
 // [cursor/grok-4.7-medium, gateway/audit] to [gateway/audit, cursor/grok-4.7-medium]
-// (WP-2573):
-//  1. Non-spent demoted Cursor is tried first after gateway fails, and local
-//     claude/sonnet fallback runs only after Cursor also fails.
+// (WP-2573, WP-2839):
+//  1. On a cold repeat pass after Grok, when gateway fails and a fresh-family
+//     healthy local peer (claude/sonnet) is eligible, Cursor yields to it
+//     instead of repeating cold Grok; when no fresh cross-family local peer is
+//     eligible (e.g. Claude is author-excluded), non-spent demoted Cursor runs
+//     first and falls back after failure.
 //  2. Gateway no_model_at_bar in a review round (where noBar is false) does
 //     NOT silently fall back to local claude/sonnet when trailing Cursor is skipped.
 //  3. Gateway unreadable answers (non-gatewayFault) do NOT fall back to local
@@ -947,7 +950,7 @@ func TestReviewRoundWarmCacheAffinityAndColdRotation(t *testing.T) {
 //  4. Chains ending in a non-Cursor CLI after gateway (e.g. non-spent claude or
 //     codex) are NOT matched by demotedCursorAfterFailedGW.
 func TestRoutedDemotedCursorLocalFallback(t *testing.T) {
-	t.Run("non-spent demoted cursor runs before local fallback and falls back if cursor also fails", func(t *testing.T) {
+	t.Run("cold repeat demoted cursor yields to eligible fresh-family local fallback when gateway fails", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		taskGateway(t, ae.s)
 		gw := ae.gatewayBox()
@@ -978,21 +981,51 @@ func TestRoutedDemotedCursorLocalFallback(t *testing.T) {
 		}
 		ae.finish(gwJob.ID, "failed", map[string]any{"gateway_error": "model"}, "gateway model crashed")
 
-		// Slot 1: non-spent demoted Cursor MUST be tried before any local fallback.
-		curJob := ae.takeOn(ae.box)
-		if job := agentJobOf(t, curJob); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
-			t.Fatalf("slot 1 job = %+v, want cursor/grok-4.7-medium before local fallback", job)
-		}
-		ae.finish(curJob.ID, "failed", map[string]any{}, "ActionRequiredError: You're out of usage.")
-
-		// Now that both gateway and demoted Cursor failed, local claude/sonnet fallback runs.
+		// Slot 1: cold-repeat Cursor yields to fresh-family claude/sonnet instead
+		// of burning another cold Grok pass on the same branch (WP-2839).
 		fbJob := ae.takeOn(ae.box)
 		if job := agentJobOf(t, fbJob); job.CLI != "claude" || job.Model != "sonnet" {
-			t.Fatalf("slot 2 fallback job = %+v, want claude/sonnet", job)
+			t.Fatalf("yield fallback job = %+v, want claude/sonnet without repeating cold cursor", job)
 		}
 		ae.finish(fbJob.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
 		if got := ae.audit(a.ID); got.Status != AuditDone || got.Model != "claude/sonnet" {
 			t.Fatalf("audit = %s model=%q attempts=%+v, want done claude/sonnet", got.Status, got.Model, got.Attempts)
+		}
+	})
+
+	t.Run("non-spent demoted cursor runs before family-waived local fallback when no cross-family local peer exists", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		gw := ae.gatewayBox()
+
+		nowMS := ae.clockNow().UnixMilli()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, base, status, model, instructions, owner_id, purpose, created_at, finished_at)
+			VALUES (?, ?, 'me/app', 'branch', 'feat-cl', 'main', 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?)`,
+			ae.p.ID, ae.f.ID, DefaultAuditInstructions, ae.admin.User.ID, nowMS-1000, nowMS-1000); err != nil {
+			t.Fatal(err)
+		}
+
+		// Author is Claude and no Antigravity runner exists: claude/sonnet is
+		// author-family excluded, so demoted Cursor runs before any waiver.
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Target: "branch", Ref: "feat-cl", Base: "main", authorModel: "claude-opus-5-5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(a.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("routed models = %v, want [gateway/audit cursor/grok-4.7-medium]", a.Models)
+		}
+
+		gwJob := ae.takeOn(gw)
+		ae.finish(gwJob.ID, "failed", map[string]any{"gateway_error": "model"}, "gateway model crashed")
+
+		curJob := ae.takeOn(ae.box)
+		if job := agentJobOf(t, curJob); job.CLI != "cursor" || job.Model != "grok-4.7-medium" {
+			t.Fatalf("slot 1 job = %+v, want cursor/grok-4.7-medium when claude is author-excluded", job)
+		}
+		ae.finish(curJob.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		if got := ae.audit(a.ID); got.Status != AuditDone || got.Model != "cursor/grok-4.7-medium" {
+			t.Fatalf("audit = %s model=%q attempts=%+v, want done cursor/grok-4.7-medium", got.Status, got.Model, got.Attempts)
 		}
 	})
 
@@ -1972,5 +2005,465 @@ func TestPlanFirstHeadPRAuditsAheadOfPaceMatchesRuntime(t *testing.T) {
 	j1 := be.auditJob(a1.ID)
 	if j1.CLI != "cursor" {
 		t.Fatalf("Audit 1 runtime job CLI = %q, want cursor (matching planner)", j1.CLI)
+	}
+}
+
+// seedMeteredPoolSample records a 7-day quota sample for pool (claude,
+// antigravity:gemini, antigravity:3p) at elapsedFrac into the week with pct used.
+func seedMeteredPoolSample(t *testing.T, s *Service, actor *Actor, pool string, now time.Time, elapsedFrac, pct float64) {
+	t.Helper()
+	reset := now.Add(time.Duration(float64(quotaWeek) * (1 - elapsedFrac)))
+	if err := s.RecordQuota(context.Background(), actor, UsageQuotaInput{
+		Machine:  "box",
+		Pool:     pool,
+		Session:  "test-" + pool,
+		SevenDay: &QuotaWindow{Percent: pct, ResetsAt: reset.UnixMilli()},
+	}); err != nil {
+		t.Fatalf("RecordQuota(%s): %v", pool, err)
+	}
+}
+
+// TestCursorQuotaAheadOfPaceYieldsToLocalFallbackWhenGatewayFails verifies
+// WP-2839: when Cursor is ahead of pace and gateway/audit fails (rate_limit /
+// server / 502), routine first passes and cold repeats yield to an eligible
+// healthy cross-family local fallback (e.g. antigravity/gemini-4-neon-high)
+// instead of burning Cursor quota, while high-stakes first passes still keep
+// Cursor, and cold repeats with no local fallback retry transient busy gateway
+// errors before touching Cursor.
+func TestCursorQuotaAheadOfPaceYieldsToLocalFallbackWhenGatewayFails(t *testing.T) {
+	t.Run("routine ahead-of-pace PR audit yields to antigravity when gateway is busy", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit}
+		})
+		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		pr := be.openMine()
+		pr.Agent = "claude-opus-5-5"
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'claude-opus-5-5' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		now := be.clockNow()
+		// 20% elapsed, 60% used -> PoolPaceAhead.
+		seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
+
+		a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(a.Models, []string{"gateway/audit", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("routed models = %v, want [gateway/audit cursor/grok-4.7-medium]", a.Models)
+		}
+		be.s.Wait()
+		wGW := be.env.poll(be.admin, gw, RunnerPoll{})
+		if wGW.Job == nil {
+			t.Fatal("expected gateway job")
+		}
+		failRes, _ := json.Marshal(map[string]any{"gateway_error": "rate_limit"})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wGW.Job.ID, RunnerFinish{State: "failed", Result: failRes, Error: "rate limited"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		// Cursor must yield directly to cross-family antigravity/gemini-4-neon-high
+		// (Claude is author-family excluded), with ZERO Cursor jobs dispatched.
+		wLocal := be.env.poll(be.admin, box, RunnerPoll{})
+		if wLocal.Job == nil {
+			t.Fatal("expected local fallback job on allbox")
+		}
+		var jLocal AgentJob
+		if err := json.Unmarshal(wLocal.Job.Input, &jLocal); err != nil {
+			t.Fatal(err)
+		}
+		if jLocal.CLI != assessorCLI || jLocal.Model != assessorModel {
+			t.Fatalf("yielded local job = %s/%s, want %s/%s", jLocal.CLI, jLocal.Model, assessorCLI, assessorModel)
+		}
+		doneRes, _ := json.Marshal(map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wLocal.Job.ID, RunnerFinish{State: "done", Result: doneRes}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		got, err := be.s.GetAudit(be.ctx, be.admin, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != AuditDone || got.Model != auditModelName(antigravityAuditModel) {
+			t.Fatalf("audit = %s model=%q attempts=%+v, want done %s", got.Status, got.Model, got.Attempts, auditModelName(antigravityAuditModel))
+		}
+		for _, att := range got.Attempts {
+			if strings.HasPrefix(att.Model, "cursor/") && att.Job != 0 {
+				t.Fatalf("Cursor job was dispatched while ahead of pace despite healthy Antigravity fallback: %+v", att)
+			}
+		}
+	})
+
+	t.Run("cold repeat under PoolPaceAhead with no local fallback retries busy gateway before spending Cursor", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit}
+		})
+		curBox := be.runner(be.admin, "curbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		pr := be.openMine()
+		now := be.clockNow()
+		seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+			VALUES (?, ?, ?, 'pr', 'oldhead', ?, 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now.UnixMilli()-3600_000, now.UnixMilli()-3600_000); err != nil {
+			t.Fatal(err)
+		}
+
+		a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		wGW := be.env.poll(be.admin, gw, RunnerPoll{})
+		if wGW.Job == nil {
+			t.Fatal("expected gateway job")
+		}
+		failRes, _ := json.Marshal(map[string]any{"gateway_error": "rate_limit"})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wGW.Job.ID, RunnerFinish{State: "failed", Result: failRes, Error: "rate limited"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		// Round 0 must defer to gateway retry instead of immediately burning Cursor.
+		if wCur := be.env.poll(be.admin, curBox, RunnerPoll{}); wCur.Job != nil {
+			t.Fatalf("cold repeat under PoolPaceAhead dispatched Cursor on round 0 busy gateway: %+v", wCur.Job)
+		}
+		got, err := be.s.GetAudit(be.ctx, be.admin, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != AuditQueued || got.Retries != 1 {
+			t.Fatalf("audit = status:%s retries:%d attempts:%+v, want queued retries=1", got.Status, got.Retries, got.Attempts)
+		}
+	})
+}
+
+// TestWarmCursorResumePreservedUnderPoolPaceAhead verifies WP-2839:
+//   - Under moderate PoolPaceAhead (<85%), an unexpired warm Cursor session
+//     beats a scarce/ahead-of-pace cold local pool and keeps ResumeSession +
+//     WarmKey (never stripped to a cold run).
+//   - When an abundant behind-pace local pool is available, even a warm Cursor
+//     session under PoolPaceAhead yields to the behind-pace pool.
+func TestWarmCursorResumePreservedUnderPoolPaceAhead(t *testing.T) {
+	t.Run("warm Cursor resumes over ahead-of-pace cold Claude and preserves ResumeSession", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit}
+		})
+		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		pr := be.openMine()
+		// Clear bsPR's "Generated with Claude Code" marker so claude/sonnet is cross-family eligible.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'codex-gpt-5' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		now := be.clockNow()
+		// Cursor moderately ahead of pace (60% at 20% elapsed); Claude also ahead of pace (65% at 50% elapsed).
+		seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
+		seedMeteredPoolSample(t, be.s, be.admin, QuotaPoolClaude, now, 0.50, 65.0)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at, warm_session, warm_until)
+			VALUES (?, ?, ?, 'pr', 'oldhead', ?, 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?, 'sess-warm-keep', ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now.UnixMilli()-120_000, now.UnixMilli()-60_000, now.Add(15*time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+
+		a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		wGW := be.env.poll(be.admin, gw, RunnerPoll{})
+		if wGW.Job == nil {
+			t.Fatal("expected gateway job")
+		}
+		failRes, _ := json.Marshal(map[string]any{"gateway_error": "rate_limit"})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wGW.Job.ID, RunnerFinish{State: "failed", Result: failRes, Error: "rate limited"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		wCur := be.env.poll(be.admin, box, RunnerPoll{})
+		if wCur.Job == nil {
+			t.Fatal("expected Cursor job on allbox")
+		}
+		var jCur AgentJob
+		if err := json.Unmarshal(wCur.Job.Input, &jCur); err != nil {
+			t.Fatal(err)
+		}
+		if jCur.CLI != "cursor" || jCur.ResumeSession != "sess-warm-keep" || jCur.WarmKey != fmt.Sprintf("pr:%d", pr.ID) {
+			t.Fatalf("warm Cursor job = cli:%q resume:%q warm_key:%q, want cursor / sess-warm-keep / pr:%d",
+				jCur.CLI, jCur.ResumeSession, jCur.WarmKey, pr.ID)
+		}
+		_ = a
+	})
+
+	t.Run("warm Cursor under PoolPaceAhead yields when an abundant behind-pace local pool exists", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit}
+		})
+		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "antigravity"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		pr := be.openMine()
+		now := be.clockNow()
+		seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
+		// Antigravity Gemini is way behind pace (10% used at 50% elapsed).
+		seedMeteredPoolSample(t, be.s, be.admin, QuotaPoolAntigravityGemini, now, 0.50, 10.0)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at, warm_session, warm_until)
+			VALUES (?, ?, ?, 'pr', 'oldhead', ?, 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?, 'sess-warm-yield', ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now.UnixMilli()-120_000, now.UnixMilli()-60_000, now.Add(15*time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		wGW := be.env.poll(be.admin, gw, RunnerPoll{})
+		if wGW.Job == nil {
+			t.Fatal("expected gateway job")
+		}
+		failRes, _ := json.Marshal(map[string]any{"gateway_error": "rate_limit"})
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wGW.Job.ID, RunnerFinish{State: "failed", Result: failRes, Error: "rate limited"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		wLocal := be.env.poll(be.admin, box, RunnerPoll{})
+		if wLocal.Job == nil {
+			t.Fatal("expected behind-pace Antigravity job")
+		}
+		var jLocal AgentJob
+		if err := json.Unmarshal(wLocal.Job.Input, &jLocal); err != nil {
+			t.Fatal(err)
+		}
+		if jLocal.CLI != assessorCLI {
+			t.Fatalf("job CLI = %q, want %q (behind-pace local pool)", jLocal.CLI, assessorCLI)
+		}
+	})
+}
+
+// TestRelativePoolPaceCursorBehindVsClaudeAhead verifies WP-2839: when Cursor
+// is behind pace and Claude is ahead of pace, cold repeat audits stay on Cursor
+// instead of rotating onto ahead-of-pace Claude; when Claude is behind pace,
+// cold repeats rotate to fresh-family Claude.
+func TestRelativePoolPaceCursorBehindVsClaudeAhead(t *testing.T) {
+	setup := func(t *testing.T, claudePct float64) (*bsEnv, *Runner, *PullRequest) {
+		t.Helper()
+		be := newBabysitEnv(t)
+		allow := true
+		if _, err := be.s.SetAuditModelSettings(be.ctx, be.admin, AuditModelSettingsInput{AllowClaudeSonnet: &allow}); err != nil {
+			t.Fatal(err)
+		}
+		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		pr := be.openMine()
+		// Use a non-Claude author so claude/sonnet is cross-family eligible in both subtests.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'codex-gpt-5' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		now := be.clockNow()
+		// Cursor is behind pace: 15 days left (50% elapsed), 10% used.
+		seedCursorQuotaSample(t, be.s, be.admin, now.Add(15*24*time.Hour), 10.0)
+		seedMeteredPoolSample(t, be.s, be.admin, QuotaPoolClaude, now, 0.50, claudePct)
+		// Prior cold Grok audit on this PR.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+				project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+			VALUES (?, ?, ?, 'pr', 'oldhead', ?, 'done', 'cursor/grok-4.7-medium', ?, ?, '', ?, ?)`,
+			be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now.UnixMilli()-3600_000, now.UnixMilli()-3600_000); err != nil {
+			t.Fatal(err)
+		}
+		return be, box, pr
+	}
+
+	t.Run("Cursor behind + Claude ahead stays on Cursor", func(t *testing.T) {
+		be, box, pr := setup(t, 65.0)
+		aAhead, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(aAhead.Models, []string{"cursor/grok-4.7-medium", "claude/sonnet"}) {
+			t.Fatalf("Cursor behind + Claude ahead models = %v, want [cursor/grok-4.7-medium claude/sonnet]", aAhead.Models)
+		}
+		be.s.Wait()
+		w1 := be.env.poll(be.admin, box, RunnerPoll{})
+		if w1.Job == nil {
+			t.Fatal("expected job")
+		}
+		var j1 AgentJob
+		if err := json.Unmarshal(w1.Job.Input, &j1); err != nil {
+			t.Fatal(err)
+		}
+		if j1.CLI != "cursor" {
+			t.Fatalf("Cursor behind + Claude ahead dispatched %q, want cursor", j1.CLI)
+		}
+	})
+
+	t.Run("Cursor behind + Claude behind rotates to fresh-family Claude", func(t *testing.T) {
+		be, _, pr := setup(t, 15.0)
+		aBehind, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(aBehind.Models, []string{"claude/sonnet", "cursor/grok-4.7-medium"}) {
+			t.Fatalf("Cursor behind + Claude behind models = %v, want [claude/sonnet cursor/grok-4.7-medium]", aBehind.Models)
+		}
+	})
+}
+
+// TestLocalFallbackPrefersFreshFamilyAndHigherHeadroom verifies WP-2839:
+// when Cursor yields to local fallback (or gateway fails over), local fallback
+// selection prefers a fresh family and higher pool headroom over fixed order.
+func TestLocalFallbackPrefersFreshFamilyAndHigherHeadroom(t *testing.T) {
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureGatewayAudit}
+	})
+	box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	pr := be.openMine()
+	// Use a non-Claude author so both claude/sonnet and antigravity/gemini-4-neon-high are eligible.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'codex-gpt-5' WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := be.clockNow()
+	// Cursor ahead of pace; Claude on pace (48% at 50% elapsed) and already reviewed
+	// this PR; Antigravity Gemini behind pace (10% at 50% elapsed) and fresh family.
+	seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
+	seedMeteredPoolSample(t, be.s, be.admin, QuotaPoolClaude, now, 0.50, 48.0)
+	seedMeteredPoolSample(t, be.s, be.admin, QuotaPoolAntigravityGemini, now, 0.50, 10.0)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(
+			project_id, forge_id, repo, target, ref, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', 'oldhead', ?, 'done', 'claude/sonnet', ?, ?, '', ?, ?)`,
+		be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now.UnixMilli()-3600_000, now.UnixMilli()-3600_000); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5"}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	wGW := be.env.poll(be.admin, gw, RunnerPoll{})
+	if wGW.Job == nil {
+		t.Fatal("expected gateway job")
+	}
+	failRes, _ := json.Marshal(map[string]any{"gateway_error": "rate_limit"})
+	if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wGW.Job.ID, RunnerFinish{State: "failed", Result: failRes, Error: "rate limited"}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	wLocal := be.env.poll(be.admin, box, RunnerPoll{})
+	if wLocal.Job == nil {
+		t.Fatal("expected local fallback job")
+	}
+	var jLocal AgentJob
+	if err := json.Unmarshal(wLocal.Job.Input, &jLocal); err != nil {
+		t.Fatal(err)
+	}
+	if jLocal.CLI != assessorCLI || jLocal.Model != assessorModel {
+		t.Fatalf("local fallback = %s/%s, want fresh behind-pace %s/%s over already-seen claude/sonnet",
+			jLocal.CLI, jLocal.Model, assessorCLI, assessorModel)
+	}
+}
+
+// TestWarmResumePinsToPriorRunnerAcrossMultiRunnerFleet verifies WP-2839: when
+// two online runners both support Cursor, a warm-resume follow-up audit pins
+// to the runner that created the warm session, and falls back to unpinned if
+// that runner goes offline.
+func TestWarmResumePinsToPriorRunnerAcrossMultiRunnerFleet(t *testing.T) {
+	be := newBabysitEnv(t)
+	r1 := be.runner(be.admin, "chiron", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	r2 := be.runner(be.admin, "legba", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	pr := be.openMine()
+	now := be.clockNow()
+
+	// Audit 1 runs on legba (r2) and saves a warm session.
+	a1, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	w1 := be.env.poll(be.admin, r2, RunnerPoll{})
+	if w1.Job == nil {
+		t.Fatal("expected legba to claim audit 1")
+	}
+	warmRes, _ := json.Marshal(map[string]any{
+		"answer":       "Clean.",
+		"structured":   map[string]any{"summary": "Clean.", "findings": []any{}},
+		"warm_session": "sess-legba-1",
+		"warm_until":   now.Add(20 * time.Minute).UnixMilli(),
+	})
+	if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, w1.Job.ID, RunnerFinish{State: "done", Result: warmRes}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	_ = a1
+
+	// Audit 2 is a warm follow-up: must pin to legba (r2), NOT chiron (r1).
+	if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if wChiron := be.env.poll(be.admin, r1, RunnerPoll{}); wChiron.Job != nil {
+		t.Fatalf("chiron claimed warm-resume job pinned to legba: %+v", wChiron.Job)
+	}
+	wLegba := be.env.poll(be.admin, r2, RunnerPoll{})
+	if wLegba.Job == nil {
+		t.Fatal("expected legba to claim its pinned warm-resume job")
+	}
+	var j2 AgentJob
+	if err := json.Unmarshal(wLegba.Job.Input, &j2); err != nil {
+		t.Fatal(err)
+	}
+	if j2.ResumeSession != "sess-legba-1" {
+		t.Fatalf("audit 2 ResumeSession = %q, want sess-legba-1", j2.ResumeSession)
+	}
+	if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, wLegba.Job.ID, RunnerFinish{State: "done", Result: warmRes}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	// Mark legba offline (last_seen_at > runnerOnlineWindow ago): audit 3 must fall
+	// back to unpinned so chiron can claim it without deadlocking.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE name = 'legba'`, now.Add(-10*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	wFallback := be.env.poll(be.admin, r1, RunnerPoll{})
+	if wFallback.Job == nil {
+		t.Fatal("expected chiron to claim audit 3 once legba went offline")
 	}
 }

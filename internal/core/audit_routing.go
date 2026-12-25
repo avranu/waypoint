@@ -40,6 +40,7 @@ type auditWarmLease struct {
 	model       AgentModel
 	warmSession string
 	warmUntil   int64
+	runnerID    int64
 }
 
 type auditPriorState struct {
@@ -211,8 +212,9 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 	var err error
 	switch {
 	case rc.prID > 0 && rc.issueID > 0:
-		rows, err = s.db.R.QueryContext(ctx, `SELECT a.id, a.purpose, a.model, a.warm_session, a.warm_until
+		rows, err = s.db.R.QueryContext(ctx, `SELECT a.id, a.purpose, a.model, a.warm_session, a.warm_until, coalesce(rj.runner_id, 0)
 			FROM code_audits a
+			LEFT JOIN runner_jobs rj ON rj.id = a.job_id
 			WHERE a.status = ? AND a.purpose IN ('', ?) AND a.model != '' AND a.id != ?
 			  AND (
 				a.pr_id = ?
@@ -225,25 +227,28 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 			ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC
 			LIMIT 32`, AuditDone, AuditReview, rc.excludeAuditID, rc.prID, rc.issueID)
 	case rc.prID > 0:
-		rows, err = s.db.R.QueryContext(ctx, `SELECT id, purpose, model, warm_session, warm_until
-			FROM code_audits
-			WHERE pr_id = ? AND status = ? AND purpose IN ('', ?) AND model != '' AND id != ?
-			ORDER BY coalesce(finished_at, created_at) DESC, id DESC
+		rows, err = s.db.R.QueryContext(ctx, `SELECT a.id, a.purpose, a.model, a.warm_session, a.warm_until, coalesce(rj.runner_id, 0)
+			FROM code_audits a
+			LEFT JOIN runner_jobs rj ON rj.id = a.job_id
+			WHERE a.pr_id = ? AND a.status = ? AND a.purpose IN ('', ?) AND a.model != '' AND a.id != ?
+			ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC
 			LIMIT 32`, rc.prID, AuditDone, AuditReview, rc.excludeAuditID)
 	case rc.issueID > 0:
-		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT a.id, a.purpose, a.model, a.warm_session, a.warm_until, coalesce(a.finished_at, a.created_at) AS at
+		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT a.id, a.purpose, a.model, a.warm_session, a.warm_until, coalesce(rj.runner_id, 0), coalesce(a.finished_at, a.created_at) AS at
 			FROM code_audits a
+			LEFT JOIN runner_jobs rj ON rj.id = a.job_id
 			JOIN work_log w ON w.kind = 'review' AND w.issue_id = ?
 			  AND `+reviewRoundKeyMatchSQL+`
 			WHERE a.status = ? AND a.purpose IN ('', ?) AND a.model != '' AND a.id != ?
 			ORDER BY at DESC, a.id DESC
 			LIMIT 32`, rc.issueID, AuditDone, AuditReview, rc.excludeAuditID)
 	case rc.target == "branch" && rc.projectID > 0 && rc.repo != "" && rc.ref != "":
-		rows, err = s.db.R.QueryContext(ctx, `SELECT id, purpose, model, warm_session, warm_until
-			FROM code_audits
-			WHERE project_id = ? AND repo = ? COLLATE NOCASE AND target = 'branch' AND ref = ?
-			  AND status = ? AND purpose IN ('', ?) AND model != '' AND id != ?
-			ORDER BY coalesce(finished_at, created_at) DESC, id DESC
+		rows, err = s.db.R.QueryContext(ctx, `SELECT a.id, a.purpose, a.model, a.warm_session, a.warm_until, coalesce(rj.runner_id, 0)
+			FROM code_audits a
+			LEFT JOIN runner_jobs rj ON rj.id = a.job_id
+			WHERE a.project_id = ? AND a.repo = ? COLLATE NOCASE AND a.target = 'branch' AND a.ref = ?
+			  AND a.status = ? AND a.purpose IN ('', ?) AND a.model != '' AND a.id != ?
+			ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC
 			LIMIT 32`, rc.projectID, rc.repo, rc.ref, AuditDone, AuditReview, rc.excludeAuditID)
 	default:
 		return auditPriorState{}
@@ -259,13 +264,13 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 	var out auditPriorState
 	hasAtCol := rc.prID == 0 && rc.issueID > 0
 	for rows.Next() {
-		var id, warmUntil, ignoredAt int64
+		var id, warmUntil, runnerID, ignoredAt int64
 		var rowPurpose, model, warmSession string
 		var scanErr error
 		if hasAtCol {
-			scanErr = rows.Scan(&id, &rowPurpose, &model, &warmSession, &warmUntil, &ignoredAt)
+			scanErr = rows.Scan(&id, &rowPurpose, &model, &warmSession, &warmUntil, &runnerID, &ignoredAt)
 		} else {
-			scanErr = rows.Scan(&id, &rowPurpose, &model, &warmSession, &warmUntil)
+			scanErr = rows.Scan(&id, &rowPurpose, &model, &warmSession, &warmUntil, &runnerID)
 		}
 		if scanErr != nil {
 			continue
@@ -281,6 +286,7 @@ func (s *Service) loadAuditPriorState(ctx context.Context, rc auditRoutingContex
 					model:       m,
 					warmSession: warmSession,
 					warmUntil:   warmUntil,
+					runnerID:    runnerID,
 				})
 			}
 		}
@@ -602,10 +608,40 @@ func chainHasCLI(chain []AgentModel, cli string) bool {
 	})
 }
 
-// warmLeasePoolAllowed reports whether m's provider pool is allowed to resume
-// a warm lease right now (not spent, Cursor not ahead/exhausted, Claude not
-// quota-held). Shared by warmLeaseEligible and applyAuditJobRouting so routing
-// and job-dispatch eligibility never diverge.
+// localPoolPace summarizes a non-Cursor metered CLI pool's current pace
+// relative to its rolling even-pace line (headroom = WeekEven - WeekPercent).
+type localPoolPace struct {
+	known    bool
+	ahead    bool
+	behind   bool
+	headroom float64
+}
+
+func (s *Service) localPoolPaceFor(ctx context.Context, ownerID int64, m AgentModel, now time.Time) localPoolPace {
+	if ownerID == 0 || m.CLI == GatewayCLI {
+		return localPoolPace{}
+	}
+	pool := auditQuotaPool(m)
+	if pool == "" {
+		return localPoolPace{}
+	}
+	p, err := s.readQuotaPoolQ(ctx, s.db.R, ownerID, pool, now)
+	if err != nil || p == nil || p.QuotaUnknown || p.WeekPercent == nil || p.WeekEven == nil {
+		return localPoolPace{}
+	}
+	headroom := *p.WeekEven - *p.WeekPercent
+	fiveTight := p.FiveHour != nil && *p.FiveHour >= 80.0
+	return localPoolPace{
+		known:    true,
+		ahead:    headroom < -cursorBehindMarginPct || fiveTight,
+		behind:   headroom > cursorBehindMarginPct && !fiveTight,
+		headroom: headroom,
+	}
+}
+
+// warmLeasePoolAllowed reports whether m's provider pool is allowed to be
+// promoted ahead of other models for warm-cache affinity (not spent, Cursor
+// not ahead/exhausted, and no metered pool quota hold).
 func (s *Service) warmLeasePoolAllowed(ctx context.Context, ownerID, projectID int64, m AgentModel, cursorPace PoolPace, now time.Time) bool {
 	if s.auditModelSpent(ctx, ownerID, m, now) {
 		return false
@@ -615,8 +651,30 @@ func (s *Service) warmLeasePoolAllowed(ctx context.Context, ownerID, projectID i
 			return false
 		}
 	}
-	if strings.EqualFold(m.CLI, claudeCLI) && ownerID != 0 {
-		if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, ownerID, projectID); err == nil && hold != nil {
+	if pool := auditQuotaPool(m); pool != "" && ownerID != 0 {
+		if hold, err := s.poolQuotaHoldFor(ctx, s.db.R, ownerID, projectID, pool); err == nil && hold != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// warmResumeAllowedForRun reports whether an already-chosen non-gateway audit
+// slot m may reuse its unexpired warm worktree/session when dispatching. Unlike
+// warmLeasePoolAllowed (which decides whether to promote m ahead of gateway or
+// other models), PoolPaceAhead must NOT strip ResumeSession from a Cursor job
+// that is already going to run: forcing a cold run multiplies token burn instead
+// of saving quota (WP-2839). Only an actually exhausted/spent or quota-held
+// pool withholds resume.
+func (s *Service) warmResumeAllowedForRun(ctx context.Context, ownerID, projectID int64, m AgentModel, cursorPace PoolPace, now time.Time) bool {
+	if s.auditModelSpent(ctx, ownerID, m, now) {
+		return false
+	}
+	if strings.EqualFold(m.CLI, "cursor") && cursorPace.Kind == PoolPaceExhausted {
+		return false
+	}
+	if pool := auditQuotaPool(m); pool != "" && ownerID != 0 {
+		if hold, err := s.poolQuotaHoldFor(ctx, s.db.R, ownerID, projectID, pool); err == nil && hold != nil {
 			return false
 		}
 	}
@@ -826,13 +884,27 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 			if s.auditModelSpent(ctx, rc.ownerID, m, now) {
 				return false
 			}
-			if strings.EqualFold(m.CLI, claudeCLI) && rc.ownerID != 0 {
-				if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, rc.ownerID, rc.projectID); err == nil && hold != nil {
+			if pool := auditQuotaPool(m); pool != "" && rc.ownerID != 0 {
+				if hold, err := s.poolQuotaHoldFor(ctx, s.db.R, rc.ownerID, rc.projectID, pool); err == nil && hold != nil {
 					return false
 				}
 			}
 		}
 		return s.hasOnlineAuditRunnerForModel(ctx, rc.ownerID, m)
+	}
+	// For cold-cache rotation away from a behind-pace Cursor pool, do not
+	// promote an ahead-of-pace metered CLI pool (e.g. Claude) ahead of Cursor
+	// (WP-2839): free/gateway models can still rotate normally.
+	canRotatePromote := func(m AgentModel) bool {
+		if !canPromote(m) {
+			return false
+		}
+		if cursorPace.Kind == PoolPaceBehind && m.CLI != GatewayCLI && auditQuotaPool(m) != "" {
+			if s.localPoolPaceFor(ctx, rc.ownerID, m, now).ahead {
+				return false
+			}
+		}
+		return true
 	}
 
 	cursorSurplus := len(cursorAuditChain) > 0 &&
@@ -843,7 +915,7 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 	// Cold-cache cross-family rotation on repeat passes when no warm session is
 	// eligible.
 	if isRepeat && len(prior.priorFamilies) > 0 {
-		out = rotateColdFamilies(out, prior.priorFamilies, cursorSurplus, canPromote)
+		out = rotateColdFamilies(out, prior.priorFamilies, cursorSurplus, canRotatePromote)
 		s.log.DebugContext(ctx, "audit routing: cold-cache rotation", "pr", rc.prID, "issue", rc.issueID, "prior_families", prior.priorFamilies)
 	}
 
@@ -978,33 +1050,22 @@ func mergeGatewayExcludeKeepingKnownFamily(exclude []string, families []string) 
 	return merged
 }
 
-// applyAuditJobRouting enriches an audit's AgentJob right before enqueue in
-// advanceAuditNow:
-//   - Non-gateway CLIs receive WarmKey on 1st and repeat passes, plus
-//     ResumeSession when an active, eligible warm lease matches m.
-//   - Gateway jobs receive GatewayPurpose, GatewayWarmKey, GatewayPriorFamilies,
-//     and (on cold untargeted gateway/audit below trustedAuditBar on the first
-//     retry pass) prior-family exclusion when it still leaves a known family.
-func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m AgentModel, in *AgentJob, exclude *[]string) {
-	if a == nil || in == nil {
-		return
+func (s *Service) auditRoutingContextFor(ctx context.Context, a *CodeAudit) auditRoutingContext {
+	if a == nil {
+		return auditRoutingContext{}
 	}
-	now := s.now()
-	nowMS := now.UnixMilli()
 	var prID int64
 	if a.PRID != nil {
 		prID = *a.PRID
 	}
-	issueID := s.auditIssueID(ctx, a)
-	warmKey := auditWarmKeyFor(prID, issueID, a.projectID, a.Repo, a.Target, a.Ref, a.Purpose)
-	rc := auditRoutingContext{
+	return auditRoutingContext{
 		ownerID:        a.ownerID,
 		projectID:      a.projectID,
 		repo:           a.Repo,
 		target:         a.Target,
 		ref:            a.Ref,
 		prID:           prID,
-		issueID:        issueID,
+		issueID:        s.auditIssueID(ctx, a),
 		requestKey:     a.requestKey,
 		purpose:        a.Purpose,
 		weakest:        a.Weakest,
@@ -1013,13 +1074,31 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 		targetFamily:   a.targetFamily,
 		excludeAuditID: a.ID,
 	}
+}
+
+// applyAuditJobRouting enriches an audit's AgentJob right before enqueue in
+// advanceAuditNow:
+//   - Non-gateway CLIs receive WarmKey on 1st and repeat passes, plus
+//     ResumeSession (and preferred warmRunnerID) when an active, eligible warm
+//     lease matches m.
+//   - Gateway jobs receive GatewayPurpose, GatewayWarmKey, GatewayPriorFamilies,
+//     and (on cold untargeted gateway/audit below trustedAuditBar on the first
+//     retry pass) prior-family exclusion when it still leaves a known family.
+func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m AgentModel, in *AgentJob, exclude *[]string) int64 {
+	if a == nil || in == nil {
+		return 0
+	}
+	now := s.now()
+	nowMS := now.UnixMilli()
+	rc := s.auditRoutingContextFor(ctx, a)
+	warmKey := auditWarmKeyFor(rc.prID, rc.issueID, a.projectID, a.Repo, a.Target, a.Ref, a.Purpose)
 
 	allowWarm := auditAllowsRouting(a.Purpose, a.requestKey, a.targetFamily)
 
 	if m.CLI == GatewayCLI {
 		in.GatewayPurpose = auditGatewayPurpose(a)
 		if !allowWarm {
-			return
+			return 0
 		}
 		in.GatewayWarmKey = warmKey
 		prior := s.loadAuditPriorState(ctx, rc, nowMS)
@@ -1049,11 +1128,11 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 				*exclude = mergeGatewayExcludeKeepingKnownFamily(*exclude, prior.priorFamilies[:1])
 			}
 		}
-		return
+		return 0
 	}
 
 	if !allowWarm || warmKey == "" || !WarmAuditCLISupported(m.CLI) || auditModelFailedBefore(a, m) {
-		return
+		return 0
 	}
 	prior := s.loadAuditPriorState(ctx, rc, nowMS)
 	var matchingLease *auditWarmLease
@@ -1073,20 +1152,240 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 		// #5381.3).
 		in.WarmKey = warmKey
 		in.WarmTTLSecs = WarmAuditDefaultTTLSecs(m.CLI)
-		return
+		return 0
 	}
-	// A warm lease exists for this model: if the server withholds resume (pool
-	// spent, Cursor ahead/exhausted, or Claude quota held), send neither
-	// ResumeSession nor WarmKey, so the withheld run is not kept warm either
-	// (Audit #5295.8).
+	// A warm lease exists for this model: if the pool is actually spent,
+	// exhausted, or quota-held, withhold ResumeSession and WarmKey. Note that
+	// PoolPaceAhead does NOT withhold resume on an already-dispatched Cursor
+	// job, because running cold multiplies Cursor token burn (WP-2839).
 	var cursorPace PoolPace
 	if strings.EqualFold(m.CLI, "cursor") {
 		cursorPace = s.CursorQuotaPace(ctx, a.ownerID, now)
 	}
-	if !s.warmLeasePoolAllowed(ctx, a.ownerID, a.projectID, m, cursorPace, now) {
-		return
+	if !s.warmResumeAllowedForRun(ctx, a.ownerID, a.projectID, m, cursorPace, now) {
+		return 0
 	}
 	in.WarmKey = warmKey
 	in.ResumeSession = matchingLease.warmSession
 	in.WarmTTLSecs = WarmAuditDefaultTTLSecs(m.CLI)
+	return matchingLease.runnerID
+}
+
+const (
+	// cursorYieldAttemptPrefix marks a Cursor slot skipped so a healthier or
+	// fresher local fallback (or gateway retry) runs instead of burning
+	// ahead-of-pace or repeated cold Cursor quota (WP-2839).
+	cursorYieldAttemptPrefix = "cursor yielded: "
+	// cursorCriticalUsedPct is the Cursor utilization level above which even a
+	// warm Cursor session yields to an on-pace (not just behind-pace) healthy
+	// local pool so remaining quota stays reserved for high-stakes first passes.
+	cursorCriticalUsedPct = 85.0
+)
+
+type cursorYieldDecision struct {
+	skip   bool
+	reason string
+	outage bool
+}
+
+// cursorYieldAction decides whether an unspent direct-Cursor slot in
+// advanceAuditNow should yield to a healthier or fresher alternative instead
+// of burning Cursor quota (WP-2839):
+//   - PoolPaceExhausted: skip whenever another runnable slot, local fallback,
+//     or earlier gateway attempt exists.
+//   - PoolPaceEndOfPeriodSurplus: never yield (use remaining quota before reset).
+//   - PoolPaceAhead: preserve high-stakes first passes; on warm repeat passes,
+//     keep the warm Cursor discount over scarce/on-pace cold local pools unless
+//     a behind-pace local pool exists (or Cursor >= 85% used and an on-pace
+//     local pool exists); on routine first passes and cold repeats, yield to
+//     any eligible healthy local fallback, or wait to retry transient busy
+//     gateway errors on early retry rounds of cold repeats.
+//   - PoolPaceBehind: keep 1st passes and warm repeats; on cold repeats, only
+//     yield to a fresh-family local pool that is not ahead of pace.
+//   - PoolPaceOnPace / PoolPaceUnknown: keep 1st passes and warm repeats; on
+//     cold repeats, yield to a fresh-family non-ahead-of-pace local pool so
+//     follow-ups get multi-family diversity without burning Cursor quota.
+func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *stepRepo, m AgentModel, gatewayPassedOver bool, now time.Time) cursorYieldDecision {
+	if a == nil || !strings.EqualFold(m.CLI, "cursor") || a.explicitModels || !auditAllowsRouting(a.Purpose, a.requestKey, a.targetFamily) {
+		return cursorYieldDecision{}
+	}
+	if custom, err := s.hasCustomAdminAuditModels(ctx); err != nil || custom {
+		return cursorYieldDecision{}
+	}
+	cursorPace := s.CursorQuotaPace(ctx, a.ownerID, now)
+	if cursorPace.Kind == PoolPaceEndOfPeriodSurplus {
+		return cursorYieldDecision{}
+	}
+
+	rc := s.auditRoutingContextFor(ctx, a)
+	prior := s.loadAuditPriorState(ctx, rc, now.UnixMilli())
+	isRepeat := a.overRef != "" || len(prior.priorFamilies) > 0 || len(prior.warmLeases) > 0
+	grokSeen := slices.Contains(prior.priorFamilies, "grok")
+	hasWarmCursor := false
+	if !auditModelFailedBefore(a, m) {
+		for _, wl := range prior.warmLeases {
+			if strings.EqualFold(wl.model.CLI, m.CLI) && strings.EqualFold(wl.model.Model, m.Model) {
+				hasWarmCursor = true
+				break
+			}
+		}
+	}
+	highStakesFirst := a.Weakest == trustedAuditBar && !isRepeat
+
+	var (
+		wantYield          bool
+		requireFreshFamily bool
+		requireBehindLocal bool
+		acceptAheadLocal   bool
+		whyLabel           string
+		outage             bool
+	)
+
+	switch cursorPace.Kind {
+	case PoolPaceExhausted:
+		wantYield = true
+		acceptAheadLocal = true
+		whyLabel = "pool exhausted"
+		outage = true
+	case PoolPaceAhead:
+		if highStakesFirst {
+			return cursorYieldDecision{}
+		}
+		if hasWarmCursor {
+			wantYield = true
+			if cursorPace.UsedPct < cursorCriticalUsedPct {
+				requireBehindLocal = true
+			}
+			whyLabel = "ahead of pace"
+		} else {
+			wantYield = true
+			if grokSeen && cursorPace.UsedPct >= cursorCriticalUsedPct {
+				acceptAheadLocal = true
+			}
+			if grokSeen {
+				whyLabel = "ahead of pace on cold repeat"
+			} else {
+				whyLabel = "ahead of pace"
+			}
+		}
+	case PoolPaceBehind:
+		if !grokSeen || hasWarmCursor {
+			return cursorYieldDecision{}
+		}
+		wantYield = true
+		requireFreshFamily = true
+		whyLabel = "cold repeat rotation"
+	default: // PoolPaceOnPace, PoolPaceUnknown
+		if !grokSeen || hasWarmCursor {
+			return cursorYieldDecision{}
+		}
+		wantYield = true
+		requireFreshFamily = true
+		whyLabel = "cold repeat rotation"
+	}
+
+	if !wantYield {
+		return cursorYieldDecision{}
+	}
+
+	candOK := func(cand AgentModel) bool {
+		if requireFreshFamily && slices.Contains(prior.priorFamilies, modelFamilyOf(auditModelName(cand))) {
+			return false
+		}
+		lp := s.localPoolPaceFor(ctx, a.ownerID, cand, now)
+		if requireBehindLocal && !lp.behind {
+			return false
+		}
+		if !acceptAheadLocal && lp.ahead {
+			return false
+		}
+		return true
+	}
+
+	// Target A: another runnable slot already follows m in a.chain.
+	if a.Slot < len(a.chain)-1 {
+		curPool := auditSpentPoolKey(m.CLI, m.Model)
+		exclude := authorFamilyExclude(a)
+		for _, next := range a.chain[a.Slot+1:] {
+			if next.CLI != GatewayCLI {
+				if auditSpentPoolKey(next.CLI, next.Model) == curPool {
+					continue
+				}
+				nextName := auditModelName(next)
+				if !nonGatewayModelMeetsBar(next, a.Weakest) {
+					continue
+				}
+				if gatewayExcludes(exclude, nextName) {
+					continue
+				}
+				if s.roundHasSiblingModelAudit(ctx, a, nextName) {
+					continue
+				}
+				if a.Purpose == "" {
+					peer := s.prAuditPeerState(ctx, a)
+					if peer.fam == modelFamilyOf(nextName) ||
+						(peer.deferWait && !gatewayExcludes(peer.peerJobExclude, nextName)) {
+						continue
+					}
+				}
+				if !candOK(next) {
+					continue
+				}
+			}
+			if s.slotModelRunnable(ctx, a, repo, next, now) {
+				return cursorYieldDecision{
+					skip:   true,
+					reason: cursorYieldAttemptPrefix + whyLabel + "; trying " + auditModelName(next) + " instead",
+					outage: outage,
+				}
+			}
+		}
+	}
+
+	// Target B: trailing Cursor slot can yield to an eligible healthy local fallback.
+	if a.Slot == len(a.chain)-1 {
+		var waiver familyWaiver
+		if cursorPace.Kind == PoolPaceExhausted || cursorPace.Kind == PoolPaceAhead {
+			waiver = auditFamilyWaiver(a, false, gatewayPassedOver)
+			if waiver == "" {
+				waiver = priorGatewayWaiver(a)
+			}
+		}
+		if cand, ok := s.pickLocalAuditFallbackRanked(ctx, a, repo, waiver, prior.priorFamilies, true, candOK, now); ok {
+			return cursorYieldDecision{
+				skip:   true,
+				reason: cursorYieldAttemptPrefix + whyLabel + "; yielding to " + auditModelName(cand),
+				outage: outage,
+			}
+		}
+	}
+
+	// Target C: no local fallback is ready right now, but gateway/audit failed
+	// with a transient busy error on an early retry round. On a cold repeat
+	// while Cursor is ahead of pace (or anytime Cursor is exhausted), defer to
+	// gateway retry rather than burning scarce Cursor quota on a brief rate limit.
+	hasBusyGateway := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+		return x.Round == a.Retries && isGatewayAttempt(x) && (x.Outcome == "busy" || x.GatewayError == GatewayStalled)
+	})
+	if cursorPace.Kind == PoolPaceExhausted {
+		hasEarlierGW := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+			return x.Round == a.Retries && isGatewayAttempt(x) && x.Outcome != "unavailable" && x.Outcome != "skipped"
+		})
+		if hasEarlierGW {
+			return cursorYieldDecision{
+				skip:   true,
+				reason: cursorYieldAttemptPrefix + whyLabel + "; skipping after gateway attempt",
+				outage: true,
+			}
+		}
+	}
+	if cursorPace.Kind == PoolPaceAhead && grokSeen && !hasWarmCursor && hasBusyGateway && a.Retries < auditMaxRetries {
+		return cursorYieldDecision{
+			skip:   true,
+			reason: cursorYieldAttemptPrefix + whyLabel + "; retrying gateway/audit before spending Cursor quota",
+			outage: true,
+		}
+	}
+
+	return cursorYieldDecision{}
 }
