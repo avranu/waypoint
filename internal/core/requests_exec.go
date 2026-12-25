@@ -616,7 +616,63 @@ func (s *Service) finishCellRun(ctx context.Context, runID int64, job *RunnerJob
 	if job.ExitCode != nil && *job.ExitCode != 0 && (state == "done" || state == "failed") && s.returnFailedRun(ctx, reqID, runBy, *job.ExitCode) {
 		return
 	}
+	if state == "done" && job.ExitCode != nil && *job.ExitCode == 0 && s.completeSucceededCommand(ctx, reqID, runBy) {
+		return
+	}
 	s.publishRequestID(ctx, reqID, "ran")
+}
+
+// completeSucceededCommand closes an open command request as RequestDone when
+// every one of its command cells has a latest run that finished with state
+// 'done', exit_code 0, and ran the cell's exact requested command (not an
+// edited dry-run, WP-2856). The asking agent is notified with the output via
+// tellDecision so already-executed commands never rot open in the human inbox.
+func (s *Service) completeSucceededCommand(ctx context.Context, reqID int64, runBy sql.NullInt64) bool {
+	var completed bool
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var kind, reqState string
+		if err := t.QueryRowContext(ctx, `SELECT kind, state FROM requests WHERE id = ?`, reqID).Scan(&kind, &reqState); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if kind != RequestCommand || reqState != RequestOpen {
+			return nil
+		}
+		ok, err := s.allCommandCellsSucceededTx(ctx, t, reqID)
+		if err != nil || !ok {
+			return err
+		}
+		now := s.nowMS()
+		res, err := t.ExecContext(ctx, `UPDATE requests SET state = ?, decision = 'ran', decided_by = ?, decided_at = ?, delivered_at = NULL, snoozed_until = NULL, error = '', updated_at = ?
+			WHERE id = ? AND state = ? AND kind = ?`, RequestDone, runBy, now, now, reqID, RequestOpen, RequestCommand)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		r, err := s.loadRequestsTx(ctx, t, SystemActor(), reqID)
+		if err != nil {
+			return err
+		}
+		completed = true
+		e := requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, RequestDone, r.userID, r.projectID, r.sessionID, r.Title, r.Agent)
+		e.Data["decision"] = "ran"
+		t.emit(e)
+		t.audit(AuditEntry{Action: "request.ran", Category: AuditApproval, ProjectID: derefInt(ptrInt(r.projectID)), TargetType: "request", TargetID: r.ID,
+			Target: r.Ref + " " + r.Title, URL: r.URL, Detail: "all requested commands exited 0", About: r.Agent})
+		return nil
+	})
+	if err != nil {
+		s.log.ErrorContext(ctx, "complete a succeeded command request", "request", reqID, "err", err)
+		return false
+	}
+	if completed {
+		s.tellDecision(ctx, reqID)
+	}
+	return completed
 }
 
 // returnFailedRun sends an open command request back to the agent that asked

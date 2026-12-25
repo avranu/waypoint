@@ -1,0 +1,1013 @@
+package core
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/udiff"
+)
+
+// seedAuditFinding inserts a minimal code_audits + code_audit_findings row so
+// behavioral tests can exercise audit-finding filing guards, event/sweeper
+// auto-close, and cross-agent moot withdrawal.
+func seedAuditFinding(t *testing.T, e *env, projectID int64, auditID int64, ordinal int, state string) {
+	t.Helper()
+	now := e.s.nowMS()
+	var forgeID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+		f, ferr := e.s.CreateForge(e.ctx, e.admin, ForgeInput{
+			Kind:    ptr("forgejo"),
+			Name:    ptr("Test Forge"),
+			BaseURL: ptr("https://git.example.com"),
+			Token:   ptr("tok"),
+		})
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		forgeID = f.ID
+	}
+	_, err := e.s.db.W.Exec(`INSERT OR IGNORE INTO code_audits(id, project_id, forge_id, repo, target, title, status, owner_id, created_at)
+		VALUES (?, ?, ?, 'me/app', 'pr', 'Audit', 'done', ?, ?)`,
+		auditID, projectID, forgeID, e.admin.ID(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decidedAt any
+	if state != "open" {
+		decidedAt = now
+	}
+	_, err = e.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, severity, state, decided_at)
+		VALUES (?, ?, 'Finding', 'medium', ?, ?)`,
+		auditID, ordinal, state, decidedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// WP-2856: filing-time auto-linking of single unambiguous title issue keys,
+// duplicate coalescing across command/action/change, and rejection of already
+// moot or unrunnable requests.
+func TestFilingTimeCoalescingAndMootRejectionWP2856(t *testing.T) {
+	r := newReqEnv(t)
+	iss1 := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "First task"})
+	iss2 := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Second task"})
+	secret := r.project(r.admin, "Secret", "kanban")
+	hidden := r.issue(r.admin, IssueInput{Project: secret.Key, Title: "Hidden task"})
+
+	// 1. Single unambiguous title issue key auto-links; multiple keys, personal
+	// requests, and unreadable projects do not.
+	linked, created, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Configure webhook for " + iss1.Key,
+	})
+	if err != nil || !created || linked.Issue == nil || linked.Issue.Key != iss1.Key {
+		t.Fatalf("auto-link single title issue: req=%+v created=%v err=%v", linked, created, err)
+	}
+	ambig, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Compare " + iss1.Key + " vs " + iss2.Key,
+	})
+	if err != nil || ambig.Issue != nil {
+		t.Fatalf("ambiguous title should not auto-link: issue=%+v err=%v", ambig.Issue, err)
+	}
+	personal, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:    RequestAction,
+		Project: "me",
+		Title:   "Personal reminder about " + iss1.Key,
+	})
+	if err != nil || personal.Issue != nil {
+		t.Fatalf("personal request should not auto-link: issue=%+v err=%v", personal.Issue, err)
+	}
+	unseen, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Mentions hidden " + hidden.Key,
+	})
+	if err != nil || unseen.Issue != nil {
+		t.Fatalf("hidden issue should not auto-link: issue=%+v err=%v", unseen.Issue, err)
+	}
+
+	// 2. Duplicate coalescing for command, action, audit-finding action, and change.
+	cmd1, new1, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestCommand,
+		Issue: iss1.Key,
+		Title: "Run: make deploy",
+		Cells: []CellInput{{Command: "make deploy"}},
+	})
+	if err != nil || !new1 {
+		t.Fatalf("cmd1: new=%v err=%v", new1, err)
+	}
+	cmd2, new2, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestCommand,
+		Issue: iss1.Key,
+		Title: "Deploy via make deploy",
+		Cells: []CellInput{{Command: "make deploy"}},
+	})
+	if err != nil || new2 || cmd2.ID != cmd1.ID {
+		t.Fatalf("cmd2 should coalesce into cmd1(%d): id=%d new=%v err=%v", cmd1.ID, cmd2.ID, new2, err)
+	}
+	cmdForced, newForced, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestCommand,
+		Issue: iss1.Key,
+		Title: "Run: make deploy",
+		Cells: []CellInput{{Command: "make deploy"}},
+		Force: true,
+	})
+	if err != nil || !newForced || cmdForced.ID == cmd1.ID {
+		t.Fatalf("forced cmd should create new row: id=%d new=%v err=%v", cmdForced.ID, newForced, err)
+	}
+
+	// Audit-finding actions targeting the same findings and same intent coalesce;
+	// opposite intents (reject vs fix) do NOT coalesce.
+	seedAuditFinding(t, r.env, r.p.ID, 193, 1, "open")
+	seedAuditFinding(t, r.env, r.p.ID, 193, 2, "open")
+	a1, newA1, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Reject audit findings 193.1-193.2",
+	})
+	if err != nil || !newA1 {
+		t.Fatalf("a1: new=%v err=%v", newA1, err)
+	}
+	a2, newA2, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Please dismiss audit findings 193.1,193.2.",
+	})
+	if err != nil || newA2 || a2.ID != a1.ID {
+		t.Fatalf("a2 should coalesce into a1(%d): id=%d new=%v err=%v", a1.ID, a2.ID, newA2, err)
+	}
+	aFix, newAFix, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Fix audit findings 193.1-193.2",
+	})
+	if err != nil || !newAFix || aFix.ID == a1.ID {
+		t.Fatalf("opposite-intent fix action should NOT coalesce with reject: id=%d new=%v err=%v", aFix.ID, newAFix, err)
+	}
+	// Differing non-empty bodies on actions do NOT silently coalesce.
+	b1, newB1, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestAction, Title: "Rotate API key", Body: "For staging"})
+	if err != nil || !newB1 {
+		t.Fatalf("b1: %v", err)
+	}
+	b2, newB2, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestAction, Title: "Rotate API key", Body: "For production"})
+	if err != nil || !newB2 || b2.ID == b1.ID {
+		t.Fatalf("differing body should NOT coalesce: id=%d new=%v err=%v", b2.ID, newB2, err)
+	}
+
+	// Identical change requests (same files + commit message) coalesce; distinct message stays separate.
+	fileIn := []RequestFileInput{{Path: "CLAUDE.md", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}}
+	ch1, newCh1, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestChange, Issue: iss1.Key, Title: "Update CLAUDE.md", Message: "Tighten rules", Files: fileIn})
+	if err != nil || !newCh1 {
+		t.Fatalf("ch1: new=%v err=%v", newCh1, err)
+	}
+	ch2, newCh2, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestChange, Issue: iss1.Key, Title: "Update CLAUDE.md again", Message: "Tighten rules", Files: fileIn})
+	if err != nil || newCh2 || ch2.ID != ch1.ID {
+		t.Fatalf("ch2 should coalesce into ch1(%d): id=%d new=%v err=%v", ch1.ID, ch2.ID, newCh2, err)
+	}
+	ch3, newCh3, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestChange, Issue: iss1.Key, Title: "Update CLAUDE.md", Message: "Different commit message", Files: fileIn})
+	if err != nil || !newCh3 || ch3.ID == ch1.ID {
+		t.Fatalf("different change message should NOT coalesce: id=%d new=%v err=%v", ch3.ID, newCh3, err)
+	}
+
+	// 3. Hardcoded ephemeral runner job worktree in command string is rejected (WP-504).
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestCommand,
+		Title: "Run tests in runner job dir",
+		Cells: []CellInput{{Command: "cd /home/u/.cache/waypoint/runner/work/job716-1021246405 && npm test"}},
+	}); !IsInvalid(err) || !strings.Contains(err.Error(), "runner job worktree") {
+		t.Fatalf("embedded job worktree command: err=%v, want invalid", err)
+	}
+
+	// 4. Already-cancelled issue rejects filing (unless Force=true).
+	cancelIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Dropped work"})
+	var cancelName string
+	if err := r.s.db.R.QueryRow(`SELECT name FROM statuses WHERE project_id = ? AND category = 'canceled' LIMIT 1`, r.p.ID).Scan(&cancelName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.UpdateIssue(r.ctx, r.admin, cancelIss.Key, IssuePatch{Status: &cancelName}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Settle " + cancelIss.Key + "'s Plan stage",
+	}); !IsInvalid(err) {
+		t.Fatalf("request for cancelled issue: err=%v, want invalid", err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Settle " + cancelIss.Key + "'s Plan stage",
+		Force: true,
+	}); err != nil {
+		t.Fatalf("forced request for cancelled issue failed: %v", err)
+	}
+
+	// 5. Issue superseded by a Done issue rejects filing.
+	oldIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Old approach"})
+	newIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "New approach"})
+	doneSt := "Done"
+	if _, err := r.s.UpdateIssue(r.ctx, r.admin, newIss.Key, IssuePatch{Status: &doneSt}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.Relate(r.ctx, r.admin, newIss.Key, RelationInput{Kind: "supersedes", Issue: oldIss.Key}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Issue: oldIss.Key,
+		Title: "Switch settings after " + oldIss.Key + " deploys",
+	}); !IsInvalid(err) || !strings.Contains(err.Error(), "superseded") {
+		t.Fatalf("request for superseded issue: err=%v, want invalid", err)
+	}
+
+	// 6. Pre-ship action on Done issue is rejected; post-deploy action is allowed.
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Release " + newIss.Key + "'s safety screen so wp ship can open its PR",
+	}); !IsInvalid(err) {
+		t.Fatalf("pre-ship action on Done issue: err=%v, want invalid", err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Issue: newIss.Key,
+		Title: "Rotate prod token after " + newIss.Key + " deploys",
+	}); err != nil {
+		t.Fatalf("post-deploy action on Done issue should succeed: %v", err)
+	}
+
+	// 7. Already-settled (fixed/rejected) audit findings reject rejection asks,
+	// while 'confirmed' findings (still open work to fix!) and reopen asks are allowed.
+	seedAuditFinding(t, r.env, r.p.ID, 202, 1, "rejected")
+	seedAuditFinding(t, r.env, r.p.ID, 202, 2, "confirmed")
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Reject audit finding 202.1.",
+	}); !IsInvalid(err) || !strings.Contains(err.Error(), "already decided") {
+		t.Fatalf("request for already-decided audit finding: err=%v, want invalid", err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Fix audit finding 202.2",
+	}); err != nil {
+		t.Fatalf("confirmed finding is still open work and must be allowed: %v", err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Reopen audit finding 202.1",
+	}); err != nil {
+		t.Fatalf("reopen ask for decided finding should succeed: %v", err)
+	}
+	// Oversized audit range fails closed instead of extracting a subset.
+	if refs, _ := extractAuditFindingRefs("Reject audit findings 202.1-202.25", nil); len(refs) != 0 {
+		t.Fatalf("oversized range must fail closed, got %+v", refs)
+	}
+	// Adjacent comma-no-space and trailing period extract ALL refs cleanly.
+	if refs, intent := extractAuditFindingRefs("Reject audit findings 202.1,202.2.", nil); !intent || len(refs) != 2 {
+		t.Fatalf("adjacent comma + trailing period: refs=%+v intent=%v, want 2 refs + intent", refs, intent)
+	}
+
+	// 8. Pre-merge PR diagnostic on already-merged PR is rejected; post-merge rollout
+	// and follow-up review asks are allowed.
+	var forgeID int64
+	if err := r.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	now := r.s.nowMS()
+	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at, merged_at)
+		VALUES (?, 'acme/app', 646, 'Merged PR', 'dev', 'https://git.example.com/acme/app/pulls/646', 'main', 'feat-646', 'abc', 'merged', ?, ?, ?)`,
+		forgeID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestCommand,
+		Title: "Paste the failed CodeQL report for PR 646",
+		Cells: []CellInput{{Command: "curl -sS http://10.2.0.246/646.md"}},
+	}); !IsInvalid(err) || !strings.Contains(err.Error(), "already merged") {
+		t.Fatalf("pre-merge request on merged PR: err=%v, want invalid", err)
+	}
+	for _, allowedTitle := range []string{
+		"Roll out merged acme/app#646 onto legba",
+		"Deploy after merge of PR 646",
+		"Review PR 646 changes for follow-up bugs",
+		"Investigate why wp ship hung on " + newIss.Key,
+	} {
+		if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:  RequestAction,
+			Title: allowedTitle,
+		}); err != nil {
+			t.Fatalf("legitimate follow-up %q was wrongly rejected: %v", allowedTitle, err)
+		}
+	}
+}
+
+// WP-2856: event-time and sweeper auto-close for exit-0 commands, decided audit
+// findings, superseded/cancelled title-named issues, title-named merged PRs,
+// pre-ship actions on Done issues, and ended ephemeral runner-worktree commands.
+func TestEventAndSweeperAutoCloseWP2856(t *testing.T) {
+	t.Run("command_exit_0_immediate_and_historical_sweep", func(t *testing.T) {
+		r := newReqEnv(t)
+		run := r.runner()
+		zero := 0
+
+		// Single-cell command: edited dry-run exit 0 keeps it open; exact command exit 0 completes it.
+		q := r.ask(RequestInput{Kind: RequestCommand, Title: "Deploy hotfix", Cells: []CellInput{{Command: "make deploy"}}})
+		if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, "make deploy --dry-run"); err != nil {
+			t.Fatal(err)
+		}
+		run.finish(r, 1, RunnerJob{State: "done", ExitCode: &zero, Output: "dry-run ok\n"})
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("edited dry-run closed command request: state=%s", got.State)
+		}
+		if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, ""); err != nil {
+			t.Fatal(err)
+		}
+		run.finish(r, 2, RunnerJob{State: "done", ExitCode: &zero, Output: "deployed\n"})
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0); got.State != RequestDone || got.Decision != "ran" || got.DecidedBy == nil || got.DecidedBy.Username != "ana" {
+			t.Fatalf("exact exit 0 command: state=%s decision=%q by=%+v", got.State, got.Decision, got.DecidedBy)
+		}
+		if res := r.stop(); !strings.Contains(res.Text, "Deploy hotfix") || !strings.Contains(res.Text, "(exit 0)") {
+			t.Fatalf("agent not told of auto-completed command: %q", res.Text)
+		}
+
+		// Multi-cell command stays open until ALL cells finish exit 0.
+		multi := r.ask(RequestInput{Kind: RequestCommand, Title: "Migrate and seed", Cells: []CellInput{{Command: "make migrate"}, {Command: "make seed"}}})
+		if _, err := r.s.RunCell(r.ctx, r.ana, multi.Ref, 1, ""); err != nil {
+			t.Fatal(err)
+		}
+		run.finish(r, 3, RunnerJob{State: "done", ExitCode: &zero, Output: "migrated\n"})
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, multi.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("multi-cell closed after only cell 1: state=%s", got.State)
+		}
+		if _, err := r.s.RunCell(r.ctx, r.ana, multi.Ref, 2, ""); err != nil {
+			t.Fatal(err)
+		}
+		run.finish(r, 4, RunnerJob{State: "done", ExitCode: &zero, Output: "seeded\n"})
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, multi.Ref, 0); got.State != RequestDone {
+			t.Fatalf("multi-cell after both exit 0: state=%s", got.State)
+		}
+
+		// Action with a command cell stays open after cell exits 0 (manual step remains).
+		act := r.ask(RequestInput{Kind: RequestAction, Title: "Rotate secret then verify", Cells: []CellInput{{Command: "make verify-secret"}}})
+		if _, err := r.s.RunCell(r.ctx, r.ana, act.Ref, 1, ""); err != nil {
+			t.Fatal(err)
+		}
+		run.finish(r, 5, RunnerJob{State: "done", ExitCode: &zero, Output: "ok\n"})
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, act.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("action closed on cell exit 0: state=%s", got.State)
+		}
+
+		// Historical open command with pre-existing exit-0 run closes via sweeper without waking.
+		hist := r.ask(RequestInput{Kind: RequestCommand, Title: "Historical deploy", Cells: []CellInput{{Command: "make deploy-old"}}})
+		var cellID int64
+		if err := r.s.db.R.QueryRow(`SELECT id FROM request_cells WHERE request_id = ?`, hist.ID).Scan(&cellID); err != nil {
+			t.Fatal(err)
+		}
+		now := r.s.nowMS()
+		if _, err := r.s.db.W.Exec(`INSERT INTO request_cell_runs(cell_id, command, state, exit_code, output, run_by, created_at, finished_at) VALUES (?, 'make deploy-old', 'done', 0, 'ok', ?, ?, ?)`,
+			cellID, r.ana.ID(), now, now); err != nil {
+			t.Fatal(err)
+		}
+		r.s.CheckRequestWatches(r.ctx)
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, hist.Ref, 0); got.State != RequestDone || got.DeliveredAt == nil {
+			t.Fatalf("historical exit-0 command after sweep: state=%s delivered=%v", got.State, got.DeliveredAt)
+		}
+	})
+
+	t.Run("audit_findings_superseded_cancelled_pr_and_worktree", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		seedAuditFinding(t, be.env, be.p.ID, 310, 1, "open")
+		seedAuditFinding(t, be.env, be.p.ID, 310, 2, "open")
+
+		// Audit-finding request stays open until ALL referenced findings are decided, then auto-closes on MarkAuditFindings.
+		audReq := be.ask(RequestInput{Kind: RequestAction, Project: be.p.Key, Title: "Reject audit findings 310.1-310.2"})
+		reopenReq := be.ask(RequestInput{Kind: RequestAction, Project: be.p.Key, Title: "Reopen audit finding 310.1"})
+		if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{"310.1"}, State: "rejected", Note: "false positive"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if got := be.request(audReq.ID); got.State != RequestOpen {
+			t.Fatalf("audit request closed while 310.2 still open: state=%s", got.State)
+		}
+		if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{"310.2"}, State: "rejected", Note: "false positive"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if got := be.request(audReq.ID); got.State != RequestDismissed || !strings.Contains(got.Note, "310.1, 310.2") {
+			t.Fatalf("audit request after both decided: state=%s note=%q", got.State, got.Note)
+		}
+		if got := be.request(reopenReq.ID); got.State != RequestOpen {
+			t.Fatalf("reopen audit request closed unexpectedly: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Superseded issue auto-closes immediately on Relate(supersedes) event.
+		oldIss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Old task"})
+		repIss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Replacement task"})
+		doneSt := "Done"
+		if _, err := be.s.UpdateIssue(be.ctx, be.admin, repIss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		supReq := be.ask(RequestInput{Kind: RequestAction, Issue: oldIss.Key, Title: "Switch config after " + oldIss.Key + " lands"})
+		if _, err := be.s.Relate(be.ctx, be.admin, repIss.Key, RelationInput{Kind: "supersedes", Issue: oldIss.Key}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if got := be.request(supReq.ID); got.State != RequestDismissed || !strings.Contains(got.Note, "superseded") {
+			t.Fatalf("superseded issue request: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Historical request with issue_id=NULL naming a cancelled issue in Title closes on cancel.
+		cancelIss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Abandoned plan"})
+		histCancelReq := be.ask(RequestInput{Kind: RequestAction, Project: be.p.Key, Title: "Settle " + cancelIss.Key + "'s Plan stage"})
+		// Simulate historical row with issue_id=NULL.
+		if _, err := be.s.db.W.Exec(`UPDATE requests SET issue_id = NULL WHERE id = ?`, histCancelReq.ID); err != nil {
+			t.Fatal(err)
+		}
+		var cancelName string
+		if err := be.s.db.R.QueryRow(`SELECT name FROM statuses WHERE project_id = ? AND category = 'canceled' LIMIT 1`, be.p.ID).Scan(&cancelName); err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(time.Second))
+		if _, err := be.s.UpdateIssue(be.ctx, be.admin, cancelIss.Key, IssuePatch{Status: &cancelName}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if got := be.request(histCancelReq.ID); got.State != RequestDismissed || !strings.Contains(got.Note, cancelIss.Key) {
+			t.Fatalf("historical null-issue_id cancelled request: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Pre-ship action closes on Done while post-deploy action stays open.
+		shipIss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Ship me"})
+		preShip := be.ask(RequestInput{Kind: RequestAction, Issue: shipIss.Key, Title: "Open the PR for " + shipIss.Key + ": wp ship hung twice"})
+		postDeploy := be.ask(RequestInput{Kind: RequestAction, Issue: shipIss.Key, Title: "Rotate prod token after " + shipIss.Key + " deploys"})
+		be.setClock(be.clockNow().Add(time.Second))
+		if _, err := be.s.UpdateIssue(be.ctx, be.admin, shipIss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if got := be.request(preShip.ID); got.State != RequestDismissed {
+			t.Fatalf("pre-ship action on Done issue: state=%s note=%q", got.State, got.Note)
+		}
+		if got := be.request(postDeploy.ID); got.State != RequestOpen {
+			t.Fatalf("post-deploy action closed unexpectedly: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Title-named PR command closes on merge; post-merge rollout action stays open.
+		prCmd := be.ask(RequestInput{Kind: RequestCommand, Project: be.p.Key, Title: "Paste the failed CodeQL report for PR 7", Cells: []CellInput{{Command: "curl -sS http://10.2.0.246/7.md"}}})
+		postMergeRollout := be.ask(RequestInput{Kind: RequestAction, Project: be.p.Key, Title: "Roll out merged me/app#7 onto legba"})
+		be.setClock(be.clockNow().Add(time.Second))
+		pMerged := bsPR
+		pMerged.State = "merged"
+		be.pullHook("closed", pMerged)
+		be.s.Wait()
+		if got := be.request(prCmd.ID); got.State != RequestDismissed || !strings.Contains(got.Note, "me/app#7") {
+			t.Fatalf("title-named PR command after merge: state=%s note=%q", got.State, got.Note)
+		}
+		if got := be.request(postMergeRollout.ID); got.State != RequestOpen {
+			t.Fatalf("post-merge rollout closed unexpectedly: state=%s note=%q", got.State, got.Note)
+		}
+		_ = pr
+
+		// Ephemeral runner-worktree command with no allowed checkout stays open while
+		// session is live and closes once the session ends (WP-504).
+		be.runner(be.admin, "jobbox", func(reg *RunnerRegistration) { reg.AllowedDirs = []string{"/srv/a", "/srv/b"} })
+		jobAg := agentActor(be.admin, "anthropic/claude-code")
+		res, err := be.s.SessionHook(be.ctx, jobAg, []HookEvent{hook("jobbox", "ephem-1", "SessionStart", func(h *HookEvent) {
+			h.Cwd, h.Repo, h.Branch, h.Worktree = jobWorktree, "me/app", "feat-ephem", true
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobActor := *jobAg
+		jobActor.Session = res.Session
+		wtCmd, _, err := be.s.CreateRequest(be.ctx, &jobActor, RequestInput{
+			Kind:  RequestCommand,
+			Title: "Run vitest in runner checkout",
+			Cells: []CellInput{{Command: "npx vitest run"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckRequestWatches(be.ctx)
+		if got := be.request(wtCmd.ID); got.State != RequestOpen {
+			t.Fatalf("live runner worktree command closed before session end: state=%s note=%q", got.State, got.Note)
+		}
+		if _, err := be.s.SessionHook(be.ctx, jobAg, []HookEvent{hook("jobbox", "ephem-1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd = jobWorktree
+		})}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.CheckRequestWatches(be.ctx)
+		if got := be.request(wtCmd.ID); got.State != RequestDismissed || !strings.Contains(got.Note, "deleted runner job worktree") {
+			t.Fatalf("ended runner worktree command: state=%s note=%q", got.State, got.Note)
+		}
+	})
+}
+
+// WP-2858: another unrestricted agent on the same user's account may withdraw
+// objectively moot non-question requests (command, action, change) with a
+// mandatory reason, server-verified mootness proof, event metadata, and audit
+// logging — while active non-moot requests, permission, env-vouch, server/babysit
+// requests, restricted tokens, and DecideRequest remain strictly forbidden.
+func TestGuardrailedCrossAgentMootWithdrawWP2858(t *testing.T) {
+	r := newReqEnv(t)
+	supervisor := agentActor(r.ana, "google/antigravity")
+
+	// 1. command_succeeded: historical command whose cell ran with exit 0.
+	cmdRan := r.ask(RequestInput{Kind: RequestCommand, Title: "Deploy hotfix 163", Cells: []CellInput{{Command: "make deploy-163"}}})
+	var cellID int64
+	if err := r.s.db.R.QueryRow(`SELECT id FROM request_cells WHERE request_id = ?`, cmdRan.ID).Scan(&cellID); err != nil {
+		t.Fatal(err)
+	}
+	now := r.s.nowMS()
+	if _, err := r.s.db.W.Exec(`INSERT INTO request_cell_runs(cell_id, command, state, exit_code, output, run_by, created_at, finished_at) VALUES (?, 'make deploy-163', 'done', 0, 'healthy', ?, ?, ?)`,
+		cellID, r.ana.ID(), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty reason must be rejected as invalid.
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, cmdRan.Ref, "  "); !IsInvalid(err) {
+		t.Fatalf("moot withdraw without reason: err=%v, want invalid", err)
+	}
+	// DecideRequest(done/dismiss) remains forbidden even for objectively moot requests.
+	for _, op := range []string{"done", "dismiss"} {
+		if _, err := r.s.DecideRequest(r.ctx, supervisor, cmdRan.Ref, RequestDecision{Decision: op, Note: "ran exit 0"}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("supervisor DecideRequest(%s) on moot command: err=%v, want ErrForbidden", op, err)
+		}
+	}
+	// Restricted token, runner job token, MCP, read-only, and other user's admin stay forbidden.
+	restricted := agentActor(r.ana, "google/antigravity")
+	restricted.Permissions = PermissionSet{PermRequestsRead: true, PermRequestsCreate: true}
+	if _, err := r.s.WithdrawRequest(r.ctx, restricted, cmdRan.Ref, "ran exit 0"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("restricted token withdrew moot command: %v", err)
+	}
+	mcpActor := agentActor(r.ana, "google/antigravity")
+	mcpActor.MCP = true
+	if _, err := r.s.WithdrawRequest(r.ctx, mcpActor, cmdRan.Ref, "ran exit 0"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("MCP withdrew moot command: %v", err)
+	}
+	otherAdmin := agentActor(r.admin, "google/antigravity")
+	if _, err := r.s.WithdrawRequest(r.ctx, otherAdmin, cmdRan.Ref, "ran exit 0"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("other user's admin agent withdrew moot command: %v", err)
+	}
+
+	sub := r.s.Hub.Subscribe(r.ana.User.ID)
+	defer r.s.Hub.Unsubscribe(sub)
+	got, err := r.s.WithdrawRequest(r.ctx, supervisor, cmdRan.Ref, "Already deployed and healthy per run log")
+	if err != nil {
+		t.Fatalf("supervisor withdraw exit-0 command: %v", err)
+	}
+	if got.State != RequestWithdrawn || got.Result.MootPredicate != MootCommandSucceeded || got.Result.MootProof == "" || got.Note != "Already deployed and healthy per run log" {
+		t.Fatalf("withdrawn moot command: state=%s result=%+v note=%q", got.State, got.Result, got.Note)
+	}
+	var sawMeta bool
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Kind == EvRequestUpdated && ev.Data["withdrawn_by"] == "google/antigravity" && ev.Data["moot_predicate"] == MootCommandSucceeded {
+				sawMeta = true
+			}
+		default:
+			goto doneSub
+		}
+	}
+doneSub:
+	if !sawMeta {
+		t.Fatalf("EvRequestUpdated missing withdrawn_by/moot_predicate")
+	}
+	var auditDetail string
+	if err := r.s.db.R.QueryRow(`SELECT detail FROM audit_log WHERE action = 'request.withdraw' AND target_id = ? ORDER BY id DESC LIMIT 1`, cmdRan.ID).Scan(&auditDetail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(auditDetail, MootCommandSucceeded) || !strings.Contains(auditDetail, "Already deployed") {
+		t.Fatalf("audit detail missing proof/reason: %q", auditDetail)
+	}
+
+	// 2. audit_findings_decided.
+	seedAuditFinding(t, r.env, r.p.ID, 412, 1, "open")
+	audAct := r.ask(RequestInput{Kind: RequestAction, Title: "Reject audit finding 412.1"})
+	// While finding is still open, cross-agent withdraw MUST be forbidden.
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, audAct.Ref, "claiming moot prematurely"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("withdraw open-finding action: err=%v, want ErrForbidden", err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', decided_at = ? WHERE audit_id = 412 AND ordinal = 1`, now); err != nil {
+		t.Fatal(err)
+	}
+	gotAud, err := r.s.WithdrawRequest(r.ctx, supervisor, audAct.Ref, "Finding 412.1 already rejected")
+	if err != nil || gotAud.Result.MootPredicate != MootAuditFindingsDecided {
+		t.Fatalf("withdraw decided-finding action: err=%v result=%+v", err, gotAud)
+	}
+
+	// 3. exact_duplicate: withdrawing duplicate leaves the sole remaining copy protected!
+	dup1 := r.ask(RequestInput{Kind: RequestAction, Title: "Rotate production TLS cert"})
+	dup2, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestAction, Title: "Rotate production TLS cert", Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDup, err := r.s.WithdrawRequest(r.ctx, supervisor, dup2.Ref, "Duplicate of "+dup1.Ref)
+	if err != nil || gotDup.Result.MootPredicate != MootExactDuplicate {
+		t.Fatalf("withdraw duplicate action: err=%v result=%+v", err, gotDup)
+	}
+	// Now dup1 is the ONLY open copy — attempting to withdraw dup1 MUST be forbidden!
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, dup1.Ref, "Trying to silence the remaining copy"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("withdrew last remaining copy: err=%v, want ErrForbidden", err)
+	}
+
+	// 4. pr_closed_or_merged on ended session (WP:R-606 style action + RequestChange).
+	prAct := r.ask(RequestInput{Kind: RequestAction, Title: "Fix runner CodeQL image for branch"})
+	prChg := r.ask(RequestInput{
+		Kind:  RequestChange,
+		Title: "Patch workflow for branch",
+		Files: []RequestFileInput{{Path: "AGENTS.md", BaseSHA: udiff.GitBlobSHA("x\n"), Base: "x\n", Content: "y\n"}},
+	})
+	var forgeID int64
+	if err := r.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'me/app', branch = 'feat-615' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at, merged_at)
+		VALUES (?, 'me/app', 615, 'PR 615', 'dev', 'https://git.example.com/me/app/pulls/615', 'main', 'feat-615', 'abc', 'merged', ?, ?, ?)`,
+		forgeID, now, now, now+1000); err != nil {
+		t.Fatal(err)
+	}
+	// While asking session is still live, generic action on merged branch PR stays forbidden.
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, prAct.Ref, "PR merged"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("withdraw live-session action: err=%v, want ErrForbidden", err)
+	}
+	// End the asking session -> now WP:R-606 style action and RequestChange are withdrawable!
+	if _, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{
+		hook("box", "cli-1", "SessionEnd", nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotPR, err := r.s.WithdrawRequest(r.ctx, supervisor, prAct.Ref, "PR me/app#615 already merged")
+	if err != nil || gotPR.Result.MootPredicate != MootPRClosedOrMerged {
+		t.Fatalf("withdraw merged-PR action: err=%v result=%+v", err, gotPR)
+	}
+	gotChg, err := r.s.WithdrawRequest(r.ctx, supervisor, prChg.Ref, "PR me/app#615 already merged")
+	if err != nil || gotChg.Result.MootPredicate != MootPRClosedOrMerged {
+		t.Fatalf("withdraw merged-PR change: err=%v result=%+v", err, gotChg)
+	}
+
+	// 5. issue_closed (Won't Do): objective mootness works across ALL request kinds
+	// (including env-vouch and waypoint/-filed requests — request kind does not
+	// gate withdrawal per WP-2858 #7947), while LIVE active env-vouch and
+	// waypoint/ requests remain forbidden for an unknown-model agent.
+	liveIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Live task"})
+	liveAg := agentActor(r.ana, "anthropic/claude-code")
+	liveRes, err := r.s.SessionHook(r.ctx, liveAg, []HookEvent{hook("box", "cli-live-env", "SessionStart", nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveActor := *liveAg
+	liveActor.Session = liveRes.Session
+	liveEnvVouch, _, err := r.s.CreateRequest(r.ctx, &liveActor, RequestInput{
+		Kind:    RequestQuestion,
+		Issue:   liveIss.Key,
+		Title:   "Allow reads on live prod",
+		envRead: &EnvReadAsk{Environment: "production", URL: "https://live.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveWPSys, _, err := r.s.CreateRequest(r.ctx, &Actor{User: r.ana.User, Agent: "waypoint/babysit"}, RequestInput{
+		Kind:      RequestAction,
+		Issue:     liveIss.Key,
+		Project:   r.p.Key,
+		Title:     "Live server hold action",
+		ToolUseID: "auto:babysit-held:77:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, liveEnvVouch.Ref, "trying without competence or mootness"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unknown-model agent withdrew live env-vouch: err=%v, want ErrForbidden", err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, liveWPSys.Ref, "trying without competence or mootness"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unknown-model agent withdrew live waypoint/ action: err=%v, want ErrForbidden", err)
+	}
+
+	cancelIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Cancelled task"})
+	cancelAct := r.ask(RequestInput{Kind: RequestAction, Issue: cancelIss.Key, Title: "Manual setup for cancelled task"})
+	cancelEnvVouch, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:    RequestQuestion,
+		Issue:   cancelIss.Key,
+		Title:   "Allow reads on cancelled staging",
+		envRead: &EnvReadAsk{Environment: "staging", URL: "https://staging.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE issues SET status_id = (SELECT id FROM statuses WHERE project_id = ? AND category = 'canceled' LIMIT 1), resolved_at = ? WHERE id = ?`,
+		r.p.ID, now+2000, cancelIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	gotCancel, err := r.s.WithdrawRequest(r.ctx, supervisor, cancelAct.Ref, "Issue moved to Won't Do")
+	if err != nil || gotCancel.Result.MootPredicate != MootIssueClosed {
+		t.Fatalf("withdraw cancelled-issue action: err=%v result=%+v", err, gotCancel)
+	}
+	gotCancelEnv, err := r.s.WithdrawRequest(r.ctx, supervisor, cancelEnvVouch.Ref, "Issue moved to Won't Do")
+	if err != nil || gotCancelEnv.Result.MootPredicate != MootIssueClosed {
+		t.Fatalf("withdraw objectively moot env-vouch on cancelled issue: err=%v result=%+v", err, gotCancelEnv)
+	}
+
+	// Person-filed request (Agent == "") is NEVER withdrawable by another agent, even if cancelled.
+	personReq, _, err := r.s.CreateRequest(r.ctx, r.ana, RequestInput{Kind: RequestAction, Project: r.p.Key, Issue: cancelIss.Key, Title: "Personal note to self", Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, personReq.Ref, "cancelled"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent withdrew person-filed request: err=%v, want ErrForbidden", err)
+	}
+
+	// 6. issue_superseded: action on an issue superseded by a Done issue.
+	oldIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Old approach"})
+	repIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Replacement approach"})
+	supAct, _, err := r.s.CreateRequest(r.ctx, &liveActor, RequestInput{Kind: RequestAction, Project: r.p.Key, Issue: oldIss.Key, Title: "Flip config after old approach"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE issues SET status_id = (SELECT id FROM statuses WHERE project_id = ? AND category = 'done' LIMIT 1), resolved_at = ? WHERE id = ?`,
+		r.p.ID, now+3000, repIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`INSERT INTO issue_relations(source_id, target_id, kind, created_at) VALUES (?, ?, 'supersedes', ?)`, repIss.ID, oldIss.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	gotSup, err := r.s.WithdrawRequest(r.ctx, supervisor, supAct.Ref, "Superseded by "+repIss.Key)
+	if err != nil || gotSup.Result.MootPredicate != MootIssueSuperseded {
+		t.Fatalf("withdraw superseded-issue action: err=%v result=%+v", err, gotSup)
+	}
+
+	// 7. ephemeral_worktree_gone: command from ended runner job worktree with no runnable checkout.
+	r.env.runner(r.ana, "jobbox2", func(reg *RunnerRegistration) { reg.AllowedDirs = []string{"/srv/a", "/srv/b"} })
+	jobAg := agentActor(r.ana, "anthropic/claude-code")
+	jRes, err := r.s.SessionHook(r.ctx, jobAg, []HookEvent{hook("jobbox2", "ephem-w", "SessionStart", func(h *HookEvent) {
+		h.Cwd, h.Repo, h.Branch, h.Worktree = jobWorktree, "acme/app", "feat-ephem-w", true
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jActor := *jobAg
+	jActor.Session = jRes.Session
+	ephemCmd, _, err := r.s.CreateRequest(r.ctx, &jActor, RequestInput{
+		Kind:  RequestCommand,
+		Title: "Run build in runner worktree",
+		Cells: []CellInput{{Command: "make build"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, ephemCmd.Ref, "still live"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("withdrew live runner worktree command: err=%v, want ErrForbidden", err)
+	}
+	if _, err := r.s.SessionHook(r.ctx, jobAg, []HookEvent{hook("jobbox2", "ephem-w", "SessionEnd", func(h *HookEvent) {
+		h.Cwd = jobWorktree
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	gotEphem, err := r.s.WithdrawRequest(r.ctx, supervisor, ephemCmd.Ref, "Runner job worktree deleted after job ended")
+	if err != nil || gotEphem.Result.MootPredicate != MootEphemeralWorktreeGone {
+		t.Fatalf("withdraw ended runner worktree command: err=%v result=%+v", err, gotEphem)
+	}
+}
+
+// WP-2858 (Jess #7947): request kind and original-agent identity do NOT block
+// withdrawal; a competent agent (model strength + reasoning level >= filer;
+// flagship+ for waypoint/ or unrecorded filers) with a solid prose reason
+// assessed as safe by an independent cross-family assessor may withdraw ANY
+// agent-filed request kind (command, action, change, permission, env-vouch,
+// waypoint/), while weaker models, lower reasoning effort, same-agent weaker
+// sessions, weak/unsafe reasons, and person-filed requests fail closed.
+func TestCompetentAgentWithdrawWithAssessorWP2858(t *testing.T) {
+	r := newReqEnv(t)
+
+	var assessorAnswer atomic.Value
+	var assessorModel atomic.Value
+	assessorModel.Store("gemini-4-neon")
+	assessorAnswer.Store(`{"approve_withdrawal":true,"reason_solid":true,"safe_to_withdraw":true,"assessment":"Concrete superseding migration verified; withdrawing prevents inbox noise."}`)
+
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		ans := assessorAnswer.Load().(string)
+		mod := assessorModel.Load().(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-withdraw-test",
+			"model": mod,
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": ans},
+			}},
+		})
+	}))
+	t.Cleanup(gw.Close)
+	r.s.LLM = gatewayClient()
+	if err := r.s.EnsureLLMGateway(r.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatalf("EnsureLLMGateway: %v", err)
+	}
+	pid := r.s.gatewayID(r.ctx)
+	if err := r.s.SetAITask(r.ctx, r.admin, "review", pid, "review", nil); err != nil {
+		t.Fatalf("SetAITask review: %v", err)
+	}
+
+	makeSession := func(cliID, agentName, model, effort string) *Actor {
+		t.Helper()
+		ag := agentActor(r.ana, agentName)
+		res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", cliID, "SessionStart", func(h *HookEvent) {
+			h.Model = model
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if effort != "" {
+			if _, err := r.s.db.W.Exec(`INSERT INTO session_observed(session_id, kind, value, source, at) VALUES (?, 'effort', ?, 'transcript', ?)`, res.Session, effort, r.s.nowMS()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a := *ag
+		a.Session = res.Session
+		return &a
+	}
+
+	sonnetLow := makeSession("sess-sonnet-low", "anthropic/claude-code", "claude-sonnet-5-5", "low")
+	sonnetHigh := makeSession("sess-sonnet-high", "anthropic/claude-code", "claude-sonnet-5-5", "high")
+	opusHigh := makeSession("sess-opus-high", "anthropic/claude-code", "claude-opus-5-5", "high")
+	haikuHigh := makeSession("sess-haiku-high", "anthropic/claude-code", "claude-haiku-5-5", "high")
+
+	// 1. Jess's exact scenario: Sonnet (low) files LIVE requests of EVERY kind
+	// (command, action, change, permission, env-vouch) — Opus (high) withdraws
+	// ALL of them with a solid assessed reason!
+	liveCmd, _, err := r.s.CreateRequest(r.ctx, sonnetLow, RequestInput{
+		Kind:  RequestCommand,
+		Title: "Run obsolete migration script",
+		Cells: []CellInput{{Command: "make migrate-old"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveChg, _, err := r.s.CreateRequest(r.ctx, sonnetLow, RequestInput{
+		Kind:  RequestChange,
+		Title: "Patch AGENTS.md with stale note",
+		Files: []RequestFileInput{{Path: "AGENTS.md", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	livePerm, _, err := r.s.CreateRequest(r.ctx, sonnetLow, RequestInput{
+		Kind:      RequestPermission,
+		Title:     "Allow Bash: rm -rf /tmp/old",
+		Tool:      "Bash",
+		ToolInput: json.RawMessage(`{"command":"rm -rf /tmp/old"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveEnv, _, err := r.s.CreateRequest(r.ctx, sonnetLow, RequestInput{
+		Kind:    RequestQuestion,
+		Title:   "Allow reads on staging-old",
+		envRead: &EnvReadAsk{Environment: "staging-old", URL: "https://old.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ref  string
+	}{
+		{"command", liveCmd.Ref},
+		{"change", liveChg.Ref},
+		{"permission", livePerm.Ref},
+		{"env-vouch", liveEnv.Ref},
+	} {
+		got, err := r.s.WithdrawRequest(r.ctx, opusHigh, tc.ref, "Superseded by PR #895 which removes the legacy path entirely; human action would break the new schema.")
+		if err != nil {
+			t.Fatalf("opus-high failed to withdraw sonnet-low %s (%s): %v", tc.name, tc.ref, err)
+		}
+		if got.State != RequestWithdrawn || !strings.HasPrefix(got.Result.WithdrawerStrength, "at_least:") || got.Result.WithdrawalAssessor != "gemini-4-neon" || got.Result.WithdrawalAssessment == "" {
+			t.Fatalf("withdrawn %s provenance incomplete: state=%s result=%+v", tc.name, got.State, got.Result)
+		}
+	}
+
+	// 2. Server-filed (waypoint/babysit) request: Sonnet-high is refused (requires flagship+),
+	// while Opus-high succeeds with a solid assessed reason!
+	wpHeld, _, err := r.s.CreateRequest(r.ctx, &Actor{User: r.ana.User, Agent: "waypoint/babysit"}, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Approve held protected edit?",
+		Questions: choiceQ(),
+		ToolUseID: "auto:babysit-held:555:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, sonnetHigh, wpHeld.Ref, "Concrete reason for babysit hold"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sonnet-high withdrew waypoint/ request: err=%v, want ErrForbidden", err)
+	}
+	gotWP, err := r.s.WithdrawRequest(r.ctx, opusHigh, wpHeld.Ref, "The held CI edit was superseded by the updated workflow in main and is no longer applicable.")
+	if err != nil || gotWP.State != RequestWithdrawn || gotWP.Result.WithdrawalAssessor != "gemini-4-neon" {
+		t.Fatalf("opus-high withdraw waypoint/ request: err=%v got=%+v", err, gotWP)
+	}
+
+	// 3. Competence blocks: Haiku blocked; Sonnet-low blocked against Sonnet-high
+	// (even with the SAME agent name "anthropic/claude-code" in a different session!);
+	// Sonnet-high blocked against Opus-high!
+	reqBySonnetHigh, _, err := r.s.CreateRequest(r.ctx, sonnetHigh, RequestInput{Kind: RequestAction, Title: "Configure prod webhook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, haikuHigh, reqBySonnetHigh.Ref, "Solid reason"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("haiku withdrew sonnet-high request: err=%v, want ErrForbidden", err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, sonnetLow, reqBySonnetHigh.Ref, "Solid reason"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sonnet-low (same agent name, different session) withdrew sonnet-high request: err=%v, want ErrForbidden", err)
+	}
+	reqByOpusHigh, _, err := r.s.CreateRequest(r.ctx, opusHigh, RequestInput{Kind: RequestAction, Title: "Rotate master KMS key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, sonnetHigh, reqByOpusHigh.Ref, "Solid reason"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sonnet-high withdrew opus-high request: err=%v, want ErrForbidden", err)
+	}
+
+	// 4. Assessor fail-closed gates: weak reason, unsafe withdrawal, or same-family
+	// assessor ALL block even Opus-high!
+	assessorAnswer.Store(`{"approve_withdrawal":true,"reason_solid":false,"safe_to_withdraw":true,"assessment":"Reason is too vague."}`)
+	if _, err := r.s.WithdrawRequest(r.ctx, opusHigh, reqBySonnetHigh.Ref, "not needed"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("weak reason passed assessor: err=%v, want ErrForbidden", err)
+	}
+	assessorAnswer.Store(`{"approve_withdrawal":true,"reason_solid":true,"safe_to_withdraw":false,"assessment":"Active production webhook still needed."}`)
+	if _, err := r.s.WithdrawRequest(r.ctx, opusHigh, reqBySonnetHigh.Ref, "Attempting to drop active prod ask"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unsafe withdrawal passed assessor: err=%v, want ErrForbidden", err)
+	}
+	assessorAnswer.Store(`{"approve_withdrawal":true,"reason_solid":true,"safe_to_withdraw":true,"assessment":"Looks fine"}`)
+	assessorModel.Store("claude-opus-5-6") // same family as claude-opus-5-5 -> must fail closed!
+	if _, err := r.s.WithdrawRequest(r.ctx, opusHigh, reqBySonnetHigh.Ref, "Solid reason"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("same-family assessor approved withdrawal: err=%v, want ErrForbidden", err)
+	}
+	// Verify reqBySonnetHigh remained open throughout all rejected attempts!
+	if cur, err := r.s.GetRequest(r.ctx, r.ana, reqBySonnetHigh.Ref, 0); err != nil || cur.State != RequestOpen {
+		t.Fatalf("rejected withdrawals mutated request: state=%v err=%v", cur, err)
+	}
+
+	// 5. Person-filed request stays person-only even for Opus-high + approving cross-family assessor!
+	assessorModel.Store("gemini-4-neon")
+	personAsk, _, err := r.s.CreateRequest(r.ctx, r.ana, RequestInput{Kind: RequestAction, Project: r.p.Key, Title: "Personal prod checklist"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, opusHigh, personAsk.Ref, "Trying to withdraw human reminder"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("opus-high withdrew person-filed request: err=%v, want ErrForbidden", err)
+	}
+
+	// 6. Agent session with empty AgentName (WAYPOINT_AGENT=none inside an agent
+	// session) must NOT short-circuit isSameRequestAsker on person-filed or
+	// another session's requests.
+	blankAgentSess := *r.ana
+	blankAgentSess.Session = sonnetLow.Session
+	if _, err := r.s.WithdrawRequest(r.ctx, &blankAgentSess, personAsk.Ref, "bypass"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sessioned empty-agent actor withdrew person-filed request: err=%v, want ErrForbidden", err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, &blankAgentSess, reqBySonnetHigh.Ref, "bypass"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sessioned empty-agent actor withdrew another session's request: err=%v, want ErrForbidden", err)
+	}
+
+	// 7. Same-tier withdrawer with unrecorded effort cannot override a same-tier
+	// high-effort filer.
+	sonnetNoEffort := makeSession("sess-sonnet-noeff", "anthropic/claude-code", "claude-sonnet-5-5", "")
+	if _, err := r.s.WithdrawRequest(r.ctx, sonnetNoEffort, reqBySonnetHigh.Ref, "Concrete reason"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unrecorded-effort sonnet withdrew high-effort sonnet request: err=%v, want ErrForbidden", err)
+	}
+
+	// 8. In-process waypoint/babysit (TokenID == 0) CAN withdraw its own parked
+	// question, while an external token-backed actor cannot, and minting an API
+	// token with a reserved waypoint/ or automation/ agent prefix is rejected.
+	wpPark, _, err := r.s.CreateRequest(r.ctx, &Actor{User: r.ana.User, Agent: "waypoint/babysit"}, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Parked babysit question?",
+		Questions: choiceQ(),
+		ToolUseID: "auto:babysit-park:999:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofTok := &Actor{User: r.ana.User, TokenID: 42, Agent: "waypoint/babysit"}
+	if _, err := r.s.WithdrawRequest(r.ctx, spoofTok, wpPark.Ref, "spoofed token"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("token-backed waypoint/ actor withdrew babysit park: err=%v, want ErrForbidden", err)
+	}
+	if gotPark, err := r.s.WithdrawRequest(r.ctx, &Actor{User: r.ana.User, Agent: "waypoint/babysit"}, wpPark.Ref, "Settled without an answer"); err != nil || gotPark.State != RequestWithdrawn {
+		t.Fatalf("in-process waypoint/babysit failed to withdraw its own park request: err=%v got=%+v", err, gotPark)
+	}
+	for _, bad := range []string{"waypoint/babysit", "Waypoint/Evil", "automation/bot"} {
+		if _, _, err := r.s.CreateToken(r.ctx, r.ana, TokenSpec{Name: "bad-" + bad, Agent: bad}); !IsInvalid(err) {
+			t.Fatalf("CreateToken(%q): err=%v, want invalid", bad, err)
+		}
+	}
+}
