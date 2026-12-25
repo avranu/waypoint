@@ -165,7 +165,7 @@ func TestOpenCodeInstallLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(raw)
-	for _, want := range []string{opencodeHookMarker, "schema=5", "permission.hook", "evaluate", "pre_tool_guard"} {
+	for _, want := range []string{opencodeHookMarker, "schema=6", "permission.hook", "evaluate", "pre_tool_guard"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("plugin missing %q", want)
 		}

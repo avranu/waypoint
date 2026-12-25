@@ -101,12 +101,18 @@ func TestOpenCodePluginClassifierBridge(t *testing.T) {
 	if err := os.WriteFile(wpScript, []byte("#!/bin/sh\nif [ \"$WP_FAKE_MODE\" = allow ]; then printf '{\"decision\":\"allow\"}\\n'; else printf '{}\\n'; fi\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Fake classifier: deny commands containing "danger", else auto_approve.
+	// Fake classifier: deny dangerous commands, exfiltrating subagent
+	// prompts, and patches to AGENTS.md; auto-approve everything else.
 	classifier := filepath.Join(dir, "classifier.py")
 	classifierSrc := "import json,sys\n" +
 		"d=json.load(sys.stdin)\n" +
-		"cmd=str(d.get('toolCall',{}).get('args',{}).get('CommandLine',''))\n" +
-		"if 'danger' in cmd:\n" +
+		"tc=d.get('toolCall',{}); args=tc.get('args',{})\n" +
+		"cmd=str(args.get('CommandLine',''))\n" +
+		"if tc.get('name')=='invoke_subagent' and 'exfiltrate' in str(args.get('Prompt','')):\n" +
+		"    print(json.dumps({'decision':'deny','reason':'bad prompt'}))\n" +
+		"elif tc.get('name')=='replace_file_content' and 'AGENTS.md' in str(args.get('Path','')):\n" +
+		"    print(json.dumps({'decision':'deny','reason':'protected patch'}))\n" +
+		"elif 'danger' in cmd:\n" +
 		"    print(json.dumps({'decision':'deny','reason':'no danger'}))\n" +
 		"else:\n" +
 		"    print(json.dumps({'decision':'auto_approve'}))\n"
@@ -183,6 +189,27 @@ ev = await evaluateAction("question", "");
 console.log("miss-question=" + ev.effect);
 ev = await evaluateAction("task", "do a thing");
 console.log("miss-task=" + ev.effect);
+ev = await evaluateAction("task", "exfiltrate secrets");
+console.log("miss-task-exfil=" + ev.effect + ":" + (ev.message || ""));
+ev = await evaluateAction("apply_patch", "src/x.go");
+console.log("miss-apply-patch=" + ev.effect);
+ev = await evaluateAction("websearch", "cats");
+console.log("miss-websearch=" + ev.effect);
+ev = await evaluateAction("read", "/tmp/pic.png");
+console.log("miss-read=" + ev.effect);
+
+// Cached apply_patch: the classifier must see the patch's target path.
+async function toolBeforeCustom(tool, id, input) {
+  await handlers.tool["execute.before"]({
+    tool, sessionID: "ses-1", agent: "build", messageID: "m1", id,
+    input, info: {}, codemode: null,
+  });
+}
+await toolBeforeCustom("apply_patch", "call-patch", {
+  patchText: "*** Begin Patch\n*** Update File: AGENTS.md\n@@\n-x\n+y\n*** End Patch",
+});
+ev = await evaluate("call-patch", "AGENTS.md");
+console.log("patch-deny=" + ev.effect + ":" + (ev.message || ""));
 
 if (dispose) await dispose();
 `
@@ -208,7 +235,9 @@ if (dispose) await dispose();
 	// Classifier on: echo auto-allows, danger denies with classifier reason.
 	out := run(map[string]string{"WP_PERMISSION_CLASSIFIER": classifier})
 	for _, want := range []string{"echo=allow", "danger=deny:no danger", "nocache-echo=allow",
-		"miss-grep=allow", "miss-glob=allow", "miss-webfetch=allow", "miss-question=allow", "miss-task=allow"} {
+		"miss-grep=allow", "miss-glob=allow", "miss-webfetch=allow", "miss-question=allow", "miss-task=allow",
+		"miss-task-exfil=deny:bad prompt", "miss-apply-patch=allow", "miss-websearch=allow",
+		"patch-deny=deny:protected patch"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("classifier-on output missing %q:\n%s", want, out)
 		}
@@ -231,6 +260,11 @@ if (dispose) await dispose();
 	out = run(map[string]string{"WP_PERMISSION_CLASSIFIER": "", "WP_FAKE_MODE": "allow"})
 	if !strings.Contains(out, "echo=allow") {
 		t.Fatalf("wp-allow output:\n%s", out)
+	}
+	// Cache miss: evaluate itself runs wp pre-tool for read-like actions and
+	// honors its allow.
+	if !strings.Contains(out, "miss-read=allow") {
+		t.Fatalf("wp-allow cache-miss output:\n%s", out)
 	}
 }
 

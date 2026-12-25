@@ -91,8 +91,13 @@ const (
 	// continuation prompt is recognized, context notes are only taken when a
 	// system array is present to receive them, and the permission fallback
 	// covers grep/glob/webfetch/question/task cache misses.
+	// Schema 6: the permission fallback passes the resource as the subagent
+	// prompt and covers apply_patch/patch/multiedit/websearch cache misses;
+	// cached apply_patch mapping extracts the target path from patchText;
+	// on a cache miss, evaluate runs wp pre-tool itself for shell/read/edit/
+	// write so wp allow/deny still act.
 	// OpenCode 1.x is unsupported (incompatible default-export & loader contracts).
-	opencodeHookSchema = 5
+	opencodeHookSchema = 6
 	opencodeHookMarker = "waypoint-opencode-hooks"
 )
 
@@ -417,8 +422,15 @@ function mapToolToClassifier(tool, input) {
     case "edit":
     case "multiedit":
     case "patch":
-    case "apply_patch":
-      return { name: "replace_file_content", args: { Path: p, TargetFile: p } };
+    case "apply_patch": {
+      let pp = p;
+      if (!pp) {
+        const text = [inp.patchText, inp.patch, inp.input].find((v) => typeof v === "string" && v) || "";
+        const m = text.match(/\*\*\* (?:Add|Update|Delete) File: (.+)/) || text.match(/^\+\+\+ b\/(.+)$/m);
+        if (m) pp = m[1].trim();
+      }
+      return { name: "replace_file_content", args: { Path: pp, TargetFile: pp } };
+    }
     case "grep":
       return { name: "grep_search", args: { Pattern: inp.pattern || "" } };
     case "glob":
@@ -431,6 +443,9 @@ function mapToolToClassifier(tool, input) {
       return { name: "ask_question", args: {} };
     case "webfetch":
       return { name: "read_url_content", args: { Url: inp.url || "" } };
+    case "websearch":
+    case "web_search":
+      return { name: "search_web", args: { Query: inp.query || "" } };
     default:
       return { name: String(tool || ""), args: inp };
   }
@@ -803,7 +818,9 @@ export default {
               case "edit":
               case "write":
               case "patch":
-                mapped = { name: "replace_file_content", args: { Path: resource } };
+              case "apply_patch":
+              case "multiedit":
+                mapped = { name: "replace_file_content", args: { Path: resource, TargetFile: resource } };
                 break;
               case "external_directory":
                 mapped = { name: "read_file", args: { Path: resource } };
@@ -817,18 +834,51 @@ export default {
               case "webfetch":
                 mapped = { name: "read_url_content", args: { Url: resource } };
                 break;
+              case "websearch":
+              case "web_search":
+                mapped = { name: "search_web", args: { Query: resource } };
+                break;
               case "question":
                 mapped = { name: "ask_question", args: {} };
                 break;
               case "task":
               case "subagent":
               case "agent":
-                mapped = { name: "invoke_subagent", args: { Prompt: "" } };
+                mapped = { name: "invoke_subagent", args: { Prompt: resource } };
                 break;
               default:
                 return;
             }
             cwd = resolveCwd(ctx, "", String(ev.sessionID || ""), String(ev.sessionID || ""));
+          }
+          let wpDecision = cached ? cached.wpDecision : "";
+          if (!cached && (action === "shell" || action === "bash" || action === "read" || action === "edit" || action === "write")) {
+            // Cache miss only; execute.before normally runs first and wp has
+            // already decided there.
+            const resource = Array.isArray(ev.resources) && ev.resources.length > 0 ? String(ev.resources[0] || "") : "";
+            let toolName = action;
+            let toolInput = { file_path: resource };
+            if (action === "shell" || action === "bash") {
+              toolName = "bash";
+              toolInput = { command: resource };
+            } else if (action === "read") {
+              toolName = "read";
+            }
+            const rootID = await resolveSessionIdentity(ctx, String(ev.sessionID || ""));
+            const rep = await runWaypointHook("pre-tool", {
+              session_id: rootID.rootSessionID || String(ev.sessionID || ""),
+              cwd,
+              hook_event_name: "PreToolUse",
+              tool_name: toolName,
+              tool_input: toolInput,
+              tool_use_id: callID,
+            }, 30000);
+            if (rep.decision === "deny") {
+              ev.effect = "deny";
+              ev.message = rep.reason || "Blocked by Waypoint hook";
+              return;
+            }
+            wpDecision = rep.decision || "";
           }
           const decision = classifierPath
             ? await runClassifier(classifierPath, {
@@ -844,7 +894,7 @@ export default {
             ev.message = decision.reason || "Blocked by safety classifier.";
             return;
           }
-          if ((decision && decision.decision === "auto_approve") || (cached && cached.wpDecision === "allow")) {
+          if ((decision && decision.decision === "auto_approve") || wpDecision === "allow") {
             ev.effect = "allow";
           }
         }));
