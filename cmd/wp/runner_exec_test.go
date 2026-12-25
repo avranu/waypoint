@@ -1454,3 +1454,91 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 		t.Errorf("launchd stale heartbeat failed open: %q", out.String())
 	}
 }
+
+// WP-2840: JSONSchema-required agent jobs that exit 0 / status=SUCCESS with
+// empty output and no structured JSON must fail cleanly (preserving tokens)
+// rather than returning State="done" with an empty answer.
+func TestJSONSchemaJobFailsOnEmptyOutput(t *testing.T) {
+	const schema = `{"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}}`
+
+	t.Run("antigravity_empty_output_fails", func(t *testing.T) {
+		fakeCLI(t, "agy", `#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"conv-empty-1","init":{"model":"gemini-4-neon"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-empty-1","status":"SUCCESS","response":"","structured_output":null,"usage":{"input_tokens":200,"output_tokens":12,"thinking_tokens":8,"cache_read_tokens":50}}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "antigravity", Model: "gemini-4-neon", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "ended without an answer") {
+			t.Fatalf("outcome = %+v, want failed with ended without an answer", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		tok, _ := res["tokens"].(tokenUse)
+		if tok.Input != 200 || tok.Output != 20 || tok.CacheRead != 50 {
+			t.Errorf("tokens = %+v, want preserved usage", tok)
+		}
+	})
+
+	t.Run("claude_empty_output_fails", func(t *testing.T) {
+		fakeCLI(t, "claude", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"","usage":{"input_tokens":90,"output_tokens":4},"total_cost_usd":0.002}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "claude", Model: "sonnet", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "ended without an answer") {
+			t.Fatalf("outcome = %+v, want failed with ended without an answer", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		tok, _ := res["tokens"].(tokenUse)
+		if tok.Input != 90 || tok.Output != 4 {
+			t.Errorf("tokens = %+v, want preserved usage", tok)
+		}
+	})
+
+	t.Run("antigravity_structured_output_with_empty_text_succeeds", func(t *testing.T) {
+		fakeCLI(t, "agy", `#!/bin/sh
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-ok-1","status":"SUCCESS","response":"","structured_output":{"summary":"healthy"},"usage":{"input_tokens":50,"output_tokens":10}}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "antigravity", Model: "gemini-4-neon", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "done" {
+			t.Fatalf("outcome = %+v, want done", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		if got, _ := res["structured"].(json.RawMessage); string(got) != `{"summary":"healthy"}` {
+			t.Errorf("structured = %s, want {\"summary\":\"healthy\"}", got)
+		}
+	})
+
+	t.Run("non_schema_edit_job_with_empty_response_still_delivers_commits", func(t *testing.T) {
+		fakeCLI(t, "agy", `#!/bin/sh
+echo "edited" > edited-by-agy.txt
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-edit-1","status":"SUCCESS","response":"","usage":{"input_tokens":50,"output_tokens":10}}}'
+`)
+		remote := newGitRepo(t)
+		gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "antigravity", Model: "gemini-4-neon", Prompt: "Edit a file.", Repo: remote,
+			Branch: "agent/empty-summary", Push: true, Permission: "edit_run", CommitMessage: "Edit file",
+		})
+		if o.State != "done" {
+			t.Fatalf("outcome = %+v, want done so committed work is delivered", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["pushed"] != true {
+			t.Fatalf("expected pushed=true, got %+v", res)
+		}
+		if got := gitOut(t, remote, "show", "agent/empty-summary:edited-by-agy.txt"); strings.TrimSpace(got) != "edited" {
+			t.Errorf("pushed file = %q, want edited", got)
+		}
+	})
+}

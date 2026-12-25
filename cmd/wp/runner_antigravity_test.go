@@ -159,3 +159,67 @@ func TestAntigravityDriverRepeatedAnswer(t *testing.T) {
 		}
 	}
 }
+
+// WP-2840: agy reporting status=SUCCESS with empty/whitespace response and no
+// structured_output must fail with an answer-missing error (preserving tokens)
+// rather than succeeding with an empty answer.
+func TestAntigravityDriverEmptyResultFails(t *testing.T) {
+	work := filepath.Join(t.TempDir(), "job4-work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := agyReadGuard
+	t.Cleanup(func() { agyReadGuard = old })
+	agyReadGuard = func() error { return nil }
+	schema := `{"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}}`
+
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{
+			name: "empty_response_null_structured",
+			line: `{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"","structured_output":null,"usage":{"input_tokens":120,"output_tokens":5,"thinking_tokens":10,"cache_read_tokens":40}}}`,
+		},
+		{
+			name: "whitespace_response_missing_structured",
+			line: `{"event":"result","result":{"conversation_id":"conv-2","status":"SUCCESS","response":"  \n\t ","usage":{"input_tokens":120,"output_tokens":5,"thinking_tokens":10,"cache_read_tokens":40}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := antigravityDriver(agentJob{
+				CLI:        "antigravity",
+				Model:      "gemini-4-neon",
+				Permission: "read",
+				JSONSchema: schema,
+			}, "hi", work)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.line([]byte(tc.line), newLogSink())
+			_, structured, tok, err := d.finish(nil)
+			if err == nil || !strings.Contains(err.Error(), "ended without an answer") {
+				t.Fatalf("finish err = %v (structured=%s), want ended without an answer", err, structured)
+			}
+			if tok.Input != 120 || tok.Output != 15 || tok.CacheRead != 40 {
+				t.Errorf("tokens = %+v, want preserved usage", tok)
+			}
+		})
+	}
+
+	// Empty response text with populated structured_output must still succeed.
+	d, err := antigravityDriver(agentJob{
+		CLI:        "antigravity",
+		Model:      "gemini-4-neon",
+		Permission: "read",
+		JSONSchema: schema,
+	}, "hi", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.line([]byte(`{"event":"result","result":{"conversation_id":"conv-3","status":"SUCCESS","response":"","structured_output":{"summary":"ok"},"usage":{"input_tokens":50,"output_tokens":8}}}`), newLogSink())
+	_, structured, _, err := d.finish(nil)
+	if err != nil || string(structured) != `{"summary":"ok"}` {
+		t.Fatalf("structured-only result: structured=%s err=%v, want {\"summary\":\"ok\"}", structured, err)
+	}
+}

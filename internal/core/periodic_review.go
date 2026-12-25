@@ -1252,6 +1252,15 @@ func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
 		switch job.State {
 		case "done":
 			answer, structured := extractStepJobAnswer(job.Result)
+			if _, ok := periodicreview.ParseReviewReport(answer, structured); !ok {
+				trimmedStructured := strings.TrimSpace(string(structured))
+				s.log.WarnContext(ctx, "periodic review runner job returned unparseable structured output",
+					"run", rec.ID, "job", job.ID, "model", rec.Model,
+					"empty", strings.TrimSpace(answer) == "" && (trimmedStructured == "" || trimmedStructured == "null"))
+				if s.tryFallbackPeriodicModel(ctx, rec, cfg, ownerID) {
+					continue
+				}
+			}
 			s.finishPrimaryReview(ctx, rec, cfg, ownerID, answer, structured, job.Tail)
 		case "cancelled":
 			why := cmp(job.Error, "runner job cancelled")
@@ -1365,6 +1374,8 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 	// If no runner fallback could run (e.g., quota exhausted across runners),
 	// fall back to the LLM gateway when configured.
 	if s.LLM != nil {
+		origModel := rec.Model
+		origJobID := rec.RunnerJobID
 		rec.Model = "gateway/automation"
 		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, rec.Model, 0, false) {
 			return true
@@ -1384,6 +1395,15 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 			s.requeuePeriodicRun(context.WithoutCancel(ctx), rec.ID)
 			return true
 		}
+		var origID int64
+		if origJobID != nil {
+			origID = *origJobID
+		}
+		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, origModel, origID, false) {
+			return true
+		}
+		rec.Model = origModel
+		rec.RunnerJobID = origJobID
 		s.log.WarnContext(ctx, "gateway fallback after failed periodic review runner job failed", "run", rec.ID, "err", aiErr)
 	}
 	return false
@@ -1937,6 +1957,15 @@ func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
 			continue
 		}
 		vAnswer, vStructured := extractStepJobAnswer(job.Result)
+		if _, ok := periodicreview.ParseVerificationReport(vAnswer, vStructured, enabledChecks); !ok {
+			trimmedStructured := strings.TrimSpace(string(vStructured))
+			s.log.WarnContext(ctx, "periodic review verifier job returned unparseable structured output",
+				"run", rec.ID, "job", job.ID,
+				"empty", strings.TrimSpace(vAnswer) == "" && (trimmedStructured == "" || trimmedStructured == "null"))
+			if s.tryFallbackPeriodicVerify(ctx, rec, cfg, ownerID, enabledChecks, job) {
+				continue
+			}
+		}
 		s.finishVerification(ctx, rec, ownerID, enabledChecks, vAnswer, vStructured, nil)
 	}
 }

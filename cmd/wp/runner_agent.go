@@ -432,11 +432,22 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		}
 		return att
 	}
-	if runErr != nil && answer == "" {
+	if runErr != nil && answer == "" && len(structured) == 0 {
 		o := failed("%s exited with an error: %v. %s", bin, runErr, excerpt(stderrTail.String(), 300))
 		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, tokens: tokens, outcome: &o, reviewerFailed: true}
 		if allowResumeFallback && !core.PlanLimitText(o.Error+"\n"+stderrTail.String()) {
 			att.resumeFailReason = o.Error
+		}
+		return att
+	}
+	if in.JSONSchema != "" && len(structured) == 0 && strings.TrimSpace(answer) == "" {
+		msg := fmt.Sprintf("%s ended without an answer", bin)
+		res := map[string]any{"answer": answer, "tokens": tokens}
+		attachJobTelemetry(res)
+		o := outcome{State: "failed", Error: msg, Result: res}
+		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, answer: answer, tokens: tokens, outcome: &o, reviewerFailed: true}
+		if allowResumeFallback && !core.PlanLimitText(msg+"\n"+answer+"\n"+stderrTail.String()) {
+			att.resumeFailReason = msg
 		}
 		return att
 	}

@@ -1960,3 +1960,252 @@ func TestPeriodicReviewUnreadableSnapshotFailsClosed(t *testing.T) {
 		t.Errorf("a job was started for it: %+v", w.Job)
 	}
 }
+
+// WP-2840: done-but-empty or unparseable structured output from a periodic
+// review primary or verifier runner job must trigger model fallback rather
+// than silently finalizing at 0% coverage, while bounding retries so exhausted
+// fallback chains still fail closed cleanly without looping.
+func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
+	t.Run("done_with_empty_output_triggers_fallback_model", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+		ae.s.LLM = nil
+
+		agBox := ae.runner(ae.admin, "dual-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "antigravity"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+		})
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.Enabled = false
+		cfg.VerifyCoverage = false
+		cfg.FallbackModels = []periodicreview.ModelChoice{{CLI: "claude", Model: "opus", Effort: "high"}}
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.Model != "antigravity/gemini-4-neon" || run.RunnerJobID == nil {
+			t.Fatalf("initial run = model %q job %v, want antigravity/gemini-4-neon", run.Model, run.RunnerJobID)
+		}
+		firstJobID := *run.RunnerJobID
+
+		work1 := ae.rpoll(ae.admin, agBox)
+		if work1.Job == nil || work1.Job.ID != firstJobID {
+			t.Fatalf("expected primary job %d, got %+v", firstJobID, work1.Job)
+		}
+		// Simulate a runner job finishing "done" with empty answer and no structured output.
+		ae.finish(work1.Job.ID, "done", map[string]any{"answer": ""}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		mid, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus" || mid.RunnerJobID == nil || *mid.RunnerJobID == firstJobID {
+			t.Fatalf("expected fallback retry on claude/opus, got status=%q model=%q job=%v", mid.Status, mid.Model, mid.RunnerJobID)
+		}
+
+		work2 := ae.rpoll(ae.admin, agBox)
+		if work2.Job == nil || work2.Job.ID != *mid.RunnerJobID {
+			t.Fatalf("expected fallback job %d, got %+v", *mid.RunnerJobID, work2.Job)
+		}
+		ae.finish(work2.Job.ID, "done", map[string]any{
+			"answer": "Recovered on fallback.",
+			"structured": map[string]any{
+				"summary":        "Fallback completed cleanly.",
+				"overall_status": "healthy",
+				"check_results":  []map[string]any{},
+				"findings":       []map[string]any{},
+			},
+		}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		final, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if final.Status != periodicreview.StatusDone || final.Model != "claude/opus" || final.FindingsCount != 0 {
+			t.Fatalf("final = status=%q model=%q findings=%d, want done on claude/opus with 0 findings", final.Status, final.Model, final.FindingsCount)
+		}
+	})
+
+	t.Run("unparseable_output_exhausts_fallbacks_cleanly_without_looping", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+		ae.s.LLM = nil
+
+		agBox := ae.runner(ae.admin, "dual-box-2", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "antigravity"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+		})
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.Enabled = false
+		cfg.VerifyCoverage = false
+		cfg.FallbackModels = []periodicreview.ModelChoice{{CLI: "claude", Model: "opus", Effort: "high"}}
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+		if err != nil {
+			t.Fatal(err)
+		}
+		work1 := ae.rpoll(ae.admin, agBox)
+		if work1.Job == nil {
+			t.Fatal("expected primary job")
+		}
+		ae.finish(work1.Job.ID, "done", map[string]any{"answer": "I checked logs but forgot JSON"}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		mid, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus" {
+			t.Fatalf("expected fallback to claude/opus, got status=%q model=%q", mid.Status, mid.Model)
+		}
+
+		work2 := ae.rpoll(ae.admin, agBox)
+		if work2.Job == nil {
+			t.Fatal("expected fallback job")
+		}
+		ae.finish(work2.Job.ID, "done", map[string]any{"answer": "Still not JSON"}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		final, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if final.Status != periodicreview.StatusDone || final.FindingsCount != 1 || final.Report == nil || final.Report.Findings[0].CheckID != "output_format" {
+			t.Fatalf("expected fail-closed output_format after exhausting fallbacks, got status=%q findings=%d report=%+v", final.Status, final.FindingsCount, final.Report)
+		}
+		_, attempts := ae.s.periodicRunTriedModels(ae.ctx, periodicReviewSource, run.ID)
+		if attempts != 2 {
+			t.Errorf("attempts = %d, want 2 (primary + 1 fallback, no loop)", attempts)
+		}
+	})
+
+	t.Run("verifier_done_with_empty_output_triggers_fallback_verify", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+
+		kind, name, baseURL, apiKey := "openai", "openllms", "http://openllms.test", "k"
+		prov, err := ae.s.CreateAIProvider(ae.ctx, ae.admin, AIProviderInput{Kind: &kind, Name: &name, BaseURL: &baseURL, APIKey: &apiKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ae.s.SetAITask(ae.ctx, ae.admin, "automation", prov.ID, "free/verify-model", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.Enabled = false
+		cfg.VerifyCoverage = true
+		for i := range cfg.Checks {
+			cfg.Checks[i].Enabled = false
+		}
+		cfg.Checks = append(cfg.Checks, periodicreview.CheckConfig{
+			ID:      "single_check",
+			Title:   "Single Check",
+			Cadence: periodicreview.CadenceDaily,
+			Enabled: true,
+			Prompt:  "Check one thing.",
+		})
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+		fakeLLM := &fakeTriageLLM{resp: `{"summary":"All checks verified.","checks":[{"check_id":"single_check","status":"verified","evidence":"Covered."}],"all_checked":true}`}
+		ae.s.LLM = fakeLLM
+
+		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+		if err != nil {
+			t.Fatal(err)
+		}
+		primaryJob := ae.take()
+		ae.finish(primaryJob.ID, "done", map[string]any{
+			"answer": "Healthy.",
+			"structured": map[string]any{
+				"summary":        "All good.",
+				"overall_status": "healthy",
+				"check_results":  []map[string]any{{"check_id": "single_check", "status": "ok", "summary": "Checked."}},
+				"findings":       []map[string]any{},
+			},
+		}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		verifying, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil || verifying.Status != periodicreview.StatusVerifying {
+			t.Fatalf("expected verifying run, got %+v err=%v", verifying, err)
+		}
+		verifyJob := ae.take()
+		// Verifier finishes done with empty output -> must trigger gateway fallback verify.
+		ae.finish(verifyJob.ID, "done", map[string]any{"answer": ""}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		final, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if final.Status != periodicreview.StatusDone || final.CoverageVerified == nil || !*final.CoverageVerified {
+			t.Fatalf("expected coverage verified via fallback verifier, got status=%q coverage=%v ver=%+v", final.Status, final.CoverageVerified, final.Verification)
+		}
+		if fakeLLM.calls != 1 {
+			t.Errorf("fallback verifier LLM calls = %d, want 1", fakeLLM.calls)
+		}
+	})
+
+	t.Run("gateway_fallback_failure_restores_db_model_and_runner_job_id", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+
+		kind, name, baseURL, apiKey := "openai", "openllms", "http://openllms.test", "k"
+		prov, err := ae.s.CreateAIProvider(ae.ctx, ae.admin, AIProviderInput{Kind: &kind, Name: &name, BaseURL: &baseURL, APIKey: &apiKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ae.s.SetAITask(ae.ctx, ae.admin, "automation", prov.ID, "free/primary-fallback", nil); err != nil {
+			t.Fatal(err)
+		}
+		fakeLLM := &fakeTriageLLM{err: errors.New("gateway unavailable")}
+		ae.s.LLM = fakeLLM
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.Enabled = false
+		cfg.VerifyCoverage = false
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim := ae.take()
+		// Empty JSON object {} is unparseable as a ReviewReport; no other runner is online,
+		// so gateway fallback runs, fails, and must restore model + runner_job_id in DB.
+		ae.finish(claim.ID, "done", map[string]any{"answer": "", "structured": map[string]any{}}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		final, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fakeLLM.calls != 1 {
+			t.Fatalf("gateway fallback calls = %d, want 1", fakeLLM.calls)
+		}
+		if final.Status != periodicreview.StatusDone || final.Model != "claude/opus" {
+			t.Fatalf("final = status=%q model=%q, want done on claude/opus", final.Status, final.Model)
+		}
+		if final.RunnerJobID == nil || *final.RunnerJobID != claim.ID {
+			t.Fatalf("final RunnerJobID = %v, want restored job %d", final.RunnerJobID, claim.ID)
+		}
+		if final.FindingsCount != 1 || final.Report == nil || final.Report.Findings[0].CheckID != "output_format" {
+			t.Fatalf("expected fail-closed output_format finding, got %+v", final.Report)
+		}
+	})
+}
