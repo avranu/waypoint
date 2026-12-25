@@ -1399,9 +1399,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		if origJobID != nil {
 			origID = *origJobID
 		}
-		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, origModel, origID, false) {
-			return true
-		}
+		_ = s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, origModel, origID, false)
 		rec.Model = origModel
 		rec.RunnerJobID = origJobID
 		s.log.WarnContext(ctx, "gateway fallback after failed periodic review runner job failed", "run", rec.ID, "err", aiErr)

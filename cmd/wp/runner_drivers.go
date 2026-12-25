@@ -1294,10 +1294,11 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		}
 	}
 	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
-		if failure != "" && answer == "" {
+		emptyAnswer := answer == "" || (in.JSONSchema != "" && strings.TrimSpace(answer) == "")
+		if failure != "" && emptyAnswer {
 			return "", nil, tokens, cliErrf("codex reported an error: %s", excerpt(failure, 300))
 		}
-		if answer == "" || (in.JSONSchema != "" && strings.TrimSpace(answer) == "") {
+		if emptyAnswer {
 			return "", nil, tokens, errors.New("codex ended without an answer")
 		}
 		return answer, jsonAnswer(answer), tokens, nil
@@ -1793,10 +1794,10 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		}
 	}
 	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
-		if (res.Result == "" || (in.JSONSchema != "" && strings.TrimSpace(res.Result) == "")) && !res.IsError {
-			return "", nil, tokenUse{}, errors.New("cursor-agent ended without an answer")
-		}
 		t := tokenUse{Input: res.Usage.Input + res.Usage.CacheWrite, Output: res.Usage.Output, CacheRead: res.Usage.CacheRead}
+		if (res.Result == "" || (in.JSONSchema != "" && strings.TrimSpace(res.Result) == "")) && !res.IsError {
+			return "", nil, t, errors.New("cursor-agent ended without an answer")
+		}
 		if res.IsError {
 			return res.Result, nil, t, cliErrf("cursor-agent reported an error: %s", excerpt(res.Result, 300))
 		}

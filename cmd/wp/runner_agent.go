@@ -432,7 +432,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		}
 		return att
 	}
-	if runErr != nil && answer == "" && len(structured) == 0 {
+	if runErr != nil && answer == "" {
 		o := failed("%s exited with an error: %v. %s", bin, runErr, excerpt(stderrTail.String(), 300))
 		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, tokens: tokens, outcome: &o, reviewerFailed: true}
 		if allowResumeFallback && !core.PlanLimitText(o.Error+"\n"+stderrTail.String()) {
