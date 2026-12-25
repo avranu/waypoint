@@ -108,6 +108,11 @@ type Capabilities struct {
 	// stop. Harnesses without it (Antigravity) only support decision+reason
 	// when continuing, and receive tool-time warnings via DeferredContextHook.
 	StopSystemMessage bool
+	// StandaloneQuota reports whether this harness has a local usage source
+	// that syncs without a .jsonl transcript path in the hook payload
+	// (OpenCode's opencode.db, Antigravity's quota pools), so Stop/SessionEnd
+	// spawn a usage sync even when no transcript path is present.
+	StandaloneQuota bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.

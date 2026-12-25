@@ -165,7 +165,7 @@ func TestOpenCodeInstallLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(raw)
-	for _, want := range []string{opencodeHookMarker, "schema=4", "permission.hook", "evaluate", "pre_tool_guard"} {
+	for _, want := range []string{opencodeHookMarker, "schema=5", "permission.hook", "evaluate", "pre_tool_guard"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("plugin missing %q", want)
 		}
@@ -304,6 +304,8 @@ func TestNormalizeOpenCodeTool(t *testing.T) {
 		{"write", "write", `{"filePath":"/a/b.go","content":"x"}`, ToolWrite, map[string]any{"file_path": "/a/b.go", "content": "x"}, nil},
 		{"edit", "edit", `{"filePath":"/a/b.go","oldString":"o","newString":"n"}`, ToolEdit, map[string]any{"file_path": "/a/b.go", "old_string": "o", "new_string": "n"}, nil},
 		{"question multiple", "question", `{"questions":[{"question":"q?","multiple":true,"options":[{"label":"a"}]}]}`, ToolAskUserQuestion, nil, nil},
+		{"webfetch", "webfetch", `{"url":"https://example.com"}`, "WebFetch", map[string]any{"url": "https://example.com"}, nil},
+		{"websearch", "websearch", `{"query":"x"}`, "WebSearch", map[string]any{"query": "x"}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

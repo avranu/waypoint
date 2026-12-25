@@ -163,6 +163,27 @@ await toolBefore("call-nocache", "echo hi again");
 ev = await evaluate("call-nocache", "echo hi again");
 console.log("nocache-echo=" + ev.effect);
 
+// Cache-miss fallback (no execute.before): grep/webfetch/question actions
+// still reach the classifier.
+async function evaluateAction(action, resource) {
+  const ev2 = {
+    sessionID: "ses-1", agent: "build", action, resources: resource === "" ? [] : [resource],
+    source: { type: "tool", messageID: "m1", id: "miss-" + action }, effect: "ask",
+  };
+  await handlers.permission.evaluate(ev2);
+  return ev2;
+}
+ev = await evaluateAction("grep", "pattern-x");
+console.log("miss-grep=" + ev.effect);
+ev = await evaluateAction("glob", "pattern-x");
+console.log("miss-glob=" + ev.effect);
+ev = await evaluateAction("webfetch", "https://example.com");
+console.log("miss-webfetch=" + ev.effect);
+ev = await evaluateAction("question", "");
+console.log("miss-question=" + ev.effect);
+ev = await evaluateAction("task", "do a thing");
+console.log("miss-task=" + ev.effect);
+
 if (dispose) await dispose();
 `
 	if err := os.WriteFile(driver, []byte(driverSrc), 0o644); err != nil {
@@ -186,10 +207,18 @@ if (dispose) await dispose();
 
 	// Classifier on: echo auto-allows, danger denies with classifier reason.
 	out := run(map[string]string{"WP_PERMISSION_CLASSIFIER": classifier})
-	for _, want := range []string{"echo=allow", "danger=deny:no danger", "nocache-echo=allow"} {
+	for _, want := range []string{"echo=allow", "danger=deny:no danger", "nocache-echo=allow",
+		"miss-grep=allow", "miss-glob=allow", "miss-webfetch=allow", "miss-question=allow", "miss-task=allow"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("classifier-on output missing %q:\n%s", want, out)
 		}
+	}
+
+	// Read-only runner job: webfetch is not a readable action for the
+	// permission guard, so it denies even though the classifier approves.
+	out = run(map[string]string{"WP_PERMISSION_CLASSIFIER": classifier, "WAYPOINT_RUNNER_READ_ONLY": "1"})
+	if !strings.Contains(out, "miss-webfetch=deny") {
+		t.Fatalf("read-only webfetch output:\n%s", out)
 	}
 
 	// Classifier disabled + wp silent: effect stays ask (silence is not allow).
@@ -202,5 +231,140 @@ if (dispose) await dispose();
 	out = run(map[string]string{"WP_PERMISSION_CLASSIFIER": "", "WP_FAKE_MODE": "allow"})
 	if !strings.Contains(out, "echo=allow") {
 		t.Fatalf("wp-allow output:\n%s", out)
+	}
+}
+
+// The plugin's Stop continuation must not clear stop_hook_active when the
+// synthetic continuation prompt comes back (6054.1: that looped the
+// protected-diff continue forever), and queued context notes must survive a
+// context hook whose system array is absent (6054.3).
+func TestOpenCodePluginStopContinuationAndContext(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+
+	oldVer := harness.OpenCodeVersionFn
+	harness.OpenCodeVersionFn = func() string { return "opencode v2.6.7" }
+	t.Cleanup(func() { harness.OpenCodeVersionFn = oldVer })
+
+	dir := t.TempDir()
+	pluginPath := filepath.Join(dir, "index.js")
+	a := harness.ByName("opencode")
+	if a == nil {
+		t.Fatal("opencode adapter not registered")
+	}
+
+	// Fake wp: logs every stdin payload (one JSON per line) to $WP_FAKE_LOG;
+	// first stop call continues with "keep going", later stops stay silent;
+	// event calls answer an additionalContext note.
+	logPath := filepath.Join(dir, "wp.log")
+	counterPath := filepath.Join(dir, "stop.count")
+	wpScript := filepath.Join(dir, "fake-wp.sh")
+	script := "#!/bin/sh\n" +
+		"input=$(cat)\n" +
+		"printf '%s\\n' \"$input\" >> \"$WP_FAKE_LOG\"\n" +
+		"kind=\"\"; prev=\"\"\n" +
+		"for arg in \"$@\"; do if [ \"$prev\" = \"--kind\" ]; then kind=\"$arg\"; fi; prev=\"$arg\"; done\n" +
+		"if [ \"$kind\" = \"stop\" ]; then\n" +
+		"  n=$(cat \"$WP_FAKE_COUNTER\" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s' \"$n\" > \"$WP_FAKE_COUNTER\"\n" +
+		"  if [ \"$n\" = \"1\" ]; then printf '{\"decision\":\"continue\",\"reason\":\"keep going\"}\\n'; else printf '{}\\n'; fi\n" +
+		"elif [ \"$kind\" = \"event\" ]; then\n" +
+		"  printf '{\"additionalContext\":\"hello-note\"}\\n'\n" +
+		"else printf '{}\\n'; fi\n"
+	if err := os.WriteFile(wpScript, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Install(pluginPath, harness.InstallOpts{Exe: wpScript}); err != nil {
+		t.Fatal(err)
+	}
+
+	driver := filepath.Join(dir, "driver.mjs")
+	driverSrc := `
+import plugin from "./index.js";
+
+const handlers = { permission: {}, tool: {}, session: {}, shell: {} };
+const ctx = {
+  permission: { hook: async (name, fn) => { handlers.permission[name] = fn; return { dispose: async () => {} }; } },
+  tool: { hook: async (name, fn) => { handlers.tool[name] = fn; return { dispose: async () => {} }; } },
+  session: { hook: async (name, fn) => { handlers.session[name] = fn; return { dispose: async () => {} }; } },
+  shell: { hook: async (name, fn) => { handlers.shell[name] = fn; return { dispose: async () => {} }; } },
+  event: { subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {} }) },
+  directory: process.cwd(),
+};
+const dispose = await plugin.setup(ctx);
+const mode = process.argv[2];
+
+if (mode === "stop") {
+  await handlers.session["experimental.idle"]({ sessionID: "ses-1" });
+  await handlers.session.prompt({ sessionID: "ses-1", prompt: { text: "keep going" } });
+  await handlers.session["experimental.idle"]({ sessionID: "ses-1" });
+  await handlers.session.prompt({ sessionID: "ses-1", prompt: { text: "a real new prompt" } });
+  await handlers.session["experimental.idle"]({ sessionID: "ses-1" });
+} else if (mode === "context") {
+  await handlers.session.prompt({ sessionID: "ses-1", prompt: { text: "hi" } });
+  await handlers.session.context({ sessionID: "ses-1" });
+  const ev1 = { sessionID: "ses-1", system: [] };
+  await handlers.session.context(ev1);
+  console.log("ctx1=" + (ev1.system.length > 0 ? ev1.system[0].text : "none"));
+  const ev2 = { sessionID: "ses-1", system: [] };
+  await handlers.session.context(ev2);
+  console.log("ctx2=" + (ev2.system.length > 0 ? "dup" : "none"));
+} else {
+  console.error("unknown mode " + mode);
+  process.exit(2);
+}
+if (dispose) await dispose();
+`
+	if err := os.WriteFile(driver, []byte(driverSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(mode string) string {
+		t.Helper()
+		_ = os.Remove(logPath)
+		_ = os.Remove(counterPath)
+		cmd := exec.Command(node, driver, mode)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "HOME="+dir, "WP_FAKE_LOG="+logPath, "WP_FAKE_COUNTER="+counterPath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("driver %s failed: %v\n%s", mode, err, out)
+		}
+		return string(out)
+	}
+
+	// 6054.1: second stop (after the synthetic "keep going" prompt) must
+	// report stop_hook_active:true; a genuine new prompt clears it again.
+	run("stop")
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stops []bool
+	for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+		var payload map[string]any
+		if json.Unmarshal([]byte(line), &payload) != nil {
+			continue
+		}
+		if payload["hook_event_name"] == "Stop" {
+			active, _ := payload["stop_hook_active"].(bool)
+			stops = append(stops, active)
+		}
+	}
+	want := []bool{false, true, false}
+	if len(stops) != len(want) {
+		t.Fatalf("stop payloads = %v, want %v\nlog:\n%s", stops, want, rawLog)
+	}
+	for i := range want {
+		if stops[i] != want[i] {
+			t.Fatalf("stop payloads = %v, want %v\nlog:\n%s", stops, want, rawLog)
+		}
+	}
+
+	// 6054.3: a context call without a system array must not drop the note.
+	out := run("context")
+	if !strings.Contains(out, "ctx1=hello-note") || !strings.Contains(out, "ctx2=none") {
+		t.Fatalf("context mode output:\n%s", out)
 	}
 }

@@ -118,6 +118,10 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 		return ToolAgent, rawArgs
 	case "question":
 		return "AskUserQuestion", normalizeOpenCodeQuestions(rawArgs)
+	case "webfetch":
+		return "WebFetch", rawArgs
+	case "websearch":
+		return "WebSearch", rawArgs
 	default:
 		return rawTool, rawArgs
 	}

@@ -758,7 +758,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		writeAdapterReply(stdout, adapter, rep)
 		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
-			c.detachUsageSync(in.SessionID, in.TranscriptPath)
+			c.detachUsageSync(in.SessionID, in.TranscriptPath, caps.StandaloneQuota)
 		}
 		runPostWrite(post, modelPost)
 		c.refreshHarnessHooks(adapter)
@@ -777,7 +777,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		c.clearHarnessModel(in.SessionID)
 		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
-			c.detachUsageSync(in.SessionID, in.TranscriptPath)
+			c.detachUsageSync(in.SessionID, in.TranscriptPath, caps.StandaloneQuota)
 		}
 		runPostWrite(post)
 	case harness.KindProtectedDiff:

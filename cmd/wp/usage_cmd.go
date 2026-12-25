@@ -101,13 +101,20 @@ func usageHook(c *cli, stdin io.Reader, dir string) {
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil || c.server() == "" || c.token() == "" {
 		return
 	}
-	if tp := usageOr(in.TranscriptPath, in.AgyTranscript); tp != "" && strings.HasSuffix(tp, ".jsonl") {
+	tp := usageOr(in.TranscriptPath, in.AgyTranscript)
+	if tp != "" && strings.HasSuffix(tp, ".jsonl") {
 		_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir, Files: []string{tp}})
 	}
 	// Antigravity's quota doesn't hang on its transcript: a hook with no
 	// .jsonl path still refreshes the pools (throttled).
 	if in.AgySessionID != "" || in.AgyTranscript != "" {
 		syncAntigravityQuota(context.Background(), c, agyQuotaHookEvery)
+	}
+	// A standalone-quota harness's Stop names only its session (no transcript
+	// path to read here): a general hook sync — discovery plus the archive
+	// pass, which reads opencode.db — is what that spawn is for.
+	if in.SessionID != "" && in.AgySessionID == "" && in.AgyTranscript == "" && !strings.HasSuffix(tp, ".jsonl") {
+		_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir})
 	}
 }
 

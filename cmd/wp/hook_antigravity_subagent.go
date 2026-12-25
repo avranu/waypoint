@@ -174,7 +174,7 @@ func subagentStopped(c *cli, adapter harness.Adapter, in hookEventInput, ev harn
 			}
 		}
 	}
-	c.detachUsageSync(in.SessionID, in.TranscriptPath)
+	c.detachUsageSync(in.SessionID, in.TranscriptPath, true)
 }
 
 // detachAntigravitySubagentStop spawns a detached `wp hook antigravity-subagent-stop`

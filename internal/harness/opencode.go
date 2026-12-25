@@ -87,8 +87,12 @@ const (
 	// pre_tool_guard.py classifier script is present, its auto_approve/deny
 	// decisions (and wp's own pre-tool allow) set the permission effect so
 	// safe calls run without a prompt in "auto" mode.
+	// Schema 5: Stop continuations keep stop_hook_active until the echoed
+	// continuation prompt is recognized, context notes are only taken when a
+	// system array is present to receive them, and the permission fallback
+	// covers grep/glob/webfetch/question/task cache misses.
 	// OpenCode 1.x is unsupported (incompatible default-export & loader contracts).
-	opencodeHookSchema = 4
+	opencodeHookSchema = 5
 	opencodeHookMarker = "waypoint-opencode-hooks"
 )
 
@@ -109,6 +113,7 @@ func (opencodeAdapter) Caps() Capabilities {
 		DeferredContextHook: false, // PreTool/Stop notes defer via PostTool/prompt additionalContext
 		SubagentHooks:       true,  // plugin emits SubagentStart/SubagentStop on root session for child sessions
 		StopSystemMessage:   false, // non-continuing Stop SystemMessage is deferred by hook_dispatch.go (durable, no duplicate)
+		StandaloneQuota:     true,  // usage syncs from opencode.db without a transcript path in the payload
 	}
 }
 
@@ -273,6 +278,7 @@ const NO_PROMPTS = %s;
 const pendingSystem = new Map();
 const toolCallCache = new Map();
 const stopActive = new Set();
+const pendingStopReason = new Map();
 const sessionParents = new Map();
 const sessionAgentTypes = new Map();
 const subagentStopped = new Set();
@@ -436,13 +442,6 @@ function queueSystemContext(sessionID, text) {
   pendingSystem.set(sessionID, prev ? prev + "\n\n" + text : text);
 }
 
-function takeSystemContext(sessionID) {
-  if (!sessionID) return "";
-  const ctxText = pendingSystem.get(sessionID);
-  if (ctxText) pendingSystem.delete(sessionID);
-  return ctxText || "";
-}
-
 async function fetchSessionParent(ctx, sessionID) {
   if (!sessionID) return "";
   if (sessionParents.has(sessionID)) return sessionParents.get(sessionID) || "";
@@ -538,12 +537,14 @@ async function handleStop(ctx, sessionID, cwd) {
   }, 20000);
   if (rep.decision === "continue" && rep.reason) {
     stopActive.add(sessionID);
+    pendingStopReason.set(sessionID, rep.reason);
     if (rep.systemMessage) {
       queueSystemContext(sessionID, rep.systemMessage);
     }
     await continueSession(ctx, sessionID, rep.reason);
   } else {
     stopActive.delete(sessionID);
+    pendingStopReason.delete(sessionID);
   }
 }
 
@@ -586,6 +587,7 @@ async function handleSessionEvent(ctx, event) {
     const alreadyStopped = subagentStopped.has(sessionID);
     pendingSystem.delete(sessionID);
     stopActive.delete(sessionID);
+    pendingStopReason.delete(sessionID);
     subagentStopped.delete(sessionID);
     sessionParents.delete(sessionID);
     sessionAgentTypes.delete(sessionID);
@@ -650,10 +652,17 @@ export default {
           }
           return;
         }
-        stopActive.delete(sessionID);
         const prompt = typeof ev?.prompt?.text === "string"
           ? ev.prompt.text
           : (typeof ev?.prompt === "string" ? ev.prompt : "");
+        if (pendingStopReason.get(sessionID) === prompt) {
+          // Our own Stop continuation coming back: keep stop_hook_active so
+          // the next Stop does not continue the turn a second time.
+          pendingStopReason.delete(sessionID);
+        } else {
+          stopActive.delete(sessionID);
+          pendingStopReason.delete(sessionID);
+        }
         const rep = await runWaypointHook("event", {
           session_id: sessionID,
           cwd: resolveCwd(ctx, "", sessionID, sessionID),
@@ -671,11 +680,11 @@ export default {
       track(await ctx.session.hook("context", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
         if (!sessionID) return;
-        const ctxText = takeSystemContext(sessionID);
+        const ctxText = pendingSystem.get(sessionID);
         if (!ctxText) return;
-        if (Array.isArray(ev?.system)) {
-          ev.system.push({ type: "text", text: ctxText });
-        }
+        if (!Array.isArray(ev?.system)) return;
+        pendingSystem.delete(sessionID);
+        ev.system.push({ type: "text", text: ctxText });
       }));
 
       track(await ctx.session.hook("experimental.idle", async (ev) => {
@@ -765,7 +774,7 @@ export default {
           if (!ev || ev.effect === "deny") return;
           const action = String(ev.action || "").toLowerCase();
           if (process.env.WAYPOINT_RUNNER_READ_ONLY === "1") {
-            const readable = new Set(["read", "grep", "glob", "webfetch", "external_directory", "question"]);
+            const readable = new Set(["read", "grep", "glob", "external_directory"]);
             if (!readable.has(action)) {
               ev.effect = "deny";
               ev.message = "This is a read-only job: Waypoint's guard refused this " + action + " permission.";
@@ -798,6 +807,23 @@ export default {
                 break;
               case "external_directory":
                 mapped = { name: "read_file", args: { Path: resource } };
+                break;
+              case "grep":
+                mapped = { name: "grep_search", args: { Pattern: resource } };
+                break;
+              case "glob":
+                mapped = { name: "find_by_name", args: { Pattern: resource } };
+                break;
+              case "webfetch":
+                mapped = { name: "read_url_content", args: { Url: resource } };
+                break;
+              case "question":
+                mapped = { name: "ask_question", args: {} };
+                break;
+              case "task":
+              case "subagent":
+              case "agent":
+                mapped = { name: "invoke_subagent", args: { Prompt: "" } };
                 break;
               default:
                 return;
