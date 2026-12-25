@@ -1458,6 +1458,9 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 				s.markGatePending(done, r.PR.ID)
 			}
 		}
+		if err == nil {
+			s.botRunRequeued(r.PR.ID)
+		}
 	case errors.As(err, &skip):
 		if r.commentID != "" {
 			s.replySkipped(done, r, skip.why)
@@ -1480,6 +1483,7 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 				s.log.WarnContext(ctx, "review gate", "pull request", r.PR.ID, "err", gerr)
 				s.markGatePending(done, r.PR.ID)
 			}
+			s.botRunRequeued(r.PR.ID)
 		}
 	case errors.As(err, &down):
 		s.log.WarnContext(ctx, "bot run failed; every model unavailable", "run", r.ID)
@@ -1490,6 +1494,9 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 		lb, _ := json.Marshal(res.log)
 		_, err = s.db.W.ExecContext(done, `UPDATE bot_runs SET status = 'queued', error = ?, log = ?, not_before = ? WHERE id = ? AND status = 'running'`,
 			runErrorText(err, res.log), string(lb), s.now().Add(botRetryAfter).UnixMilli(), r.ID)
+		if err == nil {
+			s.botRunRequeued(r.PR.ID)
+		}
 	default:
 		s.log.WarnContext(ctx, "bot run failed", "run", r.ID, "err", err)
 		s.botFailedReaction(done, r)
@@ -1498,6 +1505,17 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 	if err != nil {
 		s.log.ErrorContext(ctx, "record bot run", "run", r.ID, "err", err)
 	}
+}
+
+// botRunRequeued wakes pull request waits and active babysits when a running
+// bot run drops back to queued so one past reviewWaitOver releases right away
+// instead of waiting for the next periodic sweep (WP-2841).
+func (s *Service) botRunRequeued(prID int64) {
+	if prID == 0 {
+		return
+	}
+	s.prWait.wake(&Event{Data: map[string]any{"pr_id": prID}})
+	s.nudgeBabysit(prID, false)
 }
 
 // signedOff: an earlier run of this rule (any rule) finished reviewing

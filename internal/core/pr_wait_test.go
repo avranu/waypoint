@@ -284,3 +284,181 @@ func TestReviewGoingQueuedWithinReviewWait(t *testing.T) {
 		t.Fatal("queued with no review wait doesn't hold")
 	}
 }
+
+// Error-requeued and retrying review bot_runs hold within ReviewWaitMinutes,
+// then release prWaitState, reviewsSettled, and merge-stack unsettled once
+// reviewWaitOver expires; healthy first-attempt running reviews still hold
+// (up to botRunTimeout), and stale-head review runs never hold (WP-2841).
+func TestRetryingBotRunReleasesPastReviewWait(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(30), QuietMinutes: ptr(0)})
+	for m := range se.llm.answers {
+		se.llm.answers[m] = "!timeout"
+	}
+	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = "!timeout"
+
+	se.sg.setChecks(testPR.HeadSHA, CommitCheck{Name: ciBackendPR, State: CheckSuccess})
+	se.pullHook("opened", testPR)
+	se.s.Wait()
+	start := se.clockNow()
+
+	// Attempt 1 fails with every model timing out and requeues for attempt 2.
+	done := se.drain()
+	if len(done) != 1 || done[0].Status != "queued" || done[0].Attempts != 1 || done[0].Error == "" {
+		t.Fatalf("attempt 1 requeue: %+v", done)
+	}
+	pr := se.pr(5)
+	// Mark PR as draft after the review run is queued so readiness is false
+	// ("still a draft") and prWaitState consults reviewGoing.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'draft' WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Within ReviewWaitMinutes: error-requeued review still holds wait/settle/stack.
+	se.setClock(start.Add(5 * time.Minute))
+	if w, err := se.s.prWaitState(se.ctx, pr.ID, ""); err != nil || w.Verdict != PRWaitWaiting || w.Why != "a review is queued" {
+		t.Fatalf("error-requeued within review wait: prWaitState = %+v %v", w, err)
+	}
+	if _, hold, ok := se.s.reviewsSettled(se.ctx, se.pr(5)); !ok || hold.why != "a review is queued" {
+		t.Fatalf("error-requeued within review wait: reviewsSettled = %+v ok=%v", hold, ok)
+	}
+	if why, _ := se.s.unsettled(se.ctx, se.pr(5)); why != "a review is queued" {
+		t.Fatalf("error-requeued within review wait: unsettled = %q", why)
+	}
+
+	// Claim attempt 2 within ReviewWaitMinutes (status=running, attempts=2, error!='').
+	se.setClock(start.Add(botRetryAfter + time.Minute))
+	claimed, err := se.s.claimRun(se.ctx)
+	if err != nil || claimed == nil || claimed.Status != "running" || claimed.Attempts != 2 || claimed.Error == "" {
+		t.Fatalf("claim attempt 2: %+v %v", claimed, err)
+	}
+	if w, err := se.s.prWaitState(se.ctx, pr.ID, ""); err != nil || w.Verdict != PRWaitWaiting || w.Why != "a review is running" {
+		t.Fatalf("attempt 2 running within review wait: prWaitState = %+v %v", w, err)
+	}
+	if _, hold, ok := se.s.reviewsSettled(se.ctx, se.pr(5)); !ok || hold.why != "a review is running" {
+		t.Fatalf("attempt 2 running within review wait: reviewsSettled = %+v ok=%v", hold, ok)
+	}
+
+	// Past ReviewWaitMinutes while attempt 2 is still running: must release.
+	se.setClock(start.Add(31 * time.Minute))
+	if w, err := se.s.prWaitState(se.ctx, pr.ID, ""); err != nil || w.Verdict != PRWaitBlocked || !strings.Contains(w.Why, "still a draft") {
+		t.Fatalf("attempt 2 running past review wait: prWaitState = %+v %v, want blocked (still a draft)", w, err)
+	}
+	if _, hold, ok := se.s.reviewsSettled(se.ctx, se.pr(5)); !ok || hold.why != "" {
+		t.Fatalf("attempt 2 running past review wait: reviewsSettled = %+v ok=%v, want released", hold, ok)
+	}
+	if going, why := se.s.reviewGoing(se.ctx, se.pr(5)); going {
+		t.Fatalf("attempt 2 running past review wait: reviewGoing = true (%q), want false", why)
+	}
+
+	// Attempt 2 fails and requeues for attempt 3 past ReviewWaitMinutes: must stay released.
+	se.s.carryOut(se.ctx, claimed)
+	if w, err := se.s.prWaitState(se.ctx, pr.ID, ""); err != nil || w.Verdict != PRWaitBlocked || !strings.Contains(w.Why, "still a draft") {
+		t.Fatalf("error-requeued past review wait: prWaitState = %+v %v, want blocked (still a draft)", w, err)
+	}
+	if _, hold, ok := se.s.reviewsSettled(se.ctx, se.pr(5)); !ok || hold.why != "" {
+		t.Fatalf("error-requeued past review wait: reviewsSettled = %+v ok=%v, want released", hold, ok)
+	}
+
+	// Healthy first-attempt running review (attempts=1, error='', recent started_at)
+	// still holds past ReviewWaitMinutes.
+	recent := se.s.nowMS() - (2 * time.Minute).Milliseconds()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE bot_runs SET status = 'running', attempts = 1, error = '', started_at = ? WHERE id = ?`, recent, claimed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := se.s.prWaitState(se.ctx, pr.ID, ""); err != nil || w.Verdict != PRWaitWaiting || w.Why != "a review is running" {
+		t.Fatalf("healthy first-attempt running review: prWaitState = %+v %v, want waiting", w, err)
+	}
+	if _, hold, ok := se.s.reviewsSettled(se.ctx, se.pr(5)); !ok || hold.why != "a review is running" {
+		t.Fatalf("healthy first-attempt running review: reviewsSettled = %+v ok=%v, want waiting", hold, ok)
+	}
+
+	// First-attempt running review past botRunTimeout (orphaned/timed out): must release.
+	expired := se.s.nowMS() - (botRunTimeout + time.Minute).Milliseconds()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE bot_runs SET started_at = ? WHERE id = ?`, expired, claimed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, hold, ok := se.s.reviewsSettled(se.ctx, se.pr(5)); !ok || hold.why != "" {
+		t.Fatalf("timed-out first-attempt running review: reviewsSettled = %+v ok=%v, want released", hold, ok)
+	}
+
+	// Stale-head running review (for a replaced head SHA) must not hold.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE bot_runs SET head_sha = '0000000dead', started_at = ? WHERE id = ?`, recent, claimed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, hold, ok := se.s.reviewsSettled(se.ctx, se.pr(5)); !ok || hold.why != "" {
+		t.Fatalf("stale-head running review: reviewsSettled = %+v ok=%v, want released", hold, ok)
+	}
+}
+
+// A babysitter with failed CI must wait for a retrying review within
+// ReviewWaitMinutes, then leave BabysitWaitingReview and dispatch a fix round
+// once reviewWaitOver expires even while retry attempts are queued or running
+// (WP-2841).
+func TestBabysitUnblocksPastReviewWaitWhenReviewRetries(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(30), QuietMinutes: ptr(0)})
+	for m := range be.llm.answers {
+		be.llm.answers[m] = "!timeout"
+	}
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = "!timeout"
+
+	be.pullHook("opened", bsPR)
+	be.s.Wait()
+	be.ci(bsPR.HeadSHA, CheckFailed)
+	be.start(be.pr(7))
+
+	// Attempt 1 fails and requeues for attempt 2.
+	done := be.drain()
+	if len(done) != 1 || done[0].Status != "queued" || done[0].Attempts != 1 || done[0].Error == "" {
+		t.Fatalf("attempt 1 requeue: %+v", done)
+	}
+	// Anchor head_at/updated_at to the post-drain clock so ReviewWaitMinutes (30m)
+	// is measured cleanly against the retry timeline.
+	start := be.clockNow()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET updated_at = ?, head_at = ? WHERE id = ?`, start.UnixMilli(), start.UnixMilli(), be.pr(7).ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Within ReviewWaitMinutes: babysit waits in waiting_review with no round sent.
+	be.setClock(start.Add(5 * time.Minute))
+	be.step()
+	if b := be.babysit(); b.State != BabysitWaitingReview || b.Wait != "a review is queued" {
+		t.Fatalf("queued retry within review wait: state=%s wait=%q", b.State, b.Wait)
+	}
+	if jobs := be.jobs(); len(jobs) != 0 {
+		t.Fatalf("dispatched %d jobs while queued retry within review wait", len(jobs))
+	}
+
+	// Attempt 2 claimed and running within ReviewWaitMinutes: still waits.
+	be.setClock(time.UnixMilli(done[0].notBefore).Add(time.Second))
+	claimed, err := be.s.claimRun(be.ctx)
+	if err != nil || claimed == nil || claimed.Attempts != 2 {
+		t.Fatalf("claim attempt 2: %+v %v", claimed, err)
+	}
+	be.step()
+	if b := be.babysit(); b.State != BabysitWaitingReview || b.Wait != "a review is running" {
+		t.Fatalf("running retry within review wait: state=%s wait=%q", b.State, b.Wait)
+	}
+	if jobs := be.jobs(); len(jobs) != 0 {
+		t.Fatalf("dispatched %d jobs while running retry within review wait", len(jobs))
+	}
+
+	// Past ReviewWaitMinutes while attempt 2 is still running: babysit leaves
+	// waiting_review and moves on (re-running/fixing the failed check).
+	be.setClock(start.Add(31 * time.Minute))
+	be.step()
+	if b := be.babysit(); b.State == BabysitWaitingReview {
+		t.Fatalf("past review wait with running retry: still stuck in waiting_review (%q)", b.Wait)
+	}
+	if be.flakeRerunSince(bsPR.HeadSHA, start.UnixMilli()) {
+		be.rerunFails()
+	}
+	if b := be.babysit(); b.State != BabysitWorking || b.Round != 1 {
+		t.Fatalf("past review wait after flake check: state=%s wait=%q round=%d, want working round 1", b.State, b.Wait, b.Round)
+	}
+	if jobs := be.jobs(); len(jobs) != 1 {
+		t.Fatalf("past review wait: jobs = %d, want 1 fix round", len(jobs))
+	}
+}
