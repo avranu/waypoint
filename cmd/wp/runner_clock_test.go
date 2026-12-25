@@ -147,6 +147,7 @@ func TestJobClockDetectsQuietHangAndRespectsActiveSignals(t *testing.T) {
 	if why := c.hungReason(); !strings.Contains(why, "no output, CPU, or I/O") || !strings.Contains(why, "Bash go test ./...") {
 		t.Errorf("hungReason = %q", why)
 	}
+	cancel()
 
 	// 2. Rapid PID churn with zero CPU/I/O (e.g. `while :; do sleep 2; done`)
 	// must NOT defeat hang detection.
@@ -163,6 +164,7 @@ func TestJobClockDetectsQuietHangAndRespectsActiveSignals(t *testing.T) {
 	if !ended(ctxChurn, 2*time.Second) || !errors.Is(context.Cause(ctxChurn), errJobHung) {
 		t.Fatalf("PID-churning idle loop was not stopped as hung: err=%v cause=%v", ctxChurn.Err(), context.Cause(ctxChurn))
 	}
+	cancelChurn()
 
 	// 3. Silent streaming job whose /proc CPU ticks keep advancing is NOT killed as hung.
 	var ticks uint64
@@ -179,6 +181,7 @@ func TestJobClockDetectsQuietHangAndRespectsActiveSignals(t *testing.T) {
 		t.Fatalf("CPU-active silent job was falsely stopped: cause=%v why=%q", context.Cause(ctx2), c2.hungReason())
 	}
 	c2.detach()
+	cancel2()
 
 	// 4. Silent job waiting on a test slot is NOT killed as hung.
 	sampleWorkdirProcsFn = func(string) (workdirProcSample, bool) {
@@ -194,6 +197,7 @@ func TestJobClockDetectsQuietHangAndRespectsActiveSignals(t *testing.T) {
 		t.Fatalf("slot-waiting job was falsely stopped: cause=%v why=%q", context.Cause(ctx3), c3.hungReason())
 	}
 	c3.detach()
+	cancel3()
 
 	// 5. Empty /proc sample (no matched processes in workdir, e.g. child cd'd out)
 	// must NOT claim "no output, CPU, or I/O" (procReadable stays false).
@@ -210,6 +214,7 @@ func TestJobClockDetectsQuietHangAndRespectsActiveSignals(t *testing.T) {
 	if why := cEmpty.hungReason(); strings.Contains(why, "CPU") {
 		t.Errorf("empty /proc sample falsely claimed CPU/IO observation: %q", why)
 	}
+	cancelEmpty()
 
 	// 6. An open Bash call running `wp pr wait` (server-held silent wait) must NOT
 	// be killed as hung past hangToolQuietTimeout.
@@ -227,6 +232,7 @@ func TestJobClockDetectsQuietHangAndRespectsActiveSignals(t *testing.T) {
 		t.Fatalf("silent wp pr wait call was falsely killed as hung: cause=%v why=%q", context.Cause(ctxWait), cWait.hungReason())
 	}
 	cWait.detach()
+	cancelWait()
 }
 
 func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t *testing.T) {
@@ -305,6 +311,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 		t.Fatalf("slot-waiting job was stopped by spin detector: %v (%q)", context.Cause(ctxSlotSpin), cSlotSpin.hungReason())
 	}
 	cSlotSpin.detach()
+	cancelSlotSpin()
 
 	// 3. Git progress between identical tool calls clears the spin counter
 	// immediately on the 1s tick without waiting for procSampleEvery.
@@ -333,6 +340,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 		t.Fatalf("git commit before spin limit did not reset spin detector: %v (%q)", context.Cause(ctxGit), cGit.hungReason())
 	}
 	cGit.detach()
+	cancelGit()
 
 	// 4. Identical repeated tool calls with identical results and no git progress trigger errJobHung cleanly.
 	run := &jobRun{id: 14, timeout: 10 * time.Second, out: newLogSink()}
@@ -417,6 +425,7 @@ func TestJobClockExemptsProcWaiterAndExtendsForBackgroundChild(t *testing.T) {
 		t.Fatalf("proc-detected Waypoint waiter was killed as hung: %v (%q)", context.Cause(ctxWait), cWait.hungReason())
 	}
 	cWait.detach()
+	cancelWait()
 
 	// 2. A quiet backgrounded child process (hasChild=true, no open foreground tool)
 	// gets hangToolQuietTimeout instead of hangQuietTimeout, and still stops once
@@ -442,18 +451,74 @@ func TestJobClockExemptsProcWaiterAndExtendsForBackgroundChild(t *testing.T) {
 	}
 }
 
+// WP-2843: each jobClock must snapshot its proc sampler at creation so its
+// watch goroutine never races with later swaps of sampleWorkdirProcsFn.
+func TestJobClockSnapshotsProcSamplerAtStart(t *testing.T) {
+	p := clockProc(t)
+	oldClock, oldSample, oldQuiet := clockEvery, procSampleEvery, hangQuietTimeout
+	oldSampler := sampleWorkdirProcsFn
+	clockEvery = time.Millisecond
+	procSampleEvery = time.Millisecond
+	hangQuietTimeout = 10 * time.Second
+	t.Cleanup(func() {
+		clockEvery, procSampleEvery, hangQuietTimeout = oldClock, oldSample, oldQuiet
+		sampleWorkdirProcsFn = oldSampler
+	})
+
+	samplerACalled := make(chan struct{}, 1)
+	sampleWorkdirProcsFn = func(string) (workdirProcSample, bool) {
+		select {
+		case samplerACalled <- struct{}{}:
+		default:
+		}
+		return workdirProcSample{procs: map[procKey]uint64{{pid: 801, start: 1}: 1}, waiting: true}, true
+	}
+
+	run := &jobRun{id: 23, timeout: 10 * time.Second, out: newLogSink()}
+	_, cancel, c := p.jobClock(context.Background(), run, 0)
+	defer cancel()
+	c.attach(t.TempDir(), true, &callClock{})
+	select {
+	case <-samplerACalled:
+	case <-time.After(time.Second):
+		t.Fatal("initial proc sampler was never called")
+	}
+
+	// Mutating sampleWorkdirProcsFn while c's watch goroutine is actively
+	// sampling must neither race nor redirect c to the new sampler.
+	samplerBCalled := make(chan struct{}, 1)
+	sampleWorkdirProcsFn = func(string) (workdirProcSample, bool) {
+		select {
+		case samplerBCalled <- struct{}{}:
+		default:
+		}
+		return workdirProcSample{}, false
+	}
+	select {
+	case <-samplerBCalled:
+		t.Fatal("running jobClock switched to a later sampleWorkdirProcsFn")
+	case <-time.After(30 * time.Millisecond):
+	}
+	cancel()
+}
+
 // softLimitClock is a jobClock whose 1m soft work target has passed, stepped
 // by hand so the tests decide the time.
 func softLimitClock(t *testing.T, ps workdirProcSample) (*jobClock, context.Context, *time.Time) {
 	t.Helper()
-	old := sampleWorkdirProcsFn
-	sampleWorkdirProcsFn = func(string) (workdirProcSample, bool) { return ps, true }
-	t.Cleanup(func() { sampleWorkdirProcsFn = old })
 	ctx, stop := context.WithCancelCause(context.Background())
 	t.Cleanup(func() { stop(nil) })
 	start := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	now := start
-	c := &jobClock{start: start, wall: time.Hour, work: time.Minute, ctx: ctx, stop: stop, now: func() time.Time { return now }}
+	c := &jobClock{
+		start:       start,
+		wall:        time.Hour,
+		work:        time.Minute,
+		ctx:         ctx,
+		stop:        stop,
+		now:         func() time.Time { return now },
+		sampleProcs: func(string) (workdirProcSample, bool) { return ps, true },
+	}
 	return c, ctx, &now
 }
 

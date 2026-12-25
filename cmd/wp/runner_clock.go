@@ -120,14 +120,15 @@ const (
 )
 
 type jobClock struct {
-	start time.Time
-	wall  time.Duration
-	work  time.Duration
-	path  string
-	r     *slotWaitReader
-	ctx   context.Context
-	stop  context.CancelCauseFunc
-	now   func() time.Time
+	start       time.Time
+	wall        time.Duration
+	work        time.Duration
+	path        string
+	r           *slotWaitReader
+	ctx         context.Context
+	stop        context.CancelCauseFunc
+	now         func() time.Time
+	sampleProcs func(string) (workdirProcSample, bool)
 
 	mu                sync.Mutex
 	phase             clockPhase
@@ -165,7 +166,14 @@ type jobClock struct {
 func (p *runnerProc) jobClock(ctx context.Context, run *jobRun, workTimeout int) (context.Context, context.CancelFunc, *jobClock) {
 	wctx, wcancel := context.WithTimeout(ctx, run.timeout)
 	cctx, stop := context.WithCancelCause(wctx)
-	c := &jobClock{start: time.Now(), wall: run.timeout, ctx: cctx, stop: stop, now: time.Now}
+	c := &jobClock{
+		start:       time.Now(),
+		wall:        run.timeout,
+		ctx:         cctx,
+		stop:        stop,
+		now:         time.Now,
+		sampleProcs: sampleWorkdirProcsFn,
+	}
 	if w := time.Duration(workTimeout) * time.Second; w > 0 && w < run.timeout {
 		c.work = w
 	}
@@ -515,7 +523,11 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 
 	if needSample {
 		stamp := worktreeGitStamp(gitDir, commonDir)
-		ps, ok := sampleWorkdirProcsFn(workDir)
+		sampleFn := c.sampleProcs
+		if sampleFn == nil {
+			sampleFn = sampleWorkdirProcsFn
+		}
+		ps, ok := sampleFn(workDir)
 		c.mu.Lock()
 		if c.phase == clockRunning {
 			c.lastSampleAt = now
