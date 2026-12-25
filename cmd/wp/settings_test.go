@@ -94,6 +94,13 @@ func TestCLISettingsProjectAndLocal(t *testing.T) {
 	if len(listResp.Settings) != len(projectSettingDefs) {
 		t.Errorf("json settings count = %d, want %d", len(listResp.Settings), len(projectSettingDefs))
 	}
+	// cliConfigPayload inside `wp settings --json` must mask the active token.
+	if strings.Contains(jsonOut, s.humanTok) {
+		t.Errorf("wp settings --json leaked raw token")
+	}
+	if tokStr, _ := listResp.CLI["token"].(string); !strings.HasSuffix(tokStr, "…") || listResp.CLI["token_set"] != true {
+		t.Errorf("wp settings --json cli token = %v (token_set=%v), want masked with token_set=true", listResp.CLI["token"], listResp.CLI["token_set"])
+	}
 
 	// 2. Reading one setting works by canonical name, hyphenated alias, or raw no_* key.
 	out = s.wp("settings", "get", "pr_overlap_reconcile", "-p", key)
@@ -296,6 +303,14 @@ func TestCLISettingsProjectAndLocal(t *testing.T) {
 	getTokJSON := s.wp("settings", "get", "token", "--json")
 	if strings.Contains(getTokJSON, secretTok) || !strings.Contains(getTokJSON, "wp_secret_12…") || !strings.Contains(getTokJSON, `"token_set": true`) {
 		t.Errorf("get token --json should mask token: %s", getTokJSON)
+	}
+	cliShowJSON := s.wp("settings", "cli", "--json")
+	if strings.Contains(cliShowJSON, secretTok) || !strings.Contains(cliShowJSON, "wp_secret_12…") || !strings.Contains(cliShowJSON, `"token_set": true`) {
+		t.Errorf("settings cli --json should mask token: %s", cliShowJSON)
+	}
+	cfgShowJSON := s.wp("config", "--json")
+	if strings.Contains(cfgShowJSON, secretTok) || !strings.Contains(cfgShowJSON, "wp_secret_12…") || !strings.Contains(cfgShowJSON, `"token_set": true`) {
+		t.Errorf("config --json should mask token: %s", cfgShowJSON)
 	}
 	srvChangeJSON := s.wp("config", "set", "server", "https://other.example.com", "--json")
 	if !strings.Contains(srvChangeJSON, `"token_cleared": true`) {

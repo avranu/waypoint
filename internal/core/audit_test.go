@@ -406,4 +406,19 @@ func TestAuditRecordsProjectSettingsChanges(t *testing.T) {
 		t.Errorf("concurrent partial PATCH lost an update: sprint_days=%d no_pr_overlap_reconcile=%v",
 			finalProj.Settings.SprintDays, finalProj.Settings.NoPROverlapReconcile)
 	}
+
+	// Custom-to-custom stalled_jobs updates must not alias curSettings.StalledJobs
+	// and must record a project.settings audit entry on the second update too.
+	if err := patch(e.admin, `{"settings":{"stalled_jobs":{"min_age":30,"quiet":15,"skip_timeout":60,"early":10,"cold_wake":60}}}`); err != nil {
+		t.Fatal(err)
+	}
+	beforeSecondStall := len(e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 50}).Entries)
+	if err := patch(e.admin, `{"settings":{"stalled_jobs":{"min_age":45,"quiet":15,"skip_timeout":60,"early":10,"cold_wake":60}}}`); err != nil {
+		t.Fatal(err)
+	}
+	afterSecondStall := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 50}).Entries
+	if len(afterSecondStall) != beforeSecondStall+1 || afterSecondStall[0].Detail != "stalled_jobs: updated" {
+		t.Errorf("custom-to-custom stalled_jobs audit = count %d (want %d), newest = %+v",
+			len(afterSecondStall), beforeSecondStall+1, afterSecondStall[0])
+	}
 }

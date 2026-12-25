@@ -873,6 +873,10 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 				st := *in.Settings
 				if in.settingsJSON != nil {
 					st = curSettings
+					if curSettings.StalledJobs != nil {
+						cp := *curSettings.StalledJobs
+						st.StalledJobs = &cp
+					}
 					if err := strictUnmarshal(in.settingsJSON, &st); err != nil {
 						return kernel.Invalid("settings: %v", err)
 					}
