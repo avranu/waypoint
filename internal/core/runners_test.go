@@ -1219,3 +1219,100 @@ func TestCodeAuditRefValidationMatchesRunnerEnqueue(t *testing.T) {
 		}
 	}
 }
+
+// TestJobReviewEnforcesConfinableCLIs proves that confined JobReview jobs only
+// accept confinable CLIs (claude, opencode) across checkRunnerInput,
+// EnqueueRunnerJob, hasOnlineRunner, and runnerCanTake/RunnerPoll (WP-2865).
+func TestJobReviewEnforcesConfinableCLIs(t *testing.T) {
+	e := newEnv(t)
+	r := e.runner(e.admin, "all-clis", func(reg *RunnerRegistration) {
+		reg.CLIs = []RunnerCLI{
+			{Name: "claude"},
+			{Name: "opencode"},
+			{Name: "codex"},
+			{Name: "cursor"},
+			{Name: "antigravity"},
+		}
+		reg.Features = []string{FeatureConfine}
+	})
+
+	for _, cli := range []string{"antigravity", "codex", "cursor"} {
+		raw, _ := json.Marshal(AgentJob{
+			CLI:        cli,
+			Prompt:     "review this",
+			Repo:       "https://git.example.com/me/app.git",
+			ReadOnly:   true,
+			Permission: AgentRead,
+		})
+		if e.s.hasOnlineRunner(e.ctx, e.admin.ID(), JobReview, raw) {
+			t.Errorf("hasOnlineRunner(JobReview, %q) = true, want false", cli)
+		}
+		if _, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+			Kind:    JobReview,
+			OwnerID: e.admin.ID(),
+			Source:  periodicReviewVerifySrc,
+			Input:   raw,
+		}); !IsInvalid(err) {
+			t.Errorf("EnqueueRunnerJob(JobReview, %q) err = %v, want IsInvalid", cli, err)
+		}
+	}
+
+	// Defense in depth: even if pre-existing queued JobReview rows with an
+	// unconfined or empty CLI exist in SQLite, RunnerPoll must never claim them.
+	for _, legacyCLI := range []string{"antigravity", ""} {
+		legacyRaw, _ := json.Marshal(AgentJob{
+			CLI:        legacyCLI,
+			Model:      "gemini-4-neon",
+			Prompt:     "legacy verify",
+			Repo:       "https://git.example.com/me/app.git",
+			ReadOnly:   true,
+			Permission: AgentRead,
+			Confine:    true,
+		})
+		if _, err := e.s.db.W.ExecContext(e.ctx, `
+			INSERT INTO runner_jobs(owner_id, kind, title, cli, input, timeout, source, created_at)
+			VALUES (?, ?, 'legacy unconfined review', ?, ?, 300, ?, ?)`,
+			e.admin.ID(), JobReview, legacyCLI, string(legacyRaw), periodicReviewVerifySrc, e.s.nowMS(),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	zero := 0.0
+	w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Job != nil {
+		t.Fatalf("runner claimed unconfined legacy JobReview #%d (kind=%s)", w.Job.ID, w.Job.Kind)
+	}
+
+	// Confinable CLIs (claude, opencode) remain accepted and claimable.
+	for _, cli := range []string{"claude", "opencode"} {
+		raw, _ := json.Marshal(AgentJob{
+			CLI:        cli,
+			Prompt:     "review this",
+			Repo:       "https://git.example.com/me/app.git",
+			ReadOnly:   true,
+			Permission: AgentRead,
+		})
+		if !e.s.hasOnlineRunner(e.ctx, e.admin.ID(), JobReview, raw) {
+			t.Errorf("hasOnlineRunner(JobReview, %q) = false, want true", cli)
+		}
+		j, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+			Kind:    JobReview,
+			OwnerID: e.admin.ID(),
+			Source:  periodicReviewVerifySrc,
+			Input:   raw,
+		})
+		if err != nil {
+			t.Fatalf("EnqueueRunnerJob(JobReview, %q): %v", cli, err)
+		}
+		w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w.Job == nil || w.Job.ID != j.ID {
+			t.Fatalf("RunnerPoll for confinable %q got job=%+v err=%v, want #%d", cli, w.Job, err, j.ID)
+		}
+		if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, j.ID, RunnerFinish{State: "done"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

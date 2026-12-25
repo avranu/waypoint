@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -1293,23 +1294,6 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		tried[rec.Model] = true
 	}
 	chain := s.periodicPrimaryChain(ctx, ownerID, rec.ProjectID, cfg, now)
-	// If the failed model was a quota safety fallback that is no longer in the
-	// chain (e.g., primary quota hold cleared mid-run), keep safety candidates
-	// available so we can still advance to the next untried model without looping.
-	if attempts < maxPeriodicJobAttempts && rec.Model != "" {
-		inChain := map[string]bool{}
-		for _, m := range chain {
-			inChain[m.Label()] = true
-		}
-		if !inChain[rec.Model] {
-			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
-				if !inChain[sf.Label()] {
-					chain = append(chain, sf)
-					inChain[sf.Label()] = true
-				}
-			}
-		}
-	}
 
 	p, err := s.projectByID(ctx, s.db.R, rec.ProjectID)
 	if err != nil {
@@ -2502,6 +2486,12 @@ func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, sche
 	if permission == AgentRead {
 		in.ReadOnly = true
 		in.TokenReadOnly = false
+	}
+	if strings.EqualFold(in.CLI, "opencode") && (strings.EqualFold(in.Model, opencode.OpenLLMsVerify) ||
+		strings.EqualFold(in.Model, opencode.OpenLLMsReview) ||
+		strings.EqualFold(in.Model, opencode.OpenLLMsCode)) {
+		in.GatewayWeakest = reviewFloorBar
+		in.GatewayPaid = "fallback"
 	}
 	b, err := json.Marshal(in)
 	if err != nil {

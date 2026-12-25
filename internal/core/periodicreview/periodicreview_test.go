@@ -16,8 +16,8 @@ func TestDefaultConfigAndChecks(t *testing.T) {
 	if cfg.TimeZone != "UTC" {
 		t.Fatalf("TimeZone = %q, want UTC", cfg.TimeZone)
 	}
-	if cfg.ModelLabel() != "antigravity/gemini-4-neon" {
-		t.Fatalf("ModelLabel() = %q, want antigravity/gemini-4-neon", cfg.ModelLabel())
+	if cfg.ModelLabel() != "antigravity/gemini-4-neon:high" {
+		t.Fatalf("ModelLabel() = %q, want antigravity/gemini-4-neon:high", cfg.ModelLabel())
 	}
 	if !cfg.VerifyCoverage || cfg.VerifyModel.CLI != DefaultVerifyCLI || cfg.VerifyModel.Model != DefaultVerifyModel {
 		t.Fatalf("unexpected verify defaults: %+v %+v", cfg.VerifyCoverage, cfg.VerifyModel)
@@ -1084,5 +1084,31 @@ func TestServerWidePromptRule(t *testing.T) {
 	projOptIn := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{})
 	if strings.Contains(projOptIn, "Server-wide telemetry") || strings.Contains(projOptIn, "read-only Waypoint token") {
 		t.Errorf("project-only review prompt carries server-wide notice")
+	}
+}
+
+func TestModelChoiceLabelIncludesEffort(t *testing.T) {
+	cases := []struct {
+		m    ModelChoice
+		want string
+	}{
+		{ModelChoice{CLI: "antigravity", Model: "gemini-4-neon", Effort: "high"}, "antigravity/gemini-4-neon:high"},
+		{ModelChoice{CLI: "claude", Model: "opus", Effort: "high"}, "claude/opus:high"},
+		{ModelChoice{CLI: "claude", Model: "opus", Effort: "low"}, "claude/opus:low"},
+		{ModelChoice{CLI: "claude", Model: "haiku"}, "claude/haiku"},
+		{ModelChoice{CLI: "opencode", Model: "openllms/review-verify"}, "opencode/openllms/review-verify"},
+		{ModelChoice{CLI: "opencode"}, "opencode"},
+		{ModelChoice{CLI: "opencode", Effort: "low"}, "opencode:low"},
+		{ModelChoice{}, DefaultModelCLI + "/" + DefaultModelName + ":" + DefaultModelEffort},
+	}
+	for _, tc := range cases {
+		if got := tc.m.Label(); got != tc.want {
+			t.Errorf("%+v.Label() = %q, want %q", tc.m, got, tc.want)
+		}
+	}
+	high := ModelChoice{CLI: "claude", Model: "opus", Effort: "high"}
+	low := ModelChoice{CLI: "claude", Model: "opus", Effort: "low"}
+	if high.Label() == low.Label() {
+		t.Fatalf("same model with different efforts collapsed to %q", high.Label())
 	}
 }

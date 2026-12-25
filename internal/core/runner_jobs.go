@@ -262,6 +262,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			return n, "", nil, invalid("json_schema must be JSON, up to 64 KB")
 		}
 		if kind == JobReview {
+			if !slices.Contains(reviewCLIs, in.CLI) {
+				return n, "", nil, invalid("%s", reviewCLIError(in.CLI))
+			}
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
 			in.Confine = true
 		}
