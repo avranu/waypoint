@@ -878,19 +878,42 @@ func TestPROverlapForcedCheckReportsUnreadableDecidedPair(t *testing.T) {
 	}
 }
 
-// A new relation needs no diff to reopen a decided pair, so a forced check
-// doesn't wait for one.
-func TestPROverlapForcedCheckReopensOnNewRelationWithoutDiffs(t *testing.T) {
+// A new relation reopens a decided pair, but only once its assessment can read
+// both diffs: until then a forced check reports the pair too.
+func TestPROverlapNewRelationReopensOnceDiffsAreReadable(t *testing.T) {
 	be := decidedOverlapEnv(t, false)
 	be.keepSeparate(t)
 	be.s.Forges = &lagging60Forge{shipForge: be.sg, sha: "60aaa"}
 	be.pushOverlap(t, 60, "60bbb", 12, "a.go", "b.go")
 	be.relateOverlap(t)
-	if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err != nil {
-		t.Fatal(err)
+	if _, err := be.s.TriggerPROverlapCheck(be.ctx, be.admin, be.pr(60).ID); err == nil || !strings.Contains(err.Error(), "#61") {
+		t.Fatalf("forced check while #60's diff lags: err = %v, want one naming the pair not checked", err)
 	}
-	if ov := be.overlap(t); proverlap.IsTerminal(ov.Status) {
-		t.Fatalf("overlap = %s, want it reopened by the new relation", ov.Status)
+	be.s.Forges = be.sg
+	setOverlapDiffNow(be, "60bbb", overlapTouch(12, "a.go", "b.go"))
+	be.detectOverlap(t)
+	be.wantReopened(t, "once the diff can be read")
+}
+
+// A push whose diff can't be read yet must not lift the hold of a linked pair
+// waiting for its assessment, nor delay the assessment once it can be read.
+func TestPROverlapLaggingPushKeepsQueuedHold(t *testing.T) {
+	be := decidedOverlapEnv(t, true)
+	be.pushOverlap(t, 60, "60bbb", 300, "a.go", "b.go")
+	be.wantReopened(t, "setup")
+	want := be.overlap(t)
+	be.s.Forges = &lagging60Forge{shipForge: be.sg, sha: "60bbb"}
+	be.pushOverlap(t, 60, "60ccc", 300, "a.go")
+	be.wantReopened(t, "while the diff lags")
+	if got := be.overlap(t); !slices.Equal(got.ConflictFiles, want.ConflictFiles) || got.LowHeadSHA != "60bbb" {
+		t.Fatalf("while the diff lags: conflicts %v at %s, want %v at 60bbb", got.ConflictFiles, got.LowHeadSHA, want.ConflictFiles)
+	}
+	be.s.Forges = be.sg
+	setOverlapDiffNow(be, "60ccc", overlapTouch(300, "a.go"))
+	be.detectOverlap(t)
+	be.wantReopened(t, "once the diff can be read")
+	if got := be.overlap(t); !slices.Equal(got.ConflictFiles, []string{"a.go"}) || got.LowHeadSHA != "60ccc" {
+		t.Fatalf("once the diff can be read: conflicts %v at %s, want [a.go] at 60ccc", got.ConflictFiles, got.LowHeadSHA)
 	}
 }
 

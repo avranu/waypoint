@@ -225,11 +225,11 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		// how many) and is active, terminal (StatusResolved only when decided by
 		// keep_separate — stale-resolved rows re-open if the pair becomes
 		// eligible again), or cooling down.
-		hasActiveRow, decided, newRels := false, false, false
+		hasActiveRow, decided, actsWithoutDiffs := false, false, false
 		if cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID)); err == nil {
 			hasActiveRow = !proverlap.IsTerminal(cur.Status)
 			decided = overlapKeptSeparate(cur)
-			newRels = hasNewOverlapRelation(rels, cur.Relations)
+			actsWithoutDiffs = overlapProtectedFromAutoReset(cur) || cur.Status == proverlap.StatusApplying
 			if !forceRecheck {
 				sameHeads := sameSHA(cur.LowHeadSHA, low.HeadSHA) && sameSHA(cur.HighHeadSHA, high.HeadSHA)
 				sameRels := sameOverlapRelations(rels, cur.Relations)
@@ -250,8 +250,14 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		}
 
 		s.loadOverlapFiles(ctx, sib)
-		if forceRecheck && decided && !newRels && !(low.filesKnown && high.filesKnown) {
+		if forceRecheck && decided && (!low.filesKnown || !high.filesKnown) {
 			unchecked = append(unchecked, fmt.Sprintf("#%d", sib.Number))
+			continue
+		}
+		// While a diff ref lags, a relation alone would reset a held pair to an
+		// assessment that can't read its diffs, lifting the hold until a retry.
+		// The next sweep compares it; stacks and Stage-2 runs carry on.
+		if (low.filesLag || high.filesLag) && !actsWithoutDiffs {
 			continue
 		}
 		sumA := prToSummary(low)
