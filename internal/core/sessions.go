@@ -2654,9 +2654,6 @@ func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Eve
 			s.reconcileJobFinished(ctx, e)
 		case EvCodeAudit:
 			s.codeAuditEvent(ctx, e)
-			if e.Field == "findings" || e.Field == "marks" {
-				nudgeWatches = true
-			}
 		case EvRunnerJobUpdated:
 			s.requestJobStarted(ctx, e)
 			s.reconcileJobStarted(ctx, e)

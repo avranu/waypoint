@@ -198,7 +198,7 @@ type RequestResult struct {
 	// WithdrawnBy, WithdrawerStrength, WithdrawalAssessor, and
 	// WithdrawalAssessment record honest provenance when another competent agent
 	// withdraws a request via Waypoint's competence + safety/reason gates
-	// (WP-2858, Jess #7947).
+	// (WP-2858 #7947).
 	WithdrawnBy          string `json:"withdrawn_by,omitempty"`
 	WithdrawerStrength   string `json:"withdrawer_strength,omitempty"`
 	WithdrawalAssessor   string `json:"withdrawal_assessor,omitempty"`
@@ -1306,17 +1306,6 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 			}
 			if r > RoleNone {
 				projectID = parent
-			}
-		}
-	}
-	if !issueID.Valid && in.Issue == "" && !strings.EqualFold(in.Project, "me") && in.Source != requestAuto && in.ToolUseID == "" && in.envRead == nil && !isPostCompletionOrPrereqTitle(in.Title) {
-		mustMatchProject := projectID.Valid || in.Organization
-		if iss, err := s.resolveSingleTitleIssueTx(ctx, t, actor, projectID, mustMatchProject, in.Title); err != nil {
-			return 0, false, err
-		} else if iss != nil {
-			issueID = sql.NullInt64{Int64: iss.ID, Valid: true}
-			if !projectID.Valid {
-				projectID = sql.NullInt64{Int64: iss.ProjectID, Valid: true}
 			}
 		}
 	}
@@ -2679,9 +2668,18 @@ func isSameRequestAsker(actor *Actor, r *Request) bool {
 		return false
 	}
 	// In-process server subsystems (e.g. waypoint/babysit in babysit_assess.go)
-	// have TokenID == 0 and no external agent/session/job/MCP/automation context.
+	// and automations (automation/<name> in automation_people_actions.go)
+	// have TokenID == 0 and no external agent/session/job/MCP context.
 	if isServerAgent(r.Agent) {
-		return actor.TokenID == 0 && actor.AgentEnv == "" && actor.Session == 0 && !actor.Restricted() && actor.Scope == nil && actor.RunnerJob == 0 && actor.Automation == nil && !actor.MCP && strings.EqualFold(actor.AgentName(), r.Agent)
+		if actor.TokenID != 0 || actor.AgentEnv != "" || actor.Session != 0 || actor.Restricted() || actor.Scope != nil || actor.RunnerJob != 0 || actor.MCP {
+			return false
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Agent)), "automation/") {
+			return actor.Automation != nil && actor.Automation.Name != "" &&
+				strings.EqualFold(actor.AgentName(), r.Agent) &&
+				strings.EqualFold("automation/"+actor.Automation.Name, r.Agent)
+		}
+		return actor.Automation == nil && strings.EqualFold(actor.AgentName(), r.Agent)
 	}
 	// External agent callers must never claim a server agent identity, and
 	// MCP/automation/scoped/job actors cannot bypass via name matching.
@@ -2844,13 +2842,13 @@ func (s *Service) prepareCrossAgentWithdrawal(ctx context.Context, actor *Actor,
 // user's account may withdraw any agent-filed request (regardless of kind)
 // with a mandatory -m WHY reason when either:
 //   - the server verifies an objective mootness predicate (command already
-//     exited 0, audit findings settled, issue closed/superseded, PR merged/
-//     closed, deleted ephemeral worktree, or exact duplicate), OR
+//     exited 0, linked issue closed/superseded, PR merged/closed, deleted
+//     ephemeral worktree, or exact duplicate), OR
 //   - it is an ended-session agent question (WP-2459), OR
 //   - the withdrawing agent's authoritative model & reasoning effort are at
 //     least as strong as the filer's (and >= TierMid; TierFlagship+ for
 //     waypoint/ or unrecorded filers) AND an independent cross-family safety
-//     and reason assessor approves the withdrawal (WP-2858, Jess #7947).
+//     and reason assessor approves the withdrawal (WP-2858 #7947).
 //
 // Full provenance (withdrawer model/strength, mootness proof or assessor
 // verdict) is persisted on the request result and audited.
