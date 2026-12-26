@@ -1041,6 +1041,11 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 				}
 				if err != nil {
 					delete(result, "pre_round_merged")
+					delete(result, "held_patch")
+					delete(result, "held_files")
+					delete(result, "held_all")
+					delete(result, "held_merge")
+					delete(result, "commit")
 					return p.partial(result, "pushing %s failed: %v", in.Branch, err)
 				}
 			}

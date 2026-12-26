@@ -1230,8 +1230,13 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 			}
 			if b.Rounds[i].Pushed {
 				b.Rounds[i].Diff, b.Rounds[i].PushSHA = res.Diff, res.Commit
-			} else if _, refused := protectedRefusal(b.Rounds[i]); refused {
-				b.Rounds[i].Diff = res.Diff
+			} else {
+				if b.Rounds[i].Held != nil && res.Commit != "" {
+					b.Rounds[i].PushSHA = res.Commit
+				}
+				if _, refused := protectedRefusal(b.Rounds[i]); refused {
+					b.Rounds[i].Diff = res.Diff
+				}
 			}
 			if h := b.Rounds[i].Held; b.Rounds[i].Pushed || h != nil && h.All {
 				b.Rounds[i].Files = res.Files
