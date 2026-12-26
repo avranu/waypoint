@@ -1352,20 +1352,6 @@ func TestCIDoctorPreservesHelperPanelAfterGatewayCancel(t *testing.T) {
 		gwBox := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
 			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
 		})
-		// Claim each audit's job before requesting the next so background
-		// audit start goroutines cannot enqueue jobs out of request order (WP-2825).
-		claimFor := func(a *CodeAudit) *RunnerClaim {
-			t.Helper()
-			c := ae.takeOn(gwBox)
-			var srcID int64
-			if err := ae.s.db.R.QueryRow(`SELECT source_id FROM runner_jobs WHERE id = ?`, c.ID).Scan(&srcID); err != nil {
-				t.Fatal(err)
-			}
-			if srcID != a.ID {
-				t.Fatalf("claimed job %d for audit %d, want audit %d", c.ID, srcID, a.ID)
-			}
-			return c
-		}
 		// Job 1: succeeded WITH Verify helper (hx.join() running) -> protected at +20m.
 		aVerify, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
 			Project: ae.p.Key,
@@ -1375,7 +1361,6 @@ func TestCIDoctorPreservesHelperPanelAfterGatewayCancel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cVerify := claimFor(aVerify)
 		// Job 2: succeeded WITHOUT helpers (footprint check has nil helpers), runner crashes -> recovered at +16m.
 		aPlain, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
 			Project: ae.p.Key,
@@ -1385,7 +1370,6 @@ func TestCIDoctorPreservesHelperPanelAfterGatewayCancel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cPlain := claimFor(aPlain)
 		// Job 3: failed (interrupted resend possible up to 22m) WITHOUT helpers -> protected at +20m.
 		aFailed, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
 			Project: ae.p.Key,
@@ -1394,6 +1378,23 @@ func TestCIDoctorPreservesHelperPanelAfterGatewayCancel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ae.work()
+		// Match claimed jobs to audits by JobID rather than takeOn order,
+		// since async event dispatch can start the three audits in any order.
+		claimsByID := map[int64]*RunnerClaim{}
+		for range 3 {
+			c := ae.takeOn(gwBox)
+			claimsByID[c.ID] = c
+		}
+		claimFor := func(a *CodeAudit) *RunnerClaim {
+			got := ae.audit(a.ID)
+			if got.JobID == nil || claimsByID[*got.JobID] == nil {
+				t.Fatalf("audit %d missing claimed job (JobID=%v)", a.ID, got.JobID)
+			}
+			return claimsByID[*got.JobID]
+		}
+		cVerify := claimFor(aVerify)
+		cPlain := claimFor(aPlain)
 		cFailed := claimFor(aFailed)
 		vVerify := ae.startTask(cVerify.ID)
 		vPlain := ae.startTask(cPlain.ID)
