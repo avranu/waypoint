@@ -2204,6 +2204,12 @@ func sonnetMeetsBar(weakest string) bool {
 // :family:* keys) are siblings: its mark checks (:check, :check:<sha>) and the
 // session's own report (:own) are never duplicates of a reviewer, nor is a
 // reviewer one of theirs.
+const roundHasSiblingModelAuditSQL = `SELECT status, model, models, slot, coalesce(to_sha, ''), coalesce(attempts, '[]'),
+	  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
+	FROM code_audits
+	WHERE id != ? AND status IN ('queued','running','done')
+	  AND (request_key IN (?, ?, ?) OR (request_key >= ? AND request_key < ?))`
+
 func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, wantModel string) bool {
 	if a == nil || wantModel == "" {
 		return false
@@ -2219,12 +2225,9 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 		}
 	}
 	k1, k2, k3 := roundAuditKeys(roundID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT status, model, models, slot, coalesce(to_sha, ''), coalesce(attempts, '[]'),
-		  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
-		FROM code_audits
-		WHERE id != ? AND status IN ('queued','running','done')
-		  AND (request_key IN (?, ?, ?) OR request_key LIKE ?)`,
-		a.ID, k1, k2, k3, roundFamilyPrefix(roundID))
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := s.db.R.QueryContext(ctx, roundHasSiblingModelAuditSQL,
+		a.ID, k1, k2, k3, famLo, famHi)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "check sibling review-round audits", "audit", a.ID, "round", roundID, "err", err)

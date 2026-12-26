@@ -235,12 +235,20 @@ func (s *Service) noteRoundHead(ctx context.Context, roundID, headTime int64, he
 // that was replaced: its audit, its reviewer's, and any multi-model council
 // siblings (WP-1325, WP-2067). The sweep would cancel them in time
 // (cancelOrphanReviewAudits); this stops them at once.
-func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a
+const (
+	cancelRoundAuditsSQL = `SELECT a.id FROM code_audits a
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
-		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR a.request_key LIKE ?
-			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`,
-		AuditReview, fmt.Sprintf(reviewAuditKey, roundID), fmt.Sprintf(reviewerAuditKey, roundID), fmt.Sprintf(reviewOtherAuditKey, roundID), roundFamilyPrefix(roundID), roundID)
+		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR (a.request_key >= ? AND a.request_key < ?)
+			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`
+	floorBarCouncilSiblingsSQL = `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+		WHERE a.request_key >= ? AND a.request_key < ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`
+)
+
+func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
+	k1, k2, k3 := roundAuditKeys(roundID)
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := s.db.R.QueryContext(ctx, cancelRoundAuditsSQL,
+		AuditReview, k1, k2, k3, famLo, famHi, roundID)
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
 }
 
@@ -2031,14 +2039,17 @@ func (s *Service) roundEndedAudit(ctx context.Context, roundID int64) (id int64,
 // that gave up on a slow audit with no reviewer, its patience's end (0:
 // none of these yet): waiting in a queue for them doesn't use up what the
 // round may wait for a session's screen (WP-820).
+const roundAuditEndedSQL = `SELECT a.finished_at, w.audit_note, w.created_at,
+	(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
+	(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key >= ? AND f.request_key < ?)
+	FROM work_log w LEFT JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`
+
 func (s *Service) roundAuditEnded(ctx context.Context, roundID int64) int64 {
 	var at, rv, fam sql.NullInt64
 	var note string
 	var created int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at,
-		(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
-		(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key LIKE ?)
-		FROM work_log w LEFT JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
+	famLo, famHi := roundFamilyRange(roundID)
+	if err := s.db.R.QueryRowContext(ctx, roundAuditEndedSQL, fmt.Sprintf(reviewerAuditKey, roundID), famLo, famHi, roundID).
 		Scan(&at, &note, &created, &rv, &fam); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Info("review round: when its audit ended", "round", roundID, "err", err)
 	}
@@ -2841,8 +2852,8 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 					primaryExclude = pj.GatewayExclude
 				}
 			}
-			rows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-				WHERE a.request_key LIKE ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`, roundFamilyPrefix(roundID))
+			famLo, famHi := roundFamilyRange(roundID)
+			rows, rerr := s.db.R.QueryContext(ctx, floorBarCouncilSiblingsSQL, famLo, famHi)
 			if rerr != nil {
 				s.log.WarnContext(ctx, "review round: council siblings to cancel couldn't be listed", "round", roundID, "err", rerr)
 			} else {
