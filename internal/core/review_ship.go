@@ -280,25 +280,6 @@ func (s *Service) tellCheck(ctx context.Context, a *CodeAudit) {
 	s.log.InfoContext(ctx, "check news queued for a session", "audit", a.ID, "round", round, "session", a.sessionID, "task", r.label(), "marks", len(todo))
 }
 
-// deliverCheckMessage queues a round mark-check notice once per step key and
-// wakes the originating session immediately (without batching behind unrelated
-// moving sibling PR babysits or flushing unrelated batched notices while
-// AwaitShipNews holds the check; WP-2866). Active AwaitShipNews waits keep
-// synchronous delivery primary via shipWaits.holder, and postToIdleSession
-// keeps working Claude sessions on Stop-hook delivery (matching releaseBatch)
-// while T3 sessions wake regardless of working/idle state.
-func (s *Service) deliverCheckMessage(ctx context.Context, a *CodeAudit, text, key string) {
-	m, err := s.storeMessage(ctx, a.sessionID, text, key, messageFrom{}, false)
-	if err != nil {
-		s.log.WarnContext(ctx, "tell a session about its mark check", "audit", a.ID, "err", err)
-		return
-	}
-	if m.State == MessageQueued {
-		s.stopWaits.wake(a.sessionID)
-		s.postToIdleSession(ctx, a.sessionID)
-	}
-}
-
 // checkProblemMax clips what the check says is wrong with one mark (as the
 // text says it does: "read the audit page for all of it").
 const checkProblemMax = 4000
