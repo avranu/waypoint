@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 var autopilotCmd = &command{
@@ -131,25 +133,32 @@ type apOverview struct {
 		Steps      []apStep `json:"steps"`
 	} `json:"projects"`
 	Meter struct {
-		HourlyUSD           float64  `json:"hourly_usd"`
-		ActivePool          string   `json:"active_pool"`
-		WeekPercent         *float64 `json:"week_percent"`
-		WeekEven            *float64 `json:"week_even"`
-		WeekCap             *float64 `json:"week_cap"`
-		FiveHour            *float64 `json:"five_hour_percent"`
-		QuotaUnknown        bool     `json:"quota_unknown"`
-		PausedBecause       string   `json:"paused_because"`
-		CombinedWeekPercent *float64 `json:"combined_week_percent"`
-		CombinedWeekEven    *float64 `json:"combined_week_even"`
-		CombinedPoolCount   int      `json:"combined_pool_count"`
+		MeasuredAt          time.Time  `json:"measured_at"`
+		HourlyUSD           float64    `json:"hourly_usd"`
+		ActivePool          string     `json:"active_pool"`
+		WeekPercent         *float64   `json:"week_percent"`
+		WeekEven            *float64   `json:"week_even"`
+		WeekCap             *float64   `json:"week_cap"`
+		FiveHour            *float64   `json:"five_hour_percent"`
+		QuotaSampled        *time.Time `json:"quota_sampled_at"`
+		FiveSampled         *time.Time `json:"five_hour_sampled_at"`
+		QuotaStale          bool       `json:"quota_stale"`
+		QuotaUnknown        bool       `json:"quota_unknown"`
+		PausedBecause       string     `json:"paused_because"`
+		CombinedWeekPercent *float64   `json:"combined_week_percent"`
+		CombinedWeekEven    *float64   `json:"combined_week_even"`
+		CombinedPoolCount   int        `json:"combined_pool_count"`
 		Pools               []struct {
-			Pool        string   `json:"pool"`
-			Label       string   `json:"label"`
-			Active      bool     `json:"active"`
-			WeekPercent *float64 `json:"week_percent"`
-			WeekEven    *float64 `json:"week_even"`
-			WeekCap     *float64 `json:"week_cap"`
-			FiveHour    *float64 `json:"five_hour_percent"`
+			Pool         string     `json:"pool"`
+			Label        string     `json:"label"`
+			Active       bool       `json:"active"`
+			WeekPercent  *float64   `json:"week_percent"`
+			WeekEven     *float64   `json:"week_even"`
+			WeekCap      *float64   `json:"week_cap"`
+			FiveHour     *float64   `json:"five_hour_percent"`
+			QuotaSampled *time.Time `json:"quota_sampled_at"`
+			FiveSampled  *time.Time `json:"five_hour_sampled_at"`
+			QuotaStale   bool       `json:"quota_stale"`
 		} `json:"pools"`
 	} `json:"meter"`
 	Unreviewed int      `json:"unreviewed"`
@@ -225,6 +234,41 @@ func cmdAutopilot(c *cli, args []string) error {
 	})
 }
 
+// quotaStaleLabel formats a concise staleness marker (e.g. "stale 2d", "stale 7h")
+// when a quota reading is marked stale or its age exceeds quota.Fresh (WP-2683).
+func quotaStaleLabel(sampled *time.Time, measuredAt time.Time, stale bool) string {
+	ref := measuredAt
+	if ref.IsZero() {
+		ref = time.Now()
+	}
+	var age time.Duration
+	if sampled != nil && !sampled.IsZero() {
+		age = ref.Sub(*sampled)
+		if age >= quota.Fresh {
+			stale = true
+		}
+	}
+	if !stale {
+		return ""
+	}
+	if age <= 0 {
+		return "stale"
+	}
+	switch {
+	case age >= 24*time.Hour:
+		days := int(age / (24 * time.Hour))
+		hours := int((age % (24 * time.Hour)) / time.Hour)
+		if hours > 0 && days < 3 {
+			return fmt.Sprintf("stale %dd %dh", days, hours)
+		}
+		return fmt.Sprintf("stale %dd", days)
+	case age >= time.Hour:
+		return fmt.Sprintf("stale %dh", int(age/time.Hour))
+	default:
+		return fmt.Sprintf("stale %dm", max(1, int(age/time.Minute)))
+	}
+}
+
 func autopilotText(o *apOverview) string {
 	var b strings.Builder
 	m := o.Meter
@@ -232,7 +276,11 @@ func autopilotText(o *apOverview) string {
 	if m.CombinedPoolCount >= 2 && m.CombinedWeekPercent != nil && m.CombinedWeekEven != nil {
 		fmt.Fprintf(&b, " · combined week %.0f%% across %d pools (even pace %.0f%%)", *m.CombinedWeekPercent, m.CombinedPoolCount, *m.CombinedWeekEven)
 	} else if m.WeekPercent != nil && m.WeekEven != nil {
-		fmt.Fprintf(&b, " · week %.0f%% (even pace %.0f%%", *m.WeekPercent, *m.WeekEven)
+		fmt.Fprintf(&b, " · week %.0f%% (", *m.WeekPercent)
+		if st := quotaStaleLabel(m.QuotaSampled, m.MeasuredAt, m.QuotaStale); st != "" {
+			fmt.Fprintf(&b, "%s; ", st)
+		}
+		fmt.Fprintf(&b, "even pace %.0f%%", *m.WeekEven)
 		if m.WeekCap != nil {
 			fmt.Fprintf(&b, ", pauses at %.0f%%", *m.WeekCap)
 		}
@@ -252,7 +300,11 @@ func autopilotText(o *apOverview) string {
 			}
 			fmt.Fprintf(&b, "%s%s:", mark, p.Label)
 			if p.WeekPercent != nil && p.WeekEven != nil {
-				fmt.Fprintf(&b, " week %.0f%% (even %.0f%%", *p.WeekPercent, *p.WeekEven)
+				fmt.Fprintf(&b, " week %.0f%% (", *p.WeekPercent)
+				if st := quotaStaleLabel(p.QuotaSampled, m.MeasuredAt, p.QuotaStale); st != "" {
+					fmt.Fprintf(&b, "%s; ", st)
+				}
+				fmt.Fprintf(&b, "even %.0f%%", *p.WeekEven)
 				if p.WeekCap != nil {
 					fmt.Fprintf(&b, ", cap %.0f%%", *p.WeekCap)
 				}

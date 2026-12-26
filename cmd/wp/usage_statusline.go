@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -153,8 +156,142 @@ func cmdStatusline(c *cli, args []string) error {
 	return nil
 }
 
+type statusPostedSig struct {
+	Session     string  `json:"session"`
+	Account     string  `json:"account,omitempty"`
+	TotalTokens int64   `json:"total_tokens"`
+	CtxTokens   int64   `json:"ctx_tokens"`
+	FivePct     float64 `json:"five_pct"`
+	FiveReset   int64   `json:"five_reset"`
+	SevenPct    float64 `json:"seven_pct"`
+	SevenReset  int64   `json:"seven_reset"`
+	UpdatedAt   int64   `json:"updated_at,omitempty"`
+}
+
+func (s statusPostedSig) sameState(other statusPostedSig) bool {
+	return s.Session == other.Session &&
+		s.Account == other.Account &&
+		s.TotalTokens == other.TotalTokens &&
+		s.CtxTokens == other.CtxTokens &&
+		s.FivePct == other.FivePct &&
+		s.FiveReset == other.FiveReset &&
+		s.SevenPct == other.SevenPct &&
+		s.SevenReset == other.SevenReset
+}
+
+const statusPostedMaxSessions = 32
+
+func makeStatusPostedSig(info *statusInfo, account string) statusPostedSig {
+	sig := statusPostedSig{
+		Session:     info.SessionID,
+		Account:     account,
+		TotalTokens: info.Context.Total,
+		CtxTokens:   info.contextTokens(),
+	}
+	if info.Rate != nil {
+		if w := info.Rate.Five; w != nil && w.Used != nil {
+			sig.FivePct = *w.Used
+			sig.FiveReset = resetMS(w.ResetsAt)
+		}
+		if w := info.Rate.Seven; w != nil && w.Used != nil {
+			sig.SevenPct = *w.Used
+			sig.SevenReset = resetMS(w.ResetsAt)
+		}
+	}
+	return sig
+}
+
+func statusHasActivityCounter(info *statusInfo) bool {
+	return info.SessionID != ""
+}
+
+func statusPostedFile(dir, session string) string {
+	sum := sha256.Sum256([]byte(session))
+	return filepath.Join(dir, "statusline.posted.d", hex.EncodeToString(sum[:12])+".json")
+}
+
+func readStatusPostedSig(dir, session string) (statusPostedSig, bool) {
+	if dir == "" || session == "" {
+		return statusPostedSig{}, false
+	}
+	raw, err := os.ReadFile(statusPostedFile(dir, session)) // #nosec G304 -- hashed filename inside wp state dir
+	if err != nil {
+		return statusPostedSig{}, false
+	}
+	var sig statusPostedSig
+	if json.Unmarshal(raw, &sig) == nil && sig.Session == session {
+		return sig, true
+	}
+	return statusPostedSig{}, false
+}
+
+// recordStatusPostedSig writes one atomic per-session state file under
+// <dir>/statusline.posted.d/ so concurrent detached statusline --post
+// processes for different sessions never overwrite each other's entries.
+func recordStatusPostedSig(dir string, sig statusPostedSig) {
+	if dir == "" || sig.Session == "" {
+		return
+	}
+	sub := filepath.Join(dir, "statusline.posted.d")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		return
+	}
+	sig.UpdatedAt = time.Now().UnixMilli()
+	b, err := json.Marshal(sig)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(sub, ".tmp-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	_ = os.Chmod(tmpName, 0o600)
+	if err := os.Rename(tmpName, statusPostedFile(dir, sig.Session)); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	// Best-effort pruning of oldest session files past statusPostedMaxSessions.
+	entries, err := os.ReadDir(sub)
+	if err != nil || len(entries) <= statusPostedMaxSessions {
+		return
+	}
+	type aged struct {
+		name string
+		mod  time.Time
+	}
+	var files []aged
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if fi, err := e.Info(); err == nil {
+			files = append(files, aged{name: e.Name(), mod: fi.ModTime()})
+		}
+	}
+	if len(files) <= statusPostedMaxSessions {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	for _, f := range files[:len(files)-statusPostedMaxSessions] {
+		_ = os.Remove(filepath.Join(sub, f.name))
+	}
+}
+
 // maybePostStatus hands the report to a detached process when a minute has
 // passed since the last one: the status line itself never waits for it.
+// An idle session whose cumulative token counts and rate_limits have not moved
+// since its last successful post is skipped so it cannot fabricate fresh
+// quota_sampled_at readings while sitting open in a terminal (WP-2683).
 func maybePostStatus(c *cli, payload []byte, info *statusInfo) {
 	if info.Rate == nil || (info.Rate.Five == nil && info.Rate.Seven == nil) || c.server() == "" || c.token() == "" || len(payload) > 1<<16 {
 		return
@@ -165,6 +302,13 @@ func maybePostStatus(c *cli, payload []byte, info *statusInfo) {
 	}
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return
+	}
+	if statusHasActivityCounter(info) {
+		if prev, ok := readStatusPostedSig(c.dir, info.SessionID); ok && prev.sameState(makeStatusPostedSig(info, claudeAccountUUID(""))) {
+			// Skip without touching the shared statusline.stamp so an idle
+			// session never throttles a concurrent active session's post.
+			return
+		}
 	}
 	if err := os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0o600); err != nil {
 		return
@@ -184,6 +328,10 @@ func statusPost(c *cli, payload []byte) {
 		return
 	}
 	body := map[string]any{"machine": machineName(), "session": info.SessionID, "model": usageOr(info.modelID(), info.modelName())}
+	acct := claudeAccountUUID("")
+	if acct != "" {
+		body["account"] = acct
+	}
 	for name, w := range map[string]*statusWindow{"five_hour": info.Rate.Five, "seven_day": info.Rate.Seven} {
 		if w == nil || w.Used == nil {
 			continue
@@ -201,7 +349,9 @@ func statusPost(c *cli, payload []byte) {
 	was := c.hookTimeout
 	c.hookTimeout = statusPostWait
 	defer func() { c.hookTimeout = was }()
-	_, _ = c.call("POST", "/api/v1/usage/quota", body)
+	if _, err := c.call("POST", "/api/v1/usage/quota", body); err == nil && statusHasActivityCounter(&info) {
+		recordStatusPostedSig(c.dir, makeStatusPostedSig(&info, acct))
+	}
 }
 
 // contextTokens is the context the session's last call carried, 0 when

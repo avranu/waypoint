@@ -1515,6 +1515,7 @@ func (p *runnerProc) syncUsage(ctx context.Context) {
 				}
 			}
 		}
+		syncClaudeQuota(ctx, p.c, dir, 0)
 		syncAntigravityQuota(ctx, p.c, 0)
 		syncCursorQuota(ctx, p.c, 0)
 		if !sleepCtx(ctx, every) {
