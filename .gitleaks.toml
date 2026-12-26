@@ -20,21 +20,33 @@ description = "fake credentials in wp's redaction tests"
 targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-token"]
 paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
 
-# Explicit wp:allow-secret inline fixtures in Go tests (mirrors forge-sync's built-in
-# test-file allowlist while pre-0.23.0 forge-sync is still deployed).
+# The made-up values of the wp:allow-secret fixtures in Go tests. The marker alone
+# allows nothing here, since it can sit on a real token's line as easily: a
+# fixture passes by its value. A new fixture with another value needs a fragment
+# of it here. Never write a whole token-shaped value in this file, which the
+# mirror scans too.
 [[allowlists]]
-description = "explicit wp:allow-secret fixtures in Go test files"
+description = "made-up secret values in Go test fixtures"
 condition = "AND"
 paths = ['''(^|/)[^/]+_test\.go$''']
-regexTarget = "line"
-regexes = ['''(?i)\bwp:allow-secret\b''']
+regexes = [
+  '''1234567890''',
+  '''(?i)abcdefghij''',
+  '''REALKEY''',
+  '''S3cr3tP4ss''',
+  '''wJalrXUtnFEMI|K7MDENG''',
+  '''ZyXwVuTsRqPo''',
+  '''^Zk3qP9vLm2Xt''',
+]
 
-# Fake curl credentials in redaction/requestreview/bugreports test fixtures.
+# Fake curl credentials in redaction/requestreview/bugreports test fixtures. Only
+# these values: any other curl credential in these files still fires.
 [[allowlists]]
 description = "fake curl auth credentials in redaction tests"
 condition = "AND"
 targetRules = ["curl-auth-user", "curl-auth-header"]
 paths = ['''^internal/(redact/redact|core/bugreports/bugreports|core/requestreview/requestreview)_test\.go$''']
+regexes = ['''^(?:user:PASS4|admin:PW1|live-tok-999|tool-secret-777)$''']
 
 # generic-api-key false positives on unquoted Go identifiers passed as function args
 # (e.g. reviewerKeyLike/familyKeyLike + roundCancelledBy, reqKey + roundKeyPrefix).
