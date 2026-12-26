@@ -47,6 +47,13 @@
 //	-kernel-candidates   symbols used from at least -min-groups (10) other groups
 //	-affinity            each group's size and the three groups it exchanges the most
 //	                     references with, both directions, with their share of its total
+//	-write-upward        write the group pairs that refer upward to upward.txt (make
+//	                     coremap-upward), dropping pairs that are gone; refuses to
+//	                     add new pairs (including when upward.txt is missing or
+//	                     unparseable) unless -allow-new-upward is set (e.g. after
+//	                     reordering groups.txt or resolving conflict markers); not
+//	                     with -suggest-order or -per-file, nor with type errors;
+//	                     with another -dir or -groups, only to another -upward
 //
 // Quote -edge's value, a bare > being a shell redirect: through make that is
 // CORE_ARGS="-edge 'pr>issues'".
