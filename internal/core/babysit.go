@@ -3115,7 +3115,7 @@ func personal(pr *PullRequest, reasons []string) string {
 }
 
 func isPersonalReason(pr *PullRequest, r string) bool {
-	return strings.HasPrefix(r, "review gate: ") ||
+	return (strings.HasPrefix(r, "review gate: ") && pr.GateState != GatePending) ||
 		strings.HasSuffix(r, " asked for changes") ||
 		auditHoldReason(r) ||
 		strings.HasPrefix(r, driftStopReason) ||
