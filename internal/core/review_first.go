@@ -1111,12 +1111,12 @@ func (s *Service) sessionOnlyQuotaBlock(ctx context.Context, g *reviewGate, repo
 		return "", time.Time{}, nil
 	}
 	now := s.now()
-	pWhy, recheck := autopilotPaused(m, lim, now)
 	var liveStep *stepRow
 	if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE session_id = ? AND state IN (?, ?, ?) ORDER BY id DESC LIMIT 1`,
 		g.x.ID, StepDue, StepWaiting, StepStarting)); serr == nil {
 		liveStep = loaded
 	}
+	pWhy, recheck, _ := s.reviewAutopilotPause(ctx, liveStep, g.x, on, m, lim, now)
 	hold := s.reviewQuotaHold(ctx, liveStep, g.x, on, m, pWhy, recheck)
 	if hold.long(now) {
 		return hold.why, hold.until, m
@@ -1178,6 +1178,12 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 		}
 		rev := &roundRow{id: roundID, issueID: g.issueID, key: g.key, createdAt: createdAt, runID: runID}
 		st := &stepRow{userID: g.x.userID, projectID: a.projectID, sessionID: g.x.ID}
+		if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE review_id = ? AND session_id = ? ORDER BY id DESC LIMIT 1`, roundID, g.x.ID)); serr == nil {
+			if loaded.projectID == 0 {
+				loaded.projectID = a.projectID
+			}
+			st = loaded
+		}
 		// An audit that ended without its Haiku panel isn't the round's review
 		// while the round goes by its reviewer (planWithoutPanel): the ship
 		// says what it waits for.

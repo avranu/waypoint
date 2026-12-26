@@ -318,8 +318,19 @@ func autopilotText(o *apOverview) string {
 			b.WriteString("\n")
 		}
 	}
+	anyEnabled := false
+	for _, p := range o.Projects {
+		if p.Enabled {
+			anyEnabled = true
+			break
+		}
+	}
 	if m.PausedBecause != "" {
-		fmt.Fprintf(&b, "Paused by your defaults now: %s.\n", m.PausedBecause)
+		if anyEnabled {
+			fmt.Fprintf(&b, "Paused by your defaults now: %s.\n", m.PausedBecause)
+		} else {
+			fmt.Fprintf(&b, "Would pause by your defaults if on: %s.\n", m.PausedBecause)
+		}
 	}
 	fmt.Fprintf(&b, "Defaults: %s\n", o.Effective)
 	b.WriteString(takesLine("  ", o.Criteria, o.Pace))

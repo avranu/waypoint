@@ -808,11 +808,17 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 		// If this session is authorized to adopt an unbound active autopilot step,
 		// bind the step to this session immediately.
 		if explicit && mayBindActive && actor.ID() != 0 {
-			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = ?, next_session_at = coalesce(next_session_at, ?)
+			res, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = ?, next_session_at = coalesce(next_session_at, ?)
 				WHERE active_issue = ? AND user_id = ? AND next_session IS NULL
 				  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = ?)`,
-				actor.Session, now, i.ID, actor.ID(), actor.Session); err != nil {
+				actor.Session, now, i.ID, actor.ID(), actor.Session)
+			if err != nil {
 				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				if _, err := latchOwnedSteps(ctx, t, actor.Session); err != nil {
+					return err
+				}
 			}
 		}
 	}

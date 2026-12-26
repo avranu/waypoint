@@ -253,14 +253,15 @@ type stepRow struct {
 	spend                            bool
 	byHand                           bool
 	asked                            bool
+	owned                            sql.NullInt64
 }
 
-const stepCols = `id, user_id, project_id, coalesce(session_id, 0), run_id, stop_at, state, reason, detail, due_at, next_issue, job_id, attempts, notified, created_at, review_id, stage_run_id, updated_at, spend, asked`
+const stepCols = `id, user_id, project_id, coalesce(session_id, 0), run_id, stop_at, state, reason, detail, due_at, next_issue, job_id, attempts, notified, created_at, review_id, stage_run_id, updated_at, spend, asked, owned`
 
 func scanStep(sc interface{ Scan(...any) error }) (*stepRow, error) {
 	var r stepRow
 	err := sc.Scan(&r.id, &r.userID, &r.projectID, &r.sessionID, &r.runID, &r.stopAt, &r.state, &r.reason, &r.detail, &r.dueAt, &r.nextIssue, &r.jobID,
-		&r.attempts, &r.notified, &r.createdAt, &r.reviewID, &r.stageRunID, &r.updatedAt, &r.spend, &r.asked)
+		&r.attempts, &r.notified, &r.createdAt, &r.reviewID, &r.stageRunID, &r.updatedAt, &r.spend, &r.asked, &r.owned)
 	return &r, err
 }
 
@@ -937,17 +938,53 @@ func (s *Service) putStep(ctx context.Context, t *tx, x *AgentSession, projectID
 	if run != 0 {
 		runID = run
 	}
-	_, err := t.ExecContext(ctx, `INSERT INTO autopilot_steps(user_id, project_id, session_id, run_id, stop_at, state, reason, detail, due_at, created_at, updated_at, review_id)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+	var owned any
+	if x != nil && x.ID != 0 {
+		if mine, oerr := autopilotOwns(ctx, t, x.ID); oerr == nil {
+			owned = boolInt(mine)
+		}
+	}
+	_, err := t.ExecContext(ctx, `INSERT INTO autopilot_steps(user_id, project_id, session_id, run_id, stop_at, state, reason, detail, due_at, created_at, updated_at, review_id, owned)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_id) DO UPDATE SET run_id = excluded.run_id, stop_at = excluded.stop_at, state = excluded.state, reason = excluded.reason,
 			detail = excluded.detail, due_at = excluded.due_at, updated_at = excluded.updated_at, review_id = excluded.review_id,
 			attempts = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.review_id IS excluded.review_id THEN autopilot_steps.attempts ELSE 0 END,
 			created_at = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.created_at ELSE excluded.created_at END,
 			next_issue = NULL, job_id = NULL, stage_run_id = NULL,
-			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END
+			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END,
+			owned = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN CASE WHEN excluded.owned = 1 THEN 1 ELSE coalesce(autopilot_steps.owned, excluded.owned) END ELSE excluded.owned END
 		WHERE autopilot_steps.state != 'starting'`,
-		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review)
+		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review, owned)
 	return err
+}
+
+// latchOwnedSteps promotes owned 0 -> 1 on any live step belonging to sessionID
+// once a late next_session binding establishes that autopilot owns the still-
+// untouched session (WP-2850, audit #6565.2). Re-checking typed_at inside the
+// write guarantees a concurrent human prompt cannot race into a false latch.
+func latchOwnedSteps(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, sessionID int64) (bool, error) {
+	if sessionID <= 0 {
+		return false, nil
+	}
+	res, err := q.ExecContext(ctx, `UPDATE autopilot_steps
+		SET owned = 1
+		WHERE session_id = ?
+		  AND state IN (?, ?, ?)
+		  AND coalesce(owned, 0) = 0
+		  AND EXISTS (
+			SELECT 1
+			FROM autopilot_steps born
+			JOIN agent_sessions x ON x.id = born.next_session
+			WHERE born.next_session = autopilot_steps.session_id
+			  AND (x.typed_at IS NULL OR x.typed_at < born.next_session_at)
+		  )`, sessionID, StepDue, StepWaiting, StepStarting)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // stopStep ends a session's live step: the person (or the agent) took the
@@ -1558,7 +1595,11 @@ func sessionQuotaPool(x *AgentSession) string {
 // session's quota pool) should block prompting x for a review round.
 //
 //   - PauseWeek (even pace) never blocks a review.
-//   - PauseHourly / PauseGuard (runaway brakes) always block prompting.
+//   - PauseHourly / PauseGuard (runaway brakes) block prompting only when
+//     autopilot holds the review (autopilot is on and owns the session or
+//     the step was asked for). A manual wp ship in a person's own session or
+//     while autopilot is off is never paused by autopilot's hourly spend cap
+//     or automation guard hold (WP-2850).
 //   - PauseWeekMax / PauseFiveHour block prompting when the pool is genuinely
 //     exhausted (>= 100%) or when autopilot is on and owns the session. A
 //     person's own interactive session with remaining quota (< 100%) is never
@@ -1573,12 +1614,62 @@ func (s *Service) reviewPromptBlocked(ctx context.Context, st *stepRow, x *Agent
 		return false
 	}
 	if isRunawayPause(reason) {
-		return true
+		return s.autopilotHoldsRunaway(ctx, st, x, on)
 	}
 	if quotaExhausted(m, why) {
 		return true
 	}
 	return s.autopilotHoldsReview(ctx, st, x, on)
+}
+
+// autopilotHoldsRunaway says whether autopilot's runaway breakers
+// (MaxHourlyUSD, GuardHold) apply to st's review on x: autopilot must be on
+// in the project, and the step must be asked for or have been created while
+// autopilot owned the session (recorded on autopilot_steps.owned at putStep).
+// Asking a follow-up question in an autopilot session AFTER its review step
+// was created keeps st.owned=1, while a session a person started manually or
+// took over before shipping (via keep, empty prompt, or normal prompt) has
+// st.owned=0 and stays exempt even if the person types again later (WP-2850,
+// audit #6214.1).
+func (s *Service) autopilotHoldsRunaway(ctx context.Context, st *stepRow, x *AgentSession, on bool) bool {
+	if !on {
+		return false
+	}
+	if st != nil && st.asked {
+		return true
+	}
+	if st != nil && st.owned.Valid && st.owned.Int64 != 0 {
+		return true
+	}
+	if x == nil || x.ID == 0 {
+		return true
+	}
+	mine, err := autopilotOwns(ctx, s.db.R, x.ID)
+	if err != nil {
+		s.log.WarnContext(ctx, "autopilot: check session ownership for review runaway gate", "session", x.ID, "err", err)
+		return true
+	}
+	return mine
+}
+
+// reviewAutopilotPause evaluates the usage/quota pause that applies to st's
+// review on session x. When autopilot's runaway guard applies
+// (autopilotHoldsRunaway), autopilotPaused's runaway brakes (MaxHourlyUSD,
+// GuardHold) and quota ceilings all apply. When autopilot is off or the
+// session is the person's own manual session, autopilot's runaway brakes do
+// not apply; only quotaPaused is evaluated (respecting QuotaOffUntil) so
+// genuine 100% pool exhaustion is never hidden behind an inapplicable hourly
+// or guard limit (WP-2850).
+func (s *Service) reviewAutopilotPause(ctx context.Context, st *stepRow, x *AgentSession, on bool, m *AutopilotMeter, lim AutopilotLimits, now time.Time) (why string, recheck time.Time, runaway bool) {
+	if s.autopilotHoldsRunaway(ctx, st, x, on) {
+		why, recheck = autopilotPaused(m, lim, now)
+		return why, recheck, why != "" && isRunawayPause(pauseReason(why))
+	}
+	if m.QuotaOffUntil != nil && m.QuotaOffUntil.After(now) {
+		return "", time.Time{}, false
+	}
+	why, recheck = quotaPaused(m, lim, now)
+	return why, recheck, false
 }
 
 // autopilotHoldsReview says whether autopilot's reserve ceilings apply to
@@ -1681,8 +1772,8 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
-	why, _ := autopilotPaused(m, lim, s.now())
-	if why != "" && isRunawayPause(pauseReason(why)) {
+	why, _, runaway := s.reviewAutopilotPause(ctx, st, x, on, m, lim, s.now())
+	if runaway {
 		return nil, false, nil
 	}
 	// Under a five-hour or week-max pause the round is planned as any other:
@@ -1753,6 +1844,18 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	}
 	if sessionLeftAlone(ctx, s.db.R, x.ID) {
 		return s.stepUpdate(ctx, st.id, StepStopped, "left", "you stopped Waypoint in the session", 0)
+	}
+	// Latch owned=1 before any early return (reviewWorkFirst waits, WaitNews,
+	// WaitPrompted, SessionWorking, autopilotHold) so late-bound steps never
+	// remain at owned=0 across an early return (WP-2850, audit #6688.2).
+	if (!st.owned.Valid || st.owned.Int64 == 0) && x.ID != 0 {
+		if mine, oerr := autopilotOwns(ctx, s.db.R, x.ID); oerr == nil && mine {
+			if latched, lerr := latchOwnedSteps(ctx, s.db.W, x.ID); lerr != nil {
+				s.log.WarnContext(ctx, "autopilot: latch step ownership", "step", st.id, "session", x.ID, "err", lerr)
+			} else if latched {
+				st.owned = sql.NullInt64{Int64: 1, Valid: true}
+			}
+		}
 	}
 	prompted, err := s.promptedAfterStop(ctx, x.ID, st.stopAt)
 	if err != nil {
@@ -1826,7 +1929,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		if early != nil && !early.done && pending != nil && roundBeforePR(ctx, s.db.R, pending.id) != nil {
 			if onW, limW, lerr := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID); lerr == nil {
 				if mW, merr := s.autopilotMeterForPool(ctx, st.userID, sessionQuotaPool(x)); merr == nil {
-					whyW, recheckW := autopilotPaused(mW, limW, s.now())
+					whyW, recheckW, _ := s.reviewAutopilotPause(ctx, st, x, onW, mW, limW, s.now())
 					if hold := s.reviewQuotaHold(ctx, st, x, onW, mW, whyW, recheckW); hold.long(s.now()) {
 						if handled, err := s.deferQuotaHeldRound(ctx, st, x, pending, mW, hold.why, hold.until); err != nil {
 							// Still pending: don't ship around it; the next look tries again.
@@ -1886,9 +1989,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if err != nil {
 		return err
 	}
-	pauseWhy, recheck := autopilotPaused(m, lim, s.now())
-	pauseKind := pauseReason(pauseWhy)
-	runawayPause := pauseWhy != "" && isRunawayPause(pauseKind)
+	nowTime := s.now()
+	pauseWhy, recheck := autopilotPaused(m, lim, nowTime)
+	reviewPauseWhy, reviewRecheck, runawayPause := s.reviewAutopilotPause(ctx, st, x, on, m, lim, nowTime)
 	r := s.runnerOnMachine(ctx, st.userID, x.Machine)
 	noRunner := func() error {
 		detail := fmt.Sprintf("no runner of yours is online on %s (wp runner there)", x.Machine)
@@ -1920,7 +2023,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return err
 	} else if review != nil && (early != nil || review.state == RoundPending || review.state == RoundRunning) {
 		if review.state == RoundPending && runawayPause {
-			return s.pauseStep(ctx, st, m, pauseWhy, recheck)
+			return s.pauseStep(ctx, st, m, reviewPauseWhy, reviewRecheck)
 		}
 		cliFinished := cliPolled && (early != nil || s.roundHasFinishedAudit(ctx, review.id))
 		noRunnerAt := noRunnerSince(review.createdAt, r)
@@ -2000,7 +2103,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			} else if plan, err = s.planReview(ctx, st, review, now); err != nil {
 				return err
 			}
-			hold := s.reviewQuotaHold(ctx, st, x, on, m, pauseWhy, recheck)
+			hold := s.reviewQuotaHold(ctx, st, x, on, m, reviewPauseWhy, reviewRecheck)
 			promptBlocked := hold.why != ""
 			switch {
 			case plan.settled:
@@ -2096,15 +2199,15 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if !on {
 		return s.stepUpdate(ctx, st.id, StepStopped, "off", "autopilot was turned off", 0)
 	}
-	if pauseWhy != "" {
-		return s.pauseStep(ctx, st, m, pauseWhy, recheck)
-	}
 	if !st.asked {
 		if mine, err := autopilotOwns(ctx, s.db.R, x.ID); err != nil {
 			return err
 		} else if !mine {
 			return s.stepUpdate(ctx, st.id, StepStopped, StopYours, yoursDetail, 0)
 		}
+	}
+	if pauseWhy != "" {
+		return s.pauseStep(ctx, st, m, pauseWhy, recheck)
 	}
 	if valueOf(lim.Deferred) && s.deferredIdle(ctx, st.sessionID) {
 		// Tasks it filed after its ship are offered once before it moves on
@@ -3155,6 +3258,11 @@ func (s *Service) autopilotJobFinished(ctx context.Context, e *Event) {
 		}
 		s.writeLogged(ctx, "write a step's bookkeeping; the sweep tries again", `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = coalesce(?, next_session), next_session_at = coalesce(next_session_at, ?), active_issue = coalesce(active_issue, next_issue), attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
 			StepStarted, excerpt(detail, 300), next, now, now, st.id, StepStarting)
+		if next.Valid {
+			if _, lerr := latchOwnedSteps(ctx, s.db.W, next.Int64); lerr != nil {
+				s.log.WarnContext(ctx, "autopilot: latch step ownership on restart finish", "step", st.id, "session", next.Int64, "err", lerr)
+			}
+		}
 		if st.nextIssue.Valid {
 			// Hand off active structured stage session ownership to the newly restarted session (2465.3).
 			s.writeLogged(ctx, "rebind active structured stage session after fresh-session restart",
@@ -3392,7 +3500,7 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 			}
 		}
 		if m, err := s.autopilotMeterForPool(ctx, st.userID, pool); err == nil {
-			why, recheck := autopilotPaused(m, lim, s.now())
+			why, recheck, _ := s.reviewAutopilotPause(ctx, st, sx, on, m, lim, s.now())
 			if hold := s.reviewQuotaHold(ctx, st, sx, on, m, why, recheck); hold.why != "" {
 				key := "round-paused:" + strconv.FormatInt(review.id, 10) + ":" + pauseReason(why)
 				longQuota := hold.long(s.now())

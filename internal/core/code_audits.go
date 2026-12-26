@@ -2344,7 +2344,37 @@ func (s *Service) reviewAuditLocalFallbackBlocked(ctx context.Context, a *CodeAu
 			}
 		}
 	}
-	return s.claudeGateFor(ctx, &stepRow{userID: a.ownerID, projectID: pid}).paused()
+	return s.claudeGateFor(ctx, s.reviewStepForAudit(ctx, a, pid)).paused()
+}
+
+// reviewStepForAudit resolves the real review step/session context for a
+// pre-PR review audit (from request_key "review-round:<id>...") so
+// claudeGateFor respects manual-session ownership instead of defaulting to a
+// synthetic session-less stepRow (WP-2850).
+func (s *Service) reviewStepForAudit(ctx context.Context, a *CodeAudit, pid int64) *stepRow {
+	st := &stepRow{userID: a.ownerID, projectID: pid}
+	rest, ok := strings.CutPrefix(a.requestKey, "review-round:")
+	if !ok {
+		return st
+	}
+	idStr, _, _ := strings.Cut(rest, ":")
+	roundID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || roundID <= 0 {
+		return st
+	}
+	if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE review_id = ? ORDER BY id DESC LIMIT 1`, roundID)); serr == nil {
+		if loaded.projectID == 0 {
+			loaded.projectID = pid
+		}
+		return loaded
+	}
+	var sessionID sql.NullInt64
+	var createdAt int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT session_id, created_at FROM work_log WHERE id = ? AND kind = 'review'`, roundID).Scan(&sessionID, &createdAt); err == nil && sessionID.Valid {
+		st.sessionID = sessionID.Int64
+		st.createdAt = createdAt
+	}
+	return st
 }
 
 // auditQuotaPool returns the tracked quota pool subject to poolQuotaHoldFor

@@ -900,6 +900,9 @@ func (s *Service) bindSessionToStepTx(ctx context.Context, t *tx, x *AgentSessio
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil
 	}
+	if _, err := latchOwnedSteps(ctx, t, x.ID); err != nil {
+		return err
+	}
 	if matchedIssue != 0 {
 		if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET session_id = ?
 			WHERE issue_id = ? AND user_id = ? AND session_id IS NULL AND ended_at IS NULL`,

@@ -1023,6 +1023,9 @@ func chunkID(machine string, p *usageParsed) string {
 	}
 	if p.MetaOnly {
 		key += "|meta|" + p.State.Cwd + "|" + p.State.Title
+		if p.State.Harness != "" {
+			key += "|" + p.State.Harness
+		}
 	}
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:12])

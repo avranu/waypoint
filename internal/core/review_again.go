@@ -1085,7 +1085,17 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		if g.x != nil {
 			userID = g.x.userID
 			authorModel = g.x.Model
-			gate = s.claudeGateFor(ctx, &stepRow{userID: g.x.userID, projectID: g.taskPID, sessionID: g.x.ID})
+			// Cross-family escalation is for the next round, whose step putStep
+			// snapshots from current autopilotOwns(g.x) after stopRoundStep
+			// stops the prior round's step. Evaluate the gate against current
+			// session ownership in the step's project (g.pid) instead of carrying
+			// over the prior round's owned=1 snapshot after a person took over.
+			pid := g.pid
+			if pid == 0 {
+				pid = g.taskPID
+			}
+			st := &stepRow{userID: g.x.userID, projectID: pid, sessionID: g.x.ID}
+			gate = s.claudeGateFor(ctx, st)
 		}
 		// A reviewer the person chose (a named model, or the session) stands:
 		// nothing rotates it, so nothing says so.
