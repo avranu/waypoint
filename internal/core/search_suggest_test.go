@@ -842,7 +842,29 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 	proj := e.project(e.admin, "BigPage", "kanban")
 
 	// Seed 540 matching issues covering exact title, whole-word title, non-adjacent
-	// title words, and weak-BM25 single/multi-word exact body matches.
+	// title words, and weak-BM25 single/multi-word exact body matches in a single
+	// SQLite write tx + FTS5 insert (instead of 540 serial CreateIssue dispatches, WP-2308).
+	var statusID int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM statuses WHERE project_id = ? ORDER BY position LIMIT 1`, proj.ID).Scan(&statusID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := e.s.db.W.BeginTx(e.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	insIssue, err := tx.PrepareContext(e.ctx, `INSERT INTO issues(project_id, number, type, title, description, status_id, priority, reporter_id, rank, created_at, updated_at)
+		VALUES (?, ?, 'task', ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insIssue.Close()
+	insFTS, err := tx.PrepareContext(e.ctx, `INSERT INTO issue_search(rowid, key, title, body) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insFTS.Close()
+	now := e.s.nowMS()
 	var exactTitleKey, exactBodyRunningKey, titleWordsLoginKey string
 	var exactWordKeys []string
 	for i := range 540 {
@@ -860,19 +882,34 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 			title = "Unrelated maintenance item"
 			desc = "exact running " + strings.Repeat("filler words for weak bm25 density ", 25) + "and caching check"
 		}
-		iss := e.issue(e.admin, IssueInput{Project: proj.Key, Title: title, Description: desc})
+		num := i + 1
+		key := fmt.Sprintf("%s-%d", proj.Key, num)
+		res, err := insIssue.ExecContext(e.ctx, proj.ID, num, title, desc, statusID, 0, e.admin.ID(), float64(num), now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		if _, err := insFTS.ExecContext(e.ctx, id, key, title, desc+" "); err != nil {
+			t.Fatal(err)
+		}
 		if i == 520 {
-			exactTitleKey = iss.Key
+			exactTitleKey = key
 		}
 		if i == 525 || i == 526 || i == 527 {
-			exactWordKeys = append(exactWordKeys, iss.Key)
+			exactWordKeys = append(exactWordKeys, key)
 		}
 		if i == 534 {
-			titleWordsLoginKey = iss.Key
+			titleWordsLoginKey = key
 		}
 		if i == 535 {
-			exactBodyRunningKey = iss.Key
+			exactBodyRunningKey = key
 		}
+	}
+	if _, err := tx.ExecContext(e.ctx, `UPDATE projects SET next_number = 541 WHERE id = ?`, proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 
 	// Single large page (Limit=600 > 500) must rank exact title #0, report Total=538

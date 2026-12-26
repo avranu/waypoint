@@ -12,12 +12,17 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
 
-// Tests here don't reach the network (WP-1065).
-func TestMain(m *testing.M) { os.Exit(testnet.Run(m)) }
+// Tests here don't reach the network (WP-1065), and use low-cost password
+// hashing so open()'s background core.WarmLogin does not burn Argon2id under -race.
+func TestMain(m *testing.M) {
+	users.SetPasswordCostForTesting(1, 8)
+	os.Exit(testnet.Run(m))
+}
 
 // WAYPOINT_TRANSCRIPT_MAX_MB caps the transcript archive: unset or 0 is no
 // cap, and a value that is not a count warns and means no cap rather than a
