@@ -226,17 +226,26 @@ func lineKey(pr *PullRequest) int64 {
 }
 
 // lineAhead counts the pull requests ahead of pr in its line: armed, with a
-// babysit that moves them on, and marked ready by Waypoint or earlier in
-// the line.
+// babysit that moves them on, and earlier by the line's DB ordering
+// (queueHolder, ci-urgent, armed_at, number; matches lineSort without a red
+// base fixer, WP-2884).
 func (s *Service) lineAhead(ctx context.Context, pr *PullRequest) (int, error) {
+	if queueHolder(pr) {
+		return 0, nil
+	}
 	key := lineKey(pr)
+	orderCond := `(` + urgentPR + ` OR p.armed_at < ? OR (p.armed_at = ? AND p.number < ?))`
+	if pr.urgent() {
+		orderCond = `(` + urgentPR + ` AND (p.armed_at < ? OR (p.armed_at = ? AND p.number < ?)))`
+	}
 	var n int
+	// #nosec G202 -- fixed SQL fragment; values are bound
 	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pull_requests p
 		WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.id != ? AND p.state IN ('open','draft')
 		  AND p.armed_at IS NOT NULL AND p.outside = 0
 		  AND EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL AND b.state IN (?, ?, ?, ?))
 		  AND ((p.wip_auto = 1 AND p.state = 'open' AND p.ready_at IS NOT NULL)
-		    OR p.armed_at < ? OR (p.armed_at = ? AND p.number < ?))`,
+		    OR `+orderCond+`)`,
 		pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, queueStates[0], queueStates[1], queueStates[2], queueStates[3], key, key, pr.Number).Scan(&n)
 	return n, err
 }
@@ -244,7 +253,7 @@ func (s *Service) lineAhead(ctx context.Context, pr *PullRequest) (int, error) {
 // lineFrontPR is SQL true for a pull_requests row of alias p that is at the
 // front of its merge line: armed, in the line, and either the holder
 // (queueHolder) or with no other pull request ahead of it by the rule
-// lineAhead counts with (WP-1618, WP-ADR149). Keep the two in agreement.
+// lineAhead counts with (WP-1618, WP-ADR149, WP-2884). Keep the two in agreement.
 var lineFrontPR = `(p.armed_at IS NOT NULL AND p.outside = 0 AND p.state IN ('open','draft')
 	AND ((p.wip_auto = 1 AND p.state = 'open' AND p.ready_at IS NOT NULL)
 	  OR NOT EXISTS (SELECT 1 FROM pull_requests q
@@ -252,8 +261,9 @@ var lineFrontPR = `(p.armed_at IS NOT NULL AND p.outside = 0 AND p.state IN ('op
 		  AND q.armed_at IS NOT NULL AND q.outside = 0
 		  AND EXISTS (SELECT 1 FROM babysits b2 WHERE b2.pr_id = q.id AND b2.ended_at IS NULL AND b2.state IN ('` + strings.Join(queueStates, "','") + `'))
 		  AND ((q.wip_auto = 1 AND q.state = 'open' AND q.ready_at IS NOT NULL)
-		    OR q.armed_at < p.armed_at
-		    OR (q.armed_at = p.armed_at AND q.number < p.number)))))`
+		    OR (` + urgentPRAs("q") + ` AND NOT (` + urgentPR + `))
+		    OR ((` + urgentPRAs("q") + ` OR NOT (` + urgentPR + `))
+		      AND (q.armed_at < p.armed_at OR (q.armed_at = p.armed_at AND q.number < p.number)))))))`
 
 // nudgeLine has the line look again after pr left it (merged, closed, sent to
 // a round): the next goes without waiting for the sweep. A merge also has the

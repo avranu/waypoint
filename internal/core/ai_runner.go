@@ -446,7 +446,7 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 		key = fmt.Sprintf("botrun#%d#%d#fb#%d", sc.runID, sc.attempt, sc.seq.Add(1))
 	}
 	queued, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobReview, OwnerID: sc.owner, ProjectID: sc.projectID, Input: raw,
-		Source: "bot_run", SourceID: sc.runID, StepKey: key, Timeout: int(call.Seconds())})
+		Source: botRunSource, SourceID: sc.runID, StepKey: key, Timeout: int(call.Seconds())})
 	switch {
 	case errors.Is(err, ErrNoRunner):
 		return fail("unavailable", fmt.Sprintf("%s has no runner with %s signed in: connect one under Settings → Runners", owner, cm.CLI), nil)
