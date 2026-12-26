@@ -1763,6 +1763,9 @@ func (s *Service) applyPatch(ctx context.Context, t *tx, actor *Actor, i *Issue,
 		}
 	}
 	if wrote {
+		if actor.ForgeSync {
+			sets = append(sets, "outside_approved = 0")
+		}
 		if author := authorAgent(ctx, t, actor); author == "" && actor.Automation != nil {
 			sets = append(sets, "reviewed_by = NULL", "reviewed_at = NULL", "human_prompt_id = NULL")
 		} else {
@@ -2413,9 +2416,10 @@ func (s *Service) PublishIssue(ctx context.Context, actor *Actor, ref string) (*
 		now := s.nowMS()
 		for _, id := range ids {
 			if i.Outside && id == i.ID {
-				// Approving an outside issue clears any stale mirror-account
-				// agent provenance left from pre-WP-2705 laundering.
-				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', outside_quarantined = 0, text_agent = '', reporter_agent = '', reviewed_by = NULL, reviewed_at = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
+				// Approving an outside issue records explicit outside approval
+				// and clears any stale mirror-account agent provenance left
+				// from pre-WP-2705 laundering.
+				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', outside_quarantined = 0, outside_approved = 1, text_agent = '', reporter_agent = '', reviewed_by = NULL, reviewed_at = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
 					return err
 				}
 			} else {

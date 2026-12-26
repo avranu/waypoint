@@ -1459,9 +1459,9 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		if d := e.get(agentActor, strangerKey); d.Draft || d.Outside {
 			t.Fatalf("approved quarantined mirror issue was re-drafted on SyncRepo: %+v", d.Issue)
 		}
-		// Even if a pre-existing approved issue still had stale text_agent='forge/forge-sync'
-		// in the DB, screenForgeText MUST respect audit_log outside.approve and never re-draft it.
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET text_agent = 'forge/forge-sync', reporter_agent = 'forge/forge-sync' WHERE id = ?`, e.get(e.admin, strangerKey).ID); err != nil {
+		// If only stale reporter_agent='forge/forge-sync' remains (text_agent=''),
+		// an explicitly approved (outside_approved=1) issue stays published on SyncRepo.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET text_agent = '', reporter_agent = 'forge/forge-sync' WHERE id = ?`, e.get(e.admin, strangerKey).ID); err != nil {
 			t.Fatal(err)
 		}
 		if err := e.s.SyncRepo(e.ctx, repos[0].ID); err != nil {
@@ -1469,7 +1469,23 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		}
 		e.s.Wait()
 		if d := e.get(agentActor, strangerKey); d.Draft || d.Outside {
-			t.Fatalf("approved mirror issue with stale text_agent was re-drafted on SyncRepo: %+v", d.Issue)
+			t.Fatalf("approved mirror issue with only stale reporter_agent was re-drafted on SyncRepo: %+v", d.Issue)
+		}
+		// Audit #6393.2: if text_agent='forge/forge-sync' (indicating an unapproved
+		// mirror overwrite of the issue's current text), screenForgeText MUST fail
+		// closed and quarantine it back to an outside draft.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET text_agent = 'forge/forge-sync', reporter_agent = 'forge/forge-sync' WHERE id = ?`, e.get(e.admin, strangerKey).ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.SyncRepo(e.ctx, repos[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		if _, err := e.s.GetIssue(e.ctx, agentActor, strangerKey); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("mirror-overwritten issue with text_agent=forge/forge-sync remained visible to agent: err=%v", err)
+		}
+		if d := e.get(e.admin, strangerKey); !d.Draft || !d.Outside {
+			t.Fatalf("mirror-overwritten issue was not quarantined: draft=%v outside=%v", d.Draft, d.Outside)
 		}
 
 		// 5935.3: releaseOutsideIssue clears stale mirror text_agent and
@@ -1502,10 +1518,13 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		}
 	})
 
-	// 5935.2: Unallowlisted relayed [bot] reviews (e.g. renovate[bot] or
-	// attacker evil[bot]) MUST NOT get pr_events.bot=1 or be ignored by
-	// changesRequestedBy; only allowlisted trusted_relayed_review_bots get bot=1.
-	t.Run("5935.2 unallowlisted relayed [bot] changes_requested holds merge and is not marked bot", func(t *testing.T) {
+	// 6393.5: Relayed bot reviews (allowlisted coderabbitai[bot] and unallowlisted
+	// isBotLogin accounts like renovate[bot], dependabot[bot], evil[bot]) and
+	// headerless mirror posts MUST record pr_events.bot=1 so unlisted bots do not
+	// block merges in changesRequestedBy, write human AuditApproval entries, or
+	// inflate human Reviews/Approvals (while their untrusted bodies stay blanked);
+	// unmapped human strangers still get pr_events.bot=0 and hold changesRequestedBy.
+	t.Run("6393.5 relayed bots and headerless mirror reviews record bot=1 while human strangers hold merge", func(t *testing.T) {
 		be := newBabysitEnvOn(t, "forgejo")
 		fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
 		if err != nil {
@@ -1514,7 +1533,7 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 		be.f = fj
 		pr := be.open()
 
-		// Unallowlisted renovate[bot] and evil[bot] request changes via mirror.
+		// Unallowlisted bots request changes via mirror -> bot=1, body="", do not hold merge.
 		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
 			number: pr.Number, kind: "changes_requested", sha: pr.HeadSHA,
 			ForgeComment: ForgeComment{
@@ -1537,29 +1556,52 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 				Body: "**coderabbitai[bot]** requested changes on GitHub:\n\nFindings.\n\n<!-- forge-sync:review github 8203 -->",
 			},
 		})
+		// Unmapped human stranger requests changes via mirror -> bot=0, body="", holds merge fail-safely.
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "changes_requested", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-5935-stranger-cr", Author: "mirror",
+				Body: "**mallory** requested changes on GitHub:\n\nHold it.\n\n<!-- forge-sync:review github 8204 -->",
+			},
+		})
+		// Headerless mirror review -> bot=1, relayed_from='mirror', does not hold merge.
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "changes_requested", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-5935-headerless-cr", Author: "mirror",
+				Body: "No relay header.",
+			},
+		})
 
 		for _, tc := range []struct {
-			extID   string
-			wantBot int
+			extID     string
+			wantBot   int
+			wantEmpty bool
 		}{
-			{"ev-5935-renovate-cr", 0},
-			{"ev-5935-evil-cr", 0},
-			{"ev-5935-cr-cr", 1},
+			{"ev-5935-renovate-cr", 1, true},
+			{"ev-5935-evil-cr", 1, true},
+			{"ev-5935-cr-cr", 1, false},
+			{"ev-5935-stranger-cr", 0, true},
+			{"ev-5935-headerless-cr", 1, true},
 		} {
 			var got int
-			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT bot FROM pr_events WHERE pr_id = ? AND ext_id = ?`, pr.ID, tc.extID).Scan(&got); err != nil {
+			var body string
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT bot, body FROM pr_events WHERE pr_id = ? AND ext_id = ?`, pr.ID, tc.extID).Scan(&got, &body); err != nil {
 				t.Fatalf("query bot for %s: %v", tc.extID, err)
 			}
 			if got != tc.wantBot {
 				t.Fatalf("pr_events.bot for %s = %d, want %d", tc.extID, got, tc.wantBot)
+			}
+			if tc.wantEmpty && body != "" {
+				t.Fatalf("pr_events.body for %s = %q, want empty", tc.extID, body)
 			}
 		}
 		who, err := be.s.changesRequestedBy(be.ctx, pr.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(who) != 2 || who[0] != "renovate[bot]" || who[1] != "evil[bot]" {
-			t.Fatalf("changesRequestedBy = %v, want [renovate[bot] evil[bot]]", who)
+		if len(who) != 1 || who[0] != "mallory" {
+			t.Fatalf("changesRequestedBy = %v, want [mallory]", who)
 		}
 	})
 
@@ -1949,8 +1991,10 @@ func TestAudit6004MirrorScreeningInvariants(t *testing.T) {
 			ForgeComment: ForgeComment{ID: "ev-custom-bot", Author: "mirror",
 				Body: "**custom-reviewer[bot]** requested changes on GitHub:\n\nFix it.\n\n<!-- forge-sync:review github 992 -->"},
 		})
-		// 6004.3: Revoke custom-reviewer[bot] while forge sync fails -> admitted
-		// comment is IMMEDIATELY quarantined and pr_events.bot flips to 0.
+		// 6004.3 + 6393.5: Revoke custom-reviewer[bot] while forge sync fails ->
+		// admitted review_comment is IMMEDIATELY quarantined (gone, body="", bot=false),
+		// while pr_events.bot stays 1 because custom-reviewer[bot] is still a bot
+		// account and must not become a human reviewer blocking merges.
 		fg.fail = true
 		if _, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, nil); err != nil {
 			t.Fatal(err)
@@ -1960,8 +2004,8 @@ func TestAudit6004MirrorScreeningInvariants(t *testing.T) {
 			t.Fatalf("revoked bot comment remained readable or bot=true: %+v", c)
 		}
 		var evBot int
-		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT bot FROM pr_events WHERE ext_id = 'ev-custom-bot'`).Scan(&evBot); err != nil || evBot != 0 {
-			t.Fatalf("revoked bot pr_events.bot = %d (%v), want 0", evBot, err)
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT bot FROM pr_events WHERE ext_id = 'ev-custom-bot'`).Scan(&evBot); err != nil || evBot != 1 {
+			t.Fatalf("revoked bot pr_events.bot = %d (%v), want 1", evBot, err)
 		}
 	})
 

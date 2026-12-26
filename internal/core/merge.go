@@ -215,10 +215,11 @@ func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string,
 			if !ok || author == "" {
 				continue
 			}
-			if s.isTrustedRelayedReviewBot(ctx, s.db.R, author) {
-				continue
+			isBot, berr := s.relayedPREventBotErr(ctx, s.db.R, nil, parsedSource, author, true)
+			if berr != nil {
+				return nil, berr
 			}
-			if agent, aerr := s.relayedAgentAccountErr(ctx, s.db.R, nil, parsedSource, author); aerr == nil && agent {
+			if isBot {
 				continue
 			}
 			who, source = author, parsedSource

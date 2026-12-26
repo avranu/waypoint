@@ -11,6 +11,11 @@ ALTER TABLE review_comments ADD COLUMN relayed_from TEXT NOT NULL DEFAULT '';
 -- Set on an item that was published and then quarantined: the drafts under it
 -- were never waiting on it, so releasing it publishes it alone.
 ALTER TABLE issues ADD COLUMN outside_quarantined INTEGER NOT NULL DEFAULT 0;
+-- Set on an issue explicitly approved from outside by a person (PublishIssue
+-- or ApproveOutside of an OutsideIssueEdit) and cleared whenever forge sync
+-- overwrites its title or description, so an earlier approval never exempts a
+-- later unapproved mirror overwrite.
+ALTER TABLE issues ADD COLUMN outside_approved INTEGER NOT NULL DEFAULT 0;
 -- Set on a forge comment explicitly approved from outside by a person, so
 -- per-comment approval survives mirror quarantine without leaking to other
 -- unapproved mirror comments on the same issue.

@@ -265,20 +265,10 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 			return err
 		}
 		reread = append(reread, revokedIDs...)
-		// Keep pr_events.bot in sync with the allowlist for attributed mirrored
-		// review events.
-		evArgs := append(append([]any{}, botArgs...), botArgs...)
-		// #nosec G202 -- botPlaceholders is fixed '?' placeholders only; values are bound
-		if _, err := t.ExecContext(ctx, `UPDATE pr_events
-			SET bot = CASE WHEN lower(relay_author) IN (`+botPlaceholders+`) THEN 1 ELSE 0 END
-			WHERE relay_author != '' AND relayed_from NOT IN ('', 'mirror')
-				AND EXISTS (
-					SELECT 1 FROM pull_requests p
-					JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
-					WHERE p.id = pr_events.pr_id
-						AND lower(pr_events.actor) = lower(g.mirror_account)
-				)
-				AND bot != CASE WHEN lower(relay_author) IN (`+botPlaceholders+`) THEN 1 ELSE 0 END`, evArgs...); err != nil {
+		// Keep pr_events.bot in sync with the canonical mirror bot classification
+		// (without turning unlisted bots or source-forge agent accounts into
+		// human reviewers when revoking an allowlist entry).
+		if err := s.syncMirrorPREventBots(ctx, t); err != nil {
 			return err
 		}
 		if len(reread) > 0 {
@@ -684,31 +674,127 @@ func relayHeaderOf(body string) (author, source string, ok bool) {
 	return parseStoredRelayHeader(body)
 }
 
+// relayedPREventBotErr reports whether a mirror-relayed PR activity event
+// counts as a bot event in pr_events / EvPRReview (not a human reviewer):
+//   - Headerless/unattributed mirror transport posts (!relayValid or empty
+//     author) are always bot=true (never a human reviewer).
+//   - Allowlisted relayed review bots are always bot=true.
+//   - Mapped source-forge Waypoint people (user_id IS NOT NULL) take
+//     precedence over login-name bot heuristics and are bot=false.
+//   - Unmapped bot logins (isBotLogin) and source-forge listed agent accounts
+//     (user_id IS NULL) are bot=true, matching native onPRActivity semantics so
+//     unlisted bots (e.g. dependabot[bot], renovate[bot],
+//     copilot-pull-request-reviewer[bot]) neither hold merges in
+//     changesRequestedBy nor record human approvals/reviews.
+//   - Unmapped non-bot human reviewers are bot=false (body is still blanked
+//     and comments held, while changes_requested holds merge fail-safely).
+func (s *Service) relayedPREventBotErr(ctx context.Context, q queryer, f *Forge, sourceKind, author string, relayValid bool) (bool, error) {
+	author = strings.TrimSpace(author)
+	if !relayValid || author == "" || sourceKind == "" || strings.EqualFold(sourceKind, "mirror") {
+		return true, nil
+	}
+	trustedBot, err := s.isTrustedRelayedReviewBotErr(ctx, q, author)
+	if err != nil {
+		return false, err
+	}
+	if trustedBot {
+		return true, nil
+	}
+	person, _, err := s.relayedPersonErr(ctx, q, f, sourceKind, author)
+	if err != nil {
+		return false, err
+	}
+	if person {
+		return false, nil
+	}
+	if isBotLogin(author) {
+		return true, nil
+	}
+	return s.relayedAgentAccountErr(ctx, q, f, sourceKind, author)
+}
+
+// syncMirrorPREventBots reconciles pr_events.bot for attributed mirror-account
+// events across all mirror forges using relayedPREventBotErr.
+func (s *Service) syncMirrorPREventBots(ctx context.Context, q queryer) error {
+	type evRow struct {
+		id          int64
+		forgeID     int64
+		mirror      string
+		relayAuthor string
+		relayedFrom string
+		bot         bool
+	}
+	rows, err := q.QueryContext(ctx, `SELECT e.id, p.forge_id, g.mirror_account, e.relay_author, e.relayed_from, e.bot
+		FROM pr_events e
+		JOIN pull_requests p ON p.id = e.pr_id
+		JOIN forges g ON g.id = p.forge_id AND g.mirror_account != ''
+		WHERE lower(e.actor) = lower(g.mirror_account)
+		  AND ((e.relay_author != '' AND e.relayed_from NOT IN ('', 'mirror'))
+		       OR (e.relayed_from = 'mirror' AND e.bot = 0))`)
+	if err != nil {
+		return err
+	}
+	var evs []evRow
+	for rows.Next() {
+		var r evRow
+		if err := rows.Scan(&r.id, &r.forgeID, &r.mirror, &r.relayAuthor, &r.relayedFrom, &r.bot); err != nil {
+			rows.Close()
+			return err
+		}
+		evs = append(evs, r)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range evs {
+		fMirror := &Forge{ID: r.forgeID, MirrorAccount: r.mirror}
+		relayValid := r.relayAuthor != "" && r.relayedFrom != "" && !strings.EqualFold(r.relayedFrom, "mirror")
+		wantBot, err := s.relayedPREventBotErr(ctx, q, fMirror, r.relayedFrom, r.relayAuthor, relayValid)
+		if err != nil {
+			return err
+		}
+		if wantBot != r.bot {
+			if _, err := q.ExecContext(ctx, `UPDATE pr_events SET bot = ? WHERE id = ?`, boolInt(wantBot), r.id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // backfillMirrorRelay recovers relay_author/relayed_from (and the pr_events
 // bot flag) for mirror rows recorded before WP-2705 stored them, parsing the
 // relay header out of the stored excerpt with the same parsers runtime
 // screening uses. Unattributed pr_events rows are tagged
-// relayed_from='mirror': transport only, never a reviewer. This is the one
-// implementation behind quarantineMirrorImports (a forge gaining a mirror
-// account) and RescreenMirrorImports (the 0416 upgrade); migration 0416
-// deliberately does not duplicate it in SQL, where header parsing over
-// excerpts diverged from runtime screening every round.
+// relayed_from='mirror' with bot=1: transport only, never a human reviewer.
+// Already-attributed mirror pr_events rows also have their bot flag reconciled
+// via relayedPREventBotErr. This is the one implementation behind
+// quarantineMirrorImports (a forge gaining a mirror account) and
+// ReconcileMirrorImports (the 0416 upgrade); migration 0416 deliberately does
+// not duplicate it in SQL, where header parsing over excerpts diverged from
+// runtime screening every round.
 func (s *Service) backfillMirrorRelay(ctx context.Context, q queryer, forgeID int64, account string) error {
+	fMirror := &Forge{ID: forgeID, MirrorAccount: account}
 	type eventRow struct {
-		id   int64
-		body string
+		id          int64
+		relayAuthor string
+		relayedFrom string
+		bot         bool
+		body        string
 	}
-	rows, err := q.QueryContext(ctx, `SELECT e.id, e.body FROM pr_events e
+	rows, err := q.QueryContext(ctx, `SELECT e.id, e.relay_author, e.relayed_from, e.bot, e.body FROM pr_events e
 		JOIN pull_requests pr ON pr.id = e.pr_id
-		WHERE pr.forge_id = ? AND lower(e.actor) = lower(?)
-		  AND e.relay_author = '' AND e.relayed_from IN ('', 'mirror')`, forgeID, account)
+		WHERE pr.forge_id = ? AND lower(e.actor) = lower(?)`, forgeID, account)
 	if err != nil {
 		return err
 	}
 	var events []eventRow
 	for rows.Next() {
 		var r eventRow
-		if err := rows.Scan(&r.id, &r.body); err != nil {
+		if err := rows.Scan(&r.id, &r.relayAuthor, &r.relayedFrom, &r.bot, &r.body); err != nil {
 			rows.Close()
 			return err
 		}
@@ -721,23 +807,34 @@ func (s *Service) backfillMirrorRelay(ctx context.Context, q queryer, forgeID in
 		return err
 	}
 	for _, r := range events {
-		author, source, ok := relayHeaderOf(r.body)
-		if !ok || author == "" {
-			if _, err := q.ExecContext(ctx, `UPDATE pr_events SET relayed_from = 'mirror' WHERE id = ?`, r.id); err != nil {
+		if r.relayAuthor == "" && (r.relayedFrom == "" || strings.EqualFold(r.relayedFrom, "mirror")) {
+			author, source, ok := relayHeaderOf(r.body)
+			if !ok || author == "" {
+				if r.relayedFrom != "mirror" || !r.bot {
+					if _, err := q.ExecContext(ctx, `UPDATE pr_events SET relayed_from = 'mirror', bot = 1 WHERE id = ?`, r.id); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			wantBot, err := s.relayedPREventBotErr(ctx, q, fMirror, source, author, true)
+			if err != nil {
+				return err
+			}
+			if _, err := q.ExecContext(ctx, `UPDATE pr_events SET relay_author = ?, relayed_from = ?, bot = ? WHERE id = ?`, author, source, boolInt(wantBot), r.id); err != nil {
 				return err
 			}
 			continue
 		}
-		bot := 0
-		trustedBot, err := s.isTrustedRelayedReviewBotErr(ctx, q, author)
+		relayValid := r.relayAuthor != "" && r.relayedFrom != "" && !strings.EqualFold(r.relayedFrom, "mirror")
+		wantBot, err := s.relayedPREventBotErr(ctx, q, fMirror, r.relayedFrom, r.relayAuthor, relayValid)
 		if err != nil {
 			return err
 		}
-		if trustedBot {
-			bot = 1
-		}
-		if _, err := q.ExecContext(ctx, `UPDATE pr_events SET relay_author = ?, relayed_from = ?, bot = ? WHERE id = ?`, author, source, bot, r.id); err != nil {
-			return err
+		if wantBot != r.bot {
+			if _, err := q.ExecContext(ctx, `UPDATE pr_events SET bot = ? WHERE id = ?`, boolInt(wantBot), r.id); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -989,7 +1086,7 @@ func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, acc
 		return res, err
 	}
 	for _, iss := range issues {
-		approved, err := s.hasApprovedOutsideIssue(ctx, t, iss.id)
+		approved, err := s.hasApprovedOutsideIssue(ctx, t, iss.id, account)
 		if err != nil {
 			return res, err
 		}
@@ -1015,7 +1112,7 @@ func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, acc
 			outsideBy = screen.Author
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE issues
-			SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?, outside_quarantined = 1,
+			SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?, outside_quarantined = 1, outside_approved = 0,
 			    text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
 			    reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END,
 			    updated_at = ?
@@ -1083,8 +1180,8 @@ func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, acc
 	crows, err := t.QueryContext(ctx, `SELECT c.id, c.issue_id, l.external_id, l.url, c.body, c.outside_approved, c.created_at, c.updated_at
 		FROM comments c
 		JOIN comment_links l ON l.comment_id = c.id AND l.origin = 1
-		WHERE l.forge_id = ? AND lower(c.external_author) = lower(?)
-		ORDER BY c.issue_id, c.id`, f.ID, account)
+		WHERE l.forge_id = ? AND (lower(c.external_author) = lower(?) OR lower(c.agent) = lower(?))
+		ORDER BY c.issue_id, c.id`, f.ID, account, forgeAgent)
 	if err != nil {
 		return res, err
 	}
@@ -1118,13 +1215,24 @@ func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, acc
 			}
 			continue
 		}
+		// On conflict with an existing pending or discarded OutsideCommentEdit
+		// row pointing at c.id, clear comment_id = NULL before deleting c from
+		// comments so outside_text.comment_id ON DELETE CASCADE does not drop
+		// the edit row or its discarded state. Rows still attributed to account
+		// are unwrapped from their own body in the heldRows pass below.
 		if _, err := t.ExecContext(ctx, `INSERT INTO outside_text(issue_id, forge_id, external_id, url, author, relayed_from, body, created_at, updated_at)
 			VALUES (?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(issue_id, forge_id, external_id) DO UPDATE SET
-			    author = excluded.author,
-			    relayed_from = excluded.relayed_from
-			WHERE outside_text.relayed_from IN ('', 'mirror') AND excluded.relayed_from NOT IN ('', 'mirror')`,
-			c.issueID, f.ID, c.extID, c.url, screen.Author, screen.SourceKind, c.body, c.createdAt, c.updatedAt); err != nil {
+			    comment_id = NULL,
+			    author = CASE
+			        WHEN outside_text.relayed_from IN ('', 'mirror') AND lower(outside_text.author) != lower(?)
+			             AND excluded.relayed_from NOT IN ('', 'mirror')
+			        THEN excluded.author ELSE outside_text.author END,
+			    relayed_from = CASE
+			        WHEN outside_text.relayed_from IN ('', 'mirror') AND lower(outside_text.author) != lower(?)
+			             AND excluded.relayed_from NOT IN ('', 'mirror')
+			        THEN excluded.relayed_from ELSE outside_text.relayed_from END`,
+			c.issueID, f.ID, c.extID, c.url, screen.Author, screen.SourceKind, c.body, c.createdAt, c.updatedAt, account, account); err != nil {
 			return res, err
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE events SET new_value = '' WHERE kind = 'issue.commented' AND json_extract(data, '$.comment_id') = ?`, c.id); err != nil {
@@ -1209,7 +1317,7 @@ func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, acc
 					return res, err
 				}
 			} else {
-				if err := s.addForgeComment(ctx, t, &fMirror, i, screen.Author, screen.Agent, h.externalID, h.url, h.body, h.createdAt, true); err != nil {
+				if _, err := s.addForgeComment(ctx, t, &fMirror, i, screen.Author, screen.Agent, h.externalID, h.url, h.body, h.createdAt, true); err != nil {
 					return res, err
 				}
 			}

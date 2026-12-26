@@ -318,7 +318,23 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 		if res.RelayValid {
 			row.relayAuthor = res.Author
 		}
-		bot = res.TrustedBot
+		switch {
+		case !res.RelayValid || res.TrustedBot:
+			bot = true
+		case res.Person:
+			bot = false
+		case isBotLogin(res.Author):
+			bot = true
+		default:
+			isRelayedAgent, rerr := s.relayedAgentAccountErr(ctx, s.db.R, f, res.SourceKind, res.Author)
+			if rerr != nil {
+				if readFault(rerr) {
+					s.log.WarnContext(ctx, "read whether relayed pull request reviewer is a forge agent account", "repo", repo, "number", a.number, "err", rerr)
+				}
+				isRelayedAgent = false
+			}
+			bot = isRelayedAgent
+		}
 		row.bot = bot
 		switch {
 		case res.Outside:
@@ -352,8 +368,12 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 		}
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: a.kind, Data: map[string]any{"pr_id": pr.ID}})
 		if a.kind != "commented" {
+			reviewer := cmp(row.relayAuthor, a.Author)
+			if isMirrorAccount(f, a.Author) {
+				reviewer = row.relayAuthor
+			}
 			t.emit(&Event{Kind: EvPRReview, ProjectID: projectID, New: a.kind, Data: prEventData(pr, map[string]any{
-				"pr": pr.ID, "sha": cmp(a.sha, pr.HeadSHA), "reviewer": cmp(row.relayAuthor, a.Author), "verdict": a.kind, "bot": bot})})
+				"pr": pr.ID, "sha": cmp(a.sha, pr.HeadSHA), "reviewer": reviewer, "verdict": a.kind, "bot": bot})})
 		}
 		return nil
 	})

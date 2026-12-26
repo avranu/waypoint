@@ -175,12 +175,14 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 				return nil
 			}
 			if outside {
-				var cur, extAuthor string
+				var cur, extAuthor, curAgent string
 				var outsideApproved bool
-				if err := t.QueryRowContext(ctx, `SELECT body, external_author, outside_approved FROM comments WHERE id = ?`, cid).Scan(&cur, &extAuthor, &outsideApproved); err != nil {
+				if err := t.QueryRowContext(ctx, `SELECT body, external_author, agent, outside_approved FROM comments WHERE id = ?`, cid).Scan(&cur, &extAuthor, &curAgent, &outsideApproved); err != nil {
 					return err
 				}
-				if f.MirrorAccount != "" && strings.EqualFold(extAuthor, f.MirrorAccount) && !outsideApproved {
+				if f.MirrorAccount != "" &&
+					(strings.EqualFold(extAuthor, f.MirrorAccount) || strings.EqualFold(curAgent, forgeLoginAgent(f.MirrorAccount))) &&
+					!outsideApproved {
 					// Previously laundered mirror-account comment imported
 					// before WP-2705 (never approved via ApproveOutside):
 					// move it out of comments into outside_text whether or
@@ -255,7 +257,8 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 				return err
 			}
 		}
-		return s.addForgeComment(ctx, t, f, i, author, agent, c.ID, c.URL, body, created, held)
+		_, err = s.addForgeComment(ctx, t, f, i, author, agent, c.ID, c.URL, body, created, held)
+		return err
 	})
 }
 
