@@ -224,11 +224,12 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 			return err
 		}
 		reread = append(reread, restoreIDs...)
-		// Immediately quarantine live review_comments from bots removed from
-		// the allowlist (unless person-approved or mapped as a source-forge
-		// person) by blanking and marking them gone; rereadReviewComments
-		// below fetches the exact raw forge text and holds it in outside_pr_text
-		// with its true body_hash (same invariant as 0079_outside_pulls.sql).
+		// Immediately quarantine live bot=1 review_comments from bots removed
+		// from the allowlist (unless mapped as a source-forge person) by
+		// blanking and marking them gone; rereadReviewComments below fetches
+		// the exact raw forge text and runs passOrHold (restoring unchanged
+		// person-approved text hash-exactly as bot=0, or re-holding any edit
+		// made while the bot was allowlisted).
 		now := s.nowMS()
 		revokeArgs := append([]any{now}, botArgs...)
 		// #nosec G202 -- botPlaceholders is fixed '?' placeholders only; values are bound
@@ -243,12 +244,6 @@ func (s *Service) SetTrustedRelayedReviewBots(ctx context.Context, actor *Actor,
 						AND lower(review_comments.author) = lower(g.mirror_account)
 				)
 				AND lower(relay_author) NOT IN (`+botPlaceholders+`)
-				AND NOT EXISTS (
-					SELECT 1 FROM outside_pr_text o
-					WHERE o.pr_id = review_comments.pr_id AND o.state = 'approved' AND o.external_id != ''
-						AND (o.external_id = review_comments.ext_id
-							OR (review_comments.kind = 'relayed' AND review_comments.ext_id LIKE o.external_id || '.%'))
-				)
 				AND NOT (
 					relayed_from NOT IN ('', 'mirror')
 					AND EXISTS (

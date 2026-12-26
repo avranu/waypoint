@@ -363,7 +363,11 @@ func (s *Service) addForgeComment(ctx context.Context, t *tx, f *Forge, i *Issue
 // hasApprovedOutsideIssue reports whether this issue's current text was
 // explicitly approved from outside by a person (via PublishIssue or
 // ApproveOutside of an OutsideIssueEdit) and has not since been overwritten by
-// the mirror account.
+// the mirror account. Only text_agent (not reporter_agent) tracks edits to the
+// current text: reporter_agent is set only on creation and never overwritten
+// by applyPatch, while a legacy pre-approval mirror reporter_agent must not
+// re-quarantine an explicitly approved (outside_approved=1, text_agent=”)
+// issue.
 func (s *Service) hasApprovedOutsideIssue(ctx context.Context, q queryer, issueID int64, mirrorAccount string) (bool, error) {
 	var approved bool
 	var textAgent string
@@ -578,9 +582,11 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 		case OutsideIssueEdit:
 			if !quiet && by.ID() != 0 {
 				if f.MirrorAccount != "" {
+					mirrorAgent := forgeLoginAgent(f.MirrorAccount)
 					if _, err := t.ExecContext(ctx, `UPDATE issues SET outside_approved = 1,
-						text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END
-						WHERE id = ?`, forgeLoginAgent(f.MirrorAccount), i.ID); err != nil {
+						text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
+						reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END
+						WHERE id = ?`, mirrorAgent, mirrorAgent, i.ID); err != nil {
 						return err
 					}
 				} else {

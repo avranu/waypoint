@@ -1097,23 +1097,33 @@ func (s *Service) codeRabbitQuotaLocked(ctx context.Context, forgeID int64) (cod
 }
 
 // codeRabbitReviewedExpr returns a SQL predicate (binding mirrorAccount twice)
-// that holds iff CodeRabbit has actually reviewed pull request alias (either
-// via review_comments, a direct pull_request_review event, or a relayed review
+// that holds iff CodeRabbit (exact login "coderabbitai[bot]", never bare
+// "coderabbitai") has actually reviewed pull request alias (either via
+// review_comments, a direct pull_request_review event, or a relayed review
 // from the forge's mirror account). Plain status/rate-limit comments do not
 // match.
 func codeRabbitReviewedExpr(alias string) string {
+	return codeRabbitReviewedPred(alias, false)
+}
+
+func codeRabbitReviewedPred(alias string, since bool) string {
+	rcSince, peSince := "", ""
+	if since {
+		rcSince = " AND rc.created_at > ?"
+		peSince = " AND pe.created_at > ?"
+	}
 	return `(
 		EXISTS (
 			SELECT 1 FROM review_comments rc
-			WHERE rc.pr_id = ` + alias + `.id
-			  AND (lower(rc.author) IN ('coderabbitai','coderabbitai[bot]')
-			       OR lower(rc.relay_author) IN ('coderabbitai','coderabbitai[bot]'))
+			WHERE rc.pr_id = ` + alias + `.id` + rcSince + `
+			  AND (lower(rc.author) = 'coderabbitai[bot]'
+			       OR lower(rc.relay_author) = 'coderabbitai[bot]')
 		)
 		OR EXISTS (
 			SELECT 1 FROM pr_events pe
-			WHERE pe.pr_id = ` + alias + `.id
+			WHERE pe.pr_id = ` + alias + `.id` + peSince + `
 			  AND (
-			      (lower(pe.actor) IN ('coderabbitai','coderabbitai[bot]')
+			      (lower(pe.actor) = 'coderabbitai[bot]'
 			       AND pe.relayed_from = ''
 			       AND pe.kind IN ('reviewed','approved','changes_requested'))
 			      OR (lower(pe.relay_author) = 'coderabbitai[bot]'
@@ -1122,10 +1132,7 @@ func codeRabbitReviewedExpr(alias string) string {
 			      OR (? != '' AND lower(pe.actor) = lower(?)
 			          AND (lower(pe.body) LIKE '**coderabbitai[bot]** reviewed on %'
 			               OR lower(pe.body) LIKE '**coderabbitai[bot]** approved on %'
-			               OR lower(pe.body) LIKE '**coderabbitai[bot]** requested changes on %'
-			               OR lower(pe.body) LIKE '**coderabbitai** reviewed on %'
-			               OR lower(pe.body) LIKE '**coderabbitai** approved on %'
-			               OR lower(pe.body) LIKE '**coderabbitai** requested changes on %'))
+			               OR lower(pe.body) LIKE '**coderabbitai[bot]** requested changes on %'))
 			  )
 		)
 	)`
@@ -1156,33 +1163,9 @@ func (s *Service) codeRabbitPRReviewedTx(ctx context.Context, q queryer, mirrorA
 // stamps an earlier ask that already got reviewed).
 func (s *Service) codeRabbitPRReviewedSince(ctx context.Context, q queryer, mirrorAccount string, prID, sinceMS int64) (bool, error) {
 	var n int
-	err := q.QueryRowContext(ctx, `SELECT count(*) FROM pull_requests p WHERE p.id = ? AND (
-		EXISTS (
-			SELECT 1 FROM review_comments rc
-			WHERE rc.pr_id = p.id AND rc.created_at > ?
-			  AND (lower(rc.author) IN ('coderabbitai','coderabbitai[bot]')
-			       OR lower(rc.relay_author) IN ('coderabbitai','coderabbitai[bot]'))
-		)
-		OR EXISTS (
-			SELECT 1 FROM pr_events pe
-			WHERE pe.pr_id = p.id AND pe.created_at > ?
-			  AND (
-			      (lower(pe.actor) IN ('coderabbitai','coderabbitai[bot]')
-			       AND pe.relayed_from = ''
-			       AND pe.kind IN ('reviewed','approved','changes_requested'))
-			      OR (lower(pe.relay_author) = 'coderabbitai[bot]'
-			          AND pe.relayed_from NOT IN ('', 'mirror')
-			          AND pe.kind IN ('reviewed','approved','changes_requested'))
-			      OR (? != '' AND lower(pe.actor) = lower(?)
-			          AND (lower(pe.body) LIKE '**coderabbitai[bot]** reviewed on %'
-			               OR lower(pe.body) LIKE '**coderabbitai[bot]** approved on %'
-			               OR lower(pe.body) LIKE '**coderabbitai[bot]** requested changes on %'
-			               OR lower(pe.body) LIKE '**coderabbitai** reviewed on %'
-			               OR lower(pe.body) LIKE '**coderabbitai** approved on %'
-			               OR lower(pe.body) LIKE '**coderabbitai** requested changes on %'))
-			  )
-		)
-	)`, prID, sinceMS, sinceMS, mirrorAccount, mirrorAccount).Scan(&n)
+	// #nosec G202 -- fixed helper predicate; all values bound
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM pull_requests p WHERE p.id = ? AND `+codeRabbitReviewedPred("p", true),
+		prID, sinceMS, sinceMS, mirrorAccount, mirrorAccount).Scan(&n)
 	return n > 0, err
 }
 

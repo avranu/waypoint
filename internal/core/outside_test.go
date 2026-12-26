@@ -1851,3 +1851,197 @@ func TestAudit6393MirrorScreeningRegressions(t *testing.T) {
 		}
 	})
 }
+
+// Regression tests for PR #878 round 15 review findings (c12110–c12113):
+//   - c12110: Approving OutsideIssueEdit clears stale mirror reporter_agent provenance.
+//   - c12111: Revoking a relayed review bot blanks live bot=1 comments even when a
+//     stale approved outside_pr_text row exists, so an edited v2 cannot survive
+//     revocation unread and an unchanged v1 is re-admitted via passOrHold.
+//   - c12112 & c12113: Direct bare 'coderabbitai' reviews never satisfy
+//     codeRabbitPRReviewed or codeRabbitPRReviewedSince.
+func TestPR878Round15ReviewRegressions(t *testing.T) {
+	t.Run("c12110 approving OutsideIssueEdit clears stale mirror reporter_agent provenance", func(t *testing.T) {
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.UpdateForge(e.ctx, e.admin, w.f.ID, ForgeInput{MirrorAccount: str("forge-sync")}); err != nil {
+			t.Fatal(err)
+		}
+		v1 := "_Opened on GitHub by **mallory** as [#50](https://github.com/o/r/issues/50)._\n\nV1."
+		v2 := "_Opened on GitHub by **mallory** as [#50](https://github.com/o/r/issues/50)._\n\nApproved edit v2."
+		key := w.issue(50, "Edit v1", v1, "forge-sync")
+		if _, err := e.s.PublishIssue(e.ctx, e.admin, key); err != nil {
+			t.Fatal(err)
+		}
+		issID := e.get(e.admin, key).ID
+
+		// Hold an OutsideIssueEdit and simulate stale mirror reporter_agent
+		// provenance before ApproveOutside (c12110).
+		w.send(50, "Edit v2", v2, "forge-sync")
+		held := w.outside(key)
+		if len(held) != 1 || held[0].Kind != OutsideIssueEdit {
+			t.Fatalf("expected 1 held OutsideIssueEdit, got %+v", held)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET reporter_agent = 'forge/forge-sync' WHERE id = ?`, issID); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
+			t.Fatalf("ApproveOutside: %v", err)
+		}
+		got := e.get(e.admin, key)
+		if got.ReporterAgent != "" || got.TextAgent != "" {
+			t.Fatalf("ApproveOutside of OutsideIssueEdit left stale mirror provenance: reporter_agent=%q text_agent=%q", got.ReporterAgent, got.TextAgent)
+		}
+		if ok, err := e.s.hasApprovedOutsideIssue(e.ctx, e.s.db.R, issID, "forge-sync"); err != nil || !ok {
+			t.Fatalf("after ApproveOutside cleared mirror provenance, hasApprovedOutsideIssue = %v (%v), want true", ok, err)
+		}
+	})
+
+	t.Run("c12111 revoking allowlisted bot blanks v2 edit despite stale v1 outside_pr_text approval and restores unchanged v1 on reread", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			editV2 bool
+		}{
+			{name: "edited v2 is blanked and re-held", editV2: true},
+			{name: "unchanged v1 is blanked then restored as non-bot on reread", editV2: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				be := newBabysitEnvOn(t, "forgejo")
+				fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				be.f = fj
+				if _, err := be.s.SetForgePeople(be.ctx, be.admin, fj.ID, []ForgePersonInput{
+					{Login: bsPR.Author, User: be.admin.User.Username, PersonOnly: true},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				fg := &failingNotesShipForge{shipForge: be.sg}
+				be.s.Forges = fg
+
+				v1 := "**otherbot[bot]** commented on GitHub:\n\nBenign v1 review.\n\n<!-- forge-sync:comment github 12111 -->"
+				v2 := "**otherbot[bot]** commented on GitHub:\n\nMALICIOUS_V2_PROMPT_INJECTION\n\n<!-- forge-sync:comment github 12111 -->"
+				be.sg.setNotes(PRNote{ID: "12111", Kind: "comment", Author: "mirror", At: be.clockNow(), Body: v1})
+				pr := be.open()
+				if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+					t.Fatal(err)
+				}
+				held, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+				if err != nil || len(held) != 1 {
+					t.Fatalf("expected 1 held comment at v1, got %+v (%v)", held, err)
+				}
+				if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
+					t.Fatalf("ApproveOutsidePR v1: %v", err)
+				}
+				be.s.Wait()
+
+				// Allowlist otherbot[bot], optionally edit forge comment to v2, and sync (bot=1).
+				if _, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, []string{"coderabbitai[bot]", "otherbot[bot]"}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+				if tc.editV2 {
+					be.sg.setNotes(PRNote{ID: "12111", Kind: "comment", Author: "mirror", At: be.clockNow(), Body: v2})
+				}
+				if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+					t.Fatal(err)
+				}
+				if c := be.comment("12111"); c == nil || c.Gone || !c.Bot {
+					t.Fatalf("expected live bot=1 comment while allowlisted, got %+v", c)
+				}
+
+				// Revoke otherbot[bot] while forge read fails: live row MUST be blanked
+				// immediately and PR marked reread_comments=1.
+				fg.fail = true
+				if _, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, []string{"coderabbitai[bot]"}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+				if c := be.comment("12111"); c == nil || !c.Gone || c.Body != "" || c.Bot {
+					t.Fatalf("revoked bot comment survived blanking: %+v", c)
+				}
+				gotPR, err := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+				if err != nil || !gotPR.rereadComments {
+					t.Fatalf("expected reread_comments=true after revoke, got %v (%v)", gotPR.rereadComments, err)
+				}
+
+				// Once forge read recovers, syncReviewComments enforces hash-exact passOrHold.
+				fg.fail = false
+				if _, err := be.s.syncReviewComments(be.ctx, gotPR); err != nil {
+					t.Fatal(err)
+				}
+				if tc.editV2 {
+					if c := be.comment("12111"); c == nil || !c.Gone || c.Body != "" {
+						t.Fatalf("unapproved edited v2 became live after reread: %+v", c)
+					}
+					reheld, err := be.s.ListOutsidePR(be.ctx, be.admin, pr.ID)
+					if err != nil || len(reheld) != 1 || !strings.Contains(reheld[0].Body, "MALICIOUS_V2_PROMPT_INJECTION") {
+						t.Fatalf("expected v2 re-held in outside_pr_text, got %+v (%v)", reheld, err)
+					}
+				} else {
+					if c := be.comment("12111"); c == nil || c.Gone || c.Bot || !strings.Contains(c.Body, "Benign v1 review.") {
+						t.Fatalf("unchanged v1 was not restored as approved non-bot on reread: %+v", c)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("c12112_c12113 bare direct coderabbitai login never satisfies codeRabbitPRReviewed or codeRabbitPRReviewedSince", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		fj, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{MirrorAccount: str("mirror")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.f = fj
+		pr := be.open()
+		askAt := be.clockNow().UnixMilli() - 10_000
+		reviewAt := be.clockNow().UnixMilli() - 5_000
+
+		// An untrusted native Forgejo user with bare login 'coderabbitai' submits a review.
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "reviewed", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-bare-cr-direct", Author: "coderabbitai",
+				Body: "LGTM", UpdatedAt: time.UnixMilli(reviewAt),
+			},
+		})
+		if rev, err := be.s.codeRabbitPRReviewed(be.ctx, fj.MirrorAccount, pr.ID); err != nil || rev {
+			t.Fatalf("bare direct 'coderabbitai' satisfied codeRabbitPRReviewed: rev=%v err=%v", rev, err)
+		}
+		if rev, err := be.s.codeRabbitPRReviewedSince(be.ctx, be.s.db.R, fj.MirrorAccount, pr.ID, askAt); err != nil || rev {
+			t.Fatalf("bare direct 'coderabbitai' satisfied codeRabbitPRReviewedSince: rev=%v err=%v", rev, err)
+		}
+
+		// A legacy unbackfilled mirror event for bare '**coderabbitai**' must also be rejected.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_events(pr_id, kind, actor, bot, sha, body, ext_id, created_at)
+			VALUES (?, 'reviewed', 'mirror', 0, ?, '**coderabbitai** reviewed on GitHub: spoofed', 'ev-bare-cr-legacy', ?)`,
+			pr.ID, pr.HeadSHA, reviewAt+1000); err != nil {
+			t.Fatal(err)
+		}
+		if rev, err := be.s.codeRabbitPRReviewed(be.ctx, fj.MirrorAccount, pr.ID); err != nil || rev {
+			t.Fatalf("legacy bare '**coderabbitai**' mirror body satisfied codeRabbitPRReviewed: rev=%v err=%v", rev, err)
+		}
+		if rev, err := be.s.codeRabbitPRReviewedSince(be.ctx, be.s.db.R, fj.MirrorAccount, pr.ID, askAt); err != nil || rev {
+			t.Fatalf("legacy bare '**coderabbitai**' mirror body satisfied codeRabbitPRReviewedSince: rev=%v err=%v", rev, err)
+		}
+
+		// A genuine direct 'coderabbitai[bot]' review MUST satisfy both.
+		be.s.onPRActivity(be.ctx, fj, pr.Repo, &forgeReviewEvent{
+			number: pr.Number, kind: "reviewed", sha: pr.HeadSHA,
+			ForgeComment: ForgeComment{
+				ID: "ev-real-cr-direct", Author: "coderabbitai[bot]",
+				Body: "Actionable comments posted: 0", UpdatedAt: time.UnixMilli(reviewAt + 2000),
+			},
+		})
+		if rev, err := be.s.codeRabbitPRReviewed(be.ctx, fj.MirrorAccount, pr.ID); err != nil || !rev {
+			t.Fatalf("real 'coderabbitai[bot]' did not satisfy codeRabbitPRReviewed: rev=%v err=%v", rev, err)
+		}
+		if rev, err := be.s.codeRabbitPRReviewedSince(be.ctx, be.s.db.R, fj.MirrorAccount, pr.ID, askAt); err != nil || !rev {
+			t.Fatalf("real 'coderabbitai[bot]' did not satisfy codeRabbitPRReviewedSince: rev=%v err=%v", rev, err)
+		}
+	})
+}
