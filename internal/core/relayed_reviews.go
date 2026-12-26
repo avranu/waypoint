@@ -327,10 +327,18 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 		}
 		return one
 	}
+	return splitRelayedReviewParts(n.ID, n.Kind, r, bot)
+}
+
+// splitRelayedReviewParts splits a parsed mirrored review into its optional
+// head note and per-line relayed children. Shared by notePartsFor and
+// splitApprovedRelayParts so approval checks match the exact deterministic
+// extID and body that notePartsFor emits (WP-2710, audit 5796.5).
+func splitRelayedReviewParts(noteID, noteKind string, r relayed, bot bool) []notePart {
 	head, lines := splitRelayLines(r.text)
 	var out []notePart
 	if !statusOnly(head, len(lines)) {
-		out = append(out, notePart{kind: n.Kind, extID: n.ID, body: r.header + "\n\n" + head, bot: bot, relayAuthor: r.author})
+		out = append(out, notePart{kind: noteKind, extID: noteID, body: r.header + "\n\n" + head, bot: bot, relayAuthor: r.author})
 	}
 	places, seen, seenFinding := map[string]int{}, map[string]int{}, map[string]bool{}
 	for _, l := range lines {
@@ -345,7 +353,7 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 		lines[i].text = rest
 	}
 	for _, l := range lines {
-		id := relayedID(n.ID, l.place)
+		id := relayedID(noteID, l.place)
 		if places[l.place] > 1 {
 			sum := sha256.Sum256([]byte(l.text))
 			id += "-" + hex.EncodeToString(sum[:4])
@@ -357,6 +365,17 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 			body: "**" + r.author + "** " + r.verb + " on " + l.place + ":\n\n" + l.text})
 	}
 	return out
+}
+
+// splitApprovedRelayParts returns the exact noteParts produced by splitting an
+// approved mirrored review stored in outside_pr_text, or nil when approvedBody
+// is not a splittable mirrored review (WP-2710, audit 5796.5).
+func splitApprovedRelayParts(noteID, noteKind, approvedBody string) []notePart {
+	r, ok := parseRelay(approvedBody)
+	if !ok || r.markKind != "review" || (r.verb != "reviewed" && r.verb != "requested changes") {
+		return nil
+	}
+	return splitRelayedReviewParts(noteID, noteKind, r, true)
 }
 
 // cutInPacket says whether the work packet shows only the start of a

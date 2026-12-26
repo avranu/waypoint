@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -25,6 +26,15 @@ type jevScript struct {
 type scoringLLM struct {
 	*scriptLLM
 	*jevScript
+}
+
+// Complete answers the relayed-text safety screen "nothing flagged" (WP-2710)
+// and leaves every other request to the script.
+func (l *scoringLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
+	if isScreenPrompt(system, prompt) {
+		return json.RawMessage(`{"flags":[],"reason":""}`), "opencode/big-pickle", nil
+	}
+	return l.scriptLLM.Complete(ctx, p, model, system, prompt, schema)
 }
 
 type gatewayScoringLLM struct {

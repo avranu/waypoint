@@ -50,6 +50,7 @@ func (e *env) serve(a *Actor, key string, goal int64) *Link {
 // Goals and the trace from work to them (WP-382, WP-ADR50).
 func TestGoalTraces(t *testing.T) {
 	e := newEnv(t)
+	e.s.AllowUnconfiguredSafetyClear = true // tests goal/risk tracing without configuring an AI screen model
 	p := e.project(e.admin, "Alpha", "")
 	agent := *e.admin
 	agent.Agent = "anthropic/claude-opus-5-5"

@@ -664,6 +664,7 @@ func TestConditionalAndCompressed(t *testing.T) {
 
 func TestAgentAPIAndDeviceLogin(t *testing.T) {
 	ts, svc := setup(t)
+	svc.AllowUnconfiguredSafetyClear = true // tests device login and agent workflow without an AI screen model
 	ctx := context.Background()
 	u, _ := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{Username: "robin", Email: "j@example.com", Password: "correct horse battery", IsAdmin: true})
 	name := "Agents"

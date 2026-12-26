@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // wp pr wait's exit codes (WP-ADR2 §1).
@@ -108,7 +110,7 @@ func (l *prLogs) text(full bool) string {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		head := "== " + c.Name
+		head := "== " + kernel.Untrusted(c.Name)
 		if c.State != "failed" {
 			head += " (" + c.State + ")"
 		}
@@ -123,24 +125,26 @@ func (l *prLogs) text(full bool) string {
 			if c.Cut {
 				more = ", more failures cut"
 			}
-			head += fmt.Sprintf("  [%d of %d lines%s; wp pr log %d --check %q --full for all]", c.Shown, c.Lines, more, l.Number, c.Name)
+			head += fmt.Sprintf("  [%d of %d lines%s; wp pr log %d --check %q --full for all]", c.Shown, c.Lines, more, l.Number, kernel.Untrusted(c.Name))
 		}
 		b.WriteString(head + "\n")
 		if c.Error != "" {
-			b.WriteString("(" + c.Error + ")\n")
+			b.WriteString("(<untrusted>" + kernel.Untrusted(c.Error) + "</untrusted>)\n")
 		}
 		if f := c.Fault; f != nil {
 			on := ""
 			if f.Runner != "" {
-				on = " (" + f.Runner + ")"
+				on = " (<untrusted>" + kernel.Untrusted(f.Runner) + "</untrusted>)"
 			}
 			if f.Kind == "time_limit" {
-				fmt.Fprintf(&b, "(%s%s. Waypoint re-runs it automatically before escalating; if it keeps happening, raise the workflow's timeout-minutes or make the job faster.)\n", f.What, on)
+				fmt.Fprintf(&b, "(<untrusted>%s</untrusted>%s. Waypoint re-runs it automatically before escalating; if it keeps happening, raise the workflow's timeout-minutes or make the job faster.)\n", kernel.Untrusted(f.What), on)
 			} else {
-				fmt.Fprintf(&b, "(failed on its runner: %s%s. A CI runner problem, not the code; Waypoint re-runs the job itself, don't push to re-run it.)\n", f.What, on)
+				fmt.Fprintf(&b, "(failed on its runner: <untrusted>%s</untrusted>%s. A CI runner problem, not the code; Waypoint re-runs the job itself, don't push to re-run it.)\n", kernel.Untrusted(f.What), on)
 			}
 		}
-		b.WriteString(c.Excerpt + c.Log)
+		if fenced := kernel.UntrustedBlock(c.Excerpt + c.Log); fenced != "" {
+			b.WriteString(fenced + "\n")
+		}
 	}
 	return b.String()
 }
@@ -221,7 +225,7 @@ func cmdPRWait(c *cli, args []string) error {
 			return false, err
 		}
 		if w == nil && next.Verdict == "waiting" && *timeout > 0 && !*quiet {
-			_, _ = fmt.Fprintf(c.err, "Waiting for %s (%s)…\n", next.at(), next.Why)
+			_, _ = fmt.Fprintf(c.err, "Waiting for %s (<untrusted>%s</untrusted>)…\n", next.at(), kernel.Untrusted(next.Why))
 		}
 		w, raw = next, nraw
 		return w.Verdict != "waiting", nil
@@ -303,7 +307,7 @@ func (c *cli) waitVerdict(w *prWaitResult, raw []byte, merge bool, timeout time.
 		if !merge {
 			line := "ready " + w.at()
 			if w.ArmedNote != "" {
-				line += " (merge when ready tried: " + w.ArmedNote + ")"
+				line += " (merge when ready tried: <untrusted>" + kernel.Untrusted(w.ArmedNote) + "</untrusted>)"
 			}
 			lines = append(lines, line)
 			break
@@ -335,7 +339,7 @@ func (c *cli) waitVerdict(w *prWaitResult, raw []byte, merge bool, timeout time.
 			code = waitExitBlocked
 		}
 	case "failed":
-		lines = append(lines, fmt.Sprintf("failed %s: %s", w.at(), w.Why))
+		lines = append(lines, fmt.Sprintf("failed %s: <untrusted>%s</untrusted>", w.at(), kernel.Untrusted(w.Why)))
 		code = waitExitFailed
 		if lraw, logs, err := c.prLogs(w.ID, "", false); err == nil {
 			out["logs"] = lraw
@@ -346,16 +350,16 @@ func (c *cli) waitVerdict(w *prWaitResult, raw []byte, merge bool, timeout time.
 			lines = append(lines, "(no logs: "+err.Error()+")")
 		}
 	case "conflict":
-		lines = append(lines, fmt.Sprintf("conflict %s: %s", w.at(), w.Why))
+		lines = append(lines, fmt.Sprintf("conflict %s: <untrusted>%s</untrusted>", w.at(), kernel.Untrusted(w.Why)))
 		code = waitExitConflict
 	case "blocked":
-		lines = append(lines, fmt.Sprintf("blocked %s: %s", w.at(), w.Why))
+		lines = append(lines, fmt.Sprintf("blocked %s: <untrusted>%s</untrusted>", w.at(), kernel.Untrusted(w.Why)))
 		code = waitExitBlocked
 	case "closed":
 		lines = append(lines, fmt.Sprintf("closed %s#%d without merging", w.Repo, w.Number))
 		code = waitExitClosed
 	default:
-		lines = append(lines, fmt.Sprintf("timed out after %s: %s: %s", timeout, w.at(), cmpStr(w.Why, "still waiting")))
+		lines = append(lines, fmt.Sprintf("timed out after %s: %s: <untrusted>%s</untrusted>", timeout, w.at(), kernel.Untrusted(cmpStr(w.Why, "still waiting"))))
 		code = waitExitTimeout
 	}
 	all, _ := json.Marshal(out)

@@ -571,8 +571,9 @@ func TestAuditFixTaskTemplateEdgeCases(t *testing.T) {
 		t.Fatalf("expected nil templateScreen for non-plain repo, got %+v", badRepoTS)
 	}
 
-	// 4. Rules-only mode (no AI configured): clean audit fix task clears while
-	// dangerous command in finding still holds.
+	// 4. No AI configured (fail-closed, WP-2710): hybrid templates with
+	// unreviewed untrusted parts hold when no safety screen model is configured;
+	// dangerous commands still surface specific rule hits.
 	aeRules := newEnv(t)
 	rulesProj := aeRules.project(aeRules.admin, "Rules", "")
 	aeRules.s.cfg.BaseURL = "https://tracker.example.net"
@@ -594,8 +595,8 @@ func TestAuditFixTaskTemplateEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	aeRules.s.bg.Wait()
-	if got := aeRules.get(aeRules.admin, rulesClean.Key); got.Safety == nil || got.Safety.Verdict != SafetyClear {
-		t.Fatalf("rules-only clean hybrid template safety = %+v, want clear", got.Safety)
+	if got := aeRules.get(aeRules.admin, rulesClean.Key); got.Safety == nil || got.Safety.Verdict != SafetyHold {
+		t.Fatalf("unconfigured hybrid template safety = %+v, want hold (fail closed)", got.Safety)
 	}
 
 	badSpecTitle, badSpecDesc, badSpecTS := auditFixTaskSpec(&CodeAudit{

@@ -53,6 +53,7 @@ model = "haiku"
 
 func TestFanoutRunsPackagesAsTaskSessions(t *testing.T) {
 	s := newSessionEnv(t)
+	s.svc.AllowUnconfiguredSafetyClear = true // tests CLI fanout orchestration without configuring an AI screen model
 	s.asAgent()
 	t.Setenv("CLAUDECODE", "")
 	t.Setenv("WP_TASK", "")

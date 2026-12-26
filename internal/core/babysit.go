@@ -2488,6 +2488,8 @@ func (s *Service) commentWork(ctx context.Context, pr *PullRequest, b *Babysit, 
 		case rc.Dealt, elsewhere[rc.Ref]:
 		case rc.Verdict == VerdictNeedsPerson:
 			person = append(person, rc.Ref)
+		case s.botHeld(ctx, pr.ID, rc):
+			person = append(person, rc.Ref)
 		case minor[rc.Ref]:
 			late = append(late, rc.Ref)
 		default:

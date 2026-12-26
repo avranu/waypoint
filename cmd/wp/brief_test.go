@@ -820,7 +820,7 @@ func TestFormatNitpickSectionDropsExcessAndAvoidsOrphanHeader(t *testing.T) {
 	if !utf8.ValidString(wideOut) {
 		t.Fatalf("a clipped multi-byte title is not valid UTF-8:\n%q", wideOut)
 	}
-	if want := fmt.Sprintf("bot wrote %q\n", strings.Repeat("é日", 60)); !strings.HasSuffix(wideOut, want) {
+	if want := fmt.Sprintf("bot wrote <untrusted>%q</untrusted>\n", strings.Repeat("é日", 60)); !strings.HasSuffix(wideOut, want) {
 		t.Fatalf("expected the title cut to 120 runes:\n%s", wideOut)
 	}
 

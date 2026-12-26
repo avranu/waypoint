@@ -453,9 +453,15 @@ func (s *Service) RefreshPullRequests(ctx context.Context) {
 		hooked := s.hookDelivers(ctx, f.ID, x.repo)
 		for _, fp := range prs {
 			if !hooked && (fp.State == "open" || fp.State == "draft") {
-				s.onForgePull(ctx, f, x.repo, fp)
+				if err := s.onForgePull(ctx, f, x.repo, fp); err != nil {
+					continue
+				}
 			} else if err := s.refreshPR(ctx, f, x.repo, fp); err != nil {
 				s.log.WarnContext(ctx, "refresh pull request", "repo", x.repo, "number", fp.Number, "err", err)
+				continue
+			}
+			if fp.botSkippedText {
+				continue
 			}
 			s.refreshPRMentions(ctx, f, x.repo, fp)
 		}
@@ -512,8 +518,7 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 	settled := fp.State == "closed" || fp.State == "merged"
 	switch {
 	case old != nil && old.HeadSHA == "" && !settled && fp.HeadSHA != "":
-		s.onForgePull(ctx, f, repo, fp)
-		return nil
+		return s.onForgePull(ctx, f, repo, fp)
 	case old == nil && !settled:
 		c := *fp
 		c.HeadSHA = ""
@@ -523,22 +528,41 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 		_, err = s.recordPR(ctx, f, repo, fp, false)
 		return err
 	}
-	// An already-approved outside PR whose title or description changed (missed
-	// edit webhook) must be re-screened through recordPR rather than overwriting
-	// pull_requests.title. Only re-screen when the approved title/body actually
-	// changed, and only return early if it became held (so approved PRs still
-	// run autoArm, maybeAutoMerge, and scheduleMergeRecheck below).
-	if !settled && !old.Outside && s.prVoice(ctx, f).authorOutside(ctx, s.db.R, cmp(fp.Author, old.forgeAuthor), old.Author) {
+	// An already-approved outside PR or a dependency-bot PR whose title or
+	// description changed (missed edit webhook) must be re-screened through
+	// recordPR rather than overwriting pull_requests.title — even after the PR
+	// is closed or merged (audit 5903.3, 5919.3). Only re-screen when the
+	// title/body changed or fails screening, and return early if screening
+	// errored, held the PR, or the PR is already settled (so open clean/approved
+	// PRs still run autoArm, maybeAutoMerge, and scheduleMergeRecheck below).
+	outsideAuthor := s.prVoice(ctx, f).authorOutside(ctx, s.db.R, cmp(fp.Author, old.forgeAuthor), old.Author)
+	depBot := isDependencyBotPR(old, fp)
+	if !old.Outside && (outsideAuthor || depBot) {
 		changed := excerpt(stripWIP(fp.Title), 300) != old.Title
 		if !changed && fp.Body != "" {
 			var okHash string
-			if qerr := s.db.R.QueryRowContext(ctx, `SELECT body_hash FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'approved'`, old.ID).Scan(&okHash); qerr != nil || okHash != textHash(fp.Body) {
+			qerr := s.db.R.QueryRowContext(ctx, `SELECT body_hash FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'approved'`, old.ID).Scan(&okHash)
+			approvedMatch := qerr == nil && okHash == textHash(fp.Body)
+			switch {
+			case approvedMatch:
+			case outsideAuthor:
 				changed = true
+			case depBot:
+				// Clean dependency-bot PRs have no outside_pr_text row; screen
+				// the listed text (cached by hash) so a missed body edit is
+				// caught without redundant DB writes when unchanged.
+				reasons, transient := s.botTextScreen(ctx, fp.Title+"\n\n"+fp.Body)
+				if transient {
+					return fmt.Errorf("screen dependency-bot pull request %s#%d: %s", repo, fp.Number, strings.Join(reasons, "; "))
+				}
+				if len(reasons) > 0 {
+					changed = true
+				}
 			}
 		}
 		if changed {
 			pr, rerr := s.recordPR(ctx, f, repo, fp, false)
-			if rerr != nil || pr.Outside {
+			if rerr != nil || pr.Outside || settled {
 				return rerr
 			}
 		}
