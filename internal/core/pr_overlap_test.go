@@ -3014,17 +3014,20 @@ func TestPROverlapBaseRefChangeTriggersImmediateDetection(t *testing.T) {
 }
 
 // WP-2883: When PR overlap reconciliation selects an opencode runner, it must
-// explicitly request openllms/free rather than an empty model string so runners
-// never silently fall back to personal paid opencode-go quota.
+// require FeatureOpenLLMs (skipping plain opencode runners in favor of other
+// ready CLIs) and explicitly request openllms/free rather than an empty model
+// string so runners never silently fall back to personal paid opencode-go quota.
 func TestPROverlapReconcileOpencodeFallbackUsesOpenLLMsFree(t *testing.T) {
 	be := newOverlapEnv(t)
-	yes := true
-	be.runner(be.admin, "oc-only", func(r *RunnerRegistration) {
-		r.CLIs = []RunnerCLI{{Name: "opencode", Version: "2.6.7", SignedIn: &yes}}
-		r.Features = []string{FeatureConfine, FeatureOpenLLMs}
+	yes, no := true, false
+	be.runner(be.admin, "oc-plain", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: "opencode", Version: "2.6.7", SignedIn: &yes},
+			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine}
 	})
-	// Disable any default runners from newOverlapEnv so only the opencode runner is online.
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0 WHERE name != 'oc-only'`); err != nil {
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0 WHERE name != 'oc-plain'`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3045,12 +3048,24 @@ func TestPROverlapReconcileOpencodeFallbackUsesOpenLLMsFree(t *testing.T) {
 	})
 	be.s.Wait()
 
+	// Runner with opencode lacking FeatureOpenLLMs must be skipped in favor of claude/sonnet.
 	jobs := overlapReconcileJobs(t, be)
 	if len(jobs) != 1 {
 		t.Fatalf("expected 1 overlap reconcile job, got %d", len(jobs))
 	}
-	aj := overlapJobInput(t, be, jobs[0])
-	if aj.CLI != "opencode" || aj.Model != opencode.OpenLLMsFree {
-		t.Fatalf("reconcile job CLI/model = %q/%q, want opencode/%s", aj.CLI, aj.Model, opencode.OpenLLMsFree)
+	ajPlain := overlapJobInput(t, be, jobs[0])
+	if ajPlain.CLI != claudeCLI || ajPlain.Model != "sonnet" {
+		t.Fatalf("plain opencode runner without FeatureOpenLLMs: got %q/%q, want claude/sonnet", ajPlain.CLI, ajPlain.Model)
+	}
+
+	// Once an opencode runner advertises FeatureOpenLLMs (even with Zen SignedIn=false),
+	// selectReconcileRunner picks opencode with explicit openllms/free.
+	be.runner(be.admin, "oc-openllms", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "opencode", Version: "2.6.7", SignedIn: &no}}
+		r.Features = []string{FeatureConfine, FeatureOpenLLMs}
+	})
+	pick := be.s.selectReconcileRunner(be.ctx, be.p.ID, be.pr(250), be.pr(251))
+	if pick.cli != "opencode" || pick.model != opencode.OpenLLMsFree {
+		t.Fatalf("selectReconcileRunner with FeatureOpenLLMs = %+v, want opencode/%s", pick, opencode.OpenLLMsFree)
 	}
 }

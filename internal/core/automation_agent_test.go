@@ -145,7 +145,7 @@ func newAgentEnv(t *testing.T) *agentEnv {
 	box := se.runner(se.admin, "box", func(r *RunnerRegistration) {
 		r.AllowedDirs = []string{"/work"}
 		r.CLIs = []RunnerCLI{{Name: "opencode"}, {Name: "claude"}, {Name: "cursor"}}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported, FeatureOpenLLMs}
 	})
 	return &agentEnv{shipEnv: se, box: box}
 }

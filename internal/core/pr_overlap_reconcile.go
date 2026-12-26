@@ -82,7 +82,12 @@ func (s *Service) selectReconcileRunner(ctx context.Context, projectID int64, pr
 			if err != nil || len(runners) == 0 {
 				continue
 			}
-			ready := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCLIReady(r, pref.cli) })
+			ready := slices.ContainsFunc(runners, func(r *Runner) bool {
+				if pref.cli == "opencode" && opencode.IsOpenLLMs(pref.model) {
+					return opencodeOpenLLMsReady(r)
+				}
+				return runnerCLIReady(r, pref.cli)
+			})
 			if !ready {
 				continue
 			}

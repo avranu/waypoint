@@ -1394,6 +1394,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	if opencode.DirectZen(model) {
 		return nil, fmt.Errorf("direct OpenCode Zen model %q is not allowed; route through OpenLLMs (openllms/<model>) instead", model)
 	}
+	if provider, rest, named := strings.Cut(model, "/"); named && strings.TrimSpace(rest) == "" {
+		return nil, fmt.Errorf("invalid opencode model %q: missing model name after %q", model, provider+"/")
+	}
 	openLLMsID, useOpenLLMs := openLLMsModelID(model)
 	if useOpenLLMs {
 		model = openLLMsProviderPrefix + openLLMsID

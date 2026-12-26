@@ -63,6 +63,8 @@ func TestIsGo(t *testing.T) {
 		" OpenCode-Go/deepseek-v4.1 ":     true,
 		"opencode-go/":                    false,
 		"opencode-go/   ":                 false,
+		"opencode-go / muse-ember-1.1":    false,
+		"opencode-go/ muse-ember-1.1":     false,
 		"":                                false,
 		"opencode/beam-free":              false,
 		"openllms/free":                   false,

@@ -208,9 +208,13 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		if candidate.CLI == claudeCLI && s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, s.now()) {
 			continue
 		}
+		needs := jobNeeds{kind: JobReview, cli: candidate.CLI}
+		if candidate.CLI == "opencode" && opencode.IsOpenLLMs(candidate.Model) {
+			needs.feature = FeatureOpenLLMs
+		}
 		var ready, sawDraining bool
 		for _, r := range runners {
-			if !r.Online || !runnerCanTake(r, jobNeeds{kind: JobReview, cli: candidate.CLI}) {
+			if !r.Online || !runnerCanTake(r, needs) {
 				continue
 			}
 			if s.runnerDraining(r) {
@@ -421,10 +425,21 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 		s.log.WarnContext(ctx, "list runners for a bot run", "err", err)
 		return fail("error", "couldn't look up the runners", err)
 	}
+	openLLMs := cm.CLI == "opencode" && opencode.IsOpenLLMs(cm.Model)
+	cliNeeds := jobNeeds{cli: cm.CLI}
+	reviewNeeds := jobNeeds{kind: JobReview, cli: cm.CLI}
+	if openLLMs {
+		cliNeeds.feature = FeatureOpenLLMs
+		reviewNeeds.feature = FeatureOpenLLMs
+	}
+	noRunnerMsg := fmt.Sprintf("%s has no runner with %s signed in: connect one under Settings → Runners", owner, cm.CLI)
+	if openLLMs {
+		noRunnerMsg = fmt.Sprintf("%s has no runner with opencode and OpenLLMs configured: configure OpenLLMs on a runner under Settings → Runners", owner)
+	}
 	if !slices.ContainsFunc(runners, func(r *Runner) bool {
-		return r.Online && runnerCanTake(r, jobNeeds{cli: cm.CLI})
+		return r.Online && runnerCanTake(r, cliNeeds)
 	}) {
-		return fail("unavailable", fmt.Sprintf("%s has no runner with %s signed in: connect one under Settings → Runners", owner, cm.CLI), nil)
+		return fail("unavailable", noRunnerMsg, nil)
 	}
 	var online []*Runner
 	for _, r := range runners {
@@ -432,8 +447,8 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 			online = append(online, r)
 		}
 	}
-	if !slices.ContainsFunc(online, func(r *Runner) bool { return runnerCanTake(r, jobNeeds{kind: JobReview, cli: cm.CLI}) }) {
-		return fail("unavailable", oldRunnerWhy(online, jobNeeds{cli: cm.CLI}), nil)
+	if !slices.ContainsFunc(online, func(r *Runner) bool { return runnerCanTake(r, reviewNeeds) }) {
+		return fail("unavailable", oldRunnerWhy(online, cliNeeds), nil)
 	}
 	call := max(perCall, runnerCallMin)
 	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: runnerNoToolsOf(ctx) && llmToolsOf(ctx) == nil}
@@ -450,7 +465,7 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 		Source: "bot_run", SourceID: sc.runID, StepKey: key, Timeout: int(call.Seconds())})
 	switch {
 	case errors.Is(err, ErrNoRunner):
-		return fail("unavailable", fmt.Sprintf("%s has no runner with %s signed in: connect one under Settings → Runners", owner, cm.CLI), nil)
+		return fail("unavailable", noRunnerMsg, nil)
 	case err != nil:
 		return fail("error", "couldn't queue the runner job: "+cmp(PublicError(err), "failed"), err)
 	}

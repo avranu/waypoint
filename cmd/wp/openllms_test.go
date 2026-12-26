@@ -302,17 +302,27 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 		t.Errorf("explicit opencode-go unexpectedly attached OpenLLMs provider: %v", cfgGo["provider"])
 	}
 
-	// Direct opencodeConfigJSON(gateway, "") also pins model + disables opencode-go.
-	rawEmpty, err := opencodeConfigJSON(&openLLMsConfig{BaseURL: "https://llm.example.net/v1", APIKey: "k1"}, "")
-	if err != nil {
-		t.Fatalf("opencodeConfigJSON empty modelID: %v", err)
+	// Direct opencodeConfigJSON(gateway, "") and whitespace-only modelID also pin model + disable opencode-go.
+	for _, emptyID := range []string{"", "   "} {
+		rawEmpty, err := opencodeConfigJSON(&openLLMsConfig{BaseURL: "https://llm.example.net/v1", APIKey: "k1"}, emptyID)
+		if err != nil {
+			t.Fatalf("opencodeConfigJSON(%q): %v", emptyID, err)
+		}
+		parsedEmpty := parseCfg(t, rawEmpty)
+		if parsedEmpty["model"] != "openllms/free" {
+			t.Errorf("opencodeConfigJSON(gw, %q) model = %v, want openllms/free", emptyID, parsedEmpty["model"])
+		}
+		if dp := disabledSet(parsedEmpty); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
+			t.Errorf("opencodeConfigJSON(gw, %q) disabled_providers = %v, want both opencode and opencode-go", emptyID, dp)
+		}
 	}
-	parsedEmpty := parseCfg(t, rawEmpty)
-	if parsedEmpty["model"] != "openllms/free" {
-		t.Errorf("opencodeConfigJSON(gw, \"\") model = %v, want openllms/free", parsedEmpty["model"])
-	}
-	if dp := disabledSet(parsedEmpty); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
-		t.Errorf("opencodeConfigJSON(gw, \"\") disabled_providers = %v, want both opencode and opencode-go", dp)
+
+	// Malformed trailing-slash models ("openllms/", "opencode-go/") must be rejected
+	// instead of launching opencode with keepKeys=true.
+	for _, bad := range []string{"openllms/", "openllms/   ", "opencode-go/", "openrouter/"} {
+		if _, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: bad, ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1"); err == nil {
+			t.Errorf("opencodeDriver(%q) succeeded, want missing model name error", bad)
+		}
 	}
 }
 

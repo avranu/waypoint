@@ -531,6 +531,41 @@ func TestOpenLLMsFeatureRequiredAtClaimTime(t *testing.T) {
 	if w2.Job == nil || w2.Job.ID != job.ID {
 		t.Fatalf("FeatureOpenLLMs runner poll = %+v, want job #%d", w2.Job, job.ID)
 	}
+
+	// Plain openllms/free jobs without routing fields must also require FeatureOpenLLMs (WP-2883).
+	rawFree, _ := json.Marshal(AgentJob{
+		CLI:        "opencode",
+		Model:      opencode.OpenLLMsFree,
+		Prompt:     "review diff",
+		Repo:       "https://git.example.com/me/app.git",
+		Base:       "feat",
+		ReadOnly:   true,
+		Permission: AgentRead,
+	})
+	freeJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: be.admin.User.ID,
+		Input:   rawFree,
+		Source:  prReconcileSource,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob openllms/free: %v", err)
+	}
+	w3, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: plainOpencode.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w3.Job != nil {
+		t.Fatalf("runner without FeatureOpenLLMs claimed plain openllms/free job #%d", w3.Job.ID)
+	}
+	w4, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: openLLMsBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w4.Job == nil || w4.Job.ID != freeJob.ID {
+		t.Fatalf("FeatureOpenLLMs runner poll for openllms/free = %+v, want job #%d", w4.Job, freeJob.ID)
+	}
 }
 
 // TestVerifyHeldRejectsOpenLLMsOpencodeRound proves held protected-file edits

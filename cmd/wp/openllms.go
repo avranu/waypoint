@@ -161,6 +161,7 @@ func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool
 		"disabled_providers": disabled,
 	}
 	if gateway != nil {
+		modelID = strings.TrimSpace(modelID)
 		if modelID == "" {
 			modelID = strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
 		}

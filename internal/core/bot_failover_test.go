@@ -342,7 +342,7 @@ func TestReviewPRFallsBackToLocalConfinedRunnerWhenGatewayFails(t *testing.T) {
 	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
 		Name:     "local-runner",
 		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
-		Features: []string{FeatureConfine},
+		Features: []string{FeatureConfine, FeatureOpenLLMs},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -754,7 +754,7 @@ func TestReviewFallbackSkipsDrainingRunnersAndRecoversAfterDrain(t *testing.T) {
 	box1, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
 		Name:     "draining-box",
 		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
-		Features: []string{FeatureConfine},
+		Features: []string{FeatureConfine, FeatureOpenLLMs},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1030,7 +1030,7 @@ func TestReplyFallbackSkipsDrainingRunners(t *testing.T) {
 	box, err := se.s.RegisterRunner(se.ctx, se.admin, RunnerRegistration{
 		Name:     "draining-reply-box",
 		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
-		Features: []string{FeatureConfine},
+		Features: []string{FeatureConfine, FeatureOpenLLMs},
 	})
 	if err != nil {
 		t.Fatal(err)

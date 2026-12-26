@@ -72,5 +72,5 @@ func DirectZen(model string) bool {
 func IsGo(model string) bool {
 	model = strings.TrimSpace(model)
 	provider, rest, named := strings.Cut(model, "/")
-	return named && strings.EqualFold(strings.TrimSpace(provider), GoProvider) && strings.TrimSpace(rest) != ""
+	return named && strings.EqualFold(provider, GoProvider) && rest != "" && strings.TrimSpace(rest) == rest
 }
