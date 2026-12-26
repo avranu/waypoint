@@ -57,7 +57,20 @@ func (g *shipForge) UpdateBranch(ctx context.Context, f *Forge, repo string, num
 	if err, ok := g.updateErrs[number]; ok {
 		return err
 	}
-	return g.updateErr
+	if g.updateErr != nil {
+		return g.updateErr
+	}
+	if g.updateHead != "" {
+		g.mu.Lock()
+		k := mk(f, repo, number)
+		if pr := g.prs[k]; pr != nil {
+			pr.HeadSHA = g.updateHead
+		} else {
+			g.prs[k] = &ForgePR{Number: number, HeadSHA: g.updateHead}
+		}
+		g.mu.Unlock()
+	}
+	return nil
 }
 
 func (g *shipForge) updated() int {

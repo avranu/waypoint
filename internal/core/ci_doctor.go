@@ -92,7 +92,7 @@ type CIBottleneck struct {
 // CIFinding is something wrong, or worth a look, and what to do about it.
 type CIFinding struct {
 	Level  string `json:"level"` // problem, warn, info
-	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow
+	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow, urgent_lane_missed
 	Repo   string `json:"repo,omitempty"`
 	PR     int    `json:"pr,omitempty"`
 	Title  string `json:"title"`
@@ -2864,12 +2864,16 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			Next: "wp ci status"})
 	}
 	for _, a := range b.Alerts {
+		if strings.HasPrefix(a.key, "urgent_lane_missed:") {
+			continue // surfaced as Kind "urgent_lane_missed" by doctorUrgentLaneRouting below
+		}
 		level := map[string]string{"error": "problem", "warn": "warn"}[a.Level]
 		if level == "" {
 			continue
 		}
 		add(CIFinding{Level: level, Kind: "pool", Title: a.Title, Detail: a.Body, URL: a.URL, Key: a.key})
 	}
+	doctorUrgentLaneRouting(b, add)
 	d.Findings = append(d.Findings, extra...)
 	rank := map[string]int{"problem": 0, "warn": 1, "info": 2}
 	slices.SortStableFunc(d.Findings, func(x, y CIFinding) int { return stdcmp.Compare(rank[x.Level], rank[y.Level]) })
@@ -2988,6 +2992,28 @@ func doctorBottleneck(d *CIDoctor) {
 	bn.Evidence = append(bn.Evidence, fmt.Sprintf("the runners are not it: %.0f%% busy over the last 3h, typical wait %s", p.Busy3h*100, dur(p.WaitP50_3h)))
 	bn.Summary = head
 	d.Bottleneck = bn
+}
+
+// doctorUrgentLaneRouting warns when an active urgent pull request or urgent
+// merge-queue candidate push (wp-queue/...-urgent) is running or waiting on a
+// forge whose pool advertises forgejo-ci-urgent, yet none of its active jobs
+// asks for forgejo-ci-urgent (WP-2851).
+func doctorUrgentLaneRouting(b *CIBoard, add func(CIFinding)) {
+	missed, _ := ciUrgentLaneAudit(b)
+	for _, r := range missed {
+		what := r.Ref
+		prNum := 0
+		if r.PR != nil {
+			what = fmt.Sprintf("#%d", r.PR.Number)
+			prNum = r.PR.Number
+		}
+		add(CIFinding{Level: "problem", Kind: "urgent_lane_missed", Repo: r.Repo, PR: prNum,
+			Title:  fmt.Sprintf("%s run #%d (%s) is urgent but its jobs are not on %s", r.Repo, r.RunNumber, what, ciUrgentRunnerLabel),
+			Detail: "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
+			Next:   "update the repo's workflow runs-on expression to check both pull_request ci-urgent labels and refs/heads/wp-queue/*-urgent",
+			URL:    r.URL,
+			Key:    fmt.Sprintf("urgent_lane_missed:%d:%s:%d", r.ForgeID, strings.ToLower(r.Repo), r.RunID)})
+	}
 }
 
 // doctorUrgentLane says, for each place CI is stuck, how a fix there can

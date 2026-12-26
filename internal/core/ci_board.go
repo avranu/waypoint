@@ -126,20 +126,23 @@ type CIRun struct {
 // CIRef is what a job or run is of. Hidden: in a project the viewer can't
 // see, so only its timing is shown.
 type CIRef struct {
-	ForgeID   int64     `json:"forge_id"`
-	Repo      string    `json:"repo"`
-	Project   string    `json:"project,omitempty"`
-	Hidden    bool      `json:"hidden,omitempty"`
-	Workflow  string    `json:"workflow"`
-	RunID     int64     `json:"run_id"`
-	RunNumber int64     `json:"run_number"`
-	Title     string    `json:"title"`
-	Ref       string    `json:"ref"`
-	Event     string    `json:"event"`
-	SHA       string    `json:"sha"`
-	URL       string    `json:"url"`
-	Created   time.Time `json:"created"`
-	PR        *CIPRRef  `json:"pr,omitempty"`
+	ForgeID       int64     `json:"forge_id"`
+	Repo          string    `json:"repo"`
+	Project       string    `json:"project,omitempty"`
+	Hidden        bool      `json:"hidden,omitempty"`
+	Workflow      string    `json:"workflow"`
+	RunID         int64     `json:"run_id"`
+	RunNumber     int64     `json:"run_number"`
+	Title         string    `json:"title"`
+	Ref           string    `json:"ref"`
+	Event         string    `json:"event"`
+	SHA           string    `json:"sha"`
+	URL           string    `json:"url"`
+	Created       time.Time `json:"created"`
+	PR            *CIPRRef  `json:"pr,omitempty"`
+	Urgent        bool      `json:"urgent,omitempty"`
+	eventPRKnown  bool
+	eventPRUrgent bool
 }
 
 // CIPRRef is the pull request a run is for.
@@ -147,6 +150,7 @@ type CIPRRef struct {
 	Number int    `json:"number"`
 	URL    string `json:"url"`
 	Title  string `json:"title"`
+	Urgent bool   `json:"urgent,omitempty"`
 }
 
 // CIJob is one job: running, queued or finished.
@@ -491,7 +495,8 @@ func (s *Service) buildCISnapshot(ctx context.Context, b *ciBuild) {
 	defer cancel()
 	snap, err = s.readCI(rctx)
 	if err == nil {
-		s.notePoolSaturation(snap) // WP-509
+		s.notePoolSaturation(snap)          // WP-509
+		s.noteUrgentLaneMetrics(rctx, snap) // WP-2851
 	}
 	completed = true
 }
@@ -895,7 +900,7 @@ func ciCarryTasks(read, prev []ActionTask, keep time.Time) []ActionTask {
 // ciPullRequests finds the pull requests the runs are for, by head.
 func (s *Service) ciPullRequests(ctx context.Context, snap *ciSnapshot) {
 	since := s.now().Add(-2 * ciHistoryWindow).UnixMilli()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, url, title, head_sha FROM pull_requests
+	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, url, title, head_sha, labels FROM pull_requests
 		WHERE head_sha != '' AND (state IN ('open','draft') OR updated_at > ?)`, since)
 	if err != nil {
 		return
@@ -903,9 +908,12 @@ func (s *Service) ciPullRequests(ctx context.Context, snap *ciSnapshot) {
 	defer rows.Close()
 	for rows.Next() {
 		var fid int64
-		var repo, sha string
+		var repo, sha, rawLabels string
 		var pr CIPRRef
-		if rows.Scan(&fid, &repo, &pr.Number, &pr.URL, &pr.Title, &sha) == nil {
+		if rows.Scan(&fid, &repo, &pr.Number, &pr.URL, &pr.Title, &sha, &rawLabels) == nil {
+			var labels []string
+			_ = json.Unmarshal([]byte(rawLabels), &labels)
+			pr.Urgent = hasLabel(labels, CIUrgentLabel)
 			snap.prs[ciPRKey(fid, repo, sha)] = pr
 		}
 	}
@@ -1187,6 +1195,14 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 			// they are neither waiting nor scheduled.
 			stuck := runTerminalFailed(jobs)
 			ref := s.ciRef(snap, d, v.ok, v.key, run, true, ActionTask{})
+			if !ref.Hidden && !ref.Urgent {
+				for _, j := range jobs {
+					if ciPending(j.Status) && hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+						ref.Urgent = true
+						break
+					}
+				}
+			}
 			runIx := len(b.Runs)
 			cr := CIRun{CIRef: ref, Jobs: len(jobs), Status: run.Status}
 			idx := map[int64]int{}
@@ -1370,6 +1386,9 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 		if c := x.EstStart.Compare(*y.EstStart); c != 0 {
 			return c
 		}
+		if c := ciJobLaneRank(x.RunsOn) - ciJobLaneRank(y.RunsOn); c != 0 {
+			return c
+		}
 		return cmpInt64(x.JobID, y.JobID)
 	})
 	for i := range b.Queued {
@@ -1431,6 +1450,7 @@ func (s *Service) ciRef(snap *ciSnapshot, d *ciRepoData, ok bool, key string, ru
 	if haveRun {
 		r.Workflow, r.RunID, r.RunNumber, r.Title, r.Ref, r.Event, r.SHA, r.Created =
 			run.WorkflowID, run.ID, run.Index, run.Title, run.PrettyRef, run.Event, run.CommitSHA, run.Created
+		r.eventPRKnown, r.eventPRUrgent = run.EventHasPR, run.EventUrgent
 		if r.URL == "" {
 			r.URL = run.HTMLURL
 		}
@@ -1438,6 +1458,7 @@ func (s *Service) ciRef(snap *ciSnapshot, d *ciRepoData, ok bool, key string, ru
 	if pr, found := snap.prs[ciPRKey(d.ref.forge.ID, d.ref.repo, r.SHA)]; found {
 		r.PR = &pr
 	}
+	r.Urgent = ciRefWantsUrgent(r)
 	if !ok {
 		return CIRef{ForgeID: r.ForgeID, Hidden: true, Workflow: r.Workflow, Event: r.Event, Created: r.Created}
 	}
@@ -1587,6 +1608,20 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 			out = append(out, CIAlert{Level: "warn", Title: "Couldn't read Actions of " + r.Repo, Body: r.Error,
 				key: "repo_actions_error:" + strings.ToLower(r.Repo)})
 		}
+	}
+	missed, _ := ciUrgentLaneAudit(b)
+	for _, r := range missed {
+		what := r.Ref
+		if r.PR != nil {
+			what = fmt.Sprintf("#%d", r.PR.Number)
+		}
+		out = append(out, CIAlert{
+			Level: "error",
+			Title: fmt.Sprintf("%s run #%d (%s) is urgent but its jobs are not on %s", r.Repo, r.RunNumber, what, ciUrgentRunnerLabel),
+			Body:  "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
+			URL:   r.URL,
+			key:   fmt.Sprintf("urgent_lane_missed:%d:%s:%d", r.ForgeID, strings.ToLower(r.Repo), r.RunID),
+		})
 	}
 	return out
 }

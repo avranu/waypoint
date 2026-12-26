@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -299,7 +300,13 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 	}
 	ls.candOK = ls.candOK && s.lineCandidatesOn(ctx, ref) && !s.lineFallback(ctx, ref)
 	for i, p := range ls.order {
-		e := lineEntry{PRID: p.ID, Number: p.Number, Head: p.HeadSHA, Branch: !ls.candOK || !s.stackable(ctx, p, ls.style)}
+		e := lineEntry{
+			PRID:   p.ID,
+			Number: p.Number,
+			Head:   p.HeadSHA,
+			Branch: !ls.candOK || !s.stackable(ctx, p, ls.style),
+			Urgent: p.urgent() || (i == 0 && ls.snap.BaseRed && ls.snap.FrontFixes),
+		}
 		if i == 0 {
 			s.lineFrontFacts(ctx, ls, p, &e)
 		}
@@ -481,10 +488,12 @@ func (s *Service) lineConflictAhead(ctx context.Context, p *PullRequest) string 
 }
 
 // lineFrontFacts reads what only the front's entry needs: whether its head
-// holds the base's tip and where its full run stands.
+// holds the base's tip and where its full run stands. Open non-WipAuto PRs
+// already on the base's tip with their full run passed (or running) reuse that
+// run directly instead of launching a redundant speculative candidate.
 func (s *Service) lineFrontFacts(ctx context.Context, ls *lineState, p *PullRequest, e *lineEntry) {
 	e.OnTip = !ls.frontBehind && !ls.snap.TipStale
-	if !queueHolder(p) || !e.OnTip {
+	if p.State != "open" || (p.WipAuto && p.ReadyAt == nil) || !e.OnTip {
 		return
 	}
 	checks, err := s.prChecks(ctx, p)
@@ -625,7 +634,7 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 		}
 		if ls.snap.TipStale {
 			ls.rows[st.ID] = st
-			ls.snap.Cands = append(ls.snap.Cands, lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, State: candRunning, Merged: 0})
+			ls.snap.Cands = append(ls.snap.Cands, lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, State: candRunning, Merged: 0, Urgent: st.urgent()})
 			continue
 		}
 		m, err := s.candMerged(ctx, ls, st)
@@ -645,7 +654,7 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 			}
 			continue
 		}
-		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0}
+		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0, Urgent: st.urgent()}
 		switch st.State {
 		case stackPassed, stackReady:
 			if st.RerunAt != 0 && st.FlakeRerun != "" {
@@ -1094,7 +1103,7 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 func (s *Service) lineAct(ctx context.Context, ls *lineState, a lineAction) error {
 	switch a.Kind {
 	case lineStart:
-		s.candStart(ctx, ls, a.Heads)
+		s.candStart(ctx, ls, a.Heads, a.Urgent)
 	case lineEnd:
 		if st := ls.rows[a.Cand]; st != nil {
 			reason, note := a.End, a.Why
@@ -1344,8 +1353,10 @@ func (s *Service) candPrefixOutside(ctx context.Context, f *Forge, st *queueStac
 }
 
 // candStart makes a candidate for heads (the line's first places): a branch
-// cut from the base's tip with one commit that lists them.
-func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHead) {
+// cut from the base's tip with one commit that lists them. When urgent is set,
+// the branch carries stackUrgentSuffix under stackPrefix so workflows route
+// the push run to forgejo-ci-urgent (WP-2851).
+func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHead, urgent bool) {
 	last := ls.prs[heads[len(heads)-1].PRID]
 	cm, ok := s.Forges.(ForgeCommitter)
 	if last == nil || !ok || ls.tip == "" || ls.snap.TipStale {
@@ -1360,8 +1371,12 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 	for _, h := range heads {
 		fmt.Fprintf(&body, "%d %s\n", h.Number, h.SHA)
 	}
+	branch := fmt.Sprintf("%s%s/%d-%s", stackPrefix, ls.ref.base, last.Number, strconv.FormatInt(s.nowMS(), 36))
+	if urgent {
+		branch += stackUrgentSuffix
+	}
 	st := &queueStack{ForgeID: ls.ref.forge, Repo: ls.ref.repo, BaseRef: ls.ref.base, PRID: last.ID, BaseSHA: tip, Heads: heads, Pos: len(heads) - 1, State: stackRunning,
-		Branch: fmt.Sprintf("%s%s/%d-%s", stackPrefix, ls.ref.base, last.Number, strconv.FormatInt(s.nowMS(), 36)), CreatedAt: s.now()}
+		Branch: branch, CreatedAt: s.now()}
 	c, err := cm.CommitFiles(ctx, ls.f, ls.ref.repo, CommitInput{Base: ls.ref.base, Branch: st.Branch,
 		Message: "Merge line candidate: " + st.name(), Files: []FileChange{{Path: stackFile, Content: body.String()}}})
 	if err != nil {
@@ -1382,7 +1397,12 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 		return
 	}
 	st.ID, _ = res.LastInsertId()
-	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip))
+	lane := "normal"
+	if urgent {
+		lane = "urgent"
+	}
+	ciUrgentCandidatesTotal.WithLabelValues(lane).Inc()
+	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip), "urgent", urgent)
 }
 
 // candRerun runs a failed candidate's failed jobs again, once; a forge that
@@ -1563,32 +1583,89 @@ func (s *Service) lineUpdateAct(ctx context.Context, ls *lineState, a lineAction
 		s.log.InfoContext(ctx, "the front left the line before its update", "repo", pr.Repo, "base", pr.BaseRef, "pr", pr.Number)
 		return
 	}
-	before := func() { s.readyForUpdate(ctx, pr) }
+	oldHead := pr.HeadSHA
+	promoted := false
+	before := func() {
+		if s.readyForUpdate(ctx, pr) {
+			promoted = true
+		}
+	}
+	cancelOldHeadRuns := func() {
+		if !promoted || oldHead == "" {
+			return
+		}
+		if cl, ok := s.Forges.(ForgeStacks); ok && ls.f != nil {
+			if _, err := cl.CancelRunsAt(ctx, ls.f, pr.Repo, oldHead); err != nil && !errors.Is(err, ErrUnsupported) {
+				s.log.WarnContext(ctx, "cancel superseded pre-update CI runs", "repo", pr.Repo, "pr", pr.Number, "sha", short(oldHead), "err", err)
+			}
+		}
+	}
+	rollbackPromotion := func() {
+		if !promoted {
+			return
+		}
+		if err := s.markDraft(ctx, pr); err != nil {
+			s.log.WarnContext(ctx, "revert draft after failed branch update", "repo", pr.Repo, "pr", pr.Number, "err", err)
+			return
+		}
+		pr.State, pr.ReadyAt = "draft", nil
+		cancelOldHeadRuns()
+	}
 	switch s.updateIfBehindThen(ctx, pr, before) {
 	case upToDate:
 		before()
+	case upUpdated:
+		// Cancel any full-tier edited run that readyForUpdate fired on the
+		// superseded oldHead, only after confirming the forge actually moved
+		// the PR head (a forge may answer 200 to UpdateBranch without pushing
+		// a new commit; cancelling oldHead then would kill the live run).
+		if promoted && oldHead != "" && s.headMovedOnForge(ctx, ls.f, pr, oldHead) {
+			cancelOldHeadRuns()
+		}
 	case upConflict:
+		rollbackPromotion()
 		s.lineDrop(ctx, ls.ref, pr, reasonConflict(pr.BaseRef)+"; a round resolves it")
 	case upFailed:
+		rollbackPromotion()
 		if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err == nil && b != nil {
 			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base")+": couldn't bring the branch up to date; trying again")
 		}
 	}
 }
 
-// readyForUpdate marks pr's draft ready before an update of its branch.
-func (s *Service) readyForUpdate(ctx context.Context, pr *PullRequest) {
+// headMovedOnForge reports whether the forge currently shows pr at a commit
+// other than oldHead. It fails closed (false) if the forge cannot be queried
+// or does not confirm a new head SHA.
+func (s *Service) headMovedOnForge(ctx context.Context, f *Forge, pr *PullRequest, oldHead string) bool {
+	if f == nil || pr == nil || oldHead == "" {
+		return false
+	}
+	prc, ok := s.Forges.(ForgePRs)
+	if !ok {
+		return false
+	}
+	fp, err := prc.GetPR(ctx, f, pr.Repo, pr.Number)
+	if err != nil || fp == nil || fp.HeadSHA == "" {
+		return false
+	}
+	return !sameSHA(fp.HeadSHA, oldHead)
+}
+
+// readyForUpdate marks pr's draft ready before an update of its branch. It
+// reports whether pr transitioned from draft to ready.
+func (s *Service) readyForUpdate(ctx context.Context, pr *PullRequest) bool {
 	if pr.State != "draft" || !pr.WipAuto {
-		return
+		return false
 	}
 	if err := s.markReady(ctx, pr); err != nil {
 		s.log.WarnContext(ctx, "mark a draft ready", "pr", pr.ID, "err", err)
-		return
+		return false
 	}
 	if p, err := s.prByID(ctx, s.db.R, pr.ID); err == nil {
 		pr.State, pr.Title, pr.ReadyAt = p.State, p.Title, p.ReadyAt
 		pr.readySHA, pr.readyStatusID, pr.readyChecks, pr.readySkipped = p.readySHA, p.readyStatusID, p.readyChecks, p.readySkipped
 	}
+	return true
 }
 
 // lineWaits says on each babysit where its pull request stands in the line.
