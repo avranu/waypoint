@@ -362,7 +362,7 @@ func (s *Service) addForgeComment(ctx context.Context, t *tx, f *Forge, i *Issue
 func (s *Service) hasApprovedOutsideIssue(ctx context.Context, q queryer, issueID int64) (bool, error) {
 	var ok bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM audit_log
-		WHERE action = 'outside.approve' AND target_type = 'issue' AND target_id = ?
+		WHERE user_id IS NOT NULL AND action = 'outside.approve' AND target_type = 'issue' AND target_id = ?
 		  AND (detail LIKE 'approved an issue %' OR detail LIKE 'approved a new title and description %'))`, issueID).Scan(&ok)
 	return ok, err
 }

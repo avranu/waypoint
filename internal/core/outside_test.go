@@ -713,10 +713,11 @@ func TestReconcilePreservesMappedCommentAcrossMultiProjectMirrors(t *testing.T) 
 	}
 }
 
-// Audits 6050.3, 6050.4, 6050.5:
-//   - 6050.3: pre-upgrade ApproveOutside mirror comments (outside_approved=0
-//     before 0416) are preserved 1-to-1 via transaction-timestamp matching
-//     without promoting unapproved decoy comments.
+// Audits 6050.4, 6050.5, 6194.1:
+//   - 6194.1: explicitly flagged (outside_approved=1) mirror comments survive
+//     reconcile, while pre-0416 unflagged (outside_approved=0) mirror comments
+//     from unmapped authors fail closed into outside_text for human approval
+//     instead of being promoted via audit_log prose/timestamp heuristics.
 //   - 6050.4: mapped source-forge people's mirrored issues and comments stay
 //     published even on sync_issues=0 repos.
 //   - 6050.5: quarantined stranger issues and comments store their unwrapped
@@ -740,28 +741,35 @@ func TestReconcilePreservesApprovedAndSyncOffAndUnwrapsAttribution(t *testing.T)
 		t.Fatal(err)
 	}
 	// Pre-upgrade state: mirror_account not yet enforced.
-	// 1) Mirror is unlisted: hold a stranger comment and approve it via ApproveOutside,
-	//    then zero outside_approved=0 to simulate a pre-0416 DB.
+	// 1) Mirror is unlisted: hold two stranger comments and approve both via ApproveOutside;
+	//    keep 9001 with outside_approved=1 (post-0416 explicit flag) and zero 9005 to
+	//    outside_approved=0 (pre-0416 unflagged shape, must fail closed into outside_text).
 	baseKey := w.issue(10, "Base issue", "Native body.", "me")
-	approvedBody := "**mallory** commented on GitHub:\n\nAlready approved before upgrade.\n\n<!-- forge-sync:comment github 9001 -->"
+	approvedBody := "**mallory** commented on GitHub:\n\nExplicitly approved comment.\n\n<!-- forge-sync:comment github 9001 -->"
+	legacyBody := "**mallory** commented on GitHub:\n\nPre-0416 unflagged comment.\n\n<!-- forge-sync:comment github 9005 -->"
 	w.comment(10, 9001, "created", approvedBody, "forge-sync")
+	w.comment(10, 9005, "created", legacyBody, "forge-sync")
 	held := w.outside(baseKey)
-	if len(held) != 1 {
-		t.Fatalf("expected 1 held comment before approval, got %+v", held)
+	if len(held) != 2 {
+		t.Fatalf("expected 2 held comments before approval, got %+v", held)
 	}
-	if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
-		t.Fatal(err)
+	for _, h := range held {
+		if err := e.s.ApproveOutside(e.ctx, e.admin, h.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET outside_approved = 0, external_author = 'forge-sync'
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET external_author = 'forge-sync'
 		WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '9001')`); err != nil {
 		t.Fatal(err)
 	}
-	// Advance clock past approveTxWindowMS so later unapproved imports are outside the approval tx.
-	e.pass(5 * time.Second)
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET outside_approved = 0, external_author = 'forge-sync'
+		WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '9005')`); err != nil {
+		t.Fatal(err)
+	}
 	// 2) List forge-sync as an agent account (pre-WP-2705 setup) and import:
 	//    - alice's mirrored issue + alice's mirrored comment (mapped GitHub person)
 	//    - bob's mirrored issue + bob's mirrored comment (unmapped GitHub person)
-	//    - mallory's unapproved decoy comment with agent='' (must still fail closed)
+	//    - mallory's unapproved decoy comment with agent='' (must fail closed)
 	if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
 		{Login: "me", User: e.admin.User.Username, PersonOnly: true},
 		{Login: "forge-sync", Agent: true},
@@ -804,15 +812,16 @@ func TestReconcilePreservesApprovedAndSyncOffAndUnwrapsAttribution(t *testing.T)
 	if d := e.get(e.admin, bobKey); !d.Draft || !d.Outside || d.OutsideBy != "bob" {
 		t.Fatalf("bob's issue not quarantined under bob: draft=%v outside=%v by=%q", d.Draft, d.Outside, d.OutsideBy)
 	}
-	// 6050.3 + 6050.4: Base issue keeps BOTH the pre-upgrade approved comment (9001)
-	// and Alice's mapped-person comment (9002); Bob (9003) and decoy Mallory (9004) are held.
+	// 6194.1 + 6050.4: Base issue keeps BOTH the explicitly flagged approved comment (9001)
+	// and Alice's mapped-person comment (9002); Bob (9003), decoy Mallory (9004), and
+	// pre-0416 unflagged Mallory (9005) fail closed into outside_text.
 	cs := e.comments(baseKey)
 	if len(cs) != 2 {
 		t.Fatalf("expected 2 live comments (approved 9001 + alice 9002), got %d: %+v", len(cs), cs)
 	}
 	var sawApproved, sawAlice bool
 	for _, c := range cs {
-		if strings.Contains(c.Body, "Already approved before upgrade.") {
+		if strings.Contains(c.Body, "Explicitly approved comment.") {
 			sawApproved = true
 		}
 		if strings.Contains(c.Body, "Alice comment.") {
@@ -830,8 +839,8 @@ func TestReconcilePreservesApprovedAndSyncOffAndUnwrapsAttribution(t *testing.T)
 	// 6050.5: Held comments have unwrapped (author, relayed_from='github'); mapping bob
 	// on GitHub immediately releases BOTH Bob's issue and Bob's comment with NO repo sync.
 	heldAfter := w.outside(baseKey)
-	if len(heldAfter) != 2 {
-		t.Fatalf("expected 2 held comments (bob + decoy mallory), got %+v", heldAfter)
+	if len(heldAfter) != 3 {
+		t.Fatalf("expected 3 held comments (bob + decoy mallory + pre-0416 unflagged mallory), got %+v", heldAfter)
 	}
 	if _, err := e.s.SetForgePeople(e.ctx, e.admin, gh.ID, []ForgePersonInput{
 		{Login: "alice", User: e.admin.User.Username, PersonOnly: true},
@@ -845,8 +854,9 @@ func TestReconcilePreservesApprovedAndSyncOffAndUnwrapsAttribution(t *testing.T)
 	if len(e.comments(baseKey)) != 3 {
 		t.Fatalf("mapping bob on GitHub did not release bob's comment on sync-off repo: %+v", e.comments(baseKey))
 	}
-	if rem := w.outside(baseKey); len(rem) != 1 || rem[0].Author != "mallory" {
-		t.Fatalf("expected only mallory's decoy comment still held, got %+v", rem)
+	rem := w.outside(baseKey)
+	if len(rem) != 2 || rem[0].Author != "mallory" || rem[1].Author != "mallory" {
+		t.Fatalf("expected only mallory's 2 unflagged comments still held, got %+v", rem)
 	}
 }
 
@@ -885,15 +895,15 @@ func TestChangesRequestedByUnattributedMirrorRow(t *testing.T) {
 // Regression tests for Audit #6093 findings:
 //   - 6093.1: passOrHold propagates SELECT/INSERT errors so syncReviewComments
 //     never clears pull_requests.reread_comments when a hold was not stored.
-//   - 6093.2: preserveApprovedMirrorComments preserves multiple approvals of
-//     the same author within 250ms and slow ApproveOutside writes (>250ms),
-//     while failing closed when an unapproved decoy shares the window.
 //   - 6093.3: relayedAgentAccountErr honors a person mapping on another forge
 //     of the same kind so changesRequestedBy keeps holding merge.
 //   - 6093.4: ReconcileMirrorImports and UpdateForge release mapped held
 //     outside_text rows atomically inside the reconcile transaction.
 //   - 6093.5: upsertForgeComment preserves trailing mirror relay markers when
 //     truncating >50kB comments, and reconcile heals pre-fix truncated bodies.
+//
+// (Audit #6093.2's audit_log heuristic was deleted under Audit #6194.1 in
+// favor of fail-closed quarantine; see TestAudit6194ReconcileFailsClosedOnAuditLogHeuristics.)
 func TestAudit6093MirrorFixes(t *testing.T) {
 	t.Run("6093.1 hold write error keeps reread_comments set and blocks merge", func(t *testing.T) {
 		be := newBabysitEnvOn(t, "forgejo")
@@ -981,178 +991,6 @@ func TestAudit6093MirrorFixes(t *testing.T) {
 		}
 		if heldCount != 1 {
 			t.Fatalf("expected 1 held row after recovery sync, got %d", heldCount)
-		}
-	})
-
-	t.Run("6093.2 preserves rapid same-author approvals and slow ApproveOutside writes while failing closed on decoys", func(t *testing.T) {
-		w := newOutsideWorld(t)
-		e := w.e
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
-			t.Fatal(err)
-		}
-		key := w.issue(20, "Approval window issue", "Body.", "me")
-		body1 := "**mallory** commented on GitHub:\n\nRapid approval 1.\n\n<!-- forge-sync:comment github 609321 -->"
-		body2 := "**mallory** commented on GitHub:\n\nRapid approval 2.\n\n<!-- forge-sync:comment github 609322 -->"
-		body3 := "**mallory** commented on GitHub:\n\nSlow write approval 3.\n\n<!-- forge-sync:comment github 609323 -->"
-		w.comment(20, 609321, "created", body1, "forge-sync")
-		w.comment(20, 609322, "created", body2, "forge-sync")
-		w.comment(20, 609323, "created", body3, "forge-sync")
-		held := w.outside(key)
-		if len(held) != 3 {
-			t.Fatalf("expected 3 held comments, got %+v", held)
-		}
-		// Approve 1 and 2 within 250ms (50ms apart).
-		if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
-			t.Fatal(err)
-		}
-		e.pass(50 * time.Millisecond)
-		if err := e.s.ApproveOutside(e.ctx, e.admin, held[1].ID); err != nil {
-			t.Fatal(err)
-		}
-		// Approve 3 later, then simulate a slow FTS reindex (600ms between event and audit).
-		e.pass(30 * time.Second)
-		if err := e.s.ApproveOutside(e.ctx, e.admin, held[2].ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE audit_log SET created_at = created_at + 600
-			WHERE id = (SELECT max(id) FROM audit_log WHERE action = 'outside.approve')`); err != nil {
-			t.Fatal(err)
-		}
-		// Reset to pre-0416 shape and run ReconcileMirrorImports.
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET outside_approved = 0, external_author = 'forge-sync'`); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
-			t.Fatalf("ReconcileMirrorImports: %v", err)
-		}
-		e.s.Wait()
-		cs := e.comments(key)
-		if len(cs) != 3 {
-			t.Fatalf("expected all 3 approved comments preserved, got %d: %+v", len(cs), cs)
-		}
-
-		// Fail-closed check: 1 approval + 1 unapproved decoy in the same 250ms window must not leak the decoy.
-		key2 := w.issue(21, "Ambiguous decoy issue", "Body.", "me")
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = '' WHERE id = ?`, w.f.ID); err != nil {
-			t.Fatal(err)
-		}
-		dApproved := "**mallory** commented on GitHub:\n\nApproved one.\n\n<!-- forge-sync:comment github 609324 -->"
-		dDecoy := "**mallory** commented on GitHub:\n\nUnapproved decoy.\n\n<!-- forge-sync:comment github 609325 -->"
-		w.comment(21, 609324, "created", dApproved, "forge-sync")
-		held2 := w.outside(key2)
-		if len(held2) != 1 {
-			t.Fatalf("expected 1 held comment on key2, got %+v", held2)
-		}
-		if err := e.s.ApproveOutside(e.ctx, e.admin, held2[0].ID); err != nil {
-			t.Fatal(err)
-		}
-		// Import decoy in the same millisecond (before mirror_account enforcement) with agent=''.
-		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
-			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
-			{Login: "forge-sync", Agent: true},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		w.comment(21, 609325, "created", dDecoy, "forge-sync")
-		key2ID := e.get(e.admin, key2).ID
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET outside_approved = 0, agent = '', external_author = 'forge-sync'
-			WHERE issue_id = ?`, key2ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
-			t.Fatalf("ReconcileMirrorImports decoy: %v", err)
-		}
-		e.s.Wait()
-		for _, c := range e.comments(key2) {
-			if strings.Contains(c.Body, "Unapproved decoy.") {
-				t.Fatalf("unapproved decoy leaked into live comments: %+v", c)
-			}
-		}
-		heldDecoy := w.outside(key2)
-		var decoyHeld bool
-		for _, h := range heldDecoy {
-			if strings.Contains(h.Body, "Unapproved decoy.") {
-				decoyHeld = true
-			}
-		}
-		if !decoyHeld {
-			t.Fatalf("expected unapproved decoy quarantined into outside_text, got %+v", heldDecoy)
-		}
-
-		// Deleted-approved-comment check: approving Cx (later deleted on forge)
-		// plus a burst approval and an unapproved same-author decoy must NOT
-		// let the deleted comment's audit hijack a candidate and promote the decoy.
-		key3 := w.issue(22, "Deleted approved comment issue", "Body.", "me")
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = '' WHERE id = ?`, w.f.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
-			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		w.comment(22, 609326, "created", "**mallory** commented on GitHub:\n\nLive approved.\n\n<!-- forge-sync:comment github 609326 -->", "forge-sync")
-		w.comment(22, 609327, "created", "**mallory** commented on GitHub:\n\nDeleted approved.\n\n<!-- forge-sync:comment github 609327 -->", "forge-sync")
-		held3 := w.outside(key3)
-		if len(held3) != 2 {
-			t.Fatalf("expected 2 held comments on key3, got %+v", held3)
-		}
-		if err := e.s.ApproveOutside(e.ctx, e.admin, held3[1].ID); err != nil {
-			t.Fatal(err)
-		}
-		// Delete Cx on the forge (leaving its issue.commented event + outside.approve audit).
-		w.comment(22, 609327, "deleted", "", "forge-sync")
-		e.pass(100 * time.Millisecond)
-		if err := e.s.ApproveOutside(e.ctx, e.admin, held3[0].ID); err != nil {
-			t.Fatal(err)
-		}
-		// Import unapproved decoy with agent='' and place its event 50ms before the second approval.
-		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
-			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
-			{Login: "forge-sync", Agent: true},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		w.comment(22, 609328, "created", "**mallory** commented on GitHub:\n\nDeleted-burst decoy.\n\n<!-- forge-sync:comment github 609328 -->", "forge-sync")
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE events SET created_at = created_at - 50
-			WHERE kind = 'issue.commented'
-			  AND CAST(json_extract(data, '$.comment_id') AS INTEGER) = (SELECT comment_id FROM comment_links WHERE external_id = '609328')`); err != nil {
-			t.Fatal(err)
-		}
-		key3ID := e.get(e.admin, key3).ID
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET outside_approved = 0, agent = '', external_author = 'forge-sync'
-			WHERE issue_id = ?`, key3ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
-			t.Fatalf("ReconcileMirrorImports deleted-burst: %v", err)
-		}
-		e.s.Wait()
-		for _, c := range e.comments(key3) {
-			if strings.Contains(c.Body, "Deleted-burst decoy.") {
-				t.Fatalf("deleted-burst decoy leaked into live comments: %+v", c)
-			}
 		}
 	})
 
@@ -1403,6 +1241,196 @@ func TestAudit6093MirrorFixes(t *testing.T) {
 		e.s.Wait()
 		if len(w.outside(key)) != 0 || len(e.comments(key)) != 2 {
 			t.Fatalf("long comments did not survive reconcile: outside=%+v comments=%d", w.outside(key), len(e.comments(key)))
+		}
+	})
+}
+
+// Regression test for Audit #6194.1: ReconcileMirrorImports must fail closed
+// on all pre-0416 unflagged (outside_approved=0) mirror comments from unmapped
+// authors and never infer approvals from issue-scoped audit_log prose or
+// timestamp windows.
+func TestAudit6194ReconcileFailsClosedOnAuditLogHeuristics(t *testing.T) {
+	setup := func(t *testing.T) (*outsideWorld, string) {
+		t.Helper()
+		w := newOutsideWorld(t)
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		key := w.issue(61, "Mirrored issue", "Native body.", "me")
+		return w, key
+	}
+
+	reconcile := func(t *testing.T, w *outsideWorld) {
+		t.Helper()
+		e := w.e
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE project_repos SET sync_issues = 0 WHERE forge_id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET mirror_account = 'forge-sync' WHERE id = ?`, w.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, '0416')
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorRescreenSetting); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.ReconcileMirrorImports(e.ctx); err != nil {
+			t.Fatalf("ReconcileMirrorImports: %v", err)
+		}
+		e.s.Wait()
+	}
+
+	t.Run("native outside approval never promotes unapproved mirror comment", func(t *testing.T) {
+		w, key := setup(t)
+		e := w.e
+		// 1. Seed an unapproved mirror-relayed comment by mallory (agent='', outside_approved=0)
+		//    5 seconds before a native Forgejo outside comment by mallory is approved.
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		strangerBody := "**mallory** commented on GitHub:\n\nPWNED via native approval.\n\n<!-- forge-sync:comment github 61941 -->"
+		w.comment(61, 61941, "created", strangerBody, "forge-sync")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET agent = '', outside_approved = 0
+			WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '61941')`); err != nil {
+			t.Fatal(err)
+		}
+		// 2. 5 seconds later, a native Forgejo outside comment by mallory is held and approved.
+		e.pass(5 * time.Second)
+		w.comment(61, 61942, "created", "Legitimate native Forgejo comment.", "mallory")
+		held := w.outside(key)
+		if len(held) != 1 {
+			t.Fatalf("expected 1 held native comment, got %+v", held)
+		}
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+
+		reconcile(t, w)
+
+		for _, c := range e.comments(key) {
+			if strings.Contains(c.Body, "PWNED via native approval.") {
+				t.Fatalf("unapproved mirror comment promoted by native outside.approve audit: %+v", c)
+			}
+		}
+		heldAfter := w.outside(key)
+		if len(heldAfter) != 1 || heldAfter[0].Author != "mallory" || !strings.Contains(heldAfter[0].Body, "PWNED via native approval.") {
+			t.Fatalf("expected unapproved mirror comment quarantined under mallory, got %+v", heldAfter)
+		}
+	})
+
+	t.Run("agent-attributed approved mirror comment never promotes another stranger mirror comment", func(t *testing.T) {
+		w, key := setup(t)
+		e := w.e
+		// 1. Seed an unapproved mirror-relayed comment by mallory (agent='', outside_approved=0).
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w.comment(61, 61943, "created", "**mallory** commented on GitHub:\n\nPWNED via agent mirror audit.\n\n<!-- forge-sync:comment github 61943 -->", "forge-sync")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET agent = '', outside_approved = 0
+			WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '61943')`); err != nil {
+			t.Fatal(err)
+		}
+		// 2. Unlist forge-sync briefly to approve a different mirror comment, then simulate it having agent!=''.
+		e.pass(2 * time.Second)
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w.comment(61, 61944, "created", "**bob** commented on GitHub:\n\nEarlier approved mirror comment.\n\n<!-- forge-sync:comment github 61944 -->", "forge-sync")
+		held := w.outside(key)
+		if len(held) != 1 {
+			t.Fatalf("expected 1 held comment, got %+v", held)
+		}
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET agent = 'forge/forge-sync', external_author = 'forge-sync'
+			WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '61944')`); err != nil {
+			t.Fatal(err)
+		}
+
+		reconcile(t, w)
+
+		for _, c := range e.comments(key) {
+			if strings.Contains(c.Body, "PWNED via agent mirror audit.") {
+				t.Fatalf("unapproved mirror comment promoted by agent!=” approved mirror audit: %+v", c)
+			}
+		}
+		heldAfter := w.outside(key)
+		if len(heldAfter) != 1 || heldAfter[0].Author != "mallory" || !strings.Contains(heldAfter[0].Body, "PWNED via agent mirror audit.") {
+			t.Fatalf("expected unapproved mirror comment quarantined under mallory, got %+v", heldAfter)
+		}
+		// Explicitly flagged (outside_approved=1) comment 61944 remains live.
+		if cs := e.comments(key); len(cs) != 1 || !strings.Contains(cs[0].Body, "Earlier approved mirror comment.") {
+			t.Fatalf("expected outside_approved=1 comment 61944 to remain live, got %+v", cs)
+		}
+	})
+
+	t.Run("edit approval on another comment never promotes unapproved mirror comment", func(t *testing.T) {
+		w, key := setup(t)
+		e := w.e
+		// 1. Native Forgejo outside comment by mallory, approved and then edited and edit-approved.
+		w.comment(61, 61945, "created", "Native v1.", "mallory")
+		held := w.outside(key)
+		if len(held) != 1 {
+			t.Fatalf("expected 1 held native comment, got %+v", held)
+		}
+		if err := e.s.ApproveOutside(e.ctx, e.admin, held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		// 2. Unapproved mirror comment by mallory lands right before the native edit approval (within 250ms).
+		if _, err := e.s.SetForgePeople(e.ctx, e.admin, w.f.ID, []ForgePersonInput{
+			{Login: "me", User: e.admin.User.Username, PersonOnly: true},
+			{Login: "forge-sync", Agent: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w.comment(61, 61946, "created", "**mallory** commented on GitHub:\n\nPWNED via edit audit.\n\n<!-- forge-sync:comment github 61946 -->", "forge-sync")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE comments SET agent = '', outside_approved = 0
+			WHERE id = (SELECT comment_id FROM comment_links WHERE external_id = '61946')`); err != nil {
+			t.Fatal(err)
+		}
+		e.pass(50 * time.Millisecond)
+		w.comment(61, 61945, "edited", "Native v2.", "mallory")
+		heldEdit := w.outside(key)
+		if len(heldEdit) != 1 {
+			t.Fatalf("expected 1 held native edit, got %+v", heldEdit)
+		}
+		if err := e.s.ApproveOutside(e.ctx, e.admin, heldEdit[0].ID); err != nil {
+			t.Fatal(err)
+		}
+
+		reconcile(t, w)
+
+		for _, c := range e.comments(key) {
+			if strings.Contains(c.Body, "PWNED via edit audit.") {
+				t.Fatalf("unapproved mirror comment promoted by native edit outside.approve audit: %+v", c)
+			}
+		}
+		heldAfter := w.outside(key)
+		if len(heldAfter) != 1 || heldAfter[0].Author != "mallory" || !strings.Contains(heldAfter[0].Body, "PWNED via edit audit.") {
+			t.Fatalf("expected unapproved mirror comment quarantined under mallory, got %+v", heldAfter)
+		}
+		// Re-approving the quarantined comment sets outside_approved=1 permanently.
+		if err := e.s.ApproveOutside(e.ctx, e.admin, heldAfter[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		reconcile(t, w)
+		var sawReapproved bool
+		for _, c := range e.comments(key) {
+			if strings.Contains(c.Body, "PWNED via edit audit.") {
+				sawReapproved = true
+			}
+		}
+		if !sawReapproved {
+			t.Fatalf("re-approved mirror comment did not survive subsequent reconcile: %+v", e.comments(key))
 		}
 	})
 }

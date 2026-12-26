@@ -844,16 +844,6 @@ func (s *Service) mirrorRescreenPending(ctx context.Context, q queryer) bool {
 	return strings.TrimSpace(v) != ""
 }
 
-// approveTxWindowMS is the fast-path maximum elapsed time between writing a
-// comment (or its issue.commented event) and its outside.approve audit_log row
-// inside the same SQLite write transaction in ApproveOutside (letInOutside).
-// approveSlowTxWindowMS is the fallback window when an in-transaction FTS
-// reindex takes longer than approveTxWindowMS.
-const (
-	approveTxWindowMS     = 250
-	approveSlowTxWindowMS = 10_000
-)
-
 // sqlLowerIn builds a SQL predicate matching lower(col) against vals (case-
 // insensitive). An empty list produces "0" so callers never emit invalid IN ().
 func sqlLowerIn(col string, vals []string) (string, []any) {
@@ -867,330 +857,6 @@ func sqlLowerIn(col string, vals []string) (string, []any) {
 		args[i] = strings.ToLower(strings.TrimSpace(v))
 	}
 	return "lower(" + col + ") IN (" + ph + ")", args
-}
-
-func parseOutsideCommentAuditDetail(detail string) (isEdit bool, author string, ok bool) {
-	const suffix = " from outside"
-	if !strings.HasSuffix(detail, suffix) {
-		return false, "", false
-	}
-	body := strings.TrimSuffix(detail, suffix)
-	if a, found := strings.CutPrefix(body, "approved a comment by "); found && strings.TrimSpace(a) != "" {
-		return false, strings.TrimSpace(a), true
-	}
-	if a, found := strings.CutPrefix(body, "approved an edit to a comment by "); found && strings.TrimSpace(a) != "" {
-		return true, strings.TrimSpace(a), true
-	}
-	return false, "", false
-}
-
-type mirrorCommentCandidate struct {
-	id, issueID          int64
-	extID, url           string
-	externalAuthor       string
-	agent, body          string
-	outsideApproved      bool
-	createdAt, updatedAt int64
-}
-
-// preserveApprovedMirrorComments identifies pre-WP-2705 mirror issue comments
-// that a person explicitly approved via ApproveOutside (before
-// comments.outside_approved existed). It matches each person outside.approve
-// audit_log row 1-to-1 against agent=” comments on the same issue whose
-// issue.commented event (or updated_at for an approved edit) was written in
-// the same SQLite write transaction (within approveTxWindowMS). Any ambiguity
-// (>1 matching candidate) or unapproved decoy fails closed.
-func preserveApprovedMirrorComments(ctx context.Context, t *tx, byIssue map[int64][]mirrorCommentCandidate) (map[int64]bool, error) {
-	preserved := map[int64]bool{}
-	for issueID, list := range byIssue {
-		hasCandidate := false
-		for _, c := range list {
-			if !c.outsideApproved && c.agent == "" {
-				hasCandidate = true
-				break
-			}
-		}
-		if !hasCandidate {
-			continue
-		}
-		eventAt := map[int64]int64{}
-		deletedEvents := []int64{}
-		erows, err := t.QueryContext(ctx, `SELECT CAST(json_extract(e.data, '$.comment_id') AS INTEGER), e.created_at,
-				EXISTS(SELECT 1 FROM comments c WHERE c.id = CAST(json_extract(e.data, '$.comment_id') AS INTEGER))
-			FROM events e
-			WHERE e.issue_id = ? AND e.kind = 'issue.commented'
-			  AND json_extract(e.data, '$.comment_id') IS NOT NULL`, issueID)
-		if err != nil {
-			return nil, err
-		}
-		for erows.Next() {
-			var cid, at int64
-			var exists bool
-			if err := erows.Scan(&cid, &at, &exists); err != nil {
-				erows.Close()
-				return nil, err
-			}
-			eventAt[cid] = at
-			if !exists {
-				deletedEvents = append(deletedEvents, at)
-			}
-		}
-		if err := erows.Close(); err != nil {
-			return nil, err
-		}
-		if err := erows.Err(); err != nil {
-			return nil, err
-		}
-
-		type auditRow struct {
-			detail    string
-			createdAt int64
-		}
-		arows, err := t.QueryContext(ctx, `SELECT detail, created_at
-			FROM audit_log
-			WHERE user_id IS NOT NULL AND action = 'outside.approve'
-			  AND target_type = 'issue' AND target_id = ?
-			  AND (detail LIKE 'approved a comment by % from outside'
-			       OR detail LIKE 'approved an edit to a comment by % from outside')
-			ORDER BY created_at, id`, issueID)
-		if err != nil {
-			return nil, err
-		}
-		var audits []auditRow
-		for arows.Next() {
-			var a auditRow
-			if err := arows.Scan(&a.detail, &a.createdAt); err != nil {
-				arows.Close()
-				return nil, err
-			}
-			audits = append(audits, a)
-		}
-		if err := arows.Close(); err != nil {
-			return nil, err
-		}
-		if err := arows.Err(); err != nil {
-			return nil, err
-		}
-		if len(audits) == 0 {
-			continue
-		}
-		type parsedAudit struct {
-			isEdit    bool
-			author    string
-			createdAt int64
-		}
-		var newAudits, editAudits []parsedAudit
-		for _, a := range audits {
-			isEdit, auditAuthor, ok := parseOutsideCommentAuditDetail(a.detail)
-			if !ok {
-				continue
-			}
-			pa := parsedAudit{isEdit: isEdit, author: auditAuthor, createdAt: a.createdAt}
-			if isEdit {
-				editAudits = append(editAudits, pa)
-			} else {
-				newAudits = append(newAudits, pa)
-			}
-		}
-		authorMatches := func(auditAuthor string, c mirrorCommentCandidate) bool {
-			if strings.EqualFold(auditAuthor, cmp(c.externalAuthor, "someone")) {
-				return true
-			}
-			if ra, _, rok := relayHeaderOf(c.body); rok && strings.EqualFold(auditAuthor, ra) {
-				return true
-			}
-			return false
-		}
-		if len(newAudits) > 0 {
-			// Include orphaned issue.commented events (comments deleted after
-			// approval) as non-preservable phantom candidates so an approval
-			// audit for a deleted comment can never hijack a live decoy.
-			type newCand struct {
-				live    bool
-				idx     int // index into list when live
-				evAt    int64
-				phantom bool
-			}
-			cands := make([]newCand, 0, len(list)+len(deletedEvents))
-			for ci, c := range list {
-				if c.agent != "" {
-					continue
-				}
-				evAt, hasEv := eventAt[c.id]
-				if !hasEv {
-					continue
-				}
-				cands = append(cands, newCand{live: true, idx: ci, evAt: evAt})
-			}
-			for _, evAt := range deletedEvents {
-				cands = append(cands, newCand{evAt: evAt, phantom: true})
-			}
-			auditUsed := make([]bool, len(newAudits))
-			candUsed := make([]bool, len(cands))
-			canMatchNew := func(ai, ci int, windowMS int64) bool {
-				a := newAudits[ai]
-				cand := cands[ci]
-				if a.createdAt < cand.evAt || a.createdAt-cand.evAt > windowMS {
-					return false
-				}
-				if cand.phantom {
-					return true
-				}
-				return authorMatches(a.author, list[cand.idx])
-			}
-			matchNewPass := func(windowMS int64) {
-				// 1. Iteratively resolve unambiguous 1-to-1 new-comment matches
-				// (handles sequential approvals within the window without letting
-				// an already-matched comment create ambiguity for the next one).
-				for {
-					progress := false
-					for ai := range newAudits {
-						if auditUsed[ai] {
-							continue
-						}
-						matchCI := -1
-						count := 0
-						for ci := range cands {
-							if candUsed[ci] {
-								continue
-							}
-							if canMatchNew(ai, ci, windowMS) {
-								matchCI = ci
-								count++
-								if count > 1 {
-									break
-								}
-							}
-						}
-						if count == 1 {
-							auditUsed[ai] = true
-							candUsed[matchCI] = true
-							if cands[matchCI].live {
-								c := list[cands[matchCI].idx]
-								if !c.outsideApproved {
-									preserved[c.id] = true
-								}
-							}
-							progress = true
-						}
-					}
-					if !progress {
-						break
-					}
-				}
-				// 2. For simultaneous new-comment approvals in the same window,
-				// decompose remaining new-comment audits and candidates into
-				// bipartite connected components and verify a true 1-to-1
-				// perfect matching (Hall's condition) before preserving.
-				seenA := make([]bool, len(newAudits))
-				seenC := make([]bool, len(cands))
-				for ai := range newAudits {
-					if auditUsed[ai] || seenA[ai] {
-						continue
-					}
-					var compA, compC []int
-					queueA := []int{ai}
-					seenA[ai] = true
-					for len(queueA) > 0 {
-						curA := queueA[0]
-						queueA = queueA[1:]
-						compA = append(compA, curA)
-						for ci := range cands {
-							if candUsed[ci] || seenC[ci] || !canMatchNew(curA, ci, windowMS) {
-								continue
-							}
-							seenC[ci] = true
-							compC = append(compC, ci)
-							for nextA := range newAudits {
-								if auditUsed[nextA] || seenA[nextA] || !canMatchNew(nextA, ci, windowMS) {
-									continue
-								}
-								seenA[nextA] = true
-								queueA = append(queueA, nextA)
-							}
-						}
-					}
-					if len(compC) == 0 || len(compC) != len(compA) {
-						continue
-					}
-					matchC := make([]int, len(compC))
-					for i := range matchC {
-						matchC[i] = -1
-					}
-					var dfs func(u int, vis []bool) bool
-					dfs = func(u int, vis []bool) bool {
-						for v := range compC {
-							if vis[v] || !canMatchNew(compA[u], compC[v], windowMS) {
-								continue
-							}
-							vis[v] = true
-							if matchC[v] == -1 || dfs(matchC[v], vis) {
-								matchC[v] = u
-								return true
-							}
-						}
-						return false
-					}
-					matched := 0
-					for u := range compA {
-						if dfs(u, make([]bool, len(compC))) {
-							matched++
-						}
-					}
-					if matched == len(compC) {
-						for _, aIdx := range compA {
-							auditUsed[aIdx] = true
-						}
-						for _, cIdx := range compC {
-							candUsed[cIdx] = true
-							if cands[cIdx].live {
-								c := list[cands[cIdx].idx]
-								if !c.outsideApproved {
-									preserved[c.id] = true
-								}
-							}
-						}
-					}
-				}
-			}
-			matchNewPass(approveTxWindowMS)
-			matchNewPass(approveSlowTxWindowMS)
-		}
-		// Edit approvals never enter component counting and never skip already-
-		// approved comments (an edit can target an already-approved comment):
-		// require a unique match across all candidates, and for the slow window
-		// also require updated_at > issue.commented event time (proving the
-		// comment was actually edited after creation).
-		for _, a := range editAudits {
-			matchEdits := func(windowMS int64, requireEdited bool) []mirrorCommentCandidate {
-				var matches []mirrorCommentCandidate
-				for _, c := range list {
-					if c.agent != "" || !authorMatches(a.author, c) {
-						continue
-					}
-					if a.createdAt < c.updatedAt || a.createdAt-c.updatedAt > windowMS {
-						continue
-					}
-					if requireEdited {
-						evAt, hasEv := eventAt[c.id]
-						if !hasEv || c.updatedAt <= evAt {
-							continue
-						}
-					}
-					matches = append(matches, c)
-				}
-				return matches
-			}
-			matches := matchEdits(approveTxWindowMS, false)
-			if len(matches) == 0 {
-				matches = matchEdits(approveSlowTxWindowMS, true)
-			}
-			if len(matches) == 1 && !matches[0].outsideApproved {
-				preserved[matches[0].id] = true
-			}
-		}
-	}
-	return preserved, nil
 }
 
 type mirrorReconcileResult struct {
@@ -1264,8 +930,11 @@ func (s *Service) screenStoredMirrorCommentErr(ctx context.Context, q queryer, f
 //   - Preserves published mirrored issues & comments whose relayed author is
 //     already a mapped source-forge Waypoint person (even on sync_issues=0
 //     repos), replacing stale mirror-agent attribution in place.
-//   - Preserves pre-upgrade person-approved mirror issue comments via strict
-//     1-to-1 transaction-timestamp matching against audit_log + events.
+//   - Preserves mirror issue comments already marked outside_approved = 1
+//     and fails closed by quarantining pre-0416 unflagged mirror comments
+//     (outside_approved = 0) whose relayed author is not a mapped person into
+//     outside_text for human approval (never inferring per-comment approvals
+//     from issue-scoped audit_log prose or timestamp windows).
 //   - Quarantines unmapped/stranger issues and comments under their unwrapped
 //     (author, relayed_from) so mapping the real author via SetForgePeople
 //     releases them immediately without waiting for a repo sync.
@@ -1400,10 +1069,18 @@ func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, acc
 		}
 	}
 
-	// 2. Mirrored issue comments: preserve pre-upgrade approved comments and
-	// mapped source-forge people's comments; quarantine strangers under their
-	// unwrapped (author, relayed_from).
-	crows, err := t.QueryContext(ctx, `SELECT c.id, c.issue_id, l.external_id, l.url, c.external_author, c.agent, c.body, c.outside_approved, c.created_at, c.updated_at
+	// 2. Mirrored issue comments: preserve comments explicitly flagged
+	// outside_approved=1 and mapped source-forge people's comments; fail closed
+	// on all other unflagged mirror comments by quarantining them into
+	// outside_text under their unwrapped (author, relayed_from).
+	type mirrorCommentRow struct {
+		id, issueID          int64
+		extID, url           string
+		body                 string
+		outsideApproved      bool
+		createdAt, updatedAt int64
+	}
+	crows, err := t.QueryContext(ctx, `SELECT c.id, c.issue_id, l.external_id, l.url, c.body, c.outside_approved, c.created_at, c.updated_at
 		FROM comments c
 		JOIN comment_links l ON l.comment_id = c.id AND l.origin = 1
 		WHERE l.forge_id = ? AND lower(c.external_author) = lower(?)
@@ -1411,16 +1088,14 @@ func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, acc
 	if err != nil {
 		return res, err
 	}
-	var comments []mirrorCommentCandidate
-	byIssue := map[int64][]mirrorCommentCandidate{}
+	var comments []mirrorCommentRow
 	for crows.Next() {
-		var c mirrorCommentCandidate
-		if err := crows.Scan(&c.id, &c.issueID, &c.extID, &c.url, &c.externalAuthor, &c.agent, &c.body, &c.outsideApproved, &c.createdAt, &c.updatedAt); err != nil {
+		var c mirrorCommentRow
+		if err := crows.Scan(&c.id, &c.issueID, &c.extID, &c.url, &c.body, &c.outsideApproved, &c.createdAt, &c.updatedAt); err != nil {
 			crows.Close()
 			return res, err
 		}
 		comments = append(comments, c)
-		byIssue[c.issueID] = append(byIssue[c.issueID], c)
 	}
 	if err := crows.Close(); err != nil {
 		return res, err
@@ -1428,23 +1103,9 @@ func (s *Service) reconcileForgeMirror(ctx context.Context, t *tx, f *Forge, acc
 	if err := crows.Err(); err != nil {
 		return res, err
 	}
-	preserved, err := preserveApprovedMirrorComments(ctx, t, byIssue)
-	if err != nil {
-		return res, err
-	}
 	reindexed := map[int64]bool{}
 	for _, c := range comments {
 		if c.outsideApproved {
-			continue
-		}
-		if preserved[c.id] {
-			extAuthor := c.externalAuthor
-			if ra, _, ok := relayHeaderOf(c.body); ok && ra != "" {
-				extAuthor = ra
-			}
-			if _, err := t.ExecContext(ctx, `UPDATE comments SET outside_approved = 1, external_author = ? WHERE id = ?`, extAuthor, c.id); err != nil {
-				return res, err
-			}
 			continue
 		}
 		screen, err := s.screenStoredMirrorCommentErr(ctx, t, &fMirror, account, c.body)
