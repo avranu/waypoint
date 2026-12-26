@@ -1182,7 +1182,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return res.Result, nil, t, cliErrf("claude reported an error: %s", excerpt(orStr(res.Result, res.Subtype), 300))
 		}
 		structured := bytes.TrimSpace(res.StructuredOutput)
-		if len(structured) == 0 || string(structured) == "null" {
+		if len(structured) == 0 || string(structured) == "null" || string(structured) == `""` {
 			structured = nil
 		}
 		if structured == nil && in.JSONSchema != "" {
@@ -2021,7 +2021,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return res.Response, nil, t, cliErrf("antigravity reported an error: %s", excerpt(orStr(res.Error, orStr(res.Response, res.Status)), 300))
 		}
 		structured := bytes.TrimSpace(res.StructuredOutput)
-		if len(structured) == 0 || string(structured) == "null" {
+		if len(structured) == 0 || string(structured) == "null" || string(structured) == `""` {
 			structured = nil
 		}
 		if structured == nil && in.JSONSchema != "" {

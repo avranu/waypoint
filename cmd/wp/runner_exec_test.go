@@ -1541,4 +1541,69 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-edit-1","stat
 			t.Errorf("pushed file = %q, want edited", got)
 		}
 	})
+
+	t.Run("codex_whitespace_output_fails_and_preserves_cli_error", func(t *testing.T) {
+		fakeCLI(t, "codex", `#!/bin/sh
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"   \n\t "}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":140,"cached_input_tokens":20,"output_tokens":6}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "codex", Model: "gpt-5", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "codex ended without an answer") {
+			t.Fatalf("outcome = %+v, want codex ended without an answer", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		tok, _ := res["tokens"].(tokenUse)
+		if tok.Input != 120 || tok.CacheRead != 20 || tok.Output != 6 {
+			t.Errorf("tokens = %+v, want preserved codex usage (Input=120, CacheRead=20, Output=6)", tok)
+		}
+
+		// When turn.failed accompanies a whitespace-only message, the CLI/quota error must win.
+		fakeCLI(t, "codex", `#!/bin/sh
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"   "}}'
+printf '%s\n' '{"type":"turn.failed","error":{"message":"weekly usage limit reached"}}'
+`)
+		o2 := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "codex", Model: "gpt-5", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o2.State != "failed" || !strings.Contains(o2.Error, "weekly usage limit reached") {
+			t.Fatalf("outcome = %+v, want CLI/quota failure preserved", o2)
+		}
+	})
+
+	t.Run("cursor_whitespace_output_fails_and_preserves_tokens", func(t *testing.T) {
+		fakeCLI(t, "cursor-agent", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"  \n\t ","usage":{"inputTokens":111,"outputTokens":7,"cacheReadTokens":3,"cacheWriteTokens":2}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "cursor", Model: "auto", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "cursor-agent ended without an answer") {
+			t.Fatalf("outcome = %+v, want cursor-agent ended without an answer", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		tok, _ := res["tokens"].(tokenUse)
+		if tok.Input != 113 || tok.Output != 7 || tok.CacheRead != 3 {
+			t.Errorf("tokens = %+v, want preserved cursor usage (Input=113, Output=7, CacheRead=3)", tok)
+		}
+	})
+
+	t.Run("claude_empty_json_string_structured_output_fails", func(t *testing.T) {
+		fakeCLI(t, "claude", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"  ","structured_output":"","usage":{"input_tokens":80,"output_tokens":3}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "claude", Model: "sonnet", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "claude ended without an answer") {
+			t.Fatalf("outcome = %+v, want claude ended without an answer", o)
+		}
+	})
 }
