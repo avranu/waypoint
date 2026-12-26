@@ -3554,15 +3554,10 @@ func (s *Service) tellAudit(ctx context.Context, a *CodeAudit) {
 	s.notifyURL(ctx, who, nil, NotifyAudit, auditHeadline(a), text, fmt.Sprintf("/audits/%d", a.ID))
 }
 
-// messageSession queues text for the session that asked for an audit, once
+// messageSessionAs queues text for the session that asked for an audit, once
 // per key, and has it typed in (waiting for the session when the audit is
-// blocking).
-func (s *Service) messageSession(ctx context.Context, a *CodeAudit, text, key string) {
-	s.messageSessionAs(ctx, a, text, key, false)
-}
-
-// messageSessionAs is messageSession, passive when it is news that waits for
-// the session's next prompt and never wakes it.
+// blocking); passive when it is news that waits for the session's next prompt
+// and never wakes it.
 func (s *Service) messageSessionAs(ctx context.Context, a *CodeAudit, text, key string, passive bool) {
 	m, err := s.storeMessage(ctx, a.sessionID, text, key, messageFrom{}, passive)
 	if err != nil {
