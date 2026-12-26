@@ -644,23 +644,26 @@ func (s *Service) recordCheck(ctx context.Context, w *watchRow, ok bool, note st
 	}
 }
 
-// sessionBranchForgeMatchSQL ensures a session-branch PR match stays on the
-// request/session project's forge (or, when no project repo attachment exists,
-// requires that no other forge hosts the same owner/name repo). It is spliced
-// into queries that alias requests as r, agent_sessions as x and
-// pull_requests as pr.
-const sessionBranchForgeMatchSQL = `(
-		EXISTS (
+// requestPRScopeSQL ensures a linked-issue PR match stays within the request's
+// project when project-scoped (preventing private-project PRs from leaking
+// into shared-project request notes/audit logs), and within projects visible to
+// the request's owner (on a single unambiguous forge) for personal me requests.
+// Spliced into queries that alias requests as r and pull_requests as pr.
+const requestPRScopeSQL = `(
+		(r.project_id IS NOT NULL AND EXISTS (
 			SELECT 1 FROM project_repos rr
-			WHERE rr.project_id = COALESCE(r.project_id, x.project_id)
+			WHERE rr.project_id = r.project_id
 			  AND rr.forge_id = pr.forge_id
 			  AND rr.repo = pr.repo COLLATE NOCASE
-		)
+		))
 		OR (
-			NOT EXISTS (
-				SELECT 1 FROM project_repos rr
-				WHERE rr.project_id = COALESCE(r.project_id, x.project_id)
-				  AND rr.repo = pr.repo COLLATE NOCASE
+			r.project_id IS NULL
+			AND EXISTS (
+				SELECT 1 FROM project_repos vr
+				WHERE vr.forge_id = pr.forge_id
+				  AND vr.repo = pr.repo COLLATE NOCASE
+				  AND (EXISTS (SELECT 1 FROM users u WHERE u.id = r.user_id AND u.is_admin = 1)
+				       OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = vr.project_id AND pm.user_id = r.user_id))
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM project_repos orr
@@ -673,6 +676,53 @@ const sessionBranchForgeMatchSQL = `(
 		)
 	)`
 
+// sessionBranchForgeMatchSQL ensures a session-branch PR match stays on the
+// request's project when project-scoped (so private-project PRs never leak
+// into shared-project notes/MootProof/audit logs), and on a forge/project
+// visible to the request's owner for personal me requests. It is spliced into
+// queries that alias requests as r, agent_sessions as x and pull_requests as pr.
+const sessionBranchForgeMatchSQL = `(
+		(r.project_id IS NOT NULL AND EXISTS (
+			SELECT 1 FROM project_repos rr
+			WHERE rr.project_id = r.project_id
+			  AND rr.forge_id = pr.forge_id
+			  AND rr.repo = pr.repo COLLATE NOCASE
+		))
+		OR (
+			r.project_id IS NULL
+			AND EXISTS (
+				SELECT 1 FROM project_repos vr
+				WHERE vr.forge_id = pr.forge_id
+				  AND vr.repo = pr.repo COLLATE NOCASE
+				  AND (EXISTS (SELECT 1 FROM users u WHERE u.id = r.user_id AND u.is_admin = 1)
+				       OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = vr.project_id AND pm.user_id = r.user_id))
+			)
+			AND (
+				(x.project_id IS NOT NULL AND EXISTS (
+					SELECT 1 FROM project_repos rr
+					WHERE rr.project_id = x.project_id
+					  AND rr.forge_id = pr.forge_id
+					  AND rr.repo = pr.repo COLLATE NOCASE
+				))
+				OR (
+					(x.project_id IS NULL OR NOT EXISTS (
+						SELECT 1 FROM project_repos rr
+						WHERE rr.project_id = x.project_id
+						  AND rr.repo = pr.repo COLLATE NOCASE
+					))
+					AND NOT EXISTS (
+						SELECT 1 FROM project_repos orr
+						WHERE orr.repo = pr.repo COLLATE NOCASE AND orr.forge_id != pr.forge_id
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM pull_requests ofp
+						WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id
+					)
+				)
+			)
+		)
+	)`
+
 // staleSweepBatch is how many candidates one stale-sweep query reads. The
 // sweeps page by request id (id > cursor) until a short page, so the batch
 // bounds memory per query, not how many requests a sweep reaches.
@@ -681,15 +731,17 @@ const staleSweepBatch = 200
 // closeStaleMergedPRsSQL finds open requests whose pull request merged after
 // they were asked: the PR linked to the request's issue, or the PR for the
 // session branch the agent asked from. Parameters: cursor id, batch size.
-const closeStaleMergedPRsSQL = `SELECT id, repo, number FROM (
-		SELECT r.id, pr.repo, pr.number
+const closeStaleMergedPRsSQL = `SELECT id, repo, number, title FROM (
+		SELECT r.id, pr.repo, pr.number, r.title
 		FROM requests r
 		JOIN external_links l ON l.issue_id = r.issue_id AND l.kind = 'pull'
 		JOIN pull_requests pr ON pr.repo = l.repo COLLATE NOCASE AND pr.number = l.number
 		WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.issue_id IS NOT NULL
 		  AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
+		  AND pr.outside = 0
+		  AND ` + requestPRScopeSQL + `
 		UNION
-		SELECT r.id, pr.repo, pr.number
+		SELECT r.id, pr.repo, pr.number, r.title
 		FROM requests r
 		JOIN agent_sessions x ON x.id = r.session_id
 		JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
@@ -704,7 +756,7 @@ const closeStaleMergedPRsSQL = `SELECT id, repo, number FROM (
 // closeStaleClosedBranchPRsSQL finds open requests from a session branch
 // whose pull request closed unmerged after they were asked, with no other
 // open PR for that branch. Parameters: cursor id, batch size.
-const closeStaleClosedBranchPRsSQL = `SELECT r.id, pr.repo, pr.number
+const closeStaleClosedBranchPRsSQL = `SELECT r.id, pr.repo, pr.number, r.title
 	FROM requests r
 	JOIN agent_sessions x ON x.id = r.session_id
 	JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
@@ -973,7 +1025,7 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 			}
 			// Superseded by a visible non-draft Done issue, or marked duplicate
 			// of a visible non-draft resolved issue (since the request was filed).
-			if relKind, relKey, relStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, q, ownerActor, targetIssueID.Int64, createdAt, true); err == nil && found {
+			if relKind, relKey, relStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, q, ownerActor, projectID, targetIssueID.Int64, createdAt, true); err == nil && found {
 				if relKind == "duplicates" {
 					return fmt.Sprintf("Closed automatically: %s duplicates %s (%s), so this request is moot.", key, relKey, relStatus)
 				}
@@ -1006,7 +1058,7 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 	// 4. Pre-ship workflow action/command whose linked issue PR or session branch PR merged.
 	if isPreShipWorkflowRequest(kind, title, cells) {
 		if targetIssueID.Valid {
-			if prRepo, prNum, prState, found, err := s.lookupIssueTerminalPRTx(ctx, q, projectID, targetIssueID.Int64, createdAt); err == nil && found && prState == "merged" {
+			if prRepo, prNum, prState, found, err := s.lookupIssueTerminalPRTx(ctx, q, ownerActor, projectID, targetIssueID.Int64, createdAt); err == nil && found && prState == "merged" {
 				return fmt.Sprintf("Closed automatically: pull request %s#%d merged since this was asked, so this pre-ship request is moot.", prRepo, prNum)
 			}
 		}
@@ -1090,14 +1142,22 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 	return ""
 }
 
-// prStaleNote scans a (request id, repo, number) row into the closing note.
+// prStaleNote scans a (request id, repo, number, title) row into the closing
+// note, skipping prerequisite-gated and post-merge/post-deploy requests which
+// become actionable (not moot) when the PR finishes.
 func prStaleNote(noteFmt string) func(*sql.Rows) (int64, string, error) {
 	return func(rows *sql.Rows) (int64, string, error) {
 		var id int64
-		var repo string
+		var repo, title string
 		var number int
-		err := rows.Scan(&id, &repo, &number)
-		return id, fmt.Sprintf(noteFmt, repo, number), err
+		err := rows.Scan(&id, &repo, &number, &title)
+		if err != nil {
+			return id, "", err
+		}
+		if isPostCompletionOrPrereqTitle(title) {
+			return id, "", nil
+		}
+		return id, fmt.Sprintf(noteFmt, repo, number), nil
 	}
 }
 

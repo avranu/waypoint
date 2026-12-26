@@ -60,7 +60,7 @@ var (
 	explicitRepoPRRE      = lazyre.New(`\b([\w.-]+/[\w.-]+)#([1-9]\d*)\b`)
 	explicitTitlePRRE     = lazyre.New(`(?i)\b(?:PR|pull\s+request)\s+#?([1-9]\d*)\b`)
 	prematurePrereqRE     = lazyre.New(`(?i)\b(?:once|after|when)\s+([A-Z][A-Z0-9]{1,9}-\d+)\s+is\s+(?:done|released|merged|shipped|complete|completed)\b`)
-	postMergeTitleRE      = lazyre.New(`(?i)\b(?:after\b.*\b(?:merg\w*|deploy\w*|ship\w*|releas\w*|land\w*)|roll\s*out\b.*\b(?:merged|pr\b|#\d+)|deploy\b.*\b(?:after|merged|pr\s*#?\d+)|once\b.*\b(?:merged|lands|deployed|released|shipped)|backport|revert|cherry[- ]?pick|post[- ]?(?:merge|deploy)|follow[- ]?up)\b`)
+	postMergeTitleRE      = lazyre.New(`(?i)\b(?:after\b.*\b(?:merg\w*|deploy\w*|ship\w*|releas\w*|land\w*|finish\w*|complet\w*|(?:is|gets)\s+(?:done|complete|live)|goes\s+live)|(?:once|when)\b.*\b(?:merges|merged|deploys|deployed|ships|shipped|releases|released|lands|landed|finishes|finished|completes|completed|(?:is|gets)\s+(?:done|complete|live)|goes\s+live)|(?:once|when)\s+(?:done|complete|live)\b|roll\s*out\b.*\b(?:merged|pr\b|#\d+)|deploy\b.*\b(?:after|merged|pr\s*#?\d+)|backport|revert|cherry[- ]?pick|post[- ]?(?:merge|deploy)|follow[- ]?up)\b`)
 	preMergeFilingTitleRE = lazyre.New(`(?i)\b(?:close\s+(?:this\s+|the\s+)?pr\b|merge\s+(?:this\s+|the\s+)?pr\b|failed\s+codeql|codeql\s+(?:report|image|scan|check)|fix\s+ci\s+(?:on|for)\s+pr\b|rebase\s+pr\b)`)
 	codeqlTitleRE         = lazyre.New(`(?i)\b(?:failed\s+codeql|codeql\s+(?:report|image|scan|check))\b`)
 	preShipVetoRE         = lazyre.New(`(?i)\b(?:investigate|why\b|debug|diagnose|do\s+not|don't|never)\b`)
@@ -134,11 +134,13 @@ func (s *Service) resolveSingleTitleIssueTx(ctx context.Context, q queryer, acto
 
 // lookupIssueSupersededOrDupTx checks whether targetIssueID is superseded by a
 // visible non-draft Done issue (or, when checkDuplicates is true, marked a
-// duplicate of a visible non-draft Done/Canceled issue). When minTimeMS > 0,
-// requires the relation or target resolution to be at/after minTimeMS. Always
-// requires a non-nil actor with a user so private-project and draft issues
-// never leak into errors, notes, MootProof, or audit logs (fail closed).
-func (s *Service) lookupIssueSupersededOrDupTx(ctx context.Context, q queryer, actor *Actor, targetIssueID int64, minTimeMS int64, checkDuplicates bool) (kind, key, status string, found bool, err error) {
+// duplicate of a visible non-draft Done/Canceled issue). When projectID is valid,
+// the superseding/duplicate issue must also belong to that project so shared
+// project requests never persist private-project issue keys into notes,
+// MootProof, or audit_log readable by other project editors/owners. When
+// minTimeMS > 0, requires the relation or target resolution to be at/after
+// minTimeMS. Always requires a non-nil actor with a user (fail closed).
+func (s *Service) lookupIssueSupersededOrDupTx(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64, targetIssueID int64, minTimeMS int64, checkDuplicates bool) (kind, key, status string, found bool, err error) {
 	if actor == nil || actor.User == nil || targetIssueID <= 0 {
 		return "", "", "", false, nil
 	}
@@ -151,6 +153,10 @@ func (s *Service) lookupIssueSupersededOrDupTx(ctx context.Context, q queryer, a
 		vis,
 	}
 	supArgs := append([]any{targetIssueID}, vargs...)
+	if projectID.Valid {
+		supConds = append(supConds, "s.project_id = ?")
+		supArgs = append(supArgs, projectID.Int64)
+	}
 	if minTimeMS > 0 {
 		supConds = append(supConds, "max(ir.created_at, coalesce(s.resolved_at, 0)) >= ?")
 		supArgs = append(supArgs, minTimeMS)
@@ -181,6 +187,10 @@ func (s *Service) lookupIssueSupersededOrDupTx(ctx context.Context, q queryer, a
 		dvis,
 	}
 	dupArgs := append([]any{targetIssueID}, dvargs...)
+	if projectID.Valid {
+		dupConds = append(dupConds, "t2.project_id = ?")
+		dupArgs = append(dupArgs, projectID.Int64)
+	}
 	if minTimeMS > 0 {
 		dupConds = append(dupConds, "max(ir.created_at, coalesce(t2.resolved_at, 0)) >= ?")
 		dupArgs = append(dupArgs, minTimeMS)
@@ -235,7 +245,8 @@ func isBoundedAuditSpan(text string, start, end int) bool {
 // splitSimpleShellTokens splits a single non-compound shell command into
 // tokens while respecting single and double quotes so quoted flag messages
 // (e.g. `-m "still open"`) do not masquerade as positional tokens. Returns
-// ok=false if an unclosed quote is encountered (fail closed).
+// ok=false if an unclosed quote or bash ANSI-C $'...' quote is encountered
+// (fail closed, since POSIX sh and bash disagree on \' inside $'...').
 func splitSimpleShellTokens(s string) ([]string, bool) {
 	var toks []string
 	var cur strings.Builder
@@ -261,6 +272,9 @@ func splitSimpleShellTokens(s string) ([]string, bool) {
 			cur.WriteByte(s[i])
 			inToken = true
 			continue
+		}
+		if ch == '$' && i+1 < len(s) && s[i+1] == '\'' {
+			return nil, false
 		}
 		if ch == '\'' || ch == '"' {
 			quote = ch
@@ -290,7 +304,8 @@ func splitSimpleShellTokens(s string) ([]string, bool) {
 // hasShellCompoundOrRedirect reports whether cmd contains shell compound
 // operators (&&, ||, &, ;, |, newlines), redirections (>, >>, <), command
 // substitutions ($(...) or backticks, including inside double quotes where
-// POSIX sh/bash evaluates them), or unclosed quotes (fail closed).
+// POSIX sh/bash evaluates them), bash ANSI-C $'...' quoting (where \' escapes
+// rather than closes a quote), or unclosed quotes (fail closed).
 func hasShellCompoundOrRedirect(cmd string) bool {
 	var quote byte
 	for i := 0; i < len(cmd); i++ {
@@ -327,7 +342,7 @@ func hasShellCompoundOrRedirect(cmd string) bool {
 		case '&', ';', '|', '\n', '\r', '>', '<', '`':
 			return true
 		case '$':
-			if i+1 < len(cmd) && cmd[i+1] == '(' {
+			if i+1 < len(cmd) && (cmd[i+1] == '(' || cmd[i+1] == '\'') {
 				return true
 			}
 		}
@@ -337,9 +352,13 @@ func hasShellCompoundOrRedirect(cmd string) bool {
 
 // hasMutatingHTTPFlags reports whether a curl/wget diagnostic command passes
 // any HTTP mutation flag (non-GET/HEAD method, request body, --json, form/file
-// upload) or file-writing/config flag (-o/--output, -O/--remote-name/--output-document,
-// -D/--dump-header, -c/--cookie-jar, -K/--config, -P/--directory-prefix, etc.).
-// Fails closed on unclosed quotes or missing method arguments.
+// upload), file-writing/config flag (-o/--output, -O/--remote-name, -a,
+// --save-cookies, -P/--directory-prefix, -K/--config, -e/--execute, etc.),
+// writes to disk by default (plain wget without -O - / --output-document=- /
+// --spider), or passes an unrecognized flag. Curl and wget use separate
+// allowlists so wget boolean flags (-b, -r, -m, -E, -H, -x) can never swallow
+// subsequent file-writing flags. Fails closed on unclosed/$' quotes or missing
+// flag values.
 func hasMutatingHTTPFlags(cmd string) bool {
 	toks, ok := splitSimpleShellTokens(cmd)
 	if !ok || len(toks) == 0 {
@@ -353,16 +372,95 @@ func hasMutatingHTTPFlags(cmd string) bool {
 		m = strings.ToUpper(strings.TrimSpace(m))
 		return m == "GET" || m == "HEAD"
 	}
-	// Short curl/wget flags that consume the remainder of the short-flag
-	// cluster (or the next token) as a non-mutating value so characters inside
-	// an attached header/user-agent value (e.g. -H"X-Out: 1") aren't misread.
-	valueShortFlag := func(b byte) bool {
-		switch b {
-		case 'H', 'A', 'e', 'u', 'm', 'w', 'b', 'E', 'r', 'x', 'U', 'z', 'Y', 'y':
-			return true
+
+	if bin == "curl" {
+		for i := 1; i < len(toks); i++ {
+			tok := toks[i]
+			if tok == "--" {
+				break
+			}
+			if !strings.HasPrefix(tok, "-") || tok == "-" {
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				name, val, hasEq := strings.Cut(strings.ToLower(tok), "=")
+				switch name {
+				case "--request", "--method":
+					if !hasEq {
+						if i+1 >= len(toks) {
+							return true
+						}
+						i++
+						val = toks[i]
+					}
+					if !isReadOnlyMethod(val) {
+						return true
+					}
+				case "--silent", "--show-error", "--location", "--fail", "--fail-with-body",
+					"--include", "--head", "--verbose", "--insecure", "--compressed",
+					"--globoff", "--no-buffer", "--ipv4", "--ipv6", "--http1.1", "--http2",
+					"--get", "--netrc", "--disable", "--no-progress-meter", "--raw",
+					"--tlsv1.2", "--tlsv1.3", "--retry-all-errors", "--tcp-nodelay",
+					"--no-keepalive", "--path-as-is":
+					if hasEq {
+						return true
+					}
+				case "--header", "--user-agent", "--referer", "--user",
+					"--max-time", "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time",
+					"--write-out", "--cookie", "--cert", "--cacert", "--capath", "--key",
+					"--range", "--proxy", "--proxy-user", "--noproxy", "--resolve", "--connect-to",
+					"--interface", "--limit-rate", "--max-redirs", "--oauth2-bearer", "--url":
+					if !hasEq {
+						if i+1 >= len(toks) {
+							return true
+						}
+						i++
+					}
+				default:
+					return true
+				}
+				continue
+			}
+			// Short-flag cluster (single '-') for curl.
+			flags := tok[1:]
+			for j := 0; j < len(flags); j++ {
+				ch := flags[j]
+				switch ch {
+				case 's', 'S', 'L', 'f', 'i', 'I', 'v', 'k', '4', '6', 'g', 'N', 'q', 'G', 'n', '0', '1', '2', '3':
+					// Safe read-only boolean curl flags.
+				case 'X':
+					method := flags[j+1:]
+					if method == "" {
+						if i+1 >= len(toks) {
+							return true
+						}
+						i++
+						method = toks[i]
+					}
+					if !isReadOnlyMethod(method) {
+						return true
+					}
+					j = len(flags)
+				case 'H', 'A', 'e', 'u', 'm', 'w', 'b', 'E', 'r', 'x', 'U', 'z', 'Y', 'y':
+					// Safe read-only value-taking curl short flags.
+					if j+1 == len(flags) {
+						if i+1 >= len(toks) {
+							return true
+						}
+						i++
+					}
+					j = len(flags)
+				default:
+					return true
+				}
+			}
 		}
 		return false
 	}
+
+	// wget writes the downloaded resource to disk by default unless stdout-only
+	// (-O - / --output-document=-) or --spider is explicitly requested.
+	stdoutOnly := false
 	for i := 1; i < len(toks); i++ {
 		tok := toks[i]
 		if tok == "--" {
@@ -374,7 +472,7 @@ func hasMutatingHTTPFlags(cmd string) bool {
 		if strings.HasPrefix(tok, "--") {
 			name, val, hasEq := strings.Cut(strings.ToLower(tok), "=")
 			switch name {
-			case "--request", "--method":
+			case "--method":
 				if !hasEq {
 					if i+1 >= len(toks) {
 						return true
@@ -385,53 +483,98 @@ func hasMutatingHTTPFlags(cmd string) bool {
 				if !isReadOnlyMethod(val) {
 					return true
 				}
-			case "--json", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
-				"--form", "--form-string", "--upload-file",
-				"--post-data", "--post-file", "--body-data", "--body-file",
-				"--output", "--remote-name", "--remote-name-all",
-				"--output-document", "--directory-prefix", "--output-file", "--append-output",
-				"--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--config":
-				return true
-			}
-			continue
-		}
-		// Short-flag cluster (single '-').
-		flags := tok[1:]
-		for j := 0; j < len(flags); j++ {
-			ch := flags[j]
-			switch ch {
-			case 'd', 'F', 'T', 'o', 'O', 'D', 'c', 'K', 'P':
-				return true
-			case 'X':
-				method := flags[j+1:]
-				if method == "" {
+			case "--output-document":
+				if !hasEq {
 					if i+1 >= len(toks) {
 						return true
 					}
 					i++
-					method = toks[i]
+					val = toks[i]
 				}
-				if !isReadOnlyMethod(method) {
+				if val != "-" {
 					return true
 				}
-				j = len(flags) // rest of cluster was the method
-			default:
-				if valueShortFlag(ch) {
-					if j+1 == len(flags) && i+1 < len(toks) {
-						i++
-					}
-					j = len(flags) // rest of cluster was the flag's value
+				stdoutOnly = true
+			case "--spider":
+				if hasEq {
+					return true
 				}
+				stdoutOnly = true
+			case "--quiet", "--no-verbose", "--verbose", "--debug", "--server-response",
+				"--no-check-certificate", "--auth-no-challenge", "--content-on-error",
+				"--inet4-only", "--inet6-only", "--no-cache", "--no-cookies", "--no-proxy",
+				"--no-hsts", "--https-only", "--retry-connrefused", "--show-progress":
+				if hasEq {
+					return true
+				}
+			case "--header", "--user-agent", "--referer",
+				"--timeout", "--dns-timeout", "--connect-timeout", "--read-timeout",
+				"--tries", "--wait", "--waitretry",
+				"--ca-certificate", "--ca-directory", "--certificate", "--private-key",
+				"--http-user", "--http-password", "--user", "--password",
+				"--max-redirect", "--prefer-family", "--load-cookies",
+				"--compression", "--secure-protocol", "--progress":
+				if !hasEq {
+					if i+1 >= len(toks) {
+						return true
+					}
+					i++
+				}
+			default:
+				return true
+			}
+			continue
+		}
+		// Short-flag cluster (single '-') for wget.
+		flags := tok[1:]
+		for j := 0; j < len(flags); j++ {
+			ch := flags[j]
+			switch ch {
+			case 'q', 'v', 'd', 'S', '4', '6':
+				// Safe read-only boolean wget flags.
+			case 'n':
+				// Only -nv (--no-verbose) is safe; -nc/-nd/-nH/-np are file-download flags.
+				if j+1 >= len(flags) || flags[j+1] != 'v' {
+					return true
+				}
+				j++
+			case 'O':
+				val := flags[j+1:]
+				if val == "" {
+					if i+1 >= len(toks) {
+						return true
+					}
+					i++
+					val = toks[i]
+				}
+				if val != "-" {
+					return true
+				}
+				stdoutOnly = true
+				j = len(flags)
+			case 't', 'T', 'w', 'U':
+				// Safe read-only value-taking wget short flags.
+				if j+1 == len(flags) {
+					if i+1 >= len(toks) {
+						return true
+					}
+					i++
+				}
+				j = len(flags)
+			default:
+				return true
 			}
 		}
 	}
-	return false
+	return !stdoutOnly
 }
 
 // auditMarkPositionals extracts only the positional arguments of a
-// `wp audit mark ...` command, skipping value-taking flags (-m, --message,
-// --note, --issue, --evidence, -p, --project, --reason, etc.) so words or
-// decimals inside quoted flag values never masquerade as verdicts or finding IDs.
+// `wp audit mark ...` command, skipping value-taking flags in both single-dash
+// and double-dash forms (-m, -message, --message, -note, --note, -issue,
+// --issue, -evidence, --evidence, -p, -project, --project, -reason, --reason,
+// etc., matching Go's flag.FlagSet) so words or decimals inside quoted flag
+// values never masquerade as verdicts or finding IDs.
 func auditMarkPositionals(cmd string) ([]string, bool) {
 	toks, ok := splitSimpleShellTokens(cmd)
 	if !ok || len(toks) < 4 || !strings.EqualFold(toks[0], "wp") || !strings.EqualFold(toks[1], "audit") || !strings.EqualFold(toks[2], "mark") {
@@ -450,11 +593,13 @@ func auditMarkPositionals(cmd string) ([]string, bool) {
 				afterEndOfFlags = true
 				continue
 			}
-			if strings.HasPrefix(raw, "-") {
+			if strings.HasPrefix(raw, "-") && raw != "-" {
 				low := strings.ToLower(raw)
-				if !strings.Contains(low, "=") {
-					switch low {
-					case "-m", "--message", "--note", "--issue", "--evidence", "-p", "--project", "--reason", "--server", "--token", "--agent", "--format":
+				name := strings.TrimPrefix(low, "-")
+				name = strings.TrimPrefix(name, "-")
+				if !strings.Contains(name, "=") {
+					switch name {
+					case "m", "message", "note", "issue", "evidence", "p", "project", "reason", "server", "token", "agent", "format":
 						skipNext = true
 					}
 				}
@@ -636,7 +781,13 @@ func extractAuditFindingRefs(title string, cells []CellInput) (refs []auditFindi
 		}
 	}
 	if auditContextRE.MatchString(title) {
-		if !parseText(title) {
+		titleForRefs := title
+		if loc := auditTitleMarkCmdRE.FindStringIndex(title); loc != nil {
+			if pos, ok := auditMarkPositionals(title[loc[0]:]); ok {
+				titleForRefs = title[:loc[0]] + " " + strings.Join(pos, " ")
+			}
+		}
+		if !parseText(titleForRefs) {
 			return nil, false
 		}
 		// Title-based audit intent applies only when no executable command
@@ -1184,34 +1335,35 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 }
 
 // lookupSinglePRStateTx looks up the terminal state ('merged' or 'closed') and
-// timestamp of repo#number, scoping to projectID's forge when attached (and
-// failing closed if multiple forges host the same repo without a project link).
-// Always requires a non-nil actor with a user and enforces project visibility
-// so callers cannot probe PR existence or state in hidden projects (fail-closed).
+// timestamp of repo#number. When projectID is valid, the PR must be attached
+// to that project (in addition to being visible to actor) so shared-project
+// requests never leak private-project PRs into notes, MootProof, or audit logs
+// readable by other project editors/owners. When projectID is invalid (personal
+// me:R-N request), requires visibility to actor and single-forge unambiguity.
+// Always requires a non-nil actor with a user (fail closed).
 func (s *Service) lookupSinglePRStateTx(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64, repo string, number int) (state string, doneAt int64, ok bool, err error) {
 	if repo == "" || number <= 0 || actor == nil || actor.User == nil {
 		return "", 0, false, nil
 	}
-	vis, vargs := visibleSQL("vr.project_id", actor)
 	where := []string{
 		"pr.repo = ? COLLATE NOCASE",
 		"pr.number = ?",
 		"pr.state IN ('merged', 'closed')",
 		"pr.outside = 0",
-		`EXISTS (SELECT 1 FROM project_repos vr WHERE vr.forge_id = pr.forge_id AND vr.repo = pr.repo COLLATE NOCASE AND ` + vis + `)`,
 	}
-	args := append([]any{repo, number}, vargs...)
+	args := []any{repo, number}
 	if projectID.Valid {
-		where = append(where, `(
-			EXISTS (SELECT 1 FROM project_repos rr WHERE rr.project_id = ? AND rr.forge_id = pr.forge_id AND rr.repo = pr.repo COLLATE NOCASE)
-			OR (
-				NOT EXISTS (SELECT 1 FROM project_repos rr WHERE rr.project_id = ? AND rr.repo = pr.repo COLLATE NOCASE)
-				AND NOT EXISTS (SELECT 1 FROM pull_requests ofp WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id)
-			)
-		)`)
-		args = append(args, projectID.Int64, projectID.Int64)
+		vis, vargs := visibleSQL("rr.project_id", actor)
+		where = append(where, `EXISTS (SELECT 1 FROM project_repos rr WHERE rr.project_id = ? AND rr.forge_id = pr.forge_id AND rr.repo = pr.repo COLLATE NOCASE AND `+vis+`)`)
+		args = append(args, projectID.Int64)
+		args = append(args, vargs...)
 	} else {
-		where = append(where, `NOT EXISTS (SELECT 1 FROM pull_requests ofp WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id)`)
+		vis, vargs := visibleSQL("vr.project_id", actor)
+		where = append(where,
+			`EXISTS (SELECT 1 FROM project_repos vr WHERE vr.forge_id = pr.forge_id AND vr.repo = pr.repo COLLATE NOCASE AND `+vis+`)`,
+			`NOT EXISTS (SELECT 1 FROM pull_requests ofp WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id)`,
+		)
+		args = append(args, vargs...)
 	}
 	var done sql.NullInt64
 	// #nosec G202 -- fixed predicates with bound args
@@ -1229,48 +1381,46 @@ func (s *Service) lookupSinglePRStateTx(ctx context.Context, q queryer, actor *A
 }
 
 // lookupIssueTerminalPRTx finds a merged or closed PR linked to issueID (after
-// createdAt), scoped to projectID's forge (and for closed PRs requiring no
-// other open PR linked to the same issue).
-func (s *Service) lookupIssueTerminalPRTx(ctx context.Context, q queryer, projectID sql.NullInt64, issueID, createdAt int64) (repo string, num int, state string, ok bool, err error) {
-	if projectID.Valid {
-		err = q.QueryRowContext(ctx, `SELECT pr.repo, pr.number, pr.state
-			FROM external_links l
-			JOIN pull_requests pr ON pr.repo = l.repo COLLATE NOCASE AND pr.number = l.number
-			WHERE l.issue_id = ? AND l.kind = 'pull'
-			  AND pr.state IN ('merged', 'closed')
-			  AND pr.outside = 0
-			  AND COALESCE(pr.merged_at, pr.closed_at) >= ?
-			  AND (
-			    EXISTS (SELECT 1 FROM project_repos rr WHERE rr.project_id = ? AND rr.forge_id = pr.forge_id AND rr.repo = pr.repo COLLATE NOCASE)
-			    OR (
-			      NOT EXISTS (SELECT 1 FROM project_repos rr WHERE rr.project_id = ? AND rr.repo = pr.repo COLLATE NOCASE)
-			      AND NOT EXISTS (SELECT 1 FROM pull_requests ofp WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id)
-			    )
-			  )
-			  AND (pr.state = 'merged' OR NOT EXISTS (
-			    SELECT 1 FROM external_links ol
-			    JOIN pull_requests opr ON opr.repo = ol.repo COLLATE NOCASE AND opr.number = ol.number AND opr.forge_id = pr.forge_id
-			    WHERE ol.issue_id = l.issue_id AND ol.kind = 'pull' AND opr.state IN ('open', 'draft')
-			  ))
-			ORDER BY (pr.state = 'merged') DESC, pr.id DESC LIMIT 1`,
-			issueID, createdAt, projectID.Int64, projectID.Int64).Scan(&repo, &num, &state)
-	} else {
-		err = q.QueryRowContext(ctx, `SELECT pr.repo, pr.number, pr.state
-			FROM external_links l
-			JOIN pull_requests pr ON pr.repo = l.repo COLLATE NOCASE AND pr.number = l.number
-			WHERE l.issue_id = ? AND l.kind = 'pull'
-			  AND pr.state IN ('merged', 'closed')
-			  AND pr.outside = 0
-			  AND COALESCE(pr.merged_at, pr.closed_at) >= ?
-			  AND NOT EXISTS (SELECT 1 FROM pull_requests ofp WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id)
-			  AND (pr.state = 'merged' OR NOT EXISTS (
-			    SELECT 1 FROM external_links ol
-			    JOIN pull_requests opr ON opr.repo = ol.repo COLLATE NOCASE AND opr.number = ol.number AND opr.forge_id = pr.forge_id
-			    WHERE ol.issue_id = l.issue_id AND ol.kind = 'pull' AND opr.state IN ('open', 'draft')
-			  ))
-			ORDER BY (pr.state = 'merged') DESC, pr.id DESC LIMIT 1`,
-			issueID, createdAt).Scan(&repo, &num, &state)
+// createdAt), enforcing actor visibility and (when projectID is valid) scoping
+// strictly to PRs attached to projectID so private-project PRs linked via
+// external_links never leak to non-admin owners or shared-project editors.
+// For closed PRs, requires no other open PR linked to the same issue.
+func (s *Service) lookupIssueTerminalPRTx(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64, issueID, createdAt int64) (repo string, num int, state string, ok bool, err error) {
+	if actor == nil || actor.User == nil || issueID <= 0 {
+		return "", 0, "", false, nil
 	}
+	where := []string{
+		"l.issue_id = ?",
+		"l.kind = 'pull'",
+		"pr.state IN ('merged', 'closed')",
+		"pr.outside = 0",
+		"COALESCE(pr.merged_at, pr.closed_at) >= ?",
+		`(pr.state = 'merged' OR NOT EXISTS (
+			SELECT 1 FROM external_links ol
+			JOIN pull_requests opr ON opr.repo = ol.repo COLLATE NOCASE AND opr.number = ol.number AND opr.forge_id = pr.forge_id
+			WHERE ol.issue_id = l.issue_id AND ol.kind = 'pull' AND opr.state IN ('open', 'draft')
+		))`,
+	}
+	args := []any{issueID, createdAt}
+	if projectID.Valid {
+		vis, vargs := visibleSQL("rr.project_id", actor)
+		where = append(where, `EXISTS (SELECT 1 FROM project_repos rr WHERE rr.project_id = ? AND rr.forge_id = pr.forge_id AND rr.repo = pr.repo COLLATE NOCASE AND `+vis+`)`)
+		args = append(args, projectID.Int64)
+		args = append(args, vargs...)
+	} else {
+		vis, vargs := visibleSQL("vr.project_id", actor)
+		where = append(where,
+			`EXISTS (SELECT 1 FROM project_repos vr WHERE vr.forge_id = pr.forge_id AND vr.repo = pr.repo COLLATE NOCASE AND `+vis+`)`,
+			`NOT EXISTS (SELECT 1 FROM pull_requests ofp WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id)`,
+		)
+		args = append(args, vargs...)
+	}
+	// #nosec G202 -- fixed predicates with bound args
+	err = q.QueryRowContext(ctx, `SELECT pr.repo, pr.number, pr.state
+		FROM external_links l
+		JOIN pull_requests pr ON pr.repo = l.repo COLLATE NOCASE AND pr.number = l.number
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY (pr.state = 'merged') DESC, pr.id DESC LIMIT 1`, args...).Scan(&repo, &num, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", 0, "", false, nil
 	}
@@ -1314,7 +1464,7 @@ func (s *Service) checkFilingMootTx(ctx context.Context, t *tx, actor *Actor, pr
 			if stCat == "done" && isPreShipWorkflowRequest(in.Kind, in.Title, cells) {
 				return invalid("cannot file pre-ship request for %s: it is already %s (pass --new to file anyway)", key, stName)
 			}
-			if _, supKey, supStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, t, actor, issueID.Int64, 0, false); err != nil {
+			if _, supKey, supStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, t, actor, projectID, issueID.Int64, 0, false); err != nil {
 				return err
 			} else if found {
 				return invalid("cannot file request for %s: it was superseded by %s (%s) (pass --new to file anyway)", key, supKey, supStatus)
@@ -1465,7 +1615,7 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 			}
 			// Superseded by a visible non-draft Done issue, or marked duplicate
 			// of a visible non-draft resolved issue (since the request was filed).
-			if relKind, relKey, relStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, q, actor, targetIssueID.Int64, createdMS, true); err != nil {
+			if relKind, relKey, relStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, q, actor, r.projectID, targetIssueID.Int64, createdMS, true); err != nil {
 				return nil, err
 			} else if found {
 				proof := fmt.Sprintf("%s is superseded by %s (%s)", key, relKey, relStatus)
@@ -1503,7 +1653,7 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 			}
 		}
 		if targetIssueID.Valid {
-			if prRepo, prNum, prState, found, err := s.lookupIssueTerminalPRTx(ctx, q, r.projectID, targetIssueID.Int64, createdMS); err != nil {
+			if prRepo, prNum, prState, found, err := s.lookupIssueTerminalPRTx(ctx, q, actor, r.projectID, targetIssueID.Int64, createdMS); err != nil {
 				return nil, err
 			} else if found {
 				return &mootProof{

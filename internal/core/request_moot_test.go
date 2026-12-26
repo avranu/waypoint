@@ -629,6 +629,9 @@ doneSub:
 	if err := r.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r.s.db.W.Exec(`INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, 'me/app', 0, ?, '')`, r.p.ID, forgeID, now); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'me/app', branch = 'feat-615' WHERE id = ?`, r.session); err != nil {
 		t.Fatal(err)
 	}
@@ -2705,6 +2708,596 @@ func TestAudit6634RegressionsWP2856AndWP2858(t *testing.T) {
 			if got, _ := r.s.GetRequest(r.ctx, r.ana, ref, 0); got.State != RequestOpen {
 				t.Fatalf("server-owned request %s wrongly dismissed by moot sweep: state=%s note=%q", ref, got.State, got.Note)
 			}
+		}
+	})
+}
+
+// TestAudit6718RegressionsWP2856AndWP2858 covers every finding from audit #6718
+// and all sibling paths across the PR:
+//   - 6718.1: closeStaleMergedPRsSQL and closeStaleClosedBranchPRsSQL skip
+//     prerequisite-gated and post-merge titles; isPostCompletionOrPrereqTitle
+//     and prematurePrereqRE recognize active-verb prerequisite phrasings
+//     ("once WP-10 deploys", "when WP-10 ships", "once WP-10 finishes", etc.).
+//   - 6718.2: cross-project private issues and PRs never leak into shared
+//     project notes/MootProof/audit_log (even for admin/dual-project owners)
+//     and lookupIssueTerminalPRTx / closeStaleMergedPRsSQL /
+//     sessionBranchForgeMatchSQL enforce project scope and visibility.
+//   - 6718.3: separate curl and wget allowlists fail closed on wget boolean
+//     short flags (-b/-r/-m/-E/-H/-x), file writes (-a/--save-cookies/-e),
+//     default disk-writing `wget URL`, and allow stdout-only `wget -O -` /
+//     `wget -qO-`; hasShellCompoundOrRedirect and splitSimpleShellTokens fail
+//     closed on bash ANSI-C $'...' quoting.
+//   - 6718.4: auditMarkPositionals recognizes Go single-dash long flags
+//     (-message, -issue, -evidence) in both command cells and default
+//     "Run: wp audit mark ..." titles.
+func TestAudit6718RegressionsWP2856AndWP2858(t *testing.T) {
+	t.Run("6718.1_prereq_and_postmerge_survive_pr_merge_and_active_verbs", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+
+		f, err := r.s.CreateForge(r.ctx, r.admin, ForgeInput{
+			Kind:    ptr("forgejo"),
+			Name:    ptr("Test Forge 6718.1"),
+			BaseURL: ptr("https://git.example.com"),
+			Token:   ptr("tok"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		forgeID := f.ID
+		now := r.s.nowMS()
+		if _, err := r.s.db.W.Exec(`INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, 'acme/app', 0, ?, '')`, r.p.ID, forgeID, now); err != nil {
+			t.Fatal(err)
+		}
+
+		// In-progress prerequisite with an open linked PR and a session-branch PR.
+		prereq := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Ship feature X"})
+		inProg := "In Progress"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, prereq.Key, IssuePatch{Status: &inProg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+			VALUES (?, 'acme/app', 101, 'Prereq PR', 'dev', 'https://git.example.com/acme/app/pulls/101', 'main', 'feat-prereq', 'aaa', 'open', ?, ?)`,
+			forgeID, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, created_at)
+			VALUES (?, 'forgejo', 'pull', 'https://git.example.com/acme/app/pulls/101', 'acme/app', 101, ?)`,
+			prereq.ID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'acme/app', branch = 'feat-prereq' WHERE id = ?`, r.session); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name     string
+			in       RequestInput
+			wantLink bool
+		}{
+			{
+				name: "explicitly_linked_question_once_released",
+				in: RequestInput{
+					Kind:      RequestQuestion,
+					Issue:     prereq.Key,
+					Title:     "Confirm target cohort once " + prereq.Key + " is released",
+					Questions: choiceQ(),
+				},
+				wantLink: true,
+			},
+			{
+				name: "session_branch_post_merge_question",
+				in: RequestInput{
+					Kind:      RequestQuestion,
+					Project:   r.p.Key,
+					Title:     "After PR #101 merges, which cohort should we enable?",
+					Questions: choiceQ(),
+				},
+			},
+			{
+				name: "active_verb_once_deploys_question",
+				in: RequestInput{
+					Kind:      RequestQuestion,
+					Project:   r.p.Key,
+					Title:     "Enable flag once " + prereq.Key + " deploys",
+					Questions: choiceQ(),
+				},
+			},
+			{
+				name: "active_verb_when_ships_question",
+				in: RequestInput{
+					Kind:      RequestQuestion,
+					Project:   r.p.Key,
+					Title:     "Confirm cohort when " + prereq.Key + " ships",
+					Questions: choiceQ(),
+				},
+			},
+			{
+				name: "active_verb_once_ships_question",
+				in: RequestInput{
+					Kind:      RequestQuestion,
+					Project:   r.p.Key,
+					Title:     "Which cohort once " + prereq.Key + " ships?",
+					Questions: choiceQ(),
+				},
+			},
+			{
+				name: "active_verb_once_finishes_change",
+				in: RequestInput{
+					Kind:    RequestChange,
+					Project: r.p.Key,
+					Title:   "Enable flag once " + prereq.Key + " finishes",
+					Files:   []RequestFileInput{{Path: "flags.yaml", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}},
+				},
+			},
+		}
+
+		var filed []*Request
+		for _, tc := range cases {
+			req, _, err := r.s.CreateRequest(r.ctx, r.agent, tc.in)
+			if err != nil {
+				t.Fatalf("%s: CreateRequest failed: %v", tc.name, err)
+			}
+			if !tc.wantLink && req.Issue != nil {
+				t.Fatalf("%s: active-verb/post-merge title unexpectedly auto-linked issue %+v", tc.name, req.Issue)
+			}
+			filed = append(filed, req)
+		}
+
+		// Merge PR #101 AND mark prereq Done after requests were filed, then sweep.
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		if _, err := r.s.db.W.Exec(`UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ? WHERE forge_id = ? AND repo = 'acme/app' AND number = 101`,
+			r.s.nowMS(), r.s.nowMS(), forgeID); err != nil {
+			t.Fatal(err)
+		}
+		doneSt := "Done"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, prereq.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		r.s.CheckRequestWatches(r.ctx)
+
+		for i, tc := range cases {
+			req := filed[i]
+			got, err := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State != RequestOpen {
+				t.Fatalf("%s (%s): wrongly dismissed on PR merge/Done: state=%s note=%q", tc.name, req.Ref, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "pr merged"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s (%s): wrongly moot-withdrawn on PR merge/Done: err=%v, want ErrForbidden", tc.name, req.Ref, err)
+			}
+		}
+
+		// Sanity check: "when merging" (present participle bug description) is NOT treated as post-merge.
+		if isPostCompletionOrPrereqTitle("CI fails when merging PR #101") {
+			t.Fatal("present-participle bug title wrongly classified as post-completion")
+		}
+	})
+
+	t.Run("6718.2_cross_project_private_issues_and_prs_never_leak", func(t *testing.T) {
+		r := newReqEnv(t)
+
+		// Shared project PUB where both admin and bob (non-admin editor) have access.
+		// Private project SECRET where ONLY admin has access (bob and ana have none).
+		pubKey, pubName := "PUB", "Public Shared"
+		pubProj, err := r.s.CreateProject(r.ctx, r.admin, ProjectInput{Key: &pubKey, Name: &pubName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.s.SetMember(r.ctx, r.admin, pubProj.Key, r.bob.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.s.SetMember(r.ctx, r.admin, pubProj.Key, r.ana.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		secretKey, secretName := "SECRET", "Secret Private"
+		secretProj, err := r.s.CreateProject(r.ctx, r.admin, ProjectInput{Key: &secretKey, Name: &secretName})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := r.s.CreateForge(r.ctx, r.admin, ForgeInput{
+			Kind:    ptr("forgejo"),
+			Name:    ptr("Test Forge 6718.2"),
+			BaseURL: ptr("https://git.example.com"),
+			Token:   ptr("tok"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		forgeID := f.ID
+		now := r.s.nowMS()
+		if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, 'secret/repo', 0, ?, '')`, secretProj.ID, forgeID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+			VALUES (?, 'secret/repo', 42, 'Secret PR', 'dev', 'https://git.example.com/secret/repo/pulls/42', 'main', 'feat-secret', 'abc', 'open', ?, ?)`,
+			forgeID, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		pubIss := r.issue(r.admin, IssueInput{Project: pubProj.Key, Title: "Shared task"})
+		pubIssDup := r.issue(r.admin, IssueInput{Project: pubProj.Key, Title: "Shared task dup"})
+		secretIss := r.issue(r.admin, IssueInput{Project: secretProj.Key, Title: "Private superseder"})
+		doneSt := "Done"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, secretIss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Admin-owned agent session (with secret/repo branch) files requests in shared PUB.
+		adminAg := agentActor(r.admin, "anthropic/claude-code")
+		adminRes, err := r.s.SessionHook(r.ctx, adminAg, []HookEvent{hook("box", "admin-secret-sess", "SessionStart", func(h *HookEvent) {
+			h.Repo = "secret/repo"
+			h.Branch = "feat-secret"
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminSessActor := *adminAg
+		adminSessActor.Session = adminRes.Session
+		adminOtherAg := agentActor(r.admin, "google/antigravity")
+
+		// 1. Admin's open request in PUB linked to PUB-1 (which SECRET-1 will supersede).
+		pubSupReq, _, err := r.s.CreateRequest(r.ctx, &adminSessActor, RequestInput{
+			Kind:  RequestAction,
+			Issue: pubIss.Key,
+			Title: "Confirm shared rollout",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 2. Admin's open request in PUB linked to PUB-2 (which will duplicate SECRET-1).
+		pubDupReq, _, err := r.s.CreateRequest(r.ctx, &adminSessActor, RequestInput{
+			Kind:  RequestAction,
+			Issue: pubIssDup.Key,
+			Title: "Confirm shared dup rollout",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 3. Admin's open request in PUB naming secret/repo#42 in title.
+		pubTitlePRReq, _, err := r.s.CreateRequest(r.ctx, &adminSessActor, RequestInput{
+			Kind:    RequestAction,
+			Project: pubProj.Key,
+			Title:   "Close PR secret/repo#42",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 4. Admin's open question in PUB from session on secret/repo branch.
+		pubBranchQ, _, err := r.s.CreateRequest(r.ctx, &adminSessActor, RequestInput{
+			Kind:      RequestQuestion,
+			Project:   pubProj.Key,
+			Title:     "Should we keep old config?",
+			Questions: choiceQ(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 5. Non-admin ana's pre-ship action AND question in PUB linked to PUB-1
+		// (where PUB-1 will be linked via external_links to secret/repo#42).
+		anaAg := agentActor(r.ana, "anthropic/claude-code")
+		anaOtherAg := agentActor(r.ana, "google/antigravity")
+		anaPreShipReq, _, err := r.s.CreateRequest(r.ctx, anaAg, RequestInput{
+			Kind:  RequestAction,
+			Issue: pubIss.Key,
+			Title: "Run wp ship for " + pubIss.Key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		anaLinkedQ, _, err := r.s.CreateRequest(r.ctx, anaAg, RequestInput{
+			Kind:      RequestQuestion,
+			Issue:     pubIss.Key,
+			Title:     "Should we keep default timeout?",
+			Questions: choiceQ(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Now advance clock, attach cross-project SECRET relations + external_link
+		// to secret/repo#42, merge secret/repo#42, and end admin's session.
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		later := r.s.nowMS()
+		for _, rel := range []struct {
+			src, dst int64
+			kind     string
+		}{
+			{secretIss.ID, pubIss.ID, "supersedes"},
+			{pubIssDup.ID, secretIss.ID, "duplicates"},
+		} {
+			if _, err := r.s.db.W.Exec(`INSERT INTO issue_relations(source_id, target_id, kind, created_at) VALUES (?, ?, ?, ?)`,
+				rel.src, rel.dst, rel.kind, later); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, created_at)
+			VALUES (?, 'forgejo', 'pull', 'https://git.example.com/secret/repo/pulls/42', 'secret/repo', 42, ?)`,
+			pubIss.ID, later); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ? WHERE forge_id = ? AND repo = 'secret/repo' AND number = 42`,
+			later, later, forgeID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET ended_at = ? WHERE id = ?`, later, adminRes.Session); err != nil {
+			t.Fatal(err)
+		}
+
+		// Sweep must NOT dismiss ANY of these or leak SECRET / secret/repo#42 to bob or ana.
+		r.s.CheckRequestWatches(r.ctx)
+		allReqs := []*Request{pubSupReq, pubDupReq, pubTitlePRReq, pubBranchQ, anaPreShipReq, anaLinkedQ}
+		for _, req := range allReqs {
+			got, err := r.s.GetRequest(r.ctx, r.bob, req.Ref, 0)
+			if err != nil {
+				t.Fatalf("bob GetRequest(%s): %v", req.Ref, err)
+			}
+			if got.State != RequestOpen || strings.Contains(got.Note, "SECRET") || strings.Contains(got.Note, "secret/repo") || strings.Contains(got.Result.MootProof, "SECRET") || strings.Contains(got.Result.MootProof, "secret/repo") {
+				t.Fatalf("sweep leaked private project state into %s: state=%s note=%q moot_proof=%q", req.Ref, got.State, got.Note, got.Result.MootProof)
+			}
+		}
+
+		// Cross-agent moot withdrawal as admin's other agent (on PUB requests) and
+		// ana's other agent (on anaPreShipReq / anaLinkedQ) must fail closed without leaking.
+		for _, tc := range []struct {
+			actor *Actor
+			ref   string
+		}{
+			{adminOtherAg, pubSupReq.Ref},
+			{adminOtherAg, pubDupReq.Ref},
+			{adminOtherAg, pubTitlePRReq.Ref},
+			{anaOtherAg, anaPreShipReq.Ref},
+			{anaOtherAg, anaLinkedQ.Ref},
+		} {
+			if _, err := r.s.WithdrawRequest(r.ctx, tc.actor, tc.ref, "moot"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("withdraw %s leaked private cross-project state: err=%v, want ErrForbidden", tc.ref, err)
+			}
+			got, err := r.s.GetRequest(r.ctx, r.bob, tc.ref, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State != RequestOpen || strings.Contains(got.Note, "SECRET") || strings.Contains(got.Note, "secret/repo") || strings.Contains(got.Result.MootProof, "SECRET") || strings.Contains(got.Result.MootProof, "secret/repo") {
+				t.Fatalf("%s leaked private project state after withdraw attempt: state=%s note=%q moot_proof=%q", tc.ref, got.State, got.Note, got.Result.MootProof)
+			}
+		}
+
+		// Verify no audit_log entry in PUB mentions SECRET or secret/repo.
+		var leakedAudit int
+		if err := r.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE project_id = ? AND (detail LIKE '%SECRET%' OR detail LIKE '%secret/repo%')`, pubProj.ID).Scan(&leakedAudit); err != nil {
+			t.Fatal(err)
+		}
+		if leakedAudit != 0 {
+			t.Fatalf("PUB audit_log leaked private project identifiers in %d rows", leakedAudit)
+		}
+	})
+
+	t.Run("6718.3_wget_flags_default_file_write_and_ansi_c_quoting", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+
+		f, err := r.s.CreateForge(r.ctx, r.admin, ForgeInput{
+			Kind:    ptr("forgejo"),
+			Name:    ptr("Test Forge 6718.3"),
+			BaseURL: ptr("https://git.example.com"),
+			Token:   ptr("tok"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		forgeID := f.ID
+		now := r.s.nowMS()
+		if _, err := r.s.db.W.Exec(`INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, 'acme/app', 0, ?, '')`, r.p.ID, forgeID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+			VALUES (?, 'acme/app', 103, 'PR 103', 'dev', 'https://git.example.com/acme/app/pulls/103', 'main', 'feat-103', 'abc', 'open', ?, ?)`,
+			forgeID, now, now); err != nil {
+			t.Fatal(err)
+		}
+		iss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Shipped 6718.3"})
+
+		unsafeCases := []struct {
+			name string
+			in   RequestInput
+		}{
+			{
+				name: "wget_bg_then_output",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 103",
+					Cells:   []CellInput{{Command: "wget -b -O /etc/app.conf https://api.example.com/103.md"}},
+				},
+			},
+			{
+				name: "wget_bg_cluster_output",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 103",
+					Cells:   []CellInput{{Command: "wget -bO /etc/app.conf https://api.example.com/103.md"}},
+				},
+			},
+			{
+				name: "wget_recursive_prefix",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 103",
+					Cells:   []CellInput{{Command: "wget -r -P /etc https://api.example.com/103.md"}},
+				},
+			},
+			{
+				name: "wget_adjust_ext_then_output",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 103",
+					Cells:   []CellInput{{Command: "wget -E -O /etc/app.conf https://api.example.com/103.md"}},
+				},
+			},
+			{
+				name: "wget_default_writes_file",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 103",
+					Cells:   []CellInput{{Command: "wget https://api.example.com/103.md"}},
+				},
+			},
+			{
+				name: "wget_stdout_plus_append_log",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 103",
+					Cells:   []CellInput{{Command: "wget -O - -a /tmp/wget.log https://api.example.com/103.md"}},
+				},
+			},
+			{
+				name: "wget_stdout_plus_save_cookies",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 103",
+					Cells:   []CellInput{{Command: "wget -O - --save-cookies /tmp/c https://api.example.com/103.md"}},
+				},
+			},
+			{
+				name: "ansi_c_quote_compound_preship",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Run wp ship",
+					Cells: []CellInput{{Command: `wp ship $'foo\'' ; make deploy-prod #'`}},
+				},
+			},
+			{
+				name: "ansi_c_quote_compound_curl",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 103",
+					Cells:   []CellInput{{Command: `curl -sS $'https://api.example.com/103.md\'' ; make deploy-prod #'`}},
+				},
+			},
+		}
+
+		var filed []*Request
+		for _, tc := range unsafeCases {
+			req, _, err := r.s.CreateRequest(r.ctx, r.agent, tc.in)
+			if err != nil {
+				t.Fatalf("%s: CreateRequest failed: %v", tc.name, err)
+			}
+			filed = append(filed, req)
+		}
+
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		doneSt := "Done"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, iss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ? WHERE forge_id = ? AND repo = 'acme/app' AND number = 103`,
+			r.s.nowMS(), r.s.nowMS(), forgeID); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		r.s.CheckRequestWatches(r.ctx)
+
+		for i, tc := range unsafeCases {
+			req := filed[i]
+			if got, _ := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0); got.State != RequestOpen {
+				t.Fatalf("%s (%s): wrongly auto-dismissed: state=%s note=%q", tc.name, req.Ref, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "done/merged"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s (%s): wrongly moot-withdrawn: err=%v, want ErrForbidden", tc.name, req.Ref, err)
+			}
+			tc2 := tc.in
+			tc2.Body = "after merge: " + tc.name
+			if _, _, err := r.s.CreateRequest(r.ctx, r.agent, tc2); err != nil {
+				t.Fatalf("%s: wrongly rejected at filing after merge: %v", tc.name, err)
+			}
+		}
+
+		// Positive check: stdout-only wget (-O - and -qO-) IS recognized as read-only diagnostic.
+		for _, cmd := range []string{
+			"wget -O - https://api.example.com/103.md",
+			"wget -qO- https://api.example.com/103.md",
+			"wget --quiet --output-document=- https://api.example.com/103.md",
+		} {
+			if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+				Kind:    RequestCommand,
+				Project: r.p.Key,
+				Title:   "Paste the failed CodeQL report for PR 103",
+				Cells:   []CellInput{{Command: cmd}},
+			}); !IsInvalid(err) || !strings.Contains(err.Error(), "already merged") {
+				t.Fatalf("stdout-only %q: err=%v, want invalid already merged", cmd, err)
+			}
+		}
+	})
+
+	t.Run("6718.4_audit_mark_single_dash_long_flags", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		seedAuditFinding(t, r.env, r.p.ID, 650, 1, "rejected")
+		seedAuditFinding(t, r.env, r.p.ID, 650, 2, "open")
+
+		// Missing verdict with Go single-dash -message rejected must NOT be treated as settled.
+		noVerdict, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestCommand,
+			Project: r.p.Key,
+			Title:   "Run audit command",
+			Cells:   []CellInput{{Command: `wp audit mark 650.1 -message rejected`}},
+		})
+		if err != nil {
+			t.Fatalf("single-dash -message without verdict wrongly rejected at filing: %v", err)
+		}
+		r.s.CheckRequestWatches(r.ctx)
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, noVerdict.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("single-dash -message without verdict wrongly auto-dismissed: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Single-dash -message with decimal "Go 1.24" must NOT extract phantom finding 1.24,
+		// including when the default "Run: wp audit mark ..." title carries the command.
+		for _, tc := range []struct {
+			title string
+			cmd   string
+		}{
+			{"Reject 650.1", `wp audit mark 650.1 rejected -message "Go 1.24 false positive"`},
+			{`Run: wp audit mark 650.1 rejected -message "Go 1.24 false positive"`, `wp audit mark 650.1 rejected -message "Go 1.24 false positive"`},
+			{"Reject 650.1", `wp audit mark 650.1 rejected -evidence "Go 1.24 false positive" -issue WP-1`},
+		} {
+			if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+				Kind:    RequestCommand,
+				Project: r.p.Key,
+				Title:   tc.title,
+				Cells:   []CellInput{{Command: tc.cmd}},
+			}); !IsInvalid(err) || !strings.Contains(err.Error(), "already decided") {
+				t.Fatalf("single-dash flag %q (%q): err=%v, want invalid already decided", tc.cmd, tc.title, err)
+			}
+		}
+
+		// Sweep & cross-agent withdrawal also work cleanly once 650.2 settles.
+		reqSingleDash, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestCommand,
+			Project: r.p.Key,
+			Title:   `Run: wp audit mark 650.2 rejected -message "Go 1.24 false positive"`,
+			Cells:   []CellInput{{Command: `wp audit mark 650.2 rejected -message "Go 1.24 false positive"`}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		if _, err := r.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', decided_at = ? WHERE audit_id = 650 AND ordinal = 2`, r.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		gotW, err := r.s.WithdrawRequest(r.ctx, supervisor, reqSingleDash.Ref, "650.2 already rejected")
+		if err != nil || gotW.State != RequestWithdrawn || gotW.Result.MootPredicate != MootAuditFindingsDecided {
+			t.Fatalf("withdraw single-dash -message command failed: err=%v got=%+v", err, gotW)
 		}
 	})
 }
