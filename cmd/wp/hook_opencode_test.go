@@ -82,11 +82,24 @@ func TestOpenCodePermissionClassifierBridge(t *testing.T) {
 		t.Fatalf("classifier-denied permission = %s, want deny with reason", out)
 	}
 
-	// Classifier crashes: ask the person, never silently allow.
+	// Classifier crashes: ask the person, never silently allow — not even
+	// on a cached Waypoint allow (a picture-read permit must not stand in
+	// for the classifier's verdict on a configured script's failure).
 	t.Setenv("WP_PERMISSION_CLASSIFIER", filepath.Join(t.TempDir(), "missing.py"))
 	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, permissionPayload(sess, cwd, nil), false)
 	if !strings.Contains(out, `"decision":"ask"`) {
 		t.Fatalf("classifier failure = %s, want ask", out)
+	}
+	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, permissionPayload(sess, cwd, map[string]any{"wp_decision": "allow"}), false)
+	if !strings.Contains(out, `"decision":"ask"`) {
+		t.Fatalf("classifier failure with wp allow = %s, want ask", out)
+	}
+
+	// A pending Waypoint ask is never overridden into allow by the classifier.
+	writeFakeClassifier(t, "auto_approve")
+	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, permissionPayload(sess, cwd, map[string]any{"wp_decision": "ask"}), false)
+	if !strings.Contains(out, `"decision":"ask"`) {
+		t.Fatalf("wp ask with approving classifier = %s, want ask", out)
 	}
 
 	// No classifier configured: ask (OpenCode default), unless Waypoint's

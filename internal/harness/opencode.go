@@ -18,7 +18,7 @@ import (
 // session prompt/context/idle, session created/deleted events) into
 // `wp hook run --harness opencode --kind ...` with a canonical JSON payload.
 const (
-	opencodeHookSchema = 1
+	opencodeHookSchema = 2
 	opencodeHookMarker = "waypoint-opencode-hooks"
 )
 
@@ -221,8 +221,14 @@ function resolveCwd(ctx, fallback, sessionID, rootSessionID) {
   return "";
 }
 
+function runnerReadOnly() {
+  const ro = process.env.WAYPOINT_RUNNER_READ_ONLY;
+  const rj = process.env.WAYPOINT_RUNNER_READ_JOB;
+  return (ro !== undefined && ro !== "") || (rj !== undefined && rj !== "");
+}
+
 function failClosed(kind) {
-  if (kind === "pre-tool" && process.env.WAYPOINT_RUNNER_READ_ONLY === "1") {
+  if ((kind === "pre-tool" || kind === "permission") && runnerReadOnly()) {
     return { decision: "deny", reason: "Waypoint read-only guard hook failed closed." };
   }
   return {};
@@ -415,7 +421,7 @@ export default {
         track(await ctx.shell.hook("create.before", async (ev) => {
           if (ev && ev.env) ev.env.OPENCODE = "1";
         }));
-      } catch (_) {}
+      } catch (e) { console.error("waypoint: shell hook registration failed: " + e); }
     }
 
     if (typeof ctx?.session?.hook === "function") {
@@ -469,7 +475,7 @@ export default {
           if (!sessionID) return;
           await handleStop(ctx, sessionID, "");
         }));
-      } catch (_) {}
+      } catch (e) { console.error("waypoint: session hook registration failed: " + e); }
     }
 
     if (typeof ctx?.tool?.hook === "function") {
@@ -542,7 +548,7 @@ export default {
             }
           }
         }));
-      } catch (_) {}
+      } catch (e) { console.error("waypoint: tool hook registration failed: " + e); }
     }
 
     if (typeof ctx?.permission?.hook === "function") {
@@ -590,7 +596,7 @@ export default {
             ev.effect = "ask";
           }
         }));
-      } catch (_) {}
+      } catch (e) { console.error("waypoint: permission hook registration failed: " + e); }
     }
 
     let disposed = false;

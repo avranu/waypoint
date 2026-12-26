@@ -49,6 +49,12 @@ func evalPermissionClassifier(c *cli, in hookEventInput, ev harness.Event) harne
 		rep.Decision, rep.Reason = "deny", "This is a read-only job."
 		return rep
 	}
+	// A pending Waypoint ask reaches the person even when the classifier
+	// would approve: ask is never overridden into allow.
+	if ev.WPDecision == "ask" {
+		rep.Decision = "ask"
+		return rep
+	}
 	if script := permissionClassifierPath(); script != "" {
 		if decision, reason, ok := runPermissionClassifier(script, in, ev); ok {
 			switch decision {
@@ -64,8 +70,11 @@ func evalPermissionClassifier(c *cli, in hookEventInput, ev harness.Event) harne
 				return rep
 			}
 		}
-		// Unreadable/error/unknown: fall through to ask (or the cached
-		// Waypoint allow below), never to silent approval.
+		// The classifier is configured but unreadable, errored, or answered
+		// something unknown: ask the person. A cached Waypoint allow (a
+		// picture-read permit) never silently approves on its behalf.
+		rep.Decision = "ask"
+		return rep
 	}
 	if ev.WPDecision == "allow" {
 		rep.Decision = "allow"
@@ -137,6 +146,9 @@ func antigravityToolForCanonical(canonical, raw string, toolInput json.RawMessag
 	switch canonical {
 	case harness.ToolBash:
 		args["CommandLine"] = firstAnyString(m, "command", "CommandLine")
+		if cwd := firstAnyString(m, "cwd", "workdir", "directory"); cwd != "" {
+			args["Cwd"] = cwd
+		}
 		return "run_command", args
 	case harness.ToolRead:
 		args["Path"] = firstAnyString(m, "file_path", "filePath", "path", "url")
