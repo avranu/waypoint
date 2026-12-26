@@ -82,7 +82,7 @@ func TestConcurrentMultiAccountExhaustedNotShadowedByLaterReset(t *testing.T) {
 	// 5 minutes later, Account A (resets +24h, earlier!) posts 100%.
 	a.setClock(base.Add(5 * time.Minute))
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine:  "eshu",
+		Machine:  "box-a",
 		Account:  "acct-a-uuid",
 		Session:  "claude-cache",
 		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: acctAReset},
@@ -123,8 +123,8 @@ func TestConcurrentMultiAccountExhaustedNotShadowedByLaterReset(t *testing.T) {
 	if got := usage.Quota.Windows[0].Percent; got != 100 {
 		t.Fatalf("UsageOverview seven_day percent = %.1f, want 100", got)
 	}
-	if got := usage.Quota.Windows[0].Machine; got != "eshu" {
-		t.Fatalf("UsageOverview seven_day machine = %q, want %q (must match selected account, not newer Account B)", got, "eshu")
+	if got := usage.Quota.Windows[0].Machine; got != "box-a" {
+		t.Fatalf("UsageOverview seven_day machine = %q, want %q (must match selected account, not newer Account B)", got, "box-a")
 	}
 
 	// Even 7h later (> quota.Fresh), Account A's active 100% window cannot
@@ -279,7 +279,7 @@ func TestSingleNamedAccountNotShadowedByUnkeyedLaterResetAccount(t *testing.T) {
 
 	// Named account A reports 100% (resets +24h).
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine: "eshu", Account: "acct-a", Session: "claude-cache",
+		Machine: "box-a", Account: "acct-a", Session: "claude-cache",
 		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: earlyReset},
 	}); err != nil {
 		t.Fatal(err)
@@ -353,7 +353,7 @@ func TestQuotaGuardMultiAccountSeesExhaustedAccountPhase(t *testing.T) {
 	resetB := base.Add(72 * time.Hour).UnixMilli()
 
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine: "eshu", Account: "acct-a", Session: "s-a",
+		Machine: "box-a", Account: "acct-a", Session: "s-a",
 		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: resetA},
 	}); err != nil {
 		t.Fatal(err)
@@ -395,7 +395,7 @@ func TestUnkeyedJumpAlertWithOtherUnkeyedWindowPresent(t *testing.T) {
 	}
 	// Current week named account starts at 10%.
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine: "eshu", Account: "acct-a", Session: "claude-cache",
+		Machine: "box-a", Account: "acct-a", Session: "claude-cache",
 		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: curReset},
 	}); err != nil {
 		t.Fatal(err)
@@ -426,7 +426,7 @@ func TestQuotaGuardMultiAccountFiveHourAndEarlySpend(t *testing.T) {
 	// Account A: 5h at 100% (resets +2h), 7d at 50% (resets +4h, inside 12h spend-left window).
 	// Account B: 5h at 10% (resets +5h), 7d at 10% (resets +72h, outside spend-left window).
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine:  "eshu",
+		Machine:  "box-a",
 		Account:  "acct-a",
 		Session:  "s-a",
 		FiveHour: &QuotaWindow{Percent: 100, ResetsAt: base.Add(2 * time.Hour).UnixMilli()},
@@ -479,7 +479,7 @@ func TestRollingUpgradeLegacyEmptyAccountMergesWithKeyedAccount(t *testing.T) {
 
 	// Legacy idle TUI session (account="") posts 10% early.
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "runner1",
 		Session:  "idle-tui-1",
 		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: reset},
 	}); err != nil {
@@ -489,7 +489,7 @@ func TestRollingUpgradeLegacyEmptyAccountMergesWithKeyedAccount(t *testing.T) {
 	// Upgraded runner posts 100% with account UUID on the same window.
 	a.setClock(base.Add(2 * time.Hour))
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine:  "eshu",
+		Machine:  "runner2",
 		Account:  "acct-a-uuid",
 		Session:  "claude-cache",
 		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: reset},
@@ -500,7 +500,7 @@ func TestRollingUpgradeLegacyEmptyAccountMergesWithKeyedAccount(t *testing.T) {
 	// Legacy idle TUI repeats 10% 30m later.
 	a.setClock(base.Add(2*time.Hour + 30*time.Minute))
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "runner1",
 		Session:  "idle-tui-1",
 		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: reset},
 	}); err != nil {
@@ -608,7 +608,7 @@ func TestRecordQuotaPreservesCachedTimestampWithinFresh(t *testing.T) {
 	weekReset := now.Add(24 * time.Hour).UnixMilli()
 
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine:  "eshu",
+		Machine:  "box-a",
 		Account:  "acct-a-uuid",
 		Session:  "claude-cache",
 		At:       fetchedAt.UnixMilli(),
@@ -629,7 +629,7 @@ func TestRecordQuotaPreservesCachedTimestampWithinFresh(t *testing.T) {
 	// rather than silently re-stamped as fresh at now.
 	staleFetchedAt := now.Add(-6*time.Hour - time.Second)
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine:  "eshu",
+		Machine:  "box-a",
 		Account:  "acct-a-uuid",
 		Session:  "claude-cache",
 		At:       staleFetchedAt.UnixMilli(),
@@ -654,10 +654,10 @@ func TestUsageOverviewMachineScopedToSelectedAccount(t *testing.T) {
 	now := a.clockNow()
 	reset := now.Add(24 * time.Hour).UnixMilli()
 
-	// Account A (100%) on eshu and Account B (10%) on box-b at the same timestamp
+	// Account A (100%) on box-a and Account B (10%) on box-b at the same timestamp
 	// and matching reset window (B inserted second -> higher row id).
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
-		Machine: "eshu", Account: "acct-a", Session: "s-a",
+		Machine: "box-a", Account: "acct-a", Session: "s-a",
 		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: reset},
 	}); err != nil {
 		t.Fatal(err)
@@ -673,8 +673,8 @@ func TestUsageOverviewMachineScopedToSelectedAccount(t *testing.T) {
 	if err != nil || usage.Quota == nil || len(usage.Quota.Windows) == 0 {
 		t.Fatalf("UsageOverview missing: %+v err=%v", usage, err)
 	}
-	if got := usage.Quota.Windows[0].Machine; got != "eshu" {
-		t.Fatalf("UsageOverview Machine = %q, want %q (must filter by selected account)", got, "eshu")
+	if got := usage.Quota.Windows[0].Machine; got != "box-a" {
+		t.Fatalf("UsageOverview Machine = %q, want %q (must filter by selected account)", got, "box-a")
 	}
 
 	// Legacy empty-account branch (acct == ""): when an unkeyed sample wins
