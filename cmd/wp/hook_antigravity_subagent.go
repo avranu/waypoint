@@ -27,10 +27,10 @@ import (
 var detachWPFn = detachWP
 
 // concreteSubagentModel returns m normalized when it names a concrete model,
-// and "" for placeholders ("auto", "inherit", "<synthetic>", empty).
+// and "" for placeholders ("auto", "inherit", "<synthetic>", provider/auto, empty).
 func concreteSubagentModel(m string) string {
 	m = cleanModel(m)
-	if m == "" || strings.EqualFold(m, "auto") || strings.EqualFold(m, "inherit") || strings.HasPrefix(m, "<") {
+	if hasPlaceholderModel(m) {
 		return ""
 	}
 	return m

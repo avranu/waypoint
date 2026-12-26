@@ -295,7 +295,32 @@ func TestCrossHarnessInstructionParity(t *testing.T) {
 		t.Fatalf("claude post-switch UserPromptSubmit(opus) = %q", clPrompt)
 	}
 
-	// 6. Suppress duplicate hook instruction delivery when runner already injected them.
+	// 6. Non-Claude SessionStart(model="claude-opus-5-5") -> PostModelSwitch(deepseek) -> SessionStart(compact, model="")
+	// must NOT poison ActiveModel with stale declaredModel ("claude-opus-5-5") from SessionStart.
+	ocDeclStart := runHook("opencode", harness.KindEvent, map[string]any{
+		"session_id": "oc-decl-1", "cwd": s.repo, "hook_event_name": "SessionStart", "model": "claude-opus-5-5",
+	})
+	if !strings.Contains(ocDeclStart, "OPUS-RULE") {
+		t.Fatalf("oc-decl-1 startup = %q", ocDeclStart)
+	}
+	ocDeclSwitch := runHook("opencode", harness.KindEvent, map[string]any{
+		"session_id": "oc-decl-1", "cwd": s.repo, "hook_event_name": "PostModelSwitch",
+		"source": "context", "from_model": "claude-opus-5-5", "to_model": "opencode-go/deepseek-v4.1-flash", "model": "opencode-go/deepseek-v4.1-flash",
+	})
+	if !strings.Contains(ocDeclSwitch, "DEEPSEEK-RULE") {
+		t.Fatalf("oc-decl-1 switch = %q", ocDeclSwitch)
+	}
+	ocDeclCompact := runHook("opencode", harness.KindEvent, map[string]any{
+		"session_id": "oc-decl-1", "cwd": s.repo, "hook_event_name": "SessionStart", "source": "compact",
+	})
+	if strings.Contains(ocDeclCompact, "OPUS-RULE") || !strings.Contains(ocDeclCompact, "DEEPSEEK-RULE") {
+		t.Fatalf("oc-decl-1 compact poisoned by stale declaredModel: %q", ocDeclCompact)
+	}
+
+	// 7. Suppress duplicate hook instruction delivery AND server telemetry over HTTP
+	// when runner already injected them (X-Waypoint-Runner-Instructions-Delivered: 1).
+	beforeMuseShow := s.wp("instruction", "show", "2")
+	beforeDeepShow := s.wp("instruction", "show", "3")
 	t.Setenv(runnerJobEnv, "1")
 	t.Setenv(runnerInstructionsDeliveredEnv, "1")
 	supStart := runHook("opencode", harness.KindEvent, map[string]any{
@@ -310,6 +335,12 @@ func TestCrossHarnessInstructionParity(t *testing.T) {
 	})
 	if strings.Contains(supCtx, "DEEPSEEK-RULE") {
 		t.Fatalf("runner PostModelSwitch with WAYPOINT_RUNNER_INSTRUCTIONS_DELIVERED=1 should suppress duplicate instructions, got %q", supCtx)
+	}
+	if afterMuseShow := s.wp("instruction", "show", "2"); afterMuseShow != beforeMuseShow {
+		t.Fatalf("HTTP X-Waypoint-Runner-Instructions-Delivered header failed to suppress server telemetry for #2:\nbefore:\n%s\nafter:\n%s", beforeMuseShow, afterMuseShow)
+	}
+	if afterDeepShow := s.wp("instruction", "show", "3"); afterDeepShow != beforeDeepShow {
+		t.Fatalf("HTTP X-Waypoint-Runner-Instructions-Delivered header failed to suppress server telemetry for #3:\nbefore:\n%s\nafter:\n%s", beforeDeepShow, afterDeepShow)
 	}
 }
 

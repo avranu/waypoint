@@ -785,7 +785,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = hookModel, in.Source
-		if in.AgentID == "" {
+		if isClaude && in.AgentID == "" {
 			if in.Model != "" {
 				c.saveDeclaredModel(in.SessionID, in.Model, in.TranscriptPath)
 			} else if active := c.resolveActiveHookModel(in.SessionID, "", in.TranscriptPath); active != "" {
@@ -808,11 +808,15 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Model = hookModel
 		}
 		if in.AgentID == "" {
-			ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
-			if in.Model == "" && ev.ActiveModel != "" {
-				if decl := c.declaredModelFor(in.SessionID); decl != nil && strings.EqualFold(ev.ActiveModel, decl.Model) {
-					ev.Model = decl.Model
+			if isClaude {
+				ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
+				if in.Model == "" && ev.ActiveModel != "" {
+					if decl := c.declaredModelFor(in.SessionID); decl != nil && strings.EqualFold(ev.ActiveModel, decl.Model) {
+						ev.Model = decl.Model
+					}
 				}
+			} else if in.Model != "" {
+				ev.ActiveModel = in.Model
 			}
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
@@ -873,7 +877,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Model = hookModel
 		}
 		if in.AgentID == "" {
-			ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
+			if isClaude {
+				ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
+			} else if in.Model != "" {
+				ev.ActiveModel = in.Model
+			}
 		}
 		if noPrompts {
 			ev.PromptWithheld = true
@@ -919,9 +927,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if in.AgentID == "" {
 			var minOffset int64
 			var baselineModel string
-			if decl := c.declaredModelFor(in.SessionID); decl != nil {
-				minOffset = decl.Offset
-				baselineModel = decl.Model
+			if isClaude {
+				if decl := c.declaredModelFor(in.SessionID); decl != nil {
+					minOffset = decl.Offset
+					baselineModel = decl.Model
+				}
 			}
 			sigs, cmds, latest := extractRecentTranscriptTurnDataAfter(in.TranscriptPath, noPrompts, []string{c.token()}, minOffset, baselineModel)
 			if in.Model != "" {
@@ -1081,7 +1091,13 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			instr = ""
 		}
 		if text := joinParts(instr, shipText, res.Text); text != "" {
-			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, text)}, nil
+			// Only apply Claude Code's 10k additionalContext cap on Claude
+			// sessions; CLI-polled harnesses intentionally deliver oversized
+			// review:/check: messages on prompt without truncation (WP-2139).
+			if isClaude {
+				text = c.cutHookContext(in.HookEventName, text)
+			}
+			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: text}, nil
 		}
 	case "Stop":
 		if rule := c.guardStopped(in.SessionID); rule != "" {

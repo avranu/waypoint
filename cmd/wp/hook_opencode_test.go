@@ -1599,6 +1599,7 @@ func TestOpenCodeSessionModelReadsSessionV2(t *testing.T) {
 			('ses_v2_json', '{"id":"muse-ember-1.1","providerID":"opencode-go","variant":"high"}'),
 			('ses_v2_plain', 'openllms/deepseek-v4.1-flash'),
 			('ses_v2_auto', '{"id":"auto","providerID":"opencode-go"}'),
+			('ses_v2_prefixed_auto', '{"id":"opencode-go/auto","providerID":"opencode-go"}'),
 			('ses_v2_inherit', 'opencode-go/inherit');`); err != nil {
 		t.Fatal(err)
 	}
@@ -1613,6 +1614,9 @@ func TestOpenCodeSessionModelReadsSessionV2(t *testing.T) {
 	}
 	if m, _ := harnessSessionModel("opencode", "ses_v2_auto", ""); m != "" {
 		t.Errorf("ses_v2_auto = %q, want empty", m)
+	}
+	if m, _ := harnessSessionModel("opencode", "ses_v2_prefixed_auto", ""); m != "" {
+		t.Errorf("ses_v2_prefixed_auto = %q, want empty", m)
 	}
 	if m, _ := harnessSessionModel("opencode", "ses_v2_inherit", ""); m != "" {
 		t.Errorf("ses_v2_inherit = %q, want empty", m)

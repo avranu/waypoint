@@ -394,6 +394,16 @@ func isPlaceholderModelSegment(s string) bool {
 	return s == "" || strings.EqualFold(s, "auto") || strings.EqualFold(s, "inherit") || strings.HasPrefix(s, "<")
 }
 
+func hasPlaceholderModel(s string) bool {
+	if isPlaceholderModelSegment(s) {
+		return true
+	}
+	if _, tail, ok := strings.Cut(s, "/"); ok && isPlaceholderModelSegment(tail) {
+		return true
+	}
+	return false
+}
+
 // parseOpenCodeStoredModel normalizes the model column from opencode.db, which
 // may hold either a JSON object ({"providerID":"opencode-go","id":"muse-ember-1.1","variant":"high"})
 // in OpenCode v2's session_v2 table or a plain "provider/model" string.
@@ -411,7 +421,7 @@ func parseOpenCodeStoredModel(raw string) (model, effort string) {
 		}
 		if json.Unmarshal([]byte(raw), &obj) == nil {
 			id := strings.TrimSpace(cmpStr(obj.ID, obj.ModelID))
-			if isPlaceholderModelSegment(id) {
+			if hasPlaceholderModel(id) {
 				return "", ""
 			}
 			prov := strings.TrimSpace(obj.ProviderID)
@@ -420,21 +430,19 @@ func parseOpenCodeStoredModel(raw string) (model, effort string) {
 			} else {
 				model = id
 			}
+			norm := normalizeObservedModel(model)
+			if hasPlaceholderModel(norm) {
+				return "", ""
+			}
 			v := strings.ToLower(strings.TrimSpace(obj.Variant))
 			if slices.Contains(strength.Efforts, v) {
 				effort = v
 			}
-			return normalizeObservedModel(model), effort
+			return norm, effort
 		}
 	}
 	norm := normalizeObservedModel(raw)
-	if norm == "" {
-		return "", ""
-	}
-	if _, tail, ok := strings.Cut(norm, "/"); ok && isPlaceholderModelSegment(tail) {
-		return "", ""
-	}
-	if isPlaceholderModelSegment(norm) {
+	if hasPlaceholderModel(norm) {
 		return "", ""
 	}
 	return norm, ""
