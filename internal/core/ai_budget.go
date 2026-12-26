@@ -249,6 +249,17 @@ func (s *Service) modelUnavailableStreak(pid int64, model string) int {
 	return b.unavailCount[modelKey{pid: pid, model: model}]
 }
 
+// freeBarParkNames returns an isolated askPark names key for a non-safety
+// paid="never" no_model_at_bar wait so it backs off only that free-only caller
+// without parking shared route names (e.g. review,free) for paid-allowed
+// callers (WP-2870).
+func freeBarParkNames(task, names string) string {
+	if task == "" {
+		return "free-bar:" + names
+	}
+	return "free-bar:" + task + ":" + names
+}
+
 // noteWait parks what err says to wait for: the gateway's key when it is its
 // daily-limit 429, a request for names when it carries a Retry-After the
 // HTTP client didn't wait out. It returns the wait that follows from it,
@@ -296,6 +307,17 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 	}
 	until := now.Add(wait)
 	r := gatewayRoutingOf(ctx)
+	if r != nil && !r.safetyFloor && r.paid == "never" && le.noModelAtBar() {
+		// A non-safety paid="never" caller (e.g. request_review or periodic
+		// fallback sharing review,free / review-verify,free) missing its bar
+		// on free models must not park shared askPark/normalWaits for
+		// paid-allowed reviews or surplus capacity. Park under an isolated
+		// free-bar key with floorMiss=true while still returning *aiWaitError
+		// so callers back off cleanly instead of treating Retry-After as a
+		// permanent bar miss (WP-2870).
+		s.park(pid, freeBarParkNames(aiTaskOf(ctx), names), priorityOf(ctx), aiTaskOf(ctx), until, true)
+		return &aiWaitError{until: until, why: "busy"}
+	}
 	s.park(pid, names, priorityOf(ctx), aiTaskOf(ctx), until, r != nil && r.safetyFloor && le.noModelAtBar())
 	return &aiWaitError{until: until, why: "busy"}
 }

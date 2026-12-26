@@ -13,10 +13,8 @@ import (
 
 // actionCalls counts the requests made for a repo's Actions.
 func (a *apiFake) actionCalls(repo string) int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	n := 0
-	for _, c := range a.got {
+	for _, c := range a.allCalls() {
 		if strings.HasPrefix(c.path, "/repos/"+repo+"/actions/") {
 			n++
 		}
@@ -44,18 +42,18 @@ func TestCIBoardIdleRepos(t *testing.T) {
 	e.s.Forges = cl
 	none := map[string]any{"workflow_runs": []map[string]any{}}
 	for _, repo := range []string{"acme/idle", "acme/busy"} {
-		a.reply["GET /repos/"+repo+"/actions/tasks?page=1&limit=50&status=running"] = none
-		a.reply["GET /repos/"+repo+"/actions/tasks?page=1&limit=50"] = none
-		a.reply["GET /repos/"+repo+"/actions/runs?page=1&limit=50"] = none
+		a.setReply("GET /repos/"+repo+"/actions/tasks?page=1&limit=50&status=running", none)
+		a.setReply("GET /repos/"+repo+"/actions/tasks?page=1&limit=50", none)
+		a.setReply("GET /repos/"+repo+"/actions/runs?page=1&limit=50", none)
 	}
 	const waiting = "/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"
-	a.reply["GET /repos/acme/idle"+waiting] = none
-	a.reply["GET /repos/acme/off"+waiting] = 404
-	a.reply["GET /repos/acme/broken"+waiting] = 500
-	a.reply["GET /repos/acme/busy"+waiting] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/idle"+waiting, none)
+	a.setReply("GET /repos/acme/off"+waiting, 404)
+	a.setReply("GET /repos/acme/broken"+waiting, 500)
+	a.setReply("GET /repos/acme/busy"+waiting, map[string]any{"workflow_runs": []map[string]any{
 		{"id": 300, "index_in_repo": 3, "workflow_id": "ci.yml", "status": "running", "created": "2026-10-28T11:50:00Z", "started": "2026-10-28T11:55:00Z",
-			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "main", "trigger_event": "push", "title": "Busy"}}}
-	a.reply["GET /repos/acme/busy/actions/runs/300/jobs"] = []map[string]any{}
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "main", "trigger_event": "push", "title": "Busy"}}})
+	a.setReply("GET /repos/acme/busy/actions/runs/300/jobs", []map[string]any{})
 
 	sweep := func(at time.Time) map[string]int {
 		t.Helper()
@@ -100,7 +98,7 @@ func TestCIBoardIdleRepos(t *testing.T) {
 	check("then idle again", sweep(min(25).Add(ciIdleReread)), map[string]bool{"acme/idle": false, "acme/off": false, "acme/broken": true, "acme/busy": true})
 
 	// The busy repo ends its run: read through ciActiveFor, then left alone.
-	a.reply["GET /repos/acme/busy"+waiting] = none
+	a.setReply("GET /repos/acme/busy"+waiting, none)
 	check("busy repo's last read", sweep(min(29).Add(ciIdleReread)), map[string]bool{"acme/busy": true})
 	check("busy repo's tail", sweep(min(38).Add(ciIdleReread)), map[string]bool{"acme/busy": true})
 	check("busy repo idle", sweep(min(46).Add(ciIdleReread)), map[string]bool{"acme/busy": false, "acme/broken": true})
@@ -156,9 +154,9 @@ func TestCIHistoryIdleRepos(t *testing.T) {
 	e.s.Forges = cl
 	none := map[string]any{"workflow_runs": []map[string]any{}}
 	const tasks = "GET /repos/acme/app/actions/tasks?page=1&limit=50"
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = none
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = none
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = none
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", none)
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running", none)
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", none)
 	pass := func(minute int, asked bool) {
 		t.Helper()
 		e.setClock(t0.Add(time.Duration(minute) * time.Minute))
@@ -170,10 +168,10 @@ func TestCIHistoryIdleRepos(t *testing.T) {
 		}
 	}
 
-	a.reply[tasks] = 500
+	a.setReply(tasks, 500)
 	pass(0, true)
 	pass(1, true) // the failed read isn't one to idle on
-	a.reply[tasks] = none
+	a.setReply(tasks, none)
 	pass(2, true)
 	pass(5, false)
 
