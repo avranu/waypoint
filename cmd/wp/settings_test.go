@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -50,6 +52,29 @@ func TestProjectSettingDefsCoverAllProjectSettingsFields(t *testing.T) {
 	for name := range want {
 		if !got[name] {
 			t.Errorf("project.Settings field %q is missing from projectSettingDefs", name)
+		}
+	}
+
+	// cliStallPolicyKeys must match every JSON field on project.StallPolicy so
+	// full-object detection in stalled_jobs.parse never drifts.
+	wantStall := map[string]bool{}
+	stType := reflect.TypeOf(project.StallPolicy{})
+	for i := 0; i < stType.NumField(); i++ {
+		name, _, _ := strings.Cut(stType.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			wantStall[name] = true
+		}
+	}
+	gotStall := map[string]bool{}
+	for _, k := range cliStallPolicyKeys {
+		gotStall[k] = true
+		if !wantStall[k] {
+			t.Errorf("cliStallPolicyKeys has unknown key %q not on project.StallPolicy", k)
+		}
+	}
+	for k := range wantStall {
+		if !gotStall[k] {
+			t.Errorf("project.StallPolicy field %q is missing from cliStallPolicyKeys", k)
 		}
 	}
 }
@@ -324,5 +349,110 @@ func TestCLISettingsProjectAndLocal(t *testing.T) {
 	s.wp("settings", "set", "project")
 	if out = s.wp("settings", "cli", "--json"); !strings.Contains(out, `"project": ""`) {
 		t.Errorf("settings cli --json after clear: %s", out)
+	}
+}
+
+func TestCLISettingsReviewAndAuditFixes(t *testing.T) {
+	s := newSessionEnv(t)
+	key := s.project.Key
+
+	// 1. Scoped token with issues.read + projects.manage (no agents.read) can set
+	// stalled_jobs with both complete JSON and partial overlays (6743.1).
+	scopedTok, _, err := s.svc.CreateToken(context.Background(), s.me, core.TokenSpec{
+		Name:        "settings-only",
+		Permissions: []core.Permission{core.PermIssuesRead, core.PermProjectsManage},
+	})
+	if err != nil {
+		t.Fatalf("CreateToken scoped: %v", err)
+	}
+	t.Setenv("WAYPOINT_TOKEN", scopedTok)
+	out := s.wp("settings", "set", "stalled_jobs", `{"off":false,"min_age":30,"quiet":15,"skip_timeout":60,"early":10,"cold_wake":60,"fixed":false}`, "-p", key)
+	if !strings.Contains(out, `"min_age":30`) {
+		t.Errorf("scoped full stalled_jobs set: %s", out)
+	}
+	out = s.wp("settings", "set", "stalled_jobs", `{"min_age":22}`, "-p", key)
+	if !strings.Contains(out, `"min_age":22`) || !strings.Contains(out, `"quiet":15`) {
+		t.Errorf("scoped partial stalled_jobs overlay: %s", out)
+	}
+
+	// 2. Full JSON skips GET /stalled-jobs completely, while API/500 failures
+	// inside def.parse (default_status_id & partial stalled_jobs) exit with code 1
+	// rather than being misclassified as usage errors (exit code 2) (6743.1, 6743.2).
+	var gotStalledGET int
+	fakeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
+			_, _ = w.Write([]byte(`[{"key":"ACME","name":"Acme","matched_by":"key"}]`))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/ACME":
+			http.Error(w, `{"error":"database unavailable"}`, http.StatusInternalServerError)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/ACME/stalled-jobs":
+			gotStalledGET++
+			http.Error(w, `{"error":"stalled policy backend unavailable"}`, http.StatusInternalServerError)
+		case r.Method == "PATCH" && r.URL.Path == "/api/v1/projects/ACME":
+			_, _ = w.Write([]byte(`{"key":"ACME","name":"Acme","settings":{"stalled_jobs":{"off":false,"min_age":35,"quiet":15,"skip_timeout":60,"early":10,"cold_wake":60,"fixed":false}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fakeSrv.Close)
+
+	t.Run("def.parse HTTP errors exit 1 and full stalled_jobs skips GET", func(t *testing.T) {
+		t.Setenv("WAYPOINT_SERVER", fakeSrv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "wp_fake_tok")
+		out, code := s.run("settings", "set", "stalled_jobs", `{"off":false,"min_age":35,"quiet":15,"skip_timeout":60,"early":10,"cold_wake":60,"fixed":false}`, "-p", "ACME")
+		if code != 0 || !strings.Contains(out, `"min_age":35`) || gotStalledGET != 0 {
+			t.Errorf("full stalled_jobs should skip GET /stalled-jobs: code=%d gets=%d out=%s", code, gotStalledGET, out)
+		}
+		if errOut, code := s.run("settings", "set", "default_status_id", "Done", "-p", "ACME"); code != 1 || strings.Contains(errOut, "usage:") {
+			t.Errorf("default_status_id 500 inside def.parse: code=%d want 1, out=%s", code, errOut)
+		}
+		if errOut, code := s.run("settings", "set", "stalled_jobs", `{"min_age":20}`, "-p", "ACME"); code != 1 || strings.Contains(errOut, "usage:") || gotStalledGET != 1 {
+			t.Errorf("partial stalled_jobs 500 inside def.parse: code=%d want 1, gets=%d, out=%s", code, gotStalledGET, errOut)
+		}
+	})
+
+	// 3. `wp settings set project <lowercase>` reports the uppercased value written to config (6743.3).
+	setProjJSON := s.wp("settings", "set", "project", strings.ToLower(key), "--json")
+	var setProj struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(setProjJSON), &setProj); err != nil {
+		t.Fatalf("unmarshal set project --json: %v\n%s", err, setProjJSON)
+	}
+	if setProj.Value != key {
+		t.Errorf("settings set project --json value = %q, want %q", setProj.Value, key)
+	}
+	setProjText := s.wp("config", "set", "project", strings.ToLower(key))
+	if !strings.Contains(setProjText, "project = "+key) {
+		t.Errorf("config set project text = %q, want %q", setProjText, "project = "+key)
+	}
+
+	// 4. `wp settings get agent` and `wp settings cli get agent` match `wp settings cli`
+	// when the agent is detected from harness env with no explicit config (c12142).
+	t.Setenv("WAYPOINT_AGENT", "")
+	t.Setenv("CLAUDECODE", "1")
+	s.wp("settings", "set", "agent") // clear any explicit config
+	var agentGet, cliAgentGet struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(s.wp("settings", "get", "agent", "--json")), &agentGet); err != nil {
+		t.Fatalf("unmarshal settings get agent: %v", err)
+	}
+	if err := json.Unmarshal([]byte(s.wp("settings", "cli", "get", "agent", "--json")), &cliAgentGet); err != nil {
+		t.Fatalf("unmarshal settings cli get agent: %v", err)
+	}
+	var cliAll struct {
+		Agent string `json:"agent"`
+	}
+	if err := json.Unmarshal([]byte(s.wp("settings", "cli", "--json")), &cliAll); err != nil {
+		t.Fatalf("unmarshal settings cli: %v", err)
+	}
+	if agentGet.Value != "anthropic/claude-code" || cliAgentGet.Value != cliAll.Agent || cliAll.Agent != "anthropic/claude-code" {
+		t.Errorf("detected agent mismatch: get=%q cli-get=%q cli=%q", agentGet.Value, cliAgentGet.Value, cliAll.Agent)
+	}
+	t.Setenv("WAYPOINT_AGENT", "none")
+	if out := strings.TrimSpace(s.wp("settings", "get", "agent")); out != "" {
+		t.Errorf("WAYPOINT_AGENT=none settings get agent = %q, want empty", out)
 	}
 }
