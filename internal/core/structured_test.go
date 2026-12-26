@@ -5872,4 +5872,101 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 			t.Fatalf("actor2 AgentTake recovery on legacy bound StateFailed with bumped updated_at failed: %v", err)
 		}
 	})
+
+	t.Run("moved_on_and_finished_other_issue_before_review_settlement_releases_stage", func(t *testing.T) {
+		// actor1 works iss1, its run expires at T0+2h, then actor1 takes and releases iss2
+		// (updating agent_sessions.issue_id=iss2 and last_seen_at=T0+2h15m). When iss1's
+		// review settles afterward at T0+2h20m (bumping structured_stage_runs.updated_at),
+		// actor1 has provably moved on from iss1 and must not lock actor2 out for 4h.
+		a, iss1, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		t0 := e.clockNow()
+
+		// Submit stage 0 into reviewing at T0+10m.
+		e.setClock(t0.Add(10 * time.Minute))
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss1.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "actor1 submits before moving on",
+		}); err != nil {
+			t.Fatalf("actor1 FinishStructuredStage: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss1.ID)
+		e.s.Wait()
+
+		// Advance past ClaimLease and expire actor1's run on iss1 at T0+2h05m.
+		e.setClock(t0.Add(ClaimLease + 5*time.Minute))
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatalf("expireRuns: %v", err)
+		}
+
+		// actor1 takes and releases another issue iss2 at T0+2h10m..T0+2h15m.
+		iss2, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{
+			Project: a.p.Key, Title: "Second task actor1 moved onto", Agent: actor1.Agent,
+		})
+		if err != nil {
+			t.Fatalf("CreateIssue iss2: %v", err)
+		}
+		e.setClock(t0.Add(ClaimLease + 10*time.Minute))
+		if _, err := e.s.AgentTake(e.ctx, actor1, iss2.Key, ""); err != nil {
+			t.Fatalf("actor1 AgentTake iss2: %v", err)
+		}
+		e.setClock(t0.Add(ClaimLease + 15*time.Minute))
+		if _, err := e.s.AgentRelease(e.ctx, actor1, iss2.Key, ReleaseInput{Comment: "done with iss2"}); err != nil {
+			t.Fatalf("actor1 AgentRelease iss2: %v", err)
+		}
+		// Keep agent_sessions pointing at iss2 with fresh last_seen_at from iss2 work.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET issue_id = ?, last_seen_at = ? WHERE id = ?`,
+			iss2.ID, e.s.nowMS(), actor1.Session); err != nil {
+			t.Fatalf("update actor1 session: %v", err)
+		}
+
+		// Now iss1's audit settles at T0+2h20m, bumping updated_at past iss2's started_at.
+		e.setClock(t0.Add(ClaimLease + 20*time.Minute))
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e.s.Wait()
+
+		// Simulate a still-bound row (e.g. from pre-settlement or direct DB state) and verify
+		// actor2 can take over iss1 at T0+3h (< strandedIdle from T0+2h15m).
+		runs1, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss1.Key)
+		if runs1[0].SessionID != nil {
+			t.Fatalf("expected review settlement to clear moved-on session_id, got %v", *runs1[0].SessionID)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ? WHERE id = ?`,
+			actor1.Session, e.s.nowMS(), runs1[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.setClock(t0.Add(ClaimLease + time.Hour))
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss1.Key, ""); err != nil {
+			t.Fatalf("actor2 AgentTake after actor1 moved onto and finished iss2 failed: %v", err)
+		}
+		runsAfter, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss1.Key)
+		if runsAfter[0].SessionID == nil || *runsAfter[0].SessionID != actor2.Session {
+			t.Fatalf("expected stage 0 rebound to actor2 %d, got %v", actor2.Session, runsAfter[0].SessionID)
+		}
+	})
+
+	t.Run("agent_resume_sessionless_unbinds_dead_stage_session_when_claim_held", func(t *testing.T) {
+		// When an issue is held by a live sessionless claim (issueClaimLive == true)
+		// while its active stage still points to an ended session, AgentResume from a
+		// sessionless same-agent caller must atomically unbind the dead stage session.
+		a, iss, actor1, _, _ := setupRevisingIssue(t)
+		e := a.env
+		// End actor1's session (without unbinding the stage row, simulating legacy/pre-fix row)
+		// and replace the holding run with a live sessionless run for the same agent.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET ended_at = ?, state = 'ended' WHERE id = ?`,
+			e.s.nowMS(), actor1.Session); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_runs SET session_id = NULL WHERE issue_id = ? AND ended_at IS NULL`, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		tokenActor := &Actor{User: e.admin.User, Agent: actor1.Agent}
+		if _, err := e.s.AgentResume(e.ctx, tokenActor, iss.Key, ""); err != nil {
+			t.Fatalf("sessionless AgentResume: %v", err)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].SessionID != nil {
+			t.Fatalf("expected sessionless AgentResume to unbind dead session %d, got %v", actor1.Session, *runs[0].SessionID)
+		}
+	})
 }

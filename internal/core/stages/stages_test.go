@@ -1406,4 +1406,68 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if lastAuthorSession(got4[0].Reflexion) != sessIdle {
 		t.Fatalf("FailStage must preserve concurrent UnbindSessionTx author %d from DB reflexion_json, got %+v", sessIdle, got4[0].Reflexion)
 	}
+
+	// 6. TransferStageSessionTx guards (id, state, expectedSessionID) optimistically
+	// and preserves author_session when unbinding StateReviewing.
+	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for transfer test"); err != nil {
+		t.Fatalf("AbortStages 5: %v", err)
+	}
+	dec5, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision 5: %v", err)
+	}
+	runs5, _, err := st.InitStages(ctx, actor, projID, issueID, &dec5, "acme/app", DefaultConfig().Stages, "feat/t", "/tmp/wt-t", &sessIdle, 0)
+	if err != nil || len(runs5) < 1 {
+		t.Fatalf("InitStages 5: len=%d err=%v", len(runs5), err)
+	}
+	// Stale expectedSessionID must not clobber sessIdle.
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.TransferStageSessionTx(ctx, tx, runs5[0], sessWaiting, sessWaiting)
+	}); err != nil {
+		t.Fatalf("TransferStageSessionTx stale: %v", err)
+	}
+	got5, err := st.ListStages(ctx, issueID)
+	if err != nil || got5[0].SessionID == nil || *got5[0].SessionID != sessIdle {
+		t.Fatalf("stale expectedSessionID clobbered session: got %v err=%v", got5[0].SessionID, err)
+	}
+	// Matching expectedSessionID transfers to sessWaiting.
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.TransferStageSessionTx(ctx, tx, got5[0], sessIdle, sessWaiting)
+	}); err != nil {
+		t.Fatalf("TransferStageSessionTx match: %v", err)
+	}
+	got5, _ = st.ListStages(ctx, issueID)
+	if got5[0].SessionID == nil || *got5[0].SessionID != sessWaiting {
+		t.Fatalf("expected transfer to %d, got %v", sessWaiting, got5[0].SessionID)
+	}
+	// Transition to StateReviewing: bind must be ignored, while unbind clears session_id
+	// and preserves author_session in reflexion_json.
+	rev5 := got5[0]
+	rev5.State = StateReviewing
+	if ok, err := st.UpdateStage(ctx, actor, rev5, "reviewing", StateWorking); err != nil || !ok {
+		t.Fatalf("UpdateStage reviewing 5: ok=%v err=%v", ok, err)
+	}
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.TransferStageSessionTx(ctx, tx, rev5, sessWaiting, sessIdle)
+	}); err != nil {
+		t.Fatalf("TransferStageSessionTx reviewing bind: %v", err)
+	}
+	got5, _ = st.ListStages(ctx, issueID)
+	if got5[0].SessionID == nil || *got5[0].SessionID != sessWaiting {
+		t.Fatalf("TransferStageSessionTx must not bind StateReviewing, got %v", got5[0].SessionID)
+	}
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.TransferStageSessionTx(ctx, tx, got5[0], sessWaiting, 0)
+	}); err != nil {
+		t.Fatalf("TransferStageSessionTx reviewing unbind: %v", err)
+	}
+	got5, _ = st.ListStages(ctx, issueID)
+	if got5[0].SessionID != nil {
+		t.Fatalf("expected reviewing unbind to clear session_id, got %v", *got5[0].SessionID)
+	}
+	if lastAuthorSession(got5[0].Reflexion) != sessWaiting {
+		t.Fatalf("expected reviewing unbind to preserve author %d, got %+v", sessWaiting, got5[0].Reflexion)
+	}
 }

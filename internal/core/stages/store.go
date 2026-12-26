@@ -490,6 +490,25 @@ func appendAuthorSession(ref []ReflexionEntry, authorSess int64, round int, now 
 	})
 }
 
+func resolveAuthorSession(stID int64, curSessID sql.NullInt64, curRefJSON string, fallback *int64) (int64, error) {
+	if curSessID.Valid && curSessID.Int64 > 0 {
+		return curSessID.Int64, nil
+	}
+	if curRefJSON != "" && curRefJSON != "[]" {
+		var dbRef []ReflexionEntry
+		if err := json.Unmarshal([]byte(curRefJSON), &dbRef); err != nil {
+			return 0, fmt.Errorf("unmarshal reflexion_json for stage %d: %w", stID, err)
+		}
+		if author := lastAuthorSession(dbRef); author > 0 {
+			return author, nil
+		}
+	}
+	if fallback != nil && *fallback > 0 {
+		return *fallback, nil
+	}
+	return 0, nil
+}
+
 func resolveReviewingSession(curState string, curSessID sql.NullInt64, desired *int64) *int64 {
 	if curState != StateReviewing || desired == nil {
 		return desired
@@ -530,20 +549,9 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 		}
 		ref := make([]ReflexionEntry, len(st.Reflexion))
 		copy(ref, st.Reflexion)
-		var authorSess int64
-		if curSessID.Valid && curSessID.Int64 > 0 {
-			authorSess = curSessID.Int64
-		} else {
-			if curRefJSON != "" && curRefJSON != "[]" {
-				var dbRef []ReflexionEntry
-				if err := json.Unmarshal([]byte(curRefJSON), &dbRef); err != nil {
-					return fmt.Errorf("unmarshal reflexion_json for stage %d: %w", st.ID, err)
-				}
-				authorSess = lastAuthorSession(dbRef)
-			}
-			if authorSess == 0 && st.SessionID != nil && *st.SessionID > 0 {
-				authorSess = *st.SessionID
-			}
+		authorSess, err := resolveAuthorSession(st.ID, curSessID, curRefJSON, st.SessionID)
+		if err != nil {
+			return err
 		}
 		ref = appendAuthorSession(ref, authorSess, st.ReviewRound, now)
 		effectiveSess := resolveReviewingSession(curState, curSessID, st.SessionID)
@@ -1092,7 +1100,22 @@ func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, 
 // ActiveStage returns the currently active (working, reviewing, or revising)
 // stage run for an issue, or nil if none is active.
 func (s *Store) ActiveStage(ctx context.Context, issueID int64) (*StageRun, error) {
-	row := s.k.DB.R.QueryRowContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+	return s.activeStage(ctx, s.k.DB.R, issueID)
+}
+
+// ActiveStageTx returns the currently active stage run inside an existing
+// write transaction (or s.k.DB.R when t is nil).
+func (s *Store) ActiveStageTx(ctx context.Context, t *kernel.Tx, issueID int64) (*StageRun, error) {
+	if t == nil {
+		return s.activeStage(ctx, s.k.DB.R, issueID)
+	}
+	return s.activeStage(ctx, t, issueID)
+}
+
+func (s *Store) activeStage(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, issueID int64) (*StageRun, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
 		WHERE issue_id = ? AND state IN (?, ?, ?) ORDER BY stage_index ASC, id ASC LIMIT 1`,
 		issueID, StateWorking, StateReviewing, StateRevising)
 	st, err := scanStage(row)
@@ -1253,15 +1276,9 @@ func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRu
 		ref := make([]ReflexionEntry, len(st.Reflexion))
 		copy(ref, st.Reflexion)
 		if curState == StateReviewing && st.State == StateReviewing && effectiveSess == nil {
-			var authorSess int64
-			if curSessID.Valid && curSessID.Int64 > 0 {
-				authorSess = curSessID.Int64
-			} else if curRefJSON != "" && curRefJSON != "[]" {
-				var dbRef []ReflexionEntry
-				if uerr := json.Unmarshal([]byte(curRefJSON), &dbRef); uerr != nil {
-					return fmt.Errorf("unmarshal reflexion_json for stage %d: %w", st.ID, uerr)
-				}
-				authorSess = lastAuthorSession(dbRef)
+			authorSess, aerr := resolveAuthorSession(st.ID, curSessID, curRefJSON, nil)
+			if aerr != nil {
+				return aerr
 			}
 			ref = appendAuthorSession(ref, authorSess, st.ReviewRound, now)
 		}
@@ -1308,6 +1325,56 @@ func (s *Store) BindSession(ctx context.Context, actor *kernel.Actor, st StageRu
 	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		return s.BindSessionTx(ctx, t, st, sessionID, state)
 	})
+}
+
+// TransferStageSessionTx atomically rebinds (newSessionID > 0) or unbinds
+// (newSessionID == 0) a single stage row inside an existing write transaction,
+// optimistically guarding (id, state, session_id) so a stale view never
+// clobbers a concurrent transition or new owner. When unbinding a reviewing or
+// failed row, the prior session is preserved in reflexion_json for
+// anti-self-reset before session_id is cleared (WP-2679).
+func (s *Store) TransferStageSessionTx(ctx context.Context, t *kernel.Tx, st StageRun, expectedSessionID, newSessionID int64) error {
+	now := s.k.NowMS()
+	if newSessionID > 0 {
+		if st.State == StateReviewing {
+			return nil
+		}
+		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ?
+			WHERE id = ? AND state = ? AND coalesce(session_id, 0) = ?`,
+			newSessionID, now, st.ID, st.State, expectedSessionID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		t.Emit(&kernel.Event{
+			Kind:      EvStageUpdated,
+			ProjectID: st.ProjectID,
+			IssueID:   st.IssueID,
+			Field:     "bind_session",
+			New:       st.State,
+			Data:      map[string]any{"stage_id": st.StageID, "stage_run_id": st.ID, "review_round": st.ReviewRound},
+		})
+		return nil
+	}
+	if expectedSessionID <= 0 {
+		return nil
+	}
+	if st.State == StateReviewing || st.State == StateFailed {
+		rows, err := t.QueryContext(ctx, `SELECT id, review_round, session_id, reflexion_json FROM structured_stage_runs
+			WHERE id = ? AND state = ? AND session_id = ?`, st.ID, st.State, expectedSessionID)
+		if err != nil {
+			return err
+		}
+		if err := s.preserveStageAuthorRowsTx(ctx, t, rows, now); err != nil {
+			return err
+		}
+	}
+	_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
+		WHERE id = ? AND state = ? AND session_id = ?`,
+		now, st.ID, st.State, expectedSessionID)
+	return err
 }
 
 // BindSessionTx records sessionID as the session working a stage inside an
