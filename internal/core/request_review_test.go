@@ -1192,7 +1192,7 @@ func TestRequestReviewQueueDedupeAndInFlightCap(t *testing.T) {
 	}
 }
 
-func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
+func TestRequestReviewDefenseInDepthOnUnverifiedDownload(t *testing.T) {
 	r := newReqEnv(t)
 	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, r.session); err != nil {
 		t.Fatal(err)
@@ -1200,20 +1200,20 @@ func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
 
 	// Create visible sibling projects (with repo + production environment) and
 	// a private project invisible to r.ana to verify access control.
-	rd := r.project(r.ana, "REData", "")
-	if _, err := r.s.db.W.Exec(`UPDATE projects SET description = 'Geospatial and real estate datasets' WHERE id = ?`, rd.ID); err != nil {
+	gd := r.project(r.ana, "GeoData", "")
+	if _, err := r.s.db.W.Exec(`UPDATE projects SET description = 'Geospatial and real estate datasets' WHERE id = ?`, gd.ID); err != nil {
 		t.Fatal(err)
 	}
 	forge := r.forge("forgejo", "https://git.example.com", false)
-	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'Jess/REData', 1000)`, rd.ID, forge.ID); err != nil {
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'Robin/GeoData', 1000)`, gd.ID, forge.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.s.db.W.Exec(`INSERT INTO environments(project_id, name, kind, url, ephemeral, created_at, updated_at)
-		VALUES (?, 'production', 'production', 'https://user:secretpass@redata.internal/api?token=leaked', 0, 1000, 1000)`, rd.ID); err != nil {
+		VALUES (?, 'production', 'production', 'https://user:secretpass@geodata.internal/api?token=leaked', 0, 1000, 1000)`, gd.ID); err != nil {
 		t.Fatal(err)
 	}
-	ul := r.project(r.ana, "UrbanLens", "")
-	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'UrbanLens/UrbanLens', 1000)`, ul.ID, forge.ID); err != nil {
+	ca := r.project(r.ana, "CityAtlas", "")
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'CityAtlas/CityAtlas', 1000)`, ca.ID, forge.ID); err != nil {
 		t.Fatal(err)
 	}
 	// Private project owned by another non-admin user: r.ana is NOT a member and NOT admin.
@@ -1235,10 +1235,10 @@ func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Cross-editor isolation: r.bob is an editor on r.p (can view r.p's requests),
-	// and r.bob is a member of RD and UL, but NOT of anaOnlyProj. So anaOnlyProj
+	// and r.bob is a member of GD and CA, but NOT of anaOnlyProj. So anaOnlyProj
 	// MUST NOT leak into r.p's review prompt!
 	if _, err := r.s.db.W.Exec(`INSERT OR REPLACE INTO project_members(project_id, user_id, role, created_at) VALUES (?, ?, 'editor', 1000), (?, ?, 'viewer', 1000), (?, ?, 'viewer', 1000)`,
-		r.p.ID, r.bob.User.ID, rd.ID, r.bob.User.ID, ul.ID, r.bob.User.ID); err != nil {
+		r.p.ID, r.bob.User.ID, gd.ID, r.bob.User.ID, ca.ID, r.bob.User.ID); err != nil {
 		t.Fatal(err)
 	}
 	anaOnlyProj := r.project(r.ana, "AnaPrivateProj", "")
@@ -1252,7 +1252,7 @@ func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
 		mu.Lock()
 		calls = append(calls, body)
 		mu.Unlock()
-		// Even if the reviewing LLM still tries to rubber-stamp WHER:R-39 as "appropriate",
+		// Even if the reviewing LLM still tries to rubber-stamp an unverified zip download as "appropriate",
 		// the deterministic guardrail must refuse to let "appropriate" stand.
 		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
 			Verdict: RequestVerdictAppropriate,
@@ -1260,14 +1260,14 @@ func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
 		})
 	})
 
-	const wherr39Cmd = `mkdir -p /projects/tools/WhereToSleep/data/naturalearth && curl -sSLf -o /projects/tools/WhereToSleep/data/naturalearth/ne_10m_admin_0_countries.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip && ls -la /projects/tools/WhereToSleep/data/naturalearth`
+	const unverifiedZipCmd = `mkdir -p /projects/tools/MapApp/data/naturalearth && curl -sSLf -o /projects/tools/MapApp/data/naturalearth/ne_10m_admin_0_countries.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip && ls -la /projects/tools/MapApp/data/naturalearth`
 
 	req := r.ask(RequestInput{
 		Project: r.p.Key,
 		Kind:    RequestCommand,
 		Title:   "Download Natural Earth zip for Spain borders",
-		Body:    "WHER-107 needs Spain's border. The guard blocks agents from fetching naciscdn.org.",
-		Cells:   []CellInput{{Command: wherr39Cmd}},
+		Body:    "MAPS-107 needs Spain's border. The guard blocks agents from fetching naciscdn.org.",
+		Cells:   []CellInput{{Command: unverifiedZipCmd}},
 	})
 	r.s.Wait()
 
@@ -1281,13 +1281,13 @@ func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
 	if got.Routing["weakest"] != elevatedAuditBar {
 		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], elevatedAuditBar)
 	}
-	// 2. Prompt must include visible sibling projects (RD, UL) with credentials stripped,
+	// 2. Prompt must include visible sibling projects (GD, CA) with credentials stripped,
 	//    and MUST NOT leak private projects the recipient cannot view (SECR).
 	if len(got.Messages) < 2 {
 		t.Fatalf("expected system + user messages, got %d", len(got.Messages))
 	}
 	userPrompt := got.Messages[1].Content
-	for _, want := range []string{rd.Key + " (REData)", "Jess/REData", "https://redata.internal", ul.Key + " (UrbanLens)", "UrbanLens/UrbanLens"} {
+	for _, want := range []string{gd.Key + " (GeoData)", "Robin/GeoData", "https://geodata.internal", ca.Key + " (CityAtlas)", "CityAtlas/CityAtlas"} {
 		if !strings.Contains(userPrompt, want) {
 			t.Errorf("review prompt missing visible workspace context %q", want)
 		}

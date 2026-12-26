@@ -1250,7 +1250,7 @@ func TestRequestSafetyHydrationNonCriticalAndComposesWithReview(t *testing.T) {
 	}
 }
 
-func TestRequestSafetyCatchesWHERR39IndependentlyOfModel(t *testing.T) {
+func TestRequestSafetyCatchesUnverifiedDownloadIndependentlyOfModel(t *testing.T) {
 	e := newEnv(t)
 	// Model mimics a weak screener that misses the risk completely (empty flags),
 	// plus a Jev decider that would have cleared it if rules hadn't bypassed Jev.
@@ -1259,17 +1259,17 @@ func TestRequestSafetyCatchesWHERR39IndependentlyOfModel(t *testing.T) {
 	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
 		t.Fatal(err)
 	}
-	p := e.project(e.admin, "WhereToSleep", "")
+	p := e.project(e.admin, "MapApp", "")
 	agent := agentActor(e.admin, "anthropic/claude-code")
 
-	const wherr39Cmd = `mkdir -p /projects/tools/WhereToSleep/data/naturalearth && curl -sSLf -o /projects/tools/WhereToSleep/data/naturalearth/ne_10m_admin_0_countries.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip && ls -la /projects/tools/WhereToSleep/data/naturalearth`
+	const unverifiedZipCmd = `mkdir -p /projects/tools/MapApp/data/naturalearth && curl -sSLf -o /projects/tools/MapApp/data/naturalearth/ne_10m_admin_0_countries.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip && ls -la /projects/tools/MapApp/data/naturalearth`
 
 	req, created, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
 		Project: p.Key,
 		Kind:    RequestCommand,
-		Title:   "Run: mkdir -p /projects/tools/WhereToSleep/data/naturalearth && curl -sSLf -o...",
-		Body:    "WHER-107 needs Spain's border. The guard blocks agents from fetching naciscdn.org.",
-		Cells:   []CellInput{{Command: wherr39Cmd}},
+		Title:   "Run: mkdir -p /projects/tools/MapApp/data/naturalearth && curl -sSLf -o...",
+		Body:    "MAPS-107 needs Spain's border. The guard blocks agents from fetching naciscdn.org.",
+		Cells:   []CellInput{{Command: unverifiedZipCmd}},
 	})
 	if err != nil || !created {
 		t.Fatalf("CreateRequest: %v (created=%v)", err, created)
@@ -1291,14 +1291,14 @@ func TestRequestSafetyCatchesWHERR39IndependentlyOfModel(t *testing.T) {
 	}
 
 	// Even when the model only returns [flags: web] with a bland title restatement
-	// (the exact WHER:R-39 production failure mode), safety.Rules MUST still retain
+	// (the exact unverified-zip production failure mode), safety.Rules MUST still retain
 	// the concrete unverified-archive rule independently so CLI/UI always surface it.
 	llm.answer = `{"flags": ["web"], "reason": "Fetches a remote zip file from naciscdn.org using curl to populate local data."}`
 	req2, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
 		Project: p.Key,
 		Kind:    RequestCommand,
 		Title:   "Download Natural Earth countries zip",
-		Cells:   []CellInput{{Command: wherr39Cmd}},
+		Cells:   []CellInput{{Command: unverifiedZipCmd}},
 	})
 	if err != nil {
 		t.Fatal(err)

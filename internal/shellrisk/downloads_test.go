@@ -17,8 +17,8 @@ func TestInspectDownloadsDefenseInDepthEdgeCases(t *testing.T) {
 		forbid []Kind
 	}{
 		{
-			name: "WHER:R-39 unverified zip download",
-			raw:  `mkdir -p /projects/tools/WhereToSleep/data/naturalearth && curl -sSLf -o /projects/tools/WhereToSleep/data/naturalearth/ne_10m_admin_0_countries.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip && ls -la /projects/tools/WhereToSleep/data/naturalearth`,
+			name: "unverified remote zip download",
+			raw:  `mkdir -p /projects/tools/MapApp/data/naturalearth && curl -sSLf -o /projects/tools/MapApp/data/naturalearth/ne_10m_admin_0_countries.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip && ls -la /projects/tools/MapApp/data/naturalearth`,
 			want: []Kind{KindUnverifiedArchive},
 		},
 		{
