@@ -139,26 +139,36 @@ func openLLMsModelID(model string) (string, bool) {
 }
 
 // opencodeConfigJSON builds the OPENCODE_CONFIG_CONTENT JSON of an opencode
-// run. It always disables OpenCode's built-in Zen provider, so no primary,
-// default or small/title call can hit OpenCode Zen directly. With a gateway it
-// registers OpenLLMs as an @ai-sdk/openai-compatible provider: modelID is the
-// model the run names, or "" for a run that names none, which is offered
-// OpenLLMs' free model while a default set in the person's own opencode config
-// still wins.
+// run with both built-in OpenCode Zen and personal paid OpenCode Go disabled.
 func opencodeConfigJSON(gateway *openLLMsConfig, modelID string) (string, error) {
+	return opencodeConfigJSONFor(gateway, modelID, false)
+}
+
+// opencodeConfigJSONFor builds the OPENCODE_CONFIG_CONTENT JSON of an opencode
+// run. It always disables OpenCode's built-in Zen provider, and disables
+// OpenCode Go unless allowGo is true (and gateway is nil), so no primary,
+// default, or small/title call can silently burn Zen or personal paid
+// opencode-go quota (WP-2473, WP-2883). With a gateway it registers OpenLLMs as
+// an @ai-sdk/openai-compatible provider and pins "model" to the OpenLLMs route
+// (defaulting empty modelID to openllms/free).
+func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool) (string, error) {
+	disabled := []string{opencode.ZenProvider}
+	if gateway != nil || !allowGo {
+		disabled = append(disabled, opencode.GoProvider)
+	}
 	payload := map[string]any{
 		"$schema":            "https://opencode.ai/config.json",
-		"disabled_providers": []string{opencode.ZenProvider},
+		"disabled_providers": disabled,
 	}
 	if gateway != nil {
 		if modelID == "" {
 			modelID = strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
-		} else {
-			payload["share"] = "disabled"
-			payload["autoupdate"] = false
-			payload["snapshot"] = false
-			payload["small_model"] = openLLMsProviderPrefix + modelID
 		}
+		payload["model"] = openLLMsProviderPrefix + modelID
+		payload["share"] = "disabled"
+		payload["autoupdate"] = false
+		payload["snapshot"] = false
+		payload["small_model"] = openLLMsProviderPrefix + modelID
 		payload["provider"] = map[string]any{
 			"openllms": map[string]any{
 				"npm":  "@ai-sdk/openai-compatible",

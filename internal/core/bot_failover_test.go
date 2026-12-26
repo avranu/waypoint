@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // clearModelLists is retained as a no-op now that modelLists lives per Service.
@@ -455,8 +457,8 @@ func TestReviewPRFallsBackToLocalConfinedRunnerWhenGatewayFails(t *testing.T) {
 	}
 	var secondJob AgentJob
 	_ = json.Unmarshal(claims2[1].Input, &secondJob)
-	if secondJob.CLI != "opencode" {
-		t.Fatalf("second candidate CLI = %q, want opencode", secondJob.CLI)
+	if secondJob.CLI != "opencode" || secondJob.Model != opencode.OpenLLMsFree {
+		t.Fatalf("second candidate = %q/%q, want opencode/%s", secondJob.CLI, secondJob.Model, opencode.OpenLLMsFree)
 	}
 
 	// 3. Fork PR must still be refused by the runner gate (never sent to local runner).

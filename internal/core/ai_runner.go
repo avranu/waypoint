@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // reviewCLIs are the coding-agent CLIs a review may run, because they are the
@@ -110,7 +111,7 @@ func withRunnerFallback(ctx context.Context, owner int64) context.Context {
 // provider model failed (WP-2137).
 var localReviewFallbackCLIs = []ChainModel{
 	{CLI: "claude", Model: "sonnet"},
-	{CLI: "opencode"},
+	{CLI: "opencode", Model: opencode.OpenLLMsFree},
 }
 
 // fallbackRunnerOwner chooses whose confined runner a system-seeded review or

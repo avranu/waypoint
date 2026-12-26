@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // When Claude Code quota is at 100%, audits whose gateway fails skip
@@ -193,8 +195,8 @@ func TestLocalReviewFallbackSkipsExhaustedClaude(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, _, _ := e.s.localReviewFallback(ctx, pr, nil)
-	if len(after) != 1 || after[0].CLI != "opencode" {
-		t.Fatalf("at 100%% claude quota: candidates = %+v, want only opencode", after)
+	if len(after) != 1 || after[0].CLI != "opencode" || after[0].Model != opencode.OpenLLMsFree {
+		t.Fatalf("at 100%% claude quota: candidates = %+v, want only opencode/%s", after, opencode.OpenLLMsFree)
 	}
 }
 
