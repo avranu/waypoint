@@ -38,6 +38,7 @@ func (antigravityAdapter) Caps() Capabilities {
 		PostToolContext:     false, // PostToolUse expects {}
 		DeferredContextHook: true,  // PreInvocation injects deferred notes via injectSteps
 		StopSystemMessage:   false, // Stop wire schema only accepts decision+reason on "continue"
+		StandaloneQuota:     true,  // Antigravity quota pools refresh independently of .jsonl transcripts
 	}
 }
 
@@ -354,6 +355,12 @@ func antigravityHasNoPrompts(entry any) bool {
 		}
 	}
 	return false
+}
+
+// AntigravityHasLegacyProtectFiles reports whether a parsed Antigravity-format
+// hooks.json document contains any retired protect_files.py hook command.
+func AntigravityHasLegacyProtectFiles(doc map[string]any) bool {
+	return antigravityHasLegacyProtectFiles(doc)
 }
 
 func antigravityHasLegacyProtectFiles(entry any) bool {

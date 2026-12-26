@@ -1190,3 +1190,136 @@ func TestMaybeSweepTempFilesPrunesStaleKeepsRecentAndRateLimits(t *testing.T) {
 	c.maybeSweepTempFiles(now.Add(61 * time.Minute))
 	mustNotExist(t, laterStale)
 }
+
+func TestTranscriptRootDirRecognizesGeminiTmpRoot(t *testing.T) {
+	base := t.TempDir()
+	wantRoot := filepath.Join(base, ".gemini", "tmp")
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{
+			name: "standard project chat",
+			path: filepath.Join(wantRoot, "myproj", "chats", "session-1.jsonl"),
+		},
+		{
+			name: "project named projects",
+			path: filepath.Join(wantRoot, "projects", "chats", "session-2.jsonl"),
+		},
+		{
+			name: "project named sessions",
+			path: filepath.Join(wantRoot, "sessions", "chats", "session-3.jsonl"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := transcriptRootDir(tc.path); got != wantRoot {
+				t.Errorf("transcriptRootDir(%q) = %q, want %q", tc.path, got, wantRoot)
+			}
+		})
+	}
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	oldMissing := now.Add(-usageMissingGrace - time.Hour).Unix()
+	deadGem := filepath.Join(wantRoot, "myproj", "chats", "session-gone.jsonl")
+
+	// When ~/.gemini/tmp does not exist (unmounted/unavailable root), pruning skips dead entries.
+	st := usageState{
+		Files:   map[string]*usageFileState{deadGem: {Off: 123}},
+		Missing: map[string]int64{deadGem: oldMissing},
+	}
+	if pruned, dirty := pruneUsageState(&st, nil, now); pruned != 0 || dirty {
+		t.Fatalf("pruneUsageState with absent Gemini root = (%d, %v), want (0, false)", pruned, dirty)
+	}
+	if st.Files[deadGem] == nil {
+		t.Fatal("dead Gemini entry was pruned while root was absent")
+	}
+
+	// Once ~/.gemini/tmp exists, the confirmed-gone entry past grace is pruned.
+	if err := os.MkdirAll(wantRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if pruned, dirty := pruneUsageState(&st, nil, now); pruned != 1 || !dirty {
+		t.Fatalf("pruneUsageState with available Gemini root = (%d, %v), want (1, true)", pruned, dirty)
+	}
+	if st.Files[deadGem] != nil {
+		t.Fatal("dead Gemini entry was not pruned once root was available")
+	}
+}
+
+func TestTranscriptlessBurnTextInteractsSafelyWithPruneBurnDir(t *testing.T) {
+	c := &cli{dir: t.TempDir()}
+	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	origNow := burnNow
+	burnNow = func() time.Time { return start }
+	t.Cleanup(func() { burnNow = origNow })
+
+	// 1. Non-durable transcriptless session (no active hold/stop): burnText writes
+	// burn state (with TranscriptPath == "") and a .live file.
+	c.writePause(pauseCopy{
+		Guard: &guardCopy{
+			Policy:  &guardDefaults,
+			Checked: start,
+		},
+	})
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	text, stop := c.burnText(&hookEventInput{SessionID: "s-transcriptless-nondurable", ToolName: "Bash"})
+	if text != "" || stop != "" {
+		t.Fatalf("unexpected stop/text for non-durable transcriptless session: text=%q stop=%q", text, stop)
+	}
+	nonDurableState := c.burnPath("s-transcriptless-nondurable")
+	nonDurableLive := strings.TrimSuffix(nonDurableState, ".json") + ".live"
+	mustExist(t, nonDurableState)
+	mustExist(t, nonDurableLive)
+
+	// 2. Durable stopped transcriptless session (active quota hold): first call
+	// warns, and a tool call 11m later enforces the hold stop and persists
+	// Guard.Stopped with TranscriptPath == "".
+	c.writePause(pauseCopy{
+		Guard: &guardCopy{
+			Policy:  &guardDefaults,
+			Hold:    &guardHoldCopy{Rule: "hold", Reason: "weekly budget cap", Since: start.Add(-time.Minute), Until: start.Add(time.Hour)},
+			Checked: start,
+		},
+	})
+	warnText, stop := c.burnText(&hookEventInput{SessionID: "s-transcriptless-stopped", ToolName: "Bash"})
+	if !strings.Contains(warnText, "Quota guard: automation is held back") || stop != "" {
+		t.Fatalf("first transcriptless burnText under active hold = (text=%q, stop=%q), want warning only", warnText, stop)
+	}
+	burnNow = func() time.Time { return start.Add(11 * time.Minute) }
+	_, stop = c.burnText(&hookEventInput{SessionID: "s-transcriptless-stopped", ToolName: "Bash"})
+	if stop == "" {
+		t.Fatal("expected transcriptless burnText under active hold to stop session after 10m grace")
+	}
+	stoppedState := c.burnPath("s-transcriptless-stopped")
+	stoppedLive := strings.TrimSuffix(stoppedState, ".json") + ".live"
+	mustExist(t, stoppedState)
+	mustExist(t, stoppedLive)
+
+	var st burnState
+	if err := readJSON(stoppedState, &st); err != nil {
+		t.Fatalf("read stopped burn state: %v", err)
+	}
+	if st.TranscriptPath != "" {
+		t.Fatalf("transcriptless session unexpectedly set TranscriptPath=%q", st.TranscriptPath)
+	}
+	if st.Guard == nil || st.Guard.Stopped == "" {
+		t.Fatalf("expected durable Guard.Stopped on transcriptless session, got %+v", st.Guard)
+	}
+
+	// Age all files past burnStateMaxAge (8d) and guardLiveMaxAge (1h).
+	oldTime := start.Add(-burnStateMaxAge - 24*time.Hour)
+	for _, p := range []string{nonDurableState, nonDurableLive, stoppedState, stoppedLive} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pruneBurnDir(filepath.Join(c.dir, "burn"), start)
+
+	// Non-durable aged state and both stale .live files are pruned; durable stopped
+	// transcriptless state is conservatively preserved.
+	mustNotExist(t, nonDurableState)
+	mustNotExist(t, nonDurableLive)
+	mustNotExist(t, stoppedLive)
+	mustExist(t, stoppedState)
+}

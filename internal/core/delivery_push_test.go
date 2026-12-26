@@ -452,17 +452,23 @@ func TestStandaloneTmuxNonClaudeDeliveryAndUnpushableSkip(t *testing.T) {
 	if _, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(`{"cli_id":"bad cli id!","cli":"antigravity","t3_thread_id":"thr-1","body":"hi"}`)); err == nil {
 		t.Fatal("checkRunnerInput accepted malformed non-empty cli_id with valid t3_thread_id")
 	}
-	// Only a non-Claude T3 job goes by its thread alone (c10072).
+	// A cli-less or compact T3 job with no cli_id is still rejected, while a
+	// named-CLI T3 job (Claude or non-Claude) routes via FeatureT3Message (WP-2671).
 	for _, in := range []string{
-		`{"cli":"claude","t3_thread_id":"thr-1","body":"hi"}`,
 		`{"t3_thread_id":"thr-1","body":"hi"}`,
+		`{"cli":"claude","t3_thread_id":"thr-1","compact":true}`,
 	} {
 		if _, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(in)); err == nil {
-			t.Fatalf("checkRunnerInput accepted a Claude/cli-less message job with no cli_id: %s", in)
+			t.Fatalf("checkRunnerInput accepted an invalid cli-less/compact message job with no cli_id: %s", in)
 		}
 	}
-	if _, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(`{"cli":"antigravity","t3_thread_id":"thr-1","body":"hi"}`)); err != nil {
-		t.Fatalf("checkRunnerInput refused a non-Claude T3 job with no cli_id: %v", err)
+	for _, in := range []string{
+		`{"cli":"claude","t3_thread_id":"thr-1","body":"hi"}`,
+		`{"cli":"antigravity","t3_thread_id":"thr-1","body":"hi"}`,
+	} {
+		if n, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(in)); err != nil || n.feature != FeatureT3Message {
+			t.Fatalf("checkRunnerInput(%s) = (feature=%q, err=%v), want %q", in, n.feature, err, FeatureT3Message)
+		}
 	}
 
 	// 4c. Waiting standalone tmux session with state='working' and stopped_at set still pushes (Audit 4389.20).

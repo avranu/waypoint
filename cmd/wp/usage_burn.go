@@ -1155,12 +1155,14 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 		return "", ""
 	}
 	if !filepath.IsAbs(in.TranscriptPath) {
-		if in.ToolName == "CronCreate" || in.ToolName == "ScheduleWakeup" || in.ToolName == "CronDelete" {
-			c.withBurnState(in.SessionID, func(st *burnState) bool {
-				return guardNoteScheduledTool(in, st, burnNow())
-			})
-		}
-		return "", ""
+		prices := c.loadBurnPrices(false)
+		c.withBurnState(in.SessionID, func(st *burnState) bool {
+			schedChanged := guardNoteScheduledTool(in, st, burnNow())
+			guardText, guardStop, guardChanged := c.guardBurn(in, st, prices)
+			text, stop = guardText, guardStop
+			return schedChanged || guardChanged
+		})
+		return text, stop
 	}
 	prices := c.loadBurnPrices(false)
 	logicalPath := logicalTranscript(in.TranscriptPath)
