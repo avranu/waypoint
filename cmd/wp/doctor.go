@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -258,23 +257,6 @@ func (c *cli) checkKit(add addCheck) {
 	}
 }
 
-// opencodeInstalledFn reports whether OpenCode appears installed on this
-// machine (tests swap it so host binaries don't leak into doctor assertions).
-var opencodeInstalledFn = func() bool {
-	if os.Getenv("OPENCODE") != "" {
-		return true
-	}
-	if _, err := exec.LookPath("opencode"); err == nil {
-		return true
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if fi, err := os.Stat(filepath.Join(home, ".config", "opencode")); err == nil && fi.IsDir() {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *cli) checkHooks(add addCheck) {
 	if !claudeInstalled() {
 		add(checkInfo, "hooks", "Claude Code isn't installed here")
@@ -343,15 +325,55 @@ func (c *cli) checkHooks(add addCheck) {
 				add(checkWarn, label, "not installed in %s (missing wp hook run): wp hook %s", res.Path, a.Name())
 			}
 		}
-	}
-	if opencodeInstalledFn() {
-		add(checkWarn, "opencode hooks", "opencode has no wp hook run adapter yet (WP-2543); local OpenCode sessions lack dev-time protected-file hooks")
+		if a.Name() == "antigravity" {
+			if ch, serr := syncAntigravityHookSkills(false, true); serr != nil {
+				add(checkWarn, "antigravity skills", "%v", serr)
+			} else if ch {
+				add(checkWarn, "antigravity skills", "fallback skills (/wp, /ralph, /do) missing or out of date in %s: wp hook antigravity", antigravitySkillsDir())
+			} else {
+				add(checkOK, "antigravity skills", "up to date in %s", antigravitySkillsDir())
+			}
+		}
+		if note := harnessUpstreamLimitation(a); note != "" {
+			add(checkInfo, a.Name()+" limits", "%s", note)
+		}
 	}
 	c.checkRepoLegacyHooks(add)
 }
 
+// harnessUpstreamLimitation derives upstream CLI limitation notes directly from
+// the adapter's Capabilities so doctor output stays in sync with adapter caps.
+func harnessUpstreamLimitation(a harness.Adapter) string {
+	caps := a.Caps()
+	var parts []string
+	if caps.RequiresHookTrust {
+		parts = append(parts, "requires manual /hooks approval after edits")
+	}
+	if !caps.StopSystemMessage {
+		if caps.DeferredContextHook {
+			parts = append(parts, "no passive Stop systemMessage (deferred to PreInvocation)")
+		} else {
+			parts = append(parts, "no passive Stop systemMessage (deferred to next hook)")
+		}
+	}
+	if !caps.SubagentHooks && a.Name() != "antigravity" {
+		parts = append(parts, "no native SubagentStart/SubagentStop hook")
+	}
+	if !caps.StatusLine && !caps.StandaloneQuota {
+		parts = append(parts, "no native quota API")
+	}
+	if a.Name() == "antigravity" {
+		parts = append(parts, "no native SessionEnd hook")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "upstream: " + strings.Join(parts, "; ")
+}
+
 // checkRepoLegacyHooks flags retired repo-level protect_files.py scripts or
-// settings registrations so drifted local hook configs don't linger silently.
+// settings registrations across all supported harnesses so drifted local hook
+// configs don't linger silently.
 func (c *cli) checkRepoLegacyHooks(add addCheck) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -361,12 +383,25 @@ func (c *cli) checkRepoLegacyHooks(add addCheck) {
 	if top == "" {
 		return
 	}
-	legacyScript := filepath.Join(top, ".claude", "hooks", "protect_files.py")
-	if fi, err := os.Stat(legacyScript); err == nil && !fi.IsDir() {
-		add(checkWarn, "repo hooks", "retired %s still exists: remove it and rely on canonical wp hook run", legacyScript)
+	for _, rel := range []string{
+		filepath.Join(".claude", "hooks", "protect_files.py"),
+		filepath.Join(".gemini", "hooks", "protect_files.py"),
+		filepath.Join(".codex", "hooks", "protect_files.py"),
+	} {
+		legacyScript := filepath.Join(top, rel)
+		if fi, err := os.Stat(legacyScript); err == nil && !fi.IsDir() {
+			add(checkWarn, "repo hooks", "retired %s still exists: remove it and rely on canonical wp hook run", legacyScript)
+		}
 	}
-	for _, name := range []string{"settings.json", "settings.local.json"} {
-		p := filepath.Join(top, ".claude", name)
+	for _, rel := range []string{
+		filepath.Join(".claude", "settings.json"),
+		filepath.Join(".claude", "settings.local.json"),
+		filepath.Join(".gemini", "settings.json"),
+		filepath.Join(".codex", "hooks.json"),
+		filepath.Join(".agents", "hooks.json"),
+		filepath.Join(".agent", "hooks.json"),
+	} {
+		p := filepath.Join(top, rel)
 		if settingsHasLegacyProtectFiles(p) {
 			add(checkWarn, "repo hooks", "drifted legacy protect_files.py hook registered in %s: remove it and rely on wp hook run", p)
 		}
@@ -382,7 +417,7 @@ func settingsHasLegacyProtectFiles(path string) bool {
 	if json.Unmarshal(raw, &doc) != nil {
 		return false
 	}
-	return removeLegacyProtectFilesHooks(doc)
+	return removeLegacyProtectFilesHooks(doc) || harness.AntigravityHasLegacyProtectFiles(doc)
 }
 
 // checkGuardLog surfaces high recent claude-guard denial volume so false

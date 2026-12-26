@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	geminiHookSchema = 3
+	geminiHookSchema = 4
 	geminiHookMarker = "hook run --harness gemini-cli"
 )
 
@@ -97,6 +97,8 @@ type geminiWire struct {
 	Reason         string          `json:"reason"`
 	StopHookActive bool            `json:"stop_hook_active"`
 	PromptResponse string          `json:"prompt_response"`
+	AgentID        string          `json:"agent_id"`
+	AgentType      string          `json:"agent_type"`
 }
 
 func geminiCanonicalEvent(raw string) string {
@@ -154,6 +156,8 @@ func (geminiAdapter) Decode(raw []byte) (Event, error) {
 		Reason:         w.Reason,
 		ToolUseID:      w.ToolUseID,
 		ToolResponse:   w.ToolResponse,
+		AgentID:        w.AgentID,
+		AgentType:      w.AgentType,
 	}
 	if w.ToolName != "" {
 		ev.RawToolName = w.ToolName
@@ -235,7 +239,7 @@ type hookEntrySpec struct {
 var geminiHookSpecs = []hookEntrySpec{
 	{event: "SessionStart", name: "waypoint-session-start", kind: KindEvent, timeoutMS: 10000},
 	{event: "BeforeAgent", name: "waypoint-before-agent", kind: KindEvent, timeoutMS: 300000, prompts: true},
-	{event: "BeforeTool", name: "waypoint-before-tool", kind: KindPreTool, timeoutMS: 10000},
+	{event: "BeforeTool", name: "waypoint-before-tool", kind: KindPreTool, timeoutMS: 300000},
 	{event: "AfterTool", name: "waypoint-after-tool", kind: KindPostTool, timeoutMS: 25000},
 	{event: "AfterAgent", name: "waypoint-after-agent", kind: KindStop, timeoutMS: 20000},
 	{event: "SessionEnd", name: "waypoint-session-end", kind: KindSessionEnd, timeoutMS: 2000},

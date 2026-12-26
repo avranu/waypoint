@@ -202,13 +202,14 @@ func (s *Service) loadTranscriptDigest(ctx context.Context, ref transcriptSessio
 func (s *Service) archivedSessionPieces(ctx context.Context, ref transcriptSessionRef) ([]transcriptPiece, error) {
 	cliID := strings.TrimSpace(ref.cliID)
 	cands := []string{cliID}
-	for _, pref := range []string{"agy-", "codex-", "opencode-"} {
+	for _, pref := range []string{"agy-", "codex-", "opencode-", "gemini-"} {
 		if !strings.HasPrefix(cliID, pref) {
 			cands = append(cands, pref+cliID)
 		}
 	}
 	escapedCLIID := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(cliID)
 	codexPattern := "codex-%-" + escapedCLIID
+	geminiPattern := "gemini-%-" + escapedCLIID
 
 	query := func(withMachine bool) ([]transcriptPiece, error) {
 		var args []any
@@ -216,11 +217,11 @@ func (s *Service) archivedSessionPieces(ctx context.Context, ref transcriptSessi
 		// #nosec G202 -- placeholders(len(cands)) emits only "?,?" and every value is bound
 		q := `SELECT p.id, p.machine, p.session, p.file, p.kind, p.gen, p.from_off, p.to_off, p.raw_bytes, p.stored_bytes, p.sha256, p.path, p.created_at, p.redacted
 			FROM transcript_pieces p
-			WHERE p.user_id = ? AND (p.session IN (` + placeholders(len(cands)) + `) OR p.session LIKE ? ESCAPE '\')`
+			WHERE p.user_id = ? AND (p.session IN (` + placeholders(len(cands)) + `) OR p.session LIKE ? ESCAPE '\' OR p.session LIKE ? ESCAPE '\')`
 		for _, c := range cands {
 			args = append(args, c)
 		}
-		args = append(args, codexPattern)
+		args = append(args, codexPattern, geminiPattern)
 		if withMachine && strings.TrimSpace(ref.machine) != "" {
 			q += ` AND p.machine = ?`
 			args = append(args, ref.machine)
@@ -287,6 +288,9 @@ func pickMainTranscriptGroup(groups [][]transcriptPiece) []transcriptPiece {
 		case "opencode/session.jsonl":
 			return 4
 		default:
+			if strings.HasPrefix(file, "gemini-cli/") {
+				return 5
+			}
 			if strings.HasPrefix(file, "subagents/") {
 				return 100
 			}
@@ -327,6 +331,8 @@ func transcriptSourceHint(file, cli string) string {
 		return "codex"
 	case strings.HasPrefix(file, "opencode/"), strings.EqualFold(cli, "opencode"):
 		return "opencode"
+	case strings.HasPrefix(file, "gemini-cli/"), strings.EqualFold(cli, "gemini-cli"):
+		return "gemini-cli"
 	default:
 		return "claude"
 	}
@@ -343,7 +349,7 @@ func transcriptAuthorFamily(authorModel, sessionModel, sessionCLI string) string
 		return "claude"
 	case "codex":
 		return "gpt"
-	case "antigravity":
+	case "antigravity", "gemini-cli":
 		return "gemini"
 	}
 	return ""

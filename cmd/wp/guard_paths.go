@@ -179,8 +179,8 @@ func loosensGuard(p string) bool {
 			return ""
 		}
 		switch k {
-		case "CLAUDE_CONFIG_DIR", "CODEX_HOME",
-			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS":
+		case "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "XDG_CONFIG_HOME",
+			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_PLUGIN":
 			return realPath(v)
 		}
 		return v

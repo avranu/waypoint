@@ -153,20 +153,23 @@ func antigravitySiblingTranscript(logical string) string {
 }
 
 // transcriptRootDir returns the root directory that holds transcripts of p's
-// harness (e.g. <claude>/projects, <agy>/brain, <codex>/sessions, or p's
-// parent directory for other layouts). Requiring this root to exist as a
-// directory prevents transient ENOENT on an unmounted or unavailable volume
-// from wiping tracked state.
+// harness (e.g. <claude>/projects, <agy>/brain, <gemini>/.gemini/tmp,
+// <codex>/sessions, or p's parent directory for other layouts). Requiring this
+// root to exist as a directory prevents transient ENOENT on an unmounted or
+// unavailable volume from wiping tracked state.
 func transcriptRootDir(p string) string {
 	clean := filepath.Clean(p)
 	sep := string(filepath.Separator)
-	if idx := strings.LastIndex(clean, sep+"projects"+sep); idx >= 0 {
-		return clean[:idx+len(sep+"projects")]
-	}
 	if strings.Contains(clean, sep+".system_generated"+sep+"logs"+sep) {
 		if idx := strings.LastIndex(clean, sep+"brain"+sep); idx >= 0 {
 			return clean[:idx+len(sep+"brain")]
 		}
+	}
+	if idx := strings.LastIndex(clean, sep+".gemini"+sep+"tmp"+sep); idx >= 0 {
+		return clean[:idx+len(sep+".gemini"+sep+"tmp")]
+	}
+	if idx := strings.LastIndex(clean, sep+"projects"+sep); idx >= 0 {
+		return clean[:idx+len(sep+"projects")]
 	}
 	for _, marker := range []string{"archived_sessions", "sessions"} {
 		if idx := strings.LastIndex(clean, sep+marker+sep); idx >= 0 {
@@ -464,6 +467,11 @@ func discoverTranscripts(root string, since time.Duration, only []string) ([]usa
 		for _, p := range only {
 			if af, ok := antigravityUsageFileOfPath(p); ok {
 				add(af)
+				continue
+			}
+			// Non-Claude harness transcripts (e.g. Codex rollouts) are archived
+			// by archiveTranscripts via harnessFileOfPath, not parsed as Claude JSONL.
+			if _, ok := harnessFileOfPath(p); ok {
 				continue
 			}
 			addSession(p)

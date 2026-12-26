@@ -82,7 +82,7 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	if err != nil || !res.Present {
 		return
 	}
-	if name == "antigravity" && res.Changed {
+	if name == "antigravity" {
 		_, _ = syncAntigravityHookSkills(false, false)
 	}
 	c.recordHarnessHooks(name, path, res, exe, false)

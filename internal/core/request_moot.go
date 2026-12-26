@@ -778,24 +778,21 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 // lookupSinglePRStateTx looks up the terminal state ('merged' or 'closed') and
 // timestamp of repo#number, scoping to projectID's forge when attached (and
 // failing closed if multiple forges host the same repo without a project link).
-// When actor != nil, enforces project visibility so callers cannot probe PR
-// existence or state in hidden projects.
+// Always requires a non-nil actor with a user and enforces project visibility
+// so callers cannot probe PR existence or state in hidden projects (fail-closed).
 func (s *Service) lookupSinglePRStateTx(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64, repo string, number int) (state string, doneAt int64, ok bool, err error) {
-	if repo == "" || number <= 0 {
+	if repo == "" || number <= 0 || actor == nil || actor.User == nil {
 		return "", 0, false, nil
 	}
+	vis, vargs := visibleSQL("vr.project_id", actor)
 	where := []string{
 		"pr.repo = ? COLLATE NOCASE",
 		"pr.number = ?",
 		"pr.state IN ('merged', 'closed')",
 		"pr.outside = 0",
+		`EXISTS (SELECT 1 FROM project_repos vr WHERE vr.forge_id = pr.forge_id AND vr.repo = pr.repo COLLATE NOCASE AND ` + vis + `)`,
 	}
-	args := []any{repo, number}
-	if actor != nil {
-		vis, vargs := visibleSQL("vr.project_id", actor)
-		where = append(where, `EXISTS (SELECT 1 FROM project_repos vr WHERE vr.forge_id = pr.forge_id AND vr.repo = pr.repo COLLATE NOCASE AND `+vis+`)`)
-		args = append(args, vargs...)
-	}
+	args := append([]any{repo, number}, vargs...)
 	if projectID.Valid {
 		where = append(where, `(
 			EXISTS (SELECT 1 FROM project_repos rr WHERE rr.project_id = ? AND rr.forge_id = pr.forge_id AND rr.repo = pr.repo COLLATE NOCASE)

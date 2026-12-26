@@ -6,10 +6,8 @@ import (
 )
 
 const (
-	codexHookSchema      = 3
-	codexHookMarker      = "hook run --harness codex"
-	codexToolMatcher     = "Bash|shell|shell_command|exec_command|local_shell|write_stdin|Read|read_file|Write|write_file|Edit|edit_file|apply_patch|Agent|spawn_agent|collaborationspawn_agent"
-	codexPostToolMatcher = "Bash|shell|shell_command|exec_command|local_shell|Read|read_file|Write|write_file|Edit|edit_file|apply_patch"
+	codexHookSchema = 4
+	codexHookMarker = "hook run --harness codex"
 )
 
 type codexAdapter struct{}
@@ -51,7 +49,8 @@ func (codexAdapter) Installed(home string, getenv func(string) string, lookPath 
 	if getenv != nil {
 		if strings.TrimSpace(getenv("WP_CODEX_HOOKS")) != "" ||
 			strings.TrimSpace(getenv("CODEX_SANDBOX")) != "" ||
-			strings.TrimSpace(getenv("CODEX_SANDBOX_NETWORK_DISABLED")) != "" {
+			strings.TrimSpace(getenv("CODEX_SANDBOX_NETWORK_DISABLED")) != "" ||
+			strings.TrimSpace(getenv("CODEX_THREAD_ID")) != "" {
 			return true
 		}
 		if d := strings.TrimSpace(getenv("CODEX_HOME")); d != "" && dirExists(d) {
@@ -72,8 +71,12 @@ func (codexAdapter) Decode(raw []byte) (Event, error) {
 		return Event{}, err
 	}
 	ev.Harness = "codex"
+	if sid := strings.TrimSpace(ev.SessionID); sid != "" {
+		ev.SessionID = SanitizeSessionID(sid)
+	}
 	if ev.ToolName != "" {
 		ev.RawToolName = ev.ToolName
+		ev.RawToolInput = ev.ToolInput
 		ev.ToolName, ev.ToolInput = NormalizeTool("codex", ev.ToolName, ev.ToolInput)
 	}
 	return ev, nil
@@ -90,15 +93,14 @@ func (codexAdapter) Encode(r Reply) []byte {
 	return out
 }
 
-// codexHookSpecs: one hook does the work Claude Code splits across several,
-// in turn, so each has the longest of their timeouts or their sum: PreToolUse
-// may queue a subagent as Claude Code's gate does (300 s), PostToolUse runs
-// the burn meter (20 s) and then the wait for messages (5 s).
+// codexHookSpecs: PreToolUse and PostToolUse omit matcher so every tool
+// (including MCP tools, AskUserQuestion, subagent spawns, and future tools)
+// reaches read-only enforcement, guard checks, burn metering, and pause/wait hooks.
 var codexHookSpecs = []hookEntrySpec{
 	{event: "SessionStart", kind: KindEvent, timeoutMS: 10},
 	{event: "UserPromptSubmit", kind: KindEvent, timeoutMS: 300, prompts: true},
-	{event: "PreToolUse", kind: KindPreTool, matcher: codexToolMatcher, timeoutMS: 300},
-	{event: "PostToolUse", kind: KindPostTool, matcher: codexPostToolMatcher, timeoutMS: 25},
+	{event: "PreToolUse", kind: KindPreTool, timeoutMS: 300},
+	{event: "PostToolUse", kind: KindPostTool, timeoutMS: 25},
 	{event: "SubagentStart", kind: KindEvent, timeoutMS: 5},
 	{event: "SubagentStop", kind: KindEvent, timeoutMS: 5},
 	{event: "Stop", kind: KindStop, timeoutMS: 20},
