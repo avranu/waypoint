@@ -91,6 +91,9 @@ func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		t.Fatalf("unmarshal payload: %v", err)
 	}
+	if parsed["model"] != "openllms/orcarouter/deepseek/deepseek-v4.1-flash-free" {
+		t.Errorf("model = %v", parsed["model"])
+	}
 	if parsed["small_model"] != "openllms/free" {
 		t.Errorf("small_model = %v, want openllms/free", parsed["small_model"])
 	}
@@ -98,8 +101,8 @@ func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
 	if provModels["free"] == nil || provModels["orcarouter/deepseek/deepseek-v4.1-flash-free"] == nil {
 		t.Errorf("openllms models = %+v, want both primary and free registered", provModels)
 	}
-	if dp, _ := parsed["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
-		t.Errorf("disabled_providers = %v, want [opencode]", parsed["disabled_providers"])
+	if dp, _ := parsed["disabled_providers"].([]any); len(dp) != 2 || dp[0] != "opencode" || dp[1] != "opencode-go" {
+		t.Errorf("disabled_providers = %v, want [opencode opencode-go]", parsed["disabled_providers"])
 	}
 }
 
@@ -138,8 +141,8 @@ func TestOpencodeDriverAlwaysDisablesOpenCodeZen(t *testing.T) {
 		if err := json.Unmarshal([]byte(d.env["OPENCODE_CONFIG_CONTENT"]), &got); err != nil {
 			t.Fatalf("opencodeDriver(%q) config %q: %v", model, d.env["OPENCODE_CONFIG_CONTENT"], err)
 		}
-		if dp, _ := got["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
-			t.Errorf("opencodeDriver(%q) disabled_providers = %v, want [opencode]", model, got["disabled_providers"])
+		if dp, _ := got["disabled_providers"].([]any); len(dp) != 2 || dp[0] != "opencode" || dp[1] != "opencode-go" {
+			t.Errorf("opencodeDriver(%q) disabled_providers = %v, want [opencode opencode-go]", model, got["disabled_providers"])
 		}
 		return got
 	}
@@ -158,11 +161,175 @@ func TestOpencodeDriverAlwaysDisablesOpenCodeZen(t *testing.T) {
 	if models["free"] == nil {
 		t.Errorf("a run naming no model is not offered openllms/free: %v", got)
 	}
-	if got["model"] != nil || got["small_model"] != nil {
-		t.Errorf("a run naming no model overrides the person's own default: %v", got)
+	if got["model"] != "openllms/free" || got["small_model"] != "openllms/free" {
+		t.Errorf("a run naming no model must pin openllms/free in config: %v", got)
 	}
 	if got := config("openrouter/some/model"); got["provider"] != nil {
 		t.Errorf("another provider's model was handed the OpenLLMs key: %v", got["provider"])
+	}
+}
+
+// WP-2883: empty-model opencode jobs must explicitly select openllms/free via
+// both --model and OPENCODE_CONFIG_CONTENT["model"], drop host *_API_KEY env
+// vars (keepKeys=false), and disable opencode-go alongside Zen unless in.Model
+// explicitly requests opencode-go/<model>.
+func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, k := range []string{"OPENLLMS_BASE_URL", "LLM_GATEWAY_URL", "OPENLLMS_API_KEY", "LLM_GATEWAY_API_KEY", "OPENLLMS_API_KEY_FILE"} {
+		t.Setenv(k, "")
+	}
+	parseCfg := func(t *testing.T, raw string) map[string]any {
+		t.Helper()
+		var got map[string]any
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("unmarshal OPENCODE_CONFIG_CONTENT %q: %v", raw, err)
+		}
+		return got
+	}
+	disabledSet := func(cfg map[string]any) []string {
+		raw, _ := cfg["disabled_providers"].([]any)
+		out := make([]string, 0, len(raw))
+		for _, v := range raw {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	argAfter := func(args []string, flag string) (string, bool) {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == flag {
+				return args[i+1], true
+			}
+		}
+		return "", false
+	}
+
+	p := &runnerProc{ocFormatKnown: true, ocFormat: true}
+
+	// Without OpenLLMs configured, empty-model still disables both opencode (Zen)
+	// and opencode-go so personal paid subscription quota is never used implicitly.
+	dNoGW, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver without OpenLLMs: %v", err)
+	}
+	cfgNoGW := parseCfg(t, dNoGW.env["OPENCODE_CONFIG_CONTENT"])
+	if dp := disabledSet(cfgNoGW); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
+		t.Errorf("no-gateway empty-model disabled_providers = %v, want both opencode and opencode-go", dp)
+	}
+	if _, hasModel := argAfter(dNoGW.args, "--model"); hasModel {
+		t.Errorf("no-gateway empty-model unexpectedly passed --model: %v", dNoGW.args)
+	}
+	if !dNoGW.keepKeys {
+		t.Errorf("no-gateway empty-model keepKeys = false, want true")
+	}
+
+	// With OpenLLMs configured, empty-model must explicitly route through
+	// openllms/free (--model + config "model"), disable opencode-go, and strip
+	// host API keys (keepKeys=false).
+	t.Setenv("OPENLLMS_BASE_URL", "https://llm.example.net")
+	t.Setenv("OPENLLMS_API_KEY", "k1")
+
+	dEmpty, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver empty model with OpenLLMs: %v", err)
+	}
+	if gotModel, ok := argAfter(dEmpty.args, "--model"); !ok || gotModel != "openllms/free" {
+		t.Errorf("empty-model with OpenLLMs args = %v, want --model openllms/free", dEmpty.args)
+	}
+	if dEmpty.keepKeys {
+		t.Errorf("empty-model with OpenLLMs keepKeys = true, want false")
+	}
+	cfgEmpty := parseCfg(t, dEmpty.env["OPENCODE_CONFIG_CONTENT"])
+	if cfgEmpty["model"] != "openllms/free" {
+		t.Errorf("empty-model config model = %v, want openllms/free", cfgEmpty["model"])
+	}
+	if cfgEmpty["small_model"] != "openllms/free" {
+		t.Errorf("empty-model config small_model = %v, want openllms/free", cfgEmpty["small_model"])
+	}
+	if dp := disabledSet(cfgEmpty); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
+		t.Errorf("empty-model with OpenLLMs disabled_providers = %v, want both opencode and opencode-go", dp)
+	}
+
+	// Explicit openllms/<id> also sets config "model" and disables opencode-go.
+	dExplicit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "openllms/code", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver openllms/code: %v", err)
+	}
+	if gotModel, ok := argAfter(dExplicit.args, "--model"); !ok || gotModel != "openllms/code" {
+		t.Errorf("openllms/code args = %v, want --model openllms/code", dExplicit.args)
+	}
+	if dExplicit.keepKeys {
+		t.Errorf("openllms/code keepKeys = true, want false")
+	}
+	cfgExplicit := parseCfg(t, dExplicit.env["OPENCODE_CONFIG_CONTENT"])
+	if cfgExplicit["model"] != "openllms/code" {
+		t.Errorf("openllms/code config model = %v, want openllms/code", cfgExplicit["model"])
+	}
+	if cfgExplicit["small_model"] != "openllms/free" {
+		t.Errorf("openllms/code config small_model = %v, want openllms/free", cfgExplicit["small_model"])
+	}
+	if dp := disabledSet(cfgExplicit); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
+		t.Errorf("openllms/code disabled_providers = %v, want both opencode and opencode-go", dp)
+	}
+
+	// Explicit openrouter/<model> still disables opencode and opencode-go and does not attach OpenLLMs.
+	dOther, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "openrouter/some/model", ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver openrouter: %v", err)
+	}
+	if !dOther.keepKeys {
+		t.Errorf("openrouter keepKeys = false, want true")
+	}
+	cfgOther := parseCfg(t, dOther.env["OPENCODE_CONFIG_CONTENT"])
+	if dp := disabledSet(cfgOther); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
+		t.Errorf("openrouter disabled_providers = %v, want both opencode and opencode-go", dp)
+	}
+	if cfgOther["provider"] != nil {
+		t.Errorf("openrouter unexpectedly attached provider: %v", cfgOther["provider"])
+	}
+
+	// Explicit opencode-go/<model> keeps opencode-go enabled (while Zen remains disabled).
+	dGo, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "opencode-go/muse-ember-1.1", ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver opencode-go: %v", err)
+	}
+	if gotModel, ok := argAfter(dGo.args, "--model"); !ok || gotModel != "opencode-go/muse-ember-1.1" {
+		t.Errorf("opencode-go args = %v, want --model opencode-go/muse-ember-1.1", dGo.args)
+	}
+	if !dGo.keepKeys {
+		t.Errorf("opencode-go keepKeys = false, want true")
+	}
+	cfgGo := parseCfg(t, dGo.env["OPENCODE_CONFIG_CONTENT"])
+	if dp := disabledSet(cfgGo); !slices.Contains(dp, "opencode") || slices.Contains(dp, "opencode-go") {
+		t.Errorf("explicit opencode-go disabled_providers = %v, want [opencode] only", dp)
+	}
+	if cfgGo["provider"] != nil {
+		t.Errorf("explicit opencode-go unexpectedly attached OpenLLMs provider: %v", cfgGo["provider"])
+	}
+
+	// Direct opencodeConfigJSON(gateway, "") and whitespace-only modelID also pin model + disable opencode-go.
+	for _, emptyID := range []string{"", "   "} {
+		rawEmpty, err := opencodeConfigJSON(&openLLMsConfig{BaseURL: "https://llm.example.net/v1", APIKey: "k1"}, emptyID)
+		if err != nil {
+			t.Fatalf("opencodeConfigJSON(%q): %v", emptyID, err)
+		}
+		parsedEmpty := parseCfg(t, rawEmpty)
+		if parsedEmpty["model"] != "openllms/free" {
+			t.Errorf("opencodeConfigJSON(gw, %q) model = %v, want openllms/free", emptyID, parsedEmpty["model"])
+		}
+		if dp := disabledSet(parsedEmpty); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
+			t.Errorf("opencodeConfigJSON(gw, %q) disabled_providers = %v, want both opencode and opencode-go", emptyID, dp)
+		}
+	}
+
+	// Malformed trailing-slash models ("openllms/", "opencode-go/") must be rejected
+	// instead of launching opencode with keepKeys=true.
+	for _, bad := range []string{"openllms/", "openllms/   ", "opencode-go/", "openrouter/"} {
+		if _, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: bad, ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1"); err == nil {
+			t.Errorf("opencodeDriver(%q) succeeded, want missing model name error", bad)
+		}
 	}
 }
 
@@ -478,6 +645,32 @@ func TestOpenLLMsProxyErrorBodyIsValidJSON(t *testing.T) {
 	}
 }
 
+func TestExecAgentEmptyModelOpencodeSkipsSignInCheckWhenOpenLLMsConfigured(t *testing.T) {
+	t.Setenv("OPENLLMS_BASE_URL", "https://llm.example.net")
+	t.Setenv("OPENLLMS_API_KEY", "test-secret")
+
+	remote := newGitRepo(t)
+	p := newTestProc(t)
+	no := false
+	p.clis = []runnerCLI{{Name: "opencode", SignedIn: &no}}
+	fakeCLI(t, "opencode", `#!/bin/sh
+case "$*" in *"--help"*) echo "  --format  format: default or json"; exit 0;; esac
+echo '{"type":"text","part":{"text":"{\"findings\":[]}"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":3,"output":1},"cost":0}}'
+`)
+	run := newRun(time.Minute)
+	o := p.execAgent(context.Background(), run, "review", agentJob{
+		CLI:        "opencode",
+		Prompt:     "Review diff",
+		Repo:       remote,
+		ReadOnly:   true,
+		Permission: "read",
+	})
+	if o.State != "done" {
+		t.Fatalf("execAgent with empty Model and OpenLLMs configured failed: %+v\n%s", o, run.out.text())
+	}
+}
+
 func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 	type seenReq struct {
 		Path    string
@@ -550,8 +743,8 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 	if cfg["small_model"] != "openllms/free" {
 		t.Fatalf("small_model = %v, want openllms/free", cfg["small_model"])
 	}
-	if dp, _ := cfg["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
-		t.Fatalf("disabled_providers = %v, want [opencode]", cfg["disabled_providers"])
+	if dp, _ := cfg["disabled_providers"].([]any); len(dp) != 2 || dp[0] != "opencode" || dp[1] != "opencode-go" {
+		t.Fatalf("disabled_providers = %v, want [opencode opencode-go]", cfg["disabled_providers"])
 	}
 	openllmsCfg := cfg["provider"].(map[string]any)["openllms"].(map[string]any)
 	models := openllmsCfg["models"].(map[string]any)

@@ -1143,13 +1143,12 @@ var claimOrder = []string{
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
 // read from its input (checkRunnerInput's jobNeeds.feature): a task
-// session's kickoff (WP-1037), OpenLLMs capability-bar routing on opencode
-// (WP-2538), and/or an unreported agent/review/audit job. Multiple features
+// session's kickoff (WP-1037), OpenLLMs routing on opencode (WP-2538,
+// WP-2883), and/or an unreported agent/review/audit job. Multiple features
 // are comma-separated and checked by runnerHasFeatures.
 const jobFeatureCol = `trim(` +
 	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
-	`AND (coalesce(json_extract(input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(input, '$.gateway_exclude')), 0) > 0) ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
 	`',')`
@@ -1159,7 +1158,6 @@ const jobFeatureCol = `trim(` +
 const jobFeatureColJ = `trim(` +
 	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
-	`AND (coalesce(json_extract(j.input, '$.gateway_weakest'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_paid'), '') != '' OR coalesce(json_extract(j.input, '$.gateway_priority'), '') != '' OR coalesce(json_array_length(json_extract(j.input, '$.gateway_exclude')), 0) > 0) ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(j.input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
 	`',')`

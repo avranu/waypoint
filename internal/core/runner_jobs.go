@@ -346,9 +346,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				}
 				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
-				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
-					addJobFeature(&n.feature, FeatureOpenLLMs)
-				}
+				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
 				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", false, 0, 0
@@ -410,9 +408,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
-				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
-					addJobFeature(&n.feature, FeatureOpenLLMs)
-				}
+				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid = nil, "", "", ""
 			}
@@ -848,12 +844,14 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 			n.kind = ""
 			return runnerCanTake(r, n)
 		}):
-			if needs.kind == JobAudit {
-				return nil, invalid("%s", oldAuditRunnerWhy(candidates, needs.cli))
-			}
 			n := needs
 			n.kind = ""
+			if needs.kind == JobAudit {
+				return nil, invalid("%s", oldAuditRunnerWhy(candidates, n))
+			}
 			return nil, invalid("%s", oldRunnerWhy(candidates, n))
+		case needs.cli == "opencode" && slices.Contains(strings.Split(needs.feature, ","), FeatureOpenLLMs):
+			return nil, invalid("no runner has opencode with OpenLLMs configured")
 		case needs.cli != "":
 			return nil, invalid("no runner has %s installed and signed in", needs.cli)
 		}

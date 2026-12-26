@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -682,8 +684,11 @@ func (s *Service) hasOnlineAuditRunnerForModel(ctx context.Context, ownerID int6
 		return true
 	}
 	needs := jobNeeds{kind: JobAudit, cli: m.CLI}
-	if m.CLI == GatewayCLI {
+	switch {
+	case m.CLI == GatewayCLI:
 		needs = jobNeeds{kind: JobAudit, feature: FeatureGatewayAudit}
+	case m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model):
+		needs.feature = FeatureOpenLLMs
 	}
 	return slices.ContainsFunc(all, func(r *Runner) bool {
 		return r.Online && runnerCanTake(r, needs)
