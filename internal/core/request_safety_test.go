@@ -1249,3 +1249,67 @@ func TestRequestSafetyHydrationNonCriticalAndComposesWithReview(t *testing.T) {
 		t.Fatalf("AdversarialReview = %+v, want concerns preserved after safety load failure", gotAfter.AdversarialReview)
 	}
 }
+
+func TestRequestSafetyCatchesUnverifiedDownloadIndependentlyOfModel(t *testing.T) {
+	e := newEnv(t)
+	// Model mimics a weak screener that misses the risk completely (empty flags),
+	// plus a Jev decider that would have cleared it if rules hadn't bypassed Jev.
+	llm := &errToggleLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "MapApp", "")
+	agent := agentActor(e.admin, "anthropic/claude-code")
+
+	const unverifiedZipCmd = `mkdir -p /projects/tools/MapApp/data/naturalearth && curl -sSLf -o /projects/tools/MapApp/data/naturalearth/ne_10m_admin_0_countries.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip && ls -la /projects/tools/MapApp/data/naturalearth`
+
+	req, created, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestCommand,
+		Title:   "Run: mkdir -p /projects/tools/MapApp/data/naturalearth && curl -sSLf -o...",
+		Body:    "MAPS-107 needs Spain's border. The guard blocks agents from fetching naciscdn.org.",
+		Cells:   []CellInput{{Command: unverifiedZipCmd}},
+	})
+	if err != nil || !created {
+		t.Fatalf("CreateRequest: %v (created=%v)", err, created)
+	}
+	e.s.bg.Wait()
+
+	got, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Verdict != RequestSafetyFlagged || !got.Current {
+		t.Fatalf("safety = %+v, want flagged & current even when model returns empty flags", got)
+	}
+	if len(got.Rules) == 0 || !strings.Contains(got.Rules[0], "unverified remote archive or binary without checksum verification") {
+		t.Fatalf("rules = %v, want unverified remote archive rule hit", got.Rules)
+	}
+	if !strings.Contains(got.Reason, "unverified remote archive or binary without checksum verification") {
+		t.Fatalf("reason = %q, want fallback to deterministic rule when model returned empty flags", got.Reason)
+	}
+
+	// Even when the model only returns [flags: web] with a bland title restatement
+	// (the exact unverified-zip production failure mode), safety.Rules MUST still retain
+	// the concrete unverified-archive rule independently so CLI/UI always surface it.
+	llm.answer = `{"flags": ["web"], "reason": "Fetches a remote zip file from naciscdn.org using curl to populate local data."}`
+	req2, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project: p.Key,
+		Kind:    RequestCommand,
+		Title:   "Download Natural Earth countries zip",
+		Cells:   []CellInput{{Command: unverifiedZipCmd}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	got2, err := e.s.GetRequestSafety(e.ctx, e.admin, req2.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2 == nil || got2.Verdict != RequestSafetyFlagged || len(got2.Rules) == 0 || !strings.Contains(got2.Rules[0], "without checksum verification") {
+		t.Fatalf("safety2 = %+v, want flagged with deterministic unverified-archive rule alongside web flag", got2)
+	}
+}

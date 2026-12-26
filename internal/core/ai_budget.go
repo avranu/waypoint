@@ -112,9 +112,10 @@ type aiPark struct{ until, checked time.Time }
 // under prioritySurplus is every surplus request to the provider: a
 // refusal is about spare capacity, not about the models asked.
 type askPark struct {
-	pid      int64
-	names    string
-	priority string
+	pid       int64
+	names     string
+	priority  string
+	floorTask string // non-empty only for floorMiss parks so one task's stricter bar never parks another task sharing the same route
 }
 
 type busyPark struct {
@@ -190,7 +191,11 @@ func (s *Service) park(pid int64, names, priority, task string, until time.Time,
 	if b.busy == nil {
 		b.busy = map[askPark]busyPark{}
 	}
-	k := askPark{pid, names, priority}
+	ft := ""
+	if floorMiss {
+		ft = task
+	}
+	k := askPark{pid: pid, names: names, priority: priority, floorTask: ft}
 	bp := b.busy[k]
 	// It stays a floor miss only while nothing else holds the same ask.
 	floorMiss = floorMiss && (bp.floorMiss || !s.now().Before(bp.until))
@@ -357,9 +362,20 @@ func (s *Service) askParkedTask(pid int64, names, priority, task string) *aiWait
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	keys := []askPark{{pid, names, priority}}
+	keys := []askPark{{pid: pid, names: names, priority: priority}}
+	if task != "" {
+		keys = append(keys, askPark{pid: pid, names: names, priority: priority, floorTask: task})
+	} else {
+		// Unscoped check (askParked): include any task-scoped floor-miss parks
+		// on this (pid, names, priority).
+		for k := range b.busy {
+			if k.pid == pid && k.names == names && k.priority == priority && k.floorTask != "" {
+				keys = append(keys, k)
+			}
+		}
+	}
 	if priority == prioritySurplus {
-		keys = append(keys, askPark{pid, "", prioritySurplus})
+		keys = append(keys, askPark{pid: pid, names: "", priority: prioritySurplus})
 	}
 	var w *aiWaitError
 	for _, k := range keys {
