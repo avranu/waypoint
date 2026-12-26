@@ -1201,11 +1201,11 @@ func (s *Store) abortStages(ctx context.Context, actor *kernel.Actor, projectID,
 		}
 		var rows *sql.Rows
 		if latestDec.Valid {
-			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, session_id, state FROM structured_stage_runs
+			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, session_id, state, reflexion_json FROM structured_stage_runs
 				WHERE issue_id = ? AND decision_id = ? AND state IN (?, ?, ?, ?, ?, ?, ?)`,
 				issueID, latestDec.Int64, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped, StateFallback)
 		} else {
-			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, session_id, state FROM structured_stage_runs
+			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, session_id, state, reflexion_json FROM structured_stage_runs
 				WHERE issue_id = ? AND decision_id IS NULL AND state IN (?, ?, ?, ?, ?, ?, ?)`,
 				issueID, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped, StateFallback)
 		}
@@ -1214,12 +1214,14 @@ func (s *Store) abortStages(ctx context.Context, actor *kernel.Actor, projectID,
 		}
 		var ids []int64
 		var sessionIDs []int64
+		var authorSessionIDs []int64
 		seenSessions := map[int64]bool{}
+		seenAuthorSessions := map[int64]bool{}
 		for rows.Next() {
 			var id int64
 			var did, aid, sid sql.NullInt64
-			var stState string
-			if err := rows.Scan(&id, &did, &aid, &sid, &stState); err != nil {
+			var stState, refJSON string
+			if err := rows.Scan(&id, &did, &aid, &sid, &stState, &refJSON); err != nil {
 				rows.Close()
 				return err
 			}
@@ -1230,6 +1232,19 @@ func (s *Store) abortStages(ctx context.Context, actor *kernel.Actor, projectID,
 			if sid.Valid && sid.Int64 > 0 && !seenSessions[sid.Int64] {
 				seenSessions[sid.Int64] = true
 				sessionIDs = append(sessionIDs, sid.Int64)
+			} else if (!sid.Valid || sid.Int64 <= 0) && refJSON != "" && refJSON != "[]" {
+				var ref []ReflexionEntry
+				if json.Unmarshal([]byte(refJSON), &ref) == nil {
+					for i := len(ref) - 1; i >= 0; i-- {
+						if aidSess := ref[i].AuthorSession; aidSess > 0 {
+							if !seenAuthorSessions[aidSess] {
+								seenAuthorSessions[aidSess] = true
+								authorSessionIDs = append(authorSessionIDs, aidSess)
+							}
+							break
+						}
+					}
+				}
 			}
 			if stState == StateReviewing && aid.Valid && aid.Int64 > 0 {
 				auditIDs = append(auditIDs, aid.Int64)
@@ -1264,6 +1279,9 @@ func (s *Store) abortStages(ctx context.Context, actor *kernel.Actor, projectID,
 		}
 		if len(sessionIDs) > 0 {
 			data["session_ids"] = sessionIDs
+		}
+		if len(authorSessionIDs) > 0 {
+			data["author_session_ids"] = authorSessionIDs
 		}
 		t.Emit(&kernel.Event{
 			Kind:      EvStageUpdated,

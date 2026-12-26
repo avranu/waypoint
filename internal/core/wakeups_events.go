@@ -642,6 +642,9 @@ func cloneWakeupEvent(e *Event) *Event {
 		if sids, ok := dataIntSlice(e, "session_ids"); ok && len(sids) > 0 {
 			cp.Data["session_ids"] = sids
 		}
+		if aids, ok := dataIntSlice(e, "author_session_ids"); ok && len(aids) > 0 {
+			cp.Data["author_session_ids"] = aids
+		}
 	}
 	return &cp
 }
@@ -847,117 +850,127 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		}
 		return 0
 	}
-	var endedOwnerUsers []int64
+	resolveSessionList := func(sids []int64) ([]int64, []int64) {
+		var endedOwnerUsers []int64
+		for _, sid := range sids {
+			if sid <= 0 {
+				continue
+			}
+			if uid := addTarget(sid, true); uid > 0 && !slices.Contains(endedOwnerUsers, uid) {
+				endedOwnerUsers = append(endedOwnerUsers, uid)
+			}
+		}
+		// If any aborted stage's session already ended, fall back only to live
+		// issue-bound sessions owned by that stage's owner (not unrelated collaborators).
+		// If no stage session was recorded, scope to the issue's owner/actor (Audit 5842.2/5842.5).
+		for _, uid := range endedOwnerUsers {
+			lsids, lerr := s.liveSessionsForIssue(ctx, e.IssueID, e.ProjectID, uid)
+			if lerr != nil {
+				hadErr = true
+				continue
+			}
+			for _, sid := range lsids {
+				addTarget(sid, false)
+			}
+		}
+		type endedItem struct {
+			tk  threadKey
+			rec endedT3
+		}
+		endedItems := make([]endedItem, 0, len(endedByThread))
+		for tk, rec := range endedByThread {
+			endedItems = append(endedItems, endedItem{tk: tk, rec: rec})
+		}
+		slices.SortFunc(endedItems, func(a, b endedItem) int {
+			if a.rec.sid < b.rec.sid {
+				return -1
+			}
+			if a.rec.sid > b.rec.sid {
+				return 1
+			}
+			return 0
+		})
+		for _, item := range endedItems {
+			if ts.coveredThreads[item.tk] {
+				continue
+			}
+			if succ, serr := s.findLiveSessionForT3ThreadForIssue(ctx, item.tk.userID, item.tk.thread, e.IssueID); serr != nil {
+				s.log.WarnContext(ctx, "stage abort wakeup: lookup T3 successor", "issue", e.IssueID, "user", item.tk.userID, "t3_thread", item.tk.thread, "err", serr)
+				hadErr = true
+				continue
+			} else if succ > 0 {
+				addTarget(succ, false)
+				if ts.coveredThreads[item.tk] {
+					continue
+				}
+			}
+			ok, perr := s.sessionCanSeeIssue(ctx, item.tk.userID, e.ProjectID, e.IssueID)
+			if perr != nil {
+				s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", item.tk.userID, "err", perr)
+				hadErr = true
+			} else if ok {
+				ts.addParked(item.rec.sid, item.rec.st)
+			}
+		}
+		type endedWTItem struct {
+			wk  worktreeKey
+			rec endedWT
+		}
+		endedWTItems := make([]endedWTItem, 0, len(endedByWorktree))
+		for wk, rec := range endedByWorktree {
+			endedWTItems = append(endedWTItems, endedWTItem{wk: wk, rec: rec})
+		}
+		slices.SortFunc(endedWTItems, func(a, b endedWTItem) int {
+			if a.rec.sid < b.rec.sid {
+				return -1
+			}
+			if a.rec.sid > b.rec.sid {
+				return 1
+			}
+			return 0
+		})
+		for _, item := range endedWTItems {
+			if ts.coveredWorktrees[item.wk] {
+				continue
+			}
+			if succ, serr := s.findLiveWorktreeSuccessor(ctx, item.rec.sid, item.rec.st, e.IssueID); serr != nil {
+				s.log.WarnContext(ctx, "stage abort wakeup: lookup worktree successor", "issue", e.IssueID, "user", item.wk.userID, "session", item.rec.sid, "err", serr)
+				hadErr = true
+				continue
+			} else if succ > 0 {
+				addTarget(succ, false)
+				if ts.coveredWorktrees[item.wk] {
+					continue
+				}
+			}
+			if !item.rec.st.worktreeRestartable(nowMS) {
+				continue
+			}
+			ok, perr := s.sessionCanSeeIssue(ctx, item.wk.userID, e.ProjectID, e.IssueID)
+			if perr != nil {
+				s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", item.wk.userID, "err", perr)
+				hadErr = true
+			} else if ok {
+				ts.addParked(item.rec.sid, item.rec.st)
+			}
+		}
+		return ts.finalize(0)
+	}
 	hadRecordedSessions := false
 	rawSids, sidsOK := dataIntSlice(e, "session_ids")
 	if !sidsOK {
 		s.log.WarnContext(ctx, "stage abort wakeup: unexpected session_ids payload type", "issue", e.IssueID, "type", fmt.Sprintf("%T", e.Data["session_ids"]))
 	}
 	for _, sid := range rawSids {
-		if sid <= 0 {
-			continue
-		}
-		hadRecordedSessions = true
-		if uid := addTarget(sid, true); uid > 0 && !slices.Contains(endedOwnerUsers, uid) {
-			endedOwnerUsers = append(endedOwnerUsers, uid)
+		if sid > 0 {
+			hadRecordedSessions = true
+			break
 		}
 	}
-	// If any aborted stage's session already ended, fall back only to live
-	// issue-bound sessions owned by that stage's owner (not unrelated collaborators).
-	// If no stage session was recorded, scope to the issue's owner/actor (Audit 5842.2/5842.5).
-	for _, uid := range endedOwnerUsers {
-		sids, lerr := s.liveSessionsForIssue(ctx, e.IssueID, e.ProjectID, uid)
-		if lerr != nil {
-			hadErr = true
-			continue
-		}
-		for _, sid := range sids {
-			addTarget(sid, false)
-		}
-	}
-	type endedItem struct {
-		tk  threadKey
-		rec endedT3
-	}
-	endedItems := make([]endedItem, 0, len(endedByThread))
-	for tk, rec := range endedByThread {
-		endedItems = append(endedItems, endedItem{tk: tk, rec: rec})
-	}
-	slices.SortFunc(endedItems, func(a, b endedItem) int {
-		if a.rec.sid < b.rec.sid {
-			return -1
-		}
-		if a.rec.sid > b.rec.sid {
-			return 1
-		}
-		return 0
-	})
-	for _, item := range endedItems {
-		if ts.coveredThreads[item.tk] {
-			continue
-		}
-		if succ, serr := s.findLiveSessionForT3ThreadForIssue(ctx, item.tk.userID, item.tk.thread, e.IssueID); serr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: lookup T3 successor", "issue", e.IssueID, "user", item.tk.userID, "t3_thread", item.tk.thread, "err", serr)
-			hadErr = true
-			continue
-		} else if succ > 0 {
-			addTarget(succ, false)
-			if ts.coveredThreads[item.tk] {
-				continue
-			}
-		}
-		ok, perr := s.sessionCanSeeIssue(ctx, item.tk.userID, e.ProjectID, e.IssueID)
-		if perr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", item.tk.userID, "err", perr)
-			hadErr = true
-		} else if ok {
-			ts.addParked(item.rec.sid, item.rec.st)
-		}
-	}
-	type endedWTItem struct {
-		wk  worktreeKey
-		rec endedWT
-	}
-	endedWTItems := make([]endedWTItem, 0, len(endedByWorktree))
-	for wk, rec := range endedByWorktree {
-		endedWTItems = append(endedWTItems, endedWTItem{wk: wk, rec: rec})
-	}
-	slices.SortFunc(endedWTItems, func(a, b endedWTItem) int {
-		if a.rec.sid < b.rec.sid {
-			return -1
-		}
-		if a.rec.sid > b.rec.sid {
-			return 1
-		}
-		return 0
-	})
-	for _, item := range endedWTItems {
-		if ts.coveredWorktrees[item.wk] {
-			continue
-		}
-		if succ, serr := s.findLiveWorktreeSuccessor(ctx, item.rec.sid, item.rec.st, e.IssueID); serr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: lookup worktree successor", "issue", e.IssueID, "user", item.wk.userID, "session", item.rec.sid, "err", serr)
-			hadErr = true
-			continue
-		} else if succ > 0 {
-			addTarget(succ, false)
-			if ts.coveredWorktrees[item.wk] {
-				continue
-			}
-		}
-		if !item.rec.st.worktreeRestartable(nowMS) {
-			continue
-		}
-		ok, perr := s.sessionCanSeeIssue(ctx, item.wk.userID, e.ProjectID, e.IssueID)
-		if perr != nil {
-			s.log.WarnContext(ctx, "stage abort wakeup: check visibility", "issue", e.IssueID, "user", item.wk.userID, "err", perr)
-			hadErr = true
-		} else if ok {
-			ts.addParked(item.rec.sid, item.rec.st)
-		}
-	}
-	targets, parked := ts.finalize(0)
-	if !hadRecordedSessions {
+	var targets, parked []int64
+	if hadRecordedSessions {
+		targets, parked = resolveSessionList(rawSids)
+	} else {
 		live, waiting, lerr := s.issueWakeTargets(ctx, e.IssueID, e.ProjectID, actor.ID())
 		if lerr != nil {
 			s.log.WarnContext(ctx, "stage abort wakeup: wake targets lookup failed; will retry", "issue", e.IssueID, "err", lerr)
@@ -965,6 +978,15 @@ func (s *Service) deliverStageAbortedWakeup(ctx context.Context, actor *Actor, e
 		}
 		targets = append(targets, live...)
 		parked = append(parked, waiting...)
+		// When stages were unbound on SessionEnd (WP-2679) and no issue-bound
+		// session/thread was found, fall back to ReflexionEntry.AuthorSession
+		// recorded on the aborted stages so reconnecting T3/worktree threads
+		// still receive the abort notice.
+		if len(targets)+len(parked) == 0 {
+			if authorSids, aok := dataIntSlice(e, "author_session_ids"); aok && len(authorSids) > 0 {
+				targets, parked = resolveSessionList(authorSids)
+			}
+		}
 	}
 	if len(targets)+len(parked) == 0 {
 		if !hadErr {

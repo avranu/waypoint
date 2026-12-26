@@ -1760,7 +1760,16 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 				Message:   fmt.Sprintf("Stage %q complete; advanced to %q for %s agent.", cur.StageName, nextStage.StageName, nextStage.StageAgent),
 			}, nil
 		}
-		s.deliverStageHandoff(ctx, p, iss, *nextStage, len(runs), false)
+		handoffStage := *nextStage
+		if handoffStage.SessionID == nil {
+			if authorSID := latestStageAuthorSession(cur); authorSID > 0 {
+				handoffStage.Reflexion = append(slices.Clone(handoffStage.Reflexion), stages.ReflexionEntry{
+					Kind:          stages.ReflexionKindSessionOwner,
+					AuthorSession: authorSID,
+				})
+			}
+		}
+		s.deliverStageHandoff(ctx, p, iss, handoffStage, len(runs), false)
 		return &StageFinishResult{
 			Stage:     &cur,
 			NextStage: nextStage,
@@ -2284,7 +2293,9 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	}
 	if stage.ID > 0 {
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, x.ID, stage.ID)
+			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
+				WHERE id = ? AND state IN (?, ?, ?, ?)`,
+				x.ID, stage.ID, stages.StatePending, stages.StateWorking, stages.StateReviewing, stages.StateRevising)
 			return err
 		}); err != nil {
 			s.log.WarnContext(ctx, "structured stage: rebind live session", "stage", stage.ID, "session", x.ID, "err", err)

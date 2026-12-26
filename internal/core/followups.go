@@ -1391,9 +1391,14 @@ func (s *Service) transferQueuedWakeup(ctx context.Context, t *tx, userID, toSes
 		return nil
 	}
 	if rebindStage && stageIssueID > 0 {
+		var stageRunID int64
+		if kind, idStr := stepKeySource(key); kind == "stage" {
+			stageRunID, _ = strconv.ParseInt(idStr, 10, 64)
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
-			WHERE session_id = ? AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`,
-			toSessionID, fromSessionID, stageIssueID); err != nil {
+			WHERE (session_id = ? OR (session_id IS NULL AND ? > 0 AND id = ?))
+			  AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`,
+			toSessionID, fromSessionID, stageRunID, stageRunID, stageIssueID); err != nil {
 			return err
 		}
 	}

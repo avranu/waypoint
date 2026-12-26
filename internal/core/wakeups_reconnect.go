@@ -366,32 +366,63 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 }
 
 // parkStageMessage keeps a stage prompt or notice that found no live session
-// when the stage's session is an ended T3 session (for thread reconnect) or an
-// ended non-T3 session within orphanMessageAge with a worktree cwd (for
-// moveOrphanMessages; Audit 6036.2). It reports false on a fault worth retrying.
+// when the stage's session (or ReflexionKindSessionOwner.AuthorSession when
+// unbound by UnbindSessionTx) is an ended T3 session (for thread reconnect) or
+// an ended non-T3 session within orphanMessageAge with a worktree cwd (for
+// moveOrphanMessages; Audit 6036.2). When the stage is unbound (session_id IS
+// NULL), it also falls back to issue-bound waiting T3/worktree sessions via
+// issueWakeTargets (WP-2679 + WP-2737). It reports false on a fault worth retrying.
 func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {
-	if stage.SessionID == nil || *stage.SessionID <= 0 {
+	hasBoundSession := stage.SessionID != nil && *stage.SessionID > 0
+	var sid int64
+	if hasBoundSession {
+		sid = *stage.SessionID
+	} else {
+		sid = latestStageAuthorSession(stage)
+	}
+	if sid > 0 {
+		st, err := s.readSessionWakeState(ctx, sid)
+		if err != nil {
+			s.log.WarnContext(ctx, "structured stage: read session to keep a message for", "stage", stage.ID, "session", sid, "err", err)
+			return false
+		}
+		if (st.ended || st.superseded) && (st.t3Thread != "" || st.worktreeRestartable(s.nowMS())) {
+			ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
+			if err != nil {
+				s.log.WarnContext(ctx, "structured stage: check visibility to keep a message", "stage", stage.ID, "session", sid, "err", err)
+				return false
+			}
+			if ok {
+				if _, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false); err != nil {
+					s.log.WarnContext(ctx, "structured stage: keep message for session", "stage", stage.ID, "session", sid, "err", err)
+					return false
+				}
+				s.rehomeThreadWakeups(ctx)
+				return true
+			}
+			if hasBoundSession {
+				return true
+			}
+		} else if hasBoundSession {
+			return true
+		}
+	}
+	if hasBoundSession {
 		return true
 	}
-	sid := *stage.SessionID
-	st, err := s.readSessionWakeState(ctx, sid)
+	live, parked, err := s.issueWakeTargets(ctx, iss.ID, iss.ProjectID, 0)
 	if err != nil {
-		s.log.WarnContext(ctx, "structured stage: read session to keep a message for", "stage", stage.ID, "session", sid, "err", err)
+		s.log.WarnContext(ctx, "structured stage: lookup issue wake targets to keep a message", "stage", stage.ID, "issue", iss.ID, "err", err)
 		return false
 	}
-	if (!st.ended && !st.superseded) || (st.t3Thread == "" && !st.worktreeRestartable(s.nowMS())) {
+	if len(live) > 0 {
+		return s.queueStageSessionMessage(ctx, iss, stage, live[0], false, body, stepKey)
+	}
+	if len(parked) == 0 {
 		return true
 	}
-	ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
-	if err != nil {
-		s.log.WarnContext(ctx, "structured stage: check visibility to keep a message", "stage", stage.ID, "session", sid, "err", err)
-		return false
-	}
-	if !ok {
-		return true
-	}
-	if _, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false); err != nil {
-		s.log.WarnContext(ctx, "structured stage: keep message for session", "stage", stage.ID, "session", sid, "err", err)
+	if _, err := s.queueMessage(ctx, parked[0], body, stepKey, messageFrom{}, false); err != nil {
+		s.log.WarnContext(ctx, "structured stage: keep message for waiting session", "stage", stage.ID, "session", parked[0], "err", err)
 		return false
 	}
 	s.rehomeThreadWakeups(ctx)
@@ -432,8 +463,14 @@ func (s *Service) rehomeOneWakeup(ctx context.Context, id, from, to, userID int6
 		if !moved || stageIssueID <= 0 {
 			return nil
 		}
+		var stageRunID int64
+		if kind, idStr := stepKeySource(key); kind == "stage" {
+			stageRunID, _ = strconv.ParseInt(idStr, 10, 64)
+		}
 		_, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
-			WHERE session_id = ? AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`, to, from, stageIssueID)
+			WHERE (session_id = ? OR (session_id IS NULL AND ? > 0 AND id = ?))
+			  AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`,
+			to, from, stageRunID, stageRunID, stageIssueID)
 		return err
 	}); err != nil {
 		s.log.WarnContext(ctx, "rehome parked wakeup: write", "via", via, "message", id, "key", key, "err", err)

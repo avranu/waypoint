@@ -3095,3 +3095,345 @@ func TestAudit6265_2_T3ThreadHeadEnforcedAcrossAllWakeupPaths(t *testing.T) {
 		}
 	})
 }
+
+// Cross-PR reconciliation tests for stacking PR #891 (WP-2737 event-driven
+// wakeups & PR-merge subscriptions) on PR #917 (WP-2679 structured stage
+// session unbind & takeover).
+func TestStageTakeoverAndWakeupsReconciliation(t *testing.T) {
+	t.Run("clear_carries_over_failed_stage_and_t3_scoped_wakeups", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Clear carry-over reconciliation", Agent: "any"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "me/app", "feat/clear-rec", "/work/clear-shared")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Original T3 session on thr-clear-A in /work/clear-shared.
+		sOld := t3Session(t, a, "agy-clear-a1", "/work/clear-shared", "thr-clear-A", iss.ID)
+		execWake(t, a, `UPDATE structured_stage_runs SET state = ?, session_id = ? WHERE id = ?`, stages.StateFailed, sOld.Session, runs[0].ID)
+
+		// Queue stage wakeup, request wakeup, and PR-merge watch on sOld.
+		stageKey := fmt.Sprintf("stage:%d:failed", runs[0].ID)
+		if _, err := a.s.queueMessage(a.ctx, sOld.Session, "Stage failed notice", stageKey, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := a.s.CreateRequest(a.ctx, sOld, RequestInput{
+			Kind: RequestAction, Project: a.p.Key, Issue: iss.Key, Title: "Approve clear test", Body: "ok?", Blocking: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqKey := fmt.Sprintf("request:%d:done", req.ID)
+		if _, err := a.s.queueMessage(a.ctx, sOld.Session, "Request approved", reqKey, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+		execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at) VALUES ((SELECT min(id) FROM forges), 'me/app', 8911, 'u', 'open', 't', 1, 1)`)
+		var prID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 8911`).Scan(&prID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.SubscribePRMerge(a.ctx, sOld, prID, PRMergeNotifyInput{Note: "wake after clear"}); err != nil {
+			t.Fatalf("SubscribePRMerge: %v", err)
+		}
+
+		// A /clear SessionStart on a DIFFERENT T3 thread in the same cwd must NOT pair with sOld.
+		resOther, err := a.s.SessionHook(a.ctx, a.admin, []HookEvent{hook("box", "agy-clear-b1", "SessionStart", func(h *HookEvent) {
+			h.Cwd, h.Source, h.T3ThreadID = "/work/clear-shared", "clear", "thr-clear-B"
+		})})
+		if err != nil {
+			t.Fatalf("SessionStart thr-clear-B: %v", err)
+		}
+		// End sOld with /clear.
+		if _, err := a.s.SessionHook(a.ctx, sOld, []HookEvent{hook("box", "agy-clear-a1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd, h.EndReason, h.T3ThreadID = "/work/clear-shared", "clear", "thr-clear-A"
+		})}); err != nil {
+			t.Fatalf("SessionEnd clear thr-clear-A: %v", err)
+		}
+		// Verify thr-clear-B did NOT receive stage ownership, wakeups, or PR merge watch.
+		var stageSess, stageMsgSess, reqMsgSess, subSess int64
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(session_id, 0) FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&stageSess); err != nil {
+			t.Fatal(err)
+		}
+		if stageSess == resOther.Session {
+			t.Fatalf("carryOverClear leaked failed stage ownership across T3 threads to %d", resOther.Session)
+		}
+
+		// Start cleared successor on the SAME T3 thread thr-clear-A.
+		resNew, err := a.s.SessionHook(a.ctx, a.admin, []HookEvent{hook("box", "agy-clear-a2", "SessionStart", func(h *HookEvent) {
+			h.Cwd, h.Source, h.T3ThreadID = "/work/clear-shared", "clear", "thr-clear-A"
+		})})
+		if err != nil {
+			t.Fatalf("SessionStart clear thr-clear-A: %v", err)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(session_id, 0) FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&stageSess); err != nil {
+			t.Fatal(err)
+		}
+		if stageSess != resNew.Session {
+			t.Fatalf("carryOverClear failed stage session_id = %d, want %d", stageSess, resNew.Session)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, stageKey).Scan(&stageMsgSess); err != nil || stageMsgSess != resNew.Session {
+			t.Fatalf("carryOverClear stage wakeup session_id = %d (err=%v), want %d", stageMsgSess, err, resNew.Session)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, reqKey).Scan(&reqMsgSess); err != nil || reqMsgSess != resNew.Session {
+			t.Fatalf("carryOverClear request wakeup session_id = %d (err=%v), want %d", reqMsgSess, err, resNew.Session)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM pr_merge_subscriptions WHERE pr_id = ?`, prID).Scan(&subSess); err != nil || subSess != resNew.Session {
+			t.Fatalf("carryOverClear PR merge subscription session_id = %d (err=%v), want %d", subSess, err, resNew.Session)
+		}
+		// Cleared successor on thr-clear-A must remain blocked from self-resetting the failed stage.
+		afterClear := &Actor{User: a.admin.User, Agent: "google/antigravity", Session: resNew.Session}
+		if _, err := a.s.AgentTake(a.ctx, afterClear, iss.Key, ""); err == nil {
+			t.Fatalf("cleared T3 successor must NOT self-reset failed stage via AgentTake")
+		}
+	})
+
+	t.Run("session_end_during_reviewing_unbinds_for_takeover_and_preserves_t3_reconnect", func(t *testing.T) {
+		// Part A: Clean SessionEnd during StateReviewing unbinds session_id so a
+		// live replacement session on the issue wins and rebinds.
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+
+		issA, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Reviewing unbind takeover", Agent: "any"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runsA, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issA.Key, "me/app", "feat/rev-a", "/work/rev-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1 := t3Session(t, a, "agy-rev-a1", "/work/rev-a", "thr-rev-a1", issA.ID)
+		execWake(t, a, `UPDATE structured_stage_runs SET state = ?, session_id = ? WHERE id = ?`, stages.StateReviewing, s1.Session, runsA[0].ID)
+
+		if _, err := a.s.SessionHook(a.ctx, s1, []HookEvent{hook("box", "agy-rev-a1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd, h.EndReason, h.T3ThreadID = "/work/rev-a", "exit", "thr-rev-a1"
+		})}); err != nil {
+			t.Fatalf("SessionEnd s1: %v", err)
+		}
+		runsAfterEnd, err := a.s.GetIssueStageRuns(a.ctx, a.admin, a.p.Key, issA.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runsAfterEnd[0].SessionID != nil {
+			t.Fatalf("expected UnbindSessionTx to clear session_id during StateReviewing, got %v", *runsAfterEnd[0].SessionID)
+		}
+		if gotAuthor := latestStageAuthorSession(runsAfterEnd[0]); gotAuthor != s1.Session {
+			t.Fatalf("expected ReflexionKindSessionOwner.AuthorSession=%d, got %d", s1.Session, gotAuthor)
+		}
+		// Replacement live session on issA takes over and receives the stage resolution.
+		s2 := t3Session(t, a, "agy-rev-a2", "/work/rev-a", "thr-rev-a2", issA.ID)
+		resolved, err := a.s.resolveLiveStageSession(a.ctx, issA.Issue, runsAfterEnd[0])
+		if err != nil || resolved == nil || resolved.ID != s2.Session {
+			t.Fatalf("resolveLiveStageSession with replacement = (%+v, %v), want session %d", resolved, err, s2.Session)
+		}
+
+		// Part B: No replacement exists; original T3 thread reconnects (unbound
+		// to issB at the session row level) and resolveLiveStageSession locates
+		// it via ReflexionKindSessionOwner.AuthorSession.
+		issB, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Reviewing unbind T3 reconnect", Agent: "any"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runsB, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issB.Key, "me/app", "feat/rev-b", "/work/rev-b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sB1 := t3Session(t, a, "agy-rev-b1", "/work/rev-b", "thr-rev-b1", 0)
+		execWake(t, a, `UPDATE structured_stage_runs SET state = ?, session_id = ? WHERE id = ?`, stages.StateReviewing, sB1.Session, runsB[0].ID)
+
+		if _, err := a.s.SessionHook(a.ctx, sB1, []HookEvent{hook("box", "agy-rev-b1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd, h.EndReason, h.T3ThreadID = "/work/rev-b", "exit", "thr-rev-b1"
+		})}); err != nil {
+			t.Fatalf("SessionEnd sB1: %v", err)
+		}
+		runsBAfterEnd, err := a.s.GetIssueStageRuns(a.ctx, a.admin, a.p.Key, issB.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runsBAfterEnd[0].SessionID != nil {
+			t.Fatalf("expected stage B session_id NULL after SessionEnd, got %v", *runsBAfterEnd[0].SessionID)
+		}
+		a.setClock(a.clockNow().Add(time.Minute))
+		sB2 := t3Session(t, a, "agy-rev-b2", "/work/rev-b-new", "thr-rev-b1", 0)
+		resolvedB, err := a.s.resolveLiveStageSession(a.ctx, issB.Issue, runsBAfterEnd[0])
+		if err != nil || resolvedB == nil || resolvedB.ID != sB2.Session {
+			t.Fatalf("resolveLiveStageSession via AuthorSession T3 reconnect = (%+v, %v), want session %d", resolvedB, err, sB2.Session)
+		}
+		var boundB int64
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(session_id, 0) FROM structured_stage_runs WHERE id = ?`, runsB[0].ID).Scan(&boundB); err != nil || boundB != sB2.Session {
+			t.Fatalf("expected stage B rebound to %d, got %d (err=%v)", sB2.Session, boundB, err)
+		}
+	})
+
+	t.Run("quiet_t3_keeps_stage_wakeup_while_quiet_non_t3_yields_to_live_replacement", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+
+		// Part A: Bound T3 session quiet >24h (48h, within 7d t3WakeupAfter) still wins.
+		issT3, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Quiet T3 stage wakeup", Agent: "any"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runsT3, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issT3.Key, "me/app", "feat/qt3", "/work/qt3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		quietT3 := t3Session(t, a, "agy-quiet-t3", "/work/qt3", "thr-quiet-t3", issT3.ID)
+		otherT3 := t3Session(t, a, "agy-other-t3", "/work/qt3-other", "thr-other-t3", issT3.ID)
+		execWake(t, a, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, a.clockNow().Add(-48*time.Hour).UnixMilli(), quietT3.Session)
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, quietT3.Session, runsT3[0].ID)
+		runsT3[0].SessionID = &quietT3.Session
+
+		gotT3, err := a.s.resolveLiveStageSession(a.ctx, issT3.Issue, runsT3[0])
+		if err != nil || gotT3 == nil || gotT3.ID != quietT3.Session {
+			t.Fatalf("quiet >24h bound T3 session = (%+v, %v), want %d (not %d)", gotT3, err, quietT3.Session, otherT3.Session)
+		}
+
+		// Part B: Bound non-T3 session silent >24h yields to a live replacement on the issue.
+		issNonT3, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Quiet non-T3 yields", Agent: "any"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runsNonT3, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issNonT3.Key, "me/app", "feat/qnont3", "/work/qnont3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		codexAg := &Actor{User: a.admin.User, Agent: "openai/codex"}
+		quietNonT3 := a.s.EnsureCLISessionWithDelivery(a.ctx, codexAg, "codex-quiet-25h", "box", "codex", "/work/qnont3", "gpt-5", "high", "", "%9")
+		if quietNonT3 == 0 {
+			t.Fatalf("EnsureCLISessionWithDelivery quietNonT3: %q", codexAg.SessionErr)
+		}
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ?, last_seen_at = ? WHERE id = ?`, issNonT3.ID, a.clockNow().Add(-25*time.Hour).UnixMilli(), quietNonT3)
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, quietNonT3, runsNonT3[0].ID)
+		runsNonT3[0].SessionID = &quietNonT3
+
+		// First, with NO live replacement, c11783 fallback still returns quietNonT3.
+		gotAlone, err := a.s.resolveLiveStageSession(a.ctx, issNonT3.Issue, runsNonT3[0])
+		if err != nil || gotAlone == nil || gotAlone.ID != quietNonT3 {
+			t.Fatalf("quiet >24h non-T3 with no replacement = (%+v, %v), want %d", gotAlone, err, quietNonT3)
+		}
+
+		// Once a live replacement session is active on issNonT3, it wins and rebinds the stage.
+		liveRepl := a.s.EnsureCLISessionWithDelivery(a.ctx, codexAg, "codex-live-repl", "box", "codex", "/work/qnont3-repl", "gpt-5", "high", "", "%10")
+		if liveRepl == 0 {
+			t.Fatalf("EnsureCLISessionWithDelivery liveRepl: %q", codexAg.SessionErr)
+		}
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issNonT3.ID, liveRepl)
+		gotRepl, err := a.s.resolveLiveStageSession(a.ctx, issNonT3.Issue, runsNonT3[0])
+		if err != nil || gotRepl == nil || gotRepl.ID != liveRepl {
+			t.Fatalf("quiet >24h non-T3 with live replacement = (%+v, %v), want replacement %d", gotRepl, err, liveRepl)
+		}
+		var rebound int64
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(session_id, 0) FROM structured_stage_runs WHERE id = ?`, runsNonT3[0].ID).Scan(&rebound); err != nil || rebound != liveRepl {
+			t.Fatalf("stage session_id = %d (err=%v), want rebound to %d", rebound, err, liveRepl)
+		}
+	})
+
+	t.Run("stage_abort_and_settle_wake_t3_after_unbind_on_session_end", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+
+		// Part A: wp stage abort after SessionEnd unbind during StateReviewing
+		// parks on AuthorSession and wakes once the T3 thread reconnects.
+		issAbort, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Abort after unbind", Agent: "any"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runsAbort, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issAbort.Key, "me/app", "feat/ab-unbind", "/work/ab-unbind")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sAbort1 := t3Session(t, a, "agy-ab-u1", "/work/ab-unbind", "thr-ab-unbind", 0)
+		execWake(t, a, `UPDATE structured_stage_runs SET state = ?, session_id = ? WHERE id = ?`, stages.StateReviewing, sAbort1.Session, runsAbort[0].ID)
+		if _, err := a.s.SessionHook(a.ctx, sAbort1, []HookEvent{hook("box", "agy-ab-u1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd, h.EndReason, h.T3ThreadID = "/work/ab-unbind", "exit", "thr-ab-unbind"
+		})}); err != nil {
+			t.Fatalf("SessionEnd sAbort1: %v", err)
+		}
+		jobsBefore := len(a.jobs)
+		if _, err := a.s.AbortStructuredWorkflow(a.ctx, a.admin, a.p.Key, issAbort.Key, "human abort after unbind"); err != nil {
+			t.Fatalf("AbortStructuredWorkflow: %v", err)
+		}
+		a.s.Wait()
+		a.setClock(a.clockNow().Add(time.Minute))
+		execWake(t, a, `UPDATE runners SET last_seen_at = ? WHERE name = 'box'`, a.clockNow().UnixMilli())
+		t3Session(t, a, "agy-ab-u2", "/work/ab-unbind-2", "thr-ab-unbind", 0)
+		a.s.rehomeThreadWakeups(a.ctx)
+		a.s.Wait()
+		if got := threadJobs(t, a, jobsBefore, "thr-ab-unbind"); len(got) != 1 || !strings.Contains(got[0], "human abort after unbind") {
+			t.Fatalf("expected abort wakeup on reconnected thr-ab-unbind after unbind, got %v", got)
+		}
+
+		// Part B: wp stage settle (pass -> advance to next stage) after SessionEnd
+		// unbind during StateReviewing parks on AuthorSession and wakes + rebinds
+		// once the T3 thread reconnects.
+		issSettle, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Settle after unbind", Agent: "any"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runsSettle, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issSettle.Key, "me/app", "feat/st-unbind", "/work/st-unbind")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sSettle1 := t3Session(t, a, "agy-st-u1", "/work/st-unbind", "thr-st-unbind", 0)
+		execWake(t, a, `UPDATE structured_stage_runs SET state = ?, session_id = ? WHERE id = ?`, stages.StateReviewing, sSettle1.Session, runsSettle[0].ID)
+		if _, err := a.s.SessionHook(a.ctx, sSettle1, []HookEvent{hook("box", "agy-st-u1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd, h.EndReason, h.T3ThreadID = "/work/st-unbind", "exit", "thr-st-unbind"
+		})}); err != nil {
+			t.Fatalf("SessionEnd sSettle1: %v", err)
+		}
+		jobsBeforeSettle := len(a.jobs)
+		if _, err := a.s.SettleStructuredStage(a.ctx, a.admin, a.p.Key, issSettle.Key, nil); err != nil {
+			t.Fatalf("SettleStructuredStage: %v", err)
+		}
+		a.s.Wait()
+		a.setClock(a.clockNow().Add(time.Minute))
+		execWake(t, a, `UPDATE runners SET last_seen_at = ? WHERE name = 'box'`, a.clockNow().UnixMilli())
+		sSettle2 := t3Session(t, a, "agy-st-u2", "/work/st-unbind-2", "thr-st-unbind", 0)
+		a.s.rehomeThreadWakeups(a.ctx)
+		a.s.Wait()
+		if got := threadJobs(t, a, jobsBeforeSettle, "thr-st-unbind"); len(got) != 1 {
+			t.Fatalf("expected 1 stage handoff wakeup on reconnected thr-st-unbind after settle, got %v", got)
+		}
+		var nextStageSess int64
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(session_id, 0) FROM structured_stage_runs WHERE id = ?`, runsSettle[1].ID).Scan(&nextStageSess); err != nil || nextStageSess != sSettle2.Session {
+			t.Fatalf("expected next stage %d rebound to %d after rehome, got %d (err=%v)", runsSettle[1].ID, sSettle2.Session, nextStageSess, err)
+		}
+
+		// Part C: When a live replacement T3 session is bound to the issue after
+		// the original session ended and unbound, wp stage abort wakes the live
+		// replacement session immediately.
+		issAbortRepl, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "Abort wakes replacement after unbind", Agent: "any"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runsAbortRepl, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, issAbortRepl.Key, "me/app", "feat/ab-repl", "/work/ab-repl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sOldR := t3Session(t, a, "agy-ab-r1", "/work/ab-repl", "thr-ab-old", 0)
+		execWake(t, a, `UPDATE structured_stage_runs SET state = ?, session_id = ? WHERE id = ?`, stages.StateReviewing, sOldR.Session, runsAbortRepl[0].ID)
+		if _, err := a.s.SessionHook(a.ctx, sOldR, []HookEvent{hook("box", "agy-ab-r1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd, h.EndReason, h.T3ThreadID = "/work/ab-repl", "exit", "thr-ab-old"
+		})}); err != nil {
+			t.Fatalf("SessionEnd sOldR: %v", err)
+		}
+		t3Session(t, a, "agy-ab-r2", "/work/ab-repl", "thr-ab-repl", issAbortRepl.ID)
+		jobsBeforeRepl := len(a.jobs)
+		if _, err := a.s.AbortStructuredWorkflow(a.ctx, a.admin, a.p.Key, issAbortRepl.Key, "abort with replacement"); err != nil {
+			t.Fatalf("AbortStructuredWorkflow with replacement: %v", err)
+		}
+		a.s.Wait()
+		if got := threadJobs(t, a, jobsBeforeRepl, "thr-ab-repl"); len(got) != 1 || !strings.Contains(got[0], "abort with replacement") {
+			t.Fatalf("expected abort wakeup on active replacement thr-ab-repl, got %v", got)
+		}
+	})
+}
