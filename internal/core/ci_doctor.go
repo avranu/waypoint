@@ -168,6 +168,9 @@ type CILine struct {
 	// Stacks is how the line's stacks and batches (WP-404, WP-509) fared
 	// over the trend window.
 	Stacks CIStackStats `json:"stacks"`
+	// positions maps PR number -> 1-based position in this line's ordered
+	// moving list (WP-2867) so doctorCIWork/linePosition agree with Front.
+	positions map[int]int
 }
 
 // CIStackStats counts a line's candidate rows (one per pull request a
@@ -1017,30 +1020,52 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 		moving = append(moving, doctorPR{pr: p, b: b, firstStart: msTime(first)})
 	}
 	l.Moving = len(moving)
-	slices.SortStableFunc(moving, func(x, y doctorPR) int {
-		hx, hy := queueHolder(x.pr), queueHolder(y.pr)
-		switch {
-		case hx && !hy:
-			return -1
-		case hy && !hx:
-			return 1
-		case hx && hy:
-			return x.pr.ReadyAt.Compare(*y.pr.ReadyAt)
-		}
-		qx, qy := x.pr.QueuedAt != nil, y.pr.QueuedAt != nil
-		switch {
-		case qx && !qy:
-			return -1
-		case qy && !qx:
-			return 1
-		}
-		if c := stdcmp.Compare(lineKey(x.pr), lineKey(y.pr)); c != 0 {
-			return c
-		}
-		return stdcmp.Compare(x.pr.Number, y.pr.Number)
-	})
+	l.positions = make(map[int]int, len(moving))
 	if len(moving) > 0 {
-		f := moving[0]
+		// Order moving PRs with the canonical merge-line order (lineOrderCached:
+		// queueHolder -> red-base fixer -> ci-urgent -> armed_at -> number,
+		// WP-2867) without outbound forge calls. Holders and queued PRs precede
+		// unqueued moving PRs so an unqueued PR cannot displace a queued member
+		// or claim its fixer slot.
+		var queuedOrHeld, unqueued []*PullRequest
+		byID := make(map[int64]doctorPR, len(moving))
+		for _, m := range moving {
+			byID[m.pr.ID] = m
+			if queueHolder(m.pr) || m.pr.QueuedAt != nil {
+				queuedOrHeld = append(queuedOrHeld, m.pr)
+			} else {
+				unqueued = append(unqueued, m.pr)
+			}
+		}
+		orderGroup := func(prs []*PullRequest, withFixer bool) error {
+			if len(prs) <= 1 {
+				return nil
+			}
+			lineSort(prs, 0)
+			if !withFixer {
+				return nil
+			}
+			if _, _, err := s.lineOrderCached(ctx, prs, ""); err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				s.log.WarnContext(ctx, "ci doctor: order merge line with base fixer", "repo", ref.repo, "base", ref.base, "err", err)
+			}
+			return nil
+		}
+		if err := orderGroup(queuedOrHeld, true); err != nil {
+			return nil, err
+		}
+		if err := orderGroup(unqueued, len(queuedOrHeld) == 0); err != nil {
+			return nil, err
+		}
+		ordered := make([]*PullRequest, 0, len(moving))
+		ordered = append(ordered, queuedOrHeld...)
+		ordered = append(ordered, unqueued...)
+		for i, p := range ordered {
+			l.positions[p.Number] = i + 1
+		}
+		f := byID[ordered[0].ID]
 		lp := linePR(f.pr, f.b, now)
 		lp.Position = 1
 		lp.Queued = s.queuedRound(ctx, f.b.JobID, now)
@@ -2516,19 +2541,11 @@ var ciWorkRE = lazyre.New(`(?i)\b(ci|runners?|merge (line|queue)|babysit\w*|flak
 // open count: the pull request's project being visible says nothing about
 // a task in another project, or a draft.
 func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, now time.Time) error {
-	pos := map[string]int{}
-	state := map[string]string{}
-	type lineOf struct {
-		forge      int64
-		repo, base string
-	}
-	var lines []lineOf
-	for _, l := range d.Lines {
-		if l.Armed > 0 {
-			lines = append(lines, lineOf{l.ForgeID, l.Repo, l.Base})
+	for i := range d.Lines {
+		l := &d.Lines[i]
+		if l.Armed == 0 {
+			continue
 		}
-	}
-	for _, l := range lines {
 		// #nosec G202 -- a fixed column list; values are bound
 		rows, err := s.db.R.QueryContext(ctx, `SELECT p.number, p.title, p.url, coalesce(b.state, ''), p.labels,
 			  coalesce((SELECT group_concat(pr.key || '-' || i.number || char(31) || i.title || char(31) ||
@@ -2539,7 +2556,7 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 			    WHERE el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number))), '')
 			FROM pull_requests p LEFT JOIN babysits b ON b.pr_id = p.id AND b.ended_at IS NULL
 			WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.armed_at IS NOT NULL AND p.state IN ('open','draft')`,
-			l.forge, l.repo, l.base)
+			l.ForgeID, l.Repo, l.Base)
 		if err != nil {
 			return err
 		}
@@ -2567,7 +2584,7 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 		}
 		for _, g := range got {
 			w := g.w
-			w.Repo = l.repo
+			w.Repo = l.Repo
 			hit := ciWorkRE.MatchString(w.Title)
 			for _, is := range strings.Split(g.issues, "\x1e") {
 				f := strings.Split(is, "\x1f")
@@ -2594,16 +2611,11 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 				}
 			}
 			if hit {
-				k := fmt.Sprintf("%d|%s|%d", l.forge, strings.ToLower(l.repo), w.Number)
-				pos[k], state[k] = 0, w.State
+				if p, err := s.linePosition(ctx, l, w.Number, w.State); err == nil {
+					w.Position = p
+				}
 				d.CIWork = append(d.CIWork, w)
 			}
-		}
-	}
-	for i := range d.CIWork {
-		w := &d.CIWork[i]
-		if p, err := s.linePosition(ctx, d, w.Repo, w.Number); err == nil {
-			w.Position = p
 		}
 	}
 	slices.SortStableFunc(d.CIWork, func(x, y CIWorkPR) int {
@@ -2620,30 +2632,33 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 	return nil
 }
 
-// linePosition is a pull request's place in its line (lineAhead + 1), 0
-// when it doesn't move in one.
-func (s *Service) linePosition(ctx context.Context, d *CIDoctor, repo string, number int) (int, error) {
-	for _, l := range d.Lines {
-		if !strings.EqualFold(l.Repo, repo) {
-			continue
+// linePosition is a pull request's place in l, 0 when it doesn't move in l.
+// Uses the canonical positions computed by doctorLine when present, falling
+// back to lineAhead when l has no position map or a moving PR wasn't in it.
+func (s *Service) linePosition(ctx context.Context, l *CILine, number int, state string) (int, error) {
+	if l.positions != nil {
+		if pos, ok := l.positions[number]; ok {
+			return pos, nil
 		}
-		pr, err := s.prByNumber(ctx, s.db.R, l.ForgeID, l.Repo, number)
-		if err != nil || pr == nil || pr.BaseRef != l.Base {
-			continue
-		}
-		if !s.inQueueOrMoving(ctx, pr) {
+		if !slices.Contains(queueStates, state) {
 			return 0, nil
 		}
-		if l.Front != nil && l.Front.Number == number {
-			return 1, nil
-		}
-		n, err := s.lineAhead(ctx, pr)
-		if err != nil {
-			return 0, err
-		}
-		return n + 1, nil
 	}
-	return 0, nil
+	pr, err := s.prByNumber(ctx, s.db.R, l.ForgeID, l.Repo, number)
+	if err != nil || pr == nil || pr.BaseRef != l.Base {
+		return 0, nil
+	}
+	if !s.inQueueOrMoving(ctx, pr) {
+		return 0, nil
+	}
+	if l.Front != nil && l.Front.Number == number {
+		return 1, nil
+	}
+	n, err := s.lineAhead(ctx, pr)
+	if err != nil {
+		return 0, err
+	}
+	return n + 1, nil
 }
 
 // inQueueOrMoving: armed, with a babysit that moves it on.

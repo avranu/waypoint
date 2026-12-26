@@ -691,3 +691,324 @@ func TestCIDoctorStacksBaseRed(t *testing.T) {
 		t.Errorf("below the threshold: %+v", few.Findings)
 	}
 }
+
+// WP-2867: CIDoctor's merge-line front selection follows the canonical merge-line
+// ordering (queueHolder -> red-base fixer -> ci-urgent -> armed_at -> number)
+// without outbound forge calls, keeps queued/held PRs ahead of unqueued moving
+// PRs, and keeps doctorCIWork/linePosition consistent with Front.
+func TestCIDoctorLineFrontCanonicalOrder(t *testing.T) {
+	be, pr7 := armedBabysit(t)
+	be.s.Wait()
+	now := be.clockNow()
+	ms := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := be.s.db.W.ExecContext(be.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	openArmed := func(num int, title, sha string, armedAgo, queuedAgo time.Duration, queued bool) *PullRequest {
+		t.Helper()
+		p := bsPR
+		p.Number, p.Title, p.HeadRef, p.HeadSHA = num, title, "branch-"+strings.Repeat("x", num), sha
+		p.State = "draft"
+		be.pullHook("opened", p)
+		be.s.Wait()
+		pr := be.pr(num)
+		exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = ?, armed_by = ?, armed_style = 'merge' WHERE id = ?`,
+			ms(-armedAgo), be.admin.User.ID, pr.ID)
+		be.start(pr)
+		be.s.Wait()
+		var q any
+		if queued {
+			q = ms(-queuedAgo)
+		}
+		exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = ?, queued_at = ? WHERE id = ?`,
+			ms(-armedAgo), q, pr.ID)
+		exec(`UPDATE babysits SET state = 'watching', wait = 'in the merge line for main', created_at = ?, wait_at = ? WHERE pr_id = ? AND ended_at IS NULL`,
+			ms(-armedAgo), ms(-armedAgo), pr.ID)
+		return pr
+	}
+	setHeadCheck := func(sha, headState, checkName, checkState string) {
+		t.Helper()
+		exec(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(forge_id, repo, sha) DO UPDATE SET state = excluded.state, seen_at = excluded.seen_at`,
+			pr7.ForgeID, pr7.Repo, sha, headState, now.UnixMilli())
+		var id int64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`,
+			pr7.ForgeID, pr7.Repo, sha).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, ?, ?, ?)`, id, checkName, checkState, now.UnixMilli())
+	}
+	doctor := func() (*CIDoctor, CILine) {
+		t.Helper()
+		d, err := be.s.CIDoctor(be.ctx, be.admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d.Lines) != 1 {
+			t.Fatalf("lines: %+v", d.Lines)
+		}
+		return d, d.Lines[0]
+	}
+
+	// #8: newer ci-urgent queued PR (10m old, about CI).
+	pr8 := openArmed(8, "Fix flaky CI shard", "88888888888", 10*time.Minute, 5*time.Minute, true)
+	exec(`UPDATE pull_requests SET labels = '["ci-urgent"]' WHERE id = ?`, pr8.ID)
+
+	// #7: older regular queued PR (4h old, about CI — would look stalled if picked as front).
+	// Set after openArmed(#8) so #8's background start cannot clear #7's queued_at.
+	exec(`UPDATE pull_requests SET title = 'Speed up CI pipeline', state = 'draft', wip_auto = 1, ready_at = NULL, armed_at = ?, queued_at = ? WHERE id = ?`,
+		ms(-4*time.Hour), ms(-4*time.Hour), pr7.ID)
+	exec(`UPDATE babysits SET state = 'watching', wait = 'in the merge line for main: 2nd', created_at = ?, wait_at = ? WHERE pr_id = ? AND ended_at IS NULL`,
+		ms(-4*time.Hour), ms(-4*time.Hour), pr7.ID)
+
+	// 1. Newer ci-urgent queued PR beats older regular queued PR, avoids false stall,
+	// and assigns unique positions in CIWork (no duplicate Position: 1).
+	d, l := doctor()
+	if l.Front == nil || l.Front.Number != 8 || l.Front.Position != 1 {
+		t.Fatalf("urgent queued PR: front = %+v, want #8 at position 1", l.Front)
+	}
+	if l.AtFront != 10*60 || l.Stalled {
+		t.Errorf("urgent queued PR: at_front = %d, stalled = %v; want 600, false", l.AtFront, l.Stalled)
+	}
+	posByNum := map[int]int{}
+	for _, w := range d.CIWork {
+		posByNum[w.Number] = w.Position
+	}
+	if posByNum[8] != 1 || posByNum[7] != 2 {
+		t.Errorf("CIWork positions = %v, want #8->1 #7->2", posByNum)
+	}
+
+	// 2. Red-base fixer queued PR beats both ci-urgent (#8) and older regular (#7),
+	// while doctorLines makes ZERO outbound forge Contains calls (using s.baseRed cache).
+	const baseTip = "base0red0tip"
+	exec(`INSERT INTO branch_activity(forge_id, repo, branch, head_sha, pushed_at) VALUES (?, ?, 'main', ?, ?)
+		ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha`,
+		pr7.ForgeID, pr7.Repo, baseTip, now.UnixMilli())
+	setHeadCheck(baseTip, "failed", "ci / test (push)", CheckFailed)
+
+	pr9 := openArmed(9, "Fix red main CI build", "99999999999", 5*time.Minute, 2*time.Minute, true)
+	// Re-assert #7 and #8 remain queued after #9's background start.
+	exec(`UPDATE pull_requests SET queued_at = ? WHERE id = ?`, ms(-4*time.Hour), pr7.ID)
+	exec(`UPDATE pull_requests SET queued_at = ? WHERE id = ?`, ms(-5*time.Minute), pr8.ID)
+	setHeadCheck(pr9.HeadSHA, "passed", "ci / test (pull_request)", CheckSuccess)
+
+	containsCalls := 0
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
+		containsCalls++
+		return sha == baseTip && headSHA == pr9.HeadSHA, nil
+	})
+	be.s.baseRed.Clear()
+
+	// Cold cache: CIDoctor and collectMergeLineStatuses must NOT issue outbound Contains calls.
+	_, l = doctor()
+	if containsCalls != 0 {
+		t.Fatalf("cold cache CIDoctor made %d forge Contains calls, want 0", containsCalls)
+	}
+	if l.Front == nil || l.Front.Number != 8 {
+		t.Fatalf("cold cache without ancestry cache: front = %+v, want ci-urgent #8", l.Front)
+	}
+	if _, _, pErr, fErr := be.s.collectMergeLineStatuses(be.ctx, be.p.ID, now, true); pErr != nil || fErr != nil {
+		t.Fatalf("collectMergeLineStatuses: projErr=%v fleetErr=%v", pErr, fErr)
+	}
+	if containsCalls != 0 {
+		t.Fatalf("cold cache collectMergeLineStatuses made %d forge Contains calls, want 0", containsCalls)
+	}
+
+	// Warm the ancestry cache via canonical lineOrder (as the merge line does in production),
+	// then verify CIDoctor picks fixer #9 with zero additional forge calls and unique positions.
+	if _, _, err := be.s.lineOrder(be.ctx, []*PullRequest{be.pr(7), be.pr(8), be.pr(9)}, baseTip); err != nil {
+		t.Fatal(err)
+	}
+	containsCalls = 0
+	d, l = doctor()
+	if containsCalls != 0 {
+		t.Fatalf("warm cache CIDoctor made %d forge Contains calls, want 0", containsCalls)
+	}
+	if l.Front == nil || l.Front.Number != 9 {
+		t.Fatalf("red-base fixer queued PR: front = %+v, want #9", l.Front)
+	}
+	if l.AtFront != 5*60 || l.Stalled {
+		t.Errorf("red-base fixer queued PR: at_front = %d, stalled = %v; want 300, false", l.AtFront, l.Stalled)
+	}
+	posByNum = map[int]int{}
+	for _, w := range d.CIWork {
+		posByNum[w.Number] = w.Position
+	}
+	if posByNum[9] != 1 || posByNum[8] != 2 || posByNum[7] != 3 {
+		t.Errorf("CIWork positions with fixer = %v, want #9->1 #8->2 #7->3", posByNum)
+	}
+
+	// 3. Marked-ready queueHolder (#7) beats both fixer (#9) and ci-urgent (#8),
+	// even when queueHolder has queued_at = NULL.
+	exec(`UPDATE pull_requests SET state = 'open', wip_auto = 1, ready_at = ?, queued_at = NULL WHERE id = ?`, ms(-2*time.Minute), pr7.ID)
+	_, l = doctor()
+	if l.Front == nil || l.Front.Number != 7 {
+		t.Fatalf("marked-ready holder (unqueued): front = %+v, want #7", l.Front)
+	}
+
+	// 4. Queued regular PR (#7) beats unqueued ci-urgent (#8) and unqueued fixer (#9),
+	// and an unqueued fixer (#9) does not steal the fixer slot from a queued fixer (#10).
+	exec(`UPDATE pull_requests SET state = 'draft', ready_at = NULL, queued_at = ? WHERE id = ?`, ms(-4*time.Hour), pr7.ID)
+	exec(`UPDATE pull_requests SET queued_at = NULL WHERE id IN (?, ?)`, pr8.ID, pr9.ID)
+	_, l = doctor()
+	if l.Front == nil || l.Front.Number != 7 {
+		t.Fatalf("queued regular vs unqueued urgent/fixer: front = %+v, want #7", l.Front)
+	}
+
+	pr10 := openArmed(10, "Fix red main too", "aaaaaaaaaaa", 3*time.Minute, time.Minute, true)
+	exec(`UPDATE pull_requests SET queued_at = ? WHERE id = ?`, ms(-4*time.Hour), pr7.ID)
+	setHeadCheck(pr10.HeadSHA, "passed", "ci / test (pull_request)", CheckSuccess)
+	be.s.baseRed.Store("holds:"+baseTip+":"+pr9.HeadSHA, true)
+	be.s.baseRed.Store("holds:"+baseTip+":"+pr10.HeadSHA, true)
+	_, l = doctor()
+	if l.Front == nil || l.Front.Number != 10 {
+		t.Fatalf("queued fixer behind unqueued fixer: front = %+v, want #10", l.Front)
+	}
+
+	// 5. When no PR is queued yet, canonical order still applies among unqueued moving PRs.
+	exec(`UPDATE pull_requests SET queued_at = NULL WHERE id IN (?, ?)`, pr7.ID, pr10.ID)
+	be.s.baseRed.Clear()
+	_, l = doctor()
+	if l.Front == nil || l.Front.Number != 8 {
+		t.Fatalf("all unqueued with ci-urgent: front = %+v, want #8", l.Front)
+	}
+
+	// 6. A DB error reading branch_activity degrades gracefully to lineSort(candidates, 0)
+	// rather than dropping lines from CIDoctor or aborting collectMergeLineStatuses.
+	exec(`ALTER TABLE branch_activity RENAME TO branch_activity_away`)
+	t.Cleanup(func() {
+		_, _ = be.s.db.W.ExecContext(be.ctx, `ALTER TABLE branch_activity_away RENAME TO branch_activity`)
+	})
+	_, l = doctor()
+	if l.Front == nil || l.Front.Number != 8 {
+		t.Fatalf("branch_activity error fallback: front = %+v, want ci-urgent #8", l.Front)
+	}
+	if _, _, pErr, fErr := be.s.collectMergeLineStatuses(be.ctx, be.p.ID, now, true); pErr != nil || fErr != nil {
+		t.Fatalf("collectMergeLineStatuses on branch_activity error: projErr=%v fleetErr=%v", pErr, fErr)
+	}
+	exec(`ALTER TABLE branch_activity_away RENAME TO branch_activity`)
+}
+
+// WP-2867 / PR #923 c12108, audit #6491.1, #6491.2:
+// doctorCIWork / linePosition falls back to lineAhead when a moving PR is
+// absent from a non-nil l.positions map (e.g. started moving after doctorLine),
+// returns 0 for non-moving PRs (needs_person/resting/unwatched), keeps mapped
+// and unmapped lines independent on synthetic CIDoctor structs, and scopes
+// lookups by each line's ForgeID + Base rather than repo name alone.
+func TestDoctorCIWorkLinePositionFallbackAndLineScoping(t *testing.T) {
+	be, pr7 := armedBabysit(t)
+	be.s.Wait()
+	now := be.clockNow()
+	ms := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := be.s.db.W.ExecContext(be.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	openArmedOn := func(num int, title, base, sha string, armedAgo time.Duration, state string) *PullRequest {
+		t.Helper()
+		p := bsPR
+		p.Number, p.Title, p.HeadRef, p.BaseRef, p.HeadSHA = num, title, "br-"+strings.Repeat("y", num), base, sha
+		p.State = "draft"
+		be.pullHook("opened", p)
+		be.s.Wait()
+		pr := be.pr(num)
+		exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = ?, armed_by = ?, armed_style = 'merge', queued_at = ? WHERE id = ?`,
+			ms(-armedAgo), be.admin.User.ID, ms(-armedAgo), pr.ID)
+		be.start(pr)
+		be.s.Wait()
+		exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = ?, queued_at = ? WHERE id = ?`,
+			ms(-armedAgo), ms(-armedAgo), pr.ID)
+		exec(`UPDATE babysits SET state = ?, wait = 'waiting', created_at = ?, wait_at = ? WHERE pr_id = ? AND ended_at IS NULL`,
+			state, ms(-armedAgo), ms(-armedAgo), pr.ID)
+		return pr
+	}
+
+	// #7 on main (watching, oldest); #8 on main (watching, omitted from l.positions);
+	// #9 on main (needs_person, non-moving); #10 on release (watching, unmapped line).
+	exec(`UPDATE pull_requests SET title = 'Fix CI runner queue', state = 'draft', wip_auto = 1, armed_at = ?, queued_at = ? WHERE id = ?`,
+		ms(-3*time.Hour), ms(-3*time.Hour), pr7.ID)
+	exec(`UPDATE babysits SET state = 'watching', wait = 'waiting', created_at = ?, wait_at = ? WHERE pr_id = ? AND ended_at IS NULL`,
+		ms(-3*time.Hour), ms(-3*time.Hour), pr7.ID)
+	openArmedOn(8, "Fix CI merge line order", "main", "8888888aaaa", 2*time.Hour, BabysitWatching)
+	openArmedOn(9, "Fix CI workflow lint", "main", "9999999aaaa", time.Hour, BabysitNeedsPerson)
+	openArmedOn(10, "Fix CI release pipeline", "release", "1010101aaaa", 30*time.Minute, BabysitWatching)
+
+	// Second forge with the same owner/repo ("me/app") and PR #7 on main to verify ForgeID scoping.
+	f2, err := be.s.CreateForge(be.ctx, be.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("f2"), BaseURL: ptr("https://git2.example.com"), Token: ptr("t2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2PR := ForgePR{
+		Number:  7,
+		Title:   "Fix CI mirror runner",
+		Author:  "sam",
+		URL:     "https://git2.example.com/me/app/pulls/7",
+		HeadRef: "mirror-7",
+		HeadSHA: "fffffff1111",
+		BaseRef: "main",
+		State:   "draft",
+	}
+	f2Rec, err := be.s.recordPR(be.ctx, f2, pr7.Repo, &f2PR, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE pull_requests SET title = 'Fix CI mirror runner', outside = 0, state = 'draft', wip_auto = 1, armed_at = ?, armed_by = ?, armed_style = 'merge', queued_at = ? WHERE id = ?`,
+		ms(-10*time.Minute), be.admin.User.ID, ms(-10*time.Minute), f2Rec.ID)
+	exec(`INSERT INTO babysits(pr_id, owner_id, state, wait, head_sha, created_at, wait_at, updated_at) VALUES (?, ?, ?, 'waiting', 'fffffff1111', ?, ?, ?)`,
+		f2Rec.ID, be.admin.User.ID, BabysitWatching, ms(-10*time.Minute), ms(-10*time.Minute), now.UnixMilli())
+
+	d := &CIDoctor{
+		Lines: []CILine{
+			{
+				ForgeID:   pr7.ForgeID,
+				Repo:      pr7.Repo,
+				Base:      "main",
+				Armed:     3,
+				Front:     &CILinePR{Number: 7},
+				positions: map[int]int{7: 1}, // #8 intentionally absent to exercise moving fallback; #9 is non-moving
+			},
+			{
+				ForgeID:   pr7.ForgeID,
+				Repo:      pr7.Repo,
+				Base:      "release",
+				Armed:     1,
+				Front:     &CILinePR{Number: 10},
+				positions: nil, // mixed synthetic struct: unmapped line alongside mapped line for same repo
+			},
+			{
+				ForgeID:   f2.ID,
+				Repo:      pr7.Repo,
+				Base:      "main",
+				Armed:     1,
+				positions: map[int]int{7: 4}, // distinct position on forge 2 for same repo + PR number
+			},
+		},
+	}
+	if err := be.s.doctorCIWork(be.ctx, be.admin, d, now); err != nil {
+		t.Fatalf("doctorCIWork: %v", err)
+	}
+	posByURL := map[string]int{}
+	for _, w := range d.CIWork {
+		posByURL[w.URL] = w.Position
+	}
+	if got := posByURL[pr7.URL]; got != 1 {
+		t.Errorf("forge1 #7 position = %d, want 1", got)
+	}
+	if got := posByURL[be.pr(8).URL]; got != 2 {
+		t.Errorf("forge1 #8 (moving, absent from positions) position = %d, want 2", got)
+	}
+	if got := posByURL[be.pr(9).URL]; got != 0 {
+		t.Errorf("forge1 #9 (needs_person) position = %d, want 0", got)
+	}
+	if got := posByURL[be.pr(10).URL]; got != 1 {
+		t.Errorf("forge1 #10 (unmapped release line) position = %d, want 1", got)
+	}
+	if got := posByURL["https://git2.example.com/me/app/pulls/7"]; got != 4 {
+		t.Errorf("forge2 #7 position = %d, want 4 (must not collide with forge1)", got)
+	}
+}
