@@ -1988,8 +1988,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if run.Model != "antigravity/gemini-4-neon" || run.RunnerJobID == nil {
-			t.Fatalf("initial run = model %q job %v, want antigravity/gemini-4-neon", run.Model, run.RunnerJobID)
+		if run.Model != "antigravity/gemini-4-neon:high" || run.RunnerJobID == nil {
+			t.Fatalf("initial run = model %q job %v, want antigravity/gemini-4-neon:high", run.Model, run.RunnerJobID)
 		}
 		firstJobID := *run.RunnerJobID
 
@@ -2005,8 +2005,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus" || mid.RunnerJobID == nil || *mid.RunnerJobID == firstJobID {
-			t.Fatalf("expected fallback retry on claude/opus, got status=%q model=%q job=%v", mid.Status, mid.Model, mid.RunnerJobID)
+		if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus:high" || mid.RunnerJobID == nil || *mid.RunnerJobID == firstJobID {
+			t.Fatalf("expected fallback retry on claude/opus:high, got status=%q model=%q job=%v", mid.Status, mid.Model, mid.RunnerJobID)
 		}
 
 		work2 := ae.rpoll(ae.admin, agBox)
@@ -2028,8 +2028,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if final.Status != periodicreview.StatusDone || final.Model != "claude/opus" || final.FindingsCount != 0 {
-			t.Fatalf("final = status=%q model=%q findings=%d, want done on claude/opus with 0 findings", final.Status, final.Model, final.FindingsCount)
+		if final.Status != periodicreview.StatusDone || final.Model != "claude/opus:high" || final.FindingsCount != 0 {
+			t.Fatalf("final = status=%q model=%q findings=%d, want done on claude/opus:high with 0 findings", final.Status, final.Model, final.FindingsCount)
 		}
 	})
 
@@ -2066,8 +2066,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus" {
-			t.Fatalf("expected fallback to claude/opus, got status=%q model=%q", mid.Status, mid.Model)
+		if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus:high" {
+			t.Fatalf("expected fallback to claude/opus:high, got status=%q model=%q", mid.Status, mid.Model)
 		}
 
 		work2 := ae.rpoll(ae.admin, agBox)
@@ -2075,6 +2075,21 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 			t.Fatal("expected fallback job")
 		}
 		ae.finish(work2.Job.ID, "done", map[string]any{"answer": "Still not JSON"}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		mid2, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mid2.Status != periodicreview.StatusRunning || !strings.HasPrefix(mid2.Model, "antigravity/") || mid2.RunnerJobID == nil {
+			t.Fatalf("expected safety fallback to antigravity sonnet, got status=%q model=%q job=%v", mid2.Status, mid2.Model, mid2.RunnerJobID)
+		}
+
+		work3 := ae.rpoll(ae.admin, agBox)
+		if work3.Job == nil || work3.Job.ID != *mid2.RunnerJobID {
+			t.Fatalf("expected safety fallback job %d, got %+v", *mid2.RunnerJobID, work3.Job)
+		}
+		ae.finish(work3.Job.ID, "done", map[string]any{"answer": "Still not JSON on safety"}, "")
 		ae.s.CheckPeriodicReviews(ae.ctx)
 
 		final, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
@@ -2085,8 +2100,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 			t.Fatalf("expected fail-closed output_format after exhausting fallbacks, got status=%q findings=%d report=%+v", final.Status, final.FindingsCount, final.Report)
 		}
 		_, attempts := ae.s.periodicRunTriedModels(ae.ctx, periodicReviewSource, run.ID)
-		if attempts != 2 {
-			t.Errorf("attempts = %d, want 2 (primary + 1 fallback, no loop)", attempts)
+		if attempts != 3 {
+			t.Errorf("attempts = %d, want 3 (primary + configured fallback + safety fallback, no loop)", attempts)
 		}
 	})
 
@@ -2143,8 +2158,16 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 			t.Fatalf("expected verifying run, got %+v err=%v", verifying, err)
 		}
 		verifyJob := ae.take()
-		// Verifier finishes done with empty output -> must trigger gateway fallback verify.
+		// Verifier finishes done with empty output -> must trigger confinable runner fallback (opencode) first.
 		ae.finish(verifyJob.ID, "done", map[string]any{"answer": ""}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		verifyJob2 := ae.take()
+		if in := agentJobOf(t, verifyJob2); in.CLI != "opencode" {
+			t.Fatalf("fallback verifier CLI = %q, want opencode", in.CLI)
+		}
+		// Fallback runner verifier also finishes done with empty output -> must fall back to LLM gateway.
+		ae.finish(verifyJob2.ID, "done", map[string]any{"answer": ""}, "")
 		ae.s.CheckPeriodicReviews(ae.ctx)
 
 		final, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
@@ -2198,8 +2221,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 		if fakeLLM.calls != 1 {
 			t.Fatalf("gateway fallback calls = %d, want 1", fakeLLM.calls)
 		}
-		if final.Status != periodicreview.StatusDone || final.Model != "claude/opus" {
-			t.Fatalf("final = status=%q model=%q, want done on claude/opus", final.Status, final.Model)
+		if final.Status != periodicreview.StatusDone || final.Model != "claude/opus:high" {
+			t.Fatalf("final = status=%q model=%q, want done on claude/opus:high", final.Status, final.Model)
 		}
 		if final.RunnerJobID == nil || *final.RunnerJobID != claim.ID {
 			t.Fatalf("final RunnerJobID = %v, want restored job %d", final.RunnerJobID, claim.ID)
@@ -2234,8 +2257,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 				ae.s.LLM = nil
 
 				dualBox := ae.runner(ae.admin, "dual-verify-box", func(r *RunnerRegistration) {
-					r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}}
-					r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+					r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}, {Name: "opencode"}}
+					r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported, FeatureOpenLLMs}
 				})
 
 				cfg := periodicreview.DefaultConfig()
@@ -2285,7 +2308,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 				ae.finish(v1.Job.ID, tc.state, tc.result, tc.errMsg)
 				ae.s.CheckPeriodicReviews(ae.ctx)
 
-				// Must fall back to an alternate runner model (Antigravity) even though claude/haiku is not quota-blocked.
+				// Must fall back to a confinable alternate runner model (opencode, skipping unconfined antigravity)
+				// even though claude/haiku is not quota-blocked.
 				mid, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
 				if err != nil {
 					t.Fatal(err)
@@ -2297,11 +2321,11 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 				if v2.Job == nil || v2.Job.ID != *mid.VerifyJobID {
 					t.Fatalf("expected fallback verifier job %d, got %+v", *mid.VerifyJobID, v2.Job)
 				}
-				if in := agentJobOf(t, v2.Job); in.CLI != "antigravity" {
-					t.Fatalf("fallback verifier CLI = %q, want antigravity", in.CLI)
+				if in := agentJobOf(t, v2.Job); in.CLI != "opencode" {
+					t.Fatalf("fallback verifier CLI = %q, want opencode", in.CLI)
 				}
 				ae.finish(v2.Job.ID, "done", map[string]any{
-					"answer": "Verified on Antigravity.",
+					"answer": "Verified on opencode.",
 					"structured": map[string]any{
 						"summary":     "All checks verified.",
 						"checks":      []map[string]any{{"check_id": "single_check", "status": "verified", "evidence": "Covered."}},
@@ -2357,7 +2381,7 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 			t.Fatal(err)
 		}
 		origID := claim.ID
-		rec.Model = "claude/opus"
+		rec.Model = "claude/opus:high"
 		rec.RunnerJobID = &origID
 		ae.s.failPeriodicReviewRun(ae.ctx, rec, ae.admin.ID(), "claude ended without an answer")
 
@@ -2365,8 +2389,8 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if final.Status != periodicreview.StatusFailed || final.Model != "claude/opus" {
-			t.Fatalf("final = status=%q model=%q, want failed on claude/opus", final.Status, final.Model)
+		if final.Status != periodicreview.StatusFailed || final.Model != "claude/opus:high" {
+			t.Fatalf("final = status=%q model=%q, want failed on claude/opus:high", final.Status, final.Model)
 		}
 		if final.RunnerJobID == nil || *final.RunnerJobID != claim.ID {
 			t.Fatalf("final RunnerJobID = %v, want %d", final.RunnerJobID, claim.ID)
