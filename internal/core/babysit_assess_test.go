@@ -148,7 +148,7 @@ func TestClosingLines(t *testing.T) {
 }
 
 func TestClosingLinesAndAskAboutParkPreserveLongQuestionBeyond500Chars(t *testing.T) {
-	// Reproduces ULINF:R-220: an assessor Question longer than 500 characters
+	// Reproduces WP-2857: an assessor Question longer than 500 characters
 	// containing release URL and SHA256 verification details must NOT be
 	// silently truncated at 500 chars.
 	longQuestion := "Please verify the upstream rclone v1.73.1 release checksums from https://downloads.rclone.org/v1.73.1/SHA256SUMS " +
@@ -240,7 +240,7 @@ func TestClosingLinesAndAskAboutParkPreserveLongQuestionBeyond500Chars(t *testin
 	// Title to maxRequestTitle so splitTitle never pushes Body over 40KB and
 	// silently drops the park request.
 	longRepoPR := *pr
-	longRepoPR.Repo = "homelab-organization-with-a-very-long-name/infrastructure-deployment-repository-extra"
+	longRepoPR.Repo = "example-organization-with-a-very-long-name/infrastructure-deployment-repository-extra"
 	hugeBecause := strings.Repeat("egress-policy-explanation ", 1600) // ~41.6KB
 	be.s.askAboutPark(be.ctx, b, &longRepoPR, &BabysitRound{N: 3, Question: q4k, Because: hugeBecause}, q4k)
 	page3, err := be.s.ListRequests(be.ctx, be.admin, RequestQuery{State: RequestOpen})

@@ -414,10 +414,10 @@ func TestPromptContextGuidanceReferencedIssuesPRsAndBranchFallback(t *testing.T)
 		Kind:           "question",
 		Title:          longTitle,
 		Body:           "Should we close WP-1401 or retarget it based on WP-1400?",
-		Repo:           "Jess/waypoint",
+		Repo:           "acme/waypoint",
 		Branch:         "worktree-wp-1400",
 		SessionTitle:   "Run meter experiment",
-		InspectedRepo:  "Jess/waypoint",
+		InspectedRepo:  "acme/waypoint",
 		InspectedRef:   "main",
 		BranchFallback: true,
 		ReferencedIssues: []ReferencedIssue{
@@ -438,7 +438,7 @@ func TestPromptContextGuidanceReferencedIssuesPRsAndBranchFallback(t *testing.T)
 		},
 		PullRequests: []PullRequestContext{
 			{
-				Repo:    "Jess/waypoint",
+				Repo:    "acme/waypoint",
 				Number:  886,
 				Title:   "Add run_meter command",
 				State:   "open",
@@ -452,14 +452,14 @@ func TestPromptContextGuidanceReferencedIssuesPRsAndBranchFallback(t *testing.T)
 	}
 	for _, want := range []string{
 		"Session title:\n<untrusted>\nRun meter experiment\n</untrusted>",
-		"- Inspected repo ref: Jess/waypoint @ main (fallback: branch worktree-wp-1400 is not pushed to the forge)",
+		"- Inspected repo ref: acme/waypoint @ main (fallback: branch worktree-wp-1400 is not pushed to the forge)",
 		longTitle,
 		"Referenced issues (from Waypoint tracker):",
 		"- WP-1400 [To Do]: Cost meter for expensive main threads",
 		"Implemented cmd/wp/run_meter.go on branch worktree-wp-1400.",
 		"- WP-1401 [To Do]: Offer worker handoff for large review fixes",
 		"Related pull requests:",
-		"- Jess/waypoint#886 [open] Add run_meter command (worktree-wp-1400 -> main)",
+		"- acme/waypoint#886 [open] Add run_meter command (worktree-wp-1400 -> main)",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("BuildPrompt missing %q:\n%s", want, prompt)
