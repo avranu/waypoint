@@ -34,6 +34,10 @@ const (
 // headroom when the policy doesn't say, so concurrent callers spread out.
 const DefaultInFlightPenalty = 5.0
 
+// MaxResolveCount caps ResolveInput.Count so callers cannot request absurdly
+// large result slices.
+const MaxResolveCount = 16
+
 // The CLIs and provider instances the default policy names.
 const (
 	cliClaude      = "claude"
@@ -43,13 +47,24 @@ const (
 	providerClaude = "claudeAgent"
 )
 
-// The quota pools the default policy names. "" is unmetered.
+// The quota pools the default policy names. "" and PoolOpenCodeGo are unmetered
+// (no Waypoint quota meter, though in-flight counts and backoffs still apply).
 const (
 	poolClaude            = "claude"
 	poolAntigravityGemini = "antigravity:gemini"
 	poolAntigravity3P     = "antigravity:3p"
 	poolCursor            = "cursor"
+	PoolOpenCodeGo        = "opencode-go"
 )
+
+// IsUnmeteredPool reports whether pool has no Waypoint quota meter ("" for
+// OpenLLMs/unpooled routes, or "opencode-go" for flat-rate OpenCode Go).
+// Unmetered pools never degrade to QuotaUnknown; their in-flight counts and
+// explicit holds/backoffs are still honored.
+func IsUnmeteredPool(pool string) bool {
+	p := normalize(pool)
+	return p == "" || p == PoolOpenCodeGo
+}
 
 const (
 	familyClaude   = "claude"
@@ -86,6 +101,8 @@ type ModelEntry struct {
 	Surfaces           []string `json:"surfaces,omitempty"`
 	Confinable         bool     `json:"confinable"`
 	Roles              []string `json:"roles,omitempty"`
+	GatewayWeakest     string   `json:"gateway_weakest,omitempty"`
+	GatewayPaid        string   `json:"gateway_paid,omitempty"`
 }
 
 // ModelCatalog lists discovered models.
@@ -118,11 +135,19 @@ type CandidateSpec struct {
 	DisplayName        string   `json:"display_name,omitempty"`
 	Surfaces           []string `json:"surfaces,omitempty"`
 	Confinable         *bool    `json:"confinable,omitempty"`
+	GatewayWeakest     string   `json:"gateway_weakest,omitempty"`
+	GatewayPaid        string   `json:"gateway_paid,omitempty"`
 }
 
-// RoleConfig is a role's candidates, in order of preference.
+// RoleConfig is a role's candidates, in order of preference, along with optional
+// routing metadata inherited by its candidates.
 type RoleConfig struct {
-	Candidates []CandidateSpec `json:"candidates"`
+	Candidates      []CandidateSpec `json:"candidates"`
+	Purpose         string          `json:"purpose,omitempty"`
+	Weakest         string          `json:"weakest,omitempty"`
+	Effort          string          `json:"effort,omitempty"`
+	GatewayPaid     string          `json:"gateway_paid,omitempty"`
+	PreferUnmetered bool            `json:"prefer_unmetered,omitempty"`
 }
 
 // Policy is the editable configuration of the selector. A missing (nil) field
@@ -204,19 +229,24 @@ func defaultReasoners() []CandidateSpec {
 }
 
 // NormalizePolicy fills what p leaves out from DefaultPolicy: nil lists, absent
-// roles and a zero penalty. Empty lists are kept. p is not changed.
+// built-in roles and a zero penalty. Empty lists and custom roles are kept.
+// p is not changed.
 func NormalizePolicy(p Policy) Policy {
 	def := DefaultPolicy()
 	if p.Version == 0 {
 		p.Version = def.Version
 	}
-	merged := make(map[string]RoleConfig, len(def.Roles))
+	merged := make(map[string]RoleConfig, max(len(def.Roles), len(p.Roles)))
 	for role, cfg := range p.Roles {
 		merged[role] = cfg
 	}
 	for role, cfg := range def.Roles {
-		if merged[role].Candidates == nil {
+		cur, exists := merged[role]
+		if !exists {
 			merged[role] = cfg
+		} else if cur.Candidates == nil {
+			cur.Candidates = cfg.Candidates
+			merged[role] = cur
 		}
 	}
 	p.Roles = merged
@@ -230,6 +260,72 @@ func NormalizePolicy(p Policy) Policy {
 		p.InFlightPenalty = def.InFlightPenalty
 	}
 	return p
+}
+
+// IsValidRoleSlug reports whether name is a valid role or purpose slug
+// (lowercase ASCII letter/digit start, followed by up to 47 letters, digits,
+// hyphens, or underscores).
+func IsValidRoleSlug(name string) bool {
+	if len(name) == 0 || len(name) > 48 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidWeakestName reports whether name matches OpenLLMs' gateway_weakest
+// model-name rule (ASCII alphanumeric start, up to 100 safe identifier chars).
+func IsValidWeakestName(name string) bool {
+	if len(name) == 0 || len(name) > 100 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if isAlphaNum {
+			continue
+		}
+		switch c {
+		case '.', '_', ':', '/', '@', '+', ' ', '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validGatewayPaid(v string) bool {
+	switch normalize(v) {
+	case "", "never", "fallback":
+		return true
+	default:
+		return false
+	}
+}
+
+func validEffort(v string) bool {
+	if strings.TrimSpace(v) == "" {
+		return true
+	}
+	return slices.Contains(strength.Efforts, normalize(v))
 }
 
 // ValidatePolicy refuses a policy that could not mean what it says. Its errors
@@ -247,12 +343,33 @@ func ValidatePolicy(p Policy) error {
 		}
 	}
 	for role, cfg := range p.Roles {
-		if !slices.Contains(roles, role) {
-			return kernel.Invalid("unknown role %q: use one of %s", role, strings.Join(roles, ", "))
+		if !IsValidRoleSlug(role) {
+			return kernel.Invalid("invalid role %q: use lowercase letters, digits, hyphens or underscores (max 48 chars)", role)
+		}
+		if cfg.Purpose != "" && !IsValidRoleSlug(cfg.Purpose) {
+			return kernel.Invalid("role %s has invalid purpose %q", role, cfg.Purpose)
+		}
+		if cfg.Weakest != "" && !IsValidWeakestName(strings.TrimSpace(cfg.Weakest)) {
+			return kernel.Invalid("role %s has invalid weakest model %q", role, cfg.Weakest)
+		}
+		if !validEffort(cfg.Effort) {
+			return kernel.Invalid("role %s has unknown effort %q: use one of %s", role, cfg.Effort, strings.Join(strength.Efforts, ", "))
+		}
+		if !validGatewayPaid(cfg.GatewayPaid) {
+			return kernel.Invalid("role %s has unknown gateway_paid %q: use never or fallback", role, cfg.GatewayPaid)
 		}
 		for i, c := range cfg.Candidates {
 			if strings.TrimSpace(c.CLI) == "" || strings.TrimSpace(c.Model) == "" {
 				return kernel.Invalid("role %s candidate %d needs a cli and a model", role, i+1)
+			}
+			if !validEffort(c.Effort) {
+				return kernel.Invalid("role %s candidate %d has unknown effort %q: use one of %s", role, i+1, c.Effort, strings.Join(strength.Efforts, ", "))
+			}
+			if c.GatewayWeakest != "" && !IsValidWeakestName(strings.TrimSpace(c.GatewayWeakest)) {
+				return kernel.Invalid("role %s candidate %d has invalid gateway_weakest %q", role, i+1, c.GatewayWeakest)
+			}
+			if !validGatewayPaid(c.GatewayPaid) {
+				return kernel.Invalid("role %s candidate %d has unknown gateway_paid %q: use never or fallback", role, i+1, c.GatewayPaid)
 			}
 			for _, s := range c.Surfaces {
 				if s != SurfaceCLI && s != SurfaceT3 {
@@ -315,18 +432,23 @@ func matchKeys(e ModelEntry) []string {
 	return slices.DeleteFunc(keys, func(k string) bool { return k == "" })
 }
 
-// DefaultPool returns the canonical quota pool for a known metered CLI/provider
-// and model, or "" for unmetered CLIs (such as opencode or codex) or when an
-// antigravity model is empty (antigravity splits between gemini and 3p by model).
+// DefaultPool returns the canonical quota pool for a known CLI/provider and
+// model, PoolOpenCodeGo for opencode-go/* models, or "" for unpooled/OpenLLMs
+// routes or when an antigravity model is empty (antigravity splits between
+// gemini and 3p by model).
 func DefaultPool(cli, provider, model string) string {
 	c, p := normalize(cli), normalize(provider)
+	m := normalize(model)
 	switch {
 	case c == cliClaude || p == normalize(providerClaude):
 		return poolClaude
 	case c == cliCursor || p == cliCursor:
 		return poolCursor
+	case c == cliOpenCode || p == cliOpenCode || p == PoolOpenCodeGo:
+		if p == PoolOpenCodeGo || strings.HasPrefix(m, PoolOpenCodeGo+"/") {
+			return PoolOpenCodeGo
+		}
 	case c == cliAntigravity || p == cliAntigravity:
-		m := normalize(model)
 		if m == "" {
 			return ""
 		}

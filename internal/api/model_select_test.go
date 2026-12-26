@@ -97,8 +97,33 @@ func TestModelSelectHTTP(t *testing.T) {
 	if code := admin.json("GET", "/api/v1/model-select/resolve?role=scout", nil, &res); code != 200 || len(res.Candidates) != 1 || res.Candidates[0].Model != "haiku" {
 		t.Fatalf("resolve after PUT = %d %+v", code, res)
 	}
-	if code, b := admin.do("PUT", "/api/v1/admin/model-select/policy", `{"roles":{"janitor":{"candidates":[]}}}`); code != 400 {
+	if code, b := admin.do("PUT", "/api/v1/admin/model-select/policy", `{"roles":{"Bad Role!":{"candidates":[]}}}`); code != 400 {
 		t.Errorf("bad policy = %d %s, want 400", code, b)
+	}
+	// Custom valid role saves and resolves via HTTP, with count & distinct_families.
+	pol.Roles["reviewer"] = core.ModelSelectRoleConfig{
+		Purpose: "review", Weakest: "sonnet", Effort: "high", GatewayPaid: "fallback",
+		Candidates: []core.ModelSelectCandidateSpec{
+			{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "sonnet", Pool: "claude"},
+			{CLI: "antigravity", Model: "claude-sonnet-5-5-high", Pool: "antigravity:3p"},
+			{CLI: "opencode", Model: "openllms/review"},
+		},
+	}
+	if code := admin.json("PUT", "/api/v1/admin/model-select/policy", pol, &saved); code != 200 || len(saved.Roles["reviewer"].Candidates) != 3 {
+		t.Fatalf("PUT custom role = %d %+v", code, saved)
+	}
+	var revRes core.ModelSelectResult
+	if code := admin.json("GET", "/api/v1/model-select/resolve?role=reviewer&count=3&distinct_families=true", nil, &revRes); code != 200 || len(revRes.Candidates) != 2 {
+		t.Fatalf("resolve custom role distinct = %d %+v", code, revRes)
+	}
+	if revRes.Candidates[0].GatewayWeakest != "sonnet" || revRes.Candidates[0].GatewayPaid != "fallback" {
+		// OpenLLMs unmetered fallback leads when no metered readings exist.
+		t.Errorf("expected openllms/review with inherited gateway bar first, got %+v", revRes.Candidates)
+	}
+	for _, q := range []string{"role=scout&count=abc", "role=scout&count=-1", "role=scout&distinct_families=maybe"} {
+		if code, b := admin.do("GET", "/api/v1/model-select/resolve?"+q, nil); code != 400 {
+			t.Errorf("resolve?%s = %d %s, want 400", q, code, b)
+		}
 	}
 	if code := admin.json("PUT", "/api/v1/admin/model-select/policy", map[string]any{"reset": true}, &saved); code != 200 || len(saved.Roles["scout"].Candidates) < 2 {
 		t.Fatalf("reset = %d %+v", code, saved)

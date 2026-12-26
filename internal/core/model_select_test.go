@@ -289,7 +289,7 @@ func TestModelSelectPolicyStorage(t *testing.T) {
 
 	// Policies that couldn't mean what they say are refused and change nothing.
 	bad := []ModelSelectPolicyUpdate{
-		{ModelSelectPolicy: ModelSelectPolicy{Roles: map[string]ModelSelectRoleConfig{"janitor": {}}}},
+		{ModelSelectPolicy: ModelSelectPolicy{Roles: map[string]ModelSelectRoleConfig{"Bad Role!": {}}}},
 		{ModelSelectPolicy: ModelSelectPolicy{Roles: map[string]ModelSelectRoleConfig{"scout": {Candidates: []ModelSelectCandidateSpec{{CLI: "claude"}}}}}},
 		{ModelSelectPolicy: ModelSelectPolicy{Exclusions: []ModelSelectExclusionRule{{Pattern: " "}}}},
 		{ModelSelectPolicy: ModelSelectPolicy{InFlightPenalty: -1}},
@@ -700,4 +700,65 @@ func TestModelSelectResolvesProjectFromRepo(t *testing.T) {
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/app"}), msClaude, ms3P, msHelium)
 	// Unknown repo silently falls back to user limits.
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/unknown"}), msClaude, ms3P, msHelium)
+}
+
+func TestModelSelectOpenCodeGoUnmeteredAndInFlight(t *testing.T) {
+	e := newEnv(t)
+	now := e.clockNow()
+	// Metered pools have stale/missing meters (QuotaUnknown), while opencode-go
+	// is unmetered and must never degrade to QuotaUnknown.
+	pol := ModelSelectPolicyUpdate{ModelSelectPolicy: ModelSelectPolicy{
+		Roles: map[string]ModelSelectRoleConfig{
+			"fast": {
+				PreferUnmetered: true,
+				Purpose:         "extract",
+				Weakest:         "haiku",
+				GatewayPaid:     "never",
+				Candidates: []ModelSelectCandidateSpec{
+					{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "haiku"},
+					{CLI: "opencode", Model: "opencode-go/deepseek-v4.1-flash"},
+					{CLI: "opencode", Model: "openllms/free"},
+				},
+			},
+		},
+	}}
+	if _, err := e.s.SetModelSelectPolicy(e.ctx, e.admin, pol); err != nil {
+		t.Fatal(err)
+	}
+	e.seedWeek(QuotaPoolClaude, 10, 50, now)
+	// With PreferUnmetered=true, opencode-go beats behind-pace Claude.
+	res := e.routeResult(ModelSelectRequest{Role: "fast"})
+	wantRoute(t, e.route(ModelSelectRequest{Role: "fast"}),
+		"opencode/opencode-go/deepseek-v4.1-flash", "opencode/openllms/free", "claude/haiku")
+	if res.Candidates[1].GatewayWeakest != "haiku" || res.Candidates[1].GatewayPaid != "never" {
+		t.Errorf("openllms/free inherited bar = %+v", res.Candidates[1])
+	}
+
+	// Recording a working opencode-go session shifts in-flight preference to
+	// openllms/free ahead of the busy opencode-go pool.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, state, started_at, last_seen_at)
+		VALUES (?, 'box', 'sess-ocgo', 'opencode', 'opencode', 'opencode-go/deepseek-v4.1-flash', 'working', ?, ?)`,
+		e.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, e.route(ModelSelectRequest{Role: "fast"}),
+		"opencode/openllms/free", "opencode/opencode-go/deepseek-v4.1-flash", "claude/haiku")
+
+	// Also verify inferInFlightPool handles t3/*, opencode-go/*, and keeps
+	// empty-model antigravity sessions unmapped (antigravity spans gemini & 3p).
+	if got := inferInFlightPool("t3", "t3/claudeAgent/claude-sonnet-5-6"); got != QuotaPoolClaude {
+		t.Errorf("inferInFlightPool(t3 claude) = %q, want %q", got, QuotaPoolClaude)
+	}
+	if got := inferInFlightPool("antigravity", ""); got != "" {
+		t.Errorf("inferInFlightPool(antigravity empty) = %q, want empty", got)
+	}
+	if got := inferInFlightPool("opencode", "opencode-go/muse-ember-1.1"); got != "opencode-go" {
+		t.Errorf("inferInFlightPool(opencode-go) = %q, want opencode-go", got)
+	}
+
+	// DistinctFamilies + Count through ResolveModelSelect.
+	distinct := e.routeResult(ModelSelectRequest{Role: "worker", Count: 3, DistinctFamilies: true})
+	if len(distinct.Candidates) != 2 {
+		t.Fatalf("worker distinct_families (only claude + gemini exist) = %+v, want 2", distinct.Candidates)
+	}
 }

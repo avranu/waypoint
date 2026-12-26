@@ -1885,3 +1885,75 @@ func TestScoutLocalReadyExcludesSignedOutClaude(t *testing.T) {
 	}
 	_ = e
 }
+
+// routeScout preserves Effort, GatewayWeakest, and GatewayPaid from the server
+// and cliScoutRunner forwards them through buildDriver (WP-2871).
+func TestScoutAutoRoutePreservesEffortAndGatewayBar(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/model-select/resolve" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(scoutRouteResponse{
+			Role:    "scout",
+			Surface: "cli",
+			Candidates: []scoutRouteCandidate{
+				{CLI: "claude", Model: "haiku", Effort: "high", Pool: "claude", Family: "claude"},
+				{CLI: "opencode", Model: "openllms/free", Pool: "", Family: "openllms", GatewayWeakest: "haiku", GatewayPaid: "never"},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+
+	origReady := scoutLocalReadyFn
+	scoutLocalReadyFn = func(_ context.Context, _ scout.ModelSpec, _ bool) bool { return true }
+	t.Cleanup(func() { scoutLocalReadyFn = origReady })
+
+	c := &cli{}
+	prim, fb, err := c.routeScout(context.Background(), true)
+	if err != nil {
+		t.Fatalf("routeScout: %v", err)
+	}
+	if prim.Canonical() != "claude/haiku" || prim.Effort != "high" {
+		t.Fatalf("primary = %+v, want claude/haiku effort=high", prim)
+	}
+	if fb == nil || fb.Canonical() != "opencode/openllms/free" || fb.GatewayWeakest != "haiku" || fb.GatewayPaid != "never" {
+		t.Fatalf("fallback = %+v, want opencode/openllms/free weakest=haiku paid=never", fb)
+	}
+
+	// Verify cliScoutRunner forwards Effort to claude via buildDriver and rejects cursor.
+	binDir := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "claude-args.txt")
+	fakeClaude := filepath.Join(binDir, "claude")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\necho '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{}\",\"session_id\":\"s1\"}'\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	runner := newCLIScoutRunner(c, true)
+	_, _ = runner.Run(context.Background(), scout.WorkerRequest{
+		Model:   prim,
+		Prompt:  "check",
+		WorkDir: e.repo,
+	})
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read captured claude args: %v", err)
+	}
+	if !strings.Contains(string(rawArgs), "--effort\nhigh") {
+		t.Errorf("claude args missing --effort high:\n%s", rawArgs)
+	}
+
+	resp, err := runner.Run(context.Background(), scout.WorkerRequest{
+		Model:   scout.ModelSpec{CLI: "cursor", Model: "grok-mini"},
+		Prompt:  "check",
+		WorkDir: e.repo,
+	})
+	if err == nil || !resp.NotStarted {
+		t.Errorf("cursor in scout runner = (%+v, %v), want NotStarted error", resp, err)
+	}
+}

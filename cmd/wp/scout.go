@@ -785,14 +785,17 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	}
 
 	job := agentJob{
-		CLI:          req.Model.CLI,
-		Model:        req.Model.Model,
-		Prompt:       req.Prompt,
-		ReadOnly:     true,
-		Permission:   "read",
-		JSONSchema:   req.SchemaJSON,
-		Confine:      r.confine,
-		MaxBudgetUSD: req.MaxBudgetUSD,
+		CLI:            req.Model.CLI,
+		Model:          req.Model.Model,
+		Effort:         req.Model.Effort,
+		Prompt:         req.Prompt,
+		ReadOnly:       true,
+		Permission:     "read",
+		JSONSchema:     req.SchemaJSON,
+		Confine:        r.confine,
+		MaxBudgetUSD:   req.MaxBudgetUSD,
+		GatewayWeakest: req.Model.GatewayWeakest,
+		GatewayPaid:    req.Model.GatewayPaid,
 	}
 
 	var schemaTmp string
@@ -807,23 +810,15 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		job.SchemaFile = schemaTmp
 	}
 
+	if req.Model.CLI == "cursor" {
+		// cursorDriver requires runner job<id>-* checkout naming (runner_drivers.go).
+		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("unsupported scout CLI %q", req.Model.CLI)
+	}
 	if r.confine && !confinedCLIs[req.Model.CLI] {
 		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", req.Model.CLI)
 	}
 
-	var drv *cliDriver
-	switch req.Model.CLI {
-	case "claude":
-		drv, err = claudeDriver(job, job.Prompt, req.WorkDir)
-	case "opencode":
-		drv, err = r.proc.opencodeDriver(ctx, job, job.Prompt, binPath, req.WorkDir)
-	case "antigravity":
-		drv, err = antigravityDriver(job, job.Prompt, req.WorkDir)
-	case "codex":
-		drv, err = codexDriver(job, job.Prompt, req.WorkDir)
-	default:
-		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("unsupported scout CLI %q", req.Model.CLI)
-	}
+	drv, err := r.proc.buildDriver(ctx, job, binPath, req.WorkDir)
 	if err != nil {
 		return scout.WorkerResponse{NotStarted: true}, err
 	}
@@ -1149,6 +1144,8 @@ type scoutRouteCandidate struct {
 	Effort             string `json:"effort,omitempty"`
 	Pool               string `json:"pool"`
 	Family             string `json:"family"`
+	GatewayWeakest     string `json:"gateway_weakest,omitempty"`
+	GatewayPaid        string `json:"gateway_paid,omitempty"`
 }
 
 type scoutRouteResponse struct {
@@ -1207,26 +1204,32 @@ func scoutLocalReady(ctx context.Context, m scout.ModelSpec, confine bool) bool 
 func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.ModelSpec, fallback *scout.ModelSpec, err error) {
 	var picked []scout.ModelSpec
 	// add takes the first usable model, then the first on another CLI.
-	add := func(specs ...string) {
-		for _, raw := range specs {
+	add := func(cands ...scoutRouteCandidate) {
+		for _, cand := range cands {
 			if len(picked) == 2 {
 				return
 			}
-			m, err := scout.ParseModelSpec(raw)
+			m, err := scout.ParseModelSpec(cand.CLI + "/" + cand.Model)
 			if err != nil || (len(picked) == 1 && picked[0].CLI == m.CLI) {
 				continue
 			}
+			m.Effort = cand.Effort
+			m.GatewayWeakest = cand.GatewayWeakest
+			m.GatewayPaid = cand.GatewayPaid
 			if scoutLocalReadyFn(ctx, m, confine) {
 				picked = append(picked, m)
 			}
 		}
 	}
-	specs, authoritative := c.scoutRouteCandidates(confine)
-	add(specs...)
+	cands, authoritative := c.scoutRouteCandidates(confine)
+	add(cands...)
 	if !authoritative {
 		// Only when no server is configured, or the server could not be reached
 		// with no fresh cache for this scope, fall back to local defaults.
-		add("opencode/"+scout.DefaultOpenLLMsDeepSeekModel, "claude/haiku")
+		add(
+			scoutRouteCandidate{CLI: "opencode", Model: scout.DefaultOpenLLMsDeepSeekModel},
+			scoutRouteCandidate{CLI: "claude", Model: "haiku"},
+		)
 	}
 	switch len(picked) {
 	case 0:
@@ -1245,7 +1248,7 @@ func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.Model
 // caching every valid JSON response — including an empty list when all pools
 // are held — keyed by server, auth token fingerprint, confinement, and local
 // scope. authoritative is true for both a live answer and a fresh cache hit.
-func (c *cli) scoutRouteCandidates(confine bool) (specs []string, authoritative bool) {
+func (c *cli) scoutRouteCandidates(confine bool) (cands []scoutRouteCandidate, authoritative bool) {
 	if c.server() == "" {
 		return nil, false
 	}
@@ -1272,10 +1275,7 @@ func (c *cli) scoutRouteCandidates(confine bool) (specs []string, authoritative 
 			authoritative = true
 		}
 	}
-	for _, cand := range resp.Candidates {
-		specs = append(specs, cand.CLI+"/"+cand.Model)
-	}
-	return specs, authoritative
+	return resp.Candidates, authoritative
 }
 
 // scoutRouteLocalScope returns the local project key or git repo slug without
