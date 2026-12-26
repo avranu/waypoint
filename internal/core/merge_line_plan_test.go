@@ -186,6 +186,15 @@ func TestPlanLine(t *testing.T) {
 			Cands: []lineCand{cand(5, candPassed, 1), cand(6, candRunning, 1, 2)}}, want: []lineAction{merge(1, 5)}},
 		{name: "saturated urgent front already on tip and full-running starts no duplicate place-1 candidate", snap: lineSnap{
 			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), e(2)}, Saturated: true, BatchDepth: 2}},
+		{name: "saturated non-urgent batch covering uncovered second urgent PR behind on-tip urgent front upgrades", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
+			Cands: []lineCand{cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1, 2)}},
+		{name: "saturated non-urgent batch covering uncovered second urgent PR behind place-1 urgent candidate ends", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
+			Cands: []lineCand{urgentC(cand(5, candRunning, 1)), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane)}},
+		{name: "saturated non-urgent batch behind urgent candidate covering all urgent entries is kept", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
+			Cands: []lineCand{urgentC(cand(5, candRunning, 1, 2)), cand(6, candRunning, 1, 2, 3)}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

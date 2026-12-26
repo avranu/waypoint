@@ -136,10 +136,9 @@ type lineAction struct {
 	End string
 }
 
-// entriesUrgent reports whether any of the first n entries needs the urgent CI
-// lane.
-func entriesUrgent(es []lineEntry, n int) bool {
-	for _, e := range es[:n] {
+// entriesUrgent reports whether any entry in es needs the urgent CI lane.
+func entriesUrgent(es []lineEntry) bool {
+	for _, e := range es {
 		if e.Urgent {
 			return true
 		}
@@ -158,7 +157,7 @@ func candWantUrgent(s lineSnap, n int) bool {
 		return false
 	}
 	if s.Saturated {
-		return entriesUrgent(s.Entries, n)
+		return entriesUrgent(s.Entries[:n])
 	}
 	return s.Entries[n-1].Urgent
 }
@@ -265,19 +264,19 @@ func planLine(s lineSnap) []lineAction {
 		return nil
 	}
 	var acts []lineAction
-	// hasUrgentCover: a live urgent candidate, a passed candidate, or the
-	// front's own full run on tip (running or passed) already covers an urgent
-	// prefix of the current line, so a non-urgent speculative candidate behind
-	// it is not churned if pool saturation briefly flips on or right as the
-	// urgent front merges.
-	hasUrgentCover := len(s.Entries) > 0 && s.Entries[0].Urgent && s.Entries[0].OnTip && (s.Entries[0].FullRunning || s.Entries[0].FullPassed)
+	// urgentCover: the longest prefix already covered by a live urgent
+	// candidate, a passed candidate, or the front's own full run on tip
+	// (running or passed). Under saturation, a non-urgent speculative
+	// candidate beyond urgentCover is only cancelled if its uncovered tail
+	// contains an urgent entry, so speculative batches behind covered urgent
+	// entries are not churned while uncovered urgent entries still upgrade.
+	urgentCover := 0
+	if len(s.Entries) > 0 && s.Entries[0].OnTip && (s.Entries[0].FullRunning || s.Entries[0].FullPassed) {
+		urgentCover = 1
+	}
 	for _, c := range s.Cands {
-		if hasUrgentCover {
-			break
-		}
-		if n := c.covers(s.Entries); n > 0 && c.State != candLost && (c.Urgent || c.State == candPassed) && entriesUrgent(s.Entries, n) {
-			hasUrgentCover = true
-			break
+		if n := c.covers(s.Entries); n > urgentCover && c.State != candLost && (c.Urgent || c.State == candPassed) {
+			urgentCover = n
 		}
 	}
 	by := map[int]lineCand{}
@@ -289,7 +288,7 @@ func planLine(s lineSnap) []lineAction {
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: why, End: end})
 		case c.State == candLost:
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "its run never came or never ended", End: endLost})
-		case c.State == candRunning && !c.Urgent && (s.Entries[n-1].Urgent || (s.Saturated && !hasUrgentCover && entriesUrgent(s.Entries, n))):
+		case c.State == candRunning && !c.Urgent && (s.Entries[n-1].Urgent || (s.Saturated && n > urgentCover && entriesUrgent(s.Entries[urgentCover:n]))):
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "an urgent pull request needs the urgent CI lane", End: endUrgentLane})
 		default:
 			if _, dup := by[n]; dup {
@@ -392,7 +391,7 @@ func planLine(s lineSnap) []lineAction {
 				depth = 2
 			}
 			n := min(places, depth)
-			if entriesUrgent(s.Entries, n) {
+			if entriesUrgent(s.Entries[:n]) {
 				last := 0
 				for i := range n {
 					if s.Entries[i].Urgent {
