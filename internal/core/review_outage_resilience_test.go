@@ -709,6 +709,86 @@ func TestToolReviewHTTPFailuresPropagateServedModelAndCoolDown(t *testing.T) {
 			t.Fatalf("turn 0 healthy model %q was wrongly cooled: %v", turn0Healthy, cooled)
 		}
 	})
+
+	// Verify unattributed turn 1 HTTP 200 empty/bad-output responses do not blame
+	// or cool turn 0's healthy model, and SSE error chunks preserve error.code.
+	t.Run("unattributed turn 1 HTTP 200 bad output and SSE error code", func(t *testing.T) {
+		const turn0Healthy = "numes/deepseek/deepseek-v4.1-flash:free"
+		var tmu sync.Mutex
+		turn := 0
+		tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			tmu.Lock()
+			n := turn
+			turn++
+			tmu.Unlock()
+			if n%2 == 0 {
+				w.Header().Set(servedModelHeader, turn0Healthy)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model": turn0Healthy,
+					"choices": []map[string]any{{
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{{
+								"id":   "call_1",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "read_file",
+									"arguments": `{"path":"a.go"}`,
+								},
+							}},
+						},
+					}},
+				})
+				return
+			}
+			// Turn 1 returns HTTP 200 with no model attribution and schema-invalid JSON.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{"role": "assistant", "content": `{}`},
+				}},
+			})
+		}))
+		t.Cleanup(tsrv.Close)
+
+		e2 := newEnv(t)
+		e2.s.LLM = gatewayClient()
+		if err := e2.s.EnsureLLMGateway(e2.ctx, GatewaySetup{BaseURL: tsrv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		pid2 := e2.s.gatewayID(e2.ctx)
+		ch2 := []ChainModel{{ProviderID: pid2, Model: gatewayReviewRoute}}
+		ctx2 := withLLMTools(withGatewayRouting(aiContext(e2.ctx, "review"), reviewRouting(3)), toolCfg)
+
+		for range modelFailCooldownAfter {
+			ans := e2.s.reviewOnce(ctx2, ch2, "diff chunk")
+			if ans.err == nil {
+				t.Fatal("expected turn 1 bad_output failure")
+			}
+			if len(ans.log) > 0 && ans.log[0].Model == turn0Healthy {
+				t.Fatalf("unattributed turn 1 200 bad_output misattributed to turn 0 model %q: %+v", turn0Healthy, ans.log)
+			}
+		}
+		if cooled, _ := e2.s.coolingModels(pid2, gatewayReviewRoute); slices.Contains(cooled, turn0Healthy) {
+			t.Fatalf("turn 0 healthy model %q was wrongly cooled on unattributed turn 1 200 bad_output: %v", turn0Healthy, cooled)
+		}
+
+		// Verify SSE error chunk preserves code="no_model_at_bar" in openaiChatTools.
+		sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintln(w, `data: {"error":{"type":"api_error","code":"no_model_at_bar","message":"candidates unavailable"}}`)
+			_, _ = fmt.Fprintln(w, `data: [DONE]`)
+		}))
+		t.Cleanup(sseSrv.Close)
+		llm := &httpLLM{http: sseSrv.Client()}
+		_, _, err := llm.CompleteWithTools(e2.ctx, &AIProvider{Kind: "openai", BaseURL: sseSrv.URL}, "review", nil, reviewSystemWithTools, "diff", reviewSchema, toolCfg.tools, toolCfg.exec)
+		if got := classifyModelError(err); got != "no_model_at_bar" {
+			t.Fatalf("SSE error chunk classified as %q (err=%v), want no_model_at_bar", got, err)
+		}
+	})
 }
 
 // TestRecoveryRequeueSkipsDisabledAutomationAndPreservesForce proves that
