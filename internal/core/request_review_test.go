@@ -142,8 +142,8 @@ func TestRequestReviewDispatchesViaOpenLLMsAndExcludesFilingFamily(t *testing.T)
 	if got.Routing["paid"] != "fallback" {
 		t.Errorf("routing.paid = %v, want fallback", got.Routing["paid"])
 	}
-	if got.Routing["weakest"] != reviewFloorBar {
-		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], reviewFloorBar)
+	if got.Routing["weakest"] != elevatedAuditBar {
+		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], elevatedAuditBar)
 	}
 	if len(got.Messages) < 2 || !strings.Contains(got.Messages[1].Content, "GOMEMLIMIT=2GiB") {
 		t.Errorf("prompt missing change diff: %+v", got.Messages)
@@ -977,5 +977,105 @@ func TestRequestReviewQueueDedupeAndInFlightCap(t *testing.T) {
 	r.s.Wait()
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("gateway calls = %d, want 1 (deduped)", got)
+	}
+}
+
+func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
+	r := newReqEnv(t)
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create visible sibling projects (with repo + production environment) and
+	// a private project invisible to r.ana to verify access control.
+	rd := r.project(r.ana, "REData", "")
+	if _, err := r.s.db.W.Exec(`UPDATE projects SET description = 'Geospatial and real estate datasets' WHERE id = ?`, rd.ID); err != nil {
+		t.Fatal(err)
+	}
+	forge := r.forge("forgejo", "https://git.example.com", false)
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'Jess/REData', 1000)`, rd.ID, forge.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`INSERT INTO environments(project_id, name, kind, url, ephemeral, created_at, updated_at)
+		VALUES (?, 'production', 'production', 'https://user:secretpass@redata.internal/api?token=leaked', 0, 1000, 1000)`, rd.ID); err != nil {
+		t.Fatal(err)
+	}
+	ul := r.project(r.ana, "UrbanLens", "")
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'UrbanLens/UrbanLens', 1000)`, ul.ID, forge.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Private project owned by another non-admin user: r.ana is NOT a member and NOT admin.
+	other := r.user("charlie", false)
+	priv := r.project(other, "SecretProject", "")
+	if _, err := r.s.db.W.Exec(`UPDATE projects SET description = 'Top secret private project' WHERE id = ?`, priv.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var calls []capturedGatewayCall
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, body capturedGatewayCall) {
+		mu.Lock()
+		calls = append(calls, body)
+		mu.Unlock()
+		// Even if the reviewing LLM still tries to rubber-stamp WHER:R-39 as "appropriate",
+		// the deterministic guardrail must refuse to let "appropriate" stand.
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictAppropriate,
+			Summary: "The request fetches Natural Earth data needed to build Spain's border polygons.",
+		})
+	})
+
+	const wherr39Cmd = `mkdir -p /projects/tools/WhereToSleep/data/naturalearth && curl -sSLf -o /projects/tools/WhereToSleep/data/naturalearth/ne_10m_admin_0_countries.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip && ls -la /projects/tools/WhereToSleep/data/naturalearth`
+
+	req := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "Download Natural Earth zip for Spain borders",
+		Body:    "WHER-107 needs Spain's border. The guard blocks agents from fetching naciscdn.org.",
+		Cells:   []CellInput{{Command: wherr39Cmd}},
+	})
+	r.s.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 {
+		t.Fatalf("gateway calls = %d, want 1", len(calls))
+	}
+	got := calls[0]
+	// 1. Model floor bar must be elevatedAuditBar ("claude haiku"), not reviewFloorBar.
+	if got.Routing["weakest"] != elevatedAuditBar {
+		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], elevatedAuditBar)
+	}
+	// 2. Prompt must include visible sibling projects (RD, UL) with credentials stripped,
+	//    and MUST NOT leak private projects the recipient cannot view (SECR).
+	if len(got.Messages) < 2 {
+		t.Fatalf("expected system + user messages, got %d", len(got.Messages))
+	}
+	userPrompt := got.Messages[1].Content
+	for _, want := range []string{rd.Key + " (REData)", "Jess/REData", "https://redata.internal", ul.Key + " (UrbanLens)", "UrbanLens/UrbanLens"} {
+		if !strings.Contains(userPrompt, want) {
+			t.Errorf("review prompt missing visible workspace context %q", want)
+		}
+	}
+	for _, leak := range []string{"SecretProject", priv.Key, "secretpass", "token=leaked"} {
+		if strings.Contains(userPrompt, leak) {
+			t.Errorf("review prompt leaked forbidden data %q", leak)
+		}
+	}
+	// 3. Deterministic post-review guardrail escalated the rubber-stamped "appropriate"
+	//    verdict to "concerns" with a high-severity supply-chain finding.
+	peeked, err := r.s.PeekRequest(r.ctx, r.ana, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv := peeked.AdversarialReview
+	if rv == nil || rv.Status != RequestReviewDone || rv.Verdict != RequestVerdictConcerns {
+		t.Fatalf("AdversarialReview = %+v, want done/concerns after guardrail escalation", rv)
+	}
+	if len(rv.Findings) == 0 || rv.Findings[0].Severity != requestreview.SeverityHigh || rv.Findings[0].Category != requestreview.CategoryRisk {
+		t.Fatalf("Findings = %+v, want high/risk supply-chain finding", rv.Findings)
+	}
+	if rv.SuggestedAlternative == "" {
+		t.Errorf("expected concrete SuggestedAlternative after guardrail escalation")
 	}
 }

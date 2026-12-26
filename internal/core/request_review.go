@@ -37,9 +37,11 @@ const (
 
 const (
 	requestReviewAITask = "request_review"
-	// requestReviewFloorBar pins the minimum OpenLLMs quality floor to the
-	// same competent free-tier baseline used by code reviews (reviewFloorBar).
-	requestReviewFloorBar = reviewFloorBar
+	// requestReviewFloorBar raises the minimum OpenLLMs quality floor for
+	// request adversarial reviews to elevatedAuditBar ("claude haiku") so
+	// weak free flash models (like zai/glm-4.5-flash) cannot rubber-stamp bad
+	// architecture or unverified remote downloads (WP-2864).
+	requestReviewFloorBar = elevatedAuditBar
 	// requestReviewTimeout matches runAI's 2-minute per-attempt timeout in ai.go
 	// (extended up to 12m by runChainAt when multi-turn repo tools are active).
 	requestReviewTimeout = 2 * time.Minute
@@ -65,11 +67,13 @@ var loadRequestReviewSchema = sync.OnceFunc(func() {
 	requestReviewSchema = requestreview.ResponseSchema()
 })
 
-func requestReviewRouting(requestID int64) *gatewayRouting {
+func requestReviewRouting(requestID int64, perRequestExclude bool) *gatewayRouting {
 	return &gatewayRouting{
-		prefix:  fmt.Sprintf("wp-reqrev-%d", requestID),
-		paid:    "fallback",
-		weakest: requestReviewFloorBar,
+		prefix:            fmt.Sprintf("wp-reqrev-%d", requestID),
+		paid:              "fallback",
+		weakest:           requestReviewFloorBar,
+		safetyFloor:       true,
+		perRequestExclude: perRequestExclude,
 	}
 }
 
@@ -455,7 +459,7 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	loadRequestReviewSchema()
 	sysNoTools := requestreview.SystemPrompt(false, "")
 
-	baseCtx := withGatewayRouting(aiContext(ctx, requestReviewAITask), requestReviewRouting(requestID))
+	baseCtx := withGatewayRouting(aiContext(ctx, requestReviewAITask), requestReviewRouting(requestID, false))
 	if tc := s.requestReviewTools(ctx, r); tc != nil {
 		baseCtx = withNoToolSystem(withLLMTools(baseCtx, tc), sysNoTools)
 	}
@@ -465,7 +469,7 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	callChain := chain
 	callCtx := baseCtx
 	if len(exclude) > 0 {
-		callCtx = withGatewayExclude(baseCtx, exclude)
+		callCtx = withGatewayRouting(withGatewayExclude(baseCtx, exclude), requestReviewRouting(requestID, true))
 		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
 			callChain = filtered
 		}
@@ -541,6 +545,7 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		}
 		return
 	}
+	requestreview.ApplyGuardrails(in, rev)
 	rev.Truncated = truncated
 	if filingFam != "" && modelFamilyOf(used.Model) == filingFam {
 		rev.SameFamily = true
@@ -712,6 +717,7 @@ func (s *Service) buildRequestReviewInput(ctx context.Context, r *Request) reque
 			Repeats: rf.Repeats,
 		})
 	}
+	in.WorkspaceProjects = s.loadRequestReviewWorkspace(ctx, r)
 	return in
 }
 

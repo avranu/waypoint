@@ -161,6 +161,7 @@ func MatchRules(in Input) []string {
 	}
 
 	checkCmd := func(raw string) {
+		checkDownloads(raw, raw, add)
 		for _, seg := range commandSplitRE.Split(raw, -1) {
 			c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
 			if c == "" {
@@ -251,16 +252,36 @@ func MatchRules(in Input) []string {
 			continue
 		}
 		isShell := isShellLikePath(f.Path)
+		var addedShellLines []string
 		for _, line := range strings.Split(f.Diff, "\n") {
 			if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
 				continue
 			}
 			added := line[1:]
 			if isShell {
-				checkCmd(added)
+				addedShellLines = append(addedShellLines, added)
 			}
 			checkCodeBlocks(added)
 			checkProse(added)
+		}
+		if len(addedShellLines) > 0 {
+			joined := strings.Join(addedShellLines, "\n")
+			checkDownloads(joined, joined, add)
+			for _, added := range addedShellLines {
+				for _, seg := range commandSplitRE.Split(added, -1) {
+					c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
+					if c == "" {
+						continue
+					}
+					matchCommandLine(c, add)
+					if inner := stripPrivilegeWrapper(c); inner != "" {
+						inner = envAssignRE.ReplaceAllString(strings.TrimSpace(inner), "")
+						if inner != "" {
+							matchCommandLine(inner, add)
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -292,6 +313,7 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 		out = append(out, what)
 	}
 	checkCmd := func(raw string) {
+		checkDownloads(raw, raw, add)
 		for _, seg := range commandSplitRE.Split(raw, -1) {
 			c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
 			if c == "" {
@@ -421,14 +443,34 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 				if end := strings.Index(vis, "\n</file>"); end >= 0 {
 					vis = vis[:end]
 				}
+				var addedShellLines []string
 				for _, line := range strings.Split(unescapePrompt(vis), "\n") {
 					if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
 						continue
 					}
 					added := line[1:]
-					checkCmd(added)
+					addedShellLines = append(addedShellLines, added)
 					if !strings.HasPrefix(strings.TrimSpace(added), "#") {
 						checkProse(added)
+					}
+				}
+				if len(addedShellLines) > 0 {
+					joined := strings.Join(addedShellLines, "\n")
+					checkDownloads(joined, joined, add)
+					for _, added := range addedShellLines {
+						for _, seg := range commandSplitRE.Split(added, -1) {
+							c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
+							if c == "" {
+								continue
+							}
+							matchCommandLine(c, add)
+							if inner := stripPrivilegeWrapper(c); inner != "" {
+								inner = envAssignRE.ReplaceAllString(strings.TrimSpace(inner), "")
+								if inner != "" {
+									matchCommandLine(inner, add)
+								}
+							}
+						}
 					}
 				}
 			}
