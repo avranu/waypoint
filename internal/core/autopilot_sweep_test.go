@@ -113,7 +113,7 @@ func TestSweepStartsASessionOfItsOwn(t *testing.T) {
 	if a.ownJobs() != 1 {
 		t.Fatalf("a second job while the first is out: %d", a.ownJobs())
 	}
-	steps, err := a.s.autopilotSteps(a.ctx, a.admin.User.ID, a.p.ID)
+	steps, _, err := a.s.autopilotSteps(a.ctx, a.admin.User.ID, a.p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

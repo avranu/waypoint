@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"slices"
@@ -706,6 +707,179 @@ func TestCIDoctorStacksBaseRed(t *testing.T) {
 	}
 }
 
+func TestIsActionableStepStop(t *testing.T) {
+	for _, benign := range []string{"", "shipped", "prompted", "yours", "off", "working", "kept", "ended", "cleared", "left", "stopped", "done", "reviewed"} {
+		if IsActionableStepStop(benign) {
+			t.Errorf("IsActionableStepStop(%q) = true, want false", benign)
+		}
+	}
+	for _, bad := range []string{StopLoop, WaitNoTmux, StopUnshipped, StopGuard, " LOOP "} {
+		if !IsActionableStepStop(bad) {
+			t.Errorf("IsActionableStepStop(%q) = false, want true", bad)
+		}
+	}
+}
+
+func TestCIFindingCanonicalKeys(t *testing.T) {
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	oldest := now.Add(-10 * time.Minute)
+	started := now.Add(-40 * time.Minute)
+	b := &CIBoard{
+		GeneratedAt: now,
+		Summary:     CISummary{Waiting: 2, Running: 0, OldestWaiting: &oldest},
+		Pools: []CIPool{
+			{ForgeID: 1, Runners: []CIPoolRunner{{Name: "runner-1", Labels: []string{"forgejo-ci-urgent"}, Capacity: 2}}},
+		},
+		Runs: []CIRun{
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "ci.yml", RunID: 901, RunNumber: 1, Event: "pull_request", Ref: "feat-1", PR: &CIPRRef{Number: 10, Urgent: true}}},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "ci.yml", RunID: 902, RunNumber: 2, Event: "pull_request", Ref: "feat-1", PR: &CIPRRef{Number: 10, Urgent: true}}},
+		},
+		Running: []CIJob{
+			{CIRef: CIRef{ForgeID: 1, Hidden: true}, JobID: 501, Name: "test", Duration: 1800, Typical: 300, Slow: 600, Overrun: true, Started: &started},
+			{CIRef: CIRef{ForgeID: 1, Hidden: true}, JobID: 502, Name: "test", Duration: 1800, Typical: 300, Slow: 600, Overrun: true, Started: &started},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "ci.yml", RunID: 700}, JobID: 601, Name: "build", Duration: 1800, Typical: 300, Slow: 600, Overrun: true},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "release.yml", RunID: 701}, JobID: 602, Name: "build", Duration: 1800, Typical: 300, Slow: 600, Overrun: true},
+		},
+		Queued: []CIJob{
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", RunID: 901}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", RunID: 902}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
+			{RunsOn: []string{"ubuntu-22.04"}, NoRunner: true},
+			{RunsOn: []string{"ubuntu-24.04"}, NoRunner: true},
+		},
+		Hosts: []CIHost{
+			{ForgeID: 1, Name: "build-1", Health: "low_disk", Why: "2 GiB free"},
+			{ForgeID: 2, Name: "build-1", Health: "low_disk", Why: "1 GiB free"},
+			{ForgeID: 1, Name: "build-2", Health: "ok", DiskTotal: 100 << 30, DiskFree: 5 << 30},
+		},
+	}
+	b.Alerts = ciAlerts(b, &ciSnapshot{})
+	d := &CIDoctor{
+		Mains: []CIMain{{ForgeID: 1, Repo: "acme/waypoint", Branch: "main", Run: 42, Status: "failure", At: now.Add(-5 * time.Minute)}},
+		Jobs: []CIDoctorJob{
+			{Repo: "acme/app", Workflow: "ci.yml", Name: "test", Unreliable: true, Runs: 4, Success: 1, OnePR: 12},
+			{Repo: "acme/app", Workflow: "nightly.yml", Name: "test", Unreliable: true, Runs: 4, Success: 1, OnePR: 12},
+		},
+	}
+	doctorFindings(d, b, now)
+	raw, err := json.Marshal(d.Findings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []struct {
+		Kind string `json:"kind"`
+		Key  string `json:"key"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{}
+	for _, f := range decoded {
+		if f.Key == "" {
+			t.Errorf("finding kind=%q serialized empty JSON key", f.Kind)
+		}
+		seen[f.Key]++
+	}
+	// Two urgent runs of the same workflow (RunID 901 and 902) must share ONE stable
+	// workflow-scoped key rather than re-alerting per RunID (c12101).
+	if seen["urgent_lane_missed:1:acme/app:ci.yml"] != 2 {
+		t.Errorf("urgent_lane_missed workflow key count = %d, want 2 (same key across both runs): %+v", seen["urgent_lane_missed:1:acme/app:ci.yml"], decoded)
+	}
+	for _, want := range []string{
+		"main_red:acme/waypoint:main",
+		"pool_idle_with_queue",
+		"no_runner:ubuntu-22.04",
+		"no_runner:ubuntu-24.04",
+		"host:1:build-1:low_disk",
+		"host:2:build-1:low_disk",
+		"host:1:build-2:docker_disk",
+		"job_overrun:hidden:1:501",
+		"job_overrun:hidden:1:502",
+		"job_overrun:1:acme/app:ci.yml:700:601",
+		"job_overrun:1:acme/app:release.yml:701:602",
+		"unreliable_job:acme/app:ci.yml:test",
+		"unreliable_job:acme/app:nightly.yml:test",
+		"job_fails_with_pr:acme/app:ci.yml:test:12",
+		"job_fails_with_pr:acme/app:nightly.yml:test:12",
+	} {
+		if seen[want] != 1 {
+			t.Errorf("canonical key %q count = %d, want 1 in %+v", want, seen[want], decoded)
+		}
+	}
+
+	// c12100: host_no_progress keys include forge_id so same host name on two forges stays distinct.
+	stuckStart := now.Add(-2 * doctorNoProgress).UnixMilli()
+	oldEnd := now.Add(-3 * doctorNoProgress).UnixMilli()
+	freshRep := now.Add(-time.Minute).UnixMilli()
+	noProg := noProgressFindings(
+		[]ciHostRun{
+			{forgeID: 1, host: "runner1", job: "j1", started: stuckStart, reported: freshRep},
+			{forgeID: 1, host: "runner1", job: "j0", started: oldEnd - 1000, ended: oldEnd},
+			{forgeID: 2, host: "runner1", job: "j2", started: stuckStart, reported: freshRep},
+			{forgeID: 2, host: "runner1", job: "j0", started: oldEnd - 1000, ended: oldEnd},
+		},
+		map[int64][]CIHost{
+			1: {{ForgeID: 1, Name: "runner1", Health: "ok", Running: 1}},
+			2: {{ForgeID: 2, Name: "runner1", Health: "ok", Running: 1}},
+		},
+		CIDoctorPool{},
+		now,
+		func(int64, string) bool { return true },
+	)
+	npKeys := map[string]bool{}
+	for _, f := range noProg {
+		npKeys[f.Key] = true
+	}
+	if !npKeys["host_no_progress:1:runner1"] || !npKeys["host_no_progress:2:runner1"] {
+		t.Errorf("host_no_progress keys = %v, want distinct per-forge keys", npKeys)
+	}
+}
+
+func TestAutopilotOverviewStepsTruncatedAndPausedReason(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	e.setClock(now)
+	p := e.project(e.admin, "Alpha", "kanban")
+
+	// Insert 105 recent autopilot steps (> autopilotStepsLimit=100) so AutopilotOverview
+	// must report StepsTruncated=true and return 100 steps.
+	for i := 0; i < autopilotStepsLimit+5; i++ {
+		ts := now.Add(-time.Duration(i) * time.Minute).UnixMilli()
+		if _, err := e.s.db.W.ExecContext(e.ctx,
+			`INSERT INTO autopilot_steps(user_id, project_id, stop_at, state, reason, detail, due_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			e.admin.User.ID, p.ID, ts, StepStopped, StopLoop, fmt.Sprintf("step %d", i), ts, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Trigger a five-hour quota pause on the default active pool so Meter.PausedReason is populated canonically.
+	fiveReset := now.Add(2 * time.Hour).UnixMilli()
+	if err := e.s.RecordQuota(e.ctx, e.admin, UsageQuotaInput{
+		Machine:  "box",
+		Pool:     waypointAutopilotDefaults().autopilotModelSpec().QuotaPool,
+		Session:  "usage-1",
+		FiveHour: &QuotaWindow{Percent: 99, ResetsAt: fiveReset},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ov, err := e.s.AutopilotOverview(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ov.StepsTruncated {
+		t.Errorf("AutopilotOverview.StepsTruncated = false, want true when > %d steps exist", autopilotStepsLimit)
+	}
+	gotSteps := 0
+	for _, ap := range ov.Projects {
+		gotSteps += len(ap.Steps)
+	}
+	if gotSteps != autopilotStepsLimit {
+		t.Errorf("AutopilotOverview returned %d steps, want cap %d", gotSteps, autopilotStepsLimit)
+	}
+	if ov.Meter == nil || ov.Meter.PausedBecause == "" || ov.Meter.PausedReason != PauseFiveHour {
+		t.Errorf("AutopilotOverview.Meter paused=(%q, reason=%q), want non-empty reason=%q",
+			ov.Meter.PausedBecause, ov.Meter.PausedReason, PauseFiveHour)
+	}
+}
+
 // WP-2851: CIDoctor flags when an urgent merge-queue candidate push run is
 // active on a forge that offers forgejo-ci-urgent, yet its waiting/running jobs
 // did not ask for forgejo-ci-urgent.
@@ -748,9 +922,11 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	var missed, dupPool int
+	var missedFinding CIFinding
 	for _, f := range d.Findings {
 		if f.Kind == "urgent_lane_missed" && f.Repo == "acme/app" {
 			missed++
+			missedFinding = f
 		}
 		if f.Kind == "pool" && strings.Contains(f.Title, "not on "+ciUrgentRunnerLabel) {
 			dupPool++
@@ -758,6 +934,19 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	}
 	if missed != 1 || dupPool != 0 {
 		t.Fatalf("expected 1 urgent_lane_missed and 0 duplicate pool findings, got missed=%d dupPool=%d (%+v)", missed, dupPool, d.Findings)
+	}
+	rawMissed, err := json.Marshal(missedFinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedMissed struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(rawMissed, &decodedMissed); err != nil {
+		t.Fatal(err)
+	}
+	if decodedMissed.Key == "" || !strings.HasPrefix(decodedMissed.Key, "urgent_lane_missed:") {
+		t.Errorf("urgent_lane_missed JSON key = %q, want canonical urgent_lane_missed:* key", decodedMissed.Key)
 	}
 	// wp ci status (CIBoard.Alerts) surfaces the same warning directly.
 	b, err := e.s.CIBoard(e.ctx, e.admin)

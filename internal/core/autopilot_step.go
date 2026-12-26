@@ -41,10 +41,25 @@ const (
 	WaitReviewing    = "reviewing"
 	WaitStageHandoff = "stage_handoff"
 	// WaitAudit (review_audit.go): another model's audit before the round (WP-687).
-	StopLoop    = "loop"
-	StopCleared = "cleared"
-	StopYours   = "yours"
+	StopLoop      = "loop"
+	StopCleared   = "cleared"
+	StopYours     = "yours"
+	StopUnshipped = "unshipped"
+	StopGuard     = "guard"
 )
+
+// IsActionableStepStop reports whether a StepStopped reason represents an
+// abnormal/actionable stop (loop guard, missing tmux, unshipped handoff, or
+// live quota guard) rather than a routine lifecycle stop (shipped, reviewed,
+// prompted, kept, off, ended, cleared, left, yours, working, done, stopped).
+func IsActionableStepStop(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case StopLoop, WaitNoTmux, StopUnshipped, StopGuard:
+		return true
+	default:
+		return false
+	}
+}
 
 // yoursDetail is why a step in a person's own session stopped.
 const yoursDetail = "it's your own session: autopilot starts its tasks in sessions of its own"
@@ -264,9 +279,14 @@ func scanStep(sc interface{ Scan(...any) error }) (*stepRow, error) {
 	return &r, err
 }
 
+// autopilotStepsLimit caps AutopilotOverview's returned step rows; querying
+// one extra row lets the server tell callers when older rows were omitted.
+const autopilotStepsLimit = 100
+
 // autopilotSteps lists a person's steps that are live, and those that ended
-// in the last day (projectID 0: every project).
-func (s *Service) autopilotSteps(ctx context.Context, uid, projectID int64) ([]*AutopilotStep, error) {
+// in the last day (projectID 0: every project), plus whether more rows existed
+// past autopilotStepsLimit.
+func (s *Service) autopilotSteps(ctx context.Context, uid, projectID int64) ([]*AutopilotStep, bool, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT st.id, st.project_id, st.state, st.reason, st.detail, st.due_at, st.created_at, st.updated_at, st.spend,
 		coalesce(st.next_session, 0), coalesce(st.job_id, 0), coalesce(x.id, 0), coalesce(x.title, ''), coalesce(x.machine, ''),
 		coalesce(di.id, 0), coalesce(dp.key || '-' || di.number, ''), coalesce(di.title, ''), coalesce(di.type, ''),
@@ -275,9 +295,9 @@ func (s *Service) autopilotSteps(ctx context.Context, uid, projectID int64) ([]*
 		LEFT JOIN agent_runs r ON r.id = st.run_id LEFT JOIN issues di ON di.id = r.issue_id AND r.outcome = 'done' LEFT JOIN projects dp ON dp.id = di.project_id
 		LEFT JOIN issues ni ON ni.id = st.next_issue LEFT JOIN projects np ON np.id = ni.project_id
 		WHERE st.user_id = ? AND (? = 0 OR st.project_id = ?) AND (st.state IN (?, ?, ?) OR st.updated_at > ?)
-		ORDER BY st.updated_at DESC LIMIT 100`, uid, projectID, projectID, StepDue, StepWaiting, StepStarting, s.nowMS()-24*3600*1000)
+		ORDER BY st.updated_at DESC LIMIT ?`, uid, projectID, projectID, StepDue, StepWaiting, StepStarting, s.nowMS()-24*3600*1000, autopilotStepsLimit+1)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	out := []*AutopilotStep{}
@@ -287,7 +307,7 @@ func (s *Service) autopilotSteps(ctx context.Context, uid, projectID int64) ([]*
 		var done, next IssueRef
 		if err := rows.Scan(&st.ID, &st.projectID, &st.State, &st.Reason, &st.Detail, &due, &created, &updated, &st.Spend, &st.NextSession, &st.Job,
 			&st.Session.ID, &st.Session.Title, &st.Session.Machine, &done.ID, &done.Key, &done.Title, &done.Type, &next.ID, &next.Key, &next.Title, &next.Type); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		st.DueAt, st.CreatedAt, st.UpdatedAt = msTime(due), msTime(created), msTime(updated)
 		if st.Session.ID == 0 {
@@ -303,7 +323,15 @@ func (s *Service) autopilotSteps(ctx context.Context, uid, projectID int64) ([]*
 		}
 		out = append(out, st)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	truncated := false
+	if len(out) > autopilotStepsLimit {
+		out = out[:autopilotStepsLimit]
+		truncated = true
+	}
+	return out, truncated, nil
 }
 
 // autopilotAtStop runs at a Stop of one of a person's sessions (a Stop that
@@ -2070,7 +2098,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		unshippedWhy += ", and Waypoint couldn't open its pull request: " + forgeSaid(shipErr)
 	}
 	if unshippedWhy != "" {
-		if err := s.write(ctx, SystemActor(), func(t *tx) error { return s.stopStep(ctx, t, st.sessionID, "unshipped", unshippedWhy) }); err != nil {
+		if err := s.write(ctx, SystemActor(), func(t *tx) error { return s.stopStep(ctx, t, st.sessionID, StopUnshipped, unshippedWhy) }); err != nil {
 			return err
 		}
 		if open := s.roundPROpen(ctx, st.reviewID.Int64); open != "" {

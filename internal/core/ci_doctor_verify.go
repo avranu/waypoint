@@ -125,7 +125,7 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 					Detail: detail,
 					Next:   fmt.Sprintf("wp pr show %d -p %s && wp audit show %d", pr.Number, pr.Repo, plan.auditID),
 					URL:    pr.URL,
-					key:    fmt.Sprintf("verify_audit_exhausted:%s:%d", strings.ToLower(pr.Repo), pr.Number),
+					Key:    fmt.Sprintf("verify_audit_exhausted:%s:%d", strings.ToLower(pr.Repo), pr.Number),
 				})
 				continue
 			}
@@ -190,7 +190,7 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 				Detail: detail,
 				Next:   fmt.Sprintf("wp audit show %d", a.id),
 				URL:    pr.URL,
-				key:    fmt.Sprintf("audit_hold_slow:%s:%d:%d", strings.ToLower(pr.Repo), pr.Number, a.id),
+				Key:    fmt.Sprintf("audit_hold_slow:%s:%d:%d", strings.ToLower(pr.Repo), pr.Number, a.id),
 			})
 		}
 	}
@@ -200,7 +200,7 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 			strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)),
 			stdcmp.Compare(a.PR, b.PR),
 			strings.Compare(a.Kind, b.Kind),
-			strings.Compare(a.key, b.key),
+			strings.Compare(a.Key, b.Key),
 		)
 	})
 	if unread > 0 {

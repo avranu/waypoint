@@ -271,7 +271,7 @@ func (s *Service) doctorGreenDrafts(ctx context.Context, now time.Time, visible 
 				pr.Number, clipLine(pr.Title, 100), short(pr.HeadSHA)),
 			Next: fmt.Sprintf("wp pr merge %d --when-ready (or close / label it parked or on-hold)", pr.Number),
 			URL:  pr.URL,
-			key:  fmt.Sprintf("green_unarmed_draft:%s:%d", strings.ToLower(pr.Repo), pr.Number),
+			Key:  fmt.Sprintf("green_unarmed_draft:%s:%d", strings.ToLower(pr.Repo), pr.Number),
 		})
 	}
 	slices.SortStableFunc(out, func(a, b CIFinding) int {
@@ -344,7 +344,7 @@ func (s *Service) doctorPRChurn(ctx context.Context, visible func(int64, string)
 			Detail: detail,
 			Next:   next,
 			URL:    pr.URL,
-			key:    fmt.Sprintf("pr_churn:%s:%d", strings.ToLower(pr.Repo), pr.Number),
+			Key:    fmt.Sprintf("pr_churn:%s:%d", strings.ToLower(pr.Repo), pr.Number),
 		})
 	}
 	slices.SortStableFunc(out, func(a, b CIFinding) int {
@@ -515,7 +515,7 @@ func (s *Service) doctorDuplicateIssuePRs(ctx context.Context, visible func(int6
 			Detail: strings.Join(detailLines, "\n"),
 			Next:   fmt.Sprintf("wp pr supersede %d --by %d (or close the redundant PR)", oldest.Number, newest.Number),
 			URL:    newest.URL,
-			key:    fmt.Sprintf("duplicate_issue_prs:%d:%s:%s", gv.forgeID, strings.ToLower(gv.repo), gv.issueKey),
+			Key:    fmt.Sprintf("duplicate_issue_prs:%d:%s:%s", gv.forgeID, strings.ToLower(gv.repo), gv.issueKey),
 		})
 	}
 	slices.SortStableFunc(out, func(a, b CIFinding) int {
@@ -639,7 +639,7 @@ func (s *Service) doctorRenumberClashes(ctx context.Context, visible func(int64,
 			Detail: fmt.Sprintf("#%d %s: %s", pr.Number, clipLine(pr.Title, 90), clipLine(it.body, 180)),
 			Next:   next,
 			URL:    pr.URL,
-			key:    fmt.Sprintf("renumber_duplicate_suffix:%s:%d", strings.ToLower(pr.Repo), pr.Number),
+			Key:    fmt.Sprintf("renumber_duplicate_suffix:%s:%d", strings.ToLower(pr.Repo), pr.Number),
 		})
 	}
 	slices.SortStableFunc(out, func(a, b CIFinding) int {
@@ -909,7 +909,7 @@ func (s *Service) doctorUnclosedSupersededPRs(ctx context.Context, visible func(
 					pr.Number, clipLine(pr.Title, 90), who, clipLine(c.body, 140), targetRef, targetState, pr.Number),
 				Next: fmt.Sprintf("wp pr supersede %d --by %s", pr.Number, targetArg),
 				URL:  pr.URL,
-				key:  fmt.Sprintf("unclosed_superseded_pr:%s:%d", strings.ToLower(pr.Repo), pr.Number),
+				Key:  fmt.Sprintf("unclosed_superseded_pr:%s:%d", strings.ToLower(pr.Repo), pr.Number),
 			})
 			break
 		}

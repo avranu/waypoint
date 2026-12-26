@@ -1466,3 +1466,249 @@ func TestCodeRabbitMatchesExactBotLogins(t *testing.T) {
 		t.Fatalf("CodeRabbit = %+v, want enabled with 2 eligible, 1 reviewed, 1 missing", cr)
 	}
 }
+
+func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+
+	// Attach a forge and repo to the test project.
+	var forgeID int64
+	if err := ae.s.db.W.QueryRow(`INSERT INTO forges(name, kind, base_url, created_at) VALUES('fg','forgejo','https://git.test',?) RETURNING id`, now.UnixMilli()).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Acme/waypoint', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Insert a green unarmed draft PR idle > 2h (3h ago).
+	threeHoursAgo := now.Add(-3 * time.Hour).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO pull_requests(
+			forge_id, repo, number, title, state, url, base_ref, head_ref,
+			head_sha, head_at, ci_state, ci_sha, created_at, updated_at
+		) VALUES(?, 'Acme/waypoint', 901, 'Clean draft PR', 'draft', 'https://git.test/Acme/waypoint/pulls/901',
+			'main', 'feat/clean', 'sha901', ?, 'passed', 'sha901', ?, ?)`,
+		forgeID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Insert a failing push run on main (run #50) with a non-advisories failure.
+	oneHourAgo := now.Add(-1 * time.Hour).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 50, 'ci.yml', 'push', 'main', 'sha50', 'failure', ?)`,
+		forgeID, oneHourAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
+		VALUES(?, 'Acme/waypoint', 5001, 50, 'ci.yml', 'test', 'push', 'main', 'sha50', 'failure', ?, ?)`,
+		forgeID, oneHourAgo, oneHourAgo+1000,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot: %v", err)
+	}
+	snap := res.Snapshot
+	if len(snap.CI.GreenUnarmedDrafts) != 1 || snap.CI.GreenUnarmedDrafts[0].Number != 901 {
+		t.Fatalf("GreenUnarmedDrafts = %+v, want PR #901", snap.CI.GreenUnarmedDrafts)
+	}
+	if !hasAnomalyCode(snap.Anomalies, "green_unarmed_draft") {
+		t.Fatalf("expected green_unarmed_draft anomaly, got %+v", snap.Anomalies)
+	}
+	if len(snap.CI.BrokenDefaultBranches) != 1 || snap.CI.BrokenDefaultBranches[0].RunNumber != 50 {
+		t.Fatalf("BrokenDefaultBranches = %+v, want run #50", snap.CI.BrokenDefaultBranches)
+	}
+	if !hasAnomalyCode(snap.Anomalies, "main_red") {
+		t.Fatalf("expected main_red anomaly, got %+v", snap.Anomalies)
+	}
+
+	// 3. A newer push run (#51) where ONLY advisories failed must NOT trigger main_red.
+	halfHourAgo := now.Add(-30 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 51, 'ci.yml', 'push', 'main', 'sha51', 'failure', ?)`,
+		forgeID, halfHourAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
+		VALUES(?, 'Acme/waypoint', 5101, 51, 'ci.yml', 'advisories', 'push', 'main', 'sha51', 'failure', ?, ?),
+		      (?, 'Acme/waypoint', 5102, 51, 'ci.yml', 'test', 'push', 'main', 'sha51', 'success', ?, ?)`,
+		forgeID, halfHourAgo, halfHourAgo+1000,
+		forgeID, halfHourAgo, halfHourAgo+1000,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	res2, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after advisories-only failure: %v", err)
+	}
+	snap2 := res2.Snapshot
+	if len(snap2.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(snap2.Anomalies, "main_red") {
+		t.Fatalf("advisories-only failure must not trigger main_red, got %+v", snap2.CI.BrokenDefaultBranches)
+	}
+
+	// 4. A push run (#52) where advisories failed AND another job was cancelled MUST still trigger main_red,
+	// and mixed-case repo in ci_runs/ci_jobs ("acme/waypoint" vs "Acme/waypoint") must still match.
+	twentyMinAgo := now.Add(-20 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'acme/waypoint', 52, 'ci.yml', 'push', 'main', 'sha52', 'failure', ?)`,
+		forgeID, twentyMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
+		VALUES(?, 'acme/waypoint', 5201, 52, 'ci.yml', 'advisories', 'push', 'main', 'sha52', 'failure', ?, ?),
+		      (?, 'acme/waypoint', 5202, 52, 'ci.yml', 'test', 'push', 'main', 'sha52', 'cancelled', ?, ?)`,
+		forgeID, twentyMinAgo, twentyMinAgo+1000,
+		forgeID, twentyMinAgo, twentyMinAgo+1000,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resCancelled, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after advisories+cancelled failure: %v", err)
+	}
+	if len(resCancelled.Snapshot.CI.BrokenDefaultBranches) != 1 || resCancelled.Snapshot.CI.BrokenDefaultBranches[0].RunNumber != 52 || !hasAnomalyCode(resCancelled.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("advisories failure + cancelled test job on mixed-case repo must trigger main_red, got %+v", resCancelled.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 5. A newer green push run (#53) clears main_red.
+	tenMinAgo := now.Add(-10 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 53, 'ci.yml', 'push', 'main', 'sha53', 'success', ?)`,
+		forgeID, tenMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after green main: %v", err)
+	}
+	snap3 := res3.Snapshot
+	if len(snap3.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(snap3.Anomalies, "main_red") {
+		t.Fatalf("green main must clear main_red, got %+v", snap3.CI.BrokenDefaultBranches)
+	}
+
+	// 6. Audit 6314.3: an open stacked PR targeting a non-default base ('feat/parent')
+	// must NOT suppress checking 'main' AND must NOT report 'feat/parent' as main_red.
+	// Also a repo with no open PRs whose default branch is 'master' (via server_settings)
+	// must detect a failing push run on 'master'.
+	if _, err := ae.s.db.W.Exec(`DELETE FROM pull_requests`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO pull_requests(
+			forge_id, repo, number, title, state, url, base_ref, head_ref,
+			head_sha, head_at, ci_state, ci_sha, created_at, updated_at
+		) VALUES(?, 'Acme/waypoint', 902, 'Stacked PR', 'draft', 'https://git.test/Acme/waypoint/pulls/902',
+			'feat/parent', 'feat/child', 'sha902', ?, 'passed', 'sha902', ?, ?)`,
+		forgeID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	fiveMinAgo := now.Add(-5 * time.Minute).UnixMilli()
+	// Failing push on non-default stacked base 'feat/parent' while 'main' is green (#53): must NOT trigger main_red.
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 54, 'ci.yml', 'push', 'feat/parent', 'sha54', 'failure', ?)`,
+		forgeID, fiveMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resStackedClean, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with failing stacked base: %v", err)
+	}
+	if len(resStackedClean.Snapshot.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(resStackedClean.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("non-default PR base feat/parent must not trigger main_red, got %+v", resStackedClean.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// Failing push on 'main' (#55) while ONLY a stacked PR targeting 'feat/parent' is open: MUST trigger main_red.
+	fourMinAgo := now.Add(-4 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 55, 'ci.yml', 'push', 'main', 'sha55', 'failure', ?)`,
+		forgeID, fourMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resStackedMainRed, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with stacked PR and broken main: %v", err)
+	}
+	if len(resStackedMainRed.Snapshot.CI.BrokenDefaultBranches) != 1 || resStackedMainRed.Snapshot.CI.BrokenDefaultBranches[0].Branch != "main" || resStackedMainRed.Snapshot.CI.BrokenDefaultBranches[0].RunNumber != 55 {
+		t.Fatalf("broken main must still be detected when only stacked PR is open, got %+v", resStackedMainRed.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 7. Audit 6314.5: a passing secondary push workflow (docs.yml #56) on the same tip SHA
+	// must NOT mask the failed primary workflow (ci.yml #55) on main.
+	threeMinAgo := now.Add(-3 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 56, 'docs.yml', 'push', 'main', 'sha55', 'success', ?)`,
+		forgeID, threeMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resMultiWF, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with passing secondary workflow on same SHA: %v", err)
+	}
+	if len(resMultiWF.Snapshot.CI.BrokenDefaultBranches) != 1 || resMultiWF.Snapshot.CI.BrokenDefaultBranches[0].RunNumber != 55 || !hasAnomalyCode(resMultiWF.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("passing docs.yml on same SHA must not mask failed ci.yml #55, got %+v", resMultiWF.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// A passing re-run of ci.yml (#57) on the same SHA clears main_red.
+	twoMinAgo := now.Add(-2 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 57, 'ci.yml', 'push', 'main', 'sha55', 'success', ?)`,
+		forgeID, twoMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resRerunGreen, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after ci.yml rerun passed: %v", err)
+	}
+	if len(resRerunGreen.Snapshot.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(resRerunGreen.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("passing rerun of ci.yml on tip SHA must clear main_red, got %+v", resRerunGreen.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 8. Audit 6314.3: repo with no open PRs and ci_default_branch='master' in server_settings
+	// must detect a failing push run on 'master'.
+	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Acme/legacy', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`INSERT INTO server_settings(key, value) VALUES(?, 'master')`, ciDefaultBranchKey+ciRepoKey(forgeID, "Acme/legacy")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/legacy', 10, 'ci.yml', 'push', 'master', 'sha10', 'failure', ?)`,
+		forgeID, twoMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resMaster, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with master default branch: %v", err)
+	}
+	if len(resMaster.Snapshot.CI.BrokenDefaultBranches) != 1 || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Repo != "Acme/legacy" || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Branch != "master" {
+		t.Fatalf("expected broken master default branch for Acme/legacy, got %+v", resMaster.Snapshot.CI.BrokenDefaultBranches)
+	}
+}

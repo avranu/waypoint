@@ -99,7 +99,9 @@ type CIFinding struct {
 	Detail string `json:"detail,omitempty"`
 	Next   string `json:"next,omitempty"` // the command or click that deals with it
 	URL    string `json:"url,omitempty"`
-	key    string
+	// Key is a stable, canonical deduplication identity for this finding across
+	// ticks even as counts, durations, or optional clauses in Title change.
+	Key string `json:"key,omitempty"`
 }
 
 // CIDoctorPool is how the shared runners keep up.
@@ -715,7 +717,8 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	extra = append(extra, verifyFindings...)
 	extra = append(extra, dupFindings...)
 	if len(t.missing) > 0 {
-		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Title: "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
+		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Key: "doctor_partial",
+			Title:  "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
 			Detail: "What follows is what was read; what is missing is not reported as fine.", Next: "wp ci doctor, again in a minute"})
 	}
 	doctorFindings(d, b, now, extra...)
@@ -2679,18 +2682,20 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			if l.PerMerge7d > 0 {
 				usual = ", a merge usually takes " + dur(l.PerMerge7d)
 			}
-			add(CIFinding{Level: "problem", Kind: "line_stalled", Repo: l.Repo, PR: f.Number, key: "line_stalled:" + l.Repo + ":" + l.Base,
+			add(CIFinding{Level: "problem", Kind: "line_stalled", Repo: l.Repo, PR: f.Number, Key: "line_stalled:" + l.Repo + ":" + l.Base,
 				Title:  fmt.Sprintf("%s's merge line is stalled: its front #%d has held it %s with %d waiting behind (%s%s)", where, f.Number, dur(l.AtFront), l.Moving-1, last, usual),
 				Detail: fmt.Sprintf("#%d %s: %s for %s: %s", f.Number, f.Title, strings.ReplaceAll(f.State, "_", " "), dur(f.WaitFor), stdcmp.Or(f.Wait, "no wait recorded")),
 				Next:   fmt.Sprintf("wp pr babysit %d -p %s --status", f.Number, l.Repo), URL: f.URL})
 		} else if f := l.Front; f != nil && f.State != BabysitWorking && f.WaitFor > int64(max(doctorFrontWait, 3*secs(float64(l.PerMerge))/2).Seconds()) {
 			add(CIFinding{Level: "warn", Kind: "front_waiting", Repo: l.Repo, PR: f.Number,
+				Key:    fmt.Sprintf("front_waiting:%s:%d", strings.ToLower(l.Repo), f.Number),
 				Title:  fmt.Sprintf("%s's front #%d has waited %s on one thing", where, f.Number, dur(f.WaitFor)),
 				Detail: fmt.Sprintf("%s: %s", strings.ReplaceAll(f.State, "_", " "), stdcmp.Or(f.Wait, "no wait recorded")),
 				Next:   fmt.Sprintf("wp pr babysit %d -p %s --status", f.Number, l.Repo), URL: f.URL})
 		}
 		if f := l.Front; f != nil && f.State == BabysitWorking && f.WaitFor > int64(doctorRoundLong.Seconds()) {
 			add(CIFinding{Level: "warn", Kind: "round_long", Repo: l.Repo, PR: f.Number,
+				Key:    fmt.Sprintf("round_long:%s:%d", strings.ToLower(l.Repo), f.Number),
 				Title:  fmt.Sprintf("%s's front #%d has had an agent round at work for %s", where, f.Number, dur(f.WaitFor)),
 				Detail: f.Wait, Next: fmt.Sprintf("wp pr babysit %d -p %s --status", f.Number, l.Repo), URL: f.URL})
 		}
@@ -2700,6 +2705,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				parts = append(parts, fmt.Sprintf("#%d (%s ago) %s", p.Number, dur(p.WaitFor), clipLine(p.Wait, 110)))
 			}
 			add(CIFinding{Level: "warn", Kind: "needs_person", Repo: l.Repo,
+				Key:    fmt.Sprintf("needs_person:%s:%s", strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: %d armed pull request%s wait%s for a person, out of the line", where, n, plural(n), map[bool]string{true: "s", false: ""}[n == 1]),
 				Detail: strings.Join(parts, "\n"), Next: "wp pr todo N, then wp pr ack/reply, or fix it"})
 		}
@@ -2709,6 +2715,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				parts = append(parts, fmt.Sprintf("#%d after %d round%s: %s", p.Number, p.Round, plural(p.Round), clipLine(p.Wait, 110)))
 			}
 			add(CIFinding{Level: "warn", Kind: "gave_up", Repo: l.Repo,
+				Key:    fmt.Sprintf("gave_up:%s:%s", strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: Waypoint gave up on %d armed pull request%s in the last day", where, n, plural(n)),
 				Detail: strings.Join(parts, "\n"), Next: "wp pr babysit N -p " + l.Repo + " to start again once the cause is fixed"})
 		}
@@ -2719,6 +2726,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			}
 			proj := stdcmp.Or(l.Project, l.Repo)
 			add(CIFinding{Level: "warn", Kind: "armed_no_babysitter", Repo: l.Repo,
+				Key:    fmt.Sprintf("armed_no_babysitter:%s:%s", strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: %d armed pull request%s %s no eligible babysit member or runner", where, n, plural(n), map[bool]string{true: "has", false: "have"}[n == 1]),
 				Detail: strings.Join(parts, "\n"),
 				Next:   fmt.Sprintf("add the missing member to project %s or register a Claude Code runner for an owner; Waypoint auto-attaches on the next sweep", proj)})
@@ -2729,11 +2737,13 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				nums[i] = "#" + strconv.Itoa(x)
 			}
 			add(CIFinding{Level: "info", Kind: "early_merge", Repo: l.Repo,
+				Key:    fmt.Sprintf("early_merge:%s:%s", strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: %d merge%s in the last day didn't wait for the full run to pass (%s)", where, n, plural(n), strings.Join(nums, " ")),
 				Detail: "Merged by hand, or with the run cancelled or failed: the base's push run then tests them in full, on the shared runners."})
 		}
 		if st := l.Stacks; stacksFailing(st) {
 			f := CIFinding{Level: "warn", Kind: "stacks_failing", Repo: l.Repo,
+				Key:    fmt.Sprintf("stacks_failing:%s:%s", strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: %s; the line merges one full run at a time", where, stacksFailingSays(st)),
 				Detail: "A candidate is built from the base and the first places of the merge line and gets a full run, so the front can merge on it; when they all fail, each costs a full run of runners and saves no time.",
 				URL:    st.LastRun}
@@ -2752,6 +2762,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			add(f)
 		} else if st.PausedUntil != nil {
 			add(CIFinding{Level: "info", Kind: "stacks_paused", Repo: l.Repo,
+				Key:    fmt.Sprintf("stacks_paused:%s:%s", strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: stacks and batches are paused for %s", where, ShortDuration(st.PausedUntil.Sub(now))),
 				Detail: stacksPausedNote(*st.PausedUntil, now), URL: st.LastRun})
 		}
@@ -2764,6 +2775,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				run, url, found = m.SchedAdvRun, m.SchedAdvURL, fmt.Sprintf("Run #%d (%s) found it. ", m.SchedAdvRun, m.SchedAdvEvent)
 			}
 			add(CIFinding{Level: "warn", Kind: "main_advisories", Repo: m.Repo,
+				Key:    fmt.Sprintf("main_advisories:%s:%s", strings.ToLower(m.Repo), m.Branch),
 				Title:  fmt.Sprintf("%s %s has known advisories (run #%d)", m.Repo, m.Branch, run),
 				Detail: fmt.Sprintf("%snpm audit or govulncheck found a vulnerability on %s. It is still released and deployed; pull requests fail only for advisories they add. Waypoint files one urgent task for it (%q): upgrade or replace the dependency there.", found, m.Branch, advisoriesTaskTitle(m.Repo, m.Branch)),
 				Next:   fmt.Sprintf("wp ci log --repo %s --run %d --job advisories", m.Repo, run), URL: url})
@@ -2784,6 +2796,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				}
 			}
 			add(CIFinding{Level: "problem", Kind: "main_red", Repo: m.Repo,
+				Key:    fmt.Sprintf("main_red:%s:%s", strings.ToLower(m.Repo), m.Branch),
 				Title:  fmt.Sprintf("%s %s's latest push run #%d (%s) ended %s %s ago", m.Repo, m.Branch, m.Run, short(m.SHA), m.Status, ShortDuration(now.Sub(m.At))),
 				Detail: detail,
 				Next:   fmt.Sprintf("wp ci log --repo %s --run %d", m.Repo, m.Run), URL: m.URL})
@@ -2796,6 +2809,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 	for i, l := range d.Lines {
 		if n := l.Stacks.Reasons[endBaseRed]; n >= doctorStacksFailing && !told[i] {
 			add(CIFinding{Level: "info", Kind: "stacks_base_red", Repo: l.Repo,
+				Key:    fmt.Sprintf("stacks_base_red:%s:%s", strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s %s: %s", l.Repo, l.Base, baseRedSays(n, l.Base)),
 				Detail: fmt.Sprintf("Each failed only what %s's tip failed: a full run of runners that said nothing about its heads.", l.Base),
 			})
@@ -2808,6 +2822,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 		}
 		if j.OnePR > 0 {
 			add(CIFinding{Level: "info", Kind: "job_fails_with_pr", Repo: j.Repo, PR: j.OnePR,
+				Key:   fmt.Sprintf("job_fails_with_pr:%s:%s:%s:%d", strings.ToLower(j.Repo), strings.ToLower(j.Workflow), strings.ToLower(j.Name), j.OnePR),
 				Title: fmt.Sprintf("%s %s fails only with #%d in it%s", j.Repo, j.Name, j.OnePR, testsSuffix(j.Tests)),
 				Detail: fmt.Sprintf("Each of its own failures in the last day ran #%d's head: its own run, or merge queue stacks and batches with it. "+
 					"That is the pull request's failure, not a flaky job, so it isn't marked unreliable for them (it passed %d of %d runs: %s).",
@@ -2828,6 +2843,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			f.Level, f.Kind = "info", "job_recovered"
 			f.Title += fmt.Sprintf("; it passes again: its last %d runs passed", j.PassStreak)
 		}
+		f.Key = fmt.Sprintf("%s:%s:%s:%s", f.Kind, strings.ToLower(j.Repo), strings.ToLower(j.Workflow), strings.ToLower(j.Name))
 		if j.P50 > 0 {
 			f.Detail += fmt.Sprintf(" Its full-tier runs take %s (%s at p90).", dur(j.P50), dur(j.P90))
 		}
@@ -2839,12 +2855,12 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 	}
 	p := d.Pool
 	if p.Saturated {
-		add(CIFinding{Level: "warn", Kind: "runners_busy",
+		add(CIFinding{Level: "warn", Kind: "runners_busy", Key: "runners_busy",
 			Title: fmt.Sprintf("Jobs wait for runners: %s typical wait over the last 3h (%s at p90), %.1f waiting on average, pool %.0f%% busy",
 				dur(p.WaitP50_3h), dur(p.WaitP90_3h), p.AvgWaiting3h, p.Busy3h*100),
 			Next: "more runner capacity, or fewer jobs per run (wp ci lint)"})
 	} else if p.Waiting > 0 && p.OldestWait > int64(doctorQueueLong.Seconds()) {
-		add(CIFinding{Level: "warn", Kind: "queue_long", Title: fmt.Sprintf("A job has waited %s for a runner; %d wait", dur(p.OldestWait), p.Waiting),
+		add(CIFinding{Level: "warn", Kind: "queue_long", Key: "queue_long", Title: fmt.Sprintf("A job has waited %s for a runner; %d wait", dur(p.OldestWait), p.Waiting),
 			Next: "wp ci status"})
 	}
 	for _, a := range b.Alerts {
@@ -2855,7 +2871,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 		if level == "" {
 			continue
 		}
-		add(CIFinding{Level: level, Kind: "pool", Title: a.Title, Detail: a.Body, URL: a.URL, key: a.key})
+		add(CIFinding{Level: level, Kind: "pool", Title: a.Title, Detail: a.Body, URL: a.URL, Key: a.key})
 	}
 	doctorUrgentLaneRouting(b, add)
 	d.Findings = append(d.Findings, extra...)
@@ -2996,7 +3012,7 @@ func doctorUrgentLaneRouting(b *CIBoard, add func(CIFinding)) {
 			Detail: "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
 			Next:   "update the repo's workflow runs-on expression to check both pull_request ci-urgent labels and refs/heads/wp-queue/*-urgent",
 			URL:    r.URL,
-			key:    fmt.Sprintf("urgent_lane_missed:%d:%s:%d", r.ForgeID, strings.ToLower(r.Repo), r.RunID)})
+			Key:    urgentLaneMissedKey(r)})
 	}
 }
 

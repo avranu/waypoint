@@ -226,6 +226,23 @@ func (s *Service) collectCISnapshot(
 	out.UrgentPRStalls = projUrgent
 	out.FleetUrgentPRStalls = fleetUrgent
 
+	// Reviewed green unarmed draft PRs and broken default branches (WP-2853).
+	projGreen, fleetGreen, gErr, fgErr := s.collectGreenUnarmedDrafts(ctx, projectID, now, includeServerWide)
+	recordErr("ci.green_unarmed_drafts", gErr)
+	if includeServerWide {
+		recordErr("ci.fleet_green_unarmed_drafts", fgErr)
+	}
+	out.GreenUnarmedDrafts = projGreen
+	out.FleetGreenUnarmedDrafts = fleetGreen
+
+	projMains, fleetMains, mErr, fmErr := s.collectBrokenDefaultBranches(ctx, projectID, now, includeServerWide)
+	recordErr("ci.broken_default_branches", mErr)
+	if includeServerWide {
+		recordErr("ci.fleet_broken_default_branches", fmErr)
+	}
+	out.BrokenDefaultBranches = projMains
+	out.FleetBrokenDefaultBranches = fleetMains
+
 	// Queue wait seconds (ci_jobs.wait_s in window, falling back to ci_runs started_at - created_at).
 	var waitVals []float64
 	rows, err := s.db.R.QueryContext(ctx, `
