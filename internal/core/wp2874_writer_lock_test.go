@@ -161,15 +161,32 @@ func TestWP2874RoundFamilyQueryPlans(t *testing.T) {
 			forbid:    []string{"SCAN code_audits"},
 		},
 		{
-			name: "onceHelpersRanInRun",
-			query: `SELECT DISTINCT h.check_name FROM work_log w CROSS JOIN code_audits a ON (a.request_key IN (
-					printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
-					OR (a.request_key >= printf('review-round:%d:family:', w.id) AND a.request_key < printf('review-round:%d:family;', w.id)))
-				CROSS JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
-				WHERE w.kind = 'review' AND w.run_id = ? AND w.id < ? AND h.check_name IN (SELECT value FROM json_each(?))`,
+			name:      "onceHelpersRanInRun",
+			query:     onceHelpersRanInRunSQL,
 			args:      []any{int64(1), int64(50), `["goals"]`},
 			wantIndex: []string{"code_audits_request_key", "audit_helper_runs_audit"},
 			forbid:    []string{"SCAN a", "SCAN code_audits", "SCAN h", "audit_helper_runs_check"},
+		},
+		{
+			name:      "onceHelpersRanInLoop",
+			query:     onceHelpersRanInLoopPrefixSQL + "(1, 2)" + onceHelpersRanInLoopSuffixSQL,
+			args:      []any{`["goals"]`},
+			wantIndex: []string{"code_audits_request_key", "audit_helper_runs_audit"},
+			forbid:    []string{"SCAN a", "SCAN code_audits", "SCAN h", "audit_helper_runs_check"},
+		},
+		{
+			name:      "cancelRoundAudits",
+			query:     cancelRoundAuditsSQL,
+			args:      []any{AuditReview, k1, k2, k3, famLo, famHi, int64(42)},
+			wantIndex: []string{"code_audits_open"},
+			forbid:    []string{"SCAN a", "SCAN code_audits"},
+		},
+		{
+			name:      "floorBarCouncilSiblings",
+			query:     floorBarCouncilSiblingsSQL,
+			args:      []any{famLo, famHi},
+			wantIndex: []string{"code_audits_open"},
+			forbid:    []string{"SCAN a", "SCAN code_audits", "SCAN j"},
 		},
 	}
 

@@ -235,13 +235,19 @@ func (s *Service) noteRoundHead(ctx context.Context, roundID, headTime int64, he
 // that was replaced: its audit, its reviewer's, and any multi-model council
 // siblings (WP-1325, WP-2067). The sweep would cancel them in time
 // (cancelOrphanReviewAudits); this stops them at once.
+const (
+	cancelRoundAuditsSQL = `SELECT a.id FROM code_audits a
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
+		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR (a.request_key >= ? AND a.request_key < ?)
+			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`
+	floorBarCouncilSiblingsSQL = `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+		WHERE a.request_key >= ? AND a.request_key < ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`
+)
+
 func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
 	k1, k2, k3 := roundAuditKeys(roundID)
 	famLo, famHi := roundFamilyRange(roundID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a
-		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
-		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR (a.request_key >= ? AND a.request_key < ?)
-			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`,
+	rows, err := s.db.R.QueryContext(ctx, cancelRoundAuditsSQL,
 		AuditReview, k1, k2, k3, famLo, famHi, roundID)
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
 }
@@ -2754,8 +2760,7 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 				}
 			}
 			famLo, famHi := roundFamilyRange(roundID)
-			rows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-				WHERE a.request_key >= ? AND a.request_key < ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`, famLo, famHi)
+			rows, rerr := s.db.R.QueryContext(ctx, floorBarCouncilSiblingsSQL, famLo, famHi)
 			if rerr != nil {
 				s.log.WarnContext(ctx, "review round: council siblings to cancel couldn't be listed", "round", roundID, "err", rerr)
 			} else {

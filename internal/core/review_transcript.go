@@ -477,7 +477,7 @@ const transcriptReviewSettledSQL = `(h.state IN ('done', 'partial', 'failed') OR
 const (
 	transcriptReviewRanInRunSQL = `SELECT EXISTS (
 		SELECT 1 FROM work_log w
-		CROSS JOIN code_audits a ON (a.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':retry')
+		CROSS JOIN code_audits a ON (a.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':other')
 			OR (a.request_key >= ('review-round:' || w.id || ':family:') AND a.request_key < ('review-round:' || w.id || ':family;')))
 		CROSS JOIN audit_helper_runs h ON h.audit_id = a.id
 		WHERE w.run_id = ? AND w.kind = 'review' AND w.id < ?

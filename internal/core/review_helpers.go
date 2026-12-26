@@ -677,6 +677,20 @@ func (s *Service) panelOrder(ctx context.Context, checks []PanelCheck, round int
 // have a done answered run in an earlier round of the same run. Checking per
 // check (instead of all-or-nothing) ensures disabling one once-check does not
 // cause the remaining once-checks to re-run on every round (audit 2383.5).
+const (
+	onceHelpersRanInRunSQL = `SELECT DISTINCT h.check_name FROM work_log w CROSS JOIN code_audits a ON (a.request_key IN (
+			printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
+			OR (a.request_key >= printf('review-round:%d:family:', w.id) AND a.request_key < printf('review-round:%d:family;', w.id)))
+		CROSS JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
+		WHERE w.kind = 'review' AND w.run_id = ? AND w.id < ? AND h.check_name IN (SELECT value FROM json_each(?))`
+	onceHelpersRanInLoopPrefixSQL = `SELECT DISTINCT h.check_name FROM work_log w CROSS JOIN code_audits a ON (a.request_key IN (
+			printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
+			OR (a.request_key >= printf('review-round:%d:family:', w.id) AND a.request_key < printf('review-round:%d:family;', w.id)))
+		CROSS JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
+		WHERE w.id IN `
+	onceHelpersRanInLoopSuffixSQL = ` AND h.check_name IN (SELECT value FROM json_each(?))`
+)
+
 func (s *Service) onceHelpersRanInRun(ctx context.Context, review *roundRow) (map[string]bool, error) {
 	ran := map[string]bool{}
 	var once []string
@@ -689,11 +703,7 @@ func (s *Service) onceHelpersRanInRun(ctx context.Context, review *roundRow) (ma
 	var rows *sql.Rows
 	var err error
 	if review.runID.Valid {
-		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT h.check_name FROM work_log w CROSS JOIN code_audits a ON (a.request_key IN (
-				printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
-				OR (a.request_key >= printf('review-round:%d:family:', w.id) AND a.request_key < printf('review-round:%d:family;', w.id)))
-			CROSS JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
-			WHERE w.kind = 'review' AND w.run_id = ? AND w.id < ? AND h.check_name IN (SELECT value FROM json_each(?))`,
+		rows, err = s.db.R.QueryContext(ctx, onceHelpersRanInRunSQL,
 			review.runID.Int64, review.id, string(names))
 	} else if review.issueID == 0 && review.branch != "" {
 		loop, lerr := s.againLoopOf(ctx, review.id, 0)
@@ -701,11 +711,7 @@ func (s *Service) onceHelpersRanInRun(ctx context.Context, review *roundRow) (ma
 			return ran, lerr
 		}
 		// #nosec G202 -- loop.in is a list of row IDs read from the database
-		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT h.check_name FROM work_log w CROSS JOIN code_audits a ON (a.request_key IN (
-				printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
-				OR (a.request_key >= printf('review-round:%d:family:', w.id) AND a.request_key < printf('review-round:%d:family;', w.id)))
-			CROSS JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
-			WHERE w.id IN `+loop.in+` AND h.check_name IN (SELECT value FROM json_each(?))`, string(names))
+		rows, err = s.db.R.QueryContext(ctx, onceHelpersRanInLoopPrefixSQL+loop.in+onceHelpersRanInLoopSuffixSQL, string(names))
 	} else {
 		return ran, nil
 	}
@@ -836,6 +842,10 @@ func (d *panelDeferrals) load(ctx context.Context) {
 			}
 			d.holds[round] = append(d.holds[round], id)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		d.s.log.WarnContext(ctx, "read which sibling panels are running", "err", err)
+		d.holds = nil
 	}
 	_ = rows.Close()
 	for round := range d.holds {
@@ -973,10 +983,10 @@ func (p panelAudit) live() bool { return p.status == AuditQueued || p.status == 
 
 // roundPanelAuditsQ are the round's audits that have its Haiku panel, oldest
 // first, without the audit except. What a job ran is read from the input its
-// claim recorded (applyPriorPanelQ), so an audit whose job a runner took
-// without the panel isn't one, whatever the audit asked for. An audit between
-// attempts counts by what it asks for: its next job starts with that. Both
-// rules on who holds the panel read this one list: the claim's
+// claim recorded (stripPanelIfHeldElsewhereQ), so an audit whose job a runner
+// took without the panel isn't one, whatever the audit asked for. An audit
+// between attempts counts by what it asks for: its next job starts with that.
+// Both rules on who holds the panel read this one list: the claim's
 // (roundPanelHeldElsewhereQ) and, after it, the round's (panelHolder).
 func (s *Service) roundPanelAuditsQ(ctx context.Context, q queryer, round, except int64) ([]panelAudit, error) {
 	k1, k2, k3 := roundAuditKeys(round)
