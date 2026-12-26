@@ -65,8 +65,8 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 		if j2.CLI != "opencode" || j2.Model != opencode.OpenLLMsCode {
 			t.Fatalf("fallback job = %s/%s, want opencode/%s", j2.CLI, j2.Model, opencode.OpenLLMsCode)
 		}
-		if j2.GatewayWeakest != babysitFloorBar || j2.GatewayPaid != "fallback" {
-			t.Fatalf("fallback routing = weakest:%q paid:%q, want %q/fallback", j2.GatewayWeakest, j2.GatewayPaid, babysitFloorBar)
+		if j2.GatewayWeakest != babysitFloorBar || j2.GatewayPaid != "never" {
+			t.Fatalf("fallback routing = weakest:%q paid:%q, want %q/never", j2.GatewayWeakest, j2.GatewayPaid, babysitFloorBar)
 		}
 		if b.Rounds[len(b.Rounds)-1].Model != opencode.OpenLLMsCode {
 			t.Errorf("recorded round model = %q, want %q", b.Rounds[len(b.Rounds)-1].Model, opencode.OpenLLMsCode)
@@ -158,8 +158,8 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 			t.Fatalf("assessor round froze instead of falling back: state=%s wait=%q", b.State, b.Wait)
 		}
 		j := agentJobForID(t, be.s, b.JobID)
-		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitStrongBar || j.GatewayPaid != "fallback" {
-			t.Fatalf("escalated fallback = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=fallback",
+		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitStrongBar || j.GatewayPaid != "never" {
+			t.Fatalf("escalated fallback = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=never",
 				j.CLI, j.Model, j.GatewayWeakest, j.GatewayPaid, opencode.OpenLLMsCode, babysitStrongBar)
 		}
 	})
@@ -207,9 +207,18 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 			t.Fatalf("expected OpenLLMs fallback during Claude quota hold, got state=%s wait=%q", b.State, b.Wait)
 		}
 		j := agentJobForID(t, be.s, b.JobID)
-		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitFloorBar || j.GatewayPaid != "fallback" {
-			t.Fatalf("job = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=fallback",
+		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitFloorBar || j.GatewayPaid != "never" {
+			t.Fatalf("job = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=never",
 				j.CLI, j.Model, j.GatewayWeakest, j.GatewayPaid, opencode.OpenLLMsCode, babysitFloorBar)
+		}
+		// If the free-only OpenLLMs pool has no model at the bar during a temporary
+		// pace hold, opencode backs off and the babysit rests cleanly under WP-2460
+		// without burning paid quota or oscillating.
+		be.failWith(b.JobID, "opencode's model refused: no_model_at_bar: nothing at the quality bar")
+		be.step()
+		b = be.babysit()
+		if b.JobID != 0 || b.State != BabysitResting || !isBabysitQuotaWait(b.Wait) {
+			t.Fatalf("after free-only no_model_at_bar during pace hold: state=%s job=%d wait=%q, want resting on Claude quota", b.State, b.JobID, b.Wait)
 		}
 	})
 }
@@ -233,8 +242,8 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 			t.Fatal("expected gateway/audit check job")
 		}
 		j1 := agentJobOf(t, w1.Job)
-		if j1.CLI != GatewayCLI || j1.Model != gatewayAuditModel || j1.GatewayWeakest != reviewFloorBar || !j1.GatewayNoFeedback {
-			t.Fatalf("slot 0 job = %+v, want gateway/audit weakest=%q noFeedback=true", j1, reviewFloorBar)
+		if j1.CLI != GatewayCLI || j1.Model != gatewayAuditModel || j1.GatewayWeakest != reviewFloorBar || j1.GatewayPaid != "never" || !j1.GatewayNoFeedback {
+			t.Fatalf("slot 0 job = %+v, want gateway/audit weakest=%q paid=never noFeedback=true", j1, reviewFloorBar)
 		}
 
 		// Fail gateway/audit -> advances to slot 1: opencode/openllms/review-verify with reviewFloorBar.
@@ -245,8 +254,8 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 			t.Fatal("expected opencode/openllms/review-verify fallback check job")
 		}
 		j2 := agentJobOf(t, w2.Job)
-		if j2.CLI != "opencode" || j2.Model != opencode.OpenLLMsVerify || j2.GatewayWeakest != reviewFloorBar || j2.GatewayPaid != "fallback" {
-			t.Fatalf("slot 1 job = %+v, want opencode/%s weakest=%q paid=fallback", j2, opencode.OpenLLMsVerify, reviewFloorBar)
+		if j2.CLI != "opencode" || j2.Model != opencode.OpenLLMsVerify || j2.GatewayWeakest != reviewFloorBar || j2.GatewayPaid != "never" {
+			t.Fatalf("slot 1 job = %+v, want opencode/%s weakest=%q paid=never", j2, opencode.OpenLLMsVerify, reviewFloorBar)
 		}
 
 		// Fail opencode -> advances to slot 2: local claude/haiku fallback.
@@ -530,6 +539,104 @@ func TestOpenLLMsFeatureRequiredAtClaimTime(t *testing.T) {
 	}
 	if w2.Job == nil || w2.Job.ID != job.ID {
 		t.Fatalf("FeatureOpenLLMs runner poll = %+v, want job #%d", w2.Job, job.ID)
+	}
+
+	// Plain openllms/free jobs without routing fields must also require FeatureOpenLLMs (WP-2883).
+	rawFree, _ := json.Marshal(AgentJob{
+		CLI:        "opencode",
+		Model:      opencode.OpenLLMsFree,
+		Prompt:     "review diff",
+		Repo:       "https://git.example.com/me/app.git",
+		Base:       "feat",
+		ReadOnly:   true,
+		Permission: AgentRead,
+	})
+	freeJob, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: be.admin.User.ID,
+		Input:   rawFree,
+		Source:  prReconcileSource,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob openllms/free: %v", err)
+	}
+	w3, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: plainOpencode.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w3.Job != nil {
+		t.Fatalf("runner without FeatureOpenLLMs claimed plain openllms/free job #%d", w3.Job.ID)
+	}
+	w4, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: openLLMsBox.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w4.Job == nil || w4.Job.ID != freeJob.ID {
+		t.Fatalf("FeatureOpenLLMs runner poll for openllms/free = %+v, want job #%d", w4.Job, freeJob.ID)
+	}
+
+	// auditRunnersWhy and offClaudeRunnable must also require FeatureOpenLLMs
+	// for opencode + openllms/* models and allow SignedIn=false when FeatureOpenLLMs is present.
+	bob := be.user("bob-ol-check", false)
+	yes, no := true, false
+	plainBob, err := be.s.RegisterRunner(be.ctx, bob, RunnerRegistration{
+		Name:     "bob-plain-oc",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &yes}},
+		Features: []string{FeatureAudit},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = plainBob
+	olModel := AgentModel{CLI: "opencode", Model: opencode.OpenLLMsReview}
+	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); why == "" || !strings.Contains(why, "OpenLLMs") {
+		t.Fatalf("auditRunnersWhy without FeatureOpenLLMs = %q, want OpenLLMs error", why)
+	}
+	if _, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAudit,
+		OwnerID: bob.User.ID,
+		Input:   rawFree,
+		Source:  auditSource,
+		Timeout: 600,
+	}); err == nil || !strings.Contains(err.Error(), "OpenLLMs") {
+		t.Fatalf("EnqueueRunnerJob without FeatureOpenLLMs = %v, want OpenLLMs error", err)
+	}
+	if be.s.offClaudeRunnable(be.ctx, bob.User.ID, "", "")(olModel) {
+		t.Fatal("offClaudeRunnable returned true for opencode/openllms/* on a runner lacking FeatureOpenLLMs")
+	}
+	if be.s.hasOnlineAuditRunnerForModel(be.ctx, bob.User.ID, olModel) {
+		t.Fatal("hasOnlineAuditRunnerForModel returned true for opencode/openllms/* on a runner lacking FeatureOpenLLMs")
+	}
+	// Runner with FeatureOpenLLMs + SignedIn=false but lacking FeatureAudit must report older wp, not generic error.
+	if _, err := be.s.RegisterRunner(be.ctx, bob, RunnerRegistration{
+		Name:     "bob-old-ol-oc",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &no}},
+		Features: []string{FeatureOpenLLMs},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); !strings.Contains(why, "bob-old-ol-oc runs an older wp") {
+		t.Fatalf("auditRunnersWhy with old FeatureOpenLLMs runner = %q, want older wp message", why)
+	}
+	if _, err := be.s.RegisterRunner(be.ctx, bob, RunnerRegistration{
+		Name:     "bob-ol-oc",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &no}},
+		Features: []string{FeatureAudit, FeatureOpenLLMs},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); why != "" {
+		t.Fatalf("auditRunnersWhy rejected opencode/openllms/* on FeatureOpenLLMs runner with SignedIn=false: %q", why)
+	}
+	if !be.s.offClaudeRunnable(be.ctx, bob.User.ID, "", "")(olModel) {
+		t.Fatal("offClaudeRunnable returned false for opencode/openllms/* on FeatureOpenLLMs runner with SignedIn=false")
+	}
+	if !be.s.hasOnlineAuditRunnerForModel(be.ctx, bob.User.ID, olModel) {
+		t.Fatal("hasOnlineAuditRunnerForModel returned false for opencode/openllms/* on FeatureOpenLLMs runner with SignedIn=false")
 	}
 }
 

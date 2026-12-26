@@ -248,7 +248,7 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 	t.Setenv("WP_ANTIGRAVITY_HOOKS", agyHooks)
 	t.Setenv("WP_GEMINI_SETTINGS", geminiSettings)
 	t.Setenv("WP_CODEX_HOOKS", codexHooks)
-	swapHookExe(t, "/usr/local/bin/wp")
+	swapHookExe(t, "/nonexistent/bin/wp")
 
 	oldInstalled, oldClaude, oldCLIs, oldSvc := harnessInstalledFn, claudeInstalled, detectCLIsFn, runnerServiceFn
 	claudeInstalled = func() bool { return false }

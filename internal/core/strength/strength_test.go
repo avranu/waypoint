@@ -426,3 +426,35 @@ func TestStripBedrockClaudeAndNormalizeClaudeDots(t *testing.T) {
 		t.Errorf("StripProviderPrefixes(bedrock/...) = %q, want us.anthropic.claude-opus-5-6", got)
 	}
 }
+
+// RankedFamilyModels returns one parsed candidate per ranked family, tiers
+// 1..4 all covered (WP-6118.1).
+func TestRankedFamilyModels(t *testing.T) {
+	models := RankedFamilyModels()
+	total := 0
+	for _, tier := range tiers {
+		total += len(tier)
+	}
+	if len(models) != total {
+		t.Fatalf("RankedFamilyModels() = %d models, want one per ranked family (%d)", len(models), total)
+	}
+	seenTier := map[int]bool{}
+	for _, m := range models {
+		if !m.Known() {
+			t.Errorf("representative %q parses unknown (Family=%q)", m.Name, m.Family)
+			continue
+		}
+		// Versions are stripped (WP-6124.1): a versioned representative
+		// ("gpt-5", "o3") would compare weaker than a newer same-lineage
+		// finder and poison satisfiability; tier alone must decide.
+		if m.Major != 0 || m.Minor != 0 {
+			t.Errorf("representative %q carries version %d.%d, want 0.0", m.Name, m.Major, m.Minor)
+		}
+		seenTier[m.Tier()] = true
+	}
+	for tier := TierFast; tier <= TierApex; tier++ {
+		if !seenTier[tier] {
+			t.Errorf("no ranked representative at tier %d in %v", tier, models)
+		}
+	}
+}
