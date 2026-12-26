@@ -998,16 +998,19 @@ const holdingRun = `SELECT h.id FROM (SELECT id, ended_at, outcome FROM agent_ru
 // ending give its task up is the claim's lease, which only its own reports
 // renew; until then, the person can still take the task by name.
 func (s *Service) heldElsewhere(ctx context.Context, actor *Actor, issueID int64, id string) string {
+	return s.heldElsewhereTx(ctx, s.db.R, actor, issueID, id, s.nowMS())
+}
+
+func (s *Service) heldElsewhereTx(ctx context.Context, q queryer, actor *Actor, issueID int64, id string, now int64) string {
 	if actor.Session == 0 {
 		return ""
 	}
 	var sess sql.NullInt64
 	var state, cwd, machine string
 	var seen int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT r.session_id, coalesce(x.state, ''), coalesce(x.last_seen_at, 0), coalesce(x.cwd, ''), coalesce(x.machine, '')
+	err := q.QueryRowContext(ctx, `SELECT r.session_id, coalesce(x.state, ''), coalesce(x.last_seen_at, 0), coalesce(x.cwd, ''), coalesce(x.machine, '')
 		FROM agent_runs r LEFT JOIN agent_sessions x ON x.id = r.session_id
 		WHERE r.id = (`+holdingRun+`)`, issueID, id).Scan(&sess, &state, &seen, &cwd, &machine)
-	now := s.nowMS()
 	if err != nil || !sess.Valid || sess.Int64 == actor.Session || sessionState(state, seen, now) == SessionEnded {
 		return ""
 	}
@@ -1695,73 +1698,66 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 	if err != nil {
 		return "", err
 	}
-	now := s.nowMS()
-	held := i.ClaimedBy == id && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now
-	if held {
-		if where := s.heldElsewhere(ctx, actor, i.ID, id); where != "" {
-			return "", invalid("%s: %s", i.Key, where)
-		}
-		// Route through claimIssueRecoverable when the claiming session ended
-		// cleanly (leaving ClaimedBy set) or a failed stage needs recovery, so
-		// stale failed-batch archival and anti-self-reset always run (WP-2679).
-		if !s.issueClaimLive(ctx, i) || s.hasFailedStage(ctx, i.ID) {
-			held = false
-		} else if active, _, blocked, serr := s.checkActiveStageClaimTx(ctx, nil, actor, i, id, true, now); serr == nil && blocked {
-			return "", stageHeldByLiveSessionErr("resume", i, active)
-		}
-	}
-	recovered := false
-	if !held {
-		var cerr error
-		recovered, cerr = s.claimIssueRecoverable(ctx, actor, i.ID, id, true)
-		if cerr != nil {
-			return "", cerr
-		}
-		if recovered {
-			s.archiveStaleFailedBatch(ctx, i.ProjectID, i.ID)
-		}
-	}
-	var handoff *SessionHandoffState
+	var (
+		recovered bool
+		handoff   *SessionHandoffState
+	)
 	err = s.write(ctx, actor, func(t *tx) error {
-		var activeStage *StructuredStageRun
-		var preserveStageSession bool
+		now := s.nowMS()
+		curIss, ierr := s.issueByID(ctx, t, i.ID, false)
+		if ierr != nil {
+			return ierr
+		}
+		held := curIss.ClaimedBy == id && curIss.ClaimedUntil != nil && curIss.ClaimedUntil.UnixMilli() > now
 		if held {
-			curIss, ierr := s.issueByID(ctx, t, i.ID, false)
-			if ierr != nil {
-				return ierr
+			if where := s.heldElsewhereTx(ctx, t, actor, curIss.ID, id, now); where != "" {
+				return invalid("%s: %s", curIss.Key, where)
 			}
-			claimLive := s.issueClaimLiveTx(ctx, t, curIss, now)
-			var blocked bool
-			var serr error
-			activeStage, preserveStageSession, blocked, serr = s.checkActiveStageClaimTx(ctx, t, actor, curIss, id, claimLive, now)
+			// Route through claimIssueTxRecoverable when the claiming session ended
+			// cleanly (leaving ClaimedBy set) or a failed stage needs recovery, so
+			// stale failed-batch archival and anti-self-reset always run (WP-2679).
+			if !s.issueClaimLiveTx(ctx, t, curIss, now) || s.hasFailedStage(ctx, curIss.ID) {
+				held = false
+			}
+		}
+		var openedN int64
+		if !held {
+			if cerr := s.claimIssueTxRecoverable(ctx, t, actor, curIss.ID, id, true, &recovered); cerr != nil {
+				return cerr
+			}
+		} else {
+			activeStage, preserveStageSession, blocked, serr := s.checkActiveStageClaimTx(ctx, t, actor, curIss, id, true, now)
 			if serr != nil {
 				return serr
 			}
 			if blocked {
 				return stageHeldByLiveSessionErr("resume", curIss, activeStage)
 			}
-		}
-		opened, err := t.ExecContext(ctx, `INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, session_id) SELECT ?,?,?,?,?,?
-			WHERE NOT EXISTS (SELECT 1 FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL)`,
-			i.ID, id, i.Step, nullUser(actor.ID()), now, nullUser(actor.Session), i.ID, id)
-		if err != nil {
-			return err
-		}
-		openedN, _ := opened.RowsAffected()
-		s.recordRun(ctx, t, actor, i.ID, id, opened)
-		if _, err := t.ExecContext(ctx, `UPDATE issues SET claimed_until = ? WHERE id = ? AND claimed_by = ?`, now+ClaimLease.Milliseconds(), i.ID, id); err != nil {
-			return err
-		}
-		if held {
+			res, err := t.ExecContext(ctx, `UPDATE issues SET claimed_until = ? WHERE id = ? AND claimed_by = ?`, now+ClaimLease.Milliseconds(), curIss.ID, id)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return errAlreadyClaimed
+			}
+			opened, err := t.ExecContext(ctx, `INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, session_id) SELECT ?,?,?,?,?,?
+				WHERE NOT EXISTS (SELECT 1 FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL)`,
+				curIss.ID, id, curIss.Step, nullUser(actor.ID()), now, nullUser(actor.Session), curIss.ID, id)
+			if err != nil {
+				return err
+			}
+			openedN, _ = opened.RowsAffected()
+			s.recordRun(ctx, t, actor, curIss.ID, id, opened)
 			if err := s.transferStageOwnershipTx(ctx, t, actor, activeStage, preserveStageSession); err != nil {
 				return err
 			}
+			t.emit(&Event{Kind: EvIssueUpdated, ProjectID: curIss.ProjectID, IssueID: curIss.ID, IssueKey: curIss.Key, Field: "claim", New: id})
 		}
 		var entry int64
 		resumedTimer := false
 		err = t.QueryRowContext(ctx, `SELECT id FROM time_entries WHERE user_id = ? AND agent = ? AND issue_id = ? AND paused = 1
 			AND NOT EXISTS (SELECT 1 FROM time_entries r WHERE r.user_id = ? AND r.agent = ? AND r.ended_at IS NULL)
-			ORDER BY id DESC LIMIT 1`, actor.ID(), id, i.ID, actor.ID(), id).Scan(&entry)
+			ORDER BY id DESC LIMIT 1`, actor.ID(), id, curIss.ID, actor.ID(), id).Scan(&entry)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 		case err != nil:
@@ -1774,19 +1770,19 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 			resumedTimer = true
 			t.emit(&Event{Kind: EvTimer, UserID: actor.ID()})
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE time_entries SET paused = 0 WHERE user_id = ? AND agent = ? AND issue_id = ? AND paused = 1`, actor.ID(), id, i.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE time_entries SET paused = 0 WHERE user_id = ? AND agent = ? AND issue_id = ? AND paused = 1`, actor.ID(), id, curIss.ID); err != nil {
 			return err
 		}
 		if transitioned := !held || openedN > 0 || resumedTimer; transitioned || !onlyOwn {
-			handoff = s.snapshotHandoffTx(ctx, t, i.ID, id, actor.Session, HandoffTriggerResume)
+			handoff = s.snapshotHandoffTx(ctx, t, curIss.ID, id, actor.Session, HandoffTriggerResume)
 		}
-		t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "claim", New: id})
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
 	if recovered {
+		s.archiveStaleFailedBatch(ctx, i.ProjectID, i.ID)
 		if updated, ierr := s.issueByID(ctx, s.db.R, i.ID, true); ierr == nil && updated != nil {
 			s.ensureTaskStrategy(ctx, actor, updated, "")
 		}
