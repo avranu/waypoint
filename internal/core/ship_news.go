@@ -30,9 +30,15 @@ const (
 	// shipNewsRecheck is how often a wait reads the round's state again, for
 	// what no message announces (the pull request opening).
 	shipNewsRecheck = 25 * time.Second
+)
+
+var (
 	// shipWaitLinger keeps a wait registered after its call returned, so the
 	// client's reconnect gap doesn't lose the news it queued for.
 	shipWaitLinger = 15 * time.Second
+	// shipWaitLapseSlack is added after a linger window before the cleanup
+	// timer fires so s.now() is past e.until.
+	shipWaitLapseSlack = time.Second
 )
 
 // ShipPull is a pull request of a round's branch. On an ended round it also
@@ -73,8 +79,25 @@ func waitKey(task int64, branch string) shipWaitKey {
 
 // shipWaits is the registry of waits, by session and task (or branch).
 type shipWaits struct {
-	mu sync.Mutex
-	by map[int64]map[shipWaitKey]*shipWaitEntry
+	mu      sync.Mutex
+	by      map[int64]map[shipWaitKey]*shipWaitEntry
+	timers  map[uint64]*time.Timer
+	nextID  uint64
+	closed  bool
+	lapsing sync.WaitGroup
+}
+
+// close stops pending lapse timers and waits for any in-flight lapse callback
+// so nothing touches the service or DB after shutdown (WP-2639).
+func (w *shipWaits) close() {
+	w.mu.Lock()
+	w.closed = true
+	for id, t := range w.timers {
+		t.Stop()
+		delete(w.timers, id)
+	}
+	w.mu.Unlock()
+	w.lapsing.Wait()
 }
 
 type shipWaitEntry struct {
@@ -298,12 +321,51 @@ func (s *Service) openWaitKey(session int64, key shipWaitKey, pr int64) func(lin
 				}
 			}
 			e.syncUntil()
+			if hold == 0 {
+				// No linger requested: drop the entry immediately if nothing
+				// else holds it instead of arming a 1s AfterFunc that can race
+				// with Service.Wait() (WP-2639). Calling s.goBG under w.mu
+				// orders s.bg.Add(1) before shipWaits.close() returns.
+				now := s.now()
+				if e.open == 0 && !now.Before(e.until) && w.by[session][key] == e {
+					delete(w.by[session], key)
+					if len(w.by[session]) == 0 {
+						delete(w.by, session)
+					}
+					if !w.closed && s.bgCtx != nil && s.bgCtx.Err() == nil {
+						s.goBG(func() { s.releaseBatchWaiting(s.bgCtx, session, true) })
+					}
+				}
+			} else if !w.closed {
+				if w.timers == nil {
+					w.timers = map[uint64]*time.Timer{}
+				}
+				w.nextID++
+				tid := w.nextID
+				w.timers[tid] = time.AfterFunc(hold+shipWaitLapseSlack, func() {
+					s.runShipWaitLapsed(session, tid)
+				})
+			}
 			w.mu.Unlock()
-			time.AfterFunc(hold+time.Second, func() {
-				s.goBG(func() { s.shipWaitLapsed(context.Background(), session) })
-			})
 		})
 	}
+}
+
+// runShipWaitLapsed runs the scheduled linger expiry under shipWaits.lapsing
+// rather than calling s.goBG (s.bg.Add) from a timer goroutine, so it never
+// races with Service.Wait() and drains cleanly on Service.Close() (WP-2639).
+func (s *Service) runShipWaitLapsed(session int64, timerID uint64) {
+	w := &s.shipWaits
+	w.mu.Lock()
+	delete(w.timers, timerID)
+	if w.closed || s.bgCtx == nil || s.bgCtx.Err() != nil {
+		w.mu.Unlock()
+		return
+	}
+	w.lapsing.Add(1)
+	w.mu.Unlock()
+	defer w.lapsing.Done()
+	s.shipWaitLapsed(s.bgCtx, session)
 }
 
 // shipWaitLapsed drops the session's registrations that ran out and, if any

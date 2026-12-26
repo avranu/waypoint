@@ -617,6 +617,7 @@ func (s *Service) SetClock(f func() time.Time) { s.k.SetClock(f) }
 func (s *Service) Close() {
 	s.jobs.stop()
 	s.bgCancel()
+	s.shipWaits.close()
 }
 
 // Wait blocks until background deliveries finish.

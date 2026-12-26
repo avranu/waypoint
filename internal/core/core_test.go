@@ -66,7 +66,10 @@ func envOn(t *testing.T, d *db.DB, clock time.Time) *env {
 	s.StartHub()
 	e := &env{t: t, s: s, ctx: context.Background(), clock: clock}
 	s.SetClock(e.clockNow)
-	t.Cleanup(s.Wait)
+	t.Cleanup(func() {
+		s.Close()
+		s.Wait()
+	})
 	return e
 }
 

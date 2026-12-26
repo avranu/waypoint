@@ -1286,3 +1286,84 @@ func TestPostToSessionHoldsRoundNewsOnReadError(t *testing.T) {
 		t.Errorf("postToSession enqueued %d job(s) for unreadable round news, want 0", len(a.jobs)-jobsBefore)
 	}
 }
+
+// WP-2639: AwaitShipNews ending with linger=false (ended round or cancelled
+// context) or linger=true (timer expiry) must not call s.goBG / bg.Add from an
+// untracked time.AfterFunc concurrently with s.Wait(), and Service.Close() must
+// cancel pending lapse timers cleanly.
+func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
+	t.Run("linger false drops immediately without racing Wait", func(t *testing.T) {
+		a, held, round := shipNewsEnv(t)
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_stop', 'deferred') WHERE id = ?`, round); err != nil {
+			t.Fatal(err)
+		}
+		for range 20 {
+			got := a.await(held.Key, 50*time.Millisecond)
+			if got.Outcome != ShipNewsEnded {
+				t.Fatalf("got %+v, want %s", got, ShipNewsEnded)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		a.s.shipWaits.mu.Lock()
+		timers := len(a.s.shipWaits.timers)
+		entries := len(a.s.shipWaits.by[a.session])
+		a.s.shipWaits.mu.Unlock()
+		if timers != 0 || entries != 0 {
+			t.Fatalf("after linger=false: timers=%d entries=%d, want 0/0", timers, entries)
+		}
+		deadline := time.Now().Add(1200 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			a.s.Wait()
+			time.Sleep(time.Millisecond)
+		}
+	})
+
+	t.Run("linger true lapse timer fires cleanly alongside Wait and Close cancels pending timers", func(t *testing.T) {
+		oldLinger, oldSlack := shipWaitLinger, shipWaitLapseSlack
+		shipWaitLinger = 10 * time.Millisecond
+		shipWaitLapseSlack = 10 * time.Millisecond
+		t.Cleanup(func() {
+			shipWaitLinger = oldLinger
+			shipWaitLapseSlack = oldSlack
+		})
+
+		a, held, round := shipNewsEnv(t)
+		key := a.queueNews(t, "audit:", round, "findings")
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		// Advance the service clock monotonically with wall time so the
+		// real-time linger timer always sees s.now() >= e.until when it fires,
+		// regardless of goroutine scheduling delays.
+		a.s.Wait()
+		base := a.clockNow()
+		wallStart := time.Now()
+		a.s.SetClock(func() time.Time { return base.Add(time.Since(wallStart)) })
+
+		end := a.s.openShipWait(a.session, held.ID)
+		end()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			a.s.Wait()
+			if st, _ := a.messageState(key); st == MessageSending {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if st, _ := a.messageState(key); st != MessageSending {
+			t.Fatalf("queued news state = %s, want %s after linger timer lapsed", st, MessageSending)
+		}
+
+		// Close stops any pending linger timer cleanly.
+		shipWaitLinger = time.Hour
+		end2 := a.s.openShipWait(a.session, held.ID)
+		end2()
+		a.s.Close()
+		a.s.shipWaits.mu.Lock()
+		remaining := len(a.s.shipWaits.timers)
+		a.s.shipWaits.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("Close left %d pending shipWait timers", remaining)
+		}
+	})
+}
