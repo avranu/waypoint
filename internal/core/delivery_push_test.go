@@ -1067,4 +1067,48 @@ func TestT3AutoWakeOnDisagreedMarkCheck(t *testing.T) {
 	if w3 := a.poll(a.admin, box, RunnerPoll{}); w3.Job != nil {
 		t.Fatalf("duplicate tellCheck after delivery enqueued second job: %+v", w3.Job)
 	}
+
+	// 4. Direct immediate wake (no AwaitShipNews open, e.g. --no-wait or already
+	//    completed T3 turn) even with a moving sibling PR babysit and an unrelated
+	//    batched notice: tellCheck -> deliverCheckMessage -> postToSession pushes
+	//    immediately without waiting for shipWaitLapsed or batchBlockingWait.
+	chkRes2, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, title, instructions, models, status, purpose, request_key, session_id, blocking, owner_id, created_at, finished_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'main', 'check marks 2', 'check marks 2', '[]', ?, ?, ?, ?, 1, ?, ?, ?)`,
+		a.p.ID, forgeID, AuditDone, AuditCheck, "review-round:"+itoa64(round)+":check:abc1234", a.session, a.admin.ID(), now-5_000, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkID2, _ := chkRes2.LastInsertId()
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+		VALUES (?, 1, 'Fix missing guard in auth.go', 'internal/auth.go', 55, 'high', 'Guard was not added.', 'open')`, checkID2); err != nil {
+		t.Fatal(err)
+	}
+	chk2, err := a.s.auditRow(a.ctx, checkID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchedUntil2 := a.clockNow().Add(time.Hour).UnixMilli()
+	if _, err := a.s.db.W.Exec(`INSERT INTO session_messages(session_id, body, step_key, state, created_at, passive, blocking, batch_until)
+		VALUES (?, 'Another sibling notice', 'babysit:77:ready', 'queued', ?, 0, 0, ?)`, a.session, a.clockNow().UnixMilli(), batchedUntil2); err != nil {
+		t.Fatal(err)
+	}
+	a.s.tellCheck(a.ctx, chk2)
+	wDirect := a.poll(a.admin, box, RunnerPoll{})
+	if wDirect.Job == nil || wDirect.Job.Kind != JobMessage {
+		t.Fatalf("direct tellCheck without open AwaitShipNews did not immediately enqueue JobMessage: %+v", wDirect.Job)
+	}
+	var mjDirect MessageJob
+	if err := json.Unmarshal(wDirect.Job.Input, &mjDirect); err != nil {
+		t.Fatal(err)
+	}
+	if mjDirect.T3ThreadID != threadID || mjDirect.CLI != "antigravity" || !strings.Contains(mjDirect.Body, "Fix missing guard in auth.go") {
+		t.Fatalf("direct check MessageJob = %+v, want T3ThreadID + disagreed mark text", mjDirect)
+	}
+	var siblingBatch2 sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT batch_until FROM session_messages WHERE step_key = 'babysit:77:ready'`).Scan(&siblingBatch2); err != nil {
+		t.Fatal(err)
+	}
+	if !siblingBatch2.Valid || siblingBatch2.Int64 != batchedUntil2 {
+		t.Fatalf("unrelated batched notice lost batch_until on direct tellCheck: got %v, want %d", siblingBatch2, batchedUntil2)
+	}
 }
