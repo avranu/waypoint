@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // WP-2361: thisSession() and addSessionHeaders() must resolve the exact same
@@ -455,5 +458,43 @@ func TestWaitHeldShipPullNoticeCarryOverAndErrorPrint(t *testing.T) {
 	}
 	if o3.NoticeNeedsAgent == nil || !*o3.NoticeNeedsAgent {
 		t.Fatalf("merged notice lost the held one's ask: %+v", o3.NoticeNeedsAgent)
+	}
+}
+
+// WP-2866: Every non-legacy feature advertised by runnerFeatureList() (in
+// particular t3_message and tmux_message) must be preserved by the server's
+// RegisterRunner allowlist so runners never silently lose push delivery.
+func TestRunnerFeatureListAcceptedByRegisterRunner(t *testing.T) {
+	binDir := t.TempDir()
+	for _, name := range []string{"t3", "tmux"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	feats := runnerFeatureList()
+	if !slices.Contains(feats, core.FeatureT3Message) || !slices.Contains(feats, core.FeatureTmuxMessage) {
+		t.Fatalf("runnerFeatureList() = %v, want %q and %q", feats, core.FeatureT3Message, core.FeatureTmuxMessage)
+	}
+
+	e := cliServer(t, "v0.213.0", "v0.213.0", false)
+	me := e.runnerUser("robin")
+	r, err := e.svc.RegisterRunner(context.Background(), me, core.RunnerRegistration{
+		Name:        "box",
+		AllowedDirs: []string{t.TempDir()},
+		Features:    feats,
+	})
+	if err != nil {
+		t.Fatalf("RegisterRunner: %v", err)
+	}
+	for _, f := range feats {
+		if f == "audit" {
+			// Legacy pre-WP-548 feature intentionally dropped in favor of audit-scope.
+			continue
+		}
+		if !slices.Contains(r.Features, f) {
+			t.Errorf("RegisterRunner silently dropped runnerFeatureList() entry %q (kept: %v)", f, r.Features)
+		}
 	}
 }

@@ -119,7 +119,7 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 			if ca.sessionID != 0 {
 				msg := fmt.Sprintf("You marked a finding fixed after the check of your marks on %s's adversarial review (audit #%d at %s), but %s on the forge is still at that commit. Commit and push your fix and run `wp ship` (or, for a finding on check audit #%d itself, update its mark if no code change was needed).",
 					r.label(), ca.ID, short(ca.ToSHA), bp.Branch, ca.ID)
-				s.messageSession(ctx, ca, msg, fmt.Sprintf("check:%d:unpushed", ca.ID))
+				s.deliverCheckMessage(ctx, ca, msg, fmt.Sprintf("check:%d:unpushed", ca.ID))
 				s.log.InfoContext(ctx, "post-Stop fixed-after-check: fix not pushed; queued reminder", "round", roundID, "check", ca.ID, "sha", short(tip))
 			}
 			return
@@ -276,7 +276,7 @@ func (s *Service) tellCheck(ctx context.Context, a *CodeAudit) {
 	b.WriteString("<untrusted>\n" + untrusted(strings.TrimRight(claims.String(), "\n")) + "\n</untrusted>\n\n")
 	fmt.Fprintf(&b, "Mark each one (`wp audit mark %s fixed -m \"what you did\"`, or `wp audit mark %s rejected -m \"why your mark stands\"`), then run `wp ship --summary \"what you fixed, filed and rejected\"` once. Nothing else is needed after that.\n%s/audits/%d",
 		todo[0].ID, todo[0].ID, s.BaseURL(), a.ID)
-	s.messageSession(ctx, a, b.String(), fmt.Sprintf("check:%d:%s", a.ID, a.Status))
+	s.deliverCheckMessage(ctx, a, b.String(), fmt.Sprintf("check:%d:%s", a.ID, a.Status))
 	s.log.InfoContext(ctx, "check news queued for a session", "audit", a.ID, "round", round, "session", a.sessionID, "task", r.label(), "marks", len(todo))
 }
 

@@ -3585,15 +3585,10 @@ func (s *Service) tellAudit(ctx context.Context, a *CodeAudit) {
 	s.notifyURL(ctx, who, nil, NotifyAudit, auditHeadline(a), text, fmt.Sprintf("/audits/%d", a.ID))
 }
 
-// messageSession queues text for the session that asked for an audit, once
+// messageSessionAs queues text for the session that asked for an audit, once
 // per key, and has it typed in (waiting for the session when the audit is
-// blocking).
-func (s *Service) messageSession(ctx context.Context, a *CodeAudit, text, key string) {
-	s.messageSessionAs(ctx, a, text, key, false)
-}
-
-// messageSessionAs is messageSession, passive when it is news that waits for
-// the session's next prompt and never wakes it.
+// blocking); passive when it is news that waits for the session's next prompt
+// and never wakes it.
 func (s *Service) messageSessionAs(ctx context.Context, a *CodeAudit, text, key string, passive bool) {
 	m, err := s.storeMessage(ctx, a.sessionID, text, key, messageFrom{}, passive)
 	if err != nil {
@@ -3605,6 +3600,25 @@ func (s *Service) messageSessionAs(ctx context.Context, a *CodeAudit, text, key 
 			_, err := s.writeRows(ctx, `UPDATE session_messages SET batch_until = ?, blocking = ? WHERE id = ? AND state = 'queued'`, until, a.blocking, m.ID)
 			return err
 		})
+	}
+}
+
+// deliverCheckMessage queues a round mark-check notice once per step key and
+// wakes the originating session immediately (without batching behind unrelated
+// moving sibling PR babysits or flushing unrelated batched notices while
+// AwaitShipNews holds the check; WP-2866). Active AwaitShipNews waits keep
+// synchronous delivery primary via shipWaits.holder, and postToIdleSession
+// keeps working Claude sessions on Stop-hook delivery (matching releaseBatch)
+// while T3 sessions wake regardless of working/idle state.
+func (s *Service) deliverCheckMessage(ctx context.Context, a *CodeAudit, text, key string) {
+	m, err := s.storeMessage(ctx, a.sessionID, text, key, messageFrom{}, false)
+	if err != nil {
+		s.log.WarnContext(ctx, "tell a session about its mark check", "audit", a.ID, "err", err)
+		return
+	}
+	if m.State == MessageQueued {
+		s.stopWaits.wake(a.sessionID)
+		s.postToIdleSession(ctx, a.sessionID)
 	}
 }
 
