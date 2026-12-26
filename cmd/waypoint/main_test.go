@@ -12,12 +12,17 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
 
-// Tests here don't reach the network (WP-1065).
-func TestMain(m *testing.M) { os.Exit(testnet.Run(m)) }
+// Tests here don't reach the network (WP-1065), and use low-cost password
+// hashing so open()'s background core.WarmLogin does not burn Argon2id under -race.
+func TestMain(m *testing.M) {
+	users.SetPasswordCostForTesting(1, 8)
+	os.Exit(testnet.Run(m))
+}
 
 // WAYPOINT_TRANSCRIPT_MAX_MB caps the transcript archive: unset or 0 is no
 // cap, and a value that is not a count warns and means no cap rather than a
@@ -169,7 +174,15 @@ func TestChatURL(t *testing.T) {
 func TestLegacyEscalationEnvVarsWarnAndIgnore(t *testing.T) {
 	for _, envVar := range []string{"WAYPOINT_FABLE_ESCALATE_UNTIL", "WAYPOINT_NEON_ESCALATE_UNTIL"} {
 		t.Run(envVar, func(t *testing.T) {
-			t.Setenv("WAYPOINT_DB", filepath.Join(t.TempDir(), "waypoint.db"))
+			// Seed from the pre-migrated template DB so open() does not re-run
+			// all migrations from scratch under -race (WP-2648).
+			dbPath := filepath.Join(t.TempDir(), "waypoint.db")
+			if seed, err := db.OpenFresh(context.Background(), dbPath); err != nil {
+				t.Fatal(err)
+			} else if err := seed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("WAYPOINT_DB", dbPath)
 			t.Setenv(envVar, "2099-01-01T00:00:00Z")
 			var logs strings.Builder
 			svc, d, err := open(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)

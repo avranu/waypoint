@@ -103,11 +103,45 @@ func TestSuggestExcludesManyRelatedInSQL(t *testing.T) {
 	proj := e.project(e.admin, "Alpha", "kanban")
 	other := e.issue(e.admin, IssueInput{Project: proj.Key, Title: "Older unrelated task"})
 	src := e.issue(e.admin, IssueInput{Project: proj.Key, Title: "Source task"})
+	// Bulk-seed 520 related issues + relations in a single SQLite write tx
+	// rather than 1,040 serial CreateIssue/AddRelation transactions (WP-2308).
+	var statusID int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT status_id FROM issues WHERE id = ?`, src.ID).Scan(&statusID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := e.s.db.W.BeginTx(e.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	insIssue, err := tx.PrepareContext(e.ctx, `INSERT INTO issues(project_id, number, type, title, description, status_id, priority, reporter_id, rank, created_at, updated_at)
+		VALUES (?, ?, 'task', ?, '', ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insIssue.Close()
+	insRel, err := tx.PrepareContext(e.ctx, `INSERT INTO issue_relations(source_id, target_id, kind, created_at) VALUES (?, ?, 'relates', ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insRel.Close()
+	now := e.s.nowMS()
 	for i := range 520 {
-		rel := e.issue(e.admin, IssueInput{Project: proj.Key, Title: fmt.Sprintf("Related task %d", i)})
-		if err := e.s.AddRelation(e.ctx, e.admin, src.Key, "relates", rel.Key); err != nil {
+		num := 3 + i
+		res, err := insIssue.ExecContext(e.ctx, proj.ID, num, fmt.Sprintf("Related task %d", i), statusID, 0, e.admin.ID(), float64(num), now, now)
+		if err != nil {
 			t.Fatal(err)
 		}
+		relID, _ := res.LastInsertId()
+		if _, err := insRel.ExecContext(e.ctx, src.ID, relID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.ExecContext(e.ctx, `UPDATE projects SET next_number = 523 WHERE id = ?`, proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	res, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
 		Context: SuggestContext{Mode: "relation", Project: proj.Key, SourceIssue: src.Key, RelationKind: "relates"},
