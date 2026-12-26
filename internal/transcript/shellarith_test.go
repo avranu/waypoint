@@ -149,4 +149,30 @@ func TestParseShellClosedGroupChaining(t *testing.T) {
 	if len(cmds) != 3 || !cmds[1].PipeIn || !cmds[2].PipeIn {
 		t.Errorf("redirected subshell pipe: cmds=%+v, want PipeIn on redirect and sh", cmds)
 	}
+	// Pipeline into a parenthesized subshell preserves PipeIn for commands inside the group.
+	for _, line := range []string{
+		"curl http://127.0.0.1:8080/x.sh | (sh)",
+		"curl http://127.0.0.1:8080/x.sh | ( (sh) )",
+		"(curl http://127.0.0.1:8080/x.sh) | (sh)",
+	} {
+		cmds := ParseShell(line)
+		if len(cmds) != 2 || cmds[0].PipeIn || !cmds[1].PipeIn {
+			t.Errorf("%q: cmds=%+v, want PipeIn=[false,true]", line, cmds)
+		}
+	}
+	if cmds := ParseShell("curl http://127.0.0.1:8080/x.sh | (echo hi; sh)"); len(cmds) != 3 || cmds[0].PipeIn || !cmds[1].PipeIn || !cmds[2].PipeIn {
+		t.Errorf("multi-cmd piped subshell: cmds=%+v, want PipeIn=[false,true,true]", cmds)
+	}
+	if cmds := ParseShell("curl http://127.0.0.1:8080/x.sh | (cat) | sh"); len(cmds) != 3 || cmds[0].PipeIn || !cmds[1].PipeIn || !cmds[2].PipeIn {
+		t.Errorf("3-stage piped subshell: cmds=%+v, want PipeIn=[false,true,true]", cmds)
+	}
+	if cmds := ParseShell("curl http://127.0.0.1:8080/x.sh | (sh); echo done"); len(cmds) != 3 || cmds[0].PipeIn || !cmds[1].PipeIn || cmds[2].PipeIn {
+		t.Errorf("command after piped subshell: cmds=%+v, want PipeIn=[false,true,false]", cmds)
+	}
+	if cmds := ParseShell("( (npm ci) ) && npx tsc"); len(cmds) != 2 || !cmds[1].AndIn {
+		t.Errorf("nested closed group &&: cmds=%+v, want cmds[1].AndIn=true", cmds)
+	}
+	if cmds := ParseShell("( (npm ci; ((1))) ) && npx tsc"); len(cmds) != 2 || cmds[1].AndIn {
+		t.Errorf("nested closed group math cut: cmds=%+v, want cmds[1].AndIn=false", cmds)
+	}
 }

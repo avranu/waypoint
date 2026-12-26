@@ -165,19 +165,27 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	or := false
 	listStart := 0
 	inner := 0 // { } groups open inside ${ cmd; }
-	var groups []int
-	var groupStarts []int
+	type groupState struct {
+		listStart int
+		outStart  int
+		group     *ShellGroup
+		pipeIn    bool // group (or an ancestor) receives piped stdin
+	}
+	var stack []groupState
 	var grp *ShellGroup
-	var outer []*ShellGroup
 	math := false        // a (( )) command was read, which cur holds no word of
 	closedGroup := false // a ( ) group just closed, so && / | after it still chains
 	cut := false         // a (( )) not joined by && stands between cur and the command before
+	hasCur := func() bool {
+		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0
+	}
 	flush := func(nextPipe bool) bool {
 		added := false
 		// A command of only an input redirect is kept too: $(< F) reads F.
-		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 {
+		if hasCur() {
 			groupRedir := closedGroup && len(cur.Words) == 0
-			cur.PipeIn = pipe || (groupRedir && nextPipe)
+			groupPipe := len(stack) > 0 && stack[len(stack)-1].pipeIn
+			cur.PipeIn = pipe || groupPipe || (groupRedir && nextPipe)
 			cur.AndIn = (and || groupRedir) && !cut
 			cur.OrIn = or && !cut
 			cur.Group, cur.InLoop, cur.InCond = grp, p.looped, p.cond
@@ -253,10 +261,18 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			math = true
 		case c == '(':
 			p.i++
-			flush(false)
-			groups = append(groups, listStart)
-			groupStarts = append(groupStarts, len(out))
-			outer = append(outer, grp)
+			if hasCur() || math {
+				flush(false)
+			}
+			closedGroup = false
+			parentPipe := len(stack) > 0 && stack[len(stack)-1].pipeIn
+			stack = append(stack, groupState{
+				listStart: listStart,
+				outStart:  len(out),
+				group:     grp,
+				pipeIn:    pipe || parentPipe,
+			})
+			pipe = false
 			if grp == nil || grp.depth < shellMaxGroups {
 				d := 0
 				if grp != nil {
@@ -268,12 +284,12 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		case c == ')':
 			p.i++
 			flush(false)
-			if n := len(groups); n > 0 {
-				listStart, groups = groups[n-1], groups[:n-1]
-				start := groupStarts[n-1]
-				groupStarts = groupStarts[:n-1]
-				grp, outer = outer[n-1], outer[:n-1]
-				closedGroup = len(out) > start
+			if n := len(stack); n > 0 {
+				f := stack[n-1]
+				stack = stack[:n-1]
+				listStart = f.listStart
+				grp = f.group
+				closedGroup = len(out) > f.outStart
 			} else if end == ')' {
 				return out
 			}

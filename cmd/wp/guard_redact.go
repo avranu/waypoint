@@ -722,8 +722,10 @@ func isCommonNonSecretUser(u string) bool {
 
 func isKnownBoolShortFlag(tool string, c byte) bool {
 	switch tool {
-	case "sudo", "doas":
-		return strings.IndexByte("HEniskKvbaA", c) >= 0
+	case "sudo":
+		return strings.IndexByte("HEniskKvbA", c) >= 0
+	case "doas":
+		return strings.IndexByte("Lns", c) >= 0
 	case "env":
 		return c == 'i' || c == '0'
 	case "curl":
