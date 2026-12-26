@@ -1027,19 +1027,21 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if curReason != "" {
 			detail += ": " + strings.TrimSuffix(curReason, ".")
 		}
-		// Only wake bound agents when a SafetyHold was actually lifted, not when
-		// clearing a SafetyPending screen that never held the task (Audit 5842.10).
-		if wasHeld {
-			t.emit(&Event{
-				Kind:      EvProjectUpdated,
-				ProjectID: i.ProjectID,
-				IssueID:   i.ID,
-				IssueKey:  i.Key,
-				Field:     "safety_released",
-				New:       SafetyReleased,
-				Data:      map[string]any{"hash": in.hash},
-			})
+		// Always emit EvProjectUpdated so live UI/SSE clients refresh, while only
+		// setting Field:"safety_released" when a SafetyHold was actually lifted so
+		// clearing SafetyPending does not wake bound agents (Audit 5842.10, 6498.5).
+		ev := &Event{
+			Kind:      EvProjectUpdated,
+			ProjectID: i.ProjectID,
+			IssueID:   i.ID,
+			IssueKey:  i.Key,
 		}
+		if wasHeld {
+			ev.Field = "safety_released"
+			ev.New = SafetyReleased
+			ev.Data = map[string]any{"hash": in.hash}
+		}
+		t.emit(ev)
 		t.audit(AuditEntry{Action: "safety.release", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
 			Target: i.Key, URL: "/issue/" + i.Key, Detail: detail, About: about})
 		return nil

@@ -2281,7 +2281,7 @@ func TestAudit5923_TransientDBFaultsPreserveWakeupsAndRetry(t *testing.T) {
 		// 2d. Request decision wakeup under transient agent_sessions read fault must
 		// neither misroute nor drop the wakeup, and must deliver on repostQueuedNews.
 		jobsBefore = len(a.jobs)
-		setFail("SELECT state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions")
+		setFail("SELECT user_id, cli, state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions")
 		if _, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Approved under read fault."}); err != nil {
 			setFail("")
 			t.Fatal(err)
@@ -2310,6 +2310,296 @@ func TestAudit5923_TransientDBFaultsPreserveWakeupsAndRetry(t *testing.T) {
 		scoped, serr := a.s.scopedLiveSessionsForIssue(a.ctx, issSafe.ID, a.p.ID, a.admin.ID())
 		if serr != nil || len(scoped) != 1 || scoped[0] != collabSid {
 			t.Fatalf("scopedLiveSessionsForIssue(assignee): got (%v, %v), want ([%d], nil)", scoped, serr, collabSid)
+		}
+	})
+}
+
+type countingGetPRForge struct {
+	*prForge
+	calls atomic.Int32
+}
+
+func (g *countingGetPRForge) GetPR(ctx context.Context, f *Forge, repo string, number int) (*ForgePR, error) {
+	g.calls.Add(1)
+	return g.prForge.GetPR(ctx, f, repo, number)
+}
+
+// TestAudit6498_EndedTurnT3ClaudeLazyMergeSHAAndSafetySSE proves Audit #6498.1,
+// #6498.4, and #6498.5:
+//   - 6498.1: T3-hosted Claude Code sessions that emit SessionEnd at turn-end
+//     remain wakeable via `t3 thread send` for PR merge subscriptions, safety
+//     releases, and request decisions (instead of expiring subscriptions or
+//     dropping/misrouting wakeups), while still yielding if a newer session on
+//     the same T3 thread is marked left-alone.
+//   - 6498.4: onPRMergeNotify does not call forge GetPR when a merged PR has
+//     empty merge_sha and zero waiting pr_merge_subscriptions.
+//   - 6498.5: ReleaseSafetyScreen still emits EvProjectUpdated on the Hub when
+//     releasing a SafetyPending screen (for live UI/SSE refresh) without
+//     waking bound agents.
+func TestAudit6498_EndedTurnT3ClaudeLazyMergeSHAAndSafetySSE(t *testing.T) {
+	t.Run("6498.1_ended_turn_t3_claude_wakes_on_pr_merge_safety_and_request", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		se.policy(MergePolicyInput{AutoMerge: ptr(false)})
+		if _, err := se.s.RegisterRunner(se.ctx, se.admin, RunnerRegistration{
+			Name:     "t3-box",
+			Hostname: "t3-box",
+			OS:       "linux",
+			Arch:     "amd64",
+			Version:  "v0.212.0",
+			Features: []string{FeatureT3Message, FeatureTmuxMessage},
+			CLIs:     []RunnerCLI{{Name: "claude"}},
+			MaxJobs:  2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		t3Thread := "mcp:launch:deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+		ag := agentActor(se.admin, "anthropic/claude-code")
+		startRes, err := se.s.SessionHook(se.ctx, ag, []HookEvent{{
+			Event:      "SessionStart",
+			SessionID:  "cc-t3-6498-1",
+			Machine:    "t3-box",
+			CLI:        "claude",
+			Cwd:        "/work/app",
+			T3ThreadID: t3Thread,
+			At:         se.clockNow().UnixMilli(),
+		}})
+		if err != nil || startRes.Session == 0 {
+			t.Fatalf("SessionStart: res=%+v err=%v", startRes, err)
+		}
+		ag.Session = startRes.Session
+		ag.SessionMachine = "t3-box"
+
+		// Subscribe to an open PR while the turn is active.
+		prIn := ForgePR{Number: 641, Title: "PR 641", Author: "sam", HeadRef: "f-641", HeadSHA: "641aaaa", State: "open", BaseRef: "main"}
+		se.pullHook("opened", prIn)
+		pr := se.pr(641)
+		if _, err := se.s.SubscribePRMerge(se.ctx, ag, pr.ID, PRMergeNotifyInput{Note: "Resume after merge"}); err != nil {
+			t.Fatalf("SubscribePRMerge: %v", err)
+		}
+
+		// File a request and bind a SafetyHold issue to the same session.
+		iss, err := se.s.CreateIssue(se.ctx, ag, IssueInput{Project: se.p.Key, Title: "Safety hold task", Description: "Run sudo systemctl restart api"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := se.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, startRes.Session); err != nil {
+			t.Fatal(err)
+		}
+		det, err := se.s.GetIssue(se.ctx, se.admin, iss.Key)
+		if err != nil || det.Safety == nil {
+			t.Fatalf("GetIssue safety: det=%+v err=%v", det, err)
+		}
+		if _, err := se.s.db.W.Exec(`INSERT INTO task_safety(issue_id, text_hash, verdict, reason, created_at, updated_at)
+			VALUES (?, ?, ?, 'needs check', ?, ?)
+			ON CONFLICT(issue_id) DO UPDATE SET text_hash=excluded.text_hash, verdict=excluded.verdict, reason=excluded.reason, updated_at=excluded.updated_at`,
+			iss.ID, det.Safety.Hash, SafetyHold, se.clockNow().UnixMilli(), se.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := se.s.CreateRequest(se.ctx, ag, RequestInput{
+			Kind:     RequestAction,
+			Project:  se.p.Key,
+			Issue:    iss.Key,
+			Title:    "Confirm deploy window",
+			Blocking: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// End the Claude Code turn (normal Agent SDK turn-end emits SessionEnd).
+		if _, err := se.s.SessionHook(se.ctx, ag, []HookEvent{{
+			Event:      "SessionEnd",
+			SessionID:  "cc-t3-6498-1",
+			Machine:    "t3-box",
+			CLI:        "claude",
+			Cwd:        "/work/app",
+			T3ThreadID: t3Thread,
+			At:         se.clockNow().Add(time.Second).UnixMilli(),
+		}}); err != nil {
+			t.Fatalf("SessionEnd: %v", err)
+		}
+
+		readMsgJobs := func() []MessageJob {
+			rows, err := se.s.db.R.Query(`SELECT input FROM runner_jobs WHERE kind = ? ORDER BY id ASC`, JobMessage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var out []MessageJob
+			for rows.Next() {
+				var raw string
+				if err := rows.Scan(&raw); err != nil {
+					t.Fatal(err)
+				}
+				out = append(out, decodeMessageJob(t, json.RawMessage(raw)))
+			}
+			return out
+		}
+
+		// 1. PR merge wakes the ended-turn T3 Claude thread and marks subscription notified (not expired).
+		prMerged := prIn
+		prMerged.State = "merged"
+		prMerged.MergeSHA = "641merged"
+		se.pullHook("closed", prMerged)
+		var subState string
+		if err := se.s.db.R.QueryRow(`SELECT state FROM pr_merge_subscriptions WHERE pr_id = ? AND session_id = ?`, pr.ID, startRes.Session).Scan(&subState); err != nil {
+			t.Fatal(err)
+		}
+		if subState != PRMergeSubNotified {
+			t.Fatalf("6498.1 PR merge sub state = %q, want %q", subState, PRMergeSubNotified)
+		}
+		jobs := readMsgJobs()
+		if len(jobs) != 1 || jobs[0].T3ThreadID != t3Thread || !strings.Contains(jobs[0].Body, "Resume after merge") {
+			t.Fatalf("6498.1 PR merge wakeup jobs = %+v, want 1 wakeup on %s", jobs, t3Thread)
+		}
+
+		// 2. Safety release wakes the ended-turn T3 Claude thread bound to the issue.
+		if released, err := se.s.ReleaseSafetyScreen(se.ctx, se.admin, iss.Key, det.Safety.Hash); err != nil || !released {
+			t.Fatalf("ReleaseSafetyScreen: released=%v err=%v", released, err)
+		}
+		jobs = readMsgJobs()
+		if len(jobs) != 2 || jobs[1].T3ThreadID != t3Thread {
+			t.Fatalf("6498.1 safety release wakeup jobs = %+v, want 2 total wakeups on %s", jobs, t3Thread)
+		}
+
+		// 3. Deciding the request wakes the ended-turn T3 Claude thread directly.
+		if _, err := se.s.DecideRequest(se.ctx, se.admin, req.Ref, RequestDecision{Decision: "done", Note: "Go ahead"}); err != nil {
+			t.Fatal(err)
+		}
+		jobs = readMsgJobs()
+		if len(jobs) != 3 || jobs[2].T3ThreadID != t3Thread || !strings.Contains(jobs[2].Body, "Go ahead") {
+			t.Fatalf("6498.1 request decision wakeup jobs = %+v, want 3 total wakeups on %s", jobs, t3Thread)
+		}
+
+		// 4. Once a newer session on the same T3 thread is marked left_alone_at,
+		// the superseded ended-turn session is no longer treated as live.
+		newerRes, err := se.s.SessionHook(se.ctx, ag, []HookEvent{{
+			Event:      "SessionStart",
+			SessionID:  "cc-t3-6498-2",
+			Machine:    "t3-box",
+			CLI:        "claude",
+			Cwd:        "/work/app",
+			T3ThreadID: t3Thread,
+			At:         se.clockNow().Add(2 * time.Second).UnixMilli(),
+		}})
+		if err != nil || newerRes.Session == 0 {
+			t.Fatalf("newer SessionStart: res=%+v err=%v", newerRes, err)
+		}
+		if _, err := se.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, se.clockNow().Add(3*time.Second).UnixMilli(), newerRes.Session); err != nil {
+			t.Fatal(err)
+		}
+		live, err := se.s.sessionLiveForWakeup(se.ctx, startRes.Session)
+		if err != nil || live {
+			t.Fatalf("superseded ended-turn T3 Claude sessionLiveForWakeup = (%v, %v), want (false, nil)", live, err)
+		}
+	})
+
+	t.Run("6498.4_pr_merge_notify_skips_forge_getpr_with_zero_subscribers", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		se.policy(MergePolicyInput{AutoMerge: ptr(false)})
+		wrapped := &countingGetPRForge{prForge: se.fg}
+		se.s.Forges = wrapped
+
+		// PR #644 merges with empty MergeSHA and ZERO pr_merge_subscriptions rows.
+		pr644 := ForgePR{Number: 644, Title: "Unsubscribed PR", Author: "sam", HeadRef: "f-644", HeadSHA: "644head", State: "open", BaseRef: "main"}
+		se.pullHook("opened", pr644)
+		se.fg.prs[mk(se.f, "me/app", 644)] = &ForgePR{Number: 644, Title: "Unsubscribed PR", Author: "sam", HeadRef: "f-644", HeadSHA: "644head", MergeSHA: "644merge", State: "merged", BaseRef: "main"}
+		wrapped.calls.Store(0)
+
+		pr644Merged := pr644
+		pr644Merged.State = "merged"
+		pr644Merged.MergeSHA = ""
+		se.pullHook("closed", pr644Merged)
+		if got := wrapped.calls.Load(); got != 0 {
+			t.Fatalf("6498.4: expected 0 forge GetPR calls when zero subscriptions exist, got %d", got)
+		}
+
+		// PR #645 HAS a subscriber and merges with empty MergeSHA: GetPR runs once lazily.
+		if _, err := se.s.RegisterRunner(se.ctx, se.admin, RunnerRegistration{
+			Name:     "t3-box-2",
+			Hostname: "t3-box-2",
+			OS:       "linux",
+			Arch:     "amd64",
+			Version:  "v0.212.0",
+			Features: []string{FeatureT3Message},
+			CLIs:     []RunnerCLI{{Name: "antigravity"}},
+			MaxJobs:  2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ag := agentActor(se.admin, "google/antigravity")
+		sid := se.s.EnsureCLISessionWithDelivery(se.ctx, ag, "agy-6498-4", "t3-box-2", "antigravity", "/work/app", "gemini-4-neon", "high", "thr-6498-4", "")
+		ag.Session = sid
+		pr645 := ForgePR{Number: 645, Title: "Subscribed PR", Author: "sam", HeadRef: "f-645", HeadSHA: "645head", State: "open", BaseRef: "main"}
+		se.pullHook("opened", pr645)
+		if _, err := se.s.SubscribePRMerge(se.ctx, ag, se.pr(645).ID, PRMergeNotifyInput{Note: "Need merge sha"}); err != nil {
+			t.Fatal(err)
+		}
+		se.fg.prs[mk(se.f, "me/app", 645)] = &ForgePR{Number: 645, Title: "Subscribed PR", Author: "sam", HeadRef: "f-645", HeadSHA: "645head", MergeSHA: "645resolved", State: "merged", BaseRef: "main"}
+		wrapped.calls.Store(0)
+
+		pr645Merged := pr645
+		pr645Merged.State = "merged"
+		pr645Merged.MergeSHA = ""
+		se.pullHook("closed", pr645Merged)
+		if got := wrapped.calls.Load(); got != 1 {
+			t.Fatalf("6498.4: expected 1 lazy forge GetPR call for subscribed PR with empty merge_sha, got %d", got)
+		}
+	})
+
+	t.Run("6498.5_release_safety_pending_emits_project_updated_without_waking_agents", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		writer := agentActor(a.admin, "google/antigravity")
+		iss, err := a.s.CreateIssue(a.ctx, writer, IssueInput{Project: a.p.Key, Title: "Pending safety screen", Description: "Agent-written task awaiting screen"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+		liveID := a.s.EnsureCLISessionWithDelivery(a.ctx, writer, "agy-6498-5", "box", "antigravity", "/work/app", "gemini-4-neon", "high", "thr-6498-5", "")
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, liveID); err != nil {
+			t.Fatal(err)
+		}
+		det, err := a.s.GetIssue(a.ctx, a.admin, iss.Key)
+		if err != nil || det.Safety == nil {
+			t.Fatalf("GetIssue safety: det=%+v err=%v", det, err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO task_safety(issue_id, text_hash, verdict, reason, created_at, updated_at)
+			VALUES (?, ?, ?, '', ?, ?)
+			ON CONFLICT(issue_id) DO UPDATE SET text_hash=excluded.text_hash, verdict=excluded.verdict, updated_at=excluded.updated_at`,
+			iss.ID, det.Safety.Hash, SafetyPending, a.clockNow().UnixMilli(), a.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+
+		sub := a.s.Hub.Subscribe(a.admin.User.ID)
+		defer a.s.Hub.Unsubscribe(sub)
+
+		jobsBefore := len(a.jobs)
+		released, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, iss.Key, det.Safety.Hash)
+		if err != nil || !released {
+			t.Fatalf("ReleaseSafetyScreen(SafetyPending): released=%v err=%v", released, err)
+		}
+		if len(a.jobs) != jobsBefore {
+			t.Fatalf("6498.5: releasing SafetyPending must not wake bound agents, got %d jobs", len(a.jobs)-jobsBefore)
+		}
+		gotProjectUpdated := false
+		for {
+			select {
+			case ev := <-sub.C:
+				if ev.Kind == EvProjectUpdated && ev.IssueKey == iss.Key {
+					if ev.Field != "" {
+						t.Fatalf("6498.5: SafetyPending EvProjectUpdated should leave Field empty, got %q", ev.Field)
+					}
+					gotProjectUpdated = true
+				}
+			default:
+				goto done
+			}
+		}
+	done:
+		if !gotProjectUpdated {
+			t.Fatalf("6498.5: expected EvProjectUpdated on Hub when releasing SafetyPending screen for %s", iss.Key)
 		}
 	})
 }

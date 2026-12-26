@@ -119,28 +119,79 @@ func sessionWithinWakeupWindow(lastSeenMS, nowMS int64, hasT3 bool) bool {
 	return nowMS-lastSeenMS < sessionEndedAfter.Milliseconds()
 }
 
+// isEndedTurnT3Claude reports whether a session's CLI and T3 thread ID match
+// a T3-hosted Claude Code thread (Agent SDK / mcp:launch:*), which terminates
+// its subprocess and emits SessionEnd at the end of every turn while remaining
+// wakeable via `t3 thread send` (WP-2671, Audit 6498.1).
+func isEndedTurnT3Claude(cli, rawT3 string) bool {
+	if cleanT3ThreadID(rawT3) == "" {
+		return false
+	}
+	c := strings.ToLower(strings.TrimSpace(cli))
+	return c == "" || c == "claude"
+}
+
+// hasNewerT3ThreadSession reports whether a newer session row exists for the
+// same (userID, rawT3) thread after (lastSeen, sessionID). Used so an
+// ended-turn T3 Claude session yields to a reconnected or left-alone newer
+// session on the same thread.
+func (s *Service) hasNewerT3ThreadSession(ctx context.Context, userID int64, rawT3 string, sessionID, lastSeen int64) (bool, error) {
+	if userID <= 0 || rawT3 == "" {
+		return false, nil
+	}
+	var one int
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions
+		WHERE user_id = ? AND t3_thread_id = ? AND id != ?
+		  AND (last_seen_at > ? OR (last_seen_at = ? AND id > ?))
+		LIMIT 1`, userID, rawT3, sessionID, lastSeen, lastSeen, sessionID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // sessionLiveForWakeup reports whether sessionID is live for event-driven
-// wakeups and has not been ended or marked left-alone by its person.
+// wakeups and has not been marked left-alone by its person. T3-hosted Claude
+// Code sessions that ended their turn (SessionEnd) remain wakeable via
+// `t3 thread send` within t3WakeupAfter unless superseded by a newer session
+// on the same thread (WP-2671, Audit 6498.1).
 // A missing session returns (false, nil); DB read errors are returned so callers
 // never mistake a transient fault for an ended session (Audit 5923.1).
 func (s *Service) sessionLiveForWakeup(ctx context.Context, sessionID int64) (bool, error) {
 	if sessionID <= 0 {
 		return false, nil
 	}
-	var state, rawT3 string
-	var lastSeen int64
+	var userID, lastSeen int64
+	var cli, state, rawT3 string
 	var endedAt, leftAlone sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions WHERE id = ?`, sessionID).
-		Scan(&state, &lastSeen, &endedAt, &leftAlone, &rawT3); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, cli, state, last_seen_at, ended_at, left_alone_at, t3_thread_id FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&userID, &cli, &state, &lastSeen, &endedAt, &leftAlone, &rawT3); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
 	}
-	if endedAt.Valid || leftAlone.Valid || state == SessionEnded {
+	if leftAlone.Valid {
 		return false, nil
 	}
-	return sessionWithinWakeupWindow(lastSeen, s.nowMS(), cleanT3ThreadID(rawT3) != ""), nil
+	hasT3 := cleanT3ThreadID(rawT3) != ""
+	if !sessionWithinWakeupWindow(lastSeen, s.nowMS(), hasT3) {
+		return false, nil
+	}
+	if endedAt.Valid || state == SessionEnded {
+		if !isEndedTurnT3Claude(cli, rawT3) {
+			return false, nil
+		}
+		newer, err := s.hasNewerT3ThreadSession(ctx, userID, rawT3, sessionID, lastSeen)
+		if err != nil {
+			return false, err
+		}
+		return !newer, nil
+	}
+	return true, nil
 }
 
 // sessionEndedOrLeftAlone reports whether sessionID is missing, explicitly ended,
@@ -241,24 +292,35 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 	nowMS := s.nowMS()
 	endedCutoff := nowMS - sessionEndedAfter.Milliseconds()
 	t3Cutoff := nowMS - t3WakeupAfter.Milliseconds()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
-		WHERE issue_id = ? AND (? = 0 OR user_id = ?) AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
-		  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
-		ORDER BY CASE WHEN t3_thread_id != '' THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
-		issueID, onlyUserID, onlyUserID, SessionEnded, t3Cutoff, endedCutoff)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id, cli, state, ended_at, t3_thread_id, last_seen_at FROM agent_sessions
+		WHERE issue_id = ? AND (? = 0 OR user_id = ?) AND left_alone_at IS NULL
+		  AND (
+		    (ended_at IS NULL AND state != ? AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?))
+		    OR (t3_thread_id != '' AND lower(trim(cli)) IN ('', 'claude') AND last_seen_at > ?)
+		  )
+		ORDER BY CASE WHEN t3_thread_id != '' AND ended_at IS NULL AND state != ? THEN 0
+		              WHEN t3_thread_id != '' THEN 1
+		              ELSE 2 END,
+		         last_seen_at DESC, id DESC LIMIT 20`,
+		issueID, onlyUserID, onlyUserID, SessionEnded, t3Cutoff, endedCutoff, t3Cutoff, SessionEnded)
 	if err != nil {
 		s.log.WarnContext(ctx, "live sessions for issue: query", "issue", issueID, "err", err)
 		return nil, err
 	}
 	type candidate struct {
-		sid int64
-		uid int64
+		sid      int64
+		uid      int64
+		cli      string
+		state    string
+		endedAt  sql.NullInt64
+		rawT3    string
+		lastSeen int64
 	}
 	var cands []candidate
 	var firstErr error
 	for rows.Next() {
 		var c candidate
-		if serr := rows.Scan(&c.sid, &c.uid); serr != nil {
+		if serr := rows.Scan(&c.sid, &c.uid, &c.cli, &c.state, &c.endedAt, &c.rawT3, &c.lastSeen); serr != nil {
 			s.log.WarnContext(ctx, "live sessions for issue: scan", "issue", issueID, "err", serr)
 			if firstErr == nil {
 				firstErr = serr
@@ -274,6 +336,30 @@ func (s *Service) liveSessionsForIssue(ctx context.Context, issueID, projectID, 
 		}
 	}
 	rows.Close()
+
+	// Filter ended-turn T3 Claude candidates: require a valid T3 thread ID and
+	// no newer session row superseding it on the same thread (Audit 6498.1).
+	filtered := cands[:0]
+	for _, c := range cands {
+		if c.endedAt.Valid || c.state == SessionEnded {
+			if !isEndedTurnT3Claude(c.cli, c.rawT3) {
+				continue
+			}
+			newer, nerr := s.hasNewerT3ThreadSession(ctx, c.uid, c.rawT3, c.sid, c.lastSeen)
+			if nerr != nil {
+				s.log.WarnContext(ctx, "live sessions for issue: check newer T3 session", "issue", issueID, "session", c.sid, "err", nerr)
+				if firstErr == nil {
+					firstErr = nerr
+				}
+				continue
+			}
+			if newer {
+				continue
+			}
+		}
+		filtered = append(filtered, c)
+	}
+	cands = filtered
 
 	var out []int64
 	if onlyUserID > 0 {

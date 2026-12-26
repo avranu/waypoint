@@ -1797,3 +1797,254 @@ func TestAudit6379RegressionsWP2856AndWP2858(t *testing.T) {
 		}
 	})
 }
+
+// TestAudit6498RegressionsWP2856AndWP2858 proves Audit #6498.3 and every sibling
+// cell-vs-title classifier in internal/core/request_moot.go:
+//   - isPreShipWorkflowRequest never falls back to preShipTitleRE when non-empty
+//     command cells exist (such as `wp audit mark ... open|confirmed` or ops
+//     commands under a pre-ship title), and never treats prose open/confirmed
+//     audit-mark titles as pre-ship.
+//   - isCodeScopedOrPreShip and checkFilingMootTx step 4 (via isPreMergePRRequest)
+//     do not let preMergeFilingTitleRE override non-pre-ship or compound ops cells
+//     while preserving single-cell read-only CodeQL report fetches (WP:R-607).
+//   - extractAuditFindingRefs fails closed on open/confirmed and vetoed prose
+//     audit titles as well as non-settled `wp audit mark` cells.
+func TestAudit6498RegressionsWP2856AndWP2858(t *testing.T) {
+	t.Run("6498.3_preship_open_confirmed_and_ops_cells_never_fall_through_to_title", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		seedAuditFinding(t, r.env, r.p.ID, 511, 1, "rejected")
+		iss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Completed feature"})
+
+		// File open/confirmed audit-mark commands, multi-cell ops commands under
+		// a pre-ship title, and prose open/confirmed actions BEFORE moving iss to Done,
+		// so we test sweep auto-dismissal and cross-agent moot withdrawal too.
+		cases := []struct {
+			name string
+			in   RequestInput
+		}{
+			{
+				name: "audit_mark_open_cmd",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Run: wp audit mark 511.1 open",
+					Cells: []CellInput{{Command: "wp audit mark 511.1 open"}},
+				},
+			},
+			{
+				name: "audit_mark_confirmed_cmd",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Run: wp audit mark 511.1 confirmed",
+					Cells: []CellInput{{Command: "wp audit mark 511.1 confirmed"}},
+				},
+			},
+			{
+				name: "audit_mark_open_with_fixed_in_quoted_msg",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Run: wp audit mark 511.1 open",
+					Cells: []CellInput{{Command: `wp audit mark 511.1 open -m "not actually fixed"`}},
+				},
+			},
+			{
+				name: "multicell_ops_under_preship_title",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Plan stage ops rollout",
+					Cells: []CellInput{{Command: "sudo systemctl restart api"}, {Command: "make deploy-prod"}},
+				},
+			},
+			{
+				name: "prose_action_audit_mark_open",
+				in: RequestInput{
+					Kind:  RequestAction,
+					Issue: iss.Key,
+					Title: "Run: wp audit mark 511.1 open",
+				},
+			},
+			{
+				name: "prose_action_mark_confirmed",
+				in: RequestInput{
+					Kind:  RequestAction,
+					Issue: iss.Key,
+					Title: "Mark audit finding 511.1 confirmed",
+				},
+			},
+		}
+		var filed []*Request
+		for _, tc := range cases {
+			req, _, err := r.s.CreateRequest(r.ctx, r.agent, tc.in)
+			if err != nil {
+				t.Fatalf("%s: CreateRequest before Done failed: %v", tc.name, err)
+			}
+			filed = append(filed, req)
+		}
+
+		// Move issue to Done and run stale sweep.
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		doneSt := "Done"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, iss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		r.s.CheckRequestWatches(r.ctx)
+
+		for i, tc := range cases {
+			req := filed[i]
+			if got, _ := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0); got.State != RequestOpen {
+				t.Fatalf("%s (%s): wrongly auto-dismissed on Done: state=%s note=%q", tc.name, req.Ref, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "issue done"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s (%s): wrongly moot-withdrawn on Done: err=%v, want ErrForbidden", tc.name, req.Ref, err)
+			}
+			// Filing the same non-pre-ship request directly on an already-Done issue
+			// must also be accepted (distinct body so dedup does not coalesce it).
+			tc2 := tc.in
+			tc2.Body = "filed after done: " + tc.name
+			if _, _, err := r.s.CreateRequest(r.ctx, r.agent, tc2); err != nil {
+				t.Fatalf("%s: CreateRequest on already-Done issue wrongly rejected: %v", tc.name, err)
+			}
+		}
+
+		// Positive check: a genuine settled `wp audit mark ... rejected` command
+		// (even with "open" inside its quoted -m note) IS still pre-ship and rejected on Done.
+		if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:  RequestCommand,
+			Issue: iss.Key,
+			Title: "Run: wp audit mark 511.1 rejected",
+			Cells: []CellInput{{Command: `wp audit mark 511.1 rejected -m "still open elsewhere"`}},
+		}); !IsInvalid(err) {
+			t.Fatalf("settled wp audit mark rejected on Done issue: err=%v, want invalid", err)
+		}
+	})
+
+	t.Run("6498.3_sibling_premerge_title_and_audit_vetoes", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		seedAuditFinding(t, r.env, r.p.ID, 712, 1, "rejected")
+
+		var forgeID int64
+		if err := r.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+			t.Fatal(err)
+		}
+		now := r.s.nowMS()
+		if _, err := r.s.db.W.Exec(`INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, 'acme/app', 0, ?, '')`, r.p.ID, forgeID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+			VALUES (?, 'acme/app', 88, 'PR 88', 'dev', 'https://git.example.com/acme/app/pulls/88', 'main', 'feat-88', 'abc', 'open', ?, ?)`,
+			forgeID, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		opsPRCases := []struct {
+			name string
+			in   RequestInput
+		}{
+			{
+				name: "ops_cell_under_close_pr_title",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Close PR #88",
+					Cells:   []CellInput{{Command: "sudo systemctl restart api"}},
+				},
+			},
+			{
+				name: "compound_cell_under_fix_ci_title",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Fix CI on PR #88",
+					Cells:   []CellInput{{Command: "wp pr close 88 && make deploy-prod"}},
+				},
+			},
+			{
+				name: "compound_title_close_pr_and_restart",
+				in: RequestInput{
+					Kind:    RequestAction,
+					Project: r.p.Key,
+					Title:   "Close PR #88 and restart prod",
+				},
+			},
+			{
+				name: "mutating_curl_post_under_codeql_title",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 88",
+					Cells:   []CellInput{{Command: "curl -X POST http://10.2.0.246/deploy"}},
+				},
+			},
+		}
+		var filed []*Request
+		for _, tc := range opsPRCases {
+			req, _, err := r.s.CreateRequest(r.ctx, r.agent, tc.in)
+			if err != nil {
+				t.Fatalf("%s: CreateRequest while PR open failed: %v", tc.name, err)
+			}
+			filed = append(filed, req)
+		}
+
+		// Merge PR #88 after requests were filed and run stale sweep.
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		if _, err := r.s.db.W.Exec(`UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ? WHERE forge_id = ? AND repo = 'acme/app' AND number = 88`,
+			r.s.nowMS(), r.s.nowMS(), forgeID); err != nil {
+			t.Fatal(err)
+		}
+		r.s.CheckRequestWatches(r.ctx)
+
+		for i, tc := range opsPRCases {
+			req := filed[i]
+			if got, _ := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0); got.State != RequestOpen {
+				t.Fatalf("%s (%s): wrongly auto-dismissed on PR merge: state=%s note=%q", tc.name, req.Ref, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "PR merged"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s (%s): wrongly moot-withdrawn on PR merge: err=%v, want ErrForbidden", tc.name, req.Ref, err)
+			}
+			tc2 := tc.in
+			tc2.Body = "filed after merge: " + tc.name
+			if _, _, err := r.s.CreateRequest(r.ctx, r.agent, tc2); err != nil {
+				t.Fatalf("%s: CreateRequest on merged PR wrongly rejected: %v", tc.name, err)
+			}
+		}
+
+		// Positive check: read-only CodeQL fetch on merged PR IS still rejected at filing.
+		if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestCommand,
+			Project: r.p.Key,
+			Title:   "Paste the failed CodeQL report for PR 88",
+			Cells:   []CellInput{{Command: "curl -sS http://10.2.0.246/88.md"}},
+		}); !IsInvalid(err) || !strings.Contains(err.Error(), "already merged") {
+			t.Fatalf("read-only CodeQL fetch on merged PR: err=%v, want invalid already merged", err)
+		}
+
+		// Vetoed / open-confirm prose audit requests on an already-rejected finding
+		// must NOT be rejected at filing, auto-dismissed, or moot-withdrawable.
+		for _, title := range []string{
+			"Do not reject audit finding 712.1",
+			"Mark audit finding 712.1 confirmed",
+		} {
+			req, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+				Kind:    RequestAction,
+				Project: r.p.Key,
+				Title:   title,
+			})
+			if err != nil {
+				t.Fatalf("%q: wrongly rejected at filing: %v", title, err)
+			}
+			r.s.CheckRequestWatches(r.ctx)
+			if got, _ := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0); got.State != RequestOpen {
+				t.Fatalf("%q: wrongly auto-dismissed: state=%s note=%q", title, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "finding rejected"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%q: wrongly moot-withdrawn: err=%v, want ErrForbidden", title, err)
+			}
+		}
+	})
+}

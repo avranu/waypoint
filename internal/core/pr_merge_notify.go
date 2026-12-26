@@ -271,15 +271,24 @@ func (s *Service) findLiveT3ThreadSuccessor(ctx context.Context, userID, origSes
 	}
 	t3Cutoff := s.nowMS() - t3WakeupAfter.Milliseconds()
 	var sid int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
-		WHERE user_id = ? AND t3_thread_id = ? AND id != ?
-		  AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL AND last_seen_at > ?
+	var cli, state, succRawT3 string
+	var endedAt, succLeftAlone sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id, cli, state, ended_at, left_alone_at, t3_thread_id FROM agent_sessions
+		WHERE user_id = ? AND t3_thread_id = ? AND id != ? AND last_seen_at > ?
 		ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-		userID, t3Thread, origSessionID, SessionEnded, t3Cutoff).Scan(&sid); err != nil {
+		userID, t3Thread, origSessionID, t3Cutoff).Scan(&sid, &cli, &state, &endedAt, &succLeftAlone, &succRawT3); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, nil
 		}
 		return 0, err
+	}
+	if succLeftAlone.Valid {
+		return 0, nil
+	}
+	if endedAt.Valid || state == SessionEnded {
+		if !isEndedTurnT3Claude(cli, succRawT3) {
+			return 0, nil
+		}
 	}
 	return sid, nil
 }
@@ -306,9 +315,7 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 	}
 	mergeSHA, _ := e.Data["merge_sha"].(string)
 	mergeSHA = strings.TrimSpace(mergeSHA)
-	if pr.State == "merged" && mergeSHA == "" {
-		mergeSHA = strings.TrimSpace(s.mergedSHA(ctx, pr))
-	}
+	mergeSHAResolved := pr.State != "merged" || mergeSHA != ""
 	nowMS := s.nowMS()
 	type subRow struct {
 		id        int64
@@ -342,6 +349,13 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 		rows.Close()
 		if len(subs) == 0 {
 			return
+		}
+		// Resolve missing merge_sha from the forge lazily only when at least one
+		// waiting subscription exists so PR merges with zero subscribers never
+		// stall event-bus dispatch on an outbound HTTP GetPR call (Audit 6498.4).
+		if !mergeSHAResolved {
+			mergeSHA = strings.TrimSpace(s.mergedSHA(ctx, pr))
+			mergeSHAResolved = true
 		}
 		for _, sub := range subs {
 			lastID = sub.id
