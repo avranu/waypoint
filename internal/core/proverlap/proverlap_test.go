@@ -1252,7 +1252,7 @@ func TestIsNoisePath(t *testing.T) {
 		"internal/db/migrations/0401_pr_overlaps.sql",
 		"db/migrations/0002-bar.sql",
 		"migrations/1_init.sql",
-		`internal\db\migrations\0409_pr_overlaps_bounds.sql`,
+		`internal\db\migrations\0421_pr_overlaps_bounds.sql`,
 		"internal/db/migrations/README.md",
 		"internal/db/migrations/schema.sql",
 		"0401_not_a_migration.go",
