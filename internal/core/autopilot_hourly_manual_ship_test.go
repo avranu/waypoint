@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"math"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -419,9 +420,10 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 			t.Fatalf("untouched autopilot session with withheld non-human prompt bypassed hourly pause: %+v", ra2)
 		}
 
-		// Case 3 (Round 2): late born.next_session binding after putStep recorded
-		// owned=0 must still engage autopilot's runaway pause once autopilotOwns
-		// becomes true for the untouched session.
+		// Case 3 (Round 2 & 3): late born.next_session binding after putStep recorded
+		// owned=0 must engage autopilot's runaway pause once autopilotOwns becomes
+		// true, AND a subsequent putStep on the same run must promote owned 0 -> 1 so
+		// a later post-step human question keeps the runaway pause sticky.
 		a3, _, _ := firstEnv(t)
 		a3.personsOwn() // born.next_session not bound yet when putStep runs
 		task3 := a3.issue(a3.admin, IssueInput{Project: a3.p.Key, Title: "Late bind ship", Agent: "claude"})
@@ -439,6 +441,82 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		a3.tick(time.Second)
 		if ra3, _ := a3.roundAuditRow(a3.newestRoundID()); ra3.id != 0 {
 			t.Fatalf("late-bound untouched autopilot session bypassed hourly pause: %+v", ra3)
+		}
+		// Re-putting the live step on the same run after late bind must latch owned=1
+		// so a subsequent human question does not drop the runaway guard.
+		a3.setClock(a3.clockNow().Add(time.Second))
+		if err := a3.s.write(a3.ctx, a3.ag, func(tx *tx) error {
+			sess, err := a3.s.sessionByID(a3.ctx, tx, a3.ag, a3.session)
+			if err != nil {
+				return err
+			}
+			st := a3.step()
+			return a3.s.putStep(a3.ctx, tx, sess, a3.p.ID, st.runID.Int64, a3.clockNow().UnixMilli(), StepDue, "", "", a3.clockNow().UnixMilli(), st.reviewID.Int64)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if st3 := a3.step(); !st3.owned.Valid || st3.owned.Int64 != 1 {
+			t.Fatalf("expected owned=1 after same-run putStep post-late-bind, got %+v", st3.owned)
+		}
+		a3.setClock(a3.clockNow().Add(time.Second))
+		a3.prompt("quick question after late bind")
+		a3.tick(61 * time.Second)
+		if ra3, _ := a3.roundAuditRow(a3.newestRoundID()); ra3.id != 0 {
+			t.Fatalf("late-bound autopilot session bypassed hourly pause after post-step prompt: %+v", ra3)
+		}
+	})
+
+	t.Run("migration 0414 backfill preserves owned=1 across post-step prompts and owned=0 across pre-step takeovers", func(t *testing.T) {
+		raw, err := os.ReadFile("../db/migrations/0414_autopilot_step_owned.sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx := strings.Index(string(raw), "UPDATE autopilot_steps")
+		if idx < 0 {
+			t.Fatal("0414 migration missing UPDATE autopilot_steps")
+		}
+		backfillSQL := string(raw)[idx:]
+
+		// Case A: autopilot-owned session, step created, then human asks a question
+		// after step creation -> backfill must recover owned=1.
+		a, _, _ := firstEnv(t)
+		a.autopilotStarted(a.session)
+		seedClaudeOverHourly(a)
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Pre-0414 live step post-prompt", Agent: "claude"})
+		if _, err := a.s.AgentTake(a.ctx, a.ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := a.shipStarted(task.Key, ShipAuto); err != nil || res.Held == "" {
+			t.Fatalf("shipStarted = %+v, %v", res, err)
+		}
+		a.setClock(a.clockNow().Add(time.Second))
+		a.prompt("question after step creation")
+		a.exec(`UPDATE autopilot_steps SET owned = NULL WHERE session_id = ?`, a.session)
+		a.exec(backfillSQL)
+		if st := a.step(); !st.owned.Valid || st.owned.Int64 != 1 {
+			t.Fatalf("expected 0414 backfill owned=1 for post-step human prompt, got %+v", st.owned)
+		}
+
+		// Case B: autopilot-owned session, human takes over BEFORE step creation AND
+		// types again after step creation -> backfill must record owned=0.
+		b, _, _ := firstEnv(t)
+		b.autopilotStarted(b.session)
+		b.setClock(b.clockNow().Add(time.Second))
+		b.prompt("taking this over before shipping")
+		b.setClock(b.clockNow().Add(time.Second))
+		taskB := b.issue(b.admin, IssueInput{Project: b.p.Key, Title: "Pre-0414 live step pre-takeover", Agent: "claude"})
+		if _, err := b.s.AgentTake(b.ctx, b.ag, taskB.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := b.ship(taskB.Key, ShipAuto); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		b.setClock(b.clockNow().Add(time.Second))
+		b.prompt("second question after step creation")
+		b.exec(`UPDATE autopilot_steps SET owned = NULL WHERE session_id = ?`, b.session)
+		b.exec(backfillSQL)
+		if st := b.step(); !st.owned.Valid || st.owned.Int64 != 0 {
+			t.Fatalf("expected 0414 backfill owned=0 for pre-step takeover, got %+v", st.owned)
 		}
 	})
 }

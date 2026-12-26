@@ -6,6 +6,10 @@ ALTER TABLE autopilot_steps ADD COLUMN owned INTEGER;
 
 -- Backfill live steps present at migration time so pre-0414 autopilot-owned
 -- steps keep owned=1 across post-step prompts instead of staying NULL.
+-- A step was autopilot-owned at creation when the session was born from
+-- autopilot and had no human prompt between next_session_at and step creation:
+-- either untouched since next_session_at, or the latest typed_at came at/after
+-- created_at with no human prompt event in [next_session_at, created_at).
 UPDATE autopilot_steps
 SET owned = CASE
     WHEN EXISTS (
@@ -13,7 +17,23 @@ SET owned = CASE
         FROM autopilot_steps born
         JOIN agent_sessions x ON x.id = born.next_session
         WHERE born.next_session = autopilot_steps.session_id
-          AND (x.typed_at IS NULL OR x.typed_at < born.next_session_at)
+          AND (
+              x.typed_at IS NULL
+              OR x.typed_at < born.next_session_at
+              OR (
+                  born.next_session_at IS NOT NULL
+                  AND x.typed_at >= autopilot_steps.created_at
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM session_events e
+                      WHERE e.session_id = x.id
+                        AND e.kind = 'prompt'
+                        AND e.typed_kind = ''
+                        AND e.created_at >= born.next_session_at
+                        AND e.created_at < autopilot_steps.created_at
+                  )
+              )
+          )
     ) THEN 1
     ELSE 0
 END

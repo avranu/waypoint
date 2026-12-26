@@ -1085,10 +1085,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		if g.x != nil {
 			userID = g.x.userID
 			authorModel = g.x.Model
+			// Cross-family escalation is for the next round, whose step putStep
+			// snapshots from current autopilotOwns(g.x) after stopRoundStep
+			// stops the prior round's step. Evaluate the gate against current
+			// session ownership instead of carrying over the prior round's
+			// owned=1 snapshot after a person took over the session.
 			st := &stepRow{userID: g.x.userID, projectID: g.taskPID, sessionID: g.x.ID}
-			if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE review_id = ? ORDER BY id DESC LIMIT 1`, round)); serr == nil {
-				st = loaded
-			}
 			gate = s.claudeGateFor(ctx, st)
 		}
 		// A reviewer the person chose (a named model, or the session) stands:
