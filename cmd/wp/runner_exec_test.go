@@ -682,17 +682,19 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","struc
 		t.Fatalf("outcome = %+v, want done", o)
 	}
 
-	// Hostile traversal path is rejected without escaping the checkout.
-	bad := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
-		CLI:    "claude",
-		Prompt: "Review full PR.",
-		Repo:   remote,
-		ReviewDiff: []reviewDiffFile{
-			{Path: "../escape.go", Diff: "+ 1| bad\n"},
-		},
-	})
-	if bad.State != "failed" || !strings.Contains(bad.Error, "safe repository path") {
-		t.Fatalf("traversal ReviewDiff outcome = %+v, want failed", bad)
+	// Hostile traversal and newline paths are rejected without escaping the checkout.
+	for _, badPath := range []string{"../escape.go", "pkg/a.go\nb.go"} {
+		bad := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+			CLI:    "claude",
+			Prompt: "Review full PR.",
+			Repo:   remote,
+			ReviewDiff: []reviewDiffFile{
+				{Path: badPath, Diff: "+ 1| bad\n"},
+			},
+		})
+		if bad.State != "failed" || !strings.Contains(bad.Error, "safe repository path") {
+			t.Fatalf("bad path %q ReviewDiff outcome = %+v, want failed", badPath, bad)
+		}
 	}
 
 	// Per-file write failure (NAME_MAX > 255 bytes after ".diff") falls back

@@ -581,6 +581,8 @@ func TestCheckRunnerInputValidatesReviewDiff(t *testing.T) {
 	for name, bad := range map[string][]ReviewDiffFile{
 		"traversal": {{Path: "../secret.txt", Diff: "x"}},
 		"git dir":   {{Path: ".git/config", Diff: "x"}},
+		"newline":   {{Path: "a.go\nb.go", Diff: "x"}},
+		"cr":        {{Path: "a.go\rb.go", Diff: "x"}},
 		"duplicate": {{Path: "a.go", Diff: "1"}, {Path: "a.go", Diff: "2"}},
 		"oversized": {{Path: "big.go", Diff: strings.Repeat("x", runnerReviewDiffMax+1)}},
 	} {
@@ -667,11 +669,36 @@ func TestReviewDiffFeatureRequiredAtClaimTime(t *testing.T) {
 		t.Fatalf("runnerSupportsReviewDiff returned false when sole runnable CLI claude has FeatureReviewDiff")
 	}
 
-	// oldRunnerWhy reports only the missing feature on multi-feature jobs.
+	// oldRunnerWhy reports only the missing feature on multi-feature jobs, and
+	// EnqueueRunnerJob reaches oldRunnerWhy for a sole OpenLLMs-only opencode
+	// runner (SignedIn: false) missing FeatureReviewDiff.
 	why := oldRunnerWhy([]*Runner{{Name: "partial", CLIs: []RunnerCLI{{Name: "opencode"}}, Features: []string{FeatureConfine, FeatureOpenLLMs}}},
 		jobNeeds{kind: JobReview, cli: "opencode", feature: FeatureReviewDiff + "," + FeatureOpenLLMs})
 	if !strings.Contains(why, FeatureReviewDiff) || strings.Contains(why, FeatureOpenLLMs) {
 		t.Fatalf("oldRunnerWhy = %q, want only missing feature %q", why, FeatureReviewDiff)
+	}
+	carol := ae.user("carol", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "carol", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	signedOut := false
+	if _, err := ae.s.RegisterRunner(ae.ctx, carol, RunnerRegistration{
+		Name:     "carol-openllms-only",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &signedOut}},
+		Features: []string{FeatureConfine, FeatureOpenLLMs},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	openLLMsRaw, _ := json.Marshal(AgentJob{
+		CLI:            "opencode",
+		Model:          "openllms/review",
+		GatewayWeakest: "deepseek-v4.1-flash",
+		Prompt:         "review whole PR",
+		Repo:           "https://git.example.com/me/app.git",
+		ReviewDiff:     []ReviewDiffFile{{Path: "pkg/a.go", Diff: "+ 1| a\n"}},
+	})
+	if _, err := ae.s.EnqueueRunnerJob(ae.ctx, carol, RunnerJobInput{Kind: JobReview, Input: openLLMsRaw}); err == nil || !strings.Contains(err.Error(), FeatureReviewDiff) {
+		t.Fatalf("EnqueueRunnerJob(openllms-only missing review_diff) err = %v, want oldRunnerWhy naming %q", err, FeatureReviewDiff)
 	}
 }
 
@@ -728,9 +755,23 @@ func TestRunnerPromptCapAndOversizedSingleFileFallback(t *testing.T) {
 		t.Fatalf("full runner prompt exceeded 200 KB: %d bytes", len(full))
 	}
 
-	// JSON-escaping expansion: 1 MB raw diff of '<' expands 6x to >6 MB JSON;
-	// checkRunnerInput must reject >4 MB encoded input and planRunnerReview must
-	// bound encoded JSON size so valid plans never fail checkRunnerInput.
+	// jsonStringEncodedLen must match encoding/json exactly across ASCII, HTML
+	// escapes, control bytes, U+2028/U+2029, valid UTF-8, and invalid UTF-8 bytes.
+	samples := []string{
+		"plain ascii",
+		`<div class="a">&"b\c` + "\n\r\t\x00\x08\x0c\x1b",
+		"line\u2028para\u2029🔥",
+		string([]byte{0xff, 0xfe, 'a', 0x80, '<', 0xc0, 0xaf}),
+	}
+	for _, s := range samples {
+		b, _ := json.Marshal(s)
+		if got := jsonStringEncodedLen(s); got != len(b) {
+			t.Errorf("jsonStringEncodedLen(%q) = %d, want %d (json.Marshal)", s, got, len(b))
+		}
+	}
+
+	// JSON-escaping expansion: invalid UTF-8 + '<' in BOTH Prompt and ReviewDiff
+	// must stay within checkRunnerInput's 4 MB encoded input cap.
 	escaped := strings.Repeat("<", 900<<10)
 	rawEsc, _ := json.Marshal(AgentJob{
 		CLI:        "opencode",
@@ -741,22 +782,25 @@ func TestRunnerPromptCapAndOversizedSingleFileFallback(t *testing.T) {
 	if _, _, _, err := checkRunnerInput(JobReview, rawEsc); err == nil {
 		t.Fatalf("checkRunnerInput accepted >4 MB JSON-expanded ReviewDiff")
 	}
+	invalidUTF8 := strings.Repeat(string([]byte{0xff}), 350<<10)
 	escFiles := []fileDiff{
-		{index: 0, path: "pkg/a.go", text: "diff --git a/pkg/a.go b/pkg/a.go\n@@ -1,1 +1,1 @@\n+" + strings.Repeat("<", 400<<10) + "\n"},
-		{index: 1, path: "pkg/b.go", text: "diff --git a/pkg/b.go b/pkg/b.go\n@@ -1,1 +1,1 @@\n+" + strings.Repeat("<", 400<<10) + "\n"},
+		{index: 0, path: "pkg/a.go", text: "diff --git a/pkg/a.go b/pkg/a.go\n@@ -1,1 +1,1 @@\n+" + strings.Repeat("<", 100<<10) + "\n"},
+		{index: 1, path: "pkg/b.go", text: "diff --git a/pkg/b.go b/pkg/b.go\n@@ -1,1 +1,1 @@\n+" + invalidUTF8 + "\n"},
+		{index: 2, path: "pkg/c.go", text: "diff --git a/pkg/c.go b/pkg/c.go\n@@ -1,1 +1,1 @@\n+" + invalidUTF8 + "\n"},
 	}
 	escPlan := planRunnerReview(escFiles, budget, true)
-	if len(escPlan.reviewDiff) != 1 || len(escPlan.dropped) != 1 {
-		t.Fatalf("JSON-bounded plan = rd:%d dropped:%d, want 1 and 1", len(escPlan.reviewDiff), len(escPlan.dropped))
+	if len(escPlan.reviewDiff) == 0 || len(escPlan.dropped) == 0 {
+		t.Fatalf("JSON-bounded plan = rd:%d dropped:%d, want partial rd and dropped", len(escPlan.reviewDiff), len(escPlan.dropped))
 	}
+	escPrompt := reviewPromptForRunner(pr, hugeRules, hugeFocus, hugeConv, hugeIntent, hugeHistory, hugeChurn, escPlan.manifest, escPlan.chunks[0], 1, 1)
 	encCheck, _ := json.Marshal(AgentJob{
 		CLI:        "opencode",
-		Prompt:     "review",
+		Prompt:     strings.TrimSpace(reviewSystemRunner + "\n\n" + escPrompt),
 		Repo:       "https://git.example.com/me/app.git",
 		ReviewDiff: escPlan.reviewDiff,
 	})
 	if _, _, _, err := checkRunnerInput(JobReview, encCheck); err != nil {
-		t.Fatalf("planRunnerReview produced ReviewDiff rejected by checkRunnerInput: %v", err)
+		t.Fatalf("planRunnerReview produced ReviewDiff+Prompt rejected by checkRunnerInput (encoded=%d): %v", len(encCheck), err)
 	}
 
 	// Duplicate fd.path sections across chunks are tracked by section index so

@@ -1299,9 +1299,11 @@ func writeReviewChange(work string, files []reviewDiffFile) (perFile bool, err e
 	}
 	var list, full strings.Builder
 	for _, f := range files {
-		if !filepath.IsLocal(f.Path) || strings.ContainsAny(f.Path, "\x00\\") || slices.ContainsFunc(strings.Split(f.Path, "/"), func(seg string) bool {
-			return seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git")
-		}) {
+		if !filepath.IsLocal(f.Path) || strings.ContainsAny(f.Path, "\\") ||
+			strings.ContainsFunc(f.Path, func(r rune) bool { return r < ' ' || r == 0x7f }) ||
+			slices.ContainsFunc(strings.Split(f.Path, "/"), func(seg string) bool {
+				return seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git")
+			}) {
 			return false, fmt.Errorf("review diff path %q isn't a safe repository path", f.Path)
 		}
 		fmt.Fprintf(&list, "%s (%d bytes)\n", f.Path, len(f.Diff))
@@ -1315,7 +1317,18 @@ func writeReviewChange(work string, files []reviewDiffFile) (perFile bool, err e
 	}
 	for _, f := range files {
 		file := filepath.Join(reviewChangeDir, "diff", filepath.FromSlash(f.Path)+".diff")
-		if root.MkdirAll(filepath.Dir(file), 0o750) != nil || root.WriteFile(file, []byte(strings.TrimRight(f.Diff, "\n")+"\n"), 0o600) != nil {
+		if root.MkdirAll(filepath.Dir(file), 0o750) != nil {
+			_ = root.RemoveAll(filepath.Join(reviewChangeDir, "diff"))
+			return false, nil
+		}
+		out, oerr := root.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if oerr != nil {
+			_ = root.RemoveAll(filepath.Join(reviewChangeDir, "diff"))
+			return false, nil
+		}
+		_, werr := out.WriteString(strings.TrimRight(f.Diff, "\n") + "\n")
+		cerr := out.Close()
+		if werr != nil || cerr != nil {
 			_ = root.RemoveAll(filepath.Join(reviewChangeDir, "diff"))
 			return false, nil
 		}

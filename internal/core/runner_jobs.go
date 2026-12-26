@@ -271,7 +271,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				seen := map[string]bool{}
 				total := 0
 				for _, f := range in.ReviewDiff {
-					if !relPath(f.Path) || seen[f.Path] {
+					if !safeReviewDiffPath(f.Path) || seen[f.Path] {
 						return n, "", nil, invalid("review diff path %q isn't a unique path inside the repository", f.Path)
 					}
 					seen[f.Path] = true
@@ -860,15 +860,22 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 		switch {
 		case needs.dir != "" && !slices.ContainsFunc(candidates, func(r *Runner) bool { return dirAllowed(needs.dir, r.AllowedDirs) }):
 			return nil, dirNotAllowedError(needs.dir, candidates)
-		case (needs.kind == JobReview || needs.kind == JobAudit) && slices.ContainsFunc(candidates, func(r *Runner) bool {
+		case needs.kind == JobAudit && slices.ContainsFunc(candidates, func(r *Runner) bool {
 			n := needs
 			n.kind = ""
-			n.feature = ""
 			return runnerCanTake(r, n)
 		}):
-			if needs.kind == JobAudit {
-				return nil, invalid("%s", oldAuditRunnerWhy(candidates, needs.cli))
+			return nil, invalid("%s", oldAuditRunnerWhy(candidates, needs.cli))
+		case needs.kind == JobReview && slices.ContainsFunc(candidates, func(r *Runner) bool {
+			n := needs
+			n.kind = ""
+			if n.cli == "opencode" && slices.Contains(strings.Split(n.feature, ","), FeatureOpenLLMs) {
+				n.feature = FeatureOpenLLMs
+			} else {
+				n.feature = ""
 			}
+			return runnerCanTake(r, n)
+		}):
 			return nil, invalid("%s", oldRunnerWhy(candidates, needs))
 		case needs.cli != "":
 			return nil, invalid("no runner has %s installed and signed in", needs.cli)

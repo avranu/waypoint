@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -333,7 +334,7 @@ const (
 	runnerReviewInlineChars  = 150_000
 	runnerReviewManifestMax  = 12 << 10
 	runnerReviewDiffMax      = 2 << 20
-	runnerReviewDiffJSONMax  = runnerInputMax - (256 << 10)
+	runnerReviewDiffJSONMax  = runnerInputMax - (1536 << 10)
 	runnerReviewDiffMaxFiles = 1000
 )
 
@@ -424,21 +425,18 @@ type runnerReviewPlan struct {
 //   - If it exceeds inlineBudget and checkoutDiff is false (pre-upgrade
 //     runner), files are packed into runner-sized chunks up to inlineBudget.
 //
-// jsonStringEncodedLen returns the byte length of s when encoded as a JSON
-// string by Go's encoding/json (including surrounding quotes and escapes for
-// control bytes, quotes, backslashes, and HTML-safe '<', '>', '&').
+// safeReviewDiffPath reports whether p is a valid repository-relative path
+// without control characters (preventing line injection in files.txt/manifest).
+func safeReviewDiffPath(p string) bool {
+	return relPath(p) && !strings.ContainsFunc(p, func(r rune) bool { return r < ' ' || r == 0x7f })
+}
+
+// jsonStringEncodedLen returns the exact byte length of s when encoded as a
+// JSON string by Go's encoding/json (including quotes, control/HTML escapes,
+// U+2028/U+2029, and invalid UTF-8 replacement).
 func jsonStringEncodedLen(s string) int {
-	n := len(s) + 2
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t':
-			n++
-		case c < 0x20 || c == '<' || c == '>' || c == '&':
-			n += 5
-		}
-	}
-	return n
+	b, _ := json.Marshal(s)
+	return len(b)
 }
 
 func planRunnerReview(files []fileDiff, inlineBudget int, checkoutDiff bool) runnerReviewPlan {
@@ -482,7 +480,7 @@ func planRunnerReview(files []fileDiff, inlineBudget int, checkoutDiff bool) run
 	totalJSON := 0
 	for i, f := range files {
 		ann := anns[i]
-		if !relPath(f.path) {
+		if !safeReviewDiffPath(f.path) {
 			dropped = append(dropped, f.path)
 			continue
 		}
