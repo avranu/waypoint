@@ -27,18 +27,19 @@ var reviewKeyRE = lazyre.New(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
 const reviewStatsSpan = 14 * 24 * time.Hour
 
 // sqlAuditProgressRunsByCLI reads the 40 newest done audit durations for a
-// specific CLI via runner_jobs_audit_finished (0414_runner_jobs_audit_stats_index.sql)
-// without a temp B-tree or main-table reads (WP-2888).
-const sqlAuditProgressRunsByCLI = `SELECT started_at, finished_at FROM runner_jobs
+// specific CLI via the covering partial index runner_jobs_audit_finished
+// (0414_runner_jobs_audit_stats_index.sql) without a temp B-tree or main-table
+// reads, pinned with INDEXED BY against ANALYZE planner flips (WP-2888).
+const sqlAuditProgressRunsByCLI = `SELECT started_at, finished_at FROM runner_jobs INDEXED BY runner_jobs_audit_finished
 	WHERE ` + sqlAuditFinishedRunnerJob + ` AND state = 'done'
 	AND cli = ? AND finished_at > ? ORDER BY id DESC LIMIT 40`
 
 // sqlAuditProgressRunsAll reads the 40 newest done audit durations across all
-// CLIs when an audit has no job yet, bounding the scan to the last
-// reviewStatsSpan via runner_jobs_prune instead of runner_jobs_state (WP-2888).
-const sqlAuditProgressRunsAll = `SELECT started_at, finished_at FROM runner_jobs
-	WHERE ` + sqlGuardFinishedRunnerJob + ` AND +state = 'done'
-	AND kind = ? AND source != ? AND started_at IS NOT NULL
+// CLIs when an audit has no job yet, scanning only the covering partial audit
+// index (zero non-audit rows, zero main-table reads) instead of runner_jobs_state
+// or runner_jobs_prune (WP-2888).
+const sqlAuditProgressRunsAll = `SELECT started_at, finished_at FROM runner_jobs INDEXED BY runner_jobs_audit_finished
+	WHERE ` + sqlAuditFinishedRunnerJob + ` AND state = 'done'
 	AND finished_at > ? ORDER BY id DESC LIMIT 40`
 
 // durStats are how long recent runs of a stage took.
@@ -267,7 +268,7 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 	if j.cli != "" {
 		runs = durationsOf(ctx, q, sqlAuditProgressRunsByCLI, j.cli, now-reviewStatsSpan.Milliseconds())
 	} else {
-		runs = durationsOf(ctx, q, sqlAuditProgressRunsAll, JobAudit, prepAgentSource, now-reviewStatsSpan.Milliseconds())
+		runs = durationsOf(ctx, q, sqlAuditProgressRunsAll, now-reviewStatsSpan.Milliseconds())
 	}
 	name := fmt.Sprintf("Audit #%d", auditID)
 	if len(chain) > 1 {

@@ -73,7 +73,10 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"prWait", nil, func(_ context.Context, _ *Actor, e *Event) { s.prWait.wake(e) }},
 				{"stackParentMerged", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onStackParentMerged(ctx, e) }},
 				{"auditLandingCache", kinds(EvRunnerJobFinished), func(_ context.Context, _ *Actor, e *Event) {
-					if kind, _ := e.Data["kind"].(string); kind == JobAudit {
+					kind, _ := e.Data["kind"].(string)
+					source, _ := e.Data["source"].(string)
+					state, _ := e.Data["state"].(string)
+					if kind == JobAudit && source != prepAgentSource && (state == "done" || (state == "failed" && !bool(hint[auditLandingIgnoreHint](e)))) {
 						s.invalidateAuditLandingCache()
 					}
 				}},
