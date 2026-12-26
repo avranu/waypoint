@@ -293,6 +293,15 @@ func TestClaudeDriverCapturesRateLimitEvents(t *testing.T) {
 	if _, hasSeven := posted[0]["seven_day"]; !hasSeven {
 		t.Fatalf("active seven_day window missing: %+v", posted[0])
 	}
+
+	// Simulate a job exceeding quota.Fresh (7h after obs1): postClaudeRunnerQuota
+	// must drop the stale observation instead of sending it to the server.
+	posted = nil
+	curNow = obs1.Add(7 * time.Hour)
+	postClaudeRunnerQuota(context.Background(), c, t.TempDir(), d.sessionID, "claude-sonnet-5-6", rq)
+	if len(posted) != 0 {
+		t.Fatalf("stale runner quota (> quota.Fresh) should be dropped, got %d posts", len(posted))
+	}
 }
 
 func jsonInt(v int64) string {
@@ -368,31 +377,41 @@ func TestStatuslineSkipsIdleRepeatsAndSendsAccount(t *testing.T) {
 		t.Fatalf("alternating idle TUI redraws ping-ponged: spawned=%d, want 2", spawned)
 	}
 
+	// Idle Session A redrawing after stamp expiry must NOT refresh the shared
+	// statusline.stamp and throttle active Session B immediately afterward.
+	ageStamp()
+	runStatusline(t, c, payloadA)
+	payloadB2 := `{"session_id":"s-idle-b","model":{"id":"claude-opus-5-5"},"context_window":{"current_usage":{"input_tokens":5000,"cache_read_input_tokens":20000}},"rate_limits":{"seven_day":{"used_percentage":100,"resets_at":1798304400}}}`
+	runStatusline(t, c, payloadB2)
+	if spawned != 3 || len(posts) != 3 {
+		t.Fatalf("idle Session A throttled active Session B: spawned=%d posts=%d, want 3, 3", spawned, len(posts))
+	}
+
 	// Once a new turn completes in session A (total_input_tokens advances), statusline posts again even if seven_day is still 10%.
 	ageStamp()
 	payloadA2 := `{"session_id":"s-idle-a","model":{"id":"claude-opus-5-5"},"context_window":{"total_input_tokens":62000},"rate_limits":{"seven_day":{"used_percentage":10,"resets_at":1798304400}}}`
 	runStatusline(t, c, payloadA2)
-	if spawned != 3 || len(posts) != 3 {
-		t.Fatalf("after new turn in A: spawned=%d posts=%d, want 3, 3", spawned, len(posts))
+	if spawned != 4 || len(posts) != 4 {
+		t.Fatalf("after new turn in A: spawned=%d posts=%d, want 4, 4", spawned, len(posts))
 	}
 
 	// Zero-token / post-/clear session suppresses identical idle redraws, yet still posts when rate_limits changes.
 	ageStamp()
 	payloadZero1 := `{"session_id":"s-zero","model":{"id":"claude-opus-5-5"},"rate_limits":{"seven_day":{"used_percentage":10,"resets_at":1798304400}}}`
 	runStatusline(t, c, payloadZero1)
-	if spawned != 4 {
-		t.Fatalf("zero-token initial post: spawned=%d, want 4", spawned)
+	if spawned != 5 {
+		t.Fatalf("zero-token initial post: spawned=%d, want 5", spawned)
 	}
 	ageStamp()
 	runStatusline(t, c, payloadZero1)
-	if spawned != 4 {
-		t.Fatalf("zero-token idle redraw re-posted: spawned=%d, want 4", spawned)
+	if spawned != 5 {
+		t.Fatalf("zero-token idle redraw re-posted: spawned=%d, want 5", spawned)
 	}
 	ageStamp()
 	payloadZero2 := `{"session_id":"s-zero","model":{"id":"claude-opus-5-5"},"rate_limits":{"seven_day":{"used_percentage":15,"resets_at":1798304400}}}`
 	runStatusline(t, c, payloadZero2)
-	if spawned != 5 {
-		t.Fatalf("zero-token quota change did not post: spawned=%d, want 5", spawned)
+	if spawned != 6 {
+		t.Fatalf("zero-token quota change did not post: spawned=%d, want 6", spawned)
 	}
 
 	// Concurrent detached posts for distinct sessions must not lose entries.

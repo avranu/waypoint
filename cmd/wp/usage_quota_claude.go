@@ -571,12 +571,13 @@ func postClaudeRunnerQuota(ctx context.Context, c *cli, dir, session, model stri
 		return
 	}
 	nowMS := claudeQuotaNow().UnixMilli()
+	freshMS := quota.Fresh.Milliseconds()
 	five := q.FiveHour
-	if five != nil && five.ResetsAt <= nowMS {
+	if five != nil && (five.ResetsAt <= nowMS || (q.FiveHourAt > 0 && nowMS-q.FiveHourAt >= freshMS)) {
 		five = nil
 	}
 	seven := q.SevenDay
-	if seven != nil && seven.ResetsAt <= nowMS {
+	if seven != nil && (seven.ResetsAt <= nowMS || (q.SevenDayAt > 0 && nowMS-q.SevenDayAt >= freshMS)) {
 		seven = nil
 	}
 	if five == nil && seven == nil {

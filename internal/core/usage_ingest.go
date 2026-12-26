@@ -562,8 +562,15 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	account := clip(strings.TrimSpace(in.Account), 80)
 	now := s.nowMS()
 	at := now
-	if in.At > 0 && in.At <= now+60_000 && in.At > now-quota.Fresh.Milliseconds() {
-		at = in.At
+	if in.At > 0 {
+		switch {
+		case in.At <= now+60_000 && in.At > now-quota.Fresh.Milliseconds():
+			at = in.At
+		case in.At <= now-quota.Fresh.Milliseconds():
+			// Drop explicitly stale readings rather than silently re-stamping
+			// them as fresh at server now (WP-2683).
+			return nil
+		}
 	}
 	inserted := false
 	type exhaustedHit struct {

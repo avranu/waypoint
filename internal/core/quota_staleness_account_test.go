@@ -624,4 +624,56 @@ func TestRecordQuotaPreservesCachedTimestampWithinFresh(t *testing.T) {
 	if ov.Meter.QuotaSampled == nil || !ov.Meter.QuotaSampled.Equal(fetchedAt.UTC()) {
 		t.Fatalf("QuotaSampled = %v, want %v (true cached fetch timestamp)", ov.Meter.QuotaSampled, fetchedAt.UTC())
 	}
+
+	// An explicitly stale reading (in.At <= now - quota.Fresh) must be dropped
+	// rather than silently re-stamped as fresh at now.
+	staleFetchedAt := now.Add(-6*time.Hour - time.Second)
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine:  "eshu",
+		Account:  "acct-a-uuid",
+		Session:  "claude-cache",
+		At:       staleFetchedAt.UnixMilli(),
+		SevenDay: &QuotaWindow{Percent: 25, ResetsAt: weekReset},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ov, err = a.s.AutopilotOverview(a.ctx, a.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.Meter.QuotaSampled == nil || !ov.Meter.QuotaSampled.Equal(fetchedAt.UTC()) {
+		t.Fatalf("stale in.At re-stamped as fresh: QuotaSampled = %v, want %v", ov.Meter.QuotaSampled, fetchedAt.UTC())
+	}
+}
+
+// TestUsageOverviewMachineScopedToSelectedAccount verifies that UsageOverview
+// attributes Machine strictly to the selected account even when another account
+// posted at the exact same timestamp and overlapping reset window (WP-2683).
+func TestUsageOverviewMachineScopedToSelectedAccount(t *testing.T) {
+	a := newAPEnv(t)
+	now := a.clockNow()
+	reset := now.Add(24 * time.Hour).UnixMilli()
+
+	// Account A (100%) on eshu and Account B (10%) on box-b at the same timestamp
+	// and matching reset window (B inserted second -> higher row id).
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "eshu", Account: "acct-a", Session: "s-a",
+		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: reset},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine: "box-b", Account: "acct-b", Session: "s-b",
+		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: reset},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	usage, err := a.s.UsageOverview(a.ctx, a.admin, UsageQuery{Days: 7})
+	if err != nil || usage.Quota == nil || len(usage.Quota.Windows) == 0 {
+		t.Fatalf("UsageOverview missing: %+v err=%v", usage, err)
+	}
+	if got := usage.Quota.Windows[0].Machine; got != "eshu" {
+		t.Fatalf("UsageOverview Machine = %q, want %q (must filter by selected account)", got, "eshu")
+	}
 }

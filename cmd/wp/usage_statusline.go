@@ -302,9 +302,8 @@ func maybePostStatus(c *cli, payload []byte, info *statusInfo) {
 	}
 	if statusHasActivityCounter(info) {
 		if prev, ok := readStatusPostedSig(c.dir, info.SessionID); ok && prev.sameState(makeStatusPostedSig(info)) {
-			// Refresh stamp so repeated idle renders within statusPostEvery
-			// short-circuit on os.Stat without re-reading the session file.
-			_ = os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0o600)
+			// Skip without touching the shared statusline.stamp so an idle
+			// session never throttles a concurrent active session's post.
 			return
 		}
 	}
