@@ -132,4 +132,17 @@ func TestRouteInARepoNoProjectHas(t *testing.T) {
 	if err := jsonInto([]byte(out), &res); err != nil || len(res.Candidates) == 0 {
 		t.Fatalf("route in an unattached repo = %s (%v)", out, err)
 	}
+
+	// Outside a git repo with a stale implicit project, wp route falls back to
+	// user quota; an explicit -p NOPE still returns an error.
+	t.Chdir(t.TempDir())
+	t.Setenv("WAYPOINT_PROJECT", "STALE_GONE")
+	out = e.wp("route", "scout", "--json")
+	res = core.ModelSelectResult{}
+	if err := jsonInto([]byte(out), &res); err != nil || len(res.Candidates) == 0 {
+		t.Fatalf("route with stale implicit project = %s (%v)", out, err)
+	}
+	if out, code := e.run("route", "scout", "-p", "STALE_GONE"); code == 0 {
+		t.Errorf("route with explicit nonexistent -p succeeded: %s", out)
+	}
 }

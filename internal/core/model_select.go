@@ -556,13 +556,22 @@ func inferInFlightPool(cliName, model string) string {
 				return spec.QuotaPool
 			}
 			c, provider, m = spec.CLI, spec.Provider, spec.Model
+		} else if rest, ok := strings.CutPrefix(strings.ToLower(raw), "t3/"); ok {
+			if pref, tail, hasSlash := strings.Cut(rest, "/"); hasSlash && tail != "" {
+				provider = strings.TrimSpace(pref)
+				m = strings.TrimSpace(tail)
+			}
 		}
 	}
 	if provider == "" {
 		if pref, rest, ok := strings.Cut(m, "/"); ok && rest != "" {
-			switch strings.ToLower(strings.TrimSpace(pref)) {
-			case "claudeagent", "antigravity", "cursor", "opencode", modelselect.PoolOpenCodeGo:
-				provider = strings.ToLower(strings.TrimSpace(pref))
+			lowPref := strings.ToLower(strings.TrimSpace(pref))
+			switch lowPref {
+			case "claudeagent", "antigravity", "cursor", "opencode":
+				provider = lowPref
+				m = strings.TrimSpace(rest)
+			case modelselect.PoolOpenCodeGo:
+				provider = lowPref
 			}
 		}
 	}

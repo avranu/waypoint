@@ -11,6 +11,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -108,6 +109,8 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	// through to Gemini Neon instead of blocking all of Antigravity (WP-2514).
 	if jobCLI == assessorCLI && !b.Rounds[i].Assessor && limitPool != "" {
 		limitKey = limitPool
+	} else if jobCLI == "opencode" && modelselect.DefaultPool(jobCLI, "", cmp(b.Rounds[i].Ran, b.Rounds[i].Model)) == modelselect.PoolOpenCodeGo {
+		limitKey = modelselect.PoolOpenCodeGo
 	}
 	until, known := s.now(), true
 	esc, escalated := escalationOf(input)

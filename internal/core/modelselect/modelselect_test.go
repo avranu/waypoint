@@ -211,16 +211,31 @@ func TestInFlightPenalty(t *testing.T) {
 }
 
 func TestUnmeteredAgainstMeteredPools(t *testing.T) {
+	// Default RoleScout sets PreferUnmetered=true, so unmetered openllms/free
+	// offloads cheap probes ahead of both over-pace and behind-pace metered pools.
 	in := ms.ResolveInput{Role: ms.RoleScout, Pools: []ms.PoolState{
 		{Pool: "claude", Headroom: -2}, {Pool: "antigravity:gemini", Held: true},
 	}}
 	wantModels(t, resolve(t, in), "openllms/free", "haiku")
 
 	in.Pools = []ms.PoolState{{Pool: "claude", Headroom: 8}, {Pool: "antigravity:gemini", Held: true}}
+	wantModels(t, resolve(t, in), "openllms/free", "haiku")
+
+	// When PreferUnmetered is false, behind-pace metered pools lead unmetered
+	// fallbacks, while over-pace metered pools fall behind them.
+	pNoPref := ms.DefaultPolicy()
+	sc := pNoPref.Roles[ms.RoleScout]
+	sc.PreferUnmetered = false
+	pNoPref.Roles[ms.RoleScout] = sc
+	in.Policy = &pNoPref
 	wantModels(t, resolve(t, in), "haiku", "openllms/free")
 
+	in.Pools = []ms.PoolState{{Pool: "claude", Headroom: -2}, {Pool: "antigravity:gemini", Held: true}}
+	wantModels(t, resolve(t, in), "openllms/free", "haiku")
+
 	// A hold on the unmetered pool (a runaway) is respected.
-	in.Pools = append(in.Pools, ms.PoolState{Pool: "", Held: true})
+	in.Policy = nil
+	in.Pools = []ms.PoolState{{Pool: "claude", Headroom: 8}, {Pool: "antigravity:gemini", Held: true}, {Pool: "", Held: true}}
 	wantModels(t, resolve(t, in), "haiku")
 }
 
@@ -674,6 +689,12 @@ func TestCustomRoleAndMetadataInheritance(t *testing.T) {
 func TestOpenCodeGoPoolAndPreferUnmetered(t *testing.T) {
 	if got := ms.DefaultPool("opencode", "", "opencode-go/deepseek-v4.1-flash"); got != ms.PoolOpenCodeGo {
 		t.Fatalf("DefaultPool(opencode-go) = %q, want %q", got, ms.PoolOpenCodeGo)
+	}
+	if got := ms.DefaultPool("opencode", "", "opencode/opencode-go/deepseek-v4.1-flash"); got != ms.PoolOpenCodeGo {
+		t.Fatalf("DefaultPool(opencode/opencode-go) = %q, want %q", got, ms.PoolOpenCodeGo)
+	}
+	if got := ms.DefaultPool("opencode", "opencode", "t3/opencode/opencode-go/deepseek-v4.1-flash"); got != ms.PoolOpenCodeGo {
+		t.Fatalf("DefaultPool(t3/opencode/opencode-go) = %q, want %q", got, ms.PoolOpenCodeGo)
 	}
 	if !ms.IsUnmeteredPool("") || !ms.IsUnmeteredPool(ms.PoolOpenCodeGo) || ms.IsUnmeteredPool("claude") {
 		t.Fatalf("IsUnmeteredPool contract failed")

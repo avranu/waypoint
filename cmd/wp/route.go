@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -93,7 +95,8 @@ func cmdRoute(c *cli, args []string) error {
 	if *distinctFamilies {
 		q.Set("distinct_families", "true")
 	}
-	key := strings.TrimSpace(*project)
+	explicitProject := strings.TrimSpace(*project)
+	key := explicitProject
 	var repo string
 	if key == "" {
 		key, repo = c.scoutRouteLocalScope()
@@ -104,6 +107,15 @@ func cmdRoute(c *cli, args []string) error {
 		q.Set("repo", repo)
 	}
 	raw, err := c.call("GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
+	if err != nil && explicitProject == "" && key != "" {
+		// Implicit config/env project may be stale or inaccessible outside a
+		// git repo; fall back to routing on the caller's own quota.
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+			q.Del("project")
+			raw, err = c.call("GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
+		}
+	}
 	if err != nil {
 		return err
 	}

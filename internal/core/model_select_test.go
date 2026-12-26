@@ -744,17 +744,40 @@ func TestModelSelectOpenCodeGoUnmeteredAndInFlight(t *testing.T) {
 	wantRoute(t, e.route(ModelSelectRequest{Role: "fast"}),
 		"opencode/openllms/free", "opencode/opencode-go/deepseek-v4.1-flash", "claude/haiku")
 
-	// Also verify inferInFlightPool handles t3/*, opencode-go/*, and keeps
-	// empty-model antigravity sessions unmapped (antigravity spans gemini & 3p).
+	// DefaultPolicy's scout role sets PreferUnmetered=true, so out-of-the-box
+	// scout routing prefers unmetered openllms/free ahead of behind-pace Claude.
+	eDefault := newEnv(t)
+	eDefault.seedWeek(QuotaPoolClaude, 10, 50, eDefault.clockNow())
+	eDefault.seedWeek(QuotaPoolAntigravityGemini, 10, 50, eDefault.clockNow())
+	wantRoute(t, eDefault.route(ModelSelectRequest{Role: "scout"}),
+		"opencode/openllms/free", "claude/haiku", "antigravity/gemini-4-hydrogen")
+
+	// Also verify inferInFlightPool handles t3/*, opencode/opencode-go/*,
+	// t3/opencode/opencode-go/*, and keeps empty-model antigravity unmapped.
 	if got := inferInFlightPool("t3", "t3/claudeAgent/claude-sonnet-5-6"); got != QuotaPoolClaude {
 		t.Errorf("inferInFlightPool(t3 claude) = %q, want %q", got, QuotaPoolClaude)
 	}
 	if got := inferInFlightPool("antigravity", ""); got != "" {
 		t.Errorf("inferInFlightPool(antigravity empty) = %q, want empty", got)
 	}
-	if got := inferInFlightPool("opencode", "opencode-go/muse-ember-1.1"); got != "opencode-go" {
-		t.Errorf("inferInFlightPool(opencode-go) = %q, want opencode-go", got)
+	for _, tc := range [][2]string{
+		{"opencode", "opencode-go/muse-ember-1.1"},
+		{"opencode", "opencode/opencode-go/deepseek-v4.1-flash"},
+		{"t3", "t3/opencode/opencode-go/deepseek-v4.1-flash"},
+		{"t3", "opencode/opencode-go/deepseek-v4.1-flash"},
+	} {
+		if got := inferInFlightPool(tc[0], tc[1]); got != "opencode-go" {
+			t.Errorf("inferInFlightPool(%q, %q) = %q, want opencode-go", tc[0], tc[1], got)
+		}
 	}
+
+	// Verify auditSpentPoolKey and ResolveModelSelect agree on "opencode-go" holds.
+	if key := auditSpentPoolKey("opencode", "opencode-go/deepseek-v4.1-flash"); key != "opencode-go" {
+		t.Fatalf("auditSpentPoolKey(opencode-go) = %q, want opencode-go", key)
+	}
+	e.s.auditSpent.noteUntil(now, now.Add(30*time.Minute), e.admin.User.ID, "opencode", "opencode-go/deepseek-v4.1-flash")
+	wantRoute(t, e.route(ModelSelectRequest{Role: "fast"}),
+		"opencode/openllms/free", "claude/haiku")
 
 	// DistinctFamilies + Count through ResolveModelSelect.
 	distinct := e.routeResult(ModelSelectRequest{Role: "worker", Count: 3, DistinctFamilies: true})

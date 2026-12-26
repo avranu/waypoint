@@ -1956,4 +1956,61 @@ func TestScoutAutoRoutePreservesEffortAndGatewayBar(t *testing.T) {
 	if err == nil || !resp.NotStarted {
 		t.Errorf("cursor in scout runner = (%+v, %v), want NotStarted error", resp, err)
 	}
+
+	// Verify GatewayWeakest and GatewayPaid flow end-to-end through buildDriver ->
+	// opencodeDriver -> openLLMsRoutingProxy onto the wire request body.
+	var gotRouting map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/chat/completions" {
+			var body map[string]any
+			if json.NewDecoder(r.Body).Decode(&body) == nil {
+				if rt, ok := body["routing"].(map[string]any); ok {
+					gotRouting = rt
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"content":"{}"}}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+	t.Setenv("OPENLLMS_BASE_URL", upstream.URL+"/v1")
+	t.Setenv("OPENLLMS_API_KEY", "test-openllms-key")
+
+	fakeOpenCode := filepath.Join(binDir, "opencode")
+	// Fake opencode reads OPENCODE_CONFIG_CONTENT's proxy baseURL + apiKey and
+	// POSTs a chat completion through the loopback routing proxy.
+	ocScript := `#!/bin/sh
+if [ "$1" = "run" ] && [ "$2" = "--help" ]; then
+  echo "Usage: opencode run --dir DIR --model MODEL"
+  exit 0
+fi
+python3 - <<'PY'
+import json, os, urllib.request
+cfg = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+opts = cfg["provider"]["openllms"]["options"]
+req = urllib.request.Request(
+    opts["baseURL"].rstrip("/") + "/chat/completions",
+    data=json.dumps({"model": "free", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + opts["apiKey"]},
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    resp.read()
+PY
+echo '{"verdict":"CLEAN","summary":"ok","checked":[],"claims":[],"leads":[],"not_checked":[]}'
+`
+	if err := os.WriteFile(fakeOpenCode, []byte(ocScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(context.Background(), scout.WorkerRequest{
+		Model:   *fb,
+		Prompt:  "check",
+		WorkDir: e.repo,
+	}); err != nil {
+		t.Fatalf("opencode scout runner with gateway bar: %v", err)
+	}
+	if gotRouting["weakest"] != "haiku" || gotRouting["paid"] != "never" {
+		t.Fatalf("proxy injected routing = %+v, want weakest=haiku paid=never", gotRouting)
+	}
 }

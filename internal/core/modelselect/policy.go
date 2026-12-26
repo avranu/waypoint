@@ -169,7 +169,7 @@ func DefaultPolicy() Policy {
 	return Policy{
 		Version: 1,
 		Roles: map[string]RoleConfig{
-			RoleScout:      {Candidates: defaultScouts()},
+			RoleScout:      {Candidates: defaultScouts(), PreferUnmetered: true},
 			RoleWorker:     {Candidates: defaultWorkers()},
 			RoleReasoning:  {Candidates: defaultReasoners()},
 			RoleBackground: {Candidates: defaultReasoners()},
@@ -445,7 +445,12 @@ func DefaultPool(cli, provider, model string) string {
 	case c == cliCursor || p == cliCursor:
 		return poolCursor
 	case c == cliOpenCode || p == cliOpenCode || p == PoolOpenCodeGo:
-		if p == PoolOpenCodeGo || strings.HasPrefix(m, PoolOpenCodeGo+"/") {
+		if p == PoolOpenCodeGo {
+			return PoolOpenCodeGo
+		}
+		trimmed := strings.TrimPrefix(m, "t3/")
+		trimmed = strings.TrimPrefix(trimmed, cliOpenCode+"/")
+		if strings.HasPrefix(trimmed, PoolOpenCodeGo+"/") {
 			return PoolOpenCodeGo
 		}
 	case c == cliAntigravity || p == cliAntigravity:
