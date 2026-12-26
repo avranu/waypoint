@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 )
 
 type staleDiffRefForge struct {
@@ -694,5 +697,159 @@ func TestRunPeriodicFallbackAIOrderAndAttribution(t *testing.T) {
 	}
 	if recordedTask != "periodic_review" {
 		t.Fatalf("periodic_review ai_calls.task = %q, want periodic_review", recordedTask)
+	}
+}
+
+func TestRunPeriodicFallbackAIUsesNeverPaidGatewayRouting(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var seen []map[string]any
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model   string         `json:"model"`
+			Routing map[string]any `json:"routing"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		seen = append(seen, body.Routing)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"free-model","choices":[{"message":{"role":"assistant","content":"{\"ok\":true}"}}]}`))
+	}))
+	defer gw.Close()
+
+	e.s.LLM = &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out map[string]bool
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "verify", map[string]any{"type": "object"}, &out); err != nil {
+		t.Fatalf("periodic_verify: %v", err)
+	}
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_review", []string{"automation"}, "sys", "review", map[string]any{"type": "object"}, &out); err != nil {
+		t.Fatalf("periodic_review: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("gateway calls = %d, want 2", len(seen))
+	}
+	for i, rt := range seen {
+		if rt["paid"] != "never" {
+			t.Errorf("call[%d] routing = %+v, want paid=never", i, rt)
+		}
+	}
+
+	// Runner-side periodic jobs configured with opencode/openllms/* must set
+	// GatewayPaid="never" so openLLMsRoutingProxy enforces free-only routing,
+	// while purpose routes (review-verify, review, code) also enforce
+	// GatewayWeakest=reviewFloorBar and bare opencode leaves both empty.
+	marshalCases := []struct {
+		name        string
+		choice      periodicreview.ModelChoice
+		wantWeakest string
+		wantPaid    string
+	}{
+		{
+			name:        "opencode_openllms_review_verify",
+			choice:      periodicreview.ModelChoice{CLI: "opencode", Model: "openllms/review-verify"},
+			wantWeakest: reviewFloorBar,
+			wantPaid:    "never",
+		},
+		{
+			name:        "opencode_openllms_free",
+			choice:      periodicreview.ModelChoice{CLI: "opencode", Model: "openllms/free"},
+			wantWeakest: "",
+			wantPaid:    "never",
+		},
+		{
+			name:        "opencode_bare",
+			choice:      periodicreview.ModelChoice{CLI: "opencode", Model: ""},
+			wantWeakest: "",
+			wantPaid:    "",
+		},
+	}
+	for _, tc := range marshalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawJob, err := marshalPeriodicAgentJob(
+				tc.choice,
+				"verify", "https://git.example.com/me/app.git", "", AgentRead, false, false,
+			)
+			if err != nil {
+				t.Fatalf("marshalPeriodicAgentJob(%+v): %v", tc.choice, err)
+			}
+			var job AgentJob
+			if err := json.Unmarshal(rawJob, &job); err != nil {
+				t.Fatalf("unmarshal periodic job: %v", err)
+			}
+			if job.GatewayWeakest != tc.wantWeakest {
+				t.Errorf("marshalPeriodicAgentJob(%+v) GatewayWeakest = %q, want %q", tc.choice, job.GatewayWeakest, tc.wantWeakest)
+			}
+			if job.GatewayPaid != tc.wantPaid {
+				t.Errorf("marshalPeriodicAgentJob(%+v) GatewayPaid = %q, want %q", tc.choice, job.GatewayPaid, tc.wantPaid)
+			}
+		})
+	}
+}
+
+func TestPeriodicFallbackAIFreeOnlyNoModelAtBarIsolatesParkAndAdvancesChain(t *testing.T) {
+	e := newEnv(t)
+	var verifyHits, autoHits atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Model == gatewayVerifyRoute {
+			verifyHits.Add(1)
+			w.Header().Set("Retry-After", "600")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"no free verify model"}}`))
+			return
+		}
+		autoHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"free-fast","choices":[{"message":{"role":"assistant","content":"{\"ok\":true}"}}]}`))
+	}))
+	defer gw.Close()
+
+	e.s.LLM = &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pid := e.s.gatewayID(e.ctx)
+
+	var out map[string]bool
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "verify-1", map[string]any{"type": "object"}, &out); err != nil {
+		t.Fatalf("first periodic_verify: %v", err)
+	}
+	if verifyHits.Load() != 1 || autoHits.Load() != 1 {
+		t.Fatalf("first run hits = (verify=%d, auto=%d), want (1, 1)", verifyHits.Load(), autoHits.Load())
+	}
+	// Shared review-verify,free askPark and normalWaits must remain completely unpoisoned.
+	if w := e.s.askParkedTask(pid, gatewayVerifyRoute+","+gatewayFreeRoute, "", "verify_review"); w != nil {
+		t.Fatalf("periodic_verify free-only no_model_at_bar poisoned shared verify_review askPark: %+v", w)
+	}
+	if e.s.normalWaits(pid) {
+		t.Fatal("periodic_verify free-only no_model_at_bar flipped normalWaits(pid) to true")
+	}
+	// Second periodic_verify during Retry-After must back off verify_review without hammering upstream,
+	// while still falling through to automation cleanly.
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "verify-2", map[string]any{"type": "object"}, &out); err != nil {
+		t.Fatalf("second periodic_verify: %v", err)
+	}
+	if verifyHits.Load() != 1 || autoHits.Load() != 2 {
+		t.Fatalf("second run hits = (verify=%d, auto=%d), want (1, 2)", verifyHits.Load(), autoHits.Load())
 	}
 }
