@@ -73,7 +73,7 @@ prompt=$(cat)
 python3 - "$OPENCODE_CONFIG_CONTENT" "$model" <<'PY'
 import json, sys, urllib.request
 cfg = json.loads(sys.argv[1])
-assert cfg.get("disabled_providers") == ["opencode"], f"zen not disabled: {cfg}"
+assert cfg.get("disabled_providers") == ["opencode", "opencode-go"], f"zen/opencode-go not disabled: {cfg}"
 opts = cfg["provider"]["openllms"]["options"]
 model_id = sys.argv[2].split("/", 1)[1]
 req = urllib.request.Request(
@@ -138,8 +138,8 @@ printf '{"type":"step_finish","part":{"tokens":{"input":10,"output":5},"cost":0.
 
 	var sawPanel, sawJudge, sawVerify bool
 	for _, r := range gotReqs {
-		if r.Paid != "fallback" {
-			t.Errorf("request %+v did not send paid=fallback", r)
+		if r.Paid != "never" {
+			t.Errorf("request %+v did not send paid=never", r)
 		}
 		if r.Model == "review" && r.Weakest == core.ReviewFloorBar {
 			sawPanel = true

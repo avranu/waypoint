@@ -373,12 +373,12 @@ func TestForgeAutoProjectsAndMirrors(t *testing.T) {
 	mem.issues[mk(fj, "acme/web")] = []ForgeItem{{Number: 5, Title: "Fix login", State: "open", URL: "https://git.example.com/acme/web/issues/5"}}
 	mem.issues[mk(gh, "acme/web")] = []ForgeItem{{Number: 5, Title: "Fix login", State: "open", URL: "https://github.com/acme/web/issues/5"}}
 
-	n, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil)
+	n, _, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil)
 	e.s.Wait()
 	if err != nil || n != 2 {
 		t.Fatalf("discover = %d, %v", n, err)
 	}
-	if again, _ := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); again != 0 {
+	if again, _, _ := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); again != 0 {
 		t.Errorf("rediscovery added %d", again)
 	}
 	projects, _ := e.s.ListProjects(e.ctx, e.admin, false)
@@ -408,7 +408,7 @@ func TestForgeAutoProjectsAndMirrors(t *testing.T) {
 	}
 
 	mem.repos[gh.ID] = []ForgeRepo{{Path: "acme/web", Group: true}}
-	if n, err := e.s.DiscoverRepos(e.ctx, e.admin, gh.ID, nil); err != nil || n != 1 {
+	if n, _, err := e.s.DiscoverRepos(e.ctx, e.admin, gh.ID, nil); err != nil || n != 1 {
 		t.Fatalf("mirror discover = %d, %v", n, err)
 	}
 	e.s.Wait()
