@@ -202,15 +202,20 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 			continue
 		}
 		claimLive := s.issueClaimLive(ctx, i)
+		var activeStage *StructuredStageRun
+		var preserveStageSession bool
 		if s.stages != nil {
 			active, serr := s.stages.ActiveStage(ctx, i.ID)
 			if serr != nil {
 				continue
 			}
+			activeStage = active
 			if active != nil {
 				if active.SessionID != nil && *active.SessionID > 0 && actor.Session != *active.SessionID {
 					sameLiveToken := actor.Session == 0 && claimLive && s.sessionHoldsLiveClaim(ctx, i, *active.SessionID, now)
-					if !sameLiveToken && s.stageBoundSessionLive(ctx, i, *active.SessionID, active.UpdatedAt.UnixMilli(), now) {
+					if sameLiveToken {
+						preserveStageSession = true
+					} else if s.stageBoundSessionLive(ctx, i, *active.SessionID, active.UpdatedAt.UnixMilli(), now) {
 						continue
 					}
 				}
@@ -226,7 +231,7 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 			}
 		}
 		if !q.Peek {
-			if err := s.renewClaim(ctx, actor, i, id, claimLive); err != nil {
+			if err := s.renewClaim(ctx, actor, i, id, claimLive, activeStage, preserveStageSession); err != nil {
 				return nil, err
 			}
 		}
@@ -769,19 +774,26 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 		}
 	}
 	claimWasLive := s.issueClaimLiveTx(ctx, t, i, now)
+	var activeStage *StructuredStageRun
+	var preserveStageSession bool
 	if s.stages != nil && actor != nil && actor.IsAgent() {
-		if active, serr := s.stages.ActiveStage(ctx, i.ID); serr != nil {
+		var serr error
+		activeStage, serr = s.stages.ActiveStage(ctx, i.ID)
+		if serr != nil {
 			return serr
-		} else if active != nil && active.SessionID != nil && *active.SessionID > 0 && actor.Session != *active.SessionID {
-			sameLiveToken := actor.Session == 0 && i.ClaimedBy == id && claimWasLive && s.sessionHoldsLiveClaimTx(ctx, t, i, *active.SessionID, now)
-			if !sameLiveToken && s.stageBoundSessionLive(ctx, i, *active.SessionID, active.UpdatedAt.UnixMilli(), now) {
+		}
+		if activeStage != nil && activeStage.SessionID != nil && *activeStage.SessionID > 0 && actor.Session != *activeStage.SessionID {
+			sameLiveToken := actor.Session == 0 && i.ClaimedBy == id && claimWasLive && s.sessionHoldsLiveClaimTx(ctx, t, i, *activeStage.SessionID, now)
+			if sameLiveToken {
+				preserveStageSession = true
+			} else if s.stageBoundSessionLive(ctx, i, *activeStage.SessionID, activeStage.UpdatedAt.UnixMilli(), now) {
 				if !explicit {
 					return errAlreadyClaimed
 				}
-				if active.Blind {
-					return invalid("Cannot take %s: deliverable %q is still held by another live session", i.Key, active.StageName)
+				if activeStage.Blind {
+					return invalid("Cannot take %s: deliverable %q is still held by another live session", i.Key, activeStage.StageName)
 				}
-				return invalid("Cannot take %s: active stage %q is still held by another live session", i.Key, active.StageName)
+				return invalid("Cannot take %s: active stage %q is still held by another live session", i.Key, activeStage.StageName)
 			}
 		}
 	}
@@ -827,7 +839,7 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 	}
 	res, err := t.ExecContext(ctx, `UPDATE issues SET claimed_at = CASE WHEN claimed_by = ? AND claimed_until > ? AND claimed_at IS NOT NULL THEN claimed_at ELSE ? END,
 		claimed_by = ?, claimed_until = ?
-		WHERE id = ? AND (claimed_by = '' OR claimed_until IS NULL OR claimed_until < ? OR claimed_by = ? OR claimed_by = ?)`,
+		WHERE id = ? AND (claimed_by = '' OR claimed_until IS NULL OR claimed_until <= ? OR claimed_by = ? OR claimed_by = ?)`,
 		id, now, now, id, now+ClaimLease.Milliseconds(), i.ID, now, id, prevClaimer)
 	if err != nil {
 		return err
@@ -835,10 +847,23 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 	if n, _ := res.RowsAffected(); n == 0 {
 		return errAlreadyClaimed
 	}
-	if deadClaimTakeover && i.ClaimedBy != "" && i.ClaimedBy != id {
-		if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET outcome = 'expired', end_inferred = 1, ended_at = ?
-			WHERE issue_id = ? AND agent = ? AND ended_at IS NULL AND NOT `+runHeldForReview, now, i.ID, i.ClaimedBy); err != nil {
-			return err
+	if i.ClaimedBy != "" && i.ClaimedBy != id {
+		if deadClaimTakeover {
+			if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET outcome = 'expired', end_inferred = 1, ended_at = ?
+				WHERE issue_id = ? AND agent = ? AND ended_at IS NULL AND NOT `+runHeldForReview, now, i.ID, i.ClaimedBy); err != nil {
+				return err
+			}
+		} else {
+			// Lease lapsed before expireRuns ran: close the displaced agent's open run
+			// with its actual lease expiry before issues.claimed_by/claimed_until change.
+			var until any
+			if i.ClaimedUntil != nil {
+				until = i.ClaimedUntil.UnixMilli()
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET outcome = 'expired', end_inferred = 1, ended_at = min(?, coalesce(?, started_at + ?))
+				WHERE issue_id = ? AND agent = ? AND ended_at IS NULL AND NOT `+runHeldForReview, now, until, ClaimLease.Milliseconds(), i.ID, i.ClaimedBy); err != nil {
+				return err
+			}
 		}
 	}
 	if live := i.ClaimedBy == id && claimWasLive; !live {
@@ -868,6 +893,27 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 				WHERE active_issue = ? AND user_id = ? AND next_session IS NULL
 				  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = ?)`,
 				actor.Session, now, i.ID, actor.ID(), actor.Session); err != nil {
+				return err
+			}
+		}
+	}
+	// Atomically transfer or release active stage session ownership inside the
+	// claim transaction so takeover never splits claim mutation from stage rebind (WP-2679).
+	if s.stages != nil && activeStage != nil && !preserveStageSession && actor != nil && actor.IsAgent() && !actor.ReadOnly {
+		if activeStage.State != stages.StateReviewing {
+			if actor.Session > 0 {
+				if activeStage.SessionID == nil || *activeStage.SessionID != actor.Session {
+					if err := s.stages.BindSessionTx(ctx, t.Tx, *activeStage, actor.Session, activeStage.State); err != nil {
+						return err
+					}
+				}
+			} else if activeStage.SessionID != nil && *activeStage.SessionID > 0 {
+				if err := s.stages.UnbindSessionTx(ctx, t.Tx, i.ID, *activeStage.SessionID); err != nil {
+					return err
+				}
+			}
+		} else if activeStage.SessionID != nil && *activeStage.SessionID > 0 && actor.Session != *activeStage.SessionID {
+			if err := s.stages.UnbindSessionTx(ctx, t.Tx, i.ID, *activeStage.SessionID); err != nil {
 				return err
 			}
 		}
@@ -932,42 +978,53 @@ func (s *Service) claimableByPerson(ctx context.Context, actor *Actor, i *Issue,
 	return s.explicitStepRefusal(ctx, i, id)
 }
 
-func (s *Service) renewClaim(ctx context.Context, actor *Actor, i *Issue, id string, claimLive bool) error {
+func (s *Service) renewClaim(ctx context.Context, actor *Actor, i *Issue, id string, claimLive bool, activeStage *StructuredStageRun, preserveStageSession bool) error {
 	now := s.nowMS()
-	_, err := s.db.W.ExecContext(ctx, `UPDATE issues SET claimed_until = ? WHERE id = ? AND claimed_by = ?`,
-		now+ClaimLease.Milliseconds(), i.ID, id)
-	if err != nil {
-		return err
-	}
-	if actor.Session == 0 {
-		if claimLive {
-			return nil
+	return s.write(ctx, actor, func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `UPDATE issues SET claimed_until = ? WHERE id = ? AND claimed_by = ?`,
+			now+ClaimLease.Milliseconds(), i.ID, id); err != nil {
+			return err
 		}
-		// Claiming session ended; replace its dead holding run with a fresh
-		// sessionless run so issueClaimLive reflects this caller's active claim.
-		return s.write(ctx, actor, func(t *tx) error {
-			if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET outcome = 'expired', end_inferred = 1, ended_at = ?
-				WHERE issue_id = ? AND agent = ? AND ended_at IS NULL AND NOT `+runHeldForReview, now, i.ID, id); err != nil {
-				return err
+		if actor.Session == 0 {
+			if !claimLive {
+				// Claiming session ended; replace its dead holding run with a fresh
+				// sessionless run so issueClaimLive reflects this caller's active claim.
+				if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET outcome = 'expired', end_inferred = 1, ended_at = ?
+					WHERE issue_id = ? AND agent = ? AND ended_at IS NULL AND NOT `+runHeldForReview, now, i.ID, id); err != nil {
+					return err
+				}
+				opened, err := t.ExecContext(ctx, `INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, session_id) SELECT ?,?,?,?,?,NULL
+					WHERE NOT EXISTS (SELECT 1 FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL)`,
+					i.ID, id, i.Step, nullUser(actor.ID()), now, i.ID, id)
+				if err != nil {
+					return err
+				}
+				s.recordRun(ctx, t, actor, i.ID, id, opened)
 			}
-			opened, err := t.ExecContext(ctx, `INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, session_id) SELECT ?,?,?,?,?,NULL
-				WHERE NOT EXISTS (SELECT 1 FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL)`,
-				i.ID, id, i.Step, nullUser(actor.ID()), now, i.ID, id)
+		} else {
+			res, err := t.ExecContext(ctx, `UPDATE agent_runs SET session_id = ? WHERE id = (`+holdingRun+`) AND coalesce(session_id, 0) != ?`, actor.Session, i.ID, id, actor.Session)
 			if err != nil {
 				return err
 			}
-			s.recordRun(ctx, t, actor, i.ID, id, opened)
-			return nil
-		})
-	}
-	res, err := s.db.W.ExecContext(ctx, `UPDATE agent_runs SET session_id = ? WHERE id = (`+holdingRun+`) AND coalesce(session_id, 0) != ?`, actor.Session, i.ID, id, actor.Session)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		s.recordRunChanges(ctx, s.db.W, actor, i.ID, id)
-	}
-	return nil
+			if n, _ := res.RowsAffected(); n > 0 {
+				s.recordRunChanges(ctx, t, actor, i.ID, id)
+			}
+		}
+		if s.stages != nil && activeStage != nil && !preserveStageSession && activeStage.State != stages.StateReviewing && !actor.ReadOnly {
+			if actor.Session > 0 {
+				if activeStage.SessionID == nil || *activeStage.SessionID != actor.Session {
+					if err := s.stages.BindSessionTx(ctx, t.Tx, *activeStage, actor.Session, activeStage.State); err != nil {
+						return err
+					}
+				}
+			} else if activeStage.SessionID != nil && *activeStage.SessionID > 0 {
+				if err := s.stages.UnbindSessionTx(ctx, t.Tx, i.ID, *activeStage.SessionID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // holdingRun selects the run that says which session holds a claimed task:

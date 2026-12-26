@@ -5654,4 +5654,222 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 			t.Fatalf("expected expireLapsedClaims tx rollback to preserve claimed_by until unbind succeeds")
 		}
 	})
+
+	t.Run("cross_agent_take_and_next_after_renewed_claim_lapse_rebinds_atomically", func(t *testing.T) {
+		// 6639.1: actor1 starts at T0, renews claim lease to T0+3h, updates stage at T0+2h15m,
+		// and goes idle past T0+3h without expireRuns. Cross-agent AgentTake (and AgentNext)
+		// must close actor1's expired run, rebind the stage atomically to actor2, and allow
+		// subsequent AgentNext, AgentTake, AgentResume, and FinishStructuredStage — even after expireRuns.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		t0 := e.clockNow()
+
+		// Renew actor1's claim lease to T0+3h while agent_runs.started_at stays T0.
+		renewedUntil := t0.Add(3 * time.Hour)
+		e.setClock(t0.Add(time.Hour))
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET claimed_until = ? WHERE id = ?`, renewedUntil.UnixMilli(), iss.ID); err != nil {
+			t.Fatalf("renew claimed_until: %v", err)
+		}
+
+		// Update stage at T0+2h15m (past T0+ClaimLease=2h, before renewedUntil=T0+3h).
+		e.setClock(t0.Add(2*time.Hour + 15*time.Minute))
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "actor1 update during renewed lease",
+		}); err != nil {
+			t.Fatalf("actor1 FinishStructuredStage during renewed lease: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e.s.Wait()
+
+		// Advance to T0+3h05m (past renewedUntil=T0+3h, < strandedIdle from T0+2h15m) without expireRuns.
+		e.setClock(t0.Add(3*time.Hour + 5*time.Minute))
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("cross-agent AgentTake after renewed claim lapse failed: %v", err)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if len(runs) == 0 || runs[0].SessionID == nil || *runs[0].SessionID != actor2.Session {
+			t.Fatalf("expected stage 0 atomically rebound to actor2 %d, got %v", actor2.Session, runs[0].SessionID)
+		}
+		// Verify actor1's displaced open run was closed with ended_at == renewedUntil.
+		var actor1Ended *int64
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT ended_at FROM agent_runs WHERE issue_id = ? AND session_id = ? ORDER BY id DESC LIMIT 1`,
+			iss.ID, actor1.Session).Scan(&actor1Ended); err != nil {
+			t.Fatalf("query actor1 run: %v", err)
+		}
+		if actor1Ended == nil || *actor1Ended != renewedUntil.UnixMilli() {
+			t.Fatalf("expected actor1 displaced run ended_at=%d, got %v", renewedUntil.UnixMilli(), actor1Ended)
+		}
+
+		// Subsequent AgentNext, AgentTake, and AgentResume by actor2 must all succeed,
+		// both before and after expireRuns.
+		if nextTask, err := e.s.AgentNext(e.ctx, actor2, AgentQuery{Project: a.p.Key}); err != nil || nextTask == nil || nextTask.Issue.ID != iss.ID {
+			t.Fatalf("AgentNext by actor2 after takeover failed: task=%+v err=%v", nextTask, err)
+		}
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("repeat AgentTake by actor2 failed: %v", err)
+		}
+		if _, err := e.s.AgentResume(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("AgentResume by actor2 failed: %v", err)
+		}
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatalf("expireRuns after takeover: %v", err)
+		}
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("AgentTake by actor2 after expireRuns failed: %v", err)
+		}
+		if _, err := e.s.AgentResume(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("AgentResume by actor2 after expireRuns failed: %v", err)
+		}
+
+		// Also verify cross-agent AgentNext ready queue takeover after renewed claim lapse.
+		a2, iss2, r1, _, r2 := setupRevisingIssue(t)
+		e2 := a2.env
+		t0b := e2.clockNow()
+		renewed2 := t0b.Add(3 * time.Hour)
+		e2.setClock(t0b.Add(time.Hour))
+		if _, err := e2.s.db.W.ExecContext(e2.ctx, `UPDATE issues SET claimed_until = ? WHERE id = ?`, renewed2.UnixMilli(), iss2.ID); err != nil {
+			t.Fatal(err)
+		}
+		e2.setClock(t0b.Add(2*time.Hour + 15*time.Minute))
+		if _, err := e2.s.FinishStructuredStage(e2.ctx, r1, a2.p.Key, iss2.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "r1 update during renewed lease",
+		}); err != nil {
+			t.Fatalf("r1 FinishStructuredStage: %v", err)
+		}
+		aud2ID := activeStageAuditID(t, e2, iss2.ID)
+		e2.s.Wait()
+		aud2, _ := e2.s.auditRow(e2.ctx, aud2ID)
+		e2.s.endAudit(e2.ctx, aud2, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e2.s.Wait()
+
+		e2.setClock(t0b.Add(3*time.Hour + 5*time.Minute))
+		gotNext, err := e2.s.AgentNext(e2.ctx, r2, AgentQuery{Project: a2.p.Key})
+		if err != nil || gotNext == nil || gotNext.Issue.ID != iss2.ID {
+			t.Fatalf("cross-agent AgentNext ready queue takeover failed: task=%+v err=%v", gotNext, err)
+		}
+		runs2, _ := e2.s.GetIssueStageRuns(e2.ctx, e2.admin, a2.p.Key, iss2.Key)
+		if runs2[0].SessionID == nil || *runs2[0].SessionID != r2.Session {
+			t.Fatalf("expected AgentNext to rebind stage 0 to r2 %d, got %v", r2.Session, runs2[0].SessionID)
+		}
+		if _, err := e2.s.AgentResume(e2.ctx, r2, iss2.Key, ""); err != nil {
+			t.Fatalf("AgentResume by r2 after AgentNext takeover failed: %v", err)
+		}
+	})
+
+	t.Run("fail_stage_after_reviewing_lease_lapse_unbinds_and_allows_take_and_ship_recovery", func(t *testing.T) {
+		// 6639.2: hookless actor1 submits stage for review at T0+10m; claim lease lapses at T0+2h;
+		// FailStage settles at T0+2h05m (with or without expireRuns beforehand).
+		// FailStage must clear lapsed session_id while preserving anti-self-reset for actor1,
+		// and replacement actor2 must be able to recover via both AgentTake and wp ship --review.
+		setupLapsedReviewingFail := func(t *testing.T, runExpireBeforeFail bool) (*apEnv, *IssueDetail, *Actor, *Actor, int64) {
+			t.Helper()
+			a := newAPEnv(t)
+			registerAuditRunner(a)
+			e := a.env
+			attachTestRepo(t, e, a.p, "robin/app")
+			setupShipForge(t, a)
+
+			cfg := stages.DefaultConfig()
+			cfg.Mode = StrategyStructured
+			cfg.Stages = []StructuredStageSpec{
+				{ID: "plan", Name: "Plan", Enabled: true, Blind: true, NonDiffReview: true, ReviewEnabled: true, MaxReviewRounds: 1},
+				{ID: "implement", Name: "Implement", Enabled: true, Blind: true, ReviewEnabled: true, MaxReviewRounds: 1},
+				{ID: "ship", Name: "Verify & Ship", Enabled: true, Blind: true, ReviewEnabled: false},
+			}
+			if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfg}); err != nil {
+				t.Fatalf("save config: %v", err)
+			}
+			iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "6639.2 lapsed fail recovery", Agent: "any"})
+			sess1 := insertAgentSession(t, e, e.admin.User.ID, "cli-6639-1", "opencode/sonnet", "claude-sonnet-5-6", false)
+			sess2 := insertAgentSession(t, e, e.admin.User.ID, "cli-6639-2", "google/antigravity", "gemini-4-neon", false)
+			actor1 := &Actor{User: e.admin.User, Agent: "opencode/sonnet", Session: sess1}
+			actor2 := &Actor{User: e.admin.User, Agent: "google/antigravity", Session: sess2}
+
+			t0 := e.clockNow()
+			if _, err := e.s.AgentTake(e.ctx, actor1, iss.Key, ""); err != nil {
+				t.Fatalf("actor1 AgentTake: %v", err)
+			}
+			e.setClock(t0.Add(10 * time.Minute))
+			if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+				PlanText: "## Plan\nFix bug.", Summary: "Plan ready",
+			}); err != nil {
+				t.Fatalf("actor1 FinishStructuredStage: %v", err)
+			}
+			audID := activeStageAuditID(t, e, iss.ID)
+			e.s.Wait()
+
+			// Lease lapses at T0+ClaimLease; settle FailStage at T0+ClaimLease+5m (< strandedIdle).
+			e.setClock(t0.Add(ClaimLease + 5*time.Minute))
+			if runExpireBeforeFail {
+				if err := e.s.expireRuns(e.ctx); err != nil {
+					t.Fatalf("expireRuns: %v", err)
+				}
+			}
+			llm := &stageArbiterMockLLM{
+				served: "gemini-4-neon",
+				answer: `{"decision":"fail","claims_verified":true,"blocking_defects_remain":true,"reason":"Plan incomplete.","guidance":"","followups":[]}`,
+			}
+			configureArbiterReviewChain(t, e, llm, "gemini-4-neon")
+			aud, _ := e.s.auditRow(e.ctx, audID)
+			aud.Model = "cursor/grok-4.7-high"
+			e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+				Findings: []CodeAuditFinding{{Severity: "high", Path: "go.mod", Line: 3, Title: "Missing rollback"}},
+			})
+			e.s.Wait()
+
+			runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+			if len(runs) == 0 || runs[0].State != StructuredStageFailed {
+				t.Fatalf("expected stage 0 failed, got %+v", runs)
+			}
+			if runs[0].SessionID != nil {
+				t.Fatalf("expected FailStage to clear lapsed session_id, got %v", *runs[0].SessionID)
+			}
+			return a, iss, actor1, actor2, audID
+		}
+
+		// Case 1: expireRuns ran before FailStage -> actor1 blocked from self-reset, actor2 recovers via AgentTake.
+		a1, iss1, actor1, actor2, _ := setupLapsedReviewingFail(t, true)
+		if _, err := a1.s.AgentTake(a1.ctx, actor1, iss1.Key, ""); err == nil {
+			t.Fatalf("actor1 must NOT self-reset its own failed stage after FailStage cleared lapsed session_id")
+		}
+		t2, err := a1.s.AgentTake(a1.ctx, actor2, iss1.Key, "")
+		if err != nil {
+			t.Fatalf("actor2 AgentTake recovery after lapsed FailStage failed: %v", err)
+		}
+		if t2.StructuredStage == nil || t2.StructuredStage.State != StructuredStageWorking {
+			t.Fatalf("expected fresh working stage after AgentTake recovery, got %+v", t2.StructuredStage)
+		}
+
+		// Case 2: expireRuns did NOT run before FailStage -> actor2 marks findings fixed and recovers via wp ship --review.
+		a2, iss2, _, r2, audID2 := setupLapsedReviewingFail(t, false)
+		e2 := a2.env
+		if _, err := e2.s.MarkAuditFindings(e2.ctx, r2, MarkFindings{
+			IDs: []string{fmt.Sprintf("%d.1", audID2)}, State: "fixed", Note: "fixed rollback",
+		}); err != nil {
+			t.Fatalf("MarkAuditFindings: %v", err)
+		}
+		if _, err := e2.s.OpenPullRequest(e2.ctx, r2, OpenPRInput{
+			Project: a2.p.Key, Repo: "robin/app", Head: "feat/lapsed-fail-ship", Title: "Fix rollback",
+			Issue: iss2.Key, For: iss2.Key, Review: ShipReview,
+		}); err != nil {
+			t.Fatalf("actor2 wp ship --review after lapsed FailStage failed: %v", err)
+		}
+
+		// Case 3 (defense in depth): even if a legacy StateFailed row still has session_id = actor1
+		// and updated_at bumped past ClaimLease (T0+2h05m), stageBoundSessionLive compares against
+		// agent_sessions.last_seen_at (T0+10m) rather than updated_at, so actor2 still recovers.
+		a3, iss3, l1, l2, _ := setupLapsedReviewingFail(t, true)
+		e3 := a3.env
+		runs3, _ := e3.s.GetIssueStageRuns(e3.ctx, e3.admin, a3.p.Key, iss3.Key)
+		if _, err := e3.s.db.W.ExecContext(e3.ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ? WHERE id = ?`,
+			l1.Session, e3.s.nowMS(), runs3[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e3.s.AgentTake(e3.ctx, l2, iss3.Key, ""); err != nil {
+			t.Fatalf("actor2 AgentTake recovery on legacy bound StateFailed with bumped updated_at failed: %v", err)
+		}
+	})
 }

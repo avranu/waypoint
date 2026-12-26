@@ -750,6 +750,7 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 			s.cancelUnownedStageAudit(context.WithoutCancel(ctx), audit.ID)
 			return nil, kernel.Invalid("stage %q changed state concurrently; retry after checking `wp stage status %s`", cur.StageName, iss.Key)
 		}
+		s.touchStageSession(ctx, actor.Session, iss.ID)
 		msg := fmt.Sprintf("Stage %q submitted for independent adversarial review (round %d/%d, audit #%d, reviewer %s). End your turn while the review runs.",
 			cur.StageName, cur.ReviewRound, cur.MaxRounds, audit.ID, reviewerLabel)
 		resStage := cur
@@ -774,6 +775,7 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 	if err != nil {
 		return nil, err
 	}
+	s.touchStageSession(ctx, actor.Session, iss.ID)
 	if cur.Blind && actor.IsAgent() {
 		san := SanitizeBlindStage(*res.Stage)
 		res.Stage = &san
@@ -1528,6 +1530,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 			if arbiterFailWhy != "" {
 				reason += " Arbiter: " + arbiterFailWhy
 			}
+			cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
 			ok, err := s.stages.FailStage(ctx, actor, cur, reason, 1, len(findings), stages.StateReviewing)
 			if err != nil {
 				return nil, err
@@ -2631,12 +2634,31 @@ func (s *Service) liveStageSessionID(ctx context.Context, iss *Issue, cur Struct
 	return &sid
 }
 
+// touchStageSession records that sessionID actively submitted a stage on
+// issueID, keeping agent_sessions.last_seen_at fresh (via seenSets so ended
+// sessions never resurrect verified prompts) and associating issue_id with
+// issueID for live sessions (WP-2679).
+func (s *Service) touchStageSession(ctx context.Context, sessionID, issueID int64) {
+	if sessionID <= 0 {
+		return
+	}
+	at := s.nowMS()
+	sets, args := seenSets(at)
+	sets = append(sets, "issue_id = ?")
+	args = append(args, issueID, sessionID)
+	// #nosec G202 -- fixed column assignments from seenSets; values are bound
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+
+		` WHERE id = ? AND ended_at IS NULL AND state != 'ended'`, args...); err != nil {
+		s.log.WarnContext(ctx, "structured stage: touch session activity", "session", sessionID, "issue_id", issueID, "err", err)
+	}
+}
+
 // stageBoundSessionLive reports whether session boundID is still actively
 // holding a structured stage on iss. It returns false when boundID is missing,
 // has ended (explicitly or after sessionEndedAfter silence), moved on to
-// another issue after this stage's last update without holding iss, or went
-// idle (not waiting on its person) after its own claim lease lapsed (or after
-// strandedIdle for an unclaimed stage binding without a run of its own) (WP-2679).
+// another issue without holding iss, or went idle (not waiting on its person)
+// after its own claim lease lapsed (or after strandedIdle for an unclaimed
+// stage binding without a lapsed run since last activity) (WP-2679).
 // Fails closed (returns true) on unexpected DB read errors.
 func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID, stageUpdatedAt, now int64) bool {
 	var state string
@@ -2664,7 +2686,7 @@ func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID
 		var movedOn bool
 		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(
 			SELECT 1 FROM agent_runs
-			WHERE issue_id = ? AND session_id = ? AND started_at > ?
+			WHERE issue_id = ? AND session_id = ? AND (ended_at IS NULL OR started_at > ?)
 		)`, sessIssue.Int64, boundID, stageUpdatedAt).Scan(&movedOn); err != nil {
 			return true
 		}
@@ -2692,12 +2714,13 @@ func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID
 			return false
 		}
 		// Otherwise release after ClaimLease ONLY when boundID itself has a run
-		// for this stage binding that lapsed at/after stageUpdatedAt (matching
-		// expireRuns' ended_at = coalesce(claimed_until, started_at+ClaimLease)),
-		// never because of another session's expired claim or a pre-resubmission
-		// run from before boundID updated the stage.
+		// for this issue whose lease lapsed at or after boundID's last observed
+		// session activity (`seen`). Comparing against `seen` rather than
+		// structured_stage_runs.updated_at prevents system transitions (FailStage,
+		// UpdateStage) from masking a lapsed session while still protecting a
+		// session that became active again after a historical run expired.
 		if hasOpenRun {
-			if now >= runLeaseEnd && runLeaseEnd >= stageUpdatedAt {
+			if now >= runLeaseEnd && runLeaseEnd >= seen {
 				return false
 			}
 		} else {
@@ -2708,7 +2731,7 @@ func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID
 				  AND outcome != 'paused'
 				  AND id = (SELECT max(id) FROM agent_runs WHERE issue_id = ? AND session_id = ?)
 				  AND ended_at >= ?
-			)`, iss.ID, boundID, iss.ID, boundID, stageUpdatedAt).Scan(&lapsedRun); err != nil {
+			)`, iss.ID, boundID, iss.ID, boundID, seen).Scan(&lapsedRun); err != nil {
 				return true
 			}
 			if lapsedRun {

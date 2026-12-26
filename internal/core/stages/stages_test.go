@@ -1329,4 +1329,81 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 		t.Fatalf("AdvanceStage must replace stale preset next session with reviewing DB session %d, got state=%q sess=%v err=%v",
 			sessWaiting, got2[1].State, got2[1].SessionID, err)
 	}
+
+	// 4. FailStage from StateReviewing clears session_id when caller passes nil (lapsed)
+	// while still preserving curSessID (or DB reflexion AuthorSession from concurrent unbind)
+	// in reflexion_json for anti-self-reset (6639.2).
+	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for failstage test"); err != nil {
+		t.Fatalf("AbortStages 3: %v", err)
+	}
+	dec3, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision 3: %v", err)
+	}
+	runs3, _, err := st.InitStages(ctx, actor, projID, issueID, &dec3, "acme/app", DefaultConfig().Stages, "feat/z", "/tmp/wt-z", &sessIdle, 0)
+	if err != nil || len(runs3) < 1 {
+		t.Fatalf("InitStages 3: len=%d err=%v", len(runs3), err)
+	}
+	rev3 := runs3[0]
+	rev3.State = StateReviewing
+	if ok, err := st.UpdateStage(ctx, actor, rev3, "reviewing", StateWorking); err != nil || !ok {
+		t.Fatalf("UpdateStage reviewing 3: ok=%v err=%v", ok, err)
+	}
+	// Caller determined sessIdle lapsed -> passes SessionID=nil to FailStage.
+	rev3Lapsed := rev3
+	rev3Lapsed.SessionID = nil
+	if ok, err := st.FailStage(ctx, actor, rev3Lapsed, "failed after lapse", 1, 1, StateReviewing); err != nil || !ok {
+		t.Fatalf("FailStage lapsed: ok=%v err=%v", ok, err)
+	}
+	got3, err := st.ListStages(ctx, issueID)
+	if err != nil || got3[0].State != StateFailed {
+		t.Fatalf("expected failed stage, got %+v err=%v", got3, err)
+	}
+	if got3[0].SessionID != nil {
+		t.Fatalf("FailStage must clear lapsed session_id to nil, got %v", *got3[0].SessionID)
+	}
+	if lastAuthorSession(got3[0].Reflexion) != sessIdle {
+		t.Fatalf("FailStage must preserve DB curSessID %d in reflexion_json, got %+v", sessIdle, got3[0].Reflexion)
+	}
+
+	// 5. Concurrent UnbindSessionTx during StateReviewing followed by FailStage with stale in-memory Reflexion
+	// must still preserve AuthorSession from DB reflexion_json (never overwrite it).
+	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for concurrent unbind fail test"); err != nil {
+		t.Fatalf("AbortStages 4: %v", err)
+	}
+	dec4, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision 4: %v", err)
+	}
+	runs4, _, err := st.InitStages(ctx, actor, projID, issueID, &dec4, "acme/app", DefaultConfig().Stages, "feat/w", "/tmp/wt-w", &sessIdle, 0)
+	if err != nil || len(runs4) < 1 {
+		t.Fatalf("InitStages 4: len=%d err=%v", len(runs4), err)
+	}
+	rev4 := runs4[0]
+	rev4.State = StateReviewing
+	if ok, err := st.UpdateStage(ctx, actor, rev4, "reviewing", StateWorking); err != nil || !ok {
+		t.Fatalf("UpdateStage reviewing 4: ok=%v err=%v", ok, err)
+	}
+	// Stale copy captured before concurrent UnbindSessionTx ran during slow arbiter LLM call.
+	staleRev4 := rev4
+	staleRev4.SessionID = nil
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.UnbindSessionTx(ctx, tx, issueID, sessIdle)
+	}); err != nil {
+		t.Fatalf("concurrent UnbindSessionTx: %v", err)
+	}
+	if ok, err := st.FailStage(ctx, actor, staleRev4, "failed after concurrent unbind", 1, 1, StateReviewing); err != nil || !ok {
+		t.Fatalf("FailStage after concurrent unbind: ok=%v err=%v", ok, err)
+	}
+	got4, err := st.ListStages(ctx, issueID)
+	if err != nil || got4[0].State != StateFailed || got4[0].SessionID != nil {
+		t.Fatalf("expected failed unbound stage, got %+v err=%v", got4, err)
+	}
+	if lastAuthorSession(got4[0].Reflexion) != sessIdle {
+		t.Fatalf("FailStage must preserve concurrent UnbindSessionTx author %d from DB reflexion_json, got %+v", sessIdle, got4[0].Reflexion)
+	}
 }
