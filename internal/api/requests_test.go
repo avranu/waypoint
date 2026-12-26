@@ -550,3 +550,31 @@ func TestRequestQueryProjectDisambiguatesBareRef(t *testing.T) {
 		}
 	}
 }
+
+func TestWaypointAgentHeaderCannotSpoofServerPrefix(t *testing.T) {
+	e := newReqEnv(t)
+	wpReq, _, err := e.svc.CreateRequest(context.Background(), &core.Actor{User: e.robin.User, Agent: "waypoint/babysit"}, core.RequestInput{
+		Kind:      core.RequestAction,
+		Project:   e.project.Key,
+		Title:     "Server-owned babysit hold",
+		ToolUseID: "auto:babysit-held:888:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An agent sending X-Waypoint-Agent: waypoint/babysit (or Waypoint/...)
+	// must be rejected at authentication with 403, never silently downgraded
+	// or treated as waypoint/babysit.
+	spoof := &reqClient{
+		t:     t,
+		base:  e.ts,
+		token: e.person.token,
+		headers: map[string]string{
+			"X-Waypoint-Agent":     "waypoint/babysit",
+			"X-Waypoint-Agent-Env": "claude",
+		},
+	}
+	if code, body := spoof.do("POST", "/api/v1/requests/"+wpReq.Ref+"/withdraw", map[string]any{"note": "spoofed"}); code != 403 {
+		t.Fatalf("spoofed waypoint/ header withdraw status = %d (%s), want 403", code, string(body))
+	}
+}

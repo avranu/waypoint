@@ -109,7 +109,10 @@ async function run(width) {
     `${tag} only the picked repos got projects`,
   );
   const again = await api("GET", `/forges/${forge.id}/discover`);
-  ok(again.length === 0, `${tag} skipped repos aren't offered again`);
+  ok(
+    again.length > 0 && again.every((r) => r.ignored),
+    `${tag} skipped repos aren't offered again (only listed as ignored)`,
+  );
 
   const proj = await api("POST", "/projects", { name: `Fresh ${tag}` });
   await api("POST", "/issues", { project: proj.key, title: "Recent work" });
@@ -174,7 +177,10 @@ async function run(width) {
     `${tag} deleted the organisation and four of its repos, kept repo4 (${have})`,
   );
   const after = await api("GET", `/forges/${forge.id}/discover`);
-  ok(after.length === 0, `${tag} deleted projects' repos aren't offered again`);
+  ok(
+    after.length > 0 && after.every((r) => r.ignored),
+    `${tag} deleted projects' repos aren't offered again (only listed as ignored)`,
+  );
   ok(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth,
