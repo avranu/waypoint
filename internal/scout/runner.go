@@ -1060,6 +1060,12 @@ func runWithResilience(
 				return r, StatusTimeout, err
 			}
 			if setup {
+				// Mark spent before defer bs.release(m.CLI) runs so queued
+				// siblings see the circuit breaker as soon as they acquire
+				// the provider slot, instead of retrying the broken model.
+				if bs.fallback != nil {
+					bs.markSpent(m, StatusSetupError, fmt.Sprintf("model %s could not start earlier in batch: %s", m.Canonical(), invokeFailure(StatusSetupError, err, m, cfg.BudgetUSD)))
+				}
 				return r, StatusSetupError, err
 			}
 			return r, StatusError, err
@@ -1067,20 +1073,16 @@ func runWithResilience(
 		return r, StatusOK, nil
 	}
 
-	// failover is the model to retry on after m ended with st. With a
-	// --fallback configured, a model that can't be set up is not tried again.
-	failover := func(m ModelSpec, st string, err error) (ModelSpec, bool) {
-		switch {
-		case st == StatusSetupError && bs.fallback != nil:
-			bs.markSpent(m, st, fmt.Sprintf("model %s could not start earlier in batch: %s", m.Canonical(), invokeFailure(st, err, m, cfg.BudgetUSD)))
-		case st != StatusRateLimited:
+	// failover is the model to retry on after m ended with st.
+	failover := func(m ModelSpec, st string) (ModelSpec, bool) {
+		if st != StatusRateLimited && st != StatusSetupError {
 			return ModelSpec{}, false
 		}
 		return bs.fallbackFor(m, primary)
 	}
 
 	r, st, err := invoke(active, prompt)
-	if fb, hasFB := failover(active, st, err); hasFB {
+	if fb, hasFB := failover(active, st); hasFB {
 		usedModel = fb
 		fallbackFrom = primary.Canonical()
 		fallbackReason = st
@@ -1097,7 +1099,7 @@ func runWithResilience(
 	if verr := validate(extractCandidateJSON(r)); verr != nil {
 		repairPrompt := BuildRepairPrompt(prompt, r.RawText, verr.Error(), schema)
 		rr, rst, rerr := invoke(usedModel, repairPrompt)
-		if fb, hasFB := failover(usedModel, rst, rerr); hasFB {
+		if fb, hasFB := failover(usedModel, rst); hasFB {
 			usedModel = fb
 			fallbackFrom = primary.Canonical()
 			fallbackReason = rst
