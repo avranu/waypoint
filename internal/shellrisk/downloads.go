@@ -185,7 +185,7 @@ func inspectDepth(raw string, depth int) []Finding {
 						stmtIdx:   stmtIdx,
 						hosts:     res.hosts,
 						targets:   downloadTargets(res),
-						isArchive: res.pipedExtract || anyArchiveOrBinary(res.urls, res.outPaths),
+						isArchive: res.pipedExtract || anyArchiveOrBinary(res.urls, allOutputPaths(res)),
 						quote:     st.raw,
 					})
 				}
@@ -203,7 +203,7 @@ func inspectDepth(raw string, depth int) []Finding {
 						stmtIdx:   stmtIdx,
 						hosts:     res.hosts,
 						targets:   downloadTargets(res),
-						isArchive: res.pipedExtract || anyArchiveOrBinary(res.urls, res.outPaths),
+						isArchive: res.pipedExtract || anyArchiveOrBinary(res.urls, allOutputPaths(res)),
 						quote:     st.raw,
 					})
 				}
@@ -443,26 +443,58 @@ func detectVerification(stmtIdx int, pl pipeline) (verifyRecord, bool) {
 
 func isStdinPath(p string) bool {
 	s := strings.TrimSpace(p)
-	return s == "-" || s == "/dev/stdin" || s == "/dev/fd/0" || s == "/proc/self/fd/0"
+	if s == "-" {
+		return true
+	}
+	c := path.Clean(strings.ReplaceAll(s, "\\", "/"))
+	return c == "/dev/stdin" || c == "/dev/fd/0" || c == "/proc/self/fd/0" || c == "/proc/thread-self/fd/0"
 }
 
-func extractEchoDigestTargets(upstream []stage) []string {
-	var out []string
-	for _, st := range upstream {
+// isPureStreamFilter reports whether prog is a passive text filter that only
+// transforms stdin without generating hashes, fetching remote URLs, or
+// executing subshells.
+func isPureStreamFilter(prog string) bool {
+	switch prog {
+	case "grep", "egrep", "fgrep", "rg", "tr", "sed", "awk", "head", "tail", "sort", "uniq", "cut", "dos2unix":
+		return true
+	}
+	return false
+}
+
+func stagesArePureFilters(stages []stage) bool {
+	for _, st := range stages {
 		args, _ := splitArgsAndRedirs(st.tokens)
 		args = unwrapCommand(args)
 		if len(args) == 0 {
 			continue
 		}
-		prog := strings.ToLower(path.Base(args[0]))
-		if prog != "echo" && prog != "printf" {
-			continue
+		if !isPureStreamFilter(strings.ToLower(path.Base(args[0]))) {
+			return false
 		}
-		joined := strings.Join(args[1:], " ")
-		for _, m := range echoDigestLineRE.FindAllStringSubmatch(joined, -1) {
-			if len(m) >= 2 && m[1] != "" && m[1] != "-" {
-				out = append(out, m[1])
-			}
+	}
+	return true
+}
+
+func extractEchoDigestTargets(upstream []stage) []string {
+	if len(upstream) == 0 || !stagesArePureFilters(upstream[1:]) {
+		return nil
+	}
+	args, _ := splitArgsAndRedirs(upstream[0].tokens)
+	args = unwrapCommand(args)
+	if len(args) == 0 {
+		return nil
+	}
+	prog := strings.ToLower(path.Base(args[0]))
+	if prog != "echo" && prog != "printf" {
+		return nil
+	}
+	// Unescape literal \n and \r sequences from `printf 'hash  file\n'` or
+	// `echo -e 'hash  file\n'` so trailing \n is never absorbed into the filename.
+	joined := strings.NewReplacer(`\r\n`, "\n", `\n`, "\n", `\r`, "\n").Replace(strings.Join(args[1:], " "))
+	var out []string
+	for _, m := range echoDigestLineRE.FindAllStringSubmatch(joined, -1) {
+		if len(m) >= 2 && m[1] != "" && m[1] != "-" {
+			out = append(out, m[1])
 		}
 	}
 	return out
@@ -587,6 +619,11 @@ func splitArgsAndRedirs(toks []token) (args []string, redirs []redir) {
 	return args, redirs
 }
 
+type curlOutputSpec struct {
+	path       string
+	remoteName bool
+}
+
 type dlInspection struct {
 	insecure      bool
 	writesDisk    bool
@@ -595,11 +632,16 @@ type dlInspection struct {
 	selfVerified  bool
 	hasAnyURL     bool
 	remoteNameAll bool
-	remoteNames   int
 	outDir        string
 	urls          []string
 	hosts         []string
-	outPaths      []string
+	// outPaths holds paths NOT affected by outDir (shell redirections, tee/dd,
+	// wget -O, generic downloader -o).
+	outPaths []string
+	// curlOutputs records per-URL -o/-O flags in argument order so mixed
+	// `curl -o /a/f url1 -O url2` pairs each URL with its exact target and
+	// applies `--output-dir` only to curl's own -o/-O outputs.
+	curlOutputs []curlOutputSpec
 }
 
 func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection {
@@ -624,7 +666,7 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 				res.insecure = true
 			case tok == "--remote-name":
 				res.writesDisk = true
-				res.remoteNames++
+				res.curlOutputs = append(res.curlOutputs, curlOutputSpec{remoteName: true})
 			case tok == "--remote-name-all":
 				res.writesDisk = true
 				res.remoteNameAll = true
@@ -638,16 +680,16 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 			case tok == "--output":
 				if i+1 < len(args) {
 					i++
+					res.curlOutputs = append(res.curlOutputs, curlOutputSpec{path: args[i]})
 					if isDiskOutputPath(args[i]) {
 						res.writesDisk = true
-						res.outPaths = append(res.outPaths, args[i])
 					}
 				}
 			case strings.HasPrefix(tok, "--output="):
 				target := strings.TrimPrefix(tok, "--output=")
+				res.curlOutputs = append(res.curlOutputs, curlOutputSpec{path: target})
 				if isDiskOutputPath(target) {
 					res.writesDisk = true
-					res.outPaths = append(res.outPaths, target)
 				}
 			case tok == "--url":
 				if i+1 < len(args) {
@@ -672,7 +714,7 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 					res.insecure = true
 				case 'O':
 					res.writesDisk = true
-					res.remoteNames++
+					res.curlOutputs = append(res.curlOutputs, curlOutputSpec{remoteName: true})
 				case 'o':
 					var target string
 					if j+1 < len(cluster) {
@@ -681,9 +723,9 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 						i++
 						target = args[i]
 					}
+					res.curlOutputs = append(res.curlOutputs, curlOutputSpec{path: target})
 					if isDiskOutputPath(target) {
 						res.writesDisk = true
-						res.outPaths = append(res.outPaths, target)
 					}
 					j = len(cluster)
 				default:
@@ -1008,30 +1050,61 @@ func downloadTargets(res dlInspection) []string {
 			out = append(out, p)
 		}
 	}
+	// Explicit non-outDir paths (shell redirections, tee/dd, wget -O, generic -o)
+	// are NEVER prefixed with outDir (-P / --output-dir).
 	for _, p := range res.outPaths {
-		add(joinDir(p))
+		add(p)
 	}
-	// Include URL-derived basenames whenever no explicit -o paths were given,
-	// OR when -O / --remote-name-all is combined with -o in the same command
-	// (e.g. `curl -o /tmp/ok.zip https://.../ok.zip -O https://.../evil.zip`).
-	needURLBasenames := len(out) == 0 || res.remoteNameAll || res.remoteNames > 0
-	if needURLBasenames {
+	// Curl's per-URL -o/-O/--remote-name-all outputs pair sequentially with URLs
+	// and honor curl's --output-dir.
+	if len(res.curlOutputs) > 0 || res.remoteNameAll {
+		for idx, raw := range res.urls {
+			var spec curlOutputSpec
+			if idx < len(res.curlOutputs) {
+				spec = res.curlOutputs[idx]
+			} else if res.remoteNameAll {
+				spec = curlOutputSpec{remoteName: true}
+			} else {
+				continue
+			}
+			if spec.remoteName {
+				if u, err := url.Parse(raw); err == nil {
+					base := path.Base(u.Path)
+					if base != "" && base != "." && base != "/" {
+						add(joinDir(base))
+					}
+				}
+			} else if isDiskOutputPath(spec.path) {
+				add(joinDir(spec.path))
+			}
+		}
+		// Any extra -o flags beyond len(res.urls) still record their disk targets.
+		for idx := len(res.urls); idx < len(res.curlOutputs); idx++ {
+			if !res.curlOutputs[idx].remoteName && isDiskOutputPath(res.curlOutputs[idx].path) {
+				add(joinDir(res.curlOutputs[idx].path))
+			}
+		}
+	}
+	// Default URL-derived targets (e.g. wget without -O, honoring -P / --directory-prefix).
+	if len(out) == 0 {
 		for _, raw := range res.urls {
 			if u, err := url.Parse(raw); err == nil {
 				base := path.Base(u.Path)
-				if base == "" || base == "." || base == "/" {
-					continue
+				if base != "" && base != "." && base != "/" {
+					add(joinDir(base))
 				}
-				candidate := joinDir(base)
-				// When mixing -o and -O in one curl command, skip URL basenames
-				// that already correspond to an explicit -o path in outPaths.
-				if len(res.outPaths) > 0 && slices.ContainsFunc(res.outPaths, func(p string) bool {
-					return path.Base(normalizeTargetPath(p)) == base
-				}) {
-					continue
-				}
-				add(candidate)
 			}
+		}
+	}
+	return out
+}
+
+func allOutputPaths(res dlInspection) []string {
+	out := make([]string, 0, len(res.outPaths)+len(res.curlOutputs))
+	out = append(out, res.outPaths...)
+	for _, spec := range res.curlOutputs {
+		if !spec.remoteName && isDiskOutputPath(spec.path) {
+			out = append(out, spec.path)
 		}
 	}
 	return out
@@ -1185,12 +1258,19 @@ func isPosixShell(prog string) bool {
 }
 
 func extractShellCScript(args []string) string {
+	seenC := false
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
+			if seenC && i+1 < len(args) {
+				return args[i+1]
+			}
 			return ""
 		}
 		if (!strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "+")) || tok == "-" || tok == "+" {
+			if seenC {
+				return tok
+			}
 			return ""
 		}
 		if strings.HasPrefix(tok, "--") {
@@ -1199,36 +1279,27 @@ func extractShellCScript(args []string) string {
 			}
 			continue
 		}
-		// Short option cluster (e.g. `-euo pipefail -c ...`, `-O extglob -c ...`, `-oo pipefail errexit -c ...`).
+		// Short option cluster (e.g. `-euo pipefail -c ...`, `-c -O extglob ...`, `-c -oo pipefail errexit ...`).
 		flags := tok[1:]
 		optArgs := 0
-		hasC := false
 		for _, ch := range flags {
 			if ch == 'o' || ch == 'O' {
 				optArgs++
 			} else if ch == 'c' && strings.HasPrefix(tok, "-") {
-				hasC = true
+				seenC = true
 			}
 		}
 		i += optArgs
-		if hasC {
-			if i+1 < len(args) {
-				return args[i+1]
-			}
-			return ""
-		}
 	}
 	return ""
 }
 
 // upstreamReadsLocalManifest reports whether an upstream pipeline starts by
-// reading a local checksum manifest file via `cat <file>` (e.g.
-// `cat SHA256SUMS | sha256sum -c -` or `cat SHA256SUMS | grep app.zip | sha256sum -c -`).
-// Requiring the pipeline source stage to be `cat` with a real non-stdin file
-// argument rejects self-check tautologies (`sha256sum`/`openssl`), remote
-// manifests (`curl`/`wget`/`sh -c`), and unpinned `echo`/`printf | tr` pipes.
+// reading a real local checksum manifest file via `cat <file>` (never stdin or
+// /dev/null) and passes it only through pure passive stream filters (never
+// hash generators, downloaders, subshells, or echo/printf).
 func upstreamReadsLocalManifest(upstream []stage) bool {
-	if len(upstream) == 0 {
+	if len(upstream) == 0 || !stagesArePureFilters(upstream[1:]) {
 		return false
 	}
 	args, _ := splitArgsAndRedirs(upstream[0].tokens)
@@ -1243,7 +1314,7 @@ func upstreamReadsLocalManifest(upstream []stage) bool {
 		if a == "--" {
 			continue
 		}
-		if !strings.HasPrefix(a, "-") && !isStdinPath(a) {
+		if !strings.HasPrefix(a, "-") && !isStdinPath(a) && path.Clean(strings.TrimSpace(a)) != "/dev/null" {
 			return true
 		}
 	}
