@@ -952,7 +952,7 @@ func (s *Service) putStep(ctx context.Context, t *tx, x *AgentSession, projectID
 			created_at = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.created_at ELSE excluded.created_at END,
 			next_issue = NULL, job_id = NULL, stage_run_id = NULL,
 			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END,
-			owned = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN CASE WHEN autopilot_steps.owned = 1 OR excluded.owned = 1 THEN 1 ELSE coalesce(autopilot_steps.owned, excluded.owned) END ELSE excluded.owned END
+			owned = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN CASE WHEN excluded.owned = 1 THEN 1 ELSE autopilot_steps.owned END ELSE excluded.owned END
 		WHERE autopilot_steps.state != 'starting'`,
 		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review, owned)
 	return err
@@ -1615,12 +1615,91 @@ func (s *Service) autopilotHoldsRunaway(ctx context.Context, st *stepRow, x *Age
 	if x == nil || x.ID == 0 {
 		return true
 	}
+	if st != nil && !st.owned.Valid && st.id != 0 && st.createdAt > 0 {
+		mine, err := s.autopilotOwnedAtStepCreation(ctx, x.ID, st.createdAt)
+		if err != nil {
+			s.log.WarnContext(ctx, "autopilot: check legacy step ownership for review runaway gate", "session", x.ID, "step", st.id, "err", err)
+			return true
+		}
+		return mine
+	}
 	mine, err := autopilotOwns(ctx, s.db.R, x.ID)
 	if err != nil {
 		s.log.WarnContext(ctx, "autopilot: check session ownership for review runaway gate", "session", x.ID, "err", err)
 		return true
 	}
 	return mine
+}
+
+// autopilotOwnedAtStepCreation resolves ownership at step creation for a
+// pre-0414 live step whose owned column migration 0414 left NULL
+// (born.next_session set and typed_at >= created_at). It mirrors
+// warmPromptStarted/ownPrompt so harness wakeups, withheld non-human prompts,
+// and Waypoint-alone prompts in [next_session_at, created_at) do not look like
+// pre-step human takeovers, while Waypoint-relayed human prompts (message,
+// inbox, start) and ordinary/withheld human prompts do (WP-2850, audit #6412.1).
+func (s *Service) autopilotOwnedAtStepCreation(ctx context.Context, sessionID, createdAt int64) (bool, error) {
+	var bornAt, typedAt sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT born.next_session_at, x.typed_at
+		FROM autopilot_steps born
+		JOIN agent_sessions x ON x.id = born.next_session
+		WHERE born.next_session = ?
+		ORDER BY born.id DESC LIMIT 1`, sessionID).Scan(&bornAt, &typedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !typedAt.Valid || (bornAt.Valid && typedAt.Int64 < bornAt.Int64) {
+		return true, nil
+	}
+	if !bornAt.Valid || typedAt.Int64 < createdAt {
+		return false, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT detail, data, typed_kind, created_at
+		FROM session_events
+		WHERE session_id = ? AND kind = 'prompt' AND created_at >= ? AND created_at < ?`,
+		sessionID, bornAt.Int64, createdAt)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	type promptEvent struct {
+		detail, data, typed string
+		at                  int64
+	}
+	var evs []promptEvent
+	for rows.Next() {
+		var pe promptEvent
+		if err := rows.Scan(&pe.detail, &pe.data, &pe.typed, &pe.at); err != nil {
+			return false, err
+		}
+		evs = append(evs, pe)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	for _, pe := range evs {
+		text, nonHuman := parsePromptEventData(pe.detail, pe.data)
+		if nonHuman || ownPrompt(text, pe.typed) || IsDelegatedPrompt(text) {
+			continue
+		}
+		// Pre-fix --no-prompts withheld prompts did not persist typed_kind on
+		// session_events; check whether a Waypoint-alone typed_prompts row was
+		// consumed around this prompt's timestamp.
+		if pe.typed == "" && pe.data != "" && strings.Contains(pe.data, `"withheld":true`) {
+			var tpKind string
+			if err := s.db.R.QueryRowContext(ctx, `SELECT kind FROM typed_prompts
+				WHERE session_id = ? AND consumed_at IS NOT NULL AND abs(consumed_at - ?) <= 10000
+				ORDER BY abs(consumed_at - ?) ASC, id DESC LIMIT 1`,
+				sessionID, pe.at, pe.at).Scan(&tpKind); err == nil && typedByWaypointAlone(tpKind) {
+				continue
+			}
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 // reviewAutopilotPause evaluates the usage/quota pause that applies to st's
