@@ -182,8 +182,16 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		return 0, err
 	}
 	var beforeScreen *screenInput
+	var beforeSafety *TaskSafety
+	var wasHeld bool
 	if kind == ReviewIssue || kind == ReviewComment {
 		if beforeScreen, err = s.screenText(ctx, t, i.ID); err != nil {
+			return 0, err
+		}
+		if beforeSafety, err = s.IssueSafety(ctx, t, i.ID); err != nil {
+			return 0, err
+		}
+		if wasHeld, err = s.safetyHeld(ctx, t, i.ID, beforeSafety); err != nil {
 			return 0, err
 		}
 	}
@@ -208,6 +216,7 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		}
 		closes = n - before
 	}
+	var liftedSafetyHold bool
 	if kind == ReviewIssue || kind == ReviewComment {
 		afterScreen, err := s.screenText(ctx, t, i.ID)
 		if err != nil {
@@ -234,9 +243,27 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 				return 0, err
 			}
 		}
+		// Consult IssueSafety as the single source of truth so both full and
+		// partial comment reviews emit safety_released whenever they lift a
+		// blocking hold/screen (c11788).
+		if wasHeld {
+			afterSafety, err := s.IssueSafety(ctx, t, i.ID)
+			if err != nil {
+				return 0, err
+			}
+			if !safetyBlocks(afterSafety) {
+				liftedSafetyHold = true
+			}
+		}
 	}
 	if n > 0 {
-		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+		ev := &Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key}
+		if liftedSafetyHold {
+			ev.Field = "safety_released"
+			ev.New = SafetyClear
+			ev.Data = map[string]any{"hash": beforeScreen.hash, "via": "review", "previous_verdict": beforeSafety.Verdict}
+		}
+		t.emit(ev)
 		what := "text and agents' comments"
 		switch {
 		case kind == ReviewComment:

@@ -5201,7 +5201,10 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 	})
 
 	t.Run("resolve_live_stage_session_ignores_24h_ended_fallback", func(t *testing.T) {
-		// 6400.4: resolveLiveStageSession must not re-select/re-bind a 24h-silent session via fallback.
+		// 6400.4 + c11783: a still-bound non-ended quiet session (>24h) keeps
+		// receiving queued stage prompts when no live replacement exists (yielding
+		// to any live replacement), while an unbound stage (session_id IS NULL)
+		// must NOT re-select or re-bind a 24h-silent session via fallback.
 		a, iss, actor1, _, _ := setupRevisingIssue(t)
 		e := a.env
 		staleAt := e.s.nowMS() - (25 * time.Hour).Milliseconds()
@@ -5210,16 +5213,16 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 			t.Fatal(err)
 		}
 		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
-		if got := e.s.resolveLiveStageSession(e.ctx, iss.Issue, runs[0]); got != nil {
-			t.Fatalf("resolveLiveStageSession must return nil for 25h-dead session, got %+v", got)
+		if got, err := e.s.resolveLiveStageSession(e.ctx, iss.Issue, runs[0]); err != nil || got == nil || got.ID != actor1.Session {
+			t.Fatalf("resolveLiveStageSession for still-bound 25h-quiet non-ended session = (%+v, %v), want %d (c11783)", got, err, actor1.Session)
 		}
-		// Also verify when stage.SessionID is nil, fallback does NOT re-bind the 25h-dead session.
+		// When stage.SessionID is nil, fallback must NOT select or re-bind the 25h-dead session.
 		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET session_id = NULL WHERE id = ?`, runs[0].ID); err != nil {
 			t.Fatal(err)
 		}
 		runs, _ = e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
-		if got := e.s.resolveLiveStageSession(e.ctx, iss.Issue, runs[0]); got != nil {
-			t.Fatalf("resolveLiveStageSession fallback must return nil for 25h-dead session, got %+v", got)
+		if got, err := e.s.resolveLiveStageSession(e.ctx, iss.Issue, runs[0]); err != nil || got != nil {
+			t.Fatalf("resolveLiveStageSession fallback must return (nil, nil) for 25h-dead session, got (%+v, %v)", got, err)
 		}
 		runsAfter, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
 		if runsAfter[0].SessionID != nil {

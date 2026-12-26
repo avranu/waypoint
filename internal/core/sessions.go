@@ -2604,14 +2604,14 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 	var err error
 	if ended {
 		from = x.ID
-		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.id != ? AND s.ended_at IS NULL
+		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.t3_thread_id = ? AND s.id != ? AND s.ended_at IS NULL
 			AND s.started_at BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id AND e.kind = 'started' AND e.detail = 'clear')
-			ORDER BY s.started_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&to)
+			ORDER BY s.started_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.T3ThreadID, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&to)
 	} else {
 		to = x.ID
-		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.id != ? AND s.state = 'ended'
+		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.t3_thread_id = ? AND s.id != ? AND s.state = 'ended'
 			AND s.ended_at BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id AND e.kind = 'ended' AND e.detail = 'clear')
-			ORDER BY s.ended_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&from)
+			ORDER BY s.ended_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.T3ThreadID, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&from)
 	}
 	if errors.Is(err, sql.ErrNoRows) || x.Cwd == "" {
 		return nil
@@ -2620,7 +2620,7 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 	}
 	for _, q := range []string{
 		`UPDATE babysits SET session_id = ? WHERE session_id = ? AND ended_at IS NULL`,
-		`UPDATE session_messages SET session_id = ? WHERE session_id = ? AND state = 'queued' AND (step_key LIKE 'babysit:%' OR step_key LIKE 'stage:%')`,
+		`UPDATE session_messages SET session_id = ? WHERE session_id = ? AND state = 'queued' AND step_key LIKE 'babysit:%'`,
 		`UPDATE agent_runs SET session_id = ? WHERE session_id = ? AND (ended_at IS NULL OR (outcome = 'paused'
 			AND id = (SELECT max(id) FROM agent_runs r WHERE r.issue_id = agent_runs.issue_id AND r.agent = agent_runs.agent)))`,
 	} {
@@ -2628,12 +2628,72 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 			return err
 		}
 	}
+	// Carry open and undelivered requests across /clear so requests filed
+	// without --issue stay attached to the /clear successor (Audit 6318.1).
+	if _, err := t.ExecContext(ctx, `UPDATE requests SET session_id = ?
+		WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND via = ''`, to, from, x.userID); err != nil {
+		return err
+	}
 	if s.stages != nil {
 		if err := s.stages.CarryOverSessionTx(ctx, t.Tx, from, to); err != nil {
 			return err
 		}
 	}
-	return nil
+	// Re-check queued wakeups (stage, safety_release, request, pr_merge) and
+	// waiting PR-merge watches against threadWakeupCurrent before carrying them
+	// across /clear, matching moveOrphanMessages and rehomeThreadWakeups
+	// (Audit 6036.3).
+	wrows, err := t.QueryContext(ctx, `SELECT id, step_key FROM session_messages
+		WHERE session_id = ? AND state = 'queued'
+		  AND (step_key LIKE 'stage:%' OR step_key LIKE 'safety_release:%' OR step_key LIKE 'request:%' OR step_key LIKE 'pr_merge:%')
+		ORDER BY id`, from)
+	if err != nil {
+		return err
+	}
+	type clearMsg struct {
+		id  int64
+		key string
+	}
+	var wakeups []clearMsg
+	for wrows.Next() {
+		var m clearMsg
+		if serr := wrows.Scan(&m.id, &m.key); serr != nil {
+			_ = wrows.Close()
+			return serr
+		}
+		wakeups = append(wakeups, m)
+	}
+	err = wrows.Err()
+	_ = wrows.Close()
+	if err != nil {
+		return err
+	}
+	for _, m := range wakeups {
+		if err := s.transferQueuedWakeup(ctx, t, x.userID, to, m.id, from, m.key, false); err != nil {
+			return err
+		}
+	}
+	srows, err := t.QueryContext(ctx, `SELECT id, pr_id, expires_at FROM pr_merge_subscriptions
+		WHERE session_id = ? AND user_id = ? AND state = ? ORDER BY id`, from, x.userID, PRMergeSubWaiting)
+	if err != nil {
+		return err
+	}
+	var subs []mergeWatchTransfer
+	for srows.Next() {
+		var sub mergeWatchTransfer
+		if serr := srows.Scan(&sub.id, &sub.prID, &sub.expiresAt); serr != nil {
+			_ = srows.Close()
+			return serr
+		}
+		sub.fromSessionID = from
+		subs = append(subs, sub)
+	}
+	err = srows.Err()
+	_ = srows.Close()
+	if err != nil {
+		return err
+	}
+	return s.transferPRMergeWatches(ctx, t, x.userID, to, subs)
 }
 
 // afterDispatch runs the parts of dispatch that belong to agent sessions and

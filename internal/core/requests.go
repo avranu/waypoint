@@ -1731,29 +1731,34 @@ func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *Age
 	return list, nil
 }
 
-// decisionSessionScopeSQL matches requests owned by sessionID or by an ended
-// earlier session of the same user in the same worktree (machine + cwd), so
-// SessionStart overflow from an ended session stays deliverable by later hooks
-// without rewriting requests.session_id or stealing from live sibling sessions.
-func decisionSessionScopeSQL(col string, sessionID, userID int64) (string, []any) {
-	return `(` + col + ` = ? OR ` + col + ` IN (` +
-		`SELECT prev.id FROM agent_sessions prev ` +
+// decisionSessionScopeSQL matches requests owned by sessionID or inherited from
+// an ended (or superseded T3) session of the same user under the canonical
+// channel and effective-task isolation rule (inheritedDecisionMatch*SQL;
+// WP-2737, Audit 6062.2, Audit 6265.1). reqTable must be "r" (SELECT ... FROM
+// requests r) or "requests" (UPDATE requests).
+func decisionSessionScopeSQL(reqTable string, sessionID, userID int64) (string, []any) {
+	sessCol, matchSQL := "requests.session_id", inheritedDecisionMatchReqCurSQL
+	if reqTable == "r" {
+		sessCol, matchSQL = "r.session_id", inheritedDecisionMatchRCurSQL
+	}
+	return `(` + sessCol + ` = ? OR EXISTS (` +
+		`SELECT 1 FROM agent_sessions prev ` +
 		`JOIN agent_sessions cur ON cur.id = ? ` +
-		`WHERE prev.user_id = ? AND cur.user_id = ? ` +
-		`AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd ` +
-		`AND prev.state = 'ended'))`, []any{sessionID, sessionID, userID, userID}
+		`WHERE prev.id = ` + sessCol + ` AND prev.user_id = ? AND cur.user_id = ? ` +
+		`AND (prev.ended_at IS NOT NULL OR prev.state = 'ended' OR (prev.t3_thread_id != '' AND prev.left_alone_at IS NULL AND NOT ` + isCurrentT3ThreadHeadPrevSQL + `)) ` +
+		`AND ` + matchSQL + `))`, []any{sessionID, sessionID, userID, userID}
 }
 
 // decisionsWhere selects the decisions takeDecisions, SessionBundle, and
 // SessionOutstanding give: the session's own undelivered decided requests plus
-// those of ended earlier sessions in the same worktree.
+// those inherited from ended/superseded sessions on the same channel and task.
 func decisionsWhere(actor *Actor, x *AgentSession, _ bool) (string, []any) {
 	where := `r.user_id = ? AND r.decided_at IS NOT NULL AND r.delivered_at IS NULL AND r.via = '' AND r.state IN (` + placeholders(len(decidedStates)) + `)`
 	args := []any{actor.ID()}
 	for _, st := range decidedStates {
 		args = append(args, st)
 	}
-	scopeSQL, scopeArgs := decisionSessionScopeSQL("r.session_id", x.ID, actor.ID())
+	scopeSQL, scopeArgs := decisionSessionScopeSQL("r", x.ID, actor.ID())
 	where += ` AND ` + scopeSQL
 	args = append(args, scopeArgs...)
 	return where, args
@@ -2268,8 +2273,6 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 	s.snapshotRequestSafetyDecision(ctx, id, decidedState, decidedNow)
 	if applyChange && tmp != nil {
 		s.applyChange(ctx, actor, tmp.ID, in.ApplyPath)
-	} else if tmp != nil {
-		s.tellDecision(ctx, id)
 	}
 	return s.GetRequest(ctx, actor, strconv.FormatInt(id, 10), 0)
 }

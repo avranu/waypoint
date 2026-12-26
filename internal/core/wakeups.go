@@ -268,20 +268,20 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	var cli, cliName, machine, state, agent, cwd, rawT3, rawPane string
 	var user, lastSeen int64
-	var stopped sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, cli, machine, state, user_id, agent, cwd, stopped_at, last_seen_at, t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ?`, sessionID).
-		Scan(&cli, &cliName, &machine, &state, &user, &agent, &cwd, &stopped, &lastSeen, &rawT3, &rawPane); err != nil {
+	var stopped, endedAt sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, cli, machine, state, user_id, agent, cwd, stopped_at, ended_at, last_seen_at, t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&cli, &cliName, &machine, &state, &user, &agent, &cwd, &stopped, &endedAt, &lastSeen, &rawT3, &rawPane); err != nil {
 		return false
 	}
 	nowMS := s.nowMS()
-	effState := sessionState(state, lastSeen, nowMS)
-	if effState == SessionEnded {
-		state = SessionEnded
-	}
 	cliName = strings.ToLower(strings.TrimSpace(cliName))
 	isNonClaude := cliName != "" && cliName != "claude"
 	t3Thread := cleanT3ThreadID(rawT3)
 	tmuxPane := cleanTmuxPane(rawPane)
+	effState := sessionState(state, lastSeen, nowMS)
+	if endedAt.Valid || state == SessionEnded || !sessionWithinWakeupWindow(lastSeen, nowMS, t3Thread != "") {
+		state = SessionEnded
+	}
 	if isNonClaude {
 		if state == SessionEnded {
 			skip("the session is ended")
@@ -329,6 +329,15 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		skip("its person stopped Waypoint in the session")
 		return false
 	}
+	if t3Thread != "" {
+		var headID int64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+			WHERE user_id = ? AND t3_thread_id = ? AND ended_at IS NULL AND state != ?
+			ORDER BY last_seen_at DESC, id DESC LIMIT 1`, user, t3Thread, SessionEnded).Scan(&headID); err != nil || (headID != 0 && headID != sessionID) {
+			skip("a newer session is active on this T3 thread")
+			return false
+		}
+	}
 	if !runnerOnline(ctx, s, user, machine) {
 		skip("no runner is online on " + machine)
 		return false
@@ -363,6 +372,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	rows.Close()
 	msgs = slices.DeleteFunc(msgs, s.shipWaits.holder(ctx, s.db.R, s.now(), sessionID))
 	msgs = s.cancelEndedRoundMessages(ctx, sessionID, msgs)
+	msgs = s.cancelStaleWakeupMessages(ctx, sessionID, msgs)
 	reqs, err := s.loadRequests(ctx, SystemActor(), true, `r.session_id = ? AND r.user_id = ? AND r.delivered_at IS NULL AND r.batch_until IS NULL AND r.state IN ('`+strings.Join(decidedStates, "','")+`') ORDER BY r.id`, sessionID, user)
 	if err != nil {
 		return false
@@ -379,11 +389,18 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			autoMsgs = append(autoMsgs, m)
 		}
 	}
-	// Cap repeated automated push failures (e.g. deleted T3 thread or closed
-	// tmux pane) without blocking human messages or request decisions (WP-2361).
+	// Cap repeated push failures (e.g. deleted T3 thread or closed tmux pane)
+	// for automated news AND swept request decisions so repostQueuedNews cannot
+	// fail-loop forever, while still letting direct human messages try (WP-2361, c11784).
 	// A job that ended done but delivered nothing is a failed push too: its
 	// batch goes back to the queue just the same (sessionMessageJobFinished).
-	if isNonClaude && len(autoMsgs) > 0 {
+	// A decision handed to a successor session is a message from its decider
+	// (request:), capped all the same: repostQueuedNews sweeps it.
+	handedDecision := func(m *SessionMessage) bool {
+		kind, _ := stepKeySource(m.stepKey)
+		return kind == "request"
+	}
+	if isNonClaude && (len(autoMsgs) > 0 || len(reqs) > 0 || slices.ContainsFunc(personMsgs, handedDecision)) {
 		var recentFails int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM message_batches b
 			JOIN runner_jobs j ON j.source = ? AND j.source_id = b.id
@@ -391,8 +408,10 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			  AND (j.state = 'failed' OR (j.state = 'done' AND CASE WHEN json_valid(j.result) THEN json_extract(j.result, '$.delivered') END = 0))`,
 			sessionBatchSource, sessionID, nowMS-pushFailureWindow.Milliseconds()).Scan(&recentFails); err == nil && recentFails >= maxPushFailuresPerHour {
 			s.log.WarnContext(ctx, "push delivery paused: failure cap reached for this hour",
-				"session", sessionID, "cli", cliName, "recent_failures", recentFails, "queued_auto", len(autoMsgs))
+				"session", sessionID, "cli", cliName, "recent_failures", recentFails, "queued_auto", len(autoMsgs), "queued_reqs", len(reqs))
 			autoMsgs = nil
+			reqs = nil
+			personMsgs = slices.DeleteFunc(personMsgs, handedDecision)
 		}
 	}
 	// Keep person words/decisions and automated news in separate batches so
@@ -557,6 +576,36 @@ func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64,
 	return keep
 }
 
+// cancelStaleWakeupMessages cancels queued safety_release: and versioned
+// request:<id>:decided:<ts> wakeups that became obsolete while queued on
+// sessionID (e.g. task safety-held again or command request reopened; c12237,
+// c12238). Transient read errors hold the message back without cancelling.
+func (s *Service) cancelStaleWakeupMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
+	keep := msgs[:0]
+	for _, m := range msgs {
+		if !strings.HasPrefix(m.stepKey, "safety_release:") && !strings.HasPrefix(m.stepKey, "request:") {
+			keep = append(keep, m)
+			continue
+		}
+		stale, err := s.queuedWakeupStale(ctx, s.db.R, m.stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "postToSession: check wakeup currency", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+			continue
+		}
+		if !stale {
+			keep = append(keep, m)
+			continue
+		}
+		if n, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+			s.log.WarnContext(ctx, "postToSession: cancel stale wakeup", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+		} else if n > 0 {
+			s.log.InfoContext(ctx, "session message cancelled: wakeup no longer current", "session", sessionID, "message", m.ID, "step_key", m.stepKey)
+		}
+	}
+	clear(msgs[len(keep):])
+	return keep
+}
+
 // unsendBatch puts what a batch's job didn't post back to wait for the
 // agent's hooks.
 func (s *Service) unsendBatch(ctx context.Context, batch int64) {
@@ -690,26 +739,55 @@ const repostNewsScanMax = 200
 // repostNewsBatchMax: paused or offline sessions cannot make a pass's work
 // grow without bound, nor keep live idle sessions after them from their news.
 func (s *Service) repostQueuedNews(ctx context.Context) {
+	s.retryPendingEventWakeups(ctx)
+	s.retryPendingPRMergeSubscriptions(ctx)
+	s.rehomeThreadWakeups(ctx)
+	s.retryOrphanedDecisions(ctx)
 	now := s.nowMS()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
-		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
-		AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
+	endedCutoff := now - sessionEndedAfter.Milliseconds()
+	t3Cutoff := now - t3WakeupAfter.Milliseconds()
+	idleCutoff := now - sessionIdleAfter.Milliseconds()
+	repostCutoff := now - repostNewsAfter.Milliseconds()
+	afterID := s.repostNewsAfterID.Load()
+	const eligibleSessionSQL = `x.ended_at IS NULL AND x.state != ?
+		AND ((x.t3_thread_id != '' AND x.last_seen_at > ?) OR x.last_seen_at > ?)
 		AND x.left_alone_at IS NULL
+		AND ` + isCurrentT3ThreadHeadXSQL + `
 		AND (
 			((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id != '')
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
-		)
+		)`
+	// #nosec G202 -- decidedStates is a package constant of fixed request state names.
+	query := `SELECT sid FROM (
+		SELECT m.session_id AS sid FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
+		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
+		AND ` + eligibleSessionSQL + `
 		AND m.created_at < ?
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%'
+			OR m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%')
 		AND m.session_id > ?
-		GROUP BY m.session_id
-		ORDER BY m.session_id ASC LIMIT ?`,
-		SessionEnded, now-sessionEndedAfter.Milliseconds(),
+		UNION
+		SELECT r.session_id AS sid FROM requests r JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.delivered_at IS NULL AND r.batch_until IS NULL AND r.via = ''
+		AND r.decided_at IS NOT NULL AND r.decided_at < ?
+		AND r.followup != 'never'
+		AND r.decision NOT IN ('auto', 'session')
+		AND (r.kind != 'permission' OR r.blocking = 1)
+		AND r.state IN ('` + strings.Join(decidedStates, "','") + `')
+		AND ` + eligibleSessionSQL + `
+		AND r.session_id > ?
+	) ORDER BY sid ASC LIMIT ?`
+	rows, err := s.db.R.QueryContext(ctx, query,
+		SessionEnded, t3Cutoff, endedCutoff,
 		SessionIdle, SessionWorking,
-		SessionIdle, SessionWorking, now-sessionIdleAfter.Milliseconds(),
-		now-repostNewsAfter.Milliseconds(),
-		s.repostNewsAfterID.Load(), repostNewsScanMax)
+		SessionIdle, SessionWorking, idleCutoff,
+		repostCutoff, afterID,
+		repostCutoff,
+		SessionEnded, t3Cutoff, endedCutoff,
+		SessionIdle, SessionWorking,
+		SessionIdle, SessionWorking, idleCutoff,
+		afterID, repostNewsScanMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "queued news to post again", "err", err)
 		return
@@ -719,21 +797,29 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 		s.log.WarnContext(ctx, "queued news to post again: read them", "err", err)
 		return
 	}
-	if len(ids) < repostNewsScanMax {
-		// The end of the list: the next pass starts again from the first session.
-		s.repostNewsAfterID.Store(0)
-	} else {
-		s.repostNewsAfterID.Store(ids[len(ids)-1])
-	}
 	posted := 0
+	var lastTried int64
 	for i, id := range ids {
+		if ctx.Err() != nil {
+			if i > 0 {
+				s.repostNewsAfterID.Store(lastTried)
+			}
+			return
+		}
 		if posted >= repostNewsBatchMax {
 			// Resume after the last session this pass tried.
-			s.repostNewsAfterID.Store(ids[i-1])
+			s.repostNewsAfterID.Store(lastTried)
 			return
 		}
 		if s.postToSession(ctx, id, true) {
 			posted++
 		}
+		lastTried = id
+	}
+	if len(ids) < repostNewsScanMax {
+		// The end of the list: the next pass starts again from the first session.
+		s.repostNewsAfterID.Store(0)
+	} else {
+		s.repostNewsAfterID.Store(lastTried)
 	}
 }

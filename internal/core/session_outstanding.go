@@ -413,7 +413,7 @@ func (s *Service) SessionDecisionsTold(ctx context.Context, actor *Actor, ids []
 		return nil
 	}
 	return s.write(ctx, actor, func(t *tx) error {
-		scopeSQL, scopeArgs := decisionSessionScopeSQL("session_id", actor.Session, actor.ID())
+		scopeSQL, scopeArgs := decisionSessionScopeSQL("requests", actor.Session, actor.ID())
 		args := append([]any{s.nowMS(), actor.ID()}, scopeArgs...)
 		args = append(args, int64Args(ids)...)
 		// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in

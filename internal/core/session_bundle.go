@@ -24,7 +24,7 @@ const (
 // waiting for a standalone Stop re-prompt (WP-1869). Explicit human/automation
 // follow-up work ("tell it what's next", tell_agent rows with empty or numeric
 // <runID>:<step> keys) is excluded so it still waits for start or stop.
-const promptNewsSQL = `(m.step_key LIKE 'babysit:%' OR m.step_key LIKE 'stalled:%' OR m.step_key LIKE 'crossrepo:%' OR m.step_key LIKE 'fanout:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'deferred:%' OR m.step_key LIKE 'stage:%')`
+const promptNewsSQL = `(m.step_key LIKE 'babysit:%' OR m.step_key LIKE 'stalled:%' OR m.step_key LIKE 'crossrepo:%' OR m.step_key LIKE 'fanout:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'deferred:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%')`
 
 // bundleMessageSQL matches queued session_messages eligible for mid-turn
 // bundling (PostToolUse / PreInvocation / wait hook): passive news, active
@@ -209,6 +209,21 @@ func (s *Service) bundleMessageEligible(ctx context.Context, sessionID int64, m 
 			return false
 		}
 	}
+	if !m.passive && (strings.HasPrefix(m.stepKey, "safety_release:") || strings.HasPrefix(m.stepKey, "request:")) {
+		stale, err := s.queuedWakeupStale(ctx, s.db.R, m.stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "session bundle: check wakeup currency", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+			return false
+		}
+		if stale {
+			if cancelEnded {
+				if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); cerr != nil {
+					s.log.WarnContext(ctx, "session bundle: cancel stale wakeup", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", cerr)
+				}
+			}
+			return false
+		}
+	}
 	return true
 }
 
@@ -296,7 +311,7 @@ func (s *Service) SessionBundleAck(ctx context.Context, actor *Actor, reqIDs, ms
 		now := s.nowMS()
 		var reqDelivered, msgDelivered int64
 		if len(reqIDs) > 0 {
-			scopeSQL, scopeArgs := decisionSessionScopeSQL("session_id", actor.Session, actor.ID())
+			scopeSQL, scopeArgs := decisionSessionScopeSQL("requests", actor.Session, actor.ID())
 			args := append([]any{now, actor.ID()}, scopeArgs...)
 			args = append(args, int64Args(reqIDs)...)
 			// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
@@ -396,15 +411,18 @@ func (s *Service) pendingSessionsForMachine(ctx context.Context, actor *Actor, m
 	args = append(args, notAQuestion)
 	// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
 	rows, err := s.db.R.QueryContext(ctx, `SELECT s.id, s.cli_id FROM agent_sessions s
-		WHERE s.user_id = ? AND s.machine = ? AND s.ended_at IS NULL AND s.left_alone_at IS NULL AND s.cli_id != ''`+cliFilter+`
+		WHERE s.user_id = ? AND s.machine = ? AND s.ended_at IS NULL AND s.left_alone_at IS NULL AND s.cli_id != ''
+		AND `+isCurrentT3ThreadHeadSSQL+cliFilter+`
 		AND (
 			EXISTS (
 				SELECT 1 FROM requests r
 				WHERE r.user_id = s.user_id
-					AND (r.session_id = s.id OR (s.cwd != '' AND r.session_id IN (
-						SELECT prev.id FROM agent_sessions prev
-						WHERE prev.user_id = s.user_id AND prev.machine = s.machine AND prev.cwd = s.cwd AND prev.state = 'ended'
-					)))
+					AND (r.session_id = s.id OR EXISTS (
+						SELECT 1 FROM agent_sessions prev
+						WHERE prev.id = r.session_id AND prev.user_id = s.user_id
+							AND (prev.ended_at IS NOT NULL OR prev.state = 'ended' OR (prev.t3_thread_id != '' AND prev.left_alone_at IS NULL AND NOT `+isCurrentT3ThreadHeadPrevSQL+`))
+							AND `+inheritedDecisionMatchRSSQL+`
+					))
 					AND r.decided_at IS NOT NULL AND r.delivered_at IS NULL AND r.via = ''
 					AND r.state IN (`+placeholders(len(decidedStates))+`)
 					AND NOT (r.state = 'dismissed' AND r.decision = 'dismiss' AND (r.note = '' OR r.note = ?) AND r.blocking = 0 AND r.followup != 'on')
