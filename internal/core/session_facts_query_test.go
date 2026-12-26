@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/transcript"
 )
 
 // TestSessionEventsPruningPreservesDurablePromptAndSubagentRows proves that
@@ -257,10 +258,20 @@ func TestMultiHarnessFactsDerivationPrefixLookupAndCrossQuery(t *testing.T) {
 	if _, err := e.s.QuerySessionFacts(e.ctx, agentShell, CrossSessionFactsQuery{User: "nonexistent-user-xyz"}); err == nil || !strings.Contains(err.Error(), "leaving out --user") {
 		t.Fatalf("admin agent shell reading nonexistent user = %v, want forbidden", err)
 	}
-	// 6. --tool filter must match by_script=1 tool calls (Edit on claude-human-1 ran via <synthetic>).
-	editRes, err := e.s.QuerySessionFacts(e.ctx, e.admin, CrossSessionFactsQuery{Tool: "Edit", Harness: "claude"})
+	// 6. --tool filter must match by_script=1 tool calls (Edit on claude-human-1 ran via <synthetic>),
+	//    and group_by=tool sums must match out.Totals.ToolCalls and out.Totals.ByScriptCalls.
+	editRes, err := e.s.QuerySessionFacts(e.ctx, e.admin, CrossSessionFactsQuery{Tool: "Edit", Harness: "claude", GroupBy: "tool"})
 	if err != nil || editRes.Totals.Sessions != 1 || editRes.Sessions[0].CanonicalSession != "claude-human-1" {
 		t.Fatalf("Tool=Edit should match by_script=1 call on claude-human-1, got %+v err=%v", editRes, err)
+	}
+	var sumToolCalls, sumByScript int
+	for _, g := range editRes.Groups {
+		sumToolCalls += g.ToolCalls
+		sumByScript += g.ByScriptCalls
+	}
+	if sumToolCalls != editRes.Totals.ToolCalls || sumByScript != editRes.Totals.ByScriptCalls {
+		t.Fatalf("group_by=tool sums (%d, %d) != Totals (%d, %d): groups=%+v",
+			sumToolCalls, sumByScript, editRes.Totals.ToolCalls, editRes.Totals.ByScriptCalls, editRes.Groups)
 	}
 }
 
@@ -406,5 +417,34 @@ func TestSessionFactsPerHarnessVersionMainKindEventTimeAndIndexes(t *testing.T) 
 		if !strings.Contains(factPlan, tc.idx) || strings.Contains(factPlan, "SCAN "+tc.table) {
 			t.Fatalf("%s query should seek via %s (no full-table scan):\n%s", tc.table, tc.idx, factPlan)
 		}
+	}
+
+	// 6. Bumping one harness's parser version re-derives ONLY that harness.
+	oldCodexVer := transcript.ParserVersions["codex"]
+	transcript.ParserVersions["codex"] = oldCodexVer + 1
+	t.Cleanup(func() { transcript.ParserVersions["codex"] = oldCodexVer })
+	runCodexOnly, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runCodexOnly.Waiting != 1 || runCodexOnly.Derived != 1 {
+		t.Fatalf("bumping codex parser version should re-derive ONLY 1 codex file, got %+v err=%v", runCodexOnly, err)
+	}
+
+	// 7. Re-deriving a file when agent_sessions/usage_sessions no longer carry
+	//    a repo must NOT clobber an existing non-empty session_fact_files.repo with NULL.
+	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET repo = '' WHERE cli_id = 'claude-parent-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE session_fact_files SET attempted_to = 0 WHERE session = 'claude-parent-1' AND file = 'main'`); err != nil {
+		t.Fatal(err)
+	}
+	runReUpsert, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runReUpsert.Derived != 1 {
+		t.Fatalf("re-derive claude-parent-1 = %+v err=%v", runReUpsert, err)
+	}
+	var keptRepo string
+	if err := e.s.db.R.QueryRow(`SELECT coalesce(repo, '') FROM session_fact_files WHERE session = 'claude-parent-1' AND file = 'main'`).Scan(&keptRepo); err != nil {
+		t.Fatal(err)
+	}
+	if keptRepo != "acme/app" {
+		t.Fatalf("re-upsert clobbered known repo: got %q, want %q", keptRepo, "acme/app")
 	}
 }

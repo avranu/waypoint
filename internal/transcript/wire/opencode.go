@@ -84,7 +84,9 @@ type ocStoredPart struct {
 
 type ocMsgData struct {
 	Role    string          `json:"role"`
-	Text    string          `json:"text"`    // v2 user prompt text lives directly on session_message.data
+	Text    string          `json:"text"`    // v2 user prompt / synthetic text lives directly on session_message.data
+	Reason  string          `json:"reason"`  // v2 idle reason
+	Error   json.RawMessage `json:"error"`   // v2 idle error payload (string or object)
 	ModelID string          `json:"modelID"` // v1 string
 	Model   json.RawMessage `json:"model"`   // v1 string OR v2 object {"id":...,"providerID":...}
 	Tokens  *struct {
@@ -165,10 +167,18 @@ func extractOCError(raw json.RawMessage) string {
 		var obj struct {
 			Message string `json:"message"`
 			Type    string `json:"type"`
+			Name    string `json:"name"`
 			Error   string `json:"error"`
+			Data    *struct {
+				Message string `json:"message"`
+			} `json:"data"`
 		}
 		if json.Unmarshal(raw, &obj) == nil {
-			return strings.TrimSpace(firstNonEmpty(obj.Message, obj.Error, obj.Type))
+			var dataMsg string
+			if obj.Data != nil {
+				dataMsg = obj.Data.Message
+			}
+			return strings.TrimSpace(firstNonEmpty(obj.Message, dataMsg, obj.Error, obj.Name, obj.Type))
 		}
 	}
 	return strings.TrimSpace(string(raw))
@@ -380,13 +390,19 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 	for _, id := range d.msgOrder {
 		m := d.msgs[id]
 		var md ocMsgData
-		if json.Unmarshal(m.data, &md) == nil {
-			role := strings.ToLower(strings.TrimSpace(firstNonEmpty(md.Role, m.roleHint)))
-			msgRole[id] = role
-			msgModel[id] = firstNonEmpty(md.ModelID, extractOCModel(md.Model), sessionModel)
-			msgData[id] = md
+		if len(bytes.TrimSpace(m.data)) > 0 {
+			if err := json.Unmarshal(m.data, &md); err == nil {
+				role := strings.ToLower(strings.TrimSpace(firstNonEmpty(md.Role, m.roleHint)))
+				msgRole[id] = role
+				msgModel[id] = firstNonEmpty(md.ModelID, extractOCModel(md.Model), sessionModel)
+				msgData[id] = md
+			} else {
+				d.st.Ignored["undecoded/opencode_message"]++
+				msgRole[id] = strings.ToLower(strings.TrimSpace(m.roleHint))
+				msgModel[id] = sessionModel
+			}
 		} else {
-			msgRole[id] = m.roleHint
+			msgRole[id] = strings.ToLower(strings.TrimSpace(m.roleHint))
 			msgModel[id] = sessionModel
 		}
 	}
@@ -418,7 +434,8 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 			if strings.TrimSpace(pd.Text) == "" {
 				return false, nil
 			}
-			if role == "user" {
+			switch role {
+			case "user":
 				return true, emit(Block{
 					Kind:       BlockUserProse,
 					Harness:    HarnessOpenCode,
@@ -434,22 +451,39 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 					TurnOrigin: "human",
 					RawType:    "opencode_part/text",
 				})
+			case "synthetic", "idle", "system":
+				return true, emit(Block{
+					Kind:      BlockSystem,
+					Harness:   HarnessOpenCode,
+					Role:      RoleSystem,
+					Seq:       p.seq,
+					At:        at,
+					UID:       p.id,
+					Thread:    thread,
+					Sidechain: isSub,
+					Text:      pd.Text,
+					MessageID: p.messageID,
+					Cwd:       cwd,
+					RawType:   "opencode_part/text/" + role,
+					System:    &SystemBlock{Subtype: role},
+				})
+			default:
+				return false, emit(Block{
+					Kind:      BlockAssistantProse,
+					Harness:   HarnessOpenCode,
+					Role:      RoleAssistant,
+					Seq:       p.seq,
+					At:        at,
+					UID:       p.id,
+					Thread:    thread,
+					Sidechain: isSub,
+					Text:      pd.Text,
+					MessageID: p.messageID,
+					Model:     model,
+					Cwd:       cwd,
+					RawType:   "opencode_part/text",
+				})
 			}
-			return false, emit(Block{
-				Kind:      BlockAssistantProse,
-				Harness:   HarnessOpenCode,
-				Role:      RoleAssistant,
-				Seq:       p.seq,
-				At:        at,
-				UID:       p.id,
-				Thread:    thread,
-				Sidechain: isSub,
-				Text:      pd.Text,
-				MessageID: p.messageID,
-				Model:     model,
-				Cwd:       cwd,
-				RawType:   "opencode_part/text",
-			})
 
 		case "reasoning":
 			if strings.TrimSpace(pd.Text) == "" {
@@ -599,25 +633,106 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 				sawUserPart = true
 			}
 		}
-		// OpenCode v2 stores user prompts directly on session_message.data.text
-		// with zero session_part rows.
-		if role == "user" && !sawUserPart && strings.TrimSpace(md.Text) != "" {
-			if err := emit(Block{
-				Kind:       BlockUserProse,
-				Harness:    HarnessOpenCode,
-				Role:       RoleUser,
-				Seq:        m.seq,
-				At:         at,
-				UID:        mid,
-				Thread:     thread,
-				Sidechain:  isSub,
-				Text:       md.Text,
-				MessageID:  mid,
-				Cwd:        cwd,
-				TurnOrigin: "human",
-				RawType:    "opencode_message/user",
-			}); err != nil {
-				return err
+		// OpenCode v2 stores user prompts, idle errors, and synthetic background
+		// results directly on session_message.data with zero session_part rows.
+		// Never let synthetic or idle payloads masquerade as RoleUser prose.
+		if !sawUserPart {
+			switch role {
+			case "user":
+				if strings.TrimSpace(md.Text) != "" {
+					if err := emit(Block{
+						Kind:       BlockUserProse,
+						Harness:    HarnessOpenCode,
+						Role:       RoleUser,
+						Seq:        m.seq,
+						At:         at,
+						UID:        mid,
+						Thread:     thread,
+						Sidechain:  isSub,
+						Text:       md.Text,
+						MessageID:  mid,
+						Cwd:        cwd,
+						TurnOrigin: "human",
+						RawType:    "opencode_message/user",
+					}); err != nil {
+						return err
+					}
+				}
+			case "idle":
+				errStr := extractOCError(md.Error)
+				txt := strings.TrimSpace(firstNonEmpty(errStr, md.Text, md.Reason))
+				if txt != "" {
+					level := ""
+					if errStr != "" {
+						level = "error"
+					}
+					if err := emit(Block{
+						Kind:      BlockSystem,
+						Harness:   HarnessOpenCode,
+						Role:      RoleSystem,
+						Seq:       m.seq,
+						At:        at,
+						UID:       mid,
+						Thread:    thread,
+						Sidechain: isSub,
+						Text:      txt,
+						MessageID: mid,
+						Cwd:       cwd,
+						RawType:   "opencode_message/idle",
+						System:    &SystemBlock{Subtype: "idle", Level: level},
+					}); err != nil {
+						return err
+					}
+				} else if len(partsByMsg[mid]) == 0 {
+					d.st.Ignored["opencode_message/idle"]++
+				}
+			case "synthetic":
+				txt := strings.TrimSpace(firstNonEmpty(md.Text, extractOCError(md.Error)))
+				if txt != "" {
+					if err := emit(Block{
+						Kind:      BlockSystem,
+						Harness:   HarnessOpenCode,
+						Role:      RoleSystem,
+						Seq:       m.seq,
+						At:        at,
+						UID:       mid,
+						Thread:    thread,
+						Sidechain: isSub,
+						Text:      txt,
+						MessageID: mid,
+						Cwd:       cwd,
+						RawType:   "opencode_message/synthetic",
+						System:    &SystemBlock{Subtype: "synthetic"},
+					}); err != nil {
+						return err
+					}
+				} else if len(partsByMsg[mid]) == 0 {
+					d.st.Ignored["opencode_message/synthetic"]++
+				}
+			default:
+				if role != "assistant" && role != "" {
+					if txt := strings.TrimSpace(firstNonEmpty(md.Text, extractOCError(md.Error))); txt != "" {
+						if err := emit(Block{
+							Kind:      BlockSystem,
+							Harness:   HarnessOpenCode,
+							Role:      RoleSystem,
+							Seq:       m.seq,
+							At:        at,
+							UID:       mid,
+							Thread:    thread,
+							Sidechain: isSub,
+							Text:      txt,
+							MessageID: mid,
+							Cwd:       cwd,
+							RawType:   "opencode_message/" + role,
+							System:    &SystemBlock{Subtype: role},
+						}); err != nil {
+							return err
+						}
+					} else if len(partsByMsg[mid]) == 0 {
+						d.st.Ignored["opencode_message/"+role]++
+					}
+				}
 			}
 		}
 	}

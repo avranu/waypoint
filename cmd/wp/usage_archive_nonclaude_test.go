@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -360,5 +361,42 @@ func TestOpenCodeV2SchemaAndEnvOverrideDiscovery(t *testing.T) {
 	retryRes, err := usageSync(&cli{dir: e.dir, out: &buf, err: &buf}, usageSyncOptions{Since: defaultSyncSince})
 	if err != nil || retryRes.Archive == nil || retryRes.Archive.Dropped["out_of_sync"] > 0 {
 		t.Fatalf("multi-piece retry hit out_of_sync: %+v err=%v", retryRes, err)
+	}
+
+	// Mutate SQLite row so re-exporting from byte 0 hits "behind" (different bytes
+	// than already-stored gen 0): uploadOpenCodeChunk must NOT jump pos=ans.Have-startOff
+	// into the mutated stream; it must cleanly rewrite gen+1 from byte 0 with valid JSONL.
+	db, err = sql.Open("sqlite", ocDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2 := time.Now().Add(-1 * time.Minute).UnixMilli()
+	if _, err := db.Exec(`UPDATE session_message SET data = '{"text":"mutated shorter text"}', time_updated = ? WHERE id = 'mr1'`, t2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE session_v2 SET time_updated = ? WHERE id = 'ses_v2_retry'`, t2); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	st, err = loadArchiveState(e.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(st.OpenCode, "ses_v2_retry")
+	if err := writeJSON(filepath.Join(e.dir, archiveStateFile), st); err != nil {
+		t.Fatal(err)
+	}
+	behindRes, err := usageSync(&cli{dir: e.dir, out: &buf, err: &buf}, usageSyncOptions{Since: defaultSyncSince})
+	if err != nil || behindRes.Archive == nil || behindRes.Archive.Dropped["out_of_sync"] > 0 || behindRes.Archive.Rewritten == 0 {
+		t.Fatalf("mutated behind retry should cleanly rewrite gen+1: %+v err=%v", behindRes, err)
+	}
+	retryBody := archived(t, e, me, "opencode-ses_v2_retry", "opencode/session.jsonl")
+	for i, ln := range strings.Split(strings.TrimSpace(retryBody), "\n") {
+		if !json.Valid([]byte(ln)) {
+			t.Fatalf("corrupted non-JSON line %d after behind rewrite: %q", i, ln)
+		}
+	}
+	if !strings.Contains(retryBody, "mutated shorter text") {
+		t.Fatalf("gen+1 rewrite missing mutated row:\n%s", retryBody)
 	}
 }

@@ -16,19 +16,25 @@ package transcript
 // transcripts.
 const ParserVersion = 8 // 8: api-request-route, context_sections, auto_mode_rules, pdf_reference
 
-// WireParserVersion is stored on non-Claude harness rows derived via
-// internal/transcript/wire (Antigravity, Codex, OpenCode).
-const WireParserVersion = 9 // 9: multi-harness facts via internal/transcript/wire
+// ParserVersions maps each harness to its independent fact parser version so
+// bumping one harness (e.g. Codex or OpenCode) only re-derives that harness's
+// archives and never forces re-derivation of other harnesses.
+var ParserVersions = map[string]int{
+	"claude":      ParserVersion,
+	"antigravity": 9,
+	"codex":       9,
+	"opencode":    9,
+}
 
-// ParserVersionFor returns the current parser version for harness ("claude" or
-// empty uses ParserVersion; Antigravity/Codex/OpenCode use WireParserVersion).
+// ParserVersionFor returns the current parser version for harness.
 func ParserVersionFor(harness string) int {
-	switch harness {
-	case "", "claude":
+	if harness == "" {
 		return ParserVersion
-	default:
-		return WireParserVersion
 	}
+	if v, ok := ParserVersions[harness]; ok {
+		return v
+	}
+	return ParserVersion
 }
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.

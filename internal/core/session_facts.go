@@ -34,16 +34,21 @@ var factsRunBytes int64 = factsRunBytesDefault
 // factsWaitingSQL selects archived transcript files (Claude Code, Antigravity,
 // Codex, OpenCode) due to be derived: one row per (user, machine, session,
 // file, gen) with the end offset, raw bytes and newest piece time. ?1 is the
-// newest piece time allowed (now - quiet), ?2 Claude's ParserVersion, ?3 the
-// time before which a failed attempt may be retried, ?4 WireParserVersion for
-// non-Claude harnesses (so bumping non-Claude derivation never re-derives
-// unchanged Claude transcripts).
+// newest piece time allowed (now - quiet), ?2 Claude's parser version, ?3 the
+// time before which a failed attempt may be retried, and ?4/?5/?6 the
+// independent parser versions for Antigravity, Codex, and OpenCode so bumping
+// one harness never re-derives unchanged archives of other harnesses.
 const factsWaitingSQL = `SELECT p.user_id, p.machine, p.session, p.file, p.gen, MAX(p.to_off) AS end_off, SUM(p.raw_bytes) AS raw, MAX(p.created_at) AS newest
 	FROM transcript_pieces p
 	LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 	GROUP BY p.user_id, p.machine, p.session, p.file, p.gen
 	HAVING MAX(p.created_at) <= ?1 AND (f.user_id IS NULL
-		OR f.parser_version < CASE WHEN coalesce(p.file, '') LIKE 'antigravity/%' OR coalesce(p.file, '') LIKE 'codex/%' OR coalesce(p.file, '') LIKE 'opencode/%' THEN ?4 ELSE ?2 END
+		OR f.parser_version < CASE
+			WHEN coalesce(p.file, '') LIKE 'antigravity/%' THEN ?4
+			WHEN coalesce(p.file, '') LIKE 'codex/%' THEN ?5
+			WHEN coalesce(p.file, '') LIKE 'opencode/%' THEN ?6
+			ELSE ?2
+		END
 		OR f.attempted_to < MAX(p.to_off)
 		OR (f.error IS NOT NULL AND f.error_at <= ?3))`
 
@@ -91,8 +96,14 @@ func (s *Service) DeriveSessionFacts(ctx context.Context) (FactsRun, error) {
 	}
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, factsWaitingSQL+`
-		ORDER BY (f.user_id IS NULL) DESC, (p.file = 'antigravity/transcript_full.jsonl') DESC, MAX(p.created_at) DESC LIMIT ?5`,
-		now.Add(-factsQuiet).UnixMilli(), transcript.ParserVersion, now.Add(-factsRetry).UnixMilli(), transcript.WireParserVersion, factsRunFiles)
+		ORDER BY (f.user_id IS NULL) DESC, (p.file = 'antigravity/transcript_full.jsonl') DESC, MAX(p.created_at) DESC LIMIT ?7`,
+		now.Add(-factsQuiet).UnixMilli(),
+		transcript.ParserVersionFor(wire.HarnessClaude),
+		now.Add(-factsRetry).UnixMilli(),
+		transcript.ParserVersionFor(wire.HarnessAntigravity),
+		transcript.ParserVersionFor(wire.HarnessCodex),
+		transcript.ParserVersionFor(wire.HarnessOpenCode),
+		factsRunFiles)
 	if err != nil {
 		return run, err
 	}
@@ -390,7 +401,8 @@ func (s *Service) deriveFactFile(ctx context.Context, f factFile) (int, error) {
 			ON CONFLICT (user_id, machine, session, file, gen) DO UPDATE SET parser_version = excluded.parser_version, attempted_to = excluded.attempted_to,
 				derived_to = excluded.derived_to, lines = excluded.lines, bytes = excluded.bytes, rows = excluded.rows, kept = excluded.kept,
 				unknown = excluded.unknown, ignored = excluded.ignored, parse_ms = excluded.parse_ms, derived_at = excluded.derived_at, error = NULL, error_at = NULL,
-				canonical_session = excluded.canonical_session, harness = excluded.harness, session_kind = excluded.session_kind, repo = excluded.repo,
+				canonical_session = excluded.canonical_session, harness = excluded.harness, session_kind = excluded.session_kind,
+				repo = COALESCE(NULLIF(excluded.repo, ''), session_fact_files.repo),
 				first_at = excluded.first_at, last_at = excluded.last_at`,
 			f.userID, f.machine, f.session, f.file, f.gen, pver, f.end, f.end, res.Lines, res.Bytes, produced, kept,
 			string(unknown), string(ignored), parseMS, s.nowMS(), canonicalSession, harnessName, sessKind, nullEmpty(repo), firstAt, lastAt)
@@ -631,13 +643,23 @@ var (
 
 func factsCountsSQL(column string) string {
 	return `SELECT j.key, SUM(j.value) FROM session_fact_files f, json_each(f.` + column + `) j
-		WHERE f.parser_version = CASE WHEN coalesce(f.harness, 'claude') = 'claude' THEN ?1 ELSE ?4 END
+		WHERE f.parser_version = CASE coalesce(f.harness, 'claude')
+			WHEN 'antigravity' THEN ?4
+			WHEN 'codex' THEN ?5
+			WHEN 'opencode' THEN ?6
+			ELSE ?1
+		END
 		  AND f.error IS NULL AND substr(j.key, 1, length(?2)) = ?3 GROUP BY j.key`
 }
 
 // factsCountsOf runs one of them.
 func (s *Service) factsCountsOf(ctx context.Context, query, prefix string) (map[string]int64, error) {
-	rows, err := s.db.R.QueryContext(ctx, query, transcript.ParserVersion, prefix, prefix, transcript.WireParserVersion)
+	rows, err := s.db.R.QueryContext(ctx, query,
+		transcript.ParserVersionFor(wire.HarnessClaude),
+		prefix, prefix,
+		transcript.ParserVersionFor(wire.HarnessAntigravity),
+		transcript.ParserVersionFor(wire.HarnessCodex),
+		transcript.ParserVersionFor(wire.HarnessOpenCode))
 	if err != nil {
 		return nil, err
 	}

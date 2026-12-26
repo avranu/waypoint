@@ -961,27 +961,27 @@ func (a *archiver) uploadOpenCodeChunk(session, fileKey, kind, baseFP string, ge
 			shrunk, maxLines = false, 0
 			continue
 		}
-		// A retried multi-piece upload hits "duplicate" (or "behind") on
-		// already-stored leading pieces; advance cleanly to the server's Have
-		// offset instead of dropping out_of_sync.
-		if (ans.Status == "duplicate" || ans.Status == "behind") && ans.Gen <= gen && ans.Have > fromOff && ans.Have <= startOff+size {
-			gen = max(gen, ans.Gen)
-			pos = ans.Have - startOff
-			shrunk, maxLines = false, 0
-			continue
-		}
-		if ans.Status == "duplicate" && ans.Gen <= gen && to > fromOff && to <= startOff+size {
-			gen = max(gen, ans.Gen)
-			pos = to - startOff
+		// Only advance on "duplicate" (server verified exact SHA-256 match of
+		// this piece in the same gen) and only to a verified newline boundary.
+		// Never blindly jump pos = ans.Have - startOff on "behind" — a mutable
+		// SQLite re-export or 413 shrink could land mid-line or skip rows, so
+		// "behind" must trigger a clean gen+1 snapshot from byte 0.
+		if ans.Status == "duplicate" && ans.Gen == gen && to > fromOff && to <= startOff+size && raw[to-startOff-1] == '\n' && (ans.Have == 0 || ans.Have >= to) {
+			if ans.Have == startOff+size && raw[size-1] == '\n' && to == startOff+size {
+				pos = size
+			} else {
+				pos = to - startOff
+			}
 			shrunk, maxLines = false, 0
 			continue
 		}
 		if startOff > 0 {
-			// Append-mode mismatch: ask caller to rebuild cleanly from byte 0.
+			// Append-mode mismatch (including "behind"): ask caller to rebuild
+			// a clean gen+1 snapshot from byte 0.
 			return false, fromOff, max(gen, ans.Gen), true
 		}
 		switch {
-		case !restarted && (ans.Have > size || ans.Gen > gen || ans.Status == "gap" || ans.Have == 0):
+		case !restarted && (ans.Status == "behind" || ans.Have > size || ans.Gen > gen || ans.Status == "gap" || ans.Have == 0):
 			gen = max(gen, ans.Gen) + 1
 			pos = 0
 			restarted = true

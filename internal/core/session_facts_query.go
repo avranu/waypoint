@@ -263,19 +263,20 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		session string
 	}
 	type sessAcc struct {
-		key          sessKey
-		summary      SessionFactSummary
-		primaryRank  int
-		derivedAt    int64
-		maxDerivedAt int64
-		allTools     map[string]int // both model and by_script=1 calls
-		skillSet     map[string]bool
-		skillCount   map[string]int
-		modelCalls   map[string]int
-		modelOut     map[string]int64
-		cmdTargets   map[string]int
-		cacheRead    int64
-		cacheWrite   int64
+		key           sessKey
+		summary       SessionFactSummary
+		primaryRank   int
+		derivedAt     int64
+		maxDerivedAt  int64
+		allTools      map[string]int // both model and by_script=1 calls (for --tool matching)
+		byScriptTools map[string]int // by_script=1 calls per tool (for group_by=tool parity)
+		skillSet      map[string]bool
+		skillCount    map[string]int
+		modelCalls    map[string]int
+		modelOut      map[string]int64
+		cmdTargets    map[string]int
+		cacheRead     int64
+		cacheWrite    int64
 	}
 	fileKindRank := func(file, sk string) int {
 		if file == "main" {
@@ -337,12 +338,13 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 					Repo:             repo.String,
 					Tools:            map[string]int{},
 				},
-				allTools:   map[string]int{},
-				skillSet:   map[string]bool{},
-				skillCount: map[string]int{},
-				modelCalls: map[string]int{},
-				modelOut:   map[string]int64{},
-				cmdTargets: map[string]int{},
+				allTools:      map[string]int{},
+				byScriptTools: map[string]int{},
+				skillSet:      map[string]bool{},
+				skillCount:    map[string]int{},
+				modelCalls:    map[string]int{},
+				modelOut:      map[string]int64{},
+				cmdTargets:    map[string]int{},
 			}
 			order = append(order, k)
 			byKey[k] = acc
@@ -548,6 +550,7 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 			acc.allTools[tool]++
 			if byScript == 1 {
 				acc.summary.ByScriptCalls++
+				acc.byScriptTools[tool]++
 			} else {
 				acc.summary.ToolCalls++
 				acc.summary.Tools[tool]++
@@ -796,10 +799,11 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 			g.SkillLoads += sm.SkillLoads
 			g.OutputTokens += sm.OutputTokens
 		case "tool":
-			for tname, cnt := range acc.allTools {
+			for tname := range acc.allTools {
 				g := addGroup(tname)
 				g.Sessions++
-				g.ToolCalls += cnt
+				g.ToolCalls += sm.Tools[tname]
+				g.ByScriptCalls += acc.byScriptTools[tname]
 			}
 		case "skill":
 			for sk, cnt := range acc.skillCount {

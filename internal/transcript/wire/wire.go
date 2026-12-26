@@ -199,6 +199,7 @@ type SessionMetaBlock struct {
 // SystemBlock carries structured metadata for system/attachment records.
 type SystemBlock struct {
 	Subtype   string
+	Level     string
 	SkillName string
 	FilePath  string
 	FileType  string
@@ -310,21 +311,23 @@ func Decode(r io.Reader, opts Options, emit func(Block) error) (Stats, error) {
 		maxLine = DefaultMaxLineBytes
 	}
 	st := Stats{
-		Harness: opts.Harness,
+		Harness: strings.ToLower(strings.TrimSpace(opts.Harness)),
 		Unknown: map[string]int{},
 		Ignored: map[string]int{},
 	}
 	if st.Harness == "" && (opts.File != "" || opts.Kind != "") {
-		st.Harness = DetectHarness(opts.File, opts.Kind, nil)
+		st.Harness = detectHarnessStrict(opts.File, opts.Kind, nil)
 	}
 	br := bufio.NewReaderSize(r, 64<<10)
 
 	var dec harnessDecoder
 	initDecoder := func(firstLine []byte) {
 		if st.Harness == "" {
-			st.Harness = DetectHarness(opts.File, opts.Kind, firstLine)
+			st.Harness = detectHarnessStrict(opts.File, opts.Kind, firstLine)
 		}
 		switch st.Harness {
+		case HarnessClaude:
+			dec = newClaudeDecoder(opts, &st)
 		case HarnessAntigravity:
 			dec = newAntigravityDecoder(opts, &st)
 		case HarnessCodex:
@@ -332,8 +335,7 @@ func Decode(r io.Reader, opts Options, emit func(Block) error) (Stats, error) {
 		case HarnessOpenCode:
 			dec = newOpenCodeDecoder(opts, &st)
 		default:
-			st.Harness = HarnessClaude
-			dec = newClaudeDecoder(opts, &st)
+			dec = &unsupportedHarnessDecoder{harness: st.Harness, st: &st}
 		}
 	}
 
@@ -383,6 +385,85 @@ func DecodeAll(r io.Reader, opts Options) ([]Block, Stats, error) {
 type harnessDecoder interface {
 	feed(seq int, line []byte, emit func(Block) error) error
 	finish(emit func(Block) error) error
+}
+
+// unsupportedHarnessDecoder counts every line of an unrecognized harness in
+// Stats.Unknown instead of silently feeding it into the Claude decoder.
+type unsupportedHarnessDecoder struct {
+	harness string
+	st      *Stats
+}
+
+func (d *unsupportedHarnessDecoder) feed(_ int, _ []byte, _ func(Block) error) error {
+	key := "unsupported_harness"
+	if d.harness != "" {
+		key = "unsupported_harness/" + d.harness
+	}
+	d.st.Unknown[key]++
+	return nil
+}
+
+func (d *unsupportedHarnessDecoder) finish(_ func(Block) error) error { return nil }
+
+// detectHarnessStrict resolves a harness from file, kind, or firstLine without
+// fabricating HarnessClaude for explicitly unknown file prefixes or unrecognized
+// JSONL line shapes.
+func detectHarnessStrict(file, kind string, firstLine []byte) string {
+	f := strings.ToLower(strings.TrimSpace(file))
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch {
+	case strings.HasPrefix(f, "antigravity/") || k == HarnessAntigravity || k == "antigravity_compact" || k == "antigravity_subagent" || strings.HasPrefix(k, "antigravity/"):
+		return HarnessAntigravity
+	case strings.HasPrefix(f, "codex/") || k == HarnessCodex || k == "codex_subagent" || strings.HasPrefix(k, "codex/"):
+		if strings.HasPrefix(f, "subagents/") {
+			return HarnessClaude
+		}
+		return HarnessCodex
+	case strings.HasPrefix(f, "opencode/") || k == HarnessOpenCode || k == "opencode_subagent" || strings.HasPrefix(k, "opencode/"):
+		if strings.HasPrefix(f, "subagents/") {
+			return HarnessClaude
+		}
+		return HarnessOpenCode
+	case f == "main" || strings.HasPrefix(f, "subagents/") || k == "main" || k == HarnessClaude:
+		return HarnessClaude
+	}
+	if len(firstLine) > 0 {
+		var probe struct {
+			Type       string `json:"type"`
+			StepIndex  *int   `json:"step_index"`
+			ParentUUID string `json:"parentUuid"`
+			SessionID  string `json:"sessionId"`
+		}
+		if json.Unmarshal(firstLine, &probe) == nil {
+			switch {
+			case strings.HasPrefix(probe.Type, "opencode_"):
+				return HarnessOpenCode
+			case probe.Type == "session_meta" || probe.Type == "response_item" || probe.Type == "turn_context" || probe.Type == "event_msg":
+				return HarnessCodex
+			case probe.StepIndex != nil || probe.Type == "PLANNER_RESPONSE" || probe.Type == "USER_INPUT" || probe.Type == "COMMAND_STATUS" || probe.Type == "GENERIC":
+				return HarnessAntigravity
+			case probe.ParentUUID != "" || probe.SessionID != "":
+				return HarnessClaude
+			case probe.Type == "user" || probe.Type == "assistant" || probe.Type == "system" || probe.Type == "attachment" ||
+				probe.Type == "progress" || probe.Type == "summary" || probe.Type == "file-history-snapshot" ||
+				probe.Type == "queue-operation" || probe.Type == "last-prompt" || probe.Type == "custom-title" ||
+				probe.Type == "agent-name" || probe.Type == "agent-setting" || probe.Type == "pr-link" ||
+				probe.Type == "permission-mode" || probe.Type == "x-error" || probe.Type == "result":
+				return HarnessClaude
+			}
+		}
+		if pref, _, ok := strings.Cut(f, "/"); ok && pref != "" {
+			return pref
+		}
+		if k != "" {
+			return k
+		}
+		return "unknown"
+	}
+	if pref, _, ok := strings.Cut(f, "/"); ok && pref != "" {
+		return pref
+	}
+	return ""
 }
 
 func readLineBounded(br *bufio.Reader, maxLine int) (line []byte, tooLong bool, n int, err error) {
@@ -437,197 +518,48 @@ func firstNonEmpty(vals ...string) string {
 }
 
 // NormalizeTool maps any harness's raw tool name and arguments into a
-// cross-harness canonical ToolUseBlock.
+// cross-harness canonical ToolUseBlock via the single internal/harness
+// normalizer. RawInput is guaranteed to be valid JSON (or nil when empty).
 func NormalizeTool(harnessName, callID, rawTool string, rawArgs json.RawMessage, byScript bool) *ToolUseBlock {
 	rawTrim := bytes.TrimSpace(rawArgs)
-	var canonName string
-	var canonArgs json.RawMessage
-
-	switch harnessName {
-	case HarnessOpenCode:
-		canonName, canonArgs = normalizeOpenCodeTool(rawTool, rawTrim)
-	case HarnessAntigravity:
-		unq := unquoteAgyArgs(rawTrim)
-		canonName, canonArgs = normalizeAntigravityToolWire(rawTool, unq)
-	case HarnessCodex:
-		args := rawTrim
-		if len(args) > 0 && args[0] != '{' {
-			var s string
-			if json.Unmarshal(args, &s) != nil {
-				s = string(args)
-			}
-			args, _ = json.Marshal(map[string]string{"input": s})
+	validRaw := rawTrim
+	if len(validRaw) > 0 && !json.Valid(validRaw) {
+		if wrapped, err := json.Marshal(map[string]string{"input": string(validRaw)}); err == nil {
+			validRaw = wrapped
 		}
-		canonName, canonArgs = harness.NormalizeTool(HarnessCodex, rawTool, args)
-	default:
-		canonName, canonArgs = rawTool, rawTrim
+	}
+
+	normArgs := validRaw
+	switch harnessName {
+	case HarnessAntigravity:
+		normArgs = unquoteAgyArgs(validRaw)
+	case HarnessCodex:
+		if len(normArgs) > 0 && normArgs[0] != '{' {
+			var s string
+			if json.Unmarshal(normArgs, &s) != nil {
+				s = string(normArgs)
+			}
+			if wrapped, err := json.Marshal(map[string]string{"input": s}); err == nil {
+				normArgs = wrapped
+			}
+		}
+	}
+
+	canonName, canonArgs := harness.NormalizeTool(harnessName, rawTool, normArgs)
+	if len(canonArgs) > 0 && !json.Valid(canonArgs) {
+		canonArgs = validRaw
 	}
 
 	tb := &ToolUseBlock{
 		ID:       callID,
 		RawName:  rawTool,
 		Name:     canonName,
-		RawInput: rawArgs,
+		RawInput: validRaw,
 		Input:    canonArgs,
 		ByScript: byScript,
 	}
 	populateToolFields(tb, canonArgs)
 	return tb
-}
-
-func normalizeAntigravityToolWire(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
-	name, args := harness.NormalizeTool(HarnessAntigravity, rawTool, rawArgs)
-	if name == rawTool {
-		// Handle Antigravity's web/MCP tool names that harness.NormalizeTool passes through.
-		switch strings.ToLower(strings.TrimSpace(rawTool)) {
-		case "search_web":
-			var m map[string]any
-			if json.Unmarshal(rawArgs, &m) == nil {
-				if q, _ := m["query"].(string); q != "" {
-					b, _ := json.Marshal(map[string]any{"query": q})
-					return "WebSearch", b
-				}
-			}
-			return "WebSearch", rawArgs
-		case "read_url_content", "fetch_url":
-			var m map[string]any
-			if json.Unmarshal(rawArgs, &m) == nil {
-				if u := firstNonEmpty(strField(m, "Url"), strField(m, "url")); u != "" {
-					b, _ := json.Marshal(map[string]any{"url": u})
-					return "WebFetch", b
-				}
-			}
-			return "WebFetch", rawArgs
-		case "send_message":
-			var m map[string]any
-			if json.Unmarshal(rawArgs, &m) == nil {
-				out := map[string]any{}
-				if to := firstNonEmpty(strField(m, "Recipient"), strField(m, "recipient"), strField(m, "to")); to != "" {
-					out["to"] = to
-				}
-				if rk := firstNonEmpty(strField(m, "recipient_kind"), strField(m, "RecipientKind")); rk != "" {
-					out["recipient_kind"] = rk
-				}
-				if msg := firstNonEmpty(strField(m, "Message"), strField(m, "message")); msg != "" {
-					out["message"] = msg
-				}
-				if b, err := json.Marshal(out); err == nil {
-					return "SendMessage", b
-				}
-			}
-			return "SendMessage", rawArgs
-		}
-		if rest, ok := strings.CutPrefix(rawTool, "mcp_"); ok {
-			if server, tool, ok := strings.Cut(rest, "_"); ok && server != "" && tool != "" {
-				return "mcp__" + server + "__" + tool, rawArgs
-			}
-		}
-	}
-	return name, args
-}
-
-func normalizeOpenCodeTool(rawTool string, raw json.RawMessage) (string, json.RawMessage) {
-	var in map[string]any
-	_ = json.Unmarshal(raw, &in)
-	marshal := func(m map[string]any) json.RawMessage {
-		b, err := json.Marshal(m)
-		if err != nil {
-			return raw
-		}
-		return b
-	}
-	switch strings.ToLower(strings.TrimSpace(rawTool)) {
-	case "bash", "shell":
-		m := map[string]any{}
-		if c := firstNonEmpty(strField(in, "command"), strField(in, "cmd")); c != "" {
-			m["command"] = c
-		}
-		return harness.ToolBash, marshal(m)
-	case "edit", "multiedit":
-		m := map[string]any{}
-		if p := firstNonEmpty(strField(in, "filePath"), strField(in, "file_path"), strField(in, "path")); p != "" {
-			m["file_path"] = p
-		}
-		return harness.ToolEdit, marshal(m)
-	case "write":
-		m := map[string]any{}
-		if p := firstNonEmpty(strField(in, "filePath"), strField(in, "file_path"), strField(in, "path")); p != "" {
-			m["file_path"] = p
-		}
-		return harness.ToolWrite, marshal(m)
-	case "patch", "apply_patch":
-		var paths []string
-		if p := firstNonEmpty(strField(in, "filePath"), strField(in, "file_path"), strField(in, "path")); p != "" {
-			paths = append(paths, p)
-		}
-		for _, p := range harness.ExtractPatchPaths(firstNonEmpty(strField(in, "patchText"), strField(in, "patch"), strField(in, "input"))) {
-			if !slices.Contains(paths, p) {
-				paths = append(paths, p)
-			}
-		}
-		m := map[string]any{}
-		if len(paths) > 0 {
-			m["file_path"] = paths[0]
-			m["file_paths"] = paths
-		}
-		return harness.ToolEdit, marshal(m)
-	case "read", "view":
-		m := map[string]any{}
-		if p := firstNonEmpty(strField(in, "filePath"), strField(in, "file_path"), strField(in, "path")); p != "" {
-			m["file_path"] = p
-		}
-		if v, ok := in["offset"]; ok {
-			m["offset"] = v
-		}
-		if v, ok := in["limit"]; ok {
-			m["limit"] = v
-		}
-		return harness.ToolRead, marshal(m)
-	case "grep":
-		m := map[string]any{}
-		if p := firstNonEmpty(strField(in, "pattern"), strField(in, "query")); p != "" {
-			m["pattern"] = p
-		}
-		return harness.ToolGrep, marshal(m)
-	case "glob", "list":
-		m := map[string]any{}
-		if p := firstNonEmpty(strField(in, "pattern"), strField(in, "path")); p != "" {
-			m["pattern"] = p
-		}
-		return harness.ToolGlob, marshal(m)
-	case "webfetch":
-		m := map[string]any{}
-		if u := firstNonEmpty(strField(in, "url"), strField(in, "URL")); u != "" {
-			m["url"] = u
-		}
-		return "WebFetch", marshal(m)
-	case "websearch":
-		m := map[string]any{}
-		if q := strField(in, "query"); q != "" {
-			m["query"] = q
-		}
-		return "WebSearch", marshal(m)
-	case "skill":
-		m := map[string]any{}
-		if s := firstNonEmpty(strField(in, "name"), strField(in, "skill")); s != "" {
-			m["skill"] = s
-		}
-		return "Skill", marshal(m)
-	case "task", "agent":
-		m := map[string]any{}
-		if t := firstNonEmpty(strField(in, "subagent_type"), strField(in, "agent"), strField(in, "type")); t != "" {
-			m["subagent_type"] = t
-		}
-		if d := firstNonEmpty(strField(in, "description"), strField(in, "prompt")); d != "" {
-			m["description"] = d
-		}
-		if mod := strField(in, "model"); mod != "" {
-			m["model"] = mod
-		}
-		return harness.ToolAgent, marshal(m)
-	default:
-		return rawTool, raw
-	}
 }
 
 func populateToolFields(tb *ToolUseBlock, raw json.RawMessage) {
@@ -745,6 +677,10 @@ func unquoteAgyArgs(raw json.RawMessage) json.RawMessage {
 // their text happens to look numeric or boolean (e.g. a Recipient ID or Path).
 var agyStringKeys = map[string]bool{
 	"CommandLine": true, "command": true, "Command": true,
+	"Input": true, "input": true,
+	"Url": true, "url": true,
+	"NotebookPath": true, "notebook_path": true,
+	"Description": true, "description": true,
 	"Path": true, "AbsolutePath": true, "TargetFile": true, "file_path": true, "path": true,
 	"Prompt": true, "prompt": true, "Message": true, "message": true,
 	"Recipient": true, "recipient": true, "to": true,

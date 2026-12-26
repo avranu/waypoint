@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -330,5 +331,118 @@ func TestAntigravityACPProseGenericToolResultsAndCompactArgs(t *testing.T) {
 	if len(results) != 1 || results[0].ToolUseID != "agy-step-1-tc-0" || results[0].ExitCode == nil || *results[0].ExitCode != 130 ||
 		results[0].IsError == nil || !*results[0].IsError || results[0].Interrupted == nil || !*results[0].Interrupted || len(results[0].Media) == 0 {
 		t.Fatalf("GENERIC tool result = %+v", results)
+	}
+
+	// Verify Input, Url, NotebookPath, Description stay strings in compact args.
+	unq := unquoteAgyArgs(json.RawMessage(`{"Input":"12345","Url":"true","NotebookPath":"42","Description":"false","WaitMsBeforeAsync":"500"}`))
+	var m map[string]any
+	if err := json.Unmarshal(unq, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"Input", "Url", "NotebookPath", "Description"} {
+		if _, ok := m[k].(string); !ok {
+			t.Fatalf("agyStringKeys key %q coerced to %T (%v)", k, m[k], m[k])
+		}
+	}
+	if _, ok := m["WaitMsBeforeAsync"].(float64); !ok {
+		t.Fatalf("WaitMsBeforeAsync should decode to number, got %T (%v)", m["WaitMsBeforeAsync"], m["WaitMsBeforeAsync"])
+	}
+}
+
+func TestCodexRawInputValidityExitCodeHeaderAndBoolSubagent(t *testing.T) {
+	input := strings.Join([]string{
+		// source.subagent == false must NOT mark the session as a subagent.
+		`{"type":"session_meta","timestamp":"2026-12-25T10:00:00Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566778899","source":{"subagent":false}}}`,
+		// custom_tool_call with raw non-JSON apply_patch text must yield valid JSON RawInput.
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:01Z","payload":{"type":"custom_tool_call","call_id":"call_patch","name":"apply_patch","input":"*** Begin Patch\n*** Update File: a.go\n@@\n-old\n+new\n*** End Patch"}}`,
+		// Tool output whose stdout contains "Exit code: 1" in a diff must NOT forge an error.
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:02Z","payload":{"type":"function_call_output","call_id":"call_diff","output":"diff --git a/test.go b/test.go\nExit code: 1\n"}}`,
+		// Real Codex multi-line preamble header before Output: MUST extract exit code 2.
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:03Z","payload":{"type":"function_call_output","call_id":"call_fail","output":"Chunk ID: c1\nWall time: 0.1 seconds\nProcess exited with code 2\nOutput:\nok"}}`,
+	}, "\n") + "\n"
+
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "codex/main.jsonl", Kind: "codex", RawSession: "codex-019d792c-3d21-7a91-b3c1-445566778899"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var sawMeta, sawPatch, sawDiff, sawFail bool
+	for _, b := range blocks {
+		if _, merr := json.Marshal(b); merr != nil {
+			t.Fatalf("json.Marshal(block %s) failed (invalid json.RawMessage): %v", b.UID, merr)
+		}
+		switch b.Kind {
+		case BlockSessionMeta:
+			sawMeta = true
+			if b.Meta.IsSubagent {
+				t.Fatalf("source.subagent=false misclassified as subagent: %+v", b.Meta)
+			}
+		case BlockToolUse:
+			sawPatch = true
+			if !json.Valid(b.Tool.RawInput) {
+				t.Fatalf("custom_tool_call RawInput is not valid JSON: %q", b.Tool.RawInput)
+			}
+			if b.Tool.Name != "Edit" || len(b.Tool.FilePaths) != 1 || b.Tool.FilePaths[0] != "a.go" {
+				t.Fatalf("apply_patch normalization = %+v", b.Tool)
+			}
+		case BlockToolResult:
+			switch b.Result.ToolUseID {
+			case "call_diff":
+				sawDiff = true
+				if b.Result.ExitCode != nil || (b.Result.IsError != nil && *b.Result.IsError) {
+					t.Fatalf("stdout diff forged exit code / error: %+v", b.Result)
+				}
+			case "call_fail":
+				sawFail = true
+				if b.Result.ExitCode == nil || *b.Result.ExitCode != 2 || b.Result.IsError == nil || !*b.Result.IsError {
+					t.Fatalf("real Codex header exit code not parsed: %+v", b.Result)
+				}
+			}
+		}
+	}
+	if !sawMeta || !sawPatch || !sawDiff || !sawFail {
+		t.Fatalf("missing blocks: meta=%v patch=%v diff=%v fail=%v", sawMeta, sawPatch, sawDiff, sawFail)
+	}
+}
+
+func TestOpenCodeV2IdleSyntheticAndUndecodedMessageAndUnknownHarness(t *testing.T) {
+	ocInput := strings.Join([]string{
+		`{"type":"opencode_session_init","id":"ses_sys","directory":"/repo","version":"2.6.7"}`,
+		`{"type":"opencode_message","id":"m_bad","session_id":"ses_sys","role":"assistant","time_created":1766656800000,"data":"not-an-object"}`,
+		`{"type":"opencode_message","id":"m_idle","session_id":"ses_sys","role":"idle","time_created":1766656801000,"data":{"error":{"type":"rate_limit","message":"quota exceeded"}}}`,
+		`{"type":"opencode_message","id":"m_syn","session_id":"ses_sys","role":"synthetic","time_created":1766656802000,"data":{"text":"<background-result>build green</background-result>"}}`,
+	}, "\n") + "\n"
+
+	blocks, st, err := DecodeAll(strings.NewReader(ocInput), Options{File: "opencode/session.jsonl", Kind: "opencode", RawSession: "opencode-ses_sys"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	if st.Ignored["undecoded/opencode_message"] != 1 {
+		t.Fatalf("expected undecoded/opencode_message=1, got %+v", st.Ignored)
+	}
+	var sawIdle, sawSyn bool
+	for _, b := range blocks {
+		if b.Role == RoleUser {
+			t.Fatalf("idle/synthetic must NEVER emit as RoleUser: %+v", b)
+		}
+		if b.Kind == BlockSystem && b.System != nil {
+			if b.System.Subtype == "idle" && b.System.Level == "error" && b.Text == "quota exceeded" {
+				sawIdle = true
+			}
+			if b.System.Subtype == "synthetic" && strings.Contains(b.Text, "<background-result>") {
+				sawSyn = true
+			}
+		}
+	}
+	if !sawIdle || !sawSyn {
+		t.Fatalf("expected idle error and synthetic BlockSystem: idle=%v syn=%v blocks=%+v", sawIdle, sawSyn, blocks)
+	}
+
+	// Unknown harness must NOT silently default to Claude.
+	unkBlocks, unkSt, err := DecodeAll(strings.NewReader(`{"type":"mystery_event","payload":1}`+"\n"), Options{Harness: "mystery-cli"})
+	if err != nil {
+		t.Fatalf("DecodeAll(unknown): %v", err)
+	}
+	if len(unkBlocks) != 0 || unkSt.Harness != "mystery-cli" || unkSt.Unknown["unsupported_harness/mystery-cli"] != 1 {
+		t.Fatalf("unknown harness fell back to Claude or missed count: blocks=%d st=%+v", len(unkBlocks), unkSt)
 	}
 }

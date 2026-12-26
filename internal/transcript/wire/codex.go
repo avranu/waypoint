@@ -79,7 +79,7 @@ type codexPayload struct {
 	} `json:"info"`
 }
 
-var codexExitRE = lazyre.New(`(?m)^(?:Exit code:?|Process exited with code)\s+(-?\d+)\b`)
+var codexExitRE = lazyre.New(`^(?:Exit code:?|Process exited with code)\s+(-?\d+)\b`)
 
 func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 	var env codexEnvelope
@@ -294,7 +294,15 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 
 		case "function_call", "custom_tool_call":
 			callID := firstNonEmpty(pl.CallID, pl.ID, fmt.Sprintf("codex-tc-%d", seq))
-			rawArgs := json.RawMessage(firstNonEmpty(pl.Arguments, pl.Input))
+			rawStr := strings.TrimSpace(firstNonEmpty(pl.Arguments, pl.Input))
+			var rawArgs json.RawMessage
+			if rawStr != "" {
+				if json.Valid([]byte(rawStr)) {
+					rawArgs = json.RawMessage(rawStr)
+				} else if wrapped, err := json.Marshal(map[string]string{"input": rawStr}); err == nil {
+					rawArgs = wrapped
+				}
+			}
 			return emit(Block{
 				Kind:      BlockToolUse,
 				Harness:   HarnessCodex,
@@ -401,14 +409,23 @@ func detectCodexSubagent(sm *codexSessionMeta) (isSub bool, parent, source strin
 	var srcObj map[string]any
 	if json.Unmarshal(rawSrc, &srcObj) == nil {
 		if sub, ok := srcObj["subagent"]; ok && sub != nil {
-			var p string
-			if subMap, ok := sub.(map[string]any); ok {
-				p = firstNonEmpty(strField(subMap, "parent_thread_id"), strField(subMap, "parent_session_id"), strField(subMap, "parent_id"))
-				if ts, ok := subMap["thread_spawn"].(map[string]any); ok && p == "" {
+			switch v := sub.(type) {
+			case bool:
+				if v {
+					return true, "", "codex_session_meta"
+				}
+			case string:
+				s := strings.TrimSpace(v)
+				if s != "" && !strings.EqualFold(s, "false") && !strings.EqualFold(s, "none") {
+					return true, "", "codex_session_meta"
+				}
+			case map[string]any:
+				p := firstNonEmpty(strField(v, "parent_thread_id"), strField(v, "parent_session_id"), strField(v, "parent_id"))
+				if ts, ok := v["thread_spawn"].(map[string]any); ok && p == "" {
 					p = firstNonEmpty(strField(ts, "parent_thread_id"), strField(ts, "parent_session_id"))
 				}
+				return true, p, "codex_session_meta"
 			}
-			return true, p, "codex_session_meta"
 		}
 	}
 	return false, "", ""
@@ -452,10 +469,54 @@ func parseCodexOutputExit(out string) (code int64, body string, ok bool) {
 			return *js.Metadata.ExitCode, js.Output, true
 		}
 	}
+	// Check anchored start of output first (e.g. "Exit code: 1\n...").
 	if m := codexExitRE.FindStringSubmatch(trimmed); len(m) == 2 {
 		if c, err := strconv.ParseInt(m[1], 10, 64); err == nil {
 			return c, out, true
 		}
 	}
+	// For Codex's multi-line header preamble ("Chunk ID: ...\nWall time: ...\n
+	// Process exited with code N\nOutput:\n..."), ONLY inspect lines before
+	// "\nOutput:" when every preamble line is a known Codex header line —
+	// never scan command stdout/diffs for "Exit code: 1".
+	if header, _, hasOut := strings.Cut(trimmed, "\nOutput:"); hasOut {
+		lines := strings.Split(header, "\n")
+		var foundCode *int64
+		for _, rawLine := range lines {
+			line := strings.TrimSpace(rawLine)
+			if line == "" {
+				continue
+			}
+			if !isCodexOutputHeaderLine(line) {
+				return 0, out, false
+			}
+			if foundCode == nil {
+				if m := codexExitRE.FindStringSubmatch(line); len(m) == 2 {
+					if c, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+						foundCode = &c
+					}
+				}
+			}
+		}
+		if foundCode != nil {
+			return *foundCode, out, true
+		}
+	}
 	return 0, out, false
+}
+
+func isCodexOutputHeaderLine(line string) bool {
+	for _, pref := range []string{
+		"Chunk ID:",
+		"Wall time:",
+		"Exit code",
+		"Process exited with code",
+		"Original token count:",
+		"Total output lines:",
+	} {
+		if strings.HasPrefix(line, pref) {
+			return true
+		}
+	}
+	return false
 }
