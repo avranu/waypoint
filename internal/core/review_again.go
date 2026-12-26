@@ -2719,7 +2719,7 @@ func (s *Service) prVerifiedPostCheck(ctx context.Context, prID, roundID int64) 
 		if slices.ContainsFunc(st.preFixSHAs, func(pre string) bool { return kernel.SameSHA(vSHA, pre) }) {
 			continue
 		}
-		ok, err := s.verifierRejectedFindingsQualify(ctx, pr.ID, c.id)
+		ok, err := s.verifierRejectedFindingsQualify(ctx, c.id)
 		if err != nil {
 			return false, err
 		}

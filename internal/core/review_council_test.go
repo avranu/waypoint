@@ -77,7 +77,8 @@ func TestMultiModelCouncilFamiliesAndIsolation(t *testing.T) {
 	if primaryTargetFam != "grok" {
 		t.Fatalf("expected primary to claim first gateway-capable non-author family grok, got %q", primaryTargetFam)
 	}
-	rows, err := a.s.db.R.Query(`SELECT id, request_key, target_family, status FROM code_audits WHERE request_key LIKE ? ORDER BY id`, roundFamilyPrefix(roundID))
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := a.s.db.R.Query(`SELECT id, request_key, target_family, status FROM code_audits WHERE request_key >= ? AND request_key < ? ORDER BY id`, famLo, famHi)
 	if err != nil {
 		t.Fatal(err)
 	}

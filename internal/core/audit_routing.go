@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -179,7 +181,7 @@ const reviewRoundKeyMatchSQL = "(a.id = w.audit_id" +
 	" OR a.request_key = printf('" + reviewAuditKey + "', w.id)" +
 	" OR a.request_key = printf('" + reviewOtherAuditKey + "', w.id)" +
 	" OR a.request_key = printf('" + reviewerAuditKey + "', w.id)" +
-	" OR a.request_key LIKE printf('" + reviewAuditKey + ":family:%%', w.id))"
+	" OR (a.request_key >= printf('" + reviewAuditKey + ":family:', w.id) AND a.request_key < printf('" + reviewAuditKey + ":family;', w.id)))"
 
 func (s *Service) auditIssueID(ctx context.Context, a *CodeAudit) int64 {
 	if a == nil {
@@ -682,8 +684,11 @@ func (s *Service) hasOnlineAuditRunnerForModel(ctx context.Context, ownerID int6
 		return true
 	}
 	needs := jobNeeds{kind: JobAudit, cli: m.CLI}
-	if m.CLI == GatewayCLI {
+	switch {
+	case m.CLI == GatewayCLI:
 		needs = jobNeeds{kind: JobAudit, feature: FeatureGatewayAudit}
+	case m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model):
+		needs.feature = FeatureOpenLLMs
 	}
 	return slices.ContainsFunc(all, func(r *Runner) bool {
 		return r.Online && runnerCanTake(r, needs)
