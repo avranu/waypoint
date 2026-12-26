@@ -497,10 +497,22 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 
 	if callErr != nil {
 		var waitErr *aiWaitError
-		if errors.As(callErr, &waitErr) {
+		var le *llmError
+		freeBarWait := errors.As(callErr, &le) && le.noModelAtBar() && le.retryAfter > 0 && le.retryAfter <= maxGatewayWait
+		if errors.As(callErr, &waitErr) || freeBarWait {
 			// Quota/busy wait is not a failed try (ai_budget.go, audit #4907.2):
 			// revert to pending without burning attempts so the sweep retries
-			// once the park lifts.
+			// once the park lifts. For a free-only no_model_at_bar with
+			// Retry-After (which skips global askPark in runChainAt to avoid
+			// blocking paid-allowed reviews), record a task-scoped floorMiss
+			// park so requestReviewAIWait backs off cleanly without poisoning
+			// review,free or normalWaits (WP-2870).
+			if freeBarWait {
+				wait := min(le.retryAfter, maxBusyWait)
+				if gwID := s.gatewayID(ctx); gwID != 0 {
+					s.park(gwID, "free-bar:"+requestReviewAITask, "", requestReviewAITask, s.now().Add(wait), true)
+				}
+			}
 			if rerr := s.reqReviews.RequeueWait(ctx, requestID); rerr != nil {
 				s.log.WarnContext(ctx, "request review: requeue on wait", "request", requestID, "err", rerr)
 			}
