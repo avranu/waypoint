@@ -517,3 +517,101 @@ func gatewayBase(base string) string {
 	}
 	return base
 }
+
+type gatewayExcludeKey struct{}
+
+// withGatewayExclude asks the gateway to leave models out of the requests made
+// with ctx (its exclude field): the reviewer's models for the
+// verifier, the first reviewer's for a second one. Other providers never
+// see it.
+func withGatewayExclude(ctx context.Context, models []string) context.Context {
+	var pats []string
+	for _, m := range models {
+		for _, p := range excludePatterns(m) {
+			if !slices.Contains(pats, p) {
+				pats = append(pats, p)
+			}
+		}
+	}
+	if len(pats) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
+}
+
+func withoutGatewayExclude(ctx context.Context) context.Context {
+	if gatewayExcludeOf(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, []string(nil))
+}
+
+// withGatewayExcludeExact appends exact model IDs to ctx's gateway exclude list
+// without widening them to wildcard weight patterns: one provider's serving of
+// a model may fail (e.g. bad_output on a subscription backend) while another
+// provider serving the same weights succeeds (WP-2243).
+func withGatewayExcludeExact(ctx context.Context, models []string) context.Context {
+	pats := slices.Clone(gatewayExcludeOf(ctx))
+	for _, m := range models {
+		m = strings.TrimSpace(m)
+		if m != "" && !slices.Contains(pats, m) {
+			pats = append(pats, m)
+		}
+	}
+	if len(pats) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
+}
+
+// mergeGatewayExclude appends extra patterns (expanded via excludePatterns)
+// onto any exclude list already on ctx without mutating caller slices or
+// widening caller-supplied exact entries.
+func mergeGatewayExclude(ctx context.Context, extra []string) context.Context {
+	if len(extra) == 0 {
+		return ctx
+	}
+	existing := gatewayExcludeOf(ctx)
+	if len(existing) == 0 {
+		return withGatewayExclude(ctx, extra)
+	}
+	pats := make([]string, len(existing), len(existing)+len(extra)*2)
+	copy(pats, existing)
+	for _, m := range extra {
+		for _, p := range excludePatterns(m) {
+			if !slices.Contains(pats, p) {
+				pats = append(pats, p)
+			}
+		}
+	}
+	if len(pats) == len(existing) {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
+}
+
+func gatewayExcludeOf(ctx context.Context) []string {
+	p, _ := ctx.Value(gatewayExcludeKey{}).([]string)
+	return p
+}
+
+// maxExcludes is the most patterns the gateway takes in one request.
+const maxExcludes = 32
+
+// excludePatterns are the gateway patterns for a served model: itself, and
+// the same weights on any provider ("*/gpt-oss-120b"; the gateway's * also
+// crosses "/").
+func excludePatterns(model string) []string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil
+	}
+	last := model
+	if n := strings.LastIndex(model, "/"); n >= 0 {
+		last = model[n+1:]
+	}
+	if last == "" || strings.ContainsAny(last, "*?[") {
+		return []string{model}
+	}
+	return []string{model, "*/" + last}
+}

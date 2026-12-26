@@ -204,7 +204,7 @@ func (c *httpLLM) send(ctx context.Context, p *AIProvider, method, path string, 
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		errType, errCode, hasEnv := gatewayErrorFields(string(eb))
-		le := &llmError{status: resp.StatusCode, body: excerpt(string(eb), 300), errType: errType, errCode: errCode, hasEnvelope: hasEnv}
+		le := &llmError{status: resp.StatusCode, body: excerpt(string(eb), 300), errType: errType, errCode: errCode, hasEnvelope: hasEnv, served: resp.Header.Get(servedModelHeader)}
 		wait, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if ok {
 			le.retryAfter = wait
@@ -253,6 +253,7 @@ type llmError struct {
 	errType     string
 	errCode     string
 	hasEnvelope bool
+	served      string
 }
 
 // envelope returns the gateway error type and code parsed before body
@@ -617,6 +618,10 @@ func (c *httpLLM) openaiComplete(ctx context.Context, p *AIProvider, model strin
 func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string]any) (string, string, error) {
 	resp, err := c.send(ctx, p, http.MethodPost, "/chat/completions", body, "text/event-stream, application/json")
 	if err != nil {
+		var le *llmError
+		if errors.As(err, &le) && le.served != "" && !le.noModelAtBar() && le.status != http.StatusBadRequest {
+			return "", le.served, err
+		}
 		return "", "", err
 	}
 	defer resp.Body.Close()
@@ -637,7 +642,7 @@ func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string
 			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&res); err != nil {
-			return "", "", err
+			return "", served, err
 		}
 		usageSinkOf(ctx).addTokens(res.Usage.counts())
 		if served == "" {

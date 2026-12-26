@@ -165,7 +165,6 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 	useRespFormat := true
 	plainJSON := false
 	totalChars := 0
-	var lastServed string
 
 	for turn := 0; turn <= maxToolTurns; turn++ {
 		allowTools := turn < maxToolTurns && totalChars < maxTotalToolChars
@@ -176,9 +175,6 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			})
 		}
 		text, calls, served, err := c.openaiChatTools(ctx, p, buildBody(allowTools, useRespFormat, plainJSON, useStreamOpts))
-		if served != "" {
-			lastServed = served
-		}
 		droppedOpts := false
 		for retry := 0; retry < 2; retry++ {
 			var le *llmError
@@ -201,9 +197,6 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 				continue
 			}
 			text, calls, served, err = c.openaiChatTools(ctx, p, buildBody(allowTools, useRespFormat, plainJSON, useStreamOpts))
-			if served != "" {
-				lastServed = served
-			}
 		}
 		if droppedOpts && err == nil {
 			c.noStreamUsage.Store(usageCacheKey, true)
@@ -216,14 +209,18 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			return c.openaiComplete(ctx, p, model, fallbacks, fallbackSys, prompt, schema)
 		}
 		if err != nil {
-			return nil, lastServed, err
+			// Attribute the failure only to this turn's served model (never an
+			// earlier turn's model), because each turn routes the gateway model
+			// independently and an unattributed turn 1+ failure must not blame
+			// or cool turn 0's healthy model.
+			return nil, served, err
 		}
 		if len(calls) == 0 || !allowTools {
 			if strings.TrimSpace(text) == "" {
-				return nil, lastServed, errors.New("the model gave no answer")
+				return nil, served, errors.New("the model gave no answer")
 			}
 			raw, err := extractAnswerJSON(ctx, text)
-			return raw, lastServed, err
+			return raw, served, err
 		}
 
 		// Record assistant turn with its tool_calls and execute each read-only call.
@@ -281,7 +278,7 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			})
 		}
 	}
-	return nil, lastServed, errors.New("the model gave no final answer")
+	return nil, "", errors.New("the model gave no final answer")
 }
 
 // openaiChatTools sends one chat completion and returns both text content and
@@ -289,6 +286,10 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 func (c *httpLLM) openaiChatTools(ctx context.Context, p *AIProvider, body map[string]any) (string, []openaiToolCall, string, error) {
 	resp, err := c.send(ctx, p, http.MethodPost, "/chat/completions", body, "text/event-stream, application/json")
 	if err != nil {
+		var le *llmError
+		if errors.As(err, &le) && le.served != "" && !le.noModelAtBar() && le.status != http.StatusBadRequest {
+			return "", nil, le.served, err
+		}
 		return "", nil, "", err
 	}
 	defer resp.Body.Close()
@@ -316,7 +317,7 @@ func (c *httpLLM) openaiChatTools(ctx context.Context, p *AIProvider, body map[s
 			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&res); err != nil {
-			return "", nil, "", err
+			return "", nil, served, err
 		}
 		usageSinkOf(ctx).addTokens(res.Usage.counts())
 		if served == "" {
@@ -391,7 +392,11 @@ func (c *httpLLM) openaiChatTools(ctx context.Context, p *AIProvider, body map[s
 			if name == "" {
 				name = "error"
 			}
-			return "", nil, served, &modelError{name: name, msg: excerpt(chunk.Error.Message, 300)}
+			var code string
+			if chunk.Error.Code != nil {
+				code = strings.TrimSpace(fmt.Sprint(chunk.Error.Code))
+			}
+			return "", nil, served, &modelError{name: name, code: code, msg: excerpt(chunk.Error.Message, 300)}
 		}
 		if served == "" {
 			served = chunk.Model

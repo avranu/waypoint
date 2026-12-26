@@ -195,8 +195,10 @@ func TestNonReviewCallersSendNoMinimum(t *testing.T) {
 	seen("prep", n)
 }
 
-// A review run whose every reviewer gets no_model_at_bar ends at once, counts
-// toward the reviews-down streak, and says why.
+// A review run whose every reviewer gets no_model_at_bar retries up to
+// botMaxAttempts (since OpenLLMs returns no_model_at_bar when models above the
+// bar are temporarily cooling down, WP-2889), then ends failed, counts toward
+// the reviews-down streak, and says why.
 func TestReviewRunAtNoModelAtBarCountsTowardReviewsDown(t *testing.T) {
 	pe := newPREnv(t, "forgejo")
 	g := &fakeGateway{answer: oneFinding, noBar: 1000}
@@ -220,9 +222,17 @@ func TestReviewRunAtNoModelAtBarCountsTowardReviewsDown(t *testing.T) {
 		g.bodies, g.ids = nil, nil
 		g.mu.Unlock()
 		pe.pullHook("opened", ForgePR{Number: 20 + n, Title: "Fix", Author: "sam", HeadRef: fmt.Sprintf("fix%d", n), HeadSHA: fmt.Sprintf("aaaaaa%d1111", n), State: "open"})
-		done := pe.drain()
-		if len(done) != 1 || done[0].Status != "failed" {
-			t.Fatalf("run %d: %+v", n, done)
+		first := pe.drain()
+		if len(first) != 1 || first[0].Status != "queued" || first[0].Attempts != 1 {
+			t.Fatalf("run %d attempt 1: %+v, want queued retry", n, first)
+		}
+		var done []*BotRun
+		for i := 1; i < botMaxAttempts; i++ {
+			pe.setClock(pe.clockNow().Add(botRetryAfter*botMaxAttempts + time.Second))
+			done = pe.drain()
+		}
+		if len(done) != 1 || done[0].Status != "failed" || done[0].Attempts != botMaxAttempts {
+			t.Fatalf("run %d after %d attempts: %+v", n, botMaxAttempts, done)
 		}
 		run := done[0]
 		if !strings.HasPrefix(run.Error, providersDownText) || !strings.Contains(run.Error, reviewFloorBar) || !strings.Contains(run.Error, "no model at the review minimum") {
@@ -231,8 +241,8 @@ func TestReviewRunAtNoModelAtBarCountsTowardReviewsDown(t *testing.T) {
 		g.mu.Lock()
 		reqs := len(g.bodies)
 		g.mu.Unlock()
-		if reqs != 1 {
-			t.Errorf("run %d sent %d requests, want 1", n, reqs)
+		if reqs != botMaxAttempts {
+			t.Errorf("run %d sent %d requests, want %d", n, reqs, botMaxAttempts)
 		}
 		pe.s.Wait()
 		if n < reviewsDownAfter && notices() != 0 {
@@ -247,7 +257,7 @@ func TestReviewRunAtNoModelAtBarCountsTowardReviewsDown(t *testing.T) {
 		t.Errorf("notice reads %q / %q", title, body)
 	}
 	if runs := pe.runs(); len(runs) != reviewsDownAfter {
-		t.Errorf("%d runs, want %d (none requeued)", len(runs), reviewsDownAfter)
+		t.Errorf("%d runs, want %d (retried in place)", len(runs), reviewsDownAfter)
 	}
 }
 
