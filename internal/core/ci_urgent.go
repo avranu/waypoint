@@ -93,6 +93,11 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 		if d == nil || d.ref.forge == nil || !urgentForge[d.ref.forge.ID] {
 			continue
 		}
+		// If ActionRuns failed (or the forge had no token), d.jobs is nil and
+		// d.active is incomplete; keep the last complete gauge reading.
+		if d.err != nil && d.jobs == nil {
+			return
+		}
 		fid := d.ref.forge.ID
 		for _, run := range d.active {
 			ref := CIRef{ForgeID: fid, Repo: d.ref.repo, Ref: run.PrettyRef, Event: run.Event, SHA: run.CommitSHA,
@@ -103,7 +108,11 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 			if !ciRefWantsUrgent(ref) {
 				continue
 			}
-			jobs := d.jobs[run.ID]
+			jobs, ok := d.jobs[run.ID]
+			if !ok {
+				// ActionJobs failed for this urgent run; keep the last complete gauge.
+				return
+			}
 			if runTerminalFailed(jobs) {
 				continue
 			}

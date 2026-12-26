@@ -504,6 +504,7 @@ func (s *Service) lineFrontFacts(ctx context.Context, ls *lineState, p *PullRequ
 	passed := p.ciSHA == p.HeadSHA && p.CIState == CIPassed
 	e.FullPassed = len(reasons) == 0 && passed
 	e.FullRunning = !e.FullPassed && p.CIState != CIFailed
+	e.FullUrgent = e.FullRunning && p.urgent()
 }
 
 // lineFallbackUntil: when the base's candidates ended without a run or a
