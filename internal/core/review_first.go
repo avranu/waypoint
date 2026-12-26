@@ -1595,12 +1595,15 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 		return nil
 	})
 	if err == nil {
-		cancelled := int64(0)
-		for _, rid := range []int64{replace, finishSettled, supersede} {
-			if rid != 0 && rid != cancelled {
-				s.cancelRoundAudits(ctx, rid)
-				cancelled = rid
+		var cancelled [3]int64
+		n := 0
+		for _, rid := range [3]int64{replace, finishSettled, supersede} {
+			if rid == 0 || slices.Contains(cancelled[:n], rid) {
+				continue
 			}
+			cancelled[n] = rid
+			n++
+			s.cancelRoundAudits(ctx, rid)
 		}
 	}
 	return err
