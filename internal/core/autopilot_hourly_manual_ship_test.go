@@ -466,7 +466,7 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		}
 	})
 
-	t.Run("migration 0414 backfill and legacy Go fallback classify pre-0414 live steps accurately", func(t *testing.T) {
+	t.Run("migration 0414 backfill sets owned=1 on untouched autopilot steps and owned=0 on taken-over or manual steps", func(t *testing.T) {
 		raw, err := os.ReadFile("../db/migrations/0414_autopilot_step_owned.sql")
 		if err != nil {
 			t.Fatal(err)
@@ -477,91 +477,59 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		}
 		backfillSQL := string(raw)[idx:]
 
-		// Case A: autopilot-owned session receives harness wakeup, withheld
-		// non-human prompt, and pre-fix withheld Waypoint-typed prompt before
-		// shipping, then a human asks a question AFTER step creation. Backfill
-		// leaves owned=NULL so Go's autopilotOwnedAtStepCreation classifies the
-		// pre-step events accurately and keeps the hourly runaway pause active.
+		// Case A: untouched pre-0414 autopilot step is backfilled to owned=1 and
+		// stays paused by MaxHourlyUSD even if a human asks a question after deploy.
 		a, _, _ := firstEnv(t)
 		a.autopilotStarted(a.session)
-		a.setClock(a.clockNow().Add(time.Second))
-		a.prompt("<task-notification>background task finished</task-notification>")
-		a.setClock(a.clockNow().Add(time.Second))
-		if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
-			Machine: "box", SessionID: a.cli, Event: "UserPromptSubmit", Prompt: "", PromptWithheld: true, NonHumanPrompt: true, At: a.clockNow().UnixMilli(),
-		}}); err != nil {
-			t.Fatal(err)
-		}
-		a.setClock(a.clockNow().Add(time.Second))
-		// Pre-fix withheld Waypoint-typed prompt: typed_kind='' in session_events,
-		// matching consumed Waypoint-alone row in typed_prompts.
-		wpPromptAt := a.clockNow().UnixMilli()
-		a.exec(`INSERT INTO session_events(session_id, kind, detail, typed_kind, data, created_at) VALUES (?,?,?,?,?,?)`,
-			a.session, "prompt", PromptWithheldLine, "", `{"withheld":true}`, wpPromptAt)
-		a.exec(`INSERT INTO typed_prompts(session_id, user_id, hash, kind, created_at, expires_at, consumed_at, consumed_key) VALUES (?,?,?,?,?,?,?,?)`,
-			a.session, a.admin.User.ID, "sum-review", TypedReview, wpPromptAt-1000, wpPromptAt+60_000, wpPromptAt, "k-withheld")
-		a.setClock(a.clockNow().Add(time.Second))
 		seedClaudeOverHourly(a)
-		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Pre-0414 non-human pre-step prompts", Agent: "claude"})
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Pre-0414 untouched autopilot step", Agent: "claude"})
 		if _, err := a.s.AgentTake(a.ctx, a.ag, task.Key, ""); err != nil {
 			t.Fatal(err)
 		}
 		if res, err := a.shipStarted(task.Key, ShipAuto); err != nil || res.Held == "" {
 			t.Fatalf("shipStarted = %+v, %v", res, err)
 		}
-		a.setClock(a.clockNow().Add(time.Second))
-		a.prompt("question after step creation")
 		a.exec(`UPDATE autopilot_steps SET owned = NULL WHERE session_id = ?`, a.session)
 		a.exec(backfillSQL)
-		if st := a.step(); st.owned.Valid {
-			t.Fatalf("expected 0414 backfill to leave owned=NULL for typed_at>=created_at, got %+v", st.owned)
+		if st := a.step(); !st.owned.Valid || st.owned.Int64 != 1 {
+			t.Fatalf("expected 0414 backfill owned=1 for untouched autopilot step, got %+v", st.owned)
 		}
+		a.setClock(a.clockNow().Add(time.Second))
+		a.prompt("question after migration")
 		a.tick(61 * time.Second)
 		if ra, _ := a.roundAuditRow(a.newestRoundID()); ra.id != 0 {
-			t.Fatalf("pre-0414 autopilot step with non-human pre-step prompts bypassed hourly pause: %+v", ra)
+			t.Fatalf("backfilled untouched autopilot step bypassed hourly pause after post-migration prompt: %+v", ra)
 		}
 
-		// Case B: autopilot-owned session receives a Waypoint-relayed human prompt
-		// (typed_kind='message', TypedCarriesPerson) BEFORE step creation, then
-		// another human prompt AFTER step creation. Backfill leaves owned=NULL and
-		// Go's autopilotOwnedAtStepCreation treats the pre-step 'message' prompt as
-		// a human takeover, so the hourly limit does not pause the review.
+		// Case B: pre-0414 step whose session was taken over (via /keep or prompt)
+		// is backfilled to owned=0 and not paused by MaxHourlyUSD.
 		b, _, _ := firstEnv(t)
 		b.autopilotStarted(b.session)
 		b.setClock(b.clockNow().Add(time.Second))
-		msgAt := b.clockNow().UnixMilli()
-		b.exec(`INSERT INTO session_events(session_id, kind, detail, typed_kind, data, created_at) VALUES (?,?,?,?,?,?)`,
-			b.session, "prompt", "please handle this directly", TypedMessage, `{}`, msgAt)
-		b.exec(`UPDATE agent_sessions SET typed_at = ? WHERE id = ?`, msgAt, b.session)
+		b.prompt("taking over before ship")
 		b.setClock(b.clockNow().Add(time.Second))
 		seedClaudeOverHourly(b)
-		taskB := b.issue(b.admin, IssueInput{Project: b.p.Key, Title: "Pre-0414 relayed human takeover", Agent: "claude"})
+		taskB := b.issue(b.admin, IssueInput{Project: b.p.Key, Title: "Pre-0414 taken-over step", Agent: "claude"})
 		if _, err := b.s.AgentTake(b.ctx, b.ag, taskB.Key, ""); err != nil {
 			t.Fatal(err)
 		}
 		if res, err := b.ship(taskB.Key, ShipAuto); err != nil || res.Held == "" {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
-		b.setClock(b.clockNow().Add(time.Second))
-		b.prompt("follow-up after step creation")
 		b.exec(`UPDATE autopilot_steps SET owned = NULL WHERE session_id = ?`, b.session)
 		b.exec(backfillSQL)
-		if st := b.step(); st.owned.Valid {
-			t.Fatalf("expected 0414 backfill to leave owned=NULL for typed_at>=created_at, got %+v", st.owned)
+		if st := b.step(); !st.owned.Valid || st.owned.Int64 != 0 {
+			t.Fatalf("expected 0414 backfill owned=0 for taken-over step, got %+v", st.owned)
 		}
-		b.tick(61 * time.Second)
+		b.tick(time.Second)
 		if ra, _ := b.roundAuditRow(b.newestRoundID()); ra.id == 0 {
-			t.Fatalf("pre-0414 step taken over via typed_kind='message' was still paused by hourly limit: %+v", b.step())
+			t.Fatalf("backfilled taken-over step was still paused by hourly limit: %+v", b.step())
 		}
 
-		// Case C: pre-0414 live step taken over before step creation with no later
-		// prompt (typed_at < created_at) is backfilled directly to owned=0.
+		// Case C: manual session live step (no born.next_session) is backfilled to owned=0.
 		c, _, _ := firstEnv(t)
-		c.autopilotStarted(c.session)
-		c.setClock(c.clockNow().Add(time.Second))
-		c.prompt("taking over before ship")
-		c.setClock(c.clockNow().Add(time.Second))
-		taskC := c.issue(c.admin, IssueInput{Project: c.p.Key, Title: "Pre-0414 unambiguous pre-takeover", Agent: "claude"})
+		c.personsOwn()
+		taskC := c.issue(c.admin, IssueInput{Project: c.p.Key, Title: "Pre-0414 manual step", Agent: "claude"})
 		if _, err := c.s.AgentTake(c.ctx, c.ag, taskC.Key, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -571,7 +539,7 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		c.exec(`UPDATE autopilot_steps SET owned = NULL WHERE session_id = ?`, c.session)
 		c.exec(backfillSQL)
 		if st := c.step(); !st.owned.Valid || st.owned.Int64 != 0 {
-			t.Fatalf("expected 0414 backfill owned=0 for typed_at<created_at, got %+v", st.owned)
+			t.Fatalf("expected 0414 backfill owned=0 for manual step, got %+v", st.owned)
 		}
 	})
 }

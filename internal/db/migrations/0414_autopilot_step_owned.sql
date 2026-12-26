@@ -4,14 +4,12 @@
 -- stay exempt even if the person types again later (WP-2850, audit #6214.1).
 ALTER TABLE autopilot_steps ADD COLUMN owned INTEGER;
 
--- Backfill live steps present at migration time whose ownership at step
--- creation is unambiguous from columns alone:
---   * owned = 1: born from autopilot and untouched since next_session_at
---   * owned = 0: manual session, or latest human typed_at precedes created_at
--- Live steps where born.next_session is set and typed_at >= created_at stay
--- NULL so Go's autopilotOwnedAtStepCreation can classify pre-step prompt
--- events with the exact ownPrompt / non_human / typed_prompts rules instead
--- of approximating them in SQL (WP-2850, audit #6412.1).
+-- Backfill live steps present at migration time from live autopilotOwns so
+-- pre-0414 untouched autopilot steps get owned=1 and keep it across any
+-- post-deploy human prompts. Pre-0414 schema does not preserve pre-step /keep
+-- or empty-prompt takeovers once typed_at is overwritten, so live autopilotOwns
+-- is the only lossless signal at deploy time; all post-0414 steps snapshot
+-- owned directly in putStep (WP-2850).
 UPDATE autopilot_steps
 SET owned = CASE
     WHEN EXISTS (
@@ -21,16 +19,7 @@ SET owned = CASE
         WHERE born.next_session = autopilot_steps.session_id
           AND (x.typed_at IS NULL OR x.typed_at < born.next_session_at)
     ) THEN 1
-    WHEN NOT EXISTS (
-        SELECT 1
-        FROM autopilot_steps born
-        JOIN agent_sessions x ON x.id = born.next_session
-        WHERE born.next_session = autopilot_steps.session_id
-          AND born.next_session_at IS NOT NULL
-          AND x.typed_at >= born.next_session_at
-          AND x.typed_at >= autopilot_steps.created_at
-    ) THEN 0
-    ELSE NULL
+    ELSE 0
 END
 WHERE session_id IS NOT NULL
   AND state IN ('due', 'waiting', 'starting')
