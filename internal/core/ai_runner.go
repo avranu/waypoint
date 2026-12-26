@@ -125,6 +125,10 @@ func (s *Service) runnerSupportsReviewDiff(ctx context.Context, chain []ChainMod
 		}
 		baseNeeds := jobNeeds{kind: JobReview, cli: cm.CLI}
 		diffNeeds := jobNeeds{kind: JobReview, cli: cm.CLI, feature: FeatureReviewDiff}
+		if cm.CLI == "opencode" && opencode.IsOpenLLMs(cm.Model) {
+			addJobFeature(&baseNeeds.feature, FeatureOpenLLMs)
+			addJobFeature(&diffNeeds.feature, FeatureOpenLLMs)
+		}
 		var hasAny, hasDiff bool
 		for _, r := range runners {
 			if !r.Online || s.runnerDraining(r) {
@@ -712,20 +716,23 @@ func (s *Service) gateThreads(ctx context.Context, projectID int64, threads []Re
 // oldRunnerWhy names a runner that has the CLI but whose wp predates
 // confining a review's CLI to its checkout (or writing review diff files).
 func oldRunnerWhy(runners []*Runner, n jobNeeds) string {
+	wantOpenLLMs := n.cli == "opencode" && slices.Contains(strings.Split(n.feature, ","), FeatureOpenLLMs)
 	bare := jobNeeds{cli: n.cli}
+	if wantOpenLLMs {
+		bare.feature = FeatureOpenLLMs
+	}
 	for _, r := range runners {
 		if runnerCanTake(r, bare) && !slices.Contains(r.Features, FeatureConfine) {
 			return fmt.Sprintf("%s runs an older wp that can't confine a review: it updates itself, or run wp upgrade", r.Name)
 		}
 	}
 	if n.feature != "" {
-		wantOpenLLMs := n.cli == "opencode" && slices.Contains(strings.Split(n.feature, ","), FeatureOpenLLMs)
+		base := jobNeeds{kind: JobReview, cli: n.cli}
+		if wantOpenLLMs {
+			base.feature = FeatureOpenLLMs
+		}
 		for _, r := range runners {
-			canBase := runnerCanTake(r, jobNeeds{kind: JobReview, cli: n.cli})
-			if !canBase && wantOpenLLMs {
-				canBase = runnerCanTake(r, jobNeeds{kind: JobReview, cli: n.cli, feature: FeatureOpenLLMs})
-			}
-			if !canBase {
+			if !runnerCanTake(r, base) {
 				continue
 			}
 			var missing []string

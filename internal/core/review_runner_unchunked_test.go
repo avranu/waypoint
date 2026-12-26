@@ -206,7 +206,7 @@ func TestReviewPROversizedDiffUsesSingleRunnerJobWithCheckoutDiff(t *testing.T) 
 	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
 		Name:     "eshu-opencode",
 		CLIs:     []RunnerCLI{{Name: "opencode"}},
-		Features: []string{FeatureConfine, FeatureReviewDiff},
+		Features: []string{FeatureConfine, FeatureOpenLLMs, FeatureReviewDiff},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -424,7 +424,7 @@ func TestReviewPRMidStreamFallbackReviewsRemainingFilesInOneJob(t *testing.T) {
 	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
 		Name:     "midstream-box",
 		CLIs:     []RunnerCLI{{Name: "opencode"}},
-		Features: []string{FeatureConfine, FeatureReviewDiff},
+		Features: []string{FeatureConfine, FeatureOpenLLMs, FeatureReviewDiff},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -716,6 +716,39 @@ func TestReviewDiffFeatureRequiredAtClaimTime(t *testing.T) {
 	})
 	if _, err := ae.s.EnqueueRunnerJob(ae.ctx, carol, RunnerJobInput{Kind: JobReview, Input: openLLMsRaw}); err == nil || !strings.Contains(err.Error(), FeatureReviewDiff) {
 		t.Fatalf("EnqueueRunnerJob(openllms-only missing review_diff) err = %v, want oldRunnerWhy naming %q", err, FeatureReviewDiff)
+	}
+	// runnerSupportsReviewDiff must include FeatureOpenLLMs for openllms/* models:
+	// a signed-in non-OpenLLMs runner with FeatureReviewDiff must not mask an
+	// OpenLLMs-only runner lacking FeatureReviewDiff, and an OpenLLMs-only runner
+	// (SignedIn: false) with FeatureReviewDiff must be recognized.
+	carolCtx := withRunnerScope(ae.ctx, &runnerScope{owner: carol.User.ID, projectID: ae.p.ID})
+	signedIn := true
+	if _, err := ae.s.RegisterRunner(ae.ctx, carol, RunnerRegistration{
+		Name:     "carol-non-openllms-new",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &signedIn}},
+		Features: []string{FeatureConfine, FeatureReviewDiff},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	openLLMsChain := []ChainModel{{CLI: "opencode", Model: "openllms/free"}}
+	if ae.s.runnerSupportsReviewDiff(carolCtx, openLLMsChain) {
+		t.Fatalf("runnerSupportsReviewDiff returned true when OpenLLMs runner lacks FeatureReviewDiff (masked by non-OpenLLMs runner)")
+	}
+	if _, err := ae.s.RegisterRunner(ae.ctx, carol, RunnerRegistration{
+		Name:     "carol-openllms-new",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &signedOut}},
+		Features: []string{FeatureConfine, FeatureOpenLLMs, FeatureReviewDiff},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !ae.s.runnerSupportsReviewDiff(carolCtx, openLLMsChain) {
+		t.Fatalf("runnerSupportsReviewDiff returned false when OpenLLMs-only (SignedIn: false) runner advertises FeatureReviewDiff")
+	}
+	// oldRunnerWhy names an OpenLLMs-only (SignedIn: false) runner that lacks FeatureConfine.
+	confineWhy := oldRunnerWhy([]*Runner{{Name: "old-openllms", CLIs: []RunnerCLI{{Name: "opencode", SignedIn: &signedOut}}, Features: []string{FeatureOpenLLMs}}},
+		jobNeeds{kind: JobReview, cli: "opencode", feature: FeatureOpenLLMs})
+	if !strings.Contains(confineWhy, "old-openllms") || !strings.Contains(confineWhy, "confine") {
+		t.Fatalf("oldRunnerWhy(openllms-only missing confine) = %q, want runner name and confine message", confineWhy)
 	}
 }
 
@@ -1164,7 +1197,7 @@ func TestReviewPRMidStreamFallbackIncludesEarlierUncoveredFailedChunk(t *testing
 				if box, rerr := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
 					Name:     "uncovered-box",
 					CLIs:     []RunnerCLI{{Name: "opencode"}},
-					Features: []string{FeatureConfine, FeatureReviewDiff},
+					Features: []string{FeatureConfine, FeatureOpenLLMs, FeatureReviewDiff},
 				}); rerr == nil {
 					boxID = box.ID
 				}
