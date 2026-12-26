@@ -642,7 +642,7 @@ func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string
 			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&res); err != nil {
-			return "", "", err
+			return "", served, err
 		}
 		usageSinkOf(ctx).addTokens(res.Usage.counts())
 		if served == "" {

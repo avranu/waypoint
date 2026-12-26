@@ -216,13 +216,11 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			return c.openaiComplete(ctx, p, model, fallbacks, fallbackSys, prompt, schema)
 		}
 		if err != nil {
-			if served != "" {
-				return nil, served, err
-			}
-			if errors.As(err, &le) && (le.noModelAtBar() || le.status == http.StatusBadRequest) {
-				return nil, "", err
-			}
-			return nil, lastServed, err
+			// Attribute the failure only to this turn's served model (never an
+			// earlier turn's lastServed), because each turn routes the gateway
+			// model independently and an unattributed turn 1+ failure must not
+			// blame or cool turn 0's healthy model.
+			return nil, served, err
 		}
 		if len(calls) == 0 || !allowTools {
 			if strings.TrimSpace(text) == "" {
@@ -326,7 +324,7 @@ func (c *httpLLM) openaiChatTools(ctx context.Context, p *AIProvider, body map[s
 			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&res); err != nil {
-			return "", nil, "", err
+			return "", nil, served, err
 		}
 		usageSinkOf(ctx).addTokens(res.Usage.counts())
 		if served == "" {

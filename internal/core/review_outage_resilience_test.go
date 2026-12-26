@@ -645,6 +645,70 @@ func TestToolReviewHTTPFailuresPropagateServedModelAndCoolDown(t *testing.T) {
 	if !slices.Contains(lastEx, broken) {
 		t.Fatalf("post-cooldown exclude = %v, want %q", lastEx, broken)
 	}
+
+	// Verify an unattributed turn 1+ failure (no X-OpenLLMs-Model on turn 1) does
+	// NOT blame or cool turn 0's healthy model.
+	t.Run("unattributed turn 1 failure does not cool turn 0 model", func(t *testing.T) {
+		const turn0Healthy = "numes/deepseek/deepseek-v4.1-flash:free"
+		var tmu sync.Mutex
+		turn := 0
+		tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			tmu.Lock()
+			n := turn
+			turn++
+			tmu.Unlock()
+			if n%2 == 0 {
+				w.Header().Set(servedModelHeader, turn0Healthy)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model": turn0Healthy,
+					"choices": []map[string]any{{
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{{
+								"id":   "call_1",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "read_file",
+									"arguments": `{"path":"a.go"}`,
+								},
+							}},
+						},
+					}},
+				})
+				return
+			}
+			// Turn 1 fails with 502 and NO X-OpenLLMs-Model header.
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"gateway upstream error","type":"server_error"}}`))
+		}))
+		t.Cleanup(tsrv.Close)
+
+		e2 := newEnv(t)
+		e2.s.LLM = gatewayClient()
+		if err := e2.s.EnsureLLMGateway(e2.ctx, GatewaySetup{BaseURL: tsrv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		pid2 := e2.s.gatewayID(e2.ctx)
+		ch2 := []ChainModel{{ProviderID: pid2, Model: gatewayReviewRoute}}
+		ctx2 := withLLMTools(withGatewayRouting(aiContext(e2.ctx, "review"), reviewRouting(2)), toolCfg)
+
+		for range modelFailCooldownAfter {
+			ans := e2.s.reviewOnce(ctx2, ch2, "diff chunk")
+			if ans.err == nil {
+				t.Fatal("expected turn 1 502 failure")
+			}
+			if len(ans.log) > 0 && ans.log[0].Model == turn0Healthy {
+				t.Fatalf("unattributed turn 1 error misattributed to turn 0 model %q: %+v", turn0Healthy, ans.log)
+			}
+		}
+		if cooled, _ := e2.s.coolingModels(pid2, gatewayReviewRoute); slices.Contains(cooled, turn0Healthy) {
+			t.Fatalf("turn 0 healthy model %q was wrongly cooled: %v", turn0Healthy, cooled)
+		}
+	})
 }
 
 // TestRecoveryRequeueSkipsDisabledAutomationAndPreservesForce proves that
