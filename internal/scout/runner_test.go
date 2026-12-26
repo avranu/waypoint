@@ -1504,3 +1504,50 @@ func TestScoutSetupFailureWithoutFallbackIsReportedAndRetriedPerSlice(t *testing
 		t.Errorf("setup failures are charged nothing, got %+v", u)
 	}
 }
+
+// When both primary and fallback fail setup, each is marked spent before
+// releasing its provider semaphore so queued siblings never retry either
+// broken CLI and never double-wrap the spent error message (WP-2868).
+func TestScoutSetupFailureBothPrimaryAndFallbackTripCircuitBreaker(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app.go", "package app\nfunc A() {}\n")
+	var primaryCalls, fallbackCalls int32
+	runner := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+		if req.Model.CLI == "claude" {
+			atomic.AddInt32(&primaryCalls, 1)
+			return WorkerResponse{NotStarted: true}, errors.New(`scout CLI "claude" (claude) not found on PATH`)
+		}
+		atomic.AddInt32(&fallbackCalls, 1)
+		return WorkerResponse{ErrorKind: StatusSetupError}, errors.New("opencode exited with error: missing API key")
+	}}
+	haiku, _ := ParseModelSpec("haiku")
+	free, _ := ParseModelSpec("opencode/openllms/free")
+	m := Manifest{Slices: []Slice{
+		{ID: "s1", Question: "q1"},
+		{ID: "s2", Question: "q2"},
+		{ID: "s3", Question: "q3"},
+		{ID: "s4", Question: "q4"},
+	}}
+	b, err := Run(context.Background(), RunConfig{
+		RepoRoot: root, Models: []ModelSpec{haiku}, Fallback: &free, Parallel: 1,
+		SliceTimeout: 5 * time.Second, BatchTimeout: 20 * time.Second,
+		BudgetUSD: 1.0, NoDedup: true,
+	}, m, runner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&primaryCalls); got != 1 {
+		t.Errorf("primary should be tried once and then skipped, got %d calls", got)
+	}
+	if got := atomic.LoadInt32(&fallbackCalls); got != 1 {
+		t.Errorf("fallback should be tried once and then skipped, got %d calls", got)
+	}
+	for _, sr := range b.Slices {
+		if sr.Status != StatusSetupError {
+			t.Errorf("slice %s status = %q, want %q (err %q)", sr.SliceID, sr.Status, StatusSetupError, sr.Error)
+		}
+		if strings.Count(sr.Error, "could not start earlier in batch") > 1 {
+			t.Errorf("slice %s error double-wrapped spent message: %q", sr.SliceID, sr.Error)
+		}
+	}
+}

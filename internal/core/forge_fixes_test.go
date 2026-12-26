@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 func (e *env) syncedRepo(f *Forge, project, repo string) int64 {
@@ -258,7 +261,7 @@ func TestForgeDetachedRepoStaysDetached(t *testing.T) {
 	e.s.Forges = mem
 	f := e.forge("github", "", true)
 	mem.repos[f.ID] = []ForgeRepo{{Path: "me/web"}}
-	if n, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); err != nil || n != 1 {
+	if n, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); err != nil || n != 1 {
 		t.Fatalf("discover = %d %v", n, err)
 	}
 	e.s.Wait()
@@ -268,7 +271,7 @@ func TestForgeDetachedRepoStaysDetached(t *testing.T) {
 	if err := e.s.RemoveProjectRepo(e.ctx, e.admin, key, id); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); n != 0 {
+	if n, _, _ := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); n != 0 {
 		t.Errorf("rediscovery re-attached it: %d", n)
 	}
 	if err := e.hook(f, "ping", map[string]any{"repository": map[string]any{"full_name": "me/web"}}); err != nil {
@@ -316,7 +319,7 @@ func TestForgeDiscoverPickAndDelete(t *testing.T) {
 	if e.s.db.R.QueryRow(`SELECT count(*) FROM projects`).Scan(&projects); projects != 0 {
 		t.Fatalf("preview made %d projects", projects)
 	}
-	n, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{"ACME/web", "evil/x"}, Skip: []string{"me/notes", "evil/y"}})
+	n, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{"ACME/web", "evil/x"}, Skip: []string{"me/notes", "evil/y"}})
 	e.s.Wait()
 	if err != nil || n != 1 {
 		t.Fatalf("pick = %d, %v", n, err)
@@ -328,7 +331,7 @@ func TestForgeDiscoverPickAndDelete(t *testing.T) {
 	if e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores`).Scan(&ignores); ignores != 1 {
 		t.Errorf("ignores = %d, want me/notes", ignores)
 	}
-	if preview, _ = e.s.PreviewDiscover(e.ctx, e.admin, f.ID); len(preview) != 1 || preview[0].Repo != "acme/api" || preview[0].NewNamespace {
+	if preview, _ = e.s.PreviewDiscover(e.ctx, e.admin, f.ID); len(preview) != 2 || preview[0].Repo != "acme/api" || preview[0].NewNamespace || preview[1].Repo != "me/notes" || !preview[1].Ignored {
 		t.Errorf("preview after = %+v", preview)
 	}
 	var key string
@@ -337,7 +340,7 @@ func TestForgeDiscoverPickAndDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.s.Wait()
-	if n, _ := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); n != 1 {
+	if n, _, _ := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); n != 1 {
 		t.Errorf("rediscovery attached %d, want only acme/api", n)
 	}
 	e.s.db.R.QueryRow(`SELECT count(*) FROM project_repos WHERE repo = 'acme/web'`).Scan(&n)
@@ -377,10 +380,10 @@ func TestForgeDeleteHandMadeProjectIgnoresRepos(t *testing.T) {
 		t.Fatalf("ignores = %d (%q, %v), want only me/web (me/shared is still on Beta)", ignores(), repo, err)
 	}
 	preview, err := e.s.PreviewDiscover(e.ctx, e.admin, f.ID)
-	if err != nil || len(preview) != 0 {
-		t.Errorf("preview offers %+v, %v", preview, err)
+	if err != nil || len(preview) != 1 || preview[0].Repo != "me/web" || !preview[0].Ignored {
+		t.Errorf("preview lists %+v, %v, want only me/web, ignored", preview, err)
 	}
-	if n, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); err != nil || n != 0 {
+	if n, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); err != nil || n != 0 {
 		t.Errorf("discover attached %d, %v", n, err)
 	}
 	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, c.Key, f.ID, "me/web", true); err != nil {
@@ -430,6 +433,269 @@ func TestGitLabIssueMadeConfidential(t *testing.T) {
 	send(issue(false))
 	if got := e.get(e.admin, key); got.Title != "Public bug" {
 		t.Errorf("not restored when public again: %q", got.Title)
+	}
+}
+
+// An ignored repo is still listed for the picker, flagged and after the
+// offered ones; clearing the ignore offers it again, and automatic
+// projects skip it while it's ignored.
+func TestForgeDiscoverListsIgnoredAndClearsThem(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	e.s.Forges = mem
+	f := e.forge("github", "", true)
+	mem.repos[f.ID] = []ForgeRepo{{Path: "me/a"}, {Path: "me/b"}, {Path: "me/c"}}
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{"me/a"}}); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := e.s.PreviewDiscover(e.ctx, e.admin, f.ID)
+	if err != nil || len(preview) != 3 {
+		t.Fatalf("preview = %+v, %v", preview, err)
+	}
+	if preview[0].Repo != "me/b" || preview[0].Ignored || preview[1].Repo != "me/c" || preview[1].Ignored {
+		t.Errorf("offered first: %+v", preview)
+	}
+	if preview[2].Repo != "me/a" || !preview[2].Ignored {
+		t.Errorf("ignored last: %+v", preview[2])
+	}
+	if n, _, _ := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); n != 2 {
+		t.Errorf("automatic projects attached %d, want the 2 not ignored", n)
+	}
+	e.s.Wait()
+	if err := e.s.UnignoreRepo(e.ctx, e.user("sam", false), f.ID, "me/a"); !errors.Is(err, ErrForbidden) {
+		t.Errorf("member clear: %v", err)
+	}
+	if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, " / "); !IsInvalid(err) {
+		t.Errorf("empty repo clear: %v", err)
+	}
+	for _, bad := range []string{"owner", "a/b/c"} {
+		if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, bad); !IsInvalid(err) {
+			t.Errorf("malformed repo %q clear: %v, want invalid", bad, err)
+		}
+	}
+	auditCount := func() (c int) {
+		e.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'repo.unignore' AND category = ?`, string(AuditSettings)).Scan(&c)
+		return c
+	}
+	// Clearing a valid repo that is not ignored is a no-op with no audit entry.
+	if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, "me/b"); err != nil {
+		t.Fatalf("no-op clear: %v", err)
+	}
+	if c := auditCount(); c != 0 {
+		t.Fatalf("audit entries after no-op clear = %d, want 0", c)
+	}
+	var n int
+	e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores`).Scan(&n)
+	if n != 1 {
+		t.Fatalf("ignores after refused clear = %d", n)
+	}
+	if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, "ME/A"); err != nil {
+		t.Fatal(err)
+	}
+	if c := auditCount(); c != 1 {
+		t.Errorf("audit entries after clear = %d, want 1", c)
+	}
+	e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores`).Scan(&n)
+	if n != 0 {
+		t.Errorf("ignore kept: %d", n)
+	}
+	if n, _, _ := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, nil); n != 1 {
+		t.Errorf("offered again attached %d, want 1", n)
+	}
+}
+
+// The picker counts the projects an ignored repo would make once offered
+// again, so it needs the same hints as an offered one.
+func TestForgeDiscoverIgnoredRepoKeepsHints(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	e.s.Forges = mem
+	f := e.forge("github", "", false)
+	mem.repos[f.ID] = []ForgeRepo{{Path: "acme/api", Group: true}}
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{"acme/api"}}); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := e.s.PreviewDiscover(e.ctx, e.admin, f.ID)
+	if err != nil || len(preview) != 1 || !preview[0].Ignored || preview[0].Namespace != "acme" || !preview[0].NewNamespace {
+		t.Errorf("preview = %+v, %v, want acme/api ignored, under a new acme project", preview, err)
+	}
+}
+
+// Clearing an ignore doesn't contact the forge, so it needs no access token.
+func TestForgeUnignoreWithoutToken(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	e.s.Forges = mem
+	f := e.forge("github", "", false)
+	mem.repos[f.ID] = []ForgeRepo{{Path: "me/a"}}
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{"me/a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE forges SET token = '' WHERE id = ?`, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.UnignoreRepo(e.ctx, e.admin, f.ID, "me/a"); err != nil {
+		t.Fatalf("clear without a token: %v", err)
+	}
+	var n int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("ignores = %d, %v", n, err)
+	}
+}
+
+type failingListForge struct {
+	*memForge
+	fail bool
+}
+
+func (f *failingListForge) ListRepos(ctx context.Context, fg *Forge) ([]ForgeRepo, error) {
+	if f.fail {
+		return nil, errors.New("forge unavailable")
+	}
+	return f.memForge.ListRepos(ctx, fg)
+}
+
+// Picking an ignored repo in DiscoverRepos clears its ignore atomically when
+// attaching it, and leaves ignores untouched if discovery fails first.
+func TestForgeDiscoverPickUnignoresAtomically(t *testing.T) {
+	e := newEnv(t)
+	fl := &failingListForge{memForge: newMemForge()}
+	e.s.Forges = fl
+	f := e.forge("github", "", false)
+	fl.repos[f.ID] = []ForgeRepo{{Path: "me/a"}, {Path: "me/b"}, {Path: "me/c"}}
+
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{"me/a"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	ignores := func() (n int) {
+		_ = e.s.db.R.QueryRow(`SELECT count(*) FROM forge_repo_ignores WHERE forge_id = ?`, f.ID).Scan(&n)
+		return n
+	}
+	audits := func() (n int) {
+		_ = e.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'repo.unignore' AND category = ?`, string(AuditSettings)).Scan(&n)
+		return n
+	}
+
+	// A failing forge call leaves the ignore intact and emits no unignore audit.
+	fl.fail = true
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{"me/a"}}); err == nil {
+		t.Fatal("expected error when ListRepos fails")
+	}
+	if ignores() != 1 || audits() != 0 {
+		t.Fatalf("after failed discover: ignores=%d audits=%d, want 1 and 0", ignores(), audits())
+	}
+	fl.fail = false
+
+	// Confirming with an ignored repo in Repos and a pending repo in Skip attaches
+	// the ignored repo (clearing and auditing its ignore) and ignores the skipped one.
+	n, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{"ME/A"}, Skip: []string{"me/b"}})
+	if err != nil || n != 1 {
+		t.Fatalf("DiscoverRepos pick = %d, %v; want 1, nil", n, err)
+	}
+	e.s.Wait()
+	if audits() != 1 {
+		t.Errorf("repo.unignore audits = %d, want 1", audits())
+	}
+	preview, err := e.s.PreviewDiscover(e.ctx, e.admin, f.ID)
+	if err != nil || len(preview) != 2 || preview[0].Repo != "me/c" || preview[0].Ignored || preview[1].Repo != "me/b" || !preview[1].Ignored {
+		t.Errorf("preview after pick = %+v, %v; want me/c offered and me/b ignored", preview, err)
+	}
+}
+
+// A repo that can't be attached is reported with why, beside what the confirm
+// did do, and leaves no project behind for a retry to duplicate: neither its
+// own nor the organisation's or groups' made for it.
+func TestForgeDiscoverAttachFailureIsReported(t *testing.T) {
+	for _, tc := range []struct {
+		name, repo string
+		group      bool
+		ignored    bool
+		table      string // whose insert fails
+		projects   int    // made once it works
+	}{
+		{"offered again", "me/old", false, true, "project_repos", 1},
+		{"offered again in an organisation", "acme/api", true, true, "project_repos", 2},
+		{"new in subgroups", "acme/sub/api", true, false, "project_repos", 3},
+		{"namespace not recorded", "acme/api", true, false, "forge_namespaces", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			mem := newMemForge()
+			e.s.Forges = mem
+			f := e.forge("gitlab", "", false)
+			count := func(query string) (n int) {
+				t.Helper()
+				if err := e.s.db.R.QueryRow(query).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			exec := func(query string) {
+				t.Helper()
+				if _, err := e.s.db.W.ExecContext(e.ctx, query); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mem.repos[f.ID] = []ForgeRepo{{Path: tc.repo, Group: tc.group}, {Path: "me/other"}}
+			if tc.ignored {
+				if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Skip: []string{tc.repo}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := count(`SELECT count(*) FROM projects`)
+			column := "repo"
+			if tc.table == "forge_namespaces" {
+				column = "namespace"
+			}
+			exec(`CREATE TRIGGER fail_attach BEFORE INSERT ON ` + tc.table + ` WHEN NEW.` + column + ` LIKE 'acme%' OR NEW.` + column + ` = 'me/old'
+				BEGIN SELECT RAISE(ABORT, 'disk on fire'); END`)
+
+			n, failed, err := e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{tc.repo, "me/other"}})
+			want := []string{tc.repo + " (internal error; see the server log)"}
+			if err != nil || n != 1 || !slices.Equal(failed, want) {
+				t.Fatalf("confirm with a failing write = %d, %q, %v; want 1, %q, nil", n, failed, err, want)
+			}
+			if got := count(`SELECT count(*) FROM projects`) - before; got != 1 {
+				t.Errorf("projects made = %d, want only me/other's", got)
+			}
+			if got := count(`SELECT count(*) FROM forge_namespaces`); got != 0 {
+				t.Errorf("namespaces left behind = %d, want 0", got)
+			}
+			ignores := 0
+			if tc.ignored {
+				ignores = 1
+			}
+			if got := count(`SELECT count(*) FROM forge_repo_ignores`); got != ignores {
+				t.Errorf("ignores = %d, want %d", got, ignores)
+			}
+
+			exec(`DROP TRIGGER fail_attach`)
+			n, failed, err = e.s.DiscoverRepos(e.ctx, e.admin, f.ID, &RepoPick{Repos: []string{tc.repo}})
+			if err != nil || n != 1 || len(failed) != 0 {
+				t.Fatalf("retry = %d, %q, %v; want 1, none, nil", n, failed, err)
+			}
+			e.s.Wait()
+			if got := count(`SELECT count(*) FROM projects`) - before - 1; got != tc.projects {
+				t.Errorf("projects made by the retry = %d, want %d", got, tc.projects)
+			}
+		})
+	}
+}
+
+// A refusal is told to the admin in its own words.
+func TestForgeAttachReason(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{invalid("project key %s is already used", "API"), "project key API is already used"},
+		{kernel.Forbidden("read only"), "read only"},
+		{errors.New("open /var/db: disk on fire"), "internal error; see the server log"},
+	} {
+		if got := attachReason(tc.err); got != tc.want {
+			t.Errorf("attachReason(%v) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }
 

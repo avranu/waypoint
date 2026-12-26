@@ -273,6 +273,11 @@ type AgentJob struct {
 	// Target is the branch the work is going into: a protected file the same
 	// as it there came from merging that branch, and isn't the job's change.
 	Target string `json:"target,omitempty"`
+	// MergeTarget tells the runner to cleanly merge Target into the checkout
+	// before starting the agent (or before pushing a held patch) when Target
+	// has moved ahead and merges with zero conflicts, so the round works and
+	// pushes on up-to-date code rather than triggering CI on a stale base.
+	MergeTarget bool `json:"merge_target,omitempty"`
 	// CommitMessage is for changes the CLI leaves uncommitted ("Agent changes" if empty).
 	CommitMessage string `json:"commit_message,omitempty"`
 	// Patch makes it a job that runs no agent (no CLI or prompt): the patch

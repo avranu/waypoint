@@ -68,7 +68,7 @@ var loadRequestReviewSchema = sync.OnceFunc(func() {
 func requestReviewRouting(requestID int64) *gatewayRouting {
 	return &gatewayRouting{
 		prefix:  fmt.Sprintf("wp-reqrev-%d", requestID),
-		paid:    "fallback",
+		paid:    "never",
 		weakest: requestReviewFloorBar,
 	}
 }
@@ -575,7 +575,10 @@ func shouldFallbackWithoutExclude(err error) bool {
 	var le *llmError
 	if errors.As(err, &le) {
 		if le.noModelAtBar() {
-			return true
+			// A Retry-After no_model_at_bar signals a temporary cooldown of
+			// eligible cross-family models rather than permanent absence; wait
+			// it out instead of dropping cross-family exclusion (WP-2870).
+			return le.retryAfter <= 0 || le.retryAfter > maxGatewayWait
 		}
 		if le.status == http.StatusNotFound {
 			return true

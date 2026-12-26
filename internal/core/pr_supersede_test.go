@@ -962,3 +962,109 @@ func TestSupersedeByAutomationTellsBabysitOwner(t *testing.T) {
 		t.Fatal("the babysit's owner was not told it stopped")
 	}
 }
+
+// WP-2491, WP-2612: SupersedePullRequest must cancel queued/running bot_runs in
+// the same transaction that sets superseded_at so concurrent skipStaleRuns
+// sweeps (from recordPR or claimRun) cannot mark them 'skipped' first, causing
+// CancelledRuns:0 and letting a skipped run satisfy reviewerReports after an
+// unsupersede.
+func TestSupersedePullRequestCancelsBotRunsAtomicallyAgainstSkipStaleRuns(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.sharedLogins()
+	be.runnerOnline()
+	be.policy(MergePolicyInput{AutoMerge: ptr(true), ReviewWaitMinutes: ptr(0), QuietMinutes: ptr(0)})
+
+	rule := be.onlyRule("Review bot", Rule{
+		Trigger: Trigger{Event: "pr_updated"},
+		PR:      &PRFilter{Paths: []string{"app/**"}},
+		Actions: []Action{{Type: "review"}},
+	})
+
+	rep := ForgePR{Number: 200, Title: "Replacement", Author: "sam", HeadRef: "rep", HeadSHA: "2002002aaaa", BaseRef: "main", State: "open", HeadRepo: "me/app"}
+	be.sg.setPR(be.f, "me/app", rep, sampleDiff)
+	if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &rep, false); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	for i := range 4 {
+		num := 100 + i
+		sha := fmt.Sprintf("%07daaaa", num)
+		fp := ForgePR{
+			Number: num, Title: fmt.Sprintf("PR %d", num), Author: "claude",
+			HeadRef: fmt.Sprintf("feat-%d", num), HeadSHA: sha, BaseRef: "main", State: "open", HeadRepo: "me/app",
+			Body: "Generated with [Claude Code](https://claude.com/claude-code)",
+		}
+		be.sg.setPR(be.f, "me/app", fp, sampleDiff)
+		pr, err := be.s.recordPR(be.ctx, be.f, "me/app", &fp, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.settle()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM bot_runs WHERE pr_id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{}); err != nil {
+			t.Fatal(err)
+		}
+		now := be.s.nowMS()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, purpose, request_key, created_at)
+			VALUES (?, ?, ?, 'pr', ?, ?, ?, ?, ?, '', ?, ?)`,
+			be.p.ID, be.f.ID, pr.Repo, pr.HeadSHA, pr.ID, pr.Number, AuditQueued, be.admin.User.ID, fmt.Sprintf("pr-audit:%d", num), now); err != nil {
+			t.Fatal(err)
+		}
+		var runID int64
+		if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO bot_runs(project_id, automation_id, pr_id, kind, status, head_sha, created_at)
+			VALUES (?, ?, ?, 'review', 'queued', ?, ?) RETURNING id`,
+			be.p.ID, rule.ID, pr.ID, pr.HeadSHA, now).Scan(&runID); err != nil {
+			t.Fatal(err)
+		}
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					be.s.skipStaleRuns(be.ctx)
+				}
+			}
+		}()
+
+		res, err := be.s.SupersedePullRequest(be.ctx, be.agent, pr.ID, SupersedePRInput{
+			By:       []SupersedeTarget{{Number: rep.Number}},
+			KeepOpen: true,
+		})
+		close(stop)
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("iter %d: SupersedePullRequest: %v", i, err)
+		}
+		if res.CancelledRuns != 1 {
+			t.Fatalf("iter %d: CancelledRuns = %d, want 1", i, res.CancelledRuns)
+		}
+		var status, summary string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status, summary FROM bot_runs WHERE id = ?`, runID).Scan(&status, &summary); err != nil {
+			t.Fatal(err)
+		}
+		if status != "cancelled" || !strings.HasPrefix(summary, supersededBotRunPrefix) {
+			t.Fatalf("iter %d: bot_run = (%q, %q), want cancelled with %q prefix", i, status, summary, supersededBotRunPrefix)
+		}
+		if _, err := be.s.UnsupersedePullRequest(be.ctx, be.admin, pr.ID); err != nil {
+			t.Fatalf("iter %d: UnsupersedePullRequest: %v", i, err)
+		}
+		cur := be.pr(num)
+		pol, _, _ := be.s.repoMergePolicy(be.ctx, cur.ForgeID, cur.Repo)
+		_, missing, err := be.s.reviewerReports(be.ctx, cur, pol, nil, time.Time{})
+		if err != nil {
+			t.Fatalf("iter %d: reviewerReports: %v", i, err)
+		}
+		if len(missing) == 0 {
+			t.Fatalf("iter %d: supersede-cancelled review counted as satisfied after unsupersede", i)
+		}
+	}
+}
