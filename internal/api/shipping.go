@@ -21,6 +21,7 @@ func (s *Server) shippingRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/projects/{key}/pulls/{number}/timeline", a(s.pullTimeline))
 	mux.HandleFunc("GET /api/v1/projects/{key}/pulls/flow", a(s.pullFlow))
 	mux.HandleFunc("POST /api/v1/projects/{key}/pulls", a(s.openPull))
+	mux.HandleFunc("GET /api/v1/projects/{key}/pulls/base-sync", a(s.shipBaseSync))
 	mux.HandleFunc("POST /api/v1/projects/{key}/pulls/preflight", a(s.preflightShip))
 	mux.HandleFunc("POST /api/v1/projects/{key}/pulls/tasks", a(s.checkShipTasks))
 	mux.HandleFunc("POST /api/v1/pulls/{id}/check", a(s.checkPull))
@@ -128,6 +129,17 @@ func (s *Server) openPull(w http.ResponseWriter, r *http.Request) (any, error) {
 		res.PutOff = s.putOffAfterOpen(r.Context(), actorFrom(r), in.Issue, res.Reviewed)
 	}
 	return res, nil
+}
+
+// shipBaseSync reports existing_base and skip_base_sync before wp ship merges
+// base into HEAD, without evaluating deterministic quality gates yet.
+func (s *Server) shipBaseSync(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.ShipBaseSync(r.Context(), actorFrom(r), core.ShipBaseSyncInput{
+		Project: r.PathValue("key"),
+		Repo:    r.URL.Query().Get("repo"),
+		Head:    r.URL.Query().Get("head"),
+		HeadSHA: r.URL.Query().Get("head_sha"),
+	})
 }
 
 // preflightShip runs deterministic pre-ship gates before wp ship pushes the
