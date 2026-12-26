@@ -2705,7 +2705,11 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 		} else if actor.Session == 0 || (failed.SessionID == nil || *failed.SessionID <= 0) {
 			if actor.Session == 0 && failedAuthorSess > 0 {
 				var failedAgent string
-				if serr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, '') FROM agent_sessions WHERE id = ?`, failedAuthorSess).Scan(&failedAgent); serr == nil {
+				serr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, '') FROM agent_sessions WHERE id = ?`, failedAuthorSess).Scan(&failedAgent)
+				if serr != nil && !errors.Is(serr, sql.ErrNoRows) {
+					return true, false, failed
+				}
+				if serr == nil {
 					callerAgent := kernel.FirstNonEmpty(claimingAgent, actor.AgentName())
 					if callerAgent == "" || failedAgent == "" || AgentMatches(failedAgent, callerAgent) {
 						return true, false, failed

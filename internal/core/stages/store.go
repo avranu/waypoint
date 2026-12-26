@@ -468,11 +468,10 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 	ref := make([]ReflexionEntry, len(st.Reflexion))
 	copy(ref, st.Reflexion)
 	if st.SessionID != nil && *st.SessionID > 0 {
-		if len(ref) > 0 {
-			if ref[len(ref)-1].AuthorSession == 0 {
-				ref[len(ref)-1].AuthorSession = *st.SessionID
-			}
-		} else {
+		switch {
+		case len(ref) > 0 && ref[len(ref)-1].AuthorSession == 0:
+			ref[len(ref)-1].AuthorSession = *st.SessionID
+		case len(ref) == 0 || ref[len(ref)-1].AuthorSession != *st.SessionID:
 			ref = append(ref, ReflexionEntry{
 				Round:         st.ReviewRound,
 				Kind:          ReflexionKindSessionOwner,
@@ -895,7 +894,9 @@ func (s *Store) preserveReviewingAuthorTx(ctx context.Context, t *kernel.Tx, iss
 	for _, r := range pending {
 		var ref []ReflexionEntry
 		if r.refJSON != "" && r.refJSON != "[]" {
-			_ = json.Unmarshal([]byte(r.refJSON), &ref)
+			if err := json.Unmarshal([]byte(r.refJSON), &ref); err != nil {
+				return fmt.Errorf("unmarshal reflexion_json for stage %d: %w", r.id, err)
+			}
 		}
 		ref = append(ref, ReflexionEntry{
 			Round:         r.round,
