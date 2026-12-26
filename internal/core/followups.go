@@ -854,7 +854,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			if len(out) >= hookTakeMax || held(m) {
 				continue
 			}
-			if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+			if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return nil, err
@@ -967,7 +967,7 @@ func (s *Service) firstWake(ctx context.Context, t *tx, sessionID, after int64, 
 			if !wakes(m) {
 				continue
 			}
-			if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
+			if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") || strings.HasPrefix(m.stepKey, "reqrev:") {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return nil, err
@@ -1439,7 +1439,8 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 	// starve older or newer ended-round rows.
 	after := s.expireRoundNewsAfterID.Load()
 	rrows, rerr := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m
-		WHERE m.state = 'queued' AND m.passive = 0 AND m.id > ? AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%')
+		WHERE m.state = 'queued' AND m.id > ?
+		AND ((m.passive = 0 AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%')) OR m.step_key LIKE 'reqrev:%')
 		ORDER BY m.id ASC LIMIT 100`, after)
 	if rerr != nil {
 		s.log.WarnContext(ctx, "ended round news to expire", "err", rerr)

@@ -194,7 +194,7 @@ func (s *Service) bundleMessageEligible(ctx context.Context, sessionID int64, m 
 			return false
 		}
 	}
-	if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+	if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
 		ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
 		if err != nil {
 			s.log.WarnContext(ctx, "session bundle: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)

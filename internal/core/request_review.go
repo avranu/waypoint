@@ -1321,13 +1321,13 @@ func (s *Service) cancelRequestReviewBounce(ctx context.Context, requestID int64
 	}
 }
 
-// cancelRequeuedStaleRequestReviewNews cancels any reqrev: bounce returned to
-// queued by unsendBatch whose request settled or cleared while the batch job
-// was in flight (WP-2857).
-func (s *Service) cancelRequeuedStaleRequestReviewNews(ctx context.Context, batch int64) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, step_key FROM session_messages WHERE sent_with = ? AND state = 'queued' AND step_key LIKE 'reqrev:%'`, batch)
+// cancelSendingStaleRequestReviewNews cancels any reqrev: bounce still in
+// state='sending' before unsendBatch flips the batch back to 'queued', when
+// its request settled or cleared while the batch job was in flight (WP-2857).
+func (s *Service) cancelSendingStaleRequestReviewNews(ctx context.Context, batch int64) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, step_key FROM session_messages WHERE sent_with = ? AND state = 'sending' AND step_key LIKE 'reqrev:%'`, batch)
 	if err != nil {
-		s.log.WarnContext(ctx, "request review: list requeued bounces", "batch", batch, "err", err)
+		s.log.WarnContext(ctx, "request review: list sending bounces", "batch", batch, "err", err)
 		return
 	}
 	type item struct {
@@ -1342,18 +1342,18 @@ func (s *Service) cancelRequeuedStaleRequestReviewNews(ctx context.Context, batc
 		}
 	}
 	if err := rows.Err(); err != nil {
-		s.log.WarnContext(ctx, "request review: scan requeued bounces", "batch", batch, "err", err)
+		s.log.WarnContext(ctx, "request review: scan sending bounces", "batch", batch, "err", err)
 	}
 	rows.Close()
 	for _, it := range list {
 		ended, err := roundNewsEnded(ctx, s.db.R, it.key)
 		if err != nil {
-			s.log.WarnContext(ctx, "request review: check requeued bounce", "message", it.id, "key", it.key, "err", err)
+			s.log.WarnContext(ctx, "request review: check sending bounce", "message", it.id, "key", it.key, "err", err)
 			continue
 		}
 		if ended {
-			if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, it.id); err != nil {
-				s.log.WarnContext(ctx, "request review: cancel requeued stale bounce", "message", it.id, "err", err)
+			if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'sending'`, it.id); err != nil {
+				s.log.WarnContext(ctx, "request review: cancel sending stale bounce", "message", it.id, "err", err)
 			}
 		}
 	}

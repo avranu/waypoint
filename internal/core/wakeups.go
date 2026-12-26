@@ -493,7 +493,7 @@ func messageFromPerson(m *SessionMessage) bool {
 func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%') ORDER BY m.id`, sessionID)
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'reqrev:%') ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -513,7 +513,7 @@ func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int
 func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NOT NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%') ORDER BY m.id`, sessionID)
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'reqrev:%') ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -534,7 +534,7 @@ func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
 	keep := msgs[:0]
 	for _, m := range msgs {
-		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") {
+		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") && !strings.HasPrefix(m.stepKey, "reqrev:") {
 			keep = append(keep, m)
 			continue
 		}
@@ -560,10 +560,12 @@ func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64,
 // unsendBatch puts what a batch's job didn't post back to wait for the
 // agent's hooks.
 func (s *Service) unsendBatch(ctx context.Context, batch int64) {
+	// Cancel stale reqrev: rows while still in 'sending' so they never pass
+	// through 'queued' where concurrent hooks or bundles could deliver them.
+	s.cancelSendingStaleRequestReviewNews(ctx, batch)
 	_, _ = s.db.W.ExecContext(ctx, `UPDATE session_messages SET state = 'queued' WHERE sent_with = ? AND state = 'sending'`, batch)
 	_, _ = s.db.W.ExecContext(ctx, `UPDATE requests SET delivered_at = NULL WHERE sent_with = ?`, batch)
 	s.withdrawRequeuedAuditNews(ctx, batch)
-	s.cancelRequeuedStaleRequestReviewNews(ctx, batch)
 }
 
 // messageJobResult parses the runner's JobMessage result payload for delivery

@@ -1667,6 +1667,39 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 		t.Fatalf("roundNewsEnded(%q) = %v, %v; want true, nil", key, ended, err)
 	}
 
+	// Even if a stale reqrev: row (active or passive) somehow remained queued
+	// (e.g. transient DB error during cancelRequestReviewBounce), live delivery
+	// paths (SessionBundle and takeMessages) must reject and cancel it.
+	if _, err := r.s.db.W.Exec(`UPDATE session_messages SET state = 'queued', passive = 1 WHERE session_id = ? AND step_key = ?`, r.session, key); err != nil {
+		t.Fatal(err)
+	}
+	staleBundle, err := r.s.SessionBundle(r.ctx, r.agent)
+	if err != nil {
+		t.Fatalf("SessionBundle(stale reqrev): %v", err)
+	}
+	if len(staleBundle.MessageIDs) > 0 || strings.Contains(staleBundle.Text, "Adversarial review") {
+		t.Fatalf("SessionBundle delivered stale reqrev bounce: %+v", staleBundle)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`, r.session, key).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "cancelled" {
+		t.Fatalf("stale reqrev state after SessionBundle = %q, want cancelled", st)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE session_messages SET state = 'queued', passive = 0 WHERE session_id = ? AND step_key = ?`, r.session, key); err != nil {
+		t.Fatal(err)
+	}
+	stopRes := r.stop()
+	if stopRes != nil && (len(stopRes.Messages) > 0 || strings.Contains(stopRes.Text, "Adversarial review")) {
+		t.Fatalf("Stop hook takeMessages delivered stale reqrev bounce: %+v", stopRes)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`, r.session, key).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "cancelled" {
+		t.Fatalf("stale reqrev state after Stop hook = %q, want cancelled", st)
+	}
+
 	// Revoking ana's membership from project r.p must stop requestReviewTools
 	// from attaching repo tools to r.p's private repo.
 	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'fg-revoked', 'https://git.example', 1000)`)
