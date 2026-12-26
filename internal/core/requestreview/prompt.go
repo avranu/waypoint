@@ -168,9 +168,13 @@ func BuildPrompt(in Input) (prompt string, truncated bool) {
 			fmt.Fprintf(&b, "- Working dir: %s\n", safeLine(in.Cwd, 300))
 		}
 		if in.InspectedRepo != "" && in.InspectedRef != "" {
-			if in.BranchFallback && in.Branch != "" {
+			fallbackBranch := strings.TrimSpace(in.InspectedBranch)
+			if fallbackBranch == "" {
+				fallbackBranch = strings.TrimSpace(in.Branch)
+			}
+			if in.BranchFallback && fallbackBranch != "" {
 				fmt.Fprintf(&b, "- Inspected repo ref: %s @ %s (fallback: branch %s is not pushed to the forge)\n",
-					safeLine(in.InspectedRepo, 200), safeLine(in.InspectedRef, 120), safeLine(in.Branch, 120))
+					safeLine(in.InspectedRepo, 200), safeLine(in.InspectedRef, 120), safeLine(fallbackBranch, 120))
 			} else {
 				fmt.Fprintf(&b, "- Inspected repo ref: %s @ %s\n",
 					safeLine(in.InspectedRepo, 200), safeLine(in.InspectedRef, 120))

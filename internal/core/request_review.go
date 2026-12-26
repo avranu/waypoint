@@ -890,7 +890,16 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 			s.log.WarnContext(ctx, "request review: repo default branch lookup failed", "repo", cand.repo, "err", derr)
 			continue
 		}
-		ref, label := resolveRequestReviewRefs(ctx, cl, f, sr.Repo, cand.branches, baseRef)
+		// Prefer non-default candidate branches (e.g. a pushed same-repo PR head)
+		// before falling back to baseRef, even when the asking session itself
+		// sits on baseRef (WP-2857).
+		var nonBase []string
+		for _, br := range cand.branches {
+			if !strings.EqualFold(br, baseRef) {
+				nonBase = append(nonBase, br)
+			}
+		}
+		ref, label := resolveRequestReviewRefs(ctx, cl, f, sr.Repo, nonBase, baseRef)
 		if ref == "" {
 			continue
 		}
@@ -898,15 +907,18 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		if err != nil {
 			continue
 		}
-		matchedCand := slices.ContainsFunc(cand.branches, func(b string) bool { return strings.EqualFold(b, label) })
-		branchFallback := len(cand.branches) > 0 && !matchedCand
+		matchedNonBase := slices.ContainsFunc(nonBase, func(b string) bool { return strings.EqualFold(b, label) })
+		branchFallback := len(nonBase) > 0 && !matchedNonBase
 		primaryBranch := ""
-		if len(cand.branches) > 0 {
+		if len(nonBase) > 0 {
+			primaryBranch = nonBase[0]
+		} else if len(cand.branches) > 0 {
 			primaryBranch = cand.branches[0]
 		}
 		if in != nil {
 			in.InspectedRepo = sr.Repo
 			in.InspectedRef = label
+			in.InspectedBranch = primaryBranch
 			in.BranchFallback = branchFallback
 			if in.Repo == "" {
 				in.Repo = sr.Repo
@@ -1044,7 +1056,10 @@ func collectRequestIssueKeys(r *Request) []string {
 	var out []string
 	add := func(key string) {
 		key = strings.ToUpper(strings.TrimSpace(key))
-		if key == "" || seen[key] || len(out) >= 4 {
+		// Keep a generous raw candidate cap so non-issue tokens matching
+		// issueKeyRE (SHA-256, UTF-8, TLS-1, HTTP-404) or invisible keys don't
+		// crowd out real Waypoint issues before DB verification (WP-2857).
+		if key == "" || seen[key] || len(out) >= 24 {
 			return
 		}
 		seen[key] = true
@@ -1084,9 +1099,13 @@ func (s *Service) loadRequestReviewRefIssues(ctx context.Context, owner *Actor, 
 	if len(keys) == 0 {
 		return nil, nil
 	}
+	const maxResolvedRefIssues = 4
 	var out []requestreview.ReferencedIssue
 	var ids []int64
 	for _, key := range keys {
+		if len(out) >= maxResolvedRefIssues {
+			break
+		}
 		iss, _, err := s.getIssueFor(ctx, s.db.R, owner, key, RoleViewer, true)
 		if err != nil || iss == nil {
 			continue

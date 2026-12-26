@@ -235,6 +235,28 @@ func TestClosingLinesAndAskAboutParkPreserveLongQuestionBeyond500Chars(t *testin
 	if !strings.Contains(got4k.Body, "TAIL_MARKER_END") {
 		t.Fatalf("4.5KB park request body did not preserve full question tail")
 	}
+
+	// Long repo name (>75 chars) + huge Because/body + >4KB question must cap
+	// Title to maxRequestTitle so splitTitle never pushes Body over 40KB and
+	// silently drops the park request.
+	longRepoPR := *pr
+	longRepoPR.Repo = "homelab-organization-with-a-very-long-name/infrastructure-deployment-repository-extra"
+	hugeBecause := strings.Repeat("egress-policy-explanation ", 1600) // ~41.6KB
+	be.s.askAboutPark(be.ctx, b, &longRepoPR, &BabysitRound{N: 3, Question: q4k, Because: hugeBecause}, q4k)
+	page3, err := be.s.ListRequests(be.ctx, be.admin, RequestQuery{State: RequestOpen})
+	if err != nil || len(page3.Requests) != 3 {
+		t.Fatalf("ListRequests after long-repo + 40KB-body park = %d, err=%v (want 3; request must not be dropped)", len(page3.Requests), err)
+	}
+	gotLong, err := be.s.PeekRequest(be.ctx, be.admin, page3.Requests[0].Ref)
+	if err != nil {
+		t.Fatalf("PeekRequest(long-repo park): %v", err)
+	}
+	if len([]rune(gotLong.Title)) > maxRequestTitle {
+		t.Fatalf("park title exceeded maxRequestTitle (%d runes)", len([]rune(gotLong.Title)))
+	}
+	if !strings.Contains(gotLong.Body, "TAIL_MARKER_END") {
+		t.Fatalf("long-repo + huge-Because park lost full question tail")
+	}
 }
 
 // Rounds that make progress don't count against the budget; three that

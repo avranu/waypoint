@@ -111,12 +111,14 @@ type Input struct {
 	SessionTitle string
 
 	// InspectedRepo / InspectedRef record the verified forge repository and ref
-	// that read-only repo tools are pinned to (if any). BranchFallback is true
-	// when the request/session named a branch that was not found on the forge,
-	// so tools fell back to InspectedRef (e.g. default branch; WP-2857).
-	InspectedRepo  string
-	InspectedRef   string
-	BranchFallback bool
+	// that read-only repo tools are pinned to (if any). InspectedBranch is the
+	// candidate branch requested for InspectedRepo, and BranchFallback is true
+	// when that branch was not found on the forge so tools fell back to
+	// InspectedRef (e.g. default branch; WP-2857).
+	InspectedRepo   string
+	InspectedRef    string
+	InspectedBranch string
+	BranchFallback  bool
 
 	IssueKey         string
 	IssueTitle       string

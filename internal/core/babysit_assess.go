@@ -980,6 +980,8 @@ func (s *Service) askAboutPark(ctx context.Context, b *Babysit, pr *PullRequest,
 			headerStr := kernel.TruncateBytes(header.String(), budget) + "\n\n"
 			header.Reset()
 			header.WriteString(headerStr)
+		} else {
+			header.Reset()
 		}
 	} else if len(quoted) > rem {
 		quoted = kernel.TruncateBytes(quoted, rem-1) + "\n"
@@ -988,7 +990,10 @@ func (s *Service) askAboutPark(ctx context.Context, b *Babysit, pr *PullRequest,
 	if len(bodyStr) > maxRequestBody {
 		bodyStr = kernel.TruncateBytes(bodyStr, maxRequestBody)
 	}
-	in := RequestInput{Kind: RequestQuestion, Title: fmt.Sprintf("%s#%d: %s", pr.Repo, pr.Number, excerpt(question, 120)), Body: bodyStr,
+	// Cap Title to maxRequestTitle runes so createRequestTx's splitTitle never
+	// prepends Title onto a maxRequestBody-sized Body and rejects the request.
+	title := excerpt(fmt.Sprintf("%s#%d: %s", pr.Repo, pr.Number, excerpt(question, 120)), maxRequestTitle)
+	in := RequestInput{Kind: RequestQuestion, Title: title, Body: bodyStr,
 		Questions: []Question{{Question: qText}}, ToolUseID: key, Followup: "never"}
 	projectKey, err := s.attachedProjectKey(ctx, pr.ForgeID, pr.Repo)
 	if readFault(err) {

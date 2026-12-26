@@ -1535,4 +1535,80 @@ func TestRequestReviewSameRepoPRBranchPriorityAndNotificationScoping(t *testing.
 	if anaUnread != 0 || bobUnread != 1 {
 		t.Fatalf("notification scoping wrong: anaUnread=%d bobUnread=%d, want 0/1", anaUnread, bobUnread)
 	}
+
+	// Session sitting on pushed baseRef ("main") with a same-repo pushed PR
+	// ("feat/pushed-pr") must inspect the PR head branch instead of stopping on main.
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'acme/app', branch = 'main' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	loadedMain, err := r.s.loadRequestForReview(r.ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inMain := r.s.buildRequestReviewInput(r.ctx, loadedMain)
+	tcMain := r.s.requestReviewTools(r.ctx, loadedMain, &inMain)
+	if tcMain == nil || inMain.InspectedRef != "feat/pushed-pr" || inMain.BranchFallback {
+		t.Fatalf("session on main + pushed PR should inspect feat/pushed-pr, got ref=%q fallback=%v", inMain.InspectedRef, inMain.BranchFallback)
+	}
+
+	// Non-issue tokens matching issueKeyRE (SHA-256, UTF-8, TLS-1, HTTP-404)
+	// appearing before a real issue key must not crowd out real Waypoint issues.
+	realIss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Real tracked issue after noise"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noisyReq := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestQuestion,
+		Title:   "Verify SHA-256 UTF-8 TLS-1 HTTP-404 RFC-7231 before " + realIss.Key,
+		Body:    "Checking SHA-256, UTF-8, TLS-1, HTTP-404, and " + realIss.Key + " details.",
+		Questions: []Question{{
+			Question: "Confirm " + realIss.Key + " checksums?",
+			Choices:  []Choice{{Label: "Yes", Description: "Proceed"}, {Label: "No", Description: "Hold"}},
+		}},
+	})
+	r.s.Wait()
+	loadedNoisy, err := r.s.loadRequestForReview(r.ctx, noisyReq.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inNoisy := r.s.buildRequestReviewInput(r.ctx, loadedNoisy)
+	if len(inNoisy.ReferencedIssues) != 1 || inNoisy.ReferencedIssues[0].Key != realIss.Key {
+		t.Fatalf("expected %s to be resolved past SHA-256/UTF-8/TLS-1/HTTP-404 noise, got %+v", realIss.Key, inNoisy.ReferencedIssues)
+	}
+
+	// Cross-repo fallback must name the inspected PR's missing branch in BOTH
+	// system prompt and user prompt (not the session's unrelated branch).
+	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+		VALUES (?, 'acme/app', 100, 'Deleted branch PR', 'ana', 'https://git.example/acme/app/pulls/100', 'main', 'feat/deleted-pr', 'sha100', 'open', ?, ?)`,
+		fid, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'other/unattached', branch = 'local-other-branch' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	crossReq := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestQuestion,
+		Title:   "Question about acme/app#100",
+		Body:    "Review acme/app#100 changes on feat/deleted-pr.",
+		Questions: []Question{{
+			Question: "Proceed with acme/app#100?",
+			Choices:  []Choice{{Label: "Yes", Description: "Proceed"}, {Label: "No", Description: "Stop"}},
+		}},
+	})
+	r.s.Wait()
+	loadedCross, err := r.s.loadRequestForReview(r.ctx, crossReq.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inCross := r.s.buildRequestReviewInput(r.ctx, loadedCross)
+	tcCross := r.s.requestReviewTools(r.ctx, loadedCross, &inCross)
+	if tcCross == nil || !inCross.BranchFallback || inCross.InspectedBranch != "feat/deleted-pr" {
+		t.Fatalf("expected cross-repo fallback on feat/deleted-pr, got fallback=%v inspectedBranch=%q", inCross.BranchFallback, inCross.InspectedBranch)
+	}
+	promptCross, _ := requestreview.BuildPrompt(inCross)
+	if !strings.Contains(tcCross.toolSystem, `"feat/deleted-pr"`) || !strings.Contains(promptCross, "fallback: branch feat/deleted-pr is not pushed") {
+		t.Fatalf("cross-repo fallback prompt/system mismatch:\nsys=%s\nprompt=%s", tcCross.toolSystem, promptCross)
+	}
 }
