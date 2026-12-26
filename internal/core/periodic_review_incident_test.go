@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func seedArmedDraftPR(t *testing.T, ae *agentEnv, forgeID int64, repo string, num int, armedAtMS int64, state string) int64 {
@@ -411,8 +412,8 @@ func TestPeriodicReviewClaudeQuotaExhaustedResilience(t *testing.T) {
 	ae.setClock(now)
 
 	dualBox := ae.runner(ae.admin, "dual-quota-box", func(r *RunnerRegistration) {
-		r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+		r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}, {Name: "opencode"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureOpenLLMs, FeatureUnreported}
 	})
 	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
 		t.Fatal(err)
@@ -457,7 +458,8 @@ func TestPeriodicReviewClaudeQuotaExhaustedResilience(t *testing.T) {
 		t.Fatalf("primary job CLI = %q, want antigravity", pIn.CLI)
 	}
 
-	// Complete primary review -> coverage verifier MUST skip exhausted claude/haiku and dispatch on Antigravity!
+	// Complete primary review -> coverage verifier MUST skip exhausted claude/haiku
+	// and non-confinable antigravity, dispatching on confinable opencode!
 	ae.finish(work1.Job.ID, "done", map[string]any{
 		"answer": "Checked everything on Antigravity.",
 		"structured": map[string]any{
@@ -479,10 +481,10 @@ func TestPeriodicReviewClaudeQuotaExhaustedResilience(t *testing.T) {
 
 	vWork := ae.rpoll(ae.admin, dualBox)
 	if vWork.Job == nil || vWork.Job.Kind != JobReview {
-		t.Fatalf("expected Antigravity JobReview verifier, got %+v", vWork.Job)
+		t.Fatalf("expected confinable opencode JobReview verifier, got %+v", vWork.Job)
 	}
 	vIn := agentJobOf(t, vWork.Job)
-	if vIn.CLI != "antigravity" || !vIn.ReadOnly || vIn.Permission != AgentRead {
+	if vIn.CLI != "opencode" || vIn.Model != opencode.OpenLLMsVerify || !vIn.ReadOnly || !vIn.Confine || vIn.Permission != AgentRead {
 		t.Fatalf("unexpected fallback verifier AgentJob: %+v", vIn)
 	}
 
@@ -954,5 +956,486 @@ func TestLatestPeriodicSnapshotSkipsIncidentRunsWithoutCadence(t *testing.T) {
 	snap := ae.s.latestPeriodicSnapshot(ae.ctx, ae.p.ID, "", false)
 	if snap == nil || snap.CapturedAt.UnixMilli() != at(1) {
 		t.Fatalf("project-wide baseline = %+v, want the scheduled run, not the incident run", snap)
+	}
+}
+
+// TestPeriodicReviewVerifyConfinableFallbackWhenClaudeQuotaExhausted proves
+// WP-2865: when default claude/haiku coverage verification is quota-blocked,
+// verification never queues non-confinable Antigravity on JobReview; instead
+// it routes to confinable opencode (openllms/review-verify with FeatureOpenLLMs,
+// else opencode default) or falls back cleanly to the LLM gateway.
+func TestPeriodicReviewVerifyConfinableFallbackWhenClaudeQuotaExhausted(t *testing.T) {
+	seedExhaustedClaude := func(t *testing.T, ae *agentEnv, now time.Time) {
+		t.Helper()
+		resetAt := now.Add(24 * time.Hour).UnixMilli()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+			INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model)
+			VALUES (?, ?, ?, 'seven_day', 100.0, ?, 'box', 'sess', 'opus')`,
+			ae.admin.ID(), now.Add(-5*time.Minute).UnixMilli(), QuotaPoolClaude, resetAt,
+		); err != nil {
+			t.Fatalf("seed exhausted Claude quota: %v", err)
+		}
+	}
+
+	completePrimary := func(t *testing.T, ae *agentEnv, box *Runner) {
+		t.Helper()
+		work := ae.rpoll(ae.admin, box)
+		if work.Job == nil || work.Job.Kind != JobAgent {
+			t.Fatalf("expected primary JobAgent, got %+v", work.Job)
+		}
+		ae.finish(work.Job.ID, "done", map[string]any{
+			"answer": "Primary review complete.",
+			"structured": map[string]any{
+				"summary":        "All checks evaluated.",
+				"overall_status": "healthy",
+				"check_results":  []map[string]any{},
+				"findings":       []map[string]any{},
+			},
+		}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+	}
+
+	assertNoUnconfinedVerifyJobs := func(t *testing.T, ae *agentEnv) {
+		t.Helper()
+		var bad int
+		if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = ? AND cli NOT IN ('claude', 'opencode')`,
+			periodicReviewVerifySrc).Scan(&bad); err != nil {
+			t.Fatal(err)
+		}
+		if bad != 0 {
+			t.Fatalf("found %d non-confinable verifier jobs, want 0", bad)
+		}
+	}
+
+	t.Run("opencode_openllms_fallback", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+		now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		ae.setClock(now)
+		// Drop default runner so only our test runner is active.
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runners`); err != nil {
+			t.Fatal(err)
+		}
+		no := false
+		box := ae.runner(ae.admin, "openllms-verify-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: "claude"},
+				{Name: "antigravity"},
+				{Name: "opencode", SignedIn: &no},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureOpenLLMs, FeatureUnreported}
+		})
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		seedExhaustedClaude(t, ae, now)
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.VerifyCoverage = true
+		cfg.VerifyModel = periodicreview.ModelChoice{CLI: "claude", Model: "haiku"}
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+		if err != nil {
+			t.Fatal(err)
+		}
+		completePrimary(t, ae, box)
+
+		vWork := ae.rpoll(ae.admin, box)
+		if vWork.Job == nil || vWork.Job.Kind != JobReview {
+			t.Fatalf("expected confinable opencode JobReview verifier, got %+v", vWork.Job)
+		}
+		vIn := agentJobOf(t, vWork.Job)
+		if vIn.CLI != "opencode" || vIn.Model != opencode.OpenLLMsVerify || !vIn.Confine || !vIn.ReadOnly || vIn.GatewayWeakest != reviewFloorBar || vIn.GatewayPaid != "fallback" {
+			t.Fatalf("unexpected opencode OpenLLMs verifier AgentJob: %+v", vIn)
+		}
+		assertNoUnconfinedVerifyJobs(t, ae)
+
+		checks := cfg.EnabledChecks(periodicreview.CadenceDaily)
+		vChecks := make([]map[string]any, 0, len(checks))
+		for _, ch := range checks {
+			vChecks = append(vChecks, map[string]any{"check_id": ch.ID, "status": "verified", "evidence": "checked"})
+		}
+		ae.finish(vWork.Job.ID, "done", map[string]any{
+			"answer":     "All verified.",
+			"structured": map[string]any{"summary": "All checks verified.", "checks": vChecks},
+		}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		done, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done.Status != periodicreview.StatusDone || done.CoverageVerified == nil || !*done.CoverageVerified {
+			t.Fatalf("expected done + coverage_verified=true, got status=%q cov=%v err=%q", done.Status, done.CoverageVerified, done.Error)
+		}
+	})
+
+	t.Run("opencode_default_when_runner_lacks_openllms_feature", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+		now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		ae.setClock(now)
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runners`); err != nil {
+			t.Fatal(err)
+		}
+		box := ae.runner(ae.admin, "plain-opencode-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: "claude"},
+				{Name: "antigravity"},
+				{Name: "opencode"},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+		})
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		seedExhaustedClaude(t, ae, now)
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.VerifyCoverage = true
+		cfg.VerifyModel = periodicreview.ModelChoice{CLI: "claude", Model: "haiku"}
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily); err != nil {
+			t.Fatal(err)
+		}
+		completePrimary(t, ae, box)
+
+		vWork := ae.rpoll(ae.admin, box)
+		if vWork.Job == nil || vWork.Job.Kind != JobReview {
+			t.Fatalf("expected plain opencode JobReview verifier, got %+v", vWork.Job)
+		}
+		vIn := agentJobOf(t, vWork.Job)
+		if vIn.CLI != "opencode" || vIn.Model != "" || !vIn.Confine || !vIn.ReadOnly {
+			t.Fatalf("expected default opencode verifier without openllms model, got %+v", vIn)
+		}
+		assertNoUnconfinedVerifyJobs(t, ae)
+	})
+
+	t.Run("no_opencode_falls_back_to_gateway_never_antigravity", func(t *testing.T) {
+		checks := periodicreview.DefaultConfig().EnabledChecks(periodicreview.CadenceDaily)
+		vChecks := make([]map[string]any, 0, len(checks))
+		for _, ch := range checks {
+			vChecks = append(vChecks, map[string]any{"check_id": ch.ID, "status": "verified", "evidence": "verified by gateway"})
+		}
+		gwResp, _ := json.Marshal(map[string]any{"summary": "All checks verified.", "checks": vChecks})
+		fake := &fakeTriageLLM{resp: string(gwResp)}
+		ae := quietTriageEnv(t, fake)
+		now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		ae.setClock(now)
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runners`); err != nil {
+			t.Fatal(err)
+		}
+		box := ae.runner(ae.admin, "ag-claude-only-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+		})
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		seedExhaustedClaude(t, ae, now)
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.VerifyCoverage = true
+		cfg.VerifyModel = periodicreview.ModelChoice{CLI: "claude", Model: "haiku"}
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+		if err != nil {
+			t.Fatal(err)
+		}
+		completePrimary(t, ae, box)
+
+		// Must NOT queue any verifier runner job (no Antigravity JobReview!);
+		// instead gateway verifies directly.
+		var verifyJobs int
+		if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = ?`, periodicReviewVerifySrc).Scan(&verifyJobs); err != nil {
+			t.Fatal(err)
+		}
+		if verifyJobs != 0 {
+			t.Fatalf("expected 0 runner verify jobs when only antigravity is available, got %d", verifyJobs)
+		}
+		done, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done.Status != periodicreview.StatusDone || done.CoverageVerified == nil || !*done.CoverageVerified {
+			t.Fatalf("expected gateway-verified done run, got status=%q cov=%v err=%q", done.Status, done.CoverageVerified, done.Error)
+		}
+	})
+
+	t.Run("legacy_antigravity_verify_model_skipped_for_confinable_runner", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+		now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		ae.setClock(now)
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runners`); err != nil {
+			t.Fatal(err)
+		}
+		box := ae.runner(ae.admin, "legacy-verify-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "antigravity"}, {Name: "opencode"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureOpenLLMs, FeatureUnreported}
+		})
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.VerifyCoverage = true
+		cfg.VerifyModel = periodicreview.ModelChoice{CLI: "antigravity", Model: "gemini-4-neon", Effort: "low"}
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily); err != nil {
+			t.Fatal(err)
+		}
+		completePrimary(t, ae, box)
+
+		vWork := ae.rpoll(ae.admin, box)
+		if vWork.Job == nil || vWork.Job.Kind != JobReview {
+			t.Fatalf("expected confinable opencode JobReview, got %+v", vWork.Job)
+		}
+		vIn := agentJobOf(t, vWork.Job)
+		if vIn.CLI != "opencode" {
+			t.Fatalf("verifier CLI = %q, want opencode (never antigravity)", vIn.CLI)
+		}
+		assertNoUnconfinedVerifyJobs(t, ae)
+	})
+}
+
+// TestPeriodicReviewPrimaryNonQuotaFailureFallsBackToSafetyModels proves
+// WP-2865: when cfg.Model fails with a non-quota error and no explicit
+// FallbackModels are configured, periodicPrimaryChain still falls back across
+// runner safety models instead of dropping straight to gateway or failing.
+func TestPeriodicReviewPrimaryNonQuotaFailureFallsBackToSafetyModels(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runners`); err != nil {
+		t.Fatal(err)
+	}
+	box := ae.runner(ae.admin, "primary-safety-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+	})
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := periodicreview.DefaultConfig()
+	cfg.Model = periodicreview.ModelChoice{CLI: "claude", Model: "opus", Effort: "high"}
+	cfg.FallbackModels = nil
+	cfg.VerifyCoverage = false
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1 := ae.rpoll(ae.admin, box)
+	if w1.Job == nil {
+		t.Fatal("expected initial claude/opus primary job")
+	}
+	// Fail with a non-quota error (does not trigger auditSpent or quota hold).
+	ae.finish(w1.Job.ID, "failed", nil, "claude process exited with status 1: unexpected EOF")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	mid, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mid.Status != periodicreview.StatusRunning || !strings.HasPrefix(mid.Model, "antigravity/") {
+		t.Fatalf("expected non-quota failure to fall back to antigravity safety runner model, got status=%q model=%q err=%q", mid.Status, mid.Model, mid.Error)
+	}
+	w2 := ae.rpoll(ae.admin, box)
+	if w2.Job == nil {
+		t.Fatal("expected safety fallback primary job to be claimed")
+	}
+	in2 := agentJobOf(t, w2.Job)
+	if in2.CLI != "antigravity" || in2.Model != periodicreview.DefaultModelName {
+		t.Fatalf("fallback job = %s/%s, want antigravity/%s", in2.CLI, in2.Model, periodicreview.DefaultModelName)
+	}
+}
+
+// TestPeriodicReviewSameModelDifferentEffortFallback proves WP-2865:
+// ModelChoice.Label() includes Effort so same-model fallback entries with
+// different efforts are not collapsed in chain dedup or tried-model tracking.
+func TestPeriodicReviewSameModelDifferentEffortFallback(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runners`); err != nil {
+		t.Fatal(err)
+	}
+	box := ae.runner(ae.admin, "effort-fallback-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+	})
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := periodicreview.DefaultConfig()
+	cfg.Model = periodicreview.ModelChoice{CLI: "claude", Model: "opus", Effort: "high"}
+	cfg.FallbackModels = []periodicreview.ModelChoice{
+		{CLI: "claude", Model: "opus", Effort: "low"},
+	}
+	cfg.VerifyCoverage = false
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1 := ae.rpoll(ae.admin, box)
+	if w1.Job == nil {
+		t.Fatal("expected initial claude/opus:high job")
+	}
+	in1 := agentJobOf(t, w1.Job)
+	if in1.CLI != "claude" || in1.Model != "opus" || in1.Effort != "high" {
+		t.Fatalf("first job = %+v, want claude/opus effort=high", in1)
+	}
+	ae.finish(w1.Job.ID, "failed", nil, "timed out at high effort")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	mid, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus:low" {
+		t.Fatalf("expected fallback to claude/opus:low, got status=%q model=%q err=%q", mid.Status, mid.Model, mid.Error)
+	}
+	w2 := ae.rpoll(ae.admin, box)
+	if w2.Job == nil {
+		t.Fatal("expected claude/opus:low fallback job to be claimed")
+	}
+	in2 := agentJobOf(t, w2.Job)
+	if in2.CLI != "claude" || in2.Model != "opus" || in2.Effort != "low" {
+		t.Fatalf("second job = %+v, want claude/opus effort=low", in2)
+	}
+}
+
+// TestPeriodicReviewVerifyFailureRotationAndQuotaAttribution proves WP-2865:
+//  1. When opencode/openllms/review-verify fails, tryFallbackPeriodicVerify
+//     rotates cleanly to plain opencode, skips quota-blocked claude/haiku,
+//     and finishes via the LLM gateway without looping or queuing antigravity.
+//  2. notePeriodicJobLimit strips the :effort suffix from fallback labels so
+//     auditSpent attributes plan-limit exhaustion to the base cli/model.
+func TestPeriodicReviewVerifyFailureRotationAndQuotaAttribution(t *testing.T) {
+	checks := periodicreview.DefaultConfig().EnabledChecks(periodicreview.CadenceDaily)
+	vChecks := make([]map[string]any, 0, len(checks))
+	for _, ch := range checks {
+		vChecks = append(vChecks, map[string]any{"check_id": ch.ID, "status": "verified", "evidence": "verified by gateway"})
+	}
+	gwResp, _ := json.Marshal(map[string]any{"summary": "Verified after runner fallbacks.", "checks": vChecks})
+	fake := &fakeTriageLLM{resp: string(gwResp)}
+	ae := quietTriageEnv(t, fake)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runners`); err != nil {
+		t.Fatal(err)
+	}
+	box := ae.runner(ae.admin, "verify-rotate-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}, {Name: "opencode"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureOpenLLMs, FeatureUnreported}
+	})
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Exhaust Claude weekly quota.
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+		INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model)
+		VALUES (?, ?, ?, 'seven_day', 100.0, ?, 'box', 'sess', 'opus')`,
+		ae.admin.ID(), now.Add(-5*time.Minute).UnixMilli(), QuotaPoolClaude, now.Add(24*time.Hour).UnixMilli(),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := periodicreview.DefaultConfig()
+	cfg.VerifyCoverage = true
+	cfg.VerifyModel = periodicreview.ModelChoice{CLI: "claude", Model: "haiku"}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Complete primary review on Antigravity.
+	pw := ae.rpoll(ae.admin, box)
+	if pw.Job == nil || pw.Job.Kind != JobAgent {
+		t.Fatalf("expected primary JobAgent, got %+v", pw.Job)
+	}
+	ae.finish(pw.Job.ID, "done", map[string]any{
+		"answer": "Primary review done.",
+		"structured": map[string]any{
+			"summary":        "All checks evaluated.",
+			"overall_status": "healthy",
+			"check_results":  []map[string]any{},
+			"findings":       []map[string]any{},
+		},
+	}, "")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	// Verifier attempt 1: opencode/openllms/review-verify -> fail with no_model_at_bar.
+	vw1 := ae.rpoll(ae.admin, box)
+	if vw1.Job == nil || vw1.Job.Kind != JobReview {
+		t.Fatalf("expected first verifier JobReview, got %+v", vw1.Job)
+	}
+	v1 := agentJobOf(t, vw1.Job)
+	if v1.CLI != "opencode" || v1.Model != opencode.OpenLLMsVerify {
+		t.Fatalf("verifier attempt 1 = %s/%s, want opencode/%s", v1.CLI, v1.Model, opencode.OpenLLMsVerify)
+	}
+	ae.finish(vw1.Job.ID, "failed", nil, "opencode's model refused: no_model_at_bar")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	// Verifier attempt 2: plain opencode default -> fail with transient error.
+	vw2 := ae.rpoll(ae.admin, box)
+	if vw2.Job == nil || vw2.Job.Kind != JobReview {
+		t.Fatalf("expected second verifier JobReview on plain opencode, got %+v", vw2.Job)
+	}
+	v2 := agentJobOf(t, vw2.Job)
+	if v2.CLI != "opencode" || v2.Model != "" {
+		t.Fatalf("verifier attempt 2 = %s/%s, want opencode (empty model)", v2.CLI, v2.Model)
+	}
+	ae.finish(vw2.Job.ID, "failed", nil, "opencode exited 1")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+
+	// Claude/haiku is quota-blocked and Antigravity is non-confinable, so
+	// verification must settle cleanly via LLM gateway with ZERO unconfined jobs.
+	done, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != periodicreview.StatusDone || done.CoverageVerified == nil || !*done.CoverageVerified {
+		t.Fatalf("expected gateway-verified done run after opencode rotation, got status=%q cov=%v err=%q", done.Status, done.CoverageVerified, done.Error)
+	}
+	var badVerify int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = ? AND cli NOT IN ('claude', 'opencode')`, periodicReviewVerifySrc).Scan(&badVerify); err != nil {
+		t.Fatal(err)
+	}
+	if badVerify != 0 {
+		t.Fatalf("expected 0 non-confinable verify jobs, got %d", badVerify)
+	}
+
+	// Verify notePeriodicJobLimit strips :effort from fallback labels so
+	// auditSpent matches base model queries.
+	ae.s.notePeriodicJobLimit(ae.ctx, ae.admin.ID(), &stepJob{
+		State: "failed",
+		Error: "You've hit your usage limit. Try again in 2 hours.",
+	}, "antigravity/gemini-4-neon:high")
+	if !ae.s.auditModelSpent(ae.ctx, ae.admin.ID(), AgentModel{CLI: assessorCLI, Model: periodicreview.DefaultModelName}, now) {
+		t.Fatal("expected auditModelSpent=true for base antigravity/gemini-4-neon after effort-suffixed fallback label")
 	}
 }

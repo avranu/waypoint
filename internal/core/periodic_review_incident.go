@@ -15,6 +15,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -1568,9 +1569,13 @@ var (
 		{CLI: assessorCLI, Model: periodicreview.DefaultModelName, Effort: periodicreview.DefaultModelEffort},
 		{CLI: assessorCLI, Model: "claude-sonnet-5-5", Effort: "high"},
 	}
+	// periodicQuotaSafetyVerify lists strictly confinable CLIs (reviewCLIs:
+	// claude, opencode) because coverage verification runs on confined
+	// JobReview jobs (WP-2865).
 	periodicQuotaSafetyVerify = []periodicreview.ModelChoice{
-		{CLI: assessorCLI, Model: periodicreview.DefaultModelName, Effort: "low"},
-		{CLI: assessorCLI, Model: "claude-sonnet-5-5", Effort: "low"},
+		{CLI: "opencode", Model: opencode.OpenLLMsVerify},
+		{CLI: "opencode"},
+		{CLI: claudeCLI, Model: periodicreview.DefaultVerifyModel},
 	}
 )
 
@@ -1606,9 +1611,10 @@ func (s *Service) periodicModelQuotaBlocked(ctx context.Context, ownerID, projec
 }
 
 // periodicPrimaryChain builds the ordered runner model chain for a periodic
-// review run. When any configured candidate is quota-blocked (e.g., Claude
-// weekly quota exhausted), non-Claude Antigravity safety fallbacks are appended
-// (deduplicated) so admin reviews remain operational.
+// review run. Configured primary and fallback models come first, followed by
+// deduplicated non-Claude Antigravity safety models so both quota exhaustion
+// and non-quota runner failures can fall back across runners before dropping
+// to the LLM gateway (WP-2568, WP-2865).
 func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID int64, cfg periodicreview.Config, now time.Time) []periodicreview.ModelChoice {
 	chain := make([]periodicreview.ModelChoice, 0, 1+len(cfg.FallbackModels)+len(periodicQuotaSafetyPrimary))
 	seen := map[string]bool{}
@@ -1624,36 +1630,36 @@ func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID i
 	for _, fb := range cfg.FallbackModels {
 		add(fb)
 	}
-	anyBlocked := false
-	for _, m := range chain {
-		if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, m, now) {
-			anyBlocked = true
-			break
-		}
-	}
-	if anyBlocked {
-		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
-			add(sf)
-		}
+	for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
+		add(sf)
 	}
 	return chain
 }
 
 // periodicVerifyChain builds the ordered runner model chain for coverage
-// verification. When the configured verify_model is quota-blocked (e.g.,
-// default claude/haiku under Claude quota exhaustion), non-Claude Antigravity
-// fallbacks are appended before falling back to the LLM gateway.
+// verification. Because verification runs as a confined JobReview, only
+// confinable CLIs (reviewCLIs: claude, opencode) are included, and confinable
+// opencode/claude safety fallbacks are always appended (deduplicated) before
+// falling back to the LLM gateway (WP-2865).
 func (s *Service) periodicVerifyChain(ctx context.Context, ownerID, projectID int64, cfg periodicreview.Config, now time.Time) []periodicreview.ModelChoice {
-	chain := []periodicreview.ModelChoice{cfg.VerifyModel}
-	seen := map[string]bool{cfg.VerifyModel.Label(): true}
-	if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, cfg.VerifyModel, now) {
-		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
-			lbl := sf.Label()
-			if !seen[lbl] {
-				seen[lbl] = true
-				chain = append(chain, sf)
-			}
+	chain := make([]periodicreview.ModelChoice, 0, 1+len(periodicQuotaSafetyVerify))
+	seen := map[string]bool{}
+	add := func(m periodicreview.ModelChoice) {
+		cli := strings.ToLower(strings.TrimSpace(m.CLI))
+		if !slices.Contains(reviewCLIs, cli) {
+			return
 		}
+		m.CLI = cli
+		lbl := m.Label()
+		if seen[lbl] {
+			return
+		}
+		seen[lbl] = true
+		chain = append(chain, m)
+	}
+	add(cfg.VerifyModel)
+	for _, sf := range periodicQuotaSafetyVerify {
+		add(sf)
 	}
 	return chain
 }
@@ -1683,7 +1689,11 @@ func (s *Service) periodicRunTriedModels(ctx context.Context, source string, run
 		count++
 		var aj AgentJob
 		if json.Unmarshal([]byte(raw), &aj) == nil {
-			lbl := periodicreview.ModelChoice{CLI: strings.ToLower(strings.TrimSpace(aj.CLI)), Model: strings.TrimSpace(aj.Model)}.Label()
+			lbl := periodicreview.ModelChoice{
+				CLI:    strings.ToLower(strings.TrimSpace(aj.CLI)),
+				Model:  strings.TrimSpace(aj.Model),
+				Effort: strings.ToLower(strings.TrimSpace(aj.Effort)),
+			}.Label()
 			tried[lbl] = true
 		}
 	}
@@ -1701,7 +1711,7 @@ func (s *Service) notePeriodicJobLimit(ctx context.Context, ownerID int64, job *
 	if !PlanLimitText(job.Error) || strings.Contains(strings.ToLower(job.Error), "rate limit") {
 		return
 	}
-	cli, model := s.periodicStepJobCLIModel(ctx, job.ID, fallbackLabel)
+	cli, model, _ := s.periodicStepJobCLIModel(ctx, job.ID, fallbackLabel)
 	if cli == "" {
 		return
 	}
@@ -1710,7 +1720,21 @@ func (s *Service) notePeriodicJobLimit(ctx context.Context, ownerID int64, job *
 	s.auditSpent.noteUntil(s.now(), until, ownerID, cli, model)
 }
 
-func (s *Service) periodicStepJobCLIModel(ctx context.Context, jobID int64, fallbackLabel string) (cli, model string) {
+func splitPeriodicLabelEffort(s string) (base, effort string) {
+	idx := strings.LastIndexByte(s, ':')
+	if idx <= 0 || idx == len(s)-1 {
+		return s, ""
+	}
+	eff := strings.ToLower(strings.TrimSpace(s[idx+1:]))
+	switch eff {
+	case "low", "medium", "high", "xhigh", "max":
+		return strings.TrimSpace(s[:idx]), eff
+	default:
+		return s, ""
+	}
+}
+
+func (s *Service) periodicStepJobCLIModel(ctx context.Context, jobID int64, fallbackLabel string) (cli, model, effort string) {
 	if jobID > 0 {
 		var rawInput string
 		if err := s.db.R.QueryRowContext(ctx, `SELECT input FROM runner_jobs WHERE id = ?`, jobID).Scan(&rawInput); err == nil {
@@ -1718,16 +1742,22 @@ func (s *Service) periodicStepJobCLIModel(ctx context.Context, jobID int64, fall
 			if json.Unmarshal([]byte(rawInput), &aj) == nil {
 				cli = strings.ToLower(strings.TrimSpace(aj.CLI))
 				model = strings.TrimSpace(aj.Model)
+				effort = strings.ToLower(strings.TrimSpace(aj.Effort))
 			}
 		}
 	}
 	if cli == "" && fallbackLabel != "" {
-		if c, m, ok := strings.Cut(fallbackLabel, "/"); ok {
+		lbl := strings.TrimSpace(fallbackLabel)
+		if c, m, ok := strings.Cut(lbl, "/"); ok {
 			cli = strings.ToLower(strings.TrimSpace(c))
-			model = strings.TrimSpace(m)
+			m = strings.TrimSpace(m)
+			model, effort = splitPeriodicLabelEffort(m)
+		} else {
+			base, eff := splitPeriodicLabelEffort(lbl)
+			cli, effort = strings.ToLower(base), eff
 		}
 	}
-	return cli, model
+	return cli, model, effort
 }
 
 func periodicChecksForRun(rec *periodicRunRecord, cfg periodicreview.Config) []periodicreview.CheckConfig {
@@ -1757,10 +1787,10 @@ func (s *Service) tryFallbackPeriodicVerify(
 	if failedJob == nil {
 		return false
 	}
-	failedCLI, failedModel := s.periodicStepJobCLIModel(ctx, failedJob.ID, "")
+	failedCLI, failedModel, failedEffort := s.periodicStepJobCLIModel(ctx, failedJob.ID, "")
 	failedLabel := ""
 	if failedCLI != "" || failedModel != "" {
-		failedLabel = periodicreview.ModelChoice{CLI: failedCLI, Model: failedModel}.Label()
+		failedLabel = periodicreview.ModelChoice{CLI: failedCLI, Model: failedModel, Effort: failedEffort}.Label()
 	}
 
 	tried, attempts := s.periodicRunTriedModels(ctx, periodicReviewVerifySrc, rec.ID)
@@ -1770,23 +1800,6 @@ func (s *Service) tryFallbackPeriodicVerify(
 
 	now := s.now()
 	chain := s.periodicVerifyChain(ctx, ownerID, rec.ProjectID, cfg, now)
-	// Always append alternate runner verifier candidates on fallback (bounded
-	// by maxPeriodicJobAttempts and the tried set): Config has no separate
-	// VerifyFallbackModels list, so without appending periodicQuotaSafetyVerify
-	// here a non-quota failure on VerifyModel (e.g., empty or unparseable
-	// output) would try zero alternate runner models (6536.2).
-	if len(tried) > 0 && attempts < maxPeriodicJobAttempts {
-		inChain := map[string]bool{}
-		for _, m := range chain {
-			inChain[m.Label()] = true
-		}
-		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
-			if !inChain[sf.Label()] {
-				chain = append(chain, sf)
-				inChain[sf.Label()] = true
-			}
-		}
-	}
 
 	rep := unmarshalReviewReport(rec.ReportJSON)
 	logTail := ""
