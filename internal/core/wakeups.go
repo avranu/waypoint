@@ -268,26 +268,24 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	var cli, cliName, machine, state, agent, cwd, rawT3, rawPane string
 	var user, lastSeen int64
-	var stopped sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, cli, machine, state, user_id, agent, cwd, stopped_at, last_seen_at, t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ?`, sessionID).
-		Scan(&cli, &cliName, &machine, &state, &user, &agent, &cwd, &stopped, &lastSeen, &rawT3, &rawPane); err != nil {
+	var stopped, endedAt sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, cli, machine, state, user_id, agent, cwd, stopped_at, ended_at, last_seen_at, t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ?`, sessionID).
+		Scan(&cli, &cliName, &machine, &state, &user, &agent, &cwd, &stopped, &endedAt, &lastSeen, &rawT3, &rawPane); err != nil {
 		return false
 	}
 	nowMS := s.nowMS()
-	lapsed := nowMS-lastSeen > sessionEndedAfter.Milliseconds()
-	effState := sessionState(state, lastSeen, nowMS)
-	if effState == SessionEnded {
-		state = SessionEnded
-	}
 	cliName = strings.ToLower(strings.TrimSpace(cliName))
 	isNonClaude := cliName != "" && cliName != "claude"
 	t3Thread := cleanT3ThreadID(rawT3)
 	tmuxPane := cleanTmuxPane(rawPane)
 	useT3Fallback := false
+	lapsed := !sessionWithinWakeupWindow(lastSeen, nowMS, t3Thread != "")
+	effState := sessionState(state, lastSeen, nowMS)
+	if endedAt.Valid || state == SessionEnded || lapsed {
+		state = SessionEnded
+	}
 	if isNonClaude {
-		// A T3-backed thread whose subprocess emitted SessionEnd at turn end
-		// remains wakeable via `t3 thread send` until the session lapses (WP-2671).
-		if state == SessionEnded && (t3Thread == "" || lapsed) {
+		if state == SessionEnded {
 			skip("the session is ended")
 			return false
 		}
@@ -712,27 +710,58 @@ const repostNewsScanMax = 200
 // repostNewsBatchMax: paused or offline sessions cannot make a pass's work
 // grow without bound, nor keep live idle sessions after them from their news.
 func (s *Service) repostQueuedNews(ctx context.Context) {
+	s.retryPendingEventWakeups(ctx)
+	s.retryPendingPRMergeSubscriptions(ctx)
 	now := s.nowMS()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
-		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
-		AND x.last_seen_at > ?
-		AND x.left_alone_at IS NULL
+	endedCutoff := now - sessionEndedAfter.Milliseconds()
+	t3Cutoff := now - t3WakeupAfter.Milliseconds()
+	idleCutoff := now - sessionIdleAfter.Milliseconds()
+	repostCutoff := now - repostNewsAfter.Milliseconds()
+	afterID := s.repostNewsAfterID.Load()
+	const eligibleSessionSQL = `x.left_alone_at IS NULL
 		AND (
-			(x.t3_thread_id != '' AND (x.cli != '' AND x.cli != 'claude' OR x.state = ? OR x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
-			OR (x.ended_at IS NULL AND x.state != ? AND (x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
-			OR (x.ended_at IS NULL AND x.state != ? AND x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
-		)
+			(x.ended_at IS NULL AND x.state != ?
+				AND ((x.t3_thread_id != '' AND x.last_seen_at > ?) OR x.last_seen_at > ?)
+				AND (
+					((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
+					OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id != '')
+					OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
+				))
+			OR (x.t3_thread_id != '' AND (x.cli = '' OR x.cli = 'claude') AND x.last_seen_at > ?
+				AND (x.ended_at IS NOT NULL OR x.state IN (?, ?)))
+		)`
+	// #nosec G202 -- decidedStates is a package constant of fixed request state names.
+	query := `SELECT sid FROM (
+		SELECT m.session_id AS sid FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
+		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
+		AND ` + eligibleSessionSQL + `
 		AND m.created_at < ?
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%'
+			OR m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%')
 		AND m.session_id > ?
-		GROUP BY m.session_id
-		ORDER BY m.session_id ASC LIMIT ?`,
-		now-sessionEndedAfter.Milliseconds(),
-		SessionEnded, SessionIdle, SessionWorking,
-		SessionEnded, SessionIdle, SessionWorking,
-		SessionEnded, SessionIdle, SessionWorking, now-sessionIdleAfter.Milliseconds(),
-		now-repostNewsAfter.Milliseconds(),
-		s.repostNewsAfterID.Load(), repostNewsScanMax)
+		UNION
+		SELECT r.session_id AS sid FROM requests r JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.delivered_at IS NULL AND r.batch_until IS NULL AND r.via = ''
+		AND r.decided_at IS NOT NULL AND r.decided_at < ?
+		AND r.followup != 'never'
+		AND r.decision NOT IN ('auto', 'session')
+		AND (r.kind != 'permission' OR r.blocking = 1)
+		AND r.state IN ('` + strings.Join(decidedStates, "','") + `')
+		AND ` + eligibleSessionSQL + `
+		AND r.session_id > ?
+	) ORDER BY sid ASC LIMIT ?`
+	rows, err := s.db.R.QueryContext(ctx, query,
+		SessionEnded, t3Cutoff, endedCutoff,
+		SessionIdle, SessionWorking,
+		SessionIdle, SessionWorking, idleCutoff,
+		t3Cutoff, SessionEnded, SessionIdle,
+		repostCutoff, afterID,
+		repostCutoff,
+		SessionEnded, t3Cutoff, endedCutoff,
+		SessionIdle, SessionWorking,
+		SessionIdle, SessionWorking, idleCutoff,
+		t3Cutoff, SessionEnded, SessionIdle,
+		afterID, repostNewsScanMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "queued news to post again", "err", err)
 		return

@@ -80,9 +80,15 @@ func (e *aiWaitError) Unwrap() error { return &InvalidError{Msg: e.Error()} }
 
 // aiBudget is what the Service knows of the gateway's waits.
 type aiBudget struct {
-	mu     sync.Mutex
-	parked map[int64]aiPark
-	busy   map[askPark]busyPark
+	mu           sync.Mutex
+	parked       map[int64]aiPark
+	busy         map[askPark]busyPark
+	unavailCount map[modelKey]int
+}
+
+type modelKey struct {
+	pid   int64
+	model string
 }
 
 type aiPark struct{ until, checked time.Time }
@@ -171,6 +177,44 @@ func (s *Service) parkAsk(pid int64, names, priority, task string, until time.Ti
 		b.busy[k] = busyPark{until: until, task: task}
 	}
 	s.log.Info("the AI gateway asked to wait", "task", task, "models", names, "priority", priority, "until", until.UTC().Format(time.RFC3339))
+}
+
+// parkModelUnavailable records a persistent model-unavailable failure for
+// (pid, model) and parks asks using waitFn(streak). If an active park for
+// (pid, model, priority) already covers now (e.g. a concurrent in-flight
+// request already parked it), it reuses that park without double-counting the
+// streak (WP-2714).
+func (s *Service) parkModelUnavailable(pid int64, model, priority, task string, waitFn func(streak int) time.Duration) (until time.Time, wait time.Duration, streak int, parked bool) {
+	now := s.now()
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.busy == nil {
+		b.busy = map[askPark]busyPark{}
+	}
+	if b.unavailCount == nil {
+		b.unavailCount = map[modelKey]int{}
+	}
+	ak := askPark{pid: pid, names: model, priority: priority}
+	mk := modelKey{pid: pid, model: model}
+	if bp, ok := b.busy[ak]; ok && now.Before(bp.until) {
+		return bp.until, bp.until.Sub(now), b.unavailCount[mk], false
+	}
+	b.unavailCount[mk]++
+	streak = b.unavailCount[mk]
+	wait = waitFn(streak)
+	until = now.Add(wait)
+	b.busy[ak] = busyPark{until: until, task: task}
+	return until, wait, streak, true
+}
+
+// resetModelUnavailable clears the consecutive model-unavailable failure streak
+// for (pid, model) after a successful response (WP-2714).
+func (s *Service) resetModelUnavailable(pid int64, model string) {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.unavailCount, modelKey{pid: pid, model: model})
 }
 
 // noteWait parks what err says to wait for: the gateway's key when it is its

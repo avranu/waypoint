@@ -172,7 +172,7 @@ func init() {
 		if len(args) == 0 {
 			return glossaryLs(c, args)
 		}
-		return c.usage("no glossary command %q (to look a term up: wp define TERM)", args[0])
+		return c.unknownSubcommand(glossaryCmd, args[0], "(to look a term up: wp define TERM)")
 	}
 }
 
@@ -694,7 +694,7 @@ func init() {
 		if len(args) == 0 {
 			return designLs(c, args)
 		}
-		return c.usage("no design command %q (for a note's spec: wp spec TOPIC)", args[0])
+		return c.unknownSubcommand(designCmd, args[0], "(for a note's spec: wp spec TOPIC)")
 	}
 }
 
@@ -754,7 +754,23 @@ func (c *cli) noteIDIn(s, project string) (int64, error) {
 	if id, ok := numRef(s); ok {
 		return id, nil
 	}
-	if !designCodeRE.MatchString(strings.TrimSpace(s)) {
+	trimmed := strings.TrimSpace(s)
+	if !designCodeRE.MatchString(trimmed) {
+		if pageShapeRE.MatchString(trimmed) {
+			if c.cur != nil && pageCmd.sub(c.cur.name) != nil {
+				return 0, fmt.Errorf("%q is a page code, not a design note; try: wp page %s %s", s, c.cur.name, trimmed)
+			}
+			return 0, fmt.Errorf("%q is a page code, not a design note; try: wp page show %s or wp page edit %s", s, trimmed, trimmed)
+		}
+		if requestShapeRE.MatchString(trimmed) {
+			return 0, fmt.Errorf("%q is a request code, not a design note; try: wp request show %s", s, trimmed)
+		}
+		if k := normalKey(trimmed); keyRE.MatchString(k) {
+			if c.cur != nil && (c.cur.name == "edit" || c.cur.name == "show") {
+				return 0, fmt.Errorf("%q is an issue key, not a design note; try: wp %s %s", s, c.cur.name, k)
+			}
+			return 0, fmt.Errorf("%q is an issue key, not a design note; try: wp show %s", s, k)
+		}
 		return 0, fmt.Errorf("%q isn't a design note number or code like ADR7 (wp design ls lists them)", s)
 	}
 	path := "/api/v1/design/" + esc(strings.TrimSpace(s))

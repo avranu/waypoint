@@ -650,9 +650,6 @@ func (s *Service) returnFailedRun(ctx context.Context, reqID int64, runBy sql.Nu
 		s.log.ErrorContext(ctx, "send a failed command back to the agent", "request", reqID, "err", err)
 		return false
 	}
-	if back {
-		s.tellDecision(ctx, reqID)
-	}
 	return back
 }
 

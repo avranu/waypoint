@@ -344,9 +344,9 @@ func TestStageWakeupEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	bound := endedRes.Session
-	picked := e.s.resolveLiveStageSession(e.ctx, iss.Issue, StructuredStageRun{SessionID: &bound})
-	if picked == nil || picked.ID != liveRes.Session {
-		t.Fatalf("resolveLiveStageSession picked %v, want newer live session %d", picked, liveRes.Session)
+	picked, err := e.s.resolveLiveStageSession(e.ctx, iss.Issue, StructuredStageRun{SessionID: &bound})
+	if err != nil || picked == nil || picked.ID != liveRes.Session {
+		t.Fatalf("resolveLiveStageSession picked (%v, %v), want newer live session %d", picked, err, liveRes.Session)
 	}
 
 	// 2. c11397: ended T3 session notifies reporter when postToSession cannot push (no runner).
@@ -585,9 +585,9 @@ func TestStageHandoffEndedT3FreshSessionAndLapsedFallback(t *testing.T) {
 	if _, err := e.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ?, left_alone_at = ? WHERE id = ?`, iss.ID, a.clockNow().UnixMilli(), leftRes.Session); err != nil {
 		t.Fatal(err)
 	}
-	resolved := e.s.resolveLiveStageSession(e.ctx, iss.Issue, StructuredStageRun{SessionID: &sid})
-	if resolved == nil || resolved.ID != res.Session {
-		t.Fatalf("c11534: resolveLiveStageSession picked %+v, want bound wakeable T3 session %d", resolved, res.Session)
+	resolved, err := e.s.resolveLiveStageSession(e.ctx, iss.Issue, StructuredStageRun{SessionID: &sid})
+	if err != nil || resolved == nil || resolved.ID != res.Session {
+		t.Fatalf("c11534: resolveLiveStageSession picked (%+v, %v), want bound wakeable T3 session %d", resolved, err, res.Session)
 	}
 
 	// c11570: when the ONLY session on an issue is an open (>24h quiet, ended_at IS NULL)

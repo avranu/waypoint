@@ -190,6 +190,8 @@ type Service struct {
 	jobs       *jobLedger
 
 	feedbackBusy         atomic.Bool
+	safetyXCheckBusy     atomic.Bool
+	safetyDrillProbeBusy atomic.Bool
 	watchSweep           bgCoalescer
 	babysitStaleSweep    bgCoalescer
 	stageArbiterInFlight sync.Map
@@ -218,6 +220,11 @@ type Service struct {
 	// enqueueSessionBatch's holder re-check + 'sending' claim so AwaitShipNews
 	// and push delivery never double-deliver the same message (WP-2361).
 	shipClaimMu sync.Mutex
+	// pendingWakeups queues event-driven wakeups (safety release, stage abort,
+	// stage handoff, request decision) that hit a transient DB error so
+	// repostQueuedNews retries them once the DB recovers (WP-2737, Audit 5923.2).
+	pendingWakeupsMu sync.Mutex
+	pendingWakeups   []pendingEventWakeup
 
 	rnd             func() float64
 	beta            func(a, b float64) float64

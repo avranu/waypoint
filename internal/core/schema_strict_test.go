@@ -40,6 +40,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"rejection_verify":       rejectionVerifySchema,
 		"pr_overlap_reconcile":   prOverlapDecisionSchema,
 		"request_review":         requestReviewSchema,
+		"safety_cross_check":     safetyCrossCheckSchema,
 		"model_watch_crosscheck": modelWatchCrosscheckSchema,
 		"model_watch_audit":      modelWatchAuditSchema,
 	}
