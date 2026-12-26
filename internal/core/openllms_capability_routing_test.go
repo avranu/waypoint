@@ -582,11 +582,26 @@ func TestOpenLLMsFeatureRequiredAtClaimTime(t *testing.T) {
 	}
 	_ = plainBob
 	olModel := AgentModel{CLI: "opencode", Model: opencode.OpenLLMsReview}
-	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); why == "" {
-		t.Fatal("auditRunnersWhy accepted opencode/openllms/* on a runner lacking FeatureOpenLLMs")
+	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); why == "" || !strings.Contains(why, "OpenLLMs") {
+		t.Fatalf("auditRunnersWhy without FeatureOpenLLMs = %q, want OpenLLMs error", why)
 	}
 	if be.s.offClaudeRunnable(be.ctx, bob.User.ID, "", "")(olModel) {
 		t.Fatal("offClaudeRunnable returned true for opencode/openllms/* on a runner lacking FeatureOpenLLMs")
+	}
+	if be.s.hasOnlineAuditRunnerForModel(be.ctx, bob.User.ID, olModel) {
+		t.Fatal("hasOnlineAuditRunnerForModel returned true for opencode/openllms/* on a runner lacking FeatureOpenLLMs")
+	}
+	// Runner with FeatureOpenLLMs + SignedIn=false but lacking FeatureAudit must report older wp, not generic error.
+	if _, err := be.s.RegisterRunner(be.ctx, bob, RunnerRegistration{
+		Name:     "bob-old-ol-oc",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &no}},
+		Features: []string{FeatureOpenLLMs},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); !strings.Contains(why, "bob-old-ol-oc runs an older wp") {
+		t.Fatalf("auditRunnersWhy with old FeatureOpenLLMs runner = %q, want older wp message", why)
 	}
 	if _, err := be.s.RegisterRunner(be.ctx, bob, RunnerRegistration{
 		Name:     "bob-ol-oc",
@@ -601,6 +616,9 @@ func TestOpenLLMsFeatureRequiredAtClaimTime(t *testing.T) {
 	}
 	if !be.s.offClaudeRunnable(be.ctx, bob.User.ID, "", "")(olModel) {
 		t.Fatal("offClaudeRunnable returned false for opencode/openllms/* on FeatureOpenLLMs runner with SignedIn=false")
+	}
+	if !be.s.hasOnlineAuditRunnerForModel(be.ctx, bob.User.ID, olModel) {
+		t.Fatal("hasOnlineAuditRunnerForModel returned false for opencode/openllms/* on FeatureOpenLLMs runner with SignedIn=false")
 	}
 }
 

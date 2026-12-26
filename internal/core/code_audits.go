@@ -1086,17 +1086,26 @@ func (s *Service) auditRunnersWhy(ctx context.Context, owner int64, chain []Agen
 	}
 	for _, m := range chain {
 		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, auditNeeds("", m)) }) {
-			return oldAuditRunnerWhy(runners, m.CLI)
+			return oldAuditRunnerWhy(runners, auditNeeds("", m))
 		}
 	}
 	var clis []string
+	allOpenLLMs := false
 	for _, m := range chain {
 		if m.CLI != GatewayCLI && !slices.Contains(clis, m.CLI) {
 			clis = append(clis, m.CLI)
 		}
+		if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+			allOpenLLMs = true
+		}
 	}
 	if len(clis) == 0 {
 		return "no runner of yours runs a wp that can send an audit to the gateway yet: it updates itself, or run wp upgrade"
+	}
+	if len(clis) == 1 && clis[0] == "opencode" && allOpenLLMs && !slices.ContainsFunc(chain, func(m AgentModel) bool {
+		return m.CLI == "opencode" && !opencode.IsOpenLLMs(m.Model)
+	}) {
+		return "no runner of yours has opencode and OpenLLMs configured (configure OpenLLMs on a runner under Settings → Runners)"
 	}
 	name := strings.Join(clis, " or ")
 	if name == "cursor" {
@@ -1107,9 +1116,9 @@ func (s *Service) auditRunnersWhy(ctx context.Context, owner int64, chain []Agen
 
 // oldAuditRunnerWhy names a runner that has the CLI but whose wp predates
 // audits.
-func oldAuditRunnerWhy(runners []*Runner, cli string) string {
+func oldAuditRunnerWhy(runners []*Runner, n jobNeeds) string {
 	for _, r := range runners {
-		if runnerCanTake(r, jobNeeds{cli: cli}) && !slices.Contains(r.Features, FeatureAudit) {
+		if runnerCanTake(r, n) && !slices.Contains(r.Features, FeatureAudit) {
 			return fmt.Sprintf("%s runs an older wp that can't run audits: it updates itself, or run wp upgrade", r.Name)
 		}
 	}

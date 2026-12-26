@@ -145,9 +145,18 @@ func newAgentEnv(t *testing.T) *agentEnv {
 	box := se.runner(se.admin, "box", func(r *RunnerRegistration) {
 		r.AllowedDirs = []string{"/work"}
 		r.CLIs = []RunnerCLI{{Name: "opencode"}, {Name: "claude"}, {Name: "cursor"}}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported, FeatureOpenLLMs}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
 	})
 	return &agentEnv{shipEnv: se, box: box}
+}
+
+func (a *agentEnv) enableOpenLLMs() {
+	a.t.Helper()
+	a.box = a.runner(a.admin, "box", func(r *RunnerRegistration) {
+		r.AllowedDirs = []string{"/work"}
+		r.CLIs = []RunnerCLI{{Name: "opencode"}, {Name: "claude"}, {Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported, FeatureOpenLLMs}
+	})
 }
 
 // work carries out what is queued: durable runs, and the background work
@@ -288,6 +297,7 @@ func TestAutomationsReachOnlyTheSaversRunners(t *testing.T) {
 
 func TestAgentTaskRunsOnARunnerAndWaitsForIt(t *testing.T) {
 	ae := newAgentEnv(t)
+	ae.enableOpenLLMs()
 	bob := ae.user("bob", false)
 	bobBox := ae.runner(bob, "bobbox", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "opencode"}} })
 	a := ae.addAuto(ae.p, "Review", Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "agent_task", ID: "review", Extra: map[string]any{
@@ -333,6 +343,7 @@ func TestAgentTaskRunsOnARunnerAndWaitsForIt(t *testing.T) {
 
 func TestAgentTaskModelChainAndPermissions(t *testing.T) {
 	ae := newAgentEnv(t)
+	ae.enableOpenLLMs()
 	a := ae.addAuto(ae.p, "Chain", Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "agent_task", ID: "t", Extra: map[string]any{
 		"agents": museChain("opencode openllms/free-model", "claude sonnet"), "permission": AgentRead, "prompt": "Look around",
 	}}}})
@@ -493,6 +504,7 @@ func stepIter(r *AutomationRun, id string, iter int) *RunStep {
 // for the review bot and merges.
 func TestWeeklyReviewIntoAPullRequest(t *testing.T) {
 	ae := newAgentEnv(t)
+	ae.enableOpenLLMs()
 	ae.gate("P2")
 	ae.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(0), QuietMinutes: ptr(0)})
 	ae.llm.answers["openllms/free"] = noFindings
