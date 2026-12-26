@@ -1020,6 +1020,7 @@ func TestWP2120PostDecisionPushAfterForge502TriggersCheckOnNewCommit(t *testing.
 	}
 	// Finish check 2 with a high finding left undecided: a third wp ship must
 	// STILL hold for the undecided check finding (NOT skip because to_sha == SHA3).
+	e.s.Wait()
 	check2 := e.poll(e.admin, e.box, RunnerPoll{})
 	if check2.Job == nil {
 		t.Fatal("expected check 2 job")
