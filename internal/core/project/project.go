@@ -801,13 +801,16 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		targetName = strings.TrimSpace(*in.Name)
 		sets, args = append(sets, "name = ?"), append(args, targetName)
 	}
-	if in.Key != nil && !strings.EqualFold(*in.Key, p.Key) {
+	var newKey string
+	if in.Key != nil {
 		k := strings.ToUpper(strings.TrimSpace(*in.Key))
-		if !keyRE.MatchString(k) {
-			return nil, kernel.Invalid("project key must be 2-10 capital letters or digits, starting with a letter")
+		if !strings.EqualFold(k, p.Key) {
+			if !keyRE.MatchString(k) {
+				return nil, kernel.Invalid("project key must be 2-10 capital letters or digits, starting with a letter")
+			}
+			newKey = k
+			targetKey = k
 		}
-		targetKey = k
-		sets, args = append(sets, "key = ?"), append(args, k)
 	}
 	if in.Description != nil {
 		sets, args = append(sets, "description = ?"), append(args, *in.Description)
@@ -844,7 +847,7 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		}
 		sets, args = append(sets, "parent_id = ?"), append(args, kernel.NullInt(parent))
 	}
-	if len(sets) > 0 || in.Settings != nil {
+	if len(sets) > 0 || newKey != "" || in.Settings != nil {
 		err := s.st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 			sets2 := append([]string(nil), sets...)
 			args2 := append([]any(nil), args...)
@@ -853,75 +856,90 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 			autoEstimateOn := false
 			curName, curKey := targetName, targetKey
 
-			if in.Settings != nil {
-				// Re-read current settings inside the serialized write tx so
-				// concurrent partial PATCHes merge without losing updates.
+			if in.Settings != nil || newKey != "" {
+				// Re-read current row inside the serialized write tx so
+				// concurrent partial PATCHes merge without losing updates
+				// and key renames alias the live DB key rather than stale p.Key.
 				var dbName, dbKey, rawSettings string
 				if err := t.QueryRowContext(ctx, `SELECT name, key, settings FROM projects WHERE id = ?`, p.ID).Scan(&dbName, &dbKey, &rawSettings); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return kernel.ErrNotFound
+					}
 					return err
 				}
 				if in.Name == nil {
 					curName = dbName
 				}
-				if in.Key == nil {
+				if newKey == "" {
 					curKey = dbKey
 				}
-				var curSettings Settings
-				_ = json.Unmarshal([]byte(rawSettings), &curSettings)
-				curSettings.fill()
+				if newKey != "" {
+					if !strings.EqualFold(newKey, dbKey) {
+						if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO issue_aliases(project_key, number, issue_id)
+							SELECT ?, number, id FROM issues WHERE project_id = ?`, dbKey, p.ID); err != nil {
+							return err
+						}
+						sets2, args2 = append(sets2, "key = ?"), append(args2, newKey)
+						curKey = newKey
+					} else {
+						curKey = dbKey
+					}
+				}
+				if in.Settings != nil {
+					var curSettings Settings
+					_ = json.Unmarshal([]byte(rawSettings), &curSettings)
+					curSettings.fill()
 
-				st := *in.Settings
-				if in.settingsJSON != nil {
-					st = curSettings
-					if curSettings.StalledJobs != nil {
-						cp := *curSettings.StalledJobs
-						st.StalledJobs = &cp
+					st := *in.Settings
+					if in.settingsJSON != nil {
+						st = curSettings
+						if curSettings.StalledJobs != nil {
+							cp := *curSettings.StalledJobs
+							st.StalledJobs = &cp
+						}
+						if err := strictUnmarshal(in.settingsJSON, &st); err != nil {
+							return kernel.Invalid("settings: %v", err)
+						}
 					}
-					if err := strictUnmarshal(in.settingsJSON, &st); err != nil {
-						return kernel.Invalid("settings: %v", err)
+					if st.Mode == "" {
+						st.Mode = curSettings.Mode
 					}
-				}
-				if st.Mode == "" {
-					st.Mode = curSettings.Mode
-				}
-				if st.SprintDays == 0 {
-					st.SprintDays = curSettings.SprintDays
-				}
-				if st.VelocityWeeks == 0 {
-					st.VelocityWeeks = curSettings.VelocityWeeks
-				}
-				if st.DoneVisibleDays == 0 {
-					st.DoneVisibleDays = curSettings.DoneVisibleDays
-				}
-				if err := st.validate(); err != nil {
-					return err
-				}
-				st.fill()
-				if st.DefaultStatusID != 0 {
-					var n int
-					if err := t.QueryRowContext(ctx, `SELECT count(*) FROM statuses WHERE id = ? AND project_id = ?`, st.DefaultStatusID, p.ID).Scan(&n); err != nil {
+					if st.SprintDays == 0 {
+						st.SprintDays = curSettings.SprintDays
+					}
+					if st.VelocityWeeks == 0 {
+						st.VelocityWeeks = curSettings.VelocityWeeks
+					}
+					if st.DoneVisibleDays == 0 {
+						st.DoneVisibleDays = curSettings.DoneVisibleDays
+					}
+					if err := st.validate(); err != nil {
 						return err
 					}
-					if n == 0 {
-						return kernel.Invalid("default status is not in this project")
+					st.fill()
+					if st.DefaultStatusID != 0 {
+						var n int
+						if err := t.QueryRowContext(ctx, `SELECT count(*) FROM statuses WHERE id = ? AND project_id = ?`, st.DefaultStatusID, p.ID).Scan(&n); err != nil {
+							return err
+						}
+						if n == 0 {
+							return kernel.Invalid("default status is not in this project")
+						}
+					} else {
+						st.DefaultStatusID = curSettings.DefaultStatusID
 					}
-				} else {
-					st.DefaultStatusID = curSettings.DefaultStatusID
+					b, _ := json.Marshal(st)
+					sets2, args2 = append(sets2, "settings = ?"), append(args2, string(b))
+					if st.AgentsPaused != curSettings.AgentsPaused {
+						agentsPaused = &st.AgentsPaused
+					}
+					settingsDiff = diffProjectSettings(curSettings, st)
+					autoEstimateOn = st.AutoEstimate && !curSettings.AutoEstimate
 				}
-				b, _ := json.Marshal(st)
-				sets2, args2 = append(sets2, "settings = ?"), append(args2, string(b))
-				if st.AgentsPaused != curSettings.AgentsPaused {
-					agentsPaused = &st.AgentsPaused
-				}
-				settingsDiff = diffProjectSettings(curSettings, st)
-				autoEstimateOn = st.AutoEstimate && !curSettings.AutoEstimate
 			}
 
-			if in.Key != nil && !strings.EqualFold(*in.Key, p.Key) {
-				if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO issue_aliases(project_key, number, issue_id)
-					SELECT ?, number, id FROM issues WHERE project_id = ?`, p.Key, p.ID); err != nil {
-					return err
-				}
+			if len(sets2) == 0 {
+				return nil
 			}
 			sets2, args2 = append(sets2, "updated_at = ?"), append(args2, s.st.k.NowMS(), p.ID)
 			_, err := t.ExecContext(ctx, `UPDATE projects SET `+strings.Join(sets2, ", ")+` WHERE id = ?`, args2...)
