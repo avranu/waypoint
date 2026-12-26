@@ -7,12 +7,192 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
 
 // CIUrgentLabel is the pull request label that sends its CI to the urgent
 // lane.
 const CIUrgentLabel = "ci-urgent"
+
+const (
+	ciUrgentRunnerLabel   = "forgejo-ci-urgent"
+	ciPriorityRunnerLabel = "forgejo-ci-priority"
+)
+
+var (
+	ciUrgentCandidatesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "waypoint_ci_urgent_candidates_total",
+		Help: "Merge-line candidates started by lane (urgent or normal).",
+	}, []string{"lane"})
+	ciUrgentLaneRuns = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "waypoint_ci_urgent_lane_runs",
+		Help: "Active urgent CI runs by routing status (routed or missed).",
+	}, []string{"status"})
+)
+
+// ciRefWantsUrgent reports whether r should be routed to forgejo-ci-urgent,
+// matching .forgejo/workflows/ci.yml: push runs on wp-queue/...-urgent branches
+// and pull_request runs whose event payload (when known) or linked PR carries
+// ci-urgent (WP-2851). Using the run's event_payload prevents false positives
+// on PR runs that started before ci-urgent was added.
+func ciRefWantsUrgent(r CIRef) bool {
+	switch r.Event {
+	case "push", "":
+		return isUrgentStackBranch(r.Ref)
+	case "pull_request", "pull_request_target":
+		if r.eventPRKnown {
+			return r.eventPRUrgent
+		}
+		return r.PR != nil && r.PR.Urgent
+	default:
+		return false
+	}
+}
+
+// noteUrgentLaneMetrics updates waypoint_ci_urgent_lane_runs from the full,
+// unfiltered fleet snapshot so per-actor visibility filters and failed reads
+// never clobber global telemetry (WP-2851).
+func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
+	if snap == nil {
+		return
+	}
+	hosts, err := s.ciHosts(ctx)
+	if err != nil {
+		s.log.WarnContext(ctx, "read CI hosts for urgent-lane metrics", "err", err)
+		return
+	}
+	urgentForge := map[int64]bool{}
+	for _, d := range snap.repos {
+		if d == nil || d.ref.forge == nil {
+			continue
+		}
+		fid := d.ref.forge.ID
+		if urgentForge[fid] {
+			continue
+		}
+		var forgeRunners []ActionRunner
+		if rr := snap.runners[fid]; rr.err == nil {
+			forgeRunners = rr.list
+		}
+		_, runners := ciPoolModel(snap.pools[fid], forgeRunners, 1)
+		if rp := reportedPool(hosts[fid], snap.pools[fid], 1); rp != nil {
+			runners = rp
+		}
+		for _, rn := range runners {
+			if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
+				urgentForge[fid] = true
+				break
+			}
+		}
+	}
+	var routed, missed int
+	for _, d := range snap.repos {
+		if d == nil || d.ref.forge == nil || !urgentForge[d.ref.forge.ID] {
+			continue
+		}
+		fid := d.ref.forge.ID
+		for _, run := range d.active {
+			ref := CIRef{ForgeID: fid, Repo: d.ref.repo, Ref: run.PrettyRef, Event: run.Event, SHA: run.CommitSHA,
+				eventPRKnown: run.EventHasPR, eventPRUrgent: run.EventUrgent}
+			if pr, found := snap.prs[ciPRKey(fid, d.ref.repo, ref.SHA)]; found {
+				ref.PR = &pr
+			}
+			if !ciRefWantsUrgent(ref) {
+				continue
+			}
+			jobs := d.jobs[run.ID]
+			if runTerminalFailed(jobs) {
+				continue
+			}
+			var active, urgent bool
+			for _, j := range jobs {
+				if (j.Status != "running" && j.Status != "waiting") || len(j.RunsOn) == 0 {
+					continue
+				}
+				active = true
+				if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+					urgent = true
+				}
+			}
+			if !active {
+				continue
+			}
+			if urgent {
+				routed++
+			} else {
+				missed++
+			}
+		}
+	}
+	ciUrgentLaneRuns.WithLabelValues("routed").Set(float64(routed))
+	ciUrgentLaneRuns.WithLabelValues("missed").Set(float64(missed))
+}
+
+// ciUrgentLaneAudit checks active non-hidden urgent runs on forges whose pool
+// advertises forgejo-ci-urgent, returning those whose active jobs did not ask
+// for forgejo-ci-urgent and the count of urgent runs routed onto it.
+func ciUrgentLaneAudit(b *CIBoard) (missed []CIRun, routed int) {
+	urgentForge := map[int64]bool{}
+	for _, pool := range b.Pools {
+		for _, rn := range pool.Runners {
+			if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
+				urgentForge[pool.ForgeID] = true
+				break
+			}
+		}
+	}
+	if len(urgentForge) == 0 {
+		return nil, 0
+	}
+	type runKey struct {
+		forge int64
+		repo  string
+		id    int64
+	}
+	type laneCheck struct {
+		active, urgent bool
+	}
+	lanes := map[runKey]*laneCheck{}
+	record := func(j CIJob) {
+		if j.Hidden || (j.Status != "running" && j.Status != "waiting") || len(j.RunsOn) == 0 {
+			return
+		}
+		k := runKey{j.ForgeID, strings.ToLower(j.Repo), j.RunID}
+		lc := lanes[k]
+		if lc == nil {
+			lc = &laneCheck{}
+			lanes[k] = lc
+		}
+		lc.active = true
+		if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+			lc.urgent = true
+		}
+	}
+	for _, j := range b.Running {
+		record(j)
+	}
+	for _, j := range b.Queued {
+		record(j)
+	}
+	for _, r := range b.Runs {
+		if r.Hidden || !urgentForge[r.ForgeID] || !ciRefWantsUrgent(r.CIRef) {
+			continue
+		}
+		lc := lanes[runKey{r.ForgeID, strings.ToLower(r.Repo), r.RunID}]
+		if lc == nil || !lc.active {
+			continue
+		}
+		if lc.urgent {
+			routed++
+		} else {
+			missed = append(missed, r)
+		}
+	}
+	return missed, routed
+}
 
 func hasLabel(labels []string, name string) bool {
 	return slices.ContainsFunc(labels, func(l string) bool { return strings.EqualFold(l, name) })
@@ -327,7 +507,7 @@ func (s *Service) labelPRUrgent(ctx context.Context, actor *Actor, pr *PullReque
 			s.log.WarnContext(ctx, "pr authority failed", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", rerr)
 		}
 	}
-	return s.write(ctx, actor, func(t *tx) error {
+	err = s.write(ctx, actor, func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET labels = ? WHERE id = ?`, string(lb), pr.ID); err != nil {
 			return err
 		}
@@ -336,4 +516,11 @@ func (s *Service) labelPRUrgent(ctx context.Context, actor *Actor, pr *PullReque
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: map[bool]string{true: "urgent", false: "not urgent"}[on], Data: map[string]any{"pr_id": pr.ID}})
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if on && pr.ArmedAt != nil && pr.QueuedAt != nil {
+		s.lineChangedAsync(lineOf(pr))
+	}
+	return nil
 }

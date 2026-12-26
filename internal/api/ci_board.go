@@ -143,6 +143,9 @@ func ciBoardText(b *core.CIBoard, repo, projects string, verbose bool) string {
 		} else if r.Ref != "" {
 			s += " " + r.Ref
 		}
+		if r.Urgent {
+			s += " [urgent]"
+		}
 		return s
 	}
 	runEnd := func(r core.CIRun) string {

@@ -12,6 +12,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/quota"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -377,13 +378,17 @@ func (s *Service) offClaudeRunnable(ctx context.Context, userID int64, bar, fami
 		s.log.WarnContext(ctx, "review round: read runners for off-Claude models", "user", userID, "err", err)
 		return func(AgentModel) bool { return false }
 	}
-	hasOnlineFor := func(cli string) bool {
+	hasOnlineFor := func(cli, model string) bool {
+		n := jobNeeds{kind: JobAudit, cli: cli}
+		if cli == "opencode" && opencode.IsOpenLLMs(model) {
+			n.feature = FeatureOpenLLMs
+		}
 		return slices.ContainsFunc(runners, func(r *Runner) bool {
-			return r.Online && runnerCanTake(r, jobNeeds{kind: JobAudit, cli: cli})
+			return r.Online && runnerCanTake(r, n)
 		})
 	}
 	_, _, gwWhy := s.gatewayTasksLLM(ctx)
-	hasGW := gwWhy == "" && hasOnlineFor(GatewayCLI) && s.gatewayMeetsBar(bar, family)
+	hasGW := gwWhy == "" && hasOnlineFor(GatewayCLI, "") && s.gatewayMeetsBar(bar, family)
 	return func(m AgentModel) bool {
 		if m.CLI == "" || strings.EqualFold(m.CLI, "claude") || !nonGatewayModelMeetsBar(m, bar) {
 			return false
@@ -391,7 +396,7 @@ func (s *Service) offClaudeRunnable(ctx context.Context, userID int64, bar, fami
 		if m.CLI == GatewayCLI {
 			return hasGW && s.gatewayAuditWhyFor(ctx, m.Model, family) == ""
 		}
-		return hasOnlineFor(m.CLI)
+		return hasOnlineFor(m.CLI, m.Model)
 	}
 }
 

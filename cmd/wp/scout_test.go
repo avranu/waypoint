@@ -197,8 +197,8 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":120,"cache":{
 	if ocCfg["small_model"] != scout.DefaultOpenLLMsDeepSeekModel {
 		t.Errorf("OPENCODE_CONFIG_CONTENT small_model = %v, want %q", ocCfg["small_model"], scout.DefaultOpenLLMsDeepSeekModel)
 	}
-	if dp, _ := ocCfg["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
-		t.Errorf("OPENCODE_CONFIG_CONTENT disabled_providers = %v, want [opencode]", ocCfg["disabled_providers"])
+	if dp, _ := ocCfg["disabled_providers"].([]any); len(dp) != 2 || dp[0] != "opencode" || dp[1] != "opencode-go" {
+		t.Errorf("OPENCODE_CONFIG_CONTENT disabled_providers = %v, want [opencode opencode-go]", ocCfg["disabled_providers"])
 	}
 	provs, _ := ocCfg["provider"].(map[string]any)
 	openllmsProv, _ := provs["openllms"].(map[string]any)

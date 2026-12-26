@@ -159,11 +159,20 @@ func (s *Service) hasOnlineAuditCLI(ctx context.Context, ownerID int64, cli stri
 }
 
 // hasOnlineRunner: one of the owner's runners that is online could take the
-// job in. It is true too when that can't be told: a read that failed is not
-// a reason to pass a model over.
+// job in. It returns false for JobReview inputs naming an unconfined CLI
+// (which no runner can ever take), and stays true when other input checks or
+// the runner lookup can't decide (synthetic probes or transient DB read errors).
 func (s *Service) hasOnlineRunner(ctx context.Context, ownerID int64, kind string, in json.RawMessage) bool {
 	needs, _, _, err := checkRunnerInput(kind, in)
 	if err != nil {
+		if kind == JobReview {
+			var aj struct {
+				CLI string `json:"cli"`
+			}
+			if json.Unmarshal(in, &aj) != nil || !slices.Contains(reviewCLIs, aj.CLI) {
+				return false
+			}
+		}
 		return true
 	}
 	all, err := s.ownerRunners(ctx, ownerID)
@@ -1072,24 +1081,40 @@ func (s *Service) auditRunnersWhy(ctx context.Context, owner int64, chain []Agen
 	if len(runners) == 0 {
 		return who + " no runner to run the audit on: connect one with wp runner (Settings → Runners)"
 	}
+	auditNeeds := func(kind string, m AgentModel) jobNeeds {
+		n := jobNeeds{kind: kind, cli: m.CLI}
+		if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+			n.feature = FeatureOpenLLMs
+		}
+		return n
+	}
 	for _, m := range chain {
-		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, jobNeeds{kind: JobAudit, cli: m.CLI}) }) {
+		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, auditNeeds(JobAudit, m)) }) {
 			return ""
 		}
 	}
 	for _, m := range chain {
-		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, jobNeeds{cli: m.CLI}) }) {
-			return oldAuditRunnerWhy(runners, m.CLI)
+		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, auditNeeds("", m)) }) {
+			return oldAuditRunnerWhy(runners, auditNeeds("", m))
 		}
 	}
 	var clis []string
+	allOpenLLMs := false
 	for _, m := range chain {
 		if m.CLI != GatewayCLI && !slices.Contains(clis, m.CLI) {
 			clis = append(clis, m.CLI)
 		}
+		if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+			allOpenLLMs = true
+		}
 	}
 	if len(clis) == 0 {
 		return "no runner of yours runs a wp that can send an audit to the gateway yet: it updates itself, or run wp upgrade"
+	}
+	if len(clis) == 1 && clis[0] == "opencode" && allOpenLLMs && !slices.ContainsFunc(chain, func(m AgentModel) bool {
+		return m.CLI == "opencode" && !opencode.IsOpenLLMs(m.Model)
+	}) {
+		return "no runner of yours has opencode and OpenLLMs configured (configure OpenLLMs on a runner under Settings → Runners)"
 	}
 	name := strings.Join(clis, " or ")
 	if name == "cursor" {
@@ -1100,9 +1125,9 @@ func (s *Service) auditRunnersWhy(ctx context.Context, owner int64, chain []Agen
 
 // oldAuditRunnerWhy names a runner that has the CLI but whose wp predates
 // audits.
-func oldAuditRunnerWhy(runners []*Runner, cli string) string {
+func oldAuditRunnerWhy(runners []*Runner, n jobNeeds) string {
 	for _, r := range runners {
-		if runnerCanTake(r, jobNeeds{cli: cli}) && !slices.Contains(r.Features, FeatureAudit) {
+		if runnerCanTake(r, n) && !slices.Contains(r.Features, FeatureAudit) {
 			return fmt.Sprintf("%s runs an older wp that can't run audits: it updates itself, or run wp upgrade", r.Name)
 		}
 	}
@@ -1414,6 +1439,9 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			timeout = gatewayAuditTimeout + in.Helpers.extraTimeout()
 			if a.Weakest != reviewFloorBar || isGatewayRouteModel(m) {
 				in.GatewayWeakest = a.Weakest
+			}
+			if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
+				in.GatewayPaid = "never"
 			}
 			// Always bound how long a gateway audit may wait queued at the
 			// gateway regardless of whether a local fallback model exists: an
@@ -2192,6 +2220,12 @@ func sonnetMeetsBar(weakest string) bool {
 // :family:* keys) are siblings: its mark checks (:check, :check:<sha>) and the
 // session's own report (:own) are never duplicates of a reviewer, nor is a
 // reviewer one of theirs.
+const roundHasSiblingModelAuditSQL = `SELECT status, model, models, slot, coalesce(to_sha, ''), coalesce(attempts, '[]'),
+	  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
+	FROM code_audits
+	WHERE id != ? AND status IN ('queued','running','done')
+	  AND (request_key IN (?, ?, ?) OR (request_key >= ? AND request_key < ?))`
+
 func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, wantModel string) bool {
 	if a == nil || wantModel == "" {
 		return false
@@ -2207,12 +2241,9 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 		}
 	}
 	k1, k2, k3 := roundAuditKeys(roundID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT status, model, models, slot, coalesce(to_sha, ''), coalesce(attempts, '[]'),
-		  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
-		FROM code_audits
-		WHERE id != ? AND status IN ('queued','running','done')
-		  AND (request_key IN (?, ?, ?) OR request_key LIKE ?)`,
-		a.ID, k1, k2, k3, roundFamilyPrefix(roundID))
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := s.db.R.QueryContext(ctx, roundHasSiblingModelAuditSQL,
+		a.ID, k1, k2, k3, famLo, famHi)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "check sibling review-round audits", "audit", a.ID, "round", roundID, "err", err)
@@ -5174,6 +5205,9 @@ func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string)
 	if a.Weakest != "" {
 		weakest = a.Weakest
 		paid = "fallback"
+	}
+	if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
+		paid = "never"
 	}
 	if a.targetFamily != "" {
 		for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {

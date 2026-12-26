@@ -50,7 +50,7 @@ jobs:
   # forgejo-ci.
   current:
     if: github.event_name == 'push' || (github.event.action == 'edited' && !startsWith(github.event.pull_request.title, 'WIP:')) || ((github.event.action == 'opened' || github.event.action == 'synchronized' || github.event.action == 'reopened') && startsWith(github.event.pull_request.title, 'WIP:'))
-    runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'ci-urgent') && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
+    runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
     # The main-push path's tested step waits up to a minute for the merge's
     # status; the merge-only step bounds itself (WP-1808).
     timeout-minutes: 15
@@ -555,7 +555,7 @@ jobs:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || format('backend shard {0}', matrix.shard) }}
     needs: current
     if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') }}
-    runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'ci-urgent') && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
+    runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 40
     container:
       image: git.jmann.me/claude/waypoint-ci:01f88b8a84a7@sha256:09b09acc434ef9e1e20713fc4b0109715eaab94937b828634ef2b345433e458c
@@ -639,7 +639,7 @@ jobs:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'backend' }}
     needs: [current, backend-shard]
     if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') }}
-    runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'ci-urgent') && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
+    runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
     timeout-minutes: 5
     steps:
       - name: every backend shard passed
@@ -655,7 +655,7 @@ jobs:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'lint' }}
     needs: current
     if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') }}
-    runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'ci-urgent') && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
+    runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 40
     container:
       image: git.jmann.me/claude/waypoint-ci:01f88b8a84a7@sha256:09b09acc434ef9e1e20713fc4b0109715eaab94937b828634ef2b345433e458c
@@ -985,7 +985,7 @@ jobs:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || format('e2e shard {0}', matrix.shard) }}
     needs: current
     if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !startsWith(github.event.pull_request.title, 'WIP:') }}
-    runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'ci-urgent') && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
+    runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 45
     container:
       image: git.jmann.me/claude/waypoint-ci:01f88b8a84a7@sha256:09b09acc434ef9e1e20713fc4b0109715eaab94937b828634ef2b345433e458c
@@ -1146,7 +1146,7 @@ jobs:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'e2e' }}
     needs: [current, e2e-shard]
     if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !startsWith(github.event.pull_request.title, 'WIP:') }}
-    runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'ci-urgent') && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
+    runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
     timeout-minutes: 5
     steps:
       - name: every e2e shard passed
