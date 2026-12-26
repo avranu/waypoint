@@ -439,7 +439,7 @@ func TestRunnerClaimInstructionsAndTelemetry(t *testing.T) {
 
 	r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
 		Name:     "box",
-		CLIs:     []RunnerCLI{{Name: "cursor"}, {Name: "opencode"}, {Name: "claude"}},
+		CLIs:     []RunnerCLI{{Name: "cursor"}, {Name: "opencode"}, {Name: "claude"}, {Name: "codex"}},
 		Features: []string{FeatureConfine, FeatureAudit, FeatureUnreported, FeatureOpenLLMs},
 		MaxJobs:  2,
 	})
@@ -492,10 +492,24 @@ func TestRunnerClaimInstructionsAndTelemetry(t *testing.T) {
 		t.Errorf("unreported claude telemetry = %v", got)
 	}
 
-	// Warm resumed audit skips Instructions so resumed sessions don't get duplicates.
+	// Warm resumed audit still populates Instructions (for cold retry if warm
+	// resume fails) without recording RunnerJob telemetry at claim time.
 	c4 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "follow-up", Repo: "https://git.example/o/r.git", WarmKey: "k1", ResumeSession: "ses-warm"})
-	if c4.Instructions != "" {
-		t.Fatalf("warm resume claim instructions = %q, want empty", c4.Instructions)
+	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; c4.Instructions != want {
+		t.Fatalf("warm resume claim instructions = %q, want %q", c4.Instructions, want)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 1 {
+		t.Errorf("warm resume should not record RunnerJob telemetry, got %v", got)
+	}
+
+	// Codex requires /hooks approval (RequiresHookTrust), so runner delivers
+	// directly and claim records RunnerJob telemetry.
+	cCodex := queueAndClaim(AgentJob{CLI: "codex", Model: "muse-ember-1.1", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; cCodex.Instructions != want {
+		t.Fatalf("codex claim instructions = %q, want %q", cCodex.Instructions, want)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 2 || got[1] != "RunnerJob:codex::muse-ember-1.1:sent" {
+		t.Errorf("codex muse telemetry = %v", got)
 	}
 
 	// Respects project NoAgentInstructions setting.
@@ -507,7 +521,112 @@ func TestRunnerClaimInstructionsAndTelemetry(t *testing.T) {
 	if c5.Instructions != "" {
 		t.Fatalf("disabled project claim instructions = %q, want empty", c5.Instructions)
 	}
-	if got := e.deliveries(all.ID); len(got) != 2 { // c1 (cursor) + c3 (unreported claude)
-		t.Errorf("all deliveries = %v, want 2", got)
+	if got := e.deliveries(all.ID); len(got) != 3 { // c1 (cursor) + c3 (unreported claude) + cCodex (codex)
+		t.Errorf("all deliveries = %v, want 3", got)
+	}
+}
+
+// Regression tests for WP-2869 adversarial review findings:
+//   - Finding #1: UserPromptSubmit subtracts res.Instructions from bundleRoom so
+//     queued messages stay pending instead of being marked delivered and truncated.
+//   - Finding #4: SessionStart(source="clear") resets the dedup epoch.
+//   - Finding #6: InstructionsDelivered skips server delivery & telemetry.
+//   - Finding #8: Switching to a model with budget delivers previously-cut instructions.
+func TestInstructionsClearEpochCutRecoveryAndPromptRoom(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Alpha", "kanban")
+	bigMuse := strings.Repeat("m", 3800)
+	bigAll := strings.Repeat("a", 3800)
+	e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("BigMuse"), Body: &bigMuse, Scope: sp("main"), Models: &[]string{"muse-ember"}})
+	allInstr := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("BigAll"), Body: &bigAll, Scope: sp("main")})
+	agent := agentActor(e.admin, "opencode")
+
+	// 1. Finding #8: BigMuse (3800) + BigAll (3800) > 6000 budget, so BigAll is cut on muse-ember.
+	res := e.hookIn(agent, p, "cut-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "startup", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != bigMuse {
+		t.Fatalf("startup on muse-ember got %d chars, want bigMuse (%d)", len(res.Instructions), len(bigMuse))
+	}
+	// Repeating prompt on muse-ember does not spam cut rows or send BigAll.
+	res = e.hookIn(agent, p, "cut-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "p1", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("repeat prompt on muse-ember got %d chars, want 0", len(res.Instructions))
+	}
+	if got := e.deliveries(allInstr.ID); len(got) != 1 || !strings.HasSuffix(got[0], ":cut") {
+		t.Fatalf("BigAll deliveries after repeat prompt = %v, want 1 cut row", got)
+	}
+	// Switching to sonnet frees budget so BigAll NOW fits and is delivered!
+	res = e.hookIn(agent, p, "cut-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "p2", "claude-sonnet-5-5"
+	})
+	if res.Instructions != bigAll {
+		t.Fatalf("switched prompt to sonnet got %d chars, want bigAll (%d)", len(res.Instructions), len(bigAll))
+	}
+
+	// 2. Finding #4: /clear (SessionStart source="clear") with unknown model resets epoch so
+	// subsequent UserPromptSubmit on muse-ember re-delivers bigMuse.
+	res = e.hookIn(agent, p, "clear-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "startup", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != bigMuse {
+		t.Fatalf("clear-1 startup: got %d chars", len(res.Instructions))
+	}
+	// Simulate /clear where model is temporarily empty; clear resets x.Model? No, pass a fresh clear with unknown model on a session whose model is cleared, or switch model.
+	e.exec(`UPDATE agent_sessions SET model = '' WHERE cli_id = 'clear-1'`)
+	res = e.hookIn(agent, p, "clear-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "clear", ""
+	})
+	if res.Instructions != bigAll {
+		t.Fatalf("clear-1 SessionStart(clear, model=''): got %d chars, want bigAll", len(res.Instructions))
+	}
+	// Now muse-ember becomes known after /clear -> bigMuse was NOT sent since /clear, so it MUST deliver!
+	res = e.hookIn(agent, p, "clear-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "after clear", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != bigMuse {
+		t.Fatalf("clear-1 post-clear UserPromptSubmit(muse-ember): got %d chars, want bigMuse (%d)", len(res.Instructions), len(bigMuse))
+	}
+
+	// 3. Finding #1: UserPromptSubmit subtracts res.Instructions from bundleRoom so a large
+	// queued message that won't fit alongside bigMuse stays queued instead of being marked delivered.
+	e.hookIn(agent, p, "room-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "startup", ""
+	})
+	var sessID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM agent_sessions WHERE cli_id = 'room-1'`).Scan(&sessID); err != nil {
+		t.Fatal(err)
+	}
+	bigMsg := strings.Repeat("x", 6000)
+	e.exec(`INSERT INTO session_messages(session_id, body, created_at) VALUES (?, ?, ?)`, sessID, bigMsg, e.s.nowMS())
+	res = e.hookIn(agent, p, "room-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "go", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != bigMuse {
+		t.Fatalf("room-1 UserPromptSubmit instructions len = %d, want %d", len(res.Instructions), len(bigMuse))
+	}
+	if len(res.Messages) != 0 {
+		t.Fatalf("room-1 UserPromptSubmit should leave 6000-byte message queued when 3800-byte instruction leaves <6000 room, got %d messages", len(res.Messages))
+	}
+	var undelivered int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND delivered_at IS NULL`, sessID).Scan(&undelivered); err != nil {
+		t.Fatal(err)
+	}
+	if undelivered != 1 {
+		t.Fatalf("queued message was marked delivered despite exceeding prompt hookRoom (undelivered=%d)", undelivered)
+	}
+
+	// 4. Finding #6: InstructionsDelivered=true suppresses server-side delivery AND telemetry.
+	beforeCount := len(e.deliveries(allInstr.ID))
+	res = e.hookIn(agent, p, "sup-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model, ev.InstructionsDelivered = "opencode", "startup", "claude-sonnet-5-5", true
+	})
+	if res.Instructions != "" {
+		t.Fatalf("InstructionsDelivered=true still returned %d chars", len(res.Instructions))
+	}
+	if got := len(e.deliveries(allInstr.ID)); got != beforeCount {
+		t.Fatalf("InstructionsDelivered=true recorded duplicate telemetry (%d -> %d)", beforeCount, got)
 	}
 }

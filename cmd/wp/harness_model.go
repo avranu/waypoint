@@ -389,6 +389,11 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 	return ""
 }
 
+func isPlaceholderModelSegment(s string) bool {
+	s = strings.TrimSpace(s)
+	return s == "" || strings.EqualFold(s, "auto") || strings.EqualFold(s, "inherit") || strings.HasPrefix(s, "<")
+}
+
 // parseOpenCodeStoredModel normalizes the model column from opencode.db, which
 // may hold either a JSON object ({"providerID":"opencode-go","id":"muse-ember-1.1","variant":"high"})
 // in OpenCode v2's session_v2 table or a plain "provider/model" string.
@@ -406,13 +411,14 @@ func parseOpenCodeStoredModel(raw string) (model, effort string) {
 		}
 		if json.Unmarshal([]byte(raw), &obj) == nil {
 			id := strings.TrimSpace(cmpStr(obj.ID, obj.ModelID))
+			if isPlaceholderModelSegment(id) {
+				return "", ""
+			}
 			prov := strings.TrimSpace(obj.ProviderID)
-			if id != "" {
-				if prov != "" && !strings.HasPrefix(id, prov+"/") {
-					model = prov + "/" + id
-				} else {
-					model = id
-				}
+			if prov != "" && !strings.HasPrefix(id, prov+"/") {
+				model = prov + "/" + id
+			} else {
+				model = id
 			}
 			v := strings.ToLower(strings.TrimSpace(obj.Variant))
 			if slices.Contains(strength.Efforts, v) {
@@ -421,7 +427,17 @@ func parseOpenCodeStoredModel(raw string) (model, effort string) {
 			return normalizeObservedModel(model), effort
 		}
 	}
-	return normalizeObservedModel(raw), ""
+	norm := normalizeObservedModel(raw)
+	if norm == "" {
+		return "", ""
+	}
+	if _, tail, ok := strings.Cut(norm, "/"); ok && isPlaceholderModelSegment(tail) {
+		return "", ""
+	}
+	if isPlaceholderModelSegment(norm) {
+		return "", ""
+	}
+	return norm, ""
 }
 
 // opencodeSessionModel reads the model recorded for sessionID in opencode.db

@@ -1491,15 +1491,21 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 						CLI           string `json:"cli"`
 						Model         string `json:"model"`
 						Patch         string `json:"patch"`
+						Confine       bool   `json:"confine"`
 						Unreported    bool   `json:"unreported"`
 						ResumeSession string `json:"resume_session"`
 					}
-					if json.Unmarshal(c.Input, &aj) == nil && aj.Patch == "" && aj.CLI != GatewayCLI && aj.ResumeSession == "" {
-						// Record RunnerJob delivery telemetry when hooks cannot
-						// report sessions (cursor has no hook adapter; unreported
-						// jobs suppress hook reporting). Hook-capable CLIs record
-						// their own session-scoped telemetry on SessionStart/context.
-						recordTel := aj.CLI == "cursor" || aj.Unreported
+					if json.Unmarshal(c.Input, &aj) == nil && aj.Patch == "" && aj.CLI != GatewayCLI {
+						// Always populate c.Instructions (even when ResumeSession
+						// is set, so a cold retry after warm-resume failure still
+						// has instructions; runAgentCLI skips direct injection on
+						// warm attempts). Record RunnerJob telemetry at claim time
+						// only for cold runs where hooks never report or are
+						// bypassed by direct injection (cursor, codex with
+						// RequiresHookTrust, or unreported jobs).
+						directAlways := aj.CLI == "cursor" || aj.CLI == "codex" || aj.Unreported
+						willRejectConfined := aj.Confine && (aj.CLI == "cursor" || aj.CLI == "codex")
+						recordTel := aj.ResumeSession == "" && directAlways && !willRejectConfined
 						if instr, ierr := s.runnerJobInstructions(ctx, t, project, aj.CLI, aj.Model, recordTel); ierr != nil {
 							s.log.WarnContext(ctx, "runner job instructions", "job", c.ID, "err", ierr)
 						} else {

@@ -188,6 +188,7 @@ func (s *Server) sessionHook(w http.ResponseWriter, r *http.Request) (any, error
 	// outbox events from other sessions never inherit this process's target.
 	hdrT3 := strings.TrimSpace(r.Header.Get("X-Waypoint-T3-Thread"))
 	hdrPane := strings.TrimSpace(r.Header.Get("X-Waypoint-Tmux-Pane"))
+	hdrInstrDelivered := strings.TrimSpace(r.Header.Get("X-Waypoint-Runner-Instructions-Delivered")) == "1"
 	if len(in.Events) > 0 && (hdrT3 != "" || hdrPane != "") {
 		curSID := in.Events[len(in.Events)-1].SessionID
 		for i := range in.Events {
@@ -201,6 +202,9 @@ func (s *Server) sessionHook(w http.ResponseWriter, r *http.Request) (any, error
 				in.Events[i].TmuxPane = hdrPane
 			}
 		}
+	}
+	if len(in.Events) > 0 && hdrInstrDelivered {
+		in.Events[len(in.Events)-1].InstructionsDelivered = true
 	}
 	return s.svc.SessionHook(r.Context(), actorFrom(r), in.Events)
 }

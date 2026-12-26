@@ -267,6 +267,10 @@ type HookEvent struct {
 	// transcript tail (distinct from WP-2228's weakest-model ev.Model) so Model
 	// Watch compares against the live model after recovery (WP-2694).
 	ActiveModel string `json:"active_model,omitempty"`
+	// InstructionsDelivered is set from X-Waypoint-Runner-Instructions-Delivered
+	// when a headless runner already injected matching main-thread instructions
+	// directly, so hooks neither duplicate delivery telemetry nor shrink hookRoom.
+	InstructionsDelivered bool `json:"-"`
 
 	quiet   bool
 	typed   string
@@ -1810,12 +1814,14 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			deliverInstr := false
 			if last {
 				switch ev.Event {
-				case "SessionStart", "SubagentStart":
+				case "SessionStart":
+					deliverInstr = !ev.InstructionsDelivered
+				case "SubagentStart":
 					deliverInstr = true
 				case "UserPromptSubmit":
-					deliverInstr = ev.kept == "" && !ev.quiet && res.DowngradeStop == nil && strings.TrimSpace(ev.AgentID) == ""
+					deliverInstr = !ev.InstructionsDelivered && ev.kept == "" && !ev.quiet && res.DowngradeStop == nil && strings.TrimSpace(ev.AgentID) == ""
 				case "PostModelSwitch":
-					deliverInstr = ev.Source == "context" && res.DowngradeStop == nil && strings.TrimSpace(ev.AgentID) == ""
+					deliverInstr = !ev.InstructionsDelivered && ev.Source == "context" && res.DowngradeStop == nil && strings.TrimSpace(ev.AgentID) == ""
 				}
 			}
 			if deliverInstr {
@@ -1854,6 +1860,12 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				}
 			case "UserPromptSubmit":
 				hookRoom = bundleRoom
+				if len(res.Instructions) > 0 {
+					hookRoom -= len(res.Instructions) + 2
+					if hookRoom <= 0 {
+						startFull = true
+					}
+				}
 			}
 			if last && (ev.Event == "SessionStart" || (ev.Event == "UserPromptSubmit" && res.DowngradeStop == nil) || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
 				if !startFull {

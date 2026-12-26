@@ -371,6 +371,9 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	if pane := strings.TrimSpace(os.Getenv("TMUX_PANE")); pane != "" {
 		req.Header.Set("X-Waypoint-Tmux-Pane", pane)
 	}
+	if runnerInstructionsAlreadyDelivered() {
+		req.Header.Set("X-Waypoint-Runner-Instructions-Delivered", "1")
+	}
 	cwd, _ := os.Getwd()
 	id, hcli := c.resolveSession(cwd, true)
 	if id == "" {
@@ -860,7 +863,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.File, ev.MemoryType, ev.LoadReason = in.FilePath, in.MemoryType, in.LoadReason
 	case "PostModelSwitch":
 		ev.Model, ev.FromModel, ev.RequestedModel, ev.Source = in.ToModel, in.FromModel, in.RequestedModel, in.Source
-		if in.AgentID == "" && in.ToModel != "" {
+		if isClaude && in.AgentID == "" && in.ToModel != "" {
 			c.saveDeclaredModel(in.SessionID, in.ToModel, in.TranscriptPath)
 		}
 	case "Notification":

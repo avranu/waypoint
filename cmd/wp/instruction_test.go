@@ -393,10 +393,10 @@ func TestRunnerHeadlessInstructionDelivery(t *testing.T) {
 		t.Errorf("cursor missing %s=1", runnerInstructionsDeliveredEnv)
 	}
 
-	// 2. Claude unreported (hooks disabled for reporting): passes --append-system-prompt + delivered env.
+	// 2. Claude unreported (hooks disabled for reporting): passes --append-system-prompt=... + delivered env.
 	args, stdin, env := runOnce("claude", true, true)
-	if !strings.Contains(args, "--append-system-prompt\nMODEL-RULE: be concise.\n") {
-		t.Errorf("unreported claude args missing --append-system-prompt: %q", args)
+	if !strings.Contains(args, "--append-system-prompt=MODEL-RULE: be concise.\n") {
+		t.Errorf("unreported claude args missing --append-system-prompt=: %q", args)
 	}
 	if strings.Contains(stdin, "MODEL-RULE") {
 		t.Errorf("claude should use --append-system-prompt, not mutate stdin prompt: %q", stdin)
@@ -432,7 +432,9 @@ func TestRunnerHeadlessInstructionDelivery(t *testing.T) {
 		t.Errorf("codex without active hooks missing %s=1", runnerInstructionsDeliveredEnv)
 	}
 
-	// 5. Verify opencodePluginHasModelSync distinguishes schema 4 vs schema 5.
+	// 5. Verify opencodePluginHasModelSync distinguishes schema 4 vs schema 5,
+	// defaultRunnerHooksActive treats Codex (RequiresHookTrust) as false even when hooks.json exists,
+	// and NormalizeTool strips malformed non-string model objects so evalHookGate never bypasses.
 	p4 := filepath.Join(dir, "s4.js")
 	p5 := filepath.Join(dir, "s5.js")
 	_ = os.WriteFile(p4, []byte("// waypoint-opencode-hooks schema=4 no_prompts=false\n"), 0o600)
@@ -442,5 +444,24 @@ func TestRunnerHeadlessInstructionDelivery(t *testing.T) {
 	}
 	if !opencodePluginHasModelSync(p5) {
 		t.Error("schema=5 plugin must count as model-sync capable")
+	}
+	codexHooks := filepath.Join(dir, "codex-hooks.json")
+	if _, err := harness.ByName("codex").Install(codexHooks, harness.InstallOpts{Exe: "wp"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WP_CODEX_HOOKS", codexHooks)
+	if defaultRunnerHooksActive("codex") {
+		t.Error("defaultRunnerHooksActive(\"codex\") must return false because Codex RequiresHookTrust")
+	}
+	if name, norm := harness.NormalizeTool("opencode", "subagent", json.RawMessage(`{"agent":"worker","model":{"providerID":"opencode-go"}}`)); name != harness.ToolAgent {
+		t.Errorf("NormalizeTool(opencode, subagent) = %q", name)
+	} else {
+		var parsed struct {
+			Type  string `json:"subagent_type"`
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(norm, &parsed); err != nil || parsed.Type != "worker" || parsed.Model != "" {
+			t.Errorf("normalized subagent tool_input failed string model unmarshal (would bypass gate): %s (%v)", norm, err)
+		}
 	}
 }

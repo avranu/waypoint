@@ -271,7 +271,7 @@ var runnerHooksActive = defaultRunnerHooksActive
 
 func defaultRunnerHooksActive(cliName string) bool {
 	a := harness.ByName(cliName)
-	if a == nil || !a.Caps().Hooks {
+	if a == nil || !a.Caps().Hooks || a.Caps().RequiresHookTrust {
 		return false
 	}
 	home, _ := os.UserHomeDir()
@@ -349,7 +349,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		return res
 	}
 	if directInstructions != "" && in.CLI == "claude" {
-		drv.args = append(drv.args, "--append-system-prompt", directInstructions)
+		drv.args = append(drv.args, "--append-system-prompt="+directInstructions)
 	}
 	if drv.close != nil {
 		defer drv.close()

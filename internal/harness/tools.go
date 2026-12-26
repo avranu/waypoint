@@ -147,15 +147,24 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 			if t := firstString(m, "agent", "subagent_type", "type"); t != "" {
 				out["subagent_type"] = t
 			}
-			if rawModel, ok := m["model"].(map[string]any); ok {
-				id := firstString(rawModel, "id", "modelID")
-				prov := firstString(rawModel, "providerID")
-				if id != "" {
-					if prov != "" && !strings.HasPrefix(id, prov+"/") {
-						out["model"] = prov + "/" + id
+			if rawModel, present := m["model"]; present {
+				switch rm := rawModel.(type) {
+				case string:
+					// keep canonical string model
+				case map[string]any:
+					id := firstString(rm, "id", "modelID")
+					prov := firstString(rm, "providerID")
+					if id != "" {
+						if prov != "" && !strings.HasPrefix(id, prov+"/") {
+							out["model"] = prov + "/" + id
+						} else {
+							out["model"] = id
+						}
 					} else {
-						out["model"] = id
+						delete(out, "model")
 					}
+				default:
+					delete(out, "model")
 				}
 			}
 			if bg, ok := firstBool(m, "run_in_background", "background", "is_background"); ok && bg {

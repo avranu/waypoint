@@ -1321,7 +1321,7 @@ func TestArchiveAgainConcurrencyAndFullPassHandoff(t *testing.T) {
 func TestOpenCodePluginModelPropagationCompactionAndContextSync(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not available")
+		t.Fatalf("node not available: %v", err)
 	}
 
 	oldVer := harness.OpenCodeVersionFn
@@ -1342,6 +1342,10 @@ func TestOpenCodePluginModelPropagationCompactionAndContextSync(t *testing.T) {
 		"kind=\"\"; prev=\"\"\n" +
 		"for arg in \"$@\"; do if [ \"$prev\" = \"--kind\" ]; then kind=\"$arg\"; fi; prev=\"$arg\"; done\n" +
 		"printf '%s\\t%s\\n' \"$kind\" \"$input\" >> \"$WP_FAKE_LOG\"\n" +
+		"if [ -f \"$WP_FAIL_ONCE\" ] && printf '%s' \"$input\" | grep -q 'ses-retry'; then\n" +
+		"  rm -f \"$WP_FAIL_ONCE\"\n" +
+		"  exit 1\n" +
+		"fi\n" +
 		"if printf '%s' \"$input\" | grep -q '\"source\":\"compact\"'; then\n" +
 		"  printf '{\"additionalContext\":\"COMPACT-INSTR\"}\\n'\n" +
 		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"PostModelSwitch\"'; then\n" +
@@ -1411,7 +1415,7 @@ const ctx = {
 const emit = async (ev) => {
   queue.push(ev);
   if (pushEvent) { const r = pushEvent; pushEvent = null; r(); }
-  await new Promise((r) => setTimeout(r, 40));
+  await new Promise((r) => setTimeout(r, 80));
 };
 
 const dispose = await plugin.setup(ctx);
@@ -1419,21 +1423,23 @@ const dispose = await plugin.setup(ctx);
 // 1. session.created WITH model object -> propagates model + effort; same-model session.context does not re-sync.
 await emit({
   type: "session.created",
-  data: { sessionID: "ses-known", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" }, location: { directory: "/repo" } },
+  data: { sessionID: "ses-known", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "minimal" }, location: { directory: "/repo" } },
 });
-const evKnown = { sessionID: "ses-known", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" }, system: [] };
+const evKnown = { sessionID: "ses-known", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "minimal" }, system: [] };
 await handlers.session.context(evKnown);
 console.log("KNOWN_SYS=" + JSON.stringify(evKnown.system.map((s) => s.text)));
 
-// 2. session.model.selected -> session.prompt sends new model -> context flushes without extra PostModelSwitch.
+// 2. session.model.selected -> direct session.context (without prompt) sends accurate from_model != to_model.
 await emit({
   type: "session.model.selected",
   data: { sessionID: "ses-known", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } },
 });
-await handlers.session.prompt({ sessionID: "ses-known", prompt: { text: "check" } });
 const evSwitch = { sessionID: "ses-known", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" }, system: [] };
 await handlers.session.context(evSwitch);
 console.log("SWITCH_SYS=" + JSON.stringify(evSwitch.system.map((s) => s.text)));
+await handlers.session.prompt({ sessionID: "ses-known", prompt: { text: "check" } });
+const evAfterPrompt = { sessionID: "ses-known", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" }, system: [] };
+await handlers.session.context(evAfterPrompt);
 
 // 3. session.compaction.ended -> emits SessionStart(source=compact) with model -> next context flushes COMPACT-INSTR.
 await emit({
@@ -1464,15 +1470,33 @@ const evChild2 = { sessionID: "child-late", model: { providerID: "opencode-go", 
 await handlers.session.context(evChild2);
 console.log("CHILD2_SYS=" + JSON.stringify(evChild2.system.map((s) => s.text)));
 
+// 6. Transient hook failure does NOT stamp sessionInstrModel (next context retries and succeeds!).
+const evRetry1 = { sessionID: "ses-retry", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, system: [] };
+await handlers.session.context(evRetry1);
+console.log("RETRY1_SYS=" + JSON.stringify(evRetry1.system.map((s) => s.text)));
+const evRetry2 = { sessionID: "ses-retry", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, system: [] };
+await handlers.session.context(evRetry2);
+console.log("RETRY2_SYS=" + JSON.stringify(evRetry2.system.map((s) => s.text)));
+
+// 7. session.deleted waits for in-flight work and prevents deleted session resurrection.
+await emit({ type: "session.deleted", data: { sessionID: "ses-retry", location: { directory: "/repo" } } });
+const evAfterDel = { sessionID: "ses-retry", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, system: [] };
+await handlers.session.context(evAfterDel);
+console.log("AFTERDEL_SYS=" + JSON.stringify(evAfterDel.system.map((s) => s.text)));
+
 await emit(null);
 if (dispose) await dispose();
 `
 	if err := os.WriteFile(driver, []byte(driverSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	failOncePath := filepath.Join(dir, "fail.once")
+	if err := os.WriteFile(failOncePath, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(node, driver)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "HOME="+dir, "WP_FAKE_LOG="+logPath)
+	cmd.Env = append(os.Environ(), "HOME="+dir, "WP_FAKE_LOG="+logPath, "WP_FAIL_ONCE="+failOncePath)
 	outBytes, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("driver failed: %v\n%s", err, outBytes)
@@ -1482,12 +1506,15 @@ if (dispose) await dispose();
 		`"session.compaction.ended"`,
 		`"session.model.selected"`,
 		`KNOWN_SYS=["START-INSTR"]`,
-		`SWITCH_SYS=["PROMPT-DEEPSEEK-INSTR"]`,
+		`SWITCH_SYS=["CONTEXT-MODEL-INSTR"]`,
 		`COMPACT_SYS=["COMPACT-INSTR"]`,
 		`LATE1_SYS=["START-INSTR\n\nCONTEXT-MODEL-INSTR"]`,
 		`LATE2_SYS=[]`,
 		`CHILD1_SYS=["SUB-GENERIC-INSTR\n\nSUB-MODEL-INSTR"]`,
 		`CHILD2_SYS=[]`,
+		`RETRY1_SYS=[]`,
+		`RETRY2_SYS=["CONTEXT-MODEL-INSTR"]`,
+		`AFTERDEL_SYS=[]`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("driver output missing %q:\n%s", want, out)
@@ -1495,8 +1522,8 @@ if (dispose) await dispose();
 	}
 
 	rawLog, _ := os.ReadFile(logPath)
-	var postSwitchCount, childContextStarts int
-	sawKnownStart, sawCompactStart, sawSwitchPrompt := false, false, false
+	var childContextStarts, retrySwitches int
+	sawKnownStart, sawCompactStart, sawSwitchPrompt, sawSwitchFromModel, sawLateSwitch := false, false, false, false, false
 	for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
 		_, body, ok := strings.Cut(line, "\t")
 		if !ok {
@@ -1508,7 +1535,8 @@ if (dispose) await dispose();
 		}
 		switch p["hook_event_name"] {
 		case "SessionStart":
-			if p["session_id"] == "ses-known" && p["source"] == nil && p["model"] == "opencode-go/muse-ember-1.1" {
+			eff, _ := p["effort"].(map[string]any)
+			if p["session_id"] == "ses-known" && p["source"] == nil && p["model"] == "opencode-go/muse-ember-1.1" && eff["level"] == "minimal" {
 				sawKnownStart = true
 			}
 			if p["session_id"] == "ses-known" && p["source"] == "compact" && p["model"] == "opencode-go/deepseek-v4.1-flash" {
@@ -1519,9 +1547,17 @@ if (dispose) await dispose();
 				sawSwitchPrompt = true
 			}
 		case "PostModelSwitch":
-			postSwitchCount++
-			if p["session_id"] != "ses-late" || p["source"] != "context" || p["to_model"] != "openllms/deepseek-v4.1-flash" {
-				t.Errorf("unexpected PostModelSwitch payload: %v", p)
+			switch p["session_id"] {
+			case "ses-known":
+				if p["source"] == "context" && p["from_model"] == "opencode-go/muse-ember-1.1" && p["to_model"] == "opencode-go/deepseek-v4.1-flash" {
+					sawSwitchFromModel = true
+				}
+			case "ses-late":
+				if p["source"] == "context" && p["to_model"] == "openllms/deepseek-v4.1-flash" {
+					sawLateSwitch = true
+				}
+			case "ses-retry":
+				retrySwitches++
 			}
 		case "SubagentStart":
 			if p["session_id"] == "ses-late" && p["agent_id"] == "child-late" && p["source"] == "context" && p["model"] == "opencode-go/muse-ember-1.1" {
@@ -1530,7 +1566,10 @@ if (dispose) await dispose();
 		}
 	}
 	if !sawKnownStart {
-		t.Errorf("SessionStart missing opencode-go/muse-ember-1.1:\n%s", rawLog)
+		t.Errorf("SessionStart missing opencode-go/muse-ember-1.1 with minimal effort:\n%s", rawLog)
+	}
+	if !sawSwitchFromModel {
+		t.Errorf("PostModelSwitch after session.model.selected missing accurate from_model:\n%s", rawLog)
 	}
 	if !sawSwitchPrompt {
 		t.Errorf("UserPromptSubmit missing switched opencode-go/deepseek-v4.1-flash:\n%s", rawLog)
@@ -1538,8 +1577,11 @@ if (dispose) await dispose();
 	if !sawCompactStart {
 		t.Errorf("compaction SessionStart missing source=compact + model:\n%s", rawLog)
 	}
-	if postSwitchCount != 1 {
-		t.Errorf("PostModelSwitch count = %d, want 1 (only for ses-late first context):\n%s", postSwitchCount, rawLog)
+	if !sawLateSwitch {
+		t.Errorf("PostModelSwitch for ses-late missing:\n%s", rawLog)
+	}
+	if retrySwitches != 2 {
+		t.Errorf("ses-retry PostModelSwitch attempts = %d, want 2 (initial fail + retry success, no post-delete):\n%s", retrySwitches, rawLog)
 	}
 	if childContextStarts != 1 {
 		t.Errorf("child SubagentStart(source=context) count = %d, want 1:\n%s", childContextStarts, rawLog)
@@ -1555,7 +1597,9 @@ func TestOpenCodeSessionModelReadsSessionV2(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT);
 		INSERT INTO session_v2(id, model) VALUES
 			('ses_v2_json', '{"id":"muse-ember-1.1","providerID":"opencode-go","variant":"high"}'),
-			('ses_v2_plain', 'openllms/deepseek-v4.1-flash');`); err != nil {
+			('ses_v2_plain', 'openllms/deepseek-v4.1-flash'),
+			('ses_v2_auto', '{"id":"auto","providerID":"opencode-go"}'),
+			('ses_v2_inherit', 'opencode-go/inherit');`); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
@@ -1566,5 +1610,11 @@ func TestOpenCodeSessionModelReadsSessionV2(t *testing.T) {
 	}
 	if m, eff := harnessSessionModel("opencode", "ses_v2_plain", ""); m != "openllms/deepseek-v4.1-flash" || eff != "" {
 		t.Errorf("ses_v2_plain = (%q, %q), want (%q, %q)", m, eff, "openllms/deepseek-v4.1-flash", "")
+	}
+	if m, _ := harnessSessionModel("opencode", "ses_v2_auto", ""); m != "" {
+		t.Errorf("ses_v2_auto = %q, want empty", m)
+	}
+	if m, _ := harnessSessionModel("opencode", "ses_v2_inherit", ""); m != "" {
+		t.Errorf("ses_v2_inherit = %q, want empty", m)
 	}
 }

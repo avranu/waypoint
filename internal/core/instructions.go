@@ -730,22 +730,24 @@ func (s *Service) deliverInstructions(ctx context.Context, t *tx, x *AgentSessio
 		return "", err
 	}
 	// Scope main-thread deduplication to deliveries in and after the latest
-	// compaction batch (0 when the session has not compacted yet). Finding the
-	// last delivery before the latest compact batch keeps compact-batch rows
-	// inside the current epoch (so the next prompt/resume does not duplicate
-	// what compaction just sent) while letting post-compaction late model
-	// discovery or model switches deliver instructions for the new epoch.
+	// compaction or /clear batch (0 when the session has neither compacted nor
+	// cleared yet). Finding the last delivery before the latest epoch-reset
+	// batch keeps that batch's rows inside the current epoch (so the next
+	// prompt/resume does not duplicate what compaction/clear just sent) while
+	// letting post-compaction or post-clear late model discovery or model
+	// switches deliver instructions for the new epoch.
 	var epochAfterID int64
 	if !isSubagent && (isLateMain || (ev.Event == "SessionStart" && ev.Source == "resume")) {
-		var maxCompactID, maxCompactAt int64
-		if err := t.QueryRowContext(ctx, `SELECT coalesce(id, 0), coalesce(created_at, 0) FROM agent_instruction_deliveries
-			WHERE session_id = ? AND agent_id = '' AND source = 'compact' ORDER BY id DESC LIMIT 1`, x.ID).Scan(&maxCompactID, &maxCompactAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		var maxEpochID, maxEpochAt int64
+		var maxEpochSource string
+		if err := t.QueryRowContext(ctx, `SELECT coalesce(id, 0), coalesce(created_at, 0), coalesce(source, '') FROM agent_instruction_deliveries
+			WHERE session_id = ? AND agent_id = '' AND source IN ('compact', 'clear') ORDER BY id DESC LIMIT 1`, x.ID).Scan(&maxEpochID, &maxEpochAt, &maxEpochSource); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return "", err
 		}
-		if maxCompactID > 0 {
+		if maxEpochID > 0 {
 			if err := t.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM agent_instruction_deliveries
-				WHERE session_id = ? AND agent_id = '' AND id < ? AND (source <> 'compact' OR created_at < ?)`,
-				x.ID, maxCompactID, maxCompactAt).Scan(&epochAfterID); err != nil {
+				WHERE session_id = ? AND agent_id = '' AND id < ? AND (source <> ? OR created_at < ?)`,
+				x.ID, maxEpochID, maxEpochSource, maxEpochAt).Scan(&epochAfterID); err != nil {
 				return "", err
 			}
 		}
@@ -768,10 +770,22 @@ func (s *Service) deliverInstructions(ctx context.Context, t *tx, x *AgentSessio
 				continue
 			}
 			var had int
-			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
-				WHERE session_id = ? AND id > ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome IN (?, ?)`,
-				x.ID, epochAfterID, in.ID, in.Rev, InstrSent, InstrCut).Scan(&had); err != nil {
-				return "", err
+			// Only suppress InstrSent if already sent in this epoch (so an
+			// instruction previously cut under a larger-instruction model still
+			// delivers if a switch frees budget); suppress repeated InstrCut
+			// rows when already sent or cut in this epoch.
+			if outcomes[n] == InstrSent {
+				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
+					WHERE session_id = ? AND id > ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome = ?`,
+					x.ID, epochAfterID, in.ID, in.Rev, InstrSent).Scan(&had); err != nil {
+					return "", err
+				}
+			} else {
+				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
+					WHERE session_id = ? AND id > ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome IN (?, ?)`,
+					x.ID, epochAfterID, in.ID, in.Rev, InstrSent, InstrCut).Scan(&had); err != nil {
+					return "", err
+				}
 			}
 			if had > 0 {
 				continue
@@ -782,10 +796,18 @@ func (s *Service) deliverInstructions(ctx context.Context, t *tx, x *AgentSessio
 				continue
 			}
 			var had int
-			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
-				WHERE session_id = ? AND instruction_id = ? AND rev = ? AND agent_id = ? AND outcome IN (?, ?)`,
-				x.ID, in.ID, in.Rev, ev.AgentID, InstrSent, InstrCut).Scan(&had); err != nil {
-				return "", err
+			if outcomes[n] == InstrSent {
+				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
+					WHERE session_id = ? AND instruction_id = ? AND rev = ? AND agent_id = ? AND outcome = ?`,
+					x.ID, in.ID, in.Rev, ev.AgentID, InstrSent).Scan(&had); err != nil {
+					return "", err
+				}
+			} else {
+				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
+					WHERE session_id = ? AND instruction_id = ? AND rev = ? AND agent_id = ? AND outcome IN (?, ?)`,
+					x.ID, in.ID, in.Rev, ev.AgentID, InstrSent, InstrCut).Scan(&had); err != nil {
+					return "", err
+				}
 			}
 			if had > 0 {
 				continue
