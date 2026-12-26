@@ -58,19 +58,23 @@ func (p *whParts) add(o whParts) {
 
 // whCall is one deduplicated model call.
 type whCall struct {
-	session, kind, project string
-	file                   string
-	main                   bool
-	ts                     int64
-	model, trigger         string
-	blocks                 [][]string // the classes of each tool block
-	cmds                   [][]whCmd  // the commands of each tool block
-	sub                    string     // what kind of meta message woke the call
-	blockIDs               map[string]bool
-	ctx, size              int64
-	parts                  whParts
-	ships                  int  // wp ship commands the call ran
-	assumed                bool // no price is known for the model
+	session, sessionKey, kind, project string
+	file                               string
+	main                               bool
+	ts                                 int64
+	model, trigger                     string
+	blocks                             [][]string // the classes of each tool block
+	cmds                               [][]whCmd  // the commands of each tool block
+	sub                                string     // what kind of meta message woke the call
+	blockIDs                           map[string]bool
+	ctx, size                          int64
+	parts                              whParts
+	ships                              int  // wp ship commands the call ran
+	assumed                            bool // no price is known for the model
+}
+
+func whSessionKey(harness, id string) string {
+	return cmpStr(harness, "claude") + "\x00" + id
 }
 
 func (c *whCall) classes() []string {
@@ -109,16 +113,16 @@ func (c *whCall) shares() map[string]float64 {
 
 // whSession is what the report knows of one session.
 type whSession struct {
-	id, project, dir, prompt, launch string
-	projSet                          bool
-	firstShip                        int64
-	ships                            int
-	cost, mainCost                   float64
-	calls                            int
-	jobKind                          string             // from the runner's wp-job.json
-	models                           map[string]float64 // main-thread dollars by model
-	mainCtx                          int64
-	mainCalls                        int
+	id, project, dir, prompt, launch, harness string
+	projSet, mainProjSet                      bool
+	firstShip                                 int64
+	ships                                     int
+	cost, mainCost                            float64
+	calls                                     int
+	jobKind                                   string             // from the runner's wp-job.json
+	models                                    map[string]float64 // main-thread dollars by model
+	mainCtx                                   int64
+	mainCalls                                 int
 }
 
 // whLimit is one limit error record. kind is rateLimitType from the record's
@@ -204,7 +208,7 @@ func cmdUsageWhere(c *cli, args []string) error {
 	fs := c.flags()
 	since := fs.String("since", "", "from `TIME` or this long ago (default 24h)")
 	until := fs.String("until", "", "to `TIME` or this long ago (default now)")
-	dir := fs.String("dir", "", "Claude Code config `DIR` (default CLAUDE_CONFIG_DIR, ~/.claude)")
+	dir := fs.String("dir", "", "Claude Code config `DIR` (limits scan to this Claude Code dir; default scans all local harnesses)")
 	top := fs.Int("top", 10, "list the `N` costliest sessions and commands")
 	csvPath := fs.String("csv", "", "also write one row per call to `FILE`")
 	fs.String("task", "", "show what one task `KEY` used instead")
@@ -233,7 +237,7 @@ func cmdUsageWhere(c *cli, args []string) error {
 	if !to.After(from) {
 		return c.usage("--until %s is not after --since %s", to.UTC().Format(time.RFC3339), from.UTC().Format(time.RFC3339))
 	}
-	files, err := discoverTranscripts(claudeDir(*dir), time.Since(from), nil)
+	files, err := discoverReportUsageFiles(*dir, time.Since(from))
 	if err != nil {
 		return err
 	}
@@ -257,6 +261,8 @@ func scanWhere(files []usageFile, from, to time.Time, prices []burnPrice) *whSca
 	mod := map[string]time.Time{}
 	for _, f := range files {
 		if fi, _, _, err := lstatTranscript(f.Path); err == nil {
+			mod[f.Path] = fi.ModTime()
+		} else if fi, err := os.Lstat(f.Path); err == nil { // #nosec G703 -- local non-Claude transcript or DB
 			mod[f.Path] = fi.ModTime()
 		}
 	}
@@ -527,6 +533,23 @@ func (sc *whScan) whBlockClasses(name string, input json.RawMessage, cwd string)
 }
 
 func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
+	switch f.Harness {
+	case "antigravity":
+		sc.mem = nil
+		return parseAntigravityHarnessFile(f, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
+	case "codex":
+		sc.mem = nil
+		return parseCodexHarnessFile(f, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
+	case "gemini-cli":
+		sc.mem = nil
+		return parseGeminiCLIHarnessFile(f, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
+	case "opencode":
+		sc.mem = nil
+		if f.FileKey == "opencode/db" || isSQLiteFile(f.Path) {
+			return parseOpenCodeDB(f.Path, "", sc.since, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
+		}
+		return parseOpenCodeJSONLFile(f, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
+	}
 	fh, err := openTranscriptFile(f.Path)
 	if err != nil {
 		return err
@@ -538,10 +561,14 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 			dirName = filepath.Base(filepath.Dir(d))
 		}
 	}
-	ses := sc.sessions[f.Session]
+	skey := whSessionKey("claude", f.Session)
+	ses := sc.sessions[skey]
 	if ses == nil {
-		ses = &whSession{id: f.Session, models: map[string]float64{}}
-		sc.sessions[f.Session] = ses
+		ses = &whSession{id: f.Session, harness: "claude", models: map[string]float64{}}
+		sc.sessions[skey] = ses
+	}
+	if ses.harness == "" {
+		ses.harness = "claude"
 	}
 	if ses.project == "" {
 		ses.project, ses.dir = dirName, dirName
@@ -774,7 +801,7 @@ func (sc *whScan) assistant(l *rawLine, f usageFile, ses *whSession, line int, t
 	}
 	call := sc.calls[key]
 	if call == nil {
-		call = &whCall{session: f.Session, file: f.Path, kind: f.Kind, main: f.Main, ts: ts, trigger: trig, sub: sub, blockIDs: map[string]bool{}, project: ses.project}
+		call = &whCall{session: f.Session, sessionKey: whSessionKey("claude", f.Session), file: f.Path, kind: f.Kind, main: f.Main, ts: ts, trigger: trig, sub: sub, blockIDs: map[string]bool{}, project: ses.project}
 		if trig == "" {
 			call.trigger = "session start"
 		}
@@ -803,6 +830,97 @@ func (sc *whScan) assistant(l *rawLine, f usageFile, ses *whSession, line int, t
 		}
 	}
 	return "continuation"
+}
+
+// applyHarnessCall records one normalized call from a non-Claude harness
+// (Antigravity, Codex, OpenCode, Gemini CLI) into the whScan accumulator.
+func (sc *whScan) applyHarnessCall(hc harnessCall, prices []burnPrice) {
+	skey := whSessionKey(hc.Harness, hc.Session)
+	ses := sc.sessions[skey]
+	if ses == nil {
+		ses = &whSession{id: hc.Session, harness: hc.Harness, models: map[string]float64{}}
+		sc.sessions[skey] = ses
+	}
+	if ses.harness == "" {
+		ses.harness = hc.Harness
+	}
+	fallbackDir := cmpStr(hc.Harness, "unknown")
+	if ses.project == "" {
+		ses.project, ses.dir = fallbackDir, fallbackDir
+	}
+	if hc.Cwd != "" && (!ses.projSet || (hc.Main && !ses.mainProjSet)) {
+		ses.project, ses.projSet = whProject(hc.Cwd, fallbackDir), true
+		if hc.Main {
+			ses.mainProjSet = true
+		}
+		if ses.dir == fallbackDir {
+			ses.dir = filepath.Base(hc.Cwd)
+		}
+	}
+	if hc.Main && ses.prompt == "" && hc.Prompt != "" {
+		ses.prompt = hc.Prompt
+	}
+	if hc.Compact {
+		if sc.in(hc.TS) {
+			sc.boundaries++
+		}
+		return
+	}
+	if hc.Error != "" {
+		if sc.in(hc.TS) {
+			sc.apiError(&rawLine{APIError: hc.Harness + "_error"}, hc.Error, hc.Session, hc.TS)
+		}
+		return
+	}
+	size := hc.Input + hc.Output + hc.CW5 + hc.CW1 + hc.CR
+	if hc.Model == "" || strings.HasPrefix(hc.Model, "<") || size == 0 {
+		return
+	}
+	key := hc.Key
+	if key == "" {
+		key = fmt.Sprintf("%s\x00%d\x00%d", hc.File, hc.TS, len(sc.order))
+	}
+	call := sc.calls[key]
+	if call == nil {
+		trig := hc.Trigger
+		if trig == "" {
+			trig = "session start"
+		}
+		call = &whCall{
+			session:    hc.Session,
+			sessionKey: skey,
+			file:       hc.File,
+			kind:       cmpStr(hc.Kind, "main"),
+			main:       hc.Main,
+			ts:         hc.TS,
+			trigger:    trig,
+			blockIDs:   map[string]bool{},
+			project:    ses.project,
+		}
+		sc.calls[key] = call
+		sc.order = append(sc.order, call)
+	} else if !hc.Rewrite {
+		return
+	} else if hc.TS > 0 {
+		call.ts = hc.TS
+	}
+	parts, assumed, _ := resolveHarnessCost(prices, hc.Model, hc.Input, hc.Output, hc.CW5, hc.CW1, hc.CR, hc.CostHint, false)
+	call.size = size
+	call.model = hc.Model
+	call.parts = parts
+	call.assumed = assumed
+	call.ctx = hc.Input + hc.CR + hc.CW5 + hc.CW1
+	call.blocks = nil
+	call.cmds = nil
+	call.ships = 0
+	for _, tc := range hc.Tools {
+		cl, ships, cmds := sc.whBlockClasses(tc.Name, tc.Input, hc.Cwd)
+		call.blocks = append(call.blocks, cl)
+		call.cmds = append(call.cmds, cmds)
+		if ships > 0 && tc.Outcome == "ok" {
+			call.ships += ships
+		}
+	}
 }
 
 // ---- the report ----
@@ -891,6 +1009,7 @@ type whPhase struct {
 
 type whTopRow struct {
 	Session string  `json:"session"`
+	Harness string  `json:"harness,omitempty"`
 	Project string  `json:"project"`
 	Launch  string  `json:"launch"`
 	Cost    float64 `json:"cost"`
@@ -923,24 +1042,25 @@ type whNotKnown struct {
 }
 
 type whReport struct {
-	Since    string         `json:"since"`
-	Until    string         `json:"until"`
-	Cost     float64        `json:"cost"`
-	Calls    int            `json:"calls"`
-	Sessions int            `json:"sessions"`
-	Parts    whParts        `json:"cost_parts"`
-	Models   []whModelRow   `json:"models"`
-	Agents   []whAgentRow   `json:"agents"`
-	Projects []whGroupRow   `json:"projects"`
-	Launches []whGroupRow   `json:"launch_kinds"`
-	Activity []whActivity   `json:"premium_main_activity"`
-	Triggers []whTriggerRow `json:"triggers"`
-	Commands whCommands     `json:"premium_main_costliest_commands"`
-	Phase    whPhase        `json:"phase"`
-	Top      []whTopRow     `json:"top_sessions"`
-	Limits   whLimits       `json:"limit_events"`
-	NotKnown whNotKnown     `json:"not_counted_or_not_known"`
-	TopN     int            `json:"top"`
+	Since     string         `json:"since"`
+	Until     string         `json:"until"`
+	Cost      float64        `json:"cost"`
+	Calls     int            `json:"calls"`
+	Sessions  int            `json:"sessions"`
+	Parts     whParts        `json:"cost_parts"`
+	Models    []whModelRow   `json:"models"`
+	Harnesses []whGroupRow   `json:"harnesses,omitempty"`
+	Agents    []whAgentRow   `json:"agents"`
+	Projects  []whGroupRow   `json:"projects"`
+	Launches  []whGroupRow   `json:"launch_kinds"`
+	Activity  []whActivity   `json:"premium_main_activity"`
+	Triggers  []whTriggerRow `json:"triggers"`
+	Commands  whCommands     `json:"premium_main_costliest_commands"`
+	Phase     whPhase        `json:"phase"`
+	Top       []whTopRow     `json:"top_sessions"`
+	Limits    whLimits       `json:"limit_events"`
+	NotKnown  whNotKnown     `json:"not_counted_or_not_known"`
+	TopN      int            `json:"top"`
 }
 
 func (sc *whScan) report(top int) *whReport {
@@ -950,6 +1070,7 @@ func (sc *whScan) report(top int) *whReport {
 	runs := map[string]map[string]float64{} // agent kind -> transcript -> cost
 	agentCalls := map[string]int{}
 	projects := map[string]*whGroupRow{}
+	harnesses := map[string]*whGroupRow{}
 	launches := map[string]*whGroupRow{}
 	acts := map[string]*whActivity{}
 	actClass := map[string]map[string]*whClassRow{}
@@ -964,7 +1085,7 @@ func (sc *whScan) report(top int) *whReport {
 	assumed := map[string]bool{}
 	sessSeen := map[string]bool{}
 	for _, c := range sc.order {
-		ses := sc.sessions[c.session]
+		ses := sc.sessions[c.sessionKey]
 		// a ship after --until is not yet a ship as far as this window goes
 		if c.main && c.ships > 0 && c.ts < sc.end && (ses.firstShip == 0 || c.ts < ses.firstShip) {
 			ses.firstShip = c.ts
@@ -974,12 +1095,12 @@ func (sc *whScan) report(top int) *whReport {
 		if !sc.in(c.ts) {
 			continue
 		}
-		ses := sc.sessions[c.session]
+		ses := sc.sessions[c.sessionKey]
 		cost := c.parts.total()
 		r.Cost += cost
 		r.Calls++
 		r.Parts.add(c.parts)
-		sessSeen[c.session] = true
+		sessSeen[c.sessionKey] = true
 		ses.cost += cost
 		ses.calls++
 		if c.assumed {
@@ -1081,10 +1202,11 @@ func (sc *whScan) report(top int) *whReport {
 		s := sc.sessions[id]
 		launch := whLaunch(s.dir, s.prompt, s.jobKind)
 		s.launch = launch
+		hname := cmpStr(s.harness, "claude")
 		for _, g := range []struct {
 			m    map[string]*whGroupRow
 			name string
-		}{{projects, s.project}, {launches, launch}} {
+		}{{projects, s.project}, {harnesses, hname}, {launches, launch}} {
 			row := g.m[g.name]
 			if row == nil {
 				row = &whGroupRow{Name: g.name}
@@ -1095,7 +1217,7 @@ func (sc *whScan) report(top int) *whReport {
 			row.Sessions++
 		}
 	}
-	r.Projects, r.Launches = groupRows(projects), groupRows(launches)
+	r.Projects, r.Harnesses, r.Launches = groupRows(projects), groupRows(harnesses), groupRows(launches)
 	for _, a := range acts {
 		for _, row := range actClass[a.Model] {
 			a.Classes = append(a.Classes, *row)
@@ -1138,52 +1260,52 @@ func (sc *whScan) report(top int) *whReport {
 		if !c.main || !sc.in(c.ts) {
 			continue
 		}
-		s := sc.sessions[c.session]
+		s := sc.sessions[c.sessionKey]
 		if s.firstShip != 0 && c.ts > s.firstShip {
-			after[c.session] += c.parts.total()
+			after[c.sessionKey] += c.parts.total()
 		} else {
-			before[c.session] += c.parts.total()
+			before[c.sessionKey] += c.parts.total()
 		}
 	}
-	for id := range sessSeen {
-		s := sc.sessions[id]
+	for skey := range sessSeen {
+		s := sc.sessions[skey]
 		if s.mainCost == 0 {
 			continue
 		}
 		if s.firstShip == 0 {
 			r.Phase.NoShipSession++
-			r.Phase.NoShipCost += before[id]
+			r.Phase.NoShipCost += before[skey]
 			continue
 		}
 		r.Phase.Shipped++
 		r.Phase.Ships += s.ships
-		r.Phase.Before += before[id]
-		r.Phase.After += after[id]
-		r.Phase.Sessions = append(r.Phase.Sessions, whPhaseRow{Session: shortID(id), Project: s.project, Ships: s.ships, Before: before[id], After: after[id], FirstShipBeforeWindow: s.firstShip < sc.since})
+		r.Phase.Before += before[skey]
+		r.Phase.After += after[skey]
+		r.Phase.Sessions = append(r.Phase.Sessions, whPhaseRow{Session: shortID(s.id), Project: s.project, Ships: s.ships, Before: before[skey], After: after[skey], FirstShipBeforeWindow: s.firstShip < sc.since})
 		if s.firstShip < sc.since {
 			r.Phase.BeforeWindow++
 		}
 	}
 	sort.Slice(r.Phase.Sessions, func(i, j int) bool { return r.Phase.Sessions[i].After > r.Phase.Sessions[j].After })
 
-	var ids []string
-	for id := range sessSeen {
-		ids = append(ids, id)
+	var skeys []string
+	for skey := range sessSeen {
+		skeys = append(skeys, skey)
 	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, b := sc.sessions[ids[i]], sc.sessions[ids[j]]
+	sort.Slice(skeys, func(i, j int) bool {
+		a, b := sc.sessions[skeys[i]], sc.sessions[skeys[j]]
 		if a.cost != b.cost {
 			return a.cost > b.cost
 		}
-		return ids[i] < ids[j]
+		return skeys[i] < skeys[j]
 	})
-	r.Sessions = len(ids)
-	for i, id := range ids {
+	r.Sessions = len(skeys)
+	for i, skey := range skeys {
 		if top > 0 && i >= top {
 			break
 		}
-		s := sc.sessions[id]
-		row := whTopRow{Session: shortID(id), Project: s.project, Launch: s.launch, Cost: s.cost, Main: s.mainCost, Calls: s.calls, Ships: s.ships, Prompt: truncRunes(strings.Join(strings.Fields(s.prompt), " "), 100)}
+		s := sc.sessions[skey]
+		row := whTopRow{Session: shortID(s.id), Harness: cmpStr(s.harness, "claude"), Project: s.project, Launch: s.launch, Cost: s.cost, Main: s.mainCost, Calls: s.calls, Ships: s.ships, Prompt: truncRunes(strings.Join(strings.Fields(s.prompt), " "), 100)}
 		for m, cost := range s.models {
 			if row.Model == "" || cost > s.models[row.Model] || cost == s.models[row.Model] && m < row.Model {
 				row.Model = m
@@ -1203,7 +1325,7 @@ func (sc *whScan) report(top int) *whReport {
 			"dollars are list price from wp's price table, not percent of a quota: no client code converts one to the other",
 			"<synthetic> records carry no usage (zero-usage inner calls of REPL scripts): left out of calls and cost; their tool blocks are counted under tool_blocks_run_by_scripts",
 			"compaction boundaries: the summarising call carries no usage in transcripts, so its cost is not in the totals",
-			"other machines are not included: this reads only the transcripts under --dir; runner jobs that delete their transcripts are missing",
+			"other machines are not included: this reads only this machine's local transcripts (or --dir when set); runner jobs that delete their transcripts are missing",
 			"launch kinds, but for runner jobs that say theirs, are guessed from directory names and first prompts; a session that matches none is listed as interactive or unknown",
 			"activity classes split a call's cost equally over its tool blocks (and a block's over the classes of its commands): a judgement, not a measurement",
 		},

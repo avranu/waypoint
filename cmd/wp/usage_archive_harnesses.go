@@ -463,15 +463,23 @@ type sqlQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func detectOpenCodeSchema(ctx context.Context, q sqlQueryer) openCodeSchema {
+func detectOpenCodeSchema(ctx context.Context, q sqlQueryer) (openCodeSchema, error) {
 	var name string
-	if err := q.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_v2' LIMIT 1`).Scan(&name); err == nil && name == "session_v2" {
-		return openCodeSchemaV2
+	err := q.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_v2' LIMIT 1`).Scan(&name)
+	if err == nil && name == "session_v2" {
+		return openCodeSchemaV2, nil
 	}
-	if err := q.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session' LIMIT 1`).Scan(&name); err == nil && name == "session" {
-		return openCodeSchemaV1
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return openCodeSchemaNone, err
 	}
-	return openCodeSchemaNone
+	err = q.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session' LIMIT 1`).Scan(&name)
+	if err == nil && name == "session" {
+		return openCodeSchemaV1, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return openCodeSchemaNone, err
+	}
+	return openCodeSchemaNone, nil
 }
 
 // exportOpenCodeDelta exports either a full append-only initial stream
@@ -691,7 +699,16 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		}
 		return
 	}
-	schema := detectOpenCodeSchema(ctx, listTx)
+	schema, err := detectOpenCodeSchema(ctx, listTx)
+	if err != nil {
+		_ = listTx.Rollback()
+		if ctx.Err() != nil {
+			a.stop = "time limit; the rest goes next time"
+		} else {
+			a.drop("unreadable_file")
+		}
+		return
+	}
 	if schema == openCodeSchemaNone {
 		_ = listTx.Rollback()
 		return

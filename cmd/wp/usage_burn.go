@@ -488,13 +488,19 @@ type burnMeta struct {
 
 // burnFile is one transcript to read.
 type burnFile struct {
-	path, id string
+	path, id   string
+	kind, desc string
+	depth      int
 }
 
-// burnFiles lists the transcripts of a session: the main one first, then
-// subagents/agent-*.jsonl in name order.
+// burnFiles lists the transcripts of a session: the main one first, then any
+// subagents (Claude Code subagents/agent-*.jsonl or Antigravity child
+// conversations from conversation_summaries.db).
 func burnFiles(main string) []burnFile {
 	fs := []burnFile{{path: main, id: "main"}}
+	if sub := antigravitySubagentFiles(main); len(sub) > 0 {
+		return append(fs, sub...)
+	}
 	dir := strings.TrimSuffix(main, ".jsonl") + string(filepath.Separator) + "subagents"
 	ents, _ := os.ReadDir(dir)
 	seen := map[string]bool{}
@@ -567,6 +573,10 @@ func (t *burnTree) agent(f burnFile) *burnAgent {
 	}
 	if !a.metaSet && f.id != "main" {
 		a.metaSet = true
+		if f.kind != "" {
+			a.Kind, a.Desc, a.Depth = f.kind, f.desc, f.depth
+			return a
+		}
 		var m burnMeta
 		if b, err := os.ReadFile(strings.TrimSuffix(f.path, ".jsonl") + ".meta.json"); err == nil && json.Unmarshal(b, &m) == nil { // #nosec G304 -- beside the transcript Claude Code gave us
 			a.Kind, a.Desc, a.Depth = m.AgentType, m.Description, m.SpawnDepth
@@ -775,38 +785,26 @@ func (t *burnTree) recentRate(now time.Time) float64 {
 	return sum * 6
 }
 
-// transcriptOfSession finds <config>/projects/*/<id>.jsonl or an Antigravity
-// brain/<id>/.system_generated/logs/transcript.jsonl.
-func transcriptOfSession(id string) string {
-	m, _ := filepath.Glob(filepath.Join(claudeConfigDir(), "projects", "*", id+".jsonl"))
-	if len(m) > 0 {
-		return m[0]
-	}
-	// compressed since: the same transcript, named by its .jsonl path
-	if m, _ = filepath.Glob(filepath.Join(claudeConfigDir(), "projects", "*", id+transcriptGzExt)); len(m) > 0 {
-		return logicalTranscript(m[0])
-	}
-	if home, err := harnessHomeFn(); err == nil && home != "" && reSafeID.MatchString(id) && id != "." && id != ".." {
-		for _, brainDir := range antigravityBrainRoots(home) {
-			for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
-				p := filepath.Join(brainDir, id, ".system_generated", "logs", name)
-				if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 { // #nosec G703 -- id validated by reSafeID
-					return p
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // currentTranscript is the transcript burn reports on: --session (an id or
 // a path), the session this shell belongs to, the one the hooks recorded for
-// this directory, else the newest transcript for it.
+// this directory, else the newest transcript for it across all local harnesses.
 func (c *cli) currentTranscript(session, cwd string) (string, error) {
 	pick := func(s string) string {
+		if dbPath, sid, ok := parseOpenCodeSessionRef(s); ok {
+			if openCodeSessionExists(dbPath, sid) {
+				return s
+			}
+			return ""
+		}
 		if _, _, ok := transcriptName(s); ok {
 			s = logicalTranscript(s)
 			if _, err := statTranscript(s); err == nil { // #nosec G703 -- the user named the transcript
+				return s
+			}
+			return ""
+		}
+		if strings.HasSuffix(s, ".json") {
+			if fi, err := os.Lstat(s); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- the user named the transcript
 				return s
 			}
 			return ""
@@ -817,13 +815,20 @@ func (c *cli) currentTranscript(session, cwd string) (string, error) {
 		if p := pick(session); p != "" {
 			return p, nil
 		}
-		return "", fmt.Errorf("no transcript for session %s under %s", session, claudeConfigDir())
+		return "", fmt.Errorf("no transcript for session %s (searched Claude Code, Antigravity, Codex, OpenCode, and Gemini CLI)", session)
 	}
 	if p := pick(os.Getenv("WAYPOINT_TRANSCRIPT")); os.Getenv("WAYPOINT_TRANSCRIPT") != "" && p != "" {
 		return p, nil
 	}
-	if s := os.Getenv("WAYPOINT_SESSION"); s != "" {
-		if p := transcriptOfSession(s); p != "" {
+	for _, env := range []string{"WAYPOINT_SESSION", "ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID"} {
+		if s := os.Getenv(env); s != "" {
+			if p := transcriptOfSession(s); p != "" {
+				return p, nil
+			}
+		}
+	}
+	if envID, _ := harness.DetectEnvSessionID(os.Getenv); envID != "" {
+		if p := transcriptOfSession(envID); p != "" {
 			return p, nil
 		}
 	}
@@ -837,20 +842,10 @@ func (c *cli) currentTranscript(session, cwd string) (string, error) {
 			break
 		}
 	}
-	dir := filepath.Join(claudeConfigDir(), "projects", projectDirName(cwd))
-	ents, _ := os.ReadDir(dir)
-	var best string
-	var bt time.Time
-	for _, e := range ents {
-		stem, _, ok := transcriptName(e.Name())
-		if fi, err := e.Info(); err == nil && ok && fi.ModTime().After(bt) {
-			best, bt = filepath.Join(dir, stem+transcriptExt), fi.ModTime()
-		}
+	if best := newestHarnessSessionAtCwd(cwd); best != "" {
+		return best, nil
 	}
-	if best == "" {
-		return "", errors.New("no Claude Code transcript for this directory; pass --session ID")
-	}
-	return best, nil
+	return "", errors.New("no session transcript found for this directory across local harnesses; pass --session ID")
 }
 
 type burnRow struct {
@@ -890,7 +885,18 @@ func cmdBurn(c *cli, args []string) error {
 		return err
 	}
 	tree := newBurnTree()
-	tree.update(burnFiles(path), c.loadBurnPrices(true))
+	prices := c.loadBurnPrices(true)
+	if dbPath, sid, ok := parseOpenCodeSessionRef(path); ok {
+		if err := tree.readOpenCodeSession(dbPath, sid, prices); err != nil {
+			return err
+		}
+	} else if h := harnessOfTranscriptPath(path); h == "codex" || h == "gemini-cli" || h == "opencode" {
+		if err := tree.readHarnessSessionFile(path, h, prices); err != nil {
+			return err
+		}
+	} else {
+		tree.update(burnFiles(path), prices)
+	}
 	rep := tree.report(path)
 	if c.asJSON {
 		b, _ := json.Marshal(rep)
