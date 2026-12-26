@@ -350,7 +350,7 @@ func isPreShipWorkflowRequest(kind, title string, cells []CellInput) bool {
 			hasNonPreShipCell = true
 			continue
 		}
-		if preShipCellCmdRE.MatchString(cmd) && !(auditMarkCmdRE.MatchString(cmd) && auditMarkOpenStateRE.MatchString(cmd)) {
+		if preShipCellCmdRE.MatchString(cmd) && (!auditMarkCmdRE.MatchString(cmd) || !auditMarkOpenStateRE.MatchString(cmd)) {
 			hasPreShipCell = true
 		} else {
 			hasNonPreShipCell = true
