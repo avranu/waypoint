@@ -338,10 +338,13 @@ func (s *Service) collectGreenUnarmedDrafts(
 	return projectDrafts, fleetDrafts, projErr, fleetErr
 }
 
-// collectBrokenDefaultBranches checks the latest finished push run recorded in
-// ci_runs for each tracked repo's default/active base branches using indexed
-// primary-key lookups (zero forge API calls, WP-2853). Runs where only the
-// advisories job failed are skipped to match ci_doctor's main_red semantics.
+// collectBrokenDefaultBranches checks the latest finished push runs recorded in
+// ci_runs for each tracked repo's default branch (zero forge API calls, WP-2853).
+// Default branches come from server_settings (ci_default_branch:*), falling back
+// to ci_coverage on_default=1 and finally the most recently pushed of main/master.
+// All workflows on the tip push SHA are inspected (latest run per workflow) so a
+// passing secondary workflow cannot mask a failed CI workflow. Runs where only
+// the advisories job failed are skipped to match ci_doctor's main_red semantics.
 func (s *Service) collectBrokenDefaultBranches(
 	ctx context.Context,
 	projectID int64,
@@ -357,6 +360,13 @@ func (s *Service) collectBrokenDefaultBranches(
 	type repoKey struct {
 		forgeID int64
 		repo    string
+	}
+	type pushRun struct {
+		number    int
+		workflow  string
+		status    string
+		sha       string
+		createdAt int64
 	}
 	specs := map[repoKey]*repoSpec{}
 	rows, err := s.db.R.QueryContext(ctx, `
@@ -393,46 +403,49 @@ func (s *Service) collectBrokenDefaultBranches(
 	}
 	_ = rows.Close()
 
-	// Collect active base branches per repo from open/draft PRs; default to "main".
-	// Propagate any query/scan errors so failed base discovery is never silently
-	// masked as a clean check on "main" (WP-ADR139).
-	bases := map[repoKey]map[string]bool{}
-	prRows, err := s.db.R.QueryContext(ctx, `
-		SELECT DISTINCT forge_id, repo, base_ref
-		FROM pull_requests
-		WHERE state IN ('open', 'draft') AND base_ref != ''`)
+	// Load recorded default branches from server_settings (ci_default_branch:*),
+	// matching CIHistory (internal/core/ci_history.go). Propagate query/scan errors
+	// so failed discovery is never silently masked as clean (WP-ADR139).
+	defaultBranches := map[string]string{}
+	defRows, err := s.db.R.QueryContext(ctx, `
+		SELECT key, value
+		FROM server_settings
+		WHERE key >= ? AND key < ?`,
+		ciDefaultBranchKey, ciDefaultBranchKey+"\xff")
 	if err != nil {
 		projErr = errors.Join(projErr, err)
 		if includeServerWide {
 			fleetErr = errors.Join(fleetErr, err)
 		}
 	} else {
-		for prRows.Next() {
-			var fid int64
-			var repo, base string
-			if scanErr := prRows.Scan(&fid, &repo, &base); scanErr != nil {
+		for defRows.Next() {
+			var k, v string
+			if scanErr := defRows.Scan(&k, &v); scanErr != nil {
 				projErr = errors.Join(projErr, scanErr)
 				if includeServerWide {
 					fleetErr = errors.Join(fleetErr, scanErr)
 				}
 				break
 			}
-			rk := repoKey{forgeID: fid, repo: strings.ToLower(repo)}
-			if _, ok := specs[rk]; !ok {
-				continue
+			if trimmed := strings.TrimPrefix(strings.TrimSpace(v), "refs/heads/"); trimmed != "" {
+				defaultBranches[strings.TrimPrefix(k, ciDefaultBranchKey)] = trimmed
 			}
-			if bases[rk] == nil {
-				bases[rk] = map[string]bool{}
-			}
-			bases[rk][base] = true
 		}
-		if rowsErr := prRows.Err(); rowsErr != nil {
+		if rowsErr := defRows.Err(); rowsErr != nil {
 			projErr = errors.Join(projErr, rowsErr)
 			if includeServerWide {
 				fleetErr = errors.Join(fleetErr, rowsErr)
 			}
 		}
-		_ = prRows.Close()
+		_ = defRows.Close()
+	}
+
+	recordErr := func(sp *repoSpec, err error) {
+		if sp.inProject {
+			projErr = errors.Join(projErr, err)
+		} else {
+			fleetErr = errors.Join(fleetErr, err)
+		}
 	}
 
 	sortedKeys := make([]repoKey, 0, len(specs))
@@ -445,58 +458,120 @@ func (s *Service) collectBrokenDefaultBranches(
 
 	for _, rk := range sortedKeys {
 		sp := specs[rk]
-		want := bases[rk]
-		if len(want) == 0 {
-			want = map[string]bool{"main": true}
-		}
-		branchNames := make([]string, 0, len(want))
-		for br := range want {
-			branchNames = append(branchNames, br)
-		}
-		slices.Sort(branchNames)
-
-		for _, branch := range branchNames {
-			var runNum int
-			var status, sha string
-			var createdAt int64
+		branch := defaultBranches[ciRepoKey(sp.forgeID, sp.repo)]
+		if branch == "" {
+			var covRef string
 			err := s.db.R.QueryRowContext(ctx, `
-				SELECT number, status, sha, created_at
+				SELECT ref
+				FROM ci_coverage
+				WHERE forge_id = ? AND lower(repo) = lower(?) AND on_default = 1
+				ORDER BY updated_at DESC
+				LIMIT 1`,
+				sp.forgeID, sp.repo,
+			).Scan(&covRef)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				recordErr(sp, err)
+				continue
+			}
+			branch = strings.TrimPrefix(strings.TrimSpace(covRef), "refs/heads/")
+		}
+
+		// Find the latest push run on the repo's default branch. When no explicit
+		// default branch is recorded yet, look at the most recently pushed of
+		// main/master (matching onDefaultBranch).
+		var tip pushRun
+		var tipRef string
+		if branch != "" {
+			err = s.db.R.QueryRowContext(ctx, `
+				SELECT number, workflow, status, sha, created_at, ref
 				FROM ci_runs
-				WHERE forge_id = ? AND lower(repo) = lower(?) AND event = 'push' AND ref = ?
+				WHERE forge_id = ? AND lower(repo) = lower(?) AND event = 'push' AND ref IN (?, ?)
 				ORDER BY number DESC
 				LIMIT 1`,
-				sp.forgeID, sp.repo, branch,
-			).Scan(&runNum, &status, &sha, &createdAt)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
+				sp.forgeID, sp.repo, branch, "refs/heads/"+branch,
+			).Scan(&tip.number, &tip.workflow, &tip.status, &tip.sha, &tip.createdAt, &tipRef)
+		} else {
+			err = s.db.R.QueryRowContext(ctx, `
+				SELECT number, workflow, status, sha, created_at, ref
+				FROM ci_runs
+				WHERE forge_id = ? AND lower(repo) = lower(?) AND event = 'push'
+				  AND ref IN ('main', 'refs/heads/main', 'master', 'refs/heads/master')
+				ORDER BY created_at DESC, number DESC
+				LIMIT 1`,
+				sp.forgeID, sp.repo,
+			).Scan(&tip.number, &tip.workflow, &tip.status, &tip.sha, &tip.createdAt, &tipRef)
+			branch = strings.TrimPrefix(strings.TrimSpace(tipRef), "refs/heads/")
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			recordErr(sp, err)
+			continue
+		}
+
+		// Inspect the latest run per workflow on the tip push SHA so a passing
+		// secondary workflow (e.g. docs.yml) cannot mask a failed CI workflow.
+		var latestPerWorkflow []pushRun
+		if strings.TrimSpace(tip.sha) != "" {
+			wfRows, err := s.db.R.QueryContext(ctx, `
+				SELECT number, workflow, status, sha, created_at
+				FROM ci_runs
+				WHERE forge_id = ? AND lower(repo) = lower(?) AND event = 'push'
+				  AND ref IN (?, ?) AND sha = ?
+				ORDER BY number DESC`,
+				sp.forgeID, sp.repo, branch, "refs/heads/"+branch, tip.sha,
+			)
 			if err != nil {
-				if sp.inProject {
-					projErr = errors.Join(projErr, err)
-				} else {
-					fleetErr = errors.Join(fleetErr, err)
-				}
+				recordErr(sp, err)
 				continue
 			}
-			low := strings.ToLower(strings.TrimSpace(status))
+			seenWF := map[string]bool{}
+			for wfRows.Next() {
+				var r pushRun
+				if scanErr := wfRows.Scan(&r.number, &r.workflow, &r.status, &r.sha, &r.createdAt); scanErr != nil {
+					_ = wfRows.Close()
+					recordErr(sp, scanErr)
+					latestPerWorkflow = nil
+					break
+				}
+				wfKey := strings.ToLower(strings.TrimSpace(r.workflow))
+				if seenWF[wfKey] {
+					continue
+				}
+				seenWF[wfKey] = true
+				latestPerWorkflow = append(latestPerWorkflow, r)
+			}
+			if rowsErr := wfRows.Err(); rowsErr != nil {
+				_ = wfRows.Close()
+				recordErr(sp, rowsErr)
+				continue
+			}
+			_ = wfRows.Close()
+		} else {
+			latestPerWorkflow = []pushRun{tip}
+		}
+
+		for _, r := range latestPerWorkflow {
+			low := strings.ToLower(strings.TrimSpace(r.status))
 			if low != "failure" && low != "failed" && low != "error" && low != "timed_out" && low != "cancelled" {
 				continue
 			}
 			// Match ci_doctor: skip push runs where only the advisories job failed.
-			if low == "failure" && s.ciRunOnlyAdvisoriesFailed(ctx, sp.forgeID, sp.repo, runNum) {
+			if low == "failure" && s.ciRunOnlyAdvisoriesFailed(ctx, sp.forgeID, sp.repo, r.number) {
 				continue
 			}
 			ageSec := int64(0)
-			if createdAt > 0 {
-				ageSec = max(int64(0), int64(now.Sub(msTime(createdAt)).Seconds()))
+			if r.createdAt > 0 {
+				ageSec = max(int64(0), int64(now.Sub(msTime(r.createdAt)).Seconds()))
 			}
 			item := periodicreview.BrokenDefaultBranch{
 				ProjectKey: sp.projectKey,
 				Repo:       sp.repo,
 				Branch:     branch,
-				RunNumber:  runNum,
+				RunNumber:  r.number,
 				Status:     low,
-				SHA:        sha,
+				SHA:        r.sha,
 				AgeSec:     ageSec,
 			}
 			if sp.inProject {
@@ -504,6 +579,7 @@ func (s *Service) collectBrokenDefaultBranches(
 			} else if len(fleetMains) < maxFleetBrokenMains {
 				fleetMains = append(fleetMains, item)
 			}
+			break
 		}
 	}
 	return projectMains, fleetMains, projErr, fleetErr

@@ -28,8 +28,9 @@ and local disk headroom in parallel.
 
 When --state FILE is given, records all seen keys per scope (including overflow
 items past --cap and active quota/disk holds) and prints only new or cleared
-items (~220 bytes on a quiet tick). Pass --full to list all current items rather
-than only deltas. State is persisted only after output succeeds, under a lock.
+items (~220 bytes on a quiet tick). Pass --full to list all current items
+uncapped without reading or modifying --state. State is persisted only after
+output succeeds, under a lock held across the fetch-and-save cycle.
 
 In --json mode, reports quiet, actionable_count, and escalate_recommended so a
 cheap tier-1 supervisor (e.g. OpenCode Go Flash/Ember) or shell preflight can skip
@@ -52,9 +53,16 @@ const (
 	digestLineMaxRunes    = 240
 	digestMaxRequestPages = 20
 	digestMaxPullsCap     = 300 // matches internal/core.maxPRList
+	digestMaxProblemsCap  = 500 // matches internal/core.jobProblemsAt limit
 )
 
-var digestDigitsRE = regexp.MustCompile(`\d+`)
+var (
+	digestDigitsRE      = regexp.MustCompile(`\d+`)
+	digestDurationRE    = regexp.MustCompile(`\b\d+(?:d(?:\s*\d+h)?|h(?:\s*\d+m)?|m(?:\s*\d+s)?|ms|s)\b`)
+	digestSizeRE        = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*(?:KiB|MiB|GiB|TiB|KB|MB|GB|TB|B)\b`)
+	digestCountPluralRE = regexp.MustCompile(`\bN\s+(job|run|time|host|runner|pr|pull request|step|item)s\b`)
+	digestCountVerbRE   = regexp.MustCompile(`\b(N\s+(?:job|run|host|runner))\s+(ask|wait|run|fail|hit)s\b`)
+)
 
 type digestItem struct {
 	Key        string `json:"key"`
@@ -99,7 +107,7 @@ func cmdReportDigest(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
 	statePath := fs.String("state", "", "persist delta watermark in `FILE` (only new/cleared items printed)")
-	showFull := fs.Bool("full", false, "list all current actionable items, not only deltas since --state")
+	showFull := fs.Bool("full", false, "list all current actionable items uncapped (read-only: does not update --state)")
 	wantExit := fs.Bool("exit-code", false, "exit 2 when actionable items or unavailable sources exist, 0 when quiet")
 	capItems := fs.Int("cap", digestDefaultCap, "max items displayed per section (overflow is still marked seen)")
 	timeout := fs.Duration("timeout", digestDefaultTimeout, "per-endpoint request timeout")
@@ -213,6 +221,34 @@ func (p *digestPendingState) commit() error {
 }
 
 func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResult, *digestPendingState, error) {
+	var unavailable []string
+	unavailableSources := map[string]bool{}
+
+	// Acquire the exclusive state lock BEFORE launching API fetches so a slower
+	// concurrent invocation cannot overwrite newer state with a stale snapshot.
+	// --full is read-only and neither locks nor mutates --state.
+	var (
+		state       digestStateFile
+		stateUnlock func()
+		stateDirty  bool
+		canSave     = opt.statePath != "" && !opt.showAll
+	)
+	if canSave {
+		unlock, err := lockDigestState(opt.statePath)
+		if err != nil {
+			unavailable = append(unavailable, "digest state lock: "+compactErr(err))
+			unavailableSources["digest_state"] = true
+			canSave = false
+		} else {
+			stateUnlock = unlock
+			defer func() {
+				if stateUnlock != nil {
+					stateUnlock()
+				}
+			}()
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, opt.timeout+5*time.Second)
 	defer cancel()
 
@@ -286,7 +322,6 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	wg.Wait()
 
 	var statusParts []string
-	var unavailable []string
 	sets := map[string]map[string]digestItem{}
 	partialHeadings := map[string]bool{}
 	systemItems := map[string]digestItem{}
@@ -295,19 +330,21 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	// 1. Autopilot quota & stopped/failed steps.
 	if apRes.err != nil {
 		unavailable = append(unavailable, "autopilot: "+compactErr(apRes.err))
+		unavailableSources["autopilot"] = true
 	} else {
 		qPart, paused, stops, err := parseDigestAutopilot(apRes.body, opt.allProjects, projectSet)
 		if err != nil {
 			unavailable = append(unavailable, "autopilot: "+err.Error())
+			unavailableSources["autopilot"] = true
 		} else {
 			autopilotOK = true
 			statusParts = append(statusParts, qPart)
 			sets["stops"] = stops
 			if paused != "" {
-				// Normalize live-changing counters (hourly USD, week/5h %, timestamps)
-				// so an unchanged ongoing pause keeps one stable delta key while a
-				// switch to a different pause reason still alerts (WP-2853).
-				k := "quota_paused:" + digestDigitsRE.ReplaceAllString(paused, "N")
+				// Normalize live-changing counters (hourly USD, week/5h %, durations,
+				// timestamps) so an unchanged ongoing pause keeps one stable delta key
+				// while a switch to a different pause reason still alerts (WP-2853).
+				k := "quota_paused:" + normalizeDigestTitle(paused)
 				systemItems[k] = digestItem{Key: k, Line: "Quota paused: " + paused, Kind: "quota_paused", Level: "problem"}
 			}
 		}
@@ -323,13 +360,16 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	}
 	if projReposErr != nil {
 		unavailable = append(unavailable, "project repos: "+compactErr(projReposErr))
+		unavailableSources["project_repos"] = true
 	}
 	if ciRes.err != nil {
 		unavailable = append(unavailable, "ci status: "+compactErr(ciRes.err))
+		unavailableSources["ci_status"] = true
 	} else {
 		cPart, ciRepos, err := parseDigestCIStatus(ciRes.body, opt.allProjects, projectSet)
 		if err != nil {
 			unavailable = append(unavailable, "ci status: "+err.Error())
+			unavailableSources["ci_status"] = true
 		} else {
 			statusParts = append(statusParts, cPart)
 			for r := range ciRepos {
@@ -341,15 +381,20 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	// 3. CI doctor (abnormal bottlenecks + problems + green_unarmed_draft + pr_churn + main_red + missing/partial).
 	if docRes.err != nil {
 		unavailable = append(unavailable, "ci doctor: "+compactErr(docRes.err))
+		unavailableSources["ci_doctor"] = true
 	} else {
 		dPart, items, missing, err := parseDigestDoctor(docRes.body, opt.allProjects, scopedRepos)
 		if err != nil {
 			unavailable = append(unavailable, "ci doctor: "+err.Error())
+			unavailableSources["ci_doctor"] = true
 		} else {
 			statusParts = append(statusParts, dPart)
 			sets["doctor"] = items
 			if len(missing) > 0 || (!opt.allProjects && (projReposErr != nil || (ciRes.err != nil && len(projRepos) == 0))) {
 				partialHeadings["doctor"] = true
+			}
+			if len(missing) > 0 {
+				unavailableSources["ci_doctor"] = true
 			}
 			for _, m := range missing {
 				unavailable = append(unavailable, "ci doctor partial: "+clipDigestLine(m, 160))
@@ -362,28 +407,46 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		var ae *apiError
 		if !errors.As(probRes.err, &ae) || ae.status != 403 {
 			unavailable = append(unavailable, "server problems: "+compactErr(probRes.err))
+			unavailableSources["server_problems"] = true
 		}
 	} else {
-		pPart, items, err := parseDigestProblems(probRes.body)
+		pPart, items, probTruncated, err := parseDigestProblems(probRes.body)
 		if err != nil {
 			unavailable = append(unavailable, "server problems: "+err.Error())
+			unavailableSources["server_problems"] = true
 		} else {
 			statusParts = append(statusParts, pPart)
 			sets["problems"] = items
+			if probTruncated {
+				partialHeadings["problems"] = true
+				unavailable = append(unavailable, fmt.Sprintf("server problems hit server cap (%d): older active problems may be omitted", digestMaxProblemsCap))
+				unavailableSources["server_problems"] = true
+			}
 		}
 	}
 
 	// 5. Open human requests (paginated).
 	if reqErr != nil {
 		unavailable = append(unavailable, "requests: "+compactErr(reqErr))
+		unavailableSources["requests"] = true
 	} else {
-		statusParts = append(statusParts, fmt.Sprintf("requests: %d open", reqData.total))
+		reqCountLabel := strconv.Itoa(reqData.total)
+		if len(reqData.truncated) > 0 && reqData.total <= len(reqData.items) {
+			reqCountLabel += "+"
+		}
+		statusParts = append(statusParts, fmt.Sprintf("requests: %s open", reqCountLabel))
 		sets["requests"] = reqData.items
+		if len(reqData.truncated) > 0 {
+			partialHeadings["requests"] = true
+			unavailable = append(unavailable, reqData.truncated...)
+			unavailableSources["requests"] = true
+		}
 	}
 
 	// 6. Open PRs with failed CI.
 	if prErr != nil {
 		unavailable = append(unavailable, "pulls: "+compactErr(prErr))
+		unavailableSources["pulls"] = true
 	} else {
 		prCountLabel := strconv.Itoa(prTotal)
 		if len(prTruncatedMsgs) > 0 {
@@ -394,6 +457,7 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		if len(prTruncatedMsgs) > 0 {
 			partialHeadings["prs"] = true
 			unavailable = append(unavailable, prTruncatedMsgs...)
+			unavailableSources["pulls"] = true
 		}
 	}
 
@@ -408,30 +472,16 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	}
 	sets["system"] = systemItems
 
-	// Load prior delta state under an exclusive lock if --state is set.
-	var (
-		state       digestStateFile
-		stateUnlock func()
-		stateDirty  bool
-		canSave     = opt.statePath != ""
-	)
-	if opt.statePath != "" {
-		unlock, err := lockDigestState(opt.statePath)
+	// Load prior delta state under the lock acquired above.
+	if canSave {
+		loaded, err := loadDigestState(opt.statePath)
 		if err != nil {
-			unavailable = append(unavailable, "digest state lock: "+compactErr(err))
+			unavailable = append(unavailable, "digest state read (not overwritten): "+compactErr(err))
+			unavailableSources["digest_state"] = true
 			canSave = false
 		} else {
-			stateUnlock = unlock
-			loaded, err := loadDigestState(opt.statePath)
-			if err != nil {
-				unavailable = append(unavailable, "digest state read (not overwritten): "+compactErr(err))
-				canSave = false
-				stateUnlock()
-				stateUnlock = nil
-			} else {
-				state = loaded
-				stateDirty = true
-			}
+			state = loaded
+			stateDirty = true
 		}
 	}
 	if state.Scopes == nil {
@@ -483,7 +533,7 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 
 		held := 0
 		shown := fresh
-		if len(fresh) > opt.capItems {
+		if !opt.showAll && len(fresh) > opt.capItems {
 			shown = fresh[:opt.capItems]
 			held = len(fresh) - opt.capItems
 		}
@@ -549,14 +599,13 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 			state:  state,
 			unlock: stateUnlock,
 		}
-	} else if stateUnlock != nil {
-		stateUnlock()
+		stateUnlock = nil
 	}
 
 	// Evaluate escalation over ALL uncapped fresh items (never truncated by --cap)
 	// and delta-tracked system holds (so unchanged quota/disk pauses don't re-wake
 	// the frontier model every tick).
-	escReasons := evaluateDigestEscalation(uncappedFresh, unavailable)
+	escReasons := evaluateDigestEscalation(uncappedFresh, len(unavailableSources))
 	quiet := actionable == 0 && len(unavailable) == 0
 
 	var lowDiskLabels []string
@@ -579,8 +628,9 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 }
 
 type digestRequestData struct {
-	total int
-	items map[string]digestItem
+	total     int
+	items     map[string]digestItem
+	truncated []string
 }
 
 func (c *cli) fetchDigestProjectRepos(ctx context.Context, opt digestOptions) (map[string]bool, error) {
@@ -616,7 +666,7 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 	seenAll := map[string]bool{}
 	items := map[string]digestItem{}
 	repos := map[string]bool{}
-	reportedOpenNow := 0
+	maxReportedOpenNow := 0
 	var truncated []string
 	for _, proj := range projects {
 		q := url.Values{"state": {"open"}, "days": {"3650"}}
@@ -642,8 +692,8 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 		if err := json.Unmarshal(raw, &d); err != nil {
 			return 0, nil, nil, nil, err
 		}
-		if d.Totals.OpenNow > 0 {
-			reportedOpenNow += d.Totals.OpenNow
+		if d.Totals.OpenNow > maxReportedOpenNow {
+			maxReportedOpenNow = d.Totals.OpenNow
 		}
 		if d.Totals.OpenNow > len(d.Pulls) {
 			scopeLabel := "all"
@@ -671,7 +721,7 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 			items[k] = digestItem{Key: k, Line: strings.Join(strings.Fields(line), " "), Kind: "pr_ci_failed", Level: "warn", Repo: p.Repo}
 		}
 	}
-	return max(len(seenAll), reportedOpenNow), items, repos, truncated, nil
+	return max(len(seenAll), maxReportedOpenNow), items, repos, truncated, nil
 }
 
 func (c *cli) fetchDigestRequests(ctx context.Context, opt digestOptions) (digestRequestData, error) {
@@ -681,8 +731,10 @@ func (c *cli) fetchDigestRequests(ctx context.Context, opt digestOptions) (diges
 	}
 	items := map[string]digestItem{}
 	totalReported := 0
+	var truncated []string
 	for _, proj := range projects {
 		offset := 0
+		hitCap := false
 		for page := 0; page < digestMaxRequestPages; page++ {
 			q := url.Values{"state": {"open"}, "limit": {"50"}}
 			if proj != "" {
@@ -718,21 +770,32 @@ func (c *cli) fetchDigestRequests(ctx context.Context, opt digestOptions) (diges
 			if d.Next <= offset || len(d.Requests) == 0 {
 				break
 			}
+			if page == digestMaxRequestPages-1 {
+				hitCap = true
+				break
+			}
 			offset = d.Next
+		}
+		if hitCap {
+			scopeLabel := "all"
+			if proj != "" {
+				scopeLabel = proj
+			}
+			truncated = append(truncated, fmt.Sprintf("requests (%s) truncated after %d pages: older open requests may be omitted", scopeLabel, digestMaxRequestPages))
 		}
 	}
 	total := max(len(items), totalReported)
-	return digestRequestData{total: total, items: items}, nil
+	return digestRequestData{total: total, items: items, truncated: truncated}, nil
 }
 
-func evaluateDigestEscalation(freshBySection map[string][]digestItem, unavailable []string) []string {
+func evaluateDigestEscalation(freshBySection map[string][]digestItem, unavailableSourceCount int) []string {
 	var reasons []string
 	add := func(r string) {
 		if !slices.Contains(reasons, r) {
 			reasons = append(reasons, r)
 		}
 	}
-	if len(unavailable) >= 2 {
+	if unavailableSourceCount >= 2 {
 		add("multiple_sources_unavailable")
 	}
 	for _, it := range freshBySection["system"] {
@@ -905,7 +968,7 @@ func parseDigestAutopilot(raw []byte, allProjects bool, projectSet map[string]bo
 			continue
 		}
 		for _, s := range p.Steps {
-			stoppedBad := s.State == "stopped" && s.Reason != "shipped" && s.Reason != "prompted"
+			stoppedBad := s.State == "stopped" && !isBenignAutopilotStopReason(s.Reason)
 			if s.State != "failed" && !stoppedBad {
 				continue
 			}
@@ -919,6 +982,15 @@ func parseDigestAutopilot(raw []byte, allProjects bool, projectSet map[string]bo
 		}
 	}
 	return quota, paused, stops, nil
+}
+
+func isBenignAutopilotStopReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "shipped", "prompted", "yours", "off", "working", "kept", "ended", "cleared", "left", "stopped", "done":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseDigestCIStatus(raw []byte, allProjects bool, projectSet map[string]bool) (string, map[string]bool, error) {
@@ -1000,11 +1072,7 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 		if !include || !repoInScope(f.Repo) {
 			continue
 		}
-		what := strconv.Itoa(f.PR)
-		if f.PR == 0 {
-			what = digestDigitsRE.ReplaceAllString(f.Title, "N")
-		}
-		k := fmt.Sprintf("%s:%s:%s", f.Kind, strings.ToLower(f.Repo), what)
+		k := digestDoctorFindingKey(f.Kind, f.Repo, f.PR, f.Title)
 		lvl := strings.ToUpper(f.Level)
 		if lvl == "" {
 			lvl = "INFO"
@@ -1022,21 +1090,66 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 	return "doctor: " + verdict, items, d.Missing, nil
 }
 
-func parseDigestProblems(raw []byte) (string, map[string]digestItem, error) {
+func normalizeDigestTitle(s string) string {
+	s = digestDurationRE.ReplaceAllString(s, "DUR")
+	s = digestSizeRE.ReplaceAllString(s, "SIZE")
+	s = digestDigitsRE.ReplaceAllString(s, "N")
+	s = digestCountPluralRE.ReplaceAllString(s, "N $1")
+	s = digestCountVerbRE.ReplaceAllString(s, "$1 $2")
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func digestDoctorFindingKey(kind, repo string, pr int, title string) string {
+	repoLower := strings.ToLower(strings.TrimSpace(repo))
+	if pr > 0 {
+		return fmt.Sprintf("%s:%s:%d", kind, repoLower, pr)
+	}
+	switch kind {
+	case "main_red":
+		if before, _, ok := strings.Cut(title, "'s latest push run"); ok {
+			return fmt.Sprintf("main_red:%s:%s", repoLower, strings.ToLower(strings.TrimSpace(before)))
+		}
+	case "host_no_progress":
+		if rest, ok := strings.CutPrefix(title, "CI host "); ok {
+			if host, _, ok2 := strings.Cut(rest, " has made no progress"); ok2 {
+				return fmt.Sprintf("host_no_progress:%s:host:%s", repoLower, strings.ToLower(strings.TrimSpace(host)))
+			}
+		}
+	case "pool_no_progress":
+		return fmt.Sprintf("pool_no_progress:%s:pool", repoLower)
+	case "pool":
+		if rest, ok := strings.CutPrefix(title, "CI host "); ok {
+			if host, _, ok2 := strings.Cut(rest, " is nearly out of disk"); ok2 {
+				return fmt.Sprintf("pool:%s:host_low_disk:%s", repoLower, strings.ToLower(strings.TrimSpace(host)))
+			}
+			if host, _, ok2 := strings.Cut(rest, " hasn't reported for "); ok2 {
+				return fmt.Sprintf("pool:%s:host_stale:%s", repoLower, strings.ToLower(strings.TrimSpace(host)))
+			}
+		}
+	}
+	return fmt.Sprintf("%s:%s:%s", kind, repoLower, normalizeDigestTitle(title))
+}
+
+func parseDigestProblems(raw []byte) (string, map[string]digestItem, bool, error) {
 	var list []struct {
-		ID         int64  `json:"id"`
-		Source     string `json:"source"`
-		Message    string `json:"message"`
-		Target     string `json:"target"`
-		Persistent bool   `json:"persistent"`
-		Count      int    `json:"count"`
+		ID         int64      `json:"id"`
+		Source     string     `json:"source"`
+		Message    string     `json:"message"`
+		Target     string     `json:"target"`
+		Persistent bool       `json:"persistent"`
+		Count      int        `json:"count"`
+		ClearedAt  *time.Time `json:"cleared_at"`
+		AckedAt    *time.Time `json:"acked_at"`
 	}
 	if err := json.Unmarshal(raw, &list); err != nil {
-		return "", nil, err
+		return "", nil, false, err
 	}
 	items := map[string]digestItem{}
 	persistent := 0
 	for _, p := range list {
+		if p.ClearedAt != nil || p.AckedAt != nil {
+			continue
+		}
 		if p.Persistent {
 			persistent++
 		}
@@ -1052,7 +1165,12 @@ func parseDigestProblems(raw []byte) (string, map[string]digestItem, error) {
 		line := fmt.Sprintf("#%d %s%s: %s%s", p.ID, tag, p.Source, p.Message, target)
 		items[k] = digestItem{Key: k, Line: strings.Join(strings.Fields(line), " "), Kind: "server_problem", Level: "warn", Persistent: p.Persistent}
 	}
-	return fmt.Sprintf("problems: %d active (%d persistent)", len(list), persistent), items, nil
+	truncated := len(items) >= digestMaxProblemsCap
+	countLabel := strconv.Itoa(len(items))
+	if truncated {
+		countLabel += "+"
+	}
+	return fmt.Sprintf("problems: %s active (%d persistent)", countLabel, persistent), items, truncated, nil
 }
 
 type digestLowDisk struct {

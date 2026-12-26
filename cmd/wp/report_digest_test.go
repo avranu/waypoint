@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -533,4 +534,503 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 	if truncRes.Quiet || !strings.Contains(truncRes.StatusLine, "PRs: 300+ open") || !strings.Contains(strings.Join(truncRes.Unavailable, ";"), "hit server cap (300)") {
 		t.Fatalf("expected server-cap warning and 300+ count, got %+v", truncRes)
 	}
+}
+
+func TestReportDigestAudit6314Fixes(t *testing.T) {
+	// 1. Stable PR==0 doctor delta keys across duration unit boundaries & plural changes (6314.1),
+	// acked server problems ignored (6314.2), benign StepStopped reasons ignored (6314.4),
+	// and single partial source with multiple notices does not trigger multiple_sources_unavailable (6314.8).
+	t.Run("stable_keys_acked_problems_benign_stops_and_single_source_partial", func(t *testing.T) {
+		var (
+			mu             sync.Mutex
+			doctorFindings []map[string]any
+			doctorMissing  []string
+			serverProblems []map[string]any
+			autopilotSteps []map[string]any
+			apStatus       = http.StatusOK
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				if apStatus != http.StatusOK {
+					http.Error(w, `{"error":"down"}`, apStatus)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"meter":    map[string]any{"combined_week_percent": 25.0, "combined_pool_count": 2, "combined_week_even": 50.0},
+					"projects": []map[string]any{{"project_key": "WP", "steps": autopilotSteps}},
+				})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"summary": map[string]any{"running": 1, "capacity": 10, "waiting": 0, "blocked": 0},
+				})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"verdict":  "problem",
+					"missing":  doctorMissing,
+					"findings": doctorFindings,
+				})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode(serverProblems)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "digest.json")
+
+		execJSON := func(extra ...string) (int, digestResult) {
+			t.Helper()
+			var out, errBuf bytes.Buffer
+			args := append([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, extra...)
+			code := run(args, &out, &errBuf)
+			var res digestResult
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal digest JSON (code=%d stderr=%q): %v\n%s", code, errBuf.String(), err, out.String())
+			}
+			return code, res
+		}
+
+		// Seed 5 acknowledged persistent server problems (6314.2) and all benign StepStopped reasons (6314.4).
+		mu.Lock()
+		for i := 1; i <= 5; i++ {
+			serverProblems = append(serverProblems, map[string]any{
+				"id":         i,
+				"source":     "forge sync",
+				"message":    fmt.Sprintf("acked issue %d", i),
+				"persistent": true,
+				"acked_at":   "2026-12-25T10:00:00Z",
+			})
+		}
+		for i, reason := range []string{"yours", "off", "working", "kept", "ended", "cleared", "left", "stopped", "done", "shipped", "prompted"} {
+			autopilotSteps = append(autopilotSteps, map[string]any{
+				"id":     100 + i,
+				"state":  "stopped",
+				"reason": reason,
+				"detail": "routine stop: " + reason,
+				"done":   map[string]any{"key": fmt.Sprintf("WP-%d", 100+i)},
+			})
+		}
+		mu.Unlock()
+
+		code, res := execJSON()
+		if code != 0 || !res.Quiet || res.EscalateRecommended {
+			t.Fatalf("acked problems and benign stopped steps must be QUIET (exit 0), got code=%d res=%+v", code, res)
+		}
+		if !strings.Contains(res.StatusLine, "problems: 0 active (0 persistent)") {
+			t.Fatalf("expected 0 active problems after excluding acked_at, got %q", res.StatusLine)
+		}
+
+		// Real actionable stop ("loop") MUST still alert.
+		mu.Lock()
+		autopilotSteps = append(autopilotSteps, map[string]any{
+			"id":     200,
+			"state":  "stopped",
+			"reason": "loop",
+			"detail": "autopilot turned itself off: 3 quick runs",
+			"done":   map[string]any{"key": "WP-200"},
+		})
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || res.Quiet || res.ActionableCount != 1 {
+			t.Fatalf("loop stop must alert, got code=%d res=%+v", code, res)
+		}
+
+		// Tick 1: PR==0 doctor findings with 58m and singular "1 job" (6314.1).
+		mu.Lock()
+		doctorFindings = []map[string]any{
+			{
+				"level": "problem",
+				"kind":  "main_red",
+				"repo":  "Jess/waypoint",
+				"pr":    0,
+				"title": "Jess/waypoint main's latest push run #50 (abc1234) ended failure 58m ago",
+			},
+			{
+				"level": "problem",
+				"kind":  "host_no_progress",
+				"pr":    0,
+				"title": "CI host build-1 has made no progress: 1 job running, the oldest for 58m, and none has ended in over 20m",
+			},
+			{
+				"level": "problem",
+				"kind":  "pool_no_progress",
+				"pr":    0,
+				"title": "The CI pool has made no progress: 1 job waiting, the oldest for 58m, and no job has ended anywhere for 58m",
+			},
+		}
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || !res.EscalateRecommended {
+			t.Fatalf("tick 1 PR==0 findings should alert & escalate, got code=%d res=%+v", code, res)
+		}
+
+		// Tick 2: same ongoing incidents cross 1h03m boundary and change 1 job -> 2 jobs.
+		// Delta keys must remain stable -> QUIET (exit 0, no re-escalation).
+		mu.Lock()
+		doctorFindings = []map[string]any{
+			{
+				"level": "problem",
+				"kind":  "main_red",
+				"repo":  "Jess/waypoint",
+				"pr":    0,
+				"title": "Jess/waypoint main's latest push run #50 (abc1234) ended failure 1h03m ago",
+			},
+			{
+				"level": "problem",
+				"kind":  "host_no_progress",
+				"pr":    0,
+				"title": "CI host build-1 has made no progress: 2 jobs running, the oldest for 1h03m, and none has ended in over 20m",
+			},
+			{
+				"level": "problem",
+				"kind":  "pool_no_progress",
+				"pr":    0,
+				"title": "The CI pool has made no progress: 3 jobs waiting, the oldest for 1h03m, and no job has ended anywhere for 1h03m",
+			},
+		}
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 0 || !res.Quiet || res.EscalateRecommended {
+			t.Fatalf("tick 2 unchanged PR==0 incidents across unit/plural boundary must be QUIET, got code=%d res=%+v", code, res)
+		}
+
+		// Single partial source (ci/doctor returning 2 missing entries) must NOT trigger multiple_sources_unavailable (6314.8).
+		mu.Lock()
+		doctorMissing = []string{"step A (timeout)", "step B (timeout)"}
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || res.Quiet || len(res.Unavailable) != 2 {
+			t.Fatalf("partial doctor should be non-quiet with 2 notices, got code=%d res=%+v", code, res)
+		}
+		if res.EscalateRecommended || slices.Contains(res.EscalationReasons, "multiple_sources_unavailable") {
+			t.Fatalf("single partial source must not trigger multiple_sources_unavailable, got reasons=%v", res.EscalationReasons)
+		}
+
+		// Two distinct unavailable sources (ci/doctor partial + autopilot 500) MUST trigger multiple_sources_unavailable.
+		mu.Lock()
+		apStatus = http.StatusInternalServerError
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || !res.EscalateRecommended || !slices.Contains(res.EscalationReasons, "multiple_sources_unavailable") {
+			t.Fatalf("two unavailable sources must trigger multiple_sources_unavailable, got code=%d reasons=%v", code, res.EscalationReasons)
+		}
+	})
+
+	// 2. --full is uncapped (no misleading "pass --full" hint) and read-only on --state (6314.6).
+	t.Run("full_uncapped_and_readonly_state", func(t *testing.T) {
+		problems := make([]map[string]any, 0, 30)
+		for i := 1; i <= 30; i++ {
+			problems = append(problems, map[string]any{
+				"id":      i,
+				"source":  "forge sync",
+				"message": fmt.Sprintf("problem %d", i),
+			})
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				_ = json.NewEncoder(w).Encode(map[string]any{"meter": map[string]any{"combined_week_percent": 10.0, "combined_pool_count": 1, "combined_week_even": 20.0}})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "ok", "findings": []any{}})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode(problems)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "digest.json")
+
+		var out, errBuf bytes.Buffer
+		code := run([]string{"report", "digest", "-A", "--state", stateFile, "--full"}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("--full exit=%d, stderr=%q", code, errBuf.String())
+		}
+		if strings.Contains(out.String(), "pass --full to view all") {
+			t.Fatalf("--full output must not truncate or tell user to pass --full:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "#30 forge sync: problem 30") {
+			t.Fatalf("--full output missing 30th problem:\n%s", out.String())
+		}
+		if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+			t.Fatalf("--full must not create or mutate --state file %s", stateFile)
+		}
+
+		// Subsequent delta tick (without --full) must still see all 30 problems as fresh.
+		out.Reset()
+		errBuf.Reset()
+		code = run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+		if code != 2 {
+			t.Fatalf("delta tick after --full exit=%d, want 2 (out=%s)", code, out.String())
+		}
+		var res digestResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if res.Quiet || res.ActionableCount != 30 {
+			t.Fatalf("delta tick after --full should see 30 fresh problems, got quiet=%v count=%d", res.Quiet, res.ActionableCount)
+		}
+	})
+
+	// 3. State lock held across API fetches prevents slow invocation A from clobbering newer alert X (6314.7).
+	t.Run("lock_held_across_fetches", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			doctorCalls int
+			alertX      bool
+		)
+		firstInFlight := make(chan struct{})
+		releaseFirst := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				_ = json.NewEncoder(w).Encode(map[string]any{"meter": map[string]any{"combined_week_percent": 10.0, "combined_pool_count": 1, "combined_week_even": 20.0}})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				mu.Lock()
+				doctorCalls++
+				callNum := doctorCalls
+				hasX := alertX
+				mu.Unlock()
+				if callNum == 1 {
+					close(firstInFlight)
+					<-releaseFirst
+				}
+				findings := []map[string]any{}
+				if hasX {
+					findings = append(findings, map[string]any{
+						"level": "problem",
+						"kind":  "main_red",
+						"repo":  "Jess/waypoint",
+						"title": "Jess/waypoint main's latest push run #99 (deadbee) ended failure 2m ago",
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "ok", "findings": findings})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "concurrent.json")
+
+		var wg sync.WaitGroup
+		var codeA, codeB int
+		var outA, outB bytes.Buffer
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var errBuf bytes.Buffer
+			codeA = run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &outA, &errBuf)
+		}()
+
+		<-firstInFlight
+		// Alert X arrives while A is still in flight; start B concurrently.
+		mu.Lock()
+		alertX = true
+		mu.Unlock()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var errBuf bytes.Buffer
+			codeB = run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &outB, &errBuf)
+		}()
+
+		// Give B a moment to try entering the HTTP handler; with the lock acquired
+		// before fetches, B must block until A releases the lock.
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		callsWhileAHeld := doctorCalls
+		mu.Unlock()
+		if callsWhileAHeld != 1 {
+			close(releaseFirst)
+			wg.Wait()
+			t.Fatalf("invocation B fetched /api/v1/ci/doctor while A held state lock (calls=%d)", callsWhileAHeld)
+		}
+
+		// Release A (which fetched T0 without X); A finishes and writes {} before B
+		// fetches T1 (with X) and writes {X}, so A cannot clobber B's {X}.
+		close(releaseFirst)
+		wg.Wait()
+
+		if codeA != 0 || codeB != 2 {
+			t.Fatalf("expected A quiet (0) and B alert X (2), got codeA=%d codeB=%d", codeA, codeB)
+		}
+		var out3, err3 bytes.Buffer
+		code3 := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out3, &err3)
+		if code3 != 0 {
+			t.Fatalf("tick 3 after concurrent invocations must be QUIET (X preserved in state), got code=%d out=%s", code3, out3.String())
+		}
+	})
+
+	// 4. Requests page-cap truncation (6314.9), server problems 500-cap (6314.9),
+	// and shared-repo multi-project pulls totals.open_now deduplication (6314.10).
+	t.Run("requests_cap_problems_cap_and_shared_repo_pulls_count", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			serveBigReqs  = true
+			serve500Probs = true
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			bigReqs := serveBigReqs
+			bigProbs := serve500Probs
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/projects":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 1, "key": "P1", "name": "parent", "matched_by": "key"},
+					{"id": 2, "key": "P2", "name": "child", "matched_by": "sub-project"},
+				})
+			case "/api/v1/projects/P1/repos", "/api/v1/projects/P2/repos":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"repo": "Jess/shared"}})
+			case "/api/v1/autopilot":
+				_ = json.NewEncoder(w).Encode(map[string]any{"meter": map[string]any{"combined_week_percent": 10.0, "combined_pool_count": 1, "combined_week_even": 20.0}})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "ok", "findings": []any{}})
+			case "/api/v1/pulls":
+				// Both P1 and P2 share Jess/shared with the same 10 open PRs (6314.10).
+				pulls := make([]map[string]any, 0, 10)
+				for i := 1; i <= 10; i++ {
+					pulls = append(pulls, map[string]any{
+						"repo":   "Jess/shared",
+						"number": i,
+						"state":  "open",
+						"title":  fmt.Sprintf("Shared PR %d", i),
+						"ci":     "passed",
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pulls":  pulls,
+					"totals": map[string]any{"open_now": 10},
+				})
+			case "/api/v1/requests":
+				if !bigReqs {
+					_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+					return
+				}
+				off := 0
+				_, _ = fmt.Sscanf(r.URL.Query().Get("offset"), "%d", &off)
+				reqs := make([]map[string]any, 0, 50)
+				for i := 1; i <= 50; i++ {
+					reqs = append(reqs, map[string]any{
+						"ref":   fmt.Sprintf("WP:R-%d", off+i),
+						"kind":  "todo",
+						"title": fmt.Sprintf("req %d", off+i),
+					})
+				}
+				next := off + 50
+				if next >= 1050 {
+					next = 0
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"requests": reqs,
+					"total":    1050,
+					"next":     next,
+				})
+			case "/api/v1/server/problems":
+				if !bigProbs {
+					_ = json.NewEncoder(w).Encode([]any{})
+					return
+				}
+				probs := make([]map[string]any, 0, digestMaxProblemsCap)
+				for i := 1; i <= digestMaxProblemsCap; i++ {
+					probs = append(probs, map[string]any{
+						"id":      i,
+						"source":  "forge sync",
+						"message": fmt.Sprintf("prob %d", i),
+					})
+				}
+				_ = json.NewEncoder(w).Encode(probs)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "cap-state.json")
+
+		// Pre-seed state with item 1025 (past page 20) already seen under scope p1+p2.
+		preState := digestStateFile{
+			Scopes: map[string]digestScopeState{
+				"p1+p2": {Headings: map[string][]string{"requests": {"req:WP:R-1025"}}},
+			},
+		}
+		if err := saveDigestState(stateFile, preState); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		code := run([]string{"report", "digest", "-p", "P1", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+		if code != 2 {
+			t.Fatalf("capped requests/problems exit=%d, want 2 (stderr=%q)", code, errBuf.String())
+		}
+		var res digestResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		// 6314.10: shared repo between P1 and P2 must report 10 open PRs, NOT 20.
+		if !strings.Contains(res.StatusLine, "PRs: 10 open, 0 CI failed") {
+			t.Fatalf("shared repo open PRs double-counted in status_line: %q", res.StatusLine)
+		}
+		// 6314.9: both requests truncation and 500-problem cap surfaced in Unavailable and status line.
+		unavailJoined := strings.Join(res.Unavailable, "; ")
+		if !strings.Contains(unavailJoined, "requests (P1) truncated after 20 pages") {
+			t.Fatalf("expected requests page-cap warning in unavailable, got %v", res.Unavailable)
+		}
+		if !strings.Contains(unavailJoined, "server problems hit server cap (500)") || !strings.Contains(res.StatusLine, "problems: 500+ active") {
+			t.Fatalf("expected server problems 500-cap warning and 500+ count, got status=%q unavail=%v", res.StatusLine, res.Unavailable)
+		}
+		// Item 1025 must be preserved in state (not dropped as cleared during partial pagination).
+		loaded, err := loadDigestState(stateFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(loaded.Scopes["p1+p2"].Headings["requests"], "req:WP:R-1025") {
+			t.Fatalf("previously seen req:WP:R-1025 was dropped during truncated pagination")
+		}
+	})
 }

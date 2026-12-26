@@ -1602,4 +1602,113 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	if len(snap3.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(snap3.Anomalies, "main_red") {
 		t.Fatalf("green main must clear main_red, got %+v", snap3.CI.BrokenDefaultBranches)
 	}
+
+	// 6. Audit 6314.3: an open stacked PR targeting a non-default base ('feat/parent')
+	// must NOT suppress checking 'main' AND must NOT report 'feat/parent' as main_red.
+	// Also a repo with no open PRs whose default branch is 'master' (via server_settings)
+	// must detect a failing push run on 'master'.
+	if _, err := ae.s.db.W.Exec(`DELETE FROM pull_requests`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO pull_requests(
+			forge_id, repo, number, title, state, url, base_ref, head_ref,
+			head_sha, head_at, ci_state, ci_sha, created_at, updated_at
+		) VALUES(?, 'Jess/waypoint', 902, 'Stacked PR', 'draft', 'https://git.test/Jess/waypoint/pulls/902',
+			'feat/parent', 'feat/child', 'sha902', ?, 'passed', 'sha902', ?, ?)`,
+		forgeID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	fiveMinAgo := now.Add(-5 * time.Minute).UnixMilli()
+	// Failing push on non-default stacked base 'feat/parent' while 'main' is green (#53): must NOT trigger main_red.
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Jess/waypoint', 54, 'ci.yml', 'push', 'feat/parent', 'sha54', 'failure', ?)`,
+		forgeID, fiveMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resStackedClean, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with failing stacked base: %v", err)
+	}
+	if len(resStackedClean.Snapshot.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(resStackedClean.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("non-default PR base feat/parent must not trigger main_red, got %+v", resStackedClean.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// Failing push on 'main' (#55) while ONLY a stacked PR targeting 'feat/parent' is open: MUST trigger main_red.
+	fourMinAgo := now.Add(-4 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Jess/waypoint', 55, 'ci.yml', 'push', 'main', 'sha55', 'failure', ?)`,
+		forgeID, fourMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resStackedMainRed, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with stacked PR and broken main: %v", err)
+	}
+	if len(resStackedMainRed.Snapshot.CI.BrokenDefaultBranches) != 1 || resStackedMainRed.Snapshot.CI.BrokenDefaultBranches[0].Branch != "main" || resStackedMainRed.Snapshot.CI.BrokenDefaultBranches[0].RunNumber != 55 {
+		t.Fatalf("broken main must still be detected when only stacked PR is open, got %+v", resStackedMainRed.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 7. Audit 6314.5: a passing secondary push workflow (docs.yml #56) on the same tip SHA
+	// must NOT mask the failed primary workflow (ci.yml #55) on main.
+	threeMinAgo := now.Add(-3 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Jess/waypoint', 56, 'docs.yml', 'push', 'main', 'sha55', 'success', ?)`,
+		forgeID, threeMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resMultiWF, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with passing secondary workflow on same SHA: %v", err)
+	}
+	if len(resMultiWF.Snapshot.CI.BrokenDefaultBranches) != 1 || resMultiWF.Snapshot.CI.BrokenDefaultBranches[0].RunNumber != 55 || !hasAnomalyCode(resMultiWF.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("passing docs.yml on same SHA must not mask failed ci.yml #55, got %+v", resMultiWF.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// A passing re-run of ci.yml (#57) on the same SHA clears main_red.
+	twoMinAgo := now.Add(-2 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Jess/waypoint', 57, 'ci.yml', 'push', 'main', 'sha55', 'success', ?)`,
+		forgeID, twoMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resRerunGreen, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after ci.yml rerun passed: %v", err)
+	}
+	if len(resRerunGreen.Snapshot.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(resRerunGreen.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("passing rerun of ci.yml on tip SHA must clear main_red, got %+v", resRerunGreen.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 8. Audit 6314.3: repo with no open PRs and ci_default_branch='master' in server_settings
+	// must detect a failing push run on 'master'.
+	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Jess/legacy', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`INSERT INTO server_settings(key, value) VALUES(?, 'master')`, ciDefaultBranchKey+ciRepoKey(forgeID, "Jess/legacy")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Jess/legacy', 10, 'ci.yml', 'push', 'master', 'sha10', 'failure', ?)`,
+		forgeID, twoMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resMaster, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with master default branch: %v", err)
+	}
+	if len(resMaster.Snapshot.CI.BrokenDefaultBranches) != 1 || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Repo != "Jess/legacy" || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Branch != "master" {
+		t.Fatalf("expected broken master default branch for Jess/legacy, got %+v", resMaster.Snapshot.CI.BrokenDefaultBranches)
+	}
 }
