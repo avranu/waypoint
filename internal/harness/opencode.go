@@ -311,7 +311,7 @@ func opencodePluginSource(exe string, noPrompts bool) string {
 // (~/.config/opencode/plugins/waypoint/index.js) using async child_process.execFile
 // and OpenCode v2's default { id, setup(ctx) } imperative hook API.
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -324,7 +324,7 @@ function hasPermissionClassifier() {
   }
   try {
     const home = homedir();
-    return Boolean(home) && existsSync(join(home, ".gemini", "config", "hooks", "pre_tool_guard.py"));
+    return Boolean(home) && !statSync(join(home, ".gemini", "config", "hooks", "pre_tool_guard.py")).isDirectory();
   } catch (_) {
     return false;
   }

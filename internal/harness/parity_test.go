@@ -395,6 +395,20 @@ func TestOpenCodeCapabilitiesAndPermissionNormalization(t *testing.T) {
 	if !strings.Contains(string(multiIn), `"new_string":"SECRET"`) || !strings.Contains(string(multiIn), `"new_string":""`) || !strings.Contains(string(multiIn), `"old_string":"del"`) {
 		t.Fatalf("opencode multiedit lost structured edits: %s", multiIn)
 	}
+	// 6275.2: Multiedit without top-level filePath must NOT synthesize top-level file_path
+	// (so downstream classifiers don't assign edit 0's path to a pathless edit 1), while
+	// still exposing all paths in file_paths for guard checks.
+	_, partialMultiIn := NormalizeTool("opencode", "multiedit", json.RawMessage(`{"edits":[{"filePath":"/repo/ok.go","oldString":"a","newString":"b"},{"oldString":"c","newString":"d"}]}`))
+	var partialMap map[string]any
+	if err := json.Unmarshal(partialMultiIn, &partialMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasTop := partialMap["file_path"]; hasTop {
+		t.Fatalf("multiedit without top-level filePath synthesized file_path: %s", partialMultiIn)
+	}
+	if pfps, _ := partialMap["file_paths"].([]any); len(pfps) != 1 || pfps[0] != "/repo/ok.go" {
+		t.Fatalf("multiedit without top-level filePath file_paths = %#v, want [/repo/ok.go]", pfps)
+	}
 	_, codexPatchIn := NormalizeTool("codex", "shell", json.RawMessage(`{"command":["apply_patch","*** Begin Patch\n*** Update File: safe.go\n@@\n-a\n+SECRET_PAYLOAD\n*** End Patch"]}`))
 	if !strings.Contains(string(codexPatchIn), `"edits"`) || !strings.Contains(string(codexPatchIn), `SECRET_PAYLOAD`) {
 		t.Fatalf("codex shell apply_patch lost patch diff: %s", codexPatchIn)

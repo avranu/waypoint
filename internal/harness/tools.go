@@ -120,8 +120,13 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 				}
 			}
 			if len(paths) > 0 {
-				out := map[string]any{"file_path": paths[0]}
-				if len(paths) > 1 {
+				out := map[string]any{}
+				if topPath != "" {
+					out["file_path"] = topPath
+					if len(paths) > 1 {
+						out["file_paths"] = paths
+					}
+				} else {
 					out["file_paths"] = paths
 				}
 				if len(normEdits) > 0 {
