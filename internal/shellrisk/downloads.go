@@ -452,10 +452,10 @@ func isStdinPath(p string) bool {
 
 // isPureStreamFilter reports whether prog is a passive text filter that only
 // transforms stdin without generating hashes, fetching remote URLs, or
-// executing subshells.
+// executing subshells (excluding awk and sed which can invoke external commands).
 func isPureStreamFilter(prog string) bool {
 	switch prog {
-	case "grep", "egrep", "fgrep", "rg", "tr", "sed", "awk", "head", "tail", "sort", "uniq", "cut", "dos2unix":
+	case "grep", "egrep", "fgrep", "rg", "tr", "head", "tail", "sort", "uniq", "cut", "dos2unix":
 		return true
 	}
 	return false
@@ -624,22 +624,30 @@ type curlOutputSpec struct {
 	remoteName bool
 }
 
+type urlSlot struct {
+	raw      string
+	external bool
+}
+
 type dlInspection struct {
-	insecure      bool
-	writesDisk    bool
-	pipedExtract  bool
-	pipesShell    bool
-	selfVerified  bool
-	hasAnyURL     bool
-	remoteNameAll bool
-	outDir        string
-	urls          []string
-	hosts         []string
+	insecure             bool
+	writesDisk           bool
+	pipedExtract         bool
+	pipesShell           bool
+	selfVerified         bool
+	hasAnyURL            bool
+	remoteNameAll        bool
+	hasExplicitOut       bool
+	writesDefaultURLFile bool
+	outDir               string
+	urls                 []string
+	urlSlots             []urlSlot
+	hosts                []string
 	// outPaths holds paths NOT affected by outDir (shell redirections, tee/dd,
 	// wget -O, generic downloader -o).
 	outPaths []string
 	// curlOutputs records per-URL -o/-O flags in argument order so mixed
-	// `curl -o /a/f url1 -O url2` pairs each URL with its exact target and
+	// `curl -o /a/f url1 -O url2` pairs each URL slot with its exact target and
 	// applies `--output-dir` only to curl's own -o/-O outputs.
 	curlOutputs []curlOutputSpec
 }
@@ -787,8 +795,10 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 					i++
 					if !isDiskOutputPath(args[i]) {
 						stdoutOnly = true
+						res.hasExplicitOut = false
 					} else {
 						stdoutOnly = false
+						res.hasExplicitOut = true
 						res.outPaths = append(res.outPaths, args[i])
 					}
 				}
@@ -796,8 +806,10 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 				target := strings.TrimPrefix(tok, "--output-document=")
 				if !isDiskOutputPath(target) {
 					stdoutOnly = true
+					res.hasExplicitOut = false
 				} else {
 					stdoutOnly = false
+					res.hasExplicitOut = true
 					res.outPaths = append(res.outPaths, target)
 				}
 			case tok == "--directory-prefix":
@@ -829,8 +841,10 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 					}
 					if !isDiskOutputPath(target) {
 						stdoutOnly = true
+						res.hasExplicitOut = false
 					} else {
 						stdoutOnly = false
+						res.hasExplicitOut = true
 						res.outPaths = append(res.outPaths, target)
 					}
 					break
@@ -864,6 +878,9 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 	inspectDownstream(&res, downstream)
 	if !stdoutOnly {
 		res.writesDisk = true
+		if !res.hasExplicitOut {
+			res.writesDefaultURLFile = true
+		}
 	}
 	return res
 }
@@ -904,8 +921,10 @@ func inspectGenericDownloader(prog string, args []string, redirs []redir, downst
 				i++
 				if !isDiskOutputPath(args[i]) {
 					stdoutOnly = true
+					res.hasExplicitOut = false
 				} else {
 					res.writesDisk = true
+					res.hasExplicitOut = true
 					res.outPaths = append(res.outPaths, args[i])
 				}
 			}
@@ -913,8 +932,10 @@ func inspectGenericDownloader(prog string, args []string, redirs []redir, downst
 			target := tok[len("--out="):]
 			if !isDiskOutputPath(target) {
 				stdoutOnly = true
+				res.hasExplicitOut = false
 			} else {
 				res.writesDisk = true
+				res.hasExplicitOut = true
 				res.outPaths = append(res.outPaths, target)
 			}
 		case strings.HasPrefix(tok, "-"):
@@ -928,6 +949,9 @@ func inspectGenericDownloader(prog string, args []string, redirs []redir, downst
 	// Invoke-WebRequest/iwr only writes to disk with -OutFile or redirection.
 	if (prog == "aria2c" || prog == "fetch") && !stdoutOnly {
 		res.writesDisk = true
+		if !res.hasExplicitOut {
+			res.writesDefaultURLFile = true
+		}
 	}
 	return res
 }
@@ -977,14 +1001,23 @@ func inspectDownstream(res *dlInspection, downstream []stage) {
 func recordURL(res *dlInspection, tok string) {
 	u, ok := parseDownloadURL(tok)
 	if !ok {
+		// Reserve a positional slot for non-flag operands (such as variable URLs
+		// like "$LOCAL_URL") so subsequent `-o`/`-O` outputs stay aligned with
+		// their corresponding URLs.
+		if strings.TrimSpace(tok) != "" {
+			res.urlSlots = append(res.urlSlots, urlSlot{raw: tok, external: false})
+		}
 		return
 	}
 	res.hasAnyURL = true
 	host := strings.ToLower(u.Hostname())
 	if isLoopbackHost(host) {
+		res.urlSlots = append(res.urlSlots, urlSlot{raw: u.String(), external: false})
 		return
 	}
-	res.urls = append(res.urls, u.String())
+	s := u.String()
+	res.urlSlots = append(res.urlSlots, urlSlot{raw: s, external: true})
+	res.urls = append(res.urls, s)
 	if host != "" && !slices.Contains(res.hosts, host) {
 		res.hosts = append(res.hosts, host)
 	}
@@ -1055,10 +1088,15 @@ func downloadTargets(res dlInspection) []string {
 	for _, p := range res.outPaths {
 		add(p)
 	}
-	// Curl's per-URL -o/-O/--remote-name-all outputs pair sequentially with URLs
-	// and honor curl's --output-dir.
+	// Curl's per-URL -o/-O/--remote-name-all outputs pair sequentially with ALL
+	// URL positional slots (including loopback/variable URLs) so skipped slots
+	// never shift subsequent external URLs out of alignment, and `--output-dir`
+	// applies only to curl's own -o/-O outputs.
 	if len(res.curlOutputs) > 0 || res.remoteNameAll {
-		for idx, raw := range res.urls {
+		for idx, slot := range res.urlSlots {
+			if !slot.external {
+				continue
+			}
 			var spec curlOutputSpec
 			if idx < len(res.curlOutputs) {
 				spec = res.curlOutputs[idx]
@@ -1068,7 +1106,7 @@ func downloadTargets(res dlInspection) []string {
 				continue
 			}
 			if spec.remoteName {
-				if u, err := url.Parse(raw); err == nil {
+				if u, err := url.Parse(slot.raw); err == nil {
 					base := path.Base(u.Path)
 					if base != "" && base != "." && base != "/" {
 						add(joinDir(base))
@@ -1078,15 +1116,16 @@ func downloadTargets(res dlInspection) []string {
 				add(joinDir(spec.path))
 			}
 		}
-		// Any extra -o flags beyond len(res.urls) still record their disk targets.
-		for idx := len(res.urls); idx < len(res.curlOutputs); idx++ {
+		// Any extra -o flags beyond len(res.urlSlots) still record their disk targets.
+		for idx := len(res.urlSlots); idx < len(res.curlOutputs); idx++ {
 			if !res.curlOutputs[idx].remoteName && isDiskOutputPath(res.curlOutputs[idx].path) {
 				add(joinDir(res.curlOutputs[idx].path))
 			}
 		}
 	}
-	// Default URL-derived targets (e.g. wget without -O, honoring -P / --directory-prefix).
-	if len(out) == 0 {
+	// Default URL-derived targets (e.g. wget/aria2c/fetch without -O, even if
+	// stdout was redirected via `> file`, honoring -P / --directory-prefix).
+	if len(out) == 0 || res.writesDefaultURLFile {
 		for _, raw := range res.urls {
 			if u, err := url.Parse(raw); err == nil {
 				base := path.Base(u.Path)
