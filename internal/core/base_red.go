@@ -79,9 +79,10 @@ func (s *Service) shaChecks(ctx context.Context, forgeID int64, repo, sha string
 	return out, rows.Err()
 }
 
-// fixesBase: pr's head passes (ran, not skipped) a job of failing and fails
-// none of them, and holds the base's tip, so it passed on top of what fails.
-func (s *Service) fixesBase(ctx context.Context, pr *PullRequest, tip string, failing map[string]bool) (bool, error) {
+// fixesBaseChecks reports whether pr's head passed (ran, not skipped) at least
+// one failing base job and failed or left pending none of them, using only
+// stored SQLite checks.
+func (s *Service) fixesBaseChecks(ctx context.Context, pr *PullRequest, failing map[string]bool) (bool, error) {
 	checks, err := s.shaChecks(ctx, pr.ForgeID, pr.Repo, pr.HeadSHA)
 	if err != nil {
 		return false, fmt.Errorf("read a head's checks: %w", err)
@@ -98,8 +99,27 @@ func (s *Service) fixesBase(ctx context.Context, pr *PullRequest, tip string, fa
 			passed = true
 		}
 	}
-	if !passed {
-		return false, nil
+	return passed, nil
+}
+
+// fixesBaseCached is fixesBase without outbound forge calls: it checks stored
+// SQLite CI checks and trusts only the s.baseRed ancestry cache populated by
+// the merge line (WP-2867).
+func (s *Service) fixesBaseCached(ctx context.Context, pr *PullRequest, tip string, failing map[string]bool) (bool, error) {
+	ok, err := s.fixesBaseChecks(ctx, pr, failing)
+	if err != nil || !ok {
+		return false, err
+	}
+	v, cached := s.baseRed.Load("holds:" + tip + ":" + pr.HeadSHA)
+	return cached && v.(bool), nil
+}
+
+// fixesBase: pr's head passes (ran, not skipped) a job of failing and fails
+// none of them, and holds the base's tip, so it passed on top of what fails.
+func (s *Service) fixesBase(ctx context.Context, pr *PullRequest, tip string, failing map[string]bool) (bool, error) {
+	ok, err := s.fixesBaseChecks(ctx, pr, failing)
+	if err != nil || !ok {
+		return false, err
 	}
 	key := "holds:" + tip + ":" + pr.HeadSHA
 	if v, ok := s.baseRed.Load(key); ok {

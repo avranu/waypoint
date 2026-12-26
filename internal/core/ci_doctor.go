@@ -168,6 +168,9 @@ type CILine struct {
 	// Stacks is how the line's stacks and batches (WP-404, WP-509) fared
 	// over the trend window.
 	Stacks CIStackStats `json:"stacks"`
+	// positions maps PR number -> 1-based position in this line's ordered
+	// moving list (WP-2867) so doctorCIWork/linePosition agree with Front.
+	positions map[int]int
 }
 
 // CIStackStats counts a line's candidate rows (one per pull request a
@@ -1017,11 +1020,13 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 		moving = append(moving, doctorPR{pr: p, b: b, firstStart: msTime(first)})
 	}
 	l.Moving = len(moving)
+	l.positions = make(map[int]int, len(moving))
 	if len(moving) > 0 {
-		// Pick the line's front with the canonical merge-line order (lineOrder:
+		// Order moving PRs with the canonical merge-line order (lineOrderCached:
 		// queueHolder -> red-base fixer -> ci-urgent -> armed_at -> number,
-		// WP-2867). Holders and queued PRs precede unqueued moving PRs so an
-		// unqueued PR cannot displace a queued member or claim its fixer slot.
+		// WP-2867) without outbound forge calls. Holders and queued PRs precede
+		// unqueued moving PRs so an unqueued PR cannot displace a queued member
+		// or claim its fixer slot.
 		var queuedOrHeld, unqueued []*PullRequest
 		byID := make(map[int64]doctorPR, len(moving))
 		for _, m := range moving {
@@ -1032,19 +1037,35 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 				unqueued = append(unqueued, m.pr)
 			}
 		}
-		candidates := queuedOrHeld
-		if len(candidates) == 0 {
-			candidates = unqueued
-		}
-		if len(candidates) > 1 {
-			lineSort(candidates, 0)
-			if !queueHolder(candidates[0]) {
-				if _, _, err := s.lineOrder(ctx, candidates, ""); err != nil {
-					return nil, err
-				}
+		orderGroup := func(prs []*PullRequest, withFixer bool) error {
+			if len(prs) <= 1 {
+				return nil
 			}
+			lineSort(prs, 0)
+			if !withFixer {
+				return nil
+			}
+			if _, _, err := s.lineOrderCached(ctx, prs, ""); err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				s.log.WarnContext(ctx, "ci doctor: order merge line with base fixer", "repo", ref.repo, "base", ref.base, "err", err)
+			}
+			return nil
 		}
-		f := byID[candidates[0].ID]
+		if err := orderGroup(queuedOrHeld, true); err != nil {
+			return nil, err
+		}
+		if err := orderGroup(unqueued, len(queuedOrHeld) == 0); err != nil {
+			return nil, err
+		}
+		ordered := make([]*PullRequest, 0, len(moving))
+		ordered = append(ordered, queuedOrHeld...)
+		ordered = append(ordered, unqueued...)
+		for i, p := range ordered {
+			l.positions[p.Number] = i + 1
+		}
+		f := byID[ordered[0].ID]
 		lp := linePR(f.pr, f.b, now)
 		lp.Position = 1
 		lp.Queued = s.queuedRound(ctx, f.b.JobID, now)
@@ -2624,9 +2645,28 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 	return nil
 }
 
-// linePosition is a pull request's place in its line (lineAhead + 1), 0
-// when it doesn't move in one.
+// linePosition is a pull request's place in its line, 0 when it doesn't move
+// in one. Uses the canonical positions computed by doctorLine when present,
+// falling back to lineAhead for synthetic CIDoctor structs without them.
 func (s *Service) linePosition(ctx context.Context, d *CIDoctor, repo string, number int) (int, error) {
+	allMapped := true
+	matched := false
+	for _, l := range d.Lines {
+		if !strings.EqualFold(l.Repo, repo) {
+			continue
+		}
+		matched = true
+		if l.positions == nil {
+			allMapped = false
+			continue
+		}
+		if pos, ok := l.positions[number]; ok {
+			return pos, nil
+		}
+	}
+	if matched && allMapped {
+		return 0, nil
+	}
 	for _, l := range d.Lines {
 		if !strings.EqualFold(l.Repo, repo) {
 			continue
