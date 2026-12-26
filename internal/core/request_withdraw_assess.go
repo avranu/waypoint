@@ -182,7 +182,7 @@ func filerStrengthTx(ctx context.Context, q queryer, r *Request) (strength.Model
 	return best, nil
 }
 
-// checkWithdrawerCompetence enforces Jess's model-strength and reasoning-level
+// checkWithdrawerCompetence enforces Waypoint's model-strength and reasoning-level
 // competence gate (WP:R-569, WP-1825, WP-2564, WP-2858 #7947):
 //   - Unknown/unranked withdrawers fail closed.
 //   - Tier 1 (fast/weak) models cannot unilaterally withdraw another agent's

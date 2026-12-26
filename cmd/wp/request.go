@@ -96,8 +96,8 @@ one holds (wp ask, run, todo and change take them as --closes-when):
 an open request. Another unrestricted agent on the same account may withdraw any
 agent-filed request (regardless of kind) with a mandatory -m WHY reason when:
   - the server verifies objective mootness (all commands already exited 0,
-    referenced audit findings settled, linked issue closed/superseded, PR
-    merged/closed, deleted ephemeral runner worktree, or exact duplicate), OR
+    linked issue closed/superseded, PR merged/closed, deleted ephemeral runner
+    worktree, or exact duplicate), OR
   - it is an ended-session agent question, OR
   - the withdrawing session's model and reasoning effort are at least as strong
     as the filer's (flagship+ for server-filed/unrecorded requests) AND an
