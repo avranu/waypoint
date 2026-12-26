@@ -34,7 +34,8 @@ const modelSelectPolicySettingKey = "model_select_policy"
 
 // ModelSelectRequest asks which models may take a piece of work now.
 type ModelSelectRequest struct {
-	// Role is scout, worker, reasoning or background.
+	// Role is a built-in role (scout, worker, reasoning, background) or any
+	// custom role configured in model_select_policy.
 	Role string
 	// Surface is "cli" (the default) or "t3".
 	Surface string
@@ -51,6 +52,11 @@ type ModelSelectRequest struct {
 	// the family or comma-separated families to softly deprioritize instead.
 	ParentModel   string
 	ExcludeFamily string
+	// Count caps returned candidates (0 returns all eligible; max modelselect.MaxResolveCount).
+	Count int
+	// DistinctFamilies keeps at most one candidate per distinct model family,
+	// never padding with duplicate families.
+	DistinctFamilies bool
 }
 
 // ModelSelectPolicyUpdate is what an admin saves: a whole policy (so that the
@@ -337,6 +343,8 @@ func (s *Service) babysitLimitedPools(ctx context.Context, uid int64, now time.T
 				held[QuotaPoolAntigravity3P] = true
 			case "cursor":
 				held[QuotaPoolCursor] = true
+			case modelselect.PoolOpenCodeGo:
+				held[modelselect.PoolOpenCodeGo] = true
 			}
 		}
 	}
@@ -429,6 +437,13 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 
 	var states []modelselect.PoolState
 	for _, pool := range modelSelectPools(policy, catalog) {
+		if modelselect.IsUnmeteredPool(pool) {
+			held := s.auditSpent.poolUntil(now, uid, pool).After(now) || backoff[pool]
+			states = append(states, modelselect.PoolState{
+				Pool: pool, Held: held, Unknown: false, InFlight: inFlight[pool],
+			})
+			continue
+		}
 		p, err := s.readQuotaPool(ctx, uid, pool, now)
 		if err != nil {
 			return nil, err
@@ -460,7 +475,8 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 
 	res, err := modelselect.Resolve(modelselect.ResolveInput{
 		Role: req.Role, Surface: req.Surface, ParentModel: req.ParentModel, ExcludeFamily: req.ExcludeFamily,
-		PrimaryPool: primaryPool, Confined: req.Confined, Pools: states, Policy: &policy, Catalog: catalog,
+		PrimaryPool: primaryPool, Confined: req.Confined, Count: req.Count, DistinctFamilies: req.DistinctFamilies,
+		Pools: states, Policy: &policy, Catalog: catalog,
 	})
 	if err != nil {
 		return nil, err
@@ -490,7 +506,7 @@ func (s *Service) inFlightQuotaPools(ctx context.Context, uid int64, now time.Ti
 			rows.Close()
 			return nil, err
 		}
-		if pool := modelselect.DefaultPool(cmp(cliName, claudeCLI), "", model); pool != "" {
+		if pool := inferInFlightPool(cmp(cliName, claudeCLI), model); pool != "" {
 			counts[pool]++
 		}
 	}
@@ -516,9 +532,51 @@ func (s *Service) inFlightQuotaPools(ctx context.Context, uid int64, now time.Ti
 			Model string `json:"model"`
 		}
 		_ = json.Unmarshal([]byte(rawInput), &in)
-		if pool := modelselect.DefaultPool(cliName, "", in.Model); pool != "" {
+		if pool := inferInFlightPool(cliName, in.Model); pool != "" {
 			counts[pool]++
 		}
 	}
 	return counts, jrows.Err()
+}
+
+// inferInFlightPool resolves a working session or runner job's CLI and model
+// string (including t3/<provider>/<model> and <provider>/<model> forms) to its
+// canonical modelselect quota pool.
+func inferInFlightPool(cliName, model string) string {
+	c := strings.ToLower(strings.TrimSpace(cliName))
+	m := strings.TrimSpace(model)
+	var provider string
+	if c == "t3" || strings.HasPrefix(strings.ToLower(m), "t3/") {
+		if m == "" {
+			return ""
+		}
+		raw := m
+		if !strings.HasPrefix(strings.ToLower(raw), "t3/") {
+			raw = "t3/" + raw
+		}
+		if spec, err := ParseAutopilotModel(raw); err == nil {
+			if spec.QuotaPool != "" {
+				return spec.QuotaPool
+			}
+			c, provider, m = spec.CLI, spec.Provider, spec.Model
+		} else if rest, ok := strings.CutPrefix(strings.ToLower(raw), "t3/"); ok {
+			if pref, tail, hasSlash := strings.Cut(rest, "/"); hasSlash && tail != "" {
+				provider = strings.TrimSpace(pref)
+				m = strings.TrimSpace(tail)
+			}
+		}
+	}
+	if provider == "" {
+		if pref, rest, ok := strings.Cut(m, "/"); ok && rest != "" {
+			lowPref := strings.ToLower(strings.TrimSpace(pref))
+			switch lowPref {
+			case "claudeagent", "antigravity", "cursor", "opencode":
+				provider = lowPref
+				m = strings.TrimSpace(rest)
+			case modelselect.PoolOpenCodeGo:
+				provider = lowPref
+			}
+		}
+	}
+	return modelselect.DefaultPool(c, provider, m)
 }

@@ -37,6 +37,10 @@ const (
 	// gateway provider configured for OpenCode via OPENCODE_CONFIG_CONTENT.
 	OpenLLMsProviderPrefix = "openllms/"
 
+	// OpenCodeGoProviderPrefix identifies models served by the flat-rate
+	// OpenCode Go subscription provider (not OpenCode Zen).
+	OpenCodeGoProviderPrefix = "opencode-go/"
+
 	// DefaultOpenLLMsDeepSeekModel is what the `deepseek` scout alias runs:
 	// OpenLLMs' free route, not one upstream model id that can go stale.
 	DefaultOpenLLMsDeepSeekModel = opencode.OpenLLMsFree
@@ -52,6 +56,7 @@ var modelAliases = map[string]ModelSpec{
 var knownCLIs = map[string]string{
 	"claude":      "claude",
 	"opencode":    "opencode",
+	"opencode-go": "opencode-go",
 	"openllms":    "openllms",
 	"antigravity": "antigravity",
 	"agy":         "antigravity",
@@ -76,6 +81,23 @@ func OpenLLMsModelID(spec ModelSpec) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimSpace(trimmed[len(OpenLLMsProviderPrefix):])
+	if id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+// OpenCodeGoModelID returns the upstream model ID when spec routes through
+// OpenCode's OpenCode Go subscription provider ("opencode-go/<model>").
+func OpenCodeGoModelID(spec ModelSpec) (string, bool) {
+	if !strings.EqualFold(strings.TrimSpace(spec.CLI), "opencode") {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(spec.Model)
+	if len(trimmed) <= len(OpenCodeGoProviderPrefix) || !strings.EqualFold(trimmed[:len(OpenCodeGoProviderPrefix)], OpenCodeGoProviderPrefix) {
+		return "", false
+	}
+	id := strings.TrimSpace(trimmed[len(OpenCodeGoProviderPrefix):])
 	if id == "" {
 		return "", false
 	}
@@ -123,6 +145,9 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 				spec.CLI = "opencode"
 				spec.Model = OpenLLMsProviderPrefix + rest
 			}
+		case "opencode-go":
+			spec.CLI = "opencode"
+			spec.Model = OpenCodeGoProviderPrefix + rest
 		case "opencode":
 			if !strings.Contains(rest, "/") {
 				if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == "opencode" {
@@ -145,11 +170,17 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 					spec.CLI = "opencode"
 					spec.Model = OpenLLMsProviderPrefix + restID
 				}
+			} else if len(rest) >= len(OpenCodeGoProviderPrefix) && strings.EqualFold(rest[:len(OpenCodeGoProviderPrefix)], OpenCodeGoProviderPrefix) {
+				restID := strings.TrimSpace(rest[len(OpenCodeGoProviderPrefix):])
+				if restID == "" {
+					return ModelSpec{}, fmt.Errorf("model spec %q is missing a model name after %q", trimmed, OpenCodeGoProviderPrefix)
+				}
+				spec.CLI = "opencode"
+				spec.Model = OpenCodeGoProviderPrefix + restID
 			} else {
 				// opencode/<provider>/<model> names a provider other than
-				// OpenLLMs; the scout config registers only OpenLLMs, so the
-				// run would fail inside opencode. Refuse it here.
-				return ModelSpec{}, fmt.Errorf("model %q is rejected: wp scout reaches OpenCode only through OpenLLMs; use openllms/<model> (e.g. openllms/%s)", trimmed, rest)
+				// OpenLLMs or OpenCode Go; refuse arbitrary unconfigured providers.
+				return ModelSpec{}, fmt.Errorf("model %q is rejected: wp scout reaches OpenCode only through OpenLLMs or OpenCode Go; use openllms/<model> or opencode-go/<model>", trimmed)
 			}
 		default:
 			if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == cli {
@@ -186,7 +217,7 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 // verification prefers a genuinely different family over a second model from
 // the same family.
 func ModelFamily(m ModelSpec) string {
-	low := strings.ToLower(m.Model)
+	low := strings.ToLower(strings.TrimPrefix(strings.ToLower(m.Model), OpenCodeGoProviderPrefix))
 	cli := strings.ToLower(m.CLI)
 	switch {
 	case cli == "claude" || strings.Contains(low, "claude") || strings.Contains(low, "haiku") || strings.Contains(low, "sonnet") || strings.Contains(low, "opus"):

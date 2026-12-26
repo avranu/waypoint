@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/opencode"
@@ -5191,6 +5192,11 @@ func auditSpentPoolKey(cli, model string) string {
 		return "cursor"
 	case assessorCLI:
 		return quotaPoolForCLI(assessorCLI, m)
+	case "opencode":
+		if modelselect.DefaultPool(c, "", m) == modelselect.PoolOpenCodeGo {
+			return modelselect.PoolOpenCodeGo
+		}
+		return c + "/" + m
 	default:
 		return c + "/" + m
 	}

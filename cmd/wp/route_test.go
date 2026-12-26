@@ -101,6 +101,29 @@ func TestRouteCommand(t *testing.T) {
 	if out := e.wp("route", "scout"); strings.Count(out, "\n") < 2 {
 		t.Errorf("scouts after reset:\n%s", out)
 	}
+
+	// Custom role policy display, --count, --distinct-families, and non-quota --explain.
+	customFile := filepath.Join(t.TempDir(), "custom-role.json")
+	if err := os.WriteFile(customFile, []byte(`{"roles":{"reviewer":{"purpose":"review","weakest":"sonnet","effort":"high","gateway_paid":"fallback","candidates":[{"cli":"claude","provider_instance_id":"claudeAgent","model":"sonnet","pool":"claude"},{"cli":"antigravity","model":"claude-sonnet-5-5-high","pool":"antigravity:3p"},{"cli":"opencode","model":"openllms/review"}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	polOut := e.wp("route", "policy", "--file", customFile)
+	if !strings.Contains(polOut, "reviewer: (purpose=review, weakest=sonnet, effort=high, gateway_paid=fallback)") || !strings.Contains(polOut, "opencode/openllms/review") {
+		t.Errorf("custom role policy display:\n%s", polOut)
+	}
+	explainOut := e.wp("route", "reviewer", "--count", "3", "--distinct-families", "--explain")
+	if !strings.Contains(explainOut, "role=reviewer") || !strings.Contains(explainOut, "candidates=2") || !strings.Contains(explainOut, "gateway_weakest=sonnet") || !strings.Contains(explainOut, "gateway_paid=fallback") {
+		t.Errorf("route --explain output:\n%s", explainOut)
+	}
+	explainLines := strings.Split(strings.TrimSpace(explainOut), "\n")
+	if len(explainLines) != 3 || !strings.HasPrefix(explainLines[1], "1. ") || !strings.HasPrefix(explainLines[2], "2. ") {
+		t.Errorf("route --explain lines = %q, want header plus two newline-separated candidates", explainLines)
+	}
+	for _, leak := range []string{"percent", "headroom", "quota", "reason_code"} {
+		if strings.Contains(explainOut, leak) {
+			t.Errorf("--explain leaked %q:\n%s", leak, explainOut)
+		}
+	}
 }
 
 // In a git repo no project has, routing still works, by the person's own quota.
@@ -112,5 +135,18 @@ func TestRouteInARepoNoProjectHas(t *testing.T) {
 	var res core.ModelSelectResult
 	if err := jsonInto([]byte(out), &res); err != nil || len(res.Candidates) == 0 {
 		t.Fatalf("route in an unattached repo = %s (%v)", out, err)
+	}
+
+	// Outside a git repo with a stale implicit project, wp route falls back to
+	// user quota; an explicit -p NOPE still returns an error.
+	t.Chdir(t.TempDir())
+	t.Setenv("WAYPOINT_PROJECT", "STALE_GONE")
+	out = e.wp("route", "scout", "--json")
+	res = core.ModelSelectResult{}
+	if err := jsonInto([]byte(out), &res); err != nil || len(res.Candidates) == 0 {
+		t.Fatalf("route with stale implicit project = %s (%v)", out, err)
+	}
+	if out, code := e.run("route", "scout", "-p", "STALE_GONE"); code == 0 {
+		t.Errorf("route with explicit nonexistent -p succeeded: %s", out)
 	}
 }

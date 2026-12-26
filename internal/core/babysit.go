@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
@@ -1180,11 +1181,18 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	}
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
+			if e, ok := escalationOf(job.Input); ok {
+				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
+				if e.CLI != "" {
+					b.Rounds[i].CLI = e.CLI
+				}
+			}
 			// A round that counts ends its own CLI/pool's limits in a row; it
-			// says nothing about another CLI or independent Antigravity pool.
+			// says nothing about another CLI or independent Antigravity/OpenCode pool.
 			doneCLI := s.roundJobCLI(ctx, b.Rounds[i])
 			doneModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
-			if doneCLI == assessorCLI {
+			switch {
+			case doneCLI == assessorCLI:
 				pool := quotaPoolForCLI(doneCLI, doneModel)
 				if pool == QuotaPoolAntigravity3P {
 					delete(b.limits, QuotaPoolAntigravity3P)
@@ -1195,19 +1203,18 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 				if job.State == "done" {
 					s.auditSpent.clear(b.ownerID, assessorCLI, cmp(doneModel, assessorModel))
 				}
-			} else {
+			case doneCLI == "opencode" && modelselect.DefaultPool(doneCLI, "", doneModel) == modelselect.PoolOpenCodeGo:
+				delete(b.limits, modelselect.PoolOpenCodeGo)
+				if job.State == "done" {
+					s.auditSpent.clear(b.ownerID, doneCLI, doneModel)
+				}
+			default:
 				delete(b.limits, doneCLI)
 				if job.State == "done" && doneCLI == claudeCLI {
 					s.auditSpent.clearCLI(b.ownerID, claudeCLI)
 				}
 			}
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
-			if e, ok := escalationOf(job.Input); ok {
-				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
-				if e.CLI != "" {
-					b.Rounds[i].CLI = e.CLI
-				}
-			}
 			if sm := strings.TrimSpace(res.ServedModel); sm != "" {
 				if s.ownerSharesModels(ctx, b.ownerID) {
 					s.observeModel(ctx, sm, "job", s.now())

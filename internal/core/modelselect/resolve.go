@@ -7,6 +7,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // Candidate is one model the caller may launch.
@@ -17,6 +18,8 @@ type Candidate struct {
 	Effort             string `json:"effort,omitempty"`
 	Pool               string `json:"pool"`
 	Family             string `json:"family"`
+	GatewayWeakest     string `json:"gateway_weakest,omitempty"`
+	GatewayPaid        string `json:"gateway_paid,omitempty"`
 }
 
 // ResolveInput is everything Resolve decides from.
@@ -36,7 +39,12 @@ type ResolveInput struct {
 	PrimaryPool string
 	// Confined keeps only CLIs that can be confined.
 	Confined bool
-	Pools    []PoolState
+	// Count caps the returned candidates (0 returns all eligible; max MaxResolveCount).
+	Count int
+	// DistinctFamilies keeps at most one candidate per distinct model family
+	// in ranked order, never padding with duplicate families.
+	DistinctFamilies bool
+	Pools            []PoolState
 	// Policy of nil is DefaultPolicy.
 	Policy  *Policy
 	Catalog ModelCatalog
@@ -64,7 +72,9 @@ type ResolveResult struct {
 // The ranking tiers, best first.
 const (
 	tierPrimary = iota
+	tierUnmeteredPreferred
 	tierHasRoom
+	tierUnmeteredFallback
 	tierUnknown
 	tierOverPace
 )
@@ -87,18 +97,22 @@ type ranked struct {
 // over pace, least over first. Ties keep the policy's order. Held pools are
 // left out. A bad role or surface is a kernel.InvalidError.
 func Resolve(in ResolveInput) (ResolveResult, error) {
-	if !slices.Contains(roles, in.Role) {
-		return ResolveResult{}, kernel.Invalid("unknown role %q: use one of %s", in.Role, strings.Join(roles, ", "))
-	}
 	surface := cmp.Or(in.Surface, SurfaceCLI)
 	if surface != SurfaceCLI && surface != SurfaceT3 {
 		return ResolveResult{}, kernel.Invalid("unknown surface %q: use cli or t3", in.Surface)
+	}
+	if in.Count < 0 || in.Count > MaxResolveCount {
+		return ResolveResult{}, kernel.Invalid("count must be between 0 and %d", MaxResolveCount)
 	}
 	var policy Policy
 	if in.Policy != nil {
 		policy = *in.Policy
 	}
 	policy = NormalizePolicy(policy)
+	roleCfg, ok := policy.Roles[in.Role]
+	if !ok || !IsValidRoleSlug(in.Role) {
+		return ResolveResult{}, kernel.Invalid("unknown role %q: configured roles are %s", in.Role, strings.Join(sortedRoleNames(policy.Roles), ", "))
+	}
 
 	avoidFamilies := parseFamilies(in.ExcludeFamily)
 	if len(avoidFamilies) == 0 && in.ParentModel != "" {
@@ -130,10 +144,14 @@ func Resolve(in ResolveInput) (ResolveResult, error) {
 		}
 		matched++
 		pool := normalize(e.Pool)
+		unmetered := IsUnmeteredPool(pool)
 		state, known := pools[pool]
 		if !known {
-			// No pool at all is unmetered; a named pool with no reading is unknown.
-			state = PoolState{Unknown: pool != ""}
+			// Unmetered pools have no quota meter; a named metered pool with no
+			// reading is unknown.
+			state = PoolState{Unknown: !unmetered}
+		} else if unmetered {
+			state.Unknown = false
 		}
 		isPrimary := primary != "" && pool == primary
 		if state.Held {
@@ -144,6 +162,7 @@ func Resolve(in ResolveInput) (ResolveResult, error) {
 			Candidate: Candidate{
 				CLI: e.CLI, ProviderInstanceID: e.ProviderInstanceID, Model: e.Model,
 				Effort: e.Effort, Pool: e.Pool, Family: e.Family,
+				GatewayWeakest: e.GatewayWeakest, GatewayPaid: e.GatewayPaid,
 			},
 			sameFamily: len(avoidFamilies) > 0 && slices.Contains(avoidFamilies, e.Family),
 		}
@@ -151,6 +170,12 @@ func Resolve(in ResolveInput) (ResolveResult, error) {
 		switch {
 		case isPrimary:
 			r.tier = tierPrimary
+		case unmetered:
+			if roleCfg.PreferUnmetered {
+				r.tier, r.order = tierUnmeteredPreferred, float64(state.InFlight)
+			} else {
+				r.tier, r.order = tierUnmeteredFallback, float64(state.InFlight)
+			}
 		case state.Unknown:
 			r.tier, r.order = tierUnknown, float64(state.InFlight)
 		case room >= 0:
@@ -170,18 +195,36 @@ func Resolve(in ResolveInput) (ResolveResult, error) {
 		return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(a.order, b.order))
 	})
 
-	res := ResolveResult{Role: in.Role, Surface: surface, Candidates: make([]Candidate, 0, len(eligible))}
-	for _, r := range eligible {
+	selected := eligible
+	if in.DistinctFamilies {
+		seen := make(map[string]bool, len(eligible))
+		distinct := make([]ranked, 0, len(eligible))
+		for _, r := range eligible {
+			famKey := cmp.Or(normalize(r.Family), normalize(r.CLI)+"/"+normalize(r.Model))
+			if seen[famKey] {
+				continue
+			}
+			seen[famKey] = true
+			distinct = append(distinct, r)
+		}
+		selected = distinct
+	}
+	if in.Count > 0 && len(selected) > in.Count {
+		selected = selected[:in.Count]
+	}
+
+	res := ResolveResult{Role: in.Role, Surface: surface, Candidates: make([]Candidate, 0, len(selected))}
+	for _, r := range selected {
 		res.Candidates = append(res.Candidates, r.Candidate)
 	}
 	switch {
 	case matched == 0:
 		res.ReasonCode = reasonNoCandidates
-	case len(eligible) == 0:
+	case len(selected) == 0:
 		res.ReasonCode = reasonAllPoolsHeld
-	case eligible[0].sameFamily:
+	case selected[0].sameFamily:
 		res.ReasonCode = reasonSameFamilyFallback
-	case eligible[0].tier == tierPrimary:
+	case selected[0].tier == tierPrimary:
 		res.ReasonCode = reasonPrimaryPreferred
 	case primaryHeld:
 		res.ReasonCode = reasonShiftedOnHold
@@ -189,6 +232,23 @@ func Resolve(in ResolveInput) (ResolveResult, error) {
 		res.ReasonCode = reasonResolved
 	}
 	return res, nil
+}
+
+func sortedRoleNames(roleMap map[string]RoleConfig) []string {
+	out := make([]string, 0, len(roleMap))
+	for _, r := range roles {
+		if _, ok := roleMap[r]; ok {
+			out = append(out, r)
+		}
+	}
+	var custom []string
+	for r := range roleMap {
+		if !slices.Contains(roles, r) {
+			custom = append(custom, r)
+		}
+	}
+	slices.Sort(custom)
+	return append(out, custom...)
 }
 
 func parseFamilies(raw string) []string {
@@ -327,20 +387,33 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 		return ModelEntry{}
 	}
 
+	roleCfg := policy.Roles[role]
+	roleEffort := normalize(roleCfg.Effort)
+	roleWeakest := strings.TrimSpace(roleCfg.Weakest)
+	roleGatewayPaid := normalize(roleCfg.GatewayPaid)
 	var out []ModelEntry
 	listed := map[string]bool{}
-	for _, c := range policy.Roles[role].Candidates {
+	for _, c := range roleCfg.Candidates {
 		if !onSurface(c.Surfaces) {
 			continue
 		}
 		k := key(c.CLI, c.ProviderInstanceID, c.Model)
 		m := lookup(c.CLI, c.ProviderInstanceID, c.Model)
+		gwWeakest := strings.TrimSpace(c.GatewayWeakest)
+		gwPaid := normalize(c.GatewayPaid)
+		if opencode.IsOpenLLMs(c.Model) {
+			gwWeakest = cmp.Or(gwWeakest, roleWeakest)
+			gwPaid = cmp.Or(gwPaid, roleGatewayPaid)
+		}
 		e := ModelEntry{
-			CLI: c.CLI, ProviderInstanceID: c.ProviderInstanceID, Model: c.Model, Effort: c.Effort,
-			Pool:        cmp.Or(c.Pool, m.Pool, DefaultPool(c.CLI, c.ProviderInstanceID, c.Model)),
-			Family:      familyFor(cmp.Or(c.Family, m.Family), c.Model),
-			DisplayName: cmp.Or(c.DisplayName, m.DisplayName),
-			Surfaces:    c.Surfaces,
+			CLI: c.CLI, ProviderInstanceID: c.ProviderInstanceID, Model: c.Model,
+			Effort:         cmp.Or(normalize(c.Effort), roleEffort),
+			Pool:           cmp.Or(c.Pool, m.Pool, DefaultPool(c.CLI, c.ProviderInstanceID, c.Model)),
+			Family:         familyFor(cmp.Or(c.Family, m.Family), c.Model),
+			DisplayName:    cmp.Or(c.DisplayName, m.DisplayName),
+			Surfaces:       c.Surfaces,
+			GatewayWeakest: gwWeakest,
+			GatewayPaid:    gwPaid,
 		}
 		switch {
 		case c.Confinable != nil:
@@ -359,8 +432,16 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 			continue
 		}
 		listed[k] = true
+		m.Effort = cmp.Or(normalize(m.Effort), roleEffort)
 		m.Pool = cmp.Or(m.Pool, DefaultPool(m.CLI, m.ProviderInstanceID, m.Model))
 		m.Family = familyFor(m.Family, m.Model)
+		if opencode.IsOpenLLMs(m.Model) {
+			m.GatewayWeakest = cmp.Or(strings.TrimSpace(m.GatewayWeakest), roleWeakest)
+			m.GatewayPaid = cmp.Or(normalize(m.GatewayPaid), roleGatewayPaid)
+		} else {
+			m.GatewayWeakest = strings.TrimSpace(m.GatewayWeakest)
+			m.GatewayPaid = normalize(m.GatewayPaid)
+		}
 		out = append(out, m)
 	}
 	return out
@@ -371,7 +452,7 @@ func familyFor(declared, model string) string {
 }
 
 var (
-	modelPrefixes = []string{"t3/", "antigravity/", "antigravity-gemini/", "antigravity-claude/", "claudeagent/", "claude/", "opencode/", "cursor/", "codex/", "orcarouter/"}
+	modelPrefixes = []string{"t3/", "antigravity/", "antigravity-gemini/", "antigravity-claude/", "claudeagent/", "claude/", "opencode-go/", "opencode/", "cursor/", "codex/", "orcarouter/"}
 	// familyWords are matched as whole tokens (matching internal/core/strength's
 	// word-boundary rules) so names like "mistral-flash-small" or "carbonated"
 	// are not misclassified.

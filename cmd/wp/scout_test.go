@@ -1885,3 +1885,262 @@ func TestScoutLocalReadyExcludesSignedOutClaude(t *testing.T) {
 	}
 	_ = e
 }
+
+// routeScout preserves Effort, GatewayWeakest, and GatewayPaid from the server
+// and cliScoutRunner forwards them through buildDriver (WP-2871).
+func TestScoutAutoRoutePreservesEffortAndGatewayBar(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/model-select/resolve" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(scoutRouteResponse{
+			Role:    "scout",
+			Surface: "cli",
+			Candidates: []scoutRouteCandidate{
+				{CLI: "claude", Model: "haiku", Effort: "high", Pool: "claude", Family: "claude"},
+				{CLI: "opencode", Model: "openllms/free", Pool: "", Family: "openllms", GatewayWeakest: "haiku", GatewayPaid: "never"},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+
+	origReady := scoutLocalReadyFn
+	scoutLocalReadyFn = func(_ context.Context, _ scout.ModelSpec, _ bool) bool { return true }
+	t.Cleanup(func() { scoutLocalReadyFn = origReady })
+
+	c := &cli{}
+	prim, fb, err := c.routeScout(context.Background(), true)
+	if err != nil {
+		t.Fatalf("routeScout: %v", err)
+	}
+	if prim.Canonical() != "claude/haiku" || prim.Effort != "high" {
+		t.Fatalf("primary = %+v, want claude/haiku effort=high", prim)
+	}
+	if fb == nil || fb.Canonical() != "opencode/openllms/free" || fb.GatewayWeakest != "haiku" || fb.GatewayPaid != "never" {
+		t.Fatalf("fallback = %+v, want opencode/openllms/free weakest=haiku paid=never", fb)
+	}
+
+	// Verify cliScoutRunner forwards Effort to claude via buildDriver and rejects cursor.
+	binDir := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "claude-args.txt")
+	fakeClaude := filepath.Join(binDir, "claude")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\necho '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{}\",\"session_id\":\"s1\"}'\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	runner := newCLIScoutRunner(c, true)
+	_, _ = runner.Run(context.Background(), scout.WorkerRequest{
+		Model:   prim,
+		Prompt:  "check",
+		WorkDir: e.repo,
+	})
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read captured claude args: %v", err)
+	}
+	if !strings.Contains(string(rawArgs), "--effort\nhigh") {
+		t.Errorf("claude args missing --effort high:\n%s", rawArgs)
+	}
+
+	resp, err := runner.Run(context.Background(), scout.WorkerRequest{
+		Model:   scout.ModelSpec{CLI: "cursor", Model: "grok-mini"},
+		Prompt:  "check",
+		WorkDir: e.repo,
+	})
+	if err == nil || !resp.NotStarted {
+		t.Errorf("cursor in scout runner = (%+v, %v), want NotStarted error", resp, err)
+	}
+
+	// Verify GatewayWeakest and GatewayPaid flow end-to-end through buildDriver ->
+	// opencodeDriver -> openLLMsRoutingProxy onto the wire request body, while
+	// preserving WP-2870's small_model="openllms/free" and free-only invariants.
+	type seenProxyReq struct {
+		Model   string
+		Routing map[string]any
+	}
+	var seenReqs []seenProxyReq
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/chat/completions" {
+			var body map[string]any
+			if json.NewDecoder(r.Body).Decode(&body) == nil {
+				model, _ := body["model"].(string)
+				rt, _ := body["routing"].(map[string]any)
+				seenReqs = append(seenReqs, seenProxyReq{Model: model, Routing: rt})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"content":"{}"}}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+	t.Setenv("OPENLLMS_BASE_URL", upstream.URL+"/v1")
+	t.Setenv("OPENLLMS_API_KEY", "test-openllms-key")
+
+	fakeOpenCode := filepath.Join(binDir, "opencode")
+	// Fake opencode reads OPENCODE_CONFIG_CONTENT's proxy baseURL + apiKey,
+	// asserts small_model is openllms/free (WP-2870), and POSTs chat completions
+	// for the configured primary model and background small_model ("free").
+	ocScript := `#!/bin/sh
+if [ "$1" = "run" ] && [ "$2" = "--help" ]; then
+  echo "Usage: opencode run --dir DIR --model MODEL"
+  exit 0
+fi
+python3 - <<'PY'
+import json, os, sys, urllib.request
+cfg = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+if cfg.get("small_model") != "openllms/free":
+    sys.stderr.write("unexpected small_model: %r\n" % (cfg.get("small_model"),))
+    sys.exit(2)
+openllms = cfg["provider"]["openllms"]
+opts = openllms["options"]
+models = sorted(openllms["models"].keys())
+primary = next((m for m in models if m != "free"), "free")
+to_send = [primary] if primary == "free" else [primary, "free"]
+for m in to_send:
+    req = urllib.request.Request(
+        opts["baseURL"].rstrip("/") + "/chat/completions",
+        data=json.dumps({"model": m, "messages": [{"role": "user", "content": "hi"}]}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + opts["apiKey"]},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        resp.read()
+PY
+echo '{"verdict":"CLEAN","summary":"ok","checked":[],"claims":[],"leads":[],"not_checked":[]}'
+`
+	if err := os.WriteFile(fakeOpenCode, []byte(ocScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Capability-routed virtual model forwards GatewayWeakest and GatewayPaid on
+	// the primary call while keeping small_model ("free") free-only without weakest.
+	capModel := scout.ModelSpec{
+		CLI:            "opencode",
+		Model:          "openllms/review",
+		GatewayWeakest: "haiku",
+		GatewayPaid:    "never",
+	}
+	if _, err := runner.Run(context.Background(), scout.WorkerRequest{
+		Model:   capModel,
+		Prompt:  "check",
+		WorkDir: e.repo,
+	}); err != nil {
+		t.Fatalf("opencode scout runner with capability-routed gateway bar: %v", err)
+	}
+	if len(seenReqs) != 2 {
+		t.Fatalf("capability-routed proxy saw %d requests, want 2: %+v", len(seenReqs), seenReqs)
+	}
+	if seenReqs[0].Model != "review" || seenReqs[0].Routing["weakest"] != "haiku" || seenReqs[0].Routing["paid"] != "never" {
+		t.Fatalf("primary proxy request = %+v, want model=review weakest=haiku paid=never", seenReqs[0])
+	}
+	if seenReqs[1].Model != "free" || seenReqs[1].Routing["paid"] != "never" {
+		t.Fatalf("small_model proxy request = %+v, want model=free paid=never", seenReqs[1])
+	}
+	if _, hasWeakest := seenReqs[1].Routing["weakest"]; hasWeakest {
+		t.Fatalf("small_model proxy request leaked weakest: %+v", seenReqs[1].Routing)
+	}
+
+	// openllms/free always forces paid="never" and omits weakest (WP-2870).
+	seenReqs = nil
+	if _, err := runner.Run(context.Background(), scout.WorkerRequest{
+		Model:   *fb,
+		Prompt:  "check",
+		WorkDir: e.repo,
+	}); err != nil {
+		t.Fatalf("opencode scout runner with openllms/free: %v", err)
+	}
+	if len(seenReqs) != 1 || seenReqs[0].Model != "free" || seenReqs[0].Routing["paid"] != "never" {
+		t.Fatalf("openllms/free proxy requests = %+v, want single free request with paid=never", seenReqs)
+	}
+	if _, hasWeakest := seenReqs[0].Routing["weakest"]; hasWeakest {
+		t.Fatalf("openllms/free proxy request leaked weakest: %+v", seenReqs[0].Routing)
+	}
+}
+
+// 6460.4: routeScout pairs opencode/opencode-go/* with opencode/openllms/* as
+// fallback (independent providers under the opencode CLI), and scoutLocalReady
+// checks local OpenCode Go readiness so unconfigured machines skip opencode-go
+// and route straight to OpenLLMs.
+func TestScoutAutoRouteOpenCodeGoReadinessAndOpenLLMsFallback(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/model-select/resolve" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(scoutRouteResponse{
+			Role:    "scout",
+			Surface: "cli",
+			Candidates: []scoutRouteCandidate{
+				{CLI: "opencode", Model: "opencode-go/deepseek-v4.1-flash", Pool: "opencode-go", Family: "deepseek"},
+				{CLI: "opencode", Model: "openllms/free", Pool: "", Family: "openllms"},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("OPENLLMS_BASE_URL", "https://openllms.example.test/v1")
+	t.Setenv("OPENLLMS_API_KEY", "test-openllms-key")
+	t.Setenv("OPENCODE_API_KEY", "")
+	t.Setenv("OPENCODE_GO_API_KEY", "")
+
+	dataDir := t.TempDir()
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+
+	binDir := t.TempDir()
+	fakeOC := filepath.Join(binDir, "opencode")
+	if err := os.WriteFile(fakeOC, []byte("#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"list\" ]; then echo '0 credentials'; exit 0; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	goSpec, err := scout.ParseModelSpec("opencode/opencode-go/deepseek-v4.1-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scoutLocalReady(context.Background(), goSpec, true) {
+		t.Fatalf("scoutLocalReady returned true for opencode-go with no credentials")
+	}
+
+	// Without OpenCode Go credentials, routeScout skips opencode-go and picks openllms/free.
+	c := &cli{}
+	prim, fb, err := c.routeScout(context.Background(), true)
+	if err != nil {
+		t.Fatalf("routeScout without opencode-go auth: %v", err)
+	}
+	if prim.Canonical() != "opencode/openllms/free" || fb != nil {
+		t.Fatalf("without opencode-go auth: got primary=%s fb=%v, want opencode/openllms/free and nil", prim.Canonical(), fb)
+	}
+
+	// Once OpenCode Go credentials exist in auth.json, routeScout picks
+	// opencode-go as primary AND keeps opencode/openllms/free as fallback.
+	authPath := filepath.Join(dataDir, "opencode", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(authPath, []byte(`{"opencode-go":{"type":"api","key":"oc_test"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !scoutLocalReady(context.Background(), goSpec, true) {
+		t.Fatalf("scoutLocalReady returned false with opencode-go in auth.json")
+	}
+	prim, fb, err = c.routeScout(context.Background(), true)
+	if err != nil {
+		t.Fatalf("routeScout with opencode-go auth: %v", err)
+	}
+	if prim.Canonical() != "opencode/opencode-go/deepseek-v4.1-flash" {
+		t.Fatalf("primary = %s, want opencode/opencode-go/deepseek-v4.1-flash", prim.Canonical())
+	}
+	if fb == nil || fb.Canonical() != "opencode/openllms/free" {
+		t.Fatalf("fallback = %v, want opencode/openllms/free", fb)
+	}
+	_ = e
+}
