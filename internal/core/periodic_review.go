@@ -2487,11 +2487,14 @@ func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, sche
 		in.ReadOnly = true
 		in.TokenReadOnly = false
 	}
-	if strings.EqualFold(in.CLI, "opencode") && (strings.EqualFold(in.Model, opencode.OpenLLMsVerify) ||
-		strings.EqualFold(in.Model, opencode.OpenLLMsReview) ||
-		strings.EqualFold(in.Model, opencode.OpenLLMsCode)) {
-		in.GatewayWeakest = reviewFloorBar
-		in.GatewayPaid = "fallback"
+	if strings.EqualFold(strings.TrimSpace(in.CLI), "opencode") && opencode.IsOpenLLMs(in.Model) {
+		mModel := strings.TrimSpace(in.Model)
+		if strings.EqualFold(mModel, opencode.OpenLLMsVerify) ||
+			strings.EqualFold(mModel, opencode.OpenLLMsReview) ||
+			strings.EqualFold(mModel, opencode.OpenLLMsCode) {
+			in.GatewayWeakest = reviewFloorBar
+		}
+		in.GatewayPaid = "never"
 	}
 	b, err := json.Marshal(in)
 	if err != nil {
@@ -2905,6 +2908,9 @@ func renderVerificationMarkdown(v periodicreview.VerificationReport) string {
 // "periodic_review" or "periodic_verify") instead of conflating calls under
 // "automation" or PR "verify_review".
 func (s *Service) runPeriodicFallbackAI(ctx context.Context, task string, chainTasks []string, system, prompt string, schema map[string]any, out any) (string, error) {
+	if gatewayRoutingOf(ctx) == nil {
+		ctx = withGatewayRouting(ctx, &gatewayRouting{prefix: "wp-" + task, paid: "never"})
+	}
 	var lastErr error
 	for i, ct := range chainTasks {
 		if ctx.Err() != nil {

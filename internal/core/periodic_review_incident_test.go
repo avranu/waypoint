@@ -1047,7 +1047,7 @@ func TestPeriodicReviewVerifyConfinableFallbackWhenClaudeQuotaExhausted(t *testi
 			t.Fatalf("expected confinable opencode JobReview verifier, got %+v", vWork.Job)
 		}
 		vIn := agentJobOf(t, vWork.Job)
-		if vIn.CLI != "opencode" || vIn.Model != opencode.OpenLLMsVerify || !vIn.Confine || !vIn.ReadOnly || vIn.GatewayWeakest != reviewFloorBar || vIn.GatewayPaid != "fallback" {
+		if vIn.CLI != "opencode" || vIn.Model != opencode.OpenLLMsVerify || !vIn.Confine || !vIn.ReadOnly || vIn.GatewayWeakest != reviewFloorBar || vIn.GatewayPaid != "never" {
 			t.Fatalf("unexpected opencode OpenLLMs verifier AgentJob: %+v", vIn)
 		}
 		assertNoUnconfinedVerifyJobs(t, ae)
