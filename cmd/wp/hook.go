@@ -458,6 +458,11 @@ func selfToRun() (string, error) {
 // there. Installing again brings an older install up to date.
 func installClaudeHooks(path string, o hookInstallOpts) (hookInstallResult, error) {
 	res := hookInstallResult{path: path, noPrompts: o.noPrompts}
+	if !o.uninstall && !o.dryRun {
+		if err := lastingInstall(o.exe, path); err != nil {
+			return res, err
+		}
+	}
 	commandsDir := filepath.Join(filepath.Dir(path), "commands")
 	if target, err := filepath.EvalSymlinks(path); err == nil {
 		res.path = target
@@ -658,42 +663,33 @@ func (c *cli) recordHooks(settingsPath string, res hookInstallResult, exe string
 }
 
 // refreshHooks brings hooks that an older wp installed (or that run a wp
-// at another path) up to date, from inside a hook: quietly, at most once a
+// that is gone) up to date, from inside a hook: quietly, at most once a
 // day, keeping --no-prompts, and only in a settings file that has our
-// hooks. It never fails, and does nothing for a temporary build.
+// hooks. It never fails, does nothing for a temporary build, and never
+// moves the hooks off a wp that can still be run.
 func (c *cli) refreshHooks() {
 	defer func() { _ = recover() }()
 	exe := hookExe()
-	if exe == "wp" || throwawayBuild(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
+	path, ok := c.claimHookRefresh(
+		exe,
+		hookSchema,
+		func() string {
+			p, err := claudeSettingsPath()
+			if err != nil {
+				return ""
+			}
+			return p
+		},
+		func(s *State) *hooksInstalled { return s.Hooks },
+		func(s *State) *hooksInstalled {
+			if s.Hooks == nil {
+				s.Hooks = &hooksInstalled{}
+			}
+			return s.Hooks
+		},
+	)
+	if !ok {
 		return
-	}
-	due := func(h *hooksInstalled) bool {
-		stale := h == nil || h.Schema < hookSchema || h.Schema == hookSchema && h.Exe != exe
-		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
-	}
-	if !due(c.state.Hooks) {
-		return
-	}
-	var path string
-	claimed := false
-	_ = c.updateState(func(s *State) {
-		if !due(s.Hooks) {
-			return
-		}
-		if s.Hooks == nil {
-			s.Hooks = &hooksInstalled{}
-		}
-		s.Hooks.Tried = time.Now()
-		path, claimed = s.Hooks.Settings, true
-	})
-	if !claimed {
-		return
-	}
-	if path == "" {
-		var err error
-		if path, err = claudeSettingsPath(); err != nil {
-			return
-		}
 	}
 	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, keepNoPrompts: true, onlyIfInstalled: true})
 	if err != nil || !res.present {

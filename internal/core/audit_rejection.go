@@ -34,6 +34,16 @@ type modelUnknownRefusal struct{ error }
 
 func (e *modelUnknownRefusal) Unwrap() error { return e.error }
 
+// rejectionDisagreementRefusal is the refusal of a rejection an eligible
+// cross-family verifier disagreed with (WP-2829). Disagreement is
+// authoritative — the rejection is refused regardless of the rejecter's
+// strength — told apart from structural unavailability (no eligible verifier
+// configured, or the rejecter's family unknown, which falls back to the
+// strength gate) so prepareAgentRejections can cancel the batch.
+type rejectionDisagreementRefusal struct{ error }
+
+func (e *rejectionDisagreementRefusal) Unwrap() error { return e.error }
+
 // rejectsOwnRound: the actor is the round's own job, or the session the
 // round was started for, rejecting findings of that round's audits. Those
 // are the round's to answer and aren't held to the finder's strength (WP-750).
@@ -557,8 +567,16 @@ type verifiedRejection struct {
 	record         rejectionRecord
 }
 
-func rejectionRefusal(rejecter, finder strength.Model, id, reason string) error {
-	return rejectionRefusalWithVerify(rejecter, finder, id, reason, "")
+// unavailableRejection binds a structural-unavailability note to the exact
+// rejecter and finder observed before the write tx, for the same TOCTOU
+// reason as verifiedRejection (WP-6097.4): the strength fallback is only
+// legitimate for the models prepare actually weighed.
+type unavailableRejection struct {
+	note           string
+	rejecterName   string
+	rejecterEffort string
+	finderName     string
+	barName        string
 }
 
 func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, verifyNote string) error {
@@ -573,7 +591,7 @@ func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, ver
 	if verifyNote != "" {
 		suffix = "; " + verifyNote
 	}
-	refusal := kernel.Forbidden("%s reject %s, found by %s (%s)%s: fix the finding, use a stronger agent, or file a medium/low one (wp audit mark %s confirmed --issue KEY); do not ask a person to run wp audit mark rejected on your behalf", who, id, finder, reason, suffix, id)
+	refusal := kernel.Forbidden("%s reject %s, found by %s (%s)%s: fix the finding, or strengthen the evidence and retry: Waypoint verifies agent rejections outside their own round with an independent cross-family model, so routing the same claim through another agent doesn't change the outcome; or file a medium/low one (wp audit mark %s confirmed --issue KEY); do not ask a person to run wp audit mark rejected on your behalf", who, id, finder, reason, suffix, id)
 	if rejecter.Name == "" {
 		return &modelUnknownRefusal{refusal}
 	}
@@ -581,12 +599,23 @@ func rejectionRefusalWithVerify(rejecter, finder strength.Model, id, reason, ver
 }
 
 // weighRejections holds an agent's rejection of findings to the updated
-// rejection policy (WP:R-569, WP-1825, WP-2564): outside the round's own, it
-// gives evidence and either satisfies strength.CompareWithBar unilaterally or
-// carries a verified cross-family confirmation (verified) bound to the exact
-// rejecter and finder. It returns what to keep with each verdict. It reads on
-// the transaction that writes the verdicts, so what it weighed is what is kept.
-func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef, verified map[findingRef]verifiedRejection) (map[findingRef]rejectionRecord, error) {
+// rejection policy (WP:R-569, WP-1825, WP-2564, WP-2829, WP-6053.1): outside
+// the round's own, it gives evidence and carries a verified cross-family
+// confirmation (verified) bound to the exact rejecter and finder whenever
+// verification could run (a verifier's disagreement, and any runtime
+// verification failure, are refused earlier, in prepareAgentRejections,
+// regardless of strength). Only structural unavailability — no eligible
+// verifier configured (globally or for the finding) or the rejecter's model
+// family unknown, recorded as a structural unavailable entry for the
+// finding bound to the rejecter/finder observed at prepare time
+// (WP-6097.4) — lets the strength gate apply: satisfying
+// strength.CompareWithBar accepts with an at_least record, otherwise the
+// refusal carries the unavailable note. A finding with neither a bound
+// verified record nor a bound structural unavailable entry (binding
+// mismatch, or a sibling linked after prepare) fails closed (WP-6053.3).
+// It returns what to keep with each verdict. It reads on the transaction
+// that writes the verdicts, so what it weighed is what is kept.
+func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef, verified map[findingRef]verifiedRejection, unavailable map[findingRef]unavailableRejection) (map[findingRef]rejectionRecord, error) {
 	out := map[findingRef]rejectionRecord{}
 	var rejecter *strength.Model
 	for _, r := range refs {
@@ -641,16 +670,37 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			rejecter = &m
 		}
 		verdict, reason := strength.CompareWithBar(*rejecter, finder, bar)
-		if verdict == strength.Weaker {
-			if vr, ok := verified[r]; ok &&
-				vr.rejecterName == rejecter.Name &&
-				vr.rejecterEffort == rejecter.Effort &&
-				vr.finderName == finder.Name &&
-				vr.barName == bar.Name {
-				out[r] = vr.record
-				continue
+		if vr, ok := verified[r]; ok &&
+			vr.rejecterName == rejecter.Name &&
+			vr.rejecterEffort == rejecter.Effort &&
+			vr.finderName == finder.Name &&
+			vr.barName == bar.Name {
+			out[r] = vr.record
+			continue
+		}
+		// No bound verified record: only a structural unavailable entry
+		// bound to these exact rejecter/finder models may fall back to the
+		// strength gate (WP-6053.3, WP-6097.4). Absent or binding-mismatched
+		// means verification didn't complete for this finding under the
+		// models weighed here — refuse fail-closed rather than accept
+		// unverified.
+		u, hasU := unavailable[r]
+		boundU := hasU &&
+			u.rejecterName == rejecter.Name &&
+			u.rejecterEffort == rejecter.Effort &&
+			u.finderName == finder.Name &&
+			u.barName == bar.Name
+		if !boundU {
+			// As in verification refusals (WP-6055.3): an AtLeast strength
+			// reason is not why a strong rejecter's rejection is refused here.
+			refusalReason := reason
+			if verdict != strength.Weaker {
+				refusalReason = "independent cross-family verification"
 			}
-			return nil, rejectionRefusal(*rejecter, finder, id, reason)
+			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, refusalReason, "cross-family verification didn't complete for this finding; retry the rejection")
+		}
+		if verdict == strength.Weaker {
+			return nil, rejectionRefusalWithVerify(*rejecter, finder, id, reason, u.note)
 		}
 		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 	}

@@ -1415,6 +1415,9 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	}
 	data := map[string]any{"job": id, "kind": kind, "state": state, "source": source, "source_id": sid}
 	fin := &Event{Kind: EvRunnerJobFinished, UserID: owner, Data: data}
+	if kind == JobAudit && state == "failed" && resultIsGatewayNoModelAtBar(result) {
+		withHint(fin, auditLandingIgnoreHint(true))
+	}
 	if source == "automation_step" && sid != 0 {
 		var pid sql.NullInt64
 		_ = t.QueryRowContext(ctx, `SELECT project_id FROM automation_runs WHERE id = ?`, sid).Scan(&pid)
