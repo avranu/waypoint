@@ -1515,9 +1515,9 @@ func TestAudit6379RegressionsWP2856AndWP2858(t *testing.T) {
 		// or in PublicPR must NOT fail with "already merged" (must not leak existence).
 		bobAg := agentActor(r.bob, "anthropic/claude-code")
 		meReq, _, err := r.s.CreateRequest(r.ctx, bobAg, RequestInput{
-			Kind:  RequestAction,
+			Kind:    RequestAction,
 			Project: "me",
-			Title: "Close PR secret/repo#42",
+			Title:   "Close PR secret/repo#42",
 		})
 		if err != nil {
 			t.Fatalf("personal request leaked hidden PR state: %v", err)
