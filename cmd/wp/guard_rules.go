@@ -1,9 +1,7 @@
 package main
 
 import (
-	"maps"
 	"net/netip"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -47,9 +45,6 @@ func hit(rule, reason string, words ...string) *guardHit {
 type guard struct {
 	site          guardSite
 	dir           string
-	altDirs       []string // alternate possible working dirs after conditional compound groups
-	dirOverflow   bool     // conditional cd branches exceeded maxGuardAltDirs; relative paths fail closed
-	condDepth     int      // nesting depth inside conditional compound groups (if/case/while/for)
 	server        string
 	origin        func() string
 	orig          *string
@@ -64,49 +59,6 @@ type guard struct {
 	argVars       map[string][]string
 	hasArgVars    bool
 	expandSteps   int
-	foundSources  []foundSource // indexed find sources (1-based IDs in guardFoundToken)
-	argFoundID    int           // 1-based foundSource ID for positional params ($@, $1, `for f; do`)
-	pipeFinds     []int         // incoming piped find source IDs for the current command
-	pipeScripts   []stdinScript // incoming stdin heredoc/here-string scripts for the current command
-	subFinds      []int         // find source IDs emitted by c.Subs for the current command
-	subFetched    bool          // a substitution of the current command emitted fetched output
-	foundDepth    int           // recursion guard for nested foundSource resolution
-	evaluating    bool          // inside a script the shell evaluates from text
-	dynamicCmd    bool          // that script has a command word the guard can't read
-}
-
-const maxGuardAltDirs = 8
-
-// appendUniqueDirs appends distinct non-empty directories != exclude up to
-// maxGuardAltDirs. It reports overflow=true if any candidate had to be dropped
-// so callers can fail closed rather than silently losing a branch directory.
-func appendUniqueDirs(dst []string, exclude string, src ...string) ([]string, bool) {
-	overflow := false
-	for _, d := range src {
-		if d == "" || d == exclude || slices.Contains(dst, d) {
-			continue
-		}
-		if len(dst) >= maxGuardAltDirs {
-			overflow = true
-			continue
-		}
-		dst = append(dst, d)
-	}
-	return dst, overflow
-}
-
-func (g *guard) candidateDirs() []string {
-	if len(g.altDirs) == 0 {
-		return []string{g.dir}
-	}
-	out := make([]string, 0, 1+len(g.altDirs))
-	out = append(out, g.dir)
-	for _, d := range g.altDirs {
-		if d != "" && d != g.dir && !slices.Contains(out, d) {
-			out = append(out, d)
-		}
-	}
-	return out
 }
 
 func cloneDirSet(src map[string]bool) map[string]bool {
@@ -114,28 +66,24 @@ func cloneDirSet(src map[string]bool) map[string]bool {
 		return nil
 	}
 	dst := make(map[string]bool, len(src))
-	maps.Copy(dst, src)
-	return dst
-}
-
-func mergeDirSet(dst, src map[string]bool) map[string]bool {
-	if len(src) == 0 {
-		return dst
+	for k, v := range src {
+		dst[k] = v
 	}
-	if dst == nil {
-		dst = make(map[string]bool, len(src))
-	}
-	maps.Copy(dst, src)
 	return dst
 }
 
 func (g *guard) hasInstalledDir(dir string) bool {
-	for d := range g.installedDirs {
-		if within(d, dir) {
+	if dir == "" || len(g.installedDirs) == 0 {
+		return false
+	}
+	for d := dir; ; d = filepath.Dir(d) {
+		if g.installedDirs[d] {
 			return true
 		}
+		if d == filepath.Dir(d) {
+			return false
+		}
 	}
-	return false
 }
 
 func (g *guard) cmdVars() map[string][]string {
@@ -188,7 +136,7 @@ func isLoopbackIP(host string) bool {
 func (g *guard) hostOK(host string) bool {
 	host = strings.ToLower(strings.Trim(host, "[]"))
 	switch {
-	case host == "localhost", host == "0.0.0.0", strings.HasSuffix(host, ".localhost"), isLoopbackIP(host):
+	case host == "localhost", host == "::1", host == "0.0.0.0", strings.HasSuffix(host, ".localhost"), isLoopbackIP(host):
 		return true
 	case host == "":
 		return false
@@ -205,239 +153,16 @@ func (g *guard) bashHit(command string) *guardHit {
 
 const guardMaxDepth = 5
 
-func appendUniqueInts(dst []int, src ...int) []int {
-	for _, v := range src {
-		if v > 0 && !slices.Contains(dst, v) {
-			dst = append(dst, v)
-		}
-	}
-	return dst
-}
-
-// stdinScript is literal script text fed via a heredoc or here-string on fd 0
-// (either on a simple command or on a compound-command trailer).
-type stdinScript struct {
-	text      string
-	expands   bool
-	isHeredoc bool
-	overflow  bool
-}
-
-const maxStdinScripts = 8
-
-func appendUniqueScripts(dst []stdinScript, src ...stdinScript) []stdinScript {
-	for _, s := range src {
-		if (s.text == "" && !s.overflow) || slices.Contains(dst, s) {
-			continue
-		}
-		if len(dst) >= maxStdinScripts {
-			if !dst[len(dst)-1].overflow {
-				dst[len(dst)-1] = stdinScript{overflow: true}
-			}
-			continue
-		}
-		dst = append(dst, s)
-	}
-	return dst
-}
-
-func cmdStdinScripts(c *guardCmd) []stdinScript {
-	var out []stdinScript
-	if c.HasHeredoc && c.Heredoc != "" {
-		out = append(out, stdinScript{text: c.Heredoc, expands: c.HeredocExpands, isHeredoc: true})
-	}
-	if c.RedirIn && len(c.HereStrings) > 0 {
-		for _, hs := range c.HereStrings {
-			if hs != "" {
-				out = appendUniqueScripts(out, stdinScript{text: hs, expands: true, isHeredoc: false})
-			}
-		}
-	}
-	return out
-}
-
-// scriptOutput summarizes tainted stdout emitted by a script or command:
-// whether it may contain downloaded web content, which find sources' paths it
-// may have printed, and any literal stdin scripts it forwarded to stdout.
-type scriptOutput struct {
-	fetched bool
-	finds   []int
-	scripts []stdinScript
-}
-
-func (o *scriptOutput) merge(other scriptOutput) {
-	if other.fetched {
-		o.fetched = true
-	}
-	if len(other.finds) > 0 {
-		o.finds = appendUniqueInts(o.finds, other.finds...)
-	}
-	if len(other.scripts) > 0 {
-		o.scripts = appendUniqueScripts(o.scripts, other.scripts...)
-	}
-}
-
-func hasOwnStdin(c *guardCmd) bool {
-	return c.RedirIn || c.HasHeredoc
-}
-
-// silentBuiltins are builtins that produce no stdout even when given arguments
-// referencing tainted variables.
-var silentBuiltins = map[string]bool{
-	"true": true, "false": true, ":": true,
-	"cd": true, "pushd": true, "popd": true, "export": true, "unset": true,
-	"local": true, "declare": true, "typeset": true, "readonly": true,
-	"shift": true, "test": true, "[": true, "[[": true,
-}
-
-// stdinIgnoringCmds are builtins and utilities that never read standard input
-// and therefore do not forward an incoming pipe or inherited stdin to stdout.
-var stdinIgnoringCmds = map[string]bool{
-	"echo": true, "printf": true, "true": true, "false": true, ":": true,
-	"date": true, "pwd": true, "id": true, "uname": true, "whoami": true,
-	"hostname": true, "basename": true, "dirname": true, "realpath": true,
-	"readlink": true, "seq": true, "mktemp": true, "ls": true,
-	"cd": true, "pushd": true, "popd": true, "export": true, "unset": true,
-	"local": true, "declare": true, "typeset": true, "readonly": true,
-	"shift": true, "test": true, "[": true, "[[": true,
-}
-
-func ignoresStdin(name string) bool { return stdinIgnoringCmds[name] }
-
-// guardFetchMark is a sentinel stored in g.vars when a shell variable may
-// hold downloaded web content (analogous to guardFoundToken for find paths).
-const guardFetchMark = "__wp_fetched__"
-
-func (g *guard) markFetchedVar(name string) {
-	if name == "" {
-		return
-	}
-	vs, ok := g.vars[name]
-	if !ok {
-		g.setVarValues(name, []string{guardFetchMark}, true)
-		return
-	}
-	if !slices.Contains(vs, guardFetchMark) {
-		g.vars[name] = append(slices.Clip(vs), guardFetchMark)
-	}
-}
-
-func extractFoundTokens(s string) []int {
-	if !strings.Contains(s, guardFoundPrefix) {
-		return nil
-	}
-	var ids []int
-	rest := s
-	for {
-		i := strings.Index(rest, guardFoundPrefix)
-		if i < 0 {
-			break
-		}
-		rest = rest[i+len(guardFoundPrefix):]
-		num, after, ok := strings.Cut(rest, "__")
-		if !ok {
-			break
-		}
-		if id, err := strconv.Atoi(num); err == nil && id > 0 {
-			ids = appendUniqueInts(ids, id)
-		}
-		rest = after
-	}
-	return ids
-}
-
-func (g *guard) wordsTaint(words []string) scriptOutput {
-	var out scriptOutput
-	vars := g.cmdVars()
-	if len(vars) == 0 {
-		return out
-	}
-	for _, w := range words {
-		if !strings.Contains(w, "$") {
-			continue
-		}
-		exps, _ := expandShellVars(w, g.site.home, vars, false, &g.expandSteps)
-		for _, exp := range exps {
-			if strings.Contains(exp, guardFetchMark) {
-				out.fetched = true
-			}
-			if ids := extractFoundTokens(exp); len(ids) > 0 {
-				out.finds = appendUniqueInts(out.finds, ids...)
-			}
-		}
-	}
-	return out
-}
-
-func mergeVars(a, b map[string][]string) map[string][]string {
-	if len(a) == 0 {
-		return cloneVars(b)
-	}
-	if len(b) == 0 {
-		return cloneVars(a)
-	}
-	dst := cloneVars(a)
-	for k, vs := range b {
-		cur, exists := dst[k]
-		if !exists {
-			if len(dst) >= maxGuardVars {
-				continue
-			}
-			cp := make([]string, len(vs))
-			copy(cp, vs)
-			dst[k] = cp
-			continue
-		}
-		for _, v := range vs {
-			if slices.Contains(cur, v) {
-				continue
-			}
-			isSentinel := v == guardUnknownVal || v == guardFetchMark || strings.HasPrefix(v, guardFoundPrefix)
-			if !isSentinel && len(cur) >= maxGuardVarValues {
-				continue
-			}
-			cur = append(cur, v)
-		}
-		dst[k] = cur
-	}
-	return dst
-}
-
 // script checks a list of simple commands.
 func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
-	h, _ := g.scriptOut(cmds, depth, false, nil, nil)
-	return h
-}
-
-// scriptOut checks cmds with optional incoming stdin fetch/find/script state
-// and returns any guard hit along with the tainted stdout summary.
-func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
 	if depth > guardMaxDepth {
-		return hit(ruleGuard, "shell nesting too deep for the guard to read", "…"), scriptOutput{}
+		return hit(ruleGuard, "command nesting too deep for the guard to read")
 	}
-	// Never inherit a caller's per-command argVars snapshot into a nested
-	// script (such as `eval` executing parsed commands in the current shell).
-	outerArgVars, outerHasArgVars := g.argVars, g.hasArgVars
-	g.argVars, g.hasArgVars = nil, false
-	defer func() {
-		g.argVars, g.hasArgVars = outerArgVars, outerHasArgVars
-	}()
 	type groupFrame struct {
-		group         *guardGroup
-		isolated      bool
-		conditional   bool
-		dir           string
-		lost          bool
-		altDirs       []string
-		dirOverflow   bool
-		installedDirs map[string]bool
-		vars          map[string][]string
-		inFetched     bool
-		outFetched    bool
-		inFinds       []int
-		outFinds      []int
-		inScripts     []stdinScript
-		outScripts    []stdinScript
+		group *guardGroup
+		dir   string
+		lost  bool
+		vars  map[string][]string
 	}
 	var stack []groupFrame
 	inGroup := func(cur, anc *guardGroup) bool {
@@ -448,321 +173,74 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		}
 		return false
 	}
-	fetch := false
-	var pipeFinds []int
-	var pipeScripts []stdinScript
-	var allOut scriptOutput
-	var checkedSubs map[int]bool
-	leaveGroups := func(target *guardGroup) (leftFetch bool, leftFinds []int, leftScripts []stdinScript) {
+	syncGroup := func(target *guardGroup) {
 		for len(stack) > 0 && !inGroup(target, stack[len(stack)-1].group) {
 			f := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			if f.conditional {
-				g.condDepth--
-			}
-			switch {
-			case f.isolated:
-				// Subshell, piped, detached, or function-definition groups
-				// cannot mutate the outer shell's dir or variables. A normal
-				// `( ... )` subshell's lockfile install still changes the
-				// filesystem, so installedDirs carries out for it (WP-2689).
-				g.dir, g.lost, g.altDirs, g.dirOverflow, g.vars = f.dir, f.lost, f.altDirs, f.dirOverflow, f.vars
-				if f.group.Subshell && !f.group.Detached && !f.group.Func {
-					g.installedDirs = mergeDirSet(f.installedDirs, g.installedDirs)
-				} else {
-					g.installedDirs = f.installedDirs
-				}
-			case f.conditional:
-				// Conditional/loop bodies (if, while, for, case) may or may
-				// not execute and may contain multiple branches: keep the
-				// outer dir primary while unioning every reached directory
-				// (setting dirOverflow if capped) and preserving lost state,
-				// union vars so neither path hides the other, and do not
-				// trust conditional installs.
-				innerDirs := g.candidateDirs()
-				innerLost, innerOverflow := g.lost, g.dirOverflow
-				g.dir, g.altDirs = f.dir, f.altDirs
-				var over bool
-				g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, innerDirs...)
-				g.lost = f.lost || innerLost
-				g.dirOverflow = f.dirOverflow || innerOverflow || over
-				g.vars = mergeVars(f.vars, g.vars)
-				g.installedDirs = f.installedDirs
-			}
-			// Any fetch, find, or script output inside a compound command writes
-			// to the group's stdout, so `{ curl URL; true; } | sh` still pipes it.
-			if f.outFetched {
-				fetch = true
-				leftFetch = true
-				allOut.fetched = true
-				if len(stack) > 0 {
-					stack[len(stack)-1].outFetched = true
-				}
-			}
-			if len(f.outFinds) > 0 {
-				pipeFinds = appendUniqueInts(pipeFinds, f.outFinds...)
-				leftFinds = appendUniqueInts(leftFinds, f.outFinds...)
-				allOut.finds = appendUniqueInts(allOut.finds, f.outFinds...)
-				if len(stack) > 0 {
-					stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, f.outFinds...)
-				}
-			}
-			if len(f.outScripts) > 0 {
-				pipeScripts = appendUniqueScripts(pipeScripts, f.outScripts...)
-				leftScripts = appendUniqueScripts(leftScripts, f.outScripts...)
-				allOut.scripts = appendUniqueScripts(allOut.scripts, f.outScripts...)
-				if len(stack) > 0 {
-					stack[len(stack)-1].outScripts = appendUniqueScripts(stack[len(stack)-1].outScripts, f.outScripts...)
-				}
-			}
+			// A ( ... ) subshell isolates dir and vars, but a lockfile install
+			// inside it persists on disk, so installedDirs carries out (WP-2689).
+			g.dir, g.lost, g.vars = f.dir, f.lost, f.vars
 		}
-		return leftFetch, leftFinds, leftScripts
-	}
-	defer func() { _, _, _ = leaveGroups(nil) }()
-
-	var pipeInstalledDirs map[string]bool
-	for i, c := range cmds {
-		// Leave finished groups before applying the `;`/`||`/`&&`/`|` boundary,
-		// and enter new groups after it so `;`/`||` resets installedDirs before
-		// the new group's frame snapshots it (preventing stale resurrection).
-		leftFetch, leftFinds, leftScripts := leaveGroups(c.Group)
 		var top *guardGroup
 		if len(stack) > 0 {
 			top = stack[len(stack)-1].group
 		}
-		var toPush []*guardGroup
-		if c.Group != top {
-			for p := c.Group; p != nil && p != top; p = p.Parent {
-				toPush = append(toPush, p)
-			}
+		if target == top {
+			return
 		}
-		// If the outermost newly-entered group has PipeIn, the pipe feeds the
-		// whole group even if a leading (( )) cleared c.PipeIn on this command.
-		enteredByPipe := c.PipeIn || (len(toPush) > 0 && toPush[len(toPush)-1].PipeIn)
-		var incomingFetch bool
-		var incomingFinds []int
-		var incomingScripts []stdinScript
-		if enteredByPipe {
-			incomingFetch = fetch
-			incomingFinds = append([]int(nil), pipeFinds...)
-			incomingScripts = append([]stdinScript(nil), pipeScripts...)
+		var push []*guardGroup
+		for p := target; p != nil && p != top; p = p.Parent {
+			push = append(push, p)
 		}
+		for j := len(push) - 1; j >= 0; j-- {
+			stack = append(stack, groupFrame{
+				group: push[j],
+				dir:   g.dir,
+				lost:  g.lost,
+				vars:  cloneVars(g.vars),
+			})
+		}
+	}
+	defer syncGroup(nil)
+
+	fetch := false
+	var pipeInstalledDirs map[string]bool
+	for i, c := range cmds {
+		syncGroup(c.Group)
 		first := i == 0
 		if !c.PipeIn {
 			fetch = false
-			pipeFinds = nil
-			pipeScripts = nil
 			if c.AndIn && len(pipeInstalledDirs) > 0 {
-				g.installedDirs = mergeDirSet(g.installedDirs, pipeInstalledDirs)
+				g.installedDirs = pipeInstalledDirs
 			} else if !c.AndIn && (!g.inherit || !first) {
 				g.installedDirs = nil
 			}
 			pipeInstalledDirs = nil
 		} else {
 			if len(g.installedDirs) > 0 {
-				pipeInstalledDirs = mergeDirSet(pipeInstalledDirs, g.installedDirs)
+				pipeInstalledDirs = g.installedDirs
 			}
 			g.installedDirs = nil
 		}
-		for j := len(toPush) - 1; j >= 0; j-- {
-			grp := toPush[j]
-			// Exact POSIX fd-0 inheritance for compound groups: a trailing
-			// redirect overrides; otherwise PipeIn takes the pipe; otherwise
-			// inherit from the enclosing group or script.
-			var grpInFetch bool
-			var grpInFinds []int
-			var grpInScripts []stdinScript
-			switch {
-			case grp.PipeIn:
-				grpInFetch = incomingFetch
-				grpInFinds = appendUniqueInts(nil, incomingFinds...)
-				grpInScripts = appendUniqueScripts(nil, incomingScripts...)
-			case len(stack) > 0:
-				parent := stack[len(stack)-1]
-				grpInFetch = parent.inFetched
-				grpInFinds = appendUniqueInts(nil, parent.inFinds...)
-				grpInScripts = appendUniqueScripts(nil, parent.inScripts...)
-			default:
-				grpInFetch = inFetch
-				grpInFinds = appendUniqueInts(nil, inFinds...)
-				grpInScripts = appendUniqueScripts(nil, inScripts...)
-			}
-			// Check for a trailing input redirect, heredoc, or here-string on
-			// this compound command (e.g. `while read -r f; do ...; done < <(find ...)`,
-			// `{ sh; } < <(curl ...)`, `{ sh; } <<EOF`, `{ sh; } <<< '...'`).
-			k := i + 1
-			for k < len(cmds) && inGroup(cmds[k].Group, grp) {
-				k++
-			}
-			if k < len(cmds) && !checkedSubs[k] && len(cmds[k].Words) == 0 && cmds[k].Group == grp.Parent &&
-				hasOwnStdin(cmds[k]) {
-				if checkedSubs == nil {
-					checkedSubs = map[int]bool{}
-				}
-				checkedSubs[k] = true
-				grpInFetch = false
-				grpInFinds = nil
-				grpInScripts = cmdStdinScripts(cmds[k])
-				for idx, sub := range cmds[k].Subs {
-					if cmds[k].SubKind(idx) == subOut {
-						continue
-					}
-					h, out := g.childOut(sub, depth+1)
-					if h != nil {
-						return h, scriptOutput{}
-					}
-					if out.fetched {
-						grpInFetch = true
-					}
-					grpInFinds = appendUniqueInts(grpInFinds, out.finds...)
-					grpInScripts = appendUniqueScripts(grpInScripts, out.scripts...)
-				}
-				hsTaint := g.wordsTaint(cmds[k].HereStrings)
-				if cmds[k].HeredocExpands && cmds[k].Heredoc != "" {
-					hsTaint.merge(g.wordsTaint([]string{cmds[k].Heredoc}))
-				}
-				if hsTaint.fetched {
-					grpInFetch = true
-				}
-				grpInFinds = appendUniqueInts(grpInFinds, hsTaint.finds...)
-			}
-			frame := groupFrame{
-				group:       grp,
-				isolated:    grp.Subshell || grp.PipeIn || grp.PipeOut || grp.Detached || grp.Func,
-				conditional: grp.Conditional,
-				inFetched:   grpInFetch,
-				inFinds:     grpInFinds,
-				inScripts:   grpInScripts,
-			}
-			if frame.isolated || frame.conditional {
-				frame.dir, frame.lost = g.dir, g.lost
-				frame.altDirs = append([]string(nil), g.altDirs...)
-				frame.dirOverflow = g.dirOverflow
-				frame.installedDirs = cloneDirSet(g.installedDirs)
-				frame.vars = cloneVars(g.vars)
-			}
-			if frame.conditional {
-				g.condDepth++
-			}
-			stack = append(stack, frame)
-		}
-		// Exact POSIX fd-0 inheritance for this simple command: own stdin
-		// redirect/heredoc overrides; else incoming pipe directly into this
-		// command (not into a newly-entered enclosing group, whose frame
-		// already accounted for the pipe and any trailing group redirect);
-		// else enclosing group or script stdin.
-		ownStdin := hasOwnStdin(c)
-		var inheritedFetch bool
-		var inheritedFinds []int
-		var inheritedScripts []stdinScript
-		switch {
-		case c.PipeIn && len(toPush) == 0:
-			inheritedFetch = fetch
-			inheritedFinds = appendUniqueInts(nil, pipeFinds...)
-			inheritedScripts = appendUniqueScripts(nil, pipeScripts...)
-		case len(stack) > 0:
-			inheritedFetch = stack[len(stack)-1].inFetched
-			inheritedFinds = appendUniqueInts(nil, stack[len(stack)-1].inFinds...)
-			inheritedScripts = appendUniqueScripts(nil, stack[len(stack)-1].inScripts...)
-		default:
-			inheritedFetch = inFetch
-			inheritedFinds = appendUniqueInts(nil, inFinds...)
-			inheritedScripts = appendUniqueScripts(nil, inScripts...)
-		}
-		var baseInFetch bool
-		var baseInFinds []int
-		var baseInScripts []stdinScript
-		if !ownStdin {
-			baseInFetch = inheritedFetch
-			baseInFinds = inheritedFinds
-			baseInScripts = inheritedScripts
-		}
-		var subFetched, heredocFetched bool
-		var subFinds, heredocFinds []int
-		var subScripts []stdinScript
-		if !checkedSubs[i] {
-			for idx, sub := range c.Subs {
-				kind := c.SubKind(idx)
-				if kind == subOut {
-					continue
-				}
-				subInFetch, subInFinds, subInScripts := baseInFetch, baseInFinds, baseInScripts
-				if kind == subHeredoc {
-					subInFetch, subInFinds, subInScripts = inheritedFetch, inheritedFinds, inheritedScripts
-				}
-				h, out := g.childIn(sub, depth+1, subInFetch, subInFinds, subInScripts)
-				if h != nil {
-					return h, scriptOutput{}
-				}
-				if kind == subHeredoc {
-					if out.fetched {
-						heredocFetched = true
-					}
-					heredocFinds = appendUniqueInts(heredocFinds, out.finds...)
-				} else {
-					if out.fetched {
-						subFetched = true
-					}
-					subFinds = appendUniqueInts(subFinds, out.finds...)
-					subScripts = appendUniqueScripts(subScripts, out.scripts...)
-				}
+		for _, sub := range c.Subs {
+			if h := g.child(sub, depth+1); h != nil {
+				return h
 			}
 		}
-		// Tainted variables referenced in here-strings (<<< "$S") or expanding
-		// heredocs (<<EOF\n$S\nEOF) also feed stdin.
-		stdinVarTaint := g.wordsTaint(c.HereStrings)
-		if c.HeredocExpands && c.Heredoc != "" {
-			stdinVarTaint.merge(g.wordsTaint([]string{c.Heredoc}))
-		}
-		// A redirect or expanding heredoc may feed stdin a download:
-		// sh < <(curl …), sh <<< "$(curl …)", sh <<< "$S", sh <<EOF\n$(curl …)\nEOF.
-		stdinFetch := (c.RedirIn && subFetched) || heredocFetched || stdinVarTaint.fetched
-		activeFetch := baseInFetch || stdinFetch
-		allSubFinds := appendUniqueInts(append([]int(nil), subFinds...), heredocFinds...)
-		allSubFinds = appendUniqueInts(allSubFinds, stdinVarTaint.finds...)
-		activeFinds := append([]int(nil), baseInFinds...)
-		if c.RedirIn && len(subFinds) > 0 {
-			activeFinds = appendUniqueInts(activeFinds, subFinds...)
-		}
-		if len(heredocFinds) > 0 {
-			activeFinds = appendUniqueInts(activeFinds, heredocFinds...)
-		}
-		if len(stdinVarTaint.finds) > 0 {
-			activeFinds = appendUniqueInts(activeFinds, stdinVarTaint.finds...)
-		}
-		activeScripts := appendUniqueScripts(nil, baseInScripts...)
-		if ownStdin {
-			activeScripts = appendUniqueScripts(activeScripts, cmdStdinScripts(c)...)
-			if c.RedirIn && len(subScripts) > 0 {
-				activeScripts = appendUniqueScripts(activeScripts, subScripts...)
-			}
-		}
-		// xargs -a <(find …) reads paths from its argument file.
-		if len(subFinds) > 0 && slices.ContainsFunc(c.Words, func(w string) bool { return path.Base(w) == "xargs" }) {
-			activeFinds = appendUniqueInts(activeFinds, subFinds...)
-		}
-		// Standalone piped or detached commands run in their own subshell and
-		// cannot mutate the enclosing shell's variables. Piped compound groups
-		// are already scoped by frame.isolated so assignments inside them stay
-		// visible within the group and are restored when the group closes.
-		inSubshell := c.Detached || (c.PipeIn && len(toPush) == 0) ||
-			(i+1 < len(cmds) && cmds[i+1].PipeIn && (c.Group == nil || inGroup(cmds[i+1].Group, c.Group)))
-		prevSubFinds, prevSubFetched := g.subFinds, g.subFetched
-		g.subFinds = allSubFinds
-		g.subFetched = subFetched || heredocFetched
+		// Subshell commands (pipelines or background &) cannot mutate the
+		// outer shell's variables.
+		inSubshell := c.Detached || c.PipeIn || (i+1 < len(cmds) && cmds[i+1].PipeIn)
 		// Pure shell assignments (including NAME+=val) apply after evaluating
 		// redirects on the same command, and union with prior values so
 		// conditional/branch overwrites never hide an earlier target (WP-2182).
 		if len(c.Words) > 0 && allShellAssigns(c.Words) {
 			if h := g.writes(c, "", nil); h != nil {
-				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-				return h, scriptOutput{}
+				return h
 			}
 			for _, w := range c.Words {
 				if isAssignment(w) {
 					if h := g.keep(g.assignHit(w)); h != nil {
-						g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-						return h, scriptOutput{}
+						return h
 					}
 				}
 			}
@@ -770,48 +248,24 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				g.recordAssigns(c.Words, true)
 			}
 			if h := g.writes(c, "", nil); h != nil {
-				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-				return h, scriptOutput{}
+				return h
 			}
-			for idx, sub := range c.Subs {
-				if c.SubKind(idx) != subOut {
-					continue
-				}
-				if h, _ := g.childIn(sub, depth+1, subFetched || heredocFetched, allSubFinds, nil); h != nil {
-					g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-					return h, scriptOutput{}
-				}
-			}
-			fetch = false
-			pipeFinds = nil
-			pipeScripts = nil
-			g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 			continue
 		}
-		dirBefore, lostBefore, dirOverflowBefore := g.dir, g.lost, g.dirOverflow
-		altDirsBefore := append([]string(nil), g.altDirs...)
+		dirBefore, lostBefore := g.dir, g.lost
 		rest, restOpen, assigns, extraScripts, inChild, h := g.unwrap(c.Words, c.Open)
 		if h != nil {
-			g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-			return h, scriptOutput{}
+			return h
 		}
 		var name string
 		var args []string
 		if len(rest) > 0 {
 			name, args = path.Base(rest[0]), rest[1:]
 		}
-		// Capture variable-carried taint on the command name and arguments
-		// using outer variables before prefix assignments take effect.
-		var nameTaint, argTaint scriptOutput
-		if len(rest) > 0 {
-			nameTaint = g.wordsTaint(rest[:1])
-			argTaint = g.wordsTaint(args)
-		}
 		if isFetcher(name) {
 			for _, w := range assigns {
 				if h := fetchHomeHit(w); h != nil {
-					g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-					return h, scriptOutput{}
+					return h
 				}
 			}
 		}
@@ -822,35 +276,20 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		// D=/etc inside the child shell).
 		if len(assigns) > 0 {
 			if h := g.writes(c, name, args); h != nil {
-				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-				return h, scriptOutput{}
+				return h
 			}
 		}
 		var savedVars map[string][]string
-		prevArgVars, prevHasArgVars := g.argVars, g.hasArgVars
+		var savedArgVars map[string][]string
+		savedHasArgVars := g.hasArgVars
 		scopedAssigns := len(rest) > 0 && len(assigns) > 0
-		evalScoped := scopedAssigns && name == "eval"
 		if scopedAssigns {
 			savedVars = cloneVars(g.vars)
-			if evalScoped {
-				// eval runs in the current shell: double-quoted args expand
-				// with outer vars while single-quoted args see the prefix
-				// assignments, so union both sets and keep eval's mutations.
-				g.recordAssigns(assigns, true)
-			} else {
-				g.argVars, g.hasArgVars = savedVars, true
-				g.recordAssigns(assigns, false)
-			}
+			savedArgVars = g.argVars
+			g.argVars, g.hasArgVars = savedVars, true
+			g.recordAssigns(assigns, false)
 		} else if len(rest) == 0 && len(assigns) > 0 && !inSubshell {
 			g.recordAssigns(assigns, true)
-		}
-		if scopedAssigns {
-			if h = g.keep(g.gitConfigEnvHit()); h != nil {
-				g.vars = savedVars
-				g.argVars, g.hasArgVars = prevArgVars, prevHasArgVars
-				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-				return h, scriptOutput{}
-			}
 		}
 		prev := g.open
 		if len(args) > 0 && len(restOpen) == len(rest) {
@@ -859,161 +298,44 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 			g.open = nil
 		}
 		prevPipeFetch := g.pipeFetch
-		prevPipeFinds := g.pipeFinds
-		prevPipeScripts := g.pipeScripts
-		g.pipeFetch = activeFetch
-		g.pipeFinds = activeFinds
-		g.pipeScripts = activeScripts
-		var simpleOut scriptOutput
-		ranBody := false
+		g.pipeFetch = fetch && c.PipeIn
 		for _, sh := range extraScripts {
-			var shOut scriptOutput
-			h, shOut = g.wpShellHit("wp", sh, depth)
-			simpleOut.merge(shOut)
-			if h != nil {
+			if h = g.wpShellHit(c, "wp", sh, depth); h != nil {
 				break
 			}
 		}
 		if h == nil {
-			var out scriptOutput
-			h, out, ranBody = g.simple(c, name, args, depth)
-			simpleOut.merge(out)
+			h = g.simple(c, name, args, depth)
 		}
 		g.pipeFetch = prevPipeFetch
-		g.pipeFinds = prevPipeFinds
-		g.pipeScripts = prevPipeScripts
 		g.open = prev
-		g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
-		if inChild || inSubshell {
-			g.dir, g.lost, g.altDirs, g.dirOverflow = dirBefore, lostBefore, altDirsBefore, dirOverflowBefore
+		if inChild {
+			g.dir, g.lost = dirBefore, lostBefore
 		}
 		if scopedAssigns {
-			if !evalScoped || inChild || inSubshell {
-				g.vars = savedVars
-			}
-			g.argVars, g.hasArgVars = prevArgVars, prevHasArgVars
+			g.vars = savedVars
+			g.argVars, g.hasArgVars = savedArgVars, savedHasArgVars
 		}
-		// After the restore: builtins like `IFS= read -r D` and `printf -v B`
-		// mutate outer shell variables without a tracked `NAME=val` assignment.
+		// After the restore: IFS= read -r D and other dynamic writers still overwrite outer vars.
 		if !inChild && !inSubshell {
-			readFinds := activeFinds
-			readFetched := activeFetch
-			if ownStdin {
-				readFinds = allSubFinds
-				readFetched = stdinFetch
-			}
-			g.recordVarMutations(name, args, readFinds, readFetched, argTaint, subFetched || heredocFetched, allSubFinds)
-		}
-		// After the restores: this runs the whole command again, wrappers and
-		// prefix assignments included, with the command word filled in.
-		if h == nil {
-			var out scriptOutput
-			h, out = g.evaluatedCmd(c, rest, depth, inSubshell, activeFetch, activeFinds, activeScripts)
-			simpleOut.merge(out)
+			g.recordDynamicVarAssign(name, args)
 		}
 		if h != nil {
-			return h, scriptOutput{}
+			return h
 		}
 		if g.expandSteps > maxGuardTotalSteps {
-			return hit(ruleGuard, "too much shell expansion for the guard to read", name), scriptOutput{}
+			return hit(ruleGuard, "too much shell expansion for the guard to read", name)
 		}
-		if (strings.Contains(name, subPlaceholder) && (subFetched || heredocFetched)) || nameTaint.fetched {
-			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name)); h != nil {
-				return h, scriptOutput{}
-			}
-		}
-		if activeFetch && readsStdinAsCode(name, args) {
-			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
-				return h, scriptOutput{}
-			}
-		}
-		// The roots last the whole pipeline (and any piped compound group):
-		// a command between find and xargs may hand the paths on. Checked
-		// before this command's own roots join.
-		if len(activeFinds) > 0 && usesXargs(c.Words, name) {
-			for _, id := range activeFinds {
-				if h := g.onFound(xargsWords(c.Words, rest, id), nil, id, depth+1); h != nil {
-					return h, scriptOutput{}
-				}
-			}
-		}
-		// Compute what this command's stdout may carry: fetched content, find
-		// paths, and/or forwarded stdin scripts. Trailing redirects after a
-		// closed compound group (empty Words, e.g. `{ curl …; } > >(sh)`)
-		// carry what the group emitted.
-		var cmdOut scriptOutput
-		if len(c.Words) == 0 {
-			if checkedSubs[i] {
-				cmdOut.fetched = leftFetch
-				cmdOut.finds = append([]int(nil), leftFinds...)
-				cmdOut.scripts = append([]stdinScript(nil), leftScripts...)
-			} else {
-				cmdOut.fetched = leftFetch || subFetched || heredocFetched || stdinVarTaint.fetched
-				cmdOut.finds = appendUniqueInts(append([]int(nil), leftFinds...), allSubFinds...)
-				cmdOut.scripts = appendUniqueScripts(append([]stdinScript(nil), leftScripts...), activeScripts...)
-			}
-		} else {
-			readsPipe := !ranBody && (usesXargs(c.Words, name) || !ignoresStdin(name))
-			cmdOut.fetched = isFetcher(name) || simpleOut.fetched || subFetched || heredocFetched || (activeFetch && readsPipe)
-			cmdOut.merge(simpleOut)
-			if !ranBody && !silentBuiltins[name] {
-				cmdOut.merge(argTaint)
-			}
-			if len(allSubFinds) > 0 {
-				cmdOut.finds = appendUniqueInts(cmdOut.finds, allSubFinds...)
-			}
-			if len(activeFinds) > 0 && readsPipe {
-				cmdOut.finds = appendUniqueInts(cmdOut.finds, activeFinds...)
-			}
-			if len(activeScripts) > 0 && readsPipe {
-				cmdOut.scripts = appendUniqueScripts(cmdOut.scripts, activeScripts...)
-			}
-			if name == "find" {
-				roots, exprIdx := findRoots(args)
-				if id := g.addFoundSource(roots, findHasFilter(args, exprIdx)); id > 0 {
-					cmdOut.finds = appendUniqueInts(cmdOut.finds, id)
-				}
-			}
-		}
-		// Output process substitutions `>(cmd)` receive this command's output
-		// on their stdin (e.g. `curl … | tee >(sh)`, `curl … > >(sh)`).
-		for idx, sub := range c.Subs {
-			if c.SubKind(idx) != subOut {
-				continue
-			}
-			if h, _ := g.childIn(sub, depth+1, cmdOut.fetched, cmdOut.finds, cmdOut.scripts); h != nil {
-				return h, scriptOutput{}
-			}
-		}
-		if cmdOut.fetched {
+		switch {
+		case isFetcher(name):
 			fetch = true
-			allOut.fetched = true
-			if len(stack) > 0 {
-				stack[len(stack)-1].outFetched = true
+		case fetch && c.PipeIn && readsStdinAsCode(name, args):
+			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
+				return h
 			}
-		} else {
-			fetch = false
-		}
-		if len(cmdOut.finds) > 0 {
-			pipeFinds = append([]int(nil), cmdOut.finds...)
-			allOut.finds = appendUniqueInts(allOut.finds, cmdOut.finds...)
-			if len(stack) > 0 {
-				stack[len(stack)-1].outFinds = appendUniqueInts(stack[len(stack)-1].outFinds, cmdOut.finds...)
-			}
-		} else {
-			pipeFinds = nil
-		}
-		if len(cmdOut.scripts) > 0 {
-			pipeScripts = append([]stdinScript(nil), cmdOut.scripts...)
-			allOut.scripts = appendUniqueScripts(allOut.scripts, cmdOut.scripts...)
-			if len(stack) > 0 {
-				stack[len(stack)-1].outScripts = appendUniqueScripts(stack[len(stack)-1].outScripts, cmdOut.scripts...)
-			}
-		} else {
-			pipeScripts = nil
 		}
 	}
-	return nil, allOut
+	return nil
 }
 
 func cloneVars(src map[string][]string) map[string][]string {
@@ -1032,40 +354,20 @@ func cloneVars(src map[string][]string) map[string][]string {
 // child checks commands a child shell runs ($( ), bash -c, a heredoc
 // script, find -exec): its cd, variables and installs don't carry back to this one.
 func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
-	h, _ := g.childIn(cmds, depth, false, nil, nil)
-	return h
-}
-
-func (g *guard) childOut(cmds []*guardCmd, depth int) (*guardHit, scriptOutput) {
-	return g.childIn(cmds, depth, false, nil, nil)
-}
-
-func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
-	dir, lost, dirOverflow, condDepth := g.dir, g.lost, g.dirOverflow, g.condDepth
-	altDirs := append([]string(nil), g.altDirs...)
+	dir, lost := g.dir, g.lost
 	installedDirs := cloneDirSet(g.installedDirs)
 	inherit, pipeFetch := g.inherit, g.pipeFetch
-	pipeFinds, pipeScripts, subFinds, subFetched := g.pipeFinds, g.pipeScripts, g.subFinds, g.subFetched
 	savedVars := cloneVars(g.vars)
-	argVars, hasArgVars := g.argVars, g.hasArgVars
-	g.altDirs = append([]string(nil), g.altDirs...)
-	g.condDepth = 0
-	g.installedDirs = cloneDirSet(g.installedDirs)
+	savedArgVars, savedHasArgVars := g.argVars, g.hasArgVars
 	g.inherit = true
 	g.pipeFetch = false
-	g.pipeFinds = nil
-	g.pipeScripts = nil
-	g.subFinds = nil
-	g.subFetched = false
 	g.argVars, g.hasArgVars = nil, false
 	defer func() {
-		g.dir, g.lost, g.altDirs, g.dirOverflow, g.condDepth = dir, lost, altDirs, dirOverflow, condDepth
-		g.installedDirs, g.inherit, g.pipeFetch = installedDirs, inherit, pipeFetch
-		g.pipeFinds, g.pipeScripts, g.subFinds, g.subFetched = pipeFinds, pipeScripts, subFinds, subFetched
+		g.dir, g.lost, g.installedDirs, g.inherit, g.pipeFetch = dir, lost, installedDirs, inherit, pipeFetch
 		g.vars = savedVars
-		g.argVars, g.hasArgVars = argVars, hasArgVars
+		g.argVars, g.hasArgVars = savedArgVars, savedHasArgVars
 	}()
-	return g.scriptOut(cmds, depth, inFetch, inFinds, inScripts)
+	return g.script(cmds, depth)
 }
 
 func (g *guard) expandPaths(raw string, stripUnknown bool) []string {
@@ -1073,14 +375,13 @@ func (g *guard) expandPaths(raw string, stripUnknown bool) []string {
 	return exps
 }
 
-func (g *guard) resolveAll(dir, raw string) []string {
-	var out []string
+func (g *guard) resolve(dir, raw string) string {
 	for _, exp := range g.expandPaths(raw, false) {
-		if p := g.site.resolve(dir, exp); p != "" && !slices.Contains(out, p) {
-			out = append(out, p)
+		if p := g.site.resolve(dir, exp); p != "" {
+			return p
 		}
 	}
-	return out
+	return ""
 }
 
 func allShellAssigns(words []string) bool {
@@ -1144,24 +445,6 @@ func (g *guard) markUnknown(name string) {
 	}
 }
 
-// markFoundVar records that name may hold a path emitted by find source id.
-// Added even to a full value list so it can never be evicted by prior dummy
-// assignments.
-func (g *guard) markFoundVar(name string, id int) {
-	if name == "" || id <= 0 {
-		return
-	}
-	tok := guardFoundToken(id)
-	vs, ok := g.vars[name]
-	if !ok {
-		g.setVarValues(name, []string{tok}, true)
-		return
-	}
-	if !slices.Contains(vs, tok) {
-		g.vars[name] = append(slices.Clip(vs), tok)
-	}
-}
-
 func (g *guard) recordAssigns(assigns []string, merge bool) {
 	for _, w := range assigns {
 		name, val, ok := strings.Cut(w, "=")
@@ -1178,18 +461,8 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 		}
 		exps, fit := expandShellVars(val, g.site.home, g.vars, false, &g.expandSteps)
 		unknown := !fit
-		fetched := strings.Contains(val, subPlaceholder) && g.subFetched
-		var foundIDs []int
 		var resolved []string
 		for _, exp := range exps {
-			if strings.Contains(exp, guardFetchMark) {
-				fetched = true
-				unknown = true
-				continue
-			}
-			if ids := extractFoundTokens(exp); len(ids) > 0 {
-				foundIDs = appendUniqueInts(foundIDs, ids...)
-			}
 			if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) || len(exp) > maxGuardVarVal {
 				unknown = true
 				continue
@@ -1200,11 +473,6 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 					prev = []string{""}
 				}
 				for _, p := range prev {
-					if p == guardFetchMark {
-						fetched = true
-						unknown = true
-						continue
-					}
 					if p != guardUnknownVal && len(p)+len(exp) <= maxGuardVarVal {
 						resolved = append(resolved, p+exp)
 					} else {
@@ -1219,24 +487,13 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 		if unknown {
 			g.markUnknown(name)
 		}
-		if fetched {
-			g.markFetchedVar(name)
-		}
-		for _, id := range foundIDs {
-			g.markFoundVar(name, id)
-		}
-		if strings.Contains(val, subPlaceholder) {
-			for _, id := range g.subFinds {
-				g.markFoundVar(name, id)
-			}
-		}
 	}
 }
 
 var (
 	fetchers      = map[string]bool{"curl": true, "wget": true, "fetch": true, "aria2c": true, "http": true, "https": true, "xh": true, "lwp-request": true, "lwp-download": true}
+	codeRunners   = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true, "eval": true, "source": true, ".": true, "node": true, "perl": true, "ruby": true, "php": true}
 	shellNames    = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true}
-	awkNames      = map[string]bool{"awk": true, "gawk": true, "mawk": true, "nawk": true}
 	rePython      = lazyre.New(`^python[0-9.]*$`)
 	rePip         = lazyre.New(`^pip[0-9.]*$`)
 	reAssign      = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*=`)
@@ -1248,238 +505,67 @@ var (
 
 func isFetcher(name string) bool { return fetchers[name] }
 
-// isStdinPath reports whether p names standard input.
-func isStdinPath(p string) bool {
-	if p == "-" {
-		return true
-	}
-	switch path.Clean(p) {
-	case "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "/proc/thread-self/fd/0":
-		return true
+// hasFetcher: a command of cmds, or of the substitutions in them, downloads.
+func (g *guard) hasFetcher(cmds []*guardCmd) bool {
+	for _, c := range cmds {
+		rest, _, _, _, _, _ := g.unwrap(c.Words, c.Open)
+		if len(rest) > 0 && isFetcher(path.Base(rest[0])) {
+			return true
+		}
+		for _, sub := range c.Subs {
+			if g.hasFetcher(sub) {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-// shellFlagScan parses shell invocation flags (skipping valued -o/+o/-O/+O/
-// --rcfile/--init-file options) to find -c script, -s, and positional args.
-func shellFlagScan(args []string) (cScript string, hasC, hasS bool, pos []string) {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			pos = append(pos, args[i+1:]...)
-			break
-		}
-		if a == "-" || a == "+" || (!strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+")) {
-			pos = append(pos, args[i:]...)
-			break
-		}
-		if strings.HasPrefix(a, "--") {
-			if a == "--rcfile" || a == "--init-file" {
-				i++
-			}
-			continue
-		}
-		// Short option cluster (-euo pipefail, +o errexit, -c SCRIPT, -s).
-		prefix := a[0]
-		for j := 1; j < len(a); j++ {
-			ch := a[j]
-			switch ch {
-			case 'o', 'O':
-				if j+1 == len(a) && i+1 < len(args) {
-					i++
-				}
-				j = len(a)
-			case 'c':
-				if prefix == '-' {
-					hasC = true
-				}
-			case 's':
-				if prefix == '-' {
-					hasS = true
-				}
-			}
-		}
-		if hasC && cScript == "" && i+1 < len(args) {
-			i++
-			cScript = args[i]
-			pos = append(pos, args[i+1:]...)
-			break
-		}
+// runsSub: the code a command runs is a substitution: sh -c "$(…)", bash <(…),
+// eval "$(…)", source <(…).
+func runsSub(name string, args []string) bool {
+	if name == "eval" {
+		return strings.Contains(strings.Join(args, " "), subPlaceholder)
 	}
-	return cScript, hasC, hasS, pos
-}
-
-// runsCodeArg reports whether name would execute an argument matching match
-// as code (either an inline script flag or a script/program file argument).
-func runsCodeArg(name string, args []string, match func(string) bool) bool {
-	switch {
-	case name == "eval":
-		return slices.ContainsFunc(args, match)
-	case shellNames[name]:
-		cScript, hasC, hasS, pos := shellFlagScan(args)
-		if hasC {
-			return match(cScript)
-		}
-		return !hasS && len(pos) > 0 && match(pos[0])
-	case name == "source" || name == ".":
-		pos := scanArgs(args, "").pos
-		return len(pos) > 0 && match(pos[0])
-	case rePython.MatchString(name):
-		sc := scanArgs(args, "cmWX", "--check-hash-based-pycs")
-		if slices.ContainsFunc(sc.val["-c"], match) {
-			return true
-		}
-		if sc.flags["-c"] || sc.flags["-m"] {
-			return false
-		}
-		return len(sc.pos) > 0 && match(sc.pos[0])
-	case name == "node":
-		sc := scanArgs(args, "ep", "--eval", "--print")
-		if slices.ContainsFunc(sc.values("-e", "-p", "--eval", "--print"), match) {
-			return true
-		}
-		if sc.flags["-e"] || sc.flags["-p"] || sc.flags["--eval"] || sc.flags["--print"] {
-			return false
-		}
-		return len(sc.pos) > 0 && match(sc.pos[0])
-	case name == "deno":
-		sc := scanArgs(args, "")
-		if len(sc.pos) == 0 {
-			return false
-		}
-		switch sc.pos[0] {
-		case "eval":
-			return slices.ContainsFunc(sc.pos[1:], match)
-		case "run":
-			return len(sc.pos) >= 2 && match(sc.pos[1])
-		default:
-			return match(sc.pos[0])
-		}
-	case name == "perl":
-		sc := scanArgs(args, "eE")
-		if slices.ContainsFunc(sc.values("-e", "-E"), match) {
-			return true
-		}
-		if sc.flags["-e"] || sc.flags["-E"] {
-			return false
-		}
-		return len(sc.pos) > 0 && match(sc.pos[0])
-	case name == "ruby":
-		sc := scanArgs(args, "e")
-		if slices.ContainsFunc(sc.val["-e"], match) {
-			return true
-		}
-		if sc.flags["-e"] {
-			return false
-		}
-		return len(sc.pos) > 0 && match(sc.pos[0])
-	case name == "php":
-		sc := scanArgs(args, "rf", "--file")
-		if slices.ContainsFunc(sc.values("-r", "-f", "--file"), match) {
-			return true
-		}
-		if sc.flags["-r"] || sc.flags["-f"] || sc.flags["--file"] {
-			return false
-		}
-		return len(sc.pos) > 0 && match(sc.pos[0])
-	case awkNames[name]:
-		sc := scanArgs(args, "fFvi", "--file", "--field-separator", "--assign", "--source", "--include", "--load")
-		if slices.ContainsFunc(sc.values("-f", "--file", "-i", "--include", "--source"), match) {
-			return true
-		}
-		if sc.flags["-f"] || sc.flags["--file"] || sc.flags["--source"] {
-			return false
-		}
-		return len(sc.pos) > 0 && match(sc.pos[0])
-	case name == "sed":
-		sc := scanArgs(args, "ef", "--expression", "--file")
-		if slices.ContainsFunc(sc.values("-f", "--file", "-e", "--expression"), match) {
-			return true
-		}
-		if sc.flags["-f"] || sc.flags["--file"] || sc.flags["-e"] || sc.flags["--expression"] {
-			return false
-		}
-		return len(sc.pos) > 0 && match(sc.pos[0])
-	}
-	return false
+	pos := scanArgs(args, "").pos
+	return len(pos) > 0 && strings.Contains(pos[0], subPlaceholder)
 }
 
 // readsStdinAsCode: the interpreter would run what is piped into it (no
-// script, no -c, or explicit stdin path like - / /dev/stdin / /dev/fd/0):
-// `curl … | sh`, `curl … | sh /dev/stdin`, `curl … | awk -f -`, not
-// `curl … | python3 -m json.tool`.
+// script, no -c): `curl … | sh`, not `curl … | python3 -m json.tool`.
 func readsStdinAsCode(name string, args []string) bool {
+	inline := ""
 	switch {
 	case shellNames[name]:
-		_, hasC, hasS, pos := shellFlagScan(args)
-		if hasC {
-			return false
-		}
-		if hasS {
-			return true
-		}
-		return len(pos) == 0 || isStdinPath(pos[0])
-	case name == "source" || name == ".":
-		sc := scanArgs(args, "")
-		return len(sc.pos) > 0 && isStdinPath(sc.pos[0])
+		inline = "c"
 	case rePython.MatchString(name):
-		sc := scanArgs(args, "cmWX", "--check-hash-based-pycs")
-		if sc.flags["-c"] || sc.flags["-m"] {
-			return false
-		}
-		return len(sc.pos) == 0 || isStdinPath(sc.pos[0])
-	case name == "node":
-		sc := scanArgs(args, "ep", "--eval", "--print")
-		if sc.flags["-e"] || sc.flags["-p"] || sc.flags["--eval"] || sc.flags["--print"] {
-			return false
-		}
-		return len(sc.pos) == 0 || isStdinPath(sc.pos[0])
-	case name == "deno":
-		sc := scanArgs(args, "")
-		if len(sc.pos) == 0 {
-			return true
-		}
-		switch sc.pos[0] {
-		case "eval":
-			return len(sc.pos) == 1
-		case "run":
-			return len(sc.pos) >= 2 && isStdinPath(sc.pos[1])
-		default:
-			return isStdinPath(sc.pos[0])
-		}
+		inline = "cm"
+	case name == "node" || name == "deno":
+		inline = "ep"
 	case name == "perl":
-		sc := scanArgs(args, "eE")
-		if sc.flags["-e"] || sc.flags["-E"] {
-			return false
-		}
-		return len(sc.pos) == 0 || isStdinPath(sc.pos[0])
+		inline = "eEnp"
 	case name == "ruby":
-		sc := scanArgs(args, "e")
-		if sc.flags["-e"] {
-			return false
-		}
-		return len(sc.pos) == 0 || isStdinPath(sc.pos[0])
+		inline = "e"
 	case name == "php":
-		sc := scanArgs(args, "rf", "--file")
-		if sc.flags["-r"] {
-			return false
-		}
-		if slices.ContainsFunc(sc.values("-f", "--file"), isStdinPath) {
-			return true
-		}
-		if sc.flags["-f"] || sc.flags["--file"] {
-			return false
-		}
-		return len(sc.pos) == 0 || isStdinPath(sc.pos[0])
-	case awkNames[name]:
-		sc := scanArgs(args, "fFvi", "--file", "--field-separator", "--assign", "--source", "--include", "--load")
-		return slices.ContainsFunc(sc.values("-f", "--file", "-i", "--include"), isStdinPath)
-	case name == "sed":
-		sc := scanArgs(args, "ef", "--expression", "--file")
-		return slices.ContainsFunc(sc.values("-f", "--file"), isStdinPath)
+		inline = "r"
 	default:
 		return false
 	}
+	sc := scanArgs(args, "")
+	for _, l := range inline {
+		if sc.flags["-"+string(l)] {
+			return false
+		}
+	}
+	if sc.flags["--eval"] || sc.flags["--print"] {
+		return false
+	}
+	for _, p := range sc.pos {
+		if p != "-" {
+			return false
+		}
+	}
+	return true
 }
 
 func isAssignment(w string) bool { return reAssign.MatchString(w) }
@@ -1488,7 +574,7 @@ func isAssignment(w string) bool { return reAssign.MatchString(w) }
 func (g *guard) assignHit(w string) *guardHit {
 	name, val, _ := strings.Cut(w, "=")
 	switch {
-	case name == "DOCKER_HOST" && val != "" && !strings.HasPrefix(strings.ToLower(val), "unix://"):
+	case name == "DOCKER_HOST" && val != "" && !strings.HasPrefix(val, "unix://"):
 		return hit(ruleRemote, "pointing Docker at another machine", w)
 	case name == "WP_GUARD":
 		return hit(ruleGuard, "changing the guard", w)
@@ -1601,13 +687,13 @@ func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string,
 			words, open = dropFlagsOpen(args, argsOpen)
 		case "nice":
 			inChild = true
-			words, open = dropFlagsOpen(args, argsOpen, "-n", "--adjustment")
+			words, open = dropFlagsOpen(args, argsOpen, "-n")
 		case "ionice":
 			inChild = true
-			words, open = dropFlagsOpen(args, argsOpen, "-c", "-n", "-p", "--class", "--classdata")
+			words, open = dropFlagsOpen(args, argsOpen, "-c", "-n", "-p")
 		case "stdbuf":
 			inChild = true
-			words, open = dropFlagsOpen(args, argsOpen, "-i", "-o", "-e", "--input", "--output", "--error")
+			words, open = dropFlagsOpen(args, argsOpen, "-i", "-o", "-e")
 		case "timeout":
 			inChild = true
 			words, open = dropFlagsOpen(args, argsOpen, "-s", "-k", "--signal", "--kill-after")
@@ -1617,11 +703,7 @@ func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string,
 			}
 		case "xargs":
 			inChild = true
-			var h *guardHit
-			words, open, _, h = unwrapXargs(args, argsOpen)
-			if h != nil {
-				return nil, nil, nil, nil, false, g.keep(h)
-			}
+			words, open = dropFlagsOpen(args, argsOpen, "-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file")
 		case "flock":
 			inChild = true
 			words, open = unwrapFlock(args, argsOpen)
@@ -1796,8 +878,7 @@ func wpFlagValues(args []string, valued map[string]bool, target string) []string
 	return out
 }
 
-// dropFlags removes leading flags (and the values of those named in valued),
-// including bundled short clusters whose final flag takes a value (`-vk 5`).
+// dropFlags removes leading flags (and the values of those named in valued).
 func dropFlags(args []string, valued ...string) []string {
 	i := 0
 	for i < len(args) && strings.HasPrefix(args[i], "-") && args[i] != "-" {
@@ -1806,17 +887,9 @@ func dropFlags(args []string, valued ...string) []string {
 		if w == "--" {
 			break
 		}
-		if strings.HasPrefix(w, "--") {
-			if slices.Contains(valued, w) && i < len(args) {
+		for _, v := range valued {
+			if w == v && i < len(args) {
 				i++
-			}
-			continue
-		}
-		for j := 1; j < len(w); j++ {
-			if slices.Contains(valued, "-"+string(w[j])) {
-				if j+1 == len(w) && i < len(args) {
-					i++
-				}
 				break
 			}
 		}
@@ -1830,8 +903,7 @@ func dropFlagsOpen(args []string, open []bool, valued ...string) ([]string, []bo
 }
 
 // unwrapFlock extracts the wrapped command from `flock [opts] <file> <cmd...>`
-// or `flock [opts] <file> -c <cmd>` (or `-c <cmd>` before `<file>`). A single
-// positional (`flock 200`) locks an fd without running a command.
+// or `flock [opts] <file> -c <cmd>`.
 func unwrapFlock(args []string, open []bool) ([]string, []bool) {
 	if len(open) != len(args) {
 		open = nil
@@ -2417,387 +1489,74 @@ func scanArgs(args []string, shortVal string, longVal ...string) argScan {
 	return sc
 }
 
-// unescapeHeredoc applies POSIX unquoted heredoc backslash unescaping
-// (\$, \`, \\, and \<newline> line continuation) so the guard parses the exact
-// script text the inner shell receives.
-func unescapeHeredoc(body string) string {
-	if !strings.ContainsRune(body, '\\') {
-		return body
-	}
-	var b strings.Builder
-	b.Grow(len(body))
-	for i := 0; i < len(body); i++ {
-		if body[i] == '\\' && i+1 < len(body) {
-			switch body[i+1] {
-			case '$', '`', '\\':
-				b.WriteByte(body[i+1])
-				i++
-				continue
-			case '\n':
-				i++
-				continue
-			}
-		}
-		b.WriteByte(body[i])
-	}
-	return b.String()
-}
-
-func readsStdinShell(name string, args []string) bool {
-	return (shellNames[name] || name == "source" || name == ".") && readsStdinAsCode(name, args)
-}
-
-func refersToUnknownVar(raw string, vars map[string][]string) bool {
-	if !strings.Contains(raw, "$") || len(vars) == 0 {
-		return false
-	}
-	for name, vs := range vars {
-		if slices.Contains(vs, guardUnknownVal) && refersToVar(raw, name) {
-			return true
-		}
-	}
-	return false
-}
-
-// cmdWordValues returns what a command word built from shell variables (`$S`,
-// `${S:+$T}`) may expand to. It reports false unless every variable named,
-// operator operands included, holds only values the guard read.
-func (g *guard) cmdWordValues(word string) ([]string, bool) {
-	vars := g.cmdVars()
-	for i := 0; i < len(word); i++ {
-		if word[i] != '$' {
-			continue
-		}
-		j := i + 1
-		if j < len(word) && word[j] == '{' {
-			j++
-		}
-		if j >= len(word) || !isShellVarStart(word[j]) {
-			return nil, false
-		}
-		k := j + 1
-		for k < len(word) && isShellVarChar(word[k]) {
-			k++
-		}
-		name := word[j:k]
-		vs, tracked := vars[name]
-		if !tracked {
-			if name == "HOME" && g.site.home != "" || isKnownPathEnvName(name) && strings.TrimSpace(os.Getenv(name)) != "" {
-				continue
-			}
-			return nil, false
-		}
-		// A full list may have dropped a later value.
-		if len(vs) == 0 || len(vs) >= maxGuardVarValues || slices.ContainsFunc(vs, func(v string) bool {
-			return v == guardUnknownVal || v == guardFetchMark || strings.HasPrefix(v, guardFoundPrefix)
-		}) {
-			return nil, false
-		}
-	}
-	exps, fit := expandShellVars(word, g.site.home, vars, false, &g.expandSteps)
-	if !fit || slices.ContainsFunc(exps, func(e string) bool { return strings.Contains(e, "$") }) {
-		return nil, false
-	}
-	return exps, true
-}
-
-// evaluatedCmd checks a command in an evaluated script whose command word is
-// built from variables (after wrappers, in `rest`). For each value the word may
-// hold it runs the command, value filled in, in the current shell, so a `cd`,
-// `export` or `source` behind the variable carries on to later commands. It
-// marks the script unreadable when the word can't be read.
-func (g *guard) evaluatedCmd(c *guardCmd, rest []string, depth int, inSubshell, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
-	var out scriptOutput
-	if !g.evaluating || len(rest) == 0 || !strings.Contains(rest[0], "$") {
-		return nil, out
-	}
-	values, ok := g.cmdWordValues(rest[0])
-	// A wrapper that rewrites its words (env -S) leaves nowhere to fill it in.
-	at := len(c.Words) - len(rest)
-	if !ok || at < 0 || !slices.Equal(c.Words[at:], rest) {
-		g.dynamicCmd = true
-		return nil, out
-	}
-	// Only one of several values runs, so treat them as branches: every
-	// directory reached stays possible and their installs aren't trusted.
-	if len(values) > 1 {
-		dir, lost, altDirs := g.dir, g.lost, append([]string(nil), g.altDirs...)
-		installedDirs := cloneDirSet(g.installedDirs)
-		g.condDepth++
-		defer func() {
-			g.condDepth--
-			reached := g.candidateDirs()
-			var over bool
-			g.dir, g.lost, g.installedDirs = dir, lost || g.lost, installedDirs
-			g.altDirs, over = appendUniqueDirs(altDirs, dir, reached...)
-			g.dirOverflow = g.dirOverflow || over
-		}()
-	}
-	for _, v := range values {
-		// An unquoted expansion splits into words.
-		fields := strings.Fields(v)
-		run := *c
-		run.Words = slices.Concat(c.Words[:at], fields, rest[1:])
-		run.Open = nil
-		if len(c.Open) == len(c.Words) {
-			run.Open = slices.Concat(c.Open[:at], make([]bool, len(fields)), c.Open[at+1:])
-		}
-		// The caller has applied this command's boundary and group.
-		run.Group, run.PipeIn, run.AndIn, run.Detached = nil, false, true, inSubshell
-		h, o := g.scriptOut([]*guardCmd{&run}, depth+1, inFetch, inFinds, inScripts)
-		out.merge(o)
-		if h != nil {
-			return h, out
-		}
-	}
-	return nil, out
-}
-
-// runEvaluated runs a script the shell evaluates from text (sh -c, eval, a
-// stdin script) and fails closed when one of its command words can't be read.
-func (g *guard) runEvaluated(what, script string, run func() (*guardHit, scriptOutput)) (*guardHit, scriptOutput) {
-	evaluating, dynamic := g.evaluating, g.dynamicCmd
-	g.evaluating, g.dynamicCmd = true, false
-	defer func() { g.evaluating, g.dynamicCmd = evaluating, dynamic }()
-	h, out := run()
-	if h == nil && g.dynamicCmd {
-		h = g.keep(unreadableScriptHit(what, script))
-	}
-	return h, out
-}
-
-func unreadableScriptHit(what, script string) *guardHit {
-	return hit(ruleGuard, "running a shell script the guard can't read", what, cut(script, 60))
-}
-
-// runExpandedScripts runs execFn on raw script and, when script references
-// shell variables or substitutions, expands tracked variables against outerVars
-// (and optionally extraVars) so `S='echo x > /etc/hosts'; bash -c "$S"`,
-// `eval "$S"`, `wp --check "$S"`, `sh <<EOF\n$S\nEOF`, and `sh <<< "$S"` are
-// checked. It fails closed with ruleGuard when the evaluated script depends on
-// an unknown/overflow variable or an unreadable command word.
-func (g *guard) runExpandedScripts(what, script string, outerVars, extraVars map[string][]string, execFn func(string) (*guardHit, scriptOutput)) (*guardHit, scriptOutput) {
-	return g.runEvaluated(what, script, func() (*guardHit, scriptOutput) {
-		return g.expandAndRun(what, script, outerVars, extraVars, execFn)
-	})
-}
-
-func (g *guard) expandAndRun(what, script string, outerVars, extraVars map[string][]string, execFn func(string) (*guardHit, scriptOutput)) (*guardHit, scriptOutput) {
-	// The script runs once, however many readings of it are checked. eval's
-	// run in this shell, so each starts from the same directory: a relative
-	// cd must not apply twice.
-	dir, altDirs := g.dir, append([]string(nil), g.altDirs...)
-	h, out := execFn(script)
-	if h != nil {
-		return h, out
-	}
-	if !strings.Contains(script, "$") && !strings.Contains(script, subPlaceholder) {
-		return nil, out
-	}
-	seenExec := map[string]bool{script: true}
-	overflow := false
-	tryVars := func(vars map[string][]string) *guardHit {
-		exps, fit := expandShellVars(script, g.site.home, vars, false, &g.expandSteps)
-		if !fit {
-			overflow = true
-		}
-		for _, exp := range exps {
-			if strings.Contains(exp, guardFetchMark) {
-				if hit := g.keep(hit(ruleWebCode, "running code downloaded from the web", what, cut(script, 60))); hit != nil {
-					return hit
-				}
-				continue
-			}
-			if seenExec[exp] {
-				continue
-			}
-			seenExec[exp] = true
-			reached := g.candidateDirs()
-			g.dir, g.altDirs = dir, append([]string(nil), altDirs...)
-			eh, eOut := execFn(exp)
-			out.merge(eOut)
-			var over bool
-			g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, reached...)
-			g.dirOverflow = g.dirOverflow || over
-			if eh != nil {
-				return eh
-			}
-		}
-		return nil
-	}
-	if h = tryVars(outerVars); h != nil {
-		return h, out
-	}
-	if len(extraVars) > 0 {
-		if h = tryVars(extraVars); h != nil {
-			return h, out
-		}
-	}
-	if overflow || refersToUnknownVar(script, outerVars) || refersToUnknownVar(script, extraVars) {
-		if h = g.keep(unreadableScriptHit(what, script)); h != nil {
-			return h, out
-		}
-	}
-	return nil, out
-}
-
-// runStdinScripts checks all stdin heredoc and here-string scripts reaching a
-// shell interpreter (bare, inside a compound group, or piped from cat/etc.).
-func (g *guard) runStdinScripts(name string, scripts []stdinScript, depth int) (*guardHit, scriptOutput) {
-	var out scriptOutput
-	for _, sc := range scripts {
-		if sc.overflow {
-			if h := g.keep(hit(ruleGuard, "too many stdin scripts for the guard to read", name)); h != nil {
-				return h, out
-			}
-			continue
-		}
-		body := sc.text
-		if body == "" {
-			continue
-		}
-		var h *guardHit
-		var sOut scriptOutput
-		what := name + " <<<"
-		if sc.isHeredoc {
-			what = name + " <<EOF"
-		}
-		run := func(s string) (*guardHit, scriptOutput) {
-			return g.childIn(parseShell(s), depth+1, false, nil, nil)
-		}
-		if sc.expands {
-			if sc.isHeredoc {
-				body = unescapeHeredoc(body)
-			}
-			h, sOut = g.runExpandedScripts(what, body, g.cmdVars(), nil, run)
-		} else {
-			// Quoting only stops the outer shell expanding it; the inner
-			// shell still evaluates the text.
-			h, sOut = g.runEvaluated(what, body, func() (*guardHit, scriptOutput) { return run(body) })
-		}
-		out.merge(sOut)
-		if h != nil {
-			return h, out
-		}
-	}
-	return nil, out
-}
-
 // simple checks one simple command whose name and arguments are given.
-// ranBody reports whether simple executed an inline script body (shell -c,
-// eval, or a shell stdin script) whose returned scriptOutput already reflects
-// any stdin forwarding.
-func (g *guard) simple(c *guardCmd, name string, args []string, depth int) (*guardHit, scriptOutput, bool) {
+func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guardHit {
 	if h := g.writes(c, name, args); h != nil {
-		return h, scriptOutput{}, false
+		return h
 	}
 	if name == "" {
-		return nil, scriptOutput{}, false
+		return nil
 	}
 	if harness.IsApplyPatch(name) {
 		if h := g.patchHit(c, name, args); h != nil {
-			return h, scriptOutput{}, false
+			return h
 		}
 	}
-	var out scriptOutput
-	ranBody := false
-	// Check downloaded-code-on-stdin before parsing literal stdin scripts so
-	// `sh <<< "$(curl ...)"` and `S=$(curl ...); { sh; } <<< "$S"` report
-	// ruleWebCode rather than ruleGuard on an unexpanded placeholder.
-	if g.pipeFetch && readsStdinAsCode(name, args) {
-		if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
-			return h, out, ranBody
+	if shellNames[name] && c.Heredoc != "" {
+		if h := g.child(parseShell(c.Heredoc), depth+1); h != nil {
+			return h
 		}
 	}
-	if readsStdinShell(name, args) && len(g.pipeScripts) > 0 {
-		h, sOut := g.runStdinScripts(name, g.pipeScripts, depth)
-		out.merge(sOut)
-		ranBody = true
-		if h != nil {
-			return h, out, true
-		}
-	}
-	if g.subFetched && runsCodeArg(name, args, func(s string) bool { return strings.Contains(s, subPlaceholder) }) {
-		if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name, "$(curl …)")); h != nil {
-			return h, out, ranBody
-		}
-	}
-	if runsCodeArg(name, args, func(s string) bool { return g.wordsTaint([]string{s}).fetched }) {
-		if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name)); h != nil {
-			return h, out, ranBody
+	if (codeRunners[name] || rePython.MatchString(name)) && runsSub(name, args) {
+		for _, sub := range c.Subs {
+			if g.hasFetcher(sub) {
+				if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name, "$(curl …)")); h != nil {
+					return h
+				}
+			}
 		}
 	}
 	if name == "wp" {
 		if h := g.keep(wpHit(args)); h != nil {
-			return h, out, ranBody
+			return h
 		}
-		h, wpOut := g.wpCheckHit(args, depth)
-		out.merge(wpOut)
-		return h, out, ranBody
+		return g.wpCheckHit(c, args, depth)
 	}
 	for _, rule := range []func(string, []string) *guardHit{rootHit, g.installHit, remoteHit, hostHit, g.looseHit, g.downloadHit} {
 		if h := g.keep(rule(name, args)); h != nil {
-			return h, out, ranBody
+			return h
 		}
 	}
 	switch {
 	case shellNames[name]:
-		h, shOut, ran := g.shellBody(args, depth)
-		out.merge(shOut)
-		return h, out, ranBody || ran
+		return g.shellBody(args, depth)
 	case name == "eval":
-		var extraVars map[string][]string
-		if g.hasArgVars {
-			extraVars = g.vars
-		}
-		h, evOut := g.runExpandedScripts("eval", strings.Join(args, " "), g.cmdVars(), extraVars, func(s string) (*guardHit, scriptOutput) {
-			return g.scriptOut(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds, g.pipeScripts)
-		})
-		out.merge(evOut)
-		return h, out, true
+		savedArgVars, savedHasArgVars := g.argVars, g.hasArgVars
+		g.argVars, g.hasArgVars = nil, false
+		defer func() { g.argVars, g.hasArgVars = savedArgVars, savedHasArgVars }()
+		return g.script(parseShell(strings.Join(args, " ")), depth+1)
 	case name == "find":
-		return g.findExec(args, depth), out, ranBody
+		return g.findExec(args, depth)
 	case name == "cd" || name == "pushd":
 		g.chdir(args)
 	case name == "for":
 		g.recordFor(args)
 	case name == "git":
-		return g.keep(g.gitHit(args)), out, ranBody
+		return g.keep(g.gitHit(args))
 	}
-	return nil, out, ranBody
+	return nil
 }
 
 func (g *guard) recordFor(args []string) {
-	// `for f; do` loops over the positional parameters.
-	if len(args) == 1 && g.argFoundID > 0 {
-		g.markFoundVar(args[0], g.argFoundID)
-	}
 	if len(args) < 3 || args[1] != "in" || args[0] == "" || !isShellVarStart(args[0][0]) {
 		return
 	}
 	var vals []string
 	unknown := false
-	fetched := false
 	for _, raw := range args[2:] {
-		if strings.Contains(raw, subPlaceholder) {
-			if g.subFetched {
-				fetched = true
-			}
-			for _, id := range g.subFinds {
-				g.markFoundVar(args[0], id)
-			}
-		}
 		exps, fit := expandShellVars(raw, g.site.home, g.vars, false, &g.expandSteps)
 		unknown = unknown || !fit
 		for _, e := range exps {
-			if strings.Contains(e, guardFetchMark) {
-				fetched = true
-				unknown = true
-				continue
-			}
-			for _, id := range extractFoundTokens(e) {
-				g.markFoundVar(args[0], id)
-			}
 			if !strings.Contains(e, "$") && !strings.Contains(e, subPlaceholder) && len(e) <= maxGuardVarVal {
 				vals = append(vals, e)
 			} else {
@@ -2809,36 +1568,20 @@ func (g *guard) recordFor(args []string) {
 	if unknown {
 		g.markUnknown(args[0])
 	}
-	if fetched {
-		g.markFetchedVar(args[0])
-	}
 }
 
-// recordRead marks the variables read fills from input as unknown, and binds
-// them to any find sources or fetched content feeding stdin.
-func (g *guard) recordRead(args []string, foundIDs []int, fetched bool) {
+// recordRead marks the variables read fills from input as unknown.
+func (g *guard) recordRead(args []string) {
 	named := false
-	mark := func(raw string) {
-		base, _, _ := strings.Cut(raw, "[")
-		if base != "" && isShellVarStart(base[0]) {
+	mark := func(name string) {
+		if name != "" && isShellVarStart(name[0]) {
 			named = true
-			g.markUnknown(base)
-			if fetched {
-				g.markFetchedVar(base)
-			}
-			for _, id := range foundIDs {
-				g.markFoundVar(base, id)
-			}
+			g.markUnknown(name)
 		}
 	}
-	endOpts := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if !endOpts && a == "--" {
-			endOpts = true
-			continue
-		}
-		if endOpts || len(a) < 2 || a[0] != '-' {
+		if len(a) < 2 || a[0] != '-' {
 			mark(a)
 			continue
 		}
@@ -2858,262 +1601,105 @@ func (g *guard) recordRead(args []string, foundIDs []int, fetched bool) {
 	}
 	if !named {
 		g.markUnknown("REPLY")
-		if fetched {
-			g.markFetchedVar("REPLY")
-		}
-		for _, id := range foundIDs {
-			g.markFoundVar("REPLY", id)
-		}
 	}
 }
 
-// recordVarMutations marks shell variables modified by builtins that assign
-// without `NAME=val` syntax (read, printf -v, mapfile/readarray, getopts,
-// unset, source/., eval, let) so stale safe values cannot survive into later
-// expansions. foundIDs and fetched describe stdin taint for read/mapfile/
-// readarray; argTaint/subFetched/subFinds describe argument taint for printf -v.
-func (g *guard) recordVarMutations(name string, args []string, foundIDs []int, fetched bool, argTaint scriptOutput, subFetched bool, subFinds []int) {
-	markBase := func(raw string) {
-		if base, _, _ := strings.Cut(raw, "["); base != "" && isShellVarStart(base[0]) {
-			g.markUnknown(base)
+// recordDynamicVarAssign marks variables modified dynamically by builtins so
+// stale earlier values never mask an unknown URL or config value.
+func (g *guard) recordDynamicVarAssign(name string, args []string) {
+	mark := func(v string) {
+		if idx := strings.IndexByte(v, '['); idx >= 0 {
+			v = v[:idx]
 		}
-	}
-	markTaintedBase := func(raw string, ids []int, isFetched bool) {
-		if base, _, _ := strings.Cut(raw, "["); base != "" && isShellVarStart(base[0]) {
-			g.markUnknown(base)
-			if isFetched {
-				g.markFetchedVar(base)
-			}
-			for _, id := range ids {
-				g.markFoundVar(base, id)
-			}
-		}
-	}
-	markAll := func() {
-		for k := range g.vars {
-			g.markUnknown(k)
+		if v != "" && isShellVarStart(v[0]) {
+			g.markUnknown(v)
 		}
 	}
 	switch name {
 	case "read":
-		g.recordRead(args, foundIDs, fetched)
+		g.recordRead(args)
+	case "unset":
+		for _, a := range args {
+			if !strings.HasPrefix(a, "-") && a != "" {
+				mark(a)
+			}
+		}
 	case "printf":
-		pFetched := argTaint.fetched || subFetched
-		pFinds := appendUniqueInts(append([]int(nil), argTaint.finds...), subFinds...)
 		for i := 0; i < len(args); i++ {
 			a := args[i]
-			if a == "--" || !strings.HasPrefix(a, "-") || a == "-" {
+			if a == "--" {
 				break
 			}
 			if a == "-v" && i+1 < len(args) {
 				i++
-				markTaintedBase(args[i], pFinds, pFetched)
+				mark(args[i])
 			} else if strings.HasPrefix(a, "-v") && len(a) > 2 {
-				markTaintedBase(a[2:], pFinds, pFetched)
+				mark(a[2:])
 			}
 		}
 	case "mapfile", "readarray":
-		sc := scanArgs(args, "dnOsuCc")
+		sc := scanArgs(args, "dncOsCu")
 		if len(sc.pos) > 0 {
-			markTaintedBase(sc.pos[0], foundIDs, fetched)
+			mark(sc.pos[0])
 		} else {
-			g.markUnknown("MAPFILE")
-			if fetched {
-				g.markFetchedVar("MAPFILE")
-			}
-			for _, id := range foundIDs {
-				g.markFoundVar("MAPFILE", id)
-			}
+			mark("MAPFILE")
 		}
 	case "getopts":
 		if len(args) >= 2 {
-			markBase(args[1])
+			mark(args[1])
 		}
-		g.markUnknown("OPTARG")
-		g.markUnknown("OPTIND")
-	case "unset":
-		sc := scanArgs(args, "")
-		if sc.flags["-f"] && !sc.flags["-v"] {
-			return
+	}
+}
+
+// pipedScriptHit reports a ruleWebCode hit when a command receiving piped
+// fetcher output executes a script whose non-piped command reads stdin as code
+// (for example `curl ... | sh -c 'sh -s'` or `curl ... | wp ship --check sh`).
+func (g *guard) pipedScriptHit(cmds []*guardCmd, what string) *guardHit {
+	if !g.pipeFetch {
+		return nil
+	}
+	for _, ic := range cmds {
+		if ic.PipeIn {
+			continue
 		}
-		for _, p := range sc.pos {
-			markBase(p)
-		}
-	case "source", ".":
-		markAll()
-	case "eval":
-		for _, a := range args {
-			if strings.Contains(a, "$") || strings.Contains(a, subPlaceholder) {
-				markAll()
-				return
-			}
-		}
-	case "let":
-		for _, a := range args {
-			s := strings.TrimSpace(a)
-			s = strings.TrimPrefix(strings.TrimPrefix(s, "++"), "--")
-			j := 0
-			for j < len(s) && (j == 0 && isShellVarStart(s[j]) || j > 0 && isShellVarChar(s[j])) {
-				j++
-			}
-			if j > 0 {
-				rest := strings.TrimSpace(s[j:])
-				if strings.HasPrefix(rest, "=") || strings.HasPrefix(rest, "+=") || strings.HasPrefix(rest, "-=") ||
-					strings.HasPrefix(rest, "*=") || strings.HasPrefix(rest, "/=") || strings.HasPrefix(rest, "%=") ||
-					strings.HasPrefix(rest, "++") || strings.HasPrefix(rest, "--") ||
-					strings.HasPrefix(strings.TrimSpace(a), "++") || strings.HasPrefix(strings.TrimSpace(a), "--") {
-					g.markUnknown(s[:j])
-				}
+		rest, _, _, _, _, _ := g.unwrap(ic.Words, ic.Open)
+		if len(rest) > 0 && readsStdinAsCode(path.Base(rest[0]), rest[1:]) {
+			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", what)); h != nil {
+				return h
 			}
 		}
 	}
+	return nil
 }
 
 // shellBody checks the script given to `bash -c`.
-func (g *guard) shellBody(args []string, depth int) (*guardHit, scriptOutput, bool) {
-	script, hasC, _, _ := shellFlagScan(args)
-	if !hasC || script == "" {
-		return nil, scriptOutput{}, false
-	}
-	if g.argFoundID > 0 {
-		// Any positional parameter may hold a found path.
-		script = rePositional.ReplaceAllLiteralString(script, guardFoundToken(g.argFoundID))
-	}
-	var extraVars map[string][]string
-	if g.hasArgVars {
-		extraVars = g.vars
-	}
-	// The script's commands share the caller's stdin, as eval's do.
-	h, out := g.runExpandedScripts("sh -c", script, g.cmdVars(), extraVars, func(s string) (*guardHit, scriptOutput) {
-		return g.childIn(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds, g.pipeScripts)
-	})
-	return h, out, true
-}
-
-// guardFoundPrefix is the prefix of sentinel tokens standing for a path find
-// hands a command (via -exec {}, xargs, read, mapfile, or $(find ...)). Each
-// token encodes a 1-based index into g.foundSources so concurrent or nested
-// finds never overwrite each other's roots.
-const guardFoundPrefix = "__wp_found_"
-
-func guardFoundToken(id int) string {
-	return guardFoundPrefix + strconv.Itoa(id) + "__"
-}
-
-func parseFoundToken(cleaned string) (int, bool) {
-	rest, ok := strings.CutPrefix(cleaned, guardFoundPrefix)
-	if !ok {
-		return 0, false
-	}
-	num, _, ok := strings.Cut(rest, "__")
-	if !ok {
-		return 0, false
-	}
-	id, err := strconv.Atoi(num)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-	return id, true
-}
-
-var rePositional = lazyre.New(`\$(\{[0-9@*][^}]*\}|[0-9@*])`)
-
-// foundSource is one find invocation's starting roots, candidate working
-// directories, and whether its expression narrowed the paths emitted.
-type foundSource struct {
-	roots       []string
-	dirs        []string
-	dirOverflow bool
-	filtered    bool
-}
-
-func (g *guard) addFoundSource(roots []string, filtered bool) int {
-	if len(roots) == 0 {
-		return 0
-	}
-	g.foundSources = append(g.foundSources, foundSource{
-		roots:       append([]string(nil), roots...),
-		dirs:        g.candidateDirs(),
-		dirOverflow: g.dirOverflow,
-		filtered:    filtered,
-	})
-	return len(g.foundSources)
-}
-
-// onFound checks words as a command run on the paths find source id lists:
-// writing one of them (as writeTargets and redirects tell) counts as a write
-// anywhere under the source's roots.
-func (g *guard) onFound(words []string, open []bool, id, depth int) *guardHit {
-	if len(words) == 0 || id <= 0 {
-		return nil
-	}
-	saved := g.argFoundID
-	g.argFoundID = id
-	defer func() { g.argFoundID = saved }()
-	return g.child([]*guardCmd{{Words: words, Open: open}}, depth)
-}
-
-// foundWriteHit checks a write to a path emitted by find source id against its
-// roots. Unfiltered finds yield every entry under their roots (so any mutation
-// other than writeEmptyDir escalates to writeDestroyTree, matching unfiltered
-// `find . -delete`); filtered finds check as writeSubtree.
-func (g *guard) foundWriteHit(id int, mode writeMode) *guardHit {
-	if id <= 0 || id > len(g.foundSources) {
-		return nil
-	}
-	if g.foundDepth > guardMaxDepth {
-		return hit(ruleGuard, "nested find too deep for the guard to read", "find")
-	}
-	src := g.foundSources[id-1]
-	dir, altDirs, dirOverflow := g.dir, g.altDirs, g.dirOverflow
-	if len(src.dirs) > 0 {
-		g.dir = src.dirs[0]
-		g.altDirs = src.dirs[1:]
-	}
-	g.dirOverflow = src.dirOverflow
-	g.foundDepth++
-	defer func() {
-		g.dir, g.altDirs, g.dirOverflow = dir, altDirs, dirOverflow
-		g.foundDepth--
-	}()
-	if mode != writeEmptyDir {
-		if !src.filtered {
-			mode = writeDestroyTree
-		} else {
-			mode = writeSubtree
+func (g *guard) shellBody(args []string, depth int) *guardHit {
+	for i, a := range args {
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
+			cmds := parseShell(args[i+1])
+			if h := g.pipedScriptHit(cmds, "sh -c"); h != nil {
+				return h
+			}
+			return g.child(cmds, depth+1)
 		}
 	}
-	return g.checkWriteTargets(modeTargets(mode, src.roots))
+	return nil
 }
 
 // findExec checks the commands find -exec runs.
 func (g *guard) findExec(args []string, depth int) *guardHit {
-	roots, exprIdx := findRoots(args)
-	id := 0
-	tok := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-exec", "-execdir", "-ok", "-okdir":
-			if id == 0 {
-				id = g.addFoundSource(roots, findHasFilter(args, exprIdx))
-				if id == 0 {
-					return nil
-				}
-				tok = guardFoundToken(id)
-			}
 			j := i + 1
 			for j < len(args) && args[j] != ";" && args[j] != "+" {
 				j++
 			}
-			words := make([]string, 0, j-i-1)
-			for _, w := range args[i+1 : j] {
-				words = append(words, strings.ReplaceAll(w, "{}", tok))
-			}
-			var open []bool
+			c := &guardCmd{Words: args[i+1 : j]}
 			if len(g.open) == len(args) {
-				open = g.open[i+1 : j]
+				c.Open = g.open[i+1 : j]
 			}
-			if h := g.onFound(words, open, id, depth+1); h != nil {
+			if h := g.child([]*guardCmd{c}, depth+1); h != nil {
 				return h
 			}
 			i = j
@@ -3132,77 +1718,11 @@ func (g *guard) chdir(args []string) {
 		g.lost = true
 		return
 	}
-	isAbs := filepath.IsAbs(target) || target == "~" || strings.HasPrefix(target, "~/")
-	if g.condDepth > 0 {
-		// Inside a conditional/branching group (if/elif/else, case, while, for),
-		// accumulate directories monotonically so a later branch's `cd /tmp`
-		// never erases an earlier branch's `cd /etc`, and relative `cd` in a
-		// later branch resolves from every reachable directory (including the
-		// group entry directory).
-		prev := g.candidateDirs()
-		var resolved []string
-		if isAbs {
-			resolved = g.resolveAll(g.dir, target)
-		} else {
-			for _, d := range prev {
-				for _, p := range g.resolveAll(d, target) {
-					if !slices.Contains(resolved, p) {
-						resolved = append(resolved, p)
-					}
-				}
-			}
-		}
-		if len(resolved) == 0 {
-			g.lost = true
-			return
-		}
-		g.dir = resolved[0]
-		var over1, over2 bool
-		g.altDirs, over1 = appendUniqueDirs(nil, g.dir, prev...)
-		g.altDirs, over2 = appendUniqueDirs(g.altDirs, g.dir, resolved[1:]...)
-		if over1 || over2 {
-			g.dirOverflow = true
-		}
-		return
-	}
-	// Unconditional top-level cd.
-	if isAbs {
-		resolved := g.resolveAll(g.dir, target)
-		if len(resolved) == 0 {
-			g.lost = true
-			return
-		}
-		g.dir = resolved[0]
-		var over bool
-		g.altDirs, over = appendUniqueDirs(nil, g.dir, resolved[1:]...)
-		g.dirOverflow = over
-		g.lost = false
-		return
-	}
-	primary := g.resolveAll(g.dir, target)
-	if len(primary) == 0 {
+	if p := g.resolve(g.dir, target); p != "" {
+		g.dir = p
+	} else {
 		g.lost = true
-		return
 	}
-	g.dir = primary[0]
-	var next []string
-	var over bool
-	next, over = appendUniqueDirs(next, g.dir, primary[1:]...)
-	if over {
-		g.dirOverflow = true
-	}
-	for _, d := range g.altDirs {
-		qs := g.resolveAll(d, target)
-		if len(qs) == 0 {
-			g.lost = true
-			continue
-		}
-		next, over = appendUniqueDirs(next, g.dir, qs...)
-		if over {
-			g.dirOverflow = true
-		}
-	}
-	g.altDirs = next
 }
 
 // stateWhy is the refusal for writing the CLI's state file, or feeding its
@@ -3243,32 +1763,35 @@ func wpHit(args []string) *guardHit {
 }
 
 // wpShellHit judges a shell script executed by a wp flag (--setup, --check).
-func (g *guard) wpShellHit(what, script string, depth int) (*guardHit, scriptOutput) {
-	if strings.Contains(script, subPlaceholder) && g.subFetched {
-		if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", what, "$(curl …)")); h != nil {
-			return h, scriptOutput{}
+func (g *guard) wpShellHit(c *guardCmd, what, script string, depth int) *guardHit {
+	if strings.Contains(script, subPlaceholder) {
+		for _, sub := range c.Subs {
+			if g.hasFetcher(sub) {
+				if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", what, "$(curl …)")); h != nil {
+					return h
+				}
+			}
 		}
 	}
-	return g.runExpandedScripts(what, script, g.cmdVars(), nil, func(s string) (*guardHit, scriptOutput) {
-		return g.childIn(parseShell(s), depth+1, g.pipeFetch, g.pipeFinds, g.pipeScripts)
-	})
+	cmds := parseShell(script)
+	if h := g.pipedScriptHit(cmds, what); h != nil {
+		return h
+	}
+	return g.child(cmds, depth+1)
 }
 
 // wpCheckHit checks commands run by `wp ship --check CMD` (and its aliases).
-func (g *guard) wpCheckHit(args []string, depth int) (*guardHit, scriptOutput) {
+func (g *guard) wpCheckHit(c *guardCmd, args []string, depth int) *guardHit {
 	wpWords, _ := commandWords(args)
 	if len(wpWords) == 0 || findCommand(wpWords[0]) != shipCmd {
-		return nil, scriptOutput{}
+		return nil
 	}
-	var out scriptOutput
 	for _, cmd := range wpFlagValues(wpWords[1:], shipValuedFlags, "check") {
-		h, cOut := g.wpShellHit("wp ship --check", cmd, depth)
-		out.merge(cOut)
-		if h != nil {
-			return h, out
+		if h := g.wpShellHit(c, "wp ship --check", cmd, depth); h != nil {
+			return h
 		}
 	}
-	return nil, out
+	return nil
 }
 
 // setsBoolFlag: a is Go's boolean flag name, set (-name, --name) or given a
@@ -3414,7 +1937,7 @@ func (g *guard) installHit(name string, args []string) *guardHit {
 		if pmInstalls(name, args) {
 			return h()
 		}
-		if lockfileInstall(name, args) && !g.lost && !g.dirOverflow && len(g.altDirs) == 0 && g.dir != "" {
+		if lockfileInstall(name, args) && !g.lost && g.dir != "" {
 			if g.installedDirs == nil {
 				g.installedDirs = map[string]bool{}
 			}
@@ -3820,43 +2343,24 @@ func (g *guard) npxHit(name string, args []string) *guardHit {
 		strings.HasPrefix(cmd, ".") || strings.HasPrefix(cmd, "~") || filepath.IsAbs(cmd):
 		return nil
 	}
-	dirHasCmd := func(dir string) bool {
-		if g.hasInstalledDir(dir) || npmLocal(dir, cmd) {
-			return true
+	dir := g.dir
+	if prefix != "" {
+		if dir = g.site.resolve(g.dir, prefix); dir == "" {
+			return nil
 		}
-		for _, w := range workspaces {
-			wd := g.site.resolve(dir, w)
-			if fi, err := os.Stat(wd); wd == "" || err != nil || !fi.IsDir() || g.hasInstalledDir(wd) || npmLocal(wd, cmd) {
-				return true
-			}
+	}
+	if g.hasInstalledDir(dir) || npmLocal(dir, cmd) {
+		return nil
+	}
+	for _, w := range workspaces {
+		wd := g.site.resolve(dir, w)
+		if fi, err := os.Stat(wd); wd == "" || err != nil || !fi.IsDir() || g.hasInstalledDir(wd) || npmLocal(wd, cmd) {
+			return nil
 		}
-		return false
 	}
 	h.way = "There is no node_modules/.bin/" + cmd + " here, so " + name + " would download a package named `" + cmd +
 		"` from the registry. Install the repository's own packages first (`npm ci` runs unattended), then run it again"
-	absPrefix := prefix != "" && (filepath.IsAbs(prefix) || prefix == "~" || strings.HasPrefix(prefix, "~/"))
-	if absPrefix {
-		dir := g.site.resolve(g.dir, prefix)
-		if dir == "" || dirHasCmd(dir) {
-			return nil
-		}
-		return h
-	}
-	if g.dirOverflow {
-		return h
-	}
-	for _, baseDir := range g.candidateDirs() {
-		dir := baseDir
-		if prefix != "" {
-			if dir = g.site.resolve(baseDir, prefix); dir == "" {
-				continue
-			}
-		}
-		if !dirHasCmd(dir) {
-			return h
-		}
-	}
-	return nil
+	return h
 }
 
 // npmLocal: cmd is installed in a node_modules from dir up, where npx looks
@@ -3886,7 +2390,7 @@ func remoteHit(name string, args []string) *guardHit {
 		}
 		return h(firstWords(args, 3))
 	case "ssh", "scp", "sftp", "mosh", "mosh-client", "telnet", "ssh-copy-id", "ssh-keyscan", "sshpass",
-		"helm", "k9s", "kustomize", "ansible", "ansible-playbook", "talosctl", "virsh", "ipmitool":
+		"helm", "k9s", "ansible", "ansible-playbook", "talosctl", "virsh", "ipmitool":
 		return h(firstWords(args, 3))
 	case "rsync":
 		sc := scanArgs(args, "e", "--rsh", "--exclude", "--include", "--filter", "--port")
@@ -3927,36 +2431,13 @@ var reSocatHost = lazyre.New(`(?i)^(tcp|udp|sctp|openssl|ssl)[46]?(-connect)?:([
 
 func localHost(h string) bool {
 	h = strings.ToLower(strings.Trim(h, "[]"))
-	return h == "localhost" || h == "0.0.0.0" || isLoopbackIP(h)
+	return h == "localhost" || h == "::1" || h == "0.0.0.0" || isLoopbackIP(h)
 }
 
-// globalDockerArgs are the options before docker's subcommand.
-func globalDockerArgs(args []string) []string {
-	for i := 0; i < len(args); i++ {
-		if !strings.HasPrefix(args[i], "-") {
-			return args[:i]
-		}
-		switch args[i] {
-		case "-H", "--host", "--context", "-c", "--connection", "-l", "--log-level", "--config":
-			i++
-		}
-	}
-	return args
-}
-
-// hostReadOnly are what systemctl-like tools do without changing anything.
-var hostReadOnly = map[string]bool{"status": true, "is-active": true, "is-enabled": true, "is-failed": true, "is-system-running": true,
-	"show": true, "cat": true,
-	"list-units": true, "list-timers": true, "list-unit-files": true, "list-sockets": true, "list-dependencies": true,
-	"list": true, "print": true, "blame": true, "version": true, "--version": true, "--status-all": true}
-
-// kubectlLocalOnly reports whether a kubectl invocation runs purely locally
-// without contacting a cluster, reading manifest trees, or fetching remote
-// resources. Uses a strict allow-list for `version --client` only.
-// `kubectl kustomize` (and standalone `kustomize`) can fetch remote bases,
-// resources, patches, and Helm charts declared in on-disk YAML files, so both
-// remain guarded by ruleRemote (like helm; tracked for network-isolated
-// rendering in WP-2745).
+// kubectlLocalOnly reports whether kubectl is running a strictly client-only
+// read operation (`kubectl version --client`). `kubectl kustomize` can fetch
+// remote bases/resources/Helm charts declared in YAML and remains guarded by
+// ruleRemote on the host (deferred to network-isolated execution in WP-2745).
 func kubectlLocalOnly(args []string) bool {
 	if len(args) == 0 || args[0] != "version" {
 		return false
@@ -3996,12 +2477,6 @@ func kubectlWriteTargets(args []string) []string {
 		return nil
 	}
 	sc := scanArgs(args[idx+1:], "o", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")
-	return outputValues(sc)
-}
-
-// outputValues are the -o/--output values as pflag, argparse and clap read
-// them: they drop the "=" of -o=FILE, which getopt keeps.
-func outputValues(sc argScan) []string {
 	var out []string
 	for _, v := range sc.val["-o"] {
 		out = append(out, strings.TrimPrefix(v, "="))
@@ -4009,47 +2484,24 @@ func outputValues(sc argScan) []string {
 	return append(out, sc.val["--output"]...)
 }
 
-// kustomizeWriteTargets extracts the paths standalone `kustomize` writes
-// (including inside a Contained sandbox where ruleRemote is walled):
-//   - build: `-o`/`--output` file or directory
-//   - localize: the destination (second positional), or a new directory under
-//     the current one when omitted
-//   - edit, create: the kustomization file in the current directory
-//   - cfg, fn: positional directories, which are rewritten in place, and the
-//     `--dest` and `--results-dir` outputs
-func kustomizeWriteTargets(args []string) []writeTarget {
-	idx := slices.IndexFunc(args, func(a string) bool {
-		switch a {
-		case "build", "localize", "edit", "create", "cfg", "fn":
-			return true
+// globalDockerArgs are the options before docker's subcommand.
+func globalDockerArgs(args []string) []string {
+	for i := 0; i < len(args); i++ {
+		if !strings.HasPrefix(args[i], "-") {
+			return args[:i]
 		}
-		return false
-	})
-	if idx < 0 {
-		return nil
-	}
-	rest := args[idx+1:]
-	switch args[idx] {
-	case "build":
-		// kustomize build -o DIR writes multiple YAML files when DIR is an
-		// existing directory (5883.6).
-		return modeTargets(writeSubtree, outputValues(scanArgs(rest, "oe", "--output", "--reorder", "--load-restrictor", "--network-name", "--helm-command")))
-	case "localize":
-		// --scope is localize's only flag that takes a value; kustomize
-		// refuses flags it doesn't know.
-		sc := scanArgs(rest, "", "--scope")
-		if len(sc.pos) >= 2 {
-			return modeTargets(writeSubtree, sc.pos[1:2])
+		switch args[i] {
+		case "-H", "--host", "--context", "-c", "--connection", "-l", "--log-level", "--config":
+			i++
 		}
-		return []writeTarget{{path: ".", mode: writeSubtree}}
-	case "edit", "create":
-		return directTargets([]string{"kustomization.yaml", "kustomization.yml", "Kustomization"})
-	default: // cfg, fn
-		sc := scanArgs(rest, "e", "--dest", "--results-dir")
-		paths := append(append([]string{"."}, sc.pos...), sc.values("--dest", "--results-dir")...)
-		return modeTargets(writeSubtree, paths)
 	}
+	return args
 }
+
+// hostReadOnly are what systemctl-like tools do without changing anything.
+var hostReadOnly = map[string]bool{"status": true, "is-active": true, "is-enabled": true, "is-failed": true, "is-system-running": true, "show": true, "cat": true,
+	"list-units": true, "list-timers": true, "list-unit-files": true, "list-sockets": true, "list-dependencies": true,
+	"list": true, "print": true, "blame": true, "version": true, "--version": true, "--status-all": true}
 
 // hostHit: changing the machine itself.
 func hostHit(name string, args []string) *guardHit {
@@ -4230,8 +2682,6 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 	var configFiles []string
 	var inputFiles []string
 	var deferCheckWgetExec []string
-	var deferCheckCurlWriteOut []string
-	var deferCheckCurlExpand string
 	switch name {
 	case "curl", "fetch":
 		sc := scanArgs(args, curlValShort, curlValLong...)
@@ -4240,15 +2690,8 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 		}
 		urls = append(sc.pos, sc.val["--url"]...)
 		configFiles = filterNonNullPaths(sc.values("-K", "--config"))
-		if name == "curl" {
-			deferCheckCurlWriteOut = sc.values("-w", "--write-out")
-			deferCheckCurlExpand = firstMatchingFlag(sc.flags, "--expand-")
-		}
 	case "wget":
 		sc := scanArgs(args, wgetValShort, wgetValLong...)
-		if sc.flags["--use-askpass"] {
-			return hit(ruleGuard, "running a command via wget --use-askpass", name, "--use-askpass")
-		}
 		if h := g.wgetExecuteHit(name, sc.values("-e", "--execute"), argOpen, true); h != nil {
 			return h
 		}
@@ -4258,12 +2701,6 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 		deferCheckWgetExec = sc.values("-e", "--execute")
 	case "aria2c":
 		sc := scanArgs(args, aria2cValShort, aria2cValLong...)
-		if hookFlag := firstMatchingFlag(sc.flags, "--on-"); hookFlag != "" {
-			return hit(ruleGuard, "running a command via aria2c event hook ("+hookFlag+")", name, hookFlag)
-		}
-		if sc.flags["--enable-rpc"] && !allValuesEqualFold(sc.val["--enable-rpc"], "false") {
-			return hit(ruleGuard, "starting an aria2c RPC server", name, "--enable-rpc")
-		}
 		if h := g.proxyValuesHit(name, sc.values("--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy"), false, argOpen); h != nil {
 			return h
 		}
@@ -4274,7 +2711,6 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 				continue
 			}
 			if !strings.Contains(p, "://") && !hostish(p) {
-				// aria2c treats non-URI positional arguments as local .torrent/.metalink files.
 				inputFiles = append(inputFiles, p)
 				continue
 			}
@@ -4304,8 +2740,6 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 			urls = sc.pos[:1]
 		}
 	default:
-		// Any other registered fetcher checks every positional URL so
-		// fetchers and downloadHit never diverge.
 		urls = scanArgs(args, "").pos
 	}
 	for _, u := range urls {
@@ -4357,14 +2791,6 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 			}
 		}
 	}
-	if deferCheckCurlExpand != "" {
-		return hit(ruleDownload, "fetching with curl variable expansion the guard can't read ("+deferCheckCurlExpand+")", name, deferCheckCurlExpand)
-	}
-	if len(deferCheckCurlWriteOut) > 0 {
-		if h := g.curlWriteOutHit(name, deferCheckCurlWriteOut); h != nil {
-			return h
-		}
-	}
 	if len(deferCheckWgetExec) > 0 {
 		if h := g.wgetExecuteHit(name, deferCheckWgetExec, argOpen, false); h != nil {
 			return h
@@ -4389,31 +2815,6 @@ func filterNonNullPaths(paths []string) []string {
 	return out
 }
 
-func firstMatchingFlag(flags map[string]bool, prefix string) string {
-	match := ""
-	for f := range flags {
-		if strings.HasPrefix(f, prefix) && (match == "" || f < match) {
-			match = f
-		}
-	}
-	return match
-}
-
-func allValuesEqualFold(vals []string, want string) bool {
-	if len(vals) == 0 {
-		return false
-	}
-	for _, v := range vals {
-		if !strings.EqualFold(v, want) {
-			return false
-		}
-	}
-	return true
-}
-
-// stripServerVarPrefix trims a leading $WAYPOINT_SERVER / $WP_SERVER reference
-// (braced or unbraced, respecting variable-name boundaries) and reports whether
-// it matched.
 func stripServerVarPrefix(s string) (string, bool) {
 	for _, v := range []string{"${WAYPOINT_SERVER}", "${WP_SERVER}"} {
 		if rest, ok := strings.CutPrefix(s, v); ok {
@@ -4428,8 +2829,6 @@ func stripServerVarPrefix(s string) (string, bool) {
 	return s, false
 }
 
-// splitURLAuthority strips an optional scheme ("scheme://") and splits raw at
-// the first path/query/fragment delimiter ('/', '?', '#').
 func splitURLAuthority(raw string) (auth, tail string) {
 	r := raw
 	if i := strings.Index(r, "://"); i >= 0 {
@@ -4441,9 +2840,6 @@ func splitURLAuthority(raw string) (auth, tail string) {
 	return r, ""
 }
 
-// isServerVarAuthority reports whether an authority component (before '/', '?',
-// '#') consists solely of $WAYPOINT_SERVER / $WP_SERVER (braced or unbraced)
-// with an optional numeric :port and no userinfo ('@') or extra host suffix.
 func isServerVarAuthority(auth string) bool {
 	if strings.Contains(auth, "@") {
 		return false
@@ -4455,8 +2851,6 @@ func isServerVarAuthority(auth string) bool {
 	return rest == "" || (len(rest) > 1 && rest[0] == ':' && isDigits(rest[1:]))
 }
 
-// hasUnresolvedNonServerVar reports whether exp still contains a shell variable
-// or substitution other than a leading $WAYPOINT_SERVER / $WP_SERVER URL prefix.
 func hasUnresolvedNonServerVar(exp string) bool {
 	if !strings.Contains(exp, "://") {
 		auth, tail := splitURLAuthority(exp)
@@ -4470,8 +2864,7 @@ func hasUnresolvedNonServerVar(exp string) bool {
 // expandFetchValues expands shell variables in a fetcher argument against the
 // outer shell's tracked vars (matching bash's argument-expansion order before
 // prefix assignments apply). Fails closed on overflow, truncation, custom IFS
-// (on unquoted arguments that bash word-splits), empty expansion, whitespace in
-// expanded values (word-splitting/flag injection), or unresolved non-server
+// (on unquoted arguments), empty expansion, whitespace, or unresolved non-server
 // variables inside unquoted arguments.
 func (g *guard) expandFetchValues(raw string, allowEmptyLiteral, unquoted bool) ([]string, bool) {
 	if !strings.Contains(raw, "$") && !strings.Contains(raw, subPlaceholder) {
@@ -4504,8 +2897,6 @@ func (g *guard) expandFetchValues(raw string, allowEmptyLiteral, unquoted bool) 
 	return exps, true
 }
 
-// expandGitConfigValues expands shell variables in a git -c value against the
-// outer shell's tracked vars without rejecting legitimate spaces (e.g. user.name).
 func (g *guard) expandGitConfigValues(raw string) ([]string, bool) {
 	if !strings.Contains(raw, "$") && !strings.Contains(raw, subPlaceholder) {
 		return []string{raw}, true
@@ -4594,112 +2985,6 @@ func (g *guard) curlRoutingHit(name string, sc argScan, argOpen func(string) boo
 	return nil
 }
 
-// hasASCIIPrefixFold reports whether s begins with ASCII prefix p,
-// case-insensitively without changing byte offsets.
-func hasASCIIPrefixFold(s, p string) bool {
-	if len(s) < len(p) {
-		return false
-	}
-	for i := 0; i < len(p); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != p[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// parseCurlWriteOut parses a curl -w/--write-out format string, returning any
-// %output{[>>]PATH} write targets, the format with %output{...} spans removed,
-// and unreadable=true if the format is read from a file (@file / @-) or has a
-// malformed/unclosed %output directive.
-func parseCurlWriteOut(format string) (targets []string, rest string, unreadable bool) {
-	if strings.HasPrefix(format, "@") {
-		return nil, "", true
-	}
-	var b strings.Builder
-	i := 0
-	for i < len(format) {
-		rel := strings.IndexByte(format[i:], '%')
-		if rel < 0 {
-			b.WriteString(format[i:])
-			break
-		}
-		if !hasASCIIPrefixFold(format[i+rel:], "%output") {
-			b.WriteString(format[i : i+rel+1])
-			i += rel + 1
-			continue
-		}
-		b.WriteString(format[i : i+rel])
-		pos := i + rel + len("%output")
-		if pos >= len(format) || format[pos] != '{' {
-			unreadable = true
-			i = pos
-			continue
-		}
-		end := strings.IndexByte(format[pos+1:], '}')
-		if end < 0 {
-			unreadable = true
-			if p := strings.TrimPrefix(format[pos+1:], ">>"); p != "" {
-				targets = append(targets, p)
-			}
-			break
-		}
-		path := strings.TrimPrefix(format[pos+1:pos+1+end], ">>")
-		if path == "" {
-			unreadable = true
-		} else {
-			targets = append(targets, path)
-		}
-		i = pos + 1 + end + 1
-	}
-	return targets, b.String(), unreadable
-}
-
-func (g *guard) curlWriteOutHit(name string, vals []string) *guardHit {
-	for _, raw := range vals {
-		_, _, rawUnreadable := parseCurlWriteOut(raw)
-		if rawUnreadable {
-			if strings.HasPrefix(raw, "@") {
-				return hit(ruleDownload, "reading curl write-out format from a file the guard can't read", name, cut(raw, 80))
-			}
-			return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(raw, 60)+")", name, cut(raw, 80))
-		}
-		if !strings.Contains(raw, "$") && !strings.Contains(raw, subPlaceholder) {
-			continue
-		}
-		vars := g.cmdVars()
-		if tooManyCandidates(raw, vars) {
-			return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(raw, 60)+")", name, cut(raw, 80))
-		}
-		exps, fit := expandShellVars(raw, g.site.home, vars, false, &g.expandSteps)
-		if !fit || g.expandSteps > maxGuardTotalSteps || len(exps) == 0 {
-			return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(raw, 60)+")", name, cut(raw, 80))
-		}
-		for _, exp := range exps {
-			targets, rest, unreadable := parseCurlWriteOut(exp)
-			if unreadable {
-				if strings.HasPrefix(exp, "@") {
-					return hit(ruleDownload, "reading curl write-out format from a file the guard can't read", name, cut(raw, 80))
-				}
-				return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(exp, 60)+")", name, cut(raw, 80))
-			}
-			if len(targets) > 0 {
-				if h := g.checkWriteTargets(directTargets(targets)); h != nil {
-					return h
-				}
-			}
-			if strings.Contains(rest, "$") || strings.Contains(rest, subPlaceholder) {
-				return hit(ruleDownload, "writing curl output with a write-out format the guard can't read ("+cut(raw, 60)+")", name, cut(raw, 80))
-			}
-		}
-	}
-	return nil
-}
-
 // parseWgetExecute parses one `wget -e` / `--execute` directive and normalizes
 // its command name the way GNU Wget does (case-insensitive, stripping all `-`
 // and `_`).
@@ -4726,8 +3011,6 @@ func parseWgetExecute(exp string) (normKey, val string, ok bool) {
 }
 
 var (
-	// wgetSafeExecuteKeys are normalized GNU Wget -e/--execute directives that
-	// neither reroute traffic nor read external config/URL files nor write files.
 	wgetSafeExecuteKeys = map[string]bool{
 		"robots": true, "noproxy": true, "useproxy": true, "quiet": true, "verbose": true,
 		"timeout": true, "readtimeout": true, "connecttimeout": true, "dnstimeout": true,
@@ -4739,30 +3022,9 @@ var (
 		"retryonhttperror": true, "compression": true, "adjustextension": true,
 		"postdata": true, "bodydata": true, "method": true,
 	}
-	// wgetWriteExecuteKeys are normalized GNU Wget -e/--execute directives that
-	// name output files or directories (checked by wgetWriteTargets).
 	wgetWriteExecuteKeys = map[string]bool{
 		"outputdocument": true, "directoryprefix": true, "logfile": true,
 		"outputfile": true, "appendoutput": true, "savecookies": true,
-		"hstsfile": true, "warcfile": true, "warctempdir": true, "rejectedlog": true,
-	}
-	// wgetAuxWriteFlags are wget flags (besides -O/--output-document and
-	// -P/--directory-prefix) whose values are filesystem write targets.
-	wgetAuxWriteFlags = []string{
-		"-o", "--output-file", "-a", "--append-output", "--save-cookies",
-		"--hsts-file", "--warc-file", "--warc-tempdir", "--rejected-log",
-	}
-	// curlAuxWriteFlags are curl flags (besides -o/--output, --output-dir, and
-	// -w/--write-out %output{}) whose values are filesystem write targets.
-	curlAuxWriteFlags = []string{
-		"-D", "--dump-header", "-c", "--cookie-jar", "--stderr", "--trace",
-		"--trace-ascii", "--libcurl", "--etag-save", "--hsts", "--alt-svc",
-	}
-	// aria2cAuxWriteFlags are aria2c flags (besides -d/--dir, -o/--out,
-	// -l/--log, and --index-out) whose values are filesystem write targets.
-	aria2cAuxWriteFlags = []string{
-		"--save-session", "--save-cookies", "--server-stat-of",
-		"--dht-file-path", "--dht-file-path6",
 	}
 )
 
@@ -4793,9 +3055,6 @@ func (g *guard) wgetExecuteHit(name string, vals []string, argOpen func(string) 
 				continue
 			}
 			if wgetWriteExecuteKeys[norm] {
-				// If the directive key itself came from a variable (e.g.
-				// OPT="output_document=/etc/passwd"; wget -e "$OPT"),
-				// wgetWriteTargets could not see the write target before expansion.
 				if origNorm, _, origOK := parseWgetExecute(raw); !origOK || !wgetWriteExecuteKeys[origNorm] {
 					if !proxyOnly {
 						return hit(ruleDownload, "configuring wget write target via variable the guard can't verify ("+cut(raw, 60)+")", name, cut(raw, 80))
@@ -4825,62 +3084,6 @@ func (g *guard) wgetExecuteHit(name string, vals []string, argOpen func(string) 
 	return nil
 }
 
-func wgetWriteTargets(args []string) []writeTarget {
-	sc := scanArgs(args, wgetValShort, wgetValLong...)
-	dirMode := writeDirect
-	if sc.flags["-r"] || sc.flags["--recursive"] || sc.flags["-m"] || sc.flags["--mirror"] ||
-		sc.flags["-p"] || sc.flags["--page-requisites"] || sc.flags["-x"] || sc.flags["--force-directories"] ||
-		sc.flags["--content-disposition"] {
-		dirMode = writeSubtree
-	}
-	var out []writeTarget
-	hasExplicitOutputDoc := false
-	for _, o := range sc.values("-O", "--output-document") {
-		hasExplicitOutputDoc = true
-		if o != "" && o != "-" {
-			out = append(out, writeTarget{path: o, mode: writeDirect})
-		}
-	}
-	destDirs := append([]string(nil), sc.values("-P", "--directory-prefix")...)
-	out = append(out, directTargets(sc.values(wgetAuxWriteFlags...))...)
-	spider := sc.flags["--spider"]
-	isOn := func(v string) bool {
-		return strings.EqualFold(v, "on") || strings.EqualFold(v, "true") || v == "1"
-	}
-	for _, raw := range sc.values("-e", "--execute") {
-		if norm, v, ok := parseWgetExecute(raw); ok {
-			switch {
-			case norm == "spider" && isOn(v):
-				spider = true
-			case (norm == "recursive" || norm == "mirror" || norm == "pagerequisites" ||
-				norm == "forcedirectories" || norm == "contentdisposition") && isOn(v):
-				dirMode = writeSubtree
-			case norm == "outputdocument":
-				hasExplicitOutputDoc = true
-				if v != "" && v != "-" {
-					out = append(out, writeTarget{path: v, mode: writeDirect})
-				}
-			case norm == "directoryprefix":
-				if v != "" && v != "-" {
-					destDirs = append(destDirs, v)
-				}
-			case wgetWriteExecuteKeys[norm] && v != "" && v != "-":
-				out = append(out, writeTarget{path: v, mode: writeDirect})
-			}
-		}
-	}
-	help := sc.flags["-h"] || sc.flags["--help"] || sc.flags["-V"] || sc.flags["--version"]
-	if !hasExplicitOutputDoc && !spider && !help && len(sc.pos) > 0 {
-		if len(destDirs) == 0 {
-			destDirs = []string{"."}
-		}
-		out = appendJoinedURLDest(out, destDirs, sc.pos, dirMode)
-	} else if len(destDirs) > 0 {
-		out = append(out, modeTargets(dirMode, destDirs)...)
-	}
-	return out
-}
-
 func consumeHostColon(s string) (host, rest string, ok bool) {
 	if strings.HasPrefix(s, "[") {
 		end := strings.IndexByte(s, ']')
@@ -4896,9 +3099,6 @@ func consumeHostColon(s string) (host, rest string, ok bool) {
 	return strings.Cut(s, ":")
 }
 
-// parseCurlResolveAddrs parses curl's --resolve value ([+]HOST:PORT:ADDR[,ADDR]...
-// or -HOST:PORT) and returns all target addresses. Returns ok=false on malformed
-// or dynamic values so the caller fails closed.
 func parseCurlResolveAddrs(s string) ([]string, bool) {
 	if s == "" {
 		return nil, false
@@ -4930,8 +3130,6 @@ func parseCurlResolveAddrs(s string) ([]string, bool) {
 	return addrs, len(addrs) > 0
 }
 
-// parseCurlConnectToHost parses curl's --connect-to value (HOST1:PORT1:HOST2:PORT2)
-// and returns HOST2 (empty when only the port is overridden).
 func parseCurlConnectToHost(s string) (string, bool) {
 	_, rest, ok := consumeHostColon(s)
 	if !ok {
@@ -4952,7 +3150,7 @@ func parseCurlConnectToHost(s string) (string, bool) {
 // read as addresses or other options.
 var (
 	curlValShort = "oHdXuAebcFTwmxKrEzYyUCDQ"
-	curlValLong  = []string{"--output", "--output-dir", "--url", "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--request", "--user",
+	curlValLong  = []string{"--output", "--url", "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--request", "--user",
 		"--user-agent", "--referer", "--cookie", "--cookie-jar", "--form", "--upload-file", "--write-out", "--max-time", "--connect-timeout", "--proxy", "--preproxy",
 		"--socks4", "--socks4a", "--socks5", "--socks5-hostname", "--config",
 		"--range", "--cert", "--key", "--cacert", "--capath", "--retry", "--retry-delay", "--retry-max-time", "--json", "--limit-rate", "--max-filesize",
@@ -4960,14 +3158,11 @@ var (
 		"--form-string", "--trace", "--trace-ascii", "--libcurl", "--etag-save", "--etag-compare", "--hsts", "--alt-svc", "--max-redirs"}
 	aria2cValShort = "dosjxkUilTM"
 	aria2cValLong  = []string{"--dir", "--out", "--header", "--input-file", "--torrent-file", "--metalink-file", "--conf-path", "--user-agent", "--max-connection-per-server", "--split",
-		"--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy", "--log", "--save-session", "--save-cookies", "--load-cookies",
-		"--server-stat-of", "--server-stat-if", "--dht-file-path", "--dht-file-path6", "--index-out",
-		"--on-download-start", "--on-download-pause", "--on-download-stop", "--on-download-complete", "--on-download-error", "--on-bt-download-complete"}
+		"--all-proxy", "--http-proxy", "--https-proxy", "--ftp-proxy", "--log"}
 	wgetValShort = "oOaPeUTtwQiBlADIX"
 	wgetValLong  = []string{"--output-document", "--output-file", "--append-output", "--directory-prefix", "--execute", "--config", "--user-agent", "--timeout",
 		"--tries", "--wait", "--limit-rate", "--input-file", "--base", "--header", "--post-data", "--post-file", "--user", "--password", "--http-user", "--http-password",
-		"--referer", "--load-cookies", "--save-cookies", "--hsts-file", "--warc-file", "--warc-tempdir", "--warc-header", "--warc-max-size", "--warc-dedup",
-		"--rejected-log", "--bind-address", "--ca-certificate", "--certificate", "--private-key", "--accept", "--reject",
+		"--referer", "--load-cookies", "--save-cookies", "--bind-address", "--ca-certificate", "--certificate", "--private-key", "--accept", "--reject",
 		"--method", "--body-data", "--body-file", "--max-redirect"}
 	httpValShort = "AaoHpsP"
 	httpValLong  = []string{"--auth", "--auth-type", "--output", "--session", "--session-read-only", "--timeout", "--proxy", "--verify", "--cert", "--cert-key",
@@ -4992,11 +3187,10 @@ func hostish(u string) bool {
 // urlHost is the host of an address as written in a command; "" when it
 // can't be known. $WAYPOINT_SERVER stands for the server's host.
 func (g *guard) urlHost(raw string) string {
-	auth, _ := splitURLAuthority(raw)
-	if isServerVarAuthority(auth) {
+	r, _ := splitURLAuthority(raw)
+	if isServerVarAuthority(r) {
 		return g.server
 	}
-	r := auth
 	if i := strings.LastIndex(r, "@"); i >= 0 {
 		r = r[i+1:]
 	}
@@ -5113,10 +3307,10 @@ func gitTagMutates(args []string) bool {
 }
 
 // gitSafeConfigKeys is the strictly audited allow-list of pure data/formatting
-// git config keys that never execute external programs (such as merge strategy
-// binaries via pull.twohead), load external config files, reroute proxies/URLs,
-// or weaken repository safety checks. Any key outside this allow-list (and the
-// value-checked keys in gitDangerousConfigHit) fails closed.
+// git config keys that never execute external programs, load external config
+// files, reroute proxies/URLs, or weaken repository safety checks. Any key
+// outside this allow-list (and the value-checked keys in gitDangerousConfigHit)
+// fails closed.
 var gitSafeConfigKeys = map[string]bool{
 	"user.name": true, "user.email": true, "user.useconfigonly": true,
 	"commit.gpgsign": true, "commit.verbose": true, "commit.cleanup": true, "commit.status": true,
@@ -5160,10 +3354,6 @@ var gitSafeConfigKeys = map[string]bool{
 	"i18n.commitencoding": true, "i18n.logoutputencoding": true,
 }
 
-// gitDangerousConfigHit reports a guard hit unless key/vals match the strict
-// allow-list of harmless git settings (gitSafeConfigKeys, color.*, advice.*,
-// pretty.*, and value-checked core.fsmonitor, core.pager/pager.*,
-// core.editor/sequence.editor, empty credential.helper, and non-shell alias.*).
 func gitDangerousConfigHit(key string, vals []string, known bool, what string) *guardHit {
 	kl := strings.ToLower(strings.TrimSpace(key))
 	if kl == "" || strings.Contains(kl, "$") || strings.Contains(kl, subPlaceholder) {
@@ -5183,7 +3373,6 @@ func gitDangerousConfigHit(key string, vals []string, known bool, what string) *
 		}
 		for _, v := range vals {
 			vl := strings.ToLower(strings.TrimSpace(v))
-			// true enables git's built-in fsmonitor daemon without running a hook command.
 			if v == guardUnknownVal || (vl != "" && vl != "false" && vl != "true") {
 				return hit(ruleGuard, "running a command via git config "+key, "git", what)
 			}
@@ -5251,8 +3440,6 @@ type gitGlobalOpt struct {
 	val  string
 }
 
-// parseGitGlobals walks git global options before the subcommand verb,
-// returning them in order along with the verb and the index of its subargs.
 func parseGitGlobals(args []string) (opts []gitGlobalOpt, verb string, subIdx int) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -5292,8 +3479,6 @@ func parseGitGlobals(args []string) (opts []gitGlobalOpt, verb string, subIdx in
 	return opts, "", len(args)
 }
 
-// gitConfigFlagHit checks global git -c / --config-env options before the
-// subcommand and `git clone -c/--config` options.
 func (g *guard) gitConfigFlagHit(args []string) *guardHit {
 	checkKV := func(raw, what string) *guardHit {
 		key, val, hasVal := strings.Cut(raw, "=")
@@ -5355,9 +3540,6 @@ func (g *guard) gitConfigFlagHit(args []string) *guardHit {
 	return nil
 }
 
-// parseGitConfigParameters parses git's GIT_CONFIG_PARAMETERS value (space-
-// separated sq-quoted entries like `'alias.pwn'='!sudo id'` or `'k=v'`).
-// Returns ok=false on unclosed quotes so callers fail closed.
 func parseGitConfigParameters(s string) ([]string, bool) {
 	var out []string
 	var buf strings.Builder
@@ -5405,8 +3587,6 @@ func parseGitConfigParameters(s string) ([]string, bool) {
 	return out, true
 }
 
-// gitConfigEnvHit inspects tracked GIT_CONFIG_KEY_* / GIT_CONFIG_VALUE_* pairs
-// and GIT_CONFIG_PARAMETERS in g.vars for dangerous config overrides.
 func (g *guard) gitConfigEnvHit() *guardHit {
 	for k, keys := range g.vars {
 		idx, ok := strings.CutPrefix(k, "GIT_CONFIG_KEY_")
@@ -5596,68 +3776,50 @@ func gitSymbolicRefMutates(args []string) bool {
 // gitHit: a git command that changes a repository other than the session's,
 // by cd, -C, --git-dir, GIT_DIR, GIT_WORK_TREE, or --work-tree.
 func (g *guard) gitHit(args []string) *guardHit {
-	workDirs := g.candidateDirs()
-	absWorkDir := false
+	workDir := g.dir
 	var dirs []string
-	resolveGitArg := func(bases []string, raw string) ([]string, bool) {
+	resolveGitArg := func(base, raw string) []string {
 		var out []string
-		allAbs := false
-		add := func(base, exp string) {
-			if p := g.site.resolve(base, exp); p != "" && !slices.Contains(out, p) {
+		add := func(exp string) {
+			if p := g.site.resolve(base, exp); p != "" {
 				out = append(out, p)
 			}
 		}
 		exps := g.expandPaths(raw, false)
-		if len(exps) > 0 {
-			allAbs = true
-			for _, exp := range exps {
-				if !filepath.IsAbs(exp) && exp != "~" && !strings.HasPrefix(exp, "~/") {
-					allAbs = false
-				}
-				for _, base := range bases {
-					add(base, exp)
-				}
-			}
+		for _, exp := range exps {
+			add(exp)
 		}
 		if strings.Contains(raw, "$") || strings.Contains(raw, subPlaceholder) {
-			allAbs = false
 			skipAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
 			for _, stripped := range g.expandPaths(raw, true) {
 				if stripped == "" || (skipAbs && strings.HasPrefix(stripped, "/")) {
 					continue
 				}
-				for _, base := range bases {
-					add(base, stripped)
-				}
+				add(stripped)
 			}
 		}
-		return out, allAbs
+		return out
 	}
 	if gd, ok := lookupPathVars("GIT_DIR", g.site.home, g.vars); ok {
 		for _, v := range gd {
-			ps, _ := resolveGitArg(workDirs, v)
-			dirs = append(dirs, ps...)
+			dirs = append(dirs, resolveGitArg(workDir, v)...)
 		}
 	}
 	if wt, ok := lookupPathVars("GIT_WORK_TREE", g.site.home, g.vars); ok {
 		for _, v := range wt {
-			ps, _ := resolveGitArg(workDirs, v)
-			dirs = append(dirs, ps...)
+			dirs = append(dirs, resolveGitArg(workDir, v)...)
 		}
 	}
 	opts, verb, subIdx := parseGitGlobals(args)
 	for _, opt := range opts {
 		switch opt.kind {
 		case "-C", "--work-tree":
-			if ps, isAbs := resolveGitArg(workDirs, opt.val); len(ps) > 0 {
-				workDirs = ps
-				if isAbs {
-					absWorkDir = true
-				}
+			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
+				workDir = ps[0]
 				dirs = append(dirs, ps...)
 			}
 		case "--git-dir":
-			if ps, _ := resolveGitArg(workDirs, opt.val); len(ps) > 0 {
+			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
 				dirs = append(dirs, ps...)
 			}
 		}
@@ -5665,7 +3827,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 	if verb == "" || !gitVerbMutates(verb, args[subIdx:]) {
 		return nil
 	}
-	dirs = append(dirs, workDirs...)
+	dirs = append(dirs, workDir)
 	for _, d := range dirs {
 		if g.site.foreign(d) {
 			h := hit(ruleRepo, "changing a repository other than this session's", "git", d, verb)
@@ -5673,52 +3835,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 			return h
 		}
 	}
-	if !absWorkDir && g.dirOverflow {
-		return hit(ruleGuard, "working directory has more conditional branches than the guard checks", "git", verb)
-	}
 	return nil
-}
-
-type writeMode uint8
-
-const (
-	writeDirect      writeMode = iota // single file, redirect, or direct-entry write into a dir
-	writeEmptyDir                     // mkdir / rmdir / install -d: only makes or removes an empty dir
-	writeSubtree                      // recursive/archive write into a dir tree (cp -r, rsync, tar -x, unzip, kustomize localize/cfg/fn, chmod -R, patch -d)
-	writeDestroyTree                  // recursive deletion or move of an entire directory tree (rm -r, mv sources, tar --remove-files)
-)
-
-type writeTarget struct {
-	path string
-	mode writeMode
-}
-
-func modeTargets(mode writeMode, paths []string) []writeTarget {
-	if len(paths) == 0 {
-		return nil
-	}
-	out := make([]writeTarget, 0, len(paths))
-	for _, p := range paths {
-		out = append(out, writeTarget{path: p, mode: mode})
-	}
-	return out
-}
-
-func directTargets(paths []string) []writeTarget {
-	return modeTargets(writeDirect, paths)
-}
-
-// pathBaseLiteral returns the final path element of s when s is a concrete,
-// non-variable file/dir name (not empty, ".", "..", or "/").
-func pathBaseLiteral(s string) string {
-	if s == "" || strings.Contains(s, "$") || strings.Contains(s, subPlaceholder) || strings.Contains(s, guardFoundPrefix) || strings.Contains(s, guardFetchMark) {
-		return ""
-	}
-	b := filepath.Base(strings.TrimRight(s, "/"))
-	if b == "" || b == "." || b == ".." || b == "/" {
-		return ""
-	}
-	return b
 }
 
 // writes checks where a command writes: redirects and the files the usual
@@ -5727,16 +3844,9 @@ func pathBaseLiteral(s string) string {
 // and by their concrete parent directory so $ paths never silently skip guard
 // checks (WP-2182).
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
-	targets := directTargets(c.Redirs)
+	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
-	return g.checkWriteTargets(targets)
-}
-
-// checkWriteTargets checks each typed write target.
-func (g *guard) checkWriteTargets(targets []writeTarget) *guardHit {
-	baseDirs := g.candidateDirs()
-	for _, wt := range targets {
-		t := wt.path
+	for _, t := range targets {
 		if tooManyCandidates(t, g.vars) {
 			if h := g.keep(hit(ruleGuard, "a write target with more combinations of variable values than the guard checks", "write", t)); h != nil {
 				return h
@@ -5750,23 +3860,6 @@ func (g *guard) checkWriteTargets(targets []writeTarget) *guardHit {
 		// it would turn a staged path into an absolute one.
 		skipStripAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
 		for _, exp := range exps {
-			if strings.Contains(exp, guardFetchMark) {
-				continue
-			}
-			cleaned := filepath.Clean(exp)
-			if id, ok := parseFoundToken(cleaned); ok {
-				if h := g.foundWriteHit(id, wt.mode); h != nil {
-					return h
-				}
-				continue
-			}
-			if len(g.subFinds) > 0 && strings.HasPrefix(cleaned, subPlaceholder) {
-				for _, id := range g.subFinds {
-					if h := g.foundWriteHit(id, wt.mode); h != nil {
-						return h
-					}
-				}
-			}
 			dynamic := strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)
 			if dynamic {
 				if rule, reason := protectedPathEnvVar(exp); rule != "" {
@@ -5775,36 +3868,27 @@ func (g *guard) checkWriteTargets(targets []writeTarget) *guardHit {
 					}
 				}
 			}
-			for _, baseDir := range baseDirs {
-				if p := g.site.resolveLiteral(baseDir, exp); p != "" && !strings.HasPrefix(p, "/dev/") {
-					if h := g.keep(g.writeHit(p, wt.mode)); h != nil {
-						return h
-					}
-				}
-				if dynamic {
-					if dir := concreteDirPrefix(baseDir, exp); dir != "" && !strings.HasPrefix(dir, "/dev/") {
-						if h := g.dynamicWriteHit(dir, t); h != nil {
-							return h
-						}
-					}
+			if p := g.site.resolveLiteral(g.dir, exp); p != "" && !strings.HasPrefix(p, "/dev/") {
+				if h := g.keep(g.writeHit(p)); h != nil {
+					return h
 				}
 			}
-			if g.dirOverflow && !filepath.IsAbs(exp) && exp != "~" && !strings.HasPrefix(exp, "~/") && !strings.HasPrefix(exp, "/dev/") {
-				if h := g.keep(hit(ruleGuard, "working directory has more conditional branches than the guard checks", "write", t)); h != nil {
-					return h
+			if dynamic {
+				if dir := concreteDirPrefix(g.dir, exp); dir != "" && !strings.HasPrefix(dir, "/dev/") {
+					if h := g.dynamicWriteHit(dir, t); h != nil {
+						return h
+					}
 				}
 			}
 		}
 		if strings.Contains(t, "$") || strings.Contains(t, subPlaceholder) {
 			for _, stripped := range g.expandPaths(t, true) {
-				if stripped == "" || strings.Contains(stripped, guardFetchMark) || (skipStripAbs && strings.HasPrefix(stripped, "/")) {
+				if stripped == "" || (skipStripAbs && strings.HasPrefix(stripped, "/")) {
 					continue
 				}
-				for _, baseDir := range baseDirs {
-					if p := g.site.resolveLiteral(baseDir, stripped); p != "" && !strings.HasPrefix(p, "/dev/") {
-						if h := g.keep(g.writeHit(p, wt.mode)); h != nil {
-							return h
-						}
+				if p := g.site.resolveLiteral(g.dir, stripped); p != "" && !strings.HasPrefix(p, "/dev/") {
+					if h := g.keep(g.writeHit(p)); h != nil {
+						return h
 					}
 				}
 			}
@@ -5863,11 +3947,7 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 	case len(args) > 0:
 		patch = args[0]
 	case !c.RedirIn && !c.PipeIn:
-		if c.Heredoc != "" {
-			patch, literal = c.Heredoc, !c.HeredocExpands
-		} else if len(g.pipeScripts) == 1 && g.pipeScripts[0].isHeredoc {
-			patch, literal = g.pipeScripts[0].text, !g.pipeScripts[0].expands
-		}
+		patch, literal = c.Heredoc, !c.HeredocExpands
 	}
 	// An unquoted heredoc or shell-expanded argument can synthesize new
 	// *** Add File headers or execute $(...) via $, backticks, or backslashes.
@@ -5879,52 +3959,30 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 		return unread
 	}
 	for _, raw := range paths {
-		if !path.IsAbs(raw) && (g.lost || g.dirOverflow) {
+		if !path.IsAbs(raw) && g.lost {
 			return unread
 		}
-		for _, baseDir := range g.candidateDirs() {
-			p := g.site.resolveLiteral(baseDir, raw)
-			if p == "" {
-				return unread
-			}
-			if h := g.keep(g.fileHit(p)); h != nil {
-				return h
-			}
+		p := g.site.resolveLiteral(g.dir, raw)
+		if p == "" {
+			return unread
+		}
+		if h := g.keep(g.fileHit(p)); h != nil {
+			return h
 		}
 	}
 	return nil
 }
 
-// containsSessionRoot reports whether p is equal to or an ancestor of the
-// session's repository root or initial working directory, where project-level
-// harness configs (.claude/settings.json, .agents/hooks.json, etc.) live.
-func (g *guard) containsSessionRoot(p string) bool {
-	if g.site.has && within(p, g.site.repo.root) {
-		return true
-	}
-	return g.site.cwd != "" && within(p, g.site.cwd)
-}
-
-// writeHit checks one path a command writes. Directory-level writes check
-// dedicated protected directories; subtree/recursive operations also check
-// ancestors of user-global, Waypoint-state, and host protected paths, and
-// recursive deletion/move also protects the session's repository root.
-func (g *guard) writeHit(p string, mode writeMode) *guardHit {
-	subtree := mode == writeSubtree || mode == writeDestroyTree
+// writeHit checks one path a command writes.
+func (g *guard) writeHit(p string) *guardHit {
 	switch {
 	case reDaemonJSON.MatchString(p):
 		return hit(ruleHost, "touching the Docker daemon's configuration", "write", p)
-	case loosensGuard(p),
-		mode != writeEmptyDir && isProtectedGuardDir(p),
-		subtree && containsProtectedGuardPath(p),
-		mode == writeDestroyTree && g.containsSessionRoot(p):
+	case loosensGuard(p):
 		return hit(ruleGuard, "changing agent settings, hooks or skills", "write", p)
-	case isWaypointState(p),
-		mode != writeEmptyDir && isWaypointStateDir(p),
-		subtree && containsWaypointState(p):
+	case isWaypointState(p):
 		return hit(ruleGuard, stateWhy, "write", p)
-	case isHostPath(p),
-		subtree && containsHostPath(p):
+	case isHostPath(p):
 		return hit(ruleHost, "writing into the host's system directories", "write", p)
 	case g.site.foreign(p):
 		h := hit(ruleRepo, "writing into a repository other than this session's", "write", p)
@@ -5934,104 +3992,23 @@ func (g *guard) writeHit(p string, mode writeMode) *guardHit {
 	return nil
 }
 
-// appendJoinedDest emits each dest and, for every concrete source basename,
-// filepath.Join(dest, base) so copying/moving a named protected file or dir
-// into a parent directory (e.g. `cp /tmp/.claude.json ~` or `cp -r /tmp/.claude .`)
-// is caught even when dest itself is not a protected directory.
-func appendJoinedDest(out []writeTarget, dests, srcs []string, mode writeMode) []writeTarget {
-	for _, d := range dests {
-		out = append(out, writeTarget{path: d, mode: mode})
-		for _, s := range srcs {
-			if base := pathBaseLiteral(s); base != "" {
-				out = append(out, writeTarget{path: filepath.Join(d, base), mode: mode})
-			}
-		}
-	}
-	return out
-}
-
-// writeTargets are the paths a command writes, with their mutation mode, as
-// far as its name and arguments say.
-func writeTargets(name string, args []string) []writeTarget {
+// writeTargets are the paths a command writes, as far as its name and
+// arguments say.
+func writeTargets(name string, args []string) []string {
 	switch name {
 	case "tee":
-		return directTargets(scanArgs(args, "").pos)
-	case "cp":
-		sc := scanArgs(args, "tS", "--target-directory", "--suffix")
-		mode := writeDirect
-		if sc.flags["-r"] || sc.flags["-R"] || sc.flags["-a"] || sc.flags["--recursive"] || sc.flags["--archive"] {
-			mode = writeSubtree
+		return scanArgs(args, "").pos
+	case "cp", "install", "ln", "rsync", "mv":
+		sc := scanArgs(args, "tSt", "--target-directory", "--suffix")
+		if t := append(sc.val["-t"], sc.val["--target-directory"]...); len(t) > 0 {
+			return t
 		}
-		if t := sc.values("-t", "--target-directory"); len(t) > 0 {
-			return appendJoinedDest(nil, t, sc.pos, mode)
-		}
-		if len(sc.pos) >= 2 {
-			return appendJoinedDest(nil, sc.pos[len(sc.pos)-1:], sc.pos[:len(sc.pos)-1], mode)
-		}
-	case "mv":
-		sc := scanArgs(args, "tS", "--target-directory", "--suffix")
-		var srcs, dests []string
-		if t := sc.values("-t", "--target-directory"); len(t) > 0 {
-			dests = t
-			srcs = sc.pos
-		} else if len(sc.pos) >= 2 {
-			dests = sc.pos[len(sc.pos)-1:]
-			srcs = sc.pos[:len(sc.pos)-1]
-		} else {
-			srcs = sc.pos
-		}
-		out := modeTargets(writeDestroyTree, srcs)
-		destMode := writeDirect
-		if sc.flags["-T"] || sc.flags["--no-target-directory"] {
-			destMode = writeSubtree
-		}
-		return appendJoinedDest(out, dests, srcs, destMode)
-	case "install":
-		sc := scanArgs(args, "tSmogZ", "--target-directory", "--suffix", "--mode", "--owner", "--group", "--context")
-		if sc.flags["-d"] || sc.flags["--directory"] {
-			return modeTargets(writeEmptyDir, sc.pos)
-		}
-		if t := sc.values("-t", "--target-directory"); len(t) > 0 {
-			return appendJoinedDest(nil, t, sc.pos, writeDirect)
+		if name == "mv" {
+			return sc.pos
 		}
 		if len(sc.pos) >= 2 {
-			return appendJoinedDest(nil, sc.pos[len(sc.pos)-1:], sc.pos[:len(sc.pos)-1], writeDirect)
+			return sc.pos[len(sc.pos)-1:]
 		}
-	case "ln":
-		sc := scanArgs(args, "tS", "--target-directory", "--suffix")
-		if t := sc.values("-t", "--target-directory"); len(t) > 0 {
-			return appendJoinedDest(nil, t, sc.pos, writeDirect)
-		}
-		if len(sc.pos) >= 2 {
-			return appendJoinedDest(nil, sc.pos[len(sc.pos)-1:], sc.pos[:len(sc.pos)-1], writeDirect)
-		}
-		if len(sc.pos) == 1 {
-			return appendJoinedDest(nil, []string{"."}, sc.pos, writeDirect)
-		}
-	case "rsync":
-		sc := scanArgs(args, "eT", "--rsh", "--exclude", "--include", "--filter", "--port",
-			"--temp-dir", "--backup-dir", "--suffix", "--compare-dest", "--copy-dest",
-			"--link-dest", "--files-from", "--exclude-from", "--include-from", "--log-file")
-		var out []writeTarget
-		if sc.flags["--remove-source-files"] && len(sc.pos) >= 2 {
-			out = append(out, modeTargets(writeDestroyTree, sc.pos[:len(sc.pos)-1])...)
-		}
-		if len(sc.pos) >= 2 {
-			srcs := sc.pos[:len(sc.pos)-1]
-			destMode := writeDirect
-			if sc.flags["-r"] || sc.flags["-a"] || sc.flags["-d"] || sc.flags["--recursive"] || sc.flags["--archive"] || sc.flags["--dirs"] {
-				destMode = writeSubtree
-			} else {
-				for _, s := range srcs {
-					if strings.HasSuffix(s, "/") {
-						destMode = writeSubtree
-						break
-					}
-				}
-			}
-			out = appendJoinedDest(out, sc.pos[len(sc.pos)-1:], srcs, destMode)
-		}
-		return out
 	case "sed":
 		sc := scanArgs(args, "ef", "--expression", "--file")
 		inplace := sc.flags["--in-place"]
@@ -6044,860 +4021,53 @@ func writeTargets(name string, args []string) []writeTarget {
 			return nil
 		}
 		if len(sc.val["-e"])+len(sc.val["-f"])+len(sc.val["--expression"])+len(sc.val["--file"]) == 0 && len(sc.pos) > 0 {
-			return directTargets(sc.pos[1:])
+			return sc.pos[1:]
 		}
-		return directTargets(sc.pos)
+		return sc.pos
 	case "dd":
-		var out []writeTarget
+		var out []string
 		for _, a := range args {
 			if v, ok := strings.CutPrefix(a, "of="); ok {
-				out = append(out, writeTarget{path: v, mode: writeDirect})
+				out = append(out, v)
 			}
 		}
 		return out
 	case "chmod", "chown", "chgrp":
 		sc := scanArgs(args, "", "--reference")
-		mode := writeDirect
-		if sc.flags["-R"] || sc.flags["--recursive"] {
-			mode = writeSubtree
-		}
-		if len(sc.val["--reference"]) > 0 {
-			return modeTargets(mode, sc.pos)
-		}
 		if len(sc.pos) > 1 {
-			return modeTargets(mode, sc.pos[1:])
+			return sc.pos[1:]
 		}
-	case "rm":
-		sc := scanArgs(args, "")
-		mode := writeDirect
-		if sc.flags["-r"] || sc.flags["-R"] || sc.flags["--recursive"] {
-			mode = writeDestroyTree
-		}
-		return modeTargets(mode, sc.pos)
-	case "mkdir":
-		return modeTargets(writeEmptyDir, scanArgs(args, "mZ", "--mode", "--context").pos)
-	case "rmdir":
-		return modeTargets(writeEmptyDir, scanArgs(args, "").pos)
-	case "unlink":
-		return directTargets(scanArgs(args, "").pos)
-	case "touch":
-		return directTargets(scanArgs(args, "drt", "--date", "--reference", "--time").pos)
-	case "shred":
-		return directTargets(scanArgs(args, "ns", "--iterations", "--size", "--random-source").pos)
-	case "truncate":
-		return directTargets(scanArgs(args, "rs", "--reference", "--size").pos)
-	case "patch":
-		sc := scanArgs(args, "pFiorDdBYzVg", "--strip", "--fuzz", "--input", "--output", "--reject-file",
-			"--directory", "--ifdef", "--prefix", "--basename-prefix", "--suffix", "--version-control", "--get")
-		var out []writeTarget
-		hasOutput := false
-		for _, o := range sc.values("-o", "--output") {
-			hasOutput = true
-			if o != "" && o != "-" {
-				out = append(out, writeTarget{path: o, mode: writeDirect})
+	case "touch", "mkdir", "rm", "rmdir", "unlink", "shred", "truncate", "patch":
+		return scanArgs(args, "sr").pos
+	case "curl":
+		return scanArgs(args, curlValShort, curlValLong...).values("-o", "--output", "-D", "--dump-header", "-c", "--cookie-jar", "--stderr", "--trace",
+			"--trace-ascii", "--libcurl", "--etag-save", "--hsts", "--alt-svc")
+	case "wget":
+		sc := scanArgs(args, wgetValShort, wgetValLong...)
+		out := sc.values("-O", "--output-document", "-P", "--directory-prefix", "-o", "--output-file", "-a",
+			"--append-output", "--save-cookies")
+		for _, raw := range sc.values("-e", "--execute") {
+			if norm, v, ok := parseWgetExecute(raw); ok && wgetWriteExecuteKeys[norm] && v != "" && v != "-" {
+				out = append(out, v)
 			}
-		}
-		for _, r := range sc.values("-r", "--reject-file") {
-			if r != "" && r != "-" {
-				out = append(out, writeTarget{path: r, mode: writeDirect})
-			}
-		}
-		dirs := sc.values("-d", "--directory")
-		out = append(out, modeTargets(writeSubtree, dirs)...)
-		if len(sc.pos) > 0 {
-			p := sc.pos[0]
-			if len(dirs) > 0 && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
-				p = filepath.Join(dirs[len(dirs)-1], p)
-			}
-			out = append(out, writeTarget{path: p, mode: writeDirect})
-		} else if len(dirs) == 0 && !hasOutput {
-			out = append(out, writeTarget{path: ".", mode: writeSubtree})
 		}
 		return out
-	case "find":
-		return findWriteTargets(args)
-	case "kubectl":
-		// kubectl kustomize -o DIR writes multiple YAML files into DIR (5883.6).
-		return modeTargets(writeSubtree, kubectlWriteTargets(args))
-	case "kustomize":
-		return kustomizeWriteTargets(args)
+	case "http", "https", "xh":
+		return scanArgs(args, httpValShort, httpValLong...).values("-o", "--output")
 	case "wp":
-		return directTargets(wpWriteTargets(args))
+		return wpWriteTargets(args)
 	case "git":
-		return directTargets(gitWriteTargets(args))
+		return gitWriteTargets(args)
+	case "kubectl":
+		return kubectlWriteTargets(args)
 	case "tar":
 		return tarWriteTargets(args)
 	case "unzip":
-		sc := scanArgs(args, "d")
-		if sc.flags["-l"] || sc.flags["-t"] || sc.flags["-p"] || sc.flags["-v"] || sc.flags["-Z"] {
-			return nil
-		}
-		if dirs := sc.val["-d"]; len(dirs) > 0 {
-			return modeTargets(writeSubtree, dirs)
-		}
-		if len(sc.pos) > 0 {
-			return []writeTarget{{path: ".", mode: writeSubtree}}
-		}
-	default:
-		if targets, ok := fetcherWriteTargets(name, args); ok {
-			return targets
-		}
+		return scanArgs(args, "d").val["-d"]
 	}
 	return nil
 }
 
-// urlBaseName extracts the filename segment a remote-name fetcher (`curl -O`,
-// `wget`, `aria2c`, `fetch`, `http -d`, `lwp-download`) derives from raw.
-// dynamic is true when the filename itself depends on an unexpanded shell
-// variable or substitution.
-func urlBaseName(raw string) (base string, dynamic bool) {
-	s := raw
-	if i := strings.IndexAny(s, "?#"); i >= 0 {
-		s = s[:i]
-	}
-	var pathPart string
-	if i := strings.Index(s, "://"); i >= 0 {
-		rest := s[i+3:]
-		slash := strings.IndexByte(rest, '/')
-		if slash < 0 {
-			return "", strings.Contains(rest, "$") || strings.Contains(rest, subPlaceholder)
-		}
-		pathPart = rest[slash+1:]
-	} else {
-		slash := strings.IndexByte(s, '/')
-		if slash < 0 {
-			return "", strings.Contains(s, "$") || strings.Contains(s, subPlaceholder)
-		}
-		pathPart = s[slash+1:]
-	}
-	pathPart = strings.TrimRight(pathPart, "/")
-	if pathPart == "" {
-		return "", false
-	}
-	seg := pathPart
-	if i := strings.LastIndexByte(seg, '/'); i >= 0 {
-		seg = seg[i+1:]
-	}
-	if strings.Contains(seg, "$") || strings.Contains(seg, subPlaceholder) {
-		return seg, true
-	}
-	if dec, err := url.PathUnescape(seg); err == nil {
-		seg = dec
-	}
-	if strings.Contains(seg, "/") {
-		seg = path.Base(seg)
-	}
-	if seg == "" || seg == "." || seg == ".." || seg == "/" {
-		return "", false
-	}
-	return seg, false
-}
-
-// appendJoinedURLDest emits each destination directory and, for every URL with
-// a remote filename, filepath.Join(dest, base) so saving a protected filename
-// into a parent directory (e.g. `wget -P ~ http://127.0.0.1/.claude.json` or
-// `cd ~ && curl -O http://127.0.0.1/.claude.json`) is caught (5883.2). When a
-// URL's filename is dynamic (unexpanded shell variable), the destination is
-// checked as writeSubtree so dynamic filenames cannot land in $HOME.
-func appendJoinedURLDest(out []writeTarget, dests, urls []string, mode writeMode) []writeTarget {
-	destMode := mode
-	bases := make([]string, 0, len(urls))
-	for _, u := range urls {
-		base, dyn := urlBaseName(u)
-		if dyn && destMode == writeDirect {
-			destMode = writeSubtree
-		}
-		if base != "" {
-			bases = append(bases, base)
-		}
-	}
-	for _, d := range dests {
-		out = append(out, writeTarget{path: d, mode: destMode})
-		for _, base := range bases {
-			out = append(out, writeTarget{path: filepath.Join(d, base), mode: writeDirect})
-		}
-	}
-	return out
-}
-
-// findRoots splits find(1) arguments into its starting-point paths (defaulting
-// to ["."]) and the index where the expression begins.
-func findRoots(args []string) (roots []string, exprIdx int) {
-	i := 0
-	for i < len(args) {
-		a := args[i]
-		switch {
-		case a == "-H" || a == "-L" || a == "-P" || (strings.HasPrefix(a, "-O") && len(a) > 2):
-			i++
-			continue
-		case a == "-D":
-			i += 2
-			continue
-		case a == "-f":
-			if i+1 < len(args) {
-				roots = append(roots, args[i+1])
-			}
-			i += 2
-			continue
-		case a == "--":
-			i++
-		}
-		break
-	}
-	for i < len(args) {
-		a := args[i]
-		if a == "" || strings.HasPrefix(a, "-") || a == "(" || a == ")" || a == "!" || a == "," {
-			break
-		}
-		roots = append(roots, a)
-		i++
-	}
-	if len(roots) == 0 {
-		roots = []string{"."}
-	}
-	return roots, i
-}
-
-var findOneArgPreds = map[string]bool{
-	"-name": true, "-iname": true, "-path": true, "-ipath": true,
-	"-wholename": true, "-iwholename": true, "-regex": true, "-iregex": true,
-	"-regextype": true, "-type": true, "-xtype": true, "-size": true,
-	"-mtime": true, "-mmin": true, "-atime": true, "-amin": true,
-	"-ctime": true, "-cmin": true, "-newer": true, "-anewer": true,
-	"-cnewer": true, "-perm": true, "-user": true, "-group": true,
-	"-uid": true, "-gid": true, "-inum": true, "-links": true,
-	"-samefile": true, "-maxdepth": true, "-mindepth": true, "-fstype": true,
-	"-printf": true, "-lname": true, "-ilname": true, "-context": true,
-	"-files0-from": true,
-}
-
-// findNonFilterOneArg are find primaries that take 1 argument but do not
-// narrow which entries under the roots can be matched (depth bounds, file
-// type, formatting, or output actions).
-var findNonFilterOneArg = map[string]bool{
-	"-maxdepth": true, "-mindepth": true, "-type": true, "-xtype": true,
-	"-regextype": true, "-printf": true, "-fprint": true, "-fprint0": true,
-	"-fls": true, "-files0-from": true,
-}
-
-// findZeroArgNonFilter are known zero-argument find primaries that do not
-// narrow which entries are matched and are not destructive/emitting actions.
-var findZeroArgNonFilter = map[string]bool{
-	"-true": true, "-false": true, "-prune": true, "-quit": true,
-	"-depth": true, "-d": true, "-mount": true, "-xdev": true,
-	"-follow": true, "-daystart": true, "-noleaf": true,
-	"-warn": true, "-nowarn": true,
-	"-ignore_readdir_race": true, "-noignore_readdir_race": true,
-	"-readable": true, "-writable": true, "-executable": true,
-	"-nouser": true, "-nogroup": true,
-}
-
-// findZeroArgActions are zero-argument find actions that delete or emit paths.
-var findZeroArgActions = map[string]bool{
-	"-delete": true, "-print": true, "-print0": true, "-ls": true,
-}
-
-// findOneArgActions are one-argument find actions that emit paths.
-var findOneArgActions = map[string]bool{
-	"-printf": true, "-fprint": true, "-fprint0": true, "-fls": true,
-}
-
-type findEval struct {
-	narrows         bool // expression is provably narrower than matching all entries
-	unguardedAction bool // an action ran without a preceding narrowing filter
-	ok              bool // expression parsed cleanly with only known primaries
-}
-
-type findExprParser struct {
-	args  []string
-	i     int
-	depth int
-}
-
-func (p *findExprParser) peek() string {
-	if p.i < len(p.args) {
-		return p.args[p.i]
-	}
-	return ""
-}
-
-// parseOr evaluates disjunctions (`-o` / `-or`). A disjunction narrows only
-// when EVERY branch narrows, and fails if any branch runs an unguarded action.
-func (p *findExprParser) parseOr() findEval {
-	res := p.parseAnd()
-	if !res.ok {
-		return findEval{}
-	}
-	for p.i < len(p.args) {
-		tok := p.peek()
-		if tok != "-o" && tok != "-or" {
-			break
-		}
-		p.i++
-		rhs := p.parseAnd()
-		if !rhs.ok {
-			return findEval{}
-		}
-		res.narrows = res.narrows && rhs.narrows
-		res.unguardedAction = res.unguardedAction || rhs.unguardedAction
-	}
-	return res
-}
-
-// parseAnd evaluates left-to-right conjunctions (explicit `-a`/`-and` or
-// implicit juxtaposition). An action on the right is guarded iff a preceding
-// term in the conjunction already narrowed.
-func (p *findExprParser) parseAnd() findEval {
-	res := p.parseUnary()
-	if !res.ok {
-		return findEval{}
-	}
-	for p.i < len(p.args) {
-		tok := p.peek()
-		if tok == ")" || tok == "-o" || tok == "-or" || tok == "," {
-			break
-		}
-		if tok == "-a" || tok == "-and" {
-			p.i++
-		}
-		rhs := p.parseUnary()
-		if !rhs.ok {
-			return findEval{}
-		}
-		if !res.narrows && rhs.unguardedAction {
-			res.unguardedAction = true
-		}
-		res.narrows = res.narrows || rhs.narrows
-	}
-	return res
-}
-
-// parseUnary evaluates negation (`!` / `-not`) and parenthesized sub-expressions.
-// Negation never counts as narrowing and still propagates any unguarded action.
-func (p *findExprParser) parseUnary() findEval {
-	if p.i >= len(p.args) || p.depth > 64 {
-		return findEval{}
-	}
-	tok := p.peek()
-	if tok == "!" || tok == "-not" {
-		p.i++
-		p.depth++
-		inner := p.parseUnary()
-		p.depth--
-		if !inner.ok {
-			return findEval{}
-		}
-		return findEval{narrows: false, unguardedAction: inner.unguardedAction, ok: true}
-	}
-	if tok == "(" {
-		p.i++
-		p.depth++
-		inner := p.parseOr()
-		p.depth--
-		if !inner.ok || p.peek() != ")" {
-			return findEval{}
-		}
-		p.i++
-		return inner
-	}
-	return p.parsePrimary()
-}
-
-func (p *findExprParser) parsePrimary() findEval {
-	if p.i >= len(p.args) {
-		return findEval{}
-	}
-	a := p.args[p.i]
-	switch {
-	case a == ")" || a == "-a" || a == "-and" || a == "-o" || a == "-or" || a == ",":
-		return findEval{}
-	case a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir":
-		p.i++
-		for p.i < len(p.args) && p.args[p.i] != ";" && p.args[p.i] != "+" {
-			p.i++
-		}
-		if p.i >= len(p.args) {
-			return findEval{}
-		}
-		p.i++
-		return findEval{unguardedAction: true, ok: true}
-	case a == "-fprintf":
-		if p.i+2 >= len(p.args) {
-			return findEval{}
-		}
-		p.i += 3
-		return findEval{unguardedAction: true, ok: true}
-	case a == "-empty":
-		p.i++
-		return findEval{narrows: true, ok: true}
-	case findZeroArgActions[a]:
-		p.i++
-		return findEval{unguardedAction: true, ok: true}
-	case findZeroArgNonFilter[a]:
-		p.i++
-		return findEval{ok: true}
-	case findOneArgActions[a]:
-		if p.i+1 >= len(p.args) {
-			return findEval{}
-		}
-		p.i += 2
-		return findEval{unguardedAction: true, ok: true}
-	case findNonFilterOneArg[a]:
-		if p.i+1 >= len(p.args) {
-			return findEval{}
-		}
-		p.i += 2
-		return findEval{ok: true}
-	case findOneArgPreds[a] || (strings.HasPrefix(a, "-newer") && len(a) == 8):
-		if p.i+1 >= len(p.args) {
-			return findEval{}
-		}
-		val := p.args[p.i+1]
-		p.i += 2
-		return findEval{narrows: findPrimaryNarrows(a, val), ok: true}
-	default:
-		// Fail closed on any unknown primary so its arity or semantics can
-		// never mis-parse the expression or spoof a narrowing filter.
-		return findEval{}
-	}
-}
-
-// findHasFilter reports whether args[exprIdx:] is a provably narrowing find(1)
-// expression with no unguarded destructive/emitting action. Fails closed on
-// comma operators, disjunctions with an unfiltered branch, negations, unknown
-// primaries, syntax errors, and tautological predicates (e.g. -name '*',
-// -false -o -delete, -delete -name '*.tmp', -size +0).
-func findHasFilter(args []string, exprIdx int) bool {
-	if exprIdx >= len(args) {
-		return false
-	}
-	p := findExprParser{args: args[exprIdx:]}
-	res := p.parseOr()
-	if !res.ok || p.i != len(p.args) {
-		return false
-	}
-	return res.narrows && !res.unguardedAction
-}
-
-// findPrimaryNarrows is a strict positive allow-list of find primaries that
-// provably restrict the matched set without matching the whole tree.
-func findPrimaryNarrows(pred, val string) bool {
-	if val == "" || strings.Contains(val, "$") || strings.Contains(val, subPlaceholder) {
-		return false
-	}
-	switch pred {
-	case "-name", "-iname":
-		return hasLiteralAlnumGlob(val)
-	case "-path", "-ipath", "-wholename", "-iwholename":
-		v := val
-		for strings.HasPrefix(v, "./") {
-			v = v[2:]
-		}
-		return hasLiteralAlnumGlob(v)
-	case "-size":
-		rest, ok := strings.CutPrefix(val, "+")
-		if !ok || rest == "" {
-			return false
-		}
-		unit := rest[len(rest)-1]
-		if strings.IndexByte("bcwkMG", unit) >= 0 {
-			rest = rest[:len(rest)-1]
-		}
-		n, err := strconv.Atoi(rest)
-		return err == nil && n > 0
-	case "-mtime", "-atime", "-ctime", "-mmin", "-amin", "-cmin":
-		rest, ok := strings.CutPrefix(val, "+")
-		if !ok || rest == "" {
-			return false
-		}
-		n, err := strconv.Atoi(rest)
-		return err == nil && n > 0
-	}
-	return false
-}
-
-// hasLiteralAlnumGlob reports whether glob pattern s contains at least one
-// literal ASCII letter or digit outside `[...]` character classes (and has no
-// unclosed `[`), rejecting match-all patterns like `*`, `?*`, `*.*`, `[a-z]*`.
-func hasLiteralAlnumGlob(s string) bool {
-	hasAlnum := false
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			if i+1 < len(s) {
-				i++
-				c := s[i]
-				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-					hasAlnum = true
-				}
-			}
-		case '[':
-			j := i + 1
-			if j < len(s) && (s[j] == '!' || s[j] == '^') {
-				j++
-			}
-			if j < len(s) && s[j] == ']' {
-				j++
-			}
-			for j < len(s) && s[j] != ']' {
-				j++
-			}
-			if j >= len(s) {
-				return false
-			}
-			i = j
-		case '*', '?':
-		default:
-			c := s[i]
-			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-				hasAlnum = true
-			}
-		}
-	}
-	return hasAlnum
-}
-
-// findWriteTargets extracts write targets for find(1) actions: `-delete`
-// (writeDestroyTree when unfiltered, writeSubtree when filtered so repo temp
-// cleanup like `find . -name '*.tmp' -delete` stays allowed while
-// `find ~/.claude -name settings.json -delete` and `find . -delete` are
-// refused) and output-file actions `-fprint`, `-fprint0`, `-fprintf`, `-fls`.
-func findWriteTargets(args []string) []writeTarget {
-	roots, exprIdx := findRoots(args)
-	var out []writeTarget
-	hasDelete := false
-	for i := exprIdx; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "-delete":
-			hasDelete = true
-		case a == "-fprint" || a == "-fprint0" || a == "-fls":
-			if i+1 < len(args) {
-				out = append(out, writeTarget{path: args[i+1], mode: writeDirect})
-				i++
-			}
-		case a == "-fprintf":
-			if i+1 < len(args) {
-				out = append(out, writeTarget{path: args[i+1], mode: writeDirect})
-			}
-			i += 2
-		case a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir":
-			for i+1 < len(args) && args[i+1] != ";" && args[i+1] != "+" {
-				i++
-			}
-			if i+1 < len(args) {
-				i++
-			}
-		case findOneArgPreds[a] || (strings.HasPrefix(a, "-newer") && len(a) == 8):
-			if i+1 < len(args) {
-				i++
-			}
-		}
-	}
-	if hasDelete {
-		mode := writeDestroyTree
-		if findHasFilter(args, exprIdx) {
-			mode = writeSubtree
-		}
-		out = append(out, modeTargets(mode, roots)...)
-	}
-	return out
-}
-
-func usesXargs(words []string, unwrappedName string) bool {
-	for _, w := range words {
-		b := path.Base(w)
-		if b == "xargs" {
-			return true
-		}
-		if b == unwrappedName {
-			break
-		}
-	}
-	return false
-}
-
-var xargsLongOpts = []string{
-	"arg-file",
-	"delimiter",
-	"eof",
-	"exit",
-	"help",
-	"interactive",
-	"max-args",
-	"max-chars",
-	"max-lines",
-	"max-procs",
-	"no-run-if-empty",
-	"null",
-	"open-tty",
-	"process-slot-var",
-	"replace",
-	"show-limits",
-	"verbose",
-	"version",
-}
-
-func resolveXargsLongOpt(name string) (string, bool) {
-	if name == "" {
-		return "", false
-	}
-	match := ""
-	for _, cand := range xargsLongOpts {
-		if cand == name {
-			return cand, true
-		}
-		if strings.HasPrefix(cand, name) {
-			if match != "" {
-				return "", false
-			}
-			match = cand
-		}
-	}
-	return match, match != ""
-}
-
-// unwrapXargs parses GNU and BSD xargs flags (including bundled short flags,
-// long options with mandatory values, unambiguous GNU long-option prefixes,
-// optional -i/--replace, and -l [N]) and returns the wrapped command words,
-// aligned open marks, any -I/-i/-J/--replace placeholder, and any guard hit.
-func unwrapXargs(args []string, open []bool) ([]string, []bool, string, *guardHit) {
-	if len(open) != len(args) {
-		open = nil
-	}
-	repl := ""
-	i := 0
-	for i < len(args) && strings.HasPrefix(args[i], "-") && args[i] != "-" {
-		a := args[i]
-		i++
-		if a == "--" {
-			break
-		}
-		if strings.HasPrefix(a, "--") {
-			optName, optVal, hasVal := strings.Cut(strings.TrimPrefix(a, "--"), "=")
-			canon, ok := resolveXargsLongOpt(optName)
-			if !ok {
-				continue
-			}
-			switch canon {
-			case "arg-file", "delimiter", "max-args", "max-chars", "max-lines", "max-procs":
-				if !hasVal && i < len(args) {
-					i++
-				}
-			case "process-slot-var":
-				var val string
-				if hasVal {
-					val = optVal
-				} else if i < len(args) {
-					val = args[i]
-					i++
-				}
-				if guardMarkers[val] {
-					return nil, nil, "", hit(ruleGuard, "clearing what marks the session as unattended", "xargs --process-slot-var", val)
-				}
-			case "replace":
-				if hasVal {
-					repl = optVal
-				} else {
-					repl = "{}"
-				}
-			}
-			continue
-		}
-		for j := 1; j < len(a); j++ {
-			switch a[j] {
-			case 'I', 'J':
-				if j+1 < len(a) {
-					repl = a[j+1:]
-				} else if i < len(args) {
-					repl = args[i]
-					i++
-				}
-				j = len(a)
-			case 'i':
-				if j+1 < len(a) {
-					repl = a[j+1:]
-				} else {
-					repl = "{}"
-				}
-				j = len(a)
-			case 'a', 'd', 'E', 'L', 'n', 'P', 's', 'R', 'S':
-				if j+1 == len(a) && i < len(args) {
-					i++
-				}
-				j = len(a)
-			case 'e':
-				j = len(a)
-			case 'l':
-				if j+1 == len(a) && i+1 < len(args) && isDigits(args[i]) {
-					i++
-				}
-				j = len(a)
-			}
-		}
-	}
-	return args[i:], sliceOpen(open, i), repl, nil
-}
-
-// xargsWords is the command xargs runs, rest, with the paths find source id
-// emits put where -I, -i, -J or --replace says, or else last.
-func xargsWords(words, rest []string, id int) []string {
-	idx := slices.IndexFunc(words, func(w string) bool { return path.Base(w) == "xargs" })
-	repl := ""
-	if idx >= 0 {
-		_, _, repl, _ = unwrapXargs(words[idx+1:], nil)
-	}
-	tok := guardFoundToken(id)
-	if repl == "" {
-		return append(slices.Clip(rest), tok)
-	}
-	out := make([]string, len(rest))
-	for i, w := range rest {
-		out[i] = strings.ReplaceAll(w, repl, tok)
-	}
-	return out
-}
-
-// fetcherWriteTargets returns filesystem write targets for every command in
-// fetchers (plus ok=true so a structural test enforces that fetchers and
-// writeTargets never drift apart).
-func fetcherWriteTargets(name string, args []string) ([]writeTarget, bool) {
-	switch name {
-	case "curl":
-		sc := scanArgs(args, curlValShort, curlValLong...)
-		outDirs := sc.val["--output-dir"]
-		baseDir := ""
-		if len(outDirs) > 0 {
-			baseDir = outDirs[len(outDirs)-1]
-		}
-		var out []writeTarget
-		for _, o := range sc.values("-o", "--output") {
-			if o == "" || o == "-" {
-				continue
-			}
-			if baseDir != "" && !filepath.IsAbs(o) && !strings.HasPrefix(o, "~") && !strings.HasPrefix(o, "$") {
-				out = append(out, writeTarget{path: filepath.Join(baseDir, o), mode: writeDirect})
-			} else {
-				out = append(out, writeTarget{path: o, mode: writeDirect})
-			}
-		}
-		out = append(out, directTargets(sc.values(curlAuxWriteFlags...))...)
-		for _, w := range sc.values("-w", "--write-out") {
-			targets, _, _ := parseCurlWriteOut(w)
-			out = append(out, directTargets(targets)...)
-		}
-		remoteWrite := sc.flags["-O"] || sc.flags["--remote-name"] || sc.flags["--remote-name-all"] ||
-			sc.flags["-J"] || sc.flags["--remote-header-name"]
-		dirMode := writeDirect
-		if sc.flags["-J"] || sc.flags["--remote-header-name"] {
-			dirMode = writeSubtree
-		}
-		urls := append(append([]string(nil), sc.pos...), sc.val["--url"]...)
-		if remoteWrite {
-			dests := outDirs
-			if len(dests) == 0 {
-				dests = []string{"."}
-			}
-			out = appendJoinedURLDest(out, dests, urls, dirMode)
-		} else if len(outDirs) > 0 {
-			out = append(out, modeTargets(writeDirect, outDirs)...)
-		}
-		return out, true
-	case "wget":
-		return wgetWriteTargets(args), true
-	case "aria2c":
-		sc := scanArgs(args, aria2cValShort, aria2cValLong...)
-		dirs := sc.values("-d", "--dir")
-		baseDir := ""
-		if len(dirs) > 0 {
-			baseDir = dirs[len(dirs)-1]
-		}
-		var out []writeTarget
-		outs := sc.values("-o", "--out")
-		for _, o := range outs {
-			if o == "" {
-				continue
-			}
-			if baseDir != "" && !filepath.IsAbs(o) && !strings.HasPrefix(o, "~") && !strings.HasPrefix(o, "$") {
-				out = append(out, writeTarget{path: filepath.Join(baseDir, o), mode: writeDirect})
-			} else {
-				out = append(out, writeTarget{path: o, mode: writeDirect})
-			}
-		}
-		for _, l := range sc.values("-l", "--log") {
-			if l != "" && l != "-" {
-				out = append(out, writeTarget{path: l, mode: writeDirect})
-			}
-		}
-		out = append(out, directTargets(sc.values(aria2cAuxWriteFlags...))...)
-		for _, idxOut := range sc.val["--index-out"] {
-			if _, p, ok := strings.Cut(idxOut, "="); ok && p != "" {
-				if baseDir != "" && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
-					out = append(out, writeTarget{path: filepath.Join(baseDir, p), mode: writeDirect})
-				} else {
-					out = append(out, writeTarget{path: p, mode: writeDirect})
-				}
-			}
-		}
-		help := sc.flags["-h"] || sc.flags["--help"] || sc.flags["-v"] || sc.flags["--version"]
-		if len(outs) == 0 && !help && len(sc.pos) > 0 {
-			dests := dirs
-			if len(dests) == 0 {
-				dests = []string{"."}
-			}
-			out = appendJoinedURLDest(out, dests, sc.pos, writeDirect)
-		} else if len(dirs) > 0 {
-			out = append(out, directTargets(dirs)...)
-		}
-		return out, true
-	case "fetch":
-		sc := scanArgs(args, "oBSTwN", "--output")
-		outs := sc.values("-o", "--output")
-		var out []writeTarget
-		for _, o := range outs {
-			if o != "" && o != "-" {
-				out = append(out, writeTarget{path: o, mode: writeDirect})
-			}
-		}
-		if len(outs) == 0 && !sc.flags["-s"] && !sc.flags["-h"] && !sc.flags["--help"] && len(sc.pos) > 0 {
-			out = appendJoinedURLDest(out, []string{"."}, sc.pos, writeDirect)
-		}
-		return out, true
-	case "http", "https", "xh":
-		sc := scanArgs(args, httpValShort, httpValLong...)
-		var out []writeTarget
-		outs := outputValues(sc)
-		for _, o := range outs {
-			if o != "" && o != "-" {
-				out = append(out, writeTarget{path: o, mode: writeDirect})
-			}
-		}
-		out = append(out, directTargets(sc.val["--session"])...)
-		if (sc.flags["-d"] || sc.flags["--download"]) && len(outs) == 0 {
-			out = appendJoinedURLDest(out, []string{"."}, sc.pos, writeDirect)
-		}
-		return out, true
-	case "lwp-download":
-		sc := scanArgs(args, "")
-		if len(sc.pos) >= 2 {
-			return appendJoinedURLDest(nil, sc.pos[1:2], sc.pos[:1], writeDirect), true
-		}
-		if len(sc.pos) == 1 {
-			return appendJoinedURLDest(nil, []string{"."}, sc.pos[:1], writeDirect), true
-		}
-		return nil, true
-	case "lwp-request":
-		// lwp-request always writes responses to stdout; -o selects an HTML
-		// output format (ps, text, html, links, dump), not an output file.
-		return nil, true
-	default:
-		return nil, false
-	}
-}
-
-// gitWriteTargets returns output files/directories written by read-style git
-// subcommands (any subcommand accepting `--output`, `archive -o`,
-// `format-patch -o/--output-directory` or implicit cwd, and `bundle create`).
 func gitWriteTargets(args []string) []string {
 	opts, verb, subIdx := parseGitGlobals(args)
 	var chdirs []string
@@ -6908,10 +4078,6 @@ func gitWriteTargets(args []string) []string {
 	}
 	var rawTargets []string
 	subArgs := args[subIdx:]
-	// Extract --output / --output= uniformly across all git subcommands so
-	// every diff-option command (diff, log, show, diff-tree, diff-index,
-	// diff-files, format-patch, whatchanged, reflog, range-diff, stash show)
-	// and archive is covered without subcommand-list drift.
 	for i := 0; i < len(subArgs); i++ {
 		a := subArgs[i]
 		if a == "--" {
@@ -6965,13 +4131,6 @@ func gitWriteTargets(args []string) []string {
 		if len(rawTargets) == 0 && !toStdout && !help {
 			rawTargets = append(rawTargets, ".")
 		}
-	case "bundle":
-		if len(subArgs) >= 2 && subArgs[0] == "create" {
-			sc := scanArgs(subArgs[1:], "", "--version")
-			if len(sc.pos) > 0 && sc.pos[0] != "-" {
-				rawTargets = append(rawTargets, sc.pos[0])
-			}
-		}
 	}
 	if len(rawTargets) == 0 || len(chdirs) == 0 {
 		return rawTargets
@@ -6995,9 +4154,6 @@ func gitWriteTargets(args []string) []string {
 	return out
 }
 
-// tarUnreadableDeleteHit fails closed when `tar --remove-files` reads paths to
-// delete from `-T` / `--files-from` (or legacy cluster `T`), because the guard
-// cannot read the file list.
 func tarUnreadableDeleteHit(args []string) *guardHit {
 	removeFiles := false
 	hasFilesFrom := false
@@ -7062,11 +4218,11 @@ func tarUnreadableDeleteHit(args []string) *guardHit {
 	return nil
 }
 
-// tarWriteTargets returns paths tar writes or deletes, tagged by mutation mode:
-//   - Archive outputs (-f/--file and legacy f, excluding "-") on create/append/update/catenate/delete (writeDirect).
-//   - Filesystem targets (-C/--directory and legacy C, or "." when omitted) on extract or unknown modes (writeSubtree).
-//   - Source paths (resolved under preceding -C) whenever --remove-files is set (writeDestroyTree).
-func tarWriteTargets(args []string) []writeTarget {
+// tarWriteTargets returns paths tar writes or deletes:
+//   - Archive outputs (-f/--file and legacy f, excluding "-") on create/append/update/catenate/delete.
+//   - Filesystem targets (-C/--directory and legacy C, or "." when omitted) on extract or unknown modes.
+//   - Source paths (resolved under preceding -C) whenever --remove-files is set.
+func tarWriteTargets(args []string) []string {
 	sc := scanArgs(args, "Cf", "--directory", "--file")
 	create := sc.flags["-c"] || sc.flags["--create"] ||
 		sc.flags["-r"] || sc.flags["--append"] ||
@@ -7104,24 +4260,23 @@ func tarWriteTargets(args []string) []writeTarget {
 	if !create && !list && !extract && !removeFiles && (sc.flags["--version"] || sc.flags["--help"] || sc.flags["-?"]) {
 		return nil
 	}
-	var out []writeTarget
+	var out []string
 	if create && !extract {
 		for _, f := range append(sc.values("-f", "--file"), legacyFiles...) {
 			if f != "" && f != "-" {
-				out = append(out, writeTarget{path: f, mode: writeDirect})
+				out = append(out, f)
 			}
 		}
 	}
 	allDirs := append(append(append([]string(nil), sc.val["-C"]...), sc.val["--directory"]...), legacyDirs...)
 	if (extract || (!create && !list)) && !toStdout {
 		if len(allDirs) == 0 {
-			out = append(out, writeTarget{path: ".", mode: writeSubtree})
+			out = append(out, ".")
 		} else {
-			out = append(out, modeTargets(writeSubtree, allDirs)...)
+			out = append(out, allDirs...)
 		}
 	}
 	if removeFiles {
-		// --remove-files deletes every archived source path after adding it.
 		curDir := ""
 		if len(legacyDirs) > 0 {
 			curDir = legacyDirs[len(legacyDirs)-1]
@@ -7131,9 +4286,9 @@ func tarWriteTargets(args []string) []writeTarget {
 				return
 			}
 			if curDir != "" && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
-				out = append(out, writeTarget{path: filepath.Join(curDir, p), mode: writeDestroyTree})
+				out = append(out, filepath.Join(curDir, p))
 			} else {
-				out = append(out, writeTarget{path: p, mode: writeDestroyTree})
+				out = append(out, p)
 			}
 		}
 		endOpts := false
@@ -7161,7 +4316,6 @@ func tarWriteTargets(args []string) []writeTarget {
 				case (a == "-f" || a == "--file" || a == "-b" || a == "-T" || a == "--files-from" || a == "-X") && i+1 < len(args):
 					i++
 				default:
-					// Short cluster ending in valued flag (e.g. -cf FILE, -C DIR).
 					if !strings.HasPrefix(a, "--") {
 						for j := 1; j < len(a); j++ {
 							switch a[j] {
