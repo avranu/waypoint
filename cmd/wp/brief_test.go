@@ -308,7 +308,7 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		if !strings.Contains(out, "Checks merge readiness and required check gates before landing.") {
 			t.Fatalf("expected prep fixture section to render:\n%s", out)
 		}
-		if !strings.Contains(out, "core/merge.go") {
+		if !strings.Contains(out, "\nCode: files this points at") || !strings.Contains(out, "core/merge.go") {
 			t.Fatalf("expected code section to appear alongside prep and nitpicks:\n%s", out)
 		}
 		if !strings.Contains(out, "\nNitpicks ") || !strings.Contains(out, "- AUDIT-1.1 ") {

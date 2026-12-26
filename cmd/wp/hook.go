@@ -309,6 +309,7 @@ func hookClaude(c *cli, args []string) error {
 	fs := c.flags()
 	uninstall := fs.Bool("uninstall", false, "remove the hooks")
 	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports (no digest of it either; the session title is still sent: wp hook claude -h)")
+	force := fs.Bool("force", false, "allow installing hooks pointing at a temporary or worktree wp binary")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -317,6 +318,9 @@ func hookClaude(c *cli, args []string) error {
 		return err
 	}
 	exe := hookExe()
+	if !*uninstall && !*force && ephemeralHookExe(exe) {
+		return fmt.Errorf("refusing to install Claude Code hooks pointing at temporary/worktree binary %s (install wp first or pass --force)", exe)
+	}
 	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, noPrompts: *noPrompts, uninstall: *uninstall})
 	if err != nil {
 		return err
@@ -351,7 +355,7 @@ func hookClaude(c *cli, args []string) error {
 // usage hooks and the status line. Bump it whenever they change (the test
 // TestHookSchemaFollowsTheHooks fails until it is): hooks that an older wp
 // installed then bring themselves up to date the next time one runs.
-const hookSchema = 21
+const hookSchema = 22
 
 // hookRefreshEvery is how often a hook may try to bring the hooks up to date.
 const hookRefreshEvery = 24 * time.Hour
@@ -394,6 +398,10 @@ var hookExe = func() string {
 	return exe
 }
 
+// hookEvalSymlinks resolves symlinks for ephemeralHookExe (tests swap it to
+// exercise non-ephemeral symlink paths without writing outside t.TempDir()).
+var hookEvalSymlinks = filepath.EvalSymlinks
+
 // runningTests is set by TestMain in wp_test.go so isTestBinary also catches
 // renamed test binaries (e.g. `go test -c -o /tmp/runner`) without importing
 // package testing into the production binary.
@@ -410,10 +418,16 @@ func isTestBinary(exe string) bool {
 			if r, err := filepath.EvalSymlinks(cur); err == nil {
 				cur = r
 			}
-			if r, err := filepath.EvalSymlinks(exe); err == nil {
-				exe = r
+			cand := exe
+			if strings.ContainsAny(cand, `/\`) && !filepath.IsAbs(cand) {
+				if abs, err := filepath.Abs(cand); err == nil {
+					cand = abs
+				}
 			}
-			if exe == cur {
+			if r, err := filepath.EvalSymlinks(cand); err == nil {
+				cand = r
+			}
+			if cand == cur {
 				return true
 			}
 		}
@@ -424,6 +438,93 @@ func isTestBinary(exe string) bool {
 // throwawayBuild is a binary that won't be there tomorrow: go run, go test.
 func throwawayBuild(exe string) bool {
 	return strings.Contains(exe, "go-build") || isTestBinary(exe)
+}
+
+// ephemeralHookExe reports whether exe lives in a temporary, test, build,
+// worktree, or runner scratch location that must not be persisted into user
+// harness hook configs (WP-2795). Unlike throwawayBuild (which only gates
+// detached self-spawns where tests intentionally run scripts in t.TempDir()),
+// this protects ~/.claude/settings.json and other harness hook configs from
+// being poisoned by repro/dev binaries that get deleted shortly after.
+func ephemeralHookExe(exe string) bool {
+	exe = strings.TrimSpace(exe)
+	if exe == "" || throwawayBuild(exe) {
+		return true
+	}
+	// Bare PATH-resolved command names (e.g. "wp") have no path separator and
+	// are not ephemeral build paths on disk; callers that resolve PATH or skip
+	// fallback "wp" handle them explicitly.
+	if !strings.ContainsAny(exe, `/\`) {
+		return false
+	}
+	check := func(p string) bool {
+		p = filepath.ToSlash(filepath.Clean(p))
+		lower := strings.ToLower(p)
+		for _, seg := range []string{
+			"/go-build",
+			"/antigravity-tmp/",
+			"/.t3/worktrees/",
+			"/.claude/worktrees/",
+			"/.worktrees/",
+			"/waypoint/runner/work/",
+			"/waypoint/runner-work/",
+		} {
+			if strings.Contains(lower, seg) {
+				return true
+			}
+		}
+		for _, pref := range []string{
+			"/tmp/",
+			"/var/tmp/",
+			"/private/tmp/",
+			"/private/var/tmp/",
+			"/var/folders/",
+			"/private/var/folders/",
+		} {
+			if strings.HasPrefix(lower, pref) {
+				return true
+			}
+		}
+		roots := []string{os.TempDir(), os.Getenv("TMPDIR"), os.Getenv("TEMP"), os.Getenv("TMP")}
+		if rc := strings.TrimSpace(os.Getenv("WAYPOINT_RUNNER_CACHE")); rc != "" {
+			roots = append(roots, filepath.Join(rc, "work"))
+		}
+		for _, td := range roots {
+			td = strings.TrimSpace(td)
+			if td == "" {
+				continue
+			}
+			if resolved, err := filepath.EvalSymlinks(td); err == nil && resolved != td {
+				tdSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(resolved)), "/"))
+				if tdSlash != "" && (lower == tdSlash || strings.HasPrefix(lower, tdSlash+"/")) {
+					return true
+				}
+			}
+			tdSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(td)), "/"))
+			if tdSlash != "" && (lower == tdSlash || strings.HasPrefix(lower, tdSlash+"/")) {
+				return true
+			}
+		}
+		return false
+	}
+	if check(exe) {
+		return true
+	}
+	cand := exe
+	if !filepath.IsAbs(cand) {
+		if abs, err := filepath.Abs(cand); err == nil {
+			cand = abs
+			if throwawayBuild(cand) || check(cand) {
+				return true
+			}
+		}
+	}
+	if resolved, err := hookEvalSymlinks(cand); err == nil && resolved != cand {
+		if throwawayBuild(resolved) || check(resolved) {
+			return true
+		}
+	}
+	return false
 }
 
 // startDetached starts cmd, a run of this wp's own binary, in a session of its
@@ -540,7 +641,7 @@ const keepCommand = `---
 description: Keep this session from Waypoint autopilot (installed by wp hook claude)
 disable-model-invocation: true
 ---
-Waypoint's hooks didn't answer /keep, so autopilot wasn't told. Reply with one line, "Nothing kept: Waypoint's hooks didn't answer.", and do nothing else.
+Waypoint's hooks didn't answer /keep, so autopilot wasn't told. Reply with one line, "Nothing kept: Waypoint's hooks didn't answer /keep (run ` + "`wp doctor`" + ` or ` + "`wp hook claude`" + ` to repair).", and do nothing else.
 `
 
 // wpCommand is /wp (WP-562), the same way: its hooks answer every /wp
@@ -550,7 +651,7 @@ description: Waypoint session commands, answered by its hooks (installed by wp h
 argument-hint: next | stop | continue | status | review [KEY] | keep | btw MESSAGE | exe "COMMAND" | help
 disable-model-invocation: true
 ---
-Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with one line, "Nothing done: Waypoint's hooks didn't answer /wp.", and do nothing else.
+Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with one line, "Nothing done: Waypoint's hooks didn't answer /wp (run ` + "`wp doctor`" + ` or ` + "`wp hook claude`" + ` to repair).", and do nothing else.
 `
 
 // ralphCommand is /ralph (WP-2537): arms a progressive-disclosure verification
@@ -560,7 +661,7 @@ const ralphCommand = `---
 description: Run a progressive-disclosure self-verifying loop until genuinely done (installed by wp hook claude)
 argument-hint: "[--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
 ---
-For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if no loop is active, run ` + "`wp loop start`" + ` with any flags and goal from ` + "`$ARGUMENTS`" + `.
+For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if hook context did not already confirm ` + "`Loop active`" + `, run ` + "`wp loop start`" + ` with any flags and goal from ` + "`$ARGUMENTS`" + `.
 ` + loopGoalDirective + `
 `
 
@@ -571,8 +672,11 @@ const doCommand = `---
 description: Claim a Waypoint task, implement, independently verify, and ship end-to-end (installed by wp hook claude)
 argument-hint: "TASK-KEY [extra guidance] | status | stop"
 ---
-For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if no loop is active, run ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` with any extra guidance from ` + "`$ARGUMENTS`" + ` (excluding the task key).
-Claim with ` + "`wp next <TASK-KEY> --no-worktree`" + ` (in a worktree) or ` + "`wp next <TASK-KEY>`" + `. ` + loopTaskDirective + `
+For ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop.
+Otherwise, the user explicitly instructed you to claim and complete the task named in ` + "`$ARGUMENTS`" + `:
+1. Immediately run ` + "`wp next <TASK-KEY> --no-worktree`" + ` (if already in a worktree) or ` + "`wp next <TASK-KEY>`" + ` as your first action — do not stop to debate whether to claim it (if ` + "`wp next`" + ` refuses due to a safety hold, report the hold and stop).
+2. If hook context did not already confirm ` + "`Loop active`" + `, arm the loop with ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` (plus any extra guidance from ` + "`$ARGUMENTS`" + `).
+3. ` + loopTaskDirective + `
 `
 
 // slashCommands are the command files wp installs beside the settings
@@ -664,17 +768,17 @@ func (c *cli) recordHooks(settingsPath string, res hookInstallResult, exe string
 func (c *cli) refreshHooks() {
 	defer func() { _ = recover() }()
 	exe := hookExe()
-	if exe == "wp" || throwawayBuild(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
+	if exe == "wp" || ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
 		return
 	}
 	due := func(h *hooksInstalled) bool {
-		stale := h == nil || h.Schema < hookSchema || h.Schema == hookSchema && h.Exe != exe
+		stale := h == nil || ephemeralHookExe(h.Exe) || h.Schema < hookSchema || h.Schema == hookSchema && h.Exe != exe
 		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
 	}
 	if !due(c.state.Hooks) {
 		return
 	}
-	var path string
+	var savedPath string
 	claimed := false
 	_ = c.updateState(func(s *State) {
 		if !due(s.Hooks) {
@@ -684,16 +788,18 @@ func (c *cli) refreshHooks() {
 			s.Hooks = &hooksInstalled{}
 		}
 		s.Hooks.Tried = time.Now()
-		path, claimed = s.Hooks.Settings, true
+		savedPath, claimed = s.Hooks.Settings, true
 	})
 	if !claimed {
 		return
 	}
+	canonical, err := claudeSettingsPath()
+	if err != nil && savedPath == "" {
+		return
+	}
+	path := preferCanonicalConfigPath(savedPath, canonical)
 	if path == "" {
-		var err error
-		if path, err = claudeSettingsPath(); err != nil {
-			return
-		}
+		return
 	}
 	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, keepNoPrompts: true, onlyIfInstalled: true})
 	if err != nil || !res.present {
@@ -1119,7 +1225,7 @@ func (c *cli) resumeTaskClock(sessionID, cwd, prompt string) string {
 	if sessionID == "" || !filepath.IsAbs(cwd) || c.server() == "" || c.token() == "" {
 		return ""
 	}
-	prompt = core.UnwrapPasted(prompt)
+	prompt = unwrapHookPrompt(prompt)
 	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
 		return ""
 	}

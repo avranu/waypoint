@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/api"
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // The hook set has a version (hookSchema) that hooks compare to bring an
@@ -38,11 +39,18 @@ func TestHookSchemaFollowsTheHooks(t *testing.T) {
 	if hookSchema >= 13 {
 		b.WriteString(wpCommand)
 	}
+	if hookSchema >= 22 {
+		b.WriteString(ralphCommand)
+		b.WriteString(doCommand)
+	}
 	sum := sha256.Sum256([]byte(b.String()))
 	got := hex.EncodeToString(sum[:8])
-	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4"}
+	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4", 22: "fa850894d7b35bd1"}
 	if pinned[hookSchema] != got {
 		t.Errorf("the hooks changed (fingerprint %s): bump hookSchema to %d and pin %q to it here", got, hookSchema+1, got)
+	}
+	if claudeSchema := harness.ByName("claude").SchemaVersion(); claudeSchema != hookSchema {
+		t.Errorf("claudeAdapter.SchemaVersion() = %d, want hookSchema (%d)", claudeSchema, hookSchema)
 	}
 }
 
@@ -102,13 +110,6 @@ func readSettings(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(b)
-}
-
-func swapHookExe(t *testing.T, exe string) {
-	t.Helper()
-	old := hookExe
-	hookExe = func() string { return exe }
-	t.Cleanup(func() { hookExe = old })
 }
 
 // Hooks an older wp installed bring themselves up to date the next time
@@ -185,10 +186,350 @@ func TestHooksRefreshThemselves(t *testing.T) {
 
 	_ = c.updateState(func(s *State) { s.Hooks = nil })
 	_ = os.WriteFile(path, []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/x/wp hook claude-report"}]}]}}`), 0o600)
-	swapHookExe(t, "/tmp/go-build123/b001/wp.test")
+	for _, ephemeral := range []string{
+		"/tmp/go-build123/b001/wp.test",
+		"/tmp/mw-repro-123/wp",
+		"/var/tmp/dev-wp/wp",
+		"/private/var/folders/xx/abc/T/mw-repro/wp",
+		"/home/claude/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-oM3fDX/mw-r6-repro-y8cu5bb8/wp",
+		"/home/claude/.t3/worktrees/waypoint/t3-abc/wp",
+		"/home/claude/.claude/worktrees/agent-1/wp",
+		"/home/claude/repo/.worktrees/wt-1/wp",
+		"/home/claude/.cache/waypoint/runner/work/job1-abc/wp",
+		"/Users/u/Library/Caches/waypoint/runner/work/job1-abc/wp",
+		"/home/claude/.cache/waypoint/runner-work/job1/wp",
+	} {
+		swapHookExe(t, ephemeral)
+		newCLIq().refreshHooks()
+		if got := readSettings(t, path); !strings.Contains(got, "/x/wp") || strings.Contains(got, ephemeral) {
+			t.Errorf("ephemeral binary %q refreshed the hooks: %s", ephemeral, got)
+		}
+	}
+
+	// Custom WAYPOINT_RUNNER_CACHE worktree builds are also ephemeral.
+	customRunnerCache := "/srv/custom-runner-cache"
+	t.Setenv("WAYPOINT_RUNNER_CACHE", customRunnerCache)
+	if !ephemeralHookExe(filepath.Join(customRunnerCache, "work", "job9-xyz", "wp")) {
+		t.Errorf("ephemeralHookExe missed WAYPOINT_RUNNER_CACHE worktree path")
+	}
+
+	// Bare PATH-resolved "wp" is not an ephemeral filesystem path, though
+	// refreshHooks still refuses to replace an absolute binary with fallback "wp".
+	if ephemeralHookExe("wp") {
+		t.Errorf("ephemeralHookExe(\"wp\") = true, want false for bare PATH lookup")
+	}
+	swapHookExe(t, "wp")
 	newCLIq().refreshHooks()
 	if got := readSettings(t, path); !strings.Contains(got, "/x/wp") {
-		t.Errorf("a test binary refreshed the hooks: %s", got)
+		t.Errorf("fallback \"wp\" refreshed the hooks: %s", got)
+	}
+
+	// Relative non-symlink "./wp" inside a temp directory must be detected as
+	// ephemeral via filepath.Abs (WP-2795).
+	relTmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(relTmpDir, "wp"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(relTmpDir)
+	if !ephemeralHookExe("./wp") {
+		t.Errorf("ephemeralHookExe missed relative non-symlink ./wp inside %q", relTmpDir)
+	}
+
+	// Symlink whose own absolute path is NOT ephemeral ("/opt/wp/bin/wp-link")
+	// but whose target lives in a temp directory must be detected via
+	// hookEvalSymlinks / filepath.EvalSymlinks (WP-2795, 6143.9, 6174.3).
+	tmpTargetDir := t.TempDir()
+	targetBin := filepath.Join(tmpTargetDir, "wp")
+	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realLink := filepath.Join(t.TempDir(), "wp-link")
+	if err := os.Symlink(targetBin, realLink); err != nil {
+		t.Fatal(err)
+	}
+	const nonEphemeralLink = "/opt/wp/bin/wp-link"
+	const nonEphemeralReal = "/opt/wp/bin/wp-real"
+	oldEvalSymlinks := hookEvalSymlinks
+	hookEvalSymlinks = func(p string) (string, error) {
+		if p == nonEphemeralLink {
+			return filepath.EvalSymlinks(realLink)
+		}
+		return filepath.EvalSymlinks(p)
+	}
+	t.Cleanup(func() { hookEvalSymlinks = oldEvalSymlinks })
+
+	if ephemeralHookExe(nonEphemeralReal) {
+		t.Errorf("ephemeralHookExe(%q) = true, want false for non-ephemeral path", nonEphemeralReal)
+	}
+	if !ephemeralHookExe(nonEphemeralLink) {
+		t.Errorf("ephemeralHookExe missed non-ephemeral symlink %q -> %q", nonEphemeralLink, targetBin)
+	}
+	swapHookExe(t, nonEphemeralLink)
+	newCLIq().refreshHooks()
+	if got := readSettings(t, path); !strings.Contains(got, "/x/wp") || strings.Contains(got, "wp-link") {
+		t.Errorf("symlinked temp binary refreshed the hooks: %s", got)
+	}
+}
+
+// WP-2795: explicit `wp hook claude`, `wp hook antigravity`, and `wp setup`
+// refuse/skip writing an ephemeral/worktree binary path even when WP_*_SETTINGS
+// overrides are set; refreshHooks respects 24h backoff on failed ephemeral
+// recovery; refreshHarnessHooks skips disabled Antigravity skills and syncs
+// Codex slash files without modifying hooks.json.
+func TestHookInstallAndRefreshRefuseEphemeralBinary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "")
+	claudePath := filepath.Join(home, ".claude", "settings.json")
+	agyPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	codexPath := filepath.Join(home, ".codex", "hooks.json")
+	// Even with explicit WP_* path overrides set (common in dotfiles setups),
+	// ephemeral binaries must still be refused without --force.
+	t.Setenv("WP_CLAUDE_SETTINGS", claudePath)
+	t.Setenv("WP_ANTIGRAVITY_HOOKS", agyPath)
+	t.Setenv("WP_GEMINI_SETTINGS", filepath.Join(home, ".gemini", "settings.json"))
+	t.Setenv("WP_CODEX_HOOKS", codexPath)
+
+	badExe := "/home/claude/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-oM3fDX/mw-r6-repro-y8cu5bb8/wp"
+	swapHookExe(t, badExe)
+
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hookClaude(c, nil); err == nil || !strings.Contains(err.Error(), "temporary/worktree binary") {
+		t.Fatalf("hookClaude with ephemeral exe = %v, want refusal", err)
+	}
+	if err := hookInstallHarnessCmd(c, "antigravity", nil); err == nil || !strings.Contains(err.Error(), "temporary/worktree binary") {
+		t.Fatalf("hook antigravity with ephemeral exe = %v, want refusal", err)
+	}
+
+	// wp setup --yes --no-runner skips hook writes when running from an ephemeral binary.
+	oldClaude, oldHarness, oldCLIs, oldSvc := claudeInstalled, harnessInstalledFn, detectCLIsFn, runnerServiceFn
+	claudeInstalled = func() bool { return true }
+	harnessInstalledFn = func(a harness.Adapter) bool { return a.Name() == "antigravity" }
+	detectCLIsFn = func(context.Context) []runnerCLI { return nil }
+	runnerServiceFn = func() (bool, bool, string) { return false, false, "" }
+	t.Cleanup(func() {
+		claudeInstalled, harnessInstalledFn, detectCLIsFn, runnerServiceFn = oldClaude, oldHarness, oldCLIs, oldSvc
+	})
+	e := newEnv(t)
+	e.login()
+	setupOut := e.wp("setup", "--yes", "--no-runner")
+	if !strings.Contains(setupOut, "temporary/worktree binary") {
+		t.Fatalf("wp setup with ephemeral exe should report skip:\n%s", setupOut)
+	}
+	if _, err := os.Stat(claudePath); !os.IsNotExist(err) {
+		t.Fatalf("wp setup unexpectedly wrote %s with ephemeral exe", claudePath)
+	}
+	if _, err := os.Stat(agyPath); !os.IsNotExist(err) {
+		t.Fatalf("wp setup unexpectedly wrote %s with ephemeral exe", agyPath)
+	}
+
+	// Install valid Antigravity hooks, then verify refreshHarnessHooks ignores ephemeral exe.
+	swapHookExe(t, "/opt/wp/bin/wp")
+	c2, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hookInstallHarnessCmd(c2, "antigravity", nil); err != nil {
+		t.Fatalf("hook antigravity with real exe: %v", err)
+	}
+	_ = c2.updateState(func(s *State) {
+		s.HarnessHooks["antigravity"].Tried = time.Now().Add(-25 * time.Hour)
+	})
+	swapHookExe(t, badExe)
+	c2.refreshHarnessHooks(harness.ByName("antigravity"))
+	if got := readSettings(t, agyPath); !strings.Contains(got, "/opt/wp/bin/wp") || strings.Contains(got, badExe) {
+		t.Fatalf("refreshHarnessHooks poisoned antigravity hooks.json:\n%s", got)
+	}
+
+	// Disabled Antigravity hooks do not get skills recreated on refresh.
+	agySkillsDir := filepath.Join(home, ".gemini", "config", "skills")
+	_ = os.RemoveAll(agySkillsDir)
+	_ = os.WriteFile(agyPath, []byte(`{"waypoint":{"enabled":false,"PreInvocation":[{"type":"command","command":"/old/wp hook run --harness antigravity --kind pre-invocation"}]}}`), 0o600)
+	swapHookExe(t, "/opt/wp/bin/wp")
+	_ = c2.updateState(func(s *State) {
+		s.HarnessHooks["antigravity"].Schema = 1
+		s.HarnessHooks["antigravity"].Tried = time.Time{}
+	})
+	c2.refreshHarnessHooks(harness.ByName("antigravity"))
+	if _, err := os.Stat(filepath.Join(agySkillsDir, "do", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatalf("refreshHarnessHooks created skills while Antigravity hooks were disabled")
+	}
+
+	// Existing Codex install receives prompt/skill files via refreshHarnessHooks
+	// without rewriting hooks.json (preserving /hooks trust).
+	if err := os.MkdirAll(filepath.Dir(codexPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origCodex := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/old/wp hook run --harness codex --kind event"}]}]}}`
+	if err := os.WriteFile(codexPath, []byte(origCodex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.updateState(func(s *State) {
+		s.HarnessHooks["codex"] = &hooksInstalled{Schema: 3, Exe: "/old/wp", Settings: codexPath}
+	})
+	c2.refreshHarnessHooks(harness.ByName("codex"))
+	if got := readSettings(t, codexPath); got != origCodex {
+		t.Fatalf("refreshHarnessHooks modified Codex hooks.json:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codex", "prompts", "wp.md")); err != nil {
+		t.Fatalf("refreshHarnessHooks did not install Codex prompts/wp.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codex", "skills", "do", "SKILL.md")); err != nil {
+		t.Fatalf("refreshHarnessHooks did not install Codex skills/do/SKILL.md: %v", err)
+	}
+
+	// Codex slash sync errors do not advance Codex schema in state; once
+	// unblocked with current hooks.json, refreshHarnessHooks advances schema.
+	codexErrHome := t.TempDir()
+	codexErrHooks := filepath.Join(codexErrHome, ".codex", "hooks.json")
+	t.Setenv("WP_CODEX_HOOKS", codexErrHooks)
+	if _, err := harness.ByName("codex").Install(codexErrHooks, harness.InstallOpts{Exe: "/opt/wp/bin/wp"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(filepath.Join(codexErrHome, ".codex", "prompts"))
+	if err := os.WriteFile(filepath.Join(codexErrHome, ".codex", "prompts"), []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.updateState(func(s *State) {
+		s.HarnessHooks["codex"] = &hooksInstalled{Schema: 3, Exe: "/opt/wp/bin/wp", Settings: codexErrHooks}
+	})
+	c2.refreshHarnessHooks(harness.ByName("codex"))
+	if got := c2.loadState().HarnessHooks["codex"].Schema; got != 3 {
+		t.Fatalf("Codex schema advanced to %d despite SyncCodexSlashFiles failure", got)
+	}
+	_ = os.Remove(filepath.Join(codexErrHome, ".codex", "prompts"))
+	_ = c2.updateState(func(s *State) {
+		s.HarnessHooks["codex"].Tried = time.Now().Add(-25 * time.Hour)
+	})
+	c2.refreshHarnessHooks(harness.ByName("codex"))
+	if got := c2.loadState().HarnessHooks["codex"].Schema; got != harness.ByName("codex").SchemaVersion() {
+		t.Fatalf("Codex schema = %d after successful slash-only refresh, want %d", got, harness.ByName("codex").SchemaVersion())
+	}
+
+	// Pre-PR wp setup persisted symlink-resolved dotfiles targets in
+	// State.HarnessHooks[*].Settings / State.Hooks.Settings. Refresh must
+	// prefer the canonical harness symlink path so slash files are written in
+	// ~/.codex, ~/.gemini, and ~/.claude instead of ~/dotfiles.
+	dotHome := t.TempDir()
+	t.Setenv("HOME", dotHome)
+	t.Setenv("WP_CODEX_HOOKS", "")
+	t.Setenv("WP_GEMINI_SETTINGS", "")
+	t.Setenv("WP_CLAUDE_SETTINGS", "")
+	dotCodexDir := filepath.Join(dotHome, "dotfiles", "codex")
+	dotGeminiDir := filepath.Join(dotHome, "dotfiles", "gemini")
+	dotClaudeDir := filepath.Join(dotHome, "dotfiles", "claude")
+	for _, d := range []string{
+		dotCodexDir, dotGeminiDir, dotClaudeDir,
+		filepath.Join(dotHome, ".codex"),
+		filepath.Join(dotHome, ".gemini"),
+		filepath.Join(dotHome, ".claude"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dotCodexTarget := filepath.Join(dotCodexDir, "hooks.json")
+	dotGeminiTarget := filepath.Join(dotGeminiDir, "settings.json")
+	dotClaudeTarget := filepath.Join(dotClaudeDir, "settings.json")
+	if err := os.WriteFile(dotCodexTarget, []byte(origCodex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dotGeminiTarget, []byte(`{"hooks":{"BeforeAgent":[{"hooks":[{"type":"command","command":"/old/wp hook run --harness gemini-cli --kind event"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dotClaudeTarget, []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/old/wp hook claude-report"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	canonCodex := filepath.Join(dotHome, ".codex", "hooks.json")
+	canonGemini := filepath.Join(dotHome, ".gemini", "settings.json")
+	canonClaude := filepath.Join(dotHome, ".claude", "settings.json")
+	if err := os.Symlink(dotCodexTarget, canonCodex); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dotGeminiTarget, canonGemini); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dotClaudeTarget, canonClaude); err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.updateState(func(s *State) {
+		s.HarnessHooks["codex"] = &hooksInstalled{Schema: 3, Exe: "/old/wp", Settings: dotCodexTarget}
+		s.HarnessHooks["gemini-cli"] = &hooksInstalled{Schema: 3, Exe: "/old/wp", Settings: dotGeminiTarget}
+		s.Hooks = &hooksInstalled{Schema: hookSchema - 1, Exe: "/old/wp", Settings: dotClaudeTarget}
+	})
+	c2.refreshHarnessHooks(harness.ByName("codex"))
+	c2.refreshHarnessHooks(harness.ByName("gemini-cli"))
+	c2.refreshHooks()
+	for _, want := range []string{
+		filepath.Join(dotHome, ".codex", "prompts", "wp.md"),
+		filepath.Join(dotHome, ".codex", "skills", "do", "SKILL.md"),
+		filepath.Join(dotHome, ".gemini", "commands", "wp.toml"),
+		filepath.Join(dotHome, ".claude", "commands", "wp.md"),
+	} {
+		if _, err := os.Stat(want); err != nil {
+			t.Errorf("symlink refresh missing %s: %v", want, err)
+		}
+	}
+	for _, unwanted := range []string{
+		filepath.Join(dotCodexDir, "prompts", "wp.md"),
+		filepath.Join(dotCodexDir, "skills", "do", "SKILL.md"),
+		filepath.Join(dotGeminiDir, "commands", "wp.toml"),
+		filepath.Join(dotClaudeDir, "commands", "wp.md"),
+	} {
+		if _, err := os.Stat(unwanted); !os.IsNotExist(err) {
+			t.Errorf("symlink refresh polluted dotfiles repo with %s", unwanted)
+		}
+	}
+	stAfter := c2.loadState()
+	if stAfter.HarnessHooks["codex"].Settings != canonCodex {
+		t.Errorf("codex state Settings = %q, want canonical %q", stAfter.HarnessHooks["codex"].Settings, canonCodex)
+	}
+	if stAfter.HarnessHooks["gemini-cli"].Settings != canonGemini {
+		t.Errorf("gemini state Settings = %q, want canonical %q", stAfter.HarnessHooks["gemini-cli"].Settings, canonGemini)
+	}
+	if stAfter.Hooks.Settings != canonClaude {
+		t.Errorf("claude state Settings = %q, want canonical %q", stAfter.Hooks.Settings, canonClaude)
+	}
+	// Restore env for remaining assertions in this test.
+	t.Setenv("HOME", home)
+	t.Setenv("WP_CLAUDE_SETTINGS", claudePath)
+	t.Setenv("WP_GEMINI_SETTINGS", filepath.Join(home, ".gemini", "settings.json"))
+	t.Setenv("WP_CODEX_HOOKS", codexPath)
+
+	// Ephemeral h.Exe heals immediately once when Tried is zero, and respects
+	// 24h backoff if the target settings file cannot be parsed.
+	if err := os.MkdirAll(filepath.Dir(claudePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudePath, []byte(`{invalid json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.updateState(func(s *State) {
+		s.Hooks = &hooksInstalled{Schema: hookSchema, Exe: badExe, Settings: claudePath}
+	})
+	c3, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3.refreshHooks()
+	firstTried := c3.loadState().Hooks.Tried
+	if firstTried.IsZero() {
+		t.Fatalf("expected failed ephemeral refresh to stamp Tried")
+	}
+	c3.refreshHooks()
+	if secondTried := c3.loadState().Hooks.Tried; !secondTried.Equal(firstTried) {
+		t.Fatalf("failed ephemeral refresh ignored 24h backoff: first=%v second=%v", firstTried, secondTried)
+	}
+
+	// --force explicitly overrides the guard when intentional.
+	_ = os.Remove(claudePath)
+	swapHookExe(t, badExe)
+	if err := hookClaude(c3, []string{"--force"}); err != nil {
+		t.Fatalf("hookClaude --force: %v", err)
 	}
 }
 

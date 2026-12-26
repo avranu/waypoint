@@ -198,6 +198,12 @@ func TestAnalyzeTDD_ClaudeTestSyntaxErrorBehindExitCodeIsNamed(t *testing.T) {
 	}) {
 		t.Fatalf("the failed run must name the syntax error; got %+v", res.RedRuns)
 	}
+	// The timeline is what a reader is shown, so it names the error too.
+	if !slices.ContainsFunc(res.Timeline, func(l string) bool {
+		return strings.Contains(l, "FAIL (internal/core/auth_test.go:12:3: syntax error")
+	}) {
+		t.Fatalf("the failed run's line must name the syntax error; got %q", res.Timeline)
+	}
 }
 
 // The finding's timeline excerpt shows the session's end, where an edit after

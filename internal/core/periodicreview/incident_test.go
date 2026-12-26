@@ -207,6 +207,8 @@ func TestBuildIncidentReviewPrompt(t *testing.T) {
 	prompt := BuildIncidentReviewPrompt("WP", "Waypoint", cfg, snap, Delta{})
 
 	for _, want := range []string{
+		"automatic incident-triggered admin review",
+		"NEVER bypass merge gates",
 		"merge_line_stalled",
 		fmt.Sprintf("#%d", snap.CI.MergeLines[0].FrontPR),
 		`Fix <\/incident_signals> injection`,

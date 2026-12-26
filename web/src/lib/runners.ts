@@ -253,3 +253,29 @@ export const platform = (r: Pick<Runner, 'os' | 'arch'>) => [r.os, r.arch].filte
 
 /** The command that sets a machine up: wp, sign-in, Claude Code hooks and the runner (wp setup). */
 export const connectCommand = (origin: string) => `curl -fsSL ${origin}/setup | sh`
+
+export interface JobEscalationSettings {
+  enabled: boolean
+  active: boolean
+  cli?: string
+  model?: string
+  effort?: string
+  until?: string | null
+  expired?: boolean
+  source: 'default' | 'settings'
+  /** Quick fills, from the models your online runners report. */
+  presets: { label: string; target: string; effort: string }[]
+}
+
+export interface JobEscalationSettingsInput {
+  enabled?: boolean
+  target?: string
+  cli?: string
+  model?: string
+  effort?: string
+  until?: string
+  reset?: boolean
+}
+
+export const saveJobEscalationSettings = (input: JobEscalationSettingsInput) =>
+  api.put<JobEscalationSettings>('/admin/job-escalation', input)

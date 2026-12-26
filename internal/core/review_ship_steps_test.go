@@ -54,9 +54,7 @@ func TestShipRecordClaimsTheEndOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var n int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ?`, NotifyAutopilot).Scan(&n)
-	if n != 1 {
+	if n := e.noticeCount("%is in review%"); n != 1 {
 		t.Fatalf("the person was told %d times", n)
 	}
 }

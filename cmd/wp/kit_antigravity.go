@@ -61,7 +61,7 @@ description: >-
 <!-- installed by wp hook antigravity -->
 # Ralph Loop (Progressive Disclosure)
 
-If no loop is active, start one with ` + "`wp loop start \"<PROMPT>\"`" + `.
+If hook context did not already confirm ` + "`Loop active`" + `, start one with ` + "`wp loop start \"<PROMPT>\"`" + `.
 ` + loopGoalDirective + `
 Stop hooks progressively disclose ` + "`wp loop check`" + ` and fresh-context verification (` + "`wp loop verify-prompt`" + ` + ` + "`wp loop record`" + `).
 `,
@@ -74,8 +74,10 @@ description: >-
 <!-- installed by wp hook antigravity -->
 # Do Task End-to-End
 
-If no loop is active, start one with ` + "`wp loop start --task <KEY>`" + `.
-Claim with ` + "`wp next <KEY> --no-worktree`" + ` (in a worktree) or ` + "`wp next <KEY>`" + `. ` + loopTaskDirective + `
+The user explicitly instructed you to claim and complete this task:
+1. Immediately run ` + "`wp next <KEY> --no-worktree`" + ` (if already in a worktree) or ` + "`wp next <KEY>`" + ` as your first action — do not stop to debate whether to claim it (if ` + "`wp next`" + ` refuses due to a safety hold, report the hold and stop).
+2. If hook context did not already confirm ` + "`Loop active`" + `, arm the loop with ` + "`wp loop start --task <KEY> --require-ship`" + `.
+3. ` + loopTaskDirective + `
 Stop hooks progressively disclose deterministic checks, fresh-context verification, and ` + "`wp ship`" + `.
 `,
 }

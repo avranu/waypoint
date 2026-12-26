@@ -368,6 +368,21 @@ func TestGeminiCodecAndInstall(t *testing.T) {
 	if err != nil || !res.Changed {
 		t.Fatalf("gemini install = %+v (%v)", res, err)
 	}
+	if !a.Caps().SlashCommandFiles {
+		t.Fatalf("expected Gemini adapter SlashCommandFiles = true")
+	}
+	cmdDir := filepath.Join(filepath.Dir(path), "commands")
+	for _, f := range []string{"wp.toml", "keep.toml", "do.toml", "ralph.toml"} {
+		rawCmd := readFile(t, filepath.Join(cmdDir, f))
+		if !strings.Contains(string(rawCmd), geminiCommandMarker) {
+			t.Errorf("gemini command %s missing marker:\n%s", f, rawCmd)
+		}
+	}
+	// User-authored command file of the same name is never overwritten or removed.
+	userCmdPath := filepath.Join(cmdDir, "wp.toml")
+	if err := os.WriteFile(userCmdPath, []byte("description = \"custom\"\nprompt = \"mine\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	body := readFile(t, path)
 	for _, want := range []string{`"theme": "dark"`, `"my-check"`, `"BeforeTool"`, `"BeforeAgent"`, `"AfterAgent"`, `"timeout": 10000`} {
 		if !strings.Contains(string(body), want) {
@@ -381,6 +396,12 @@ func TestGeminiCodecAndInstall(t *testing.T) {
 	after := readFile(t, path)
 	if strings.Contains(string(after), geminiHookMarker) || !strings.Contains(string(after), `"my-check"`) {
 		t.Fatalf("after gemini uninstall: %s", after)
+	}
+	if got := string(readFile(t, userCmdPath)); !strings.Contains(got, `prompt = "mine"`) {
+		t.Fatalf("uninstall modified user-authored wp.toml: %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(cmdDir, "do.toml")); !os.IsNotExist(err) {
+		t.Fatalf("expected managed do.toml removed on uninstall, err=%v", err)
 	}
 }
 
@@ -401,8 +422,22 @@ func TestCodexCodecAndInstall(t *testing.T) {
 	if err != nil || !res.Changed {
 		t.Fatalf("codex install = %+v (%v)", res, err)
 	}
-	if !a.Caps().RequiresHookTrust {
-		t.Fatalf("expected Codex adapter to require hook trust")
+	if !a.Caps().RequiresHookTrust || !a.Caps().SlashCommandFiles {
+		t.Fatalf("expected Codex adapter RequiresHookTrust and SlashCommandFiles")
+	}
+	codexBase := filepath.Dir(path)
+	for _, rel := range []string{
+		filepath.Join("prompts", "wp.md"),
+		filepath.Join("prompts", "keep.md"),
+		filepath.Join("prompts", "do.md"),
+		filepath.Join("prompts", "ralph.md"),
+		filepath.Join("skills", "do", "SKILL.md"),
+		filepath.Join("skills", "ralph", "SKILL.md"),
+	} {
+		rawFile := readFile(t, filepath.Join(codexBase, rel))
+		if !strings.Contains(string(rawFile), codexCommandMarker) {
+			t.Errorf("codex %s missing marker:\n%s", rel, rawFile)
+		}
 	}
 	stopEmpty := string(a.Encode(Reply{Event: EventStop}))
 	if strings.TrimSpace(stopEmpty) != "{}" {
@@ -418,9 +453,20 @@ func TestCodexCodecAndInstall(t *testing.T) {
 	if err != nil || res2.Changed || !res2.Present {
 		t.Fatalf("codex reinstall = %+v (%v)", res2, err)
 	}
+	// User-authored prompt file is preserved on uninstall.
+	userPrompt := filepath.Join(codexBase, "prompts", "wp.md")
+	if err := os.WriteFile(userPrompt, []byte("custom user wp prompt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	res3, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true})
 	if err != nil || !res3.Changed {
 		t.Fatalf("codex uninstall = %+v (%v)", res3, err)
+	}
+	if got := string(readFile(t, userPrompt)); got != "custom user wp prompt\n" {
+		t.Fatalf("uninstall modified user prompt: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(codexBase, "skills", "do", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected managed Codex do skill removed on uninstall, err=%v", err)
 	}
 }
 
@@ -1089,5 +1135,106 @@ func TestAntigravityNormalizeFinishTool(t *testing.T) {
 		if string(gotArgs) != string(raw) {
 			t.Errorf("NormalizeTool(antigravity, %q) args = %s, want %s", name, gotArgs, raw)
 		}
+	}
+}
+
+func TestHookCommandExeAndInstalledHookExes(t *testing.T) {
+	for in, want := range map[string]string{
+		"/home/claude/.local/bin/wp hook claude-slash":                     "/home/claude/.local/bin/wp",
+		`'/opt/my dir/wp' hook run --harness antigravity --kind stop`:      "/opt/my dir/wp",
+		`'/opt/it'\''s bin/wp' hook run --harness codex --kind event`:      "/opt/it's bin/wp",
+		`"C:/Program Files/Waypoint/wp.exe" hook run --harness gemini-cli`: "C:/Program Files/Waypoint/wp.exe",
+		`C:\Waypoint\bin\wp.exe hook run --harness codex --kind event`:     `C:\Waypoint\bin\wp.exe`,
+		"": "",
+	} {
+		if got := HookCommandExe(in); got != want {
+			t.Errorf("HookCommandExe(%q) = %q, want %q", in, got, want)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(p, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/tmp/repro/wp hook claude-slash"},{"type":"command","command":"'/opt/my bin/wp' hook claude-event"},{"type":"command","command":"echo ignore"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := InstalledHookExes(p, func(cmd string) bool { return strings.Contains(cmd, "hook claude-") })
+	if len(got) != 2 || got[0] != "/tmp/repro/wp" || got[1] != "/opt/my bin/wp" {
+		t.Fatalf("InstalledHookExes = %#v", got)
+	}
+}
+
+// WP-2795: when ~/.gemini/settings.json or ~/.codex/hooks.json is a symlink
+// into a dotfiles repo, managed slash command / prompt / skill files must be
+// installed beside the original harness config path, not the symlink target.
+func TestGeminiAndCodexSymlinkedConfigInstallsSlashFilesInHarnessDir(t *testing.T) {
+	root := t.TempDir()
+	dotfiles := filepath.Join(root, "dotfiles")
+	geminiDir := filepath.Join(root, ".gemini")
+	codexDir := filepath.Join(root, ".codex")
+	for _, d := range []string{
+		filepath.Join(dotfiles, "gemini"),
+		filepath.Join(dotfiles, "codex"),
+		geminiDir,
+		codexDir,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gemTarget := filepath.Join(dotfiles, "gemini", "settings.json")
+	cdxTarget := filepath.Join(dotfiles, "codex", "hooks.json")
+	if err := os.WriteFile(gemTarget, []byte(`{"theme":"dark"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cdxTarget, []byte(`{}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gemLink := filepath.Join(geminiDir, "settings.json")
+	cdxLink := filepath.Join(codexDir, "hooks.json")
+	if err := os.Symlink(gemTarget, gemLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cdxTarget, cdxLink); err != nil {
+		t.Fatal(err)
+	}
+
+	gem := ByName("gemini-cli")
+	if res, err := gem.Install(gemLink, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil || !res.Changed {
+		t.Fatalf("gemini symlink install = %+v (%v)", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(geminiDir, "commands", "wp.toml")); err != nil {
+		t.Fatalf("expected wp.toml under harness dir %s: %v", geminiDir, err)
+	}
+	if _, err := os.Stat(filepath.Join(dotfiles, "gemini", "commands", "wp.toml")); !os.IsNotExist(err) {
+		t.Fatalf("wp.toml leaked into dotfiles symlink target dir")
+	}
+	if dry, err := gem.Install(gemLink, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true}); err != nil || dry.Changed {
+		t.Fatalf("gemini dry-run after install = %+v (%v), want Changed=false", dry, err)
+	}
+	if res, err := gem.Install(gemLink, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true}); err != nil || !res.Changed {
+		t.Fatalf("gemini symlink uninstall = %+v (%v)", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(geminiDir, "commands", "wp.toml")); !os.IsNotExist(err) {
+		t.Fatalf("expected wp.toml removed from harness dir on uninstall")
+	}
+
+	cdx := ByName("codex")
+	if res, err := cdx.Install(cdxLink, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil || !res.Changed {
+		t.Fatalf("codex symlink install = %+v (%v)", res, err)
+	}
+	for _, rel := range []string{filepath.Join("prompts", "wp.md"), filepath.Join("skills", "do", "SKILL.md")} {
+		if _, err := os.Stat(filepath.Join(codexDir, rel)); err != nil {
+			t.Fatalf("expected %s under harness dir %s: %v", rel, codexDir, err)
+		}
+		if _, err := os.Stat(filepath.Join(dotfiles, "codex", rel)); !os.IsNotExist(err) {
+			t.Fatalf("%s leaked into dotfiles symlink target dir", rel)
+		}
+	}
+	if dry, err := cdx.Install(cdxLink, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true}); err != nil || dry.Changed {
+		t.Fatalf("codex dry-run after install = %+v (%v), want Changed=false", dry, err)
+	}
+	if res, err := cdx.Install(cdxLink, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true}); err != nil || !res.Changed {
+		t.Fatalf("codex symlink uninstall = %+v (%v)", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(codexDir, "prompts", "wp.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected prompts/wp.md removed from harness dir on uninstall")
 	}
 }

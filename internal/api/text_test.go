@@ -37,7 +37,7 @@ func TestIssueTextNamesTheAuthorOnce(t *testing.T) {
 		Status: core.Status{Name: "To Do"}, Agent: agent, ReporterAgent: agent, TextAgent: agent, Unreviewed: true,
 		CreatedAt: at, UpdatedAt: at}}
 	got := strings.SplitN(issueText(d, nil), "\n", 2)[0]
-	for _, want := range []string{"WP-223", "To Do", "CI: move fan-out jobs", "opus 5.5", "2026-10-27 22:45"} {
+	for _, want := range []string{"WP-223", "To Do", "CI: move fan-out jobs", "opus 5.5", "2026-10-27 22:45", "not yet reviewed by a person"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("wp show header missing %q: %s", want, got)
 		}
@@ -51,7 +51,7 @@ func TestIssueTextNamesTheAuthorOnce(t *testing.T) {
 	d.Points, d.Priority, d.Status.Name = &pts, 0, "In Progress"
 	next := agentTaskText(&core.AgentTask{Issue: d, Why: why}, taskText{})
 	head := strings.SplitN(next, "\n", 2)[0]
-	for _, want := range []string{"WP-223", "CI: move fan-out jobs", "opus 5.5", "wp ship WP-223 -m", "--summary", "--check", "--shot"} {
+	for _, want := range []string{"WP-223", "CI: move fan-out jobs", "opus 5.5", "not yet reviewed by a person", "wp ship WP-223 -m", "--summary", "end your turn", "--check", "--shot"} {
 		if !strings.Contains(next, want) {
 			t.Errorf("wp next missing %q:\n%s", want, next)
 		}
@@ -65,7 +65,7 @@ func TestIssueTextNamesTheAuthorOnce(t *testing.T) {
 	res := agentTaskText(&core.AgentTask{Issue: d, Why: why, Resume: &core.StrandedWork{At: at2, Why: "clear", Machine: "devhost",
 		Top: "/projects/management/waypoint", Branch: "wp-437-packet-triage", Files: []string{" M internal/core/triage.go"}, FileCount: 1,
 		Background: []string{"make check"}}}, taskText{})
-	for _, want := range []string{"2026-11-02 14:46 UTC", "/clear", "/projects/management/waypoint", "devhost", "wp-437-packet-triage", "internal/core/triage.go", "make check"} {
+	for _, want := range []string{"2026-11-02 14:46 UTC", "/clear", "/projects/management/waypoint", "devhost", "wp-437-packet-triage", "1 file uncommitted", "internal/core/triage.go", "make check"} {
 		if !strings.Contains(res, want) {
 			t.Errorf("wp next with stranded work missing %q:\n%s", want, res)
 		}
@@ -109,7 +109,7 @@ func TestAgentTaskTextComments(t *testing.T) {
 		{ID: 2, Body: strings.Repeat("é", core.CommentClip), CreatedAt: at, Agent: "anthropic/claude-code", Unreviewed: true},
 	}}
 	got := agentTaskText(task, taskText{})
-	for _, want := range []string{"Do it.", "Comments", "#1", "@robin", "Not that way.", "This way.", "#2", "anthropic/claude-code", "unreviewed", "wp show WP-9"} {
+	for _, want := range []string{"Do it.", "Comments, oldest first", "#1", "@robin", "Not that way.", "This way.", "#2", "anthropic/claude-code", "unreviewed", "wp show WP-9"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("comments missing %q:\n%s", want, got)
 		}
@@ -117,7 +117,7 @@ func TestAgentTaskTextComments(t *testing.T) {
 	if strings.Index(got, "#1") > strings.Index(got, "#2") {
 		t.Errorf("comments not ordered oldest first:\n%s", got)
 	}
-	if strings.Count(got, "é") != core.CommentClip/2 {
+	if !strings.Contains(got, "é… (cut; wp show WP-9 has it all)") || strings.Count(got, "é") != core.CommentClip/2 {
 		t.Errorf("a long comment isn't cut on a rune at %d bytes: %d é", core.CommentClip, strings.Count(got, "é"))
 	}
 

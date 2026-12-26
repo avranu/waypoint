@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 const (
@@ -254,7 +256,8 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
 	rows, err := s.db.R.QueryContext(ctx, `
 		SELECT b.state, b.wait, coalesce(b.wait_at, 0), b.updated_at, b.cli_limits, b.fault_until,
-			CASE WHEN p.armed_at IS NOT NULL THEN 1 ELSE 0 END
+			CASE WHEN p.armed_at IS NOT NULL THEN 1 ELSE 0 END,
+			b.needs_person_reason_kind, b.needs_person_trigger_site, p.id, p.repo, p.number
 		FROM babysits b
 		JOIN pull_requests p ON p.id = b.pr_id
 		WHERE b.ended_at IS NULL
@@ -265,12 +268,60 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	if err != nil {
 		return out, err
 	}
+	type triggerAgg struct {
+		reasonKind  string
+		triggerSite string
+		category    string
+		count24h    int
+		distinctPRs map[int64]bool
+		activePRs   map[int64]bool
+		samplePRs   []string
+		seenSample  map[string]bool
+		sampleWait  string
+	}
+	triggersByKey := map[string]*triggerAgg{}
+	ensureTrigger := func(reasonKind, triggerSite, wait string) *triggerAgg {
+		rk := strings.TrimSpace(reasonKind)
+		if rk == "" {
+			rk, _ = needsperson.ClassifyBabysitWait(wait)
+		}
+		cat := needsperson.CategoryFor(rk)
+		ts := strings.TrimSpace(triggerSite)
+		key := rk + "\x00" + ts
+		agg, ok := triggersByKey[key]
+		if !ok {
+			agg = &triggerAgg{
+				reasonKind:  rk,
+				triggerSite: ts,
+				category:    cat,
+				distinctPRs: map[int64]bool{},
+				activePRs:   map[int64]bool{},
+				seenSample:  map[string]bool{},
+			}
+			triggersByKey[key] = agg
+		}
+		if agg.sampleWait == "" && strings.TrimSpace(wait) != "" {
+			agg.sampleWait = excerpt(strings.TrimSpace(wait), 160)
+		}
+		return agg
+	}
+	addSamplePR := func(agg *triggerAgg, repo string, number int) {
+		if len(agg.samplePRs) >= 5 {
+			return
+		}
+		label := fmt.Sprintf("%s#%d", repo, number)
+		if !agg.seenSample[label] {
+			agg.seenSample[label] = true
+			agg.samplePRs = append(agg.samplePRs, label)
+		}
+	}
+
 	pausedCLISet := map[string]bool{}
 	for rows.Next() {
-		var state, wait, cliLimitsRaw string
-		var waitAt, updatedAt, faultUntil int64
-		var armedInt int
-		if scanErr := rows.Scan(&state, &wait, &waitAt, &updatedAt, &cliLimitsRaw, &faultUntil, &armedInt); scanErr != nil {
+		var state, wait, cliLimitsRaw, npReason, npSite, repo string
+		var waitAt, updatedAt, faultUntil, prID int64
+		var armedInt, number int
+		if scanErr := rows.Scan(&state, &wait, &waitAt, &updatedAt, &cliLimitsRaw, &faultUntil, &armedInt, &npReason, &npSite, &prID, &repo, &number); scanErr != nil {
 			_ = rows.Close()
 			return out, scanErr
 		}
@@ -283,6 +334,10 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 		}
 		if state == BabysitNeedsPerson {
 			out.NeedsPerson++
+			agg := ensureTrigger(npReason, npSite, wait)
+			agg.activePRs[prID] = true
+			agg.distinctPRs[prID] = true
+			addSamplePR(agg, repo, number)
 		}
 		if faultUntil > nowMS {
 			out.FaultBackoff++
@@ -363,6 +418,112 @@ func (s *Service) collectBabysitterHealth(ctx context.Context, projectID, nowMS 
 	}
 
 	cutoff24hMS := nowMS - (24 * time.Hour).Milliseconds()
+
+	// Aggregate distinct entries into needs_person over the last 24h so
+	// recurring automation gaps surface in periodic health reviews without
+	// inflating counts when a single held PR updates its wait text in place,
+	// scanning only last-24h needs_person rows via idx_babysit_waits_needs_person_recent
+	// and probing each row's immediate predecessor via idx_babysit_waits_babysit_at
+	// (WP-2734, audits 5863.9 & 5895.3).
+	npArgs := append([]any{BabysitNeedsPerson, cutoff24hMS}, args...)
+	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
+	npRows, npErr := s.db.R.QueryContext(ctx, `
+		SELECT bw.pr_id, bw.babysit_id, bw.id, bw.at, bw.wait, bw.reason_kind, bw.trigger_site, p.repo, p.number
+		FROM babysit_waits bw
+		JOIN pull_requests p ON p.id = bw.pr_id
+		WHERE bw.state = ? AND bw.at >= ?
+			AND `+repoFilter+`
+		ORDER BY bw.at DESC, bw.id DESC`,
+		npArgs...,
+	)
+	if npErr != nil {
+		return out, npErr
+	}
+	type npWaitRow struct {
+		prID, babysitID, id, at int64
+		wait, rk, ts, repo      string
+		number                  int
+	}
+	var recentNP []npWaitRow
+	for npRows.Next() {
+		var r npWaitRow
+		if scanErr := npRows.Scan(&r.prID, &r.babysitID, &r.id, &r.at, &r.wait, &r.rk, &r.ts, &r.repo, &r.number); scanErr != nil {
+			_ = npRows.Close()
+			return out, scanErr
+		}
+		recentNP = append(recentNP, r)
+	}
+	if npErr := npRows.Err(); npErr != nil {
+		_ = npRows.Close()
+		return out, npErr
+	}
+	_ = npRows.Close()
+
+	for _, r := range recentNP {
+		var prevState, prevReason string
+		prevErr := s.db.R.QueryRowContext(ctx, `
+			SELECT state, reason_kind FROM babysit_waits
+			WHERE babysit_id = ? AND (at < ? OR (at = ? AND id < ?))
+			ORDER BY at DESC, id DESC LIMIT 1`,
+			r.babysitID, r.at, r.at, r.id).Scan(&prevState, &prevReason)
+		if prevErr == nil && prevState == BabysitNeedsPerson {
+			// An empty reason_kind (from before migration 0408) has nothing
+			// to compare with, so it's the same hold, as in setStateMeta.
+			if prevReason == "" || r.rk == "" || r.rk == prevReason {
+				continue
+			}
+		} else if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
+			return out, prevErr
+		}
+		agg := ensureTrigger(r.rk, r.ts, r.wait)
+		agg.count24h++
+		agg.distinctPRs[r.prID] = true
+		addSamplePR(agg, r.repo, r.number)
+		out.NeedsPerson24h++
+		if agg.category == needsperson.CategoryAutomationGap {
+			out.NeedsPersonGap24h++
+		}
+	}
+
+	if len(triggersByKey) > 0 {
+		out.NeedsPersonTriggers = make([]periodicreview.NeedsPersonTrigger, 0, len(triggersByKey))
+		for _, agg := range triggersByKey {
+			out.NeedsPersonTriggers = append(out.NeedsPersonTriggers, periodicreview.NeedsPersonTrigger{
+				ReasonKind:  agg.reasonKind,
+				TriggerSite: agg.triggerSite,
+				Category:    agg.category,
+				Count24h:    agg.count24h,
+				DistinctPRs: len(agg.distinctPRs),
+				ActivePRs:   len(agg.activePRs),
+				SamplePRs:   agg.samplePRs,
+				SampleWait:  agg.sampleWait,
+			})
+		}
+		slices.SortFunc(out.NeedsPersonTriggers, func(a, b periodicreview.NeedsPersonTrigger) int {
+			aGap := a.Category == needsperson.CategoryAutomationGap
+			bGap := b.Category == needsperson.CategoryAutomationGap
+			if aGap != bGap {
+				if aGap {
+					return -1
+				}
+				return 1
+			}
+			if c := stdcmp.Compare(b.Count24h, a.Count24h); c != 0 {
+				return c
+			}
+			if c := stdcmp.Compare(b.ActivePRs, a.ActivePRs); c != 0 {
+				return c
+			}
+			if c := stdcmp.Compare(a.ReasonKind, b.ReasonKind); c != 0 {
+				return c
+			}
+			return stdcmp.Compare(a.TriggerSite, b.TriggerSite)
+		})
+		if len(out.NeedsPersonTriggers) > 10 {
+			out.NeedsPersonTriggers = out.NeedsPersonTriggers[:10]
+		}
+	}
+
 	gaveUpArgs := append([]any{BabysitGaveUp, cutoff24hMS}, args...)
 	// #nosec G202 -- repoFilter is a fixed SQL fragment; values are bound
 	if err := s.db.R.QueryRowContext(ctx, `
@@ -1413,6 +1574,19 @@ var (
 	}
 )
 
+// periodicSafetyModels is safety with its Antigravity Sonnet raised to the
+// newest one ownerID's runners offer, at the effort safety names (WP-2677).
+func (s *Service) periodicSafetyModels(ctx context.Context, ownerID int64, safety []periodicreview.ModelChoice) []periodicreview.ModelChoice {
+	sonnet, _ := strength.SplitEffort(s.antigravitySonnetAuditModelFor(ctx, ownerID).Model)
+	out := slices.Clone(safety)
+	for i := range out {
+		if isAntigravitySonnetModel(AgentModel{CLI: out[i].CLI, Model: out[i].Model}) {
+			out[i].Model = sonnet
+		}
+	}
+	return out
+}
+
 // periodicModelQuotaBlocked reports whether m is currently unavailable due to
 // exhausted provider quota or an active Claude quota guard/pause hold for
 // ownerID (WP-2568, reusing WP-2514 and WP-2460 primitives).
@@ -1458,7 +1632,7 @@ func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID i
 		}
 	}
 	if anyBlocked {
-		for _, sf := range periodicQuotaSafetyPrimary {
+		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
 			add(sf)
 		}
 	}
@@ -1473,7 +1647,7 @@ func (s *Service) periodicVerifyChain(ctx context.Context, ownerID, projectID in
 	chain := []periodicreview.ModelChoice{cfg.VerifyModel}
 	seen := map[string]bool{cfg.VerifyModel.Label(): true}
 	if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, cfg.VerifyModel, now) {
-		for _, sf := range periodicQuotaSafetyVerify {
+		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
 			lbl := sf.Label()
 			if !seen[lbl] {
 				seen[lbl] = true
@@ -1606,7 +1780,7 @@ func (s *Service) tryFallbackPeriodicVerify(
 			inChain[m.Label()] = true
 		}
 		if failedLabel != "" && !inChain[failedLabel] {
-			for _, sf := range periodicQuotaSafetyVerify {
+			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
 				if !inChain[sf.Label()] {
 					chain = append(chain, sf)
 					inChain[sf.Label()] = true
@@ -1676,14 +1850,9 @@ func (s *Service) tryFallbackPeriodicVerify(
 	if s.LLM != nil {
 		loadPeriodicReviewSchemas()
 		var vRaw json.RawMessage
-		_, vErr := s.runAI(ctx, "verify_review",
+		_, vErr := s.runPeriodicFallbackAI(ctx, "periodic_verify", []string{"verify_review", "automation"},
 			"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
 			vPrompt, periodicVerifySchema, &vRaw)
-		if vErr != nil && ctx.Err() == nil {
-			_, vErr = s.runAI(ctx, "automation",
-				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
-				vPrompt, periodicVerifySchema, &vRaw)
-		}
 		if vErr == nil {
 			s.finishVerification(ctx, rec, ownerID, enabledChecks, string(vRaw), vRaw, nil)
 			return true

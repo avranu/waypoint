@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -50,7 +51,7 @@ func TestReviewAgainConflictReturns(t *testing.T) {
 				return ""
 			}
 			res, err := e.shipChecked(e.box, e.task.Key)
-			if err != nil || res == nil || res.HeldNeedsAgent || (res.Pull == nil && res.Held == "") {
+			if err != nil || res == nil || res.HeldNeedsAgent || (res.Pull == nil && !strings.Contains(res.Held, "Waypoint already advanced")) {
 				t.Fatalf("ship = %+v, %v, want what Waypoint did, nothing to run", res, err)
 			}
 			if !once {
