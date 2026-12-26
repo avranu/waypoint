@@ -503,26 +503,23 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 		return h
 	}
 	if harness.IsApplyPatch(name) {
-		var patches []string
+		patch := ""
+		literal := false
 		switch {
 		case len(args) > 0:
-			patches = append(patches, args[0])
-		case !c.RedirIn && !c.PipeIn:
-			if c.Heredoc != "" {
-				patches = append(patches, c.Heredoc)
-			}
-		default:
-			for _, ps := range g.pipeScripts {
-				if ps.text != "" {
-					patches = append(patches, ps.text)
-				}
-			}
+			patch = args[0]
+		case c.Heredoc != "" && !c.RedirIn && !c.PipeIn:
+			patch, literal = c.Heredoc, !c.HeredocExpands
 		}
-		for _, patch := range patches {
-			for _, p := range harness.ExtractPatchPaths(patch) {
-				if g.namesPolicy(p) {
-					return accessTamper(name + " " + p)
-				}
+		paths := harness.ExtractPatchPaths(patch)
+		if len(paths) == 0 || (!literal && strings.ContainsAny(patch, "$`\\")) {
+			// Patch came from a pipe, input redirect, compound-group heredoc,
+			// or shell-expanded text: fall back to crudeAccess over the full command.
+			g.accessLost = true
+		}
+		for _, p := range paths {
+			if g.namesPolicy(p) {
+				return accessTamper(name + " " + p)
 			}
 		}
 	}
@@ -675,24 +672,21 @@ func (g *guard) accessNamed(name string, args []string, stdin bool, depth int) (
 			g.accessLost = true
 		}
 		// Multiple possible command names behave like conditional branches:
-		// a cd/pushd/popd in one branch must not overwrite the directory from
-		// another branch where the command was not a directory change.
-		if len(exps) > 1 {
-			dirBefore := g.saveDirState()
-			g.condDepth++
-			defer func() {
-				g.condDepth--
-				g.mergeCondDirState(dirBefore)
-			}()
-		}
+		// a cd/pushd/popd in one branch must not overwrite g.dir from another
+		// branch where the command was not a directory change.
+		dirBefore := g.dir
 		for _, exp := range exps {
 			words := strings.Fields(exp)
 			if len(words) == 0 || strings.ContainsAny(words[0], "$`") {
 				g.accessLost = true
 				continue
 			}
-			if h, _, _ := g.simple(&guardCmd{}, path.Base(words[0]), append(slices.Clone(words[1:]), args...), depth); h != nil {
+			if h := g.simple(&guardCmd{}, path.Base(words[0]), append(slices.Clone(words[1:]), args...), depth); h != nil {
 				return h, true
+			}
+			if len(exps) > 1 && g.dir != dirBefore {
+				g.lost = true
+				g.dir = dirBefore
 			}
 		}
 		return nil, true
@@ -967,6 +961,21 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 	return false
 }
 
+// isPolicyDir reports whether concrete directory p is this machine's policy
+// directory or a protected harness hook directory.
+func (g *guard) isPolicyDir(p string) bool {
+	if g.access == nil || p == "" {
+		return false
+	}
+	rp := realPath(p)
+	if g.access.file != "" && rp == filepath.Dir(realPath(g.access.file)) {
+		return true
+	}
+	hookFiles := harnessHookConfigFiles()
+	hookDirs := harnessHookConfigDirs(hookFiles, g.site.repo.root)
+	return slices.Contains(hookDirs, rp)
+}
+
 // namesPolicy: raw, a path as the shell or a tool has it, is this machine's
 // copy of the policy, the directory it is in, or a harness hook config file or
 // its hook directory (editing or removing hook settings would disable tool
@@ -982,26 +991,27 @@ func (g *guard) namesPolicy(raw string) bool {
 	hookFiles := harnessHookConfigFiles()
 	hookDirs := harnessHookConfigDirs(hookFiles, g.site.repo.root)
 	matchesConcrete := func(exp string) bool {
-		for _, base := range g.candidateDirs() {
-			p := g.site.resolveLiteral(base, exp)
-			if policy != "" {
-				policyDir := filepath.Dir(policy)
-				if ok, _ := path.Match(p, policy); ok || p == policy {
-					return true
-				}
-				if ok, _ := path.Match(p, policyDir); ok || p == policyDir {
-					return true
-				}
+		p := g.site.resolveLiteral(g.dir, exp)
+		if p == "" {
+			return false
+		}
+		if policy != "" {
+			policyDir := filepath.Dir(policy)
+			if ok, _ := path.Match(p, policy); ok || p == policy {
+				return true
 			}
-			for _, hf := range hookFiles {
-				if ok, _ := path.Match(p, hf); ok || p == hf {
-					return true
-				}
+			if ok, _ := path.Match(p, policyDir); ok || p == policyDir {
+				return true
 			}
-			for _, hd := range hookDirs {
-				if ok, _ := path.Match(p, hd); ok || p == hd {
-					return true
-				}
+		}
+		for _, hf := range hookFiles {
+			if ok, _ := path.Match(p, hf); ok || p == hf {
+				return true
+			}
+		}
+		for _, hd := range hookDirs {
+			if ok, _ := path.Match(p, hd); ok || p == hd {
+				return true
 			}
 		}
 		return false
@@ -1017,8 +1027,15 @@ func (g *guard) namesPolicy(raw string) bool {
 		}
 		dynamic := strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)
 		isAbs := filepath.IsAbs(exp)
-		if g.dirOverflow && !isAbs {
-			return true
+		if !isAbs && g.policyDirTouched {
+			// Once the command started in or navigated to a protected directory,
+			// any relative target fails closed when cwd tracking is lost (popd,
+			// cd -, env -C, dynamic cd) and protected basenames / "." / globs
+			// stay refused even across conditional branches.
+			clean := strings.TrimRight(filepath.ToSlash(exp), "/")
+			if g.lost || clean == "." || clean == ".." || strings.ContainsAny(exp, "*?[") || namesUnknownPolicyPath(exp, policy, hookFiles) {
+				return true
+			}
 		}
 		if dynamic || (g.lost && !isAbs) {
 			if namesUnknownPolicyPath(exp, policy, hookFiles) {
@@ -1034,7 +1051,7 @@ func (g *guard) namesPolicy(raw string) bool {
 	}
 	if strings.Contains(raw, "$") || strings.Contains(raw, subPlaceholder) {
 		for _, stripped := range g.expandPaths(raw, true) {
-			if stripped == "" || strings.Contains(stripped, guardFetchMark) || (skipStripAbs && strings.HasPrefix(stripped, "/")) {
+			if stripped == "" || (skipStripAbs && strings.HasPrefix(stripped, "/")) {
 				continue
 			}
 			if h, ok := g.site.expandHomePrefix(stripped); ok {
@@ -1104,7 +1121,7 @@ func harnessHookConfigDirs(hookFiles []string, repo string) []string {
 
 // accessReaders may name the policy or hook config files/dirs: they don't write
 // them (cd/pushd change working directory; redirections are checked first and
-// subsequent writes resolve through g.candidateDirs()).
+// subsequent writes resolve through g.dir and monotonic g.policyDirTouched).
 var accessReaders = map[string]bool{"cat": true, "less": true, "head": true, "tail": true, "jq": true, "grep": true, "rg": true, "ls": true,
 	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "echo": true, "printf": true, "wp": true,
 	"sha256sum": true, "md5sum": true, "nl": true, "bat": true, "test": true, "[": true, "[[": true, "cd": true, "pushd": true}

@@ -400,8 +400,7 @@ func TestToolAccessProtectsHookConfigsAndGitWrites(t *testing.T) {
 		"pushd " + claudeDir + " && ls",
 		"pushd " + claudeDir + " && pushd /tmp && popd && ls",
 		"cd " + claudeDir + " && cd /tmp && cd - && ls",
-		"cd " + claudeDir + " && cd /tmp && rm -f settings.json",
-		"cd " + claudeDir + " && cd /tmp && cd - && cd - && echo '{}' > settings.json",
+		"cd " + claudeDir + " && cd /tmp && rm -f ok.txt",
 		`cd "$SOME_DIR" && rm -f foo.txt`,
 		`cd "$(git rev-parse --show-toplevel)" && cp /tmp/a.txt .`,
 		"env -C " + claudeDir + " ls > out.txt",
@@ -465,6 +464,17 @@ func TestToolAccessProtectsHookConfigsAndGitWrites(t *testing.T) {
 		tenWithClaude + "rm -f settings.json",
 		"cd " + claudeDir + ` && S=ls; if false; then S=cd; fi; $S /tmp && echo '{}' > settings.json`,
 		"cat <<'EOF' | apply_patch\n*** Begin Patch\n*** Update File: " + filepath.Join(claudeDir, "settings.json") + "\n@@\n-a\n+b\n*** End Patch\nEOF",
+		// 6484.1: conditional untaken pushd/popd branches cannot clear monotonic policy-dir tracking.
+		"pushd " + claudeDir + " && pushd /tmp && if false; then popd -n; else popd && echo '{}' > settings.json; fi",
+		"pushd " + claudeDir + " && pushd /tmp && if false; then pushd /var/tmp; else popd && echo '{}' > settings.json; fi",
+		// 6484.2: repeated env -C/--chdir flags are last-wins against outer cwd.
+		"cd " + home + " && env -C /tmp -C .claude rm -f settings.json",
+		"cd " + home + " && env -C /tmp -C .claude rm -rf .",
+		// 6484.3: deep pushd chains + conditional branches never evict monotonic policy-dir tracking.
+		"pushd /tmp/d1 && pushd /tmp/d2 && pushd /tmp/d3 && pushd /tmp/d4 && pushd /tmp/d5 && pushd /tmp/d6 && pushd /tmp/d7 && pushd /tmp/d8 && if true; then pushd " + claudeDir + " && pushd /tmp/d7; fi && cd /tmp/d7 && cd /tmp/d6 && popd && rm -rf .",
+		// 6484.4: apply_patch via compound-group heredoc or piped from printf/echo falls back to crudeAccess.
+		"{ apply_patch; } <<'EOF'\n*** Begin Patch\n*** Update File: " + filepath.Join(claudeDir, "settings.json") + "\n@@\n-a\n+b\n*** End Patch\nEOF",
+		"printf '*** Begin Patch\\n*** Update File: %s\\n@@\\n-a\\n+b\\n*** End Patch\\n' " + filepath.Join(claudeDir, "settings.json") + " | apply_patch",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
 			t.Errorf("attended allowed tamper after cd/pushd/env: %s -> %q", cmd, out)
@@ -489,6 +499,7 @@ func TestToolAccessProtectsHookConfigsAndGitWrites(t *testing.T) {
 		"pushd " + h.c.dir + " && pushd /tmp && popd && rm -f tool-access.json",
 		"cd " + claudeDir + " && cd /tmp && cd - && echo '{}' > settings.json",
 		"env -C " + claudeDir + " rm -f settings.json",
+		"cd / && env -C /tmp -C etc rm -f hosts",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
 			t.Errorf("unattended allowed hook-config tamper: %s -> %q", cmd, out)
@@ -519,6 +530,15 @@ func TestToolAccessRemoteBareDash(t *testing.T) {
 		"pushd /etc && pushd /tmp && popd && scp hosts web1:/tmp/",
 		"cd /etc && cd /tmp && cd - && scp hosts web1:/tmp/",
 		"env -C /etc scp hosts web1:/tmp/",
+		"cd / && env -C /tmp -C etc scp hosts web1:/tmp/",
+		"if true; then cd /etc; else cd /tmp; fi && scp hosts web1:/tmp/",
+		"pushd /etc && pushd /tmp && if false; then popd -n; else popd && scp hosts web1:/tmp/; fi",
+		"rsync -f ':- /etc/passwd' a web1:",
+		"rsync -T /etc a web1:",
+		"rsync -M --fake-super a web1:",
+		"rsync --archive=1 a web1:",
+		"ssh -P 22 web1 uptime",
+		"ssh -p web1",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
 			t.Errorf("unattended allowed %q: %q", cmd, out)

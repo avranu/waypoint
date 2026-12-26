@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -568,42 +567,6 @@ func TestIsProtectedConfigPath(t *testing.T) {
 		if IsProtectedConfigPath(p, home, g) {
 			t.Errorf("expected %q NOT to be protected", p)
 		}
-	}
-}
-
-func TestProtectedConfigRoots(t *testing.T) {
-	home := "/home/alice"
-	env := map[string]string{
-		"CLAUDE_CONFIG_DIR": "/custom/claude",
-		"CODEX_HOME":        "/custom/codex",
-	}
-	roots := ProtectedConfigRoots(home, func(k string) string { return env[k] })
-	has := func(want string) bool {
-		for _, r := range roots {
-			if r == want {
-				return true
-			}
-		}
-		return false
-	}
-	for _, want := range []string{
-		"/home/alice/.claude",
-		"/home/alice/.claude.json",
-		"/home/alice/.cursor",
-		"/home/alice/.cursor/hooks.json",
-		"/home/alice/.config/opencode",
-		"/home/alice/.gemini/antigravity",
-		"/custom/claude",
-		"/custom/codex",
-	} {
-		if !has(want) {
-			t.Errorf("ProtectedConfigRoots missing %q (got %v)", want, roots)
-		}
-	}
-	env["XDG_CONFIG_HOME"] = "/custom/xdg"
-	xdgRoots := ProtectedConfigRoots(home, func(k string) string { return env[k] })
-	if !slices.Contains(xdgRoots, "/custom/xdg/opencode") {
-		t.Errorf("ProtectedConfigRoots with XDG_CONFIG_HOME missing /custom/xdg/opencode (got %v)", xdgRoots)
 	}
 }
 

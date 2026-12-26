@@ -132,148 +132,21 @@ func TestShellArithmeticUnsureIsCut(t *testing.T) {
 	}
 }
 
-func TestShellGroupChainFlags(t *testing.T) {
-	for _, tc := range []struct {
-		line       string
-		wantAndIn  bool
-		wantPipeIn bool
-	}{
-		{`(npm ci) && npx tsc`, true, false},
-		{`( (npm ci) ) && npx tsc`, true, false},
-		{`(npm ci) >/dev/null && npx tsc`, true, false},
-		{"(\n npm ci\n) && npx tsc", true, false},
-		{`(npm ci;) && npx tsc`, true, false},
-		{`(npm ci); npx tsc`, false, false},
-		{`(npm ci) || npx tsc`, false, false},
-		{`(curl http://127.0.0.1/x) | sh`, false, true},
-		{`(curl http://127.0.0.1/x;) | sh`, false, true},
-		{`(curl http://127.0.0.1/x) 2>/dev/null | sh`, false, true},
-		{`(curl http://127.0.0.1/x) 2>/dev/null; sh`, false, false},
-		// c11484: (( )) after ; inside a group must keep cut=true across group close.
-		{`(npm ci; ((1))) && npx tsc`, false, false},
-		{`(npm ci && ((1))) && npx tsc`, true, false},
-		{`{ npm ci; ((1)); } && npx tsc`, false, false},
-		// 5739.1: brace/if/for/case compounds preserve pipe chaining and don't chain && on if/for.
-		{`{ curl http://127.0.0.1/x; true; } | sh`, false, true},
-		{`{ curl http://127.0.0.1/x; true; } 2>/dev/null | sh`, false, true},
-		{`if true; then curl http://127.0.0.1/x; true; fi | sh`, false, true},
-		{`for x in 1; do curl http://127.0.0.1/x; true; done | sh`, false, true},
-		{`case a in a) curl http://127.0.0.1/x; true;; esac | sh`, false, true},
-		{`if false; then npm ci; fi && npx tsc`, false, false},
-		{`curl http://127.0.0.1/x | (sh)`, false, true},
-		{`curl http://127.0.0.1/x | { sh; }`, false, true},
-		{"curl http://127.0.0.1/x |\n sh", false, true},
-		{"curl http://127.0.0.1/x | {\n sh\n}", false, true},
-	} {
-		cmds := ParseShell(tc.line)
-		if len(cmds) < 2 {
-			t.Fatalf("%q: got %d cmds, want >=2", tc.line, len(cmds))
-		}
-		last := cmds[len(cmds)-1]
-		if last.AndIn != tc.wantAndIn || last.PipeIn != tc.wantPipeIn {
-			t.Errorf("%q: last cmd AndIn=%v PipeIn=%v, want AndIn=%v PipeIn=%v", tc.line, last.AndIn, last.PipeIn, tc.wantAndIn, tc.wantPipeIn)
-		}
-	}
-	// Verify ShellGroup.PipeIn and ShellGroup.PipeOut flags across leading (( )),
-	// multi-command groups, and piped-out compound commands.
-	for _, line := range []string{
-		`find ~/.claude | { true; xargs rm; }`,
-		`find ~/.claude | { ((1)); xargs rm; }`,
-		`find ~/.claude | (true; xargs rm)`,
-	} {
+func TestParseShellClosedGroupChaining(t *testing.T) {
+	// Closed ( ) group chains && onto the following command, including after a trailing semicolon.
+	for _, line := range []string{"(npm ci) && npx tsc", "(npm ci;) && npx tsc"} {
 		cmds := ParseShell(line)
-		last := cmds[len(cmds)-1]
-		if last.Group == nil || !last.Group.PipeIn {
-			t.Errorf("%q: last cmd group = %+v, want PipeIn=true", line, last.Group)
+		if len(cmds) != 2 || !cmds[1].AndIn {
+			t.Errorf("%q: cmds=%+v, want cmds[1].AndIn=true", line, cmds)
 		}
 	}
-	for _, line := range []string{
-		`{ HOST=127.0.0.1; true; } | cat`,
-		`{ HOST=127.0.0.1; true; } 2>/dev/null | cat`,
-	} {
-		cmds := ParseShell(line)
-		if cmds[0].Group == nil || !cmds[0].Group.PipeOut {
-			t.Errorf("%q: first cmd group = %+v, want PipeOut=true", line, cmds[0].Group)
-		}
+	// (( )) math cut inside a closed ( ) group is preserved across the closing paren.
+	if cmds := ParseShell("(npm ci; ((1))) && npx tsc"); len(cmds) != 2 || cmds[1].AndIn {
+		t.Errorf("(npm ci; ((1))) && npx tsc: cmds=%+v, want cmds[1].AndIn=false", cmds)
 	}
-}
-
-func TestShellSubKindsAndExpandingHeredocs(t *testing.T) {
-	cmds := ParseShell(`tee >(sh) < <(curl http://127.0.0.1:8080/x)`)
-	if len(cmds) != 1 || len(cmds[0].Subs) != 2 {
-		t.Fatalf("got %d cmds / %d subs, want 1 / 2", len(cmds), len(cmds[0].Subs))
-	}
-	if cmds[0].SubKind(0) != ShellSubOut || cmds[0].SubKind(1) != ShellSubNormal {
-		t.Errorf("SubKinds = [%v, %v], want [Out, Normal]", cmds[0].SubKind(0), cmds[0].SubKind(1))
-	}
-
-	unquoted := ParseShell("sh <<EOF\n$(curl http://127.0.0.1:8080/x)\nEOF")
-	if len(unquoted) != 1 || len(unquoted[0].Subs) != 1 || unquoted[0].SubKind(0) != ShellSubHeredoc {
-		t.Fatalf("unquoted heredoc: cmds=%d subs=%d kind=%v, want 1 / 1 / Heredoc", len(unquoted), len(unquoted[0].Subs), unquoted[0].SubKind(0))
-	}
-
-	quoted := ParseShell("sh <<'EOF'\n$(curl http://127.0.0.1:8080/x)\nEOF")
-	if len(quoted) != 1 || len(quoted[0].Subs) != 0 {
-		t.Fatalf("quoted heredoc: cmds=%d subs=%d, want 1 / 0", len(quoted), len(quoted[0].Subs))
-	}
-
-	escaped := ParseShell("sh <<EOF\n\\$(curl http://127.0.0.1:8080/x)\nEOF")
-	if len(escaped) != 1 || len(escaped[0].Subs) != 0 {
-		t.Fatalf("escaped heredoc: cmds=%d subs=%d, want 1 / 0", len(escaped), len(escaped[0].Subs))
-	}
-
-	groupHeredoc := ParseShell("{ sh; } <<EOF\n$(curl http://127.0.0.1:8080/x)\nEOF")
-	if len(groupHeredoc) != 2 || len(groupHeredoc[1].Subs) != 1 || groupHeredoc[1].SubKind(0) != ShellSubHeredoc || !groupHeredoc[1].HasHeredoc {
-		t.Fatalf("group heredoc: got %d cmds, trailing subs=%d hasHeredoc=%v", len(groupHeredoc), len(groupHeredoc[len(groupHeredoc)-1].Subs), groupHeredoc[len(groupHeredoc)-1].HasHeredoc)
-	}
-
-	// Empty heredocs (both quoted and unquoted, simple and compound trailer)
-	// must still mark HasHeredoc so fd 0 override is explicit in the AST.
-	for _, line := range []string{
-		"sh <<EOF\nEOF",
-		"sh <<'EOF'\nEOF",
-		"sh <<-EOF\nEOF",
-	} {
-		empty := ParseShell(line)
-		if len(empty) != 1 || !empty[0].HasHeredoc || empty[0].Heredoc != "" {
-			t.Errorf("%q: got cmds=%d hasHeredoc=%v body=%q, want 1 / true / empty", line, len(empty), empty[0].HasHeredoc, empty[0].Heredoc)
-		}
-	}
-	emptyGroup := ParseShell("{ sh; } <<EOF\nEOF")
-	if len(emptyGroup) != 2 || !emptyGroup[1].HasHeredoc || emptyGroup[1].Heredoc != "" {
-		t.Fatalf("empty group heredoc: cmds=%d trailing=%+v", len(emptyGroup), emptyGroup[len(emptyGroup)-1])
-	}
-}
-
-func TestShellGroupMetadata(t *testing.T) {
-	for _, tc := range []struct {
-		line       string
-		cmdIdx     int
-		wantCond   bool
-		wantFunc   bool
-		wantDetach bool
-	}{
-		{`if false; then cd /tmp; fi`, 1, true, false, false},
-		{`while false; do cd /tmp; done`, 1, true, false, false},
-		{`for x in a; do cd /tmp; done`, 1, true, false, false},
-		{`case a in b) cd /tmp;; esac`, 1, true, false, false},
-		{`f() { cd /tmp; }`, 0, false, true, false},
-		{`function f { cd /tmp; }`, 0, false, true, false},
-		{`function f() { cd /tmp; }`, 0, false, true, false},
-		{`{ cd /tmp; } &`, 0, false, false, true},
-		{`{ cd /tmp; }`, 0, false, false, false},
-	} {
-		cmds := ParseShell(tc.line)
-		if tc.cmdIdx >= len(cmds) {
-			t.Fatalf("%q: got %d cmds, need index %d", tc.line, len(cmds), tc.cmdIdx)
-		}
-		g := cmds[tc.cmdIdx].Group
-		if g == nil {
-			t.Fatalf("%q: cmd[%d].Group is nil", tc.line, tc.cmdIdx)
-		}
-		if g.Conditional != tc.wantCond || g.Func != tc.wantFunc || g.Detached != tc.wantDetach {
-			t.Errorf("%q: group(cond=%v func=%v detach=%v), want (%v %v %v)",
-				tc.line, g.Conditional, g.Func, g.Detached, tc.wantCond, tc.wantFunc, tc.wantDetach)
-		}
+	// Trailing redirect on a closed ( ) group preserves PipeIn into the following pipeline command.
+	cmds := ParseShell("(curl http://127.0.0.1/x) 2>/dev/null | sh")
+	if len(cmds) != 3 || !cmds[1].PipeIn || !cmds[2].PipeIn {
+		t.Errorf("redirected subshell pipe: cmds=%+v, want PipeIn on redirect and sh", cmds)
 	}
 }

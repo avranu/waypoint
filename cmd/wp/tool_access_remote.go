@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -16,8 +17,9 @@ import (
 // to another machine there. The person's policy may lift that for ssh, scp and
 // rsync, and only for a command that can be seen to do nothing else: ssh can
 // also run programs on this machine (ProxyCommand and the like), where no
-// guard would read them. So this is a list of what is known to be plain, and
-// everything else stays the guard's to refuse.
+// guard would read them. So autopilot uses one strict, deny-by-default option
+// parser (`parseStrictFlags`) backed by per-command allowlists: any unknown
+// flag, unexpected syntax, or shell expansion is rejected immediately.
 
 // remoteOK: the policy decides about this command, and allows it.
 func (g *guard) remoteOK(c *guardCmd, name string, args []string) bool {
@@ -135,37 +137,22 @@ func plainPrefix(words []string, name string, args []string) bool {
 	return !slices.ContainsFunc(words[:n], func(w string) bool { return !rePlainPrefix.MatchString(w) })
 }
 
-const (
-	// sshValShort and scpValShort are the options of ssh and scp that take a value.
-	sshValShort = "BbcDEeFIiJLlmOoPpQRSWw"
-	scpValShort = "cDFiJloPSX"
-	// The options that only say how to connect or what to print. Not those that
-	// forward to the other machine (-A, -L, -R, -D, -W, -X), run or load
-	// something here (-I, -S, -F, scp's -D) or write a file here (-E).
-	sshPlainShort   = "46BCJPTabcefiklmnopqstvxy"
-	scpPlainShort   = "346BCJOPTcilopqrsv"
-	rsyncValShort   = "efBMT@"
-	rsyncPlainShort = "0468BCDEHIJKLNOPRSUWXabcdeghiklmnopqrstuvxyz"
-)
+// flagSpec defines the exact allowlisted option grammar for one remote command
+// in autopilot. Any short or long option absent from the spec is rejected
+// immediately (deny-by-default), so no separate unknown-option table can drift.
+type flagSpec struct {
+	short          map[byte]bool   // flag letter -> takesValue
+	long           map[string]bool // "--name" -> takesValue (nil rejects all --*)
+	allowGlobVal   map[string]bool // option names whose value may contain glob chars (*?[)
+	stopAtFirstPos bool            // OpenSSH BSD getopt: stop parsing options at first operand
+	allowDashDash  bool            // whether "--" terminates option parsing
+}
 
-var (
-	// sshPlainOptions are the -o settings that only say how to connect.
-	sshPlainOptions = []string{"batchmode", "connecttimeout", "connectionattempts", "serveraliveinterval", "serveralivecountmax", "stricthostkeychecking",
-		"loglevel", "user", "port", "compression", "requesttty", "identitiesonly", "preferredauthentications", "passwordauthentication", "addressfamily",
-		"numberofpasswordprompts", "tcpkeepalive", "clearallforwardings", "hostkeyalias", "kbdinteractiveauthentication", "pubkeyauthentication"}
-	// rsyncValLong are rsync's options that take a value.
-	rsyncValLong = []string{"--rsh", "--exclude", "--include", "--filter", "--port", "--bwlimit", "--timeout", "--contimeout", "--chmod", "--chown", "--max-size",
-		"--min-size", "--info", "--debug", "--log-file", "--log-file-format", "--log-format", "--out-format", "--suffix", "--backup-dir", "--partial-dir", "--temp-dir",
-		"--compare-dest", "--copy-dest", "--link-dest", "--exclude-from", "--include-from", "--files-from", "--password-file", "--rsync-path", "--modify-window",
-		"--block-size", "--compress-level", "--compress-choice", "--zc", "--zl", "--checksum-choice", "--cc", "--checksum-seed", "--skip-compress", "--max-delete",
-		"--max-alloc", "--stop-after", "--stop-at", "--usermap", "--groupmap", "--iconv", "--address", "--sockopts", "--remote-option", "--early-input", "--protocol",
-		"--write-batch", "--only-write-batch", "--read-batch", "--copy-as", "--outbuf"}
-	rsyncPlainLong = []string{"--rsh", "--exclude", "--include", "--port", "--bwlimit", "--timeout", "--contimeout", "--chmod", "--chown", "--max-size", "--min-size",
-		"--info", "--out-format", "--max-delete", "--compress-level", "--modify-window",
-		"--archive", "--verbose", "--compress", "--recursive", "--dry-run", "--delete", "--delete-after", "--delete-before", "--delete-during", "--delete-excluded",
-		"--checksum", "--update", "--progress", "--stats", "--human-readable", "--times", "--perms", "--links", "--itemize-changes", "--ignore-existing", "--existing",
-		"--size-only", "--partial", "--quiet", "--list-only", "--one-file-system", "--no-owner", "--no-group", "--no-perms", "--omit-dir-times", "--mkpath"}
-)
+type strictFlags struct {
+	vals    map[string][]string
+	pos     []string
+	posOpen []bool
+}
 
 // literal: the shell hands w on as it is written. A brace or a $ may be a
 // quoted one, but which can't be told here.
@@ -173,48 +160,219 @@ func literal(w string, open bool) bool {
 	return !open && !strings.ContainsAny(w, "$`{}")
 }
 
-// plainOptions: opts are only options of plain, each written out.
-func plainOptions(opts []string, open []bool, valShort, plain string) (argScan, bool) {
-	sc := scanArgs(opts, valShort)
-	for i, o := range opts {
-		if !literal(o, open[i]) || strings.ContainsAny(o, "*?[") {
-			return sc, false
+// parseStrictFlags parses args in a single pass against spec's allowlist.
+// Every option token must be shell-literal and explicitly listed in spec;
+// any unknown flag, missing argument, unexpected "=", or expansion fails closed.
+func parseStrictFlags(args []string, open []bool, spec flagSpec) (strictFlags, bool) {
+	out := strictFlags{vals: map[string][]string{}}
+	checkVal := func(opt, val string, isOpen bool) bool {
+		if !literal(val, isOpen) {
+			return false
+		}
+		if !spec.allowGlobVal[opt] && strings.ContainsAny(val, "*?[") {
+			return false
+		}
+		return true
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if !spec.allowDashDash || openAt(open, i) {
+				return out, false
+			}
+			for k := i + 1; k < len(args); k++ {
+				out.pos = append(out.pos, args[k])
+				out.posOpen = append(out.posOpen, openAt(open, k))
+			}
+			return out, true
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			if spec.stopAtFirstPos {
+				for k := i; k < len(args); k++ {
+					out.pos = append(out.pos, args[k])
+					out.posOpen = append(out.posOpen, openAt(open, k))
+				}
+				return out, true
+			}
+			out.pos = append(out.pos, a)
+			out.posOpen = append(out.posOpen, openAt(open, i))
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			if spec.long == nil {
+				return out, false
+			}
+			opt, val, hasEq := strings.Cut(a, "=")
+			if openAt(open, i) || !literal(opt, false) || strings.ContainsAny(opt, "*?[") {
+				return out, false
+			}
+			takesVal, ok := spec.long[opt]
+			if !ok {
+				return out, false
+			}
+			if !takesVal {
+				if hasEq {
+					return out, false
+				}
+				continue
+			}
+			if !hasEq {
+				i++
+				if i >= len(args) {
+					return out, false
+				}
+				val = args[i]
+				if !checkVal(opt, val, openAt(open, i)) {
+					return out, false
+				}
+			} else if !checkVal(opt, val, openAt(open, i)) {
+				return out, false
+			}
+			out.vals[opt] = append(out.vals[opt], val)
+			continue
+		}
+		// Short option or cluster (-p 22, -p22, -az, -oBatchMode=yes).
+		if openAt(open, i) || !literal(a, false) {
+			return out, false
+		}
+		for j := 1; j < len(a); j++ {
+			takesVal, ok := spec.short[a[j]]
+			if !ok {
+				return out, false
+			}
+			if !takesVal {
+				continue
+			}
+			opt := "-" + a[j:j+1]
+			val := a[j+1:]
+			if val == "" {
+				i++
+				if i >= len(args) {
+					return out, false
+				}
+				val = args[i]
+				if !checkVal(opt, val, openAt(open, i)) {
+					return out, false
+				}
+			} else if !checkVal(opt, val, openAt(open, i)) {
+				return out, false
+			}
+			out.vals[opt] = append(out.vals[opt], val)
+			break
 		}
 	}
-	for f := range sc.flags {
-		if strings.HasPrefix(f, "--") || !strings.Contains(plain, f[1:]) {
-			return sc, false
-		}
+	return out, true
+}
+
+const (
+	// sshValShort and scpValShort are OpenSSH's short options that take a value,
+	// used only on the deny-side (reachesOut / connectsWith) to skip option values.
+	sshValShort = "BbcDEeFIiJLlmOoPpQRSWw"
+	scpValShort = "cDFiJloPSX"
+)
+
+var (
+	// sshPlainOptions are the -o settings that only say how to connect.
+	sshPlainOptions = []string{"batchmode", "connecttimeout", "connectionattempts", "serveraliveinterval", "serveralivecountmax", "stricthostkeychecking",
+		"loglevel", "user", "port", "compression", "requesttty", "identitiesonly", "preferredauthentications", "passwordauthentication", "addressfamily",
+		"numberofpasswordprompts", "tcpkeepalive", "clearallforwardings", "hostkeyalias", "kbdinteractiveauthentication", "pubkeyauthentication"}
+
+	// sshPlainSpec allows only connection/display options for ssh in autopilot.
+	// Forwarding (-A/-L/-R/-D/-W/-X/-Y), local execution/config (-F/-I/-S/-E/-O/-w),
+	// and local queries (-V/-Q/-G) are omitted and therefore rejected.
+	sshPlainSpec = flagSpec{
+		short: map[byte]bool{
+			'4': false, '6': false, 'C': false, 'N': false, 'T': false,
+			'a': false, 'k': false, 'n': false, 'q': false, 's': false,
+			't': false, 'v': false, 'x': false, 'y': false,
+			'B': true, 'J': true, 'b': true, 'c': true, 'e': true,
+			'i': true, 'l': true, 'm': true, 'o': true, 'p': true,
+		},
+		stopAtFirstPos: true,
+		allowDashDash:  false,
 	}
-	for _, o := range sc.val["-o"] {
+
+	// scpPlainSpec allows only plain copy options for scp in autopilot.
+	// Local program/config options (-F/-S/-D/-X) and all long options are rejected.
+	scpPlainSpec = flagSpec{
+		short: map[byte]bool{
+			'3': false, '4': false, '6': false, 'B': false, 'C': false,
+			'O': false, 'T': false, 'p': false, 'q': false, 'r': false,
+			's': false, 'v': false,
+			'J': true, 'P': true, 'c': true, 'i': true, 'l': true, 'o': true,
+		},
+		stopAtFirstPos: true,
+		allowDashDash:  true,
+	}
+
+	// rsyncPlainSpec allows only plain sync options for rsync in autopilot.
+	// Local file-write/exec/filter options (--log-file, --temp-dir, -T, -f,
+	// --filter, --rsync-path, --write-batch, --password-file, etc.) are omitted.
+	rsyncPlainSpec = flagSpec{
+		short: map[byte]bool{
+			'0': false, '4': false, '6': false, '8': false, 'C': false,
+			'D': false, 'E': false, 'H': false, 'I': false, 'J': false,
+			'K': false, 'L': false, 'N': false, 'O': false, 'P': false,
+			'R': false, 'S': false, 'U': false, 'W': false, 'X': false,
+			'a': false, 'b': false, 'c': false, 'd': false, 'g': false,
+			'h': false, 'i': false, 'k': false, 'l': false, 'm': false,
+			'n': false, 'o': false, 'p': false, 'q': false, 'r': false,
+			's': false, 't': false, 'u': false, 'v': false, 'x': false,
+			'y': false, 'z': false,
+			'B': true, 'e': true, '@': true,
+		},
+		long: map[string]bool{
+			"--rsh": true, "--exclude": true, "--include": true, "--port": true,
+			"--bwlimit": true, "--timeout": true, "--contimeout": true,
+			"--chmod": true, "--chown": true, "--max-size": true, "--min-size": true,
+			"--info": true, "--out-format": true, "--max-delete": true,
+			"--compress-level": true, "--modify-window": true,
+			"--archive": false, "--verbose": false, "--compress": false,
+			"--recursive": false, "--dry-run": false, "--delete": false,
+			"--delete-after": false, "--delete-before": false, "--delete-during": false,
+			"--delete-excluded": false, "--checksum": false, "--update": false,
+			"--progress": false, "--stats": false, "--human-readable": false,
+			"--times": false, "--perms": false, "--links": false,
+			"--itemize-changes": false, "--ignore-existing": false, "--existing": false,
+			"--size-only": false, "--partial": false, "--quiet": false,
+			"--list-only": false, "--one-file-system": false, "--no-owner": false,
+			"--no-group": false, "--no-perms": false, "--omit-dir-times": false,
+			"--mkpath": false,
+		},
+		allowGlobVal: map[string]bool{
+			"--exclude": true, "--include": true, "--out-format": true,
+		},
+		stopAtFirstPos: false,
+		allowDashDash:  false,
+	}
+
+	// rsyncColonValShort and rsyncColonValLong are value-taking rsync flags
+	// whose values may legitimately contain ":" (e.g. --chown a:b, -f ':- .gitignore',
+	// --out-format '%n: x', --suffix :bak), used only by remoteHit so local rsync
+	// calls are not mistaken for remote HOST:PATH operands.
+	rsyncColonValShort = "efBMT@"
+	rsyncColonValLong  = []string{
+		"--rsh", "--exclude", "--include", "--filter", "--port", "--bwlimit", "--timeout",
+		"--contimeout", "--chmod", "--chown", "--max-size", "--min-size", "--info", "--debug",
+		"--log-file", "--log-file-format", "--log-format", "--out-format", "--suffix",
+		"--backup-dir", "--partial-dir", "--temp-dir", "--compare-dest", "--copy-dest",
+		"--link-dest", "--exclude-from", "--include-from", "--files-from", "--password-file",
+		"--rsync-path", "--modify-window", "--block-size", "--compress-level",
+		"--compress-choice", "--zc", "--zl", "--checksum-choice", "--cc", "--checksum-seed",
+		"--skip-compress", "--max-delete", "--max-alloc", "--stop-after", "--stop-at",
+		"--usermap", "--groupmap", "--iconv", "--address", "--sockopts", "--remote-option",
+		"--early-input", "--protocol", "--write-batch", "--only-write-batch", "--read-batch",
+		"--copy-as", "--outbuf",
+	}
+)
+
+func (g *guard) plainSSHOptionVals(vals map[string][]string) bool {
+	for _, o := range vals["-o"] {
 		if i := strings.IndexAny(o, "= \t"); i < 0 || !slices.Contains(sshPlainOptions, strings.ToLower(o[:i])) {
-			return sc, false
+			return false
 		}
 	}
-	return sc, true
-}
-
-func (g *guard) plainSSH(args []string, open []bool) bool {
-	p := parseSSH(args)
-	if p.dashDashBefore || p.dest < 0 || open[p.dest] || !g.otherMachine(args[p.dest]) {
-		return false
-	}
-	// The first word after the machine could still turn out to be an option.
-	if p.rest < len(args) && !p.ended && (args[p.rest] == "" || strings.ContainsAny(args[p.rest][:1], "$`{*?[-@!+")) {
-		return false
-	}
-	var words []string
-	var wordsOpen []bool
-	for _, i := range p.opts {
-		words, wordsOpen = append(words, args[i]), append(wordsOpen, open[i])
-	}
-	sc, ok := plainOptions(words, wordsOpen, sshValShort, sshPlainShort)
-	return ok && g.plainJump(sc)
-}
-
-// plainJump: the machines -J goes through are other ones.
-func (g *guard) plainJump(sc argScan) bool {
-	for _, v := range sc.val["-J"] {
+	for _, v := range vals["-J"] {
 		for _, h := range strings.Split(v, ",") {
 			if !g.otherMachine(h) {
 				return false
@@ -224,101 +382,43 @@ func (g *guard) plainJump(sc argScan) bool {
 	return true
 }
 
-func (g *guard) plainSCP(args []string, open []bool) bool {
-	// scp takes no option after "--" or the first operand (including bare "-").
-	n := 0
-	optEnd := 0
-	for n < len(args) {
-		a := args[n]
-		if a == "--" {
-			if open[n] {
-				return false
-			}
-			optEnd = n
-			n++
-			break
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		if strings.HasPrefix(a, "--") {
-			return false
-		}
-		takesVal := false
-		for j := 1; j < len(a); j++ {
-			if strings.IndexByte(scpValShort, a[j]) >= 0 {
-				if j == len(a)-1 {
-					takesVal = true
-				}
-				break
-			}
-		}
-		if takesVal {
-			n++
-		}
-		n++
-		optEnd = n
-	}
-	if n > len(args) {
+func (g *guard) plainSSH(args []string, open []bool) bool {
+	pf, ok := parseStrictFlags(args, open, sshPlainSpec)
+	if !ok || len(pf.pos) == 0 || pf.posOpen[0] || !g.otherMachine(pf.pos[0]) {
 		return false
 	}
-	sc, ok := plainOptions(args[:optEnd], open[:optEnd], scpValShort, scpPlainShort)
-	return ok && g.plainJump(sc) && g.plainCopy(args[n:], open[n:])
+	// Reject a first remote-command word that starts with an option or shell
+	// expansion, so wrappers or platforms that permute options can't smuggle one.
+	if len(pf.pos) > 1 && (pf.pos[1] == "" || strings.ContainsAny(pf.pos[1][:1], "$`{*?[-@!+")) {
+		return false
+	}
+	return g.plainSSHOptionVals(pf.vals)
+}
+
+func (g *guard) plainSCP(args []string, open []bool) bool {
+	pf, ok := parseStrictFlags(args, open, scpPlainSpec)
+	if !ok || !g.plainSSHOptionVals(pf.vals) {
+		return false
+	}
+	return g.plainCopy(pf.pos, pf.posOpen)
 }
 
 func (g *guard) plainRsync(args []string, open []bool) bool {
-	var places []string
-	var placesOpen []bool
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" || a == "-" {
+	pf, ok := parseStrictFlags(args, open, rsyncPlainSpec)
+	if !ok {
+		return false
+	}
+	for _, v := range pf.vals["-e"] {
+		if !g.plainShellOption(strings.TrimPrefix(v, "=")) {
 			return false
-		}
-		if !strings.HasPrefix(a, "-") {
-			places, placesOpen = append(places, a), append(placesOpen, open[i])
-			continue
-		}
-		// After its =, what a brace or a glob makes is still this option.
-		opt, val, has := strings.Cut(a, "=")
-		if open[i] || !literal(opt, false) || strings.ContainsAny(opt, "*?[") || strings.ContainsAny(val, "$`") {
-			return false
-		}
-		if strings.HasPrefix(a, "--") {
-			if !slices.Contains(rsyncPlainLong, opt) {
-				return false
-			}
-			if !has && slices.Contains(rsyncValLong, opt) {
-				if i++; i >= len(args) || !literal(args[i], open[i]) {
-					return false
-				}
-				val = args[i]
-			}
-			if opt == "--rsh" && !g.plainShellOption(val) {
-				return false
-			}
-			continue
-		}
-		for j := 1; j < len(a); j++ {
-			if !strings.Contains(rsyncPlainShort, a[j:j+1]) {
-				return false
-			}
-			if !strings.Contains(rsyncValShort, a[j:j+1]) {
-				continue
-			}
-			val = a[j+1:]
-			if val == "" {
-				if i++; i >= len(args) || !literal(args[i], open[i]) {
-					return false
-				}
-				val = args[i]
-			}
-			if a[j] == 'e' && !g.plainShellOption(strings.TrimPrefix(val, "=")) {
-				return false
-			}
-			break
 		}
 	}
-	return g.plainCopy(places, placesOpen)
+	for _, v := range pf.vals["--rsh"] {
+		if !g.plainShellOption(v) {
+			return false
+		}
+	}
+	return g.plainCopy(pf.pos, pf.posOpen)
 }
 
 // plainSSHTransport reports whether words is a benign SSH transport command
@@ -339,12 +439,8 @@ func (g *guard) plainSSHTransport(words []string, open []bool) bool {
 	if len(argsOpen) != len(args) {
 		argsOpen = make([]bool, len(args))
 	}
-	p := parseSSH(args)
-	if p.dest >= 0 || p.dashDashBefore || p.ended {
-		return false
-	}
-	sc, ok := plainOptions(args, argsOpen, sshValShort, sshPlainShort)
-	return ok && g.plainJump(sc)
+	pf, ok := parseStrictFlags(args, argsOpen, sshPlainSpec)
+	return ok && len(pf.pos) == 0 && g.plainSSHOptionVals(pf.vals)
 }
 
 // isPlainTransportScript reports whether script is empty or a single plain SSH
@@ -358,7 +454,7 @@ func (g *guard) isPlainTransportScript(script string) bool {
 	return len(cmds) == 1 && len(cmds[0].Subs) == 0 && g.plainSSHTransport(cmds[0].Words, cmds[0].Open)
 }
 
-// plainShellOption: rsync's -e is ssh and plain options of it.
+// plainShellOption: rsync's -e / --rsh is ssh and plain options of it.
 func (g *guard) plainShellOption(v string) bool {
 	words := strings.Fields(v)
 	if len(words) == 0 || words[0] != "ssh" || strings.ContainsAny(v, `'"\`) {
@@ -372,8 +468,11 @@ func (g *guard) plainShellOption(v string) bool {
 func (g *guard) plainCopy(places []string, open []bool) bool {
 	remote := false
 	for i, p := range places {
+		if p == "" || p == "-" {
+			return false
+		}
 		if host, ok := remotePlace(p); ok {
-			if !g.otherMachine(host) || open[i] {
+			if !g.otherMachine(host) || openAt(open, i) {
 				return false
 			}
 			remote = true
@@ -387,67 +486,41 @@ func (g *guard) plainCopy(places []string, open []bool) bool {
 				return false
 			}
 		}
-		if !literal(p, open[i]) || strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "~/") || g.lost || g.dirOverflow || g.pathHit(dir) != nil {
+		if !literal(p, openAt(open, i)) || strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "~/") || g.lost || (g.leftConfined && !filepath.IsAbs(dir)) || g.pathHit(dir) != nil {
 			return false
 		}
 	}
 	return remote && len(places) > 1
 }
 
-// sshParsed is OpenSSH's argv split into destination, option token indices,
-// parsed flag letters (never option values), and remote-command start.
-type sshParsed struct {
-	dest           int
-	opts           []int
-	flags          map[string]bool
-	rest           int
-	ended          bool
-	dashDashBefore bool // "--" appeared before the destination
-}
-
-// parseSSH finds the machine in ssh's arguments (-1 when there is none),
-// its option tokens (including options after the machine before the remote
-// command), the actual option flags (excluding option values), and where the
-// remote command starts. OpenSSH stops option parsing at "--" whether it
-// appears before or after the host.
-func parseSSH(args []string) sshParsed {
-	p := sshParsed{dest: -1, flags: map[string]bool{}, rest: len(args)}
+// sshLocalQuery reports whether ssh args are a purely local client query
+// (-V, -Q, -G before the destination, or a bare path word like "ssh a/b").
+// OpenSSH uses BSD getopt semantics and stops parsing options at "--" or the
+// first non-option operand (destination), so flags after the host (such as
+// `ssh web1 -V`) are remote command arguments and never match here.
+func sshLocalQuery(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		switch {
-		case a == "--":
-			p.ended = true
-			if p.dest >= 0 {
-				p.rest = i + 1
-				return p
+		if a == "--" {
+			return false
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			return !strings.HasPrefix(a, "ssh://") && strings.Contains(a, "/") && !strings.ContainsAny(a, "$`{")
+		}
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 'V', 'Q', 'G':
+				return true
 			}
-			p.dashDashBefore = true
-			if i+1 < len(args) {
-				p.dest = i + 1
-				p.rest = i + 2
-			}
-			return p
-		case !strings.HasPrefix(a, "-") || a == "-":
-			if p.dest >= 0 {
-				p.rest = i
-				return p
-			}
-			p.dest = i
-		default:
-			p.opts = append(p.opts, i)
-			for j := 1; j < len(a); j++ {
-				p.flags["-"+a[j:j+1]] = true
-				if strings.IndexByte(sshValShort, a[j]) >= 0 {
-					if j == len(a)-1 && i+1 < len(args) {
-						i++
-						p.opts = append(p.opts, i)
-					}
-					break
+			if strings.IndexByte(sshValShort, a[j]) >= 0 {
+				if j == len(a)-1 {
+					i++ // skip option value so "-i -V" never matches -V
 				}
+				break
 			}
 		}
 	}
-	return p
+	return false
 }
 
 // remotePlace is the machine in scp's or rsync's HOST:PATH.
@@ -542,15 +615,7 @@ func (g *guard) reachesOut(name string, args []string, stdin bool) bool {
 	}
 	switch name {
 	case "ssh":
-		// Asking about this machine's client reaches nothing.
-		p := parseSSH(args)
-		if p.dest >= 0 && !strings.HasPrefix(args[p.dest], "ssh://") && strings.Contains(args[p.dest], "/") && !strings.ContainsAny(args[p.dest], "$`{") {
-			return false // a path, so ssh is a word here and not a command
-		}
-		if p.flags["-V"] || p.flags["-Q"] || p.flags["-G"] {
-			return false
-		}
-		return true
+		return !sshLocalQuery(args)
 	case "scp":
 		// Between two places here it is cp.
 		sc := scanArgs(args, scpValShort)
