@@ -109,7 +109,7 @@ func (s *Service) usageQuota(ctx context.Context, sc *usageScope, days int) (*Us
 		for _, sp := range quotaSpans {
 			var w UsageQuotaWindow
 			var latest int64
-			err := s.db.R.QueryRowContext(ctx, `SELECT machine, at FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, sp.span).Scan(&w.Machine, &latest)
+			err := s.db.R.QueryRowContext(ctx, `SELECT at FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, sp.span).Scan(&latest)
 			if err == sql.ErrNoRows {
 				continue
 			}
@@ -122,24 +122,42 @@ func (s *Service) usageQuota(ctx context.Context, sc *usageScope, days int) (*Us
 			}
 			since = since.Add(-sp.length / 4)
 			// Whole windows: the history's first, the ones the rate reads, and
-			// the latest however long ago it was.
+			// the latest however long ago it was. Select the active account
+			// relative to now so Usage Overview agrees with autopilot.
 			load := minTime(minTime(since, now.Add(-sp.length-sp.lookback)), msTime(latest)).Add(-sp.length)
-			lines, err := quotaLinesForPool(ctx, s.db.R, uid, pool, sp.span, load.UnixMilli(), math.MaxInt64)
+			byAcct, _, err := quotaLinesByAccount(ctx, s.db.R, uid, pool, sp.span, load.UnixMilli(), math.MaxInt64)
 			if err != nil {
 				return nil, err
 			}
+			if len(byAcct) == 0 {
+				continue
+			}
+			acct, _ := selectCurrentQuotaLine(byAcct, now.UnixMilli())
+			lines := byAcct[acct]
 			if len(lines) == 0 {
 				continue
 			}
-			cur := lines[len(lines)-1]
-			first := len(lines) - 1
+			curIdx, cur := pickAccountCurrentLine(lines, now.UnixMilli())
+			// Match Machine strictly to the selected account's latest observed
+			// sample (never falling back to another account's machine, WP-2683).
+			var matchedMachine string
+			hour := time.Hour.Milliseconds()
+			if acct != "" {
+				_ = s.db.R.QueryRowContext(ctx, `SELECT machine FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at = ? AND resets_at >= ? AND resets_at <= ? AND (account = ? OR account = '') ORDER BY (account = ?) DESC, id DESC LIMIT 1`,
+					uid, pool, sp.span, cur.SeenAt, cur.Reset-hour, cur.Reset+hour, acct, acct).Scan(&matchedMachine)
+			} else {
+				_ = s.db.R.QueryRowContext(ctx, `SELECT machine FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at = ? AND resets_at >= ? AND resets_at <= ? AND account = '' ORDER BY id DESC LIMIT 1`,
+					uid, pool, sp.span, cur.SeenAt, cur.Reset-hour, cur.Reset+hour).Scan(&matchedMachine)
+			}
+			w.Machine = matchedMachine
+			first := curIdx
 			for first > 0 && lines[first-1].Reset > cur.Start-sp.lookback.Milliseconds() {
 				first--
 			}
 			w.Pool, w.PoolLabel = pool, quotaPoolLabel(pool)
 			w.Span, w.Label, w.Seconds = sp.span, sp.label, int64(sp.length/time.Second)
 			w.Percent, w.SampledAt, w.ResetsAt = cur.Last().Pct, msTime(cur.SeenAt), msTime(cur.Reset)
-			w.Status, w.Projected, w.RunsOutAt, w.Even = quotaPace(now, w.SampledAt, lines[first:], sp.halfLife)
+			w.Status, w.Projected, w.RunsOutAt, w.Even = quotaPace(now, w.SampledAt, lines[first:curIdx+1], sp.halfLife)
 			w.PacedFrom, w.Resets = msTime(cur.Last().From), []time.Time{}
 			for _, at := range cur.Resets() {
 				w.Resets = append(w.Resets, msTime(at))
