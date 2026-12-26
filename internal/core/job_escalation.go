@@ -377,17 +377,30 @@ func refusedEscalation(x AuditAttempt) bool {
 // modelGone are an agent CLI's words for a model the plan can't use.
 var modelGone = lazyre.New(`(?i)issue with the selected model|may not exist|not have access|model[_ ]not[_ ]found|model\s+\S+\s+not found|invalid model|unknown model`)
 
+// noModelAtBarText reports whether an agent error says OpenLLMs had no model
+// meeting the job's capability bar.
+func noModelAtBarText(text string) bool {
+	low := strings.ToLower(text)
+	return strings.Contains(low, gatewayNoModelAtBar) || strings.Contains(low, "nothing at the quality bar")
+}
+
 // escalationRefused reports whether an escalated job's failure means the
 // target CLI/model couldn't be had: a usage/rate limit, a missing model from
-// the agent, or Antigravity's runner-side read-only guard rejecting a job
-// whose hooks aren't installed. A runner's own git/checkout failure isn't one,
-// whatever it names.
+// the agent, an OpenLLMs capability-bar refusal on opencode/openllms/*, or
+// Antigravity's runner-side read-only guard rejecting a job whose hooks aren't
+// installed. A runner's own git/checkout failure isn't one, whatever it names.
 func escalationRefused(msg, cli, model string) bool {
 	if cli == assessorCLI && strings.HasPrefix(msg, assessorCLI+" can't run a read-only job here:") {
 		return true
 	}
 	said, ok := agentSaid(msg)
-	return ok && (limitText(said) || modelUnavailable(said, model))
+	if !ok {
+		return false
+	}
+	if limitText(said) || modelUnavailable(said, model) {
+		return true
+	}
+	return cli == "opencode" && opencode.IsOpenLLMs(model) && noModelAtBarText(said)
 }
 
 // escalatedModelMissing reports whether an escalated job's error is its
@@ -712,6 +725,11 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 // on that target CLI in the Claude family. Non-Claude targets (e.g.
 // antigravity/gemini-4-neon-high) deduplicate against any sibling already
 // representing that non-Claude family in the round.
+const roundHasEscalatedOrFamilySQL = `SELECT coalesce(j.cli, ''), coalesce(a.model, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
+	FROM code_audits a CROSS JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
+	WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?))
+	AND j.state IN ('running', 'done')`
+
 func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit int64, target escalationTarget) (bool, error) {
 	var key string
 	if err := t.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, audit).Scan(&key); err != nil {
@@ -725,11 +743,9 @@ func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit in
 		return false, nil
 	}
 	k1, k2, k3 := roundAuditKeys(round)
-	rows, err := t.QueryContext(ctx, `SELECT coalesce(j.cli, ''), coalesce(a.model, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
-		FROM code_audits a JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
-		WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
-		AND j.state IN ('running', 'done')`,
-		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round))
+	famLo, famHi := roundFamilyRange(round)
+	rows, err := t.QueryContext(ctx, roundHasEscalatedOrFamilySQL,
+		auditSource, audit, k1, k2, k3, famLo, famHi)
 	if err != nil {
 		return false, err
 	}
@@ -790,6 +806,9 @@ func escalationJobMatchesTarget(cli, jobModel, targetModel string) bool {
 	}
 	if cli == claudeCLI {
 		return modelFamily(jobModel) == modelFamily(targetModel)
+	}
+	if opencode.IsOpenLLMsVirtualRoute(jobModel) || opencode.IsOpenLLMsVirtualRoute(targetModel) {
+		return false
 	}
 	jf, tf := modelFamilyOf(jobModel), modelFamilyOf(targetModel)
 	if jf != "" && tf != "" {

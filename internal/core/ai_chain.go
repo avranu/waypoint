@@ -460,7 +460,11 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			retryNote = ""
 		}
 		if p.ID == gwID {
-			if w := s.askParkedTask(p.ID, names, priorityOf(ctx), aiTaskOf(ctx)); w != nil && (!isReask(ctx) || priorityOf(ctx) == prioritySurplus) {
+			w := s.askParkedTask(p.ID, names, priorityOf(ctx), aiTaskOf(ctx))
+			if w == nil && routing != nil && !routing.safetyFloor && routing.paid == "never" {
+				w = s.askParkedTask(p.ID, freeBarParkNames(aiTaskOf(ctx), names), priorityOf(ctx), aiTaskOf(ctx))
+			}
+			if w != nil && (!isReask(ctx) || priorityOf(ctx) == prioritySurplus) {
 				if !retrying {
 					attempts = append(attempts, unresolved...)
 				}
@@ -540,17 +544,12 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			}
 			floorMiss := routing != nil && routing.safetyFloor && isSafetyNoModelAtBar(err)
 			excludedNoBar := floorMiss && routing.perRequestExclude
-			// A non-safety paid="never" caller (e.g. request_review or periodic
-			// fallback sharing review,free / review-verify,free) missing its bar
-			// on free models must not park shared askPark/normalWaits for
-			// paid-allowed reviews or surplus capacity (WP-2870).
-			freeOnlyNoBar := routing != nil && !routing.safetyFloor && routing.paid == "never" && isSafetyNoModelAtBar(err)
 			refused := surplus && surplusRefusal(err) && !floorMiss
 			if refused {
 				a.Outcome = "refused"
 			}
 			var waitErr *aiWaitError
-			if !refused && !excludedNoBar && !freeOnlyNoBar && p.ID == gwID {
+			if !refused && !excludedNoBar && p.ID == gwID {
 				waitErr = s.noteWait(ctx, p.ID, names, err)
 				if a.Outcome == "quota" && (waitErr == nil || waitErr.why != "quota") {
 					// Key still has daily room, so this 429 came from an upstream

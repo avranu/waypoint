@@ -1198,6 +1198,7 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
 	in := AgentJob{Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef, Push: true, Patch: h.Patch,
+		Target: pr.BaseRef, MergeTarget: true,
 		CommitMessage: fmt.Sprintf("Protected-file changes from babysitting round %d", r.N)}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)

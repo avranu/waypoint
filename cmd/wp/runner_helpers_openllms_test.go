@@ -73,7 +73,7 @@ prompt=$(cat)
 python3 - "$OPENCODE_CONFIG_CONTENT" "$model" <<'PY'
 import json, sys, urllib.request
 cfg = json.loads(sys.argv[1])
-assert cfg.get("disabled_providers") == ["opencode"], f"zen not disabled: {cfg}"
+assert cfg.get("disabled_providers") == ["opencode", "opencode-go"], f"zen/opencode-go not disabled: {cfg}"
 opts = cfg["provider"]["openllms"]["options"]
 model_id = sys.argv[2].split("/", 1)[1]
 req = urllib.request.Request(

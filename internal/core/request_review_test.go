@@ -252,6 +252,142 @@ func TestRequestReviewFreeOnlyNoModelAtBarRequeuesWithoutBurningAttemptsOrPoison
 	}
 }
 
+func TestRequestReviewExcludedTransientNoModelAtBarWaitsInsteadOfDroppingExclude(t *testing.T) {
+	t.Run("transient_retry_after_keeps_exclusion_and_requeues", func(t *testing.T) {
+		r := newReqEnv(t)
+		if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-sonnet-4-6' WHERE id = ?`, r.session); err != nil {
+			t.Fatal(err)
+		}
+		var excludedHits, unexcludedHits atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, req)
+				return
+			}
+			var body capturedGatewayCall
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			reqID := req.Header.Get("X-Request-ID")
+			if strings.HasPrefix(reqID, "wp-alignment") {
+				writeChatJSON(w, "test/safety-decide", map[string]any{"answers": []any{}})
+				return
+			}
+			if len(body.Messages) >= 2 && strings.HasPrefix(body.Messages[1].Content, "Review this human request") {
+				writeChatJSON(w, "test/safety", map[string]any{"flags": []string{}, "reason": ""})
+				return
+			}
+			if slices.Contains(body.Exclude, "*claude*") {
+				excludedHits.Add(1)
+				w.Header().Set("Retry-After", "600")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"no free cross-family model"}}`))
+				return
+			}
+			unexcludedHits.Add(1)
+			writeChatJSON(w, "anthropic/claude-sonnet-4-6", requestreview.Answer{
+				Verdict: RequestVerdictAppropriate,
+				Summary: "Same-family fallback should not run on Retry-After.",
+			})
+		}))
+		defer ts.Close()
+		if err := r.s.EnsureLLMGateway(r.ctx, GatewaySetup{
+			BaseURL:    ts.URL,
+			APIKey:     "test-key",
+			Extensions: slices.Clone(GatewayExtensions),
+		}); err != nil {
+			t.Fatalf("EnsureLLMGateway: %v", err)
+		}
+		pid := r.s.gatewayID(r.ctx)
+
+		baseContent := "run: golangci-lint run\n"
+		req := r.ask(RequestInput{
+			Project: r.p.Key,
+			Kind:    RequestChange,
+			Title:   "WP-2870: excluded request review transient Retry-After wait",
+			Body:    "Verify cross-family exclusion is not dropped on Retry-After.",
+			Files: []RequestFileInput{{
+				Path:    ".forgejo/workflows/ci.yml",
+				BaseSHA: udiff.GitBlobSHA(baseContent),
+				Base:    baseContent,
+				Content: "run: GOMEMLIMIT=2GiB golangci-lint run\n",
+			}},
+		})
+		r.s.Wait()
+
+		if excludedHits.Load() != 1 || unexcludedHits.Load() != 0 {
+			t.Fatalf("gateway hits = (excluded=%d, unexcluded=%d), want (1, 0)", excludedHits.Load(), unexcludedHits.Load())
+		}
+		var status string
+		var attempts int
+		if err := r.s.db.R.QueryRow(`SELECT status, attempts FROM request_reviews WHERE request_id = ?`, req.ID).Scan(&status, &attempts); err != nil {
+			t.Fatalf("read request_reviews: %v", err)
+		}
+		if status != RequestReviewPending || attempts != 0 {
+			t.Fatalf("request_reviews = (status=%q attempts=%d), want (pending, 0)", status, attempts)
+		}
+		if w := r.s.askParkedTask(pid, gatewayReviewRoute+","+gatewayFreeRoute, "", "review"); w != nil {
+			t.Fatalf("excluded request_review poisoned shared review,free askPark: %+v", w)
+		}
+		if r.s.normalWaits(pid) {
+			t.Fatal("excluded request_review flipped normalWaits(pid) to true")
+		}
+		r.s.sweepRequestReviews(r.ctx)
+		r.s.Wait()
+		if excludedHits.Load() != 1 || unexcludedHits.Load() != 0 {
+			t.Fatalf("sweep during Retry-After hit upstream again: excluded=%d unexcluded=%d, want (1, 0)", excludedHits.Load(), unexcludedHits.Load())
+		}
+	})
+
+	t.Run("permanent_no_retry_after_still_falls_back_same_family", func(t *testing.T) {
+		r := newReqEnv(t)
+		if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-sonnet-4-6' WHERE id = ?`, r.session); err != nil {
+			t.Fatal(err)
+		}
+		var excludedHits, unexcludedHits atomic.Int32
+		setupRequestReviewGateway(t, r, func(w http.ResponseWriter, body capturedGatewayCall) {
+			if slices.Contains(body.Exclude, "*claude*") {
+				excludedHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"no cross-family model exists at bar"}}`))
+				return
+			}
+			unexcludedHits.Add(1)
+			writeChatJSON(w, "anthropic/claude-sonnet-4-6", requestreview.Answer{
+				Verdict: RequestVerdictAppropriate,
+				Summary: "Fallback completed when no cross-family model exists.",
+			})
+		})
+
+		baseContent := "run: golangci-lint run\n"
+		req := r.ask(RequestInput{
+			Project: r.p.Key,
+			Kind:    RequestChange,
+			Title:   "WP-2870: permanent no_model_at_bar falls back once",
+			Body:    "Verify permanent no_model_at_bar without Retry-After falls back.",
+			Files: []RequestFileInput{{
+				Path:    ".forgejo/workflows/ci.yml",
+				BaseSHA: udiff.GitBlobSHA(baseContent),
+				Base:    baseContent,
+				Content: "run: GOMEMLIMIT=2GiB golangci-lint run\n",
+			}},
+		})
+		r.s.Wait()
+
+		if excludedHits.Load() != 1 || unexcludedHits.Load() != 1 {
+			t.Fatalf("gateway hits = (excluded=%d, unexcluded=%d), want (1, 1)", excludedHits.Load(), unexcludedHits.Load())
+		}
+		peeked, err := r.s.PeekRequest(r.ctx, r.ana, req.Ref)
+		if err != nil {
+			t.Fatalf("PeekRequest: %v", err)
+		}
+		rv := peeked.AdversarialReview
+		if rv == nil || rv.Status != RequestReviewDone || !rv.SameFamily {
+			t.Fatalf("AdversarialReview = %+v, want done with SameFamily=true", rv)
+		}
+	})
+}
+
 func TestRequestReviewSkipsAndCancelsWhenDecidedBeforeCompletion(t *testing.T) {
 	r := newReqEnv(t)
 	started := make(chan struct{}, 1)
@@ -828,6 +964,7 @@ func TestRequestReviewNoFallbackOnTimeoutOrQuota(t *testing.T) {
 		{"schema_400", &llmError{status: http.StatusBadRequest, body: `{"error":{"message":"unsupported response_format json_schema"}}`}},
 		{"stream_opts_400", &llmError{status: http.StatusBadRequest, body: `{"error":{"message":"unknown parameter stream_options"}}`}},
 		{"bare_503", &llmError{status: http.StatusServiceUnavailable, body: "upstream temporarily overloaded"}},
+		{"no_model_at_bar_retry_after", &llmError{status: http.StatusServiceUnavailable, retryAfter: 10 * time.Minute, body: `{"error":{"code":"` + gatewayNoModelAtBar + `","message":"cross-family cooling down"}}`}},
 		{"rate_limit_model_error", &modelError{name: "APIError", msg: "Rate limit exceeded"}},
 		{"free_usage_model_error", &modelError{name: "APIError", msg: "Free usage exceeded"}},
 		{"generic_model_error", &modelError{name: "APIError", msg: "internal failure"}},

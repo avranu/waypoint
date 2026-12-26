@@ -383,11 +383,15 @@ func (s *Service) prWaitState(ctx context.Context, prID int64, head string) (*PR
 
 // reviewGoing says whether a review of the head is still to come: the gate
 // hasn't been evaluated on it, a review bot is running or queued, or an audit
-// of the pull request is running (WP-355). A queued
-// one holds only within the repository's review wait, when it has one: a
-// review parked on a model's quota or behind a backlog of others would
-// otherwise hold the pull request, and the merge queue behind it, for hours.
-// A review that lands later is still read on the next sweep.
+// of the pull request is running (WP-355). Queued reviews (including
+// error-requeued retries and quota/cooldown waits) and retrying runs
+// (attempts > 1 or carrying a prior error) hold only within the repository's
+// review wait, when it has one: a review parked on a model's quota, behind a
+// backlog, or looping through failed retries would otherwise hold the pull
+// request, its babysitter, and the merge queue behind it for hours (WP-2841).
+// A healthy first-attempt running review still holds up to botRunTimeout, and
+// a review that lands later is still read on the next sweep. When the repo's
+// review gate is on, a pending gate still holds separately above.
 func (s *Service) reviewGoing(ctx context.Context, pr *PullRequest) (bool, string) {
 	going, why, rerr := s.reviewGoingErr(ctx, pr)
 	if rerr != nil {
@@ -417,18 +421,52 @@ func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootpri
 	if err != nil {
 		return false, "", err
 	}
-	if on && (pr.GateState == "" || pr.GateState == GatePending || pr.gateSHA != pr.HeadSHA) {
+	// When the review gate is on, an unevaluated gate always holds; a pending
+	// gate holds non-babysit callers (prWaitState, merge_stack) so required
+	// reviews aren't bypassed, while babysitReviewGoing (notFootprint) checks
+	// bot_runs below so a retrying/timed-out review past reviewWaitOver cannot
+	// block CI or merge-base fix rounds (merge readiness still holds on
+	// GatePending; WP-2841).
+	if on && (pr.GateState == "" || pr.gateSHA != pr.HeadSHA || (!notFootprint && pr.GateState == GatePending)) {
 		return true, "the review gate hasn't been evaluated for this head", nil
 	}
-	var running, queued, waiting int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' AND kind = 'review' AND head_sha = ? AND error != '' AND instr(error, ?) = 0 THEN 1 ELSE 0 END), 0)
-		FROM bot_runs WHERE pr_id = ? AND status IN ('queued','running')`, pr.HeadSHA, dailyLimitWaitText, pr.ID).Scan(&running, &queued, &waiting); err != nil {
+	var runningFresh, runningRetry, queued int
+	minStarted := s.nowMS() - botRunTimeout.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT kind, head_sha, status, attempts, error, started_at
+		FROM bot_runs WHERE pr_id = ? AND status IN ('queued','running')`, pr.ID)
+	if err != nil {
 		return false, "", err
 	}
-	if running > 0 {
+	defer rows.Close()
+	for rows.Next() {
+		var kind, headSHA, status, errText string
+		var attempts int
+		var startedAt sql.NullInt64
+		if err := rows.Scan(&kind, &headSHA, &status, &attempts, &errText, &startedAt); err != nil {
+			return false, "", err
+		}
+		if kind == "review" && pr.HeadSHA != "" && headSHA != "" && !sameSHA(headSHA, pr.HeadSHA) {
+			continue
+		}
+		switch status {
+		case "running":
+			if startedAt.Valid && startedAt.Int64 <= minStarted {
+				continue
+			}
+			if attempts <= 1 && errText == "" {
+				runningFresh++
+			} else {
+				runningRetry++
+			}
+		case "queued":
+			queued++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, "", err
+	}
+	waitOver := s.reviewWaitOver(ctx, pr)
+	if runningFresh > 0 || (runningRetry > 0 && !waitOver) {
 		return true, "a review is running", nil
 	}
 	id, going, err := s.auditGoingErr(ctx, pr.ID)
@@ -441,10 +479,7 @@ func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootpri
 	if going {
 		return true, fmt.Sprintf("audit #%d%s is running", id, s.auditKind(ctx, id)), nil
 	}
-	if queued == 0 {
-		return false, "", nil
-	}
-	if s.reviewWaitOver(ctx, pr) && waiting == 0 {
+	if queued == 0 || waitOver {
 		return false, "", nil
 	}
 	return true, "a review is queued", nil
