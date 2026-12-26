@@ -214,12 +214,30 @@ func (s *Service) takeBatched(ctx context.Context, sessionID int64) string {
 			list = append(list, m)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		var delivered []*SessionMessage
 		for _, m := range list {
+			if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
+				ended, err := roundNewsEnded(ctx, t, m.stepKey)
+				if err != nil {
+					return err
+				}
+				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled', batch_until = NULL WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'delivered', via = 'pull', delivered_at = ?, batch_until = NULL WHERE id = ?`, s.nowMS(), m.ID); err != nil {
 				return err
 			}
+			delivered = append(delivered, m)
 		}
-		return rows.Err()
+		list = delivered
+		return nil
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "hand over batched news", "session", sessionID, "err", err)
@@ -493,7 +511,7 @@ func messageFromPerson(m *SessionMessage) bool {
 func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%') ORDER BY m.id`, sessionID)
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'reqrev:%') ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -513,7 +531,7 @@ func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int
 func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NOT NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%') ORDER BY m.id`, sessionID)
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'reqrev:%') ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -534,7 +552,7 @@ func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
 	keep := msgs[:0]
 	for _, m := range msgs {
-		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") {
+		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") && !strings.HasPrefix(m.stepKey, "reqrev:") {
 			keep = append(keep, m)
 			continue
 		}
@@ -560,8 +578,24 @@ func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64,
 // unsendBatch puts what a batch's job didn't post back to wait for the
 // agent's hooks.
 func (s *Service) unsendBatch(ctx context.Context, batch int64) {
-	_, _ = s.db.W.ExecContext(ctx, `UPDATE session_messages SET state = 'queued' WHERE sent_with = ? AND state = 'sending'`, batch)
-	_, _ = s.db.W.ExecContext(ctx, `UPDATE requests SET delivered_at = NULL WHERE sent_with = ?`, batch)
+	// Atomically cancel stale sending reqrev: rows and flip remaining sending
+	// messages back to queued inside one write transaction so a concurrent
+	// decide/re-review cannot interleave and leave a stale reqrev: queued.
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if err := cancelSendingStaleRequestReviewNewsTx(ctx, t, batch); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'queued' WHERE sent_with = ? AND state = 'sending'`, batch); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = NULL WHERE sent_with = ?`, batch); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "unsend batch failed", "batch", batch, "err", err)
+		return
+	}
 	s.withdrawRequeuedAuditNews(ctx, batch)
 }
 
@@ -701,7 +735,7 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
 		)
 		AND m.created_at < ?
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'reqrev:%')
 		AND m.session_id > ?
 		GROUP BY m.session_id
 		ORDER BY m.session_id ASC LIMIT ?`,

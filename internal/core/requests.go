@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -303,6 +304,9 @@ type Request struct {
 	sessionID           sql.NullInt64
 	issueID             sql.NullInt64
 	files               []storedFile
+	filerRunnerJob      int64
+	filerScoped         bool
+	filerScope          map[int64]int
 	omitDecisionDetails bool // fitDecisions sheds Details/context before dropping a decision (WP-1869)
 	omitDecisionContext bool
 	truncateDecisionTo  int // fitDecisions bounds lone oversized non-waking decisions with a `wp request show` pointer
@@ -316,12 +320,15 @@ func (r *Request) snoozed(now int64) bool {
 func (r *Request) IsDecided() bool { return slices.Contains(decidedStates, r.State) }
 
 type requestPayload struct {
-	Questions []Question   `json:"questions,omitempty"`
-	Answers   []Answer     `json:"answers,omitempty"`
-	Files     []storedFile `json:"files,omitempty"`
-	Message   string       `json:"message,omitempty"`
-	Tool      *ToolCall    `json:"tool,omitempty"`
-	EnvRead   *EnvReadAsk  `json:"env_read,omitempty"`
+	Questions      []Question    `json:"questions,omitempty"`
+	Answers        []Answer      `json:"answers,omitempty"`
+	Files          []storedFile  `json:"files,omitempty"`
+	Message        string        `json:"message,omitempty"`
+	Tool           *ToolCall     `json:"tool,omitempty"`
+	EnvRead        *EnvReadAsk   `json:"env_read,omitempty"`
+	FilerRunnerJob int64         `json:"filer_runner_job,omitempty"`
+	FilerScoped    bool          `json:"filer_scoped,omitempty"`
+	FilerScope     map[int64]int `json:"filer_scope,omitempty"`
 }
 
 // RequestInput creates a request.
@@ -611,6 +618,7 @@ func (s *Service) scanRequest(sc interface{ Scan(...any) error }) (*Request, err
 	var p requestPayload
 	_ = json.Unmarshal([]byte(payload), &p)
 	r.Questions, r.Answers, r.Message, r.Tool, r.files, r.EnvRead = p.Questions, p.Answers, p.Message, p.Tool, p.Files, p.EnvRead
+	r.filerRunnerJob, r.filerScoped, r.filerScope = p.FilerRunnerJob, p.FilerScoped, p.FilerScope
 	_ = json.Unmarshal([]byte(result), &r.Result)
 	if decidedBy.Valid {
 		r.DecidedBy = &UserRef{ID: decidedBy.Int64}
@@ -891,8 +899,26 @@ type RequestQuery struct {
 	Project string
 	Kind    string
 	Agent   string
+	Review  string // clear, flagged, held, unheld, appropriate, concerns, misdirected
 	Limit   int
 	Offset  int
+}
+
+// flaggedReviewSQL matches requests whose persisted adversarial review verdict
+// carries actionable objections (concerns or misdirected), regardless of
+// request state or asking-session liveness (WP-2857, audit #6753.2).
+const flaggedReviewSQL = `EXISTS (SELECT 1 FROM request_reviews rr WHERE rr.request_id = r.id AND rr.verdict IN ('concerns', 'misdirected'))`
+
+// heldReviewSQL matches open requests whose persisted adversarial review
+// verdict carries actionable objections (concerns or misdirected) AND whose
+// asking session is still live and accepting automated delivery (not ended and
+// not /wp stop'd) so a bounce can actually reach an active agent to revise or
+// withdraw the request (WP-2857, audits #6700.3, #6753.1). Sessionless
+// requests (including babysit-park questions), ended-session requests, and
+// /wp stop'd sessions are never held out of the primary human inbox.
+func heldReviewSQL(nowMS int64) (string, any) {
+	cutoff := nowMS - sessionEndedAfter.Milliseconds()
+	return `(r.state = 'open' AND ` + flaggedReviewSQL + ` AND r.session_id IS NOT NULL AND EXISTS (SELECT 1 FROM agent_sessions s WHERE s.id = r.session_id AND s.state != 'ended' AND s.ended_at IS NULL AND s.left_alone_at IS NULL AND s.last_seen_at > ?))`, cutoff
 }
 
 // RequestPage is a page of requests, newest first.
@@ -964,6 +990,23 @@ func (s *Service) ListRequests(ctx context.Context, actor *Actor, q RequestQuery
 	}
 	if q.Agent != "" {
 		where, args = append(where, "lower(r.agent) LIKE ?"), append(args, "%"+strings.ToLower(q.Agent)+"%")
+	}
+	switch strings.ToLower(strings.TrimSpace(q.Review)) {
+	case "":
+	case "clear":
+		where = append(where, "NOT "+flaggedReviewSQL)
+	case "flagged":
+		where = append(where, flaggedReviewSQL)
+	case "unheld":
+		held, cutoff := heldReviewSQL(now)
+		where, args = append(where, "NOT "+held), append(args, cutoff)
+	case "held":
+		held, cutoff := heldReviewSQL(now)
+		where, args = append(where, held), append(args, cutoff)
+	case RequestVerdictAppropriate, RequestVerdictConcerns, RequestVerdictMisdirected:
+		where, args = append(where, `EXISTS (SELECT 1 FROM request_reviews rr WHERE rr.request_id = r.id AND rr.verdict = ?)`), append(args, strings.ToLower(strings.TrimSpace(q.Review)))
+	default:
+		return nil, invalid("review must be clear, flagged, held, unheld, appropriate, concerns, or misdirected")
 	}
 	cond := strings.Join(where, " AND ")
 	page := &RequestPage{Requests: []*Request{}}
@@ -1164,7 +1207,14 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 	if len(in.Body) > maxRequestBody {
 		return 0, false, invalid("the details can be at most %d characters", maxRequestBody)
 	}
-	pay := requestPayload{Message: strings.TrimSpace(in.Message)}
+	pay := requestPayload{
+		Message:        strings.TrimSpace(in.Message),
+		FilerRunnerJob: actor.RunnerJob,
+	}
+	if actor.Scope != nil {
+		pay.FilerScoped = true
+		pay.FilerScope = maps.Clone(actor.Scope)
+	}
 	if len(pay.Message) > 2000 {
 		return 0, false, invalid("the commit message can be at most 2000 characters")
 	}
@@ -2989,7 +3039,13 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 
 // Waiting is everything waiting on the actor, in one place (WP-D16).
 type Waiting struct {
-	Requests []*Request `json:"requests"` // open requests for you, newest first
+	Requests []*Request `json:"requests"` // open requests clear of adversarial review flags, newest first
+	// FlaggedRequests holds open requests whose adversarial review returned
+	// concerns or misdirected (WP-2857). They are held out of the primary inbox
+	// and Total badge while awaiting agent revision, while remaining reachable
+	// for human inspection or override.
+	FlaggedRequests []*Request `json:"flagged_requests,omitempty"`
+	FlaggedCount    int        `json:"flagged_count,omitempty"`
 	// Design counts the design notes and edits to approve; Review the
 	// agent-written content to review. Pulls would count pull requests
 	// asking for your review; Waypoint doesn't hold that yet, so it is 0.
@@ -3026,24 +3082,42 @@ func (s *Service) waitingOnYou(ctx context.Context, actor *Actor, project, agent
 		return nil, ErrUnauthorized
 	}
 	w := &Waiting{Requests: []*Request{}, Hooks: []*HookProblem{}}
-	list, err := s.loadRequests(ctx, actor, false, `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) ORDER BY r.id DESC LIMIT 50`, actor.ID(), s.nowMS())
+	now := s.nowMS()
+	baseWhere := `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?)`
+	baseArgs := []any{actor.ID(), now}
+	if project != "" {
+		baseWhere += ` AND EXISTS (SELECT 1 FROM projects p WHERE p.id = r.project_id AND lower(p.key) = lower(?))`
+		baseArgs = append(baseArgs, project)
+	}
+	if agent != "" {
+		agSQL, agArgs := agentMatchSQL("r.agent", agent)
+		baseWhere += ` AND ` + agSQL
+		baseArgs = append(baseArgs, agArgs...)
+	}
+	heldSQL, heldCutoff := heldReviewSQL(now)
+	queryArgs := append(slices.Clone(baseArgs), heldCutoff)
+	list, err := s.loadRequests(ctx, actor, false, baseWhere+` AND NOT `+heldSQL+` ORDER BY r.id DESC LIMIT 50`, queryArgs...)
 	if err != nil {
 		return nil, err
 	}
-	for _, r := range list {
-		if project != "" && (r.Project == nil || !strings.EqualFold(r.Project.Key, project)) {
-			continue
-		}
-		if agent != "" && !AgentMatches(agent, r.Agent) {
-			continue
-		}
-		w.Requests = append(w.Requests, r)
+	if list != nil {
+		w.Requests = list
 	}
-	open := len(w.Requests)
-	if project == "" && agent == "" {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE user_id = ? AND state = 'open' AND (snoozed_until IS NULL OR snoozed_until <= ?)`, actor.ID(), s.nowMS()).Scan(&open); err != nil {
-			return nil, err
-		}
+	flaggedList, err := s.loadRequests(ctx, actor, false, baseWhere+` AND `+heldSQL+` ORDER BY r.id DESC LIMIT 50`, queryArgs...)
+	if err != nil {
+		return nil, err
+	}
+	if flaggedList != nil {
+		w.FlaggedRequests = flaggedList
+	}
+	var open int
+	// #nosec G202 -- baseWhere and heldReviewSQL are fixed fragments with ? args
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE `+baseWhere+` AND NOT `+heldSQL, queryArgs...).Scan(&open); err != nil {
+		return nil, err
+	}
+	// #nosec G202 -- baseWhere and heldReviewSQL are fixed fragments with ? args
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE `+baseWhere+` AND `+heldSQL, queryArgs...).Scan(&w.FlaggedCount); err != nil {
+		return nil, err
 	}
 	if items, err := s.DesignReview(ctx, actor, project); err == nil {
 		for _, it := range items {

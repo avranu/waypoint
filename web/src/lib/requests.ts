@@ -334,6 +334,9 @@ export interface RequestPage {
 
 export interface Waiting {
   requests: WRequest[]
+  /** open requests flagged concerns/misdirected by adversarial review; held out of primary inbox and total (WP-2857) */
+  flagged_requests?: WRequest[]
+  flagged_count?: number
   /** design notes and edits to approve */
   design: number
   /** agent-written text to review */
@@ -369,6 +372,7 @@ export interface RequestFilters {
   project?: string
   kind?: RequestKind | ''
   agent?: string
+  review?: 'clear' | 'flagged' | 'held' | 'unheld' | AdversarialReviewVerdict
   limit?: number
 }
 
@@ -391,6 +395,7 @@ export const requestsQuery = (f: RequestFilters = {}) =>
           project: f.project,
           kind: f.kind || undefined,
           agent: f.agent,
+          review: f.review || undefined,
           limit: f.limit,
         })}`,
       ),
@@ -428,15 +433,22 @@ function refresh(qc: ReturnType<typeof useQueryClient>) {
 function settle(qc: ReturnType<typeof useQueryClient>, r: WRequest) {
   qc.setQueryData<WRequest>(['request', r.ref], r)
   qc.setQueryData<WRequest>(['request', String(r.id)], r)
-  qc.setQueryData<Waiting>(['waiting'], (w) =>
-    w && r.state !== 'open'
-      ? {
-          ...w,
-          requests: w.requests.filter((x) => x.id !== r.id),
-          total: Math.max(0, w.total - (w.requests.some((x) => x.id === r.id) ? 1 : 0)),
-        }
-      : w,
-  )
+  qc.setQueryData<Waiting>(['waiting'], (w) => {
+    if (!w || r.state === 'open') return w
+    const inPrimary = w.requests.some((x) => x.id === r.id)
+    const flagged = w.flagged_requests ?? []
+    const inFlagged = flagged.some((x) => x.id === r.id)
+    const nextFlaggedCount = inFlagged
+      ? Math.max(0, (w.flagged_count ?? flagged.length) - 1)
+      : w.flagged_count
+    return {
+      ...w,
+      requests: w.requests.filter((x) => x.id !== r.id),
+      flagged_requests: inFlagged ? flagged.filter((x) => x.id !== r.id) : w.flagged_requests,
+      flagged_count: nextFlaggedCount,
+      total: Math.max(0, w.total - (inPrimary ? 1 : 0)),
+    }
+  })
   refresh(qc)
 }
 

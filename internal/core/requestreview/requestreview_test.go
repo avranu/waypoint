@@ -386,3 +386,93 @@ func TestStoreLifecycleForcePreservesVerdictAndSweepPaths(t *testing.T) {
 		t.Fatalf("expected WARN log for corrupt findings json, got %q", logBuf.String())
 	}
 }
+
+func TestPromptContextGuidanceReferencedIssuesPRsAndBranchFallback(t *testing.T) {
+	// Non-code human-ops and tracker/unpushed-branch guidance in SystemPrompt.
+	sys := SystemPromptWithContext(true, "main", "worktree-wp-1400", true)
+	for _, want := range []string{
+		"kind=action and kind=question",
+		"outside the git repository",
+		"unmerged or local branch",
+		`requesting branch "worktree-wp-1400" was not found on the forge`,
+		`inspecting "main" instead`,
+	} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("SystemPromptWithContext missing %q:\n%s", want, sys)
+		}
+	}
+
+	// Non-fallback SystemPrompt does not emit the fallback warning.
+	sysExact := SystemPromptWithContext(true, "feat/x", "feat/x", false)
+	if strings.Contains(sysExact, "was not found on the forge") {
+		t.Errorf("non-fallback SystemPromptWithContext unexpectedly included fallback warning:\n%s", sysExact)
+	}
+
+	longTitle := strings.Repeat("checksum-verification-detail-", 25) // >700 bytes, <1000 bytes
+	prompt, truncated := BuildPrompt(Input{
+		Ref:            "WP:R-669",
+		Kind:           "question",
+		Title:          longTitle,
+		Body:           "Should we close WP-1401 or retarget it based on WP-1400?",
+		Repo:           "acme/waypoint",
+		Branch:         "worktree-wp-1400",
+		SessionTitle:   "Run meter experiment",
+		InspectedRepo:  "acme/waypoint",
+		InspectedRef:   "main",
+		BranchFallback: true,
+		ReferencedIssues: []ReferencedIssue{
+			{
+				Key:         "WP-1400",
+				Title:       "Cost meter for expensive main threads",
+				Status:      "To Do",
+				Description: "Tracks run_meter costs on worktree-wp-1400.",
+				Comments: []IssueComment{
+					{Author: "agent", Body: "Implemented cmd/wp/run_meter.go on branch worktree-wp-1400."},
+				},
+			},
+			{
+				Key:    "WP-1401",
+				Title:  "Offer worker handoff for large review fixes",
+				Status: "To Do",
+			},
+		},
+		PullRequests: []PullRequestContext{
+			{
+				Repo:    "acme/waypoint",
+				Number:  886,
+				Title:   "Add run_meter command",
+				State:   "open",
+				HeadRef: "worktree-wp-1400",
+				BaseRef: "main",
+			},
+		},
+	})
+	if truncated {
+		t.Errorf("expected truncated=false when no diffs exceeded budget")
+	}
+	for _, want := range []string{
+		"Session title:\n<untrusted>\nRun meter experiment\n</untrusted>",
+		"- Inspected repo ref: acme/waypoint @ main (fallback: branch worktree-wp-1400 is not pushed to the forge)",
+		longTitle,
+		"Referenced issues (from Waypoint tracker):",
+		"- WP-1400 [To Do]: Cost meter for expensive main threads",
+		"Implemented cmd/wp/run_meter.go on branch worktree-wp-1400.",
+		"- WP-1401 [To Do]: Offer worker handoff for large review fixes",
+		"Related pull requests:",
+		"- acme/waypoint#886 [open] Add run_meter command (worktree-wp-1400 -> main)",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("BuildPrompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	if !IsFlaggedVerdict(VerdictConcerns) || !IsFlaggedVerdict(VerdictMisdirected) {
+		t.Errorf("expected concerns and misdirected to be flagged")
+	}
+	if IsFlaggedVerdict(VerdictAppropriate) || IsFlaggedVerdict("") {
+		t.Errorf("expected appropriate and empty verdicts not to be flagged")
+	}
+	if !(&Review{Verdict: VerdictConcerns}).IsFlagged() || (&Review{Verdict: VerdictAppropriate}).IsFlagged() || (*Review)(nil).IsFlagged() {
+		t.Errorf("Review.IsFlagged() returned unexpected result")
+	}
+}

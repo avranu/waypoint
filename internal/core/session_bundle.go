@@ -24,7 +24,7 @@ const (
 // waiting for a standalone Stop re-prompt (WP-1869). Explicit human/automation
 // follow-up work ("tell it what's next", tell_agent rows with empty or numeric
 // <runID>:<step> keys) is excluded so it still waits for start or stop.
-const promptNewsSQL = `(m.step_key LIKE 'babysit:%' OR m.step_key LIKE 'stalled:%' OR m.step_key LIKE 'crossrepo:%' OR m.step_key LIKE 'fanout:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'deferred:%' OR m.step_key LIKE 'stage:%')`
+const promptNewsSQL = `(m.step_key LIKE 'babysit:%' OR m.step_key LIKE 'stalled:%' OR m.step_key LIKE 'crossrepo:%' OR m.step_key LIKE 'fanout:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'deferred:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'reqrev:%')`
 
 // bundleMessageSQL matches queued session_messages eligible for mid-turn
 // bundling (PostToolUse / PreInvocation / wait hook): passive news, active
@@ -194,7 +194,7 @@ func (s *Service) bundleMessageEligible(ctx context.Context, sessionID int64, m 
 			return false
 		}
 	}
-	if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+	if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
 		ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
 		if err != nil {
 			s.log.WarnContext(ctx, "session bundle: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)

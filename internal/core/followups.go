@@ -646,6 +646,36 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 			return false, err
 		}
 		return state != RoundPending && state != RoundRunning, nil
+	case "reqrev":
+		// reqrev:<requestID>:<attempts> stays live only while the request is
+		// still open and still flagged on that exact review attempt (WP-2857).
+		reqID, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return true, nil
+		}
+		var wantAttempts int
+		if parts := strings.SplitN(stepKey, ":", 3); len(parts) == 3 {
+			if a, aerr := strconv.Atoi(parts[2]); aerr == nil && a > 0 {
+				wantAttempts = a
+			}
+		}
+		var state, revStatus, verdict string
+		var attempts int
+		if err := q.QueryRowContext(ctx, `SELECT r.state, coalesce(rr.status, ''), coalesce(rr.verdict, ''), coalesce(rr.attempts, 0)
+			FROM requests r LEFT JOIN request_reviews rr ON rr.request_id = r.id
+			WHERE r.id = ?`, reqID).Scan(&state, &revStatus, &verdict, &attempts); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true, nil
+			}
+			return false, err
+		}
+		if state != RequestOpen || (verdict != RequestVerdictConcerns && verdict != RequestVerdictMisdirected) {
+			return true, nil
+		}
+		// Only treat a higher attempt count as superseding this bounce once
+		// the newer review actually completed (status == done); an in-flight
+		// or failed manual re-run preserves the earlier verdict (WP-2857).
+		return wantAttempts > 0 && revStatus == RequestReviewDone && attempts != wantAttempts, nil
 	case "check":
 		auditID, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {
@@ -827,7 +857,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			if len(out) >= hookTakeMax || held(m) {
 				continue
 			}
-			if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+			if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return nil, err
@@ -940,7 +970,7 @@ func (s *Service) firstWake(ctx context.Context, t *tx, sessionID, after int64, 
 			if !wakes(m) {
 				continue
 			}
-			if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
+			if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") || strings.HasPrefix(m.stepKey, "reqrev:") {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return nil, err
@@ -990,6 +1020,14 @@ func MessagesText(list []*SessionMessage) string {
 		}
 		if strings.HasPrefix(m.stepKey, "review:") {
 			parts = append(parts, "Waypoint, findings from your adversarial review:\n\n"+m.Body)
+			continue
+		}
+		if strings.HasPrefix(m.stepKey, "reqrev:") {
+			if m.passive {
+				parts = append(parts, "Waypoint, adversarial review flagged your open request (for your next turn):\n\n"+m.Body)
+			} else {
+				parts = append(parts, "Waypoint, adversarial review flagged your open request:\n\n"+m.Body)
+			}
 			continue
 		}
 		if strings.HasPrefix(m.stepKey, "ci:") {
@@ -1256,6 +1294,11 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 		if err == nil {
 			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
 		}
+	case "reqrev":
+		bound = true
+		if err == nil {
+			_ = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
+		}
 	case "shipped", "review":
 		bound = true
 		if err == nil {
@@ -1334,7 +1377,7 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.state = 'queued'
 		AND ((x.ended_at IS NOT NULL AND x.ended_at < ?) OR (x.cli != '' AND x.cli != 'claude' AND x.ended_at IS NULL AND x.last_seen_at < ?))
-		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`,
+		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'shipped:%' OR m.step_key LIKE 'reqrev:%') LIMIT 100`,
 		now-orphanMessageAge.Milliseconds(), now-sessionEndedAfter.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "orphan news to expire", "err", err)
@@ -1399,7 +1442,8 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 	// starve older or newer ended-round rows.
 	after := s.expireRoundNewsAfterID.Load()
 	rrows, rerr := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m
-		WHERE m.state = 'queued' AND m.passive = 0 AND m.id > ? AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%')
+		WHERE m.state = 'queued' AND m.id > ?
+		AND ((m.passive = 0 AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%')) OR m.step_key LIKE 'reqrev:%')
 		ORDER BY m.id ASC LIMIT 100`, after)
 	if rerr != nil {
 		s.log.WarnContext(ctx, "ended round news to expire", "err", rerr)

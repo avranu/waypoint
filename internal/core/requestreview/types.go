@@ -72,11 +72,24 @@ type Review struct {
 	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
+// IsFlaggedVerdict reports whether a completed adversarial review verdict
+// carries actionable objections that hold the request out of the primary human
+// inbox until revised or explicitly overridden (WP-2857).
+func IsFlaggedVerdict(verdict string) bool {
+	return verdict == VerdictConcerns || verdict == VerdictMisdirected
+}
+
 // HasAssessment reports whether the review carries a persisted verdict from a
 // completed run (including while a later force re-run is pending, running,
 // errored, or skipped).
 func (r *Review) HasAssessment() bool {
 	return r != nil && strings.TrimSpace(r.Verdict) != ""
+}
+
+// IsFlagged reports whether the review carries a persisted concerns or
+// misdirected verdict.
+func (r *Review) IsFlagged() bool {
+	return r != nil && IsFlaggedVerdict(strings.TrimSpace(r.Verdict))
 }
 
 // Input is the full read-only snapshot of a pending human request handed to
@@ -91,16 +104,34 @@ type Input struct {
 	FilingModel string
 	ProjectKey  string
 
-	Machine string
-	Repo    string
-	Branch  string
-	Cwd     string
+	Machine      string
+	Repo         string
+	Branch       string
+	Cwd          string
+	SessionTitle string
+
+	// InspectedRepo / InspectedRef record the verified forge repository and ref
+	// that read-only repo tools are pinned to (if any). InspectedBranch is the
+	// candidate branch requested for InspectedRepo, and BranchFallback is true
+	// when that branch was not found on the forge so tools fell back to
+	// InspectedRef (e.g. default branch; WP-2857).
+	InspectedRepo   string
+	InspectedRef    string
+	InspectedBranch string
+	BranchFallback  bool
 
 	IssueKey         string
 	IssueTitle       string
 	IssueStatus      string
 	IssueDescription string
 	IssueComments    []IssueComment
+
+	// ReferencedIssues are additional Waypoint issues mentioned by key in the
+	// request text or branch (distinct from the primary linked IssueKey; WP-2857).
+	ReferencedIssues []ReferencedIssue
+	// PullRequests are Waypoint-tracked PRs linked to the request (babysit park,
+	// linked/mentioned issues, session branch, or explicit owner/repo#N refs).
+	PullRequests []PullRequestContext
 
 	Message   string
 	Files     []FileChange
@@ -117,6 +148,28 @@ type Input struct {
 type IssueComment struct {
 	Author string
 	Body   string
+}
+
+// ReferencedIssue is a Waypoint issue mentioned in the request text or branch
+// that gives the adversarial reviewer tracker-side context (WP-2857).
+type ReferencedIssue struct {
+	Key         string
+	Title       string
+	Status      string
+	Description string
+	Comments    []IssueComment
+}
+
+// PullRequestContext summarizes a Waypoint-tracked pull request related to the
+// request (WP-2857).
+type PullRequestContext struct {
+	Repo    string
+	Number  int
+	Title   string
+	State   string
+	HeadRef string
+	BaseRef string
+	URL     string
 }
 
 // FileChange is one file in a change request.
