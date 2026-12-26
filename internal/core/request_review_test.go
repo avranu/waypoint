@@ -1637,6 +1637,21 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 	})
 	r.s.Wait()
 
+	// Simulate an in-flight / failed manual re-run (attempts=2, status='running'
+	// or 'error', preserving attempt 1's 'concerns' verdict): reqrev:<id>:1 must
+	// stay LIVE (roundNewsEnded == false) until a newer review actually completes.
+	for _, stVal := range []string{RequestReviewRunning, RequestReviewError} {
+		if _, err := r.s.db.W.Exec(`UPDATE request_reviews SET status = ?, attempts = 2 WHERE request_id = ?`, stVal, req.ID); err != nil {
+			t.Fatal(err)
+		}
+		if ended, err := roundNewsEnded(r.ctx, r.s.db.R, requestReviewBounceKey(req.ID, 1)); err != nil || ended {
+			t.Fatalf("roundNewsEnded during %s re-run = %v, %v; want false, nil", stVal, ended, err)
+		}
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE request_reviews SET status = 'done', attempts = 1 WHERE request_id = ?`, req.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Simulate postToSession moving the reqrev: bounce into 'sending' on a batch.
 	bRes, err := r.s.db.W.Exec(`INSERT INTO message_batches(session_id, created_at) VALUES (?, ?)`, r.session, r.s.nowMS())
 	if err != nil {
@@ -1698,6 +1713,20 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 	}
 	if st != "cancelled" {
 		t.Fatalf("stale reqrev state after Stop hook = %q, want cancelled", st)
+	}
+
+	// takeBatched (wp pr babysit --status) must also reject and cancel stale batched reqrev: rows.
+	if _, err := r.s.db.W.Exec(`UPDATE session_messages SET state = 'queued', batch_until = ? WHERE session_id = ? AND step_key = ?`, r.s.nowMS()+60_000, r.session, key); err != nil {
+		t.Fatal(err)
+	}
+	if batchedTxt := r.s.takeBatched(r.ctx, r.session); strings.Contains(batchedTxt, "Adversarial review") {
+		t.Fatalf("takeBatched delivered stale reqrev bounce: %q", batchedTxt)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`, r.session, key).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "cancelled" {
+		t.Fatalf("stale reqrev state after takeBatched = %q, want cancelled", st)
 	}
 
 	// Revoking ana's membership from project r.p must stop requestReviewTools

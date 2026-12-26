@@ -1321,14 +1321,14 @@ func (s *Service) cancelRequestReviewBounce(ctx context.Context, requestID int64
 	}
 }
 
-// cancelSendingStaleRequestReviewNews cancels any reqrev: bounce still in
-// state='sending' before unsendBatch flips the batch back to 'queued', when
-// its request settled or cleared while the batch job was in flight (WP-2857).
-func (s *Service) cancelSendingStaleRequestReviewNews(ctx context.Context, batch int64) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, step_key FROM session_messages WHERE sent_with = ? AND state = 'sending' AND step_key LIKE 'reqrev:%'`, batch)
+// cancelSendingStaleRequestReviewNewsTx cancels any reqrev: bounce still in
+// state='sending' inside unsendBatch's write transaction before remaining rows
+// are flipped back to 'queued', closing the concurrent settle/re-review race
+// window atomically (WP-2857).
+func cancelSendingStaleRequestReviewNewsTx(ctx context.Context, t *tx, batch int64) error {
+	rows, err := t.QueryContext(ctx, `SELECT id, step_key FROM session_messages WHERE sent_with = ? AND state = 'sending' AND step_key LIKE 'reqrev:%'`, batch)
 	if err != nil {
-		s.log.WarnContext(ctx, "request review: list sending bounces", "batch", batch, "err", err)
-		return
+		return err
 	}
 	type item struct {
 		id  int64
@@ -1337,26 +1337,29 @@ func (s *Service) cancelSendingStaleRequestReviewNews(ctx context.Context, batch
 	var list []item
 	for rows.Next() {
 		var it item
-		if rows.Scan(&it.id, &it.key) == nil {
-			list = append(list, it)
+		if err := rows.Scan(&it.id, &it.key); err != nil {
+			rows.Close()
+			return err
 		}
+		list = append(list, it)
 	}
-	if err := rows.Err(); err != nil {
-		s.log.WarnContext(ctx, "request review: scan sending bounces", "batch", batch, "err", err)
-	}
+	err = rows.Err()
 	rows.Close()
+	if err != nil {
+		return err
+	}
 	for _, it := range list {
-		ended, err := roundNewsEnded(ctx, s.db.R, it.key)
+		ended, err := roundNewsEnded(ctx, t, it.key)
 		if err != nil {
-			s.log.WarnContext(ctx, "request review: check sending bounce", "message", it.id, "key", it.key, "err", err)
-			continue
+			return err
 		}
 		if ended {
-			if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'sending'`, it.id); err != nil {
-				s.log.WarnContext(ctx, "request review: cancel sending stale bounce", "message", it.id, "err", err)
+			if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'sending'`, it.id); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 // markFlaggedRequestNotificationRead marks any unread NotifyRequest row for a

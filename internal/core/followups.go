@@ -659,11 +659,11 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 				wantAttempts = a
 			}
 		}
-		var state, verdict string
+		var state, revStatus, verdict string
 		var attempts int
-		if err := q.QueryRowContext(ctx, `SELECT r.state, coalesce(rr.verdict, ''), coalesce(rr.attempts, 0)
+		if err := q.QueryRowContext(ctx, `SELECT r.state, coalesce(rr.status, ''), coalesce(rr.verdict, ''), coalesce(rr.attempts, 0)
 			FROM requests r LEFT JOIN request_reviews rr ON rr.request_id = r.id
-			WHERE r.id = ?`, reqID).Scan(&state, &verdict, &attempts); err != nil {
+			WHERE r.id = ?`, reqID).Scan(&state, &revStatus, &verdict, &attempts); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return true, nil
 			}
@@ -672,7 +672,10 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 		if state != RequestOpen || (verdict != RequestVerdictConcerns && verdict != RequestVerdictMisdirected) {
 			return true, nil
 		}
-		return wantAttempts > 0 && attempts != wantAttempts, nil
+		// Only treat a higher attempt count as superseding this bounce once
+		// the newer review actually completed (status == done); an in-flight
+		// or failed manual re-run preserves the earlier verdict (WP-2857).
+		return wantAttempts > 0 && revStatus == RequestReviewDone && attempts != wantAttempts, nil
 	case "check":
 		auditID, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {

@@ -214,12 +214,30 @@ func (s *Service) takeBatched(ctx context.Context, sessionID int64) string {
 			list = append(list, m)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		var delivered []*SessionMessage
 		for _, m := range list {
+			if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
+				ended, err := roundNewsEnded(ctx, t, m.stepKey)
+				if err != nil {
+					return err
+				}
+				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled', batch_until = NULL WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'delivered', via = 'pull', delivered_at = ?, batch_until = NULL WHERE id = ?`, s.nowMS(), m.ID); err != nil {
 				return err
 			}
+			delivered = append(delivered, m)
 		}
-		return rows.Err()
+		list = delivered
+		return nil
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "hand over batched news", "session", sessionID, "err", err)
@@ -560,11 +578,24 @@ func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64,
 // unsendBatch puts what a batch's job didn't post back to wait for the
 // agent's hooks.
 func (s *Service) unsendBatch(ctx context.Context, batch int64) {
-	// Cancel stale reqrev: rows while still in 'sending' so they never pass
-	// through 'queued' where concurrent hooks or bundles could deliver them.
-	s.cancelSendingStaleRequestReviewNews(ctx, batch)
-	_, _ = s.db.W.ExecContext(ctx, `UPDATE session_messages SET state = 'queued' WHERE sent_with = ? AND state = 'sending'`, batch)
-	_, _ = s.db.W.ExecContext(ctx, `UPDATE requests SET delivered_at = NULL WHERE sent_with = ?`, batch)
+	// Atomically cancel stale sending reqrev: rows and flip remaining sending
+	// messages back to queued inside one write transaction so a concurrent
+	// decide/re-review cannot interleave and leave a stale reqrev: queued.
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if err := cancelSendingStaleRequestReviewNewsTx(ctx, t, batch); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'queued' WHERE sent_with = ? AND state = 'sending'`, batch); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = NULL WHERE sent_with = ?`, batch); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "unsend batch failed", "batch", batch, "err", err)
+		return
+	}
 	s.withdrawRequeuedAuditNews(ctx, batch)
 }
 
