@@ -262,6 +262,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			return n, "", nil, invalid("json_schema must be JSON, up to 64 KB")
 		}
 		if kind == JobReview {
+			if !slices.Contains(reviewCLIs, in.CLI) {
+				return n, "", nil, invalid("%s", reviewCLIError(in.CLI))
+			}
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
 			in.Confine = true
 			if len(in.ReviewDiff) > 0 {
@@ -363,9 +366,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				}
 				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
-				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
-					addJobFeature(&n.feature, FeatureOpenLLMs)
-				}
+				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
 				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", false, 0, 0
@@ -427,9 +428,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
-				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
-					addJobFeature(&n.feature, FeatureOpenLLMs)
-				}
+				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid = nil, "", "", ""
 			}
@@ -868,7 +867,9 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 			n.kind = ""
 			return runnerCanTake(r, n)
 		}):
-			return nil, invalid("%s", oldAuditRunnerWhy(candidates, needs.cli))
+			n := needs
+			n.kind = ""
+			return nil, invalid("%s", oldAuditRunnerWhy(candidates, n))
 		case needs.kind == JobReview && slices.ContainsFunc(candidates, func(r *Runner) bool {
 			n := needs
 			n.kind = ""
@@ -880,6 +881,8 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 			return runnerCanTake(r, n)
 		}):
 			return nil, invalid("%s", oldRunnerWhy(candidates, needs))
+		case needs.cli == "opencode" && slices.Contains(strings.Split(needs.feature, ","), FeatureOpenLLMs):
+			return nil, invalid("no runner has opencode with OpenLLMs configured")
 		case needs.cli != "":
 			return nil, invalid("no runner has %s installed and signed in", needs.cli)
 		}
@@ -1441,6 +1444,9 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	}
 	data := map[string]any{"job": id, "kind": kind, "state": state, "source": source, "source_id": sid}
 	fin := &Event{Kind: EvRunnerJobFinished, UserID: owner, Data: data}
+	if kind == JobAudit && state == "failed" && resultIsGatewayNoModelAtBar(result) {
+		withHint(fin, auditLandingIgnoreHint(true))
+	}
 	if source == "automation_step" && sid != 0 {
 		var pid sql.NullInt64
 		_ = t.QueryRowContext(ctx, `SELECT project_id FROM automation_runs WHERE id = ?`, sid).Scan(&pid)

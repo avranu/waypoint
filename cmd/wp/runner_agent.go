@@ -493,6 +493,10 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			return outcome{State: "failed", Error: fmt.Sprintf("%s isn't installed on this machine.", bin), Result: faultResult("cli")}
 		}
 		openLLMsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
+		if !openLLMsOpencode && in.CLI == "opencode" && strings.TrimSpace(in.Model) == "" {
+			_, oerr := resolveOpenLLMsConfig()
+			openLLMsOpencode = oerr == nil
+		}
 		if !openLLMsOpencode {
 			if c := p.cliInfo(in.CLI); c != nil && c.SignedIn != nil && !*c.SignedIn {
 				return outcome{State: "failed", Error: fmt.Sprintf("%s isn't signed in on this machine: run %s", bin, signInHint(in.CLI)), Result: faultResult("cli")}

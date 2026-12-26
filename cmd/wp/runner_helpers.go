@@ -2376,7 +2376,7 @@ func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, promp
 		Permission:     "read",
 		JSONSchema:     schema,
 		GatewayWeakest: bar,
-		GatewayPaid:    "fallback",
+		GatewayPaid:    "never",
 	}, prompt, e.openLLMsBin, e.work)
 	if err != nil {
 		return helperCallResult{model: route}, err

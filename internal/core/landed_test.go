@@ -369,11 +369,11 @@ func TestBranchSweepReadsDefaultTipMissingFromListing(t *testing.T) {
 func TestBranchCallsPerForge(t *testing.T) {
 	ctx := context.Background()
 	a, f, c := newAPIFake(t, "forgejo")
-	a.reply["GET /repos/me/app/compare/main...abc"] = map[string]any{"total_commits": 0}
-	a.reply["GET /repos/me/app/branches?limit=100&page=1"] = []map[string]any{{"name": "fix/x", "protected": true, "commit": map[string]any{"id": "abc"}}}
-	a.reply["DELETE /repos/me/app/branches/fix/x"] = map[string]any{}
-	a.reply["POST /repos/me/app/pulls/5/merge"] = map[string]any{}
-	a.reply["GET /repos/me/app/git/commits/abc"] = map[string]any{"created": "2026-10-20T10:00:00Z"}
+	a.setReply("GET /repos/me/app/compare/main...abc", map[string]any{"total_commits": 0})
+	a.setReply("GET /repos/me/app/branches?limit=100&page=1", []map[string]any{{"name": "fix/x", "protected": true, "commit": map[string]any{"id": "abc"}}})
+	a.setReply("DELETE /repos/me/app/branches/fix/x", map[string]any{})
+	a.setReply("POST /repos/me/app/pulls/5/merge", map[string]any{})
+	a.setReply("GET /repos/me/app/git/commits/abc", map[string]any{"created": "2026-10-20T10:00:00Z"})
 	if n, err := c.Ahead(ctx, f, "me/app", "main", "abc"); err != nil || n != 0 {
 		t.Errorf("ahead %d %v", n, err)
 	}
@@ -396,8 +396,8 @@ func TestBranchCallsPerForge(t *testing.T) {
 	if err := c.MarkMerged(ctx, f, "me/app", 5, "abc"); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("github manual merge: %v", err)
 	}
-	a.reply["GET /repos/me/app/compare/main...abc?per_page=1"] = map[string]any{"ahead_by": 3}
-	a.reply["DELETE /repos/me/app/git/refs/heads/fix/x"] = 422
+	a.setReply("GET /repos/me/app/compare/main...abc?per_page=1", map[string]any{"ahead_by": 3})
+	a.setReply("DELETE /repos/me/app/git/refs/heads/fix/x", 422)
 	if n, err := c.Ahead(ctx, f, "me/app", "main", "abc"); err != nil || n != 3 {
 		t.Errorf("github ahead %d %v", n, err)
 	}
@@ -405,7 +405,7 @@ func TestBranchCallsPerForge(t *testing.T) {
 		t.Errorf("github delete: %v", err)
 	}
 	a, f, c = newAPIFake(t, "gitlab")
-	a.reply["GET /projects/me%2Fapp/repository/compare?from=main&to=abc"] = map[string]any{"commits": []map[string]any{}}
+	a.setReply("GET /projects/me%2Fapp/repository/compare?from=main&to=abc", map[string]any{"commits": []map[string]any{}})
 	if n, err := c.Ahead(ctx, f, "me/app", "main", "abc"); err != nil || n != 0 {
 		t.Errorf("gitlab ahead %d %v", n, err)
 	}
