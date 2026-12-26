@@ -269,6 +269,13 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			}
 			resumeCtx = c.cutHookContext(harness.EventUserPromptSubmit, c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt))
 		}
+		if in.HookEventName == harness.EventPostModelSwitch && in.AgentID == "" && in.ToModel != "" && !caps.NativeModelSwitch {
+			toModel := in.ToModel
+			sid := in.SessionID
+			modelPost = func() {
+				c.observeHarnessModel(sid, toModel, true, true)
+			}
+		}
 		rep, post := evalHookEvent(c, in, noPrompts)
 		if in.HookEventName == harness.EventUserPromptSubmit && rep.StopTurn {
 			// The prompt is stopped, so preserve any /wp btw/exe note consumed

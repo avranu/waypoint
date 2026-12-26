@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
@@ -262,13 +263,116 @@ type agentCLIAttempt struct {
 	reviewerFailed   bool
 }
 
+// runnerHooksActive reports whether Waypoint's lifecycle hooks are installed
+// and enabled for cliName on this machine, so headless runner jobs on cliName
+// receive agent instructions via hooks rather than direct prompt/system
+// injection. Overridden in tests for determinism.
+var runnerHooksActive = defaultRunnerHooksActive
+
+func defaultRunnerHooksActive(cliName string) bool {
+	a := harness.ByName(cliName)
+	if a == nil || !a.Caps().Hooks || a.Caps().RequiresHookTrust {
+		return false
+	}
+	home, _ := os.UserHomeDir()
+	path := a.ConfigPath(home, os.Getenv)
+	if path == "" {
+		return false
+	}
+	if a.Name() == "claude" {
+		res, err := installClaudeHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+		return err == nil && res.present
+	}
+	res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, OnlyIfInstalled: true, DryRun: true})
+	if err != nil || !res.Present || res.Disabled {
+		return false
+	}
+	if a.Name() == "opencode" {
+		return opencodePluginHasModelSync(res.Path)
+	}
+	return true
+}
+
+// opencodePluginHasModelSync reports whether an installed OpenCode plugin is
+// at schema >= 5 (which propagates session/context models for per-model agent
+// instructions). Older schema plugins fall back to direct runner injection so
+// model-targeted instructions are not skipped as unknown_model.
+func opencodePluginHasModelSync(path string) bool {
+	raw, err := os.ReadFile(path) // #nosec G304 -- user's opencode plugin path
+	if err != nil {
+		return false
+	}
+	line, _, _ := strings.Cut(string(raw), "\n")
+	i := strings.Index(line, "schema=")
+	if i < 0 {
+		return false
+	}
+	rest := line[i+len("schema="):]
+	if sp := strings.IndexAny(rest, " \t\r"); sp >= 0 {
+		rest = rest[:sp]
+	}
+	v, err := strconv.Atoi(rest)
+	return err == nil && v >= 5
+}
+
+const cursorMaxPromptBytes = 100 << 10
+
+func formatRunnerInstructionsPrompt(instr, prompt string) string {
+	instr = strings.TrimSpace(instr)
+	if instr == "" {
+		return prompt
+	}
+	return "<agent-instructions>\n" + instr + "\n</agent-instructions>\n\n" + prompt
+}
+
+// directRunnerInstructions returns the claimed main-thread instructions to
+// inject directly into a cold CLI invocation when hooks are inactive or the
+// job is unreported.
+func directRunnerInstructions(run *jobRun, in agentJob) string {
+	if run == nil || run.claimed == nil || in.ResumeSession != "" {
+		return ""
+	}
+	instr := strings.TrimSpace(run.claimed.Instructions)
+	if instr == "" {
+		return ""
+	}
+	if !in.Unreported && runnerHooksActive(in.CLI) {
+		return ""
+	}
+	return instr
+}
+
+// applyDirectRunnerInstructions applies direct runner instructions to a CLI
+// invocation. For cursor-agent, instructions are omitted when prepending them
+// would push an otherwise valid prompt over cursor-agent's 100 KB argv limit.
+func applyDirectRunnerInstructions(in agentJob, directInstructions string) (jobIn agentJob, claudeAppend string, delivered bool) {
+	jobIn = in
+	if directInstructions == "" {
+		return jobIn, "", false
+	}
+	if in.CLI == "claude" {
+		return jobIn, directInstructions, true
+	}
+	combined := formatRunnerInstructionsPrompt(directInstructions, in.Prompt)
+	if in.CLI == "cursor" && len(askForJSON(in.Prompt, in.JSONSchema)) <= cursorMaxPromptBytes && len(askForJSON(combined, in.JSONSchema)) > cursorMaxPromptBytes {
+		return jobIn, "", false
+	}
+	jobIn.Prompt = combined
+	return jobIn, "", true
+}
+
 // runAgentCLI builds and runs one CLI invocation in work. When allowResumeFallback
 // is true (a resumed warm audit session), recoverable resume failures (driver
 // error, non-quota CLI error, empty answer, or invalid JSON when JSONSchema is
 // required) return resumeFailReason so execAgent can evict the warm lease and
 // fall back once to a fresh cold checkout + session.
 func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, bin, path, bare, work string, env []string, baseSHA string, clock *jobClock, preConflict *preRoundConflict, pushed *bool, allowResumeFallback bool) agentCLIAttempt {
-	drv, err := p.buildDriver(ctx, in, path, work)
+	rawDirect := directRunnerInstructions(run, in)
+	jobIn, claudeAppend, directDelivered := applyDirectRunnerInstructions(in, rawDirect)
+	if rawDirect != "" && !directDelivered && run != nil && run.out != nil {
+		fmt.Fprintf(run.out, "Skipping direct agent instructions for %s: prepending would exceed prompt size limit\n", in.CLI)
+	}
+	drv, err := p.buildDriver(ctx, jobIn, path, work)
 	if err != nil {
 		o := failed("%v", err)
 		res := agentCLIAttempt{outcome: &o}
@@ -276,6 +380,12 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 			res.resumeFailReason = err.Error()
 		}
 		return res
+	}
+	if claudeAppend != "" {
+		drv.args = append(drv.args, "--append-system-prompt="+claudeAppend)
+	}
+	if directDelivered && run != nil {
+		run.instructionsDelivered.Store(true)
 	}
 	if drv.close != nil {
 		defer drv.close()
@@ -301,6 +411,9 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 	}
 	if in.Unreported {
 		drvEnv[runnerUnreportedEnv] = "1"
+	}
+	if directDelivered {
+		drvEnv[runnerInstructionsDeliveredEnv] = "1"
 	}
 	cmd.Env = append(jobEnv(os.Environ(), drvEnv, drv.keepKeys), p.jobTokenEnv(run, in)...)
 	cmd.Env = append(cmd.Env, clock.env()...)

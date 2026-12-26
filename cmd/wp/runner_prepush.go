@@ -180,10 +180,22 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 	return func(ctx context.Context, output string) (tokenUse, error) {
 		in2 := in
 		in2.JSONSchema = ""
+		in2.ResumeSession = ""
 		in2.Prompt = prePushFixPrompt(output)
-		drv, err := p.buildDriver(ctx, in2, path, work)
+		rawDirect := directRunnerInstructions(run, in2)
+		jobIn, claudeAppend, directDelivered := applyDirectRunnerInstructions(in2, rawDirect)
+		if rawDirect != "" && !directDelivered && run != nil && run.out != nil {
+			fmt.Fprintf(run.out, "Skipping direct agent instructions for %s pre-push fix: prepending would exceed prompt size limit\n", in2.CLI)
+		}
+		drv, err := p.buildDriver(ctx, jobIn, path, work)
 		if err != nil {
 			return tokenUse{}, err
+		}
+		if claudeAppend != "" {
+			drv.args = append(drv.args, "--append-system-prompt="+claudeAppend)
+		}
+		if directDelivered && run != nil {
+			run.instructionsDelivered.Store(true)
 		}
 		if drv.close != nil {
 			defer drv.close()
@@ -192,7 +204,14 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		defer stop(nil)
 		cmd := procCommand(runCtx, path, drv.args...)
 		cmd.Dir = work
-		cmd.Env = overlayEnv(env, drv.env)
+		fixEnv := env
+		if !directDelivered {
+			fixEnv = dropEnvKey(fixEnv, runnerInstructionsDeliveredEnv)
+		}
+		cmd.Env = overlayEnv(fixEnv, drv.env)
+		if directDelivered {
+			cmd.Env = overlayEnv(cmd.Env, map[string]string{runnerInstructionsDeliveredEnv: "1"})
+		}
 		if drv.stdin != "" {
 			cmd.Stdin = strings.NewReader(drv.stdin)
 		}
@@ -238,6 +257,18 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		}
 		return tokens, nil
 	}
+}
+
+func dropEnvKey(base []string, key string) []string {
+	var out []string
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == key {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 func overlayEnv(base []string, extra map[string]string) []string {

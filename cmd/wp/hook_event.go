@@ -371,6 +371,9 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	if pane := strings.TrimSpace(os.Getenv("TMUX_PANE")); pane != "" {
 		req.Header.Set("X-Waypoint-Tmux-Pane", pane)
 	}
+	if runnerInstructionsAlreadyDelivered() {
+		req.Header.Set("X-Waypoint-Runner-Instructions-Delivered", "1")
+	}
 	cwd, _ := os.Getwd()
 	id, hcli := c.resolveSession(cwd, true)
 	if id == "" {
@@ -671,7 +674,7 @@ func hookClaudeEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) 
 // evalHookEvent processes one canonical hook event for any harness and
 // returns the canonical harness.Reply plus an optional postWrite callback
 // so session-ending side effects run after stdout is written.
-func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, func()) {
+func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (outRep harness.Reply, outPost func()) {
 	if in.SessionID == "" || in.HookEventName == "" {
 		return harness.Reply{}, nil
 	}
@@ -690,11 +693,12 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 	}
 	slash, slashArg, shipText := "", "", ""
+	unreported := os.Getenv(runnerUnreportedEnv) != ""
 	var typedID int64
 	var typedKind string
 	typedAnswered := false
 	if in.HookEventName == "UserPromptSubmit" {
-		if p := strings.TrimSpace(in.Prompt); c.server() != "" && c.token() != "" && (noPrompts || p == "/compact" || p == "/exit") {
+		if p := strings.TrimSpace(in.Prompt); !unreported && c.server() != "" && c.token() != "" && (noPrompts || p == "/compact" || p == "/exit") {
 			typedID, typedKind, typedAnswered = c.matchTyped(in)
 			if !typedAnswered {
 				c.countDrop("typed_lookup", "UserPromptSubmit", 1)
@@ -753,13 +757,45 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				return loopRep, nil
 			}
 		}
-		return harness.Reply{}, nil
+		return harness.Reply{ServerOK: true}, nil
+	}
+	if unreported {
+		if slash != "" {
+			return harness.Reply{
+				Event:      in.HookEventName,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: fmt.Sprintf("Waypoint: /wp %s did nothing (Waypoint didn't answer); try again in a moment.", slash),
+			}, nil
+		}
+		switch in.HookEventName {
+		case "PostToolUse":
+			if in.ToolName == "Read" {
+				c.keepScreenshot(in)
+			}
+		case "Stop":
+			if over, spent := c.fanoutSessionOver(in.SessionID); over {
+				sid, tp := in.SessionID, in.TranscriptPath
+				return harness.Reply{}, func() {
+					if isClaude {
+						endBackgroundSession(sid)
+					}
+					fanoutEnded("budget", tp, spent)
+				}
+			}
+			if loopRep := c.evalLoopStop(in); loopRep.Decision == "continue" {
+				return loopRep, nil
+			}
+		case "SessionEnd":
+			fanoutEnded("ended", in.TranscriptPath, c.sessionCost(in.SessionID))
+		}
+		return harness.Reply{ServerOK: true}, nil
 	}
 	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd, Task: taskBinding(), AgentID: in.AgentID, AgentType: in.AgentType}
 	var git gitFacts
 	if filepath.IsAbs(in.Cwd) {
 		switch in.HookEventName {
-		case "SessionStart", "UserPromptSubmit", "Stop", "PostCompact", "ConfigChange":
+		case "SessionStart", "UserPromptSubmit", "Stop", "PostCompact", "ConfigChange", "PostModelSwitch":
 			git = gitFactsAt(in.Cwd)
 			ev.Repo, ev.Branch, ev.Worktree, ev.Root = git.Repo, git.Branch, git.Worktree, filepath.ToSlash(git.Root)
 		}
@@ -783,14 +819,25 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	case "SessionStart":
 		ev.Model, ev.Source = hookModel, in.Source
 		if in.AgentID == "" {
-			if in.Model != "" {
-				c.saveDeclaredModel(in.SessionID, in.Model, in.TranscriptPath)
-			} else if active := c.resolveActiveHookModel(in.SessionID, "", in.TranscriptPath); active != "" {
-				// SessionStart(source=resume) without wire `model` must use the
-				// post-offset/latest active model rather than the weakest historical
-				// model in transcript.jsonl so resuming does not cause a false
-				// downgrade stop or regress agent_sessions.model (WP-2694).
-				ev.ActiveModel = active
+			if isClaude {
+				if in.Model != "" {
+					c.saveDeclaredModel(in.SessionID, in.Model, in.TranscriptPath)
+				} else if active := c.resolveActiveHookModel(in.SessionID, "", in.TranscriptPath); active != "" {
+					// SessionStart(source=resume) without wire `model` must use the
+					// post-offset/latest active model rather than the weakest historical
+					// model in transcript.jsonl so resuming does not cause a false
+					// downgrade stop or regress agent_sessions.model (WP-2694).
+					ev.ActiveModel = active
+				}
+			} else if in.Model != "" {
+				ev.ActiveModel = in.Model
+			} else if latest, _ := harnessLatestModel(cliName, in.SessionID, in.TranscriptPath); latest != "" {
+				// Non-Claude transcript harnesses (Codex, Antigravity) keep the
+				// weakest transcript model in ev.Model for WP-2228 anti-spoofing,
+				// while carrying the latest transcript model in ev.ActiveModel so
+				// instruction delivery after a mid-session upgrade targets the
+				// active model rather than a stale weaker one (WP-2869).
+				ev.ActiveModel = latest
 			}
 		}
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
@@ -805,14 +852,21 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Model = hookModel
 		}
 		if in.AgentID == "" {
-			ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
-			if in.Model == "" && ev.ActiveModel != "" {
-				if decl := c.declaredModelFor(in.SessionID); decl != nil && strings.EqualFold(ev.ActiveModel, decl.Model) {
-					ev.Model = decl.Model
+			if isClaude {
+				ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
+				if in.Model == "" && ev.ActiveModel != "" {
+					if decl := c.declaredModelFor(in.SessionID); decl != nil && strings.EqualFold(ev.ActiveModel, decl.Model) {
+						ev.Model = decl.Model
+					}
 				}
+			} else if in.Model != "" {
+				ev.ActiveModel = in.Model
+			} else if latest, _ := harnessLatestModel(cliName, in.SessionID, in.TranscriptPath); latest != "" {
+				ev.ActiveModel = latest
 			}
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
+		ev.FromModel, ev.RequestedModel = in.FromModel, in.RequestedModel
 		ev.ReadOnly = isReadOnlyRunnerJob()
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		prompt := in.Prompt
@@ -860,7 +914,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.File, ev.MemoryType, ev.LoadReason = in.FilePath, in.MemoryType, in.LoadReason
 	case "PostModelSwitch":
 		ev.Model, ev.FromModel, ev.RequestedModel, ev.Source = in.ToModel, in.FromModel, in.RequestedModel, in.Source
-		if in.AgentID == "" && in.ToModel != "" {
+		if isClaude && in.AgentID == "" && in.ToModel != "" {
 			c.saveDeclaredModel(in.SessionID, in.ToModel, in.TranscriptPath)
 		}
 	case "Notification":
@@ -870,7 +924,13 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Model = hookModel
 		}
 		if in.AgentID == "" {
-			ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
+			if isClaude {
+				ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
+			} else if in.Model != "" {
+				ev.ActiveModel = in.Model
+			} else if latest, _ := harnessLatestModel(cliName, in.SessionID, in.TranscriptPath); latest != "" {
+				ev.ActiveModel = latest
+			}
 		}
 		if noPrompts {
 			ev.PromptWithheld = true
@@ -905,6 +965,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.PromptWithheld = true
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
+		ev.FromModel, ev.RequestedModel = in.FromModel, in.RequestedModel
 		ev.ReadOnly = isReadOnlyRunnerJob()
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
@@ -916,9 +977,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if in.AgentID == "" {
 			var minOffset int64
 			var baselineModel string
-			if decl := c.declaredModelFor(in.SessionID); decl != nil {
-				minOffset = decl.Offset
-				baselineModel = decl.Model
+			if isClaude {
+				if decl := c.declaredModelFor(in.SessionID); decl != nil {
+					minOffset = decl.Offset
+					baselineModel = decl.Model
+				}
 			}
 			sigs, cmds, latest := extractRecentTranscriptTurnDataAfter(in.TranscriptPath, noPrompts, []string{c.token()}, minOffset, baselineModel)
 			if in.Model != "" {
@@ -949,12 +1012,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			if ev.AgentDescription != "" {
 				ev.AgentDescription, _, _ = redactTextCounted(ev.AgentDescription, known)
 			}
-		} else if cliName == "antigravity" {
-			// Its agents have no definition files; the model is what the
-			// subagent's own hook or resolved parent model says (never "inherit").
-			ev.AgentModel = concreteSubagentModel(in.Model)
 		} else {
-			ev.AgentModel = c.subagentModel(in)
+			ev.Source = in.Source
+			ev.AgentModel = c.resolveSubagentHookModel(cliName, in)
 		}
 	case "SessionEnd":
 		ev.EndReason = in.Reason
@@ -970,6 +1030,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	c.hookLimit = hookLateAfter(eventHookTimeout(in.HookEventName))
 	res := c.sendSessionEvent(ev)
+	defer func() {
+		if res != nil {
+			outRep.ServerOK = true
+		}
+	}()
 	runnerSession := isRunnerSession()
 	kit := ""
 	if in.HookEventName == "SessionStart" && ev.Repo != "" && !runnerSession {
@@ -1067,12 +1132,26 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if res.Instructions != "" {
 			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
 		}
+	case "PostModelSwitch":
+		if res.Instructions != "" && !runnerInstructionsAlreadyDelivered() {
+			return harness.Reply{Event: harness.EventPostModelSwitch, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
+		}
 	case "UserPromptSubmit":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
 		if res.Block != "" {
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, StopTurn: true, StopReason: res.Block}, nil
 		}
-		if text := joinParts(shipText, res.Text); text != "" {
+		instr := res.Instructions
+		if runnerInstructionsAlreadyDelivered() {
+			instr = ""
+		}
+		if text := joinParts(instr, shipText, res.Text); text != "" {
+			// Only apply Claude Code's 10k additionalContext cap on Claude
+			// sessions; CLI-polled harnesses intentionally deliver oversized
+			// review:/check: messages on prompt without truncation (WP-2139).
+			if isClaude {
+				text = c.cutHookContext(in.HookEventName, text)
+			}
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: text}, nil
 		}
 	case "Stop":
@@ -1120,7 +1199,11 @@ func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, r
 		if res == nil {
 			return harness.Reply{}
 		}
-		text := strings.TrimSpace(joinParts(res.Instructions, joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), res.Text)))
+		instr := res.Instructions
+		if runnerInstructionsAlreadyDelivered() {
+			instr = ""
+		}
+		text := strings.TrimSpace(joinParts(instr, joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), res.Text)))
 		if text == "" {
 			return harness.Reply{}
 		}
@@ -1782,8 +1865,44 @@ func isReadOnlyRunnerJob() bool {
 }
 
 // isRunnerSession reports whether this hook is running inside any headless
-// runner job (writable or read-only).
-func isRunnerSession() bool { return isRunnerJob() || isReadOnlyRunnerJob() }
+// runner job (writable, read-only, or unreported).
+func isRunnerSession() bool {
+	return isRunnerJob() || isReadOnlyRunnerJob() || os.Getenv(runnerUnreportedEnv) != ""
+}
+
+// runnerInstructionsAlreadyDelivered reports whether the runner process itself
+// already injected matching agent instructions into the job's prompt/system
+// prompt (for CLIs without active hooks or unreported jobs), so hooks must not
+// deliver them a second time.
+func runnerInstructionsAlreadyDelivered() bool {
+	return os.Getenv(runnerInstructionsDeliveredEnv) != ""
+}
+
+// resolveSubagentHookModel resolves the concrete model for a SubagentStart
+// hook across all harnesses without leaking Claude-only settings
+// (CLAUDE_CODE_SUBAGENT_MODEL / ~/.claude/agents/*.md) into non-Claude
+// harnesses (OpenCode, Codex, Gemini CLI, Antigravity).
+func (c *cli) resolveSubagentHookModel(cliName string, in hookEventInput) string {
+	if m := concreteSubagentModel(in.Model); m != "" {
+		return m
+	}
+	switch cliName {
+	case "claude", "":
+		return c.subagentModel(in)
+	case "antigravity":
+		return ""
+	default:
+		if a, ok := c.loadState().Agents[in.SessionID][in.AgentID]; ok {
+			if m := concreteSubagentModel(a.Model); m != "" {
+				return m
+			}
+		}
+		if m, _ := harnessSessionModel(cliName, in.AgentID, in.AgentTranscript); m != "" {
+			return concreteSubagentModel(m)
+		}
+		return ""
+	}
+}
 
 // sessionID is the agent session this process belongs to, as
 // addSessionHeaders finds it: empty for a person at a terminal.

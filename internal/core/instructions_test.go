@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -305,5 +306,527 @@ func TestInstructionAccess(t *testing.T) {
 	}
 	if len(e.deliveries(mine.ID)) != 0 {
 		t.Error("a preview was recorded as a delivery")
+	}
+}
+
+// Late-bound model discovery, mid-session model switches, compaction epochs,
+// and OpenCode subagent context sync deliver matching instructions once per
+// epoch without duplicating already-sent instructions (WP-2869 / design #552).
+func TestInstructionsLateModelDiscoverySwitchAndCompactionEpoch(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Alpha", "kanban")
+	all := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("All"), Body: sp("ALL-BODY")})
+	muse := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Muse"), Body: sp("MUSE-BODY"), Scope: sp("main"), Models: &[]string{"muse-ember"}})
+	deep := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Deep"), Body: sp("DEEP-BODY"), Scope: sp("main"), Models: &[]string{"deepseek"}})
+	afterCompact := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Compact"), Body: sp("COMPACT-BODY"), Scope: sp("main"), Moment: sp("compact")})
+	subMuse := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("SubMuse"), Body: sp("SUB-MUSE-BODY"), Scope: sp("subagent"), Models: &[]string{"muse-ember"}})
+	agent := agentActor(e.admin, "opencode")
+
+	// 1. SessionStart with unknown model sends only model-independent instructions.
+	res := e.hookIn(agent, p, "oc-1", "SessionStart", func(ev *HookEvent) { ev.CLI, ev.Source = "opencode", "startup" })
+	if res.Instructions != "ALL-BODY" {
+		t.Fatalf("SessionStart(model=''): got %q, want %q", res.Instructions, "ALL-BODY")
+	}
+	// UserPromptSubmit with still-unknown model returns nothing and does not spam unknown_model.
+	res = e.hookIn(agent, p, "oc-1", "UserPromptSubmit", func(ev *HookEvent) { ev.CLI, ev.Prompt = "opencode", "hello" })
+	if res.Instructions != "" {
+		t.Fatalf("UserPromptSubmit(model=''): got %q, want empty", res.Instructions)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 1 || got[0] != "SessionStart:startup::NULL:unknown_model" {
+		t.Fatalf("muse deliveries after unknown prompt: %v", got)
+	}
+
+	// 2. First UserPromptSubmit with concrete model delivers only newly matching model-targeted instructions.
+	res = e.hookIn(agent, p, "oc-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "work", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "MUSE-BODY" {
+		t.Fatalf("UserPromptSubmit(muse-ember): got %q, want %q", res.Instructions, "MUSE-BODY")
+	}
+	// Repeating prompt with same model produces zero duplicates.
+	res = e.hookIn(agent, p, "oc-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "more", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("second UserPromptSubmit(muse-ember): got %q, want empty", res.Instructions)
+	}
+
+	// 3. Inferred detached PostModelSwitch does NOT consume instructions; synchronous context PostModelSwitch DOES.
+	res = e.hookIn(agent, p, "oc-1", "PostModelSwitch", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.FromModel, ev.Model = "opencode", "inferred", "opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("PostModelSwitch(inferred): got %q, want empty", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "oc-1", "PostModelSwitch", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.FromModel, ev.Model = "opencode", "context", "opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash"
+	})
+	if res.Instructions != "DEEP-BODY" {
+		t.Fatalf("PostModelSwitch(context deepseek): got %q, want %q", res.Instructions, "DEEP-BODY")
+	}
+	// Second context switch with same model produces zero duplicates.
+	res = e.hookIn(agent, p, "oc-1", "PostModelSwitch", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "context", "opencode-go/deepseek-v4.1-flash"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("repeat PostModelSwitch(context deepseek): got %q, want empty", res.Instructions)
+	}
+
+	// 4. Compaction starts a new epoch: re-delivers start+compact instructions
+	// for the session's current model (x.Model = opencode-go/deepseek-v4.1-flash).
+	res = e.hookIn(agent, p, "oc-1", "SessionStart", func(ev *HookEvent) { ev.CLI, ev.Source, ev.Model = "opencode", "compact", "" })
+	if res.Instructions != "ALL-BODY\n\nDEEP-BODY\n\nCOMPACT-BODY" {
+		t.Fatalf("SessionStart(compact): got %q", res.Instructions)
+	}
+	// Switching to muse-ember after compaction delivers MUSE-BODY for the new
+	// post-compaction epoch without repeating ALL-BODY or COMPACT-BODY.
+	res = e.hookIn(agent, p, "oc-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "continue", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "MUSE-BODY" {
+		t.Fatalf("post-compact UserPromptSubmit(muse-ember): got %q, want %q", res.Instructions, "MUSE-BODY")
+	}
+	// Resume on muse-ember in the same post-compaction epoch delivers nothing.
+	res = e.hookIn(agent, p, "oc-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "resume", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("post-compact SessionStart(resume muse-ember): got %q, want empty", res.Instructions)
+	}
+	if got := e.deliveries(all.ID); len(got) != 2 {
+		t.Errorf("ALL deliveries = %v, want 2 (startup + compact)", got)
+	}
+	if got := e.deliveries(afterCompact.ID); len(got) != 1 {
+		t.Errorf("COMPACT deliveries = %v, want 1", got)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 3 { // startup unknown_model + pre-compact sent + post-compact sent
+		t.Errorf("MUSE deliveries = %v, want 3", got)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 3 { // startup unknown_model + pre-compact sent + compact sent
+		t.Errorf("DEEP deliveries = %v, want 3", got)
+	}
+
+	// 5. Subagent late model sync via source="context" delivers only unsent model-targeted subagent instructions.
+	res = e.hookIn(agent, p, "oc-1", "SubagentStart", func(ev *HookEvent) {
+		ev.CLI, ev.AgentID, ev.AgentType = "opencode", "child-1", "worker"
+	})
+	if res.Instructions != "ALL-BODY" {
+		t.Fatalf("SubagentStart(unknown model): got %q, want %q", res.Instructions, "ALL-BODY")
+	}
+	res = e.hookIn(agent, p, "oc-1", "SubagentStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.AgentID, ev.AgentType, ev.AgentModel = "opencode", "context", "child-1", "worker", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "SUB-MUSE-BODY" {
+		t.Fatalf("SubagentStart(source=context muse-ember): got %q, want %q", res.Instructions, "SUB-MUSE-BODY")
+	}
+	res = e.hookIn(agent, p, "oc-1", "SubagentStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.AgentID, ev.AgentType, ev.AgentModel = "opencode", "context", "child-1", "worker", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("repeat SubagentStart(source=context): got %q, want empty", res.Instructions)
+	}
+	if got := e.deliveries(subMuse.ID); len(got) != 2 || !strings.HasSuffix(got[0], ":unknown_model") || !strings.HasSuffix(got[1], ":sent") {
+		t.Errorf("subMuse deliveries = %v", got)
+	}
+}
+
+func TestRunnerClaimInstructionsAndTelemetry(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Alpha", "kanban")
+	all := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("All"), Body: sp("ALL-RUNNER")})
+	muse := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Muse"), Body: sp("MUSE-RUNNER"), Scope: sp("main"), Models: &[]string{"muse-ember"}})
+	deep := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("Deep"), Body: sp("DEEP-RUNNER"), Scope: sp("main"), Models: &[]string{"deepseek"}})
+
+	r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name:     "box",
+		CLIs:     []RunnerCLI{{Name: "cursor"}, {Name: "opencode"}, {Name: "claude"}, {Name: "codex"}},
+		Features: []string{FeatureConfine, FeatureAudit, FeatureUnreported, FeatureOpenLLMs},
+		MaxJobs:  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueAndClaim := func(aj AgentJob) *RunnerClaim {
+		t.Helper()
+		raw, _ := json.Marshal(aj)
+		if _, err := e.s.EnqueueRunnerJob(e.ctx, e.admin, RunnerJobInput{
+			Kind:      JobAudit,
+			OwnerID:   e.admin.ID(),
+			ProjectID: p.ID,
+			Input:     raw,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID})
+		if err != nil || w == nil || w.Job == nil {
+			t.Fatalf("RunnerPoll: %v, work=%+v", err, w)
+		}
+		return w.Job
+	}
+
+	// Claim populates Instructions without pre-recording RunnerJob telemetry;
+	// FinishRunnerJob records RunnerJob telemetry when the runner reports direct delivery.
+	c1 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; c1.Instructions != want {
+		t.Fatalf("cursor claim instructions = %q, want %q", c1.Instructions, want)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 0 {
+		t.Errorf("cursor claim should not pre-record RunnerJob telemetry, got %v", got)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c1.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 1 || got[0] != "RunnerJob:cursor::muse-ember-1.1:sent" {
+		t.Errorf("cursor muse telemetry after finish = %v", got)
+	}
+
+	// Hook-capable opencode job (reported, hooks delivered): finish reports
+	// InstructionsDelivered=false so no RunnerJob telemetry is recorded.
+	c2 := queueAndClaim(AgentJob{CLI: "opencode", Model: "openllms/deepseek-v4.1-flash", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if want := "ALL-RUNNER\n\nDEEP-RUNNER"; c2.Instructions != want {
+		t.Fatalf("opencode claim instructions = %q, want %q", c2.Instructions, want)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c2.ID, RunnerFinish{State: "done", InstructionsDelivered: false}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 0 {
+		t.Errorf("opencode job delivered by hooks should not record RunnerJob telemetry, got %v", got)
+	}
+
+	// Opencode job on a runner without hooks (or stale plugin) reports
+	// InstructionsDelivered=true at finish -> RunnerJob telemetry IS recorded (c12123).
+	c2NoHooks := queueAndClaim(AgentJob{CLI: "opencode", Model: "openllms/deepseek-v4.1-flash", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c2NoHooks.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 1 || got[0] != "RunnerJob:opencode::openllms/deepseek-v4.1-flash:sent" {
+		t.Errorf("opencode direct-fallback telemetry = %v", got)
+	}
+
+	// Unreported claude job reporting InstructionsDelivered=true records RunnerJob telemetry.
+	c3 := queueAndClaim(AgentJob{CLI: "claude", Model: "deepseek-v4.1-flash", Prompt: "audit", Repo: "https://git.example/o/r.git", Unreported: true})
+	if want := "ALL-RUNNER\n\nDEEP-RUNNER"; c3.Instructions != want {
+		t.Fatalf("unreported claude claim instructions = %q, want %q", c3.Instructions, want)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c3.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 2 || got[1] != "RunnerJob:claude::deepseek-v4.1-flash:sent" {
+		t.Errorf("unreported claude telemetry = %v", got)
+	}
+
+	// Warm-intended cursor audit that fell back to cold start populates Instructions
+	// and records telemetry when FinishRunnerJob reports InstructionsDelivered=true (c12123).
+	c4 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "follow-up", Repo: "https://git.example/o/r.git", WarmKey: "k1", ResumeSession: "ses-warm"})
+	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; c4.Instructions != want {
+		t.Fatalf("warm resume claim instructions = %q, want %q", c4.Instructions, want)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c4.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 2 || got[1] != "RunnerJob:cursor::muse-ember-1.1:sent" {
+		t.Errorf("warm-to-cold cursor fallback telemetry = %v", got)
+	}
+
+	// Codex direct delivery records RunnerJob telemetry on finish, and retrying
+	// FinishRunnerJob after completion does not double-record.
+	cCodex := queueAndClaim(AgentJob{CLI: "codex", Model: "muse-ember-1.1", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; cCodex.Instructions != want {
+		t.Fatalf("codex claim instructions = %q, want %q", cCodex.Instructions, want)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, cCodex.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, cCodex.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 3 || got[2] != "RunnerJob:codex::muse-ember-1.1:sent" {
+		t.Errorf("codex muse telemetry = %v", got)
+	}
+
+	// Respects project NoAgentInstructions setting.
+	set := ProjectSettings{NoAgentInstructions: true}
+	if _, err := e.s.UpdateProject(e.ctx, e.admin, p.Key, ProjectInput{Settings: &set}); err != nil {
+		t.Fatal(err)
+	}
+	c5 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if c5.Instructions != "" {
+		t.Fatalf("disabled project claim instructions = %q, want empty", c5.Instructions)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c5.ID, RunnerFinish{State: "done", InstructionsDelivered: false}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(all.ID); len(got) != 5 { // c1 + c2NoHooks + c3 + c4 + cCodex
+		t.Errorf("all deliveries = %v, want 5", got)
+	}
+}
+
+// Regression tests for WP-2869 adversarial review findings:
+//   - Finding #1: UserPromptSubmit subtracts res.Instructions from bundleRoom so
+//     queued messages stay pending instead of being marked delivered and truncated.
+//   - Finding #4: SessionStart(source="clear") resets the dedup epoch.
+//   - Finding #6: InstructionsDelivered skips server delivery & telemetry.
+//   - Finding #8: Switching to a model with budget delivers previously-cut instructions.
+func TestInstructionsClearEpochCutRecoveryAndPromptRoom(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Alpha", "kanban")
+	bigMuse := strings.Repeat("m", 3800)
+	bigAll := strings.Repeat("a", 3800)
+	e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("BigMuse"), Body: &bigMuse, Scope: sp("main"), Models: &[]string{"muse-ember"}})
+	allInstr := e.instr(e.admin, InstructionInput{Project: p.Key, Title: sp("BigAll"), Body: &bigAll, Scope: sp("main")})
+	agent := agentActor(e.admin, "opencode")
+
+	// 1. Finding #8: BigMuse (3800) + BigAll (3800) > 6000 budget, so BigAll is cut on muse-ember.
+	res := e.hookIn(agent, p, "cut-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "startup", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != bigMuse {
+		t.Fatalf("startup on muse-ember got %d chars, want bigMuse (%d)", len(res.Instructions), len(bigMuse))
+	}
+	// Repeating prompt on muse-ember does not spam cut rows or send BigAll.
+	res = e.hookIn(agent, p, "cut-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "p1", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("repeat prompt on muse-ember got %d chars, want 0", len(res.Instructions))
+	}
+	if got := e.deliveries(allInstr.ID); len(got) != 1 || !strings.HasSuffix(got[0], ":cut") {
+		t.Fatalf("BigAll deliveries after repeat prompt = %v, want 1 cut row", got)
+	}
+	// Switching to sonnet frees budget so BigAll NOW fits and is delivered!
+	res = e.hookIn(agent, p, "cut-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "p2", "claude-sonnet-5-5"
+	})
+	if res.Instructions != bigAll {
+		t.Fatalf("switched prompt to sonnet got %d chars, want bigAll (%d)", len(res.Instructions), len(bigAll))
+	}
+
+	// 2. Finding #4: /clear (SessionStart source="clear") with unknown model resets epoch so
+	// subsequent UserPromptSubmit on muse-ember re-delivers bigMuse.
+	res = e.hookIn(agent, p, "clear-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "startup", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != bigMuse {
+		t.Fatalf("clear-1 startup: got %d chars", len(res.Instructions))
+	}
+	// Simulate /clear where model is temporarily empty; clear resets x.Model? No, pass a fresh clear with unknown model on a session whose model is cleared, or switch model.
+	e.exec(`UPDATE agent_sessions SET model = '' WHERE cli_id = 'clear-1'`)
+	res = e.hookIn(agent, p, "clear-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "clear", ""
+	})
+	if res.Instructions != bigAll {
+		t.Fatalf("clear-1 SessionStart(clear, model=''): got %d chars, want bigAll", len(res.Instructions))
+	}
+	// Now muse-ember becomes known after /clear -> bigMuse was NOT sent since /clear, so it MUST deliver!
+	res = e.hookIn(agent, p, "clear-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "after clear", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != bigMuse {
+		t.Fatalf("clear-1 post-clear UserPromptSubmit(muse-ember): got %d chars, want bigMuse (%d)", len(res.Instructions), len(bigMuse))
+	}
+
+	// 3. Finding #1: UserPromptSubmit subtracts res.Instructions from bundleRoom so a large
+	// queued message that won't fit alongside bigMuse stays queued instead of being marked delivered.
+	e.hookIn(agent, p, "room-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "opencode", "startup", ""
+	})
+	var sessID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM agent_sessions WHERE cli_id = 'room-1'`).Scan(&sessID); err != nil {
+		t.Fatal(err)
+	}
+	bigMsg := strings.Repeat("x", 6000)
+	e.exec(`INSERT INTO session_messages(session_id, body, created_at) VALUES (?, ?, ?)`, sessID, bigMsg, e.s.nowMS())
+	res = e.hookIn(agent, p, "room-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "opencode", "go", "opencode-go/muse-ember-1.1"
+	})
+	if res.Instructions != bigMuse {
+		t.Fatalf("room-1 UserPromptSubmit instructions len = %d, want %d", len(res.Instructions), len(bigMuse))
+	}
+	if len(res.Messages) != 0 {
+		t.Fatalf("room-1 UserPromptSubmit should leave 6000-byte message queued when 3800-byte instruction leaves <6000 room, got %d messages", len(res.Messages))
+	}
+	var undelivered int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND delivered_at IS NULL`, sessID).Scan(&undelivered); err != nil {
+		t.Fatal(err)
+	}
+	if undelivered != 1 {
+		t.Fatalf("queued message was marked delivered despite exceeding prompt hookRoom (undelivered=%d)", undelivered)
+	}
+
+	// 4. Finding #6: InstructionsDelivered=true suppresses server-side delivery AND telemetry.
+	beforeCount := len(e.deliveries(allInstr.ID))
+	res = e.hookIn(agent, p, "sup-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model, ev.InstructionsDelivered = "opencode", "startup", "claude-sonnet-5-5", true
+	})
+	if res.Instructions != "" {
+		t.Fatalf("InstructionsDelivered=true still returned %d chars", len(res.Instructions))
+	}
+	if got := len(e.deliveries(allInstr.ID)); got != beforeCount {
+		t.Fatalf("InstructionsDelivered=true recorded duplicate telemetry (%d -> %d)", beforeCount, got)
+	}
+}
+
+// Regression tests for explicit instruction delivery epochs (6587.3, c12122):
+//   - SessionStart(compact|clear) resets the epoch even when zero instructions
+//     match the model active during compaction/clear.
+//   - A multi-row compact batch with different created_at timestamps in the
+//     same epoch does not split the batch or re-deliver earlier rows.
+//   - Batched outbox replay [SessionStart(compact), UserPromptSubmit] resets
+//     the epoch on the non-last SessionStart so UserPromptSubmit re-delivers.
+func TestInstructionsExplicitEpochZeroMatchAndTimestampSkew(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Beta", "kanban")
+	opusOnly := e.instr(e.admin, InstructionInput{
+		Project: p.Key, Title: sp("OpusOnly"), Body: sp("OPUS-ONLY-RULE"),
+		Scope: sp("main"), Models: &[]string{"opus"},
+	})
+	agent := agentActor(e.admin, "claude")
+
+	// 1. Zero-match compact (6587.3): start on opus, compact on sonnet (0 rows inserted),
+	// then switch back to opus on UserPromptSubmit -> MUST re-deliver OPUS-ONLY-RULE.
+	res := e.hookIn(agent, p, "zero-compact", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "startup", "claude-opus-5-5"
+	})
+	if res.Instructions != "OPUS-ONLY-RULE" {
+		t.Fatalf("startup on opus = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "zero-compact", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-sonnet-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("compact on sonnet = %q, want empty", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "zero-compact", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "claude", "back on opus", "claude-opus-5-5"
+	})
+	if res.Instructions != "OPUS-ONLY-RULE" {
+		t.Fatalf("post-compact prompt on opus = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+
+	// 2. Zero-match /clear (6587.3): clear on sonnet (0 rows), then resume on opus -> MUST re-deliver.
+	res = e.hookIn(agent, p, "zero-compact", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "clear", "claude-sonnet-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("clear on sonnet = %q, want empty", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "zero-compact", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "resume", "claude-opus-5-5"
+	})
+	if res.Instructions != "OPUS-ONLY-RULE" {
+		t.Fatalf("post-clear resume on opus = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+	// Repeating prompt in the same epoch does not duplicate.
+	res = e.hookIn(agent, p, "zero-compact", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "claude", "still opus", "claude-opus-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("repeat prompt in same epoch = %q, want empty", res.Instructions)
+	}
+
+	// 3. Outbox batch [SessionStart(compact, sonnet), UserPromptSubmit(opus)] resets epoch even though
+	// SessionStart is not the last event in the batch.
+	batch := []HookEvent{
+		hook("box", "zero-compact", "SessionStart", func(ev *HookEvent) {
+			ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-sonnet-5-5"
+		}),
+		hook("box", "zero-compact", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI, ev.Prompt, ev.Model = "claude", "batched", "claude-opus-5-5"
+		}),
+	}
+	res, err := e.s.SessionHook(e.ctx, agent, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Instructions != "OPUS-ONLY-RULE" {
+		t.Fatalf("batched compact+prompt on opus = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+
+	// 4. Timestamp skew across rows in the same compact batch (c12122): add a second opus
+	// instruction, compact on opus (inserts 2 rows in same epoch), skew the first row's
+	// created_at earlier by 1ms, and verify UserPromptSubmit + resume do NOT re-deliver it.
+	e.instr(e.admin, InstructionInput{
+		Project: p.Key, Title: sp("OpusTwo"), Body: sp("OPUS-TWO-RULE"),
+		Scope: sp("main"), Models: &[]string{"opus"},
+	})
+	res = e.hookIn(agent, p, "skew-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-opus-5-5"
+	})
+	if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") || !strings.Contains(res.Instructions, "OPUS-TWO-RULE") {
+		t.Fatalf("skew-1 compact = %q, want both rules", res.Instructions)
+	}
+	e.exec(`UPDATE agent_instruction_deliveries SET created_at = created_at - 1 WHERE instruction_id = ? AND session_id = (SELECT id FROM agent_sessions WHERE cli_id = 'skew-1')`, opusOnly.ID)
+	res = e.hookIn(agent, p, "skew-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "claude", "after skew", "claude-opus-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("post-skew prompt re-delivered %q, want empty", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "skew-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "resume", "claude-opus-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("post-skew resume re-delivered %q, want empty", res.Instructions)
+	}
+
+	// 5. Waypoint-initiated quiet /compact (warm_state = review|compacting|compacted)
+	// MUST still increment instr_epoch even though applyHookEvent returns early on ev.quiet (6735.1).
+	for _, warmState := range []string{warmReview, warmCompacting, warmCompacted} {
+		cliID := "quiet-compact-" + warmState
+		res = e.hookIn(agent, p, cliID, "SessionStart", func(ev *HookEvent) {
+			ev.CLI, ev.Source, ev.Model = "claude", "startup", "claude-opus-5-5"
+		})
+		if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") {
+			t.Fatalf("%s startup = %q, want OPUS-ONLY-RULE", warmState, res.Instructions)
+		}
+		var epochBefore int64
+		if err := e.s.db.R.QueryRow(`SELECT instr_epoch FROM agent_sessions WHERE cli_id = ?`, cliID).Scan(&epochBefore); err != nil {
+			t.Fatal(err)
+		}
+		e.exec(`UPDATE agent_sessions SET warm_state = ? WHERE cli_id = ?`, warmState, cliID)
+		res = e.hookIn(agent, p, cliID, "SessionStart", func(ev *HookEvent) {
+			ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-sonnet-5-5"
+		})
+		if res.Instructions != "" {
+			t.Fatalf("%s quiet compact on sonnet = %q, want empty", warmState, res.Instructions)
+		}
+		var epochAfter int64
+		if err := e.s.db.R.QueryRow(`SELECT instr_epoch FROM agent_sessions WHERE cli_id = ?`, cliID).Scan(&epochAfter); err != nil {
+			t.Fatal(err)
+		}
+		if epochAfter != epochBefore+1 {
+			t.Fatalf("%s quiet compact instr_epoch = %d, want %d", warmState, epochAfter, epochBefore+1)
+		}
+		res = e.hookIn(agent, p, cliID, "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI, ev.Prompt, ev.Model = "claude", "back on opus after quiet compact", "claude-opus-5-5"
+		})
+		if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") {
+			t.Fatalf("%s post-quiet-compact prompt on opus = %q, want OPUS-ONLY-RULE", warmState, res.Instructions)
+		}
+	}
+
+	// 6. Quiet /compact inside an outbox batch [SessionStart(compact, opus), UserPromptSubmit(opus)]
+	// increments instr_epoch on the non-last SessionStart so UserPromptSubmit re-delivers (6735.1).
+	res = e.hookIn(agent, p, "quiet-batch", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "startup", "claude-opus-5-5"
+	})
+	if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") {
+		t.Fatalf("quiet-batch startup = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+	e.exec(`UPDATE agent_sessions SET warm_state = ? WHERE cli_id = 'quiet-batch'`, warmReview)
+	quietBatch := []HookEvent{
+		hook("box", "quiet-batch", "SessionStart", func(ev *HookEvent) {
+			ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-opus-5-5"
+		}),
+		hook("box", "quiet-batch", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI, ev.Prompt, ev.Model = "claude", "after quiet batch", "claude-opus-5-5"
+		}),
+	}
+	res, err = e.s.SessionHook(e.ctx, agent, quietBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") {
+		t.Fatalf("quiet-batch [SessionStart(compact), UserPromptSubmit] = %q, want OPUS-ONLY-RULE", res.Instructions)
 	}
 }

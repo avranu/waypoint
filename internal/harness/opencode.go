@@ -76,7 +76,7 @@ func parseOpenCodeMajor(raw string) (int, bool) {
 
 const (
 	// opencodeHookSchema is bumped whenever the generated plugin contract
-	// changes. Schema 4 targets OpenCode v2.x (empirically verified against
+	// changes. Schema 5 targets OpenCode v2.x (empirically verified against
 	// opencode v2.4.2 and v2.6.7): directory plugin at
 	// ~/.config/opencode/plugins/waypoint/index.js exporting
 	// default { id: "waypoint", setup(ctx) } with async child_process.execFile,
@@ -86,9 +86,12 @@ const (
 	// child-session detection via parentID / ctx.session.get, synthetic
 	// stop-continuation tracking (preserving stop_hook_active without recording
 	// synthetic continuations as human prompts), peek-before-delete session.context,
-	// and canonical permission-bridge forwarding to `wp hook run --kind permission`.
+	// canonical permission-bridge forwarding to `wp hook run --kind permission`,
+	// and full model/effort/compaction propagation (session.created,
+	// session.model.selected, session.agent.selected, session.compaction.ended,
+	// and session.context late-bound model sync for main sessions and subagents).
 	// OpenCode 1.x is unsupported (incompatible default-export & loader contracts).
-	opencodeHookSchema = 4
+	opencodeHookSchema = 5
 	opencodeHookMarker = "waypoint-opencode-hooks"
 )
 
@@ -164,6 +167,9 @@ type opencodeWire struct {
 	HookEventName       string          `json:"hook_event_name"`
 	Source              string          `json:"source"`
 	Model               string          `json:"model"`
+	FromModel           string          `json:"from_model"`
+	ToModel             string          `json:"to_model"`
+	EffortRaw           json.RawMessage `json:"effort"`
 	Prompt              string          `json:"prompt"`
 	ToolName            string          `json:"tool_name"`
 	ToolInput           json.RawMessage `json:"tool_input"`
@@ -198,6 +204,9 @@ func (opencodeAdapter) Decode(raw []byte) (Event, error) {
 		Cwd:                 w.Cwd,
 		Source:              w.Source,
 		Model:               w.Model,
+		FromModel:           w.FromModel,
+		ToModel:             w.ToModel,
+		EffortRaw:           w.EffortRaw,
 		Prompt:              w.Prompt,
 		ToolUseID:           w.ToolUseID,
 		ToolResponse:        w.ToolResponse,
@@ -240,10 +249,13 @@ func (opencodeAdapter) EventForKind(kind string) string {
 }
 
 func (opencodeAdapter) Encode(r Reply) []byte {
-	if r.Empty() {
+	if r.Empty() && !r.ServerOK {
 		return []byte("{}\n")
 	}
 	out := map[string]any{}
+	if r.ServerOK {
+		out["serverOk"] = true
+	}
 	if r.StopTurn {
 		out["stop"] = true
 		if r.StopReason != "" {
@@ -321,6 +333,25 @@ function hasPermissionClassifier() {
   }
 }
 
+const HOOK_OK = Symbol("waypoint_hook_ok");
+const MAX_SESSIONS = 512;
+
+function boundedSet(map, key, val) {
+  map.delete(key);
+  map.set(key, val);
+  if (map.size > MAX_SESSIONS) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+function boundedAdd(set, key) {
+  set.delete(key);
+  set.add(key);
+  if (set.size > MAX_SESSIONS) {
+    set.delete(set.values().next().value);
+  }
+}
+
 const pendingSystem = new Map();
 const toolCallCache = new Map();
 const stopActive = new Set();
@@ -329,6 +360,121 @@ const sessionParents = new Map();
 const sessionAgentTypes = new Map();
 const subagentStopped = new Set();
 const sessionCwd = new Map();
+const sessionModels = new Map();
+const sessionPrevModel = new Map();
+const sessionEfforts = new Map();
+const sessionInstrState = new Map();
+const sessionPendingWork = new Map();
+const deletedSessions = new Set();
+
+function isPlaceholderModel(s) {
+  if (!s) return true;
+  const low = s.toLowerCase();
+  return low === "auto" || low === "inherit" || s.startsWith("<");
+}
+
+function hasPlaceholderModel(s) {
+  const trimmed = String(s || "").trim();
+  if (isPlaceholderModel(trimmed)) return true;
+  for (const seg of trimmed.split("/")) {
+    if (isPlaceholderModel(seg.trim())) return true;
+  }
+  return false;
+}
+
+function formatOpenCodeModel(m) {
+  if (!m) return "";
+  let out = "";
+  if (typeof m === "string") {
+    out = m.trim();
+  } else if (typeof m === "object") {
+    const id = typeof m.id === "string" ? m.id.trim() : (typeof m.modelID === "string" ? m.modelID.trim() : "");
+    if (hasPlaceholderModel(id)) return "";
+    const providerID = typeof m.providerID === "string" ? m.providerID.trim() : "";
+    out = (providerID && !id.startsWith(providerID + "/")) ? (providerID + "/" + id) : id;
+  }
+  if (hasPlaceholderModel(out)) return "";
+  return out;
+}
+
+function extractOpenCodeEffort(m) {
+  if (!m || typeof m !== "object") return undefined;
+  const v = typeof m.variant === "string" ? m.variant.trim().toLowerCase() : "";
+  if (v === "minimal" || v === "low" || v === "medium" || v === "high" || v === "xhigh" || v === "max") {
+    return { level: v };
+  }
+  return undefined;
+}
+
+function rememberSessionModel(sessionID, rawModel) {
+  if (!sessionID || deletedSessions.has(sessionID)) return "";
+  const model = formatOpenCodeModel(rawModel);
+  if (model) {
+    const old = sessionModels.get(sessionID) || "";
+    if (old && old !== model && !sessionPrevModel.has(sessionID)) {
+      boundedSet(sessionPrevModel, sessionID, old);
+    }
+    boundedSet(sessionModels, sessionID, model);
+    const eff = extractOpenCodeEffort(rawModel);
+    if (eff) boundedSet(sessionEfforts, sessionID, eff);
+    else sessionEfforts.delete(sessionID);
+  }
+  return model || sessionModels.get(sessionID) || "";
+}
+
+function syncedModel(sessionID) {
+  return sessionInstrState.get(sessionID)?.model || "";
+}
+
+function instrStateMatches(sessionID, model, agentType, isChild) {
+  const st = sessionInstrState.get(sessionID);
+  if (!st || !model || st.model !== model) return false;
+  if (isChild) return st.agentType === (agentType || "subagent");
+  return true;
+}
+
+function markInstrSynced(sessionID, model, agentType, isChild) {
+  if (!sessionID || !model || deletedSessions.has(sessionID)) return;
+  boundedSet(sessionInstrState, sessionID, {
+    model,
+    agentType: isChild ? (agentType || "subagent") : "",
+  });
+  sessionPrevModel.delete(sessionID);
+}
+
+function modelFields(sessionID) {
+  const out = {};
+  const m = sessionID ? sessionModels.get(sessionID) : "";
+  if (m) out.model = m;
+  const eff = sessionID ? sessionEfforts.get(sessionID) : undefined;
+  if (eff) out.effort = eff;
+  return out;
+}
+
+function trackSessionWork(sessionID, fn) {
+  if (!sessionID) return fn();
+  const prev = sessionPendingWork.get(sessionID) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const settled = next.catch(() => {});
+  sessionPendingWork.set(sessionID, settled);
+  settled.finally(() => {
+    if (sessionPendingWork.get(sessionID) === settled) {
+      sessionPendingWork.delete(sessionID);
+    }
+  });
+  return next;
+}
+
+async function waitSessionWork(sessionID) {
+  while (sessionID && sessionPendingWork.has(sessionID)) {
+    const p = sessionPendingWork.get(sessionID);
+    try {
+      await p;
+    } catch (_) {
+      // Ignore errors from prior background session work.
+    }
+  }
+}
 
 function resolveCwd(ctx, fallback, sessionID, rootSessionID) {
   const candidates = [
@@ -386,7 +532,11 @@ function runWaypointHook(kind, payload, timeoutMs) {
           return;
         }
         try {
-          done(JSON.parse(trimmed));
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object" && parsed.serverOk === true) {
+            Object.defineProperty(parsed, HOOK_OK, { value: true });
+          }
+          done(parsed);
         } catch (_) {
           done(failClosed());
         }
@@ -402,47 +552,52 @@ function runWaypointHook(kind, payload, timeoutMs) {
 }
 
 function queueSystemContext(sessionID, text) {
-  if (!sessionID || !text) return;
+  if (!sessionID || !text || deletedSessions.has(sessionID)) return;
   const prev = pendingSystem.get(sessionID);
-  pendingSystem.set(sessionID, prev ? prev + "\n\n" + text : text);
+  boundedSet(pendingSystem, sessionID, prev ? prev + "\n\n" + text : text);
 }
 
-async function fetchSessionParent(ctx, sessionID) {
+async function fetchSessionParent(ctx, sessionID, allowDeleted = false) {
   if (!sessionID) return "";
   if (sessionParents.has(sessionID)) return sessionParents.get(sessionID) || "";
+  if (!allowDeleted && deletedSessions.has(sessionID)) return "";
   if (typeof ctx?.session?.get !== "function") return "";
   try {
     const info = await ctx.session.get({ sessionID });
-    if (info && typeof info === "object") {
+    if (!info || typeof info !== "object") return "";
+    const parentID = typeof info.parentID === "string" ? info.parentID.trim() : "";
+    if (!deletedSessions.has(sessionID)) {
       const dir = info.location?.directory;
       if (typeof dir === "string" && dir.trim() !== "") {
-        sessionCwd.set(sessionID, dir);
+        boundedSet(sessionCwd, sessionID, dir);
       }
       if (typeof info.agent === "string" && info.agent.trim() !== "") {
-        sessionAgentTypes.set(sessionID, info.agent.trim());
+        boundedSet(sessionAgentTypes, sessionID, info.agent.trim());
       }
-      const parentID = typeof info.parentID === "string" ? info.parentID.trim() : "";
-      sessionParents.set(sessionID, parentID);
-      return parentID;
+      if (info.model) {
+        rememberSessionModel(sessionID, info.model);
+      }
+      boundedSet(sessionParents, sessionID, parentID);
     }
+    return parentID;
   } catch (_) {
     // Do not cache transient lookup failures.
   }
   return "";
 }
 
-async function resolveSessionIdentity(ctx, sessionID) {
+async function resolveSessionIdentity(ctx, sessionID, allowDeleted = false) {
   if (!sessionID) {
     return { rootSessionID: "", isChild: false, agentType: "" };
   }
-  const firstParent = await fetchSessionParent(ctx, sessionID);
+  const firstParent = await fetchSessionParent(ctx, sessionID, allowDeleted);
   if (!firstParent) {
     return { rootSessionID: sessionID, isChild: false, agentType: "" };
   }
   let cur = firstParent;
   const seen = new Set([sessionID, cur]);
   for (let depth = 0; depth < 16; depth++) {
-    const next = await fetchSessionParent(ctx, cur);
+    const next = await fetchSessionParent(ctx, cur, allowDeleted);
     if (!next || seen.has(next)) break;
     seen.add(next);
     cur = next;
@@ -480,36 +635,47 @@ async function continueSession(ctx, sessionID, reason) {
 }
 
 async function handleStop(ctx, sessionID, cwd) {
-  if (!sessionID) return;
-  const id = await resolveSessionIdentity(ctx, sessionID);
-  if (id.isChild) {
-    if (!subagentStopped.has(sessionID)) {
-      subagentStopped.add(sessionID);
-      await runWaypointHook("event", {
-        session_id: id.rootSessionID,
-        cwd: resolveCwd(ctx, cwd, sessionID, id.rootSessionID),
-        hook_event_name: "SubagentStop",
-        ...agentFields(id, sessionID),
-      }, 5000);
+  if (!sessionID || deletedSessions.has(sessionID)) return;
+  let continueReason = "";
+  await trackSessionWork(sessionID, async () => {
+    if (deletedSessions.has(sessionID)) return;
+    const id = await resolveSessionIdentity(ctx, sessionID);
+    if (deletedSessions.has(sessionID)) return;
+    if (id.isChild) {
+      if (!subagentStopped.has(sessionID)) {
+        boundedAdd(subagentStopped, sessionID);
+        await runWaypointHook("event", {
+          session_id: id.rootSessionID,
+          cwd: resolveCwd(ctx, cwd, sessionID, id.rootSessionID),
+          hook_event_name: "SubagentStop",
+          ...modelFields(sessionID),
+          ...agentFields(id, sessionID),
+        }, 5000);
+      }
+      return;
     }
-    return;
-  }
-  const rep = await runWaypointHook("stop", {
-    session_id: sessionID,
-    cwd: resolveCwd(ctx, cwd, sessionID, sessionID),
-    hook_event_name: "Stop",
-    stop_hook_active: stopActive.has(sessionID),
-  }, 20000);
-  if (rep.decision === "continue" && rep.reason) {
-    stopActive.add(sessionID);
-    pendingStopReason.set(sessionID, rep.reason);
-    if (rep.systemMessage) {
-      queueSystemContext(sessionID, rep.systemMessage);
+    const rep = await runWaypointHook("stop", {
+      session_id: sessionID,
+      cwd: resolveCwd(ctx, cwd, sessionID, sessionID),
+      hook_event_name: "Stop",
+      stop_hook_active: stopActive.has(sessionID),
+      ...modelFields(sessionID),
+    }, 20000);
+    if (deletedSessions.has(sessionID)) return;
+    if (rep.decision === "continue" && rep.reason) {
+      boundedAdd(stopActive, sessionID);
+      boundedSet(pendingStopReason, sessionID, rep.reason);
+      if (rep.systemMessage) {
+        queueSystemContext(sessionID, rep.systemMessage);
+      }
+      continueReason = rep.reason;
+    } else {
+      stopActive.delete(sessionID);
+      pendingStopReason.delete(sessionID);
     }
-    await continueSession(ctx, sessionID, rep.reason);
-  } else {
-    stopActive.delete(sessionID);
-    pendingStopReason.delete(sessionID);
+  });
+  if (continueReason && !deletedSessions.has(sessionID)) {
+    await continueSession(ctx, sessionID, continueReason);
   }
 }
 
@@ -520,38 +686,79 @@ async function handleSessionEvent(ctx, event) {
   if (!sessionID) return;
   const dir = data.location?.directory || event.location?.directory || "";
   if (event.type === "session.created") {
-    if (typeof dir === "string" && dir.trim() !== "") {
-      sessionCwd.set(sessionID, dir);
-    }
-    if (typeof data.agent === "string" && data.agent.trim() !== "") {
-      sessionAgentTypes.set(sessionID, data.agent.trim());
-    }
-    if (Object.prototype.hasOwnProperty.call(data, "parentID") && (data.parentID === null || typeof data.parentID === "string")) {
-      const parentID = typeof data.parentID === "string" ? data.parentID.trim() : "";
-      sessionParents.set(sessionID, parentID);
-    }
-    const id = await resolveSessionIdentity(ctx, sessionID);
-    if (id.isChild) {
-      subagentStopped.delete(sessionID);
+    deletedSessions.delete(sessionID);
+    await trackSessionWork(sessionID, async () => {
+      if (deletedSessions.has(sessionID)) return;
+      if (typeof dir === "string" && dir.trim() !== "") {
+        boundedSet(sessionCwd, sessionID, dir);
+      }
+      if (typeof data.agent === "string" && data.agent.trim() !== "") {
+        boundedSet(sessionAgentTypes, sessionID, data.agent.trim());
+      }
+      rememberSessionModel(sessionID, data.model);
+      if (Object.prototype.hasOwnProperty.call(data, "parentID") && (data.parentID === null || typeof data.parentID === "string")) {
+        const parentID = typeof data.parentID === "string" ? data.parentID.trim() : "";
+        boundedSet(sessionParents, sessionID, parentID);
+      }
+      const id = await resolveSessionIdentity(ctx, sessionID);
+      if (deletedSessions.has(sessionID)) return;
+      const model = sessionModels.get(sessionID) || "";
+      if (id.isChild) {
+        subagentStopped.delete(sessionID);
+        const rep = await runWaypointHook("event", {
+          session_id: id.rootSessionID,
+          cwd: resolveCwd(ctx, dir, sessionID, id.rootSessionID),
+          hook_event_name: "SubagentStart",
+          ...modelFields(sessionID),
+          ...agentFields(id, sessionID),
+        }, 10000);
+        if (deletedSessions.has(sessionID)) return;
+        if (model && rep[HOOK_OK]) markInstrSynced(sessionID, model, id.agentType, true);
+        if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
+        return;
+      }
       const rep = await runWaypointHook("event", {
-        session_id: id.rootSessionID,
-        cwd: resolveCwd(ctx, dir, sessionID, id.rootSessionID),
-        hook_event_name: "SubagentStart",
-        ...agentFields(id, sessionID),
+        session_id: sessionID,
+        cwd: resolveCwd(ctx, dir, sessionID, sessionID),
+        hook_event_name: "SessionStart",
+        ...modelFields(sessionID),
       }, 10000);
+      if (deletedSessions.has(sessionID)) return;
+      if (model && rep[HOOK_OK]) markInstrSynced(sessionID, model, "", false);
       if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
-      return;
+    });
+  } else if (event.type === "session.model.selected") {
+    rememberSessionModel(sessionID, data.model);
+  } else if (event.type === "session.agent.selected") {
+    if (!deletedSessions.has(sessionID) && typeof data.agent === "string" && data.agent.trim() !== "") {
+      boundedSet(sessionAgentTypes, sessionID, data.agent.trim());
     }
-    const rep = await runWaypointHook("event", {
-      session_id: sessionID,
-      cwd: resolveCwd(ctx, dir, sessionID, sessionID),
-      hook_event_name: "SessionStart",
-    }, 10000);
-    if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
+  } else if (event.type === "session.compaction.ended") {
+    await trackSessionWork(sessionID, async () => {
+      if (deletedSessions.has(sessionID)) return;
+      rememberSessionModel(sessionID, data.model);
+      const id = await resolveSessionIdentity(ctx, sessionID);
+      if (deletedSessions.has(sessionID) || id.isChild) return;
+      const model = sessionModels.get(sessionID) || "";
+      const rep = await runWaypointHook("event", {
+        session_id: sessionID,
+        cwd: resolveCwd(ctx, dir, sessionID, sessionID),
+        hook_event_name: "SessionStart",
+        source: "compact",
+        ...modelFields(sessionID),
+      }, 10000);
+      if (deletedSessions.has(sessionID)) return;
+      if (model && rep[HOOK_OK]) markInstrSynced(sessionID, model, "", false);
+      else sessionInstrState.delete(sessionID);
+      if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
+    });
   } else if (event.type === "session.deleted") {
-    const id = await resolveSessionIdentity(ctx, sessionID);
+    boundedAdd(deletedSessions, sessionID);
+    await waitSessionWork(sessionID);
+    const id = await resolveSessionIdentity(ctx, sessionID, true);
     const cwd = resolveCwd(ctx, dir, sessionID, id.rootSessionID);
     const alreadyStopped = subagentStopped.has(sessionID);
+    const mf = modelFields(sessionID);
     pendingSystem.delete(sessionID);
     stopActive.delete(sessionID);
     pendingStopReason.delete(sessionID);
@@ -559,12 +766,18 @@ async function handleSessionEvent(ctx, event) {
     sessionParents.delete(sessionID);
     sessionAgentTypes.delete(sessionID);
     sessionCwd.delete(sessionID);
+    sessionModels.delete(sessionID);
+    sessionPrevModel.delete(sessionID);
+    sessionEfforts.delete(sessionID);
+    sessionInstrState.delete(sessionID);
+    sessionPendingWork.delete(sessionID);
     if (id.isChild) {
       if (!alreadyStopped) {
         await runWaypointHook("event", {
           session_id: id.rootSessionID,
           cwd,
           hook_event_name: "SubagentStop",
+          ...mf,
           ...agentFields(id, sessionID),
         }, 2000);
       }
@@ -574,6 +787,7 @@ async function handleSessionEvent(ctx, event) {
       session_id: sessionID,
       cwd,
       hook_event_name: "SessionEnd",
+      ...mf,
     }, 2000);
   }
 }
@@ -598,57 +812,120 @@ export default {
     if (typeof ctx?.session?.hook === "function") {
       track(await ctx.session.hook("prompt", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
-        if (!sessionID) return;
-        const id = await resolveSessionIdentity(ctx, sessionID);
-        if (id.isChild) {
-          // A child session's prompt is model-written (subagent task/resume),
-          // never a human UserPromptSubmit. If this child was previously idle,
-          // emit SubagentStart for the resumed turn so SubagentStart/Stop stay balanced.
-          if (subagentStopped.delete(sessionID)) {
-            const rep = await runWaypointHook("event", {
-              session_id: id.rootSessionID,
-              cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
-              hook_event_name: "SubagentStart",
-              ...agentFields(id, sessionID),
-            }, 10000);
-            if (rep.additionalContext) {
-              queueSystemContext(sessionID, rep.additionalContext);
+        if (!sessionID || deletedSessions.has(sessionID)) return;
+        await trackSessionWork(sessionID, async () => {
+          if (deletedSessions.has(sessionID)) return;
+          const prevModel = syncedModel(sessionID) || sessionPrevModel.get(sessionID) || sessionModels.get(sessionID) || "";
+          if (ev?.model) rememberSessionModel(sessionID, ev.model);
+          const id = await resolveSessionIdentity(ctx, sessionID);
+          if (deletedSessions.has(sessionID)) return;
+          if (id.isChild) {
+            // A child session's prompt is model-written (subagent task/resume),
+            // never a human UserPromptSubmit. If this child was previously idle,
+            // emit SubagentStart for the resumed turn so SubagentStart/Stop stay balanced.
+            if (subagentStopped.delete(sessionID)) {
+              const model = sessionModels.get(sessionID) || "";
+              const rep = await runWaypointHook("event", {
+                session_id: id.rootSessionID,
+                cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
+                hook_event_name: "SubagentStart",
+                ...modelFields(sessionID),
+                ...agentFields(id, sessionID),
+              }, 10000);
+              if (deletedSessions.has(sessionID)) return;
+              if (model && rep[HOOK_OK]) markInstrSynced(sessionID, model, id.agentType, true);
+              if (rep.additionalContext) {
+                queueSystemContext(sessionID, rep.additionalContext);
+              }
             }
+            return;
           }
-          return;
-        }
-        const prompt = typeof ev?.prompt?.text === "string"
-          ? ev.prompt.text
-          : (typeof ev?.prompt === "string" ? ev.prompt : "");
-        if (
-          ev?.metadata?.source === "waypoint" ||
-          (pendingStopReason.has(sessionID) && pendingStopReason.get(sessionID) === prompt)
-        ) {
-          // Our own Stop continuation coming back: keep stop_hook_active so
-          // the next Stop does not loop, and do not fire UserPromptSubmit
-          // (which would record Waypoint's synthetic continuation as a human prompt).
+          const prompt = typeof ev?.prompt?.text === "string"
+            ? ev.prompt.text
+            : (typeof ev?.prompt === "string" ? ev.prompt : "");
+          if (
+            ev?.metadata?.source === "waypoint" ||
+            (pendingStopReason.has(sessionID) && pendingStopReason.get(sessionID) === prompt)
+          ) {
+            // Our own Stop continuation coming back: keep stop_hook_active so
+            // the next Stop does not loop, and do not fire UserPromptSubmit
+            // (which would record Waypoint's synthetic continuation as a human prompt).
+            pendingStopReason.delete(sessionID);
+            return;
+          }
+          stopActive.delete(sessionID);
           pendingStopReason.delete(sessionID);
-          return;
-        }
-        stopActive.delete(sessionID);
-        pendingStopReason.delete(sessionID);
-        const rep = await runWaypointHook("event", {
-          session_id: sessionID,
-          cwd: resolveCwd(ctx, "", sessionID, sessionID),
-          hook_event_name: "UserPromptSubmit",
-          prompt,
-        }, 300000);
-        if (rep.stop) {
-          throw new Error(rep.stopReason || "Stopped by Waypoint");
-        }
-        if (rep.additionalContext) {
-          queueSystemContext(sessionID, rep.additionalContext);
-        }
+          const model = sessionModels.get(sessionID) || "";
+          const switchFields = (prevModel && model && prevModel !== model) ? { from_model: prevModel } : {};
+          const rep = await runWaypointHook("event", {
+            session_id: sessionID,
+            cwd: resolveCwd(ctx, "", sessionID, sessionID),
+            hook_event_name: "UserPromptSubmit",
+            prompt,
+            ...switchFields,
+            ...modelFields(sessionID),
+          }, 300000);
+          if (rep.stop) {
+            throw new Error(rep.stopReason || "Stopped by Waypoint");
+          }
+          if (deletedSessions.has(sessionID)) return;
+          if (model && rep[HOOK_OK]) markInstrSynced(sessionID, model, "", false);
+          if (rep.additionalContext) {
+            queueSystemContext(sessionID, rep.additionalContext);
+          }
+        });
       }));
 
       track(await ctx.session.hook("context", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
-        if (!sessionID) return;
+        if (!sessionID || deletedSessions.has(sessionID)) return;
+        let contextStopReason = "";
+        await trackSessionWork(sessionID, async () => {
+          if (deletedSessions.has(sessionID)) return;
+          const evAgent = typeof ev?.agent === "string"
+            ? ev.agent.trim()
+            : (typeof ev?.agent?.name === "string" ? ev.agent.name.trim() : "");
+          if (evAgent) {
+            boundedSet(sessionAgentTypes, sessionID, evAgent);
+          }
+          const prevModel = syncedModel(sessionID) || sessionPrevModel.get(sessionID) || sessionModels.get(sessionID) || "";
+          if (ev?.model) rememberSessionModel(sessionID, ev.model);
+          const ctxModel = formatOpenCodeModel(ev?.model) || sessionModels.get(sessionID) || "";
+          if (!ctxModel) return;
+          const id = await resolveSessionIdentity(ctx, sessionID);
+          if (deletedSessions.has(sessionID)) return;
+          if (instrStateMatches(sessionID, ctxModel, id.agentType, id.isChild)) return;
+          const cwd = resolveCwd(ctx, "", sessionID, id.rootSessionID);
+          const rep = id.isChild
+            ? await runWaypointHook("event", {
+                session_id: id.rootSessionID,
+                cwd,
+                hook_event_name: "SubagentStart",
+                source: "context",
+                ...modelFields(sessionID),
+                ...agentFields(id, sessionID),
+              }, 10000)
+            : await runWaypointHook("event", {
+                session_id: sessionID,
+                cwd,
+                hook_event_name: "PostModelSwitch",
+                source: "context",
+                from_model: prevModel,
+                to_model: ctxModel,
+                ...modelFields(sessionID),
+              }, 10000);
+          if (deletedSessions.has(sessionID)) return;
+          if (rep.stop) {
+            contextStopReason = String(rep.stopReason || "Stopped by Waypoint");
+            return;
+          }
+          if (rep[HOOK_OK]) markInstrSynced(sessionID, ctxModel, id.agentType, id.isChild);
+          if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
+        });
+        if (contextStopReason) {
+          throw new Error(contextStopReason);
+        }
+        if (deletedSessions.has(sessionID)) return;
         const ctxText = pendingSystem.get(sessionID);
         if (!ctxText) return;
         if (!Array.isArray(ev?.system)) return;
@@ -681,8 +958,8 @@ export default {
           throw new Error(rep.reason || "Blocked by Waypoint hook");
         }
         const callID = String(ev?.id || "");
-        if (callID) {
-          toolCallCache.set(callID, {
+        if (callID && !deletedSessions.has(sessionID)) {
+          boundedSet(toolCallCache, callID, {
             tool: String(ev?.tool || ""),
             input: ev?.input ?? {},
             cwd: resolvedCwd,
@@ -692,9 +969,6 @@ export default {
             agentID: sessionID,
             agentType: id.agentType || "subagent",
           });
-          if (toolCallCache.size > 512) {
-            toolCallCache.delete(toolCallCache.keys().next().value);
-          }
         }
       }));
 
@@ -800,7 +1074,15 @@ export default {
 
     let disposed = false;
     if (typeof ctx?.event?.subscribe === "function") {
-      const sub = await ctx.event.subscribe({ types: ["session.created", "session.deleted"] });
+      const sub = await ctx.event.subscribe({
+        types: [
+          "session.created",
+          "session.deleted",
+          "session.model.selected",
+          "session.agent.selected",
+          "session.compaction.ended",
+        ],
+      });
       if (sub && typeof sub[Symbol.asyncIterator] === "function") {
         (async () => {
           try {

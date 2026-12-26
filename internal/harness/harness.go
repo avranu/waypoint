@@ -209,6 +209,13 @@ type Reply struct {
 	SystemMessage string // banner/note shown to the user
 	StopTurn      bool   // stop the turn before calling the model (/wp, quota guard)
 	StopReason    string // message shown to the user when StopTurn is true
+	// ServerOK is true when the hook settled without a transient server failure
+	// (either the Waypoint server answered, or the hook intentionally skipped
+	// server reporting because the machine is logged out or running an
+	// unreported runner job). Encoded for OpenCode so the plugin distinguishes
+	// settled empty replies from server outages/timeouts without re-running
+	// per-turn context hooks indefinitely.
+	ServerOK bool
 }
 
 // Empty reports whether Reply carries no directive or output.
