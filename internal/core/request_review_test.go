@@ -1298,26 +1298,33 @@ func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T
 	}
 	r.s.Wait()
 
-	// WaitingOnYou: only the appropriate request is in primary Requests / Total;
-	// concerns and misdirected requests are held in FlaggedRequests.
+	// WaitingOnYou: appropriate requests and ended-session flagged requests stay
+	// in primary Requests / Total (no live agent can revise ended-session ones,
+	// audit #6700.3); live-session flagged requests are held in FlaggedRequests.
 	w, err := r.s.WaitingOnYou(r.ctx, r.ana)
 	if err != nil {
 		t.Fatalf("WaitingOnYou: %v", err)
 	}
-	if len(w.Requests) != 1 || w.Requests[0].ID != reqAppropriate.ID || w.Total != 1 {
-		t.Fatalf("primary WaitingOnYou = len(%d) total=%d, want only reqAppropriate", len(w.Requests), w.Total)
+	if len(w.Requests) != 2 || w.Total != 2 {
+		t.Fatalf("primary WaitingOnYou = len(%d) total=%d, want 2 (reqAppropriate + ended-session reqMisdirected)", len(w.Requests), w.Total)
 	}
-	if len(w.FlaggedRequests) != 3 || w.FlaggedCount != 3 {
-		t.Fatalf("FlaggedRequests = %d (count=%d), want 3", len(w.FlaggedRequests), w.FlaggedCount)
+	wantPrimary := map[int64]bool{reqAppropriate.ID: true, reqMisdirected.ID: true}
+	for _, req := range w.Requests {
+		if !wantPrimary[req.ID] {
+			t.Fatalf("unexpected request %d in primary WaitingOnYou", req.ID)
+		}
+	}
+	if len(w.FlaggedRequests) != 2 || w.FlaggedCount != 2 {
+		t.Fatalf("FlaggedRequests = %d (count=%d), want 2 (live-session reqConcerns + reqPassive)", len(w.FlaggedRequests), w.FlaggedCount)
 	}
 
 	// ListRequests review filters work accurately while unfiltered remains backward-compatible.
 	clearPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "clear"})
-	if err != nil || len(clearPage.Requests) != 1 || clearPage.Requests[0].ID != reqAppropriate.ID {
+	if err != nil || len(clearPage.Requests) != 2 {
 		t.Fatalf("ListRequests(review=clear) = %+v, err=%v", clearPage, err)
 	}
 	flaggedPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "flagged"})
-	if err != nil || len(flaggedPage.Requests) != 3 {
+	if err != nil || len(flaggedPage.Requests) != 2 {
 		t.Fatalf("ListRequests(review=flagged) = %+v, err=%v", flaggedPage, err)
 	}
 	allOpen, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen})
@@ -1420,8 +1427,8 @@ func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T
 	if err != nil {
 		t.Fatalf("WaitingOnYou after re-run: %v", err)
 	}
-	if len(w2.Requests) != 2 || w2.Total != 2 || w2.FlaggedCount != 1 {
-		t.Fatalf("after concerns->appropriate re-run: requests=%d total=%d flagged=%d, want 2/2/1",
+	if len(w2.Requests) != 3 || w2.Total != 3 || w2.FlaggedCount != 0 {
+		t.Fatalf("after concerns->appropriate re-run: requests=%d total=%d flagged=%d, want 3/3/0",
 			len(w2.Requests), w2.Total, w2.FlaggedCount)
 	}
 	var passiveStateAfterClear string
@@ -1770,9 +1777,9 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 	otherProj := r.project(r.ana, "OtherBusy", "kanban")
 	nowMS := r.s.nowMS()
 	for i := 1; i <= 55; i++ {
-		res, err := r.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, kind, title, state, payload, created_at, updated_at)
-			VALUES (?, ?, ?, 'command', ?, 'open', '{}', ?, ?)`,
-			otherProj.ID, i, r.ana.ID(), "other "+itoa64(int64(i)), nowMS+int64(i), nowMS+int64(i))
+		res, err := r.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, session_id, kind, title, state, payload, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'command', ?, 'open', '{}', ?, ?)`,
+			otherProj.ID, i, r.ana.ID(), r.session, "other "+itoa64(int64(i)), nowMS+int64(i), nowMS+int64(i))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1792,5 +1799,454 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 	}
 	if len(wProj.FlaggedRequests) != 1 || wProj.FlaggedRequests[0].ID != reqSecret.ID || wProj.FlaggedCount != 1 {
 		t.Fatalf("waitingOnYou(%s) lost older flagged request behind 55 other-project rows: len=%d count=%d", r.p.Key, len(wProj.FlaggedRequests), wProj.FlaggedCount)
+	}
+}
+
+// Audit #6700.1 regression: a project-scoped runner job (even when owned by an
+// admin) must not leak cross-project issues, PR metadata, or private repo tools
+// via request adversarial review.
+func TestRequestReviewScopedRunnerJobCannotReadCrossProject(t *testing.T) {
+	r := newReqEnv(t)
+	pubProj := r.project(r.admin, "PublicScope", "kanban")
+	privProj := r.project(r.admin, "PrivateScope", "kanban")
+
+	pubIss, err := r.s.CreateIssue(r.ctx, r.admin, IssueInput{
+		Project:     pubProj.Key,
+		Title:       "PUB_ISSUE_TITLE",
+		Description: "PUB_ISSUE_DESC",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	privIss, err := r.s.CreateIssue(r.ctx, r.admin, IssueInput{
+		Project:     privProj.Key,
+		Title:       "PRIV_SECRET_TITLE",
+		Description: "PRIV_SECRET_DESCRIPTION_XYZ",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.AddComment(r.ctx, r.admin, privIss.Key, "PRIV_SECRET_COMMENT_XYZ"); err != nil {
+		t.Fatal(err)
+	}
+
+	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'fg-scope', 'https://git.example', 1000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _ := forgeRes.LastInsertId()
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'org/pub', 1000), (?, ?, 'org/priv', 1000)`,
+		pubProj.ID, fid, privProj.ID, fid); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := r.s.nowMS()
+	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at) VALUES
+		(?, 'org/priv', 1, 'PRIV_SECRET_PR_TITLE', 'admin', 'https://git.example/org/priv/pulls/1', 'main', 'feat/priv-secret', 'shapriv', 'open', ?, ?)`,
+		fid, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Forges = &fakeBranchForge{
+		defaultBranch: "main",
+		branches:      map[string]string{"feat/priv-secret": "shapriv", "main": "shamain"},
+		files: map[string]map[string]string{
+			"shapriv": {"secret.txt": "TOP_SECRET_REPO_FILE\n"},
+			"shamain": {"README.md": "readme\n"},
+		},
+	}
+
+	// Create a runner job scoped strictly to pubProj and a session bound to it.
+	jobRes, err := r.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, created_by, project_id, kind, title, state, input, timeout, created_at)
+		VALUES (?, ?, ?, 'agent', 'scoped pub job', 'running', '{}', 600, ?)`,
+		r.admin.ID(), r.admin.ID(), pubProj.ID, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := jobRes.LastInsertId()
+	sessRes, err := r.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, project_id, cli, cli_id, machine, repo, branch, state, runner_job, started_at, last_seen_at)
+		VALUES (?, ?, 'claude', 'scoped-cli-1', 'box', '', '', 'active', ?, ?, ?)`,
+		r.admin.ID(), pubProj.ID, jobID, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobSessID, _ := sessRes.LastInsertId()
+
+	var mu sync.Mutex
+	var calls []capturedGatewayCall
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, body capturedGatewayCall) {
+		mu.Lock()
+		calls = append(calls, body)
+		mu.Unlock()
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictAppropriate,
+			Summary: "ok",
+		})
+	})
+
+	scopedActor := &Actor{
+		User:      r.admin.User,
+		RunnerJob: jobID,
+		Scope:     map[int64]int{pubProj.ID: RoleEditor},
+		Agent:     "anthropic/claude-code",
+		Session:   jobSessID,
+	}
+	req, _, err := r.s.CreateRequest(r.ctx, scopedActor, RequestInput{
+		Project: pubProj.Key,
+		Kind:    RequestQuestion,
+		Title:   "Check " + pubIss.Key + " vs " + privIss.Key + " and org/priv#1",
+		Body:    "Should we inspect " + privIss.Key + " and org/priv#1 while working on " + pubIss.Key + "?",
+		Questions: []Question{{
+			Question: "Clarify scope between " + pubIss.Key + " and " + privIss.Key + "?",
+			Choices:  []Choice{{Label: "Stay in pub"}, {Label: "Stop"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest(scopedActor): %v", err)
+	}
+	r.s.Wait()
+
+	mu.Lock()
+	if len(calls) != 1 {
+		mu.Unlock()
+		t.Fatalf("gateway calls = %d, want 1", len(calls))
+	}
+	userMsg := calls[0].Messages[len(calls[0].Messages)-1].Content
+	toolsCount := len(calls[0].Tools)
+	mu.Unlock()
+
+	if !strings.Contains(userMsg, "PUB_ISSUE_DESC") {
+		t.Errorf("expected allowed project issue PUB_ISSUE_DESC in prompt:\n%s", userMsg)
+	}
+	for _, secret := range []string{"PRIV_SECRET_TITLE", "PRIV_SECRET_DESCRIPTION_XYZ", "PRIV_SECRET_COMMENT_XYZ", "PRIV_SECRET_PR_TITLE", "feat/priv-secret", "org/priv @"} {
+		if strings.Contains(userMsg, secret) {
+			t.Errorf("scoped runner job review prompt leaked cross-project secret %q:\n%s", secret, userMsg)
+		}
+	}
+	if toolsCount != 0 {
+		t.Errorf("expected no repo tools attached for out-of-scope org/priv, got %d tools", toolsCount)
+	}
+	gotReq, err := r.s.GetRequest(r.ctx, scopedActor, req.Ref, 0)
+	if err != nil {
+		t.Fatalf("GetRequest(scopedActor): %v", err)
+	}
+	if gotReq.AdversarialReview == nil || gotReq.AdversarialReview.Status != RequestReviewDone {
+		t.Fatalf("expected completed review on scoped request, got %+v", gotReq.AdversarialReview)
+	}
+
+	// Also verify sessionless scoped actor (no Session header) fails closed for PRIV.
+	sessionlessScoped := &Actor{
+		User:      r.admin.User,
+		RunnerJob: jobID,
+		Scope:     map[int64]int{pubProj.ID: RoleEditor},
+		Agent:     "anthropic/claude-code",
+	}
+	req2, _, err := r.s.CreateRequest(r.ctx, sessionlessScoped, RequestInput{
+		Project: pubProj.Key,
+		Kind:    RequestQuestion,
+		Title:   "Sessionless scoped check " + privIss.Key + " org/priv#1",
+		Body:    "Mentions " + privIss.Key + " and org/priv#1.",
+		Questions: []Question{{
+			Question: "Proceed?",
+			Choices:  []Choice{{Label: "Yes"}, {Label: "No"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest(sessionlessScoped): %v", err)
+	}
+	r.s.Wait()
+	loaded2, err := r.s.loadRequestForReview(r.ctx, req2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in2 := r.s.buildRequestReviewInput(r.ctx, loaded2)
+	if len(in2.ReferencedIssues) != 0 || len(in2.PullRequests) != 0 {
+		t.Fatalf("sessionless scoped actor leaked cross-project context: issues=%+v prs=%+v", in2.ReferencedIssues, in2.PullRequests)
+	}
+	if tc2 := r.s.requestReviewTools(r.ctx, loaded2, &in2); tc2 != nil {
+		t.Fatalf("sessionless scoped actor attached tools for out-of-scope repo: %+v", tc2)
+	}
+}
+
+// Audit #6700.2 regression: loadRequestReviewPRs and requestReviewTools must
+// never load metadata or read branches from unapproved outside PRs (outside=1),
+// enforcing WP-281 across all four PR-resolution paths.
+func TestRequestReviewSkipsUnapprovedOutsidePRs(t *testing.T) {
+	r := newReqEnv(t)
+	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'fg-outside', 'https://git.example', 1000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _ := forgeRes.LastInsertId()
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 1000)`, r.p.ID, fid); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := r.s.nowMS()
+	outURL := "https://git.example/acme/app/pulls/77"
+	prRes, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, outside, created_at, updated_at)
+		VALUES (?, 'acme/app', 77, 'UNAPPROVED_OUTSIDE_PR_TITLE', 'stranger', ?, 'main', 'outside-branch', 'shaout77', 'open', 1, ?, ?)`,
+		fid, outURL, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outPRID, _ := prRes.LastInsertId()
+
+	iss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Linked to outside PR"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		VALUES (?, 'forgejo', 'pull', ?, 'acme/app', 77, 'UNAPPROVED_OUTSIDE_PR_TITLE', 'open', ?)`,
+		iss.ID, outURL, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	bRes, err := r.s.db.W.Exec(`INSERT INTO babysits(pr_id, owner_id, state, round, rounds, created_at, updated_at) VALUES (?, ?, ?, 1, '[]', ?, ?)`,
+		outPRID, r.ana.ID(), BabysitNeedsPerson, nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid, _ := bRes.LastInsertId()
+
+	r.s.Forges = &fakeBranchForge{
+		defaultBranch: "main",
+		branches:      map[string]string{"outside-branch": "shaout77", "main": "shamain"},
+		files: map[string]map[string]string{
+			"shaout77": {"evil.txt": "PROMPT_INJECTION_FROM_OUTSIDE_PR\n"},
+			"shamain":  {"README.md": "clean main\n"},
+		},
+	}
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{Verdict: RequestVerdictAppropriate, Summary: "ok"})
+	})
+
+	// 1. Mention + external_links + session branch all pointing at outside=1 PR.
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'acme/app', branch = 'outside-branch' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	req := r.ask(RequestInput{
+		Project: r.p.Key,
+		Issue:   iss.Key,
+		Kind:    RequestQuestion,
+		Title:   "Check acme/app#77 for " + iss.Key,
+		Body:    "Should we merge acme/app#77?",
+		Questions: []Question{{
+			Question: "Merge acme/app#77?",
+			Choices:  []Choice{{Label: "Yes"}, {Label: "No"}},
+		}},
+	})
+	r.s.Wait()
+	loaded, err := r.s.loadRequestForReview(r.ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := r.s.buildRequestReviewInput(r.ctx, loaded)
+	if len(in.PullRequests) != 0 {
+		t.Fatalf("expected outside=1 PR to be excluded from PullRequests, got %+v", in.PullRequests)
+	}
+	tc := r.s.requestReviewTools(r.ctx, loaded, &in)
+	if tc != nil && in.InspectedRef == "outside-branch" {
+		t.Fatalf("requestReviewTools pinned to unapproved outside-branch (ref=%q)", in.InspectedRef)
+	}
+	if tc != nil {
+		if out := tc.exec(r.ctx, "read_file", json.RawMessage(`{"path":"evil.txt"}`)); strings.Contains(out, "PROMPT_INJECTION_FROM_OUTSIDE_PR") {
+			t.Fatalf("requestReviewTools read file from unapproved outside-branch: %q", out)
+		}
+	}
+
+	// 2. Babysit-park request pointing at outside=1 PR.
+	parkReq, _, err := r.s.CreateRequest(r.ctx, &Actor{User: r.ana.User, Agent: "waypoint/babysit"}, RequestInput{
+		Project:   r.p.Key,
+		Kind:      RequestQuestion,
+		Title:     "acme/app#77: Outside park check",
+		Body:      "Outside PR park test",
+		Questions: []Question{{Question: "Proceed?"}},
+		ToolUseID: parkRequestKey + itoa64(bid) + ":1",
+		Followup:  "never",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+	loadedPark, err := r.s.loadRequestForReview(r.ctx, parkReq.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inPark := r.s.buildRequestReviewInput(r.ctx, loadedPark)
+	if len(inPark.PullRequests) != 0 {
+		t.Fatalf("expected outside=1 babysit-park PR to be excluded, got %+v", inPark.PullRequests)
+	}
+	if tcPark := r.s.requestReviewTools(r.ctx, loadedPark, &inPark); tcPark != nil {
+		t.Fatalf("expected no repo tools for outside=1 babysit-park PR, got ref=%q", inPark.InspectedRef)
+	}
+}
+
+// Audit #6700.3 regression: flagged sessionless (babysit-park) and ended-session
+// requests have no active agent to bounce to, so they must NOT be hidden from
+// WaitingOnYou.Requests/Total or have their NotifyRequest notification marked
+// read. Also, when a live asking session holding a flagged request later ends,
+// the request automatically surfaces back into the primary human inbox.
+func TestRequestReviewDoesNotHideSessionlessOrEndedFlaggedRequests(t *testing.T) {
+	r := newReqEnv(t)
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictConcerns,
+			Summary: "Needs human verification.",
+			Findings: []requestreview.Finding{{
+				Severity: requestreview.SeverityHigh,
+				Category: requestreview.CategoryCompleteness,
+				Title:    "Missing checksum proof",
+				Detail:   "Confirm checksum before merging.",
+			}},
+		})
+	})
+
+	// 1. Babysit-park request (session_id IS NULL) flagged as concerns.
+	parkReq, _, err := r.s.CreateRequest(r.ctx, &Actor{User: r.ana.User, Agent: "waypoint/babysit"}, RequestInput{
+		Project:   r.p.Key,
+		Kind:      RequestQuestion,
+		Title:     "acme/infra#174: Verify rclone checksums",
+		Body:      "acme/infra#174 (\"Bump rclone to 1.73.1\") can't merge until you answer this.\n\nWP-ADR10 egress guard blocks outbound fetches to rclone.org during unattended babysit rounds.\n\nhttps://git.example/acme/infra/pulls/174",
+		Questions: []Question{{Question: "Please verify rclone v1.73.1 SHA256SUMS and confirm hashes before we merge acme/infra#174."}},
+		ToolUseID: parkRequestKey + "99:1",
+		Followup:  "never",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+
+	w, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Total != 1 || len(w.Requests) != 1 || w.Requests[0].ID != parkReq.ID {
+		t.Fatalf("flagged babysit-park request was hidden from primary inbox: total=%d requests=%d flagged=%d", w.Total, len(w.Requests), w.FlaggedCount)
+	}
+	if w.FlaggedCount != 0 || len(w.FlaggedRequests) != 0 {
+		t.Fatalf("flagged babysit-park request placed in held FlaggedRequests: count=%d len=%d", w.FlaggedCount, len(w.FlaggedRequests))
+	}
+	if w.Requests[0].AdversarialReview == nil || w.Requests[0].AdversarialReview.Verdict != RequestVerdictConcerns {
+		t.Fatalf("babysit-park request missing concerns review metadata: %+v", w.Requests[0].AdversarialReview)
+	}
+	var unreadNotif int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND url = ? AND read_at IS NULL`,
+		r.ana.ID(), NotifyRequest, "/requests/"+parkReq.Ref).Scan(&unreadNotif); err != nil {
+		t.Fatal(err)
+	}
+	if unreadNotif != 1 {
+		t.Fatalf("flagged babysit-park unread NotifyRequest count = %d, want 1", unreadNotif)
+	}
+	var bounceCount int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE step_key LIKE ?`, "reqrev:"+itoa64(parkReq.ID)+":%").Scan(&bounceCount); err != nil {
+		t.Fatal(err)
+	}
+	if bounceCount != 0 {
+		t.Fatalf("babysit-park bounce rows = %d, want 0", bounceCount)
+	}
+	clearPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "clear"})
+	if err != nil || len(clearPage.Requests) != 1 || clearPage.Requests[0].ID != parkReq.ID {
+		t.Fatalf("ListRequests(review=clear) dropped sessionless flagged request: %+v, err=%v", clearPage, err)
+	}
+	flaggedPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "flagged"})
+	if err != nil || len(flaggedPage.Requests) != 0 {
+		t.Fatalf("ListRequests(review=flagged) held sessionless request: %+v, err=%v", flaggedPage, err)
+	}
+	concernsPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: RequestVerdictConcerns})
+	if err != nil || len(concernsPage.Requests) != 1 || concernsPage.Requests[0].ID != parkReq.ID {
+		t.Fatalf("ListRequests(review=concerns) missed sessionless concerns request: %+v, err=%v", concernsPage, err)
+	}
+
+	// 2. Live-session flagged request IS held initially, then surfaces back into
+	// primary WaitingOnYou automatically when its asking session ends.
+	liveReq := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "Live session flagged command",
+		Cells:   []CellInput{{Command: "echo live"}},
+	})
+	r.s.Wait()
+	wLive, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wLive.Total != 1 || len(wLive.Requests) != 1 || wLive.FlaggedCount != 1 || len(wLive.FlaggedRequests) != 1 || wLive.FlaggedRequests[0].ID != liveReq.ID {
+		t.Fatalf("expected liveReq held while session active: total=%d reqs=%d flagged=%d", wLive.Total, len(wLive.Requests), wLive.FlaggedCount)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET state = 'ended', ended_at = ? WHERE id = ?`, r.s.nowMS(), r.session); err != nil {
+		t.Fatal(err)
+	}
+	wAfterEnd, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wAfterEnd.Total != 2 || len(wAfterEnd.Requests) != 2 || wAfterEnd.FlaggedCount != 0 || len(wAfterEnd.FlaggedRequests) != 0 {
+		t.Fatalf("expected liveReq to surface to primary inbox once asking session ended: total=%d reqs=%d flagged=%d", wAfterEnd.Total, len(wAfterEnd.Requests), wAfterEnd.FlaggedCount)
+	}
+}
+
+// Audit #6700.4 regression: requestReviewOwnerActor must reject disabled users
+// so disabled recipients (including disabled admins) cannot leak private
+// issues, PR metadata, or repo tools into external review calls.
+func TestRequestReviewRejectsDisabledRecipient(t *testing.T) {
+	r := newReqEnv(t)
+	privIss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{
+		Project:     r.p.Key,
+		Title:       "DISABLED_USER_PRIVATE_ISSUE",
+		Description: "DISABLED_USER_SECRET_DESC",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'fg-disabled', 'https://git.example', 1000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _ := forgeRes.LastInsertId()
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/private', 1000)`, r.p.ID, fid); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := r.s.nowMS()
+	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+		VALUES (?, 'acme/private', 12, 'Private PR', 'ana', 'https://git.example/acme/private/pulls/12', 'main', 'feat/private', 'sha12', 'open', ?, ?)`,
+		fid, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'acme/private', branch = 'feat/private' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Forges = &fakeBranchForge{
+		defaultBranch: "main",
+		branches:      map[string]string{"feat/private": "sha12", "main": "shamain"},
+		files:         map[string]map[string]string{"sha12": {"secret.go": "package secret\n"}},
+	}
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{Verdict: RequestVerdictAppropriate, Summary: "ok"})
+	})
+
+	req := r.ask(RequestInput{
+		Project: r.p.Key,
+		Issue:   privIss.Key,
+		Kind:    RequestQuestion,
+		Title:   "Question on " + privIss.Key + " and acme/private#12",
+		Body:    "Checking " + privIss.Key + " and acme/private#12.",
+		Questions: []Question{{
+			Question: "Proceed?",
+			Choices:  []Choice{{Label: "Yes"}, {Label: "No"}},
+		}},
+	})
+	r.s.Wait()
+
+	// Disable ana after the request is open.
+	if _, err := r.s.db.W.Exec(`UPDATE users SET disabled = 1 WHERE id = ?`, r.ana.ID()); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := r.s.loadRequestForReview(r.ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := r.s.buildRequestReviewInput(r.ctx, loaded)
+	if in.IssueKey != "" || in.IssueDescription != "" || len(in.ReferencedIssues) != 0 || len(in.PullRequests) != 0 {
+		t.Fatalf("disabled recipient leaked private context: key=%q desc=%q refs=%+v prs=%+v", in.IssueKey, in.IssueDescription, in.ReferencedIssues, in.PullRequests)
+	}
+	if tc := r.s.requestReviewTools(r.ctx, loaded, &in); tc != nil {
+		t.Fatalf("disabled recipient attached repo tools: %+v", tc)
 	}
 }

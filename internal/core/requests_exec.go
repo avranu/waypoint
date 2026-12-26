@@ -757,30 +757,32 @@ func (s *Service) notifyRequestEvent(ctx context.Context, e *Event) {
 	kind, _ := e.Data["kind"].(string)
 	code, _ := e.Data["code"].(string)
 	if reqID > 0 {
-		flagged, err := s.requestHasFlaggedReview(ctx, reqID)
+		held, err := s.requestHeldByFlaggedReview(ctx, reqID)
 		if err != nil {
-			s.log.WarnContext(ctx, "request notify: check flagged review", "request", reqID, "err", err)
-		} else if flagged {
+			s.log.WarnContext(ctx, "request notify: check held flagged review", "request", reqID, "err", err)
+		} else if held {
 			return
 		}
 	}
 	s.notifyRequestCreated(ctx, user, ref, requestNumber(code), title, agent, kind)
-	// Close the interleaving where runRequestReview flagged the request while
-	// notifyRequestCreated was inserting the notification row (WP-2857).
+	// Close the interleaving where runRequestReview flagged and held the request
+	// while notifyRequestCreated was inserting the notification row (WP-2857).
 	if reqID > 0 {
-		flagged, err := s.requestHasFlaggedReview(ctx, reqID)
+		held, err := s.requestHeldByFlaggedReview(ctx, reqID)
 		if err != nil {
-			s.log.WarnContext(ctx, "request notify: recheck flagged review", "request", reqID, "err", err)
-		} else if flagged {
+			s.log.WarnContext(ctx, "request notify: recheck held flagged review", "request", reqID, "err", err)
+		} else if held {
 			s.markFlaggedRequestNotificationRead(ctx, &Request{ID: reqID, Ref: ref, userID: user})
 		}
 	}
 }
 
-func (s *Service) requestHasFlaggedReview(ctx context.Context, requestID int64) (bool, error) {
-	var flagged bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM request_reviews WHERE request_id = ? AND verdict IN ('concerns', 'misdirected'))`, requestID).Scan(&flagged)
-	return flagged, err
+func (s *Service) requestHeldByFlaggedReview(ctx context.Context, requestID int64) (bool, error) {
+	heldSQL, cutoff := heldReviewSQL(s.nowMS())
+	var held bool
+	// #nosec G202 -- heldReviewSQL is a fixed SQL fragment with a single ? placeholder
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM requests r WHERE r.id = ? AND `+heldSQL+`)`, requestID, cutoff).Scan(&held)
+	return held, err
 }
 
 // notifyRequestCreated tells the person a request is for about it.

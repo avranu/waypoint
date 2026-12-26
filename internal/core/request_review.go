@@ -562,8 +562,9 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		s.cancelRequestReviewBounce(ctx, requestID)
 		s.emitRequestReviewUpdate(ctx, requestID, RequestReviewDone, rev.Verdict)
 		if requestreview.IsFlaggedVerdict(rev.Verdict) {
-			s.markFlaggedRequestNotificationRead(ctx, r)
-			s.bounceFlaggedRequest(ctx, r, rev)
+			if s.bounceFlaggedRequest(ctx, r, rev) {
+				s.markFlaggedRequestNotificationRead(ctx, r)
+			}
 		}
 	}
 }
@@ -644,7 +645,7 @@ func (s *Service) buildRequestReviewInput(ctx context.Context, r *Request) reque
 		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, '') FROM agent_sessions WHERE id = ?`, r.Session.ID).Scan(&model)
 		in.FilingModel = strings.TrimSpace(model)
 	}
-	ownerActor := s.requestReviewOwnerActor(ctx, r.userID)
+	ownerActor := s.requestReviewOwnerActor(ctx, r)
 	var resolvedIssueIDs []int64
 	if r.Issue != nil {
 		// Fail closed: require a resolved recipient actor (with HidesDrafts)
@@ -841,7 +842,7 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		return nil
 	}
 
-	ownerActor := s.requestReviewOwnerActor(ctx, r.userID)
+	ownerActor := s.requestReviewOwnerActor(ctx, r)
 	if ownerActor == nil {
 		return nil
 	}
@@ -892,10 +893,11 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		}
 		// Prefer non-default candidate branches (e.g. a pushed same-repo PR head)
 		// before falling back to baseRef, even when the asking session itself
-		// sits on baseRef (WP-2857).
+		// sits on baseRef (WP-2857). Skip any branch belonging to an unapproved
+		// outside PR (WP-281, audit #6700.2).
 		var nonBase []string
 		for _, br := range cand.branches {
-			if !strings.EqualFold(br, baseRef) {
+			if !strings.EqualFold(br, baseRef) && !s.isOutsidePRBranch(ctx, sr.Forge.ID, sr.Repo, br) {
 				nonBase = append(nonBase, br)
 			}
 		}
@@ -1035,17 +1037,89 @@ func (s *Service) emitRequestReviewUpdate(ctx context.Context, requestID int64, 
 
 var requestPRMentionRE = lazyre.New(`(?i)\b([a-z0-9_.-]+/[a-z0-9_.-]+)#(\d+)\b`)
 
-func (s *Service) requestReviewOwnerActor(ctx context.Context, userID int64) *Actor {
-	if userID <= 0 {
+func (s *Service) isOutsidePRBranch(ctx context.Context, forgeID int64, repo, branch string) bool {
+	if forgeID <= 0 || repo == "" || branch == "" {
+		return false
+	}
+	var one int
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM pull_requests
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ? COLLATE NOCASE
+		  AND outside = 1 AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
+		LIMIT 1`, forgeID, repo, branch).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	// Fail closed on read error so an unapproved outside PR branch is never read.
+	return true
+}
+
+func (s *Service) requestReviewOwnerActor(ctx context.Context, r *Request) *Actor {
+	if r == nil || r.userID <= 0 {
 		return nil
 	}
-	u, err := s.userByID(ctx, s.db.R, userID)
-	if err != nil || u == nil {
+	u, err := s.userByID(ctx, s.db.R, r.userID)
+	if err != nil || u == nil || u.Disabled {
 		return nil
+	}
+	var scope map[int64]int
+	narrow := func(next map[int64]int) {
+		if next == nil {
+			next = map[int64]int{}
+		}
+		if scope == nil {
+			scope = next
+			return
+		}
+		out := map[int64]int{}
+		for pid, r1 := range scope {
+			if r2 := next[pid]; r2 > RoleNone {
+				out[pid] = min(r1, r2)
+			}
+		}
+		scope = out
+	}
+	if r.filerRunnerJob > 0 {
+		js, err := s.jobScope(ctx, r.filerRunnerJob, u)
+		if err != nil {
+			return nil
+		}
+		narrow(js)
+	}
+	if r.sessionID.Valid {
+		var sessJob int64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(runner_job, 0) FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&sessJob); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+		} else if sessJob > 0 && sessJob != r.filerRunnerJob {
+			js, err := s.jobScope(ctx, sessJob, u)
+			if err != nil {
+				return nil
+			}
+			narrow(js)
+		}
+	}
+	if r.filerScoped {
+		fs := map[int64]int{}
+		baseActor := &Actor{User: u}
+		for pid, savedRole := range r.filerScope {
+			if savedRole <= RoleNone {
+				continue
+			}
+			curRole, err := s.projectRole(ctx, s.db.R, baseActor, pid)
+			if err != nil {
+				return nil
+			}
+			if eff := min(curRole, savedRole, RoleEditor); eff > RoleNone {
+				fs[pid] = eff
+			}
+		}
+		narrow(fs)
 	}
 	// Set Agent so HidesDrafts() is true: draft issues must never leak into
 	// external review prompts or back to asking agents via review findings.
-	return &Actor{User: u, Agent: "waypoint/request-review"}
+	// Preserve any runner-job / filing-actor project scope (audit #6700.1).
+	return &Actor{User: u, Agent: "waypoint/request-review", RunnerJob: r.filerRunnerJob, Scope: scope}
 }
 
 func collectRequestIssueKeys(r *Request) []string {
@@ -1154,7 +1228,8 @@ func (s *Service) loadRequestReviewPRs(ctx context.Context, owner *Actor, r *Req
 
 	vis, visArgs := visibleSQL("pr.project_id", owner)
 
-	// 1. Babysit park request: resolve its exact pull request from tool_use_id.
+	// 1. Babysit park request: resolve its exact pull request from tool_use_id
+	// (excluding unapproved outside PRs per WP-281, audit #6700.2).
 	var toolUseID string
 	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(tool_use_id, '') FROM requests WHERE id = ?`, r.ID).Scan(&toolUseID)
 	if strings.HasPrefix(toolUseID, parkRequestKey) {
@@ -1166,7 +1241,7 @@ func (s *Service) loadRequestReviewPRs(ctx context.Context, owner *Actor, r *Req
 				// #nosec G202 -- vis comes from fixed visibleSQL fragments
 				if err := s.db.R.QueryRowContext(ctx, `SELECT p.repo, p.number, p.title, p.state, p.head_ref, p.base_ref, p.url
 					FROM babysits b JOIN pull_requests p ON p.id = b.pr_id
-					WHERE b.id = ? AND EXISTS (SELECT 1 FROM project_repos pr WHERE pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE AND `+vis+`)`, args...).
+					WHERE b.id = ? AND p.outside = 0 AND EXISTS (SELECT 1 FROM project_repos pr WHERE pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE AND `+vis+`)`, args...).
 					Scan(&pr.Repo, &pr.Number, &pr.Title, &pr.State, &pr.HeadRef, &pr.BaseRef, &pr.URL); err == nil {
 					add(pr)
 				}
@@ -1175,8 +1250,8 @@ func (s *Service) loadRequestReviewPRs(ctx context.Context, owner *Actor, r *Req
 	}
 
 	// 2. Pull requests linked to the request's primary or referenced issues.
-	// Gate the joined pull_requests row on visible project_repos so a link URL
-	// never leaks branch/title metadata from a private-project repository.
+	// Gate the joined pull_requests row on visible project_repos and p.outside = 0,
+	// and exclude any external_link pointing at an unapproved outside PR (WP-281).
 	if len(issueIDs) > 0 && len(out) < maxPRs {
 		qArgs := append(slices.Clone(visArgs), int64Args(issueIDs)...)
 		// #nosec G202 -- vis comes from fixed visibleSQL fragments and placeholders are ?
@@ -1184,9 +1259,10 @@ func (s *Service) loadRequestReviewPRs(ctx context.Context, owner *Actor, r *Req
 			coalesce(nullif(p.title, ''), l.title), coalesce(nullif(p.state, ''), l.state),
 			coalesce(p.head_ref, ''), coalesce(p.base_ref, ''), l.url
 			FROM external_links l
-			LEFT JOIN pull_requests p ON p.url = l.url
+			LEFT JOIN pull_requests p ON p.url = l.url AND p.outside = 0
 				AND EXISTS (SELECT 1 FROM project_repos pr WHERE pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE AND `+vis+`)
 			WHERE l.issue_id IN (`+placeholders(len(issueIDs))+`) AND l.kind = 'pull'
+				AND NOT EXISTS (SELECT 1 FROM pull_requests op WHERE op.outside = 1 AND (op.url = l.url OR (l.repo != '' AND l.number IS NOT NULL AND op.repo = l.repo COLLATE NOCASE AND op.number = l.number)))
 			ORDER BY l.id DESC LIMIT 8`, qArgs...)
 		if err == nil {
 			for rows.Next() {
@@ -1234,7 +1310,7 @@ func (s *Service) loadRequestReviewPRs(ctx context.Context, owner *Actor, r *Req
 				// #nosec G202 -- vis and preferProjectOrder are fixed fragments
 				if err := s.db.R.QueryRowContext(ctx, `SELECT p.repo, p.number, p.title, p.state, p.head_ref, p.base_ref, p.url
 					FROM pull_requests p
-					WHERE p.repo = ? COLLATE NOCASE AND p.number = ?
+					WHERE p.repo = ? COLLATE NOCASE AND p.number = ? AND p.outside = 0
 					  AND EXISTS (SELECT 1 FROM project_repos pr WHERE pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE AND `+vis+`)
 					`+preferProjectOrder, args...).
 					Scan(&pr.Repo, &pr.Number, &pr.Title, &pr.State, &pr.HeadRef, &pr.BaseRef, &pr.URL); err == nil {
@@ -1252,7 +1328,7 @@ func (s *Service) loadRequestReviewPRs(ctx context.Context, owner *Actor, r *Req
 		// #nosec G202 -- vis and preferProjectOrder are fixed fragments
 		if err := s.db.R.QueryRowContext(ctx, `SELECT p.repo, p.number, p.title, p.state, p.head_ref, p.base_ref, p.url
 			FROM pull_requests p
-			WHERE p.repo = ? COLLATE NOCASE AND p.head_ref = ? AND p.state IN ('open', 'draft')
+			WHERE p.repo = ? COLLATE NOCASE AND p.head_ref = ? AND p.state IN ('open', 'draft') AND p.outside = 0
 			  AND EXISTS (SELECT 1 FROM project_repos pr WHERE pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE AND `+vis+`)
 			`+preferProjectOrder, args...).
 			Scan(&pr.Repo, &pr.Number, &pr.Title, &pr.State, &pr.HeadRef, &pr.BaseRef, &pr.URL); err == nil {
@@ -1273,23 +1349,26 @@ func requestReviewBounceKey(requestID int64, attempts int) string {
 // bounceFlaggedRequest returns an adversarial review's concerns/misdirected
 // findings to the asking session so the agent can address them, withdraw, or
 // revise before troubling a person (WP-2857). The message is queued as
-// automated news (FromPerson=false) and skipped when the session has ended.
-func (s *Service) bounceFlaggedRequest(ctx context.Context, r *Request, rev *RequestAdversarialReview) {
+// automated news (FromPerson=false) and skipped when the request has no
+// session or the asking session has ended. Returns true iff a bounce was
+// stored for a live asking session.
+func (s *Service) bounceFlaggedRequest(ctx context.Context, r *Request, rev *RequestAdversarialReview) bool {
 	if r == nil || r.Session == nil || r.Session.ID <= 0 || rev == nil {
-		return
+		return false
 	}
 	if st, err := s.requestState(ctx, r.ID); err != nil || st != RequestOpen {
-		return
+		return false
 	}
 	sessionID := r.Session.ID
 	var storedState string
 	var lastSeen int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&storedState, &lastSeen); err != nil {
-		return
+	var endedAt sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&storedState, &lastSeen, &endedAt); err != nil {
+		return false
 	}
-	if sessionState(storedState, lastSeen, s.nowMS()) == SessionEnded {
+	if endedAt.Valid || sessionState(storedState, lastSeen, s.nowMS()) == SessionEnded {
 		s.log.InfoContext(ctx, "request review bounce skipped: asking session ended", "request", r.ID, "session", sessionID, "verdict", rev.Verdict)
-		return
+		return false
 	}
 	body := formatFlaggedRequestBounce(r, rev)
 	key := requestReviewBounceKey(r.ID, rev.Attempts)
@@ -1297,13 +1376,13 @@ func (s *Service) bounceFlaggedRequest(ctx context.Context, r *Request, rev *Req
 	m, err := s.storeMessage(ctx, sessionID, body, key, messageFrom{}, passive)
 	if err != nil {
 		s.log.WarnContext(ctx, "request review: queue bounce message", "request", r.ID, "session", sessionID, "err", err)
-		return
+		return false
 	}
 	// Close the race window where the request settled between Complete and
 	// storeMessage (after onRequestReviewEvent's cancel already ran).
 	if st, err := s.requestState(ctx, r.ID); err != nil || st != RequestOpen {
 		s.cancelRequestReviewBounce(ctx, r.ID)
-		return
+		return false
 	}
 	if m.State == MessageQueued && !passive {
 		s.stopWaits.wake(sessionID)
@@ -1312,6 +1391,7 @@ func (s *Service) bounceFlaggedRequest(ctx context.Context, r *Request, rev *Req
 			return err
 		})
 	}
+	return true
 }
 
 func (s *Service) cancelRequestReviewBounce(ctx context.Context, requestID int64) {
