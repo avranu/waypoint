@@ -133,14 +133,14 @@ func noProgressFindings(runs []ciHostRun, hosts map[int64][]CIHost, pool CIDocto
 				Title:  fmt.Sprintf("CI host %s has made no progress: %d job%s running, the oldest for %s, and none has ended in over %s", h.Name, len(list), plural(len(list)), ShortDuration(oldest), ShortDuration(doctorNoProgress)),
 				Detail: detail + ". Every one has run far longer than that job usually takes.",
 				Next:   "wp ci status -v; a host needs a person or a single-purpose tool, so file a draft task for the project that owns it",
-				key:    "host_no_progress:" + k.host})
+				Key:    "host_no_progress:" + k.host})
 		}
 	}
 	if pool.Waiting > 0 && time.Duration(pool.OldestWait)*time.Second >= doctorNoProgress && poolEnd > 0 && now.Sub(msTime(poolEnd)) >= doctorNoProgress {
 		out = append(out, CIFinding{Level: "problem", Kind: "pool_no_progress",
 			Title: fmt.Sprintf("The CI pool has made no progress: %d job%s waiting, the oldest for %s, and no job has ended anywhere for %s", pool.Waiting, plural(pool.Waiting), ShortDuration(secs(float64(pool.OldestWait))), ShortDuration(now.Sub(msTime(poolEnd)))),
 			Next:  "wp ci status -v",
-			key:   "pool_no_progress"})
+			Key:   "pool_no_progress"})
 	}
 	return out
 }
@@ -219,7 +219,7 @@ func slowHostFindings(runs []ciHostRun, show func(int64, string) bool) []CIFindi
 		out = append(out, CIFinding{Level: "warn", Kind: "host_slow",
 			Title:  fmt.Sprintf("CI host %s runs %d job%s %.1f times slower than the other hosts", host, len(list), plural(len(list)), list[0].ratio),
 			Detail: strings.Join(lines, "\n") + "\nA job near its time limit fails here and passes elsewhere.",
-			Next:   "file a draft task for the project that owns the host", key: "host_slow:" + strings.ToLower(host)})
+			Next:   "file a draft task for the project that owns the host", Key: "host_slow:" + strings.ToLower(host)})
 	}
 	return out
 }
@@ -299,7 +299,7 @@ func (s *Service) timeLimitFindings(ctx context.Context, now time.Time, show fun
 		}
 		out = append(out, CIFinding{Level: "warn", Kind: "job_time_limit", Repo: g.repo,
 			Title:  fmt.Sprintf("%s %s hit its time limit %d time%s in the last day", g.repo, g.name, g.n, plural(g.n)),
-			Detail: detail, URL: g.url, key: "job_time_limit:" + k})
+			Detail: detail, URL: g.url, Key: "job_time_limit:" + k})
 	}
 	return out, nil
 }
@@ -356,7 +356,7 @@ func (s *Service) SweepCIHealth(ctx context.Context) {
 			for _, h := range hosts[forge] {
 				if h.Health == "stale" && now.Sub(h.ReportedAt) >= ciHostSilent {
 					due = append(due, CIFinding{Kind: "host_silent", Title: "CI host " + h.Name + " has stopped reporting: " + h.Why,
-						Detail: "Its reporter or the host is down, and the pool leaves it out until it reports again.", key: "host_silent:" + strings.ToLower(h.Name)})
+						Detail: "Its reporter or the host is down, and the pool leaves it out until it reports again.", Key: "host_silent:" + strings.ToLower(h.Name)})
 				}
 			}
 		}
@@ -385,7 +385,7 @@ func (s *Service) notifyCIHealth(ctx context.Context, admins []int64, due []CIFi
 	rows.Close()
 	seen := map[string]bool{}
 	for _, f := range due {
-		k := ciNotifiedKey + stringOr(f.key, f.Kind+"|"+f.Repo+"|"+f.Title)
+		k := ciNotifiedKey + stringOr(f.Key, f.Kind+"|"+f.Repo+"|"+f.Title)
 		seen[k] = true
 		if at, ok := last[k]; ok && now.Sub(msTime(at)) < ciNotifyEvery {
 			continue

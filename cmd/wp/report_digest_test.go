@@ -613,7 +613,7 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 				"acked_at":   "2026-12-25T10:00:00Z",
 			})
 		}
-		for i, reason := range []string{"yours", "off", "working", "kept", "ended", "cleared", "left", "stopped", "done", "shipped", "prompted"} {
+		for i, reason := range []string{"yours", "off", "working", "kept", "ended", "cleared", "left", "stopped", "done", "shipped", "prompted", "reviewed"} {
 			autopilotSteps = append(autopilotSteps, map[string]any{
 				"id":     100 + i,
 				"state":  "stopped",
@@ -1031,6 +1031,273 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 		}
 		if !slices.Contains(loaded.Scopes["p1+p2"].Headings["requests"], "req:WP:R-1025") {
 			t.Fatalf("previously seen req:WP:R-1025 was dropped during truncated pagination")
+		}
+	})
+}
+
+func TestReportDigestAudit6399Fixes(t *testing.T) {
+	// 1. All benign StepStopped reasons (including "reviewed") stay QUIET;
+	// all 4 actionable StepStopped reasons (loop, no_tmux, unshipped, guard)
+	// and StepFailed alert (6399.1).
+	t.Run("autopilot_stop_reasons_exhaustive", func(t *testing.T) {
+		var (
+			mu             sync.Mutex
+			autopilotSteps []map[string]any
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"meter":    map[string]any{"combined_week_percent": 20.0, "combined_pool_count": 1, "combined_week_even": 40.0},
+					"projects": []map[string]any{{"project_key": "WP", "steps": autopilotSteps}},
+				})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "ok", "findings": []any{}})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "stops.json")
+
+		execJSON := func() (int, digestResult) {
+			t.Helper()
+			var out, errBuf bytes.Buffer
+			code := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+			var res digestResult
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal digest JSON (code=%d stderr=%q): %v\n%s", code, errBuf.String(), err, out.String())
+			}
+			return code, res
+		}
+
+		benign := []string{"", "yours", "off", "working", "kept", "ended", "cleared", "left", "stopped", "done", "shipped", "prompted", "reviewed"}
+		mu.Lock()
+		for i, reason := range benign {
+			autopilotSteps = append(autopilotSteps, map[string]any{
+				"id":     10 + i,
+				"state":  "stopped",
+				"reason": reason,
+				"detail": "routine stop: " + reason,
+				"done":   map[string]any{"key": fmt.Sprintf("WP-%d", 10+i)},
+			})
+		}
+		mu.Unlock()
+
+		code, res := execJSON()
+		if code != 0 || !res.Quiet || res.ActionableCount != 0 {
+			t.Fatalf("all routine StepStopped reasons (incl. reviewed) must be QUIET, got code=%d res=%+v", code, res)
+		}
+
+		// Every abnormal stop reason + StepFailed must alert.
+		mu.Lock()
+		for i, tc := range []struct {
+			state, reason string
+		}{
+			{"stopped", "loop"},
+			{"stopped", "no_tmux"},
+			{"stopped", "unshipped"},
+			{"stopped", "guard"},
+			{"failed", "job"},
+		} {
+			autopilotSteps = append(autopilotSteps, map[string]any{
+				"id":     100 + i,
+				"state":  tc.state,
+				"reason": tc.reason,
+				"detail": "actionable: " + tc.reason,
+				"done":   map[string]any{"key": fmt.Sprintf("WP-%d", 100+i)},
+			})
+		}
+		mu.Unlock()
+
+		code, res = execJSON()
+		if code != 2 || res.Quiet || res.ActionableCount != 5 {
+			t.Fatalf("expected 5 actionable steps (loop, no_tmux, unshipped, guard, failed), got code=%d res=%+v", code, res)
+		}
+	})
+
+	// 2. Stable PR==0 delta keys for gateway_audit_stalled, near_limit, doctor_partial,
+	// and quota_paused (both with and without server-supplied "key") (6399.2),
+	// AND non-colliding pool alerts for distinct numbered runners and versioned runs-on labels (6399.3).
+	t.Run("stable_gateway_keys_and_non_colliding_pool_alerts", func(t *testing.T) {
+		for _, withServerKeys := range []bool{false, true} {
+			name := "fallback_without_server_key"
+			if withServerKeys {
+				name = "with_server_key"
+			}
+			t.Run(name, func(t *testing.T) {
+				var (
+					mu             sync.Mutex
+					doctorFindings []map[string]any
+					quotaPaused    string
+					guardRule      string
+				)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/api/v1/autopilot":
+						meter := map[string]any{
+							"combined_week_percent": 30.0,
+							"combined_pool_count":   1,
+							"combined_week_even":    40.0,
+						}
+						if quotaPaused != "" {
+							meter["paused_because"] = quotaPaused
+						}
+						if guardRule != "" {
+							meter["guard_hold"] = map[string]any{"rule": guardRule}
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"meter": meter, "projects": []any{}})
+					case "/api/v1/ci":
+						_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+					case "/api/v1/ci/doctor":
+						_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "problem", "findings": doctorFindings})
+					case "/api/v1/pulls":
+						_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+					case "/api/v1/requests":
+						_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+					case "/api/v1/server/problems":
+						_ = json.NewEncoder(w).Encode([]any{})
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+				t.Setenv("WAYPOINT_SERVER", srv.URL)
+				t.Setenv("WAYPOINT_TOKEN", "test-tok")
+				stateFile := filepath.Join(t.TempDir(), "doctor.json")
+
+				makeFinding := func(level, kind, repo, title, key string) map[string]any {
+					m := map[string]any{
+						"level": level,
+						"kind":  kind,
+						"repo":  repo,
+						"pr":    0,
+						"title": title,
+					}
+					if withServerKeys {
+						m["key"] = key
+					}
+					return m
+				}
+
+				execJSON := func() (int, digestResult) {
+					t.Helper()
+					var out, errBuf bytes.Buffer
+					code := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+					var res digestResult
+					if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+						t.Fatalf("unmarshal digest JSON (code=%d stderr=%q): %v\n%s", code, errBuf.String(), err, out.String())
+					}
+					return code, res
+				}
+
+				// Tick 1: gateway_audit_stalled + near_limit + runner1 disk fault + ubuntu-22.04 missing label + week quota pause.
+				mu.Lock()
+				doctorFindings = []map[string]any{
+					makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 1 wedged gateway audit job, 1 waiting (oldest 20m)", "gateway_audit_stalled"),
+					makeFinding("problem", "near_limit", "Jess/waypoint", "internal/core in backend (full tier) runs close to go test's -timeout of 30m", "near_limit:jess/waypoint:internal/core in backend (full tier)"),
+					makeFinding("problem", "pool", "", "Runner runner1: 1 job failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
+					makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
+				}
+				quotaPaused = "the week's quota is at 80%, 15 points ahead of an even pace (65% since the allowance reset at Dec 20 00:00 UTC; the limit is 10 ahead)"
+				mu.Unlock()
+
+				code, res := execJSON()
+				if code != 2 || res.Quiet || res.ActionableCount != 5 {
+					t.Fatalf("tick 1 want 5 actionable items (4 doctor + 1 quota_paused), got code=%d res=%+v", code, res)
+				}
+
+				// Tick 2: counts/plurals/clauses/dates mutate on the SAME ongoing incidents -> MUST stay QUIET!
+				mu.Lock()
+				doctorFindings = []map[string]any{
+					makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 2 wedged gateway audit jobs, 1 waiting (oldest 25m)", "gateway_audit_stalled"),
+					makeFinding("problem", "near_limit", "Jess/waypoint", "internal/core in backend (full tier) ran into go test's -timeout of 30m 2 times today", "near_limit:jess/waypoint:internal/core in backend (full tier)"),
+					makeFinding("problem", "pool", "", "Runner runner1: 3 jobs failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
+					makeFinding("problem", "pool", "", "4 jobs ask for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
+				}
+				quotaPaused = "the week's quota is at 82%, 17 points ahead of an even pace (65% since the allowance reset at Jan 2 00:00 UTC; the limit is 10 ahead)"
+				mu.Unlock()
+
+				code, res = execJSON()
+				if code != 0 || !res.Quiet || res.ActionableCount != 0 {
+					t.Fatalf("tick 2 unchanged ongoing incidents must be QUIET, got code=%d res=%+v", code, res)
+				}
+
+				// Tick 3: gateway_audit_stalled drops optional waiting clause -> still QUIET!
+				// Simultaneously, runner2 fails and ubuntu-24.04 has no runner -> MUST alert BOTH new items (6399.3)!
+				mu.Lock()
+				doctorFindings = []map[string]any{
+					makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 2 wedged gateway audit jobs", "gateway_audit_stalled"),
+					makeFinding("problem", "near_limit", "Jess/waypoint", "internal/core in backend (full tier) ran into go test's -timeout of 30m 3 times today", "near_limit:jess/waypoint:internal/core in backend (full tier)"),
+					makeFinding("problem", "pool", "", "Runner runner1: 3 jobs failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
+					makeFinding("problem", "pool", "", "Runner runner2: 1 job failed in the last 2 hours because it ran out of disk space", "fault:runner2:disk"),
+					makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
+					makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-24.04, which no runner offers", "no_runner:ubuntu-24.04"),
+				}
+				mu.Unlock()
+
+				code, res = execJSON()
+				if code != 2 || res.Quiet || res.ActionableCount != 2 {
+					t.Fatalf("tick 3 must alert exactly 2 new items (runner2 + ubuntu-24.04) without re-alerting gateway_audit_stalled, got code=%d res=%+v", code, res)
+				}
+
+				// Tick 4: switching from week quota pause to quota_guard burst -> alerts;
+				// switching quota_guard burst -> pace -> alerts again.
+				mu.Lock()
+				quotaPaused = "the quota guard holds automation back: automation spent $90 in the last hour, over the guard's $50 line for an hour (the line you set)"
+				guardRule = "burst"
+				mu.Unlock()
+				code, res = execJSON()
+				if code != 2 || res.Quiet || res.ActionableCount != 1 {
+					t.Fatalf("tick 4 guard burst pause must alert, got code=%d res=%+v", code, res)
+				}
+
+				mu.Lock()
+				quotaPaused = "the quota guard holds automation back: the week's quota rose 6 points since Dec 25 12:00 UTC while your autopilot limits held automation back (the week's quota is at 80%)"
+				guardRule = "pace"
+				mu.Unlock()
+				code, res = execJSON()
+				if code != 2 || res.Quiet || res.ActionableCount != 1 {
+					t.Fatalf("tick 5 guard rule change burst->pace must alert, got code=%d res=%+v", code, res)
+				}
+			})
+		}
+	})
+
+	// 3. Direct regression check on normalizeDigestTitle: preserves digits inside
+	// identifiers while normalizing volatile counts, durations, sizes, currency, and timestamps.
+	t.Run("normalize_preserves_identifiers", func(t *testing.T) {
+		if a, b := normalizeDigestTitle("Runner runner1: 1 job failed"), normalizeDigestTitle("Runner runner2: 1 job failed"); a == b {
+			t.Fatalf("normalizeDigestTitle collided distinct runners: %q == %q", a, b)
+		}
+		if a, b := normalizeDigestTitle("1 job asks for runs-on ubuntu-22.04"), normalizeDigestTitle("1 job asks for runs-on ubuntu-24.04"); a == b {
+			t.Fatalf("normalizeDigestTitle collided distinct labels: %q == %q", a, b)
+		}
+		if a, b := normalizeDigestTitle("CI host build-1 failed #50"), normalizeDigestTitle("CI host build-2 failed #51"); a == b {
+			t.Fatalf("normalizeDigestTitle collided distinct hosts/PRs: %q == %q", a, b)
+		}
+		if a, b := normalizeDigestTitle("1 wedged gateway audit job (oldest 20m, 512 MiB)"), normalizeDigestTitle("3 wedged gateway audit jobs (oldest 1h05m, 2.5 GiB)"); a != b {
+			t.Fatalf("normalizeDigestTitle failed to normalize volatile counters/durations/sizes: %q != %q", a, b)
 		}
 	})
 }

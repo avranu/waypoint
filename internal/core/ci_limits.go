@@ -558,7 +558,8 @@ func (s *Service) doctorLimits(ctx context.Context, d *CIDoctor, snap *ciSnapsho
 					detail += ". " + ciLimitUrgentLine(task)
 				}
 			}
-			d.Findings = append(d.Findings, CIFinding{Level: l.Level, Kind: "near_limit", Repo: r.ref.repo, Title: title, Detail: detail, Next: next})
+			d.Findings = append(d.Findings, CIFinding{Level: l.Level, Kind: "near_limit", Repo: r.ref.repo, Title: title, Detail: detail, Next: next,
+				Key: fmt.Sprintf("near_limit:%s:%s", strings.ToLower(r.ref.repo), strings.ToLower(l.what()))})
 		}
 	}
 	return errors.Join(unread...)

@@ -41,10 +41,25 @@ const (
 	WaitReviewing    = "reviewing"
 	WaitStageHandoff = "stage_handoff"
 	// WaitAudit (review_audit.go): another model's audit before the round (WP-687).
-	StopLoop    = "loop"
-	StopCleared = "cleared"
-	StopYours   = "yours"
+	StopLoop      = "loop"
+	StopCleared   = "cleared"
+	StopYours     = "yours"
+	StopUnshipped = "unshipped"
+	StopGuard     = "guard"
 )
+
+// IsActionableStepStop reports whether a StepStopped reason represents an
+// abnormal/actionable stop (loop guard, missing tmux, unshipped handoff, or
+// live quota guard) rather than a routine lifecycle stop (shipped, reviewed,
+// prompted, kept, off, ended, cleared, left, yours, working, done, stopped).
+func IsActionableStepStop(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case StopLoop, WaitNoTmux, StopUnshipped, StopGuard:
+		return true
+	default:
+		return false
+	}
+}
 
 // yoursDetail is why a step in a person's own session stopped.
 const yoursDetail = "it's your own session: autopilot starts its tasks in sessions of its own"
@@ -2070,7 +2085,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		unshippedWhy += ", and Waypoint couldn't open its pull request: " + forgeSaid(shipErr)
 	}
 	if unshippedWhy != "" {
-		if err := s.write(ctx, SystemActor(), func(t *tx) error { return s.stopStep(ctx, t, st.sessionID, "unshipped", unshippedWhy) }); err != nil {
+		if err := s.write(ctx, SystemActor(), func(t *tx) error { return s.stopStep(ctx, t, st.sessionID, StopUnshipped, unshippedWhy) }); err != nil {
 			return err
 		}
 		if open := s.roundPROpen(ctx, st.reviewID.Int64); open != "" {

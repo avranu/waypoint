@@ -304,7 +304,7 @@ func ciHostAlerts(hosts []CIHost) []CIAlert {
 		default:
 			if h.DiskTotal > 0 && float64(h.DiskFree) < ciDiskWarnShare*float64(h.DiskTotal) {
 				out = append(out, CIAlert{Level: "warn", Title: fmt.Sprintf("CI host %s's docker disk is %.0f%% full", h.Name, 100-100*float64(h.DiskFree)/float64(h.DiskTotal)),
-					Body: fmt.Sprintf("%s of %s free.", bytesWords(h.DiskFree), bytesWords(h.DiskTotal))})
+					Body: fmt.Sprintf("%s of %s free.", bytesWords(h.DiskFree), bytesWords(h.DiskTotal)), key: "host:" + h.Name + ":docker_disk"})
 			}
 		}
 	}

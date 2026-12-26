@@ -1534,13 +1534,15 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 		for _, r := range p.Forge {
 			if r.Status == "offline" {
 				out = append(out, CIAlert{Level: "warn", Title: fmt.Sprintf("Runner %s is offline", r.Name),
-					Body: fmt.Sprintf("It offers %s; jobs that only it can take wait until it is back.", strings.Join(r.Labels, ", "))})
+					Body: fmt.Sprintf("It offers %s; jobs that only it can take wait until it is back.", strings.Join(r.Labels, ", ")),
+					key:  "runner_offline:" + strings.ToLower(r.Name)})
 			}
 		}
 	}
 	if b.Summary.Waiting > 0 && b.Summary.Running == 0 && b.Summary.OldestWaiting != nil && now.Sub(*b.Summary.OldestWaiting) > 2*time.Minute {
 		out = append(out, CIAlert{Level: "error", Title: "Nothing is running, but jobs are waiting",
-			Body: fmt.Sprintf("%d job%s wait, the oldest for %s. Are the runners up and connected?", b.Summary.Waiting, plural(b.Summary.Waiting), ShortDuration(now.Sub(*b.Summary.OldestWaiting)))})
+			Body: fmt.Sprintf("%d job%s wait, the oldest for %s. Are the runners up and connected?", b.Summary.Waiting, plural(b.Summary.Waiting), ShortDuration(now.Sub(*b.Summary.OldestWaiting))),
+			key:  "pool_idle_with_queue"})
 	}
 	labels := map[string]int{}
 	for _, j := range b.Queued {
@@ -1550,16 +1552,19 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 	}
 	for l, n := range labels {
 		out = append(out, CIAlert{Level: "error", Title: fmt.Sprintf("%d job%s %s for runs-on %s, which no runner offers", n, plural(n), map[bool]string{true: "asks", false: "ask"}[n == 1], l),
-			Body: "They wait forever. Change the workflow's runs-on, or the pool's labels."})
+			Body: "They wait forever. Change the workflow's runs-on, or the pool's labels.",
+			key:  "no_runner:" + strings.ToLower(l)})
 	}
 	for _, j := range b.Running {
 		if j.Overrun && j.Duration > 300 && float64(j.Duration) > 1.5*float64(max(j.Slow, 1)) {
 			out = append(out, CIAlert{Level: "warn", Title: fmt.Sprintf("%s has run %s; it usually takes %s", ciJobLabel(j), ShortDuration(secs(float64(j.Duration))), ShortDuration(secs(float64(j.Typical)))),
-				Body: "Stuck, or slower than it was? Its log says.", URL: j.URL})
+				Body: "Stuck, or slower than it was? Its log says.", URL: j.URL,
+				key: "job_overrun:" + strings.ToLower(ciJobLabel(j))})
 		}
 	}
 	if b.Summary.OldestWaiting != nil && now.Sub(*b.Summary.OldestWaiting) > 30*time.Minute {
-		out = append(out, CIAlert{Level: "info", Title: fmt.Sprintf("The oldest waiting job has waited %s", ShortDuration(now.Sub(*b.Summary.OldestWaiting)))})
+		out = append(out, CIAlert{Level: "info", Title: fmt.Sprintf("The oldest waiting job has waited %s", ShortDuration(now.Sub(*b.Summary.OldestWaiting))),
+			key: "oldest_waiting"})
 	}
 	out = append(out, ciHostAlerts(b.Hosts)...)
 	for _, p := range b.Pools {
@@ -1573,12 +1578,14 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 				}
 			}
 			out = append(out, CIAlert{Level: "info", Title: "ETAs guess the runner pool of " + p.ForgeName,
-				Body: "They model it as " + why + ". Set the pool's runners, labels and capacities for better ETAs."})
+				Body: "They model it as " + why + ". Set the pool's runners, labels and capacities for better ETAs.",
+				key:  "eta_guess:" + strings.ToLower(p.ForgeName)})
 		}
 	}
 	for _, r := range b.Repos {
 		if r.Error != "" && !r.Hidden {
-			out = append(out, CIAlert{Level: "warn", Title: "Couldn't read Actions of " + r.Repo, Body: r.Error})
+			out = append(out, CIAlert{Level: "warn", Title: "Couldn't read Actions of " + r.Repo, Body: r.Error,
+				key: "repo_actions_error:" + strings.ToLower(r.Repo)})
 		}
 	}
 	return out

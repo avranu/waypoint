@@ -691,3 +691,71 @@ func TestCIDoctorStacksBaseRed(t *testing.T) {
 		t.Errorf("below the threshold: %+v", few.Findings)
 	}
 }
+
+func TestIsActionableStepStop(t *testing.T) {
+	for _, benign := range []string{"", "shipped", "prompted", "yours", "off", "working", "kept", "ended", "cleared", "left", "stopped", "done", "reviewed"} {
+		if IsActionableStepStop(benign) {
+			t.Errorf("IsActionableStepStop(%q) = true, want false", benign)
+		}
+	}
+	for _, bad := range []string{StopLoop, WaitNoTmux, StopUnshipped, StopGuard, " LOOP "} {
+		if !IsActionableStepStop(bad) {
+			t.Errorf("IsActionableStepStop(%q) = false, want true", bad)
+		}
+	}
+}
+
+func TestCIFindingCanonicalKeys(t *testing.T) {
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	oldest := now.Add(-10 * time.Minute)
+	b := &CIBoard{
+		GeneratedAt: now,
+		Summary:     CISummary{Waiting: 2, Running: 0, OldestWaiting: &oldest},
+		Queued: []CIJob{
+			{RunsOn: []string{"ubuntu-22.04"}, NoRunner: true},
+			{RunsOn: []string{"ubuntu-24.04"}, NoRunner: true},
+		},
+		Hosts: []CIHost{
+			{Name: "build-1", Health: "low_disk", Why: "2 GiB free"},
+			{Name: "build-2", Health: "ok", DiskTotal: 100 << 30, DiskFree: 5 << 30},
+		},
+	}
+	b.Alerts = ciAlerts(b, &ciSnapshot{})
+	d := &CIDoctor{
+		Mains: []CIMain{{ForgeID: 1, Repo: "Jess/waypoint", Branch: "main", Run: 42, Status: "failure", At: now.Add(-5 * time.Minute)}},
+	}
+	doctorFindings(d, b, now)
+	raw, err := json.Marshal(d.Findings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []struct {
+		Kind string `json:"kind"`
+		Key  string `json:"key"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, f := range decoded {
+		if f.Key == "" {
+			t.Errorf("finding kind=%q serialized empty JSON key", f.Kind)
+		}
+		if seen[f.Key] {
+			t.Errorf("duplicate finding key %q across findings: %+v", f.Key, decoded)
+		}
+		seen[f.Key] = true
+	}
+	for _, want := range []string{
+		"main_red:jess/waypoint:main",
+		"pool_idle_with_queue",
+		"no_runner:ubuntu-22.04",
+		"no_runner:ubuntu-24.04",
+		"host:build-1:low_disk",
+		"host:build-2:docker_disk",
+	} {
+		if !seen[want] {
+			t.Errorf("missing expected canonical key %q in %+v", want, decoded)
+		}
+	}
+}
