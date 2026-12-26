@@ -563,7 +563,7 @@ Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with
 // hooks are inactive).
 const ralphCommand = `---
 description: Run a progressive-disclosure self-verifying loop until genuinely done (installed by wp hook claude)
-argument-hint: "[--max-rounds N] [--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
+argument-hint: "[--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
 ---
 If a Waypoint loop is not already active for this prompt, run ` + "`wp loop start`" + ` passing any leading flags from ` + "`$ARGUMENTS`" + ` and the remaining goal text (or ` + "`wp loop status`" + ` / ` + "`wp loop stop`" + ` for control subcommands).
 Own the goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.
