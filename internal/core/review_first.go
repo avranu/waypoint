@@ -831,11 +831,13 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	scheduled := false
 	scheduleFor := func(why string, replace int64, skip string) error {
-		supersede := int64(0)
-		if replace == 0 && skip == "" && id != 0 {
-			supersede = id
+		prev, mode := replace, priorReplace
+		if prev == 0 && skip == "" && id != 0 {
+			prev, mode = id, priorSupersede
+		} else if prev == 0 {
+			mode = priorNone
 		}
-		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, 0, supersede, why, skip, assess())
+		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, prev, mode, why, skip, assess())
 		scheduled = scheduled || err == nil
 		return err
 	}
@@ -843,11 +845,11 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		return scheduleFor(roundReplaced, replace, skip)
 	}
 	scheduleSettled := func() error {
-		finish := int64(0)
+		prev, mode := int64(0), priorNone
 		if roundDecidable(state, started) {
-			finish = id
+			prev, mode = id, priorFinishSettled
 		}
-		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, 0, finish, 0, "", "", assess())
+		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, prev, mode, "", "", assess())
 		scheduled = scheduled || err == nil
 		return err
 	}
@@ -1511,6 +1513,15 @@ func (s *Service) roundBeforeResume(ctx context.Context, q queryer, session, iss
 	return id, state, ended, started, err
 }
 
+type priorRoundMode int
+
+const (
+	priorNone priorRoundMode = iota
+	priorReplace
+	priorFinishSettled
+	priorSupersede
+)
+
 // scheduleRound records the run's round before its pull request: pending,
 // so the session's next Stop makes it due, or, with skip, skipped for that
 // reason (so no round runs after the pull request either). replace is a
@@ -1520,10 +1531,14 @@ func (s *Service) roundBeforeResume(ctx context.Context, q queryer, session, iss
 // nothing is, so two at once don't schedule two reviews. tr is the round's
 // triage (WP-692), recorded with it.
 func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace int64, replaceWhy, skip string, tr *triageRow) error {
-	return s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, 0, 0, replaceWhy, skip, tr)
+	mode := priorNone
+	if replace != 0 {
+		mode = priorReplace
+	}
+	return s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, mode, replaceWhy, skip, tr)
 }
 
-func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace, finishSettled, supersede int64, replaceWhy, skip string, tr *triageRow) error {
+func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, prev int64, mode priorRoundMode, replaceWhy, skip string, tr *triageRow) error {
 	raw, _ := json.Marshal(bp)
 	at := s.nowMS()
 	s.raced(ctx)
@@ -1535,36 +1550,41 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 		if latest != seen {
 			return fmt.Errorf("another wp ship of %s was handling its adversarial review at the same moment and went first; end your turn, it carries the round on: %w", g.label(), ErrConflict)
 		}
-		moved, err := s.setRound(ctx, t, replace, []string{RoundPending, RoundRunning}, RoundInterrupted, replaceWhy)
-		if err != nil {
-			return err
-		}
-		if moved && g.x != nil {
-			if err := s.stopRoundStep(ctx, t, g.x.ID, replace, "its review starts over"); err != nil {
-				return err
-			}
-		}
-		if finishSettled != 0 {
-			res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', ended_at = coalesce(ended_at, ?), updated_at = ? WHERE id = ? AND state = 'running'`,
-				at, at, finishSettled)
-			if err != nil {
-				return err
-			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				s.emitWorkLog(ctx, t, g.issueID, finishSettled, RoundDone)
-			}
-			if g.x != nil {
-				if err := s.stopRoundStep(ctx, t, g.x.ID, finishSettled, "another adversarial review starts for newer commits"); err != nil {
+		if prev != 0 {
+			switch mode {
+			case priorReplace:
+				moved, err := s.setRound(ctx, t, prev, []string{RoundPending, RoundRunning}, RoundInterrupted, replaceWhy)
+				if err != nil {
 					return err
 				}
-			}
-			if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, finishSettled); err != nil {
-				return err
-			}
-		}
-		if supersede != 0 && g.x != nil {
-			if err := s.stopRoundStep(ctx, t, g.x.ID, supersede, "another adversarial review starts"); err != nil {
-				return err
+				if moved && g.x != nil {
+					if err := s.stopRoundStep(ctx, t, g.x.ID, prev, "its review starts over"); err != nil {
+						return err
+					}
+				}
+			case priorFinishSettled:
+				res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', ended_at = coalesce(ended_at, ?), updated_at = ? WHERE id = ? AND state = 'running'`,
+					at, at, prev)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					s.emitWorkLog(ctx, t, g.issueID, prev, RoundDone)
+				}
+				if g.x != nil {
+					if err := s.stopRoundStep(ctx, t, g.x.ID, prev, "another adversarial review starts for newer commits"); err != nil {
+						return err
+					}
+				}
+				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, prev); err != nil {
+					return err
+				}
+			case priorSupersede:
+				if g.x != nil {
+					if err := s.stopRoundStep(ctx, t, g.x.ID, prev, "another adversarial review starts"); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		id, err := s.newReviewRoundIn(ctx, t, g.x, g.run, g.issueID, g.taskPID, g.lim.reviewPrompt(), at)
@@ -1594,17 +1614,8 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 		}
 		return nil
 	})
-	if err == nil {
-		var cancelled [3]int64
-		n := 0
-		for _, rid := range [3]int64{replace, finishSettled, supersede} {
-			if rid == 0 || slices.Contains(cancelled[:n], rid) {
-				continue
-			}
-			cancelled[n] = rid
-			n++
-			s.cancelRoundAudits(ctx, rid)
-		}
+	if err == nil && prev != 0 {
+		s.cancelRoundAudits(ctx, prev)
 	}
 	return err
 }

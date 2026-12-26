@@ -539,27 +539,11 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 					return in, terr
 				}
 				if tailState == RoundDone {
-					settled, _, _, serr := s.roundSettledCoverage(ctx, tailID, tailEnded, false)
+					settled, _, _, serr := s.roundSettledCoverage(ctx, tailID, tailEnded, true)
 					if serr != nil {
 						return in, serr
 					}
-					if settled {
-						in.SuccessorSettled = true
-					} else {
-						tailBP, berr := readRoundBeforePR(ctx, s.db.R, tailID)
-						if berr != nil {
-							return in, berr
-						}
-						if tailBP != nil && tailBP.CapBlocking > 0 {
-							var capArm bool
-							if cerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ? AND arm = ?)`, tailID, AgainCap).Scan(&capArm); cerr != nil {
-								return in, cerr
-							}
-							if capArm {
-								in.SuccessorSettled = true
-							}
-						}
-					}
+					in.SuccessorSettled = settled
 				}
 			}
 		}

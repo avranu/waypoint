@@ -731,6 +731,42 @@ func (s *Service) roundAuditFinishedAt(ctx context.Context, auditID int64) (int6
 	return finishedAt, nil
 }
 
+// doneAuditSHA returns auditID's trimmed ToSHA when it finished with readable
+// output, or "" otherwise.
+func (s *Service) doneAuditSHA(ctx context.Context, auditID int64) (string, error) {
+	if auditID == 0 {
+		return "", nil
+	}
+	ca, err := s.auditRow(ctx, auditID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	if ca != nil && ca.Status == AuditDone && !ca.readNothing() {
+		return strings.TrimSpace(ca.ToSHA), nil
+	}
+	return "", nil
+}
+
+// checkSupersededByErr reports whether a recorded CheckErr on storedBP is as
+// new as (or newer than) check audit cid, invalidating cid's ToSHA as coverage
+// (Audit #6278.3).
+func (s *Service) checkSupersededByErr(ctx context.Context, storedBP *beforePR, cid int64) (bool, error) {
+	if storedBP == nil || storedBP.CheckErr == "" {
+		return false, nil
+	}
+	if storedBP.CheckErrAt == 0 || cid == 0 {
+		return true, nil
+	}
+	var checkCreated int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	return storedBP.CheckErrAt >= checkCreated, nil
+}
+
 // roundSettledCoverage reports whether round is already settled (either decided
 // to open by reviewAgain with no active/disagreed/post-fix mark check and no
 // blocking cap halt, or finished with zero findings) — as opposed to an
@@ -766,9 +802,8 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, 
 		if err != nil {
 			return false, "", 0, err
 		}
-		var ca *CodeAudit
-		var checkCreated int64
 		var chk roundCheckInfo
+		var checkSHA string
 		if cid != 0 {
 			chk, err = s.roundCheckState(ctx, s.db.R, round, auditID, cid)
 			if err != nil {
@@ -778,22 +813,24 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, 
 			case checkQueued, checkRunning, checkDisagreed, checkResolvedFixed:
 				return false, "", 0, nil
 			}
-			ca, err = s.auditRow(ctx, cid)
-			if err != nil && !errors.Is(err, ErrNotFound) {
-				return false, "", 0, err
-			}
-			if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-				return false, "", 0, qerr
+			if chk.state == checkAgreed || chk.state == checkResolvedNoFix {
+				checkSHA, err = s.doneAuditSHA(ctx, cid)
+				if err != nil {
+					return false, "", 0, err
+				}
 			}
 		}
 		// Prefer the latest clean check audit's ToSHA unless a newer CheckErr
 		// superseded it (Audit #6278.3), then DecidedHeadSHA (covering
 		// check_err / failed-initial-check CreatePR retries on the exact
 		// decided commit, Audit #2825.6 & #2864.2), then the round audit's SHA.
-		checkSupersededByErr := storedBP != nil && storedBP.CheckErr != "" && (storedBP.CheckErrAt == 0 || storedBP.CheckErrAt >= checkCreated)
+		checkSuperseded, err := s.checkSupersededByErr(ctx, storedBP, cid)
+		if err != nil {
+			return false, "", 0, err
+		}
 		switch {
-		case !checkSupersededByErr && (chk.state == checkAgreed || chk.state == checkResolvedNoFix) && ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "":
-			coveredSHA = strings.TrimSpace(ca.ToSHA)
+		case !checkSuperseded && checkSHA != "":
+			coveredSHA = checkSHA
 		case storedBP != nil && strings.TrimSpace(storedBP.DecidedHeadSHA) != "":
 			coveredSHA = strings.TrimSpace(storedBP.DecidedHeadSHA)
 		default:
@@ -831,12 +868,8 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, 
 		if chk.state != checkAgreed {
 			return false, "", 0, nil
 		}
-		var checkCreated int64
-		if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-			return false, "", 0, qerr
-		}
-		if storedBP != nil && storedBP.CheckErr != "" && (storedBP.CheckErrAt == 0 || storedBP.CheckErrAt >= checkCreated) {
-			return false, "", 0, nil
+		if checkSuperseded, err := s.checkSupersededByErr(ctx, storedBP, cid); err != nil || checkSuperseded {
+			return false, "", 0, err
 		}
 		base := fmt.Sprintf(checkAuditKey, round)
 		var checkFindings int
@@ -849,15 +882,11 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, 
 		if checkFindings > 0 {
 			return false, "", 0, nil
 		}
-		ca, err := s.auditRow(ctx, cid)
-		if err != nil && !errors.Is(err, ErrNotFound) {
+		if coveredSHA, err = s.doneAuditSHA(ctx, cid); err != nil {
 			return false, "", 0, err
 		}
-		if ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "" {
-			coveredSHA = strings.TrimSpace(ca.ToSHA)
-		} else {
-			coveredSHA, err = s.roundAuditReviewedSHA(ctx, round, in.AuditID)
-			if err != nil {
+		if coveredSHA == "" {
+			if coveredSHA, err = s.roundAuditReviewedSHA(ctx, round, in.AuditID); err != nil {
 				return false, "", 0, err
 			}
 		}
@@ -883,34 +912,32 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, 
 }
 
 // settledHeadMoved compares the commit being shipped against a settled review
-// round's coveredSHA (preferring exact SHA equality over whole-second
-// timestamps, propagating branchTip lookup errors instead of failing open, and
-// falling back to refTime only when SHAs are absent or the caller omitted
-// HeadSHA) (WP-2834).
+// round's coveredSHA. When the caller supplies headSHA and coveredSHA is known,
+// SHA equality is authoritative (ignoring headTime clock skew). When headSHA is
+// omitted, branchTip is checked first (propagating lookup errors) and a newer
+// caller-supplied headTime still marks the head moved for HeadTime-only callers
+// (WP-2834).
 func (s *Service) settledHeadMoved(ctx context.Context, actor *Actor, bp beforePR, coveredSHA string, refTime, headTime int64, headSHA string, requireVerifiable bool) (moved, unverifiable bool, currentSHA string, err error) {
-	explicitSHA := strings.TrimSpace(headSHA)
-	if explicitSHA != "" && coveredSHA != "" {
-		return !sameSHA(explicitSHA, coveredSHA), false, explicitSHA, nil
-	}
-	currentSHA = explicitSHA
-	if currentSHA == "" {
+	if explicitSHA := strings.TrimSpace(headSHA); explicitSHA != "" {
+		if coveredSHA != "" {
+			return !sameSHA(explicitSHA, coveredSHA), false, explicitSHA, nil
+		}
+		currentSHA = explicitSHA
+	} else {
 		tip, terr := s.branchTip(ctx, actor, &bp)
 		if terr != nil {
 			return false, false, "", terr
 		}
 		currentSHA = strings.TrimSpace(tip)
-	}
-	if currentSHA != "" && coveredSHA != "" {
-		if !sameSHA(currentSHA, coveredSHA) {
+		if currentSHA != "" && coveredSHA != "" && !sameSHA(currentSHA, coveredSHA) {
 			return true, false, currentSHA, nil
 		}
-		if explicitSHA == "" && headTime > 0 && refTime > 0 && (headTime+1)*1000 > refTime {
-			return true, false, currentSHA, nil
-		}
-		return false, false, currentSHA, nil
 	}
 	if headTime > 0 && refTime > 0 && (headTime+1)*1000 > refTime {
 		return true, false, currentSHA, nil
+	}
+	if currentSHA != "" && coveredSHA != "" {
+		return false, false, currentSHA, nil
 	}
 	if requireVerifiable {
 		return true, true, currentSHA, nil
@@ -940,23 +967,15 @@ func (s *Service) roundSettledNeedsNewReview(ctx context.Context, actor *Actor, 
 // (WP-2834).
 func (s *Service) zeroFindingMovedHeadHold(ctx context.Context, actor *Actor, bp beforePR, round, audit, latestCheck int64) (string, error) {
 	strict := bp.facts != nil && bp.facts.noUndecidedRelease
-	var reviewedSHA string
-	var checkFinishedAt int64
-	if latestCheck != 0 {
-		ca, err := s.auditRow(ctx, latestCheck)
-		if err != nil && !errors.Is(err, ErrNotFound) {
-			return "", err
-		}
-		if ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "" {
-			reviewedSHA = strings.TrimSpace(ca.ToSHA)
-		}
-		checkFinishedAt, err = s.roundAuditFinishedAt(ctx, latestCheck)
-		if err != nil {
-			return "", err
-		}
+	reviewedSHA, err := s.doneAuditSHA(ctx, latestCheck)
+	if err != nil {
+		return "", err
+	}
+	checkFinishedAt, err := s.roundAuditFinishedAt(ctx, latestCheck)
+	if err != nil {
+		return "", err
 	}
 	if reviewedSHA == "" {
-		var err error
 		reviewedSHA, err = s.roundAuditReviewedSHA(ctx, round, audit)
 		if err != nil {
 			return "", err
