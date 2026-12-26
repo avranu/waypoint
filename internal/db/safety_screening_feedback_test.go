@@ -9,7 +9,7 @@ import (
 )
 
 // TestSafetyScreeningFeedbackMigration verifies the actual
-// 0403_safety_screening_feedback.sql migration file:
+// 0418_safety_screening_feedback.sql migration file:
 //   - creates safety_screen_history (with xcheck retry columns) and safety_feedback
 //   - adds request_id columns and goal_drift_flags.input_hash
 //   - upgrades legacy default task_safety gateway rows from 'free' to
@@ -20,7 +20,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("upgrades default free on routes gateway and sets sentinel", func(t *testing.T) {
-		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
+		w, body := migrateBefore(ctx, t, "0418_safety_screening_feedback.sql")
 		for _, q := range []string{
 			`INSERT INTO ai_providers(id, name, kind, base_url, api_key, created_at) VALUES (2, 'Other', 'openai', 'http://other/v1', 'k', 1), (9, 'LLM gateway', 'openai', 'http://gw/v1', 'k', 1)`,
 			`INSERT INTO server_settings(key, value) VALUES ('llm_gateway_provider', '9'), ('llm_gateway_extensions', 'routes,routing,feedback')`,
@@ -30,7 +30,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 				t.Fatalf("%s: %v", q, err)
 			}
 		}
-		if err := apply(ctx, w, "0403_safety_screening_feedback.sql", body); err != nil {
+		if err := apply(ctx, w, "0418_safety_screening_feedback.sql", body); err != nil {
 			t.Fatal(err)
 		}
 
@@ -75,7 +75,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 	})
 
 	t.Run("preserves admin-customized model on routes gateway", func(t *testing.T) {
-		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
+		w, body := migrateBefore(ctx, t, "0418_safety_screening_feedback.sql")
 		for _, q := range []string{
 			`INSERT INTO ai_providers(id, name, kind, base_url, api_key, created_at) VALUES (9, 'LLM gateway', 'openai', 'http://gw/v1', 'k', 1)`,
 			`INSERT INTO server_settings(key, value) VALUES ('llm_gateway_provider', '9'), ('llm_gateway_extensions', 'routes,routing,feedback')`,
@@ -85,7 +85,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 				t.Fatalf("%s: %v", q, err)
 			}
 		}
-		if err := apply(ctx, w, "0403_safety_screening_feedback.sql", body); err != nil {
+		if err := apply(ctx, w, "0418_safety_screening_feedback.sql", body); err != nil {
 			t.Fatal(err)
 		}
 		var got string
@@ -98,7 +98,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 	})
 
 	t.Run("prepends gateway free fallback even when another provider has a free fallback", func(t *testing.T) {
-		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
+		w, body := migrateBefore(ctx, t, "0418_safety_screening_feedback.sql")
 		for _, q := range []string{
 			`INSERT INTO ai_providers(id, name, kind, base_url, api_key, created_at) VALUES (2, 'Other', 'openai', 'http://other/v1', 'k', 1), (9, 'LLM gateway', 'openai', 'http://gw/v1', 'k', 1)`,
 			`INSERT INTO server_settings(key, value) VALUES ('llm_gateway_provider', '9'), ('llm_gateway_extensions', 'routes,routing,feedback')`,
@@ -108,7 +108,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 				t.Fatalf("%s: %v", q, err)
 			}
 		}
-		if err := apply(ctx, w, "0403_safety_screening_feedback.sql", body); err != nil {
+		if err := apply(ctx, w, "0418_safety_screening_feedback.sql", body); err != nil {
 			t.Fatal(err)
 		}
 		var gotModel, gotFB string
@@ -131,7 +131,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 	})
 
 	t.Run("trims fallbacks to 10 when prepending gateway free to a full 10-fallback chain", func(t *testing.T) {
-		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
+		w, body := migrateBefore(ctx, t, "0418_safety_screening_feedback.sql")
 		tenFallbacks := `[` +
 			`{"provider_id":2,"model":"m0"},` +
 			`{"provider_id":2,"model":"m1"},` +
@@ -152,7 +152,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 				t.Fatalf("%s: %v", q, err)
 			}
 		}
-		if err := apply(ctx, w, "0403_safety_screening_feedback.sql", body); err != nil {
+		if err := apply(ctx, w, "0418_safety_screening_feedback.sql", body); err != nil {
 			t.Fatal(err)
 		}
 		var gotModel, gotFB string
@@ -178,7 +178,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 	})
 
 	t.Run("leaves free untouched when gateway has no routes extension", func(t *testing.T) {
-		w, body := migrateBefore(ctx, t, "0403_safety_screening_feedback.sql")
+		w, body := migrateBefore(ctx, t, "0418_safety_screening_feedback.sql")
 		for _, q := range []string{
 			`INSERT INTO ai_providers(id, name, kind, base_url, api_key, created_at) VALUES (9, 'LLM gateway', 'openai', 'http://gw/v1', 'k', 1)`,
 			`INSERT INTO server_settings(key, value) VALUES ('llm_gateway_provider', '9'), ('llm_gateway_extensions', 'routing,feedback')`,
@@ -188,7 +188,7 @@ func TestSafetyScreeningFeedbackMigration(t *testing.T) {
 				t.Fatalf("%s: %v", q, err)
 			}
 		}
-		if err := apply(ctx, w, "0403_safety_screening_feedback.sql", body); err != nil {
+		if err := apply(ctx, w, "0418_safety_screening_feedback.sql", body); err != nil {
 			t.Fatal(err)
 		}
 		var got string
