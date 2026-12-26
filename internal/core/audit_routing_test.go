@@ -3164,3 +3164,46 @@ func TestLocalPoolPaceFiveHourTightWithoutSevenDay(t *testing.T) {
 		t.Fatalf("five-hour 50%% without seven_day = %+v, want zero localPoolPace", lpOK)
 	}
 }
+
+// TestCursorYieldDoesNotBypassUnattemptedTrailingGateway verifies that
+// localAuditFallbackModelAllowedOpt enforces the cursorYielding gateway-attempt
+// guard rather than short-circuiting through endsAtGW when a chain ends in
+// gateway/audit at a later slot that has not failed with a fallback-eligible
+// fault yet.
+func TestCursorYieldDoesNotBypassUnattemptedTrailingGateway(t *testing.T) {
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureGatewayAudit}
+	})
+	box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	pr := be.openMine()
+	now := be.clockNow()
+	seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
+	// Take the gateway runner offline so routeAuditChain leaves the chain as
+	// [cursor/grok-4.7-medium, gateway/audit] and Target A cannot advance to
+	// Slot 1.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET online = 0, last_seen_at = ? WHERE id = ?`, now.Add(-10*time.Minute).UnixMilli(), gw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5"}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	w := be.env.poll(be.admin, box, RunnerPoll{})
+	if w.Job == nil {
+		t.Fatal("expected Slot 0 cursor job to be dispatched")
+	}
+	var j AgentJob
+	if err := json.Unmarshal(w.Job.Input, &j); err != nil {
+		t.Fatal(err)
+	}
+	if j.CLI != "cursor" || j.Model != "grok-4.7-medium" {
+		t.Fatalf("dispatched %s/%s, want cursor/grok-4.7-medium (must not bypass unattempted trailing gateway/audit into local fallback)", j.CLI, j.Model)
+	}
+}

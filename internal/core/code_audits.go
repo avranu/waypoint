@@ -2606,26 +2606,30 @@ func (s *Service) localAuditFallbackModelAllowedOpt(ctx context.Context, a *Code
 	// ending at a spent Claude slot (including AuditCheck, Claude-only chains,
 	// and AllowClaudeSonnet without gateway, or an Antigravity fallback
 	// appended after a spent Claude slot; WP-2514).
-	endsAtGW := a.chain[n-1].CLI == GatewayCLI
-	endsAtDemotedCursorAfterGW := demotedCursorAfterFailedGW(a)
-	endsAtYieldedCursor := false
-	if cursorYielding && a.Slot < n && strings.EqualFold(a.chain[a.Slot].CLI, "cursor") {
-		if !slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI }) ||
-			slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return gatewayAttemptFallbackEligible(a, x) }) {
-			endsAtYieldedCursor = true
+	var endsAtSpentClaude bool
+	if cursorYielding {
+		if a.Slot >= n || !strings.EqualFold(a.chain[a.Slot].CLI, "cursor") {
+			return false
 		}
-	}
-	hasPriorGWOrYieldedCursor := slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == GatewayCLI }) ||
-		slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-			return x.Round == a.Retries && x.Outcome == "skipped" && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
-		})
-	endsAtLocalAfterGW := hasPriorGWOrYieldedCursor &&
-		(slices.Contains(localAuditFallbackCandidates, a.chain[n-1]) || isAntigravitySonnetModel(a.chain[n-1]))
-	endsAtSpentClaude := cand.CLI == assessorCLI && len(a.Attempts) > 0 &&
-		((a.chain[n-1].CLI == claudeCLI && a.Attempts[len(a.Attempts)-1].Outcome == "spent") ||
-			((isAntigravitySonnetModel(a.chain[n-1]) || a.chain[n-1] == antigravityAuditModel) && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == claudeCLI })))
-	if !endsAtGW && !endsAtDemotedCursorAfterGW && !endsAtYieldedCursor && !endsAtLocalAfterGW && !endsAtSpentClaude {
-		return false
+		if slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI }) &&
+			!slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return gatewayAttemptFallbackEligible(a, x) }) {
+			return false
+		}
+	} else {
+		endsAtGW := a.chain[n-1].CLI == GatewayCLI
+		endsAtDemotedCursorAfterGW := demotedCursorAfterFailedGW(a)
+		hasPriorGWOrYieldedCursor := slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == GatewayCLI }) ||
+			slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+				return x.Round == a.Retries && x.Outcome == "skipped" && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
+			})
+		endsAtLocalAfterGW := hasPriorGWOrYieldedCursor &&
+			(slices.Contains(localAuditFallbackCandidates, a.chain[n-1]) || isAntigravitySonnetModel(a.chain[n-1]))
+		endsAtSpentClaude = cand.CLI == assessorCLI && len(a.Attempts) > 0 &&
+			((a.chain[n-1].CLI == claudeCLI && a.Attempts[len(a.Attempts)-1].Outcome == "spent") ||
+				((isAntigravitySonnetModel(a.chain[n-1]) || a.chain[n-1] == antigravityAuditModel) && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == claudeCLI })))
+		if !endsAtGW && !endsAtDemotedCursorAfterGW && !endsAtLocalAfterGW && !endsAtSpentClaude {
+			return false
+		}
 	}
 	if s.reviewAuditLocalFallbackBlocked(ctx, a) {
 		return false
