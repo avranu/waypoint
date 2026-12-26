@@ -502,13 +502,13 @@ func TestCIBoardSlowJobKeptHistory(t *testing.T) {
 }
 
 // WP-2851: on reported hosts whose labels are the union of general, priority,
-// and urgent runners (like legba), urgent-lane and priority-lane jobs preempt
+// and urgent runners (e.g. runner-a), urgent-lane and priority-lane jobs preempt
 // older heavy jobs waiting at the same ready time.
 func TestSimulateCIQueueUrgentAndPriorityPreemptHeavy(t *testing.T) {
 	now := time.Date(2026, 12, 25, 18, 40, 0, 0, time.UTC)
 	m := func(n int) time.Time { return now.Add(time.Duration(n) * time.Minute) }
 	pool := []CIPoolRunner{
-		{Name: "legba", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-priority", "forgejo-ci-urgent"}, Capacity: 2},
+		{Name: "runner-a", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-priority", "forgejo-ci-urgent"}, Capacity: 2},
 	}
 	jobs := []simJob{
 		{id: 100, runsOn: []string{"forgejo-ci-heavy"}, dur: 20 * time.Minute},
@@ -545,7 +545,7 @@ func TestCIBoardUrgentCandidatePriority(t *testing.T) {
 	}
 	e.s.Forges = cl
 	if err := e.s.SetCIPool(e.ctx, e.admin, f.ID, []CIPoolRunner{
-		{Name: "legba", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-priority", "forgejo-ci-urgent"}, Capacity: 2},
+		{Name: "runner-a", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-priority", "forgejo-ci-urgent"}, Capacity: 2},
 	}); err != nil {
 		t.Fatal(err)
 	}

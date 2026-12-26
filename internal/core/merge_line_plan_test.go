@@ -178,6 +178,12 @@ func TestPlanLine(t *testing.T) {
 		{name: "saturated urgent front already on tip and full-running keeps speculative batch", snap: lineSnap{
 			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), e(2)}, Saturated: true, BatchDepth: 2,
 			Cands: []lineCand{cand(6, candRunning, 1, 2)}}},
+		{name: "saturated urgent front on tip and full-passed merges without cancelling speculative batch", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), true, false), e(2)}, Saturated: true, BatchDepth: 2,
+			Cands: []lineCand{cand(6, candRunning, 1, 2)}}, want: []lineAction{merge(1, 0)}},
+		{name: "saturated urgent front covered by passed non-urgent candidate merges without cancelling speculative batch", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), e(2)}, Saturated: true, BatchDepth: 2,
+			Cands: []lineCand{cand(5, candPassed, 1), cand(6, candRunning, 1, 2)}}, want: []lineAction{merge(1, 5)}},
 		{name: "saturated urgent front already on tip and full-running starts no duplicate place-1 candidate", snap: lineSnap{
 			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), e(2)}, Saturated: true, BatchDepth: 2}},
 	}
