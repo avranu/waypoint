@@ -2893,13 +2893,9 @@ func (s *Service) sessionHoldsIssueRunTx(ctx context.Context, q queryer, issueID
 	return runSess.Valid && runSess.Int64 == sessionID, nil
 }
 
-// sessionHoldsLiveClaim reports whether sessionID itself owns an unexpired
+// sessionHoldsLiveClaimTx reports whether sessionID itself owns an unexpired
 // claim on iss (via its latest open or paused holding run). Fails closed
 // (returns true) on unexpected DB read errors.
-func (s *Service) sessionHoldsLiveClaim(ctx context.Context, iss *Issue, sessionID, now int64) bool {
-	return s.sessionHoldsLiveClaimTx(ctx, s.db.R, iss, sessionID, now)
-}
-
 func (s *Service) sessionHoldsLiveClaimTx(ctx context.Context, q queryer, iss *Issue, sessionID, now int64) bool {
 	if iss == nil || iss.ID == 0 || iss.ClaimedBy == "" || sessionID <= 0 {
 		return false
