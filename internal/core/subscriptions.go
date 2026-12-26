@@ -72,6 +72,11 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"hub", nil, func(_ context.Context, _ *Actor, e *Event) { s.Hub.Publish(e) }},
 				{"prWait", nil, func(_ context.Context, _ *Actor, e *Event) { s.prWait.wake(e) }},
 				{"stackParentMerged", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onStackParentMerged(ctx, e) }},
+				{"auditLandingCache", kinds(EvRunnerJobFinished), func(_ context.Context, _ *Actor, e *Event) {
+					if kind, _ := e.Data["kind"].(string); kind == JobAudit {
+						s.invalidateAuditLandingCache()
+					}
+				}},
 			}},
 			{"notify", kernel.SeesVisible, []subscription{
 				{"notifyFor", nil, func(ctx context.Context, actor *Actor, e *Event) { s.notifyFor(ctx, actor, e) }},

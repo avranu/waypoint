@@ -26,6 +26,21 @@ var reviewKeyRE = lazyre.New(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
 // reviewStatsSpan is how far back the usual durations are read.
 const reviewStatsSpan = 14 * 24 * time.Hour
 
+// sqlAuditProgressRunsByCLI reads the 40 newest done audit durations for a
+// specific CLI via runner_jobs_audit_finished (0414_runner_jobs_audit_stats_index.sql)
+// without a temp B-tree or main-table reads (WP-2888).
+const sqlAuditProgressRunsByCLI = `SELECT started_at, finished_at FROM runner_jobs
+	WHERE ` + sqlAuditFinishedRunnerJob + ` AND state = 'done'
+	AND cli = ? AND finished_at > ? ORDER BY id DESC LIMIT 40`
+
+// sqlAuditProgressRunsAll reads the 40 newest done audit durations across all
+// CLIs when an audit has no job yet, bounding the scan to the last
+// reviewStatsSpan via runner_jobs_prune instead of runner_jobs_state (WP-2888).
+const sqlAuditProgressRunsAll = `SELECT started_at, finished_at FROM runner_jobs
+	WHERE ` + sqlGuardFinishedRunnerJob + ` AND +state = 'done'
+	AND kind = ? AND source != ? AND started_at IS NOT NULL
+	AND finished_at > ? ORDER BY id DESC LIMIT 40`
+
 // durStats are how long recent runs of a stage took.
 type durStats struct {
 	n        int
@@ -248,8 +263,12 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 	hasJob := a.jobID.Valid && q.QueryRowContext(ctx, `SELECT j.owner_id, j.state, j.cli, j.runner_name, j.created_at, j.started_at, `+jobLogSizeExpr+`, r.last_seen_at
 		FROM runner_jobs j LEFT JOIN runners r ON r.id = j.runner_id WHERE j.id = ?`, a.jobID.Int64).
 		Scan(&j.ownerID, &j.state, &j.cli, &j.runner, &j.created, &j.started, &j.logSize, &j.runnerSeen) == nil
-	runs := durationsOf(ctx, q, `SELECT started_at, finished_at FROM runner_jobs WHERE kind = ? AND source != ? AND state = 'done' AND started_at IS NOT NULL
-		AND finished_at > ? AND (? = '' OR cli = ?) ORDER BY id DESC LIMIT 40`, JobAudit, prepAgentSource, now-reviewStatsSpan.Milliseconds(), j.cli, j.cli)
+	var runs durStats
+	if j.cli != "" {
+		runs = durationsOf(ctx, q, sqlAuditProgressRunsByCLI, j.cli, now-reviewStatsSpan.Milliseconds())
+	} else {
+		runs = durationsOf(ctx, q, sqlAuditProgressRunsAll, JobAudit, prepAgentSource, now-reviewStatsSpan.Milliseconds())
+	}
 	name := fmt.Sprintf("Audit #%d", auditID)
 	if len(chain) > 1 {
 		name += fmt.Sprintf(" (model %d of %d in its chain)", a.slot+1, len(chain))
