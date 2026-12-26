@@ -48,6 +48,27 @@ var (
 	coderabbitRateLimitWaitRE    = lazyre.New(`(?i)\b(?:wait|in|after)\s+\*{0,2}(?:(\d+)\s+hours?(?:\s*(?:,|and)?\s*(\d+)\s+minutes?)?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+minutes?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+seconds?)\*{0,2}`)
 )
 
+// defaultTrustedRelayedReviewBots is the default explicit allowlist of bot
+// accounts whose mirror-relayed PR review notes and threads are admitted
+// without human outside-text approval (WP-2705). Exact GitHub/Forgejo "[bot]"
+// logins only: never bare names without "[bot]" and never wildcard suffixes
+// like "*-bot".
+var defaultTrustedRelayedReviewBots = []string{
+	"coderabbitai[bot]",
+}
+
+// defaultTrustedRelayedBot reports whether login is on the default allowlist
+// (exact case-insensitive match). Used by pure helpers without DB access.
+func defaultTrustedRelayedBot(login string) bool {
+	l := strings.TrimSpace(login)
+	for _, a := range defaultTrustedRelayedReviewBots {
+		if strings.EqualFold(l, a) {
+			return true
+		}
+	}
+	return false
+}
+
 // isCodeRabbitBotLogin reports whether login is CodeRabbit's exact GitHub App
 // bot account ("coderabbitai[bot]"). Bare "coderabbitai" without "[bot]" is
 // rejected so a regular user account cannot impersonate CodeRabbit (WP-2705).

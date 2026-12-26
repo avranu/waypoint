@@ -210,6 +210,21 @@ func mirrorAccount(in string) (string, error) {
 	return in, nil
 }
 
+// isMirrorAccount reports whether login matches f's configured mirror account
+// (case-insensitive). A forge's mirror account is a relay-only transport and is
+// never treated as an authorized content author on its own, even when listed in
+// forge_people (WP-2705).
+func isMirrorAccount(f *Forge, login string) bool {
+	if f == nil {
+		return false
+	}
+	m := strings.TrimSpace(f.MirrorAccount)
+	if m == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(login), m)
+}
+
 // mirrorPrivate checks the paths a mirror keeps private and stores them one
 // a line.
 func mirrorPrivate(in []string) (string, error) {

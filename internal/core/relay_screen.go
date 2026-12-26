@@ -13,42 +13,6 @@ import (
 
 const trustedRelayedReviewBotsSetting = "trusted_relayed_review_bots"
 
-// defaultTrustedRelayedReviewBots is the default explicit allowlist of bot
-// accounts whose mirror-relayed PR review notes and threads are admitted
-// without human outside-text approval (WP-2705). Exact GitHub/Forgejo "[bot]"
-// logins only: never bare names without "[bot]" and never wildcard suffixes
-// like "*-bot".
-var defaultTrustedRelayedReviewBots = []string{
-	"coderabbitai[bot]",
-}
-
-// defaultTrustedRelayedBot reports whether login is on the default allowlist
-// (exact case-insensitive match). Used by pure helpers without DB access.
-func defaultTrustedRelayedBot(login string) bool {
-	l := strings.TrimSpace(login)
-	for _, a := range defaultTrustedRelayedReviewBots {
-		if strings.EqualFold(l, a) {
-			return true
-		}
-	}
-	return false
-}
-
-// isMirrorAccount reports whether login matches f's configured mirror account
-// (case-insensitive). A forge's mirror account is a relay-only transport and is
-// never treated as an authorized content author on its own, even when listed in
-// forge_people (WP-2705).
-func isMirrorAccount(f *Forge, login string) bool {
-	if f == nil {
-		return false
-	}
-	m := strings.TrimSpace(f.MirrorAccount)
-	if m == "" {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(login), m)
-}
-
 // validTrustedRelayedReviewBot reports whether login is a valid exact bot
 // account for the relayed PR review-bot allowlist: non-empty, no whitespace or
 // glob wildcards, and ending with "[bot]" (so bare accounts like "coderabbitai"
