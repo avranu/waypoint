@@ -54,8 +54,8 @@ var (
 	auditRejectIntentRE   = lazyre.New(`(?i)\b(?:reject|dismiss|rejected)\b`)
 	auditFixIntentRE      = lazyre.New(`(?i)\b(?:fix|fixed|resolve)\b`)
 	auditMarkCmdRE        = lazyre.New(`(?i)^\s*wp\s+audit\s+mark\b`)
-	auditMarkSettledRE    = lazyre.New(`(?i)\b(?:rejected|fixed)\b`)
-	auditMarkOpenStateRE  = lazyre.New(`(?i)\b(?:open|confirmed)\b`)
+	auditTitleMarkCmdRE   = lazyre.New(`(?i)\bwp\s+audit\s+mark\b`)
+	auditTitleOpenConfirm = lazyre.New(`(?i)(?:\b(?:mark|set|keep|leave)\b[^,;:]{0,40}\b(?:audit|finding|findings)\b[^,;:]{0,40}\b(?:as\s+)?(?:open|confirmed)\b|\b(?:mark|set)\b[^,;:]{0,30}\b(?:as\s+)?(?:open|confirmed)\b|\bconfirm\s+(?:audit\s+)?finding\b)`)
 	auditFindingRangeRE   = lazyre.New(`([1-9]\d*)\.([1-9]\d*)\s*[-–—]\s*(?:([1-9]\d*)\.)?([1-9]\d*)`)
 	auditFindingDigitsRE  = lazyre.New(`([1-9]\d*)\.([1-9]\d*)`)
 	explicitRepoPRRE      = lazyre.New(`\b([\w.-]+/[\w.-]+)#([1-9]\d*)\b`)
@@ -63,9 +63,12 @@ var (
 	prematurePrereqRE     = lazyre.New(`(?i)\b(?:once|after|when)\s+([A-Z][A-Z0-9]{1,9}-\d+)\s+is\s+(?:done|released|merged|shipped|complete|completed)\b`)
 	postMergeTitleRE      = lazyre.New(`(?i)\b(?:after\b.*\b(?:merg|deploy)|roll\s*out\b.*\b(?:merged|pr\b|#\d+)|deploy\b.*\b(?:after|merged|pr\s*#?\d+)|once\b.*\b(?:merged|lands)|backport|revert|cherry[- ]?pick|post[- ]?(?:merge|deploy)|follow[- ]?up)\b`)
 	preMergeFilingTitleRE = lazyre.New(`(?i)\b(?:close\s+(?:this\s+|the\s+)?pr\b|merge\s+(?:this\s+|the\s+)?pr\b|failed\s+codeql|codeql\s+(?:report|image|scan|check)|fix\s+ci\s+(?:on|for)\s+pr\b|rebase\s+pr\b)`)
+	codeqlTitleRE         = lazyre.New(`(?i)\b(?:failed\s+codeql|codeql\s+(?:report|image|scan|check))\b`)
 	preShipVetoRE         = lazyre.New(`(?i)\b(?:investigate|why\b|debug|diagnose|do\s+not|don't|never)\b`)
 	preShipTitleRE        = lazyre.New(`(?i)(?:\bwp\s+(?:ship|safety\s+release|stage\s+(?:settle|abort)|audit\s+mark)\b|\b(?:safety\s+screen|plan\s+stage|codeql\s+(?:report|image|scan|check)|open\s+(?:the\s+)?pr\s+for|close\s+(?:this\s+|the\s+)?pr\b|reject\s+audit\s+finding|dismiss\s+audit\s+finding))`)
 	preShipCellCmdRE      = lazyre.New(`(?i)^\s*wp\s+(?:ship|safety\s+release|stage\s+(?:settle|abort)|audit\s+mark)\b`)
+	readOnlyPRDiagCmdRE   = lazyre.New(`(?i)^\s*(?:curl|wget|cat|wp\s+codeql|gh\s+pr\s+view)\b`)
+	mutatingHTTPFlagRE    = lazyre.New(`(?i)(?:^|\s)(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request(?:=|\s+)(?:POST|PUT|PATCH|DELETE)|-d\b|--data\b|-F\b|--form\b|-T\b|--upload-file\b|--post-data\b|--post-file\b)`)
 	commandPathTokenRE    = lazyre.New(`/[^\s'"` + "`" + `;&|<>(),\[\]{}$]+`)
 )
 
@@ -174,12 +177,138 @@ func isBoundedAuditSpan(text string, start, end int) bool {
 	return true
 }
 
+// splitSimpleShellTokens splits a single non-compound shell command into
+// tokens while respecting single and double quotes so quoted flag messages
+// (e.g. `-m "still open"`) do not masquerade as positional verdict tokens.
+func splitSimpleShellTokens(s string) []string {
+	var toks []string
+	var cur strings.Builder
+	inToken := false
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if ch == '\\' && quote == '"' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			inToken = true
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			if inToken {
+				toks = append(toks, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+		inToken = true
+	}
+	if inToken {
+		toks = append(toks, cur.String())
+	}
+	return toks
+}
+
+// auditMarkVerdict extracts the verdict positional argument ("open",
+// "confirmed", "fixed", or "rejected") from a `wp audit mark ...` command
+// slice, skipping value-taking flags (-m, --note, --issue, --evidence, -p,
+// --project, --reason). Returns "open"/"confirmed" immediately if present so
+// callers fail closed; returns "" when no verdict is found.
+func auditMarkVerdict(cmd string) string {
+	toks := splitSimpleShellTokens(cmd)
+	if len(toks) < 4 || !strings.EqualFold(toks[0], "wp") || !strings.EqualFold(toks[1], "audit") || !strings.EqualFold(toks[2], "mark") {
+		return ""
+	}
+	settled := ""
+	skipNext := false
+	for _, raw := range toks[3:] {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(raw, "-") {
+			low := strings.ToLower(raw)
+			if !strings.Contains(low, "=") {
+				switch low {
+				case "-m", "--note", "--issue", "--evidence", "-p", "--project", "--reason":
+					skipNext = true
+				}
+			}
+			continue
+		}
+		switch strings.ToLower(strings.TrimRight(raw, ".,;:!?\"')")) {
+		case "open":
+			return "open"
+		case "confirmed":
+			return "confirmed"
+		case "rejected":
+			settled = "rejected"
+		case "fixed":
+			settled = "fixed"
+		}
+	}
+	return settled
+}
+
+// auditTitleRequestsOpenOrConfirm reports whether a request title explicitly
+// asks to mark/set an audit finding to a non-settled state (open or confirmed)
+// or names `wp audit mark` without a settled verdict.
+func auditTitleRequestsOpenOrConfirm(title string) bool {
+	if loc := auditTitleMarkCmdRE.FindStringIndex(title); loc != nil {
+		v := auditMarkVerdict(title[loc[0]:])
+		if v != "rejected" && v != "fixed" {
+			return true
+		}
+	}
+	return auditTitleOpenConfirm.MatchString(title)
+}
+
+// isPreShipCellCmd reports whether cmd is a single, non-compound pre-ship
+// workflow command (wp ship, wp safety release, wp stage settle|abort, or
+// wp audit mark with a settled verdict rejected|fixed).
+func isPreShipCellCmd(cmd string) bool {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" || shellCompoundOpRE.MatchString(cmd) || auditReopenRE.MatchString(cmd) {
+		return false
+	}
+	if auditMarkCmdRE.MatchString(cmd) {
+		v := auditMarkVerdict(cmd)
+		return v == "rejected" || v == "fixed"
+	}
+	return preShipCellCmdRE.MatchString(cmd)
+}
+
+// isReadOnlyPRDiagnosticCellCmd reports whether cmd is a single, non-compound
+// read-only diagnostic fetch (e.g. curl/wget of a CodeQL report, wp codeql, or
+// gh pr view) without HTTP mutation flags.
+func isReadOnlyPRDiagnosticCellCmd(cmd string) bool {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" || shellCompoundOpRE.MatchString(cmd) || auditReopenRE.MatchString(cmd) || auditMarkCmdRE.MatchString(cmd) {
+		return false
+	}
+	return readOnlyPRDiagCmdRE.MatchString(cmd) && !mutatingHTTPFlagRE.MatchString(cmd)
+}
+
 // extractAuditFindingRefs extracts explicit (auditID, ordinal) references from
 // title and command cells when clearly in an audit-finding context. Fails
-// closed (returns nil, false) on reopen asks or unparseable/oversized ranges
-// so a partial subset is never treated as "all referenced findings".
+// closed (returns nil, false) on reopen/open/confirmed/vetoed asks or
+// unparseable/oversized ranges so a partial subset is never treated as "all
+// referenced findings".
 func extractAuditFindingRefs(title string, cells []CellInput) (refs []auditFindingRef, actionIntent bool) {
-	if auditReopenRE.MatchString(title) {
+	if auditReopenRE.MatchString(title) || preShipVetoRE.MatchString(title) || auditTitleRequestsOpenOrConfirm(title) {
 		return nil, false
 	}
 	seen := map[auditFindingRef]bool{}
@@ -238,14 +367,27 @@ func extractAuditFindingRefs(title string, cells []CellInput) (refs []auditFindi
 		return true
 	}
 
+	hasAnyCell := false
 	hasNonAuditCell := false
 	parsedAuditCell := false
 	for _, c := range cells {
 		cmd := strings.TrimSpace(c.Command)
-		if auditReopenRE.MatchString(cmd) || (auditMarkCmdRE.MatchString(cmd) && auditMarkOpenStateRE.MatchString(cmd)) {
+		if cmd == "" {
+			continue
+		}
+		hasAnyCell = true
+		if auditReopenRE.MatchString(cmd) {
 			return nil, false
 		}
-		if shellCompoundOpRE.MatchString(cmd) || !auditMarkCmdRE.MatchString(cmd) || !auditMarkSettledRE.MatchString(cmd) {
+		if shellCompoundOpRE.MatchString(cmd) || !auditMarkCmdRE.MatchString(cmd) {
+			hasNonAuditCell = true
+			continue
+		}
+		v := auditMarkVerdict(cmd)
+		if v == "open" || v == "confirmed" {
+			return nil, false
+		}
+		if v != "rejected" && v != "fixed" {
 			hasNonAuditCell = true
 			continue
 		}
@@ -263,7 +405,10 @@ func extractAuditFindingRefs(title string, cells []CellInput) (refs []auditFindi
 		if !parseText(title) {
 			return nil, false
 		}
-		if len(refs) > 0 && !hasNonAuditCell && auditTitleActionRE.MatchString(title) && !auditPostHocVetoRE.MatchString(title) && !auditCompoundTitleRE.MatchString(title) {
+		// Title-based audit intent applies only when no executable command
+		// cells are present (prose RequestAction); requests with command cells
+		// must have every non-empty cell be a pure settled wp audit mark.
+		if !hasAnyCell && len(refs) > 0 && auditTitleActionRE.MatchString(title) && !auditPostHocVetoRE.MatchString(title) && !auditCompoundTitleRE.MatchString(title) {
 			actionIntent = true
 		}
 	}
@@ -330,42 +475,71 @@ func extractSingleTitlePRRef(title, defaultRepo string) (string, int, bool) {
 // pre-ship or pre-merge workflow gate (e.g. wp ship, safety screen release,
 // Plan stage settle/abort, CodeQL report fetch, audit finding rejection) that
 // becomes meaningless once the issue is Done or the PR merges.
+//
+// When any non-empty command cell is present, EVERY non-empty cell must be a
+// pure non-compound pre-ship command; non-pre-ship cells (such as ops commands
+// or `wp audit mark ... open|confirmed`) never fall back to title matching.
 func isPreShipWorkflowRequest(kind, title string, cells []CellInput) bool {
 	if kind != RequestAction && kind != RequestCommand {
 		return false
 	}
-	if postMergeTitleRE.MatchString(title) || preShipVetoRE.MatchString(title) || auditCompoundTitleRE.MatchString(title) || auditReopenRE.MatchString(title) {
+	if postMergeTitleRE.MatchString(title) || preShipVetoRE.MatchString(title) || auditCompoundTitleRE.MatchString(title) || auditReopenRE.MatchString(title) || auditTitleRequestsOpenOrConfirm(title) {
 		return false
 	}
-	hasPreShipCell := false
-	hasNonPreShipCell := false
-	hasCompoundCell := false
+	hasAnyCell := false
 	for _, c := range cells {
 		cmd := strings.TrimSpace(c.Command)
 		if cmd == "" {
 			continue
 		}
-		if shellCompoundOpRE.MatchString(cmd) {
-			hasCompoundCell = true
-			hasNonPreShipCell = true
-			continue
-		}
-		if preShipCellCmdRE.MatchString(cmd) && (!auditMarkCmdRE.MatchString(cmd) || !auditMarkOpenStateRE.MatchString(cmd)) {
-			hasPreShipCell = true
-		} else {
-			hasNonPreShipCell = true
+		hasAnyCell = true
+		if !isPreShipCellCmd(cmd) {
+			return false
 		}
 	}
-	if hasPreShipCell {
-		// Every command cell must be a pure pre-ship workflow command; a mixed
-		// multi-cell or compound ops command (e.g. wp ship + make deploy-prod)
-		// is NOT purely pre-ship.
-		return !hasNonPreShipCell && !hasCompoundCell
-	}
-	if hasCompoundCell {
-		return false
+	if hasAnyCell {
+		return true
 	}
 	return preShipTitleRE.MatchString(title)
+}
+
+// isPreMergePRRequest reports whether a request is a pre-merge PR action or
+// diagnostic (close/merge/rebase PR, fix CI on PR, CodeQL report fetch) whose
+// executable cells—when present—are strictly pre-ship commands or a single
+// read-only CodeQL diagnostic command, never compound or arbitrary ops cells.
+func isPreMergePRRequest(kind, title string, cells []CellInput) bool {
+	if postMergeTitleRE.MatchString(title) || preShipVetoRE.MatchString(title) || auditCompoundTitleRE.MatchString(title) || auditReopenRE.MatchString(title) || auditTitleRequestsOpenOrConfirm(title) {
+		return false
+	}
+	if !preMergeFilingTitleRE.MatchString(title) {
+		return false
+	}
+	if kind == RequestQuestion || kind == RequestPermission || kind == RequestChange {
+		return true
+	}
+	if kind != RequestAction && kind != RequestCommand {
+		return false
+	}
+	var nonEmpty []string
+	for _, c := range cells {
+		if cmd := strings.TrimSpace(c.Command); cmd != "" {
+			nonEmpty = append(nonEmpty, cmd)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return true
+	}
+	allPreShip := true
+	for _, cmd := range nonEmpty {
+		if !isPreShipCellCmd(cmd) {
+			allPreShip = false
+			break
+		}
+	}
+	if allPreShip {
+		return true
+	}
+	return len(nonEmpty) == 1 && codeqlTitleRE.MatchString(title) && isReadOnlyPRDiagnosticCellCmd(nonEmpty[0])
 }
 
 // findEmbeddedJobWorktree returns the first ephemeral runner job worktree path
@@ -554,7 +728,7 @@ func isCodeScopedOrPreShip(kind, title string, cells []CellInput) bool {
 	if kind == RequestQuestion || kind == RequestPermission || kind == RequestChange {
 		return true
 	}
-	return isPreShipWorkflowRequest(kind, title, cells) || (preMergeFilingTitleRE.MatchString(title) && !preShipVetoRE.MatchString(title))
+	return isPreShipWorkflowRequest(kind, title, cells) || isPreMergePRRequest(kind, title, cells)
 }
 
 func changeFilesFingerprint(files []storedFile, message string) string {
@@ -778,24 +952,21 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 // lookupSinglePRStateTx looks up the terminal state ('merged' or 'closed') and
 // timestamp of repo#number, scoping to projectID's forge when attached (and
 // failing closed if multiple forges host the same repo without a project link).
-// When actor != nil, enforces project visibility so callers cannot probe PR
-// existence or state in hidden projects.
+// Always requires a non-nil actor with a user and enforces project visibility
+// so callers cannot probe PR existence or state in hidden projects (fail-closed).
 func (s *Service) lookupSinglePRStateTx(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64, repo string, number int) (state string, doneAt int64, ok bool, err error) {
-	if repo == "" || number <= 0 {
+	if repo == "" || number <= 0 || actor == nil || actor.User == nil {
 		return "", 0, false, nil
 	}
+	vis, vargs := visibleSQL("vr.project_id", actor)
 	where := []string{
 		"pr.repo = ? COLLATE NOCASE",
 		"pr.number = ?",
 		"pr.state IN ('merged', 'closed')",
 		"pr.outside = 0",
+		`EXISTS (SELECT 1 FROM project_repos vr WHERE vr.forge_id = pr.forge_id AND vr.repo = pr.repo COLLATE NOCASE AND ` + vis + `)`,
 	}
-	args := []any{repo, number}
-	if actor != nil {
-		vis, vargs := visibleSQL("vr.project_id", actor)
-		where = append(where, `EXISTS (SELECT 1 FROM project_repos vr WHERE vr.forge_id = pr.forge_id AND vr.repo = pr.repo COLLATE NOCASE AND `+vis+`)`)
-		args = append(args, vargs...)
-	}
+	args := append([]any{repo, number}, vargs...)
 	if projectID.Valid {
 		where = append(where, `(
 			EXISTS (SELECT 1 FROM project_repos rr WHERE rr.project_id = ? AND rr.forge_id = pr.forge_id AND rr.repo = pr.repo COLLATE NOCASE)
@@ -936,7 +1107,7 @@ func (s *Service) checkFilingMootTx(ctx context.Context, t *tx, actor *Actor, pr
 
 	// 4. Title explicitly names a single PR for a pre-merge action/diagnostic
 	// (CodeQL report, close PR, merge, fix CI) and that PR is already merged or closed.
-	if preMergeFilingTitleRE.MatchString(in.Title) && !preShipVetoRE.MatchString(in.Title) {
+	if isPreMergePRRequest(in.Kind, in.Title, cells) {
 		var sessID sql.NullInt64
 		if sess != nil {
 			sessID = sql.NullInt64{Int64: sess.ID, Valid: true}

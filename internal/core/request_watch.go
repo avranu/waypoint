@@ -997,13 +997,12 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 	defRepo := s.defaultRepoForRequestTx(ctx, q, projectID, sessionID)
 	if isCodeScopedOrPreShip(kind, title, cells) {
 		if prRepo, prNum, ok := extractSingleTitlePRRef(title, defRepo); ok {
-			var ownerActor *Actor
 			var isAdmin bool
 			if err := q.QueryRowContext(ctx, `SELECT is_admin FROM users WHERE id = ?`, userID).Scan(&isAdmin); err == nil {
-				ownerActor = &Actor{User: &User{ID: userID, IsAdmin: isAdmin}}
-			}
-			if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, ownerActor, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
-				return fmt.Sprintf("Closed automatically: pull request %s#%d is %s since this was asked, so it is moot.", prRepo, prNum, prState)
+				ownerActor := &Actor{User: &User{ID: userID, IsAdmin: isAdmin}}
+				if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, ownerActor, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
+					return fmt.Sprintf("Closed automatically: pull request %s#%d is %s since this was asked, so it is moot.", prRepo, prNum, prState)
+				}
 			}
 		}
 	}
