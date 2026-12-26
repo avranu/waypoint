@@ -1010,6 +1010,29 @@ func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
 	if _, err := r.s.db.W.Exec(`UPDATE projects SET description = 'Top secret private project' WHERE id = ?`, priv.ID); err != nil {
 		t.Fatal(err)
 	}
+	// Guest-only project: r.ana has only a single shared issue, NOT project membership.
+	guestProj := r.project(other, "GuestOnlyProj", "")
+	if _, err := r.s.db.W.Exec(`UPDATE projects SET description = 'Guest-only private description' WHERE id = ?`, guestProj.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'Other/GuestSecretRepo', 1000)`, guestProj.ID, forge.ID); err != nil {
+		t.Fatal(err)
+	}
+	guestIss := r.issue(other, IssueInput{Project: guestProj.Key, Title: "Shared issue"})
+	if _, err := r.s.db.W.Exec(`INSERT INTO issue_shares(issue_id, user_id, role, created_by, created_at) VALUES (?, ?, 'viewer', ?, 1000)`, guestIss.ID, r.ana.User.ID, other.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Cross-editor isolation: r.bob is an editor on r.p (can view r.p's requests),
+	// and r.bob is a member of RD and UL, but NOT of anaOnlyProj. So anaOnlyProj
+	// MUST NOT leak into r.p's review prompt!
+	if _, err := r.s.db.W.Exec(`INSERT OR REPLACE INTO project_members(project_id, user_id, role, created_at) VALUES (?, ?, 'editor', 1000), (?, ?, 'viewer', 1000), (?, ?, 'viewer', 1000)`,
+		r.p.ID, r.bob.User.ID, rd.ID, r.bob.User.ID, ul.ID, r.bob.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	anaOnlyProj := r.project(r.ana, "AnaPrivateProj", "")
+	if _, err := r.s.db.W.Exec(`UPDATE projects SET description = 'Ana private project unseen by bob' WHERE id = ?`, anaOnlyProj.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	var mu sync.Mutex
 	var calls []capturedGatewayCall
@@ -1057,7 +1080,7 @@ func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
 			t.Errorf("review prompt missing visible workspace context %q", want)
 		}
 	}
-	for _, leak := range []string{"SecretProject", priv.Key, "secretpass", "token=leaked"} {
+	for _, leak := range []string{"SecretProject", priv.Key, "GuestOnlyProj", "GuestSecretRepo", "AnaPrivateProj", anaOnlyProj.Key, "secretpass", "token=leaked"} {
 		if strings.Contains(userPrompt, leak) {
 			t.Errorf("review prompt leaked forbidden data %q", leak)
 		}
@@ -1077,5 +1100,51 @@ func TestRequestReviewDefenseInDepthOnWHERR39(t *testing.T) {
 	}
 	if rv.SuggestedAlternative == "" {
 		t.Errorf("expected concrete SuggestedAlternative after guardrail escalation")
+	}
+}
+
+// TestRequestReviewFloorMissDoesNotParkCodeReview proves that when
+// request_review (held to elevatedAuditBar) gets a 503 no_model_at_bar with
+// Retry-After on the shared "review,free" route, the floor-miss park is scoped
+// to request_review and never blocks code review (which runs at reviewFloorBar).
+func TestRequestReviewFloorMissDoesNotParkCodeReview(t *testing.T) {
+	r := newReqEnv(t)
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, body capturedGatewayCall) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1800")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"no model at claude haiku bar"}}`))
+	})
+	gwID := r.s.gatewayID(r.ctx)
+
+	req := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "Run migration check",
+		Cells:   []CellInput{{Command: "go test ./internal/db/..."}},
+	})
+	r.s.Wait()
+
+	// request_review itself MUST be parked on its own floor-miss wait, and
+	// RequeueWait left the row pending with 0 burned attempts.
+	if w := r.s.askParkedTask(gwID, "review,free", "", requestReviewAITask); w == nil {
+		t.Fatalf("expected request_review to be parked after no_model_at_bar + Retry-After")
+	}
+	if w := r.s.requestReviewAIWait(r.ctx, []ChainModel{{ProviderID: gwID, Model: gatewayReviewRoute}}); w == nil {
+		t.Fatalf("expected requestReviewAIWait to report the floor-miss wait")
+	}
+	// Code review sharing "review,free" at reviewFloorBar MUST NOT be parked!
+	if w := r.s.askParkedTask(gwID, "review,free", "", "review"); w != nil {
+		t.Fatalf("request_review floor-miss parked code review on shared review,free route: %v", w)
+	}
+	if r.s.normalWaits(gwID) {
+		t.Fatalf("request_review floor-miss must not count as a normal capacity wait")
+	}
+	peeked, err := r.s.PeekRequest(r.ctx, r.ana, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peeked.AdversarialReview == nil || peeked.AdversarialReview.Status != RequestReviewPending || peeked.AdversarialReview.Attempts != 0 {
+		t.Fatalf("AdversarialReview = %+v, want pending with 0 attempts after busy requeue", peeked.AdversarialReview)
 	}
 }

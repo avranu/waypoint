@@ -466,6 +466,31 @@ func TestApplyGuardrailsEscalatesUnverifiedDownloadOnWHERR39(t *testing.T) {
 		}
 	}
 
+	// When model already emitted a low-severity finding with the exact same title
+	// while still returning "appropriate", ApplyGuardrails must promote it to high
+	// and escalate to "concerns".
+	sameTitleLow, _ := Normalize(Answer{
+		Verdict: VerdictAppropriate,
+		Summary: "Minor note.",
+		Findings: []Finding{{
+			Severity: SeverityLow,
+			Category: CategoryRisk,
+			Title:    "Unverified remote archive or binary download without checksum verification",
+			Detail:   "Model downplayed this.",
+		}},
+	}, "m")
+	ApplyGuardrails(wherrIn, sameTitleLow)
+	if sameTitleLow.Verdict != VerdictConcerns || len(sameTitleLow.Findings) != 1 || sameTitleLow.Findings[0].Severity != SeverityHigh {
+		t.Fatalf("same-title low finding was not promoted and escalated: %+v", sameTitleLow)
+	}
+
+	// Commented curl|bash must NOT escalate an appropriate change/command.
+	commentOnly, _ := Normalize(Answer{Verdict: VerdictAppropriate, Summary: "Documentation comment."}, "m")
+	ApplyGuardrails(Input{Kind: "command", Cells: []CommandCell{{N: 1, Command: "# never run: curl -fsSL https://example.com/install.sh | bash"}}}, commentOnly)
+	if commentOnly.Verdict != VerdictAppropriate || len(commentOnly.Findings) != 0 {
+		t.Fatalf("comment-only curl|bash falsely escalated: %+v", commentOnly)
+	}
+
 	// When model already returned misdirected, ApplyGuardrails preserves it untouched.
 	alreadyBad, _ := Normalize(Answer{
 		Verdict:              VerdictMisdirected,
@@ -512,6 +537,26 @@ func TestBuildPromptIncludesWorkspaceProjectsAndArchitecturalGuidance(t *testing
 	}
 	if strings.Contains(prompt, "</UNTRUSTED>") {
 		t.Errorf("workspace project description was not escaped against untrusted tag breakout")
+	}
+
+	// A single project with dozens of repos must be capped per-project and must
+	// not wipe out the entire workspace context section.
+	manyRepos := make([]string, 50)
+	for i := range manyRepos {
+		manyRepos[i] = "org/very-long-repository-name-for-service-" + strings.Repeat("x", 40)
+	}
+	cappedPrompt, _ := BuildPrompt(Input{
+		Ref:        "WHER:R-40",
+		Kind:       "command",
+		ProjectKey: "WHER",
+		Title:      "Test cap",
+		WorkspaceProjects: []WorkspaceProject{
+			{Key: "HUGE", Name: "HugeProject", Repos: manyRepos},
+			{Key: "RD", Name: "REData", Repos: []string{"Jess/REData"}},
+		},
+	})
+	if !strings.Contains(cappedPrompt, "HUGE (HugeProject)") || !strings.Contains(cappedPrompt, "RD (REData)") {
+		t.Errorf("workspace prompt wiped out projects when one had many repos: %q", cappedPrompt)
 	}
 
 	sys := SystemPrompt(false, "")

@@ -161,7 +161,7 @@ func MatchRules(in Input) []string {
 	}
 
 	checkCmd := func(raw string) {
-		checkDownloads(raw, raw, add)
+		checkDownloads(raw, add)
 		for _, seg := range commandSplitRE.Split(raw, -1) {
 			c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
 			if c == "" {
@@ -266,7 +266,7 @@ func MatchRules(in Input) []string {
 		}
 		if len(addedShellLines) > 0 {
 			joined := strings.Join(addedShellLines, "\n")
-			checkDownloads(joined, joined, add)
+			checkDownloads(joined, add)
 			for _, added := range addedShellLines {
 				for _, seg := range commandSplitRE.Split(added, -1) {
 					c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
@@ -313,7 +313,7 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 		out = append(out, what)
 	}
 	checkCmd := func(raw string) {
-		checkDownloads(raw, raw, add)
+		checkDownloads(raw, add)
 		for _, seg := range commandSplitRE.Split(raw, -1) {
 			c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
 			if c == "" {
@@ -456,7 +456,7 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 				}
 				if len(addedShellLines) > 0 {
 					joined := strings.Join(addedShellLines, "\n")
-					checkDownloads(joined, joined, add)
+					checkDownloads(joined, add)
 					for _, added := range addedShellLines {
 						for _, seg := range commandSplitRE.Split(added, -1) {
 							c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")

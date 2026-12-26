@@ -9,26 +9,26 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/requestreview"
 )
 
-const maxRequestReviewWorkspaceProjects = 30
+const (
+	maxRequestReviewWorkspaceProjects = 30
+	maxWorkspaceReposPerProject       = 4
+	maxWorkspaceEnvsPerProject        = 3
+)
 
 // loadRequestReviewWorkspace loads a compact, access-checked catalog of active
 // sibling projects (plus their attached repositories and non-ephemeral
-// environments) visible to the request's recipient. This gives the adversarial
-// reviewer cross-project awareness of existing self-hosted services and repos
-// without leaking private projects the recipient cannot view (WP-2864).
+// environments) visible to every human who can view the request (the request's
+// recipient, and when the request belongs to a project, every non-guest editor
+// or owner of that project). Guest-only project visibility is excluded so
+// sharing a single issue never exposes another project's repos/environments,
+// and cross-editor visibility is intersected so one editor's private projects
+// never leak through a shared project's persisted adversarial review (WP-2864).
 func (s *Service) loadRequestReviewWorkspace(ctx context.Context, r *Request) []requestreview.WorkspaceProject {
 	if r == nil || r.userID <= 0 {
 		return nil
 	}
-	u, err := s.userByID(ctx, s.db.R, r.userID)
-	if err != nil || u == nil {
-		return nil
-	}
-	// Set Agent so HidesDrafts() is true while keeping the recipient's own
-	// project visibility.
-	actor := &Actor{User: u, Agent: "waypoint/request-review"}
-	projects, err := s.ListProjects(ctx, actor, false)
-	if err != nil || len(projects) == 0 {
+	viewerIDs := s.requestReviewViewerIDs(ctx, r)
+	if len(viewerIDs) == 0 {
 		return nil
 	}
 
@@ -36,14 +36,57 @@ func (s *Service) loadRequestReviewWorkspace(ctx context.Context, r *Request) []
 	if r.Project != nil {
 		ownKey = r.Project.Key
 	}
+
+	// Intersect active non-guest projects across all viewers who can read this
+	// request's persisted adversarial review.
+	var common []*Project
+	var commonSet map[int64]bool
+	for i, uid := range viewerIDs {
+		u, err := s.userByID(ctx, s.db.R, uid)
+		if err != nil || u == nil {
+			return nil
+		}
+		actor := &Actor{User: u, Agent: "waypoint/request-review"}
+		projects, err := s.ListProjects(ctx, actor, false)
+		if err != nil {
+			return nil
+		}
+		visible := make(map[int64]*Project, len(projects))
+		for _, p := range projects {
+			if p == nil || p.Archived || (ownKey != "" && strings.EqualFold(p.Key, ownKey)) {
+				continue
+			}
+			// Require real membership/admin access (never guest-only issue shares).
+			if p.Role == "" || p.Role == "guest" {
+				continue
+			}
+			visible[p.ID] = p
+		}
+		if i == 0 {
+			commonSet = make(map[int64]bool, len(visible))
+			for id, p := range visible {
+				commonSet[id] = true
+				common = append(common, p)
+			}
+		} else {
+			for id := range commonSet {
+				if _, ok := visible[id]; !ok {
+					delete(commonSet, id)
+				}
+			}
+		}
+		if len(commonSet) == 0 {
+			return nil
+		}
+	}
+
 	var siblings []*Project
 	var ids []int64
-	for _, p := range projects {
-		if p == nil || p.Archived || (ownKey != "" && strings.EqualFold(p.Key, ownKey)) {
-			continue
+	for _, p := range common {
+		if commonSet[p.ID] {
+			siblings = append(siblings, p)
+			ids = append(ids, p.ID)
 		}
-		siblings = append(siblings, p)
-		ids = append(ids, p.ID)
 	}
 	if len(siblings) == 0 {
 		return nil
@@ -56,7 +99,7 @@ func (s *Service) loadRequestReviewWorkspace(ctx context.Context, r *Request) []
 			var pid int64
 			var repo string
 			if rows.Scan(&pid, &repo) == nil && strings.TrimSpace(repo) != "" {
-				if !slices.Contains(reposByProj[pid], repo) {
+				if len(reposByProj[pid]) < maxWorkspaceReposPerProject && !slices.Contains(reposByProj[pid], repo) {
 					reposByProj[pid] = append(reposByProj[pid], repo)
 				}
 			}
@@ -73,7 +116,7 @@ func (s *Service) loadRequestReviewWorkspace(ctx context.Context, r *Request) []
 			var name, kind, rawURL string
 			if rows.Scan(&pid, &name, &kind, &rawURL) == nil {
 				label := formatWorkspaceEnv(name, kind, rawURL)
-				if label != "" && !slices.Contains(envsByProj[pid], label) {
+				if label != "" && len(envsByProj[pid]) < maxWorkspaceEnvsPerProject && !slices.Contains(envsByProj[pid], label) {
 					envsByProj[pid] = append(envsByProj[pid], label)
 				}
 			}
@@ -128,6 +171,36 @@ func (s *Service) loadRequestReviewWorkspace(ctx context.Context, r *Request) []
 		out[i] = item.wp
 	}
 	return out
+}
+
+// requestReviewViewerIDs returns every user who can read r and its persisted
+// AdversarialReview under requestVisible: always r.userID, plus every owner or
+// editor on r.projectID (when set). Fails closed to nil if the membership query
+// errors so a read fault can never widen visibility.
+func (s *Service) requestReviewViewerIDs(ctx context.Context, r *Request) []int64 {
+	ids := []int64{r.userID}
+	if !r.projectID.Valid {
+		return ids
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT user_id FROM project_members WHERE project_id = ? AND role IN ('owner', 'editor') ORDER BY user_id`,
+		r.projectID.Int64)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid int64
+		if err := rows.Scan(&uid); err != nil {
+			return nil
+		}
+		if uid > 0 && !slices.Contains(ids, uid) {
+			ids = append(ids, uid)
+		}
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return ids
 }
 
 func formatWorkspaceEnv(name, kind, rawURL string) string {

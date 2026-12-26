@@ -329,6 +329,9 @@ func BuildPrompt(in Input) (prompt string, truncated bool) {
 				for _, rp := range wp.Repos {
 					if r := safeLine(rp, 120); r != "" {
 						repos = append(repos, r)
+						if len(repos) >= 4 {
+							break
+						}
 					}
 				}
 				if len(repos) > 0 {
@@ -340,6 +343,9 @@ func BuildPrompt(in Input) (prompt string, truncated bool) {
 				for _, ev := range wp.Environments {
 					if e := safeLine(redact.Command(ev), 120); e != "" {
 						envs = append(envs, e)
+						if len(envs) >= 3 {
+							break
+						}
 					}
 				}
 				if len(envs) > 0 {
@@ -348,7 +354,7 @@ func BuildPrompt(in Input) (prompt string, truncated bool) {
 			}
 			entry := line.String() + "\n"
 			if wb.Len()+len(entry) > maxPromptWorkspaceBytes {
-				break
+				continue
 			}
 			wb.WriteString(entry)
 		}
