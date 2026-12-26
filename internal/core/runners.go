@@ -593,6 +593,12 @@ func (s *Service) DeleteRunner(ctx context.Context, actor *Actor, id int64) erro
 		return err
 	}
 	err = s.write(ctx, actor, func(t *tx) error {
+		// Unpin queued warm-resume audit jobs targeting this runner so another
+		// online runner can claim them instead of cancelling the audit (WP-2839).
+		if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET target_runner_id = NULL WHERE state = 'queued' AND kind = ? AND source = ? AND target_runner_id = ?`,
+			JobAudit, auditSource, id); err != nil {
+			return err
+		}
 		rows, err := t.QueryContext(ctx, `SELECT id, state FROM runner_jobs WHERE state IN ('queued','running') AND (runner_id = ? OR target_runner_id = ?)`, id, id)
 		if err != nil {
 			return err
@@ -1747,7 +1753,7 @@ const jobUntakenError = "No runner took this job within a day."
 func (s *Service) CheckRunners(ctx context.Context) {
 	now := s.nowMS()
 	var wentOffline []*Runner
-	var expiredRunning bool
+	var expiredRunning, unpinned bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		rows, err := t.QueryContext(ctx, `SELECT id, name, owner_id FROM runners WHERE online = 1 AND (last_seen_at IS NULL OR last_seen_at < ?)`, now-runnerOnlineFor.Milliseconds())
 		if err != nil {
@@ -1766,6 +1772,12 @@ func (s *Service) CheckRunners(ctx context.Context) {
 		for _, r := range gone {
 			if _, err := t.ExecContext(ctx, `UPDATE runners SET online = 0 WHERE id = ?`, r.ID); err != nil {
 				return err
+			}
+			if res, err := t.ExecContext(ctx, `UPDATE runner_jobs SET target_runner_id = NULL WHERE state = 'queued' AND kind = ? AND source = ? AND target_runner_id = ?`,
+				JobAudit, auditSource, r.ID); err != nil {
+				return err
+			} else if n, _ := res.RowsAffected(); n > 0 {
+				unpinned = true
 			}
 			t.emit(runnerStatus(r.ID, r.Name, r.Owner.ID, false))
 		}
@@ -1818,7 +1830,7 @@ func (s *Service) CheckRunners(ctx context.Context) {
 	}); err != nil {
 		s.log.WarnContext(ctx, "check runners", "err", err)
 	} else {
-		wake := expiredRunning
+		wake := expiredRunning || unpinned
 		for _, r := range wentOffline {
 			s.clearCapacity(r.ID)
 			if s.releaseDrainLease(r.Owner.ID, r.ID) {

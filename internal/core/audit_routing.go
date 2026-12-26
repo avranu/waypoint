@@ -636,11 +636,17 @@ func (s *Service) localPoolPaceFor(ctx context.Context, ownerID int64, m AgentMo
 		return localPoolPace{}
 	}
 	p, err := s.readQuotaPoolQ(ctx, s.db.R, ownerID, pool, now)
-	if err != nil || p == nil || p.QuotaUnknown || p.WeekPercent == nil || p.WeekEven == nil {
+	if err != nil || p == nil {
+		return localPoolPace{}
+	}
+	fiveTight := p.FiveHour != nil && *p.FiveHour >= localPoolFiveHourTightPct
+	if p.QuotaUnknown || p.WeekPercent == nil || p.WeekEven == nil {
+		if fiveTight {
+			return localPoolPace{known: true, ahead: true}
+		}
 		return localPoolPace{}
 	}
 	headroom := *p.WeekEven - *p.WeekPercent
-	fiveTight := p.FiveHour != nil && *p.FiveHour >= localPoolFiveHourTightPct
 	return localPoolPace{
 		known:    true,
 		ahead:    headroom < -cursorBehindMarginPct || fiveTight,
@@ -704,6 +710,9 @@ func (s *Service) warmLeaseEligible(ctx context.Context, wl auditWarmLease, chai
 		return false
 	}
 	if rc.ownerID != 0 && s.auditRunnersWhy(ctx, rc.ownerID, []AgentModel{wl.model}) != "" {
+		return false
+	}
+	if rc.ownerID != 0 && wl.runnerID != 0 && !s.runnerCanTakeAuditModelOnline(ctx, rc.ownerID, wl.runnerID, wl.model) {
 		return false
 	}
 	return true
@@ -1137,13 +1146,18 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 		return 0
 	}
 	prior := s.loadAuditPriorState(ctx, rc, nowMS)
+	raw, _ := json.Marshal(*in)
 	var matchingLease *auditWarmLease
 	for i := range prior.warmLeases {
 		wl := &prior.warmLeases[i]
-		if strings.EqualFold(wl.model.CLI, m.CLI) && strings.EqualFold(wl.model.Model, m.Model) {
-			matchingLease = wl
-			break
+		if !strings.EqualFold(wl.model.CLI, m.CLI) || !strings.EqualFold(wl.model.Model, m.Model) {
+			continue
 		}
+		if wl.runnerID != 0 && !s.runnerCanTakeOnline(ctx, a.ownerID, wl.runnerID, JobAudit, raw) {
+			continue
+		}
+		matchingLease = wl
+		break
 	}
 	if matchingLease == nil {
 		// No unexpired warm lease on record for this model (a first pass, or
@@ -1184,10 +1198,22 @@ const (
 	cursorCriticalUsedPct = 85.0
 )
 
+type cursorYieldKind int
+
+const (
+	cursorYieldNone cursorYieldKind = iota
+	cursorYieldNextSlot
+	cursorYieldLocal
+	cursorYieldEndChain
+)
+
 type cursorYieldDecision struct {
-	skip   bool
-	reason string
-	outage bool
+	kind       cursorYieldKind
+	targetSlot int
+	fallback   AgentModel
+	waiver     familyWaiver
+	reason     string
+	outage     bool
 }
 
 // cursorYieldAction decides whether an unspent direct-Cursor slot in
@@ -1228,8 +1254,10 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 	grokSeen := slices.Contains(prior.priorFamilies, "grok")
 	hasWarmCursor := false
 	if !auditModelFailedBefore(a, m) {
+		raw, _ := json.Marshal(auditJobForSlot(a, repo, m))
 		for _, wl := range prior.warmLeases {
-			if strings.EqualFold(wl.model.CLI, m.CLI) && strings.EqualFold(wl.model.Model, m.Model) {
+			if strings.EqualFold(wl.model.CLI, m.CLI) && strings.EqualFold(wl.model.Model, m.Model) &&
+				(wl.runnerID == 0 || s.runnerCanTakeOnline(ctx, a.ownerID, wl.runnerID, JobAudit, raw)) {
 				hasWarmCursor = true
 				break
 			}
@@ -1311,7 +1339,8 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 	if a.Slot < len(a.chain)-1 {
 		curPool := auditSpentPoolKey(m.CLI, m.Model)
 		exclude := authorFamilyExclude(a)
-		for _, next := range a.chain[a.Slot+1:] {
+		for idx := a.Slot + 1; idx < len(a.chain); idx++ {
+			next := a.chain[idx]
 			if next.CLI != GatewayCLI {
 				if auditSpentPoolKey(next.CLI, next.Model) == curPool {
 					continue
@@ -1339,16 +1368,18 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 			}
 			if s.slotModelRunnable(ctx, a, repo, next, now) {
 				return cursorYieldDecision{
-					skip:   true,
-					reason: cursorYieldAttemptPrefix + whyLabel + "; trying " + auditModelName(next) + " instead",
-					outage: outage,
+					kind:       cursorYieldNextSlot,
+					targetSlot: idx,
+					reason:     cursorYieldAttemptPrefix + whyLabel + "; trying " + auditModelName(next) + " instead",
+					outage:     outage,
 				}
 			}
 		}
 	}
 
-	// Target B: trailing Cursor slot can yield to an eligible healthy local fallback.
-	if a.Slot == len(a.chain)-1 {
+	// Target B: yield to an eligible healthy local fallback when no runnable
+	// eligible slot follows m in a.chain.
+	{
 		var waiver familyWaiver
 		if cursorPace.Kind == PoolPaceExhausted || cursorPace.Kind == PoolPaceAhead {
 			waiver = auditFamilyWaiver(a, false, gatewayPassedOver)
@@ -1358,9 +1389,11 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 		}
 		if cand, ok := s.pickLocalAuditFallbackRanked(ctx, a, repo, waiver, prior.priorFamilies, true, candOK, now); ok {
 			return cursorYieldDecision{
-				skip:   true,
-				reason: cursorYieldAttemptPrefix + whyLabel + "; yielding to " + auditModelName(cand),
-				outage: outage,
+				kind:     cursorYieldLocal,
+				fallback: cand,
+				waiver:   waiver,
+				reason:   cursorYieldAttemptPrefix + whyLabel + "; yielding to " + auditModelName(cand),
+				outage:   outage,
 			}
 		}
 	}
@@ -1378,7 +1411,7 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 		})
 		if hasEarlierGW {
 			return cursorYieldDecision{
-				skip:   true,
+				kind:   cursorYieldEndChain,
 				reason: cursorYieldAttemptPrefix + whyLabel + "; skipping after gateway attempt",
 				outage: true,
 			}
@@ -1386,7 +1419,7 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 	}
 	if cursorPace.Kind == PoolPaceAhead && grokSeen && !hasWarmCursor && hasBusyGateway && a.Retries < auditMaxRetries {
 		return cursorYieldDecision{
-			skip:   true,
+			kind:   cursorYieldEndChain,
 			reason: cursorYieldAttemptPrefix + whyLabel + "; retrying gateway/audit before spending Cursor quota",
 			outage: true,
 		}
