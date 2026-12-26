@@ -35,7 +35,9 @@ import (
 // again when it is needed: the similarity and glossary indexes and the
 // relation graph (read from the database), that the goals were counted
 // (they are counted again), the goal judge timer's generation (compared
-// only with itself), the audit and branch locks (made on first use), and
+// only with itself), the audit landing cache and its invalidation
+// generation (rebuilt from runner_jobs on demand and compared only with
+// itself), the audit and branch locks (made on first use), and
 // the job ledger's counts of log records (read by job health, not by a
 // round). TestLoopSnapshotEnvMatchesABuild names each of those fields and
 // fails when a build and a started env differ in any other field of the
@@ -934,8 +936,8 @@ func TestLoopSnapshotEnvMatchesABuild(t *testing.T) {
 	// a started env differ only in what loopSnapshot says a started env
 	// makes again. The three caches are named whole: each checks itself
 	// against the database before it is used.
-	remade := []string{".similar.", ".terms.", ".graph.", ".goals.checked", ".goals.judgeGen", ".auditLocks.m", ".branchLocks.m",
-		".jobs.jobs", ".jobs.problems", ".jobs.perSrc", ".jobs.hours"}
+	remade := []string{".similar.", ".terms.", ".graph.", ".goals.checked", ".goals.judgeGen", ".auditLandingCache", ".auditLandingGen",
+		".auditLocks.m", ".branchLocks.m", ".jobs.jobs", ".jobs.problems", ".jobs.perSrc", ".jobs.hours"}
 	for _, d := range fieldDiffs(freshService, setFields(cloned.s), remade) {
 		t.Errorf("the Service's %s: carry it in start, or name it in loopSnapshot and here", d)
 	}
