@@ -500,7 +500,6 @@ func TestEventAndSweeperAutoCloseWP2856(t *testing.T) {
 			t.Fatal(err)
 		}
 		be.s.Wait()
-		be.s.CheckRequestWatches(be.ctx)
 		if got := be.request(wtCmd.ID); got.State != RequestDismissed || !strings.Contains(got.Note, "deleted runner job worktree") {
 			t.Fatalf("ended runner worktree command: state=%s note=%q", got.State, got.Note)
 		}
@@ -639,10 +638,10 @@ doneSub:
 	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, prAct.Ref, "PR merged"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("withdraw live-session action: err=%v, want ErrForbidden", err)
 	}
-	// End the asking session -> now WP:R-606 style action and RequestChange are withdrawable!
-	if _, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{
-		hook("box", "cli-1", "SessionEnd", nil),
-	}); err != nil {
+	// Simulate a historical already-ended asking session (before the periodic
+	// sweeper runs) -> now WP:R-606 style pre-ship action and RequestChange are
+	// withdrawable via objective mootness!
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET ended_at = ? WHERE id = ?`, now+1500, r.session); err != nil {
 		t.Fatal(err)
 	}
 	gotPR, err := r.s.WithdrawRequest(r.ctx, supervisor, prAct.Ref, "PR me/app#615 already merged")
@@ -1009,5 +1008,224 @@ func TestCompetentAgentWithdrawWithAssessorWP2858(t *testing.T) {
 		if _, _, err := r.s.CreateToken(r.ctx, r.ana, TokenSpec{Name: "bad-" + bad, Agent: bad}); !IsInvalid(err) {
 			t.Fatalf("CreateToken(%q): err=%v, want invalid", bad, err)
 		}
+	}
+}
+
+// TestAdversarialReviewRegressionsWP2856AndWP2858 covers the edge cases raised
+// during the pre-PR adversarial reviews of WP-2856 and WP-2858.
+func TestAdversarialReviewRegressionsWP2856AndWP2858(t *testing.T) {
+	r := newReqEnv(t)
+	supervisor := agentActor(r.ana, "google/antigravity")
+
+	makeSessActor := func(cliID, machine, repo, cwd string) *Actor {
+		t.Helper()
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook(machine, cliID, "SessionStart", func(h *HookEvent) {
+			h.Repo, h.Cwd = repo, cwd
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := *ag
+		a.Session = res.Session
+		return &a
+	}
+
+	// 1. RequestChange coalescing & exact_duplicate respect repo and machine.
+	sessRepoA := makeSessActor("chg-repo-a", "hostA", "acme/app", "/srv/app")
+	sessRepoB := makeSessActor("chg-repo-b", "hostA", "acme/other", "/srv/other")
+	sessHostB := makeSessActor("chg-host-b", "hostB", "acme/app", "/srv/app")
+	fileIn := []RequestFileInput{{Path: "AGENTS.md", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}}
+	chA, newA, err := r.s.CreateRequest(r.ctx, sessRepoA, RequestInput{Kind: RequestChange, Project: r.p.Key, Title: "Update AGENTS.md", Message: "Sync", Files: fileIn})
+	if err != nil || !newA {
+		t.Fatalf("chA: new=%v err=%v", newA, err)
+	}
+	chB, newB, err := r.s.CreateRequest(r.ctx, sessRepoB, RequestInput{Kind: RequestChange, Project: r.p.Key, Title: "Update AGENTS.md", Message: "Sync", Files: fileIn})
+	if err != nil || !newB || chB.ID == chA.ID {
+		t.Fatalf("change on different repo coalesced: id=%d new=%v err=%v", chB.ID, newB, err)
+	}
+	chHostB, newHB, err := r.s.CreateRequest(r.ctx, sessHostB, RequestInput{Kind: RequestChange, Project: r.p.Key, Title: "Update AGENTS.md", Message: "Sync", Files: fileIn})
+	if err != nil || !newHB || chHostB.ID == chA.ID {
+		t.Fatalf("change on different machine coalesced: id=%d new=%v err=%v", chHostB.ID, newHB, err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, chB.Ref, "claiming exact duplicate across repos"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("cross-repo change withdrawn as exact_duplicate: err=%v, want ErrForbidden", err)
+	}
+
+	// 2. RequestCommand coalescing respects effective session cwd when cell Dir is empty.
+	sessWeb := makeSessActor("cmd-web", "hostA", "acme/app", "/srv/app/web")
+	sessAPI := makeSessActor("cmd-api", "hostA", "acme/app", "/srv/app/api")
+	cmdWeb, newWeb, err := r.s.CreateRequest(r.ctx, sessWeb, RequestInput{Kind: RequestCommand, Project: r.p.Key, Title: "Run: make test", Cells: []CellInput{{Command: "make test"}}})
+	if err != nil || !newWeb {
+		t.Fatalf("cmdWeb: new=%v err=%v", newWeb, err)
+	}
+	cmdAPI, newAPI, err := r.s.CreateRequest(r.ctx, sessAPI, RequestInput{Kind: RequestCommand, Project: r.p.Key, Title: "Run: make test", Cells: []CellInput{{Command: "make test"}}})
+	if err != nil || !newAPI || cmdAPI.ID == cmdWeb.ID {
+		t.Fatalf("command in different session cwd coalesced: id=%d new=%v err=%v", cmdAPI.ID, newAPI, err)
+	}
+
+	// 3. Audit-finding action coalescing preserves differing bodies, cells, and issue scope.
+	seedAuditFinding(t, r.env, r.p.ID, 510, 1, "open")
+	a1, newA1, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestAction, Project: r.p.Key, Title: "Fix audit finding 510.1", Body: "Approach A"})
+	if err != nil || !newA1 {
+		t.Fatalf("a1: new=%v err=%v", newA1, err)
+	}
+	a2, newA2, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestAction, Project: r.p.Key, Title: "Fix audit finding 510.1", Body: "Approach B"})
+	if err != nil || !newA2 || a2.ID == a1.ID {
+		t.Fatalf("audit action with different body coalesced: id=%d new=%v err=%v", a2.ID, newA2, err)
+	}
+	a3, newA3, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestAction, Project: r.p.Key, Title: "Fix audit finding 510.1", Body: "Approach A", Cells: []CellInput{{Command: "make backfill"}}})
+	if err != nil || !newA3 || a3.ID == a1.ID {
+		t.Fatalf("audit action with different cells coalesced: id=%d new=%v err=%v", a3.ID, newA3, err)
+	}
+
+	// 4. Compound audit commands and post-hoc audit titles are NOT rejected,
+	// NOT auto-closed when the finding settles, and NOT objective-moot withdrawable.
+	seedAuditFinding(t, r.env, r.p.ID, 511, 1, "open")
+	compoundCmd := r.ask(RequestInput{
+		Kind:  RequestCommand,
+		Title: "Mark audit finding 511.1 rejected and restart api",
+		Cells: []CellInput{{Command: "wp audit mark 511.1 rejected && sudo systemctl restart api"}},
+	})
+	postHocAct := r.ask(RequestInput{
+		Kind:  RequestAction,
+		Title: "Fix deploy script after audit finding 511.1 was rejected",
+	})
+	now := r.s.nowMS()
+	if _, err := r.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', decided_at = ? WHERE audit_id = 511 AND ordinal = 1`, now+1000); err != nil {
+		t.Fatal(err)
+	}
+	r.s.CheckRequestWatches(r.ctx)
+	for _, ref := range []string{compoundCmd.Ref, postHocAct.Ref} {
+		got, err := r.s.GetRequest(r.ctx, r.ana, ref, 0)
+		if err != nil || got.State != RequestOpen {
+			t.Fatalf("compound/post-hoc audit request %s closed unexpectedly: state=%v err=%v", ref, got, err)
+		}
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, compoundCmd.Ref, "511.1 settled"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("compound audit command withdrawn as moot: err=%v, want ErrForbidden", err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, postHocAct.Ref, "511.1 settled"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("post-hoc audit action withdrawn as moot: err=%v, want ErrForbidden", err)
+	}
+	// Filing a post-hoc action referencing an already-settled finding is allowed.
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Fix rollback script after audit finding 511.1 was rejected",
+	}); err != nil {
+		t.Fatalf("post-hoc action referencing settled finding rejected at filing: %v", err)
+	}
+
+	// 5. Forced (--new) request filed AFTER supersession stays open across sweeps
+	// and is not objectively moot-withdrawable.
+	oldIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Old superseded task"})
+	repIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Replacement done task"})
+	doneSt := "Done"
+	if _, err := r.s.UpdateIssue(r.ctx, r.admin, repIss.Key, IssuePatch{Status: &doneSt}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.Relate(r.ctx, r.admin, repIss.Key, RelationInput{Kind: "supersedes", Issue: oldIss.Key}); err != nil {
+		t.Fatal(err)
+	}
+	r.setClock(r.clockNow().Add(2 * time.Second))
+	forcedAfterSup, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Issue: oldIss.Key,
+		Title: "Verify cleanup note for " + oldIss.Key,
+		Force: true,
+	})
+	if err != nil {
+		t.Fatalf("forced post-supersession ask: %v", err)
+	}
+	r.s.CheckRequestWatches(r.ctx)
+	if got, err := r.s.GetRequest(r.ctx, r.ana, forcedAfterSup.Ref, 0); err != nil || got.State != RequestOpen {
+		t.Fatalf("forced post-supersession request closed by sweep: state=%v err=%v", got, err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, forcedAfterSup.Ref, "superseded earlier"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("forced post-supersession request withdrawn as moot: err=%v, want ErrForbidden", err)
+	}
+
+	// 6. Premature prerequisite request ("once KEY is released" while KEY is To Do)
+	// is rejected at filing time, and allowed once In Progress or with Force.
+	prereqIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Unstarted prerequisite"})
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Start run_meter experiment once " + prereqIss.Key + " is released",
+	}); !IsInvalid(err) || !strings.Contains(err.Error(), prereqIss.Key) {
+		t.Fatalf("premature prerequisite request: err=%v, want invalid naming %s", err, prereqIss.Key)
+	}
+	inProg := "In Progress"
+	if _, err := r.s.UpdateIssue(r.ctx, r.admin, prereqIss.Key, IssuePatch{Status: &inProg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Kind:  RequestAction,
+		Title: "Start run_meter experiment once " + prereqIss.Key + " is released",
+	}); err != nil {
+		t.Fatalf("in-progress prerequisite request rejected: %v", err)
+	}
+
+	// 7. Pre-merge external ops actions (e.g. DNS update naming PR #646) stay open
+	// on PR merge, and ended-session post-deploy actions on Done issues stay
+	// protected from unranked objective-moot withdrawal.
+	var forgeID int64
+	if err := r.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	opsPR := r.ask(RequestInput{Kind: RequestAction, Title: "Update DNS records for me/app#646"})
+	postDeployIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "TLS service rollout"})
+	sessEnd := makeSessActor("ended-ops", "hostA", "me/app", "/srv/app")
+	postDeployAct, _, err := r.s.CreateRequest(r.ctx, sessEnd, RequestInput{
+		Kind:  RequestAction,
+		Issue: postDeployIss.Key,
+		Title: "Rotate production TLS key",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.setClock(r.clockNow().Add(2 * time.Second))
+	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at, merged_at)
+		VALUES (?, 'me/app', 646, 'PR 646', 'dev', 'https://git.example.com/me/app/pulls/646', 'main', 'feat-646', 'abc', 'merged', ?, ?, ?)`,
+		forgeID, r.s.nowMS(), r.s.nowMS(), r.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.UpdateIssue(r.ctx, r.admin, postDeployIss.Key, IssuePatch{Status: &doneSt}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{hook("hostA", "ended-ops", "SessionEnd", nil)}); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+	r.s.CheckRequestWatches(r.ctx)
+	if got, err := r.s.GetRequest(r.ctx, r.ana, opsPR.Ref, 0); err != nil || got.State != RequestOpen {
+		t.Fatalf("external ops action naming merged PR closed unexpectedly: state=%v err=%v", got, err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, opsPR.Ref, "PR 646 merged"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("external ops action naming merged PR withdrawn as moot: err=%v, want ErrForbidden", err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, postDeployAct.Ref, "issue done and session ended"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ended-session post-deploy action withdrawn as objective moot: err=%v, want ErrForbidden", err)
+	}
+
+	// 8. Ephemeral runner worktree with NO registered runner (ErrNoRunner) closes
+	// automatically on SessionEnd (via EvSessionEnded nudge, without manual sweep).
+	ephemDir := "/home/u/.cache/waypoint/runner/work/job999-12345"
+	noRunnerSess := makeSessActor("ephem-norunner", "gone-runner-host", "me/app", ephemDir)
+	ephemCmd, _, err := r.s.CreateRequest(r.ctx, noRunnerSess, RequestInput{
+		Kind:  RequestCommand,
+		Title: "Run build in job worktree",
+		Cells: []CellInput{{Command: "make build"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{hook("gone-runner-host", "ephem-norunner", "SessionEnd", func(h *HookEvent) {
+		h.Cwd = ephemDir
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+	if got, err := r.s.GetRequest(r.ctx, r.ana, ephemCmd.Ref, 0); err != nil || got.State != RequestDismissed {
+		t.Fatalf("ephemeral runner worktree command without runner did not auto-close on SessionEnd: state=%v err=%v", got, err)
 	}
 }

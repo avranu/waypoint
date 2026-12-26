@@ -1314,11 +1314,11 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 		}
 	}
 	if !in.Force && in.envRead == nil && in.Source != requestAuto && in.ToolUseID == "" && (in.Kind == RequestCommand || in.Kind == RequestAction || in.Kind == RequestChange) {
-		machine, sessRepo := "", ""
+		machine, sessRepo, sessCwd := "", "", ""
 		if sess != nil {
-			machine, sessRepo = sess.Machine, sess.Repo
+			machine, sessRepo, sessCwd = sess.Machine, sess.Repo, sess.Cwd
 		}
-		if dupID, _, err := s.findOpenDuplicateNonQuestionTx(ctx, t, actor.ID(), projectID, issueID, in.Kind, in.Title, in.Body, pay.Message, machine, sessRepo, cells, pay.Files, 0, false); err != nil {
+		if dupID, _, err := s.findOpenDuplicateNonQuestionTx(ctx, t, actor.ID(), projectID, issueID, in.Kind, in.Title, in.Body, pay.Message, machine, sessRepo, sessCwd, cells, pay.Files, 0, false); err != nil {
 			return 0, false, err
 		} else if dupID != 0 {
 			return dupID, false, nil
@@ -2780,7 +2780,7 @@ func (s *Service) prepareCrossAgentWithdrawal(ctx context.Context, actor *Actor,
 	if reason == "" {
 		return nil, invalid("withdrawing another agent's %s request %s requires a solid reason (-m WHY)", r.Kind, r.Code)
 	}
-	verdict, err := s.assessAgentWithdrawal(ctx, actor, r, reason, withdrawer, filer, strengthLabel)
+	verdict, assessorStrength, err := s.assessAgentWithdrawal(ctx, actor, r, reason, withdrawer, filer, strengthLabel)
 	if err != nil {
 		return nil, err
 	}
@@ -2789,6 +2789,7 @@ func (s *Service) prepareCrossAgentWithdrawal(ctx context.Context, actor *Actor,
 		withdrawerEffort: withdrawer.Effort,
 		strengthLabel:    strengthLabel,
 		assessorModel:    verdict.AssessorModel,
+		assessorStrength: assessorStrength,
 		assessment:       verdict.Assessment,
 	}, nil
 }
@@ -2903,6 +2904,9 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 				ok, strengthLabel, why := checkWithdrawerCompetence(withdrawer, filer, isServerAgent(r.Agent))
 				if !ok {
 					return fmt.Errorf("cannot withdraw %s: %s: %w", r.Code, why, ErrForbidden)
+				}
+				if okA, whyA := verifyWithdrawalAssessorInvariant(preApproval.assessorModel, preApproval.assessorStrength, withdrawer, filer); !okA {
+					return fmt.Errorf("cannot withdraw %s: %s: %w", r.Code, whyA, ErrForbidden)
 				}
 				preApproval.strengthLabel = strengthLabel
 			}

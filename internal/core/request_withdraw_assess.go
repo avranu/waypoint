@@ -31,6 +31,7 @@ type withdrawGateApproval struct {
 	withdrawerEffort string
 	strengthLabel    string
 	assessorModel    string
+	assessorStrength strength.Model
 	assessment       string
 }
 
@@ -226,10 +227,10 @@ func (s *Service) crossFamilyWithdrawAssessChain(ctx context.Context, withdrawer
 // safety assessment gate OUTSIDE any SQLite write transaction (wplint
 // writeclosure). Fails closed when the assessor disagrees, is from the same
 // family, is too weak, or is unavailable.
-func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Request, reason string, withdrawer, filer strength.Model, strengthLabel string) (withdrawassess.Verdict, error) {
+func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Request, reason string, withdrawer, filer strength.Model, strengthLabel string) (withdrawassess.Verdict, strength.Model, error) {
 	chain, gwID, err := s.crossFamilyWithdrawAssessChain(ctx, withdrawer.Name)
 	if err != nil {
-		return withdrawassess.Verdict{}, fmt.Errorf("cannot verify withdrawal reason (failed to load assessment chain: %s): %w", kernel.Excerpt(err.Error(), 120), ErrForbidden)
+		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal reason (failed to load assessment chain: %s): %w", kernel.Excerpt(err.Error(), 120), ErrForbidden)
 	}
 	// Filter non-gateway entries that don't meet assessor strength.
 	filtered := make([]ChainModel, 0, len(chain))
@@ -244,7 +245,7 @@ func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Re
 		filtered = append(filtered, m)
 	}
 	if len(filtered) == 0 {
-		return withdrawassess.Verdict{}, fmt.Errorf("cannot withdraw %s: no independent cross-family safety/reason assessor is configured (and no server-verified objective mootness predicate holds): %w", r.Code, ErrForbidden)
+		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot withdraw %s: no independent cross-family safety/reason assessor is configured (and no server-verified objective mootness predicate holds): %w", r.Code, ErrForbidden)
 	}
 
 	ac := withdrawassess.Context{
@@ -315,20 +316,33 @@ func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Re
 	var ans withdrawassess.Answer
 	used, _, err := s.runChain(callCtx, filtered, withdrawassess.SystemPrompt, prompt, requestWithdrawAssessSchema, &ans, withdrawAssessTimeout)
 	if err != nil {
-		return withdrawassess.Verdict{}, fmt.Errorf("cannot verify withdrawal of %s (assessment unavailable: %s): %w", r.Code, kernel.Excerpt(err.Error(), 160), ErrForbidden)
+		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s (assessment unavailable: %s): %w", r.Code, kernel.Excerpt(err.Error(), 160), ErrForbidden)
 	}
 	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, withdrawer.Name) {
-		return withdrawassess.Verdict{}, fmt.Errorf("cannot verify withdrawal of %s: assessor answered from the withdrawing agent's own model family (%s): %w", r.Code, used.Model, ErrForbidden)
+		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s: assessor answered from the withdrawing agent's own model family (%s): %w", r.Code, used.Model, ErrForbidden)
 	}
 	assessorStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
 	if ok, why := withdrawassess.AssessorMeetsStrength(assessorStrength, filer); !ok {
-		return withdrawassess.Verdict{}, fmt.Errorf("cannot verify withdrawal of %s: %s: %w", r.Code, why, ErrForbidden)
+		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s: %s: %w", r.Code, why, ErrForbidden)
 	}
 	verdict := ans.Settle(used.Model)
 	if !verdict.Approved {
-		return verdict, fmt.Errorf("withdrawal of %s rejected by safety/reason assessor (%s): %s: %w", r.Code, used.Model, verdict.Assessment, ErrForbidden)
+		return verdict, assessorStrength, fmt.Errorf("withdrawal of %s rejected by safety/reason assessor (%s): %s: %w", r.Code, used.Model, verdict.Assessment, ErrForbidden)
 	}
 	s.log.InfoContext(ctx, "cross-agent request withdrawal approved by assessor",
 		"request", r.Ref, "kind", r.Kind, "withdrawer", withdrawer.String(), "filer", filer.String(), "assessor", used.Model)
-	return verdict, nil
+	return verdict, assessorStrength, nil
+}
+
+// verifyWithdrawalAssessorInvariant re-checks cross-family independence and
+// assessor strength against the latest withdrawer and filer models inside the
+// write transaction (preventing TOCTOU while the LLM assessment was in flight).
+func verifyWithdrawalAssessorInvariant(assessorModel string, assessorStrength, withdrawer, filer strength.Model) (bool, string) {
+	if assessorModel == "" {
+		return false, "missing independent withdrawal assessment"
+	}
+	if sameModelFamily(AgentModel{Model: assessorModel}, withdrawer.Name) {
+		return false, fmt.Sprintf("assessor %s shares model family with withdrawer %s", assessorModel, withdrawer.Name)
+	}
+	return withdrawassess.AssessorMeetsStrength(assessorStrength, filer)
 }

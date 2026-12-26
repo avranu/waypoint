@@ -46,20 +46,24 @@ var (
 	requestIssueKeyRE     = lazyre.New(`\b([A-Z][A-Z0-9]{1,9}-\d+)\b`)
 	auditContextRE        = lazyre.New(`(?i)\b(?:audit|finding|findings)\b`)
 	auditReopenRE         = lazyre.New(`(?i)\breopen\b`)
-	auditActionVerbRE     = lazyre.New(`(?i)\b(?:reject|dismiss|mark|resolve|fix|settle|close)\b`)
+	auditTitleActionRE    = lazyre.New(`(?i)(?:\b(?:reject|dismiss|mark|resolve|fix|settle|close)\b(?:\s+\w+){0,3}\s+\b(?:audit|finding|findings)\b|\b(?:audit|finding|findings)\b[^,;:.]{0,40}\b(?:as\s+)?(?:rejected|fixed|dismissed|resolved)\b)`)
+	auditPostHocVetoRE    = lazyre.New(`(?i)\b(?:after|following|caused\s+by|because\s+of|triggered\s+by|since)\b.*\b(?:audit|finding|findings)\b`)
+	auditCompoundTitleRE  = lazyre.New(`(?i)\band\s+(?:rotate|restart|deploy|migrate|run|update|delete|apply|rebuild|upgrade|provision)\b`)
+	shellCompoundOpRE     = lazyre.New(`&&|\|\||[;|\n]`)
 	auditRejectIntentRE   = lazyre.New(`(?i)\b(?:reject|dismiss|rejected)\b`)
 	auditFixIntentRE      = lazyre.New(`(?i)\b(?:fix|fixed|resolve)\b`)
-	auditMarkCmdRE        = lazyre.New(`(?i)(?:^|[;&|]\s*)wp\s+audit\s+mark\b`)
+	auditMarkCmdRE        = lazyre.New(`(?i)^\s*wp\s+audit\s+mark\b`)
 	auditMarkSettledRE    = lazyre.New(`(?i)\b(?:rejected|fixed)\b`)
 	auditMarkOpenStateRE  = lazyre.New(`(?i)\b(?:open|confirmed)\b`)
 	auditFindingRangeRE   = lazyre.New(`([1-9]\d*)\.([1-9]\d*)\s*[-–—]\s*(?:([1-9]\d*)\.)?([1-9]\d*)`)
 	auditFindingDigitsRE  = lazyre.New(`([1-9]\d*)\.([1-9]\d*)`)
 	explicitRepoPRRE      = lazyre.New(`\b([\w.-]+/[\w.-]+)#([1-9]\d*)\b`)
 	explicitTitlePRRE     = lazyre.New(`(?i)\b(?:PR|pull\s+request)\s+#?([1-9]\d*)\b`)
+	prematurePrereqRE     = lazyre.New(`(?i)\b(?:once|after|when)\s+([A-Z][A-Z0-9]{1,9}-\d+)\s+is\s+(?:done|released|merged|shipped|complete|completed)\b`)
 	postMergeTitleRE      = lazyre.New(`(?i)\b(?:after\b.*\b(?:merg|deploy)|roll\s*out\b.*\b(?:merged|pr\b|#\d+)|deploy\b.*\b(?:after|merged|pr\s*#?\d+)|once\b.*\b(?:merged|lands)|backport|revert|cherry[- ]?pick|post[- ]?(?:merge|deploy)|follow[- ]?up)\b`)
-	preMergeFilingTitleRE = lazyre.New(`(?i)\b(?:close\s+(?:this\s+|the\s+)?pr\b|merge\s+(?:this\s+|the\s+)?pr\b|failed\s+codeql|codeql\s+report|fix\s+ci\s+(?:on|for)\s+pr\b|rebase\s+pr\b)`)
+	preMergeFilingTitleRE = lazyre.New(`(?i)\b(?:close\s+(?:this\s+|the\s+)?pr\b|merge\s+(?:this\s+|the\s+)?pr\b|failed\s+codeql|codeql\s+(?:report|image|scan|check)|fix\s+ci\s+(?:on|for)\s+pr\b|rebase\s+pr\b)`)
 	preShipVetoRE         = lazyre.New(`(?i)\b(?:investigate|why\b|debug|diagnose|do\s+not|don't|never)\b`)
-	preShipTitleRE        = lazyre.New(`(?i)(?:\bwp\s+(?:ship|safety\s+release|stage\s+(?:settle|abort)|audit\s+mark)\b|\b(?:safety\s+screen|plan\s+stage|codeql\s+report|open\s+(?:the\s+)?pr\s+for|close\s+(?:this\s+|the\s+)?pr\b|reject\s+audit\s+finding|dismiss\s+audit\s+finding))`)
+	preShipTitleRE        = lazyre.New(`(?i)(?:\bwp\s+(?:ship|safety\s+release|stage\s+(?:settle|abort)|audit\s+mark)\b|\b(?:safety\s+screen|plan\s+stage|codeql\s+(?:report|image|scan|check)|open\s+(?:the\s+)?pr\s+for|close\s+(?:this\s+|the\s+)?pr\b|reject\s+audit\s+finding|dismiss\s+audit\s+finding))`)
 	preShipCellCmdRE      = lazyre.New(`(?i)(?:^|[;&|]\s*)wp\s+(?:ship|safety\s+release|stage\s+(?:settle|abort)|audit\s+mark)\b`)
 	commandPathTokenRE    = lazyre.New(`/[^\s'"` + "`" + `;&|<>(),\[\]{}$]+`)
 )
@@ -233,30 +237,37 @@ func extractAuditFindingRefs(title string, cells []CellInput) (refs []auditFindi
 		return true
 	}
 
+	hasNonAuditCell := false
+	parsedAuditCell := false
+	for _, c := range cells {
+		cmd := strings.TrimSpace(c.Command)
+		if auditReopenRE.MatchString(cmd) || (auditMarkCmdRE.MatchString(cmd) && auditMarkOpenStateRE.MatchString(cmd)) {
+			return nil, false
+		}
+		if shellCompoundOpRE.MatchString(cmd) || !auditMarkCmdRE.MatchString(cmd) || !auditMarkSettledRE.MatchString(cmd) {
+			hasNonAuditCell = true
+			continue
+		}
+		before := len(refs)
+		if !parseText(cmd) {
+			return nil, false
+		}
+		if len(refs) > before {
+			parsedAuditCell = true
+		} else {
+			hasNonAuditCell = true
+		}
+	}
 	if auditContextRE.MatchString(title) {
 		if !parseText(title) {
 			return nil, false
 		}
-		if len(refs) > 0 && auditActionVerbRE.MatchString(title) {
+		if len(refs) > 0 && !hasNonAuditCell && auditTitleActionRE.MatchString(title) && !auditPostHocVetoRE.MatchString(title) && !auditCompoundTitleRE.MatchString(title) {
 			actionIntent = true
 		}
 	}
-	for _, c := range cells {
-		cmd := c.Command
-		if auditMarkCmdRE.MatchString(cmd) {
-			if auditReopenRE.MatchString(cmd) || auditMarkOpenStateRE.MatchString(cmd) {
-				return nil, false
-			}
-			if auditMarkSettledRE.MatchString(cmd) {
-				before := len(refs)
-				if !parseText(cmd) {
-					return nil, false
-				}
-				if len(refs) > before {
-					actionIntent = true
-				}
-			}
-		}
+	if parsedAuditCell && !hasNonAuditCell && !auditPostHocVetoRE.MatchString(title) && !auditCompoundTitleRE.MatchString(title) {
+		actionIntent = true
 	}
 	slices.SortFunc(refs, func(a, b auditFindingRef) int {
 		if a.auditID != b.auditID {
@@ -485,15 +496,33 @@ func auditIntentClass(title string, cells []CellInput) string {
 	}
 }
 
-func normalizeCellsKey(cells []CellInput) string {
+func normalizeCellsKeyWithCwd(cells []CellInput, sessionCwd string) string {
 	if len(cells) == 0 {
 		return ""
 	}
 	parts := make([]string, 0, len(cells))
+	cwd := strings.TrimSpace(sessionCwd)
 	for _, c := range cells {
-		parts = append(parts, strings.TrimSpace(c.Command)+"\x1f"+strings.TrimSpace(c.Dir))
+		dir := strings.TrimSpace(c.Dir)
+		if dir == "" {
+			dir = cwd
+		}
+		parts = append(parts, strings.TrimSpace(c.Command)+"\x1f"+dir)
 	}
 	return strings.Join(parts, "\x1e")
+}
+
+// isCodeScopedOrPreShip reports whether a request is tied to code/PR delivery
+// (question, permission, change, or explicit pre-ship workflow/PR diagnostic)
+// rather than an external post-deploy/ops action or command.
+func isCodeScopedOrPreShip(kind, title string, cells []CellInput) bool {
+	if postMergeTitleRE.MatchString(title) {
+		return false
+	}
+	if kind == RequestQuestion || kind == RequestPermission || kind == RequestChange {
+		return true
+	}
+	return isPreShipWorkflowRequest(kind, title, cells) || (preMergeFilingTitleRE.MatchString(title) && !preShipVetoRE.MatchString(title))
 }
 
 func changeFilesFingerprint(files []storedFile, message string) string {
@@ -538,7 +567,7 @@ func loadRequestCellsTx(ctx context.Context, q queryer, requestID int64) ([]Cell
 // issue scope. excludeID (>0) skips a specific row (used by WP-2858).
 // strictBody requires normalized body equality (used by WP-2858 exact_duplicate
 // so distinct details/context are never silently lost).
-func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer, userID int64, projectID, issueID sql.NullInt64, kind, title, body, message, machine, sessionRepo string, cells []CellInput, files []storedFile, excludeID int64, strictBody bool) (int64, string, error) {
+func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer, userID int64, projectID, issueID sql.NullInt64, kind, title, body, message, machine, sessionRepo, sessionCwd string, cells []CellInput, files []storedFile, excludeID int64, strictBody bool) (int64, string, error) {
 	if kind != RequestCommand && kind != RequestAction && kind != RequestChange {
 		return 0, "", nil
 	}
@@ -567,7 +596,7 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 		where = append(where, "r.issue_id IS NULL")
 	}
 	// #nosec G202 -- fixed predicates with bound args
-	rows, err := q.QueryContext(ctx, `SELECT r.id, r.number, coalesce(p.key, ''), r.title, r.body, r.payload, r.issue_id, coalesce(x.repo, '')
+	rows, err := q.QueryContext(ctx, `SELECT r.id, r.number, coalesce(p.key, ''), r.title, r.body, r.payload, r.issue_id, coalesce(x.repo, ''), coalesce(x.machine, ''), coalesce(x.cwd, '')
 		FROM requests r
 		LEFT JOIN projects p ON p.id = r.project_id
 		LEFT JOIN agent_sessions x ON x.id = r.session_id
@@ -576,20 +605,22 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 		return 0, "", err
 	}
 	type cand struct {
-		id          int64
-		ref         string
-		title       string
-		body        string
-		payload     string
-		issueID     sql.NullInt64
-		sessionRepo string
+		id             int64
+		ref            string
+		title          string
+		body           string
+		payload        string
+		issueID        sql.NullInt64
+		sessionRepo    string
+		sessionMachine string
+		sessionCwd     string
 	}
 	var cands []cand
 	for rows.Next() {
 		var c cand
 		var num int
 		var pkey string
-		if err := rows.Scan(&c.id, &num, &pkey, &c.title, &c.body, &c.payload, &c.issueID, &c.sessionRepo); err != nil {
+		if err := rows.Scan(&c.id, &num, &pkey, &c.title, &c.body, &c.payload, &c.issueID, &c.sessionRepo, &c.sessionMachine, &c.sessionCwd); err != nil {
 			rows.Close()
 			return 0, "", err
 		}
@@ -617,7 +648,7 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 
 	switch kind {
 	case RequestCommand:
-		wantCells := normalizeCellsKey(cells)
+		wantCells := normalizeCellsKeyWithCwd(cells, sessionCwd)
 		wantTitle := precedent.Normalize(title)
 		for _, c := range cands {
 			cCells, cMachine, err := loadRequestCellsTx(ctx, q, c.id)
@@ -630,7 +661,7 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 			if !strings.EqualFold(c.sessionRepo, sessionRepo) {
 				continue
 			}
-			if normalizeCellsKey(cCells) != wantCells {
+			if normalizeCellsKeyWithCwd(cCells, c.sessionCwd) != wantCells {
 				continue
 			}
 			if !bodiesCompatible(c.body) {
@@ -646,16 +677,25 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 		}
 	case RequestAction:
 		wantTitle := precedent.Normalize(title)
-		wantCells := normalizeCellsKey(cells)
+		wantCells := normalizeCellsKeyWithCwd(cells, sessionCwd)
 		wantFindings, wantFindingAction := extractAuditFindingRefs(title, cells)
 		for _, c := range cands {
+			if issueID.Valid != c.issueID.Valid || (issueID.Valid && issueID.Int64 != c.issueID.Int64) {
+				continue
+			}
 			cCells, _, err := loadRequestCellsTx(ctx, q, c.id)
 			if err != nil {
 				return 0, "", err
 			}
+			if normalizeCellsKeyWithCwd(cCells, c.sessionCwd) != wantCells {
+				continue
+			}
+			if !bodiesCompatible(c.body) {
+				continue
+			}
 			// Coalesce actions targeting the exact same audit finding set AND same
-			// intent class (reject vs fix) in the same project so opposite-intent
-			// requests never overwrite each other.
+			// intent class (reject vs fix) in the same project/issue/body/cells so
+			// opposite-intent requests or distinct details never overwrite each other.
 			if !strictBody && wantFindingAction && len(wantFindings) > 0 && projectID.Valid {
 				cFindings, cFindingAction := extractAuditFindingRefs(c.title, cCells)
 				if cFindingAction && slices.Equal(wantFindings, cFindings) {
@@ -665,16 +705,7 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 					}
 				}
 			}
-			if issueID.Valid != c.issueID.Valid || (issueID.Valid && issueID.Int64 != c.issueID.Int64) {
-				continue
-			}
 			if wantTitle == "" || precedent.Normalize(c.title) != wantTitle {
-				continue
-			}
-			if normalizeCellsKey(cCells) != wantCells {
-				continue
-			}
-			if !bodiesCompatible(c.body) {
 				continue
 			}
 			return c.id, c.ref, nil
@@ -685,6 +716,9 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 			return 0, "", nil
 		}
 		for _, c := range cands {
+			if !strings.EqualFold(c.sessionRepo, sessionRepo) || !strings.EqualFold(c.sessionMachine, machine) {
+				continue
+			}
 			var p requestPayload
 			if err := json.Unmarshal([]byte(c.payload), &p); err != nil {
 				continue
@@ -865,6 +899,23 @@ func (s *Service) checkFilingMootTx(ctx context.Context, t *tx, actor *Actor, pr
 		}
 	}
 
+	// 5. Premature request explicitly gated on an unstarted prerequisite issue
+	// (e.g. "Start experiment once WP-1400 is released" while WP-1400 is still
+	// Backlog or To Do — WP-2856 gap #4).
+	if m := prematurePrereqRE.FindStringSubmatch(in.Title); len(m) == 2 {
+		prereqKey := m[1]
+		if iss, _, err := s.getIssueFor(ctx, t, actor, prereqKey, RoleViewer, false); err == nil && iss != nil {
+			if !projectID.Valid || iss.ProjectID == projectID.Int64 {
+				var stName, stCat string
+				if err := t.QueryRowContext(ctx, `SELECT st.name, st.category FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.id = ?`, iss.ID).Scan(&stName, &stCat); err == nil {
+					if stCat == "todo" || stCat == "backlog" {
+						return invalid("cannot file request gated on %s: it is still %s (pass --new to file anyway)", iss.Key, stName)
+					}
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -916,13 +967,13 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 		}
 	}
 
-	// 2. Audit findings explicitly referenced by the request are all settled
-	// (fixed/rejected), with either explicit action intent or settled after filing.
+	// 2. Audit findings explicitly targeted by an audit-marking/fixing request
+	// are all settled (fixed/rejected).
 	if r.projectID.Valid {
-		if refs, actionIntent := extractAuditFindingRefs(r.Title, cells); len(refs) > 0 {
-			if decided, maxDecided, summary, err := s.auditFindingsDecidedTx(ctx, q, r.projectID.Int64, refs); err != nil {
+		if refs, actionIntent := extractAuditFindingRefs(r.Title, cells); actionIntent && len(refs) > 0 {
+			if decided, _, summary, err := s.auditFindingsDecidedTx(ctx, q, r.projectID.Int64, refs); err != nil {
 				return nil, err
-			} else if decided && (actionIntent || maxDecided >= createdMS) {
+			} else if decided {
 				return &mootProof{
 					Predicate: MootAuditFindingsDecided,
 					Proof:     summary,
@@ -958,7 +1009,8 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 					Proof:     fmt.Sprintf("%s is %s", key, stName),
 				}, nil
 			}
-			// Superseded by a Done issue.
+			// Superseded by a Done issue (since the request was filed, so --new
+			// follow-up requests filed after supersession stay protected).
 			var supKey, supStatus string
 			supErr := q.QueryRowContext(ctx, `SELECT p.key || '-' || s.number, st.name
 				FROM issue_relations ir
@@ -966,14 +1018,15 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 				JOIN projects p ON p.id = s.project_id
 				JOIN statuses st ON st.id = s.status_id
 				WHERE ir.kind = 'supersedes' AND ir.target_id = ? AND st.category = 'done'
-				ORDER BY s.id DESC LIMIT 1`, targetIssueID.Int64).Scan(&supKey, &supStatus)
+				  AND max(ir.created_at, coalesce(s.resolved_at, 0)) >= ?
+				ORDER BY s.id DESC LIMIT 1`, targetIssueID.Int64, createdMS).Scan(&supKey, &supStatus)
 			if supErr == nil {
 				return &mootProof{
 					Predicate: MootIssueSuperseded,
 					Proof:     fmt.Sprintf("%s is superseded by %s (%s)", key, supKey, supStatus),
 				}, nil
 			}
-			// Marked duplicate of a resolved issue.
+			// Marked duplicate of a resolved issue (since the request was filed).
 			var dupKey, dupStatus string
 			dupErr := q.QueryRowContext(ctx, `SELECT p.key || '-' || t2.number, st.name
 				FROM issue_relations ir
@@ -981,14 +1034,15 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 				JOIN projects p ON p.id = t2.project_id
 				JOIN statuses st ON st.id = t2.status_id
 				WHERE ir.kind = 'duplicates' AND ir.source_id = ? AND st.category IN ('done', 'canceled')
-				LIMIT 1`, targetIssueID.Int64).Scan(&dupKey, &dupStatus)
+				  AND max(ir.created_at, coalesce(t2.resolved_at, 0)) >= ?
+				LIMIT 1`, targetIssueID.Int64, createdMS).Scan(&dupKey, &dupStatus)
 			if dupErr == nil {
 				return &mootProof{
 					Predicate: MootIssueSuperseded,
 					Proof:     fmt.Sprintf("%s duplicates %s (%s)", key, dupKey, dupStatus),
 				}, nil
 			}
-			if stCat == "done" && resolvedAfterAsk && !postMergeTitleRE.MatchString(r.Title) && (r.Kind == RequestChange || r.Kind == RequestQuestion || r.Kind == RequestPermission || isPreShipWorkflowRequest(r.Kind, r.Title, cells) || sessEnded) {
+			if stCat == "done" && resolvedAfterAsk && isCodeScopedOrPreShip(r.Kind, r.Title, cells) {
 				return &mootProof{
 					Predicate: MootIssueClosed,
 					Proof:     fmt.Sprintf("%s is %s", key, stName),
@@ -998,53 +1052,57 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 	}
 
 	// 4. Referenced PR (explicit title PR, linked issue's PR, or ended session's
-	// branch PR on matching forge) merged or closed AFTER the request was filed.
+	// branch PR on matching forge) merged or closed AFTER the request was filed
+	// for code-scoped or pre-ship requests (post-deploy actions/commands stay
+	// open and require competence + cross-family assessment to withdraw).
 	defRepo := s.defaultRepoForRequestTx(ctx, q, r.projectID, r.sessionID)
-	if prRepo, prNum, ok := extractSingleTitlePRRef(r.Title, defRepo); ok {
-		if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, r.projectID, prRepo, prNum); err != nil {
-			return nil, err
-		} else if found && doneAt >= createdMS {
-			return &mootProof{
-				Predicate: MootPRClosedOrMerged,
-				Proof:     fmt.Sprintf("pull request %s#%d is %s", prRepo, prNum, prState),
-			}, nil
+	if isCodeScopedOrPreShip(r.Kind, r.Title, cells) {
+		if prRepo, prNum, ok := extractSingleTitlePRRef(r.Title, defRepo); ok {
+			if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, r.projectID, prRepo, prNum); err != nil {
+				return nil, err
+			} else if found && doneAt >= createdMS {
+				return &mootProof{
+					Predicate: MootPRClosedOrMerged,
+					Proof:     fmt.Sprintf("pull request %s#%d is %s", prRepo, prNum, prState),
+				}, nil
+			}
 		}
-	}
-	if targetIssueID.Valid {
-		if prRepo, prNum, prState, found, err := s.lookupIssueTerminalPRTx(ctx, q, r.projectID, targetIssueID.Int64, createdMS); err != nil {
-			return nil, err
-		} else if found && !postMergeTitleRE.MatchString(r.Title) && (r.Kind == RequestChange || r.Kind == RequestQuestion || r.Kind == RequestPermission || isPreShipWorkflowRequest(r.Kind, r.Title, cells) || sessEnded) {
-			return &mootProof{
-				Predicate: MootPRClosedOrMerged,
-				Proof:     fmt.Sprintf("linked pull request %s#%d is %s", prRepo, prNum, prState),
-			}, nil
+		if targetIssueID.Valid {
+			if prRepo, prNum, prState, found, err := s.lookupIssueTerminalPRTx(ctx, q, r.projectID, targetIssueID.Int64, createdMS); err != nil {
+				return nil, err
+			} else if found {
+				return &mootProof{
+					Predicate: MootPRClosedOrMerged,
+					Proof:     fmt.Sprintf("linked pull request %s#%d is %s", prRepo, prNum, prState),
+				}, nil
+			}
 		}
-	}
-	if sessEnded && sess != nil && sess.Repo != "" && sess.Branch != "" {
-		var prRepo, prState string
-		var prNum int
-		err := q.QueryRowContext(ctx, `SELECT pr.repo, pr.number, pr.state
-			FROM requests r
-			JOIN agent_sessions x ON x.id = r.session_id
-			JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
-			WHERE r.id = ?
-			  AND pr.state IN ('merged', 'closed')
-			  AND COALESCE(pr.merged_at, pr.closed_at) >= r.created_at
-			  AND x.branch != pr.base_ref
-			  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
-			  AND pr.outside = 0
-			  AND `+sessionBranchForgeMatchSQL+`
-			  AND (pr.state = 'merged' OR NOT EXISTS (
-			    SELECT 1 FROM pull_requests op
-			    WHERE op.forge_id = pr.forge_id AND op.repo = pr.repo COLLATE NOCASE AND op.head_ref = pr.head_ref AND op.state IN ('open', 'draft')
-			      AND (op.head_repo = '' OR op.head_repo = op.repo COLLATE NOCASE) AND op.outside = 0
-			  ))
-			ORDER BY (pr.state = 'merged') DESC, pr.id DESC LIMIT 1`, r.ID).Scan(&prRepo, &prNum, &prState)
-		if err == nil {
-			return &mootProof{
-				Predicate: MootPRClosedOrMerged,
-				Proof:     fmt.Sprintf("session branch pull request %s#%d is %s", prRepo, prNum, prState),
-			}, nil
+		if sessEnded && sess != nil && sess.Repo != "" && sess.Branch != "" {
+			var prRepo, prState string
+			var prNum int
+			err := q.QueryRowContext(ctx, `SELECT pr.repo, pr.number, pr.state
+				FROM requests r
+				JOIN agent_sessions x ON x.id = r.session_id
+				JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
+				WHERE r.id = ?
+				  AND pr.state IN ('merged', 'closed')
+				  AND COALESCE(pr.merged_at, pr.closed_at) >= r.created_at
+				  AND x.branch != pr.base_ref
+				  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
+				  AND pr.outside = 0
+				  AND `+sessionBranchForgeMatchSQL+`
+				  AND (pr.state = 'merged' OR NOT EXISTS (
+				    SELECT 1 FROM pull_requests op
+				    WHERE op.forge_id = pr.forge_id AND op.repo = pr.repo COLLATE NOCASE AND op.head_ref = pr.head_ref AND op.state IN ('open', 'draft')
+				      AND (op.head_repo = '' OR op.head_repo = op.repo COLLATE NOCASE) AND op.outside = 0
+				  ))
+				ORDER BY (pr.state = 'merged') DESC, pr.id DESC LIMIT 1`, r.ID).Scan(&prRepo, &prNum, &prState)
+			if err == nil {
+				return &mootProof{
+					Predicate: MootPRClosedOrMerged,
+					Proof:     fmt.Sprintf("session branch pull request %s#%d is %s", prRepo, prNum, prState),
+				}, nil
+			}
 		}
 	}
 
@@ -1065,7 +1123,7 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 			}
 			dir := cmp(c.Dir, sess.Cwd)
 			if clean, isJob := isJobWorktree(dir, rn); isJob {
-				if _, derr := s.commandDirOn(ctx, r.userID, rn, dir, sess.Repo); derr != nil && !errors.Is(derr, ErrNoRunner) {
+				if _, derr := s.commandDirOn(ctx, r.userID, rn, dir, sess.Repo); derr != nil {
 					return &mootProof{
 						Predicate: MootEphemeralWorktreeGone,
 						Proof:     fmt.Sprintf("filed in deleted runner job worktree %s with no runnable checkout", clean),
@@ -1075,14 +1133,17 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 		}
 	}
 
-	// 6. Exact duplicate (matching body and commit message too) of another
-	// still-open request in the same scope (withdrawing r always leaves at
-	// least one open copy for the human).
-	sessRepo := ""
+	// 6. Exact duplicate (matching body, commit message, repo, machine, and cwd)
+	// of another still-open request in the same scope (withdrawing r always
+	// leaves at least one open copy for the human).
+	sessRepo, sessCwd := "", ""
 	if sess != nil {
-		sessRepo = sess.Repo
+		sessRepo, sessCwd = sess.Repo, sess.Cwd
+		if machine == "" {
+			machine = sess.Machine
+		}
 	}
-	dupID, dupRef, err := s.findOpenDuplicateNonQuestionTx(ctx, q, r.userID, r.projectID, r.issueID, r.Kind, r.Title, r.Body, r.Message, machine, sessRepo, cells, r.files, r.ID, true)
+	dupID, dupRef, err := s.findOpenDuplicateNonQuestionTx(ctx, q, r.userID, r.projectID, r.issueID, r.Kind, r.Title, r.Body, r.Message, machine, sessRepo, sessCwd, cells, r.files, r.ID, true)
 	if err != nil {
 		return nil, err
 	}

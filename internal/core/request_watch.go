@@ -922,14 +922,12 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 		return ""
 	}
 
-	// 1. Audit findings explicitly referenced by the request are all settled
-	// (fixed/rejected). Skip permission requests (handled by expiry).
+	// 1. Audit findings explicitly targeted by an audit-marking/fixing request
+	// are all settled (fixed/rejected). Skip permission requests (handled by expiry).
 	if projectID.Valid && kind != RequestPermission {
-		if refs, actionIntent := extractAuditFindingRefs(title, cells); len(refs) > 0 {
-			if decided, maxDecided, summary, err := s.auditFindingsDecidedTx(ctx, q, projectID.Int64, refs); err == nil && decided {
-				if actionIntent || maxDecided >= createdAt {
-					return "Closed automatically: " + summary + ", so this request is moot."
-				}
+		if refs, actionIntent := extractAuditFindingRefs(title, cells); actionIntent && len(refs) > 0 {
+			if decided, _, summary, err := s.auditFindingsDecidedTx(ctx, q, projectID.Int64, refs); err == nil && decided {
+				return "Closed automatically: " + summary + ", so this request is moot."
 			}
 		}
 	}
@@ -956,7 +954,8 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 			if stCat == "canceled" && resolvedAfterAsk {
 				return fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, stName)
 			}
-			// Superseded by a Done issue.
+			// Superseded by a Done issue (since the request was filed, so --new
+			// follow-up requests filed after supersession stay open).
 			var supKey, supStatus string
 			if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || s.number, st.name
 				FROM issue_relations ir
@@ -964,10 +963,11 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 				JOIN projects p ON p.id = s.project_id
 				JOIN statuses st ON st.id = s.status_id
 				WHERE ir.kind = 'supersedes' AND ir.target_id = ? AND st.category = 'done'
-				LIMIT 1`, targetIssueID.Int64).Scan(&supKey, &supStatus); err == nil {
+				  AND max(ir.created_at, coalesce(s.resolved_at, 0)) >= ?
+				LIMIT 1`, targetIssueID.Int64, createdAt).Scan(&supKey, &supStatus); err == nil {
 				return fmt.Sprintf("Closed automatically: %s was superseded by %s (%s), so this request is moot.", key, supKey, supStatus)
 			}
-			// Marked duplicate of a resolved issue.
+			// Marked duplicate of a resolved issue (since the request was filed).
 			var dupKey, dupStatus string
 			if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || t2.number, st.name
 				FROM issue_relations ir
@@ -975,7 +975,8 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 				JOIN projects p ON p.id = t2.project_id
 				JOIN statuses st ON st.id = t2.status_id
 				WHERE ir.kind = 'duplicates' AND ir.source_id = ? AND st.category IN ('done', 'canceled')
-				LIMIT 1`, targetIssueID.Int64).Scan(&dupKey, &dupStatus); err == nil {
+				  AND max(ir.created_at, coalesce(t2.resolved_at, 0)) >= ?
+				LIMIT 1`, targetIssueID.Int64, createdAt).Scan(&dupKey, &dupStatus); err == nil {
 				return fmt.Sprintf("Closed automatically: %s duplicates %s (%s), so this request is moot.", key, dupKey, dupStatus)
 			}
 			// Done issue: close pre-ship workflow actions/commands, or title-linked
@@ -988,12 +989,15 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 		}
 	}
 
-	// 3. Title explicitly names a single PR (not a post-merge rollout/backport)
-	// that merged or closed since the request was filed.
+	// 3. Title explicitly names a single PR (code-scoped or pre-ship, not a
+	// post-merge rollout/backport or external ops action/command) that merged
+	// or closed since the request was filed.
 	defRepo := s.defaultRepoForRequestTx(ctx, q, projectID, sessionID)
-	if prRepo, prNum, ok := extractSingleTitlePRRef(title, defRepo); ok {
-		if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
-			return fmt.Sprintf("Closed automatically: pull request %s#%d is %s since this was asked, so it is moot.", prRepo, prNum, prState)
+	if isCodeScopedOrPreShip(kind, title, cells) {
+		if prRepo, prNum, ok := extractSingleTitlePRRef(title, defRepo); ok {
+			if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
+				return fmt.Sprintf("Closed automatically: pull request %s#%d is %s since this was asked, so it is moot.", prRepo, prNum, prState)
+			}
 		}
 	}
 
@@ -1037,7 +1041,7 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 			dir := cmp(c.Dir, sess.Cwd)
 			if clean, isJob := isJobWorktree(dir, rn); isJob {
 				inJobWorktree = true
-				if _, derr := s.commandDirOn(ctx, userID, rn, dir, sess.Repo); derr != nil && !errors.Is(derr, ErrNoRunner) {
+				if _, derr := s.commandDirOn(ctx, userID, rn, dir, sess.Repo); derr != nil {
 					return fmt.Sprintf("Closed automatically: filed in deleted runner job worktree %s with no runnable checkout after the session ended.", clean)
 				}
 			}
