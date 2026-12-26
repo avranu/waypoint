@@ -1192,7 +1192,7 @@ func requestLs(c *cli, args []string) error {
 	alias(fs, "any-status", "all")
 	mine := fs.Bool("mine", false, "only those for you")
 	state := fs.String("state", "", "one `STATE` (approved, applied, failed, withdrawn…)")
-	review := fs.String("review", "", "adversarial review filter (`clear`, `flagged`, `appropriate`, `concerns`, `misdirected`)")
+	review := fs.String("review", "", "adversarial review filter (`clear`, `flagged`, `held`, `unheld`, `appropriate`, `concerns`, `misdirected`)")
 	_ = open
 	pos, err := c.parse(fs, args)
 	if err != nil {

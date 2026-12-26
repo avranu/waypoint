@@ -1188,15 +1188,6 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 	} else {
 		where = append(where, "r.issue_id IS NULL")
 	}
-	// #nosec G202 -- fixed predicates with bound args
-	rows, err := q.QueryContext(ctx, `SELECT r.id, r.number, coalesce(p.key, ''), r.title, r.body, r.payload, r.issue_id, coalesce(x.repo, ''), coalesce(x.machine, ''), coalesce(x.cwd, '')
-		FROM requests r
-		LEFT JOIN projects p ON p.id = r.project_id
-		LEFT JOIN agent_sessions x ON x.id = r.session_id
-		WHERE `+strings.Join(where, " AND ")+` ORDER BY r.id ASC LIMIT 200`, args...)
-	if err != nil {
-		return 0, "", err
-	}
 	type cand struct {
 		id             int64
 		ref            string
@@ -1207,25 +1198,6 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 		sessionRepo    string
 		sessionMachine string
 		sessionCwd     string
-	}
-	var cands []cand
-	for rows.Next() {
-		var c cand
-		var num int
-		var pkey string
-		if err := rows.Scan(&c.id, &num, &pkey, &c.title, &c.body, &c.payload, &c.issueID, &c.sessionRepo, &c.sessionMachine, &c.sessionCwd); err != nil {
-			rows.Close()
-			return 0, "", err
-		}
-		c.ref = requestRef(pkey, num)
-		cands = append(cands, c)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, "", err
-	}
-	if len(cands) == 0 {
-		return 0, "", nil
 	}
 
 	wantBody := precedent.Normalize(body)
@@ -1238,100 +1210,136 @@ func (s *Service) findOpenDuplicateNonQuestionTx(ctx context.Context, q queryer,
 		// and must not be silently dropped.
 		return wantBody == cBody || wantBody == ""
 	}
+	wantTitle := precedent.Normalize(title)
+	wantCells := normalizeCellsKeyWithCwd(cells, sessionCwd)
+	wantFindings, wantFindingAction := extractAuditFindingRefs(title, cells)
+	wantFP := changeFilesFingerprint(files, message)
+	if kind == RequestChange && wantFP == "" {
+		return 0, "", nil
+	}
+	wantCwd := normalizeReqDir(sessionCwd)
 
-	switch kind {
-	case RequestCommand:
-		wantCells := normalizeCellsKeyWithCwd(cells, sessionCwd)
-		wantTitle := precedent.Normalize(title)
-		for _, c := range cands {
-			cCells, cMachine, err := loadRequestCellsTx(ctx, q, c.id)
-			if err != nil {
+	const batchSize = 200
+	var cursor int64
+	cond := strings.Join(where, " AND ")
+	for {
+		batchArgs := append(slices.Clone(args), cursor, batchSize)
+		// #nosec G202 -- fixed predicates with bound args
+		rows, err := q.QueryContext(ctx, `SELECT r.id, r.number, coalesce(p.key, ''), r.title, r.body, r.payload, r.issue_id, coalesce(x.repo, ''), coalesce(x.machine, ''), coalesce(x.cwd, '')
+			FROM requests r
+			LEFT JOIN projects p ON p.id = r.project_id
+			LEFT JOIN agent_sessions x ON x.id = r.session_id
+			WHERE `+cond+` AND r.id > ? ORDER BY r.id ASC LIMIT ?`, batchArgs...)
+		if err != nil {
+			return 0, "", err
+		}
+		var cands []cand
+		for rows.Next() {
+			var c cand
+			var num int
+			var pkey string
+			if err := rows.Scan(&c.id, &num, &pkey, &c.title, &c.body, &c.payload, &c.issueID, &c.sessionRepo, &c.sessionMachine, &c.sessionCwd); err != nil {
+				rows.Close()
 				return 0, "", err
 			}
-			if !strings.EqualFold(cmp(cMachine, c.sessionMachine), machine) {
-				continue
-			}
-			if !strings.EqualFold(c.sessionRepo, sessionRepo) {
-				continue
-			}
-			if normalizeCellsKeyWithCwd(cCells, c.sessionCwd) != wantCells {
-				continue
-			}
-			if !bodiesCompatible(c.body) {
-				continue
-			}
-			// On the same issue, identical command cells+body are a duplicate.
-			// Without an issue, also require matching normalized title so two
-			// intentionally distinct standalone runs of the same command (e.g.
-			// before/after steps with different titles) stay separate.
-			if issueID.Valid || precedent.Normalize(c.title) == wantTitle {
-				return c.id, c.ref, nil
-			}
+			c.ref = requestRef(pkey, num)
+			cands = append(cands, c)
 		}
-	case RequestAction:
-		wantTitle := precedent.Normalize(title)
-		wantCells := normalizeCellsKeyWithCwd(cells, sessionCwd)
-		wantFindings, wantFindingAction := extractAuditFindingRefs(title, cells)
-		for _, c := range cands {
-			if issueID.Valid != c.issueID.Valid || (issueID.Valid && issueID.Int64 != c.issueID.Int64) {
-				continue
-			}
-			cCells, cMachine, err := loadRequestCellsTx(ctx, q, c.id)
-			if err != nil {
-				return 0, "", err
-			}
-			if !strings.EqualFold(cmp(cMachine, c.sessionMachine), machine) {
-				continue
-			}
-			if !strings.EqualFold(c.sessionRepo, sessionRepo) {
-				continue
-			}
-			if normalizeCellsKeyWithCwd(cCells, c.sessionCwd) != wantCells {
-				continue
-			}
-			if !bodiesCompatible(c.body) {
-				continue
-			}
-			// Coalesce actions targeting the exact same audit finding set AND same
-			// intent class (reject vs fix) in the same project/issue/body/cells so
-			// opposite-intent requests or distinct details never overwrite each other.
-			if !strictBody && wantFindingAction && len(wantFindings) > 0 && projectID.Valid {
-				cFindings, cFindingAction := extractAuditFindingRefs(c.title, cCells)
-				if cFindingAction && slices.Equal(wantFindings, cFindings) {
-					wi, ci := auditIntentClass(title, cells), auditIntentClass(c.title, cCells)
-					if wi != "" && wi == ci {
-						return c.id, c.ref, nil
-					}
-				}
-			}
-			if wantTitle == "" || precedent.Normalize(c.title) != wantTitle {
-				continue
-			}
-			return c.id, c.ref, nil
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, "", err
 		}
-	case RequestChange:
-		wantFP := changeFilesFingerprint(files, message)
-		if wantFP == "" {
+		if len(cands) == 0 {
 			return 0, "", nil
 		}
-		wantCwd := normalizeReqDir(sessionCwd)
-		for _, c := range cands {
-			if !strings.EqualFold(c.sessionRepo, sessionRepo) || !strings.EqualFold(c.sessionMachine, machine) {
-				continue
+		cursor = cands[len(cands)-1].id
+
+		switch kind {
+		case RequestCommand:
+			for _, c := range cands {
+				cCells, cMachine, err := loadRequestCellsTx(ctx, q, c.id)
+				if err != nil {
+					return 0, "", err
+				}
+				if !strings.EqualFold(cmp(cMachine, c.sessionMachine), machine) {
+					continue
+				}
+				if !strings.EqualFold(c.sessionRepo, sessionRepo) {
+					continue
+				}
+				if normalizeCellsKeyWithCwd(cCells, c.sessionCwd) != wantCells {
+					continue
+				}
+				if !bodiesCompatible(c.body) {
+					continue
+				}
+				// On the same issue, identical command cells+body are a duplicate.
+				// Without an issue, also require matching normalized title so two
+				// intentionally distinct standalone runs of the same command (e.g.
+				// before/after steps with different titles) stay separate.
+				if issueID.Valid || precedent.Normalize(c.title) == wantTitle {
+					return c.id, c.ref, nil
+				}
 			}
-			if normalizeReqDir(c.sessionCwd) != wantCwd {
-				continue
-			}
-			var p requestPayload
-			if err := json.Unmarshal([]byte(c.payload), &p); err != nil {
-				continue
-			}
-			if changeFilesFingerprint(p.Files, p.Message) == wantFP && bodiesCompatible(c.body) {
+		case RequestAction:
+			for _, c := range cands {
+				if issueID.Valid != c.issueID.Valid || (issueID.Valid && issueID.Int64 != c.issueID.Int64) {
+					continue
+				}
+				cCells, cMachine, err := loadRequestCellsTx(ctx, q, c.id)
+				if err != nil {
+					return 0, "", err
+				}
+				if !strings.EqualFold(cmp(cMachine, c.sessionMachine), machine) {
+					continue
+				}
+				if !strings.EqualFold(c.sessionRepo, sessionRepo) {
+					continue
+				}
+				if normalizeCellsKeyWithCwd(cCells, c.sessionCwd) != wantCells {
+					continue
+				}
+				if !bodiesCompatible(c.body) {
+					continue
+				}
+				// Coalesce actions targeting the exact same audit finding set AND same
+				// intent class (reject vs fix) in the same project/issue/body/cells so
+				// opposite-intent requests or distinct details never overwrite each other.
+				if !strictBody && wantFindingAction && len(wantFindings) > 0 && projectID.Valid {
+					cFindings, cFindingAction := extractAuditFindingRefs(c.title, cCells)
+					if cFindingAction && slices.Equal(wantFindings, cFindings) {
+						wi, ci := auditIntentClass(title, cells), auditIntentClass(c.title, cCells)
+						if wi != "" && wi == ci {
+							return c.id, c.ref, nil
+						}
+					}
+				}
+				if wantTitle == "" || precedent.Normalize(c.title) != wantTitle {
+					continue
+				}
 				return c.id, c.ref, nil
 			}
+		case RequestChange:
+			for _, c := range cands {
+				if !strings.EqualFold(c.sessionRepo, sessionRepo) || !strings.EqualFold(c.sessionMachine, machine) {
+					continue
+				}
+				if normalizeReqDir(c.sessionCwd) != wantCwd {
+					continue
+				}
+				var p requestPayload
+				if err := json.Unmarshal([]byte(c.payload), &p); err != nil {
+					continue
+				}
+				if changeFilesFingerprint(p.Files, p.Message) == wantFP && bodiesCompatible(c.body) {
+					return c.id, c.ref, nil
+				}
+			}
+		}
+		if len(cands) < batchSize {
+			return 0, "", nil
 		}
 	}
-	return 0, "", nil
 }
 
 // lookupSinglePRStateTx looks up the terminal state ('merged' or 'closed') and

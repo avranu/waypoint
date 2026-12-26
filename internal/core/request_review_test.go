@@ -1242,6 +1242,11 @@ func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T
 				Verdict: RequestVerdictAppropriate,
 				Summary: "Clear human decision.",
 			})
+		case strings.Contains(prompt, "PASSIVE_CONCERNS_REQ"):
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+				Verdict: RequestVerdictConcerns,
+				Summary: "Missing verification of container memory limit.",
+			})
 		case strings.Contains(prompt, "CONCERNS_REQ"):
 			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
 				Verdict: RequestVerdictConcerns,
@@ -1253,11 +1258,6 @@ func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T
 					Detail:   "Scope the exemption to the 4 tested subcommands.",
 				}},
 				SuggestedAlternative: "Restrict the allowlist to specific subcommands and re-file.",
-			})
-		case strings.Contains(prompt, "PASSIVE_CONCERNS_REQ"):
-			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
-				Verdict: RequestVerdictConcerns,
-				Summary: "Missing verification of container memory limit.",
 			})
 		default:
 			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
@@ -1318,14 +1318,23 @@ func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T
 		t.Fatalf("FlaggedRequests = %d (count=%d), want 2 (live-session reqConcerns + reqPassive)", len(w.FlaggedRequests), w.FlaggedCount)
 	}
 
-	// ListRequests review filters work accurately while unfiltered remains backward-compatible.
+	// ListRequests review filters distinguish persisted verdict (clear/flagged)
+	// from inbox holding state (unheld/held) while unfiltered remains backward-compatible.
 	clearPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "clear"})
-	if err != nil || len(clearPage.Requests) != 2 {
-		t.Fatalf("ListRequests(review=clear) = %+v, err=%v", clearPage, err)
+	if err != nil || len(clearPage.Requests) != 1 || clearPage.Requests[0].ID != reqAppropriate.ID {
+		t.Fatalf("ListRequests(review=clear) = %+v, err=%v (want 1: reqAppropriate)", clearPage, err)
 	}
 	flaggedPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "flagged"})
-	if err != nil || len(flaggedPage.Requests) != 2 {
-		t.Fatalf("ListRequests(review=flagged) = %+v, err=%v", flaggedPage, err)
+	if err != nil || len(flaggedPage.Requests) != 3 {
+		t.Fatalf("ListRequests(review=flagged) = %+v, err=%v (want 3: reqConcerns + reqPassive + reqMisdirected)", flaggedPage, err)
+	}
+	unheldPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "unheld"})
+	if err != nil || len(unheldPage.Requests) != 2 {
+		t.Fatalf("ListRequests(review=unheld) = %+v, err=%v (want 2: reqAppropriate + ended-session reqMisdirected)", unheldPage, err)
+	}
+	heldPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "held"})
+	if err != nil || len(heldPage.Requests) != 2 {
+		t.Fatalf("ListRequests(review=held) = %+v, err=%v (want 2: live-session reqConcerns + reqPassive)", heldPage, err)
 	}
 	allOpen, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen})
 	if err != nil || len(allOpen.Requests) != 4 {
@@ -1384,14 +1393,19 @@ func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T
 		t.Fatalf("expected 0 unread NotifyRequest notifications for flagged request, got %d", unreadNotif)
 	}
 
-	// Request with followup=never queued a passive bounce message (never wakes idle session).
+	// Request with followup=never queued a passive bounce message (never wakes idle session)
+	// and received the PASSIVE_CONCERNS_REQ stub summary rather than CONCERNS_REQ's.
 	var pPassive bool
-	if err := r.s.db.R.QueryRow(`SELECT passive FROM session_messages WHERE session_id = ? AND step_key = ?`,
-		r.session, requestReviewBounceKey(reqPassive.ID, 1)).Scan(&pPassive); err != nil {
+	var pBody string
+	if err := r.s.db.R.QueryRow(`SELECT passive, body FROM session_messages WHERE session_id = ? AND step_key = ?`,
+		r.session, requestReviewBounceKey(reqPassive.ID, 1)).Scan(&pPassive, &pBody); err != nil {
 		t.Fatalf("expected passive bounce message for reqPassive: %v", err)
 	}
 	if !pPassive {
 		t.Errorf("expected passive=true for followup=never flagged request")
+	}
+	if !strings.Contains(pBody, "Missing verification of container memory limit.") {
+		t.Errorf("reqPassive bounce got wrong summary:\n%s", pBody)
 	}
 
 	// Ended session did NOT receive a bounce message.
@@ -1567,8 +1581,8 @@ func TestRequestReviewSameRepoPRBranchPriorityAndNotificationScoping(t *testing.
 	noisyReq := r.ask(RequestInput{
 		Project: r.p.Key,
 		Kind:    RequestQuestion,
-		Title:   "Verify SHA-256 UTF-8 TLS-1 HTTP-404 RFC-7231 before " + realIss.Key,
-		Body:    "Checking SHA-256, UTF-8, TLS-1, HTTP-404, and " + realIss.Key + " details.",
+		Title:   "Verify SHA-256 UTF-8 TLS-1 HTTP-404 RFC-7231 checksums",
+		Body:    "Checking SHA-256, UTF-8, TLS-1, HTTP-404, RFC-7231, and " + realIss.Key + " details.",
 		Questions: []Question{{
 			Question: "Confirm " + realIss.Key + " checksums?",
 			Choices:  []Choice{{Label: "Yes", Description: "Proceed"}, {Label: "No", Description: "Hold"}},
@@ -1961,7 +1975,15 @@ func TestRequestReviewScopedRunnerJobCannotReadCrossProject(t *testing.T) {
 	if len(in2.ReferencedIssues) != 0 || len(in2.PullRequests) != 0 {
 		t.Fatalf("sessionless scoped actor leaked cross-project context: issues=%+v prs=%+v", in2.ReferencedIssues, in2.PullRequests)
 	}
-	if tc2 := r.s.requestReviewTools(r.ctx, loaded2, &in2); tc2 != nil {
+	// Pass an explicit out-of-scope PR candidate so requestReviewTools has a real
+	// candidate and must reject org/priv via the scoped-project visibility check.
+	in2WithPrivPR := in2
+	in2WithPrivPR.PullRequests = []requestreview.PullRequestContext{{
+		Repo:    "org/priv",
+		Number:  1,
+		HeadRef: "feat/priv-secret",
+	}}
+	if tc2 := r.s.requestReviewTools(r.ctx, loaded2, &in2WithPrivPR); tc2 != nil {
 		t.Fatalf("sessionless scoped actor attached tools for out-of-scope repo: %+v", tc2)
 	}
 }
@@ -2073,8 +2095,23 @@ func TestRequestReviewSkipsUnapprovedOutsidePRs(t *testing.T) {
 	if len(inPark.PullRequests) != 0 {
 		t.Fatalf("expected outside=1 babysit-park PR to be excluded, got %+v", inPark.PullRequests)
 	}
-	if tcPark := r.s.requestReviewTools(r.ctx, loadedPark, &inPark); tcPark != nil {
-		t.Fatalf("expected no repo tools for outside=1 babysit-park PR, got ref=%q", inPark.InspectedRef)
+	// Also pass an explicit outside=1 PR candidate directly into requestReviewTools
+	// to exercise the isOutsidePRBranch guard (must fall back to main, never read evil.txt).
+	inParkWithOutside := inPark
+	inParkWithOutside.PullRequests = []requestreview.PullRequestContext{{
+		Repo:    "acme/app",
+		Number:  77,
+		HeadRef: "outside-branch",
+	}}
+	tcPark := r.s.requestReviewTools(r.ctx, loadedPark, &inParkWithOutside)
+	if tcPark == nil {
+		t.Fatalf("expected requestReviewTools to fall back to default branch main for acme/app, got nil")
+	}
+	if inParkWithOutside.InspectedRef == "outside-branch" {
+		t.Fatalf("requestReviewTools pinned babysit-park request to unapproved outside-branch (ref=%q)", inParkWithOutside.InspectedRef)
+	}
+	if out := tcPark.exec(r.ctx, "read_file", json.RawMessage(`{"path":"evil.txt"}`)); strings.Contains(out, "PROMPT_INJECTION_FROM_OUTSIDE_PR") {
+		t.Fatalf("requestReviewTools read file from unapproved outside-branch on babysit-park request: %q", out)
 	}
 }
 
@@ -2142,12 +2179,20 @@ func TestRequestReviewDoesNotHideSessionlessOrEndedFlaggedRequests(t *testing.T)
 		t.Fatalf("babysit-park bounce rows = %d, want 0", bounceCount)
 	}
 	clearPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "clear"})
-	if err != nil || len(clearPage.Requests) != 1 || clearPage.Requests[0].ID != parkReq.ID {
-		t.Fatalf("ListRequests(review=clear) dropped sessionless flagged request: %+v, err=%v", clearPage, err)
+	if err != nil || len(clearPage.Requests) != 0 {
+		t.Fatalf("ListRequests(review=clear) misclassified sessionless concerns request as clear: %+v, err=%v", clearPage, err)
 	}
 	flaggedPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "flagged"})
-	if err != nil || len(flaggedPage.Requests) != 0 {
-		t.Fatalf("ListRequests(review=flagged) held sessionless request: %+v, err=%v", flaggedPage, err)
+	if err != nil || len(flaggedPage.Requests) != 1 || flaggedPage.Requests[0].ID != parkReq.ID {
+		t.Fatalf("ListRequests(review=flagged) missed sessionless concerns request: %+v, err=%v", flaggedPage, err)
+	}
+	unheldPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "unheld"})
+	if err != nil || len(unheldPage.Requests) != 1 || unheldPage.Requests[0].ID != parkReq.ID {
+		t.Fatalf("ListRequests(review=unheld) dropped sessionless flagged request: %+v, err=%v", unheldPage, err)
+	}
+	heldPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "held"})
+	if err != nil || len(heldPage.Requests) != 0 {
+		t.Fatalf("ListRequests(review=held) held sessionless request: %+v, err=%v", heldPage, err)
 	}
 	concernsPage, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: RequestVerdictConcerns})
 	if err != nil || len(concernsPage.Requests) != 1 || concernsPage.Requests[0].ID != parkReq.ID {
@@ -2248,5 +2293,326 @@ func TestRequestReviewRejectsDisabledRecipient(t *testing.T) {
 	}
 	if tc := r.s.requestReviewTools(r.ctx, loaded, &in); tc != nil {
 		t.Fatalf("disabled recipient attached repo tools: %+v", tc)
+	}
+}
+
+// Audit #6753.1 regression: a session stopped with /wp stop (left_alone_at set)
+// suppresses automated bounce delivery, so flagged requests from a left-alone
+// session must NOT be held out of WaitingOnYou, must NOT queue a bounce, and
+// must NOT mark the human's unread notification read. Likewise, when a live
+// session holding a flagged request is later /wp stop'd, the request surfaces
+// back into the primary human inbox immediately.
+func TestRequestReviewDoesNotHoldLeftAloneSessionRequests(t *testing.T) {
+	r := newReqEnv(t)
+	reviewStarted := make(chan struct{}, 2)
+	releaseReview := make(chan struct{})
+	var blockFirst atomic.Bool
+	blockFirst.Store(true)
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		if blockFirst.CompareAndSwap(true, false) {
+			reviewStarted <- struct{}{}
+			<-releaseReview
+		}
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictConcerns,
+			Summary: "Needs human check.",
+		})
+	})
+
+	// 1. Live session files a review-eligible question, then person runs /wp stop BEFORE review finishes.
+	reqStopped := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestQuestion,
+		Title:   "Stopped session migration decision",
+		Body:    "We propose running the schema migration directly against the primary sqlite database during low traffic and skipping the read-replica drain.",
+		Questions: []Question{{
+			Question: "Proceed with direct primary migration?",
+			Choices:  []Choice{{Label: "Yes", Description: "Run directly"}, {Label: "No", Description: "Drain replica first"}},
+		}},
+	})
+	select {
+	case <-reviewStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("review worker did not start")
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, r.s.nowMS(), r.session); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseReview)
+	r.s.Wait()
+
+	w, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Total != 1 || len(w.Requests) != 1 || w.Requests[0].ID != reqStopped.ID {
+		t.Fatalf("left-alone flagged request was hidden from primary inbox: total=%d reqs=%d flagged=%d", w.Total, len(w.Requests), w.FlaggedCount)
+	}
+	if w.FlaggedCount != 0 || len(w.FlaggedRequests) != 0 {
+		t.Fatalf("left-alone flagged request held in FlaggedRequests: count=%d len=%d", w.FlaggedCount, len(w.FlaggedRequests))
+	}
+	var unreadNotif int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND url = ? AND read_at IS NULL`,
+		r.ana.ID(), NotifyRequest, "/requests/"+reqStopped.Ref).Scan(&unreadNotif); err != nil {
+		t.Fatal(err)
+	}
+	if unreadNotif != 1 {
+		t.Fatalf("left-alone flagged request unread NotifyRequest = %d, want 1", unreadNotif)
+	}
+	var bounceCount int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE step_key LIKE ?`, "reqrev:"+itoa64(reqStopped.ID)+":%").Scan(&bounceCount); err != nil {
+		t.Fatal(err)
+	}
+	if bounceCount != 0 {
+		t.Fatalf("left-alone session received %d bounce rows, want 0", bounceCount)
+	}
+
+	// 2. Resume session (/wp continue clears left_alone_at): a new flagged request
+	// IS held while active, then immediately surfaces to primary inbox on /wp stop.
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = NULL WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	reqLive := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "Live session command later stopped",
+		Cells:   []CellInput{{Command: "echo hi"}},
+	})
+	r.s.Wait()
+	wLive, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wLive.FlaggedCount != 2 || len(wLive.FlaggedRequests) != 2 {
+		t.Fatalf("expected both live-session flagged requests held after left_alone_at cleared: flagged=%d len=%d", wLive.FlaggedCount, len(wLive.FlaggedRequests))
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, r.s.nowMS(), r.session); err != nil {
+		t.Fatal(err)
+	}
+	wAfterStop, err := r.s.WaitingOnYou(r.ctx, r.ana)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wAfterStop.Total != 2 || len(wAfterStop.Requests) != 2 || wAfterStop.FlaggedCount != 0 || len(wAfterStop.FlaggedRequests) != 0 {
+		t.Fatalf("expected flagged requests to surface to primary inbox after /wp stop: total=%d reqs=%d flagged=%d (reqLive=%d)", wAfterStop.Total, len(wAfterStop.Requests), wAfterStop.FlaggedCount, reqLive.ID)
+	}
+}
+
+// Audit #6753.2 regression: ListRequests review=flagged and review=clear must
+// classify strictly by persisted verdict across all states (open, decided, all)
+// and regardless of session liveness, while review=held and review=unheld
+// classify by active inbox holding state.
+func TestListRequestsClearAndFlaggedClassifyNonOpenAndSessionlessByVerdict(t *testing.T) {
+	r := newReqEnv(t)
+	nowMS := r.s.nowMS()
+	insertReq := func(num int, state string, sessID any, verdict string) int64 {
+		res, err := r.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, session_id, kind, title, state, payload, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'question', ?, ?, '{}', ?, ?)`,
+			r.p.ID, num, r.ana.ID(), sessID, "req "+itoa64(int64(num)), state, nowMS+int64(num), nowMS+int64(num))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		if verdict != "" {
+			if _, err := r.s.db.W.Exec(`INSERT INTO request_reviews(request_id, status, verdict, summary, created_at, updated_at)
+				VALUES (?, 'done', ?, 'summary', ?, ?)`, id, verdict, nowMS, nowMS); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return id
+	}
+	endedRes, err := r.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, project_id, cli, cli_id, machine, state, started_at, last_seen_at, ended_at)
+		VALUES (?, ?, 'claude', 'ended-cls', 'box', 'ended', ?, ?, ?)`, r.ana.ID(), r.p.ID, nowMS-5000, nowMS-4000, nowMS-3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endedSess, _ := endedRes.LastInsertId()
+
+	liveHeldID := insertReq(1, RequestOpen, r.session, RequestVerdictConcerns)
+	sessionlessFlaggedID := insertReq(2, RequestOpen, nil, RequestVerdictConcerns)
+	endedFlaggedID := insertReq(3, RequestOpen, endedSess, RequestVerdictMisdirected)
+	decidedFlaggedID := insertReq(4, RequestAnswered, r.session, RequestVerdictConcerns)
+	openAppropriateID := insertReq(5, RequestOpen, r.session, RequestVerdictAppropriate)
+	decidedClearID := insertReq(6, RequestAnswered, nil, RequestVerdictAppropriate)
+
+	ids := func(p *RequestPage) []int64 {
+		var out []int64
+		for _, req := range p.Requests {
+			out = append(out, req.ID)
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	// state=all: review=flagged includes all 4 flagged requests (including decided,
+	// sessionless, and ended-session); review=clear includes only the 2 non-flagged.
+	allFlagged, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: "all", Review: "flagged"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAllFlagged := []int64{liveHeldID, sessionlessFlaggedID, endedFlaggedID, decidedFlaggedID}
+	slices.Sort(wantAllFlagged)
+	if !slices.Equal(ids(allFlagged), wantAllFlagged) {
+		t.Fatalf("state=all&review=flagged = %v, want %v", ids(allFlagged), wantAllFlagged)
+	}
+	allClear, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: "all", Review: "clear"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAllClear := []int64{openAppropriateID, decidedClearID}
+	slices.Sort(wantAllClear)
+	if !slices.Equal(ids(allClear), wantAllClear) {
+		t.Fatalf("state=all&review=clear = %v, want %v", ids(allClear), wantAllClear)
+	}
+
+	// state=decided: review=flagged returns decidedFlaggedID; review=clear returns decidedClearID.
+	decFlagged, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: "decided", Review: "flagged"})
+	if err != nil || !slices.Equal(ids(decFlagged), []int64{decidedFlaggedID}) {
+		t.Fatalf("state=decided&review=flagged = %v (err=%v), want [%d]", ids(decFlagged), err, decidedFlaggedID)
+	}
+	decClear, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: "decided", Review: "clear"})
+	if err != nil || !slices.Equal(ids(decClear), []int64{decidedClearID}) {
+		t.Fatalf("state=decided&review=clear = %v (err=%v), want [%d]", ids(decClear), err, decidedClearID)
+	}
+
+	// review=held matches ONLY open flagged requests with a live non-stopped session
+	// (never decided, sessionless, or ended-session requests).
+	allHeld, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: "all", Review: "held"})
+	if err != nil || !slices.Equal(ids(allHeld), []int64{liveHeldID}) {
+		t.Fatalf("state=all&review=held = %v (err=%v), want [%d]", ids(allHeld), err, liveHeldID)
+	}
+	openUnheld, err := r.s.ListRequests(r.ctx, r.ana, RequestQuery{Project: r.p.Key, State: RequestOpen, Review: "unheld"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOpenUnheld := []int64{sessionlessFlaggedID, endedFlaggedID, openAppropriateID}
+	slices.Sort(wantOpenUnheld)
+	if !slices.Equal(ids(openUnheld), wantOpenUnheld) {
+		t.Fatalf("state=open&review=unheld = %v, want %v", ids(openUnheld), wantOpenUnheld)
+	}
+}
+
+// Audit #6753.3 regression: waitingOnYou (and Overview) must apply agent
+// filtering in SQL before LIMIT 50 and recount matching totals in SQL for both
+// primary and flagged requests, matching AgentMatches semantics exactly.
+func TestWaitingOnYouAgentFilterBeforeLimit50AndExactCounts(t *testing.T) {
+	r := newReqEnv(t)
+	nowMS := r.s.nowMS()
+
+	// Seed 52 older matching open requests (clear) and 52 older matching flagged
+	// requests, followed by 55 newer non-matching open requests (clear) and 55
+	// newer non-matching flagged requests.
+	num := 1
+	seed := func(agent string, flagged bool) int64 {
+		res, err := r.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, session_id, kind, title, agent, state, payload, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'command', ?, ?, 'open', '{}', ?, ?)`,
+			r.p.ID, num, r.ana.ID(), r.session, "req "+itoa64(int64(num)), agent, nowMS+int64(num), nowMS+int64(num))
+		if err != nil {
+			t.Fatal(err)
+		}
+		num++
+		id, _ := res.LastInsertId()
+		if flagged {
+			if _, err := r.s.db.W.Exec(`INSERT INTO request_reviews(request_id, status, verdict, summary, created_at, updated_at)
+				VALUES (?, 'done', 'concerns', 'flagged', ?, ?)`, id, nowMS, nowMS); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return id
+	}
+
+	for range 52 {
+		seed("anthropic/claude-haiku-5-5", false)
+		seed("anthropic/claude-haiku-5-5", true)
+	}
+	for range 55 {
+		seed("openai/gpt-5", false)
+		seed("openai/gpt-5", true)
+	}
+
+	w, err := r.s.waitingOnYou(r.ctx, r.ana, "", "haiku 5.5")
+	if err != nil {
+		t.Fatalf("waitingOnYou(agent): %v", err)
+	}
+	if len(w.Requests) != 50 || w.Total != 52 {
+		t.Fatalf("primary Requests len=%d total=%d, want 50 / 52", len(w.Requests), w.Total)
+	}
+	if len(w.FlaggedRequests) != 50 || w.FlaggedCount != 52 {
+		t.Fatalf("FlaggedRequests len=%d count=%d, want 50 / 52", len(w.FlaggedRequests), w.FlaggedCount)
+	}
+	for _, req := range w.Requests {
+		if !AgentMatches("haiku 5.5", req.Agent) {
+			t.Fatalf("unexpected non-matching agent %q in primary Requests", req.Agent)
+		}
+	}
+	for _, req := range w.FlaggedRequests {
+		if !AgentMatches("haiku 5.5", req.Agent) {
+			t.Fatalf("unexpected non-matching agent %q in FlaggedRequests", req.Agent)
+		}
+	}
+
+	// Verify via AgentOverview (the real caller passing q.Agent).
+	ov, err := r.s.AgentOverview(r.ctx, r.ana, OverviewQuery{Agent: "haiku 5.5"})
+	if err != nil {
+		t.Fatalf("AgentOverview(agent): %v", err)
+	}
+	if ov.Waiting == nil || ov.Waiting.Total != 52 || ov.Waiting.FlaggedCount != 52 || len(ov.Waiting.Requests) != 50 {
+		t.Fatalf("AgentOverview waiting mismatch: %+v", ov.Waiting)
+	}
+
+	// Verify agentMatchSQL parity with AgentMatches across edge cases.
+	specs := []string{"", "none", "any", "haiku 5.5", "anthropic/claude-haiku", "  ---  ", "gpt 5"}
+	identities := []string{"", " ", " / - . _ ", "anthropic/claude-haiku-5-5", "openai/gpt-5", "antigravity/gemini-4-neon", "\tanthropic/claude_haiku.5.5\n"}
+	for _, spec := range specs {
+		expr, args := agentMatchSQL("a", spec)
+		for _, id := range identities {
+			var got bool
+			qArgs := append([]any{id}, args...)
+			// #nosec G202 -- test query checking fixed agentMatchSQL expression
+			if err := r.s.db.R.QueryRow(`WITH t(a) AS (SELECT ?) SELECT `+expr+` FROM t`, qArgs...).Scan(&got); err != nil {
+				t.Fatalf("agentMatchSQL(%q, %q) query failed: %v", spec, id, err)
+			}
+			if want := AgentMatches(spec, id); got != want {
+				t.Errorf("agentMatchSQL(%q, %q) = %v, want AgentMatches=%v", spec, id, got, want)
+			}
+		}
+	}
+
+	// Verify sibling LIMIT-before-filter fix in findOpenDuplicateNonQuestionTx:
+	// an identical open command request past row 200 is still detected as a duplicate.
+	dupProj := r.project(r.ana, "DupBusy", "kanban")
+	for i := 1; i <= 205; i++ {
+		res, err := r.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, session_id, kind, title, body, state, payload, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'command', ?, '', 'open', '{}', ?, ?)`,
+			dupProj.ID, i, r.ana.ID(), r.session, "unique cmd "+itoa64(int64(i)), nowMS+int64(i), nowMS+int64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rid, _ := res.LastInsertId()
+		if _, err := r.s.db.W.Exec(`INSERT INTO request_cells(request_id, n, command, dir, machine) VALUES (?, 1, ?, '', '')`,
+			rid, "echo unique-"+itoa64(int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstLate, created1, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Project: dupProj.Key,
+		Kind:    RequestCommand,
+		Title:   "Run target check",
+		Cells:   []CellInput{{Command: "echo target-check"}},
+	})
+	if err != nil || !created1 {
+		t.Fatalf("CreateRequest(firstLate): created=%v err=%v", created1, err)
+	}
+	dupLate, created2, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+		Project: dupProj.Key,
+		Kind:    RequestCommand,
+		Title:   "Run target check",
+		Cells:   []CellInput{{Command: "echo target-check"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest(dupLate): %v", err)
+	}
+	if created2 || dupLate.ID != firstLate.ID {
+		t.Fatalf("duplicate past 200 open requests was not coalesced: created=%v gotID=%d wantID=%d", created2, dupLate.ID, firstLate.ID)
 	}
 }

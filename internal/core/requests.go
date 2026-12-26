@@ -899,20 +899,26 @@ type RequestQuery struct {
 	Project string
 	Kind    string
 	Agent   string
-	Review  string // clear, flagged, appropriate, concerns, misdirected
+	Review  string // clear, flagged, held, unheld, appropriate, concerns, misdirected
 	Limit   int
 	Offset  int
 }
 
+// flaggedReviewSQL matches requests whose persisted adversarial review verdict
+// carries actionable objections (concerns or misdirected), regardless of
+// request state or asking-session liveness (WP-2857, audit #6753.2).
+const flaggedReviewSQL = `EXISTS (SELECT 1 FROM request_reviews rr WHERE rr.request_id = r.id AND rr.verdict IN ('concerns', 'misdirected'))`
+
 // heldReviewSQL matches open requests whose persisted adversarial review
 // verdict carries actionable objections (concerns or misdirected) AND whose
-// asking session is still live so a bounce can actually reach an active agent
-// to revise or withdraw the request (WP-2857, audit #6700.3). Sessionless
-// requests (including babysit-park questions) and requests whose asking
-// session has ended are never held out of the primary human inbox.
+// asking session is still live and accepting automated delivery (not ended and
+// not /wp stop'd) so a bounce can actually reach an active agent to revise or
+// withdraw the request (WP-2857, audits #6700.3, #6753.1). Sessionless
+// requests (including babysit-park questions), ended-session requests, and
+// /wp stop'd sessions are never held out of the primary human inbox.
 func heldReviewSQL(nowMS int64) (string, any) {
 	cutoff := nowMS - sessionEndedAfter.Milliseconds()
-	return `(EXISTS (SELECT 1 FROM request_reviews rr WHERE rr.request_id = r.id AND rr.verdict IN ('concerns', 'misdirected')) AND r.session_id IS NOT NULL AND EXISTS (SELECT 1 FROM agent_sessions s WHERE s.id = r.session_id AND s.state != 'ended' AND s.ended_at IS NULL AND s.last_seen_at > ?))`, cutoff
+	return `(r.state = 'open' AND ` + flaggedReviewSQL + ` AND r.session_id IS NOT NULL AND EXISTS (SELECT 1 FROM agent_sessions s WHERE s.id = r.session_id AND s.state != 'ended' AND s.ended_at IS NULL AND s.left_alone_at IS NULL AND s.last_seen_at > ?))`, cutoff
 }
 
 // RequestPage is a page of requests, newest first.
@@ -988,15 +994,19 @@ func (s *Service) ListRequests(ctx context.Context, actor *Actor, q RequestQuery
 	switch strings.ToLower(strings.TrimSpace(q.Review)) {
 	case "":
 	case "clear":
+		where = append(where, "NOT "+flaggedReviewSQL)
+	case "flagged":
+		where = append(where, flaggedReviewSQL)
+	case "unheld":
 		held, cutoff := heldReviewSQL(now)
 		where, args = append(where, "NOT "+held), append(args, cutoff)
-	case "flagged":
+	case "held":
 		held, cutoff := heldReviewSQL(now)
 		where, args = append(where, held), append(args, cutoff)
 	case RequestVerdictAppropriate, RequestVerdictConcerns, RequestVerdictMisdirected:
 		where, args = append(where, `EXISTS (SELECT 1 FROM request_reviews rr WHERE rr.request_id = r.id AND rr.verdict = ?)`), append(args, strings.ToLower(strings.TrimSpace(q.Review)))
 	default:
-		return nil, invalid("review must be clear, flagged, appropriate, concerns, or misdirected")
+		return nil, invalid("review must be clear, flagged, held, unheld, appropriate, concerns, or misdirected")
 	}
 	cond := strings.Join(where, " AND ")
 	page := &RequestPage{Requests: []*Request{}}
@@ -3081,39 +3091,35 @@ func (s *Service) waitingOnYou(ctx context.Context, actor *Actor, project, agent
 		baseWhere += ` AND EXISTS (SELECT 1 FROM projects p WHERE p.id = r.project_id AND lower(p.key) = lower(?))`
 		baseArgs = append(baseArgs, project)
 	}
+	if agent != "" {
+		agSQL, agArgs := agentMatchSQL("r.agent", agent)
+		baseWhere += ` AND ` + agSQL
+		baseArgs = append(baseArgs, agArgs...)
+	}
 	heldSQL, heldCutoff := heldReviewSQL(now)
 	queryArgs := append(slices.Clone(baseArgs), heldCutoff)
 	list, err := s.loadRequests(ctx, actor, false, baseWhere+` AND NOT `+heldSQL+` ORDER BY r.id DESC LIMIT 50`, queryArgs...)
 	if err != nil {
 		return nil, err
 	}
-	for _, r := range list {
-		if agent != "" && !AgentMatches(agent, r.Agent) {
-			continue
-		}
-		w.Requests = append(w.Requests, r)
+	if list != nil {
+		w.Requests = list
 	}
 	flaggedList, err := s.loadRequests(ctx, actor, false, baseWhere+` AND `+heldSQL+` ORDER BY r.id DESC LIMIT 50`, queryArgs...)
 	if err != nil {
 		return nil, err
 	}
-	for _, r := range flaggedList {
-		if agent != "" && !AgentMatches(agent, r.Agent) {
-			continue
-		}
-		w.FlaggedRequests = append(w.FlaggedRequests, r)
+	if flaggedList != nil {
+		w.FlaggedRequests = flaggedList
 	}
-	open := len(w.Requests)
-	w.FlaggedCount = len(w.FlaggedRequests)
-	if agent == "" {
-		// #nosec G202 -- baseWhere and heldReviewSQL are fixed fragments with ? args
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE `+baseWhere+` AND NOT `+heldSQL, queryArgs...).Scan(&open); err != nil {
-			return nil, err
-		}
-		// #nosec G202 -- baseWhere and heldReviewSQL are fixed fragments with ? args
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE `+baseWhere+` AND `+heldSQL, queryArgs...).Scan(&w.FlaggedCount); err != nil {
-			return nil, err
-		}
+	var open int
+	// #nosec G202 -- baseWhere and heldReviewSQL are fixed fragments with ? args
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE `+baseWhere+` AND NOT `+heldSQL, queryArgs...).Scan(&open); err != nil {
+		return nil, err
+	}
+	// #nosec G202 -- baseWhere and heldReviewSQL are fixed fragments with ? args
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE `+baseWhere+` AND `+heldSQL, queryArgs...).Scan(&w.FlaggedCount); err != nil {
+		return nil, err
 	}
 	if items, err := s.DesignReview(ctx, actor, project); err == nil {
 		for _, it := range items {

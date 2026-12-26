@@ -112,13 +112,19 @@ func TestRequestAdversarialReviewAPI(t *testing.T) {
 		t.Fatalf("waiting flagged requests missing review: %+v", waiting.FlaggedRequests)
 	}
 
-	// /api/v1/requests?review=clear vs ?review=flagged.
-	var clearPage, flaggedPage core.RequestPage
+	// /api/v1/requests?review=clear|flagged|unheld|held.
+	var clearPage, flaggedPage, unheldPage, heldPage core.RequestPage
 	if code := e.person.json("GET", "/api/v1/requests?state=open&review=clear", nil, &clearPage); code != http.StatusOK || len(clearPage.Requests) != 0 {
 		t.Fatalf("review=clear status=%d len=%d, want 200/0", code, len(clearPage.Requests))
 	}
 	if code := e.person.json("GET", "/api/v1/requests?state=open&review=flagged", nil, &flaggedPage); code != http.StatusOK || len(flaggedPage.Requests) != 1 {
 		t.Fatalf("review=flagged status=%d len=%d, want 200/1", code, len(flaggedPage.Requests))
+	}
+	if code := e.person.json("GET", "/api/v1/requests?state=open&review=unheld", nil, &unheldPage); code != http.StatusOK || len(unheldPage.Requests) != 0 {
+		t.Fatalf("review=unheld status=%d len=%d, want 200/0", code, len(unheldPage.Requests))
+	}
+	if code := e.person.json("GET", "/api/v1/requests?state=open&review=held", nil, &heldPage); code != http.StatusOK || len(heldPage.Requests) != 1 {
+		t.Fatalf("review=held status=%d len=%d, want 200/1", code, len(heldPage.Requests))
 	}
 
 	// MCP requestLine / requestText surface adversarial review verdict & findings so

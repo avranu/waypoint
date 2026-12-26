@@ -1262,6 +1262,7 @@ func (s *Service) loadRequestReviewPRs(ctx context.Context, owner *Actor, r *Req
 			LEFT JOIN pull_requests p ON p.url = l.url AND p.outside = 0
 				AND EXISTS (SELECT 1 FROM project_repos pr WHERE pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE AND `+vis+`)
 			WHERE l.issue_id IN (`+placeholders(len(issueIDs))+`) AND l.kind = 'pull'
+				AND coalesce(nullif(p.repo, ''), l.repo) != '' AND coalesce(p.number, l.number, 0) > 0
 				AND NOT EXISTS (SELECT 1 FROM pull_requests op WHERE op.outside = 1 AND (op.url = l.url OR (l.repo != '' AND l.number IS NOT NULL AND op.repo = l.repo COLLATE NOCASE AND op.number = l.number)))
 			ORDER BY l.id DESC LIMIT 8`, qArgs...)
 		if err == nil {
@@ -1350,8 +1351,9 @@ func requestReviewBounceKey(requestID int64, attempts int) string {
 // findings to the asking session so the agent can address them, withdraw, or
 // revise before troubling a person (WP-2857). The message is queued as
 // automated news (FromPerson=false) and skipped when the request has no
-// session or the asking session has ended. Returns true iff a bounce was
-// stored for a live asking session.
+// session, the asking session has ended, or its person stopped Waypoint in
+// that session (/wp stop, left_alone_at set; audit #6753.1). Returns true iff
+// a bounce was stored for a live, deliverable asking session.
 func (s *Service) bounceFlaggedRequest(ctx context.Context, r *Request, rev *RequestAdversarialReview) bool {
 	if r == nil || r.Session == nil || r.Session.ID <= 0 || rev == nil {
 		return false
@@ -1362,12 +1364,16 @@ func (s *Service) bounceFlaggedRequest(ctx context.Context, r *Request, rev *Req
 	sessionID := r.Session.ID
 	var storedState string
 	var lastSeen int64
-	var endedAt sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&storedState, &lastSeen, &endedAt); err != nil {
+	var endedAt, leftAloneAt sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, left_alone_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&storedState, &lastSeen, &endedAt, &leftAloneAt); err != nil {
 		return false
 	}
 	if endedAt.Valid || sessionState(storedState, lastSeen, s.nowMS()) == SessionEnded {
 		s.log.InfoContext(ctx, "request review bounce skipped: asking session ended", "request", r.ID, "session", sessionID, "verdict", rev.Verdict)
+		return false
+	}
+	if leftAloneAt.Valid {
+		s.log.InfoContext(ctx, "request review bounce skipped: asking session stopped by person", "request", r.ID, "session", sessionID, "verdict", rev.Verdict)
 		return false
 	}
 	body := formatFlaggedRequestBounce(r, rev)

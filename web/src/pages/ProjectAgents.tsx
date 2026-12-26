@@ -158,8 +158,8 @@ function ProjectRequestRow({ r, onOpen }: { r: WRequest; onOpen: (ref: string) =
 function Requests({ project, onOpen }: { project: string; onOpen: (ref: string) => void }) {
   const [flaggedOpen, setFlaggedOpen] = useState(false)
   const list =
-    useQuery(requestsQuery({ project, state: 'open', review: 'clear' })).data?.requests ?? []
-  const flaggedPage = useQuery(requestsQuery({ project, state: 'open', review: 'flagged' })).data
+    useQuery(requestsQuery({ project, state: 'open', review: 'unheld' })).data?.requests ?? []
+  const flaggedPage = useQuery(requestsQuery({ project, state: 'open', review: 'held' })).data
   const flagged = flaggedPage?.requests ?? []
   const flaggedCount = flaggedPage?.total ?? flagged.length
   if (!list.length && !flaggedCount) return null

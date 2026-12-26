@@ -372,7 +372,7 @@ export interface RequestFilters {
   project?: string
   kind?: RequestKind | ''
   agent?: string
-  review?: 'clear' | 'flagged' | AdversarialReviewVerdict
+  review?: 'clear' | 'flagged' | 'held' | 'unheld' | AdversarialReviewVerdict
   limit?: number
 }
 
