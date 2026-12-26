@@ -21,7 +21,7 @@ targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-
 paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
 
 # Explicit wp:allow-secret inline fixtures in Go tests (mirrors forge-sync's built-in
-# test-file allowlist while pre-0.23.0 forge-sync is still live on jungu).
+# test-file allowlist while pre-0.23.0 forge-sync is still deployed).
 [[allowlists]]
 description = "explicit wp:allow-secret fixtures in Go test files"
 condition = "AND"
