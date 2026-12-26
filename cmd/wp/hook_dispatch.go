@@ -144,6 +144,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			runPostWrite(post)
 			return
 		}
+		if kind == harness.KindPermission && os.Getenv(runnerReadOnlyEnv) != "" {
+			writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventPermission, Decision: "deny", Reason: "This is a read-only job, and this call couldn't be read."})
+			return
+		}
 		var emptyEv harness.Event
 		harness.FillEventFromKind(adapter, &emptyEv, kind)
 		writeAdapterReply(stdout, adapter, harness.Reply{Event: emptyEv.Event, RawEvent: emptyEv.RawEvent})
@@ -167,6 +171,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			}
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
+			return
+		}
+		if kind == harness.KindPermission && os.Getenv(runnerReadOnlyEnv) != "" {
+			writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventPermission, Decision: "deny", Reason: "This is a read-only job, and this call couldn't be read."})
 			return
 		}
 		var emptyEv harness.Event
@@ -763,6 +771,13 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post)
+	case harness.KindPermission:
+		// OpenCode permission.evaluate bridge: the custom safety classifier
+		// (and Waypoint's cached PreToolUse decision) decides allow/deny/ask
+		// instead of OpenCode prompting for every call.
+		rep := evalPermissionClassifier(c, in, ev)
+		writeAdapterReply(stdout, adapter, rep)
+
 	case harness.KindProtectedDiff:
 		rep := evalProtectedDiffHook(c, in)
 		writeAdapterReply(stdout, adapter, rep)

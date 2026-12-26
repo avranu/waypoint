@@ -40,6 +40,7 @@ const (
 	EventConfigChange       = "ConfigChange"
 	EventInstructionsLoaded = "InstructionsLoaded"
 	EventPostModelSwitch    = "PostModelSwitch"
+	EventPermission         = "PermissionEvaluate"
 )
 
 // Canonical tool names used by Waypoint's guard, nudge, gate, and event rules.
@@ -68,6 +69,7 @@ const (
 	KindStop          = "stop"
 	KindSessionEnd    = "session-end"
 	KindProtectedDiff = "protected-diff"
+	KindPermission    = "permission"
 )
 
 // Capabilities describes what a harness's hook runtime natively supports so
@@ -153,6 +155,14 @@ type Event struct {
 	InvocationNum   int   // Antigravity PreInvocation: step counter within turn
 	InitialNumSteps int   // Antigravity PreInvocation: step count at start of turn
 	FullyIdle       *bool // Antigravity Stop: false while background tasks run
+
+	// OpenCode permission.evaluate bridge (see opencode.go): the permission
+	// OpenCode is asking about, and the decision Waypoint's own PreToolUse
+	// hook already made for the same call (cached by the plugin).
+	PermissionAction    string
+	PermissionResources []string
+	PermissionEffect    string
+	WPDecision          string
 }
 
 // EffortLevel extracts effort.level from EffortRaw when present.
@@ -541,7 +551,7 @@ func FillEventFromKind(a Adapter, ev *Event, kind string) {
 }
 
 // EnvSpec describes a harness recognized from shell environment variables,
-// even when it does not yet have a full hook Adapter (e.g. OpenCode, Cursor).
+// even when it does not yet have a full hook Adapter (e.g. Cursor).
 type EnvSpec struct {
 	Name          string
 	Label         string
@@ -555,6 +565,7 @@ var (
 		antigravityAdapter{},
 		geminiAdapter{},
 		codexAdapter{},
+		opencodeAdapter{},
 	}
 
 	envSpecs = []EnvSpec{

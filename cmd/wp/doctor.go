@@ -344,9 +344,6 @@ func (c *cli) checkHooks(add addCheck) {
 			}
 		}
 	}
-	if opencodeInstalledFn() {
-		add(checkWarn, "opencode hooks", "opencode has no wp hook run adapter yet (WP-2543); local OpenCode sessions lack dev-time protected-file hooks")
-	}
 	c.checkRepoLegacyHooks(add)
 }
 
