@@ -1325,7 +1325,7 @@ func stripJSONCComments(s string) string {
 				continue
 			}
 			if s[i+1] == '*' {
-				for i += 2; i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/'); i++ {
+				for i += 2; i+1 < len(s) && (s[i] != '*' || s[i+1] != '/'); i++ {
 				}
 				i++
 				continue
