@@ -244,6 +244,7 @@ export function useRunSafetyDrill() {
   return useMutation({
     mutationFn: () => api.post<SafetyDrills>('/ai/safety-drill'),
     onSuccess: (d) => qc.setQueryData(aiq.drill().queryKey, d),
+    onError: () => qc.invalidateQueries({ queryKey: aiq.drill().queryKey }),
   })
 }
 

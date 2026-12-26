@@ -169,7 +169,15 @@ func TestChatURL(t *testing.T) {
 func TestLegacyEscalationEnvVarsWarnAndIgnore(t *testing.T) {
 	for _, envVar := range []string{"WAYPOINT_FABLE_ESCALATE_UNTIL", "WAYPOINT_NEON_ESCALATE_UNTIL"} {
 		t.Run(envVar, func(t *testing.T) {
-			t.Setenv("WAYPOINT_DB", filepath.Join(t.TempDir(), "waypoint.db"))
+			// Seed from the pre-migrated template DB so open() does not re-run
+			// all migrations from scratch under -race (WP-2648).
+			dbPath := filepath.Join(t.TempDir(), "waypoint.db")
+			if seed, err := db.OpenFresh(context.Background(), dbPath); err != nil {
+				t.Fatal(err)
+			} else if err := seed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("WAYPOINT_DB", dbPath)
 			t.Setenv(envVar, "2099-01-01T00:00:00Z")
 			var logs strings.Builder
 			svc, d, err := open(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)
