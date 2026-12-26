@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// WP-2730 / c11697: Verify migration 0418_pr_overlaps_bounds.sql adds
+// WP-2730 / c11697: Verify migration 0409_pr_overlaps_bounds.sql adds
 // stage_started_at and defer_count and backfills stage_started_at = updated_at
 // for pre-existing pr_overlaps rows.
 func TestPROverlapsBoundsMigration(t *testing.T) {
