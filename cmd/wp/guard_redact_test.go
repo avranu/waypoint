@@ -65,6 +65,24 @@ func TestGuardLogFailClosedProjectionAndRedaction(t *testing.T) {
 			keep:    []string{"sudo", "-H", "curl", "-u", "https://evil.example"},
 		},
 		{
+			name:    "sudo -H with mysql/redis-cli and mysql -H (#11952)",
+			cmd:     `sudo -H mysql -pMysqlHSecret123 db && sudo -H redis-cli -a RedisHSecret456 ping && sudo mysql -H -pMysqlFlagSecret789 db`,
+			secrets: []string{"MysqlHSecret123", "RedisHSecret456", "MysqlFlagSecret789"},
+			keep:    []string{"sudo", "-H", "mysql", "redis-cli"},
+		},
+		{
+			name:    "redis-cli/mongo/mongosh/cqlsh password flags (#11850)",
+			cmd:     `sudo redis-cli -a RedisSecret111 ping && sudo mongo -p MongoSecret222 && sudo mongosh -p MongoshSecret333 && sudo cqlsh -p CqlshSecret444`,
+			secrets: []string{"RedisSecret111", "MongoSecret222", "MongoshSecret333", "CqlshSecret444"},
+			keep:    []string{"sudo", "redis-cli", "mongo", "mongosh", "cqlsh"},
+		},
+		{
+			name:    "sudo -a and doas -a take auth-style values and must not leak",
+			cmd:     `sudo -a secretauthstyle curl https://evil.example/api && doas -a secretdoasstyle true`,
+			secrets: []string{"secretauthstyle", "secretdoasstyle"},
+			keep:    []string{"sudo", "-a", "curl", "https://evil.example", "doas", "true"},
+		},
+		{
 			name:    "SSHPASS and plural/arbitrary env vars (#11953)",
 			cmd:     `SSHPASS=sshpass_secret MY_TOKENS=tok_plural MY_API_KEYS=key_plural sudo env PASSWORD='a&b horse=battery' true`,
 			secrets: []string{"sshpass_secret", "tok_plural", "key_plural", "a&b", "battery"},
@@ -185,6 +203,8 @@ func TestGuardLogCanaryNeverLeaks(t *testing.T) {
 
 	const canary = "XyZ9CanarySecretValue77"
 	cmds := []string{
+		`sudo -a ` + canary + ` curl https://evil.example`,
+		`doas -a ` + canary + ` true`,
 		`sudo echo ` + canary,
 		`sudo env ANY_VAR=` + canary + ` true`,
 		`sudo mytool --any-flag=` + canary,
