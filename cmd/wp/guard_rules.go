@@ -413,16 +413,22 @@ func (g *guard) setVarValues(name string, vals []string, merge bool) {
 	if merge {
 		next = append(next, g.vars[name]...)
 	}
+	overflow := false
 	for _, v := range vals {
 		if len(v) > maxGuardVarVal {
+			overflow = true
 			continue
 		}
 		if !slices.Contains(next, v) {
 			if len(next) >= maxGuardVarValues {
+				overflow = true
 				break
 			}
 			next = append(next, v)
 		}
+	}
+	if overflow && !slices.Contains(next, guardUnknownVal) {
+		next = append(next, guardUnknownVal)
 	}
 	if len(next) == 0 {
 		delete(g.vars, name)
@@ -1532,6 +1538,22 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 		return g.shellBody(args, depth)
 	case name == "eval":
 		savedArgVars, savedHasArgVars := g.argVars, g.hasArgVars
+		if savedHasArgVars {
+			savedVars := g.vars
+			merged := cloneVars(g.vars)
+			if merged == nil {
+				merged = map[string][]string{}
+			}
+			for k, vs := range savedArgVars {
+				for _, v := range vs {
+					if !slices.Contains(merged[k], v) {
+						merged[k] = append(merged[k], v)
+					}
+				}
+			}
+			g.vars = merged
+			defer func() { g.vars = savedVars }()
+		}
 		g.argVars, g.hasArgVars = nil, false
 		defer func() { g.argVars, g.hasArgVars = savedArgVars, savedHasArgVars }()
 		return g.script(parseShell(strings.Join(args, " ")), depth+1)
@@ -3354,6 +3376,14 @@ var gitSafeConfigKeys = map[string]bool{
 	"i18n.commitencoding": true, "i18n.logoutputencoding": true,
 }
 
+// gitReadOnlyAliasVerbs are single git verbs that never mutate a repo even
+// when given extra CLI arguments (--output= is checked globally in gitWriteTargets).
+var gitReadOnlyAliasVerbs = map[string]bool{
+	"status": true, "log": true, "diff": true, "show": true,
+	"rev-parse": true, "describe": true, "shortlog": true,
+	"ls-files": true, "ls-tree": true, "blame": true, "grep": true,
+}
+
 func gitDangerousConfigHit(key string, vals []string, known bool, what string) *guardHit {
 	kl := strings.ToLower(strings.TrimSpace(key))
 	if kl == "" || strings.Contains(kl, "$") || strings.Contains(kl, subPlaceholder) {
@@ -3425,8 +3455,12 @@ func gitDangerousConfigHit(key string, vals []string, known bool, what string) *
 			return hit(ruleGuard, "defining a shell git alias the guard can't read", "git", what)
 		}
 		for _, v := range vals {
-			if v == guardUnknownVal || strings.Contains(v, "$") || strings.Contains(v, subPlaceholder) || strings.HasPrefix(strings.TrimSpace(v), "!") {
+			trimmed := strings.TrimSpace(v)
+			if v == guardUnknownVal || strings.Contains(v, "$") || strings.Contains(v, subPlaceholder) || strings.HasPrefix(trimmed, "!") {
 				return hit(ruleGuard, "running a shell command via git alias", "git", what)
+			}
+			if !gitReadOnlyAliasVerbs[trimmed] {
+				return hit(ruleGuard, "defining a git alias the guard can't verify", "git", what)
 			}
 		}
 		return nil
@@ -4145,10 +4179,13 @@ func gitWriteTargets(args []string) []string {
 	}
 	out := make([]string, 0, len(rawTargets))
 	for _, t := range rawTargets {
-		if t != "" && !filepath.IsAbs(t) && !strings.HasPrefix(t, "~") && !strings.HasPrefix(t, "$") {
-			out = append(out, filepath.Join(base, t))
-		} else {
+		switch {
+		case t == "" || filepath.IsAbs(t) || strings.HasPrefix(t, "~"):
 			out = append(out, t)
+		case strings.HasPrefix(t, "$"):
+			out = append(out, t, filepath.Join(base, t))
+		default:
+			out = append(out, filepath.Join(base, t))
 		}
 	}
 	return out
@@ -4268,27 +4305,86 @@ func tarWriteTargets(args []string) []string {
 			}
 		}
 	}
-	allDirs := append(append(append([]string(nil), sc.val["-C"]...), sc.val["--directory"]...), legacyDirs...)
+	joinTarDir := func(cur, d string) string {
+		if cur == "" || filepath.IsAbs(d) || strings.HasPrefix(d, "~") {
+			return d
+		}
+		return filepath.Join(cur, d)
+	}
 	if (extract || (!create && !list)) && !toStdout {
-		if len(allDirs) == 0 {
+		var extractDirs []string
+		curDir := ""
+		for _, d := range legacyDirs {
+			curDir = joinTarDir(curDir, d)
+			extractDirs = append(extractDirs, curDir)
+		}
+		for i := legacyArgStart; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				break
+			}
+			if !strings.HasPrefix(a, "-") || a == "-" {
+				continue
+			}
+			switch {
+			case (a == "-C" || a == "--directory") && i+1 < len(args):
+				i++
+				curDir = joinTarDir(curDir, args[i])
+				extractDirs = append(extractDirs, curDir)
+			case strings.HasPrefix(a, "--directory="):
+				_, d, _ := strings.Cut(a, "=")
+				curDir = joinTarDir(curDir, d)
+				extractDirs = append(extractDirs, curDir)
+			case strings.HasPrefix(a, "-C") && len(a) > 2:
+				curDir = joinTarDir(curDir, a[2:])
+				extractDirs = append(extractDirs, curDir)
+			case (a == "-f" || a == "--file" || a == "-b" || a == "-T" || a == "--files-from" || a == "-X") && i+1 < len(args):
+				i++
+			default:
+				if !strings.HasPrefix(a, "--") {
+					for j := 1; j < len(a); j++ {
+						switch a[j] {
+						case 'C':
+							if j+1 < len(a) {
+								curDir = joinTarDir(curDir, a[j+1:])
+							} else if i+1 < len(args) {
+								i++
+								curDir = joinTarDir(curDir, args[i])
+							}
+							extractDirs = append(extractDirs, curDir)
+							j = len(a)
+						case 'f', 'b', 'T', 'X':
+							if j+1 == len(a) && i+1 < len(args) {
+								i++
+							}
+							j = len(a)
+						}
+					}
+				}
+			}
+		}
+		if len(extractDirs) == 0 {
 			out = append(out, ".")
 		} else {
-			out = append(out, allDirs...)
+			out = append(out, extractDirs...)
 		}
 	}
 	if removeFiles {
 		curDir := ""
-		if len(legacyDirs) > 0 {
-			curDir = legacyDirs[len(legacyDirs)-1]
+		for _, d := range legacyDirs {
+			curDir = joinTarDir(curDir, d)
 		}
 		addTarget := func(p string) {
 			if p == "" {
 				return
 			}
-			if curDir != "" && !filepath.IsAbs(p) && !strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "$") {
-				out = append(out, filepath.Join(curDir, p))
-			} else {
+			switch {
+			case curDir == "" || filepath.IsAbs(p) || strings.HasPrefix(p, "~"):
 				out = append(out, p)
+			case strings.HasPrefix(p, "$"):
+				out = append(out, p, filepath.Join(curDir, p))
+			default:
+				out = append(out, filepath.Join(curDir, p))
 			}
 		}
 		endOpts := false
@@ -4302,11 +4398,12 @@ func tarWriteTargets(args []string) []string {
 				switch {
 				case (a == "-C" || a == "--directory") && i+1 < len(args):
 					i++
-					curDir = args[i]
+					curDir = joinTarDir(curDir, args[i])
 				case strings.HasPrefix(a, "--directory="):
-					_, curDir, _ = strings.Cut(a, "=")
+					_, d, _ := strings.Cut(a, "=")
+					curDir = joinTarDir(curDir, d)
 				case strings.HasPrefix(a, "-C") && len(a) > 2:
-					curDir = a[2:]
+					curDir = joinTarDir(curDir, a[2:])
 				case a == "--add-file" && i+1 < len(args):
 					i++
 					addTarget(args[i])
@@ -4321,10 +4418,10 @@ func tarWriteTargets(args []string) []string {
 							switch a[j] {
 							case 'C':
 								if j+1 < len(a) {
-									curDir = a[j+1:]
+									curDir = joinTarDir(curDir, a[j+1:])
 								} else if i+1 < len(args) {
 									i++
-									curDir = args[i]
+									curDir = joinTarDir(curDir, args[i])
 								}
 								j = len(a)
 							case 'f', 'b', 'T', 'X':
