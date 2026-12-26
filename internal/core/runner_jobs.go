@@ -262,6 +262,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			return n, "", nil, invalid("json_schema must be JSON, up to 64 KB")
 		}
 		if kind == JobReview {
+			if !slices.Contains(reviewCLIs, in.CLI) {
+				return n, "", nil, invalid("%s", reviewCLIError(in.CLI))
+			}
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
 			in.Confine = true
 		}
@@ -434,6 +437,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		}
 		if in.Push && in.Branch == "" {
 			return n, "", nil, invalid("pushing needs a branch to push")
+		}
+		if in.ReadOnly || !in.Push || in.Target == "" {
+			in.MergeTarget = false
 		}
 		if len(in.ProtectPaths) > 100 {
 			return n, "", nil, invalid("at most 100 protected paths")
@@ -1407,6 +1413,9 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	}
 	data := map[string]any{"job": id, "kind": kind, "state": state, "source": source, "source_id": sid}
 	fin := &Event{Kind: EvRunnerJobFinished, UserID: owner, Data: data}
+	if kind == JobAudit && state == "failed" && resultIsGatewayNoModelAtBar(result) {
+		withHint(fin, auditLandingIgnoreHint(true))
+	}
 	if source == "automation_step" && sid != 0 {
 		var pid sql.NullInt64
 		_ = t.QueryRowContext(ctx, `SELECT project_id FROM automation_runs WHERE id = ?`, sid).Scan(&pid)

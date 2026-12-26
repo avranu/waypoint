@@ -30,7 +30,7 @@ func TestRepoSync404BacksOff(t *testing.T) {
 	fj := e.forge("forgejo", "https://git.example.com", true)
 	mem.groups["acme"] = true
 	mem.repos[fj.ID] = []ForgeRepo{{ID: 7, Path: "acme/infra", Group: true}}
-	if _, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil {
+	if _, _, err := e.s.DiscoverRepos(e.ctx, e.admin, fj.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	e.s.Wait()

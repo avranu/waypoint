@@ -181,7 +181,7 @@ const reviewRoundKeyMatchSQL = "(a.id = w.audit_id" +
 	" OR a.request_key = printf('" + reviewAuditKey + "', w.id)" +
 	" OR a.request_key = printf('" + reviewOtherAuditKey + "', w.id)" +
 	" OR a.request_key = printf('" + reviewerAuditKey + "', w.id)" +
-	" OR a.request_key LIKE printf('" + reviewAuditKey + ":family:%%', w.id))"
+	" OR (a.request_key >= printf('" + reviewAuditKey + ":family:', w.id) AND a.request_key < printf('" + reviewAuditKey + ":family;', w.id)))"
 
 func (s *Service) auditIssueID(ctx context.Context, a *CodeAudit) int64 {
 	if a == nil {

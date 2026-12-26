@@ -9,9 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"git.jmann.me/claude/waypoint/internal/semantic"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/semantic"
 )
 
 // Similarity bands, from an offline check over 1,410 issues in October

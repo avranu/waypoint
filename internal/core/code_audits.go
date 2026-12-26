@@ -159,11 +159,20 @@ func (s *Service) hasOnlineAuditCLI(ctx context.Context, ownerID int64, cli stri
 }
 
 // hasOnlineRunner: one of the owner's runners that is online could take the
-// job in. It is true too when that can't be told: a read that failed is not
-// a reason to pass a model over.
+// job in. It returns false for JobReview inputs naming an unconfined CLI
+// (which no runner can ever take), and stays true when other input checks or
+// the runner lookup can't decide (synthetic probes or transient DB read errors).
 func (s *Service) hasOnlineRunner(ctx context.Context, ownerID int64, kind string, in json.RawMessage) bool {
 	needs, _, _, err := checkRunnerInput(kind, in)
 	if err != nil {
+		if kind == JobReview {
+			var aj struct {
+				CLI string `json:"cli"`
+			}
+			if json.Unmarshal(in, &aj) != nil || !slices.Contains(reviewCLIs, aj.CLI) {
+				return false
+			}
+		}
 		return true
 	}
 	all, err := s.ownerRunners(ctx, ownerID)
@@ -2211,6 +2220,12 @@ func sonnetMeetsBar(weakest string) bool {
 // :family:* keys) are siblings: its mark checks (:check, :check:<sha>) and the
 // session's own report (:own) are never duplicates of a reviewer, nor is a
 // reviewer one of theirs.
+const roundHasSiblingModelAuditSQL = `SELECT status, model, models, slot, coalesce(to_sha, ''), coalesce(attempts, '[]'),
+	  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
+	FROM code_audits
+	WHERE id != ? AND status IN ('queued','running','done')
+	  AND (request_key IN (?, ?, ?) OR (request_key >= ? AND request_key < ?))`
+
 func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, wantModel string) bool {
 	if a == nil || wantModel == "" {
 		return false
@@ -2226,12 +2241,9 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 		}
 	}
 	k1, k2, k3 := roundAuditKeys(roundID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT status, model, models, slot, coalesce(to_sha, ''), coalesce(attempts, '[]'),
-		  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
-		FROM code_audits
-		WHERE id != ? AND status IN ('queued','running','done')
-		  AND (request_key IN (?, ?, ?) OR request_key LIKE ?)`,
-		a.ID, k1, k2, k3, roundFamilyPrefix(roundID))
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := s.db.R.QueryContext(ctx, roundHasSiblingModelAuditSQL,
+		a.ID, k1, k2, k3, famLo, famHi)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "check sibling review-round audits", "audit", a.ID, "round", roundID, "err", err)
@@ -4830,10 +4842,11 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		decidedAgent = actor.CreditAgent()
 	}
 	var verified map[ref]verifiedRejection
+	var unavailable map[ref]unavailableRejection
 	if state == "rejected" && asAgent {
 		var verr error
 		var refused int
-		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
+		verified, unavailable, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
 		if verr != nil {
 			if unknown := (*modelUnknownRefusal)(nil); errors.As(verr, &unknown) {
 				s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refused)
@@ -4857,7 +4870,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified, unavailable); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}

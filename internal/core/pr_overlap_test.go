@@ -1896,14 +1896,18 @@ type overlapHookForge struct {
 	diffCalls atomic.Int64
 	mu        sync.Mutex
 	onDiff    func(sha string)
+	onDiffCtx func(ctx context.Context, sha string)
 }
 
 func (f *overlapHookForge) PRDiff(ctx context.Context, fg *Forge, repo string, pr *ForgePR) (string, error) {
 	f.diffCalls.Add(1)
 	f.mu.Lock()
 	hook := f.onDiff
+	hookCtx := f.onDiffCtx
 	f.mu.Unlock()
-	if hook != nil {
+	if hookCtx != nil {
+		hookCtx(ctx, pr.HeadSHA)
+	} else if hook != nil {
 		hook(pr.HeadSHA)
 	}
 	return f.shipForge.PRDiff(ctx, fg, repo, pr)
