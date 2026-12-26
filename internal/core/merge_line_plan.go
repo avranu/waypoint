@@ -267,7 +267,10 @@ func planLine(s lineSnap) []lineAction {
 	// candWillRerun reports whether a failed candidate will be rerun in place
 	// rather than ended or ejected.
 	candWillRerun := func(c lineCand) bool {
-		return c.State == candFailed && !c.Reran && !(c.BaseOnly && s.BaseRed && !s.FrontFixes)
+		if c.State != candFailed || c.Reran {
+			return false
+		}
+		return !c.BaseOnly || !s.BaseRed || s.FrontFixes
 	}
 	// urgentCover: the longest prefix already covered by a live urgent
 	// candidate (running or about to rerun), a passed candidate, or the
