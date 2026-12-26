@@ -1466,3 +1466,140 @@ func TestCodeRabbitMatchesExactBotLogins(t *testing.T) {
 		t.Fatalf("CodeRabbit = %+v, want enabled with 2 eligible, 1 reviewed, 1 missing", cr)
 	}
 }
+
+func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	now := time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)
+	ae.setClock(now)
+
+	// Attach a forge and repo to the test project.
+	var forgeID int64
+	if err := ae.s.db.W.QueryRow(`INSERT INTO forges(name, kind, base_url, created_at) VALUES('fg','forgejo','https://git.test',?) RETURNING id`, now.UnixMilli()).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Jess/waypoint', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Insert a green unarmed draft PR idle > 2h (3h ago).
+	threeHoursAgo := now.Add(-3 * time.Hour).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO pull_requests(
+			forge_id, repo, number, title, state, url, base_ref, head_ref,
+			head_sha, head_at, ci_state, ci_sha, created_at, updated_at
+		) VALUES(?, 'Jess/waypoint', 901, 'Clean draft PR', 'draft', 'https://git.test/Jess/waypoint/pulls/901',
+			'main', 'feat/clean', 'sha901', ?, 'passed', 'sha901', ?, ?)`,
+		forgeID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Insert a failing push run on main (run #50) with a non-advisories failure.
+	oneHourAgo := now.Add(-1 * time.Hour).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Jess/waypoint', 50, 'ci.yml', 'push', 'main', 'sha50', 'failure', ?)`,
+		forgeID, oneHourAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
+		VALUES(?, 'Jess/waypoint', 5001, 50, 'ci.yml', 'test', 'push', 'main', 'sha50', 'failure', ?, ?)`,
+		forgeID, oneHourAgo, oneHourAgo+1000,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot: %v", err)
+	}
+	snap := res.Snapshot
+	if len(snap.CI.GreenUnarmedDrafts) != 1 || snap.CI.GreenUnarmedDrafts[0].Number != 901 {
+		t.Fatalf("GreenUnarmedDrafts = %+v, want PR #901", snap.CI.GreenUnarmedDrafts)
+	}
+	if !hasAnomalyCode(snap.Anomalies, "green_unarmed_draft") {
+		t.Fatalf("expected green_unarmed_draft anomaly, got %+v", snap.Anomalies)
+	}
+	if len(snap.CI.BrokenDefaultBranches) != 1 || snap.CI.BrokenDefaultBranches[0].RunNumber != 50 {
+		t.Fatalf("BrokenDefaultBranches = %+v, want run #50", snap.CI.BrokenDefaultBranches)
+	}
+	if !hasAnomalyCode(snap.Anomalies, "main_red") {
+		t.Fatalf("expected main_red anomaly, got %+v", snap.Anomalies)
+	}
+
+	// 3. A newer push run (#51) where ONLY advisories failed must NOT trigger main_red.
+	halfHourAgo := now.Add(-30 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Jess/waypoint', 51, 'ci.yml', 'push', 'main', 'sha51', 'failure', ?)`,
+		forgeID, halfHourAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
+		VALUES(?, 'Jess/waypoint', 5101, 51, 'ci.yml', 'advisories', 'push', 'main', 'sha51', 'failure', ?, ?),
+		      (?, 'Jess/waypoint', 5102, 51, 'ci.yml', 'test', 'push', 'main', 'sha51', 'success', ?, ?)`,
+		forgeID, halfHourAgo, halfHourAgo+1000,
+		forgeID, halfHourAgo, halfHourAgo+1000,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	res2, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after advisories-only failure: %v", err)
+	}
+	snap2 := res2.Snapshot
+	if len(snap2.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(snap2.Anomalies, "main_red") {
+		t.Fatalf("advisories-only failure must not trigger main_red, got %+v", snap2.CI.BrokenDefaultBranches)
+	}
+
+	// 4. A push run (#52) where advisories failed AND another job was cancelled MUST still trigger main_red,
+	// and mixed-case repo in ci_runs/ci_jobs ("jess/waypoint" vs "Jess/waypoint") must still match.
+	twentyMinAgo := now.Add(-20 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'jess/waypoint', 52, 'ci.yml', 'push', 'main', 'sha52', 'failure', ?)`,
+		forgeID, twentyMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
+		VALUES(?, 'jess/waypoint', 5201, 52, 'ci.yml', 'advisories', 'push', 'main', 'sha52', 'failure', ?, ?),
+		      (?, 'jess/waypoint', 5202, 52, 'ci.yml', 'test', 'push', 'main', 'sha52', 'cancelled', ?, ?)`,
+		forgeID, twentyMinAgo, twentyMinAgo+1000,
+		forgeID, twentyMinAgo, twentyMinAgo+1000,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resCancelled, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after advisories+cancelled failure: %v", err)
+	}
+	if len(resCancelled.Snapshot.CI.BrokenDefaultBranches) != 1 || resCancelled.Snapshot.CI.BrokenDefaultBranches[0].RunNumber != 52 || !hasAnomalyCode(resCancelled.Snapshot.Anomalies, "main_red") {
+		t.Fatalf("advisories failure + cancelled test job on mixed-case repo must trigger main_red, got %+v", resCancelled.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 5. A newer green push run (#53) clears main_red.
+	tenMinAgo := now.Add(-10 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Jess/waypoint', 53, 'ci.yml', 'push', 'main', 'sha53', 'success', ?)`,
+		forgeID, tenMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot after green main: %v", err)
+	}
+	snap3 := res3.Snapshot
+	if len(snap3.CI.BrokenDefaultBranches) != 0 || hasAnomalyCode(snap3.Anomalies, "main_red") {
+		t.Fatalf("green main must clear main_red, got %+v", snap3.CI.BrokenDefaultBranches)
+	}
+}
