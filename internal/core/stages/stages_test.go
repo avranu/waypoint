@@ -1179,3 +1179,101 @@ func TestFailedNonShipFinalStageRequiresPerson(t *testing.T) {
 		t.Fatalf("sanitized StatusGuidance(final verify_ship failed) = %q, want person stop", guide)
 	}
 }
+
+// WP-2679: UnbindSession / UnbindSessionTx must clear session_id on StateFailed
+// as well as active stages, and UnbindLapsedIssueTx must clear idle/working/failed
+// bindings while preserving actively waiting (permission-prompt) sessions.
+func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
+	st, k, projID, issueID := openTestStore(t)
+	ctx := context.Background()
+	actor := kernel.SystemActor()
+
+	now := k.NowMS()
+	var sessIdle, sessWaiting int64
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		var uid int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM users LIMIT 1`).Scan(&uid); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, state, started_at, last_seen_at)
+			VALUES (?, 'cli-idle-2679', 'host1', 'idle', ?, ?) RETURNING id`, uid, now, now).Scan(&sessIdle); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, state, started_at, last_seen_at)
+			VALUES (?, 'cli-wait-2679', 'host1', 'waiting', ?, ?) RETURNING id`, uid, now, now).Scan(&sessWaiting)
+	}); err != nil {
+		t.Fatalf("insert sessions: %v", err)
+	}
+
+	decID, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision: %v", err)
+	}
+	runs, _, err := st.InitStages(ctx, actor, projID, issueID, &decID, "acme/app", DefaultConfig().Stages, "feat/x", "/tmp/wt-x", &sessIdle, 0)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("InitStages: %v", err)
+	}
+	if ok, err := st.FailStage(ctx, actor, runs[0], "max rounds", 1, 1, StateWorking); err != nil || !ok {
+		t.Fatalf("FailStage: ok=%v err=%v", ok, err)
+	}
+
+	// 1. UnbindSession clears session_id on StateFailed.
+	if err := st.UnbindSession(ctx, actor, issueID, sessIdle); err != nil {
+		t.Fatalf("UnbindSession: %v", err)
+	}
+	got, err := st.ListStages(ctx, issueID)
+	if err != nil || got[0].SessionID != nil {
+		t.Fatalf("UnbindSession must clear StateFailed session_id, got %+v err=%v", got[0].SessionID, err)
+	}
+
+	// 2. UnbindLapsedIssueTx preserves an actively waiting or recently active session,
+	// clears only the lapsed session when lapsedSessionID > 0, and uses strandedCutoff
+	// when lapsedSessionID == 0 (token/reservation claim without recorded session_id).
+	if err := st.BindSession(ctx, actor, got[0], sessWaiting, StateFailed); err != nil {
+		t.Fatalf("BindSession waiting: %v", err)
+	}
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessWaiting, now-1000, now+1000, now+1000)
+	}); err != nil {
+		t.Fatalf("UnbindLapsedIssueTx waiting: %v", err)
+	}
+	got, _ = st.ListStages(ctx, issueID)
+	if got[0].SessionID == nil || *got[0].SessionID != sessWaiting {
+		t.Fatalf("UnbindLapsedIssueTx must preserve waiting session %d, got %v", sessWaiting, got[0].SessionID)
+	}
+	if err := st.BindSession(ctx, actor, got[0], sessIdle, StateFailed); err != nil {
+		t.Fatalf("BindSession idle: %v", err)
+	}
+	// Passing a different lapsedSessionID must NOT wipe sessIdle.
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessWaiting, now-1000, now+1000, now+1000)
+	}); err != nil {
+		t.Fatalf("UnbindLapsedIssueTx other session: %v", err)
+	}
+	got, _ = st.ListStages(ctx, issueID)
+	if got[0].SessionID == nil || *got[0].SessionID != sessIdle {
+		t.Fatalf("UnbindLapsedIssueTx must not clear a different session %d, got %v", sessIdle, got[0].SessionID)
+	}
+	// Passing lapsedSessionID == 0 must preserve sessIdle while last_seen_at > strandedCutoff (even if past idleCutoff).
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.UnbindLapsedIssueTx(ctx, tx, issueID, 0, now-1000, now+1000, now-1000)
+	}); err != nil {
+		t.Fatalf("UnbindLapsedIssueTx sessionless within strandedIdle: %v", err)
+	}
+	got, _ = st.ListStages(ctx, issueID)
+	if got[0].SessionID == nil || *got[0].SessionID != sessIdle {
+		t.Fatalf("UnbindLapsedIssueTx(lapsedSessionID=0) must preserve session within strandedCutoff, got %v", got[0].SessionID)
+	}
+	// Passing matching lapsedSessionID once past idleCutoff clears it.
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessIdle, now-1000, now+1000, now-1000)
+	}); err != nil {
+		t.Fatalf("UnbindLapsedIssueTx idle: %v", err)
+	}
+	got, _ = st.ListStages(ctx, issueID)
+	if got[0].SessionID != nil {
+		t.Fatalf("UnbindLapsedIssueTx must clear lapsed idle session binding on StateFailed, got %v", *got[0].SessionID)
+	}
+}
