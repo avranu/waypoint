@@ -467,7 +467,7 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 	})
 
 	t.Run("migration 0414 backfill sets owned=1 on untouched autopilot steps and owned=0 on taken-over or manual steps", func(t *testing.T) {
-		raw, err := os.ReadFile("../db/migrations/0414_autopilot_step_owned.sql")
+		raw, err := os.ReadFile("../db/migrations/0417_autopilot_step_owned.sql")
 		if err != nil {
 			t.Fatal(err)
 		}
