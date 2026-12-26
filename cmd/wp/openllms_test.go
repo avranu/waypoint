@@ -637,3 +637,29 @@ func TestOpenLLMsProxyErrorBodyIsValidJSON(t *testing.T) {
 		t.Fatalf("decoded message = %q", env.Error.Message)
 	}
 }
+
+func TestExecAgentEmptyModelOpencodeSkipsSignInCheckWhenOpenLLMsConfigured(t *testing.T) {
+	t.Setenv("OPENLLMS_BASE_URL", "https://llm.example.net")
+	t.Setenv("OPENLLMS_API_KEY", "test-secret")
+
+	remote := newGitRepo(t)
+	p := newTestProc(t)
+	no := false
+	p.clis = []runnerCLI{{Name: "opencode", SignedIn: &no}}
+	fakeCLI(t, "opencode", `#!/bin/sh
+case "$*" in *"--help"*) echo "  --format  format: default or json"; exit 0;; esac
+echo '{"type":"text","part":{"text":"{\"findings\":[]}"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":3,"output":1},"cost":0}}'
+`)
+	run := newRun(time.Minute)
+	o := p.execAgent(context.Background(), run, "review", agentJob{
+		CLI:        "opencode",
+		Prompt:     "Review diff",
+		Repo:       remote,
+		ReadOnly:   true,
+		Permission: "read",
+	})
+	if o.State != "done" {
+		t.Fatalf("execAgent with empty Model and OpenLLMs configured failed: %+v\n%s", o, run.out.text())
+	}
+}

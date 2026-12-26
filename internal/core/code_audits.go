@@ -1072,13 +1072,20 @@ func (s *Service) auditRunnersWhy(ctx context.Context, owner int64, chain []Agen
 	if len(runners) == 0 {
 		return who + " no runner to run the audit on: connect one with wp runner (Settings → Runners)"
 	}
+	auditNeeds := func(kind string, m AgentModel) jobNeeds {
+		n := jobNeeds{kind: kind, cli: m.CLI}
+		if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+			n.feature = FeatureOpenLLMs
+		}
+		return n
+	}
 	for _, m := range chain {
-		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, jobNeeds{kind: JobAudit, cli: m.CLI}) }) {
+		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, auditNeeds(JobAudit, m)) }) {
 			return ""
 		}
 	}
 	for _, m := range chain {
-		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, jobNeeds{cli: m.CLI}) }) {
+		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCanTake(r, auditNeeds("", m)) }) {
 			return oldAuditRunnerWhy(runners, m.CLI)
 		}
 	}

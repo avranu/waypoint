@@ -566,6 +566,42 @@ func TestOpenLLMsFeatureRequiredAtClaimTime(t *testing.T) {
 	if w4.Job == nil || w4.Job.ID != freeJob.ID {
 		t.Fatalf("FeatureOpenLLMs runner poll for openllms/free = %+v, want job #%d", w4.Job, freeJob.ID)
 	}
+
+	// auditRunnersWhy and offClaudeRunnable must also require FeatureOpenLLMs
+	// for opencode + openllms/* models and allow SignedIn=false when FeatureOpenLLMs is present.
+	bob := be.user("bob-ol-check", false)
+	yes, no := true, false
+	plainBob, err := be.s.RegisterRunner(be.ctx, bob, RunnerRegistration{
+		Name:     "bob-plain-oc",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &yes}},
+		Features: []string{FeatureAudit},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = plainBob
+	olModel := AgentModel{CLI: "opencode", Model: opencode.OpenLLMsReview}
+	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); why == "" {
+		t.Fatal("auditRunnersWhy accepted opencode/openllms/* on a runner lacking FeatureOpenLLMs")
+	}
+	if be.s.offClaudeRunnable(be.ctx, bob.User.ID, "", "")(olModel) {
+		t.Fatal("offClaudeRunnable returned true for opencode/openllms/* on a runner lacking FeatureOpenLLMs")
+	}
+	if _, err := be.s.RegisterRunner(be.ctx, bob, RunnerRegistration{
+		Name:     "bob-ol-oc",
+		Version:  "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &no}},
+		Features: []string{FeatureAudit, FeatureOpenLLMs},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); why != "" {
+		t.Fatalf("auditRunnersWhy rejected opencode/openllms/* on FeatureOpenLLMs runner with SignedIn=false: %q", why)
+	}
+	if !be.s.offClaudeRunnable(be.ctx, bob.User.ID, "", "")(olModel) {
+		t.Fatal("offClaudeRunnable returned false for opencode/openllms/* on FeatureOpenLLMs runner with SignedIn=false")
+	}
 }
 
 // TestVerifyHeldRejectsOpenLLMsOpencodeRound proves held protected-file edits
