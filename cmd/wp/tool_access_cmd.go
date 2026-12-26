@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -160,6 +161,9 @@ func cmdToolAccessCheck(c *cli, args []string) error {
 }
 
 func (c *cli) changeToolAccess(in toolaccess.Change, show string) error {
+	if inAgentShell(c) {
+		return errors.New("tool access can only be changed directly by a person in their own terminal, not from an agent shell")
+	}
 	raw, err := c.call("PATCH", toolAccessPath, in)
 	if err != nil {
 		return err

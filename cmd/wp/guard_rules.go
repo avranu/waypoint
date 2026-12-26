@@ -76,7 +76,8 @@ type guard struct {
 	andChdir         bool              // a cd/pushd ran inside a &&-gated command
 	rawCmd           string            // un-basenamed command token (rest[0]) for the current simple command
 	aliases          map[string]string // shell aliases defined via `alias name=val` in this command
-	wpAliases        map[string]bool   // paths/basenames created from wp via ln/cp/mv/install in this command
+	wpAliases        map[string]bool   // paths/basenames created from wp via ln/cp/mv/install/cat/dd/rsync in this command
+	pathDirs         []string          // concrete PATH directories assigned in this shell frame
 	pendingEnvChdirs []string
 	// unattended is that policy when the guard's rules are judged: it may let
 	// a model use SSH where the guard would not (remoteOK), in a command
@@ -204,7 +205,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		andChdir         bool
 		vars             map[string][]string
 		aliases          map[string]string
-		wpAliases        map[string]bool
+		pathDirs         []string
 	}
 	var stack []groupFrame
 	inGroup := func(cur, anc *guardGroup) bool {
@@ -219,10 +220,11 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		for len(stack) > 0 && !inGroup(target, stack[len(stack)-1].group) {
 			f := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			// A ( ... ) subshell isolates dir, vars, and aliases, but a lockfile
-			// install inside it persists on disk, so installedDirs carries out (WP-2689).
+			// A ( ... ) subshell isolates dir, vars, aliases, and PATH, but files
+			// created on disk (lockfile installs and renamed wp copies/links) persist
+			// outside it, so installedDirs and wpAliases carry out (WP-2689, WP-2808).
 			g.dir, g.lost, g.policyDirTouched, g.leftConfined, g.andChdir = f.dir, f.lost, f.policyDirTouched, f.leftConfined, f.andChdir
-			g.visitedDirs, g.vars, g.aliases, g.wpAliases = f.visitedDirs, f.vars, f.aliases, f.wpAliases
+			g.visitedDirs, g.vars, g.aliases, g.pathDirs = f.visitedDirs, f.vars, f.aliases, f.pathDirs
 		}
 		var top *guardGroup
 		if len(stack) > 0 {
@@ -246,7 +248,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 				andChdir:         g.andChdir,
 				vars:             cloneVars(g.vars),
 				aliases:          maps.Clone(g.aliases),
-				wpAliases:        maps.Clone(g.wpAliases),
+				pathDirs:         slices.Clone(g.pathDirs),
 			})
 		}
 	}
@@ -364,10 +366,12 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		var savedVars map[string][]string
 		var savedArgVars map[string][]string
+		var savedPathDirs []string
 		savedHasArgVars := g.hasArgVars
 		scopedAssigns := len(rest) > 0 && len(assigns) > 0
 		if scopedAssigns {
 			savedVars = cloneVars(g.vars)
+			savedPathDirs = slices.Clone(g.pathDirs)
 			savedArgVars = g.argVars
 			g.argVars, g.hasArgVars = savedVars, true
 			g.recordAssigns(assigns, false)
@@ -407,6 +411,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		if scopedAssigns {
 			g.vars = savedVars
+			g.pathDirs = savedPathDirs
 			g.argVars, g.hasArgVars = savedArgVars, savedHasArgVars
 		}
 		// After the restore: IFS= read -r D and other dynamic writers still overwrite outer vars.
@@ -453,7 +458,7 @@ func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
 	inherit, pipeFetch, rawCmd := g.inherit, g.pipeFetch, g.rawCmd
 	savedVars := cloneVars(g.vars)
 	savedAliases := maps.Clone(g.aliases)
-	savedWPAliases := maps.Clone(g.wpAliases)
+	savedPathDirs := slices.Clone(g.pathDirs)
 	savedArgVars, savedHasArgVars := g.argVars, g.hasArgVars
 	g.inherit = true
 	g.pipeFetch = false
@@ -462,7 +467,7 @@ func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
 		g.dir, g.lost, g.policyDirTouched, g.leftConfined, g.andChdir = dir, lost, policyTouched, leftConf, andChdir
 		g.visitedDirs = visitedDirs
 		g.installedDirs, g.inherit, g.pipeFetch, g.rawCmd = installedDirs, inherit, pipeFetch, rawCmd
-		g.vars, g.aliases, g.wpAliases = savedVars, savedAliases, savedWPAliases
+		g.vars, g.aliases, g.pathDirs = savedVars, savedAliases, savedPathDirs
 		g.argVars, g.hasArgVars = savedArgVars, savedHasArgVars
 	}()
 	return g.script(cmds, depth)
@@ -573,6 +578,9 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 		}
 		if name == "" {
 			continue
+		}
+		if name == "PATH" {
+			g.recordPathDirs(val)
 		}
 		exps, fit := expandShellVars(val, g.site.home, g.vars, false, &g.expandSteps)
 		unknown := !fit
@@ -876,6 +884,12 @@ func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string,
 			scripts = append(scripts, extra...)
 			words, open = rest, restOpen
 		default:
+			if rest, restOpen, extra, ok := unwrapWP(args, argsOpen); ok && g.isWPBinaryRaw(words[0], path.Base(words[0])) {
+				inChild = true
+				scripts = append(scripts, extra...)
+				words, open = rest, restOpen
+				continue
+			}
 			return words, open, assigns, scripts, inChild, nil
 		}
 	}
@@ -1677,6 +1691,9 @@ func scanArgs(args []string, shortVal string, longVal ...string) argScan {
 
 // simple checks one simple command whose name and arguments are given.
 func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guardHit {
+	if h, expanded := g.expandAlias(c, name, args, depth); expanded {
+		return h
+	}
 	if g.access != nil {
 		if h := g.accessSimple(c, name, args, depth); h != nil {
 			return h
@@ -1688,6 +1705,7 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 	if name == "" {
 		return nil
 	}
+	g.recordShellAliases(c, name, args)
 	if harness.IsApplyPatch(name) && g.access == nil {
 		if h := g.patchHit(c, name, args); h != nil {
 			return h
@@ -1708,15 +1726,18 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 		}
 	}
 	if name == "wp" {
-		if h := g.keep(wpHit(args)); h != nil {
+		if h := g.keep(g.wpHitExpanded(args)); h != nil {
 			return h
 		}
 		return g.wpCheckHit(c, args, depth)
 	}
-	if h := wpHit(args); h != nil && g.isWPBinary(name) {
+	if h := g.wpHitExpanded(args); h != nil && g.isWPBinary(name) {
 		if h := g.keep(h); h != nil {
 			return h
 		}
+	}
+	if wpHasCheckFlag(args) && g.isWPBinary(name) {
+		return g.wpCheckHit(c, args, depth)
 	}
 	remote := func(name string, args []string) *guardHit {
 		h := remoteHit(name, args)
@@ -4223,6 +4244,11 @@ func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 	}
 	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
+	if name != "wp" {
+		if wt := wpWriteTargets(args); len(wt) > 0 && g.isWPBinary(name) {
+			targets = append(targets, wt...)
+		}
+	}
 	for _, t := range targets {
 		if tooManyCandidates(t, g.vars) {
 			if h := g.keep(hit(ruleGuard, "a write target with more combinations of variable values than the guard checks", "write", t)); h != nil {

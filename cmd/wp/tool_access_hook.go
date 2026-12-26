@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -443,6 +444,16 @@ func (g *guard) crudeAccess(text string, shell bool) *guardHit {
 
 	text = strings.ReplaceAll(text, ":-", " ") // ${SSH:-ssh}
 	words := reCrudeWord.FindAllString(text, -1)
+	var checkedWP, hasWP bool
+	hasAnyWPWord := func() bool {
+		if !checkedWP {
+			checkedWP = true
+			hasWP = slices.ContainsFunc(words, func(w string) bool {
+				return path.Base(w) == "wp" || g.isWPBinaryRaw(w, path.Base(w))
+			})
+		}
+		return hasWP
+	}
 	prevRaw := g.rawCmd
 	defer func() { g.rawCmd = prevRaw }()
 	for i, w := range words {
@@ -452,6 +463,9 @@ func (g *guard) crudeAccess(text string, shell bool) *guardHit {
 		rest := words[i+1 : min(len(words), i+20)]
 		g.rawCmd = w
 		if h := g.accessHit(path.Base(w), rest, false); h != nil {
+			return h
+		}
+		if h := wpAccessTamper(words[i:min(len(words), i+20)]); h != nil && hasAnyWPWord() {
 			return h
 		}
 	}
@@ -544,28 +558,6 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 	if name == "" {
 		return nil
 	}
-	if val, ok := g.aliases[name]; ok {
-		delete(g.aliases, name)
-		defer func() {
-			if g.aliases != nil {
-				g.aliases[name] = val
-			}
-		}()
-		cmds := parseShell(val)
-		if len(cmds) > 0 {
-			last := cmds[len(cmds)-1]
-			last.Words = append(last.Words, args...)
-			if len(g.open) == len(args) {
-				for len(last.Open) < len(last.Words)-len(args) {
-					last.Open = append(last.Open, false)
-				}
-				last.Open = append(last.Open, g.open...)
-			}
-		} else {
-			cmds = []*guardCmd{{Words: args}}
-		}
-		return g.script(cmds, depth+1)
-	}
 	stdin := c.PipeIn || c.RedirIn || c.Heredoc != ""
 	g.fed = g.fed || slices.ContainsFunc(c.Words, func(w string) bool { return path.Base(w) == "xargs" || path.Base(w) == "parallel" })
 	if h, done := g.accessNamed(name, args, stdin, depth); done {
@@ -616,31 +608,6 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 		if len(args) > 0 && (strings.Contains(args[0], subPlaceholder) || strings.HasPrefix(args[0], "/dev/") || strings.HasPrefix(args[0], "/proc/")) {
 			g.accessLost = true
 		}
-	case "alias":
-		for _, a := range args {
-			if strings.HasPrefix(a, "-") {
-				continue
-			}
-			if k, v, ok := strings.Cut(a, "="); ok && k != "" {
-				if g.aliases == nil {
-					g.aliases = map[string]string{}
-				}
-				g.aliases[k] = v
-			}
-			if strings.ContainsAny(a, "$`") || strings.Contains(a, subPlaceholder) {
-				g.accessLost = true
-			}
-		}
-	case "unalias":
-		for _, a := range args {
-			if a == "-a" {
-				clear(g.aliases)
-			} else if !strings.HasPrefix(a, "-") {
-				delete(g.aliases, a)
-			}
-		}
-	case "ln", "cp", "mv", "install":
-		g.recordWPAlias(c, args)
 	case "git":
 		return g.gitRuns(args, depth)
 	case "parallel":
@@ -1281,6 +1248,8 @@ func onlyReads(name string, args []string) bool {
 	case "git":
 		sub := gitSubcommand(args)
 		return sub != "" && gitReadOnlySubcommands[sub] && !writes("-o", "--output")
+	case "wp":
+		return !writes("-o", "--o", "--output", "--out")
 	}
 	return accessReaders[name]
 }
@@ -1307,6 +1276,26 @@ func gitSubcommand(args []string) string {
 	return ""
 }
 
+type fileDigest struct {
+	sum [32]byte
+	ok  bool
+}
+
+func exeSHA256(p string) ([32]byte, bool) {
+	f, err := os.Open(p)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return [32]byte{}, false
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, true
+}
+
 var ownExeInfo = sync.OnceValue(func() os.FileInfo {
 	exe, err := os.Executable()
 	if err != nil {
@@ -1319,57 +1308,303 @@ var ownExeInfo = sync.OnceValue(func() os.FileInfo {
 	return fi
 })
 
+var ownExeDigest = sync.OnceValue(func() fileDigest {
+	exe, err := os.Executable()
+	if err != nil {
+		return fileDigest{}
+	}
+	sum, ok := exeSHA256(exe)
+	return fileDigest{sum: sum, ok: ok}
+})
+
 func isSameWPExe(p string) bool {
 	own := ownExeInfo()
 	if own == nil || p == "" {
 		return false
 	}
 	fi, err := os.Stat(p)
-	return err == nil && os.SameFile(own, fi)
+	if err != nil {
+		return false
+	}
+	if os.SameFile(own, fi) {
+		return true
+	}
+	if !fi.Mode().IsRegular() || !own.Mode().IsRegular() || own.Size() <= 0 || fi.Size() != own.Size() {
+		return false
+	}
+	want := ownExeDigest()
+	if !want.ok {
+		return false
+	}
+	got, ok := exeSHA256(p)
+	return ok && got == want.sum
+}
+
+const maxGuardPathDirs = 32
+
+func (g *guard) recordPathDirs(val string) {
+	for _, seg := range strings.Split(val, ":") {
+		if seg == "" || strings.Contains(seg, "$") || strings.Contains(seg, subPlaceholder) {
+			continue
+		}
+		if p := g.site.resolve(g.dir, seg); p != "" && !slices.Contains(g.pathDirs, p) && len(g.pathDirs) < maxGuardPathDirs {
+			g.pathDirs = append(g.pathDirs, p)
+		}
+	}
+}
+
+func (g *guard) lookupPathBin(name string) string {
+	if name == "" || strings.Contains(name, "/") {
+		return ""
+	}
+	checkDir := func(dir string) string {
+		if dir == "" {
+			return ""
+		}
+		cand := filepath.Join(dir, name)
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return cand
+		}
+		return ""
+	}
+	for _, d := range g.pathDirs {
+		if p := checkDir(d); p != "" {
+			return p
+		}
+	}
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		if p := checkDir(d); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func (g *guard) isSameWPFile(p string) bool {
+	if p == "" {
+		return false
+	}
+	if isSameWPExe(p) {
+		return true
+	}
+	wpPath := g.lookupPathBin("wp")
+	if wpPath == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	wpFI, err := os.Stat(wpPath)
+	if err != nil {
+		return false
+	}
+	if os.SameFile(wpFI, fi) {
+		return true
+	}
+	if !fi.Mode().IsRegular() || !wpFI.Mode().IsRegular() || wpFI.Size() <= 0 || fi.Size() != wpFI.Size() {
+		return false
+	}
+	want, ok1 := exeSHA256(wpPath)
+	if !ok1 {
+		return false
+	}
+	got, ok2 := exeSHA256(p)
+	return ok2 && got == want
 }
 
 // isWPBinary reports whether the current command invokes wp, either directly
-// ("wp"), via a symlink/hardlink to wp, or via a path created from wp earlier
-// in the same shell command (ln/cp/mv/install).
+// ("wp"), via a symlink/hardlink/copy of wp (by path or via PATH), or via a
+// path created from wp earlier in the same shell command.
 func (g *guard) isWPBinary(name string) bool {
+	return g.isWPBinaryRaw(g.rawCmd, name)
+}
+
+func (g *guard) isWPBinaryRaw(raw, name string) bool {
 	if name == "wp" {
 		return true
 	}
-	if g.wpAliases[name] || (g.rawCmd != "" && g.wpAliases[g.rawCmd]) {
+	if g.wpAliases[name] || (raw != "" && g.wpAliases[raw]) {
 		return true
 	}
-	if g.rawCmd == "" || !strings.Contains(g.rawCmd, "/") {
+	checkPath := func(p string) bool {
+		rp := realPath(p)
+		return path.Base(rp) == "wp" || g.wpAliases[rp] || g.isSameWPFile(rp)
+	}
+	if raw != "" && strings.Contains(raw, "/") {
+		exps := g.expandPaths(raw, false)
+		if len(exps) == 0 {
+			exps = []string{raw}
+		}
+		for _, exp := range exps {
+			if p := g.site.resolve(g.dir, exp); p != "" && checkPath(p) {
+				return true
+			}
+			if g.lost && !filepath.IsAbs(exp) {
+				for _, vd := range g.visitedDirs {
+					if vd != g.dir {
+						if p := g.site.resolve(vd, exp); p != "" && checkPath(p) {
+							return true
+						}
+					}
+				}
+			}
+		}
 		return false
 	}
-	if p := g.site.resolve(g.dir, g.rawCmd); p != "" {
-		if path.Base(p) == "wp" || g.wpAliases[p] || isSameWPExe(p) {
-			return true
-		}
+	if p := g.lookupPathBin(name); p != "" && checkPath(p) {
+		return true
 	}
 	return false
 }
 
-// recordWPAlias tracks destinations created by ln/cp/mv/install when a source
-// operand names wp, a link to wp, or a $(which wp) substitution.
-func (g *guard) recordWPAlias(c *guardCmd, args []string) {
-	var pos []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			pos = append(pos, args[i+1:]...)
+// expandAlias expands shell aliases defined earlier in the command (including
+// POSIX trailing-whitespace alias chains), preserving pipes, redirects,
+// heredocs, and substitutions from the invoking command.
+func (g *guard) expandAlias(c *guardCmd, name string, args []string, depth int) (*guardHit, bool) {
+	if name == "" || (g.rawCmd != "" && g.rawCmd != name) {
+		return nil, false
+	}
+	val, ok := g.aliases[name]
+	if !ok {
+		return nil, false
+	}
+	var popped []struct{ k, v string }
+	pop := func(k, v string) {
+		delete(g.aliases, k)
+		popped = append(popped, struct{ k, v string }{k, v})
+	}
+	pop(name, val)
+	defer func() {
+		if g.aliases == nil {
+			return
+		}
+		for i := len(popped) - 1; i >= 0; i-- {
+			g.aliases[popped[i].k] = popped[i].v
+		}
+	}()
+	expanded := val
+	remArgs, remOpen := args, g.open
+	for range 16 {
+		if len(expanded) == 0 || (expanded[len(expanded)-1] != ' ' && expanded[len(expanded)-1] != '\t') || len(remArgs) == 0 {
 			break
 		}
-		if strings.HasPrefix(a, "-") && len(a) > 1 {
-			if a == "-t" || a == "--target-directory" || a == "-S" || a == "--suffix" || a == "-m" || a == "-o" || a == "-g" {
-				i++
-			}
-			continue
+		nextVal, ok := g.aliases[remArgs[0]]
+		if !ok {
+			break
 		}
-		pos = append(pos, a)
+		pop(remArgs[0], nextVal)
+		expanded += nextVal
+		remArgs = remArgs[1:]
+		remOpen = sliceOpen(remOpen, 1)
 	}
-	if len(pos) < 2 {
+	cmds := parseShell(expanded)
+	if len(cmds) > 0 {
+		cmds[0].PipeIn = cmds[0].PipeIn || c.PipeIn
+		last := cmds[len(cmds)-1]
+		last.Words = append(last.Words, remArgs...)
+		if len(remOpen) == len(remArgs) {
+			for len(last.Open) < len(last.Words)-len(remArgs) {
+				last.Open = append(last.Open, false)
+			}
+			last.Open = append(last.Open, remOpen...)
+		}
+		last.Redirs = append(last.Redirs, c.Redirs...)
+		last.Appends = append(last.Appends, c.Appends...)
+		last.NotOut = append(last.NotOut, c.NotOut...)
+		last.Ins = append(last.Ins, c.Ins...)
+		last.RedirIn = last.RedirIn || c.RedirIn
+		if last.Heredoc == "" && c.Heredoc != "" {
+			last.Heredoc = c.Heredoc
+			last.HeredocExpands = c.HeredocExpands
+		}
+		last.Subs = append(last.Subs, c.Subs...)
+	} else {
+		cmds = []*guardCmd{{
+			Words:          remArgs,
+			Open:           slices.Clone(remOpen),
+			PipeIn:         c.PipeIn,
+			Redirs:         slices.Clone(c.Redirs),
+			Appends:        slices.Clone(c.Appends),
+			NotOut:         slices.Clone(c.NotOut),
+			Ins:            slices.Clone(c.Ins),
+			RedirIn:        c.RedirIn,
+			Heredoc:        c.Heredoc,
+			HeredocExpands: c.HeredocExpands,
+			Subs:           slices.Clone(c.Subs),
+		}}
+	}
+	return g.script(cmds, depth+1), true
+}
+
+func (g *guard) recordShellAliases(c *guardCmd, name string, args []string) {
+	switch name {
+	case "alias":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			if k, v, ok := strings.Cut(a, "="); ok && k != "" {
+				if g.aliases == nil {
+					g.aliases = map[string]string{}
+				}
+				stored := v
+				dynamic := strings.ContainsAny(v, "$`") || strings.Contains(v, subPlaceholder)
+				if dynamic {
+					if exps := g.expandPaths(v, false); len(exps) == 1 && !strings.ContainsAny(exps[0], "$`") && !strings.Contains(exps[0], subPlaceholder) {
+						stored = exps[0]
+						dynamic = false
+					}
+				}
+				g.aliases[k] = stored
+				if dynamic && g.access != nil {
+					g.accessLost = true
+				}
+			} else if g.access != nil && (strings.ContainsAny(a, "$`") || strings.Contains(a, subPlaceholder)) {
+				g.accessLost = true
+			}
+		}
+	case "unalias":
+		for _, a := range args {
+			if a == "-a" {
+				clear(g.aliases)
+			} else if !strings.HasPrefix(a, "-") {
+				delete(g.aliases, a)
+			}
+		}
+	case "ln", "cp", "mv", "install", "cat", "dd", "rsync":
+		g.recordWPAlias(c, name, args)
+	}
+}
+
+func (g *guard) markWPAliasDest(dest string) {
+	if dest == "" {
 		return
 	}
+	if g.wpAliases == nil {
+		g.wpAliases = map[string]bool{}
+	}
+	exps := g.expandPaths(dest, false)
+	if len(exps) == 0 {
+		exps = []string{dest}
+	}
+	for _, exp := range exps {
+		if exp == "" {
+			continue
+		}
+		g.wpAliases[exp] = true
+		if base := path.Base(exp); base != "" && base != "." && base != "/" {
+			g.wpAliases[base] = true
+		}
+		if p := g.site.resolve(g.dir, exp); p != "" {
+			g.wpAliases[p] = true
+		}
+	}
+}
+
+// recordWPAlias tracks destinations created by ln/cp/mv/install/cat/dd/rsync
+// when a source operand names wp, a link/copy of wp, or a $(which wp) substitution.
+func (g *guard) recordWPAlias(c *guardCmd, name string, args []string) {
 	subMentionsWP := false
 	for _, sub := range c.Subs {
 		for _, sc := range sub {
@@ -1379,33 +1614,212 @@ func (g *guard) recordWPAlias(c *guardCmd, args []string) {
 		}
 	}
 	isWPSrc := func(src string) bool {
+		if src == "" {
+			return false
+		}
 		if path.Base(src) == "wp" || g.wpAliases[src] || g.wpAliases[path.Base(src)] {
 			return true
 		}
 		if subMentionsWP && strings.Contains(src, subPlaceholder) {
 			return true
 		}
-		if strings.Contains(src, "/") {
-			if p := g.site.resolve(g.dir, src); p != "" && (path.Base(p) == "wp" || g.wpAliases[p] || isSameWPExe(p)) {
+		for _, exp := range g.expandPaths(src, false) {
+			if path.Base(exp) == "wp" || g.wpAliases[exp] || g.wpAliases[path.Base(exp)] {
 				return true
+			}
+			if strings.Contains(exp, "/") {
+				if p := g.site.resolve(g.dir, exp); p != "" && (path.Base(p) == "wp" || g.wpAliases[p] || g.isSameWPFile(p)) {
+					return true
+				}
 			}
 		}
 		return false
 	}
-	if !slices.ContainsFunc(pos[:len(pos)-1], isWPSrc) {
+
+	switch name {
+	case "cat":
+		if len(c.Redirs) == 0 {
+			return
+		}
+		var srcs []string
+		for _, a := range args {
+			if !strings.HasPrefix(a, "-") {
+				srcs = append(srcs, a)
+			}
+		}
+		srcs = append(srcs, c.Ins...)
+		if slices.ContainsFunc(srcs, isWPSrc) {
+			for _, r := range c.Redirs {
+				g.markWPAliasDest(r)
+			}
+		}
+		return
+	case "dd":
+		var inFile, outFile string
+		for _, a := range args {
+			if v, ok := strings.CutPrefix(a, "if="); ok {
+				inFile = v
+			} else if v, ok := strings.CutPrefix(a, "of="); ok {
+				outFile = v
+			}
+		}
+		if isWPSrc(inFile) && outFile != "" {
+			g.markWPAliasDest(outFile)
+		}
 		return
 	}
-	dest := pos[len(pos)-1]
-	if g.wpAliases == nil {
-		g.wpAliases = map[string]bool{}
+
+	var pos []string
+	var targetDir string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if v, ok := strings.CutPrefix(a, "--target-directory="); ok {
+			targetDir = v
+			continue
+		}
+		if a == "-t" || a == "--target-directory" {
+			if i+1 < len(args) {
+				i++
+				targetDir = args[i]
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-t") && len(a) > 2 {
+			targetDir = a[2:]
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			if a == "-S" || a == "--suffix" || a == "-m" || a == "-o" || a == "-g" || a == "--backup-dir" {
+				i++
+			}
+			continue
+		}
+		pos = append(pos, a)
 	}
-	g.wpAliases[dest] = true
-	if base := path.Base(dest); base != "" && base != "." && base != "/" {
-		g.wpAliases[base] = true
+	if targetDir != "" {
+		for _, src := range pos {
+			if isWPSrc(src) {
+				g.markWPAliasDest(filepath.Join(targetDir, path.Base(src)))
+			}
+		}
+		return
 	}
-	if p := g.site.resolve(g.dir, dest); p != "" {
-		g.wpAliases[p] = true
+	if len(pos) < 2 {
+		return
 	}
+	srcs, dest := pos[:len(pos)-1], pos[len(pos)-1]
+	var wpSrcs []string
+	for _, src := range srcs {
+		if isWPSrc(src) {
+			wpSrcs = append(wpSrcs, src)
+		}
+	}
+	if len(wpSrcs) == 0 {
+		return
+	}
+	destIsDir := strings.HasSuffix(dest, "/")
+	if !destIsDir {
+		if p := g.site.resolve(g.dir, dest); p != "" {
+			if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+				destIsDir = true
+			}
+		}
+	}
+	if destIsDir {
+		for _, src := range wpSrcs {
+			g.markWPAliasDest(filepath.Join(dest, path.Base(src)))
+		}
+		return
+	}
+	g.markWPAliasDest(dest)
+}
+
+func wpHasCheckFlag(args []string) bool {
+	wpWords, _ := commandWords(args)
+	return len(wpWords) > 0 && findCommand(wpWords[0]) == shipCmd && len(wpFlagValues(wpWords[1:], shipValuedFlags, "check")) > 0
+}
+
+func isDynamicWord(w string) bool {
+	return strings.ContainsAny(w, "$`") || strings.Contains(w, subPlaceholder)
+}
+
+func (g *guard) expandWPArgs(args []string) (expanded []string, hasDynamic bool) {
+	for _, a := range args {
+		if !isDynamicWord(a) {
+			expanded = append(expanded, a)
+			continue
+		}
+		exps := g.expandPaths(a, false)
+		if len(exps) == 0 {
+			hasDynamic = true
+			expanded = append(expanded, a)
+			continue
+		}
+		allConcrete := true
+		for _, exp := range exps {
+			if isDynamicWord(exp) {
+				allConcrete = false
+				hasDynamic = true
+			}
+		}
+		if allConcrete && len(exps) == 1 {
+			if fields := strings.Fields(exps[0]); len(fields) > 0 {
+				expanded = append(expanded, fields...)
+			} else {
+				expanded = append(expanded, exps[0])
+			}
+		} else {
+			expanded = append(expanded, exps...)
+		}
+	}
+	return expanded, hasDynamic
+}
+
+func (g *guard) wpHitExpanded(args []string) *guardHit {
+	if h := wpHit(args); h != nil {
+		return h
+	}
+	if !slices.ContainsFunc(args, isDynamicWord) {
+		return nil
+	}
+	expanded, _ := g.expandWPArgs(args)
+	if h := wpHit(expanded); h != nil {
+		return h
+	}
+	words, _ := commandWords(args)
+	if len(words) == 0 {
+		return nil
+	}
+	for _, w0 := range g.expandPaths(words[0], false) {
+		fields := strings.Fields(w0)
+		if len(fields) == 0 {
+			continue
+		}
+		if findCommand(fields[0]) == hookCmd {
+			rest := append(fields[1:], words[1:]...)
+			for _, a := range rest {
+				if isDynamicWord(a) {
+					exps := g.expandPaths(a, false)
+					for _, ea := range exps {
+						if isDynamicWord(ea) {
+							return hit(ruleGuard, stateWhy, "wp hook", a)
+						}
+						if s := hookCmd.sub(ea); s != nil && s.hidden {
+							return hit(ruleGuard, stateWhy, "wp hook", ea)
+						}
+						if setsBoolFlag(ea, "uninstall") {
+							return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", ea)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func wpAccessTamper(args []string) *guardHit {
@@ -1421,9 +1835,94 @@ func wpAccessTamper(args []string) *guardHit {
 	return nil
 }
 
+func (g *guard) wpAccessTamperHit(name string, args []string) *guardHit {
+	if h := wpAccessTamper(args); h != nil && g.isWPBinary(name) {
+		return h
+	}
+	if !slices.ContainsFunc(args, isDynamicWord) {
+		return nil
+	}
+	expanded, _ := g.expandWPArgs(args)
+	if h := wpAccessTamper(expanded); h != nil && g.isWPBinary(name) {
+		return h
+	}
+	words, _ := commandWords(args)
+	if len(words) == 0 {
+		return nil
+	}
+	var checkedWP, isWP bool
+	confirmWP := func() bool {
+		if !checkedWP {
+			checkedWP = true
+			isWP = g.isWPBinary(name)
+		}
+		return isWP
+	}
+	w0Exps := g.expandPaths(words[0], false)
+	if len(w0Exps) == 0 {
+		w0Exps = []string{words[0]}
+	}
+	for _, w0 := range w0Exps {
+		if isDynamicWord(w0) {
+			// Unknown wp subcommand (e.g. `f() { wp "$@"; }` or `wp $(...)`):
+			// let crudeAccess inspect the whole command for tampering.
+			if confirmWP() {
+				g.accessLost = true
+			}
+			continue
+		}
+		fields := strings.Fields(w0)
+		if len(fields) == 0 {
+			continue
+		}
+		rest := append(fields[1:], words[1:]...)
+		switch findCommand(fields[0]) {
+		case toolAccessCmd:
+			if len(rest) == 0 {
+				continue
+			}
+			w1Exps := g.expandPaths(rest[0], false)
+			if len(w1Exps) == 0 {
+				w1Exps = []string{rest[0]}
+			}
+			for _, w1 := range w1Exps {
+				if isDynamicWord(w1) {
+					if confirmWP() {
+						return accessTamper("wp tool-access " + rest[0])
+					}
+					continue
+				}
+				if s := toolAccessCmd.sub(w1); s != nil && s.name != "show" && s.name != "check" {
+					if confirmWP() {
+						return accessTamper("wp tool-access " + w1)
+					}
+				}
+			}
+		case hookCmd:
+			for _, a := range rest {
+				if !isDynamicWord(a) {
+					continue
+				}
+				exps := g.expandPaths(a, false)
+				if len(exps) == 0 {
+					exps = []string{a}
+				}
+				for _, ea := range exps {
+					if isDynamicWord(ea) || setsBoolFlag(ea, "uninstall") {
+						if confirmWP() {
+							return accessTamper("wp hook " + a)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // accessHit judges running name with args.
 func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
-	if h := wpAccessTamper(args); h != nil && g.isWPBinary(name) {
+	if h := g.wpAccessTamperHit(name, args); h != nil {
 		return h
 	}
 	if !onlyReads(name, args) {
