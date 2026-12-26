@@ -79,7 +79,7 @@ var hashProgs = map[string]bool{
 }
 
 const (
-	curlShortValueFlags = "AbcCdDeEFHKmQrtTuUwxXyYz"
+	curlShortValueFlags = "AbcCdDeEFHKmPQrtTuUwxXyYz"
 	maxSubshellDepth    = 3
 )
 
@@ -624,15 +624,10 @@ type curlOutputSpec struct {
 	remoteName bool
 }
 
-type urlSlot struct {
-	raw      string
-	external bool
-}
-
 type curlGroup struct {
 	outDir        string
 	remoteNameAll bool
-	urlSlots      []urlSlot
+	extURLs       []string
 	outputs       []curlOutputSpec
 }
 
@@ -647,7 +642,6 @@ type dlInspection struct {
 	writesDefaultURLFile bool
 	outDir               string
 	urls                 []string
-	urlSlots             []urlSlot
 	hosts                []string
 	// outPaths holds paths NOT affected by outDir (shell redirections, tee/dd,
 	// wget -O, generic downloader -o).
@@ -668,16 +662,16 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 
 	var cur curlGroup
 	flushGroup := func() {
-		if len(cur.urlSlots) > 0 || len(cur.outputs) > 0 || cur.remoteNameAll || cur.outDir != "" {
+		if len(cur.extURLs) > 0 || len(cur.outputs) > 0 || cur.remoteNameAll || cur.outDir != "" {
 			res.curlGroups = append(res.curlGroups, cur)
 			cur = curlGroup{}
 		}
 	}
 	addCurlURL := func(tok string) {
-		before := len(res.urlSlots)
+		before := len(res.urls)
 		recordURL(&res, tok)
-		if len(res.urlSlots) > before {
-			cur.urlSlots = append(cur.urlSlots, res.urlSlots[before:]...)
+		if len(res.urls) > before {
+			cur.extURLs = append(cur.extURLs, res.urls[before:]...)
 		}
 	}
 
@@ -782,12 +776,15 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 func isCurlLongValueFlag(tok string) bool {
 	switch tok {
 	case "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+		"--json", "--form", "--form-string", "--url-query",
 		"--user", "--user-agent", "--referer", "--cookie", "--cookie-jar",
-		"--request", "--form", "--write-out", "--max-time", "--connect-timeout",
-		"--upload-file", "--config", "--proxy", "--cert", "--key", "--cacert",
+		"--request", "--write-out", "--max-time", "--connect-timeout",
+		"--upload-file", "--config", "--proxy", "--preproxy", "--proxy-header",
+		"--proxy-user", "--noproxy", "--ipfs-gateway", "--cert", "--key", "--cacert",
 		"--resolve", "--retry", "--retry-delay", "--retry-max-time", "--limit-rate",
-		"--range", "--output-dir", "--dump-header", "--proxy-user", "--interface",
-		"--max-redirs", "--noproxy", "--proto", "--proto-redir", "--proto-default",
+		"--range", "--output-dir", "--dump-header", "--interface",
+		"--trace", "--trace-ascii", "--stderr",
+		"--max-redirs", "--proto", "--proto-redir", "--proto-default",
 		"--ciphers", "--tls-max", "--unix-socket", "--abstract-unix-socket",
 		"--dns-servers", "--doh-url", "--etag-compare", "--etag-save",
 		"--expect100-timeout", "--keepalive-time", "--speed-limit", "--speed-time",
@@ -1033,23 +1030,14 @@ func inspectDownstream(res *dlInspection, downstream []stage) {
 func recordURL(res *dlInspection, tok string) {
 	u, ok := parseDownloadURL(tok)
 	if !ok {
-		// Reserve a positional slot only for URL-like or variable-expansion
-		// operands (e.g. "$LOCAL_URL"), never for bare flag values like "5" or
-		// "localhost" from unrecognized value flags.
-		t := strings.TrimSpace(tok)
-		if strings.Contains(t, "://") || strings.Contains(t, "$") {
-			res.urlSlots = append(res.urlSlots, urlSlot{raw: t, external: false})
-		}
 		return
 	}
 	res.hasAnyURL = true
 	host := strings.ToLower(u.Hostname())
 	if isLoopbackHost(host) {
-		res.urlSlots = append(res.urlSlots, urlSlot{raw: u.String(), external: false})
 		return
 	}
 	s := u.String()
-	res.urlSlots = append(res.urlSlots, urlSlot{raw: s, external: true})
 	res.urls = append(res.urls, s)
 	if host != "" && !slices.Contains(res.hosts, host) {
 		res.hosts = append(res.hosts, host)
@@ -1121,41 +1109,32 @@ func downloadTargets(res dlInspection) []string {
 	for _, p := range res.outPaths {
 		add(p)
 	}
-	// Curl's per-`--next` transfer groups pair `-o`/`-O`/`--remote-name-all`
-	// sequentially with each group's URL slots and apply `--output-dir` only
-	// within that group.
+	// Curl's per-`--next` transfer groups fail closed without positional index
+	// coupling: for any group carrying external URLs, every explicit disk `-o`
+	// path is recorded unconditionally, and whenever `-O` or `--remote-name-all`
+	// is present in the group, every external URL's basename (joined with that
+	// group's `--output-dir`) is also recorded. No omitted curl flag, loopback
+	// URL, variable URL, or schemeless operand can ever shift or drop a target.
 	for _, grp := range res.curlGroups {
-		if len(grp.outputs) == 0 && !grp.remoteNameAll {
+		if len(grp.extURLs) == 0 || (len(grp.outputs) == 0 && !grp.remoteNameAll) {
 			continue
 		}
-		hasRemoteName := grp.remoteNameAll || slices.ContainsFunc(grp.outputs, func(o curlOutputSpec) bool { return o.remoteName })
-		for idx, slot := range grp.urlSlots {
-			if !slot.external {
-				continue
-			}
-			var spec curlOutputSpec
-			switch {
-			case idx < len(grp.outputs):
-				spec = grp.outputs[idx]
-			case hasRemoteName:
-				spec = curlOutputSpec{remoteName: true}
-			default:
-				continue
-			}
+		hasRemoteName := grp.remoteNameAll
+		for _, spec := range grp.outputs {
 			if spec.remoteName {
-				if u, err := url.Parse(slot.raw); err == nil {
+				hasRemoteName = true
+			} else if isDiskOutputPath(spec.path) {
+				add(joinDirWith(grp.outDir, spec.path))
+			}
+		}
+		if hasRemoteName {
+			for _, raw := range grp.extURLs {
+				if u, err := url.Parse(raw); err == nil {
 					base := path.Base(u.Path)
 					if base != "" && base != "." && base != "/" {
 						add(joinDirWith(grp.outDir, base))
 					}
 				}
-			} else if isDiskOutputPath(spec.path) {
-				add(joinDirWith(grp.outDir, spec.path))
-			}
-		}
-		for idx := len(grp.urlSlots); idx < len(grp.outputs); idx++ {
-			if !grp.outputs[idx].remoteName && isDiskOutputPath(grp.outputs[idx].path) {
-				add(joinDirWith(grp.outDir, grp.outputs[idx].path))
 			}
 		}
 	}
