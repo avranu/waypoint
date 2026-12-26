@@ -18,7 +18,8 @@ func onTip(en lineEntry, passed, running bool) lineEntry {
 	return en
 }
 
-func branch(en lineEntry) lineEntry { en.Branch = true; return en }
+func branch(en lineEntry) lineEntry  { en.Branch = true; return en }
+func urgentE(en lineEntry) lineEntry { en.Urgent = true; return en }
 
 // cand makes a candidate id over the pull requests ns in order.
 func cand(id int64, state string, ns ...int) lineCand {
@@ -41,6 +42,8 @@ func tried(ns ...[]int) map[string]bool {
 
 func TestPlanLine(t *testing.T) {
 	start := func(ns ...int) lineAction { return lineAction{Kind: lineStart, Heads: heads(ns...)} }
+	startUrgent := func(ns ...int) lineAction { return lineAction{Kind: lineStart, Heads: heads(ns...), Urgent: true} }
+	urgentC := func(c lineCand) lineCand { c.Urgent = true; return c }
 	ends := func(id int64, why string) lineAction { return lineAction{Kind: lineEnd, Cand: id, End: why} }
 	merge := func(n int, c int64) lineAction { return lineAction{Kind: lineMerge, PR: int64(n) * 10, Cand: c} }
 	eject := func(n int, c int64, conflict bool) lineAction {
@@ -154,6 +157,62 @@ func TestPlanLine(t *testing.T) {
 			Entries: []lineEntry{e(1), e(2)},
 			Cands:   []lineCand{func() lineCand { c := cand(6, candConflict, 1, 2); c.ConflictPR = 20; return c }()}}, want: []lineAction{eject(2, 6, true)}},
 		{name: "red base: a branch front is updated", snap: lineSnap{BaseRed: true, Entries: []lineEntry{branch(e(1)), e(2)}}, want: []lineAction{{Kind: lineUpdate, PR: 10}}},
+		{name: "urgent front gets urgent candidate while non-urgent behind stays normal", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), e(2), e(3)}}, want: []lineAction{startUrgent(1), start(1, 2), start(1, 2, 3)}},
+		{name: "saturated urgent front isolates urgent prefix from non-urgent PRs", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), e(2), e(3)}, Saturated: true, BatchDepth: 4}, want: []lineAction{startUrgent(1)}},
+		{name: "saturated urgent behind non-urgent holder batches through the urgent PR", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4}, want: []lineAction{startUrgent(1, 2)}},
+		{name: "running non-urgent candidate upgrades when front becomes urgent", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1))}, Cands: []lineCand{cand(5, candRunning, 1)}}, want: []lineAction{ends(5, endUrgentLane), startUrgent(1)}},
+		{name: "passed non-urgent candidate merges instead of upgrading", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1))}, Cands: []lineCand{cand(5, candPassed, 1)}}, want: []lineAction{merge(1, 5)}},
+		{name: "running urgent candidate is kept if entry is no longer urgent", snap: lineSnap{
+			Entries: []lineEntry{e(1)}, Cands: []lineCand{urgentC(cand(5, candRunning, 1))}}},
+		{name: "saturation flip keeps speculative candidate when urgent front already has an urgent candidate", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), e(2)}, Saturated: true, BatchDepth: 2,
+			Cands: []lineCand{urgentC(cand(5, candRunning, 1)), cand(6, candRunning, 1, 2)}}},
+		{name: "saturated non-urgent batch upgrades to isolated urgent front when front becomes urgent", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), e(2)}, Saturated: true, BatchDepth: 2,
+			Cands: []lineCand{cand(6, candRunning, 1, 2)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1)}},
+		{name: "saturated urgent front already on tip and full-running keeps speculative batch", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), e(2)}, Saturated: true, BatchDepth: 2,
+			Cands: []lineCand{cand(6, candRunning, 1, 2)}}},
+		{name: "saturated urgent front on tip and full-passed merges without cancelling speculative batch", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), true, false), e(2)}, Saturated: true, BatchDepth: 2,
+			Cands: []lineCand{cand(6, candRunning, 1, 2)}}, want: []lineAction{merge(1, 0)}},
+		{name: "saturated urgent front covered by passed non-urgent candidate merges without cancelling speculative batch", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), e(2)}, Saturated: true, BatchDepth: 2,
+			Cands: []lineCand{cand(5, candPassed, 1), cand(6, candRunning, 1, 2)}}, want: []lineAction{merge(1, 5)}},
+		{name: "saturated urgent front already on tip and full-running starts no duplicate place-1 candidate", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), e(2)}, Saturated: true, BatchDepth: 2}},
+		{name: "saturated non-urgent batch covering uncovered second urgent PR behind on-tip urgent front upgrades", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
+			Cands: []lineCand{cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1, 2)}},
+		{name: "saturated non-urgent batch covering uncovered second urgent PR behind place-1 urgent candidate ends", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
+			Cands: []lineCand{urgentC(cand(5, candRunning, 1)), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane)}},
+		{name: "saturated non-urgent batch behind urgent candidate covering all urgent entries is kept", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
+			Cands: []lineCand{urgentC(cand(5, candRunning, 1, 2)), cand(6, candRunning, 1, 2, 3)}}},
+		{name: "saturated rerun-exhausted failing urgent candidate does not shield non-urgent batch", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
+			Cands: []lineCand{urgentC(rerun(cand(5, candFailed, 1, 2))), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), ends(5, endBatchSplit), start(1)}},
+		{name: "saturated urgent candidate due for rerun still shields speculative non-urgent batch", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
+			Cands: []lineCand{urgentC(cand(5, candFailed, 1, 2)), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{{Kind: lineRerun, Cand: 5}}},
+		{name: "failed non-urgent candidate before rerun upgrades to urgent lane instead of rerunning normally", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1))},
+			Cands:   []lineCand{cand(5, candFailed, 1)}}, want: []lineAction{ends(5, endUrgentLane), startUrgent(1)}},
+		{name: "saturated failed non-urgent batch before rerun upgrades to isolated urgent prefix", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
+			Cands: []lineCand{cand(6, candFailed, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1, 2)}},
+		{name: "failed non-urgent candidate already reran still ejects urgent front", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1))},
+			Cands:   []lineCand{rerun(cand(5, candFailed, 1))}}, want: []lineAction{eject(1, 5, false)}},
+		{name: "red base base-only failed non-urgent candidate ends base_red even when front is urgent", snap: lineSnap{
+			BaseRed: true, Entries: []lineEntry{urgentE(e(1))},
+			Cands: []lineCand{baseOnly(cand(5, candFailed, 1))}}, want: []lineAction{ends(5, endBaseRed)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

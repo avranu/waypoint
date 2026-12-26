@@ -2540,3 +2540,153 @@ func TestLineCandFlakeProvenClaimBeforeFiling(t *testing.T) {
 		}
 	})
 }
+
+// WP-2851: merge-queue candidate pushes for ci-urgent pull requests carry the
+// -urgent suffix under wp-queue/ so workflows route them to forgejo-ci-urgent,
+// while non-urgent speculative candidates behind them stay on the normal lane.
+// Under pool saturation, an urgent front is isolated from non-urgent PRs behind
+// it rather than batched with them.
+func TestLineUrgentPRUsesUrgentCandidateBranch(t *testing.T) {
+	t.Run("unsaturated", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.labelUrgent(7)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.draftGreen(head9s, 9)
+		se.step()
+		se.line()
+		if got := strings.Join(se.madeHeads(), " "); got != "7 7,8 7,8,9" {
+			t.Fatalf("candidates made: %q (%+v)", got, se.made)
+		}
+		if b := se.made[0].Branch; !strings.HasPrefix(b, "wp-queue/") || !strings.HasSuffix(b, "-urgent") {
+			t.Errorf("urgent front candidate branch = %q, want wp-queue/...-urgent", b)
+		}
+		for _, idx := range []int{1, 2} {
+			if b := se.made[idx].Branch; strings.HasSuffix(b, "-urgent") {
+				t.Errorf("non-urgent speculative candidate %d branch = %q, must not steal urgent lane", idx, b)
+			}
+		}
+	})
+	t.Run("saturated_isolates_urgent_prefix", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.s.poolSat.Store(se.pr(7).ForgeID, poolVerdict{at: se.clockNow(), saturated: true})
+		se.labelUrgent(7)
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.draftGreen(head9s, 9)
+		se.step()
+		se.line()
+		if got := strings.Join(se.madeHeads(), " "); got != "7" {
+			t.Fatalf("saturated urgent candidates made: %q, want isolated urgent front \"7\"", got)
+		}
+		if b := se.made[0].Branch; !strings.HasPrefix(b, "wp-queue/") || !strings.HasSuffix(b, "-urgent") {
+			t.Errorf("saturated urgent candidate branch = %q, want wp-queue/...-urgent", b)
+		}
+	})
+}
+
+// WP-2851: when the base branch is red, a confirmed base-recovery fixer PR at
+// the front gets an urgent candidate branch even without a manual ci-urgent
+// label, while a non-fixer non-urgent PR on a red base stays on the normal lane.
+func TestLineBaseRecoveryFixerUsesUrgentCandidateBranch(t *testing.T) {
+	t.Run("fixer_gets_urgent_branch", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.redBase("ci / lint (push)")
+		se.sg.setChecks(head7s,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess, ID: 5, Description: "Successful in 4m"},
+			CommitCheck{Name: "ci / e2e (pull_request)", State: CheckSuccess, ID: 6, Description: "Has been skipped"})
+		se.sg.setChecks(head8s,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess, ID: 7, Description: "Successful in 4m"},
+			CommitCheck{Name: "ci / e2e (pull_request)", State: CheckSuccess, ID: 8, Description: "Has been skipped"},
+			CommitCheck{Name: "ci / lint (pull_request)", State: CheckSuccess, ID: 9, Description: "Successful in 1m"})
+		se.poll()
+		se.step()
+		se.line()
+		var live []*queueStack
+		for _, st := range se.stacks() {
+			if !st.Ended {
+				live = append(live, st)
+			}
+		}
+		if len(live) != 1 || len(live[0].Heads) != 1 || live[0].Heads[0].Number != 8 {
+			t.Fatalf("live candidates = %+v (all made: %q), want single live fixer #8", live, strings.Join(se.madeHeads(), " "))
+		}
+		if b := live[0].Branch; !strings.HasPrefix(b, "wp-queue/") || !strings.HasSuffix(b, "-urgent") {
+			t.Errorf("base-recovery candidate branch = %q, want wp-queue/...-urgent", b)
+		}
+	})
+	t.Run("non_fixer_stays_normal", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.redBase("ci / nightly (push)")
+		se.draftGreen(head7s, 5)
+		se.draftGreen(head8s, 7)
+		se.step()
+		se.line()
+		if got := strings.Join(se.madeHeads(), " "); got != "7" {
+			t.Fatalf("candidates made: %q, want \"7\"", got)
+		}
+		if b := se.made[0].Branch; strings.HasSuffix(b, "-urgent") {
+			t.Errorf("non-fixer candidate branch = %q, want normal branch", b)
+		}
+	})
+}
+
+// WP-2851: labelling a PR ci-urgent while its non-urgent candidate is running
+// cancels the non-urgent candidate (reason urgent_lane) and starts an urgent
+// candidate; a passed candidate is kept and merged; removing ci-urgent does not
+// cancel an already-running urgent candidate.
+func TestLineLateUrgentUpgradesRunningCandidate(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	if len(se.made) != 1 || strings.HasSuffix(se.made[0].Branch, "-urgent") {
+		t.Fatalf("initial candidate = %+v, want 1 non-urgent candidate", se.made)
+	}
+	se.labelUrgent(7)
+	se.line()
+	sts := se.stacks()
+	if len(sts) != 2 {
+		t.Fatalf("stacks = %d (%+v), want old cancelled + new urgent", len(sts), sts)
+	}
+	if !sts[0].Ended || sts[0].State != stackCancelled || sts[0].EndReason != "urgent_lane" {
+		t.Errorf("old candidate: ended=%v state=%q reason=%q, want cancelled/urgent_lane", sts[0].Ended, sts[0].State, sts[0].EndReason)
+	}
+	if sts[1].Ended || !strings.HasSuffix(sts[1].Branch, "-urgent") {
+		t.Errorf("new candidate: ended=%v branch=%q, want running -urgent", sts[1].Ended, sts[1].Branch)
+	}
+	// Taking ci-urgent off later does not cancel the running urgent candidate.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET labels = '[]' WHERE id = ?`, se.pr(7).ID); err != nil {
+		t.Fatal(err)
+	}
+	se.line()
+	if sts := se.stacks(); len(sts) != 2 || sts[1].Ended {
+		t.Errorf("removing urgent cancelled the running candidate: %+v", sts)
+	}
+}
+
+// WP-2851: SetPRUrgent on an armed, queued PR immediately nudges the merge line
+// to upgrade its running non-urgent candidate without waiting for the sweep.
+func TestSetPRUrgentTriggersImmediateCandidateUpgrade(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	if len(se.made) != 1 || strings.HasSuffix(se.made[0].Branch, "-urgent") {
+		t.Fatalf("initial candidate = %+v, want 1 non-urgent candidate", se.made)
+	}
+	if _, err := se.s.SetPRUrgent(se.ctx, se.admin, se.pr(7).ID, true); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	sts := se.stacks()
+	if len(sts) != 2 {
+		t.Fatalf("stacks after SetPRUrgent = %d (%+v), want automatic upgrade without manual line()", len(sts), sts)
+	}
+	if !sts[0].Ended || sts[0].EndReason != endUrgentLane {
+		t.Errorf("old candidate: ended=%v reason=%q, want %q", sts[0].Ended, sts[0].EndReason, endUrgentLane)
+	}
+	if sts[1].Ended || !strings.HasSuffix(sts[1].Branch, "-urgent") {
+		t.Errorf("upgraded candidate: ended=%v branch=%q, want running -urgent", sts[1].Ended, sts[1].Branch)
+	}
+}
