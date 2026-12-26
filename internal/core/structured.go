@@ -771,11 +771,11 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 		}, nil
 	}
 
+	s.touchStageSession(ctx, actor.Session, iss.ID)
 	res, err := s.advanceAfterStagePassed(ctx, actor, p, iss, runs, activeIdx, cur, origState)
 	if err != nil {
 		return nil, err
 	}
-	s.touchStageSession(ctx, actor.Session, iss.ID)
 	if cur.Blind && actor.IsAgent() {
 		san := SanitizeBlindStage(*res.Stage)
 		res.Stage = &san
@@ -2679,12 +2679,19 @@ func (s *Service) stageBoundSessionLiveTx(ctx context.Context, q queryer, iss *I
 	if endedAt.Valid || sessionState(state, seen, now) == SessionEnded {
 		return false
 	}
-	var boundOpenRunStart sql.NullInt64
-	err = q.QueryRowContext(ctx, `SELECT max(started_at) FROM agent_runs WHERE issue_id = ? AND session_id = ? AND ended_at IS NULL`, iss.ID, boundID).Scan(&boundOpenRunStart)
-	if err != nil {
+	var runStarted, runEnded sql.NullInt64
+	var runOutcome string
+	err = q.QueryRowContext(ctx, `SELECT started_at, ended_at, outcome FROM agent_runs
+		WHERE issue_id = ? AND session_id = ?
+		ORDER BY CASE WHEN ended_at IS NULL THEN 0 ELSE 1 END, id DESC LIMIT 1`, iss.ID, boundID).
+		Scan(&runStarted, &runEnded, &runOutcome)
+	hasRun := true
+	if errors.Is(err, sql.ErrNoRows) {
+		hasRun = false
+	} else if err != nil {
 		return true
 	}
-	hasOpenRun := boundOpenRunStart.Valid
+	hasOpenRun := hasRun && !runEnded.Valid
 	boundHoldsLiveClaim := s.sessionHoldsLiveClaimTx(ctx, q, iss, boundID, now)
 	if sessIssue.Valid && sessIssue.Int64 != iss.ID && !hasOpenRun && !boundHoldsLiveClaim {
 		var movedOn bool
@@ -2702,48 +2709,42 @@ func (s *Service) stageBoundSessionLiveTx(ctx context.Context, q queryer, iss *I
 		}
 	}
 	if state != SessionWaiting && now-seen >= sessionIdleAfter.Milliseconds() && !boundHoldsLiveClaim {
-		runLeaseEnd := int64(0)
-		if hasOpenRun {
-			runLeaseEnd = boundOpenRunStart.Int64 + ClaimLease.Milliseconds()
-			if iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() > runLeaseEnd {
-				held, herr := s.sessionHoldsIssueRunTx(ctx, q, iss.ID, iss.ClaimedBy, boundID)
-				if herr != nil {
-					return true
-				}
-				if held {
-					runLeaseEnd = iss.ClaimedUntil.UnixMilli()
-				}
-			}
+		// Without a run on this issue, an unclaimed stage binding expires
+		// after strandedIdle (4h) of silence.
+		if !hasRun {
+			return now-seen < strandedIdle.Milliseconds()
 		}
-		// An unclaimed stage binding with no fresh activity past strandedIdle (4h)
-		// is stale regardless of whether the session ever opened an agent_run.
-		if (!hasOpenRun || now >= runLeaseEnd) && now-seen >= strandedIdle.Milliseconds() {
-			return false
+		// Compute the explicit claim lease boundary of boundID's latest run on
+		// iss: open runs expire at started_at + ClaimLease, paused runs expire
+		// at ended_at + ClaimLease (matching AgentPause's claimed_until), and
+		// any other ended run expired at ended_at.
+		var runLeaseEnd int64
+		switch {
+		case hasOpenRun:
+			runLeaseEnd = runStarted.Int64 + ClaimLease.Milliseconds()
+		case runOutcome == "paused":
+			runLeaseEnd = runEnded.Int64 + ClaimLease.Milliseconds()
+		default:
+			runLeaseEnd = runEnded.Int64
 		}
-		// Otherwise release after ClaimLease ONLY when boundID itself has a run
-		// for this issue whose lease lapsed at or after boundID's last observed
-		// session activity (`seen`). Comparing against `seen` rather than
-		// structured_stage_runs.updated_at prevents system transitions (FailStage,
-		// UpdateStage) from masking a lapsed session while still protecting a
-		// session that became active again after a historical run expired.
-		if hasOpenRun {
-			if now >= runLeaseEnd && runLeaseEnd >= seen {
-				return false
-			}
-		} else {
-			var lapsedRun bool
-			if err := q.QueryRowContext(ctx, `SELECT EXISTS(
-				SELECT 1 FROM agent_runs
-				WHERE issue_id = ? AND session_id = ? AND ended_at IS NOT NULL
-				  AND outcome != 'paused'
-				  AND id = (SELECT max(id) FROM agent_runs WHERE issue_id = ? AND session_id = ?)
-				  AND ended_at >= ?
-			)`, iss.ID, boundID, iss.ID, boundID, seen).Scan(&lapsedRun); err != nil {
+		if (hasOpenRun || runOutcome == "paused") && iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() > runLeaseEnd {
+			held, herr := s.sessionHoldsIssueRunTx(ctx, q, iss.ID, iss.ClaimedBy, boundID)
+			if herr != nil {
 				return true
 			}
-			if lapsedRun {
-				return false
+			if held {
+				runLeaseEnd = iss.ClaimedUntil.UnixMilli()
 			}
+		}
+		// Once the run's lease has elapsed, release when boundID had no
+		// activity after the lease ended OR has stayed silent without a live
+		// claim for a full ClaimLease (2h) — covering both paused-then-lapsed
+		// runs and late Stop/hook timestamps recorded slightly after expiry.
+		if now >= runLeaseEnd && (seen <= runLeaseEnd || now-seen >= ClaimLease.Milliseconds()) {
+			return false
+		}
+		if now-seen >= strandedIdle.Milliseconds() {
+			return false
 		}
 	}
 	return true
@@ -2753,7 +2754,7 @@ func (s *Service) stageBoundSessionLiveTx(ctx context.Context, q queryer, iss *I
 // and resume paths. When t is non-nil, reads run inside t so the check and
 // subsequent transferStageOwnershipTx execute atomically (WP-2679).
 func (s *Service) checkActiveStageClaimTx(ctx context.Context, t *tx, actor *Actor, i *Issue, id string, claimLive bool, now int64) (active *StructuredStageRun, preserve bool, blocked bool, err error) {
-	if s.stages == nil || actor == nil || !actor.IsAgent() {
+	if s.stages == nil || actor == nil {
 		return nil, false, false, nil
 	}
 	var q queryer = s.db.R
@@ -2780,7 +2781,7 @@ func (s *Service) checkActiveStageClaimTx(ctx context.Context, t *tx, actor *Act
 // transferStageOwnershipTx atomically transfers or releases active's session
 // binding inside an existing claim/renew/resume write transaction (WP-2679).
 func (s *Service) transferStageOwnershipTx(ctx context.Context, t *tx, actor *Actor, active *StructuredStageRun, preserve bool) error {
-	if s.stages == nil || active == nil || preserve || actor == nil || !actor.IsAgent() || actor.ReadOnly {
+	if s.stages == nil || active == nil || preserve || actor == nil || actor.ReadOnly {
 		return nil
 	}
 	var curSess int64
