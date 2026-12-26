@@ -2621,11 +2621,15 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 	for _, q := range []string{
 		`UPDATE babysits SET session_id = ? WHERE session_id = ? AND ended_at IS NULL`,
 		`UPDATE session_messages SET session_id = ? WHERE session_id = ? AND state = 'queued' AND (step_key LIKE 'babysit:%' OR step_key LIKE 'stage:%')`,
-		`UPDATE structured_stage_runs SET session_id = ? WHERE session_id = ? AND state IN ('working', 'reviewing', 'revising', 'failed')`,
 		`UPDATE agent_runs SET session_id = ? WHERE session_id = ? AND (ended_at IS NULL OR (outcome = 'paused'
 			AND id = (SELECT max(id) FROM agent_runs r WHERE r.issue_id = agent_runs.issue_id AND r.agent = agent_runs.agent)))`,
 	} {
 		if _, err := t.ExecContext(ctx, q, to, from); err != nil {
+			return err
+		}
+	}
+	if s.stages != nil {
+		if err := s.stages.CarryOverSessionTx(ctx, t.Tx, from, to); err != nil {
 			return err
 		}
 	}

@@ -525,9 +525,17 @@ func (s *Service) strand(ctx context.Context, t *tx, i *Issue, agent string, ope
 			return err
 		}
 	}
-	if s.stages != nil {
-		if err := s.stages.UnbindSessionTx(ctx, t.Tx, i.ID, session); err != nil {
-			return err
+	if s.stages != nil && w.Why != "clear" {
+		if session > 0 {
+			if err := s.stages.UnbindSessionTx(ctx, t.Tx, i.ID, session); err != nil {
+				return err
+			}
+		} else {
+			now := s.nowMS()
+			if err := s.stages.UnbindLapsedIssueTx(ctx, t.Tx, i.ID, 0,
+				now-sessionEndedAfter.Milliseconds(), now-sessionIdleAfter.Milliseconds(), now-strandedIdle.Milliseconds()); err != nil {
+				return err
+			}
 		}
 	}
 	sys := SystemActor()
@@ -772,6 +780,14 @@ func (s *Service) sweepStranded(ctx context.Context) error {
 						if p := pickWork(i.Key, 1, ws, func(k string) bool { return s.taskExists(ctx, t, k) }); p != nil {
 							w.Top, w.Branch, w.Files, w.FileCount, w.Unpushed = p.Top, p.Branch, p.Files, p.FileCount, p.Unpushed
 						}
+					}
+				}
+				if s.stages != nil {
+					if active, serr := s.stages.ActiveStage(ctx, i.ID); serr != nil {
+						return serr
+					} else if active != nil && active.SessionID != nil && *active.SessionID > 0 &&
+						s.stageBoundSessionLive(ctx, i, *active.SessionID, active.UpdatedAt.UnixMilli(), now) {
+						return nil
 					}
 				}
 				return s.strand(ctx, t, i, agent, false, ptrInt64(session), w)
