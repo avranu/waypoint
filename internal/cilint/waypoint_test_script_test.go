@@ -600,3 +600,32 @@ func TestWaypointTestScriptCoremapGuardTrigger(t *testing.T) {
 		}
 	}
 }
+
+func TestMakefileSastConcurrencyBound(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "default bound", want: "-concurrency=2"},
+		{name: "override", args: []string{"GOSEC_CONCURRENCY=4"}, want: "-concurrency=4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, traceFile := stubLintEnv(t, false)
+			cmd := exec.Command("make", append([]string{"sast"}, tc.args...)...)
+			cmd.Dir = repoRoot
+			cmd.Env = env
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("make sast %v: %v\n%s", tc.args, err, out)
+			}
+			lines := filterLines(readTraceLines(t, traceFile), "gosec ")
+			if len(lines) != 1 || !strings.Contains(lines[0], tc.want) {
+				t.Errorf("want gosec call containing %q, got %q", tc.want, lines)
+			}
+		})
+	}
+}
