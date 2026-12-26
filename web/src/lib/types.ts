@@ -115,8 +115,12 @@ export interface ProjectSettings {
   ci_runners?: boolean
   /** Agent setup sends this project's repos no shared-instructions pull requests (WP-ADR44) */
   no_shared_setup?: boolean
+  /** agent instructions are not delivered to sessions in this project's repos (ADR146) */
+  no_agent_instructions?: boolean
   /** Waypoint files no task when a kind of mistake keeps coming up here (WP-710) */
   no_recurring_checks?: boolean
+  /** turns off proactive PR overlap/conflict detection and reconciliation (WP-2565) */
+  no_pr_overlap_reconcile?: boolean
   /** agents take no new work in the project (WP-D15) */
   agents_paused?: boolean
   /** where dev environments live, with {name}: https://{name}.dev.example.com (WP-D19) */
