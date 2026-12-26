@@ -68,7 +68,7 @@ var loadRequestReviewSchema = sync.OnceFunc(func() {
 func requestReviewRouting(requestID int64) *gatewayRouting {
 	return &gatewayRouting{
 		prefix:  fmt.Sprintf("wp-reqrev-%d", requestID),
-		paid:    "fallback",
+		paid:    "never",
 		weakest: requestReviewFloorBar,
 	}
 }

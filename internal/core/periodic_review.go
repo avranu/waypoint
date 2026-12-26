@@ -2915,6 +2915,9 @@ func renderVerificationMarkdown(v periodicreview.VerificationReport) string {
 // "periodic_review" or "periodic_verify") instead of conflating calls under
 // "automation" or PR "verify_review".
 func (s *Service) runPeriodicFallbackAI(ctx context.Context, task string, chainTasks []string, system, prompt string, schema map[string]any, out any) (string, error) {
+	if gatewayRoutingOf(ctx) == nil {
+		ctx = withGatewayRouting(ctx, &gatewayRouting{prefix: "wp-" + task, paid: "never"})
+	}
 	var lastErr error
 	for i, ct := range chainTasks {
 		if ctx.Err() != nil {

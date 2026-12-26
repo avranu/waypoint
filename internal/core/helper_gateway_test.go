@@ -378,8 +378,8 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 		if r.Auth != "Bearer "+serverSecret {
 			t.Errorf("req[%d] auth = %q, want server Bearer key", i, r.Auth)
 		}
-		if r.Paid != "fallback" {
-			t.Errorf("req[%d] paid = %q, want fallback", i, r.Paid)
+		if r.Paid != "never" {
+			t.Errorf("req[%d] paid = %q, want never", i, r.Paid)
 		}
 	}
 	if reqs[0].Model != gatewayReviewRoute || !slices.Equal(reqs[0].Fallbacks, []string{gatewayFreeRoute}) || reqs[0].Weakest != reviewFloorBar || !reqs[0].HasTools {

@@ -91,8 +91,12 @@ func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		t.Fatalf("unmarshal payload: %v", err)
 	}
-	if parsed["small_model"] != "openllms/orcarouter/deepseek/deepseek-v4.1-flash-free" {
-		t.Errorf("small_model = %v", parsed["small_model"])
+	if parsed["small_model"] != "openllms/free" {
+		t.Errorf("small_model = %v, want openllms/free", parsed["small_model"])
+	}
+	provModels := parsed["provider"].(map[string]any)["openllms"].(map[string]any)["models"].(map[string]any)
+	if provModels["free"] == nil || provModels["orcarouter/deepseek/deepseek-v4.1-flash-free"] == nil {
+		t.Errorf("openllms models = %+v, want both primary and free registered", provModels)
 	}
 	if dp, _ := parsed["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
 		t.Errorf("disabled_providers = %v, want [opencode]", parsed["disabled_providers"])
@@ -471,5 +475,182 @@ func TestOpenLLMsProxyErrorBodyIsValidJSON(t *testing.T) {
 	}
 	if !strings.Contains(env.Error.Message, `bad "upstream"`) {
 		t.Fatalf("decoded message = %q", env.Error.Message)
+	}
+}
+
+func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
+	type seenReq struct {
+		Path    string
+		Model   string
+		Routing map[string]any
+		Exclude []any
+	}
+	var (
+		reqs      []seenReq
+		smallFail bool
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(b, &body)
+		model, _ := body["model"].(string)
+		routing, _ := body["routing"].(map[string]any)
+		exclude, _ := body["exclude"].([]any)
+		reqs = append(reqs, seenReq{
+			Path:    r.URL.Path,
+			Model:   model,
+			Routing: routing,
+			Exclude: exclude,
+		})
+		if model == "free" && smallFail {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"small model busy"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if model == "free" {
+			w.Header().Set("X-OpenLLMs-Model", "free-title/tiny-model")
+		} else {
+			w.Header().Set("X-OpenLLMs-Model", "primary/strong-model")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	t.Setenv("OPENLLMS_BASE_URL", upstream.URL+"/v1")
+	t.Setenv("OPENLLMS_API_KEY", "test-secret")
+
+	p := &runnerProc{ocFormatKnown: true, ocFormat: true}
+	drv, err := p.opencodeDriver(context.Background(), agentJob{
+		CLI:            "opencode",
+		Model:          "openllms/code",
+		Permission:     "edit_run",
+		GatewayWeakest: core.ReviewFloorBar,
+		GatewayPaid:    "fallback",
+		GatewayExclude: []string{"*claude*"},
+	}, "fix tests", "/bin/opencode", t.TempDir())
+	if err != nil {
+		t.Fatalf("opencodeDriver: %v", err)
+	}
+	defer drv.close()
+
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(drv.env["OPENCODE_CONFIG_CONTENT"]), &cfg); err != nil {
+		t.Fatalf("unmarshal OPENCODE_CONFIG_CONTENT: %v", err)
+	}
+	if cfg["small_model"] != "openllms/free" {
+		t.Fatalf("small_model = %v, want openllms/free", cfg["small_model"])
+	}
+	if dp, _ := cfg["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
+		t.Fatalf("disabled_providers = %v, want [opencode]", cfg["disabled_providers"])
+	}
+	openllmsCfg := cfg["provider"].(map[string]any)["openllms"].(map[string]any)
+	models := openllmsCfg["models"].(map[string]any)
+	if models["code"] == nil || models["free"] == nil {
+		t.Fatalf("provider.openllms.models = %+v, want both code and free", models)
+	}
+	opts := openllmsCfg["options"].(map[string]any)
+	proxyBase := opts["baseURL"].(string)
+	proxyTok := opts["apiKey"].(string)
+
+	post := func(path, payload string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, proxyBase+path, strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+proxyTok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	// 1. Primary request keeps primary routing (weakest, paid, exclude) and records servedModel.
+	if resp := post("/chat/completions", `{"model":"code","messages":[{"role":"user","content":"fix"}]}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("primary status = %d, want 200", resp.StatusCode)
+	}
+	if drv.servedModel() != "primary/strong-model" {
+		t.Fatalf("servedModel after primary = %q, want primary/strong-model", drv.servedModel())
+	}
+
+	// 2. Background small_model request (/chat/completions and /responses) forces paid="never",
+	// strips weakest and exclude, and must NOT overwrite primary servedModel.
+	if resp := post("/chat/completions", `{"model":"free","routing":{"weakest":"claude haiku"},"messages":[{"role":"user","content":"title"}]}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("small_model chat status = %d, want 200", resp.StatusCode)
+	}
+	if resp := post("/responses", `{"model":"openllms/free","input":"summarize"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("small_model responses status = %d, want 200", resp.StatusCode)
+	}
+	if drv.servedModel() != "primary/strong-model" {
+		t.Fatalf("small_model overwrote servedModel to %q, want primary/strong-model", drv.servedModel())
+	}
+
+	// 3. Background small_model failure must NOT pollute primary drv.finish error summary.
+	smallFail = true
+	if resp := post("/chat/completions", `{"model":"free","messages":[{"role":"user","content":"title"}]}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("failing small_model status = %d, want 503", resp.StatusCode)
+	}
+	if _, _, _, ferr := drv.finish(nil); ferr == nil || strings.Contains(ferr.Error(), "small model busy") {
+		t.Fatalf("small_model failure polluted primary drv.finish error: %v", ferr)
+	}
+
+	if len(reqs) != 4 {
+		t.Fatalf("upstream received %d requests, want 4", len(reqs))
+	}
+	if reqs[0].Routing["weakest"] != core.ReviewFloorBar || reqs[0].Routing["paid"] != "fallback" || len(reqs[0].Exclude) != 1 {
+		t.Errorf("primary request routing/exclude = %+v / %+v", reqs[0].Routing, reqs[0].Exclude)
+	}
+	for _, idx := range []int{1, 2} {
+		if reqs[idx].Routing["paid"] != "never" {
+			t.Errorf("small_model req[%d] paid = %v, want never", idx, reqs[idx].Routing["paid"])
+		}
+		if _, hasWeakest := reqs[idx].Routing["weakest"]; hasWeakest {
+			t.Errorf("small_model req[%d] leaked weakest = %v", idx, reqs[idx].Routing["weakest"])
+		}
+		if len(reqs[idx].Exclude) != 0 {
+			t.Errorf("small_model req[%d] leaked exclude = %v", idx, reqs[idx].Exclude)
+		}
+	}
+
+	// 4. Even when the primary model itself is openllms/free with GatewayPaid="fallback",
+	// the proxy forces paid="never" and omits weakest while keeping primary exclude.
+	reqs = nil
+	smallFail = false
+	drvFree, err := p.opencodeDriver(context.Background(), agentJob{
+		CLI:            "opencode",
+		Model:          "openllms/free",
+		Permission:     "read",
+		GatewayWeakest: core.ReviewFloorBar,
+		GatewayPaid:    "fallback",
+		GatewayExclude: []string{"*claude*"},
+	}, "check", "/bin/opencode", t.TempDir())
+	if err != nil {
+		t.Fatalf("opencodeDriver(free): %v", err)
+	}
+	defer drvFree.close()
+	var cfgFree map[string]any
+	_ = json.Unmarshal([]byte(drvFree.env["OPENCODE_CONFIG_CONTENT"]), &cfgFree)
+	optsFree := cfgFree["provider"].(map[string]any)["openllms"].(map[string]any)["options"].(map[string]any)
+	reqFree, _ := http.NewRequest(http.MethodPost, optsFree["baseURL"].(string)+"/chat/completions", strings.NewReader(`{"model":"free","messages":[{"role":"user","content":"hi"}]}`))
+	reqFree.Header.Set("Authorization", "Bearer "+optsFree["apiKey"].(string))
+	reqFree.Header.Set("Content-Type", "application/json")
+	respFree, err := http.DefaultClient.Do(reqFree)
+	if err != nil {
+		t.Fatalf("free proxy POST: %v", err)
+	}
+	_, _ = io.ReadAll(respFree.Body)
+	_ = respFree.Body.Close()
+	if len(reqs) != 1 || reqs[0].Routing["paid"] != "never" {
+		t.Fatalf("primary openllms/free reqs = %+v, want paid=never", reqs)
+	}
+	if _, hasWeakest := reqs[0].Routing["weakest"]; hasWeakest {
+		t.Errorf("primary openllms/free leaked weakest = %v", reqs[0].Routing["weakest"])
+	}
+	if len(reqs[0].Exclude) != 1 {
+		t.Errorf("primary openllms/free dropped exclude = %v", reqs[0].Exclude)
 	}
 }

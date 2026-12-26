@@ -1415,6 +1415,9 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			if a.Weakest != reviewFloorBar || isGatewayRouteModel(m) {
 				in.GatewayWeakest = a.Weakest
 			}
+			if a.Purpose == AuditCheck {
+				in.GatewayPaid = "never"
+			}
 			// Always bound how long a gateway audit may wait queued at the
 			// gateway regardless of whether a local fallback model exists: an
 			// unbounded queue wait lets wedged tasks sit for hours holding
@@ -5172,7 +5175,11 @@ func auditSpentPoolKey(cli, model string) string {
 func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string) {
 	if a.Weakest != "" {
 		weakest = a.Weakest
-		paid = "fallback"
+		if a.Purpose == AuditCheck {
+			paid = "never"
+		} else {
+			paid = "fallback"
+		}
 	}
 	if a.targetFamily != "" {
 		for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {

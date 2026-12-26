@@ -139,8 +139,8 @@ func TestRequestReviewDispatchesViaOpenLLMsAndExcludesFilingFamily(t *testing.T)
 	if !slices.Contains(got.Exclude, "*claude*") {
 		t.Errorf("exclude = %v, want *claude* to enforce cross-family independence", got.Exclude)
 	}
-	if got.Routing["paid"] != "fallback" {
-		t.Errorf("routing.paid = %v, want fallback", got.Routing["paid"])
+	if got.Routing["paid"] != "never" {
+		t.Errorf("routing.paid = %v, want never", got.Routing["paid"])
 	}
 	if got.Routing["weakest"] != reviewFloorBar {
 		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], reviewFloorBar)

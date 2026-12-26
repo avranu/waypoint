@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -694,5 +695,52 @@ func TestRunPeriodicFallbackAIOrderAndAttribution(t *testing.T) {
 	}
 	if recordedTask != "periodic_review" {
 		t.Fatalf("periodic_review ai_calls.task = %q, want periodic_review", recordedTask)
+	}
+}
+
+func TestRunPeriodicFallbackAIUsesNeverPaidGatewayRouting(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var seen []map[string]any
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model   string         `json:"model"`
+			Routing map[string]any `json:"routing"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		seen = append(seen, body.Routing)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"free-model","choices":[{"message":{"role":"assistant","content":"{\"ok\":true}"}}]}`))
+	}))
+	defer gw.Close()
+
+	e.s.LLM = &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out map[string]bool
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "verify", map[string]any{"type": "object"}, &out); err != nil {
+		t.Fatalf("periodic_verify: %v", err)
+	}
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_review", []string{"automation"}, "sys", "review", map[string]any{"type": "object"}, &out); err != nil {
+		t.Fatalf("periodic_review: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("gateway calls = %d, want 2", len(seen))
+	}
+	for i, rt := range seen {
+		if rt["paid"] != "never" {
+			t.Errorf("call[%d] routing = %+v, want paid=never", i, rt)
+		}
 	}
 }

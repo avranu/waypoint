@@ -386,7 +386,7 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 		body["response_format"] = req.ResponseFormat
 	}
 	if slices.Contains(exts, GatewayRouting) {
-		routing := map[string]any{"paid": "fallback"}
+		routing := map[string]any{"paid": "never"}
 		if bar != "" {
 			routing["weakest"] = bar
 		}

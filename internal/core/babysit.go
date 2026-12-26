@@ -3460,7 +3460,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		model = opencode.OpenLLMsCode
 		effort = ""
 		complexWhy = ""
-		gatewayPaid = "fallback"
+		gatewayPaid = "never"
 		if plan.rung == rungStrong || plan.rung == rungAssessor {
 			gatewayWeakest = babysitStrongBar
 		} else {
