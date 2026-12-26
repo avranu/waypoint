@@ -123,6 +123,9 @@ func TestConcurrentMultiAccountExhaustedNotShadowedByLaterReset(t *testing.T) {
 	if got := usage.Quota.Windows[0].Percent; got != 100 {
 		t.Fatalf("UsageOverview seven_day percent = %.1f, want 100", got)
 	}
+	if got := usage.Quota.Windows[0].Machine; got != "eshu" {
+		t.Fatalf("UsageOverview seven_day machine = %q, want %q (must match selected account, not newer Account B)", got, "eshu")
+	}
 
 	// Even 7h later (> quota.Fresh), Account A's active 100% window cannot
 	// un-exhaust before reset, so it remains selected over Account B's fresh 15%.

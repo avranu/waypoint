@@ -1131,11 +1131,11 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--tools", claudeEditTools, "--permission-mode", "acceptEdits")
 	}
 	var res *claudeEvent
-	var quotaFive, quotaSeven *core.QuotaWindow
+	var rq claudeRunnerQuota
 	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}
 	d.servedModel = func() string { return claudePrimaryServedModel(res, in.Model) }
 	d.modelUsage = func() map[string]map[string]any { return claudeModelUsageMap(res) }
-	d.quota = func() (*core.QuotaWindow, *core.QuotaWindow) { return quotaFive, quotaSeven }
+	d.quota = func() claudeRunnerQuota { return rq }
 	d.line = func(line []byte, out *logSink) {
 		var ev claudeEvent
 		if json.Unmarshal(line, &ev) != nil {
@@ -1148,11 +1148,14 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		switch ev.Type {
 		case "rate_limit_event":
 			f5, f7 := parseClaudeRateLimitEvent(ev.RateLimitInfo)
+			seenAt := claudeQuotaNow().UnixMilli()
 			if f5 != nil {
-				quotaFive = f5
+				rq.FiveHour = f5
+				rq.FiveHourAt = seenAt
 			}
 			if f7 != nil {
-				quotaSeven = f7
+				rq.SevenDay = f7
+				rq.SevenDayAt = seenAt
 			}
 		case "assistant":
 			if len(ev.Message.Content) > 0 && ev.Message.Model != "<synthetic>" {

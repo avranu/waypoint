@@ -41,8 +41,8 @@ func defaultT3ClaudeCachePath() string {
 
 // claudeConfigJSONPath locates Claude Code's config file (.claude.json) for a
 // config directory dir. Matches hook_snapshot.go: inside CLAUDE_CONFIG_DIR when
-// that env var is set, else beside ~/.claude (preferring <dir>/.claude.json
-// when an explicit override directory already contains one).
+// that env var is set, ~/.claude.json for the default ~/.claude directory, and
+// preferring <dir>/.claude.json for an explicit non-default dir override.
 func claudeConfigJSONPath(dir string) string {
 	root := claudeDir(dir)
 	if root == "" {
@@ -51,6 +51,9 @@ func claudeConfigJSONPath(dir string) string {
 	inside := filepath.Join(root, ".claude.json")
 	if envDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); envDir != "" && (dir == "" || filepath.Clean(root) == filepath.Clean(envDir)) {
 		return inside
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && filepath.Clean(root) == filepath.Join(home, ".claude") {
+		return filepath.Join(home, ".claude.json")
 	}
 	if _, err := os.Stat(inside); err == nil {
 		return inside
@@ -547,30 +550,81 @@ func parseClaudeRateLimitEvent(info *claudeRateLimitInfo) (fiveHour, sevenDay *c
 	return fiveHour, sevenDay
 }
 
+// claudeRunnerQuota holds the latest rate_limit_event windows captured during a
+// headless Claude run along with the exact observation timestamps (ms) so long
+// jobs never stamp stale readings as fresh at job exit (WP-2683).
+type claudeRunnerQuota struct {
+	FiveHour   *core.QuotaWindow
+	FiveHourAt int64
+	SevenDay   *core.QuotaWindow
+	SevenDayAt int64
+}
+
+func (q claudeRunnerQuota) empty() bool { return q.FiveHour == nil && q.SevenDay == nil }
+
 // postClaudeRunnerQuota uploads Claude quota windows captured from a headless
 // runner job's stream-json rate_limit_event output. Best effort, bounded wait.
-func postClaudeRunnerQuota(ctx context.Context, c *cli, dir, session, model string, five, seven *core.QuotaWindow) {
-	if c == nil || c.server() == "" || c.token() == "" || (five == nil && seven == nil) {
+// Preserves each window's observation timestamp (`at`) and skips windows that
+// already expired before upload.
+func postClaudeRunnerQuota(ctx context.Context, c *cli, dir, session, model string, q claudeRunnerQuota) {
+	if c == nil || c.server() == "" || c.token() == "" || q.empty() {
+		return
+	}
+	nowMS := claudeQuotaNow().UnixMilli()
+	five := q.FiveHour
+	if five != nil && five.ResetsAt <= nowMS {
+		five = nil
+	}
+	seven := q.SevenDay
+	if seven != nil && seven.ResetsAt <= nowMS {
+		seven = nil
+	}
+	if five == nil && seven == nil {
 		return
 	}
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claudeRunnerQuotaTimeout)
 	defer cancel()
-	body := map[string]any{
-		"machine": machineName(),
-		"pool":    core.QuotaPoolClaude,
-		"session": usageOr(strings.TrimSpace(session), "claude-runner"),
+	sess := usageOr(strings.TrimSpace(session), "claude-runner")
+	mod := strings.TrimSpace(model)
+	acct := claudeAccountUUID(dir)
+	machine := machineName()
+
+	send := func(f5, f7 *core.QuotaWindow, atMS int64) {
+		body := map[string]any{
+			"machine": machine,
+			"pool":    core.QuotaPoolClaude,
+			"session": sess,
+		}
+		if atMS > 0 {
+			body["at"] = atMS
+		}
+		if mod != "" {
+			body["model"] = mod
+		}
+		if acct != "" {
+			body["account"] = acct
+		}
+		if f5 != nil {
+			body["five_hour"] = f5
+		}
+		if f7 != nil {
+			body["seven_day"] = f7
+		}
+		_ = c.callInto(pctx, "POST", "/api/v1/usage/quota", body, nil)
 	}
-	if m := strings.TrimSpace(model); m != "" {
-		body["model"] = m
+
+	diff := q.FiveHourAt - q.SevenDayAt
+	if diff < 0 {
+		diff = -diff
 	}
-	if acct := claudeAccountUUID(dir); acct != "" {
-		body["account"] = acct
+	if five != nil && seven != nil && diff > 60_000 {
+		send(five, nil, q.FiveHourAt)
+		send(nil, seven, q.SevenDayAt)
+		return
 	}
-	if five != nil {
-		body["five_hour"] = five
+	atMS := q.SevenDayAt
+	if seven == nil || (five != nil && q.FiveHourAt > atMS) {
+		atMS = q.FiveHourAt
 	}
-	if seven != nil {
-		body["seven_day"] = seven
-	}
-	_ = c.callInto(pctx, "POST", "/api/v1/usage/quota", body, nil)
+	send(five, seven, atMS)
 }

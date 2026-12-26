@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -199,49 +202,43 @@ func statusHasActivityCounter(info *statusInfo) bool {
 	return info.SessionID != ""
 }
 
-func readStatusPostedMap(dir string) map[string]statusPostedSig {
-	if dir == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "statusline.posted")) // #nosec G304 -- wp state dir
-	if err != nil {
-		return nil
-	}
-	var m map[string]statusPostedSig
-	if json.Unmarshal(raw, &m) == nil && m != nil {
-		return m
-	}
-	return nil
+func statusPostedFile(dir, session string) string {
+	sum := sha256.Sum256([]byte(session))
+	return filepath.Join(dir, "statusline.posted.d", hex.EncodeToString(sum[:12])+".json")
 }
 
+func readStatusPostedSig(dir, session string) (statusPostedSig, bool) {
+	if dir == "" || session == "" {
+		return statusPostedSig{}, false
+	}
+	raw, err := os.ReadFile(statusPostedFile(dir, session)) // #nosec G304 -- hashed filename inside wp state dir
+	if err != nil {
+		return statusPostedSig{}, false
+	}
+	var sig statusPostedSig
+	if json.Unmarshal(raw, &sig) == nil && sig.Session == session {
+		return sig, true
+	}
+	return statusPostedSig{}, false
+}
+
+// recordStatusPostedSig writes one atomic per-session state file under
+// <dir>/statusline.posted.d/ so concurrent detached statusline --post
+// processes for different sessions never overwrite each other's entries.
 func recordStatusPostedSig(dir string, sig statusPostedSig) {
 	if dir == "" || sig.Session == "" {
 		return
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	sub := filepath.Join(dir, "statusline.posted.d")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
 		return
 	}
-	m := readStatusPostedMap(dir)
-	if m == nil {
-		m = map[string]statusPostedSig{}
-	}
 	sig.UpdatedAt = time.Now().UnixMilli()
-	m[sig.Session] = sig
-	for len(m) > statusPostedMaxSessions {
-		var oldestKey string
-		var oldestAt int64
-		for k, v := range m {
-			if oldestKey == "" || v.UpdatedAt < oldestAt {
-				oldestKey, oldestAt = k, v.UpdatedAt
-			}
-		}
-		delete(m, oldestKey)
-	}
-	b, err := json.Marshal(m)
+	b, err := json.Marshal(sig)
 	if err != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(dir, "statusline.posted.*")
+	tmp, err := os.CreateTemp(sub, ".tmp-*")
 	if err != nil {
 		return
 	}
@@ -256,8 +253,34 @@ func recordStatusPostedSig(dir string, sig statusPostedSig) {
 		return
 	}
 	_ = os.Chmod(tmpName, 0o600)
-	if err := os.Rename(tmpName, filepath.Join(dir, "statusline.posted")); err != nil {
+	if err := os.Rename(tmpName, statusPostedFile(dir, sig.Session)); err != nil {
 		_ = os.Remove(tmpName)
+		return
+	}
+	// Best-effort pruning of oldest session files past statusPostedMaxSessions.
+	entries, err := os.ReadDir(sub)
+	if err != nil || len(entries) <= statusPostedMaxSessions {
+		return
+	}
+	type aged struct {
+		name string
+		mod  time.Time
+	}
+	var files []aged
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if fi, err := e.Info(); err == nil {
+			files = append(files, aged{name: e.Name(), mod: fi.ModTime()})
+		}
+	}
+	if len(files) <= statusPostedMaxSessions {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	for _, f := range files[:len(files)-statusPostedMaxSessions] {
+		_ = os.Remove(filepath.Join(sub, f.name))
 	}
 }
 
@@ -278,13 +301,11 @@ func maybePostStatus(c *cli, payload []byte, info *statusInfo) {
 		return
 	}
 	if statusHasActivityCounter(info) {
-		if m := readStatusPostedMap(c.dir); m != nil {
-			if prev, ok := m[info.SessionID]; ok && prev.sameState(makeStatusPostedSig(info)) {
-				// Refresh stamp so repeated idle renders within statusPostEvery
-				// short-circuit on os.Stat without re-reading statusline.posted.
-				_ = os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0o600)
-				return
-			}
+		if prev, ok := readStatusPostedSig(c.dir, info.SessionID); ok && prev.sameState(makeStatusPostedSig(info)) {
+			// Refresh stamp so repeated idle renders within statusPostEvery
+			// short-circuit on os.Stat without re-reading the session file.
+			_ = os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0o600)
+			return
 		}
 	}
 	if err := os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().UnixMilli(), 10)), 0o600); err != nil {

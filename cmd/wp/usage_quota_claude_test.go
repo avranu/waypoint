@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,6 +164,26 @@ func TestClaudeCachePathAndCrossProfileIsolation(t *testing.T) {
 		t.Fatalf("defaultT3ClaudeCachePath = %q, want %q", got, want)
 	}
 
+	// Default ~/.claude resolves ~/.claude.json even when ~/.claude/.claude.json also exists.
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if err := os.MkdirAll(filepath.Join(homeDir, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".claude", ".claude.json"), []byte(`{"oauthAccount":{"accountUuid":"stale-inside"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".claude.json"), []byte(`{"oauthAccount":{"accountUuid":"real-home"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := claudeConfigJSONPath(""), filepath.Join(homeDir, ".claude.json"); got != want {
+		t.Fatalf("claudeConfigJSONPath(\"\") with both files = %q, want %q", got, want)
+	}
+	if got := claudeAccountUUID(""); got != "real-home" {
+		t.Fatalf("claudeAccountUUID(\"\") = %q, want real-home", got)
+	}
+
 	// CLAUDE_CONFIG_DIR ending in ".claude" resolves .claude.json inside it
 	// (matching hook_snapshot.go), not in the parent directory.
 	parent := t.TempDir()
@@ -214,6 +235,13 @@ func TestClaudeCachePathAndCrossProfileIsolation(t *testing.T) {
 }
 
 func TestClaudeDriverCapturesRateLimitEvents(t *testing.T) {
+	obs1 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	obs2 := obs1.Add(4 * time.Hour)
+	curNow := obs1
+	origNow := claudeQuotaNow
+	claudeQuotaNow = func() time.Time { return curNow }
+	t.Cleanup(func() { claudeQuotaNow = origNow })
+
 	d, err := claudeDriver(agentJob{CLI: "claude", Model: "sonnet", Permission: "read"}, "hello", t.TempDir())
 	if err != nil {
 		t.Fatalf("claudeDriver: %v", err)
@@ -221,8 +249,10 @@ func TestClaudeDriverCapturesRateLimitEvents(t *testing.T) {
 	out := &logSink{}
 
 	// Real CLI stream-json emits one window per rate_limit_event with 0..1 utilization.
-	sevenLine := `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798304400,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.74,"resetsAt":1798304400}}},"session_id":"sess-headless-1"}`
-	fiveLine := `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798236000,"rateLimitType":"five_hour"},"session_id":"sess-headless-1"}`
+	sevenReset := obs1.Add(24 * time.Hour).Unix()
+	fiveReset := obs1.Add(2 * time.Hour).Unix() // expires before obs2 (+4h)
+	sevenLine := `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":` + jsonInt(sevenReset) + `,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.74,"resetsAt":` + jsonInt(sevenReset) + `}}},"session_id":"sess-headless-1"}`
+	fiveLine := `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":` + jsonInt(fiveReset) + `,"rateLimitType":"five_hour"},"session_id":"sess-headless-1"}`
 
 	d.line([]byte(sevenLine), out)
 	d.line([]byte(fiveLine), out)
@@ -230,13 +260,44 @@ func TestClaudeDriverCapturesRateLimitEvents(t *testing.T) {
 	if d.sessionID != "sess-headless-1" {
 		t.Fatalf("sessionID = %q, want sess-headless-1", d.sessionID)
 	}
-	f5, f7 := d.quota()
-	if f7 == nil || f7.Percent != 74.0 || f7.ResetsAt != 1798304400*1000 {
-		t.Fatalf("seven_day = %+v, want 74.0 @ %d", f7, 1798304400*1000)
+	rq := d.quota()
+	if rq.SevenDay == nil || rq.SevenDay.Percent != 74.0 || rq.SevenDay.ResetsAt != sevenReset*1000 || rq.SevenDayAt != obs1.UnixMilli() {
+		t.Fatalf("seven_day = %+v (at=%d), want 74.0 @ %d (at=%d)", rq.SevenDay, rq.SevenDayAt, sevenReset*1000, obs1.UnixMilli())
 	}
-	if f5 == nil || f5.Percent != 100.0 || f5.ResetsAt != 1798236000*1000 {
-		t.Fatalf("five_hour = %+v, want 100.0 (rejected) @ %d", f5, 1798236000*1000)
+	if rq.FiveHour == nil || rq.FiveHour.Percent != 100.0 || rq.FiveHour.ResetsAt != fiveReset*1000 || rq.FiveHourAt != obs1.UnixMilli() {
+		t.Fatalf("five_hour = %+v (at=%d), want 100.0 @ %d (at=%d)", rq.FiveHour, rq.FiveHourAt, fiveReset*1000, obs1.UnixMilli())
 	}
+
+	// Simulate a long job finishing 4 hours later: postClaudeRunnerQuota must
+	// preserve obs1 as "at" and drop the expired five_hour window.
+	curNow = obs2
+	var posted []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		posted = append(posted, body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}}
+	postClaudeRunnerQuota(context.Background(), c, t.TempDir(), d.sessionID, "claude-sonnet-5-6", rq)
+	if len(posted) != 1 {
+		t.Fatalf("posted = %d, want 1", len(posted))
+	}
+	if got := int64(posted[0]["at"].(float64)); got != obs1.UnixMilli() {
+		t.Fatalf("posted at = %d, want %d (observation time, not job exit time)", got, obs1.UnixMilli())
+	}
+	if _, hasFive := posted[0]["five_hour"]; hasFive {
+		t.Fatalf("expired five_hour window should have been dropped at job exit: %+v", posted[0])
+	}
+	if _, hasSeven := posted[0]["seven_day"]; !hasSeven {
+		t.Fatalf("active seven_day window missing: %+v", posted[0])
+	}
+}
+
+func jsonInt(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }
 
 func TestStatuslineSkipsIdleRepeatsAndSendsAccount(t *testing.T) {
@@ -332,6 +393,23 @@ func TestStatuslineSkipsIdleRepeatsAndSendsAccount(t *testing.T) {
 	runStatusline(t, c, payloadZero2)
 	if spawned != 5 {
 		t.Fatalf("zero-token quota change did not post: spawned=%d, want 5", spawned)
+	}
+
+	// Concurrent detached posts for distinct sessions must not lose entries.
+	concDir := t.TempDir()
+	var wg sync.WaitGroup
+	for _, sess := range []string{"conc-1", "conc-2", "conc-3", "conc-4"} {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			recordStatusPostedSig(concDir, statusPostedSig{Session: id, SevenPct: 10, SevenReset: 1798304400000})
+		}(sess)
+	}
+	wg.Wait()
+	for _, sess := range []string{"conc-1", "conc-2", "conc-3", "conc-4"} {
+		if got, ok := readStatusPostedSig(concDir, sess); !ok || got.Session != sess {
+			t.Fatalf("concurrent recordStatusPostedSig lost entry for %q: ok=%v got=%+v", sess, ok, got)
+		}
 	}
 }
 

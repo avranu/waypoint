@@ -2263,12 +2263,12 @@ func (e *helperEnv) claudeRunModelMetrics(parent context.Context, model, prompt,
 		e.noteSession(drv.sessionID)
 	}
 	if e.p != nil && e.p.c != nil && e.p.c.server() != "" && e.p.c.token() != "" && drv.quota != nil {
-		if f5, f7 := drv.quota(); f5 != nil || f7 != nil {
+		if rq := drv.quota(); !rq.empty() {
 			dir := claudeDir(e.p.opts.UsageDir)
 			sessID := drv.sessionID
 			cliClient := e.p.c
 			bg := context.WithoutCancel(parent)
-			go postClaudeRunnerQuota(bg, cliClient, dir, sessID, model, f5, f7)
+			go postClaudeRunnerQuota(bg, cliClient, dir, sessID, model, rq)
 		}
 	}
 	if ctx.Err() != nil {

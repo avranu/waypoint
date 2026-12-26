@@ -68,7 +68,7 @@ type cliDriver struct {
 	close       func()
 	servedModel func() string
 	modelUsage  func() map[string]map[string]any
-	quota       func() (fiveHour, sevenDay *core.QuotaWindow)
+	quota       func() claudeRunnerQuota
 }
 
 // setServedModel records the model that answered in a job's result. Only
@@ -362,9 +362,9 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 	}
 	if in.CLI == "claude" && p.c != nil && p.c.server() != "" && p.c.token() != "" {
 		dir := claudeDir(p.opts.UsageDir)
-		var f5, f7 *core.QuotaWindow
+		var rq claudeRunnerQuota
 		if drv.quota != nil {
-			f5, f7 = drv.quota()
+			rq = drv.quota()
 		}
 		model := in.Model
 		if drv.servedModel != nil {
@@ -380,10 +380,10 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		go func() {
 			qctx, qcancel := context.WithTimeout(bg, claudeRunnerQuotaTimeout)
 			defer qcancel()
-			if f5 != nil || f7 != nil {
-				postClaudeRunnerQuota(qctx, cliClient, dir, sessID, model, f5, f7)
+			if !rq.empty() {
+				postClaudeRunnerQuota(qctx, cliClient, dir, sessID, model, rq)
 			}
-			if f5 == nil || f7 == nil {
+			if rq.FiveHour == nil || rq.SevenDay == nil {
 				syncClaudeQuota(qctx, cliClient, dir, 0)
 			}
 		}()

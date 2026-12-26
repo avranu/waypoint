@@ -138,6 +138,14 @@ func (s *Service) usageQuota(ctx context.Context, sc *usageScope, days int) (*Us
 				continue
 			}
 			curIdx, cur := pickAccountCurrentLine(lines, now.UnixMilli())
+			// Match Machine to the selected account's latest observed sample
+			// rather than the newest sample across all accounts (WP-2683).
+			var matchedMachine string
+			hour := time.Hour.Milliseconds()
+			if err := s.db.R.QueryRowContext(ctx, `SELECT machine FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at = ? AND resets_at >= ? AND resets_at <= ? ORDER BY id DESC LIMIT 1`,
+				uid, pool, sp.span, cur.SeenAt, cur.Reset-hour, cur.Reset+hour).Scan(&matchedMachine); err == nil && matchedMachine != "" {
+				w.Machine = matchedMachine
+			}
 			first := curIdx
 			for first > 0 && lines[first-1].Reset > cur.Start-sp.lookback.Milliseconds() {
 				first--
