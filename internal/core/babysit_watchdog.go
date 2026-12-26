@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 )
 
 const (
@@ -109,11 +111,11 @@ func (s *Service) checkMissingCIRun(ctx context.Context, prID int64) {
 	}
 	defer unlock()
 	b, err := s.activeBabysit(ctx, s.db.R, prID)
-	if err != nil || b == nil || b.JobID != 0 || b.State != BabysitWatching || personsWait(b.Wait) {
+	if err != nil || b == nil || b.JobID != 0 || b.State != BabysitWatching {
 		return
 	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
-	if err != nil || !missingCIHead(pr) {
+	if err != nil || personsWait(pr, b.Wait) || !missingCIHead(pr) {
 		return
 	}
 	idle := s.now().Sub(b.WaitSince)
@@ -148,7 +150,7 @@ func (s *Service) checkMissingCIRun(ctx context.Context, prID int64) {
 	}
 	why := fmt.Sprintf("%s%s in %s (the forge may have dropped the push trigger; push a commit or reopen to start CI)", noCIRunWait, short(pr.HeadSHA), fmtMinutes(idle))
 	s.log.WarnContext(ctx, "babysit head has no CI run", "repo", pr.Repo, "number", pr.Number, "head", short(pr.HeadSHA), "idle", idle.Round(time.Minute))
-	s.setState(ctx, b, pr, BabysitNeedsPerson, why)
+	s.setNeedsPerson(ctx, b, pr, why, needsperson.ReasonCINoRun, needsperson.SiteWatchdogCheckMissingCIRun)
 	s.babysitTell(ctx, b, pr, "nocirun@"+pr.HeadSHA, fmt.Sprintf("%s#%d: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
 }
 
@@ -193,7 +195,7 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 	idle := s.now().Sub(b.WaitSince)
 	s.noticeRest(ctx, b, pr, idle)
 	if b.State == BabysitWatching {
-		return (watchingStaleChecks(b.Wait) || (missingCIHead(pr) && !personsWait(b.Wait))) && idle >= babysitChecksStale
+		return (watchingStaleChecks(b.Wait) || (missingCIHead(pr) && !personsWait(pr, b.Wait))) && idle >= babysitChecksStale
 	}
 	if b.State == BabysitNeedsPerson && (strings.HasPrefix(b.Wait, noCIRunWait) || isFullRunReason(b.Wait) || strings.HasPrefix(b.Wait, cancelledChecksWait)) {
 		return idle >= babysitChecksStale
@@ -282,7 +284,7 @@ func (s *Service) noticeRest(ctx context.Context, b *Babysit, pr *PullRequest, i
 		if detail, moving = s.handoffStall(ctx, pr, b.Wait); moving {
 			return
 		}
-	case b.State != BabysitWatching || personsWait(b.Wait) || idle < babysitRestNotice:
+	case b.State != BabysitWatching || personsWait(pr, b.Wait) || idle < babysitRestNotice:
 		return
 	}
 	link := "/agents?tab=pulls&pr=" + strconv.FormatInt(pr.ID, 10)
@@ -302,9 +304,15 @@ func (s *Service) noticeRest(ctx context.Context, b *Babysit, pr *PullRequest, i
 }
 
 // personsWait: a wait a person owns or was already asked about.
-func personsWait(wait string) bool {
-	return strings.HasPrefix(wait, parkWait) || strings.HasPrefix(wait, "review gate: ") || strings.HasSuffix(wait, " asked for changes") ||
-		strings.Contains(wait, personCommentsWait) || strings.HasPrefix(wait, "waiting for a person") || isInvalidJobWait(wait)
+// A pending review gate waits on an automated review rather than a person,
+// matching isPersonalReason (WP-2841).
+func personsWait(pr *PullRequest, wait string) bool {
+	return strings.HasPrefix(wait, parkWait) ||
+		(strings.HasPrefix(wait, "review gate: ") && (pr == nil || pr.GateState != GatePending)) ||
+		strings.HasSuffix(wait, " asked for changes") ||
+		strings.Contains(wait, personCommentsWait) ||
+		strings.HasPrefix(wait, "waiting for a person") ||
+		isInvalidJobWait(wait)
 }
 
 // handoffStall says why a protected-file handoff's task isn't moving the pull

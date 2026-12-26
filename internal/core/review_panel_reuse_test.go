@@ -67,6 +67,13 @@ func TestPanelProblemsText(t *testing.T) {
 	if text, n := panelProblemsText(nil, 9); n != 0 || text != "" {
 		t.Errorf("nothing confirmed said %q", text)
 	}
+	samePath := []AuditHelperRun{{Check: "goals", State: "done", Leads: []PanelLead{
+		{ID: "goals.1", Title: "check's", Severity: "low", Path: "a.go", Line: 14, Problem: "check problem", Confirmed: true, ReadTitle: "Read title", ReadPath: "a.go", ReadLine: 0, ReadSeverity: "high", ReadProblem: "read problem", Evidence: "a.go:14"},
+		{ID: "goals.2", Title: "check2", Severity: "low", Path: "c.go", Line: 7, Problem: "p2", Confirmed: true, ReadTitle: "Read title 2", ReadSeverity: "medium", ReadProblem: "rp2", Evidence: "c.go:7"},
+	}}}
+	if text, n := panelProblemsText(samePath, 9); n != 2 || !strings.Contains(text, "[goals] Read title (a.go:14, high):") || !strings.Contains(text, "[goals] Read title 2 (c.go:7, medium):") {
+		t.Errorf("same-path/omitted-path fallback: n=%d text=%q", n, text)
+	}
 
 	fx := newHelperFixture(t)
 	id := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:5:sonnet', 'running')`)

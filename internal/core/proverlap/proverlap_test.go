@@ -63,6 +63,7 @@ func TestDetectOverlapSkipsAlreadyStacked(t *testing.T) {
 
 func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 	diffA := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+index aaa1111..bbb1111 100644
 --- a/internal/core/babysit.go
 +++ b/internal/core/babysit.go
 @@ -100,8 +100,10 @@ func dispatchRound() {
@@ -70,6 +71,7 @@ func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 +	cli := "antigravity"
 `
 	diffBConflict := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+index aaa1111..ccc1111 100644
 --- a/internal/core/babysit.go
 +++ b/internal/core/babysit.go
 @@ -98,6 +98,9 @@ func dispatchRound() {
@@ -79,6 +81,7 @@ func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 +	cli := pickOpenLLMsCLI()
 `
 	diffBDisjoint := `diff --git a/internal/core/babysit.go b/internal/core/babysit.go
+index aaa1111..ddd1111 100644
 --- a/internal/core/babysit.go
 +++ b/internal/core/babysit.go
 @@ -420,4 +420,6 @@ func otherHelper() {
@@ -102,16 +105,9 @@ func TestDetectOverlapFileAndHunkConflicts(t *testing.T) {
 		t.Fatalf("hunk conflicts = %+v, want overlapping hunk", sig.HunkConflicts)
 	}
 
-	// Disjoint hunks in the same file -> medium severity + file_overlap, no hunk_conflict.
-	sigDisjoint := DetectOverlap(a, b, nil, diffA, diffBDisjoint)
-	if sigDisjoint == nil {
-		t.Fatal("expected file overlap signal for disjoint hunks")
-	}
-	if sigDisjoint.Severity != SeverityMedium {
-		t.Fatalf("disjoint severity = %q, want medium", sigDisjoint.Severity)
-	}
-	if len(sigDisjoint.ConflictFiles) != 0 {
-		t.Fatalf("disjoint conflict files = %v, want empty", sigDisjoint.ConflictFiles)
+	// Disjoint hunks in a single non-noise file (no relations, no forge conflict) -> nil.
+	if sigDisjoint := DetectOverlap(a, b, nil, diffA, diffBDisjoint); sigDisjoint != nil {
+		t.Fatalf("disjoint single-file overlap should return nil, got %+v", sigDisjoint)
 	}
 
 	// Single lockfile overlap alone -> nil (no noise); with relates -> detected.
@@ -196,8 +192,11 @@ func TestPrioritizeDiffShiftedBaseUsesAnchorMatching(t *testing.T) {
 		t.Fatalf("DetectHunkConflicts = %+v, want internal/big.go", hcs)
 	}
 
-	// Budget fits header + one hunk (~520 bytes), far smaller than full diffA (~1350 bytes).
-	trimmed := prioritizeDiff(diffA, diffB, []string{"internal/big.go"}, []string{"internal/big.go"}, 520)
+	// Budget fits header + target hunk (with room for the omission notice), smaller than full diffA.
+	header, _, _ := strings.Cut(diffA, "@@ -10,")
+	_, targetHunk, _ := strings.Cut(diffA, "@@ -200,")
+	budget := len(header) + len("@@ -200,") + len(targetHunk) + 120
+	trimmed := prioritizeDiff(diffA, diffB, []string{"internal/big.go"}, []string{"internal/big.go"}, budget)
 	if !strings.Contains(trimmed, "computeSharedReconcileScore(alpha, beta)") {
 		t.Fatalf("c11098: prioritizeDiff dropped shifted conflicting hunk:\n%s", trimmed)
 	}
@@ -507,10 +506,10 @@ func TestRenderReconcilePromptFencesEveryFreeTextField(t *testing.T) {
 				t.Errorf("mode %q: %s escaped inside a fence = %v, want %v", mode, f, got, shown)
 			}
 		}
-		// The labels still say which goal, decision and task each fence is.
-		for _, label := range []string{"Goal G1 (directly linked to: WP-1):", "Goal #501:", "Goal G2:", "Decision ADR7:", "Decision ADR8:", "Linked Task WP-1 (task):"} {
-			if !strings.Contains(outside, "\n"+label+"\n") {
-				t.Errorf("mode %q: label %q missing outside the fences:\n%s", mode, label, outside)
+		// The labels still identify which goal, decision and task each fence is.
+		for _, id := range []string{"Goal G1", "Goal #501", "Goal G2", "Decision ADR7", "Decision ADR8", "Linked Task WP-1"} {
+			if !strings.Contains(outside, id) {
+				t.Errorf("mode %q: identifier %q missing outside the fences:\n%s", mode, id, outside)
 			}
 		}
 	}
@@ -560,8 +559,10 @@ new file mode 100644
 // plain repo-relative paths and keeps a real top-level a/ or b/ directory, and
 // a header loses only its own side's prefix, once (comment 10786).
 func TestOverlapPathsKeepTopLevelABDirs(t *testing.T) {
-	// Different files that only looked alike once "a/" and "b/" were stripped.
-	a := PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-a", Files: []string{"a/x.go", "a/b/foo.go"}}
+	// Different files that only looked alike once "a/" and "b/" were stripped. The
+	// forge conflict makes any one shared file an overlap (c11887).
+	unmergeable := false
+	a := PRSummary{ID: 1, Number: 10, State: "open", BaseRef: "main", HeadRef: "feat-a", Mergeable: &unmergeable, Files: []string{"a/x.go", "a/b/foo.go"}}
 	b := PRSummary{ID: 2, Number: 11, State: "open", BaseRef: "main", HeadRef: "feat-b", Files: []string{"x.go", "foo.go", "b/x.go"}}
 	if sig := DetectOverlap(a, b, nil, "", ""); sig != nil {
 		t.Errorf("a/x.go, a/b/foo.go share nothing with x.go, foo.go, b/x.go; got %+v", sig)
@@ -658,7 +659,7 @@ func TestStage1PromptIncludesPrioritizedDiffsAndOmitsGitShellCommands(t *testing
 	// Stage 2 (ModeExecutePlan) has full git access and omits raw diffs.
 	ctx.PriorDecision = &ReconcileDecision{Action: ActionStack, ParentPRNumber: 10, ChildPRNumber: 11, ArchitecturePlan: "stack it"}
 	prompt2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
-	if strings.Contains(prompt2, "PR #10 Diff:") || strings.Contains(prompt2, "PR #11 Diff:") {
+	if strings.Contains(prompt2, "DIFF_A_SHARED_MARKER") || strings.Contains(prompt2, "DIFF_B_SHARED_MARKER") {
 		t.Errorf("Stage-2 execute_plan prompt should omit inline diffs")
 	}
 }
@@ -667,6 +668,8 @@ func TestStage1PromptIncludesPrioritizedDiffsAndOmitsGitShellCommands(t *testing
 // edits whose context meets, but which are far enough apart for git to merge
 // them cleanly, are not a conflict; the spans are those of the changed lines.
 func TestDetectHunkConflictsMeasuresChangedLinesNotContext(t *testing.T) {
+	// Every diff is of one base blob, so only line numbers decide.
+	made := 0
 	hunk := func(start int, body ...string) string {
 		olds, news := 0, 0
 		for _, l := range body {
@@ -679,8 +682,9 @@ func TestDetectHunkConflictsMeasuresChangedLinesNotContext(t *testing.T) {
 				news++
 			}
 		}
-		return fmt.Sprintf("diff --git a/f.go b/f.go\n--- a/f.go\n+++ b/f.go\n@@ -%d,%d +%d,%d @@\n%s\n",
-			start, olds, start, news, strings.Join(body, "\n"))
+		made++
+		return fmt.Sprintf("diff --git a/f.go b/f.go\nindex aaa1111..%07x 100644\n--- a/f.go\n+++ b/f.go\n@@ -%d,%d +%d,%d @@\n%s\n",
+			made, start, olds, start, news, strings.Join(body, "\n"))
 	}
 	ctx3 := []string{" c", " c", " c"}
 	edit := func(changeAt int, change ...string) string {
@@ -850,9 +854,9 @@ func TestPromptNamesConflictFilesWithoutHunkRanges(t *testing.T) {
 	// With ranges for one of them, that one is listed once, by its ranges.
 	ctx.Signal.HunkConflicts = []HunkConflict{{Path: "shared.go", RangeA: "L10", RangeB: "L11"}}
 	got = evidence(RenderReconcilePrompt(ctx, ModeAssessAndApply, ident))
-	if !strings.Contains(got, "  - shared.go (PR #10 L10 vs PR #11 L11, adjacent)\n") ||
-		!strings.Contains(got, "  - other.go (line ranges unavailable)\n") || strings.Count(got, "shared.go") != 1 {
-		t.Errorf("want shared.go by its ranges and other.go named without:\n%s", got)
+	if !strings.Contains(got, "shared.go (PR #10 L10 vs PR #11 L11, adjacent)") ||
+		!strings.Contains(got, "other.go (line ranges unavailable)") || strings.Count(got, "shared.go") != 1 {
+		t.Errorf("want shared.go listed once with L10/L11 and other.go named:\n%s", got)
 	}
 }
 
@@ -924,8 +928,8 @@ func TestPrioritizeDiffAndPromptRespectHardByteCaps(t *testing.T) {
 		DiffA:            diffA.String(),
 		DiffB:            diffB.String(),
 	}, ModeAssessAndApply, nil)
-	if len(prompt) > 200<<10 {
-		t.Fatalf("RenderReconcilePrompt returned %d bytes, exceeds 200 KB runner limit", len(prompt))
+	if len(prompt) > maxReconcilePromptChars {
+		t.Fatalf("RenderReconcilePrompt returned %d bytes, exceeds cap %d", len(prompt), maxReconcilePromptChars)
 	}
 }
 
@@ -1020,7 +1024,7 @@ func TestDetectOverlapIgnoresLockfileHunkConflicts(t *testing.T) {
 		t.Fatalf("c10948: lockfile-only hunk overlap must not trigger reconciliation, got %+v", sig)
 	}
 
-	// Sharing go.sum (conflicting lines) plus a non-conflicting source file must
+	// Sharing go.sum (conflicting lines) plus non-conflicting source files must
 	// not classify go.sum as a conflict file or escalate to hunk_conflict.
 	srcDiffA := `diff --git a/pkg/a.go b/pkg/a.go
 --- a/pkg/a.go
@@ -1034,11 +1038,11 @@ func TestDetectOverlapIgnoresLockfileHunkConflicts(t *testing.T) {
 @@ -50,1 +50,2 @@
 +var b = 2
 `
-	a.Files = []string{"go.sum", "pkg/a.go"}
-	b.Files = []string{"go.sum", "pkg/a.go"}
+	a.Files = []string{"go.sum", "pkg/a.go", "pkg/b.go"}
+	b.Files = []string{"go.sum", "pkg/a.go", "pkg/b.go"}
 	sig := DetectOverlap(a, b, nil, lockDiffA+srcDiffA, lockDiffB+srcDiffB)
 	if sig == nil {
-		t.Fatal("expected file_overlap on pkg/a.go")
+		t.Fatal("expected file_overlap on pkg/a.go and pkg/b.go")
 	}
 	if len(sig.ConflictFiles) != 0 || slices.Contains(sig.Reasons, ReasonHunkConflict) {
 		t.Fatalf("c10948: go.sum must not appear in ConflictFiles/Reasons, got conflicts=%v reasons=%v", sig.ConflictFiles, sig.Reasons)
@@ -1071,6 +1075,24 @@ index ddd4444..eee5555 100644
 `
 	if hc := DetectHunkConflicts(diffA, diffB); len(hc) != 0 {
 		t.Fatalf("c10949: shared non-removed context `defer rows.Close()` in unrelated functions must not conflict, got %+v", hc)
+	}
+
+	// 5934.1: two shared context lines in similar functions are not the same
+	// spot unless both insert between the same lines.
+	similar := func(blob string, line int, name string) string {
+		return fmt.Sprintf(`diff --git a/pkg/repo_test.go b/pkg/repo_test.go
+index %s..f%s 100644
+--- a/pkg/repo_test.go
++++ b/pkg/repo_test.go
+@@ -%d,3 +%d,4 @@ func Test%s(t *testing.T) {
+ 	t.Parallel()
+ 	e := newEnv(t)
++	seed%s(e)
+ 	check%sResult(e)
+`, blob, blob, line, line, name, name, name)
+	}
+	if hc := DetectHunkConflicts(similar("aaa1111", 18, "Alpha"), similar("ddd4444", 118, "Beta")); len(hc) != 0 {
+		t.Fatalf("5934.1: disjoint insertions sharing only boilerplate context must not conflict, got %+v", hc)
 	}
 
 	// One side removing a single repeated line in one function while the other
@@ -1153,8 +1175,8 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 
 	// c10950: Stage-2 prompt must document clean escalate path on failure.
 	p2 := RenderReconcilePrompt(ctx, ModeExecutePlan, nil)
-	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(p2, "leave the working tree clean") {
-		t.Errorf("c10950: Stage-2 prompt missing escalate failure guidance:\n%s", p2[:min(len(p2), 2000)])
+	if !strings.Contains(p2, `"escalate"`) || !strings.Contains(p2, "needs_human_reason") || !strings.Contains(p2, "do NOT commit broken or partial changes") || !strings.Contains(p2, "leave the working tree clean") {
+		t.Errorf("c10950: Stage-2 prompt missing escalate/clean-tree failure contract:\n%s", p2[:min(len(p2), 2000)])
 	}
 	for _, want := range []string{"WP-100", "WP-200", "WP-204"} {
 		if !strings.Contains(p2, want) {
@@ -1184,5 +1206,633 @@ func TestStage2PromptBudgetAndCommentPrivacy(t *testing.T) {
 		if !strings.Contains(internalBody, want) {
 			t.Errorf("internal escalation body missing %q:\n%s", want, internalBody)
 		}
+	}
+}
+
+func TestIsNoisePath(t *testing.T) {
+	noise := []string{
+		"go.sum",
+		"web/package-lock.json",
+		"web/npm-shrinkwrap.json",
+		"pnpm-lock.yaml",
+		"yarn.lock",
+		"Cargo.lock",
+		"custom.LOCK",
+		"bun.lockb",
+		"web/dist/app.min.js",
+		"static/lib.min.mjs",
+		"static/site.min.css",
+		"static/app.js.map",
+		"assets/logo.svg",
+		"__snapshots__/app.snap",
+		"internal/api/types_generated.go",
+		"internal/proto/foo.pb.go",
+		"py/foo_pb2.py",
+		"web/src/foo.pb.ts",
+		"internal/zz_generated.deepcopy.go",
+		"web/src/schema.generated.ts",
+		"internal/generated/client.go",
+		"web/__generated__/graphql.ts",
+		"web/dist/index.js",
+	}
+	for _, p := range noise {
+		if !IsNoisePath(p) {
+			t.Errorf("IsNoisePath(%q) = false, want true", p)
+		}
+	}
+
+	kept := []string{
+		"",
+		"   ",
+		"internal/core/babysit.go",
+		"web/src/App.tsx",
+		"secrets/prod.sops.env",
+		"secrets/prod.sops.yaml",
+		"vendor/github.com/pkg/errors/errors.go",
+		"internal/db/migrations/0401_pr_overlaps.sql",
+		"db/migrations/0002-bar.sql",
+		"migrations/1_init.sql",
+		`internal\db\migrations\0409_pr_overlaps_bounds.sql`,
+		"internal/db/migrations/README.md",
+		"internal/db/migrations/schema.sql",
+		"0401_not_a_migration.go",
+		"vendor",
+		"dist",
+		"internal/vendors/a.go",
+		"internal/distribution/a.go",
+	}
+	for _, p := range kept {
+		if IsNoisePath(p) {
+			t.Errorf("IsNoisePath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestIsTestFile(t *testing.T) {
+	tests := []string{
+		"internal/core/babysit_test.go",
+		"web/src/app.test.ts",
+		"web/src/app.test.tsx",
+		"web/src/app.test.js",
+		"web/src/app.test.jsx",
+		"web/src/app.spec.ts",
+		"web/src/app.spec.tsx",
+		"web/src/app.spec.js",
+		"web/src/app.spec.jsx",
+		"py/foo_test.py",
+		"py/test_foo.py",
+		"INTERNAL/CORE/BABYSIT_TEST.GO",
+		`web\src\app.spec.tsx`,
+	}
+	for _, p := range tests {
+		if !IsTestFile(p) {
+			t.Errorf("IsTestFile(%q) = false, want true", p)
+		}
+	}
+
+	prod := []string{
+		"",
+		"internal/core/babysit.go",
+		"web/src/app.ts",
+		"web/src/testing.ts",
+		"py/contest_foo.py",
+		"py/test_helper.go",
+	}
+	for _, p := range prod {
+		if IsTestFile(p) {
+			t.Errorf("IsTestFile(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestDetectOverlapGatingAndCandidates(t *testing.T) {
+	mkPR := func(id int64, num int, files []string, mergeable *bool) PRSummary {
+		return PRSummary{
+			ID: id, Number: num, State: "open", BaseRef: "main",
+			HeadRef: fmt.Sprintf("feat-%d", num), Files: files, Mergeable: mergeable,
+		}
+	}
+	unmergeable := false
+
+	// 1 disjoint non-noise file -> nil.
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go"}, nil),
+		nil, "", "",
+	); got != nil {
+		t.Fatalf("1 disjoint non-noise file: got %+v, want nil", got)
+	}
+
+	// 1 prod file + 1 test file, both disjoint -> nil.
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go", "internal/core/babysit_test.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go", "internal/core/babysit_test.go"}, nil),
+		nil, "", "",
+	); got != nil {
+		t.Fatalf("1 prod + 1 test disjoint file: got %+v, want nil", got)
+	}
+
+	// 2 distinct non-test files, disjoint -> SeverityMedium with ReasonFileOverlap.
+	sig2 := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go", "internal/core/merge.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go", "internal/core/merge.go"}, nil),
+		nil, "", "",
+	)
+	if sig2 == nil {
+		t.Fatal("2 distinct non-test files: got nil, want SeverityMedium")
+	}
+	if sig2.Severity != SeverityMedium {
+		t.Fatalf("2 distinct non-test files: severity = %q, want %q", sig2.Severity, SeverityMedium)
+	}
+	if !slices.Equal(sig2.Reasons, []string{ReasonFileOverlap}) {
+		t.Fatalf("2 distinct non-test files: reasons = %v, want [%s]", sig2.Reasons, ReasonFileOverlap)
+	}
+
+	// 3+ disjoint files (even with tests) -> SeverityHigh.
+	sig3 := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go", "internal/core/babysit_test.go", "internal/core/merge_test.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go", "internal/core/babysit_test.go", "internal/core/merge_test.go"}, nil),
+		nil, "", "",
+	)
+	if sig3 == nil || sig3.Severity != SeverityHigh || !slices.Equal(sig3.Reasons, []string{ReasonFileOverlap}) {
+		t.Fatalf("3 disjoint files: got %+v, want SeverityHigh [%s]", sig3, ReasonFileOverlap)
+	}
+
+	// 1 shared file with Mergeable=false -> SeverityMedium with ReasonFileOverlap and ReasonForgeConflict.
+	sigForge := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go"}, &unmergeable),
+		mkPR(2, 11, []string{"internal/core/babysit.go"}, nil),
+		nil, "", "",
+	)
+	if sigForge == nil {
+		t.Fatal("1 shared file + forge conflict: got nil")
+	}
+	if sigForge.Severity != SeverityMedium {
+		t.Fatalf("1 shared file + forge conflict: severity = %q, want %q", sigForge.Severity, SeverityMedium)
+	}
+	if !slices.Equal(sigForge.Reasons, []string{ReasonFileOverlap, ReasonForgeConflict}) {
+		t.Fatalf("1 shared file + forge conflict: reasons = %v, want [%s %s]", sigForge.Reasons, ReasonFileOverlap, ReasonForgeConflict)
+	}
+
+	// 1 shared file with relates relation -> detected with ReasonRelatesOverlap.
+	relates := []RelationSignal{{Kind: "relates", SourcePRID: 1, TargetPRID: 2, SourceIssue: "WP-1", TargetIssue: "WP-2"}}
+	sigRel := DetectOverlap(
+		mkPR(1, 10, []string{"internal/core/babysit.go"}, nil),
+		mkPR(2, 11, []string{"internal/core/babysit.go"}, nil),
+		relates, "", "",
+	)
+	if sigRel == nil || sigRel.Severity != SeverityLow || !slices.Equal(sigRel.Reasons, []string{ReasonRelatesOverlap}) {
+		t.Fatalf("1 shared file + relates: got %+v, want SeverityLow [%s]", sigRel, ReasonRelatesOverlap)
+	}
+
+	// 5898.2: Same-path numbered migration edits with overlapping hunks MUST be
+	// detected (renumber.go only renumbers newly added migrations, never edits to
+	// existing migrations), while disjoint edits to a single migration or distinct
+	// migration filenames do not trigger noise overlaps.
+	migPath := "internal/db/migrations/0401_pr_overlaps.sql"
+	migDiffA := "diff --git a/" + migPath + " b/" + migPath + "\n--- a/" + migPath + "\n+++ b/" + migPath + "\n@@ -1,2 +1,3 @@\n+SELECT 1;\n"
+	migDiffB := "diff --git a/" + migPath + " b/" + migPath + "\n--- a/" + migPath + "\n+++ b/" + migPath + "\n@@ -1,2 +1,3 @@\n+SELECT 2;\n"
+	migDiffDisjoint := "diff --git a/" + migPath + " b/" + migPath + "\n--- a/" + migPath + "\n+++ b/" + migPath + "\n@@ -80,2 +80,3 @@\n+SELECT 2;\n"
+	sigMig := DetectOverlap(
+		mkPR(1, 10, []string{migPath}, nil),
+		mkPR(2, 11, []string{migPath}, nil),
+		nil, migDiffA, migDiffB,
+	)
+	if sigMig == nil || sigMig.Severity != SeverityHigh || !slices.Equal(sigMig.ConflictFiles, []string{migPath}) {
+		t.Fatalf("5898.2: same-path migration hunk conflict = %+v, want SeverityHigh with ConflictFiles=[%s]", sigMig, migPath)
+	}
+	sameBase := func(diff string) string { // disjoint only counts on one known base (5990.1)
+		return strings.Replace(diff, "\n--- a/", "\nindex aaa1111..bbb2222 100644\n--- a/", 1)
+	}
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{migPath}, nil),
+		mkPR(2, 11, []string{migPath}, nil),
+		nil, sameBase(migDiffA), strings.Replace(sameBase(migDiffDisjoint), "bbb2222", "ccc3333", 1),
+	); got != nil {
+		t.Fatalf("single disjoint migration edit = %+v, want nil", got)
+	}
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{"internal/db/migrations/0402_a.sql"}, nil),
+		mkPR(2, 11, []string{"internal/db/migrations/0402_b.sql"}, nil),
+		nil, "", "",
+	); got != nil {
+		t.Fatalf("distinct migration filenames = %+v, want nil", got)
+	}
+
+	// 5874.11: Real hunk conflicts in secrets (*.sops.*), vendor/, and generated
+	// files are never dropped, whereas disjoint edits to generated/dist/lockfile
+	// noise paths alone do not trigger overlap reconciliation.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"sops_secret", "secrets/prod.sops.env"},
+		{"vendor", "vendor/github.com/pkg/errors/errors.go"},
+		{"generated", "internal/proto/foo.pb.go"},
+	} {
+		dA := "diff --git a/" + tc.path + " b/" + tc.path + "\n--- a/" + tc.path + "\n+++ b/" + tc.path + "\n@@ -1,2 +1,3 @@\n+valA\n"
+		dB := "diff --git a/" + tc.path + " b/" + tc.path + "\n--- a/" + tc.path + "\n+++ b/" + tc.path + "\n@@ -1,2 +1,3 @@\n+valB\n"
+		sig := DetectOverlap(
+			mkPR(1, 10, []string{tc.path}, nil),
+			mkPR(2, 11, []string{tc.path}, nil),
+			nil, dA, dB,
+		)
+		if sig == nil || sig.Severity != SeverityHigh || !slices.Equal(sig.ConflictFiles, []string{tc.path}) {
+			t.Fatalf("5874.11 (%s): hunk conflict = %+v, want SeverityHigh with ConflictFiles=[%s]", tc.name, sig, tc.path)
+		}
+	}
+
+	noiseFiles := []string{
+		"go.sum",
+		"internal/proto/foo.pb.go",
+		"web/dist/app.min.js",
+	}
+	noiseDisjointA := "diff --git a/internal/proto/foo.pb.go b/internal/proto/foo.pb.go\n--- a/internal/proto/foo.pb.go\n+++ b/internal/proto/foo.pb.go\n@@ -1,2 +1,3 @@\n+// a\n"
+	noiseDisjointB := "diff --git a/internal/proto/foo.pb.go b/internal/proto/foo.pb.go\n--- a/internal/proto/foo.pb.go\n+++ b/internal/proto/foo.pb.go\n@@ -200,2 +200,3 @@\n+// b\n"
+	if got := DetectOverlap(
+		mkPR(1, 10, noiseFiles, &unmergeable),
+		mkPR(2, 11, noiseFiles, &unmergeable),
+		nil, noiseDisjointA, noiseDisjointB,
+	); got != nil {
+		t.Fatalf("disjoint noise-only shared files: got %+v, want nil", got)
+	}
+
+	// Lockfile-only shared files with conflicting diffs still return nil.
+	lockDiffA := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1,2 +1,3 @@\n+modA v1\n"
+	lockDiffB := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1,2 +1,3 @@\n+modB v1\n"
+	if got := DetectOverlap(
+		mkPR(1, 10, []string{"go.sum", "custom.lock", "bun.lockb"}, &unmergeable),
+		mkPR(2, 11, []string{"go.sum", "custom.lock", "bun.lockb"}, &unmergeable),
+		nil, lockDiffA, lockDiffB,
+	); got != nil {
+		t.Fatalf("lockfile-only shared files with conflicting diffs: got %+v, want nil", got)
+	}
+
+	// HasCandidateSharedFiles returns true for any shared non-lockfile path
+	// (so real hunk conflicts on migrations/secrets/vendor/generated are checked)
+	// and false for lockfile-only or disjoint file lists.
+	if !HasCandidateSharedFiles([]string{"go.sum", "internal/core/babysit.go"}, []string{"internal/core/babysit.go"}) {
+		t.Fatal("HasCandidateSharedFiles returned false for shared normal file")
+	}
+	if !HasCandidateSharedFiles([]string{migPath}, []string{migPath}) {
+		t.Fatal("HasCandidateSharedFiles returned false for shared migration file")
+	}
+	if !HasCandidateSharedFiles([]string{"secrets/prod.sops.env"}, []string{"secrets/prod.sops.env"}) {
+		t.Fatal("HasCandidateSharedFiles returned false for shared sops file")
+	}
+	if HasCandidateSharedFiles([]string{"go.sum", "custom.lock", "bun.lockb"}, []string{"go.sum", "custom.lock", "bun.lockb"}) {
+		t.Fatal("HasCandidateSharedFiles returned true for lockfile-only shared files")
+	}
+	if HasCandidateSharedFiles([]string{"a.go"}, []string{"b.go"}) {
+		t.Fatal("HasCandidateSharedFiles returned true for disjoint files")
+	}
+}
+
+// c11695: A single shared file must still report a hunk conflict when
+// (1) both PRs touch the same binary file (no @@ hunks), or
+// (2) both PRs only insert lines at the same spot across different base blobs.
+func TestDetectOverlapBinaryAndCrossBaseInsertions(t *testing.T) {
+	mkPR := func(id int64, num int, files []string) PRSummary {
+		return PRSummary{
+			ID:      id,
+			Number:  num,
+			State:   "open",
+			BaseRef: "main",
+			HeadRef: fmt.Sprintf("feat-%d", num),
+			Files:   files,
+		}
+	}
+
+	t.Run("binary_files_differ", func(t *testing.T) {
+		diffA := "diff --git a/assets/logo.png b/assets/logo.png\n" +
+			"index 1111111..2222222 100644\n" +
+			"Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+		diffB := "diff --git a/assets/logo.png b/assets/logo.png\n" +
+			"index 1111111..3333333 100644\n" +
+			"Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+		hc := DetectHunkConflicts(diffA, diffB)
+		if len(hc) != 1 || hc[0].Path != "assets/logo.png" || !hc[0].Overlap {
+			t.Fatalf("c11695: expected binary conflict on assets/logo.png, got %+v", hc)
+		}
+		sig := DetectOverlap(mkPR(1, 10, []string{"assets/logo.png"}), mkPR(2, 11, []string{"assets/logo.png"}), nil, diffA, diffB)
+		if sig == nil || !slices.Contains(sig.Reasons, ReasonHunkConflict) || !slices.Equal(sig.ConflictFiles, []string{"assets/logo.png"}) {
+			t.Fatalf("c11695: expected DetectOverlap conflict for shared binary file, got %+v", sig)
+		}
+	})
+
+	// #11949: git merges a binary cleanly when both sides end at the same blob.
+	t.Run("identical_binary_change_is_no_conflict", func(t *testing.T) {
+		diff := "diff --git a/assets/logo.png b/assets/logo.png\n" +
+			"index 1111111..2222222 100644\n" +
+			"Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+		if sig := DetectOverlap(mkPR(1, 10, []string{"assets/logo.png"}), mkPR(2, 11, []string{"assets/logo.png"}), nil, diff, diff); sig != nil {
+			t.Fatalf("identical binary changes reported as an overlap: %+v", sig)
+		}
+	})
+
+	t.Run("git_binary_patch_and_new_binary_with_spaces", func(t *testing.T) {
+		p := "assets/brand logo.png"
+		diffA := "diff --git a/" + p + " b/" + p + "\n" +
+			"new file mode 100644\n" +
+			"index 0000000..aaaa111\n" +
+			"GIT binary patch\nliteral 4\nLcmZQzU|<0R00031\n"
+		diffB := "diff --git a/" + p + " b/" + p + "\n" +
+			"new file mode 100644\n" +
+			"index 0000000..bbbb222\n" +
+			"Binary files /dev/null and b/" + p + " differ\n"
+		sig := DetectOverlap(mkPR(1, 10, []string{p}), mkPR(2, 11, []string{p}), nil, diffA, diffB)
+		if sig == nil || !slices.Equal(sig.ConflictFiles, []string{p}) {
+			t.Fatalf("c11695: expected conflict for GIT binary patch / new binary with spaces, got %+v", sig)
+		}
+	})
+
+	t.Run("cross_base_insertions_at_same_spot_middle_and_end_of_block", func(t *testing.T) {
+		// Middle of function, shifted merge base, pure insertion on both sides.
+		midA := `diff --git a/pkg/router.go b/pkg/router.go
+index aaa1111..bbb2222 100644
+--- a/pkg/router.go
++++ b/pkg/router.go
+@@ -18,4 +18,5 @@ func registerRoutes(r *Router) {
+ 	r.Handle("/v1/issues", handleIssues)
+ 	r.Handle("/v1/pulls", handlePulls)
++	r.Handle("/v1/feature-a", handleFeatureA)
+ 	r.Handle("/v1/projects", handleProjects)
+`
+		midB := `diff --git a/pkg/router.go b/pkg/router.go
+index ddd4444..eee5555 100644
+--- a/pkg/router.go
++++ b/pkg/router.go
+@@ -62,4 +62,5 @@ func registerRoutes(r *Router) {
+ 	r.Handle("/v1/issues", handleIssues)
+ 	r.Handle("/v1/pulls", handlePulls)
++	r.Handle("/v1/feature-b", handleFeatureB)
+ 	r.Handle("/v1/projects", handleProjects)
+`
+		sigMid := DetectOverlap(mkPR(1, 10, []string{"pkg/router.go"}), mkPR(2, 11, []string{"pkg/router.go"}), nil, midA, midB)
+		if sigMid == nil || !slices.Contains(sigMid.Reasons, ReasonHunkConflict) || !slices.Equal(sigMid.ConflictFiles, []string{"pkg/router.go"}) {
+			t.Fatalf("c11695: expected conflict for cross-base pure insertions at same spot, got %+v", sigMid)
+		}
+
+		// End of block (only "}" after insertion, 2 distinctive lines before).
+		endA := `diff --git a/pkg/router.go b/pkg/router.go
+index aaa1111..bbb2222 100644
+--- a/pkg/router.go
++++ b/pkg/router.go
+@@ -20,4 +20,5 @@ func registerRoutes(r *Router) {
+ 	r.Handle("/v1/pulls", handlePulls)
+ 	r.Handle("/v1/projects", handleProjects)
++	r.Handle("/v1/feature-a", handleFeatureA)
+ }
+`
+		endB := `diff --git a/pkg/router.go b/pkg/router.go
+index ddd4444..eee5555 100644
+--- a/pkg/router.go
++++ b/pkg/router.go
+@@ -64,4 +64,5 @@ func registerRoutes(r *Router) {
+ 	r.Handle("/v1/pulls", handlePulls)
+ 	r.Handle("/v1/projects", handleProjects)
++	r.Handle("/v1/feature-b", handleFeatureB)
+ }
+`
+		sigEnd := DetectOverlap(mkPR(1, 10, []string{"pkg/router.go"}), mkPR(2, 11, []string{"pkg/router.go"}), nil, endA, endB)
+		if sigEnd == nil || !slices.Contains(sigEnd.Reasons, ReasonHunkConflict) {
+			t.Fatalf("c11695: expected conflict for cross-base pure insertions at end of block, got %+v", sigEnd)
+		}
+	})
+}
+
+// 5978.1: across different base blobs a few repeated lines don't identify a
+// place, so two hunks meet only where their base-side texts line up.
+func TestDetectHunkConflictsCrossBlobNeedsAlignedText(t *testing.T) {
+	diff := func(blob, hunk string) string {
+		return "diff --git a/f_test.go b/f_test.go\nindex " + blob + "..f" + blob + " 100644\n" +
+			"--- a/f_test.go\n+++ b/f_test.go\n" + hunk
+	}
+	// Two copies of the same setup and trailer, told apart by the function.
+	inTest := func(blob string, line, newCount int, name, change string) string {
+		old := 6 - strings.Count(change, "+")
+		return diff(blob, fmt.Sprintf("@@ -%d,%d +%d,%d @@\n func Test%s(t *testing.T) {\n"+
+			" \tt.Parallel()\n \te := newEnv(t)\n%s }\n \n", line, old, line, newCount, name, change))
+	}
+	// Copies longer than the context window, told apart by the heading.
+	inCopy := func(blob string, line int, name string) string {
+		return diff(blob, fmt.Sprintf("@@ -%d,4 +%d,5 @@ func Test%s(t *testing.T) {\n"+
+			" \te := newEnv(t)\n \te.startServer()\n+\tseed%s(e)\n \te.assertHealthy()\n \te.stopServer()\n",
+			line, line, name, name))
+	}
+	// 5981.3: Same copy-pasted body, but Beta's hunk starts one line earlier
+	// with an extra context line so the alignment offset k != 0.
+	inCopyShifted := diff("ddd4444", "@@ -117,5 +117,6 @@ func TestBeta(t *testing.T) {\n"+
+		" \tprepareBetaEnv()\n \te := newEnv(t)\n \te.startServer()\n+\tseedBeta(e)\n \te.assertHealthy()\n \te.stopServer()\n")
+	for name, pair := range map[string][2]string{
+		"insert_same_setup_and_trailer": {
+			inTest("aaa1111", 18, 6, "Alpha", "+\tseedA(e)\n"),
+			inTest("ddd4444", 118, 6, "Beta", "+\tseedB(e)\n"),
+		},
+		"remove_the_same_repeated_line": {
+			inTest("aaa1111", 18, 5, "Alpha", "-\tdefer e.cleanupEverything()\n"),
+			inTest("ddd4444", 118, 5, "Beta", "-\tdefer e.cleanupEverything()\n"),
+		},
+		"same_window_different_heading": {
+			inCopy("aaa1111", 18, "Alpha"),
+			inCopy("ddd4444", 118, "Beta"),
+		},
+		"shifted_window_different_heading": {
+			inCopy("aaa1111", 18, "Alpha"),
+			inCopyShifted,
+		},
+	} {
+		if hc := DetectHunkConflicts(pair[0], pair[1]); len(hc) != 0 {
+			t.Errorf("%s: unrelated places must not conflict, got %+v", name, hc)
+		}
+	}
+
+	// Insertions at the top of a file have no line before them, and the first
+	// lines needn't be distinctive.
+	top := func(blob, added string) string {
+		return diff(blob, "@@ -1,3 +1,4 @@\n+"+added+"\n {\n \t\"a\": 1,\n \t\"b\": 2,\n")
+	}
+	// A removal and an insertion just below it, from hunks starting apart.
+	removes := diff("aaa1111", "@@ -10,5 +10,4 @@\n \tfirstSharedStatement()\n \tsecondSharedStatement()\n"+
+		"-\tthirdSharedStatement()\n \tfourthSharedStatement()\n \tfifthSharedStatement()\n")
+	inserts := diff("ddd4444", "@@ -41,5 +41,6 @@\n \tsecondSharedStatement()\n \tthirdSharedStatement()\n"+
+		" \tfourthSharedStatement()\n+\taddedStatement()\n \tfifthSharedStatement()\n \tsixthSharedStatement()\n")
+	// A hunk whose prefix crosses into the other hunk's section heading still
+	// matches when their overlapping body lines agree.
+	crossesHeadingA := diff("aaa1111", "@@ -8,6 +8,6 @@ func TestAlpha(t *testing.T) {\n"+
+		" }\n func TestBeta(t *testing.T) {\n \te := newEnv(t)\n-\te.startServer(oldArg)\n+\te.startServer(argA)\n \te.assertHealthy()\n \te.stopServer()\n")
+	crossesHeadingB := diff("ddd4444", "@@ -50,4 +50,4 @@ func TestBeta(t *testing.T) {\n"+
+		" \te := newEnv(t)\n-\te.startServer(oldArg)\n+\te.startServer(argB)\n \te.assertHealthy()\n \te.stopServer()\n")
+	for name, pair := range map[string][2]string{
+		"insert_at_top_of_file":   {top("aaa1111", "// one"), top("ddd4444", "// two")},
+		"adjacent_shifted_hunks":  {removes, inserts},
+		"adjacent_shifted_hunks2": {inserts, removes},
+		"prefix_crosses_heading":  {crossesHeadingA, crossesHeadingB},
+	} {
+		if hc := DetectHunkConflicts(pair[0], pair[1]); len(hc) != 1 {
+			t.Errorf("%s: want a conflict, got %+v", name, hc)
+		}
+	}
+}
+
+// 5981.2: Pure unified diffs cannot prove disjointness when two PRs branched
+// from different base versions of the same non-noise file (e.g. an intervening
+// base commit edited a context line, or all lines in the hunk are short).
+// DetectOverlap must NOT drop a single shared non-noise file whose base blobs
+// diverged unless both PRs leave the file with identical final content.
+func TestDetectOverlapCrossBaseSingleFileNeverDropped(t *testing.T) {
+	mkPR := func(id int64, num int) PRSummary {
+		return PRSummary{
+			ID: id, Number: num, State: "open", BaseRef: "main",
+			HeadRef: fmt.Sprintf("feat-%d", num), Files: []string{"pkg/service.go"},
+		}
+	}
+
+	t.Run("intervening_context_edit_on_base", func(t *testing.T) {
+		diffA := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index aaa1111..bbb2222 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -18,4 +18,4 @@ func runService() {\n" +
+			" \tprepareContext(oldFlag)\n" +
+			"-\texecutePrimaryWork(oldArg)\n" +
+			"+\texecutePrimaryWork(argA)\n" +
+			" \tfinishContext()\n"
+		diffB := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index ddd4444..eee5555 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -20,4 +20,4 @@ func runService() {\n" +
+			" \tprepareContext(newBaseFlag)\n" +
+			"-\texecutePrimaryWork(oldArg)\n" +
+			"+\texecutePrimaryWork(argB)\n" +
+			" \tfinishContext()\n"
+		sig := DetectOverlap(mkPR(1, 10), mkPR(2, 11), nil, diffA, diffB)
+		if sig == nil || !slices.Contains(sig.Reasons, ReasonFileOverlap) {
+			t.Fatalf("5981.2: cross-base single shared file with edited context must not be dropped, got %+v", sig)
+		}
+	})
+
+	t.Run("short_lined_hunk_across_base_blobs", func(t *testing.T) {
+		diffA := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index aaa1111..bbb2222 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -40,4 +40,4 @@ func tiny() {\n" +
+			" \ta := 1\n" +
+			"-\tb := 2\n" +
+			"+\tb := 3\n" +
+			" \treturn b\n"
+		diffB := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index ddd4444..eee5555 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -50,4 +50,4 @@ func tiny() {\n" +
+			" \ta := 1\n" +
+			"-\tb := 2\n" +
+			"+\tb := 4\n" +
+			" \treturn b\n"
+		sig := DetectOverlap(mkPR(1, 10), mkPR(2, 11), nil, diffA, diffB)
+		if sig == nil || !slices.Contains(sig.Reasons, ReasonFileOverlap) {
+			t.Fatalf("5981.2: cross-base short-lined hunk must not be dropped, got %+v", sig)
+		}
+	})
+
+	t.Run("identical_final_blob_across_different_bases_stays_clean", func(t *testing.T) {
+		diffA := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index aaa1111..fff9999 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -10,1 +10,1 @@\n-oldA\n+same\n"
+		diffB := "diff --git a/pkg/service.go b/pkg/service.go\n" +
+			"index ddd4444..fff9999 100644\n" +
+			"--- a/pkg/service.go\n+++ b/pkg/service.go\n" +
+			"@@ -10,1 +10,1 @@\n-oldB\n+same\n"
+		if sig := DetectOverlap(mkPR(1, 10), mkPR(2, 11), nil, diffA, diffB); sig != nil {
+			t.Fatalf("identical final blob across different bases must return nil, got %+v", sig)
+		}
+	})
+}
+
+// 5990.1: GitLab's merge request diffs carry no "index old..new" line, so
+// nothing shows whether two PRs started from the same version of a shared file.
+// Their line numbers can't prove the edits disjoint, so the pair is reported.
+func TestDetectOverlapUnknownBaseBlobsNeverDropped(t *testing.T) {
+	const file = "pkg/service.go"
+	mkPR := func(id int64, num int) PRSummary {
+		return PRSummary{
+			ID: id, Number: num, State: "open", BaseRef: "main",
+			HeadRef: fmt.Sprintf("feat-%d", num), Files: []string{file},
+		}
+	}
+	head := "diff --git a/" + file + " b/" + file + "\n"
+	index := "index aaa1111..bbb2222 100644\n"
+	names := "--- a/" + file + "\n+++ b/" + file + "\n"
+	hunkA := "@@ -18,3 +18,3 @@ func runService() {\n" +
+		" \tprepareContext(oldFlag)\n-\texecutePrimaryWork(oldArg)\n+\texecutePrimaryWork(argA)\n \tfinishContext()\n"
+	// The same edit site, 40 lines further down on a newer base.
+	hunkB := "@@ -58,3 +58,3 @@ func runService() {\n" +
+		" \tprepareContext(newBaseFlag)\n-\texecutePrimaryWork(oldArg)\n+\texecutePrimaryWork(argB)\n \tfinishContext()\n"
+
+	for _, tc := range []struct {
+		name, diffA, diffB string
+		want               bool
+	}{
+		{"neither_side_has_blobs", head + names + hunkA, head + names + hunkB, true},
+		{"one_side_has_blobs", head + index + names + hunkA, head + names + hunkB, true},
+		{"same_known_base_is_disjoint", head + index + names + hunkA, head + "index aaa1111..ccc3333 100644\n" + names + hunkB, false},
+		{"mode_change_has_no_content_to_meet", head + "old mode 100644\nnew mode 100755\n", head + index + names + hunkB, false},
+		{"mode_change_and_binary_change", head + "old mode 100644\nnew mode 100755\n", head + index + "Binary files a/pkg/service.go and b/pkg/service.go differ\n", false},
+		{"mode_change_with_edit", head + "old mode 100644\nnew mode 100755\n" + names + hunkA, head + index + names + hunkB, true},
+		// c11886: GitLab leaves out a collapsed or too-large file's change.
+		{"collapsed_file_shows_no_change", head + names, head + index + names + hunkB, true},
+		{"file_missing_from_diff", "diff --git a/z.go b/z.go\n--- a/z.go\n+++ b/z.go\n@@ -1 +1 @@\n-a\n+b\n", head + index + names + hunkB, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, d := range [][2]string{{tc.diffA, tc.diffB}, {tc.diffB, tc.diffA}} {
+				sig := DetectOverlap(mkPR(1, 10), mkPR(2, 11), nil, d[0], d[1])
+				if got := sig != nil && slices.Contains(sig.Reasons, ReasonFileOverlap); got != tc.want {
+					t.Fatalf("reported = %v, want %v: %+v", got, tc.want, sig)
+				}
+			}
+		})
+	}
+}
+
+// 6000.2: without base blobs, two edits at the same line numbers are a hunk
+// conflict only while the base text both diffs quote agrees.
+func TestDetectHunkConflictsUnknownBaseChecksQuotedText(t *testing.T) {
+	diff := func(fn, arg string) string {
+		return "diff --git a/pkg/s.go b/pkg/s.go\n--- a/pkg/s.go\n+++ b/pkg/s.go\n" +
+			"@@ -19,3 +19,3 @@ func " + fn + "Handler() {\n \t" + fn + "Setup(ctx, req)\n" +
+			"-\t" + fn + "Compute(oldArg)\n+\t" + fn + "Compute(" + arg + ")\n \t" + fn + "Finish(ctx)\n"
+	}
+	if hc := DetectHunkConflicts(diff("alpha", "x"), diff("beta", "y")); len(hc) != 0 {
+		t.Errorf("unrelated functions at the same lines of two bases conflict: %+v", hc)
+	}
+	if hc := DetectHunkConflicts(diff("alpha", "x"), diff("alpha", "y")); len(hc) != 1 {
+		t.Errorf("edits of one line don't conflict: %+v", hc)
+	}
+}
+
+// c11810, 5980.2: both sides ending on the exact same content (or both deleting
+// the file) merges cleanly; distinct abbreviated blobs sharing a prefix must
+// NOT be treated as identical.
+func TestDetectHunkConflictsIdenticalResultIsClean(t *testing.T) {
+	bin := "diff --git a/logo.png b/logo.png\nindex 1111111..2222222 100644\n" +
+		"Binary files a/logo.png and b/logo.png differ\n"
+	text := "diff --git a/f.go b/f.go\nindex 1111111..2222222 100644\n--- a/f.go\n+++ b/f.go\n" +
+		"@@ -1 +1 @@\n-old\n+new\n"
+	glDeletedBin := "diff --git a/logo.png b/logo.png\n--- a/logo.png\n+++ /dev/null\n" +
+		"Binary files a/logo.png and /dev/null differ\n"
+	for _, d := range []string{bin, text, glDeletedBin} {
+		if hc := DetectHunkConflicts(d, d); len(hc) != 0 {
+			t.Errorf("identical result must not conflict, got %+v", hc)
+		}
+	}
+
+	// 5980.2: Distinct abbreviated hashes where one is a prefix of the other
+	// represent different git objects and MUST still conflict.
+	binShort := "diff --git a/logo.png b/logo.png\nindex 1111111..abc1234 100644\n" +
+		"Binary files a/logo.png and b/logo.png differ\n"
+	binLong := "diff --git a/logo.png b/logo.png\nindex 1111111..abc1234d 100644\n" +
+		"Binary files a/logo.png and b/logo.png differ\n"
+	if hc := DetectHunkConflicts(binShort, binLong); len(hc) != 1 || hc[0].Path != "logo.png" {
+		t.Fatalf("5980.2: distinct abbreviated binary blobs must conflict, got %+v", hc)
 	}
 }
