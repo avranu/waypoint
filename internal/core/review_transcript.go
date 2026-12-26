@@ -474,31 +474,37 @@ func (s *Service) prepareTranscriptQualityReview(ctx context.Context, a *CodeAud
 // to retry once the transcript arrives (audit 3780.3).
 const transcriptReviewSettledSQL = `(h.state IN ('done', 'partial', 'failed') OR (h.state = 'skipped' AND coalesce(h.error, '') != 'no archived session transcript'))`
 
+const (
+	transcriptReviewRanInRunSQL = `SELECT EXISTS (
+		SELECT 1 FROM work_log w
+		CROSS JOIN code_audits a ON (a.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':retry')
+			OR (a.request_key >= ('review-round:' || w.id || ':family:') AND a.request_key < ('review-round:' || w.id || ':family;')))
+		CROSS JOIN audit_helper_runs h ON h.audit_id = a.id
+		WHERE w.run_id = ? AND w.kind = 'review' AND w.id < ?
+		  AND h.check_name = ? AND ` + transcriptReviewSettledSQL + `
+	)`
+	transcriptReviewRanInRoundSQL = `SELECT EXISTS (
+		SELECT 1 FROM code_audits a
+		CROSS JOIN audit_helper_runs h ON h.audit_id = a.id
+		WHERE (a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?))
+		  AND h.check_name = ? AND ` + transcriptReviewSettledSQL + `
+	)`
+)
+
 func (s *Service) transcriptReviewRanInRun(ctx context.Context, review *roundRow) bool {
 	if review == nil || !review.runID.Valid || review.runID.Int64 == 0 {
 		return false
 	}
 	var exists bool
-	_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM work_log w
-		JOIN code_audits a ON a.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':retry')
-			OR a.request_key LIKE ('review-round:' || w.id || ':family:%')
-		JOIN audit_helper_runs h ON h.audit_id = a.id
-		WHERE w.run_id = ? AND w.kind = 'review' AND w.id < ?
-		  AND h.check_name = ? AND `+transcriptReviewSettledSQL+`
-	)`, review.runID.Int64, review.id, transcriptQualityCheckName).Scan(&exists)
+	_ = s.db.R.QueryRowContext(ctx, transcriptReviewRanInRunSQL, review.runID.Int64, review.id, transcriptQualityCheckName).Scan(&exists)
 	return exists
 }
 
 func (s *Service) transcriptReviewRanInRound(ctx context.Context, roundID int64) bool {
 	k1, k2, k3 := roundAuditKeys(roundID)
+	famLo, famHi := roundFamilyRange(roundID)
 	var exists bool
-	_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM code_audits a
-		JOIN audit_helper_runs h ON h.audit_id = a.id
-		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
-		  AND h.check_name = ? AND `+transcriptReviewSettledSQL+`
-	)`, k1, k2, k3, roundFamilyPrefix(roundID), transcriptQualityCheckName).Scan(&exists)
+	_ = s.db.R.QueryRowContext(ctx, transcriptReviewRanInRoundSQL, k1, k2, k3, famLo, famHi, transcriptQualityCheckName).Scan(&exists)
 	return exists
 }
 

@@ -160,6 +160,12 @@ func strongestSessionModel(ctx context.Context, q queryer, sessionID int64) (str
 // place without inserting rows on the retry audit), falling back to
 // helperModel (haiku) when no helper run records a stronger model or
 // judge_model (WP-2036).
+const panelFindingFinderRoundSQL = `SELECT h.check_name, coalesce(h.model, ''), coalesce(h.judge_model, ''), coalesce(a.created_at, 0)
+	FROM audit_helper_runs h
+	LEFT JOIN code_audits a ON a.id = h.audit_id
+	WHERE h.audit_id = ?
+	   OR h.audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR (request_key >= ? AND request_key < ?))`
+
 func panelFindingFinder(ctx context.Context, q queryer, auditID int64, key string, checks []string) (strength.Model, error) {
 	var auditAt int64
 	_ = q.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, auditID).Scan(&auditAt)
@@ -168,12 +174,9 @@ func panelFindingFinder(ctx context.Context, q queryer, auditID int64, key strin
 	var err error
 	if round := roundOfKey(key); round > 0 {
 		k1, k2, k3 := roundAuditKeys(round)
-		rows, err = q.QueryContext(ctx, `SELECT h.check_name, coalesce(h.model, ''), coalesce(h.judge_model, ''), coalesce(a.created_at, 0)
-			FROM audit_helper_runs h
-			LEFT JOIN code_audits a ON a.id = h.audit_id
-			WHERE h.audit_id = ?
-			   OR h.audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR request_key LIKE ?)`,
-			auditID, k1, k2, k3, roundFamilyPrefix(round))
+		famLo, famHi := roundFamilyRange(round)
+		rows, err = q.QueryContext(ctx, panelFindingFinderRoundSQL,
+			auditID, k1, k2, k3, famLo, famHi)
 	} else {
 		rows, err = q.QueryContext(ctx, `SELECT h.check_name, coalesce(h.model, ''), coalesce(h.judge_model, ''), coalesce(a.created_at, 0)
 			FROM audit_helper_runs h

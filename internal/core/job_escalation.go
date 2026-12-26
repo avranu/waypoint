@@ -705,6 +705,11 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 // on that target CLI in the Claude family. Non-Claude targets (e.g.
 // antigravity/gemini-4-neon-high) deduplicate against any sibling already
 // representing that non-Claude family in the round.
+const roundHasEscalatedOrFamilySQL = `SELECT coalesce(j.cli, ''), coalesce(a.model, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
+	FROM code_audits a CROSS JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
+	WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?))
+	AND j.state IN ('running', 'done')`
+
 func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit int64, target escalationTarget) (bool, error) {
 	var key string
 	if err := t.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, audit).Scan(&key); err != nil {
@@ -718,11 +723,9 @@ func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit in
 		return false, nil
 	}
 	k1, k2, k3 := roundAuditKeys(round)
-	rows, err := t.QueryContext(ctx, `SELECT coalesce(j.cli, ''), coalesce(a.model, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
-		FROM code_audits a JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
-		WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
-		AND j.state IN ('running', 'done')`,
-		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round))
+	famLo, famHi := roundFamilyRange(round)
+	rows, err := t.QueryContext(ctx, roundHasEscalatedOrFamilySQL,
+		auditSource, audit, k1, k2, k3, famLo, famHi)
 	if err != nil {
 		return false, err
 	}
