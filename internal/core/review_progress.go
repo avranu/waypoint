@@ -28,7 +28,7 @@ const reviewStatsSpan = 14 * 24 * time.Hour
 
 // sqlAuditProgressRunsByCLI reads the 40 newest done audit durations for a
 // specific CLI via the covering partial index runner_jobs_audit_finished
-// (0414_runner_jobs_audit_stats_index.sql) without a temp B-tree or main-table
+// (0417_runner_jobs_audit_stats_index.sql) without a temp B-tree or main-table
 // reads, pinned with INDEXED BY against ANALYZE planner flips (WP-2888).
 const sqlAuditProgressRunsByCLI = `SELECT started_at, finished_at FROM runner_jobs INDEXED BY runner_jobs_audit_finished
 	WHERE ` + sqlAuditFinishedRunnerJob + ` AND state = 'done'

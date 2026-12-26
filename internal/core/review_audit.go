@@ -1796,7 +1796,7 @@ func (o landingOdds) late(now, patience int64) string {
 }
 
 // sqlAuditFinishedRunnerJob matches the partial index predicate of
-// runner_jobs_audit_finished (0414_runner_jobs_audit_stats_index.sql) so
+// runner_jobs_audit_finished (0417_runner_jobs_audit_stats_index.sql) so
 // auditLandingChance and auditProgress are 100% index-covered in (cli, id DESC)
 // order without scanning runner_jobs_state, sorting in a temp B-tree, or
 // seeking main-table rows even during no_model_at_bar outages (WP-2888).
