@@ -662,7 +662,7 @@ func (s *Service) completeSucceededCommand(ctx context.Context, reqID int64, run
 		e.Data["decision"] = "ran"
 		t.emit(e)
 		t.audit(AuditEntry{Action: "request.ran", Category: AuditApproval, ProjectID: derefInt(ptrInt(r.projectID)), TargetType: "request", TargetID: r.ID,
-			Target: r.Ref + " " + r.Title, URL: r.URL, Detail: "all requested commands exited 0", About: r.Agent})
+			Target: r.Ref + " " + r.Title, URL: r.URL, Detail: "all requested commands exited 0", About: r.Agent, Actor: "Waypoint"})
 		return nil
 	})
 	if err != nil {

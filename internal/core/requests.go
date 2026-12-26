@@ -1259,7 +1259,7 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 			}
 		}
 	}
-	if !issueID.Valid && in.Issue == "" && !strings.EqualFold(in.Project, "me") && in.Source != requestAuto && in.ToolUseID == "" && in.envRead == nil {
+	if !issueID.Valid && in.Issue == "" && !strings.EqualFold(in.Project, "me") && in.Source != requestAuto && in.ToolUseID == "" && in.envRead == nil && !isPostCompletionOrPrereqTitle(in.Title) {
 		mustMatchProject := projectID.Valid || in.Organization
 		if iss, err := s.resolveSingleTitleIssueTx(ctx, t, actor, projectID, mustMatchProject, in.Title); err != nil {
 			return 0, false, err

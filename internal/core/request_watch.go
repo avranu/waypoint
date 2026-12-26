@@ -725,7 +725,7 @@ const closeStaleClosedBranchPRsSQL = `SELECT r.id, pr.repo, pr.number
 // closeStaleIssuesSQL finds open requests whose issue was resolved after
 // they were asked: any kind on a cancelled issue, and questions, permissions
 // and changes on a done one. Parameters: cursor id, batch size.
-const closeStaleIssuesSQL = `SELECT r.id, p.key || '-' || i.number, st.name
+const closeStaleIssuesSQL = `SELECT r.id, p.key || '-' || i.number, st.name, st.category, r.title
 	FROM requests r
 	JOIN issues i ON i.id = r.issue_id
 	JOIN projects p ON p.id = i.project_id
@@ -754,9 +754,16 @@ func (s *Service) closeStaleRequests(ctx context.Context) int {
 	n += s.sweepStale(ctx, "closed-PR", closeStaleClosedBranchPRsSQL, prStaleNote("Closed automatically: pull request %s#%d was closed without merging, so it is moot."))
 	n += s.sweepStale(ctx, "issue", closeStaleIssuesSQL, func(rows *sql.Rows) (int64, string, error) {
 		var id int64
-		var key, status string
-		err := rows.Scan(&id, &key, &status)
-		return id, fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, status), err
+		var key, status, cat, title string
+		if err := rows.Scan(&id, &key, &status, &cat, &title); err != nil {
+			return id, "", err
+		}
+		// Prerequisite-gated and post-merge/post-deploy requests become
+		// actionable when the prerequisite reaches Done rather than moot.
+		if cat == "done" && isPostCompletionOrPrereqTitle(title) {
+			return id, "", nil
+		}
+		return id, fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, status), nil
 	})
 	n += s.closeStaleSucceededCommands(ctx)
 	n += s.closeStaleMootOpenRequests(ctx)
@@ -837,10 +844,10 @@ func (s *Service) closeStaleMootOpenRequests(ctx context.Context) int {
 	var cursor int64
 	now := s.nowMS()
 	for {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.user_id, r.project_id, r.session_id, r.issue_id, r.kind, r.title, r.created_at
+		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.user_id, r.project_id, r.session_id, r.issue_id, r.kind, r.title, r.agent, r.created_at
 			FROM requests r
 			WHERE r.state = 'open' AND r.tool_use_id = '' AND r.source != 'auto'
-			  AND r.agent != '' AND r.agent NOT LIKE 'waypoint/%'
+			  AND r.agent != '' AND lower(r.agent) NOT LIKE 'waypoint/%' AND lower(r.agent) NOT LIKE 'automation/%'
 			  AND r.id > ?
 			ORDER BY r.id LIMIT ?`, cursor, staleSweepBatch)
 		if err != nil {
@@ -851,12 +858,12 @@ func (s *Service) closeStaleMootOpenRequests(ctx context.Context) int {
 			id, userID, createdAt int64
 			projectID, sessionID  sql.NullInt64
 			issueID               sql.NullInt64
-			kind, title           string
+			kind, title, agent    string
 		}
 		var list []row
 		for rows.Next() {
 			var x row
-			if err := rows.Scan(&x.id, &x.userID, &x.projectID, &x.sessionID, &x.issueID, &x.kind, &x.title, &x.createdAt); err != nil {
+			if err := rows.Scan(&x.id, &x.userID, &x.projectID, &x.sessionID, &x.issueID, &x.kind, &x.title, &x.agent, &x.createdAt); err != nil {
 				rows.Close()
 				return total
 			}
@@ -868,7 +875,7 @@ func (s *Service) closeStaleMootOpenRequests(ctx context.Context) int {
 		}
 		for _, x := range list {
 			cursor = x.id
-			if s.staleMootNote(ctx, s.db.R, x.id, x.userID, x.projectID, x.sessionID, x.issueID, x.kind, x.title, x.createdAt, now) == "" {
+			if s.staleMootNote(ctx, s.db.R, x.id, x.userID, x.projectID, x.sessionID, x.issueID, x.kind, x.title, x.agent, x.createdAt, now) == "" {
 				continue
 			}
 			// Re-verify inside the write transaction before closing so a finding
@@ -886,10 +893,10 @@ func (s *Service) closeStaleMootOpenRequests(ctx context.Context) int {
 					}
 					return err
 				}
-				if curState != RequestOpen || curAgent == "" || strings.HasPrefix(curAgent, "waypoint/") {
+				if curState != RequestOpen || curAgent == "" || isServerAgent(curAgent) {
 					return nil
 				}
-				note := s.staleMootNote(ctx, t, x.id, curUserID, curProjectID, curSessionID, curIssueID, curKind, curTitle, curCreatedAt, s.nowMS())
+				note := s.staleMootNote(ctx, t, x.id, curUserID, curProjectID, curSessionID, curIssueID, curKind, curTitle, curAgent, curCreatedAt, s.nowMS())
 				if note == "" {
 					return nil
 				}
@@ -911,7 +918,16 @@ func (s *Service) closeStaleMootOpenRequests(ctx context.Context) int {
 	}
 }
 
-func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID int64, projectID, sessionID, issueID sql.NullInt64, kind, title string, createdAt, now int64) string {
+func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID int64, projectID, sessionID, issueID sql.NullInt64, kind, title, agent string, createdAt, now int64) string {
+	var isAdmin bool
+	if err := q.QueryRowContext(ctx, `SELECT is_admin FROM users WHERE id = ?`, userID).Scan(&isAdmin); err != nil {
+		return ""
+	}
+	// Scope all issue, relation, and PR lookups to the request's owning agent
+	// (Agent != "" => HidesDrafts() == true) so private-project and draft state
+	// never leaks into closing notes or triggers unauthorized auto-dismissal.
+	ownerActor := &Actor{User: &User{ID: userID, IsAdmin: isAdmin}, Agent: agent}
+
 	cells, machine, err := loadRequestCellsTx(ctx, q, reqID)
 	if err != nil {
 		return ""
@@ -922,10 +938,10 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 		return ""
 	}
 
-	// 1. Audit findings explicitly targeted by an audit-marking/fixing request
-	// are all settled (fixed/rejected) at or after the request was created so
-	// forced --new follow-up requests filed after settlement stay open.
-	if projectID.Valid && kind != RequestPermission {
+	// 1. Audit findings explicitly targeted by an audit-marking/fixing action
+	// or command are all settled (fixed/rejected) at or after the request was
+	// created so forced --new follow-up requests stay open.
+	if projectID.Valid && (kind == RequestAction || kind == RequestCommand) {
 		if refs, actionIntent := extractAuditFindingRefs(title, cells); actionIntent && len(refs) > 0 {
 			if decided, maxDecided, summary, err := s.auditFindingsDecidedTx(ctx, q, projectID.Int64, refs); err == nil && decided && maxDecided >= createdAt {
 				return "Closed automatically: " + summary + ", so this request is moot."
@@ -934,11 +950,11 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 	}
 
 	// 2. Resolve linked issue (explicit issue_id or single unambiguous title key
-	// within the request's project).
+	// within the request's project visible to ownerActor, excluding drafts).
 	targetIssueID := issueID
 	titleResolved := false
 	if !targetIssueID.Valid && projectID.Valid {
-		if iss, err := s.resolveSingleTitleIssueTx(ctx, q, nil, projectID, true, title); err == nil && iss != nil {
+		if iss, err := s.resolveSingleTitleIssueTx(ctx, q, ownerActor, projectID, true, title); err == nil && iss != nil {
 			targetIssueID = sql.NullInt64{Int64: iss.ID, Valid: true}
 			titleResolved = true
 		}
@@ -948,42 +964,26 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 		var resolvedAt sql.NullInt64
 		if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number, st.name, st.category, i.resolved_at
 			FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-			WHERE i.id = ?`, targetIssueID.Int64).Scan(&key, &stName, &stCat, &resolvedAt); err == nil {
+			WHERE i.id = ? AND i.draft = 0`, targetIssueID.Int64).Scan(&key, &stName, &stCat, &resolvedAt); err == nil {
 			resolvedAfterAsk := resolvedAt.Valid && resolvedAt.Int64 >= createdAt
 			// Cancelled issue (including historical requests with issue_id IS NULL)
 			// that was cancelled after the request was filed.
 			if stCat == "canceled" && resolvedAfterAsk {
 				return fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, stName)
 			}
-			// Superseded by a Done issue (since the request was filed, so --new
-			// follow-up requests filed after supersession stay open).
-			var supKey, supStatus string
-			if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || s.number, st.name
-				FROM issue_relations ir
-				JOIN issues s ON s.id = ir.source_id
-				JOIN projects p ON p.id = s.project_id
-				JOIN statuses st ON st.id = s.status_id
-				WHERE ir.kind = 'supersedes' AND ir.target_id = ? AND st.category = 'done'
-				  AND max(ir.created_at, coalesce(s.resolved_at, 0)) >= ?
-				LIMIT 1`, targetIssueID.Int64, createdAt).Scan(&supKey, &supStatus); err == nil {
-				return fmt.Sprintf("Closed automatically: %s was superseded by %s (%s), so this request is moot.", key, supKey, supStatus)
-			}
-			// Marked duplicate of a resolved issue (since the request was filed).
-			var dupKey, dupStatus string
-			if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || t2.number, st.name
-				FROM issue_relations ir
-				JOIN issues t2 ON t2.id = ir.target_id
-				JOIN projects p ON p.id = t2.project_id
-				JOIN statuses st ON st.id = t2.status_id
-				WHERE ir.kind = 'duplicates' AND ir.source_id = ? AND st.category IN ('done', 'canceled')
-				  AND max(ir.created_at, coalesce(t2.resolved_at, 0)) >= ?
-				LIMIT 1`, targetIssueID.Int64, createdAt).Scan(&dupKey, &dupStatus); err == nil {
-				return fmt.Sprintf("Closed automatically: %s duplicates %s (%s), so this request is moot.", key, dupKey, dupStatus)
+			// Superseded by a visible non-draft Done issue, or marked duplicate
+			// of a visible non-draft resolved issue (since the request was filed).
+			if relKind, relKey, relStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, q, ownerActor, targetIssueID.Int64, createdAt, true); err == nil && found {
+				if relKind == "duplicates" {
+					return fmt.Sprintf("Closed automatically: %s duplicates %s (%s), so this request is moot.", key, relKey, relStatus)
+				}
+				return fmt.Sprintf("Closed automatically: %s was superseded by %s (%s), so this request is moot.", key, relKey, relStatus)
 			}
 			// Done issue: close pre-ship workflow actions/commands, or title-linked
-			// question/permission/change requests resolved since asked.
+			// question/permission/change requests resolved since asked (excluding
+			// prerequisite-gated and post-merge/post-deploy titles).
 			if stCat == "done" && resolvedAfterAsk {
-				if isPreShipWorkflowRequest(kind, title, cells) || (titleResolved && (kind == RequestQuestion || kind == RequestPermission || kind == RequestChange)) {
+				if isPreShipWorkflowRequest(kind, title, cells) || (titleResolved && !isPostCompletionOrPrereqTitle(title) && (kind == RequestQuestion || kind == RequestPermission || kind == RequestChange)) {
 					return fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, stName)
 				}
 			}
@@ -997,12 +997,8 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 	defRepo := s.defaultRepoForRequestTx(ctx, q, projectID, sessionID)
 	if isCodeScopedOrPreShip(kind, title, cells) {
 		if prRepo, prNum, ok := extractSingleTitlePRRef(title, defRepo); ok {
-			var isAdmin bool
-			if err := q.QueryRowContext(ctx, `SELECT is_admin FROM users WHERE id = ?`, userID).Scan(&isAdmin); err == nil {
-				ownerActor := &Actor{User: &User{ID: userID, IsAdmin: isAdmin}}
-				if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, ownerActor, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
-					return fmt.Sprintf("Closed automatically: pull request %s#%d is %s since this was asked, so it is moot.", prRepo, prNum, prState)
-				}
+			if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, ownerActor, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
+				return fmt.Sprintf("Closed automatically: pull request %s#%d is %s since this was asked, so it is moot.", prRepo, prNum, prState)
 			}
 		}
 	}
@@ -1083,7 +1079,7 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 				var key, stName string
 				if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number, st.name
 					FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-					WHERE i.id = ? AND st.category IN ('done', 'canceled')
+					WHERE i.id = ? AND i.draft = 0 AND st.category IN ('done', 'canceled')
 					  AND i.resolved_at IS NOT NULL AND i.resolved_at >= ?`, targetIssueID.Int64, createdAt).Scan(&key, &stName); err == nil {
 					return fmt.Sprintf("Closed automatically: ephemeral runner job ended and %s is %s.", key, stName)
 				}
@@ -1141,6 +1137,9 @@ func (s *Service) sweepStale(ctx context.Context, what, query string, scan func(
 		}
 		for _, x := range list {
 			cursor = x.id
+			if x.note == "" {
+				continue
+			}
 			if s.closeStaleRequest(ctx, x.id, x.note) {
 				total++
 			}

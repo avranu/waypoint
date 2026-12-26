@@ -126,6 +126,14 @@ func (a Answer) Settle(assessorModel string) Verdict {
 
 // AssessorMeetsStrength reports whether assessor is strong enough to judge a
 // cross-agent withdrawal of a request filed by filer (fail-closed).
+// Mirrors auditreject.VerifierMeetsStrength and strength.VerifierBar:
+//   - Assessor must be a known ranked model of at least TierMid (Tier 2+).
+//   - Server-filed or unrecorded filers ("", "unknown", "audit") require
+//     TierFlagship+.
+//   - Unranked free-model filers (e.g. *-free, *:free) require TierMid+ via
+//     strength.Compare, matching strength.VerifierBar's trustedAuditBar route.
+//   - Other unranked filers require TierFlagship+, and known ranked filers
+//     require strength.Compare(assessor, filer) == AtLeast.
 func AssessorMeetsStrength(assessor, filer strength.Model) (bool, string) {
 	if !assessor.Known() {
 		return false, fmt.Sprintf("assessor model %s isn't ranked by Waypoint", assessor)
@@ -133,7 +141,7 @@ func AssessorMeetsStrength(assessor, filer strength.Model) (bool, string) {
 	if assessor.Tier() < strength.TierMid {
 		return false, fmt.Sprintf("assessor model %s is below the trusted tier", assessor)
 	}
-	if !filer.Known() {
+	if !filer.Known() && strength.IsUnrecorded(filer.Name) {
 		if assessor.Tier() < strength.TierFlagship {
 			return false, fmt.Sprintf("assessor model %s is below flagship tier required for a server-filed or unrecorded filer", assessor)
 		}

@@ -50,7 +50,6 @@ var (
 	auditTitleActionRE    = lazyre.New(`(?i)(?:\b(?:reject|dismiss|mark|resolve|fix|settle|close)\b(?:\s+\w+){0,3}\s+\b(?:audit|finding|findings)\b|\b(?:audit|finding|findings)\b[^,;:.]{0,40}\b(?:as\s+)?(?:rejected|fixed|dismissed|resolved)\b)`)
 	auditPostHocVetoRE    = lazyre.New(`(?i)\b(?:after|following|caused\s+by|because\s+of|triggered\s+by|since)\b.*\b(?:audit|finding|findings)\b`)
 	auditCompoundTitleRE  = lazyre.New(`(?i)\band\s+(?:rotate|restart|deploy|migrate|run|update|delete|apply|rebuild|upgrade|provision)\b`)
-	shellCompoundOpRE     = lazyre.New(`&&|\|\||[;|\n]`)
 	auditRejectIntentRE   = lazyre.New(`(?i)\b(?:reject|dismiss|rejected)\b`)
 	auditFixIntentRE      = lazyre.New(`(?i)\b(?:fix|fixed|resolve)\b`)
 	auditMarkCmdRE        = lazyre.New(`(?i)^\s*wp\s+audit\s+mark\b`)
@@ -61,16 +60,22 @@ var (
 	explicitRepoPRRE      = lazyre.New(`\b([\w.-]+/[\w.-]+)#([1-9]\d*)\b`)
 	explicitTitlePRRE     = lazyre.New(`(?i)\b(?:PR|pull\s+request)\s+#?([1-9]\d*)\b`)
 	prematurePrereqRE     = lazyre.New(`(?i)\b(?:once|after|when)\s+([A-Z][A-Z0-9]{1,9}-\d+)\s+is\s+(?:done|released|merged|shipped|complete|completed)\b`)
-	postMergeTitleRE      = lazyre.New(`(?i)\b(?:after\b.*\b(?:merg|deploy)|roll\s*out\b.*\b(?:merged|pr\b|#\d+)|deploy\b.*\b(?:after|merged|pr\s*#?\d+)|once\b.*\b(?:merged|lands)|backport|revert|cherry[- ]?pick|post[- ]?(?:merge|deploy)|follow[- ]?up)\b`)
+	postMergeTitleRE      = lazyre.New(`(?i)\b(?:after\b.*\b(?:merg\w*|deploy\w*|ship\w*|releas\w*|land\w*)|roll\s*out\b.*\b(?:merged|pr\b|#\d+)|deploy\b.*\b(?:after|merged|pr\s*#?\d+)|once\b.*\b(?:merged|lands|deployed|released|shipped)|backport|revert|cherry[- ]?pick|post[- ]?(?:merge|deploy)|follow[- ]?up)\b`)
 	preMergeFilingTitleRE = lazyre.New(`(?i)\b(?:close\s+(?:this\s+|the\s+)?pr\b|merge\s+(?:this\s+|the\s+)?pr\b|failed\s+codeql|codeql\s+(?:report|image|scan|check)|fix\s+ci\s+(?:on|for)\s+pr\b|rebase\s+pr\b)`)
 	codeqlTitleRE         = lazyre.New(`(?i)\b(?:failed\s+codeql|codeql\s+(?:report|image|scan|check))\b`)
 	preShipVetoRE         = lazyre.New(`(?i)\b(?:investigate|why\b|debug|diagnose|do\s+not|don't|never)\b`)
 	preShipTitleRE        = lazyre.New(`(?i)(?:\bwp\s+(?:ship|safety\s+release|stage\s+(?:settle|abort)|audit\s+mark)\b|\b(?:safety\s+screen|plan\s+stage|codeql\s+(?:report|image|scan|check)|open\s+(?:the\s+)?pr\s+for|close\s+(?:this\s+|the\s+)?pr\b|reject\s+audit\s+finding|dismiss\s+audit\s+finding))`)
 	preShipCellCmdRE      = lazyre.New(`(?i)^\s*wp\s+(?:ship|safety\s+release|stage\s+(?:settle|abort)|audit\s+mark)\b`)
 	readOnlyPRDiagCmdRE   = lazyre.New(`(?i)^\s*(?:curl|wget|cat|wp\s+codeql|gh\s+pr\s+view)\b`)
-	mutatingHTTPFlagRE    = lazyre.New(`(?i)(?:^|\s)(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request(?:=|\s+)(?:POST|PUT|PATCH|DELETE)|-d\b|--data\b|-F\b|--form\b|-T\b|--upload-file\b|--post-data\b|--post-file\b)`)
 	commandPathTokenRE    = lazyre.New(`/[^\s'"` + "`" + `;&|<>(),\[\]{}$]+`)
 )
+
+// isPostCompletionOrPrereqTitle reports whether title describes work gated on
+// a prerequisite finishing or a post-merge/post-deploy follow-up, which becomes
+// actionable (not moot) when that prerequisite or PR finishes.
+func isPostCompletionOrPrereqTitle(title string) bool {
+	return postMergeTitleRE.MatchString(title) || prematurePrereqRE.MatchString(title)
+}
 
 // extractTitleIssueKeys returns distinct uppercase issue-key candidates from title.
 func extractTitleIssueKeys(title string) []string {
@@ -95,45 +100,25 @@ func extractTitleIssueKeys(title string) []string {
 
 // resolveSingleTitleIssueTx resolves an unambiguous single issue key named in
 // title inside q (db or tx). When projectID is valid and mustMatchProject is
-// true, the issue must belong to that project. When actor != nil, enforces
-// RoleViewer visibility so callers cannot probe hidden projects.
+// true, the issue must belong to that project. Always requires a non-nil actor
+// with a user and enforces RoleViewer + draft visibility via getIssueFor so
+// callers and background sweeps cannot probe hidden projects or draft issues.
 func (s *Service) resolveSingleTitleIssueTx(ctx context.Context, q queryer, actor *Actor, projectID sql.NullInt64, mustMatchProject bool, title string) (*Issue, error) {
+	if actor == nil || actor.User == nil {
+		return nil, nil
+	}
 	keys := extractTitleIssueKeys(title)
 	if len(keys) == 0 {
 		return nil, nil
 	}
 	var found *Issue
 	for _, key := range keys {
-		var i *Issue
-		if actor != nil {
-			iss, _, err := s.getIssueFor(ctx, q, actor, key, RoleViewer, false)
-			if err != nil {
-				if errors.Is(err, ErrNotFound) || errors.Is(err, ErrForbidden) {
-					continue
-				}
-				return nil, err
-			}
-			i = iss
-		} else {
-			pKey, numStr, ok := strings.Cut(key, "-")
-			if !ok {
+		i, _, err := s.getIssueFor(ctx, q, actor, key, RoleViewer, false)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrForbidden) {
 				continue
 			}
-			num, err := strconv.Atoi(numStr)
-			if err != nil || num <= 0 {
-				continue
-			}
-			var iss Issue
-			err = q.QueryRowContext(ctx, `SELECT i.id, i.project_id, p.key, i.number, i.title FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.key = ? AND i.number = ?`, pKey, num).
-				Scan(&iss.ID, &iss.ProjectID, &iss.ProjectKey, &iss.Number, &iss.Title)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			iss.Key = fmt.Sprintf("%s-%d", iss.ProjectKey, iss.Number)
-			i = &iss
+			return nil, err
 		}
 		if mustMatchProject && projectID.Valid && i.ProjectID != projectID.Int64 {
 			continue
@@ -145,6 +130,76 @@ func (s *Service) resolveSingleTitleIssueTx(ctx context.Context, q queryer, acto
 		found = i
 	}
 	return found, nil
+}
+
+// lookupIssueSupersededOrDupTx checks whether targetIssueID is superseded by a
+// visible non-draft Done issue (or, when checkDuplicates is true, marked a
+// duplicate of a visible non-draft Done/Canceled issue). When minTimeMS > 0,
+// requires the relation or target resolution to be at/after minTimeMS. Always
+// requires a non-nil actor with a user so private-project and draft issues
+// never leak into errors, notes, MootProof, or audit logs (fail closed).
+func (s *Service) lookupIssueSupersededOrDupTx(ctx context.Context, q queryer, actor *Actor, targetIssueID int64, minTimeMS int64, checkDuplicates bool) (kind, key, status string, found bool, err error) {
+	if actor == nil || actor.User == nil || targetIssueID <= 0 {
+		return "", "", "", false, nil
+	}
+	vis, vargs := visibleSQL("s.project_id", actor)
+	supConds := []string{
+		"ir.kind = 'supersedes'",
+		"ir.target_id = ?",
+		"st.category = 'done'",
+		"s.draft = 0",
+		vis,
+	}
+	supArgs := append([]any{targetIssueID}, vargs...)
+	if minTimeMS > 0 {
+		supConds = append(supConds, "max(ir.created_at, coalesce(s.resolved_at, 0)) >= ?")
+		supArgs = append(supArgs, minTimeMS)
+	}
+	// #nosec G202 -- fixed predicates with bound args
+	err = q.QueryRowContext(ctx, `SELECT p.key || '-' || s.number, st.name
+		FROM issue_relations ir
+		JOIN issues s ON s.id = ir.source_id
+		JOIN projects p ON p.id = s.project_id
+		JOIN statuses st ON st.id = s.status_id
+		WHERE `+strings.Join(supConds, " AND ")+`
+		ORDER BY s.id DESC LIMIT 1`, supArgs...).Scan(&key, &status)
+	if err == nil {
+		return "supersedes", key, status, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", false, err
+	}
+	if !checkDuplicates {
+		return "", "", "", false, nil
+	}
+	dvis, dvargs := visibleSQL("t2.project_id", actor)
+	dupConds := []string{
+		"ir.kind = 'duplicates'",
+		"ir.source_id = ?",
+		"st.category IN ('done', 'canceled')",
+		"t2.draft = 0",
+		dvis,
+	}
+	dupArgs := append([]any{targetIssueID}, dvargs...)
+	if minTimeMS > 0 {
+		dupConds = append(dupConds, "max(ir.created_at, coalesce(t2.resolved_at, 0)) >= ?")
+		dupArgs = append(dupArgs, minTimeMS)
+	}
+	// #nosec G202 -- fixed predicates with bound args
+	err = q.QueryRowContext(ctx, `SELECT p.key || '-' || t2.number, st.name
+		FROM issue_relations ir
+		JOIN issues t2 ON t2.id = ir.target_id
+		JOIN projects p ON p.id = t2.project_id
+		JOIN statuses st ON st.id = t2.status_id
+		WHERE `+strings.Join(dupConds, " AND ")+`
+		ORDER BY t2.id DESC LIMIT 1`, dupArgs...).Scan(&key, &status)
+	if err == nil {
+		return "duplicates", key, status, true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", false, nil
+	}
+	return "", "", "", false, err
 }
 
 func isAuditIdentByte(b byte) bool {
@@ -179,8 +234,9 @@ func isBoundedAuditSpan(text string, start, end int) bool {
 
 // splitSimpleShellTokens splits a single non-compound shell command into
 // tokens while respecting single and double quotes so quoted flag messages
-// (e.g. `-m "still open"`) do not masquerade as positional verdict tokens.
-func splitSimpleShellTokens(s string) []string {
+// (e.g. `-m "still open"`) do not masquerade as positional tokens. Returns
+// ok=false if an unclosed quote is encountered (fail closed).
+func splitSimpleShellTokens(s string) ([]string, bool) {
 	var toks []string
 	var cur strings.Builder
 	inToken := false
@@ -200,6 +256,12 @@ func splitSimpleShellTokens(s string) []string {
 			cur.WriteByte(ch)
 			continue
 		}
+		if ch == '\\' && i+1 < len(s) {
+			i++
+			cur.WriteByte(s[i])
+			inToken = true
+			continue
+		}
 		if ch == '\'' || ch == '"' {
 			quote = ch
 			inToken = true
@@ -216,39 +278,206 @@ func splitSimpleShellTokens(s string) []string {
 		cur.WriteByte(ch)
 		inToken = true
 	}
+	if quote != 0 {
+		return nil, false
+	}
 	if inToken {
 		toks = append(toks, cur.String())
 	}
-	return toks
+	return toks, true
 }
 
-// auditMarkVerdict extracts the verdict positional argument ("open",
-// "confirmed", "fixed", or "rejected") from a `wp audit mark ...` command
-// slice, skipping value-taking flags (-m, --note, --issue, --evidence, -p,
-// --project, --reason). Returns "open"/"confirmed" immediately if present so
-// callers fail closed; returns "" when no verdict is found.
-func auditMarkVerdict(cmd string) string {
-	toks := splitSimpleShellTokens(cmd)
-	if len(toks) < 4 || !strings.EqualFold(toks[0], "wp") || !strings.EqualFold(toks[1], "audit") || !strings.EqualFold(toks[2], "mark") {
-		return ""
+// hasShellCompoundOrRedirect reports whether cmd contains shell compound
+// operators (&&, ||, &, ;, |, newlines), redirections (>, >>, <), command
+// substitutions ($(...) or backticks, including inside double quotes where
+// POSIX sh/bash evaluates them), or unclosed quotes (fail closed).
+func hasShellCompoundOrRedirect(cmd string) bool {
+	var quote byte
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if quote == '\'' {
+			if ch == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if quote == '"' {
+			if ch == '\\' && i+1 < len(cmd) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				quote = 0
+				continue
+			}
+			if ch == '`' || (ch == '$' && i+1 < len(cmd) && cmd[i+1] == '(') {
+				return true
+			}
+			continue
+		}
+		if ch == '\\' && i+1 < len(cmd) {
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		switch ch {
+		case '&', ';', '|', '\n', '\r', '>', '<', '`':
+			return true
+		case '$':
+			if i+1 < len(cmd) && cmd[i+1] == '(' {
+				return true
+			}
+		}
 	}
-	settled := ""
+	return quote != 0
+}
+
+// hasMutatingHTTPFlags reports whether a curl/wget diagnostic command passes
+// any HTTP mutation flag (non-GET/HEAD method, request body, --json, form/file
+// upload) or file-writing/config flag (-o/--output, -O/--remote-name/--output-document,
+// -D/--dump-header, -c/--cookie-jar, -K/--config, -P/--directory-prefix, etc.).
+// Fails closed on unclosed quotes or missing method arguments.
+func hasMutatingHTTPFlags(cmd string) bool {
+	toks, ok := splitSimpleShellTokens(cmd)
+	if !ok || len(toks) == 0 {
+		return true
+	}
+	bin := strings.ToLower(toks[0])
+	if bin != "curl" && bin != "wget" {
+		return false
+	}
+	isReadOnlyMethod := func(m string) bool {
+		m = strings.ToUpper(strings.TrimSpace(m))
+		return m == "GET" || m == "HEAD"
+	}
+	// Short curl/wget flags that consume the remainder of the short-flag
+	// cluster (or the next token) as a non-mutating value so characters inside
+	// an attached header/user-agent value (e.g. -H"X-Out: 1") aren't misread.
+	valueShortFlag := func(b byte) bool {
+		switch b {
+		case 'H', 'A', 'e', 'u', 'm', 'w', 'b', 'E', 'r', 'x', 'U', 'z', 'Y', 'y':
+			return true
+		}
+		return false
+	}
+	for i := 1; i < len(toks); i++ {
+		tok := toks[i]
+		if tok == "--" {
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			name, val, hasEq := strings.Cut(strings.ToLower(tok), "=")
+			switch name {
+			case "--request", "--method":
+				if !hasEq {
+					if i+1 >= len(toks) {
+						return true
+					}
+					i++
+					val = toks[i]
+				}
+				if !isReadOnlyMethod(val) {
+					return true
+				}
+			case "--json", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+				"--form", "--form-string", "--upload-file",
+				"--post-data", "--post-file", "--body-data", "--body-file",
+				"--output", "--remote-name", "--remote-name-all",
+				"--output-document", "--directory-prefix", "--output-file", "--append-output",
+				"--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--config":
+				return true
+			}
+			continue
+		}
+		// Short-flag cluster (single '-').
+		flags := tok[1:]
+		for j := 0; j < len(flags); j++ {
+			ch := flags[j]
+			switch ch {
+			case 'd', 'F', 'T', 'o', 'O', 'D', 'c', 'K', 'P':
+				return true
+			case 'X':
+				method := flags[j+1:]
+				if method == "" {
+					if i+1 >= len(toks) {
+						return true
+					}
+					i++
+					method = toks[i]
+				}
+				if !isReadOnlyMethod(method) {
+					return true
+				}
+				j = len(flags) // rest of cluster was the method
+			default:
+				if valueShortFlag(ch) {
+					if j+1 == len(flags) && i+1 < len(toks) {
+						i++
+					}
+					j = len(flags) // rest of cluster was the flag's value
+				}
+			}
+		}
+	}
+	return false
+}
+
+// auditMarkPositionals extracts only the positional arguments of a
+// `wp audit mark ...` command, skipping value-taking flags (-m, --message,
+// --note, --issue, --evidence, -p, --project, --reason, etc.) so words or
+// decimals inside quoted flag values never masquerade as verdicts or finding IDs.
+func auditMarkPositionals(cmd string) ([]string, bool) {
+	toks, ok := splitSimpleShellTokens(cmd)
+	if !ok || len(toks) < 4 || !strings.EqualFold(toks[0], "wp") || !strings.EqualFold(toks[1], "audit") || !strings.EqualFold(toks[2], "mark") {
+		return nil, false
+	}
+	var pos []string
 	skipNext := false
+	afterEndOfFlags := false
 	for _, raw := range toks[3:] {
 		if skipNext {
 			skipNext = false
 			continue
 		}
-		if strings.HasPrefix(raw, "-") {
-			low := strings.ToLower(raw)
-			if !strings.Contains(low, "=") {
-				switch low {
-				case "-m", "--note", "--issue", "--evidence", "-p", "--project", "--reason":
-					skipNext = true
-				}
+		if !afterEndOfFlags {
+			if raw == "--" {
+				afterEndOfFlags = true
+				continue
 			}
-			continue
+			if strings.HasPrefix(raw, "-") {
+				low := strings.ToLower(raw)
+				if !strings.Contains(low, "=") {
+					switch low {
+					case "-m", "--message", "--note", "--issue", "--evidence", "-p", "--project", "--reason", "--server", "--token", "--agent", "--format":
+						skipNext = true
+					}
+				}
+				continue
+			}
 		}
+		pos = append(pos, raw)
+	}
+	return pos, true
+}
+
+// auditMarkVerdict extracts the verdict positional argument ("open",
+// "confirmed", "fixed", or "rejected") from a `wp audit mark ...` command
+// slice, skipping value-taking flags (-m, --message, --note, --issue,
+// --evidence, -p, --project, --reason). Returns "open"/"confirmed" immediately
+// if present so callers fail closed; returns "" when no verdict is found.
+func auditMarkVerdict(cmd string) string {
+	pos, ok := auditMarkPositionals(cmd)
+	if !ok {
+		return ""
+	}
+	settled := ""
+	for _, raw := range pos {
 		switch strings.ToLower(strings.TrimRight(raw, ".,;:!?\"')")) {
 		case "open":
 			return "open"
@@ -281,7 +510,7 @@ func auditTitleRequestsOpenOrConfirm(title string) bool {
 // wp audit mark with a settled verdict rejected|fixed).
 func isPreShipCellCmd(cmd string) bool {
 	cmd = strings.TrimSpace(cmd)
-	if cmd == "" || shellCompoundOpRE.MatchString(cmd) || auditReopenRE.MatchString(cmd) {
+	if cmd == "" || hasShellCompoundOrRedirect(cmd) || auditReopenRE.MatchString(cmd) {
 		return false
 	}
 	if auditMarkCmdRE.MatchString(cmd) {
@@ -293,13 +522,13 @@ func isPreShipCellCmd(cmd string) bool {
 
 // isReadOnlyPRDiagnosticCellCmd reports whether cmd is a single, non-compound
 // read-only diagnostic fetch (e.g. curl/wget of a CodeQL report, wp codeql, or
-// gh pr view) without HTTP mutation flags.
+// gh pr view) without HTTP mutation, file-writing, or redirection constructs.
 func isReadOnlyPRDiagnosticCellCmd(cmd string) bool {
 	cmd = strings.TrimSpace(cmd)
-	if cmd == "" || shellCompoundOpRE.MatchString(cmd) || auditReopenRE.MatchString(cmd) || auditMarkCmdRE.MatchString(cmd) {
+	if cmd == "" || hasShellCompoundOrRedirect(cmd) || auditReopenRE.MatchString(cmd) || auditMarkCmdRE.MatchString(cmd) {
 		return false
 	}
-	return readOnlyPRDiagCmdRE.MatchString(cmd) && !mutatingHTTPFlagRE.MatchString(cmd)
+	return readOnlyPRDiagCmdRE.MatchString(cmd) && !hasMutatingHTTPFlags(cmd)
 }
 
 // extractAuditFindingRefs extracts explicit (auditID, ordinal) references from
@@ -379,7 +608,12 @@ func extractAuditFindingRefs(title string, cells []CellInput) (refs []auditFindi
 		if auditReopenRE.MatchString(cmd) {
 			return nil, false
 		}
-		if shellCompoundOpRE.MatchString(cmd) || !auditMarkCmdRE.MatchString(cmd) {
+		if hasShellCompoundOrRedirect(cmd) || !auditMarkCmdRE.MatchString(cmd) {
+			hasNonAuditCell = true
+			continue
+		}
+		pos, ok := auditMarkPositionals(cmd)
+		if !ok {
 			hasNonAuditCell = true
 			continue
 		}
@@ -392,7 +626,7 @@ func extractAuditFindingRefs(title string, cells []CellInput) (refs []auditFindi
 			continue
 		}
 		before := len(refs)
-		if !parseText(cmd) {
+		if !parseText(strings.Join(pos, " ")) {
 			return nil, false
 		}
 		if len(refs) > before {
@@ -431,7 +665,7 @@ func extractAuditFindingRefs(title string, cells []CellInput) (refs []auditFindi
 // exactly one pull request (owner/repo#N, or "PR N" / "pull request #N" with
 // defaultRepo) and is not a post-merge/backport/revert request.
 func extractSingleTitlePRRef(title, defaultRepo string) (string, int, bool) {
-	if postMergeTitleRE.MatchString(title) {
+	if isPostCompletionOrPrereqTitle(title) {
 		return "", 0, false
 	}
 	type prKey struct {
@@ -483,7 +717,7 @@ func isPreShipWorkflowRequest(kind, title string, cells []CellInput) bool {
 	if kind != RequestAction && kind != RequestCommand {
 		return false
 	}
-	if postMergeTitleRE.MatchString(title) || preShipVetoRE.MatchString(title) || auditCompoundTitleRE.MatchString(title) || auditReopenRE.MatchString(title) || auditTitleRequestsOpenOrConfirm(title) {
+	if isPostCompletionOrPrereqTitle(title) || preShipVetoRE.MatchString(title) || auditCompoundTitleRE.MatchString(title) || auditReopenRE.MatchString(title) || auditTitleRequestsOpenOrConfirm(title) {
 		return false
 	}
 	hasAnyCell := false
@@ -508,7 +742,7 @@ func isPreShipWorkflowRequest(kind, title string, cells []CellInput) bool {
 // executable cells—when present—are strictly pre-ship commands or a single
 // read-only CodeQL diagnostic command, never compound or arbitrary ops cells.
 func isPreMergePRRequest(kind, title string, cells []CellInput) bool {
-	if postMergeTitleRE.MatchString(title) || preShipVetoRE.MatchString(title) || auditCompoundTitleRE.MatchString(title) || auditReopenRE.MatchString(title) || auditTitleRequestsOpenOrConfirm(title) {
+	if isPostCompletionOrPrereqTitle(title) || preShipVetoRE.MatchString(title) || auditCompoundTitleRE.MatchString(title) || auditReopenRE.MatchString(title) || auditTitleRequestsOpenOrConfirm(title) {
 		return false
 	}
 	if !preMergeFilingTitleRE.MatchString(title) {
@@ -722,7 +956,7 @@ func normalizeCellsKeyWithCwd(cells []CellInput, sessionCwd string) string {
 // (question, permission, change, or explicit pre-ship workflow/PR diagnostic)
 // rather than an external post-deploy/ops action or command.
 func isCodeScopedOrPreShip(kind, title string, cells []CellInput) bool {
-	if postMergeTitleRE.MatchString(title) {
+	if isPostCompletionOrPrereqTitle(title) {
 		return false
 	}
 	if kind == RequestQuestion || kind == RequestPermission || kind == RequestChange {
@@ -1080,27 +1314,23 @@ func (s *Service) checkFilingMootTx(ctx context.Context, t *tx, actor *Actor, pr
 			if stCat == "done" && isPreShipWorkflowRequest(in.Kind, in.Title, cells) {
 				return invalid("cannot file pre-ship request for %s: it is already %s (pass --new to file anyway)", key, stName)
 			}
-			var supKey, supStatus string
-			err := t.QueryRowContext(ctx, `SELECT p.key || '-' || s.number, st.name
-				FROM issue_relations ir
-				JOIN issues s ON s.id = ir.source_id
-				JOIN projects p ON p.id = s.project_id
-				JOIN statuses st ON st.id = s.status_id
-				WHERE ir.kind = 'supersedes' AND ir.target_id = ? AND st.category = 'done'
-				LIMIT 1`, issueID.Int64).Scan(&supKey, &supStatus)
-			if err == nil {
+			if _, supKey, supStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, t, actor, issueID.Int64, 0, false); err != nil {
+				return err
+			} else if found {
 				return invalid("cannot file request for %s: it was superseded by %s (%s) (pass --new to file anyway)", key, supKey, supStatus)
 			}
 		}
 	}
 
-	// 3. Audit findings explicitly targeted for marking/rejection are already settled.
-	if projectID.Valid {
+	// 3. Audit findings explicitly targeted by an audit-marking action/command
+	// are already settled. Prose questions, file changes, and permission
+	// requests are not audit-marking actions and are excluded.
+	if projectID.Valid && (in.Kind == RequestAction || in.Kind == RequestCommand) {
 		if refs, actionIntent := extractAuditFindingRefs(in.Title, cells); actionIntent && len(refs) > 0 {
 			if decided, _, summary, err := s.auditFindingsDecidedTx(ctx, t, projectID.Int64, refs); err != nil {
 				return err
 			} else if decided {
-				return invalid("cannot file request: %s; no human request is needed", summary)
+				return invalid("cannot file request: %s; no human request is needed (pass --new to file anyway)", summary)
 			}
 		}
 	}
@@ -1190,10 +1420,10 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 		}
 	}
 
-	// 2. Audit findings explicitly targeted by an audit-marking/fixing request
-	// are all settled (fixed/rejected) at or after the request was created so
-	// forced --new follow-up requests filed after settlement stay protected.
-	if r.projectID.Valid {
+	// 2. Audit findings explicitly targeted by an audit-marking/fixing
+	// action or command are all settled (fixed/rejected) at or after the
+	// request was created so forced --new follow-ups stay protected.
+	if r.projectID.Valid && (r.Kind == RequestAction || r.Kind == RequestCommand) {
 		if refs, actionIntent := extractAuditFindingRefs(r.Title, cells); actionIntent && len(refs) > 0 {
 			if decided, maxDecided, summary, err := s.auditFindingsDecidedTx(ctx, q, r.projectID.Int64, refs); err != nil {
 				return nil, err
@@ -1221,7 +1451,7 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 		var resolvedAt sql.NullInt64
 		err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number, st.name, st.category, i.resolved_at
 			FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-			WHERE i.id = ?`, targetIssueID.Int64).Scan(&key, &stName, &stCat, &resolvedAt)
+			WHERE i.id = ? AND i.draft = 0`, targetIssueID.Int64).Scan(&key, &stName, &stCat, &resolvedAt)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
@@ -1233,37 +1463,18 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 					Proof:     fmt.Sprintf("%s is %s", key, stName),
 				}, nil
 			}
-			// Superseded by a Done issue (since the request was filed, so --new
-			// follow-up requests filed after supersession stay protected).
-			var supKey, supStatus string
-			supErr := q.QueryRowContext(ctx, `SELECT p.key || '-' || s.number, st.name
-				FROM issue_relations ir
-				JOIN issues s ON s.id = ir.source_id
-				JOIN projects p ON p.id = s.project_id
-				JOIN statuses st ON st.id = s.status_id
-				WHERE ir.kind = 'supersedes' AND ir.target_id = ? AND st.category = 'done'
-				  AND max(ir.created_at, coalesce(s.resolved_at, 0)) >= ?
-				ORDER BY s.id DESC LIMIT 1`, targetIssueID.Int64, createdMS).Scan(&supKey, &supStatus)
-			if supErr == nil {
+			// Superseded by a visible non-draft Done issue, or marked duplicate
+			// of a visible non-draft resolved issue (since the request was filed).
+			if relKind, relKey, relStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, q, actor, targetIssueID.Int64, createdMS, true); err != nil {
+				return nil, err
+			} else if found {
+				proof := fmt.Sprintf("%s is superseded by %s (%s)", key, relKey, relStatus)
+				if relKind == "duplicates" {
+					proof = fmt.Sprintf("%s duplicates %s (%s)", key, relKey, relStatus)
+				}
 				return &mootProof{
 					Predicate: MootIssueSuperseded,
-					Proof:     fmt.Sprintf("%s is superseded by %s (%s)", key, supKey, supStatus),
-				}, nil
-			}
-			// Marked duplicate of a resolved issue (since the request was filed).
-			var dupKey, dupStatus string
-			dupErr := q.QueryRowContext(ctx, `SELECT p.key || '-' || t2.number, st.name
-				FROM issue_relations ir
-				JOIN issues t2 ON t2.id = ir.target_id
-				JOIN projects p ON p.id = t2.project_id
-				JOIN statuses st ON st.id = t2.status_id
-				WHERE ir.kind = 'duplicates' AND ir.source_id = ? AND st.category IN ('done', 'canceled')
-				  AND max(ir.created_at, coalesce(t2.resolved_at, 0)) >= ?
-				LIMIT 1`, targetIssueID.Int64, createdMS).Scan(&dupKey, &dupStatus)
-			if dupErr == nil {
-				return &mootProof{
-					Predicate: MootIssueSuperseded,
-					Proof:     fmt.Sprintf("%s duplicates %s (%s)", key, dupKey, dupStatus),
+					Proof:     proof,
 				}, nil
 			}
 			if stCat == "done" && resolvedAfterAsk && isCodeScopedOrPreShip(r.Kind, r.Title, cells) {

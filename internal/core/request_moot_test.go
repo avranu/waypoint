@@ -2048,3 +2048,663 @@ func TestAudit6498RegressionsWP2856AndWP2858(t *testing.T) {
 		}
 	})
 }
+
+// TestAudit6634RegressionsWP2856AndWP2858 covers every finding from audit #6634:
+//   - 6634.1: private-project and draft issues never leak through supersedes,
+//     duplicates, or background sweep title resolution.
+//   - 6634.2: prerequisite-gated and post-merge titles are not auto-linked to
+//     issue_id, not auto-dismissed on Done, and not moot-withdrawable on Done.
+//   - 6634.3: completeSucceededCommand writes request.ran into audit_log.
+//   - 6634.4: free-model filer gateway withdrawal accepts Tier 2 assessor
+//     matching VerifierBar while still failing closed for Tier 1 / unrecorded.
+//   - 6634.5: audit-finding settlement checks only apply to Action/Command.
+//   - 6634.6: wp audit mark parses --message as a value flag and ignores
+//     numbers inside quoted flag text when extracting finding refs.
+//   - 6634.7: shell background (&), command substitution ($(), backticks),
+//     output redirection (>, >>), curl --json, and -o/-O/--output-document
+//     file writes fail closed on pre-ship and diagnostic classifiers.
+//   - 6634.8: closeStaleMootOpenRequests excludes automation/ and matches
+//     waypoint/ case-insensitively.
+func TestAudit6634RegressionsWP2856AndWP2858(t *testing.T) {
+	t.Run("6634.1_private_and_draft_issues_do_not_leak", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+
+		// Create a private project inaccessible to ana (non-admin).
+		secretKey, secretName := "SECRET", "Secret"
+		secretProj, err := r.s.CreateProject(r.ctx, r.admin, ProjectInput{Key: &secretKey, Name: &secretName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		doneSt := "Done"
+		canceledSt := "Cancelled"
+
+		visIss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Visible task"})
+		visIssDup := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Visible task dup"})
+		secretSup := r.issue(r.admin, IssueInput{Project: secretProj.Key, Title: "Secret superseder"})
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, secretSup.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		draftSup := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Draft superseder", Draft: true})
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, draftSup.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		draftCanceled := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Cancelled draft", Draft: true})
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, draftCanceled.Key, IssuePatch{Status: &canceledSt}); err != nil {
+			t.Fatal(err)
+		}
+
+		// File open requests BEFORE adding relations / draft status so sweep &
+		// withdrawal timestamps qualify.
+		openOnVis, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:  RequestAction,
+			Issue: visIss.Key,
+			Title: "Confirm rollout plan",
+		})
+		if err != nil {
+			t.Fatalf("file on visIss: %v", err)
+		}
+		openOnVisDup, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:  RequestAction,
+			Issue: visIssDup.Key,
+			Title: "Confirm duplicate rollout plan",
+		})
+		if err != nil {
+			t.Fatalf("file on visIssDup: %v", err)
+		}
+		openMentionDraft, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestAction,
+			Project: r.p.Key,
+			Title:   "Check notes for " + draftCanceled.Key,
+		})
+		if err != nil {
+			t.Fatalf("file mentioning draft key: %v", err)
+		}
+
+		// Link visIss <- supersedes <- secretSup and draftSup; link visIssDup -> duplicates -> secretSup and draftSup.
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		now := r.s.nowMS()
+		for _, rel := range []struct {
+			src, dst int64
+			kind     string
+		}{
+			{secretSup.ID, visIss.ID, "supersedes"},
+			{draftSup.ID, visIss.ID, "supersedes"},
+			{visIssDup.ID, secretSup.ID, "duplicates"},
+			{visIssDup.ID, draftSup.ID, "duplicates"},
+		} {
+			if _, err := r.s.db.W.Exec(`INSERT INTO issue_relations(source_id, target_id, kind, created_at) VALUES (?, ?, ?, ?)`,
+				rel.src, rel.dst, rel.kind, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Advance draftCanceled resolved_at after openMentionDraft creation.
+		if _, err := r.s.db.W.Exec(`UPDATE issues SET resolved_at = ? WHERE id = ?`, now, draftCanceled.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Filing on visIss must NOT reject or leak SECRET-1 / draft key.
+		if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:  RequestAction,
+			Issue: visIss.Key,
+			Title: "Follow-up rollout check",
+		}); err != nil {
+			t.Fatalf("filing on visIss leaked hidden superseder: %v", err)
+		}
+
+		// 2. Cross-agent withdrawal must fail closed without leaking hidden keys.
+		for _, ref := range []string{openOnVis.Ref, openOnVisDup.Ref, openMentionDraft.Ref} {
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, ref, "superseded"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("withdraw %s: err=%v, want ErrForbidden", ref, err)
+			}
+		}
+
+		// 3. Background moot sweep must NOT dismiss or leak SECRET / draft keys into Note.
+		r.s.CheckRequestWatches(r.ctx)
+		for _, ref := range []string{openOnVis.Ref, openOnVisDup.Ref, openMentionDraft.Ref} {
+			got, err := r.s.GetRequest(r.ctx, r.ana, ref, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State != RequestOpen || strings.Contains(got.Note, "SECRET") || strings.Contains(got.Note, draftSup.Key) || strings.Contains(got.Note, draftCanceled.Key) {
+				t.Fatalf("%s leaked hidden issue during sweep: state=%s note=%q", ref, got.State, got.Note)
+			}
+		}
+	})
+
+	t.Run("6634.2_prereq_and_postmerge_requests_survive_done", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		prereq := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Release feature X"})
+		inProg := "In Progress"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, prereq.Key, IssuePatch{Status: &inProg}); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name     string
+			in       RequestInput
+			wantLink bool
+		}{
+			{
+				name: "unlinked_question_once_released",
+				in: RequestInput{
+					Kind:      RequestQuestion,
+					Project:   r.p.Key,
+					Title:     "Which region should run the experiment once " + prereq.Key + " is released?",
+					Questions: choiceQ(),
+				},
+			},
+			{
+				name: "unlinked_change_after_deploys",
+				in: RequestInput{
+					Kind:    RequestChange,
+					Project: r.p.Key,
+					Title:   "Enable flag after " + prereq.Key + " deploys",
+					Files:   []RequestFileInput{{Path: "flags.yaml", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}},
+				},
+			},
+			{
+				name: "unlinked_permission_once_released",
+				in: RequestInput{
+					Kind:      RequestPermission,
+					Project:   r.p.Key,
+					Title:     "Allow deploy tool once " + prereq.Key + " is released",
+					Tool:      "Bash",
+					ToolInput: json.RawMessage(`{"command":"make enable-flag"}`),
+				},
+			},
+			{
+				name: "explicitly_linked_question_once_released",
+				in: RequestInput{
+					Kind:      RequestQuestion,
+					Issue:     prereq.Key,
+					Title:     "Confirm target cohort once " + prereq.Key + " is released",
+					Questions: choiceQ(),
+				},
+				wantLink: true,
+			},
+		}
+
+		var filed []*Request
+		for _, tc := range cases {
+			req, _, err := r.s.CreateRequest(r.ctx, r.agent, tc.in)
+			if err != nil {
+				t.Fatalf("%s: CreateRequest failed: %v", tc.name, err)
+			}
+			if !tc.wantLink && req.Issue != nil {
+				t.Fatalf("%s: unexpectedly auto-linked issue %+v", tc.name, req.Issue)
+			}
+			filed = append(filed, req)
+		}
+
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		doneSt := "Done"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, prereq.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		r.s.CheckRequestWatches(r.ctx)
+
+		for i, tc := range cases {
+			req := filed[i]
+			got, err := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State != RequestOpen {
+				t.Fatalf("%s (%s): wrongly auto-dismissed on Done: state=%s note=%q", tc.name, req.Ref, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "prereq done"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s (%s): wrongly moot-withdrawn on Done: err=%v, want ErrForbidden", tc.name, req.Ref, err)
+			}
+		}
+	})
+
+	t.Run("6634.3_completeSucceededCommand_records_audit_log", func(t *testing.T) {
+		r := newReqEnv(t)
+		run := r.runner()
+		zero := 0
+
+		q := r.ask(RequestInput{Kind: RequestCommand, Title: "Run audited command", Cells: []CellInput{{Command: "make verify"}}})
+		if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, ""); err != nil {
+			t.Fatal(err)
+		}
+		run.finish(r, 1, RunnerJob{State: "done", ExitCode: &zero, Output: "ok\n"})
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0); got.State != RequestDone {
+			t.Fatalf("command state = %s, want done", got.State)
+		}
+		var count int
+		var actorCol, detail string
+		if err := r.s.db.R.QueryRow(`SELECT count(*), coalesce(max(actor), ''), coalesce(max(detail), '') FROM audit_log WHERE action = 'request.ran' AND target_id = ?`, q.ID).
+			Scan(&count, &actorCol, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 || actorCol == "" || !strings.Contains(detail, "exited 0") {
+			t.Fatalf("request.ran audit_log: count=%d actor=%q detail=%q, want 1 row with actor and detail", count, actorCol, detail)
+		}
+	})
+
+	t.Run("6634.4_free_model_filer_gateway_tier2_assessor_succeeds", func(t *testing.T) {
+		r := newReqEnv(t)
+
+		var assessorModel atomic.Value
+		assessorModel.Store("grok-4.7")
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "chatcmpl-free-filer-test",
+				"model": assessorModel.Load().(string),
+				"choices": []map[string]any{{
+					"index":         0,
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": `{"approve_withdrawal":true,"reason_solid":true,"safe_to_withdraw":true,"assessment":"Concrete replacement verified."}`},
+				}},
+			})
+		}))
+		t.Cleanup(gw.Close)
+		r.s.LLM = gatewayClient()
+		if err := r.s.EnsureLLMGateway(r.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		pid := r.s.gatewayID(r.ctx)
+		if err := r.s.SetAITask(r.ctx, r.admin, "review", pid, "review", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		makeSession := func(cliID, agentName, model, effort string) *Actor {
+			ag := agentActor(r.ana, agentName)
+			res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", cliID, "SessionStart", func(h *HookEvent) {
+				h.Model = model
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if effort != "" {
+				if _, err := r.s.db.W.Exec(`INSERT INTO session_observed(session_id, kind, value, source, at) VALUES (?, 'effort', ?, 'transcript', ?)`, res.Session, effort, r.s.nowMS()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := *ag
+			a.Session = res.Session
+			return &a
+		}
+
+		freeFiler := makeSession("sess-free", "opencode/agent", "opencode/muse-spark-1.3-free", "")
+		opusHigh := makeSession("sess-opus", "anthropic/claude-code", "claude-opus-5-5", "high")
+
+		req, _, err := r.s.CreateRequest(r.ctx, freeFiler, RequestInput{
+			Kind:  RequestAction,
+			Title: "Restart legacy staging worker",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Tier 2 gateway assessor (grok-4.7, matching VerifierBar) must succeed.
+		got, err := r.s.WithdrawRequest(r.ctx, opusHigh, req.Ref, "Legacy staging worker was removed in PR #910; restarting it is a no-op.")
+		if err != nil {
+			t.Fatalf("withdraw free-model request with Tier 2 assessor failed: %v", err)
+		}
+		if got.State != RequestWithdrawn || got.Result.WithdrawalAssessor != "grok-4.7" {
+			t.Fatalf("withdrawn result = %+v, want withdrawn by grok-4.7", got.Result)
+		}
+
+		// Tier 1 gateway assessor must still fail closed even for a free-model filer.
+		req2, _, err := r.s.CreateRequest(r.ctx, freeFiler, RequestInput{
+			Kind:  RequestAction,
+			Title: "Restart second legacy worker",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assessorModel.Store("gemini-4-flash")
+		if _, err := r.s.WithdrawRequest(r.ctx, opusHigh, req2.Ref, "Legacy worker removed in PR #910."); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("tier-1 assessor on free-model filer: err=%v, want ErrForbidden", err)
+		}
+	})
+
+	t.Run("6634.5_audit_finding_settlement_gated_to_action_and_command", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		seedAuditFinding(t, r.env, r.p.ID, 620, 1, "rejected")
+		seedAuditFinding(t, r.env, r.p.ID, 620, 2, "open")
+
+		// Non-action/command kinds mentioning an already-rejected finding must be accepted at filing.
+		alreadySettledCases := []RequestInput{
+			{
+				Kind:      RequestQuestion,
+				Project:   r.p.Key,
+				Title:     "Should we reject audit finding 620.1 or leave it open?",
+				Questions: choiceQ(),
+			},
+			{
+				Kind:    RequestChange,
+				Project: r.p.Key,
+				Title:   "Fix audit finding 620.1 in handler.go",
+				Files:   []RequestFileInput{{Path: "handler.go", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}},
+			},
+			{
+				Kind:      RequestPermission,
+				Project:   r.p.Key,
+				Title:     "Allow tool to resolve audit finding 620.1",
+				Tool:      "Bash",
+				ToolInput: json.RawMessage(`{"command":"go test ./..."}`),
+			},
+		}
+		for _, in := range alreadySettledCases {
+			if _, _, err := r.s.CreateRequest(r.ctx, r.agent, in); err != nil {
+				t.Fatalf("%s (%q) wrongly rejected at filing: %v", in.Kind, in.Title, err)
+			}
+		}
+
+		// File all three kinds while 620.2 is open, then reject 620.2: none may
+		// be auto-dismissed or moot-withdrawn.
+		var openReqs []*Request
+		for _, in := range []RequestInput{
+			{
+				Kind:      RequestQuestion,
+				Project:   r.p.Key,
+				Title:     "Should we reject audit finding 620.2?",
+				Questions: choiceQ(),
+			},
+			{
+				Kind:    RequestChange,
+				Project: r.p.Key,
+				Title:   "Fix audit finding 620.2 in handler.go",
+				Files:   []RequestFileInput{{Path: "handler2.go", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}},
+			},
+			{
+				Kind:      RequestPermission,
+				Project:   r.p.Key,
+				Title:     "Allow tool to resolve audit finding 620.2",
+				Tool:      "Bash",
+				ToolInput: json.RawMessage(`{"command":"go test ./internal/core"}`),
+			},
+		} {
+			req, _, err := r.s.CreateRequest(r.ctx, r.agent, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			openReqs = append(openReqs, req)
+		}
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		if _, err := r.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', decided_at = ? WHERE audit_id = 620 AND ordinal = 2`, r.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		r.s.CheckRequestWatches(r.ctx)
+		for _, req := range openReqs {
+			if got, _ := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0); got.State != RequestOpen {
+				t.Fatalf("%s (%s) wrongly auto-dismissed on finding settle: state=%s note=%q", req.Kind, req.Ref, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "finding settled"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s (%s) wrongly moot-withdrawn on finding settle: err=%v, want ErrForbidden", req.Kind, req.Ref, err)
+			}
+		}
+	})
+
+	t.Run("6634.6_audit_mark_message_flag_and_quoted_decimals", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		seedAuditFinding(t, r.env, r.p.ID, 630, 1, "rejected")
+		seedAuditFinding(t, r.env, r.p.ID, 630, 2, "open")
+
+		// --message open must NOT be read as an "open" verdict; 630.1 is rejected -> rejected at filing.
+		if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestCommand,
+			Project: r.p.Key,
+			Title:   "Mark 630.1 rejected",
+			Cells:   []CellInput{{Command: `wp audit mark 630.1 rejected --message open`}},
+		}); !IsInvalid(err) || !strings.Contains(err.Error(), "already decided") {
+			t.Fatalf("--message open command on rejected finding: err=%v, want invalid already decided", err)
+		}
+
+		// Missing verdict with --message rejected must NOT be treated as settled.
+		noVerdict, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestCommand,
+			Project: r.p.Key,
+			Title:   "Run audit command",
+			Cells:   []CellInput{{Command: `wp audit mark 630.1 --message rejected`}},
+		})
+		if err != nil {
+			t.Fatalf("command without verdict wrongly rejected at filing: %v", err)
+		}
+		r.s.CheckRequestWatches(r.ctx)
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, noVerdict.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("command without verdict wrongly auto-dismissed: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Quoted decimal "Go 1.24 false positive" must NOT produce phantom finding 1.24.
+		if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestCommand,
+			Project: r.p.Key,
+			Title:   "Reject 630.1",
+			Cells:   []CellInput{{Command: `wp audit mark 630.1 rejected -m "Go 1.24 false positive"`}},
+		}); !IsInvalid(err) || !strings.Contains(err.Error(), "already decided") {
+			t.Fatalf("quoted decimal in -m broke finding extraction: err=%v, want invalid already decided", err)
+		}
+
+		// Also prove sweep + cross-agent withdrawal work cleanly with quoted decimal once 630.2 settles.
+		reqDec, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestCommand,
+			Project: r.p.Key,
+			Title:   "Reject 630.2",
+			Cells:   []CellInput{{Command: `wp audit mark 630.2 rejected --message "Go 1.24 false positive"`}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		if _, err := r.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', decided_at = ? WHERE audit_id = 630 AND ordinal = 2`, r.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		gotW, err := r.s.WithdrawRequest(r.ctx, supervisor, reqDec.Ref, "630.2 already rejected")
+		if err != nil || gotW.State != RequestWithdrawn || gotW.Result.MootPredicate != MootAuditFindingsDecided {
+			t.Fatalf("withdraw with quoted decimal failed: err=%v got=%+v", err, gotW)
+		}
+	})
+
+	t.Run("6634.7_shell_background_subst_redirect_and_http_mutations", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+
+		f, err := r.s.CreateForge(r.ctx, r.admin, ForgeInput{
+			Kind:    ptr("forgejo"),
+			Name:    ptr("Test Forge"),
+			BaseURL: ptr("https://git.example.com"),
+			Token:   ptr("tok"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		forgeID := f.ID
+		now := r.s.nowMS()
+		if _, err := r.s.db.W.Exec(`INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, 'acme/app', 0, ?, '')`, r.p.ID, forgeID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at)
+			VALUES (?, 'acme/app', 99, 'PR 99', 'dev', 'https://git.example.com/acme/app/pulls/99', 'main', 'feat-99', 'abc', 'open', ?, ?)`,
+			forgeID, now, now); err != nil {
+			t.Fatal(err)
+		}
+		iss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Shipped issue"})
+
+		unsafeCases := []struct {
+			name string
+			in   RequestInput
+		}{
+			{
+				name: "bg_exec_preship",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Run wp ship",
+					Cells: []CellInput{{Command: "wp ship & make deploy-prod"}},
+				},
+			},
+			{
+				name: "cmd_subst_dollar_preship",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Run wp ship",
+					Cells: []CellInput{{Command: "wp ship $(make deploy-prod)"}},
+				},
+			},
+			{
+				name: "cmd_subst_dquote_preship",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Run wp ship",
+					Cells: []CellInput{{Command: `wp ship -m "$(make deploy-prod)"`}},
+				},
+			},
+			{
+				name: "cmd_subst_backtick_preship",
+				in: RequestInput{
+					Kind:  RequestCommand,
+					Issue: iss.Key,
+					Title: "Run wp ship",
+					Cells: []CellInput{{Command: "wp ship `make deploy-prod`"}},
+				},
+			},
+			{
+				name: "curl_json_post_codeql",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 99",
+					Cells:   []CellInput{{Command: `curl --json '{"deploy":true}' https://api.example.com`}},
+				},
+			},
+			{
+				name: "curl_output_short_codeql",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 99",
+					Cells:   []CellInput{{Command: "curl -sLo /tmp/out.md https://api.example.com/99.md"}},
+				},
+			},
+			{
+				name: "curl_output_long_codeql",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 99",
+					Cells:   []CellInput{{Command: "curl --output /tmp/out.md https://api.example.com/99.md"}},
+				},
+			},
+			{
+				name: "curl_remote_name_codeql",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 99",
+					Cells:   []CellInput{{Command: "curl -O https://api.example.com/99.md"}},
+				},
+			},
+			{
+				name: "wget_output_doc_codeql",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 99",
+					Cells:   []CellInput{{Command: "wget --output-document /etc/app.conf https://api.example.com/99.md"}},
+				},
+			},
+			{
+				name: "cat_redirect_codeql",
+				in: RequestInput{
+					Kind:    RequestCommand,
+					Project: r.p.Key,
+					Title:   "Paste the failed CodeQL report for PR 99",
+					Cells:   []CellInput{{Command: "cat report > /etc/app.conf"}},
+				},
+			},
+		}
+
+		var filed []*Request
+		for _, tc := range unsafeCases {
+			req, _, err := r.s.CreateRequest(r.ctx, r.agent, tc.in)
+			if err != nil {
+				t.Fatalf("%s: CreateRequest failed: %v", tc.name, err)
+			}
+			filed = append(filed, req)
+		}
+
+		// Finish issue and merge PR #99, then run stale sweep.
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		doneSt := "Done"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, iss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ? WHERE forge_id = ? AND repo = 'acme/app' AND number = 99`,
+			r.s.nowMS(), r.s.nowMS(), forgeID); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		r.s.CheckRequestWatches(r.ctx)
+
+		for i, tc := range unsafeCases {
+			req := filed[i]
+			if got, _ := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0); got.State != RequestOpen {
+				t.Fatalf("%s (%s): wrongly auto-dismissed: state=%s note=%q", tc.name, req.Ref, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "done/merged"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s (%s): wrongly moot-withdrawn: err=%v, want ErrForbidden", tc.name, req.Ref, err)
+			}
+			tc2 := tc.in
+			tc2.Body = "filed after done/merge: " + tc.name
+			if _, _, err := r.s.CreateRequest(r.ctx, r.agent, tc2); err != nil {
+				t.Fatalf("%s: wrongly rejected at filing after done/merge: %v", tc.name, err)
+			}
+		}
+
+		// Positive check: read-only curl with quoted URL query string (& inside single quotes) IS still recognized.
+		if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:    RequestCommand,
+			Project: r.p.Key,
+			Title:   "Paste the failed CodeQL report for PR 99",
+			Cells:   []CellInput{{Command: "curl -sS 'https://api.example.com/99.md?a=1&b=2'"}},
+		}); !IsInvalid(err) || !strings.Contains(err.Error(), "already merged") {
+			t.Fatalf("read-only curl with quoted query string: err=%v, want invalid already merged", err)
+		}
+	})
+
+	t.Run("6634.8_moot_sweep_excludes_automation_and_case_insensitive_waypoint", func(t *testing.T) {
+		r := newReqEnv(t)
+		seedAuditFinding(t, r.env, r.p.ID, 640, 1, "open")
+
+		autoReq, _, err := r.s.CreateRequest(r.ctx, &Actor{User: r.ana.User, Agent: "automation/nightly"}, RequestInput{
+			Kind:    RequestAction,
+			Project: r.p.Key,
+			Title:   "Reject audit finding 640.1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wpUpperReq, _, err := r.s.CreateRequest(r.ctx, &Actor{User: r.ana.User, Agent: "Waypoint/babysit"}, RequestInput{
+			Kind:    RequestAction,
+			Project: r.p.Key,
+			Title:   "Reject audit finding 640.1",
+			Body:    "second distinct body",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		if _, err := r.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', decided_at = ? WHERE audit_id = 640 AND ordinal = 1`, r.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		r.s.CheckRequestWatches(r.ctx)
+
+		for _, ref := range []string{autoReq.Ref, wpUpperReq.Ref} {
+			if got, _ := r.s.GetRequest(r.ctx, r.ana, ref, 0); got.State != RequestOpen {
+				t.Fatalf("server-owned request %s wrongly dismissed by moot sweep: state=%s note=%q", ref, got.State, got.Note)
+			}
+		}
+	})
+}
