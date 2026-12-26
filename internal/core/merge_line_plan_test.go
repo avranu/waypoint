@@ -19,7 +19,8 @@ func onTip(en lineEntry, passed, running bool) lineEntry {
 }
 
 func branch(en lineEntry) lineEntry  { en.Branch = true; return en }
-func urgentE(en lineEntry) lineEntry { en.Urgent = true; return en }
+func urgentE(en lineEntry) lineEntry { en.Urgent, en.FullUrgent = true, true; return en }
+func fixerE(en lineEntry) lineEntry  { en.Urgent, en.FullUrgent = true, false; return en }
 
 // cand makes a candidate id over the pull requests ns in order.
 func cand(id int64, state string, ns ...int) lineCand {
@@ -189,15 +190,24 @@ func TestPlanLine(t *testing.T) {
 		{name: "saturated non-urgent batch covering uncovered second urgent PR behind on-tip urgent front upgrades", snap: lineSnap{
 			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
 			Cands: []lineCand{cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1, 2)}},
-		{name: "saturated non-urgent batch covering uncovered second urgent PR behind place-1 urgent candidate ends", snap: lineSnap{
+		{name: "saturated non-urgent batch covering uncovered second urgent PR behind place-1 urgent candidate upgrades to urgent prefix", snap: lineSnap{
 			Entries: []lineEntry{urgentE(e(1)), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
-			Cands: []lineCand{urgentC(cand(5, candRunning, 1)), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane)}},
+			Cands: []lineCand{urgentC(cand(5, candRunning, 1)), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1, 2)}},
+		{name: "saturated non-urgent batch covering uncovered urgent PR behind non-urgent place-1 candidate upgrades to urgent prefix", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
+			Cands: []lineCand{cand(5, candRunning, 1), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1, 2)}},
+		{name: "saturated non-urgent batch covering urgent PR behind place-1 candidate is kept when urgent prefix already tried", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3, Tried: tried([]int{1, 2}),
+			Cands: []lineCand{cand(5, candRunning, 1), cand(6, candRunning, 1, 2, 3)}}},
 		{name: "saturated non-urgent batch behind urgent candidate covering all urgent entries is kept", snap: lineSnap{
 			Entries: []lineEntry{urgentE(e(1)), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
 			Cands: []lineCand{urgentC(cand(5, candRunning, 1, 2)), cand(6, candRunning, 1, 2, 3)}}},
-		{name: "saturated rerun-exhausted failing urgent candidate does not shield non-urgent batch", snap: lineSnap{
+		{name: "saturated rerun-exhausted failing urgent candidate splits without cancelling non-urgent batch when no urgent replacement can start", snap: lineSnap{
 			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
-			Cands: []lineCand{urgentC(rerun(cand(5, candFailed, 1, 2))), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), ends(5, endBatchSplit), start(1)}},
+			Cands: []lineCand{urgentC(rerun(cand(5, candFailed, 1, 2))), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(5, endBatchSplit)}},
+		{name: "saturated rerun-exhausted failing urgent candidate falls back to urgent front and upgrades non-urgent batch", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
+			Cands: []lineCand{urgentC(rerun(cand(5, candFailed, 1, 2))), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(5, endBatchSplit), ends(6, endUrgentLane), startUrgent(1)}},
 		{name: "saturated urgent candidate due for rerun still shields speculative non-urgent batch", snap: lineSnap{
 			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
 			Cands: []lineCand{urgentC(cand(5, candFailed, 1, 2)), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{{Kind: lineRerun, Cand: 5}}},
@@ -213,12 +223,42 @@ func TestPlanLine(t *testing.T) {
 		{name: "red base base-only failed non-urgent candidate ends base_red even when front is urgent", snap: lineSnap{
 			BaseRed: true, Entries: []lineEntry{urgentE(e(1))},
 			Cands: []lineCand{baseOnly(cand(5, candFailed, 1))}}, want: []lineAction{ends(5, endBaseRed)}},
+		{name: "ci-urgent front on tip with urgent full run keeps existing place-1 candidate instead of cancelling without replacement", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), false, true)},
+			Cands:   []lineCand{cand(5, candRunning, 1)}}},
+		{name: "base-recovery fixer without ci-urgent on tip with normal full run starts urgent place-1 candidate", snap: lineSnap{
+			BaseRed: true, FrontFixes: true, Entries: []lineEntry{onTip(fixerE(e(1)), false, true), e(2)}}, want: []lineAction{startUrgent(1)}},
+		{name: "base-recovery fixer without ci-urgent on tip with normal full run upgrades running place-1 candidate", snap: lineSnap{
+			BaseRed: true, FrontFixes: true, Entries: []lineEntry{onTip(fixerE(e(1)), false, true), e(2)},
+			Cands: []lineCand{cand(5, candRunning, 1)}}, want: []lineAction{ends(5, endUrgentLane), startUrgent(1)}},
+		{name: "saturated base-recovery fixer without ci-urgent on tip with normal full run upgrades running place-1 candidate", snap: lineSnap{
+			BaseRed: true, FrontFixes: true, Saturated: true, BatchDepth: 3, Entries: []lineEntry{onTip(fixerE(e(1)), false, true), e(2)},
+			Cands: []lineCand{cand(5, candRunning, 1)}}, want: []lineAction{ends(5, endUrgentLane), startUrgent(1)}},
+		{name: "conflict ejection does not spuriously cancel running candidate for urgent lane on the same step", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1)), e(2)},
+			Cands:   []lineCand{cand(5, candRunning, 1), func() lineCand { c := cand(6, candConflict, 1, 2); c.ConflictPR = 20; return c }()}},
+			want: []lineAction{eject(2, 6, true)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := planLine(tt.snap)
 			for i := range got {
 				got[i].Why = ""
+			}
+			// Atomic urgent-upgrade invariant: never cancel a candidate for
+			// the urgent lane without starting an urgent replacement in the
+			// same step.
+			var hasEndUrgent, hasStartUrgent bool
+			for _, a := range got {
+				if a.Kind == lineEnd && a.End == endUrgentLane {
+					hasEndUrgent = true
+				}
+				if a.Kind == lineStart && a.Urgent {
+					hasStartUrgent = true
+				}
+			}
+			if hasEndUrgent && !hasStartUrgent {
+				t.Errorf("planLine emitted %s without a paired urgent start: %+v", endUrgentLane, got)
 			}
 			if len(got) == 0 && len(tt.want) == 0 {
 				return

@@ -2615,6 +2615,63 @@ func TestLineBaseRecoveryFixerUsesUrgentCandidateBranch(t *testing.T) {
 			t.Errorf("base-recovery candidate branch = %q, want wp-queue/...-urgent", b)
 		}
 	})
+	t.Run("fixer_on_tip_full_running_without_label_gets_urgent_branch", func(t *testing.T) {
+		se := newStackEnv(t)
+		se.redBase("ci / lint (push)")
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET armed_at = NULL, queued_at = NULL WHERE number IN (7, 8, 9)`); err != nil {
+			t.Fatal(err)
+		}
+		const head10 = "aaaa1010aaaa"
+		se.pullHook("opened", ForgePR{
+			Number: 10, State: "open", Title: "Fix lint on main", HeadRef: "fix-lint", BaseRef: "main",
+			HeadSHA: head10, Author: "robin", URL: "https://forge.example.com/me/app/pulls/10",
+		})
+		se.s.Wait()
+		se.drain()
+		pr10 := se.pr(10)
+		// Disarm before polling checks so auto-arm does not merge #10 on tip
+		// before we put it in the markReadyByEdit full-running state.
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET armed_at = NULL, queued_at = NULL WHERE id = ?`, pr10.ID); err != nil {
+			t.Fatal(err)
+		}
+		se.sg.setChecks(head10,
+			CommitCheck{Name: "ci / backend (pull_request)", State: CheckSuccess, ID: 10, Description: "Successful in 4m"},
+			CommitCheck{Name: "ci / e2e (pull_request)", State: CheckSuccess, ID: 11, Description: "Has been skipped"},
+			CommitCheck{Name: "ci / lint (pull_request)", State: CheckSuccess, ID: 12, Description: "Successful in 1m"})
+		se.poll()
+		se.s.Wait()
+		// Simulate a person's PR marked ready by their own edit (WipAuto=0,
+		// ReadyAt set at head10 with ready_status_id=12 while full-tier checks
+		// have not yet reported a newer status): lineFrontFacts marks
+		// OnTip=true, FullRunning=true, FullUrgent=false (no ci-urgent label),
+		// so planLine must still start an urgent place-1 candidate.
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = ?, queued_at = ?, ready_at = ?, ready_sha = ?, ready_status_id = 12, ready_checks = ? WHERE id = ?`,
+			se.s.nowMS(), se.admin.User.ID, se.s.nowMS(), se.s.nowMS(), head10, `["ci / backend (pull_request)","ci / e2e (pull_request)","ci / lint (pull_request)"]`, pr10.ID); err != nil {
+			t.Fatal(err)
+		}
+		se.sg.behind = map[string]bool{}
+		ls, err := se.s.lineGather(se.ctx, lineRef{forge: pr10.ForgeID, repo: pr10.Repo, base: "main"})
+		if err != nil {
+			t.Fatalf("lineGather: %v", err)
+		}
+		if len(ls.snap.Entries) != 1 || !ls.snap.BaseRed || !ls.snap.FrontFixes || !ls.snap.Entries[0].OnTip || !ls.snap.Entries[0].FullRunning || ls.snap.Entries[0].FullUrgent || !ls.snap.Entries[0].Urgent {
+			t.Fatalf("unexpected gather snap: BaseRed=%v FrontFixes=%v Entries=%+v held=%+v", ls.snap.BaseRed, ls.snap.FrontFixes, ls.snap.Entries, ls.held)
+		}
+		se.s.lineChanged(se.ctx, lineRef{forge: pr10.ForgeID, repo: pr10.Repo, base: "main"})
+		se.s.Wait()
+		var live []*queueStack
+		for _, st := range se.stacks() {
+			if !st.Ended {
+				live = append(live, st)
+			}
+		}
+		if len(live) != 1 || len(live[0].Heads) != 1 || live[0].Heads[0].Number != 10 {
+			t.Fatalf("live candidates = %+v (all made: %q), want single live urgent fixer #10", live, strings.Join(se.madeHeads(), " "))
+		}
+		if b := live[0].Branch; !strings.HasPrefix(b, "wp-queue/") || !strings.HasSuffix(b, "-urgent") {
+			t.Errorf("on-tip base-recovery fixer candidate branch = %q, want wp-queue/...-urgent", b)
+		}
+	})
 	t.Run("non_fixer_stays_normal", func(t *testing.T) {
 		se := newStackEnv(t)
 		se.redBase("ci / nightly (push)")
