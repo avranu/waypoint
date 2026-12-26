@@ -746,21 +746,55 @@ func TestRunPeriodicFallbackAIUsesNeverPaidGatewayRouting(t *testing.T) {
 		}
 	}
 
-	// Runner-side periodic jobs configured with opencode/openllms/* must also
-	// set GatewayPaid="never" so openLLMsRoutingProxy enforces free-only routing.
-	rawJob, err := marshalPeriodicAgentJob(
-		periodicreview.ModelChoice{CLI: "opencode", Model: "openllms/review-verify"},
-		"verify", "https://git.example.com/me/app.git", "", AgentRead, false, false,
-	)
-	if err != nil {
-		t.Fatalf("marshalPeriodicAgentJob: %v", err)
+	// Runner-side periodic jobs configured with opencode/openllms/* must set
+	// GatewayPaid="never" so openLLMsRoutingProxy enforces free-only routing,
+	// while purpose routes (review-verify, review, code) also enforce
+	// GatewayWeakest=reviewFloorBar and bare opencode leaves both empty.
+	marshalCases := []struct {
+		name        string
+		choice      periodicreview.ModelChoice
+		wantWeakest string
+		wantPaid    string
+	}{
+		{
+			name:        "opencode_openllms_review_verify",
+			choice:      periodicreview.ModelChoice{CLI: "opencode", Model: "openllms/review-verify"},
+			wantWeakest: reviewFloorBar,
+			wantPaid:    "never",
+		},
+		{
+			name:        "opencode_openllms_free",
+			choice:      periodicreview.ModelChoice{CLI: "opencode", Model: "openllms/free"},
+			wantWeakest: "",
+			wantPaid:    "never",
+		},
+		{
+			name:        "opencode_bare",
+			choice:      periodicreview.ModelChoice{CLI: "opencode", Model: ""},
+			wantWeakest: "",
+			wantPaid:    "",
+		},
 	}
-	var job AgentJob
-	if err := json.Unmarshal(rawJob, &job); err != nil {
-		t.Fatalf("unmarshal periodic job: %v", err)
-	}
-	if job.GatewayPaid != "never" {
-		t.Errorf("marshalPeriodicAgentJob(opencode/openllms/*) GatewayPaid = %q, want never", job.GatewayPaid)
+	for _, tc := range marshalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawJob, err := marshalPeriodicAgentJob(
+				tc.choice,
+				"verify", "https://git.example.com/me/app.git", "", AgentRead, false, false,
+			)
+			if err != nil {
+				t.Fatalf("marshalPeriodicAgentJob(%+v): %v", tc.choice, err)
+			}
+			var job AgentJob
+			if err := json.Unmarshal(rawJob, &job); err != nil {
+				t.Fatalf("unmarshal periodic job: %v", err)
+			}
+			if job.GatewayWeakest != tc.wantWeakest {
+				t.Errorf("marshalPeriodicAgentJob(%+v) GatewayWeakest = %q, want %q", tc.choice, job.GatewayWeakest, tc.wantWeakest)
+			}
+			if job.GatewayPaid != tc.wantPaid {
+				t.Errorf("marshalPeriodicAgentJob(%+v) GatewayPaid = %q, want %q", tc.choice, job.GatewayPaid, tc.wantPaid)
+			}
+		})
 	}
 }
 
