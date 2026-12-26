@@ -1094,19 +1094,19 @@ func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
 		WindowDays: 7,
 		CI: CISnapshot{
 			BrokenDefaultBranches: []BrokenDefaultBranch{
-				{ProjectKey: "WP", Repo: "Jess/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
+				{ProjectKey: "WP", Repo: "Acme/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
 			},
 			FleetBrokenDefaultBranches: []BrokenDefaultBranch{
 				// Duplicate repo/branch should be deduplicated in the anomaly summary.
-				{ProjectKey: "WP", Repo: "jess/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
-				{ProjectKey: "OPEN", Repo: "Jess/openllms", Branch: "main", RunNumber: 88, Status: "cancelled", SHA: "def5678", AgeSec: 7200},
+				{ProjectKey: "WP", Repo: "acme/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
+				{ProjectKey: "OPEN", Repo: "Acme/openllms", Branch: "main", RunNumber: 88, Status: "cancelled", SHA: "def5678", AgeSec: 7200},
 			},
 			GreenUnarmedDrafts: []GreenUnarmedDraft{
-				{ProjectKey: "WP", Repo: "Jess/waypoint", Number: 901, Title: "Jess/waypoint#901 is a green unarmed draft (idle 3h)"},
+				{ProjectKey: "WP", Repo: "Acme/waypoint", Number: 901, Title: "Acme/waypoint#901 is a green unarmed draft (idle 3h)"},
 			},
 			FleetGreenUnarmedDrafts: []GreenUnarmedDraft{
-				{ProjectKey: "WP", Repo: "jess/waypoint", Number: 901, Title: "duplicate"},
-				{ProjectKey: "OPEN", Repo: "Jess/openllms", Number: 550, Title: "Jess/openllms#550 is a green unarmed draft (idle 4h)"},
+				{ProjectKey: "WP", Repo: "acme/waypoint", Number: 901, Title: "duplicate"},
+				{ProjectKey: "OPEN", Repo: "Acme/openllms", Number: 550, Title: "Acme/openllms#550 is a green unarmed draft (idle 4h)"},
 			},
 		},
 	}
@@ -1128,7 +1128,7 @@ func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
 	if mainRed.Severity != "high" || mainRed.Value != "2" {
 		t.Fatalf("main_red = %+v, want severity=high value=2", mainRed)
 	}
-	if !strings.Contains(mainRed.Summary, "Jess/waypoint main") || !strings.Contains(mainRed.Summary, "Jess/openllms main") {
+	if !strings.Contains(mainRed.Summary, "Acme/waypoint main") || !strings.Contains(mainRed.Summary, "Acme/openllms main") {
 		t.Fatalf("main_red summary missing repos: %q", mainRed.Summary)
 	}
 
@@ -1138,12 +1138,12 @@ func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
 	if greenDraft.Severity != "medium" || greenDraft.Value != "2" {
 		t.Fatalf("green_unarmed_draft = %+v, want severity=medium value=2", greenDraft)
 	}
-	if !strings.Contains(greenDraft.Summary, "Jess/waypoint#901") || !strings.Contains(greenDraft.Summary, "Jess/openllms#550") {
+	if !strings.Contains(greenDraft.Summary, "Acme/waypoint#901") || !strings.Contains(greenDraft.Summary, "Acme/openllms#550") {
 		t.Fatalf("green_unarmed_draft summary missing PRs: %q", greenDraft.Summary)
 	}
 
 	md := FormatSnapshotMarkdown(snap, ComputeDelta(nil, snap))
-	for _, want := range []string{"Broken default branches", "Jess/waypoint main", "Green unarmed draft PRs", "Jess/waypoint#901"} {
+	for _, want := range []string{"Broken default branches", "Acme/waypoint main", "Green unarmed draft PRs", "Acme/waypoint#901"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("FormatSnapshotMarkdown missing %q:\n%s", want, md)
 		}
@@ -1157,10 +1157,10 @@ func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
 		WindowDays: 7,
 		CI: CISnapshot{
 			FleetBrokenDefaultBranches: []BrokenDefaultBranch{
-				{ProjectKey: "OPEN", Repo: "Jess/openllms", Branch: "main", RunNumber: 88, Status: "failure", AgeSec: 3600},
+				{ProjectKey: "OPEN", Repo: "Acme/openllms", Branch: "main", RunNumber: 88, Status: "failure", AgeSec: 3600},
 			},
 			FleetGreenUnarmedDrafts: []GreenUnarmedDraft{
-				{ProjectKey: "OPEN", Repo: "Jess/openllms", Number: 550, Title: "fleet draft"},
+				{ProjectKey: "OPEN", Repo: "Acme/openllms", Number: 550, Title: "fleet draft"},
 			},
 		},
 		Errors: []CheckError{

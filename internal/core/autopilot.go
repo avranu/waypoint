@@ -290,14 +290,15 @@ type AutopilotProject struct {
 // project they can work in, the readings the limits look at, and how many
 // summaries wait to be read.
 type AutopilotOverview struct {
-	Defaults   AutopilotLimits     `json:"defaults"`  // what the person set
-	Effective  AutopilotLimits     `json:"effective"` // with Waypoint's defaults filled in
-	Waypoint   AutopilotLimits     `json:"waypoint"`  // Waypoint's own
-	Criteria   string              `json:"criteria"`  // the effective defaults' criteria in words
-	Pace       string              `json:"pace"`      // and their pace
-	Projects   []*AutopilotProject `json:"projects"`
-	Meter      *AutopilotMeter     `json:"meter"`
-	Unreviewed int                 `json:"unreviewed"`
+	Defaults       AutopilotLimits     `json:"defaults"`  // what the person set
+	Effective      AutopilotLimits     `json:"effective"` // with Waypoint's defaults filled in
+	Waypoint       AutopilotLimits     `json:"waypoint"`  // Waypoint's own
+	Criteria       string              `json:"criteria"`  // the effective defaults' criteria in words
+	Pace           string              `json:"pace"`      // and their pace
+	Projects       []*AutopilotProject `json:"projects"`
+	StepsTruncated bool                `json:"steps_truncated,omitempty"`
+	Meter          *AutopilotMeter     `json:"meter"`
+	Unreviewed     int                 `json:"unreviewed"`
 	// Spend: the week's-end plan (WP-262).
 	Spend *SpendPlan `json:"spend"`
 }
@@ -321,6 +322,7 @@ type AutopilotQuotaPool struct {
 	FiveSampled   *time.Time `json:"five_hour_sampled_at,omitempty"`
 	QuotaUnknown  bool       `json:"quota_unknown,omitempty"`
 	PausedBecause string     `json:"paused_because,omitempty"`
+	PausedReason  string     `json:"paused_reason,omitempty"`
 	QuotaHeld     string     `json:"quota_held,omitempty"`
 }
 
@@ -344,6 +346,7 @@ type AutopilotMeter struct {
 	QuotaUnknown  bool       `json:"quota_unknown,omitempty"`
 	MeasuredAt    time.Time  `json:"measured_at"`
 	PausedBecause string     `json:"paused_because,omitempty"` // the default limits' verdict now
+	PausedReason  string     `json:"paused_reason,omitempty"`  // canonical pause category (hourly, quota_guard, five_hour, week, week_max, limit)
 	// QuotaOffUntil: the person turned the quota limits off until then;
 	// QuotaHeld is what they would pause for now if they were on.
 	QuotaOffUntil *time.Time `json:"quota_off_until,omitempty"`
@@ -430,10 +433,11 @@ func (s *Service) AutopilotOverview(ctx context.Context, a *Actor) (*AutopilotOv
 	if err != nil {
 		return nil, err
 	}
-	steps, err := s.autopilotSteps(ctx, uid, 0)
+	steps, stepsTruncated, err := s.autopilotSteps(ctx, uid, 0)
 	if err != nil {
 		return nil, err
 	}
+	o.StepsTruncated = stepsTruncated
 	open, err := s.autopilotOpenSessions(ctx, uid)
 	if err != nil {
 		return nil, err
@@ -486,10 +490,14 @@ func (s *Service) AutopilotOverview(ctx context.Context, a *Actor) (*AutopilotOv
 			p.QuotaHeld, _ = quotaPaused(pm, o.Effective, now)
 		} else {
 			p.PausedBecause, _ = quotaPaused(pm, o.Effective, now)
+			if p.PausedBecause != "" {
+				p.PausedReason = pauseReason(p.PausedBecause)
+			}
 		}
 	}
 	if why, _ := autopilotPaused(m, o.Effective, now); why != "" {
 		m.PausedBecause = why
+		m.PausedReason = pauseReason(why)
 	}
 	if m.QuotaOffUntil != nil {
 		m.QuotaHeld, _ = quotaPaused(m, o.Effective, now)

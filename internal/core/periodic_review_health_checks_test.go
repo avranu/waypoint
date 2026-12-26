@@ -1478,7 +1478,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	if err := ae.s.db.W.QueryRow(`INSERT INTO forges(name, kind, base_url, created_at) VALUES('fg','forgejo','https://git.test',?) RETURNING id`, now.UnixMilli()).Scan(&forgeID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Jess/waypoint', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
+	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Acme/waypoint', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1488,7 +1488,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 		INSERT INTO pull_requests(
 			forge_id, repo, number, title, state, url, base_ref, head_ref,
 			head_sha, head_at, ci_state, ci_sha, created_at, updated_at
-		) VALUES(?, 'Jess/waypoint', 901, 'Clean draft PR', 'draft', 'https://git.test/Jess/waypoint/pulls/901',
+		) VALUES(?, 'Acme/waypoint', 901, 'Clean draft PR', 'draft', 'https://git.test/Acme/waypoint/pulls/901',
 			'main', 'feat/clean', 'sha901', ?, 'passed', 'sha901', ?, ?)`,
 		forgeID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
 	); err != nil {
@@ -1499,14 +1499,14 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	oneHourAgo := now.Add(-1 * time.Hour).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 50, 'ci.yml', 'push', 'main', 'sha50', 'failure', ?)`,
+		VALUES(?, 'Acme/waypoint', 50, 'ci.yml', 'push', 'main', 'sha50', 'failure', ?)`,
 		forgeID, oneHourAgo,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
-		VALUES(?, 'Jess/waypoint', 5001, 50, 'ci.yml', 'test', 'push', 'main', 'sha50', 'failure', ?, ?)`,
+		VALUES(?, 'Acme/waypoint', 5001, 50, 'ci.yml', 'test', 'push', 'main', 'sha50', 'failure', ?, ?)`,
 		forgeID, oneHourAgo, oneHourAgo+1000,
 	); err != nil {
 		t.Fatal(err)
@@ -1534,15 +1534,15 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	halfHourAgo := now.Add(-30 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 51, 'ci.yml', 'push', 'main', 'sha51', 'failure', ?)`,
+		VALUES(?, 'Acme/waypoint', 51, 'ci.yml', 'push', 'main', 'sha51', 'failure', ?)`,
 		forgeID, halfHourAgo,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
-		VALUES(?, 'Jess/waypoint', 5101, 51, 'ci.yml', 'advisories', 'push', 'main', 'sha51', 'failure', ?, ?),
-		      (?, 'Jess/waypoint', 5102, 51, 'ci.yml', 'test', 'push', 'main', 'sha51', 'success', ?, ?)`,
+		VALUES(?, 'Acme/waypoint', 5101, 51, 'ci.yml', 'advisories', 'push', 'main', 'sha51', 'failure', ?, ?),
+		      (?, 'Acme/waypoint', 5102, 51, 'ci.yml', 'test', 'push', 'main', 'sha51', 'success', ?, ?)`,
 		forgeID, halfHourAgo, halfHourAgo+1000,
 		forgeID, halfHourAgo, halfHourAgo+1000,
 	); err != nil {
@@ -1559,19 +1559,19 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	}
 
 	// 4. A push run (#52) where advisories failed AND another job was cancelled MUST still trigger main_red,
-	// and mixed-case repo in ci_runs/ci_jobs ("jess/waypoint" vs "Jess/waypoint") must still match.
+	// and mixed-case repo in ci_runs/ci_jobs ("acme/waypoint" vs "Acme/waypoint") must still match.
 	twentyMinAgo := now.Add(-20 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'jess/waypoint', 52, 'ci.yml', 'push', 'main', 'sha52', 'failure', ?)`,
+		VALUES(?, 'acme/waypoint', 52, 'ci.yml', 'push', 'main', 'sha52', 'failure', ?)`,
 		forgeID, twentyMinAgo,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
-		VALUES(?, 'jess/waypoint', 5201, 52, 'ci.yml', 'advisories', 'push', 'main', 'sha52', 'failure', ?, ?),
-		      (?, 'jess/waypoint', 5202, 52, 'ci.yml', 'test', 'push', 'main', 'sha52', 'cancelled', ?, ?)`,
+		VALUES(?, 'acme/waypoint', 5201, 52, 'ci.yml', 'advisories', 'push', 'main', 'sha52', 'failure', ?, ?),
+		      (?, 'acme/waypoint', 5202, 52, 'ci.yml', 'test', 'push', 'main', 'sha52', 'cancelled', ?, ?)`,
 		forgeID, twentyMinAgo, twentyMinAgo+1000,
 		forgeID, twentyMinAgo, twentyMinAgo+1000,
 	); err != nil {
@@ -1589,7 +1589,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	tenMinAgo := now.Add(-10 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 53, 'ci.yml', 'push', 'main', 'sha53', 'success', ?)`,
+		VALUES(?, 'Acme/waypoint', 53, 'ci.yml', 'push', 'main', 'sha53', 'success', ?)`,
 		forgeID, tenMinAgo,
 	); err != nil {
 		t.Fatal(err)
@@ -1614,7 +1614,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 		INSERT INTO pull_requests(
 			forge_id, repo, number, title, state, url, base_ref, head_ref,
 			head_sha, head_at, ci_state, ci_sha, created_at, updated_at
-		) VALUES(?, 'Jess/waypoint', 902, 'Stacked PR', 'draft', 'https://git.test/Jess/waypoint/pulls/902',
+		) VALUES(?, 'Acme/waypoint', 902, 'Stacked PR', 'draft', 'https://git.test/Acme/waypoint/pulls/902',
 			'feat/parent', 'feat/child', 'sha902', ?, 'passed', 'sha902', ?, ?)`,
 		forgeID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
 	); err != nil {
@@ -1624,7 +1624,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	// Failing push on non-default stacked base 'feat/parent' while 'main' is green (#53): must NOT trigger main_red.
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 54, 'ci.yml', 'push', 'feat/parent', 'sha54', 'failure', ?)`,
+		VALUES(?, 'Acme/waypoint', 54, 'ci.yml', 'push', 'feat/parent', 'sha54', 'failure', ?)`,
 		forgeID, fiveMinAgo,
 	); err != nil {
 		t.Fatal(err)
@@ -1641,7 +1641,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	fourMinAgo := now.Add(-4 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 55, 'ci.yml', 'push', 'main', 'sha55', 'failure', ?)`,
+		VALUES(?, 'Acme/waypoint', 55, 'ci.yml', 'push', 'main', 'sha55', 'failure', ?)`,
 		forgeID, fourMinAgo,
 	); err != nil {
 		t.Fatal(err)
@@ -1659,7 +1659,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	threeMinAgo := now.Add(-3 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 56, 'docs.yml', 'push', 'main', 'sha55', 'success', ?)`,
+		VALUES(?, 'Acme/waypoint', 56, 'docs.yml', 'push', 'main', 'sha55', 'success', ?)`,
 		forgeID, threeMinAgo,
 	); err != nil {
 		t.Fatal(err)
@@ -1676,7 +1676,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	twoMinAgo := now.Add(-2 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 57, 'ci.yml', 'push', 'main', 'sha55', 'success', ?)`,
+		VALUES(?, 'Acme/waypoint', 57, 'ci.yml', 'push', 'main', 'sha55', 'success', ?)`,
 		forgeID, twoMinAgo,
 	); err != nil {
 		t.Fatal(err)
@@ -1691,15 +1691,15 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 
 	// 8. Audit 6314.3: repo with no open PRs and ci_default_branch='master' in server_settings
 	// must detect a failing push run on 'master'.
-	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Jess/legacy', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
+	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Acme/legacy', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ae.s.db.W.Exec(`INSERT INTO server_settings(key, value) VALUES(?, 'master')`, ciDefaultBranchKey+ciRepoKey(forgeID, "Jess/legacy")); err != nil {
+	if _, err := ae.s.db.W.Exec(`INSERT INTO server_settings(key, value) VALUES(?, 'master')`, ciDefaultBranchKey+ciRepoKey(forgeID, "Acme/legacy")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/legacy', 10, 'ci.yml', 'push', 'master', 'sha10', 'failure', ?)`,
+		VALUES(?, 'Acme/legacy', 10, 'ci.yml', 'push', 'master', 'sha10', 'failure', ?)`,
 		forgeID, twoMinAgo,
 	); err != nil {
 		t.Fatal(err)
@@ -1708,7 +1708,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HealthSnapshot with master default branch: %v", err)
 	}
-	if len(resMaster.Snapshot.CI.BrokenDefaultBranches) != 1 || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Repo != "Jess/legacy" || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Branch != "master" {
-		t.Fatalf("expected broken master default branch for Jess/legacy, got %+v", resMaster.Snapshot.CI.BrokenDefaultBranches)
+	if len(resMaster.Snapshot.CI.BrokenDefaultBranches) != 1 || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Repo != "Acme/legacy" || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Branch != "master" {
+		t.Fatalf("expected broken master default branch for Acme/legacy, got %+v", resMaster.Snapshot.CI.BrokenDefaultBranches)
 	}
 }

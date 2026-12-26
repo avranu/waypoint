@@ -2822,7 +2822,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 		}
 		if j.OnePR > 0 {
 			add(CIFinding{Level: "info", Kind: "job_fails_with_pr", Repo: j.Repo, PR: j.OnePR,
-				Key:   fmt.Sprintf("job_fails_with_pr:%s:%s:%d", strings.ToLower(j.Repo), strings.ToLower(j.Name), j.OnePR),
+				Key:   fmt.Sprintf("job_fails_with_pr:%s:%s:%s:%d", strings.ToLower(j.Repo), strings.ToLower(j.Workflow), strings.ToLower(j.Name), j.OnePR),
 				Title: fmt.Sprintf("%s %s fails only with #%d in it%s", j.Repo, j.Name, j.OnePR, testsSuffix(j.Tests)),
 				Detail: fmt.Sprintf("Each of its own failures in the last day ran #%d's head: its own run, or merge queue stacks and batches with it. "+
 					"That is the pull request's failure, not a flaky job, so it isn't marked unreliable for them (it passed %d of %d runs: %s).",
@@ -2843,7 +2843,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			f.Level, f.Kind = "info", "job_recovered"
 			f.Title += fmt.Sprintf("; it passes again: its last %d runs passed", j.PassStreak)
 		}
-		f.Key = fmt.Sprintf("%s:%s:%s", f.Kind, strings.ToLower(j.Repo), strings.ToLower(j.Name))
+		f.Key = fmt.Sprintf("%s:%s:%s:%s", f.Kind, strings.ToLower(j.Repo), strings.ToLower(j.Workflow), strings.ToLower(j.Name))
 		if j.P50 > 0 {
 			f.Detail += fmt.Sprintf(" Its full-tier runs take %s (%s at p90).", dur(j.P50), dur(j.P90))
 		}
@@ -3012,7 +3012,7 @@ func doctorUrgentLaneRouting(b *CIBoard, add func(CIFinding)) {
 			Detail: "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
 			Next:   "update the repo's workflow runs-on expression to check both pull_request ci-urgent labels and refs/heads/wp-queue/*-urgent",
 			URL:    r.URL,
-			Key:    fmt.Sprintf("urgent_lane_missed:%d:%s:%d", r.ForgeID, strings.ToLower(r.Repo), r.RunID)})
+			Key:    urgentLaneMissedKey(r)})
 	}
 }
 

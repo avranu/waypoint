@@ -27,6 +27,7 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 		problemsStatus  = http.StatusOK
 		doctorStatus    = http.StatusOK
 		quotaPaused     = ""
+		quotaPauseKind  = ""
 		sawProblemsAll1 bool
 		requestsPages   = map[int]map[string]any{
 			0: {"requests": []any{}, "total": 0, "next": 0},
@@ -57,6 +58,9 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 			}
 			if quotaPaused != "" {
 				meter["paused_because"] = quotaPaused
+			}
+			if quotaPauseKind != "" {
+				meter["paused_reason"] = quotaPauseKind
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"meter":    meter,
@@ -138,7 +142,7 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 
 	// 2. Warm run with normal moving bottleneck kind="line": MUST be QUIET and exit 0 (overflow did NOT drip!).
 	mu.Lock()
-	doctorBN = map[string]any{"kind": "line", "repo": "Jess/waypoint", "base": "main", "summary": "Jess/waypoint's merge line: 2 to merge"}
+	doctorBN = map[string]any{"kind": "line", "repo": "Acme/waypoint", "base": "main", "summary": "Acme/waypoint's merge line: 2 to merge"}
 	mu.Unlock()
 	code, out, errOut = execDigest()
 	if code != 0 {
@@ -154,9 +158,10 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 		{
 			"level": "warn",
 			"kind":  "green_unarmed_draft",
-			"repo":  "Jess/waypoint",
+			"repo":  "Acme/waypoint",
 			"pr":    901,
-			"title": "Jess/waypoint#901 is a green unarmed draft (idle 3h)",
+			"key":   "green_unarmed_draft:acme/waypoint:901",
+			"title": "Acme/waypoint#901 is a green unarmed draft (idle 3h)",
 			"next":  "wp pr merge 901 --when-ready",
 		},
 	}
@@ -181,10 +186,10 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	// and main_red -> escalation MUST inspect ALL uncapped fresh items (doctor:main_red, doctor:pr_churn, doctor_problems:4).
 	mu.Lock()
 	doctorFindings = append(doctorFindings,
-		map[string]any{"level": "problem", "kind": "main_red", "repo": "Jess/waypoint", "title": "Jess/waypoint main failed"},
-		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Jess/waypoint", "title": "job A near limit"},
-		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Jess/waypoint", "title": "job B near limit"},
-		map[string]any{"level": "problem", "kind": "pr_churn", "repo": "Jess/waypoint", "pr": 897, "title": "Jess/waypoint#897 churn"},
+		map[string]any{"level": "problem", "kind": "main_red", "repo": "Acme/waypoint", "key": "main_red:acme/waypoint:main", "title": "Acme/waypoint main failed"},
+		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Acme/waypoint", "key": "near_limit:acme/waypoint:job a", "title": "job A near limit"},
+		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Acme/waypoint", "key": "near_limit:acme/waypoint:job b", "title": "job B near limit"},
+		map[string]any{"level": "problem", "kind": "pr_churn", "repo": "Acme/waypoint", "pr": 897, "key": "pr_churn:acme/waypoint:897", "title": "Acme/waypoint#897 churn"},
 	)
 	mu.Unlock()
 
@@ -228,6 +233,7 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	// even when live numbers inside PausedBecause tick ($78 -> $82), and re-escalates if pause reason changes.
 	mu.Lock()
 	quotaPaused = "the last hour cost $78, over the $75 limit"
+	quotaPauseKind = "hourly"
 	mu.Unlock()
 	code, out, errOut = execDigest("--json")
 	if code != 2 {
@@ -242,6 +248,7 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	}
 	mu.Lock()
 	quotaPaused = "the last hour cost $82, over the $75 limit"
+	quotaPauseKind = "hourly"
 	mu.Unlock()
 	code, out, errOut = execDigest("--json")
 	if code != 0 {
@@ -249,6 +256,7 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	}
 	mu.Lock()
 	quotaPaused = "the five-hour window is at 95% (the limit is 90% now) until it resets at 21:00 UTC"
+	quotaPauseKind = "five_hour"
 	mu.Unlock()
 	code, out, errOut = execDigest("--json")
 	if code != 2 {
@@ -256,6 +264,7 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	}
 	mu.Lock()
 	quotaPaused = ""
+	quotaPauseKind = ""
 	mu.Unlock()
 
 	// 7. Paginated open requests (2 pages, total=52): reads both pages and reports total=52.
@@ -370,10 +379,10 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 				})
 			}
 		case "/api/v1/projects/WP/repos":
-			// Shared repo Jess/shared is attached to WP (even though /ci attributes it to OPEN first).
+			// Shared repo Acme/shared is attached to WP (even though /ci attributes it to OPEN first).
 			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"repo": "Jess/waypoint"},
-				{"repo": "Jess/shared"},
+				{"repo": "Acme/waypoint"},
+				{"repo": "Acme/shared"},
 			})
 		case "/api/v1/projects/EMPTY/repos":
 			_ = json.NewEncoder(w).Encode([]any{})
@@ -385,6 +394,7 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 			meter := map[string]any{"combined_week_percent": 20.0, "combined_pool_count": 2, "combined_week_even": 40.0}
 			if quotaPaused != "" {
 				meter["paused_because"] = quotaPaused
+				meter["paused_reason"] = "hourly"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"meter": meter,
@@ -398,39 +408,71 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"summary": map[string]any{"running": 0, "capacity": 10, "waiting": 0, "blocked": 0},
 				"repos": []map[string]any{
-					{"repo": "Jess/waypoint", "project": "WP"},
-					{"repo": "Jess/shared", "project": "OPEN"},
-					{"repo": "Jess/openllms", "project": "OPEN"},
+					{"repo": "Acme/waypoint", "project": "WP"},
+					{"repo": "Acme/shared", "project": "OPEN"},
+					{"repo": "Acme/openllms", "project": "OPEN"},
 				},
 			})
 		case "/api/v1/ci/doctor":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"verdict":    "problem",
-				"bottleneck": map[string]any{"kind": "stalled", "repo": "Jess/openllms", "base": "main", "summary": "openllms stalled"},
+				"bottleneck": map[string]any{"kind": "stalled", "repo": "Acme/openllms", "base": "main", "summary": "openllms stalled"},
 				"findings": []map[string]any{
-					{"level": "problem", "kind": "main_red", "repo": "Jess/openllms", "title": "Jess/openllms main failed"},
-					{"level": "problem", "kind": "main_red", "repo": "Jess/shared", "title": "Jess/shared main failed"},
-					{"level": "warn", "kind": "green_unarmed_draft", "repo": "Jess/waypoint", "pr": 77, "title": "Jess/waypoint#77 green draft"},
+					{"level": "problem", "kind": "main_red", "repo": "Acme/openllms", "key": "main_red:acme/openllms:main", "title": "Acme/openllms main failed"},
+					{"level": "problem", "kind": "main_red", "repo": "Acme/shared", "key": "main_red:acme/shared:main", "title": "Acme/shared main failed"},
+					{"level": "warn", "kind": "green_unarmed_draft", "repo": "Acme/waypoint", "pr": 77, "key": "green_unarmed_draft:acme/waypoint:77", "title": "Acme/waypoint#77 green draft"},
 				},
 			})
 		case "/api/v1/pulls":
-			pulls := make([]map[string]any, 0, pullsCount)
-			for i := 1; i <= pullsCount; i++ {
-				pulls = append(pulls, map[string]any{
-					"repo":   "Jess/empty",
-					"number": i,
-					"state":  "open",
-					"title":  fmt.Sprintf("PR %d", i),
-					"ci":     "passed",
+			// Honor ?project= server-side filter (c12103): unscoped calls return a sentinel
+			// failed PR from another project so dropping ?project= fails the test.
+			switch strings.ToUpper(r.URL.Query().Get("project")) {
+			case "WP":
+				pulls := make([]map[string]any, 0, pullsCount)
+				for i := 1; i <= pullsCount; i++ {
+					pulls = append(pulls, map[string]any{
+						"repo":   "Acme/waypoint",
+						"number": i,
+						"state":  "open",
+						"title":  fmt.Sprintf("PR %d", i),
+						"ci":     "passed",
+					})
+				}
+				// Match production ListPullRequests: totals.open_now is counted from the capped slice (<= 300).
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pulls":  pulls,
+					"totals": map[string]any{"open_now": len(pulls)},
+				})
+			case "EMPTY":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pulls":  []any{},
+					"totals": map[string]any{"open_now": 0},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pulls": []map[string]any{{
+						"repo":   "Acme/openllms",
+						"number": 999,
+						"state":  "open",
+						"title":  "unscoped leaked PR",
+						"ci":     "failed",
+					}},
+					"totals": map[string]any{"open_now": 1},
 				})
 			}
-			// Match production ListPullRequests: totals.open_now is counted from the capped slice (<= 300).
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"pulls":  pulls,
-				"totals": map[string]any{"open_now": len(pulls)},
-			})
 		case "/api/v1/requests":
-			_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+			// Honor ?project= server-side filter (c12103): unscoped calls return a sentinel
+			// request so dropping ?project= fails the test.
+			switch strings.ToUpper(r.URL.Query().Get("project")) {
+			case "WP", "EMPTY":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"requests": []map[string]any{{"ref": "OPEN:R-999", "kind": "ask", "title": "unscoped leaked request"}},
+					"total":    1,
+					"next":     0,
+				})
+			}
 		case "/api/v1/server/problems":
 			_ = json.NewEncoder(w).Encode([]any{})
 		default:
@@ -443,29 +485,30 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 	t.Setenv("WAYPOINT_SERVER", srv.URL)
 	t.Setenv("WAYPOINT_TOKEN", "test-tok")
 
-	// 1. -p WP must exclude Jess/openllms doctor bottleneck/findings and OPEN autopilot stops,
-	// while STILL catching shared repo Jess/shared via /api/v1/projects/WP/repos.
+	// 1. -p WP must exclude Acme/openllms doctor bottleneck/findings, OPEN autopilot stops,
+	// and unscoped pulls/requests, while STILL catching shared repo Acme/shared via /api/v1/projects/WP/repos.
 	var out, errBuf bytes.Buffer
 	code := run([]string{"report", "digest", "-p", "WP", "--json"}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("scoped digest exit=%d, stderr=%q", code, errBuf.String())
 	}
-	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "other project") {
-		t.Fatalf("-p WP leaked OPEN project items:\n%s", out.String())
+	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "other project") || strings.Contains(out.String(), "OPEN:R-999") {
+		t.Fatalf("-p WP leaked OPEN project or unscoped items:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "Jess/waypoint#77") || !strings.Contains(out.String(), "Jess/shared main failed") {
+	if !strings.Contains(out.String(), "Acme/waypoint#77") || !strings.Contains(out.String(), "Acme/shared main failed") {
 		t.Fatalf("-p WP missing WP or shared-repo finding:\n%s", out.String())
 	}
 
-	// 2. -p EMPTY (project with zero repos in CI/pulls) must NOT fail open to Jess/openllms or Jess/waypoint.
+	// 2. -p EMPTY (project with zero repos in CI/pulls) must NOT fail open to Acme/openllms, Acme/waypoint,
+	// or unscoped pulls/requests.
 	out.Reset()
 	errBuf.Reset()
 	code = run([]string{"report", "digest", "-p", "EMPTY", "--json"}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("empty-repo scoped digest exit=%d, stderr=%q", code, errBuf.String())
 	}
-	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "Jess/waypoint") {
-		t.Fatalf("-p EMPTY failed open and leaked other projects' repos:\n%s", out.String())
+	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "Acme/waypoint") || strings.Contains(out.String(), "OPEN:R-999") {
+		t.Fatalf("-p EMPTY failed open and leaked other projects' items:\n%s", out.String())
 	}
 
 	// 3. --json stdout write error (broken pipe) must NOT persist --state.
@@ -524,7 +567,7 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 	mu.Unlock()
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"report", "digest", "-p", "EMPTY", "--exit-code", "--json"}, &out, &errBuf); code != 2 {
+	if code := run([]string{"report", "digest", "-p", "WP", "--exit-code", "--json"}, &out, &errBuf); code != 2 {
 		t.Fatalf("capped pulls exit=%d, want 2 (out=%s)", code, out.String())
 	}
 	var truncRes digestResult
@@ -653,20 +696,23 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 			{
 				"level": "problem",
 				"kind":  "main_red",
-				"repo":  "Jess/waypoint",
+				"repo":  "Acme/waypoint",
 				"pr":    0,
-				"title": "Jess/waypoint main's latest push run #50 (abc1234) ended failure 58m ago",
+				"key":   "main_red:acme/waypoint:main",
+				"title": "Acme/waypoint main's latest push run #50 (abc1234) ended failure 58m ago",
 			},
 			{
 				"level": "problem",
 				"kind":  "host_no_progress",
 				"pr":    0,
+				"key":   "host_no_progress:1:build-1",
 				"title": "CI host build-1 has made no progress: 1 job running, the oldest for 58m, and none has ended in over 20m",
 			},
 			{
 				"level": "problem",
 				"kind":  "pool_no_progress",
 				"pr":    0,
+				"key":   "pool_no_progress",
 				"title": "The CI pool has made no progress: 1 job waiting, the oldest for 58m, and no job has ended anywhere for 58m",
 			},
 		}
@@ -683,20 +729,23 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 			{
 				"level": "problem",
 				"kind":  "main_red",
-				"repo":  "Jess/waypoint",
+				"repo":  "Acme/waypoint",
 				"pr":    0,
-				"title": "Jess/waypoint main's latest push run #50 (abc1234) ended failure 1h03m ago",
+				"key":   "main_red:acme/waypoint:main",
+				"title": "Acme/waypoint main's latest push run #50 (abc1234) ended failure 1h03m ago",
 			},
 			{
 				"level": "problem",
 				"kind":  "host_no_progress",
 				"pr":    0,
+				"key":   "host_no_progress:1:build-1",
 				"title": "CI host build-1 has made no progress: 2 jobs running, the oldest for 1h03m, and none has ended in over 20m",
 			},
 			{
 				"level": "problem",
 				"kind":  "pool_no_progress",
 				"pr":    0,
+				"key":   "pool_no_progress",
 				"title": "The CI pool has made no progress: 3 jobs waiting, the oldest for 1h03m, and no job has ended anywhere for 1h03m",
 			},
 		}
@@ -800,10 +849,26 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 		var (
 			mu          sync.Mutex
 			doctorCalls int
+			lockCalls   int
 			alertX      bool
 		)
 		firstInFlight := make(chan struct{})
 		releaseFirst := make(chan struct{})
+		secondLockAttempted := make(chan struct{})
+		secondDoctorEntered := make(chan struct{})
+
+		origLock := digestLockState
+		t.Cleanup(func() { digestLockState = origLock })
+		digestLockState = func(path string) (func(), error) {
+			mu.Lock()
+			lockCalls++
+			n := lockCalls
+			mu.Unlock()
+			if n == 2 {
+				close(secondLockAttempted)
+			}
+			return origLock(path)
+		}
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -818,17 +883,25 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 				callNum := doctorCalls
 				hasX := alertX
 				mu.Unlock()
-				if callNum == 1 {
+				switch callNum {
+				case 1:
 					close(firstInFlight)
 					<-releaseFirst
+				case 2:
+					select {
+					case <-releaseFirst:
+					default:
+						close(secondDoctorEntered)
+					}
 				}
 				findings := []map[string]any{}
 				if hasX {
 					findings = append(findings, map[string]any{
 						"level": "problem",
 						"kind":  "main_red",
-						"repo":  "Jess/waypoint",
-						"title": "Jess/waypoint main's latest push run #99 (deadbee) ended failure 2m ago",
+						"repo":  "Acme/waypoint",
+						"key":   "main_red:acme/waypoint:main",
+						"title": "Acme/waypoint main's latest push run #99 (deadbee) ended failure 2m ago",
 					})
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "ok", "findings": findings})
@@ -873,9 +946,19 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 			codeB = run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &outB, &errBuf)
 		}()
 
-		// Give B a moment to try entering the HTTP handler; with the lock acquired
-		// before fetches, B must block until A releases the lock.
-		time.Sleep(50 * time.Millisecond)
+		// Deterministically wait for B to reach lock acquisition before any HTTP fetch;
+		// if a lock-after-fetch regression occurred, B would enter /api/v1/ci/doctor first (c12102).
+		select {
+		case <-secondDoctorEntered:
+			close(releaseFirst)
+			wg.Wait()
+			t.Fatalf("invocation B fetched /api/v1/ci/doctor while A held state lock")
+		case <-secondLockAttempted:
+		case <-time.After(5 * time.Second):
+			close(releaseFirst)
+			wg.Wait()
+			t.Fatalf("timed out waiting for invocation B to attempt state lock")
+		}
 		mu.Lock()
 		callsWhileAHeld := doctorCalls
 		mu.Unlock()
@@ -921,7 +1004,7 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 					{"id": 2, "key": "P2", "name": "child", "matched_by": "sub-project"},
 				})
 			case "/api/v1/projects/P1/repos", "/api/v1/projects/P2/repos":
-				_ = json.NewEncoder(w).Encode([]map[string]any{{"repo": "Jess/shared"}})
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"repo": "Acme/shared"}})
 			case "/api/v1/autopilot":
 				_ = json.NewEncoder(w).Encode(map[string]any{"meter": map[string]any{"combined_week_percent": 10.0, "combined_pool_count": 1, "combined_week_even": 20.0}})
 			case "/api/v1/ci":
@@ -929,11 +1012,11 @@ func TestReportDigestAudit6314Fixes(t *testing.T) {
 			case "/api/v1/ci/doctor":
 				_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "ok", "findings": []any{}})
 			case "/api/v1/pulls":
-				// Both P1 and P2 share Jess/shared with the same 10 open PRs (6314.10).
+				// Both P1 and P2 share Acme/shared with the same 10 open PRs (6314.10).
 				pulls := make([]map[string]any, 0, 10)
 				for i := 1; i <= 10; i++ {
 					pulls = append(pulls, map[string]any{
-						"repo":   "Jess/shared",
+						"repo":   "Acme/shared",
 						"number": i,
 						"state":  "open",
 						"title":  fmt.Sprintf("Shared PR %d", i),
@@ -1131,173 +1214,247 @@ func TestReportDigestAudit6399Fixes(t *testing.T) {
 		}
 	})
 
-	// 2. Stable PR==0 delta keys for gateway_audit_stalled, near_limit, doctor_partial,
-	// and quota_paused (both with and without server-supplied "key") (6399.2),
-	// AND non-colliding pool alerts for distinct numbered runners and versioned runs-on labels (6399.3).
-	t.Run("stable_gateway_keys_and_non_colliding_pool_alerts", func(t *testing.T) {
-		for _, withServerKeys := range []bool{false, true} {
-			name := "fallback_without_server_key"
-			if withServerKeys {
-				name = "with_server_key"
+	// 2. Canonical server-supplied finding keys & structured Meter.PausedReason
+	// keep ongoing PR==0 incidents quiet across changing counts/durations/runs
+	// while keeping distinct runners/labels/workflows separate (6399.2, 6399.3, c12101).
+	t.Run("canonical_server_keys_and_structured_quota_pause_reason", func(t *testing.T) {
+		var (
+			mu             sync.Mutex
+			doctorFindings []map[string]any
+			quotaPaused    string
+			pausedReason   string
+			guardRule      string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				meter := map[string]any{
+					"combined_week_percent": 30.0,
+					"combined_pool_count":   1,
+					"combined_week_even":    40.0,
+				}
+				if quotaPaused != "" {
+					meter["paused_because"] = quotaPaused
+				}
+				if pausedReason != "" {
+					meter["paused_reason"] = pausedReason
+				}
+				if guardRule != "" {
+					meter["guard_hold"] = map[string]any{"rule": guardRule}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"meter": meter, "projects": []any{}})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "problem", "findings": doctorFindings})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				http.NotFound(w, r)
 			}
-			t.Run(name, func(t *testing.T) {
-				var (
-					mu             sync.Mutex
-					doctorFindings []map[string]any
-					quotaPaused    string
-					guardRule      string
-				)
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					mu.Lock()
-					defer mu.Unlock()
-					w.Header().Set("Content-Type", "application/json")
-					switch r.URL.Path {
-					case "/api/v1/autopilot":
-						meter := map[string]any{
-							"combined_week_percent": 30.0,
-							"combined_pool_count":   1,
-							"combined_week_even":    40.0,
-						}
-						if quotaPaused != "" {
-							meter["paused_because"] = quotaPaused
-						}
-						if guardRule != "" {
-							meter["guard_hold"] = map[string]any{"rule": guardRule}
-						}
-						_ = json.NewEncoder(w).Encode(map[string]any{"meter": meter, "projects": []any{}})
-					case "/api/v1/ci":
-						_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
-					case "/api/v1/ci/doctor":
-						_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "problem", "findings": doctorFindings})
-					case "/api/v1/pulls":
-						_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
-					case "/api/v1/requests":
-						_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
-					case "/api/v1/server/problems":
-						_ = json.NewEncoder(w).Encode([]any{})
-					default:
-						http.NotFound(w, r)
-					}
-				}))
-				defer srv.Close()
+		}))
+		defer srv.Close()
 
-				t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
-				t.Setenv("WAYPOINT_SERVER", srv.URL)
-				t.Setenv("WAYPOINT_TOKEN", "test-tok")
-				stateFile := filepath.Join(t.TempDir(), "doctor.json")
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "doctor.json")
 
-				makeFinding := func(level, kind, repo, title, key string) map[string]any {
-					m := map[string]any{
-						"level": level,
-						"kind":  kind,
-						"repo":  repo,
-						"pr":    0,
-						"title": title,
-					}
-					if withServerKeys {
-						m["key"] = key
-					}
-					return m
-				}
+		makeFinding := func(level, kind, repo, title, key string) map[string]any {
+			return map[string]any{
+				"level": level,
+				"kind":  kind,
+				"repo":  repo,
+				"pr":    0,
+				"title": title,
+				"key":   key,
+			}
+		}
 
-				execJSON := func() (int, digestResult) {
-					t.Helper()
-					var out, errBuf bytes.Buffer
-					code := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
-					var res digestResult
-					if err := json.Unmarshal(out.Bytes(), &res); err != nil {
-						t.Fatalf("unmarshal digest JSON (code=%d stderr=%q): %v\n%s", code, errBuf.String(), err, out.String())
-					}
-					return code, res
-				}
+		execJSON := func() (int, digestResult) {
+			t.Helper()
+			var out, errBuf bytes.Buffer
+			code := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+			var res digestResult
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal digest JSON (code=%d stderr=%q): %v\n%s", code, errBuf.String(), err, out.String())
+			}
+			return code, res
+		}
 
-				// Tick 1: gateway_audit_stalled + near_limit + runner1 disk fault + ubuntu-22.04 missing label + week quota pause.
-				mu.Lock()
-				doctorFindings = []map[string]any{
-					makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 1 wedged gateway audit job, 1 waiting (oldest 20m)", "gateway_audit_stalled"),
-					makeFinding("problem", "near_limit", "Jess/waypoint", "internal/core in backend (full tier) runs close to go test's -timeout of 30m", "near_limit:jess/waypoint:internal/core in backend (full tier)"),
-					makeFinding("problem", "pool", "", "Runner runner1: 1 job failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
-					makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
-				}
-				quotaPaused = "the week's quota is at 80%, 15 points ahead of an even pace (65% since the allowance reset at Dec 20 00:00 UTC; the limit is 10 ahead)"
-				mu.Unlock()
+		// Tick 1: gateway_audit_stalled + near_limit + runner1 disk fault + ubuntu-22.04 + urgent_lane_missed + week pause.
+		mu.Lock()
+		doctorFindings = []map[string]any{
+			makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 1 wedged gateway audit job, 1 waiting (oldest 20m)", "gateway_audit_stalled"),
+			makeFinding("problem", "near_limit", "Acme/waypoint", "internal/core in backend (full tier) runs close to go test's -timeout of 30m", "near_limit:acme/waypoint:internal/core in backend (full tier)"),
+			makeFinding("problem", "pool", "", "Runner runner1: 1 job failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
+			makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
+			makeFinding("problem", "urgent_lane_missed", "Acme/waypoint", "Acme/waypoint run #8170 (#10) is urgent but its jobs are not on forgejo-ci-urgent", "urgent_lane_missed:1:acme/waypoint:ci.yml"),
+		}
+		quotaPaused = "the week's quota is at 80%, 15 points ahead of an even pace (65% since the allowance reset at Dec 20 00:00 UTC; the limit is 10 ahead)"
+		pausedReason = "week"
+		mu.Unlock()
 
-				code, res := execJSON()
-				if code != 2 || res.Quiet || res.ActionableCount != 5 {
-					t.Fatalf("tick 1 want 5 actionable items (4 doctor + 1 quota_paused), got code=%d res=%+v", code, res)
-				}
+		code, res := execJSON()
+		if code != 2 || res.Quiet || res.ActionableCount != 6 {
+			t.Fatalf("tick 1 want 6 actionable items (5 doctor + 1 quota_paused), got code=%d res=%+v", code, res)
+		}
 
-				// Tick 2: counts/plurals/clauses/dates mutate on the SAME ongoing incidents -> MUST stay QUIET!
-				mu.Lock()
-				doctorFindings = []map[string]any{
-					makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 2 wedged gateway audit jobs, 1 waiting (oldest 25m)", "gateway_audit_stalled"),
-					makeFinding("problem", "near_limit", "Jess/waypoint", "internal/core in backend (full tier) ran into go test's -timeout of 30m 2 times today", "near_limit:jess/waypoint:internal/core in backend (full tier)"),
-					makeFinding("problem", "pool", "", "Runner runner1: 3 jobs failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
-					makeFinding("problem", "pool", "", "4 jobs ask for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
-				}
-				quotaPaused = "the week's quota is at 82%, 17 points ahead of an even pace (65% since the allowance reset at Jan 2 00:00 UTC; the limit is 10 ahead)"
-				mu.Unlock()
+		// Tick 2: counts/plurals/clauses/dates/run numbers mutate on the SAME ongoing incidents -> MUST stay QUIET!
+		mu.Lock()
+		doctorFindings = []map[string]any{
+			makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 2 wedged gateway audit jobs, 1 waiting (oldest 25m)", "gateway_audit_stalled"),
+			makeFinding("problem", "near_limit", "Acme/waypoint", "internal/core in backend (full tier) ran into go test's -timeout of 30m 2 times today", "near_limit:acme/waypoint:internal/core in backend (full tier)"),
+			makeFinding("problem", "pool", "", "Runner runner1: 3 jobs failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
+			makeFinding("problem", "pool", "", "4 jobs ask for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
+			makeFinding("problem", "urgent_lane_missed", "Acme/waypoint", "Acme/waypoint run #8171 (#10) is urgent but its jobs are not on forgejo-ci-urgent", "urgent_lane_missed:1:acme/waypoint:ci.yml"),
+		}
+		quotaPaused = "the week's quota is at 82%, 17 points ahead of an even pace (65% since the allowance reset at Jan 2 00:00 UTC; the limit is 10 ahead)"
+		pausedReason = "week"
+		mu.Unlock()
 
-				code, res = execJSON()
-				if code != 0 || !res.Quiet || res.ActionableCount != 0 {
-					t.Fatalf("tick 2 unchanged ongoing incidents must be QUIET, got code=%d res=%+v", code, res)
-				}
+		code, res = execJSON()
+		if code != 0 || !res.Quiet || res.ActionableCount != 0 {
+			t.Fatalf("tick 2 unchanged ongoing incidents must be QUIET, got code=%d res=%+v", code, res)
+		}
 
-				// Tick 3: gateway_audit_stalled drops optional waiting clause -> still QUIET!
-				// Simultaneously, runner2 fails and ubuntu-24.04 has no runner -> MUST alert BOTH new items (6399.3)!
-				mu.Lock()
-				doctorFindings = []map[string]any{
-					makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 2 wedged gateway audit jobs", "gateway_audit_stalled"),
-					makeFinding("problem", "near_limit", "Jess/waypoint", "internal/core in backend (full tier) ran into go test's -timeout of 30m 3 times today", "near_limit:jess/waypoint:internal/core in backend (full tier)"),
-					makeFinding("problem", "pool", "", "Runner runner1: 3 jobs failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
-					makeFinding("problem", "pool", "", "Runner runner2: 1 job failed in the last 2 hours because it ran out of disk space", "fault:runner2:disk"),
-					makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
-					makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-24.04, which no runner offers", "no_runner:ubuntu-24.04"),
-				}
-				mu.Unlock()
+		// Tick 3: gateway_audit_stalled drops optional waiting clause -> still QUIET!
+		// Simultaneously, runner2 fails and ubuntu-24.04 has no runner -> MUST alert BOTH new items (6399.3)!
+		mu.Lock()
+		doctorFindings = []map[string]any{
+			makeFinding("problem", "gateway_audit_stalled", "", "Gateway audit queue unhealthy: 2 wedged gateway audit jobs", "gateway_audit_stalled"),
+			makeFinding("problem", "near_limit", "Acme/waypoint", "internal/core in backend (full tier) ran into go test's -timeout of 30m 3 times today", "near_limit:acme/waypoint:internal/core in backend (full tier)"),
+			makeFinding("problem", "pool", "", "Runner runner1: 3 jobs failed in the last 2 hours because it ran out of disk space", "fault:runner1:disk"),
+			makeFinding("problem", "pool", "", "Runner runner2: 1 job failed in the last 2 hours because it ran out of disk space", "fault:runner2:disk"),
+			makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-22.04, which no runner offers", "no_runner:ubuntu-22.04"),
+			makeFinding("problem", "pool", "", "1 job asks for runs-on ubuntu-24.04, which no runner offers", "no_runner:ubuntu-24.04"),
+			makeFinding("problem", "urgent_lane_missed", "Acme/waypoint", "Acme/waypoint run #8172 (#10) is urgent but its jobs are not on forgejo-ci-urgent", "urgent_lane_missed:1:acme/waypoint:ci.yml"),
+		}
+		mu.Unlock()
 
-				code, res = execJSON()
-				if code != 2 || res.Quiet || res.ActionableCount != 2 {
-					t.Fatalf("tick 3 must alert exactly 2 new items (runner2 + ubuntu-24.04) without re-alerting gateway_audit_stalled, got code=%d res=%+v", code, res)
-				}
+		code, res = execJSON()
+		if code != 2 || res.Quiet || res.ActionableCount != 2 {
+			t.Fatalf("tick 3 must alert exactly 2 new items (runner2 + ubuntu-24.04) without re-alerting gateway_audit_stalled, got code=%d res=%+v", code, res)
+		}
 
-				// Tick 4: switching from week quota pause to quota_guard burst -> alerts;
-				// switching quota_guard burst -> pace -> alerts again.
-				mu.Lock()
-				quotaPaused = "the quota guard holds automation back: automation spent $90 in the last hour, over the guard's $50 line for an hour (the line you set)"
-				guardRule = "burst"
-				mu.Unlock()
-				code, res = execJSON()
-				if code != 2 || res.Quiet || res.ActionableCount != 1 {
-					t.Fatalf("tick 4 guard burst pause must alert, got code=%d res=%+v", code, res)
-				}
+		// Tick 4: switching from week quota pause to quota_guard burst -> alerts;
+		// switching quota_guard burst -> pace -> alerts again.
+		mu.Lock()
+		quotaPaused = "the quota guard holds automation back: automation spent $90 in the last hour, over the guard's $50 line for an hour (the line you set)"
+		pausedReason = "quota_guard"
+		guardRule = "burst"
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || res.Quiet || res.ActionableCount != 1 {
+			t.Fatalf("tick 4 guard burst pause must alert, got code=%d res=%+v", code, res)
+		}
 
-				mu.Lock()
-				quotaPaused = "the quota guard holds automation back: the week's quota rose 6 points since Dec 25 12:00 UTC while your autopilot limits held automation back (the week's quota is at 80%)"
-				guardRule = "pace"
-				mu.Unlock()
-				code, res = execJSON()
-				if code != 2 || res.Quiet || res.ActionableCount != 1 {
-					t.Fatalf("tick 5 guard rule change burst->pace must alert, got code=%d res=%+v", code, res)
-				}
-			})
+		mu.Lock()
+		quotaPaused = "the quota guard holds automation back: the week's quota rose 6 points since Dec 25 12:00 UTC while your autopilot limits held automation back (the week's quota is at 80%)"
+		pausedReason = "quota_guard"
+		guardRule = "pace"
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || res.Quiet || res.ActionableCount != 1 {
+			t.Fatalf("tick 5 guard rule change burst->pace must alert, got code=%d res=%+v", code, res)
 		}
 	})
 
-	// 3. Direct regression check on normalizeDigestTitle: preserves digits inside
-	// identifiers while normalizing volatile counts, durations, sizes, currency, and timestamps.
-	t.Run("normalize_preserves_identifiers", func(t *testing.T) {
-		if a, b := normalizeDigestTitle("Runner runner1: 1 job failed"), normalizeDigestTitle("Runner runner2: 1 job failed"); a == b {
-			t.Fatalf("normalizeDigestTitle collided distinct runners: %q == %q", a, b)
+	// 3. Autopilot step-list truncation (c12098): when AutopilotOverview reports
+	// steps_truncated=true (or hits the 100-row cap) and a previously seen stopped/failed
+	// step falls past the window, digest marks stops partial/unavailable, does NOT report
+	// it cleared/quiet, and preserves the seen key in --state across recovery.
+	t.Run("autopilot_steps_truncated_preserves_state", func(t *testing.T) {
+		var (
+			mu             sync.Mutex
+			steps          []map[string]any
+			stepsTruncated bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"steps_truncated": stepsTruncated,
+					"meter":           map[string]any{"combined_week_percent": 15.0, "combined_pool_count": 1, "combined_week_even": 30.0},
+					"projects":        []map[string]any{{"project_key": "WP", "steps": steps}},
+				})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{"verdict": "ok", "findings": []any{}})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0, "next": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "ap-trunc.json")
+
+		execJSON := func() (int, digestResult) {
+			t.Helper()
+			var out, errBuf bytes.Buffer
+			code := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+			var res digestResult
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal digest JSON (code=%d stderr=%q): %v\n%s", code, errBuf.String(), err, out.String())
+			}
+			return code, res
 		}
-		if a, b := normalizeDigestTitle("1 job asks for runs-on ubuntu-22.04"), normalizeDigestTitle("1 job asks for runs-on ubuntu-24.04"); a == b {
-			t.Fatalf("normalizeDigestTitle collided distinct labels: %q == %q", a, b)
+
+		// Tick 1: actionable failed step 42 is seen and recorded in state.
+		mu.Lock()
+		steps = []map[string]any{{"id": 42, "state": "failed", "detail": "crash", "done": map[string]any{"key": "WP-42"}}}
+		stepsTruncated = false
+		mu.Unlock()
+		if code, res := execJSON(); code != 2 || res.ActionableCount != 1 {
+			t.Fatalf("tick 1 want 1 actionable stop, got code=%d res=%+v", code, res)
 		}
-		if a, b := normalizeDigestTitle("CI host build-1 failed #50"), normalizeDigestTitle("CI host build-2 failed #51"); a == b {
-			t.Fatalf("normalizeDigestTitle collided distinct hosts/PRs: %q == %q", a, b)
+
+		// Tick 2: step 42 gets pushed out past the 100-row cap (steps_truncated=true).
+		// Must NOT be quiet, must NOT report stops cleared, and must preserve step:42 in state.
+		mu.Lock()
+		steps = []map[string]any{{"id": 999, "state": "waiting", "detail": "live"}}
+		stepsTruncated = true
+		mu.Unlock()
+		code, res := execJSON()
+		if code != 2 || res.Quiet {
+			t.Fatalf("truncated autopilot steps must not be quiet, got code=%d res=%+v", code, res)
 		}
-		if a, b := normalizeDigestTitle("1 wedged gateway audit job (oldest 20m, 512 MiB)"), normalizeDigestTitle("3 wedged gateway audit jobs (oldest 1h05m, 2.5 GiB)"); a != b {
-			t.Fatalf("normalizeDigestTitle failed to normalize volatile counters/durations/sizes: %q != %q", a, b)
+		if !strings.Contains(strings.Join(res.Unavailable, ";"), "autopilot steps hit server cap") {
+			t.Fatalf("expected autopilot steps cap notice in Unavailable, got %v", res.Unavailable)
+		}
+		for _, sec := range res.Sections {
+			if sec.Name == "stops" && sec.Cleared > 0 {
+				t.Fatalf("truncated autopilot steps must not mark step:42 as cleared: %+v", sec)
+			}
+		}
+
+		// Tick 3: step 42 reappears when list is no longer truncated -> stays QUIET (preserved in state).
+		mu.Lock()
+		steps = []map[string]any{{"id": 42, "state": "failed", "detail": "crash", "done": map[string]any{"key": "WP-42"}}}
+		stepsTruncated = false
+		mu.Unlock()
+		if code, res := execJSON(); code != 0 || !res.Quiet {
+			t.Fatalf("tick 3 recovery with step 42 still present must stay QUIET, got code=%d res=%+v", code, res)
 		}
 	})
 }

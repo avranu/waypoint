@@ -133,7 +133,7 @@ func noProgressFindings(runs []ciHostRun, hosts map[int64][]CIHost, pool CIDocto
 				Title:  fmt.Sprintf("CI host %s has made no progress: %d job%s running, the oldest for %s, and none has ended in over %s", h.Name, len(list), plural(len(list)), ShortDuration(oldest), ShortDuration(doctorNoProgress)),
 				Detail: detail + ". Every one has run far longer than that job usually takes.",
 				Next:   "wp ci status -v; a host needs a person or a single-purpose tool, so file a draft task for the project that owns it",
-				Key:    "host_no_progress:" + k.host})
+				Key:    fmt.Sprintf("host_no_progress:%d:%s", forge, k.host)})
 		}
 	}
 	if pool.Waiting > 0 && time.Duration(pool.OldestWait)*time.Second >= doctorNoProgress && poolEnd > 0 && now.Sub(msTime(poolEnd)) >= doctorNoProgress {
@@ -356,7 +356,7 @@ func (s *Service) SweepCIHealth(ctx context.Context) {
 			for _, h := range hosts[forge] {
 				if h.Health == "stale" && now.Sub(h.ReportedAt) >= ciHostSilent {
 					due = append(due, CIFinding{Kind: "host_silent", Title: "CI host " + h.Name + " has stopped reporting: " + h.Why,
-						Detail: "Its reporter or the host is down, and the pool leaves it out until it reports again.", Key: "host_silent:" + strings.ToLower(h.Name)})
+						Detail: "Its reporter or the host is down, and the pool leaves it out until it reports again.", Key: fmt.Sprintf("host_silent:%d:%s", forge, strings.ToLower(h.Name))})
 				}
 			}
 		}

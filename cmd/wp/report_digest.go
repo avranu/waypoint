@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
-	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 var reportDigestCmd = &command{
@@ -49,24 +48,18 @@ are present.`,
 }
 
 const (
-	digestDefaultCap      = 25
-	digestDefaultTimeout  = 45 * time.Second
-	digestLowDiskGiB      = 10
-	digestLineMaxRunes    = 240
-	digestMaxRequestPages = 20
-	digestMaxPullsCap     = 300 // matches internal/core.maxPRList
-	digestMaxProblemsCap  = 500 // matches internal/core.jobProblemsAt limit
+	digestDefaultCap           = 25
+	digestDefaultTimeout       = 45 * time.Second
+	digestLowDiskGiB           = 10
+	digestLineMaxRunes         = 240
+	digestMaxRequestPages      = 20
+	digestMaxPullsCap          = 300 // matches internal/core.maxPRList
+	digestMaxProblemsCap       = 500 // matches internal/core.jobProblemsAt limit
+	digestMaxAutopilotStepsCap = 100 // matches internal/core.autopilotStepsLimit
 )
 
-var (
-	digestPlainNumRE   = lazyre.New(`^\d+(?:\.\d+)?$`)
-	digestCurrencyRE   = lazyre.New(`^\$\d+(?:\.\d+)?$`)
-	digestPercentRE    = lazyre.New(`^\d+(?:\.\d+)?%$`)
-	digestDurationRE   = lazyre.New(`^\d+(?:d(?:\d+h)?|h(?:\d+m)?|m(?:\d+s)?|ms|s)$`)
-	digestClockRE      = lazyre.New(`^\d{1,2}:\d{2}(?::\d{2})?$`)
-	digestSizeInlineRE = lazyre.New(`^\d+(?:\.\d+)?(?:KiB|MiB|GiB|TiB|KB|MB|GB|TB|B)$`)
-	digestSizeUnitRE   = lazyre.New(`^(?:KiB|MiB|GiB|TiB|KB|MB|GB|TB|B)$`)
-)
+// digestLockState is overridden in tests to observe lock ordering deterministically.
+var digestLockState = lockDigestState
 
 type digestItem struct {
 	Key        string `json:"key"`
@@ -238,7 +231,7 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		canSave     = opt.statePath != "" && !opt.showAll
 	)
 	if canSave {
-		unlock, err := lockDigestState(opt.statePath)
+		unlock, err := digestLockState(opt.statePath)
 		if err != nil {
 			unavailable = append(unavailable, "digest state lock: "+compactErr(err))
 			unavailableSources["digest_state"] = true
@@ -336,7 +329,7 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		unavailable = append(unavailable, "autopilot: "+compactErr(apRes.err))
 		unavailableSources["autopilot"] = true
 	} else {
-		qPart, paused, guardRule, stops, err := parseDigestAutopilot(apRes.body, opt.allProjects, projectSet)
+		qPart, paused, pausedReason, guardRule, stops, stopsTruncated, err := parseDigestAutopilot(apRes.body, opt.allProjects, projectSet)
 		if err != nil {
 			unavailable = append(unavailable, "autopilot: "+err.Error())
 			unavailableSources["autopilot"] = true
@@ -344,12 +337,16 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 			autopilotOK = true
 			statusParts = append(statusParts, qPart)
 			sets["stops"] = stops
+			if stopsTruncated {
+				partialHeadings["stops"] = true
+				unavailable = append(unavailable, fmt.Sprintf("autopilot steps hit server cap (%d): older stopped/failed steps may be omitted", digestMaxAutopilotStepsCap))
+				unavailableSources["autopilot"] = true
+			}
 			if paused != "" {
-				// Map known server pause categories (hourly, five_hour, week,
-				// week_max, quota_guard) to canonical delta keys so an unchanged
-				// ongoing pause stays quiet across ticking numbers/dates while a
-				// switch to a different pause category still alerts (WP-2853).
-				k := digestQuotaPausedKey(paused, guardRule)
+				// Use the server's structured pause category (Meter.PausedReason +
+				// GuardHold.Rule) so ongoing pauses keep one stable delta key across
+				// ticking numbers/dates without client-side prose parsing (WP-2853).
+				k := digestQuotaPausedKey(pausedReason, guardRule)
 				systemItems[k] = digestItem{Key: k, Line: "Quota paused: " + paused, Kind: "quota_paused", Level: "problem"}
 			}
 		}
@@ -923,15 +920,17 @@ func compactErr(err error) string {
 	return clipDigestLine(err.Error(), 160)
 }
 
-func parseDigestAutopilot(raw []byte, allProjects bool, projectSet map[string]bool) (string, string, string, map[string]digestItem, error) {
+func parseDigestAutopilot(raw []byte, allProjects bool, projectSet map[string]bool) (string, string, string, string, map[string]digestItem, bool, error) {
 	var d struct {
-		Meter struct {
+		StepsTruncated bool `json:"steps_truncated"`
+		Meter          struct {
 			CombinedWeekPercent *float64 `json:"combined_week_percent"`
 			CombinedPoolCount   int      `json:"combined_pool_count"`
 			CombinedWeekEven    float64  `json:"combined_week_even"`
 			WeekPercent         *float64 `json:"week_percent"`
 			WeekEven            *float64 `json:"week_even"`
 			PausedBecause       string   `json:"paused_because"`
+			PausedReason        string   `json:"paused_reason"`
 			GuardHold           *struct {
 				Rule string `json:"rule"`
 			} `json:"guard_hold"`
@@ -950,7 +949,7 @@ func parseDigestAutopilot(raw []byte, allProjects bool, projectSet map[string]bo
 		} `json:"projects"`
 	}
 	if err := json.Unmarshal(raw, &d); err != nil {
-		return "", "", "", nil, err
+		return "", "", "", "", nil, false, err
 	}
 	var quota string
 	switch {
@@ -970,12 +969,15 @@ func parseDigestAutopilot(raw []byte, allProjects bool, projectSet map[string]bo
 	if paused != "" {
 		quota += "; paused: " + paused
 	}
+	pausedReason := strings.TrimSpace(d.Meter.PausedReason)
 	guardRule := ""
 	if d.Meter.GuardHold != nil {
 		guardRule = strings.TrimSpace(d.Meter.GuardHold.Rule)
 	}
 	stops := map[string]digestItem{}
+	totalSteps := 0
 	for _, p := range d.Projects {
+		totalSteps += len(p.Steps)
 		if !allProjects && len(projectSet) > 0 && !projectSet[strings.ToLower(p.ProjectKey)] {
 			continue
 		}
@@ -993,28 +995,23 @@ func parseDigestAutopilot(raw []byte, allProjects bool, projectSet map[string]bo
 			stops[key] = digestItem{Key: key, Line: strings.Join(strings.Fields(line), " "), Kind: "autopilot_stop", Level: "warn"}
 		}
 	}
-	return quota, paused, guardRule, stops, nil
+	truncated := d.StepsTruncated || totalSteps >= digestMaxAutopilotStepsCap
+	return quota, paused, pausedReason, guardRule, stops, truncated, nil
 }
 
-func digestQuotaPausedKey(paused, guardRule string) string {
-	low := strings.ToLower(strings.TrimSpace(paused))
-	switch {
-	case strings.HasPrefix(low, "the last hour"):
-		return "quota_paused:hourly"
-	case strings.HasPrefix(low, "the quota guard holds automation back:"):
-		if rule := strings.ToLower(strings.TrimSpace(guardRule)); rule != "" {
-			return "quota_paused:quota_guard:" + rule
+func digestQuotaPausedKey(pausedReason, guardRule string) string {
+	reason := strings.ToLower(strings.TrimSpace(pausedReason))
+	rule := strings.ToLower(strings.TrimSpace(guardRule))
+	if reason == "" {
+		if rule != "" {
+			return "quota_paused:" + core.PauseGuard + ":" + rule
 		}
-		return "quota_paused:quota_guard"
-	case strings.HasPrefix(low, "the five-hour"):
-		return "quota_paused:five_hour"
-	case strings.Contains(low, "points ahead"):
-		return "quota_paused:week"
-	case strings.HasPrefix(low, "the week"):
-		return "quota_paused:week_max"
-	default:
-		return "quota_paused:" + normalizeDigestTitle(paused)
+		return "quota_paused:limit"
 	}
+	if reason == core.PauseGuard && rule != "" {
+		return "quota_paused:" + reason + ":" + rule
+	}
+	return "quota_paused:" + reason
 }
 
 func parseDigestCIStatus(raw []byte, allProjects bool, projectSet map[string]bool) (string, map[string]bool, error) {
@@ -1097,7 +1094,7 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 		if !include || !repoInScope(f.Repo) {
 			continue
 		}
-		k := digestDoctorFindingKey(f.Key, f.Kind, f.Repo, f.PR, f.Title)
+		k := digestDoctorFindingKey(f.Key, f.Kind, f.Repo, f.PR)
 		lvl := strings.ToUpper(f.Level)
 		if lvl == "" {
 			lvl = "INFO"
@@ -1115,109 +1112,11 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 	return "doctor: " + verdict, items, d.Missing, nil
 }
 
-// normalizeDigestTitle normalizes volatile standalone counts, durations, sizes,
-// currency, percentages, and clock timestamps while preserving digits embedded
-// inside identifiers (e.g. runner1, runner2, ubuntu-22.04, build-1, #50).
-func normalizeDigestTitle(s string) string {
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
-		return ""
-	}
-	const (
-		leadPunct  = "([{\"'`"
-		trailPunct = ")]}\"'`,;:."
-	)
-	splitTok := func(tok string) (pre, core, suf string) {
-		i := 0
-		for i < len(tok) && strings.ContainsRune(leadPunct, rune(tok[i])) {
-			i++
-		}
-		j := len(tok)
-		for j > i && strings.ContainsRune(trailPunct, rune(tok[j-1])) {
-			j--
-		}
-		return tok[:i], tok[i:j], tok[j:]
-	}
-	out := make([]string, 0, len(fields))
-	// Track distance since the last standalone count ("n") within the current
-	// clause (reset on punctuation) so plural nouns/verbs normalize even with
-	// intervening adjectives (e.g. "1 wedged gateway audit job" vs "2 ... jobs").
-	sinceNum := -1
-	for i := 0; i < len(fields); i++ {
-		pre, core, suf := splitTok(fields[i])
-		if core == "" {
-			out = append(out, strings.ToLower(fields[i]))
-			sinceNum = -1
-			continue
-		}
-		// Merge "<num> <size-unit>" (e.g. "10.5 GiB") into a single "size" token.
-		if suf == "" && digestPlainNumRE.MatchString(core) && i+1 < len(fields) {
-			nPre, nCore, nSuf := splitTok(fields[i+1])
-			if nPre == "" && digestSizeUnitRE.MatchString(nCore) {
-				out = append(out, pre+"size"+nSuf)
-				i++
-				if nSuf != "" {
-					sinceNum = -1
-				} else if sinceNum >= 0 {
-					sinceNum++
-				}
-				continue
-			}
-		}
-		var norm string
-		isNum := false
-		isDur := false
-		switch {
-		case digestDurationRE.MatchString(core):
-			norm = "dur"
-			isDur = true
-			// Collapse split multi-part durations such as "2d 4h" or "1h 05m".
-			for suf == "" && i+1 < len(fields) {
-				nPre, nCore, nSuf := splitTok(fields[i+1])
-				if nPre == "" && digestDurationRE.MatchString(nCore) {
-					suf = nSuf
-					i++
-					continue
-				}
-				break
-			}
-		case digestSizeInlineRE.MatchString(core):
-			norm = "size"
-		case digestClockRE.MatchString(core):
-			norm = "time"
-		case digestCurrencyRE.MatchString(core):
-			norm = "$n"
-		case digestPercentRE.MatchString(core):
-			norm = "n%"
-		case digestPlainNumRE.MatchString(core):
-			norm = "n"
-			isNum = true
-		default:
-			norm = strings.ToLower(core)
-			if sinceNum >= 0 && sinceNum <= 5 {
-				switch norm {
-				case "jobs", "runs", "times", "hosts", "runners", "prs", "requests", "steps", "items",
-					"hours", "days", "minutes", "seconds", "errors", "audits", "sessions", "points", "merges":
-					norm = strings.TrimSuffix(norm, "s")
-				case "asks", "waits", "fails", "hits":
-					norm = strings.TrimSuffix(norm, "s")
-				}
-			}
-		}
-		out = append(out, pre+norm+suf)
-		switch {
-		case isNum && suf == "":
-			sinceNum = 0
-		case isDur || suf != "":
-			sinceNum = -1
-		case sinceNum >= 0:
-			sinceNum++
-		}
-	}
-	return strings.Join(out, " ")
-}
-
-func digestDoctorFindingKey(serverKey, kind, repo string, pr int, title string) string {
+// digestDoctorFindingKey returns the canonical deduplication key for a CI
+// doctor finding. Current servers emit a stable canonical Key on every
+// CIFinding; when talking to an older server without Key, fall back cleanly to
+// structural fields (kind, repo, pr) without scraping English title prose.
+func digestDoctorFindingKey(serverKey, kind, repo string, pr int) string {
 	kindLower := strings.ToLower(strings.TrimSpace(kind))
 	if k := strings.ToLower(strings.TrimSpace(serverKey)); k != "" {
 		if k == kindLower || strings.HasPrefix(k, kindLower+":") {
@@ -1229,82 +1128,10 @@ func digestDoctorFindingKey(serverKey, kind, repo string, pr int, title string) 
 	if pr > 0 {
 		return fmt.Sprintf("%s:%s:%d", kindLower, repoLower, pr)
 	}
-	switch kindLower {
-	case "main_red":
-		if before, _, ok := strings.Cut(title, "'s latest push run"); ok {
-			return fmt.Sprintf("main_red:%s:%s", repoLower, strings.ToLower(strings.TrimSpace(before)))
-		}
-	case "host_no_progress":
-		if rest, ok := strings.CutPrefix(title, "CI host "); ok {
-			if host, _, ok2 := strings.Cut(rest, " has made no progress"); ok2 {
-				return fmt.Sprintf("host_no_progress:%s:host:%s", repoLower, strings.ToLower(strings.TrimSpace(host)))
-			}
-		}
-	case "pool_no_progress":
-		return "pool_no_progress"
-	case "gateway_audit_stalled":
-		return "gateway_audit_stalled"
-	case "doctor_partial":
-		return "doctor_partial"
-	case "near_limit":
-		if before, _, ok := strings.Cut(title, " runs close to "); ok {
-			return fmt.Sprintf("near_limit:%s:%s", repoLower, strings.ToLower(strings.TrimSpace(before)))
-		}
-		if before, _, ok := strings.Cut(title, " ran into "); ok {
-			return fmt.Sprintf("near_limit:%s:%s", repoLower, strings.ToLower(strings.TrimSpace(before)))
-		}
-	case "pool":
-		if k, ok := digestPoolAlertKey(title); ok {
-			return k
-		}
+	if repoLower != "" {
+		return fmt.Sprintf("%s:%s", kindLower, repoLower)
 	}
-	return fmt.Sprintf("%s:%s:%s", kindLower, repoLower, normalizeDigestTitle(title))
-}
-
-func digestPoolAlertKey(title string) (string, bool) {
-	switch {
-	case strings.HasPrefix(title, "CI host "):
-		rest := strings.TrimPrefix(title, "CI host ")
-		if host, _, ok := strings.Cut(rest, " is nearly out of disk"); ok {
-			return "pool:host:" + strings.ToLower(strings.TrimSpace(host)) + ":low_disk", true
-		}
-		if host, _, ok := strings.Cut(rest, " hasn't reported for "); ok {
-			return "pool:host:" + strings.ToLower(strings.TrimSpace(host)) + ":stale", true
-		}
-		if host, _, ok := strings.Cut(rest, "'s docker disk is "); ok {
-			return "pool:host:" + strings.ToLower(strings.TrimSpace(host)) + ":docker_disk", true
-		}
-	case strings.HasPrefix(title, "Runner "):
-		rest := strings.TrimPrefix(title, "Runner ")
-		if runner, ok := strings.CutSuffix(rest, " is offline"); ok {
-			return "pool:runner_offline:" + strings.ToLower(strings.TrimSpace(runner)), true
-		}
-		if runner, after, ok := strings.Cut(rest, ": "); ok {
-			if _, reason, ok2 := strings.Cut(after, " because "); ok2 {
-				return fmt.Sprintf("pool:fault:%s:%s", strings.ToLower(strings.TrimSpace(runner)), strings.ToLower(strings.TrimSpace(reason))), true
-			}
-		}
-	case strings.HasPrefix(title, "A runner: "):
-		if _, reason, ok := strings.Cut(title, " because "); ok {
-			return "pool:fault::" + strings.ToLower(strings.TrimSpace(reason)), true
-		}
-	case title == "Nothing is running, but jobs are waiting":
-		return "pool:pool_idle_with_queue", true
-	case strings.Contains(title, " for runs-on ") && strings.HasSuffix(title, ", which no runner offers"):
-		if _, after, ok := strings.Cut(title, " for runs-on "); ok {
-			if label, ok2 := strings.CutSuffix(after, ", which no runner offers"); ok2 {
-				return "pool:no_runner:" + strings.ToLower(strings.TrimSpace(label)), true
-			}
-		}
-	case strings.HasPrefix(title, "Couldn't read Actions of "):
-		repo := strings.TrimPrefix(title, "Couldn't read Actions of ")
-		return "pool:repo_actions_error:" + strings.ToLower(strings.TrimSpace(repo)), true
-	case strings.Contains(title, " has run ") && strings.Contains(title, "; it usually takes "):
-		if job, _, ok := strings.Cut(title, " has run "); ok {
-			return "pool:job_overrun:" + strings.ToLower(strings.TrimSpace(job)), true
-		}
-	}
-	return "", false
+	return kindLower
 }
 
 func parseDigestProblems(raw []byte) (string, map[string]digestItem, bool, error) {

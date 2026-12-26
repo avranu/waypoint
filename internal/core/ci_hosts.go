@@ -294,17 +294,18 @@ const unreportedRunner = "unreported"
 func ciHostAlerts(hosts []CIHost) []CIAlert {
 	out := []CIAlert{}
 	for _, h := range hosts {
+		hostKey := fmt.Sprintf("host:%d:%s", h.ForgeID, strings.ToLower(h.Name))
 		switch h.Health {
 		case "stale":
 			out = append(out, CIAlert{Level: "warn", Title: fmt.Sprintf("CI host %s hasn't reported for %s", h.Name, strings.TrimPrefix(h.Why, "no report for ")),
-				Body: "Its reporter or the host is down; the pool leaves it out until it reports again.", key: "host:" + h.Name + ":stale"})
+				Body: "Its reporter or the host is down; the pool leaves it out until it reports again.", key: hostKey + ":stale"})
 		case "low_disk":
 			out = append(out, CIAlert{Level: "error", Title: fmt.Sprintf("CI host %s is nearly out of disk: %s", h.Name, h.Why),
-				Body: "Jobs on it fail with \"no space left on device\"; Waypoint re-runs the ones that did once it has room again.", key: "host:" + h.Name + ":low_disk"})
+				Body: "Jobs on it fail with \"no space left on device\"; Waypoint re-runs the ones that did once it has room again.", key: hostKey + ":low_disk"})
 		default:
 			if h.DiskTotal > 0 && float64(h.DiskFree) < ciDiskWarnShare*float64(h.DiskTotal) {
 				out = append(out, CIAlert{Level: "warn", Title: fmt.Sprintf("CI host %s's docker disk is %.0f%% full", h.Name, 100-100*float64(h.DiskFree)/float64(h.DiskTotal)),
-					Body: fmt.Sprintf("%s of %s free.", bytesWords(h.DiskFree), bytesWords(h.DiskTotal)), key: "host:" + h.Name + ":docker_disk"})
+					Body: fmt.Sprintf("%s of %s free.", bytesWords(h.DiskFree), bytesWords(h.DiskTotal)), key: hostKey + ":docker_disk"})
 			}
 		}
 	}
