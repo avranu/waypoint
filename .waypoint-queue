@@ -1,0 +1,5 @@
+# Waypoint's merge line (WP-1659): the run on this branch merges these pull
+# request heads, in order, into this commit's parent and tests the result.
+921 f07e47ccccc5c8c75009590bb4ab43ecba732b09
+922 3f502a4111540208f645bf1cb7bcbb96f710c42e
+924 30a61aa01ea9e5793604e55ec6c5f637cc2fb693
