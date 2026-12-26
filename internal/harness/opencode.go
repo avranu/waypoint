@@ -2,23 +2,87 @@ package harness
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
-// OpenCode hooks run through a generated v2 plugin
+var (
+	opencodeVerMu    sync.Mutex
+	opencodeVerPath  string
+	opencodeVerMtime int64
+	opencodeVerCache string
+)
+
+// OpenCodeVersionFn reports the installed OpenCode CLI version string (or ""
+// when unavailable). Overridden in tests so Install never depends on a
+// machine-specific binary.
+var OpenCodeVersionFn = detectOpenCodeVersion
+
+func detectOpenCodeVersion() string {
+	bin, err := DefaultLookPath("opencode")
+	if err != nil || bin == "" {
+		return ""
+	}
+	var mtime int64
+	if fi, serr := os.Stat(bin); serr == nil {
+		mtime = fi.ModTime().UnixNano()
+	}
+	opencodeVerMu.Lock()
+	if opencodeVerPath == bin && opencodeVerMtime == mtime {
+		v := opencodeVerCache
+		opencodeVerMu.Unlock()
+		return v
+	}
+	opencodeVerMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--version").Output() // #nosec G204 -- looked-up opencode binary
+	if err != nil {
+		return ""
+	}
+	ver := strings.TrimSpace(string(out))
+	opencodeVerMu.Lock()
+	opencodeVerPath, opencodeVerMtime, opencodeVerCache = bin, mtime, ver
+	opencodeVerMu.Unlock()
+	return ver
+}
+
+// parseOpenCodeMajor extracts the major semver number from `opencode --version`
+// output (e.g. "opencode v2.6.7", "1.18.32", "v1.2.0"). Returns (0, false) if
+// unparseable.
+func parseOpenCodeMajor(raw string) (int, bool) {
+	for _, tok := range strings.Fields(raw) {
+		tok = strings.TrimPrefix(strings.TrimSpace(tok), "v")
+		head, _, ok := strings.Cut(tok, ".")
+		if !ok || head == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(head); err == nil && n >= 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// OpenCode hooks run through a generated v2 directory plugin
 // (~/.config/opencode/plugins/waypoint/index.js), not a hooks.json file:
 // OpenCode has no settings-file hook table. The plugin bridges OpenCode's
-// imperative v2 hooks (tool execute before/after, permission evaluate,
-// session prompt/context/idle, session created/deleted events) into
-// `wp hook run --harness opencode --kind ...` with a canonical JSON payload.
+// imperative v2 hooks (shell.create.before, session.prompt/context/experimental.idle,
+// tool.execute.before/after, permission.evaluate, and session.created/deleted events)
+// into `wp hook run --harness opencode --kind ...` with a canonical JSON payload.
+// OpenCode 1.x is unsupported (incompatible default-export & loader contracts).
 const (
-	opencodeHookSchema = 2
+	opencodeHookSchema = 4
 	opencodeHookMarker = "waypoint-opencode-hooks"
 )
 
@@ -32,12 +96,13 @@ func (opencodeAdapter) SchemaVersion() int    { return opencodeHookSchema }
 
 func (opencodeAdapter) Caps() Capabilities {
 	return Capabilities{
-		Hooks:          true,
-		AsyncHooks:     false,
-		PreToolContext: false, // tool.execute.before can deny (throw) but not inject context
-		// PostToolContext: tool.execute.after appends context to the result,
-		// which the dispatcher flushes through deferred notes without it.
-		SubagentHooks: true, // plugin reports child sessions as SubagentStart/Stop on the root session
+		Hooks:               true,
+		AsyncHooks:          false,
+		PreToolContext:      false, // tool.execute.before can deny (throw), not inject context
+		PostToolContext:     true,  // tool.execute.after injects into result.output/content or queues for next context
+		DeferredContextHook: false, // PreTool/Stop notes defer via PostTool/prompt additionalContext
+		SubagentHooks:       true,  // plugin reports child sessions as SubagentStart/Stop on the root session
+		StopSystemMessage:   false, // non-continuing Stop SystemMessage is deferred by hook_dispatch.go
 	}
 }
 
@@ -63,6 +128,8 @@ func (opencodeAdapter) ConfigPath(home string, getenv func(string) string) strin
 	if dir == "" {
 		return ""
 	}
+	// OpenCode v2 auto-discovers plugin directories under plugins/<name>/ and
+	// resolves index.js (loose plugins/*.js files are ignored by v2's scanner).
 	return filepath.Join(dir, "plugins", "waypoint", "index.js")
 }
 
@@ -86,21 +153,25 @@ func (opencodeAdapter) Installed(home string, getenv func(string) string, lookPa
 // opencodeWire is the plugin's canonical payload to `wp hook run`.
 type opencodeWire struct {
 	SessionID           string          `json:"session_id"`
+	TranscriptPath      string          `json:"transcript_path"`
 	Cwd                 string          `json:"cwd"`
+	HookEventName       string          `json:"hook_event_name"`
+	Source              string          `json:"source"`
 	Model               string          `json:"model"`
 	Prompt              string          `json:"prompt"`
-	HookEventName       string          `json:"hook_event_name"`
 	ToolName            string          `json:"tool_name"`
 	ToolInput           json.RawMessage `json:"tool_input"`
 	ToolUseID           string          `json:"tool_use_id"`
 	ToolResponse        json.RawMessage `json:"tool_response"`
 	AgentID             string          `json:"agent_id"`
 	AgentType           string          `json:"agent_type"`
+	Reason              string          `json:"reason"`
 	StopHookActive      bool            `json:"stop_hook_active"`
 	PermissionAction    string          `json:"permission_action"`
 	PermissionResources []string        `json:"permission_resources"`
 	PermissionEffect    string          `json:"permission_effect"`
 	WPDecision          string          `json:"wp_decision"`
+	FromCache           bool            `json:"from_cache"`
 }
 
 func (opencodeAdapter) Decode(raw []byte) (Event, error) {
@@ -117,30 +188,71 @@ func (opencodeAdapter) Decode(raw []byte) (Event, error) {
 		Event:               w.HookEventName,
 		RawEvent:            w.HookEventName,
 		SessionID:           sid,
+		TranscriptPath:      w.TranscriptPath,
 		Cwd:                 w.Cwd,
+		Source:              w.Source,
 		Model:               w.Model,
 		Prompt:              w.Prompt,
 		ToolUseID:           w.ToolUseID,
+		ToolResponse:        w.ToolResponse,
 		AgentID:             w.AgentID,
 		AgentType:           w.AgentType,
+		Reason:              w.Reason,
 		StopHookActive:      w.StopHookActive,
 		PermissionAction:    w.PermissionAction,
 		PermissionResources: w.PermissionResources,
 		PermissionEffect:    w.PermissionEffect,
 		WPDecision:          w.WPDecision,
+		FromCache:           w.FromCache,
 	}
-	if len(w.ToolResponse) > 0 {
-		ev.ToolResponse = w.ToolResponse
+	if w.PermissionAction != "" {
+		permTool, permInput := NormalizeOpenCodePermission(w.PermissionAction, w.PermissionResources)
+		if w.ToolName != "" {
+			cachedTool, cachedInput := NormalizeTool("opencode", w.ToolName, w.ToolInput)
+			if openCodePermissionMatchesTool(permTool, cachedTool) {
+				ev.RawToolName = w.ToolName
+				ev.RawToolInput = w.ToolInput
+				ev.ToolName, ev.ToolInput = cachedTool, cachedInput
+				return ev, nil
+			}
+		}
+		// Permission action is either a non-tool scope (e.g. external_directory,
+		// doom_loop, mcp_*) or does not match the cached tool call: judge the
+		// actual permission action/resources rather than reusing cached tool args
+		// or cached WPDecision.
+		ev.FromCache = false
+		if ev.WPDecision != "deny" {
+			ev.WPDecision = ""
+		}
+		ev.RawToolName = w.PermissionAction
+		ev.ToolName, ev.ToolInput = permTool, permInput
+		return ev, nil
 	}
 	if w.ToolName != "" {
 		ev.RawToolName = w.ToolName
 		ev.RawToolInput = w.ToolInput
 		ev.ToolName, ev.ToolInput = NormalizeTool("opencode", w.ToolName, w.ToolInput)
-	} else if w.PermissionAction != "" {
-		ev.RawToolName = w.PermissionAction
-		ev.ToolName, ev.ToolInput = NormalizeOpenCodePermission(w.PermissionAction, w.PermissionResources)
 	}
 	return ev, nil
+}
+
+// openCodePermissionMatchesTool reports whether an OpenCode permission.evaluate
+// action corresponds to the cached tool call from tool.execute.before. Unknown
+// or non-tool permissions (external_directory, doom_loop, MCP scopes) return
+// false so they are never silently approved under the underlying tool's args.
+func openCodePermissionMatchesTool(permTool, cachedTool string) bool {
+	if permTool == "" || cachedTool == "" {
+		return false
+	}
+	if permTool == cachedTool {
+		return true
+	}
+	// OpenCode groups file-mutation tools (write, edit, multiedit, patch) under
+	// the "edit" permission action.
+	if permTool == ToolEdit && (cachedTool == ToolWrite || cachedTool == ToolMultiEdit || cachedTool == ToolNotebookEdit) {
+		return true
+	}
+	return false
 }
 
 func (opencodeAdapter) EventForKind(kind string) string {
@@ -163,23 +275,53 @@ func (opencodeAdapter) EventForKind(kind string) string {
 // Encode always answers with one JSON object: the plugin parses stdout and
 // treats a missing decision as "leave OpenCode's own defaults alone".
 func (opencodeAdapter) Encode(r Reply) []byte {
+	if r.Empty() {
+		return []byte("{}\n")
+	}
 	out := map[string]any{}
 	if r.StopTurn {
 		out["stop"] = true
 		if r.StopReason != "" {
 			out["stopReason"] = r.StopReason
 		}
+		if (r.Event == EventPreToolUse || r.Event == EventPermission) && r.Decision == "deny" {
+			out["decision"] = "deny"
+			if r.Reason != "" {
+				out["reason"] = r.Reason
+			}
+		}
+		b, _ := json.Marshal(out)
+		return append(b, '\n')
 	}
-	if r.Decision != "" {
-		out["decision"] = r.Decision
-	}
-	if r.Reason != "" {
-		out["reason"] = r.Reason
+	switch r.Event {
+	case EventPreToolUse:
+		if r.Decision == "deny" || r.Decision == "allow" {
+			out["decision"] = r.Decision
+			if r.Reason != "" {
+				out["reason"] = r.Reason
+			}
+		}
+	case EventPermission:
+		if r.Decision == "deny" || r.Decision == "allow" || r.Decision == "ask" {
+			out["decision"] = r.Decision
+			if r.Reason != "" {
+				out["reason"] = r.Reason
+			}
+		}
+	case EventStop:
+		if r.Decision == "continue" && r.Reason != "" {
+			out["decision"] = "continue"
+			out["reason"] = r.Reason
+		}
 	}
 	if r.Context != "" {
 		out["additionalContext"] = r.Context
 	}
-	if r.SystemMessage != "" {
+	// OpenCode has StopSystemMessage=false, so hook_dispatch.go persists any
+	// non-continuing Stop SystemMessage as a durable deferred hook note and
+	// delivers it once via additionalContext on the next prompt/tool hook.
+	// Omit systemMessage on non-continuing Stop replies to avoid double delivery.
+	if r.SystemMessage != "" && (r.Event != EventStop || r.Decision == "continue") {
 		out["systemMessage"] = r.SystemMessage
 	}
 	b, _ := json.Marshal(out)
@@ -188,23 +330,45 @@ func (opencodeAdapter) Encode(r Reply) []byte {
 
 func opencodePluginSource(exe string, noPrompts bool) string {
 	exeJSON, _ := json.Marshal(exe)
+	noPromptsStr := strconv.FormatBool(noPrompts)
 	return fmt.Sprintf(`// %s schema=%d no_prompts=%s
 // Generated by wp hook opencode. Do not edit by hand; rerun "wp hook opencode" to update.
-// Targets OpenCode v2: directory plugin using default { id, setup(ctx) } with
+// Targets OpenCode v2+: directory plugin (~/.config/opencode/plugins/waypoint/index.js)
+// using default { id, setup(ctx) } with async child_process.execFile and
 // ctx.shell/session/tool/permission/event imperative hooks.
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const WP_EXE = %s;
 const NO_PROMPTS = %s;
+
+function envNonEmpty(name) {
+  const v = process.env[name];
+  return v !== undefined && v !== "";
+}
+
+function hasPermissionClassifier() {
+  if (Object.prototype.hasOwnProperty.call(process.env, "WP_PERMISSION_CLASSIFIER")) {
+    return String(process.env.WP_PERMISSION_CLASSIFIER || "").trim() !== "";
+  }
+  try {
+    const home = homedir();
+    return Boolean(home) && !statSync(join(home, ".gemini", "config", "hooks", "pre_tool_guard.py")).isDirectory();
+  } catch (_) {
+    return false;
+  }
+}
 
 const pendingSystem = new Map();
 const toolCallCache = new Map();
 const stopActive = new Set();
 const pendingStopReason = new Map();
 const sessionParents = new Map();
+const sessionAgentTypes = new Map();
 const sessionCwd = new Map();
 const subagentStopped = new Set();
-const lastPrompt = new Map();
 
 function resolveCwd(ctx, fallback, sessionID, rootSessionID) {
   const candidates = [
@@ -221,40 +385,53 @@ function resolveCwd(ctx, fallback, sessionID, rootSessionID) {
   return "";
 }
 
-function runnerReadOnly() {
-  const ro = process.env.WAYPOINT_RUNNER_READ_ONLY;
-  const rj = process.env.WAYPOINT_RUNNER_READ_JOB;
-  return (ro !== undefined && ro !== "") || (rj !== undefined && rj !== "");
-}
-
-function failClosed(kind) {
-  if ((kind === "pre-tool" || kind === "permission") && runnerReadOnly()) {
-    return { decision: "deny", reason: "Waypoint read-only guard hook failed closed." };
-  }
-  return {};
-}
-
 function runWaypointHook(kind, payload, timeoutMs) {
   const args = ["hook", "run", "--harness", "opencode", "--kind", kind];
   if (NO_PROMPTS && kind === "event") args.push("--no-prompts");
+  const failClosed = () => {
+    // Keep pre-tool strictly gated on WAYPOINT_RUNNER_READ_ONLY (never
+    // WAYPOINT_RUNNER_READ_JOB) per cmd/wp/read_pictures.go; permission
+    // enforces read-only on both runner read-job env vars.
+    if (
+      (kind === "pre-tool" && envNonEmpty("WAYPOINT_RUNNER_READ_ONLY")) ||
+      (kind === "permission" && (envNonEmpty("WAYPOINT_RUNNER_READ_ONLY") || envNonEmpty("WAYPOINT_RUNNER_READ_JOB")))
+    ) {
+      return { decision: "deny", reason: "Waypoint read-only guard hook failed closed." };
+    }
+    // Never fail open in --auto / allow-default mode when a custom classifier
+    // is configured: downgrade to ask if wp crashes, times out, or emits
+    // empty/unparseable output.
+    if (kind === "permission" && payload?.permission_effect === "allow" && hasPermissionClassifier()) {
+      return { decision: "ask" };
+    }
+    return {};
+  };
   return new Promise((resolve) => {
     let settled = false;
-    const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     try {
       const child = execFile(WP_EXE, args, {
-        encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, OPENCODE: "1" },
       }, (err, stdout) => {
-        if (err) { done(failClosed(kind)); return; }
+        if (err) { done(failClosed()); return; }
         const trimmed = String(stdout || "").trim();
-        if (!trimmed) { done(failClosed(kind)); return; }
-        try { done(JSON.parse(trimmed)); } catch (_) { done(failClosed(kind)); }
+        if (!trimmed) { done(failClosed()); return; }
+        try { done(JSON.parse(trimmed)); } catch (_) { done(failClosed()); }
       });
       if (child.stdin) {
         child.stdin.on("error", () => {});
         child.stdin.end(JSON.stringify(payload));
       }
-    } catch (_) { done(failClosed(kind)); }
+    } catch (_) {
+      done(failClosed());
+    }
   });
 }
 
@@ -273,6 +450,9 @@ async function fetchSessionParent(ctx, sessionID) {
     if (info && typeof info === "object") {
       const dir = info.location?.directory;
       if (typeof dir === "string" && dir.trim() !== "") sessionCwd.set(sessionID, dir);
+      if (typeof info.agent === "string" && info.agent.trim() !== "") {
+        sessionAgentTypes.set(sessionID, info.agent.trim());
+      }
       const parentID = typeof info.parentID === "string" ? info.parentID.trim() : "";
       sessionParents.set(sessionID, parentID);
       return parentID;
@@ -282,9 +462,9 @@ async function fetchSessionParent(ctx, sessionID) {
 }
 
 async function resolveSessionIdentity(ctx, sessionID) {
-  if (!sessionID) return { rootSessionID: "", isChild: false };
+  if (!sessionID) return { rootSessionID: "", isChild: false, agentType: "" };
   const firstParent = await fetchSessionParent(ctx, sessionID);
-  if (!firstParent) return { rootSessionID: sessionID, isChild: false };
+  if (!firstParent) return { rootSessionID: sessionID, isChild: false, agentType: "" };
   let cur = firstParent;
   const seen = new Set([sessionID, cur]);
   for (let depth = 0; depth < 16; depth++) {
@@ -293,15 +473,15 @@ async function resolveSessionIdentity(ctx, sessionID) {
     seen.add(next);
     cur = next;
   }
-  return { rootSessionID: cur, isChild: true };
+  return {
+    rootSessionID: cur,
+    isChild: true,
+    agentType: sessionAgentTypes.get(sessionID) || "subagent",
+  };
 }
 
 function agentFields(id, sessionID) {
-  return id.isChild ? { agent_id: sessionID, agent_type: "subagent" } : {};
-}
-
-function promptOf(sessionID) {
-  return lastPrompt.get(sessionID) || "";
+  return id.isChild ? { agent_id: sessionID, agent_type: id.agentType || "subagent" } : {};
 }
 
 async function continueSession(ctx, sessionID, reason) {
@@ -339,7 +519,6 @@ async function handleStop(ctx, sessionID, cwd) {
     cwd: resolveCwd(ctx, cwd, sessionID, sessionID),
     hook_event_name: "Stop",
     stop_hook_active: stopActive.has(sessionID),
-    prompt: promptOf(sessionID),
   }, 20000);
   if (rep.decision === "continue" && rep.reason) {
     stopActive.add(sessionID);
@@ -360,6 +539,9 @@ async function handleSessionEvent(ctx, event) {
   const dir = data.location?.directory || event.location?.directory || "";
   if (event.type === "session.created") {
     if (typeof dir === "string" && dir.trim() !== "") sessionCwd.set(sessionID, dir);
+    if (typeof data.agent === "string" && data.agent.trim() !== "") {
+      sessionAgentTypes.set(sessionID, data.agent.trim());
+    }
     if (Object.prototype.hasOwnProperty.call(data, "parentID") &&
         (data.parentID === null || typeof data.parentID === "string")) {
       sessionParents.set(sessionID, typeof data.parentID === "string" ? data.parentID.trim() : "");
@@ -391,19 +573,23 @@ async function handleSessionEvent(ctx, event) {
     pendingStopReason.delete(sessionID);
     subagentStopped.delete(sessionID);
     sessionParents.delete(sessionID);
+    sessionAgentTypes.delete(sessionID);
     sessionCwd.delete(sessionID);
-    lastPrompt.delete(sessionID);
     if (id.isChild) {
       if (!alreadyStopped) {
         await runWaypointHook("event", {
-          session_id: id.rootSessionID, cwd, hook_event_name: "SubagentStop",
+          session_id: id.rootSessionID,
+          cwd,
+          hook_event_name: "SubagentStop",
           ...agentFields(id, sessionID),
         }, 2000);
       }
       return;
     }
     await runWaypointHook("session-end", {
-      session_id: sessionID, cwd, hook_event_name: "SessionEnd", prompt: promptOf(sessionID),
+      session_id: sessionID,
+      cwd,
+      hook_event_name: "SessionEnd",
     }, 2000);
   }
 }
@@ -429,22 +615,21 @@ export default {
         track(await ctx.session.hook("prompt", async (ev) => {
           const sessionID = String(ev?.sessionID || "");
           if (!sessionID) return;
-          const prompt = typeof ev?.prompt?.text === "string" ? ev.prompt.text
-            : (typeof ev?.prompt === "string" ? ev.prompt : "");
           const id = await resolveSessionIdentity(ctx, sessionID);
           if (id.isChild) {
             if (subagentStopped.delete(sessionID)) {
               const rep = await runWaypointHook("event", {
                 session_id: id.rootSessionID,
                 cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
-                hook_event_name: "SubagentStart", prompt,
+                hook_event_name: "SubagentStart",
                 ...agentFields(id, sessionID),
               }, 10000);
               if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
             }
             return;
           }
-          lastPrompt.set(sessionID, prompt);
+          const prompt = typeof ev?.prompt?.text === "string" ? ev.prompt.text
+            : (typeof ev?.prompt === "string" ? ev.prompt : "");
           if (ev?.metadata?.source === "waypoint" ||
               (pendingStopReason.has(sessionID) && pendingStopReason.get(sessionID) === prompt)) {
             pendingStopReason.delete(sessionID);
@@ -455,8 +640,9 @@ export default {
           const rep = await runWaypointHook("event", {
             session_id: sessionID,
             cwd: resolveCwd(ctx, "", sessionID, sessionID),
-            hook_event_name: "UserPromptSubmit", prompt,
-          }, 120000);
+            hook_event_name: "UserPromptSubmit",
+            prompt,
+          }, 300000);
           if (rep.stop) throw new Error(rep.stopReason || "Stopped by Waypoint");
           if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
         }));
@@ -483,29 +669,30 @@ export default {
         track(await ctx.tool.hook("execute.before", async (ev) => {
           const sessionID = String(ev?.sessionID || "");
           const id = await resolveSessionIdentity(ctx, sessionID);
+          const resolvedCwd = resolveCwd(ctx, "", sessionID, id.rootSessionID);
           const rep = await runWaypointHook("pre-tool", {
             session_id: id.rootSessionID || sessionID,
-            cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
+            cwd: resolvedCwd,
             hook_event_name: "PreToolUse",
             tool_name: String(ev?.tool || ""),
             tool_input: ev?.input ?? {},
             tool_use_id: String(ev?.id || ""),
-            prompt: promptOf(sessionID),
             ...agentFields(id, sessionID),
           }, 300000);
-          if (rep.decision === "deny") {
-            throw new Error(rep.reason || "Blocked by Waypoint hook");
+          if (rep.decision === "deny" || rep.stop) {
+            throw new Error(rep.reason || rep.stopReason || "Blocked by Waypoint hook");
           }
           const callID = String(ev?.id || "");
           if (callID) {
             toolCallCache.set(callID, {
               tool: String(ev?.tool || ""),
               input: ev?.input ?? {},
-              cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
+              cwd: resolvedCwd,
               wpDecision: rep.decision || "",
               rootSessionID: id.rootSessionID || sessionID,
               isChild: id.isChild,
               agentID: sessionID,
+              agentType: id.agentType || "subagent",
             });
             if (toolCallCache.size > 512) toolCallCache.delete(toolCallCache.keys().next().value);
           }
@@ -522,14 +709,13 @@ export default {
             : (ev?.error ? String(ev.error?.message || ev.error) : "");
           const rep = await runWaypointHook("post-tool", {
             session_id: (cached && cached.rootSessionID) || id.rootSessionID || sessionID,
-            cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
+            cwd: (cached && cached.cwd) || resolveCwd(ctx, "", sessionID, id.rootSessionID),
             hook_event_name: "PostToolUse",
             tool_name: String(ev?.tool || (cached && cached.tool) || ""),
             tool_input: ev?.input ?? (cached && cached.input) ?? {},
             tool_use_id: callID,
             tool_response: toolResp,
-            prompt: promptOf(sessionID),
-            ...(cached && cached.isChild ? { agent_id: cached.agentID, agent_type: "subagent" } : agentFields(id, sessionID)),
+            ...(cached && cached.isChild ? { agent_id: cached.agentID, agent_type: cached.agentType || "subagent" } : agentFields(id, sessionID)),
           }, 25000);
           if (rep.additionalContext) {
             const reminder = "<system-reminder>\n" + rep.additionalContext + "\n</system-reminder>";
@@ -563,22 +749,25 @@ export default {
           let agentPayload = {};
           if (cached) {
             rootSessionID = cached.rootSessionID || sessionID;
-            cwd = cached.cwd || "";
-            if (cached.isChild) agentPayload = { agent_id: cached.agentID, agent_type: "subagent" };
+            cwd = cached.cwd || resolveCwd(ctx, "", sessionID, rootSessionID);
+            if (cached.isChild) {
+              agentPayload = { agent_id: cached.agentID, agent_type: cached.agentType || "subagent" };
+            }
           } else {
             const id = await resolveSessionIdentity(ctx, sessionID);
             rootSessionID = id.rootSessionID || sessionID;
+            cwd = resolveCwd(ctx, "", sessionID, rootSessionID);
             agentPayload = agentFields(id, sessionID);
           }
           const payload = {
             session_id: rootSessionID,
-            cwd: cwd || resolveCwd(ctx, "", sessionID, rootSessionID),
+            cwd,
             hook_event_name: "PermissionEvaluate",
             tool_use_id: callID,
             permission_action: String(ev.action || ""),
             permission_resources: Array.isArray(ev.resources) ? ev.resources.map((r) => String(r ?? "")) : [],
             permission_effect: String(ev.effect || ""),
-            prompt: promptOf(sessionID),
+            from_cache: Boolean(cached),
             ...agentPayload,
           };
           if (cached) {
@@ -587,9 +776,9 @@ export default {
             payload.wp_decision = cached.wpDecision;
           }
           const rep = await runWaypointHook("permission", payload, 120000);
-          if (rep.decision === "deny") {
+          if (rep.decision === "deny" || rep.stop) {
             ev.effect = "deny";
-            ev.message = rep.reason || "Blocked by Waypoint hook";
+            ev.message = rep.reason || rep.stopReason || "Blocked by Waypoint hook";
           } else if (rep.decision === "allow") {
             ev.effect = "allow";
           } else if (rep.decision === "ask") {
@@ -613,7 +802,7 @@ export default {
             } catch (_) {}
           })();
         }
-      } catch (_) {}
+      } catch (e) { console.error("waypoint: event subscription failed: " + e); }
     }
 
     return async () => {
@@ -624,7 +813,7 @@ export default {
     };
   },
 };
-`, opencodeHookMarker, opencodeHookSchema, strconv.FormatBool(noPrompts), string(exeJSON), strconv.FormatBool(noPrompts))
+`, opencodeHookMarker, opencodeHookSchema, noPromptsStr, string(exeJSON), noPromptsStr)
 }
 
 func (opencodeAdapter) Install(path string, opts InstallOpts) (InstallResult, error) {
@@ -639,33 +828,57 @@ func (opencodeAdapter) Install(path string, opts InstallOpts) (InstallResult, er
 		return res, err
 	}
 	ours := existed && bytes.Contains(old, []byte(opencodeHookMarker))
+	// Locate any legacy loose plugins/waypoint.js written by older schemas so
+	// both install (migration) and uninstall handle it cleanly.
+	var legacyPath string
+	if filepath.Base(path) == "index.js" && filepath.Base(filepath.Dir(path)) == "waypoint" {
+		cand := configTarget(filepath.Join(filepath.Dir(filepath.Dir(path)), "waypoint.js"))
+		if lb, lerr := os.ReadFile(cand); lerr == nil && bytes.Contains(lb, []byte(opencodeHookMarker)) { // #nosec G304 -- legacy waypoint opencode plugin
+			legacyPath = cand
+		}
+	}
 	res.Present = ours
 	if existed && !ours {
 		return res, fmt.Errorf("%s already exists and is not managed by Waypoint; move or remove it before running wp hook opencode", path)
 	}
-	if opts.OnlyIfInstalled && !ours {
+	if opts.OnlyIfInstalled && !ours && legacyPath == "" {
 		return res, nil
 	}
 	if opts.Uninstall {
-		if !ours {
+		if !ours && legacyPath == "" {
 			return res, nil
 		}
 		res.Changed = true
 		if opts.DryRun {
 			return res, nil
 		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return res, err
+		if ours {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return res, err
+			}
+			// Drop the plugin directory too when Waypoint created it and it is empty.
+			if filepath.Base(path) == "index.js" && filepath.Base(filepath.Dir(path)) == "waypoint" {
+				_ = os.Remove(filepath.Dir(path))
+			}
 		}
-		// Drop the plugin directory too when Waypoint created it and it is empty.
-		if filepath.Base(path) == "index.js" && filepath.Base(filepath.Dir(path)) == "waypoint" {
-			_ = os.Remove(filepath.Dir(path))
+		if legacyPath != "" {
+			if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return res, err
+			}
+			res.Notes = append(res.Notes, "removed legacy loose waypoint.js plugin")
 		}
 		return res, nil
 	}
+	// Refuse explicitly if OpenCode 1.x is installed: schema 4 targets OpenCode
+	// v2+ (plugins/waypoint/index.js) and must not silently delete a working 1.x
+	// plugin or leave hooks silently inactive.
+	ver := strings.TrimSpace(OpenCodeVersionFn())
+	if major, ok := parseOpenCodeMajor(ver); ok && major < 2 {
+		return res, fmt.Errorf("OpenCode %s detected: Waypoint's OpenCode hooks require OpenCode v2+ (plugins/waypoint/index.js); upgrade OpenCode to v2+ before running wp hook opencode", ver)
+	}
 	noPrompts := opts.NoPrompts
-	if opts.KeepNoPrompts && ours && bytes.Contains(old, []byte("no_prompts=true")) {
-		noPrompts = true
+	if opts.KeepNoPrompts && ours {
+		noPrompts = bytes.Contains(old, []byte("no_prompts=true"))
 	}
 	res.NoPrompts = noPrompts
 	exe := opts.Exe
@@ -673,45 +886,51 @@ func (opencodeAdapter) Install(path string, opts InstallOpts) (InstallResult, er
 		exe = "wp"
 	}
 	want := []byte(opencodePluginSource(exe, noPrompts))
-	if existed && bytes.Equal(old, want) {
+	if existed && bytes.Equal(old, want) && legacyPath == "" {
 		return res, nil
 	}
 	res.Changed = true
 	if opts.DryRun {
 		return res, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return res, err
-	}
-	if existed {
-		bak, berr := writeBackupFile(path, old)
-		if berr == nil {
-			res.Backup = bak
+	if !existed || !bytes.Equal(old, want) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return res, err
+		}
+		if existed {
+			bak, berr := writeBackupFile(path, old)
+			if berr == nil {
+				res.Backup = bak
+			}
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(path), ".waypoint-opencode-*")
+		if err != nil {
+			return res, err
+		}
+		tmpPath := tmp.Name()
+		fail := func(err error) (InstallResult, error) {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return res, err
+		}
+		if _, err := tmp.Write(want); err != nil {
+			return fail(err)
+		}
+		if err := tmp.Chmod(0o600); err != nil {
+			return fail(err)
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return res, err
+		}
+		if err := os.Rename(tmpPath, path); err != nil { // #nosec G703 -- atomic replace of the plugin Install just wrote
+			_ = os.Remove(tmpPath)
+			return res, err
 		}
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".waypoint-opencode-*")
-	if err != nil {
-		return res, err
-	}
-	tmpPath := tmp.Name()
-	fail := func(err error) (InstallResult, error) {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return res, err
-	}
-	if _, err := tmp.Write(want); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return res, err
-	}
-	if err := os.Rename(tmpPath, path); err != nil { // #nosec G703 -- atomic replace of the plugin Install just wrote
-		_ = os.Remove(tmpPath)
-		return res, err
+	if legacyPath != "" {
+		_ = os.Remove(legacyPath)
+		res.Notes = append(res.Notes, "removed legacy loose waypoint.js plugin (replaced by waypoint/index.js for OpenCode v2)")
 	}
 	return res, nil
 }
