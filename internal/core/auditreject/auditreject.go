@@ -1,7 +1,7 @@
 // Package auditreject holds the prompt, strict JSON schema, and fail-closed
-// verdict settlement for independent cross-family verification of disputed
-// audit-finding rejections (WP-2564, WP-ADR151). It imports only the kernel
-// and strength packages.
+// verdict settlement for independent cross-family verification of agent
+// audit-finding rejections outside their own round (WP-2564, WP-2829,
+// WP-ADR151). It imports only the kernel and strength packages.
 package auditreject
 
 import (
@@ -15,7 +15,7 @@ import (
 
 // VerdictVerifiedCrossFamily is the prefix stored in
 // code_audit_findings.decided_strength when an independent cross-family model
-// verified and approved a disputed agent rejection.
+// verified and approved an agent rejection.
 const VerdictVerifiedCrossFamily = "verified_cross_family"
 
 // Schema is the strict JSON schema returned by the cross-family rejection

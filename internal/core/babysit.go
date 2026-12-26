@@ -1230,8 +1230,13 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 			}
 			if b.Rounds[i].Pushed {
 				b.Rounds[i].Diff, b.Rounds[i].PushSHA = res.Diff, res.Commit
-			} else if _, refused := protectedRefusal(b.Rounds[i]); refused {
-				b.Rounds[i].Diff = res.Diff
+			} else {
+				if b.Rounds[i].Held != nil && res.Commit != "" {
+					b.Rounds[i].PushSHA = res.Commit
+				}
+				if _, refused := protectedRefusal(b.Rounds[i]); refused {
+					b.Rounds[i].Diff = res.Diff
+				}
 			}
 			if h := b.Rounds[i].Held; b.Rounds[i].Pushed || h != nil && h.All {
 				b.Rounds[i].Files = res.Files
@@ -3023,6 +3028,18 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 			}
 		}
 	}
+	base := cmp(pr.BaseRef, "its base")
+	switch s.syncBranchBeforeRerun(ctx, b, pr, true) {
+	case syncUpdated, syncWaiting:
+		s.setState(ctx, b, pr, BabysitWatching, checksWait+" after merging "+base+" into it")
+		return
+	case syncLanded:
+		s.setState(ctx, b, pr, BabysitWatching, "its work is already on "+base+"; finishing it")
+		return
+	case syncConflict:
+		s.dropLineForConflict(ctx, b, pr)
+		return
+	}
 	cl, ok := s.Forges.(ForgeCIRetry)
 	if !ok || f.token == "" {
 		person("Waypoint can't ask this forge to re-run them.")
@@ -3473,7 +3490,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		cli = assessorCLI
 	}
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
-		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true,
+		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, MergeTarget: true, WorkTimeout: timeout, KeepOnTimeout: true,
 		GatewayWeakest: gatewayWeakest, GatewayPaid: gatewayPaid}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
