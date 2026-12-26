@@ -768,4 +768,65 @@ func TestInstructionsExplicitEpochZeroMatchAndTimestampSkew(t *testing.T) {
 	if res.Instructions != "" {
 		t.Fatalf("post-skew resume re-delivered %q, want empty", res.Instructions)
 	}
+
+	// 5. Waypoint-initiated quiet /compact (warm_state = review|compacting|compacted)
+	// MUST still increment instr_epoch even though applyHookEvent returns early on ev.quiet (6735.1).
+	for _, warmState := range []string{warmReview, warmCompacting, warmCompacted} {
+		cliID := "quiet-compact-" + warmState
+		res = e.hookIn(agent, p, cliID, "SessionStart", func(ev *HookEvent) {
+			ev.CLI, ev.Source, ev.Model = "claude", "startup", "claude-opus-5-5"
+		})
+		if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") {
+			t.Fatalf("%s startup = %q, want OPUS-ONLY-RULE", warmState, res.Instructions)
+		}
+		var epochBefore int64
+		if err := e.s.db.R.QueryRow(`SELECT instr_epoch FROM agent_sessions WHERE cli_id = ?`, cliID).Scan(&epochBefore); err != nil {
+			t.Fatal(err)
+		}
+		e.exec(`UPDATE agent_sessions SET warm_state = ? WHERE cli_id = ?`, warmState, cliID)
+		res = e.hookIn(agent, p, cliID, "SessionStart", func(ev *HookEvent) {
+			ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-sonnet-5-5"
+		})
+		if res.Instructions != "" {
+			t.Fatalf("%s quiet compact on sonnet = %q, want empty", warmState, res.Instructions)
+		}
+		var epochAfter int64
+		if err := e.s.db.R.QueryRow(`SELECT instr_epoch FROM agent_sessions WHERE cli_id = ?`, cliID).Scan(&epochAfter); err != nil {
+			t.Fatal(err)
+		}
+		if epochAfter != epochBefore+1 {
+			t.Fatalf("%s quiet compact instr_epoch = %d, want %d", warmState, epochAfter, epochBefore+1)
+		}
+		res = e.hookIn(agent, p, cliID, "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI, ev.Prompt, ev.Model = "claude", "back on opus after quiet compact", "claude-opus-5-5"
+		})
+		if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") {
+			t.Fatalf("%s post-quiet-compact prompt on opus = %q, want OPUS-ONLY-RULE", warmState, res.Instructions)
+		}
+	}
+
+	// 6. Quiet /compact inside an outbox batch [SessionStart(compact, opus), UserPromptSubmit(opus)]
+	// increments instr_epoch on the non-last SessionStart so UserPromptSubmit re-delivers (6735.1).
+	res = e.hookIn(agent, p, "quiet-batch", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "startup", "claude-opus-5-5"
+	})
+	if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") {
+		t.Fatalf("quiet-batch startup = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+	e.exec(`UPDATE agent_sessions SET warm_state = ? WHERE cli_id = 'quiet-batch'`, warmReview)
+	quietBatch := []HookEvent{
+		hook("box", "quiet-batch", "SessionStart", func(ev *HookEvent) {
+			ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-opus-5-5"
+		}),
+		hook("box", "quiet-batch", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI, ev.Prompt, ev.Model = "claude", "after quiet batch", "claude-opus-5-5"
+		}),
+	}
+	res, err = e.s.SessionHook(e.ctx, agent, quietBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") {
+		t.Fatalf("quiet-batch [SessionStart(compact), UserPromptSubmit] = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
 }

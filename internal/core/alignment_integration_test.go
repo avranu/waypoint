@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -125,11 +124,14 @@ func TestAlignmentDrillSingleFlightConflict(t *testing.T) {
 	e := newEnv(t)
 	release := make(chan struct{})
 	started := make(chan struct{})
-	var markStarted sync.Once
 
 	e.s.SetAlignmentDeps(alignment.Deps{
 		Decider: funcDecider(func(ctx context.Context, _ string, preds []alignment.PredicateQuestion, _ alignment.DecideOpts) (*alignment.DecideResult, error) {
-			markStarted.Do(func() { close(started) })
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
 			<-release
 			ans := make(map[string]alignment.DecideAnswer, len(preds))
 			for _, p := range preds {

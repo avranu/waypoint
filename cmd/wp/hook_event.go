@@ -693,11 +693,12 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (outRep harness.Re
 		}
 	}
 	slash, slashArg, shipText := "", "", ""
+	unreported := os.Getenv(runnerUnreportedEnv) != ""
 	var typedID int64
 	var typedKind string
 	typedAnswered := false
 	if in.HookEventName == "UserPromptSubmit" {
-		if p := strings.TrimSpace(in.Prompt); c.server() != "" && c.token() != "" && (noPrompts || p == "/compact" || p == "/exit") {
+		if p := strings.TrimSpace(in.Prompt); !unreported && c.server() != "" && c.token() != "" && (noPrompts || p == "/compact" || p == "/exit") {
 			typedID, typedKind, typedAnswered = c.matchTyped(in)
 			if !typedAnswered {
 				c.countDrop("typed_lookup", "UserPromptSubmit", 1)
@@ -756,7 +757,39 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (outRep harness.Re
 				return loopRep, nil
 			}
 		}
-		return harness.Reply{}, nil
+		return harness.Reply{ServerOK: true}, nil
+	}
+	if unreported {
+		if slash != "" {
+			return harness.Reply{
+				Event:      in.HookEventName,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: fmt.Sprintf("Waypoint: /wp %s did nothing (Waypoint didn't answer); try again in a moment.", slash),
+			}, nil
+		}
+		switch in.HookEventName {
+		case "PostToolUse":
+			if in.ToolName == "Read" {
+				c.keepScreenshot(in)
+			}
+		case "Stop":
+			if over, spent := c.fanoutSessionOver(in.SessionID); over {
+				sid, tp := in.SessionID, in.TranscriptPath
+				return harness.Reply{}, func() {
+					if isClaude {
+						endBackgroundSession(sid)
+					}
+					fanoutEnded("budget", tp, spent)
+				}
+			}
+			if loopRep := c.evalLoopStop(in); loopRep.Decision == "continue" {
+				return loopRep, nil
+			}
+		case "SessionEnd":
+			fanoutEnded("ended", in.TranscriptPath, c.sessionCost(in.SessionID))
+		}
+		return harness.Reply{ServerOK: true}, nil
 	}
 	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd, Task: taskBinding(), AgentID: in.AgentID, AgentType: in.AgentType}
 	var git gitFacts
@@ -1832,8 +1865,10 @@ func isReadOnlyRunnerJob() bool {
 }
 
 // isRunnerSession reports whether this hook is running inside any headless
-// runner job (writable or read-only).
-func isRunnerSession() bool { return isRunnerJob() || isReadOnlyRunnerJob() }
+// runner job (writable, read-only, or unreported).
+func isRunnerSession() bool {
+	return isRunnerJob() || isReadOnlyRunnerJob() || os.Getenv(runnerUnreportedEnv) != ""
+}
 
 // runnerInstructionsAlreadyDelivered reports whether the runner process itself
 // already injected matching agent instructions into the job's prompt/system

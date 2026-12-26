@@ -383,6 +383,50 @@ func TestCrossHarnessInstructionParity(t *testing.T) {
 			t.Fatalf("unreachable server OpenCode reply must omit serverOk, got %q", deadOut.String())
 		}
 	}
+	// 7c. Unreported jobs (WAYPOINT_RUNNER_UNREPORTED=1) and logged-out machines
+	// return serverOk:true so OpenCode caches sessionInstrState instead of
+	// re-running PostModelSwitch + git on every LLM turn (6735.3).
+	for _, tc := range []struct {
+		name       string
+		unreported bool
+		loggedOut  bool
+	}{
+		{name: "unreported", unreported: true},
+		{name: "logged-out", loggedOut: true},
+	} {
+		origServer := os.Getenv("WAYPOINT_SERVER")
+		origToken := os.Getenv("WAYPOINT_TOKEN")
+		origUnrep := os.Getenv(runnerUnreportedEnv)
+		if tc.unreported {
+			t.Setenv(runnerUnreportedEnv, "1")
+		}
+		if tc.loggedOut {
+			t.Setenv("WAYPOINT_SERVER", "")
+			t.Setenv("WAYPOINT_TOKEN", "")
+		}
+		for _, payload := range []map[string]any{
+			{"session_id": "oc-" + tc.name, "cwd": s.repo, "hook_event_name": "SessionStart", "model": "opencode-go/deepseek-v4.1-flash"},
+			{"session_id": "oc-" + tc.name, "cwd": s.repo, "hook_event_name": "SubagentStart", "agent_id": "child-1", "agent_type": "worker", "model": "opencode-go/deepseek-v4.1-flash"},
+			{"session_id": "oc-" + tc.name, "cwd": s.repo, "hook_event_name": "UserPromptSubmit", "prompt": "hi", "model": "opencode-go/deepseek-v4.1-flash"},
+			{"session_id": "oc-" + tc.name, "cwd": s.repo, "hook_event_name": "PostModelSwitch", "source": "context", "to_model": "opencode-go/deepseek-v4.1-flash", "model": "opencode-go/deepseek-v4.1-flash"},
+		} {
+			localCLI := &cli{dir: t.TempDir()}
+			if !tc.loggedOut {
+				localCLI.cfg.Server = origServer
+				localCLI.cfg.Token = origToken
+			}
+			localCLI.out, localCLI.err = &bytes.Buffer{}, &bytes.Buffer{}
+			var out bytes.Buffer
+			raw, _ := json.Marshal(payload)
+			hookRun(localCLI, harness.ByName("opencode"), harness.KindEvent, bytes.NewReader(raw), &out, false)
+			if !strings.Contains(out.String(), `"serverOk":true`) {
+				t.Fatalf("%s %s OpenCode reply missing serverOk:true (6735.3), got %q", tc.name, payload["hook_event_name"], out.String())
+			}
+		}
+		t.Setenv("WAYPOINT_SERVER", origServer)
+		t.Setenv("WAYPOINT_TOKEN", origToken)
+		t.Setenv(runnerUnreportedEnv, origUnrep)
+	}
 	supCtx := runHook("opencode", harness.KindEvent, map[string]any{
 		"session_id": "oc-runner-1", "cwd": s.repo, "hook_event_name": "PostModelSwitch",
 		"source": "context", "to_model": "opencode-go/deepseek-v4.1-flash", "model": "opencode-go/deepseek-v4.1-flash",

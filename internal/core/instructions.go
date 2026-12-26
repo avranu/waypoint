@@ -731,8 +731,8 @@ func (s *Service) deliverInstructions(ctx context.Context, t *tx, x *AgentSessio
 	}
 	// Main-thread deduplication is scoped to x.instrEpoch, which
 	// applyHookEvent increments on every non-resume SessionStart
-	// (startup|clear|compact) even when zero instructions match or when the
-	// event arrives inside a multi-event outbox batch.
+	// (startup|clear|compact) — including quiet Waypoint-initiated
+	// compactions, zero-match compactions, and multi-event outbox batches.
 	epoch := x.instrEpoch
 	now := s.hookTime(ev)
 	var parts []string

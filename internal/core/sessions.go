@@ -1816,7 +1816,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			if last {
 				switch ev.Event {
 				case "SessionStart":
-					deliverInstr = !ev.InstructionsDelivered
+					deliverInstr = !ev.InstructionsDelivered && strings.TrimSpace(ev.AgentID) == ""
 				case "SubagentStart":
 					deliverInstr = true
 				case "UserPromptSubmit":
@@ -2388,6 +2388,10 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 	switch ev.Event {
 	case "SessionStart":
 		ev.quiet, err = s.warmSessionStart(ctx, t, x, ev, at)
+		if err == nil && ev.Source != "resume" && strings.TrimSpace(ev.AgentID) == "" {
+			x.instrEpoch++
+			_, err = t.ExecContext(ctx, `UPDATE agent_sessions SET instr_epoch = ? WHERE id = ?`, x.instrEpoch, x.ID)
+		}
 	case "UserPromptSubmit":
 		if ev.typed, typedStepID, err = s.recogniseTypedWithStep(ctx, t, x.ID, ev); err == nil {
 			ev.quiet, err = s.warmQuietPrompt(ctx, t, x, ev)
@@ -2409,12 +2413,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 	}
 	switch ev.Event {
 	case "SessionStart":
-		if ev.Source != "resume" && strings.TrimSpace(ev.AgentID) == "" {
-			x.instrEpoch++
-			if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET ended_at = NULL, instr_epoch = ? WHERE id = ?`, x.instrEpoch, x.ID); err != nil {
-				return err
-			}
-		} else if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET ended_at = NULL WHERE id = ?`, x.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET ended_at = NULL WHERE id = ?`, x.ID); err != nil {
 			return err
 		}
 		if x.stored == SessionEnded {
