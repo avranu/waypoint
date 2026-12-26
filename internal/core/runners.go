@@ -1067,8 +1067,13 @@ func addJobFeature(dst *string, feat string) {
 // runnerCanTake: labels match, the directory is allowed, the CLI is there
 // (and not known to be signed out).
 func runnerCanTake(r *Runner, n jobNeeds) bool {
-	if n.kind == JobReview && !slices.Contains(r.Features, FeatureConfine) {
-		return false
+	if n.kind == JobReview {
+		if !slices.Contains(r.Features, FeatureConfine) {
+			return false
+		}
+		if !slices.Contains(reviewCLIs, n.cli) {
+			return false
+		}
 	}
 	if n.kind == JobAutopilotStart {
 		req := FeatureAutopilotStart

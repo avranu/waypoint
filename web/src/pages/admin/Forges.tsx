@@ -56,23 +56,27 @@ export function ForgesTab() {
     mutationFn: async (v: { forge: Forge; repos: string[]; skip: string[]; enable: boolean }) => {
       const r =
         v.repos.length || v.skip.length
-          ? await api.post<{ added: number }>(`/forges/${v.forge.id}/discover`, {
-              repos: v.repos,
-              skip: v.skip,
-            })
-          : { added: 0 }
+          ? await api.post<{ added: number; failed: string[] | null }>(
+              `/forges/${v.forge.id}/discover`,
+              {
+                repos: v.repos,
+                skip: v.skip,
+              },
+            )
+          : { added: 0, failed: null }
       if (v.enable) await api.patch<Forge>(`/forges/${v.forge.id}`, { auto_projects: true })
       return r
     },
     onSuccess: (r, v) => {
       setPicking(null)
-      toast(
-        r.added
-          ? `Attached ${r.added} new ${r.added === 1 ? 'repository' : 'repositories'} from ${v.forge.name}`
-          : v.enable
-            ? `Automatic projects are on for ${v.forge.name}`
-            : `No new repositories on ${v.forge.name}`,
-      )
+      if (r.failed)
+        toast(`Couldn't attach from ${v.forge.name}: ${r.failed.join('; ')}`, { kind: 'error' })
+      if (r.added)
+        toast(
+          `Attached ${r.added} new ${r.added === 1 ? 'repository' : 'repositories'} from ${v.forge.name}`,
+        )
+      else if (v.enable) toast(`Automatic projects are on for ${v.forge.name}`)
+      else if (!r.failed) toast(`No new repositories on ${v.forge.name}`)
     },
     onError: toastError,
     onSettled: () => {
@@ -90,8 +94,12 @@ export function ForgesTab() {
         toast(`Automatic projects stay off for ${forge.name} until its repositories can be listed`)
       return
     }
-    if (projectsMade(repos) > ASK_ABOVE) setPicking({ forge, repos, enable })
-    else attach.mutate({ forge, repos: repos.map((r) => r.repo), skip: [], enable })
+    const offered = repos.filter((r) => !r.ignored)
+    // Plain Discover always opens the picker when ignored repos exist so admins can offer them again;
+    // enabling automatic projects only interrupts when it would create more than ASK_ABOVE projects.
+    if (projectsMade(offered) > ASK_ABOVE || (!enable && offered.length < repos.length))
+      setPicking({ forge, repos, enable })
+    else attach.mutate({ forge, repos: offered.map((r) => r.repo), skip: [], enable })
   }
   const [editing, setEditing] = useState<Forge | 'new' | null>(null)
   const [deleting, setDeleting] = useState<Forge | null>(null)
@@ -204,7 +212,10 @@ export function ForgesTab() {
           setPicking(null)
         }}
         onConfirm={(repos, skip) =>
-          picking && attach.mutate({ forge: picking.forge, repos, skip, enable: picking.enable })
+          picking &&
+          (repos.length || skip.length || picking.enable
+            ? attach.mutate({ forge: picking.forge, repos, skip, enable: picking.enable })
+            : setPicking(null))
         }
       />
       <Confirm

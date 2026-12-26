@@ -159,11 +159,20 @@ func (s *Service) hasOnlineAuditCLI(ctx context.Context, ownerID int64, cli stri
 }
 
 // hasOnlineRunner: one of the owner's runners that is online could take the
-// job in. It is true too when that can't be told: a read that failed is not
-// a reason to pass a model over.
+// job in. It returns false for JobReview inputs naming an unconfined CLI
+// (which no runner can ever take), and stays true when other input checks or
+// the runner lookup can't decide (synthetic probes or transient DB read errors).
 func (s *Service) hasOnlineRunner(ctx context.Context, ownerID int64, kind string, in json.RawMessage) bool {
 	needs, _, _, err := checkRunnerInput(kind, in)
 	if err != nil {
+		if kind == JobReview {
+			var aj struct {
+				CLI string `json:"cli"`
+			}
+			if json.Unmarshal(in, &aj) != nil || !slices.Contains(reviewCLIs, aj.CLI) {
+				return false
+			}
+		}
 		return true
 	}
 	all, err := s.ownerRunners(ctx, ownerID)
