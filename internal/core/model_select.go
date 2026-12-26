@@ -547,8 +547,11 @@ func inferInFlightPool(cliName, model string) string {
 	m := strings.TrimSpace(model)
 	var provider string
 	if c == "t3" || strings.HasPrefix(strings.ToLower(m), "t3/") {
+		if m == "" {
+			return ""
+		}
 		raw := m
-		if !strings.HasPrefix(strings.ToLower(raw), "t3/") && raw != "" {
+		if !strings.HasPrefix(strings.ToLower(raw), "t3/") {
 			raw = "t3/" + raw
 		}
 		if spec, err := ParseAutopilotModel(raw); err == nil {

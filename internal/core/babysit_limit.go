@@ -102,18 +102,22 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		return true
 	}
 	jobCLI := s.roundJobCLI(ctx, b.Rounds[i])
+	esc, escalated := escalationOf(input)
+	roundModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
+	if escalated && esc.Model != "" {
+		roundModel = esc.Model
+	}
 	limitKey := jobCLI
-	limitPool := quotaPoolForCLI(jobCLI, cmp(b.Rounds[i].Ran, b.Rounds[i].Model))
+	limitPool := quotaPoolForCLI(jobCLI, roundModel)
 	// Non-assessor Antigravity fallback rounds track limits per pool
 	// (antigravity:3p vs antigravity:gemini) so a 3P Sonnet limit falls
 	// through to Gemini Neon instead of blocking all of Antigravity (WP-2514).
 	if jobCLI == assessorCLI && !b.Rounds[i].Assessor && limitPool != "" {
 		limitKey = limitPool
-	} else if jobCLI == "opencode" && modelselect.DefaultPool(jobCLI, "", cmp(b.Rounds[i].Ran, b.Rounds[i].Model)) == modelselect.PoolOpenCodeGo {
+	} else if jobCLI == "opencode" && modelselect.DefaultPool(jobCLI, "", roundModel) == modelselect.PoolOpenCodeGo {
 		limitKey = modelselect.PoolOpenCodeGo
 	}
 	until, known := s.now(), true
-	esc, escalated := escalationOf(input)
 	if escalated && !escalatedModelMissing(msg, esc.Model) && jobCLI == claudeCLI && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
 		// The escalated Claude model's limit came with the owner's whole Claude
 		// quota spent: another model would fail the same way, so it waits like
@@ -162,8 +166,8 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	if escalated {
 		return true
 	}
-	if jobCLI != "opencode" && PlanLimitText(msg) && !strings.Contains(strings.ToLower(msg), "rate limit") {
-		spentModel := cmp(r.Ran, r.Model)
+	if (jobCLI != "opencode" || limitKey == modelselect.PoolOpenCodeGo) && PlanLimitText(msg) && !strings.Contains(strings.ToLower(msg), "rate limit") {
+		spentModel := roundModel
 		if jobCLI == assessorCLI && spentModel == "" {
 			spentModel = assessorModel
 		}
@@ -389,6 +393,12 @@ func (s *Service) limitWaitUntilFor(ctx context.Context, b *Babysit, cli, model 
 		default:
 			return w1, b.limits[assessorCLI].Until
 		}
+	}
+	if cli == "opencode" && modelselect.DefaultPool(cli, "", model) == modelselect.PoolOpenCodeGo {
+		if w := s.limitWait(ctx, b, modelselect.PoolOpenCodeGo); w != "" {
+			return w, b.limits[modelselect.PoolOpenCodeGo].Until
+		}
+		return "", 0
 	}
 	if w := s.limitWait(ctx, b, cli); w != "" {
 		return w, b.limits[cli].Until

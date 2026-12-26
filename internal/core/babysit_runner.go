@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -374,6 +375,8 @@ func cliLabel(cli string) string {
 		return "Antigravity"
 	case cli == "opencode":
 		return "OpenCode"
+	case cli == modelselect.PoolOpenCodeGo:
+		return "OpenCode Go"
 	default:
 		return "Claude Code"
 	}

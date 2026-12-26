@@ -713,4 +713,82 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 			t.Fatalf("recovered fallback round misclassified: state=%s rounds=%+v", b.State, b.Rounds)
 		}
 	})
+
+	// 6460.2: OpenCode Go babysit limits must round-trip under b.limits["opencode-go"]:
+	// uncountLimitedRound writes it (including for claim-time escalations) and
+	// mirrors plan limits to auditSpent, limitWaitUntilFor reads it without
+	// blocking opencode/openllms/*, and recordRoundOutcome clears it on a
+	// subsequent counted/done opencode-go round.
+	t.Run("opencode-go limit wait, escalation, auditSpent mirror, and outcome clearing", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		be.start(pr)
+		b := be.babysit()
+		now := be.clockNow()
+
+		// 1. Direct opencode-go round hits a plan limit.
+		jobID := int64(9001)
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, created_at, updated_at) VALUES (?, ?, 'agent', 'opencode', 'failed', '{}', ?, ?)`,
+			jobID, be.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		b.Rounds = []BabysitRound{{N: 1, Job: jobID, CLI: "opencode", Model: "opencode-go/deepseek-v4.1-flash"}}
+		if !be.s.uncountLimitedRound(be.ctx, b, jobID, "usage limit reached", json.RawMessage(`{}`)) {
+			t.Fatalf("expected opencode-go round to be uncounted")
+		}
+		if _, ok := b.limits["opencode-go"]; !ok {
+			t.Fatalf("b.limits = %+v, want opencode-go entry", b.limits)
+		}
+		if _, ok := b.limits["opencode"]; ok {
+			t.Fatalf("b.limits unexpectedly polluted opencode key: %+v", b.limits)
+		}
+		wait, until := be.s.limitWaitUntilFor(be.ctx, b, "opencode", "opencode-go/deepseek-v4.1-flash")
+		if wait == "" || until <= now.UnixMilli() || !strings.Contains(wait, "OpenCode Go") {
+			t.Fatalf("limitWaitUntilFor(opencode-go) = (%q, %d), want active OpenCode Go wait", wait, until)
+		}
+		if olWait, olUntil := be.s.limitWaitUntilFor(be.ctx, b, "opencode", "openllms/free"); olWait != "" || olUntil != 0 {
+			t.Fatalf("limitWaitUntilFor(openllms) = (%q, %d), want empty", olWait, olUntil)
+		}
+		if !be.s.auditSpent.poolUntil(now, be.admin.User.ID, "opencode-go").After(now) {
+			t.Fatalf("expected opencode-go plan limit to mirror to auditSpent")
+		}
+
+		// 2. Claim-time escalation to opencode/opencode-go/* also keys under opencode-go.
+		escJobID := int64(9002)
+		escInput := json.RawMessage(`{"cli":"opencode","model":"opencode-go/muse-ember-1.1","escalated_from":"sonnet","escalated_reason":"fallback"}`)
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, created_at, updated_at) VALUES (?, ?, 'agent', 'opencode', 'failed', ?, ?, ?)`,
+			escJobID, be.admin.User.ID, string(escInput), now.UnixMilli(), now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		b.Rounds = []BabysitRound{{N: 1, Job: escJobID, CLI: claudeCLI, Model: "sonnet"}}
+		if !be.s.uncountLimitedRound(be.ctx, b, escJobID, "usage limit reached", escInput) {
+			t.Fatalf("expected escalated opencode-go round to be uncounted")
+		}
+		if _, ok := b.limits["opencode"]; ok {
+			t.Fatalf("escalated opencode-go round polluted b.limits[opencode]: %+v", b.limits)
+		}
+
+		// 3. Subsequent done opencode-go round clears b.limits["opencode-go"] and auditSpent.
+		doneJobID := int64(9003)
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, result, created_at, updated_at) VALUES (?, ?, 'agent', 'opencode', 'done', ?, '{"pushed":false}', ?, ?)`,
+			doneJobID, be.admin.User.ID, string(escInput), now.UnixMilli(), now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		b.Rounds = []BabysitRound{{N: 1, Job: doneJobID, CLI: claudeCLI, Model: "sonnet"}}
+		rawRounds, _ := json.Marshal(b.Rounds)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ?, rounds = ? WHERE id = ?`, doneJobID, string(rawRounds), b.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.recordRoundOutcome(be.ctx, b.ID, doneJobID)
+		after := be.babysit()
+		if _, ok := after.limits["opencode-go"]; ok {
+			t.Fatalf("recordRoundOutcome left opencode-go limit uncleared: %+v", after.limits)
+		}
+		if be.s.auditSpent.poolUntil(now, be.admin.User.ID, "opencode-go").After(now) {
+			t.Fatalf("recordRoundOutcome(done) left opencode-go auditSpent hold uncleared")
+		}
+	})
 }

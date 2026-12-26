@@ -775,9 +775,16 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	if scout.IsDirectOpenCodeZen(req.Model) {
 		return scout.WorkerResponse{NotStarted: true}, scout.CheckCheapModel(req.Model)
 	}
+	if req.Model.CLI == "cursor" {
+		// cursorDriver requires runner job<id>-* checkout naming (runner_drivers.go).
+		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("CLI %q is not supported by wp scout", req.Model.CLI)
+	}
 	bin, ok := cliBinaries[req.Model.CLI]
 	if !ok {
 		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("unknown scout CLI %q", req.Model.CLI)
+	}
+	if r.confine && !confinedCLIs[req.Model.CLI] {
+		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", req.Model.CLI)
 	}
 	binPath, err := exec.LookPath(bin)
 	if err != nil {
@@ -808,14 +815,6 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		_ = f.Close()
 		defer func() { _ = os.Remove(schemaTmp) }()
 		job.SchemaFile = schemaTmp
-	}
-
-	if req.Model.CLI == "cursor" {
-		// cursorDriver requires runner job<id>-* checkout naming (runner_drivers.go).
-		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("unsupported scout CLI %q", req.Model.CLI)
-	}
-	if r.confine && !confinedCLIs[req.Model.CLI] {
-		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", req.Model.CLI)
 	}
 
 	drv, err := r.proc.buildDriver(ctx, job, binPath, req.WorkDir)
@@ -1181,6 +1180,9 @@ func scoutLocalReady(ctx context.Context, m scout.ModelSpec, confine bool) bool 
 			_, err := resolveOpenLLMsConfig()
 			return err == nil
 		}
+		if _, viaGo := scout.OpenCodeGoModelID(m); viaGo {
+			return openCodeGoLocalReady(ctx, path)
+		}
 	case "claude":
 		// Only a clear "signed out" rules it out: a slow or unreadable
 		// answer is unknown, and a failed call still fails over.
@@ -1197,20 +1199,173 @@ func scoutLocalReady(ctx context.Context, m scout.ModelSpec, confine bool) bool 
 	return true
 }
 
-// routeScout picks the scout model and a fallback on another CLI (nil when
-// there is none): from the server's candidates when the server (or a fresh
-// cached server response for this exact scope and token) answered — never
-// overriding a server hold with local defaults — else what is set up here.
+// openCodeGoLocalReady reports whether OpenCode Go has local credentials or
+// provider configuration on this machine, so scout auto-routing skips
+// opencode-go/* when opencode is only configured for OpenLLMs (6460.4).
+func openCodeGoLocalReady(ctx context.Context, binPath string) bool {
+	if configured, disabled := openCodeGoConfigStatus(); disabled {
+		return false
+	} else if configured {
+		return true
+	}
+	if strings.TrimSpace(os.Getenv("OPENCODE_API_KEY")) != "" || strings.TrimSpace(os.Getenv("OPENCODE_GO_API_KEY")) != "" {
+		return true
+	}
+	if openCodeGoAuthFileReady() {
+		return true
+	}
+	pctx, cancel := context.WithTimeout(ctx, scoutAuthCheckLimit)
+	defer cancel()
+	out, code := cliProbe(pctx, binPath, "auth", "list")
+	if code == 0 {
+		low := strings.ToLower(out)
+		return strings.Contains(low, "opencode-go") || strings.Contains(low, "opencode go")
+	}
+	return false
+}
+
+func openCodeGoAuthFileReady() bool {
+	dataDir := strings.TrimSpace(os.Getenv("XDG_DATA_HOME"))
+	if dataDir == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dataDir = filepath.Join(home, ".local", "share")
+		}
+	}
+	if dataDir == "" {
+		return false
+	}
+	raw := readTrimmedConfigFile(filepath.Join(dataDir, "opencode", "auth.json"))
+	if raw == "" {
+		return false
+	}
+	var auth map[string]any
+	if json.Unmarshal([]byte(raw), &auth) != nil {
+		return false
+	}
+	v, ok := auth["opencode-go"]
+	if !ok || v == nil {
+		return false
+	}
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val) != ""
+	case map[string]any:
+		for _, field := range val {
+			if s, ok := field.(string); ok && strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func openCodeGoConfigStatus() (configured, disabled bool) {
+	cfgDir := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+	if cfgDir == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			cfgDir = filepath.Join(home, ".config")
+		}
+	}
+	if cfgDir == "" {
+		return false, false
+	}
+	for _, name := range []string{"opencode.json", "opencode.jsonc"} {
+		raw := readTrimmedConfigFile(filepath.Join(cfgDir, "opencode", name))
+		if raw == "" {
+			continue
+		}
+		var cfg struct {
+			Provider          map[string]any `json:"provider"`
+			DisabledProviders []string       `json:"disabled_providers"`
+		}
+		if json.Unmarshal([]byte(stripJSONCComments(raw)), &cfg) != nil {
+			continue
+		}
+		for _, d := range cfg.DisabledProviders {
+			if strings.EqualFold(strings.TrimSpace(d), "opencode-go") {
+				return false, true
+			}
+		}
+		if _, ok := cfg.Provider["opencode-go"]; ok {
+			configured = true
+		}
+	}
+	return configured, false
+}
+
+func stripJSONCComments(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inStr := false
+	for i := 0; i < len(s); i++ {
+		if inStr {
+			b.WriteByte(s[i])
+			if s[i] == '\\' && i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+			} else if s[i] == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if s[i] == '"' {
+			inStr = true
+			b.WriteByte(s[i])
+			continue
+		}
+		if s[i] == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				for i += 2; i < len(s) && s[i] != '\n'; i++ {
+				}
+				if i < len(s) {
+					b.WriteByte('\n')
+				}
+				continue
+			}
+			if s[i+1] == '*' {
+				for i += 2; i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/'); i++ {
+				}
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// scoutProviderKey identifies the independent CLI/provider backend behind m so
+// routeScout can pair opencode/opencode-go/* with an opencode/openllms/*
+// fallback (and vice versa) while still avoiding same-provider duplicates.
+func scoutProviderKey(m scout.ModelSpec) string {
+	if m.CLI == "opencode" {
+		if _, ok := scout.OpenLLMsModelID(m); ok {
+			return "opencode:openllms"
+		}
+		if _, ok := scout.OpenCodeGoModelID(m); ok {
+			return "opencode:opencode-go"
+		}
+	}
+	return m.CLI
+}
+
+// routeScout picks the scout model and a fallback on another CLI or independent
+// provider (nil when there is none): from the server's candidates when the
+// server (or a fresh cached server response for this exact scope and token)
+// answered — never overriding a server hold with local defaults — else what is
+// set up here.
 func (c *cli) routeScout(ctx context.Context, confine bool) (primary scout.ModelSpec, fallback *scout.ModelSpec, err error) {
 	var picked []scout.ModelSpec
-	// add takes the first usable model, then the first on another CLI.
+	// add takes the first usable model, then the first on another CLI/provider.
 	add := func(cands ...scoutRouteCandidate) {
 		for _, cand := range cands {
 			if len(picked) == 2 {
 				return
 			}
 			m, err := scout.ParseModelSpec(cand.CLI + "/" + cand.Model)
-			if err != nil || (len(picked) == 1 && picked[0].CLI == m.CLI) {
+			if err != nil || (len(picked) == 1 && scoutProviderKey(picked[0]) == scoutProviderKey(m)) {
 				continue
 			}
 			m.Effort = cand.Effort

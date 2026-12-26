@@ -753,9 +753,12 @@ func TestModelSelectOpenCodeGoUnmeteredAndInFlight(t *testing.T) {
 		"opencode/openllms/free", "claude/haiku", "antigravity/gemini-4-hydrogen")
 
 	// Also verify inferInFlightPool handles t3/*, opencode/opencode-go/*,
-	// t3/opencode/opencode-go/*, and keeps empty-model antigravity unmapped.
+	// t3/opencode/opencode-go/*, and keeps empty-model t3/antigravity unmapped.
 	if got := inferInFlightPool("t3", "t3/claudeAgent/claude-sonnet-5-6"); got != QuotaPoolClaude {
 		t.Errorf("inferInFlightPool(t3 claude) = %q, want %q", got, QuotaPoolClaude)
+	}
+	if got := inferInFlightPool("t3", ""); got != "" {
+		t.Errorf("inferInFlightPool(t3 empty) = %q, want empty", got)
 	}
 	if got := inferInFlightPool("antigravity", ""); got != "" {
 		t.Errorf("inferInFlightPool(antigravity empty) = %q, want empty", got)
@@ -769,6 +772,21 @@ func TestModelSelectOpenCodeGoUnmeteredAndInFlight(t *testing.T) {
 		if got := inferInFlightPool(tc[0], tc[1]); got != "opencode-go" {
 			t.Errorf("inferInFlightPool(%q, %q) = %q, want opencode-go", tc[0], tc[1], got)
 		}
+	}
+
+	// An active model-less T3 session must not penalize antigravity:gemini.
+	eT3 := newEnv(t)
+	nowT3 := eT3.clockNow()
+	eT3.seedWeek(QuotaPoolAntigravityGemini, 10, 50, nowT3)
+	eT3.seedWeek(QuotaPoolAntigravity3P, 12, 50, nowT3)
+	if _, err := eT3.s.db.W.ExecContext(eT3.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, state, started_at, last_seen_at)
+		VALUES (?, 'box', 'sess-t3-empty', 't3', 't3', '', 'working', ?, ?)`,
+		eT3.admin.User.ID, nowT3.UnixMilli(), nowT3.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	resT3 := eT3.routeResult(ModelSelectRequest{Role: "worker", Surface: "t3"})
+	if len(resT3.Candidates) == 0 || resT3.Candidates[0].Pool != QuotaPoolAntigravityGemini {
+		t.Fatalf("model-less T3 session penalized antigravity:gemini: %+v", resT3.Candidates)
 	}
 
 	// Verify auditSpentPoolKey and ResolveModelSelect agree on "opencode-go" holds.

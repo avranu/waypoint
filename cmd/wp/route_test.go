@@ -115,6 +115,10 @@ func TestRouteCommand(t *testing.T) {
 	if !strings.Contains(explainOut, "role=reviewer") || !strings.Contains(explainOut, "candidates=2") || !strings.Contains(explainOut, "gateway_weakest=sonnet") || !strings.Contains(explainOut, "gateway_paid=fallback") {
 		t.Errorf("route --explain output:\n%s", explainOut)
 	}
+	explainLines := strings.Split(strings.TrimSpace(explainOut), "\n")
+	if len(explainLines) != 3 || !strings.HasPrefix(explainLines[1], "1. ") || !strings.HasPrefix(explainLines[2], "2. ") {
+		t.Errorf("route --explain lines = %q, want header plus two newline-separated candidates", explainLines)
+	}
 	for _, leak := range []string{"percent", "headroom", "quota", "reason_code"} {
 		if strings.Contains(explainOut, leak) {
 			t.Errorf("--explain leaked %q:\n%s", leak, explainOut)

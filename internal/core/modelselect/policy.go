@@ -238,15 +238,15 @@ func NormalizePolicy(p Policy) Policy {
 	}
 	merged := make(map[string]RoleConfig, max(len(def.Roles), len(p.Roles)))
 	for role, cfg := range p.Roles {
-		merged[role] = cfg
+		merged[role] = normalizeRoleConfig(cfg)
 	}
 	for role, cfg := range def.Roles {
 		cur, exists := merged[role]
 		if !exists {
-			merged[role] = cfg
+			merged[role] = normalizeRoleConfig(cfg)
 		} else if cur.Candidates == nil {
-			cur.Candidates = cfg.Candidates
-			merged[role] = cur
+			cur.Candidates = slices.Clone(cfg.Candidates)
+			merged[role] = normalizeRoleConfig(cur)
 		}
 	}
 	p.Roles = merged
@@ -260,6 +260,22 @@ func NormalizePolicy(p Policy) Policy {
 		p.InFlightPenalty = def.InFlightPenalty
 	}
 	return p
+}
+
+func normalizeRoleConfig(cfg RoleConfig) RoleConfig {
+	cfg.Weakest = strings.TrimSpace(cfg.Weakest)
+	cfg.Effort = normalize(cfg.Effort)
+	cfg.GatewayPaid = normalize(cfg.GatewayPaid)
+	if cfg.Candidates != nil {
+		cands := slices.Clone(cfg.Candidates)
+		for i := range cands {
+			cands[i].Effort = normalize(cands[i].Effort)
+			cands[i].GatewayWeakest = strings.TrimSpace(cands[i].GatewayWeakest)
+			cands[i].GatewayPaid = normalize(cands[i].GatewayPaid)
+		}
+		cfg.Candidates = cands
+	}
+	return cfg
 }
 
 // IsValidRoleSlug reports whether name is a valid role or purpose slug

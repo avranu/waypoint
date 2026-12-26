@@ -766,3 +766,61 @@ func TestDistinctFamiliesAndCount(t *testing.T) {
 	res = resolve(t, ms.ResolveInput{Role: "council", Policy: p, Pools: poolsTwoFam, Count: 3, DistinctFamilies: true})
 	wantModels(t, res, "sonnet", "gemini-helium-high")
 }
+
+func TestNormalizeAndInheritEffortAndGatewayPaid(t *testing.T) {
+	p := ms.Policy{
+		Roles: map[string]ms.RoleConfig{
+			"review": {
+				Weakest:     " sonnet ",
+				Effort:      " HIGH ",
+				GatewayPaid: " FALLBACK ",
+				Candidates: []ms.CandidateSpec{
+					{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "haiku", Effort: " "},
+					{CLI: "opencode", Model: "openllms/review", GatewayWeakest: " ", GatewayPaid: " NEVER "},
+					{CLI: "opencode", Model: "openllms/code"},
+				},
+			},
+		},
+	}
+	if err := ms.ValidatePolicy(p); err == nil {
+		t.Fatalf("whitespace-only GatewayWeakest should fail ValidatePolicy")
+	}
+	p.Roles["review"].Candidates[1].GatewayWeakest = " haiku "
+	if err := ms.ValidatePolicy(p); err != nil {
+		t.Fatalf("ValidatePolicy: %v", err)
+	}
+
+	// Resolve on the unnormalized policy still normalizes effort/gateway_paid
+	// and lets whitespace-only candidate effort inherit role effort.
+	res := resolve(t, ms.ResolveInput{
+		Role:   "review",
+		Policy: &p,
+		Pools:  []ms.PoolState{{Pool: "claude", Headroom: 50}},
+	})
+	byModel := map[string]ms.Candidate{}
+	for _, c := range res.Candidates {
+		byModel[c.Model] = c
+	}
+	if got := byModel["haiku"]; got.Effort != "high" {
+		t.Errorf("haiku Effort = %q, want inherited \"high\"", got.Effort)
+	}
+	if got := byModel["openllms/review"]; got.Effort != "high" || got.GatewayWeakest != "haiku" || got.GatewayPaid != "never" {
+		t.Errorf("openllms/review = %+v, want effort=high weakest=haiku paid=never", got)
+	}
+	if got := byModel["openllms/code"]; got.Effort != "high" || got.GatewayWeakest != "sonnet" || got.GatewayPaid != "fallback" {
+		t.Errorf("openllms/code = %+v, want effort=high weakest=sonnet paid=fallback", got)
+	}
+
+	// NormalizePolicy canonicalizes stored fields without mutating p.
+	norm := ms.NormalizePolicy(p)
+	rc := norm.Roles["review"]
+	if rc.Weakest != "sonnet" || rc.Effort != "high" || rc.GatewayPaid != "fallback" {
+		t.Errorf("normalized role = %+v", rc)
+	}
+	if rc.Candidates[0].Effort != "" || rc.Candidates[1].GatewayWeakest != "haiku" || rc.Candidates[1].GatewayPaid != "never" {
+		t.Errorf("normalized candidates = %+v", rc.Candidates)
+	}
+	if p.Roles["review"].Candidates[0].Effort != " " {
+		t.Errorf("NormalizePolicy mutated caller's Candidates slice")
+	}
+}

@@ -2014,3 +2014,86 @@ echo '{"verdict":"CLEAN","summary":"ok","checked":[],"claims":[],"leads":[],"not
 		t.Fatalf("proxy injected routing = %+v, want weakest=haiku paid=never", gotRouting)
 	}
 }
+
+// 6460.4: routeScout pairs opencode/opencode-go/* with opencode/openllms/* as
+// fallback (independent providers under the opencode CLI), and scoutLocalReady
+// checks local OpenCode Go readiness so unconfigured machines skip opencode-go
+// and route straight to OpenLLMs.
+func TestScoutAutoRouteOpenCodeGoReadinessAndOpenLLMsFallback(t *testing.T) {
+	e := newScoutRouteEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/model-select/resolve" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(scoutRouteResponse{
+			Role:    "scout",
+			Surface: "cli",
+			Candidates: []scoutRouteCandidate{
+				{CLI: "opencode", Model: "opencode-go/deepseek-v4.1-flash", Pool: "opencode-go", Family: "deepseek"},
+				{CLI: "opencode", Model: "openllms/free", Pool: "", Family: "openllms"},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("OPENLLMS_BASE_URL", "https://openllms.example.test/v1")
+	t.Setenv("OPENLLMS_API_KEY", "test-openllms-key")
+	t.Setenv("OPENCODE_API_KEY", "")
+	t.Setenv("OPENCODE_GO_API_KEY", "")
+
+	dataDir := t.TempDir()
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+
+	binDir := t.TempDir()
+	fakeOC := filepath.Join(binDir, "opencode")
+	if err := os.WriteFile(fakeOC, []byte("#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"list\" ]; then echo '0 credentials'; exit 0; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	goSpec, err := scout.ParseModelSpec("opencode/opencode-go/deepseek-v4.1-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scoutLocalReady(context.Background(), goSpec, true) {
+		t.Fatalf("scoutLocalReady returned true for opencode-go with no credentials")
+	}
+
+	// Without OpenCode Go credentials, routeScout skips opencode-go and picks openllms/free.
+	c := &cli{}
+	prim, fb, err := c.routeScout(context.Background(), true)
+	if err != nil {
+		t.Fatalf("routeScout without opencode-go auth: %v", err)
+	}
+	if prim.Canonical() != "opencode/openllms/free" || fb != nil {
+		t.Fatalf("without opencode-go auth: got primary=%s fb=%v, want opencode/openllms/free and nil", prim.Canonical(), fb)
+	}
+
+	// Once OpenCode Go credentials exist in auth.json, routeScout picks
+	// opencode-go as primary AND keeps opencode/openllms/free as fallback.
+	authPath := filepath.Join(dataDir, "opencode", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(authPath, []byte(`{"opencode-go":{"type":"api","key":"oc_test"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !scoutLocalReady(context.Background(), goSpec, true) {
+		t.Fatalf("scoutLocalReady returned false with opencode-go in auth.json")
+	}
+	prim, fb, err = c.routeScout(context.Background(), true)
+	if err != nil {
+		t.Fatalf("routeScout with opencode-go auth: %v", err)
+	}
+	if prim.Canonical() != "opencode/opencode-go/deepseek-v4.1-flash" {
+		t.Fatalf("primary = %s, want opencode/opencode-go/deepseek-v4.1-flash", prim.Canonical())
+	}
+	if fb == nil || fb.Canonical() != "opencode/openllms/free" {
+		t.Fatalf("fallback = %v, want opencode/openllms/free", fb)
+	}
+	_ = e
+}

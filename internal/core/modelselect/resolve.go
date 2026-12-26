@@ -388,6 +388,9 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 	}
 
 	roleCfg := policy.Roles[role]
+	roleEffort := normalize(roleCfg.Effort)
+	roleWeakest := strings.TrimSpace(roleCfg.Weakest)
+	roleGatewayPaid := normalize(roleCfg.GatewayPaid)
 	var out []ModelEntry
 	listed := map[string]bool{}
 	for _, c := range roleCfg.Candidates {
@@ -397,14 +400,14 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 		k := key(c.CLI, c.ProviderInstanceID, c.Model)
 		m := lookup(c.CLI, c.ProviderInstanceID, c.Model)
 		gwWeakest := strings.TrimSpace(c.GatewayWeakest)
-		gwPaid := strings.TrimSpace(c.GatewayPaid)
+		gwPaid := normalize(c.GatewayPaid)
 		if opencode.IsOpenLLMs(c.Model) {
-			gwWeakest = cmp.Or(gwWeakest, strings.TrimSpace(roleCfg.Weakest))
-			gwPaid = cmp.Or(gwPaid, strings.TrimSpace(roleCfg.GatewayPaid))
+			gwWeakest = cmp.Or(gwWeakest, roleWeakest)
+			gwPaid = cmp.Or(gwPaid, roleGatewayPaid)
 		}
 		e := ModelEntry{
 			CLI: c.CLI, ProviderInstanceID: c.ProviderInstanceID, Model: c.Model,
-			Effort:         cmp.Or(c.Effort, roleCfg.Effort),
+			Effort:         cmp.Or(normalize(c.Effort), roleEffort),
 			Pool:           cmp.Or(c.Pool, m.Pool, DefaultPool(c.CLI, c.ProviderInstanceID, c.Model)),
 			Family:         familyFor(cmp.Or(c.Family, m.Family), c.Model),
 			DisplayName:    cmp.Or(c.DisplayName, m.DisplayName),
@@ -429,12 +432,15 @@ func roleEntries(policy Policy, catalog ModelCatalog, role, surface string) []Mo
 			continue
 		}
 		listed[k] = true
-		m.Effort = cmp.Or(m.Effort, roleCfg.Effort)
+		m.Effort = cmp.Or(normalize(m.Effort), roleEffort)
 		m.Pool = cmp.Or(m.Pool, DefaultPool(m.CLI, m.ProviderInstanceID, m.Model))
 		m.Family = familyFor(m.Family, m.Model)
 		if opencode.IsOpenLLMs(m.Model) {
-			m.GatewayWeakest = cmp.Or(strings.TrimSpace(m.GatewayWeakest), strings.TrimSpace(roleCfg.Weakest))
-			m.GatewayPaid = cmp.Or(strings.TrimSpace(m.GatewayPaid), strings.TrimSpace(roleCfg.GatewayPaid))
+			m.GatewayWeakest = cmp.Or(strings.TrimSpace(m.GatewayWeakest), roleWeakest)
+			m.GatewayPaid = cmp.Or(normalize(m.GatewayPaid), roleGatewayPaid)
+		} else {
+			m.GatewayWeakest = strings.TrimSpace(m.GatewayWeakest)
+			m.GatewayPaid = normalize(m.GatewayPaid)
 		}
 		out = append(out, m)
 	}
