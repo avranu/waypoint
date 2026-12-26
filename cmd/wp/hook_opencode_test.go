@@ -1404,6 +1404,8 @@ func TestOpenCodePluginModelPropagationCompactionAndContextSync(t *testing.T) {
 		"fi\n" +
 		"if printf '%s' \"$input\" | grep -q '\"source\":\"compact\"'; then\n" +
 		"  printf '{\"additionalContext\":\"COMPACT-INSTR\"}\\n'\n" +
+		"elif printf '%s' \"$input\" | grep -q '\"session_id\":\"ses-stop\"'; then\n" +
+		"  printf '{\"stop\":true,\"stopReason\":\"downgrade blocked\"}\\n'\n" +
 		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"PostModelSwitch\"'; then\n" +
 		"  printf '{\"additionalContext\":\"CONTEXT-MODEL-INSTR\"}\\n'\n" +
 		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"SubagentStart\"'; then\n" +
@@ -1540,6 +1542,16 @@ const evAfterDel = { sessionID: "ses-retry", model: { providerID: "opencode-go",
 await handlers.session.context(evAfterDel);
 console.log("AFTERDEL_SYS=" + JSON.stringify(evAfterDel.system.map((s) => s.text)));
 
+// 8. DowngradeStop on PostModelSwitch(source=context) throws rep.stopReason and does NOT stamp sessionInstrModel.
+for (let i = 1; i <= 2; i++) {
+  try {
+    await handlers.session.context({ sessionID: "ses-stop", model: { providerID: "anthropic", id: "claude-sonnet-5-5" }, system: [] });
+    console.log("STOP" + i + "=NO_THROW");
+  } catch (err) {
+    console.log("STOP" + i + "=" + err.message);
+  }
+}
+
 await emit(null);
 if (dispose) await dispose();
 `
@@ -1571,6 +1583,8 @@ if (dispose) await dispose();
 		`RETRY1_SYS=[]`,
 		`RETRY2_SYS=["CONTEXT-MODEL-INSTR"]`,
 		`AFTERDEL_SYS=[]`,
+		`STOP1=downgrade blocked`,
+		`STOP2=downgrade blocked`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("driver output missing %q:\n%s", want, out)

@@ -425,7 +425,7 @@ function trackSessionWork(sessionID, fn) {
     if (sessionPendingWork.get(sessionID) === next) {
       sessionPendingWork.delete(sessionID);
     }
-  });
+  }).catch(() => {});
   return next;
 }
 
@@ -838,6 +838,7 @@ export default {
           boundedSet(sessionAgentTypes, sessionID, evAgent);
         }
         const ctxModel = formatOpenCodeModel(ev?.model);
+        let contextStopReason = "";
         if (ctxModel) {
           await trackSessionWork(sessionID, async () => {
             if (deletedSessions.has(sessionID)) return;
@@ -866,9 +867,16 @@ export default {
                   ...modelFields(sessionID),
                 }, 10000);
             if (deletedSessions.has(sessionID)) return;
+            if (rep.stop) {
+              contextStopReason = String(rep.stopReason || "Stopped by Waypoint");
+              return;
+            }
             if (rep[HOOK_OK]) boundedSet(sessionInstrModel, sessionID, ctxModel);
             if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
           });
+        }
+        if (contextStopReason) {
+          throw new Error(contextStopReason);
         }
         if (deletedSessions.has(sessionID)) return;
         const ctxText = pendingSystem.get(sessionID);

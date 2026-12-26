@@ -317,6 +317,38 @@ func TestCrossHarnessInstructionParity(t *testing.T) {
 		t.Fatalf("oc-decl-1 compact poisoned by stale declaredModel: %q", ocDeclCompact)
 	}
 
+	// 6b. Non-Claude transcript harness (Codex) upgraded mid-session from weaker
+	// gpt-4o to stronger gpt-5.4: when wire `model` is omitted on UserPromptSubmit
+	// or SessionStart(compact), ev.ActiveModel carries harnessLatestModel so
+	// gpt-5.4 instructions are delivered rather than stale gpt-4o ones.
+	codexTranscript := filepath.Join(t.TempDir(), "codex-upgrade.jsonl")
+	if err := os.WriteFile(codexTranscript, []byte(
+		`{"type":"turn_context","payload":{"model":"gpt-4o"}}`+"\n"+
+			`{"type":"turn_context","payload":{"model":"gpt-5.4"}}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codexUpStart := runHook("codex", harness.KindEvent, map[string]any{
+		"session_id": "cx-up-1", "cwd": s.repo, "hook_event_name": "SessionStart", "model": "gpt-4o",
+	})
+	if strings.Contains(codexUpStart, "GPT54-RULE") {
+		t.Fatalf("codex start on gpt-4o should not deliver gpt-5.4 rule: %q", codexUpStart)
+	}
+	codexUpPrompt := runHook("codex", harness.KindEvent, map[string]any{
+		"session_id": "cx-up-1", "cwd": s.repo, "hook_event_name": "UserPromptSubmit",
+		"prompt": "continue", "transcript_path": codexTranscript,
+	})
+	if !strings.Contains(codexUpPrompt, "GPT54-RULE") {
+		t.Fatalf("codex upgraded UserPromptSubmit with empty wire model should deliver GPT54-RULE, got %q", codexUpPrompt)
+	}
+	codexUpCompact := runHook("codex", harness.KindEvent, map[string]any{
+		"session_id": "cx-up-1", "cwd": s.repo, "hook_event_name": "SessionStart",
+		"source": "compact", "transcript_path": codexTranscript,
+	})
+	if !strings.Contains(codexUpCompact, "GPT54-RULE") {
+		t.Fatalf("codex upgraded SessionStart(compact) with empty wire model should deliver GPT54-RULE, got %q", codexUpCompact)
+	}
+
 	// 7. Suppress duplicate hook instruction delivery AND server telemetry over HTTP
 	// when runner already injected them (X-Waypoint-Runner-Instructions-Delivered: 1).
 	beforeMuseShow := s.wp("instruction", "show", "2")

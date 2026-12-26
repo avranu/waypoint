@@ -785,15 +785,26 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = hookModel, in.Source
-		if isClaude && in.AgentID == "" {
-			if in.Model != "" {
-				c.saveDeclaredModel(in.SessionID, in.Model, in.TranscriptPath)
-			} else if active := c.resolveActiveHookModel(in.SessionID, "", in.TranscriptPath); active != "" {
-				// SessionStart(source=resume) without wire `model` must use the
-				// post-offset/latest active model rather than the weakest historical
-				// model in transcript.jsonl so resuming does not cause a false
-				// downgrade stop or regress agent_sessions.model (WP-2694).
-				ev.ActiveModel = active
+		if in.AgentID == "" {
+			if isClaude {
+				if in.Model != "" {
+					c.saveDeclaredModel(in.SessionID, in.Model, in.TranscriptPath)
+				} else if active := c.resolveActiveHookModel(in.SessionID, "", in.TranscriptPath); active != "" {
+					// SessionStart(source=resume) without wire `model` must use the
+					// post-offset/latest active model rather than the weakest historical
+					// model in transcript.jsonl so resuming does not cause a false
+					// downgrade stop or regress agent_sessions.model (WP-2694).
+					ev.ActiveModel = active
+				}
+			} else if in.Model != "" {
+				ev.ActiveModel = in.Model
+			} else if latest, _ := harnessLatestModel(cliName, in.SessionID, in.TranscriptPath); latest != "" {
+				// Non-Claude transcript harnesses (Codex, Antigravity) keep the
+				// weakest transcript model in ev.Model for WP-2228 anti-spoofing,
+				// while carrying the latest transcript model in ev.ActiveModel so
+				// instruction delivery after a mid-session upgrade targets the
+				// active model rather than a stale weaker one (WP-2869).
+				ev.ActiveModel = latest
 			}
 		}
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
@@ -817,6 +828,8 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				}
 			} else if in.Model != "" {
 				ev.ActiveModel = in.Model
+			} else if latest, _ := harnessLatestModel(cliName, in.SessionID, in.TranscriptPath); latest != "" {
+				ev.ActiveModel = latest
 			}
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
@@ -881,6 +894,8 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				ev.ActiveModel = c.resolveActiveHookModel(in.SessionID, in.Model, in.TranscriptPath)
 			} else if in.Model != "" {
 				ev.ActiveModel = in.Model
+			} else if latest, _ := harnessLatestModel(cliName, in.SessionID, in.TranscriptPath); latest != "" {
+				ev.ActiveModel = latest
 			}
 		}
 		if noPrompts {
