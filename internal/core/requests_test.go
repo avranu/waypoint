@@ -1145,11 +1145,17 @@ func TestAgentClosesOwnRequest(t *testing.T) {
 		t.Fatalf("withdrew it twice: %v", err)
 	}
 
+	// A coding-agent shell with WAYPOINT_AGENT=none (Agent=="", AgentEnv!="")
+	// and no session must NOT bypass withdrawal gates via DecideRequest(dismiss)
+	// on an agent's session-bound request (WP-2858, audit 6379.1).
 	shell := *r.ana
 	shell.AgentEnv = "anthropic/claude-code"
 	b := r.ask(RequestInput{Kind: RequestCommand, Title: "Run the migration", Cells: []CellInput{{Command: "make migrate"}}})
-	if got, err := r.s.DecideRequest(r.ctx, &shell, b.Ref, RequestDecision{Decision: "dismiss"}); err != nil || got.State != RequestWithdrawn || got.Note != "" {
-		t.Fatalf("shell's dismiss: %v %+v", err, got)
+	if _, err := r.s.DecideRequest(r.ctx, &shell, b.Ref, RequestDecision{Decision: "dismiss"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent shell WAYPOINT_AGENT=none dismissed command: err=%v, want ErrForbidden", err)
+	}
+	if got, err := r.s.DecideRequest(r.ctx, r.agent, b.Ref, RequestDecision{Decision: "dismiss"}); err != nil || got.State != RequestWithdrawn || got.Note != "" {
+		t.Fatalf("asking session's dismiss: %v %+v", err, got)
 	}
 
 	q := r.ask(RequestInput{Kind: RequestQuestion, Title: "Which database?", Questions: choiceQ()})
