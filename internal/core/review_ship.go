@@ -86,7 +86,7 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 	func() {
 		defer s.shipLocks.lock(roundID)()
 		in, err := s.roundInOf(ctx, roundID)
-		if err != nil || in.Check != checkResolvedFixed || !in.RunOpen || in.PROpen || in.Superseded || !in.Unshipped {
+		if err != nil || in.Check != checkResolvedFixed || !in.RunOpen || in.PROpen || in.Superseded || in.NewerBeforePR || in.Halted || !in.Unshipped {
 			return
 		}
 		cid, err := s.latestRoundCheckID(ctx, s.db.R, roundID)
@@ -98,7 +98,7 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 			return
 		}
 		bp := roundBeforePR(ctx, s.db.R, roundID)
-		if bp == nil {
+		if bp == nil || bp.ShipDone || bp.ShipStop != "" {
 			return
 		}
 		ca, err := s.auditRow(ctx, cid)
@@ -254,6 +254,10 @@ func (s *Service) tellCheck(ctx context.Context, a *CodeAudit) {
 	r, err := roundByID(ctx, s.db.R, round)
 	if err != nil || r == nil || (r.state != RoundRunning && r.state != RoundDone) || a.sessionID == 0 {
 		s.log.InfoContext(ctx, "check news not sent to a session", "audit", a.ID, "round", round, "session", a.sessionID)
+		return
+	}
+	if bp := roundBeforePR(ctx, s.db.R, round); bp != nil && (bp.ShipDone || bp.ShipStop != "") {
+		s.log.InfoContext(ctx, "check news not sent: the round is already settled or halted", "audit", a.ID, "round", round, "session", a.sessionID)
 		return
 	}
 	if in, err := s.roundInOf(ctx, round); err != nil || decideRound(in).Do != doTell {
