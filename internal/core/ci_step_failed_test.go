@@ -38,19 +38,19 @@ func TestStepFailedVerdicts(t *testing.T) {
 	job(6, 700, "juno-browser", "ddd", "cancelled", -3*24*60)
 	job(7, 786, "juno-e2e", "0005bf7", "success", -35)
 
-	a.reply["GET /repos/Robin/Juno/actions/runs?run_number=786&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 5786, "index_in_repo": 786}}}
-	a.reply["GET /repos/Robin/Juno/actions/runs/5786/jobs"] = []map[string]any{
+	a.setReply("GET /repos/Robin/Juno/actions/runs?run_number=786&limit=1", map[string]any{"workflow_runs": []map[string]any{{"id": 5786, "index_in_repo": 786}}})
+	a.setReply("GET /repos/Robin/Juno/actions/runs/5786/jobs", []map[string]any{
 		{"id": 61, "run_id": 5786, "name": "juno-browser", "task_id": 1, "status": "cancelled"},
 		{"id": 62, "run_id": 5786, "name": "deploy", "task_id": 2, "status": "cancelled"},
 		{"id": 63, "run_id": 5786, "name": "juno-e2e", "task_id": 7, "status": "success"},
-	}
-	a.reply["GET /repos/Robin/Juno/actions/jobs/61/logs"] = "--- FAIL: TestScene\n⚙️ [runner]: exitcode '2': failure\ncancelling run 4988: HTTP 204\n🏁  Job failed\ncontext canceled\n"
-	a.reply["GET /repos/Robin/Juno/actions/jobs/62/logs"] = "building\ncontext canceled\n"
-	a.reply["GET /repos/Robin/Juno/actions/runs?run_number=783&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 5783, "index_in_repo": 783}}}
-	a.reply["GET /repos/Robin/Juno/actions/runs/5783/jobs"] = []map[string]any{{"id": 71, "run_id": 5783, "name": "juno-browser", "task_id": 3, "status": "cancelled"}}
-	a.reply["GET /repos/Robin/Juno/actions/jobs/71/logs"] = "running tests\n[runner]: context canceled\n"
-	a.reply["GET /repos/Robin/Juno/actions/runs?run_number=790&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 5790, "index_in_repo": 790}}}
-	a.reply["GET /repos/Robin/Juno/actions/runs/5790/jobs"] = []map[string]any{{"id": 81, "run_id": 5790, "name": "juno-browser", "task_id": 40, "status": "success"}}
+	})
+	a.setReply("GET /repos/Robin/Juno/actions/jobs/61/logs", "--- FAIL: TestScene\n⚙️ [runner]: exitcode '2': failure\ncancelling run 4988: HTTP 204\n🏁  Job failed\ncontext canceled\n")
+	a.setReply("GET /repos/Robin/Juno/actions/jobs/62/logs", "building\ncontext canceled\n")
+	a.setReply("GET /repos/Robin/Juno/actions/runs?run_number=783&limit=1", map[string]any{"workflow_runs": []map[string]any{{"id": 5783, "index_in_repo": 783}}})
+	a.setReply("GET /repos/Robin/Juno/actions/runs/5783/jobs", []map[string]any{{"id": 71, "run_id": 5783, "name": "juno-browser", "task_id": 3, "status": "cancelled"}})
+	a.setReply("GET /repos/Robin/Juno/actions/jobs/71/logs", "running tests\n[runner]: context canceled\n")
+	a.setReply("GET /repos/Robin/Juno/actions/runs?run_number=790&limit=1", map[string]any{"workflow_runs": []map[string]any{{"id": 5790, "index_in_repo": 790}}})
+	a.setReply("GET /repos/Robin/Juno/actions/runs/5790/jobs", []map[string]any{{"id": 81, "run_id": 5790, "name": "juno-browser", "task_id": 40, "status": "success"}})
 
 	if err := e.s.readStepFailed(e.ctx, f, "Robin/Juno"); err != nil {
 		t.Fatal(err)
@@ -72,9 +72,7 @@ func TestStepFailedVerdicts(t *testing.T) {
 		}
 	}
 	calls := func(path string) (n int) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		for _, c := range a.got {
+		for _, c := range a.allCalls() {
 			if path == "" || c.path == path {
 				n++
 			}

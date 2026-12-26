@@ -236,6 +236,13 @@ type Service struct {
 	gwHealth                gatewayHealth
 	staleChecksRead         sync.Map
 
+	// auditLandingCache caches recent finished audit durations per CLI for
+	// auditLandingChance (WP-2888), invalidated on finished audit jobs.
+	auditLandingMu      sync.Mutex
+	auditLandingCache   map[string]auditLandingSample
+	auditLandingGen     uint64
+	onAuditLandingQuery func() // test seam run after DB read and before cache store
+
 	footprintUnknown sync.Map
 
 	baseMerged               sync.Map

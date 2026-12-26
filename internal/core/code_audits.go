@@ -4820,10 +4820,11 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		decidedAgent = actor.CreditAgent()
 	}
 	var verified map[ref]verifiedRejection
+	var unavailable map[ref]unavailableRejection
 	if state == "rejected" && asAgent {
 		var verr error
 		var refused int
-		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
+		verified, unavailable, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
 		if verr != nil {
 			if unknown := (*modelUnknownRefusal)(nil); errors.As(verr, &unknown) {
 				s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refused)
@@ -4847,7 +4848,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified, unavailable); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}
