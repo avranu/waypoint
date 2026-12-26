@@ -485,6 +485,75 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 			t.Fatalf("late-bound autopilot session bypassed hourly pause after post-step prompt: %+v", ra3)
 		}
 
+		// Case 3d (audit #6688.2): SessionWorking early return in advanceStep must
+		// still latch owned=1 immediately, before returning on x.State == SessionWorking.
+		a3d, _, _ := firstEnv(t)
+		a3d.personsOwn()
+		task3d := a3d.issue(a3d.admin, IssueInput{Project: a3d.p.Key, Title: "Late bind while working", Agent: "claude"})
+		if _, err := a3d.s.AgentTake(a3d.ctx, a3d.ag, task3d.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res3d, err := a3d.ship(task3d.Key, ShipAuto); err != nil || res3d.Held == "" {
+			t.Fatalf("ship = %+v, %v", res3d, err)
+		}
+		a3d.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, a3d.session)
+		a3d.autopilotStarted(a3d.session)
+		seedClaudeOverHourly(a3d)
+		a3d.tick(time.Second)
+		if st3d := a3d.step(); !st3d.owned.Valid || st3d.owned.Int64 != 1 {
+			t.Fatalf("expected advanceStep to latch owned=1 before SessionWorking early return, got %+v", st3d.owned)
+		}
+		a3d.setClock(a3d.clockNow().Add(time.Second))
+		a3d.prompt("follow-up while working after late bind")
+		a3d.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionIdle, a3d.session)
+		a3d.tick(61 * time.Second)
+		if ra3d, _ := a3d.roundAuditRow(a3d.newestRoundID()); ra3d.id != 0 {
+			t.Fatalf("SessionWorking late-bound step bypassed hourly pause after follow-up prompt: %+v", ra3d)
+		}
+
+		// Case 3e (audit #6688.2): reviewWorkFirst waits=true early return in
+		// advanceStep must also latch owned=1 before returning.
+		a3e, _, _ := firstEnv(t)
+		a3e.personsOwn()
+		task3e := a3e.issue(a3e.admin, IssueInput{Project: a3e.p.Key, Title: "Late bind before hourly over", Agent: "claude"})
+		if _, err := a3e.s.AgentTake(a3e.ctx, a3e.ag, task3e.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res3e, err := a3e.ship(task3e.Key, ShipAuto); err != nil || res3e.Held == "" {
+			t.Fatalf("ship = %+v, %v", res3e, err)
+		}
+		a3e.autopilotStarted(a3e.session)
+		// Tick before hourly spend exceeds limit so reviewWorkFirst starts the
+		// audit and returns waits=true.
+		a3e.tick(time.Second)
+		if st3e := a3e.step(); !st3e.owned.Valid || st3e.owned.Int64 != 1 {
+			t.Fatalf("expected advanceStep to latch owned=1 before reviewWorkFirst waits early return, got %+v", st3e.owned)
+		}
+
+		// Case 3f (audit #6688.2): even with zero ticks between an external late
+		// bind and a human follow-up prompt, warmPromptStarted must latch owned=1
+		// atomically before advancing typed_at.
+		a3f, _, _ := firstEnv(t)
+		a3f.personsOwn()
+		task3f := a3f.issue(a3f.admin, IssueInput{Project: a3f.p.Key, Title: "Zero-tick late bind prompt", Agent: "claude"})
+		if _, err := a3f.s.AgentTake(a3f.ctx, a3f.ag, task3f.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res3f, err := a3f.ship(task3f.Key, ShipAuto); err != nil || res3f.Held == "" {
+			t.Fatalf("ship = %+v, %v", res3f, err)
+		}
+		a3f.autopilotStarted(a3f.session)
+		a3f.setClock(a3f.clockNow().Add(time.Second))
+		a3f.prompt("follow-up before any advanceStep tick")
+		if st3f := a3f.step(); !st3f.owned.Valid || st3f.owned.Int64 != 1 {
+			t.Fatalf("expected warmPromptStarted to latch owned=1 before updating typed_at, got %+v", st3f.owned)
+		}
+		seedClaudeOverHourly(a3f)
+		a3f.tick(61 * time.Second)
+		if ra3f, _ := a3f.roundAuditRow(a3f.newestRoundID()); ra3f.id != 0 {
+			t.Fatalf("zero-tick late-bound step bypassed hourly pause after prompt: %+v", ra3f)
+		}
+
 		// Case 3c: negative control — if a human already took over the session
 		// before bindOwnSessions runs (typed_at >= born.updated_at), bindOwnSessions
 		// must NOT latch owned=1 so the taken-over session stays exempt.

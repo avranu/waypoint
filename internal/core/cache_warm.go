@@ -763,6 +763,15 @@ func (s *Service) warmPromptStarted(ctx context.Context, t *tx, actor *Actor, x 
 	nonHuman := isNonHumanHookPrompt(actor, ev)
 	typed := (ev.typed == "" || typedCarriesPerson(ev.typed)) && !nonHuman && !isHarnessPrompt(ev.Prompt) && x.Kind != SessionTask &&
 		(!posted.Valid || at-posted.Int64 > postedEcho.Milliseconds())
+	if typed {
+		// Latch owned=1 on any live step whose session is still autopilot-owned
+		// before this human prompt advances typed_at, so late-bound steps keep
+		// autopilot's runaway guard even if advanceStep has not ticked yet or an
+		// earlier warn-only latch hit a transient error (WP-2850, audit #6688.2).
+		if _, err := latchOwnedSteps(ctx, t, x.ID); err != nil {
+			return err
+		}
+	}
 	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET stopped_at = NULL, warm_state = CASE WHEN ? AND warm_state = ? THEN warm_state ELSE '' END, prompt_typed = ?,
 		typed_at = CASE WHEN ? THEN max(coalesce(typed_at, 0), ?) ELSE typed_at END WHERE id = ?`, isHarnessPrompt(ev.Prompt), warmReview, typed, typed, at, x.ID)
 	return err

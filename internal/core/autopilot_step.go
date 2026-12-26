@@ -1845,6 +1845,18 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if sessionLeftAlone(ctx, s.db.R, x.ID) {
 		return s.stepUpdate(ctx, st.id, StepStopped, "left", "you stopped Waypoint in the session", 0)
 	}
+	// Latch owned=1 before any early return (reviewWorkFirst waits, WaitNews,
+	// WaitPrompted, SessionWorking, autopilotHold) so late-bound steps never
+	// remain at owned=0 across an early return (WP-2850, audit #6688.2).
+	if (!st.owned.Valid || st.owned.Int64 == 0) && x.ID != 0 {
+		if mine, oerr := autopilotOwns(ctx, s.db.R, x.ID); oerr == nil && mine {
+			if latched, lerr := latchOwnedSteps(ctx, s.db.W, x.ID); lerr != nil {
+				s.log.WarnContext(ctx, "autopilot: latch step ownership", "step", st.id, "session", x.ID, "err", lerr)
+			} else if latched {
+				st.owned = sql.NullInt64{Int64: 1, Valid: true}
+			}
+		}
+	}
 	prompted, err := s.promptedAfterStop(ctx, x.ID, st.stopAt)
 	if err != nil {
 		return err
@@ -1976,15 +1988,6 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	m, err := s.autopilotMeterForPool(ctx, st.userID, sessionQuotaPool(x))
 	if err != nil {
 		return err
-	}
-	if (!st.owned.Valid || st.owned.Int64 == 0) && x.ID != 0 {
-		if mine, oerr := autopilotOwns(ctx, s.db.R, x.ID); oerr == nil && mine {
-			if latched, lerr := latchOwnedSteps(ctx, s.db.W, x.ID); lerr != nil {
-				s.log.WarnContext(ctx, "autopilot: latch step ownership", "step", st.id, "session", x.ID, "err", lerr)
-			} else if latched {
-				st.owned = sql.NullInt64{Int64: 1, Valid: true}
-			}
-		}
 	}
 	nowTime := s.now()
 	pauseWhy, recheck := autopilotPaused(m, lim, nowTime)

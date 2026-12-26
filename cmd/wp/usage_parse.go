@@ -462,11 +462,14 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	if st.FP != "" && (st.FP != fp || size < st.Off) {
 		st = usageFileState{}
 	}
+	prevCwd, prevRepo, prevTitle, prevHarness := st.Cwd, st.Repo, st.Title, st.Harness
+	metaWasOutdated := st.metaOutdated(f)
 	ledgerOnly := st.Off > 0 && st.LV < usageLedgerVersion
 	riskyOnly := st.Off > 0 && st.RV < usageRiskyVersion
 	cliOnly := st.Off > 0 && st.CV < usageCLIVersion
 	traceOnly := f.Main && st.Off > 0 && st.TV < usageTraceVersion
-	if ledgerOnly || riskyOnly || cliOnly || traceOnly {
+	backfill := ledgerOnly || riskyOnly || cliOnly || traceOnly
+	if backfill {
 		size = st.Off
 		st = usageFileState{}
 	}
@@ -485,6 +488,7 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 		return out, nil
 	}
 	p := newUsageParser(f, &out.State)
+	p.metaOutdated = metaWasOutdated
 	out.State.applyMeta(f)
 	br := bufio.NewReaderSize(io.NewSectionReader(fh, st.Off, size-st.Off), transcriptReadBuf)
 	var long []byte
@@ -511,6 +515,26 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	out.State.Off = out.To
 	out.Changed = consumed > 0
 	p.finish(out, repoOf)
+	if len(out.Chunk.Sessions) == 0 {
+		if !backfill && out.State.Off > 0 && metaWasOutdated {
+			out.addLateMeta(repoOf)
+		} else {
+			// Do not advance persisted applyMeta fields (Cwd, Title, Harness)
+			// when no usageSessionRow was emitted (e.g. backfill passes that
+			// drop Sessions or partial reads at Off==0), or future syncs will
+			// treat metadata as up to date and skip MetaOnly backfill
+			// (WP-2850, audit #6688.1).
+			if f.Cwd != "" {
+				out.State.Cwd, out.State.Repo = prevCwd, prevRepo
+			}
+			if f.Main && f.Title != "" {
+				out.State.Title = prevTitle
+			}
+			if f.Harness != "" {
+				out.State.Harness = prevHarness
+			}
+		}
+	}
 	if wantIDs {
 		out.messageIDs = p.order
 	}
@@ -540,9 +564,10 @@ type usageMsg struct {
 }
 
 type usageParser struct {
-	f     usageFile
-	st    *usageFileState
-	stats usageStats
+	f            usageFile
+	st           *usageFileState
+	stats        usageStats
+	metaOutdated bool
 
 	msgs         map[string]*usageMsg
 	order        []string
@@ -1224,7 +1249,7 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 		}
 		return
 	}
-	if p.f.Main && (p.first > 0 || p.comp > 0 || st.Title != "") && out.Changed {
+	if p.f.Main && (p.first > 0 || p.comp > 0 || st.Title != "" || p.metaOutdated) && out.Changed {
 		out.Chunk.Sessions = append(out.Chunk.Sessions, usageSessionRow{Session: p.f.Session, Cwd: st.Cwd, Repo: repo, Branch: st.Branch,
 			Version: st.Version, Title: st.Title, Harness: p.f.Harness, First: p.first, Last: p.last, Compactions: p.comp})
 	}
