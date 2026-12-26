@@ -2036,6 +2036,27 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return true
 	}
 	allCovered := func(fs []fileDiff) bool { return allCoveredBy(covered, fs) }
+	// capDropped marks files deterministically omitted by a slot's input size
+	// cap (chunkDiff's reviewMaxChunks or a finished runner plan's cap). When
+	// another slot fails on a broader file set that includes cap-dropped files,
+	// those files must not turn another slot's completed review into an outage
+	// or a failed chunk (WP-2862, audit #6805.1).
+	capDropped := make([]bool, len(files))
+	markPlanCapDropped := func(target []fileDiff, planned []bool) {
+		for _, fd := range target {
+			if fd.index >= 0 && fd.index < len(capDropped) && (fd.index >= len(planned) || !planned[fd.index]) {
+				capDropped[fd.index] = true
+			}
+		}
+	}
+	allResolved := func(fs []fileDiff) bool {
+		for _, fd := range fs {
+			if fd.index < 0 || fd.index >= len(covered) || (!covered[fd.index] && !capDropped[fd.index]) {
+				return false
+			}
+		}
+		return true
+	}
 	type runnerChunkAns struct {
 		ch  reviewChunk
 		ans reviewerAnswer
@@ -2043,6 +2064,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	type runnerReviewOutcome struct {
 		results      []runnerChunkAns
 		failedChunks int
+		planned      []bool
 		log          []ModelAttempt
 		err          error
 	}
@@ -2057,6 +2079,14 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		inlineBudget := runnerInlineBudget(fp, rules, opts.Focus, allConv, intent, history, allChurn, allHits)
 		canCheckoutDiff := s.runnerSupportsReviewDiff(runCtx, runnerChain)
 		plan := planRunnerReview(targetFiles, inlineBudget, canCheckoutDiff)
+		out.planned = make([]bool, len(files))
+		for _, ch := range plan.chunks {
+			for _, fd := range ch.files {
+				if fd.index >= 0 && fd.index < len(out.planned) {
+					out.planned[fd.index] = true
+				}
+			}
+		}
 		for n, ch := range plan.chunks {
 			if n > 0 {
 				if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
@@ -2098,11 +2128,18 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return out
 	}
 
-	type failedReviewChunk struct {
-		files   []fileDiff
-		answers []reviewerAnswer
+	// failAnswersByFile aggregates failed answers per file across Phase A and
+	// Phase B so quotaWait/providersDown decisions on uncovered files combine
+	// every slot's attempt on that file instead of treating one slot's failure
+	// in isolation.
+	failAnswersByFile := make([][]reviewerAnswer, len(files))
+	recordFileFail := func(fs []fileDiff, ans ...reviewerAnswer) {
+		for _, fd := range fs {
+			if fd.index >= 0 && fd.index < len(failAnswersByFile) && !covered[fd.index] {
+				failAnswersByFile[fd.index] = append(failAnswersByFile[fd.index], ans...)
+			}
+		}
 	}
-	var unresolvedFailures []failedReviewChunk
 
 	// Phase A: run any reviewer slot whose leading segment is agentic runner
 	// CLIs (claude, opencode) in one unified whole-PR session instead of
@@ -2141,14 +2178,14 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			return res, lj.out.err
 		}
 		slotAnswered := 0
-		var slotFailed []failedReviewChunk
+		var slotFailed []runnerChunkAns
 		for _, rc := range lj.out.results {
 			if rc.ans.err == nil {
 				recordAnswer(lj.slot, rc.ans)
 				markCovered(lj.slot, rc.ch)
 				slotAnswered++
 			} else {
-				slotFailed = append(slotFailed, failedReviewChunk{files: rc.ch.files, answers: []reviewerAnswer{rc.ans}})
+				slotFailed = append(slotFailed, rc)
 			}
 		}
 		answered += slotAnswered
@@ -2159,8 +2196,13 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			slotSegs[lj.slot] = slotSegs[lj.slot][1:]
 			slotSegExhausted[lj.slot] = slotSegExhausted[lj.slot][1:]
 			if len(slotSegs[lj.slot]) == 0 {
-				unresolvedFailures = append(unresolvedFailures, slotFailed...)
+				for _, rc := range slotFailed {
+					recordFileFail(rc.ch.files, rc.ans)
+				}
 			}
+		}
+		if slotAnswered > 0 && len(slotSegs[lj.slot]) == 0 {
+			markPlanCapDropped(files, lj.out.planned)
 		}
 	}
 
@@ -2177,18 +2219,16 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	if hasHTTPSlots {
 		chunks, _ := chunkDiff(files)
-		httpCtxBase := withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg)
-		// runnerFailByFile tracks failed answers from a partial runner failover
-		// in Phase B so subsequent HTTP chunks that also fail combine both
-		// attempts when checking quotaWait/providersDown.
-		runnerFailByFile := make([][]reviewerAnswer, len(files))
-		recordRunnerFileFail := func(fs []fileDiff, ans reviewerAnswer) {
-			for _, fd := range fs {
-				if fd.index >= 0 && fd.index < len(runnerFailByFile) {
-					runnerFailByFile[fd.index] = append(runnerFailByFile[fd.index], ans)
+		inHTTPChunks := make([]bool, len(files))
+		for _, ch := range chunks {
+			for _, fd := range ch.files {
+				if fd.index >= 0 && fd.index < len(inHTTPChunks) {
+					inHTTPChunks[fd.index] = true
 				}
 			}
 		}
+		markPlanCapDropped(files, inHTTPChunks)
+		httpCtxBase := withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg)
 		var fallbackFailed bool
 		for n, ch := range chunks {
 			if n > 0 {
@@ -2246,7 +2286,8 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					}
 					seg := slotSegs[i][segIdx]
 					if seg.runner {
-						trOut := runRunnerChain(ctx, seg.models, uncoveredFiles(files, slotUncut[i]))
+						trTarget := uncoveredFiles(files, slotUncut[i])
+						trOut := runRunnerChain(ctx, seg.models, trTarget)
 						res.log = append(res.log, trOut.log...)
 						if trOut.err != nil {
 							return res, trOut.err
@@ -2259,10 +2300,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 								trAnswered++
 							} else {
 								answers = append(answers, rc.ans)
-								recordRunnerFileFail(rc.ch.files, rc.ans)
+								recordFileFail(rc.ch.files, rc.ans)
 							}
 						}
 						if trAnswered > 0 && trOut.failedChunks == 0 {
+							markPlanCapDropped(trTarget, trOut.planned)
 							reviewed = true
 							answered += trAnswered
 							slotSegs[i] = nil
@@ -2303,7 +2345,8 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					fbCtx := withRunnerFallback(ctx, ownerID)
 					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
 						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", cands[0].CLI, "model", cands[0].Model, "candidates", len(cands), "owner", ownerID)
-					fbOut := runRunnerChain(fbCtx, cands, uncoveredFiles(files, uncut))
+					fbTarget := uncoveredFiles(files, uncut)
+					fbOut := runRunnerChain(fbCtx, cands, fbTarget)
 					res.log = append(res.log, fbOut.log...)
 					if fbOut.err != nil {
 						return res, fbOut.err
@@ -2316,10 +2359,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 							fbAnswered++
 						} else {
 							answers = append(answers, rc.ans)
-							recordRunnerFileFail(rc.ch.files, rc.ans)
+							recordFileFail(rc.ch.files, rc.ans)
 						}
 					}
 					if fbAnswered > 0 && fbOut.failedChunks == 0 {
+						markPlanCapDropped(fbTarget, fbOut.planned)
 						answered += fbAnswered
 						break
 					}
@@ -2339,16 +2383,16 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				}
 			}
 			if !reviewed {
-				if answered > 0 && allCovered(files) {
+				if answered > 0 && allResolved(files) {
 					break
 				}
-				if answered > 0 && allCovered(ch.files) {
+				if answered > 0 && allResolved(ch.files) {
 					continue
 				}
-				chunkAnswers := answers
+				chunkAnswers := slices.Clone(answers)
 				for _, fd := range ch.files {
-					if fd.index >= 0 && fd.index < len(runnerFailByFile) && len(runnerFailByFile[fd.index]) > 0 {
-						chunkAnswers = append(chunkAnswers, runnerFailByFile[fd.index]...)
+					if fd.index >= 0 && fd.index < len(failAnswersByFile) && !covered[fd.index] && !capDropped[fd.index] && len(failAnswersByFile[fd.index]) > 0 {
+						chunkAnswers = append(chunkAnswers, failAnswersByFile[fd.index]...)
 					}
 				}
 				if w := quotaWait(chunkAnswers); w != nil {
@@ -2357,24 +2401,28 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				if providersDown(chunkAnswers) {
 					return res, &errProvidersDown{noBar: anyNoBar(chunkAnswers)}
 				}
-				unresolvedFailures = append(unresolvedFailures, failedReviewChunk{files: ch.files, answers: chunkAnswers})
+				recordFileFail(ch.files, answers...)
 				continue
 			}
 			answered++
 		}
 	}
-	var uncoveredFailedChunks int
-	for _, fc := range unresolvedFailures {
-		if allCovered(fc.files) {
+	var uncoveredFailedFiles int
+	for i := range files {
+		if covered[i] || capDropped[i] {
 			continue
 		}
-		if w := quotaWait(fc.answers); w != nil {
+		ans := failAnswersByFile[i]
+		if len(ans) == 0 {
+			continue
+		}
+		if w := quotaWait(ans); w != nil {
 			return res, w
 		}
-		if providersDown(fc.answers) {
-			return res, &errProvidersDown{noBar: anyNoBar(fc.answers)}
+		if providersDown(ans) {
+			return res, &errProvidersDown{noBar: anyNoBar(ans)}
 		}
-		uncoveredFailedChunks++
+		uncoveredFailedFiles++
 	}
 	if answered == 0 {
 		return res, errAllModelsFailed
@@ -2387,7 +2435,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 	}
 	if len(o.dropped) > 0 {
-		o.failedChunks = uncoveredFailedChunks
+		o.failedChunks = uncoveredFailedFiles
 	}
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
 	// The rules' findings join the reviewers' as they are: neither is dropped or

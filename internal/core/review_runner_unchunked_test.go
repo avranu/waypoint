@@ -1337,3 +1337,176 @@ func TestReviewPromptPreservesMultilineSections(t *testing.T) {
 		t.Errorf("truncated runner intent did not keep </untrusted> on its own line")
 	}
 }
+
+// WP-2862 (audit #6805.1): a failed runner-only extra reviewer must not discard
+// another reviewer's HTTP review when chunkDiff deterministically drops files
+// past reviewMaxChunks (16), nor turn a non-outage HTTP chunk failure into
+// errProvidersDown.
+func TestReviewPRFailedRunnerSlotDoesNotDiscardLargeHTTPReview(t *testing.T) {
+	ae, _ := runnerChainEnv(t)
+	// Register a FeatureReviewDiff-capable runner so Phase A plans all 18 files
+	// into a single runner chunk (including files past chunkDiff's 16-chunk cap).
+	rdBox, err := ae.s.RegisterRunner(ae.ctx, ae.admin, RunnerRegistration{
+		Name:     "claude-reviewdiff",
+		CLIs:     []RunnerCLI{{Name: "claude"}},
+		Features: []string{FeatureConfine, FeatureReviewDiff},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	if rule == nil {
+		t.Fatal("no review rule")
+	}
+	r := rule.Rule
+	r.Actions[0].Models = []ChainModel{{ProviderID: ae.providerID(), Model: museModel}}
+	r.Actions[0].Extra = map[string]any{
+		"second_models": []any{map[string]any{"cli": "claude", "model": "sonnet"}},
+	}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+
+	largeDiff, largeHead := makeMultiFileDiff(18, 28_000)
+	if chunks, dropped := chunkDiff(splitDiff(largeDiff)); len(chunks) != reviewMaxChunks || len(dropped) != 2 {
+		t.Fatalf("precondition failed: chunkDiff produced %d chunks, %d dropped (want %d, 2)", len(chunks), len(dropped), reviewMaxChunks)
+	}
+	smallDiff, smallHead := makeMultiFileDiff(2, 28_000)
+	if chunks, dropped := chunkDiff(splitDiff(smallDiff)); len(chunks) != 2 || len(dropped) != 0 {
+		t.Fatalf("precondition failed: small chunkDiff produced %d chunks, %d dropped (want 2, 0)", len(chunks), len(dropped))
+	}
+	ae.fg.mu.Lock()
+	for k, v := range largeHead {
+		ae.fg.files[k] = v
+	}
+	for k, v := range smallHead {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{
+		"aaaa1818181": largeDiff,
+		"bbbb1818181": largeDiff,
+		"cccc0202020": smallDiff,
+	}
+
+	// Subcase 1: Fork PR -> extra runner-only slot is unavailable via fork gate
+	// across all 18 files; primary HTTP reviewer succeeds on all 16 chunks.
+	ae.llm.answers[museModel] = `{"findings":[]}`
+	ae.pullHook("opened", ForgePR{
+		Number:   91,
+		Title:    "Large fork PR with runner extra reviewer",
+		Author:   "robin",
+		HeadRef:  "fork-large",
+		HeadSHA:  "aaaa1818181",
+		State:    "open",
+		HeadRepo: "stranger/app",
+	})
+	runs := ae.drain()
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("fork PR runs = %+v, want single done run", runs)
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs[0].ID); dropped != 2 || diffCut {
+		t.Fatalf("fork PR coverage = dropped:%d cut:%v, want 2 and false", dropped, diffCut)
+	}
+	if reviews := ae.fg.reviewsOn(ae.f, "me/app", 91); len(reviews) != 1 {
+		t.Fatalf("fork PR reviews = %d, want 1 posted HTTP review", len(reviews))
+	}
+	var carryCount int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM reviewed_heads WHERE head_sha = 'aaaa1818181'`).Scan(&carryCount); err != nil {
+		t.Fatal(err)
+	}
+	if carryCount != 1 {
+		t.Fatalf("fork PR reviewed_heads count = %d, want 1 (cap-dropped files carry with failedChunks=0)", carryCount)
+	}
+
+	// Subcase 2: Member PR -> extra runner-only slot fails with 429 rate limit
+	// across all 18 files; primary HTTP reviewer succeeds on all 16 chunks.
+	stop := make(chan struct{})
+	pollerDone := make(chan struct{})
+	go func() {
+		defer close(pollerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for _, box := range []*Runner{rdBox, ae.box} {
+				if w := ae.rpoll(ae.admin, box); w != nil && w.Job != nil {
+					ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	ae.pullHook("opened", ForgePR{
+		Number:   92,
+		Title:    "Large member PR with rate-limited runner extra reviewer",
+		Author:   "robin",
+		HeadRef:  "member-large",
+		HeadSHA:  "bbbb1818181",
+		State:    "open",
+		HeadRepo: "me/app",
+	})
+	runs2 := ae.drain()
+	close(stop)
+	<-pollerDone
+	if len(runs2) != 1 || runs2[0].Status != "done" {
+		t.Fatalf("rate-limited runner runs = %+v, want single done run", runs2)
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs2[0].ID); dropped != 2 || diffCut {
+		t.Fatalf("rate-limited runner coverage = dropped:%d cut:%v, want 2 and false", dropped, diffCut)
+	}
+	if reviews := ae.fg.reviewsOn(ae.f, "me/app", 92); len(reviews) != 1 {
+		t.Fatalf("rate-limited runner reviews = %d, want 1 posted HTTP review", len(reviews))
+	}
+
+	// Subcase 3: Small 2-chunk fork PR -> extra runner-only slot is unavailable
+	// (providersDown), primary HTTP answers chunk 0 and returns invalid JSON on
+	// chunk 1 (not providersDown). Must finish done with 1 dropped file rather
+	// than deferring as errProvidersDown.
+	var chunkCalls int
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			chunkCalls++
+			if chunkCalls == 1 {
+				return `{"findings":[]}`, true
+			}
+			return `not json`, true
+		},
+	}
+	ae.pullHook("opened", ForgePR{
+		Number:   93,
+		Title:    "Small fork PR with HTTP parse error on chunk 2",
+		Author:   "robin",
+		HeadRef:  "fork-small-bad-json",
+		HeadSHA:  "cccc0202020",
+		State:    "open",
+		HeadRepo: "stranger/app",
+	})
+	runs3 := ae.drain()
+	if len(runs3) != 1 || runs3[0].Status != "done" {
+		t.Fatalf("partial HTTP parse error runs = %+v, want single done run", runs3)
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs3[0].ID); dropped != 1 || diffCut {
+		t.Fatalf("partial HTTP parse error coverage = dropped:%d cut:%v, want 1 and false", dropped, diffCut)
+	}
+	var badCarryCount int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM reviewed_heads WHERE head_sha = 'cccc0202020'`).Scan(&badCarryCount); err != nil {
+		t.Fatal(err)
+	}
+	if badCarryCount != 0 {
+		t.Fatalf("partial HTTP parse error reviewed_heads count = %d, want 0 (failed chunk must not carry)", badCarryCount)
+	}
+}
