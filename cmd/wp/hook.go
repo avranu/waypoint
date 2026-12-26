@@ -119,9 +119,9 @@ func isOurClaudeHookCommand(cmd string) bool {
 }
 
 var hookCmd = &command{
-	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|all [--uninstall]",
+	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|opencode|all [--uninstall]",
 	summary:  "install coding-agent hooks for Waypoint",
-	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook all", "wp hook antigravity --uninstall"},
+	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook opencode", "wp hook all", "wp hook antigravity --uninstall"},
 }
 
 func init() {
@@ -232,6 +232,17 @@ newly installed or updated hooks with /hooks before they run, so wp does not
 rewrite Codex hooks automatically in the background.`,
 			examples: []string{"wp hook codex", "wp hook codex --uninstall"},
 			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "codex", args) }},
+		{name: "opencode", aliases: []string{"open-code"}, args: "[--uninstall] [--no-prompts]",
+			summary: "install OpenCode hooks (v2 plugin) in ~/.config/opencode/plugins/waypoint/",
+			about: `Adds a Waypoint plugin to ~/.config/opencode/plugins/waypoint/index.js
+(preserving your other plugins, with a backup); wp setup does this too. The
+plugin bridges OpenCode's tool and permission hooks into wp hook run: tool
+calls Waypoint's guard refuses are blocked, and permission requests the
+custom safety classifier approves (the Antigravity pre_tool_guard.py, when
+present) run without prompting instead of asking for every command. Requires
+OpenCode v2+.`,
+			examples: []string{"wp hook opencode", "wp hook opencode --uninstall"},
+			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "opencode", args) }},
 		{name: "all", args: "[--uninstall] [--no-prompts]",
 			summary:  "install (or uninstall) hooks for every coding-agent harness found on this machine",
 			examples: []string{"wp hook all", "wp hook all --uninstall"},

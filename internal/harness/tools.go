@@ -20,6 +20,8 @@ func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string
 		return normalizeGeminiTool(rawTool, rawArgs)
 	case "codex":
 		return normalizeCodexTool(rawTool, rawArgs)
+	case "opencode":
+		return normalizeOpenCodeTool(rawTool, rawArgs)
 	default:
 		return rawTool, rawArgs
 	}
@@ -291,6 +293,116 @@ func normalizeAntigravityQuestions(rawArgs json.RawMessage) json.RawMessage {
 	}
 	return b
 }
+func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "bash", "shell":
+		out := map[string]any{}
+		if cmd := firstString(args, "command", "cmd"); cmd != "" {
+			out["command"] = cmd
+		}
+		if cwd := firstString(args, "workdir", "cwd", "directory", "working_directory"); cwd != "" {
+			out["cwd"] = cwd
+		}
+		if bg, ok := firstBool(args, "run_in_background", "background"); ok && bg {
+			out["run_in_background"] = true
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "read":
+		out := map[string]any{}
+		if p := firstString(args, "filePath", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		if off, ok := firstInt(args, "offset"); ok {
+			out["offset"] = off
+		}
+		if lim, ok := firstInt(args, "limit"); ok {
+			out["limit"] = lim
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "write":
+		out := map[string]any{}
+		if p := firstString(args, "filePath", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		if c := firstString(args, "content"); c != "" {
+			out["content"] = c
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "edit", "multiedit":
+		out := map[string]any{}
+		if p := firstString(args, "filePath", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		if old, ok := args["oldString"].(string); ok {
+			out["old_string"] = old
+		}
+		if nw, ok := args["newString"].(string); ok {
+			out["new_string"] = nw
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "task", "agent", "subagent":
+		out := map[string]any{}
+		if t := firstString(args, "subagent_type", "agent", "type"); t != "" {
+			out["subagent_type"] = t
+		}
+		if d := firstString(args, "description"); d != "" {
+			out["description"] = d
+		}
+		if p := firstString(args, "prompt"); p != "" {
+			out["prompt"] = p
+		}
+		return ToolTask, marshalCanonical(out, rawArgs)
+	case "grep":
+		return ToolGrep, rawArgs
+	case "glob":
+		return ToolGlob, rawArgs
+	case "question":
+		return ToolAskUserQuestion, rawArgs
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+// NormalizeOpenCodePermission translates an OpenCode permission.evaluate
+// action and its resources into a canonical tool call, for when the plugin
+// has no cached tool call for the permission (a permission asked outside a
+// tool.execute.before, or a cache miss).
+func NormalizeOpenCodePermission(action string, resources []string) (string, json.RawMessage) {
+	res := strings.Join(resources, " ")
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "bash", "shell":
+		return ToolBash, marshalCanonical(map[string]any{"command": res}, nil)
+	case "edit", "write":
+		name := ToolEdit
+		if strings.EqualFold(action, "write") {
+			name = ToolWrite
+		}
+		out := map[string]any{}
+		if len(resources) > 0 {
+			out["file_path"] = resources[0]
+		}
+		return name, marshalCanonical(out, nil)
+	case "read":
+		out := map[string]any{}
+		if len(resources) > 0 {
+			out["file_path"] = resources[0]
+		}
+		return ToolRead, marshalCanonical(out, nil)
+	case "webfetch":
+		return ToolRead, marshalCanonical(map[string]any{"url": resourcesFirst(resources)}, nil)
+	default:
+		return action, marshalCanonical(map[string]any{"pattern": res}, nil)
+	}
+}
+
+func resourcesFirst(resources []string) string {
+	if len(resources) > 0 {
+		return resources[0]
+	}
+	return ""
+}
+
 func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
 	args := decodeMap(rawArgs)
 	switch strings.ToLower(strings.TrimSpace(rawTool)) {
