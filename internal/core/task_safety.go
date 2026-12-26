@@ -1026,19 +1026,22 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if curReason != "" {
 			detail += ": " + strings.TrimSuffix(curReason, ".")
 		}
-		// Wake bound agents whenever IssueSafety was blocking agent work
-		// (SafetyHold, or a SafetyPending someone waited on; 5900.7).
-		if wasHeld {
-			t.emit(&Event{
-				Kind:      EvProjectUpdated,
-				ProjectID: i.ProjectID,
-				IssueID:   i.ID,
-				IssueKey:  i.Key,
-				Field:     "safety_released",
-				New:       SafetyReleased,
-				Data:      map[string]any{"hash": in.hash, "previous_verdict": beforeSafety.Verdict},
-			})
+		// Always emit EvProjectUpdated so connected clients invalidate cached
+		// issue safety state (even on done/canceled issues); set Field to
+		// "safety_released" only when IssueSafety was actively blocking agent
+		// work (SafetyHold, or a SafetyPending someone waited on; 5900.7, c12236).
+		ev := &Event{
+			Kind:      EvProjectUpdated,
+			ProjectID: i.ProjectID,
+			IssueID:   i.ID,
+			IssueKey:  i.Key,
 		}
+		if wasHeld {
+			ev.Field = "safety_released"
+			ev.New = SafetyReleased
+			ev.Data = map[string]any{"hash": in.hash, "previous_verdict": beforeSafety.Verdict}
+		}
+		t.emit(ev)
 		t.audit(AuditEntry{Action: "safety.release", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
 			Target: i.Key, URL: "/issue/" + i.Key, Detail: detail, About: about})
 		return nil

@@ -851,6 +851,19 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 					continue
 				}
 			}
+			if !m.passive && (strings.HasPrefix(m.stepKey, "safety_release:") || strings.HasPrefix(m.stepKey, "request:")) {
+				stale, err := s.queuedWakeupStale(ctx, t, m.stepKey)
+				if err != nil {
+					s.log.WarnContext(ctx, "takeMessages: check wakeup currency", "session", x.ID, "message", m.ID, "step_key", m.stepKey, "err", err)
+					continue
+				}
+				if stale {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
 			out = append(out, m)
 		}
 		more = len(page) == hookTakePage
@@ -1421,6 +1434,9 @@ func wakeupTaskID(ctx context.Context, q queryer, key string, fromSessionID int6
 		task = n
 	case "request":
 		err = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM requests WHERE id = ?`, n).Scan(&task)
+		if err == nil && task == 0 && fromSessionID > 0 {
+			err = q.QueryRowContext(ctx, `SELECT coalesce(`+effectiveSessionIssueAgentSessionsSQL+`, 0) FROM agent_sessions WHERE id = ?`, fromSessionID).Scan(&task)
+		}
 	case "pr_merge":
 		err = q.QueryRowContext(ctx, `SELECT coalesce(`+effectiveSessionIssueAgentSessionsSQL+`, 0) FROM agent_sessions WHERE id = ?`, fromSessionID).Scan(&task)
 	case "stage":

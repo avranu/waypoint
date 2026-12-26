@@ -223,14 +223,25 @@ func TestAudit5999_ThreadWatchTransferAtSessionCap(t *testing.T) {
 	}
 	endWake(t, a, old.Session)
 	next := t3Session(t, a, "agy-cap-2", "/work/c", "thr-cap", 0)
-	for n := range maxPRMergeSubsPerSession {
+	for n := range maxPRMergeSubsPerSession - 1 {
 		if _, err := a.s.SubscribePRMerge(a.ctx, next, pr(100+n), PRMergeNotifyInput{}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// c12231: thread cap is enforced across sessions so a reconnected session
+	// cannot exceed maxPRMergeSubsPerSession active watches.
+	if _, err := a.s.SubscribePRMerge(a.ctx, next, pr(999), PRMergeNotifyInput{}); err == nil {
+		t.Fatalf("expected thread cap rejection when adding 21st distinct PR on thr-cap")
+	}
+	// Audit 5999.5: refreshing/moving the existing active watch on thr-cap at
+	// exact cap succeeds and keeps destination session at <= maxPRMergeSubsPerSession.
 	sub, err := a.s.SubscribePRMerge(a.ctx, next, watched, PRMergeNotifyInput{})
 	if err != nil || sub.SessionID != next.Session {
 		t.Fatalf("transfer = %+v, %v", sub, err)
+	}
+	var destCount int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM pr_merge_subscriptions WHERE session_id = ? AND state = ?`, next.Session, PRMergeSubWaiting).Scan(&destCount); err != nil || destCount != maxPRMergeSubsPerSession {
+		t.Fatalf("destination session active watches = %d (err=%v), want %d", destCount, err, maxPRMergeSubsPerSession)
 	}
 }
 
@@ -836,6 +847,10 @@ func TestAudit6029_1_ClearCarriesWakeupsAndMergeWatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	decidedReq, err := a.s.DecideRequest(a.ctx, a.admin, req.Ref, RequestDecision{Decision: "done", Note: "Done before clear"})
+	if err != nil || decidedReq.DecidedAt == nil {
+		t.Fatalf("DecideRequest: %+v (%v)", decidedReq, err)
+	}
 	execWake(t, a, `INSERT INTO pull_requests(forge_id, repo, number, url, state, title, created_at, updated_at)
 		VALUES ((SELECT min(id) FROM forges), 'me/app', 5, 'https://git.example.com/me/app/pulls/5', 'open', 'PR', 1, 1)`)
 	var prID int64
@@ -844,7 +859,7 @@ func TestAudit6029_1_ClearCarriesWakeupsAndMergeWatch(t *testing.T) {
 	}
 	for i, key := range []string{
 		fmt.Sprintf("safety_release:%d:1:h", iss.ID),
-		fmt.Sprintf("request:%d:decided:1", req.ID),
+		fmt.Sprintf("request:%d:decided:%d", req.ID, decidedReq.DecidedAt.UnixMilli()),
 		fmt.Sprintf("pr_merge:%d:1:merged:1", prID),
 	} {
 		if _, err := a.s.queueMessage(a.ctx, old.Session, fmt.Sprint("news ", i), key, messageFrom{}, false); err != nil {

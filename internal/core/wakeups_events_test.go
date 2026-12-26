@@ -2753,7 +2753,11 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 		if _, err := a.s.queueMessage(a.ctx, orphOld, "Safety released on iss1", fmt.Sprintf("safety_release:%d:%d:h1", iss1.ID, orphOld), messageFrom{}, false); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.s.queueMessage(a.ctx, orphOld, "Request decided on iss1", fmt.Sprintf("request:%d:decided:999", t3Req.ID), messageFrom{}, false); err != nil {
+		var t3ReqDecidedAt int64
+		if err := a.s.db.R.QueryRow(`SELECT decided_at FROM requests WHERE id = ?`, t3Req.ID).Scan(&t3ReqDecidedAt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.queueMessage(a.ctx, orphOld, "Request decided on iss1", fmt.Sprintf("request:%d:decided:%d", t3Req.ID, t3ReqDecidedAt), messageFrom{}, false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ?, ended_at = ? WHERE id = ?`, SessionEnded, a.clockNow().UnixMilli(), orphOld); err != nil {

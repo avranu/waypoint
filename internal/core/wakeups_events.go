@@ -178,6 +178,7 @@ const (
 	effectiveSessionIssueYSQL             = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = y.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), y.issue_id)`
 	effectiveSessionIssueSSQL             = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = s.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), s.issue_id)`
 	effectiveSessionIssueCurSQL           = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = cur.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), cur.issue_id)`
+	effectiveSessionIssuePrevSQL          = `coalesce((SELECT ar.issue_id FROM agent_runs ar WHERE ar.session_id = prev.id AND ar.ended_at IS NULL ORDER BY ar.started_at DESC, ar.id DESC LIMIT 1), prev.issue_id)`
 
 	// isCurrentT3ThreadHead*SQL matches non-T3 sessions and, for T3-bound
 	// sessions, ONLY the single newest non-ended row on (user_id, t3_thread_id)
@@ -202,11 +203,14 @@ const (
 	//     or matches the request's issue (or when the request has no issue).
 	//   - Ended non-T3 asker (prev.t3_thread_id = ''): only a non-T3 session in
 	//     the same worktree (machine + cwd) whose effective issue is NULL or
-	//     matches the request's issue (unbound requests never move onto a
-	//     session actively working on a task).
-	inheritedDecisionMatchRCurSQL   = `((prev.t3_thread_id != '' AND cur.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadCurSQL + ` AND (r.issue_id IS NULL OR ` + effectiveSessionIssueCurSQL + ` IS NULL OR ` + effectiveSessionIssueCurSQL + ` = r.issue_id)) OR (prev.t3_thread_id = '' AND cur.t3_thread_id = '' AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd AND (` + effectiveSessionIssueCurSQL + ` IS NULL OR (r.issue_id IS NOT NULL AND ` + effectiveSessionIssueCurSQL + ` = r.issue_id))))`
-	inheritedDecisionMatchReqCurSQL = `((prev.t3_thread_id != '' AND cur.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadCurSQL + ` AND (requests.issue_id IS NULL OR ` + effectiveSessionIssueCurSQL + ` IS NULL OR ` + effectiveSessionIssueCurSQL + ` = requests.issue_id)) OR (prev.t3_thread_id = '' AND cur.t3_thread_id = '' AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd AND (` + effectiveSessionIssueCurSQL + ` IS NULL OR (requests.issue_id IS NOT NULL AND ` + effectiveSessionIssueCurSQL + ` = requests.issue_id))))`
-	inheritedDecisionMatchRSSQL     = `((prev.t3_thread_id != '' AND s.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadSSQL + ` AND (r.issue_id IS NULL OR ` + effectiveSessionIssueSSQL + ` IS NULL OR ` + effectiveSessionIssueSSQL + ` = r.issue_id)) OR (prev.t3_thread_id = '' AND s.t3_thread_id = '' AND s.cwd != '' AND prev.machine = s.machine AND prev.cwd = s.cwd AND (` + effectiveSessionIssueSSQL + ` IS NULL OR (r.issue_id IS NOT NULL AND ` + effectiveSessionIssueSSQL + ` = r.issue_id))))`
+	//     matches the request's effective issue (coalesce(r.issue_id,
+	//     prev's effective issue), so requests filed without --issue on a
+	//     task-bound session still inherit onto a same-task restart while
+	//     genuinely unbound requests from an unbound session never leak onto
+	//     a session actively working on a task; Audit 6318.1).
+	inheritedDecisionMatchRCurSQL   = `((prev.t3_thread_id != '' AND cur.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadCurSQL + ` AND (r.issue_id IS NULL OR ` + effectiveSessionIssueCurSQL + ` IS NULL OR ` + effectiveSessionIssueCurSQL + ` = r.issue_id)) OR (prev.t3_thread_id = '' AND cur.t3_thread_id = '' AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd AND (` + effectiveSessionIssueCurSQL + ` IS NULL OR (coalesce(r.issue_id, ` + effectiveSessionIssuePrevSQL + `) IS NOT NULL AND ` + effectiveSessionIssueCurSQL + ` = coalesce(r.issue_id, ` + effectiveSessionIssuePrevSQL + `)))))`
+	inheritedDecisionMatchReqCurSQL = `((prev.t3_thread_id != '' AND cur.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadCurSQL + ` AND (requests.issue_id IS NULL OR ` + effectiveSessionIssueCurSQL + ` IS NULL OR ` + effectiveSessionIssueCurSQL + ` = requests.issue_id)) OR (prev.t3_thread_id = '' AND cur.t3_thread_id = '' AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd AND (` + effectiveSessionIssueCurSQL + ` IS NULL OR (coalesce(requests.issue_id, ` + effectiveSessionIssuePrevSQL + `) IS NOT NULL AND ` + effectiveSessionIssueCurSQL + ` = coalesce(requests.issue_id, ` + effectiveSessionIssuePrevSQL + `)))))`
+	inheritedDecisionMatchRSSQL     = `((prev.t3_thread_id != '' AND s.t3_thread_id = prev.t3_thread_id AND ` + isCurrentT3ThreadHeadSSQL + ` AND (r.issue_id IS NULL OR ` + effectiveSessionIssueSSQL + ` IS NULL OR ` + effectiveSessionIssueSSQL + ` = r.issue_id)) OR (prev.t3_thread_id = '' AND s.t3_thread_id = '' AND s.cwd != '' AND prev.machine = s.machine AND prev.cwd = s.cwd AND (` + effectiveSessionIssueSSQL + ` IS NULL OR (coalesce(r.issue_id, ` + effectiveSessionIssuePrevSQL + `) IS NOT NULL AND ` + effectiveSessionIssueSSQL + ` = coalesce(r.issue_id, ` + effectiveSessionIssuePrevSQL + `)))))`
 )
 
 // readSessionWakeState loads sessionID's wake state in one query. A missing
@@ -537,8 +541,9 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (
 	}
 	if r.sessionID.Valid && r.sessionID.Int64 > 0 {
 		var machine, cwd, rawT3 string
-		err := s.db.R.QueryRowContext(ctx, `SELECT machine, cwd, t3_thread_id FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).
-			Scan(&machine, &cwd, &rawT3)
+		var askerIssue int64
+		err := s.db.R.QueryRowContext(ctx, `SELECT machine, cwd, t3_thread_id, coalesce(`+effectiveSessionIssueAgentSessionsSQL+`, 0) FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).
+			Scan(&machine, &cwd, &rawT3, &askerIssue)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, err
 		}
@@ -553,12 +558,16 @@ func (s *Service) findRequestSuccessorSession(ctx context.Context, r *Request) (
 			if cwd == "" {
 				return 0, nil
 			}
+			effIssue := reqIssue
+			if effIssue == 0 {
+				effIssue = askerIssue
+			}
 			return s.findLiveWorktreeSuccessor(ctx, r.sessionID.Int64, sessionWakeState{
 				exists:  true,
 				userID:  r.userID,
 				machine: machine,
 				cwd:     cwd,
-			}, reqIssue)
+			}, effIssue)
 		}
 	}
 	if reqIssue <= 0 {
@@ -1089,4 +1098,59 @@ func actorDisplayName(actor *Actor) string {
 		return "A person"
 	}
 	return cmp(cmp(strings.TrimSpace(actor.User.DisplayName), strings.TrimSpace(actor.User.Username)), "A person")
+}
+
+// queuedWakeupStale reports whether a queued safety_release: or versioned
+// request:<id>:decided:<ts> wakeup has become obsolete while waiting on a
+// session (the issue became safety-blocked again, or the command request was
+// reopened / re-decided with a newer timestamp; c12237, c12238). Missing rows
+// return (false, nil) so synthetic test keys stay deliverable; real DB read
+// errors are returned so delivery readers hold back without cancelling.
+func (s *Service) queuedWakeupStale(ctx context.Context, q queryer, stepKey string) (bool, error) {
+	kind, idStr := stepKeySource(stepKey)
+	switch kind {
+	case "safety_release":
+		issueID, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil || issueID <= 0 {
+			return false, nil
+		}
+		ts, err := s.IssueSafety(ctx, q, issueID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		return safetyBlocks(ts), nil
+	case "request":
+		parts := strings.Split(stepKey, ":")
+		if len(parts) < 4 || parts[2] != "decided" {
+			return false, nil
+		}
+		reqID, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil || reqID <= 0 {
+			return false, nil
+		}
+		wantTS, err := strconv.ParseInt(parts[3], 10, 64)
+		if err != nil {
+			return false, nil
+		}
+		var state string
+		var decidedAt sql.NullInt64
+		if err := q.QueryRowContext(ctx, `SELECT state, decided_at FROM requests WHERE id = ?`, reqID).Scan(&state, &decidedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		if !slices.Contains(decidedStates, state) {
+			return true, nil
+		}
+		if wantTS > 0 {
+			return !decidedAt.Valid || decidedAt.Int64 != wantTS, nil
+		}
+		return decidedAt.Valid, nil
+	default:
+		return false, nil
+	}
 }

@@ -372,6 +372,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	rows.Close()
 	msgs = slices.DeleteFunc(msgs, s.shipWaits.holder(ctx, s.db.R, s.now(), sessionID))
 	msgs = s.cancelEndedRoundMessages(ctx, sessionID, msgs)
+	msgs = s.cancelStaleWakeupMessages(ctx, sessionID, msgs)
 	reqs, err := s.loadRequests(ctx, SystemActor(), true, `r.session_id = ? AND r.user_id = ? AND r.delivered_at IS NULL AND r.batch_until IS NULL AND r.state IN ('`+strings.Join(decidedStates, "','")+`') ORDER BY r.id`, sessionID, user)
 	if err != nil {
 		return false
@@ -569,6 +570,36 @@ func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64,
 			s.log.WarnContext(ctx, "postToSession: cancel ended round news", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
 		} else if n > 0 {
 			s.log.InfoContext(ctx, "session message cancelled: its review round ended", "session", sessionID, "message", m.ID, "step_key", m.stepKey)
+		}
+	}
+	clear(msgs[len(keep):])
+	return keep
+}
+
+// cancelStaleWakeupMessages cancels queued safety_release: and versioned
+// request:<id>:decided:<ts> wakeups that became obsolete while queued on
+// sessionID (e.g. task safety-held again or command request reopened; c12237,
+// c12238). Transient read errors hold the message back without cancelling.
+func (s *Service) cancelStaleWakeupMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
+	keep := msgs[:0]
+	for _, m := range msgs {
+		if !strings.HasPrefix(m.stepKey, "safety_release:") && !strings.HasPrefix(m.stepKey, "request:") {
+			keep = append(keep, m)
+			continue
+		}
+		stale, err := s.queuedWakeupStale(ctx, s.db.R, m.stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "postToSession: check wakeup currency", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+			continue
+		}
+		if !stale {
+			keep = append(keep, m)
+			continue
+		}
+		if n, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+			s.log.WarnContext(ctx, "postToSession: cancel stale wakeup", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+		} else if n > 0 {
+			s.log.InfoContext(ctx, "session message cancelled: wakeup no longer current", "session", sessionID, "message", m.ID, "step_key", m.stepKey)
 		}
 	}
 	clear(msgs[len(keep):])

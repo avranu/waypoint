@@ -209,6 +209,21 @@ func (s *Service) bundleMessageEligible(ctx context.Context, sessionID int64, m 
 			return false
 		}
 	}
+	if !m.passive && (strings.HasPrefix(m.stepKey, "safety_release:") || strings.HasPrefix(m.stepKey, "request:")) {
+		stale, err := s.queuedWakeupStale(ctx, s.db.R, m.stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "session bundle: check wakeup currency", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+			return false
+		}
+		if stale {
+			if cancelEnded {
+				if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); cerr != nil {
+					s.log.WarnContext(ctx, "session bundle: cancel stale wakeup", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", cerr)
+				}
+			}
+			return false
+		}
+	}
 	return true
 }
 

@@ -2628,6 +2628,12 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 			return err
 		}
 	}
+	// Carry open and undelivered requests across /clear so requests filed
+	// without --issue stay attached to the /clear successor (Audit 6318.1).
+	if _, err := t.ExecContext(ctx, `UPDATE requests SET session_id = ?
+		WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND via = ''`, to, from, x.userID); err != nil {
+		return err
+	}
 	if s.stages != nil {
 		if err := s.stages.CarryOverSessionTx(ctx, t.Tx, from, to); err != nil {
 			return err

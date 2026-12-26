@@ -2140,8 +2140,53 @@ func latestStageAuthorSession(stage StructuredStageRun) int64 {
 // WP-2679, Audit 5839.2, Audit 5842.3). Transient DB read errors are returned
 // so callers never drop author isolation or lose a stage wakeup on a brief read
 // fault (Audit 5923.1, 5923.2).
+func stageStateIsActive(state string) bool {
+	return state == stages.StatePending || state == stages.StateWorking || state == stages.StateReviewing || state == stages.StateRevising
+}
+
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) (*AgentSession, error) {
+	// Retry once internally if concurrent stage ownership changes race our
+	// CAS rebind update (c12235).
+	for attempt := 0; attempt < 2; attempt++ {
+		x, retry, err := s.resolveLiveStageSessionOnce(ctx, iss, stage)
+		if err != nil {
+			return nil, err
+		}
+		if !retry {
+			return x, nil
+		}
+	}
+	return nil, ErrConflict
+}
+
+func (s *Service) resolveLiveStageSessionOnce(ctx context.Context, iss *Issue, stage StructuredStageRun) (*AgentSession, bool, error) {
 	now := s.nowMS()
+	var (
+		expectedSess sql.NullInt64
+		curState     = stage.State
+	)
+	// Reload current stage binding, state, and review round when the row exists
+	// so delayed retries honor takeovers and never overwrite a new owner's
+	// session_id (c12235). If no DB row exists (e.g. a synthetic unit test),
+	// keep the caller's stage struct and skip DB rebinding.
+	hasStageRow := false
+	curRound := stage.ReviewRound
+	if stage.ID > 0 {
+		err := s.db.R.QueryRowContext(ctx, `SELECT session_id, state, review_round FROM structured_stage_runs WHERE id = ?`, stage.ID).
+			Scan(&expectedSess, &curState, &curRound)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, false, err
+		}
+		if err == nil {
+			hasStageRow = true
+			if expectedSess.Valid && expectedSess.Int64 > 0 {
+				sid := expectedSess.Int64
+				stage.SessionID = &sid
+			} else {
+				stage.SessionID = nil
+			}
+		}
+	}
 	var origUserID int64
 	var origAgent string
 	var origX *AgentSession
@@ -2149,7 +2194,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	if stage.SessionID != nil && *stage.SessionID > 0 {
 		x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
+			return nil, false, err
 		}
 		if x != nil {
 			origX = x
@@ -2158,18 +2203,21 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 			if x.EndedAt == nil && x.stored != SessionEnded {
 				origSt, serr := s.readSessionWakeState(ctx, x.ID)
 				if serr != nil {
-					return nil, serr
+					return nil, false, serr
 				}
-				if !origSt.ended && (origSt.leftAlone || !origSt.superseded) {
+				// Never return a superseded T3 session row (even if left_alone
+				// was set on the old row before the thread moved to a newer
+				// head session; c12164).
+				if !origSt.ended && !origSt.superseded {
 					ok, perr := s.sessionCanSeeIssue(ctx, x.userID, iss.ProjectID, iss.ID)
 					if perr != nil {
-						return nil, perr
+						return nil, false, perr
 					}
 					if !ok {
-						return nil, nil
+						return nil, false, nil
 					}
 					if x.State != SessionEnded || origSt.pushLive {
-						return x, nil
+						return x, false, nil
 					}
 					quietFallback = x
 				}
@@ -2179,10 +2227,10 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	if origUserID > 0 {
 		ok, perr := s.sessionCanSeeIssue(ctx, origUserID, iss.ProjectID, iss.ID)
 		if perr != nil {
-			return nil, perr
+			return nil, false, perr
 		}
 		if !ok {
-			return nil, nil
+			return nil, false, nil
 		}
 	}
 	endedCutoff := now - sessionEndedAfter.Milliseconds()
@@ -2207,7 +2255,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 			iss.ID, SessionEnded, t3Cutoff, endedCutoff)
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	type candidate struct {
 		sid      int64
@@ -2233,7 +2281,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	}
 	rows.Close()
 	if firstErr != nil {
-		return nil, firstErr
+		return nil, false, firstErr
 	}
 
 	candLive := func(c candidate) (bool, error) {
@@ -2254,7 +2302,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		for _, c := range cands {
 			live, lerr := candLive(c)
 			if lerr != nil {
-				return nil, lerr
+				return nil, false, lerr
 			}
 			if live {
 				fallbackID = c.sid
@@ -2267,7 +2315,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		for _, c := range cands {
 			live, lerr := candLive(c)
 			if lerr != nil {
-				return nil, lerr
+				return nil, false, lerr
 			}
 			if !live {
 				continue
@@ -2275,7 +2323,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 			if !checked[c.uid] {
 				ok, perr := s.sessionCanSeeIssue(ctx, c.uid, iss.ProjectID, iss.ID)
 				if perr != nil {
-					return nil, perr
+					return nil, false, perr
 				}
 				checked[c.uid] = true
 				canSee[c.uid] = ok
@@ -2290,12 +2338,12 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		if authorSID := latestStageAuthorSession(stage); authorSID > 0 {
 			ax, aerr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, authorSID), now)
 			if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
-				return nil, aerr
+				return nil, false, aerr
 			}
 			if ax != nil {
 				ok, perr := s.sessionCanSeeIssue(ctx, ax.userID, iss.ProjectID, iss.ID)
 				if perr != nil {
-					return nil, perr
+					return nil, false, perr
 				}
 				if ok {
 					origX = ax
@@ -2307,7 +2355,7 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		if origT3 := cleanT3ThreadID(origX.T3ThreadID); origT3 != "" {
 			succ, serr := s.findLiveSessionForT3ThreadForIssue(ctx, origX.userID, origT3, iss.ID)
 			if serr != nil {
-				return nil, serr
+				return nil, false, serr
 			}
 			fallbackID = succ
 		} else if origX.Cwd != "" {
@@ -2318,42 +2366,60 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 				cwd:     origX.Cwd,
 			}, iss.ID)
 			if serr != nil {
-				return nil, serr
+				return nil, false, serr
 			}
 			fallbackID = succ
 		}
 	}
 	if fallbackID == 0 {
-		return quietFallback, nil
+		return quietFallback, false, nil
 	}
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, fallbackID), now)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return quietFallback, nil
+			return quietFallback, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if x == nil {
-		return quietFallback, nil
+		return quietFallback, false, nil
 	}
 	st, lerr := s.readSessionWakeState(ctx, x.ID)
 	if lerr != nil {
-		return nil, lerr
+		return nil, false, lerr
 	}
 	if !st.pushLive {
-		return quietFallback, nil
+		return quietFallback, false, nil
 	}
-	if stage.ID > 0 {
+	if hasStageRow && stageStateIsActive(curState) {
+		var rebound bool
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
-				WHERE id = ? AND state IN (?, ?, ?, ?)`,
-				x.ID, stage.ID, stages.StatePending, stages.StateWorking, stages.StateReviewing, stages.StateRevising)
-			return err
+			var res sql.Result
+			var err error
+			if expectedSess.Valid && expectedSess.Int64 > 0 {
+				res, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
+					WHERE id = ? AND session_id = ? AND state = ? AND review_round = ?`,
+					x.ID, stage.ID, expectedSess.Int64, curState, curRound)
+			} else {
+				res, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
+					WHERE id = ? AND session_id IS NULL AND state = ? AND review_round = ?`,
+					x.ID, stage.ID, curState, curRound)
+			}
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			rebound = n > 0
+			return nil
 		}); err != nil {
 			s.log.WarnContext(ctx, "structured stage: rebind live session", "stage", stage.ID, "session", x.ID, "err", err)
+			return nil, false, err
+		}
+		if !rebound {
+			return nil, true, nil
 		}
 	}
-	return x, nil
+	return x, false, nil
 }
 
 // deliverStageHandoff delivers the blind stage prompt (or Reflexion revision
@@ -2480,14 +2546,15 @@ func (s *Service) queueStageSessionMessage(ctx context.Context, iss *Issue, stag
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			// If parkStageMessage queued this exact step_key on an ended session
-			// and it has not been sent yet, move it onto the live session now so
-			// delivery succeeds immediately rather than stranding until rehome
-			// (Audit 6016.2).
+			// If parkStageMessage queued this exact step_key on an ended or
+			// superseded T3 session and it has not been sent yet, move it onto
+			// the live session now so delivery succeeds immediately rather than
+			// stranding until rehome (Audit 6016.2, Audit 6318.2, c12165).
 			if _, err := t.ExecContext(ctx, `UPDATE session_messages
 				SET session_id = ?, body = ?, batch_until = NULL
 				WHERE step_key = ? AND state = 'queued' AND session_id != ?
-				  AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = session_messages.session_id AND (x.ended_at IS NOT NULL OR x.state = ?))`,
+				  AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = session_messages.session_id
+					AND (x.ended_at IS NOT NULL OR x.state = ? OR (x.t3_thread_id != '' AND NOT `+isCurrentT3ThreadHeadXSQL+`)))`,
 				sessionID, body, stepKey, sessionID, SessionEnded); err != nil {
 				return err
 			}

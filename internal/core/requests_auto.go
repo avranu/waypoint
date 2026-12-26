@@ -488,7 +488,20 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 	now := s.nowMS()
 	queued := false
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE id = ? AND delivered_at IS NULL`, now, r.ID)
+		// Claim the exact decision version (state + decided_at) used to build
+		// body so a delayed attempt cannot mark a newer re-run decision as
+		// delivered while inserting the older result (c12234).
+		var res sql.Result
+		var err error
+		if r.DecidedAt != nil {
+			res, err = t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL
+				WHERE id = ? AND delivered_at IS NULL AND state = ? AND decided_at = ?`,
+				now, r.ID, r.State, decidedMS)
+		} else {
+			res, err = t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL
+				WHERE id = ? AND delivered_at IS NULL AND state = ? AND decided_at IS NULL`,
+				now, r.ID, r.State)
+		}
 		if err != nil {
 			return err
 		}

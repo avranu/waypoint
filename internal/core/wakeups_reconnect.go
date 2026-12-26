@@ -373,6 +373,22 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 // NULL), it also falls back to issue-bound waiting T3/worktree sessions via
 // issueWakeTargets (WP-2679 + WP-2737). It reports false on a fault worth retrying.
 func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {
+	if stage.ID > 0 {
+		var curSess sql.NullInt64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT session_id FROM structured_stage_runs WHERE id = ?`, stage.ID).Scan(&curSess); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true
+			}
+			s.log.WarnContext(ctx, "structured stage: reload stage binding to keep a message", "stage", stage.ID, "err", err)
+			return false
+		}
+		if curSess.Valid && curSess.Int64 > 0 {
+			sid := curSess.Int64
+			stage.SessionID = &sid
+		} else {
+			stage.SessionID = nil
+		}
+	}
 	hasBoundSession := stage.SessionID != nil && *stage.SessionID > 0
 	var sid int64
 	if hasBoundSession {
@@ -505,7 +521,7 @@ func (s *Service) rehomeThreadWakeups(ctx context.Context) {
 		FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.id > ? AND m.state = 'queued' AND m.passive = 0 AND m.created_at > ?
 		  AND (m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'pr_merge:%' OR m.step_key LIKE 'request:%')
-		  AND x.t3_thread_id != '' AND (x.ended_at IS NOT NULL OR x.state = ? OR (x.left_alone_at IS NULL AND NOT `+isCurrentT3ThreadHeadXSQL+`))
+		  AND x.t3_thread_id != '' AND (x.ended_at IS NOT NULL OR x.state = ? OR ((x.left_alone_at IS NULL OR m.step_key LIKE 'stage:%') AND NOT `+isCurrentT3ThreadHeadXSQL+`))
 		  AND EXISTS (SELECT 1 FROM agent_sessions y WHERE y.user_id = x.user_id AND y.t3_thread_id = x.t3_thread_id
 			AND y.ended_at IS NULL AND y.state != ? AND y.left_alone_at IS NULL AND y.last_seen_at > ?
 			AND `+isCurrentT3ThreadHeadYSQL+`)
@@ -830,8 +846,10 @@ func (s *Service) threadWakeupCurrent(ctx context.Context, userID int64, stepKey
 		return true, issueID, nil
 	case "request":
 		var projectID, issueID int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(project_id, 0), coalesce(issue_id, 0) FROM requests WHERE id = ?`, id).
-			Scan(&projectID, &issueID); err != nil {
+		var state string
+		var decidedAt sql.NullInt64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(project_id, 0), coalesce(issue_id, 0), state, decided_at FROM requests WHERE id = ?`, id).
+			Scan(&projectID, &issueID, &state, &decidedAt); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, 0, nil
 			}
@@ -840,6 +858,26 @@ func (s *Service) threadWakeupCurrent(ctx context.Context, userID int64, stepKey
 		if projectID > 0 || issueID > 0 {
 			if ok, err := s.sessionCanSeeIssue(ctx, userID, projectID, issueID); err != nil || !ok {
 				return false, 0, err
+			}
+		}
+		// For versioned decision messages (request:<id>:decided:<decidedMS>),
+		// require a decided state with matching decided_at so a re-run command
+		// rejects obsolete queued decisions while plain "request:<id>" stays a
+		// resource/access check for tryTellDecision (c12238).
+		if parts := strings.Split(stepKey, ":"); len(parts) >= 4 && parts[2] == "decided" {
+			wantTS, perr := strconv.ParseInt(parts[3], 10, 64)
+			if perr != nil {
+				return false, 0, nil
+			}
+			if !slices.Contains(decidedStates, state) {
+				return false, 0, nil
+			}
+			if wantTS > 0 {
+				if !decidedAt.Valid || decidedAt.Int64 != wantTS {
+					return false, 0, nil
+				}
+			} else if decidedAt.Valid {
+				return false, 0, nil
 			}
 		}
 		return true, 0, nil
@@ -872,7 +910,7 @@ func (s *Service) retryOrphanedDecisions(ctx context.Context) {
 					AND (r.issue_id IS NULL OR `+effectiveSessionIssueYSQL+` IS NULL OR `+effectiveSessionIssueYSQL+` = r.issue_id))
 				OR (x.id IS NOT NULL AND x.t3_thread_id = '' AND x.cwd != ''
 					AND y.t3_thread_id = '' AND y.machine = x.machine AND y.cwd = x.cwd AND y.id != x.id
-					AND (`+effectiveSessionIssueYSQL+` IS NULL OR (r.issue_id IS NOT NULL AND `+effectiveSessionIssueYSQL+` = r.issue_id)))
+					AND (`+effectiveSessionIssueYSQL+` IS NULL OR (coalesce(r.issue_id, `+effectiveSessionIssueXSQL+`) IS NOT NULL AND `+effectiveSessionIssueYSQL+` = coalesce(r.issue_id, `+effectiveSessionIssueXSQL+`))))
 				OR (x.id IS NULL AND r.issue_id IS NOT NULL AND `+effectiveSessionIssueYSQL+` = r.issue_id)
 			))
 		ORDER BY r.id LIMIT ?`, startAfter, t3Cutoff, SessionEnded, SessionEnded, t3Cutoff, endedCutoff, threadWakeupBatchMax)

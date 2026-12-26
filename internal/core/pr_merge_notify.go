@@ -212,17 +212,31 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 		alreadyActiveForSession := err == nil && existingState == PRMergeSubWaiting && existingExpires > nowMS
 		alreadyActiveForThread := threadSubID > 0 && threadSubExp > nowMS
 
-		// Moving the thread's live watch to its new session adds none, so
-		// neither cap applies to it.
+		// For T3-bound sessions the active watch cap is per T3 thread (matching
+		// thread-scoped watch identity), and for non-T3 sessions it is per
+		// session. Refreshing/moving an existing active watch adds 0 to either
+		// scope and can never exceed the cap on the destination session
+		// (Audit 5999.5, c12231).
 		if !alreadyActiveForSession && !alreadyActiveForThread {
-			var sessActive int
-			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM pr_merge_subscriptions WHERE session_id = ? AND state = ? AND expires_at > ?`,
-				actor.Session, PRMergeSubWaiting, nowMS).Scan(&sessActive); err != nil {
-				return err
-			}
-			if sessActive >= maxPRMergeSubsPerSession {
-				s.log.InfoContext(ctx, "pr merge notify: session subscription cap reached", "session", actor.Session, "active", sessActive, "max", maxPRMergeSubsPerSession)
-				return invalid("this session already has %d active PR merge subscriptions (maximum %d); cancel one first", sessActive, maxPRMergeSubsPerSession)
+			var scopeActive int
+			if t3Thread != "" {
+				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM pr_merge_subscriptions WHERE user_id = ? AND t3_thread_id = ? AND state = ? AND expires_at > ?`,
+					actor.ID(), t3Thread, PRMergeSubWaiting, nowMS).Scan(&scopeActive); err != nil {
+					return err
+				}
+				if scopeActive >= maxPRMergeSubsPerSession {
+					s.log.InfoContext(ctx, "pr merge notify: thread subscription cap reached", "session", actor.Session, "t3_thread", t3Thread, "active", scopeActive, "max", maxPRMergeSubsPerSession)
+					return invalid("this thread already has %d active PR merge subscriptions (maximum %d); cancel one first", scopeActive, maxPRMergeSubsPerSession)
+				}
+			} else {
+				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM pr_merge_subscriptions WHERE session_id = ? AND state = ? AND expires_at > ?`,
+					actor.Session, PRMergeSubWaiting, nowMS).Scan(&scopeActive); err != nil {
+					return err
+				}
+				if scopeActive >= maxPRMergeSubsPerSession {
+					s.log.InfoContext(ctx, "pr merge notify: session subscription cap reached", "session", actor.Session, "active", scopeActive, "max", maxPRMergeSubsPerSession)
+					return invalid("this session already has %d active PR merge subscriptions (maximum %d); cancel one first", scopeActive, maxPRMergeSubsPerSession)
+				}
 			}
 
 			var userActive int
@@ -246,12 +260,16 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 					return err
 				}
 			}
+			// Strictly advance updated_at on refresh so an older close handler's
+			// CAS (updated_at = sub.updatedAt) can never settle a refreshed watch
+			// even within the same millisecond (c12232).
 			if _, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions
 				SET session_id = ?, t3_thread_id = ?,
 					note = CASE WHEN ? != '' THEN ? ELSE note END,
-					state = ?, updated_at = ?, expires_at = ?, fired_at = NULL
+					state = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END,
+					expires_at = ?, fired_at = NULL
 				WHERE id = ?`,
-				actor.Session, t3Thread, note, note, PRMergeSubWaiting, nowMS, expiresMS, threadSubID); err != nil {
+				actor.Session, t3Thread, note, note, PRMergeSubWaiting, nowMS, nowMS, expiresMS, threadSubID); err != nil {
 				return err
 			}
 			return t.QueryRowContext(ctx, `SELECT id, note, created_at FROM pr_merge_subscriptions WHERE id = ?`,
@@ -266,7 +284,7 @@ func (s *Service) SubscribePRMerge(ctx context.Context, actor *Actor, prID int64
 				t3_thread_id = excluded.t3_thread_id,
 				note = CASE WHEN excluded.note != '' THEN excluded.note ELSE pr_merge_subscriptions.note END,
 				state = excluded.state,
-				updated_at = excluded.updated_at,
+				updated_at = CASE WHEN pr_merge_subscriptions.updated_at >= excluded.updated_at THEN pr_merge_subscriptions.updated_at + 1 ELSE excluded.updated_at END,
 				expires_at = excluded.expires_at,
 				fired_at = NULL`,
 			prID, actor.Session, actor.ID(), t3Thread, note, PRMergeSubWaiting, nowMS, nowMS, expiresMS); err != nil {
@@ -462,8 +480,8 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 			return
 		}
 		settle := func(sub subRow, nextState, why string) {
-			n, err := s.writeRows(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
-				nextState, nowMS, sub.id, PRMergeSubWaiting)
+			n, err := s.writeRows(ctx, `UPDATE pr_merge_subscriptions SET state = ?, updated_at = ? WHERE id = ? AND state = ? AND updated_at = ?`,
+				nextState, nowMS, sub.id, PRMergeSubWaiting, sub.updatedAt)
 			if err != nil {
 				s.log.WarnContext(ctx, "pr merge notify: settle ineligible subscription", "pr", pr.ID, "subscription", sub.id, "session", sub.sessionID, "err", err)
 			} else if n > 0 {
@@ -553,8 +571,22 @@ func (s *Service) onPRMergeNotify(ctx context.Context, e *Event) {
 			body := prMergeNotifyText(pr, landed, mergeSHA, sub.note)
 			queued := false
 			err := s.write(ctx, SystemActor(), func(t *tx) error {
+				// Re-check current PR terminal state and subscription generation
+				// inside the transaction so a delayed close handler cannot settle
+				// a watch refreshed after the PR reopened (c12232).
+				var curPRState string
+				if err := t.QueryRowContext(ctx, `SELECT state FROM pull_requests WHERE id = ?`, pr.ID).Scan(&curPRState); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return nil
+					}
+					return err
+				}
+				if curPRState != pr.State {
+					return nil
+				}
 				res, err := t.ExecContext(ctx, `UPDATE pr_merge_subscriptions SET state = ?, fired_at = ?, updated_at = ?
-					WHERE id = ? AND state = ?`, PRMergeSubNotified, nowMS, nowMS, sub.id, PRMergeSubWaiting)
+					WHERE id = ? AND state = ? AND updated_at = ?`,
+					PRMergeSubNotified, nowMS, nowMS, sub.id, PRMergeSubWaiting, sub.updatedAt)
 				if err != nil {
 					return err
 				}
