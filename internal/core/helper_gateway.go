@@ -403,9 +403,15 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 	resp, err := cl.GatewayHelperChat(cctx, p, body)
 	if err != nil {
 		out := gatewayHelperErrorResponse(err)
-		if ctx.Err() == nil {
+		var le *llmError
+		isNoBar := errors.As(err, &le) && le.noModelAtBar()
+		// A free-only (paid="never") no_model_at_bar miss says no free model met
+		// this helper's bar (e.g. elevatedAuditBar for judge), not that the
+		// shared route is rate-limited or paid-allowed review / surplus capacity
+		// is gone. Skip noteWait so helpers never poison shared askPark/normalWaits
+		// (the runner's per-bar circuit breaker handles retries; WP-2870).
+		if ctx.Err() == nil && !isNoBar {
 			waitErr := s.noteWait(aiCtx, p.ID, names, err)
-			var le *llmError
 			if waitErr != nil && waitErr.why == "quota" {
 				out.ErrorKind = "quota"
 				if out.HTTPStatus == 0 {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -2502,6 +2503,9 @@ func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, sche
 	if permission == AgentRead {
 		in.ReadOnly = true
 		in.TokenReadOnly = false
+	}
+	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+		in.GatewayPaid = "never"
 	}
 	b, err := json.Marshal(in)
 	if err != nil {

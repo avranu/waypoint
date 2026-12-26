@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 )
 
 type staleDiffRefForge struct {
@@ -742,5 +744,22 @@ func TestRunPeriodicFallbackAIUsesNeverPaidGatewayRouting(t *testing.T) {
 		if rt["paid"] != "never" {
 			t.Errorf("call[%d] routing = %+v, want paid=never", i, rt)
 		}
+	}
+
+	// Runner-side periodic jobs configured with opencode/openllms/* must also
+	// set GatewayPaid="never" so openLLMsRoutingProxy enforces free-only routing.
+	rawJob, err := marshalPeriodicAgentJob(
+		periodicreview.ModelChoice{CLI: "opencode", Model: "openllms/review-verify"},
+		"verify", "https://git.example.com/me/app.git", "", AgentRead, false, false,
+	)
+	if err != nil {
+		t.Fatalf("marshalPeriodicAgentJob: %v", err)
+	}
+	var job AgentJob
+	if err := json.Unmarshal(rawJob, &job); err != nil {
+		t.Fatalf("unmarshal periodic job: %v", err)
+	}
+	if job.GatewayPaid != "never" {
+		t.Errorf("marshalPeriodicAgentJob(opencode/openllms/*) GatewayPaid = %q, want never", job.GatewayPaid)
 	}
 }

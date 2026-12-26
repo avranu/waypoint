@@ -905,3 +905,76 @@ func TestGatewayHelperChatHonorsAndUpdatesAIBudget(t *testing.T) {
 		t.Fatalf("upstream hit %d times total, want 5 (verify busy + review busy + bare verify busy + upstream quota w/ room + daily quota)", hitsAfterQuota)
 	}
 }
+
+// TestGatewayHelperFreeOnlyNoModelAtBarDoesNotPoisonSharedPark proves (WP-2870)
+// that a paid="never" no_model_at_bar response with Retry-After on GatewayHelperChat
+// (e.g. role="judge" at elevatedAuditBar on "review,free") returns ErrorKind=no_model_at_bar
+// without parking shared askPark{"review,free"} or flipping normalWaits(pid) to true
+// for paid-allowed reviews and surplus capacity.
+func TestGatewayHelperFreeOnlyNoModelAtBarDoesNotPoisonSharedPark(t *testing.T) {
+	be := newBabysitEnv(t)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "600")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"code":"no_model_at_bar","message":"no free model at judge bar"}}`)
+	}))
+	defer gw.Close()
+	setupHelperGateway(t, be.s, gw.URL, "olm_nobar_key", []string{GatewayRoutes, GatewayFallbacks, GatewayRouting})
+	pid := be.s.gatewayID(be.ctx)
+
+	yes := true
+	r1, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name: "runner1-nobar", Version: "test",
+		CLIs:     []RunnerCLI{{Name: "cursor", SignedIn: &yes}},
+		Features: []string{FeatureAudit, FeatureGatewayHelpers},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true}}, "PR")
+	rawIn, _ := json.Marshal(AgentJob{
+		CLI: "cursor", Model: "grok-4.7", Prompt: "Audit", Repo: "https://git.example.com/me/app.git",
+		Base: "main", ReadOnly: true, Permission: AgentRead, Helpers: helpers,
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: be.admin.User.ID, Input: rawIn, Source: auditSource, SourceID: 202, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r1.ID, Wait: &zero}); err != nil || w.Job == nil {
+		t.Fatalf("poll = %+v, %v", w, err)
+	}
+
+	userMsg := json.RawMessage(`{"role":"user","content":"judge candidate"}`)
+	resp, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "judge", Messages: []json.RawMessage{userMsg}})
+	if err != nil {
+		t.Fatalf("GatewayHelperChat(judge): %v", err)
+	}
+	if resp.ErrorKind != gatewayNoModelAtBar || resp.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("resp = %+v, want error_kind=%q status=503", resp, gatewayNoModelAtBar)
+	}
+	if w := be.s.askParkedTask(pid, gatewayReviewRoute+","+gatewayFreeRoute, "", "review"); w != nil {
+		t.Fatalf("free-only helper no_model_at_bar poisoned shared review,free askPark: %+v", w)
+	}
+	if be.s.normalWaits(pid) {
+		t.Fatal("free-only helper no_model_at_bar flipped normalWaits(pid) to true, stalling surplus work")
+	}
+
+	// Same isolation for paid="never" runChain callers (e.g. request_review on review,free).
+	reqCtx := withGatewayRouting(aiContext(be.ctx, requestReviewAITask), requestReviewRouting(1))
+	chain := []ChainModel{{ProviderID: pid, Model: gatewayReviewRoute}, {ProviderID: pid, Model: gatewayFreeRoute}}
+	var out map[string]any
+	_, _, callErr := be.s.runChain(reqCtx, chain, "sys", "prompt", map[string]any{"type": "object"}, &out, time.Minute)
+	if callErr == nil {
+		t.Fatal("expected runChain to fail on 503 no_model_at_bar")
+	}
+	if w := be.s.askParkedTask(pid, gatewayReviewRoute+","+gatewayFreeRoute, "", "review"); w != nil {
+		t.Fatalf("free-only request_review no_model_at_bar poisoned shared review,free askPark: %+v", w)
+	}
+	if be.s.normalWaits(pid) {
+		t.Fatal("free-only request_review no_model_at_bar flipped normalWaits(pid) to true")
+	}
+}

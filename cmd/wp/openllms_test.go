@@ -486,8 +486,9 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 		Exclude []any
 	}
 	var (
-		reqs      []seenReq
-		smallFail bool
+		reqs        []seenReq
+		smallFail   bool
+		primaryFail bool
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
@@ -506,6 +507,12 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"small model busy"}}`))
+			return
+		}
+		if model != "free" && primaryFail {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"primary bar empty"}}`))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -589,7 +596,8 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 		t.Fatalf("small_model overwrote servedModel to %q, want primary/strong-model", drv.servedModel())
 	}
 
-	// 3. Background small_model failure must NOT pollute primary drv.finish error summary.
+	// 3. Background small_model failure must NOT pollute primary drv.finish error summary,
+	// and a subsequent 200 OK on small_model must NOT clear a real primary HTTP error.
 	smallFail = true
 	if resp := post("/chat/completions", `{"model":"free","messages":[{"role":"user","content":"title"}]}`); resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("failing small_model status = %d, want 503", resp.StatusCode)
@@ -597,9 +605,21 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 	if _, _, _, ferr := drv.finish(nil); ferr == nil || strings.Contains(ferr.Error(), "small model busy") {
 		t.Fatalf("small_model failure polluted primary drv.finish error: %v", ferr)
 	}
+	smallFail = false
+	primaryFail = true
+	if resp := post("/chat/completions", `{"model":"code","messages":[{"role":"user","content":"fix"}]}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("failing primary status = %d, want 503", resp.StatusCode)
+	}
+	primaryFail = false
+	if resp := post("/chat/completions", `{"model":"free","messages":[{"role":"user","content":"title"}]}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("200 small_model after primary 503 status = %d, want 200", resp.StatusCode)
+	}
+	if _, _, _, ferr := drv.finish(nil); ferr == nil || !strings.Contains(ferr.Error(), "primary bar empty") {
+		t.Fatalf("small_model 200 cleared primary error: %v", ferr)
+	}
 
-	if len(reqs) != 4 {
-		t.Fatalf("upstream received %d requests, want 4", len(reqs))
+	if len(reqs) != 6 {
+		t.Fatalf("upstream received %d requests, want 6", len(reqs))
 	}
 	if reqs[0].Routing["weakest"] != core.ReviewFloorBar || reqs[0].Routing["paid"] != "fallback" || len(reqs[0].Exclude) != 1 {
 		t.Errorf("primary request routing/exclude = %+v / %+v", reqs[0].Routing, reqs[0].Exclude)
