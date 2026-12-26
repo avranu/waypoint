@@ -770,15 +770,37 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 			t.Fatalf("escalated opencode-go round polluted b.limits[opencode]: %+v", b.limits)
 		}
 
-		// 3. Subsequent done opencode-go round clears b.limits["opencode-go"] and auditSpent.
-		doneJobID := int64(9003)
+		// 3. A done opencode-go round that STARTED BEFORE a newer auditSpent hold
+		// must preserve that newer shared hold (c12289).
+		olderDoneJobID := int64(9003)
+		startedBefore := now.Add(-2 * time.Minute)
 		if _, err := be.s.db.W.ExecContext(be.ctx,
-			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, result, timeout, created_at, finished_at) VALUES (?, ?, 'agent', 'opencode', 'done', ?, '{"pushed":false}', 60, ?, ?)`,
-			doneJobID, be.admin.User.ID, string(escInput), now.UnixMilli(), now.UnixMilli()); err != nil {
+			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, result, timeout, created_at, started_at, finished_at) VALUES (?, ?, 'agent', 'opencode', 'done', ?, '{"pushed":false}', 60, ?, ?, ?)`,
+			olderDoneJobID, be.admin.User.ID, string(escInput), startedBefore.UnixMilli(), startedBefore.UnixMilli(), now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		b.Rounds = []BabysitRound{{N: 1, Job: olderDoneJobID, CLI: claudeCLI, Model: "sonnet"}}
+		rawRounds, _ := json.Marshal(b.Rounds)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ?, rounds = ? WHERE id = ?`, olderDoneJobID, string(rawRounds), b.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.recordRoundOutcome(be.ctx, b.ID, olderDoneJobID)
+		if !be.s.auditSpent.poolUntil(now, be.admin.User.ID, "opencode-go").After(now) {
+			t.Fatalf("recordRoundOutcome(done) cleared a newer opencode-go auditSpent hold recorded after job started")
+		}
+
+		// 4. Subsequent done opencode-go round started AFTER the hold clears
+		// both b.limits["opencode-go"] and auditSpent.
+		doneJobID := int64(9004)
+		startedAfter := now.Add(time.Minute)
+		be.setClock(startedAfter)
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, result, timeout, created_at, started_at, finished_at) VALUES (?, ?, 'agent', 'opencode', 'done', ?, '{"pushed":false}', 60, ?, ?, ?)`,
+			doneJobID, be.admin.User.ID, string(escInput), startedAfter.UnixMilli(), startedAfter.UnixMilli(), startedAfter.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
 		b.Rounds = []BabysitRound{{N: 1, Job: doneJobID, CLI: claudeCLI, Model: "sonnet"}}
-		rawRounds, _ := json.Marshal(b.Rounds)
+		rawRounds, _ = json.Marshal(b.Rounds)
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ?, rounds = ? WHERE id = ?`, doneJobID, string(rawRounds), b.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -787,7 +809,7 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		if _, ok := after.limits["opencode-go"]; ok {
 			t.Fatalf("recordRoundOutcome left opencode-go limit uncleared: %+v", after.limits)
 		}
-		if be.s.auditSpent.poolUntil(now, be.admin.User.ID, "opencode-go").After(now) {
+		if be.s.auditSpent.poolUntil(startedAfter, be.admin.User.ID, "opencode-go").After(startedAfter) {
 			t.Fatalf("recordRoundOutcome(done) left opencode-go auditSpent hold uncleared")
 		}
 	})

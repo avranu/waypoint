@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1250,14 +1251,31 @@ func openCodeGoAuthFileReady() bool {
 	case string:
 		return strings.TrimSpace(val) != ""
 	case map[string]any:
-		for _, field := range val {
-			if s, ok := field.(string); ok && strings.TrimSpace(s) != "" {
+		return openCodeAuthEntryReady(val)
+	default:
+		return false
+	}
+}
+
+func openCodeAuthEntryReady(entry map[string]any) bool {
+	hasField := func(keys ...string) bool {
+		for _, k := range keys {
+			if s, ok := entry[k].(string); ok && strings.TrimSpace(s) != "" {
 				return true
 			}
 		}
 		return false
+	}
+	authType, _ := entry["type"].(string)
+	switch strings.ToLower(strings.TrimSpace(authType)) {
+	case "api":
+		return hasField("key", "apiKey", "api_key")
+	case "oauth":
+		return hasField("access", "refresh", "access_token", "refresh_token", "token")
+	case "wellknown":
+		return hasField("key") && hasField("token")
 	default:
-		return false
+		return hasField("key", "apiKey", "api_key", "token", "access", "refresh", "access_token", "refresh_token")
 	}
 }
 
@@ -1420,6 +1438,13 @@ func (c *cli) scoutRouteCandidates(confine bool) (cands []scoutRouteCandidate, a
 	defer cancel()
 	var resp scoutRouteResponse
 	raw, err := c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
+	if err != nil && project != "" {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+			q.Del("project")
+			raw, err = c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
+		}
+	}
 	if err == nil && json.Unmarshal(raw, &resp) == nil {
 		authoritative = true
 		writeScoutRouteCache(key, resp)

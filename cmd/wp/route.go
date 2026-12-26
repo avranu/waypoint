@@ -108,8 +108,9 @@ func cmdRoute(c *cli, args []string) error {
 	}
 	raw, err := c.call("GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
 	if err != nil && explicitProject == "" && key != "" {
-		// Implicit config/env project may be stale or inaccessible outside a
-		// git repo; fall back to routing on the caller's own quota.
+		// The server resolves project keys, names, and attached repos on
+		// ?project=; a 404 here means the implicit env/config reference matches
+		// no visible project, so fall back to the caller's own quota.
 		var ae *apiError
 		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
 			q.Del("project")
@@ -135,38 +136,44 @@ func cmdRoute(c *cli, args []string) error {
 			if i > 0 {
 				b.WriteString("\n")
 			}
-			pool := m.Pool
-			if pool == "" {
-				pool = "unmetered"
-			}
-			if *explain {
-				fmt.Fprintf(&b, "%d. cli=%s model=%s", i+1, m.CLI, m.Model)
-				if m.ProviderInstanceID != "" && m.ProviderInstanceID != m.CLI {
-					fmt.Fprintf(&b, " provider=%s", m.ProviderInstanceID)
-				}
-				if m.Effort != "" {
-					fmt.Fprintf(&b, " effort=%s", m.Effort)
-				}
-				fmt.Fprintf(&b, " pool=%s family=%s", pool, m.Family)
-				if m.GatewayWeakest != "" {
-					fmt.Fprintf(&b, " gateway_weakest=%s", m.GatewayWeakest)
-				}
-				if m.GatewayPaid != "" {
-					fmt.Fprintf(&b, " gateway_paid=%s", m.GatewayPaid)
-				}
-				continue
-			}
-			fmt.Fprintf(&b, "%s/%s", m.CLI, m.Model)
-			if m.Effort != "" {
-				fmt.Fprintf(&b, " [%s]", m.Effort)
-			}
-			fmt.Fprintf(&b, " (%s, %s)", pool, m.Family)
-			if m.GatewayWeakest != "" {
-				fmt.Fprintf(&b, " weakest=%s", m.GatewayWeakest)
-			}
+			b.WriteString(formatRouteCandidate(i, m, *explain))
 		}
 		return b.String()
 	})
+}
+
+func formatRouteCandidate(i int, m core.ModelSelectCandidate, explain bool) string {
+	pool := m.Pool
+	if pool == "" {
+		pool = "unmetered"
+	}
+	var b strings.Builder
+	if explain {
+		fmt.Fprintf(&b, "%d. cli=%s model=%s", i+1, m.CLI, m.Model)
+		if m.ProviderInstanceID != "" && m.ProviderInstanceID != m.CLI {
+			fmt.Fprintf(&b, " provider=%s", m.ProviderInstanceID)
+		}
+		if m.Effort != "" {
+			fmt.Fprintf(&b, " effort=%s", m.Effort)
+		}
+		fmt.Fprintf(&b, " pool=%s family=%s", pool, m.Family)
+		if m.GatewayWeakest != "" {
+			fmt.Fprintf(&b, " gateway_weakest=%s", m.GatewayWeakest)
+		}
+		if m.GatewayPaid != "" {
+			fmt.Fprintf(&b, " gateway_paid=%s", m.GatewayPaid)
+		}
+		return b.String()
+	}
+	fmt.Fprintf(&b, "%s/%s", m.CLI, m.Model)
+	if m.Effort != "" {
+		fmt.Fprintf(&b, " [%s]", m.Effort)
+	}
+	fmt.Fprintf(&b, " (%s, %s)", pool, m.Family)
+	if m.GatewayWeakest != "" {
+		fmt.Fprintf(&b, " weakest=%s", m.GatewayWeakest)
+	}
+	return b.String()
 }
 
 func cmdRoutePolicy(c *cli, args []string) error {

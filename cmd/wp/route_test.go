@@ -129,7 +129,8 @@ func TestRouteCommand(t *testing.T) {
 // In a git repo no project has, routing still works, by the person's own quota.
 func TestRouteInARepoNoProjectHas(t *testing.T) {
 	e := newEnv(t)
-	e.login()
+	me := e.login()
+	ctx := context.Background()
 	gitRepo(t, "https://git.example.com/nobody/nothing.git")
 	out := e.wp("route", "scout", "--json")
 	var res core.ModelSelectResult
@@ -137,9 +138,43 @@ func TestRouteInARepoNoProjectHas(t *testing.T) {
 		t.Fatalf("route in an unattached repo = %s (%v)", out, err)
 	}
 
+	// WAYPOINT_PROJECT naming an attached repo resolves to that project and
+	// applies its autopilot settings instead of 404-falling back to unscoped quota.
+	t.Chdir(t.TempDir())
+	app, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("App"), Key: ptr("APP")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := e.svc.CreateForge(ctx, me, core.ForgeInput{Kind: ptr("github")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.AddProjectRepo(ctx, me, app.Key, f.ID, "team/backend", false); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+	if _, err := e.svc.SetAutopilot(ctx, me, app.Key, core.AutopilotSettingInput{
+		Merge:  true,
+		Limits: core.AutopilotLimits{Model: ptr("t3/claudeAgent/claude-sonnet-5-6")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Baseline without project scope: reasoning prefers default antigravity:gemini.
+	baseOut := e.wp("route", "reasoning", "--surface", "t3", "--json")
+	var baseRes core.ModelSelectResult
+	if err := jsonInto([]byte(baseOut), &baseRes); err != nil || len(baseRes.Candidates) == 0 || baseRes.Candidates[0].Pool != core.QuotaPoolAntigravityGemini {
+		t.Fatalf("unscoped reasoning = %s (%v)", baseOut, err)
+	}
+	// With WAYPOINT_PROJECT=team/backend, APP's Claude primary pool takes effect.
+	t.Setenv("WAYPOINT_PROJECT", "team/backend")
+	scopedOut := e.wp("route", "reasoning", "--surface", "t3", "--json")
+	var scopedRes core.ModelSelectResult
+	if err := jsonInto([]byte(scopedOut), &scopedRes); err != nil || len(scopedRes.Candidates) == 0 || scopedRes.Candidates[0].Pool != core.QuotaPoolClaude {
+		t.Fatalf("WAYPOINT_PROJECT=team/backend reasoning = %s (%v), want APP's claude pool first", scopedOut, err)
+	}
+
 	// Outside a git repo with a stale implicit project, wp route falls back to
 	// user quota; an explicit -p NOPE still returns an error.
-	t.Chdir(t.TempDir())
 	t.Setenv("WAYPOINT_PROJECT", "STALE_GONE")
 	out = e.wp("route", "scout", "--json")
 	res = core.ModelSelectResult{}

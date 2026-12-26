@@ -1206,7 +1206,10 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 			case doneCLI == "opencode" && modelselect.DefaultPool(doneCLI, "", doneModel) == modelselect.PoolOpenCodeGo:
 				delete(b.limits, modelselect.PoolOpenCodeGo)
 				if job.State == "done" {
-					s.auditSpent.clear(b.ownerID, doneCLI, doneModel)
+					now := s.now()
+					if job.StartedAt == nil || !s.auditSpent.startedBeforeNote(now, b.ownerID, doneCLI, doneModel, *job.StartedAt) {
+						s.auditSpent.clearAt(now, b.ownerID, doneCLI, doneModel)
+					}
 				}
 			default:
 				delete(b.limits, doneCLI)

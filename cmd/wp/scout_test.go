@@ -2120,12 +2120,42 @@ func TestScoutAutoRouteOpenCodeGoReadinessAndOpenLLMsFallback(t *testing.T) {
 		t.Fatalf("without opencode-go auth: got primary=%s fb=%v, want opencode/openllms/free and nil", prim.Canonical(), fb)
 	}
 
-	// Once OpenCode Go credentials exist in auth.json, routeScout picks
-	// opencode-go as primary AND keeps opencode/openllms/free as fallback.
+	// An auth.json entry with only a "type" discriminator and empty credential
+	// fields must NOT count as ready (c12288).
 	authPath := filepath.Join(dataDir, "opencode", "auth.json")
 	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	for _, emptyEntry := range []string{
+		`{"opencode-go":{"type":"api","key":""}}`,
+		`{"opencode-go":{"type":"oauth","access":"","refresh":""}}`,
+		`{"opencode-go":{"type":"wellknown","key":"only-key","token":""}}`,
+	} {
+		if err := os.WriteFile(authPath, []byte(emptyEntry), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if scoutLocalReady(context.Background(), goSpec, true) {
+			t.Fatalf("scoutLocalReady returned true for empty credential entry %s", emptyEntry)
+		}
+	}
+	prim, fb, err = c.routeScout(context.Background(), true)
+	if err != nil {
+		t.Fatalf("routeScout with empty opencode-go key: %v", err)
+	}
+	if prim.Canonical() != "opencode/openllms/free" || fb != nil {
+		t.Fatalf("with empty opencode-go key: got primary=%s fb=%v, want opencode/openllms/free and nil", prim.Canonical(), fb)
+	}
+
+	// Valid oauth credentials also count as ready.
+	if err := os.WriteFile(authPath, []byte(`{"opencode-go":{"type":"oauth","access":"tok_oauth"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !scoutLocalReady(context.Background(), goSpec, true) {
+		t.Fatalf("scoutLocalReady returned false with valid oauth token in auth.json")
+	}
+
+	// Once OpenCode Go API credentials exist in auth.json, routeScout picks
+	// opencode-go as primary AND keeps opencode/openllms/free as fallback.
 	if err := os.WriteFile(authPath, []byte(`{"opencode-go":{"type":"api","key":"oc_test"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -40,7 +41,8 @@ type ModelSelectRequest struct {
 	// Surface is "cli" (the default) or "t3".
 	Surface string
 	// Project, when given, is the project whose autopilot limits apply on top
-	// of the person's own; the caller needs to be able to see it.
+	// of the person's own (by key, id, name, path, or attached repo reference);
+	// the caller needs to be able to see it.
 	Project string
 	// Repo, when Project is empty, resolves to a uniquely matched visible
 	// project so callers inside a checkout apply project limits in one request.
@@ -359,27 +361,9 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 	if actor == nil || actor.ID() == 0 {
 		return nil, ErrUnauthorized
 	}
-	var projectID int64
-	if req.Project != "" {
-		p, err := s.GetProject(ctx, actor, req.Project)
-		if err != nil {
-			return nil, err
-		}
-		projectID = p.ID
-	} else if repo := strings.TrimSpace(req.Repo); repo != "" {
-		ps, err := s.FindProjects(ctx, actor, repo, true)
-		if err != nil {
-			return nil, err
-		}
-		var direct []*Project
-		for _, p := range ps {
-			if p.MatchedBy != "" && p.MatchedBy != "sub-project" {
-				direct = append(direct, p)
-			}
-		}
-		if len(direct) == 1 {
-			projectID = direct[0].ID
-		}
+	projectID, err := s.resolveModelSelectProject(ctx, actor, req.Project, req.Repo)
+	if err != nil {
+		return nil, err
 	}
 	uid, now := actor.ID(), s.now()
 
@@ -537,6 +521,63 @@ func (s *Service) inFlightQuotaPools(ctx context.Context, uid int64, now time.Ti
 		}
 	}
 	return counts, jrows.Err()
+}
+
+// resolveModelSelectProject resolves req.Project (key, id, name, path, or
+// attached repo reference matching wp scope) or req.Repo to a single visible
+// project ID whose autopilot limits apply. Returning 0 with nil error means
+// route on the caller's own quota.
+func (s *Service) resolveModelSelectProject(ctx context.Context, actor *Actor, projectRef, repoRef string) (int64, error) {
+	if ref := strings.TrimSpace(projectRef); ref != "" {
+		p, err := s.GetProject(ctx, actor, ref)
+		if err == nil {
+			return p.ID, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return 0, err
+		}
+		ps, ferr := s.FindProjects(ctx, actor, ref, false)
+		if ferr != nil {
+			return 0, ferr
+		}
+		var direct []*Project
+		for _, cand := range ps {
+			if cand.MatchedBy != "" && cand.MatchedBy != "sub-project" {
+				direct = append(direct, cand)
+			}
+		}
+		switch len(direct) {
+		case 0:
+			return 0, err
+		case 1:
+			return direct[0].ID, nil
+		default:
+			if direct[0].MatchedBy == "repo" {
+				return 0, nil
+			}
+			opts := make([]string, 0, len(direct))
+			for _, cand := range direct {
+				opts = append(opts, fmt.Sprintf("%s (%s)", cand.Key, cand.Name))
+			}
+			return 0, &InvalidError{Msg: fmt.Sprintf("%q could be %s; use the key", ref, strings.Join(opts, " or "))}
+		}
+	}
+	if repo := strings.TrimSpace(repoRef); repo != "" {
+		ps, err := s.FindProjects(ctx, actor, repo, true)
+		if err != nil {
+			return 0, err
+		}
+		var direct []*Project
+		for _, p := range ps {
+			if p.MatchedBy != "" && p.MatchedBy != "sub-project" {
+				direct = append(direct, p)
+			}
+		}
+		if len(direct) == 1 {
+			return direct[0].ID, nil
+		}
+	}
+	return 0, nil
 }
 
 // inferInFlightPool resolves a working session or runner job's CLI and model

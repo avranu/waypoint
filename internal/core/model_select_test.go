@@ -682,15 +682,18 @@ func TestModelSelectResolvesProjectFromRepo(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Under user defaults, Gemini (5 points ahead) is still eligible.
-	// With Repo="acme/app", the project's tighter WeekAhead=1 holds Gemini.
+	// With Repo="acme/app" or Project="acme/app" (e.g. WAYPOINT_PROJECT set to
+	// an attached repo ref), the project's tighter WeekAhead=1 holds Gemini.
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker"}), msClaude, ms3P, msHelium)
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/app"}), msClaude, ms3P)
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Project: "acme/app"}), msClaude, ms3P)
 	// Adding descendant sub-projects must NOT drop the parent project's limits
 	// (FindProjects appends sub-projects with MatchedBy="sub-project"; 5946.3).
 	if _, err := e.s.CreateProject(e.ctx, e.admin, ProjectInput{Name: ptrOf("App Web"), Key: ptrOf("APPW"), Parent: Some(p.Key)}); err != nil {
 		t.Fatal(err)
 	}
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/app"}), msClaude, ms3P)
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Project: "acme/app"}), msClaude, ms3P)
 	// Attaching the same repo directly to a second project makes it ambiguous,
 	// so resolution falls back to user limits rather than guessing.
 	other := e.project(e.admin, "Other", "")
@@ -698,8 +701,12 @@ func TestModelSelectResolvesProjectFromRepo(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/app"}), msClaude, ms3P, msHelium)
-	// Unknown repo silently falls back to user limits.
+	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Project: "acme/app"}), msClaude, ms3P, msHelium)
+	// Unknown repo silently falls back to user limits; unknown Project returns ErrNotFound.
 	wantRoute(t, e.route(ModelSelectRequest{Role: "worker", Repo: "acme/unknown"}), msClaude, ms3P, msHelium)
+	if _, err := e.s.ResolveModelSelect(e.ctx, e.admin, ModelSelectRequest{Role: "worker", Project: "acme/unknown"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Project=acme/unknown err = %v, want ErrNotFound", err)
+	}
 }
 
 func TestModelSelectOpenCodeGoUnmeteredAndInFlight(t *testing.T) {
