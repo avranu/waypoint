@@ -797,19 +797,19 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 200, "index_in_repo": 8170, "workflow_id": "ci.yml", "status": "waiting", "created": at(-2 * time.Minute),
 			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "bbb", "prettyref": "wp-queue/main/900-my3bj76t-urgent", "trigger_event": "push", "title": "Merge line candidate: main + #900",
 			"html_url": "https://forge/acme/app/actions/runs/8170"},
-	}}
-	a.reply["GET /repos/acme/app/actions/runs/200/jobs"] = []map[string]any{
+	}})
+	a.setReply("GET /repos/acme/app/actions/runs/200/jobs", []map[string]any{
 		{"id": 2001, "run_id": 200, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
-	}
+	})
 	none := map[string]any{"workflow_runs": []map[string]any{}}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = none
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = none
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = none
-	a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running", none)
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", none)
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", none)
+	a.setReply("GET /admin/actions/runners?page=1&limit=50", 403)
 
 	d, err := e.s.CIDoctor(e.ctx, e.admin)
 	if err != nil {
@@ -932,9 +932,9 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 
 	// Once routed to forgejo-ci-urgent, the finding disappears and the gauge
 	// flips from missed=1 to routed=1.
-	a.reply["GET /repos/acme/app/actions/runs/200/jobs"] = []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/runs/200/jobs", []map[string]any{
 		{"id": 2001, "run_id": 200, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-urgent"}},
-	}
+	})
 	e.setClock(now.Add(2 * time.Minute))
 	d, err = e.s.CIDoctor(e.ctx, e.admin)
 	if err != nil {
@@ -968,7 +968,7 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 		f.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 300, "index_in_repo": 8180, "workflow_id": "ci.yml", "status": "waiting", "created": at(-1 * time.Minute),
 			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "ccc", "prettyref": "feat-901", "trigger_event": "pull_request",
 			"title": "Late urgent PR", "html_url": "https://forge/acme/app/actions/runs/8180",
@@ -976,14 +976,14 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 		{"id": 301, "index_in_repo": 8181, "workflow_id": "ci.yml", "status": "waiting", "created": at(-1 * time.Minute),
 			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "ddd", "prettyref": "wp-queue/main/902-abc-urgent", "trigger_event": "push",
 			"title": "Merge line candidate: main + #902", "html_url": "https://forge/acme/app/actions/runs/8181"},
-	}}
-	a.reply["GET /repos/acme/app/actions/runs/300/jobs"] = []map[string]any{
+	}})
+	a.setReply("GET /repos/acme/app/actions/runs/300/jobs", []map[string]any{
 		{"id": 3001, "run_id": 300, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
-	}
-	a.reply["GET /repos/acme/app/actions/runs/301/jobs"] = []map[string]any{
+	})
+	a.setReply("GET /repos/acme/app/actions/runs/301/jobs", []map[string]any{
 		{"id": 3011, "run_id": 301, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
 		{"id": 3012, "run_id": 301, "name": "lint", "status": "unknown", "runs_on": []string{"forgejo-ci-urgent"}},
-	}
+	})
 	e.setClock(now.Add(4 * time.Minute))
 	dPre, err := e.s.CIDoctor(e.ctx, e.admin)
 	if err != nil {
@@ -1014,15 +1014,15 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	// Audit #6416.2: a blocked downstream job on forgejo-ci-urgent must not
 	// suppress urgent_lane_missed while an active (waiting/running) upstream job
 	// waits on a regular runner.
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 302, "index_in_repo": 8182, "workflow_id": "ci.yml", "status": "waiting", "created": at(-1 * time.Minute),
 			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "eee", "prettyref": "wp-queue/main/903-abc-urgent", "trigger_event": "push",
 			"title": "Merge line candidate: main + #903", "html_url": "https://forge/acme/app/actions/runs/8182"},
-	}}
-	a.reply["GET /repos/acme/app/actions/runs/302/jobs"] = []map[string]any{
+	}})
+	a.setReply("GET /repos/acme/app/actions/runs/302/jobs", []map[string]any{
 		{"id": 3021, "run_id": 302, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
 		{"id": 3022, "run_id": 302, "name": "backend", "status": "blocked", "runs_on": []string{"forgejo-ci-urgent"}},
-	}
+	})
 	e.setClock(now.Add(6 * time.Minute))
 	dBlocked, err := e.s.CIDoctor(e.ctx, e.admin)
 	if err != nil {
