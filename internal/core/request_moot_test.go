@@ -275,6 +275,9 @@ func TestFilingTimeCoalescingAndMootRejectionWP2856(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := r.s.nowMS()
+	if _, err := r.s.db.W.Exec(`INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, 'acme/app', 0, ?, '')`, r.p.ID, forgeID, now); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at, merged_at)
 		VALUES (?, 'acme/app', 646, 'Merged PR', 'dev', 'https://git.example.com/acme/app/pulls/646', 'main', 'feat-646', 'abc', 'merged', ?, ?, ?)`,
 		forgeID, now, now, now); err != nil {
@@ -1228,4 +1231,569 @@ func TestAdversarialReviewRegressionsWP2856AndWP2858(t *testing.T) {
 	if got, err := r.s.GetRequest(r.ctx, r.ana, ephemCmd.Ref, 0); err != nil || got.State != RequestDismissed {
 		t.Fatalf("ephemeral runner worktree command without runner did not auto-close on SessionEnd: state=%v err=%v", got, err)
 	}
+}
+
+// TestAudit6379RegressionsWP2856AndWP2858 adds behavioral regression tests for
+// every finding in audit #6379 (6379.1 through 6379.11).
+func TestAudit6379RegressionsWP2856AndWP2858(t *testing.T) {
+	t.Run("6379.1_agent_shell_WAYPOINT_AGENT_none_cannot_bypass_withdrawal_gates", func(t *testing.T) {
+		r := newReqEnv(t)
+		opusAg := agentActor(r.ana, "anthropic/claude-code")
+		res, err := r.s.SessionHook(r.ctx, opusAg, []HookEvent{hook("box", "opus-6379-1", "SessionStart", func(h *HookEvent) {
+			h.Model = "claude-opus-5-5"
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO session_observed(session_id, kind, value, source, at) VALUES (?, 'effort', 'high', 'transcript', ?)`, res.Session, r.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		opusSess := *opusAg
+		opusSess.Session = res.Session
+
+		cmdReq, _, err := r.s.CreateRequest(r.ctx, &opusSess, RequestInput{
+			Kind:  RequestCommand,
+			Title: "Run production migration",
+			Cells: []CellInput{{Command: "make migrate-prod"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chgReq, _, err := r.s.CreateRequest(r.ctx, &opusSess, RequestInput{
+			Kind:  RequestChange,
+			Title: "Update security policy",
+			Files: []RequestFileInput{{Path: "POLICY.md", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Coding-agent shell with personal token, WAYPOINT_AGENT=none (Agent=""),
+		// AgentEnv="claude", Session=0, TokenID>0 must NOT bypass withdrawal gates
+		// or DecideRequest(dismiss).
+		shellBypass := &Actor{
+			User:     r.ana.User,
+			TokenID:  99,
+			Agent:    "",
+			AgentEnv: "claude",
+			Session:  0,
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, shellBypass, cmdReq.Ref, ""); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("agent shell WAYPOINT_AGENT=none withdrew command without gates: err=%v, want ErrForbidden", err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, shellBypass, chgReq.Ref, "claiming reason"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("agent shell WAYPOINT_AGENT=none withdrew change without gates: err=%v, want ErrForbidden", err)
+		}
+		if _, err := r.s.DecideRequest(r.ctx, shellBypass, cmdReq.Ref, RequestDecision{Decision: "dismiss", Note: "bypass"}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("agent shell WAYPOINT_AGENT=none dismissed command via DecideRequest: err=%v, want ErrForbidden", err)
+		}
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, cmdReq.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("command mutated after blocked shell bypass: state=%s", got.State)
+		}
+		// Direct human (AgentEnv=="") still succeeds.
+		if got, err := r.s.WithdrawRequest(r.ctx, r.ana, cmdReq.Ref, ""); err != nil || got.State != RequestWithdrawn {
+			t.Fatalf("direct human withdraw failed: err=%v got=%+v", err, got)
+		}
+	})
+
+	t.Run("6379.2_runnable_post_deploy_command_from_runner_job_worktree_stays_open", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		_ = be.open()
+		const jobWT = "/home/u/.cache/waypoint/runner/work/job777-9999"
+		// Register a runner whose AllowedDirs contains a persistent checkout for me/app
+		// so s.commandDirOn remaps cleanly and the command is runnable!
+		be.runner(be.admin, "deploybox", func(reg *RunnerRegistration) {
+			reg.WorkDir = "/home/u/.cache/waypoint/runner/work"
+			reg.AllowedDirs = []string{"/srv/me-app"}
+		})
+		jobAg := agentActor(be.admin, "anthropic/claude-code")
+		res, err := be.s.SessionHook(be.ctx, jobAg, []HookEvent{hook("deploybox", "job-deploy", "SessionStart", func(h *HookEvent) {
+			h.Cwd, h.Repo, h.Branch, h.Worktree = jobWT, "me/app", bsPR.HeadRef, true
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jActor := *jobAg
+		jActor.Session = res.Session
+		iss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Release service"})
+		postDeploy, _, err := be.s.CreateRequest(be.ctx, &jActor, RequestInput{
+			Kind:  RequestCommand,
+			Issue: iss.Key,
+			Title: "Deploy to prod after PR merges",
+			Cells: []CellInput{{Command: "make deploy-prod"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(2 * time.Second))
+		pMerged := bsPR
+		pMerged.State = "merged"
+		be.pullHook("closed", pMerged)
+		doneSt := "Done"
+		if _, err := be.s.UpdateIssue(be.ctx, be.admin, iss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.SessionHook(be.ctx, jobAg, []HookEvent{hook("deploybox", "job-deploy", "SessionEnd", func(h *HookEvent) {
+			h.Cwd = jobWT
+		})}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.CheckRequestWatches(be.ctx)
+		if got := be.request(postDeploy.ID); got.State != RequestOpen {
+			t.Fatalf("runnable post-deploy command from runner job worktree auto-closed: state=%s note=%q", got.State, got.Note)
+		}
+	})
+
+	t.Run("6379.3_and_6379.4_and_6379.6_filer_shadowing_chain_fallback_and_server_assessor_bar", func(t *testing.T) {
+		r := newReqEnv(t)
+
+		var assessorAnswer atomic.Value
+		var assessorModel atomic.Value
+		assessorModel.Store("gemini-4-neon")
+		assessorAnswer.Store(`{"approve_withdrawal":true,"reason_solid":true,"safe_to_withdraw":true,"assessment":"Verified obsolete."}`)
+
+		llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			ans := assessorAnswer.Load().(string)
+			mod := assessorModel.Load().(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "chatcmpl-6379",
+				"model": mod,
+				"choices": []map[string]any{{
+					"index":         0,
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": ans},
+				}},
+			})
+		}))
+		t.Cleanup(llmSrv.Close)
+		r.s.LLM = gatewayClient()
+		prov, err := r.s.CreateAIProvider(r.ctx, r.admin, AIProviderInput{
+			Name:    ptr("test-openai"),
+			Kind:    ptr("openai"),
+			BaseURL: ptr(llmSrv.URL),
+			APIKey:  ptr("sk-test"),
+		})
+		if err != nil {
+			t.Fatalf("CreateAIProvider: %v", err)
+		}
+
+		makeSession := func(cliID, agentName, model, effort string, extraModels ...string) *Actor {
+			t.Helper()
+			ag := agentActor(r.ana, agentName)
+			res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", cliID, "SessionStart", func(h *HookEvent) {
+				h.Model = model
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := r.s.nowMS()
+			for i, em := range extraModels {
+				if _, err := r.s.db.W.Exec(`INSERT INTO session_observed(session_id, kind, value, source, at) VALUES (?, 'model', ?, 'transcript', ?)`, res.Session, em, now+int64(i+1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if effort != "" {
+				if _, err := r.s.db.W.Exec(`INSERT INTO session_observed(session_id, kind, value, source, at) VALUES (?, 'effort', ?, 'transcript', ?)`, res.Session, effort, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := *ag
+			a.Session = res.Session
+			return &a
+		}
+
+		// 6379.3: "unknown" or unranked model must NOT shadow claude-fable-5-2 (Tier 4 Apex)
+		// or claude-opus-5-5 (high)!
+		fableWithUnknown := makeSession("fable-unk", "anthropic/claude-code", "unknown", "high", "claude-fable-5-2")
+		opusWithUnranked := makeSession("opus-unr", "anthropic/claude-code", "opencode/muse-spark-1.3", "high", "claude-opus-5-5")
+		neonMed := makeSession("neon-med", "google/antigravity", "gemini-4-neon", "medium")
+		opusHigh := makeSession("opus-hi", "anthropic/claude-code", "claude-opus-5-5", "high")
+
+		// Configure review with an ineligible unranked model (opencode/muse-spark-1.3)
+		// and task_safety with a valid flagship cross-family assessor (gemini-4-neon) -> tests 6379.4!
+		if err := r.s.SetAITask(r.ctx, r.admin, "review", prov.ID, "opencode/muse-spark-1.3", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.s.SetAITask(r.ctx, r.admin, "task_safety", prov.ID, "gemini-4-neon", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		reqFable, _, err := r.s.CreateRequest(r.ctx, fableWithUnknown, RequestInput{Kind: RequestAction, Title: "Fable apex decision"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Tier 3 medium neon MUST be rejected against Tier 4 Fable even though "unknown" was recorded first.
+		if _, err := r.s.WithdrawRequest(r.ctx, neonMed, reqFable.Ref, "Trying to withdraw fable request"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("tier-3 withdrawer bypassed Tier 4 Fable shadowed by unknown: err=%v, want ErrForbidden", err)
+		}
+		// Even Opus-high (Tier 3) MUST be rejected against Tier 4 Fable.
+		if _, err := r.s.WithdrawRequest(r.ctx, opusHigh, reqFable.Ref, "Trying to withdraw fable request"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("tier-3 opus bypassed Tier 4 Fable shadowed by unknown: err=%v, want ErrForbidden", err)
+		}
+
+		reqOpus, _, err := r.s.CreateRequest(r.ctx, opusWithUnranked, RequestInput{Kind: RequestAction, Title: "Opus high decision"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Tier 3 medium neon MUST be rejected against Opus-high even though unranked muse-spark preceded opus-5-5.
+		if _, err := r.s.WithdrawRequest(r.ctx, neonMed, reqOpus.Ref, "Trying to withdraw opus-high with medium effort"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("medium-effort neon bypassed Opus-high shadowed by unranked model: err=%v, want ErrForbidden", err)
+		}
+
+		// 6379.4: With review="opencode/muse-spark-1.3" (ineligible) and task_safety="gemini-4-neon",
+		// Opus-high withdrawing Opus-high's request MUST fall back to task_safety and succeed!
+		gotFallback, err := r.s.WithdrawRequest(r.ctx, opusHigh, reqOpus.Ref, "Superseded by finalized design note WP-ADR172.")
+		if err != nil || gotFallback.State != RequestWithdrawn || gotFallback.Result.WithdrawalAssessor != "gemini-4-neon" {
+			t.Fatalf("6379.4 fallback to task_safety failed: err=%v got=%+v", err, gotFallback)
+		}
+
+		// 6379.6: Server-filed waypoint/ request linked to a Tier 2 (sonnet) session
+		// must reject a Tier 2 assessor (grok-4.7) and require a Flagship+ assessor!
+		sonnetSess := makeSession("wp-sonnet", "anthropic/claude-code", "claude-sonnet-5-5", "medium")
+		wpActor := &Actor{User: r.ana.User, Agent: "waypoint/babysit", Session: sonnetSess.Session}
+		wpReq, _, err := r.s.CreateRequest(r.ctx, wpActor, RequestInput{
+			Kind:      RequestQuestion,
+			Project:   r.p.Key,
+			Title:     "Approve server hold on sonnet session?",
+			Questions: choiceQ(),
+			ToolUseID: "auto:babysit-held:6379:1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Configure BOTH review and task_safety with a Tier 2 non-gateway model (grok-4.7).
+		assessorModel.Store("grok-4.7")
+		if err := r.s.SetAITask(r.ctx, r.admin, "review", prov.ID, "grok-4.7", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.s.SetAITask(r.ctx, r.admin, "task_safety", prov.ID, "grok-4.7", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, opusHigh, wpReq.Ref, "Solid reason to clear server hold"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("6379.6 Tier 2 assessor approved withdrawal of server-filed waypoint/ request: err=%v, want ErrForbidden", err)
+		}
+		// Upgrade task_safety to flagship cross-family assessor -> now succeeds!
+		assessorModel.Store("gemini-4-neon")
+		if err := r.s.SetAITask(r.ctx, r.admin, "task_safety", prov.ID, "gemini-4-neon", nil); err != nil {
+			t.Fatal(err)
+		}
+		if gotWP, err := r.s.WithdrawRequest(r.ctx, opusHigh, wpReq.Ref, "Solid reason to clear server hold"); err != nil || gotWP.State != RequestWithdrawn {
+			t.Fatalf("6379.6 flagship assessor failed to approve server-filed withdrawal: err=%v got=%+v", err, gotWP)
+		}
+	})
+
+	t.Run("6379.5_hidden_project_PR_state_does_not_leak", func(t *testing.T) {
+		r := newReqEnv(t)
+		secretProj := r.project(r.admin, "SecretPR", "kanban")
+		pubProj := r.project(r.admin, "PublicPR", "kanban")
+		if err := r.s.SetMember(r.ctx, r.admin, pubProj.Key, "bob", "editor"); err != nil {
+			t.Fatal(err)
+		}
+		f, ferr := r.s.CreateForge(r.ctx, r.admin, ForgeInput{
+			Kind:    ptr("forgejo"),
+			Name:    ptr("Test Forge 6379.5"),
+			BaseURL: ptr("https://git.example.com"),
+			Token:   ptr("tok"),
+		})
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		forgeID := f.ID
+		now := r.s.nowMS()
+		if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, 'secret/repo', 0, ?, '')`, secretProj.ID, forgeID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at, merged_at)
+			VALUES (?, 'secret/repo', 42, 'Secret PR', 'dev', 'https://git.example.com/secret/repo/pulls/42', 'main', 'feat-42', 'abc', 'merged', ?, ?, ?)`,
+			forgeID, now, now, now+5000); err != nil {
+			t.Fatal(err)
+		}
+
+		// Bob has NO access to SecretPR. Filing "Close PR secret/repo#42" in "me"
+		// or in PublicPR must NOT fail with "already merged" (must not leak existence).
+		bobAg := agentActor(r.bob, "anthropic/claude-code")
+		meReq, _, err := r.s.CreateRequest(r.ctx, bobAg, RequestInput{
+			Kind:  RequestAction,
+			Project: "me",
+			Title: "Close PR secret/repo#42",
+		})
+		if err != nil {
+			t.Fatalf("personal request leaked hidden PR state: %v", err)
+		}
+		pubReq, _, err := r.s.CreateRequest(r.ctx, bobAg, RequestInput{
+			Kind:    RequestAction,
+			Project: pubProj.Key,
+			Title:   "Close PR secret/repo#42",
+		})
+		if err != nil {
+			t.Fatalf("unrelated project request leaked hidden PR state: %v", err)
+		}
+		// Unranked agent on Bob's account must NOT be able to probe secret/repo#42 via moot withdrawal.
+		bobOther := agentActor(r.bob, "google/antigravity")
+		if _, err := r.s.WithdrawRequest(r.ctx, bobOther, meReq.Ref, "probing"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("moot withdrawal leaked hidden PR state on me request: err=%v, want ErrForbidden", err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, bobOther, pubReq.Ref, "probing"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("moot withdrawal leaked hidden PR state on unrelated project: err=%v, want ErrForbidden", err)
+		}
+		// Sweeper must also NOT leak hidden PR state into Bob's requests.
+		r.s.CheckRequestWatches(r.ctx)
+		if got, _ := r.s.GetRequest(r.ctx, r.bob, meReq.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("sweeper leaked hidden PR state on me request: state=%s note=%q", got.State, got.Note)
+		}
+		if got, _ := r.s.GetRequest(r.ctx, r.bob, pubReq.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("sweeper leaked hidden PR state on unrelated project: state=%s note=%q", got.State, got.Note)
+		}
+	})
+
+	t.Run("6379.7_dedup_action_machine_repo_change_cwd_and_snoozed_all_kinds", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		makeSess := func(cliID, machine, repo, cwd string) *Actor {
+			t.Helper()
+			ag := agentActor(r.ana, "anthropic/claude-code")
+			res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook(machine, cliID, "SessionStart", func(h *HookEvent) {
+				h.Repo, h.Cwd = repo, cwd
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := *ag
+			a.Session = res.Session
+			return &a
+		}
+
+		// 1. RequestAction respects machine AND repo.
+		sLegba := makeSess("act-legba", "legba", "acme/app", "/srv/app")
+		sChiron := makeSess("act-chiron", "chiron", "acme/app", "/srv/app")
+		sOtherRepo := makeSess("act-repo", "legba", "acme/other", "/srv/app")
+		act1, new1, err := r.s.CreateRequest(r.ctx, sLegba, RequestInput{Kind: RequestAction, Project: r.p.Key, Title: "Restart nginx", Cells: []CellInput{{Command: "sudo systemctl restart nginx"}}})
+		if err != nil || !new1 {
+			t.Fatalf("act1: new=%v err=%v", new1, err)
+		}
+		act2, new2, err := r.s.CreateRequest(r.ctx, sChiron, RequestInput{Kind: RequestAction, Project: r.p.Key, Title: "Restart nginx", Cells: []CellInput{{Command: "sudo systemctl restart nginx"}}})
+		if err != nil || !new2 || act2.ID == act1.ID {
+			t.Fatalf("action on different machine coalesced: id=%d new=%v err=%v", act2.ID, new2, err)
+		}
+		act3, new3, err := r.s.CreateRequest(r.ctx, sOtherRepo, RequestInput{Kind: RequestAction, Project: r.p.Key, Title: "Restart nginx", Cells: []CellInput{{Command: "sudo systemctl restart nginx"}}})
+		if err != nil || !new3 || act3.ID == act1.ID {
+			t.Fatalf("action on different repo coalesced: id=%d new=%v err=%v", act3.ID, new3, err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, act2.Ref, "dup across machines"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("cross-machine action withdrawn as exact_duplicate: err=%v, want ErrForbidden", err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, act3.Ref, "dup across repos"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("cross-repo action withdrawn as exact_duplicate: err=%v, want ErrForbidden", err)
+		}
+
+		// 2. RequestChange respects worktree cwd on same machine/repo.
+		sWT1 := makeSess("chg-wt1", "chiron", "acme/app", "/srv/app-wt1")
+		sWT2 := makeSess("chg-wt2", "chiron", "acme/app", "/srv/app-wt2")
+		fIn := []RequestFileInput{{Path: "README.md", BaseSHA: udiff.GitBlobSHA("a\n"), Base: "a\n", Content: "b\n"}}
+		cWT1, nWT1, err := r.s.CreateRequest(r.ctx, sWT1, RequestInput{Kind: RequestChange, Project: r.p.Key, Title: "Update README", Message: "Docs", Files: fIn})
+		if err != nil || !nWT1 {
+			t.Fatalf("cWT1: new=%v err=%v", nWT1, err)
+		}
+		cWT2, nWT2, err := r.s.CreateRequest(r.ctx, sWT2, RequestInput{Kind: RequestChange, Project: r.p.Key, Title: "Update README", Message: "Docs", Files: fIn})
+		if err != nil || !nWT2 || cWT2.ID == cWT1.ID {
+			t.Fatalf("change in different worktree cwd coalesced: id=%d new=%v err=%v", cWT2.ID, nWT2, err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, cWT2.Ref, "dup across worktrees"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("different-worktree change withdrawn as exact_duplicate: err=%v, want ErrForbidden", err)
+		}
+
+		// 3. Snoozed requests are excluded from dedup and exact_duplicate on ALL kinds
+		// (command, action, change).
+		until := r.clockNow().Add(2 * time.Hour)
+		cmdS, _, err := r.s.CreateRequest(r.ctx, sLegba, RequestInput{Kind: RequestCommand, Project: r.p.Key, Title: "Run: make check-prod", Cells: []CellInput{{Command: "make check-prod"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.SnoozeRequest(r.ctx, r.ana, cmdS.Ref, &until); err != nil {
+			t.Fatal(err)
+		}
+		cmdVis, newCmdVis, err := r.s.CreateRequest(r.ctx, sLegba, RequestInput{Kind: RequestCommand, Project: r.p.Key, Title: "Run: make check-prod", Cells: []CellInput{{Command: "make check-prod"}}})
+		if err != nil || !newCmdVis || cmdVis.ID == cmdS.ID {
+			t.Fatalf("command coalesced into snoozed row: id=%d new=%v err=%v", cmdVis.ID, newCmdVis, err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, cmdVis.Ref, "only other copy is snoozed"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("visible command withdrawn as duplicate of snoozed copy: err=%v, want ErrForbidden", err)
+		}
+
+		if _, err := r.s.SnoozeRequest(r.ctx, r.ana, act1.Ref, &until); err != nil {
+			t.Fatal(err)
+		}
+		actVis, newActVis, err := r.s.CreateRequest(r.ctx, sLegba, RequestInput{Kind: RequestAction, Project: r.p.Key, Title: "Restart nginx", Cells: []CellInput{{Command: "sudo systemctl restart nginx"}}})
+		if err != nil || !newActVis || actVis.ID == act1.ID {
+			t.Fatalf("action coalesced into snoozed row: id=%d new=%v err=%v", actVis.ID, newActVis, err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, actVis.Ref, "only other copy is snoozed"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("visible action withdrawn as duplicate of snoozed copy: err=%v, want ErrForbidden", err)
+		}
+
+		if _, err := r.s.SnoozeRequest(r.ctx, r.ana, cWT1.Ref, &until); err != nil {
+			t.Fatal(err)
+		}
+		chgVis, newChgVis, err := r.s.CreateRequest(r.ctx, sWT1, RequestInput{Kind: RequestChange, Project: r.p.Key, Title: "Update README", Message: "Docs", Files: fIn})
+		if err != nil || !newChgVis || chgVis.ID == cWT1.ID {
+			t.Fatalf("change coalesced into snoozed row: id=%d new=%v err=%v", chgVis.ID, newChgVis, err)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, chgVis.Ref, "only other copy is snoozed"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("visible change withdrawn as duplicate of snoozed copy: err=%v, want ErrForbidden", err)
+		}
+	})
+
+	t.Run("6379.8_forced_audit_followup_after_decided_at_stays_open", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		seedAuditFinding(t, r.env, r.p.ID, 638, 1, "rejected")
+		// Advance clock so the forced --new request is strictly after decided_at.
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		forced, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
+			Kind:  RequestAction,
+			Title: "Mark audit finding 638.1 fixed instead of rejected",
+			Force: true,
+		})
+		if err != nil {
+			t.Fatalf("forced audit follow-up failed: %v", err)
+		}
+		r.s.CheckRequestWatches(r.ctx)
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, forced.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("forced audit follow-up auto-dismissed by sweep: state=%s note=%q", got.State, got.Note)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, forced.Ref, "already rejected earlier"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("forced audit follow-up withdrawn as moot: err=%v, want ErrForbidden", err)
+		}
+	})
+
+	t.Run("6379.9_compound_and_multicell_ops_commands_not_classified_preship", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		iss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Release cleanup"})
+		compoundCmd := r.ask(RequestInput{
+			Kind:  RequestCommand,
+			Issue: iss.Key,
+			Title: "Finish release cleanup",
+			Cells: []CellInput{{Command: "wp audit mark 511.1 rejected && sudo systemctl restart api"}},
+		})
+		multiCmd := r.ask(RequestInput{
+			Kind:  RequestCommand,
+			Issue: iss.Key,
+			Title: "Finish release cleanup step 2",
+			Cells: []CellInput{{Command: "wp ship"}, {Command: "make deploy-prod"}},
+		})
+		r.setClock(r.clockNow().Add(2 * time.Second))
+		doneSt := "Done"
+		if _, err := r.s.UpdateIssue(r.ctx, r.admin, iss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		r.s.CheckRequestWatches(r.ctx)
+		for _, req := range []*Request{compoundCmd, multiCmd} {
+			if got, _ := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0); got.State != RequestOpen {
+				t.Fatalf("compound/multi-cell ops command %s closed on Done: state=%s note=%q", req.Ref, got.State, got.Note)
+			}
+			if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "issue done"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("compound/multi-cell ops command %s withdrawn as moot: err=%v, want ErrForbidden", req.Ref, err)
+			}
+		}
+	})
+
+	t.Run("6379.10_unqualified_PR_mention_with_empty_defaultRepo_fails_closed", func(t *testing.T) {
+		r := newReqEnv(t)
+		supervisor := agentActor(r.ana, "google/antigravity")
+		f, ferr := r.s.CreateForge(r.ctx, r.admin, ForgeInput{
+			Kind:    ptr("forgejo"),
+			Name:    ptr("Test Forge 6379.5"),
+			BaseURL: ptr("https://git.example.com"),
+			Token:   ptr("tok"),
+		})
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		forgeID := f.ID
+		now := r.s.nowMS()
+		// Attach two repos so defaultRepoForRequestTx returns "" for sessionless requests.
+		for _, repo := range []string{"other/repo", "acme/second"} {
+			if _, err := r.s.db.W.Exec(`INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?, ?, ?, 0, ?, '')`, r.p.ID, forgeID, repo, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, created_at, updated_at, merged_at)
+			VALUES (?, 'other/repo', 99, 'PR 99', 'dev', 'https://git.example.com/other/repo/pulls/99', 'main', 'feat-99', 'abc', 'merged', ?, ?, ?)`,
+			forgeID, now, now, now+5000); err != nil {
+			t.Fatal(err)
+		}
+		// Sessionless agent in multi-repo project (defaultRepo == ""):
+		sessionless := agentActor(r.ana, "anthropic/claude-code")
+		req, _, err := r.s.CreateRequest(r.ctx, sessionless, RequestInput{
+			Kind:    RequestAction,
+			Project: r.p.Key,
+			Title:   "Close PR #15 (superseded by other/repo#99)",
+		})
+		if err != nil {
+			t.Fatalf("multi-PR title with unqualified PR #15 wrongly rejected at filing: %v", err)
+		}
+		r.s.CheckRequestWatches(r.ctx)
+		if got, _ := r.s.GetRequest(r.ctx, r.ana, req.Ref, 0); got.State != RequestOpen {
+			t.Fatalf("multi-PR title with unqualified PR #15 wrongly auto-dismissed: state=%s note=%q", got.State, got.Note)
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, req.Ref, "other/repo#99 merged"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("multi-PR title with unqualified PR #15 wrongly moot-withdrawn: err=%v, want ErrForbidden", err)
+		}
+	})
+
+	t.Run("6379.11_title_issue_autolink_does_not_overwrite_org_or_session_project", func(t *testing.T) {
+		r := newReqEnv(t)
+		org := r.project(r.admin, "OrgParent", "kanban")
+		child := r.project(r.admin, "ChildSub", "kanban")
+		other := r.project(r.admin, "OtherProj", "kanban")
+		for _, p := range []*Project{org, child, other} {
+			if err := r.s.SetMember(r.ctx, r.admin, p.Key, "ana", "editor"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE projects SET parent_id = ? WHERE id = ?`, org.ID, child.ID); err != nil {
+			t.Fatal(err)
+		}
+		childIss := r.issue(r.admin, IssueInput{Project: child.Key, Title: "Child item"})
+		otherIss := r.issue(r.admin, IssueInput{Project: other.Key, Title: "Other item"})
+
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", "child-sess", "SessionStart", nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET project_id = ? WHERE id = ?`, child.ID, res.Session); err != nil {
+			t.Fatal(err)
+		}
+		childSess := *ag
+		childSess.Session = res.Session
+
+		// With Organization: true, projectID lifts to ORG and must NOT be overwritten back to CHILD.
+		orgReq, _, err := r.s.CreateRequest(r.ctx, &childSess, RequestInput{
+			Kind:         RequestAction,
+			Organization: true,
+			Title:        "Update org policy for " + childIss.Key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if orgReq.Project == nil || orgReq.Project.Key != org.Key {
+			t.Fatalf("--org request project overwritten: got %+v, want %q", orgReq.Project, org.Key)
+		}
+		// Without Organization, session in CHILD referencing OTHER-1 must stay in CHILD.
+		childReq, _, err := r.s.CreateRequest(r.ctx, &childSess, RequestInput{
+			Kind:  RequestAction,
+			Title: "Review dependency on " + otherIss.Key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if childReq.Project == nil || childReq.Project.Key != child.Key {
+			t.Fatalf("session-scoped request moved across projects: got %+v, want %q", childReq.Project, child.Key)
+		}
+	})
 }

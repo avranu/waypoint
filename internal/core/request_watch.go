@@ -923,10 +923,11 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 	}
 
 	// 1. Audit findings explicitly targeted by an audit-marking/fixing request
-	// are all settled (fixed/rejected). Skip permission requests (handled by expiry).
+	// are all settled (fixed/rejected) at or after the request was created so
+	// forced --new follow-up requests filed after settlement stay open.
 	if projectID.Valid && kind != RequestPermission {
 		if refs, actionIntent := extractAuditFindingRefs(title, cells); actionIntent && len(refs) > 0 {
-			if decided, _, summary, err := s.auditFindingsDecidedTx(ctx, q, projectID.Int64, refs); err == nil && decided {
+			if decided, maxDecided, summary, err := s.auditFindingsDecidedTx(ctx, q, projectID.Int64, refs); err == nil && decided && maxDecided >= createdAt {
 				return "Closed automatically: " + summary + ", so this request is moot."
 			}
 		}
@@ -991,11 +992,17 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 
 	// 3. Title explicitly names a single PR (code-scoped or pre-ship, not a
 	// post-merge rollout/backport or external ops action/command) that merged
-	// or closed since the request was filed.
+	// or closed since the request was filed. Scope PR visibility to the
+	// request's user so private-project PR state never leaks into closing notes.
 	defRepo := s.defaultRepoForRequestTx(ctx, q, projectID, sessionID)
 	if isCodeScopedOrPreShip(kind, title, cells) {
 		if prRepo, prNum, ok := extractSingleTitlePRRef(title, defRepo); ok {
-			if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
+			var ownerActor *Actor
+			var isAdmin bool
+			if err := q.QueryRowContext(ctx, `SELECT is_admin FROM users WHERE id = ?`, userID).Scan(&isAdmin); err == nil {
+				ownerActor = &Actor{User: &User{ID: userID, IsAdmin: isAdmin}}
+			}
+			if prState, doneAt, found, err := s.lookupSinglePRStateTx(ctx, q, ownerActor, projectID, prRepo, prNum); err == nil && found && doneAt >= createdAt {
 				return fmt.Sprintf("Closed automatically: pull request %s#%d is %s since this was asked, so it is moot.", prRepo, prNum, prState)
 			}
 		}
@@ -1046,9 +1053,11 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 				}
 			}
 		}
-		if inJobWorktree {
-			// Command came from an ended ephemeral runner job: if its branch PR
-			// merged/closed or its linked issue resolved, the job's command is dead.
+		if inJobWorktree && isCodeScopedOrPreShip(kind, title, cells) {
+			// Runnable code-scoped/pre-ship command from an ended ephemeral runner
+			// job: close only if its branch PR merged/closed or its linked issue
+			// resolved at/after the request was filed (leaving runnable post-deploy
+			// / ops commands and --new follow-ups intact).
 			if sess.Repo != "" && sess.Branch != "" {
 				var prRepo, prState string
 				var prNum int
@@ -1057,6 +1066,7 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 					JOIN agent_sessions x ON x.id = r.session_id
 					JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
 					WHERE r.id = ? AND pr.state IN ('merged', 'closed')
+					  AND COALESCE(pr.merged_at, pr.closed_at) >= r.created_at
 					  AND x.branch != pr.base_ref
 					  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
 					  AND pr.outside = 0
@@ -1074,7 +1084,8 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 				var key, stName string
 				if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number, st.name
 					FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-					WHERE i.id = ? AND st.category IN ('done', 'canceled')`, targetIssueID.Int64).Scan(&key, &stName); err == nil {
+					WHERE i.id = ? AND st.category IN ('done', 'canceled')
+					  AND i.resolved_at IS NOT NULL AND i.resolved_at >= ?`, targetIssueID.Int64, createdAt).Scan(&key, &stName); err == nil {
 					return fmt.Sprintf("Closed automatically: ephemeral runner job ended and %s is %s.", key, stName)
 				}
 			}

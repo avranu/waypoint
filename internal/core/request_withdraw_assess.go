@@ -35,6 +35,43 @@ type withdrawGateApproval struct {
 	assessment       string
 }
 
+// strongerFiler reports whether cand should replace cur as the filer's
+// strongest observed model. Unlike audit finder ranking (where an unrecorded
+// audit model implies TierApex unilaterally), session model histories often
+// contain "unknown" or unranked observations alongside a known Opus/Fable
+// model; unrecorded placeholders must never shadow a known model, and a known
+// model beats an unranked model at the same effective tier so version and
+// reasoning effort constraints are preserved.
+func strongerFiler(cand, cur strength.Model) bool {
+	if cand.Known() && cur.Known() {
+		v, _ := strength.Compare(cur, cand)
+		return v == strength.Weaker
+	}
+	if cand.Known() {
+		return cand.Tier() >= cur.EffectiveFinderTier(strength.Model{})
+	}
+	if cur.Known() {
+		if strength.IsUnrecorded(cand.Name) {
+			return false
+		}
+		return cand.EffectiveFinderTier(strength.Model{}) > cur.Tier()
+	}
+	if strength.IsUnrecorded(cand.Name) && !strength.IsUnrecorded(cur.Name) {
+		return false
+	}
+	return cand.EffectiveFinderTier(strength.Model{}) > cur.EffectiveFinderTier(strength.Model{})
+}
+
+// effectiveWithdrawalFiler raises the strength bar to at least Flagship+ for
+// server-filed waypoint/ requests (even when linked to a lower-tier session),
+// while preserving any stronger Flagship-high or Apex session model.
+func effectiveWithdrawalFiler(filer strength.Model, isWaypointFiled bool) strength.Model {
+	if isWaypointFiled && (!filer.Known() || filer.Tier() < strength.TierFlagship) {
+		return strength.Model{}
+	}
+	return filer
+}
+
 // filerStrengthTx resolves the strongest model and reasoning effort recorded
 // for the session that filed r (or from r.Agent when sessionless). Stronger
 // wins on the filer side so a request cannot be downgraded by a weaker
@@ -58,7 +95,7 @@ func filerStrengthTx(ctx context.Context, q queryer, r *Request) (strength.Model
 	}
 	considerModel := func(raw string, atMS int64) {
 		raw = strings.TrimSpace(raw)
-		if raw == "" {
+		if raw == "" || strength.IsUnrecorded(raw) {
 			return
 		}
 		if atMS == 0 {
@@ -68,7 +105,7 @@ func filerStrengthTx(ctx context.Context, q queryer, r *Request) (strength.Model
 		if cand.Effort != "" {
 			considerEffort(cand.Effort)
 		}
-		if !hasModel || strongerFinder(cand, best) {
+		if !hasModel || strongerFiler(cand, best) {
 			best = cand
 			hasModel = true
 		}
@@ -168,7 +205,8 @@ func checkWithdrawerCompetence(withdrawer, filer strength.Model, isWaypointFiled
 		return false, "", fmt.Sprintf("%s is below the trusted tier required to withdraw another agent's request", withdrawer)
 	}
 	lowEffort := withdrawer.Effort == "minimal" || withdrawer.Effort == "low"
-	if isWaypointFiled || !filer.Known() {
+	barFiler := effectiveWithdrawalFiler(filer, isWaypointFiled)
+	if !barFiler.Known() {
 		if withdrawer.Tier() < strength.TierFlagship {
 			return false, "", fmt.Sprintf("withdrawing a server-filed or unrecorded-model request requires a flagship model, not %s", withdrawer)
 		}
@@ -177,25 +215,26 @@ func checkWithdrawerCompetence(withdrawer, filer strength.Model, isWaypointFiled
 		}
 		return true, fmt.Sprintf("at_least: %s (flagship)", withdrawer), ""
 	}
-	v, reason := strength.Compare(withdrawer, filer)
+	v, reason := strength.Compare(withdrawer, barFiler)
 	if v == strength.Weaker {
-		return false, "", fmt.Sprintf("%s is weaker than the asking model %s (%s)", withdrawer, filer, reason)
+		return false, "", fmt.Sprintf("%s is weaker than the asking model %s (%s)", withdrawer, barFiler, reason)
 	}
-	if withdrawer.Tier() == filer.Tier() {
-		if filer.Effort == "" && lowEffort {
-			return false, "", fmt.Sprintf("%s (low reasoning) cannot override same-tier model %s with unrecorded effort", withdrawer, filer)
+	if withdrawer.Tier() == barFiler.Tier() {
+		if barFiler.Effort == "" && lowEffort {
+			return false, "", fmt.Sprintf("%s (low reasoning) cannot override same-tier model %s with unrecorded effort", withdrawer, barFiler)
 		}
-		if withdrawer.Effort == "" && filer.Effort != "" && filer.Effort != "minimal" && filer.Effort != "low" {
-			return false, "", fmt.Sprintf("%s has unrecorded reasoning effort and cannot override same-tier %s", withdrawer, filer)
+		if withdrawer.Effort == "" && barFiler.Effort != "" && barFiler.Effort != "minimal" && barFiler.Effort != "low" {
+			return false, "", fmt.Sprintf("%s has unrecorded reasoning effort and cannot override same-tier %s", withdrawer, barFiler)
 		}
 	}
-	return true, fmt.Sprintf("at_least: %s >= %s", withdrawer, filer), ""
+	return true, fmt.Sprintf("at_least: %s >= %s", withdrawer, barFiler), ""
 }
 
 // crossFamilyWithdrawAssessChain returns a cross-family LLM chain for assessing
 // cross-agent request withdrawals, preferring the configured "review" chain
-// and falling back to "task_safety", always excluding withdrawer's own family.
-func (s *Service) crossFamilyWithdrawAssessChain(ctx context.Context, withdrawerModel string) ([]ChainModel, int64, error) {
+// and falling back to "task_safety", excluding the withdrawer's own family and
+// any non-gateway models that do not meet barFiler's strength bar.
+func (s *Service) crossFamilyWithdrawAssessChain(ctx context.Context, withdrawerModel string, barFiler strength.Model) ([]ChainModel, int64, error) {
 	gwID := s.gatewayID(ctx)
 	for _, task := range []string{"review", "task_safety"} {
 		rawChain, err := s.taskChain(ctx, task)
@@ -211,8 +250,14 @@ func (s *Service) crossFamilyWithdrawAssessChain(ctx context.Context, withdrawer
 			if sameModelFamily(AgentModel{CLI: m.CLI, Model: m.Model}, withdrawerModel) {
 				continue
 			}
-			if !isGateway && strength.IsFreeModel(m.Model) {
-				continue
+			if !isGateway {
+				if strength.IsFreeModel(m.Model) {
+					continue
+				}
+				parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
+				if ok, _ := withdrawassess.AssessorMeetsStrength(parsed, barFiler); !ok {
+					continue
+				}
 			}
 			chain = append(chain, m)
 		}
@@ -228,21 +273,10 @@ func (s *Service) crossFamilyWithdrawAssessChain(ctx context.Context, withdrawer
 // writeclosure). Fails closed when the assessor disagrees, is from the same
 // family, is too weak, or is unavailable.
 func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Request, reason string, withdrawer, filer strength.Model, strengthLabel string) (withdrawassess.Verdict, strength.Model, error) {
-	chain, gwID, err := s.crossFamilyWithdrawAssessChain(ctx, withdrawer.Name)
+	barFiler := effectiveWithdrawalFiler(filer, isServerAgent(r.Agent))
+	filtered, _, err := s.crossFamilyWithdrawAssessChain(ctx, withdrawer.Name, barFiler)
 	if err != nil {
 		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal reason (failed to load assessment chain: %s): %w", kernel.Excerpt(err.Error(), 120), ErrForbidden)
-	}
-	// Filter non-gateway entries that don't meet assessor strength.
-	filtered := make([]ChainModel, 0, len(chain))
-	for _, m := range chain {
-		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
-		if !isGateway {
-			parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
-			if ok, _ := withdrawassess.AssessorMeetsStrength(parsed, filer); !ok {
-				continue
-			}
-		}
-		filtered = append(filtered, m)
 	}
 	if len(filtered) == 0 {
 		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot withdraw %s: no independent cross-family safety/reason assessor is configured (and no server-verified objective mootness predicate holds): %w", r.Code, ErrForbidden)
@@ -303,7 +337,7 @@ func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Re
 	}
 
 	prompt := withdrawassess.BuildPrompt(ac)
-	barName := strength.VerifierBar(filer, strength.Model{}, trustedAuditBar, trustedAuditBar, "gemini-4-neon", arbiterWeakestModelName)
+	barName := strength.VerifierBar(barFiler, strength.Model{}, trustedAuditBar, trustedAuditBar, "gemini-4-neon", arbiterWeakestModelName)
 	callCtx := withGatewayExclude(
 		withGatewayRouting(aiContext(ctx, "request_withdraw_assess"), &gatewayRouting{
 			prefix:  fmt.Sprintf("wp-req-withdraw-%d", r.ID),
@@ -322,7 +356,7 @@ func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Re
 		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s: assessor answered from the withdrawing agent's own model family (%s): %w", r.Code, used.Model, ErrForbidden)
 	}
 	assessorStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
-	if ok, why := withdrawassess.AssessorMeetsStrength(assessorStrength, filer); !ok {
+	if ok, why := withdrawassess.AssessorMeetsStrength(assessorStrength, barFiler); !ok {
 		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s: %s: %w", r.Code, why, ErrForbidden)
 	}
 	verdict := ans.Settle(used.Model)

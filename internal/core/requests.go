@@ -1260,12 +1260,12 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 		}
 	}
 	if !issueID.Valid && in.Issue == "" && !strings.EqualFold(in.Project, "me") && in.Source != requestAuto && in.ToolUseID == "" && in.envRead == nil {
-		if iss, err := s.resolveSingleTitleIssueTx(ctx, t, actor, projectID, in.Project != "", in.Title); err != nil {
+		mustMatchProject := projectID.Valid || in.Organization
+		if iss, err := s.resolveSingleTitleIssueTx(ctx, t, actor, projectID, mustMatchProject, in.Title); err != nil {
 			return 0, false, err
 		} else if iss != nil {
 			issueID = sql.NullInt64{Int64: iss.ID, Valid: true}
-			// Keep project_id consistent with issue_id whenever in.Project was not explicitly overridden.
-			if in.Project == "" || !projectID.Valid {
+			if !projectID.Valid {
 				projectID = sql.NullInt64{Int64: iss.ProjectID, Valid: true}
 			}
 		}
@@ -1318,7 +1318,7 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 		if sess != nil {
 			machine, sessRepo, sessCwd = sess.Machine, sess.Repo, sess.Cwd
 		}
-		if dupID, _, err := s.findOpenDuplicateNonQuestionTx(ctx, t, actor.ID(), projectID, issueID, in.Kind, in.Title, in.Body, pay.Message, machine, sessRepo, sessCwd, cells, pay.Files, 0, false); err != nil {
+		if dupID, _, err := s.findOpenDuplicateNonQuestionTx(ctx, t, actor.ID(), projectID, issueID, in.Kind, in.Title, in.Body, pay.Message, machine, sessRepo, sessCwd, cells, pay.Files, 0, false, at); err != nil {
 			return 0, false, err
 		} else if dupID != 0 {
 			return dupID, false, nil
@@ -2613,13 +2613,13 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, q queryer, actor *Act
 // (and, when session-bound, the exact session) that filed r, an in-process
 // server subsystem withdrawing its own server-filed request (e.g.
 // waypoint/babysit withdrawing a settled park question), or the person
-// themselves acting directly (or from an unrestricted personal agent shell
-// with no agent session).
+// themselves acting directly (not from an agent shell, session, automation, or
+// scoped runner job).
 func isSameRequestAsker(actor *Actor, r *Request) bool {
 	if actor == nil || actor.User == nil || r.userID != actor.ID() {
 		return false
 	}
-	if actor.ActsAsPerson() {
+	if actor.ActsAsPerson() && actor.Scope == nil && actor.RunnerJob == 0 {
 		return true
 	}
 	// Person-filed requests (r.Agent == "") are never withdrawn by agents or agent shells.
@@ -2630,12 +2630,6 @@ func isSameRequestAsker(actor *Actor, r *Request) bool {
 	// have TokenID == 0 and no external agent/session/job/MCP/automation context.
 	if isServerAgent(r.Agent) {
 		return actor.TokenID == 0 && actor.AgentEnv == "" && actor.Session == 0 && !actor.Restricted() && actor.Scope == nil && actor.RunnerJob == 0 && actor.Automation == nil && !actor.MCP && strings.EqualFold(actor.AgentName(), r.Agent)
-	}
-	// Person running `wp request dismiss/withdraw` inside an agent shell with
-	// their own unrestricted token (no agent identity, no agent session, no
-	// scope, job, automation, or MCP) on a regular agent-filed request.
-	if actor.AgentName() == "" && actor.Session == 0 && !actor.Restricted() && actor.Scope == nil && actor.RunnerJob == 0 && actor.Automation == nil && !actor.MCP {
-		return true
 	}
 	// External agent callers must never claim a server agent identity, and
 	// MCP/automation/scoped/job actors cannot bypass via name matching.
@@ -2903,7 +2897,7 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 				if !ok {
 					return fmt.Errorf("cannot withdraw %s: %s: %w", r.Code, why, ErrForbidden)
 				}
-				if okA, whyA := verifyWithdrawalAssessorInvariant(preApproval.assessorModel, preApproval.assessorStrength, withdrawer, filer); !okA {
+				if okA, whyA := verifyWithdrawalAssessorInvariant(preApproval.assessorModel, preApproval.assessorStrength, withdrawer, effectiveWithdrawalFiler(filer, isServerAgent(r.Agent))); !okA {
 					return fmt.Errorf("cannot withdraw %s: %s: %w", r.Code, whyA, ErrForbidden)
 				}
 				preApproval.strengthLabel = strengthLabel
