@@ -2490,7 +2490,7 @@ func looksLikeDomainOrIP(host string) bool {
 		}
 		for i := 0; i < len(lbl); i++ {
 			c := lbl[i]
-			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 				return false
 			}
 		}
@@ -3019,7 +3019,7 @@ func scanBalancedBrace(s string, start int) (inner string, endIdx int, ok bool) 
 	return "", start, false
 }
 
-// scanBacktick scans from start (immediately after an opening `` ` ``) until
+// scanBacktick scans from start (immediately after an opening backtick) until
 // the closing unescaped backtick.
 func scanBacktick(s string, start int, inDoubleQuote bool) (inner string, endIdx int, ok bool) {
 	var b strings.Builder
