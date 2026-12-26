@@ -635,8 +635,9 @@ func (s *Service) settleWaitsFor(ctx context.Context, pr *PullRequest, pol Merge
 	}
 	if pol.ReviewWaitMinutes > 0 {
 		deadline := since.Add(time.Duration(pol.ReviewWaitMinutes) * time.Minute)
+		var missing []string
 		if now.Before(deadline) {
-			missing, err := s.reviewersMissing(ctx, pr, pol, checks, since)
+			missing, err = s.reviewersMissing(ctx, pr, pol, checks, since)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -644,13 +645,16 @@ func (s *Service) settleWaitsFor(ctx context.Context, pr *PullRequest, pol Merge
 				reasons = append(reasons, fmt.Sprintf("waiting for %s on %s until %s", joinAnd(missing), short(pr.HeadSHA), s.clock(deadline)))
 				until(deadline)
 			}
-		} else if forWhom == settleForMerge {
+		}
+		if forWhom == settleForMerge {
 			// External reviewers time out after ReviewWaitMinutes, and babysit
 			// rounds release past ReviewWaitMinutes so CI/conflict fixes aren't
 			// blocked (WP-2841), but an armed merge must not silently lose
 			// Waypoint's own review hold while a review bot_run for this head
-			// is still queued, retrying, or running (WP-2889).
-			activeReasons, activeWake, err := s.activeWaypointReviewWaits(ctx, pr, now)
+			// is still queued, retrying, or running — including before
+			// ReviewWaitMinutes expires when a prior failed run already
+			// satisfied reviewersMissing (WP-2889).
+			activeReasons, activeWake, err := s.activeWaypointReviewWaits(ctx, pr, now, missing)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -704,12 +708,14 @@ func (s *Service) reviewersMissing(ctx context.Context, pr *PullRequest, pol Mer
 	return missing, err
 }
 
-// activeWaypointReviewWaits holds merge readiness past ReviewWaitMinutes when
-// Waypoint's own review automation still has an active (queued, retrying, or
-// running) bot_run for pr.HeadSHA and no completed review for that rule on this
-// head (WP-2889). Runs parked on daily quota reset, orphaned running runs past
-// botRunTimeout, and runs older than botBusyWaitMax do not hold indefinitely.
-func (s *Service) activeWaypointReviewWaits(ctx context.Context, pr *PullRequest, now time.Time) ([]string, *time.Time, error) {
+// activeWaypointReviewWaits holds merge readiness whenever Waypoint's own
+// review automation still has an active (queued, retrying, or running) bot_run
+// for pr.HeadSHA and no completed review for that rule on this head (WP-2889).
+// Rules already listed in alreadyMissing are skipped so their ReviewWaitMinutes
+// hold is not duplicated. Runs parked on daily quota reset, orphaned running
+// runs past botRunTimeout, and runs older than botBusyWaitMax do not hold
+// indefinitely.
+func (s *Service) activeWaypointReviewWaits(ctx context.Context, pr *PullRequest, now time.Time, alreadyMissing []string) ([]string, *time.Time, error) {
 	rules, err := s.reviewRulesFor(ctx, pr)
 	if err != nil || len(rules) == 0 {
 		return nil, nil, err
@@ -724,6 +730,9 @@ func (s *Service) activeWaypointReviewWaits(ctx context.Context, pr *PullRequest
 		}
 	}
 	for _, a := range rules {
+		if slices.Contains(alreadyMissing, "Waypoint's “"+a.Name+"”") {
+			continue
+		}
 		var completed int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ? AND automation_id = ? AND kind = 'review' AND head_sha = ?
 			AND status NOT IN ('queued','running','failed') AND NOT (status = 'cancelled' AND summary LIKE ?)`,

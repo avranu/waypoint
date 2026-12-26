@@ -1506,7 +1506,7 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, rou
 	var chain []ChainModel
 	seen := map[ChainModel]bool{}
 	add := func(cm ChainModel) {
-		if cm.ProviderID == 0 || cm.CLI != "" || cm.Model == "" || cm.Model == jevModel || seen[cm] {
+		if cm.ProviderID == 0 || cm.CLI != "" || cm.Model == "" || cm.Model == jevModel || cm.Paid || seen[cm] {
 			return
 		}
 		if s.aiWait(ctx, cm.ProviderID, cm.Model) != nil {

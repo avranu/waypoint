@@ -855,3 +855,309 @@ func TestRecoveryRequeueSkipsDisabledAutomationAndPreservesForce(t *testing.T) {
 		t.Fatalf("PR #202 re-queued options = %q (Force=%v), want Force=true preserved", rawOpts202, opts202.Force)
 	}
 }
+
+// TestMergeHoldWaitsForRetriedReviewBeforeReviewWaitExpires proves audit #6709.1:
+// when a PR's first review run fails before ReviewWaitMinutes expires and a
+// recovery or retried review run is queued or running on the same head while
+// still before ReviewWaitMinutes, an armed PR must NOT auto-merge unreviewed.
+func TestMergeHoldWaitsForRetriedReviewBeforeReviewWaitExpires(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+	se.policy(MergePolicyInput{AutoMerge: ptr(true), ReviewWaitMinutes: ptr(60), QuietMinutes: ptr(0)})
+	se.sg.setChecks(testPR.HeadSHA, CommitCheck{Name: ciBackendPR, State: CheckSuccess})
+
+	start := se.clockNow()
+	se.pullHook("opened", testPR)
+	se.s.Wait()
+	se.poll()
+
+	// Simulate run #1 failing 20m in (still well before the 60m ReviewWaitMinutes deadline).
+	se.setClock(start.Add(20 * time.Minute))
+	pr := se.pr(5)
+	var run1ID int64
+	if err := se.s.db.R.QueryRow(`SELECT id FROM bot_runs WHERE pr_id = ? AND kind = 'review' ORDER BY id ASC LIMIT 1`, pr.ID).Scan(&run1ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.Exec(`UPDATE bot_runs SET status = 'failed', attempts = ?, error = ?, finished_at = ? WHERE id = ?`,
+		botMaxAttempts, providersDownText+"all models unavailable", se.s.nowMS(), run1ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recovery re-queues run #2 on the same head while still before the 60m deadline.
+	se.s.requeueProviderDownReviews(se.ctx, se.p.ID)
+	se.s.Wait()
+	var queued int
+	if err := se.s.db.R.QueryRow(`SELECT count(*) FROM bot_runs WHERE pr_id = ? AND kind = 'review' AND head_sha = ? AND status = 'queued'`, pr.ID, testPR.HeadSHA).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 1 {
+		t.Fatalf("queued recovery runs = %d, want 1", queued)
+	}
+
+	// Armed merge check while still before ReviewWaitMinutes must hold for queued run #2.
+	se.s.maybeAutoMerge(se.ctx, pr.ID)
+	se.s.CheckArmedMerges(se.ctx)
+	se.s.Wait()
+	if len(se.sg.merged()) != 0 {
+		t.Fatalf("PR merged unreviewed before ReviewWaitMinutes while recovery review was queued: %+v", se.sg.merged())
+	}
+	if r := se.reasons(5); !strings.Contains(r, "(review queued)") {
+		t.Fatalf("reasons before deadline with queued recovery run = %q, want (review queued)", r)
+	}
+
+	// Transition run #2 to running while still before ReviewWaitMinutes: must still hold.
+	if _, err := se.s.db.W.Exec(`UPDATE bot_runs SET status = 'running', started_at = ? WHERE pr_id = ? AND status = 'queued'`, se.s.nowMS(), pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.CheckArmedMerges(se.ctx)
+	se.s.Wait()
+	if len(se.sg.merged()) != 0 {
+		t.Fatalf("PR merged unreviewed before ReviewWaitMinutes while recovery review was running: %+v", se.sg.merged())
+	}
+	if r := se.reasons(5); !strings.Contains(r, "(review running)") {
+		t.Fatalf("reasons before deadline with running recovery run = %q, want (review running)", r)
+	}
+
+	// Return run #2 to queued so drain executes it; once it finishes, auto-merge succeeds.
+	if _, err := se.s.db.W.Exec(`UPDATE bot_runs SET status = 'queued', started_at = NULL WHERE pr_id = ? AND status = 'running'`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := se.drain()
+	if len(done) != 1 || done[0].Status != "done" {
+		t.Fatalf("recovery review drain = %+v, want done", done)
+	}
+	se.s.Wait()
+	if m := se.sg.merged(); len(m) != 1 || m[0].HeadSHA != testPR.HeadSHA {
+		t.Fatalf("merges after recovery review completed = %+v, want 1 merge of %s", m, testPR.HeadSHA)
+	}
+}
+
+// TestRecoveryRequeueRechecksPausedHeadAndSingleRecoveryAtomically proves audit #6709.2:
+// changes that happen between requeueProviderDownReviews' read query and its
+// write transaction (pausing bots on a PR, pushing a new head SHA, or a
+// concurrent recovery run already completing/failing) must prevent enqueuing
+// stale, paused, or duplicate recovery runs.
+func TestRecoveryRequeueRechecksPausedHeadAndSingleRecoveryAtomically(t *testing.T) {
+	pe := newPREnv(t, "forgejo")
+	g := &fakeGateway{answer: oneFinding, noBar: 1000}
+	gw := httptest.NewServer(g)
+	t.Cleanup(gw.Close)
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	pid := pe.s.gatewayID(pe.ctx)
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pid, gatewayReviewRoute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "verify_review", 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	pe.pullHook("opened", ForgePR{Number: 301, Title: "Pause race", Author: "sam", HeadRef: "fix301", HeadSHA: "301301301aa", State: "open"})
+	pe.pullHook("opened", ForgePR{Number: 302, Title: "Push race", Author: "sam", HeadRef: "fix302", HeadSHA: "302302302aa", State: "open"})
+	pe.pullHook("opened", ForgePR{Number: 303, Title: "Concurrent recovery race", Author: "sam", HeadRef: "fix303", HeadSHA: "303303303aa", State: "open"})
+	pe.drainDown()
+
+	pr301, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 301)
+	if err != nil || pr301 == nil {
+		t.Fatalf("prByNumber(301) = %+v %v", pr301, err)
+	}
+	pr302, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 302)
+	if err != nil || pr302 == nil {
+		t.Fatalf("prByNumber(302) = %+v %v", pr302, err)
+	}
+	pr303, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 303)
+	if err != nil || pr303 == nil {
+		t.Fatalf("prByNumber(303) = %+v %v", pr303, err)
+	}
+	var auto303 int64
+	if err := pe.s.db.R.QueryRow(`SELECT automation_id FROM bot_runs WHERE pr_id = ? LIMIT 1`, pr303.ID).Scan(&auto303); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the single SQLite writer connection so requeueProviderDownReviews
+	// completes its s.db.R query (seeing all 3 PRs eligible) and then blocks
+	// waiting to enter its first write transaction.
+	tx, err := pe.s.db.W.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	baseWaits := pe.s.db.W.Stats().WaitCount
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		pe.s.requeueProviderDownReviews(pe.ctx, pe.p.ID)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for pe.s.db.W.Stats().WaitCount == baseWaits {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for requeueProviderDownReviews to reach writer lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Mutate all 3 PRs while requeueProviderDownReviews is poised to enqueue:
+	// 1) pause bots on PR #301
+	if _, err := tx.Exec(`UPDATE pull_requests SET bots_paused = 1 WHERE id = ?`, pr301.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 2) push a new head SHA on PR #302
+	if _, err := tx.Exec(`UPDATE pull_requests SET head_sha = '302302302bb' WHERE id = ?`, pr302.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 3) record a concurrent worker's recovery run on PR #303 that already failed
+	if _, err := tx.Exec(`INSERT INTO bot_runs(project_id, automation_id, pr_id, kind, head_sha, status, reason, created_at, finished_at)
+		VALUES (?, ?, ?, 'review', ?, 'failed', ?, ?, ?)`,
+		pe.p.ID, auto303, pr303.ID, pr303.HeadSHA, recoveryRetryReason, pe.s.nowMS(), pe.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	committed = true
+	<-doneCh
+
+	var count301, count302, count303 int
+	if err := pe.s.db.R.QueryRow(`SELECT count(*) FROM bot_runs WHERE pr_id = ? AND reason = ?`, pr301.ID, recoveryRetryReason).Scan(&count301); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.db.R.QueryRow(`SELECT count(*) FROM bot_runs WHERE pr_id = ? AND reason = ?`, pr302.ID, recoveryRetryReason).Scan(&count302); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.db.R.QueryRow(`SELECT count(*) FROM bot_runs WHERE pr_id = ? AND reason = ?`, pr303.ID, recoveryRetryReason).Scan(&count303); err != nil {
+		t.Fatal(err)
+	}
+	if count301 != 0 {
+		t.Errorf("paused PR #301 recovery runs = %d, want 0", count301)
+	}
+	if count302 != 0 {
+		t.Errorf("moved-head PR #302 recovery runs = %d, want 0", count302)
+	}
+	if count303 != 1 {
+		t.Errorf("concurrent-recovery PR #303 recovery runs = %d, want 1", count303)
+	}
+}
+
+// TestDecideAgainChatFallbackSkipsPaidGatewayModelsWithoutRoutes proves audit #6709.3:
+// when the gateway supports GatewayDecide without GatewayRoutes (and without
+// GatewayRouting), decideAgainChatFallback must skip Paid: true entries from
+// the gateway's task chains instead of invoking paid models.
+func TestDecideAgainChatFallbackSkipsPaidGatewayModelsWithoutRoutes(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	var mu sync.Mutex
+	var requestedModels []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/systemone":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"jev-latest dead","type":"server_error"}}`))
+			return
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			model := fmt.Sprint(body["model"])
+			mu.Lock()
+			requestedModels = append(requestedModels, model)
+			mu.Unlock()
+			if model == "free-broken" {
+				w.Header().Set(servedModelHeader, model)
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"error":{"message":"free primary down","type":"server_error"}}`))
+				return
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"fixes": "complete",
+				"findings": []map[string]any{
+					{"finding": 1, "severity": "minor", "repeat_of": 2},
+				},
+			})
+			w.Header().Set(servedModelHeader, model)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": model,
+				"choices": []map[string]any{{
+					"message": map[string]any{"role": "assistant", "content": string(payload)},
+				}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	gid := e.s.gatewayID(e.ctx)
+	base := srv.URL + "/v1"
+	if _, err := e.s.UpdateAIProvider(e.ctx, e.admin, gid, AIProviderInput{BaseURL: &base}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.LLM = gatewayClient()
+	// Configure review with a failing free primary, a Paid: true Haiku fallback,
+	// and a healthy free fallback: decideAgainChatFallback must skip paid-haiku
+	// and fall through to free-flash.
+	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetAITask(e.ctx, e.admin, "review", gid, "free-broken", []ChainModel{
+		{ProviderID: gid, Model: "paid-haiku", Paid: true},
+		{ProviderID: gid, Model: "free-flash"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r1 := e.review("Merge loses an update", "Intentional legacy behavior")
+	e.mark(r1, "fixed", "rejected")
+	if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+		t.Fatalf("round 1 ship = %+v %v", res, err)
+	}
+
+	e.setClock(e.clockNow().Add(time.Minute))
+	r2 := e.review("Legacy path deliberately preserves old semantics")
+	e.mark(r2, "rejected")
+	res, err := e.ship(e.task.Key, ShipPR)
+	if err != nil || !e.heldForCheck(res) {
+		t.Fatalf("round 2 ship = %+v %v", res, err)
+	}
+	e.stopWith("Waiting for check.")
+	// Strip GatewayRoutes and GatewayRouting so only GatewayDecide remains when
+	// decideAgainChatFallback constructs its gateway fallback chain on round 2.
+	if err := e.s.setGatewayExtensions(e.ctx, []string{GatewayDecide}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	requestedModels = nil
+	mu.Unlock()
+	e.endCheck(e.box, "failed")
+	e.s.Wait()
+	res, err = e.ship(e.task.Key, ShipPR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Pull == nil || res.Held != "" {
+		t.Fatalf("round 2 ship = %+v, want PR opened via free-flash fallback", res)
+	}
+	mu.Lock()
+	got := slices.Clone(requestedModels)
+	mu.Unlock()
+	if len(got) < chatFallbackSamples {
+		t.Fatalf("chat fallback calls = %d (%v), want >= %d", len(got), got, chatFallbackSamples)
+	}
+	freeHits := 0
+	for i, m := range got {
+		if m == "paid-haiku" {
+			t.Fatalf("chat fallback call %d invoked Paid: true model %q (all calls: %v)", i, m, got)
+		}
+		if m == "free-flash" {
+			freeHits++
+		}
+	}
+	if freeHits < chatFallbackSamples {
+		t.Fatalf("free-flash hits = %d (all calls: %v), want >= %d", freeHits, got, chatFallbackSamples)
+	}
+}
