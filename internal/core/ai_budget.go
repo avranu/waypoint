@@ -240,6 +240,15 @@ func (s *Service) resetModelUnavailable(pid int64, model string) {
 	delete(b.unavailCount, modelKey{pid: pid, model: model})
 }
 
+// modelUnavailableStreak returns the consecutive outage/unavailable cooldown
+// streak recorded for (pid, model), 0 when healthy.
+func (s *Service) modelUnavailableStreak(pid int64, model string) int {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.unavailCount[modelKey{pid: pid, model: model}]
+}
+
 // freeBarParkNames returns an isolated askPark names key for a non-safety
 // paid="never" no_model_at_bar wait so it backs off only that free-only caller
 // without parking shared route names (e.g. review,free) for paid-allowed
