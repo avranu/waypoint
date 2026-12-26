@@ -1394,9 +1394,48 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	if opencode.DirectZen(model) {
 		return nil, fmt.Errorf("direct OpenCode Zen model %q is not allowed; route through OpenLLMs (openllms/<model>) instead", model)
 	}
+	if provider, rest, named := strings.Cut(model, "/"); named && strings.TrimSpace(rest) == "" {
+		return nil, fmt.Errorf("invalid opencode model %q: missing model name after %q", model, provider+"/")
+	}
 	openLLMsID, useOpenLLMs := openLLMsModelID(model)
 	if useOpenLLMs {
 		model = openLLMsProviderPrefix + openLLMsID
+	}
+	// Every run turns the Zen provider off (and OpenCode Go unless in.Model
+	// explicitly names opencode-go/<model>), so no default or session-title
+	// call can silently drain Zen or personal paid opencode-go quota. When
+	// OpenLLMs is configured and in.Model is empty, explicitly route through
+	// openllms/free (--model, config "model", and keepKeys=false) (WP-2883).
+	var gateway *openLLMsConfig
+	var routingProxy *openLLMsRoutingProxy
+	if useOpenLLMs || model == "" {
+		cfg, err := resolveOpenLLMsConfig()
+		switch {
+		case err == nil:
+			if !useOpenLLMs {
+				openLLMsID = strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+				useOpenLLMs = true
+				model = opencode.OpenLLMsFree
+			}
+			routing := openLLMsRouting{
+				PrimaryModel: openLLMsID,
+				Weakest:      strings.TrimSpace(in.GatewayWeakest),
+				Paid:         strings.TrimSpace(in.GatewayPaid),
+				Priority:     strings.TrimSpace(in.GatewayPriority),
+				Exclude:      in.GatewayExclude,
+			}
+			if useOpenLLMs && routing.active() {
+				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
+				if perr != nil {
+					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
+				}
+				routingProxy = px
+				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
+			}
+			gateway = &cfg
+		case useOpenLLMs:
+			return nil, fmt.Errorf("openllms model %q: %w", model, err)
+		}
 	}
 	if model != "" {
 		args = append(args, "--model", model)
@@ -1409,6 +1448,10 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	}
 	prompt = askForJSON(prompt, in.JSONSchema)
 	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs, env: map[string]string{}}
+	if routingProxy != nil {
+		d.close = routingProxy.Close
+		d.servedModel = routingProxy.servedModel
+	}
 	switch in.perm() {
 	case "read":
 		if in.NoTools {
@@ -1421,37 +1464,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	case "edit_run":
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"allow","webfetch":"deny"}`
 	}
-	// Every run turns the Zen provider off, whatever the model: with no model
-	// opencode picks its own default, and it may title a session with a small
-	// model of Zen's beside any other provider's.
-	var gateway *openLLMsConfig
-	var routingProxy *openLLMsRoutingProxy
-	if useOpenLLMs || model == "" {
-		cfg, err := resolveOpenLLMsConfig()
-		switch {
-		case err == nil:
-			routing := openLLMsRouting{
-				Weakest:  strings.TrimSpace(in.GatewayWeakest),
-				Paid:     strings.TrimSpace(in.GatewayPaid),
-				Priority: strings.TrimSpace(in.GatewayPriority),
-				Exclude:  in.GatewayExclude,
-			}
-			if useOpenLLMs && routing.active() {
-				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
-				if perr != nil {
-					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
-				}
-				routingProxy = px
-				d.close = px.Close
-				d.servedModel = px.servedModel
-				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
-			}
-			gateway = &cfg
-		case useOpenLLMs:
-			return nil, fmt.Errorf("openllms model %q: %w", model, err)
-		}
-	}
-	cfgJSON, err := opencodeConfigJSON(gateway, openLLMsID)
+	cfgJSON, err := opencodeConfigJSONFor(gateway, openLLMsID, opencode.IsGo(model))
 	if err != nil {
 		if routingProxy != nil {
 			routingProxy.Close()

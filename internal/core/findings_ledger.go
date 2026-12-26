@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
