@@ -1017,30 +1017,34 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 		moving = append(moving, doctorPR{pr: p, b: b, firstStart: msTime(first)})
 	}
 	l.Moving = len(moving)
-	slices.SortStableFunc(moving, func(x, y doctorPR) int {
-		hx, hy := queueHolder(x.pr), queueHolder(y.pr)
-		switch {
-		case hx && !hy:
-			return -1
-		case hy && !hx:
-			return 1
-		case hx && hy:
-			return x.pr.ReadyAt.Compare(*y.pr.ReadyAt)
-		}
-		qx, qy := x.pr.QueuedAt != nil, y.pr.QueuedAt != nil
-		switch {
-		case qx && !qy:
-			return -1
-		case qy && !qx:
-			return 1
-		}
-		if c := stdcmp.Compare(lineKey(x.pr), lineKey(y.pr)); c != 0 {
-			return c
-		}
-		return stdcmp.Compare(x.pr.Number, y.pr.Number)
-	})
 	if len(moving) > 0 {
-		f := moving[0]
+		// Pick the line's front with the canonical merge-line order (lineOrder:
+		// queueHolder -> red-base fixer -> ci-urgent -> armed_at -> number,
+		// WP-2867). Holders and queued PRs precede unqueued moving PRs so an
+		// unqueued PR cannot displace a queued member or claim its fixer slot.
+		var queuedOrHeld, unqueued []*PullRequest
+		byID := make(map[int64]doctorPR, len(moving))
+		for _, m := range moving {
+			byID[m.pr.ID] = m
+			if queueHolder(m.pr) || m.pr.QueuedAt != nil {
+				queuedOrHeld = append(queuedOrHeld, m.pr)
+			} else {
+				unqueued = append(unqueued, m.pr)
+			}
+		}
+		candidates := queuedOrHeld
+		if len(candidates) == 0 {
+			candidates = unqueued
+		}
+		if len(candidates) > 1 {
+			lineSort(candidates, 0)
+			if !queueHolder(candidates[0]) {
+				if _, _, err := s.lineOrder(ctx, candidates, ""); err != nil {
+					return nil, err
+				}
+			}
+		}
+		f := byID[candidates[0].ID]
 		lp := linePR(f.pr, f.b, now)
 		lp.Position = 1
 		lp.Queued = s.queuedRound(ctx, f.b.JobID, now)
