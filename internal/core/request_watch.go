@@ -644,23 +644,26 @@ func (s *Service) recordCheck(ctx context.Context, w *watchRow, ok bool, note st
 	}
 }
 
-// sessionBranchForgeMatchSQL ensures a session-branch PR match stays on the
-// request/session project's forge (or, when no project repo attachment exists,
-// requires that no other forge hosts the same owner/name repo). It is spliced
-// into queries that alias requests as r, agent_sessions as x and
-// pull_requests as pr.
-const sessionBranchForgeMatchSQL = `(
-		EXISTS (
+// requestPRScopeSQL ensures a linked-issue PR match stays within the request's
+// project when project-scoped (preventing private-project PRs from leaking
+// into shared-project request notes/audit logs), and within projects visible to
+// the request's owner (on a single unambiguous forge) for personal me requests.
+// Spliced into queries that alias requests as r and pull_requests as pr.
+const requestPRScopeSQL = `(
+		(r.project_id IS NOT NULL AND EXISTS (
 			SELECT 1 FROM project_repos rr
-			WHERE rr.project_id = COALESCE(r.project_id, x.project_id)
+			WHERE rr.project_id = r.project_id
 			  AND rr.forge_id = pr.forge_id
 			  AND rr.repo = pr.repo COLLATE NOCASE
-		)
+		))
 		OR (
-			NOT EXISTS (
-				SELECT 1 FROM project_repos rr
-				WHERE rr.project_id = COALESCE(r.project_id, x.project_id)
-				  AND rr.repo = pr.repo COLLATE NOCASE
+			r.project_id IS NULL
+			AND EXISTS (
+				SELECT 1 FROM project_repos vr
+				WHERE vr.forge_id = pr.forge_id
+				  AND vr.repo = pr.repo COLLATE NOCASE
+				  AND (EXISTS (SELECT 1 FROM users u WHERE u.id = r.user_id AND u.is_admin = 1)
+				       OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = vr.project_id AND pm.user_id = r.user_id))
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM project_repos orr
@@ -669,6 +672,53 @@ const sessionBranchForgeMatchSQL = `(
 			AND NOT EXISTS (
 				SELECT 1 FROM pull_requests ofp
 				WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id
+			)
+		)
+	)`
+
+// sessionBranchForgeMatchSQL ensures a session-branch PR match stays on the
+// request's project when project-scoped (so private-project PRs never leak
+// into shared-project notes/MootProof/audit logs), and on a forge/project
+// visible to the request's owner for personal me requests. It is spliced into
+// queries that alias requests as r, agent_sessions as x and pull_requests as pr.
+const sessionBranchForgeMatchSQL = `(
+		(r.project_id IS NOT NULL AND EXISTS (
+			SELECT 1 FROM project_repos rr
+			WHERE rr.project_id = r.project_id
+			  AND rr.forge_id = pr.forge_id
+			  AND rr.repo = pr.repo COLLATE NOCASE
+		))
+		OR (
+			r.project_id IS NULL
+			AND EXISTS (
+				SELECT 1 FROM project_repos vr
+				WHERE vr.forge_id = pr.forge_id
+				  AND vr.repo = pr.repo COLLATE NOCASE
+				  AND (EXISTS (SELECT 1 FROM users u WHERE u.id = r.user_id AND u.is_admin = 1)
+				       OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = vr.project_id AND pm.user_id = r.user_id))
+			)
+			AND (
+				(x.project_id IS NOT NULL AND EXISTS (
+					SELECT 1 FROM project_repos rr
+					WHERE rr.project_id = x.project_id
+					  AND rr.forge_id = pr.forge_id
+					  AND rr.repo = pr.repo COLLATE NOCASE
+				))
+				OR (
+					(x.project_id IS NULL OR NOT EXISTS (
+						SELECT 1 FROM project_repos rr
+						WHERE rr.project_id = x.project_id
+						  AND rr.repo = pr.repo COLLATE NOCASE
+					))
+					AND NOT EXISTS (
+						SELECT 1 FROM project_repos orr
+						WHERE orr.repo = pr.repo COLLATE NOCASE AND orr.forge_id != pr.forge_id
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM pull_requests ofp
+						WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id
+					)
+				)
 			)
 		)
 	)`
@@ -688,6 +738,8 @@ const closeStaleMergedPRsSQL = `SELECT id, repo, number FROM (
 		JOIN pull_requests pr ON pr.repo = l.repo COLLATE NOCASE AND pr.number = l.number
 		WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.issue_id IS NOT NULL
 		  AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
+		  AND pr.outside = 0
+		  AND ` + requestPRScopeSQL + `
 		UNION
 		SELECT r.id, pr.repo, pr.number
 		FROM requests r
@@ -758,9 +810,211 @@ func (s *Service) closeStaleRequests(ctx context.Context) int {
 		err := rows.Scan(&id, &key, &status)
 		return id, fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, status), err
 	})
+	n += s.closeStaleSucceededCommands(ctx)
+	n += s.closeStaleMootOpenRequests(ctx)
 	n += s.closeStaleBabysitRequests(ctx)
 	n += s.expireClearedLines(ctx)
 	return n
+}
+
+// closeStaleSucceededCommands closes historical open command requests whose
+// cells all already ran with state='done', exit_code=0, and exact command
+// (WP-2856). Uses RequestDone + stale=true + told=true so old sessions are not
+// woken while recording the command as done.
+func (s *Service) closeStaleSucceededCommands(ctx context.Context) int {
+	total := 0
+	var cursor int64
+	for {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id FROM requests r
+			WHERE r.state = 'open' AND r.kind = 'command' AND r.id > ?
+			  AND EXISTS (SELECT 1 FROM request_cells c WHERE c.request_id = r.id)
+			ORDER BY r.id LIMIT ?`, cursor, staleSweepBatch)
+		if err != nil {
+			s.log.WarnContext(ctx, "find already-succeeded command requests", "err", err)
+			return total
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return total
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return total
+		}
+		for _, id := range ids {
+			cursor = id
+			ok, err := s.allCommandCellsSucceededTx(ctx, s.db.R, id)
+			if err != nil || !ok {
+				continue
+			}
+			var closed bool
+			err = s.write(ctx, SystemActor(), func(t *tx) error {
+				stillOK, err := s.allCommandCellsSucceededTx(ctx, t, id)
+				if err != nil || !stillOK {
+					return err
+				}
+				closed, err = s.finishAutoCloseTx(ctx, t, id, RequestDone, closedByWatch, "Closed automatically: every requested command already ran and exited 0.", true, true)
+				return err
+			})
+			if err != nil {
+				s.log.WarnContext(ctx, "close already-succeeded command request", "request", id, "err", err)
+				continue
+			}
+			if closed {
+				total++
+			}
+		}
+		if len(ids) < staleSweepBatch {
+			return total
+		}
+	}
+}
+
+// closeStaleMootOpenRequests sweeps open manual requests for deterministic
+// mootness conditions not covered by the simple SQL joins above (WP-2856, WP-504):
+//   - explicitly linked issue is superseded by a Done issue or marked duplicate
+//     of a resolved issue since asked
+//   - command filed in an ephemeral runner job worktree after its asking session
+//     ended with an embedded job path or no runnable checkout.
+func (s *Service) closeStaleMootOpenRequests(ctx context.Context) int {
+	total := 0
+	var cursor int64
+	now := s.nowMS()
+	for {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.user_id, r.project_id, r.session_id, r.issue_id, r.kind, r.title, r.agent, r.created_at
+			FROM requests r
+			WHERE r.state = 'open' AND r.tool_use_id = '' AND r.source != 'auto'
+			  AND r.agent != '' AND lower(r.agent) NOT LIKE 'waypoint/%' AND lower(r.agent) NOT LIKE 'automation/%'
+			  AND r.id > ?
+			ORDER BY r.id LIMIT ?`, cursor, staleSweepBatch)
+		if err != nil {
+			s.log.WarnContext(ctx, "scan open requests for moot sweep", "err", err)
+			return total
+		}
+		type row struct {
+			id, userID, createdAt int64
+			projectID, sessionID  sql.NullInt64
+			issueID               sql.NullInt64
+			kind, title, agent    string
+		}
+		var list []row
+		for rows.Next() {
+			var x row
+			if err := rows.Scan(&x.id, &x.userID, &x.projectID, &x.sessionID, &x.issueID, &x.kind, &x.title, &x.agent, &x.createdAt); err != nil {
+				rows.Close()
+				return total
+			}
+			list = append(list, x)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return total
+		}
+		for _, x := range list {
+			cursor = x.id
+			if s.staleMootNote(ctx, s.db.R, x.id, x.userID, x.projectID, x.sessionID, x.issueID, x.kind, x.title, x.agent, x.createdAt, now) == "" {
+				continue
+			}
+			// Re-verify inside the write transaction before closing so an issue
+			// relation removed concurrently never causes a stale-evidence TOCTOU dismissal.
+			var closed bool
+			err := s.write(ctx, SystemActor(), func(t *tx) error {
+				var curUserID, curCreatedAt int64
+				var curProjectID, curSessionID, curIssueID sql.NullInt64
+				var curKind, curTitle, curAgent, curState string
+				if err := t.QueryRowContext(ctx, `SELECT user_id, project_id, session_id, issue_id, kind, title, agent, state, created_at FROM requests WHERE id = ?`, x.id).
+					Scan(&curUserID, &curProjectID, &curSessionID, &curIssueID, &curKind, &curTitle, &curAgent, &curState, &curCreatedAt); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return nil
+					}
+					return err
+				}
+				if curState != RequestOpen || curAgent == "" || isServerAgent(curAgent) {
+					return nil
+				}
+				note := s.staleMootNote(ctx, t, x.id, curUserID, curProjectID, curSessionID, curIssueID, curKind, curTitle, curAgent, curCreatedAt, s.nowMS())
+				if note == "" {
+					return nil
+				}
+				var cerr error
+				closed, cerr = s.closeStaleRequestTx(ctx, t, x.id, note)
+				return cerr
+			})
+			if err != nil {
+				s.log.WarnContext(ctx, "close stale moot request", "request", x.id, "err", err)
+				continue
+			}
+			if closed {
+				total++
+			}
+		}
+		if len(list) < staleSweepBatch {
+			return total
+		}
+	}
+}
+
+func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID int64, projectID, sessionID, issueID sql.NullInt64, kind, title, agent string, createdAt, now int64) string {
+	var isAdmin bool
+	if err := q.QueryRowContext(ctx, `SELECT is_admin FROM users WHERE id = ?`, userID).Scan(&isAdmin); err != nil {
+		return ""
+	}
+	// Scope all issue and relation lookups to the request's owning agent
+	// (Agent != "" => HidesDrafts() == true) so private-project and draft state
+	// never leaks into closing notes or triggers unauthorized auto-dismissal.
+	ownerActor := &Actor{User: &User{ID: userID, IsAdmin: isAdmin}, Agent: agent}
+
+	// 1. Explicitly linked non-draft issue is superseded by a visible Done issue
+	// or marked duplicate of a visible resolved issue since the request was filed.
+	if issueID.Valid {
+		var key string
+		if err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number
+			FROM issues i JOIN projects p ON p.id = i.project_id
+			WHERE i.id = ? AND i.draft = 0`, issueID.Int64).Scan(&key); err == nil {
+			if relKind, relKey, relStatus, found, err := s.lookupIssueSupersededOrDupTx(ctx, q, ownerActor, projectID, issueID.Int64, createdAt, true); err == nil && found {
+				if relKind == "duplicates" {
+					return fmt.Sprintf("Closed automatically: %s duplicates %s (%s), so this request is moot.", key, relKey, relStatus)
+				}
+				return fmt.Sprintf("Closed automatically: %s was superseded by %s (%s), so this request is moot.", key, relKey, relStatus)
+			}
+		}
+	}
+
+	// 2. Ended ephemeral runner job worktree command (WP-504, WP-2856).
+	if kind == RequestCommand {
+		cells, machine, err := loadRequestCellsTx(ctx, q, reqID)
+		if err != nil {
+			return ""
+		}
+		reqStub := &Request{ID: reqID, userID: userID, projectID: projectID, sessionID: sessionID, issueID: issueID, Kind: kind, Title: title}
+		sessEnded, sess, err := s.askingSessionEndedTx(ctx, q, reqStub, now)
+		if err != nil || !sessEnded || sess == nil {
+			return ""
+		}
+		rn := s.runnerOnMachine(ctx, userID, cmp(machine, sess.Machine))
+		var workDirs []string
+		if rn != nil && rn.WorkDir != "" {
+			workDirs = append(workDirs, rn.WorkDir)
+		}
+		for _, c := range cells {
+			if bad := findEmbeddedJobWorktree(c.Command, workDirs...); bad != "" {
+				return fmt.Sprintf("Closed automatically: command targets deleted runner job worktree %s and its asking session has ended.", bad)
+			}
+			dir := cmp(c.Dir, sess.Cwd)
+			if clean, isJob := isJobWorktree(dir, rn); isJob {
+				if _, derr := s.commandDirOn(ctx, userID, rn, dir, sess.Repo); derr != nil {
+					return fmt.Sprintf("Closed automatically: filed in deleted runner job worktree %s with no runnable checkout after the session ended.", clean)
+				}
+			}
+		}
+	}
+
+	return ""
 }
 
 // prStaleNote scans a (request id, repo, number) row into the closing note.
@@ -810,6 +1064,9 @@ func (s *Service) sweepStale(ctx context.Context, what, query string, scan func(
 		}
 		for _, x := range list {
 			cursor = x.id
+			if x.note == "" {
+				continue
+			}
 			if s.closeStaleRequest(ctx, x.id, x.note) {
 				total++
 			}
