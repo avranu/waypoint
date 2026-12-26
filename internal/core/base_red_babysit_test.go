@@ -230,7 +230,7 @@ func TestRoundBaseNothingPushedExcludedFromStallAndMaxAssessors(t *testing.T) {
 // moved to a pending or passing tip, while a non-base rest stays parked
 // (audits 6107.2, 6122.2, WP-2832).
 func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
-	setupParked := func(t *testing.T, round BabysitRound, state string) (*bsEnv, *PullRequest) {
+	setupParked := func(t *testing.T, round BabysitRound, state string, mutate ...func(time.Time, *BabysitRound)) (*bsEnv, *PullRequest) {
 		t.Helper()
 		be := newBabysitEnv(t)
 		be.runnerOnline()
@@ -246,6 +246,9 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 		}
 		be.s.Wait()
 
+		for _, fn := range mutate {
+			fn(be.clockNow(), &round)
+		}
 		round.SHA = pr.HeadSHA
 		round.ParkSHA = pr.HeadSHA
 		b := be.babysit()
@@ -444,12 +447,13 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 			Checks:       []string{"ci / e2e shard 2 (pull_request)"},
 			Parked:       "3 assessor rounds and still more to fix",
 			ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
-			RestedAt:     time.Now().Add(-2 * time.Hour),
-			RestUntil:    time.Now().Add(-time.Hour),
 			Class:        RoundNothingPushed,
 			WorkClass:    RoundBase,
 			Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundBase}},
-		}, BabysitResting)
+		}, BabysitResting, func(now time.Time, r *BabysitRound) {
+			r.RestedAt = now.Add(-2 * time.Hour)
+			r.RestUntil = now.Add(-time.Hour)
+		})
 
 		be.step()
 
@@ -594,12 +598,13 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 			Checks:       []string{"ci / e2e shard 2 (pull_request)"},
 			Parked:       "3 assessor rounds and still more to fix",
 			ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
-			RestedAt:     time.Now(),
-			RestUntil:    time.Now().Add(24 * time.Hour),
 			Class:        RoundNothingPushed,
 			WorkClass:    RoundCIConflict,
 			Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundCIConflict}},
-		}, BabysitResting)
+		}, BabysitResting, func(now time.Time, r *BabysitRound) {
+			r.RestedAt = now
+			r.RestUntil = now.Add(24 * time.Hour)
+		})
 
 		// Advance main to green so only the PR's own non-base check fails.
 		now := be.clockNow().UnixMilli()
