@@ -92,6 +92,7 @@ func (s *Service) refreshStaleChecks(ctx context.Context, prID int64) bool {
 
 func watchingStaleChecks(wait string) bool {
 	return strings.HasPrefix(wait, checksWait) || strings.HasPrefix(wait, checksUnreadWait) ||
+		strings.HasPrefix(wait, baseRedWaitPrefix) ||
 		(strings.HasPrefix(wait, joinLineWait) && strings.HasSuffix(wait, joinLineChecksError))
 }
 
@@ -466,6 +467,9 @@ func unoffered(b *Babysit, late []string) []string {
 // whether the step is done; false leaves it ready as it is.
 func (s *Service) readyCatchUp(ctx context.Context, b *Babysit, pr *PullRequest) bool {
 	if pr.ArmedAt != nil || pr.Outside || pr.State != "open" || (pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo)) {
+		return false
+	}
+	if s.poolSaturated(ctx, pr.ForgeID) {
 		return false
 	}
 	ctx, unlock := s.queueLockCtx(ctx, pr)

@@ -221,6 +221,7 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 		if prevChecked > now {
 			return nil
 		}
+		s.syncBaseBranchRedTx(ctx, t, f.ID, repo, sha, headID, state, checks)
 		for _, c := range checks {
 			if _, err := t.ExecContext(ctx, `INSERT INTO ci_checks(head_id, name, state, url, description, source, job_id, log, updated_at, status_id) VALUES (?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(head_id, name) DO UPDATE SET state = excluded.state, url = excluded.url, description = excluded.description,

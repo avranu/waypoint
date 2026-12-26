@@ -1927,37 +1927,42 @@ afterQueuedJob:
 			s.closeCovered(ctx, b, pr, comments)
 		}
 	}
-	if parkedOn(b, pr.HeadSHA) && !s.settledWhileParked(ctx, b, pr) && !s.restOver(ctx, b, pr) {
-		if r := lastRound(b); resting(r) {
-			// A first failure on the head is ruled out as a flake while it
-			// rests too: no round runs on it meanwhile (WP-1853).
-			// A re-run that passed is filed as the flake it was; the rest
-			// ends by its own rules, not by that.
-			s.flakeProven(ctx, b, pr)
-			if s.restFlakeRerun(ctx, b, pr) {
-				return
-			}
-			s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
-		} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
-			reasonKind := needsperson.ReasonParkedQuestion
-			if len(r.WaitsOn) > 0 {
-				reasonKind = needsperson.ReasonParkedWaitsOnRequest
-			}
-			s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(cmp(r.Question, "what should happen to it?"), 200), reasonKind, needsperson.SiteBabysitParkedRepair)
-		} else if b.NeedsPersonReasonKind == "" {
-			// Backfill legacy post-upgrade parked rows in place without writing
-			// a duplicate babysit_waits transition row (WP-2734, audit 5895.4).
-			reasonKind := needsperson.ReasonParkedQuestion
-			if len(r.WaitsOn) > 0 {
-				reasonKind = needsperson.ReasonParkedWaitsOnRequest
-			}
-			s.backfillNeedsPersonMeta(ctx, b, reasonKind, needsperson.SiteBabysitParkedRepair)
+	if parkedOn(b, pr.HeadSHA) && !s.settledWhileParked(ctx, b, pr) {
+		if s.unparkBaseRed(ctx, b, pr) {
+			return
 		}
-		if pr.QueuedAt != nil {
-			s.leaveQueueWhy(ctx, pr, b.Wait)
-			s.nudgeLine(ctx, pr)
+		if !s.restOver(ctx, b, pr) {
+			if r := lastRound(b); resting(r) {
+				// A first failure on the head is ruled out as a flake while it
+				// rests too: no round runs on it meanwhile (WP-1853).
+				// A re-run that passed is filed as the flake it was; the rest
+				// ends by its own rules, not by that.
+				s.flakeProven(ctx, b, pr)
+				if s.restFlakeRerun(ctx, b, pr) {
+					return
+				}
+				s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
+			} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
+				reasonKind := needsperson.ReasonParkedQuestion
+				if len(r.WaitsOn) > 0 {
+					reasonKind = needsperson.ReasonParkedWaitsOnRequest
+				}
+				s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(cmp(r.Question, "what should happen to it?"), 200), reasonKind, needsperson.SiteBabysitParkedRepair)
+			} else if b.NeedsPersonReasonKind == "" {
+				// Backfill legacy post-upgrade parked rows in place without writing
+				// a duplicate babysit_waits transition row (WP-2734, audit 5895.4).
+				reasonKind := needsperson.ReasonParkedQuestion
+				if len(r.WaitsOn) > 0 {
+					reasonKind = needsperson.ReasonParkedWaitsOnRequest
+				}
+				s.backfillNeedsPersonMeta(ctx, b, reasonKind, needsperson.SiteBabysitParkedRepair)
+			}
+			if pr.QueuedAt != nil {
+				s.leaveQueueWhy(ctx, pr, b.Wait)
+				s.nudgeLine(ctx, pr)
+			}
+			return
 		}
-		return
 	}
 	if pr.HeadSHA == "" {
 		s.setState(ctx, b, pr, BabysitWatching, "its head isn't known yet")
@@ -2055,6 +2060,9 @@ afterQueuedJob:
 			return
 		}
 		if len(findings) == 0 && s.waitForDepAge(ctx, b, pr, failed) {
+			return
+		}
+		if len(findings) == 0 && s.waitForBaseRed(ctx, b, pr, failed, rw.churn) {
 			return
 		}
 		if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
@@ -2587,6 +2595,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	if r := activeHeldRound(b, pr.HeadSHA); forced == nil && r != nil && r.PushSHA != "" && kernel.SameSHA(r.PushSHA, pr.HeadSHA) && s.heldWait(ctx, b, pr, r) {
 		return
 	}
+	if forced == nil && b.early == nil && !conflict && len(comments) == 0 && len(findings) == 0 && !churnHold && s.waitForBaseRed(ctx, b, pr, failed, churn) {
+		return
+	}
 	stuck := false
 	recoveringSession := false
 	recoveredFromRound := 0
@@ -3022,6 +3033,18 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 				return
 			}
 		}
+	}
+	base := cmp(pr.BaseRef, "its base")
+	switch s.syncBranchBeforeRerun(ctx, b, pr, true) {
+	case syncUpdated, syncWaiting:
+		s.setState(ctx, b, pr, BabysitWatching, checksWait+" after merging "+base+" into it")
+		return
+	case syncLanded:
+		s.setState(ctx, b, pr, BabysitWatching, "its work is already on "+base+"; finishing it")
+		return
+	case syncConflict:
+		s.dropLineForConflict(ctx, b, pr)
+		return
 	}
 	cl, ok := s.Forges.(ForgeCIRetry)
 	if !ok || f.token == "" {
@@ -3473,7 +3496,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		cli = assessorCLI
 	}
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
-		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true,
+		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, MergeTarget: true, WorkTimeout: timeout, KeepOnTimeout: true,
 		GatewayWeakest: gatewayWeakest, GatewayPaid: gatewayPaid}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
