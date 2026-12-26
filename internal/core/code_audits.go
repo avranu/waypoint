@@ -159,11 +159,20 @@ func (s *Service) hasOnlineAuditCLI(ctx context.Context, ownerID int64, cli stri
 }
 
 // hasOnlineRunner: one of the owner's runners that is online could take the
-// job in. It is true too when that can't be told: a read that failed is not
-// a reason to pass a model over.
+// job in. It returns false for JobReview inputs naming an unconfined CLI
+// (which no runner can ever take), and stays true when other input checks or
+// the runner lookup can't decide (synthetic probes or transient DB read errors).
 func (s *Service) hasOnlineRunner(ctx context.Context, ownerID int64, kind string, in json.RawMessage) bool {
 	needs, _, _, err := checkRunnerInput(kind, in)
 	if err != nil {
+		if kind == JobReview {
+			var aj struct {
+				CLI string `json:"cli"`
+			}
+			if json.Unmarshal(in, &aj) != nil || !slices.Contains(reviewCLIs, aj.CLI) {
+				return false
+			}
+		}
 		return true
 	}
 	all, err := s.ownerRunners(ctx, ownerID)
@@ -1414,6 +1423,9 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			timeout = gatewayAuditTimeout + in.Helpers.extraTimeout()
 			if a.Weakest != reviewFloorBar || isGatewayRouteModel(m) {
 				in.GatewayWeakest = a.Weakest
+			}
+			if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
+				in.GatewayPaid = "never"
 			}
 			// Always bound how long a gateway audit may wait queued at the
 			// gateway regardless of whether a local fallback model exists: an
@@ -4811,10 +4823,11 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		decidedAgent = actor.CreditAgent()
 	}
 	var verified map[ref]verifiedRejection
+	var unavailable map[ref]unavailableRejection
 	if state == "rejected" && asAgent {
 		var verr error
 		var refused int
-		verified, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
+		verified, unavailable, refused, verr = s.prepareAgentRejections(ctx, actor, refs, note, evidence)
 		if verr != nil {
 			if unknown := (*modelUnknownRefusal)(nil); errors.As(verr, &unknown) {
 				s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refused)
@@ -4838,7 +4851,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		var records map[ref]rejectionRecord
 		if state == "rejected" && asAgent {
 			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified); err != nil {
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs, verified, unavailable); err != nil {
 				refusedFindings = len(allRefs)
 				return err
 			}
@@ -5173,6 +5186,9 @@ func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string)
 	if a.Weakest != "" {
 		weakest = a.Weakest
 		paid = "fallback"
+	}
+	if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
+		paid = "never"
 	}
 	if a.targetFamily != "" {
 		for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
