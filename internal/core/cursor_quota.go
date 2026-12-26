@@ -365,23 +365,6 @@ func (s *Service) cursorTokenEstimatePace(
 		}
 	}
 
-	// A completed Cursor audit with no usable token payload consumed quota we
-	// cannot measure; reporting a low % would be wrong (and could open the
-	// surplus window), so decline to estimate.
-	if unweightedDone > 0 {
-		return PoolPace{
-			Pool:        QuotaPoolCursor,
-			Kind:        PoolPaceUnknown,
-			UsedPct:     0,
-			TargetPct:   round1(targetPct),
-			PeriodStart: periodStart,
-			PeriodEnd:   periodEnd,
-			Source:      PoolPaceSourceTokenEstimate,
-			Reason:      fmt.Sprintf("%d completed Cursor audit(s) this period have no usable token counts", unweightedDone),
-			UsedTokens:  math.Round(usedTokens),
-		}
-	}
-
 	// Never let an un-exhausted token estimate falsely declare Exhausted when
 	// Cursor is still answering (e.g. after a plan upgrade or quieter IDE month).
 	effectiveCap := cal.capacity
@@ -419,6 +402,29 @@ func (s *Service) cursorTokenEstimatePace(
 	pace.UsedTokens = math.Round(usedTokens)
 	pace.CalibratedCapacity = math.Round(cal.capacity)
 	pace.CalibratedCycles = cal.cycles
+
+	// A completed Cursor audit with no usable token payload consumed quota we
+	// cannot measure, so usedTokens is only a lower bound. If that lower bound
+	// already puts the pool ahead of pace, keep PoolPaceAhead (real usage can
+	// only be higher); otherwise decline to estimate so missing token counts
+	// never falsely report Behind or open the EndOfPeriodSurplus window.
+	if unweightedDone > 0 {
+		if pace.Kind == PoolPaceAhead {
+			pace.Reason = fmt.Sprintf("%s (lower bound; %d completed Cursor audit(s) missing token counts)", pace.Reason, unweightedDone)
+			return pace
+		}
+		return PoolPace{
+			Pool:        QuotaPoolCursor,
+			Kind:        PoolPaceUnknown,
+			UsedPct:     0,
+			TargetPct:   round1(targetPct),
+			PeriodStart: periodStart,
+			PeriodEnd:   periodEnd,
+			Source:      PoolPaceSourceTokenEstimate,
+			Reason:      fmt.Sprintf("%d completed Cursor audit(s) this period have no usable token counts", unweightedDone),
+			UsedTokens:  math.Round(usedTokens),
+		}
+	}
 	return pace
 }
 
