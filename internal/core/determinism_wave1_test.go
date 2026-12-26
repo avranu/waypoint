@@ -763,3 +763,59 @@ func TestRunPeriodicFallbackAIUsesNeverPaidGatewayRouting(t *testing.T) {
 		t.Errorf("marshalPeriodicAgentJob(opencode/openllms/*) GatewayPaid = %q, want never", job.GatewayPaid)
 	}
 }
+
+func TestPeriodicFallbackAIFreeOnlyNoModelAtBarIsolatesParkAndAdvancesChain(t *testing.T) {
+	e := newEnv(t)
+	var verifyHits, autoHits atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Model == gatewayVerifyRoute {
+			verifyHits.Add(1)
+			w.Header().Set("Retry-After", "600")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"no free verify model"}}`))
+			return
+		}
+		autoHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"free-fast","choices":[{"message":{"role":"assistant","content":"{\"ok\":true}"}}]}`))
+	}))
+	defer gw.Close()
+
+	e.s.LLM = &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pid := e.s.gatewayID(e.ctx)
+
+	var out map[string]bool
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "verify-1", map[string]any{"type": "object"}, &out); err != nil {
+		t.Fatalf("first periodic_verify: %v", err)
+	}
+	if verifyHits.Load() != 1 || autoHits.Load() != 1 {
+		t.Fatalf("first run hits = (verify=%d, auto=%d), want (1, 1)", verifyHits.Load(), autoHits.Load())
+	}
+	// Shared review-verify,free askPark and normalWaits must remain completely unpoisoned.
+	if w := e.s.askParkedTask(pid, gatewayVerifyRoute+","+gatewayFreeRoute, "", "verify_review"); w != nil {
+		t.Fatalf("periodic_verify free-only no_model_at_bar poisoned shared verify_review askPark: %+v", w)
+	}
+	if e.s.normalWaits(pid) {
+		t.Fatal("periodic_verify free-only no_model_at_bar flipped normalWaits(pid) to true")
+	}
+	// Second periodic_verify during Retry-After must back off verify_review without hammering upstream,
+	// while still falling through to automation cleanly.
+	if _, err := e.s.runPeriodicFallbackAI(e.ctx, "periodic_verify", []string{"verify_review", "automation"}, "sys", "verify-2", map[string]any{"type": "object"}, &out); err != nil {
+		t.Fatalf("second periodic_verify: %v", err)
+	}
+	if verifyHits.Load() != 1 || autoHits.Load() != 2 {
+		t.Fatalf("second run hits = (verify=%d, auto=%d), want (1, 2)", verifyHits.Load(), autoHits.Load())
+	}
+}

@@ -377,17 +377,30 @@ func refusedEscalation(x AuditAttempt) bool {
 // modelGone are an agent CLI's words for a model the plan can't use.
 var modelGone = lazyre.New(`(?i)issue with the selected model|may not exist|not have access|model[_ ]not[_ ]found|model\s+\S+\s+not found|invalid model|unknown model`)
 
+// noModelAtBarText reports whether an agent error says OpenLLMs had no model
+// meeting the job's capability bar.
+func noModelAtBarText(text string) bool {
+	low := strings.ToLower(text)
+	return strings.Contains(low, gatewayNoModelAtBar) || strings.Contains(low, "nothing at the quality bar")
+}
+
 // escalationRefused reports whether an escalated job's failure means the
 // target CLI/model couldn't be had: a usage/rate limit, a missing model from
-// the agent, or Antigravity's runner-side read-only guard rejecting a job
-// whose hooks aren't installed. A runner's own git/checkout failure isn't one,
-// whatever it names.
+// the agent, an OpenLLMs capability-bar refusal on opencode/openllms/*, or
+// Antigravity's runner-side read-only guard rejecting a job whose hooks aren't
+// installed. A runner's own git/checkout failure isn't one, whatever it names.
 func escalationRefused(msg, cli, model string) bool {
 	if cli == assessorCLI && strings.HasPrefix(msg, assessorCLI+" can't run a read-only job here:") {
 		return true
 	}
 	said, ok := agentSaid(msg)
-	return ok && (limitText(said) || modelUnavailable(said, model))
+	if !ok {
+		return false
+	}
+	if limitText(said) || modelUnavailable(said, model) {
+		return true
+	}
+	return cli == "opencode" && opencode.IsOpenLLMs(model) && noModelAtBarText(said)
 }
 
 // escalatedModelMissing reports whether an escalated job's error is its
@@ -790,6 +803,9 @@ func escalationJobMatchesTarget(cli, jobModel, targetModel string) bool {
 	}
 	if cli == claudeCLI {
 		return modelFamily(jobModel) == modelFamily(targetModel)
+	}
+	if opencode.IsOpenLLMsVirtualRoute(jobModel) || opencode.IsOpenLLMsVirtualRoute(targetModel) {
+		return false
 	}
 	jf, tf := modelFamilyOf(jobModel), modelFamilyOf(targetModel)
 	if jf != "" && tf != "" {
