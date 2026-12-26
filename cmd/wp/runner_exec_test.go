@@ -1475,6 +1475,9 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-empty-1","sta
 			t.Fatalf("outcome = %+v, want failed with ended without an answer", o)
 		}
 		res, _ := o.Result.(map[string]any)
+		if res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
 		tok, _ := res["tokens"].(tokenUse)
 		if tok.Input != 200 || tok.Output != 20 || tok.CacheRead != 50 {
 			t.Errorf("tokens = %+v, want preserved usage", tok)
@@ -1556,6 +1559,9 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":140,"cached_inpu
 			t.Fatalf("outcome = %+v, want codex ended without an answer", o)
 		}
 		res, _ := o.Result.(map[string]any)
+		if res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
 		tok, _ := res["tokens"].(tokenUse)
 		if tok.Input != 120 || tok.CacheRead != 20 || tok.Output != 6 {
 			t.Errorf("tokens = %+v, want preserved codex usage (Input=120, CacheRead=20, Output=6)", tok)
@@ -1572,6 +1578,9 @@ printf '%s\n' '{"type":"turn.failed","error":{"message":"weekly usage limit reac
 		if o2.State != "failed" || !strings.Contains(o2.Error, "weekly usage limit reached") {
 			t.Fatalf("outcome = %+v, want CLI/quota failure preserved", o2)
 		}
+		if res2, _ := o2.Result.(map[string]any); res2["empty_output"] == true {
+			t.Errorf("turn.failed error unexpectedly tagged empty_output=true")
+		}
 	})
 
 	t.Run("cursor_whitespace_output_fails_and_preserves_tokens", func(t *testing.T) {
@@ -1587,6 +1596,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":" 
 			t.Fatalf("outcome = %+v, want cursor-agent ended without an answer", o)
 		}
 		res, _ := o.Result.(map[string]any)
+		if res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
 		tok, _ := res["tokens"].(tokenUse)
 		if tok.Input != 113 || tok.Output != 7 || tok.CacheRead != 3 {
 			t.Errorf("tokens = %+v, want preserved cursor usage (Input=113, Output=7, CacheRead=3)", tok)
@@ -1604,6 +1616,41 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":" 
 		})
 		if o.State != "failed" || !strings.Contains(o.Error, "claude ended without an answer") {
 			t.Fatalf("outcome = %+v, want claude ended without an answer", o)
+		}
+		if res, _ := o.Result.(map[string]any); res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
+	})
+
+	t.Run("claude_whitespace_json_string_structured_output_fails_and_falls_back_to_text", func(t *testing.T) {
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+
+		fakeCLI(t, "claude", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"  ","structured_output":" \n\t ","usage":{"input_tokens":80,"output_tokens":3}}'
+`)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "claude", Model: "sonnet", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "claude ended without an answer") {
+			t.Fatalf("whitespace structured_output empty text: outcome = %+v, want failed", o)
+		}
+		if res, _ := o.Result.(map[string]any); res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
+
+		fakeCLI(t, "claude", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"{\"summary\":\"from-claude-text\"}","structured_output":" \n ","usage":{"input_tokens":80,"output_tokens":3}}'
+`)
+		o2 := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "claude", Model: "sonnet", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o2.State != "done" {
+			t.Fatalf("whitespace structured_output text fallback: outcome = %+v, want done", o2)
+		}
+		res2, _ := o2.Result.(map[string]any)
+		if got, _ := res2["structured"].(json.RawMessage); string(got) != `{"summary":"from-claude-text"}` {
+			t.Errorf("structured = %s, want {\"summary\":\"from-claude-text\"}", got)
 		}
 	})
 }

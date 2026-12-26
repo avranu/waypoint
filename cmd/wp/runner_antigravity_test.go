@@ -185,6 +185,10 @@ func TestAntigravityDriverEmptyResultFails(t *testing.T) {
 			name: "whitespace_response_missing_structured",
 			line: `{"event":"result","result":{"conversation_id":"conv-2","status":"SUCCESS","response":"  \n\t ","usage":{"input_tokens":120,"output_tokens":5,"thinking_tokens":10,"cache_read_tokens":40}}}`,
 		},
+		{
+			name: "whitespace_json_string_structured",
+			line: `{"event":"result","result":{"conversation_id":"conv-2b","status":"SUCCESS","response":"","structured_output":" \n\t ","usage":{"input_tokens":120,"output_tokens":5,"thinking_tokens":10,"cache_read_tokens":40}}}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, err := antigravityDriver(agentJob{
@@ -205,6 +209,22 @@ func TestAntigravityDriverEmptyResultFails(t *testing.T) {
 				t.Errorf("tokens = %+v, want preserved usage", tok)
 			}
 		})
+	}
+
+	// Whitespace-only JSON string structured_output must not block text JSON extraction.
+	dFallback, err := antigravityDriver(agentJob{
+		CLI:        "antigravity",
+		Model:      "gemini-4-neon",
+		Permission: "read",
+		JSONSchema: schema,
+	}, "hi", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dFallback.line([]byte(`{"event":"result","result":{"conversation_id":"conv-2c","status":"SUCCESS","response":"{\"summary\":\"from-text\"}","structured_output":" \n ","usage":{"input_tokens":50,"output_tokens":8}}}`), newLogSink())
+	_, structuredFB, _, err := dFallback.finish(nil)
+	if err != nil || string(structuredFB) != `{"summary":"from-text"}` {
+		t.Fatalf("whitespace structured_output text fallback: structured=%s err=%v, want {\"summary\":\"from-text\"}", structuredFB, err)
 	}
 
 	// Empty response text with populated structured_output must still succeed.

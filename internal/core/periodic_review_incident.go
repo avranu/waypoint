@@ -1770,21 +1770,20 @@ func (s *Service) tryFallbackPeriodicVerify(
 
 	now := s.now()
 	chain := s.periodicVerifyChain(ctx, ownerID, rec.ProjectID, cfg, now)
-	// If verification already ran on a quota safety model (because VerifyModel
-	// was temporarily blocked) and that safety model failed, keep the safety
-	// candidates in the chain so we can advance to the next untried model
-	// without looping back to an already-tried model.
+	// Always append alternate runner verifier candidates on fallback (bounded
+	// by maxPeriodicJobAttempts and the tried set): Config has no separate
+	// VerifyFallbackModels list, so without appending periodicQuotaSafetyVerify
+	// here a non-quota failure on VerifyModel (e.g., empty or unparseable
+	// output) would try zero alternate runner models (6536.2).
 	if len(tried) > 0 && attempts < maxPeriodicJobAttempts {
 		inChain := map[string]bool{}
 		for _, m := range chain {
 			inChain[m.Label()] = true
 		}
-		if failedLabel != "" && !inChain[failedLabel] {
-			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
-				if !inChain[sf.Label()] {
-					chain = append(chain, sf)
-					inChain[sf.Label()] = true
-				}
+		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
+			if !inChain[sf.Label()] {
+				chain = append(chain, sf)
+				inChain[sf.Label()] = true
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1253,10 +1254,9 @@ func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
 		case "done":
 			answer, structured := extractStepJobAnswer(job.Result)
 			if _, ok := periodicreview.ParseReviewReport(answer, structured); !ok {
-				trimmedStructured := strings.TrimSpace(string(structured))
 				s.log.WarnContext(ctx, "periodic review runner job returned unparseable structured output",
 					"run", rec.ID, "job", job.ID, "model", rec.Model,
-					"empty", strings.TrimSpace(answer) == "" && (trimmedStructured == "" || trimmedStructured == "null"))
+					"empty", strings.TrimSpace(answer) == "" && isEmptyStructuredJSON(structured))
 				if s.tryFallbackPeriodicModel(ctx, rec, cfg, ownerID) {
 					continue
 				}
@@ -1399,6 +1399,11 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		if origJobID != nil {
 			origID = *origJobID
 		}
+		// Best-effort restore so a concurrent/subsequent poll sees the original
+		// runner model/job. Even if this write fails transiently, rec.Model and
+		// rec.RunnerJobID are restored below and persisted atomically by
+		// finishPrimaryReview / failPeriodicReviewRun under their own
+		// terminal-state SQL guards (6312.3, 6402.2).
 		_ = s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, origModel, origID, false)
 		rec.Model = origModel
 		rec.RunnerJobID = origJobID
@@ -1449,13 +1454,17 @@ func (s *Service) finishPrimaryReview(
 	// outside the run (its Page, the verifier job, notices), so a cancelled run
 	// never produces side effects or overwrites its status.
 	var updated bool
+	var runnerJobID sql.NullInt64
+	if rec.RunnerJobID != nil && *rec.RunnerJobID != 0 {
+		runnerJobID = sql.NullInt64{Int64: *rec.RunnerJobID, Valid: true}
+	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `
 			UPDATE periodic_review_runs
-			SET model = ?, report_json = ?, report_text = ?, findings_count = ?,
+			SET model = ?, runner_job_id = ?, report_json = ?, report_text = ?, findings_count = ?,
 				filed_issues_json = ?, filed_requests_json = ?
 			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
-			rec.Model, string(repBytes), answer, len(rep.Findings),
+			rec.Model, runnerJobID, string(repBytes), answer, len(rep.Findings),
 			string(issuesBytes), string(reqsBytes),
 			rec.ID,
 			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
@@ -1956,10 +1965,9 @@ func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
 		}
 		vAnswer, vStructured := extractStepJobAnswer(job.Result)
 		if _, ok := periodicreview.ParseVerificationReport(vAnswer, vStructured, enabledChecks); !ok {
-			trimmedStructured := strings.TrimSpace(string(vStructured))
 			s.log.WarnContext(ctx, "periodic review verifier job returned unparseable structured output",
 				"run", rec.ID, "job", job.ID,
-				"empty", strings.TrimSpace(vAnswer) == "" && (trimmedStructured == "" || trimmedStructured == "null"))
+				"empty", strings.TrimSpace(vAnswer) == "" && isEmptyStructuredJSON(vStructured))
 			if s.tryFallbackPeriodicVerify(ctx, rec, cfg, ownerID, enabledChecks, job) {
 				continue
 			}
@@ -2126,12 +2134,16 @@ func (s *Service) finalizePeriodicReviewRun(
 func (s *Service) failPeriodicReviewRun(ctx context.Context, rec *periodicRunRecord, ownerID int64, why string) {
 	nowMS := s.nowMS()
 	var updated bool
+	var runnerJobID sql.NullInt64
+	if rec.RunnerJobID != nil && *rec.RunnerJobID != 0 {
+		runnerJobID = sql.NullInt64{Int64: *rec.RunnerJobID, Valid: true}
+	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `
 			UPDATE periodic_review_runs
-			SET status = ?, error = ?, finished_at = ?
+			SET status = ?, model = ?, runner_job_id = ?, error = ?, finished_at = ?
 			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
-			periodicreview.StatusFailed, why, nowMS, rec.ID,
+			periodicreview.StatusFailed, rec.Model, runnerJobID, why, nowMS, rec.ID,
 			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
 		)
 		if err != nil {
@@ -2672,6 +2684,18 @@ func (s *Service) freeGatewayChain(ctx context.Context, tasks ...string) ([]Chai
 		}
 	}
 	return nil, false
+}
+
+func isEmptyStructuredJSON(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || string(b) == "null" {
+		return true
+	}
+	if b[0] == '"' {
+		var s string
+		return json.Unmarshal(b, &s) == nil && strings.TrimSpace(s) == ""
+	}
+	return false
 }
 
 func extractStepJobAnswer(result map[string]any) (string, json.RawMessage) {

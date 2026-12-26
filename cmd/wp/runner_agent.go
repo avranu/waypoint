@@ -424,6 +424,10 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 			msg += " (" + excerpt(stderrTail.String(), 300) + ")"
 		}
 		res := map[string]any{"answer": answer, "tokens": tokens}
+		var ea *emptyAnswerError
+		if errors.As(ferr, &ea) && runErr == nil {
+			res["empty_output"] = true
+		}
 		attachJobTelemetry(res)
 		o := outcome{State: "failed", Error: msg, Result: res}
 		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, answer: answer, tokens: tokens, outcome: &o, reviewerFailed: true}
@@ -432,7 +436,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		}
 		return att
 	}
-	if runErr != nil && answer == "" {
+	if runErr != nil && (answer == "" || (in.JSONSchema != "" && strings.TrimSpace(answer) == "")) {
 		o := failed("%s exited with an error: %v. %s", bin, runErr, excerpt(stderrTail.String(), 300))
 		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, tokens: tokens, outcome: &o, reviewerFailed: true}
 		if allowResumeFallback && !core.PlanLimitText(o.Error+"\n"+stderrTail.String()) {
@@ -440,9 +444,10 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		}
 		return att
 	}
+	structured = normalizeStructuredOutput(structured)
 	if in.JSONSchema != "" && len(structured) == 0 && strings.TrimSpace(answer) == "" {
 		msg := fmt.Sprintf("%s ended without an answer", bin)
-		res := map[string]any{"answer": answer, "tokens": tokens}
+		res := map[string]any{"answer": answer, "tokens": tokens, "empty_output": true}
 		attachJobTelemetry(res)
 		o := outcome{State: "failed", Error: msg, Result: res}
 		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, answer: answer, tokens: tokens, outcome: &o, reviewerFailed: true}

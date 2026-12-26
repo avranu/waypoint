@@ -247,6 +247,36 @@ func jsonAnswer(text string) json.RawMessage {
 	return nil
 }
 
+// normalizeStructuredOutput trims raw structured_output from a CLI result event
+// and clears empty, null, or whitespace-only JSON string payloads so drivers
+// fall back to text JSON extraction and catch empty JSONSchema outputs uniformly.
+func normalizeStructuredOutput(raw json.RawMessage) json.RawMessage {
+	structured := bytes.TrimSpace(raw)
+	if len(structured) == 0 || string(structured) == "null" {
+		return nil
+	}
+	if structured[0] == '"' {
+		var s string
+		if json.Unmarshal(structured, &s) == nil && strings.TrimSpace(s) == "" {
+			return nil
+		}
+	}
+	return structured
+}
+
+// emptyAnswerError marks a clean JSONSchema empty-output failure (distinct from
+// a CLI crash or error event) so runAgentCLI can tag Result["empty_output"]=true
+// for server-side unreadable classification (WP-2840, 6536.1).
+type emptyAnswerError struct {
+	msg string
+}
+
+func (e *emptyAnswerError) Error() string { return e.msg }
+
+func emptyAnswerErr(cli string) error {
+	return &emptyAnswerError{msg: cli + " ended without an answer"}
+}
+
 // hintMax caps one tool call's entry in the job log. The server keeps only the
 // first 1 MB of a job's log, so one huge heredoc or prompt must not crowd out
 // what follows. It is far above any ordinary command (WP-860).
@@ -1181,15 +1211,12 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if res.IsError {
 			return res.Result, nil, t, cliErrf("claude reported an error: %s", excerpt(orStr(res.Result, res.Subtype), 300))
 		}
-		structured := bytes.TrimSpace(res.StructuredOutput)
-		if len(structured) == 0 || string(structured) == "null" || string(structured) == `""` {
-			structured = nil
-		}
+		structured := normalizeStructuredOutput(res.StructuredOutput)
 		if structured == nil && in.JSONSchema != "" {
 			structured = jsonAnswer(res.Result)
 		}
 		if in.JSONSchema != "" && strings.TrimSpace(res.Result) == "" && len(structured) == 0 {
-			return "", nil, t, errors.New("claude ended without an answer")
+			return "", nil, t, emptyAnswerErr("claude")
 		}
 		return res.Result, structured, t, nil
 	}
@@ -1299,6 +1326,9 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return "", nil, tokens, cliErrf("codex reported an error: %s", excerpt(failure, 300))
 		}
 		if emptyAnswer {
+			if in.JSONSchema != "" {
+				return "", nil, tokens, emptyAnswerErr("codex")
+			}
 			return "", nil, tokens, errors.New("codex ended without an answer")
 		}
 		return answer, jsonAnswer(answer), tokens, nil
@@ -1478,6 +1508,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 				if pErr := routingProxy.lastErrorSummary(); pErr != "" {
 					return "", nil, tokenUse{}, cliErrf("opencode reported an error: %s", excerpt(pErr, 300))
 				}
+				if in.JSONSchema != "" {
+					return "", nil, tokenUse{}, emptyAnswerErr("opencode")
+				}
 				return "", nil, tokenUse{}, errors.New("opencode ended without an answer")
 			}
 			return text, jsonAnswer(text), tokenUse{}, nil
@@ -1565,6 +1598,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 			}
 			if pErr := routingProxy.lastErrorSummary(); pErr != "" {
 				return "", nil, tokens, cliErrf("opencode reported an error: %s", excerpt(pErr, 300))
+			}
+			if in.JSONSchema != "" {
+				return "", nil, tokens, emptyAnswerErr("opencode")
 			}
 			return "", nil, tokens, errors.New("opencode ended without an answer")
 		}
@@ -1758,6 +1794,7 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	}
 	args = append(args, "--", prompt)
 	var res cursorEvent
+	var gotResult bool
 	d := &cliDriver{args: args, isStream: true, calls: &callClock{}}
 	feed := callFeed{clock: d.calls}
 	d.line = func(line []byte, out *logSink) {
@@ -1791,11 +1828,15 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			}
 		case "result":
 			res = ev
+			gotResult = true
 		}
 	}
 	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
 		t := tokenUse{Input: res.Usage.Input + res.Usage.CacheWrite, Output: res.Usage.Output, CacheRead: res.Usage.CacheRead}
 		if (res.Result == "" || (in.JSONSchema != "" && strings.TrimSpace(res.Result) == "")) && !res.IsError {
+			if gotResult && in.JSONSchema != "" {
+				return "", nil, t, emptyAnswerErr("cursor-agent")
+			}
 			return "", nil, t, errors.New("cursor-agent ended without an answer")
 		}
 		if res.IsError {
@@ -2020,10 +2061,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if res.Error != "" || (res.Status != "" && !strings.EqualFold(res.Status, "SUCCESS")) {
 			return res.Response, nil, t, cliErrf("antigravity reported an error: %s", excerpt(orStr(res.Error, orStr(res.Response, res.Status)), 300))
 		}
-		structured := bytes.TrimSpace(res.StructuredOutput)
-		if len(structured) == 0 || string(structured) == "null" || string(structured) == `""` {
-			structured = nil
-		}
+		structured := normalizeStructuredOutput(res.StructuredOutput)
 		if structured == nil && in.JSONSchema != "" {
 			structured = jsonAnswer(res.Response)
 			if structured == nil {
@@ -2034,7 +2072,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			}
 		}
 		if in.JSONSchema != "" && strings.TrimSpace(res.Response) == "" && len(structured) == 0 {
-			return "", nil, t, errors.New("antigravity ended without an answer")
+			return "", nil, t, emptyAnswerErr("antigravity")
 		}
 		return res.Response, structured, t, nil
 	}

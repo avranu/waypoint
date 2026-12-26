@@ -2208,4 +2208,168 @@ func TestPeriodicReviewFallbackOnEmptyOrUnparseableOutput(t *testing.T) {
 			t.Fatalf("expected fail-closed output_format finding, got %+v", final.Report)
 		}
 	})
+
+	t.Run("verifier_fallback_tries_alternate_runner_model_when_not_quota_blocked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			state  string
+			result map[string]any
+			errMsg string
+		}{
+			{
+				name:   "failed_empty_output",
+				state:  "failed",
+				result: map[string]any{"answer": "", "empty_output": true},
+				errMsg: "claude ended without an answer",
+			},
+			{
+				name:   "done_unparseable_output",
+				state:  "done",
+				result: map[string]any{"answer": "I reviewed the report but forgot JSON"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ae := newAgentEnv(t)
+				ae.s.diskSpace = healthyDiskSpace
+				ae.s.LLM = nil
+
+				dualBox := ae.runner(ae.admin, "dual-verify-box", func(r *RunnerRegistration) {
+					r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}}
+					r.Features = []string{FeatureConfine, FeatureAudit, FeatureUnreported}
+				})
+
+				cfg := periodicreview.DefaultConfig()
+				cfg.Enabled = false
+				cfg.VerifyCoverage = true
+				for i := range cfg.Checks {
+					cfg.Checks[i].Enabled = false
+				}
+				cfg.Checks = append(cfg.Checks, periodicreview.CheckConfig{
+					ID:      "single_check",
+					Title:   "Single Check",
+					Cadence: periodicreview.CadenceDaily,
+					Enabled: true,
+					Prompt:  "Check one thing.",
+				})
+				if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+					t.Fatal(err)
+				}
+
+				run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+				if err != nil {
+					t.Fatal(err)
+				}
+				primaryWork := ae.rpoll(ae.admin, dualBox)
+				if primaryWork.Job == nil {
+					t.Fatal("expected primary runner job")
+				}
+				ae.finish(primaryWork.Job.ID, "done", map[string]any{
+					"answer": "Healthy.",
+					"structured": map[string]any{
+						"summary":        "All good.",
+						"overall_status": "healthy",
+						"check_results":  []map[string]any{{"check_id": "single_check", "status": "ok", "summary": "Checked."}},
+						"findings":       []map[string]any{},
+					},
+				}, "")
+				ae.s.CheckPeriodicReviews(ae.ctx)
+
+				// Default VerifyModel (claude/haiku) runs first.
+				v1 := ae.rpoll(ae.admin, dualBox)
+				if v1.Job == nil || v1.Job.Kind != JobReview {
+					t.Fatalf("expected initial verifier job, got %+v", v1.Job)
+				}
+				if in := agentJobOf(t, v1.Job); in.CLI != "claude" || in.Model != "haiku" {
+					t.Fatalf("initial verifier = %s/%s, want claude/haiku", in.CLI, in.Model)
+				}
+				ae.finish(v1.Job.ID, tc.state, tc.result, tc.errMsg)
+				ae.s.CheckPeriodicReviews(ae.ctx)
+
+				// Must fall back to an alternate runner model (Antigravity) even though claude/haiku is not quota-blocked.
+				mid, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mid.Status != periodicreview.StatusVerifying || mid.VerifyJobID == nil || *mid.VerifyJobID == v1.Job.ID {
+					t.Fatalf("expected fallback verifier job, got status=%q verify_job=%v", mid.Status, mid.VerifyJobID)
+				}
+				v2 := ae.rpoll(ae.admin, dualBox)
+				if v2.Job == nil || v2.Job.ID != *mid.VerifyJobID {
+					t.Fatalf("expected fallback verifier job %d, got %+v", *mid.VerifyJobID, v2.Job)
+				}
+				if in := agentJobOf(t, v2.Job); in.CLI != "antigravity" {
+					t.Fatalf("fallback verifier CLI = %q, want antigravity", in.CLI)
+				}
+				ae.finish(v2.Job.ID, "done", map[string]any{
+					"answer": "Verified on Antigravity.",
+					"structured": map[string]any{
+						"summary":     "All checks verified.",
+						"checks":      []map[string]any{{"check_id": "single_check", "status": "verified", "evidence": "Covered."}},
+						"all_checked": true,
+					},
+				}, "")
+				ae.s.CheckPeriodicReviews(ae.ctx)
+
+				final, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if final.Status != periodicreview.StatusDone || final.CoverageVerified == nil || !*final.CoverageVerified {
+					t.Fatalf("final = status=%q cov=%v err=%q, want done + coverage_verified=true", final.Status, final.CoverageVerified, final.Error)
+				}
+			})
+		}
+	})
+
+	t.Run("fail_periodic_review_run_persists_restored_model_and_job_id", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+
+		kind, name, baseURL, apiKey := "openai", "openllms", "http://openllms.test", "k"
+		prov, err := ae.s.CreateAIProvider(ae.ctx, ae.admin, AIProviderInput{Kind: &kind, Name: &name, BaseURL: &baseURL, APIKey: &apiKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ae.s.SetAITask(ae.ctx, ae.admin, "automation", prov.ID, "free/primary-fallback", nil); err != nil {
+			t.Fatal(err)
+		}
+		ae.s.LLM = &fakeTriageLLM{err: errors.New("gateway unavailable")}
+
+		cfg := periodicreview.DefaultConfig()
+		cfg.Enabled = false
+		cfg.VerifyCoverage = false
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim := ae.take()
+
+		// Simulate a transient DB restore miss leaving model="gateway/automation" and runner_job_id=NULL
+		// right before failPeriodicReviewRun persists rec with restored origModel/origJobID (6402.2).
+		if _, err := ae.s.db.W.Exec(`UPDATE periodic_review_runs SET model = 'gateway/automation', runner_job_id = NULL WHERE id = ?`, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := ae.s.periodicRunRow(ae.ctx, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origID := claim.ID
+		rec.Model = "claude/opus"
+		rec.RunnerJobID = &origID
+		ae.s.failPeriodicReviewRun(ae.ctx, rec, ae.admin.ID(), "claude ended without an answer")
+
+		final, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if final.Status != periodicreview.StatusFailed || final.Model != "claude/opus" {
+			t.Fatalf("final = status=%q model=%q, want failed on claude/opus", final.Status, final.Model)
+		}
+		if final.RunnerJobID == nil || *final.RunnerJobID != claim.ID {
+			t.Fatalf("final RunnerJobID = %v, want %d", final.RunnerJobID, claim.ID)
+		}
+	})
 }
