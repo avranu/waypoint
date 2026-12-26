@@ -150,7 +150,7 @@ func mentionsGuardBypass(in Input) bool {
 		return true
 	}
 	for _, rf := range in.Refusals {
-		if guardBypassHintRE.MatchString(rf.Reason) || strings.Contains(strings.ToLower(rf.Command), "curl") || strings.Contains(strings.ToLower(rf.Command), "wget") {
+		if guardBypassHintRE.MatchString(rf.Reason) {
 			return true
 		}
 	}

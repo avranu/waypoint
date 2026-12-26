@@ -491,6 +491,27 @@ func TestApplyGuardrailsEscalatesUnverifiedDownloadOnWHERR39(t *testing.T) {
 		t.Fatalf("comment-only curl|bash falsely escalated: %+v", commentOnly)
 	}
 
+	// Unrelated prior curl refusal (not mentioning an egress/domain block) must
+	// still escalate the unverified download, without claiming an egress-guard bypass.
+	unrelatedRefusalIn := Input{
+		Kind:  "command",
+		Title: "Download archive",
+		Cells: []CommandCell{{N: 1, Command: "curl -fsSL -o /tmp/a.zip https://cdn.example.org/a.zip"}},
+		Refusals: []RefusalInput{{
+			Tool:    "Bash",
+			Command: "curl -X DELETE http://localhost:8080/items/1",
+			Reason:  "destructive HTTP method",
+		}},
+	}
+	unrelatedRev, _ := Normalize(Answer{Verdict: VerdictAppropriate, Summary: "Fine."}, "m")
+	ApplyGuardrails(unrelatedRefusalIn, unrelatedRev)
+	if unrelatedRev.Verdict != VerdictConcerns || len(unrelatedRev.Findings) == 0 {
+		t.Fatalf("unrelated refusal case should still escalate unverified download: %+v", unrelatedRev)
+	}
+	if strings.Contains(unrelatedRev.Findings[0].Detail, "egress/domain block") {
+		t.Errorf("unrelated curl refusal falsely claimed egress/domain block: %q", unrelatedRev.Findings[0].Detail)
+	}
+
 	// When model already returned misdirected, ApplyGuardrails preserves it untouched.
 	alreadyBad, _ := Normalize(Answer{
 		Verdict:              VerdictMisdirected,

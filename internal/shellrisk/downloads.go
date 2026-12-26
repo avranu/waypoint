@@ -244,38 +244,59 @@ func inspectDepth(raw string, depth int) []Finding {
 }
 
 func isDownloadVerified(d downloadRecord, verifications []verifyRecord) bool {
-	for _, v := range verifications {
-		if len(v.targets) > 0 {
-			if v.stmtIdx < d.stmtIdx {
+	if len(d.targets) == 0 {
+		for _, v := range verifications {
+			if len(v.targets) == 0 && v.stmtIdx > d.stmtIdx {
+				return true
+			}
+		}
+		return false
+	}
+	// Every target written by d must be covered by a verification step that
+	// runs strictly AFTER d (never in the same concurrent pipeline).
+	for _, dt := range d.targets {
+		covered := false
+		for _, v := range verifications {
+			if v.stmtIdx <= d.stmtIdx {
 				continue
 			}
-			if targetsOverlap(d.targets, v.targets) {
-				return true
+			if len(v.targets) == 0 {
+				covered = true
+				break
 			}
-			continue
+			for _, vt := range v.targets {
+				if targetMatches(dt, vt) {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				break
+			}
 		}
-		// Manifest verification (e.g. `sha256sum -c SHA256SUMS` or `gpg --verify sig`):
-		// only covers downloads that occurred strictly before the verification step.
-		if v.stmtIdx > d.stmtIdx {
-			return true
+		if !covered {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
-func targetsOverlap(dlTargets, verTargets []string) bool {
-	for _, dt := range dlTargets {
-		dClean := normalizeTargetPath(dt)
-		dBase := path.Base(dClean)
-		for _, vt := range verTargets {
-			vClean := normalizeTargetPath(vt)
-			vBase := path.Base(vClean)
-			if dClean == vClean || (dBase != "" && dBase != "." && dBase != "/" && dBase == vBase) {
-				return true
-			}
-		}
+func targetMatches(dlTarget, verTarget string) bool {
+	dClean := normalizeTargetPath(dlTarget)
+	vClean := normalizeTargetPath(verTarget)
+	if dClean == vClean {
+		return true
 	}
-	return false
+	// Only match by basename when at least one side is a bare filename (e.g.
+	// `-o /tmp/a.zip` verified via `cd /tmp && echo "<hex>  a.zip" | sha256sum -c -`).
+	// Distinct paths with directories (e.g. /tmp/evil/app.tar.gz vs /tmp/trusted/app.tar.gz)
+	// must NEVER match solely by basename.
+	if strings.Contains(dClean, "/") && strings.Contains(vClean, "/") {
+		return false
+	}
+	dBase := path.Base(dClean)
+	vBase := path.Base(vClean)
+	return dBase != "" && dBase != "." && dBase != "/" && dBase == vBase
 }
 
 func normalizeTargetPath(p string) string {
@@ -333,14 +354,23 @@ func detectVerification(stmtIdx int, pl pipeline) (verifyRecord, bool) {
 			}
 			if isCheck {
 				// If reading from stdin (`echo "<hex>  file" | sha256sum -c -`),
-				// extract the exact filenames verified from upstream echo/printf stages.
+				// extract the exact filenames verified from upstream echo/printf
+				// stages. Never fall through to a wildcard manifest check for
+				// self-check tautologies (`sha256sum f | sha256sum -c -`),
+				// unpinned variable digests, or remote manifests (`curl ... | sha256sum -c -`).
 				readsStdin := len(positional) == 0 || slices.Contains(positional, "-")
-				if readsStdin && idx > 0 {
-					if targets := extractEchoDigestTargets(pl.stages[:idx]); len(targets) > 0 {
-						return verifyRecord{stmtIdx: stmtIdx, targets: targets}, true
+				if readsStdin {
+					if idx > 0 {
+						if targets := extractEchoDigestTargets(pl.stages[:idx]); len(targets) > 0 {
+							return verifyRecord{stmtIdx: stmtIdx, targets: targets}, true
+						}
+						if upstreamReadsLocalManifest(pl.stages[:idx]) {
+							return verifyRecord{stmtIdx: stmtIdx}, true
+						}
 					}
+					continue
 				}
-				// Otherwise it's a manifest check (e.g. `sha256sum -c SHA256SUMS`).
+				// Explicit local manifest file (e.g. `sha256sum -c SHA256SUMS`).
 				return verifyRecord{stmtIdx: stmtIdx}, true
 			}
 			hashFiles = append(hashFiles, positional...)
@@ -679,6 +709,7 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 					if !isDiskOutputPath(args[i]) {
 						stdoutOnly = true
 					} else {
+						stdoutOnly = false
 						res.outPaths = append(res.outPaths, args[i])
 					}
 				}
@@ -687,6 +718,7 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 				if !isDiskOutputPath(target) {
 					stdoutOnly = true
 				} else {
+					stdoutOnly = false
 					res.outPaths = append(res.outPaths, target)
 				}
 			case tok == "--header" || tok == "--user-agent" || tok == "--directory-prefix" ||
@@ -712,6 +744,7 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 					if !isDiskOutputPath(target) {
 						stdoutOnly = true
 					} else {
+						stdoutOnly = false
 						res.outPaths = append(res.outPaths, target)
 					}
 					break
@@ -1083,10 +1116,24 @@ func extractShellCScript(args []string) string {
 		if tok == "--" {
 			return ""
 		}
-		if !strings.HasPrefix(tok, "-") || tok == "-" {
+		if (!strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "+")) || tok == "-" || tok == "+" {
 			return ""
 		}
-		if tok == "-c" || (!strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'c')) {
+		if strings.HasPrefix(tok, "--") {
+			if tok == "--rcfile" || tok == "--init-file" {
+				i++
+			}
+			continue
+		}
+		// Short option cluster (e.g. `-euo pipefail -c ...`, `-o errexit -c ...`, `+o ...`).
+		flags := tok[1:]
+		hasO := strings.ContainsRune(flags, 'o')
+		hasC := strings.HasPrefix(tok, "-") && strings.ContainsRune(flags, 'c')
+		if hasO {
+			// Skip the option name argument belonging to -o/+o (e.g. `pipefail`, `errexit`).
+			i++
+		}
+		if hasC {
 			if i+1 < len(args) {
 				return args[i+1]
 			}
@@ -1094,6 +1141,39 @@ func extractShellCScript(args []string) string {
 		}
 	}
 	return ""
+}
+
+// upstreamReadsLocalManifest reports whether an upstream pipeline stage reads
+// a local checksum manifest file (e.g. `cat SHA256SUMS | sha256sum -c -`),
+// explicitly rejecting downloaders, hash generators, and echo/printf.
+func upstreamReadsLocalManifest(upstream []stage) bool {
+	if len(upstream) == 0 {
+		return false
+	}
+	// If any upstream stage is a downloader or hash generator, this is either
+	// a remote manifest or a self-check tautology, NOT a verified local manifest.
+	hasLocalReader := false
+	for _, st := range upstream {
+		args, _ := splitArgsAndRedirs(st.tokens)
+		args = unwrapCommand(args)
+		if len(args) == 0 {
+			continue
+		}
+		prog := strings.ToLower(path.Base(args[0]))
+		if hashProgs[prog] || prog == "curl" || prog == "wget" || prog == "aria2c" || prog == "fetch" || prog == "iwr" || prog == "invoke-webrequest" {
+			return false
+		}
+		switch prog {
+		case "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "awk", "sed", "tr":
+			for _, a := range args[1:] {
+				if !strings.HasPrefix(a, "-") && a != "" {
+					hasLocalReader = true
+					break
+				}
+			}
+		}
+	}
+	return hasLocalReader
 }
 
 // parsePipelines performs quote-aware, continuation-aware, comment-stripping
