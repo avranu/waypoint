@@ -1155,6 +1155,91 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 // Every harness runs it: the meter prices what it can read of the transcript
 // (Claude Code's and Antigravity's), and the quota guard's hold and hours
 // rules and the .live file for its pulse need no prices.
+// burnHookTarget resolves the root transcript path and burnFile list for a live
+// PostToolUse hook. On Antigravity subagent tool calls, hook_dispatch.go rewrites
+// in.SessionID to the root conversation and sets in.AgentID to the subagent ID
+// while leaving in.TranscriptPath pointing to the subagent's own transcript;
+// passing that path as burnFiles("main") would overwrite Agents["main"] and
+// Offsets["main"] in burn/<root>.json and double-count the subagent.
+func burnHookTarget(in *hookEventInput, savedPath string) (logicalMain string, files []burnFile) {
+	if brainDir, convID, ok := antigravityConvOfPath(in.TranscriptPath); ok && in.SessionID != "" {
+		if convID == in.SessionID || (strings.HasPrefix(in.SessionID, "agy-") && convID == strings.TrimPrefix(in.SessionID, "agy-")) {
+			return logicalTranscript(in.TranscriptPath), burnFiles(in.TranscriptPath)
+		}
+		candidates := []string{in.SessionID}
+		if trimmed, hasPrefix := strings.CutPrefix(in.SessionID, "agy-"); hasPrefix && trimmed != "" {
+			candidates = append(candidates, trimmed)
+		}
+		rootPath := ""
+		var fallback string
+		for _, cand := range candidates {
+			if !reSafeID.MatchString(cand) || cand == "." || cand == ".." {
+				continue
+			}
+			logsDir := filepath.Join(brainDir, cand, ".system_generated", "logs")
+			for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+				p := filepath.Join(logsDir, name)
+				if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- cand validated by reSafeID
+					if fi.Size() > 0 {
+						rootPath = p
+						break
+					}
+					if fallback == "" {
+						fallback = p
+					}
+				}
+			}
+			if rootPath != "" {
+				break
+			}
+		}
+		if rootPath == "" {
+			rootPath = fallback
+		}
+		if rootPath == "" && savedPath != "" {
+			if _, savedID, ok := antigravityConvOfPath(savedPath); ok {
+				for _, cand := range candidates {
+					if savedID == cand {
+						rootPath = savedPath
+						break
+					}
+				}
+			}
+		}
+		subID := cmpStr(in.AgentID, convID)
+		if rootPath != "" {
+			files = burnFiles(rootPath)
+			seen := make(map[string]bool, len(files))
+			for _, f := range files {
+				seen[f.id] = true
+			}
+			if !seen[subID] {
+				files = append(files, burnFile{path: in.TranscriptPath, id: subID, kind: "subagent", depth: 1})
+				seen[subID] = true
+			}
+			for _, sf := range antigravitySubagentFiles(in.TranscriptPath) {
+				if !seen[sf.id] {
+					files = append(files, sf)
+					seen[sf.id] = true
+				}
+			}
+			return logicalTranscript(rootPath), files
+		}
+		// Root transcript does not exist on disk yet: count the subagent under
+		// its own agent ID (never "main") and leave st.TranscriptPath untouched.
+		files = []burnFile{{path: in.TranscriptPath, id: subID, kind: "subagent", depth: 1}}
+		seen := map[string]bool{subID: true}
+		for _, sf := range antigravitySubagentFiles(in.TranscriptPath) {
+			if !seen[sf.id] {
+				files = append(files, sf)
+				seen[sf.id] = true
+			}
+		}
+		return "", files
+	}
+	return logicalTranscript(in.TranscriptPath), burnFiles(in.TranscriptPath)
+}
+
 func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 	quiet := os.Getenv("WAYPOINT_NO_BURN") != ""
 	if in.SessionID == "" {
@@ -1169,15 +1254,14 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 		return "", ""
 	}
 	prices := c.loadBurnPrices(false)
-	logicalPath := logicalTranscript(in.TranscriptPath)
 	c.withBurnState(in.SessionID, func(st *burnState) bool {
+		logicalPath, files := burnHookTarget(in, st.TranscriptPath)
 		pathChanged := false
-		if st.TranscriptPath != logicalPath {
+		if logicalPath != "" && st.TranscriptPath != logicalPath {
 			st.TranscriptPath = logicalPath
 			pathChanged = true
 		}
 		schedChanged := guardNoteScheduledTool(in, st, burnNow())
-		files := burnFiles(in.TranscriptPath)
 		st.Tree.bounded, st.Tree.budget = true, burnHookBudget
 		changed := st.Tree.update(files, prices)
 		st.Tree.bounded = false

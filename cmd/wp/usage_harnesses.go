@@ -1291,7 +1291,6 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 							if pl.Name != "" && pl.Name != "write_stdin" {
 								tc := normalizeCodexToolCall(pl.CallID, pl.Name, cmpStr(pl.Arguments, pl.Input))
 								pendingTools = append(pendingTools, tc)
-								lastTool = tc.Name
 							}
 						case "function_call_output", "custom_tool_call_output":
 							if pl.CallID != "" {
@@ -1358,9 +1357,15 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 								hasPrevTotal = true
 								if hc, ok := buildCodexCall(f, sessID, cwd, prompt, model, ts, lineNo, u, trig, lastTool, pendingTools); ok {
 									emittedCalls = append(emittedCalls, hc)
+									if len(pendingTools) > 0 {
+										lastTool = pendingTools[len(pendingTools)-1].Name
+										trig = ""
+									} else {
+										lastTool = ""
+										trig = "continuation"
+									}
+									pendingTools = nil
 								}
-								pendingTools = nil
-								trig = ""
 							} else if pl.Info.LastTokenUsage != nil && !pl.Info.LastTokenUsage.empty() {
 								u := *pl.Info.LastTokenUsage
 								// Advance running baseline so a later total-only event computes the delta cleanly.
@@ -1372,9 +1377,15 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 								hasPrevTotal = true
 								if hc, ok := buildCodexCall(f, sessID, cwd, prompt, model, ts, lineNo, u, trig, lastTool, pendingTools); ok {
 									emittedCalls = append(emittedCalls, hc)
+									if len(pendingTools) > 0 {
+										lastTool = pendingTools[len(pendingTools)-1].Name
+										trig = ""
+									} else {
+										lastTool = ""
+										trig = "continuation"
+									}
+									pendingTools = nil
 								}
-								pendingTools = nil
-								trig = ""
 							}
 						}
 					}
@@ -2203,27 +2214,25 @@ func parseOpenCodeDB(dbPath, onlySession string, sinceMS int64, emit func(harnes
 				}
 				lastTool = ""
 			case "assistant":
-				if errText := ocErrorText(md.Error); errText != "" && md.Tokens == nil {
-					emit(harnessCall{
-						Session: rootID, AgentID: agentID, Kind: kind, Desc: s.title, Depth: depth, Main: isMain,
-						Harness: "opencode", File: fileRef, Cwd: s.dir, TS: ts, Error: errText,
-					})
-					trig = ""
-					lastTool = ""
-					continue
+				errText := ocErrorText(md.Error)
+				var inTok, outTok, crTok, cwTok int64
+				if md.Tokens != nil {
+					inTok = max(md.Tokens.Input, 0)
+					// Verified against live opencode.db: session_v2.tokens_output excludes
+					// tokens_reasoning (e.g. output=94, reasoning=2744 on a single turn).
+					outTok = max(md.Tokens.Output, 0) + max(md.Tokens.Reasoning, 0)
+					crTok = max(md.Tokens.Cache.Read, 0)
+					cwTok = max(md.Tokens.Cache.Write, 0)
 				}
-				if md.Tokens == nil {
-					trig = ""
-					lastTool = ""
-					continue
-				}
-				inTok := max(md.Tokens.Input, 0)
-				// Verified against live opencode.db: session_v2.tokens_output excludes
-				// tokens_reasoning (e.g. output=94, reasoning=2744 on a single turn).
-				outTok := max(md.Tokens.Output, 0) + max(md.Tokens.Reasoning, 0)
-				crTok := max(md.Tokens.Cache.Read, 0)
-				cwTok := max(md.Tokens.Cache.Write, 0)
 				if inTok+outTok+crTok+cwTok == 0 {
+					if errText != "" {
+						emit(harnessCall{
+							Session: rootID, AgentID: agentID, Kind: kind, Desc: s.title, Depth: depth, Main: isMain,
+							Harness: "opencode", File: fileRef, Cwd: s.dir, TS: ts, Error: errText,
+						})
+					}
+					trig = ""
+					lastTool = ""
 					continue
 				}
 				model := parseOpenCodeModel(md.Model, md.ModelID, md.ProviderID)
@@ -2433,14 +2442,35 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 			lastTool = ""
 			continue
 		}
-		if role != "assistant" || m.data.Tokens == nil {
+		if role == "error" || role == "idle" {
+			if errText := ocErrorText(m.data.Error); errText != "" {
+				emit(harnessCall{
+					Session: sessID, AgentID: "main", Kind: "main", Desc: title, Main: true,
+					Harness: "opencode", File: f.Path, Cwd: cwd, TS: ts, Error: errText,
+				})
+			}
 			continue
 		}
-		inTok := max(m.data.Tokens.Input, 0)
-		outTok := max(m.data.Tokens.Output, 0) + max(m.data.Tokens.Reasoning, 0)
-		crTok := max(m.data.Tokens.Cache.Read, 0)
-		cwTok := max(m.data.Tokens.Cache.Write, 0)
+		if role != "assistant" {
+			continue
+		}
+		errText := ocErrorText(m.data.Error)
+		var inTok, outTok, crTok, cwTok int64
+		if m.data.Tokens != nil {
+			inTok = max(m.data.Tokens.Input, 0)
+			outTok = max(m.data.Tokens.Output, 0) + max(m.data.Tokens.Reasoning, 0)
+			crTok = max(m.data.Tokens.Cache.Read, 0)
+			cwTok = max(m.data.Tokens.Cache.Write, 0)
+		}
 		if inTok+outTok+crTok+cwTok == 0 {
+			if errText != "" {
+				emit(harnessCall{
+					Session: sessID, AgentID: "main", Kind: "main", Desc: title, Main: true,
+					Harness: "opencode", File: f.Path, Cwd: cwd, TS: ts, Error: errText,
+				})
+			}
+			trig = ""
+			lastTool = ""
 			continue
 		}
 		model := parseOpenCodeModel(m.data.Model, m.data.ModelID, m.data.ProviderID)

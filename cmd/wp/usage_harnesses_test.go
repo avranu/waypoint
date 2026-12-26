@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -988,4 +989,359 @@ func TestReportUsagePanelBoundariesAndErrors(t *testing.T) {
 			t.Fatalf("nested antigravity burn: agents=%d calls=%d cost=%.6f, want 3 / 3 / 0.370", len(nestBurn.Agents), nestBurn.Calls, nestBurn.Cost)
 		}
 	})
+}
+
+func TestAntigravitySubagentBurnTextNoCorruption(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	brain := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	ts := time.Now().UTC().Add(-5 * time.Minute)
+	ts1 := ts.Format(time.RFC3339)
+	ts2 := ts.Add(10 * time.Second).Format(time.RFC3339)
+	ts3 := ts.Add(20 * time.Second).Format(time.RFC3339)
+
+	rootPath := filepath.Join(brain, "agy-root-conv", ".system_generated", "logs", "transcript.jsonl")
+	subPath := filepath.Join(brain, "agy-sub-conv", ".system_generated", "logs", "transcript.jsonl")
+
+	// Root has 2 steps (~400 bytes); subagent has 1 shorter step (~180 bytes).
+	// gemini-4-neon-high: $2.50/MTok in, $15/MTok out -> step1=$0.265, step2=$0.265 -> root=$0.530
+	// gemini-3.8-flash:   $0.30/MTok in, $2.50/MTok out -> sub=$0.035
+	rootLines := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"` + ts1 + `","model":"gemini-4-neon-high","input_tokens":100000,"output_tokens":1000,"response":"first root planner response with extra text to exceed subagent length"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"` + ts2 + `","model":"gemini-4-neon-high","input_tokens":100000,"output_tokens":1000,"response":"second root planner response with extra text to exceed subagent length"}`,
+	}, "\n") + "\n"
+	subLines := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"` + ts2 + `","model":"gemini-3.8-flash","input_tokens":100000,"output_tokens":2000}` + "\n"
+	whWrite(t, rootPath, rootLines)
+	whWrite(t, subPath, subLines)
+
+	db, err := sql.Open("sqlite", filepath.Join(filepath.Dir(brain), "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, parent_conversation_id text, agent_name text)`); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('agy-root-conv', 'Root', '["file:///work/app"]', '', '')`)
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('agy-sub-conv', 'Sub', '["file:///work/app"]', 'agy-root-conv', 'research')`)
+	_ = db.Close()
+
+	stateDir := t.TempDir()
+	c := &cli{dir: stateDir}
+
+	// 1. Root runs a PostToolUse hook.
+	c.burnText(&hookEventInput{SessionID: "agy-root-conv", TranscriptPath: rootPath})
+	var st burnState
+	if err := readJSON(c.burnPath("agy-root-conv"), &st); err != nil {
+		t.Fatalf("read burnState after root hook: %v", err)
+	}
+	wantCost := 0.530 + 0.035
+	if got := st.Tree.totals().Cost; math.Abs(got-wantCost) > 1e-6 {
+		t.Fatalf("after root hook: cost=%.6f, want %.6f", got, wantCost)
+	}
+
+	// 2. Subagent runs a PostToolUse hook with hook_dispatch's rewritten fields:
+	//    SessionID=root, AgentID=sub, TranscriptPath=subPath.
+	c.burnText(&hookEventInput{SessionID: "agy-root-conv", AgentID: "agy-sub-conv", TranscriptPath: subPath})
+	st = burnState{}
+	if err := readJSON(c.burnPath("agy-root-conv"), &st); err != nil {
+		t.Fatalf("read burnState after subagent hook: %v", err)
+	}
+	if st.TranscriptPath != rootPath {
+		t.Fatalf("st.TranscriptPath clobbered to %q, want %q", st.TranscriptPath, rootPath)
+	}
+	if st.Tree.Agents["main"] == nil || st.Tree.Agents["main"].Calls != 2 || math.Abs(st.Tree.Agents["main"].Cost-0.530) > 1e-6 {
+		t.Fatalf("Agents[main] corrupted after subagent hook: %+v", st.Tree.Agents["main"])
+	}
+	if st.Tree.Agents["agy-sub-conv"] == nil || st.Tree.Agents["agy-sub-conv"].Calls != 1 || math.Abs(st.Tree.Agents["agy-sub-conv"].Cost-0.035) > 1e-6 {
+		t.Fatalf("Agents[sub] unexpected after subagent hook: %+v", st.Tree.Agents["agy-sub-conv"])
+	}
+	if got := st.Tree.totals().Cost; math.Abs(got-wantCost) > 1e-6 {
+		t.Fatalf("after subagent hook: total cost=%.6f, want %.6f (double-counted?)", got, wantCost)
+	}
+
+	// 3. Root appends a 3rd step and fires PostToolUse again: all 3 root steps + 1 sub step intact.
+	rootLines += `{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"` + ts3 + `","model":"gemini-4-neon-high","input_tokens":100000,"output_tokens":1000}` + "\n"
+	whWrite(t, rootPath, rootLines)
+	c.burnText(&hookEventInput{SessionID: "agy-root-conv", TranscriptPath: rootPath})
+	st = burnState{}
+	if err := readJSON(c.burnPath("agy-root-conv"), &st); err != nil {
+		t.Fatalf("read burnState after root step 3: %v", err)
+	}
+	if st.Tree.Agents["main"].Calls != 3 || math.Abs(st.Tree.Agents["main"].Cost-0.795) > 1e-6 {
+		t.Fatalf("Agents[main] after step 3: %+v, want 3 calls / $0.795", st.Tree.Agents["main"])
+	}
+	if got := st.Tree.totals().Cost; math.Abs(got-(0.795+0.035)) > 1e-6 {
+		t.Fatalf("total cost after step 3: %.6f, want %.6f", got, 0.795+0.035)
+	}
+
+	// 4. Subagent fires BEFORE root transcript exists on disk: must not occupy "main" or set TranscriptPath.
+	earlySubPath := filepath.Join(brain, "early-sub", ".system_generated", "logs", "transcript.jsonl")
+	whWrite(t, earlySubPath, subLines)
+	c.burnText(&hookEventInput{SessionID: "early-root", AgentID: "early-sub", TranscriptPath: earlySubPath})
+	st = burnState{}
+	if err := readJSON(c.burnPath("early-root"), &st); err != nil {
+		t.Fatalf("read burnState for early subagent: %v", err)
+	}
+	if st.TranscriptPath != "" {
+		t.Fatalf("early subagent set st.TranscriptPath=%q, want empty", st.TranscriptPath)
+	}
+	if st.Tree.Agents["main"] != nil {
+		t.Fatalf("early subagent clobbered Agents[main]: %+v", st.Tree.Agents["main"])
+	}
+	if st.Tree.Agents["early-sub"] == nil || st.Tree.Agents["early-sub"].Calls != 1 {
+		t.Fatalf("early subagent missing from Agents[early-sub]: %+v", st.Tree.Agents)
+	}
+}
+
+func TestWhereLimitIncidentsScopedByHarness(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+
+	t0 := time.Now().UTC().Truncate(time.Second).Add(-20 * time.Minute)
+	resetUnix := t0.Add(4 * time.Hour).Unix()
+
+	// Case 1: Claude seven_day limit (isUsingOverage: false) at T0, followed by
+	// an Antigravity call at T0+10s and NO later Claude call.
+	var cw whLines
+	cw.user(t0.Add(-5*time.Second).Format(time.RFC3339), "go")
+	cw.limitErr(t0.Format(time.RFC3339), "lim1", "You've hit your weekly limit", weeklyOff(resetUnix))
+	whWrite(t, filepath.Join(home, ".claude", "projects", "-work-app", "claude-s1.jsonl"), cw.b.String())
+
+	agyPath := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "agy-s1", ".system_generated", "logs", "transcript.jsonl")
+	whWrite(t, agyPath, `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"`+t0.Add(10*time.Second).Format(time.RFC3339)+`","model":"gemini-4-neon-high","input_tokens":100000,"output_tokens":1000}`+"\n")
+
+	var out bytes.Buffer
+	c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+	if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+		t.Fatalf("cmdReportUsage (lockout isolation): %v", err)
+	}
+	var rep whReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Limits.Incidents) != 1 {
+		t.Fatalf("want 1 incident, got %+v", rep.Limits.Incidents)
+	}
+	in := rep.Limits.Incidents[0]
+	if in.Harness != "claude" || in.LockoutSeconds != nil || in.ResumedEarly || in.Lockout != "no successful call before the window ended" {
+		t.Fatalf("Antigravity call leaked into Claude lockout: %+v", in)
+	}
+
+	// Case 2: Claude limit with isUsingOverage: true at T0, Antigravity call at T0+10s ($0.265),
+	// Claude call at T0+20s (sonnet 5k in @ $3/MTok = $0.015), plus two unclassified limit errors
+	// from Antigravity and Codex at T0+30s / T0+35s with no intervening calls.
+	home2 := t.TempDir()
+	isolateHarnessEnv(t, home2)
+	var cw2 whLines
+	cw2.user(t0.Add(-5*time.Second).Format(time.RFC3339), "go")
+	cw2.limitErr(t0.Format(time.RFC3339), "lim2", "You've hit your weekly limit", map[string]any{
+		"status": "rejected", "resetsAt": resetUnix, "rateLimitType": "seven_day",
+		"overageStatus": "allowed", "isUsingOverage": true,
+	})
+	cw2.call(t0.Add(20*time.Second).Format(time.RFC3339), "m2", "r2", "claude-sonnet-5-5", 5000)
+	whWrite(t, filepath.Join(home2, ".claude", "projects", "-work-app", "claude-s2.jsonl"), cw2.b.String())
+
+	agyPath2 := filepath.Join(home2, ".gemini", "antigravity-cli", "brain", "agy-s2", ".system_generated", "logs", "transcript.jsonl")
+	whWrite(t, agyPath2, strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"` + t0.Add(10*time.Second).Format(time.RFC3339) + `","model":"gemini-4-neon-high","input_tokens":100000,"output_tokens":1000}`,
+		`{"step_index":2,"type":"ERROR_MESSAGE","created_at":"` + t0.Add(30*time.Second).Format(time.RFC3339) + `","content":"You have hit your usage limit"}`,
+	}, "\n")+"\n")
+
+	codexPath := filepath.Join(home2, ".codex", "sessions", "2026", "12", "25", "rollout-2026-12-25T10-00-00-codex-lim.jsonl")
+	whWrite(t, codexPath, strings.Join([]string{
+		`{"timestamp":"` + t0.Add(35*time.Second).Format(time.RFC3339) + `","type":"session_meta","payload":{"id":"codex-lim","cwd":"/work/app"}}`,
+		`{"timestamp":"` + t0.Add(35*time.Second).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"error","message":"You have hit your usage limit"}}`,
+	}, "\n")+"\n")
+
+	out.Reset()
+	if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+		t.Fatalf("cmdReportUsage (overage + unclassified split): %v", err)
+	}
+	rep = whReport{}
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Limits.Incidents) != 3 {
+		t.Fatalf("want 3 separate per-harness incidents (claude, antigravity, codex), got %d: %+v", len(rep.Limits.Incidents), rep.Limits.Incidents)
+	}
+	byHarness := map[string]whIncident{}
+	for _, inc := range rep.Limits.Incidents {
+		byHarness[inc.Harness] = inc
+	}
+	cl, ok := byHarness["claude"]
+	if !ok {
+		t.Fatalf("missing claude incident: %+v", rep.Limits.Incidents)
+	}
+	if cl.LockoutSeconds == nil || math.Abs(*cl.LockoutSeconds-20) > 1e-6 {
+		t.Fatalf("claude lockout_seconds = %v, want 20 (not Antigravity's 10)", cl.LockoutSeconds)
+	}
+	// Claude call is 5000 input + 50 output on claude-sonnet-5-5 ($3/MTok in, $15/MTok out) = $0.01575.
+	// Antigravity call is $0.265 and must NOT be included.
+	if cl.SpendMayBeExtra == nil || *cl.SpendMayBeExtra >= 0.1 {
+		t.Fatalf("claude spend_after_may_be_extra_usage = %v, want only Claude spend (<$0.10, excluding Antigravity $0.265)", cl.SpendMayBeExtra)
+	}
+	if byHarness["antigravity"].Records != 1 || byHarness["codex"].Records != 1 {
+		t.Fatalf("unclassified incidents merged across harnesses: agy=%+v codex=%+v", byHarness["antigravity"], byHarness["codex"])
+	}
+}
+
+func TestWhereNonClaudeRunnerJobClassification(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	ts := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+
+	// Antigravity session in a cleaned-up runner job worktree.
+	brain := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	agyPath := filepath.Join(brain, "agy-job-1", ".system_generated", "logs", "transcript.jsonl")
+	whWrite(t, agyPath, `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"`+ts+`","model":"gemini-4-neon-high","input_tokens":100000,"output_tokens":1000}`+"\n")
+	db, err := sql.Open("sqlite", filepath.Join(filepath.Dir(brain), "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, parent_conversation_id text, agent_name text)`); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('agy-job-1', 'Job', '["file:///home/user/.cache/waypoint/runner/work/job1234-56789"]', '', '')`)
+	_ = db.Close()
+
+	// Codex session in a runner git checkout.
+	codexPath := filepath.Join(home, ".codex", "sessions", "2026", "12", "25", "rollout-2026-12-25T10-00-00-codex-git.jsonl")
+	whWrite(t, codexPath, strings.Join([]string{
+		`{"timestamp":"` + ts + `","type":"session_meta","payload":{"id":"codex-git","cwd":"/home/user/.cache/waypoint/runner/git/waypoint"}}`,
+		`{"timestamp":"` + ts + `","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.4","last_token_usage":{"input_tokens":10000,"output_tokens":100,"total_tokens":10100}}}}`,
+	}, "\n")+"\n")
+
+	var out bytes.Buffer
+	c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+	if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+		t.Fatalf("cmdReportUsage: %v", err)
+	}
+	var rep whReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	projects := map[string]whGroupRow{}
+	for _, p := range rep.Projects {
+		projects[p.Name] = p
+	}
+	if projects["runner jobs"].Sessions != 1 {
+		t.Fatalf("Antigravity runner job not classified under project 'runner jobs': %+v", rep.Projects)
+	}
+	launches := map[string]whGroupRow{}
+	for _, l := range rep.Launches {
+		launches[l.Name] = l
+	}
+	if launches["runner job"].Sessions != 1 {
+		t.Fatalf("Antigravity runner job not classified under launch 'runner job': %+v", rep.Launches)
+	}
+	if launches["runner checkout"].Sessions != 1 {
+		t.Fatalf("Codex runner checkout not classified under launch 'runner checkout': %+v", rep.Launches)
+	}
+}
+
+func TestOpenCodeZeroTokenAssistantErrorReported(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	ts := time.Now().UTC().Add(-10 * time.Minute)
+	tsMS := ts.UnixMilli()
+
+	dbPath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text, parent_id text, slug text, directory text, title text, version text, agent text, model text, cost real DEFAULT 0, tokens_input integer DEFAULT 0, tokens_output integer DEFAULT 0, tokens_reasoning integer DEFAULT 0, tokens_cache_read integer DEFAULT 0, tokens_cache_write integer DEFAULT 0, time_created integer, time_updated integer)`,
+		`CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, seq integer, time_created integer, time_updated integer, data text)`,
+		`CREATE TABLE session_part (message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO session_v2 (id, parent_id, directory, title, agent, model, time_created, time_updated) VALUES ('oc-err-1', '', '/work/app', 'Err Test', 'build', '', ?, ?)`, tsMS, tsMS+2000); err != nil {
+		t.Fatal(err)
+	}
+	// Assistant limit error with explicit zero-valued tokens object.
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('m1', 'oc-err-1', 'assistant', 1, ?, ?, ?)`, tsMS+1000, tsMS+1000,
+		fmt.Sprintf(`{"error":{"name":"APIError","data":{"message":"You have hit your usage limit"}},"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":%d,"completed":%d}}`, tsMS+1000, tsMS+1000)); err != nil {
+		t.Fatal(err)
+	}
+	// Assistant non-limit API error with explicit zero-valued tokens object.
+	if _, err := db.Exec(`INSERT INTO session_message VALUES ('m2', 'oc-err-1', 'assistant', 2, ?, ?, ?)`, tsMS+2000, tsMS+2000,
+		fmt.Sprintf(`{"error":{"name":"APIError","data":{"message":"upstream 502 bad gateway"}},"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":%d,"completed":%d}}`, tsMS+2000, tsMS+2000)); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	var out bytes.Buffer
+	c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+	if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+		t.Fatalf("cmdReportUsage: %v", err)
+	}
+	var rep whReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Limits.Incidents) != 1 || rep.Limits.Incidents[0].Harness != "opencode" {
+		t.Fatalf("OpenCode zero-token assistant limit error dropped: %+v", rep.Limits)
+	}
+	if rep.Limits.OtherErrs["opencode_error"] != 1 {
+		t.Fatalf("OpenCode zero-token assistant non-limit error dropped: %+v", rep.Limits.OtherErrs)
+	}
+
+	// Also verify exported OpenCode JSONL emits zero-token assistant errors.
+	jsonlPath := filepath.Join(t.TempDir(), "oc-export.jsonl")
+	whWrite(t, jsonlPath, strings.Join([]string{
+		fmt.Sprintf(`{"type":"opencode_session","id":"oc-jsonl-1","directory":"/work/app","title":"JSONL","time_created":%d,"time_updated":%d}`, tsMS, tsMS+1000),
+		fmt.Sprintf(`{"type":"opencode_message","id":"m1","time_created":%d,"time_updated":%d,"data":{"role":"assistant","error":{"name":"APIError","data":{"message":"You have hit your usage limit"}},"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":%d,"completed":%d}}}`, tsMS+1000, tsMS+1000, tsMS+1000, tsMS+1000),
+	}, "\n")+"\n")
+	var got []harnessCall
+	if err := parseOpenCodeJSONLFile(usageFile{Path: jsonlPath, Session: "oc-jsonl-1", Harness: "opencode", Main: true}, func(hc harnessCall) {
+		got = append(got, hc)
+	}); err != nil {
+		t.Fatalf("parseOpenCodeJSONLFile: %v", err)
+	}
+	if len(got) != 1 || !strings.Contains(got[0].Error, "usage limit") {
+		t.Fatalf("parseOpenCodeJSONLFile dropped zero-token assistant error: %+v", got)
+	}
+}
+
+func TestCodexTextOnlyTurnResetsLastTool(t *testing.T) {
+	ts := time.Now().UTC().Add(-10 * time.Minute)
+	f := filepath.Join(t.TempDir(), "rollout-2026-12-25T10-00-00-codex-trig.jsonl")
+	lines := []string{
+		`{"timestamp":"` + ts.Format(time.RFC3339) + `","type":"session_meta","payload":{"id":"codex-trig","cwd":"/work/app"}}`,
+		`{"timestamp":"` + ts.Add(1*time.Second).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"user_message","message":"inspect repo"}}`,
+		`{"timestamp":"` + ts.Add(2*time.Second).Format(time.RFC3339) + `","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"exec_command","arguments":"{\"cmd\":\"git status\"}"}}`,
+		`{"timestamp":"` + ts.Add(3*time.Second).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.4","total_token_usage":{"input_tokens":1000,"output_tokens":50,"total_tokens":1050}}}}`,
+		`{"timestamp":"` + ts.Add(4*time.Second).Format(time.RFC3339) + `","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Exit code: 0\nok"}}`,
+		// Turn 2: calls Read (must be triggered by Bash, NOT its own Read).
+		`{"timestamp":"` + ts.Add(5*time.Second).Format(time.RFC3339) + `","type":"response_item","payload":{"type":"function_call","call_id":"c2","name":"read_file","arguments":"{\"path\":\"main.go\"}"}}`,
+		`{"timestamp":"` + ts.Add(6*time.Second).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.4","total_token_usage":{"input_tokens":2000,"output_tokens":100,"total_tokens":2100}}}}`,
+		// Turn 3: text-only (no tools), triggered by Read.
+		`{"timestamp":"` + ts.Add(7*time.Second).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.4","total_token_usage":{"input_tokens":3000,"output_tokens":150,"total_tokens":3150}}}}`,
+		// Turn 4: text-only again (no tools) — must be "continuation", NOT stale "tool result: Read".
+		`{"timestamp":"` + ts.Add(8*time.Second).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.4","total_token_usage":{"input_tokens":4000,"output_tokens":200,"total_tokens":4200}}}}`,
+	}
+	whWrite(t, f, strings.Join(lines, "\n")+"\n")
+
+	var calls []harnessCall
+	if err := parseCodexHarnessFile(usageFile{Path: f, Session: "codex-trig", Harness: "codex", Main: true}, func(hc harnessCall) {
+		calls = append(calls, hc)
+	}); err != nil {
+		t.Fatalf("parseCodexHarnessFile: %v", err)
+	}
+	wantTrigs := []string{"typed prompt", "tool result: Bash", "tool result: Read", "continuation"}
+	if len(calls) != len(wantTrigs) {
+		t.Fatalf("got %d calls, want %d: %+v", len(calls), len(wantTrigs), calls)
+	}
+	for i, want := range wantTrigs {
+		if calls[i].Trigger != want {
+			t.Errorf("call[%d].Trigger = %q, want %q", i, calls[i].Trigger, want)
+		}
+	}
 }
