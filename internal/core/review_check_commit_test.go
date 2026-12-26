@@ -1020,6 +1020,7 @@ func TestWP2120PostDecisionPushAfterForge502TriggersCheckOnNewCommit(t *testing.
 	}
 	// Finish check 2 with a high finding left undecided: a third wp ship must
 	// STILL hold for the undecided check finding (NOT skip because to_sha == SHA3).
+	e.s.Wait()
 	check2 := e.poll(e.admin, e.box, RunnerPoll{})
 	if check2.Job == nil {
 		t.Fatal("expected check 2 job")
@@ -1985,9 +1986,11 @@ func TestWP2120PostDecisionFollowupCheckNewsNotCancelledAsEnded(t *testing.T) {
 	if check2.Job == nil {
 		t.Fatal("expected check 2")
 	}
-	// Put the session in SessionWorking so tellCheck queues check:<id>:done for
-	// hook delivery (takeMessages on Stop) rather than posting immediately.
-	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	// Put the session in an actively working state (clearing stopped_at from
+	// check 1's Stop) so tellCheck queues check:<id>:done for hook delivery
+	// (takeMessages on Stop) rather than posting immediately to a session
+	// stopped on background work.
+	e.exec(`UPDATE agent_sessions SET state = ?, stopped_at = NULL WHERE id = ?`, SessionWorking, e.session)
 	// Check 2 disagrees -> queues check:<id>:done news for the session!
 	e.finishAuditAtSHA(check2.Job, lineageSHA3, "high", fmt.Sprintf("[%d.1] C3 broke validation", sonnetID))
 	e.s.Wait()

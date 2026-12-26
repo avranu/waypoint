@@ -190,7 +190,12 @@ const FeatureGatewayHelpers = "gateway_helpers"
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+// FeatureReviewDiff: the runner's wp writes AgentJob.ReviewDiff into
+// `.waypoint-review/` inside a read-only review checkout so one agentic review
+// session can inspect PR diffs larger than the inline prompt cap (WP-2862).
+const FeatureReviewDiff = "review_diff"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -1143,12 +1148,13 @@ var claimOrder = []string{
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
 // read from its input (checkRunnerInput's jobNeeds.feature): a task
-// session's kickoff (WP-1037), non-Claude T3/tmux message delivery (WP-2361,
-// WP-2866), OpenLLMs routing on opencode (WP-2538, WP-2883), and/or an
-// unreported agent/review/audit job. Multiple features are comma-separated and
-// checked by runnerHasFeatures.
+// session's kickoff (WP-1037), large PR review diffs (WP-2862), non-Claude
+// T3/tmux message delivery (WP-2361, WP-2866), OpenLLMs routing on opencode
+// (WP-2538, WP-2883), and/or an unreported agent/review/audit job. Multiple
+// features are comma-separated and checked by runnerHasFeatures.
 const jobFeatureCol = `trim(` +
 	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN kind = '` + JobReview + `' AND coalesce(json_array_length(json_extract(input, '$.review_diff')), 0) > 0 THEN '` + FeatureReviewDiff + `,' ELSE '' END || ` +
 	`CASE WHEN kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.t3_thread_id'), '') != '' THEN '` + FeatureT3Message + `,' ` +
 	`WHEN kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
@@ -1160,6 +1166,7 @@ const jobFeatureCol = `trim(` +
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
 const jobFeatureColJ = `trim(` +
 	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind = '` + JobReview + `' AND coalesce(json_array_length(json_extract(j.input, '$.review_diff')), 0) > 0 THEN '` + FeatureReviewDiff + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(j.input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.t3_thread_id'), '') != '' THEN '` + FeatureT3Message + `,' ` +
 	`WHEN j.kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(j.input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +

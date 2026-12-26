@@ -583,3 +583,40 @@ func extraChain(v any) []ChainModel {
 		return (c.CLI == "" && c.ProviderID == 0) || (c.CLI == "" && strings.TrimSpace(c.Model) == "")
 	})
 }
+
+// chainSegment is a maximal contiguous run of either agentic runner CLI
+// entries (runner == true) or HTTP/provider entries (runner == false) within
+// a reviewer slot's fallback chain (WP-2862).
+type chainSegment struct {
+	runner bool
+	models []ChainModel
+}
+
+// splitChainSegments partitions chain into alternating runner and HTTP
+// segments while preserving exact fallback order (WP-2862).
+func splitChainSegments(chain []ChainModel) []chainSegment {
+	var segs []chainSegment
+	for _, cm := range chain {
+		isRunner := cm.CLI != ""
+		if len(segs) == 0 || segs[len(segs)-1].runner != isRunner {
+			segs = append(segs, chainSegment{runner: isRunner, models: []ChainModel{cm}})
+		} else {
+			segs[len(segs)-1].models = append(segs[len(segs)-1].models, cm)
+		}
+	}
+	return segs
+}
+
+// uncoveredFiles returns the entries in files whose index is not marked true
+// in done (WP-2862). Callers pass an uncut-coverage bitmap so failed earlier
+// chunks, truncated files, and tail files past reviewMaxChunks are all
+// included when failing over to an agentic runner.
+func uncoveredFiles(files []fileDiff, done []bool) []fileDiff {
+	out := make([]fileDiff, 0, len(files))
+	for _, fd := range files {
+		if fd.index < 0 || fd.index >= len(done) || !done[fd.index] {
+			out = append(out, fd)
+		}
+	}
+	return out
+}

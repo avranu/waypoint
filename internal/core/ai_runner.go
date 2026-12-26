@@ -82,6 +82,75 @@ func runnerNoToolsOf(ctx context.Context) bool {
 	return v
 }
 
+type runnerReviewDiffKey struct{}
+
+// withRunnerReviewDiff attaches per-file annotated PR diffs to a runner review
+// call so runnerAttempt populates AgentJob.ReviewDiff (WP-2862).
+func withRunnerReviewDiff(ctx context.Context, files []ReviewDiffFile) context.Context {
+	return context.WithValue(ctx, runnerReviewDiffKey{}, files)
+}
+
+func runnerReviewDiffOf(ctx context.Context) []ReviewDiffFile {
+	v, _ := ctx.Value(runnerReviewDiffKey{}).([]ReviewDiffFile)
+	return v
+}
+
+// runnerSupportsReviewDiff reports whether every runnable CLI in chain
+// (online, non-draining, confined, and not Claude-quota-held) has at least one
+// runner advertising FeatureReviewDiff (WP-2862). Requiring every runnable CLI
+// in chain to support it ensures a transient failure on the primary CLI can
+// still fail over to a fallback CLI without being rejected for lacking
+// FeatureReviewDiff.
+func (s *Service) runnerSupportsReviewDiff(ctx context.Context, chain []ChainModel) bool {
+	sc := runnerScopeOf(ctx)
+	if sc == nil || sc.denied != "" || sc.owner == 0 {
+		return false
+	}
+	if _, denied := s.runnerOwnerCheck(ctx, sc.owner, sc.projectID); denied != "" {
+		return false
+	}
+	runners, err := s.ownerRunners(ctx, sc.owner)
+	if err != nil {
+		return false
+	}
+	runnable := 0
+	for _, cm := range chain {
+		if cm.CLI == "" || !slices.Contains(reviewCLIs, cm.CLI) {
+			continue
+		}
+		if strings.EqualFold(cm.CLI, "claude") {
+			if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, sc.owner, sc.projectID); qerr == nil && hold != nil {
+				continue
+			}
+		}
+		baseNeeds := jobNeeds{kind: JobReview, cli: cm.CLI}
+		diffNeeds := jobNeeds{kind: JobReview, cli: cm.CLI, feature: FeatureReviewDiff}
+		if cm.CLI == "opencode" && opencode.IsOpenLLMs(cm.Model) {
+			addJobFeature(&baseNeeds.feature, FeatureOpenLLMs)
+			addJobFeature(&diffNeeds.feature, FeatureOpenLLMs)
+		}
+		var hasAny, hasDiff bool
+		for _, r := range runners {
+			if !r.Online || s.runnerDraining(r) {
+				continue
+			}
+			if runnerCanTake(r, baseNeeds) {
+				hasAny = true
+			}
+			if runnerCanTake(r, diffNeeds) {
+				hasDiff = true
+			}
+		}
+		if hasAny {
+			runnable++
+			if !hasDiff {
+				return false
+			}
+		}
+	}
+	return runnable > 0
+}
+
 // withRunnerFallback clones ctx's runnerScope for automatic failover to owner's
 // confined runner, using a distinct stepKey namespace so fallback jobs never
 // collide with explicit runner entries in the same run (WP-2137).
@@ -447,11 +516,15 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 			online = append(online, r)
 		}
 	}
+	reviewDiff := runnerReviewDiffOf(ctx)
+	if len(reviewDiff) > 0 {
+		addJobFeature(&reviewNeeds.feature, FeatureReviewDiff)
+	}
 	if !slices.ContainsFunc(online, func(r *Runner) bool { return runnerCanTake(r, reviewNeeds) }) {
-		return fail("unavailable", oldRunnerWhy(online, cliNeeds), nil)
+		return fail("unavailable", oldRunnerWhy(online, reviewNeeds), nil)
 	}
 	call := max(perCall, runnerCallMin)
-	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: runnerNoToolsOf(ctx) && llmToolsOf(ctx) == nil}
+	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: runnerNoToolsOf(ctx) && llmToolsOf(ctx) == nil, ReviewDiff: reviewDiff}
 	if schema != nil {
 		b, _ := json.Marshal(schema)
 		in.JSONSchema = string(b)
@@ -641,11 +714,36 @@ func (s *Service) gateThreads(ctx context.Context, projectID int64, threads []Re
 }
 
 // oldRunnerWhy names a runner that has the CLI but whose wp predates
-// confining a review's CLI to its checkout.
+// confining a review's CLI to its checkout (or writing review diff files).
 func oldRunnerWhy(runners []*Runner, n jobNeeds) string {
+	wantOpenLLMs := n.cli == "opencode" && slices.Contains(strings.Split(n.feature, ","), FeatureOpenLLMs)
+	bare := jobNeeds{cli: n.cli}
+	if wantOpenLLMs {
+		bare.feature = FeatureOpenLLMs
+	}
 	for _, r := range runners {
-		if runnerCanTake(r, n) && !slices.Contains(r.Features, FeatureConfine) {
+		if runnerCanTake(r, bare) && !slices.Contains(r.Features, FeatureConfine) {
 			return fmt.Sprintf("%s runs an older wp that can't confine a review: it updates itself, or run wp upgrade", r.Name)
+		}
+	}
+	if n.feature != "" {
+		base := jobNeeds{kind: JobReview, cli: n.cli}
+		if wantOpenLLMs {
+			base.feature = FeatureOpenLLMs
+		}
+		for _, r := range runners {
+			if !runnerCanTake(r, base) {
+				continue
+			}
+			var missing []string
+			for feat := range strings.SplitSeq(n.feature, ",") {
+				if feat != "" && !slices.Contains(r.Features, feat) {
+					missing = append(missing, feat)
+				}
+			}
+			if len(missing) > 0 {
+				return fmt.Sprintf("%s runs an older wp that doesn't support %s yet: it updates itself, or run wp upgrade", r.Name, strings.Join(missing, ", "))
+			}
 		}
 	}
 	return "no runner can confine a review"
