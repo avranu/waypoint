@@ -464,51 +464,83 @@ func TestRunnerClaimInstructionsAndTelemetry(t *testing.T) {
 		return w.Job
 	}
 
-	// Cursor has no hooks: server attaches matching instructions AND records RunnerJob telemetry.
+	// Claim populates Instructions without pre-recording RunnerJob telemetry;
+	// FinishRunnerJob records RunnerJob telemetry when the runner reports direct delivery.
 	c1 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "audit", Repo: "https://git.example/o/r.git"})
 	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; c1.Instructions != want {
 		t.Fatalf("cursor claim instructions = %q, want %q", c1.Instructions, want)
 	}
+	if got := e.deliveries(muse.ID); len(got) != 0 {
+		t.Errorf("cursor claim should not pre-record RunnerJob telemetry, got %v", got)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c1.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
 	if got := e.deliveries(muse.ID); len(got) != 1 || got[0] != "RunnerJob:cursor::muse-ember-1.1:sent" {
-		t.Errorf("cursor muse telemetry = %v", got)
+		t.Errorf("cursor muse telemetry after finish = %v", got)
 	}
 
-	// Hook-capable opencode job (reported): server attaches fallback instructions
-	// without pre-recording RunnerJob telemetry (session hooks record telemetry).
+	// Hook-capable opencode job (reported, hooks delivered): finish reports
+	// InstructionsDelivered=false so no RunnerJob telemetry is recorded.
 	c2 := queueAndClaim(AgentJob{CLI: "opencode", Model: "openllms/deepseek-v4.1-flash", Prompt: "audit", Repo: "https://git.example/o/r.git"})
 	if want := "ALL-RUNNER\n\nDEEP-RUNNER"; c2.Instructions != want {
 		t.Fatalf("opencode claim instructions = %q, want %q", c2.Instructions, want)
 	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c2.ID, RunnerFinish{State: "done", InstructionsDelivered: false}); err != nil {
+		t.Fatal(err)
+	}
 	if got := e.deliveries(deep.ID); len(got) != 0 {
-		t.Errorf("reported opencode job should not pre-record RunnerJob telemetry, got %v", got)
+		t.Errorf("opencode job delivered by hooks should not record RunnerJob telemetry, got %v", got)
 	}
 
-	// Unreported claude job: hooks cannot report, so RunnerJob telemetry IS recorded.
+	// Opencode job on a runner without hooks (or stale plugin) reports
+	// InstructionsDelivered=true at finish -> RunnerJob telemetry IS recorded (c12123).
+	c2NoHooks := queueAndClaim(AgentJob{CLI: "opencode", Model: "openllms/deepseek-v4.1-flash", Prompt: "audit", Repo: "https://git.example/o/r.git"})
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c2NoHooks.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 1 || got[0] != "RunnerJob:opencode::openllms/deepseek-v4.1-flash:sent" {
+		t.Errorf("opencode direct-fallback telemetry = %v", got)
+	}
+
+	// Unreported claude job reporting InstructionsDelivered=true records RunnerJob telemetry.
 	c3 := queueAndClaim(AgentJob{CLI: "claude", Model: "deepseek-v4.1-flash", Prompt: "audit", Repo: "https://git.example/o/r.git", Unreported: true})
 	if want := "ALL-RUNNER\n\nDEEP-RUNNER"; c3.Instructions != want {
 		t.Fatalf("unreported claude claim instructions = %q, want %q", c3.Instructions, want)
 	}
-	if got := e.deliveries(deep.ID); len(got) != 1 || got[0] != "RunnerJob:claude::deepseek-v4.1-flash:sent" {
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c3.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(deep.ID); len(got) != 2 || got[1] != "RunnerJob:claude::deepseek-v4.1-flash:sent" {
 		t.Errorf("unreported claude telemetry = %v", got)
 	}
 
-	// Warm resumed audit still populates Instructions (for cold retry if warm
-	// resume fails) without recording RunnerJob telemetry at claim time.
+	// Warm-intended cursor audit that fell back to cold start populates Instructions
+	// and records telemetry when FinishRunnerJob reports InstructionsDelivered=true (c12123).
 	c4 := queueAndClaim(AgentJob{CLI: "cursor", Model: "muse-ember-1.1", Prompt: "follow-up", Repo: "https://git.example/o/r.git", WarmKey: "k1", ResumeSession: "ses-warm"})
 	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; c4.Instructions != want {
 		t.Fatalf("warm resume claim instructions = %q, want %q", c4.Instructions, want)
 	}
-	if got := e.deliveries(muse.ID); len(got) != 1 {
-		t.Errorf("warm resume should not record RunnerJob telemetry, got %v", got)
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c4.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 2 || got[1] != "RunnerJob:cursor::muse-ember-1.1:sent" {
+		t.Errorf("warm-to-cold cursor fallback telemetry = %v", got)
 	}
 
-	// Codex requires /hooks approval (RequiresHookTrust), so runner delivers
-	// directly and claim records RunnerJob telemetry.
+	// Codex direct delivery records RunnerJob telemetry on finish, and retrying
+	// FinishRunnerJob after completion does not double-record.
 	cCodex := queueAndClaim(AgentJob{CLI: "codex", Model: "muse-ember-1.1", Prompt: "audit", Repo: "https://git.example/o/r.git"})
 	if want := "ALL-RUNNER\n\nMUSE-RUNNER"; cCodex.Instructions != want {
 		t.Fatalf("codex claim instructions = %q, want %q", cCodex.Instructions, want)
 	}
-	if got := e.deliveries(muse.ID); len(got) != 2 || got[1] != "RunnerJob:codex::muse-ember-1.1:sent" {
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, cCodex.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, cCodex.ID, RunnerFinish{State: "done", InstructionsDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(muse.ID); len(got) != 3 || got[2] != "RunnerJob:codex::muse-ember-1.1:sent" {
 		t.Errorf("codex muse telemetry = %v", got)
 	}
 
@@ -521,8 +553,11 @@ func TestRunnerClaimInstructionsAndTelemetry(t *testing.T) {
 	if c5.Instructions != "" {
 		t.Fatalf("disabled project claim instructions = %q, want empty", c5.Instructions)
 	}
-	if got := e.deliveries(all.ID); len(got) != 3 { // c1 (cursor) + c3 (unreported claude) + cCodex (codex)
-		t.Errorf("all deliveries = %v, want 3", got)
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, c5.ID, RunnerFinish{State: "done", InstructionsDelivered: false}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.deliveries(all.ID); len(got) != 5 { // c1 + c2NoHooks + c3 + c4 + cCodex
+		t.Errorf("all deliveries = %v, want 5", got)
 	}
 }
 
@@ -628,5 +663,109 @@ func TestInstructionsClearEpochCutRecoveryAndPromptRoom(t *testing.T) {
 	}
 	if got := len(e.deliveries(allInstr.ID)); got != beforeCount {
 		t.Fatalf("InstructionsDelivered=true recorded duplicate telemetry (%d -> %d)", beforeCount, got)
+	}
+}
+
+// Regression tests for explicit instruction delivery epochs (6587.3, c12122):
+//   - SessionStart(compact|clear) resets the epoch even when zero instructions
+//     match the model active during compaction/clear.
+//   - A multi-row compact batch with different created_at timestamps in the
+//     same epoch does not split the batch or re-deliver earlier rows.
+//   - Batched outbox replay [SessionStart(compact), UserPromptSubmit] resets
+//     the epoch on the non-last SessionStart so UserPromptSubmit re-delivers.
+func TestInstructionsExplicitEpochZeroMatchAndTimestampSkew(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Beta", "kanban")
+	opusOnly := e.instr(e.admin, InstructionInput{
+		Project: p.Key, Title: sp("OpusOnly"), Body: sp("OPUS-ONLY-RULE"),
+		Scope: sp("main"), Models: &[]string{"opus"},
+	})
+	agent := agentActor(e.admin, "claude")
+
+	// 1. Zero-match compact (6587.3): start on opus, compact on sonnet (0 rows inserted),
+	// then switch back to opus on UserPromptSubmit -> MUST re-deliver OPUS-ONLY-RULE.
+	res := e.hookIn(agent, p, "zero-compact", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "startup", "claude-opus-5-5"
+	})
+	if res.Instructions != "OPUS-ONLY-RULE" {
+		t.Fatalf("startup on opus = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "zero-compact", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-sonnet-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("compact on sonnet = %q, want empty", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "zero-compact", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "claude", "back on opus", "claude-opus-5-5"
+	})
+	if res.Instructions != "OPUS-ONLY-RULE" {
+		t.Fatalf("post-compact prompt on opus = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+
+	// 2. Zero-match /clear (6587.3): clear on sonnet (0 rows), then resume on opus -> MUST re-deliver.
+	res = e.hookIn(agent, p, "zero-compact", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "clear", "claude-sonnet-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("clear on sonnet = %q, want empty", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "zero-compact", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "resume", "claude-opus-5-5"
+	})
+	if res.Instructions != "OPUS-ONLY-RULE" {
+		t.Fatalf("post-clear resume on opus = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+	// Repeating prompt in the same epoch does not duplicate.
+	res = e.hookIn(agent, p, "zero-compact", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "claude", "still opus", "claude-opus-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("repeat prompt in same epoch = %q, want empty", res.Instructions)
+	}
+
+	// 3. Outbox batch [SessionStart(compact, sonnet), UserPromptSubmit(opus)] resets epoch even though
+	// SessionStart is not the last event in the batch.
+	batch := []HookEvent{
+		hook("box", "zero-compact", "SessionStart", func(ev *HookEvent) {
+			ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-sonnet-5-5"
+		}),
+		hook("box", "zero-compact", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI, ev.Prompt, ev.Model = "claude", "batched", "claude-opus-5-5"
+		}),
+	}
+	res, err := e.s.SessionHook(e.ctx, agent, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Instructions != "OPUS-ONLY-RULE" {
+		t.Fatalf("batched compact+prompt on opus = %q, want OPUS-ONLY-RULE", res.Instructions)
+	}
+
+	// 4. Timestamp skew across rows in the same compact batch (c12122): add a second opus
+	// instruction, compact on opus (inserts 2 rows in same epoch), skew the first row's
+	// created_at earlier by 1ms, and verify UserPromptSubmit + resume do NOT re-deliver it.
+	e.instr(e.admin, InstructionInput{
+		Project: p.Key, Title: sp("OpusTwo"), Body: sp("OPUS-TWO-RULE"),
+		Scope: sp("main"), Models: &[]string{"opus"},
+	})
+	res = e.hookIn(agent, p, "skew-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "compact", "claude-opus-5-5"
+	})
+	if !strings.Contains(res.Instructions, "OPUS-ONLY-RULE") || !strings.Contains(res.Instructions, "OPUS-TWO-RULE") {
+		t.Fatalf("skew-1 compact = %q, want both rules", res.Instructions)
+	}
+	e.exec(`UPDATE agent_instruction_deliveries SET created_at = created_at - 1 WHERE instruction_id = ? AND session_id = (SELECT id FROM agent_sessions WHERE cli_id = 'skew-1')`, opusOnly.ID)
+	res = e.hookIn(agent, p, "skew-1", "UserPromptSubmit", func(ev *HookEvent) {
+		ev.CLI, ev.Prompt, ev.Model = "claude", "after skew", "claude-opus-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("post-skew prompt re-delivered %q, want empty", res.Instructions)
+	}
+	res = e.hookIn(agent, p, "skew-1", "SessionStart", func(ev *HookEvent) {
+		ev.CLI, ev.Source, ev.Model = "claude", "resume", "claude-opus-5-5"
+	})
+	if res.Instructions != "" {
+		t.Fatalf("post-skew resume re-delivered %q, want empty", res.Instructions)
 	}
 }

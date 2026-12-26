@@ -142,10 +142,11 @@ func (j agentJob) perm() string {
 
 // outcome is how a job ended, as reported to the server.
 type outcome struct {
-	State    string // done, failed, cancelled
-	ExitCode *int
-	Result   any
-	Error    string
+	State                 string // done, failed, cancelled
+	ExitCode              *int
+	Result                any
+	Error                 string
+	InstructionsDelivered bool
 	// handoff means the job suspended cleanly for an in-place runner upgrade
 	// restart and must not be reported finished to the server (WP-2154).
 	handoff bool

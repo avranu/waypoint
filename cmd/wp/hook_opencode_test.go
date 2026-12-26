@@ -1377,7 +1377,7 @@ func TestArchiveAgainConcurrencyAndFullPassHandoff(t *testing.T) {
 func TestOpenCodePluginModelPropagationCompactionAndContextSync(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Fatalf("node not available: %v", err)
+		t.Skip("node not available")
 	}
 
 	oldVer := harness.OpenCodeVersionFn
@@ -1397,33 +1397,39 @@ func TestOpenCodePluginModelPropagationCompactionAndContextSync(t *testing.T) {
 		"input=$(cat)\n" +
 		"kind=\"\"; prev=\"\"\n" +
 		"for arg in \"$@\"; do if [ \"$prev\" = \"--kind\" ]; then kind=\"$arg\"; fi; prev=\"$arg\"; done\n" +
+		"if printf '%s' \"$input\" | grep -q 'ses-inflight-' && ! printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"SessionEnd\"'; then\n" +
+		"  sleep 0.12\n" +
+		"fi\n" +
 		"printf '%s\\t%s\\n' \"$kind\" \"$input\" >> \"$WP_FAKE_LOG\"\n" +
 		"if [ -f \"$WP_FAIL_ONCE\" ] && printf '%s' \"$input\" | grep -q 'ses-retry'; then\n" +
 		"  rm -f \"$WP_FAIL_ONCE\"\n" +
-		"  exit 1\n" +
+		"  printf '{}\\n'\n" +
+		"  exit 0\n" +
 		"fi\n" +
 		"if printf '%s' \"$input\" | grep -q '\"source\":\"compact\"'; then\n" +
-		"  printf '{\"additionalContext\":\"COMPACT-INSTR\"}\\n'\n" +
+		"  printf '{\"serverOk\":true,\"additionalContext\":\"COMPACT-INSTR\"}\\n'\n" +
 		"elif printf '%s' \"$input\" | grep -q '\"session_id\":\"ses-stop\"'; then\n" +
-		"  printf '{\"stop\":true,\"stopReason\":\"downgrade blocked\"}\\n'\n" +
+		"  printf '{\"serverOk\":true,\"stop\":true,\"stopReason\":\"downgrade blocked\"}\\n'\n" +
+		"elif printf '%s' \"$input\" | grep -q '\"session_id\":\"ses-downgrade\"' && printf '%s' \"$input\" | grep -q '\"from_model\":\"anthropic/claude-opus-5-5\"'; then\n" +
+		"  printf '{\"serverOk\":true,\"stop\":true,\"stopReason\":\"prompt downgrade blocked\"}\\n'\n" +
 		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"PostModelSwitch\"'; then\n" +
-		"  printf '{\"additionalContext\":\"CONTEXT-MODEL-INSTR\"}\\n'\n" +
+		"  printf '{\"serverOk\":true,\"additionalContext\":\"CONTEXT-MODEL-INSTR\"}\\n'\n" +
 		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"SubagentStart\"'; then\n" +
 		"  if printf '%s' \"$input\" | grep -q '\"source\":\"context\"'; then\n" +
-		"    printf '{\"additionalContext\":\"SUB-MODEL-INSTR\"}\\n'\n" +
+		"    printf '{\"serverOk\":true,\"additionalContext\":\"SUB-MODEL-INSTR\"}\\n'\n" +
 		"  else\n" +
-		"    printf '{\"additionalContext\":\"SUB-GENERIC-INSTR\"}\\n'\n" +
+		"    printf '{\"serverOk\":true,\"additionalContext\":\"SUB-GENERIC-INSTR\"}\\n'\n" +
 		"  fi\n" +
 		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"SessionStart\"'; then\n" +
-		"  printf '{\"additionalContext\":\"START-INSTR\"}\\n'\n" +
+		"  printf '{\"serverOk\":true,\"additionalContext\":\"START-INSTR\"}\\n'\n" +
 		"elif printf '%s' \"$input\" | grep -q '\"hook_event_name\":\"UserPromptSubmit\"'; then\n" +
 		"  if printf '%s' \"$input\" | grep -q 'deepseek'; then\n" +
-		"    printf '{\"additionalContext\":\"PROMPT-DEEPSEEK-INSTR\"}\\n'\n" +
+		"    printf '{\"serverOk\":true,\"additionalContext\":\"PROMPT-DEEPSEEK-INSTR\"}\\n'\n" +
 		"  else\n" +
-		"    printf '{}\\n'\n" +
+		"    printf '{\"serverOk\":true}\\n'\n" +
 		"  fi\n" +
 		"else\n" +
-		"  printf '{}\\n'\n" +
+		"  printf '{\"serverOk\":true}\\n'\n" +
 		"fi\n"
 	if err := os.WriteFile(wpScript, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -1439,6 +1445,8 @@ import plugin from "./index.js";
 const handlers = { permission: {}, tool: {}, session: {}, shell: {} };
 let pushEvent;
 const queue = [];
+let releaseRaceGet;
+const raceGetGate = new Promise((r) => { releaseRaceGet = r; });
 const ctx = {
   permission: { hook: async (name, fn) => { handlers.permission[name] = fn; return { dispose: async () => {} }; } },
   tool: { hook: async (name, fn) => { handlers.tool[name] = fn; return { dispose: async () => {} }; } },
@@ -1446,6 +1454,10 @@ const ctx = {
     hook: async (name, fn) => { handlers.session[name] = fn; return { dispose: async () => {} }; },
     get: async ({ sessionID }) => {
       if (sessionID === "child-late") return { parentID: "ses-late", agent: "worker", location: { directory: "/repo" } };
+      if (sessionID === "child-agent-late") return { parentID: "ses-late", location: { directory: "/repo" } };
+      if (sessionID === "ses-race-get") {
+        await raceGetGate;
+      }
       return { location: { directory: "/repo" } };
     },
   },
@@ -1528,7 +1540,7 @@ const evChild2 = { sessionID: "child-late", model: { providerID: "opencode-go", 
 await handlers.session.context(evChild2);
 console.log("CHILD2_SYS=" + JSON.stringify(evChild2.system.map((s) => s.text)));
 
-// 6. Transient hook failure does NOT stamp sessionInstrModel (next context retries and succeeds!).
+// 6. Fail-open exit-0 {} reply (server outage/timeout) does NOT stamp sessionInstrState (6587.1, c12117).
 const evRetry1 = { sessionID: "ses-retry", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, system: [] };
 await handlers.session.context(evRetry1);
 console.log("RETRY1_SYS=" + JSON.stringify(evRetry1.system.map((s) => s.text)));
@@ -1536,13 +1548,34 @@ const evRetry2 = { sessionID: "ses-retry", model: { providerID: "opencode-go", i
 await handlers.session.context(evRetry2);
 console.log("RETRY2_SYS=" + JSON.stringify(evRetry2.system.map((s) => s.text)));
 
-// 7. session.deleted waits for in-flight work and prevents deleted session resurrection.
+// 7. Real in-flight session.prompt / handleStop race with session.deleted (6587.6, c12118, c12120):
+// (a) Delayed ctx.session.get in prompt: session.deleted marks tombstone immediately; when get resolves, prompt skips hook.
+const pRaceGet = handlers.session.prompt({ sessionID: "ses-race-get", prompt: { text: "race-get" } });
+await new Promise((r) => setTimeout(r, 20));
+const delRaceGet = emit({ type: "session.deleted", data: { sessionID: "ses-race-get", location: { directory: "/repo" } } });
+await new Promise((r) => setTimeout(r, 20));
+releaseRaceGet();
+await Promise.all([pRaceGet, delRaceGet]);
+
+// (b) In-flight prompt subprocess: session.deleted waits for tracked prompt before sending SessionEnd.
+const pInflight = handlers.session.prompt({ sessionID: "ses-inflight-prompt", prompt: { text: "inflight" } });
+await new Promise((r) => setTimeout(r, 20));
+await emit({ type: "session.deleted", data: { sessionID: "ses-inflight-prompt", location: { directory: "/repo" } } });
+await pInflight;
+
+// (c) In-flight stop subprocess: session.deleted waits for tracked handleStop before sending SessionEnd.
+const sInflight = handlers.session["experimental.idle"]({ sessionID: "ses-inflight-stop" });
+await new Promise((r) => setTimeout(r, 20));
+await emit({ type: "session.deleted", data: { sessionID: "ses-inflight-stop", location: { directory: "/repo" } } });
+await sInflight;
+
+// (d) Deleted session cannot be resurrected by a later session.context.
 await emit({ type: "session.deleted", data: { sessionID: "ses-retry", location: { directory: "/repo" } } });
 const evAfterDel = { sessionID: "ses-retry", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, system: [] };
 await handlers.session.context(evAfterDel);
 console.log("AFTERDEL_SYS=" + JSON.stringify(evAfterDel.system.map((s) => s.text)));
 
-// 8. DowngradeStop on PostModelSwitch(source=context) throws rep.stopReason and does NOT stamp sessionInstrModel.
+// 8. DowngradeStop on PostModelSwitch(source=context) throws rep.stopReason and does NOT stamp sessionInstrState.
 for (let i = 1; i <= 2; i++) {
   try {
     await handlers.session.context({ sessionID: "ses-stop", model: { providerID: "anthropic", id: "claude-sonnet-5-5" }, system: [] });
@@ -1551,6 +1584,41 @@ for (let i = 1; i <= 2; i++) {
     console.log("STOP" + i + "=" + err.message);
   }
 }
+
+// 9. session.model.selected -> session.prompt sends from_model synchronously so Model Watch stops the turn (6587.2).
+await emit({
+  type: "session.created",
+  data: { sessionID: "ses-downgrade", model: { providerID: "anthropic", id: "claude-opus-5-5" }, location: { directory: "/repo" } },
+});
+await emit({
+  type: "session.model.selected",
+  data: { sessionID: "ses-downgrade", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } },
+});
+try {
+  await handlers.session.prompt({ sessionID: "ses-downgrade", prompt: { text: "run weaker" } });
+  console.log("PROMPT_DOWNGRADE=NO_THROW");
+} catch (err) {
+  console.log("PROMPT_DOWNGRADE=" + err.message);
+}
+
+// 10. Child created WITH model but WITHOUT agent -> later session.agent.selected triggers SubagentStart(source=context) (6587.5).
+await emit({
+  type: "session.created",
+  data: { sessionID: "child-agent-late", parentID: "ses-late", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, location: { directory: "/repo" } },
+});
+await emit({
+  type: "session.agent.selected",
+  data: { sessionID: "child-agent-late", agent: "adversarial-review" },
+});
+const evChildAgent = { sessionID: "child-agent-late", model: { providerID: "opencode-go", id: "muse-ember-1.1" }, system: [] };
+await handlers.session.context(evChildAgent);
+console.log("CHILD_AGENT_SYS=" + JSON.stringify(evChildAgent.system.map((s) => s.text)));
+
+// 11. Multi-slash placeholder models are rejected in JS plugin (6587.7).
+await emit({
+  type: "session.created",
+  data: { sessionID: "ses-placeholder", model: "openrouter/google/auto", location: { directory: "/repo" } },
+});
 
 await emit(null);
 if (dispose) await dispose();
@@ -1585,6 +1653,8 @@ if (dispose) await dispose();
 		`AFTERDEL_SYS=[]`,
 		`STOP1=downgrade blocked`,
 		`STOP2=downgrade blocked`,
+		`PROMPT_DOWNGRADE=prompt downgrade blocked`,
+		`CHILD_AGENT_SYS=["SUB-GENERIC-INSTR\n\nSUB-MODEL-INSTR"]`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("driver output missing %q:\n%s", want, out)
@@ -1592,8 +1662,10 @@ if (dispose) await dispose();
 	}
 
 	rawLog, _ := os.ReadFile(logPath)
-	var childContextStarts, retrySwitches int
+	var childContextStarts, childAgentLateStarts, retrySwitches int
 	sawKnownStart, sawCompactStart, sawSwitchPrompt, sawSwitchFromModel, sawLateSwitch := false, false, false, false, false
+	sawPlaceholderEmpty := false
+	eventsBySession := map[string][]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
 		_, body, ok := strings.Cut(line, "\t")
 		if !ok {
@@ -1603,6 +1675,11 @@ if (dispose) await dispose();
 		if json.Unmarshal([]byte(body), &p) != nil {
 			continue
 		}
+		if sid, _ := p["session_id"].(string); sid != "" {
+			if evName, _ := p["hook_event_name"].(string); evName != "" {
+				eventsBySession[sid] = append(eventsBySession[sid], evName)
+			}
+		}
 		switch p["hook_event_name"] {
 		case "SessionStart":
 			eff, _ := p["effort"].(map[string]any)
@@ -1611,6 +1688,9 @@ if (dispose) await dispose();
 			}
 			if p["session_id"] == "ses-known" && p["source"] == "compact" && p["model"] == "opencode-go/deepseek-v4.1-flash" {
 				sawCompactStart = true
+			}
+			if p["session_id"] == "ses-placeholder" && p["model"] == nil {
+				sawPlaceholderEmpty = true
 			}
 		case "UserPromptSubmit":
 			if p["session_id"] == "ses-known" && p["model"] == "opencode-go/deepseek-v4.1-flash" {
@@ -1633,6 +1713,9 @@ if (dispose) await dispose();
 			if p["session_id"] == "ses-late" && p["agent_id"] == "child-late" && p["source"] == "context" && p["model"] == "opencode-go/muse-ember-1.1" {
 				childContextStarts++
 			}
+			if p["session_id"] == "ses-late" && p["agent_id"] == "child-agent-late" && p["source"] == "context" && p["agent_type"] == "adversarial-review" && p["model"] == "opencode-go/muse-ember-1.1" {
+				childAgentLateStarts++
+			}
 		}
 	}
 	if !sawKnownStart {
@@ -1651,10 +1734,25 @@ if (dispose) await dispose();
 		t.Errorf("PostModelSwitch for ses-late missing:\n%s", rawLog)
 	}
 	if retrySwitches != 2 {
-		t.Errorf("ses-retry PostModelSwitch attempts = %d, want 2 (initial fail + retry success, no post-delete):\n%s", retrySwitches, rawLog)
+		t.Errorf("ses-retry PostModelSwitch attempts = %d, want 2 (initial fail-open {} + retry success, no post-delete):\n%s", retrySwitches, rawLog)
 	}
 	if childContextStarts != 1 {
 		t.Errorf("child SubagentStart(source=context) count = %d, want 1:\n%s", childContextStarts, rawLog)
+	}
+	if childAgentLateStarts != 1 {
+		t.Errorf("child-agent-late SubagentStart(source=context, agent_type=adversarial-review) count = %d, want 1:\n%s", childAgentLateStarts, rawLog)
+	}
+	if !sawPlaceholderEmpty {
+		t.Errorf("multi-slash placeholder model openrouter/google/auto was not stripped:\n%s", rawLog)
+	}
+	if got := strings.Join(eventsBySession["ses-race-get"], ","); got != "SessionEnd" {
+		t.Errorf("ses-race-get events = %q, want only SessionEnd (no post-delete UserPromptSubmit):\n%s", got, rawLog)
+	}
+	if got := strings.Join(eventsBySession["ses-inflight-prompt"], ","); got != "UserPromptSubmit,SessionEnd" {
+		t.Errorf("ses-inflight-prompt events = %q, want UserPromptSubmit,SessionEnd (SessionEnd after tracked prompt):\n%s", got, rawLog)
+	}
+	if got := strings.Join(eventsBySession["ses-inflight-stop"], ","); got != "Stop,SessionEnd" {
+		t.Errorf("ses-inflight-stop events = %q, want Stop,SessionEnd (SessionEnd after tracked stop):\n%s", got, rawLog)
 	}
 }
 
@@ -1670,7 +1768,9 @@ func TestOpenCodeSessionModelReadsSessionV2(t *testing.T) {
 			('ses_v2_plain', 'openllms/deepseek-v4.1-flash'),
 			('ses_v2_auto', '{"id":"auto","providerID":"opencode-go"}'),
 			('ses_v2_prefixed_auto', '{"id":"opencode-go/auto","providerID":"opencode-go"}'),
-			('ses_v2_inherit', 'opencode-go/inherit');`); err != nil {
+			('ses_v2_inherit', 'opencode-go/inherit'),
+			('ses_v2_multi_auto', 'opencode/openllms/auto'),
+			('ses_v2_multi_inherit', '{"id":"google/inherit","providerID":"openrouter"}');`); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
@@ -1690,6 +1790,12 @@ func TestOpenCodeSessionModelReadsSessionV2(t *testing.T) {
 	}
 	if m, _ := harnessSessionModel("opencode", "ses_v2_inherit", ""); m != "" {
 		t.Errorf("ses_v2_inherit = %q, want empty", m)
+	}
+	if m, _ := harnessSessionModel("opencode", "ses_v2_multi_auto", ""); m != "" {
+		t.Errorf("ses_v2_multi_auto = %q, want empty", m)
+	}
+	if m, _ := harnessSessionModel("opencode", "ses_v2_multi_inherit", ""); m != "" {
+		t.Errorf("ses_v2_multi_inherit = %q, want empty", m)
 	}
 }
 

@@ -1488,25 +1488,18 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				if c.Kind == JobAgent || c.Kind == JobReview || c.Kind == JobAudit {
 					var aj struct {
-						CLI           string `json:"cli"`
-						Model         string `json:"model"`
-						Patch         string `json:"patch"`
-						Confine       bool   `json:"confine"`
-						Unreported    bool   `json:"unreported"`
-						ResumeSession string `json:"resume_session"`
+						CLI   string `json:"cli"`
+						Model string `json:"model"`
+						Patch string `json:"patch"`
 					}
 					if json.Unmarshal(c.Input, &aj) == nil && aj.Patch == "" && aj.CLI != GatewayCLI {
 						// Always populate c.Instructions (even when ResumeSession
 						// is set, so a cold retry after warm-resume failure still
-						// has instructions; runAgentCLI skips direct injection on
-						// warm attempts). Record RunnerJob telemetry at claim time
-						// only for cold runs where hooks never report or are
-						// bypassed by direct injection (cursor, codex with
-						// RequiresHookTrust, or unreported jobs).
-						directAlways := aj.CLI == "cursor" || aj.CLI == "codex" || aj.Unreported
-						willRejectConfined := aj.Confine && (aj.CLI == "cursor" || aj.CLI == "codex")
-						recordTel := aj.ResumeSession == "" && directAlways && !willRejectConfined
-						if instr, ierr := s.runnerJobInstructions(ctx, t, project, aj.CLI, aj.Model, recordTel); ierr != nil {
+						// has instructions). RunnerJob telemetry is recorded in
+						// FinishRunnerJob only when the runner reports it actually
+						// delivered the instructions directly, avoiding claim-time
+						// mismatches with runner hook state or warm fallback.
+						if instr, ierr := s.runnerJobInstructions(ctx, t, project, aj.CLI, aj.Model, false); ierr != nil {
 							s.log.WarnContext(ctx, "runner job instructions", "job", c.ID, "err", ierr)
 						} else {
 							c.Instructions = instr

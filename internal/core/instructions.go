@@ -729,36 +729,19 @@ func (s *Service) deliverInstructions(ctx context.Context, t *tx, x *AgentSessio
 	if err != nil || len(picked) == 0 {
 		return "", err
 	}
-	// Scope main-thread deduplication to deliveries in and after the latest
-	// compaction or /clear batch (0 when the session has neither compacted nor
-	// cleared yet). Finding the last delivery before the latest epoch-reset
-	// batch keeps that batch's rows inside the current epoch (so the next
-	// prompt/resume does not duplicate what compaction/clear just sent) while
-	// letting post-compaction or post-clear late model discovery or model
-	// switches deliver instructions for the new epoch.
-	var epochAfterID int64
-	if !isSubagent && (isLateMain || (ev.Event == "SessionStart" && ev.Source == "resume")) {
-		var maxEpochID, maxEpochAt int64
-		var maxEpochSource string
-		if err := t.QueryRowContext(ctx, `SELECT coalesce(id, 0), coalesce(created_at, 0), coalesce(source, '') FROM agent_instruction_deliveries
-			WHERE session_id = ? AND agent_id = '' AND source IN ('compact', 'clear') ORDER BY id DESC LIMIT 1`, x.ID).Scan(&maxEpochID, &maxEpochAt, &maxEpochSource); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", err
-		}
-		if maxEpochID > 0 {
-			if err := t.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM agent_instruction_deliveries
-				WHERE session_id = ? AND agent_id = '' AND id < ? AND (source <> ? OR created_at < ?)`,
-				x.ID, maxEpochID, maxEpochSource, maxEpochAt).Scan(&epochAfterID); err != nil {
-				return "", err
-			}
-		}
-	}
+	// Main-thread deduplication is scoped to x.instrEpoch, which
+	// applyHookEvent increments on every non-resume SessionStart
+	// (startup|clear|compact) even when zero instructions match or when the
+	// event arrives inside a multi-event outbox batch.
+	epoch := x.instrEpoch
+	now := s.hookTime(ev)
 	var parts []string
 	for n, in := range picked {
 		if ev.Event == "SessionStart" && ev.Source == "resume" && outcomes[n] == InstrSent {
 			var had int
 			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
-				WHERE session_id = ? AND id > ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome = ?`,
-				x.ID, epochAfterID, in.ID, in.Rev, InstrSent).Scan(&had); err != nil {
+				WHERE session_id = ? AND epoch = ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome = ?`,
+				x.ID, epoch, in.ID, in.Rev, InstrSent).Scan(&had); err != nil {
 				return "", err
 			}
 			if had > 0 {
@@ -776,14 +759,14 @@ func (s *Service) deliverInstructions(ctx context.Context, t *tx, x *AgentSessio
 			// rows when already sent or cut in this epoch.
 			if outcomes[n] == InstrSent {
 				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
-					WHERE session_id = ? AND id > ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome = ?`,
-					x.ID, epochAfterID, in.ID, in.Rev, InstrSent).Scan(&had); err != nil {
+					WHERE session_id = ? AND epoch = ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome = ?`,
+					x.ID, epoch, in.ID, in.Rev, InstrSent).Scan(&had); err != nil {
 					return "", err
 				}
 			} else {
 				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
-					WHERE session_id = ? AND id > ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome IN (?, ?)`,
-					x.ID, epochAfterID, in.ID, in.Rev, InstrSent, InstrCut).Scan(&had); err != nil {
+					WHERE session_id = ? AND epoch = ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome IN (?, ?)`,
+					x.ID, epoch, in.ID, in.Rev, InstrSent, InstrCut).Scan(&had); err != nil {
 					return "", err
 				}
 			}
@@ -814,15 +797,17 @@ func (s *Service) deliverInstructions(ctx context.Context, t *tx, x *AgentSessio
 			}
 		}
 		agentID := ""
+		rowEpoch := epoch
 		if isSubagent {
 			agentID = ev.AgentID
+			rowEpoch = 0
 		}
 		var model any
 		if a.Model != "" {
 			model = a.Model
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO agent_instruction_deliveries(instruction_id, rev, session_id, project_id, agent_id, agent_type, model, event, source, chars, outcome, created_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, in.ID, in.Rev, x.ID, x.projectID, agentID, a.AgentType, model, ev.Event, ev.Source, len(in.Body), outcomes[n], s.hookTime(ev)); err != nil {
+		if _, err := t.ExecContext(ctx, `INSERT INTO agent_instruction_deliveries(instruction_id, rev, session_id, project_id, agent_id, agent_type, model, event, source, chars, outcome, created_at, epoch)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, in.ID, in.Rev, x.ID, x.projectID, agentID, a.AgentType, model, ev.Event, ev.Source, len(in.Body), outcomes[n], now, rowEpoch); err != nil {
 			return "", err
 		}
 		if outcomes[n] == InstrSent {

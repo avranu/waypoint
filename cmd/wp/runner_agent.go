@@ -315,6 +315,8 @@ func opencodePluginHasModelSync(path string) bool {
 	return err == nil && v >= 5
 }
 
+const cursorMaxPromptBytes = 100 << 10
+
 func formatRunnerInstructionsPrompt(instr, prompt string) string {
 	instr = strings.TrimSpace(instr)
 	if instr == "" {
@@ -323,21 +325,52 @@ func formatRunnerInstructionsPrompt(instr, prompt string) string {
 	return "<agent-instructions>\n" + instr + "\n</agent-instructions>\n\n" + prompt
 }
 
+// directRunnerInstructions returns the claimed main-thread instructions to
+// inject directly into a cold CLI invocation when hooks are inactive or the
+// job is unreported.
+func directRunnerInstructions(run *jobRun, in agentJob) string {
+	if run == nil || run.claimed == nil || in.ResumeSession != "" {
+		return ""
+	}
+	instr := strings.TrimSpace(run.claimed.Instructions)
+	if instr == "" {
+		return ""
+	}
+	if !in.Unreported && runnerHooksActive(in.CLI) {
+		return ""
+	}
+	return instr
+}
+
+// applyDirectRunnerInstructions applies direct runner instructions to a CLI
+// invocation. For cursor-agent, instructions are omitted when prepending them
+// would push an otherwise valid prompt over cursor-agent's 100 KB argv limit.
+func applyDirectRunnerInstructions(in agentJob, directInstructions string) (jobIn agentJob, claudeAppend string, delivered bool) {
+	jobIn = in
+	if directInstructions == "" {
+		return jobIn, "", false
+	}
+	if in.CLI == "claude" {
+		return jobIn, directInstructions, true
+	}
+	combined := formatRunnerInstructionsPrompt(directInstructions, in.Prompt)
+	if in.CLI == "cursor" && len(askForJSON(in.Prompt, in.JSONSchema)) <= cursorMaxPromptBytes && len(askForJSON(combined, in.JSONSchema)) > cursorMaxPromptBytes {
+		return jobIn, "", false
+	}
+	jobIn.Prompt = combined
+	return jobIn, "", true
+}
+
 // runAgentCLI builds and runs one CLI invocation in work. When allowResumeFallback
 // is true (a resumed warm audit session), recoverable resume failures (driver
 // error, non-quota CLI error, empty answer, or invalid JSON when JSONSchema is
 // required) return resumeFailReason so execAgent can evict the warm lease and
 // fall back once to a fresh cold checkout + session.
 func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, bin, path, bare, work string, env []string, baseSHA string, clock *jobClock, preConflict *preRoundConflict, pushed *bool, allowResumeFallback bool) agentCLIAttempt {
-	var directInstructions string
-	if run != nil && run.claimed != nil && strings.TrimSpace(run.claimed.Instructions) != "" && in.ResumeSession == "" {
-		if in.Unreported || !runnerHooksActive(in.CLI) {
-			directInstructions = strings.TrimSpace(run.claimed.Instructions)
-		}
-	}
-	jobIn := in
-	if directInstructions != "" && in.CLI != "claude" {
-		jobIn.Prompt = formatRunnerInstructionsPrompt(directInstructions, in.Prompt)
+	rawDirect := directRunnerInstructions(run, in)
+	jobIn, claudeAppend, directDelivered := applyDirectRunnerInstructions(in, rawDirect)
+	if rawDirect != "" && !directDelivered && run != nil && run.out != nil {
+		fmt.Fprintf(run.out, "Skipping direct agent instructions for %s: prepending would exceed prompt size limit\n", in.CLI)
 	}
 	drv, err := p.buildDriver(ctx, jobIn, path, work)
 	if err != nil {
@@ -348,8 +381,11 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		}
 		return res
 	}
-	if directInstructions != "" && in.CLI == "claude" {
-		drv.args = append(drv.args, "--append-system-prompt="+directInstructions)
+	if claudeAppend != "" {
+		drv.args = append(drv.args, "--append-system-prompt="+claudeAppend)
+	}
+	if directDelivered && run != nil {
+		run.instructionsDelivered.Store(true)
 	}
 	if drv.close != nil {
 		defer drv.close()
@@ -376,7 +412,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 	if in.Unreported {
 		drvEnv[runnerUnreportedEnv] = "1"
 	}
-	if directInstructions != "" {
+	if directDelivered {
 		drvEnv[runnerInstructionsDeliveredEnv] = "1"
 	}
 	cmd.Env = append(jobEnv(os.Environ(), drvEnv, drv.keepKeys), p.jobTokenEnv(run, in)...)

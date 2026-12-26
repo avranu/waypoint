@@ -395,11 +395,14 @@ func isPlaceholderModelSegment(s string) bool {
 }
 
 func hasPlaceholderModel(s string) bool {
+	s = strings.TrimSpace(s)
 	if isPlaceholderModelSegment(s) {
 		return true
 	}
-	if _, tail, ok := strings.Cut(s, "/"); ok && isPlaceholderModelSegment(tail) {
-		return true
+	for _, seg := range strings.Split(s, "/") {
+		if isPlaceholderModelSegment(seg) {
+			return true
+		}
 	}
 	return false
 }

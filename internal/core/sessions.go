@@ -115,10 +115,11 @@ type AgentSession struct {
 	TmuxPane string `json:"tmux_pane,omitempty"`
 	URL      string `json:"url"`
 
-	userID    int64
-	projectID sql.NullInt64
-	issueID   sql.NullInt64
-	stored    string
+	userID     int64
+	projectID  sql.NullInt64
+	issueID    sql.NullInt64
+	stored     string
+	instrEpoch int64
 }
 
 // SessionProject names a session's project.
@@ -1167,7 +1168,7 @@ type sessionCacheEntry struct {
 
 const sessionCols = `s.id, s.user_id, s.machine, s.cli_id, s.cli, s.agent, s.model, s.cwd, s.repo, s.branch, s.worktree, s.project_id, s.issue_id,
 	s.title, s.state, s.wait_reason, s.last_prompt, s.last_update, s.input_tokens, s.output_tokens, s.started_at, s.last_seen_at, s.ended_at,
-	s.pending, s.finished_at, s.kind, s.task_keys, s.context_tokens, s.cache_ttl, s.warm_state, s.warm_note, s.warm_pings, s.warm_at, s.t3_thread_id, s.tmux_pane`
+	s.pending, s.finished_at, s.kind, s.task_keys, s.context_tokens, s.cache_ttl, s.warm_state, s.warm_note, s.warm_pings, s.warm_at, s.t3_thread_id, s.tmux_pane, s.instr_epoch`
 
 func scanSession(sc interface{ Scan(...any) error }, nowMS int64) (*AgentSession, error) {
 	var x AgentSession
@@ -1178,7 +1179,7 @@ func scanSession(sc interface{ Scan(...any) error }, nowMS int64) (*AgentSession
 	var c SessionCache
 	if err := sc.Scan(&x.ID, &x.userID, &x.Machine, &x.CLIID, &x.CLI, &x.Agent, &x.Model, &x.Cwd, &x.Repo, &x.Branch, &wt, &x.projectID, &x.issueID,
 		&x.Title, &x.stored, &x.WaitReason, &x.LastPrompt, &x.LastUpdate, &x.InputTokens, &x.OutputTokens, &started, &seen, &ended,
-		&x.Pending, &finished, &x.Kind, &taskKeys, &x.ContextTokens, &c.TTL, &c.Decision, &c.Note, &c.Pings, &warmAt, &x.T3ThreadID, &x.TmuxPane); err != nil {
+		&x.Pending, &finished, &x.Kind, &taskKeys, &x.ContextTokens, &c.TTL, &c.Decision, &c.Note, &c.Pings, &warmAt, &x.T3ThreadID, &x.TmuxPane, &x.instrEpoch); err != nil {
 		return nil, err
 	}
 	if c.TTL != "" || c.Decision != "" {
@@ -2408,7 +2409,12 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 	}
 	switch ev.Event {
 	case "SessionStart":
-		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET ended_at = NULL WHERE id = ?`, x.ID); err != nil {
+		if ev.Source != "resume" && strings.TrimSpace(ev.AgentID) == "" {
+			x.instrEpoch++
+			if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET ended_at = NULL, instr_epoch = ? WHERE id = ?`, x.instrEpoch, x.ID); err != nil {
+				return err
+			}
+		} else if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET ended_at = NULL WHERE id = ?`, x.ID); err != nil {
 			return err
 		}
 		if x.stored == SessionEnded {

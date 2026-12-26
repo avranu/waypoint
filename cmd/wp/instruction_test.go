@@ -361,6 +361,28 @@ func TestCrossHarnessInstructionParity(t *testing.T) {
 	if strings.Contains(supStart, "MUSE-RULE") || strings.Contains(supStart, "ALL-RULE") {
 		t.Fatalf("runner SessionStart with WAYPOINT_RUNNER_INSTRUCTIONS_DELIVERED=1 should suppress duplicate instructions, got %q", supStart)
 	}
+	if !strings.Contains(supStart, `"serverOk":true`) {
+		t.Fatalf("live OpenCode hook reply missing serverOk:true (6587.1), got %q", supStart)
+	}
+	// 7b. Real wp hook run against unreachable server omits serverOk so OpenCode retries (6587.1, c12117).
+	{
+		origServer := os.Getenv("WAYPOINT_SERVER")
+		t.Setenv("WAYPOINT_SERVER", "http://127.0.0.1:1")
+		deadCLI := &cli{dir: t.TempDir()}
+		deadCLI.cfg.Server = "http://127.0.0.1:1"
+		deadCLI.cfg.Token = "bad"
+		deadCLI.out, deadCLI.err = &bytes.Buffer{}, &bytes.Buffer{}
+		var deadOut bytes.Buffer
+		deadPayload, _ := json.Marshal(map[string]any{
+			"session_id": "oc-down-1", "cwd": s.repo, "hook_event_name": "PostModelSwitch",
+			"source": "context", "to_model": "opencode-go/deepseek-v4.1-flash", "model": "opencode-go/deepseek-v4.1-flash",
+		})
+		hookRun(deadCLI, harness.ByName("opencode"), harness.KindEvent, bytes.NewReader(deadPayload), &deadOut, false)
+		t.Setenv("WAYPOINT_SERVER", origServer)
+		if strings.Contains(deadOut.String(), "serverOk") {
+			t.Fatalf("unreachable server OpenCode reply must omit serverOk, got %q", deadOut.String())
+		}
+	}
 	supCtx := runHook("opencode", harness.KindEvent, map[string]any{
 		"session_id": "oc-runner-1", "cwd": s.repo, "hook_event_name": "PostModelSwitch",
 		"source": "context", "to_model": "opencode-go/deepseek-v4.1-flash", "model": "opencode-go/deepseek-v4.1-flash",
@@ -373,6 +395,26 @@ func TestCrossHarnessInstructionParity(t *testing.T) {
 	}
 	if afterDeepShow := s.wp("instruction", "show", "3"); afterDeepShow != beforeDeepShow {
 		t.Fatalf("HTTP X-Waypoint-Runner-Instructions-Delivered header failed to suppress server telemetry for #3:\nbefore:\n%s\nafter:\n%s", beforeDeepShow, afterDeepShow)
+	}
+
+	// 8. End-to-end 6587.2: OpenCode UserPromptSubmit carrying from_model after
+	// session.model.selected synchronously enforces Model Watch stop policy.
+	t.Setenv(runnerJobEnv, "")
+	t.Setenv(runnerInstructionsDeliveredEnv, "")
+	s.asHuman()
+	s.wp("modelwatch", "policy", "--action", "stop", "--trigger", "any_downgrade")
+	s.asAgent()
+	_ = runHook("opencode", harness.KindEvent, map[string]any{
+		"session_id": "oc-dg-1", "cwd": s.repo, "hook_event_name": "SessionStart",
+		"model": "anthropic/claude-opus-5-5",
+	})
+	dgPrompt := runHook("opencode", harness.KindEvent, map[string]any{
+		"session_id": "oc-dg-1", "cwd": s.repo, "hook_event_name": "UserPromptSubmit",
+		"prompt": "continue on weaker model", "from_model": "anthropic/claude-opus-5-5",
+		"model": "opencode-go/deepseek-v4.1-flash",
+	})
+	if !strings.Contains(dgPrompt, `"stop":true`) || !strings.Contains(dgPrompt, "stopReason") {
+		t.Fatalf("OpenCode UserPromptSubmit downgrade with from_model did not stop turn synchronously (6587.2): %q", dgPrompt)
 	}
 }
 
@@ -493,6 +535,117 @@ func TestRunnerHeadlessInstructionDelivery(t *testing.T) {
 	}
 	if !strings.Contains(env, runnerInstructionsDeliveredEnv+"=1\n") {
 		t.Errorf("codex without active hooks missing %s=1", runnerInstructionsDeliveredEnv)
+	}
+
+	// 4c. Cursor prompt near 100 KB limit omits direct instructions instead of failing cursorDriver (c12121).
+	{
+		oldActive := runnerHooksActive
+		runnerHooksActive = func(string) bool { return false }
+		t.Cleanup(func() { runnerHooksActive = oldActive })
+		t.Setenv("FAKE_ARGS", argsLog)
+		t.Setenv("FAKE_STDIN", stdinLog)
+		t.Setenv("FAKE_ENV", envLog)
+		t.Setenv("FAKE_KIND", "cursor")
+		oldPass := runnerEnvPass
+		runnerEnvPass = map[string]bool{"FAKE_ARGS": true, "FAKE_STDIN": true, "FAKE_ENV": true, "FAKE_KIND": true}
+		t.Cleanup(func() { runnerEnvPass = oldPass })
+
+		run := &jobRun{
+			id:      43,
+			timeout: time.Minute,
+			out:     newLogSink(),
+			claimed: &claimedJob{Instructions: strings.Repeat("R", 4000)},
+		}
+		_, cancel, clock := p.jobClock(context.Background(), run, 0)
+		defer cancel()
+		pushed := false
+		nearLimitPrompt := strings.Repeat("p", cursorMaxPromptBytes-1000)
+		att := p.runAgentCLI(context.Background(), run, agentJob{
+			CLI:        "cursor",
+			Model:      "muse-ember-1.1",
+			Prompt:     nearLimitPrompt,
+			ReadOnly:   true,
+			Permission: "read",
+		}, "cursor", fakeBin, dir, work, nil, "deadbeef", clock, nil, &pushed, false)
+		if att.outcome != nil {
+			t.Fatalf("cursor near-limit prompt failed instead of omitting instructions: %+v", att.outcome)
+		}
+		if run.instructionsDelivered.Load() {
+			t.Errorf("cursor near-limit prompt should not mark instructionsDelivered")
+		}
+		eb, _ := os.ReadFile(envLog)
+		if strings.Contains(string(eb), runnerInstructionsDeliveredEnv+"=1") {
+			t.Errorf("cursor near-limit prompt should not set %s=1", runnerInstructionsDeliveredEnv)
+		}
+	}
+
+	// 4d. prePushFix injects direct instructions on codex and unreported claude while preserving
+	// WAYPOINT_RUNNER_INSTRUCTIONS_DELIVERED=1, and strips it when hooks are active (6587.4, c12115).
+	{
+		t.Setenv("FAKE_ARGS", argsLog)
+		t.Setenv("FAKE_STDIN", stdinLog)
+		t.Setenv("FAKE_ENV", envLog)
+		oldPass := runnerEnvPass
+		runnerEnvPass = map[string]bool{"FAKE_ARGS": true, "FAKE_STDIN": true, "FAKE_ENV": true, "FAKE_KIND": true}
+		t.Cleanup(func() { runnerEnvPass = oldPass })
+
+		runPrePush := func(cliName string, unreported, hooksActive bool) (args, stdin, env string) {
+			t.Helper()
+			oldActive := runnerHooksActive
+			runnerHooksActive = func(string) bool { return hooksActive }
+			t.Cleanup(func() { runnerHooksActive = oldActive })
+			t.Setenv("FAKE_KIND", cliName)
+			run := &jobRun{
+				id:      44,
+				timeout: time.Minute,
+				out:     newLogSink(),
+				claimed: &claimedJob{Instructions: "FIX-RULE: stay focused."},
+			}
+			_, cancel, clock := p.jobClock(context.Background(), run, 0)
+			defer cancel()
+			baseEnv := append(os.Environ(), runnerInstructionsDeliveredEnv+"=1")
+			model := "muse-ember-1.1"
+			if cliName == "opencode" {
+				model = "opencode-go/muse-ember-1.1"
+			}
+			fix := p.prePushFix(run, agentJob{
+				CLI:        cliName,
+				Model:      model,
+				Permission: "edit_run",
+				Unreported: unreported,
+			}, fakeBin, work, baseEnv, clock)
+			if _, err := fix(context.Background(), "FAIL: lint error"); err != nil {
+				t.Fatalf("prePushFix(%s) failed: %v", cliName, err)
+			}
+			ab, _ := os.ReadFile(argsLog)
+			sb, _ := os.ReadFile(stdinLog)
+			eb, _ := os.ReadFile(envLog)
+			return string(ab), string(sb), string(eb)
+		}
+
+		_, sb, eb := runPrePush("codex", false, false)
+		if !strings.Contains(sb, "<agent-instructions>\nFIX-RULE: stay focused.\n</agent-instructions>") {
+			t.Errorf("prePushFix(codex) missing direct instructions in stdin: %q", sb)
+		}
+		if !strings.Contains(eb, runnerInstructionsDeliveredEnv+"=1\n") {
+			t.Errorf("prePushFix(codex) missing %s=1", runnerInstructionsDeliveredEnv)
+		}
+
+		ab, _, eb := runPrePush("claude", true, true)
+		if !strings.Contains(ab, "--append-system-prompt=FIX-RULE: stay focused.\n") {
+			t.Errorf("prePushFix(unreported claude) missing --append-system-prompt=: %q", ab)
+		}
+		if !strings.Contains(eb, runnerInstructionsDeliveredEnv+"=1\n") {
+			t.Errorf("prePushFix(unreported claude) missing %s=1", runnerInstructionsDeliveredEnv)
+		}
+
+		_, sb, eb = runPrePush("opencode", false, true)
+		if strings.Contains(sb, "FIX-RULE") {
+			t.Errorf("prePushFix(opencode hooks active) should defer to hooks, got stdin: %q", sb)
+		}
+		if strings.Contains(eb, runnerInstructionsDeliveredEnv+"=1") {
+			t.Errorf("prePushFix(opencode hooks active) leaked stale %s=1 from base env", runnerInstructionsDeliveredEnv)
+		}
 	}
 
 	// 5. Verify opencodePluginHasModelSync distinguishes schema 4 vs schema 5,

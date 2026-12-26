@@ -674,7 +674,7 @@ func hookClaudeEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) 
 // evalHookEvent processes one canonical hook event for any harness and
 // returns the canonical harness.Reply plus an optional postWrite callback
 // so session-ending side effects run after stdout is written.
-func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, func()) {
+func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (outRep harness.Reply, outPost func()) {
 	if in.SessionID == "" || in.HookEventName == "" {
 		return harness.Reply{}, nil
 	}
@@ -833,6 +833,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			}
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
+		ev.FromModel, ev.RequestedModel = in.FromModel, in.RequestedModel
 		ev.ReadOnly = isReadOnlyRunnerJob()
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		prompt := in.Prompt
@@ -931,6 +932,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.PromptWithheld = true
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
+		ev.FromModel, ev.RequestedModel = in.FromModel, in.RequestedModel
 		ev.ReadOnly = isReadOnlyRunnerJob()
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
@@ -995,6 +997,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	c.hookLimit = hookLateAfter(eventHookTimeout(in.HookEventName))
 	res := c.sendSessionEvent(ev)
+	defer func() {
+		if res != nil {
+			outRep.ServerOK = true
+		}
+	}()
 	runnerSession := isRunnerSession()
 	kit := ""
 	if in.HookEventName == "SessionStart" && ev.Repo != "" && !runnerSession {
