@@ -1478,7 +1478,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	if err := ae.s.db.W.QueryRow(`INSERT INTO forges(name, kind, base_url, created_at) VALUES('fg','forgejo','https://git.test',?) RETURNING id`, now.UnixMilli()).Scan(&forgeID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Jess/waypoint', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
+	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Robin/waypoint', ?)`, ae.p.ID, forgeID, now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1488,7 +1488,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 		INSERT INTO pull_requests(
 			forge_id, repo, number, title, state, url, base_ref, head_ref,
 			head_sha, head_at, ci_state, ci_sha, created_at, updated_at
-		) VALUES(?, 'Jess/waypoint', 901, 'Clean draft PR', 'draft', 'https://git.test/Jess/waypoint/pulls/901',
+		) VALUES(?, 'Robin/waypoint', 901, 'Clean draft PR', 'draft', 'https://git.test/Robin/waypoint/pulls/901',
 			'main', 'feat/clean', 'sha901', ?, 'passed', 'sha901', ?, ?)`,
 		forgeID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
 	); err != nil {
@@ -1499,14 +1499,14 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	oneHourAgo := now.Add(-1 * time.Hour).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 50, 'ci.yml', 'push', 'main', 'sha50', 'failure', ?)`,
+		VALUES(?, 'Robin/waypoint', 50, 'ci.yml', 'push', 'main', 'sha50', 'failure', ?)`,
 		forgeID, oneHourAgo,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
-		VALUES(?, 'Jess/waypoint', 5001, 50, 'ci.yml', 'test', 'push', 'main', 'sha50', 'failure', ?, ?)`,
+		VALUES(?, 'Robin/waypoint', 5001, 50, 'ci.yml', 'test', 'push', 'main', 'sha50', 'failure', ?, ?)`,
 		forgeID, oneHourAgo, oneHourAgo+1000,
 	); err != nil {
 		t.Fatal(err)
@@ -1534,15 +1534,15 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	halfHourAgo := now.Add(-30 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 51, 'ci.yml', 'push', 'main', 'sha51', 'failure', ?)`,
+		VALUES(?, 'Robin/waypoint', 51, 'ci.yml', 'push', 'main', 'sha51', 'failure', ?)`,
 		forgeID, halfHourAgo,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
-		VALUES(?, 'Jess/waypoint', 5101, 51, 'ci.yml', 'advisories', 'push', 'main', 'sha51', 'failure', ?, ?),
-		      (?, 'Jess/waypoint', 5102, 51, 'ci.yml', 'test', 'push', 'main', 'sha51', 'success', ?, ?)`,
+		VALUES(?, 'Robin/waypoint', 5101, 51, 'ci.yml', 'advisories', 'push', 'main', 'sha51', 'failure', ?, ?),
+		      (?, 'Robin/waypoint', 5102, 51, 'ci.yml', 'test', 'push', 'main', 'sha51', 'success', ?, ?)`,
 		forgeID, halfHourAgo, halfHourAgo+1000,
 		forgeID, halfHourAgo, halfHourAgo+1000,
 	); err != nil {
@@ -1559,19 +1559,19 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	}
 
 	// 4. A push run (#52) where advisories failed AND another job was cancelled MUST still trigger main_red,
-	// and mixed-case repo in ci_runs/ci_jobs ("jess/waypoint" vs "Jess/waypoint") must still match.
+	// and mixed-case repo in ci_runs/ci_jobs ("robin/waypoint" vs "Robin/waypoint") must still match.
 	twentyMinAgo := now.Add(-20 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'jess/waypoint', 52, 'ci.yml', 'push', 'main', 'sha52', 'failure', ?)`,
+		VALUES(?, 'robin/waypoint', 52, 'ci.yml', 'push', 'main', 'sha52', 'failure', ?)`,
 		forgeID, twentyMinAgo,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
-		VALUES(?, 'jess/waypoint', 5201, 52, 'ci.yml', 'advisories', 'push', 'main', 'sha52', 'failure', ?, ?),
-		      (?, 'jess/waypoint', 5202, 52, 'ci.yml', 'test', 'push', 'main', 'sha52', 'cancelled', ?, ?)`,
+		VALUES(?, 'robin/waypoint', 5201, 52, 'ci.yml', 'advisories', 'push', 'main', 'sha52', 'failure', ?, ?),
+		      (?, 'robin/waypoint', 5202, 52, 'ci.yml', 'test', 'push', 'main', 'sha52', 'cancelled', ?, ?)`,
 		forgeID, twentyMinAgo, twentyMinAgo+1000,
 		forgeID, twentyMinAgo, twentyMinAgo+1000,
 	); err != nil {
@@ -1589,7 +1589,7 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	tenMinAgo := now.Add(-10 * time.Minute).UnixMilli()
 	if _, err := ae.s.db.W.Exec(`
 		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
-		VALUES(?, 'Jess/waypoint', 53, 'ci.yml', 'push', 'main', 'sha53', 'success', ?)`,
+		VALUES(?, 'Robin/waypoint', 53, 'ci.yml', 'push', 'main', 'sha53', 'success', ?)`,
 		forgeID, tenMinAgo,
 	); err != nil {
 		t.Fatal(err)

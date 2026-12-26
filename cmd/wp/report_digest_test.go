@@ -137,7 +137,7 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 
 	// 2. Warm run with normal moving bottleneck kind="line": MUST be QUIET and exit 0 (overflow did NOT drip!).
 	mu.Lock()
-	doctorBN = map[string]any{"kind": "line", "repo": "Jess/waypoint", "base": "main", "summary": "Jess/waypoint's merge line: 2 to merge"}
+	doctorBN = map[string]any{"kind": "line", "repo": "Robin/waypoint", "base": "main", "summary": "Robin/waypoint's merge line: 2 to merge"}
 	mu.Unlock()
 	code, out, errOut = execDigest()
 	if code != 0 {
@@ -153,9 +153,9 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 		{
 			"level": "warn",
 			"kind":  "green_unarmed_draft",
-			"repo":  "Jess/waypoint",
+			"repo":  "Robin/waypoint",
 			"pr":    901,
-			"title": "Jess/waypoint#901 is a green unarmed draft (idle 3h)",
+			"title": "Robin/waypoint#901 is a green unarmed draft (idle 3h)",
 			"next":  "wp pr merge 901 --when-ready",
 		},
 	}
@@ -180,10 +180,10 @@ func TestReportDigestDeltaOverflowAndEscalation(t *testing.T) {
 	// and main_red -> escalation MUST inspect ALL uncapped fresh items (doctor:main_red, doctor:pr_churn, doctor_problems:4).
 	mu.Lock()
 	doctorFindings = append(doctorFindings,
-		map[string]any{"level": "problem", "kind": "main_red", "repo": "Jess/waypoint", "title": "Jess/waypoint main failed"},
-		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Jess/waypoint", "title": "job A near limit"},
-		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Jess/waypoint", "title": "job B near limit"},
-		map[string]any{"level": "problem", "kind": "pr_churn", "repo": "Jess/waypoint", "pr": 897, "title": "Jess/waypoint#897 churn"},
+		map[string]any{"level": "problem", "kind": "main_red", "repo": "Robin/waypoint", "title": "Robin/waypoint main failed"},
+		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Robin/waypoint", "title": "job A near limit"},
+		map[string]any{"level": "problem", "kind": "near_limit", "repo": "Robin/waypoint", "title": "job B near limit"},
+		map[string]any{"level": "problem", "kind": "pr_churn", "repo": "Robin/waypoint", "pr": 897, "title": "Robin/waypoint#897 churn"},
 	)
 	mu.Unlock()
 
@@ -369,10 +369,10 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 				})
 			}
 		case "/api/v1/projects/WP/repos":
-			// Shared repo Jess/shared is attached to WP (even though /ci attributes it to OPEN first).
+			// Shared repo Robin/shared is attached to WP (even though /ci attributes it to OPEN first).
 			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"repo": "Jess/waypoint"},
-				{"repo": "Jess/shared"},
+				{"repo": "Robin/waypoint"},
+				{"repo": "Robin/shared"},
 			})
 		case "/api/v1/projects/EMPTY/repos":
 			_ = json.NewEncoder(w).Encode([]any{})
@@ -397,26 +397,26 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"summary": map[string]any{"running": 0, "capacity": 10, "waiting": 0, "blocked": 0},
 				"repos": []map[string]any{
-					{"repo": "Jess/waypoint", "project": "WP"},
-					{"repo": "Jess/shared", "project": "OPEN"},
-					{"repo": "Jess/openllms", "project": "OPEN"},
+					{"repo": "Robin/waypoint", "project": "WP"},
+					{"repo": "Robin/shared", "project": "OPEN"},
+					{"repo": "Robin/openllms", "project": "OPEN"},
 				},
 			})
 		case "/api/v1/ci/doctor":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"verdict":    "problem",
-				"bottleneck": map[string]any{"kind": "stalled", "repo": "Jess/openllms", "base": "main", "summary": "openllms stalled"},
+				"bottleneck": map[string]any{"kind": "stalled", "repo": "Robin/openllms", "base": "main", "summary": "openllms stalled"},
 				"findings": []map[string]any{
-					{"level": "problem", "kind": "main_red", "repo": "Jess/openllms", "title": "Jess/openllms main failed"},
-					{"level": "problem", "kind": "main_red", "repo": "Jess/shared", "title": "Jess/shared main failed"},
-					{"level": "warn", "kind": "green_unarmed_draft", "repo": "Jess/waypoint", "pr": 77, "title": "Jess/waypoint#77 green draft"},
+					{"level": "problem", "kind": "main_red", "repo": "Robin/openllms", "title": "Robin/openllms main failed"},
+					{"level": "problem", "kind": "main_red", "repo": "Robin/shared", "title": "Robin/shared main failed"},
+					{"level": "warn", "kind": "green_unarmed_draft", "repo": "Robin/waypoint", "pr": 77, "title": "Robin/waypoint#77 green draft"},
 				},
 			})
 		case "/api/v1/pulls":
 			pulls := make([]map[string]any, 0, pullsCount)
 			for i := 1; i <= pullsCount; i++ {
 				pulls = append(pulls, map[string]any{
-					"repo":   "Jess/empty",
+					"repo":   "Robin/empty",
 					"number": i,
 					"state":  "open",
 					"title":  fmt.Sprintf("PR %d", i),
@@ -442,8 +442,8 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 	t.Setenv("WAYPOINT_SERVER", srv.URL)
 	t.Setenv("WAYPOINT_TOKEN", "test-tok")
 
-	// 1. -p WP must exclude Jess/openllms doctor bottleneck/findings and OPEN autopilot stops,
-	// while STILL catching shared repo Jess/shared via /api/v1/projects/WP/repos.
+	// 1. -p WP must exclude Robin/openllms doctor bottleneck/findings and OPEN autopilot stops,
+	// while STILL catching shared repo Robin/shared via /api/v1/projects/WP/repos.
 	var out, errBuf bytes.Buffer
 	code := run([]string{"report", "digest", "-p", "WP", "--json"}, &out, &errBuf)
 	if code != 0 {
@@ -452,18 +452,18 @@ func TestReportDigestScopedFilteringAndJSONWriteError(t *testing.T) {
 	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "other project") {
 		t.Fatalf("-p WP leaked OPEN project items:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "Jess/waypoint#77") || !strings.Contains(out.String(), "Jess/shared main failed") {
+	if !strings.Contains(out.String(), "Robin/waypoint#77") || !strings.Contains(out.String(), "Robin/shared main failed") {
 		t.Fatalf("-p WP missing WP or shared-repo finding:\n%s", out.String())
 	}
 
-	// 2. -p EMPTY (project with zero repos in CI/pulls) must NOT fail open to Jess/openllms or Jess/waypoint.
+	// 2. -p EMPTY (project with zero repos in CI/pulls) must NOT fail open to Robin/openllms or Robin/waypoint.
 	out.Reset()
 	errBuf.Reset()
 	code = run([]string{"report", "digest", "-p", "EMPTY", "--json"}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("empty-repo scoped digest exit=%d, stderr=%q", code, errBuf.String())
 	}
-	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "Jess/waypoint") {
+	if strings.Contains(out.String(), "openllms") || strings.Contains(out.String(), "Robin/waypoint") {
 		t.Fatalf("-p EMPTY failed open and leaked other projects' repos:\n%s", out.String())
 	}
 
