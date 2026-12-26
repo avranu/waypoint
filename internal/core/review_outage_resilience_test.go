@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -546,4 +547,167 @@ func TestJevOutageEscalatesCooldownAndFailsOverDecisionRoutes(t *testing.T) {
 			t.Fatalf("call 2 exclude = %v, want %q cooled after timeout", gotExcludes[1], slow397B)
 		}
 	})
+}
+
+// TestToolReviewHTTPFailuresPropagateServedModelAndCoolDown proves the real
+// httpLLM CompleteWithTools -> openaiChatTools path (used by production PR
+// reviews with repo tools) preserves X-OpenLLMs-Model on non-2xx errors and
+// cools down repeatedly failing models on the review route.
+func TestToolReviewHTTPFailuresPropagateServedModelAndCoolDown(t *testing.T) {
+	const broken = "zai/glm-4.6v-flash"
+	var mu sync.Mutex
+	var excludes [][]string
+	brokenHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var ex []string
+		if rawEx, ok := body["exclude"].([]any); ok {
+			for _, x := range rawEx {
+				ex = append(ex, fmt.Sprint(x))
+			}
+		}
+		mu.Lock()
+		excludes = append(excludes, ex)
+		excludedBroken := slices.Contains(ex, broken)
+		if !excludedBroken {
+			brokenHits++
+		}
+		mu.Unlock()
+		if !excludedBroken {
+			w.Header().Set(servedModelHeader, broken)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"upstream provider failure","type":"server_error"}}`))
+			return
+		}
+		w.Header().Set(servedModelHeader, "numes/deepseek/deepseek-v4.1-flash:free")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "numes/deepseek/deepseek-v4.1-flash:free",
+			"choices": []map[string]any{{
+				"message": map[string]any{"role": "assistant", "content": `{"findings":[]}`},
+			}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	e := newEnv(t)
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	pid := e.s.gatewayID(e.ctx)
+	chain := []ChainModel{{ProviderID: pid, Model: gatewayReviewRoute}}
+	toolCfg := &llmToolConfig{
+		tools: []ToolDef{{
+			Name:        "read_file",
+			Description: "Read a file",
+			Parameters:  map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}},
+		}},
+		exec:       func(context.Context, string, json.RawMessage) string { return "" },
+		toolSystem: reviewSystemWithTools,
+	}
+	ctx := withLLMTools(withGatewayRouting(aiContext(e.ctx, "review"), reviewRouting(1)), toolCfg)
+
+	// Two consecutive 502s with X-OpenLLMs-Model: zai/glm-4.6v-flash through CompleteWithTools
+	// must attribute the failure to broken and cool it down after modelFailCooldownAfter (2).
+	for i := range modelFailCooldownAfter {
+		a := e.s.reviewOnce(ctx, chain, "diff chunk")
+		if a.err == nil {
+			t.Fatalf("call %d unexpectedly succeeded: %+v", i+1, a)
+		}
+		if len(a.log) == 0 || a.log[0].Model != broken {
+			t.Fatalf("call %d attempt model = %+v, want %q", i+1, a.log, broken)
+		}
+	}
+	if cooled, _ := e.s.coolingModels(pid, gatewayReviewRoute); !slices.Contains(cooled, broken) {
+		t.Fatalf("cooling models = %v, want %q cooled after %d tool-call 502s", cooled, broken, modelFailCooldownAfter)
+	}
+
+	// Next call excludes broken immediately and succeeds with healthy model on 1st try.
+	mu.Lock()
+	hitsBefore := brokenHits
+	mu.Unlock()
+	a := e.s.reviewOnce(ctx, chain, "diff chunk")
+	if a.err != nil {
+		t.Fatalf("post-cooldown tool review failed: %+v", a)
+	}
+	mu.Lock()
+	hitsAfter := brokenHits
+	lastEx := excludes[len(excludes)-1]
+	mu.Unlock()
+	if hitsAfter != hitsBefore {
+		t.Fatalf("broken model hit again while cooled: %d -> %d", hitsBefore, hitsAfter)
+	}
+	if !slices.Contains(lastEx, broken) {
+		t.Fatalf("post-cooldown exclude = %v, want %q", lastEx, broken)
+	}
+}
+
+// TestRecoveryRequeueSkipsDisabledAutomationAndPreservesForce proves that
+// requeueProviderDownReviews skips disabled automations and keeps opts.Force
+// (e.g. @waypoint full review) intact.
+func TestRecoveryRequeueSkipsDisabledAutomationAndPreservesForce(t *testing.T) {
+	pe := newPREnv(t, "forgejo")
+	g := &fakeGateway{answer: oneFinding, noBar: 1000}
+	gw := httptest.NewServer(g)
+	t.Cleanup(gw.Close)
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	pid := pe.s.gatewayID(pe.ctx)
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pid, gatewayReviewRoute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "verify_review", 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// PR #201 fails during outage under the review automation, then automation is disabled.
+	pe.pullHook("opened", ForgePR{Number: 201, Title: "Disabled rule PR", Author: "sam", HeadRef: "fix201", HeadSHA: "201201201aa", State: "open"})
+	done := pe.drainDown()
+	if len(done) != 1 || done[0].Status != "failed" || done[0].AutomationID == nil {
+		t.Fatalf("PR #201 failed run = %+v", done)
+	}
+	disabledAutoID := *done[0].AutomationID
+	if _, err := pe.s.db.W.Exec(`UPDATE automations SET enabled = 0 WHERE id = ?`, disabledAutoID); err != nil {
+		t.Fatal(err)
+	}
+
+	// PR #202 has a manual forced review (automation_id IS NULL, Force: true) that failed.
+	pe.pullHook("opened", ForgePR{Number: 202, Title: "Forced review PR", Author: "sam", HeadRef: "fix202", HeadSHA: "202202202bb", State: "open"})
+	pr202, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 202)
+	if err != nil || pr202 == nil {
+		t.Fatalf("prByNumber(202) = %+v %v", pr202, err)
+	}
+	if _, err := pe.s.enqueueBotRun(pe.ctx, pe.p.ID, nil, pr202, "review", reviewOptions{Force: true}, "full review", ""); err != nil {
+		t.Fatal(err)
+	}
+	pe.drainDown()
+
+	// Trigger recovery directly.
+	pe.s.requeueProviderDownReviews(pe.ctx, pe.p.ID)
+
+	var requeued201 int
+	if err := pe.s.db.R.QueryRow(`SELECT count(*) FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
+		WHERE p.number = 201 AND b.reason = ?`, recoveryRetryReason).Scan(&requeued201); err != nil {
+		t.Fatal(err)
+	}
+	if requeued201 != 0 {
+		t.Fatalf("disabled automation PR #201 was re-queued (%d times), want 0", requeued201)
+	}
+
+	var rawOpts202 string
+	if err := pe.s.db.R.QueryRow(`SELECT b.options FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
+		WHERE p.number = 202 AND b.reason = ? AND b.status = 'queued'`, recoveryRetryReason).Scan(&rawOpts202); err != nil {
+		t.Fatalf("forced review PR #202 was not re-queued: %v", err)
+	}
+	var opts202 reviewOptions
+	if err := json.Unmarshal([]byte(rawOpts202), &opts202); err != nil || !opts202.Force {
+		t.Fatalf("PR #202 re-queued options = %q (Force=%v), want Force=true preserved", rawOpts202, opts202.Force)
+	}
 }

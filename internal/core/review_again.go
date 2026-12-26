@@ -1569,9 +1569,8 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, rou
 	var used ChainModel
 	for sample := 0; sample < chatFallbackSamples; sample++ {
 		var out fbReply
-		cctx, cancel := context.WithTimeout(withGatewayRouting(aiContext(ctx, "review_again_fallback"), &gatewayRouting{prefix: "wp-review-again", paid: "never"}), decisionChatTimeout)
+		cctx := withGatewayRouting(aiContext(ctx, "review_again_fallback"), &gatewayRouting{prefix: "wp-review-again", paid: "never"})
 		u, _, err := s.runDecisionChatChain(cctx, chain, againChatFallbackSystem, state, againChatFallbackSchema, &out, decisionChatTimeout)
-		cancel()
 		if err != nil {
 			return nil, "", err
 		}

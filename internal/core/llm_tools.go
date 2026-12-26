@@ -216,6 +216,12 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			return c.openaiComplete(ctx, p, model, fallbacks, fallbackSys, prompt, schema)
 		}
 		if err != nil {
+			if served != "" {
+				return nil, served, err
+			}
+			if errors.As(err, &le) && (le.noModelAtBar() || le.status == http.StatusBadRequest) {
+				return nil, "", err
+			}
 			return nil, lastServed, err
 		}
 		if len(calls) == 0 || !allowTools {
@@ -289,6 +295,10 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 func (c *httpLLM) openaiChatTools(ctx context.Context, p *AIProvider, body map[string]any) (string, []openaiToolCall, string, error) {
 	resp, err := c.send(ctx, p, http.MethodPost, "/chat/completions", body, "text/event-stream, application/json")
 	if err != nil {
+		var le *llmError
+		if errors.As(err, &le) && le.served != "" && !le.noModelAtBar() && le.status != http.StatusBadRequest {
+			return "", nil, le.served, err
+		}
 		return "", nil, "", err
 	}
 	defer resp.Body.Close()

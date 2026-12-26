@@ -1158,10 +1158,12 @@ func (s *Service) requeueProviderDownReviews(ctx context.Context, projectID int6
 		FROM bot_runs r
 		JOIN pull_requests p ON p.id = r.pr_id
 		JOIN project_repos pr ON pr.project_id = r.project_id AND pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE AND pr.bots = 1
+		LEFT JOIN automations a ON a.id = r.automation_id
 		WHERE r.project_id = ?
 			AND r.kind = 'review'
 			AND r.status = 'failed'
 			AND substr(r.error, 1, ?) = ?
+			AND (r.automation_id IS NULL OR a.enabled = 1)
 			AND p.state IN ('open', 'draft')
 			AND p.outside = 0
 			AND p.bots_paused = 0
@@ -1212,7 +1214,6 @@ func (s *Service) requeueProviderDownReviews(ctx context.Context, projectID int6
 		}
 		var opts reviewOptions
 		_ = json.Unmarshal([]byte(c.options), &opts)
-		opts.Force = false
 		if _, err := s.enqueueBotRun(ctx, projectID, c.automationID, pr, "review", opts, recoveryRetryReason, ""); err != nil {
 			s.log.WarnContext(ctx, "re-queue review after provider recovery", "pr", pr.ID, "err", err)
 		}
