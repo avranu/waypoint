@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -1293,23 +1294,6 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		tried[rec.Model] = true
 	}
 	chain := s.periodicPrimaryChain(ctx, ownerID, rec.ProjectID, cfg, now)
-	// If the failed model was a quota safety fallback that is no longer in the
-	// chain (e.g., primary quota hold cleared mid-run), keep safety candidates
-	// available so we can still advance to the next untried model without looping.
-	if attempts < maxPeriodicJobAttempts && rec.Model != "" {
-		inChain := map[string]bool{}
-		for _, m := range chain {
-			inChain[m.Label()] = true
-		}
-		if !inChain[rec.Model] {
-			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
-				if !inChain[sf.Label()] {
-					chain = append(chain, sf)
-					inChain[sf.Label()] = true
-				}
-			}
-		}
-	}
 
 	p, err := s.projectByID(ctx, s.db.R, rec.ProjectID)
 	if err != nil {
@@ -2503,6 +2487,15 @@ func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, sche
 		in.ReadOnly = true
 		in.TokenReadOnly = false
 	}
+	if strings.EqualFold(strings.TrimSpace(in.CLI), "opencode") && opencode.IsOpenLLMs(in.Model) {
+		mModel := strings.TrimSpace(in.Model)
+		if strings.EqualFold(mModel, opencode.OpenLLMsVerify) ||
+			strings.EqualFold(mModel, opencode.OpenLLMsReview) ||
+			strings.EqualFold(mModel, opencode.OpenLLMsCode) {
+			in.GatewayWeakest = reviewFloorBar
+		}
+		in.GatewayPaid = "never"
+	}
 	b, err := json.Marshal(in)
 	if err != nil {
 		return nil, err
@@ -2915,6 +2908,9 @@ func renderVerificationMarkdown(v periodicreview.VerificationReport) string {
 // "periodic_review" or "periodic_verify") instead of conflating calls under
 // "automation" or PR "verify_review".
 func (s *Service) runPeriodicFallbackAI(ctx context.Context, task string, chainTasks []string, system, prompt string, schema map[string]any, out any) (string, error) {
+	if gatewayRoutingOf(ctx) == nil {
+		ctx = withGatewayRouting(ctx, &gatewayRouting{prefix: "wp-" + task, paid: "never"})
+	}
 	var lastErr error
 	for i, ct := range chainTasks {
 		if ctx.Err() != nil {

@@ -67,13 +67,11 @@ var loadRequestReviewSchema = sync.OnceFunc(func() {
 	requestReviewSchema = requestreview.ResponseSchema()
 })
 
-func requestReviewRouting(requestID int64, perRequestExclude bool) *gatewayRouting {
+func requestReviewRouting(requestID int64) *gatewayRouting {
 	return &gatewayRouting{
-		prefix:            fmt.Sprintf("wp-reqrev-%d", requestID),
-		paid:              "fallback",
-		weakest:           requestReviewFloorBar,
-		safetyFloor:       true,
-		perRequestExclude: perRequestExclude,
+		prefix:  fmt.Sprintf("wp-reqrev-%d", requestID),
+		paid:    "never",
+		weakest: requestReviewFloorBar,
 	}
 }
 
@@ -459,7 +457,7 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	loadRequestReviewSchema()
 	sysNoTools := requestreview.SystemPrompt(false, "")
 
-	baseCtx := withGatewayRouting(aiContext(ctx, requestReviewAITask), requestReviewRouting(requestID, false))
+	baseCtx := withGatewayRouting(aiContext(ctx, requestReviewAITask), requestReviewRouting(requestID))
 	if tc := s.requestReviewTools(ctx, r); tc != nil {
 		baseCtx = withNoToolSystem(withLLMTools(baseCtx, tc), sysNoTools)
 	}
@@ -469,7 +467,7 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	callChain := chain
 	callCtx := baseCtx
 	if len(exclude) > 0 {
-		callCtx = withGatewayRouting(withGatewayExclude(baseCtx, exclude), requestReviewRouting(requestID, true))
+		callCtx = withGatewayExclude(baseCtx, exclude)
 		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
 			callChain = filtered
 		}
@@ -580,7 +578,10 @@ func shouldFallbackWithoutExclude(err error) bool {
 	var le *llmError
 	if errors.As(err, &le) {
 		if le.noModelAtBar() {
-			return true
+			// A Retry-After no_model_at_bar signals a temporary cooldown of
+			// eligible cross-family models rather than permanent absence; wait
+			// it out instead of dropping cross-family exclusion (WP-2870).
+			return le.retryAfter <= 0 || le.retryAfter > maxGatewayWait
 		}
 		if le.status == http.StatusNotFound {
 			return true

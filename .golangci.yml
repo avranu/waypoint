@@ -3,10 +3,13 @@ version: "2"
 formatters:
   enable:
     - gofmt
-    - goimports
+    - gci
   settings:
-    goimports:
-      local-prefixes: [git.jmann.me/claude/waypoint]
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(git.jmann.me/claude/waypoint)
 
 linters:
   default: none
