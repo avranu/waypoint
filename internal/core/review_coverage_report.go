@@ -910,16 +910,16 @@ func (s *Service) prIssueLifecycleWindow(ctx context.Context, prID int64, linked
 	return w, rows.Err()
 }
 
+const roundCoverageAuditsSQL = `SELECT id, coalesce(pr_id, 0), status, purpose, ref, to_sha, weakest, model, attempts, request_key, instructions
+	FROM code_audits
+	WHERE id = ? OR request_key IN (?, ?, ?, ?) OR (request_key >= ? AND request_key < ?)
+	ORDER BY id DESC`
+
 func (s *Service) roundCoverageAudits(ctx context.Context, roundID, primaryAuditID, prID int64) ([]coverageAuditRow, error) {
-	kMain := "review-round:" + kernel.Itoa64(roundID)
-	kOther := kMain + ":other"
-	kSonnet := kMain + ":sonnet"
+	kMain, kSonnet, kOther := roundAuditKeys(roundID)
 	kOwn := kMain + ":own"
-	kFamily := kMain + ":family:%"
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(pr_id, 0), status, purpose, ref, to_sha, weakest, model, attempts, request_key, instructions
-		FROM code_audits
-		WHERE id = ? OR request_key IN (?, ?, ?, ?) OR request_key LIKE ?
-		ORDER BY id DESC`, primaryAuditID, kMain, kOther, kSonnet, kOwn, kFamily)
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := s.db.R.QueryContext(ctx, roundCoverageAuditsSQL, primaryAuditID, kMain, kOther, kSonnet, kOwn, famLo, famHi)
 	if err != nil {
 		return nil, err
 	}

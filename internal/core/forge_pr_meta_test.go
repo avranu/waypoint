@@ -13,8 +13,8 @@ func TestChangePRLabelsOnEachForge(t *testing.T) {
 	ctx := context.Background()
 
 	a, f, c := newAPIFake(t, "github")
-	a.reply["POST /repos/me/app/issues/5/labels"] = []any{}
-	a.reply["DELETE /repos/me/app/issues/5/labels/old"] = 204
+	a.setReply("POST /repos/me/app/issues/5/labels", []any{})
+	a.setReply("DELETE /repos/me/app/issues/5/labels/old", 204)
 	if err := c.ChangePRLabels(ctx, f, "me/app", 5, []string{"automerge"}, []string{"old", "gone"}); err != nil {
 		t.Fatal(err)
 	}
@@ -26,11 +26,11 @@ func TestChangePRLabelsOnEachForge(t *testing.T) {
 	}
 
 	a, f, c = newAPIFake(t, "forgejo")
-	a.reply["GET /repos/me/app/labels?limit=200"] = []map[string]any{{"id": 7, "name": "bug"}}
-	a.reply["POST /repos/me/app/labels"] = map[string]any{"id": 9, "name": "automerge"}
-	a.reply["POST /repos/me/app/issues/5/labels"] = []any{}
-	a.reply["GET /repos/me/app/issues/5/labels"] = []map[string]any{{"id": 7, "name": "Bug"}}
-	a.reply["DELETE /repos/me/app/issues/5/labels/7"] = 204
+	a.setReply("GET /repos/me/app/labels?limit=200", []map[string]any{{"id": 7, "name": "bug"}})
+	a.setReply("POST /repos/me/app/labels", map[string]any{"id": 9, "name": "automerge"})
+	a.setReply("POST /repos/me/app/issues/5/labels", []any{})
+	a.setReply("GET /repos/me/app/issues/5/labels", []map[string]any{{"id": 7, "name": "Bug"}})
+	a.setReply("DELETE /repos/me/app/issues/5/labels/7", 204)
 	if err := c.ChangePRLabels(ctx, f, "me/app", 5, []string{"bug", "automerge"}, []string{"bug"}); err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestChangePRLabelsOnEachForge(t *testing.T) {
 	}
 
 	a, f, c = newAPIFake(t, "gitlab")
-	a.reply["PUT /projects/me%2Fapp/merge_requests/5"] = map[string]any{}
+	a.setReply("PUT /projects/me%2Fapp/merge_requests/5", map[string]any{})
 	if err := c.ChangePRLabels(ctx, f, "me/app", 5, []string{"a", "b"}, []string{"c"}); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestRequestReviewersOnEachForge(t *testing.T) {
 	ctx := context.Background()
 	for _, kind := range []string{"github", "forgejo"} {
 		a, f, c := newAPIFake(t, kind)
-		a.reply["POST /repos/me/app/pulls/5/requested_reviewers"] = map[string]any{}
+		a.setReply("POST /repos/me/app/pulls/5/requested_reviewers", map[string]any{})
 		if err := c.RequestReviewers(ctx, f, "me/app", 5, []string{"ann", "bo"}); err != nil {
 			t.Fatal(err)
 		}
@@ -67,16 +67,16 @@ func TestRequestReviewersOnEachForge(t *testing.T) {
 		}
 	}
 	a, f, c := newAPIFake(t, "gitlab")
-	a.reply["GET /projects/me%2Fapp/merge_requests/5"] = map[string]any{"reviewers": []map[string]any{{"id": 3}}}
-	a.reply["GET /users?username=ann"] = []map[string]any{{"id": 11}}
-	a.reply["PUT /projects/me%2Fapp/merge_requests/5"] = map[string]any{}
+	a.setReply("GET /projects/me%2Fapp/merge_requests/5", map[string]any{"reviewers": []map[string]any{{"id": 3}}})
+	a.setReply("GET /users?username=ann", []map[string]any{{"id": 11}})
+	a.setReply("PUT /projects/me%2Fapp/merge_requests/5", map[string]any{})
 	if err := c.RequestReviewers(ctx, f, "me/app", 5, []string{"ann"}); err != nil {
 		t.Fatal(err)
 	}
 	if ids, _ := a.call("PUT", "/projects/me%2Fapp/merge_requests/5").body["reviewer_ids"].([]any); len(ids) != 2 || ids[0] != 3.0 || ids[1] != 11.0 {
 		t.Errorf("gitlab reviewer ids = %v", ids)
 	}
-	a.reply["GET /users?username=nobody"] = []map[string]any{}
+	a.setReply("GET /users?username=nobody", []map[string]any{})
 	if err := c.RequestReviewers(ctx, f, "me/app", 5, []string{"nobody"}); err == nil || !strings.Contains(err.Error(), "nobody") {
 		t.Errorf("unknown user: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestCreatePRDraft(t *testing.T) {
 	ctx := context.Background()
 	for kind, want := range map[string]string{"github": "Fix", "forgejo": "WIP: Fix"} {
 		a, f, c := newAPIFake(t, kind)
-		a.reply["POST /repos/me/app/pulls"] = map[string]any{"number": 5, "title": want, "html_url": "x", "state": "open"}
+		a.setReply("POST /repos/me/app/pulls", map[string]any{"number": 5, "title": want, "html_url": "x", "state": "open"})
 		if _, err := c.CreatePR(ctx, f, "me/app", NewPR{Title: "Fix", Head: "h", Base: "main", Draft: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -96,7 +96,7 @@ func TestCreatePRDraft(t *testing.T) {
 		}
 	}
 	a, f, c := newAPIFake(t, "gitlab")
-	a.reply["POST /projects/me%2Fapp/merge_requests"] = map[string]any{"iid": 5, "title": "Draft: Fix", "state": "opened"}
+	a.setReply("POST /projects/me%2Fapp/merge_requests", map[string]any{"iid": 5, "title": "Draft: Fix", "state": "opened"})
 	if _, err := c.CreatePR(ctx, f, "me/app", NewPR{Title: "Fix", Head: "h", Base: "main", Draft: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -111,9 +111,9 @@ func TestCreatePRDraft(t *testing.T) {
 func TestCreatePRLabels(t *testing.T) {
 	ctx := context.Background()
 	a, f, c := newAPIFake(t, "forgejo")
-	a.reply["GET /repos/me/app/labels?limit=200"] = []map[string]any{{"id": 7, "name": "bug"}}
-	a.reply["POST /repos/me/app/labels"] = map[string]any{"id": 9, "name": CIUrgentLabel}
-	a.reply["POST /repos/me/app/pulls"] = map[string]any{"number": 5, "title": "Fix", "html_url": "x", "state": "open"}
+	a.setReply("GET /repos/me/app/labels?limit=200", []map[string]any{{"id": 7, "name": "bug"}})
+	a.setReply("POST /repos/me/app/labels", map[string]any{"id": 9, "name": CIUrgentLabel})
+	a.setReply("POST /repos/me/app/pulls", map[string]any{"number": 5, "title": "Fix", "html_url": "x", "state": "open"})
 	pr, err := c.CreatePR(ctx, f, "me/app", NewPR{Title: "Fix", Head: "h", Base: "main", Labels: []string{CIUrgentLabel}})
 	if err != nil {
 		t.Fatal(err)
@@ -129,8 +129,8 @@ func TestCreatePRLabels(t *testing.T) {
 	}
 
 	a, f, c = newAPIFake(t, "github")
-	a.reply["POST /repos/me/app/pulls"] = map[string]any{"number": 5, "title": "Fix", "html_url": "x", "state": "open"}
-	a.reply["POST /repos/me/app/issues/5/labels"] = []any{}
+	a.setReply("POST /repos/me/app/pulls", map[string]any{"number": 5, "title": "Fix", "html_url": "x", "state": "open"})
+	a.setReply("POST /repos/me/app/issues/5/labels", []any{})
 	if pr, err = c.CreatePR(ctx, f, "me/app", NewPR{Title: "Fix", Head: "h", Base: "main", Labels: []string{CIUrgentLabel}}); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestCreatePRLabels(t *testing.T) {
 	}
 
 	a, f, c = newAPIFake(t, "gitlab")
-	a.reply["POST /projects/me%2Fapp/merge_requests"] = map[string]any{"iid": 5, "title": "Fix", "state": "opened"}
+	a.setReply("POST /projects/me%2Fapp/merge_requests", map[string]any{"iid": 5, "title": "Fix", "state": "opened"})
 	if _, err := c.CreatePR(ctx, f, "me/app", NewPR{Title: "Fix", Head: "h", Base: "main", Labels: []string{CIUrgentLabel}}); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestReactTwiceOnForgejo(t *testing.T) {
 // Only Forgejo needs that: GitHub answers a repeat itself and deletes by id.
 func TestReactOnGitHubDeletesNothing(t *testing.T) {
 	a, f, c := newAPIFake(t, "github")
-	a.reply["POST /repos/me/app/issues/5/reactions"] = map[string]any{"id": 1}
+	a.setReply("POST /repos/me/app/issues/5/reactions", map[string]any{"id": 1})
 	if _, err := c.React(context.Background(), f, "me/app", 5, "", "+1"); err != nil {
 		t.Fatal(err)
 	}
