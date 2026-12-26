@@ -101,7 +101,10 @@ func (p *runnerProc) pushMoved(ctx context.Context, run *jobRun, bare, work stri
 				return nil
 			}
 			result["commits"], result["files"], result["rebased"] = []string{}, []string{}, true
-			delete(result, "commit")
+			// Record tip as the commit held_patch was verified against so the
+			// server pins verifyHeld and roundMatchesHead to tip instead of the
+			// stale pre-move baseSHA once pr.HeadSHA advances.
+			result["commit"] = tip
 			delete(result, "diff")
 			delete(result, "own_files")
 			delete(result, "lines")

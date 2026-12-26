@@ -1379,9 +1379,23 @@ func TestCIDoctorPreservesHelperPanelAfterGatewayCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 		ae.work()
-		cVerify := ae.takeOn(gwBox)
-		cPlain := ae.takeOn(gwBox)
-		cFailed := ae.takeOn(gwBox)
+		// Match claimed jobs to audits by JobID rather than takeOn order,
+		// since async event dispatch can start the three audits in any order.
+		claimsByID := map[int64]*RunnerClaim{}
+		for range 3 {
+			c := ae.takeOn(gwBox)
+			claimsByID[c.ID] = c
+		}
+		claimFor := func(a *CodeAudit) *RunnerClaim {
+			got := ae.audit(a.ID)
+			if got.JobID == nil || claimsByID[*got.JobID] == nil {
+				t.Fatalf("audit %d missing claimed job (JobID=%v)", a.ID, got.JobID)
+			}
+			return claimsByID[*got.JobID]
+		}
+		cVerify := claimFor(aVerify)
+		cPlain := claimFor(aPlain)
+		cFailed := claimFor(aFailed)
 		vVerify := ae.startTask(cVerify.ID)
 		vPlain := ae.startTask(cPlain.ID)
 		vFailed := ae.startTask(cFailed.ID)
