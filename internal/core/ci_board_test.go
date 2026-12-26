@@ -121,44 +121,44 @@ func TestCIBoard(t *testing.T) {
 	}
 	e.s.Forges = cl
 	at := func(hm string) string { return "2026-10-28T" + hm + ":00Z" }
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 100, "index_in_repo": 7, "workflow_id": "ci.yml", "status": "running", "created": at("11:50"), "started": at("11:55"),
 			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "feature", "trigger_event": "pull_request", "title": "Add things",
-			"html_url": "https://forge/acme/app/actions/runs/7"}}}
+			"html_url": "https://forge/acme/app/actions/runs/7"}}})
 	jobs := []map[string]any{
 		{"id": 1000, "run_id": 100, "name": "backend", "status": "running", "runs_on": []string{"forgejo-ci-heavy"}, "task_id": 900},
 		{"id": 1001, "run_id": 100, "name": "lint", "status": "waiting", "runs_on": []string{"forgejo-ci"}},
 		{"id": 1002, "run_id": 100, "name": "deploy", "status": "blocked", "runs_on": []string{"forgejo-ci"}, "needs": []string{"backend", "lint"}},
 		{"id": 1003, "run_id": 100, "name": "gpu", "status": "waiting", "runs_on": []string{"gpu"}},
 	}
-	a.reply["GET /repos/acme/app/actions/runs/100/jobs"] = jobs
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = map[string]any{"workflow_runs": []map[string]any{
-		{"id": 900, "name": "backend", "run_number": 7, "workflow_id": "ci.yml", "status": "running", "created_at": at("11:55"), "updated_at": at("11:59"), "run_started_at": at("11:55")}}}
+	a.setReply("GET /repos/acme/app/actions/runs/100/jobs", jobs)
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running", map[string]any{"workflow_runs": []map[string]any{
+		{"id": 900, "name": "backend", "run_number": 7, "workflow_id": "ci.yml", "status": "running", "created_at": at("11:55"), "updated_at": at("11:59"), "run_started_at": at("11:55")}}})
 	task := func(id, run int, name, status, start, end string) map[string]any {
 		return map[string]any{"id": id, "name": name, "run_number": run, "workflow_id": "ci.yml", "status": status, "head_sha": "old",
 			"created_at": at(start), "run_started_at": at(start), "updated_at": at(end), "url": "https://forge/acme/app/actions/runs/1/jobs/0"}
 	}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 900, "name": "backend", "run_number": 7, "workflow_id": "ci.yml", "status": "running", "created_at": at("11:55"), "updated_at": at("11:59"), "run_started_at": at("11:55")},
 		task(803, 6, "lint", "failure", "10:31", "10:33"),
 		task(802, 6, "backend", "success", "10:05", "10:19"),
 		task(801, 5, "lint", "success", "09:40", "09:42"),
 		task(800, 5, "backend", "success", "09:00", "09:10"),
 		task(799, 4, "backend", "success", "08:00", "08:12"),
-	}}
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{
+	}})
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 60, "index_in_repo": 6, "workflow_id": "ci.yml", "status": "failure", "created": at("10:00")},
 		{"id": 50, "index_in_repo": 5, "workflow_id": "ci.yml", "status": "success", "created": at("08:55")},
-	}}
-	a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+	}})
+	a.setReply("GET /admin/actions/runners?page=1&limit=50", 403)
 	none := map[string]any{"workflow_runs": []map[string]any{}}
-	a.reply["GET /repos/acme/vanished/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/vanished/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 300, "index_in_repo": 3, "workflow_id": "ci.yml", "status": "running", "created": "2026-10-28T11:50:00Z", "started": "2026-10-28T11:55:00Z",
-			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "main", "trigger_event": "push", "title": "Gone"}}}
-	a.reply["GET /repos/acme/vanished/actions/tasks?page=1&limit=50&status=running"] = none
-	a.reply["GET /repos/acme/vanished/actions/tasks?page=1&limit=50"] = none
-	a.reply["GET /repos/acme/vanished/actions/runs?page=1&limit=50"] = none
-	a.reply["GET /repos/acme/switched/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = none
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "main", "trigger_event": "push", "title": "Gone"}}})
+	a.setReply("GET /repos/acme/vanished/actions/tasks?page=1&limit=50&status=running", none)
+	a.setReply("GET /repos/acme/vanished/actions/tasks?page=1&limit=50", none)
+	a.setReply("GET /repos/acme/vanished/actions/runs?page=1&limit=50", none)
+	a.setReply("GET /repos/acme/switched/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", none)
 
 	b, err := e.s.CIBoard(e.ctx, e.admin)
 	if err != nil {
@@ -248,17 +248,17 @@ func TestCIBoardActionsOff(t *testing.T) {
 		}
 	}
 	e.s.Forges = cl
-	a.reply["GET /repos/acme/off/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = 404
-	a.reply["GET /repos/acme/broken/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = 500
-	a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+	a.setReply("GET /repos/acme/off/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", 404)
+	a.setReply("GET /repos/acme/broken/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", 500)
+	a.setReply("GET /admin/actions/runners?page=1&limit=50", 403)
 	none := map[string]any{"workflow_runs": []map[string]any{}}
-	a.reply["GET /repos/acme/vanished/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/vanished/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 300, "index_in_repo": 3, "workflow_id": "ci.yml", "status": "running", "created": "2026-10-28T11:50:00Z", "started": "2026-10-28T11:55:00Z",
-			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "main", "trigger_event": "push", "title": "Gone"}}}
-	a.reply["GET /repos/acme/vanished/actions/tasks?page=1&limit=50&status=running"] = none
-	a.reply["GET /repos/acme/vanished/actions/tasks?page=1&limit=50"] = none
-	a.reply["GET /repos/acme/vanished/actions/runs?page=1&limit=50"] = none
-	a.reply["GET /repos/acme/switched/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = none
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "main", "trigger_event": "push", "title": "Gone"}}})
+	a.setReply("GET /repos/acme/vanished/actions/tasks?page=1&limit=50&status=running", none)
+	a.setReply("GET /repos/acme/vanished/actions/tasks?page=1&limit=50", none)
+	a.setReply("GET /repos/acme/vanished/actions/runs?page=1&limit=50", none)
+	a.setReply("GET /repos/acme/switched/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", none)
 
 	b, err := e.s.CIBoard(e.ctx, e.admin)
 	if err != nil {
@@ -316,12 +316,12 @@ func TestCIBoardDayBeyondPageCap(t *testing.T) {
 		}
 		e.s.Forges = cl
 		empty := map[string]any{"workflow_runs": []map[string]any{}}
-		a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = empty
-		a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = empty
-		a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = empty
-		a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+		a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", empty)
+		a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running", empty)
+		a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", empty)
+		a.setReply("GET /admin/actions/runners?page=1&limit=50", 403)
 		for page := 1; page <= 10; page++ {
-			a.reply[fmt.Sprintf("GET /repos/acme/app/actions/tasks?page=%d&limit=50", page)] = map[string]any{"workflow_runs": tasks[min(len(tasks), (page-1)*50):min(len(tasks), page*50)]}
+			a.setReply(fmt.Sprintf("GET /repos/acme/app/actions/tasks?page=%d&limit=50", page), map[string]any{"workflow_runs": tasks[min(len(tasks), (page-1)*50):min(len(tasks), page*50)]})
 		}
 		if err := e.s.SetCIPool(e.ctx, e.admin, f.ID, []CIPoolRunner{{Name: "pool", Labels: []string{"forgejo-ci"}, Capacity: 10}}); err != nil {
 			t.Fatal(err)
@@ -455,22 +455,22 @@ func TestCIBoardSlowJobKeptHistory(t *testing.T) {
 	}
 	e.s.Forges = cl
 	at := func(d time.Duration) string { return now.Add(-d).Format(time.RFC3339) }
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 100, "index_in_repo": 9, "workflow_id": "ci.yml", "status": "running", "created": at(61 * time.Minute), "started": at(60 * time.Minute),
-			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "feature", "trigger_event": "pull_request", "title": "Add things"}}}
-	a.reply["GET /repos/acme/app/actions/runs/100/jobs"] = []map[string]any{
-		{"id": 1000, "run_id": 100, "name": "tests", "status": "running", "runs_on": []string{"forgejo-ci"}, "task_id": 900}}
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "abc", "prettyref": "feature", "trigger_event": "pull_request", "title": "Add things"}}})
+	a.setReply("GET /repos/acme/app/actions/runs/100/jobs", []map[string]any{
+		{"id": 1000, "run_id": 100, "name": "tests", "status": "running", "runs_on": []string{"forgejo-ci"}, "task_id": 900}})
 	running := map[string]any{"id": 900, "name": "tests", "run_number": 9, "workflow_id": "ci.yml", "status": "running",
 		"created_at": at(60 * time.Minute), "updated_at": at(time.Minute), "run_started_at": at(60 * time.Minute)}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = map[string]any{"workflow_runs": []map[string]any{running}}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{running,
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running", map[string]any{"workflow_runs": []map[string]any{running}})
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{running,
 		{"id": 899, "name": "lint", "run_number": 9, "workflow_id": "ci.yml", "status": "success", "head_sha": "abc",
 			"created_at": at(60 * time.Minute), "run_started_at": at(60 * time.Minute), "updated_at": at(58 * time.Minute)},
 		{"id": 898, "name": "tests", "run_number": 8, "workflow_id": "ci.yml", "status": "failure", "head_sha": "old",
 			"created_at": at(3 * time.Hour), "run_started_at": at(3 * time.Hour), "updated_at": at(3*time.Hour - time.Minute)},
-	}}
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{}}
-	a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+	}})
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{}})
+	a.setReply("GET /admin/actions/runners?page=1&limit=50", 403)
 	if err := e.s.SetCIPool(e.ctx, e.admin, f.ID, []CIPoolRunner{{Name: "pool", Labels: []string{"forgejo-ci"}, Capacity: 4}}); err != nil {
 		t.Fatal(err)
 	}
@@ -550,26 +550,26 @@ func TestCIBoardUrgentCandidatePriority(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{
 		{"id": 100, "index_in_repo": 8165, "workflow_id": "ci.yml", "status": "running", "created": at(-10 * time.Minute),
 			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "aaa", "prettyref": "feat-old", "trigger_event": "pull_request", "title": "Old PR",
 			"html_url": "https://forge/acme/app/actions/runs/8165"},
 		{"id": 200, "index_in_repo": 8170, "workflow_id": "ci.yml", "status": "waiting", "created": at(-1 * time.Minute),
 			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "bbb", "prettyref": "wp-queue/main/900-my3bj76t-urgent", "trigger_event": "push", "title": "Merge line candidate: main + #900",
 			"html_url": "https://forge/acme/app/actions/runs/8170"},
-	}}
-	a.reply["GET /repos/acme/app/actions/runs/100/jobs"] = []map[string]any{
+	}})
+	a.setReply("GET /repos/acme/app/actions/runs/100/jobs", []map[string]any{
 		{"id": 1001, "run_id": 100, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
 		{"id": 1002, "run_id": 100, "name": "backend shard 2", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
-	}
-	a.reply["GET /repos/acme/app/actions/runs/200/jobs"] = []map[string]any{
+	})
+	a.setReply("GET /repos/acme/app/actions/runs/200/jobs", []map[string]any{
 		{"id": 2001, "run_id": 200, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-urgent"}},
-	}
+	})
 	none := map[string]any{"workflow_runs": []map[string]any{}}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = none
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = none
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = none
-	a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running", none)
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", none)
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", none)
+	a.setReply("GET /admin/actions/runners?page=1&limit=50", 403)
 
 	b, err := e.s.CIBoard(e.ctx, e.admin)
 	if err != nil {
