@@ -393,7 +393,7 @@ func openCodeDSN(dbPath string) string {
 // archiveOpenCode reads OpenCode sessions from opencode.db (strictly read-only)
 // and uploads any new or updated session as redacted, gzip-compressed JSONL
 // pieces into transcript_pieces (kind="opencode").
-func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
+func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration, includeHarnesses bool) {
 	if a.stop != "" && !a.dry {
 		return
 	}
@@ -518,7 +518,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	}
 	for _, s := range sessions {
 		inHookTree := matchesHookTree(s.ID)
-		if o.OnlyFiles && a.hasHookSessions() && !inHookTree {
+		if (o.OnlyFiles || !includeHarnesses) && a.hasHookSessions() && !inHookTree {
 			continue
 		}
 		est := max(s.EstBytes, 1)

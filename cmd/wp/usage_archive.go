@@ -326,10 +326,10 @@ func withArchiveAgainLock(path string, fn func()) {
 	archiveAgainMu.Lock()
 	defer archiveAgainMu.Unlock()
 	if lf, err := os.OpenFile(path+".flock", os.O_CREATE|os.O_RDWR, 0o600); err == nil { // #nosec G304 -- our own lock-sibling flock
+		defer func() { _ = lf.Close() }()
 		if unlock, err := fileLock(lf); err == nil {
 			defer unlock()
 		}
-		defer func() { _ = lf.Close() }()
 	}
 	fn()
 }
@@ -697,8 +697,8 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 			res.PendingFiles++
 		}
 	}
-	if includeHarnesses || (o.OnlyFiles && a.hasHookSessions()) {
-		a.archiveOpenCode(o, since)
+	if includeHarnesses || a.hasHookSessions() {
+		a.archiveOpenCode(o, since, includeHarnesses)
 	}
 	res.OlderFiles, res.OlderBytes = 0, 0
 	if !o.Hook && !o.OnlyFiles && (!o.All || o.Since != 0) {

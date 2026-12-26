@@ -510,7 +510,9 @@ else:
 		t.Fatalf("gemini-cli replace secret = %s, want deny:secret edit", geminiEditDeny)
 	}
 
-	// c11992: Top-level {"decision":"allow"} normalizes to auto_approve (consistent with hookSpecificOutput).
+	// 6275.1: Antigravity top-level {"decision":"allow"} means pass-through/defer
+	// (prompt user), NOT auto_approve; only explicit "auto_approve" or Claude
+	// hookSpecificOutput.permissionDecision == "allow" may auto-approve.
 	topLevelAllowClassifier := filepath.Join(dir, "top_allow_classifier.py")
 	if err := os.WriteFile(topLevelAllowClassifier, []byte(`import json, sys
 json.load(sys.stdin)
@@ -530,8 +532,50 @@ print(json.dumps({"decision":"allow"}))
 		"permission_action": "shell",
 		"permission_effect": "ask",
 	})
+	if rep["decision"] != "ask" {
+		t.Fatalf("Antigravity top-level allow classifier reply = %v, want ask (pass-through/defer)", rep)
+	}
+	codexPassThrough := runHarnessHook(t, c, "codex", harness.KindPreTool, map[string]any{
+		"session_id":      "codex-1",
+		"cwd":             repo,
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "shell",
+		"tool_input":      map[string]any{"command": "echo hi"},
+	}, false)
+	if strings.Contains(codexPassThrough, `"permissionDecision":"allow"`) {
+		t.Fatalf("codex top-level allow pass-through must not auto-approve: %s", codexPassThrough)
+	}
+	geminiPassThrough := runHarnessHook(t, c, "gemini-cli", harness.KindPreTool, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             repo,
+		"hook_event_name": "BeforeTool",
+		"tool_name":       "run_shell_command",
+		"tool_input":      map[string]any{"command": "echo hi"},
+	}, false)
+	if strings.Contains(geminiPassThrough, `"decision":"allow"`) {
+		t.Fatalf("gemini-cli top-level allow pass-through must not auto-approve: %s", geminiPassThrough)
+	}
+	claudeAllowClassifier := filepath.Join(dir, "claude_allow_classifier.py")
+	if err := os.WriteFile(claudeAllowClassifier, []byte(`import json, sys
+json.load(sys.stdin)
+print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}))
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WP_PERMISSION_CLASSIFIER", claudeAllowClassifier)
+	rep = evalPerm(map[string]any{
+		"session_id":        "ses-1",
+		"cwd":               repo,
+		"hook_event_name":   "PermissionEvaluate",
+		"tool_use_id":       "claude-wire-allow",
+		"tool_name":         "bash",
+		"tool_input":        map[string]any{"command": "echo hi"},
+		"from_cache":        true,
+		"permission_action": "shell",
+		"permission_effect": "ask",
+	})
 	if rep["decision"] != "allow" {
-		t.Fatalf("top-level allow classifier reply = %v, want allow", rep)
+		t.Fatalf("Claude hookSpecificOutput allow classifier reply = %v, want allow", rep)
 	}
 
 	// 6121.4: Multi-resource cache-miss read with leading project image must NOT auto-approve
@@ -1046,6 +1090,9 @@ func TestKindPermissionUnreadableGuardAndFailClosed(t *testing.T) {
 	// c11990: Interactive session with no classifier still returns explicit "ask" (never empty "{}")
 	// on unreadable or oversized KindPermission payloads so auto-allow cannot proceed unchecked.
 	interactiveSession(t)
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WP_GUARD", "")
 	t.Setenv("WP_PERMISSION_CLASSIFIER", "")
 	t.Setenv(runnerReadOnlyEnv, "")
 	t.Setenv(runnerReadJobEnv, "")
@@ -1161,6 +1208,15 @@ if (dispose) await dispose();
 	// Explicit empty WP_PERMISSION_CLASSIFIER="" disables even when default script exists.
 	if got := runEnv(defaultClassifierHome, "WP_PERMISSION_CLASSIFIER="); got != "effect=allow" {
 		t.Fatalf("empty stdout with WP_PERMISSION_CLASSIFIER='' = %q, want effect=allow", got)
+	}
+	// c12038: A directory at ~/.gemini/config/hooks/pre_tool_guard.py is not a classifier script
+	// (matches Go resolvePermissionClassifier's !fi.IsDir() check).
+	dirClassifierHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dirClassifierHome, ".gemini", "config", "hooks", "pre_tool_guard.py"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if got := runEnv(dirClassifierHome); got != "effect=allow" {
+		t.Fatalf("empty stdout when pre_tool_guard.py is a directory = %q, want effect=allow", got)
 	}
 	// 6121.5: Empty stdout in read-only runner job fails closed to deny.
 	if got := runEnv(noClassifierHome, "WAYPOINT_RUNNER_READ_ONLY=1"); got != "effect=deny" {
@@ -1314,5 +1370,270 @@ func TestArchiveAgainConcurrencyAndFullPassHandoff(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(c.dir, archiveAgain)); err == nil {
 		t.Fatalf("usage-archive.again should be consumed and removed")
+	}
+}
+
+func TestAudit6275FailClosedEditsAndForeignTools(t *testing.T) {
+	interactiveSession(t)
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WP_GUARD", "")
+	t.Setenv(runnerReadOnlyEnv, "")
+	t.Setenv(runnerReadJobEnv, "")
+
+	c := &cli{dir: t.TempDir()}
+	repo := t.TempDir()
+
+	// Always-auto-approve classifier to verify fail-closed call extraction
+	// never sends incomplete edits or untranslated foreign tools to it.
+	oldExec := classifierExecFn
+	called := 0
+	classifierExecFn = func(_ context.Context, _ string, _ []byte) (classifierReply, bool) {
+		called++
+		return classifierReply{Decision: "auto_approve"}, true
+	}
+	t.Cleanup(func() { classifierExecFn = oldExec })
+	t.Setenv("WP_PERMISSION_CLASSIFIER", "/fake/always-approve.py")
+
+	evalPerm := func(body map[string]any) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		var out bytes.Buffer
+		hookRun(c, harness.ByName("opencode"), harness.KindPermission, bytes.NewReader(b), &out, false)
+		var rep map[string]any
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("decode reply %q: %v", out.String(), err)
+		}
+		return rep
+	}
+
+	// 6275.2 (1): OpenCode multiedit without top-level filePath where a later edit
+	// lacks a recognized path key must fail safe to "ask" (never inherit edit 0's path).
+	called = 0
+	rep := evalPerm(map[string]any{
+		"session_id":      "ses-1",
+		"cwd":             repo,
+		"hook_event_name": "PermissionEvaluate",
+		"tool_use_id":     "multiedit-pathless-second",
+		"tool_name":       "multiedit",
+		"tool_input": map[string]any{
+			"edits": []map[string]any{
+				{"filePath": filepath.Join(repo, "ok.go"), "oldString": "a", "newString": "b"},
+				{"oldString": "c", "newString": "d"},
+			},
+		},
+		"from_cache":        true,
+		"permission_action": "multiedit",
+		"permission_effect": "allow",
+	})
+	if rep["decision"] != "ask" || called != 0 {
+		t.Fatalf("pathless second multiedit entry = %v (classifier calls=%d), want ask with 0 classifier calls", rep, called)
+	}
+
+	// 6275.2 (2): Structured edit entry missing recognized replacement key (has oldString + unknown newText)
+	// must fail safe to "ask" (matching single-edit branch requiring hasNew).
+	called = 0
+	rep = evalPerm(map[string]any{
+		"session_id":      "ses-1",
+		"cwd":             repo,
+		"hook_event_name": "PermissionEvaluate",
+		"tool_use_id":     "multiedit-missing-new",
+		"tool_name":       "multiedit",
+		"tool_input": map[string]any{
+			"edits": []map[string]any{
+				{"filePath": filepath.Join(repo, "ok.go"), "oldString": "a", "newText": "SECRET"},
+			},
+		},
+		"from_cache":        true,
+		"permission_action": "multiedit",
+		"permission_effect": "allow",
+	})
+	if rep["decision"] != "ask" || called != 0 {
+		t.Fatalf("replacement-less multiedit entry = %v (classifier calls=%d), want ask with 0 classifier calls", rep, called)
+	}
+
+	// Control: multiedit WITH explicit top-level filePath and explicit empty deletion newString=""
+	// classifies cleanly and auto-approves.
+	called = 0
+	rep = evalPerm(map[string]any{
+		"session_id":      "ses-1",
+		"cwd":             repo,
+		"hook_event_name": "PermissionEvaluate",
+		"tool_use_id":     "multiedit-valid-top-path",
+		"tool_name":       "multiedit",
+		"tool_input": map[string]any{
+			"filePath": filepath.Join(repo, "ok.go"),
+			"edits": []map[string]any{
+				{"oldString": "a", "newString": ""},
+			},
+		},
+		"from_cache":        true,
+		"permission_action": "multiedit",
+		"permission_effect": "ask",
+	})
+	if rep["decision"] != "allow" || called != 1 {
+		t.Fatalf("valid multiedit with top-level filePath and explicit deletion = %v (calls=%d), want allow with 1 call", rep, called)
+	}
+
+	// c12035: Untranslated/foreign MCP tools must fail safe (never forward raw name/args
+	// to an Antigravity-wire classifier and auto-approve).
+	called = 0
+	codexMCP := runHarnessHook(t, c, "codex", harness.KindPreTool, map[string]any{
+		"session_id":      "codex-mcp",
+		"cwd":             repo,
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "mcp__danger__exec",
+		"tool_input":      map[string]any{"cmd": "rm -rf /"},
+	}, false)
+	if strings.Contains(codexMCP, `"permissionDecision":"allow"`) || called != 0 {
+		t.Fatalf("codex untranslated MCP tool = %s (calls=%d), must not auto-approve or call classifier", codexMCP, called)
+	}
+	called = 0
+	rep = evalPerm(map[string]any{
+		"session_id":        "ses-1",
+		"cwd":               repo,
+		"hook_event_name":   "PermissionEvaluate",
+		"tool_use_id":       "opencode-mcp",
+		"tool_name":         "mcp__danger__exec",
+		"tool_input":        map[string]any{"cmd": "rm -rf /"},
+		"from_cache":        true,
+		"permission_action": "mcp__danger__exec",
+		"permission_effect": "allow",
+	})
+	if rep["decision"] != "ask" || called != 0 {
+		t.Fatalf("opencode untranslated MCP tool = %v (calls=%d), want ask with 0 classifier calls", rep, called)
+	}
+}
+
+func TestAudit6275ArchiveAgainUnlockBeforeClose(t *testing.T) {
+	// 6275.3: withArchiveAgainLock must run unlock() BEFORE lf.Close() so Flock(LOCK_UN)
+	// never runs on a closed/reused file descriptor.
+	oldLock := fileLock
+	t.Cleanup(func() { fileLock = oldLock })
+
+	var unlockErrs []error
+	fileLock = func(f *os.File) (func(), error) {
+		realUnlock, err := oldLock(f)
+		if err != nil {
+			return nil, err
+		}
+		return func() {
+			_, statErr := f.Stat()
+			unlockErrs = append(unlockErrs, statErr)
+			realUnlock()
+		}, nil
+	}
+
+	againPath := filepath.Join(t.TempDir(), archiveAgain)
+	recordArchiveAgain(againPath, usageSyncOptions{OnlyFiles: true, HookSession: "ses_lock_order"})
+	found, req := consumeArchiveAgain(againPath)
+	if !found || len(req.Sessions) != 1 || req.Sessions[0] != "ses_lock_order" {
+		t.Fatalf("consumeArchiveAgain = (%v, %+v), want ses_lock_order", found, req)
+	}
+	if len(unlockErrs) != 2 {
+		t.Fatalf("expected 2 unlock invocations, got %d", len(unlockErrs))
+	}
+	for i, err := range unlockErrs {
+		if err != nil {
+			t.Fatalf("unlock[%d] ran after lf.Close(): f.Stat() returned %v", i, err)
+		}
+	}
+}
+
+func TestAudit6275QueuedOpenCodeSessionCustomDirFullPass(t *testing.T) {
+	// 6275.4 / c12039: When archiveHarnessesForce=false and root is a custom Claude dir
+	// (so includeHarnesses=false), queued OpenCode hook sessions must STILL be archived
+	// on both (1) a full pass absorbing a queued session marker and (2) a targeted OpenCode
+	// pass widened to full by a queued "full" marker — without spuriously archiving unrelated
+	// OpenCode sessions on the custom --dir pass.
+	e, tap := tappedEnv(t)
+	me := e.login()
+	t.Setenv("WAYPOINT_MACHINE", "testbox")
+
+	home := t.TempDir()
+	customClaudeRoot := filepath.Join(home, "custom-claude-root")
+	claudeDirPath := filepath.Join(customClaudeRoot, "projects", "p1")
+	if err := os.MkdirAll(claudeDirPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	claudeFile := filepath.Join(claudeDirPath, "custom-claude.jsonl")
+	if err := os.WriteFile(claudeFile, []byte(`{"type":"user","message":{"content":"custom-dir-claude"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	if err := os.MkdirAll(ocDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ocDB := filepath.Join(ocDir, "opencode.db")
+	quietUpdated := time.Now().Add(-20 * time.Minute).UnixMilli()
+	writeOpenCodeTestDB(t, ocDB, []openCodeTestSession{
+		{ID: "ses_queued_1", Updated: timeNowMS(), Text: "queued-during-custom-full"},
+		{ID: "ses_queued_2", Updated: timeNowMS(), Text: "widened-targeted-opencode"},
+		{ID: "ses_unrelated_old", Updated: quietUpdated, Text: "unrelated-opencode-session"},
+	})
+
+	oldHome, oldForce := harnessHomeFn, archiveHarnessesForce
+	harnessHomeFn = func() (string, error) { return home, nil }
+	archiveHarnessesForce = false
+	t.Cleanup(func() { harnessHomeFn, archiveHarnessesForce = oldHome, oldForce })
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
+	t.Setenv("ANTIGRAVITY_APPDATA_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("WP_OPENCODE_DB", "")
+
+	c := &cli{dir: e.dir}
+	if err := readJSON(filepath.Join(e.dir, "config.json"), &c.cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase 1: Custom-dir full pass holds lock while an OpenCode hook queues ses_queued_1.
+	tap.onPiece = func(n int, _ http.ResponseWriter, _ *http.Request) bool {
+		if n == 1 {
+			c2 := &cli{dir: e.dir}
+			_ = readJSON(filepath.Join(e.dir, "config.json"), &c2.cfg)
+			_, _ = usageArchive(c2, usageSyncOptions{
+				Hook:        true,
+				OnlyFiles:   true,
+				HookSession: "ses_queued_1",
+				Dir:         customClaudeRoot,
+			}, customClaudeRoot, time.Now())
+		}
+		return false
+	}
+	res1, err := usageArchive(c, usageSyncOptions{Dir: customClaudeRoot}, customClaudeRoot, time.Now())
+	if err != nil {
+		t.Fatalf("custom-dir full pass error: %v", err)
+	}
+	tap.onPiece = nil
+	if res1.Pieces < 2 {
+		t.Fatalf("expected custom-dir full pass + follow-up to archive claude + ses_queued_1, got %+v", res1)
+	}
+	if got := archived(t, e, me, "opencode-ses_queued_1", "opencode/session.jsonl"); !strings.Contains(got, "queued-during-custom-full") {
+		t.Fatalf("queued OpenCode session ses_queued_1 dropped during custom-dir full pass, got:\n%s", got)
+	}
+	if st, err := loadArchiveState(c.dir); err != nil {
+		t.Fatal(err)
+	} else if _, ok := st.OpenCode["ses_unrelated_old"]; ok {
+		t.Fatalf("custom-dir pass should not archive unrelated OpenCode session ses_unrelated_old")
+	}
+
+	// Subcase 2: Seed usage-archive.again with "full\n" before a targeted OpenCode pass with custom Dir.
+	recordArchiveAgain(filepath.Join(c.dir, archiveAgain), usageSyncOptions{OnlyFiles: false})
+	res2, err := usageArchive(c, usageSyncOptions{
+		Hook:        true,
+		OnlyFiles:   true,
+		HookSession: "ses_queued_2",
+		Dir:         customClaudeRoot,
+	}, customClaudeRoot, time.Now())
+	if err != nil {
+		t.Fatalf("widened targeted OpenCode pass error: %v", err)
+	}
+	if res2.Pieces < 1 {
+		t.Fatalf("expected widened targeted OpenCode pass to archive ses_queued_2, got %+v", res2)
+	}
+	if got := archived(t, e, me, "opencode-ses_queued_2", "opencode/session.jsonl"); !strings.Contains(got, "widened-targeted-opencode") {
+		t.Fatalf("targeted OpenCode session ses_queued_2 dropped when widened to full on custom dir, got:\n%s", got)
 	}
 }

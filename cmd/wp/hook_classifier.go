@@ -48,16 +48,17 @@ type classifierReply struct {
 	} `json:"hookSpecificOutput"`
 }
 
+// normalized converts either Antigravity-wire top-level decisions or Claude
+// Code hookSpecificOutput decisions into our internal tri-state vocabulary
+// ("deny", "auto_approve", or pass-through/ask).
+//
+// Per Antigravity's PreToolUse contract (internal/harness/antigravity.go),
+// top-level "allow" means pass-through/defer to default user confirmation,
+// whereas only explicit "auto_approve" skips confirmation. By contrast, Claude
+// Code's hookSpecificOutput.permissionDecision uses "allow" to auto-approve.
 func (r classifierReply) normalized() (decision, reason string) {
 	if r.Decision != "" {
-		switch r.Decision {
-		case "allow":
-			return "auto_approve", r.Reason
-		case "deny":
-			return "deny", r.Reason
-		default:
-			return r.Decision, r.Reason
-		}
+		return r.Decision, r.Reason
 	}
 	if r.HookSpecificOutput != nil {
 		switch r.HookSpecificOutput.PermissionDecision {
@@ -331,15 +332,13 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 				} else {
 					oldStr, hasOld := lookupMapString(em, "old_string", "oldString", "TargetContent", "Target")
 					newStr, hasNew := lookupMapString(em, "new_string", "newString", "ReplacementContent", "Replacement")
-					if !hasNew && (!hasOld || strings.TrimSpace(oldStr) == "") {
+					if !hasNew {
 						return nil
 					}
 					if hasOld {
 						args["TargetContent"] = oldStr
 					}
-					if hasNew {
-						args["ReplacementContent"] = newStr
-					}
+					args["ReplacementContent"] = newStr
 				}
 				calls = append(calls, classifierToolCall{
 					Name: "replace_file_content",
@@ -480,23 +479,12 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		}
 		return calls
 
-	case "":
-		// Unrecognized cache-miss permission action: fail safe to "ask".
-		return nil
-
 	default:
-		args := m
-		if rawMap != nil {
-			args = rawMap
-		}
-		name := ev.RawToolName
-		if name == "" {
-			name = ev.ToolName
-		}
-		return []classifierToolCall{{
-			Name: name,
-			Args: args,
-		}}
+		// Unrecognized or untranslated tool (including cache-miss "" and
+		// foreign/MCP tools without an Antigravity-wire mapping): fail safe
+		// so callers prompt the user rather than asking an Antigravity-wire
+		// classifier to interpret an unknown tool name or raw/empty args.
+		return nil
 	}
 }
 
