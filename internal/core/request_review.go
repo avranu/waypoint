@@ -945,18 +945,10 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 	return nil
 }
 
-// resolveRequestReviewRef verifies that the candidate ref exists on the forge
-// before pinning repoTools to it, falling back from an unpushed local session
-// branch to baseRef (audit #4907.1). Returns ("", "") if no verified ref can be
-// read on the forge.
-func resolveRequestReviewRef(ctx context.Context, cl ForgePRs, f *Forge, repo, sessionBranch, baseRef string) (ref, label string) {
-	var branches []string
-	if sessionBranch != "" {
-		branches = []string{sessionBranch}
-	}
-	return resolveRequestReviewRefs(ctx, cl, f, repo, branches, baseRef)
-}
-
+// resolveRequestReviewRefs verifies that a candidate ref exists on the forge
+// before pinning repoTools to it, falling back from unpushed local/PR branches
+// to baseRef (audit #4907.1, WP-2857). Returns ("", "") if no verified ref can
+// be read on the forge.
 func resolveRequestReviewRefs(ctx context.Context, cl ForgePRs, f *Forge, repo string, branches []string, baseRef string) (ref, label string) {
 	candidates := make([]string, 0, len(branches)+1)
 	for _, br := range branches {
