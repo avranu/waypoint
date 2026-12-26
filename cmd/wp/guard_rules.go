@@ -2664,31 +2664,6 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 	if !isFetcher(name) {
 		return nil
 	}
-	// An unquoted argument that expands to whitespace (or under a custom IFS)
-	// word-splits in bash into extra URLs or extra flags such as -x/--config.
-	if len(g.open) == len(args) {
-		vars := g.cmdVars()
-		for i, a := range args {
-			if !g.open[i] || (!strings.Contains(a, "$") && !strings.Contains(a, subPlaceholder)) {
-				continue
-			}
-			if _, hasIFS := vars["IFS"]; hasIFS {
-				return hit(ruleDownload, "fetching with an unquoted expansion under custom IFS ("+cut(a, 60)+")", name, cut(a, 80))
-			}
-			if tooManyCandidates(a, vars) {
-				return hit(ruleDownload, "fetching with an expansion the guard can't read ("+cut(a, 60)+")", name, cut(a, 80))
-			}
-			exps, fit := expandShellVars(a, g.site.home, vars, false, &g.expandSteps)
-			if !fit || g.expandSteps > maxGuardTotalSteps {
-				return hit(ruleDownload, "fetching with an expansion the guard can't read ("+cut(a, 60)+")", name, cut(a, 80))
-			}
-			for _, exp := range exps {
-				if strings.ContainsAny(exp, " \t\n\r") {
-					return hit(ruleDownload, "fetching with an unquoted expansion that splits into multiple arguments ("+cut(a, 60)+")", name, cut(a, 80))
-				}
-			}
-		}
-	}
 	argOpen := func(raw string) bool {
 		if len(g.open) != len(args) {
 			return false
@@ -2813,6 +2788,35 @@ func (g *guard) downloadHit(name string, args []string) *guardHit {
 			}
 		}
 	}
+	// An unquoted argument that expands to whitespace, empty string, an
+	// unresolved variable/substitution, or under a custom IFS can word-split
+	// in bash into extra URLs or injected flags such as -x/--config.
+	if len(g.open) == len(args) {
+		vars := g.cmdVars()
+		for i, a := range args {
+			if !g.open[i] || (!strings.Contains(a, "$") && !strings.Contains(a, subPlaceholder)) {
+				continue
+			}
+			if _, hasIFS := vars["IFS"]; hasIFS {
+				return hit(ruleDownload, "fetching with an unquoted expansion under custom IFS ("+cut(a, 60)+")", name, cut(a, 80))
+			}
+			if tooManyCandidates(a, vars) {
+				return hit(ruleDownload, "fetching with an expansion the guard can't read ("+cut(a, 60)+")", name, cut(a, 80))
+			}
+			exps, fit := expandShellVars(a, g.site.home, vars, false, &g.expandSteps)
+			if !fit || g.expandSteps > maxGuardTotalSteps {
+				return hit(ruleDownload, "fetching with an expansion the guard can't read ("+cut(a, 60)+")", name, cut(a, 80))
+			}
+			for _, exp := range exps {
+				if exp == "" || strings.ContainsAny(exp, " \t\n\r") {
+					return hit(ruleDownload, "fetching with an unquoted expansion that splits into multiple arguments ("+cut(a, 60)+")", name, cut(a, 80))
+				}
+				if hasUnresolvedNonServerVar(exp, vars) {
+					return hit(ruleDownload, "fetching with an unquoted expansion the guard can't read ("+cut(a, 60)+")", name, cut(a, 80))
+				}
+			}
+		}
+	}
 	if len(deferCheckWgetExec) > 0 {
 		if h := g.wgetExecuteHit(name, deferCheckWgetExec, argOpen, false); h != nil {
 			return h
@@ -2873,10 +2877,20 @@ func isServerVarAuthority(auth string) bool {
 	return rest == "" || (len(rest) > 1 && rest[0] == ':' && isDigits(rest[1:]))
 }
 
-func hasUnresolvedNonServerVar(exp string) bool {
+func serverVarTainted(auth string, vars map[string][]string) bool {
+	for _, name := range []string{"WAYPOINT_SERVER", "WP_SERVER"} {
+		if (strings.HasPrefix(auth, "$"+name) || strings.HasPrefix(auth, "${"+name+"}")) &&
+			slices.Contains(vars[name], guardUnknownVal) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnresolvedNonServerVar(exp string, vars map[string][]string) bool {
 	if !strings.Contains(exp, "://") {
 		auth, tail := splitURLAuthority(exp)
-		if isServerVarAuthority(auth) {
+		if isServerVarAuthority(auth) && !serverVarTainted(auth, vars) {
 			return strings.Contains(tail, "$") || strings.Contains(tail, subPlaceholder)
 		}
 	}
@@ -2912,7 +2926,7 @@ func (g *guard) expandFetchValues(raw string, allowEmptyLiteral, unquoted bool) 
 		if exp == "" || strings.ContainsAny(exp, " \t\n\r") {
 			return nil, false
 		}
-		if unquoted && hasUnresolvedNonServerVar(exp) {
+		if unquoted && hasUnresolvedNonServerVar(exp, vars) {
 			return nil, false
 		}
 	}
@@ -3210,7 +3224,7 @@ func hostish(u string) bool {
 // can't be known. $WAYPOINT_SERVER stands for the server's host.
 func (g *guard) urlHost(raw string) string {
 	r, _ := splitURLAuthority(raw)
-	if isServerVarAuthority(r) {
+	if isServerVarAuthority(r) && !serverVarTainted(r, g.cmdVars()) {
 		return g.server
 	}
 	if i := strings.LastIndex(r, "@"); i >= 0 {
@@ -3569,6 +3583,93 @@ func (g *guard) gitConfigFlagHit(args []string) *guardHit {
 					return h
 				}
 			}
+		}
+	}
+	if verb == "config" {
+		return g.gitConfigSubcommandHit(args[subIdx:])
+	}
+	return nil
+}
+
+func (g *guard) gitConfigSubcommandHit(subArgs []string) *guardHit {
+	if len(subArgs) == 0 {
+		return nil
+	}
+	explicitWrite := false
+	switch subArgs[0] {
+	case "list", "get", "unset", "remove-section":
+		return nil
+	case "edit", "rename-section":
+		return hit(ruleGuard, "modifying git config via "+subArgs[0], "git", "config "+subArgs[0])
+	case "set":
+		explicitWrite = true
+		subArgs = subArgs[1:]
+	}
+	readAction := false
+	deleteAction := false
+	unknownFlag := ""
+	var pos []string
+	for i := 0; i < len(subArgs); i++ {
+		a := subArgs[i]
+		if a == "--" {
+			pos = append(pos, subArgs[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			pos = append(pos, a)
+			continue
+		}
+		name, _, hasVal := strings.Cut(a, "=")
+		switch name {
+		case "-l", "--list", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool":
+			readAction = true
+		case "--unset", "--unset-all", "--remove-section":
+			deleteAction = true
+		case "-e", "--edit", "--rename-section":
+			return hit(ruleGuard, "modifying git config via "+name, "git", "config "+a)
+		case "--add", "--replace-all", "--append":
+			explicitWrite = true
+		case "-f", "--file", "--blob", "--type", "--default", "--comment", "--value":
+			if !hasVal {
+				if i+1 >= len(subArgs) {
+					return hit(ruleGuard, "configuring git with an incomplete flag ("+a+")", "git", "config "+a)
+				}
+				i++
+			}
+		case "--local", "--global", "--system", "--worktree", "--bool", "--int", "--bool-or-int", "--path",
+			"--expiry-date", "--no-type", "-z", "--null", "--name-only", "--show-origin", "--show-scope",
+			"--includes", "--no-includes", "--fixed-value", "--no-fixed-value", "--all", "--no-all",
+			"--no-append", "--regexp", "--show-names", "-h", "--help":
+		default:
+			if strings.HasPrefix(a, "-f") && len(a) > 2 {
+				continue
+			}
+			if unknownFlag == "" {
+				unknownFlag = a
+			}
+		}
+	}
+	if !explicitWrite && (readAction || deleteAction) && unknownFlag == "" {
+		return nil
+	}
+	if !explicitWrite && len(pos) < 2 && unknownFlag == "" {
+		return nil
+	}
+	if unknownFlag != "" {
+		return hit(ruleGuard, "configuring git with an option the guard can't verify ("+unknownFlag+")", "git", "config "+unknownFlag)
+	}
+	if len(pos) < 2 {
+		return hit(ruleGuard, "configuring git with arguments the guard can't verify", "git", "config")
+	}
+	rawKey, rawVal := pos[0], pos[1]
+	keys, keysOK := g.expandGitConfigValues(rawKey)
+	if !keysOK {
+		return gitDangerousConfigHit(rawKey, nil, false, "config "+rawKey)
+	}
+	vals, valsOK := g.expandGitConfigValues(rawVal)
+	for _, k := range keys {
+		if h := gitDangerousConfigHit(k, vals, valsOK, "config "+rawKey); h != nil {
+			return h
 		}
 	}
 	return nil
