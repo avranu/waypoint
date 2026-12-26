@@ -22,7 +22,7 @@ const short = (repo: string) => repo.slice(repo.lastIndexOf('/') + 1)
 
 /**
  * Lets an admin uncheck repos before discovery makes projects for them.
- * Unchecked repos are skipped for good (automatic projects leave them be).
+ * Unchecked repos are ignored (automatic projects leave them be) until offered again.
  */
 export function DiscoverPicker({
   forge,
@@ -38,20 +38,35 @@ export function DiscoverPicker({
   onConfirm: (attach: string[], skip: string[]) => void
 }) {
   const [picked, setPicked] = useState<Set<string>>(new Set())
+  const [offeredAgain, setOfferedAgain] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
   useEffect(() => {
-    setPicked(new Set(repos.map((r) => r.repo)))
+    setOfferedAgain(new Set())
+    setPicked(new Set(repos.filter((r) => !r.ignored).map((r) => r.repo)))
     setFilter('')
-  }, [repos])
+  }, [forge, repos])
+  const ignored = useMemo(
+    () => repos.filter((r) => r.ignored && !offeredAgain.has(r.repo)),
+    [repos, offeredAgain],
+  )
+  const offered = useMemo(
+    () => repos.filter((r) => !r.ignored || offeredAgain.has(r.repo)),
+    [repos, offeredAgain],
+  )
+  const offerAgain = (repo: string) => {
+    setOfferedAgain((prev) => new Set(prev).add(repo))
+    setPicked((prev) => new Set(prev).add(repo))
+  }
   const groups = useMemo(() => {
     const m = new Map<string, DiscoveredRepo[]>()
-    for (const r of repos) m.set(owner(r.repo), [...(m.get(owner(r.repo)) ?? []), r])
+    for (const r of offered) m.set(owner(r.repo), [...(m.get(owner(r.repo)) ?? []), r])
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b))
-  }, [repos])
+  }, [offered])
   const needle = filter.trim().toLowerCase()
   const shown = groups
     .map(([g, list]) => [g, list.filter((r) => r.repo.toLowerCase().includes(needle))] as const)
     .filter(([, list]) => list.length > 0)
+  const shownIgnored = ignored.filter((r) => r.repo.toLowerCase().includes(needle))
   const set = (list: DiscoveredRepo[], on: boolean) => {
     const next = new Set(picked)
     for (const r of list)
@@ -60,7 +75,8 @@ export function DiscoverPicker({
     setPicked(next)
   }
   const visible = shown.flatMap(([, list]) => list)
-  const chosen = repos.filter((r) => picked.has(r.repo))
+  const chosen = offered.filter((r) => picked.has(r.repo))
+  const totalMade = projectsMade(offered)
   const made = projectsMade(chosen)
   const box = 'size-4 shrink-0 accent-[var(--wp-accent)]'
   return (
@@ -71,7 +87,9 @@ export function DiscoverPicker({
       footer={
         <>
           <span className="mr-auto text-xs text-subtle">
-            {chosen.length} of {repos.length} selected
+            {offered.length > 0
+              ? `${chosen.length} of ${offered.length} selected`
+              : `${ignored.length} ignored`}
           </span>
           <Button variant="ghost" disabled={busy} onClick={onCancel}>
             Cancel
@@ -82,23 +100,26 @@ export function DiscoverPicker({
             onClick={() =>
               onConfirm(
                 chosen.map((r) => r.repo),
-                repos.filter((r) => !picked.has(r.repo)).map((r) => r.repo),
+                offered.filter((r) => !picked.has(r.repo) && !r.ignored).map((r) => r.repo),
               )
             }
           >
-            {chosen.length === 0
-              ? 'Skip all'
-              : made === 0
-                ? 'Attach'
-                : `Create ${made} ${made === 1 ? 'project' : 'projects'}`}
+            {offered.length === 0
+              ? 'Done'
+              : chosen.length === 0
+                ? 'Skip all'
+                : made === 0
+                  ? 'Attach'
+                  : `Create ${made} ${made === 1 ? 'project' : 'projects'}`}
           </Button>
         </>
       }
     >
       <div className="sticky top-0 z-10 space-y-2 border-b border-line bg-raised p-3">
         <p className="text-[13px] text-muted">
-          These would make {projectsMade(repos)} projects. Uncheck the repositories you don't want:
-          they won't get projects now or later. You can still attach one from a project's settings.
+          {offered.length > 0
+            ? `These would make ${totalMade} ${totalMade === 1 ? 'project' : 'projects'}. Uncheck the repositories you don't want: they'll be ignored, so automatic projects skip them. You can offer one again here later, or attach it from a project's settings.`
+            : 'No new repositories to offer. Ignored repositories are listed below; offer one again to attach it.'}
         </p>
         {repos.length > 10 && (
           <div className="relative">
@@ -112,19 +133,23 @@ export function DiscoverPicker({
             />
           </div>
         )}
-        <label className="flex cursor-pointer items-center gap-2.5 px-1 text-xs text-muted">
-          <input
-            type="checkbox"
-            className={box}
-            checked={visible.length > 0 && visible.every((r) => picked.has(r.repo))}
-            onChange={(e) => set(visible, e.target.checked)}
-          />
-          {needle ? `Select all ${visible.length} matching` : `Select all ${visible.length}`}
-        </label>
+        {offered.length > 0 && (
+          <label className="flex cursor-pointer items-center gap-2.5 px-1 text-xs text-muted">
+            <input
+              type="checkbox"
+              className={box}
+              checked={visible.length > 0 && visible.every((r) => picked.has(r.repo))}
+              onChange={(e) => set(visible, e.target.checked)}
+            />
+            {needle ? `Select all ${visible.length} matching` : `Select all ${visible.length}`}
+          </label>
+        )}
       </div>
       <div className="space-y-2 p-1.5">
-        {shown.length === 0 && (
-          <p className="p-2.5 text-[13px] text-muted">No repositories match.</p>
+        {shown.length === 0 && (offered.length > 0 || shownIgnored.length === 0) && (
+          <p className="p-2.5 text-[13px] text-muted">
+            {shownIgnored.length > 0 ? 'No offered repositories match.' : 'No repositories match.'}
+          </p>
         )}
         {shown.map(([g, list]) => (
           <div key={g}>
@@ -165,6 +190,33 @@ export function DiscoverPicker({
             </ul>
           </div>
         ))}
+        {shownIgnored.length > 0 && (
+          <div>
+            <p className="px-2 pt-2 text-[13px] font-medium">Ignored</p>
+            <p className="px-2 pb-1 text-xs text-subtle">
+              Left out earlier, or from a deleted project, so automatic projects skip them.
+            </p>
+            <ul>
+              {shownIgnored.map((r) => (
+                <li
+                  key={r.repo}
+                  className="flex min-h-9 items-center gap-2.5 rounded-lg py-1 pl-2 pr-2 text-[13px]"
+                >
+                  <span className="min-w-0 flex-1 truncate font-mono">{r.repo}</span>
+                  <Badge>ignored</Badge>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => offerAgain(r.repo)}
+                  >
+                    Offer again
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </Dialog>
   )
