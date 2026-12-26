@@ -82,6 +82,7 @@ type CIUrgentLane struct {
 // CIBottleneck is what limits how fast work merges.
 type CIBottleneck struct {
 	Kind     string   `json:"kind"` // runner, stalled, runners, line, none
+	ForgeID  int64    `json:"forge_id,omitempty"`
 	Repo     string   `json:"repo,omitempty"`
 	Base     string   `json:"base,omitempty"`
 	Step     string   `json:"step,omitempty"` // a line's: update, before_full, runner_wait, full_run, after_green
@@ -2822,7 +2823,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 		}
 		if j.OnePR > 0 {
 			add(CIFinding{Level: "info", Kind: "job_fails_with_pr", Repo: j.Repo, PR: j.OnePR,
-				Key:   fmt.Sprintf("job_fails_with_pr:%s:%s:%s:%d", strings.ToLower(j.Repo), strings.ToLower(j.Workflow), strings.ToLower(j.Name), j.OnePR),
+				Key:   fmt.Sprintf("job_fails_with_pr:%s:%s:%s:%d", strings.ToLower(j.Repo), j.Workflow, j.Name, j.OnePR),
 				Title: fmt.Sprintf("%s %s fails only with #%d in it%s", j.Repo, j.Name, j.OnePR, testsSuffix(j.Tests)),
 				Detail: fmt.Sprintf("Each of its own failures in the last day ran #%d's head: its own run, or merge queue stacks and batches with it. "+
 					"That is the pull request's failure, not a flaky job, so it isn't marked unreliable for them (it passed %d of %d runs: %s).",
@@ -2843,7 +2844,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			f.Level, f.Kind = "info", "job_recovered"
 			f.Title += fmt.Sprintf("; it passes again: its last %d runs passed", j.PassStreak)
 		}
-		f.Key = fmt.Sprintf("%s:%s:%s:%s", f.Kind, strings.ToLower(j.Repo), strings.ToLower(j.Workflow), strings.ToLower(j.Name))
+		f.Key = fmt.Sprintf("%s:%s:%s:%s", f.Kind, strings.ToLower(j.Repo), j.Workflow, j.Name)
 		if j.P50 > 0 {
 			f.Detail += fmt.Sprintf(" Its full-tier runs take %s (%s at p90).", dur(j.P50), dur(j.P90))
 		}
@@ -2911,7 +2912,7 @@ func doctorBottleneck(d *CIDoctor) {
 		case q.Ahead >= 0:
 			sum += fmt.Sprintf(", %d job%s ahead", q.Ahead, plural(q.Ahead))
 		}
-		bn := CIBottleneck{Kind: kind, Repo: queued.Repo, Base: queued.Base, Summary: sum}
+		bn := CIBottleneck{Kind: kind, ForgeID: queued.ForgeID, Repo: queued.Repo, Base: queued.Base, Summary: sum}
 		verb := "wait"
 		if queued.Moving-1 == 1 {
 			verb = "waits"
@@ -2928,7 +2929,7 @@ func doctorBottleneck(d *CIDoctor) {
 	}
 	if stalled != nil {
 		f := stalled.Front
-		d.Bottleneck = CIBottleneck{Kind: "stalled", Repo: stalled.Repo, Base: stalled.Base,
+		d.Bottleneck = CIBottleneck{Kind: "stalled", ForgeID: stalled.ForgeID, Repo: stalled.Repo, Base: stalled.Base,
 			Summary: fmt.Sprintf("%s's merge line is stalled on #%d, %d waiting behind it: %s", stalled.Repo, f.Number, stalled.Moving-1, stdcmp.Or(f.Wait, strings.ReplaceAll(f.State, "_", " "))),
 			Evidence: []string{fmt.Sprintf("its front has held the line %s; stalled after %s", dur(stalled.AtFront), dur(stalled.StallFrom)),
 				fmt.Sprintf("its babysit has been %s for %s", strings.ReplaceAll(f.State, "_", " "), dur(f.WaitFor))}}
@@ -2957,7 +2958,7 @@ func doctorBottleneck(d *CIDoctor) {
 		d.Bottleneck = CIBottleneck{Kind: "none", Summary: "Nothing: no merge line has work waiting, and the runners keep up"}
 		return
 	}
-	bn := CIBottleneck{Kind: "line", Repo: worst.Repo, Base: worst.Base}
+	bn := CIBottleneck{Kind: "line", ForgeID: worst.ForgeID, Repo: worst.Repo, Base: worst.Base}
 	head := fmt.Sprintf("%s's merge line: %d to merge one at a time", worst.Repo, worst.Moving)
 	if worst.PerMerge > 0 {
 		head += fmt.Sprintf(" at %s a merge, about %s to drain", dur(worst.PerMerge), dur(worst.Drain))

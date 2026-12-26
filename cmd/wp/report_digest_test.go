@@ -1619,11 +1619,12 @@ func TestReportDigestSeverityEscalationPRIDAndCaseSensitiveKeys(t *testing.T) {
 		}
 	})
 
-	// 3. Multi-forge PR IDs (c12249) + case-sensitive canonical server keys (c12250).
+	// 3. Multi-forge PR IDs (c12249) + multi-forge bottleneck (c12251) + case-sensitive canonical server keys (c12250).
 	t.Run("distinct_pr_ids_and_case_sensitive_doctor_keys", func(t *testing.T) {
 		var mu sync.Mutex
 		var pulls []map[string]any
 		var doctorFindings []map[string]any
+		var doctorBottleneck map[string]any
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -1635,10 +1636,14 @@ func TestReportDigestSeverityEscalationPRIDAndCaseSensitiveKeys(t *testing.T) {
 			case "/api/v1/ci":
 				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
 			case "/api/v1/ci/doctor":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				body := map[string]any{
 					"verdict":  "problem",
 					"findings": doctorFindings,
-				})
+				}
+				if doctorBottleneck != nil {
+					body["bottleneck"] = doctorBottleneck
+				}
+				_ = json.NewEncoder(w).Encode(body)
 			case "/api/v1/pulls":
 				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": pulls, "totals": map[string]any{"open_now": len(pulls)}})
 			case "/api/v1/requests":
@@ -1667,10 +1672,13 @@ func TestReportDigestSeverityEscalationPRIDAndCaseSensitiveKeys(t *testing.T) {
 			return code, res
 		}
 
-		// Tick 1: Acme/app#7 fails on forge 1 (ID 101), and Release branch + internal/Foo fail.
+		// Tick 1: Acme/app#7 fails on forge 1 (ID 101), forge 1 bottleneck is stalled, and Release branch + internal/Foo fail.
 		mu.Lock()
 		pulls = []map[string]any{
 			{"id": 101, "repo": "Acme/app", "number": 7, "state": "open", "title": "Forge 1 PR", "ci": "failed"},
+		}
+		doctorBottleneck = map[string]any{
+			"kind": "stalled", "forge_id": 1, "repo": "Acme/app", "base": "main", "summary": "forge 1 stalled",
 		}
 		doctorFindings = []map[string]any{
 			{"level": "problem", "kind": "main_red", "repo": "Acme/app", "key": "main_red:1:acme/app:Release", "title": "Release red"},
@@ -1678,24 +1686,28 @@ func TestReportDigestSeverityEscalationPRIDAndCaseSensitiveKeys(t *testing.T) {
 		}
 		mu.Unlock()
 		code, res := execJSON()
-		if code != 2 || res.ActionableCount != 3 {
-			t.Fatalf("tick 1 want 3 actionable items, got code=%d res=%+v", code, res)
+		if code != 2 || res.ActionableCount != 4 {
+			t.Fatalf("tick 1 want 4 actionable items, got code=%d res=%+v", code, res)
 		}
 
-		// Tick 2: Same repo/number Acme/app#7 fails on forge 2 (ID 202), and lowercase
-		// branch `release` + `internal/foo` fail on the same forge. ALL THREE must be fresh!
+		// Tick 2: Same repo/number Acme/app#7 fails on forge 2 (ID 202), same repo/base
+		// bottleneck stalls on forge 2, and lowercase branch `release` + `internal/foo` fail
+		// on forge 1. ALL FOUR must be fresh!
 		mu.Lock()
 		pulls = append(pulls, map[string]any{
 			"id": 202, "repo": "Acme/app", "number": 7, "state": "open", "title": "Forge 2 PR", "ci": "failed",
 		})
+		doctorBottleneck = map[string]any{
+			"kind": "stalled", "forge_id": 2, "repo": "Acme/app", "base": "main", "summary": "forge 2 stalled",
+		}
 		doctorFindings = append(doctorFindings,
 			map[string]any{"level": "problem", "kind": "main_red", "repo": "Acme/app", "key": "main_red:1:acme/app:release", "title": "release red"},
 			map[string]any{"level": "problem", "kind": "near_limit", "repo": "Acme/app", "key": "near_limit:1:acme/app:internal/foo in test", "title": "foo near limit"},
 		)
 		mu.Unlock()
 		code, res = execJSON()
-		if code != 2 || res.ActionableCount != 3 {
-			t.Fatalf("tick 2 want 3 distinct fresh items (forge2 PR#7 + lowercase release + internal/foo), got code=%d res=%+v", code, res)
+		if code != 2 || res.ActionableCount != 4 {
+			t.Fatalf("tick 2 want 4 distinct fresh items (forge2 PR#7 + forge2 bottleneck + lowercase release + internal/foo), got code=%d res=%+v", code, res)
 		}
 
 		// Tick 3: unchanged -> QUIET.

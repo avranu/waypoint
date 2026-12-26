@@ -733,17 +733,22 @@ func TestCIFindingCanonicalKeys(t *testing.T) {
 		Runs: []CIRun{
 			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "ci.yml", RunID: 901, RunNumber: 1, Event: "pull_request", Ref: "feat-1", PR: &CIPRRef{Number: 10, Urgent: true}}},
 			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "ci.yml", RunID: 902, RunNumber: 2, Event: "pull_request", Ref: "feat-1", PR: &CIPRRef{Number: 10, Urgent: true}}},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "CI.yml", RunID: 903, RunNumber: 3, Event: "pull_request", Ref: "feat-1", PR: &CIPRRef{Number: 10, Urgent: true}}},
 		},
 		Running: []CIJob{
 			{CIRef: CIRef{ForgeID: 1, Hidden: true}, JobID: 501, Name: "test", Duration: 1800, Typical: 300, Slow: 600, Overrun: true, Started: &started},
 			{CIRef: CIRef{ForgeID: 1, Hidden: true}, JobID: 502, Name: "test", Duration: 1800, Typical: 300, Slow: 600, Overrun: true, Started: &started},
 			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "ci.yml", RunID: 700}, JobID: 601, Name: "build", Duration: 1800, Typical: 300, Slow: 600, Overrun: true},
-			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "release.yml", RunID: 701}, JobID: 602, Name: "build", Duration: 1800, Typical: 300, Slow: 600, Overrun: true},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "CI.yml", RunID: 701}, JobID: 602, Name: "Build", Duration: 1800, Typical: 300, Slow: 600, Overrun: true},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "ci.yml"}, Name: "build", Duration: 1800, Typical: 300, Slow: 600, Overrun: true},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", Workflow: "CI.yml"}, Name: "Build", Duration: 1800, Typical: 300, Slow: 600, Overrun: true},
 		},
 		Queued: []CIJob{
 			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", RunID: 901}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
 			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", RunID: 902}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
+			{CIRef: CIRef{ForgeID: 1, Repo: "acme/app", RunID: 903}, Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}},
 			{RunsOn: []string{"ubuntu-22.04"}, NoRunner: true},
+			{RunsOn: []string{"Ubuntu-22.04"}, NoRunner: true},
 			{RunsOn: []string{"ubuntu-24.04"}, NoRunner: true},
 		},
 		Hosts: []CIHost{
@@ -767,10 +772,15 @@ func TestCIFindingCanonicalKeys(t *testing.T) {
 		},
 		Jobs: []CIDoctorJob{
 			{Repo: "acme/app", Workflow: "ci.yml", Name: "test", Unreliable: true, Runs: 4, Success: 1, OnePR: 12},
+			{Repo: "acme/app", Workflow: "CI.yml", Name: "Test", Unreliable: true, Runs: 4, Success: 1, OnePR: 12},
 			{Repo: "acme/app", Workflow: "nightly.yml", Name: "test", Unreliable: true, Runs: 4, Success: 1, OnePR: 12},
 		},
 	}
 	doctorFindings(d, b, now)
+	doctorBottleneck(d)
+	if d.Bottleneck.Kind != "stalled" || d.Bottleneck.ForgeID != 1 || d.Bottleneck.Base != "Release" {
+		t.Errorf("doctorBottleneck = %+v, want kind=stalled forge_id=1 base=Release", d.Bottleneck)
+	}
 	raw, err := json.Marshal(d.Findings)
 	if err != nil {
 		t.Fatal(err)
@@ -795,6 +805,7 @@ func TestCIFindingCanonicalKeys(t *testing.T) {
 		t.Errorf("urgent_lane_missed workflow key count = %d, want 2 (same key across both runs): %+v", seen["urgent_lane_missed:1:acme/app:ci.yml"], decoded)
 	}
 	for _, want := range []string{
+		"urgent_lane_missed:1:acme/app:CI.yml",
 		"line_stalled:1:acme/app:Release",
 		"line_stalled:1:acme/app:release",
 		"line_stalled:2:acme/app:Release",
@@ -804,6 +815,7 @@ func TestCIFindingCanonicalKeys(t *testing.T) {
 		"main_red:1:acme/waypoint:release",
 		"pool_idle_with_queue",
 		"no_runner:ubuntu-22.04",
+		"no_runner:Ubuntu-22.04",
 		"no_runner:ubuntu-24.04",
 		"host:1:build-1:low_disk",
 		"host:2:build-1:low_disk",
@@ -811,10 +823,14 @@ func TestCIFindingCanonicalKeys(t *testing.T) {
 		"job_overrun:hidden:1:501",
 		"job_overrun:hidden:1:502",
 		"job_overrun:1:acme/app:ci.yml:700:601",
-		"job_overrun:1:acme/app:release.yml:701:602",
+		"job_overrun:1:acme/app:CI.yml:701:602",
+		"job_overrun:1:acme/app:ci.yml:build",
+		"job_overrun:1:acme/app:CI.yml:Build",
 		"unreliable_job:acme/app:ci.yml:test",
+		"unreliable_job:acme/app:CI.yml:Test",
 		"unreliable_job:acme/app:nightly.yml:test",
 		"job_fails_with_pr:acme/app:ci.yml:test:12",
+		"job_fails_with_pr:acme/app:CI.yml:Test:12",
 		"job_fails_with_pr:acme/app:nightly.yml:test:12",
 	} {
 		if seen[want] != 1 {

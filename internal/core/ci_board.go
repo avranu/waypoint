@@ -1574,7 +1574,7 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 	for l, n := range labels {
 		out = append(out, CIAlert{Level: "error", Title: fmt.Sprintf("%d job%s %s for runs-on %s, which no runner offers", n, plural(n), map[bool]string{true: "asks", false: "ask"}[n == 1], l),
 			Body: "They wait forever. Change the workflow's runs-on, or the pool's labels.",
-			key:  "no_runner:" + strings.ToLower(l)})
+			key:  "no_runner:" + l})
 	}
 	for _, j := range b.Running {
 		if j.Overrun && j.Duration > 300 && float64(j.Duration) > 1.5*float64(max(j.Slow, 1)) {
@@ -1641,21 +1641,21 @@ func ciJobOverrunKey(j CIJob) string {
 			return fmt.Sprintf("job_overrun:hidden:%d:%d", j.ForgeID, j.JobID)
 		}
 		if j.Started != nil {
-			return fmt.Sprintf("job_overrun:hidden:%d:%d:%s", j.ForgeID, j.Started.UnixMilli(), strings.ToLower(j.Name))
+			return fmt.Sprintf("job_overrun:hidden:%d:%d:%s", j.ForgeID, j.Started.UnixMilli(), j.Name)
 		}
-		return fmt.Sprintf("job_overrun:hidden:%d:%s", j.ForgeID, strings.ToLower(j.Name))
+		return fmt.Sprintf("job_overrun:hidden:%d:%s", j.ForgeID, j.Name)
 	}
 	if j.JobID > 0 {
-		return fmt.Sprintf("job_overrun:%d:%s:%s:%d:%d", j.ForgeID, strings.ToLower(j.Repo), strings.ToLower(j.Workflow), j.RunID, j.JobID)
+		return fmt.Sprintf("job_overrun:%d:%s:%s:%d:%d", j.ForgeID, strings.ToLower(j.Repo), j.Workflow, j.RunID, j.JobID)
 	}
-	return fmt.Sprintf("job_overrun:%d:%s:%s:%s", j.ForgeID, strings.ToLower(j.Repo), strings.ToLower(j.Workflow), strings.ToLower(j.Name))
+	return fmt.Sprintf("job_overrun:%d:%s:%s:%s", j.ForgeID, strings.ToLower(j.Repo), j.Workflow, j.Name)
 }
 
 // urgentLaneMissedKey keys an urgent-lane workflow misrouting finding by
 // (forge, repo, workflow) rather than ephemeral RunID so repeat urgent runs of
 // the same misconfigured workflow deduplicate as one ongoing condition.
 func urgentLaneMissedKey(r CIRun) string {
-	wf := strings.ToLower(strings.TrimSpace(r.Workflow))
+	wf := strings.TrimSpace(r.Workflow)
 	if wf != "" {
 		return fmt.Sprintf("urgent_lane_missed:%d:%s:%s", r.ForgeID, strings.ToLower(r.Repo), wf)
 	}

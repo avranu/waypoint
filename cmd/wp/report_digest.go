@@ -1075,6 +1075,7 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 		Missing    []string `json:"missing"`
 		Bottleneck *struct {
 			Kind    string `json:"kind"`
+			ForgeID int64  `json:"forge_id"`
 			Repo    string `json:"repo"`
 			Base    string `json:"base"`
 			Summary string `json:"summary"`
@@ -1105,7 +1106,12 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 		// are actionable/escalatable.
 		bk := strings.ToLower(strings.TrimSpace(d.Bottleneck.Kind))
 		if bk != "" && bk != "none" && bk != "line" && repoInScope(d.Bottleneck.Repo) {
-			k := fmt.Sprintf("bottleneck:%s:%s:%s", bk, strings.ToLower(d.Bottleneck.Repo), d.Bottleneck.Base)
+			var k string
+			if d.Bottleneck.ForgeID > 0 {
+				k = fmt.Sprintf("bottleneck:%s:%d:%s:%s", bk, d.Bottleneck.ForgeID, strings.ToLower(d.Bottleneck.Repo), d.Bottleneck.Base)
+			} else {
+				k = fmt.Sprintf("bottleneck:%s:%s:%s", bk, strings.ToLower(d.Bottleneck.Repo), d.Bottleneck.Base)
+			}
 			line := fmt.Sprintf("BOTTLENECK (%s): %s", bk, d.Bottleneck.Summary)
 			items[k] = digestItem{Key: k, Line: strings.Join(strings.Fields(line), " "), Kind: "bottleneck", Level: "problem", Repo: d.Bottleneck.Repo}
 		}
