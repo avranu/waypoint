@@ -13,19 +13,57 @@ import (
 
 // ActionRun is one workflow run.
 type ActionRun struct {
-	ID         int64     `json:"id"`
-	Index      int64     `json:"index_in_repo"`
-	Title      string    `json:"title"`
-	WorkflowID string    `json:"workflow_id"`
-	PrettyRef  string    `json:"prettyref"`
-	CommitSHA  string    `json:"commit_sha"`
-	Event      string    `json:"trigger_event"`
-	Status     string    `json:"status"`
-	Created    time.Time `json:"created"`
-	Started    time.Time `json:"started"`
-	Stopped    time.Time `json:"stopped"`
-	HTMLURL    string    `json:"html_url"`
-	Draft      runDraft  `json:"event_payload"`
+	ID          int64     `json:"id"`
+	Index       int64     `json:"index_in_repo"`
+	Title       string    `json:"title"`
+	WorkflowID  string    `json:"workflow_id"`
+	PrettyRef   string    `json:"prettyref"`
+	CommitSHA   string    `json:"commit_sha"`
+	Event       string    `json:"trigger_event"`
+	Status      string    `json:"status"`
+	Created     time.Time `json:"created"`
+	Started     time.Time `json:"started"`
+	Stopped     time.Time `json:"stopped"`
+	HTMLURL     string    `json:"html_url"`
+	Draft       runDraft  `json:"event_payload"`
+	EventHasPR  bool      `json:"-"` // event_payload carried a pull_request object
+	EventUrgent bool      `json:"-"` // pull_request.labels in event_payload had ci-urgent (WP-2851)
+}
+
+// UnmarshalJSON decodes an ActionRun and extracts both Draft and EventUrgent
+// from Forgejo's JSON-encoded event_payload string so callers know the exact
+// pull_request title and labels the run started with (WP-849, WP-2851).
+func (r *ActionRun) UnmarshalJSON(b []byte) error {
+	type alias ActionRun
+	var raw struct {
+		alias
+		Payload string `json:"event_payload"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*r = ActionRun(raw.alias)
+	if raw.Payload != "" {
+		var p struct {
+			PullRequest *struct {
+				Title  string `json:"title"`
+				Labels []struct {
+					Name string `json:"name"`
+				} `json:"labels"`
+			} `json:"pull_request"`
+		}
+		if json.Unmarshal([]byte(raw.Payload), &p) == nil && p.PullRequest != nil {
+			r.Draft = runDraft(strings.HasPrefix(p.PullRequest.Title, "WIP:"))
+			r.EventHasPR = true
+			for _, l := range p.PullRequest.Labels {
+				if strings.EqualFold(l.Name, CIUrgentLabel) {
+					r.EventUrgent = true
+					break
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // runDraft says a run was started for a draft pull request (WP-849). A run's

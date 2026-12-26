@@ -874,4 +874,56 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	if slices.ContainsFunc(dObs.Findings, func(f CIFinding) bool { return f.Kind == "urgent_lane_missed" }) {
 		t.Errorf("unexpected urgent_lane_missed on observed pool: %+v", dObs.Findings)
 	}
+
+	// Pre-label PR run: PR is now labeled ci-urgent in DB, but the active run's
+	// event_payload had no ci-urgent label when it started -> no false alarm;
+	// a run whose event_payload had ci-urgent -> detected. Also verify unknown
+	// jobs are ignored consistently by both noteUrgentLaneMetrics and doctor.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, head_sha, url, labels, created_at, updated_at)
+		VALUES (?, 'acme/app', 901, 'Late urgent PR', 'open', 'ccc', 'https://forge/acme/app/pulls/901', '["ci-urgent"]', ?, ?)`,
+		f.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+		{"id": 300, "index_in_repo": 8180, "workflow_id": "ci.yml", "status": "waiting", "created": at(-1 * time.Minute),
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "ccc", "prettyref": "feat-901", "trigger_event": "pull_request",
+			"title": "Late urgent PR", "html_url": "https://forge/acme/app/actions/runs/8180",
+			"event_payload": `{"pull_request":{"title":"Late urgent PR","labels":[]}}`},
+		{"id": 301, "index_in_repo": 8181, "workflow_id": "ci.yml", "status": "waiting", "created": at(-1 * time.Minute),
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "ddd", "prettyref": "wp-queue/main/902-abc-urgent", "trigger_event": "push",
+			"title": "Merge line candidate: main + #902", "html_url": "https://forge/acme/app/actions/runs/8181"},
+	}}
+	a.reply["GET /repos/acme/app/actions/runs/300/jobs"] = []map[string]any{
+		{"id": 3001, "run_id": 300, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
+	}
+	a.reply["GET /repos/acme/app/actions/runs/301/jobs"] = []map[string]any{
+		{"id": 3011, "run_id": 301, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
+		{"id": 3012, "run_id": 301, "name": "lint", "status": "unknown", "runs_on": []string{"forgejo-ci-urgent"}},
+	}
+	e.setClock(now.Add(4 * time.Minute))
+	dPre, err := e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preLabelFired, unknownMissed int
+	for _, fn := range dPre.Findings {
+		if fn.Kind != "urgent_lane_missed" {
+			continue
+		}
+		if strings.Contains(fn.Title, "#8180") {
+			preLabelFired++
+		}
+		if strings.Contains(fn.Title, "#8181") {
+			unknownMissed++
+		}
+	}
+	if preLabelFired != 0 {
+		t.Errorf("pre-label PR run #8180 falsely triggered urgent_lane_missed: %+v", dPre.Findings)
+	}
+	if unknownMissed != 1 {
+		t.Errorf("run #8181 with waiting heavy + unknown urgent job: doctor missed=%d, want 1", unknownMissed)
+	}
+	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 1 {
+		t.Errorf("gauges for #8180 (pre-label) + #8181 (unknown urgent job) = (routed=%v, missed=%v), want (0, 1)", gotR, gotM)
+	}
 }

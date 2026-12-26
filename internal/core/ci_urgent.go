@@ -35,12 +35,17 @@ var (
 
 // ciRefWantsUrgent reports whether r should be routed to forgejo-ci-urgent,
 // matching .forgejo/workflows/ci.yml: push runs on wp-queue/...-urgent branches
-// and pull_request runs for ci-urgent pull requests (WP-2851).
+// and pull_request runs whose event payload (when known) or linked PR carries
+// ci-urgent (WP-2851). Using the run's event_payload prevents false positives
+// on PR runs that started before ci-urgent was added.
 func ciRefWantsUrgent(r CIRef) bool {
 	switch r.Event {
 	case "push", "":
 		return isUrgentStackBranch(r.Ref)
 	case "pull_request", "pull_request_target":
+		if r.eventPRKnown {
+			return r.eventPRUrgent
+		}
 		return r.PR != nil && r.PR.Urgent
 	default:
 		return false
@@ -67,7 +72,11 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 		if urgentForge[fid] {
 			continue
 		}
-		_, runners := ciPoolModel(snap.pools[fid], snap.runners[fid].list, 1)
+		var forgeRunners []ActionRunner
+		if rr := snap.runners[fid]; rr.err == nil {
+			forgeRunners = rr.list
+		}
+		_, runners := ciPoolModel(snap.pools[fid], forgeRunners, 1)
 		if rp := reportedPool(hosts[fid], snap.pools[fid], 1); rp != nil {
 			runners = rp
 		}
@@ -85,7 +94,8 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 		}
 		fid := d.ref.forge.ID
 		for _, run := range d.active {
-			ref := CIRef{ForgeID: fid, Repo: d.ref.repo, Ref: run.PrettyRef, Event: run.Event, SHA: run.CommitSHA}
+			ref := CIRef{ForgeID: fid, Repo: d.ref.repo, Ref: run.PrettyRef, Event: run.Event, SHA: run.CommitSHA,
+				eventPRKnown: run.EventHasPR, eventPRUrgent: run.EventUrgent}
 			if pr, found := snap.prs[ciPRKey(fid, d.ref.repo, ref.SHA)]; found {
 				ref.PR = &pr
 			}
@@ -98,7 +108,7 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 			}
 			var active, urgent bool
 			for _, j := range jobs {
-				if !ciPending(j.Status) || len(j.RunsOn) == 0 {
+				if !ciPending(j.Status) || j.Status == "unknown" || len(j.RunsOn) == 0 {
 					continue
 				}
 				if j.Status == "running" || j.Status == "waiting" {

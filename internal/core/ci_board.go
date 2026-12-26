@@ -126,21 +126,23 @@ type CIRun struct {
 // CIRef is what a job or run is of. Hidden: in a project the viewer can't
 // see, so only its timing is shown.
 type CIRef struct {
-	ForgeID   int64     `json:"forge_id"`
-	Repo      string    `json:"repo"`
-	Project   string    `json:"project,omitempty"`
-	Hidden    bool      `json:"hidden,omitempty"`
-	Workflow  string    `json:"workflow"`
-	RunID     int64     `json:"run_id"`
-	RunNumber int64     `json:"run_number"`
-	Title     string    `json:"title"`
-	Ref       string    `json:"ref"`
-	Event     string    `json:"event"`
-	SHA       string    `json:"sha"`
-	URL       string    `json:"url"`
-	Created   time.Time `json:"created"`
-	PR        *CIPRRef  `json:"pr,omitempty"`
-	Urgent    bool      `json:"urgent,omitempty"`
+	ForgeID       int64     `json:"forge_id"`
+	Repo          string    `json:"repo"`
+	Project       string    `json:"project,omitempty"`
+	Hidden        bool      `json:"hidden,omitempty"`
+	Workflow      string    `json:"workflow"`
+	RunID         int64     `json:"run_id"`
+	RunNumber     int64     `json:"run_number"`
+	Title         string    `json:"title"`
+	Ref           string    `json:"ref"`
+	Event         string    `json:"event"`
+	SHA           string    `json:"sha"`
+	URL           string    `json:"url"`
+	Created       time.Time `json:"created"`
+	PR            *CIPRRef  `json:"pr,omitempty"`
+	Urgent        bool      `json:"urgent,omitempty"`
+	eventPRKnown  bool
+	eventPRUrgent bool
 }
 
 // CIPRRef is the pull request a run is for.
@@ -1448,6 +1450,7 @@ func (s *Service) ciRef(snap *ciSnapshot, d *ciRepoData, ok bool, key string, ru
 	if haveRun {
 		r.Workflow, r.RunID, r.RunNumber, r.Title, r.Ref, r.Event, r.SHA, r.Created =
 			run.WorkflowID, run.ID, run.Index, run.Title, run.PrettyRef, run.Event, run.CommitSHA, run.Created
+		r.eventPRKnown, r.eventPRUrgent = run.EventHasPR, run.EventUrgent
 		if r.URL == "" {
 			r.URL = run.HTMLURL
 		}
