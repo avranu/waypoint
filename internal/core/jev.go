@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -19,8 +20,13 @@ const jevModel = "jev-latest"
 // jevTimeout bounds one decision; Jev answers in under a second.
 const jevTimeout = 30 * time.Second
 
+// decisionChatTimeout bounds one chat-model decision fallback call (free-reasoning
+// or review_again chat fallback). Fast flash-lite models answer in 4–7s, while
+// giving 60s avoids false 30.0s timeouts on slower free models (WP-2889).
+const decisionChatTimeout = 60 * time.Second
+
 // jevUnavailableMaxWait caps the escalating cooldown when /v1/systemone
-// persistently reports jevModelUnavailable (WP-2714).
+// persistently reports jevModelUnavailable or 5xx outages (WP-2714, WP-2889).
 const jevUnavailableMaxWait = 6 * time.Hour
 
 const (
@@ -28,10 +34,28 @@ const (
 	// failures trip a temporary cooldown so outages don't hammer /systemone
 	// for 30s on every decision call.
 	jevFailThreshold = 3
-	// jevFailCooldown bounds how long jev-latest cools down after tripping the
-	// consecutive-failure circuit breaker.
+	// jevFailCooldown is the initial cooldown duration after tripping the
+	// consecutive-failure circuit breaker; persistent outages escalate via
+	// jevOutageWait up to jevUnavailableMaxWait (WP-2889).
 	jevFailCooldown = 10 * time.Minute
 )
+
+// jevOutageWait returns the escalating cooldown for repeated /v1/systemone
+// 5xx/timeout outage trips: 10m -> 30m -> 1h -> 2h -> 6h (WP-2889).
+func jevOutageWait(streak int) time.Duration {
+	switch {
+	case streak <= 1:
+		return jevFailCooldown
+	case streak == 2:
+		return 30 * time.Minute
+	case streak == 3:
+		return time.Hour
+	case streak == 4:
+		return 2 * time.Hour
+	default:
+		return jevUnavailableMaxWait
+	}
+}
 
 // jevUnavailableWait returns the cooldown duration for the nth consecutive
 // jevModelUnavailable response from /v1/systemone: 15m on the first failure
@@ -185,13 +209,13 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 	var reasoning decide.Decider
 	needChatFallback := decideNeedsChatFallback(task)
 	if needChatFallback && s.LLM != nil {
-		if freeChain, err := s.alignmentFreeChain(ctx); err != nil {
+		if freeChain, err := s.decisionFreeChain(ctx); err != nil {
 			s.log.WarnContext(ctx, "resolve free decision chain", "task", task, "err", err)
 		} else if len(freeChain) > 0 {
 			reasoning = decide.NewReasoningClassifierAdapter("free-reasoning", false, func(rctx context.Context, system, prompt string, _ map[string]any, out any) (string, int64, int64, error) {
 				rctx, sink := withUsageSink(withGatewayRouting(aiContext(rctx, task+decisionSuffix), alignmentFreeRouting()))
 				loadAlignmentSchemas()
-				used, _, err := s.runChain(rctx, freeChain, system, prompt, alignmentClassifierSchema, out, jevTimeout)
+				used, _, err := s.runDecisionChatChain(rctx, freeChain, system, prompt, alignmentClassifierSchema, out, decisionChatTimeout)
 				tin, tout := sink.tokens()
 				usageSinkOf(ctx).addTokens(tin, tout)
 				if err != nil {
@@ -369,22 +393,23 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 			s.resetJevFailures(id)
 			return nil, "", err
 		}
-		if s.noteJevFailure(ctx, id, failEpoch) >= jevFailThreshold {
+		if s.modelUnavailableStreak(id, jevModel) > 0 || s.noteJevFailure(ctx, id, failEpoch) >= jevFailThreshold {
 			s.resetJevFailures(id)
-			until := s.now().Add(jevFailCooldown)
-			switch {
-			case hasChainFallback:
-				s.log.InfoContext(ctx, "decision model failing repeatedly; cooling down and failing over", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
-			case callerHasChat:
-				s.log.InfoContext(ctx, "decision model failing repeatedly; cooling down (caller uses its own chat fallback)", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
-			default:
-				s.log.WarnContext(ctx, "decision model failing repeatedly; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
-			}
+			until, wait, streak, parked := s.parkModelUnavailable(id, jevModel, "", task+decisionSuffix, jevOutageWait)
 			// Park both normal and surplus priorities so background surplus
 			// decisions do not keep hammering a tripped /v1/systemone endpoint
 			// (Audit #5629.4).
-			s.parkAsk(id, jevModel, "", task+decisionSuffix, until)
 			s.parkAsk(id, jevModel, prioritySurplus, task+decisionSuffix, until)
+			if parked {
+				switch {
+				case hasChainFallback:
+					s.log.InfoContext(ctx, "decision model failing repeatedly; cooling down and failing over", "task", task, "model", jevModel, "streak", streak, "wait", wait.String(), "until", until.UTC().Format(time.RFC3339), "err", err)
+				case callerHasChat:
+					s.log.InfoContext(ctx, "decision model failing repeatedly; cooling down (caller uses its own chat fallback)", "task", task, "model", jevModel, "streak", streak, "wait", wait.String(), "until", until.UTC().Format(time.RFC3339), "err", err)
+				default:
+					s.log.WarnContext(ctx, "decision model failing repeatedly; cooling down", "task", task, "model", jevModel, "streak", streak, "wait", wait.String(), "until", until.UTC().Format(time.RFC3339), "err", err)
+				}
+			}
 			return nil, "", &aiWaitError{until: until, why: "busy"}
 		}
 		return nil, "", err
@@ -478,4 +503,66 @@ func jevModelUnavailable(le *llmError) bool {
 	}
 	return strings.Contains(b, "does not support") || strings.Contains(b, "not supported") ||
 		strings.Contains(b, "unknown model") || strings.Contains(b, "not found")
+}
+
+// decisionFreeChain resolves the free chat fallback chain for decision-only
+// callers (e.g. nitpicks). When the chain relies on the gateway's generic
+// "free" route and the gateway supports GatewayRoutes, it prepends the faster
+// extract/judge purpose so short-deadline decisions route to fast flash-lite
+// models instead of slow 397B models that time out (WP-2889).
+func (s *Service) decisionFreeChain(ctx context.Context) ([]ChainModel, error) {
+	chain, err := s.alignmentFreeChain(ctx)
+	if err != nil || len(chain) == 0 {
+		return chain, err
+	}
+	routeGW := s.gatewayWith(ctx, GatewayRoutes)
+	if routeGW == 0 {
+		return chain, nil
+	}
+	judge := ChainModel{ProviderID: routeGW, Model: gatewayJudgePurpose}
+	if slices.Contains(chain, judge) {
+		return chain, nil
+	}
+	for i, cm := range chain {
+		if cm.CLI == "" && cm.ProviderID == routeGW && strings.EqualFold(strings.TrimSpace(cm.Model), gatewayFreeRoute) {
+			out := make([]ChainModel, 0, len(chain)+1)
+			out = append(out, chain[:i]...)
+			out = append(out, judge)
+			out = append(out, chain[i:]...)
+			return out, nil
+		}
+	}
+	return chain, nil
+}
+
+// runDecisionChatChain runs a decision chat fallback chain with WP_JUDGE_EXCLUDE
+// applied and route-level cooldown for stalling or repeatedly failing models
+// (e.g. slow 397B models timing out on decision calls). If excluding cooling
+// models leaves no model at the bar or 400, it re-asks cleanly without the
+// cooled list (WP-2889).
+func (s *Service) runDecisionChatChain(ctx context.Context, chain []ChainModel, system, prompt string, schema map[string]any, out any, perCall time.Duration) (ChainModel, []ModelAttempt, error) {
+	ctx = mergeGatewayExclude(ctx, gatewayJudgeExclude())
+	exGW := s.gatewayWith(ctx, GatewayExclude)
+	asksRoute := exGW != 0 && slices.ContainsFunc(chain, func(cm ChainModel) bool {
+		return cm.CLI == "" && cm.ProviderID == exGW && (cm.Model == gatewayJudgePurpose || cm.Model == gatewaySafetyPurpose || cm.Model == gatewayFreeRoute)
+	})
+	plain := ctx
+	var cooled []string
+	if asksRoute {
+		ctx, cooled = s.withCooling(ctx, exGW, gatewayJudgePurpose)
+	}
+	used, attempts, err := s.runChain(ctx, chain, system, prompt, schema, out, perCall)
+	if asksRoute {
+		s.coolStalls(ctx, exGW, gatewayJudgePurpose, chain, attempts)
+		if len(cooled) > 0 && err != nil && ctx.Err() == nil && leftNoModel(exGW, chain, attempts) {
+			u2, more, err2 := s.runChain(asReask(plain), chain, system, prompt, schema, out, perCall)
+			attempts = append(attempts, more...)
+			s.coolStalls(plain, exGW, gatewayJudgePurpose, chain, more)
+			if err2 == nil {
+				return u2, attempts, nil
+			}
+			return u2, attempts, err2
+		}
+	}
+	return used, attempts, err
 }
