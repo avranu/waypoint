@@ -242,6 +242,10 @@ func (s *Service) urgentFromLink(ctx context.Context, e *Event) {
 	}
 }
 
+func urgentPRAs(alias string) string {
+	return alias + `.labels LIKE '%"` + CIUrgentLabel + `"%'`
+}
+
 // urgentPR is SQL true for a pull_requests row of alias p labelled
 // ci-urgent. Labels are a JSON array of strings; LIKE ignores case.
 const urgentPR = `p.labels LIKE '%"` + CIUrgentLabel + `"%'`
@@ -314,11 +318,20 @@ var urgentOverlapApplyJob = `(source = '` + prReconcileSource + `' AND EXISTS (S
 	WHERE o.id = runner_jobs.source_id AND o.runner_job_id = runner_jobs.id AND o.status = '` + proverlap.StatusApplying + `' AND o.stage = '` + proverlap.StageApply + `'
 	AND ` + overlapStage2GatedPRSQL("p.id") + ` AND ` + urgentPR + `))`
 
+// urgentReviewJob is SQL true for a runner_jobs row (table runner_jobs, no
+// alias) that is a PR bot review/reply job for an open/draft, non-superseded
+// ci-urgent pull request (WP-2884). Correlated EXISTS probes bot_runs and
+// pull_requests by primary key instead of scanning pull_requests on every
+// runner poll.
+const urgentReviewJob = `(kind = '` + JobReview + `' AND source = '` + botRunSource + `' AND EXISTS (SELECT 1 FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
+	WHERE b.id = runner_jobs.source_id AND p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND ` + urgentPR + `))`
+
 // urgentJob is SQL true for any runner_jobs row (table runner_jobs, no alias)
 // that belongs to the urgent claim tier: urgent pull requests' babysit rounds,
-// urgent pull requests' / pre-PR tasks' audits (WP-686, WP-2287) and the
-// Stage-2 overlap applies on urgent pull requests' branches.
-var urgentJob = `(` + urgentRoundJob + ` OR ` + urgentAuditJob + ` OR ` + urgentOverlapApplyJob + `)`
+// urgent pull requests' bot reviews (WP-2884), urgent pull requests' / pre-PR
+// tasks' audits (WP-686, WP-2287) and the Stage-2 overlap applies on urgent
+// pull requests' branches.
+var urgentJob = `(` + urgentRoundJob + ` OR ` + urgentReviewJob + ` OR ` + urgentAuditJob + ` OR ` + urgentOverlapApplyJob + `)`
 
 // armedPRAuditJob is SQL true for a runner_jobs row (table runner_jobs, no
 // alias) that is a code audit attached to an armed open/draft pull request

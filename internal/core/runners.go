@@ -1118,12 +1118,13 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	return true
 }
 
-// claimOrder is the queue a runner takes from, in turn: the rounds and audits
-// of urgent pull requests and urgent pre-PR tasks/branches (WP-686, WP-2287),
-// then the rounds at the front of a merge line, which claimRunnerJob takes by
-// frontRounds, not from this list (WP-1618, WP-ADR149), every non-audit kind,
-// non-urgent audits of armed open/draft pull requests (WP-2349), then
-// non-urgent audits of unarmed/closed pull requests, then the other audits.
+// claimOrder is the queue a runner takes from, in turn: the rounds, bot reviews,
+// and audits of urgent pull requests and urgent pre-PR tasks/branches (WP-686,
+// WP-2287, WP-2884), then the rounds at the front of a merge line, which
+// claimRunnerJob takes by frontRounds, not from this list (WP-1618, WP-ADR149),
+// every non-audit kind, non-urgent audits of armed open/draft pull requests
+// (WP-2349), then non-urgent audits of unarmed/closed pull requests, then the
+// other audits.
 // Each lists its jobs oldest first; the parameters are the owner, the runner,
 // JobAudit, auditSource, the id to start after and a page size.
 const claimUrgent = 0
@@ -1403,10 +1404,10 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 }
 
 // claimRunnerJob takes the oldest queued job of the runner's owner that
-// this runner may run, atomically. Rounds and audits of urgent pull requests
-// (and audits of urgent pre-PR tasks/branches, WP-2287, and Stage-2 overlap
-// applies on urgent pull requests' branches) go first, then the
-// round of a pull request at the front of its merge
+// this runner may run, atomically. Rounds, bot reviews (WP-2884), and audits
+// of urgent pull requests (and audits of urgent pre-PR tasks/branches, WP-2287,
+// and Stage-2 overlap applies on urgent pull requests' branches) go first,
+// then the round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for
 // (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, with

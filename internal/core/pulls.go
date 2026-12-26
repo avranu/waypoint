@@ -1193,13 +1193,19 @@ func (s *Service) RunBots(ctx context.Context) {
 	}
 }
 
-// claimRun takes the oldest queued run that may start now.
+// claimRun takes the oldest queued run that may start now, prioritizing runs
+// for open/draft, non-superseded ci-urgent pull requests ahead of non-urgent
+// ones (WP-2884).
 func (s *Service) claimRun(ctx context.Context) (*BotRun, error) {
 	s.skipStaleRuns(ctx)
 	now := s.nowMS()
 	var id int64
+	// #nosec G202 -- fixed SQL fragment; values are bound
 	err := s.db.W.QueryRowContext(ctx, `UPDATE bot_runs SET status = 'running', started_at = ?, attempts = attempts + 1
-		WHERE id = (SELECT id FROM bot_runs WHERE status = 'queued' AND not_before <= ? ORDER BY id LIMIT 1) RETURNING id`, now, now).Scan(&id)
+		WHERE id = (SELECT b.id FROM bot_runs b LEFT JOIN pull_requests p ON p.id = b.pr_id
+			WHERE b.status = 'queued' AND b.not_before <= ?
+			ORDER BY CASE WHEN p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND `+urgentPR+` THEN 0 ELSE 1 END, b.id
+			LIMIT 1) RETURNING id`, now, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	} else if err != nil {
