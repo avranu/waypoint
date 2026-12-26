@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -414,11 +415,13 @@ func TestBurnPruneLocksBeforeUnlinkAndNeverDropsFreshState(t *testing.T) {
 	burnDir := filepath.Join(c.dir, "burn")
 	now := time.Now()
 
-	// 1. Hold the session lock while pruning an aged state file and aged .tmp:
-	// neither may be removed while the lock is held.
+	// 1. Hold the session lock while pruning an aged state file, aged .live,
+	// and aged .tmp: none may be removed while the lock is held (c12181).
 	path := c.burnPath("concurrent")
+	livePath := strings.TrimSuffix(path, ".json") + ".live"
 	tmpPath := path + ".tmp"
 	touchWithAge(t, path, []byte(`{}`), now.Add(-burnStateMaxAge-24*time.Hour))
+	touchWithAge(t, livePath, []byte(`{}`), now.Add(-2*time.Hour))
 	touchWithAge(t, tmpPath, []byte(`{}`), now.Add(-2*time.Hour))
 
 	unlock, err := lockFileWithin(path+".lock", 0)
@@ -427,9 +430,20 @@ func TestBurnPruneLocksBeforeUnlinkAndNeverDropsFreshState(t *testing.T) {
 	}
 	pruneBurnDir(burnDir, now)
 	mustExist(t, path)
+	mustExist(t, livePath)
 	mustExist(t, tmpPath)
 	mustExist(t, path+".lock")
 	unlock()
+
+	// Once the lock is released and .live is still aged, pruneBurnDir removes it;
+	// if refreshed before pruning, it is kept.
+	pruneBurnDir(burnDir, now)
+	if _, err := os.Stat(livePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("c12181: unlocked aged .live file was not pruned: err=%v", err)
+	}
+	touchWithAge(t, livePath, []byte(`{"cost":1}`), now)
+	pruneBurnDir(burnDir, now)
+	mustExist(t, livePath)
 
 	// 2. Simulate a session resuming right after ReadDir saw an aged file:
 	// withBurnState rewrites path with a fresh mtime; pruneBurnStateFile

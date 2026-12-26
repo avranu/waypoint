@@ -392,7 +392,7 @@ func (c *cli) canRunHumanExe(in hookEventInput, rawPrompt, prompt string) (bool,
 	if c.takeRunnerMessage(in.SessionID, prompt) || (rawPrompt != prompt && c.takeRunnerMessage(in.SessionID, rawPrompt)) {
 		return false, "runner"
 	}
-	if c.isScheduledOrStartPrompt(in.SessionID, prompt) {
+	if c.isScheduledOrStartPrompt(in.SessionID, prompt) || (rawPrompt != prompt && c.isScheduledOrStartPrompt(in.SessionID, rawPrompt)) {
 		return false, "scheduled"
 	}
 	return true, ""

@@ -228,6 +228,8 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 		`ctx.shell.hook("create.before"`,
 		"ctx.event.subscribe",
 		"ctx.session.synthetic",
+		"session.model.selected",
+		"resolveModel",
 		"stop_hook_active",
 		"no_prompts=true",
 	} {
@@ -263,8 +265,15 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("symlink was replaced instead of preserved: mode=%v err=%v", fi, err)
 	}
-	if !strings.Contains(string(readFile(t, realTarget)), "schema=3") {
+	if !strings.Contains(string(readFile(t, realTarget)), "schema=4") {
 		t.Errorf("symlink target was not updated")
+	}
+	// c12183: Decode extracts model + effort from explicit effort object/string and #variant suffix.
+	if ev, err := a.Decode([]byte(`{"session_id":"s1","hook_event_name":"UserPromptSubmit","model":"anthropic/claude-sonnet-5-5","effort":{"level":"high"}}`)); err != nil || ev.Model != "anthropic/claude-sonnet-5-5" || ev.EffortLevel() != "high" {
+		t.Errorf("Decode(model+effort) = (%q, %q, %v), want (anthropic/claude-sonnet-5-5, high, nil)", ev.Model, ev.EffortLevel(), err)
+	}
+	if ev, err := a.Decode([]byte(`{"session_id":"s1","hook_event_name":"UserPromptSubmit","model":"openllms/google/gemini-4-neon#medium"}`)); err != nil || ev.Model != "openllms/google/gemini-4-neon" || ev.EffortLevel() != "medium" {
+		t.Errorf("Decode(model#variant) = (%q, %q, %v), want (openllms/google/gemini-4-neon, medium, nil)", ev.Model, ev.EffortLevel(), err)
 	}
 	// Uninstall removes managed file.
 	un, err := a.Install(path, InstallOpts{Uninstall: true})

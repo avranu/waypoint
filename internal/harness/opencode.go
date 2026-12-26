@@ -84,7 +84,7 @@ const (
 	// tool.execute.before, tool.execute.after mutating ev.result.output/content),
 	// child-session detection via parentID / ctx.session.get, and stop_hook_active.
 	// OpenCode 1.x is unsupported (incompatible default-export & loader contracts).
-	opencodeHookSchema = 3
+	opencodeHookSchema = 4
 	opencodeHookMarker = "waypoint-opencode-hooks"
 )
 
@@ -159,6 +159,7 @@ type opencodeWire struct {
 	HookEventName  string          `json:"hook_event_name"`
 	Source         string          `json:"source"`
 	Model          string          `json:"model"`
+	Effort         json.RawMessage `json:"effort"`
 	Prompt         string          `json:"prompt"`
 	ToolName       string          `json:"tool_name"`
 	ToolInput      json.RawMessage `json:"tool_input"`
@@ -179,6 +180,25 @@ func (opencodeAdapter) Decode(raw []byte) (Event, error) {
 	if sid != "" {
 		sid = SanitizeSessionID(sid)
 	}
+	model := strings.TrimSpace(w.Model)
+	var effortRaw json.RawMessage
+	if base, variant, hasVar := strings.Cut(model, "#"); hasVar {
+		model = strings.TrimSpace(base)
+		variant = strings.TrimSpace(variant)
+		if variant != "" && variant != "default" {
+			effortRaw, _ = json.Marshal(map[string]string{"level": variant})
+		}
+	}
+	if raw := strings.TrimSpace(string(w.Effort)); raw != "" && raw != "null" {
+		var effStr string
+		if json.Unmarshal(w.Effort, &effStr) == nil {
+			if effStr = strings.TrimSpace(effStr); effStr != "" && effStr != "default" {
+				effortRaw, _ = json.Marshal(map[string]string{"level": effStr})
+			}
+		} else {
+			effortRaw = w.Effort
+		}
+	}
 	ev := Event{
 		Harness:        "opencode",
 		Event:          w.HookEventName,
@@ -187,7 +207,8 @@ func (opencodeAdapter) Decode(raw []byte) (Event, error) {
 		TranscriptPath: w.TranscriptPath,
 		Cwd:            w.Cwd,
 		Source:         w.Source,
-		Model:          w.Model,
+		Model:          model,
+		EffortRaw:      effortRaw,
 		Prompt:         w.Prompt,
 		ToolUseID:      w.ToolUseID,
 		ToolResponse:   w.ToolResponse,
@@ -270,6 +291,63 @@ const sessionParents = new Map();
 const sessionAgentTypes = new Map();
 const subagentStopped = new Set();
 const sessionCwd = new Map();
+const sessionModels = new Map();
+
+function parseModelRef(m) {
+  if (typeof m === "string") {
+    const raw = m.trim();
+    if (!raw) return { model: "", effort: "" };
+    const hash = raw.indexOf("#");
+    if (hash >= 0) {
+      const base = raw.slice(0, hash).trim();
+      const variant = raw.slice(hash + 1).trim();
+      return { model: base, effort: variant && variant !== "default" ? variant : "" };
+    }
+    return { model: raw, effort: "" };
+  }
+  if (!m || typeof m !== "object") return { model: "", effort: "" };
+  const modelID = typeof m.id === "string" ? m.id.trim()
+    : (typeof m.modelID === "string" ? m.modelID.trim() : "");
+  if (!modelID) return { model: "", effort: "" };
+  const providerID = typeof m.providerID === "string" ? m.providerID.trim() : "";
+  const full = providerID && !modelID.startsWith(providerID + "/") ? providerID + "/" + modelID : modelID;
+  const variant = typeof m.variant === "string" ? m.variant.trim() : "";
+  return { model: full, effort: variant && variant !== "default" ? variant : "" };
+}
+
+function modelFields(info) {
+  if (!info || !info.model) return {};
+  return info.effort ? { model: info.model, effort: { level: info.effort } } : { model: info.model };
+}
+
+async function resolveModel(ctx, sessionID, rootSessionID, direct) {
+  const directInfo = parseModelRef(direct);
+  if (directInfo.model) {
+    if (sessionID) sessionModels.set(sessionID, directInfo);
+    return directInfo;
+  }
+  if (sessionID && sessionModels.has(sessionID)) {
+    return sessionModels.get(sessionID);
+  }
+  if (sessionID && typeof ctx?.session?.get === "function") {
+    try {
+      const info = await ctx.session.get({ sessionID });
+      if (info && typeof info === "object") {
+        const parsed = parseModelRef(info.model);
+        if (parsed.model) {
+          sessionModels.set(sessionID, parsed);
+          return parsed;
+        }
+      }
+    } catch (_) {
+      // Best effort.
+    }
+  }
+  if (rootSessionID && rootSessionID !== sessionID && sessionModels.has(rootSessionID)) {
+    return sessionModels.get(rootSessionID);
+  }
+  return { model: "", effort: "" };
+}
 
 function resolveCwd(ctx, fallback, sessionID, rootSessionID) {
   const candidates = [
@@ -361,6 +439,10 @@ async function fetchSessionParent(ctx, sessionID) {
       if (typeof info.agent === "string" && info.agent.trim() !== "") {
         sessionAgentTypes.set(sessionID, info.agent.trim());
       }
+      const parsedModel = parseModelRef(info.model);
+      if (parsedModel.model) {
+        sessionModels.set(sessionID, parsedModel);
+      }
       const parentID = typeof info.parentID === "string" ? info.parentID.trim() : "";
       sessionParents.set(sessionID, parentID);
       return parentID;
@@ -422,6 +504,7 @@ async function continueSession(ctx, sessionID, reason) {
 async function handleStop(ctx, sessionID, cwd) {
   if (!sessionID) return;
   const id = await resolveSessionIdentity(ctx, sessionID);
+  const m = await resolveModel(ctx, sessionID, id.rootSessionID);
   if (id.isChild) {
     if (!subagentStopped.has(sessionID)) {
       subagentStopped.add(sessionID);
@@ -429,6 +512,7 @@ async function handleStop(ctx, sessionID, cwd) {
         session_id: id.rootSessionID,
         cwd: resolveCwd(ctx, cwd, sessionID, id.rootSessionID),
         hook_event_name: "SubagentStop",
+        ...modelFields(m),
         ...agentFields(id, sessionID),
       }, 5000);
     }
@@ -439,6 +523,7 @@ async function handleStop(ctx, sessionID, cwd) {
     cwd: resolveCwd(ctx, cwd, sessionID, sessionID),
     hook_event_name: "Stop",
     stop_hook_active: stopActive.has(sessionID),
+    ...modelFields(m),
   }, 20000);
   if (rep.decision === "continue" && rep.reason) {
     stopActive.add(sessionID);
@@ -457,6 +542,13 @@ async function handleSessionEvent(ctx, event) {
   const sessionID = String(data.sessionID || event.sessionID || "");
   if (!sessionID) return;
   const dir = data.location?.directory || event.location?.directory || "";
+  if (event.type === "session.model.selected") {
+    const parsedModel = parseModelRef(data.model ?? data.info?.model);
+    if (parsedModel.model) {
+      sessionModels.set(sessionID, parsedModel);
+    }
+    return;
+  }
   if (event.type === "session.created") {
     if (typeof dir === "string" && dir.trim() !== "") {
       sessionCwd.set(sessionID, dir);
@@ -464,15 +556,21 @@ async function handleSessionEvent(ctx, event) {
     if (typeof data.agent === "string" && data.agent.trim() !== "") {
       sessionAgentTypes.set(sessionID, data.agent.trim());
     }
+    const createdModel = parseModelRef(data.model ?? data.info?.model);
+    if (createdModel.model) {
+      sessionModels.set(sessionID, createdModel);
+    }
     const parentID = typeof data.parentID === "string" ? data.parentID.trim() : "";
     sessionParents.set(sessionID, parentID);
     const id = await resolveSessionIdentity(ctx, sessionID);
+    const m = await resolveModel(ctx, sessionID, id.rootSessionID);
     if (id.isChild) {
       subagentStopped.delete(sessionID);
       const rep = await runWaypointHook("event", {
         session_id: id.rootSessionID,
         cwd: resolveCwd(ctx, dir, sessionID, id.rootSessionID),
         hook_event_name: "SubagentStart",
+        ...modelFields(m),
         ...agentFields(id, sessionID),
       }, 10000);
       if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
@@ -482,11 +580,13 @@ async function handleSessionEvent(ctx, event) {
       session_id: sessionID,
       cwd: resolveCwd(ctx, dir, sessionID, sessionID),
       hook_event_name: "SessionStart",
+      ...modelFields(m),
     }, 10000);
     if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
   } else if (event.type === "session.deleted") {
     const id = await resolveSessionIdentity(ctx, sessionID);
     const cwd = resolveCwd(ctx, dir, sessionID, id.rootSessionID);
+    const m = sessionModels.get(sessionID) || sessionModels.get(id.rootSessionID);
     const alreadyStopped = subagentStopped.has(sessionID);
     pendingSystem.delete(sessionID);
     stopActive.delete(sessionID);
@@ -494,12 +594,14 @@ async function handleSessionEvent(ctx, event) {
     sessionParents.delete(sessionID);
     sessionAgentTypes.delete(sessionID);
     sessionCwd.delete(sessionID);
+    sessionModels.delete(sessionID);
     if (id.isChild) {
       if (!alreadyStopped) {
         await runWaypointHook("event", {
           session_id: id.rootSessionID,
           cwd,
           hook_event_name: "SubagentStop",
+          ...modelFields(m),
           ...agentFields(id, sessionID),
         }, 2000);
       }
@@ -509,6 +611,7 @@ async function handleSessionEvent(ctx, event) {
       session_id: sessionID,
       cwd,
       hook_event_name: "SessionEnd",
+      ...modelFields(m),
     }, 2000);
   }
 }
@@ -535,6 +638,7 @@ export default {
         const sessionID = String(ev?.sessionID || "");
         if (!sessionID) return;
         const id = await resolveSessionIdentity(ctx, sessionID);
+        const m = await resolveModel(ctx, sessionID, id.rootSessionID, ev?.model);
         if (id.isChild) {
           // A child session's prompt is model-written (subagent task/resume),
           // never a human UserPromptSubmit. If this child was previously idle,
@@ -544,6 +648,7 @@ export default {
               session_id: id.rootSessionID,
               cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
               hook_event_name: "SubagentStart",
+              ...modelFields(m),
               ...agentFields(id, sessionID),
             }, 10000);
             if (rep.additionalContext) {
@@ -561,6 +666,7 @@ export default {
           cwd: resolveCwd(ctx, "", sessionID, sessionID),
           hook_event_name: "UserPromptSubmit",
           prompt,
+          ...modelFields(m),
         }, 300000);
         if (rep.stop) {
           throw new Error(rep.stopReason || "Stopped by Waypoint");
@@ -591,6 +697,7 @@ export default {
       track(await ctx.tool.hook("execute.before", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
         const id = await resolveSessionIdentity(ctx, sessionID);
+        const m = await resolveModel(ctx, sessionID, id.rootSessionID);
         const rep = await runWaypointHook("pre-tool", {
           session_id: id.rootSessionID || sessionID,
           cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
@@ -598,6 +705,7 @@ export default {
           tool_name: String(ev?.tool || ""),
           tool_input: ev?.input ?? {},
           tool_use_id: String(ev?.id || ""),
+          ...modelFields(m),
           ...agentFields(id, sessionID),
         }, 300000);
         if (rep.decision === "deny") {
@@ -608,6 +716,7 @@ export default {
       track(await ctx.tool.hook("execute.after", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
         const id = await resolveSessionIdentity(ctx, sessionID);
+        const m = await resolveModel(ctx, sessionID, id.rootSessionID);
         const toolResp = ev?.status === "completed"
           ? (ev?.result?.output ?? ev?.result?.content ?? "")
           : (ev?.error ? String(ev.error?.message || ev.error) : "");
@@ -619,6 +728,7 @@ export default {
           tool_input: ev?.input ?? {},
           tool_use_id: String(ev?.id || ""),
           tool_response: toolResp,
+          ...modelFields(m),
           ...agentFields(id, sessionID),
         }, 25000);
         if (rep.additionalContext) {
@@ -648,7 +758,7 @@ export default {
 
     let disposed = false;
     if (typeof ctx?.event?.subscribe === "function") {
-      const sub = await ctx.event.subscribe({ types: ["session.created", "session.deleted"] });
+      const sub = await ctx.event.subscribe({ types: ["session.created", "session.model.selected", "session.deleted"] });
       if (sub && typeof sub[Symbol.asyncIterator] === "function") {
         (async () => {
           try {

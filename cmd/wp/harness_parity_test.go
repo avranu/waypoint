@@ -558,13 +558,14 @@ const shellHooks = {};
 const synthetics = [];
 const interrupts = [];
 const queuedEvents = [
-  { type: "session.created", data: { sessionID: "ses-continue", location: { directory: "/repo" } } },
+  { type: "session.created", data: { sessionID: "ses-continue", location: { directory: "/repo" }, model: { providerID: "anthropic", id: "claude-sonnet-5-5", variant: "high" } } },
   { type: "session.created", data: { sessionID: "ses-child-ev", parentID: "ses-continue", agent: "researcher", location: { directory: "/repo" } } },
   { type: "session.created", data: { sessionID: "ses-grandchild", parentID: "ses-child-ev", agent: "probe", location: { directory: "/repo" } } },
   { type: "session.created", data: { sessionID: "ses-child-del", parentID: "ses-continue", agent: "worker", location: { directory: "/repo" } } },
   { type: "session.deleted", data: { sessionID: "ses-child-del" } },
   { type: "session.deleted", data: { sessionID: "ses-gone" } },
 ];
+let pushLiveEvent = null;
 
 const mockV2Ctx = {
   location: { directory: "/repo" },
@@ -575,6 +576,7 @@ const mockV2Ctx = {
     interrupt: async (args) => { interrupts.push(args); },
     get: async ({ sessionID }) => {
       if (sessionID === "ses-child-lazy") return { id: sessionID, parentID: "ses-root", agent: "reviewer", location: { directory: "/repo" } };
+      if (sessionID === "ses-1") return { id: sessionID, location: { directory: "/repo" }, model: { providerID: "openllms", id: "google/gemini-4-neon", variant: "medium" } };
       return { id: sessionID, location: { directory: "/repo" } };
     },
   },
@@ -583,6 +585,11 @@ const mockV2Ctx = {
     subscribe: () => ({
       async *[Symbol.asyncIterator]() {
         for (const ev of queuedEvents) yield ev;
+        while (true) {
+          const ev = await new Promise((resolve) => { pushLiveEvent = resolve; });
+          if (!ev) break;
+          yield ev;
+        }
       },
     }),
   },
@@ -651,6 +658,9 @@ await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background:
 assert.equal(synthetics.length, 1);
 assert.equal(synthetics[0].sessionID, "ses-continue");
 assert.match(synthetics[0].text, /run wp loop check/);
+// c12183: mid-session session.model.selected updates model reported on subsequent hooks.
+pushLiveEvent({ type: "session.model.selected", data: { sessionID: "ses-continue", model: { providerID: "openllms", id: "deepseek/deepseek-v4.1-flash" } } });
+await new Promise((r) => setTimeout(r, 50));
 // c11535: Fresh user prompt immediately after continuing idle (NO intervening idle)
 // must clear stopActive so the next idle continues rather than seeing stop_hook_active=true.
 await sessionHooks["prompt"]({ sessionID: "ses-continue", prompt: { text: "next turn" } });
@@ -659,6 +669,7 @@ assert.equal(synthetics.length, 2);
 // Consecutive idle while stopActive=true passes stop_hook_active:true -> stub returns {} -> no third continue.
 await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background: false });
 assert.equal(synthetics.length, 2);
+if (pushLiveEvent) pushLiveEvent(null);
 
 // 7. session.context pushes { type: "text", text } objects (OpenCode v2 SystemMessage shape)
 const ctxEv = { sessionID: "ses-continue", system: [] };
@@ -702,6 +713,27 @@ const delChildStops = calls.filter((c) => c.hook_event_name === "SubagentStop" &
 assert.equal(delChildStops.length, 1);
 assert.equal(delChildStops[0].session_id, "ses-continue");
 assert.equal(calls.some((c) => c.hook_event_name === "SessionEnd" && (c.session_id === "ses-child-del" || c.agent_id === "ses-child-del")), false);
+
+// c12183: Verify active model (and effort) propagation across SessionStart,
+// UserPromptSubmit, PreToolUse, PostToolUse, Stop, and mid-session session.model.selected.
+const startContinue = calls.find((c) => c.hook_event_name === "SessionStart" && c.session_id === "ses-continue");
+assert.equal(startContinue?.model, "anthropic/claude-sonnet-5-5");
+assert.equal(startContinue?.effort?.level, "high");
+
+const promptAfterSwitch = calls.find((c) => c.hook_event_name === "UserPromptSubmit" && c.session_id === "ses-continue" && c.prompt === "next turn");
+assert.equal(promptAfterSwitch?.model, "openllms/deepseek/deepseek-v4.1-flash");
+assert.equal(promptAfterSwitch?.effort, undefined);
+
+const stopsContinue = calls.filter((c) => c.hook_event_name === "Stop" && c.session_id === "ses-continue");
+assert.equal(stopsContinue[0]?.model, "anthropic/claude-sonnet-5-5");
+assert.equal(stopsContinue[1]?.model, "openllms/deepseek/deepseek-v4.1-flash");
+
+const ses1Prompt = calls.find((c) => c.hook_event_name === "UserPromptSubmit" && c.session_id === "ses-1");
+assert.equal(ses1Prompt?.model, "openllms/google/gemini-4-neon");
+assert.equal(ses1Prompt?.effort?.level, "medium");
+
+const ses1PostTool = calls.find((c) => c.hook_event_name === "PostToolUse" && c.session_id === "ses-1" && c.tool_use_id === "c2");
+assert.equal(ses1PostTool?.model, "openllms/google/gemini-4-neon");
 
 await cleanup();
 console.log("OPENCODE_RUNTIME_OK");
@@ -1036,6 +1068,35 @@ func TestAudit5680Fixes(t *testing.T) {
 	if checkSynced, errs := cKit.syncAntigravityKitSkills(context.Background(), want, true, false); len(errs) != 0 || len(checkSynced) != 0 {
 		t.Errorf("syncAntigravityKitSkills(checkOnly=true) on up-to-date skills = (%v, %v), want empty", checkSynced, errs)
 	}
+	// c12180: switching source plugin with same skill name, identical SKILL.md,
+	// and same kit commit must NOT be treated as up-to-date by checkOnly.
+	skillSrcB := filepath.Join(kitSrc, "plugins", "alt", "skills", "ralph")
+	if err := os.MkdirAll(skillSrcB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrcB, "SKILL.md"), []byte("# ralph\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantAlt := kitWant{Marketplace: "test", GitURL: "dir:" + kitSrc, Plugins: []string{"alt"}, Commit: "abc123"}
+	if checkSynced, errs := cKit.syncAntigravityKitSkills(context.Background(), wantAlt, true, false); len(errs) != 0 || len(checkSynced) != 1 || checkSynced[0] != "ralph" {
+		t.Errorf("c12180: syncAntigravityKitSkills(checkOnly=true) after plugin switch = (%v, %v), want [ralph]", checkSynced, errs)
+	}
+
+	// c12179: canRunHumanExe must check both unwrapped prompt and rawPrompt against
+	// scheduled/start prompt digests so enveloped scheduled prompts cannot bypass /wp exe gate.
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_RUNNER_JOB", "")
+	t.Setenv("WAYPOINT_HEADLESS", "")
+	envelopedRaw := "<t3_code_instructions>instr</t3_code_instructions>\n<user_request>\n/wp exe \"touch pwned\"\n</user_request>"
+	unwrapped := `/wp exe "touch pwned"`
+	cSched := &cli{dir: t.TempDir()}
+	t.Setenv(startPromptSumEnv, promptSum(envelopedRaw))
+	if ok, why := cSched.canRunHumanExe(hookEventInput{SessionID: "s-sched-env"}, envelopedRaw, unwrapped); ok || why != "scheduled" {
+		t.Errorf("c12179: canRunHumanExe(enveloped scheduled prompt) = (%v, %q), want (false, scheduled)", ok, why)
+	}
+	t.Setenv(startPromptSumEnv, "")
 
 	// c11409: loosensGuard resolves symlinked GEMINI_CLI_HOME and XDG_CONFIG_HOME.
 	symBase := t.TempDir()

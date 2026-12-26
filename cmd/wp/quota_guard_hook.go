@@ -682,7 +682,7 @@ func pruneBurnDir(burnDir string, now time.Time) {
 	}
 	hasState := make(map[string]bool)
 	deferredByBase := make(map[string][]os.DirEntry)
-	var states, ciFiles, tmpFiles, lockFiles []os.DirEntry
+	var states, liveFiles, ciFiles, tmpFiles, lockFiles []os.DirEntry
 	for _, e := range ents {
 		if e.IsDir() {
 			continue
@@ -690,9 +690,7 @@ func pruneBurnDir(burnDir string, now time.Time) {
 		name := e.Name()
 		switch {
 		case strings.HasSuffix(name, ".live"):
-			if info, err := e.Info(); err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > guardLiveMaxAge {
-				_ = os.Remove(filepath.Join(burnDir, name))
-			}
+			liveFiles = append(liveFiles, e)
 		case strings.HasSuffix(name, ".ci.json"):
 			ciFiles = append(ciFiles, e)
 		case strings.HasSuffix(name, ".json"):
@@ -747,6 +745,23 @@ func pruneBurnDir(burnDir string, now time.Time) {
 		if fi, err := os.Lstat(ciPath); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > burnStateMaxAge {
 			_ = os.Remove(ciPath)
 		}
+	}
+
+	for _, e := range liveFiles {
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= guardLiveMaxAge {
+			continue
+		}
+		path := filepath.Join(burnDir, e.Name())
+		lockPath := strings.TrimSuffix(path, ".live") + ".json.lock"
+		unlock, ok := tryLockAt(lockPath, now, staleLockAge)
+		if !ok {
+			continue
+		}
+		if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > guardLiveMaxAge {
+			_ = os.Remove(path)
+		}
+		unlock()
 	}
 
 	for _, e := range tmpFiles {
