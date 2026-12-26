@@ -2132,6 +2132,7 @@ type stageArbiterMockLLM struct {
 	prompts []string
 	models  []string
 	exclude [][]string
+	onCall  func()
 }
 
 func (m *stageArbiterMockLLM) Models(ctx context.Context, p *AIProvider) ([]AIModel, error) {
@@ -2147,12 +2148,18 @@ func (m *stageArbiterMockLLM) Models(ctx context.Context, p *AIProvider) ([]AIMo
 
 func (m *stageArbiterMockLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	callIdx := m.calls
 	m.calls++
 	m.prompts = append(m.prompts, prompt)
 	m.models = append(m.models, model)
 	m.exclude = append(m.exclude, append([]string(nil), gatewayExcludeOf(ctx)...))
+	hook := m.onCall
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if callIdx < len(m.errs) && m.errs[callIdx] != nil {
 		return nil, "", m.errs[callIdx]
 	}
@@ -5010,6 +5017,959 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		}
 		if _, err := e.s.AgentTake(e.ctx, afterClear, iss.Key, ""); err == nil {
 			t.Fatalf("cleared successor session must NOT self-reset failed stage via AgentTake")
+		}
+	})
+
+	t.Run("agent_take_after_lease_lapse_without_expire_runs_rebinds_stage", func(t *testing.T) {
+		// 6400.1: cross-agent AgentTake after ClaimLease without expireRuns must rebind stage_runs.session_id.
+		a, iss, _, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		e.setClock(e.clockNow().Add(ClaimLease + time.Minute))
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("cross-agent AgentTake after lease lapse failed: %v", err)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].SessionID == nil || *runs[0].SessionID != actor2.Session {
+			t.Fatalf("expected stage 0 rebound to %d after cross-agent AgentTake, got %v", actor2.Session, runs[0].SessionID)
+		}
+
+		// Same-agent AgentTake after ClaimLease without expireRuns must also rebind stage_runs.session_id.
+		a2, iss2, _, actor1b, _ := setupRevisingIssue(t)
+		e2 := a2.env
+		e2.setClock(e2.clockNow().Add(ClaimLease + time.Minute))
+		if _, err := e2.s.AgentTake(e2.ctx, actor1b, iss2.Key, ""); err != nil {
+			t.Fatalf("same-agent AgentTake after lease lapse failed: %v", err)
+		}
+		runs2, _ := e2.s.GetIssueStageRuns(e2.ctx, e2.admin, a2.p.Key, iss2.Key)
+		if runs2[0].SessionID == nil || *runs2[0].SessionID != actor1b.Session {
+			t.Fatalf("expected stage 0 rebound to %d after same-agent AgentTake, got %v", actor1b.Session, runs2[0].SessionID)
+		}
+
+		// To Do autopilot reservation adoption after hookless lease lapse (ended_at still NULL on actor1).
+		a3, iss3, _, _, actor3, _ := setupFailedInProgress(t)
+		e3 := a3.env
+		e3.setClock(e3.clockNow().Add(ClaimLease + time.Minute))
+		// Mark actor1's run expired and move issue to To Do, leaving failed.SessionID pointing to lapsed actor1.
+		if _, err := e3.s.db.W.ExecContext(e3.ctx, `UPDATE agent_runs SET outcome = 'expired', ended_at = ? WHERE issue_id = ?`, e3.s.nowMS(), iss3.ID); err != nil {
+			t.Fatal(err)
+		}
+		var todoID int64
+		if err := e3.s.db.R.QueryRowContext(e3.ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = 'todo' LIMIT 1`, a3.p.ID).Scan(&todoID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e3.s.db.W.ExecContext(e3.ctx, `UPDATE issues SET status_id = ?, claimed_by = '', claimed_until = NULL WHERE id = ?`, todoID, iss3.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := e3.s.write(e3.ctx, SystemActor(), func(tx *tx) error {
+			_, err := e3.s.reserve(e3.ctx, tx, iss3.ID, actor3.Agent)
+			return err
+		}); err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		if _, err := e3.s.AgentTake(e3.ctx, actor3, iss3.Key, ""); err != nil {
+			t.Fatalf("expected AgentTake adopting To Do reservation over lapsed hookless failed session to succeed, got %v", err)
+		}
+	})
+
+	t.Run("agent_next_held_resume_respects_live_takeover_and_reviewing_stage", func(t *testing.T) {
+		// 6400.2: AgentNext held-claim resume must not renew over a replacement session's live stage.
+		a, iss, actor1, actor1b, actor2 := setupRevisingIssue(t)
+		e := a.env
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd actor1: %v", err)
+		}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Takeover round 2",
+		}); err != nil {
+			t.Fatalf("actor2 FinishStructuredStage: %v", err)
+		}
+		// Return stage 0 to StateRevising (bound to live actor2).
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e.s.Wait()
+
+		// actor1b calling AgentNext must NOT resume iss or rewrite holdingRun.
+		nextTask, err := e.s.AgentNext(e.ctx, actor1b, AgentQuery{Project: a.p.Key})
+		if err != nil {
+			t.Fatalf("AgentNext actor1b: %v", err)
+		}
+		if nextTask != nil && nextTask.Issue.ID == iss.ID {
+			t.Fatalf("AgentNext must NOT hand %s to actor1b while live actor2 owns active stage", iss.Key)
+		}
+		// actor1b still cannot hijack actor2's live stage, while actor2 can still submit!
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1b, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "hijack",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expected ErrForbidden for actor1b hijacking live actor2 stage, got %v", err)
+		}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "live actor2 resubmit",
+		}); err != nil {
+			t.Fatalf("live stage owner actor2 must not be locked out: %v", err)
+		}
+
+		// Even without a replacement session, if actor1 ended during StateReviewing, AgentNext skips it.
+		a2, iss2, r1, r1b, _ := setupRevisingIssue(t)
+		e2 := a2.env
+		if _, err := e2.s.FinishStructuredStage(e2.ctx, r1, a2.p.Key, iss2.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "round 2",
+		}); err != nil {
+			t.Fatalf("r1 FinishStructuredStage: %v", err)
+		}
+		if _, err := e2.s.SessionHook(e2.ctx, r1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd r1 during reviewing: %v", err)
+		}
+		if got, err := e2.s.AgentNext(e2.ctx, r1b, AgentQuery{Project: a2.p.Key}); err != nil {
+			t.Fatalf("AgentNext r1b during reviewing: %v", err)
+		} else if got != nil && got.Issue.ID == iss2.ID {
+			t.Fatalf("AgentNext must NOT hand reviewing issue %s to r1b after r1 ended", iss2.Key)
+		}
+	})
+
+	t.Run("finish_takeover_session_with_prior_issue_and_paused_multi_issue_stay_protected", func(t *testing.T) {
+		// 6400.3: live FinishStructuredStage takeover session that previously worked on another issue stays protected.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		otherIss, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{
+			Project: a.p.Key, Title: "Earlier unrelated task", Agent: actor2.Agent,
+		})
+		if err != nil {
+			t.Fatalf("CreateIssue otherIss: %v", err)
+		}
+		if _, err := e.s.AgentTake(e.ctx, actor2, otherIss.Key, ""); err != nil {
+			t.Fatalf("actor2 AgentTake otherIss: %v", err)
+		}
+		if _, err := e.s.AgentRelease(e.ctx, actor2, otherIss.Key, ReleaseInput{Comment: "done with other"}); err != nil {
+			t.Fatalf("actor2 AgentRelease otherIss: %v", err)
+		}
+		// Advance clock 1s so actor2's takeover of iss happens after otherIss's run started.
+		e.setClock(e.clockNow().Add(time.Second))
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd actor1: %v", err)
+		}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Takeover after prior issue",
+		}); err != nil {
+			t.Fatalf("actor2 FinishStructuredStage: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e.s.Wait()
+
+		sess3 := insertAgentSession(t, e, e.admin.User.ID, "cli-rev-3-prior", "openai/gpt-5.2-codex", "gpt-5.2-codex", false)
+		actor3 := &Actor{User: e.admin.User, Agent: "openai/gpt-5.2-codex", Session: sess3}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor3, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "hijack",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expected actor3 FinishStructuredStage refused against live actor2 with prior issue_id, got %v", err)
+		}
+		if _, err := e.s.AgentTake(e.ctx, actor3, iss.Key, ""); err == nil || !strings.Contains(err.Error(), "held by another live session") {
+			t.Fatalf("expected actor3 AgentTake refused against live actor2 with prior issue_id, got %v", err)
+		}
+
+		// Paused multi-issue claim: actor1 pauses iss and claims a second issue; actor1's stage on iss stays protected.
+		a2, iss2, p1, _, p2 := setupRevisingIssue(t)
+		e2 := a2.env
+		if _, err := e2.s.AgentPause(e2.ctx, p1, iss2.Key, ""); err != nil {
+			t.Fatalf("AgentPause: %v", err)
+		}
+		secondIss, err := e2.s.CreateIssue(e2.ctx, e2.admin, IssueInput{
+			Project: a2.p.Key, Title: "Concurrent task while paused", Agent: p1.Agent,
+		})
+		if err != nil {
+			t.Fatalf("CreateIssue secondIss: %v", err)
+		}
+		e2.setClock(e2.clockNow().Add(time.Second))
+		if _, err := e2.s.AgentTake(e2.ctx, p1, secondIss.Key, ""); err != nil {
+			t.Fatalf("p1 AgentTake secondIss: %v", err)
+		}
+		if _, err := e2.s.FinishStructuredStage(e2.ctx, p2, a2.p.Key, iss2.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "hijack paused",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expected paused multi-issue claim on iss2 to stay protected, got %v", err)
+		}
+	})
+
+	t.Run("resolve_live_stage_session_ignores_24h_ended_fallback", func(t *testing.T) {
+		// 6400.4 + c11783: a still-bound non-ended quiet session (>24h) keeps
+		// receiving queued stage prompts when no live replacement exists (yielding
+		// to any live replacement), while an unbound stage (session_id IS NULL)
+		// must NOT re-select or re-bind a 24h-silent session via fallback.
+		a, iss, actor1, _, _ := setupRevisingIssue(t)
+		e := a.env
+		staleAt := e.s.nowMS() - (25 * time.Hour).Milliseconds()
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET issue_id = ?, ended_at = NULL, state = 'working', last_seen_at = ? WHERE id = ?`,
+			iss.ID, staleAt, actor1.Session); err != nil {
+			t.Fatal(err)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if got, err := e.s.resolveLiveStageSession(e.ctx, iss.Issue, runs[0]); err != nil || got == nil || got.ID != actor1.Session {
+			t.Fatalf("resolveLiveStageSession for still-bound 25h-quiet non-ended session = (%+v, %v), want %d (c11783)", got, err, actor1.Session)
+		}
+		// When stage.SessionID is nil, fallback must NOT select or re-bind the 25h-dead session.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET session_id = NULL WHERE id = ?`, runs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		runs, _ = e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if got, err := e.s.resolveLiveStageSession(e.ctx, iss.Issue, runs[0]); err != nil || got != nil {
+			t.Fatalf("resolveLiveStageSession fallback must return (nil, nil) for 25h-dead session, got (%+v, %v)", got, err)
+		}
+		runsAfter, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runsAfter[0].SessionID != nil {
+			t.Fatalf("resolveLiveStageSession must not re-bind 25h-dead session, got %v", *runsAfter[0].SessionID)
+		}
+	})
+
+	t.Run("sessionless_same_agent_after_session_end_respects_live_stage_and_replaces_dead_run", func(t *testing.T) {
+		// 6400.5 part 1: sessionless same-agent caller must not bypass live-stage protection after SessionEnd.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd: %v", err)
+		}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Takeover by live actor2",
+		}); err != nil {
+			t.Fatalf("actor2 FinishStructuredStage: %v", err)
+		}
+		sessionless1 := &Actor{User: e.admin.User, Agent: actor1.Agent}
+		if _, err := e.s.AgentTake(e.ctx, sessionless1, iss.Key, ""); err == nil || !strings.Contains(err.Error(), "held by another live session") {
+			t.Fatalf("sessionless same-agent AgentTake must refuse while live actor2 owns stage, got %v", err)
+		}
+
+		// 6400.5 part 2: sessionless same-agent reclaim after SessionEnd replaces dead holdingRun so actor2 cannot steal.
+		a2, iss2, r1, _, r2 := setupRevisingIssue(t)
+		e2 := a2.env
+		if _, err := e2.s.SessionHook(e2.ctx, r1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd r1: %v", err)
+		}
+		sessionlessR1 := &Actor{User: e2.admin.User, Agent: r1.Agent}
+		if _, err := e2.s.AgentTake(e2.ctx, sessionlessR1, iss2.Key, ""); err != nil {
+			t.Fatalf("sessionless same-agent reclaim after SessionEnd failed: %v", err)
+		}
+		if _, err := e2.s.AgentTake(e2.ctx, r2, iss2.Key, ""); err == nil {
+			t.Fatalf("actor2 must NOT steal claim after sessionless same-agent reclaim replaced dead run")
+		}
+		if _, err := e2.s.FinishStructuredStage(e2.ctx, r2, a2.p.Key, iss2.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "hijack sessionless",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("actor2 must NOT hijack stage after sessionless same-agent reclaim, got %v", err)
+		}
+	})
+
+	t.Run("clear_preserves_anti_self_reset_across_release_lapse_and_uncommitted_work", func(t *testing.T) {
+		// 6400.6 part 1: /clear followed by AgentRelease still blocks self-reset even with AuthorSession populated.
+		a, iss, actor1, _, _, _ := setupFailedInProgress(t)
+		e := a.env
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET cwd = '/tmp/wt-clear-rel' WHERE id = ?`, actor1.Session); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-fail-1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd, h.EndReason = "/tmp/wt-clear-rel", "clear"
+		})}); err != nil {
+			t.Fatalf("SessionEnd clear: %v", err)
+		}
+		resStart, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-fail-1-after-clear", "SessionStart", func(h *HookEvent) {
+			h.Cwd, h.Source = "/tmp/wt-clear-rel", "clear"
+		})})
+		if err != nil {
+			t.Fatalf("SessionStart clear: %v", err)
+		}
+		afterClear := &Actor{User: e.admin.User, Agent: actor1.Agent, Session: resStart.Session}
+		if _, err := e.s.AgentRelease(e.ctx, afterClear, iss.Key, ReleaseInput{Comment: "releasing after clear"}); err != nil {
+			t.Fatalf("AgentRelease afterClear: %v", err)
+		}
+		if _, err := e.s.AgentTake(e.ctx, afterClear, iss.Key, ""); err == nil {
+			t.Fatalf("afterClear must NOT self-reset failed stage via AgentRelease + AgentTake")
+		}
+
+		// 6400.6 part 2: /clear with uncommitted work in work_state must NOT unbind stage before carryOverClear.
+		a2, iss2, f1, _, _, _ := setupFailedInProgress(t)
+		e2 := a2.env
+		if _, err := e2.s.db.W.ExecContext(e2.ctx, `UPDATE agent_sessions SET cwd = '/tmp/wt-clear-dirty' WHERE id = ?`, f1.Session); err != nil {
+			t.Fatal(err)
+		}
+		wsJSON := fmt.Sprintf(`{"checkouts":[{"top":"/tmp/wt-clear-dirty","branch":"feat/%s","file_count":2,"files":["a.go","b.go"]}]}`, strings.ToLower(iss2.Key))
+		if _, err := e2.s.db.W.ExecContext(e2.ctx, `UPDATE agent_sessions SET work_state = ? WHERE id = ?`, wsJSON, f1.Session); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e2.s.SessionHook(e2.ctx, f1, []HookEvent{hook("box", "cli-fail-1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd, h.EndReason = "/tmp/wt-clear-dirty", "clear"
+		})}); err != nil {
+			t.Fatalf("SessionEnd clear dirty: %v", err)
+		}
+		resStart2, err := e2.s.SessionHook(e2.ctx, f1, []HookEvent{hook("box", "cli-fail-1-dirty-after", "SessionStart", func(h *HookEvent) {
+			h.Cwd, h.Source = "/tmp/wt-clear-dirty", "clear"
+		})})
+		if err != nil {
+			t.Fatalf("SessionStart clear dirty: %v", err)
+		}
+		afterClear2 := &Actor{User: e2.admin.User, Agent: f1.Agent, Session: resStart2.Session}
+		runs2, _ := e2.s.GetIssueStageRuns(e2.ctx, e2.admin, a2.p.Key, iss2.Key)
+		if runs2[0].SessionID == nil || *runs2[0].SessionID != afterClear2.Session {
+			t.Fatalf("expected /clear with dirty checkout to preserve and migrate failed stage session_id to %d, got %v", afterClear2.Session, runs2[0].SessionID)
+		}
+		if _, err := e2.s.AgentTake(e2.ctx, afterClear2, iss2.Key, ""); err == nil {
+			t.Fatalf("afterClear2 with dirty checkout must NOT self-reset failed stage via AgentTake")
+		}
+	})
+
+	t.Run("historical_expired_run_does_not_release_resubmitted_stage_after_idle", func(t *testing.T) {
+		// 6400.7: historical expired run before FinishStructuredStage re-submission must not release stage at 35m idle.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		e.setClock(e.clockNow().Add(ClaimLease + time.Minute))
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatalf("expireRuns: %v", err)
+		}
+		// actor1 comes back and re-submits via FinishStructuredStage (no new agent_run), then returns to StateRevising.
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "actor1 resumes without take",
+		}); err != nil {
+			t.Fatalf("actor1 re-submit FinishStructuredStage: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e.s.Wait()
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, e.s.nowMS(), actor1.Session); err != nil {
+			t.Fatal(err)
+		}
+
+		// Advance 35m (>= sessionIdleAfter=30m, < ClaimLease=2h and < strandedIdle=4h).
+		e.setClock(e.clockNow().Add(35 * time.Minute))
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "premature hijack",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expected actor1 to stay protected after 35m idle despite historical expired run, got %v", err)
+		}
+	})
+
+	t.Run("settlement_and_advance_do_not_overwrite_unbound_or_lapsed_session", func(t *testing.T) {
+		// 6400.8 part 1: SessionEnd during slow arbiter LLM call must not be overwritten by UpdateStage ("retry").
+		a, iss, actor1, _, _ := setupRevisingIssue(t)
+		e := a.env
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Round 2",
+		}); err != nil {
+			t.Fatalf("actor1 round 2 FinishStructuredStage: %v", err)
+		}
+		aud2ID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		llmRetry := &stageArbiterMockLLM{
+			served: "gemini-4-neon",
+			answer: `{"decision":"retry","claims_verified":true,"blocking_defects_remain":true,"reason":"Fix one test.","guidance":"Fix line 20.","followups":[]}`,
+			onCall: func() {
+				if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+					h.EndReason = "exit"
+				})}); err != nil {
+					t.Errorf("SessionEnd during arbiter retry: %v", err)
+				}
+			},
+		}
+		configureArbiterReviewChain(t, e, llmRetry, "gemini-4-neon")
+		aud2, _ := e.s.auditRow(e.ctx, aud2ID)
+		aud2.Model = "cursor/grok-4.7-high"
+		e.s.endAudit(e.ctx, aud2, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "a_test.go", Line: 20, Title: "Broken test"}},
+		})
+		e.s.Wait()
+		runsRetry, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runsRetry[0].State != StructuredStageRevising || runsRetry[0].SessionID != nil {
+			t.Fatalf("expected stage 0 revising with nil SessionID after SessionEnd during arbiter retry, got state=%q sess=%v", runsRetry[0].State, runsRetry[0].SessionID)
+		}
+
+		// 6400.8 part 2: SessionEnd during slow arbiter LLM call returning "pass" must not stamp dead session onto cur or nextStage.
+		a2, iss2, r1, _, _ := setupRevisingIssue(t)
+		e2 := a2.env
+		if _, err := e2.s.FinishStructuredStage(e2.ctx, r1, a2.p.Key, iss2.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Round 2 pass",
+		}); err != nil {
+			t.Fatalf("r1 round 2 FinishStructuredStage: %v", err)
+		}
+		audPassID := activeStageAuditID(t, e2, iss2.ID)
+		e2.s.Wait()
+		llmPass := &stageArbiterMockLLM{
+			served: "gemini-4-neon",
+			answer: `{"decision":"pass","claims_verified":true,"blocking_defects_remain":false,"reason":"All good.","guidance":"","followups":[]}`,
+			onCall: func() {
+				if _, err := e2.s.SessionHook(e2.ctx, r1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+					h.EndReason = "exit"
+				})}); err != nil {
+					t.Errorf("SessionEnd during arbiter pass: %v", err)
+				}
+			},
+		}
+		configureArbiterReviewChain(t, e2, llmPass, "gemini-4-neon")
+		audPass, _ := e2.s.auditRow(e2.ctx, audPassID)
+		audPass.Model = "cursor/grok-4.7-high"
+		e2.s.endAudit(e2.ctx, audPass, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "medium", Path: "a_test.go", Line: 20, Title: "Nit"}},
+		})
+		e2.s.Wait()
+		runsPass, _ := e2.s.GetIssueStageRuns(e2.ctx, e2.admin, a2.p.Key, iss2.Key)
+		if runsPass[0].State != StructuredStageDone || runsPass[0].SessionID != nil {
+			t.Fatalf("expected stage 0 done with nil SessionID after SessionEnd during arbiter pass, got state=%q sess=%v", runsPass[0].State, runsPass[0].SessionID)
+		}
+		if runsPass[1].State != StructuredStageWorking || runsPass[1].SessionID != nil {
+			t.Fatalf("expected next stage working with nil SessionID after SessionEnd during arbiter pass, got state=%q sess=%v", runsPass[1].State, runsPass[1].SessionID)
+		}
+
+		// 6400.8 part 3: session that lapsed silently during StateReviewing must not be stamped onto nextStage on clean pass.
+		a3, iss3, s1, _, _ := setupRevisingIssue(t)
+		e3 := a3.env
+		if _, err := e3.s.FinishStructuredStage(e3.ctx, s1, a3.p.Key, iss3.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Round 2 clean pass after lapse",
+		}); err != nil {
+			t.Fatalf("s1 round 2 FinishStructuredStage: %v", err)
+		}
+		audCleanID := activeStageAuditID(t, e3, iss3.ID)
+		e3.s.Wait()
+		e3.setClock(e3.clockNow().Add(ClaimLease + time.Minute))
+		audClean, _ := e3.s.auditRow(e3.ctx, audCleanID)
+		e3.s.endAudit(e3.ctx, audClean, AuditDone, "cursor/grok-4.7-high", &auditAnswer{})
+		e3.s.Wait()
+		runsClean, _ := e3.s.GetIssueStageRuns(e3.ctx, e3.admin, a3.p.Key, iss3.Key)
+		if runsClean[1].State != StructuredStageWorking || runsClean[1].SessionID != nil {
+			t.Fatalf("expected next stage working with nil SessionID after silent lapse during reviewing, got state=%q sess=%v", runsClean[1].State, runsClean[1].SessionID)
+		}
+	})
+
+	t.Run("sweep_stranded_preserves_live_finish_takeover_when_prior_run_sessionless", func(t *testing.T) {
+		// 6400.9: sweepStranded with an old sessionless agent_run must not wipe a live FinishStructuredStage session.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		// Replace actor1's run with an old (>strandedIdle) ended sessionless run and backdate issue.updated_at.
+		oldTS := e.s.nowMS() - (strandedIdle + time.Hour).Milliseconds()
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, updated_at = ? WHERE id = ?`, oldTS, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_runs SET session_id = NULL, started_at = ?, ended_at = ?, outcome = 'expired' WHERE issue_id = ?`, oldTS-1000, oldTS, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET ended_at = ?, state = 'ended' WHERE id = ?`, oldTS, actor1.Session); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ? WHERE issue_id = ? AND stage_index = 0`,
+			actor2.Session, e.s.nowMS(), iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, e.s.nowMS(), actor2.Session); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.sweepStranded(e.ctx); err != nil {
+			t.Fatalf("sweepStranded: %v", err)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].SessionID == nil || *runs[0].SessionID != actor2.Session {
+			t.Fatalf("sweepStranded wiped live session %d binding on active stage, got %v", actor2.Session, runs[0].SessionID)
+		}
+		gotIss, err := e.s.GetIssue(e.ctx, e.admin, iss.Key)
+		if err != nil {
+			t.Fatalf("GetIssue: %v", err)
+		}
+		if gotIss.Status.Category != CatInProgress {
+			t.Fatalf("sweepStranded wrongly moved live takeover issue out of In Progress: got %q", gotIss.Status.Category)
+		}
+		var strandedCount int
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM stranded_work WHERE issue_id = ?`, iss.ID).Scan(&strandedCount); err != nil {
+			t.Fatalf("count stranded_work: %v", err)
+		}
+		if strandedCount != 0 {
+			t.Fatalf("sweepStranded inserted %d stranded_work rows for live takeover issue", strandedCount)
+		}
+	})
+
+	t.Run("takeover_advance_overwrites_preset_pending_session", func(t *testing.T) {
+		// Pre-existing DB pending rows may still carry the workflow starter's session_id.
+		// After successor actor2 takes over stage 0 and passes review, stage 1 must bind
+		// to actor2 (never stale creator actor1) so actor2 is not blocked by stageHolderErr.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET session_id = ? WHERE issue_id = ? AND stage_index > 0`, actor1.Session, iss.ID); err != nil {
+			t.Fatalf("stamp legacy pending session_id: %v", err)
+		}
+		// actor1 ends cleanly, actor2 takes over and submits stage 0.
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("actor1 SessionEnd: %v", err)
+		}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "successor submits red tests",
+		}); err != nil {
+			t.Fatalf("actor2 FinishStructuredStage stage 0: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditDone, "cursor/grok-4.7-high", &auditAnswer{})
+		e.s.Wait()
+
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[1].State != StructuredStageWorking || runs[1].SessionID == nil || *runs[1].SessionID != actor2.Session {
+			t.Fatalf("expected stage 1 working and bound to successor %d (not stale creator %d), got state=%q sess=%v",
+				actor2.Session, actor1.Session, runs[1].State, runs[1].SessionID)
+		}
+
+		// Also test direct non-reviewed pass with a preset stale pending session on stage 1 (ship).
+		a2, iss2, r1, _, r2 := setupRevisingIssue(t)
+		e2 := a2.env
+		runs2, _ := e2.s.GetIssueStageRuns(e2.ctx, e2.admin, a2.p.Key, iss2.Key)
+		if _, err := e2.s.db.W.ExecContext(e2.ctx, `UPDATE structured_stage_runs SET review_enabled = 0, from_workflow = 1 WHERE id = ?`, runs2[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e2.s.db.W.ExecContext(e2.ctx, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, r1.Session, runs2[1].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e2.s.SessionHook(e2.ctx, r1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("r1 SessionEnd: %v", err)
+		}
+		if _, err := e2.s.FinishStructuredStage(e2.ctx, r2, a2.p.Key, iss2.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "direct non-reviewed advance",
+		}); err != nil {
+			t.Fatalf("r2 direct FinishStructuredStage: %v", err)
+		}
+		runsAfter, _ := e2.s.GetIssueStageRuns(e2.ctx, e2.admin, a2.p.Key, iss2.Key)
+		if runsAfter[1].State != StructuredStageWorking || runsAfter[1].SessionID == nil || *runsAfter[1].SessionID != r2.Session {
+			t.Fatalf("expected ship stage working and bound to successor %d on direct pass, got state=%q sess=%v",
+				r2.Session, runsAfter[1].State, runsAfter[1].SessionID)
+		}
+	})
+
+	t.Run("open_pre_resubmission_run_does_not_release_resubmitted_stage_after_idle", func(t *testing.T) {
+		// Same as historical_expired_run_does_not_release_resubmitted_stage_after_idle,
+		// except expireRuns has NOT closed actor1's old agent_run yet when actor1 resubmits.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		// Claim lease lapses, but the old agent_run stays open (ended_at IS NULL).
+		e.setClock(e.clockNow().Add(ClaimLease + time.Minute))
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "actor1 resumes before expireRuns",
+		}); err != nil {
+			t.Fatalf("actor1 re-submit FinishStructuredStage: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e.s.Wait()
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, e.s.nowMS(), actor1.Session); err != nil {
+			t.Fatal(err)
+		}
+
+		// After 35m quiet (>= sessionIdleAfter=30m, < strandedIdle=4h), actor1 must stay protected.
+		e.setClock(e.clockNow().Add(35 * time.Minute))
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "premature hijack with open old run",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expected actor1 to stay protected after 35m quiet despite open pre-resubmission run, got %v", err)
+		}
+
+		// Once strandedIdle (4h) elapses with no activity, takeover is allowed.
+		e.setClock(e.clockNow().Add(strandedIdle))
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor2, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "takeover after strandedIdle",
+		}); err != nil {
+			t.Fatalf("expected actor2 takeover after strandedIdle, got %v", err)
+		}
+	})
+
+	t.Run("lapsed_failed_stage_without_prior_author_preserves_anti_self_reset", func(t *testing.T) {
+		a, iss, actor1, _, _ := setupRevisingIssue(t)
+		e := a.env
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if ok, err := e.s.stages.FailStage(e.ctx, SystemActor(), runs[0], "max rounds", 1, 1, stages.StateRevising); err != nil || !ok {
+			t.Fatalf("FailStage: ok=%v err=%v", ok, err)
+		}
+		// Simulate a legacy failed row with no author_session in reflexion_json and a sessionless run.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET reflexion_json = '[]' WHERE id = ?`, runs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_runs SET session_id = NULL WHERE issue_id = ?`, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		e.setClock(e.clockNow().Add(strandedIdle + time.Minute))
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatalf("expireRuns: %v", err)
+		}
+		runsAfter, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runsAfter[0].SessionID != nil {
+			t.Fatalf("expected expireRuns to unbind failed stage session_id, got %v", *runsAfter[0].SessionID)
+		}
+		// Failing session actor1 must still be blocked from self-recovering its own failed batch.
+		if _, err := e.s.AgentTake(e.ctx, actor1, iss.Key, ""); err == nil {
+			t.Fatalf("actor1 must NOT self-reset failed stage after UnbindLapsedIssueTx cleared session_id")
+		}
+	})
+
+	t.Run("session_end_and_claim_lapse_roll_back_on_stage_unbind_error", func(t *testing.T) {
+		// 1. SessionEnd rolls back atomically if UnbindSessionTx fails on malformed reflexion_json.
+		a, iss, actor1, _, _ := setupRevisingIssue(t)
+		e := a.env
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if ok, err := e.s.stages.FailStage(e.ctx, SystemActor(), runs[0], "max rounds", 1, 1, stages.StateRevising); err != nil || !ok {
+			t.Fatalf("FailStage: ok=%v err=%v", ok, err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET reflexion_json = '{bad-json' WHERE id = ?`, runs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err == nil {
+			t.Fatalf("expected SessionEnd to fail atomically when UnbindSessionTx fails")
+		}
+		var endedAt *int64
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT ended_at FROM agent_sessions WHERE id = ?`, actor1.Session).Scan(&endedAt); err != nil {
+			t.Fatal(err)
+		}
+		if endedAt != nil {
+			t.Fatalf("expected SessionEnd tx rollback to leave ended_at NULL, got %d", *endedAt)
+		}
+
+		// 2. expireLapsedClaims rolls back atomically if UnbindLapsedIssueTx fails on malformed reflexion_json.
+		e.setClock(e.clockNow().Add(ClaimLease + time.Minute))
+		if err := e.s.expireLapsedClaims(e.ctx, e.s.nowMS()); err == nil {
+			t.Fatalf("expected expireLapsedClaims to fail atomically when UnbindLapsedIssueTx fails")
+		}
+		gotIss, err := e.s.GetIssue(e.ctx, e.admin, iss.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotIss.ClaimedBy == "" {
+			t.Fatalf("expected expireLapsedClaims tx rollback to preserve claimed_by until unbind succeeds")
+		}
+	})
+
+	t.Run("cross_agent_take_and_next_after_renewed_claim_lapse_rebinds_atomically", func(t *testing.T) {
+		// 6639.1: actor1 starts at T0, renews claim lease to T0+3h, updates stage at T0+2h15m,
+		// and goes idle past T0+3h without expireRuns. Cross-agent AgentTake (and AgentNext)
+		// must close actor1's expired run, rebind the stage atomically to actor2, and allow
+		// subsequent AgentNext, AgentTake, AgentResume, and FinishStructuredStage — even after expireRuns.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		t0 := e.clockNow()
+
+		// Renew actor1's claim lease to T0+3h while agent_runs.started_at stays T0.
+		renewedUntil := t0.Add(3 * time.Hour)
+		e.setClock(t0.Add(time.Hour))
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET claimed_until = ? WHERE id = ?`, renewedUntil.UnixMilli(), iss.ID); err != nil {
+			t.Fatalf("renew claimed_until: %v", err)
+		}
+
+		// Update stage at T0+2h15m (past T0+ClaimLease=2h, before renewedUntil=T0+3h).
+		e.setClock(t0.Add(2*time.Hour + 15*time.Minute))
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "actor1 update during renewed lease",
+		}); err != nil {
+			t.Fatalf("actor1 FinishStructuredStage during renewed lease: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e.s.Wait()
+
+		// Advance to T0+3h05m (past renewedUntil=T0+3h, < strandedIdle from T0+2h15m) without expireRuns.
+		e.setClock(t0.Add(3*time.Hour + 5*time.Minute))
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("cross-agent AgentTake after renewed claim lapse failed: %v", err)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if len(runs) == 0 || runs[0].SessionID == nil || *runs[0].SessionID != actor2.Session {
+			t.Fatalf("expected stage 0 atomically rebound to actor2 %d, got %v", actor2.Session, runs[0].SessionID)
+		}
+		// Verify actor1's displaced open run was closed with ended_at == renewedUntil.
+		var actor1Ended *int64
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT ended_at FROM agent_runs WHERE issue_id = ? AND session_id = ? ORDER BY id DESC LIMIT 1`,
+			iss.ID, actor1.Session).Scan(&actor1Ended); err != nil {
+			t.Fatalf("query actor1 run: %v", err)
+		}
+		if actor1Ended == nil || *actor1Ended != renewedUntil.UnixMilli() {
+			t.Fatalf("expected actor1 displaced run ended_at=%d, got %v", renewedUntil.UnixMilli(), actor1Ended)
+		}
+
+		// Subsequent AgentNext, AgentTake, and AgentResume by actor2 must all succeed,
+		// both before and after expireRuns.
+		if nextTask, err := e.s.AgentNext(e.ctx, actor2, AgentQuery{Project: a.p.Key}); err != nil || nextTask == nil || nextTask.Issue.ID != iss.ID {
+			t.Fatalf("AgentNext by actor2 after takeover failed: task=%+v err=%v", nextTask, err)
+		}
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("repeat AgentTake by actor2 failed: %v", err)
+		}
+		if _, err := e.s.AgentResume(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("AgentResume by actor2 failed: %v", err)
+		}
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatalf("expireRuns after takeover: %v", err)
+		}
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("AgentTake by actor2 after expireRuns failed: %v", err)
+		}
+		if _, err := e.s.AgentResume(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("AgentResume by actor2 after expireRuns failed: %v", err)
+		}
+
+		// Also verify cross-agent AgentNext ready queue takeover after renewed claim lapse.
+		a2, iss2, r1, _, r2 := setupRevisingIssue(t)
+		e2 := a2.env
+		t0b := e2.clockNow()
+		renewed2 := t0b.Add(3 * time.Hour)
+		e2.setClock(t0b.Add(time.Hour))
+		if _, err := e2.s.db.W.ExecContext(e2.ctx, `UPDATE issues SET claimed_until = ? WHERE id = ?`, renewed2.UnixMilli(), iss2.ID); err != nil {
+			t.Fatal(err)
+		}
+		e2.setClock(t0b.Add(2*time.Hour + 15*time.Minute))
+		if _, err := e2.s.FinishStructuredStage(e2.ctx, r1, a2.p.Key, iss2.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "r1 update during renewed lease",
+		}); err != nil {
+			t.Fatalf("r1 FinishStructuredStage: %v", err)
+		}
+		aud2ID := activeStageAuditID(t, e2, iss2.ID)
+		e2.s.Wait()
+		aud2, _ := e2.s.auditRow(e2.ctx, aud2ID)
+		e2.s.endAudit(e2.ctx, aud2, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e2.s.Wait()
+
+		e2.setClock(t0b.Add(3*time.Hour + 5*time.Minute))
+		gotNext, err := e2.s.AgentNext(e2.ctx, r2, AgentQuery{Project: a2.p.Key})
+		if err != nil || gotNext == nil || gotNext.Issue.ID != iss2.ID {
+			t.Fatalf("cross-agent AgentNext ready queue takeover failed: task=%+v err=%v", gotNext, err)
+		}
+		runs2, _ := e2.s.GetIssueStageRuns(e2.ctx, e2.admin, a2.p.Key, iss2.Key)
+		if runs2[0].SessionID == nil || *runs2[0].SessionID != r2.Session {
+			t.Fatalf("expected AgentNext to rebind stage 0 to r2 %d, got %v", r2.Session, runs2[0].SessionID)
+		}
+		if _, err := e2.s.AgentResume(e2.ctx, r2, iss2.Key, ""); err != nil {
+			t.Fatalf("AgentResume by r2 after AgentNext takeover failed: %v", err)
+		}
+	})
+
+	t.Run("fail_stage_after_reviewing_lease_lapse_unbinds_and_allows_take_and_ship_recovery", func(t *testing.T) {
+		// 6639.2: hookless actor1 submits stage for review at T0+10m; claim lease lapses at T0+2h;
+		// FailStage settles at T0+2h05m (with or without expireRuns beforehand).
+		// FailStage must clear lapsed session_id while preserving anti-self-reset for actor1,
+		// and replacement actor2 must be able to recover via both AgentTake and wp ship --review.
+		setupLapsedReviewingFail := func(t *testing.T, runExpireBeforeFail bool) (*apEnv, *IssueDetail, *Actor, *Actor, int64) {
+			t.Helper()
+			a := newAPEnv(t)
+			registerAuditRunner(a)
+			e := a.env
+			attachTestRepo(t, e, a.p, "robin/app")
+			setupShipForge(t, a)
+
+			cfg := stages.DefaultConfig()
+			cfg.Mode = StrategyStructured
+			cfg.Stages = []StructuredStageSpec{
+				{ID: "plan", Name: "Plan", Enabled: true, Blind: true, NonDiffReview: true, ReviewEnabled: true, MaxReviewRounds: 1},
+				{ID: "implement", Name: "Implement", Enabled: true, Blind: true, ReviewEnabled: true, MaxReviewRounds: 1},
+				{ID: "ship", Name: "Verify & Ship", Enabled: true, Blind: true, ReviewEnabled: false},
+			}
+			if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfg}); err != nil {
+				t.Fatalf("save config: %v", err)
+			}
+			iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "6639.2 lapsed fail recovery", Agent: "any"})
+			sess1 := insertAgentSession(t, e, e.admin.User.ID, "cli-6639-1", "opencode/sonnet", "claude-sonnet-5-6", false)
+			sess2 := insertAgentSession(t, e, e.admin.User.ID, "cli-6639-2", "google/antigravity", "gemini-4-neon", false)
+			actor1 := &Actor{User: e.admin.User, Agent: "opencode/sonnet", Session: sess1}
+			actor2 := &Actor{User: e.admin.User, Agent: "google/antigravity", Session: sess2}
+
+			t0 := e.clockNow()
+			if _, err := e.s.AgentTake(e.ctx, actor1, iss.Key, ""); err != nil {
+				t.Fatalf("actor1 AgentTake: %v", err)
+			}
+			e.setClock(t0.Add(10 * time.Minute))
+			if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+				PlanText: "## Plan\nFix bug.", Summary: "Plan ready",
+			}); err != nil {
+				t.Fatalf("actor1 FinishStructuredStage: %v", err)
+			}
+			audID := activeStageAuditID(t, e, iss.ID)
+			e.s.Wait()
+
+			// Lease lapses at T0+ClaimLease; settle FailStage at T0+ClaimLease+5m (< strandedIdle).
+			e.setClock(t0.Add(ClaimLease + 5*time.Minute))
+			if runExpireBeforeFail {
+				if err := e.s.expireRuns(e.ctx); err != nil {
+					t.Fatalf("expireRuns: %v", err)
+				}
+			}
+			llm := &stageArbiterMockLLM{
+				served: "gemini-4-neon",
+				answer: `{"decision":"fail","claims_verified":true,"blocking_defects_remain":true,"reason":"Plan incomplete.","guidance":"","followups":[]}`,
+			}
+			configureArbiterReviewChain(t, e, llm, "gemini-4-neon")
+			aud, _ := e.s.auditRow(e.ctx, audID)
+			aud.Model = "cursor/grok-4.7-high"
+			e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+				Findings: []CodeAuditFinding{{Severity: "high", Path: "go.mod", Line: 3, Title: "Missing rollback"}},
+			})
+			e.s.Wait()
+
+			runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+			if len(runs) == 0 || runs[0].State != StructuredStageFailed {
+				t.Fatalf("expected stage 0 failed, got %+v", runs)
+			}
+			if runs[0].SessionID != nil {
+				t.Fatalf("expected FailStage to clear lapsed session_id, got %v", *runs[0].SessionID)
+			}
+			return a, iss, actor1, actor2, audID
+		}
+
+		// Case 1: expireRuns ran before FailStage -> actor1 blocked from self-reset, actor2 recovers via AgentTake.
+		a1, iss1, actor1, actor2, _ := setupLapsedReviewingFail(t, true)
+		if _, err := a1.s.AgentTake(a1.ctx, actor1, iss1.Key, ""); err == nil {
+			t.Fatalf("actor1 must NOT self-reset its own failed stage after FailStage cleared lapsed session_id")
+		}
+		t2, err := a1.s.AgentTake(a1.ctx, actor2, iss1.Key, "")
+		if err != nil {
+			t.Fatalf("actor2 AgentTake recovery after lapsed FailStage failed: %v", err)
+		}
+		if t2.StructuredStage == nil || t2.StructuredStage.State != StructuredStageWorking {
+			t.Fatalf("expected fresh working stage after AgentTake recovery, got %+v", t2.StructuredStage)
+		}
+
+		// Case 2: expireRuns did NOT run before FailStage -> actor2 marks findings fixed and recovers via wp ship --review.
+		a2, iss2, _, r2, audID2 := setupLapsedReviewingFail(t, false)
+		e2 := a2.env
+		if _, err := e2.s.MarkAuditFindings(e2.ctx, r2, MarkFindings{
+			IDs: []string{fmt.Sprintf("%d.1", audID2)}, State: "fixed", Note: "fixed rollback",
+		}); err != nil {
+			t.Fatalf("MarkAuditFindings: %v", err)
+		}
+		if _, err := e2.s.OpenPullRequest(e2.ctx, r2, OpenPRInput{
+			Project: a2.p.Key, Repo: "robin/app", Head: "feat/lapsed-fail-ship", Title: "Fix rollback",
+			Issue: iss2.Key, For: iss2.Key, Review: ShipReview,
+		}); err != nil {
+			t.Fatalf("actor2 wp ship --review after lapsed FailStage failed: %v", err)
+		}
+
+		// Case 3 (defense in depth): even if a legacy StateFailed row still has session_id = actor1
+		// and updated_at bumped past ClaimLease (T0+2h05m), stageBoundSessionLive compares against
+		// agent_sessions.last_seen_at (T0+10m) rather than updated_at, so actor2 still recovers.
+		a3, iss3, l1, l2, _ := setupLapsedReviewingFail(t, true)
+		e3 := a3.env
+		runs3, _ := e3.s.GetIssueStageRuns(e3.ctx, e3.admin, a3.p.Key, iss3.Key)
+		if _, err := e3.s.db.W.ExecContext(e3.ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ? WHERE id = ?`,
+			l1.Session, e3.s.nowMS(), runs3[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e3.s.AgentTake(e3.ctx, l2, iss3.Key, ""); err != nil {
+			t.Fatalf("actor2 AgentTake recovery on legacy bound StateFailed with bumped updated_at failed: %v", err)
+		}
+	})
+
+	t.Run("moved_on_and_finished_other_issue_before_review_settlement_releases_stage", func(t *testing.T) {
+		// actor1 works iss1, its run expires at T0+2h, then actor1 takes and releases iss2
+		// (updating agent_sessions.issue_id=iss2 and last_seen_at=T0+2h15m). When iss1's
+		// review settles afterward at T0+2h20m (bumping structured_stage_runs.updated_at),
+		// actor1 has provably moved on from iss1 and must not lock actor2 out for 4h.
+		a, iss1, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		t0 := e.clockNow()
+
+		// Submit stage 0 into reviewing at T0+10m.
+		e.setClock(t0.Add(10 * time.Minute))
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss1.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "actor1 submits before moving on",
+		}); err != nil {
+			t.Fatalf("actor1 FinishStructuredStage: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss1.ID)
+		e.s.Wait()
+
+		// Advance past ClaimLease and expire actor1's run on iss1 at T0+2h05m.
+		e.setClock(t0.Add(ClaimLease + 5*time.Minute))
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatalf("expireRuns: %v", err)
+		}
+
+		// actor1 takes and releases another issue iss2 at T0+2h10m..T0+2h15m.
+		iss2, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{
+			Project: a.p.Key, Title: "Second task actor1 moved onto", Agent: actor1.Agent,
+		})
+		if err != nil {
+			t.Fatalf("CreateIssue iss2: %v", err)
+		}
+		e.setClock(t0.Add(ClaimLease + 10*time.Minute))
+		if _, err := e.s.AgentTake(e.ctx, actor1, iss2.Key, ""); err != nil {
+			t.Fatalf("actor1 AgentTake iss2: %v", err)
+		}
+		e.setClock(t0.Add(ClaimLease + 15*time.Minute))
+		if _, err := e.s.AgentRelease(e.ctx, actor1, iss2.Key, ReleaseInput{Comment: "done with iss2"}); err != nil {
+			t.Fatalf("actor1 AgentRelease iss2: %v", err)
+		}
+		// Keep agent_sessions pointing at iss2 with fresh last_seen_at from iss2 work.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET issue_id = ?, last_seen_at = ? WHERE id = ?`,
+			iss2.ID, e.s.nowMS(), actor1.Session); err != nil {
+			t.Fatalf("update actor1 session: %v", err)
+		}
+
+		// Now iss1's audit settles at T0+2h20m, bumping updated_at past iss2's started_at.
+		e.setClock(t0.Add(ClaimLease + 20*time.Minute))
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		e.s.endAudit(e.ctx, aud, AuditCancelled, "cursor/grok-4.7-high", nil)
+		e.s.Wait()
+
+		// Simulate a still-bound row (e.g. from pre-settlement or direct DB state) and verify
+		// actor2 can take over iss1 at T0+3h (< strandedIdle from T0+2h15m).
+		runs1, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss1.Key)
+		if runs1[0].SessionID != nil {
+			t.Fatalf("expected review settlement to clear moved-on session_id, got %v", *runs1[0].SessionID)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ? WHERE id = ?`,
+			actor1.Session, e.s.nowMS(), runs1[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.setClock(t0.Add(ClaimLease + time.Hour))
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss1.Key, ""); err != nil {
+			t.Fatalf("actor2 AgentTake after actor1 moved onto and finished iss2 failed: %v", err)
+		}
+		runsAfter, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss1.Key)
+		if runsAfter[0].SessionID == nil || *runsAfter[0].SessionID != actor2.Session {
+			t.Fatalf("expected stage 0 rebound to actor2 %d, got %v", actor2.Session, runsAfter[0].SessionID)
+		}
+	})
+
+	t.Run("agent_resume_sessionless_unbinds_dead_stage_session_when_claim_held", func(t *testing.T) {
+		// When an issue is held by a live sessionless claim (issueClaimLive == true)
+		// while its active stage still points to an ended session, AgentResume from a
+		// sessionless same-agent caller must atomically unbind the dead stage session.
+		a, iss, actor1, _, _ := setupRevisingIssue(t)
+		e := a.env
+		// End actor1's session (without unbinding the stage row, simulating legacy/pre-fix row)
+		// and replace the holding run with a live sessionless run for the same agent.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET ended_at = ?, state = 'ended' WHERE id = ?`,
+			e.s.nowMS(), actor1.Session); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_runs SET session_id = NULL WHERE issue_id = ? AND ended_at IS NULL`, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		tokenActor := &Actor{User: e.admin.User, Agent: actor1.Agent}
+		if _, err := e.s.AgentResume(e.ctx, tokenActor, iss.Key, ""); err != nil {
+			t.Fatalf("sessionless AgentResume: %v", err)
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].SessionID != nil {
+			t.Fatalf("expected sessionless AgentResume to unbind dead session %d, got %v", actor1.Session, *runs[0].SessionID)
 		}
 	})
 }
