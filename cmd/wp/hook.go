@@ -334,6 +334,9 @@ func hookClaude(c *cli, args []string) error {
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
+	if *uninstall && inAgentShell(c) {
+		return errors.New("hooks can only be uninstalled directly by a person in their own terminal, not from an agent shell")
+	}
 	path, err := claudeSettingsPath()
 	if err != nil {
 		return err

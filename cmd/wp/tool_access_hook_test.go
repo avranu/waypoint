@@ -251,6 +251,7 @@ func TestToolAccessInAutopilot(t *testing.T) {
 		// Variables ssh and rsync run a program from.
 		"RSYNC_RSH=./evil rsync -a a web1:", "export RSYNC_RSH=./evil; rsync -a a web1:", "env RSYNC_CONNECT_PROG=id rsync -a a web1::x", "export SSH_ASKPASS=./evil; ssh web1", "A=RSYNC_RSH; export $A=./evil; rsync -a a web1:",
 		"read SSH_ASKPASS < x; ssh web1", "rsync -a -e 'ssh localhost id #' a web1:", "rsync -a -e 'ssh -oProxyCommand=id' a web1:", `rsync -a -e "ssh -p 22 'x'" a web1:`,
+		"PATH=/tmp; ssh web1 uptime", "PATH=/tmp ssh web1 uptime", "export PATH=/tmp:$PATH; ssh web1 uptime", "HOME=/tmp; ssh web1 uptime", "LD_PRELOAD=/tmp/evil.so ssh web1 uptime", "LD_LIBRARY_PATH=/tmp ssh web1 uptime",
 		// This machine by another name.
 		"ssh {localhost,id}", "echo localhost | xargs -I{} ssh {} id", "scp {web1,localhost}:x .", "ssh 2130706433 id", "ssh 0 id", "ssh 0x7f000001 id", "ssh 127.1 id", "ssh ::ffff:127.0.0.2 id", "ssh ip6-localhost id",
 		"ssh -J localhost web1", "ssh LOCALHOST. id", "ssh ssh://me@localhost:22 id", "scp a [::1]:x",

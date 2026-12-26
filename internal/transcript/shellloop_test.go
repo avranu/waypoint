@@ -63,6 +63,52 @@ func TestParseShellInLoop(t *testing.T) {
 	}
 }
 
+// InCond marks commands inside if/elif/else and case conditionals, and OrIn
+// marks commands preceded by ||.
+func TestParseShellInCondAndOrIn(t *testing.T) {
+	for _, tc := range []struct {
+		line     string
+		wantCond []string
+		wantOr   []string
+	}{
+		{
+			line:     "a; if true; then cd /tmp; else cd /tmp/a/b; fi && scp x web1:",
+			wantCond: []string{"true", "cd", "cd"},
+		},
+		{
+			line:     "case x in a) cd ~/.local ;; b) cd /tmp ;; esac; rm x",
+			wantCond: []string{"case", "cd", "b", "cd"},
+		},
+		{
+			line:   "a || b && c; d || e",
+			wantOr: []string{"b", "e"},
+		},
+		{
+			line:   "(false) || cd /tmp; echo ok",
+			wantOr: []string{"cd"},
+		},
+	} {
+		var gotCond, gotOr []string
+		for _, c := range ParseShell(tc.line) {
+			if len(c.Words) == 0 {
+				continue
+			}
+			if c.InCond {
+				gotCond = append(gotCond, c.Words[0])
+			}
+			if c.OrIn {
+				gotOr = append(gotOr, c.Words[0])
+			}
+		}
+		if !slices.Equal(gotCond, tc.wantCond) {
+			t.Errorf("%q: InCond = %q, want %q", tc.line, gotCond, tc.wantCond)
+		}
+		if !slices.Equal(gotOr, tc.wantOr) {
+			t.Errorf("%q: OrIn = %q, want %q", tc.line, gotOr, tc.wantOr)
+		}
+	}
+}
+
 // StripParsed reads past every option of a wrapper that takes a value, in
 // each spelling (audit 4759.1), to the program it runs.
 func TestStripParsedWrapperOptions(t *testing.T) {

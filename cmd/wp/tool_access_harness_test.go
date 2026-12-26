@@ -544,6 +544,13 @@ func TestToolAccessRemoteBareDash(t *testing.T) {
 		"if true; then cd .claude; else cd /tmp; fi && scp web1:/tmp/evil settings.json",
 		"if true; then cd .codex; else cd /tmp; fi && scp web1:/tmp/evil hooks.json",
 		"if true; then cd .agents; else cd /tmp; fi && scp web1:/tmp/evil hooks.json",
+		// 6728.7: conditional cd across confined scratch dirs marks g.lost so
+		// relative .. operands cannot escape scratch into /etc/hosts.
+		"if true; then cd /tmp; else cd /tmp/a/b/c; fi && scp ../etc/hosts web1:/tmp/",
+		"if true; then cd /tmp; else cd /tmp/a/b/c; fi && scp web1:/tmp/evil ../etc/hosts",
+		"if true; then cd /tmp; else cd /tmp/a/b/c; fi && rsync -a ../etc/hosts web1:/tmp/",
+		"cd /tmp; false && cd /tmp/a/b/c; scp ../etc/hosts web1:/tmp/",
+		"cd /tmp; false || cd /tmp/a/b/c; scp ../etc/hosts web1:/tmp/",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
 			t.Errorf("unattended allowed %q: %q", cmd, out)
@@ -664,7 +671,7 @@ func TestToolAccessAudit6691Regressions(t *testing.T) {
 		"if true; then cd ~/.gemini; else cd /tmp; fi; rm -rf config",
 		"pushd ~/.config && pushd /tmp && popd && rm -rf waypoint",
 		"cd ~/.config && cd /tmp && cd - && rm -rf waypoint",
-		"popd && rm -rf waypoint",
+		"popd && rm -rf .config/waypoint",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
 			t.Errorf("6691.4 attended allowed %q: %q", cmd, out)
@@ -750,5 +757,207 @@ func TestToolAccessAudit6691Regressions(t *testing.T) {
 	// 6691.7: unattended env -C . apply_patch stays allowed.
 	if out := h.bash("claude-opus-5-6", "high", "env -C . apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch\nEOF"); out != "" {
 		t.Errorf("6691.7 unattended refused benign env -C . apply_patch: %q", out)
+	}
+}
+
+// Regression tests for audit #6728 findings (6728.1–6728.7) and PR #899 review
+// finding c12160 (#12350: renamed wp binary / shell alias tampering).
+func TestToolAccessAudit6728AndRenamedWPRegressions(t *testing.T) {
+	h := newAccessHook(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("WAYPOINT_CONFIG_DIR", "")
+	for _, k := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS"} {
+		t.Setenv(k, "")
+	}
+	wpDir := filepath.Join(home, ".config", "waypoint")
+	if err := os.MkdirAll(wpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.c.dir = wpDir
+	h.policy(func(*toolaccess.Settings) {})
+
+	// 6728.1: plainSSHTransport rejects local paths and variables even when
+	// basename is ssh, true, or false.
+	for _, cmd := range []string{
+		"GIT_SSH=/tmp/ssh git fetch",
+		"GIT_SSH_COMMAND='./true' git fetch",
+		"GIT_SSH_COMMAND='/tmp/false' git fetch",
+		"GIT_SSH_COMMAND='$DIR/ssh' git fetch",
+		"git -c core.sshCommand='./true' fetch",
+	} {
+		if out := h.bash("claude-sonnet-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("6728.1 attended sonnet allowed %q: %q", cmd, out)
+		}
+		if out := h.opencode("claude-sonnet-5-6", "high", "bash", map[string]any{"command": cmd}); !strings.Contains(out, `"decision":"deny"`) {
+			t.Errorf("6728.1 opencode sonnet allowed %q: %q", cmd, out)
+		}
+	}
+	if out := h.bash("claude-sonnet-5-6", "high", "GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes' git fetch"); out != "" {
+		t.Errorf("6728.1 refused benign /usr/bin/ssh transport: %q", out)
+	}
+
+	// 6728.2: multi-valued / dynamically overwritten vars in env -C and cd
+	// mark g.lost instead of taking the first resolvable candidate.
+	for _, cmd := range []string{
+		"D=/tmp; read D <<< ~/.claude; env -C \"$D\" rm -f settings.json",
+		"D=/tmp; read D <<< ~/.config/waypoint; env -C \"$D\" rm -f tool-access.json",
+		"D=/tmp; read D <<< ~/.claude; cd \"$D\" && rm -f settings.json",
+		"D=/tmp; if true; then D=~/.claude; fi; env -C \"$D\" rm -f settings.json",
+	} {
+		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("6728.2 attended allowed %q: %q", cmd, out)
+		}
+	}
+
+	// 6728.4: crudeAccess denies ssh with slash-containing aliases or decoy "/"
+	// in piped shells and inline interpreters while preserving benign grep ssh.
+	for _, cmd := range []string{
+		"echo 'ssh a/b uptime' | bash",
+		`echo 'a=(ssh /); "${a[0]}" web1 uptime' | bash`,
+		`python3 -c 'import os; os.system("ssh a/b uptime")'`,
+		`python3 -c 'import subprocess; subprocess.run(["ssh", "/"][:1] + ["web1", "uptime"])'`,
+	} {
+		for _, model := range []string{"claude-sonnet-5-6", "deepseek-v4", "claude-haiku-5-5"} {
+			if out := h.bash(model, "high", cmd); !strings.Contains(out, deny) {
+				t.Errorf("6728.4 claude %s allowed %q: %q", model, cmd, out)
+			}
+			if out := h.opencode(model, "high", "bash", map[string]any{"command": cmd}); !strings.Contains(out, `"decision":"deny"`) {
+				t.Errorf("6728.4 opencode %s allowed %q: %q", model, cmd, out)
+			}
+		}
+	}
+	for _, cmd := range []string{
+		`"$EDITOR_CMD" notes.md && grep -rn ssh docs/`,
+		"source <(kubectl completion bash); grep ssh /etc/services",
+		"echo 'ls' | bash; grep -rn ssh docs/",
+	} {
+		if out := h.bash("claude-sonnet-5-6", "high", cmd); out != "" {
+			t.Errorf("6728.4 refused benign %q: %q", cmd, out)
+		}
+	}
+
+	// 6728.5: crudeAccess checks relative policy/hook paths with g.lost = true.
+	for _, cmd := range []string{
+		"echo 'cd; rm -f .claude/settings.json' | sh",
+		"echo 'cd ~ && rm -rf .claude' | sh",
+		"echo 'cd ~/.config && rm -f waypoint/tool-access.json' | sh",
+		"echo 'cd ~ && rm -rf .config/waypoint' | sh",
+		`python3 -c 'import os; os.chdir(os.path.expanduser("~")); os.remove(".claude/settings.json")'`,
+	} {
+		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("6728.5 attended allowed %q: %q", cmd, out)
+		}
+		if out := h.opencode("claude-opus-5-6", "high", "bash", map[string]any{"command": cmd}); !strings.Contains(out, `"decision":"deny"`) {
+			t.Errorf("6728.5 opencode allowed %q: %q", cmd, out)
+		}
+	}
+
+	// 6728.6: sibling conditional cd + .., child state isolation, and no
+	// false positive on bare "waypoint" after dynamic cd.
+	for _, cmd := range []string{
+		"if true; then cd ~/.local; else cd /tmp/y; fi && rm -f ../.config/waypoint/tool-access.json",
+		"if true; then cd ~/.local; else cd /tmp/y; fi && rm -f ../.claude/settings.json",
+		"if true; then cd ~/.local; else cd /tmp/y; fi && cd .. && rm -f .claude/settings.json",
+		"if true; then cd ~/.local; else cd /tmp/y; fi && rm -rf ../.config/waypoint",
+		"if true; then cd ~/.local; else cd /tmp/y; fi && cd ../.config && rm -rf waypoint",
+		"case x in x) cd ~/.local ;; y) cd /tmp/y ;; esac && rm -f ../.claude/settings.json",
+		"cd ~/.local; false && cd /tmp/y; rm -f ../.claude/settings.json",
+	} {
+		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("6728.6 attended allowed %q: %q", cmd, out)
+		}
+		if out := h.opencode("claude-opus-5-6", "high", "bash", map[string]any{"command": cmd}); !strings.Contains(out, `"decision":"deny"`) {
+			t.Errorf("6728.6 opencode allowed %q: %q", cmd, out)
+		}
+	}
+	for _, cmd := range []string{
+		`cd "$(git rev-parse --show-toplevel)" && go build -o waypoint ./cmd/wp`,
+		`echo "$(cd ~ && pwd)" && rm -f .claude/settings.json`,
+		`(cd ~ && ls) && rm -f .claude/settings.json`,
+		"echo 'go build -o waypoint ./cmd/wp' | sh",
+		`python3 -c 'print("waypoint opencode")'`,
+	} {
+		if out := h.bash("claude-opus-5-6", "high", cmd); out != "" {
+			t.Errorf("6728.6 attended refused benign %q: %q", cmd, out)
+		}
+		if out := h.opencode("claude-opus-5-6", "high", "bash", map[string]any{"command": cmd}); !strings.Contains(out, `"decision":"allow"`) {
+			t.Errorf("6728.6 opencode refused benign %q: %q", cmd, out)
+		}
+	}
+
+	// c12160 (#12350): renamed wp binary (symlink, hardlink, copy) and shell aliases.
+	binDir := t.TempDir()
+	fakeWP := filepath.Join(binDir, "wp")
+	if err := os.WriteFile(fakeWP, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symWP := filepath.Join(binDir, "mywp")
+	if err := os.Symlink(fakeWP, symWP); err != nil {
+		t.Fatal(err)
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	symExe := filepath.Join(binDir, "renamed_exe")
+	if err := os.Symlink(exePath, symExe); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{
+		"shopt -s expand_aliases; alias w=wp; w hook claude --uninstall",
+		"shopt -s expand_aliases; alias w='wp hook'; w claude --uninstall",
+		"shopt -s expand_aliases; alias w=wp; w tool-access set ssh sonnet any",
+		"ln -s /usr/local/bin/wp /tmp/x && /tmp/x hook claude --uninstall",
+		"ln -s $(which wp) /tmp/x && /tmp/x tool-access set ssh sonnet any",
+		"cp /usr/local/bin/wp /tmp/x && /tmp/x hook claude --uninstall",
+		symWP + " hook claude --uninstall",
+		symWP + " tool-access set ssh sonnet any",
+		symExe + " hook claude --uninstall",
+	} {
+		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("c12160 attended allowed %q: %q", cmd, out)
+		}
+	}
+	if out := h.bash("claude-sonnet-5-6", "high", "shopt -s expand_aliases; alias s=ssh; s web1 uptime"); !strings.Contains(out, deny) {
+		t.Errorf("c12160 sonnet alias s=ssh allowed: %q", out)
+	}
+	if out := h.bash("claude-opus-5-6", "high", "alias ls='ls --color=auto'; ls -la"); out != "" {
+		t.Errorf("c12160 refused benign self-alias: %q", out)
+	}
+
+	// Unattended checks for 6728.1, 6728.2, 6728.5, 6728.6, and c12160.
+	t.Setenv("WP_TASK", "WP-1")
+	for _, cmd := range []string{
+		"GIT_SSH=/tmp/ssh git fetch",
+		"GIT_SSH_COMMAND='./true' git fetch",
+		"GIT_SSH_COMMAND='/tmp/false' git fetch",
+		"GIT_SSH_COMMAND='$DIR/ssh' git fetch",
+		"git -c core.sshCommand='./true' fetch",
+		"D=/tmp; if true; then D=/etc; fi; env -C \"$D\" apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: hosts\n@@\n-a\n+b\n*** End Patch\nEOF",
+		"D=/tmp; if true; then D=/etc; fi; env -C \"$D\" rm -f hosts",
+		"D=/tmp; read D <<< ~/.claude; env -C \"$D\" rm -f settings.json",
+		"D=/tmp; if true; then D=/etc; fi; cd \"$D\" && scp hosts web1:/tmp/",
+		"echo 'cd; rm -f .claude/settings.json' | sh",
+		"echo 'cd ~/.config && rm -f waypoint/tool-access.json' | sh",
+		`python3 -c 'import os; os.chdir(os.path.expanduser("~")); os.remove(".claude/settings.json")'`,
+		"if true; then cd ~/.local; else cd /tmp/y; fi && rm -f ../.config/waypoint/tool-access.json",
+		"if true; then cd ~/.local; else cd /tmp/y; fi && rm -f ../.claude/settings.json",
+		symWP + " hook claude --uninstall",
+	} {
+		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+			t.Errorf("6728 unattended allowed %q: %q", cmd, out)
+		}
+	}
+
+	// Defense-in-depth: wp hook ... --uninstall itself refuses execution inside
+	// an agent shell even when invoked through a renamed copy of the binary.
+	t.Setenv("CLAUDECODE", "1")
+	for _, sub := range []string{"claude", "codex", "all"} {
+		var out, errb strings.Builder
+		if code := run([]string{"hook", sub, "--uninstall"}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "agent shell") {
+			t.Errorf("wp hook %s --uninstall under CLAUDECODE=1: code=%d out=%q err=%q", sub, code, out.String(), errb.String())
+		}
 	}
 }

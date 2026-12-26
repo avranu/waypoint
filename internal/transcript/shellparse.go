@@ -22,12 +22,17 @@ type ShellCmd struct {
 	RedirIn        bool // stdin redirected from other than a heredoc (<, <<<, <&)
 	PipeIn         bool
 	AndIn          bool
+	OrIn           bool
 
 	Detached bool
 
 	// InLoop: it runs in the condition or body of a while, until, for or
 	// select, or in a substitution there.
 	InLoop bool
+
+	// InCond: it runs inside an if/elif/else or case conditional, or in a
+	// substitution there.
+	InCond bool
 
 	// Cut, on the last command of a line, says the parser did not read all of
 	// the line as bash does: it nests deeper than the parser reads
@@ -68,6 +73,7 @@ type shellParser struct {
 	fd      string // the descriptor number just read before a redirect (2 in 2> F)
 	scan    int    // the bytes arithEnd may still look at
 	looped  bool   // what is read now stands in a loop
+	cond    bool   // what is read now stands in an if or case conditional
 }
 
 const shellMaxNest = 12
@@ -90,7 +96,7 @@ func ParseShell(s string) []*ShellCmd {
 var shellKeywords = map[string]bool{"then": true, "do": true, "else": true, "elif": true, "if": true, "while": true, "until": true, "!": true, "{": true, "}": true, "fi": true, "done": true, "esac": true}
 
 // compoundOpeners begin a compound command, or (!) a pipeline.
-var compoundOpeners = map[string]bool{"while": true, "until": true, "for": true, "select": true, "if": true, "{": true, "!": true}
+var compoundOpeners = map[string]bool{"while": true, "until": true, "for": true, "select": true, "if": true, "case": true, "{": true, "!": true}
 
 // beforeCompound says words are ones after which bash still reads a compound
 // command's keyword as one: time [-p] [--], coproc, function NAME. coproc NAME
@@ -150,10 +156,13 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	defer func() { p.nest-- }()
 	outerLoop, loops := p.looped, 0 // the loops open in this list
 	defer func() { p.looped = outerLoop }()
+	outerCond, conds := p.cond, 0 // the conditionals open in this list
+	defer func() { p.cond = outerCond }()
 	var out []*ShellCmd
 	cur := &ShellCmd{}
 	pipe := false
 	and := false
+	or := false
 	listStart := 0
 	inner := 0 // { } groups open inside ${ cmd; }
 	var groups []int
@@ -170,16 +179,17 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			groupRedir := closedGroup && len(cur.Words) == 0
 			cur.PipeIn = pipe || (groupRedir && nextPipe)
 			cur.AndIn = (and || groupRedir) && !cut
-			cur.Group, cur.InLoop = grp, p.looped
+			cur.OrIn = or && !cut
+			cur.Group, cur.InLoop, cur.InCond = grp, p.looped, p.cond
 			out = append(out, cur)
-			pipe, and, cut, closedGroup, added = nextPipe, false, false, false, true
+			pipe, and, or, cut, closedGroup, added = nextPipe, false, false, false, false, true
 		} else if math {
 			// && and | follow it as any command; the && before it ends here.
 			cut = cut || !and && len(out) > 0
-			pipe, and, closedGroup, added = nextPipe, false, false, true
+			pipe, and, or, closedGroup, added = nextPipe, false, false, false, true
 		} else if closedGroup {
 			// Preserve cut so `(cmd; ((1))) && next` does not clear the math cut.
-			pipe, and, closedGroup, added = nextPipe, false, false, true
+			pipe, and, or, closedGroup, added = nextPipe, false, false, false, true
 		} else if !nextPipe {
 			pipe = false
 		}
@@ -232,7 +242,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			switch p.peek(0) {
 			case '|':
 				p.i++
-				flush(false)
+				or = flush(false)
 			case '&':
 				p.i++
 				flush(true)
@@ -304,8 +314,13 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 					loops++
 				case "done":
 					loops = max(loops-1, 0)
+				case "if", "case":
+					conds++
+				case "fi", "esac":
+					conds = max(conds-1, 0)
 				}
 				p.looped = outerLoop || loops > 0
+				p.cond = outerCond || conds > 0
 				if shellKeywords[w] {
 					continue
 				}
@@ -448,7 +463,7 @@ func (p *shellParser) readHeredocs(out []*ShellCmd, grp *ShellGroup) []*ShellCmd
 				before := len(h.cmd.Subs)
 				p.parseHeredocSubs(body, h.cmd)
 				if len(h.cmd.Subs) > before && !inOut(h.cmd) {
-					h.cmd.Group, h.cmd.InLoop = grp, p.looped
+					h.cmd.Group, h.cmd.InLoop, h.cmd.InCond = grp, p.looped, p.cond
 					out = append(out, h.cmd)
 				}
 			}

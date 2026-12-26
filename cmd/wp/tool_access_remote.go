@@ -71,10 +71,11 @@ func typedCommands(cmds []*guardCmd) map[*guardCmd]bool {
 	return typed
 }
 
-// reClientEnv is a variable ssh, rsync, or git takes a program or settings from.
-var reClientEnv = lazyre.New(`^(?:RSYNC_|SSH_|GIT_SSH|DISPLAY\b)`)
+// reClientEnv is a variable ssh, rsync, git, or the dynamic linker/shell takes
+// a program, library, or settings from.
+var reClientEnv = lazyre.New(`^(?:RSYNC_|SSH_|GIT_SSH|DISPLAY\b|PATH\b|HOME\b|LD_|DYLD_)`)
 
-var reClientEnvDefault = lazyre.New(`\$\{(?:RSYNC_|SSH_|GIT_SSH|DISPLAY\b)\w*:?=`)
+var reClientEnvDefault = lazyre.New(`\$\{(?:RSYNC_|SSH_|GIT_SSH|DISPLAY\b|PATH\b|HOME\b|LD_|DYLD_)\w*:?=`)
 
 func setsClientEnv(words []string, open []bool) bool {
 	leading := true
@@ -427,11 +428,15 @@ func (g *guard) plainSSHTransport(words []string, open []bool) bool {
 	if len(words) == 0 {
 		return false
 	}
-	base := path.Base(words[0])
-	if base == "false" || base == "true" {
-		return len(words) == 1
+	w0 := words[0]
+	if !literal(w0, openAt(open, 0)) || strings.ContainsAny(w0, "*?[") {
+		return false
 	}
-	if base != "ssh" {
+	switch w0 {
+	case "true", "false", "/bin/true", "/usr/bin/true", "/bin/false", "/usr/bin/false":
+		return len(words) == 1
+	case "ssh", "/usr/bin/ssh":
+	default:
 		return false
 	}
 	args := words[1:]

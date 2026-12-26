@@ -95,6 +95,9 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
+	if *uninstall && inAgentShell(c) {
+		return errors.New("hooks can only be uninstalled directly by a person in their own terminal, not from an agent shell")
+	}
 	adapter := harness.ByName(harnessName)
 	if adapter == nil {
 		return fmt.Errorf("unknown harness %q", harnessName)
@@ -154,6 +157,9 @@ func hookAllCmd(c *cli, args []string) error {
 	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
+	}
+	if *uninstall && inAgentShell(c) {
+		return errors.New("hooks can only be uninstalled directly by a person in their own terminal, not from an agent shell")
 	}
 	var pass []string
 	if *uninstall {

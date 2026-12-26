@@ -336,7 +336,7 @@ func (c *cli) toolAccessHit(in hookEventInput) *guardHit {
 		g := c.newGuard(in)
 		g.access = a
 		if err != nil {
-			return g.crudeAccess(string(in.ToolInput))
+			return g.crudeAccess(string(in.ToolInput), false)
 		}
 		if ti.Cwd != "" {
 			if p := g.site.resolve(g.dir, ti.Cwd); p != "" {
@@ -348,7 +348,7 @@ func (c *cli) toolAccessHit(in hookEventInput) *guardHit {
 		h := g.bashHit(ti.Command)
 		if h != nil && h.rule != ruleAccess || h == nil && g.accessLost {
 			// Part of it couldn't be read: go by the words alone.
-			h = g.crudeAccess(ti.Command)
+			h = g.crudeAccess(ti.Command, true)
 		}
 		return h
 	}
@@ -387,21 +387,29 @@ func cleanCrudePath(tok string) string {
 // proseFlags are the options of git, gh and wp whose value is only written down.
 var proseFlags = map[string]bool{"-m": true, "--message": true, "-b": true, "--body": true, "-t": true, "--title": true, "-d": true}
 
-// withoutProse is a command without the sentences it only searches for or
+// withoutProse is a shell command without the sentences it only searches for or
 // writes down. One that also stands elsewhere in the command stays, and all do
-// when a function or alias could give the names another meaning.
-func withoutProse(text string) string {
-	if strings.Contains(text, "()") || strings.Contains(text, "function") || strings.Contains(text, "alias") {
+// when a function, alias, eval, exec, or $_ could give the words another use.
+func (g *guard) withoutProse(text string) string {
+	if strings.Contains(text, "()") || strings.Contains(text, "function") || strings.Contains(text, "alias") ||
+		strings.Contains(text, "exec") || strings.Contains(text, "eval") || strings.Contains(text, "$_") {
 		return text
 	}
-	for _, c := range parseShell(text) {
-		if len(c.Words) == 0 {
+	cmds := parseShell(text)
+	for idx, c := range cmds {
+		if len(c.Words) == 0 || len(c.Subs) > 0 || len(c.Redirs) > 0 || c.Heredoc != "" || c.Detached {
+			continue
+		}
+		if idx+1 < len(cmds) && cmds[idx+1].PipeIn {
 			continue
 		}
 		name := c.Words[0]
 		for i, w := range c.Words[1:] {
 			prose := name == "grep" || (name == "git" || name == "gh" || name == "wp") && proseFlags[c.Words[i]]
-			if prose && strings.Contains(w, " ") && !strings.ContainsAny(w, "$`") && strings.Count(text, w) == 1 {
+			if !prose || strings.ContainsAny(w, "$`") || strings.Count(text, w) != 1 || g.namesPolicy(w) {
+				continue
+			}
+			if strings.Contains(w, " ") || (name == "grep" && !strings.HasPrefix(w, "-")) {
 				text = strings.Replace(text, w, " ", 1)
 			}
 		}
@@ -409,10 +417,18 @@ func withoutProse(text string) string {
 	return text
 }
 
-// crudeAccess judges every word of a command that can't be read as if it were
-// one being run, but for the prose given to commands that only take text.
-func (g *guard) crudeAccess(text string) *guardHit {
-	text = withoutProse(text)
+// crudeAccess judges every word of a command or inline code that can't be read
+// as if it were one being run, stripping top-level prose only for shell lines.
+// Because unparsed code may change directory (e.g. cd ~ / os.chdir), policy
+// path checks run with g.lost = true.
+func (g *guard) crudeAccess(text string, shell bool) *guardHit {
+	savedLost := g.lost
+	g.lost = true
+	defer func() { g.lost = savedLost }()
+
+	if shell {
+		text = g.withoutProse(text)
+	}
 
 	// Scan path-like tokens (with ~, $, braces, globs intact) both before and
 	// after splitting ":-" defaults so ${WAYPOINT_CONFIG_DIR:-/tmp}/... and
@@ -427,17 +443,14 @@ func (g *guard) crudeAccess(text string) *guardHit {
 
 	text = strings.ReplaceAll(text, ":-", " ") // ${SSH:-ssh}
 	words := reCrudeWord.FindAllString(text, -1)
+	prevRaw := g.rawCmd
+	defer func() { g.rawCmd = prevRaw }()
 	for i, w := range words {
 		if g.namesPolicy(w) {
 			return accessTamper(w)
 		}
 		rest := words[i+1 : min(len(words), i+20)]
-		// In crude word-scanning mode (not parsed commands), a bare word "ssh"
-		// immediately followed by a filesystem path (e.g. `grep -rn ssh docs/`,
-		// `grep ssh /etc/services`) is prose rather than an ssh invocation.
-		if w == "ssh" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !strings.HasPrefix(rest[0], "ssh://") && strings.Contains(rest[0], "/") && !strings.ContainsAny(rest[0], "$`{") {
-			continue
-		}
+		g.rawCmd = w
 		if h := g.accessHit(path.Base(w), rest, false); h != nil {
 			return h
 		}
@@ -531,6 +544,28 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 	if name == "" {
 		return nil
 	}
+	if val, ok := g.aliases[name]; ok {
+		delete(g.aliases, name)
+		defer func() {
+			if g.aliases != nil {
+				g.aliases[name] = val
+			}
+		}()
+		cmds := parseShell(val)
+		if len(cmds) > 0 {
+			last := cmds[len(cmds)-1]
+			last.Words = append(last.Words, args...)
+			if len(g.open) == len(args) {
+				for len(last.Open) < len(last.Words)-len(args) {
+					last.Open = append(last.Open, false)
+				}
+				last.Open = append(last.Open, g.open...)
+			}
+		} else {
+			cmds = []*guardCmd{{Words: args}}
+		}
+		return g.script(cmds, depth+1)
+	}
 	stdin := c.PipeIn || c.RedirIn || c.Heredoc != ""
 	g.fed = g.fed || slices.ContainsFunc(c.Words, func(w string) bool { return path.Base(w) == "xargs" || path.Base(w) == "parallel" })
 	if h, done := g.accessNamed(name, args, stdin, depth); done {
@@ -581,6 +616,31 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 		if len(args) > 0 && (strings.Contains(args[0], subPlaceholder) || strings.HasPrefix(args[0], "/dev/") || strings.HasPrefix(args[0], "/proc/")) {
 			g.accessLost = true
 		}
+	case "alias":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			if k, v, ok := strings.Cut(a, "="); ok && k != "" {
+				if g.aliases == nil {
+					g.aliases = map[string]string{}
+				}
+				g.aliases[k] = v
+			}
+			if strings.ContainsAny(a, "$`") || strings.Contains(a, subPlaceholder) {
+				g.accessLost = true
+			}
+		}
+	case "unalias":
+		for _, a := range args {
+			if a == "-a" {
+				clear(g.aliases)
+			} else if !strings.HasPrefix(a, "-") {
+				delete(g.aliases, a)
+			}
+		}
+	case "ln", "cp", "mv", "install":
+		g.recordWPAlias(c, args)
 	case "git":
 		return g.gitRuns(args, depth)
 	case "parallel":
@@ -590,7 +650,7 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 		if (pipeOrRedir || c.Heredoc != "") && readsStdinAsCode(name, args) {
 			g.accessLost = true // a script that isn't in the command as one
 			if c.Heredoc != "" {
-				if h := g.crudeAccess(c.Heredoc); h != nil {
+				if h := g.crudeAccess(c.Heredoc, false); h != nil {
 					return h
 				}
 			}
@@ -599,7 +659,7 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 			g.accessLost = true
 		}
 		for _, code := range inlineCodeArgs(name, args) {
-			if h := g.crudeAccess(code); h != nil {
+			if h := g.crudeAccess(code, false); h != nil {
 				return h
 			}
 		}
@@ -718,7 +778,11 @@ func (g *guard) accessNamed(name string, args []string, stdin bool, depth int) (
 				g.accessLost = true
 				continue
 			}
-			if h := g.simple(&guardCmd{}, path.Base(words[0]), append(slices.Clone(words[1:]), args...), depth); h != nil {
+			prevRaw := g.rawCmd
+			g.rawCmd = words[0]
+			h := g.simple(&guardCmd{}, path.Base(words[0]), append(slices.Clone(words[1:]), args...), depth)
+			g.rawCmd = prevRaw
+			if h != nil {
 				return h, true
 			}
 			if len(exps) > 1 && g.dir != dirBefore {
@@ -926,7 +990,7 @@ var hookConfigDirSuffixes = []string{
 	"/.codex",
 	"/.gemini",
 	"/.gemini/config",
-	"/opencode",
+	"/.config/opencode",
 	"/opencode/plugins",
 }
 
@@ -981,9 +1045,19 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 		if matchPolicyBase(base, toolAccessFile) {
 			return true
 		}
-		policyDirBase := path.Base(filepath.ToSlash(filepath.Dir(policy)))
-		if policyDirBase != "" && policyDirBase != "." && policyDirBase != "/" && matchPolicyBase(base, policyDirBase) {
-			return true
+		policyDir := filepath.ToSlash(filepath.Dir(policy))
+		policyDirBase := path.Base(policyDir)
+		if policyDirBase != "" && policyDirBase != "." && policyDirBase != "/" {
+			if strings.HasPrefix(policyDirBase, ".") {
+				if matchPolicyBase(base, policyDirBase) {
+					return true
+				}
+			} else if parent := path.Base(path.Dir(policyDir)); parent != "" && parent != "." && parent != "/" {
+				suf := "/" + parent + "/" + policyDirBase
+				if strings.HasSuffix(rooted, suf) || matchPathSuffixGlob(rooted, suf) {
+					return true
+				}
+			}
 		}
 	}
 	for _, hf := range hookFiles {
@@ -1004,44 +1078,20 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 	return false
 }
 
-// notePolicyDir records whether concrete directory p is a policy/hook directory
-// (setting policyDirTouched) and remembers any policy/hook directory, ancestor
-// of one (e.g. ~ or ~/.config), or subdirectory of one so conditional branches
-// cannot hide relative targets behind a later branch's cd /tmp.
-func (g *guard) notePolicyDir(p string) {
-	if g.access == nil || p == "" {
+// notePolicyDir records whether concrete directory rp is a policy/hook
+// directory (setting policyDirTouched).
+func (g *guard) notePolicyDir(rp string) {
+	if g.access == nil || rp == "" {
 		return
 	}
-	rp := realPath(p)
 	policy := ""
 	if g.access.file != "" {
 		policy = realPath(g.access.file)
 	}
 	hookFiles := harnessHookConfigFiles()
 	hookDirs := harnessHookConfigDirs(hookFiles, g.site.repo.root)
-	isPolicy := (policy != "" && rp == filepath.Dir(policy)) || slices.Contains(hookDirs, rp)
-	if isPolicy {
+	if (policy != "" && rp == filepath.Dir(policy)) || slices.Contains(hookDirs, rp) {
 		g.policyDirTouched = true
-	}
-	relevant := isPolicy || (policy != "" && (within(rp, policy) || within(filepath.Dir(policy), rp)))
-	if !relevant {
-		for _, hf := range hookFiles {
-			if within(rp, hf) {
-				relevant = true
-				break
-			}
-		}
-	}
-	if !relevant {
-		for _, hd := range hookDirs {
-			if within(hd, rp) {
-				relevant = true
-				break
-			}
-		}
-	}
-	if relevant && !slices.Contains(g.visitedPolicyDirs, rp) {
-		g.visitedPolicyDirs = append(g.visitedPolicyDirs, rp)
 	}
 }
 
@@ -1089,8 +1139,8 @@ func (g *guard) namesPolicy(raw string) bool {
 		if matchesConcreteIn(g.dir, exp) {
 			return true
 		}
-		if !filepath.IsAbs(exp) {
-			for _, vd := range g.visitedPolicyDirs {
+		if g.lost && !filepath.IsAbs(exp) {
+			for _, vd := range g.visitedDirs {
 				if vd != g.dir && matchesConcreteIn(vd, exp) {
 					return true
 				}
@@ -1257,17 +1307,124 @@ func gitSubcommand(args []string) string {
 	return ""
 }
 
-// accessHit judges running name with args.
-func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
+var ownExeInfo = sync.OnceValue(func() os.FileInfo {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	fi, err := os.Stat(exe)
+	if err != nil {
+		return nil
+	}
+	return fi
+})
+
+func isSameWPExe(p string) bool {
+	own := ownExeInfo()
+	if own == nil || p == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && os.SameFile(own, fi)
+}
+
+// isWPBinary reports whether the current command invokes wp, either directly
+// ("wp"), via a symlink/hardlink to wp, or via a path created from wp earlier
+// in the same shell command (ln/cp/mv/install).
+func (g *guard) isWPBinary(name string) bool {
 	if name == "wp" {
-		if words, _ := commandWords(args); len(words) > 1 && findCommand(words[0]) == toolAccessCmd {
-			if s := toolAccessCmd.sub(words[1]); s != nil && s.name != "show" && s.name != "check" {
-				return accessTamper("wp " + firstWords(words, 3))
+		return true
+	}
+	if g.wpAliases[name] || (g.rawCmd != "" && g.wpAliases[g.rawCmd]) {
+		return true
+	}
+	if g.rawCmd == "" || !strings.Contains(g.rawCmd, "/") {
+		return false
+	}
+	if p := g.site.resolve(g.dir, g.rawCmd); p != "" {
+		if path.Base(p) == "wp" || g.wpAliases[p] || isSameWPExe(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordWPAlias tracks destinations created by ln/cp/mv/install when a source
+// operand names wp, a link to wp, or a $(which wp) substitution.
+func (g *guard) recordWPAlias(c *guardCmd, args []string) {
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			if a == "-t" || a == "--target-directory" || a == "-S" || a == "--suffix" || a == "-m" || a == "-o" || a == "-g" {
+				i++
 			}
-		} else if len(words) > 1 && findCommand(words[0]) == hookCmd && slices.ContainsFunc(words[1:], func(a string) bool { return setsBoolFlag(a, "uninstall") }) {
-			// Without the hooks nothing applies the policy.
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) < 2 {
+		return
+	}
+	subMentionsWP := false
+	for _, sub := range c.Subs {
+		for _, sc := range sub {
+			if slices.ContainsFunc(sc.Words, func(w string) bool { return path.Base(w) == "wp" }) {
+				subMentionsWP = true
+			}
+		}
+	}
+	isWPSrc := func(src string) bool {
+		if path.Base(src) == "wp" || g.wpAliases[src] || g.wpAliases[path.Base(src)] {
+			return true
+		}
+		if subMentionsWP && strings.Contains(src, subPlaceholder) {
+			return true
+		}
+		if strings.Contains(src, "/") {
+			if p := g.site.resolve(g.dir, src); p != "" && (path.Base(p) == "wp" || g.wpAliases[p] || isSameWPExe(p)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !slices.ContainsFunc(pos[:len(pos)-1], isWPSrc) {
+		return
+	}
+	dest := pos[len(pos)-1]
+	if g.wpAliases == nil {
+		g.wpAliases = map[string]bool{}
+	}
+	g.wpAliases[dest] = true
+	if base := path.Base(dest); base != "" && base != "." && base != "/" {
+		g.wpAliases[base] = true
+	}
+	if p := g.site.resolve(g.dir, dest); p != "" {
+		g.wpAliases[p] = true
+	}
+}
+
+func wpAccessTamper(args []string) *guardHit {
+	words, _ := commandWords(args)
+	if len(words) > 1 && findCommand(words[0]) == toolAccessCmd {
+		if s := toolAccessCmd.sub(words[1]); s != nil && s.name != "show" && s.name != "check" {
 			return accessTamper("wp " + firstWords(words, 3))
 		}
+	} else if len(words) > 1 && findCommand(words[0]) == hookCmd && slices.ContainsFunc(words[1:], func(a string) bool { return setsBoolFlag(a, "uninstall") }) {
+		// Without the hooks nothing applies the policy.
+		return accessTamper("wp " + firstWords(words, 3))
+	}
+	return nil
+}
+
+// accessHit judges running name with args.
+func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
+	if h := wpAccessTamper(args); h != nil && g.isWPBinary(name) {
+		return h
 	}
 	if !onlyReads(name, args) {
 		for _, a := range args {
