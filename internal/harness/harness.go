@@ -40,6 +40,7 @@ const (
 	EventConfigChange       = "ConfigChange"
 	EventInstructionsLoaded = "InstructionsLoaded"
 	EventPostModelSwitch    = "PostModelSwitch"
+	EventPermission         = "PermissionEvaluate"
 )
 
 // Canonical tool names used by Waypoint's guard, nudge, gate, and event rules.
@@ -57,6 +58,8 @@ const (
 	ToolAskUserQuestion  = "AskUserQuestion"
 	ToolMonitor          = "Monitor"
 	ToolStructuredOutput = "StructuredOutput"
+	ToolWebFetch         = "WebFetch"
+	ToolWebSearch        = "WebSearch"
 )
 
 // HookKind names the logical Waypoint hook handler invoked by `wp hook run`.
@@ -65,6 +68,7 @@ const (
 	KindPreInvocation = "pre-invocation"
 	KindPreTool       = "pre-tool"
 	KindPostTool      = "post-tool"
+	KindPermission    = "permission"
 	KindStop          = "stop"
 	KindSessionEnd    = "session-end"
 	KindProtectedDiff = "protected-diff"
@@ -112,6 +116,17 @@ type Capabilities struct {
 	// that should be triggered on Stop/SessionEnd even when no .jsonl
 	// transcript path is present in the hook payload (e.g. Antigravity).
 	StandaloneQuota bool
+	// StandaloneArchive reports whether this harness stores transcripts in a
+	// non-.jsonl local store (e.g. OpenCode's opencode.db) whose named session
+	// should be archived on Stop/SessionEnd even without a .jsonl transcript path.
+	StandaloneArchive bool
+	// PreToolClassifier reports whether `wp hook run --kind pre-tool` should
+	// invoke the user's configured permission classifier (WP_PERMISSION_CLASSIFIER /
+	// ~/.gemini/config/hooks/pre_tool_guard.py) to auto-allow safe calls or deny
+	// unsafe ones. True for Codex and Gemini CLI (Claude Code uses native autoMode,
+	// Antigravity runs its own PreToolUse classifier hook, and OpenCode runs the
+	// classifier via KindPermission from permission.evaluate).
+	PreToolClassifier bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.
@@ -157,6 +172,13 @@ type Event struct {
 	InvocationNum   int   // Antigravity PreInvocation: step counter within turn
 	InitialNumSteps int   // Antigravity PreInvocation: step count at start of turn
 	FullyIdle       *bool // Antigravity Stop: false while background tasks run
+
+	// Permission-evaluation bridge fields (e.g. OpenCode permission.evaluate).
+	PermissionAction    string
+	PermissionResources []string
+	PermissionEffect    string
+	WPDecision          string
+	FromCache           bool
 }
 
 // EffortLevel extracts effort.level from EffortRaw when present.

@@ -1073,22 +1073,26 @@ func (c *cli) detachPausePullIfDue() {
 }
 
 // detachUsageSync spawns a detached `wp usage sync --hook` for synchronous-only
-// harnesses so Stop hooks archive transcripts (and refresh standalone quota
-// pools when standaloneQuota is true) without blocking the agent.
-func (c *cli) detachUsageSync(harnessName string, standaloneQuota bool, sessionID, transcriptPath string) {
+// harnesses so Stop/SessionEnd hooks archive transcripts (and refresh standalone
+// quota pools or non-.jsonl transcript stores when standalone is true) without
+// blocking the agent.
+func (c *cli) detachUsageSync(harnessName string, standalone bool, sessionID, transcriptPath string) {
 	if c.server() == "" || c.token() == "" || c.dir == "" {
 		return
 	}
 	hasJSONL := transcriptPath != "" && strings.HasSuffix(transcriptPath, ".jsonl")
-	if !hasJSONL && !standaloneQuota {
+	if !hasJSONL && !standalone {
 		return
 	}
-	payload, _ := json.Marshal(map[string]string{
-		"harness":         harnessName,
-		"session_id":      sessionID,
-		"transcript_path": transcriptPath,
-	})
-	detachWP(payload, nil, "usage", "sync", "--hook")
+	payload := map[string]string{
+		"harness":    harnessName,
+		"session_id": sessionID,
+	}
+	if hasJSONL {
+		payload["transcript_path"] = transcriptPath
+	}
+	b, _ := json.Marshal(payload)
+	detachWP(b, nil, "usage", "sync", "--hook")
 }
 
 // harnessModelState records the last observed model and recency timestamp for a

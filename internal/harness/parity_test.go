@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -222,6 +223,7 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 		"setup: async (ctx)",
 		`ctx.tool.hook("execute.before"`,
 		`ctx.tool.hook("execute.after"`,
+		`ctx.permission.hook("evaluate"`,
 		`ctx.session.hook("prompt"`,
 		`ctx.session.hook("context"`,
 		`ctx.session.hook("experimental.idle"`,
@@ -263,8 +265,9 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("symlink was replaced instead of preserved: mode=%v err=%v", fi, err)
 	}
-	if !strings.Contains(string(readFile(t, realTarget)), "schema=3") {
-		t.Errorf("symlink target was not updated")
+	wantSchema := fmt.Sprintf("schema=%d", a.SchemaVersion())
+	if !strings.Contains(string(readFile(t, realTarget)), wantSchema) {
+		t.Errorf("symlink target was not updated to %s", wantSchema)
 	}
 	// Uninstall removes managed file.
 	un, err := a.Install(path, InstallOpts{Uninstall: true})
@@ -312,5 +315,110 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	}
 	if _, err := a.Install(path, InstallOpts{Exe: "/opt/wp"}); err == nil {
 		t.Fatalf("expected error refusing to overwrite unmanaged waypoint/index.js")
+	}
+}
+
+func TestOpenCodeCapabilitiesAndPermissionNormalization(t *testing.T) {
+	oc := ByName("opencode")
+	agy := ByName("antigravity")
+	if oc == nil || agy == nil {
+		t.Fatalf("expected opencode and antigravity adapters")
+	}
+	if oc.Caps().StandaloneQuota || !oc.Caps().StandaloneArchive {
+		t.Errorf("opencode caps = %+v, want StandaloneQuota=false StandaloneArchive=true", oc.Caps())
+	}
+	if !agy.Caps().StandaloneQuota || agy.Caps().StandaloneArchive {
+		t.Errorf("antigravity caps = %+v, want StandaloneQuota=true StandaloneArchive=false", agy.Caps())
+	}
+
+	// OpenCode tool normalization covers WebFetch, WebSearch, and multi-file multiedit.
+	if name, _ := NormalizeTool("opencode", "webfetch", json.RawMessage(`{"url":"https://example.com"}`)); name != ToolWebFetch {
+		t.Errorf("webfetch -> %q, want %q", name, ToolWebFetch)
+	}
+	if name, _ := NormalizeTool("opencode", "web_search", json.RawMessage(`{"query":"cats"}`)); name != ToolWebSearch {
+		t.Errorf("web_search -> %q, want %q", name, ToolWebSearch)
+	}
+	name, in := NormalizeTool("opencode", "multiedit", json.RawMessage(`{"edits":[{"filePath":"a.go"},{"filePath":"AGENTS.md"}]}`))
+	if name != ToolEdit {
+		t.Fatalf("multiedit -> %q, want %q", name, ToolEdit)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(in, &m); err != nil {
+		t.Fatal(err)
+	}
+	fps, _ := m["file_paths"].([]any)
+	if len(fps) != 2 || fps[0] != "a.go" || fps[1] != "AGENTS.md" {
+		t.Fatalf("multiedit file_paths = %#v, want [a.go AGENTS.md]", fps)
+	}
+
+	// Permission cache-miss normalization covers all resources and fails safe on unknown actions.
+	pname, pin := NormalizeOpenCodePermission("apply_patch", []string{"src/ok.go", "AGENTS.md"})
+	if pname != ToolEdit {
+		t.Fatalf("permission apply_patch -> %q, want %q", pname, ToolEdit)
+	}
+	m = nil
+	if err := json.Unmarshal(pin, &m); err != nil {
+		t.Fatal(err)
+	}
+	fps, _ = m["file_paths"].([]any)
+	if len(fps) != 2 || fps[0] != "src/ok.go" || fps[1] != "AGENTS.md" {
+		t.Fatalf("permission apply_patch file_paths = %#v, want [src/ok.go AGENTS.md]", fps)
+	}
+	if unk, _ := NormalizeOpenCodePermission("unknown_future_action", []string{"foo"}); unk != "" {
+		t.Errorf("unknown action -> %q, want empty (fail safe)", unk)
+	}
+	if ext, _ := NormalizeOpenCodePermission("external_directory", []string{"/other-repo/file.go"}); ext != "" {
+		t.Errorf("cache-miss external_directory -> %q, want empty (fail safe)", ext)
+	}
+	if !ByName("codex").Caps().PreToolClassifier || !ByName("gemini-cli").Caps().PreToolClassifier {
+		t.Errorf("expected codex and gemini-cli PreToolClassifier=true")
+	}
+	if ByName("claude").Caps().PreToolClassifier || ByName("antigravity").Caps().PreToolClassifier || ByName("opencode").Caps().PreToolClassifier {
+		t.Errorf("expected claude, antigravity, and opencode PreToolClassifier=false")
+	}
+
+	// Permission decode + encode round-trip on OpenCode adapter.
+	ev, err := oc.Decode([]byte(`{"session_id":"ses-1","cwd":"/repo","hook_event_name":"PermissionEvaluate","permission_action":"task","permission_resources":["exfiltrate secrets"],"permission_effect":"ask","from_cache":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.ToolName != ToolAgent || !strings.Contains(string(ev.ToolInput), "exfiltrate secrets") {
+		t.Fatalf("decoded permission event = %+v", ev)
+	}
+	enc := string(oc.Encode(Reply{Event: EventPermission, Decision: "deny", Reason: "bad prompt"}))
+	if !strings.Contains(enc, `"decision":"deny"`) || !strings.Contains(enc, `"reason":"bad prompt"`) {
+		t.Fatalf("encoded permission deny = %q", enc)
+	}
+
+	// 6121.1: Structured edit/patch/write/read_many_files preservation across harnesses.
+	_, multiIn := NormalizeTool("opencode", "multiedit", json.RawMessage(`{"edits":[{"filePath":"a.go","oldString":"old","newString":"SECRET"},{"filePath":"b.go","oldString":"del","newString":""}]}`))
+	if !strings.Contains(string(multiIn), `"new_string":"SECRET"`) || !strings.Contains(string(multiIn), `"new_string":""`) || !strings.Contains(string(multiIn), `"old_string":"del"`) {
+		t.Fatalf("opencode multiedit lost structured edits: %s", multiIn)
+	}
+	// 6275.2: Multiedit without top-level filePath must NOT synthesize top-level file_path
+	// (so downstream classifiers don't assign edit 0's path to a pathless edit 1), while
+	// still exposing all paths in file_paths for guard checks.
+	_, partialMultiIn := NormalizeTool("opencode", "multiedit", json.RawMessage(`{"edits":[{"filePath":"/repo/ok.go","oldString":"a","newString":"b"},{"oldString":"c","newString":"d"}]}`))
+	var partialMap map[string]any
+	if err := json.Unmarshal(partialMultiIn, &partialMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasTop := partialMap["file_path"]; hasTop {
+		t.Fatalf("multiedit without top-level filePath synthesized file_path: %s", partialMultiIn)
+	}
+	if pfps, _ := partialMap["file_paths"].([]any); len(pfps) != 1 || pfps[0] != "/repo/ok.go" {
+		t.Fatalf("multiedit without top-level filePath file_paths = %#v, want [/repo/ok.go]", pfps)
+	}
+	_, codexPatchIn := NormalizeTool("codex", "shell", json.RawMessage(`{"command":["apply_patch","*** Begin Patch\n*** Update File: safe.go\n@@\n-a\n+SECRET_PAYLOAD\n*** End Patch"]}`))
+	if !strings.Contains(string(codexPatchIn), `"edits"`) || !strings.Contains(string(codexPatchIn), `SECRET_PAYLOAD`) {
+		t.Fatalf("codex shell apply_patch lost patch diff: %s", codexPatchIn)
+	}
+	_, gemReadIn := NormalizeTool("gemini-cli", "read_many_files", json.RawMessage(`{"paths":["a.go","secret.key"]}`))
+	if !strings.Contains(string(gemReadIn), `"file_path":"a.go"`) || !strings.Contains(string(gemReadIn), `"secret.key"`) {
+		t.Fatalf("gemini read_many_files lost file_paths: %s", gemReadIn)
+	}
+	_, gemEditIn := NormalizeTool("gemini-cli", "replace", json.RawMessage(`{"file_path":"a.go","old_string":"x","new_string":""}`))
+	if !strings.Contains(string(gemEditIn), `"old_string":"x"`) || !strings.Contains(string(gemEditIn), `"new_string":""`) {
+		t.Fatalf("gemini replace lost old_string/new_string: %s", gemEditIn)
 	}
 }

@@ -192,14 +192,18 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 		return harness.Reply{}, nil
 	}
 	var ti struct {
-		Command  string  `json:"command"`
-		FilePath string  `json:"file_path"`
-		Limit    int     `json:"limit"`
-		Bg       bool    `json:"run_in_background"`
-		Timeout  float64 `json:"timeout"`
+		Command   string   `json:"command"`
+		FilePath  string   `json:"file_path"`
+		FilePaths []string `json:"file_paths"`
+		Limit     int      `json:"limit"`
+		Bg        bool     `json:"run_in_background"`
+		Timeout   float64  `json:"timeout"`
 	}
-	if json.Unmarshal(in.ToolInput, &ti) != nil || (ti.Command == "" && ti.FilePath == "") {
+	if json.Unmarshal(in.ToolInput, &ti) != nil || (ti.Command == "" && ti.FilePath == "" && len(ti.FilePaths) == 0) {
 		return harness.Reply{}, nil
+	}
+	if ti.FilePath == "" && len(ti.FilePaths) > 0 {
+		ti.FilePath = ti.FilePaths[0]
 	}
 	cwd := in.Cwd
 	if cwd == "" {
@@ -236,7 +240,27 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 	}
 	rk, _ := hookRefusalWith(in, task, func() string { return c.noopRefusalText(in) })
 	refused := rk != ""
-	allow := !refused && picturePermit(in, cwd, ti.FilePath)
+	allow := false
+	if !refused {
+		var readPaths []string
+		if ti.FilePath != "" {
+			readPaths = append(readPaths, ti.FilePath)
+		}
+		for _, p := range ti.FilePaths {
+			if p != "" && p != ti.FilePath {
+				readPaths = append(readPaths, p)
+			}
+		}
+		if len(readPaths) > 0 {
+			allow = true
+			for _, p := range readPaths {
+				if !picturePermit(in, cwd, p) {
+					allow = false
+					break
+				}
+			}
+		}
+	}
 	if in.AgentID == "" && !refused {
 		if text := c.pauseTell(in.SessionID, hookLateAfter(hookNudgeTimeout)); text != "" {
 			r = &nudgeRule{kind: "paused", text: text}

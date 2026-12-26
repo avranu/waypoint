@@ -124,9 +124,9 @@ func isOurClaudeHookCommand(cmd string) bool {
 }
 
 var hookCmd = &command{
-	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|all [--uninstall]",
+	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|opencode|all [--uninstall]",
 	summary:  "install coding-agent hooks for Waypoint",
-	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook all", "wp hook antigravity --uninstall"},
+	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook opencode", "wp hook all", "wp hook antigravity --uninstall"},
 }
 
 func init() {
@@ -241,8 +241,12 @@ rewrite Codex hooks automatically in the background.`,
 			summary: "install OpenCode v2 hooks plugin in ~/.config/opencode/plugins/waypoint/index.js",
 			about: `Installs Waypoint's local OpenCode v2 plugin in ~/.config/opencode/plugins/waypoint/index.js
 (or $XDG_CONFIG_HOME/opencode/plugins/waypoint/index.js). The plugin forwards session lifecycle,
-prompt/slash commands, PreToolUse/PostToolUse guards, and shell environment bindings to
-canonical wp hook run. Requires OpenCode 2.x.`,
+prompt/slash commands, PreToolUse/PostToolUse guards, permission evaluation, and shell environment
+bindings to canonical wp hook run. Requires OpenCode 2.x. When a permission classifier script is
+present (~/.gemini/config/hooks/pre_tool_guard.py or $WP_PERMISSION_CLASSIFIER),
+wp hook run --kind permission bridges OpenCode's permission evaluation to it: auto_approve allows
+safe calls without a prompt and deny blocks with its reason. Set WP_PERMISSION_CLASSIFIER to an
+empty string to disable the classifier bridge.`,
 			examples: []string{"wp hook opencode", "wp hook opencode --uninstall"},
 			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "opencode", args) }},
 		{name: "all", args: "[--uninstall] [--no-prompts]",

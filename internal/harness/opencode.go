@@ -76,15 +76,19 @@ func parseOpenCodeMajor(raw string) (int, bool) {
 
 const (
 	// opencodeHookSchema is bumped whenever the generated plugin contract
-	// changes. Schema 3 targets OpenCode v2.x (empirically verified against
-	// opencode v2.4.2): directory plugin at ~/.config/opencode/plugins/waypoint/index.js
-	// exporting default { id: "waypoint", setup(ctx) } with async child_process.execFile,
+	// changes. Schema 4 targets OpenCode v2.x (empirically verified against
+	// opencode v2.4.2 and v2.6.7): directory plugin at
+	// ~/.config/opencode/plugins/waypoint/index.js exporting
+	// default { id: "waypoint", setup(ctx) } with async child_process.execFile,
 	// exact single-arg v2 hook signatures (shell.create.before, session.prompt,
 	// session.context with {type:"text",text}, session.experimental.idle,
-	// tool.execute.before, tool.execute.after mutating ev.result.output/content),
-	// child-session detection via parentID / ctx.session.get, and stop_hook_active.
+	// tool.execute.before, tool.execute.after, permission.evaluate),
+	// child-session detection via parentID / ctx.session.get, synthetic
+	// stop-continuation tracking (preserving stop_hook_active without recording
+	// synthetic continuations as human prompts), peek-before-delete session.context,
+	// and canonical permission-bridge forwarding to `wp hook run --kind permission`.
 	// OpenCode 1.x is unsupported (incompatible default-export & loader contracts).
-	opencodeHookSchema = 3
+	opencodeHookSchema = 4
 	opencodeHookMarker = "waypoint-opencode-hooks"
 )
 
@@ -105,6 +109,7 @@ func (opencodeAdapter) Caps() Capabilities {
 		DeferredContextHook: false, // PreTool/Stop notes defer via PostTool/prompt additionalContext
 		SubagentHooks:       true,  // plugin emits SubagentStart/SubagentStop on root session for child sessions
 		StopSystemMessage:   false, // non-continuing Stop SystemMessage is deferred by hook_dispatch.go (durable, no duplicate)
+		StandaloneArchive:   true,  // opencode.db session archives immediately on Stop/SessionEnd without a .jsonl path
 	}
 }
 
@@ -153,21 +158,26 @@ func (opencodeAdapter) Installed(home string, getenv func(string) string, lookPa
 }
 
 type opencodeWire struct {
-	SessionID      string          `json:"session_id"`
-	TranscriptPath string          `json:"transcript_path"`
-	Cwd            string          `json:"cwd"`
-	HookEventName  string          `json:"hook_event_name"`
-	Source         string          `json:"source"`
-	Model          string          `json:"model"`
-	Prompt         string          `json:"prompt"`
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input"`
-	ToolUseID      string          `json:"tool_use_id"`
-	ToolResponse   json.RawMessage `json:"tool_response"`
-	AgentID        string          `json:"agent_id"`
-	AgentType      string          `json:"agent_type"`
-	Reason         string          `json:"reason"`
-	StopHookActive bool            `json:"stop_hook_active"`
+	SessionID           string          `json:"session_id"`
+	TranscriptPath      string          `json:"transcript_path"`
+	Cwd                 string          `json:"cwd"`
+	HookEventName       string          `json:"hook_event_name"`
+	Source              string          `json:"source"`
+	Model               string          `json:"model"`
+	Prompt              string          `json:"prompt"`
+	ToolName            string          `json:"tool_name"`
+	ToolInput           json.RawMessage `json:"tool_input"`
+	ToolUseID           string          `json:"tool_use_id"`
+	ToolResponse        json.RawMessage `json:"tool_response"`
+	AgentID             string          `json:"agent_id"`
+	AgentType           string          `json:"agent_type"`
+	Reason              string          `json:"reason"`
+	StopHookActive      bool            `json:"stop_hook_active"`
+	PermissionAction    string          `json:"permission_action"`
+	PermissionResources []string        `json:"permission_resources"`
+	PermissionEffect    string          `json:"permission_effect"`
+	WPDecision          string          `json:"wp_decision"`
+	FromCache           bool            `json:"from_cache"`
 }
 
 func (opencodeAdapter) Decode(raw []byte) (Event, error) {
@@ -180,28 +190,53 @@ func (opencodeAdapter) Decode(raw []byte) (Event, error) {
 		sid = SanitizeSessionID(sid)
 	}
 	ev := Event{
-		Harness:        "opencode",
-		Event:          w.HookEventName,
-		RawEvent:       w.HookEventName,
-		SessionID:      sid,
-		TranscriptPath: w.TranscriptPath,
-		Cwd:            w.Cwd,
-		Source:         w.Source,
-		Model:          w.Model,
-		Prompt:         w.Prompt,
-		ToolUseID:      w.ToolUseID,
-		ToolResponse:   w.ToolResponse,
-		AgentID:        w.AgentID,
-		AgentType:      w.AgentType,
-		Reason:         w.Reason,
-		StopHookActive: w.StopHookActive,
+		Harness:             "opencode",
+		Event:               w.HookEventName,
+		RawEvent:            w.HookEventName,
+		SessionID:           sid,
+		TranscriptPath:      w.TranscriptPath,
+		Cwd:                 w.Cwd,
+		Source:              w.Source,
+		Model:               w.Model,
+		Prompt:              w.Prompt,
+		ToolUseID:           w.ToolUseID,
+		ToolResponse:        w.ToolResponse,
+		AgentID:             w.AgentID,
+		AgentType:           w.AgentType,
+		Reason:              w.Reason,
+		StopHookActive:      w.StopHookActive,
+		PermissionAction:    w.PermissionAction,
+		PermissionResources: w.PermissionResources,
+		PermissionEffect:    w.PermissionEffect,
+		WPDecision:          w.WPDecision,
+		FromCache:           w.FromCache,
 	}
 	if w.ToolName != "" {
 		ev.RawToolName = w.ToolName
 		ev.RawToolInput = w.ToolInput
 		ev.ToolName, ev.ToolInput = NormalizeTool("opencode", w.ToolName, w.ToolInput)
+	} else if w.PermissionAction != "" {
+		ev.RawToolName = w.PermissionAction
+		ev.ToolName, ev.ToolInput = NormalizeOpenCodePermission(w.PermissionAction, w.PermissionResources)
 	}
 	return ev, nil
+}
+
+func (opencodeAdapter) EventForKind(kind string) string {
+	switch kind {
+	case KindPreTool:
+		return EventPreToolUse
+	case KindPostTool:
+		return EventPostToolUse
+	case KindPermission:
+		return EventPermission
+	case KindStop:
+		return EventStop
+	case KindSessionEnd:
+		return EventSessionEnd
+	default:
+		return ""
+	}
 }
 
 func (opencodeAdapter) Encode(r Reply) []byte {
@@ -214,7 +249,7 @@ func (opencodeAdapter) Encode(r Reply) []byte {
 		if r.StopReason != "" {
 			out["stopReason"] = r.StopReason
 		}
-		if r.Event == EventPreToolUse && r.Decision == "deny" {
+		if (r.Event == EventPreToolUse || r.Event == EventPermission) && r.Decision == "deny" {
 			out["decision"] = "deny"
 			if r.Reason != "" {
 				out["reason"] = r.Reason
@@ -226,6 +261,13 @@ func (opencodeAdapter) Encode(r Reply) []byte {
 	switch r.Event {
 	case EventPreToolUse:
 		if r.Decision == "deny" || r.Decision == "allow" {
+			out["decision"] = r.Decision
+			if r.Reason != "" {
+				out["reason"] = r.Reason
+			}
+		}
+	case EventPermission:
+		if r.Decision == "deny" || r.Decision == "allow" || r.Decision == "ask" {
 			out["decision"] = r.Decision
 			if r.Reason != "" {
 				out["reason"] = r.Reason
@@ -260,12 +302,29 @@ func opencodePluginSource(exe string, noPrompts bool) string {
 // (~/.config/opencode/plugins/waypoint/index.js) using async child_process.execFile
 // and OpenCode v2's default { id, setup(ctx) } imperative hook API.
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const WP_EXE = %s;
 const NO_PROMPTS = %s;
 
+function hasPermissionClassifier() {
+  if (Object.prototype.hasOwnProperty.call(process.env, "WP_PERMISSION_CLASSIFIER")) {
+    return String(process.env.WP_PERMISSION_CLASSIFIER || "").trim() !== "";
+  }
+  try {
+    const home = homedir();
+    return Boolean(home) && !statSync(join(home, ".gemini", "config", "hooks", "pre_tool_guard.py")).isDirectory();
+  } catch (_) {
+    return false;
+  }
+}
+
 const pendingSystem = new Map();
+const toolCallCache = new Map();
 const stopActive = new Set();
+const pendingStopReason = new Map();
 const sessionParents = new Map();
 const sessionAgentTypes = new Map();
 const subagentStopped = new Set();
@@ -291,10 +350,18 @@ function runWaypointHook(kind, payload, timeoutMs) {
   if (NO_PROMPTS && kind === "event") {
     args.push("--no-prompts");
   }
-  const failClosed = () =>
-    kind === "pre-tool" && process.env.WAYPOINT_RUNNER_READ_ONLY === "1"
-      ? { decision: "deny", reason: "Waypoint read-only guard hook failed closed." }
-      : {};
+  const failClosed = () => {
+    if (
+      (kind === "pre-tool" && process.env.WAYPOINT_RUNNER_READ_ONLY === "1") ||
+      (kind === "permission" && (process.env.WAYPOINT_RUNNER_READ_ONLY === "1" || process.env.WAYPOINT_RUNNER_READ_JOB === "1"))
+    ) {
+      return { decision: "deny", reason: "Waypoint read-only guard hook failed closed." };
+    }
+    if (kind === "permission" && payload?.permission_effect === "allow" && hasPermissionClassifier()) {
+      return { decision: "ask" };
+    }
+    return {};
+  };
   return new Promise((resolve) => {
     let settled = false;
     const done = (val) => {
@@ -315,7 +382,7 @@ function runWaypointHook(kind, payload, timeoutMs) {
         }
         const trimmed = String(stdout || "").trim();
         if (!trimmed) {
-          done({});
+          done(failClosed());
           return;
         }
         try {
@@ -338,13 +405,6 @@ function queueSystemContext(sessionID, text) {
   if (!sessionID || !text) return;
   const prev = pendingSystem.get(sessionID);
   pendingSystem.set(sessionID, prev ? prev + "\n\n" + text : text);
-}
-
-function takeSystemContext(sessionID) {
-  if (!sessionID) return "";
-  const ctxText = pendingSystem.get(sessionID);
-  if (ctxText) pendingSystem.delete(sessionID);
-  return ctxText || "";
 }
 
 async function fetchSessionParent(ctx, sessionID) {
@@ -442,12 +502,14 @@ async function handleStop(ctx, sessionID, cwd) {
   }, 20000);
   if (rep.decision === "continue" && rep.reason) {
     stopActive.add(sessionID);
+    pendingStopReason.set(sessionID, rep.reason);
     if (rep.systemMessage) {
       queueSystemContext(sessionID, rep.systemMessage);
     }
     await continueSession(ctx, sessionID, rep.reason);
   } else {
     stopActive.delete(sessionID);
+    pendingStopReason.delete(sessionID);
   }
 }
 
@@ -464,8 +526,10 @@ async function handleSessionEvent(ctx, event) {
     if (typeof data.agent === "string" && data.agent.trim() !== "") {
       sessionAgentTypes.set(sessionID, data.agent.trim());
     }
-    const parentID = typeof data.parentID === "string" ? data.parentID.trim() : "";
-    sessionParents.set(sessionID, parentID);
+    if (Object.prototype.hasOwnProperty.call(data, "parentID") && (data.parentID === null || typeof data.parentID === "string")) {
+      const parentID = typeof data.parentID === "string" ? data.parentID.trim() : "";
+      sessionParents.set(sessionID, parentID);
+    }
     const id = await resolveSessionIdentity(ctx, sessionID);
     if (id.isChild) {
       subagentStopped.delete(sessionID);
@@ -490,6 +554,7 @@ async function handleSessionEvent(ctx, event) {
     const alreadyStopped = subagentStopped.has(sessionID);
     pendingSystem.delete(sessionID);
     stopActive.delete(sessionID);
+    pendingStopReason.delete(sessionID);
     subagentStopped.delete(sessionID);
     sessionParents.delete(sessionID);
     sessionAgentTypes.delete(sessionID);
@@ -552,10 +617,21 @@ export default {
           }
           return;
         }
-        stopActive.delete(sessionID);
         const prompt = typeof ev?.prompt?.text === "string"
           ? ev.prompt.text
           : (typeof ev?.prompt === "string" ? ev.prompt : "");
+        if (
+          ev?.metadata?.source === "waypoint" ||
+          (pendingStopReason.has(sessionID) && pendingStopReason.get(sessionID) === prompt)
+        ) {
+          // Our own Stop continuation coming back: keep stop_hook_active so
+          // the next Stop does not loop, and do not fire UserPromptSubmit
+          // (which would record Waypoint's synthetic continuation as a human prompt).
+          pendingStopReason.delete(sessionID);
+          return;
+        }
+        stopActive.delete(sessionID);
+        pendingStopReason.delete(sessionID);
         const rep = await runWaypointHook("event", {
           session_id: sessionID,
           cwd: resolveCwd(ctx, "", sessionID, sessionID),
@@ -573,11 +649,11 @@ export default {
       track(await ctx.session.hook("context", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
         if (!sessionID) return;
-        const ctxText = takeSystemContext(sessionID);
+        const ctxText = pendingSystem.get(sessionID);
         if (!ctxText) return;
-        if (Array.isArray(ev?.system)) {
-          ev.system.push({ type: "text", text: ctxText });
-        }
+        if (!Array.isArray(ev?.system)) return;
+        pendingSystem.delete(sessionID);
+        ev.system.push({ type: "text", text: ctxText });
       }));
 
       track(await ctx.session.hook("experimental.idle", async (ev) => {
@@ -591,9 +667,10 @@ export default {
       track(await ctx.tool.hook("execute.before", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
         const id = await resolveSessionIdentity(ctx, sessionID);
+        const resolvedCwd = resolveCwd(ctx, "", sessionID, id.rootSessionID);
         const rep = await runWaypointHook("pre-tool", {
           session_id: id.rootSessionID || sessionID,
-          cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
+          cwd: resolvedCwd,
           hook_event_name: "PreToolUse",
           tool_name: String(ev?.tool || ""),
           tool_input: ev?.input ?? {},
@@ -603,9 +680,26 @@ export default {
         if (rep.decision === "deny") {
           throw new Error(rep.reason || "Blocked by Waypoint hook");
         }
+        const callID = String(ev?.id || "");
+        if (callID) {
+          toolCallCache.set(callID, {
+            tool: String(ev?.tool || ""),
+            input: ev?.input ?? {},
+            cwd: resolvedCwd,
+            wpDecision: rep.decision || "",
+            rootSessionID: id.rootSessionID || sessionID,
+            isChild: id.isChild,
+            agentID: sessionID,
+            agentType: id.agentType || "subagent",
+          });
+          if (toolCallCache.size > 512) {
+            toolCallCache.delete(toolCallCache.keys().next().value);
+          }
+        }
       }));
 
       track(await ctx.tool.hook("execute.after", async (ev) => {
+        toolCallCache.delete(String(ev?.id || ""));
         const sessionID = String(ev?.sessionID || "");
         const id = await resolveSessionIdentity(ctx, sessionID);
         const toolResp = ev?.status === "completed"
@@ -644,6 +738,64 @@ export default {
           }
         }
       }));
+    }
+
+    if (typeof ctx?.permission?.hook === "function") {
+      try {
+        track(await ctx.permission.hook("evaluate", async (ev) => {
+          if (!ev || ev.effect === "deny") return;
+          const sessionID = String(ev.sessionID || "");
+          const callID = String(ev.source?.id || "");
+          const cached = callID ? toolCallCache.get(callID) : undefined;
+          let rootSessionID = sessionID;
+          let cwd = "";
+          let agentPayload = {};
+          if (cached) {
+            rootSessionID = cached.rootSessionID || sessionID;
+            cwd = cached.cwd || resolveCwd(ctx, "", sessionID, rootSessionID);
+            if (cached.isChild) {
+              agentPayload = { agent_id: cached.agentID, agent_type: cached.agentType || "subagent" };
+            }
+          } else {
+            const id = await resolveSessionIdentity(ctx, sessionID);
+            rootSessionID = id.rootSessionID || sessionID;
+            cwd = resolveCwd(ctx, "", sessionID, rootSessionID);
+            agentPayload = agentFields(id, sessionID);
+          }
+          const payload = {
+            session_id: rootSessionID,
+            cwd,
+            hook_event_name: "PermissionEvaluate",
+            tool_use_id: callID,
+            permission_action: String(ev.action || ""),
+            permission_resources: Array.isArray(ev.resources) ? ev.resources.map((r) => String(r ?? "")) : [],
+            permission_effect: String(ev.effect || ""),
+            from_cache: Boolean(cached),
+            ...agentPayload,
+          };
+          if (cached) {
+            payload.tool_name = cached.tool;
+            payload.tool_input = cached.input;
+            payload.wp_decision = cached.wpDecision;
+          }
+          const rep = await runWaypointHook("permission", payload, 120000);
+          if (rep.decision === "deny") {
+            ev.effect = "deny";
+            ev.message = rep.reason || "Blocked by Waypoint hook";
+            return;
+          }
+          if (rep.decision === "allow") {
+            ev.effect = "allow";
+            return;
+          }
+          if (rep.decision === "ask") {
+            ev.effect = "ask";
+          }
+        }));
+      } catch (_) {
+        // Permission bridging is best-effort; without it OpenCode keeps its
+        // default ask behavior.
+      }
     }
 
     let disposed = false;

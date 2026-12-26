@@ -85,7 +85,6 @@ func TestArchiveNonClaudeHarnesses(t *testing.T) {
 	})
 	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
 	t.Setenv("ANTIGRAVITY_APPDATA_DIR", "")
-	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("WP_OPENCODE_DB", "")
@@ -185,5 +184,103 @@ func TestArchiveNonClaudeHarnesses(t *testing.T) {
 	}
 	if !foundEnv {
 		t.Fatalf("discoverHarnessTranscripts missed ANTIGRAVITY_APP_DATA_DIR")
+	}
+}
+
+type openCodeTestSession struct {
+	ID       string
+	ParentID string
+	Updated  int64
+	Text     string
+}
+
+func timeNowMS() int64 { return time.Now().UnixMilli() }
+
+func writeOpenCodeTestDB(t *testing.T, ocDB string, sessions []openCodeTestSession) {
+	t.Helper()
+	db, err := sql.Open("sqlite", ocDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for _, q := range []string{
+		`CREATE TABLE session (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL, directory text NOT NULL, title text NOT NULL, version text NOT NULL, agent text, model text, cost real DEFAULT 0 NOT NULL, tokens_input integer DEFAULT 0 NOT NULL, tokens_output integer DEFAULT 0 NOT NULL, tokens_reasoning integer DEFAULT 0 NOT NULL, tokens_cache_read integer DEFAULT 0 NOT NULL, tokens_cache_write integer DEFAULT 0 NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL)`,
+		`CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)`,
+		`CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range sessions {
+		var parent any
+		if s.ParentID != "" {
+			parent = s.ParentID
+		}
+		if _, err := db.Exec(`INSERT INTO session(id, project_id, parent_id, slug, directory, title, version, agent, model, time_created, time_updated) VALUES (?, 'proj1', ?, 'slug', '/repo', 'Title', '2.6', 'build', 'm1', ?, ?)`, s.ID, parent, s.Updated, s.Updated); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO message(id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, '{"role":"user"}')`, "msg_"+s.ID, s.ID, s.Updated, s.Updated); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO part(id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)`, "prt_"+s.ID, "msg_"+s.ID, s.ID, s.Updated, s.Updated, `{"type":"text","text":"`+s.Text+`"}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestArchiveOpenCodeHookSessionForcesRecent(t *testing.T) {
+	e := newEnv(t)
+	me := e.login()
+	t.Setenv("WAYPOINT_MACHINE", "testbox")
+
+	home := t.TempDir()
+	claudeRoot := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(filepath.Join(claudeRoot, "projects"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	if err := os.MkdirAll(ocDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ocDB := filepath.Join(ocDir, "opencode.db")
+	writeOpenCodeTestDB(t, ocDB, []openCodeTestSession{
+		{ID: "ses_live", Updated: timeNowMS(), Text: "fresh-opencode-turn"},
+	})
+
+	oldHome, oldForce := harnessHomeFn, archiveHarnessesForce
+	harnessHomeFn = func() (string, error) { return home, nil }
+	archiveHarnessesForce = true
+	t.Cleanup(func() { harnessHomeFn, archiveHarnessesForce = oldHome, oldForce })
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
+	t.Setenv("ANTIGRAVITY_APPDATA_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("WP_OPENCODE_DB", "")
+
+	c := &cli{dir: e.dir}
+	if err := readJSON(filepath.Join(e.dir, "config.json"), &c.cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plain hook archive without HookSession respects openCodeHookQuietDelay -> 0 pieces.
+	res1, err := usageArchive(c, usageSyncOptions{Hook: true, Dir: claudeRoot}, claudeRoot, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Pieces != 0 {
+		t.Fatalf("plain hook archive uploaded %d pieces for recent session, want 0", res1.Pieces)
+	}
+
+	// Passing HookSession forces immediate archiving of the named session -> 1 piece.
+	res2, err := usageArchive(c, usageSyncOptions{Hook: true, OnlyFiles: true, HookSession: "ses_live", Dir: claudeRoot}, claudeRoot, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Pieces != 1 {
+		t.Fatalf("hook archive with HookSession uploaded %d pieces, want 1", res2.Pieces)
+	}
+	if got := archived(t, e, me, "opencode-ses_live", "opencode/session.jsonl"); !strings.Contains(got, "fresh-opencode-turn") {
+		t.Fatalf("archived content missing turn text:\n%s", got)
 	}
 }

@@ -102,13 +102,25 @@ func usageHook(c *cli, stdin io.Reader, dir string) {
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil || c.server() == "" || c.token() == "" {
 		return
 	}
-	if tp := usageOr(in.TranscriptPath, in.AgyTranscript); tp != "" && strings.HasSuffix(tp, ".jsonl") {
+	tp := usageOr(in.TranscriptPath, in.AgyTranscript)
+	if tp != "" && strings.HasSuffix(tp, ".jsonl") {
 		_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir, Files: []string{tp}})
 	}
 	// Antigravity's quota doesn't hang on its transcript: a hook with no
 	// .jsonl path still refreshes the pools (throttled).
 	if in.Harness == "antigravity" || in.AgySessionID != "" || in.AgyTranscript != "" {
 		syncAntigravityQuota(context.Background(), c, agyQuotaHookEvery)
+	}
+	// OpenCode stores transcripts in opencode.db rather than .jsonl files:
+	// archive only the just-stopped/ended session immediately without walking
+	// unrelated Claude/Antigravity transcripts.
+	if in.Harness == "opencode" && in.SessionID != "" && !strings.HasSuffix(tp, ".jsonl") && archiveEnabled() {
+		_, _ = usageArchive(c, usageSyncOptions{
+			Hook:        true,
+			OnlyFiles:   true,
+			HookSession: in.SessionID,
+			Dir:         dir,
+		}, claudeDir(dir), time.Now())
 	}
 }
 
