@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"golang.org/x/tools/go/analysis/multichecker"
 
@@ -18,7 +19,29 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "repo" {
 		os.Exit(repo(os.Args[2:]))
 	}
+	if !hasTestFlag(os.Args[1:]) {
+		// Default to -test=false with lightweight AST scanning for the three
+		// test-aware rules (corelayers, schemachain, testenv) so go/packages
+		// does not parse and type-check ~400k test lines twice (WP-2308).
+		wplint.SetFastTestScan(true)
+		args := make([]string, 0, len(os.Args)+1)
+		args = append(args, os.Args[0], "-test=false")
+		args = append(args, os.Args[1:]...)
+		os.Args = args
+	}
 	multichecker.Main(wplint.Analyzers...)
+}
+
+func hasTestFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-test" || a == "--test" || strings.HasPrefix(a, "-test=") || strings.HasPrefix(a, "--test=") {
+			return true
+		}
+	}
+	return false
 }
 
 func repo(args []string) int {

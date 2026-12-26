@@ -55,6 +55,10 @@ SLOT ?= $(shell echo ",$$WAYPOINT_SLOTS_HELD" | grep -q ",tests=" || { wp slot -
 SLOTTED := $(or $(SLOT),$(WAYPOINT_SLOTS_HELD))
 GOLANGCI_CONCURRENCY ?= $(if $(SLOTTED),2,)
 GOLANGCI_MEMLIMIT ?= $(if $(SLOTTED),4GiB,)
+# Bound gosec concurrency (default 2) so CI containers with 3-core cgroup
+# quotas do not spawn runtime.NumCPU() (24-64) goroutines and burn 11x CPU /
+# 2.95 GiB RSS alongside wplint and cross-check (WP-2308).
+GOSEC_CONCURRENCY ?= 2
 # These two narrow what golint checks, so only a make command line (as
 # .waypoint/test passes them) sets them; a stale value exported in a shell or
 # CI environment must not skip vet or scope the lint unnoticed.
@@ -139,7 +143,7 @@ prepush-web:
 	cd web && $(WEBDEPS) && npm run typecheck && npm run format:check
 
 sast: ## gosec SAST (accepted findings are marked `#nosec <rule> -- why`)
-	$(GOTOOLS) $(SLOT) gosec -exclude=G104 -exclude-dir=testdata $(GOPKGS)
+	$(GOTOOLS) $(SLOT) gosec -concurrency=$(GOSEC_CONCURRENCY) -exclude=G104 -exclude-dir=testdata $(GOPKGS)
 
 vuln: ## govulncheck: fails only for called vulnerabilities this tree adds over origin/main (deploy/advisories.sh)
 	$(GOTOOLS) deploy/advisories.sh check go pr

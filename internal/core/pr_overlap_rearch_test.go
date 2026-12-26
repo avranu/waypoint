@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1308,12 +1309,17 @@ func TestPROverlapConcurrentDispatchPerPRExclusivity(t *testing.T) {
 
 	// Barrier inside PRDiff so BOTH dispatches pass the pre-I/O activePROverlapFor
 	// check simultaneously before entering the enqueue+commit section.
+	// Respect ctx.Done() and select on errCh + a bounded deadline so an early
+	// return or slow -race CI run fails fast instead of deadlocking for 30m (WP-2761).
 	be.runnerOnline()
 	seen311 := make(chan struct{})
 	seen312 := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer closeRelease()
 	hf.mu.Lock()
-	hf.onDiff = func(sha string) {
+	hf.onDiffCtx = func(ctx context.Context, sha string) {
 		switch sha {
 		case "311bbb":
 			select {
@@ -1321,14 +1327,20 @@ func TestPROverlapConcurrentDispatchPerPRExclusivity(t *testing.T) {
 			default:
 				close(seen311)
 			}
-			<-release
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
 		case "312ccc":
 			select {
 			case <-seen312:
 			default:
 				close(seen312)
 			}
-			<-release
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
 		}
 	}
 	hf.mu.Unlock()
@@ -1336,9 +1348,23 @@ func TestPROverlapConcurrentDispatchPerPRExclusivity(t *testing.T) {
 	errCh := make(chan error, 2)
 	go func() { errCh <- be.s.dispatchPROverlapReconcile(be.ctx, idAB) }()
 	go func() { errCh <- be.s.dispatchPROverlapReconcile(be.ctx, idAC) }()
-	<-seen311
-	<-seen312
-	close(release)
+	waitSeen := func(name string, ch <-chan struct{}) {
+		t.Helper()
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case err := <-errCh:
+			closeRelease()
+			t.Fatalf("dispatchPROverlapReconcile exited before reaching %s barrier: err=%v", name, err)
+		case <-timer.C:
+			closeRelease()
+			t.Fatalf("timed out waiting for %s PRDiff barrier", name)
+		}
+	}
+	waitSeen("311bbb", seen311)
+	waitSeen("312ccc", seen312)
+	closeRelease()
 	for range 2 {
 		if err := <-errCh; err != nil {
 			t.Fatalf("dispatchPROverlapReconcile: %v", err)
