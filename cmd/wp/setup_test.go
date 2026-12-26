@@ -673,8 +673,10 @@ func TestInstallClaudeHooksHandlesNullJSON(t *testing.T) {
 	}{
 		{name: "top-level null install", raw: "null\n", uninstall: false, wantChg: true},
 		{name: "hooks null install", raw: `{"model":"opus","hooks":null}` + "\n", uninstall: false, wantChg: true},
+		{name: "statusLine null install", raw: `{"model":"opus","statusLine":null}` + "\n", uninstall: false, wantChg: true},
 		{name: "top-level null uninstall", raw: "null\n", uninstall: true, wantChg: false},
 		{name: "hooks null uninstall", raw: `{"hooks":null}` + "\n", uninstall: true, wantChg: false},
+		{name: "statusLine null uninstall", raw: `{"statusLine":null}` + "\n", uninstall: true, wantChg: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

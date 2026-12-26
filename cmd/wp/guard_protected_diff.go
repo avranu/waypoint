@@ -688,19 +688,19 @@ func anyTargetProtected(cwd string, targets, baseGlobs []string) bool {
 // evalProtectedPreTool gives immediate PreToolUse feedback when a direct file
 // edit tool (Write, Edit, MultiEdit, NotebookEdit) targets a protected repo
 // path (replacing the retired .claude/hooks/protect_files.py).
-func evalProtectedPreTool(in hookEventInput) (harness.Reply, bool) {
+func evalProtectedPreTool(in hookEventInput) (harness.Reply, *guardHit, bool) {
 	mode := guardMode()
 	if mode == "off" || protectedEditsAllowed() {
-		return harness.Reply{}, false
+		return harness.Reply{}, nil, false
 	}
 	switch in.ToolName {
 	case harness.ToolWrite, harness.ToolEdit, harness.ToolMultiEdit, harness.ToolNotebookEdit:
 	default:
-		return harness.Reply{}, false
+		return harness.Reply{}, nil, false
 	}
 	targets := extractEditTargets(in.ToolName, in.ToolInput)
 	if len(targets) == 0 {
-		return harness.Reply{}, false
+		return harness.Reply{}, nil, false
 	}
 	cwd := in.Cwd
 	if cwd == "" {
@@ -723,7 +723,8 @@ func evalProtectedPreTool(in hookEventInput) (harness.Reply, bool) {
 		}
 		inRepo = true
 		if matched := protectedFiles(globs, []string{rel}); len(matched) > 0 {
-			return protectedPreToolReply(mode, in.RawEvent, protectedPreToolMessage(matched[0])), true
+			return protectedPreToolReply(mode, in.RawEvent, protectedPreToolMessage(matched[0])),
+				hit(ruleProtected, "editing a protected file", matched[0]), true
 		}
 	}
 	if loadErr != nil && inRepo {
@@ -733,9 +734,10 @@ func evalProtectedPreTool(in hookEventInput) (harness.Reply, bool) {
 				"(or launch with `WP_ALLOW_PROTECTED_EDITS=1` for a human-approved session).",
 			loadErr.Error(),
 		)
-		return protectedPreToolReply(mode, in.RawEvent, msg), true
+		return protectedPreToolReply(mode, in.RawEvent, msg),
+			hit(ruleProtected, "could not verify repo protected paths", strings.Join(targets, ", ")), true
 	}
-	return harness.Reply{}, false
+	return harness.Reply{}, nil, false
 }
 
 func protectedPreToolReply(mode, rawEvent, msg string) harness.Reply {

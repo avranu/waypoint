@@ -298,3 +298,48 @@ func TestGuardStatsRedactsConfiguredTokenAndDoctorChecksMalformedLines(t *testin
 		t.Errorf("doctor output leaked secret:\n%s", out)
 	}
 }
+
+func TestDoctorGuardLogIgnoresBenignLegacyPayloadsAndScrubsRuleMode(t *testing.T) {
+	t.Setenv("WAYPOINT_TOKEN", "")
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+	lines := strings.Join([]string{
+		// Benign pre-v2 entries that must NOT trigger a credential-rotation warning (#11955).
+		`{"time":"` + now + `","mode":"deny","rule":"repo","reason":"writing outside repo","matched":"write notes.md","what":"cat <<'EOF' > notes.md\nhello world\nEOF"}`,
+		`{"time":"` + now + `","mode":"deny","rule":"download","reason":"fetching","matched":"curl https://example.com","what":"curl -d '{\"name\":\"bob\",\"count\":3}' https://example.com/api"}`,
+		`{"time":"` + now + `","mode":"deny","rule":"download","reason":"fetching","matched":"curl https://example.com","what":"curl -F file=@notes.md https://example.com/upload"}`,
+		`{"time":"` + now + `","mode":"deny","rule":"root","reason":"running as root","matched":"sudo echo","what":"sudo echo password=\"\""}`,
+		`{"time":"` + now + `","mode":"deny","rule":"download","reason":"fetching","matched":"curl","what":"curl -d 'key=value&max_tokens=100&author_name=Bob&private=false' https://example.com/api"}`,
+		`{"time":"` + now + `","mode":"deny","rule":"download","reason":"fetching","matched":"curl","what":"curl -H 'Authorization: Bearer' https://example.com"}`,
+		`{"time":"` + now + `","mode":"deny","rule":"download","reason":"fetching","matched":"curl","what":"echo cookies: chocolate=1 invite: bob@example.com"}`,
+		// Fresh v2 entry: skipped by legacy detector.
+		`{"v":2,"time":"` + now + `","mode":"deny","rule":"download","reason":"fetching","matched":"curl https://example.com","what":"curl -H *** https://example.com"}`,
+		// Real legacy secret entries (3 expected).
+		`{"time":"` + now + `","mode":"deny","rule":"download","reason":"fetching","matched":"curl","what":"curl -H \"Authorization: Bearer real_secret_tok_999\" https://example.com"}`,
+		`{"time":"` + now + `","mode":"deny","rule":"download","reason":"fetching","matched":"curl","what":"curl -d '{\"password\": \"JSON_LEGACY_SECRET_1\"}' https://example.com"}`,
+		// Corrupt/legacy row with a token embedded in rule and mode fields.
+		`{"time":"` + now + `","mode":"token=MODE_SECRET_1","rule":"token=RULE_SECRET_2","reason":"r","matched":"m","what":"x"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "guard.log"), []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := unredactedGuardLines(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("unredactedGuardLines = %d, want 3 (only real legacy secret rows, not benign heredoc/curl-d/curl-F/empty-quote/benign-keys/v2)", n)
+	}
+
+	rep, err := readGuardStats(dir, 7, 20, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := guardStatsText(rep)
+	for _, secret := range []string{"real_secret_tok_999", "JSON_LEGACY_SECRET_1", "MODE_SECRET_1", "RULE_SECRET_2"} {
+		if strings.Contains(text, secret) {
+			t.Errorf("wp guard stats text leaked %q:\n%s", secret, text)
+		}
+	}
+}
