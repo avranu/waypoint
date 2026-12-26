@@ -146,7 +146,7 @@ prepush-web:
 	cd web && $(WEBDEPS) && npm run typecheck && npm run format:check
 
 sast: ## gosec SAST (accepted findings are marked `#nosec <rule> -- why`)
-	$(GOTOOLS) $(SLOT) gosec -concurrency=$(GOSEC_CONCURRENCY) -exclude=G104 -exclude-dir=testdata $(GOPKGS)
+	$(GOTOOLS) $(SLOT) gosec $(if $(GOSEC_CONCURRENCY),-concurrency=$(GOSEC_CONCURRENCY)) -exclude=G104 -exclude-dir=testdata $(GOPKGS)
 
 vuln: ## govulncheck: fails only for called vulnerabilities this tree adds over origin/main (deploy/advisories.sh)
 	$(GOTOOLS) deploy/advisories.sh check go pr

@@ -1345,9 +1345,17 @@ func TestPROverlapConcurrentDispatchPerPRExclusivity(t *testing.T) {
 	}
 	hf.mu.Unlock()
 
+	dispatchCtx, cancelDispatch := context.WithCancel(be.ctx)
+	var wg sync.WaitGroup
 	errCh := make(chan error, 2)
-	go func() { errCh <- be.s.dispatchPROverlapReconcile(be.ctx, idAB) }()
-	go func() { errCh <- be.s.dispatchPROverlapReconcile(be.ctx, idAC) }()
+	wg.Add(2)
+	go func() { defer wg.Done(); errCh <- be.s.dispatchPROverlapReconcile(dispatchCtx, idAB) }()
+	go func() { defer wg.Done(); errCh <- be.s.dispatchPROverlapReconcile(dispatchCtx, idAC) }()
+	defer func() {
+		cancelDispatch()
+		closeRelease()
+		wg.Wait()
+	}()
 	waitSeen := func(name string, ch <-chan struct{}) {
 		t.Helper()
 		timer := time.NewTimer(15 * time.Second)
@@ -1355,9 +1363,11 @@ func TestPROverlapConcurrentDispatchPerPRExclusivity(t *testing.T) {
 		select {
 		case <-ch:
 		case err := <-errCh:
+			cancelDispatch()
 			closeRelease()
 			t.Fatalf("dispatchPROverlapReconcile exited before reaching %s barrier: err=%v", name, err)
 		case <-timer.C:
+			cancelDispatch()
 			closeRelease()
 			t.Fatalf("timed out waiting for %s PRDiff barrier", name)
 		}
