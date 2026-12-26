@@ -105,7 +105,7 @@ func TestMirrorQuarantineMigration0416SchemaAndFlag(t *testing.T) {
 	if _, err := d.W.ExecContext(ctx, `INSERT INTO forges(id, kind, name, base_url, mirror_account, created_at) VALUES (4, 'forgejo', 'git', 'https://git.example.com', 'forge-sync', 0)`); err != nil {
 		t.Fatal(err)
 	}
-	body, err := migrations.ReadFile("migrations/0416_outside_relayed_from.sql")
+	body, err := migrations.ReadFile("migrations/0418_outside_relayed_from.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestMirrorQuarantineMigration0416SchemaAndFlag(t *testing.T) {
 	// over issues, comments, pr_events, or review_comments.
 	for _, forbidden := range []string{"UPDATE issues", "DELETE FROM comments", "UPDATE review_comments", "UPDATE pr_events"} {
 		if strings.Contains(text, forbidden) {
-			t.Errorf("0416_outside_relayed_from.sql should be schema+flag only, found %q", forbidden)
+			t.Errorf("0418_outside_relayed_from.sql should be schema+flag only, found %q", forbidden)
 		}
 	}
 }
