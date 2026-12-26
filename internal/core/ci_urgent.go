@@ -242,10 +242,6 @@ func (s *Service) urgentFromLink(ctx context.Context, e *Event) {
 	}
 }
 
-// botRunSource is the runner_jobs.source for PR bot review/reply runs
-// enqueued from ai_runner.go.
-const botRunSource = "bot_run"
-
 func urgentPRAs(alias string) string {
 	return alias + `.labels LIKE '%"` + CIUrgentLabel + `"%'`
 }
