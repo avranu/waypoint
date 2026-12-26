@@ -265,11 +265,15 @@ func planLine(s lineSnap) []lineAction {
 		return nil
 	}
 	var acts []lineAction
-	// hasUrgentCover: a live urgent candidate already covers an urgent prefix
-	// of the current line, so a non-urgent speculative candidate behind it is
-	// not churned if pool saturation briefly flips on.
-	hasUrgentCover := false
+	// hasUrgentCover: a live urgent candidate (or the front's own full run on
+	// tip) already covers an urgent prefix of the current line, so a non-urgent
+	// speculative candidate behind it is not churned if pool saturation briefly
+	// flips on.
+	hasUrgentCover := len(s.Entries) > 0 && s.Entries[0].Urgent && s.Entries[0].OnTip && s.Entries[0].FullRunning
 	for _, c := range s.Cands {
+		if hasUrgentCover {
+			break
+		}
 		if n := c.covers(s.Entries); n > 0 && c.State != candLost && c.Urgent && entriesUrgent(s.Entries, n) {
 			hasUrgentCover = true
 			break
@@ -370,6 +374,9 @@ func planLine(s lineSnap) []lineAction {
 		places = min(places, 1)
 	}
 	start := func(n int) bool {
+		if n == 1 && front.OnTip && front.FullRunning {
+			return false
+		}
 		heads := entryHeads(s.Entries, n)
 		if _, live := by[n]; live || s.Tried[candKey(heads)] || redEnded[candKey(heads)] {
 			return false
@@ -400,9 +407,6 @@ func planLine(s lineSnap) []lineAction {
 		return acts
 	}
 	for n := 1; n <= places; n++ {
-		if n == 1 && front.OnTip && front.FullRunning {
-			continue
-		}
 		start(n)
 	}
 	return acts

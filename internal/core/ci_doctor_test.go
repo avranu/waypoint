@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -723,7 +724,7 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	}
 	e.s.Forges = cl
 	if err := e.s.SetCIPool(e.ctx, e.admin, f.ID, []CIPoolRunner{
-		{Name: "legba", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-urgent"}, Capacity: 4},
+		{Name: "runner-1", Labels: []string{"forgejo-ci", "forgejo-ci-heavy", "forgejo-ci-urgent"}, Capacity: 4},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -799,7 +800,7 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	// schedule) must not fire urgent_lane_missed.
 	dMismatch := &CIDoctor{}
 	doctorFindings(dMismatch, &CIBoard{
-		Pools: []CIPool{{ForgeID: f.ID, Runners: []CIPoolRunner{{Name: "legba", Labels: []string{"forgejo-ci-urgent"}, Capacity: 2}}}},
+		Pools: []CIPool{{ForgeID: f.ID, Runners: []CIPoolRunner{{Name: "runner-1", Labels: []string{"forgejo-ci-urgent"}, Capacity: 2}}}},
 		Runs: []CIRun{
 			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 201, RunNumber: 8171, Event: "push", Ref: "main", PR: &CIPRRef{Number: 900, Urgent: true}}},
 			{CIRef: CIRef{ForgeID: f.ID, Repo: "acme/app", RunID: 202, RunNumber: 8172, Event: "pull_request", Ref: "wp-queue/main/900-abc-urgent"}},
@@ -925,5 +926,62 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	}
 	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 1 {
 		t.Errorf("gauges for #8180 (pre-label) + #8181 (unknown urgent job) = (routed=%v, missed=%v), want (0, 1)", gotR, gotM)
+	}
+
+	// Audit #6416.2: a blocked downstream job on forgejo-ci-urgent must not
+	// suppress urgent_lane_missed while an active (waiting/running) upstream job
+	// waits on a regular runner.
+	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{
+		{"id": 302, "index_in_repo": 8182, "workflow_id": "ci.yml", "status": "waiting", "created": at(-1 * time.Minute),
+			"stopped": "1970-01-01T00:00:00Z", "commit_sha": "eee", "prettyref": "wp-queue/main/903-abc-urgent", "trigger_event": "push",
+			"title": "Merge line candidate: main + #903", "html_url": "https://forge/acme/app/actions/runs/8182"},
+	}}
+	a.reply["GET /repos/acme/app/actions/runs/302/jobs"] = []map[string]any{
+		{"id": 3021, "run_id": 302, "name": "backend shard 1", "status": "waiting", "runs_on": []string{"forgejo-ci-heavy"}},
+		{"id": 3022, "run_id": 302, "name": "backend", "status": "blocked", "runs_on": []string{"forgejo-ci-urgent"}},
+	}
+	e.setClock(now.Add(6 * time.Minute))
+	dBlocked, err := e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(dBlocked.Findings, func(fn CIFinding) bool {
+		return fn.Kind == "urgent_lane_missed" && strings.Contains(fn.Title, "#8182")
+	}) {
+		t.Errorf("blocked urgent job suppressed urgent_lane_missed for #8182: %+v", dBlocked.Findings)
+	}
+	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 1 {
+		t.Errorf("gauges for #8182 (waiting heavy + blocked urgent) = (routed=%v, missed=%v), want (0, 1)", gotR, gotM)
+	}
+
+	// Audit #6416.4: noteUrgentLaneMetrics must not clobber gauges to 0 when
+	// ciHosts fails, and must still count populated active/jobs on a repo whose
+	// d.err reflects a history-only error.
+	canceledCtx, cancel := context.WithCancel(e.ctx)
+	cancel()
+	e.s.noteUrgentLaneMetrics(canceledCtx, &ciSnapshot{
+		repos: []*ciRepoData{{ref: ciRepoRef{forge: f, repo: "acme/app"}}},
+	})
+	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 1 {
+		t.Errorf("cancelled ctx clobbered urgent-lane gauges to (routed=%v, missed=%v), want (0, 1)", gotR, gotM)
+	}
+	e.s.noteUrgentLaneMetrics(e.ctx, &ciSnapshot{
+		pools: map[int64][]CIPoolRunner{
+			f.ID: {{Name: "runner-1", Labels: []string{"forgejo-ci-urgent"}, Capacity: 2}},
+		},
+		repos: []*ciRepoData{{
+			ref: ciRepoRef{forge: f, repo: "acme/app"},
+			err: errors.New("history read failed"),
+			active: []ActionRun{{
+				ID: 303, Index: 8183, WorkflowID: "ci.yml", Status: "waiting",
+				PrettyRef: "wp-queue/main/904-abc-urgent", Event: "push",
+			}},
+			jobs: map[int64][]ActionJob{
+				303: {{ID: 3031, RunID: 303, Name: "backend shard 1", Status: "waiting", RunsOn: []string{"forgejo-ci-heavy"}}},
+			},
+		}},
+	})
+	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 1 {
+		t.Errorf("history-error repo clobbered gauges to (routed=%v, missed=%v), want (0, 1)", gotR, gotM)
 	}
 }

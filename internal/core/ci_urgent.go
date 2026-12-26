@@ -62,6 +62,7 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 	hosts, err := s.ciHosts(ctx)
 	if err != nil {
 		s.log.WarnContext(ctx, "read CI hosts for urgent-lane metrics", "err", err)
+		return
 	}
 	urgentForge := map[int64]bool{}
 	for _, d := range snap.repos {
@@ -89,7 +90,7 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 	}
 	var routed, missed int
 	for _, d := range snap.repos {
-		if d == nil || d.err != nil || d.ref.forge == nil || !urgentForge[d.ref.forge.ID] {
+		if d == nil || d.ref.forge == nil || !urgentForge[d.ref.forge.ID] {
 			continue
 		}
 		fid := d.ref.forge.ID
@@ -108,12 +109,10 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 			}
 			var active, urgent bool
 			for _, j := range jobs {
-				if !ciPending(j.Status) || j.Status == "unknown" || len(j.RunsOn) == 0 {
+				if (j.Status != "running" && j.Status != "waiting") || len(j.RunsOn) == 0 {
 					continue
 				}
-				if j.Status == "running" || j.Status == "waiting" {
-					active = true
-				}
+				active = true
 				if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
 					urgent = true
 				}
@@ -158,7 +157,7 @@ func ciUrgentLaneAudit(b *CIBoard) (missed []CIRun, routed int) {
 	}
 	lanes := map[runKey]*laneCheck{}
 	record := func(j CIJob) {
-		if j.Hidden || !ciPending(j.Status) || len(j.RunsOn) == 0 {
+		if j.Hidden || (j.Status != "running" && j.Status != "waiting") || len(j.RunsOn) == 0 {
 			return
 		}
 		k := runKey{j.ForgeID, strings.ToLower(j.Repo), j.RunID}
@@ -167,9 +166,7 @@ func ciUrgentLaneAudit(b *CIBoard) (missed []CIRun, routed int) {
 			lc = &laneCheck{}
 			lanes[k] = lc
 		}
-		if j.Status == "running" || j.Status == "waiting" {
-			lc.active = true
-		}
+		lc.active = true
 		if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
 			lc.urgent = true
 		}

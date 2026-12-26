@@ -175,6 +175,11 @@ func TestPlanLine(t *testing.T) {
 		{name: "saturated non-urgent batch upgrades to isolated urgent front when front becomes urgent", snap: lineSnap{
 			Entries: []lineEntry{urgentE(e(1)), e(2)}, Saturated: true, BatchDepth: 2,
 			Cands: []lineCand{cand(6, candRunning, 1, 2)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1)}},
+		{name: "saturated urgent front already on tip and full-running keeps speculative batch", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), e(2)}, Saturated: true, BatchDepth: 2,
+			Cands: []lineCand{cand(6, candRunning, 1, 2)}}},
+		{name: "saturated urgent front already on tip and full-running starts no duplicate place-1 candidate", snap: lineSnap{
+			Entries: []lineEntry{onTip(urgentE(e(1)), false, true), e(2)}, Saturated: true, BatchDepth: 2}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

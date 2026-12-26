@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,35 +32,60 @@ type ActionRun struct {
 }
 
 // UnmarshalJSON decodes an ActionRun and extracts both Draft and EventUrgent
-// from Forgejo's JSON-encoded event_payload string so callers know the exact
-// pull_request title and labels the run started with (WP-849, WP-2851).
+// from Forgejo's event_payload field so callers know the exact pull_request
+// title and labels the run started with (WP-849, WP-2851). Non-string values
+// (null, booleans from marshaled ActionRun values, inline objects, or
+// unreadable payloads) are tolerated rather than failing the decode.
 func (r *ActionRun) UnmarshalJSON(b []byte) error {
 	type alias ActionRun
 	var raw struct {
 		alias
-		Payload string `json:"event_payload"`
+		Payload json.RawMessage `json:"event_payload"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
 	*r = ActionRun(raw.alias)
-	if raw.Payload != "" {
-		var p struct {
-			PullRequest *struct {
-				Title  string `json:"title"`
-				Labels []struct {
-					Name string `json:"name"`
-				} `json:"labels"`
-			} `json:"pull_request"`
+	trimmed := bytes.TrimSpace(raw.Payload)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var payloadBytes []byte
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			payloadBytes = []byte(s)
 		}
-		if json.Unmarshal([]byte(raw.Payload), &p) == nil && p.PullRequest != nil {
-			r.Draft = runDraft(strings.HasPrefix(p.PullRequest.Title, "WIP:"))
-			r.EventHasPR = true
-			for _, l := range p.PullRequest.Labels {
-				if strings.EqualFold(l.Name, CIUrgentLabel) {
-					r.EventUrgent = true
-					break
-				}
+	case '{':
+		payloadBytes = trimmed
+	case 't', 'f':
+		var draft bool
+		if json.Unmarshal(trimmed, &draft) == nil {
+			r.Draft = runDraft(draft)
+		}
+		return nil
+	default:
+		return nil
+	}
+	if len(payloadBytes) == 0 {
+		return nil
+	}
+	var p struct {
+		PullRequest *struct {
+			Title  string `json:"title"`
+			Labels []struct {
+				Name string `json:"name"`
+			} `json:"labels"`
+		} `json:"pull_request"`
+	}
+	if json.Unmarshal(payloadBytes, &p) == nil && p.PullRequest != nil {
+		r.Draft = runDraft(strings.HasPrefix(p.PullRequest.Title, "WIP:"))
+		r.EventHasPR = true
+		for _, l := range p.PullRequest.Labels {
+			if strings.EqualFold(l.Name, CIUrgentLabel) {
+				r.EventUrgent = true
+				break
 			}
 		}
 	}
