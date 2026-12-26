@@ -1850,25 +1850,42 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	covered := make([]bool, len(files))
 	uncut := make([]bool, len(files))
-	markCovered := func(ch reviewChunk) {
+	slotCovered := make([][]bool, len(chains))
+	slotUncut := make([][]bool, len(chains))
+	slotSegs := make([][]chainSegment, len(chains))
+	slotSegExhausted := make([][]bool, len(chains))
+	for i := range chains {
+		slotCovered[i] = make([]bool, len(files))
+		slotUncut[i] = make([]bool, len(files))
+		slotSegs[i] = splitChainSegments(chains[i])
+		slotSegExhausted[i] = make([]bool, len(slotSegs[i]))
+	}
+	markCovered := func(slot int, ch reviewChunk) {
 		for _, fd := range ch.files {
 			if fd.index < 0 || fd.index >= len(files) {
 				continue
 			}
 			covered[fd.index] = true
+			if slot >= 0 && slot < len(slotCovered) {
+				slotCovered[slot][fd.index] = true
+			}
 			if !fd.diffCut {
 				uncut[fd.index] = true
+				if slot >= 0 && slot < len(slotUncut) {
+					slotUncut[slot][fd.index] = true
+				}
 			}
 		}
 	}
-	allCovered := func(fs []fileDiff) bool {
+	allCoveredBy := func(done []bool, fs []fileDiff) bool {
 		for _, fd := range fs {
-			if fd.index < 0 || fd.index >= len(files) || !covered[fd.index] {
+			if fd.index < 0 || fd.index >= len(done) || !done[fd.index] {
 				return false
 			}
 		}
 		return true
 	}
+	allCovered := func(fs []fileDiff) bool { return allCoveredBy(covered, fs) }
 	type runnerChunkAns struct {
 		ch  reviewChunk
 		ans reviewerAnswer
@@ -1923,7 +1940,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			out.results = append(out.results, runnerChunkAns{ch: ch, ans: ans})
 			if ans.err != nil {
 				out.failedChunks++
-				if n == 0 && len(plan.chunks) > 1 && providersDown([]reviewerAnswer{ans}) {
+				if len(plan.chunks) > 1 && (quotaWait([]reviewerAnswer{ans}) != nil || providersDown([]reviewerAnswer{ans})) {
 					break
 				}
 			}
@@ -1931,24 +1948,27 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return out
 	}
 
-	// Phase A: run any reviewer slot whose leading entries are agentic runner
+	type failedReviewChunk struct {
+		files   []fileDiff
+		answers []reviewerAnswer
+	}
+	var unresolvedFailures []failedReviewChunk
+
+	// Phase A: run any reviewer slot whose leading segment is agentic runner
 	// CLIs (claude, opencode) in one unified whole-PR session instead of
 	// splitting the diff into 35 KB HTTP chunks (WP-2862). If a slot's leading
-	// runner entries fail (e.g. fork/non-member gate or runner offline) and the
-	// slot has HTTP fallback entries after them, those HTTP entries run in
-	// Phase B.
-	slotDone := make([]bool, len(chains))
+	// runner segment fails completely or only partially covers the PR (e.g.
+	// multi-chunk pre-FeatureReviewDiff runner), advance to any remaining
+	// segments (HTTP fallback) in Phase B to cover the uncovered files.
 	type leadJob struct {
 		slot    int
 		runners []ChainModel
-		rest    []ChainModel
 		out     runnerReviewOutcome
 	}
 	var leadJobs []leadJob
 	for i := range chains {
-		runners, rest := splitLeadingRunner(chains[i])
-		if len(runners) > 0 {
-			leadJobs = append(leadJobs, leadJob{slot: i, runners: runners, rest: rest})
+		if len(slotSegs[i]) > 0 && slotSegs[i][0].runner {
+			leadJobs = append(leadJobs, leadJob{slot: i, runners: slotSegs[i][0].models})
 		}
 	}
 	if len(leadJobs) == 1 {
@@ -1965,62 +1985,60 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		wg.Wait()
 	}
 	answered := 0
-	var runnerFailedChunks, httpFailedChunks int
-	var failedRunnerAnswers []reviewerAnswer
 	for _, lj := range leadJobs {
 		res.log = append(res.log, lj.out.log...)
 		if lj.out.err != nil {
 			return res, lj.out.err
 		}
 		slotAnswered := 0
+		var slotFailed []failedReviewChunk
 		for _, rc := range lj.out.results {
 			if rc.ans.err == nil {
 				recordAnswer(lj.slot, rc.ans)
-				markCovered(rc.ch)
+				markCovered(lj.slot, rc.ch)
 				slotAnswered++
 			} else {
-				failedRunnerAnswers = append(failedRunnerAnswers, rc.ans)
+				slotFailed = append(slotFailed, failedReviewChunk{files: rc.ch.files, answers: []reviewerAnswer{rc.ans}})
 			}
 		}
-		if slotAnswered > 0 {
-			answered += slotAnswered
-			runnerFailedChunks += lj.out.failedChunks
-			slotDone[lj.slot] = true
-		} else if len(lj.rest) > 0 {
-			chains[lj.slot] = lj.rest
+		answered += slotAnswered
+		if slotAnswered > 0 && lj.out.failedChunks == 0 {
+			slotSegs[lj.slot] = nil
+			slotSegExhausted[lj.slot] = nil
 		} else {
-			slotDone[lj.slot] = true
+			slotSegs[lj.slot] = slotSegs[lj.slot][1:]
+			slotSegExhausted[lj.slot] = slotSegExhausted[lj.slot][1:]
+			if len(slotSegs[lj.slot]) == 0 {
+				unresolvedFailures = append(unresolvedFailures, slotFailed...)
+			}
 		}
 	}
 
 	// Phase B: run remaining HTTP/provider reviewer slots with chunkDiff, and
-	// if HTTP fails over to a trailing CLI entry or localReviewFallback, review
-	// all remaining files in one unified runner session instead of spawning one
-	// cold-started runner job per chunk (WP-2862).
+	// when a slot's primary HTTP segment fails on a chunk, walk that slot's
+	// remaining fallback segments (runner and/or HTTP) in order without
+	// discarding its primary HTTP segment for later chunks (WP-2862).
 	hasHTTPSlots := false
-	httpChains := make([][]ChainModel, len(chains))
-	trailingRunners := make([][]ChainModel, len(chains))
 	for i := range chains {
-		if slotDone[i] {
-			continue
-		}
-		httpChains[i], trailingRunners[i] = splitLeadingHTTP(chains[i])
-		if len(httpChains[i]) > 0 {
+		if len(slotSegs[i]) > 0 && !slotSegs[i][0].runner {
 			hasHTTPSlots = true
+			break
 		}
 	}
-	if !hasHTTPSlots {
-		if answered == 0 {
-			if w := quotaWait(failedRunnerAnswers); w != nil {
-				return res, w
-			}
-			if providersDown(failedRunnerAnswers) {
-				return res, &errProvidersDown{noBar: anyNoBar(failedRunnerAnswers)}
-			}
-			return res, errAllModelsFailed
-		}
-	} else {
+	if hasHTTPSlots {
 		chunks, _ := chunkDiff(files)
+		httpCtxBase := withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg)
+		// runnerFailByFile tracks failed answers from a partial runner failover
+		// in Phase B so subsequent HTTP chunks that also fail combine both
+		// attempts when checking quotaWait/providersDown.
+		runnerFailByFile := make([][]reviewerAnswer, len(files))
+		recordRunnerFileFail := func(fs []fileDiff, ans reviewerAnswer) {
+			for _, fd := range fs {
+				if fd.index >= 0 && fd.index < len(runnerFailByFile) {
+					runnerFailByFile[fd.index] = append(runnerFailByFile[fd.index], ans)
+				}
+			}
+		}
 		var fallbackFailed bool
 		for n, ch := range chunks {
 			if n > 0 {
@@ -2030,12 +2048,12 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			}
 			var activeSlots []int
 			for i := range chains {
-				if !slotDone[i] && len(httpChains[i]) > 0 {
+				if len(slotSegs[i]) > 0 && !slotSegs[i][0].runner && !allCoveredBy(slotCovered[i], ch.files) {
 					activeSlots = append(activeSlots, i)
 				}
 			}
 			if len(activeSlots) == 0 {
-				break
+				continue
 			}
 			ch.hits = hitsIn(ruleFound, ch.files)
 			conversation := reviewConversationFor(earlier, sr.threads, ch.files)
@@ -2043,10 +2061,10 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			chunkChains := make([][]ChainModel, len(activeSlots))
 			chunkPrompts := make([]string, len(activeSlots))
 			for k, i := range activeSlots {
-				chunkChains[k] = httpChains[i]
+				chunkChains[k] = slotSegs[i][0].models
 				chunkPrompts[k] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
 			}
-			answers := s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chunkChains, chunkPrompts)
+			answers := s.reviewChunk(httpCtxBase, chunkChains, chunkPrompts)
 			reviewed := false
 			for k, a := range answers {
 				i := activeSlots[k]
@@ -2056,57 +2074,77 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				}
 				reviewed = true
 				recordAnswer(i, a)
-				markCovered(ch)
+				markCovered(i, ch)
 			}
 			if ctx.Err() != nil {
 				return res, ctx.Err()
 			}
-			// Any slot whose HTTP prefix failed on this chunk and has trailing
-			// CLI entries runs its runner entries once on all remaining files.
+			// Walk remaining fallback segments for any slot whose primary HTTP
+			// segment failed on this chunk.
 			for k, a := range answers {
 				i := activeSlots[k]
-				if a.err == nil || len(trailingRunners[i]) == 0 {
+				if a.err == nil || len(slotSegs[i]) <= 1 {
 					continue
 				}
-				trRunners, trRest := splitLeadingRunner(trailingRunners[i])
-				trOut := runRunnerChain(ctx, trRunners, remainingChunkFiles(files, chunks, n))
-				res.log = append(res.log, trOut.log...)
-				if trOut.err != nil {
-					return res, trOut.err
+				fbHTTPCtx := httpCtxBase
+				if k > 0 && answers[0].err == nil && answers[0].model != "" {
+					fbHTTPCtx = withGatewayExclude(httpCtxBase, []string{answers[0].model})
 				}
-				trAnswered := 0
-				for _, rc := range trOut.results {
-					if rc.ans.err == nil {
-						recordAnswer(i, rc.ans)
-						markCovered(rc.ch)
-						trAnswered++
-					} else {
-						answers = append(answers, rc.ans)
+				for segIdx := 1; segIdx < len(slotSegs[i]); segIdx++ {
+					if slotSegExhausted[i][segIdx] {
+						continue
 					}
-				}
-				if trAnswered > 0 {
-					reviewed = true
-					answered += trAnswered
-					runnerFailedChunks += trOut.failedChunks
-					slotDone[i] = true
-				} else if len(trRest) > 0 {
-					httpChains[i], trailingRunners[i] = splitLeadingHTTP(trRest)
-					if len(httpChains[i]) > 0 {
-						fbAns := s.reviewOnce(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), httpChains[i], chunkPrompts[k])
-						res.log = append(res.log, fbAns.log...)
-						if ctx.Err() != nil {
-							return res, ctx.Err()
+					seg := slotSegs[i][segIdx]
+					if seg.runner {
+						trOut := runRunnerChain(ctx, seg.models, uncoveredFiles(files, slotUncut[i]))
+						res.log = append(res.log, trOut.log...)
+						if trOut.err != nil {
+							return res, trOut.err
 						}
-						if fbAns.err == nil {
+						trAnswered := 0
+						for _, rc := range trOut.results {
+							if rc.ans.err == nil {
+								recordAnswer(i, rc.ans)
+								markCovered(i, rc.ch)
+								trAnswered++
+							} else {
+								answers = append(answers, rc.ans)
+								recordRunnerFileFail(rc.ch.files, rc.ans)
+							}
+						}
+						if trAnswered > 0 && trOut.failedChunks == 0 {
 							reviewed = true
-							recordAnswer(i, fbAns)
-							markCovered(ch)
-						} else {
-							answers = append(answers, fbAns)
+							answered += trAnswered
+							slotSegs[i] = nil
+							slotSegExhausted[i] = nil
+							break
 						}
+						// This runner segment already ran on all remaining
+						// files and failed completely or partially; skip it on
+						// later chunks without disturbing slotSegs[i][0] or
+						// later segments.
+						slotSegExhausted[i][segIdx] = true
+						if trAnswered > 0 {
+							answered += trAnswered
+							if allCoveredBy(slotCovered[i], ch.files) {
+								reviewed = true
+								break
+							}
+						}
+						continue
 					}
-				} else {
-					trailingRunners[i] = nil
+					fbAns := s.reviewOnce(fbHTTPCtx, seg.models, chunkPrompts[k])
+					res.log = append(res.log, fbAns.log...)
+					if ctx.Err() != nil {
+						return res, ctx.Err()
+					}
+					if fbAns.err == nil {
+						reviewed = true
+						recordAnswer(i, fbAns)
+						markCovered(i, ch)
+						break
+					}
+					answers = append(answers, fbAns)
 				}
 			}
 			if !reviewed && !fallbackFailed && (answered == 0 || !allCovered(ch.files)) {
@@ -2115,7 +2153,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					fbCtx := withRunnerFallback(ctx, ownerID)
 					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
 						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", cands[0].CLI, "model", cands[0].Model, "candidates", len(cands), "owner", ownerID)
-					fbOut := runRunnerChain(fbCtx, cands, remainingChunkFiles(files, chunks, n))
+					fbOut := runRunnerChain(fbCtx, cands, uncoveredFiles(files, uncut))
 					res.log = append(res.log, fbOut.log...)
 					if fbOut.err != nil {
 						return res, fbOut.err
@@ -2124,16 +2162,24 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					for _, rc := range fbOut.results {
 						if rc.ans.err == nil {
 							recordAnswer(0, rc.ans)
-							markCovered(rc.ch)
+							markCovered(0, rc.ch)
 							fbAnswered++
+						} else {
+							answers = append(answers, rc.ans)
+							recordRunnerFileFail(rc.ch.files, rc.ans)
 						}
 					}
-					if fbAnswered > 0 {
+					if fbAnswered > 0 && fbOut.failedChunks == 0 {
 						answered += fbAnswered
-						runnerFailedChunks += fbOut.failedChunks
 						break
 					}
 					fallbackFailed = true
+					if fbAnswered > 0 {
+						answered += fbAnswered
+						if allCovered(ch.files) {
+							reviewed = true
+						}
+					}
 				} else if draining {
 					s.log.InfoContext(ctx, "review provider chain failed; local confined runner is draining, deferring",
 						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "owner", ownerID)
@@ -2149,17 +2195,36 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				if answered > 0 && allCovered(ch.files) {
 					continue
 				}
-				if w := quotaWait(answers); w != nil {
+				chunkAnswers := answers
+				for _, fd := range ch.files {
+					if fd.index >= 0 && fd.index < len(runnerFailByFile) && len(runnerFailByFile[fd.index]) > 0 {
+						chunkAnswers = append(chunkAnswers, runnerFailByFile[fd.index]...)
+					}
+				}
+				if w := quotaWait(chunkAnswers); w != nil {
 					return res, w
 				}
-				if providersDown(answers) {
-					return res, &errProvidersDown{noBar: anyNoBar(answers)}
+				if providersDown(chunkAnswers) {
+					return res, &errProvidersDown{noBar: anyNoBar(chunkAnswers)}
 				}
-				httpFailedChunks++
+				unresolvedFailures = append(unresolvedFailures, failedReviewChunk{files: ch.files, answers: chunkAnswers})
 				continue
 			}
 			answered++
 		}
+	}
+	var uncoveredFailedChunks int
+	for _, fc := range unresolvedFailures {
+		if allCovered(fc.files) {
+			continue
+		}
+		if w := quotaWait(fc.answers); w != nil {
+			return res, w
+		}
+		if providersDown(fc.answers) {
+			return res, &errProvidersDown{noBar: anyNoBar(fc.answers)}
+		}
+		uncoveredFailedChunks++
 	}
 	if answered == 0 {
 		return res, errAllModelsFailed
@@ -2172,7 +2237,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 	}
 	if len(o.dropped) > 0 {
-		o.failedChunks = httpFailedChunks + runnerFailedChunks
+		o.failedChunks = uncoveredFailedChunks
 	}
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
 	// The rules' findings join the reviewers' as they are: neither is dropped or

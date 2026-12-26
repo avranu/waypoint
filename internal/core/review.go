@@ -670,13 +670,13 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 		fmt.Fprintf(&b, promptRules, untrusted(rules))
 	}
 	if focus != "" {
-		fmt.Fprintf(&b, promptFocus, excerpt(focus, 4000))
+		fmt.Fprintf(&b, promptFocus, focus)
 	}
 	if intent != "" {
-		fmt.Fprintf(&b, promptIntent, untrusted(excerpt(intent, 8000)))
+		fmt.Fprintf(&b, promptIntent, untrusted(intent))
 	}
 	if history != "" {
-		fmt.Fprintf(&b, promptHistory, excerpt(history, 12000))
+		fmt.Fprintf(&b, promptHistory, history)
 	}
 	b.WriteString(promptLimit)
 	b.WriteString(promptEvidence)
@@ -684,7 +684,7 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 		fmt.Fprintf(&b, promptConversation, untrusted(conversation), conversationRules)
 	}
 	if churn != "" {
-		fmt.Fprintf(&b, promptChurn, untrusted(excerpt(churn, 12000)))
+		fmt.Fprintf(&b, promptChurn, untrusted(churn))
 	}
 	if parts > 1 {
 		fmt.Fprintf(&b, promptPart, part, parts)
@@ -701,6 +701,20 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 	return b.String()
 }
 
+// truncateSectionBytes bounds a multi-line prompt section to maxBytes without
+// splitting UTF-8 characters or flattening newlines. When a newline-terminated
+// section is truncated, it preserves the trailing newline so closing tags like
+// </untrusted> stay on their own line (WP-2862).
+func truncateSectionBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if strings.HasSuffix(s, "\n") && maxBytes >= len("…\n") {
+		return kernel.TruncateBytes(s, maxBytes-1) + "\n"
+	}
+	return kernel.TruncateBytes(s, maxBytes)
+}
+
 // reviewPromptForRunner builds a PR review prompt for an agentic checkout-backed
 // runner (claude, opencode). Unlike reviewPrompt, it omits filesSection (the
 // runner already has the repository checked out at the PR head with native
@@ -711,27 +725,27 @@ func reviewPromptForRunner(pr *ForgePR, rules, focus, conversation, intent, hist
 	var b strings.Builder
 	fmt.Fprintf(&b, promptTitle, untrusted(kernel.TruncateBytes(oneLine(pr.Title), 600)))
 	if d := strings.TrimSpace(pr.Body); d != "" {
-		fmt.Fprintf(&b, promptBody, untrusted(kernel.TruncateBytes(d, 4000)))
+		fmt.Fprintf(&b, promptBody, untrusted(truncateSectionBytes(d, 4000)))
 	}
 	if rules != "" {
-		fmt.Fprintf(&b, promptRules, untrusted(kernel.TruncateBytes(rules, 6000)))
+		fmt.Fprintf(&b, promptRules, untrusted(truncateSectionBytes(rules, 6000)))
 	}
 	if focus != "" {
-		fmt.Fprintf(&b, promptFocus, kernel.TruncateBytes(focus, 4000))
+		fmt.Fprintf(&b, promptFocus, truncateSectionBytes(focus, 4000))
 	}
 	if intent != "" {
-		fmt.Fprintf(&b, promptIntent, untrusted(kernel.TruncateBytes(intent, 8000)))
+		fmt.Fprintf(&b, promptIntent, untrusted(truncateSectionBytes(intent, 8000)))
 	}
 	if history != "" {
-		fmt.Fprintf(&b, promptHistory, kernel.TruncateBytes(history, 12000))
+		fmt.Fprintf(&b, promptHistory, truncateSectionBytes(history, 12000))
 	}
 	b.WriteString(promptLimit)
 	b.WriteString(promptEvidence)
 	if conversation != "" {
-		fmt.Fprintf(&b, promptConversation, untrusted(kernel.TruncateBytes(conversation, 12000)), conversationRules)
+		fmt.Fprintf(&b, promptConversation, untrusted(truncateSectionBytes(conversation, 12000)), conversationRules)
 	}
 	if churn != "" {
-		fmt.Fprintf(&b, promptChurn, untrusted(kernel.TruncateBytes(churn, 12000)))
+		fmt.Fprintf(&b, promptChurn, untrusted(truncateSectionBytes(churn, 12000)))
 	}
 	if parts > 1 {
 		fmt.Fprintf(&b, promptPart, part, parts)

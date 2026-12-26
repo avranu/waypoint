@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,22 @@ import (
 	"testing"
 	"time"
 )
+
+type alternatingSeqLLM struct {
+	*scriptLLM
+	onComplete func(model string) (string, bool)
+}
+
+func (l *alternatingSeqLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
+	if l.onComplete != nil {
+		if reply, ok := l.onComplete(model); ok {
+			l.mu.Lock()
+			l.answers[model] = reply
+			l.mu.Unlock()
+		}
+	}
+	return l.scriptLLM.Complete(ctx, p, model, system, prompt, schema)
+}
 
 func botRunCoverage(t *testing.T, s *Service, runID int64) (dropped int, diffCut bool) {
 	t.Helper()
@@ -803,14 +820,487 @@ func TestRunnerPromptCapAndOversizedSingleFileFallback(t *testing.T) {
 		t.Fatalf("planRunnerReview produced ReviewDiff+Prompt rejected by checkRunnerInput (encoded=%d): %v", len(encCheck), err)
 	}
 
-	// Duplicate fd.path sections across chunks are tracked by section index so
-	// remainingChunkFiles never drops a second section with the same path.
+	// Duplicate fd.path sections are tracked by section index so uncoveredFiles
+	// never drops a second section with the same path.
 	dupFiles := []fileDiff{
 		{index: 0, path: "pkg/same.go", text: "diff --git a/pkg/same.go b/pkg/same.go\n@@ -1,1 +1,1 @@\n-a\n"},
 		{index: 1, path: "pkg/same.go", text: "diff --git a/pkg/same.go b/pkg/same.go\n@@ -1,1 +1,1 @@\n+b\n"},
 	}
-	rem := remainingChunkFiles(dupFiles, []reviewChunk{{files: []fileDiff{dupFiles[0]}}, {files: []fileDiff{dupFiles[1]}}}, 1)
+	rem := uncoveredFiles(dupFiles, []bool{true, false})
 	if len(rem) != 1 || rem[0].index != 1 {
-		t.Fatalf("remainingChunkFiles(dup) = %+v, want only index 1", rem)
+		t.Fatalf("uncoveredFiles(dup) = %+v, want only index 1", rem)
+	}
+}
+
+// WP-2862 (audit #6719.1): when a multi-chunk pre-FeatureReviewDiff runner
+// succeeds on chunk 0 and fails on chunk 1:
+//   - with an HTTP fallback ([claude, http]), Phase B invokes HTTP only on the
+//     uncovered files (without re-reviewing chunk 0) and finishes with 0 dropped.
+//   - without an HTTP fallback ([claude]), a provider-down failure on chunk 1
+//     defers/retries the run instead of posting a degraded review with dropped files.
+func TestReviewPRPartialMultiChunkRunnerFailure(t *testing.T) {
+	ae, _ := runnerChainEnv(t) // ae.box lacks FeatureReviewDiff -> multi-chunk runner plan
+	list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	if rule == nil {
+		t.Fatal("no review rule")
+	}
+
+	diff, headFiles := makeMultiFileDiff(12, 30_000)
+	ae.fg.mu.Lock()
+	for k, v := range headFiles {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{
+		"aaaa1111000": diff,
+		"bbbb2222000": diff,
+	}
+
+	// Subcase 1: [claude/sonnet, HTTP] -> chunk 0 succeeds on runner, chunk 1
+	// fails with rate_limit -> Phase B HTTP covers the remaining uncovered files.
+	r := rule.Rule
+	r.Actions[0].Models = []ChainModel{{CLI: "claude", Model: "sonnet"}, {ProviderID: ae.providerID(), Model: museModel}}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+	ae.llm.answers[museModel] = `{"findings":[]}`
+	ae.llm.calls = nil
+	ae.llm.prompts = nil
+
+	stop1 := make(chan struct{})
+	poller1Done := make(chan struct{})
+	go func() {
+		defer close(poller1Done)
+		jobN := 0
+		for {
+			select {
+			case <-stop1:
+				return
+			default:
+			}
+			w := ae.rpoll(ae.admin, ae.box)
+			if w != nil && w.Job != nil {
+				jobN++
+				if jobN == 1 {
+					ae.finish(w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+				} else {
+					ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+				}
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	ae.pullHook("opened", ForgePR{Number: 71, Title: "Partial runner + HTTP fallback", Author: "robin", HeadRef: "partial-fb", HeadSHA: "aaaa1111000", State: "open", HeadRepo: "me/app"})
+	runs := ae.drain()
+	close(stop1)
+	<-poller1Done
+
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("partial runner + HTTP runs = %+v, want done", runs)
+	}
+	if len(ae.llm.calls) == 0 || len(ae.llm.calls) >= 12 {
+		t.Fatalf("HTTP fallback calls = %d, want >0 (for uncovered chunks) and <12 (skipping chunk 0 files)", len(ae.llm.calls))
+	}
+	for _, p := range ae.llm.prompts {
+		if strings.Contains(p, "pkg/mod00/handler.go") {
+			t.Errorf("HTTP fallback re-sent pkg/mod00/handler.go already covered by runner chunk 0")
+		}
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("partial runner + HTTP coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+
+	// Subcase 2: [claude/sonnet] only (no HTTP fallback) -> chunk 0 succeeds,
+	// chunk 1 fails with 429 rate_limit -> run must defer/retry (errProvidersDown)
+	// rather than completing with dropped files.
+	r2 := rule.Rule
+	r2.Actions[0].Models = []ChainModel{{CLI: "claude", Model: "sonnet"}}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r2}); err != nil {
+		t.Fatal(err)
+	}
+
+	stop2 := make(chan struct{})
+	poller2Done := make(chan struct{})
+	go func() {
+		defer close(poller2Done)
+		jobN := 0
+		for {
+			select {
+			case <-stop2:
+				return
+			default:
+			}
+			w := ae.rpoll(ae.admin, ae.box)
+			if w != nil && w.Job != nil {
+				jobN++
+				if jobN == 1 {
+					ae.finish(w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+				} else {
+					ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+				}
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	ae.pullHook("opened", ForgePR{Number: 72, Title: "Partial runner no fallback", Author: "robin", HeadRef: "partial-nofb", HeadSHA: "bbbb2222000", State: "open", HeadRepo: "me/app"})
+	runs2 := ae.drain()
+	close(stop2)
+	<-poller2Done
+
+	if len(runs2) != 1 || runs2[0].Status == "done" {
+		t.Fatalf("partial runner without fallback runs = %+v, want retry/deferred/error (not done with dropped files)", runs2)
+	}
+	if reviews := ae.fg.reviewsOn(ae.f, "me/app", 72); len(reviews) != 0 {
+		t.Fatalf("partial runner without fallback posted degraded review: %v", reviews)
+	}
+}
+
+// WP-2862 (audit #6719.2): an alternating chain [HTTP1, Runner1, HTTP2, Runner2]
+// must walk all segments on a failed chunk (reaching Runner2 when HTTP1, Runner1,
+// and HTTP2 all fail) and must preserve HTTP1 as the primary segment for later
+// chunks after a single-chunk failure.
+func TestReviewPRAlternatingChainFailover(t *testing.T) {
+	ae, _ := runnerChainEnv(t)
+	list, _ := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	r := rule.Rule
+	r.Actions[0].Models = []ChainModel{
+		{ProviderID: ae.providerID(), Model: "http-one"},
+		{CLI: "claude", Model: "sonnet"},
+		{ProviderID: ae.providerID(), Model: "http-two"},
+		{CLI: "opencode"},
+	}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+
+	diff, headFiles := makeMultiFileDiff(2, 28_000)
+	ae.fg.mu.Lock()
+	for k, v := range headFiles {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{
+		"cccc3333000": diff,
+		"dddd4444000": diff,
+	}
+
+	// Subcase 1: HTTP1, Runner1 (claude), and HTTP2 all fail on chunk 0;
+	// Runner2 (opencode) must be invoked on chunk 0 and review the whole PR.
+	ae.llm.answers["http-one"] = "!429"
+	ae.llm.answers["http-two"] = "!429"
+	ae.llm.calls = nil
+
+	stop1 := make(chan struct{})
+	poller1Done := make(chan struct{})
+	var ocClaims int
+	var mu sync.Mutex
+	go func() {
+		defer close(poller1Done)
+		for {
+			select {
+			case <-stop1:
+				return
+			default:
+			}
+			if w := ae.rpoll(ae.admin, ae.box); w != nil && w.Job != nil {
+				in := agentJobOf(t, w.Job)
+				if in.CLI == "opencode" {
+					mu.Lock()
+					ocClaims++
+					mu.Unlock()
+					ae.finish(w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+				} else {
+					ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+				}
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	ae.pullHook("opened", ForgePR{Number: 81, Title: "Alternating reaches Runner2", Author: "robin", HeadRef: "alt-r2", HeadSHA: "cccc3333000", State: "open", HeadRepo: "me/app"})
+	runs := ae.drain()
+	close(stop1)
+	<-poller1Done
+
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("alternating Runner2 runs = %+v, want done", runs)
+	}
+	mu.Lock()
+	gotOC := ocClaims
+	mu.Unlock()
+	if gotOC != 1 {
+		t.Fatalf("Runner2 (opencode) claims = %d, want 1", gotOC)
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("alternating Runner2 coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+
+	// Subcase 2: on chunk 0, HTTP1 fails once and Runner1 fails, HTTP2 succeeds;
+	// on chunk 1, HTTP1 must still be tried first (not dropped after chunk 0).
+	var httpOneCalls int
+	origLLM := ae.s.LLM
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			if model == "http-one" {
+				httpOneCalls++
+				if httpOneCalls == 1 {
+					return "!429", true
+				}
+				return `{"findings":[]}`, true
+			}
+			if model == "http-two" {
+				return `{"findings":[]}`, true
+			}
+			return "!429", true
+		},
+	}
+	t.Cleanup(func() { ae.s.LLM = origLLM })
+
+	stop2 := make(chan struct{})
+	poller2Done := make(chan struct{})
+	var claudeClaims int
+	go func() {
+		defer close(poller2Done)
+		for {
+			select {
+			case <-stop2:
+				return
+			default:
+			}
+			if w := ae.rpoll(ae.admin, ae.box); w != nil && w.Job != nil {
+				mu.Lock()
+				claudeClaims++
+				mu.Unlock()
+				ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	ae.pullHook("opened", ForgePR{Number: 82, Title: "Alternating keeps HTTP1", Author: "robin", HeadRef: "alt-http1", HeadSHA: "dddd4444000", State: "open", HeadRepo: "me/app"})
+	runs2 := ae.drain()
+	close(stop2)
+	<-poller2Done
+
+	if len(runs2) != 1 || runs2[0].Status != "done" {
+		t.Fatalf("alternating HTTP1 recovery runs = %+v, want done", runs2)
+	}
+	if httpOneCalls != 2 {
+		t.Fatalf("HTTP1 calls = %d, want 2 (tried on chunk 0 and again on chunk 1)", httpOneCalls)
+	}
+	mu.Lock()
+	gotClaude := claudeClaims
+	mu.Unlock()
+	if gotClaude != 1 {
+		t.Fatalf("Runner1 (claude) claims = %d, want 1", gotClaude)
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs2[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("alternating HTTP1 recovery coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+}
+
+// WP-2862 (audit #6719.3): when an earlier HTTP chunk fails (leaving its files
+// uncovered) and a later chunk triggers localReviewFallback, the runner must
+// receive the uncovered files from the earlier failed chunk too.
+func TestReviewPRMidStreamFallbackIncludesEarlierUncoveredFailedChunk(t *testing.T) {
+	clearModelLists(t)
+	oldPoll := runnerPollEvery
+	runnerPollEvery = 5 * time.Millisecond
+	t.Cleanup(func() { runnerPollEvery = oldPoll })
+
+	pe := newPREnv(t, "forgejo")
+	var mu sync.Mutex
+	chatCalls := 0
+	var boxID int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "review", "free": true}}})
+		case "/v1/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k", "policy": map[string]any{"limits": map[string]any{"rpd": 20000}}, "usage": map[string]any{"day_requests": 100}})
+		default:
+			mu.Lock()
+			chatCalls++
+			n := chatCalls
+			mu.Unlock()
+			if n <= 2 {
+				// Chunk 0 (and its failedMidStream retry) fail with bad_output
+				// while no runner is online yet, leaving chunk 0 uncovered so
+				// reviewPR advances to chunk 1 with covered[0] == false.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model":   "review-model",
+					"choices": []map[string]any{{"message": map[string]any{"content": "not valid json"}}},
+				})
+				return
+			}
+			// Register an online runner before chunk 1 fails with 503 so
+			// localReviewFallback activates mid-stream on chunk 1.
+			mu.Lock()
+			if boxID == 0 {
+				if box, rerr := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
+					Name:     "uncovered-box",
+					CLIs:     []RunnerCLI{{Name: "opencode"}},
+					Features: []string{FeatureConfine, FeatureReviewDiff},
+				}); rerr == nil {
+					boxID = box.ID
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar","type":"api_error","code":"no_model_at_bar"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pe.s.gatewayID(pe.ctx), "review", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	diff, headFiles := makeMultiFileDiff(2, 28_000)
+	pe.fg.mu.Lock()
+	for k, v := range headFiles {
+		pe.fg.files[k] = v
+	}
+	pe.fg.mu.Unlock()
+	pe.diffs = map[string]string{"eeee5555000": diff}
+
+	stop := make(chan struct{})
+	claimsCh := make(chan []*RunnerClaim, 1)
+	go func() {
+		var claims []*RunnerClaim
+		defer func() { claimsCh <- claims }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			mu.Lock()
+			bid := boxID
+			mu.Unlock()
+			if bid == 0 {
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+			zero := 0.0
+			w, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{Runner: bid, Wait: &zero})
+			if err == nil && w != nil && w.Job != nil {
+				claims = append(claims, w.Job)
+				resJSON, _ := json.Marshal(map[string]any{"structured": map[string]any{"findings": []any{}}})
+				_, _ = pe.s.FinishRunnerJob(pe.ctx, pe.admin, w.Job.ID, RunnerFinish{State: "done", Result: resJSON})
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	pe.pullHook("opened", ForgePR{
+		Number:   83,
+		Title:    "Uncovered chunk 0 recovery",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "uncovered-ch0",
+		HeadRepo: "me/app",
+		HeadSHA:  "eeee5555000",
+		State:    "open",
+	})
+	runs := pe.drain()
+	close(stop)
+	claims := <-claimsCh
+
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("runs = %+v, want done", runs)
+	}
+	mu.Lock()
+	gotChatCalls := chatCalls
+	mu.Unlock()
+	if gotChatCalls < 3 {
+		t.Fatalf("chatCalls = %d, want >= 3 (chunk 0 failed + chunk 1 triggered failover)", gotChatCalls)
+	}
+	if len(claims) != 1 {
+		t.Fatalf("claims = %d, want 1 unified fallback job", len(claims))
+	}
+	var aj AgentJob
+	if err := json.Unmarshal(claims[0].Input, &aj); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		want := fmt.Sprintf("pkg/mod%02d/handler.go", i)
+		if !strings.Contains(aj.Prompt, want) {
+			t.Errorf("fallback runner prompt omitted uncovered file %s", want)
+		}
+	}
+	if dropped, diffCut := botRunCoverage(t, pe.s, runs[0].ID); dropped != 0 || diffCut {
+		t.Fatalf("coverage = dropped:%d cut:%v, want 0 and false", dropped, diffCut)
+	}
+}
+
+// WP-2862 (audit #6719.4): reviewPrompt must preserve newlines and bullet lists
+// in focus, intent, history, and churn for HTTP reviewers (not flatten them via
+// excerpt()), and reviewPromptForRunner must preserve newlines while keeping
+// closing </untrusted> tags on their own line even when truncated.
+func TestReviewPromptPreservesMultilineSections(t *testing.T) {
+	pr := &ForgePR{Title: "Multiline test", Body: "Line 1\nLine 2"}
+	focus := "- Check auth\n- Check error paths"
+	intent := "Task WP-1:\n- item A\n- item B\n"
+	history := "- internal/core/pulls.go: hotspot\n- internal/core/review.go: co-changes\n"
+	churn := "Round 1:\n- finding A\nRound 2:\n- finding B\n"
+	ch := reviewChunk{text: "+ 1| ok\n"}
+
+	httpPrompt := reviewPrompt(pr, "", focus, "", intent, history, churn, ch, 1, 1, strategyDiff, nil, 0)
+	for name, want := range map[string]string{
+		"focus":   focus,
+		"intent":  intent + "</untrusted>\n",
+		"history": history,
+		"churn":   churn + "</untrusted>\n",
+	} {
+		if !strings.Contains(httpPrompt, want) {
+			t.Errorf("reviewPrompt flattened or corrupted %s; missing %q", name, want)
+		}
+	}
+
+	runnerPrompt := reviewPromptForRunner(pr, "", focus, "", intent, history, churn, "", ch, 1, 1)
+	for name, want := range map[string]string{
+		"focus":   focus,
+		"intent":  intent + "</untrusted>\n",
+		"history": history,
+		"churn":   churn + "</untrusted>\n",
+	} {
+		if !strings.Contains(runnerPrompt, want) {
+			t.Errorf("reviewPromptForRunner flattened or corrupted %s; missing %q", name, want)
+		}
+	}
+
+	longIntent := strings.Repeat("- bullet line\n", 1000)
+	truncPrompt := reviewPromptForRunner(pr, "", "", "", longIntent, "", "", "", ch, 1, 1)
+	if !strings.Contains(truncPrompt, "…\n</untrusted>\n") {
+		t.Errorf("truncated runner intent did not keep </untrusted> on its own line")
 	}
 }

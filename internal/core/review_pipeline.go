@@ -584,44 +584,37 @@ func extraChain(v any) []ChainModel {
 	})
 }
 
-// splitLeadingRunner splits chain into its leading runner CLI entries and the
-// remaining entries (WP-2862).
-func splitLeadingRunner(chain []ChainModel) (runners, rest []ChainModel) {
-	i := 0
-	for i < len(chain) && chain[i].CLI != "" {
-		i++
-	}
-	return chain[:i], chain[i:]
+// chainSegment is a maximal contiguous run of either agentic runner CLI
+// entries (runner == true) or HTTP/provider entries (runner == false) within
+// a reviewer slot's fallback chain (WP-2862).
+type chainSegment struct {
+	runner bool
+	models []ChainModel
 }
 
-// splitLeadingHTTP splits chain into its leading non-CLI (HTTP/provider)
-// entries and the remaining entries starting at the first CLI entry (WP-2862).
-func splitLeadingHTTP(chain []ChainModel) (httpEntries, rest []ChainModel) {
-	i := 0
-	for i < len(chain) && chain[i].CLI == "" {
-		i++
-	}
-	return chain[:i], chain[i:]
-}
-
-// remainingChunkFiles returns the uncut original fileDiff entries in files
-// that were not part of chunks[:fromChunk] (including chunks[fromChunk:] and
-// any tail files chunkDiff dropped past reviewMaxChunks) (WP-2862).
-func remainingChunkFiles(files []fileDiff, chunks []reviewChunk, fromChunk int) []fileDiff {
-	if fromChunk <= 0 {
-		return files
-	}
-	done := make([]bool, len(files))
-	for _, ch := range chunks[:min(fromChunk, len(chunks))] {
-		for _, fd := range ch.files {
-			if !fd.diffCut && fd.index >= 0 && fd.index < len(files) {
-				done[fd.index] = true
-			}
+// splitChainSegments partitions chain into alternating runner and HTTP
+// segments while preserving exact fallback order (WP-2862).
+func splitChainSegments(chain []ChainModel) []chainSegment {
+	var segs []chainSegment
+	for _, cm := range chain {
+		isRunner := cm.CLI != ""
+		if len(segs) == 0 || segs[len(segs)-1].runner != isRunner {
+			segs = append(segs, chainSegment{runner: isRunner, models: []ChainModel{cm}})
+		} else {
+			segs[len(segs)-1].models = append(segs[len(segs)-1].models, cm)
 		}
 	}
+	return segs
+}
+
+// uncoveredFiles returns the entries in files whose index is not marked true
+// in done (WP-2862). Callers pass an uncut-coverage bitmap so failed earlier
+// chunks, truncated files, and tail files past reviewMaxChunks are all
+// included when failing over to an agentic runner.
+func uncoveredFiles(files []fileDiff, done []bool) []fileDiff {
 	out := make([]fileDiff, 0, len(files))
-	for i, fd := range files {
-		if !done[i] {
+	for _, fd := range files {
+		if fd.index < 0 || fd.index >= len(done) || !done[fd.index] {
 			out = append(out, fd)
 		}
 	}
