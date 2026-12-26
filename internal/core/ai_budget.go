@@ -240,6 +240,15 @@ func (s *Service) resetModelUnavailable(pid int64, model string) {
 	delete(b.unavailCount, modelKey{pid: pid, model: model})
 }
 
+// modelUnavailableStreak returns the consecutive outage/unavailable cooldown
+// streak recorded for (pid, model), 0 when healthy.
+func (s *Service) modelUnavailableStreak(pid int64, model string) int {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.unavailCount[modelKey{pid: pid, model: model}]
+}
+
 // noteWait parks what err says to wait for: the gateway's key when it is its
 // daily-limit 429, a request for names when it carries a Retry-After the
 // HTTP client didn't wait out. It returns the wait that follows from it,

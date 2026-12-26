@@ -1033,7 +1033,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return "", "", ctx.Err()
 		}
 		if err != nil {
-			if fbAns, fbModel, fbErr := s.decideAgainChatFallback(ctx, stateText, d.audit, findings, earlier); fbErr == nil {
+			if fbAns, fbModel, fbErr := s.decideAgainChatFallback(ctx, stateText, d.audit, findings, earlier, err); fbErr == nil {
 				ans, model, err = fbAns, fbModel, nil
 			}
 		}
@@ -1488,33 +1488,64 @@ var againChatFallbackSchema = map[string]any{
 // than trusting a single unsampled chat reply (Audit #2864.7).
 const chatFallbackSamples = 2
 
-// decideAgainChatFallback runs synchronous multi-sample scoring against a
-// non-OpenLLMs chat provider when OpenLLMs is parked/unavailable (WP-2122).
+// decideAgainChatFallback runs synchronous multi-sample scoring against chat
+// providers when /v1/systemone (jev-latest) fails or is cooled down (WP-2122,
+// WP-2889). Non-gateway providers are preferred first; when the gateway's key
+// itself is NOT quota-parked (only jev-latest failed or cooled down), fast
+// decision-capable gateway routes (extract/judge, extract/safety) are appended
+// so OpenLLMs-only installs still score review_again instead of failing 100%.
 // It never downgrades critical/high findings below their reviewer label,
 // never suppresses current-round mark-check disputes (f.audit != roundAuditID,
 // Audit #2864.3), and only accepts repeat suppression against verified
 // rejections or already-filed issues when samples agree (Audit #2864.7).
-func (s *Service) decideAgainChatFallback(ctx context.Context, state string, roundAuditID int64, findings, earlier []againFinding) (map[string]jevAnswer, string, error) {
+func (s *Service) decideAgainChatFallback(ctx context.Context, state string, roundAuditID int64, findings, earlier []againFinding, decideErr error) (map[string]jevAnswer, string, error) {
 	if s.LLM == nil || len(findings) == 0 {
 		return nil, "", errNoDecider
 	}
 	gwID := s.gatewayWith(ctx, GatewayDecide)
 	var chain []ChainModel
 	seen := map[ChainModel]bool{}
+	add := func(cm ChainModel) {
+		if cm.ProviderID == 0 || cm.CLI != "" || cm.Model == "" || cm.Model == jevModel || seen[cm] {
+			return
+		}
+		if s.aiWait(ctx, cm.ProviderID, cm.Model) != nil {
+			return
+		}
+		seen[cm] = true
+		chain = append(chain, cm)
+	}
 	for _, task := range []string{"review", "triage"} {
 		list, err := s.taskChain(ctx, task)
 		if err != nil {
 			continue
 		}
 		for _, cm := range list {
-			if cm.ProviderID == 0 || cm.ProviderID == gwID || cm.Model == "" || seen[cm] {
+			if cm.ProviderID == gwID {
 				continue
 			}
-			if s.aiWait(ctx, cm.ProviderID, cm.Model) != nil {
-				continue
+			add(cm)
+		}
+	}
+	var waitErr *aiWaitError
+	quotaParked := errors.As(decideErr, &waitErr) && waitErr.why != "busy"
+	if !quotaParked && gwID != 0 && s.gatewayParked(ctx, gwID) == nil {
+		if routeGW := s.gatewayWith(ctx, GatewayRoutes); routeGW != 0 {
+			add(ChainModel{ProviderID: routeGW, Model: gatewayJudgePurpose})
+			add(ChainModel{ProviderID: routeGW, Model: gatewaySafetyPurpose})
+		} else {
+			for _, task := range []string{"task_safety", "triage", "review"} {
+				list, err := s.taskChain(ctx, task)
+				if err != nil {
+					continue
+				}
+				for _, cm := range list {
+					if cm.ProviderID != gwID {
+						continue
+					}
+					add(cm)
+				}
 			}
-			seen[cm] = true
-			chain = append(chain, cm)
 		}
 	}
 	if len(chain) == 0 {
@@ -1538,8 +1569,8 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, rou
 	var used ChainModel
 	for sample := 0; sample < chatFallbackSamples; sample++ {
 		var out fbReply
-		cctx, cancel := context.WithTimeout(aiContext(ctx, "review_again_fallback"), jevTimeout)
-		u, _, err := s.runChain(cctx, chain, againChatFallbackSystem, state, againChatFallbackSchema, &out, jevTimeout)
+		cctx, cancel := context.WithTimeout(withGatewayRouting(aiContext(ctx, "review_again_fallback"), &gatewayRouting{prefix: "wp-review-again", paid: "never"}), decisionChatTimeout)
+		u, _, err := s.runDecisionChatChain(cctx, chain, againChatFallbackSystem, state, againChatFallbackSchema, &out, decisionChatTimeout)
 		cancel()
 		if err != nil {
 			return nil, "", err

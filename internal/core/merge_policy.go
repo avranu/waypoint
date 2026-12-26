@@ -644,6 +644,20 @@ func (s *Service) settleWaitsFor(ctx context.Context, pr *PullRequest, pol Merge
 				reasons = append(reasons, fmt.Sprintf("waiting for %s on %s until %s", joinAnd(missing), short(pr.HeadSHA), s.clock(deadline)))
 				until(deadline)
 			}
+		} else if forWhom == settleForMerge {
+			// External reviewers time out after ReviewWaitMinutes, and babysit
+			// rounds release past ReviewWaitMinutes so CI/conflict fixes aren't
+			// blocked (WP-2841), but an armed merge must not silently lose
+			// Waypoint's own review hold while a review bot_run for this head
+			// is still queued, retrying, or running (WP-2889).
+			activeReasons, activeWake, err := s.activeWaypointReviewWaits(ctx, pr, now)
+			if err != nil {
+				return nil, nil, err
+			}
+			reasons = append(reasons, activeReasons...)
+			if activeWake != nil {
+				until(*activeWake)
+			}
 		}
 	}
 	if pol.QuietMinutes > 0 {
@@ -688,6 +702,80 @@ func joinAnd(names []string) string {
 func (s *Service) reviewersMissing(ctx context.Context, pr *PullRequest, pol MergePolicy, checks []PRCheck, since time.Time) ([]string, error) {
 	_, missing, err := s.reviewerReports(ctx, pr, pol, checks, since)
 	return missing, err
+}
+
+// activeWaypointReviewWaits holds merge readiness past ReviewWaitMinutes when
+// Waypoint's own review automation still has an active (queued, retrying, or
+// running) bot_run for pr.HeadSHA and no completed review for that rule on this
+// head (WP-2889). Runs parked on daily quota reset, orphaned running runs past
+// botRunTimeout, and runs older than botBusyWaitMax do not hold indefinitely.
+func (s *Service) activeWaypointReviewWaits(ctx context.Context, pr *PullRequest, now time.Time) ([]string, *time.Time, error) {
+	rules, err := s.reviewRulesFor(ctx, pr)
+	if err != nil || len(rules) == 0 {
+		return nil, nil, err
+	}
+	minCreated := now.Add(-botBusyWaitMax).UnixMilli()
+	minStarted := now.Add(-botRunTimeout).UnixMilli()
+	var reasons []string
+	var wake *time.Time
+	until := func(t time.Time) {
+		if wake == nil || t.Before(*wake) {
+			wake = &t
+		}
+	}
+	for _, a := range rules {
+		var completed int
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ? AND automation_id = ? AND kind = 'review' AND head_sha = ?
+			AND status NOT IN ('queued','running','failed') AND NOT (status = 'cancelled' AND summary LIKE ?)`,
+			pr.ID, a.ID, pr.HeadSHA, supersededBotRunPrefix+"%").Scan(&completed); err != nil {
+			return nil, nil, err
+		}
+		if completed > 0 {
+			continue
+		}
+		var status, errText string
+		var attempts int
+		var createdAt, notBefore int64
+		var startedAt sql.NullInt64
+		err := s.db.R.QueryRowContext(ctx, `SELECT status, attempts, error, created_at, not_before, started_at
+			FROM bot_runs
+			WHERE pr_id = ? AND automation_id = ? AND kind = 'review' AND head_sha = ? AND status IN ('queued','running')
+			ORDER BY id DESC LIMIT 1`, pr.ID, a.ID, pr.HeadSHA).Scan(&status, &attempts, &errText, &createdAt, &notBefore, &startedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if strings.Contains(errText, dailyLimitWaitText) {
+			continue
+		}
+		if createdAt <= minCreated {
+			continue
+		}
+		if status == "running" && startedAt.Valid && startedAt.Int64 <= minStarted {
+			continue
+		}
+		stateWord := status
+		if status == "queued" && (attempts > 0 || errText != "") {
+			stateWord = "retrying"
+		}
+		reasons = append(reasons, fmt.Sprintf("waiting for Waypoint's “%s” on %s (review %s)", a.Name, short(pr.HeadSHA), stateWord))
+		maxHold := msTime(createdAt).Add(botBusyWaitMax)
+		nextCheck := now.Add(gateRecheck)
+		if status == "queued" && notBefore > now.UnixMilli() {
+			nextCheck = msTime(notBefore)
+		} else if status == "running" && startedAt.Valid {
+			if runEnd := msTime(startedAt.Int64).Add(botRunTimeout); runEnd.Before(nextCheck) {
+				nextCheck = runEnd
+			}
+		}
+		if maxHold.Before(nextCheck) {
+			nextCheck = maxHold
+		}
+		until(nextCheck)
+	}
+	return reasons, wake, nil
 }
 
 // reviewerReports is reviewersMissing that also counts the reviewers
