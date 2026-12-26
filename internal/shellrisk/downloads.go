@@ -10,9 +10,11 @@
 package shellrisk
 
 import (
+	"net/netip"
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -39,8 +41,13 @@ var (
 	envAssignRE = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*=`)
 	hexDigestRE = lazyre.New(`(?i)\b[0-9a-f]{40,128}\b`)
 	// echoDigestLineRE extracts "<hex> [ *]<filename>" pairs from strings
-	// fed to `sha256sum -c -` / `shasum -a 256 -c -`.
+	// fed to `sha256sum -c -` / `shasum -a 256 -c -` / `<<< "..."`.
 	echoDigestLineRE = lazyre.New(`(?i)\b[0-9a-f]{40,128}\s+\*?([^\s"'` + "`" + `;|&]+)`)
+	// aria2cChecksumRE matches a pinned cryptographic digest accepted by aria2c
+	// (`--checksum=sha-1=<40-hex>`, `sha-256=<64-hex>`, `sha-384=<96-hex>`,
+	// `sha-512=<128-hex>`). Rejects variables (`$HASH`), weak hashes, and bogus
+	// placeholder values.
+	aria2cChecksumRE = lazyre.New(`(?i)^(?:sha-1=[0-9a-f]{40}|sha-256=[0-9a-f]{64}|sha-384=[0-9a-f]{96}|sha-512=[0-9a-f]{128})$`)
 )
 
 // archiveBinaryExts lists file extensions for archives, compressed bundles,
@@ -67,12 +74,6 @@ var archiveExtractors = map[string]bool{
 	"cpio": true, "dpkg": true, "rpm": true,
 }
 
-var shellInterpreters = map[string]bool{
-	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true,
-	"ash": true, "csh": true, "tcsh": true, "fish": true,
-	"python": true, "python3": true, "perl": true, "ruby": true, "node": true,
-}
-
 var hashProgs = map[string]bool{
 	"sha256sum": true, "sha512sum": true, "sha384sum": true,
 	"sha1sum": true, "shasum": true, "b2sum": true,
@@ -90,12 +91,17 @@ const (
 	tokRedir
 	tokPipe
 	tokStmtSep
+	tokSubshell
 )
 
 type token struct {
 	kind   tokKind
 	val    string
 	quoted bool
+	// substs holds inner shell commands extracted from unquoted or
+	// double-quoted $(...), <(...), >(...), and `...` substitutions inside
+	// this token (never from single-quoted strings).
+	substs []string
 }
 
 type stage struct {
@@ -119,121 +125,43 @@ type downloadRecord struct {
 
 type verifyRecord struct {
 	stmtIdx int
-	// targets names the specific files verified (e.g. from `echo "<hex> f" | sha256sum -c -`
-	// or `gpg --verify f.sig f`). Empty means a manifest check (e.g. `sha256sum -c SHA256SUMS`)
-	// that covers downloads occurring strictly earlier in the same script.
+	// targets names the specific files verified (e.g. from `echo "<hex> f" | sha256sum -c -`,
+	// `sha256sum -c <<< "<hex> f"`, `gpg --verify f.sig f`, `minisign -V -m f`).
+	// Empty targets NEVER acts as a wildcard; manifest checks must set manifestPath.
 	targets []string
+	// manifestPaths is non-empty ONLY for an explicit local manifest check
+	// (`sha256sum -c FILE...`, `sha256sum -c < FILE`, `cat FILE... | sha256sum -c -`).
+	// A manifest check is rejected if ANY path in manifestPaths is invalid,
+	// downloaded unverified, or written by a non-pinned command earlier in the
+	// script, and it can never verify any of manifestPaths themselves.
+	manifestPaths []string
+	// keyFiles records public-key / keyring paths passed to a signature verifier
+	// so a verifier using an unverified key downloaded in the same script cannot
+	// self-verify.
+	keyFiles []string
+}
+
+type writtenFile struct {
+	stmtIdx       int
+	path          string
+	appendWrite   bool
+	pinnedTargets []string
+}
+
+type scriptResult struct {
+	findings      []Finding
+	downloads     []downloadRecord
+	verifications []verifyRecord
+	written       []writtenFile
 }
 
 // InspectDownloads analyzes raw shell text (a single command, chained pipeline,
 // or multi-line shell/Dockerfile/CI snippet) and returns every detected
 // remote-download hazard.
 func InspectDownloads(raw string) []Finding {
-	return inspectDepth(raw, 0)
-}
-
-func inspectDepth(raw string, depth int) []Finding {
-	if strings.TrimSpace(raw) == "" || depth > maxSubshellDepth {
-		return nil
-	}
-	pipelines := parsePipelines(raw)
-	if len(pipelines) == 0 {
-		return nil
-	}
-
-	var out []Finding
-	var downloads []downloadRecord
-	var verifications []verifyRecord
-
-	for stmtIdx, pl := range pipelines {
-		// Detect explicit verification statements (checksum -c, gpg --verify,
-		// cosign verify, minisign -V, openssl dgst -verify, or same-statement
-		// hash comparison against a 40-128 hex digest).
-		if vr, ok := detectVerification(stmtIdx, pl); ok {
-			verifications = append(verifications, vr)
-		}
-
-		for i, st := range pl.stages {
-			args, redirs := splitArgsAndRedirs(st.tokens)
-			args = unwrapCommand(args)
-			if len(args) == 0 {
-				continue
-			}
-			prog := strings.ToLower(path.Base(args[0]))
-
-			// Unwrap `sh -c '...'` / `bash -c '...'` subshell strings.
-			if isPosixShell(prog) {
-				if sub := extractShellCScript(args[1:]); sub != "" {
-					out = append(out, inspectDepth(sub, depth+1)...)
-				}
-				continue
-			}
-
-			downstream := pl.stages[i+1:]
-			switch prog {
-			case "curl":
-				res := inspectCurl(args[1:], redirs, downstream)
-				if res.insecure {
-					out = append(out, Finding{Kind: KindTLSBypass, Hosts: res.hosts, Quote: st.raw})
-				}
-				if res.pipesShell && res.hasAnyURL {
-					out = append(out, Finding{Kind: KindPipeToShell, Hosts: res.hosts, Quote: pl.raw})
-					continue
-				}
-				if len(res.urls) > 0 && (res.writesDisk || res.pipedExtract) {
-					downloads = append(downloads, downloadRecord{
-						stmtIdx:   stmtIdx,
-						hosts:     res.hosts,
-						targets:   downloadTargets(res),
-						isArchive: res.pipedExtract || anyArchiveOrBinary(res.urls, allOutputPaths(res)),
-						quote:     st.raw,
-					})
-				}
-			case "wget":
-				res := inspectWget(args[1:], redirs, downstream)
-				if res.insecure {
-					out = append(out, Finding{Kind: KindTLSBypass, Hosts: res.hosts, Quote: st.raw})
-				}
-				if res.pipesShell && res.hasAnyURL {
-					out = append(out, Finding{Kind: KindPipeToShell, Hosts: res.hosts, Quote: pl.raw})
-					continue
-				}
-				if len(res.urls) > 0 && (res.writesDisk || res.pipedExtract) {
-					downloads = append(downloads, downloadRecord{
-						stmtIdx:   stmtIdx,
-						hosts:     res.hosts,
-						targets:   downloadTargets(res),
-						isArchive: res.pipedExtract || anyArchiveOrBinary(res.urls, allOutputPaths(res)),
-						quote:     st.raw,
-					})
-				}
-			case "aria2c", "fetch", "iwr", "invoke-webrequest":
-				res := inspectGenericDownloader(prog, args[1:], redirs, downstream)
-				if res.insecure {
-					out = append(out, Finding{Kind: KindTLSBypass, Hosts: res.hosts, Quote: st.raw})
-				}
-				if res.pipesShell && res.hasAnyURL {
-					out = append(out, Finding{Kind: KindPipeToShell, Hosts: res.hosts, Quote: pl.raw})
-					continue
-				}
-				if len(res.urls) > 0 && (res.writesDisk || res.pipedExtract) {
-					downloads = append(downloads, downloadRecord{
-						stmtIdx:      stmtIdx,
-						hosts:        res.hosts,
-						targets:      downloadTargets(res),
-						isArchive:    res.pipedExtract || anyArchiveOrBinary(res.urls, res.outPaths),
-						selfVerified: res.selfVerified,
-						quote:        st.raw,
-					})
-				}
-			}
-		}
-	}
-
-	for _, d := range downloads {
-		if d.selfVerified || isDownloadVerified(d, verifications) {
-			continue
-		}
+	res := inspectScript(raw, 0, nil, nil)
+	out := res.findings
+	for _, d := range res.downloads {
 		kind := KindUnverifiedFile
 		if d.isArchive {
 			kind = KindUnverifiedArchive
@@ -243,47 +171,448 @@ func inspectDepth(raw string, depth int) []Finding {
 	return out
 }
 
-func isDownloadVerified(d downloadRecord, verifications []verifyRecord) bool {
-	if len(d.targets) == 0 {
-		for _, v := range verifications {
-			if len(v.targets) == 0 && v.stmtIdx > d.stmtIdx {
-				return true
-			}
-		}
-		return false
+func inspectScript(raw string, depth int, outerRedirs []redir, outerDownstream []stage) scriptResult {
+	if strings.TrimSpace(raw) == "" || depth > maxSubshellDepth {
+		return scriptResult{}
 	}
-	// Every target written by d must be covered by a verification step that
-	// runs strictly AFTER d (never in the same concurrent pipeline).
-	for _, dt := range d.targets {
-		covered := false
-		for _, v := range verifications {
-			if v.stmtIdx <= d.stmtIdx {
+	pipelines := parsePipelines(raw)
+	if len(pipelines) == 0 {
+		return scriptResult{}
+	}
+
+	var out []Finding
+	var downloads []downloadRecord
+	var verifications []verifyRecord
+	var written []writtenFile
+
+	for stmtIdx, pl := range pipelines {
+		// Record any files written by redirections, tee, or dd in this pipeline
+		// so self-generated manifests (`sha256sum evil.zip > sums && sha256sum -c sums`)
+		// cannot clear unverified downloads.
+		written = append(written, collectWrittenFiles(stmtIdx, pl)...)
+
+		// Detect explicit verification statements (checksum -c, gpg --verify,
+		// gpgv, cosign verify, minisign -V, openssl dgst -verify, or
+		// same-statement hash comparisons against a 40-128 hex digest).
+		verifications = append(verifications, detectVerifications(stmtIdx, pl)...)
+
+		for i, st := range pl.stages {
+			// Inspect any command/process substitutions (`$(...)`, `<(...)`,
+			// `>(...)`, `` `...` ``) in every token BEFORE unwrapCommand strips
+			// variable assignments like `X=$(curl ...)`.
+			for _, tok := range st.tokens {
+				for _, sub := range tok.substs {
+					subRes := inspectScript(sub, depth+1, nil, nil)
+					out = append(out, subRes.findings...)
+					for _, d := range subRes.downloads {
+						d.stmtIdx = stmtIdx
+						downloads = append(downloads, d)
+					}
+					for _, w := range subRes.written {
+						w.stmtIdx = stmtIdx
+						written = append(written, w)
+					}
+				}
+			}
+
+			args, redirs := splitArgsAndRedirs(st.tokens)
+			subBody := extractSubshellToken(st.tokens)
+
+			// Compute effective redirections and downstream stages, propagating
+			// outer redirs/downstream from an enclosing `sh -c`, `(...)`, or `{ ...; }`.
+			effRedirs, effDownstream := effectiveOuterIO(pl.stages, i, redirs, outerRedirs, outerDownstream)
+
+			// Unwrap `(...)` or `{ ...; }` subshell/group blocks.
+			if subBody != "" {
+				subRes := inspectScript(subBody, depth+1, effRedirs, effDownstream)
+				out = append(out, subRes.findings...)
+				for _, d := range subRes.downloads {
+					d.stmtIdx = stmtIdx
+					downloads = append(downloads, d)
+				}
+				for _, w := range subRes.written {
+					w.stmtIdx = stmtIdx
+					written = append(written, w)
+				}
+				if len(pl.stages) == 1 {
+					for _, v := range subRes.verifications {
+						v.stmtIdx = stmtIdx
+						verifications = append(verifications, v)
+					}
+				}
 				continue
 			}
-			if len(v.targets) == 0 {
-				covered = true
-				break
+
+			args = unwrapCommand(args)
+			if len(args) == 0 {
+				continue
 			}
-			for _, vt := range v.targets {
+			prog := strings.ToLower(path.Base(args[0]))
+
+			// Unwrap `sh -c '...'` / `bash -c '...'` subshell strings, preserving
+			// outer redirections and downstream pipe stages.
+			if isPosixShell(prog) {
+				if sub := extractShellCScript(args[1:]); sub != "" {
+					subRes := inspectScript(sub, depth+1, effRedirs, effDownstream)
+					out = append(out, subRes.findings...)
+					for _, d := range subRes.downloads {
+						d.stmtIdx = stmtIdx
+						downloads = append(downloads, d)
+					}
+					for _, w := range subRes.written {
+						w.stmtIdx = stmtIdx
+						written = append(written, w)
+					}
+					if len(pl.stages) == 1 {
+						for _, v := range subRes.verifications {
+							v.stmtIdx = stmtIdx
+							verifications = append(verifications, v)
+						}
+					}
+				}
+				continue
+			}
+
+			switch prog {
+			case "curl":
+				res := inspectCurl(args[1:], effRedirs, effDownstream)
+				if hosts, ok := curlInsecureHosts(res); ok {
+					out = append(out, Finding{Kind: KindTLSBypass, Hosts: hosts, Quote: st.raw})
+				}
+				if res.pipesShell && len(res.urls) > 0 {
+					out = append(out, Finding{Kind: KindPipeToShell, Hosts: res.hosts, Quote: pl.raw})
+					continue
+				}
+				if res.pipedExtract && len(res.urls) > 0 {
+					// Piped archive extraction executes immediately on unverified
+					// remote bytes and cannot be retroactively cleared by a later
+					// checksum statement.
+					out = append(out, Finding{Kind: KindUnverifiedArchive, Hosts: res.hosts, Quote: pl.raw})
+					continue
+				}
+				if targets, hosts, isArch, ok := curlDiskDownload(res); ok {
+					downloads = append(downloads, downloadRecord{
+						stmtIdx:   stmtIdx,
+						hosts:     hosts,
+						targets:   targets,
+						isArchive: isArch,
+						quote:     st.raw,
+					})
+				}
+			case "wget":
+				res := inspectWget(args[1:], effRedirs, effDownstream)
+				if res.insecure && len(res.urls) > 0 {
+					out = append(out, Finding{Kind: KindTLSBypass, Hosts: res.hosts, Quote: st.raw})
+				}
+				if res.pipesShell && len(res.urls) > 0 {
+					out = append(out, Finding{Kind: KindPipeToShell, Hosts: res.hosts, Quote: pl.raw})
+					continue
+				}
+				if res.pipedExtract && len(res.urls) > 0 {
+					out = append(out, Finding{Kind: KindUnverifiedArchive, Hosts: res.hosts, Quote: pl.raw})
+					continue
+				}
+				if len(res.urls) > 0 && res.writesDisk {
+					downloads = append(downloads, downloadRecord{
+						stmtIdx:   stmtIdx,
+						hosts:     res.hosts,
+						targets:   downloadTargets(res),
+						isArchive: anyArchiveOrBinary(res.urls, res.outPaths),
+						quote:     st.raw,
+					})
+				}
+			case "aria2c", "fetch", "iwr", "invoke-webrequest":
+				res := inspectGenericDownloader(prog, args[1:], effRedirs, effDownstream)
+				if res.insecure && len(res.urls) > 0 {
+					out = append(out, Finding{Kind: KindTLSBypass, Hosts: res.hosts, Quote: st.raw})
+				}
+				if res.pipesShell && len(res.urls) > 0 {
+					out = append(out, Finding{Kind: KindPipeToShell, Hosts: res.hosts, Quote: pl.raw})
+					continue
+				}
+				if res.pipedExtract && len(res.urls) > 0 {
+					out = append(out, Finding{Kind: KindUnverifiedArchive, Hosts: res.hosts, Quote: pl.raw})
+					continue
+				}
+				if len(res.urls) > 0 && res.writesDisk {
+					downloads = append(downloads, downloadRecord{
+						stmtIdx:      stmtIdx,
+						hosts:        res.hosts,
+						targets:      downloadTargets(res),
+						isArchive:    anyArchiveOrBinary(res.urls, res.outPaths),
+						selfVerified: res.selfVerified,
+						quote:        st.raw,
+					})
+				}
+			}
+		}
+	}
+
+	remaining := resolveUnverifiedDownloads(downloads, verifications, written)
+	return scriptResult{
+		findings:      out,
+		downloads:     remaining,
+		verifications: verifications,
+		written:       written,
+	}
+}
+
+func extractSubshellToken(toks []token) string {
+	for _, t := range toks {
+		if t.kind == tokSubshell {
+			return t.val
+		}
+	}
+	return ""
+}
+
+func effectiveOuterIO(stages []stage, idx int, redirs []redir, outerRedirs []redir, outerDownstream []stage) ([]redir, []stage) {
+	downstream := stages[idx+1:]
+	if len(outerRedirs) == 0 && len(outerDownstream) == 0 {
+		return redirs, downstream
+	}
+	// Check whether the pipeline's final stage already redirects stdout away.
+	_, lastRedirs := splitArgsAndRedirs(stages[len(stages)-1].tokens)
+	if hasAnyStdoutRedir(lastRedirs) {
+		return redirs, downstream
+	}
+	if idx == len(stages)-1 {
+		effR := append(slices.Clone(redirs), outerRedirs...)
+		return effR, outerDownstream
+	}
+	// Attach outerRedirs to a synthetic copy of the final inner stage so
+	// `sh -c 'curl ... | cat' > /tmp/a.zip` propagates `> /tmp/a.zip` into
+	// inspectDownstream.
+	effDown := make([]stage, 0, len(downstream)+len(outerDownstream))
+	effDown = append(effDown, downstream...)
+	if len(outerRedirs) > 0 && len(effDown) > 0 {
+		lastIdx := len(effDown) - 1
+		toks := slices.Clone(effDown[lastIdx].tokens)
+		for _, r := range outerRedirs {
+			toks = append(toks, token{kind: tokRedir, val: r.op})
+			if r.target != "" {
+				toks = append(toks, token{kind: tokWord, val: r.target})
+			}
+		}
+		effDown[lastIdx].tokens = toks
+	}
+	effDown = append(effDown, outerDownstream...)
+	return redirs, effDown
+}
+
+func hasAnyStdoutRedir(redirs []redir) bool {
+	for _, r := range redirs {
+		switch r.op {
+		case ">", ">>", ">|", ">&", "1>", "1>>", "1>|", "1>&", "&>", "&>>":
+			return true
+		}
+	}
+	return false
+}
+
+// resolveUnverifiedDownloads evaluates verifications in statement order and
+// returns only the downloads that remain unverified.
+//
+// Invariants (fail-closed):
+//   - Empty targets with empty manifestPath NEVER clears any download.
+//   - A manifest check (`manifestPath != ""`) is rejected if manifestPath was
+//     downloaded unverified or written by a non-pinned command earlier in the
+//     script, and NEVER clears manifestPath itself.
+//   - A signature verifier using a public key / keyring downloaded unverified
+//     earlier in the script is rejected.
+func resolveUnverifiedDownloads(downloads []downloadRecord, verifications []verifyRecord, written []writtenFile) []downloadRecord {
+	if len(downloads) == 0 {
+		return nil
+	}
+	verified := make([]bool, len(downloads))
+	targetCovered := make([][]bool, len(downloads))
+	for i, d := range downloads {
+		if d.selfVerified {
+			verified[i] = true
+		}
+		if len(d.targets) > 0 {
+			targetCovered[i] = make([]bool, len(d.targets))
+		}
+	}
+
+	sortedVerifs := slices.Clone(verifications)
+	slices.SortStableFunc(sortedVerifs, func(a, b verifyRecord) int {
+		return a.stmtIdx - b.stmtIdx
+	})
+
+	for _, v := range sortedVerifs {
+		// Reject signature verifiers whose public key / keyring was itself
+		// downloaded unverified earlier in the script.
+		if usesUnverifiedKey(v, downloads, verified) {
+			continue
+		}
+
+		// Manifest check (`sha256sum -c FILE...`, `sha256sum -c < FILE`, `cat FILE... | sha256sum -c -`).
+		if len(v.manifestPaths) > 0 {
+			valid := true
+			var allPinned []string
+			anyPinned := false
+			anyUntouched := false
+			for _, mp := range v.manifestPaths {
+				if isNonManifestPath(mp) {
+					valid = false
+					break
+				}
+				// Reject if ANY manifest file was downloaded in the script and
+				// has not already been verified by an earlier step (e.g. gpg --verify).
+				if matchesUnverifiedDownload(mp, v.stmtIdx, downloads, verified) {
+					valid = false
+					break
+				}
+				pinned, tainted := classifyWrittenManifest(mp, v.stmtIdx, written)
+				if tainted {
+					valid = false
+					break
+				}
+				if len(pinned) > 0 {
+					anyPinned = true
+					allPinned = append(allPinned, pinned...)
+				} else {
+					anyUntouched = true
+				}
+			}
+			if !valid {
+				continue
+			}
+			if anyPinned && !anyUntouched {
+				// All manifest files were written solely from literal pinned
+				// hex digests: verify ONLY those specific targets, never wildcard.
+				applyTargetVerification(v.stmtIdx, allPinned, downloads, targetCovered, verified)
+				continue
+			}
+			// Trusted pre-existing local manifest(s) (or previously verified
+			// manifest): covers strictly earlier downloads EXCEPT any target
+			// matching a manifest path itself.
+			for i, d := range downloads {
+				if verified[i] || v.stmtIdx <= d.stmtIdx {
+					continue
+				}
+				if len(d.targets) == 0 {
+					verified[i] = true
+					continue
+				}
+				allCovered := true
+				for ti, dt := range d.targets {
+					if targetCovered[i][ti] {
+						continue
+					}
+					if slices.ContainsFunc(v.manifestPaths, func(mp string) bool { return pathsOverlap(dt, mp) }) {
+						allCovered = false
+						continue
+					}
+					targetCovered[i][ti] = true
+				}
+				if allCovered {
+					verified[i] = true
+				}
+			}
+			continue
+		}
+
+		// Target-specific verification: empty targets verifies NOTHING.
+		if len(v.targets) == 0 {
+			continue
+		}
+		applyTargetVerification(v.stmtIdx, v.targets, downloads, targetCovered, verified)
+	}
+
+	var remaining []downloadRecord
+	for i, d := range downloads {
+		if !verified[i] {
+			remaining = append(remaining, d)
+		}
+	}
+	return remaining
+}
+
+func applyTargetVerification(verStmtIdx int, targets []string, downloads []downloadRecord, targetCovered [][]bool, verified []bool) {
+	for i, d := range downloads {
+		if verified[i] || verStmtIdx <= d.stmtIdx || len(d.targets) == 0 {
+			continue
+		}
+		allCovered := true
+		for ti, dt := range d.targets {
+			if targetCovered[i][ti] {
+				continue
+			}
+			for _, vt := range targets {
 				if targetMatches(dt, vt) {
-					covered = true
+					targetCovered[i][ti] = true
 					break
 				}
 			}
-			if covered {
-				break
+			if !targetCovered[i][ti] {
+				allCovered = false
 			}
 		}
-		if !covered {
-			return false
+		if allCovered {
+			verified[i] = true
 		}
 	}
-	return true
+}
+
+func usesUnverifiedKey(v verifyRecord, downloads []downloadRecord, verified []bool) bool {
+	for _, kf := range v.keyFiles {
+		if matchesUnverifiedDownload(kf, v.stmtIdx, downloads, verified) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesUnverifiedDownload(filePath string, upToStmt int, downloads []downloadRecord, verified []bool) bool {
+	for i, d := range downloads {
+		if verified[i] || d.stmtIdx > upToStmt {
+			continue
+		}
+		for _, dt := range d.targets {
+			if pathsOverlap(dt, filePath) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// classifyWrittenManifest checks whether filePath was written by an earlier or
+// same-statement command in the script. If written by any non-pinned command
+// (e.g. `sha256sum evil.zip > sums`), it returns tainted=true. If written
+// solely by literal pinned `echo`/`printf` digest lines, it returns those
+// specific pinnedTargets and tainted=false.
+func classifyWrittenManifest(filePath string, upToStmt int, written []writtenFile) (pinned []string, tainted bool) {
+	for _, w := range written {
+		if w.stmtIdx > upToStmt {
+			continue
+		}
+		if !pathsOverlap(w.path, filePath) {
+			continue
+		}
+		if len(w.pinnedTargets) == 0 {
+			return nil, true
+		}
+		if !w.appendWrite {
+			pinned = nil
+		}
+		pinned = append(pinned, w.pinnedTargets...)
+	}
+	return pinned, false
+}
+
+func pathsOverlap(a, b string) bool {
+	return targetMatches(a, b) || targetMatches(b, a)
 }
 
 func targetMatches(dlTarget, verTarget string) bool {
 	dClean := normalizeTargetPath(dlTarget)
 	vClean := normalizeTargetPath(verTarget)
+	if dClean == "" || vClean == "" {
+		return false
+	}
 	if dClean == vClean {
 		return true
 	}
@@ -300,26 +629,100 @@ func targetMatches(dlTarget, verTarget string) bool {
 
 func normalizeTargetPath(p string) string {
 	p = strings.TrimSpace(strings.Trim(p, `"'`))
+	if p == "" {
+		return ""
+	}
 	p = strings.TrimPrefix(p, "./")
 	return path.Clean(strings.ReplaceAll(p, "\\", "/"))
 }
 
-// detectVerification reports whether pl is a real cryptographic checksum or
-// signature verification statement (not merely printing a hash to stdout).
-func detectVerification(stmtIdx int, pl pipeline) (verifyRecord, bool) {
+// collectWrittenFiles records file paths created/overwritten/appended by
+// redirections, `tee`, or `dd of=` in pl.
+func collectWrittenFiles(stmtIdx int, pl pipeline) []writtenFile {
+	var out []writtenFile
+	for idx, st := range pl.stages {
+		args, redirs := splitArgsAndRedirs(st.tokens)
+		unwrapped := unwrapCommand(args)
+		var prog string
+		if len(unwrapped) > 0 {
+			prog = strings.ToLower(path.Base(unwrapped[0]))
+		}
+		// Detect whether this pipeline stage emits solely literal pinned hex
+		// digest lines (e.g. `echo "<64-hex>  a.zip" > sums`).
+		var pinned []string
+		if idx == 0 && (prog == "echo" || prog == "printf") {
+			pinned = extractEchoDigestTargets(pl.stages[:1])
+		} else if idx > 0 && isPureStreamFilter(prog) {
+			pinned = extractEchoDigestTargets(pl.stages[:idx+1])
+		}
+
+		for _, r := range redirs {
+			if isStdoutDiskRedir(r) {
+				out = append(out, writtenFile{
+					stmtIdx:       stmtIdx,
+					path:          r.target,
+					appendWrite:   strings.HasSuffix(r.op, ">>"),
+					pinnedTargets: pinned,
+				})
+			}
+		}
+		if prog == "tee" {
+			appendMode := false
+			var teeFiles []string
+			for _, a := range unwrapped[1:] {
+				if a == "-a" || a == "--append" {
+					appendMode = true
+					continue
+				}
+				if !strings.HasPrefix(a, "-") && isDiskOutputPath(a) {
+					teeFiles = append(teeFiles, a)
+				}
+			}
+			var teePinned []string
+			if idx > 0 {
+				teePinned = extractEchoDigestTargets(pl.stages[:idx])
+			}
+			for _, tf := range teeFiles {
+				out = append(out, writtenFile{
+					stmtIdx:       stmtIdx,
+					path:          tf,
+					appendWrite:   appendMode,
+					pinnedTargets: teePinned,
+				})
+			}
+		}
+		if prog == "dd" {
+			for _, a := range unwrapped[1:] {
+				if strings.HasPrefix(a, "of=") {
+					target := strings.TrimPrefix(a, "of=")
+					if isDiskOutputPath(target) {
+						out = append(out, writtenFile{
+							stmtIdx: stmtIdx,
+							path:    target,
+						})
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// detectVerifications returns all real cryptographic checksum or signature
+// verification records found in pl (not merely printing a hash to stdout).
+func detectVerifications(stmtIdx int, pl pipeline) []verifyRecord {
 	if len(pl.stages) == 0 {
-		return verifyRecord{}, false
+		return nil
 	}
 
-	// Check each stage for checksum -c/--check, gpg --verify, gpgv, cosign verify,
-	// minisign -V, openssl dgst -verify, or hash-comparison pipelines.
+	var out []verifyRecord
 	var hashFiles []string
 	var hasHashCmd bool
 	var hasCompareOrGrep bool
 	var hasHexLiteral bool
 
 	for idx, st := range pl.stages {
-		args, _ := splitArgsAndRedirs(st.tokens)
+		args, redirs := splitArgsAndRedirs(st.tokens)
 		args = unwrapCommand(args)
 		if len(args) == 0 {
 			continue
@@ -366,48 +769,75 @@ func detectVerification(stmtIdx int, pl pipeline) (verifyRecord, bool) {
 				positional = append(positional, a)
 			}
 			if isCheck {
-				// If reading from stdin (`echo "<hex>  file" | sha256sum -c -` or
-				// `/dev/stdin`), extract the exact filenames verified from upstream
-				// echo/printf stages. Never fall through to a wildcard manifest
-				// check for self-check tautologies, unpinned variable digests, or
-				// remote manifests (`curl ... | sha256sum -c -`).
 				readsStdin := len(positional) == 0 || slices.ContainsFunc(positional, isStdinPath)
 				if readsStdin {
-					if idx > 0 {
+					// Check here-string `<<< "<hex>  file"` or input redir `< FILE`.
+					if vr, ok := extractStdinRedirVerification(stmtIdx, redirs); ok {
+						out = append(out, vr)
+					} else if idx > 0 {
 						if targets := extractEchoDigestTargets(pl.stages[:idx]); len(targets) > 0 {
-							return verifyRecord{stmtIdx: stmtIdx, targets: targets}, true
-						}
-						if upstreamReadsLocalManifest(pl.stages[:idx]) {
-							return verifyRecord{stmtIdx: stmtIdx}, true
+							out = append(out, verifyRecord{stmtIdx: stmtIdx, targets: targets})
+						} else if mfs := extractUpstreamManifestFiles(pl.stages[:idx]); len(mfs) > 0 {
+							out = append(out, verifyRecord{stmtIdx: stmtIdx, manifestPaths: mfs})
 						}
 					}
-					continue
 				}
-				// Explicit local manifest file (e.g. `sha256sum -c SHA256SUMS`).
-				return verifyRecord{stmtIdx: stmtIdx}, true
+				// Explicit positional local manifest file(s), e.g. `sha256sum -c SHA256SUMS`.
+				var manifestFiles []string
+				hasInvalidManifest := false
+				for _, p := range positional {
+					if isStdinPath(p) {
+						continue
+					}
+					if isNonManifestPath(p) {
+						hasInvalidManifest = true
+						continue
+					}
+					manifestFiles = append(manifestFiles, p)
+				}
+				if len(manifestFiles) > 0 && !hasInvalidManifest {
+					out = append(out, verifyRecord{stmtIdx: stmtIdx, manifestPaths: manifestFiles})
+				}
+				continue
 			}
 			hashFiles = append(hashFiles, positional...)
 		}
 
-		// 2. Signature verification tools.
+		// 2. Signature verification tools: EVERY branch fails closed if no
+		// concrete target file is extracted (never emitting a wildcard).
 		switch prog {
 		case "gpg", "gpg2":
 			if slices.Contains(args[1:], "--verify") {
-				return verifyRecord{stmtIdx: stmtIdx, targets: extractSigTargets(args[1:])}, true
+				targets, keys := extractSigTargets(args[1:], pl.stages[:idx], redirs)
+				if len(targets) > 0 {
+					out = append(out, verifyRecord{stmtIdx: stmtIdx, targets: targets, keyFiles: keys})
+				}
 			}
 		case "gpgv", "gpgv2":
-			return verifyRecord{stmtIdx: stmtIdx, targets: extractSigTargets(args[1:])}, true
+			targets, keys := extractSigTargets(args[1:], pl.stages[:idx], redirs)
+			if len(targets) > 0 {
+				out = append(out, verifyRecord{stmtIdx: stmtIdx, targets: targets, keyFiles: keys})
+			}
 		case "cosign":
 			if len(args) >= 2 && (strings.EqualFold(args[1], "verify") || strings.EqualFold(args[1], "verify-blob")) {
-				return verifyRecord{stmtIdx: stmtIdx, targets: extractNonFlagArgs(args[2:])}, true
+				targets, keys := extractCosignTargets(args[2:])
+				if len(targets) > 0 {
+					out = append(out, verifyRecord{stmtIdx: stmtIdx, targets: targets, keyFiles: keys})
+				}
 			}
 		case "minisign":
-			if slices.Contains(args[1:], "-V") {
-				return verifyRecord{stmtIdx: stmtIdx, targets: extractMinisignTargets(args[1:])}, true
+			if hasMinisignVerifyFlag(args[1:]) {
+				targets, keys := extractMinisignTargets(args[1:])
+				if len(targets) > 0 {
+					out = append(out, verifyRecord{stmtIdx: stmtIdx, targets: targets, keyFiles: keys})
+				}
 			}
 		case "openssl":
 			if len(args) >= 2 && strings.EqualFold(args[1], "dgst") && slices.Contains(args[2:], "-verify") {
-				return verifyRecord{stmtIdx: stmtIdx, targets: extractNonFlagArgs(args[2:])}, true
+				targets, keys := extractOpensslDgstTargets(args[2:], pl.stages[:idx], redirs)
+				if len(targets) > 0 {
+					out = append(out, verifyRecord{stmtIdx: stmtIdx, targets: targets, keyFiles: keys})
+				}
 			}
 		case "grep", "egrep", "fgrep", "rg":
 			hasCompareOrGrep = true
@@ -436,7 +866,25 @@ func detectVerification(stmtIdx int, pl pipeline) (verifyRecord, bool) {
 	}
 
 	if hasHashCmd && hasCompareOrGrep && hasHexLiteral && len(hashFiles) > 0 {
-		return verifyRecord{stmtIdx: stmtIdx, targets: hashFiles}, true
+		out = append(out, verifyRecord{stmtIdx: stmtIdx, targets: hashFiles})
+	}
+	return out
+}
+
+func extractStdinRedirVerification(stmtIdx int, redirs []redir) (verifyRecord, bool) {
+	for _, r := range redirs {
+		switch r.op {
+		case "<<<", "0<<<":
+			if targets := extractDigestTargetsFromText(r.target); len(targets) > 0 {
+				return verifyRecord{stmtIdx: stmtIdx, targets: targets}, true
+			}
+			return verifyRecord{}, false
+		case "<", "0<", "<>", "0<>":
+			if !isNonManifestPath(r.target) {
+				return verifyRecord{stmtIdx: stmtIdx, manifestPaths: []string{r.target}}, true
+			}
+			return verifyRecord{}, false
+		}
 	}
 	return verifyRecord{}, false
 }
@@ -448,6 +896,32 @@ func isStdinPath(p string) bool {
 	}
 	c := path.Clean(strings.ReplaceAll(s, "\\", "/"))
 	return c == "/dev/stdin" || c == "/dev/fd/0" || c == "/proc/self/fd/0" || c == "/proc/thread-self/fd/0"
+}
+
+// isNonManifestPath reports whether p cannot be a real local manifest file
+// (stdin aliases, /dev/null and other device/fd special files, process
+// substitutions `<(...)`/`>(...)`, or empty paths).
+func isNonManifestPath(p string) bool {
+	s := strings.TrimSpace(strings.Trim(p, `"'`))
+	if s == "" || isStdinPath(s) {
+		return true
+	}
+	if strings.HasPrefix(s, "<(") || strings.HasPrefix(s, ">(") {
+		return true
+	}
+	c := path.Clean(strings.ReplaceAll(s, "\\", "/"))
+	switch c {
+	case "/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/random", "/dev/urandom",
+		"/dev/stdout", "/dev/stderr":
+		return true
+	}
+	if strings.HasPrefix(c, "/dev/fd/") || strings.HasPrefix(c, "/proc/self/fd/") || strings.HasPrefix(c, "/proc/thread-self/fd/") {
+		return true
+	}
+	if strings.HasPrefix(c, "/proc/") && strings.Contains(c, "/fd/") {
+		return true
+	}
+	return false
 }
 
 // isPureStreamFilter reports whether prog is a passive text filter that only
@@ -488,9 +962,13 @@ func extractEchoDigestTargets(upstream []stage) []string {
 	if prog != "echo" && prog != "printf" {
 		return nil
 	}
+	return extractDigestTargetsFromText(strings.Join(args[1:], " "))
+}
+
+func extractDigestTargetsFromText(text string) []string {
 	// Unescape literal \n and \r sequences from `printf 'hash  file\n'` or
 	// `echo -e 'hash  file\n'` so trailing \n is never absorbed into the filename.
-	joined := strings.NewReplacer(`\r\n`, "\n", `\n`, "\n", `\r`, "\n").Replace(strings.Join(args[1:], " "))
+	joined := strings.NewReplacer(`\r\n`, "\n", `\n`, "\n", `\r`, "\n").Replace(text)
 	var out []string
 	for _, m := range echoDigestLineRE.FindAllStringSubmatch(joined, -1) {
 		if len(m) >= 2 && m[1] != "" && m[1] != "-" {
@@ -498,6 +976,50 @@ func extractEchoDigestTargets(upstream []stage) []string {
 		}
 	}
 	return out
+}
+
+// extractUpstreamManifestFiles returns all local files read by an upstream
+// `cat <file...>` (optionally followed by pure passive stream filters). If any
+// operand to `cat` is a non-manifest path (stdin, /dev/null, process
+// substitution), it fails closed and returns nil.
+func extractUpstreamManifestFiles(upstream []stage) []string {
+	if len(upstream) == 0 || !stagesArePureFilters(upstream[1:]) {
+		return nil
+	}
+	return extractCatFiles(upstream[0])
+}
+
+func extractCatFiles(st stage) []string {
+	args, redirs := splitArgsAndRedirs(st.tokens)
+	args = unwrapCommand(args)
+	if len(args) == 0 || strings.ToLower(path.Base(args[0])) != "cat" {
+		return nil
+	}
+	var out []string
+	afterDoubleDash := false
+	for _, a := range args[1:] {
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			continue
+		}
+		if isNonManifestPath(a) {
+			return nil
+		}
+		out = append(out, a)
+	}
+	if len(out) > 0 {
+		return out
+	}
+	// Support `cat < SHA256SUMS | sha256sum -c -`.
+	for _, r := range redirs {
+		if (r.op == "<" || r.op == "0<") && !isNonManifestPath(r.target) {
+			return []string{r.target}
+		}
+	}
+	return nil
 }
 
 func extractEmbeddedHashFiles(s string) []string {
@@ -509,12 +1031,24 @@ func extractEmbeddedHashFiles(s string) []string {
 				args = unwrapCommand(args)
 				if len(args) > 1 && hashProgs[strings.ToLower(path.Base(args[0]))] {
 					for i := 1; i < len(args); i++ {
-						if args[i] == "-a" && i+1 < len(args) {
+						a := args[i]
+						if a == "--" {
+							for _, rest := range args[i+1:] {
+								if !isNonManifestPath(rest) {
+									out = append(out, rest)
+								}
+							}
+							break
+						}
+						if a == "-a" || a == "-l" || a == "--algorithm" || a == "--length" {
 							i++
 							continue
 						}
-						if !strings.HasPrefix(args[i], "-") {
-							out = append(out, args[i])
+						if strings.HasPrefix(a, "-") {
+							continue
+						}
+						if !isNonManifestPath(a) {
+							out = append(out, a)
 						}
 					}
 				}
@@ -528,72 +1062,303 @@ func extractCommandSubstitutions(s string) []string {
 	var out []string
 	for i := 0; i < len(s)-1; i++ {
 		if s[i] == '$' && s[i+1] == '(' {
-			depth := 1
-			start := i + 2
-			j := start
-			for j < len(s) && depth > 0 {
-				switch s[j] {
-				case '(':
-					depth++
-				case ')':
-					depth--
-				}
-				j++
-			}
-			if depth == 0 {
-				out = append(out, s[start:j-1])
-				i = j - 1
+			inner, endIdx, ok := scanBalancedParen(s, i+2)
+			if ok {
+				out = append(out, inner)
+				i = endIdx
 			}
 		}
 	}
 	return out
 }
 
-func extractSigTargets(args []string) []string {
-	var out []string
+func extractSigTargets(args []string, upstream []stage, redirs []redir) (targets, keyFiles []string) {
+	var positional []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--keyring" || a == "--homedir" || a == "-u" {
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if a == "--keyring" || a == "--primary-keyring" || a == "--secret-keyring" {
+			if i+1 < len(args) {
+				i++
+				keyFiles = append(keyFiles, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--keyring=") {
+			keyFiles = append(keyFiles, strings.TrimPrefix(a, "--keyring="))
+			continue
+		}
+		if a == "--homedir" || a == "-u" || a == "--local-user" || a == "--status-fd" ||
+			a == "--logger-fd" || a == "--output" || a == "-o" || a == "--keyserver" ||
+			a == "--options" || a == "--trustdb-name" {
 			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			continue
+		}
+		positional = append(positional, a)
+	}
+
+	// If payload is read from stdin (`gpg --verify sig.asc -`), extract the
+	// specific file from `< file` or `cat file | ...` (never wildcard).
+	readsStdinPayload := len(positional) >= 2 && isStdinPath(positional[len(positional)-1])
+	var files []string
+	for _, p := range positional {
+		if !isNonManifestPath(p) {
+			files = append(files, p)
+		}
+	}
+	if readsStdinPayload {
+		var stdinFiles []string
+		for _, r := range redirs {
+			if (r.op == "<" || r.op == "0<") && !isNonManifestPath(r.target) {
+				stdinFiles = append(stdinFiles, r.target)
+				break
+			}
+		}
+		if len(stdinFiles) == 0 && len(upstream) == 1 {
+			stdinFiles = extractCatFiles(upstream[0])
+		}
+		if len(stdinFiles) == 0 {
+			return nil, keyFiles
+		}
+		targets = append(targets, stdinFiles...)
+		targets = append(targets, files...)
+		return targets, keyFiles
+	}
+	if len(files) == 0 {
+		return nil, keyFiles
+	}
+	targets = append(targets, files...)
+	// Single-arg `gpg --verify foo.zip.asc` implicitly verifies `foo.zip`.
+	if len(positional) == 1 {
+		f := files[0]
+		for _, suf := range []string{".asc", ".sig", ".gpg", ".minisig"} {
+			if strings.HasSuffix(strings.ToLower(f), suf) && len(f) > len(suf) {
+				targets = append(targets, f[:len(f)-len(suf)])
+				break
+			}
+		}
+	}
+	return targets, keyFiles
+}
+
+func hasMinisignVerifyFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-V" {
+			return true
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+			for j := 1; j < len(a); j++ {
+				if a[j] == 'V' {
+					return true
+				}
+				if a[j] == 'm' || a[j] == 'p' || a[j] == 'P' || a[j] == 'x' || a[j] == 'c' || a[j] == 't' {
+					break
+				}
+			}
+		}
+	}
+	return false
+}
+
+func extractMinisignTargets(args []string) (targets, keyFiles []string) {
+	var sigFile string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "--") || len(a) < 2 {
+			continue
+		}
+		cluster := a[1:]
+		for j := 0; j < len(cluster); j++ {
+			ch := cluster[j]
+			switch ch {
+			case 'm':
+				var target string
+				if j+1 < len(cluster) {
+					target = cluster[j+1:]
+				} else if i+1 < len(args) {
+					i++
+					target = args[i]
+				}
+				if !isNonManifestPath(target) {
+					targets = append(targets, target)
+				}
+				j = len(cluster)
+			case 'p':
+				var kf string
+				if j+1 < len(cluster) {
+					kf = cluster[j+1:]
+				} else if i+1 < len(args) {
+					i++
+					kf = args[i]
+				}
+				if kf != "" {
+					keyFiles = append(keyFiles, kf)
+				}
+				j = len(cluster)
+			case 'x':
+				var sig string
+				if j+1 < len(cluster) {
+					sig = cluster[j+1:]
+				} else if i+1 < len(args) {
+					i++
+					sig = args[i]
+				}
+				if !isNonManifestPath(sig) {
+					sigFile = sig
+				}
+				j = len(cluster)
+			case 'P', 'c', 't':
+				if j == len(cluster)-1 && i+1 < len(args) {
+					i++
+				}
+				j = len(cluster)
+			}
+		}
+	}
+	if len(targets) > 0 && sigFile != "" {
+		targets = append(targets, sigFile)
+	}
+	return targets, keyFiles
+}
+
+func extractCosignTargets(args []string) (targets, keyFiles []string) {
+	valueFlags := map[string]bool{
+		"--signature": true, "--certificate": true, "--cert": true, "--bundle": true,
+		"--key": true, "--cert-identity": true, "--cert-identity-regexp": true,
+		"--cert-oidc-issuer": true, "--cert-oidc-issuer-regexp": true,
+		"--certificate-identity": true, "--certificate-identity-regexp": true,
+		"--certificate-oidc-issuer": true, "--certificate-oidc-issuer-regexp": true,
+		"--certificate-chain": true, "--rekor-url": true, "--sct": true,
+		"--sk": true, "--slot": true, "--ts-server-url": true,
+		"--rfc3161-timestamp": true, "--output-certificate": true,
+		"--new-bundle-format": true, "--ca-roots": true, "--ca-intermediates": true,
+	}
+	var sigFile string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			for _, rest := range args[i+1:] {
+				if !isNonManifestPath(rest) {
+					targets = append(targets, rest)
+				}
+			}
+			break
+		}
+		if a == "--key" && i+1 < len(args) {
+			i++
+			keyFiles = append(keyFiles, args[i])
+			continue
+		}
+		if strings.HasPrefix(a, "--key=") {
+			keyFiles = append(keyFiles, strings.TrimPrefix(a, "--key="))
+			continue
+		}
+		if a == "--signature" && i+1 < len(args) {
+			i++
+			if !isNonManifestPath(args[i]) {
+				sigFile = args[i]
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--signature=") {
+			sig := strings.TrimPrefix(a, "--signature=")
+			if !isNonManifestPath(sig) {
+				sigFile = sig
+			}
+			continue
+		}
+		if valueFlags[a] {
+			if i+1 < len(args) {
+				i++
+			}
 			continue
 		}
 		if strings.HasPrefix(a, "-") {
 			continue
 		}
-		out = append(out, a)
-		for _, suf := range []string{".asc", ".sig", ".gpg", ".minisig"} {
-			if strings.HasSuffix(strings.ToLower(a), suf) {
-				out = append(out, a[:len(a)-len(suf)])
+		if !isNonManifestPath(a) {
+			targets = append(targets, a)
+		}
+	}
+	if len(targets) > 0 && sigFile != "" {
+		targets = append(targets, sigFile)
+	}
+	return targets, keyFiles
+}
+
+func extractOpensslDgstTargets(args []string, upstream []stage, redirs []redir) (targets, keyFiles []string) {
+	valueFlags := map[string]bool{
+		"-verify": true, "-prverify": true, "-signature": true, "-sigopt": true,
+		"-keyform": true, "-engine": true, "-hmac": true, "-mac": true,
+		"-macopt": true, "-out": true, "-passin": true, "-provider": true,
+		"-provider-path": true, "-propq": true,
+	}
+	var sigFile string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			for _, rest := range args[i+1:] {
+				if !isNonManifestPath(rest) {
+					targets = append(targets, rest)
+				}
+			}
+			break
+		}
+		if (a == "-verify" || a == "-prverify") && i+1 < len(args) {
+			i++
+			keyFiles = append(keyFiles, args[i])
+			continue
+		}
+		if a == "-signature" && i+1 < len(args) {
+			i++
+			if !isNonManifestPath(args[i]) {
+				sigFile = args[i]
+			}
+			continue
+		}
+		if valueFlags[a] {
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if !isNonManifestPath(a) {
+			targets = append(targets, a)
+		}
+	}
+	// When openssl reads payload bytes from stdin (`cat /tmp/ok.zip | openssl dgst -verify ...`
+	// or `openssl dgst -verify ... < /tmp/ok.zip`), verify ONLY that specific
+	// upstream/redirected file (never wildcard).
+	if len(targets) == 0 {
+		for _, r := range redirs {
+			if (r.op == "<" || r.op == "0<") && !isNonManifestPath(r.target) {
+				targets = append(targets, r.target)
+				break
 			}
 		}
 	}
-	return out
-}
-
-func extractMinisignTargets(args []string) []string {
-	var out []string
-	for i := 0; i < len(args); i++ {
-		if args[i] == "-m" && i+1 < len(args) {
-			out = append(out, args[i+1])
-			i++
-		}
+	if len(targets) == 0 && len(upstream) == 1 {
+		targets = append(targets, extractCatFiles(upstream[0])...)
 	}
-	return out
-}
-
-func extractNonFlagArgs(args []string) []string {
-	var out []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "-verify" || a == "-signature" || a == "--signature" || a == "--certificate" {
-			i++
-			continue
-		}
-		if !strings.HasPrefix(a, "-") {
-			out = append(out, a)
-		}
+	if len(targets) > 0 && sigFile != "" {
+		targets = append(targets, sigFile)
 	}
-	return out
+	return targets, keyFiles
 }
 
 type redir struct {
@@ -619,35 +1384,46 @@ func splitArgsAndRedirs(toks []token) (args []string, redirs []redir) {
 	return args, redirs
 }
 
+type parsedURL struct {
+	raw        string
+	host       string
+	urlPath    string
+	isLoopback bool
+}
+
 type curlOutputSpec struct {
 	path       string
 	remoteName bool
 }
 
 type curlGroup struct {
-	outDir        string
-	remoteNameAll bool
-	extURLs       []string
-	outputs       []curlOutputSpec
+	outDir             string
+	remoteNameAll      bool
+	insecure           bool
+	hasUnknownFlag     bool
+	hasUnparsedOperand bool
+	allURLs            []parsedURL
+	varOperands        []string
+	outputs            []curlOutputSpec
 }
 
 type dlInspection struct {
 	insecure             bool
 	writesDisk           bool
+	stdoutWritesDisk     bool
 	pipedExtract         bool
 	pipesShell           bool
 	selfVerified         bool
-	hasAnyURL            bool
 	hasExplicitOut       bool
 	writesDefaultURLFile bool
 	outDir               string
-	urls                 []string
+	urls                 []parsedURL
 	hosts                []string
 	// outPaths holds paths NOT affected by outDir (shell redirections, tee/dd,
 	// wget -O, generic downloader -o).
 	outPaths []string
 	// curlGroups holds per-`--next`/`-:` curl transfer groups so each group's
-	// `-o`/`-O`/`--remote-name-all`/`--output-dir` bindings stay strictly scoped.
+	// `-o`/`-O`/`--remote-name-all`/`--output-dir`/`-k` bindings stay strictly scoped.
 	curlGroups []curlGroup
 }
 
@@ -656,46 +1432,65 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 	for _, r := range redirs {
 		if isStdoutDiskRedir(r) {
 			res.writesDisk = true
+			res.stdoutWritesDisk = true
 			res.outPaths = append(res.outPaths, r.target)
 		}
 	}
 
 	var cur curlGroup
 	flushGroup := func() {
-		if len(cur.extURLs) > 0 || len(cur.outputs) > 0 || cur.remoteNameAll || cur.outDir != "" {
+		if len(cur.allURLs) == 0 && len(cur.varOperands) > 0 {
+			for _, vo := range cur.varOperands {
+				u := parsedURL{raw: vo, urlPath: varURLPath(vo)}
+				cur.allURLs = append(cur.allURLs, u)
+				res.urls = append(res.urls, u)
+			}
+		}
+		if len(cur.allURLs) > 0 || len(cur.outputs) > 0 || cur.remoteNameAll || cur.outDir != "" || cur.insecure {
 			res.curlGroups = append(res.curlGroups, cur)
 			cur = curlGroup{}
 		}
 	}
-	addCurlURL := func(tok string) {
-		before := len(res.urls)
-		recordURL(&res, tok)
-		if len(res.urls) > before {
-			cur.extURLs = append(cur.extURLs, res.urls[before:]...)
+	addCurlOperand := func(tok string, afterUnknownFlag bool) {
+		if u, ok := parseDownloadURL(tok); ok {
+			cur.allURLs = append(cur.allURLs, u)
+			if !u.isLoopback {
+				res.urls = append(res.urls, u)
+				if u.host != "" && !slices.Contains(res.hosts, u.host) {
+					res.hosts = append(res.hosts, u.host)
+				}
+			}
+			return
+		}
+		cur.hasUnparsedOperand = true
+		if !afterUnknownFlag && looksLikeVarURLOperand(tok) {
+			cur.varOperands = append(cur.varOperands, tok)
 		}
 	}
 
+	prevUnknownFlag := false
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
 			for _, rest := range args[i+1:] {
-				addCurlURL(rest)
+				addCurlOperand(rest, false)
 			}
 			break
 		}
 		if tok == "--next" || tok == "-:" {
 			flushGroup()
+			prevUnknownFlag = false
 			continue
 		}
 		if strings.HasPrefix(tok, "--") {
+			prevUnknownFlag = false
 			switch {
 			case tok == "--insecure":
+				cur.insecure = true
 				res.insecure = true
 			case tok == "--remote-name":
-				res.writesDisk = true
 				cur.outputs = append(cur.outputs, curlOutputSpec{remoteName: true})
 			case tok == "--remote-name-all":
-				res.writesDisk = true
 				cur.remoteNameAll = true
 			case tok == "--output-dir":
 				if i+1 < len(args) {
@@ -708,39 +1503,39 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 				if i+1 < len(args) {
 					i++
 					cur.outputs = append(cur.outputs, curlOutputSpec{path: args[i]})
-					if isDiskOutputPath(args[i]) {
-						res.writesDisk = true
-					}
 				}
 			case strings.HasPrefix(tok, "--output="):
 				target := strings.TrimPrefix(tok, "--output=")
 				cur.outputs = append(cur.outputs, curlOutputSpec{path: target})
-				if isDiskOutputPath(target) {
-					res.writesDisk = true
-				}
 			case tok == "--url":
 				if i+1 < len(args) {
 					i++
-					addCurlURL(args[i])
+					addCurlOperand(args[i], false)
 				}
 			case strings.HasPrefix(tok, "--url="):
-				addCurlURL(strings.TrimPrefix(tok, "--url="))
+				addCurlOperand(strings.TrimPrefix(tok, "--url="), false)
 			case isCurlLongValueFlag(tok):
 				if !strings.Contains(tok, "=") && i+1 < len(args) {
 					i++
 				}
+			case strings.Contains(tok, "=") || isCurlLongBoolFlag(tok):
+				// Self-contained `--flag=val` or known boolean flag.
+			default:
+				cur.hasUnknownFlag = true
+				prevUnknownFlag = true
 			}
 			continue
 		}
 		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			prevUnknownFlag = false
 			cluster := tok[1:]
 			for j := 0; j < len(cluster); j++ {
 				ch := cluster[j]
 				switch ch {
 				case 'k':
+					cur.insecure = true
 					res.insecure = true
 				case 'O':
-					res.writesDisk = true
 					cur.outputs = append(cur.outputs, curlOutputSpec{remoteName: true})
 				case 'o':
 					var target string
@@ -751,9 +1546,6 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 						target = args[i]
 					}
 					cur.outputs = append(cur.outputs, curlOutputSpec{path: target})
-					if isDiskOutputPath(target) {
-						res.writesDisk = true
-					}
 					j = len(cluster)
 				default:
 					if strings.IndexByte(curlShortValueFlags, ch) >= 0 {
@@ -766,11 +1558,196 @@ func inspectCurl(args []string, redirs []redir, downstream []stage) dlInspection
 			}
 			continue
 		}
-		addCurlURL(tok)
+		addCurlOperand(tok, prevUnknownFlag)
+		prevUnknownFlag = false
 	}
 	flushGroup()
-	inspectDownstream(&res, downstream)
+	inspectDownstream(&res, downstream, 0)
 	return res
+}
+
+func curlInsecureHosts(res dlInspection) ([]string, bool) {
+	var hosts []string
+	found := false
+	for _, grp := range res.curlGroups {
+		if !grp.insecure {
+			continue
+		}
+		hasExt := false
+		for _, u := range grp.allURLs {
+			if !u.isLoopback {
+				hasExt = true
+				if u.host != "" && !slices.Contains(hosts, u.host) {
+					hosts = append(hosts, u.host)
+				}
+			}
+		}
+		if hasExt {
+			found = true
+		}
+	}
+	return hosts, found
+}
+
+// curlDiskDownload computes the external disk download targets, hosts, and
+// archive classification across all curl `--next` groups. Loopback-only groups
+// never leak writesDisk or targets onto external read-only groups.
+func curlDiskDownload(res dlInspection) (targets []string, hosts []string, isArchive bool, writesExternalDisk bool) {
+	joinDirWith := func(dir, p string) string {
+		if dir != "" && !strings.HasPrefix(p, "/") {
+			return path.Join(dir, p)
+		}
+		return p
+	}
+	addTarget := func(p string) {
+		if p != "" && !slices.Contains(targets, p) {
+			targets = append(targets, p)
+		}
+	}
+	addHost := func(h string) {
+		if h != "" && !slices.Contains(hosts, h) {
+			hosts = append(hosts, h)
+		}
+	}
+
+	var diskURLs []parsedURL
+	var diskOutPaths []string
+	stdoutExt := false
+
+	for _, grp := range res.curlGroups {
+		var extURLs []parsedURL
+		for _, u := range grp.allURLs {
+			if !u.isLoopback {
+				extURLs = append(extURLs, u)
+			}
+		}
+		if len(extURLs) == 0 {
+			continue
+		}
+
+		if !grp.hasUnknownFlag && !grp.hasUnparsedOperand {
+			// Clean 1-to-1 curl slot pairing within this `--next` group:
+			// prevents phantom targets on mixed `-o /tmp/a.zip url1 -O url2`.
+			for k, u := range grp.allURLs {
+				if u.isLoopback {
+					continue
+				}
+				if k < len(grp.outputs) {
+					spec := grp.outputs[k]
+					if spec.remoteName {
+						writesExternalDisk = true
+						addHost(u.host)
+						diskURLs = append(diskURLs, u)
+						if base := urlBaseName(u); base != "" {
+							t := joinDirWith(grp.outDir, base)
+							addTarget(t)
+							diskOutPaths = append(diskOutPaths, t)
+						}
+					} else if isDiskOutputPath(spec.path) {
+						writesExternalDisk = true
+						addHost(u.host)
+						diskURLs = append(diskURLs, u)
+						t := joinDirWith(grp.outDir, spec.path)
+						addTarget(t)
+						diskOutPaths = append(diskOutPaths, t)
+					} else if strings.TrimSpace(spec.path) == "-" && res.stdoutWritesDisk {
+						stdoutExt = true
+						addHost(u.host)
+						diskURLs = append(diskURLs, u)
+					}
+				} else if grp.remoteNameAll {
+					writesExternalDisk = true
+					addHost(u.host)
+					diskURLs = append(diskURLs, u)
+					if base := urlBaseName(u); base != "" {
+						t := joinDirWith(grp.outDir, base)
+						addTarget(t)
+						diskOutPaths = append(diskOutPaths, t)
+					}
+				} else if res.stdoutWritesDisk {
+					stdoutExt = true
+					addHost(u.host)
+					diskURLs = append(diskURLs, u)
+				}
+			}
+			continue
+		}
+
+		// Fail-closed fallback when an unrecognized flag or unparsed operand
+		// could have shifted slot indices within this group.
+		hasRemoteName := grp.remoteNameAll
+		grpWritesDisk := false
+		for _, spec := range grp.outputs {
+			if spec.remoteName {
+				hasRemoteName = true
+				grpWritesDisk = true
+			} else if isDiskOutputPath(spec.path) {
+				grpWritesDisk = true
+				t := joinDirWith(grp.outDir, spec.path)
+				addTarget(t)
+				diskOutPaths = append(diskOutPaths, t)
+			}
+		}
+		if hasRemoteName {
+			grpWritesDisk = true
+			for _, u := range extURLs {
+				if base := urlBaseName(u); base != "" {
+					t := joinDirWith(grp.outDir, base)
+					addTarget(t)
+					diskOutPaths = append(diskOutPaths, t)
+				}
+			}
+		}
+		if grpWritesDisk {
+			writesExternalDisk = true
+			for _, u := range extURLs {
+				addHost(u.host)
+				diskURLs = append(diskURLs, u)
+			}
+		}
+		if res.stdoutWritesDisk {
+			stdoutExt = true
+			for _, u := range extURLs {
+				addHost(u.host)
+				diskURLs = append(diskURLs, u)
+			}
+		}
+	}
+
+	if stdoutExt {
+		writesExternalDisk = true
+		for _, p := range res.outPaths {
+			addTarget(p)
+			diskOutPaths = append(diskOutPaths, p)
+		}
+	}
+	if !writesExternalDisk {
+		return nil, nil, false, false
+	}
+	return targets, hosts, anyArchiveOrBinary(diskURLs, diskOutPaths), true
+}
+
+func isCurlLongBoolFlag(tok string) bool {
+	switch tok {
+	case "--silent", "--show-error", "--location", "--location-trusted",
+		"--fail", "--fail-with-body", "--fail-early", "--compressed",
+		"--globoff", "--ipv4", "--ipv6", "--http1.0", "--http1.1", "--http2",
+		"--http2-prior-knowledge", "--http3", "--tlsv1", "--tlsv1.0", "--tlsv1.1",
+		"--tlsv1.2", "--tlsv1.3", "--no-buffer", "--progress-bar",
+		"--no-progress-meter", "--verbose", "--head", "--include",
+		"--remote-time", "--create-dirs", "--retry-all-errors",
+		"--retry-connrefused", "--netrc", "--netrc-optional", "--anyauth",
+		"--basic", "--digest", "--ntlm", "--negotiate", "--ssl", "--ssl-reqd",
+		"--tcp-nodelay", "--tr-encoding", "--raw", "--parallel",
+		"--parallel-immediate", "--styled-output", "--remove-on-error",
+		"--skip-existing", "--clobber", "--no-clobber", "--get", "--append",
+		"--disable", "--no-keepalive", "--no-sessionid", "--path-as-is",
+		"--proxytunnel", "--use-ascii", "--crlf", "--disable-epsv",
+		"--disable-eprt", "--ftp-create-dirs", "--ftp-pasv", "--ssl-no-revoke",
+		"--ssl-revoke-best-effort", "--doh-insecure", "--proxy-insecure":
+		return true
+	}
+	return false
 }
 
 func isCurlLongValueFlag(tok string) bool {
@@ -789,7 +1766,10 @@ func isCurlLongValueFlag(tok string) bool {
 		"--dns-servers", "--doh-url", "--etag-compare", "--etag-save",
 		"--expect100-timeout", "--keepalive-time", "--speed-limit", "--speed-time",
 		"--connect-to", "--oauth2-bearer", "--netrc-file", "--pinnedpubkey",
-		"--capath", "--crlfile", "--engine", "--ftp-port", "--mail-from", "--mail-rcpt":
+		"--capath", "--crlfile", "--engine", "--ftp-port", "--mail-from", "--mail-rcpt",
+		"--aws-sigv4", "--cert-type", "--key-type", "--pass", "--proxy-cacert",
+		"--proxy-capath", "--proxy-cert", "--proxy-key", "--time-cond", "--rate",
+		"--parallel-max", "--max-filesize", "--continue-at", "--variable", "--expand-url":
 		return true
 	}
 	return false
@@ -798,18 +1778,36 @@ func isCurlLongValueFlag(tok string) bool {
 func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection {
 	var res dlInspection
 	var spider, stdoutOnly bool
+	var allURLs []parsedURL
+	var varOperands []string
 	for _, r := range redirs {
 		if isStdoutDiskRedir(r) {
 			stdoutOnly = false
 			res.writesDisk = true
+			res.stdoutWritesDisk = true
 			res.outPaths = append(res.outPaths, r.target)
+		}
+	}
+	addWgetOperand := func(tok string) {
+		if u, ok := parseDownloadURL(tok); ok {
+			allURLs = append(allURLs, u)
+			if !u.isLoopback {
+				res.urls = append(res.urls, u)
+				if u.host != "" && !slices.Contains(res.hosts, u.host) {
+					res.hosts = append(res.hosts, u.host)
+				}
+			}
+			return
+		}
+		if looksLikeVarURLOperand(tok) {
+			varOperands = append(varOperands, tok)
 		}
 	}
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
 			for _, rest := range args[i+1:] {
-				recordURL(&res, rest)
+				addWgetOperand(rest)
 			}
 			break
 		}
@@ -849,7 +1847,9 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 			case strings.HasPrefix(tok, "--directory-prefix="):
 				res.outDir = strings.TrimSpace(strings.TrimPrefix(tok, "--directory-prefix="))
 			case tok == "--header" || tok == "--user-agent" ||
-				tok == "--tries" || tok == "--timeout" || tok == "--post-data" || tok == "--referer":
+				tok == "--tries" || tok == "--timeout" || tok == "--post-data" || tok == "--referer" ||
+				tok == "--ca-certificate" || tok == "--certificate" || tok == "--private-key" ||
+				tok == "--wait" || tok == "--limit-rate" || tok == "--output-file" || tok == "--append-output":
 				if i+1 < len(args) {
 					i++
 				}
@@ -889,7 +1889,7 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 					res.outDir = strings.TrimSpace(dir)
 					break
 				}
-				if ch == 'U' || ch == 'T' || ch == 't' {
+				if ch == 'U' || ch == 'T' || ch == 't' || ch == 'o' || ch == 'a' || ch == 'w' {
 					if j == len(cluster)-1 && i+1 < len(args) {
 						i++
 					}
@@ -898,13 +1898,18 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 			}
 			continue
 		}
-		recordURL(&res, tok)
+		addWgetOperand(tok)
+	}
+	if len(allURLs) == 0 && len(varOperands) > 0 {
+		for _, vo := range varOperands {
+			res.urls = append(res.urls, parsedURL{raw: vo, urlPath: varURLPath(vo)})
+		}
 	}
 	if spider {
 		res.urls = nil
 		return res
 	}
-	inspectDownstream(&res, downstream)
+	inspectDownstream(&res, downstream, 0)
 	if !stdoutOnly {
 		res.writesDisk = true
 		if !res.hasExplicitOut {
@@ -916,12 +1921,30 @@ func inspectWget(args []string, redirs []redir, downstream []stage) dlInspection
 
 func inspectGenericDownloader(prog string, args []string, redirs []redir, downstream []stage) dlInspection {
 	var res dlInspection
-	var stdoutOnly bool
+	var stdoutOnly, forceSeq bool
+	var allURLs []parsedURL
+	var varOperands []string
 	for _, r := range redirs {
 		if isStdoutDiskRedir(r) {
 			stdoutOnly = false
 			res.writesDisk = true
+			res.stdoutWritesDisk = true
 			res.outPaths = append(res.outPaths, r.target)
+		}
+	}
+	addOperand := func(tok string) {
+		if u, ok := parseDownloadURL(tok); ok {
+			allURLs = append(allURLs, u)
+			if !u.isLoopback {
+				res.urls = append(res.urls, u)
+				if u.host != "" && !slices.Contains(res.hosts, u.host) {
+					res.hosts = append(res.hosts, u.host)
+				}
+			}
+			return
+		}
+		if looksLikeVarURLOperand(tok) {
+			varOperands = append(varOperands, tok)
 		}
 	}
 	for i := 0; i < len(args); i++ {
@@ -936,13 +1959,17 @@ func inspectGenericDownloader(prog string, args []string, redirs []redir, downst
 			if strings.EqualFold(args[i], "false") || args[i] == "0" {
 				res.insecure = true
 			}
-		case strings.HasPrefix(low, "--checksum="):
-			if strings.TrimSpace(strings.TrimPrefix(low, "--checksum=")) != "" {
+		case prog == "aria2c" && (tok == "-Z" || low == "--force-sequential" || low == "--force-sequential=true"):
+			forceSeq = true
+		case prog == "aria2c" && strings.HasPrefix(low, "--checksum="):
+			val := strings.TrimSpace(strings.Trim(tok[len("--checksum="):], `"'`))
+			if aria2cChecksumRE.MatchString(val) {
 				res.selfVerified = true
 			}
-		case low == "--checksum" && i+1 < len(args):
+		case prog == "aria2c" && low == "--checksum" && i+1 < len(args):
 			i++
-			if strings.TrimSpace(args[i]) != "" {
+			val := strings.TrimSpace(strings.Trim(args[i], `"'`))
+			if aria2cChecksumRE.MatchString(val) {
 				res.selfVerified = true
 			}
 		case tok == "-o" || low == "--out" || low == "-outfile":
@@ -970,10 +1997,20 @@ func inspectGenericDownloader(prog string, args []string, redirs []redir, downst
 		case strings.HasPrefix(tok, "-"):
 			// Skip other flags.
 		default:
-			recordURL(&res, tok)
+			addOperand(tok)
 		}
 	}
-	inspectDownstream(&res, downstream)
+	if len(allURLs) == 0 && len(varOperands) > 0 {
+		for _, vo := range varOperands {
+			res.urls = append(res.urls, parsedURL{raw: vo, urlPath: varURLPath(vo)})
+		}
+	}
+	if forceSeq && len(res.urls) > 1 {
+		// In aria2c --force-sequential mode with multiple distinct URLs, a
+		// single --checksum cannot verify every distinct file.
+		res.selfVerified = false
+	}
+	inspectDownstream(&res, downstream, 0)
 	// aria2c and fetch write to disk by default unless -o /dev/null or -o -.
 	// Invoke-WebRequest/iwr only writes to disk with -OutFile or redirection.
 	if (prog == "aria2c" || prog == "fetch") && !stdoutOnly {
@@ -985,79 +2022,513 @@ func inspectGenericDownloader(prog string, args []string, redirs []redir, downst
 	return res
 }
 
-func inspectDownstream(res *dlInspection, downstream []stage) {
+func inspectDownstream(res *dlInspection, downstream []stage, depth int) {
+	if depth > maxSubshellDepth {
+		return
+	}
 	for _, st := range downstream {
 		args, redirs := splitArgsAndRedirs(st.tokens)
-		args = unwrapCommand(args)
-		if len(args) == 0 {
-			continue
-		}
-		prog := strings.ToLower(path.Base(args[0]))
-		if shellInterpreters[prog] {
-			res.pipesShell = true
-		}
-		if archiveExtractors[prog] {
-			res.pipedExtract = true
-		}
-		if prog == "tee" {
-			for _, a := range args[1:] {
-				if !strings.HasPrefix(a, "-") && isDiskOutputPath(a) {
-					res.writesDisk = true
-					res.outPaths = append(res.outPaths, a)
-				}
+		if subBody := extractSubshellToken(st.tokens); subBody != "" {
+			for _, pl := range parsePipelines(subBody) {
+				inspectDownstream(res, pl.stages, depth+1)
 			}
 		}
-		if prog == "dd" {
-			for _, a := range args[1:] {
-				if strings.HasPrefix(a, "of=") {
-					target := strings.TrimPrefix(a, "of=")
-					if isDiskOutputPath(target) {
+		args = unwrapCommand(args)
+		if len(args) > 0 {
+			prog := strings.ToLower(path.Base(args[0]))
+			if isPosixShell(prog) {
+				if sub := extractShellCScript(args[1:]); sub != "" {
+					for _, pl := range parsePipelines(sub) {
+						inspectDownstream(res, pl.stages, depth+1)
+					}
+				} else if interpreterExecutesStdin(prog, args[1:]) {
+					res.pipesShell = true
+				}
+			} else if interpreterExecutesStdin(prog, args[1:]) {
+				res.pipesShell = true
+			}
+			if archiveExtractors[prog] {
+				res.pipedExtract = true
+			}
+			if prog == "tee" {
+				for _, a := range args[1:] {
+					if strings.HasPrefix(a, ">(") && strings.HasSuffix(a, ")") {
+						for _, pl := range parsePipelines(a[2 : len(a)-1]) {
+							inspectDownstream(res, pl.stages, depth+1)
+						}
+						continue
+					}
+					if !strings.HasPrefix(a, "-") && isDiskOutputPath(a) {
 						res.writesDisk = true
-						res.outPaths = append(res.outPaths, target)
+						res.stdoutWritesDisk = true
+						res.outPaths = append(res.outPaths, a)
+					}
+				}
+			}
+			if prog == "dd" {
+				for _, a := range args[1:] {
+					if strings.HasPrefix(a, "of=") {
+						target := strings.TrimPrefix(a, "of=")
+						if isDiskOutputPath(target) {
+							res.writesDisk = true
+							res.stdoutWritesDisk = true
+							res.outPaths = append(res.outPaths, target)
+						}
 					}
 				}
 			}
 		}
 		for _, r := range redirs {
+			if strings.HasPrefix(r.target, ">(") && strings.HasSuffix(r.target, ")") {
+				for _, pl := range parsePipelines(r.target[2 : len(r.target)-1]) {
+					inspectDownstream(res, pl.stages, depth+1)
+				}
+				continue
+			}
 			if isStdoutDiskRedir(r) {
 				res.writesDisk = true
+				res.stdoutWritesDisk = true
 				res.outPaths = append(res.outPaths, r.target)
 			}
 		}
 	}
 }
 
-func recordURL(res *dlInspection, tok string) {
-	u, ok := parseDownloadURL(tok)
-	if !ok {
-		return
+// interpreterExecutesStdin reports whether invoking prog with args executes
+// stdin as code (e.g. `bash`, `sh -s`, `python3`, `python3 -`, `node`, `perl`,
+// `ruby`), rather than running a local module (`python3 -m json.tool`), an
+// inline script (`python3 -c '...'`, `node -e '...'`, `perl -pe '...'`), or a
+// local script file (`python3 parse.py`).
+func interpreterExecutesStdin(prog string, args []string) bool {
+	switch {
+	case isPosixShell(prog) || prog == "csh" || prog == "tcsh" || prog == "fish":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				if i+1 >= len(args) {
+					return true
+				}
+				return isStdinPath(args[i+1])
+			}
+			if a == "-" {
+				return true
+			}
+			if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+") {
+				return isStdinPath(a)
+			}
+			if strings.HasPrefix(a, "--") {
+				if a == "--rcfile" || a == "--init-file" {
+					i++
+				}
+				continue
+			}
+			flags := a[1:]
+			optArgs := 0
+			for _, ch := range flags {
+				if ch == 'o' || ch == 'O' {
+					optArgs++
+				} else if ch == 's' && strings.HasPrefix(a, "-") {
+					return true
+				} else if ch == 'c' && strings.HasPrefix(a, "-") {
+					return false
+				}
+			}
+			i += optArgs
+		}
+		return true
+
+	case isPythonProg(prog):
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				if i+1 >= len(args) {
+					return true
+				}
+				return isStdinPath(args[i+1])
+			}
+			if a == "-" {
+				return true
+			}
+			if strings.HasPrefix(a, "--") {
+				if a == "--check-hash-based-pycs" {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				cluster := a[1:]
+				for j := 0; j < len(cluster); j++ {
+					switch cluster[j] {
+					case 'c', 'm':
+						return false
+					case 'W', 'X':
+						if j == len(cluster)-1 && i+1 < len(args) {
+							i++
+						}
+						j = len(cluster)
+					}
+				}
+				continue
+			}
+			return isStdinPath(a)
+		}
+		return true
+
+	case prog == "node" || prog == "nodejs":
+		valueFlags := map[string]bool{
+			"-r": true, "--require": true, "--import": true, "--loader": true,
+			"--experimental-loader": true, "--env-file": true, "--conditions": true,
+			"-C": true, "--input-type": true, "--title": true,
+			"--redirect-warnings": true, "--heapsnapshot-signal": true,
+			"--diagnostic-dir": true, "--cpu-prof-dir": true, "--heap-prof-dir": true,
+		}
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				if i+1 >= len(args) {
+					return true
+				}
+				return isStdinPath(args[i+1])
+			}
+			if a == "-" {
+				return true
+			}
+			if a == "--eval" || a == "--print" || strings.HasPrefix(a, "--eval=") || strings.HasPrefix(a, "--print=") {
+				return false
+			}
+			if valueFlags[a] {
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "--") {
+				continue
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				for j := 1; j < len(a); j++ {
+					if a[j] == 'e' || a[j] == 'p' {
+						return false
+					}
+					if a[j] == 'r' || a[j] == 'C' {
+						if j == len(a)-1 && i+1 < len(args) {
+							i++
+						}
+						break
+					}
+				}
+				continue
+			}
+			return isStdinPath(a)
+		}
+		return true
+
+	case prog == "perl":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				if i+1 >= len(args) {
+					return true
+				}
+				return isStdinPath(args[i+1])
+			}
+			if a == "-" {
+				return true
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				for j := 1; j < len(a); j++ {
+					if a[j] == 'e' || a[j] == 'E' {
+						return false
+					}
+					if a[j] == 'I' || a[j] == 'M' || a[j] == 'm' || a[j] == 'x' || a[j] == 'C' {
+						if j == len(a)-1 && i+1 < len(args) {
+							i++
+						}
+						break
+					}
+				}
+				continue
+			}
+			return isStdinPath(a)
+		}
+		return true
+
+	case prog == "ruby":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				if i+1 >= len(args) {
+					return true
+				}
+				return isStdinPath(args[i+1])
+			}
+			if a == "-" {
+				return true
+			}
+			if strings.HasPrefix(a, "--") {
+				if a == "--encoding" || a == "--external-encoding" || a == "--internal-encoding" {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				for j := 1; j < len(a); j++ {
+					if a[j] == 'e' {
+						return false
+					}
+					if a[j] == 'I' || a[j] == 'r' || a[j] == 'C' || a[j] == 'F' || a[j] == 'K' || a[j] == 'E' || a[j] == 'W' {
+						if j == len(a)-1 && i+1 < len(args) {
+							i++
+						}
+						break
+					}
+				}
+				continue
+			}
+			return isStdinPath(a)
+		}
+		return true
 	}
-	res.hasAnyURL = true
-	host := strings.ToLower(u.Hostname())
-	if isLoopbackHost(host) {
-		return
-	}
-	s := u.String()
-	res.urls = append(res.urls, s)
-	if host != "" && !slices.Contains(res.hosts, host) {
-		res.hosts = append(res.hosts, host)
-	}
+	return false
 }
 
-func parseDownloadURL(raw string) (*url.URL, bool) {
+func isPythonProg(prog string) bool {
+	if prog == "python" || prog == "python2" || prog == "python3" {
+		return true
+	}
+	if strings.HasPrefix(prog, "python3.") || strings.HasPrefix(prog, "python2.") {
+		rest := prog[len("python3."):]
+		if rest == "" {
+			return false
+		}
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// parseDownloadURL parses explicit-scheme URLs (including braced variable hosts
+// like `https://${HOST}/a.zip` and curl globs) as well as schemeless curl/wget
+// URLs (`naciscdn.org/a.zip`, `evil.example/install.sh`, `localhost:8080/ok.zip`).
+func parseDownloadURL(raw string) (parsedURL, bool) {
 	s := strings.Trim(strings.TrimSpace(raw), `"'(),;`)
-	u, err := url.Parse(s)
-	if err != nil {
-		return nil, false
+	if s == "" || strings.HasPrefix(s, "-") {
+		return parsedURL{}, false
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps" {
-		return nil, false
+
+	// 1. Explicit scheme (`scheme://...`).
+	if idx := strings.Index(s, "://"); idx > 0 {
+		scheme := strings.ToLower(s[:idx])
+		if scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps" {
+			return parsedURL{}, false
+		}
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			host := strings.ToLower(u.Hostname())
+			return parsedURL{
+				raw:        u.String(),
+				host:       host,
+				urlPath:    u.Path,
+				isLoopback: isLoopbackHost(host),
+			}, true
+		}
+		// Fallback for URLs rejected by net/url (e.g. `https://${HOST}/a.zip`
+		// or curl globs `https://cdn.example.org/{a,b}.zip`).
+		rest := s[idx+3:]
+		authority, urlPath := splitAuthorityAndPath(rest)
+		host := extractHostFromAuthority(authority)
+		if host == "" {
+			return parsedURL{}, false
+		}
+		lowHost := strings.ToLower(host)
+		if strings.ContainsAny(lowHost, "${}") {
+			// Dynamic/variable host: treat as external (non-loopback), omit
+			// raw variable syntax from displayed host list.
+			return parsedURL{
+				raw:        s,
+				host:       "",
+				urlPath:    urlPath,
+				isLoopback: false,
+			}, true
+		}
+		return parsedURL{
+			raw:        s,
+			host:       lowHost,
+			urlPath:    urlPath,
+			isLoopback: isLoopbackHost(lowHost),
+		}, true
 	}
-	if u.Hostname() == "" {
-		return nil, false
+
+	// 2. Schemeless URL (`naciscdn.org/a.zip`, `localhost:8080/ok.zip`, `1.2.3.4/file`).
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") ||
+		strings.HasPrefix(s, "$") || strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+		return parsedURL{}, false
 	}
-	return u, true
+	authority, urlPath := splitAuthorityAndPath(s)
+	if authority == "" {
+		return parsedURL{}, false
+	}
+	hostPart, hasPort := splitSchemelessHostPort(authority)
+	if hostPart == "" {
+		return parsedURL{}, false
+	}
+	lowHost := strings.ToLower(hostPart)
+	hasSlash := strings.HasPrefix(urlPath, "/")
+	if isLoopbackHost(lowHost) {
+		if !hasPort && !hasSlash {
+			return parsedURL{}, false
+		}
+		return parsedURL{
+			raw:        s,
+			host:       lowHost,
+			urlPath:    urlPath,
+			isLoopback: true,
+		}, true
+	}
+	if !hasPort && !hasSlash {
+		return parsedURL{}, false
+	}
+	if !looksLikeDomainOrIP(lowHost) {
+		return parsedURL{}, false
+	}
+	return parsedURL{
+		raw:        s,
+		host:       lowHost,
+		urlPath:    urlPath,
+		isLoopback: false,
+	}, true
+}
+
+func splitAuthorityAndPath(rest string) (authority, urlPath string) {
+	endAuth := len(rest)
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '/' || rest[i] == '?' || rest[i] == '#' {
+			endAuth = i
+			break
+		}
+	}
+	authority = rest[:endAuth]
+	tail := rest[endAuth:]
+	if strings.HasPrefix(tail, "/") {
+		endPath := len(tail)
+		for i := 0; i < len(tail); i++ {
+			if tail[i] == '?' || tail[i] == '#' {
+				endPath = i
+				break
+			}
+		}
+		urlPath = tail[:endPath]
+	}
+	return authority, urlPath
+}
+
+func extractHostFromAuthority(authority string) string {
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	if authority == "" {
+		return ""
+	}
+	if strings.HasPrefix(authority, "[") {
+		if closeIdx := strings.Index(authority, "]"); closeIdx > 1 {
+			return authority[1:closeIdx]
+		}
+		return ""
+	}
+	// Strip `:port` only outside `${...}` parameter expansions.
+	braceDepth := 0
+	colonIdx := -1
+	for i := 0; i < len(authority); i++ {
+		switch authority[i] {
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case ':':
+			if braceDepth == 0 {
+				colonIdx = i
+			}
+		}
+	}
+	if colonIdx > 0 {
+		return authority[:colonIdx]
+	}
+	return authority
+}
+
+func splitSchemelessHostPort(authority string) (host string, hasPort bool) {
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	if idx := strings.LastIndex(authority, ":"); idx > 0 {
+		portStr := authority[idx+1:]
+		if port, err := strconv.Atoi(portStr); err == nil && port > 0 && port <= 65535 {
+			return authority[:idx], true
+		}
+		return "", false
+	}
+	return authority, false
+}
+
+func looksLikeDomainOrIP(host string) bool {
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Is4() {
+		return true
+	}
+	if !strings.Contains(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, lbl := range labels {
+		if lbl == "" || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	if len(tld) < 2 {
+		return false
+	}
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < 'a' || tld[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func looksLikeVarURLOperand(tok string) bool {
+	s := strings.Trim(strings.TrimSpace(tok), `"'`)
+	return strings.HasPrefix(s, "$") && len(s) >= 2 && !strings.HasPrefix(s, "$(")
+}
+
+func varURLPath(tok string) string {
+	s := strings.Trim(strings.TrimSpace(tok), `"'`)
+	if idx := strings.Index(s, "/"); idx >= 0 {
+		return s[idx:]
+	}
+	return ""
+}
+
+func urlBaseName(u parsedURL) string {
+	if u.urlPath == "" {
+		return ""
+	}
+	base := path.Base(u.urlPath)
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	return base
 }
 
 func isLoopbackHost(host string) bool {
@@ -1065,17 +2536,17 @@ func isLoopbackHost(host string) bool {
 }
 
 func isStdoutDiskRedir(r redir) bool {
-	// Ignore stderr-only redirections (`2>`, `2>>`, `2>&1`).
-	if strings.HasPrefix(r.op, "2") {
-		return false
-	}
-	// fd duplication like `>&2` or `1>&2` does not write to disk.
-	if r.op == ">&" || r.op == "1>&" {
+	switch r.op {
+	case ">", ">>", ">|", "1>", "1>>", "1>|", "&>", "&>>":
+		return isDiskOutputPath(r.target)
+	case ">&", "1>&":
 		if isFDTarget(r.target) {
 			return false
 		}
+		return isDiskOutputPath(r.target)
+	default:
+		return false
 	}
-	return isDiskOutputPath(r.target)
 }
 
 func isFDTarget(target string) bool {
@@ -1088,7 +2559,13 @@ func isFDTarget(target string) bool {
 
 func isDiskOutputPath(target string) bool {
 	t := strings.Trim(strings.TrimSpace(target), `"'`)
-	return t != "" && t != "-" && t != "/dev/null"
+	if t == "" || t == "-" || t == "/dev/null" {
+		return false
+	}
+	if strings.HasPrefix(t, ">(") || strings.HasPrefix(t, "<(") {
+		return false
+	}
+	return true
 }
 
 func downloadTargets(res dlInspection) []string {
@@ -1109,71 +2586,26 @@ func downloadTargets(res dlInspection) []string {
 	for _, p := range res.outPaths {
 		add(p)
 	}
-	// Curl's per-`--next` transfer groups fail closed without positional index
-	// coupling: for any group carrying external URLs, every explicit disk `-o`
-	// path is recorded unconditionally, and whenever `-O` or `--remote-name-all`
-	// is present in the group, every external URL's basename (joined with that
-	// group's `--output-dir`) is also recorded. No omitted curl flag, loopback
-	// URL, variable URL, or schemeless operand can ever shift or drop a target.
-	for _, grp := range res.curlGroups {
-		if len(grp.extURLs) == 0 || (len(grp.outputs) == 0 && !grp.remoteNameAll) {
-			continue
-		}
-		hasRemoteName := grp.remoteNameAll
-		for _, spec := range grp.outputs {
-			if spec.remoteName {
-				hasRemoteName = true
-			} else if isDiskOutputPath(spec.path) {
-				add(joinDirWith(grp.outDir, spec.path))
-			}
-		}
-		if hasRemoteName {
-			for _, raw := range grp.extURLs {
-				if u, err := url.Parse(raw); err == nil {
-					base := path.Base(u.Path)
-					if base != "" && base != "." && base != "/" {
-						add(joinDirWith(grp.outDir, base))
-					}
-				}
-			}
-		}
-	}
 	// Default URL-derived targets (e.g. wget/aria2c/fetch without -O, even if
 	// stdout was redirected via `> file`, honoring -P / --directory-prefix).
 	if len(out) == 0 || res.writesDefaultURLFile {
-		for _, raw := range res.urls {
-			if u, err := url.Parse(raw); err == nil {
-				base := path.Base(u.Path)
-				if base != "" && base != "." && base != "/" {
-					add(joinDirWith(res.outDir, base))
-				}
+		for _, u := range res.urls {
+			if base := urlBaseName(u); base != "" {
+				add(joinDirWith(res.outDir, base))
 			}
 		}
 	}
 	return out
 }
 
-func allOutputPaths(res dlInspection) []string {
-	out := make([]string, 0, len(res.outPaths)+len(res.curlGroups))
-	out = append(out, res.outPaths...)
-	for _, grp := range res.curlGroups {
-		for _, spec := range grp.outputs {
-			if !spec.remoteName && isDiskOutputPath(spec.path) {
-				out = append(out, spec.path)
-			}
-		}
-	}
-	return out
-}
-
-func anyArchiveOrBinary(urls, outPaths []string) bool {
+func anyArchiveOrBinary(urls []parsedURL, outPaths []string) bool {
 	for _, p := range outPaths {
 		if hasArchiveOrBinaryExt(p) {
 			return true
 		}
 	}
-	for _, raw := range urls {
-		if u, err := url.Parse(raw); err == nil && hasArchiveOrBinaryExt(u.Path) {
+	for _, u := range urls {
+		if hasArchiveOrBinaryExt(u.urlPath) {
 			return true
 		}
 	}
@@ -1196,17 +2628,45 @@ func hasArchiveOrBinaryExt(p string) bool {
 	return false
 }
 
-// unwrapCommand strips leading shell prompts, Dockerfile RUN / CI workflow run:
-// prefixes, VAR=value assignments, env wrappers, and privilege wrappers
-// (sudo, doas, pkexec).
+// unwrapCommand strips leading shell prompts, shell control keywords
+// (`if`/`then`/`elif`/`else`/`do`/`while`/`until`/`!`/`{`), Makefile recipe
+// prefixes (`@`, `+`, `-`), Dockerfile `RUN [--mount=...]`, CI workflow `run:`,
+// `VAR=value` assignments, and wrapper commands (`env`, `sudo`, `doas`,
+// `pkexec`, `command`, `exec`, `nohup`, `time`).
 func unwrapCommand(args []string) []string {
 	for len(args) > 0 {
 		head := args[0]
+
+		// Strip Makefile recipe prefixes (`@curl`, `@-curl`, `+@curl`, `-curl`).
+		if stripped, ok := stripMakefilePrefix(head); ok {
+			if stripped == "" {
+				args = args[1:]
+				continue
+			}
+			args = append([]string{stripped}, args[1:]...)
+			head = stripped
+		}
+
 		switch {
-		case head == "$" || head == "-":
+		case head == "$" || head == "-" || head == "!" || head == "{" || head == "}":
 			args = args[1:]
 			continue
-		case strings.EqualFold(head, "RUN") || strings.EqualFold(head, "run:"):
+		case head == "if" || head == "then" || head == "elif" || head == "else" ||
+			head == "do" || head == "while" || head == "until":
+			args = args[1:]
+			continue
+		case strings.EqualFold(head, "RUN"):
+			args = args[1:]
+			// Strip BuildKit Dockerfile flags (`RUN --mount=... --network=...`).
+			for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+				if args[0] == "--" {
+					args = args[1:]
+					break
+				}
+				args = args[1:]
+			}
+			continue
+		case strings.EqualFold(head, "run:"):
 			args = args[1:]
 			continue
 		case envAssignRE.MatchString(head):
@@ -1221,11 +2681,130 @@ func unwrapCommand(args []string) []string {
 		case "sudo", "doas", "pkexec":
 			args = stripPrivilegeArgs(prog, args[1:])
 			continue
-		case "command", "exec", "nohup", "time":
-			args = args[1:]
+		case "command":
+			args = stripCommandBuiltinArgs(args[1:])
+			continue
+		case "exec":
+			args = stripExecArgs(args[1:])
+			continue
+		case "time":
+			args = stripTimeArgs(args[1:])
+			continue
+		case "nohup":
+			args = stripDoubleDash(args[1:])
 			continue
 		}
 		break
+	}
+	return args
+}
+
+func stripMakefilePrefix(head string) (string, bool) {
+	if head == "" {
+		return head, false
+	}
+	// `@` and `+` are never valid normal command prefixes outside Makefile recipes.
+	if head[0] == '@' || head[0] == '+' {
+		return strings.TrimLeft(head, "@+-"), true
+	}
+	// A leading `-` attached to a known command/wrapper/keyword (e.g. `-curl`,
+	// `-@curl`, `-sh`) is a Makefile ignore-error recipe prefix.
+	if head[0] == '-' && len(head) > 1 && head[1] != '-' {
+		rest := strings.TrimLeft(head, "@+-")
+		if rest != "" {
+			base := strings.ToLower(path.Base(rest))
+			if head[1] == '@' || head[1] == '+' || isKnownCommandOrWrapper(base) {
+				return rest, true
+			}
+		}
+	}
+	return head, false
+}
+
+func isKnownCommandOrWrapper(prog string) bool {
+	switch prog {
+	case "curl", "wget", "aria2c", "fetch", "iwr", "invoke-webrequest",
+		"sh", "bash", "zsh", "dash", "ksh", "ash",
+		"env", "sudo", "doas", "pkexec", "command", "exec", "nohup", "time",
+		"if", "then", "elif", "else", "do", "while", "until",
+		"gpg", "gpg2", "gpgv", "gpgv2", "cosign", "minisign", "openssl":
+		return true
+	}
+	return hashProgs[prog]
+}
+
+func stripCommandBuiltinArgs(args []string) []string {
+	i := 0
+	for i < len(args) {
+		tok := args[i]
+		if tok == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		// `command -v` / `command -V` only queries the path, never executes.
+		if strings.ContainsAny(tok[1:], "vV") {
+			return nil
+		}
+		i++
+	}
+	if i >= len(args) {
+		return nil
+	}
+	return args[i:]
+}
+
+func stripExecArgs(args []string) []string {
+	i := 0
+	for i < len(args) {
+		tok := args[i]
+		if tok == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		if tok == "-a" && i+1 < len(args) {
+			i += 2
+			continue
+		}
+		i++
+	}
+	if i >= len(args) {
+		return nil
+	}
+	return args[i:]
+}
+
+func stripTimeArgs(args []string) []string {
+	i := 0
+	for i < len(args) {
+		tok := args[i]
+		if tok == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		if (tok == "-f" || tok == "--format" || tok == "-o" || tok == "--output") && i+1 < len(args) {
+			i += 2
+			continue
+		}
+		i++
+	}
+	if i >= len(args) {
+		return nil
+	}
+	return args[i:]
+}
+
+func stripDoubleDash(args []string) []string {
+	if len(args) > 0 && args[0] == "--" {
+		return args[1:]
 	}
 	return args
 }
@@ -1238,7 +2817,7 @@ func stripEnvWrapper(args []string) []string {
 			i++
 			break
 		}
-		if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" {
+		if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" || tok == "-S" || tok == "--split-string" {
 			i += 2
 			continue
 		}
@@ -1350,31 +2929,116 @@ func extractShellCScript(args []string) string {
 	return ""
 }
 
-// upstreamReadsLocalManifest reports whether an upstream pipeline starts by
-// reading a real local checksum manifest file via `cat <file>` (never stdin or
-// /dev/null) and passes it only through pure passive stream filters (never
-// hash generators, downloaders, subshells, or echo/printf).
-func upstreamReadsLocalManifest(upstream []stage) bool {
-	if len(upstream) == 0 || !stagesArePureFilters(upstream[1:]) {
-		return false
-	}
-	args, _ := splitArgsAndRedirs(upstream[0].tokens)
-	args = unwrapCommand(args)
-	if len(args) < 2 {
-		return false
-	}
-	if strings.ToLower(path.Base(args[0])) != "cat" {
-		return false
-	}
-	for _, a := range args[1:] {
-		if a == "--" {
+// scanBalancedParen scans from start (immediately after an opening `(`) until
+// the matching closing `)`, respecting single/double quotes and backslash
+// escapes. Returns the inner substring, the index of the closing `)`, and ok.
+func scanBalancedParen(s string, start int) (inner string, endIdx int, ok bool) {
+	depth := 1
+	var quote byte
+	for j := start; j < len(s); j++ {
+		ch := s[j]
+		if quote == '\'' {
+			if ch == '\'' {
+				quote = 0
+			}
 			continue
 		}
-		if !strings.HasPrefix(a, "-") && !isStdinPath(a) && path.Clean(strings.TrimSpace(a)) != "/dev/null" {
-			return true
+		if quote == '"' {
+			if ch == '\\' && j+1 < len(s) {
+				j++
+				continue
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\\' && j+1 < len(s) {
+			j++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		switch ch {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return s[start:j], j, true
+			}
 		}
 	}
-	return false
+	return "", start, false
+}
+
+// scanBalancedBrace scans from start (immediately after `{` followed by
+// whitespace) until a matching closing `}` outside quotes, respecting nested
+// brace groups.
+func scanBalancedBrace(s string, start int) (inner string, endIdx int, ok bool) {
+	depth := 1
+	var quote byte
+	for j := start; j < len(s); j++ {
+		ch := s[j]
+		if quote == '\'' {
+			if ch == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if quote == '"' {
+			if ch == '\\' && j+1 < len(s) {
+				j++
+				continue
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\\' && j+1 < len(s) {
+			j++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		switch ch {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start:j], j, true
+			}
+		}
+	}
+	return "", start, false
+}
+
+// scanBacktick scans from start (immediately after an opening `` ` ``) until
+// the closing unescaped backtick.
+func scanBacktick(s string, start int, inDoubleQuote bool) (inner string, endIdx int, ok bool) {
+	var b strings.Builder
+	for j := start; j < len(s); j++ {
+		ch := s[j]
+		if ch == '\\' && j+1 < len(s) {
+			next := s[j+1]
+			if next == '`' || next == '$' || next == '\\' || (inDoubleQuote && next == '"') {
+				b.WriteByte(next)
+				j++
+				continue
+			}
+		}
+		if ch == '`' {
+			return b.String(), j, true
+		}
+		b.WriteByte(ch)
+	}
+	return "", start, false
 }
 
 // parsePipelines performs quote-aware, continuation-aware, comment-stripping
@@ -1384,9 +3048,9 @@ func parsePipelines(s string) []pipeline {
 	var curStages []stage
 	var curToks []token
 	var cur strings.Builder
+	var curSubsts []string
 
 	var quote byte
-	substDepth := 0
 	inTok := false
 	tokQuoted := false
 
@@ -1395,8 +3059,14 @@ func parsePipelines(s string) []pipeline {
 
 	flushWord := func() {
 		if inTok {
-			curToks = append(curToks, token{kind: tokWord, val: cur.String(), quoted: tokQuoted})
+			curToks = append(curToks, token{
+				kind:   tokWord,
+				val:    cur.String(),
+				quoted: tokQuoted,
+				substs: curSubsts,
+			})
 			cur.Reset()
+			curSubsts = nil
 			inTok = false
 			tokQuoted = false
 		}
@@ -1431,7 +3101,8 @@ func parsePipelines(s string) []pipeline {
 			continue
 		}
 
-		// Inside double quotes: handle escapes, line continuations, and closing quote.
+		// Inside double quotes: handle escapes, line continuations, command
+		// substitutions `$(...)` and `` `...` ``, and closing quote.
 		if quote == '"' {
 			if ch == '\\' && i+1 < len(s) {
 				next := s[i+1]
@@ -1449,6 +3120,26 @@ func parsePipelines(s string) []pipeline {
 					continue
 				}
 			}
+			if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+				if inner, endIdx, ok := scanBalancedParen(s, i+2); ok {
+					cur.WriteString("$(")
+					cur.WriteString(inner)
+					cur.WriteByte(')')
+					curSubsts = append(curSubsts, inner)
+					i = endIdx
+					continue
+				}
+			}
+			if ch == '`' {
+				if inner, endIdx, ok := scanBacktick(s, i+1, true); ok {
+					cur.WriteByte('`')
+					cur.WriteString(inner)
+					cur.WriteByte('`')
+					curSubsts = append(curSubsts, inner)
+					i = endIdx
+					continue
+				}
+			}
 			if ch == '"' {
 				quote = 0
 			} else {
@@ -1457,20 +3148,7 @@ func parsePipelines(s string) []pipeline {
 			continue
 		}
 
-		// Inside command substitution `$(...)`: keep nested characters in the current word.
-		if substDepth > 0 {
-			switch ch {
-			case '(':
-				substDepth++
-			case ')':
-				substDepth--
-			}
-			cur.WriteByte(ch)
-			inTok = true
-			continue
-		}
-
-		// Outside quotes and command substitution:
+		// Outside quotes:
 		// Backslash line continuation (`\` + `\n` or `\r\n`) joins lines cleanly.
 		if ch == '\\' && i+1 < len(s) {
 			if s[i+1] == '\n' {
@@ -1487,12 +3165,64 @@ func parsePipelines(s string) []pipeline {
 			continue
 		}
 
+		// Command substitution `$(...)`.
 		if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
-			substDepth = 1
-			cur.WriteString("$(")
-			i++
-			inTok = true
+			if inner, endIdx, ok := scanBalancedParen(s, i+2); ok {
+				cur.WriteString("$(")
+				cur.WriteString(inner)
+				cur.WriteByte(')')
+				curSubsts = append(curSubsts, inner)
+				inTok = true
+				i = endIdx
+				continue
+			}
+		}
+
+		// Backtick command substitution `` `...` ``.
+		if ch == '`' {
+			if inner, endIdx, ok := scanBacktick(s, i+1, false); ok {
+				cur.WriteByte('`')
+				cur.WriteString(inner)
+				cur.WriteByte('`')
+				curSubsts = append(curSubsts, inner)
+				inTok = true
+				i = endIdx
+				continue
+			}
+		}
+
+		// Process substitution `<(...)` and `>(...)`.
+		if (ch == '<' || ch == '>') && i+1 < len(s) && s[i+1] == '(' {
+			if inner, endIdx, ok := scanBalancedParen(s, i+2); ok {
+				flushWord()
+				curToks = append(curToks, token{
+					kind:   tokWord,
+					val:    string(ch) + "(" + inner + ")",
+					substs: []string{inner},
+				})
+				i = endIdx
+				continue
+			}
+		}
+
+		// Standalone subshell `(...)` at the start of a word.
+		if ch == '(' && !inTok {
+			if inner, endIdx, ok := scanBalancedParen(s, i+1); ok {
+				curToks = append(curToks, token{kind: tokSubshell, val: inner})
+				i = endIdx
+				continue
+			}
 			continue
+		}
+
+		// Standalone brace group `{ ...; }` at the start of a stage.
+		if ch == '{' && !inTok && len(curToks) == 0 && i+1 < len(s) &&
+			(s[i+1] == ' ' || s[i+1] == '\t' || s[i+1] == '\n' || s[i+1] == '\r') {
+			if inner, endIdx, ok := scanBalancedBrace(s, i+1); ok {
+				curToks = append(curToks, token{kind: tokSubshell, val: inner})
+				i = endIdx
+				continue
+			}
 		}
 
 		if ch == '\'' || ch == '"' {
@@ -1554,6 +3284,31 @@ func parsePipelines(s string) []pipeline {
 				}
 				stageStart = i + 1
 			}
+		case '<':
+			fdPrefix := ""
+			if inTok && !tokQuoted && cur.String() == "0" {
+				fdPrefix = "0"
+				cur.Reset()
+				inTok = false
+			} else {
+				flushWord()
+			}
+			op := fdPrefix + "<"
+			if i+1 < len(s) {
+				switch s[i+1] {
+				case '<':
+					op += "<"
+					i++
+					if i+1 < len(s) && (s[i+1] == '<' || s[i+1] == '-') {
+						op += string(s[i+1])
+						i++
+					}
+				case '&', '>':
+					op += string(s[i+1])
+					i++
+				}
+			}
+			curToks = append(curToks, token{kind: tokRedir, val: op})
 		case '>':
 			// Check for fd prefix (`1>` or `2>`) if that's the entire unquoted current word.
 			fdPrefix := ""
