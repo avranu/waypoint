@@ -195,6 +195,24 @@ func TestPlanLine(t *testing.T) {
 		{name: "saturated non-urgent batch behind urgent candidate covering all urgent entries is kept", snap: lineSnap{
 			Entries: []lineEntry{urgentE(e(1)), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 3,
 			Cands: []lineCand{urgentC(cand(5, candRunning, 1, 2)), cand(6, candRunning, 1, 2, 3)}}},
+		{name: "saturated rerun-exhausted failing urgent candidate does not shield non-urgent batch", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
+			Cands: []lineCand{urgentC(rerun(cand(5, candFailed, 1, 2))), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), ends(5, endBatchSplit), start(1)}},
+		{name: "saturated urgent candidate due for rerun still shields speculative non-urgent batch", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
+			Cands: []lineCand{urgentC(cand(5, candFailed, 1, 2)), cand(6, candRunning, 1, 2, 3)}}, want: []lineAction{{Kind: lineRerun, Cand: 5}}},
+		{name: "failed non-urgent candidate before rerun upgrades to urgent lane instead of rerunning normally", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1))},
+			Cands:   []lineCand{cand(5, candFailed, 1)}}, want: []lineAction{ends(5, endUrgentLane), startUrgent(1)}},
+		{name: "saturated failed non-urgent batch before rerun upgrades to isolated urgent prefix", snap: lineSnap{
+			Entries: []lineEntry{e(1), urgentE(e(2)), e(3)}, Saturated: true, BatchDepth: 4,
+			Cands: []lineCand{cand(6, candFailed, 1, 2, 3)}}, want: []lineAction{ends(6, endUrgentLane), startUrgent(1, 2)}},
+		{name: "failed non-urgent candidate already reran still ejects urgent front", snap: lineSnap{
+			Entries: []lineEntry{urgentE(e(1))},
+			Cands:   []lineCand{rerun(cand(5, candFailed, 1))}}, want: []lineAction{eject(1, 5, false)}},
+		{name: "red base base-only failed non-urgent candidate ends base_red even when front is urgent", snap: lineSnap{
+			BaseRed: true, Entries: []lineEntry{urgentE(e(1))},
+			Cands: []lineCand{baseOnly(cand(5, candFailed, 1))}}, want: []lineAction{ends(5, endBaseRed)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

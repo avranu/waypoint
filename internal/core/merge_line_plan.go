@@ -264,18 +264,25 @@ func planLine(s lineSnap) []lineAction {
 		return nil
 	}
 	var acts []lineAction
+	// candWillRerun reports whether a failed candidate will be rerun in place
+	// rather than ended or ejected.
+	candWillRerun := func(c lineCand) bool {
+		return c.State == candFailed && !c.Reran && !(c.BaseOnly && s.BaseRed && !s.FrontFixes)
+	}
 	// urgentCover: the longest prefix already covered by a live urgent
-	// candidate, a passed candidate, or the front's own full run on tip
-	// (running or passed). Under saturation, a non-urgent speculative
-	// candidate beyond urgentCover is only cancelled if its uncovered tail
-	// contains an urgent entry, so speculative batches behind covered urgent
-	// entries are not churned while uncovered urgent entries still upgrade.
+	// candidate (running or about to rerun), a passed candidate, or the
+	// front's own full run on tip (running or passed). Under saturation, a
+	// non-urgent speculative candidate beyond urgentCover is only cancelled if
+	// its uncovered tail contains an urgent entry, so speculative batches
+	// behind covered urgent entries are not churned while uncovered urgent
+	// entries still upgrade.
 	urgentCover := 0
 	if len(s.Entries) > 0 && s.Entries[0].OnTip && (s.Entries[0].FullRunning || s.Entries[0].FullPassed) {
 		urgentCover = 1
 	}
 	for _, c := range s.Cands {
-		if n := c.covers(s.Entries); n > urgentCover && c.State != candLost && (c.Urgent || c.State == candPassed) {
+		n := c.covers(s.Entries)
+		if n > urgentCover && (c.State == candPassed || (c.Urgent && (c.State == candRunning || candWillRerun(c)))) {
 			urgentCover = n
 		}
 	}
@@ -288,7 +295,7 @@ func planLine(s lineSnap) []lineAction {
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: why, End: end})
 		case c.State == candLost:
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "its run never came or never ended", End: endLost})
-		case c.State == candRunning && !c.Urgent && (s.Entries[n-1].Urgent || (s.Saturated && n > urgentCover && entriesUrgent(s.Entries[urgentCover:n]))):
+		case (c.State == candRunning || candWillRerun(c)) && !c.Urgent && (s.Entries[n-1].Urgent || (s.Saturated && n > urgentCover && entriesUrgent(s.Entries[urgentCover:n]))):
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "an urgent pull request needs the urgent CI lane", End: endUrgentLane})
 		default:
 			if _, dup := by[n]; dup {
