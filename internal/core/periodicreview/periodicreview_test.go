@@ -1094,19 +1094,22 @@ func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
 		WindowDays: 7,
 		CI: CISnapshot{
 			BrokenDefaultBranches: []BrokenDefaultBranch{
-				{ProjectKey: "WP", Repo: "Acme/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
+				{ProjectKey: "WP", ForgeID: 1, Repo: "Acme/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
 			},
 			FleetBrokenDefaultBranches: []BrokenDefaultBranch{
-				// Duplicate repo/branch should be deduplicated in the anomaly summary.
-				{ProjectKey: "WP", Repo: "acme/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
-				{ProjectKey: "OPEN", Repo: "Acme/openllms", Branch: "main", RunNumber: 88, Status: "cancelled", SHA: "def5678", AgeSec: 7200},
+				// Same-forge duplicate repo/branch should be deduplicated in the anomaly summary.
+				{ProjectKey: "WP", ForgeID: 1, Repo: "acme/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
+				// Same repo/branch on a DIFFERENT forge must NOT be collapsed (c12254).
+				{ProjectKey: "MIRROR", ForgeID: 2, Repo: "Acme/waypoint", Branch: "main", RunNumber: 99, Status: "failure", SHA: "fed9876", AgeSec: 1800},
+				{ProjectKey: "OPEN", ForgeID: 1, Repo: "Acme/openllms", Branch: "main", RunNumber: 88, Status: "cancelled", SHA: "def5678", AgeSec: 7200},
 			},
 			GreenUnarmedDrafts: []GreenUnarmedDraft{
-				{ProjectKey: "WP", Repo: "Acme/waypoint", Number: 901, Title: "Acme/waypoint#901 is a green unarmed draft (idle 3h)"},
+				{ProjectKey: "WP", ForgeID: 1, Repo: "Acme/waypoint", Number: 901, Title: "Acme/waypoint#901 is a green unarmed draft (idle 3h)"},
 			},
 			FleetGreenUnarmedDrafts: []GreenUnarmedDraft{
-				{ProjectKey: "WP", Repo: "acme/waypoint", Number: 901, Title: "duplicate"},
-				{ProjectKey: "OPEN", Repo: "Acme/openllms", Number: 550, Title: "Acme/openllms#550 is a green unarmed draft (idle 4h)"},
+				{ProjectKey: "WP", ForgeID: 1, Repo: "acme/waypoint", Number: 901, Title: "duplicate"},
+				{ProjectKey: "MIRROR", ForgeID: 2, Repo: "Acme/waypoint", Number: 901, Title: "distinct forge draft"},
+				{ProjectKey: "OPEN", ForgeID: 1, Repo: "Acme/openllms", Number: 550, Title: "Acme/openllms#550 is a green unarmed draft (idle 4h)"},
 			},
 		},
 	}
@@ -1125,18 +1128,18 @@ func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
 	if mainRed == nil {
 		t.Fatalf("expected main_red anomaly, got %+v", snap.Anomalies)
 	}
-	if mainRed.Severity != "high" || mainRed.Value != "2" {
-		t.Fatalf("main_red = %+v, want severity=high value=2", mainRed)
+	if mainRed.Severity != "high" || mainRed.Value != "3" {
+		t.Fatalf("main_red = %+v, want severity=high value=3", mainRed)
 	}
-	if !strings.Contains(mainRed.Summary, "Acme/waypoint main") || !strings.Contains(mainRed.Summary, "Acme/openllms main") {
-		t.Fatalf("main_red summary missing repos: %q", mainRed.Summary)
+	if !strings.Contains(mainRed.Summary, "Acme/waypoint main") || !strings.Contains(mainRed.Summary, "Acme/openllms main") || !strings.Contains(mainRed.Summary, "run #99") {
+		t.Fatalf("main_red summary missing repos/forge run: %q", mainRed.Summary)
 	}
 
 	if greenDraft == nil {
 		t.Fatalf("expected green_unarmed_draft anomaly, got %+v", snap.Anomalies)
 	}
-	if greenDraft.Severity != "medium" || greenDraft.Value != "2" {
-		t.Fatalf("green_unarmed_draft = %+v, want severity=medium value=2", greenDraft)
+	if greenDraft.Severity != "medium" || greenDraft.Value != "3" {
+		t.Fatalf("green_unarmed_draft = %+v, want severity=medium value=3", greenDraft)
 	}
 	if !strings.Contains(greenDraft.Summary, "Acme/waypoint#901") || !strings.Contains(greenDraft.Summary, "Acme/openllms#550") {
 		t.Fatalf("green_unarmed_draft summary missing PRs: %q", greenDraft.Summary)

@@ -270,11 +270,12 @@ func (s *Service) collectGreenUnarmedDrafts(
 	}
 	_ = rows.Close()
 
-	toDrafts := func(findings []CIFinding, keyFor func(string) string) []periodicreview.GreenUnarmedDraft {
+	toDrafts := func(fid int64, findings []CIFinding, keyFor func(string) string) []periodicreview.GreenUnarmedDraft {
 		out := make([]periodicreview.GreenUnarmedDraft, 0, len(findings))
 		for _, f := range findings {
 			out = append(out, periodicreview.GreenUnarmedDraft{
 				ProjectKey: keyFor(f.Repo),
+				ForgeID:    fid,
 				Repo:       f.Repo,
 				Number:     f.PR,
 				Title:      f.Title,
@@ -310,12 +311,16 @@ func (s *Service) collectGreenUnarmedDrafts(
 				allErr = errors.Join(allErr, err)
 				continue
 			}
-			out = append(out, toDrafts(findings, func(repo string) string {
+			out = append(out, toDrafts(fid, findings, func(repo string) string {
 				return keys[repoKey{forgeID: fid, repo: strings.ToLower(repo)}]
 			})...)
 		}
 		slices.SortStableFunc(out, func(a, b periodicreview.GreenUnarmedDraft) int {
-			return stdcmp.Or(strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)), stdcmp.Compare(a.Number, b.Number))
+			return stdcmp.Or(
+				strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)),
+				stdcmp.Compare(a.ForgeID, b.ForgeID),
+				stdcmp.Compare(a.Number, b.Number),
+			)
 		})
 		return out, allErr
 	}
@@ -536,7 +541,7 @@ func (s *Service) collectBrokenDefaultBranches(
 					latestPerWorkflow = nil
 					break
 				}
-				wfKey := strings.ToLower(strings.TrimSpace(r.workflow))
+				wfKey := strings.TrimSpace(r.workflow)
 				if seenWF[wfKey] {
 					continue
 				}
@@ -568,6 +573,7 @@ func (s *Service) collectBrokenDefaultBranches(
 			}
 			item := periodicreview.BrokenDefaultBranch{
 				ProjectKey: sp.projectKey,
+				ForgeID:    sp.forgeID,
 				Repo:       sp.repo,
 				Branch:     branch,
 				RunNumber:  r.number,

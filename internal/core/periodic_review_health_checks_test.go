@@ -1708,7 +1708,84 @@ func TestPeriodicReviewDetectsGreenUnarmedDraftAndMainRed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HealthSnapshot with master default branch: %v", err)
 	}
-	if len(resMaster.Snapshot.CI.BrokenDefaultBranches) != 1 || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Repo != "Acme/legacy" || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Branch != "master" {
-		t.Fatalf("expected broken master default branch for Acme/legacy, got %+v", resMaster.Snapshot.CI.BrokenDefaultBranches)
+	if len(resMaster.Snapshot.CI.BrokenDefaultBranches) != 1 || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Repo != "Acme/legacy" || resMaster.Snapshot.CI.BrokenDefaultBranches[0].Branch != "master" || resMaster.Snapshot.CI.BrokenDefaultBranches[0].ForgeID != forgeID {
+		t.Fatalf("expected broken master default branch for Acme/legacy with ForgeID=%d, got %+v", forgeID, resMaster.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 9. Workflow identifiers are case-sensitive (c12253): a passing newer CI.yml run (#58)
+	// on the same commit must NOT mask an older failed ci.yml run (#57b -> #575) on main.
+	oneMinAgo := now.Add(-1 * time.Minute).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 58, 'ci.yml', 'push', 'main', 'sha58', 'failure', ?),
+		      (?, 'Acme/waypoint', 59, 'CI.yml', 'push', 'main', 'sha58', 'success', ?)`,
+		forgeID, oneMinAgo-1000,
+		forgeID, oneMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resCaseWF, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot with case-distinct workflows: %v", err)
+	}
+	foundWaypoint58 := false
+	for _, m := range resCaseWF.Snapshot.CI.BrokenDefaultBranches {
+		if m.ForgeID == forgeID && m.Repo == "Acme/waypoint" && m.RunNumber == 58 {
+			foundWaypoint58 = true
+		}
+	}
+	if !foundWaypoint58 {
+		t.Fatalf("passing CI.yml #59 masked distinct failed ci.yml #58: %+v", resCaseWF.Snapshot.CI.BrokenDefaultBranches)
+	}
+
+	// 10. Distinct forges with identical repo slug (c12254): both broken default branches
+	// and both green unarmed drafts must retain ForgeID and stay distinct in anomaly summaries.
+	var forge2ID int64
+	if err := ae.s.db.W.QueryRow(`INSERT INTO forges(name, kind, base_url, created_at) VALUES('fg2','forgejo','https://git2.test',?) RETURNING id`, now.UnixMilli()).Scan(&forge2ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES(?, ?, 'Acme/waypoint', ?)`, ae.p.ID, forge2ID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, status, created_at)
+		VALUES(?, 'Acme/waypoint', 70, 'ci.yml', 'push', 'main', 'sha70', 'failure', ?)`,
+		forge2ID, oneMinAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`
+		INSERT INTO pull_requests(
+			forge_id, repo, number, title, state, url, base_ref, head_ref,
+			head_sha, head_at, ci_state, ci_sha, created_at, updated_at
+		) VALUES(?, 'Acme/waypoint', 901, 'Draft on forge 1', 'draft', 'https://git.test/Acme/waypoint/pulls/901',
+			'main', 'feat/f1', 'shaf1', ?, 'passed', 'shaf1', ?, ?),
+		        (?, 'Acme/waypoint', 901, 'Draft on forge 2', 'draft', 'https://git2.test/Acme/waypoint/pulls/901',
+			'main', 'feat/f2', 'shaf2', ?, 'passed', 'shaf2', ?, ?)`,
+		forgeID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
+		forge2ID, threeHoursAgo, threeHoursAgo, threeHoursAgo,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resMultiForge, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, ae.p.Key, 7)
+	if err != nil {
+		t.Fatalf("HealthSnapshot across two forges: %v", err)
+	}
+	var mainRedAnom, greenAnom *periodicreview.Anomaly
+	for i := range resMultiForge.Snapshot.Anomalies {
+		switch resMultiForge.Snapshot.Anomalies[i].Code {
+		case "main_red":
+			mainRedAnom = &resMultiForge.Snapshot.Anomalies[i]
+		case "green_unarmed_draft":
+			greenAnom = &resMultiForge.Snapshot.Anomalies[i]
+		}
+	}
+	// Broken mains: forge1 Acme/legacy:master + forge1 Acme/waypoint:main + forge2 Acme/waypoint:main = 3.
+	if mainRedAnom == nil || mainRedAnom.Value != "3" {
+		t.Fatalf("multi-forge main_red anomaly = %+v, want value=3 (mains=%+v)", mainRedAnom, resMultiForge.Snapshot.CI.BrokenDefaultBranches)
+	}
+	// Green unarmed drafts: forge1 Acme/waypoint#901 + forge2 Acme/waypoint#901 + forge1 Acme/waypoint#902 = 3.
+	if greenAnom == nil || greenAnom.Value != "3" {
+		t.Fatalf("multi-forge green_unarmed_draft anomaly = %+v, want value=3 (drafts=%+v)", greenAnom, resMultiForge.Snapshot.CI.GreenUnarmedDrafts)
 	}
 }

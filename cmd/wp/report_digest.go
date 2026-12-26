@@ -97,7 +97,8 @@ type digestStateFile struct {
 }
 
 type digestScopeState struct {
-	Headings map[string][]string `json:"headings"`
+	Headings map[string][]string          `json:"headings"`
+	Levels   map[string]map[string]string `json:"levels,omitempty"`
 }
 
 func cmdReportDigest(c *cli, args []string) error {
@@ -493,6 +494,9 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 	if scopeState.Headings == nil {
 		scopeState.Headings = map[string][]string{}
 	}
+	if scopeState.Levels == nil {
+		scopeState.Levels = map[string]map[string]string{}
+	}
 
 	order := []struct {
 		key   string
@@ -515,6 +519,7 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 			continue
 		}
 		var prevSet map[string]bool
+		var prevLevels map[string]string
 		if canSave {
 			if prevKeys, exists := scopeState.Headings[spec.key]; exists {
 				prevSet = make(map[string]bool, len(prevKeys))
@@ -522,11 +527,12 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 					prevSet[k] = true
 				}
 			}
+			prevLevels = scopeState.Levels[spec.key]
 		}
 		first := prevSet == nil
 		var fresh []digestItem
 		for k, item := range cur {
-			if opt.showAll || first || !prevSet[k] {
+			if opt.showAll || first || !prevSet[k] || digestSeverityIncreased(prevLevels[k], item) {
 				fresh = append(fresh, item)
 			}
 		}
@@ -558,17 +564,25 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 		// drop state and trigger duplicate escalations on recovery.
 		if canSave {
 			merged := make(map[string]bool, len(cur)+len(prevSet))
-			for k := range cur {
+			nextLevels := make(map[string]string, len(cur)+len(prevSet))
+			for k, item := range cur {
 				merged[k] = true
+				nextLevels[k] = digestItemSeverity(item)
 			}
 			if partialHeadings[spec.key] {
 				for k := range prevSet {
 					merged[k] = true
+					if _, inCur := cur[k]; !inCur && prevLevels[k] != "" {
+						nextLevels[k] = prevLevels[k]
+					}
 				}
 			} else if spec.key == "system" && !autopilotOK {
 				for k := range prevSet {
 					if strings.HasPrefix(k, "quota_paused:") {
 						merged[k] = true
+						if _, inCur := cur[k]; !inCur && prevLevels[k] != "" {
+							nextLevels[k] = prevLevels[k]
+						}
 					}
 				}
 			}
@@ -578,6 +592,11 @@ func (c *cli) collectDigest(ctx context.Context, opt digestOptions) (digestResul
 			}
 			slices.Sort(allKeys)
 			scopeState.Headings[spec.key] = allKeys
+			if len(nextLevels) > 0 {
+				scopeState.Levels[spec.key] = nextLevels
+			} else {
+				delete(scopeState.Levels, spec.key)
+			}
 		}
 
 		actionable += len(fresh)
@@ -681,6 +700,7 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 		}
 		var d struct {
 			Pulls []struct {
+				ID     int64  `json:"id"`
 				Repo   string `json:"repo"`
 				Number int    `json:"number"`
 				State  string `json:"state"`
@@ -714,7 +734,12 @@ func (c *cli) fetchDigestPulls(ctx context.Context, opt digestOptions) (int, map
 			if p.Repo != "" {
 				repos[strings.ToLower(p.Repo)] = true
 			}
-			k := fmt.Sprintf("pr:%s#%d", strings.ToLower(p.Repo), p.Number)
+			var k string
+			if p.ID > 0 {
+				k = fmt.Sprintf("pr:%d:%s#%d", p.ID, strings.ToLower(p.Repo), p.Number)
+			} else {
+				k = fmt.Sprintf("pr:%s#%d", strings.ToLower(p.Repo), p.Number)
+			}
 			seenAll[k] = true
 			if strings.ToLower(p.CI) != "failed" {
 				continue
@@ -1103,7 +1128,10 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 		if strings.TrimSpace(f.Next) != "" {
 			line += " (next: " + strings.TrimSpace(f.Next) + ")"
 		}
-		items[k] = digestItem{Key: k, Line: strings.Join(strings.Fields(line), " "), Kind: f.Kind, Level: f.Level, Repo: f.Repo}
+		cand := digestItem{Key: k, Line: strings.Join(strings.Fields(line), " "), Kind: f.Kind, Level: f.Level, Repo: f.Repo}
+		if existing, exists := items[k]; !exists || digestSeverityRank(digestItemSeverity(cand)) > digestSeverityRank(digestItemSeverity(existing)) {
+			items[k] = cand
+		}
 	}
 	verdict := strings.ToUpper(strings.TrimSpace(d.Verdict))
 	if verdict == "" {
@@ -1112,14 +1140,59 @@ func parseDigestDoctor(raw []byte, allProjects bool, scopedRepos map[string]bool
 	return "doctor: " + verdict, items, d.Missing, nil
 }
 
+func digestItemSeverity(it digestItem) string {
+	switch strings.ToLower(strings.TrimSpace(it.Level)) {
+	case "problem":
+		return "problem"
+	case "warn":
+		if it.Persistent {
+			return "persistent"
+		}
+		return "warn"
+	default:
+		if it.Persistent {
+			return "persistent"
+		}
+		return "info"
+	}
+}
+
+func digestSeverityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "problem":
+		return 3
+	case "persistent":
+		return 2
+	case "warn":
+		return 1
+	case "info":
+		return 0
+	default:
+		return -1
+	}
+}
+
+// digestSeverityIncreased reports whether item has a strictly higher severity
+// than the previously recorded level. When prevSev is empty (e.g. legacy state
+// file without recorded levels), returns false to avoid a one-time alert storm.
+func digestSeverityIncreased(prevSev string, item digestItem) bool {
+	prevRank := digestSeverityRank(prevSev)
+	if prevRank < 0 {
+		return false
+	}
+	return digestSeverityRank(digestItemSeverity(item)) > prevRank
+}
+
 // digestDoctorFindingKey returns the canonical deduplication key for a CI
 // doctor finding. Current servers emit a stable canonical Key on every
-// CIFinding; when talking to an older server without Key, fall back cleanly to
-// structural fields (kind, repo, pr) without scraping English title prose.
+// CIFinding (preserving case-sensitive segments such as branch, package, or
+// job names); treat serverKey as opaque and normalize only structural fallback
+// fields when talking to an older server without Key.
 func digestDoctorFindingKey(serverKey, kind, repo string, pr int) string {
 	kindLower := strings.ToLower(strings.TrimSpace(kind))
-	if k := strings.ToLower(strings.TrimSpace(serverKey)); k != "" {
-		if k == kindLower || strings.HasPrefix(k, kindLower+":") {
+	if k := strings.TrimSpace(serverKey); k != "" {
+		if kindLower == "" || strings.EqualFold(k, kindLower) ||
+			(len(k) > len(kindLower) && strings.EqualFold(k[:len(kindLower)], kindLower) && k[len(kindLower)] == ':') {
 			return k
 		}
 		return kindLower + ":" + k

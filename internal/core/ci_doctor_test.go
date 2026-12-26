@@ -754,7 +754,17 @@ func TestCIFindingCanonicalKeys(t *testing.T) {
 	}
 	b.Alerts = ciAlerts(b, &ciSnapshot{})
 	d := &CIDoctor{
-		Mains: []CIMain{{ForgeID: 1, Repo: "acme/waypoint", Branch: "main", Run: 42, Status: "failure", At: now.Add(-5 * time.Minute)}},
+		Lines: []CILine{
+			{ForgeID: 1, Repo: "Acme/App", Base: "Release", Stalled: true, AtFront: 7200, Moving: 2, Front: &CILinePR{Number: 11, State: BabysitWatching}},
+			{ForgeID: 1, Repo: "Acme/App", Base: "release", Stalled: true, AtFront: 7200, Moving: 2, Front: &CILinePR{Number: 12, State: BabysitWatching}},
+			{ForgeID: 2, Repo: "Acme/App", Base: "Release", Stalled: true, AtFront: 7200, Moving: 2, Front: &CILinePR{Number: 11, State: BabysitWatching}},
+		},
+		Mains: []CIMain{
+			{ForgeID: 1, Repo: "acme/waypoint", Branch: "main", Run: 42, Status: "failure", At: now.Add(-5 * time.Minute)},
+			{ForgeID: 2, Repo: "acme/waypoint", Branch: "main", Run: 43, Status: "failure", At: now.Add(-5 * time.Minute)},
+			{ForgeID: 1, Repo: "acme/waypoint", Branch: "Release", Run: 44, Status: "failure", At: now.Add(-5 * time.Minute)},
+			{ForgeID: 1, Repo: "acme/waypoint", Branch: "release", Run: 45, Status: "failure", At: now.Add(-5 * time.Minute)},
+		},
 		Jobs: []CIDoctorJob{
 			{Repo: "acme/app", Workflow: "ci.yml", Name: "test", Unreliable: true, Runs: 4, Success: 1, OnePR: 12},
 			{Repo: "acme/app", Workflow: "nightly.yml", Name: "test", Unreliable: true, Runs: 4, Success: 1, OnePR: 12},
@@ -785,7 +795,13 @@ func TestCIFindingCanonicalKeys(t *testing.T) {
 		t.Errorf("urgent_lane_missed workflow key count = %d, want 2 (same key across both runs): %+v", seen["urgent_lane_missed:1:acme/app:ci.yml"], decoded)
 	}
 	for _, want := range []string{
-		"main_red:acme/waypoint:main",
+		"line_stalled:1:acme/app:Release",
+		"line_stalled:1:acme/app:release",
+		"line_stalled:2:acme/app:Release",
+		"main_red:1:acme/waypoint:main",
+		"main_red:2:acme/waypoint:main",
+		"main_red:1:acme/waypoint:Release",
+		"main_red:1:acme/waypoint:release",
 		"pool_idle_with_queue",
 		"no_runner:ubuntu-22.04",
 		"no_runner:ubuntu-24.04",

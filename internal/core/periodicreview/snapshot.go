@@ -142,6 +142,7 @@ type CISnapshot struct {
 // unresolved findings/comments while remaining unarmed past the idle threshold.
 type GreenUnarmedDraft struct {
 	ProjectKey string `json:"project_key,omitempty"`
+	ForgeID    int64  `json:"forge_id,omitempty"`
 	Repo       string `json:"repo"`
 	Number     int    `json:"number"`
 	Title      string `json:"title,omitempty"`
@@ -152,6 +153,7 @@ type GreenUnarmedDraft struct {
 // its default/tracked base branch failed or was cancelled.
 type BrokenDefaultBranch struct {
 	ProjectKey string `json:"project_key,omitempty"`
+	ForgeID    int64  `json:"forge_id,omitempty"`
 	Repo       string `json:"repo"`
 	Branch     string `json:"branch"`
 	RunNumber  int    `json:"run_number"`
@@ -657,7 +659,7 @@ func DetectAnomalies(s *Snapshot) {
 			if strings.TrimSpace(m.Repo) == "" || strings.TrimSpace(m.Branch) == "" {
 				continue
 			}
-			k := strings.ToLower(strings.TrimSpace(m.Repo)) + ":" + strings.TrimSpace(m.Branch)
+			k := fmt.Sprintf("%d:%s:%s", m.ForgeID, strings.ToLower(strings.TrimSpace(m.Repo)), strings.TrimSpace(m.Branch))
 			if seenMain[k] {
 				continue
 			}
@@ -679,7 +681,7 @@ func DetectAnomalies(s *Snapshot) {
 			if strings.TrimSpace(g.Repo) == "" || g.Number <= 0 {
 				continue
 			}
-			k := fmt.Sprintf("%s#%d", strings.ToLower(strings.TrimSpace(g.Repo)), g.Number)
+			k := fmt.Sprintf("%d:%s#%d", g.ForgeID, strings.ToLower(strings.TrimSpace(g.Repo)), g.Number)
 			if seenGreen[k] {
 				continue
 			}

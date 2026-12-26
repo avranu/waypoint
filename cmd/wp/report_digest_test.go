@@ -1458,3 +1458,258 @@ func TestReportDigestAudit6399Fixes(t *testing.T) {
 		}
 	})
 }
+
+func TestReportDigestSeverityEscalationPRIDAndCaseSensitiveKeys(t *testing.T) {
+	// 1. Severity increase (c12248): pr_churn seen as warn must re-alert and escalate
+	// when it transitions to problem on a subsequent tick, while unchanged warn stays quiet.
+	t.Run("severity_increase_triggers_escalation", func(t *testing.T) {
+		var mu sync.Mutex
+		var doctorFindings []map[string]any
+		var doctorMissing []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				_ = json.NewEncoder(w).Encode(map[string]any{"projects": []any{}})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"verdict":  "warn",
+					"findings": doctorFindings,
+					"missing":  doctorMissing,
+				})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}, "totals": map[string]any{"open_now": 0}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "sev.json")
+
+		execJSON := func() (int, digestResult) {
+			t.Helper()
+			var out, errBuf bytes.Buffer
+			code := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+			var res digestResult
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal digest JSON (code=%d stderr=%q): %v\n%s", code, errBuf.String(), err, out.String())
+			}
+			return code, res
+		}
+
+		// Tick 1: pr_churn at level=warn -> actionable, NOT escalated.
+		mu.Lock()
+		doctorFindings = []map[string]any{{
+			"level": "warn",
+			"kind":  "pr_churn",
+			"repo":  "Acme/waypoint",
+			"pr":    897,
+			"key":   "pr_churn:1:acme/waypoint:897",
+			"title": "Acme/waypoint#897 is in review churn (file_churn)",
+		}}
+		mu.Unlock()
+		code, res := execJSON()
+		if code != 2 || res.Quiet || res.ActionableCount != 1 || res.EscalateRecommended {
+			t.Fatalf("tick 1 warn pr_churn want actionable without escalation, got code=%d res=%+v", code, res)
+		}
+
+		// Tick 2: still level=warn -> QUIET.
+		code, res = execJSON()
+		if code != 0 || !res.Quiet || res.EscalateRecommended {
+			t.Fatalf("tick 2 unchanged warn pr_churn must stay quiet, got code=%d res=%+v", code, res)
+		}
+
+		// Tick 3: partial doctor outage hides the finding temporarily -> preserves prior warn level.
+		mu.Lock()
+		doctorFindings = nil
+		doctorMissing = []string{"pr_churn (timeout)"}
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || res.Quiet {
+			t.Fatalf("tick 3 partial doctor must not be quiet, got code=%d res=%+v", code, res)
+		}
+
+		// Tick 4: doctor recovers and pr_churn has escalated warn -> problem!
+		// Must be reported fresh AND trigger doctor:pr_churn escalation.
+		mu.Lock()
+		doctorMissing = nil
+		doctorFindings = []map[string]any{{
+			"level": "problem",
+			"kind":  "pr_churn",
+			"repo":  "Acme/waypoint",
+			"pr":    897,
+			"key":   "pr_churn:1:acme/waypoint:897",
+			"title": "Acme/waypoint#897 is in review churn (file_churn, push_churn)",
+		}}
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || res.Quiet || res.ActionableCount != 1 || !res.EscalateRecommended || !slices.Contains(res.EscalationReasons, "doctor:pr_churn") {
+			t.Fatalf("tick 4 warn->problem transition must alert & escalate doctor:pr_churn, got code=%d res=%+v", code, res)
+		}
+
+		// Tick 5: stays problem -> QUIET.
+		code, res = execJSON()
+		if code != 0 || !res.Quiet || res.EscalateRecommended {
+			t.Fatalf("tick 5 unchanged problem pr_churn must stay quiet, got code=%d res=%+v", code, res)
+		}
+	})
+
+	// 2. Legacy state file without "levels" stays quiet on already-seen findings on upgrade.
+	t.Run("legacy_state_without_levels_no_alert_storm", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				_ = json.NewEncoder(w).Encode(map[string]any{"projects": []any{}})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"verdict": "problem",
+					"findings": []map[string]any{{
+						"level": "problem",
+						"kind":  "pr_churn",
+						"repo":  "Acme/waypoint",
+						"pr":    10,
+						"key":   "pr_churn:1:acme/waypoint:10",
+						"title": "Acme/waypoint#10 churn",
+					}},
+				})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": []any{}, "totals": map[string]any{"open_now": 0}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "legacy.json")
+		legacy := `{"scopes":{"all":{"headings":{"doctor":["pr_churn:1:acme/waypoint:10"],"problems":[],"prs":[],"requests":[],"stops":[],"system":[]}}}}`
+		if err := os.WriteFile(stateFile, []byte(legacy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+		var res digestResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if code != 0 || !res.Quiet {
+			t.Fatalf("legacy state without levels must not re-alert already-seen problem, got code=%d res=%+v", code, res)
+		}
+	})
+
+	// 3. Multi-forge PR IDs (c12249) + case-sensitive canonical server keys (c12250).
+	t.Run("distinct_pr_ids_and_case_sensitive_doctor_keys", func(t *testing.T) {
+		var mu sync.Mutex
+		var pulls []map[string]any
+		var doctorFindings []map[string]any
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/api/v1/autopilot":
+				_ = json.NewEncoder(w).Encode(map[string]any{"projects": []any{}})
+			case "/api/v1/ci":
+				_ = json.NewEncoder(w).Encode(map[string]any{"summary": map[string]any{}})
+			case "/api/v1/ci/doctor":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"verdict":  "problem",
+					"findings": doctorFindings,
+				})
+			case "/api/v1/pulls":
+				_ = json.NewEncoder(w).Encode(map[string]any{"pulls": pulls, "totals": map[string]any{"open_now": len(pulls)}})
+			case "/api/v1/requests":
+				_ = json.NewEncoder(w).Encode(map[string]any{"requests": []any{}, "total": 0})
+			case "/api/v1/server/problems":
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "test-tok")
+		stateFile := filepath.Join(t.TempDir(), "ids-case.json")
+
+		execJSON := func() (int, digestResult) {
+			t.Helper()
+			var out, errBuf bytes.Buffer
+			code := run([]string{"report", "digest", "-A", "--state", stateFile, "--exit-code", "--json"}, &out, &errBuf)
+			var res digestResult
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal digest JSON (code=%d stderr=%q): %v\n%s", code, errBuf.String(), err, out.String())
+			}
+			return code, res
+		}
+
+		// Tick 1: Acme/app#7 fails on forge 1 (ID 101), and Release branch + internal/Foo fail.
+		mu.Lock()
+		pulls = []map[string]any{
+			{"id": 101, "repo": "Acme/app", "number": 7, "state": "open", "title": "Forge 1 PR", "ci": "failed"},
+		}
+		doctorFindings = []map[string]any{
+			{"level": "problem", "kind": "main_red", "repo": "Acme/app", "key": "main_red:1:acme/app:Release", "title": "Release red"},
+			{"level": "problem", "kind": "near_limit", "repo": "Acme/app", "key": "near_limit:1:acme/app:internal/Foo in test", "title": "Foo near limit"},
+		}
+		mu.Unlock()
+		code, res := execJSON()
+		if code != 2 || res.ActionableCount != 3 {
+			t.Fatalf("tick 1 want 3 actionable items, got code=%d res=%+v", code, res)
+		}
+
+		// Tick 2: Same repo/number Acme/app#7 fails on forge 2 (ID 202), and lowercase
+		// branch `release` + `internal/foo` fail on the same forge. ALL THREE must be fresh!
+		mu.Lock()
+		pulls = append(pulls, map[string]any{
+			"id": 202, "repo": "Acme/app", "number": 7, "state": "open", "title": "Forge 2 PR", "ci": "failed",
+		})
+		doctorFindings = append(doctorFindings,
+			map[string]any{"level": "problem", "kind": "main_red", "repo": "Acme/app", "key": "main_red:1:acme/app:release", "title": "release red"},
+			map[string]any{"level": "problem", "kind": "near_limit", "repo": "Acme/app", "key": "near_limit:1:acme/app:internal/foo in test", "title": "foo near limit"},
+		)
+		mu.Unlock()
+		code, res = execJSON()
+		if code != 2 || res.ActionableCount != 3 {
+			t.Fatalf("tick 2 want 3 distinct fresh items (forge2 PR#7 + lowercase release + internal/foo), got code=%d res=%+v", code, res)
+		}
+
+		// Tick 3: unchanged -> QUIET.
+		code, res = execJSON()
+		if code != 0 || !res.Quiet {
+			t.Fatalf("tick 3 unchanged must be quiet, got code=%d res=%+v", code, res)
+		}
+
+		// Direct unit assertion on digestDoctorFindingKey case preservation.
+		if got := digestDoctorFindingKey("main_red:1:acme/app:Release", "main_red", "Acme/app", 0); got != "main_red:1:acme/app:Release" {
+			t.Errorf("digestDoctorFindingKey altered case: got %q", got)
+		}
+		if got := digestDoctorFindingKey("host:1:Build-1:low_disk", "pool", "", 0); got != "pool:host:1:Build-1:low_disk" {
+			t.Errorf("digestDoctorFindingKey pool prefix altered case: got %q", got)
+		}
+	})
+}
