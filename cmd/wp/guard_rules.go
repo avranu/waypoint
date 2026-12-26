@@ -65,13 +65,14 @@ type guard struct {
 	// access: judge only which tools the command uses, by the person's policy
 	// (WP-2808), not the guard's own rules. accessLost: part of it couldn't be
 	// read. carries counts what carriers were found to run.
-	access           *toolAccess
-	accessLost       bool
-	carries          int
-	fed              bool // a command there is given words from elsewhere (xargs, parallel)
-	policyDirTouched bool // monotonic: command started in or navigated to a policy/hook dir
-	leftConfined     bool // monotonic: command navigated outside repo/scratch dirs
-	pendingEnvChdirs []string
+	access            *toolAccess
+	accessLost        bool
+	carries           int
+	fed               bool     // a command there is given words from elsewhere (xargs, parallel)
+	policyDirTouched  bool     // monotonic: command started in or navigated to a policy/hook dir
+	visitedPolicyDirs []string // monotonic: visited policy/hook dirs, ancestors, and subdirs
+	leftConfined      bool     // monotonic: command navigated outside repo/scratch dirs or into a protected dir
+	pendingEnvChdirs  []string
 	// unattended is that policy when the guard's rules are judged: it may let
 	// a model use SSH where the guard would not (remoteOK), in a command
 	// typed as such.
@@ -283,6 +284,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			continue
 		}
 		dirBefore, lostBefore, policyBefore, leftBefore := g.dir, g.lost, g.policyDirTouched, g.leftConfined
+		visitedBefore := len(g.visitedPolicyDirs)
 		g.pendingEnvChdirs = nil
 		rest, restOpen, assigns, extraScripts, inChild, h := g.unwrap(c.Words, c.Open)
 		envChdirs := g.pendingEnvChdirs
@@ -325,8 +327,6 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			for _, d := range envChdirs {
 				g.noteEnvChdir(d)
 			}
-			g.lost = true
-			g.leftConfined = true
 		}
 		// In bash, a command's own redirects and arguments expand with the
 		// outer shell's variables before per-command prefix assignments take
@@ -336,6 +336,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		if len(assigns) > 0 {
 			if h := g.writes(cForSimple, name, args); h != nil {
 				g.dir, g.lost, g.policyDirTouched, g.leftConfined = dirBefore, lostBefore, policyBefore, leftBefore
+				g.visitedPolicyDirs = g.visitedPolicyDirs[:visitedBefore]
 				return h
 			}
 		}
@@ -371,6 +372,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		g.open = prev
 		if inChild {
 			g.dir, g.lost, g.policyDirTouched, g.leftConfined = dirBefore, lostBefore, policyBefore, leftBefore
+			g.visitedPolicyDirs = g.visitedPolicyDirs[:visitedBefore]
 		}
 		if scopedAssigns {
 			g.vars = savedVars
@@ -622,12 +624,15 @@ func readsStdinAsCode(name string, args []string) bool {
 		}
 		return len(sc.pos) == 0 || isStdinPath(sc.pos[0])
 	case name == "deno":
-		sc := scanArgs(args, "")
+		sc := scanArgs(args, "c", "--config", "--ext", "--import-map", "--lock", "--env-file", "--location", "--seed", "--v8-flags", "--log-level")
 		if len(sc.pos) == 0 {
 			return true
 		}
 		if sc.pos[0] == "run" {
 			return len(sc.pos) >= 2 && isStdinPath(sc.pos[1])
+		}
+		if sc.pos[0] == "eval" {
+			return len(sc.pos) < 2 || isStdinPath(sc.pos[1])
 		}
 		return isStdinPath(sc.pos[0])
 	case name == "perl":
@@ -648,7 +653,7 @@ func readsStdinAsCode(name string, args []string) bool {
 			return false
 		}
 		if sc.flags["-f"] || sc.flags["--file"] {
-			return false
+			return slices.ContainsFunc(sc.values("-f", "--file"), isStdinPath)
 		}
 		return len(sc.pos) == 0 || isStdinPath(sc.pos[0])
 	default:
@@ -1884,10 +1889,10 @@ func (g *guard) noteDir(p string) {
 	if p == "" {
 		return
 	}
-	if g.access != nil && g.isPolicyDir(p) {
-		g.policyDirTouched = true
+	if g.access != nil {
+		g.notePolicyDir(p)
 	}
-	if g.site.repo.root != "" && !g.site.confined(p) {
+	if ((g.site.has || g.site.cwd != "") && !g.site.confined(p)) || isProtectedGuardDir(p) || isWaypointStateDir(p) {
 		g.leftConfined = true
 	}
 }
@@ -1899,12 +1904,22 @@ func (g *guard) noteDirArg(raw string) {
 	if g.access != nil && g.namesPolicy(raw) {
 		g.policyDirTouched = true
 	}
+	visited := slices.Clone(g.visitedPolicyDirs)
 	for _, exp := range g.expandPaths(raw, false) {
 		if h, ok := g.site.expandHomePrefix(exp); ok {
 			exp = h
 		}
 		if p := g.site.resolveLiteral(g.dir, exp); p != "" {
 			g.noteDir(p)
+		}
+		if !filepath.IsAbs(exp) {
+			for _, vd := range visited {
+				if vd != g.dir {
+					if p := g.site.resolveLiteral(vd, exp); p != "" {
+						g.noteDir(p)
+					}
+				}
+			}
 		}
 	}
 }
@@ -1914,6 +1929,9 @@ func (g *guard) noteEnvChdir(raw string) {
 	if p := g.resolve(g.dir, raw); p != "" {
 		g.dir = p
 		g.noteDir(p)
+	} else {
+		g.lost = true
+		g.leftConfined = true
 	}
 }
 

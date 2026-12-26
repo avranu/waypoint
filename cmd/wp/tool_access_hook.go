@@ -363,7 +363,26 @@ func accessTamper(what string) *guardHit {
 	return h
 }
 
-var reCrudeWord = lazyre.New(`[A-Za-z0-9_./:@-]+`)
+var (
+	reCrudeWord = lazyre.New(`[A-Za-z0-9_./:@-]+`)
+	// reCrudePath preserves ~, $, braces, and glob metacharacters so
+	// crudeAccess catches ~/.claude/settings.json, $HOME/..., $WAYPOINT_CONFIG_DIR/...,
+	// and settings.* in piped shells, apply_patch fallbacks, and inline code.
+	reCrudePath = lazyre.New(`[A-Za-z0-9_./:@~$*?[\]{}-]+`)
+)
+
+func cleanCrudePath(tok string) string {
+	for strings.HasPrefix(tok, "{") {
+		tok = tok[1:]
+	}
+	for strings.HasSuffix(tok, "}") && strings.Count(tok, "{") < strings.Count(tok, "}") {
+		tok = tok[:len(tok)-1]
+	}
+	if strings.Trim(tok, "{}[]") == "" {
+		return ""
+	}
+	return tok
+}
 
 // proseFlags are the options of git, gh and wp whose value is only written down.
 var proseFlags = map[string]bool{"-m": true, "--message": true, "-b": true, "--body": true, "-t": true, "--title": true, "-d": true}
@@ -395,13 +414,31 @@ func withoutProse(text string) string {
 func (g *guard) crudeAccess(text string) *guardHit {
 	text = withoutProse(text)
 
+	// Scan path-like tokens (with ~, $, braces, globs intact) both before and
+	// after splitting ":-" defaults so ${WAYPOINT_CONFIG_DIR:-/tmp}/... and
+	// ${X:-~/.claude/settings.json} are both checked against namesPolicy.
+	for _, src := range []string{text, strings.ReplaceAll(text, ":-", " ")} {
+		for _, raw := range reCrudePath.FindAllString(src, -1) {
+			if tok := cleanCrudePath(raw); tok != "" && g.namesPolicy(tok) {
+				return accessTamper(tok)
+			}
+		}
+	}
+
 	text = strings.ReplaceAll(text, ":-", " ") // ${SSH:-ssh}
 	words := reCrudeWord.FindAllString(text, -1)
 	for i, w := range words {
 		if g.namesPolicy(w) {
 			return accessTamper(w)
 		}
-		if h := g.accessHit(path.Base(w), words[i+1:min(len(words), i+20)], false); h != nil {
+		rest := words[i+1 : min(len(words), i+20)]
+		// In crude word-scanning mode (not parsed commands), a bare word "ssh"
+		// immediately followed by a filesystem path (e.g. `grep -rn ssh docs/`,
+		// `grep ssh /etc/services`) is prose rather than an ssh invocation.
+		if w == "ssh" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !strings.HasPrefix(rest[0], "ssh://") && strings.Contains(rest[0], "/") && !strings.ContainsAny(rest[0], "$`{") {
+			continue
+		}
+		if h := g.accessHit(path.Base(w), rest, false); h != nil {
 			return h
 		}
 	}
@@ -642,7 +679,7 @@ func inlineCodeArgs(name string, args []string) []string {
 		sc := scanArgs(args, "eprC", "--eval", "--print", "--require", "--import", "--loader", "--conditions", "--experimental-loader", "--env-file", "--title", "--cpu-prof-dir", "--heap-prof-dir")
 		out = append(out, sc.values("-e", "-p", "--eval", "--print")...)
 	case name == "deno":
-		sc := scanArgs(args, "")
+		sc := scanArgs(args, "c", "--config", "--ext", "--import-map", "--lock", "--env-file", "--location", "--seed", "--v8-flags", "--log-level")
 		if len(sc.pos) >= 2 && sc.pos[0] == "eval" {
 			out = append(out, sc.pos[1])
 		}
@@ -653,7 +690,7 @@ func inlineCodeArgs(name string, args []string) []string {
 		sc := scanArgs(args, "eIrCEKW")
 		out = append(out, sc.values("-e")...)
 	case name == "php":
-		sc := scanArgs(args, "rRBEFdcz")
+		sc := scanArgs(args, "rRBEFdczf", "--file")
 		out = append(out, sc.values("-r", "-R", "-B", "-E")...)
 	}
 	return out
@@ -940,8 +977,14 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 	}
 	rooted := "/" + strings.TrimPrefix(slash, "/")
 	base := path.Base(slash)
-	if policy != "" && matchPolicyBase(base, toolAccessFile) {
-		return true
+	if policy != "" {
+		if matchPolicyBase(base, toolAccessFile) {
+			return true
+		}
+		policyDirBase := path.Base(filepath.ToSlash(filepath.Dir(policy)))
+		if policyDirBase != "" && policyDirBase != "." && policyDirBase != "/" && matchPolicyBase(base, policyDirBase) {
+			return true
+		}
 	}
 	for _, hf := range hookFiles {
 		if matchPolicyBase(base, path.Base(hf)) {
@@ -961,19 +1004,45 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 	return false
 }
 
-// isPolicyDir reports whether concrete directory p is this machine's policy
-// directory or a protected harness hook directory.
-func (g *guard) isPolicyDir(p string) bool {
+// notePolicyDir records whether concrete directory p is a policy/hook directory
+// (setting policyDirTouched) and remembers any policy/hook directory, ancestor
+// of one (e.g. ~ or ~/.config), or subdirectory of one so conditional branches
+// cannot hide relative targets behind a later branch's cd /tmp.
+func (g *guard) notePolicyDir(p string) {
 	if g.access == nil || p == "" {
-		return false
+		return
 	}
 	rp := realPath(p)
-	if g.access.file != "" && rp == filepath.Dir(realPath(g.access.file)) {
-		return true
+	policy := ""
+	if g.access.file != "" {
+		policy = realPath(g.access.file)
 	}
 	hookFiles := harnessHookConfigFiles()
 	hookDirs := harnessHookConfigDirs(hookFiles, g.site.repo.root)
-	return slices.Contains(hookDirs, rp)
+	isPolicy := (policy != "" && rp == filepath.Dir(policy)) || slices.Contains(hookDirs, rp)
+	if isPolicy {
+		g.policyDirTouched = true
+	}
+	relevant := isPolicy || (policy != "" && (within(rp, policy) || within(filepath.Dir(policy), rp)))
+	if !relevant {
+		for _, hf := range hookFiles {
+			if within(rp, hf) {
+				relevant = true
+				break
+			}
+		}
+	}
+	if !relevant {
+		for _, hd := range hookDirs {
+			if within(hd, rp) {
+				relevant = true
+				break
+			}
+		}
+	}
+	if relevant && !slices.Contains(g.visitedPolicyDirs, rp) {
+		g.visitedPolicyDirs = append(g.visitedPolicyDirs, rp)
+	}
 }
 
 // namesPolicy: raw, a path as the shell or a tool has it, is this machine's
@@ -990,8 +1059,8 @@ func (g *guard) namesPolicy(raw string) bool {
 	}
 	hookFiles := harnessHookConfigFiles()
 	hookDirs := harnessHookConfigDirs(hookFiles, g.site.repo.root)
-	matchesConcrete := func(exp string) bool {
-		p := g.site.resolveLiteral(g.dir, exp)
+	matchesConcreteIn := func(baseDir, exp string) bool {
+		p := g.site.resolveLiteral(baseDir, exp)
 		if p == "" {
 			return false
 		}
@@ -1012,6 +1081,19 @@ func (g *guard) namesPolicy(raw string) bool {
 		for _, hd := range hookDirs {
 			if ok, _ := path.Match(p, hd); ok || p == hd {
 				return true
+			}
+		}
+		return false
+	}
+	matchesConcrete := func(exp string) bool {
+		if matchesConcreteIn(g.dir, exp) {
+			return true
+		}
+		if !filepath.IsAbs(exp) {
+			for _, vd := range g.visitedPolicyDirs {
+				if vd != g.dir && matchesConcreteIn(vd, exp) {
+					return true
+				}
 			}
 		}
 		return false

@@ -444,14 +444,21 @@ func (g *guard) plainSSHTransport(words []string, open []bool) bool {
 }
 
 // isPlainTransportScript reports whether script is empty or a single plain SSH
-// transport command (used by GIT_SSH, GIT_SSH_COMMAND, RSYNC_RSH, and
-// core.sshCommand).
+// transport command with no redirections, substitutions, heredocs, or detached
+// execution (used by GIT_SSH, GIT_SSH_COMMAND, RSYNC_RSH, and core.sshCommand).
 func (g *guard) isPlainTransportScript(script string) bool {
 	if strings.TrimSpace(script) == "" {
 		return true
 	}
 	cmds := parseShell(script)
-	return len(cmds) == 1 && len(cmds[0].Subs) == 0 && g.plainSSHTransport(cmds[0].Words, cmds[0].Open)
+	if len(cmds) != 1 {
+		return false
+	}
+	c := cmds[0]
+	if len(c.Subs) > 0 || len(c.Redirs) > 0 || len(c.Appends) > 0 || len(c.NotOut) > 0 || len(c.Ins) > 0 || c.RedirIn || c.Heredoc != "" || c.Cut || c.Detached {
+		return false
+	}
+	return g.plainSSHTransport(c.Words, c.Open)
 }
 
 // plainShellOption: rsync's -e / --rsh is ssh and plain options of it.
@@ -494,18 +501,15 @@ func (g *guard) plainCopy(places []string, open []bool) bool {
 }
 
 // sshLocalQuery reports whether ssh args are a purely local client query
-// (-V, -Q, -G before the destination, or a bare path word like "ssh a/b").
-// OpenSSH uses BSD getopt semantics and stops parsing options at "--" or the
-// first non-option operand (destination), so flags after the host (such as
-// `ssh web1 -V`) are remote command arguments and never match here.
+// (-V, -Q, -G before the destination). OpenSSH uses BSD getopt semantics and
+// stops parsing options at "--" or the first non-option operand (destination),
+// so flags after the host (such as `ssh web1 -V`) are remote command
+// arguments and never match here.
 func sshLocalQuery(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--" {
+		if a == "--" || !strings.HasPrefix(a, "-") || a == "-" {
 			return false
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			return !strings.HasPrefix(a, "ssh://") && strings.Contains(a, "/") && !strings.ContainsAny(a, "$`{")
 		}
 		for j := 1; j < len(a); j++ {
 			switch a[j] {
