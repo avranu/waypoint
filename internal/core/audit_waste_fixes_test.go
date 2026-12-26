@@ -372,8 +372,8 @@ func TestAuditFootprintRoutesToNonScarceGatewayChain(t *testing.T) {
 		}
 		claim := ae.takeOn(gw)
 		job := agentJobOf(t, claim)
-		if job.CLI != GatewayCLI || job.Model != gatewayFreeModel || job.GatewayWeakest != reviewFloorBar {
-			t.Fatalf("first footprint job = %s/%s weakest=%q, want gateway/free at %q", job.CLI, job.Model, job.GatewayWeakest, reviewFloorBar)
+		if job.CLI != GatewayCLI || job.Model != gatewayFreeModel || job.GatewayWeakest != reviewFloorBar || job.GatewayPaid != "never" {
+			t.Fatalf("first footprint job = %s/%s weakest=%q paid=%q, want gateway/free at %q paid=never", job.CLI, job.Model, job.GatewayWeakest, job.GatewayPaid, reviewFloorBar)
 		}
 		// Cursor box must not have been asked.
 		if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
@@ -383,8 +383,15 @@ func TestAuditFootprintRoutesToNonScarceGatewayChain(t *testing.T) {
 		ae.finish(claim.ID, "failed", map[string]any{"gateway_error": gatewayNoModelAtBar}, "no free model at floor")
 		claim2 := ae.takeOn(gw)
 		job2 := agentJobOf(t, claim2)
-		if job2.CLI != GatewayCLI || job2.Model != gatewayAuditModel || job2.GatewayWeakest != reviewFloorBar {
-			t.Fatalf("second footprint job = %s/%s weakest=%q, want gateway/audit at %q", job2.CLI, job2.Model, job2.GatewayWeakest, reviewFloorBar)
+		if job2.CLI != GatewayCLI || job2.Model != gatewayAuditModel || job2.GatewayWeakest != reviewFloorBar || job2.GatewayPaid != "never" {
+			t.Fatalf("second footprint job = %s/%s weakest=%q paid=%q, want gateway/audit at %q paid=never", job2.CLI, job2.Model, job2.GatewayWeakest, job2.GatewayPaid, reviewFloorBar)
+		}
+		// openLLMsAuditRouting also forces paid="never" for routine check/footprint
+		// purposes even if Weakest is empty (WP-2870).
+		for _, purpose := range []string{AuditCheck, AuditFootprint} {
+			if _, paid, _ := openLLMsAuditRouting(&CodeAudit{Purpose: purpose}); paid != "never" {
+				t.Errorf("openLLMsAuditRouting(%q, empty weakest) paid = %q, want never", purpose, paid)
+			}
 		}
 	})
 

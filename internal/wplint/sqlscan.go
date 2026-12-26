@@ -532,10 +532,13 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 			}
 		}
 	}
+	listed := map[types.Object]bool{}
+	if !hasTests && fastTestScanEnabled() {
+		hasTests = scanTestFilesForSchemaChain(pass, listed)
+	}
 	if !hasTests {
 		return nil, nil
 	}
-	listed := map[types.Object]bool{}
 	if mapDecl != nil {
 		ast.Inspect(mapDecl.Body, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok {
