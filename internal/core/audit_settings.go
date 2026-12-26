@@ -29,15 +29,21 @@ func isAntigravitySonnetModel(m AgentModel) bool {
 // discovered on ownerID's Antigravity runners at high effort, falling back to antigravitySonnetAuditModel
 // when no runner has reported one (WP-2677).
 func (s *Service) antigravitySonnetAuditModelFor(ctx context.Context, ownerID int64) AgentModel {
+	return s.latestAntigravityModelFor(ctx, ownerID, "sonnet", antigravitySonnetAuditModel)
+}
+
+// latestAntigravityModelFor is the newest model of family that ownerID's online
+// Antigravity runners report, at high effort, or fallback when they report none.
+func (s *Service) latestAntigravityModelFor(ctx context.Context, ownerID int64, family string, fallback AgentModel) AgentModel {
 	if s == nil || ownerID <= 0 {
-		return antigravitySonnetAuditModel
+		return fallback
 	}
-	id := s.latestDiscoveredModelForProvider(ctx, ownerID, "cli", assessorCLI, "sonnet")
+	id := s.latestDiscoveredModelForProvider(ctx, ownerID, "cli", assessorCLI, family)
 	if id == "" {
-		id = s.latestDiscoveredModelForProvider(ctx, ownerID, "t3", assessorCLI, "sonnet")
+		id = s.latestDiscoveredModelForProvider(ctx, ownerID, "t3", assessorCLI, family)
 	}
 	if id == "" {
-		return antigravitySonnetAuditModel
+		return fallback
 	}
 	return AgentModel{CLI: assessorCLI, Model: id + "-high"}
 }

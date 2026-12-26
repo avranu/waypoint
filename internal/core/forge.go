@@ -1727,7 +1727,7 @@ func (s *Service) SyncAllRepos(ctx context.Context) {
 	if forges, err := s.forges(ctx); err == nil {
 		for _, f := range forges {
 			if f.AutoProjects && f.token != "" {
-				if _, err := s.discoverRepos(ctx, f); err != nil {
+				if _, _, err := s.discoverRepos(ctx, f); err != nil {
 					s.log.WarnContext(ctx, "discover repos", "forge", f.Name, "err", err)
 				}
 			}

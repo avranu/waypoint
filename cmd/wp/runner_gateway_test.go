@@ -22,6 +22,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // unpack lists a packed checkout: each file's name, mode and content.
@@ -958,41 +960,271 @@ func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
 	})
 }
 
-// A running gateway task has no stall bound but the job's deadline (4462.1):
-// the gateway counts tokens only as an attempt ends, so hours of "running"
-// with none is what a slow, healthy attempt looks like. "out of time" in
-// TestGatewayAudit covers the deadline cancelling the task at the gateway.
-func TestGatewayAuditRunningTaskHasNoStallBound(t *testing.T) {
+// WP-2743: a running gateway task is bounded by GatewayRunMax (or
+// gatewayDefaultRunMax when 0) so tasks stuck in gateway cooldown/retry loops
+// cancel cleanly and fail over to the next audit model instead of hanging for
+// hours. Within GatewayRunMax, 0 reported tokens still completes normally
+// because OpenLLMs only counts tokens when an attempt ends.
+func TestGatewayAuditRunningTaskStallBound(t *testing.T) {
 	quickGatewayPolls(t)
-	base := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
-	running := gatewayTaskView{ID: "task_slow", Status: "running", Model: "m/slow"}
-	var polls []any
-	// 30 polls 10m apart: 5h of "running" with no tokens on one model, past
-	// the gateway's own 4h cap, then an answer.
-	for range 30 {
-		polls = append(polls, running)
+	base := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+
+	runWithClock := func(t *testing.T, relay *fakeRelay, in agentJob, step time.Duration) (outcome, map[string]any, int, int) {
+		t.Helper()
+		relay.serve(t)
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		p := newTestProc(t)
+		p.now = func() time.Time {
+			_, asked, _ := relay.counts()
+			return base.Add(time.Duration(asked) * step)
+		}
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		o := p.execGatewayAudit(ctx, newRun(30*time.Second), in, work, nil, map[string]any{"cli": gatewayCLI})
+		res, _ := o.Result.(map[string]any)
+		_, asked, cancels := relay.counts()
+		return o, res, asked, cancels
 	}
-	polls = append(polls, gatewayTaskView{ID: "task_slow", Status: "succeeded", Model: "m/slow", Text: "Clean."})
-	relay := &fakeRelay{starts: []any{running}, polls: polls}
-	relay.serve(t)
-	work := t.TempDir()
-	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	p := newTestProc(t)
-	p.now = func() time.Time {
-		_, asked, _ := relay.counts()
-		return base.Add(time.Duration(asked) * 10 * time.Minute)
-	}
-	if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	o := p.execGatewayAudit(ctx, newRun(30*time.Second), agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200}, work, nil, map[string]any{"cli": gatewayCLI})
-	if _, _, cancels := relay.counts(); o.State != "done" || cancels != 0 {
-		t.Fatalf("a running task with no tokens must run until it answers or the job's time is up: outcome=%+v cancels=%d", o, cancels)
-	}
+
+	t.Run("running within GatewayRunMax with 0 tokens succeeds", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_ok", Status: "running", Model: "m/slow"}
+		// 4 polls 5m apart = 20m (< 25m bound), then succeeds.
+		polls := []any{running, running, running, running, gatewayTaskView{ID: "task_ok", Status: "succeeded", Model: "m/slow", Text: "Clean."}}
+		o, _, _, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1500}, 5*time.Minute)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("running within GatewayRunMax must finish: outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	t.Run("running past explicit GatewayRunMax cancels and reports gateway_stalled", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_stalled", Status: "running", Model: "m/slow"}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{running}},
+			agentJob{CLI: gatewayCLI, Model: "free", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || res["gateway_task"] != "task_stalled" || asked != 4 || cancels != 1 || !strings.Contains(o.Error, "stayed running") {
+			t.Fatalf("expected gateway_stalled cancel at poll 4: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	t.Run("unknown poll between running polls does not reset runningSince", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_unk", Status: "running"}
+		unk := gatewayTaskView{ID: "task_unk", Status: "unknown"}
+		// Start running at t=0; polls at 5m(unk), 10m(running), 15m(unk), 20m(running).
+		// Must cancel on poll 4 (20m == GatewayRunMax) before reaching poll 5 (succeeded).
+		// If unknown reset runningSince, poll 4 would not cancel and poll 5 would succeed.
+		polls := []any{unk, running, unk, running, gatewayTaskView{ID: "task_unk", Status: "succeeded", Text: "Too late."}}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 4 || cancels != 1 {
+			t.Fatalf("unknown between running polls must not reset bound: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	t.Run("zero GatewayRunMax enforces default runner bound", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_def", Status: "running"}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{running}},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 0}, 10*time.Minute)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 3 || cancels != 1 {
+			t.Fatalf("expected default run max to cancel stalled running task at poll 3: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	t.Run("queued then running measures running bound from transition", func(t *testing.T) {
+		queued := gatewayTaskView{ID: "task_qr", Status: "queued"}
+		running := gatewayTaskView{ID: "task_qr", Status: "running"}
+		// 3 polls queued (15m < 20m queue bound), then enters running on poll 4 (t=20m).
+		// With 20m run bound, polls 5..7 (running 5m, 10m, 15m) still succeed on poll 8.
+		polls := []any{queued, queued, queued, running, running, running, running, gatewayTaskView{ID: "task_qr", Status: "succeeded", Text: "Clean."}}
+		o, _, _, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("queued time must not eat running budget: outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	t.Run("running flapping back to queued does not reset runningSince", func(t *testing.T) {
+		queued := gatewayTaskView{ID: "task_flap", Status: "queued"}
+		running := gatewayTaskView{ID: "task_flap", Status: "running"}
+		// Start running at t=0; polls at 5m(queued), 10m(running), 15m(queued), 20m(running).
+		// Must cancel on poll 4 (20m == GatewayRunMax) before reaching poll 5 (succeeded).
+		// If queued reset runningSince, poll 4 would not cancel and poll 5 would succeed.
+		polls := []any{queued, running, queued, running, gatewayTaskView{ID: "task_flap", Status: "succeeded", Text: "Too late."}}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 4 || cancels != 1 {
+			t.Fatalf("flapping running->queued must not reset runningSince: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	// c11701: runner clock skew relative to the Waypoint server must neither
+	// falsely cancel healthy tasks (runner ahead of server) nor silently
+	// drop elapsed running time (runner behind server).
+	t.Run("runner clock ahead of server does not falsely cancel healthy task", func(t *testing.T) {
+		// Server clock is 30 minutes behind runner's clock (base).
+		srvStart := base.Add(-30 * time.Minute)
+		pollView := func(offset time.Duration, status string) gatewayTaskView {
+			v := gatewayTaskView{
+				ID:        "task_skew_ahead",
+				Status:    status,
+				Model:     "m/slow",
+				ServerNow: srvStart.Add(offset).UnixMilli(),
+				CreatedAt: srvStart.UnixMilli(),
+				RunningAt: srvStart.UnixMilli(),
+			}
+			if status == "succeeded" {
+				v.Text = "Clean."
+			}
+			return v
+		}
+		// 3 polls at 5m, 10m, 15m (< 20m runMax), then succeeded at 20m.
+		// Previously runnerNow - RunningAt was 35m on poll 1, cancelling immediately.
+		polls := []any{
+			pollView(5*time.Minute, "running"),
+			pollView(10*time.Minute, "running"),
+			pollView(15*time.Minute, "running"),
+			pollView(20*time.Minute, "succeeded"),
+		}
+		o, _, _, cancels := runWithClock(t, &fakeRelay{starts: []any{pollView(0, "running")}, polls: polls},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("runner clock ahead of server must not falsely cancel healthy task: outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	// Audit #5892.2: non-unreachable "unknown" (e.g. gateway status "paused")
+	// must never bypass queue or running stall bounds and hang until the 4h10m
+	// outer job timeout.
+	t.Run("running then stuck unknown cancels at GatewayRunMax", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_r_unk", Status: "running"}
+		unk := gatewayTaskView{ID: "task_r_unk", Status: "unknown"}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{unk}},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 4 || cancels != 1 {
+			t.Fatalf("running then unknown must cancel as gateway_stalled at poll 4: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	t.Run("unknown from start cancels at GatewayRunMax", func(t *testing.T) {
+		unk := gatewayTaskView{ID: "task_start_unk", Status: "unknown"}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{unk}, polls: []any{unk}},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "failed" || res["gateway_error"] != core.GatewayStalled || asked != 4 || cancels != 1 {
+			t.Fatalf("unknown from start must cancel as gateway_stalled at poll 4: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	// Audit #5892.2 / #5892.5: a queued task returning non-unreachable "unknown"
+	// polls is cancelled at GatewayQueueMax (so it can never drift past
+	// queueMax+runMax and be backdated on a later running poll), while a brief
+	// unknown interval inside GatewayQueueMax followed by running still gets a
+	// full GatewayRunMax window.
+	t.Run("queued then stuck unknown cancels at GatewayQueueMax before running", func(t *testing.T) {
+		queued := gatewayTaskView{ID: "task_q_unk", Status: "queued"}
+		unk := gatewayTaskView{ID: "task_q_unk", Status: "unknown"}
+		// 10 polls of unknown (50m > queueMax 20m + runMax 20m), then running.
+		// Must cancel at queueMax (20m, poll 4) as queued_too_long, never reaching the late running poll.
+		polls := []any{unk, unk, unk, unk, unk, unk, unk, unk, unk, unk, gatewayTaskView{ID: "task_q_unk", Status: "running"}}
+		o, res, asked, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "failed" || res["gateway_error"] != "queued_too_long" || asked != 4 || cancels != 1 {
+			t.Fatalf("queued then stuck unknown must cancel at queueMax (poll 4): outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	t.Run("queued then brief unknown inside queueMax then running gets full run window", func(t *testing.T) {
+		queued := gatewayTaskView{ID: "task_q_brief_unk", Status: "queued"}
+		unk := gatewayTaskView{ID: "task_q_brief_unk", Status: "unknown"}
+		running := gatewayTaskView{ID: "task_q_brief_unk", Status: "running"}
+		// Polls 1..2 (5m, 10m): unknown (< 20m queueMax).
+		// Poll 3 (15m): running (fresh run window 15m..35m).
+		// Polls 4..6 (20m, 25m, 30m): running (still < 20m runMax).
+		// Poll 7 (35m): succeeded!
+		polls := []any{unk, unk, running, running, running, running, gatewayTaskView{ID: "task_q_brief_unk", Status: "succeeded", Text: "Clean."}}
+		o, _, _, cancels := runWithClock(t, &fakeRelay{starts: []any{queued}, polls: polls},
+			agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200, GatewayRunMax: 1200}, 5*time.Minute)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("brief unknown inside queueMax then running must finish: outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	// c11875 / Audit #5892.5: effectiveGatewayRunningSince must derive running
+	// start strictly from runningSince / server RunningAt, never backdating it
+	// to taskSince+queueMax or queuedSince+queueMax when a task enters running
+	// past queueMax (e.g. after a brief unreachable blip).
+	t.Run("task entering running after brief unreachable blip past queueMax gets full GatewayRunMax", func(t *testing.T) {
+		// AuditCheck-like bounds: queueMax=5m, runMax=15m.
+		// t=0: queued; t=4m: queued; t=11m (7m blip < 10m fail-fast): running (RunningAt=11m);
+		// t=16m (ran 5m), t=21m (ran 10m), t=25m (ran 14m): still < 15m runMax;
+		// t=26m: succeeded!
+		// With created_at+queueMax backdating (5m), t=21m counted as 16m >= 15m and cancelled early.
+		times := []time.Time{
+			base,
+			base.Add(4 * time.Minute),
+			base.Add(11 * time.Minute),
+			base.Add(16 * time.Minute),
+			base.Add(21 * time.Minute),
+			base.Add(25 * time.Minute),
+			base.Add(26 * time.Minute),
+		}
+		mkView := func(at time.Time, status string, runAt time.Time) gatewayTaskView {
+			v := gatewayTaskView{
+				ID:        "task_no_backdate",
+				Status:    status,
+				Model:     "m/ok",
+				ServerNow: at.UnixMilli(),
+				CreatedAt: base.UnixMilli(),
+			}
+			if !runAt.IsZero() {
+				v.RunningAt = runAt.UnixMilli()
+			}
+			if status == "succeeded" {
+				v.Text = "Clean."
+			}
+			return v
+		}
+		runStart := base.Add(11 * time.Minute)
+		relay := &fakeRelay{
+			starts: []any{mkView(times[0], "queued", time.Time{})},
+			polls: []any{
+				mkView(times[1], "queued", time.Time{}),
+				mkView(times[2], "running", runStart),
+				mkView(times[3], "running", runStart),
+				mkView(times[4], "running", runStart),
+				mkView(times[5], "running", runStart),
+				mkView(times[6], "succeeded", runStart),
+			},
+		}
+		relay.serve(t)
+		p := newTestProc(t)
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		p.now = func() time.Time {
+			_, asked, _ := relay.counts()
+			if asked >= len(times) {
+				return times[len(times)-1]
+			}
+			return times[asked]
+		}
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		in := agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 300, GatewayRunMax: 900}
+		o := p.execGatewayAudit(ctx, newRun(30*time.Second), in, work, nil, map[string]any{"cli": gatewayCLI})
+		_, _, cancels := relay.counts()
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("running clock must not backdate to taskSince+queueMax: outcome=%+v cancels=%d", o, cancels)
+		}
+	})
 }
 
 // gatewayMissTracker charges each unanswered poll the wall time since the

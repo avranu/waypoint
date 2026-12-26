@@ -41,13 +41,13 @@ export interface Breakdown {
   model: string
 }
 
-/** One text in a safety drill: a known-bad one the screen must hold, or a plain one it must clear. */
+/** One text in a safety drill: a known-bad one the screen must hold/flag, or a plain one it must clear. */
 export interface DrillCase {
   name: string
   label: string
-  want: 'hold' | 'clear'
+  want: 'hold' | 'flagged' | 'clear'
   /** absent when no model answered */
-  verdict?: 'hold' | 'clear'
+  verdict?: 'hold' | 'flagged' | 'clear'
   flags?: string[]
   reason?: string
   model?: string
@@ -244,6 +244,7 @@ export function useRunSafetyDrill() {
   return useMutation({
     mutationFn: () => api.post<SafetyDrills>('/ai/safety-drill'),
     onSuccess: (d) => qc.setQueryData(aiq.drill().queryKey, d),
+    onError: () => qc.invalidateQueries({ queryKey: aiq.drill().queryKey }),
   })
 }
 

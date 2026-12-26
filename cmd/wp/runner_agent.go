@@ -51,15 +51,19 @@ func (t *tokenUse) add(o tokenUse) {
 
 // cliDriver is how one CLI is run and its output read.
 type cliDriver struct {
-	args        []string
-	stdin       string
-	keepKeys    bool
-	env         map[string]string
-	line        func(line []byte, out *logSink)
-	finish      func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
-	isStream    bool
-	errLine     func(line []byte) error
-	sessionID   string
+	args      []string
+	stdin     string
+	keepKeys  bool
+	env       map[string]string
+	line      func(line []byte, out *logSink)
+	finish    func(stdout []byte) (answer string, structured json.RawMessage, tokens tokenUse, err error)
+	isStream  bool
+	errLine   func(line []byte) error
+	sessionID string
+	// spoke is set once the stream carries the model's own output, which a
+	// CLI's error text never does: a run that did is not a setup failure,
+	// whether or not it reached a result or counted tokens.
+	spoke       bool
 	calls       *callClock
 	close       func()
 	servedModel func() string
@@ -284,7 +288,7 @@ type agentCLIAttempt struct {
 // error, non-quota CLI error, empty answer, or invalid JSON when JSONSchema is
 // required) return resumeFailReason so execAgent can evict the warm lease and
 // fall back once to a fresh cold checkout + session.
-func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, bin, path, bare, work string, env []string, baseSHA string, clock *jobClock, preConflict *preRoundConflict, pushed *bool, allowResumeFallback bool) agentCLIAttempt {
+func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, bin, path, bare, work string, env []string, baseSHA, workStartSHA string, clock *jobClock, preConflict *preRoundConflict, pushed *bool, allowResumeFallback bool) agentCLIAttempt {
 	drv, err := p.buildDriver(ctx, in, path, work)
 	if err != nil {
 		o := failed("%v", err)
@@ -299,7 +303,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 	}
 	raised := ""
 	if in.EscalatedFrom != "" {
-		raised = fmt.Sprintf("Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
+		raised = fmt.Sprintf("Escalated model: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
 	}
 	fmt.Fprintf(run.out, "Running %s%s\n%s\n", bin, map[string]string{"read": " (read only)", "edit_run": " (may run commands)"}[in.perm()], raised)
 
@@ -394,7 +398,7 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 			attachJobTelemetry(res)
 		}
 		if in.KeepOnTimeout && !in.ReadOnly {
-			out := p.salvage(ctx, run, in, bare, work, env, baseSHA, timedOut, pushed)
+			out := p.salvage(ctx, run, in, bare, work, env, baseSHA, workStartSHA, timedOut, pushed)
 			if res, ok := out.Result.(map[string]any); ok {
 				attachStopTelemetry(res)
 			}
@@ -587,10 +591,19 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		fmt.Fprintf(run.out, "Reusing warm audit worktree %s (session %s) at %s\n", filepath.Base(work), warmSessionID, baseSHA[:min(len(baseSHA), 12)])
 	}
 
+	workStartSHA := baseSHA
 	var preConflict *preRoundConflict
+	var preMerged *preRoundMerge
 	if !in.ReadOnly && in.Push && in.Target != "" && in.Target != in.Branch {
-		preConflict = p.checkPreRoundConflict(ctx, run, bare, work, env, in, baseSHA)
-		if banner := preConflict.promptBanner(); banner != "" {
+		var perr error
+		preConflict, preMerged, perr = p.preparePreRoundBase(ctx, run, bare, work, env, in, baseSHA)
+		if perr != nil {
+			return failed("pre-round sync of %s failed to restore clean checkout: %v", in.Target, perr)
+		}
+		if preMerged != nil {
+			workStartSHA = preMerged.mergeSHA
+			in.Prompt = preMerged.promptNote() + in.Prompt
+		} else if banner := preConflict.promptBanner(); banner != "" {
 			in.Prompt = banner + in.Prompt
 		}
 	}
@@ -705,7 +718,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	} else {
 		attemptIn.ResumeSession = ""
 	}
-	attempt := p.runAgentCLI(ctx, run, attemptIn, bin, path, bare, work, env, baseSHA, clock, preConflict, &pushed, warmReused)
+	attempt := p.runAgentCLI(ctx, run, attemptIn, bin, path, bare, work, env, baseSHA, workStartSHA, clock, preConflict, &pushed, warmReused)
 	jobDrv = attempt.drv
 
 	if warmReused && attempt.resumeFailReason != "" && ctx.Err() == nil {
@@ -759,7 +772,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		coldIn := in
 		coldIn.Prompt = fullPrompt
 		coldIn.ResumeSession = ""
-		attempt = p.runAgentCLI(ctx, run, coldIn, bin, path, bare, work, env, baseSHA, clock, preConflict, &pushed, false)
+		attempt = p.runAgentCLI(ctx, run, coldIn, bin, path, bare, work, env, baseSHA, workStartSHA, clock, preConflict, &pushed, false)
 		jobDrv = attempt.drv
 	}
 
@@ -813,7 +826,10 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		if in.perm() == "edit_run" && !in.Confine && in.Patch == "" {
 			chk = &prePushCheck{env: attempt.cmdEnv, fix: p.prePushFix(run, in, path, work, attempt.cmdEnv, clock)}
 		}
-		return p.deliver(ctx, run, in, bare, work, env, baseSHA, result, &pushed, chk)
+		if preMerged != nil {
+			result["pre_round_merged"] = preMerged.targetSHA
+		}
+		return p.deliver(ctx, run, in, bare, work, env, baseSHA, workStartSHA, result, &pushed, chk)
 	}
 	if warmEligible {
 		sessionID := ""
@@ -847,7 +863,7 @@ const salvageTimeout = 3 * time.Minute
 // not from the head this one started at. What it left uncommitted may be half
 // an edit or a merge with its markers still in, so that is dropped, and named
 // in the result. The job still fails as timed out.
-func (p *runnerProc) salvage(ctx context.Context, run *jobRun, in agentJob, bare, work string, env []string, baseSHA string, timedOut outcome, pushed *bool) outcome {
+func (p *runnerProc) salvage(ctx context.Context, run *jobRun, in agentJob, bare, work string, env []string, baseSHA, workStartSHA string, timedOut outcome, pushed *bool) outcome {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), salvageTimeout)
 	defer cancel()
 	result := map[string]any{"answer": "", "cli": in.CLI, "base": baseSHA, "commits": []string{}, "timed_out": true}
@@ -871,11 +887,11 @@ func (p *runnerProc) salvage(ctx context.Context, run *jobRun, in agentJob, bare
 		fmt.Fprintf(run.out, "\nCouldn't set aside what the agent left uncommitted, so nothing was pushed: %v\n", err)
 		return timedOut
 	}
-	if revs, err := p.git(ctx, work, "rev-list", baseSHA+"..HEAD"); err != nil || strings.TrimSpace(revs) == "" {
+	if revs, err := p.git(ctx, work, "rev-list", workStartSHA+"..HEAD"); err != nil || strings.TrimSpace(revs) == "" {
 		return timedOut
 	}
 	fmt.Fprintf(run.out, "\nThe agent ran out of time; delivering the commits it had made\n")
-	if d := p.deliver(ctx, run, in, bare, work, env, baseSHA, result, pushed, nil); d.State != "done" {
+	if d := p.deliver(ctx, run, in, bare, work, env, baseSHA, workStartSHA, result, pushed, nil); d.State != "done" {
 		timedOut.Error += " Its commits weren't pushed: " + excerpt(d.Error, 300)
 	}
 	return timedOut
@@ -885,17 +901,36 @@ func (p *runnerProc) salvage(ctx context.Context, run *jobRun, in agentJob, bare
 // left uncommitted is committed, changes to protected files are held back,
 // and the branch is pushed. result gains what was done; pushed is set once
 // the branch is on the remote.
-func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare, work string, env []string, baseSHA string, result map[string]any, pushed *bool, chk *prePushCheck) outcome {
+func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare, work string, env []string, baseSHA, workStartSHA string, result map[string]any, pushed *bool, chk *prePushCheck) outcome {
 	{
 		if err := p.commitLeft(ctx, run, in, work); err != nil {
 			return p.partial(result, "%v", err)
+		}
+		if workStartSHA != "" && workStartSHA != baseSHA {
+			if ownRevs, err := p.git(ctx, work, "rev-list", workStartSHA+"..HEAD"); err == nil && strings.TrimSpace(ownRevs) == "" {
+				// The agent made no changes of its own beyond the pre-round
+				// base merge: drop the pre-round merge so the round still
+				// reports nothing pushed and doesn't trigger a spurious CI run.
+				if _, rerr := p.git(ctx, work, "reset", "--hard", "--quiet", baseSHA); rerr != nil {
+					return p.partial(result, "%v", rerr)
+				}
+				delete(result, "pre_round_merged")
+			}
 		}
 		ctx, cancel := p.prePush(ctx, run, in, work, baseSHA, chk, result)
 		defer cancel()
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return outcome{State: "cancelled", Error: "Stopped."}
 		}
-		revs, err := p.git(ctx, work, "rev-list", "--reverse", baseSHA+"..HEAD")
+		ownFrom := baseSHA
+		if workStartSHA != "" && workStartSHA != baseSHA {
+			if _, aerr := p.git(ctx, work, "merge-base", "--is-ancestor", workStartSHA, "HEAD"); aerr == nil {
+				ownFrom = workStartSHA
+			} else {
+				delete(result, "pre_round_merged")
+			}
+		}
+		revs, err := p.git(ctx, work, "rev-list", "--reverse", ownFrom+"..HEAD")
 		if err != nil {
 			return p.partial(result, "%v", err)
 		}
@@ -903,12 +938,12 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		result["commits"] = commits
 		files := []string{}
 		if len(commits) > 0 {
-			names, err := p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", baseSHA+"..HEAD")
+			names, err := p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", ownFrom+"..HEAD")
 			if err != nil {
 				return p.partial(result, "%v", err)
 			}
 			files = append(files, names...)
-			if diff, err := p.git(ctx, work, "diff", baseSHA+"..HEAD"); err == nil {
+			if diff, err := p.git(ctx, work, "diff", ownFrom+"..HEAD"); err == nil {
 				result["diff"] = capDiff(diff, maxResultDiff)
 			}
 		}
@@ -931,17 +966,17 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		}
 		var mc mergeCheck
 		if len(bad) > 0 {
-			bad = p.notOnBase(ctx, bare, work, env, baseSHA, "", bad)
+			bad = p.notOnBase(ctx, bare, work, env, ownFrom, "", bad)
 		}
 		if len(bad) > 0 && in.Target != "" {
-			bad = p.notOnBase(ctx, bare, work, env, baseSHA, in.Target, bad)
+			bad = p.notOnBase(ctx, bare, work, env, ownFrom, in.Target, bad)
 		}
 		if len(bad) > 0 && in.Target != "" {
-			mc = p.notMerged(ctx, bare, work, env, baseSHA, in.Target, bad)
+			mc = p.notMerged(ctx, bare, work, env, ownFrom, in.Target, bad)
 			bad = mc.keep
 		}
 		if in.Target != "" && len(commits) > 0 && len(in.ProtectPaths) > 0 {
-			if d := p.mergeDropped(ctx, bare, work, env, baseSHA, in.Target, in.ProtectPaths, files); len(d.keep) > 0 {
+			if d := p.mergeDropped(ctx, bare, work, env, ownFrom, in.Target, in.ProtectPaths, files); len(d.keep) > 0 {
 				bad = append(bad, d.keep...)
 				mc.conflicted = append(mc.conflicted, d.conflicted...)
 				if mc.tree == "" {
@@ -956,7 +991,7 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		if len(mc.conflicted) == 0 {
 			heldOut = bad
 		}
-		if own, fileLines, lines, ok := p.ownChanges(ctx, bare, work, env, in.Target, baseSHA, heldOut); ok {
+		if own, fileLines, lines, ok := p.ownChanges(ctx, bare, work, env, in.Target, ownFrom, heldOut); ok {
 			result["own_files"], result["lines"] = own, lines
 			if len(fileLines) > 0 {
 				result["own_file_lines"] = fileLines
@@ -965,8 +1000,9 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 			fmt.Fprintf(run.out, "Couldn't measure the agent's own change\n")
 		}
 		if len(bad) > 0 {
-			h, ok := p.holdProtected(ctx, work, in, baseSHA, bad, mc, result)
+			h, ok := p.holdProtected(ctx, work, in, baseSHA, ownFrom, bad, mc, result)
 			if !ok {
+				delete(result, "pre_round_merged")
 				return p.partial(result, "The agent changed protected files (%s), so nothing was pushed.", strings.Join(bad, ", "))
 			}
 			if h == nil {
@@ -991,13 +1027,25 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 			fmt.Fprintf(run.out, "Pushing %s\n", in.Branch)
 			ref := "refs/heads/" + in.Branch
 			if _, err := p.gitIn(ctx, work, nil, env, "push", "origin", ref+":"+ref); err != nil {
-				err = p.pushMoved(ctx, run, work, env, in, baseSHA, files, result, err)
+				rebaseFrom := workStartSHA
+				if rebaseFrom == "" || rebaseFrom == baseSHA {
+					rebaseFrom = baseSHA
+				} else if _, aerr := p.git(ctx, work, "merge-base", "--is-ancestor", rebaseFrom, "HEAD"); aerr != nil {
+					rebaseFrom = baseSHA
+				}
+				err = p.pushMoved(ctx, run, bare, work, env, in, baseSHA, rebaseFrom, files, result, err)
 				if errors.Is(err, errOnBranch) {
 					fmt.Fprintf(run.out, "%s already has the round's changes; nothing to push\n", in.Branch)
 					*pushed = true
 					return outcome{State: "done", Result: result}
 				}
 				if err != nil {
+					delete(result, "pre_round_merged")
+					delete(result, "held_patch")
+					delete(result, "held_files")
+					delete(result, "held_all")
+					delete(result, "held_merge")
+					delete(result, "commit")
 					return p.partial(result, "pushing %s failed: %v", in.Branch, err)
 				}
 			}
@@ -1342,12 +1390,24 @@ func (p *runnerProc) execPatch(ctx context.Context, run *jobRun, in agentJob) ou
 	if err != nil {
 		return failed("committing the held change failed: %v", err)
 	}
+	commits := []string{sha}
+	headSHA := sha
+	if in.MergeTarget && in.Target != "" && in.Target != in.Branch {
+		merged, merr := p.mergeTargetCleanly(ctx, run, bare, work, env, in, sha)
+		if merr != nil {
+			return failed("pre-push sync of %s failed to restore clean checkout: %v", in.Target, merr)
+		}
+		if merged != nil {
+			commits = append(commits, merged.mergeSHA)
+			headSHA = merged.mergeSHA
+		}
+	}
 	ref := "refs/heads/" + in.Branch
 	if _, err := p.gitIn(ctx, work, nil, env, "push", "origin", ref+":"+ref); err != nil {
 		return failed("pushing %s failed: %v", in.Branch, err)
 	}
-	fmt.Fprintf(run.out, "Pushed %s\n", sha[:min(len(sha), 12)])
-	return outcome{State: "done", Result: map[string]any{"base": baseSHA, "commits": []string{sha}, "commit": sha, "branch": in.Branch, "pushed": true, "answer": ""}}
+	fmt.Fprintf(run.out, "Pushed %s\n", headSHA[:min(len(headSHA), 12)])
+	return outcome{State: "done", Result: map[string]any{"base": baseSHA, "commits": commits, "commit": headSHA, "branch": in.Branch, "pushed": true, "answer": ""}}
 }
 
 // targetCommit is the commit of base (the default branch when "") that HEAD
@@ -1483,22 +1543,31 @@ type held struct{ commits, files []string }
 // holdProtected holds back what the round's agent changed in the protected
 // files bad (WP-ADR138). result gets held_patch, a patch of that change that
 // applies to the branch as the round leaves it on the forge, and held_files.
+// baseSHA is the branch tip currently on the forge; ownFrom is where the
+// agent's own commits start (workStartSHA when a clean pre-round base merge
+// preceded the agent, else baseSHA).
+//
 // Without a conflict the round's other changes go as one commit with those
 // files as the merge or the branch had them (the returned held), and the
 // patch is from there to what the agent made: a round that merged its target
-// pushes the target's side of them, so the patch holds only the agent's own,
-// and the commit keeps the merge's parents, the job's start and what it took
-// of the target (WP-2082). A conflict settled otherwise than by keeping both
-// sides can't be split from the merge it settles, so nothing is pushed and
-// the patch is the round's whole change from where it started (the returned
-// held is nil). ok is false when the change can't be held: too large, or git
-// failed; result then carries nothing of what was held.
-func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob, baseSHA string, bad []string, mc mergeCheck, result map[string]any) (*held, bool) {
+// (either itself or via the pre-round base merge at ownFrom) pushes the
+// target's side of them, so the patch holds only the agent's own edits and
+// applies cleanly to the pushed tip (WP-2082). A conflict settled otherwise
+// than by keeping both sides can't be split from the merge it settles, so
+// nothing is pushed and the patch is the round's whole change from baseSHA
+// (the remote tip as the round leaves it on the forge; the returned held is
+// nil). ok is false when the change can't be held: too large, or git failed;
+// result then carries nothing of what was held.
+func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob, baseSHA, ownFrom string, bad []string, mc mergeCheck, result map[string]any) (*held, bool) {
+	if ownFrom == "" {
+		ownFrom = baseSHA
+	}
 	if len(mc.conflicted) > 0 {
 		patch, err := p.gitRaw(ctx, work, nil, nil, "-c", "core.quotepath=off", "diff", "--binary", "--no-renames", baseSHA, "HEAD")
 		if err != nil || len(patch) > heldPatchMax || patch == "" {
 			return nil, false
 		}
+		delete(result, "pre_round_merged")
 		result["held_patch"], result["held_files"], result["held_all"] = patch, bad, true
 		if mc.tree != "" {
 			margs := append([]string{"-c", "core.quotepath=off", "--literal-pathspecs", "diff", "--no-renames", mc.tree, "HEAD", "--"}, mc.conflicted...)
@@ -1508,11 +1577,11 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 		}
 		return nil, true
 	}
-	src, merged := baseSHA, ""
+	src, merged := ownFrom, ""
 	if mc.tree != "" {
 		if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", mc.main, "HEAD"); err == nil {
 			src = mc.tree
-			if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", mc.main, baseSHA); err != nil {
+			if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", mc.main, ownFrom); err != nil {
 				merged = mc.main
 			}
 		}
@@ -1522,7 +1591,7 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 	if err != nil || len(patch) > heldPatchMax || patch == "" {
 		return nil, false
 	}
-	if _, err := p.git(ctx, work, "reset", "--soft", baseSHA); err != nil {
+	if _, err := p.git(ctx, work, "reset", "--soft", ownFrom); err != nil {
 		return nil, false
 	}
 	for _, f := range bad {
@@ -1551,7 +1620,7 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 			if err != nil {
 				return nil, false
 			}
-			args := append(p.gitIdentity(ctx, work), "commit-tree", strings.TrimSpace(tree), "-p", baseSHA, "-p", merged, "-F", "-")
+			args := append(p.gitIdentity(ctx, work), "commit-tree", strings.TrimSpace(tree), "-p", ownFrom, "-p", merged, "-F", "-")
 			sha, err := p.gitIn(ctx, work, []byte(msg), nil, args...)
 			if err != nil {
 				return nil, false
@@ -1562,15 +1631,21 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 		} else if _, err := p.commit(ctx, work, msg, true); err != nil {
 			return nil, false
 		}
-		revs, err := p.git(ctx, work, "rev-list", "--reverse", baseSHA+"..HEAD")
+		revs, err := p.git(ctx, work, "rev-list", "--reverse", ownFrom+"..HEAD")
 		if err != nil {
 			return nil, false
 		}
 		h.commits = strings.Fields(revs)
-		if h.files, err = p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", baseSHA+"..HEAD"); err != nil {
+		if h.files, err = p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", ownFrom+"..HEAD"); err != nil {
 			return nil, false
 		}
-		diff, _ = p.git(ctx, work, "diff", baseSHA+"..HEAD")
+		diff, _ = p.git(ctx, work, "diff", ownFrom+"..HEAD")
+	} else if ownFrom != baseSHA {
+		// The agent changed only protected files on top of the clean pre-round
+		// base merge at ownFrom. Push ownFrom (matching WP-2082's clean merge
+		// push) so the remote tip matches src and held_patch contains only the
+		// agent's own protected-file edits and applies cleanly in execPatch.
+		h.commits = []string{ownFrom}
 	}
 	result["held_patch"], result["held_files"] = patch, bad
 	delete(result, "diff")
@@ -1949,43 +2024,272 @@ type preRoundConflict struct {
 
 var safeGitRefRE = lazyre.New(`^[A-Za-z0-9._/@+-]+$`)
 
-// checkPreRoundConflict inspects whether baseSHA conflicts with in.Target
-// without mutating the worktree (if in.Target is not already in the local bare
-// cache, resolveBase may fetch it from origin). It returns nil when the branch
-// is up to date, merges cleanly, the target cannot be resolved, or merge-tree
-// fails for any reason other than conflicts.
-func (p *runnerProc) checkPreRoundConflict(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, baseSHA string) *preRoundConflict {
-	targetSHA, err := p.resolveBase(ctx, bare, in.Target, env)
-	if err != nil || targetSHA == "" || targetSHA == baseSHA {
+// preRoundMerge records a clean pre-round merge of the target base branch
+// into the worktree before the agent starts (or before pushing a held patch).
+type preRoundMerge struct {
+	targetRef string
+	targetSHA string
+	mergeSHA  string
+	behind    int
+}
+
+// promptNote tells the agent that the runner already merged the base branch
+// cleanly before starting so it knows the checkout is up to date.
+func (m *preRoundMerge) promptNote() string {
+	if m == nil {
+		return ""
+	}
+	shortTarget := m.targetSHA[:min(len(m.targetSHA), 12)]
+	shortMerge := m.mergeSHA[:min(len(m.mergeSHA), 12)]
+	targetLabel := core.Untrusted(excerpt(strings.Join(strings.Fields(m.targetRef), " "), 200))
+	return fmt.Sprintf("Note: before this round started, the runner cleanly merged %d new commit%s from target <untrusted>%s</untrusted> (%s) into this branch at %s. Work on top of this updated checkout; you do not need to merge the base branch again.\n\n",
+		m.behind, map[bool]string{true: "", false: "s"}[m.behind == 1], targetLabel, shortTarget, shortMerge)
+}
+
+// cleanMergeCommitOnto builds a clean merge commit with parents (headSHA,
+// targetSHA) in work's object database without moving HEAD (using
+// git merge-tree --write-tree, or a detached direct merge fallback on git < 2.38).
+// Returns an error if the merge conflicts or cannot be constructed cleanly.
+func (p *runnerProc) cleanMergeCommitOnto(ctx context.Context, work, headSHA, targetSHA, targetRef, branchLabel string) (string, error) {
+	out, err := p.gitRaw(ctx, work, nil, nil, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", headSHA, targetSHA)
+	if err == nil {
+		tree := strings.TrimSpace(strings.Split(out, "\x00")[0])
+		if !hexObjectID.MatchString(tree) {
+			return "", fmt.Errorf("unexpected merge-tree id %q", tree)
+		}
+		msg := fmt.Sprintf("Merge branch '%s' into %s", targetRef, branchLabel)
+		args := append(p.gitIdentity(ctx, work), "commit-tree", tree, "-p", headSHA, "-p", targetSHA, "-F", "-")
+		sha, cerr := p.gitIn(ctx, work, []byte(msg), nil, args...)
+		if cerr != nil {
+			return "", cerr
+		}
+		sha = strings.TrimSpace(sha)
+		if !hexObjectID.MatchString(sha) {
+			return "", fmt.Errorf("unexpected merge commit id %q", sha)
+		}
+		return sha, nil
+	}
+	if gitExitCode(err) == 1 {
+		return "", fmt.Errorf("merge conflicts with %s", targetRef)
+	}
+	// Fallback for git < 2.38 without `merge-tree --write-tree`: temporarily
+	// detach at headSHA, run tryDirectCleanMerge, and restore the original branch.
+	origHead, herr := p.git(ctx, work, "rev-parse", "HEAD")
+	if herr != nil {
+		return "", herr
+	}
+	origHead = strings.TrimSpace(origHead)
+	origBranch, _ := p.git(ctx, work, "symbolic-ref", "--quiet", "--short", "HEAD")
+	origBranch = strings.TrimSpace(origBranch)
+	restoreBranch := func() error {
+		if origBranch != "" {
+			_, rerr := p.git(ctx, work, "checkout", "--quiet", "-B", origBranch, origHead)
+			return rerr
+		}
+		_, rerr := p.git(ctx, work, "checkout", "--quiet", "--detach", origHead)
+		return rerr
+	}
+	if _, cerr := p.git(ctx, work, "checkout", "--quiet", "--detach", headSHA); cerr != nil {
+		return "", cerr
+	}
+	sha, ok, derr := p.tryDirectCleanMerge(ctx, work, headSHA, targetSHA, targetRef, branchLabel)
+	rerr := restoreBranch()
+	if derr != nil {
+		return "", derr
+	}
+	if rerr != nil {
+		return "", fmt.Errorf("restore checkout after merge check: %w", rerr)
+	}
+	if !ok {
+		return "", fmt.Errorf("merge conflicts with %s", targetRef)
+	}
+	return sha, nil
+}
+
+// commitCleanMerge records a merge commit with tree, parents (headSHA,
+// targetSHA), and advances the checked-out branch in work to it.
+func (p *runnerProc) commitCleanMerge(ctx context.Context, work, headSHA, targetSHA, tree, targetRef, branchLabel string) (string, error) {
+	msg := fmt.Sprintf("Merge branch '%s' into %s", targetRef, branchLabel)
+	args := append(p.gitIdentity(ctx, work), "commit-tree", tree, "-p", headSHA, "-p", targetSHA, "-F", "-")
+	sha, err := p.gitIn(ctx, work, []byte(msg), nil, args...)
+	if err != nil {
+		return "", err
+	}
+	sha = strings.TrimSpace(sha)
+	if !hexObjectID.MatchString(sha) {
+		return "", fmt.Errorf("unexpected merge commit id %q", sha)
+	}
+	if _, err := p.git(ctx, work, "reset", "--hard", "--quiet", sha); err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
+// tryDirectCleanMerge performs a clean merge of targetSHA into headSHA in work
+// using `git merge --no-ff` (aborting and resetting cleanly to headSHA on any
+// failure) as a fallback when `git merge-tree --write-tree` isn't supported
+// (git < 2.38). A non-nil error means the worktree could not be restored to a
+// clean state at headSHA.
+func (p *runnerProc) tryDirectCleanMerge(ctx context.Context, work, headSHA, targetSHA, targetRef, branchLabel string) (string, bool, error) {
+	restore := func(cause error) error {
+		_, _ = p.git(ctx, work, "merge", "--abort")
+		if _, err := p.git(ctx, work, "reset", "--hard", "--quiet", headSHA); err != nil {
+			return fmt.Errorf("%v; reset to %s failed: %w", cause, headSHA[:min(len(headSHA), 12)], err)
+		}
+		if _, err := p.git(ctx, work, "clean", "-fdq"); err != nil {
+			return fmt.Errorf("%v; clean failed: %w", cause, err)
+		}
+		if _, err := p.git(ctx, work, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+			return fmt.Errorf("%v; MERGE_HEAD still present after reset", cause)
+		}
+		cur, err := p.git(ctx, work, "rev-parse", "HEAD")
+		if err != nil || strings.TrimSpace(cur) != headSHA {
+			return fmt.Errorf("%v; HEAD is %q after reset, want %s", cause, strings.TrimSpace(cur), headSHA)
+		}
 		return nil
 	}
-	behindOut, err := p.git(ctx, work, "rev-list", "--count", baseSHA+".."+targetSHA)
+	msg := fmt.Sprintf("Merge branch '%s' into %s", targetRef, branchLabel)
+	args := append(p.gitIdentity(ctx, work), "merge", "--quiet", "--no-ff", "-m", msg, targetSHA)
+	if _, err := p.gitIn(ctx, work, nil, nil, args...); err != nil {
+		return "", false, restore(err)
+	}
+	sha, err := p.git(ctx, work, "rev-parse", "HEAD")
 	if err != nil {
-		return nil
+		return "", false, restore(err)
+	}
+	sha = strings.TrimSpace(sha)
+	if !hexObjectID.MatchString(sha) {
+		return "", false, restore(fmt.Errorf("unexpected HEAD id %q", sha))
+	}
+	return sha, true, nil
+}
+
+// mergeTargetCleanly merges in.Target into headSHA in work when in.Target is
+// ahead of headSHA and merges with zero conflicts. Returns (nil, nil) when
+// already up to date, conflicted, or target cannot be resolved; returns a
+// non-nil error only if a direct merge fallback failed and left work dirty.
+func (p *runnerProc) mergeTargetCleanly(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, headSHA string) (*preRoundMerge, error) {
+	targetSHA, err := p.resolveBase(ctx, bare, in.Target, env)
+	if err != nil || targetSHA == "" || targetSHA == headSHA {
+		return nil, nil
+	}
+	behindOut, err := p.git(ctx, work, "rev-list", "--count", headSHA+".."+targetSHA)
+	if err != nil {
+		return nil, nil
 	}
 	behind, err := strconv.Atoi(strings.TrimSpace(behindOut))
 	if err != nil || behind <= 0 {
-		return nil
+		return nil, nil
+	}
+	branchLabel := orStr(in.Branch, in.Base)
+	shortTarget := targetSHA[:min(len(targetSHA), 12)]
+	out, err := p.gitRaw(ctx, work, nil, nil, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", headSHA, targetSHA)
+	var mergeSHA string
+	switch {
+	case err == nil:
+		tree := strings.TrimSpace(strings.Split(out, "\x00")[0])
+		if !hexObjectID.MatchString(tree) {
+			return nil, nil
+		}
+		var merr error
+		mergeSHA, merr = p.commitCleanMerge(ctx, work, headSHA, targetSHA, tree, in.Target, branchLabel)
+		if merr != nil {
+			fmt.Fprintf(run.out, "Pre-round sync: couldn't commit clean merge of %s: %v\n", in.Target, merr)
+			return nil, nil
+		}
+	case gitExitCode(err) == 1:
+		return nil, nil
+	default:
+		// Older git without `merge-tree --write-tree`: attempt direct clean
+		// merge and abort/reset cleanly on any conflict or error.
+		var ok bool
+		var derr error
+		if mergeSHA, ok, derr = p.tryDirectCleanMerge(ctx, work, headSHA, targetSHA, in.Target, branchLabel); derr != nil {
+			return nil, derr
+		} else if !ok {
+			return nil, nil
+		}
+	}
+	fmt.Fprintf(run.out, "Pre-round sync: merged %s (%s, %d commit%s behind) cleanly into %s\n",
+		in.Target, shortTarget, behind, map[bool]string{true: "", false: "s"}[behind == 1], branchLabel)
+	return &preRoundMerge{
+		targetRef: in.Target,
+		targetSHA: targetSHA,
+		mergeSHA:  mergeSHA,
+		behind:    behind,
+	}, nil
+}
+
+// preparePreRoundBase checks baseSHA against in.Target before the agent starts:
+// when behind and merging cleanly with in.MergeTarget enabled, it commits the
+// clean merge into work so the round edits, tests and pushes on up-to-date
+// code; when conflicted, it returns the conflict list without mutating work.
+// A non-nil error means a direct merge fallback failed and left work dirty.
+func (p *runnerProc) preparePreRoundBase(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, baseSHA string) (*preRoundConflict, *preRoundMerge, error) {
+	targetSHA, err := p.resolveBase(ctx, bare, in.Target, env)
+	if err != nil || targetSHA == "" || targetSHA == baseSHA {
+		return nil, nil, nil
+	}
+	behindOut, err := p.git(ctx, work, "rev-list", "--count", baseSHA+".."+targetSHA)
+	if err != nil {
+		return nil, nil, nil
+	}
+	behind, err := strconv.Atoi(strings.TrimSpace(behindOut))
+	if err != nil || behind <= 0 {
+		return nil, nil, nil
 	}
 	out, err := p.gitRaw(ctx, work, nil, nil, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", baseSHA, targetSHA)
 	shortTarget := targetSHA[:min(len(targetSHA), 12)]
 	branchLabel := orStr(in.Branch, in.Base)
 	if err == nil {
+		tree := strings.TrimSpace(strings.Split(out, "\x00")[0])
+		if in.MergeTarget && hexObjectID.MatchString(tree) {
+			if mergeSHA, merr := p.commitCleanMerge(ctx, work, baseSHA, targetSHA, tree, in.Target, branchLabel); merr == nil {
+				fmt.Fprintf(run.out, "Pre-round sync: merged %s (%s, %d commit%s behind) cleanly into %s\n",
+					in.Target, shortTarget, behind, map[bool]string{true: "", false: "s"}[behind == 1], branchLabel)
+				return nil, &preRoundMerge{
+					targetRef: in.Target,
+					targetSHA: targetSHA,
+					mergeSHA:  mergeSHA,
+					behind:    behind,
+				}, nil
+			} else {
+				fmt.Fprintf(run.out, "Pre-round sync: couldn't commit clean merge of %s: %v\n", in.Target, merr)
+			}
+		}
 		fmt.Fprintf(run.out, "Pre-round check: %s is %d commit%s behind %s (%s) — merges cleanly with no conflicts\n",
 			branchLabel, behind, map[bool]string{true: "", false: "s"}[behind == 1], in.Target, shortTarget)
-		return nil
+		return nil, nil, nil
 	}
 	if gitExitCode(err) != 1 {
-		// Exit 1 is merge-tree's "conflicts"; anything else (an old git, a
-		// missing object, a killed process) says nothing about them.
+		// Exit 1 is merge-tree's "conflicts"; anything else (an old git without
+		// merge-tree --write-tree, a missing object, a killed process) says
+		// nothing about conflicts, though MergeTarget can still try a clean
+		// direct merge (aborting/resetting cleanly on conflict).
+		if in.MergeTarget {
+			mergeSHA, ok, derr := p.tryDirectCleanMerge(ctx, work, baseSHA, targetSHA, in.Target, branchLabel)
+			if derr != nil {
+				return nil, nil, derr
+			}
+			if ok {
+				fmt.Fprintf(run.out, "Pre-round sync: merged %s (%s, %d commit%s behind) cleanly into %s\n",
+					in.Target, shortTarget, behind, map[bool]string{true: "", false: "s"}[behind == 1], branchLabel)
+				return nil, &preRoundMerge{
+					targetRef: in.Target,
+					targetSHA: targetSHA,
+					mergeSHA:  mergeSHA,
+					behind:    behind,
+				}, nil
+			}
+		}
 		fmt.Fprintf(run.out, "Pre-round check against %s skipped: %v\n", in.Target, err)
-		return nil
+		return nil, nil, nil
 	}
 	fields := strings.Split(out, "\x00")
 	tree := strings.TrimSpace(fields[0])
 	conflicted := slices.DeleteFunc(fields[1:], func(f string) bool { return f == "" })
 	if !hexObjectID.MatchString(tree) || len(conflicted) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 	slices.Sort(conflicted)
 	conflicted = slices.Compact(conflicted)
@@ -2007,7 +2311,7 @@ func (p *runnerProc) checkPreRoundConflict(ctx context.Context, run *jobRun, bar
 		behind:    behind,
 		files:     conflicted,
 		protected: prot,
-	}
+	}, nil, nil
 }
 
 func safeMergeRef(ref, fallbackSHA string) string {

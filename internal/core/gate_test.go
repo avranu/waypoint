@@ -79,6 +79,7 @@ type shipForge struct {
 	tipReads   int
 	tipThen    string
 	updates    []int
+	updateHead string
 	updateErr  error
 	updateErrs map[int]error
 	onMerge    func()

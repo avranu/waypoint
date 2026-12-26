@@ -1464,9 +1464,12 @@ A run collected with server-wide telemetry is for instance admins: the runs list
     GET|POST /admin/webhooks        global webhooks
     GET|POST /forges                PATCH|DELETE /forges/{id}   GET /forges/{id}/secret
                                     "bot_token": a bot account for reviews and comments
-    GET  /forges/{id}/discover      repos discovery would attach: [{repo, namespace, new_namespace, joins}]
-    POST /forges/{id}/discover      attach every repo the token sees (kind: github, gitlab, forgejo);
-                                    body {repos: [...], skip: [...]} attaches only those, skipping the rest for good
+    GET  /forges/{id}/discover      repos discovery would attach, plus ignored ones: [{repo, ignored, namespace, new_namespace, joins}]
+    POST /forges/{id}/discover      attach every non-ignored repo the token sees (kind: github, gitlab, forgejo);
+                                    body {repos: [...], skip: [...]} attaches those repos (clearing ignores on any listed in repos) and ignores skip.
+                                    Returns {added, failed: ["repo (why)"]}: check failed, as one repo failing
+                                    leaves the rest done (a failed ignored repo stays ignored)
+    POST /forges/{id}/discover/unignore {"repo"}  clear the ignore on a repo so automatic projects or discovery offers it again
     GET /forges/{id}/orgs           organisations (GitLab: owned groups) the token sees
     GET|POST /forges/{id}/org-hooks {"org"}   organisation webhook (POST again to retry)
     PUT /forges/{id}/people {"people": [{login, user, person_only}]}   its logins that are Waypoint
@@ -1484,6 +1487,16 @@ A run collected with server-wide telemetry is for instance admins: the runs list
                                     default model fallback order for adversarial audits (admins;
                                     PUT people only): turn on Claude Code Sonnet fallback/first or
                                     set an explicit cli/model chain without editing code
+    GET /model-select/resolve?role=scout|worker|reasoning|background[&surface=cli|t3][&project=KEY|&repo=OWNER/REPO][&confined=true|false][&parent_model=MODEL][&exclude_family=FAM]
+                                    ordered eligible models for a role by the caller's quota
+                                    (agents:read; carries no quota figures or internal hold codes)
+    GET|PUT /admin/model-select/policy {"version","roles","exclusions","block_direct_opencode_zen","in_flight_penalty","reset"}
+                                    editable role membership and exclusion policy for model
+                                    selection (admins; PUT people only; {"reset":true} restores default)
+    GET|PUT /admin/job-escalation {"enabled","target","cli","model","effort","until","reset"}
+                                    claim-time escalation for complex Claude runner jobs (admins;
+                                    PUT people only): off by default; set target cli/model,
+                                    optional effort and RFC 3339 until without editing code
     GET /admin/pr-bodies?days=30&show=N   PR descriptions both ways: the template's Summary
                                     and a free model's, counts, unsupported names, the last N
                                     pairs (WP-55)

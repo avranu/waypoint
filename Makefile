@@ -8,7 +8,7 @@ GOVULNCHECK_VERSION ?= v1.9.0
 ACTIONLINT_VERSION ?= v1.7.12
 KUBECONFORM_VERSION ?= v0.8.0
 
-.PHONY: e2e e2e-webkit all build web server cli cross-check test test-all lint golint wplint wplint-code wplint-repo coremap sast vuln check check-all prepush prepush-go prepush-ops prepush-web tools ci-image ops-lint dev docker deploy deploy-remote rollback-remote deploy-status restart-remote need-deploy-host release-dry-run clean help
+.PHONY: e2e e2e-webkit all build web server cli cross-check test test-all lint golint wplint wplint-code wplint-repo coremap coremap-upward sast vuln check check-all prepush prepush-go prepush-ops prepush-web tools ci-image ops-lint dev docker deploy deploy-remote rollback-remote deploy-status restart-remote need-deploy-host release-dry-run clean help
 
 all: build
 
@@ -114,6 +114,9 @@ wplint-code: ## Waypoint's own analyzers over cmd and internal (WPLINTPKGS narro
 
 coremap: ## map the references between internal/core's file groups (CORE_ARGS="-group pr" or "-edge 'pr>issues'"; see internal/coremap/doc.go)
 	$(SLOT) go run ./cmd/coremap $(CORE_ARGS)
+
+coremap-upward: ## regenerate internal/coremap/upward.txt, the baseline of upward group pairs TestNoNewUpwardReferences compares against (pass CORE_ARGS=-allow-new-upward after reordering groups.txt)
+	$(SLOT) go run ./cmd/coremap -write-upward $(CORE_ARGS)
 
 cross-check: ## build wp for windows/amd64 and darwin/arm64 (no output)
 	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp & p1=$$!; \
