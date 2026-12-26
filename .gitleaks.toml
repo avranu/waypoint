@@ -19,3 +19,29 @@ useDefault = true
 description = "fake credentials in wp's redaction tests"
 targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-token"]
 paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
+
+# Explicit wp:allow-secret inline fixtures in Go tests (mirrors forge-sync's built-in
+# test-file allowlist while pre-0.23.0 forge-sync is still live on jungu).
+[[allowlists]]
+description = "explicit wp:allow-secret fixtures in Go test files"
+condition = "AND"
+paths = ['''(^|/)[^/]+_test\.go$''']
+regexTarget = "line"
+regexes = ['''(?i)\bwp:allow-secret\b''']
+
+# Fake curl credentials in redaction/requestreview/bugreports test fixtures.
+[[allowlists]]
+description = "fake curl auth credentials in redaction tests"
+condition = "AND"
+targetRules = ["curl-auth-user", "curl-auth-header"]
+paths = ['''^internal/(redact/redact|core/bugreports/bugreports|core/requestreview/requestreview)_test\.go$''']
+
+# generic-api-key false positives on unquoted Go identifiers passed as function args
+# (e.g. reviewerKeyLike/familyKeyLike + roundCancelledBy, reqKey + roundKeyPrefix).
+[[allowlists]]
+description = "generic-api-key false positives on Go identifier args in review audit/again"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^internal/core/review_(audit|again)\.go$''']
+regexTarget = "match"
+regexes = ['''(?i)^(?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*,\s*[a-z_][a-z0-9_]*\+["'`]$''']
