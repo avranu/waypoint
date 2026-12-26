@@ -2827,9 +2827,22 @@ var (
 		"try again later", "high demand", "server busy", "503"}
 )
 
+// emptyOutputFailure reports whether a failed runner job ended cleanly with
+// empty JSONSchema output (tagged empty_output=true by runAgentCLI; WP-2840,
+// 6536.1) so code audits keep unreadable-retry and cross-pass cap semantics
+// (WP-2617) instead of treating it as a generic model error.
+func emptyOutputFailure(j *stepJob) bool {
+	if j == nil {
+		return false
+	}
+	b, ok := j.Result["empty_output"].(bool)
+	return ok && b
+}
+
 // auditFailureKind sorts a failed job: spent (a plan's usage), busy (try
-// again later), timeout and model (another model may do), or error (the
-// work itself failed, which another model won't change).
+// again later), timeout, unreadable (clean empty JSONSchema output), and model
+// (another model may do), or error (the work itself failed, which another model
+// won't change).
 func auditFailureKind(j *stepJob) string {
 	text := strings.ToLower(j.Error + "\n" + lastBytes(j.Tail, 1500))
 	has := func(words []string) bool {
@@ -2842,6 +2855,8 @@ func auditFailureKind(j *stepJob) string {
 		return "busy"
 	case strings.Contains(text, "timed out"):
 		return "timeout"
+	case emptyOutputFailure(j):
+		return "unreadable"
 	case modelFailure(j):
 		return "model"
 	}
