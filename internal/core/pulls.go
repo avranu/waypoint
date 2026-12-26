@@ -1708,6 +1708,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if len(files) == 0 {
 		return res, &errSkip{"nothing reviewable in the diff"}
 	}
+	for i := range files {
+		files[i].index = i
+	}
 	rules := s.repoReviewRules(ctx, cl, f, pr.Repo, fp.HeadSHA)
 	earlier, rerr := s.prFindings(ctx, s.db.R, pr.ID)
 	if rerr != nil {
@@ -1817,19 +1820,22 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 		return prchurn.RenderReviewerSection(churnStatus.Report, ps)
 	}
-	covered := make(map[string]bool, len(files))
-	uncut := make(map[string]bool, len(files))
+	covered := make([]bool, len(files))
+	uncut := make([]bool, len(files))
 	markCovered := func(ch reviewChunk) {
 		for _, fd := range ch.files {
-			covered[fd.path] = true
+			if fd.index < 0 || fd.index >= len(files) {
+				continue
+			}
+			covered[fd.index] = true
 			if !fd.diffCut {
-				uncut[fd.path] = true
+				uncut[fd.index] = true
 			}
 		}
 	}
 	allCovered := func(fs []fileDiff) bool {
 		for _, fd := range fs {
-			if !covered[fd.path] {
+			if fd.index < 0 || fd.index >= len(files) || !covered[fd.index] {
 				return false
 			}
 		}
@@ -2109,8 +2115,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				}
 			}
 			if !reviewed {
-				if answered > 0 && allCovered(ch.files) {
+				if answered > 0 && allCovered(files) {
 					break
+				}
+				if answered > 0 && allCovered(ch.files) {
+					continue
 				}
 				if w := quotaWait(answers); w != nil {
 					return res, w
@@ -2127,10 +2136,10 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if answered == 0 {
 		return res, errAllModelsFailed
 	}
-	for _, fd := range files {
-		if !covered[fd.path] {
+	for i, fd := range files {
+		if !covered[i] {
 			o.dropped = append(o.dropped, fd.path)
-		} else if !uncut[fd.path] {
+		} else if !uncut[i] {
 			o.cut = true
 		}
 	}

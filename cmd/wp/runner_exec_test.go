@@ -694,6 +694,34 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","struc
 	if bad.State != "failed" || !strings.Contains(bad.Error, "safe repository path") {
 		t.Fatalf("traversal ReviewDiff outcome = %+v, want failed", bad)
 	}
+
+	// Per-file write failure (NAME_MAX > 255 bytes after ".diff") falls back
+	// cleanly to change.diff + files.txt and tells the model in the prompt.
+	fakeCLI(t, "claude", `#!/bin/sh
+prompt=$(cat)
+if [ ! -f .waypoint-review/files.txt ] || [ ! -f .waypoint-review/change.diff ] || [ -d .waypoint-review/diff ]; then
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"unexpected .waypoint-review layout on perFile fallback"}'
+  exit 1
+fi
+echo "$prompt" | grep -q "per-file diff files under .waypoint-review/diff/ could not be written" || {
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"missing perFile fallback prompt note"}'
+  exit 1
+}
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","structured_output":{"findings":[]}}'
+`)
+	longName := "pkg/" + strings.Repeat("a", 252) + ".go"
+	fb := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+		CLI:        "claude",
+		Prompt:     "Review full PR.",
+		Repo:       remote,
+		JSONSchema: `{"type":"object"}`,
+		ReviewDiff: []reviewDiffFile{
+			{Path: longName, Diff: "+ 1| long\n"},
+		},
+	})
+	if fb.State != "done" {
+		t.Fatalf("perFile fallback outcome = %+v, want done", fb)
+	}
 }
 
 func TestAgentJobFailures(t *testing.T) {

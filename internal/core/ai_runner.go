@@ -94,11 +94,12 @@ func runnerReviewDiffOf(ctx context.Context) []ReviewDiffFile {
 	return v
 }
 
-// runnerSupportsReviewDiff reports whether the first runnable CLI in chain
-// (online, non-draining, confined, and not Claude-quota-held) has a runner
-// advertising FeatureReviewDiff (WP-2862). Checking the first runnable CLI
-// avoids emitting ReviewDiff when an earlier CLI in chain can only run on an
-// older pre-FeatureReviewDiff runner.
+// runnerSupportsReviewDiff reports whether every runnable CLI in chain
+// (online, non-draining, confined, and not Claude-quota-held) has at least one
+// runner advertising FeatureReviewDiff (WP-2862). Requiring every runnable CLI
+// in chain to support it ensures a transient failure on the primary CLI can
+// still fail over to a fallback CLI without being rejected for lacking
+// FeatureReviewDiff.
 func (s *Service) runnerSupportsReviewDiff(ctx context.Context, chain []ChainModel) bool {
 	sc := runnerScopeOf(ctx)
 	if sc == nil || sc.denied != "" || sc.owner == 0 {
@@ -111,6 +112,7 @@ func (s *Service) runnerSupportsReviewDiff(ctx context.Context, chain []ChainMod
 	if err != nil {
 		return false
 	}
+	runnable := 0
 	for _, cm := range chain {
 		if cm.CLI == "" || !slices.Contains(reviewCLIs, cm.CLI) {
 			continue
@@ -135,10 +137,13 @@ func (s *Service) runnerSupportsReviewDiff(ctx context.Context, chain []ChainMod
 			}
 		}
 		if hasAny {
-			return hasDiff
+			runnable++
+			if !hasDiff {
+				return false
+			}
 		}
 	}
-	return false
+	return runnable > 0
 }
 
 // withRunnerFallback clones ctx's runnerScope for automatic failover to owner's
@@ -699,9 +704,23 @@ func oldRunnerWhy(runners []*Runner, n jobNeeds) string {
 		}
 	}
 	if n.feature != "" {
+		wantOpenLLMs := n.cli == "opencode" && slices.Contains(strings.Split(n.feature, ","), FeatureOpenLLMs)
 		for _, r := range runners {
-			if runnerCanTake(r, jobNeeds{kind: JobReview, cli: n.cli}) && !runnerHasFeatures(r.Features, n.feature) {
-				return fmt.Sprintf("%s runs an older wp that doesn't support %s yet: it updates itself, or run wp upgrade", r.Name, n.feature)
+			canBase := runnerCanTake(r, jobNeeds{kind: JobReview, cli: n.cli})
+			if !canBase && wantOpenLLMs {
+				canBase = runnerCanTake(r, jobNeeds{kind: JobReview, cli: n.cli, feature: FeatureOpenLLMs})
+			}
+			if !canBase {
+				continue
+			}
+			var missing []string
+			for feat := range strings.SplitSeq(n.feature, ",") {
+				if feat != "" && !slices.Contains(r.Features, feat) {
+					missing = append(missing, feat)
+				}
+			}
+			if len(missing) > 0 {
+				return fmt.Sprintf("%s runs an older wp that doesn't support %s yet: it updates itself, or run wp upgrade", r.Name, strings.Join(missing, ", "))
 			}
 		}
 	}

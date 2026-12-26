@@ -611,17 +611,17 @@ func remainingChunkFiles(files []fileDiff, chunks []reviewChunk, fromChunk int) 
 	if fromChunk <= 0 {
 		return files
 	}
-	done := map[string]bool{}
+	done := make([]bool, len(files))
 	for _, ch := range chunks[:min(fromChunk, len(chunks))] {
 		for _, fd := range ch.files {
-			if !fd.diffCut {
-				done[fd.path] = true
+			if !fd.diffCut && fd.index >= 0 && fd.index < len(files) {
+				done[fd.index] = true
 			}
 		}
 	}
 	out := make([]fileDiff, 0, len(files))
-	for _, fd := range files {
-		if !done[fd.path] {
+	for i, fd := range files {
+		if !done[i] {
 			out = append(out, fd)
 		}
 	}

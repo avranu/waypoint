@@ -658,6 +658,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		return n, "", nil, invalid("kind must be command, apply, agent, review, audit, session, message, autopilot or autopilot_start")
 	}
 	b, _ := json.Marshal(v)
+	if kind == JobReview && len(b) > runnerInputMax {
+		return n, "", nil, invalid("a review job's encoded input can be at most %d MB", runnerInputMax>>20)
+	}
 	return n, title, b, nil
 }
 

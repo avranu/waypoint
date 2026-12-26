@@ -603,8 +603,8 @@ func TestCheckRunnerInputValidatesReviewDiff(t *testing.T) {
 
 // WP-2862: a JobReview with ReviewDiff must only be claimed by runners that
 // advertise FeatureReviewDiff (enforced by jobFeatureCol at claim time), and a
-// mixed fleet where the primary CLI lacks FeatureReviewDiff falls back to
-// runner-sized chunks instead of failing unavailable.
+// mixed fleet where a fallback CLI lacks FeatureReviewDiff avoids emitting
+// ReviewDiff so transient primary failures can still fall over cleanly.
 func TestReviewDiffFeatureRequiredAtClaimTime(t *testing.T) {
 	ae, _ := runnerChainEnv(t) // ae.box has FeatureConfine only (no FeatureReviewDiff)
 	newBox, err := ae.s.RegisterRunner(ae.ctx, ae.admin, RunnerRegistration{
@@ -636,18 +636,84 @@ func TestReviewDiffFeatureRequiredAtClaimTime(t *testing.T) {
 	if w == nil || w.Job == nil || w.Job.ID != job.ID {
 		t.Fatalf("upgraded runner poll = %+v, want job #%d", w, job.ID)
 	}
+
+	// Mixed fleet: claude has FeatureReviewDiff (only on claudeBox), opencode
+	// only has FeatureConfine (only on oldOpencodeBox). runnerSupportsReviewDiff
+	// must return false for [claude, opencode] so a transient claude failure can
+	// still fail over to opencode cleanly.
+	bob := ae.user("bob", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "bob", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.RegisterRunner(ae.ctx, bob, RunnerRegistration{
+		Name:     "bob-claude-new",
+		CLIs:     []RunnerCLI{{Name: "claude"}},
+		Features: []string{FeatureConfine, FeatureReviewDiff},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.RegisterRunner(ae.ctx, bob, RunnerRegistration{
+		Name:     "bob-opencode-old",
+		CLIs:     []RunnerCLI{{Name: "opencode"}},
+		Features: []string{FeatureConfine},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bobCtx := withRunnerScope(ae.ctx, &runnerScope{owner: bob.User.ID, projectID: ae.p.ID})
+	if ae.s.runnerSupportsReviewDiff(bobCtx, []ChainModel{{CLI: "claude", Model: "sonnet"}, {CLI: "opencode"}}) {
+		t.Fatalf("runnerSupportsReviewDiff returned true when fallback CLI opencode lacks FeatureReviewDiff")
+	}
+	if !ae.s.runnerSupportsReviewDiff(bobCtx, []ChainModel{{CLI: "claude", Model: "sonnet"}}) {
+		t.Fatalf("runnerSupportsReviewDiff returned false when sole runnable CLI claude has FeatureReviewDiff")
+	}
+
+	// oldRunnerWhy reports only the missing feature on multi-feature jobs.
+	why := oldRunnerWhy([]*Runner{{Name: "partial", CLIs: []RunnerCLI{{Name: "opencode"}}, Features: []string{FeatureConfine, FeatureOpenLLMs}}},
+		jobNeeds{kind: JobReview, cli: "opencode", feature: FeatureReviewDiff + "," + FeatureOpenLLMs})
+	if !strings.Contains(why, FeatureReviewDiff) || strings.Contains(why, FeatureOpenLLMs) {
+		t.Fatalf("oldRunnerWhy = %q, want only missing feature %q", why, FeatureReviewDiff)
+	}
 }
 
-// WP-2862: huge focus/churn metadata and >2 MB single-file diffs never exceed
-// checkRunnerInput's 200 KB prompt cap or leave planRunnerReview with zero chunks.
+// WP-2862: multibyte UTF-8 metadata, huge hygiene hits, >2 MB single-file diffs,
+// and JSON-escaping expansion never exceed checkRunnerInput's 200 KB prompt cap
+// or 4 MB encoded input cap, and always keep the `.waypoint-review/` manifest.
 func TestRunnerPromptCapAndOversizedSingleFileFallback(t *testing.T) {
-	pr := &ForgePR{Title: "Huge PR", Body: strings.Repeat("b", 5000)}
-	hugeFocus := strings.Repeat("focus ", 40_000)
-	hugeChurn := strings.Repeat("churn ", 40_000)
-	budget := runnerInlineBudget(pr, strings.Repeat("r", 4000), hugeFocus, strings.Repeat("c", 6000), strings.Repeat("i", 20_000), strings.Repeat("h", 20_000), hugeChurn, nil)
-	if budget <= 0 {
-		t.Fatalf("runnerInlineBudget = %d, want > 0 with bounded sections", budget)
+	emoji := "🔥" // 4 UTF-8 bytes per rune
+	pr := &ForgePR{Title: strings.Repeat(emoji, 500), Body: strings.Repeat(emoji, 4000)}
+	hugeRules := strings.Repeat(emoji, 5000)
+	hugeFocus := strings.Repeat(emoji, 10_000)
+	hugeConv := strings.Repeat(emoji, 10_000)
+	hugeIntent := strings.Repeat(emoji, 10_000)
+	hugeHistory := strings.Repeat(emoji, 10_000)
+	hugeChurn := strings.Repeat(emoji, 10_000)
+	hits := make([]Finding, 200)
+	for i := range hits {
+		hits[i] = Finding{Severity: "high", Claim: fmt.Sprintf("rule hit %d %s", i, strings.Repeat(emoji, 60))}
 	}
+
+	budget := runnerInlineBudget(pr, hugeRules, hugeFocus, hugeConv, hugeIntent, hugeHistory, hugeChurn, hits)
+	if budget <= 50_000 {
+		t.Fatalf("runnerInlineBudget = %d with multibyte UTF-8 + 200 hits, want > 50000", budget)
+	}
+
+	// Overflow diff with checkoutDiff=true always includes the manifest and stays < 200 KB.
+	bigDiff, _ := makeMultiFileDiff(12, 30_000)
+	planBig := planRunnerReview(splitDiff(bigDiff), budget, true)
+	if len(planBig.chunks) != 1 || len(planBig.reviewDiff) != 12 || planBig.manifest == "" {
+		t.Fatalf("big UTF-8 plan = chunks:%d rd:%d manifestLen:%d", len(planBig.chunks), len(planBig.reviewDiff), len(planBig.manifest))
+	}
+	planBig.chunks[0].hits = hits
+	promptBig := reviewPromptForRunner(pr, hugeRules, hugeFocus, hugeConv, hugeIntent, hugeHistory, hugeChurn, planBig.manifest, planBig.chunks[0], 1, 1)
+	fullBig := strings.TrimSpace(reviewSystemRunner + "\n\n" + promptBig)
+	if len(fullBig) > 200<<10 {
+		t.Fatalf("multibyte UTF-8 runner prompt exceeded 200 KB: %d bytes", len(fullBig))
+	}
+	if !strings.Contains(fullBig, ".waypoint-review/diff/") {
+		t.Fatalf("runner prompt dropped .waypoint-review/ manifest under large multibyte metadata")
+	}
+
+	// Single >2 MB file falls back to a cut chunk cleanly (never 0 chunks).
 	hugeFile := fileDiff{
 		path: "pkg/giant.go",
 		text: "diff --git a/pkg/giant.go b/pkg/giant.go\n@@ -1,1 +1,1 @@\n+" + strings.Repeat("x", runnerReviewDiffMax+1024) + "\n",
@@ -656,9 +722,51 @@ func TestRunnerPromptCapAndOversizedSingleFileFallback(t *testing.T) {
 	if len(plan.chunks) != 1 || !plan.cut {
 		t.Fatalf("plan for >2MB single file = chunks:%d cut:%v, want 1 cut chunk", len(plan.chunks), plan.cut)
 	}
-	prompt := reviewPromptForRunner(pr, strings.Repeat("r", 4000), hugeFocus, strings.Repeat("c", 6000), strings.Repeat("i", 20_000), strings.Repeat("h", 20_000), hugeChurn, plan.manifest, plan.chunks[0], 1, len(plan.chunks))
+	prompt := reviewPromptForRunner(pr, hugeRules, hugeFocus, hugeConv, hugeIntent, hugeHistory, hugeChurn, plan.manifest, plan.chunks[0], 1, len(plan.chunks))
 	full := strings.TrimSpace(reviewSystemRunner + "\n\n" + prompt)
 	if len(full) > 200<<10 {
 		t.Fatalf("full runner prompt exceeded 200 KB: %d bytes", len(full))
+	}
+
+	// JSON-escaping expansion: 1 MB raw diff of '<' expands 6x to >6 MB JSON;
+	// checkRunnerInput must reject >4 MB encoded input and planRunnerReview must
+	// bound encoded JSON size so valid plans never fail checkRunnerInput.
+	escaped := strings.Repeat("<", 900<<10)
+	rawEsc, _ := json.Marshal(AgentJob{
+		CLI:        "opencode",
+		Prompt:     "review",
+		Repo:       "https://git.example.com/me/app.git",
+		ReviewDiff: []ReviewDiffFile{{Path: "pkg/escaped.go", Diff: escaped}},
+	})
+	if _, _, _, err := checkRunnerInput(JobReview, rawEsc); err == nil {
+		t.Fatalf("checkRunnerInput accepted >4 MB JSON-expanded ReviewDiff")
+	}
+	escFiles := []fileDiff{
+		{index: 0, path: "pkg/a.go", text: "diff --git a/pkg/a.go b/pkg/a.go\n@@ -1,1 +1,1 @@\n+" + strings.Repeat("<", 400<<10) + "\n"},
+		{index: 1, path: "pkg/b.go", text: "diff --git a/pkg/b.go b/pkg/b.go\n@@ -1,1 +1,1 @@\n+" + strings.Repeat("<", 400<<10) + "\n"},
+	}
+	escPlan := planRunnerReview(escFiles, budget, true)
+	if len(escPlan.reviewDiff) != 1 || len(escPlan.dropped) != 1 {
+		t.Fatalf("JSON-bounded plan = rd:%d dropped:%d, want 1 and 1", len(escPlan.reviewDiff), len(escPlan.dropped))
+	}
+	encCheck, _ := json.Marshal(AgentJob{
+		CLI:        "opencode",
+		Prompt:     "review",
+		Repo:       "https://git.example.com/me/app.git",
+		ReviewDiff: escPlan.reviewDiff,
+	})
+	if _, _, _, err := checkRunnerInput(JobReview, encCheck); err != nil {
+		t.Fatalf("planRunnerReview produced ReviewDiff rejected by checkRunnerInput: %v", err)
+	}
+
+	// Duplicate fd.path sections across chunks are tracked by section index so
+	// remainingChunkFiles never drops a second section with the same path.
+	dupFiles := []fileDiff{
+		{index: 0, path: "pkg/same.go", text: "diff --git a/pkg/same.go b/pkg/same.go\n@@ -1,1 +1,1 @@\n-a\n"},
+		{index: 1, path: "pkg/same.go", text: "diff --git a/pkg/same.go b/pkg/same.go\n@@ -1,1 +1,1 @@\n+b\n"},
+	}
+	rem := remainingChunkFiles(dupFiles, []reviewChunk{{files: []fileDiff{dupFiles[0]}}, {files: []fileDiff{dupFiles[1]}}}, 1)
+	if len(rem) != 1 || rem[0].index != 1 {
+		t.Fatalf("remainingChunkFiles(dup) = %+v, want only index 1", rem)
 	}
 }

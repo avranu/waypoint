@@ -7,11 +7,13 @@ import (
 	"strconv"
 	"strings"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // fileDiff is one file's part of a unified diff.
 type fileDiff struct {
+	index         int
 	path          string
 	oldPath       string
 	text          string
@@ -329,9 +331,9 @@ const (
 	// FeatureReviewDiff, or packed into runner-sized chunks on older runners.
 	runnerReviewPromptCap    = 190_000
 	runnerReviewInlineChars  = 150_000
-	runnerReviewMinInline    = 16_000
 	runnerReviewManifestMax  = 12 << 10
 	runnerReviewDiffMax      = 2 << 20
+	runnerReviewDiffJSONMax  = runnerInputMax - (256 << 10)
 	runnerReviewDiffMaxFiles = 1000
 )
 
@@ -421,6 +423,24 @@ type runnerReviewPlan struct {
 //     full annotated diffs in ReviewDiff (`.waypoint-review/`).
 //   - If it exceeds inlineBudget and checkoutDiff is false (pre-upgrade
 //     runner), files are packed into runner-sized chunks up to inlineBudget.
+//
+// jsonStringEncodedLen returns the byte length of s when encoded as a JSON
+// string by Go's encoding/json (including surrounding quotes and escapes for
+// control bytes, quotes, backslashes, and HTML-safe '<', '>', '&').
+func jsonStringEncodedLen(s string) int {
+	n := len(s) + 2
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t':
+			n++
+		case c < 0x20 || c == '<' || c == '>' || c == '&':
+			n += 5
+		}
+	}
+	return n
+}
+
 func planRunnerReview(files []fileDiff, inlineBudget int, checkoutDiff bool) runnerReviewPlan {
 	if len(files) == 0 {
 		return runnerReviewPlan{}
@@ -459,34 +479,34 @@ func planRunnerReview(files []fileDiff, inlineBudget int, checkoutDiff bool) run
 	var dropped []string
 	idxByPath := map[string]int{}
 	totalDiff := 0
+	totalJSON := 0
 	for i, f := range files {
 		ann := anns[i]
 		if !relPath(f.path) {
 			dropped = append(dropped, f.path)
 			continue
 		}
+		annJSON := jsonStringEncodedLen(ann)
 		if idx, dup := idxByPath[f.path]; dup {
-			if totalDiff+len(ann) > runnerReviewDiffMax {
-				for k := range covered {
-					if covered[k].path == f.path {
-						covered[k].diffCut = true
-					}
-				}
+			if totalDiff+len(ann) > runnerReviewDiffMax || totalJSON+annJSON > runnerReviewDiffJSONMax {
 				dropped = append(dropped, f.path)
 				continue
 			}
 			rd[idx].Diff += ann
 			totalDiff += len(ann)
+			totalJSON += annJSON
 			covered = append(covered, f)
 			continue
 		}
-		if len(rd) >= runnerReviewDiffMaxFiles || totalDiff+len(ann) > runnerReviewDiffMax {
+		entryJSON := jsonStringEncodedLen(f.path) + annJSON + 32
+		if len(rd) >= runnerReviewDiffMaxFiles || totalDiff+len(ann) > runnerReviewDiffMax || totalJSON+entryJSON > runnerReviewDiffJSONMax {
 			dropped = append(dropped, f.path)
 			continue
 		}
 		idxByPath[f.path] = len(rd)
 		rd = append(rd, ReviewDiffFile{Path: f.path, Diff: ann})
 		totalDiff += len(ann)
+		totalJSON += entryJSON
 		covered = append(covered, f)
 	}
 	if len(rd) == 0 {
@@ -496,7 +516,7 @@ func planRunnerReview(files []fileDiff, inlineBudget int, checkoutDiff bool) run
 		return runnerReviewPlan{chunks: chunks, dropped: chunkDropped, cut: cut}
 	}
 
-	manifestBudget := min(runnerReviewManifestMax, max(0, inlineBudget/4))
+	manifestBudget := min(runnerReviewManifestMax, max(512, inlineBudget/4))
 	inlineDiffAvail := max(0, inlineBudget-manifestBudget-1024)
 	inlined := make(map[string]bool, len(rd))
 	var inlineText strings.Builder
@@ -507,23 +527,21 @@ func planRunnerReview(files []fileDiff, inlineBudget int, checkoutDiff bool) run
 		}
 	}
 	var manifest strings.Builder
-	if manifestBudget > 0 {
-		truncatedManifest := false
-		for _, f := range rd {
-			where := ".waypoint-review/diff/" + f.Path + ".diff"
-			if inlined[f.Path] {
-				where = "inline"
-			}
-			line := fmt.Sprintf("- %s (%d bytes, %s)\n", f.Path, len(f.Diff), where)
-			if manifest.Len()+len(line) > manifestBudget {
-				truncatedManifest = true
-				break
-			}
-			manifest.WriteString(line)
+	truncatedManifest := false
+	for _, f := range rd {
+		where := ".waypoint-review/diff/" + f.Path + ".diff"
+		if inlined[f.Path] {
+			where = "inline"
 		}
-		if truncatedManifest {
-			manifest.WriteString("… (remaining files listed in .waypoint-review/files.txt)\n")
+		line := fmt.Sprintf("- %s (%d bytes, %s)\n", f.Path, len(f.Diff), where)
+		if manifest.Len()+len(line) > manifestBudget {
+			truncatedManifest = true
+			break
 		}
+		manifest.WriteString(line)
+	}
+	if truncatedManifest || manifest.Len() == 0 {
+		manifest.WriteString("… (remaining files listed in .waypoint-review/files.txt)\n")
 	}
 	return runnerReviewPlan{
 		chunks: []reviewChunk{{
@@ -693,29 +711,29 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 // (WP-2862).
 func reviewPromptForRunner(pr *ForgePR, rules, focus, conversation, intent, history, churn, manifest string, ch reviewChunk, part, parts int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, promptTitle, untrusted(excerpt(oneLine(pr.Title), 200)))
+	fmt.Fprintf(&b, promptTitle, untrusted(kernel.TruncateBytes(oneLine(pr.Title), 600)))
 	if d := strings.TrimSpace(pr.Body); d != "" {
-		fmt.Fprintf(&b, promptBody, untrusted(excerpt(d, 2000)))
+		fmt.Fprintf(&b, promptBody, untrusted(kernel.TruncateBytes(d, 4000)))
 	}
 	if rules != "" {
-		fmt.Fprintf(&b, promptRules, untrusted(rules))
+		fmt.Fprintf(&b, promptRules, untrusted(kernel.TruncateBytes(rules, 6000)))
 	}
 	if focus != "" {
-		fmt.Fprintf(&b, promptFocus, excerpt(focus, 4000))
+		fmt.Fprintf(&b, promptFocus, kernel.TruncateBytes(focus, 4000))
 	}
 	if intent != "" {
-		fmt.Fprintf(&b, promptIntent, untrusted(excerpt(intent, 8000)))
+		fmt.Fprintf(&b, promptIntent, untrusted(kernel.TruncateBytes(intent, 8000)))
 	}
 	if history != "" {
-		fmt.Fprintf(&b, promptHistory, excerpt(history, 12000))
+		fmt.Fprintf(&b, promptHistory, kernel.TruncateBytes(history, 12000))
 	}
 	b.WriteString(promptLimit)
 	b.WriteString(promptEvidence)
 	if conversation != "" {
-		fmt.Fprintf(&b, promptConversation, untrusted(conversation), conversationRules)
+		fmt.Fprintf(&b, promptConversation, untrusted(kernel.TruncateBytes(conversation, 12000)), conversationRules)
 	}
 	if churn != "" {
-		fmt.Fprintf(&b, promptChurn, untrusted(excerpt(churn, 12000)))
+		fmt.Fprintf(&b, promptChurn, untrusted(kernel.TruncateBytes(churn, 12000)))
 	}
 	if parts > 1 {
 		fmt.Fprintf(&b, promptPart, part, parts)
@@ -723,7 +741,7 @@ func reviewPromptForRunner(pr *ForgePR, rules, focus, conversation, intent, hist
 	if ch.cut {
 		b.WriteString(promptCut)
 	}
-	b.WriteString(ruleHitsSection(ch.hits))
+	b.WriteString(ruleHitsSectionBounded(ch.hits, 8000))
 	if manifest != "" {
 		fmt.Fprintf(&b, promptReviewManifest, untrusted(manifest))
 	}
