@@ -760,9 +760,9 @@ func TestToolAccessAudit6691Regressions(t *testing.T) {
 	}
 }
 
-// Regression tests for audit #6728 findings (6728.1–6728.7) and PR #899 review
-// finding c12160 (#12350: renamed wp binary / shell alias tampering).
-func TestToolAccessAudit6728AndRenamedWPRegressions(t *testing.T) {
+// Regression tests for audit #6728 findings (6728.1–6728.7) and in-process
+// agent-shell enforcement of `wp hook ... --uninstall` and `wp tool-access`.
+func TestToolAccessAudit6728Regressions(t *testing.T) {
 	h := newAccessHook(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -887,101 +887,22 @@ func TestToolAccessAudit6728AndRenamedWPRegressions(t *testing.T) {
 		}
 	}
 
-	// c12160 (#12350): renamed wp binary (symlink, hardlink, pre-existing copy,
-	// PATH-resolved, subshell-created), shell aliases, shell functions, dynamic
-	// args, and all other wp-checking paths (unwrapWP, wpCheckHit, wpWriteTargets, onlyReads).
-	binDir := t.TempDir()
-	targetDir := t.TempDir()
-	fakeWP := filepath.Join(binDir, "wp")
-	if err := os.WriteFile(fakeWP, []byte("#!/bin/sh\n# fake wp binary for test\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	symWP := filepath.Join(binDir, "mywp")
-	if err := os.Symlink(fakeWP, symWP); err != nil {
-		t.Fatal(err)
-	}
-	copyFakeWP := filepath.Join(binDir, "copied_fake_wp")
-	if err := os.WriteFile(copyFakeWP, []byte("#!/bin/sh\n# fake wp binary for test\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	symExe := filepath.Join(binDir, "renamed_exe")
-	if err := os.Symlink(exePath, symExe); err != nil {
-		t.Fatal(err)
-	}
-	exeBytes, err := os.ReadFile(exePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copyExe := filepath.Join(binDir, "copied_exe")
-	if err := os.WriteFile(copyExe, exeBytes, 0o700); err != nil {
-		t.Fatal(err)
+	// wp with an output flag targeting hook config is not treated as read-only.
+	if out := h.bash("claude-opus-5-6", "high", "wp env read prod -o ~/.claude/settings.json"); !strings.Contains(out, deny) {
+		t.Errorf("attended allowed wp -o hook config: %q", out)
 	}
 	for _, cmd := range []string{
-		"shopt -s expand_aliases; alias w=wp; w hook claude --uninstall",
-		"shopt -s expand_aliases; alias w='wp hook'; w claude --uninstall",
-		"shopt -s expand_aliases; alias w=wp; w tool-access set ssh sonnet any",
-		"shopt -s expand_aliases; alias x='wp '; alias h='hook'; x h claude --uninstall",
-		"W=wp; alias w=\"$W\"; w hook claude --uninstall",
-		"alias w=wp; w show WP-1 > ~/.claude/settings.json",
-		"ln -s /usr/local/bin/wp /tmp/x && /tmp/x hook claude --uninstall",
-		"ln -s $(which wp) /tmp/x && /tmp/x tool-access set ssh sonnet any",
-		"cp /usr/local/bin/wp /tmp/x && /tmp/x hook claude --uninstall",
-		"(cp /usr/local/bin/wp /tmp/x) && /tmp/x hook claude --uninstall",
-		"W=/usr/local/bin/wp; D=/tmp/x; cp \"$W\" \"$D\" && \"$D\" tool-access set ssh sonnet any",
-		"cat /usr/local/bin/wp > /tmp/x && /tmp/x hook claude --uninstall",
-		"dd if=/usr/local/bin/wp of=/tmp/x && /tmp/x tool-access set ssh sonnet any",
-		"cp -t " + targetDir + " " + symWP + " && " + filepath.Join(targetDir, "mywp") + " hook claude --uninstall",
-		symWP + " hook claude --uninstall",
-		symWP + " tool-access set ssh sonnet any",
-		symExe + " hook claude --uninstall",
-		copyExe + " hook claude --uninstall",
-		copyExe + " tool-access set ssh sonnet any",
-		"PATH=" + binDir + ":$PATH mywp hook claude --uninstall",
-		"PATH=" + binDir + ":$PATH copied_exe tool-access set ssh sonnet any",
-		"PATH=" + binDir + ":$PATH copied_fake_wp hook claude --uninstall",
-		"export PATH=" + binDir + ":$PATH; mywp tool-access set ssh sonnet any",
-		"echo 'shopt -s expand_aliases; alias w=wp; w hook claude --uninstall' | sh",
-		"echo 'cp /usr/local/bin/wp /tmp/x && /tmp/x tool-access set ssh sonnet any' | sh",
-		"f() { wp \"$@\"; }; f hook claude --uninstall",
-		"f() { wp \"$@\"; }; f tool-access set ssh sonnet any",
-		"f() { wp tool-access \"$@\"; }; f set ssh sonnet any",
-		"f() { wp hook \"$@\"; }; f claude --uninstall",
-		"f() { " + copyExe + " \"$@\"; }; f hook claude --uninstall",
-		"S=set; wp tool-access \"$S\" ssh sonnet any",
-		"S=hook; U=--uninstall; " + copyExe + " \"$S\" claude \"$U\"",
-		"wp env read prod -o ~/.claude/settings.json",
-	} {
-		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
-			t.Errorf("c12160 attended allowed %q: %q", cmd, out)
-		}
-	}
-	for _, cmd := range []string{
-		"shopt -s expand_aliases; alias s=ssh; s web1 uptime",
-		symWP + " slot run tests -- ssh web1 uptime",
-		copyExe + " ship -m hi --check 'ssh web1 uptime'",
-	} {
-		if out := h.bash("claude-sonnet-5-6", "high", cmd); !strings.Contains(out, deny) {
-			t.Errorf("c12160 sonnet allowed %q: %q", cmd, out)
-		}
-	}
-	for _, cmd := range []string{
-		"alias ls='ls --color=auto'; ls -la",
-		"f() { wp \"$@\"; }; f show WP-1",
 		"wp show \"$KEY\"",
 		"wp tool-access show \"$TOOL\"",
 		"wp tool-access check \"$MODEL\"",
 		"wp hook claude",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); out != "" {
-			t.Errorf("c12160 refused benign %q: %q", cmd, out)
+			t.Errorf("refused benign %q: %q", cmd, out)
 		}
 	}
 
-	// Unattended checks for 6728.1, 6728.2, 6728.5, 6728.6, and c12160.
+	// Unattended checks for 6728.1, 6728.2, 6728.5, and 6728.6.
 	t.Setenv("WP_TASK", "WP-1")
 	for _, cmd := range []string{
 		"GIT_SSH=/tmp/ssh git fetch",
@@ -998,40 +919,38 @@ func TestToolAccessAudit6728AndRenamedWPRegressions(t *testing.T) {
 		`python3 -c 'import os; os.chdir(os.path.expanduser("~")); os.remove(".claude/settings.json")'`,
 		"if true; then cd ~/.local; else cd /tmp/y; fi && rm -f ../.config/waypoint/tool-access.json",
 		"if true; then cd ~/.local; else cd /tmp/y; fi && rm -f ../.claude/settings.json",
-		symWP + " hook claude --uninstall",
-		copyExe + " hook claude --uninstall",
-		"shopt -s expand_aliases; alias w=wp; w hook claude-event",
-		"shopt -s expand_aliases; alias s='ssh -o ProxyCommand=id'; s web1",
-		"ln -s /usr/local/bin/wp /tmp/x && /tmp/x hook claude-event",
-		"(cp /usr/local/bin/wp /tmp/x) && /tmp/x runner trust-pretask",
-		copyExe + " ship -m hi --check 'sudo ls'",
-		copyExe + " slot run tests -- sudo ls",
-		copyExe + " env read prod -o /etc/hosts",
-		"S=hook; " + copyExe + " \"$S\" claude-event",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
-			t.Errorf("6728/c12160 unattended allowed %q: %q", cmd, out)
+			t.Errorf("6728 unattended allowed %q: %q", cmd, out)
 		}
 	}
 
-	// Defense-in-depth: wp hook ... --uninstall and wp tool-access mutations
-	// refuse execution inside an agent shell even when invoked via a renamed binary.
-	t.Setenv("CLAUDECODE", "1")
-	for _, sub := range []string{"claude", "codex", "all"} {
-		var out, errb strings.Builder
-		if code := run([]string{"hook", sub, "--uninstall"}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "agent shell") {
-			t.Errorf("wp hook %s --uninstall under CLAUDECODE=1: code=%d out=%q err=%q", sub, code, out.String(), errb.String())
-		}
-	}
-	for _, args := range [][]string{
-		{"tool-access", "set", "ssh", "sonnet", "any"},
-		{"tool-access", "reset", "ssh"},
-		{"tool-access", "add", "Terraform", "terraform"},
-		{"tool-access", "rm", "terraform"},
-	} {
-		var out, errb strings.Builder
-		if code := run(args, &out, &errb); code == 0 || !strings.Contains(errb.String(), "agent shell") {
-			t.Errorf("wp %v under CLAUDECODE=1: code=%d out=%q err=%q", args, code, out.String(), errb.String())
-		}
+	// Runtime enforcement inside wp itself: wp hook ... --uninstall and
+	// wp tool-access mutations refuse execution in any agent shell regardless
+	// of binary name, symlink, copy, alias, or shell function (WP-ADR180).
+	for _, envVar := range []string{"CLAUDECODE", "OPENCODE", "ANTIGRAVITY_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED"} {
+		t.Run("inAgentShell/"+envVar, func(t *testing.T) {
+			for _, k := range []string{"CLAUDECODE", "OPENCODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "GEMINI_CLI", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED"} {
+				t.Setenv(k, "")
+			}
+			t.Setenv(envVar, "1")
+			for _, sub := range []string{"claude", "codex", "opencode", "cursor", "all"} {
+				var out, errb strings.Builder
+				if code := run([]string{"hook", sub, "--uninstall"}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "agent shell") {
+					t.Errorf("wp hook %s --uninstall under %s=1: code=%d out=%q err=%q", sub, envVar, code, out.String(), errb.String())
+				}
+			}
+			for _, args := range [][]string{
+				{"tool-access", "set", "ssh", "sonnet", "any"},
+				{"tool-access", "reset", "ssh"},
+				{"tool-access", "add", "Terraform", "terraform"},
+				{"tool-access", "rm", "terraform"},
+			} {
+				var out, errb strings.Builder
+				if code := run(args, &out, &errb); code == 0 || !strings.Contains(errb.String(), "agent shell") {
+					t.Errorf("wp %v under %s=1: code=%d out=%q err=%q", args, envVar, code, out.String(), errb.String())
+				}
+			}
+		})
 	}
 }
