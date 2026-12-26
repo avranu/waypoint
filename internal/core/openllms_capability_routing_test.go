@@ -585,6 +585,15 @@ func TestOpenLLMsFeatureRequiredAtClaimTime(t *testing.T) {
 	if why := be.s.auditRunnersWhy(be.ctx, bob.User.ID, []AgentModel{olModel}); why == "" || !strings.Contains(why, "OpenLLMs") {
 		t.Fatalf("auditRunnersWhy without FeatureOpenLLMs = %q, want OpenLLMs error", why)
 	}
+	if _, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAudit,
+		OwnerID: bob.User.ID,
+		Input:   rawFree,
+		Source:  auditSource,
+		Timeout: 600,
+	}); err == nil || !strings.Contains(err.Error(), "OpenLLMs") {
+		t.Fatalf("EnqueueRunnerJob without FeatureOpenLLMs = %v, want OpenLLMs error", err)
+	}
 	if be.s.offClaudeRunnable(be.ctx, bob.User.ID, "", "")(olModel) {
 		t.Fatal("offClaudeRunnable returned true for opencode/openllms/* on a runner lacking FeatureOpenLLMs")
 	}

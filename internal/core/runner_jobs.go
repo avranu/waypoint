@@ -844,6 +844,8 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 				return nil, invalid("%s", oldAuditRunnerWhy(candidates, n))
 			}
 			return nil, invalid("%s", oldRunnerWhy(candidates, n))
+		case needs.cli == "opencode" && slices.Contains(strings.Split(needs.feature, ","), FeatureOpenLLMs):
+			return nil, invalid("no runner has opencode with OpenLLMs configured")
 		case needs.cli != "":
 			return nil, invalid("no runner has %s installed and signed in", needs.cli)
 		}
