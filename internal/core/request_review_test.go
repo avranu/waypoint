@@ -1612,3 +1612,123 @@ func TestRequestReviewSameRepoPRBranchPriorityAndNotificationScoping(t *testing.
 		t.Fatalf("cross-repo fallback prompt/system mismatch:\nsys=%s\nprompt=%s", tcCross.toolSystem, promptCross)
 	}
 }
+
+// WP-2857 regression:
+//  1. A reqrev: bounce in state='sending' when its request settles or clears via
+//     re-review must be cancelled on unsendBatch and blocked by roundNewsEnded
+//     so a failed push batch never resurrects stale bounce feedback.
+//  2. requestReviewTools must fail closed when the request recipient was removed
+//     from the request's project (no repo tools attached to private repo).
+//  3. waitingOnYou narrowed by project filters in SQL before LIMIT 50.
+func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *testing.T) {
+	r := newReqEnv(t)
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictConcerns,
+			Summary: "Needs tightening.",
+		})
+	})
+
+	req := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "Bounce resurrection check",
+		Cells:   []CellInput{{Command: "echo check"}},
+	})
+	r.s.Wait()
+
+	// Simulate postToSession moving the reqrev: bounce into 'sending' on a batch.
+	bRes, err := r.s.db.W.Exec(`INSERT INTO message_batches(session_id, created_at) VALUES (?, ?)`, r.session, r.s.nowMS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchID, _ := bRes.LastInsertId()
+	key := requestReviewBounceKey(req.ID, 1)
+	if _, err := r.s.db.W.Exec(`UPDATE session_messages SET state = 'sending', sent_with = ? WHERE session_id = ? AND step_key = ?`, batchID, r.session, key); err != nil {
+		t.Fatal(err)
+	}
+
+	// While the batch job is in flight, a person decides the request.
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, req.Ref, RequestDecision{Decision: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+
+	// Runner job fails and unsendBatch puts batch back: stale reqrev: must be cancelled, not re-queued.
+	r.s.unsendBatch(r.ctx, batchID)
+	var st string
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`, r.session, key).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "cancelled" {
+		t.Fatalf("stale reqrev bounce state after unsendBatch = %q, want cancelled", st)
+	}
+	if ended, err := roundNewsEnded(r.ctx, r.s.db.R, key); err != nil || !ended {
+		t.Fatalf("roundNewsEnded(%q) = %v, %v; want true, nil", key, ended, err)
+	}
+
+	// Revoking ana's membership from project r.p must stop requestReviewTools
+	// from attaching repo tools to r.p's private repo.
+	forgeRes, err := r.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo', 'fg-revoked', 'https://git.example', 1000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _ := forgeRes.LastInsertId()
+	if _, err := r.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/secret', 1000)`, r.p.ID, fid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET repo = 'acme/secret', branch = 'main' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Forges = &fakeBranchForge{
+		defaultBranch: "main",
+		branches:      map[string]string{"main": "sha1"},
+		files:         map[string]map[string]string{"sha1": {"secret.txt": "classified\n"}},
+	}
+	reqSecret := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestCommand,
+		Title:   "Check secret repo",
+		Cells:   []CellInput{{Command: "cat secret.txt"}},
+	})
+	r.s.Wait()
+	if _, err := r.s.db.W.Exec(`DELETE FROM project_members WHERE project_id = ? AND user_id = ?`, r.p.ID, r.ana.ID()); err != nil {
+		t.Fatal(err)
+	}
+	loadedSecret, err := r.s.loadRequestForReview(r.ctx, reqSecret.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inSecret := r.s.buildRequestReviewInput(r.ctx, loadedSecret)
+	if tc := r.s.requestReviewTools(r.ctx, loadedSecret, &inSecret); tc != nil {
+		t.Fatalf("requestReviewTools attached repo tools after recipient lost project access: %+v", tc)
+	}
+
+	// waitingOnYou narrowed by project filters in SQL before LIMIT 50.
+	otherProj := r.project(r.ana, "OtherBusy", "kanban")
+	nowMS := r.s.nowMS()
+	for i := 1; i <= 55; i++ {
+		res, err := r.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, kind, title, state, payload, created_at, updated_at)
+			VALUES (?, ?, ?, 'command', ?, 'open', '{}', ?, ?)`,
+			otherProj.ID, i, r.ana.ID(), "other "+itoa64(int64(i)), nowMS+int64(i), nowMS+int64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rid, _ := res.LastInsertId()
+		if _, err := r.s.db.W.Exec(`INSERT INTO request_reviews(request_id, status, verdict, summary, created_at, updated_at)
+			VALUES (?, 'done', 'concerns', 'flagged', ?, ?)`, rid, nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Restore ana on r.p so waitingOnYou(r.p.Key) finds reqSecret despite 55 newer flagged requests in otherProj.
+	if err := r.s.SetMember(r.ctx, r.admin, r.p.Key, "ana", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	wProj, err := r.s.waitingOnYou(r.ctx, r.ana, r.p.Key, "")
+	if err != nil {
+		t.Fatalf("waitingOnYou(project): %v", err)
+	}
+	if len(wProj.FlaggedRequests) != 1 || wProj.FlaggedRequests[0].ID != reqSecret.ID || wProj.FlaggedCount != 1 {
+		t.Fatalf("waitingOnYou(%s) lost older flagged request behind 55 other-project rows: len=%d count=%d", r.p.Key, len(wProj.FlaggedRequests), wProj.FlaggedCount)
+	}
+}

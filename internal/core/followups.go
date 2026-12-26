@@ -646,6 +646,33 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 			return false, err
 		}
 		return state != RoundPending && state != RoundRunning, nil
+	case "reqrev":
+		// reqrev:<requestID>:<attempts> stays live only while the request is
+		// still open and still flagged on that exact review attempt (WP-2857).
+		reqID, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return true, nil
+		}
+		var wantAttempts int
+		if parts := strings.SplitN(stepKey, ":", 3); len(parts) == 3 {
+			if a, aerr := strconv.Atoi(parts[2]); aerr == nil && a > 0 {
+				wantAttempts = a
+			}
+		}
+		var state, verdict string
+		var attempts int
+		if err := q.QueryRowContext(ctx, `SELECT r.state, coalesce(rr.verdict, ''), coalesce(rr.attempts, 0)
+			FROM requests r LEFT JOIN request_reviews rr ON rr.request_id = r.id
+			WHERE r.id = ?`, reqID).Scan(&state, &verdict, &attempts); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true, nil
+			}
+			return false, err
+		}
+		if state != RequestOpen || (verdict != RequestVerdictConcerns && verdict != RequestVerdictMisdirected) {
+			return true, nil
+		}
+		return wantAttempts > 0 && attempts != wantAttempts, nil
 	case "check":
 		auditID, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {

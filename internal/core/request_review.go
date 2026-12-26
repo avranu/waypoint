@@ -841,25 +841,25 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		return nil
 	}
 
+	ownerActor := s.requestReviewOwnerActor(ctx, r.userID)
+	if ownerActor == nil {
+		return nil
+	}
 	var reqProj *Project
 	if r.projectID.Valid {
 		proj, err := s.projectByID(ctx, s.db.R, r.projectID.Int64)
 		if err != nil {
 			s.log.WarnContext(ctx, "request review: load project for tools", "project", r.projectID.Int64, "err", err)
-		} else {
+		} else if proj != nil && s.requireProjectRole(ctx, s.db.R, ownerActor, proj.ID, RoleViewer) == nil {
 			reqProj = proj
 		}
 	}
-	ownerActor := s.requestReviewOwnerActor(ctx, r.userID)
 
 	resolveProject := func(repo string) (*Project, *stepRepo) {
 		if reqProj != nil {
 			if sr, err := s.auditRepo(ctx, reqProj, AuditInput{Repo: repo}, "branch", nil); err == nil && sr != nil && sr.Forge != nil {
 				return reqProj, sr
 			}
-		}
-		if ownerActor == nil {
-			return nil, nil
 		}
 		vis, visArgs := visibleSQL("pr.project_id", ownerActor)
 		var pid int64
@@ -1318,6 +1318,44 @@ func (s *Service) cancelRequestReviewBounce(ctx context.Context, requestID int64
 	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE step_key LIKE ? AND state = 'queued'`,
 		fmt.Sprintf("reqrev:%d:%%", requestID)); err != nil {
 		s.log.WarnContext(ctx, "request review: cancel bounce message", "request", requestID, "err", err)
+	}
+}
+
+// cancelRequeuedStaleRequestReviewNews cancels any reqrev: bounce returned to
+// queued by unsendBatch whose request settled or cleared while the batch job
+// was in flight (WP-2857).
+func (s *Service) cancelRequeuedStaleRequestReviewNews(ctx context.Context, batch int64) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, step_key FROM session_messages WHERE sent_with = ? AND state = 'queued' AND step_key LIKE 'reqrev:%'`, batch)
+	if err != nil {
+		s.log.WarnContext(ctx, "request review: list requeued bounces", "batch", batch, "err", err)
+		return
+	}
+	type item struct {
+		id  int64
+		key string
+	}
+	var list []item
+	for rows.Next() {
+		var it item
+		if rows.Scan(&it.id, &it.key) == nil {
+			list = append(list, it)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		s.log.WarnContext(ctx, "request review: scan requeued bounces", "batch", batch, "err", err)
+	}
+	rows.Close()
+	for _, it := range list {
+		ended, err := roundNewsEnded(ctx, s.db.R, it.key)
+		if err != nil {
+			s.log.WarnContext(ctx, "request review: check requeued bounce", "message", it.id, "key", it.key, "err", err)
+			continue
+		}
+		if ended {
+			if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, it.id); err != nil {
+				s.log.WarnContext(ctx, "request review: cancel requeued stale bounce", "message", it.id, "err", err)
+			}
+		}
 	}
 }
 

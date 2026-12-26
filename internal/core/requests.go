@@ -2760,27 +2760,27 @@ func (s *Service) waitingOnYou(ctx context.Context, actor *Actor, project, agent
 		return nil, ErrUnauthorized
 	}
 	w := &Waiting{Requests: []*Request{}, Hooks: []*HookProblem{}}
-	list, err := s.loadRequests(ctx, actor, false, `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) AND `+unflaggedReviewSQL+` ORDER BY r.id DESC LIMIT 50`, actor.ID(), s.nowMS())
+	baseWhere := `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?)`
+	baseArgs := []any{actor.ID(), s.nowMS()}
+	if project != "" {
+		baseWhere += ` AND EXISTS (SELECT 1 FROM projects p WHERE p.id = r.project_id AND lower(p.key) = lower(?))`
+		baseArgs = append(baseArgs, project)
+	}
+	list, err := s.loadRequests(ctx, actor, false, baseWhere+` AND `+unflaggedReviewSQL+` ORDER BY r.id DESC LIMIT 50`, baseArgs...)
 	if err != nil {
 		return nil, err
 	}
 	for _, r := range list {
-		if project != "" && (r.Project == nil || !strings.EqualFold(r.Project.Key, project)) {
-			continue
-		}
 		if agent != "" && !AgentMatches(agent, r.Agent) {
 			continue
 		}
 		w.Requests = append(w.Requests, r)
 	}
-	flaggedList, err := s.loadRequests(ctx, actor, false, `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) AND `+flaggedReviewSQL+` ORDER BY r.id DESC LIMIT 50`, actor.ID(), s.nowMS())
+	flaggedList, err := s.loadRequests(ctx, actor, false, baseWhere+` AND `+flaggedReviewSQL+` ORDER BY r.id DESC LIMIT 50`, baseArgs...)
 	if err != nil {
 		return nil, err
 	}
 	for _, r := range flaggedList {
-		if project != "" && (r.Project == nil || !strings.EqualFold(r.Project.Key, project)) {
-			continue
-		}
 		if agent != "" && !AgentMatches(agent, r.Agent) {
 			continue
 		}
@@ -2788,11 +2788,13 @@ func (s *Service) waitingOnYou(ctx context.Context, actor *Actor, project, agent
 	}
 	open := len(w.Requests)
 	w.FlaggedCount = len(w.FlaggedRequests)
-	if project == "" && agent == "" {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) AND `+unflaggedReviewSQL, actor.ID(), s.nowMS()).Scan(&open); err != nil {
+	if agent == "" {
+		// #nosec G202 -- baseWhere and review predicates are fixed fragments with ? args
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE `+baseWhere+` AND `+unflaggedReviewSQL, baseArgs...).Scan(&open); err != nil {
 			return nil, err
 		}
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?) AND `+flaggedReviewSQL, actor.ID(), s.nowMS()).Scan(&w.FlaggedCount); err != nil {
+		// #nosec G202 -- baseWhere and review predicates are fixed fragments with ? args
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests r WHERE `+baseWhere+` AND `+flaggedReviewSQL, baseArgs...).Scan(&w.FlaggedCount); err != nil {
 			return nil, err
 		}
 	}

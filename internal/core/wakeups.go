@@ -563,6 +563,7 @@ func (s *Service) unsendBatch(ctx context.Context, batch int64) {
 	_, _ = s.db.W.ExecContext(ctx, `UPDATE session_messages SET state = 'queued' WHERE sent_with = ? AND state = 'sending'`, batch)
 	_, _ = s.db.W.ExecContext(ctx, `UPDATE requests SET delivered_at = NULL WHERE sent_with = ?`, batch)
 	s.withdrawRequeuedAuditNews(ctx, batch)
+	s.cancelRequeuedStaleRequestReviewNews(ctx, batch)
 }
 
 // messageJobResult parses the runner's JobMessage result payload for delivery

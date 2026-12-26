@@ -1,12 +1,20 @@
 import { lazy, Suspense, useState, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CirclePause, CirclePlay, GitPullRequest, Settings2 } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronRight,
+  CirclePause,
+  CirclePlay,
+  GitPullRequest,
+  Scale,
+  Settings2,
+} from 'lucide-react'
 import { api, enc } from '@/lib/api'
 import { invalidateProject } from '@/lib/queries'
 import { agentLabel } from '@/lib/agents'
-import { relativeTime } from '@/lib/format'
-import { kindLabel, requestsQuery } from '@/lib/requests'
+import { plural, relativeTime } from '@/lib/format'
+import { kindLabel, requestsQuery, type WRequest } from '@/lib/requests'
 import { pullsQuery } from '@/lib/pulls'
 import { sessionsQuery } from '@/lib/sessions'
 import type { Project } from '@/lib/types'
@@ -122,37 +130,88 @@ function PauseButton({ project }: { project: Project }) {
   )
 }
 
+function ProjectRequestRow({ r, onOpen }: { r: WRequest; onOpen: (ref: string) => void }) {
+  return (
+    <li className="border-b border-line last:border-b-0">
+      <button
+        onClick={() => onOpen(r.ref)}
+        className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-hover"
+      >
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-fg [&>svg]:size-4">
+          {requestIcon[r.kind]}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[14px] font-medium">{r.title}</span>
+          <span className="block truncate text-xs text-muted">
+            {kindLabel[r.kind]}
+            {r.agent ? ` · ${agentLabel(r.agent)}` : ''}
+          </span>
+        </span>
+        <RequestSafetyBadge safety={r.safety} />
+        <AdversarialReviewBadge review={r.adversarial_review} open={r.state === 'open'} />
+        <RequestAge r={r} />
+      </button>
+    </li>
+  )
+}
+
 function Requests({ project, onOpen }: { project: string; onOpen: (ref: string) => void }) {
+  const [flaggedOpen, setFlaggedOpen] = useState(false)
   const list =
     useQuery(requestsQuery({ project, state: 'open', review: 'clear' })).data?.requests ?? []
-  if (!list.length) return null
+  const flaggedPage = useQuery(requestsQuery({ project, state: 'open', review: 'flagged' })).data
+  const flagged = flaggedPage?.requests ?? []
+  const flaggedCount = flaggedPage?.total ?? flagged.length
+  if (!list.length && !flaggedCount) return null
   return (
-    <Block title="Needs you" count={list.length}>
-      <ul className="overflow-hidden rounded-xl border border-line bg-panel">
-        {list.map((r) => (
-          <li key={r.id} className="border-b border-line last:border-b-0">
+    <div className="space-y-3">
+      {list.length > 0 && (
+        <Block title="Needs you" count={list.length}>
+          <ul className="overflow-hidden rounded-xl border border-line bg-panel">
+            {list.map((r) => (
+              <ProjectRequestRow key={r.id} r={r} onOpen={onOpen} />
+            ))}
+          </ul>
+        </Block>
+      )}
+      {flaggedCount > 0 && (
+        <section aria-label="Flagged by adversarial review">
+          <div className="overflow-hidden rounded-xl border border-line bg-panel">
             <button
-              onClick={() => onOpen(r.ref)}
-              className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-hover"
+              type="button"
+              aria-expanded={flaggedOpen}
+              onClick={() => setFlaggedOpen((v) => !v)}
+              className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-hover"
             >
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-fg [&>svg]:size-4">
-                {requestIcon[r.kind]}
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-warn/15 text-warn [&>svg]:size-3.5">
+                <Scale />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[14px] font-medium">{r.title}</span>
-                <span className="block truncate text-xs text-muted">
-                  {kindLabel[r.kind]}
-                  {r.agent ? ` · ${agentLabel(r.agent)}` : ''}
+                <span className="block text-[13px] font-medium text-fg">
+                  {plural(flaggedCount, 'request')} held by adversarial review
+                </span>
+                <span className="block text-[12px] text-muted">
+                  Flagged as concerns or misdirected; active agents were notified to revise. Click
+                  to inspect or decide anyway.
                 </span>
               </span>
-              <RequestSafetyBadge safety={r.safety} />
-              <AdversarialReviewBadge review={r.adversarial_review} open={r.state === 'open'} />
-              <RequestAge r={r} />
+              {flaggedOpen ? (
+                <ChevronDown className="size-4 shrink-0 text-subtle" />
+              ) : (
+                <ChevronRight className="size-4 shrink-0 text-subtle" />
+              )}
             </button>
-          </li>
-        ))}
-      </ul>
-    </Block>
+            {flaggedOpen && flagged.length > 0 && (
+              <ul className="border-t border-line">
+                {flagged.map((r) => (
+                  <ProjectRequestRow key={r.id} r={r} onOpen={onOpen} />
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
   )
 }
 
