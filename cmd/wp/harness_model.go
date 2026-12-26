@@ -451,6 +451,23 @@ func (c *cli) harnessModelEffort(cliName, sessionID string) (model, effort strin
 	}
 	c.harnessModelMu.Unlock()
 	m, eff := harnessSessionModel(cliName, sessionID, "")
+	// For Claude Code sessions with an active declared model (from
+	// SessionStart(--resume) or /model PostModelSwitch), send the active model
+	// after decl.Offset in X-Waypoint-Model so ordinary CLI writes (`wp new`,
+	// `wp testsum`, `wp hook claude-pause`) do not regress agent_sessions.model
+	// back to a pre-recovery downgrade (WP-2694). Historical weaker models
+	// remain recorded in session_observed for WP-2228 anti-spoofing.
+	if cliName == "claude" {
+		if decl := c.declaredModelFor(sessionID); decl != nil {
+			tp := harnessTranscriptPath("claude", sessionID, strings.TrimSpace(os.Getenv("WAYPOINT_TRANSCRIPT")))
+			if active := c.resolveActiveHookModel(sessionID, "", tp); active != "" {
+				m = active
+				if pe := strength.Parse(m, "").Effort; pe != "" {
+					eff = pe
+				}
+			}
+		}
+	}
 	c.harnessModelMu.Lock()
 	c.harnessModelKey, c.harnessModelVal, c.harnessEffortVal = key, m, eff
 	c.harnessModelMu.Unlock()

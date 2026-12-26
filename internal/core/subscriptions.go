@@ -67,6 +67,18 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"alignmentEvaluate", kinds(EvAlignmentEvaluate), func(ctx context.Context, _ *Actor, e *Event) {
 					s.onAlignmentEvaluate(ctx, e)
 				}},
+				{"prMergeNotify", kinds(evPRStateEnded), func(ctx context.Context, _ *Actor, e *Event) {
+					s.onPRMergeNotify(ctx, e)
+				}},
+				{"modelWatchCrosscheck", kinds(EvModelWatchCrosscheck), func(ctx context.Context, _ *Actor, e *Event) {
+					s.onModelWatchCrosscheck(ctx, e)
+				}},
+				{"modelWatchAudit", kinds(EvModelWatchAudit), func(ctx context.Context, _ *Actor, e *Event) {
+					s.onModelWatchAudit(ctx, e)
+				}},
+				{"modelWatchTakeover", kinds(EvModelWatchTakeover), func(ctx context.Context, _ *Actor, e *Event) {
+					s.onModelWatchTakeover(ctx, e)
+				}},
 			}},
 			{"live", kernel.SeesEvery, []subscription{
 				{"hub", nil, func(_ context.Context, _ *Actor, e *Event) { s.Hub.Publish(e) }},
@@ -155,6 +167,10 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"mergeOrder", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onMergeOrderEvent(ctx, e) }},
 				{"objective", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onObjectiveEvent(ctx, e) }},
 				{"requestReview", kinds(EvRequestCreated, EvRequestUpdated), func(ctx context.Context, _ *Actor, e *Event) { s.onRequestReviewEvent(ctx, e) }},
+				{"requestWakeup", kinds(EvRequestUpdated), func(ctx context.Context, _ *Actor, e *Event) { s.onRequestUpdatedWakeup(ctx, e) }},
+				{"safetyWakeup", kinds(EvProjectUpdated), func(ctx context.Context, actor *Actor, e *Event) { s.onSafetyReleasedWakeup(ctx, actor, e) }},
+				{"stageWakeup", kinds(EvStructuredStage), func(ctx context.Context, actor *Actor, e *Event) { s.onStageAbortedWakeup(ctx, actor, e) }},
+				{"modelWatchRunnerJob", kinds(EvRunnerJobFinished), func(ctx context.Context, _ *Actor, e *Event) { s.onModelWatchRunnerJobFinished(ctx, e) }},
 			}},
 		},
 		after: []batchSpec{

@@ -32,20 +32,30 @@ const (
 var waitRetry = []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 60 * time.Second}
 
 var prWaitCmd = &command{
-	name: "wait", args: "[N] [--merge] [--timeout 90m] [--quiet]",
-	summary: "block until checks settle, it conflicts, merges or is ready",
+	name: "wait", args: "[N...] [--merge] [--notify [--cancel] [-m NOTE]] [--timeout 90m] [--quiet]",
+	summary: "block until checks settle, or subscribe to wake when PR merges",
 	about: `Blocks (the server holds it, nothing is polled) until the head's checks
 finish, it conflicts, merges, closes or becomes ready, then prints a verdict
 and the failing logs. Without N, the branch checked out here, counting only
 checks on the commit you pushed.
 
-Exit codes: 0 ready or merged, 1 check failed, 2 conflicts, 3 blocked by
-review (findings, changes requested, gate, draft) or --merge refused,
-4 timed out, 5 closed unmerged.
+With --notify, registers a server-persisted merge subscription for the current
+session/T3 thread and returns immediately; Waypoint wakes the session when N
+merges (or closes unmerged), without holding a command open or polling.
+Use --notify --cancel to unsubscribe, and -m NOTE to attach a reminder.
+
+Exit codes: 0 ready, merged, or subscribed, 1 check failed, 2 conflicts,
+3 blocked by review (findings, changes requested, gate, draft) or --merge
+refused, 4 timed out, 5 closed unmerged.
 
 --merge merges exactly the head it waited on.`,
-	examples: []string{"wp pr wait 12 --merge", "wp pr wait 12 --timeout 30m --quiet"},
-	run:      cmdPRWait,
+	examples: []string{
+		"wp pr wait 12 --merge",
+		"wp pr wait 12 --timeout 30m --quiet",
+		"wp pr wait 499 500 --notify -m \"Rebase and start Slice 2\"",
+		"wp pr wait 499 --notify --cancel",
+	},
+	run: cmdPRWait,
 }
 
 var prLogCmd = &command{
@@ -195,6 +205,9 @@ func cmdPRWait(c *cli, args []string) error {
 	sf := addScopeFlags(fs)
 	repo := fs.String("repo", "", "the `REPO` (owner/name), if the number is ambiguous")
 	merge := fs.Bool("merge", false, "merge it once ready")
+	notify := fs.Bool("notify", false, "register an async PR-merge wakeup for this session/T3 thread and return immediately")
+	cancel := fs.Bool("cancel", false, "cancel an existing --notify subscription on this PR")
+	note := fs.String("m", "", "short `NOTE` to include when --notify wakes this session")
 	timeout := fs.Duration("timeout", 90*time.Minute, "give up after this `DURATION` (exit 4)")
 	quiet := fs.Bool("quiet", false, "print nothing when the wait starts")
 	pos, err := c.parse(fs, args)
@@ -203,6 +216,18 @@ func cmdPRWait(c *cli, args []string) error {
 	}
 	if *timeout < 0 {
 		return c.usage("--timeout can't be negative")
+	}
+	if *notify && *merge {
+		return c.usage("--notify and --merge can't be combined")
+	}
+	if *cancel && !*notify {
+		return c.usage("--cancel requires --notify")
+	}
+	if strings.TrimSpace(*note) != "" && !*notify {
+		return c.usage("-m requires --notify")
+	}
+	if *notify {
+		return c.cmdPRWaitNotify(sf, pos, *repo, *cancel, strings.TrimSpace(*note))
 	}
 	d, _, err := c.loadPR(sf, pos, *repo)
 	if err != nil {
@@ -244,6 +269,88 @@ func cmdPRWait(c *cli, args []string) error {
 		return exitCode(waitExitTimeout)
 	}
 	return c.waitVerdict(w, raw, *merge, *timeout)
+}
+
+type prMergeSubResult struct {
+	ID         int64     `json:"id"`
+	PRID       int64     `json:"pr_id"`
+	Repo       string    `json:"repo"`
+	Number     int       `json:"number"`
+	URL        string    `json:"url"`
+	PRState    string    `json:"pr_state"`
+	MergedSHA  string    `json:"merged_sha"`
+	SessionID  int64     `json:"session_id"`
+	T3ThreadID string    `json:"t3_thread_id"`
+	Note       string    `json:"note"`
+	State      string    `json:"state"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+func (c *cli) cmdPRWaitNotify(sf scopeFlags, pos []string, repo string, cancel bool, note string) error {
+	closed, subscribed, merged := 0, 0, 0
+	err := c.eachPR(sf, pos, repo, true, func(d *prDetail, _ []byte) error {
+		if cancel {
+			raw, err := c.call("DELETE", fmt.Sprintf("/api/v1/pulls/%d/notify", d.ID), nil)
+			if err != nil {
+				return err
+			}
+			var res struct {
+				Cancelled bool `json:"cancelled"`
+			}
+			_ = jsonInto(raw, &res)
+			return c.emit(raw, func() string {
+				if res.Cancelled {
+					return fmt.Sprintf("Cancelled merge notification for %s#%d.", d.Repo, d.Number)
+				}
+				return fmt.Sprintf("No active merge notification for %s#%d.", d.Repo, d.Number)
+			})
+		}
+		var body any
+		if note != "" {
+			body = map[string]any{"note": note}
+		}
+		raw, err := c.call("POST", fmt.Sprintf("/api/v1/pulls/%d/notify", d.ID), body)
+		if err != nil {
+			return err
+		}
+		var sub prMergeSubResult
+		if err := jsonInto(raw, &sub); err != nil {
+			return err
+		}
+		switch sub.State {
+		case "already_closed":
+			closed++
+		case "already_merged":
+			merged++
+		default:
+			subscribed++
+		}
+		return c.emit(raw, func() string {
+			switch sub.State {
+			case "already_merged":
+				return fmt.Sprintf("already merged %s  %s#%d", shortSHA(sub.MergedSHA), sub.Repo, sub.Number)
+			case "already_closed":
+				return fmt.Sprintf("already closed %s#%d without merging", sub.Repo, sub.Number)
+			default:
+				target := "this session"
+				if sub.T3ThreadID != "" {
+					target = "T3 thread " + sub.T3ThreadID
+				}
+				exp := ""
+				if !sub.ExpiresAt.IsZero() {
+					exp = fmt.Sprintf(" (expires %s)", sub.ExpiresAt.UTC().Format("2006-01-02"))
+				}
+				return fmt.Sprintf("Subscribed: %s will be woken when %s#%d merges%s.", target, sub.Repo, sub.Number, exp)
+			}
+		})
+	})
+	if err != nil {
+		return err
+	}
+	if closed > 0 && subscribed == 0 && merged == 0 {
+		return exitCode(waitExitClosed)
+	}
+	return nil
 }
 
 // waitOnce asks the server to hold a wait up to hold, taking at most limit.

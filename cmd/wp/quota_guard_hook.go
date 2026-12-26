@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -902,9 +903,11 @@ func (c *cli) pulse() bool {
 		return false
 	}
 	var r struct {
-		Pause   json.RawMessage `json:"pause"`
-		Guard   json.RawMessage `json:"guard"`
-		Pending []string        `json:"pending"`
+		Pause                json.RawMessage                        `json:"pause"`
+		Guard                json.RawMessage                        `json:"guard"`
+		Pending              []string                               `json:"pending"`
+		DowngradeStops       map[string]core.HookDowngradeDirective `json:"downgrade_stops"`
+		DowngradeStopsSynced bool                                   `json:"downgrade_stops_synced"`
 	}
 	if json.Unmarshal(b, &r) != nil {
 		return true
@@ -913,13 +916,16 @@ func (c *cli) pulse() bool {
 		c.savePause(r.Pause)
 	}
 	c.saveGuard(r.Guard)
-	if r.Pending != nil {
-		sent := make([]string, 0, len(sessions))
-		for _, s := range sessions {
-			if sid, _ := s["session"].(string); sid != "" {
-				sent = append(sent, sid)
-			}
+	sent := make([]string, 0, len(sessions))
+	for _, s := range sessions {
+		if sid, _ := s["session"].(string); sid != "" {
+			sent = append(sent, sid)
 		}
+	}
+	if r.DowngradeStopsSynced {
+		c.reconcileDowngradeStops(sent, r.DowngradeStops)
+	}
+	if r.Pending != nil {
 		c.noteBundlePulse(sent, r.Pending, startedAt)
 	}
 	return true

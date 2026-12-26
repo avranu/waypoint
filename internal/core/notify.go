@@ -88,6 +88,10 @@ func (s *Service) notifyFor(ctx context.Context, actor *Actor, e *Event) {
 		s.notifyQuotaJump(ctx, e)
 		return
 	}
+	if e.Kind == EvModelWatchAlert {
+		s.notifyModelWatchAlert(ctx, e)
+		return
+	}
 	if e.Kind == EvUnpushedLeft {
 		s.notifyUnpushed(ctx, e)
 		return

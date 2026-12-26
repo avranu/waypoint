@@ -208,6 +208,7 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		}
 		closes = n - before
 	}
+	var liftedSafetyHold bool
 	if kind == ReviewIssue || kind == ReviewComment {
 		afterScreen, err := s.screenText(ctx, t, i.ID)
 		if err != nil {
@@ -215,6 +216,20 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		}
 		switch {
 		case afterScreen.hash == "":
+			if beforeScreen != nil && beforeScreen.hash != "" {
+				var curHash, curVerdict string
+				serr := t.QueryRowContext(ctx, `SELECT text_hash, verdict FROM task_safety WHERE issue_id = ?`, i.ID).Scan(&curHash, &curVerdict)
+				if serr != nil && !errors.Is(serr, sql.ErrNoRows) {
+					return 0, serr
+				}
+				if serr == nil && curHash == beforeScreen.hash && curVerdict == SafetyHold {
+					liftedSafetyHold = true
+				} else if errors.Is(serr, sql.ErrNoRows) || curHash != beforeScreen.hash || curVerdict == SafetyPending {
+					if configured, cfgErr := s.screenConfigured(ctx); cfgErr == nil && !configured && screenVerdict(beforeScreen.rules(), nil) == SafetyHold {
+						liftedSafetyHold = true
+					}
+				}
+			}
 			// Nothing unreviewed remains: drop stale safety rows (keeping any
 			// template stamp reset to clear) so an old held hash can never
 			// later match as released if an agent restores that text.
@@ -236,7 +251,13 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		}
 	}
 	if n > 0 {
-		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+		ev := &Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key}
+		if liftedSafetyHold {
+			ev.Field = "safety_released"
+			ev.New = SafetyClear
+			ev.Data = map[string]any{"hash": beforeScreen.hash, "via": "review"}
+		}
+		t.emit(ev)
 		what := "text and agents' comments"
 		switch {
 		case kind == ReviewComment:

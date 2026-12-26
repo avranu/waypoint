@@ -121,12 +121,29 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 		src += ":" + ev.Source
 	}
 	evModel := strings.TrimSpace(ev.Model)
+	activeModel := cmp(strings.TrimSpace(ev.ActiveModel), evModel)
 	switch ev.Event {
 	case "SessionStart", "UserPromptSubmit", "Stop", "SessionEnd":
 		// Record only when touchSession accepted the model (WP-2036, WP-2228),
 		// not a replayed or spoofed event trying to overwrite an existing one.
-		if evModel != "" && evModel == x.Model {
-			if err := s.observeValue(ctx, t, x.ID, at, "model", evModel, src, map[string]string{}); err != nil {
+		if activeModel != "" && activeModel == x.Model {
+			// If WP-2228's full-transcript weakest-model fallback (ev.Model)
+			// observed a weaker historical model than the active post-recovery
+			// model, make sure session_observed still has it so rejecterModel
+			// never loses weakest-model authority (WP-2228, WP-2694).
+			if evModel != "" && evModel != activeModel && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 &&
+				weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))) {
+				seen, err := found(t.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model' AND value = ? LIMIT 1`, x.ID, evModel))
+				if err != nil {
+					return err
+				}
+				if !seen {
+					if err := s.observeValue(ctx, t, x.ID, at, "model", evModel, src, nil); err != nil {
+						return err
+					}
+				}
+			}
+			if err := s.observeValue(ctx, t, x.ID, at, "model", activeModel, src, map[string]string{}); err != nil {
 				return err
 			}
 		} else if (ev.Event == "Stop" || ev.Event == "SessionEnd") && x.Model == "" && x.CLI != "" && x.CLI != "claude" {
@@ -178,8 +195,8 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 		}
 	}
 	eff := ev.Effort
-	if eff == "" && evModel != "" && evModel == x.Model {
-		eff = strength.Parse(evModel, "").Effort
+	if eff == "" && activeModel != "" && activeModel == x.Model {
+		eff = strength.Parse(activeModel, "").Effort
 	}
 	if eff != "" {
 		if err := s.observeValue(ctx, t, x.ID, at, "effort", eff, src, nil); err != nil {

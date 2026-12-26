@@ -284,11 +284,13 @@ type PulseInput struct {
 	Trips    []GuardTripInput `json:"trips"`
 }
 
-// PulseResult is the pause, guard, and pending-bundle hints for the hooks' local copy.
+// PulseResult is the pause, guard, pending-bundle, and active downgrade-stop hints for the hooks' local copy.
 type PulseResult struct {
-	Pause   *AgentPause `json:"pause"`
-	Guard   *GuardState `json:"guard"`
-	Pending []string    `json:"pending"`
+	Pause                *AgentPause                       `json:"pause"`
+	Guard                *GuardState                       `json:"guard"`
+	Pending              []string                          `json:"pending"`
+	DowngradeStops       map[string]HookDowngradeDirective `json:"downgrade_stops,omitempty"`
+	DowngradeStopsSynced bool                              `json:"downgrade_stops_synced,omitempty"`
 }
 
 // SessionPulse records a machine's sessions' spend and the guard's trips,
@@ -342,6 +344,16 @@ func (s *Service) SessionPulse(ctx context.Context, actor *Actor, in PulseInput)
 		}
 	}
 	res.Pending = s.pendingSessionsForMachine(ctx, actor, machine, cliIDs, res.Pause != nil)
+	if s.modelWatch != nil {
+		if dgs, derr := s.modelWatch.ActiveDowngradeStopsForMachine(ctx, uid, machine); derr == nil {
+			res.DowngradeStopsSynced = true
+			if len(dgs) > 0 {
+				res.DowngradeStops = dgs
+			}
+		} else {
+			s.log.WarnContext(ctx, "model watch: pulse active downgrade stops", "user", uid, "machine", machine, "err", derr)
+		}
+	}
 	return res, nil
 }
 

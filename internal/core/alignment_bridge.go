@@ -821,6 +821,13 @@ func (s *Service) onAlignmentEvaluate(ctx context.Context, e *Event) {
 
 		evalCtx, cancel := context.WithTimeout(s.bgCtx, alignmentCallTimeout+alignmentJudgeTimeout)
 		defer cancel()
+		// Enforce cross-family auditing on alignment Stage-1/Stage-2 calls when
+		// the session's model is known (WP-2694).
+		var sessModel string
+		_ = s.db.R.QueryRowContext(evalCtx, `SELECT model FROM agent_sessions WHERE id = ?`, job.SessionID).Scan(&sessModel)
+		if ex := modelWatchExcludeFor(sessModel); len(ex) > 0 {
+			evalCtx = withGatewayExclude(evalCtx, ex)
+		}
 
 		sid := job.SessionID
 		_, err := s.alignmentStore.Evaluate(evalCtx, alignment.EvalInput{

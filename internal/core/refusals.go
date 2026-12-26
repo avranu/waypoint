@@ -165,10 +165,15 @@ func (s *Service) logRefusal(ctx context.Context, t *tx, actor *Actor, x *AgentS
 		}
 	}
 	reason := truncateBytes(strings.TrimSpace(ev.Reason), 10_000)
-	if _, err := t.ExecContext(ctx, `INSERT INTO tool_refusals(user_id, project_id, session_id, issue_id, agent, source, tool, command, input, reason, tool_use_id, dedupe_key, created_at, last_at)
+	res, err := t.ExecContext(ctx, `INSERT INTO tool_refusals(user_id, project_id, session_id, issue_id, agent, source, tool, command, input, reason, tool_use_id, dedupe_key, created_at, last_at)
 		VALUES (?,?,?,?,?,'classifier',?,?,?,?,?,?,?,?)`,
-		actor.ID(), nullInt(ptrInt(project)), x.ID, nullInt(ptrInt(x.issueID)), cmp(actor.AgentName(), x.Agent), ev.Tool, command, input, reason, ev.ToolUseID, key, at, at); err != nil {
+		actor.ID(), nullInt(ptrInt(project)), x.ID, nullInt(ptrInt(x.issueID)), cmp(actor.AgentName(), x.Agent), ev.Tool, command, input, reason, ev.ToolUseID, key, at, at)
+	if err != nil {
 		return err
+	}
+	refusalID, _ := res.LastInsertId()
+	if err := s.recordRefusalSafetyEventTx(ctx, t, actor, x, ev, refusalID, command, reason, at); err != nil {
+		s.log.WarnContext(ctx, "model watch: record refusal safety event", "session", x.ID, "err", err)
 	}
 	return s.sessionTimeline(ctx, t, x.ID, at, "refused", "", 0, ev.Tool, "", excerpt(command, 300), project, map[string]any{"tool": ev.Tool})
 }

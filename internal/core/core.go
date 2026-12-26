@@ -26,6 +26,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/escape"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/core/requestreview"
@@ -136,18 +137,20 @@ type Service struct {
 	// modelLists caches each AI provider's /models response per Service instance.
 	modelLists modelListsCache
 
-	k              *kernel.Kernel
-	mailer         *email.Mailer        // no access checks: automation sends through it
-	users          *users.Store         // no access checks: sign-in, and what other domains need
-	projects       *project.Store       // no access checks: project lookups and role checks
-	pipelines      *pipeline.Store      // no access checks: review rounds & efficacy sync
-	bugReports     *bugreports.Store    // no access checks: safety screening, clustering & sweeps (WP-ADR172)
-	stages         *stages.Store        // no access checks: structured multi-stage workflows (WP-2076)
-	alignmentStore *alignment.Store     // no access checks: behavioral alignment engine & telemetry (WP-2277)
-	reqReviews     *requestreview.Store // no access checks: async adversarial reviews on pending requests (WP-2499)
-	reqReviewSlots chan struct{}
-	reqReviewMu    sync.Mutex
-	reqReviewing   map[int64]context.CancelFunc
+	k               *kernel.Kernel
+	mailer          *email.Mailer        // no access checks: automation sends through it
+	users           *users.Store         // no access checks: sign-in, and what other domains need
+	projects        *project.Store       // no access checks: project lookups and role checks
+	pipelines       *pipeline.Store      // no access checks: review rounds & efficacy sync
+	bugReports      *bugreports.Store    // no access checks: safety screening, clustering & sweeps (WP-ADR172)
+	stages          *stages.Store        // no access checks: structured multi-stage workflows (WP-2076)
+	alignmentStore  *alignment.Store     // no access checks: behavioral alignment engine & telemetry (WP-2277)
+	reqReviews      *requestreview.Store // no access checks: async adversarial reviews on pending requests (WP-2499)
+	reqReviewSlots  chan struct{}
+	reqReviewMu     sync.Mutex
+	reqReviewing    map[int64]context.CancelFunc
+	modelWatch      *modelwatch.Store // no access checks: safety block observability, downgrade takeover & cross-family auditing (WP-2694)
+	modelWatchSlots chan struct{}
 
 	decideHTTP       *http.Client
 	decideOnce       sync.Once
@@ -204,6 +207,11 @@ type Service struct {
 	// enqueueSessionBatch's holder re-check + 'sending' claim so AwaitShipNews
 	// and push delivery never double-deliver the same message (WP-2361).
 	shipClaimMu sync.Mutex
+	// pendingWakeups queues event-driven wakeups (safety release, stage abort,
+	// stage handoff, request decision) that hit a transient DB error so
+	// repostQueuedNews retries them once the DB recovers (WP-2737, Audit 5923.2).
+	pendingWakeupsMu sync.Mutex
+	pendingWakeups   []pendingEventWakeup
 
 	rnd             func() float64
 	beta            func(a, b float64) float64
@@ -575,6 +583,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.Forges = &httpForgeClient{http: forgeEgress.Client(forgeTimeout), patient: forgeEgress.Client(forgePatientTimeout)}
 	s.LLM = &httpLLM{http: forgeEgress.StreamClient(llmHeaderTimeout)}
 	s.initAlignment(forgeEgress)
+	s.initModelWatch()
 	s.reqReviews = requestreview.NewStore(s.k)
 	s.reqReviewSlots = make(chan struct{}, 2)
 	s.reqReviewing = map[int64]context.CancelFunc{}

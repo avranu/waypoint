@@ -25,7 +25,7 @@ var CoreLayers = &analysis.Analyzer{
 // may import those before it. Those with a line in internal/coremap/groups.txt
 // are in its relative order; the others' places are kept here alone
 // (TestCoreOrderMatchesCoremapGroups).
-var coreOrder = []string{"numbering", "strength", "modelselect", "auditreject", "withdrawassess", "udiff", "meaning", "egress", "users", "bugreports", "project", "email", "escape", "views", "slot", "pipeline", "decide", "alignment"}
+var coreOrder = []string{"numbering", "strength", "modelselect", "requestsafety", "auditreject", "withdrawassess", "udiff", "meaning", "egress", "users", "bugreports", "project", "email", "escape", "views", "slot", "pipeline", "decide", "alignment", "modelwatch"}
 
 // coreDomain is the domain of a package path under internal/core ("pr" for
 // …/internal/core/pr/sub), or "" for package core and anything elsewhere.
