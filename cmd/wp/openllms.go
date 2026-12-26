@@ -149,8 +149,11 @@ func opencodeConfigJSON(gateway *openLLMsConfig, modelID string) (string, error)
 // OpenCode Go unless allowGo is true (and gateway is nil), so no primary,
 // default, or small/title call can silently burn Zen or personal paid
 // opencode-go quota (WP-2473, WP-2883). With a gateway it registers OpenLLMs as
-// an @ai-sdk/openai-compatible provider and pins "model" to the OpenLLMs route
-// (defaulting empty modelID to openllms/free).
+// an @ai-sdk/openai-compatible provider, pins "model" to the OpenLLMs route
+// (defaulting empty modelID to openllms/free), and always points "small_model"
+// at openllms/free (registering "free" beside modelID) so background
+// session-title/summary calls stay off primary capability bars, paid pools,
+// and OpenCode Zen/Go (WP-2870).
 func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool) (string, error) {
 	disabled := []string{opencode.ZenProvider}
 	if gateway != nil || !allowGo {
@@ -161,15 +164,20 @@ func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool
 		"disabled_providers": disabled,
 	}
 	if gateway != nil {
+		freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
 		modelID = strings.TrimSpace(modelID)
 		if modelID == "" {
-			modelID = strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+			modelID = freeID
 		}
+		models := map[string]any{
+			freeID: map[string]any{"name": freeID},
+		}
+		models[modelID] = map[string]any{"name": modelID}
 		payload["model"] = openLLMsProviderPrefix + modelID
 		payload["share"] = "disabled"
 		payload["autoupdate"] = false
 		payload["snapshot"] = false
-		payload["small_model"] = openLLMsProviderPrefix + modelID
+		payload["small_model"] = opencode.OpenLLMsFree
 		payload["provider"] = map[string]any{
 			"openllms": map[string]any{
 				"npm":  "@ai-sdk/openai-compatible",
@@ -178,11 +186,7 @@ func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool
 					"baseURL": gateway.BaseURL,
 					"apiKey":  gateway.APIKey,
 				},
-				"models": map[string]any{
-					modelID: map[string]any{
-						"name": modelID,
-					},
-				},
+				"models": models,
 			},
 		}
 	}
@@ -196,11 +200,15 @@ func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool
 // openLLMsRouting specifies OpenLLMs capability-bar routing options injected
 // into outgoing OpenAI-compatible chat/responses JSON bodies by the runner's
 // loopback proxy when opencode runs an openllms/* route (WP-2538).
+// PrimaryModel names the run's primary openllms/<id> so background small_model
+// calls ("free") never inherit the primary capability bar, paid policy, or
+// exclude list (WP-2870).
 type openLLMsRouting struct {
-	Weakest  string
-	Paid     string
-	Priority string
-	Exclude  []string
+	PrimaryModel string
+	Weakest      string
+	Paid         string
+	Priority     string
+	Exclude      []string
 }
 
 func (r openLLMsRouting) active() bool {
@@ -345,11 +353,14 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 	}
 
 	inference := req.Method == http.MethodPost && isOpenLLMsInferencePath(subPath)
+	smallModel := false
 	if inference && len(bodyBytes) > 0 {
-		if injected, ok := injectOpenLLMsRouting(bodyBytes, p.routing); ok {
+		if injected, isSmall, ok := injectOpenLLMsRouting(bodyBytes, p.routing); ok {
 			bodyBytes = injected
+			smallModel = isSmall
 		}
 	}
+	trackPrimary := inference && !smallModel
 
 	upReq, err := http.NewRequestWithContext(req.Context(), req.Method, targetURL, bytes.NewReader(bodyBytes)) // #nosec G704 -- configured OpenLLMs gateway URL with fixed scheme and host
 	if err != nil {
@@ -375,7 +386,7 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 			writeOpenLLMsProxyError(w, http.StatusGatewayTimeout, "request cancelled")
 			return
 		}
-		if inference {
+		if trackPrimary {
 			p.noteError(http.StatusBadGateway, "", err.Error())
 		}
 		writeOpenLLMsProxyError(w, http.StatusBadGateway, err.Error())
@@ -383,7 +394,7 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if inference {
+	if trackPrimary {
 		p.noteHeaders(resp.Header)
 	}
 	for k, vals := range resp.Header {
@@ -399,13 +410,13 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if inference {
+		if trackPrimary {
 			p.noteHTTPFailure(resp.StatusCode, errBody)
 		}
 		_, _ = w.Write(errBody)
 		return
 	}
-	if inference {
+	if trackPrimary {
 		p.clearError()
 	}
 
@@ -540,10 +551,20 @@ func isOpenLLMsAllowedRequest(method, subPath string) bool {
 	}
 }
 
-func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool) {
+func isOpenLLMsFreeModel(model string) bool {
+	m := strings.TrimSpace(model)
+	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+	return strings.EqualFold(m, freeID) || strings.EqualFold(m, opencode.OpenLLMsFree)
+}
+
+func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, bool) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
-		return nil, false
+		return nil, false, false
+	}
+	var reqModel string
+	if rawModel, ok := doc["model"]; ok && len(rawModel) > 0 {
+		_ = json.Unmarshal(rawModel, &reqModel)
 	}
 	routingMap := map[string]any{}
 	if existing, ok := doc["routing"]; ok && len(existing) > 0 {
@@ -552,32 +573,44 @@ func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool) {
 			routingMap = map[string]any{}
 		}
 	}
-	if w := strings.TrimSpace(r.Weakest); w != "" {
-		routingMap["weakest"] = w
-	}
-	if p := strings.TrimSpace(r.Paid); p != "" {
-		routingMap["paid"] = p
-	}
-	if pr := strings.TrimSpace(r.Priority); pr != "" {
-		routingMap["priority"] = pr
+	freeReq := isOpenLLMsFreeModel(reqModel)
+	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+	smallModel := freeReq && !strings.EqualFold(strings.TrimSpace(r.PrimaryModel), freeID)
+
+	if freeReq {
+		delete(routingMap, "weakest")
+		routingMap["paid"] = "never"
+		if pr := strings.TrimSpace(r.Priority); pr != "" {
+			routingMap["priority"] = pr
+		}
+	} else {
+		if w := strings.TrimSpace(r.Weakest); w != "" {
+			routingMap["weakest"] = w
+		}
+		if p := strings.TrimSpace(r.Paid); p != "" {
+			routingMap["paid"] = p
+		}
+		if pr := strings.TrimSpace(r.Priority); pr != "" {
+			routingMap["priority"] = pr
+		}
 	}
 	if len(routingMap) > 0 {
 		raw, err := json.Marshal(routingMap)
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		doc["routing"] = raw
 	}
-	if len(r.Exclude) > 0 {
+	if !smallModel && len(r.Exclude) > 0 {
 		raw, err := json.Marshal(r.Exclude)
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		doc["exclude"] = raw
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
-	return out, true
+	return out, smallModel, true
 }

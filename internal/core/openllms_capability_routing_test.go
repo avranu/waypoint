@@ -65,8 +65,8 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 		if j2.CLI != "opencode" || j2.Model != opencode.OpenLLMsCode {
 			t.Fatalf("fallback job = %s/%s, want opencode/%s", j2.CLI, j2.Model, opencode.OpenLLMsCode)
 		}
-		if j2.GatewayWeakest != babysitFloorBar || j2.GatewayPaid != "fallback" {
-			t.Fatalf("fallback routing = weakest:%q paid:%q, want %q/fallback", j2.GatewayWeakest, j2.GatewayPaid, babysitFloorBar)
+		if j2.GatewayWeakest != babysitFloorBar || j2.GatewayPaid != "never" {
+			t.Fatalf("fallback routing = weakest:%q paid:%q, want %q/never", j2.GatewayWeakest, j2.GatewayPaid, babysitFloorBar)
 		}
 		if b.Rounds[len(b.Rounds)-1].Model != opencode.OpenLLMsCode {
 			t.Errorf("recorded round model = %q, want %q", b.Rounds[len(b.Rounds)-1].Model, opencode.OpenLLMsCode)
@@ -158,8 +158,8 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 			t.Fatalf("assessor round froze instead of falling back: state=%s wait=%q", b.State, b.Wait)
 		}
 		j := agentJobForID(t, be.s, b.JobID)
-		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitStrongBar || j.GatewayPaid != "fallback" {
-			t.Fatalf("escalated fallback = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=fallback",
+		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitStrongBar || j.GatewayPaid != "never" {
+			t.Fatalf("escalated fallback = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=never",
 				j.CLI, j.Model, j.GatewayWeakest, j.GatewayPaid, opencode.OpenLLMsCode, babysitStrongBar)
 		}
 	})
@@ -207,9 +207,18 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 			t.Fatalf("expected OpenLLMs fallback during Claude quota hold, got state=%s wait=%q", b.State, b.Wait)
 		}
 		j := agentJobForID(t, be.s, b.JobID)
-		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitFloorBar || j.GatewayPaid != "fallback" {
-			t.Fatalf("job = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=fallback",
+		if j.CLI != "opencode" || j.Model != opencode.OpenLLMsCode || j.GatewayWeakest != babysitFloorBar || j.GatewayPaid != "never" {
+			t.Fatalf("job = %s/%s weakest=%q paid=%q, want opencode/%s weakest=%q paid=never",
 				j.CLI, j.Model, j.GatewayWeakest, j.GatewayPaid, opencode.OpenLLMsCode, babysitFloorBar)
+		}
+		// If the free-only OpenLLMs pool has no model at the bar during a temporary
+		// pace hold, opencode backs off and the babysit rests cleanly under WP-2460
+		// without burning paid quota or oscillating.
+		be.failWith(b.JobID, "opencode's model refused: no_model_at_bar: nothing at the quality bar")
+		be.step()
+		b = be.babysit()
+		if b.JobID != 0 || b.State != BabysitResting || !isBabysitQuotaWait(b.Wait) {
+			t.Fatalf("after free-only no_model_at_bar during pace hold: state=%s job=%d wait=%q, want resting on Claude quota", b.State, b.JobID, b.Wait)
 		}
 	})
 }
@@ -233,8 +242,8 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 			t.Fatal("expected gateway/audit check job")
 		}
 		j1 := agentJobOf(t, w1.Job)
-		if j1.CLI != GatewayCLI || j1.Model != gatewayAuditModel || j1.GatewayWeakest != reviewFloorBar || !j1.GatewayNoFeedback {
-			t.Fatalf("slot 0 job = %+v, want gateway/audit weakest=%q noFeedback=true", j1, reviewFloorBar)
+		if j1.CLI != GatewayCLI || j1.Model != gatewayAuditModel || j1.GatewayWeakest != reviewFloorBar || j1.GatewayPaid != "never" || !j1.GatewayNoFeedback {
+			t.Fatalf("slot 0 job = %+v, want gateway/audit weakest=%q paid=never noFeedback=true", j1, reviewFloorBar)
 		}
 
 		// Fail gateway/audit -> advances to slot 1: opencode/openllms/review-verify with reviewFloorBar.
@@ -245,8 +254,8 @@ func TestAuditCheckRoutesThroughOpenLLMsCapabilityBarWithFallback(t *testing.T) 
 			t.Fatal("expected opencode/openllms/review-verify fallback check job")
 		}
 		j2 := agentJobOf(t, w2.Job)
-		if j2.CLI != "opencode" || j2.Model != opencode.OpenLLMsVerify || j2.GatewayWeakest != reviewFloorBar || j2.GatewayPaid != "fallback" {
-			t.Fatalf("slot 1 job = %+v, want opencode/%s weakest=%q paid=fallback", j2, opencode.OpenLLMsVerify, reviewFloorBar)
+		if j2.CLI != "opencode" || j2.Model != opencode.OpenLLMsVerify || j2.GatewayWeakest != reviewFloorBar || j2.GatewayPaid != "never" {
+			t.Fatalf("slot 1 job = %+v, want opencode/%s weakest=%q paid=never", j2, opencode.OpenLLMsVerify, reviewFloorBar)
 		}
 
 		// Fail opencode -> advances to slot 2: local claude/haiku fallback.

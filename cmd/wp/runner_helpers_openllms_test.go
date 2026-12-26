@@ -138,8 +138,8 @@ printf '{"type":"step_finish","part":{"tokens":{"input":10,"output":5},"cost":0.
 
 	var sawPanel, sawJudge, sawVerify bool
 	for _, r := range gotReqs {
-		if r.Paid != "fallback" {
-			t.Errorf("request %+v did not send paid=fallback", r)
+		if r.Paid != "never" {
+			t.Errorf("request %+v did not send paid=never", r)
 		}
 		if r.Model == "review" && r.Weakest == core.ReviewFloorBar {
 			sawPanel = true

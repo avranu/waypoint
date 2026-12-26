@@ -1418,10 +1418,11 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 				model = opencode.OpenLLMsFree
 			}
 			routing := openLLMsRouting{
-				Weakest:  strings.TrimSpace(in.GatewayWeakest),
-				Paid:     strings.TrimSpace(in.GatewayPaid),
-				Priority: strings.TrimSpace(in.GatewayPriority),
-				Exclude:  in.GatewayExclude,
+				PrimaryModel: openLLMsID,
+				Weakest:      strings.TrimSpace(in.GatewayWeakest),
+				Paid:         strings.TrimSpace(in.GatewayPaid),
+				Priority:     strings.TrimSpace(in.GatewayPriority),
+				Exclude:      in.GatewayExclude,
 			}
 			if useOpenLLMs && routing.active() {
 				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)

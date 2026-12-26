@@ -680,6 +680,13 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 				}
 			}
 		}
+	} else if j.source == babysitSource && target.cli == "opencode" && opencode.IsOpenLLMs(target.model) {
+		// Escalating a babysit strong rung to opencode/openllms/* must keep
+		// free-only OpenLLMs routing (matching babysit.go; WP-2870).
+		obj["gateway_paid"] = "never"
+		if strings.EqualFold(target.model, opencode.OpenLLMsCode) {
+			obj["gateway_weakest"] = babysitStrongBar
+		}
 	}
 	raw, err := json.Marshal(obj)
 	if err != nil {
