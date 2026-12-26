@@ -158,6 +158,7 @@ func cmdStatusline(c *cli, args []string) error {
 
 type statusPostedSig struct {
 	Session     string  `json:"session"`
+	Account     string  `json:"account,omitempty"`
 	TotalTokens int64   `json:"total_tokens"`
 	CtxTokens   int64   `json:"ctx_tokens"`
 	FivePct     float64 `json:"five_pct"`
@@ -169,6 +170,7 @@ type statusPostedSig struct {
 
 func (s statusPostedSig) sameState(other statusPostedSig) bool {
 	return s.Session == other.Session &&
+		s.Account == other.Account &&
 		s.TotalTokens == other.TotalTokens &&
 		s.CtxTokens == other.CtxTokens &&
 		s.FivePct == other.FivePct &&
@@ -179,9 +181,10 @@ func (s statusPostedSig) sameState(other statusPostedSig) bool {
 
 const statusPostedMaxSessions = 32
 
-func makeStatusPostedSig(info *statusInfo) statusPostedSig {
+func makeStatusPostedSig(info *statusInfo, account string) statusPostedSig {
 	sig := statusPostedSig{
 		Session:     info.SessionID,
+		Account:     account,
 		TotalTokens: info.Context.Total,
 		CtxTokens:   info.contextTokens(),
 	}
@@ -301,7 +304,7 @@ func maybePostStatus(c *cli, payload []byte, info *statusInfo) {
 		return
 	}
 	if statusHasActivityCounter(info) {
-		if prev, ok := readStatusPostedSig(c.dir, info.SessionID); ok && prev.sameState(makeStatusPostedSig(info)) {
+		if prev, ok := readStatusPostedSig(c.dir, info.SessionID); ok && prev.sameState(makeStatusPostedSig(info, claudeAccountUUID(""))) {
 			// Skip without touching the shared statusline.stamp so an idle
 			// session never throttles a concurrent active session's post.
 			return
@@ -325,7 +328,8 @@ func statusPost(c *cli, payload []byte) {
 		return
 	}
 	body := map[string]any{"machine": machineName(), "session": info.SessionID, "model": usageOr(info.modelID(), info.modelName())}
-	if acct := claudeAccountUUID(""); acct != "" {
+	acct := claudeAccountUUID("")
+	if acct != "" {
 		body["account"] = acct
 	}
 	for name, w := range map[string]*statusWindow{"five_hour": info.Rate.Five, "seven_day": info.Rate.Seven} {
@@ -346,7 +350,7 @@ func statusPost(c *cli, payload []byte) {
 	c.hookTimeout = statusPostWait
 	defer func() { c.hookTimeout = was }()
 	if _, err := c.call("POST", "/api/v1/usage/quota", body); err == nil && statusHasActivityCounter(&info) {
-		recordStatusPostedSig(c.dir, makeStatusPostedSig(&info))
+		recordStatusPostedSig(c.dir, makeStatusPostedSig(&info, acct))
 	}
 }
 

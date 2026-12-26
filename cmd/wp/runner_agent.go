@@ -378,13 +378,13 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		// Best-effort async quota upload so runner job completion never blocks
 		// on a slow server; skip cache sync if stream-json already gave both windows.
 		go func() {
-			qctx, qcancel := context.WithTimeout(bg, claudeRunnerQuotaTimeout)
-			defer qcancel()
 			if !rq.empty() {
-				postClaudeRunnerQuota(qctx, cliClient, dir, sessID, model, rq)
+				postClaudeRunnerQuota(bg, cliClient, dir, sessID, model, rq)
 			}
 			if rq.FiveHour == nil || rq.SevenDay == nil {
-				syncClaudeQuota(qctx, cliClient, dir, 0)
+				sctx, scancel := context.WithTimeout(bg, claudeRunnerQuotaTimeout)
+				defer scancel()
+				syncClaudeQuota(sctx, cliClient, dir, 0)
 			}
 		}()
 	}

@@ -68,7 +68,9 @@ type claudeQuotaSample struct {
 	Account     string
 	SampledAtMS int64
 	FiveHour    *core.QuotaWindow
+	FiveHourAt  int64
 	SevenDay    *core.QuotaWindow
+	SevenDayAt  int64
 }
 
 type claudeConfigQuotaFile struct {
@@ -201,11 +203,20 @@ func parseClaudeCacheQuota(raw []byte) (*claudeQuotaSample, error) {
 	if five == nil && seven == nil {
 		return nil, nil
 	}
+	var fiveAt, sevenAt int64
+	if five != nil {
+		fiveAt = sampledMS
+	}
+	if seven != nil {
+		sevenAt = sampledMS
+	}
 	return &claudeQuotaSample{
 		Account:     account,
 		SampledAtMS: sampledMS,
 		FiveHour:    five,
+		FiveHourAt:  fiveAt,
 		SevenDay:    seven,
+		SevenDayAt:  sevenAt,
 	}, nil
 }
 
@@ -256,10 +267,20 @@ func parseT3ClaudeCacheQuota(raw []byte) (*claudeQuotaSample, error) {
 	if five == nil && seven == nil {
 		return nil, nil
 	}
+	sampledMS := t.UnixMilli()
+	var fiveAt, sevenAt int64
+	if five != nil {
+		fiveAt = sampledMS
+	}
+	if seven != nil {
+		sevenAt = sampledMS
+	}
 	return &claudeQuotaSample{
-		SampledAtMS: t.UnixMilli(),
+		SampledAtMS: sampledMS,
 		FiveHour:    five,
+		FiveHourAt:  fiveAt,
 		SevenDay:    seven,
+		SevenDayAt:  sevenAt,
 	}, nil
 }
 
@@ -274,11 +295,23 @@ func pruneExpiredClaudeSample(s *claudeQuotaSample, now time.Time) *claudeQuotaS
 		return nil
 	}
 	out := *s
-	if out.FiveHour != nil && out.FiveHour.ResetsAt <= nowMS {
-		out.FiveHour = nil
+	if out.FiveHour != nil {
+		if out.FiveHourAt <= 0 {
+			out.FiveHourAt = out.SampledAtMS
+		}
+		if out.FiveHour.ResetsAt <= nowMS || out.FiveHourAt > nowMS+60_000 || nowMS-out.FiveHourAt >= quota.Fresh.Milliseconds() {
+			out.FiveHour = nil
+			out.FiveHourAt = 0
+		}
 	}
-	if out.SevenDay != nil && out.SevenDay.ResetsAt <= nowMS {
-		out.SevenDay = nil
+	if out.SevenDay != nil {
+		if out.SevenDayAt <= 0 {
+			out.SevenDayAt = out.SampledAtMS
+		}
+		if out.SevenDay.ResetsAt <= nowMS || out.SevenDayAt > nowMS+60_000 || nowMS-out.SevenDayAt >= quota.Fresh.Milliseconds() {
+			out.SevenDay = nil
+			out.SevenDayAt = 0
+		}
 	}
 	if out.FiveHour == nil && out.SevenDay == nil {
 		return nil
@@ -357,9 +390,11 @@ func readLocalClaudeQuota(dir string, now time.Time) *claudeQuotaSample {
 	if claudeSamplesCompatible(&res, secondary) {
 		if res.FiveHour == nil && secondary.FiveHour != nil {
 			res.FiveHour = secondary.FiveHour
+			res.FiveHourAt = secondary.FiveHourAt
 		}
 		if res.SevenDay == nil && secondary.SevenDay != nil {
 			res.SevenDay = secondary.SevenDay
+			res.SevenDayAt = secondary.SevenDayAt
 		}
 		if res.Account == "" && secondary.Account != "" {
 			res.Account = secondary.Account
@@ -376,12 +411,20 @@ type claudeQuotaStamp struct {
 func claudeQuotaSig(s *claudeQuotaSample) string {
 	var f5, f7 string
 	if s.FiveHour != nil {
-		f5 = fmt.Sprintf("%.1f@%d", s.FiveHour.Percent, s.FiveHour.ResetsAt)
+		at5 := s.FiveHourAt
+		if at5 <= 0 {
+			at5 = s.SampledAtMS
+		}
+		f5 = fmt.Sprintf("%.1f@%d#%d", s.FiveHour.Percent, s.FiveHour.ResetsAt, at5)
 	}
 	if s.SevenDay != nil {
-		f7 = fmt.Sprintf("%.1f@%d", s.SevenDay.Percent, s.SevenDay.ResetsAt)
+		at7 := s.SevenDayAt
+		if at7 <= 0 {
+			at7 = s.SampledAtMS
+		}
+		f7 = fmt.Sprintf("%.1f@%d#%d", s.SevenDay.Percent, s.SevenDay.ResetsAt, at7)
 	}
-	return fmt.Sprintf("%d|%s|%s|%s", s.SampledAtMS, s.Account, f5, f7)
+	return fmt.Sprintf("%s|%s|%s", s.Account, f5, f7)
 }
 
 // syncClaudeQuota reads Claude Code's and T3 Code's local quota caches and
@@ -435,22 +478,26 @@ func syncClaudeQuota(ctx context.Context, c *cli, dir string, minInterval time.D
 		return 0
 	}
 
-	body := map[string]any{
-		"machine": machineName(),
-		"pool":    core.QuotaPoolClaude,
-		"session": "claude-cache",
-		"at":      sample.SampledAtMS,
+	send := func(f5, f7 *core.QuotaWindow, atMS int64) error {
+		body := map[string]any{
+			"machine": machineName(),
+			"pool":    core.QuotaPoolClaude,
+			"session": "claude-cache",
+			"at":      atMS,
+		}
+		if sample.Account != "" {
+			body["account"] = sample.Account
+		}
+		if f5 != nil {
+			body["five_hour"] = f5
+		}
+		if f7 != nil {
+			body["seven_day"] = f7
+		}
+		return c.callInto(ctx, "POST", "/api/v1/usage/quota", body, nil)
 	}
-	if sample.Account != "" {
-		body["account"] = sample.Account
-	}
-	if sample.FiveHour != nil {
-		body["five_hour"] = sample.FiveHour
-	}
-	if sample.SevenDay != nil {
-		body["seven_day"] = sample.SevenDay
-	}
-	if err := c.callInto(ctx, "POST", "/api/v1/usage/quota", body, nil); err != nil {
+
+	fail := func() {
 		// Record CheckedMS on hook-throttled failures so an unreachable server
 		// does not defeat minInterval, while leaving UploadedSig unchanged so
 		// the reading is retried once the interval elapses or on unthrottled sync.
@@ -458,10 +505,51 @@ func syncClaudeQuota(ctx context.Context, c *cli, dir string, minInterval time.D
 			prev.CheckedMS = nowMS
 			writeStamp(prev)
 		}
-		return 0
+	}
+
+	at5 := sample.FiveHourAt
+	if at5 <= 0 {
+		at5 = sample.SampledAtMS
+	}
+	at7 := sample.SevenDayAt
+	if at7 <= 0 {
+		at7 = sample.SampledAtMS
+	}
+
+	sent := 0
+	switch {
+	case sample.FiveHour != nil && sample.SevenDay != nil && at5 != at7:
+		if err := send(sample.FiveHour, nil, at5); err != nil {
+			fail()
+			return 0
+		}
+		sent++
+		if err := send(nil, sample.SevenDay, at7); err != nil {
+			fail()
+			return sent
+		}
+		sent++
+	case sample.FiveHour != nil && sample.SevenDay != nil:
+		if err := send(sample.FiveHour, sample.SevenDay, at5); err != nil {
+			fail()
+			return 0
+		}
+		sent = 1
+	case sample.FiveHour != nil:
+		if err := send(sample.FiveHour, nil, at5); err != nil {
+			fail()
+			return 0
+		}
+		sent = 1
+	default:
+		if err := send(nil, sample.SevenDay, at7); err != nil {
+			fail()
+			return 0
+		}
+		sent = 1
 	}
 	writeStamp(claudeQuotaStamp{CheckedMS: nowMS, UploadedSig: sig})
-	return 1
+	return sent
 }
 
 type claudeRateLimitWindow struct {

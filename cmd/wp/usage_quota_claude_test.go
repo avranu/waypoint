@@ -140,10 +140,123 @@ func TestSyncClaudeQuotaFromClaudeAndT3Caches(t *testing.T) {
 		t.Fatalf("duplicate sync sent = %d, want 0", n)
 	}
 
-	// Stale cache (> quota.Fresh) is ignored and never uploaded.
+	// Stale cache (> quota.Fresh) is ignored and never uploaded even on a fresh
+	// cli without a prior dedupe stamp.
 	now = now.Add(7 * time.Hour)
-	if n := syncClaudeQuota(context.Background(), c, claudeDirPath, 0); n != 0 {
+	if n := syncClaudeQuota(context.Background(), &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}}, claudeDirPath, 0); n != 0 {
 		t.Fatalf("stale cache sync sent = %d, want 0", n)
+	}
+}
+
+func TestSyncClaudeQuotaPreservesSecondaryWindowTimestamp(t *testing.T) {
+	now := time.Date(2026, 12, 25, 19, 45, 0, 0, time.UTC)
+	origNow := claudeQuotaNow
+	origT3 := t3ClaudeCachePathFunc
+	claudeQuotaNow = func() time.Time { return now }
+	t.Cleanup(func() {
+		claudeQuotaNow = origNow
+		t3ClaudeCachePathFunc = origT3
+	})
+
+	tmp := t.TempDir()
+	claudeDirPath := filepath.Join(tmp, ".claude")
+	if err := os.MkdirAll(claudeDirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	claudeJSONPath := filepath.Join(tmp, ".claude.json")
+	t3CachePath := filepath.Join(tmp, "claudeAgent.json")
+	t3ClaudeCachePathFunc = func() string { return t3CachePath }
+
+	sevenReset := now.Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	fiveReset := now.Add(3 * time.Hour).UTC().Format(time.RFC3339)
+
+	// Older secondary T3 cache (3h ago) carries five_hour + seven_day.
+	t3Checked := now.Add(-3 * time.Hour)
+	t3Raw, _ := json.Marshal(map[string]any{
+		"usageLimits": map[string]any{
+			"checkedAt": t3Checked.UTC().Format(time.RFC3339Nano),
+			"windows": []map[string]any{
+				{"id": "five_hour", "kind": "session", "usedPercent": 35, "resetsAt": fiveReset},
+				{"id": "seven_day", "kind": "weekly", "usedPercent": 80, "resetsAt": sevenReset},
+			},
+		},
+	})
+	if err := os.WriteFile(t3CachePath, t3Raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer primary Claude Code cache (5m ago) carries only seven_day (five_hour resets_at null).
+	ccFetched := now.Add(-5 * time.Minute)
+	writeCC := func(fetched time.Time, sevenPct float64) {
+		ccRaw, _ := json.Marshal(map[string]any{
+			"oauthAccount": map[string]any{"accountUuid": "acct-uuid-1"},
+			"cachedUsageUtilization": map[string]any{
+				"fetchedAtMs": fetched.UnixMilli(),
+				"accountUuid": "acct-uuid-1",
+				"utilization": map[string]any{
+					"five_hour": map[string]any{"utilization": 0, "resets_at": nil},
+					"seven_day": map[string]any{"utilization": sevenPct, "resets_at": sevenReset},
+				},
+			},
+		})
+		if err := os.WriteFile(claudeJSONPath, ccRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCC(ccFetched, 85)
+
+	var posted []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/usage/quota" && r.Method == "POST" {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			posted = append(posted, body)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c := &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}}
+	if n := syncClaudeQuota(context.Background(), c, claudeDirPath, 0); n != 2 {
+		t.Fatalf("merged split-timestamp sync sent = %d, want 2", n)
+	}
+	if len(posted) != 2 {
+		t.Fatalf("posted = %d, want 2: %+v", len(posted), posted)
+	}
+	var fiveAt, sevenAt int64
+	for _, body := range posted {
+		at := int64(body["at"].(float64))
+		if _, ok := body["five_hour"]; ok {
+			if _, alsoSeven := body["seven_day"]; alsoSeven {
+				t.Fatalf("five_hour and seven_day with distinct timestamps must not share a POST: %+v", body)
+			}
+			fiveAt = at
+		}
+		if _, ok := body["seven_day"]; ok {
+			sevenAt = at
+		}
+	}
+	if fiveAt != t3Checked.UnixMilli() {
+		t.Fatalf("merged five_hour at = %d, want %d (older secondary fetch time)", fiveAt, t3Checked.UnixMilli())
+	}
+	if sevenAt != ccFetched.UnixMilli() {
+		t.Fatalf("primary seven_day at = %d, want %d (primary fetch time)", sevenAt, ccFetched.UnixMilli())
+	}
+
+	// A later primary refresh must still preserve the older secondary five_hour timestamp.
+	posted = nil
+	now = now.Add(30 * time.Minute)
+	ccFetched2 := now.Add(-1 * time.Minute)
+	writeCC(ccFetched2, 90)
+	if n := syncClaudeQuota(context.Background(), c, claudeDirPath, 0); n != 2 {
+		t.Fatalf("refreshed primary sync sent = %d, want 2", n)
+	}
+	for _, body := range posted {
+		if _, ok := body["five_hour"]; ok {
+			if got := int64(body["at"].(float64)); got != t3Checked.UnixMilli() {
+				t.Fatalf("five_hour re-stamped on primary refresh: got %d, want %d", got, t3Checked.UnixMilli())
+			}
+		}
 	}
 }
 
@@ -412,6 +525,19 @@ func TestStatuslineSkipsIdleRepeatsAndSendsAccount(t *testing.T) {
 	runStatusline(t, c, payloadZero2)
 	if spawned != 6 {
 		t.Fatalf("zero-token quota change did not post: spawned=%d, want 6", spawned)
+	}
+
+	// Switching signed-in OAuth account with identical tokens and rate_limits must post under the new account.
+	if err := os.WriteFile(filepath.Join(claudeDirPath, ".claude.json"), []byte(`{"oauthAccount":{"accountUuid":"acct-tui-99"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageStamp()
+	runStatusline(t, c, payloadZero2)
+	if spawned != 7 || len(posts) != 7 {
+		t.Fatalf("account switch with identical payload was skipped: spawned=%d posts=%d, want 7, 7", spawned, len(posts))
+	}
+	if got := posts[len(posts)-1]["account"]; got != "acct-tui-99" {
+		t.Fatalf("post after account switch attributed to %v, want acct-tui-99", got)
 	}
 
 	// Concurrent detached posts for distinct sessions must not lose entries.

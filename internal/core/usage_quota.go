@@ -146,7 +146,7 @@ func (s *Service) usageQuota(ctx context.Context, sc *usageScope, days int) (*Us
 				_ = s.db.R.QueryRowContext(ctx, `SELECT machine FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at = ? AND resets_at >= ? AND resets_at <= ? AND (account = ? OR account = '') ORDER BY (account = ?) DESC, id DESC LIMIT 1`,
 					uid, pool, sp.span, cur.SeenAt, cur.Reset-hour, cur.Reset+hour, acct, acct).Scan(&matchedMachine)
 			} else {
-				_ = s.db.R.QueryRowContext(ctx, `SELECT machine FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at = ? AND resets_at >= ? AND resets_at <= ? ORDER BY (account = '') DESC, id DESC LIMIT 1`,
+				_ = s.db.R.QueryRowContext(ctx, `SELECT machine FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at = ? AND resets_at >= ? AND resets_at <= ? AND account = '' ORDER BY id DESC LIMIT 1`,
 					uid, pool, sp.span, cur.SeenAt, cur.Reset-hour, cur.Reset+hour).Scan(&matchedMachine)
 			}
 			w.Machine = matchedMachine

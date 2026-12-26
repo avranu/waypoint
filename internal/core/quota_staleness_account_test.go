@@ -676,4 +676,36 @@ func TestUsageOverviewMachineScopedToSelectedAccount(t *testing.T) {
 	if got := usage.Quota.Windows[0].Machine; got != "eshu" {
 		t.Fatalf("UsageOverview Machine = %q, want %q (must filter by selected account)", got, "eshu")
 	}
+
+	// Legacy empty-account branch (acct == ""): when an unkeyed sample wins
+	// selection and shares timestamp/reset with named accounts, Machine must
+	// strictly filter account = '' and attribute the unkeyed sample's machine.
+	a2 := newAPEnv(t)
+	now2 := a2.clockNow()
+	reset2 := now2.Add(48 * time.Hour).UnixMilli()
+	// Two named accounts sharing reset2 so the unkeyed sample stays in acct == ""
+	// (ambiguous match, matches == 2) rather than folding into one named account.
+	// Insert unkeyed first so named accounts have higher row IDs at the same at/reset.
+	for _, rec := range []struct {
+		machine, account string
+		pct              float64
+	}{
+		{"legacy-box", "", 95},
+		{"box-a", "acct-a", 10},
+		{"box-b", "acct-b", 20},
+	} {
+		if err := a2.s.RecordQuota(a2.ctx, a2.admin, UsageQuotaInput{
+			Machine: rec.machine, Account: rec.account, Session: "s-" + rec.machine,
+			SevenDay: &QuotaWindow{Percent: rec.pct, ResetsAt: reset2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usage2, err := a2.s.UsageOverview(a2.ctx, a2.admin, UsageQuery{Days: 7})
+	if err != nil || usage2.Quota == nil || len(usage2.Quota.Windows) == 0 {
+		t.Fatalf("UsageOverview (empty account) missing: %+v err=%v", usage2, err)
+	}
+	if got := usage2.Quota.Windows[0].Machine; got != "legacy-box" {
+		t.Fatalf("UsageOverview empty-account Machine = %q, want %q", got, "legacy-box")
+	}
 }
