@@ -1466,6 +1466,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		}
 		signer := s.sandboxSigner(ctx, r)
 		var claim *RunnerClaim
+		var claimIsAudit bool
 		var claimAuditID int64
 		var claimStrippedPanel bool
 		deferred := false
@@ -1473,6 +1474,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		err = s.write(ctx, actor, func(t *tx) error {
 			deferred = false
 			txNudgePRs = nil
+			claimIsAudit = false
 			claimAuditID = 0
 			claimStrippedPanel = false
 			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
@@ -1537,16 +1539,19 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				c.Input = json.RawMessage(input)
 				if c.Kind == JobAudit && source == auditSource {
+					claimIsAudit = true
 					claimAuditID = sid
-					updated, strippedPanel := s.stripPanelIfHeldElsewhereQ(ctx, t, c.Input, sid)
-					if strippedPanel {
-						claimStrippedPanel = true
-						// The input is the record of who holds the round's
-						// panel (roundPanelAuditsQ): this job ran without it.
-						if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
-							return err
+					if sid != 0 {
+						updated, strippedPanel := s.stripPanelIfHeldElsewhereQ(ctx, t, c.Input, sid)
+						if strippedPanel {
+							claimStrippedPanel = true
+							// The input is the record of who holds the round's
+							// panel (roundPanelAuditsQ): this job ran without it.
+							if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+								return err
+							}
+							c.Input = updated
 						}
-						c.Input = updated
 					}
 				}
 				if !slices.Contains(r.Features, FeatureWorkClock) {
@@ -1601,7 +1606,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		for _, prID := range txNudgePRs {
 			addNudge(prID)
 		}
-		if err == nil && claim != nil && claimAuditID != 0 {
+		if err == nil && claim != nil && claimIsAudit {
 			updated := claim.Input
 			if !claimStrippedPanel {
 				updated = s.attachPriorPanel(ctx, updated, claimAuditID)
@@ -1720,7 +1725,10 @@ func (s *Service) attachPriorPanel(ctx context.Context, input json.RawMessage, a
 	if json.Unmarshal(h["panel"], &panel) != nil || len(panel) == 0 {
 		return input
 	}
-	prior := s.priorPanel(ctx, auditID)
+	var prior []AuditHelperRun
+	if auditID != 0 {
+		prior = s.priorPanel(ctx, auditID)
+	}
 	if len(prior) == 0 {
 		if _, stale := h["prior"]; !stale {
 			return input
