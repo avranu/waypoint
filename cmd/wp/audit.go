@@ -447,7 +447,7 @@ func (a *auditView) unansweredPanel() string {
 				continue
 			}
 			if n == 0 {
-				b.WriteString("\nThe reviewing model did not answer. Waypoint's Haiku checks confirmed these problems against the code (claims to check, not facts):\n")
+				b.WriteString("\nThe reviewing model did not answer. Waypoint's automated checks confirmed these problems against the code (claims to check, not facts):\n")
 			}
 			n++
 			path, line := l.Path, l.Line
@@ -530,7 +530,7 @@ func auditRun(target string) func(c *cli, args []string) error {
 		short(fs, "m", "instructions")
 		file := fs.String("f", "", "read the instructions from `FILE` (- for stdin)")
 		var models multiFlag
-		fs.Var(&models, "model", "`MODEL` to try, in order (repeatable; default cursor/grok-4.7-medium, then gateway/audit; cursor/grok-4.7-medium alone with no LLM gateway)")
+		fs.Var(&models, "model", "`MODEL` to try, in order (repeatable; default: configured model, then gateway/audit)")
 		fix := fs.Bool("fix", false, "also make a task to check and fix the findings")
 		noComment := fs.Bool("no-comment", false, "don't post findings on the pull request")
 		blocking := fs.Bool("blocking", false, "tell me when it ends, or within five minutes if one of my pull requests is still being watched")

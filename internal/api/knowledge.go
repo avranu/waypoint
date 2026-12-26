@@ -382,7 +382,9 @@ func (s *Server) agentTakeKey(w http.ResponseWriter, r *http.Request) (any, erro
 	}
 	s.svc.NoteCrossProject(r.Context(), actorFrom(r), in.CrossProject, t)
 	answered := s.svc.AnsweredRequests(r.Context(), actorFrom(r))
-	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered)
+	// agentTakeKey does not receive the caller's checkout project (and
+	// in.CrossProject is empty for WP_TASK bindings), so keep project prefixes.
+	note, undelAnswered, relAnswered := s.answeredRequestsNote(r.Context(), actorFrom(r), t, answered, false)
 	warning := s.svc.TaskSessionWarning(r.Context(), actorFrom(r), t, sessionHint(r))
 	if wantsJSON(r) {
 		wf := t.Workflow

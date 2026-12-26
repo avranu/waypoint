@@ -202,7 +202,7 @@ func (l guardLook) handOff() string {
 }
 
 // guardStopTail ends every stop's reason, which the person sees.
-const guardStopTail = " A prompt you type carries the session on. `wp report usage guard` shows the guard; `wp guard set` changes its lines or turns it off."
+const guardStopTail = " Send a prompt to continue; see `wp report usage guard` or `wp guard set`."
 
 // decide runs the rules: text to tell the session, stop to stop it now,
 // and the trip to report.

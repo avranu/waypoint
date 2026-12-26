@@ -84,12 +84,17 @@ func TestChurnTextFromForgeIsInert(t *testing.T) {
 	}
 	a := outputs["assessor"]
 	open := strings.Index(a, "<untrusted>")
-	reason := strings.Index(a, "Tripped signals:")
+	closeIdx := strings.Index(a, "</untrusted>")
 	hot := strings.Index(a, "evil.go")
-	if open < 0 || reason < open || hot < open {
-		t.Errorf("assessor signals and hot files are not fenced:\n%s", a)
+	if open < 0 || closeIdx < open || hot < open || hot > closeIdx {
+		t.Errorf("assessor hot files are not inside the untrusted fence:\n%s", a)
 	}
-	if mandate := strings.Index(a, "Architectural diagnosis mandate"); mandate < strings.Index(a, "</untrusted>") {
-		t.Errorf("assessor mandate is inside the fence:\n%s", a)
+	if len(rep.Reasons) > 0 {
+		if r := strings.Index(a, rep.Reasons[0]); r < open || r > closeIdx {
+			t.Errorf("assessor reason %q is not inside the untrusted fence:\n%s", rep.Reasons[0], a)
+		}
+	}
+	if mandate := strings.Index(a, "Architectural diagnosis mandate"); mandate < closeIdx {
+		t.Errorf("assessor mandate must stay outside the untrusted fence:\n%s", a)
 	}
 }

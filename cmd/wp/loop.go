@@ -155,7 +155,7 @@ Human shortcuts in chat:
 		`wp loop status`,
 		`wp loop check`,
 		`wp loop verify-prompt`,
-		`wp loop record --verdict pass --verifier-model claude-sonnet-5-5 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
+		`wp loop record --verdict pass --verifier-model sonnet --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
 		`wp loop stop`,
 	},
 }
@@ -193,7 +193,7 @@ func init() {
 			name: "record", args: "--verdict pass|fail --summary TEXT --evidence TEXT [--verifier-model M] [--verifier-ref REF] [--gaps TEXT] [--drift]",
 			summary: "record an independent verifier verdict pinned to current HEAD",
 			examples: []string{
-				`wp loop record --verdict pass --verifier-model claude-sonnet-5-5 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
+				`wp loop record --verdict pass --verifier-model sonnet --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
 			},
 			run: cmdLoopRecord,
 		},
@@ -201,7 +201,7 @@ func init() {
 			name: "reassess", aliases: []string{"pivot"}, args: "--summary TEXT [--handoff-model M]",
 			summary: "record an architectural reassessment or cross-family handoff checkpoint",
 			examples: []string{
-				`wp loop reassess --summary "Replaced regex parsing with AST walk after heuristic churn" --handoff-model gemini-4-neon`,
+				`wp loop reassess --summary "Replaced regex parsing with AST walk after heuristic churn" --handoff-model gemini`,
 			},
 			run: cmdLoopReassess,
 		},
@@ -593,6 +593,11 @@ func (c *cli) fetchTaskGoal(taskKey, extra string, timeout time.Duration) (goal 
 	return out.String(), true
 }
 
+const (
+	loopGoalDirective = "Own this goal end-to-end: fix root causes directly and verify the real user journey before finishing."
+	loopTaskDirective = "Own the task end-to-end: fix root causes directly, prove behavior with tests and real verification, and finish when the task is genuinely satisfied."
+)
+
 // loopRunwayContext returns the minimal Stage-1 progressive-disclosure prompt
 // injected when /ralph or /do starts. Intentionally concise and spoiler-free so
 // the worker owns the full problem without context bloat or offloading.
@@ -600,14 +605,14 @@ func loopRunwayContext(l *sessionLoop) string {
 	var b strings.Builder
 	if l.Mode == "do" && l.TaskKey != "" {
 		fmt.Fprintf(&b, "Loop active (`%s`, %s, task `%s`).\n", l.Mode, formatLoopRound(l), l.TaskKey)
-		fmt.Fprintf(&b, "Start by claiming `%s` (`wp next %s --no-worktree` if already in a worktree, otherwise `wp next %s`).\n", l.TaskKey, l.TaskKey, l.TaskKey)
-		b.WriteString("Own the task end-to-end: solve root causes directly, prove behavior with real tests (failing before fix, passing after) and real end-to-end verification (not just mocks), and finish only when the task author would genuinely be satisfied.")
+		fmt.Fprintf(&b, "Claim `%s` (`wp next %s --no-worktree` in a worktree, else `wp next %s`).\n", l.TaskKey, l.TaskKey, l.TaskKey)
+		b.WriteString(loopTaskDirective)
 	} else {
 		fmt.Fprintf(&b, "Loop active (`%s`, %s).\n", l.Mode, formatLoopRound(l))
-		b.WriteString("Own this goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.")
+		b.WriteString(loopGoalDirective)
 	}
 	if l.CheckCmd != "" {
-		fmt.Fprintf(&b, "\nA project reality check is available: `wp loop check` (`%s`).", l.CheckCmd)
+		fmt.Fprintf(&b, "\nReality check available: `wp loop check` (`%s`).", l.CheckCmd)
 	}
 	return b.String()
 }
@@ -1261,8 +1266,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					RawEvent: in.RawEvent,
 					Decision: "continue",
 					Reason: fmt.Sprintf(
-						"Delivery lifecycle check: code is verified at `%s`, but `%s` reports `%s` (not `%s`). Wait for deployment if it is actively rolling out, OR explicitly report the exact state (`VERIFIED_ON_BRANCH / AWAITING_DEPLOY`, NOT live deployed) in your final response.",
-						short7(head), l.DeployURL, liveDesc, short7(head),
+						"Verified at `%s`, but `%s` reports `%s`. Wait for rollout or state `VERIFIED_ON_BRANCH / AWAITING_DEPLOY` (not live deployed) in your reply.",
+						short7(head), l.DeployURL, liveDesc,
 					),
 				}
 				return

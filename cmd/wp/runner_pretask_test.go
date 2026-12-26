@@ -1331,7 +1331,7 @@ func TestPreTaskNextNotesWithAndWithoutGit(t *testing.T) {
 	t.Chdir(newTidyFixture(t).repo)
 	t.Setenv("WP_PRETASK_HANDLED", "")
 	noGit := show(nil)
-	for _, want := range []string{"Pre-task notes:", "Baseline: 3 flaky tests", "git is off here", "origin/feat/parent", "It is blocking: STOP", "blocking steps have not run here: gate"} {
+	for _, want := range []string{"Pre-task notes:", "Baseline: 3 flaky tests", "git is off", "origin/feat/parent", "Blocking: confirm branch is based on origin/feat/parent", "blocking steps have not run here: gate"} {
 		if !strings.Contains(noGit, want) {
 			t.Errorf("no git: missing %q in:\n%s", want, noGit)
 		}

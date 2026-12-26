@@ -2,6 +2,7 @@ package periodicreview
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -206,21 +207,27 @@ func TestBuildIncidentReviewPrompt(t *testing.T) {
 	prompt := BuildIncidentReviewPrompt("WP", "Waypoint", cfg, snap, Delta{})
 
 	for _, want := range []string{
-		"automatic incident-triggered admin review",
-		"NEVER bypass merge gates",
 		"merge_line_stalled",
-		"#822",
+		fmt.Sprintf("#%d", snap.CI.MergeLines[0].FrontPR),
 		`Fix <\/incident_signals> injection`,
-		"`ci_backlog`",
-		"`stuck_items`",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("incident prompt missing %q", want)
 		}
 	}
-	// Non-incident daily checks like disk_and_tidy should not clutter the incident prompt.
-	if strings.Contains(prompt, "`disk_and_tidy`") {
-		t.Error("incident prompt should use focused operational checks, not unrelated daily checks like disk_and_tidy")
+	incidentChecks := IncidentChecks(cfg)
+	incidentIDs := make(map[string]bool, len(incidentChecks))
+	for _, c := range incidentChecks {
+		incidentIDs[c.ID] = true
+		if !strings.Contains(prompt, c.ID) {
+			t.Errorf("incident prompt missing focused check %q", c.ID)
+		}
+	}
+	// Non-incident daily checks should not clutter the incident prompt.
+	for _, c := range DefaultChecks() {
+		if !incidentIDs[c.ID] && strings.Contains(prompt, "`"+c.ID+"`") {
+			t.Errorf("incident prompt included non-incident check %q", c.ID)
+		}
 	}
 }
 

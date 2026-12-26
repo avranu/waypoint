@@ -1053,7 +1053,7 @@ func TestHeldShipSaysWhatThePanelConfirmed(t *testing.T) {
 		{Check: "goals", State: "done", From: "aaaaaaaa", To: "bbbbbbbb", Leads: []PanelLead{lead("1"), lead("2")}}}}, 1, 0, nil)
 	a.tick(2 * time.Minute)
 	created, _, _, _ := g.snapshot()
-	want := fmt.Sprintf("Haiku checks confirmed 2 problems against the code; audit #%d holds them (`wp audit show %d`)", audit, audit)
+	want := fmt.Sprintf("automated checks confirmed 2 problems against the code; audit #%d holds them (`wp audit show %d`)", audit, audit)
 	if len(created) != 1 || !strings.Contains(created[0].Body, want) {
 		t.Fatalf("the pull request's body lacks %q: %+v", want, created)
 	}

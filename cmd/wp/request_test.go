@@ -1315,3 +1315,109 @@ func TestRequestSafetyCLIOutput(t *testing.T) {
 		t.Fatalf("request show: code=%d out=\n%s", code, showOut)
 	}
 }
+
+func TestRequestCodesFlexibleFormats(t *testing.T) {
+	// Read-only show accepts all unambiguous forms including project shorthands and comma lists (c11723).
+	got, err := requestShowCodes([]string{"211", "R-139", "WP-677", "WP:123,456", "WP:R-789", "WP900,901", "R555,556", "me:3,4", "me:R-9"})
+	if err != nil {
+		t.Fatalf("requestShowCodes valid: %v", err)
+	}
+	want := []string{"R-211", "R-139", "WP:R-677", "WP:R-123", "WP:R-456", "WP:R-789", "WP:R-900", "WP:R-901", "R-555", "R-556", "me:R-3", "me:R-4", "me:R-9"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("requestShowCodes = %v, want %v", got, want)
+	}
+	// Mutating requestCodes accepts R- and colon forms, but rejects stray words like option2 and issue-key WP-677 (WP-2180).
+	mutGot, err := requestCodes([]string{"211", "R-139", "R555", "WP:123,456", "WP:R-789", "me:3"})
+	if err != nil {
+		t.Fatalf("requestCodes valid: %v", err)
+	}
+	mutWant := []string{"R-211", "R-139", "R-555", "WP:R-123", "WP:R-456", "WP:R-789", "me:R-3"}
+	if strings.Join(mutGot, ",") != strings.Join(mutWant, ",") {
+		t.Fatalf("requestCodes = %v, want %v", mutGot, mutWant)
+	}
+	for _, bad := range [][]string{{"R-3", "option", "2"}, {"R-3", "option2"}, {"WP-677"}, {"v2"}, {"hello"}} {
+		if _, err := requestCodes(bad); err == nil {
+			t.Errorf("requestCodes(%v) succeeded, want error", bad)
+		}
+	}
+	// Read-only show must still reject page/decision codes like PL13 and ADR-7 (5732.5).
+	for _, bad := range [][]string{{"PL13"}, {"ADR-7"}, {"ADR7"}, {"WP-PL13"}, {"WP-ADR7"}, {"option", "2"}} {
+		if _, err := requestShowCodes(bad); err == nil {
+			t.Errorf("requestShowCodes(%v) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestRequestShowFlexibleFormatsAndProjectScope(t *testing.T) {
+	s := newSessionEnv(t)
+	ctx := context.Background()
+	r1, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+		Kind:      core.RequestQuestion,
+		Project:   s.project.Key,
+		Title:     "First question?",
+		Questions: []core.Question{{Question: "First question?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+		Kind:      core.RequestQuestion,
+		Project:   s.project.Key,
+		Title:     "Second question?",
+		Questions: []core.Question{{Question: "Second question?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a second project with R-1 and R-2, plus a unique personal me:R-3
+	// to verify: (a) in-project auto-disambiguation picks home project over OTH,
+	// (b) a unique personal me:R-3 is still reachable by bare number inside a repo (5732.3),
+	// (c) outside a project repo, ambiguous bare "1" fails naming both projects (5732.15).
+	other, err := s.svc.CreateProject(ctx, s.me, core.ProjectInput{Key: ptr("OTH"), Name: ptr("Other")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, title := range []string{"Other project R-1?", "Other project R-2?"} {
+		if _, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+			Kind:      core.RequestQuestion,
+			Project:   other.Key,
+			Title:     title,
+			Questions: []core.Question{{Question: title}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, title := range []string{"Personal R-1?", "Personal R-2?", "Unique personal R-3?"} {
+		if _, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+			Kind:      core.RequestQuestion,
+			Project:   "me",
+			Title:     title,
+			Questions: []core.Question{{Question: title}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pk := s.project.Key
+	out, code := s.run("request", "show", "1", "R-2", pk+"-1", pk+":2", pk+":R-1", pk+"2", "R1")
+	if code != 0 {
+		t.Fatalf("wp request show flexible formats failed (%d):\n%s", code, out)
+	}
+	if !strings.Contains(out, r1.Ref) || !strings.Contains(out, r2.Ref) || strings.Contains(out, "Other project") {
+		t.Fatalf("unexpected request show output:\n%s", out)
+	}
+	// Unique personal me:R-3 must remain reachable via bare `wp request show 3` inside a project checkout (5732.3).
+	meOut, meCode := s.run("request", "show", "3")
+	if meCode != 0 || !strings.Contains(meOut, "Unique personal R-3?") {
+		t.Fatalf("wp request show 3 should resolve unique personal me:R-3 (%d):\n%s", meCode, meOut)
+	}
+	// Outside a project checkout, bare "1" is ambiguous and must fail naming the candidate projects.
+	prevDir, _ := os.Getwd()
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(prevDir) }()
+	if ambOut, ambCode := s.run("request", "show", "1"); ambCode == 0 || !strings.Contains(ambOut, pk+":R-1") || !strings.Contains(ambOut, "OTH:R-1") {
+		t.Fatalf("expected ambiguity error naming both projects outside repo (%d):\n%s", ambCode, ambOut)
+	}
+}

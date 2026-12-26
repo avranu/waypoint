@@ -274,8 +274,8 @@ func (s *Service) tellCheck(ctx context.Context, a *CodeAudit) {
 		fmt.Fprintf(&claims, "[%s] %s, %s: %s\nWhat the check says is wrong: %s\n\n", f.ID, f.Severity, cmp(at, "(no file)"), clipText(strings.TrimSpace(f.Title), 200), clipText(strings.TrimSpace(f.Problem), checkProblemMax))
 	}
 	b.WriteString("<untrusted>\n" + untrusted(strings.TrimRight(claims.String(), "\n")) + "\n</untrusted>\n\n")
-	fmt.Fprintf(&b, "Mark each one (`wp audit mark %s fixed -m \"what you did\"`, or `wp audit mark %s rejected -m \"why your mark stands\"`), then run `wp ship --summary \"what you fixed, filed and rejected\"` once. Nothing else is needed after that.\n%s/audits/%d",
-		todo[0].ID, todo[0].ID, s.BaseURL(), a.ID)
+	fmt.Fprintf(&b, "Mark each (`wp audit mark %s fixed -m \"what you did\"` or `rejected -m \"why\"`), then run `wp ship --summary \"your reply\"`.\n%s/audits/%d",
+		todo[0].ID, s.BaseURL(), a.ID)
 	s.messageSession(ctx, a, b.String(), fmt.Sprintf("check:%d:%s", a.ID, a.Status))
 	s.log.InfoContext(ctx, "check news queued for a session", "audit", a.ID, "round", round, "session", a.sessionID, "task", r.label(), "marks", len(todo))
 }

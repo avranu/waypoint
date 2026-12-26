@@ -798,9 +798,9 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, AllowDuplicate: in.AllowDuplicate, PRID: existingPR, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
 	s.carryDeferredBeforePR(ctx, &bp, existing, g.issueID)
-	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
+	wait := fmt.Sprintf("Pushed %s. Waypoint is reviewing %s and will open the PR if clean or deliver findings here. Nothing more to run: end your turn.", head, g.label())
 	if existing {
-		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
+		wait = fmt.Sprintf("Pushed %s. Waypoint is reviewing %s; its open PR doesn't merge before the review ends and findings come here. Nothing more to run: end your turn.", head, g.label())
 	}
 	var assessed *triageRow
 	bp.facts = in.facts
@@ -1061,7 +1061,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
 		bp.facts.idleHeld()
-		return false, fmt.Sprintf("Pushed %s. %s's adversarial review is this one, under way. Nothing more to run: end your turn, and Waypoint opens the pull request itself when it leaves nothing for you to do.", head, g.label()),
+		return false, fmt.Sprintf("Pushed %s. %s's review is already under way; Waypoint will open the PR if clean. Nothing more to run: end your turn.", head, g.label()),
 			"A review of this change is already under way. To start another after this turn anyway: `wp ship --review --force`.", nil
 	case state == RoundRunning:
 		notice = "The review under way is replaced: another starts after this turn."
@@ -1216,7 +1216,7 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 	if bare {
 		if runs, n, audit := s.currentPanelRuns(ctx, roundID); n > 0 {
 			if _, problems := panelProblemsText(runs, audit); problems > 0 {
-				return false, fmt.Sprintf("%s's audit #%d has nothing left to decide, but it ran without Waypoint's Haiku checks. The review that held them, #%d, didn't answer, and before it ended they confirmed %s you haven't been given. End your turn, and the review gives them to you.",
+				return false, fmt.Sprintf("%s's audit #%d has no open findings, but earlier check #%d confirmed %s you haven't seen yet. End your turn to receive them.",
 					g.label(), a.ID, audit, plural1(problems, "problem")), nil
 			}
 		}

@@ -416,7 +416,7 @@ func cmdAutopilotSet(c *cli, args []string) error {
 	five := fs.Float64("five-hour", 0, "pause once the five-hour window reaches `PERCENT` (0: off)")
 	merge := fs.String("merge", "", "wait for unmerged PRs: `auto` (only a task building on one), always, never")
 	grace := fs.Int("grace", 0, "`SECONDS` between a finished session and its restart")
-	deferred := fs.String("deferred", "", "`on` or off: wp ship from an Opus or Fable session first lists the ready tasks it filed meanwhile")
+	deferred := fs.String("deferred", "", "`on` or off: wp ship from a flagship session first lists the ready tasks it filed meanwhile")
 	review := fs.String("review", "", "`on` or off: review a session's task before moving on")
 	reviewPrompt := fs.String("review-prompt", "", "the review's `PROMPT` (\"\" for the default)")
 	reviewSkip := fs.String("review-skip", "", "low-risk changes: `on` skips their review, shadow only records, off reviews all")
@@ -436,7 +436,7 @@ func cmdAutopilotSet(c *cli, args []string) error {
 	days := fs.String("days", "", "only start tasks on these days: `mon-fri`, sat,sun (all: off)")
 	spendLeft := fs.String("spend-left", "", "`on`: over the week's last --week-end hours, start sessions past --at-once so the week's quota is used by its reset; off (with --defaults)")
 	spendAtOnce := fs.Int("spend-at-once", 0, "while it uses what's left, run at most `N` autopilot sessions across your projects (1-20, default 3; with --defaults)")
-	model := fs.String("model", "", "which model picks up autopilot tasks: `t3/antigravity/gemini-4-neon`, claude, claude/sonnet, … (wp autopilot models lists them)")
+	model := fs.String("model", "", "which model picks up autopilot tasks: `t3/antigravity/gemini`, claude, claude/sonnet, … (wp autopilot models lists them)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err

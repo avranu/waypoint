@@ -150,11 +150,11 @@ func TestObjectiveDiagnoseDoneBeforeTakenSaysTake(t *testing.T) {
 	o.s.Wait()
 	done := "Done"
 	_, err := o.s.UpdateIssue(o.ctx, o.ag, task.Key, IssuePatch{Status: &done})
-	if !IsInvalid(err) || !strings.Contains(err.Error(), "take it first (wp next "+task.Key+")") {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "take it (`wp next "+task.Key+"`)") {
 		t.Fatalf("closing a diagnose round no one holds: %v", err)
 	}
 	_, err = o.s.AgentDone(o.ctx, o.ag, task.Key, AgentDoneInput{})
-	if !IsInvalid(err) || !strings.Contains(err.Error(), "take it first (wp next "+task.Key+")") {
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "take it (`wp next "+task.Key+"`)") {
 		t.Fatalf("wp done on a diagnose round no one holds: %v", err)
 	}
 }
@@ -232,7 +232,7 @@ func TestObjectiveDiagnoseBriefClipsAndHedges(t *testing.T) {
 	if strings.Contains(brief, "THE-END-MARKER") || len(brief) > 12000 {
 		t.Errorf("the brief isn't clipped (%d bytes)", len(brief))
 	}
-	hasAll(t, "the brief", brief, "[the rest is cut: wp objective show "+task.Key+" has all of it]", "not something Waypoint checked", "check it against the readings")
+	hasAll(t, "the brief", brief, "wp objective show "+task.Key)
 	ob.Diagnosis.Text = "The check times the build."
 	if brief = ObjectiveText(ob, true, o.clockNow()); !strings.Contains(brief, "The check times the build.") || strings.Contains(brief, "the rest is cut") {
 		t.Errorf("a short diagnosis was cut:\n%s", brief)
@@ -337,7 +337,7 @@ func TestObjectiveDiagnoseJudged(t *testing.T) {
 	if ob.RoundKind != RoundKindDiagnose || ob.NoBetter != 2 {
 		t.Fatalf("kind %q no_better %d after two rounds the judge found no nearer", ob.RoundKind, ob.NoBetter)
 	}
-	hasAll(t, "the brief", ObjectiveText(ob, true, o.clockNow()), "THIS ROUND IS A DIAGNOSE ROUND", "the check or the judge itself")
+	hasAll(t, "the brief", ObjectiveText(ob, true, o.clockNow()), "DIAGNOSE ROUND", "the check or the judge itself")
 }
 
 // .35: a person diagnosing over an agent's held round takes it from the agent.

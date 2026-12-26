@@ -93,7 +93,7 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 	if len(humanOut) <= agLimit.MaxBytes {
 		t.Fatalf("test fixture too small: human output is %d bytes, want > %d bytes so Antigravity budgeting triggers:\n%s", len(humanOut), agLimit.MaxBytes, humanOut)
 	}
-	for _, want := range []string{descStart, descEnd, "ADR9 decision", "A weaker model", "Is a WIP: title a draft?", "Code, best first:", taskClosing} {
+	for _, want := range []string{descStart, descEnd, "ADR9 decision", "A weaker model", "Is a WIP: title a draft?", "Code", taskClosing} {
 		if !strings.Contains(humanOut, want) {
 			t.Errorf("human output lacks %q:\n%s", want, humanOut)
 		}
@@ -432,18 +432,18 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 		}
 	}
 
-	// 1. Medium budget (3,520 raw -> 3,168 safe bytes): related tasks upgrade to
+	// 1. Medium budget (3,380 raw -> 3,042 safe bytes): related tasks upgrade to
 	// full titles (L2) and ADR summaries fit, while the lowest-rated pieces
 	// (task prep, glossary, nitpicks) are shed.
 	t.Setenv("CLAUDECODE", "1")
-	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3520")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3380")
 	medOut := s.wp("next", issue.Key)
 	medLimit := harness.ShellOutputLimit(func(k string) string {
 		switch k {
 		case "CLAUDECODE":
 			return "1"
 		case "BASH_MAX_OUTPUT_LENGTH":
-			return "3520"
+			return "3380"
 		}
 		return ""
 	})
@@ -479,14 +479,14 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 	// keeping titles (L1), code brief trims Named symbols, and glossary/prep
 	// stay omitted — while description, linked goal title, ADR titles, code
 	// files, and closing all survive.
-	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "3010")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "2900")
 	tightOut := s.wp("next", issue.Key)
 	tightLimit := harness.ShellOutputLimit(func(k string) string {
 		switch k {
 		case "CLAUDECODE":
 			return "1"
 		case "BASH_MAX_OUTPUT_LENGTH":
-			return "3010"
+			return "2900"
 		}
 		return ""
 	})

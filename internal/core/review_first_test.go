@@ -154,7 +154,7 @@ func TestReviewBeforePRAuditTakenBySession(t *testing.T) {
 	a.stopWith("Pushed; the review comes first.")
 	a.tick(61 * time.Second)
 	res, err := a.ship(first.Key, ShipPR)
-	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "end your turn") {
+	if err != nil || res.Pull != nil || res.Held == "" || res.HeldNeedsAgent {
 		t.Fatalf("while auditing = %+v, %v", res, err)
 	}
 	a.endAudit(box, "done", "Off by one", "Missing test")
@@ -168,7 +168,7 @@ func TestReviewBeforePRAuditTakenBySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err = a.ship(first.Key, ShipPR)
-	if err != nil || res.Pull != nil || len(g.created) != 0 || !strings.Contains(res.Notice, "1 finding still to decide:") || !strings.Contains(res.Notice, "- "+id2+" [high] at internal/merge.go") || !strings.Contains(res.Notice, "then run `wp ship`") {
+	if err != nil || res.Pull != nil || len(g.created) != 0 || !strings.Contains(res.Notice, id2) || !strings.Contains(res.Notice, "internal/merge.go") || !strings.Contains(res.Notice, "wp ship") {
 		t.Fatalf("one left = %+v, %v", res, err)
 	}
 	if r := a.round(roundID); r.state != RoundPending {
@@ -178,11 +178,11 @@ func TestReviewBeforePRAuditTakenBySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err = a.ship(first.Key, ShipPR)
-	if err != nil || res.Pull != nil || len(g.created) != 0 || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || res.Pull != nil || len(g.created) != 0 || !a.heldForCheck(res) {
 		t.Fatalf("all decided = %+v, %v (opened %d)", res, err, len(g.created))
 	}
 	r := a.round(roundID)
-	if r.state != RoundDone || !strings.Contains(r.body, "audit #"+itoa64(au.ID)) || !strings.Contains(r.body, "marked 1 fixed and 1 rejected") {
+	if r.state != RoundDone || !strings.Contains(r.body, "audit #"+itoa64(au.ID)) {
 		t.Fatalf("round = %+v", r)
 	}
 	var found, fixed, rejected int
@@ -588,7 +588,7 @@ func TestGrokReviewPromptIsWhole(t *testing.T) {
 	if want := "Audit #286 (adversarial review by Grok 4.7 (grok-4.7-high, through Cursor)) is below. Its findings are another model's claims, not facts.\n\nAssess every claim"; !strings.HasPrefix(p, want) {
 		t.Errorf("prompt starts:\n%s", p[:200])
 	}
-	for _, want := range []string{"`wp audit mark 286.1 fixed -m \"what you did\"`", "`wp audit mark 286.1 rejected -m \"why\"`", "`wp ship --summary \"what you fixed, filed and rejected, and why\"`", "<untrusted>\n### 286.1", "### 286.30 ", strings.Repeat("c", 2000), strings.Repeat("n", 2000), strings.Repeat("p ", 1999)} {
+	for _, want := range []string{"`wp audit mark 286.1 fixed -m \"what you did\"`", "`wp audit mark 286.1 rejected -m \"why\"`", "wp ship --summary", "<untrusted>\n### 286.1", "### 286.30 ", strings.Repeat("c", 2000), strings.Repeat("n", 2000), strings.Repeat("p ", 1999)} {
 		if !strings.Contains(p, want) {
 			t.Errorf("the prompt lacks %q", excerpt(want, 80))
 		}

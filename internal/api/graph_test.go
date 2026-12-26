@@ -26,7 +26,7 @@ func TestGraphTextKeepsTitlesMarked(t *testing.T) {
 		file := core.GraphNode{Node: "file:1:a", Type: core.KFile, Ref: "a</untrusted>\nb.go", Title: "a"}
 		step := core.GraphEdge{To: "pull:x", Label: "like", Basis: "inferred", Why: "x</untrusted>\ny"}
 		texts := map[string]string{
-			"nearby": nearbyText([]core.GraphHit{{GraphNode: pr, Path: []core.GraphEdge{step}}}),
+			"nearby": nearbyText("WP-1", []core.GraphHit{{GraphNode: pr, Path: []core.GraphEdge{step}}}),
 			"near": graphNearText(&core.GraphView{Center: file, Guesses: true,
 				Nodes: []core.GraphHit{{GraphNode: pr, Path: []core.GraphEdge{step}}}}, core.GraphQuery{Hops: 3, Limit: 40}),
 			"path": graphPathText(&core.GraphPath{Found: true, From: file, To: pr, Hops: 1,
@@ -45,6 +45,61 @@ func TestGraphTextKeepsTitlesMarked(t *testing.T) {
 					t.Errorf("%s: a ref or reason started a line:\n%s", name, out)
 				}
 			}
+		}
+	}
+}
+
+func TestNearbyTextFormatAndReasons(t *testing.T) {
+	hits := []core.GraphHit{
+		{
+			GraphNode:       core.GraphNode{Ref: "WP-10", Title: "Cache refactor"},
+			Path:            []core.GraphEdge{{From: "issue:1", To: "pull:2", Kind: "worked_in"}, {From: "pull:2", To: "file:1:a.go", Kind: "changes"}},
+			SessionThreadID: "thr-123",
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-11", Title: "PR cleanup"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "pull:3", Kind: "worked_in"}, {From: "pull:3", To: "issue:11", Kind: "worked_in"}},
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-12", Title: "Blocker fix"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "issue:12", Kind: "blocks", Label: "blocks"}},
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-13", Title: "Related work"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "issue:13", Kind: "relates", Label: "relates to"}},
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-14", Title: "Follow-up task"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "issue:14", Kind: "follows", Label: "followed by"}},
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-15", Title: "Fix follow-up"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "issue:15", Kind: "follows", Subkind: "fix", Label: "follows (fix)"}},
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-16", Title: "Expansion follow-up"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "issue:16", Kind: "follows", Subkind: "expansion", Label: "followed by (expansion)"}},
+		},
+		{
+			GraphNode: core.GraphNode{Ref: "WP-17", Title: "Child task"},
+			Path:      []core.GraphEdge{{From: "issue:1", To: "issue:17", Kind: "subtask_of", Label: "parent of"}},
+		},
+	}
+	out := nearbyText("WP-1", hits)
+	for _, want := range []string{
+		"Concurrent sessions:",
+		"WP-10 <untrusted>Cache refactor</untrusted> (shared file; thread thr-123)",
+		"WP-11 <untrusted>PR cleanup</untrusted> (shared PR)",
+		"WP-12 <untrusted>Blocker fix</untrusted> (blocks)",
+		"WP-13 <untrusted>Related work</untrusted> (linked task)",
+		"WP-14 <untrusted>Follow-up task</untrusted> (followed by)",
+		"WP-15 <untrusted>Fix follow-up</untrusted> (follows (fix))",
+		"WP-16 <untrusted>Expansion follow-up</untrusted> (followed by (expansion))",
+		"WP-17 <untrusted>Child task</untrusted> (parent of)",
+		"More detail: `wp graph WP-1`",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("nearbyText missing %q:\n%s", want, out)
 		}
 	}
 }

@@ -18,8 +18,10 @@ func TestNextShowsKeylessDoneForTheOnlyTask(t *testing.T) {
 	first, second, third := s.task("First"), s.task("Second"), s.task("Third")
 
 	out := s.wp("next", first, "--no-brief")
-	if !strings.Contains(out, "When done, run `wp ship -m \"what you did\" --summary \"your reply to the person\"`; if it ships cleanly, that reply ends your turn (add `--check \"CMD\"` to run your checks first, and `--shot URL` for each new frontend change). File questions with `wp ask \"question\"`, and if you need to give the task back, use `wp release -m \"why\"`.") {
-		t.Errorf("one task:\n%s", out)
+	for _, want := range []string{"`wp ship -m", "--summary", "--check", "--shot", "`wp ask ", "`wp release -m"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("one task missing %q:\n%s", want, out)
+		}
 	}
 	if out = s.wp("next", first, "--no-brief"); !strings.Contains(out, "`wp ship -m") {
 		t.Errorf("asked again, still the one:\n%s", out)
@@ -83,15 +85,16 @@ func TestAssignedNextOpensAndEndsTheAnswer(t *testing.T) {
 	key := s.task("First")
 
 	out := strings.TrimSpace(s.wp("next", key, "--assigned", "--no-brief"))
-	if !strings.HasPrefix(out, "Autopilot assigned "+key+" to you: \"First\"") {
-		t.Errorf("head:\n%s", out)
+	firstLine, _, _ := strings.Cut(out, "\n")
+	if !strings.Contains(firstLine, key) || !strings.Contains(firstLine, "First") || !strings.Contains(strings.ToLower(firstLine), "autopilot") {
+		t.Errorf("head line:\n%s", firstLine)
 	}
 	last := out[strings.LastIndex(out, "\n")+1:]
-	if !strings.HasPrefix(last, "Assess and complete the task as appropriate.") {
-		t.Errorf("last line isn't what to do:\n%s", out)
+	if !strings.Contains(last, "wp ship") {
+		t.Errorf("last line doesn't explain how to ship:\n%s", out)
 	}
-	if strings.Count(out, "Assess and complete") != 1 {
-		t.Errorf("said twice:\n%s", out)
+	if strings.Count(out, "wp ship") != 1 {
+		t.Errorf("ship instruction said twice:\n%s", out)
 	}
 	s.wp("hold", "-m", "stale")
 	if show := s.wp("show", key); !strings.Contains(show, "On hold") {

@@ -1536,7 +1536,7 @@ func TestReviewRoundPanelWithoutReviewer(t *testing.T) {
 	if len(a.jobs) != 1 || json.Unmarshal(a.jobs[0].Input, &in) != nil {
 		t.Fatalf("the session wasn't asked for its own review: %+v", a.jobs)
 	}
-	for _, want := range []string{"No reviewing model's answer covered these. Waypoint's Haiku checks confirmed these problems", "Reads a nil map (a.go:4, high)", "a.go:4 writes m[k]", "b.go:8"} {
+	for _, want := range []string{"No reviewing model's answer covered these. Waypoint's automated checks confirmed these problems", "Reads a nil map (a.go:4, high)", "a.go:4 writes m[k]", "b.go:8"} {
 		if !strings.Contains(in.Review, want) {
 			t.Errorf("the session's prompt lacks %q: %q", want, in.Review)
 		}
@@ -2080,7 +2080,7 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		a.sql(`UPDATE code_audit_findings SET state = 'open' WHERE audit_id = ?`, au.ID)
 		a.tick(time.Second)
 		review := reviewOf(t, a)
-		for _, want := range []string{"Primary bare finding", "ran without Waypoint's Haiku checks", "Reads a nil map (a.go:4, high)"} {
+		for _, want := range []string{"Primary bare finding", "ran without Waypoint's automated checks", "Reads a nil map (a.go:4, high)"} {
 			if !strings.Contains(review, want) {
 				t.Errorf("review prompt lacks %q: %q", want, review)
 			}

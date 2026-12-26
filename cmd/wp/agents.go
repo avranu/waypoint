@@ -21,7 +21,7 @@ delegated work that waits and why. Without --agent: the queue for you
 func cmdQueue(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	fs.Lookup("agent").Usage = "an `AGENT` identity (anthropic/claude-opus-5-5) or family (claude)"
+	fs.Lookup("agent").Usage = "an `AGENT` identity (anthropic/claude-opus) or family (claude)"
 	verbose := fs.Bool("verbose", false, "every task and the order rules, not only the first")
 	short(fs, "v", "verbose")
 	pos, err := c.parse(fs, args)
