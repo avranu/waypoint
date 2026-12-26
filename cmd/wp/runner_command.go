@@ -61,6 +61,10 @@ type agentJob struct {
 	// Target is the branch the work is going into, when it isn't the
 	// default one: a protected file the same as it there was merged in.
 	Target string `json:"target"`
+	// MergeTarget tells the runner to cleanly merge Target into the checkout
+	// before starting the agent (or after applying a held patch) when Target
+	// is ahead and merges without conflicts.
+	MergeTarget bool `json:"merge_target,omitempty"`
 	// Patch, for a job that runs no agent: changes to protected files held
 	// back from a round, applied to Branch and pushed once checked.
 	Patch string `json:"patch"`
