@@ -1623,14 +1623,9 @@ func (s *Service) fallbackStageToShipReviewFrom(ctx context.Context, actor *Acto
 		} else if cur.SessionID != nil && *cur.SessionID > 0 && s.stageBoundSessionLive(ctx, iss, *cur.SessionID, cur.UpdatedAt.UnixMilli(), now.UnixMilli()) {
 			liveSID = cur.SessionID
 		}
-		if liveSID != nil {
-			if ship.SessionID == nil || expectedState == stages.StateFailed {
-				ship.SessionID = liveSID
-			}
-		} else if expectedState == stages.StateFailed {
-			// Do not copy a dead/ended session onto the newly activated ship stage (WP-2679).
-			ship.SessionID = nil
-		}
+		// Overwrite any preset creator session on the pending/skipped ship stage
+		// with the current live session, or clear it when none is live (WP-2679).
+		ship.SessionID = liveSID
 		ship.StartedAt = &now
 		ship.FinishedAt = nil
 		nextShipStage = &ship
@@ -1697,10 +1692,13 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			if needsDiffAgent {
 				// Never bind a different-agent stage to the previous author's session (2525.5).
 				nxt.SessionID = nil
-			} else if nxt.SessionID == nil && cur.SessionID != nil && *cur.SessionID > 0 {
-				if expectedState == stages.StateReviewing || s.stageBoundSessionLive(ctx, iss, *cur.SessionID, cur.UpdatedAt.UnixMilli(), now.UnixMilli()) {
-					nxt.SessionID = cur.SessionID
-				}
+			} else if cur.SessionID != nil && *cur.SessionID > 0 &&
+				(expectedState == stages.StateReviewing || s.stageBoundSessionLive(ctx, iss, *cur.SessionID, cur.UpdatedAt.UnixMilli(), now.UnixMilli())) {
+				// Overwrite any preset creator session on the pending row with the
+				// live completing session (WP-2679).
+				nxt.SessionID = cur.SessionID
+			} else {
+				nxt.SessionID = nil
 			}
 			nxt.StartedAt = &now
 			nextStage = &nxt
@@ -2089,15 +2087,30 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 			return x
 		}
 	}
-	var fallbackID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
-		WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND last_seen_at > ?
-		ORDER BY last_seen_at DESC, id DESC LIMIT 1`,
-		iss.ID, SessionEnded, now-sessionEndedAfter.Milliseconds()).Scan(&fallbackID); err != nil || fallbackID == 0 {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s
+		WHERE s.issue_id = ? AND s.ended_at IS NULL AND s.state != ? AND s.last_seen_at > ?
+		ORDER BY s.last_seen_at DESC, s.id DESC LIMIT 10`,
+		iss.ID, SessionEnded, now-sessionEndedAfter.Milliseconds())
+	if err != nil {
 		return nil
 	}
-	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, fallbackID), now)
-	if err != nil || x == nil || x.EndedAt != nil || x.State == SessionEnded {
+	var cands []*AgentSession
+	for rows.Next() {
+		cand, serr := scanSession(rows, now)
+		if serr != nil || cand == nil || cand.EndedAt != nil || cand.State == SessionEnded {
+			continue
+		}
+		cands = append(cands, cand)
+	}
+	_ = rows.Close()
+	var x *AgentSession
+	for _, cand := range cands {
+		if cand.State == SessionWaiting || now-cand.LastSeenAt.UnixMilli() < sessionIdleAfter.Milliseconds() || s.sessionHoldsLiveClaim(ctx, iss, cand.ID, now) {
+			x = cand
+			break
+		}
+	}
+	if x == nil {
 		return nil
 	}
 	if stage.ID > 0 {
@@ -2660,17 +2673,31 @@ func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID
 		}
 	}
 	if state != SessionWaiting && now-seen >= sessionIdleAfter.Milliseconds() && !boundHoldsLiveClaim {
+		runLeaseEnd := int64(0)
+		if hasOpenRun {
+			runLeaseEnd = boundOpenRunStart.Int64 + ClaimLease.Milliseconds()
+			if iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() > runLeaseEnd {
+				held, herr := s.sessionHoldsIssueRun(ctx, iss.ID, iss.ClaimedBy, boundID)
+				if herr != nil {
+					return true
+				}
+				if held {
+					runLeaseEnd = iss.ClaimedUntil.UnixMilli()
+				}
+			}
+		}
 		// An unclaimed stage binding with no fresh activity past strandedIdle (4h)
 		// is stale regardless of whether the session ever opened an agent_run.
-		if (!hasOpenRun || now-boundOpenRunStart.Int64 >= ClaimLease.Milliseconds()) && now-seen >= strandedIdle.Milliseconds() {
+		if (!hasOpenRun || now >= runLeaseEnd) && now-seen >= strandedIdle.Milliseconds() {
 			return false
 		}
 		// Otherwise release after ClaimLease ONLY when boundID itself has a run
-		// for this stage binding that lapsed (open past ClaimLease, or ended at/after
-		// the stage's last update), never because of another session's expired claim
-		// or a historical run from before boundID took over the stage.
+		// for this stage binding that lapsed at/after stageUpdatedAt (matching
+		// expireRuns' ended_at = coalesce(claimed_until, started_at+ClaimLease)),
+		// never because of another session's expired claim or a pre-resubmission
+		// run from before boundID updated the stage.
 		if hasOpenRun {
-			if now-boundOpenRunStart.Int64 >= ClaimLease.Milliseconds() {
+			if now >= runLeaseEnd && runLeaseEnd >= stageUpdatedAt {
 				return false
 			}
 		} else {

@@ -2578,7 +2578,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			// (non-/clear; /clear migrates ownership via carryOverClear) (WP-2679).
 			if s.stages != nil {
 				if err := s.stages.UnbindSessionTx(ctx, t.Tx, 0, x.ID); err != nil {
-					s.log.WarnContext(ctx, "unbind structured stages at session end", "session", x.ID, "err", err)
+					return err
 				}
 			}
 		}

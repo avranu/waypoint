@@ -404,6 +404,10 @@ func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, 
 			if st.ReviewEnabled && maxR <= 0 {
 				maxR = DefaultMaxReviewRounds
 			}
+			var rowSess *int64
+			if i <= startIdx {
+				rowSess = sessionID
+			}
 			if _, err := t.ExecContext(ctx, `INSERT INTO structured_stage_runs
 				(project_id, issue_id, decision_id, repo, stage_index, stage_id, stage_name, state,
 				 fresh_session, blind, allow_red_tests, non_diff_review, from_workflow, stage_agent, review_enabled,
@@ -413,7 +417,7 @@ func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, 
 				projectID, issueID, decisionID, normRepo, i, st.ID, st.Name, state,
 				boolInt(st.FreshSession), boolInt(st.Blind), boolInt(st.AllowRedTests), boolInt(st.NonDiffReview), boolInt(st.FromWorkflow), st.StageAgent, boolInt(st.ReviewEnabled),
 				st.FirstReviewModel, st.FollowupReviewModel, st.DoneCondition, st.Instructions,
-				0, maxR, sessionID, strings.TrimSpace(branch), strings.TrimSpace(worktree), "[]", startedAt, finishedAt, now); err != nil {
+				0, maxR, rowSess, strings.TrimSpace(branch), strings.TrimSpace(worktree), "[]", startedAt, finishedAt, now); err != nil {
 				return err
 			}
 		}
@@ -812,7 +816,7 @@ func (s *Store) AdvanceStage(ctx context.Context, actor *kernel.Actor, doneStage
 			if curState == StateReviewing && nextSess != nil {
 				if doneSess == nil {
 					nextSess = nil
-				} else if doneStage.SessionID != nil && *nextSess == *doneStage.SessionID {
+				} else {
 					nextSess = doneSess
 				}
 			}
@@ -911,6 +915,10 @@ func (s *Store) preserveStageAuthorTx(ctx context.Context, t *kernel.Tx, issueID
 	if err != nil {
 		return err
 	}
+	return s.preserveStageAuthorRowsTx(ctx, t, rows, now)
+}
+
+func (s *Store) preserveStageAuthorRowsTx(ctx context.Context, t *kernel.Tx, rows *sql.Rows, now int64) error {
 	type revRow struct {
 		id      int64
 		round   int
@@ -1041,8 +1049,7 @@ func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, 
 		return nil
 	}
 	now := s.k.NowMS()
-	_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
-		WHERE issue_id = ? AND session_id IS NOT NULL AND state IN (?, ?, ?)
+	const lapsedLiveGuard = `
 		  AND (? = 0 OR session_id = ?)
 		  AND NOT EXISTS (
 			SELECT 1 FROM agent_sessions x
@@ -1053,7 +1060,20 @@ func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, 
 				OR (? > 0 AND x.last_seen_at > ?)
 				OR (? = 0 AND x.last_seen_at > ?)
 			  )
-		  )`,
+		  )`
+	rows, err := t.QueryContext(ctx, `SELECT id, review_round, session_id, reflexion_json FROM structured_stage_runs
+		WHERE issue_id = ? AND session_id IS NOT NULL AND state = ?`+lapsedLiveGuard,
+		issueID, StateFailed,
+		lapsedSessionID, lapsedSessionID,
+		waitingCutoff, lapsedSessionID, idleCutoff, lapsedSessionID, strandedCutoff)
+	if err != nil {
+		return err
+	}
+	if err := s.preserveStageAuthorRowsTx(ctx, t, rows, now); err != nil {
+		return err
+	}
+	_, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
+		WHERE issue_id = ? AND session_id IS NOT NULL AND state IN (?, ?, ?)`+lapsedLiveGuard,
 		now, issueID, StateWorking, StateRevising, StateFailed,
 		lapsedSessionID, lapsedSessionID,
 		waitingCutoff, lapsedSessionID, idleCutoff, lapsedSessionID, strandedCutoff)

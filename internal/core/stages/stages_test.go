@@ -1212,8 +1212,16 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 		t.Fatalf("RecordDecision: %v", err)
 	}
 	runs, _, err := st.InitStages(ctx, actor, projID, issueID, &decID, "acme/app", DefaultConfig().Stages, "feat/x", "/tmp/wt-x", &sessIdle, 0)
-	if err != nil || len(runs) == 0 {
-		t.Fatalf("InitStages: %v", err)
+	if err != nil || len(runs) < 2 {
+		t.Fatalf("InitStages: len=%d err=%v", len(runs), err)
+	}
+	if runs[0].SessionID == nil || *runs[0].SessionID != sessIdle {
+		t.Fatalf("InitStages must bind active stage 0 to %d, got %v", sessIdle, runs[0].SessionID)
+	}
+	for i := 1; i < len(runs); i++ {
+		if runs[i].SessionID != nil {
+			t.Fatalf("InitStages must leave pending stage %d unbound, got %v", i, *runs[i].SessionID)
+		}
 	}
 	if ok, err := st.FailStage(ctx, actor, runs[0], "max rounds", 1, 1, StateWorking); err != nil || !ok {
 		t.Fatalf("FailStage: ok=%v err=%v", ok, err)
@@ -1266,7 +1274,15 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got[0].SessionID == nil || *got[0].SessionID != sessIdle {
 		t.Fatalf("UnbindLapsedIssueTx(lapsedSessionID=0) must preserve session within strandedCutoff, got %v", got[0].SessionID)
 	}
-	// Passing matching lapsedSessionID once past idleCutoff clears it.
+	// Clear prior reflexion_json to simulate a pre-WP-2679 failed row without author_session,
+	// then verify UnbindLapsedIssueTx preserves sessIdle as ReflexionKindSessionOwner before clearing session_id.
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE structured_stage_runs SET reflexion_json = '[]' WHERE id = ?`, got[0].ID)
+		return err
+	}); err != nil {
+		t.Fatalf("clear reflexion_json: %v", err)
+	}
+	// Passing matching lapsedSessionID once past idleCutoff clears it and preserves author attribution.
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
 		return st.UnbindLapsedIssueTx(ctx, tx, issueID, sessIdle, now-1000, now+1000, now-1000)
 	}); err != nil {
@@ -1275,5 +1291,42 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	got, _ = st.ListStages(ctx, issueID)
 	if got[0].SessionID != nil {
 		t.Fatalf("UnbindLapsedIssueTx must clear lapsed idle session binding on StateFailed, got %v", *got[0].SessionID)
+	}
+	if lastAuthorSession(got[0].Reflexion) != sessIdle {
+		t.Fatalf("UnbindLapsedIssueTx must preserve StateFailed author session %d in reflexion, got %+v", sessIdle, got[0].Reflexion)
+	}
+
+	// 3. AdvanceStage from StateReviewing must replace a preset starter session_id on nextStage
+	// with the reviewing stage's current DB session_id (e.g. after takeover or /clear).
+	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for advance test"); err != nil {
+		t.Fatalf("AbortStages: %v", err)
+	}
+	dec2, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision 2: %v", err)
+	}
+	runs2, _, err := st.InitStages(ctx, actor, projID, issueID, &dec2, "acme/app", DefaultConfig().Stages, "feat/y", "/tmp/wt-y", &sessIdle, 0)
+	if err != nil || len(runs2) < 2 {
+		t.Fatalf("InitStages 2: len=%d err=%v", len(runs2), err)
+	}
+	rev := runs2[0]
+	rev.State = StateReviewing
+	rev.SessionID = &sessWaiting
+	if ok, err := st.UpdateStage(ctx, actor, rev, "reviewing", StateWorking); err != nil || !ok {
+		t.Fatalf("UpdateStage reviewing: ok=%v err=%v", ok, err)
+	}
+	// Pass a nextStage carrying stale starter sessIdle while doneStage in DB has sessWaiting.
+	nxt := runs2[1]
+	staleStarter := sessIdle
+	nxt.SessionID = &staleStarter
+	if ok, err := st.AdvanceStage(ctx, actor, rev, &nxt, StateReviewing); err != nil || !ok {
+		t.Fatalf("AdvanceStage: ok=%v err=%v", ok, err)
+	}
+	got2, err := st.ListStages(ctx, issueID)
+	if err != nil || got2[1].State != StateWorking || got2[1].SessionID == nil || *got2[1].SessionID != sessWaiting {
+		t.Fatalf("AdvanceStage must replace stale preset next session with reviewing DB session %d, got state=%q sess=%v err=%v",
+			sessWaiting, got2[1].State, got2[1].SessionID, err)
 	}
 }
