@@ -503,16 +503,26 @@ func (g *guard) accessSimple(c *guardCmd, name string, args []string, depth int)
 		return h
 	}
 	if harness.IsApplyPatch(name) {
-		patch := ""
+		var patches []string
 		switch {
 		case len(args) > 0:
-			patch = args[0]
+			patches = append(patches, args[0])
 		case !c.RedirIn && !c.PipeIn:
-			patch = c.Heredoc
+			if c.Heredoc != "" {
+				patches = append(patches, c.Heredoc)
+			}
+		default:
+			for _, ps := range g.pipeScripts {
+				if ps.text != "" {
+					patches = append(patches, ps.text)
+				}
+			}
 		}
-		for _, p := range harness.ExtractPatchPaths(patch) {
-			if g.namesPolicy(p) {
-				return accessTamper(name + " " + p)
+		for _, patch := range patches {
+			for _, p := range harness.ExtractPatchPaths(patch) {
+				if g.namesPolicy(p) {
+					return accessTamper(name + " " + p)
+				}
 			}
 		}
 	}
@@ -663,6 +673,17 @@ func (g *guard) accessNamed(name string, args []string, stdin bool, depth int) (
 		exps := g.expandPaths(name, false)
 		if len(exps) == 0 {
 			g.accessLost = true
+		}
+		// Multiple possible command names behave like conditional branches:
+		// a cd/pushd/popd in one branch must not overwrite the directory from
+		// another branch where the command was not a directory change.
+		if len(exps) > 1 {
+			dirBefore := g.saveDirState()
+			g.condDepth++
+			defer func() {
+				g.condDepth--
+				g.mergeCondDirState(dirBefore)
+			}()
 		}
 		for _, exp := range exps {
 			words := strings.Fields(exp)
@@ -868,6 +889,84 @@ var hookConfigSuffixes = []string{
 	"/opencode/plugins/waypoint.js",
 }
 
+var hookConfigDirSuffixes = []string{
+	"/.claude",
+	"/.cursor",
+	"/.codex",
+	"/.gemini",
+	"/.gemini/config",
+	"/opencode",
+	"/opencode/plugins",
+}
+
+func matchPolicyBase(pat, target string) bool {
+	if pat == target {
+		return true
+	}
+	if !strings.ContainsAny(pat, "*?[") {
+		return false
+	}
+	// Reject generic wildcards like "*" or "*.json" so benign relative globs
+	// after an unrelated dynamic `cd "$DIR"` are not blocked when no protected
+	// directory was visited; targeted globs (e.g. "settings.*", "[s]ettings.json")
+	// still match.
+	trimmed := strings.Trim(pat, "*?")
+	if trimmed == "" || strings.HasPrefix(trimmed, ".") {
+		return false
+	}
+	ok, _ := path.Match(pat, target)
+	return ok
+}
+
+func matchPathSuffixGlob(rooted, suf string) bool {
+	if !strings.ContainsAny(rooted, "*?[") {
+		return false
+	}
+	sufParts := strings.Split(strings.TrimPrefix(suf, "/"), "/")
+	rootParts := strings.Split(strings.TrimPrefix(rooted, "/"), "/")
+	if len(rootParts) < len(sufParts) {
+		return false
+	}
+	tail := rootParts[len(rootParts)-len(sufParts):]
+	for i := range sufParts {
+		if ok, _ := path.Match(tail[i], sufParts[i]); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
+	if rule, _ := protectedPathEnvVar(exp); rule != "" {
+		return true
+	}
+	slash := filepath.ToSlash(strings.TrimRight(exp, "/"))
+	if slash == "" {
+		return false
+	}
+	rooted := "/" + strings.TrimPrefix(slash, "/")
+	base := path.Base(slash)
+	if policy != "" && matchPolicyBase(base, toolAccessFile) {
+		return true
+	}
+	for _, hf := range hookFiles {
+		if matchPolicyBase(base, path.Base(hf)) {
+			return true
+		}
+	}
+	for _, suf := range hookConfigSuffixes {
+		if strings.HasSuffix(rooted, suf) || matchPathSuffixGlob(rooted, suf) {
+			return true
+		}
+	}
+	for _, suf := range hookConfigDirSuffixes {
+		if strings.HasSuffix(rooted, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 // namesPolicy: raw, a path as the shell or a tool has it, is this machine's
 // copy of the policy, the directory it is in, or a harness hook config file or
 // its hook directory (editing or removing hook settings would disable tool
@@ -882,31 +981,7 @@ func (g *guard) namesPolicy(raw string) bool {
 	}
 	hookFiles := harnessHookConfigFiles()
 	hookDirs := harnessHookConfigDirs(hookFiles, g.site.repo.root)
-	exps := g.expandPaths(raw, false)
-	if len(exps) == 0 {
-		exps = []string{raw}
-	}
-	for _, exp := range exps {
-		if h, ok := g.site.expandHomePrefix(exp); ok {
-			exp = h
-		}
-		if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) || g.lost && !path.IsAbs(exp) {
-			// Somewhere unknown: only the name, a protected env var, or a known
-			// harness hook config suffix can say.
-			if policy != "" && path.Base(exp) == toolAccessFile {
-				return true
-			}
-			if rule, _ := protectedPathEnvVar(exp); rule != "" {
-				return true
-			}
-			slash := filepath.ToSlash(exp)
-			for _, suf := range hookConfigSuffixes {
-				if strings.HasSuffix(slash, suf) {
-					return true
-				}
-			}
-			continue
-		}
+	matchesConcrete := func(exp string) bool {
 		for _, base := range g.candidateDirs() {
 			p := g.site.resolveLiteral(base, exp)
 			if policy != "" {
@@ -927,6 +1002,46 @@ func (g *guard) namesPolicy(raw string) bool {
 				if ok, _ := path.Match(p, hd); ok || p == hd {
 					return true
 				}
+			}
+		}
+		return false
+	}
+	exps := g.expandPaths(raw, false)
+	if len(exps) == 0 {
+		exps = []string{raw}
+	}
+	skipStripAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
+	for _, exp := range exps {
+		if h, ok := g.site.expandHomePrefix(exp); ok {
+			exp = h
+		}
+		dynamic := strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)
+		isAbs := filepath.IsAbs(exp)
+		if g.dirOverflow && !isAbs {
+			return true
+		}
+		if dynamic || (g.lost && !isAbs) {
+			if namesUnknownPolicyPath(exp, policy, hookFiles) {
+				return true
+			}
+			if dynamic {
+				continue
+			}
+		}
+		if matchesConcrete(exp) {
+			return true
+		}
+	}
+	if strings.Contains(raw, "$") || strings.Contains(raw, subPlaceholder) {
+		for _, stripped := range g.expandPaths(raw, true) {
+			if stripped == "" || strings.Contains(stripped, guardFetchMark) || (skipStripAbs && strings.HasPrefix(stripped, "/")) {
+				continue
+			}
+			if h, ok := g.site.expandHomePrefix(stripped); ok {
+				stripped = h
+			}
+			if matchesConcrete(stripped) {
+				return true
 			}
 		}
 	}

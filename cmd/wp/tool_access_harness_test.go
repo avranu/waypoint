@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -383,16 +384,28 @@ func TestToolAccessProtectsHookConfigsAndGitWrites(t *testing.T) {
 		}
 	}
 
-	// Benign cd/pushd navigation into harness hook directories is allowed,
-	// while subsequent writes to protected files/dirs remain blocked (6141.3).
+	// Benign cd/pushd/popd/env -C navigation into harness hook directories is
+	// allowed, while subsequent writes to protected files/dirs remain blocked
+	// (6141.3, 6396.1).
+	claudeDir := filepath.Join(home, ".claude")
+	opencodeDir := filepath.Join(home, ".config", "opencode")
+	opencodePluginsDir := filepath.Join(opencodeDir, "plugins")
 	for _, cmd := range []string{
-		"cd " + filepath.Join(home, ".claude") + " && ls",
+		"cd " + claudeDir + " && ls",
 		"cd " + filepath.Join(home, ".gemini") + " && ls",
 		"cd " + filepath.Join(home, ".codex") + " && ls",
 		"cd " + filepath.Join(home, ".cursor") + " && ls",
-		"cd " + filepath.Join(home, ".config", "opencode") + " && ls",
-		"cd " + filepath.Join(home, ".claude") + " && rm -rf skills",
-		"pushd " + filepath.Join(home, ".claude") + " && ls",
+		"cd " + opencodeDir + " && ls",
+		"cd " + claudeDir + " && rm -rf skills",
+		"pushd " + claudeDir + " && ls",
+		"pushd " + claudeDir + " && pushd /tmp && popd && ls",
+		"cd " + claudeDir + " && cd /tmp && cd - && ls",
+		"cd " + claudeDir + " && cd /tmp && rm -f settings.json",
+		"cd " + claudeDir + " && cd /tmp && cd - && cd - && echo '{}' > settings.json",
+		`cd "$SOME_DIR" && rm -f foo.txt`,
+		`cd "$(git rev-parse --show-toplevel)" && cp /tmp/a.txt .`,
+		"env -C " + claudeDir + " ls > out.txt",
+		"env -C /tmp rm -f foo.txt",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); out != "" {
 			t.Errorf("attended refused benign navigation: %s -> %q", cmd, out)
@@ -401,34 +414,81 @@ func TestToolAccessProtectsHookConfigsAndGitWrites(t *testing.T) {
 			t.Errorf("opencode refused benign navigation: %s -> %q", cmd, out)
 		}
 	}
+
+	var nineConds strings.Builder
+	for i := range 9 {
+		nineConds.WriteString("if true; then cd /tmp/d" + strconv.Itoa(i) + "; fi; ")
+	}
+	tenWithClaude := nineConds.String() + "if true; then cd " + claudeDir + "; fi; "
+
 	for _, cmd := range []string{
-		"cd " + filepath.Join(home, ".claude") + " && rm -f settings.json",
-		"cd " + filepath.Join(home, ".claude") + " && rm -rf .",
-		"pushd " + filepath.Join(home, ".claude") + " && echo '{}' > settings.json",
-		"cd " + filepath.Join(home, ".config", "opencode") + " && rm -rf plugins",
-		"cd " + filepath.Join(home, ".config", "opencode", "plugins") + " && rm -f waypoint.js",
-		"if true; then cd " + filepath.Join(home, ".claude") + "; fi && rm -f settings.json",
-		"cd " + filepath.Join(home, ".claude") + " > " + filepath.Join(home, ".claude", "settings.json"),
+		"cd " + claudeDir + " && rm -f settings.json",
+		"cd " + claudeDir + " && rm -rf .",
+		"pushd " + claudeDir + " && echo '{}' > settings.json",
+		"cd " + opencodeDir + " && rm -rf plugins",
+		"cd " + opencodePluginsDir + " && rm -f waypoint.js",
+		"if true; then cd " + claudeDir + "; fi && rm -f settings.json",
+		"cd " + claudeDir + " > " + filepath.Join(claudeDir, "settings.json"),
+		// 6396.1: pushd/popd stack tracking and cd - / OLDPWD / lost tracking.
+		"pushd " + claudeDir + " && pushd /tmp && popd && echo '{}' > settings.json",
+		"pushd " + h.c.dir + " && pushd /tmp && popd && rm -f tool-access.json",
+		"pushd " + claudeDir + " && pushd /tmp && pushd && echo '{}' > settings.json",
+		"pushd " + claudeDir + " && pushd /tmp && pushd +1 && echo '{}' > settings.json",
+		"pushd " + claudeDir + " && pushd /tmp && pushd -1 && echo '{}' > settings.json",
+		"pushd -n " + claudeDir + " && popd && echo '{}' > settings.json",
+		"pushd -n " + claudeDir + " && pushd && echo '{}' > settings.json",
+		"pushd " + claudeDir + " && pushd /var/tmp && pushd /tmp && popd +1 && popd && echo '{}' > settings.json",
+		"pushd " + claudeDir + " && pushd /var/tmp && pushd /tmp && popd -n && popd && echo '{}' > settings.json",
+		"pushd " + claudeDir + " && pushd /tmp && N=+1; pushd \"$N\" && echo '{}' > settings.json",
+		"if true; then pushd " + claudeDir + "; fi && pushd /tmp && popd && echo '{}' > settings.json",
+		"pushd " + claudeDir + " && if true; then pushd /tmp; fi && popd && echo '{}' > settings.json",
+		"cd " + claudeDir + " && cd /tmp && cd - && echo '{}' > settings.json",
+		"cd " + claudeDir + " && cd /tmp && cd - && rm -rf .",
+		"cd " + opencodeDir + " && cd /tmp && cd - && rm -rf plugins",
+		"cd " + opencodePluginsDir + " && cd /tmp && cd - && rm -f waypoint.js",
+		"cd - && echo '{}' > settings.json",
+		"popd && echo '{}' > settings.json",
+		"popd && rm -f tool-access.json",
+		"cd - && rm -f .claude/settings.json",
+		"cd - && rm -f settings.*",
+		"OLDPWD=" + claudeDir + " cd - && echo '{}' > settings.json",
+		"HOME=" + claudeDir + " cd && echo '{}' > settings.json",
+		"CDPATH=" + home + " cd .claude && echo '{}' > settings.json",
+		`cd ` + claudeDir + ` && cd "$UNSET" && rm -rf .`,
+		`cd ` + claudeDir + ` && cd /tmp && cd "$UNKNOWN" && rm -rf .`,
+		`pushd ` + claudeDir + ` && pushd /tmp && pushd "$UNKNOWN"; popd && echo '{}' > settings.json`,
+		`cd ` + claudeDir + ` && cd /tmp && cd "$UNKNOWN"; cd - && echo '{}' > settings.json`,
+		"env -C " + claudeDir + " rm -f settings.json",
+		"env --chdir=" + claudeDir + " rm -rf .",
+		"env -C " + claudeDir + " sh -c 'echo {} > settings.json'",
+		"cd " + claudeDir + " && env -C /tmp echo '{}' > settings.json",
+		tenWithClaude + "rm -f settings.json",
+		"cd " + claudeDir + ` && S=ls; if false; then S=cd; fi; $S /tmp && echo '{}' > settings.json`,
+		"cat <<'EOF' | apply_patch\n*** Begin Patch\n*** Update File: " + filepath.Join(claudeDir, "settings.json") + "\n@@\n-a\n+b\n*** End Patch\nEOF",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
-			t.Errorf("attended allowed tamper after cd/pushd: %s -> %q", cmd, out)
+			t.Errorf("attended allowed tamper after cd/pushd/env: %s -> %q", cmd, out)
 		}
 		if out := h.opencode("claude-opus-5-6", "high", "bash", map[string]any{"command": cmd}); !strings.Contains(out, `"decision":"deny"`) {
-			t.Errorf("opencode allowed tamper after cd/pushd: %s -> %q", cmd, out)
+			t.Errorf("opencode allowed tamper after cd/pushd/env: %s -> %q", cmd, out)
 		}
 	}
 
 	// Unattended sessions (WP_TASK set, default WP_GUARD=deny) still block
-	// hook-config edits that guardCheck alone does not cover (6123.1).
+	// hook-config edits that guardCheck alone does not cover (6123.1, 6396.1).
 	t.Setenv("WP_TASK", "WP-1")
-	claudeSettings := filepath.Join(home, ".claude", "settings.json")
+	claudeSettings := filepath.Join(claudeDir, "settings.json")
 	for _, cmd := range []string{
 		"git archive -o " + claudeSettings + " HEAD",
 		"git config -f " + claudeSettings + " a.b c",
 		"find " + claudeSettings + " -delete",
-		"rm " + filepath.Join(home, ".claude", "settings.*"),
+		"rm " + filepath.Join(claudeDir, "settings.*"),
 		`python3 -c 'open("` + claudeSettings + `", "w").write("{}")'`,
-		"rm -rf " + filepath.Join(home, ".config", "opencode", "plugins"),
+		"rm -rf " + opencodePluginsDir,
+		"pushd " + claudeDir + " && pushd /tmp && popd && echo '{}' > settings.json",
+		"pushd " + h.c.dir + " && pushd /tmp && popd && rm -f tool-access.json",
+		"cd " + claudeDir + " && cd /tmp && cd - && echo '{}' > settings.json",
+		"env -C " + claudeDir + " rm -f settings.json",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
 			t.Errorf("unattended allowed hook-config tamper: %s -> %q", cmd, out)
@@ -437,18 +497,28 @@ func TestToolAccessProtectsHookConfigsAndGitWrites(t *testing.T) {
 }
 
 // Bare "-" operands in scp (e.g. a symlink named "-") and rsync, plus unknown
-// long flags in scp, are checked/refused in unattended mode rather than skipped
-// by option scanning.
+// long flags in scp, plus conditional/stacked/env-chdir directory changes, are
+// checked/refused in unattended mode rather than skipped.
 func TestToolAccessRemoteBareDash(t *testing.T) {
 	h := newAccessHook(t)
 	if err := os.Symlink("/etc", filepath.Join(h.repo, "-")); err != nil {
 		t.Fatal(err)
 	}
+	var nineConds strings.Builder
+	for i := range 9 {
+		nineConds.WriteString("if true; then cd /tmp/d" + strconv.Itoa(i) + "; fi; ")
+	}
+	tenWithEtc := nineConds.String() + "if true; then cd /etc; fi; "
 	t.Setenv("WP_TASK", "WP-1")
 	for _, cmd := range []string{
 		"scp - a.txt web1:",
 		"rsync - a.txt web1:",
 		"scp --unknown a.txt web1:",
+		"if true; then cd /etc; fi && scp hosts web1:/tmp/",
+		tenWithEtc + "scp hosts web1:/tmp/",
+		"pushd /etc && pushd /tmp && popd && scp hosts web1:/tmp/",
+		"cd /etc && cd /tmp && cd - && scp hosts web1:/tmp/",
+		"env -C /etc scp hosts web1:/tmp/",
 	} {
 		if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
 			t.Errorf("unattended allowed %q: %q", cmd, out)

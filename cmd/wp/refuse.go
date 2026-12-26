@@ -126,7 +126,7 @@ func hookForgeWords(c *guardCmd) []string {
 	g := &guard{}
 	words := c.Words
 	for range 4 {
-		rest, _, _, _, _, h := g.unwrap(words, nil)
+		rest, _, _, _, _, _, h := g.unwrap(words, nil)
 		if h != nil {
 			// The guard refuses what it can't read; here fall back to the
 			// words past their assignments so the checks below still run.

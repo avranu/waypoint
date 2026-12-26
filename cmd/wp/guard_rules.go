@@ -45,18 +45,30 @@ func hit(rule, reason string, words ...string) *guardHit {
 	return &guardHit{rule: rule, reason: reason, what: strings.Join(words, " ")}
 }
 
-// guard is one call's check. dir follows `cd` through the command; lost is
-// set once a `cd` goes where the guard can't tell ($DIR, -).
+// guardDirState holds the shell's working-directory tracking state (current
+// directory, conditional alternate directories, OLDPWD candidates, and the
+// pushd/popd directory stack below the current directory).
+type guardDirState struct {
+	dir         string
+	altDirs     []string   // alternate possible working dirs after conditional compound groups
+	dirOverflow bool       // conditional cd branches exceeded maxGuardAltDirs; relative paths fail closed
+	lost        bool       // current working directory could not be determined
+	oldDirs     []string   // candidate OLDPWD values for `cd -`
+	oldKnown    bool       // true when oldDirs is complete (false for inherited/unknown OLDPWD)
+	dirStack    [][]string // directory stack entries below cwd (DIRSTACK[1:]); each slot holds candidate dirs
+	stackLost   bool       // directory stack has unknown entries or divergent conditional depth
+}
+
+// guard is one call's check. dir follows `cd`/`pushd`/`popd` through the
+// command; lost is set once a directory change goes where the guard can't tell
+// ($DIR, unknown OLDPWD/DIRSTACK).
 type guard struct {
-	site          guardSite
-	dir           string
-	altDirs       []string // alternate possible working dirs after conditional compound groups
-	dirOverflow   bool     // conditional cd branches exceeded maxGuardAltDirs; relative paths fail closed
-	condDepth     int      // nesting depth inside conditional compound groups (if/case/while/for)
+	site guardSite
+	guardDirState
+	condDepth     int // nesting depth inside conditional compound groups (if/case/while/for)
 	server        string
 	origin        func() string
 	orig          *string
-	lost          bool
 	installedDirs map[string]bool
 	inherit       bool
 	contained     bool
@@ -91,7 +103,125 @@ type guard struct {
 	typed      map[*guardCmd]bool
 }
 
-const maxGuardAltDirs = 8
+const (
+	maxGuardAltDirs  = 8
+	maxGuardDirStack = 16
+)
+
+func cloneDirStack(src [][]string) [][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([][]string, len(src))
+	for i, slot := range src {
+		if len(slot) > 0 {
+			dst[i] = append([]string(nil), slot...)
+		}
+	}
+	return dst
+}
+
+func (g *guard) saveDirState() guardDirState {
+	return guardDirState{
+		dir:         g.dir,
+		altDirs:     append([]string(nil), g.altDirs...),
+		dirOverflow: g.dirOverflow,
+		lost:        g.lost,
+		oldDirs:     append([]string(nil), g.oldDirs...),
+		oldKnown:    g.oldKnown,
+		dirStack:    cloneDirStack(g.dirStack),
+		stackLost:   g.stackLost,
+	}
+}
+
+func (g *guard) restoreDirState(s guardDirState) {
+	g.guardDirState = guardDirState{
+		dir:         s.dir,
+		altDirs:     append([]string(nil), s.altDirs...),
+		dirOverflow: s.dirOverflow,
+		lost:        s.lost,
+		oldDirs:     append([]string(nil), s.oldDirs...),
+		oldKnown:    s.oldKnown,
+		dirStack:    cloneDirStack(s.dirStack),
+		stackLost:   s.stackLost,
+	}
+}
+
+// mergeCondDirState merges the directory state reached inside a conditional
+// branch back into the pre-branch state before: every reachable cwd, OLDPWD,
+// and stack directory stays represented monotonically.
+func (g *guard) mergeCondDirState(before guardDirState) {
+	innerDirs := g.candidateDirs()
+	innerLost, innerOverflow := g.lost, g.dirOverflow
+	innerOldDirs, innerOldKnown := g.oldDirs, g.oldKnown
+	innerStack, innerStackLost := g.dirStack, g.stackLost
+
+	g.dir = before.dir
+	g.altDirs = append([]string(nil), before.altDirs...)
+	var over bool
+	g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, innerDirs...)
+	g.lost = before.lost || innerLost
+	g.dirOverflow = before.dirOverflow || innerOverflow || over
+
+	var oldOver bool
+	g.oldDirs, oldOver = appendUniqueDirs(append([]string(nil), before.oldDirs...), "", innerOldDirs...)
+	g.oldKnown = before.oldKnown && innerOldKnown && !oldOver
+
+	if !before.stackLost && !innerStackLost && len(before.dirStack) == len(innerStack) {
+		merged := make([][]string, len(before.dirStack))
+		stackLost := false
+		for i := range before.dirStack {
+			if len(before.dirStack[i]) == 0 || len(innerStack[i]) == 0 {
+				stackLost = true
+			}
+			var slotOver bool
+			slot, slotOver := appendUniqueDirs(append([]string(nil), before.dirStack[i]...), "", innerStack[i]...)
+			if slotOver {
+				stackLost = true
+			}
+			merged[i] = slot
+		}
+		g.dirStack = merged
+		g.stackLost = stackLost
+		return
+	}
+	// Stack heights diverged across conditional branches: mark stackLost and
+	// preserve every known directory from both stacks so any later popd/pushd
+	// still keeps them in candidateDirs().
+	var combined []string
+	for _, slot := range before.dirStack {
+		combined, _ = appendUniqueDirs(combined, "", slot...)
+	}
+	for _, slot := range innerStack {
+		combined, _ = appendUniqueDirs(combined, "", slot...)
+	}
+	if len(combined) > 0 {
+		g.dirStack = [][]string{combined}
+	} else {
+		g.dirStack = nil
+	}
+	g.stackLost = true
+}
+
+// foldKnownDirsOnLost marks the current working directory lost while folding
+// any known OLDPWD and directory-stack candidates into altDirs so previously
+// visited protected directories are never forgotten when tracking loses sync.
+func (g *guard) foldKnownDirsOnLost(includeStack bool) {
+	g.lost = true
+	var over bool
+	g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, g.oldDirs...)
+	if over {
+		g.dirOverflow = true
+	}
+	if includeStack {
+		for _, slot := range g.dirStack {
+			g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, slot...)
+			if over {
+				g.dirOverflow = true
+			}
+		}
+	}
+}
 
 // appendUniqueDirs appends distinct non-empty directories != exclude up to
 // maxGuardAltDirs. It reports overflow=true if any candidate had to be dropped
@@ -453,10 +583,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		group         *guardGroup
 		isolated      bool
 		conditional   bool
-		dir           string
-		lost          bool
-		altDirs       []string
-		dirOverflow   bool
+		dirState      guardDirState
 		installedDirs map[string]bool
 		vars          map[string][]string
 		inFetched     bool
@@ -493,7 +620,8 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				// cannot mutate the outer shell's dir or variables. A normal
 				// `( ... )` subshell's lockfile install still changes the
 				// filesystem, so installedDirs carries out for it (WP-2689).
-				g.dir, g.lost, g.altDirs, g.dirOverflow, g.vars = f.dir, f.lost, f.altDirs, f.dirOverflow, f.vars
+				g.restoreDirState(f.dirState)
+				g.vars = f.vars
 				if f.group.Subshell && !f.group.Detached && !f.group.Func {
 					g.installedDirs = mergeDirSet(f.installedDirs, g.installedDirs)
 				} else {
@@ -506,13 +634,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				// (setting dirOverflow if capped) and preserving lost state,
 				// union vars so neither path hides the other, and do not
 				// trust conditional installs.
-				innerDirs := g.candidateDirs()
-				innerLost, innerOverflow := g.lost, g.dirOverflow
-				g.dir, g.altDirs = f.dir, f.altDirs
-				var over bool
-				g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, innerDirs...)
-				g.lost = f.lost || innerLost
-				g.dirOverflow = f.dirOverflow || innerOverflow || over
+				g.mergeCondDirState(f.dirState)
 				g.vars = mergeVars(f.vars, g.vars)
 				g.installedDirs = f.installedDirs
 			}
@@ -662,9 +784,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				inScripts:   grpInScripts,
 			}
 			if frame.isolated || frame.conditional {
-				frame.dir, frame.lost = g.dir, g.lost
-				frame.altDirs = append([]string(nil), g.altDirs...)
-				frame.dirOverflow = g.dirOverflow
+				frame.dirState = g.saveDirState()
 				frame.installedDirs = cloneDirSet(g.installedDirs)
 				frame.vars = cloneVars(g.vars)
 			}
@@ -815,9 +935,8 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 			g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 			continue
 		}
-		dirBefore, lostBefore, dirOverflowBefore := g.dir, g.lost, g.dirOverflow
-		altDirsBefore := append([]string(nil), g.altDirs...)
-		rest, restOpen, assigns, extraScripts, inChild, h := g.unwrap(c.Words, c.Open)
+		dirBefore := g.saveDirState()
+		rest, restOpen, assigns, extraScripts, envChdirs, inChild, h := g.unwrap(c.Words, c.Open)
 		if h != nil {
 			g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 			return h, scriptOutput{}
@@ -842,13 +961,40 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 				}
 			}
 		}
+		// POSIX shells open a command's own redirections in the outer shell's
+		// working directory before any `env -C DIR` child wrapper changes
+		// directory for the wrapped program. Check redirections in dirBefore,
+		// then apply env -C targets for the wrapped command's arguments/body.
+		cForSimple := c
+		if len(envChdirs) > 0 {
+			if len(c.Redirs) > 0 {
+				if g.access != nil {
+					for _, r := range c.Redirs {
+						if g.namesPolicy(r) {
+							g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+							return accessTamper("> " + r), scriptOutput{}
+						}
+					}
+				} else if h := g.checkWriteTargets(directTargets(c.Redirs)); h != nil {
+					g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
+					return h, scriptOutput{}
+				}
+				cNoRedirs := *c
+				cNoRedirs.Redirs = nil
+				cForSimple = &cNoRedirs
+			}
+			for _, d := range envChdirs {
+				g.chdirLiteral(d)
+			}
+		}
 		// In bash, a command's own redirects and arguments expand with the
 		// outer shell's variables before per-command prefix assignments take
 		// effect in the child environment (e.g. D=/etc; D=/tmp cp a $D/hosts
 		// expands $D to /etc, while D=/etc bash -c 'echo x > $D/hosts' sees
 		// D=/etc inside the child shell).
 		if len(assigns) > 0 {
-			if h := g.writes(c, name, args); h != nil {
+			if h := g.writes(cForSimple, name, args); h != nil {
+				g.restoreDirState(dirBefore)
 				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 				return h, scriptOutput{}
 			}
@@ -873,6 +1019,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		}
 		if scopedAssigns {
 			if h = g.keep(g.gitConfigEnvHit()); h != nil {
+				g.restoreDirState(dirBefore)
 				g.vars = savedVars
 				g.argVars, g.hasArgVars = prevArgVars, prevHasArgVars
 				g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
@@ -903,7 +1050,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		}
 		if h == nil {
 			var out scriptOutput
-			h, out, ranBody = g.simple(c, name, args, depth)
+			h, out, ranBody = g.simple(cForSimple, name, args, depth)
 			simpleOut.merge(out)
 		}
 		g.pipeFetch = prevPipeFetch
@@ -912,7 +1059,7 @@ func (g *guard) scriptOut(cmds []*guardCmd, depth int, inFetch bool, inFinds []i
 		g.open = prev
 		g.subFinds, g.subFetched = prevSubFinds, prevSubFetched
 		if inChild || inSubshell {
-			g.dir, g.lost, g.altDirs, g.dirOverflow = dirBefore, lostBefore, altDirsBefore, dirOverflowBefore
+			g.restoreDirState(dirBefore)
 		}
 		if scopedAssigns {
 			if !evalScoped || inChild || inSubshell {
@@ -1068,14 +1215,14 @@ func (g *guard) childOut(cmds []*guardCmd, depth int) (*guardHit, scriptOutput) 
 }
 
 func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int, inScripts []stdinScript) (*guardHit, scriptOutput) {
-	dir, lost, dirOverflow, condDepth := g.dir, g.lost, g.dirOverflow, g.condDepth
-	altDirs := append([]string(nil), g.altDirs...)
+	dirState := g.saveDirState()
+	condDepth := g.condDepth
 	installedDirs := cloneDirSet(g.installedDirs)
 	inherit, pipeFetch := g.inherit, g.pipeFetch
 	pipeFinds, pipeScripts, subFinds, subFetched := g.pipeFinds, g.pipeScripts, g.subFinds, g.subFetched
 	savedVars := cloneVars(g.vars)
 	argVars, hasArgVars := g.argVars, g.hasArgVars
-	g.altDirs = append([]string(nil), g.altDirs...)
+	g.restoreDirState(dirState)
 	g.condDepth = 0
 	g.installedDirs = cloneDirSet(g.installedDirs)
 	g.inherit = true
@@ -1086,7 +1233,8 @@ func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int
 	g.subFetched = false
 	g.argVars, g.hasArgVars = nil, false
 	defer func() {
-		g.dir, g.lost, g.altDirs, g.dirOverflow, g.condDepth = dir, lost, altDirs, dirOverflow, condDepth
+		g.restoreDirState(dirState)
+		g.condDepth = condDepth
 		g.installedDirs, g.inherit, g.pipeFetch = installedDirs, inherit, pipeFetch
 		g.pipeFinds, g.pipeScripts, g.subFinds, g.subFetched = pipeFinds, pipeScripts, subFinds, subFetched
 		g.vars = savedVars
@@ -1098,16 +1246,6 @@ func (g *guard) childIn(cmds []*guardCmd, depth int, inFetch bool, inFinds []int
 func (g *guard) expandPaths(raw string, stripUnknown bool) []string {
 	exps, _ := expandShellVars(raw, g.site.home, g.vars, stripUnknown, &g.expandSteps)
 	return exps
-}
-
-func (g *guard) resolveAll(dir, raw string) []string {
-	var out []string
-	for _, exp := range g.expandPaths(raw, false) {
-		if p := g.site.resolve(dir, exp); p != "" && !slices.Contains(out, p) {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 func allShellAssigns(words []string) bool {
@@ -1595,25 +1733,27 @@ func openAt(open []bool, i int) bool {
 // unwrap strips assignments and wrappers off a command's words and returns
 // the command proper, aligned shell-expansion marks, stripped assignments,
 // any side shell scripts a wrapper runs before the wrapped command (such as
-// wp bench --setup), and whether an external child-process wrapper was stripped.
-func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string, []string, bool, *guardHit) {
+// wp bench --setup), any `env -C` / `--chdir` directory changes in order, and
+// whether an external child-process wrapper was stripped.
+func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string, []string, []string, bool, *guardHit) {
 	if len(open) != len(words) {
 		open = nil
 	}
 	var assigns []string
 	var scripts []string
+	var chdirs []string
 	inChild := false
 	for range 16 {
 		for len(words) > 0 && isAssignment(words[0]) {
 			if h := g.keep(g.assignHit(words[0])); h != nil {
-				return nil, nil, nil, nil, false, h
+				return nil, nil, nil, nil, nil, false, h
 			}
 			assigns = append(assigns, words[0])
 			words = words[1:]
 			open = sliceOpen(open, 1)
 		}
 		if len(words) == 0 {
-			return nil, nil, assigns, scripts, inChild, nil
+			return nil, nil, assigns, scripts, chdirs, inChild, nil
 		}
 		args := words[1:]
 		argsOpen := sliceOpen(open, 1)
@@ -1627,7 +1767,7 @@ func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string,
 			words, open = dropFlagsOpen(args, argsOpen, "-a")
 		case "command":
 			if sc := scanArgs(args, ""); sc.flags["-v"] || sc.flags["-V"] {
-				return nil, nil, assigns, scripts, inChild, nil
+				return nil, nil, assigns, scripts, chdirs, inChild, nil
 			}
 			words, open = dropFlagsOpen(args, argsOpen)
 		case "nice":
@@ -1651,7 +1791,7 @@ func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string,
 			var h *guardHit
 			words, open, _, h = unwrapXargs(args, argsOpen)
 			if h != nil {
-				return nil, nil, nil, nil, false, g.keep(h)
+				return nil, nil, nil, nil, nil, false, g.keep(h)
 			}
 		case "flock":
 			inChild = true
@@ -1664,28 +1804,29 @@ func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string,
 			words, open = unwrapTaskset(args, argsOpen)
 		case "env":
 			inChild = true
-			rest, restOpen, envAssigns, h := g.unwrapEnv(args, argsOpen)
+			rest, restOpen, envAssigns, envChdirs, h := g.unwrapEnv(args, argsOpen)
 			if h != nil {
-				return nil, nil, nil, nil, false, h
+				return nil, nil, nil, nil, nil, false, h
 			}
 			assigns = append(assigns, envAssigns...)
+			chdirs = append(chdirs, envChdirs...)
 			words, open = rest, restOpen
 		case "wp":
 			rest, restOpen, extra, ok := unwrapWP(args, argsOpen)
 			if !ok {
-				return words, open, assigns, scripts, inChild, nil
+				return words, open, assigns, scripts, chdirs, inChild, nil
 			}
 			inChild = true
 			scripts = append(scripts, extra...)
 			words, open = rest, restOpen
 		default:
-			return words, open, assigns, scripts, inChild, nil
+			return words, open, assigns, scripts, chdirs, inChild, nil
 		}
 	}
 	if len(words) == 0 {
-		return nil, nil, assigns, scripts, inChild, nil
+		return nil, nil, assigns, scripts, chdirs, inChild, nil
 	}
-	return nil, nil, nil, nil, false, hit(ruleGuard, "too many command wrappers for the guard to read", words[0])
+	return nil, nil, nil, nil, nil, false, hit(ruleGuard, "too many command wrappers for the guard to read", words[0])
 }
 
 var (
@@ -2064,13 +2205,16 @@ func resolveEnvLongOpt(name string) (string, bool) {
 }
 
 // unwrapEnv reads env's options and assignments; env -i, env -, and env -u of
-// a marker are refused, and -S / --split-string payloads are split and
-// inspected while preserving shell-expansion marks (WP-2177).
-func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []string, *guardHit) {
+// a marker are refused, -C/--chdir targets are collected in order for the
+// caller to apply after checking outer redirections, and -S / --split-string
+// payloads are split and inspected while preserving shell-expansion marks
+// (WP-2177).
+func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []string, []string, *guardHit) {
 	if len(open) != len(args) {
 		open = nil
 	}
 	var assigns []string
+	var chdirs []string
 	endOpts := false
 	seenAssign := false
 	splits := 0
@@ -2111,12 +2255,12 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 					i++
 					continue
 				}
-				return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
+				return nil, nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
 			case strings.HasPrefix(w, "--"):
 				optName, optVal, hasVal := strings.Cut(strings.TrimPrefix(w, "--"), "=")
 				canon, ok := resolveEnvLongOpt(optName)
 				if !ok {
-					return nil, nil, nil, hit(ruleGuard, "running env with an option the guard can't read", "env", w)
+					return nil, nil, nil, nil, hit(ruleGuard, "running env with an option the guard can't read", "env", w)
 				}
 				switch canon {
 				case "ignore-environment":
@@ -2124,7 +2268,7 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 						i++
 						continue
 					}
-					return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
+					return nil, nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
 				case "unset":
 					var name string
 					if hasVal {
@@ -2137,18 +2281,21 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 						i += 2
 					}
 					if g.access == nil && guardMarkers[name] {
-						return nil, nil, nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", name)
+						return nil, nil, nil, nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", name)
 					}
 					continue
 				case "chdir":
-					// env -C moves the command's directory; mark lost so relative
-					// apply_patch paths fail closed instead of resolving under the old dir.
-					g.lost = true
+					var dir string
 					if hasVal {
+						dir = optVal
 						i++
 					} else {
+						if i+1 < len(args) {
+							dir = args[i+1]
+						}
 						i += 2
 					}
+					chdirs = append(chdirs, dir)
 					continue
 				case "argv0":
 					if hasVal {
@@ -2166,14 +2313,14 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 						payloadOpen = openAt(open, i)
 					} else {
 						if i+1 >= len(args) {
-							return nil, nil, assigns, nil
+							return nil, nil, assigns, chdirs, nil
 						}
 						payload = args[i+1]
 						payloadOpen = openAt(open, i+1)
 						next = i + 2
 					}
 					if h := splice(payload, payloadOpen, next); h != nil {
-						return nil, nil, nil, h
+						return nil, nil, nil, nil, h
 					}
 					i = 0
 					continue
@@ -2191,7 +2338,7 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 						if g.access != nil {
 							continue
 						}
-						return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
+						return nil, nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
 					case '0', 'v':
 						continue
 					case 'u':
@@ -2203,14 +2350,18 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 							}
 						}
 						if g.access == nil && guardMarkers[name] {
-							return nil, nil, nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", name)
+							return nil, nil, nil, nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", name)
 						}
 						j = len(w)
 					case 'C':
-						g.lost = true
-						if j+1 == len(w) && next < len(args) {
-							next++
+						dir := w[j+1:]
+						if dir == "" {
+							if next < len(args) {
+								dir = args[next]
+								next++
+							}
 						}
+						chdirs = append(chdirs, dir)
 						j = len(w)
 					case 'a':
 						if j+1 == len(w) && next < len(args) {
@@ -2222,20 +2373,20 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 						payloadOpen := openAt(open, i)
 						if payload == "" {
 							if next >= len(args) {
-								return nil, nil, assigns, nil
+								return nil, nil, assigns, chdirs, nil
 							}
 							payload = args[next]
 							payloadOpen = openAt(open, next)
 							next++
 						}
 						if h := splice(payload, payloadOpen, next); h != nil {
-							return nil, nil, nil, h
+							return nil, nil, nil, nil, h
 						}
 						i = 0
 						respliced = true
 						j = len(w)
 					default:
-						return nil, nil, nil, hit(ruleGuard, "running env with an option the guard can't read", "env", w)
+						return nil, nil, nil, nil, hit(ruleGuard, "running env with an option the guard can't read", "env", w)
 					}
 				}
 				if !respliced {
@@ -2250,14 +2401,14 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 				i++
 				continue
 			}
-			return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
+			return nil, nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
 		}
 		// GNU env treats any operand containing '=' as an environment assignment
 		// (even non-POSIX names like a.b=1 or 1=1) and stops option parsing at
 		// the first non-option operand.
 		if strings.Contains(w, "=") {
 			if h := g.keep(g.assignHit(w)); h != nil {
-				return nil, nil, nil, h
+				return nil, nil, nil, nil, h
 			}
 			assigns = append(assigns, w)
 			seenAssign = true
@@ -2265,9 +2416,9 @@ func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []strin
 			i++
 			continue
 		}
-		return args[i:], sliceOpen(open, i), assigns, nil
+		return args[i:], sliceOpen(open, i), assigns, chdirs, nil
 	}
-	return nil, nil, assigns, nil
+	return nil, nil, assigns, chdirs, nil
 }
 
 // splitEnvString splits a GNU env -S / --split-string argument into tokens.
@@ -2567,16 +2718,13 @@ func (g *guard) evaluatedCmd(c *guardCmd, rest []string, depth int, inSubshell, 
 	// Only one of several values runs, so treat them as branches: every
 	// directory reached stays possible and their installs aren't trusted.
 	if len(values) > 1 {
-		dir, lost, altDirs := g.dir, g.lost, append([]string(nil), g.altDirs...)
+		dirBefore := g.saveDirState()
 		installedDirs := cloneDirSet(g.installedDirs)
 		g.condDepth++
 		defer func() {
 			g.condDepth--
-			reached := g.candidateDirs()
-			var over bool
-			g.dir, g.lost, g.installedDirs = dir, lost || g.lost, installedDirs
-			g.altDirs, over = appendUniqueDirs(altDirs, dir, reached...)
-			g.dirOverflow = g.dirOverflow || over
+			g.mergeCondDirState(dirBefore)
+			g.installedDirs = installedDirs
 		}()
 	}
 	for _, v := range values {
@@ -2632,7 +2780,7 @@ func (g *guard) expandAndRun(what, script string, outerVars, extraVars map[strin
 	// The script runs once, however many readings of it are checked. eval's
 	// run in this shell, so each starts from the same directory: a relative
 	// cd must not apply twice.
-	dir, altDirs := g.dir, append([]string(nil), g.altDirs...)
+	before := g.saveDirState()
 	h, out := execFn(script)
 	if h != nil {
 		return h, out
@@ -2658,13 +2806,11 @@ func (g *guard) expandAndRun(what, script string, outerVars, extraVars map[strin
 				continue
 			}
 			seenExec[exp] = true
-			reached := g.candidateDirs()
-			g.dir, g.altDirs = dir, append([]string(nil), altDirs...)
+			acc := g.saveDirState()
+			g.restoreDirState(before)
 			eh, eOut := execFn(exp)
 			out.merge(eOut)
-			var over bool
-			g.altDirs, over = appendUniqueDirs(g.altDirs, g.dir, reached...)
-			g.dirOverflow = g.dirOverflow || over
+			g.mergeCondDirState(acc)
 			if eh != nil {
 				return eh
 			}
@@ -2819,8 +2965,12 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) (*gua
 		return h, out, true
 	case name == "find":
 		return g.findExec(args, depth), out, ranBody
-	case name == "cd" || name == "pushd":
+	case name == "cd":
 		g.chdir(args)
+	case name == "pushd":
+		g.pushd(args)
+	case name == "popd":
+		g.popd(args)
 	case name == "for":
 		g.recordFor(args)
 	case name == "git":
@@ -3086,6 +3236,7 @@ type foundSource struct {
 	roots       []string
 	dirs        []string
 	dirOverflow bool
+	lost        bool
 	filtered    bool
 }
 
@@ -3097,6 +3248,7 @@ func (g *guard) addFoundSource(roots []string, filtered bool) int {
 		roots:       append([]string(nil), roots...),
 		dirs:        g.candidateDirs(),
 		dirOverflow: g.dirOverflow,
+		lost:        g.lost,
 		filtered:    filtered,
 	})
 	return len(g.foundSources)
@@ -3127,15 +3279,16 @@ func (g *guard) foundWriteHit(id int, mode writeMode) *guardHit {
 		return hit(ruleGuard, "nested find too deep for the guard to read", "find")
 	}
 	src := g.foundSources[id-1]
-	dir, altDirs, dirOverflow := g.dir, g.altDirs, g.dirOverflow
+	dir, altDirs, dirOverflow, lost := g.dir, g.altDirs, g.dirOverflow, g.lost
 	if len(src.dirs) > 0 {
 		g.dir = src.dirs[0]
 		g.altDirs = src.dirs[1:]
 	}
 	g.dirOverflow = src.dirOverflow
+	g.lost = src.lost
 	g.foundDepth++
 	defer func() {
-		g.dir, g.altDirs, g.dirOverflow = dir, altDirs, dirOverflow
+		g.dir, g.altDirs, g.dirOverflow, g.lost = dir, altDirs, dirOverflow, lost
 		g.foundDepth--
 	}()
 	if mode != writeEmptyDir {
@@ -3184,17 +3337,28 @@ func (g *guard) findExec(args []string, depth int) *guardHit {
 	return nil
 }
 
-func (g *guard) chdir(args []string) {
-	sc := scanArgs(args, "")
-	target := g.site.home
-	if len(sc.pos) > 0 {
-		target = sc.pos[0]
-	}
-	if target == "-" {
-		g.lost = true
+func (g *guard) recordOldDirs(prev []string, prevLost bool) {
+	if g.condDepth > 0 {
+		var over bool
+		g.oldDirs, over = appendUniqueDirs(g.oldDirs, "", prev...)
+		if prevLost || over || len(prev) == 0 {
+			g.oldKnown = false
+		}
 		return
 	}
-	isAbs := filepath.IsAbs(target) || target == "~" || strings.HasPrefix(target, "~/")
+	var over bool
+	g.oldDirs, over = appendUniqueDirs(nil, "", prev...)
+	g.oldKnown = !prevLost && len(prev) > 0 && !over
+	if g.vars != nil {
+		delete(g.vars, "OLDPWD")
+	}
+}
+
+func (g *guard) setCurrentDirs(resolved []string, clearLost bool) {
+	if len(resolved) == 0 {
+		g.foldKnownDirsOnLost(false)
+		return
+	}
 	if g.condDepth > 0 {
 		// Inside a conditional/branching group (if/elif/else, case, while, for),
 		// accumulate directories monotonically so a later branch's `cd /tmp`
@@ -3202,22 +3366,6 @@ func (g *guard) chdir(args []string) {
 		// later branch resolves from every reachable directory (including the
 		// group entry directory).
 		prev := g.candidateDirs()
-		var resolved []string
-		if isAbs {
-			resolved = g.resolveAll(g.dir, target)
-		} else {
-			for _, d := range prev {
-				for _, p := range g.resolveAll(d, target) {
-					if !slices.Contains(resolved, p) {
-						resolved = append(resolved, p)
-					}
-				}
-			}
-		}
-		if len(resolved) == 0 {
-			g.lost = true
-			return
-		}
 		g.dir = resolved[0]
 		var over1, over2 bool
 		g.altDirs, over1 = appendUniqueDirs(nil, g.dir, prev...)
@@ -3227,44 +3375,509 @@ func (g *guard) chdir(args []string) {
 		}
 		return
 	}
-	// Unconditional top-level cd.
-	if isAbs {
-		resolved := g.resolveAll(g.dir, target)
-		if len(resolved) == 0 {
-			g.lost = true
-			return
-		}
-		g.dir = resolved[0]
-		var over bool
-		g.altDirs, over = appendUniqueDirs(nil, g.dir, resolved[1:]...)
+	g.dir = resolved[0]
+	var over bool
+	g.altDirs, over = appendUniqueDirs(nil, g.dir, resolved[1:]...)
+	if clearLost {
 		g.dirOverflow = over
 		g.lost = false
-		return
-	}
-	primary := g.resolveAll(g.dir, target)
-	if len(primary) == 0 {
-		g.lost = true
-		return
-	}
-	g.dir = primary[0]
-	var next []string
-	var over bool
-	next, over = appendUniqueDirs(next, g.dir, primary[1:]...)
-	if over {
+	} else if over {
 		g.dirOverflow = true
 	}
-	for _, d := range g.altDirs {
-		qs := g.resolveAll(d, target)
-		if len(qs) == 0 {
-			g.lost = true
-			continue
-		}
-		next, over = appendUniqueDirs(next, g.dir, qs...)
-		if over {
-			g.dirOverflow = true
+}
+
+func (g *guard) cdpathEntries() ([]string, bool) {
+	if g.vars != nil {
+		if vs, ok := g.vars["CDPATH"]; ok {
+			var out []string
+			unknown := false
+			for _, v := range vs {
+				if v == guardUnknownVal || v == guardFetchMark || strings.Contains(v, "$") || strings.Contains(v, subPlaceholder) {
+					unknown = true
+					continue
+				}
+				if v == "" {
+					continue
+				}
+				for _, entry := range filepath.SplitList(v) {
+					if !slices.Contains(out, entry) {
+						out = append(out, entry)
+					}
+				}
+			}
+			return out, unknown
 		}
 	}
-	g.altDirs = next
+	if env := os.Getenv("CDPATH"); env != "" {
+		return filepath.SplitList(env), false
+	}
+	return nil, false
+}
+
+// resolveDirTarget expands raw and resolves it against candidateDirs (plus
+// CDPATH entries when useCDPATH is true). allAbs reports whether every
+// expansion was an absolute/home path (so an unconditional cd can clear lost).
+func (g *guard) resolveDirTarget(raw string, useCDPATH bool) (resolved []string, allAbs bool, lost bool) {
+	exps := g.expandPaths(raw, false)
+	if len(exps) == 0 {
+		return nil, false, true
+	}
+	prev := g.candidateDirs()
+	var cdpaths []string
+	var cdpathUnknown bool
+	if useCDPATH {
+		cdpaths, cdpathUnknown = g.cdpathEntries()
+	}
+	allAbs = true
+	add := func(p string) {
+		if p != "" && !slices.Contains(resolved, p) {
+			resolved = append(resolved, p)
+		}
+	}
+	for _, exp := range exps {
+		if exp == "" {
+			allAbs = false
+			if useCDPATH {
+				// In bash, `cd ""` is a no-op that stays in the current directory.
+				for _, d := range prev {
+					add(d)
+				}
+			} else {
+				lost = true
+			}
+			continue
+		}
+		if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) {
+			allAbs = false
+			lost = true
+			continue
+		}
+		if filepath.IsAbs(exp) || exp == "~" || strings.HasPrefix(exp, "~/") {
+			if p := g.site.resolve(g.dir, exp); p != "" {
+				add(p)
+			} else {
+				lost = true
+			}
+			continue
+		}
+		allAbs = false
+		for _, d := range prev {
+			if p := g.site.resolve(d, exp); p != "" {
+				add(p)
+			} else {
+				lost = true
+			}
+		}
+		if useCDPATH && exp != "." && exp != ".." && !strings.HasPrefix(exp, "./") && !strings.HasPrefix(exp, "../") {
+			if cdpathUnknown {
+				lost = true
+			}
+			for _, cpDir := range cdpaths {
+				if cpDir == "" {
+					continue // empty CDPATH entry means cwd, already resolved above
+				}
+				if filepath.IsAbs(cpDir) || cpDir == "~" || strings.HasPrefix(cpDir, "~/") {
+					if base := g.site.resolve(g.dir, cpDir); base != "" {
+						add(g.site.resolve(base, exp))
+					}
+					continue
+				}
+				for _, d := range prev {
+					if base := g.site.resolve(d, cpDir); base != "" {
+						add(g.site.resolve(base, exp))
+					}
+				}
+			}
+		}
+	}
+	if len(resolved) == 0 {
+		lost = true
+	}
+	return resolved, allAbs, lost
+}
+
+// chdirOld handles `cd -` using tracked OLDPWD candidates (g.oldDirs and any
+// explicit OLDPWD assignment in g.vars).
+func (g *guard) chdirOld() {
+	var targets []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(targets, p) {
+			targets = append(targets, p)
+		}
+	}
+	lost := false
+	hasExplicit := false
+	if g.vars != nil {
+		if vs, ok := g.vars["OLDPWD"]; ok {
+			hasExplicit = true
+			for _, v := range vs {
+				if v == "" || v == guardUnknownVal || v == guardFetchMark || strings.Contains(v, "$") || strings.Contains(v, subPlaceholder) {
+					lost = true
+					continue
+				}
+				if p := g.site.resolve(g.dir, v); p != "" {
+					add(p)
+				} else {
+					lost = true
+				}
+			}
+		}
+	}
+	if !hasExplicit || g.condDepth > 0 {
+		for _, d := range g.oldDirs {
+			add(d)
+		}
+		if !g.oldKnown {
+			lost = true
+		}
+	}
+	prev := g.candidateDirs()
+	prevLost := g.lost || g.dirOverflow
+	if len(targets) == 0 {
+		g.foldKnownDirsOnLost(false)
+		return
+	}
+	g.recordOldDirs(prev, prevLost)
+	g.setCurrentDirs(targets, !lost)
+	if lost {
+		g.foldKnownDirsOnLost(false)
+	}
+}
+
+func (g *guard) chdir(args []string) {
+	sc := scanArgs(args, "")
+	if len(sc.pos) >= 2 {
+		// Zsh two-argument `cd old new` substitutes inside $PWD.
+		g.foldKnownDirsOnLost(false)
+		return
+	}
+	target := "$HOME"
+	if len(sc.pos) == 1 {
+		target = sc.pos[0]
+	}
+	if target == "-" {
+		g.chdirOld()
+		return
+	}
+	if strings.Contains(target, "$") {
+		exps := g.expandPaths(target, false)
+		if len(exps) == 1 && exps[0] == "-" {
+			g.chdirOld()
+			return
+		}
+		if slices.Contains(exps, "-") {
+			g.foldKnownDirsOnLost(false)
+			return
+		}
+	}
+	prev := g.candidateDirs()
+	prevLost := g.lost || g.dirOverflow
+	resolved, allAbs, lost := g.resolveDirTarget(target, true)
+	if len(resolved) == 0 {
+		g.oldKnown = false
+		g.foldKnownDirsOnLost(false)
+		return
+	}
+	if lost {
+		// If the cd may have failed (unresolved expansion), OLDPWD may still
+		// hold its prior value; union prev into oldDirs and mark oldKnown false.
+		g.oldDirs, _ = appendUniqueDirs(g.oldDirs, "", prev...)
+		g.oldKnown = false
+	} else {
+		g.recordOldDirs(prev, prevLost)
+	}
+	g.setCurrentDirs(resolved, allAbs && !lost)
+	if lost {
+		g.foldKnownDirsOnLost(false)
+	}
+}
+
+// chdirLiteral moves g's working directory for `env -C DIR` / `env --chdir DIR`
+// without touching OLDPWD, DIRSTACK, or CDPATH and without treating "-" as OLDPWD.
+func (g *guard) chdirLiteral(target string) {
+	if target == "" {
+		g.foldKnownDirsOnLost(false)
+		return
+	}
+	resolved, allAbs, lost := g.resolveDirTarget(target, false)
+	if len(resolved) == 0 {
+		g.foldKnownDirsOnLost(false)
+		return
+	}
+	g.setCurrentDirs(resolved, allAbs && !lost)
+	if lost {
+		g.foldKnownDirsOnLost(false)
+	}
+}
+
+func parseDirStackIndex(s string) (byte, int, bool) {
+	if len(s) < 2 || (s[0] != '+' && s[0] != '-') {
+		return 0, 0, false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, 0, false
+		}
+	}
+	n, err := strconv.Atoi(s[1:])
+	if err != nil {
+		return 0, 0, false
+	}
+	return s[0], n, true
+}
+
+func parseDirStackArgs(args []string) (noChdir, afterDashDash bool, operands []string, badFlag bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !afterDashDash && a == "--" {
+			afterDashDash = true
+			continue
+		}
+		if !afterDashDash && strings.HasPrefix(a, "-") && len(a) > 1 {
+			if _, _, ok := parseDirStackIndex(a); ok {
+				operands = append(operands, a)
+				continue
+			}
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'n':
+					noChdir = true
+				case 'q', 'L', 'P':
+					// zsh pushd/popd flags that take no argument
+				default:
+					badFlag = true
+				}
+			}
+			continue
+		}
+		operands = append(operands, a)
+	}
+	return noChdir, afterDashDash, operands, badFlag
+}
+
+func (g *guard) pushStackSlot(slot []string, unknown bool) {
+	var cp []string
+	if len(slot) > 0 {
+		cp = append([]string(nil), slot...)
+	}
+	g.dirStack = append([][]string{cp}, g.dirStack...)
+	if unknown || len(cp) == 0 {
+		g.stackLost = true
+	}
+	if len(g.dirStack) > maxGuardDirStack {
+		// Fold evicted entries into the bottom slot and mark stackLost so
+		// protected directories pushed deep on the stack are never dropped.
+		tail := g.dirStack[maxGuardDirStack-1]
+		for _, dropped := range g.dirStack[maxGuardDirStack:] {
+			tail, _ = appendUniqueDirs(tail, "", dropped...)
+		}
+		g.dirStack[maxGuardDirStack-1] = tail
+		g.dirStack = g.dirStack[:maxGuardDirStack]
+		g.stackLost = true
+	}
+}
+
+func (g *guard) pushd(args []string) {
+	noChdir, afterDashDash, operands, badFlag := parseDirStackArgs(args)
+	if badFlag || len(operands) > 1 {
+		if noChdir {
+			g.stackLost = true
+		} else {
+			g.foldKnownDirsOnLost(true)
+		}
+		return
+	}
+	// Bare `pushd` swaps the top two stack entries (DIRSTACK[0] and DIRSTACK[1]).
+	if len(operands) == 0 {
+		if noChdir {
+			return
+		}
+		if g.stackLost || len(g.dirStack) == 0 || len(g.dirStack[0]) == 0 {
+			g.foldKnownDirsOnLost(true)
+			return
+		}
+		cur := g.candidateDirs()
+		prevLost := g.lost || g.dirOverflow
+		top := g.dirStack[0]
+		g.dirStack[0] = append([]string(nil), cur...)
+		if prevLost {
+			g.stackLost = true
+		}
+		g.recordOldDirs(cur, prevLost)
+		g.setCurrentDirs(top, !g.stackLost)
+		return
+	}
+	op := operands[0]
+	// Check for +N / -N rotation (including when expanded from a tracked var).
+	if !afterDashDash {
+		rotOp := op
+		if strings.Contains(op, "$") || strings.Contains(op, subPlaceholder) {
+			exps := g.expandPaths(op, false)
+			if len(exps) == 1 && !strings.Contains(exps[0], "$") && !strings.Contains(exps[0], subPlaceholder) {
+				rotOp = exps[0]
+			} else {
+				for _, e := range exps {
+					if _, _, ok := parseDirStackIndex(e); ok || e == "-" {
+						if noChdir {
+							g.stackLost = true
+						} else {
+							g.foldKnownDirsOnLost(true)
+						}
+						return
+					}
+				}
+			}
+		}
+		if sign, idx, ok := parseDirStackIndex(rotOp); ok {
+			n := 1 + len(g.dirStack)
+			rotIdx := idx
+			if sign == '-' {
+				rotIdx = n - 1 - idx
+			}
+			if g.stackLost || rotIdx < 0 || rotIdx >= n {
+				if noChdir {
+					g.stackLost = true
+				} else {
+					g.foldKnownDirsOnLost(true)
+				}
+				return
+			}
+			full := make([][]string, 0, n)
+			full = append(full, g.candidateDirs())
+			full = append(full, g.dirStack...)
+			rot := make([][]string, 0, n)
+			rot = append(rot, full[rotIdx:]...)
+			rot = append(rot, full[:rotIdx]...)
+			if noChdir {
+				g.dirStack = cloneDirStack(rot[1:])
+				return
+			}
+			cur := g.candidateDirs()
+			prevLost := g.lost || g.dirOverflow
+			next := rot[0]
+			g.dirStack = cloneDirStack(rot[1:])
+			if prevLost {
+				g.stackLost = true
+			}
+			if len(next) == 0 {
+				g.foldKnownDirsOnLost(true)
+				return
+			}
+			g.recordOldDirs(cur, prevLost)
+			g.setCurrentDirs(next, !g.stackLost)
+			return
+		}
+		if rotOp == "-" {
+			// Zsh treats `pushd -` as OLDPWD; bash treats it as literal "-".
+			if noChdir {
+				g.pushStackSlot(g.oldDirs, !g.oldKnown)
+			} else {
+				g.pushStackSlot(g.candidateDirs(), g.lost || g.dirOverflow)
+				g.chdirOld()
+			}
+			return
+		}
+	}
+	if noChdir {
+		resolved, _, lost := g.resolveDirTarget(op, true)
+		g.pushStackSlot(resolved, lost)
+		return
+	}
+	prev := g.candidateDirs()
+	prevLost := g.lost || g.dirOverflow
+	resolved, allAbs, lost := g.resolveDirTarget(op, true)
+	g.pushStackSlot(prev, prevLost || lost || len(resolved) == 0)
+	if len(resolved) == 0 {
+		g.oldKnown = false
+		g.foldKnownDirsOnLost(true)
+		return
+	}
+	if lost {
+		g.oldDirs, _ = appendUniqueDirs(g.oldDirs, "", prev...)
+		g.oldKnown = false
+	} else {
+		g.recordOldDirs(prev, prevLost)
+	}
+	g.setCurrentDirs(resolved, allAbs && !lost)
+	if lost {
+		g.foldKnownDirsOnLost(true)
+	}
+}
+
+func (g *guard) popd(args []string) {
+	noChdir, afterDashDash, operands, badFlag := parseDirStackArgs(args)
+	if badFlag || afterDashDash || len(operands) > 1 {
+		if noChdir {
+			g.stackLost = true
+		} else {
+			g.foldKnownDirsOnLost(true)
+		}
+		return
+	}
+	sign := byte('+')
+	idx := 0
+	if len(operands) == 1 {
+		raw := operands[0]
+		if strings.Contains(raw, "$") || strings.Contains(raw, subPlaceholder) {
+			exps := g.expandPaths(raw, false)
+			if len(exps) != 1 {
+				if noChdir {
+					g.stackLost = true
+				} else {
+					g.foldKnownDirsOnLost(true)
+				}
+				return
+			}
+			raw = exps[0]
+		}
+		var ok bool
+		sign, idx, ok = parseDirStackIndex(raw)
+		if !ok {
+			if noChdir {
+				g.stackLost = true
+			} else {
+				g.foldKnownDirsOnLost(true)
+			}
+			return
+		}
+	}
+	n := 1 + len(g.dirStack)
+	popIdx := idx
+	if sign == '-' {
+		popIdx = n - 1 - idx
+	}
+	if g.stackLost || len(g.dirStack) == 0 || popIdx < 0 || popIdx >= n {
+		if noChdir {
+			g.stackLost = true
+		} else {
+			g.foldKnownDirsOnLost(true)
+		}
+		return
+	}
+	if noChdir {
+		// In bash, `popd -n` / `popd -n +0` removes DIRSTACK[1] without changing cwd.
+		rm := 0
+		if popIdx > 0 {
+			rm = popIdx - 1
+		}
+		g.dirStack = append(g.dirStack[:rm], g.dirStack[rm+1:]...)
+		return
+	}
+	if popIdx > 0 {
+		rm := popIdx - 1
+		g.dirStack = append(g.dirStack[:rm], g.dirStack[rm+1:]...)
+		return
+	}
+	prev := g.candidateDirs()
+	prevLost := g.lost || g.dirOverflow
+	next := g.dirStack[0]
+	g.dirStack = g.dirStack[1:]
+	if len(next) == 0 {
+		g.foldKnownDirsOnLost(true)
+		return
+	}
+	g.recordOldDirs(prev, prevLost)
+	g.setCurrentDirs(next, true)
 }
 
 // stateWhy is the refusal for writing the CLI's state file, or feeding its
