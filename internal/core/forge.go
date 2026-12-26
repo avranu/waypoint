@@ -352,6 +352,7 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		}
 		sets, args = append(sets, "mirror_private = ?"), append(args, mirror)
 	}
+	var newMirrorAccount string
 	if in.MirrorAccount != nil {
 		account, err := mirrorAccount(*in.MirrorAccount)
 		if err != nil {
@@ -359,14 +360,25 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		}
 		if account != cur.MirrorAccount {
 			changes = append(changes, "changed the account its mirror posts as")
+			if account != "" && !strings.EqualFold(account, cur.MirrorAccount) {
+				newMirrorAccount = account
+			}
 		}
 		sets, args = append(sets, "mirror_account = ?"), append(args, account)
 	}
 	if len(sets) > 0 {
+		var recon mirrorReconcileResult
 		err := s.write(ctx, actor, func(t *tx) error {
+			recon = mirrorReconcileResult{}
 			// #nosec G202 -- only fixed column names and ? placeholders are joined in; values are bound
 			if _, err := t.ExecContext(ctx, `UPDATE forges SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, id)...); err != nil {
 				return err
+			}
+			if newMirrorAccount != "" {
+				var qerr error
+				if recon, qerr = s.reconcileForgeMirror(ctx, t, cur, newMirrorAccount); qerr != nil {
+					return qerr
+				}
 			}
 			if len(changes) > 0 {
 				name := cur.Name
@@ -383,6 +395,14 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		})
 		if err != nil {
 			return nil, err
+		}
+		s.rereadReviewComments(ctx, recon.rereadPRs)
+		if newMirrorAccount != "" {
+			// Re-read synced repos in the background to pick up any headerless
+			// or truncated items from the forge; mapped people's parseable
+			// issues and comments are already preserved by reconcileForgeMirror.
+			bg := context.WithoutCancel(ctx)
+			s.goBG(func() { s.syncForgeIssues(bg, id) })
 		}
 	}
 	return s.forgeByID(ctx, id)
@@ -1470,7 +1490,8 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 	rows.Close()
 	sys := &Actor{User: SystemActor().User, ReadOnly: false}
 	sys.User.DisplayName = f.Name
-	outside, agent := s.forgeWriter(ctx, s.db.R, f, item.Author)
+	screen := s.screenForgeItem(ctx, s.db.R, f, item.Author, item.Body)
+	outside, agent, effectiveAuthor := screen.Outside, screen.Agent, screen.Author
 	writer := *sys
 	writer.TextAgent = agent
 	for _, pid := range projects {
@@ -1511,7 +1532,7 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 			}
 			in := IssueInput{Project: itoa64(pid), Type: typ, Title: item.Title, Description: item.Body, Status: status, Labels: item.Labels}
 			if outside {
-				in.outside, in.outsideBy, in.outsideForge = true, item.Author, &f.ID
+				in.outside, in.outsideBy, in.outsideForge, in.outsideRelayedFrom = true, effectiveAuthor, &f.ID, screen.SourceKind
 			}
 			d, err := s.CreateIssue(ctx, &writer, in)
 			if err != nil {
@@ -1535,7 +1556,9 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 		if cur.Description != item.Body {
 			p.Description = &item.Body
 		}
-		if err := s.screenForgeText(ctx, f, cur, item, outside, agent, &p); err != nil {
+		screenItem := item
+		screenItem.Author = effectiveAuthor
+		if err := s.screenForgeText(ctx, f, cur, screenItem, outside, agent, screen.SourceKind, &p); err != nil {
 			return err
 		}
 		if closed && !cur.Closed() {

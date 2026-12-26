@@ -141,9 +141,10 @@ func hostOf(raw string) string {
 }
 
 func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int64, action string, c ForgeComment) error {
-	body := truncateBytes(strings.TrimSpace(c.Body), maxCommentLen)
-	outside, agent := s.forgeWriter(ctx, s.db.R, f, c.Author)
-	sys := forgeSyncActor(f, c.Author, agent)
+	body := truncateForgeCommentBody(c.Body, maxCommentLen)
+	screen := s.screenForgeComment(ctx, s.db.R, f, c.Author, c.Body, false)
+	outside, agent, author := screen.Outside, screen.Agent, screen.Author
+	sys := forgeSyncActor(f, author, agent)
 	return s.write(ctx, sys, func(t *tx) error {
 		i, err := s.issueByID(ctx, t, issueID, false)
 		if err != nil {
@@ -177,14 +178,34 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 				return nil
 			}
 			if outside {
-				var cur string
-				if err := t.QueryRowContext(ctx, `SELECT body FROM comments WHERE id = ?`, cid).Scan(&cur); err != nil {
+				var cur, extAuthor, curAgent string
+				var outsideApproved bool
+				if err := t.QueryRowContext(ctx, `SELECT body, external_author, agent, outside_approved FROM comments WHERE id = ?`, cid).Scan(&cur, &extAuthor, &curAgent, &outsideApproved); err != nil {
 					return err
+				}
+				if f.MirrorAccount != "" &&
+					(strings.EqualFold(extAuthor, f.MirrorAccount) || strings.EqualFold(curAgent, forgeLoginAgent(f.MirrorAccount))) &&
+					!outsideApproved {
+					// Previously laundered mirror-account comment imported
+					// before WP-2705 (never approved via ApproveOutside):
+					// move it out of comments into outside_text whether or
+					// not the forge text changed.
+					if err := s.holdOutside(ctx, t, f, heldText{issue: i, externalID: c.ID, url: c.URL, author: author, relayedFrom: screen.SourceKind, body: body}); err != nil {
+						return err
+					}
+					if _, err := t.ExecContext(ctx, `UPDATE events SET new_value = '' WHERE kind = 'issue.commented' AND json_extract(data, '$.comment_id') = ?`, cid); err != nil {
+						return err
+					}
+					if _, err := t.ExecContext(ctx, `DELETE FROM comments WHERE id = ?`, cid); err != nil {
+						return err
+					}
+					t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+					return s.reindex(ctx, t, i.ID)
 				}
 				if cur == body {
 					return s.dropHeld(ctx, t, i, f, c.ID)
 				}
-				return s.holdOutside(ctx, t, f, heldText{issue: i, commentID: cid, externalID: c.ID, url: c.URL, author: c.Author, body: body})
+				return s.holdOutside(ctx, t, f, heldText{issue: i, commentID: cid, externalID: c.ID, url: c.URL, author: author, relayedFrom: screen.SourceKind, body: body})
 			}
 			if held {
 				if err := s.dropHeld(ctx, t, i, f, c.ID); err != nil {
@@ -230,7 +251,7 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 			return nil
 		}
 		if outside {
-			return s.holdOutside(ctx, t, f, heldText{issue: i, externalID: c.ID, url: c.URL, author: c.Author, body: body})
+			return s.holdOutside(ctx, t, f, heldText{issue: i, externalID: c.ID, url: c.URL, author: author, relayedFrom: screen.SourceKind, body: body})
 		}
 		created := s.nowMS()
 		if held {
@@ -239,7 +260,8 @@ func (s *Service) upsertForgeComment(ctx context.Context, f *Forge, issueID int6
 				return err
 			}
 		}
-		return s.addForgeComment(ctx, t, f, i, c.Author, c.ID, c.URL, body, created, held)
+		_, err = s.addForgeComment(ctx, t, f, i, author, agent, c.ID, c.URL, body, created, held)
+		return err
 	})
 }
 

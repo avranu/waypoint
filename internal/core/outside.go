@@ -94,19 +94,28 @@ const (
 )
 
 // forgeAccountErr looks up login in forge_people on f. Only sql.ErrNoRows (or
-// a nil forge / empty login) is forgeLoginOutside; a failed read is an error.
+// a nil forge / empty login / the forge's configured mirror account) is
+// forgeLoginOutside; a failed read is an error. A forge's mirror account is a
+// relay-only transport and is never trusted as a person or agent account on its
+// own, even if listed in forge_people (WP-2705).
 func (s *Service) forgeAccountErr(ctx context.Context, q queryer, f *Forge, login string) (kind forgeLoginKind, personOnly bool, err error) {
 	login = strings.TrimSpace(login)
-	if f == nil || login == "" {
+	if f == nil || login == "" || isMirrorAccount(f, login) {
 		return forgeLoginOutside, false, nil
 	}
 	var uid sql.NullInt64
 	var only bool
-	if err := q.QueryRowContext(ctx, `SELECT user_id, person_only FROM forge_people WHERE forge_id = ? AND login = ?`, f.ID, login).Scan(&uid, &only); err != nil {
+	var mirror string
+	if err := q.QueryRowContext(ctx, `SELECT fp.user_id, fp.person_only, coalesce(fg.mirror_account, '')
+		FROM forge_people fp LEFT JOIN forges fg ON fg.id = fp.forge_id
+		WHERE fp.forge_id = ? AND fp.login = ?`, f.ID, login).Scan(&uid, &only, &mirror); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return forgeLoginOutside, false, nil
 		}
 		return forgeLoginOutside, false, err
+	}
+	if m := strings.TrimSpace(mirror); m != "" && strings.EqualFold(login, m) {
+		return forgeLoginOutside, false, nil
 	}
 	if !uid.Valid {
 		return forgeLoginAgentAcct, false, nil
@@ -175,7 +184,7 @@ func (s *Service) linkItem(ctx context.Context, f *Forge, item *ForgeItem) *Forg
 		if s.prTitleShown(ctx, f, item) {
 			return item
 		}
-	} else if !s.fromOutside(ctx, s.db.R, f, item.Author) {
+	} else if !s.screenForgeItem(ctx, s.db.R, f, item.Author, item.Body).Outside {
 		return item
 	}
 	c := *item
@@ -194,13 +203,14 @@ func forgeSyncActor(f *Forge, author, agent string) *Actor {
 
 // heldText is outside text to keep for a person.
 type heldText struct {
-	issue      *Issue
-	commentID  int64
-	externalID string
-	url        string
-	author     string
-	title      string
-	body       string
+	issue       *Issue
+	commentID   int64
+	externalID  string
+	url         string
+	author      string
+	relayedFrom string
+	title       string
+	body        string
 }
 
 // holdOutside keeps outside text for a person, replacing what was waiting
@@ -212,13 +222,21 @@ func (s *Service) holdOutside(ctx context.Context, t *tx, f *Forge, h heldText) 
 	if h.commentID != 0 {
 		comment = h.commentID
 	}
-	res, err := t.ExecContext(ctx, `INSERT INTO outside_text(issue_id, comment_id, forge_id, external_id, url, author, title, body, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id, forge_id, external_id) DO UPDATE SET
-		comment_id = excluded.comment_id, url = excluded.url, author = excluded.author, title = excluded.title, body = excluded.body,
-		updated_at = excluded.updated_at, discarded = 0
+	res, err := t.ExecContext(ctx, `INSERT INTO outside_text(issue_id, comment_id, forge_id, external_id, url, author, relayed_from, title, body, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id, forge_id, external_id) DO UPDATE SET
+		comment_id = excluded.comment_id, url = excluded.url, author = excluded.author, relayed_from = excluded.relayed_from, title = excluded.title, body = excluded.body,
+		updated_at = CASE
+			WHEN outside_text.body != excluded.body OR outside_text.title != excluded.title
+				OR coalesce(outside_text.comment_id, 0) != coalesce(excluded.comment_id, 0)
+			THEN excluded.updated_at ELSE outside_text.updated_at END,
+		discarded = CASE
+			WHEN outside_text.body != excluded.body OR outside_text.title != excluded.title
+				OR coalesce(outside_text.comment_id, 0) != coalesce(excluded.comment_id, 0)
+			THEN 0 ELSE outside_text.discarded END
 		WHERE outside_text.body != excluded.body OR outside_text.title != excluded.title
+			OR outside_text.relayed_from != excluded.relayed_from
 			OR coalesce(outside_text.comment_id, 0) != coalesce(excluded.comment_id, 0)`,
-		h.issue.ID, comment, f.ID, h.externalID, h.url, h.author, h.title, h.body, now, now)
+		h.issue.ID, comment, f.ID, h.externalID, h.url, h.author, h.relayedFrom, h.title, h.body, now, now)
 	if err != nil {
 		return err
 	}
@@ -246,7 +264,7 @@ func (s *Service) dropHeld(ctx context.Context, t *tx, i *Issue, f *Forge, exter
 // follows its forge copy, which only people see, and is let in once its
 // author turns out to be a person. On an approved issue, new text from
 // outside waits for a person rather than replace what was approved.
-func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, item ForgeItem, outside bool, agent string, p *IssuePatch) error {
+func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, item ForgeItem, outside bool, agent, relayedFrom string, p *IssuePatch) error {
 	changed := p.Title != nil || p.Description != nil
 	var held bool
 	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_text WHERE issue_id = ? AND forge_id = ? AND external_id = '')`, cur.ID, f.ID).Scan(&held); err != nil {
@@ -254,13 +272,54 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 	}
 	switch {
 	case cur.Outside && outside:
-		if item.Author == "" || (strings.EqualFold(cur.OutsideBy, item.Author) && cur.OutsideForge == f.Name) {
+		if item.Author == "" {
 			return nil
 		}
-		_, err := s.db.W.ExecContext(ctx, `UPDATE issues SET outside_by = ?, outside_forge = ? WHERE id = ? AND outside = 1`, item.Author, f.ID, cur.ID)
+		_, err := s.db.W.ExecContext(ctx, `UPDATE issues SET outside_by = ?, outside_forge = ?, outside_relayed_from = ? WHERE id = ? AND outside = 1`,
+			item.Author, f.ID, relayedFrom, cur.ID)
 		return err
 	case cur.Outside:
 		return s.write(ctx, SystemActor(), func(t *tx) error { return s.releaseOutsideIssue(ctx, t, cur.ID, agent) })
+	case outside && f != nil && f.MirrorAccount != "" &&
+		(strings.EqualFold(cur.TextAgent, forgeLoginAgent(f.MirrorAccount)) ||
+			strings.EqualFold(cur.ReporterAgent, forgeLoginAgent(f.MirrorAccount))):
+		approved, err := s.hasApprovedOutsideIssue(ctx, s.db.R, cur.ID, f.MirrorAccount)
+		if err != nil {
+			return err
+		}
+		if !approved {
+			// Previously laundered mirror-account issue imported before WP-2705
+			// (or overwritten by the mirror account after an earlier approval):
+			// quarantine it back to an outside draft and strip stale
+			// mirror-account agent provenance whether or not the forge text
+			// changed, leaving p intact so the outside draft tracks the latest
+			// forge copy for people to review.
+			mirrorAgent := forgeLoginAgent(f.MirrorAccount)
+			return s.write(ctx, SystemActor(), func(t *tx) error {
+				if _, err := t.ExecContext(ctx, `UPDATE issues
+					SET draft = 1, outside = 1, outside_by = ?, outside_forge = ?, outside_relayed_from = ?, outside_quarantined = 1, outside_approved = 0,
+					    text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
+					    reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END,
+					    updated_at = ?
+					WHERE id = ?`,
+					item.Author, f.ID, relayedFrom, mirrorAgent, mirrorAgent, s.nowMS(), cur.ID); err != nil {
+					return err
+				}
+				if !cur.Draft {
+					t.emit(&Event{Kind: EvIssueUpdated, ProjectID: cur.ProjectID, IssueID: cur.ID, IssueKey: cur.Key, Field: "draft", Old: "published", New: "draft", Quiet: true})
+				}
+				if held {
+					return s.dropHeld(ctx, t, cur, f, "")
+				}
+				return nil
+			})
+		}
+		if !changed {
+			if !held {
+				return nil
+			}
+			return s.write(ctx, SystemActor(), func(t *tx) error { return s.dropHeld(ctx, t, cur, f, "") })
+		}
 	case !outside || !changed:
 		if !held {
 			return nil
@@ -269,23 +328,22 @@ func (s *Service) screenForgeText(ctx context.Context, f *Forge, cur *Issue, ite
 	}
 	p.Title, p.Description = nil, nil
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		return s.holdOutside(ctx, t, f, heldText{issue: cur, url: item.URL, author: item.Author, title: cmp(item.Title, cur.Title), body: item.Body})
+		return s.holdOutside(ctx, t, f, heldText{issue: cur, url: item.URL, author: item.Author, relayedFrom: relayedFrom, title: cmp(item.Title, cur.Title), body: item.Body})
 	})
 }
 
 // addForgeComment writes a forge comment onto an issue, attributed to its
 // forge author, and remembers where it came from. A quiet one (released
-// after waiting, so not news) sets nothing off.
-func (s *Service) addForgeComment(ctx context.Context, t *tx, f *Forge, i *Issue, author, externalID, url, body string, createdAt int64, quiet bool) error {
+// after waiting, so not news) sets nothing off. It returns the new comment ID.
+func (s *Service) addForgeComment(ctx context.Context, t *tx, f *Forge, i *Issue, author, agent, externalID, url, body string, createdAt int64, quiet bool) (int64, error) {
 	via := kindLabel(f.Kind)
-	_, agent := s.forgeWriter(ctx, t, f, author)
 	prev := t.Actor
 	t.Actor = forgeSyncActor(f, author, agent)
 	n := len(t.Events())
 	added, err := s.addComment(ctx, t, t.Actor, i, body)
 	t.Actor = prev
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if quiet {
 		for _, e := range t.Events()[n:] {
@@ -294,21 +352,46 @@ func (s *Service) addForgeComment(ctx context.Context, t *tx, f *Forge, i *Issue
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE comments SET external_author = ?, external_via = ?, created_at = min(created_at, ?) WHERE id = ?`,
 		cmp(author, via), via, createdAt, added.ID); err != nil {
-		return err
+		return 0, err
 	}
-	_, err = t.ExecContext(ctx, `INSERT INTO comment_links(comment_id, forge_id, external_id, url, origin) VALUES (?,?,?,?,1)`, added.ID, f.ID, externalID, url)
-	return err
+	if _, err := t.ExecContext(ctx, `INSERT INTO comment_links(comment_id, forge_id, external_id, url, origin) VALUES (?,?,?,?,1)`, added.ID, f.ID, externalID, url); err != nil {
+		return 0, err
+	}
+	return added.ID, nil
+}
+
+// hasApprovedOutsideIssue reports whether this issue's current text was
+// explicitly approved from outside by a person (via PublishIssue or
+// ApproveOutside of an OutsideIssueEdit) and has not since been overwritten by
+// the mirror account. Only text_agent (not reporter_agent) tracks edits to the
+// current text: reporter_agent is set only on creation and never overwritten
+// by applyPatch, while a legacy pre-approval mirror reporter_agent must not
+// re-quarantine an explicitly approved (outside_approved=1, text_agent=”)
+// issue.
+func (s *Service) hasApprovedOutsideIssue(ctx context.Context, q queryer, issueID int64, mirrorAccount string) (bool, error) {
+	var approved bool
+	var textAgent string
+	err := q.QueryRowContext(ctx, `SELECT outside_approved, text_agent FROM issues WHERE id = ?`, issueID).Scan(&approved, &textAgent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if mirrorAccount != "" && strings.EqualFold(textAgent, forgeLoginAgent(mirrorAccount)) {
+		return false, nil
+	}
+	return approved, nil
 }
 
 // setForgeCommentBody writes a forge comment's new text; agent is who it
 // counts as written by when agents may write as its login (WP-282), and a
-// person reviews it again.
+// person reviews it again. When agent is empty (person-only author or
+// human-approved outside edit), any stale agent provenance is cleared.
+// Any prior outside_approved flag is cleared because the body changed;
+// ApproveOutside re-sets it when a person approves an edit.
 func (s *Service) setForgeCommentBody(ctx context.Context, t *tx, commentID int64, body, agent string) error {
-	if agent == "" {
-		_, err := t.ExecContext(ctx, `UPDATE comments SET body = ?, updated_at = ? WHERE id = ?`, body, s.nowMS(), commentID)
-		return err
-	}
-	_, err := t.ExecContext(ctx, `UPDATE comments SET body = ?, updated_at = ?, agent = ?, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`,
+	_, err := t.ExecContext(ctx, `UPDATE comments SET body = ?, updated_at = ?, agent = ?, outside_approved = 0, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`,
 		body, s.nowMS(), agent, commentID)
 	return err
 }
@@ -318,7 +401,8 @@ type outsideRow struct {
 	id, issueID, forgeID int64
 	commentID            sql.NullInt64
 	externalID, url      string
-	author, title, body  string
+	author, relayedFrom  string
+	title, body          string
 	created, updated     int64
 }
 
@@ -334,8 +418,8 @@ func (o *outsideRow) kind() string {
 
 func (s *Service) outsideRow(ctx context.Context, q queryer, id int64) (*outsideRow, error) {
 	var o outsideRow
-	err := q.QueryRowContext(ctx, `SELECT id, issue_id, forge_id, comment_id, external_id, url, author, title, body, created_at, updated_at
-		FROM outside_text WHERE id = ? AND discarded = 0`, id).Scan(&o.id, &o.issueID, &o.forgeID, &o.commentID, &o.externalID, &o.url, &o.author, &o.title, &o.body, &o.created, &o.updated)
+	err := q.QueryRowContext(ctx, `SELECT id, issue_id, forge_id, comment_id, external_id, url, author, relayed_from, title, body, created_at, updated_at
+		FROM outside_text WHERE id = ? AND discarded = 0`, id).Scan(&o.id, &o.issueID, &o.forgeID, &o.commentID, &o.externalID, &o.url, &o.author, &o.relayedFrom, &o.title, &o.body, &o.created, &o.updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notFound("text from outside")
 	}
@@ -352,7 +436,7 @@ func (s *Service) ListOutside(ctx context.Context, actor *Actor, ref string) ([]
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT o.id, o.comment_id, o.external_id, o.url, o.author, o.title, o.body, o.created_at, o.updated_at,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT o.id, o.comment_id, o.external_id, o.url, o.author, o.title, o.body, o.relayed_from, o.created_at, o.updated_at,
 			f.kind, f.name, coalesce(c.body, '')
 		FROM outside_text o JOIN forges f ON f.id = o.forge_id LEFT JOIN comments c ON c.id = o.comment_id
 		WHERE o.issue_id = ? AND o.discarded = 0 ORDER BY o.created_at, o.id`, i.ID)
@@ -365,10 +449,11 @@ func (s *Service) ListOutside(ctx context.Context, actor *Actor, ref string) ([]
 		var o outsideRow
 		var kind string
 		x := OutsideText{IssueKey: i.Key}
-		if err := rows.Scan(&o.id, &o.commentID, &o.externalID, &o.url, &o.author, &o.title, &o.body, &o.created, &o.updated, &kind, &x.Forge, &x.Was); err != nil {
+		if err := rows.Scan(&o.id, &o.commentID, &o.externalID, &o.url, &o.author, &o.title, &o.body, &o.relayedFrom, &o.created, &o.updated, &kind, &x.Forge, &x.Was); err != nil {
 			return nil, err
 		}
-		x.ID, x.Kind, x.Author, x.Via, x.URL, x.Title, x.Body = o.id, o.kind(), o.author, kindLabel(kind), o.url, o.title, o.body
+		author, _ := relayedAttribution(o.body, o.author, o.relayedFrom)
+		x.ID, x.Kind, x.Author, x.Via, x.URL, x.Title, x.Body = o.id, o.kind(), author, kindLabel(kind), o.url, o.title, o.body
 		x.CreatedAt, x.UpdatedAt = msTime(o.created), msTime(o.updated)
 		out = append(out, x)
 	}
@@ -422,15 +507,16 @@ func (s *Service) DiscardOutside(ctx context.Context, actor *Actor, id int64) er
 			return nil
 		}
 		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+		author, _ := relayedAttribution(o.body, o.author, o.relayedFrom)
 		t.audit(AuditEntry{Action: "outside.discard", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
-			Target: i.Key, URL: "/issue/" + i.Key, Detail: "discarded " + outsideWhat(o) + " from outside"})
+			Target: i.Key, URL: "/issue/" + i.Key, Detail: "discarded " + outsideWhat(o, author) + " from outside"})
 		return nil
 	})
 }
 
-func outsideWhat(o *outsideRow) string {
+func outsideWhat(o *outsideRow, author string) string {
 	what := map[string]string{OutsideComment: "a comment", OutsideCommentEdit: "an edit to a comment", OutsideIssueEdit: "a new title and description"}[o.kind()]
-	return what + " by " + cmp(o.author, "someone")
+	return what + " by " + cmp(author, "someone")
 }
 
 // letInOutside writes outside text where everything reads it, as by its
@@ -441,7 +527,24 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 	if err != nil {
 		return err
 	}
-	_, agent := s.forgeWriter(ctx, s.db.R, f, o.author)
+	// A row quarantined under the mirror transport alone (relayedFrom
+	// "mirror") is attributed to the author its relay header names, so an
+	// approval before the next sync does not publish it as the mirror's.
+	author, relayedFrom := relayedAttribution(o.body, o.author, o.relayedFrom)
+	var agent string
+	if relayedFrom != "" {
+		if o.relayedFrom != "mirror" {
+			if ok, personOnly, err := s.relayedPersonErr(ctx, s.db.R, f, relayedFrom, author); err == nil && ok && !personOnly {
+				agent = forgeLoginAgent(author)
+			}
+		} else if r, ok := parseRelay(o.body); ok {
+			if mapped, personOnly, err := s.relayedPersonErr(ctx, s.db.R, f, r.forge, strings.TrimSpace(r.author)); err == nil && mapped && !personOnly {
+				agent = forgeLoginAgent(strings.TrimSpace(r.author))
+			}
+		}
+	} else {
+		_, agent = s.forgeWriter(ctx, s.db.R, f, author)
+	}
 	if o.kind() == OutsideIssueEdit {
 		cur, err := s.issueByID(ctx, s.db.R, o.issueID, true)
 		if err != nil {
@@ -455,7 +558,7 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 			p.Description = &o.body
 		}
 		if p.Title != nil || p.Description != nil {
-			if _, err := s.UpdateIssue(ctx, forgeSyncActor(f, o.author, agent), itoa64(o.issueID), p); err != nil {
+			if _, err := s.UpdateIssue(ctx, forgeSyncActor(f, author, agent), itoa64(o.issueID), p); err != nil {
 				return err
 			}
 		}
@@ -476,13 +579,40 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 			return err
 		}
 		switch o.kind() {
+		case OutsideIssueEdit:
+			if !quiet && by.ID() != 0 {
+				if f.MirrorAccount != "" {
+					mirrorAgent := forgeLoginAgent(f.MirrorAccount)
+					if _, err := t.ExecContext(ctx, `UPDATE issues SET outside_approved = 1,
+						text_agent = CASE WHEN lower(text_agent) = lower(?) THEN '' ELSE text_agent END,
+						reporter_agent = CASE WHEN lower(reporter_agent) = lower(?) THEN '' ELSE reporter_agent END
+						WHERE id = ?`, mirrorAgent, mirrorAgent, i.ID); err != nil {
+						return err
+					}
+				} else {
+					if _, err := t.ExecContext(ctx, `UPDATE issues SET outside_approved = 1 WHERE id = ?`, i.ID); err != nil {
+						return err
+					}
+				}
+			}
 		case OutsideComment:
-			if err := s.addForgeComment(ctx, t, f, i, o.author, o.externalID, o.url, o.body, o.created, quiet); err != nil {
+			cid, err := s.addForgeComment(ctx, t, f, i, author, agent, o.externalID, o.url, o.body, o.created, quiet)
+			if err != nil {
 				return err
+			}
+			if !quiet && by.ID() != 0 {
+				if _, err := t.ExecContext(ctx, `UPDATE comments SET outside_approved = 1 WHERE id = ?`, cid); err != nil {
+					return err
+				}
 			}
 		case OutsideCommentEdit:
 			if err := s.setForgeCommentBody(ctx, t, o.commentID.Int64, o.body, agent); err != nil {
 				return err
+			}
+			if !quiet && by.ID() != 0 {
+				if _, err := t.ExecContext(ctx, `UPDATE comments SET outside_approved = 1 WHERE id = ?`, o.commentID.Int64); err != nil {
+					return err
+				}
 			}
 			if err := s.reindex(ctx, t, i.ID); err != nil {
 				return err
@@ -490,28 +620,31 @@ func (s *Service) letInOutside(ctx context.Context, by *Actor, o *outsideRow, qu
 		}
 		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
 		t.audit(AuditEntry{Action: "outside.approve", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
-			Target: i.Key, URL: "/issue/" + i.Key, Detail: "approved " + outsideWhat(o) + " from outside"})
+			Target: i.Key, URL: "/issue/" + i.Key, Detail: "approved " + outsideWhat(o, author) + " from outside"})
 		return nil
 	})
 }
 
 // releaseOutsideIssue publishes an issue held as outside text whose author
 // turned out to be a person, with the drafts under it that weren't from
-// outside themselves. Quietly: it was news when it arrived. agent is who its
-// text counts as written by, when agents may write as that login (WP-282).
+// outside themselves. One quarantined after it was published goes alone: the
+// drafts under it never waited on it (WP-2705). Quietly: it was news when it
+// arrived. agent is who its text counts as written by, when agents may write
+// as that login (WP-282).
 func (s *Service) releaseOutsideIssue(ctx context.Context, t *tx, issueID int64, agent string) error {
-	ids, err := queryIDs(ctx, t, `WITH RECURSIVE d(id) AS (SELECT ? UNION SELECT x.id FROM issues x JOIN d ON x.parent_id = d.id WHERE x.outside = 0)
-		SELECT i.id FROM d JOIN issues i ON i.id = d.id WHERE i.draft = 1`, issueID)
+	ids, err := queryIDs(ctx, t, `WITH RECURSIVE d(id) AS (SELECT ? UNION SELECT x.id FROM issues x JOIN d ON x.parent_id = d.id
+			WHERE x.outside = 0 AND NOT EXISTS (SELECT 1 FROM issues root WHERE root.id = ? AND root.outside_quarantined = 1))
+		SELECT i.id FROM d JOIN issues i ON i.id = d.id WHERE i.draft = 1`, issueID, issueID)
 	if err != nil {
 		return err
 	}
 	now := s.nowMS()
 	for _, id := range ids {
-		if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', outside_quarantined = 0, outside_approved = 0, updated_at = ? WHERE id = ?`, now, id); err != nil {
 			return err
 		}
-		if id == issueID && agent != "" {
-			if _, err := t.ExecContext(ctx, `UPDATE issues SET text_agent = ?, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`, agent, id); err != nil {
+		if id == issueID {
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET text_agent = ?, reporter_agent = ?, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`, agent, agent, id); err != nil {
 				return err
 			}
 		}
@@ -525,12 +658,20 @@ func (s *Service) releaseOutsideIssue(ctx context.Context, t *tx, issueID int64,
 }
 
 // releaseOutside lets in what was waiting from a forge login now mapped to
-// a person: their text carries their own authority.
+// a person: their text carries their own authority. A forge's mirror account
+// is a relay-only transport, so adding it to forge_people releases nothing
+// (WP-2705). When login is mapped to a Waypoint person (user_id IS NOT NULL)
+// on a source forge (e.g. github), held mirror-relayed items and comments from
+// that source forge kind are also released across all forges.
 func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login string) error {
+	f, ferr := s.forgeByID(ctx, forgeID)
+	if ferr == nil && isMirrorAccount(f, login) {
+		return nil
+	}
 	if err := s.releaseOutsidePRs(ctx, forgeID, login); err != nil {
 		return err
 	}
-	ids, err := queryIDs(ctx, s.db.R, `SELECT id FROM outside_text WHERE forge_id = ? AND author = ? COLLATE NOCASE AND discarded = 0 ORDER BY id`, forgeID, login)
+	ids, err := queryIDs(ctx, s.db.R, `SELECT id FROM outside_text WHERE forge_id = ? AND relayed_from = '' AND author = ? COLLATE NOCASE AND discarded = 0 ORDER BY id`, forgeID, login)
 	if err != nil {
 		return err
 	}
@@ -545,17 +686,62 @@ func (s *Service) releaseOutside(ctx context.Context, forgeID int64, login strin
 			return err
 		}
 	}
-	ids, err = queryIDs(ctx, s.db.R, `SELECT id FROM issues WHERE outside = 1 AND outside_forge = ? AND outside_by = ? COLLATE NOCASE`, forgeID, login)
-	if err != nil || len(ids) == 0 {
-		return err
-	}
-	f, err := s.forgeByID(ctx, forgeID)
+	ids, err = queryIDs(ctx, s.db.R, `SELECT id FROM issues WHERE outside = 1 AND outside_forge = ? AND outside_relayed_from = '' AND outside_by = ? COLLATE NOCASE`, forgeID, login)
 	if err != nil {
 		return err
 	}
-	_, agent := s.forgeWriter(ctx, s.db.R, f, login)
+	if len(ids) > 0 {
+		if ferr != nil {
+			return ferr
+		}
+		_, agent := s.forgeWriter(ctx, s.db.R, f, login)
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			for _, id := range ids {
+				if err := s.releaseOutsideIssue(ctx, t, id, agent); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if ferr != nil || f == nil || !s.isForgePerson(ctx, s.db.R, f, login) {
+		return nil
+	}
+	sourceKind := strings.ToLower(strings.TrimSpace(f.Kind))
+	if sourceKind == "" {
+		return nil
+	}
+	relayedTextIDs, err := queryIDs(ctx, s.db.R, `SELECT id FROM outside_text WHERE relayed_from = ? AND author = ? COLLATE NOCASE AND discarded = 0 ORDER BY id`, sourceKind, login)
+	if err != nil {
+		return err
+	}
+	for _, id := range relayedTextIDs {
+		o, err := s.outsideRow(ctx, s.db.R, id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := s.letInOutside(ctx, SystemActor(), o, true); err != nil {
+			return err
+		}
+	}
+	relayedIssueIDs, err := queryIDs(ctx, s.db.R, `SELECT id FROM issues WHERE outside = 1 AND outside_relayed_from = ? AND outside_by = ? COLLATE NOCASE ORDER BY id`, sourceKind, login)
+	if err != nil || len(relayedIssueIDs) == 0 {
+		return err
+	}
+	ok, personOnly, err := s.relayedPersonErr(ctx, s.db.R, f, sourceKind, login)
+	if err != nil || !ok {
+		return err
+	}
+	agent := ""
+	if !personOnly {
+		agent = forgeLoginAgent(strings.TrimSpace(login))
+	}
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		for _, id := range ids {
+		for _, id := range relayedIssueIDs {
 			if err := s.releaseOutsideIssue(ctx, t, id, agent); err != nil {
 				return err
 			}

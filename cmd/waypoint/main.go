@@ -442,6 +442,15 @@ func serve(ctx context.Context, log *slog.Logger) error {
 		MaxHeaderBytes:    64 << 10,
 	}
 	httpSrv.RegisterOnShutdown(srv.Shutdown)
+	// Run the 0416 mirror reconciliation synchronously and fail-closed before
+	// anything serves: until it succeeds, pre-upgrade mirror issues, comments,
+	// and PR text are still live in the database as the old trusted-mirror
+	// code left them. Any forge re-reads it starts run in the background and
+	// are tracked durably via pull_requests.reread_comments. No-op without the
+	// migration's flag.
+	if err := svc.ReconcileMirrorImports(ctx); err != nil {
+		return fmt.Errorf("reconcile mirror imports: %w", err)
+	}
 	go svc.RunScheduler(ctx)
 	go svc.RunBots(ctx)
 	go svc.RunAutomationRuns(ctx)

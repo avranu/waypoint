@@ -709,6 +709,12 @@ func (s *Service) reviewerReports(ctx context.Context, pr *PullRequest, pol Merg
 			missing = append(missing, "Waypoint's “"+a.Name+"”")
 		}
 	}
+	mirror := ""
+	if f, err := s.forgeByID(ctx, pr.ForgeID); err == nil && f != nil {
+		mirror = strings.TrimSpace(f.MirrorAccount)
+	} else if err != nil && !errors.Is(err, ErrNotFound) {
+		return 0, nil, err
+	}
 	for _, who := range pol.ExternalReviewers {
 		if strings.Contains(who, "/") {
 			if !slices.ContainsFunc(checks, func(c PRCheck) bool { return strings.EqualFold(c.Name, who) }) {
@@ -716,15 +722,39 @@ func (s *Service) reviewerReports(ctx context.Context, pr *PullRequest, pol Merg
 			}
 			continue
 		}
+		trustedBot, err := s.isTrustedRelayedReviewBotErr(ctx, s.db.R, who)
+		if err != nil {
+			return 0, nil, err
+		}
 		// On a head that carried an earlier review (WP-1808), a post on the
 		// head whose diff it has, or on any head that carried from that one,
 		// counts; a post on another head (a late review of an older diff)
-		// does not, however recent.
+		// does not, however recent. A mirror-relayed event counts only when
+		// posted by the forge's mirror account with a valid source forge kind
+		// and the relayed author is either an allowlisted review bot or a
+		// mapped Waypoint person on that source forge (WP-2705).
 		var n int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND actor = ? COLLATE NOCASE
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ?
+			AND (
+				(relayed_from = '' AND relay_author = '' AND actor = ? COLLATE NOCASE
+					AND (? = '' OR lower(actor) != lower(?)))
+				OR (relayed_from NOT IN ('', 'mirror') AND relay_author != '' AND relay_author = ? COLLATE NOCASE
+					AND ? != '' AND lower(actor) = lower(?)
+					AND (? OR EXISTS (
+						SELECT 1 FROM forge_people fp
+						JOIN forges g ON g.id = fp.forge_id
+						WHERE g.kind = pr_events.relayed_from
+						  AND fp.login = ? COLLATE NOCASE
+						  AND fp.user_id IS NOT NULL
+						  AND (g.mirror_account = '' OR lower(g.mirror_account) != lower(fp.login))
+					)))
+			)
 			AND kind IN ('commented','reviewed','approved','changes_requested') AND (sha IN (?, ?) OR (sha = '' AND created_at >= ?)
 				OR (? AND sha IN (SELECT head_sha FROM reviewed_heads WHERE pr_id = ? AND carried = 1 AND content_sha = ?)))`,
-			pr.ID, who, pr.HeadSHA, pr.contentHeadSHA(), since.UnixMilli(),
+			pr.ID,
+			who, mirror, mirror,
+			who, mirror, mirror, trustedBot, who,
+			pr.HeadSHA, pr.contentHeadSHA(), since.UnixMilli(),
 			pr.contentHeadSHA() != pr.HeadSHA, pr.ID, pr.contentHeadSHA()).Scan(&n); err != nil {
 			return 0, nil, err
 		}
@@ -809,16 +839,16 @@ func hasStep(steps []Action, typ string) bool {
 // otherwise wait it out again for its own words (WP-455). Zero when nothing
 // was.
 func (s *Service) lastPosted(ctx context.Context, pr *PullRequest) (time.Time, string, error) {
-	var kind, actor, ext string
+	var kind, actor, relayAuthor, ext string
 	var at int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT kind, actor, ext_id, created_at FROM pr_events WHERE pr_id = ? AND kind IN ('commented','reviewed','approved','changes_requested') AND own = 0
-		ORDER BY created_at DESC, id DESC LIMIT 1`, pr.ID).Scan(&kind, &actor, &ext, &at)
+	err := s.db.R.QueryRowContext(ctx, `SELECT kind, actor, relay_author, ext_id, created_at FROM pr_events WHERE pr_id = ? AND kind IN ('commented','reviewed','approved','changes_requested') AND own = 0
+		ORDER BY created_at DESC, id DESC LIMIT 1`, pr.ID).Scan(&kind, &actor, &relayAuthor, &ext, &at)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, "", err
 	}
 	what := ""
 	if at > 0 {
-		who := cmp(actor, "someone")
+		who := cmp(relayAuthor, cmp(actor, "someone"))
 		switch {
 		case kind != "commented":
 			what = "review by " + who
