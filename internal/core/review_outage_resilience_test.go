@@ -166,7 +166,7 @@ func TestProviderRecoveryAutoRequeuesFailedReviews(t *testing.T) {
 }
 
 // TestMergeHoldDoesNotSilentlyExpireWhileWaypointReviewActive proves WP-2889:
-// on a repo with ReviewWaitMinutes = 30 and review_gate off (like Jess/waypoint),
+// on a repo with ReviewWaitMinutes = 30 and review_gate off,
 // passing the 30m ReviewWaitMinutes deadline must NOT silently clear the merge
 // hold while Waypoint's own review bot_run for that head is still queued,
 // retrying, or running. Babysitter round settling (WP-2841) still unblocks,
