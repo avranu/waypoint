@@ -188,18 +188,67 @@ func baseRedPendingWaitText(baseRef, tip string, failed []string) string {
 	return fmt.Sprintf("%s (new %s tip %s CI is still pending)", baseRedWaitText(baseRef, failed), base, short(tip))
 }
 
-// baseBranchRed remembers the last observed failing jobs on a base branch
-// (keyed by forge, repo, and branch rather than per babysit) so pending CI
-// windows — both new pushes and CI re-runs on an already-broken tip — carry
-// forward failing base jobs until the base tip settles or each job passes
-// (WP-2832, audits 6107.5, 6122.4, 6145.2, 6160.1).
+// baseBranchRed remembers the per-job failing state on a base branch (keyed by
+// forge, repo, and branch) across pending CI windows — new pushes, partial
+// pending failures, and CI re-runs — until the base tip settles or each job
+// passes (WP-2832, audits 6107.5, 6122.4, 6145.2, 6160.1, 6822.3, c12244, c12245).
 type baseBranchRed struct {
-	Tip  string   `json:"tip"`
-	Jobs []string `json:"jobs"`
+	Tip    string   `json:"tip"`
+	RefTip string   `json:"ref_tip,omitempty"`
+	Jobs   []string `json:"jobs"`
 }
 
 func baseBranchRedKey(forgeID int64, repo, branch string) string {
 	return fmt.Sprintf("base_red:%d:%s:%s", forgeID, strings.ToLower(repo), branch)
+}
+
+func jobSet(jobs []string) map[string]bool {
+	if len(jobs) == 0 {
+		return map[string]bool{}
+	}
+	m := make(map[string]bool, len(jobs))
+	for _, j := range jobs {
+		m[j] = true
+	}
+	return m
+}
+
+// advanceBaseRed is the single per-job state transition for a base branch tip:
+// a settled tip's failing set is strictly its live failures; a pending tip
+// carries prior failures unioned with live failures, minus jobs that have
+// already passed (non-skipped) on the tip.
+func advanceBaseRed(settled bool, prior map[string]bool, liveChecks []CommitCheck) map[string]bool {
+	liveFailing, livePassed := baseJobStates(liveChecks)
+	if settled {
+		return liveFailing
+	}
+	out := maps.Clone(liveFailing)
+	if out == nil {
+		out = map[string]bool{}
+	}
+	for j := range prior {
+		if !livePassed[j] {
+			out[j] = true
+		}
+	}
+	return out
+}
+
+func baseRefTip(tip, before string, beforeSettled bool, beforeFailing map[string]bool, mem baseBranchRed, liveFailing, prevFailing map[string]bool) string {
+	switch {
+	case len(liveFailing) > 0 || len(prevFailing) > 0:
+		return tip
+	case mem.Tip != "" && sameSHA(mem.Tip, tip):
+		return cmp(mem.RefTip, mem.Tip)
+	case before != "" && !sameSHA(before, tip) && beforeSettled && len(beforeFailing) > 0:
+		return before
+	case mem.Tip != "":
+		return cmp(mem.RefTip, mem.Tip)
+	case before != "" && !sameSHA(before, tip):
+		return before
+	default:
+		return tip
+	}
 }
 
 func (s *Service) loadBaseBranchRed(ctx context.Context, forgeID int64, repo, branch string) baseBranchRed {
@@ -215,7 +264,7 @@ func (s *Service) saveBaseBranchRed(ctx context.Context, forgeID int64, repo, br
 	slices.Sort(st.Jobs)
 	st.Jobs = slices.Compact(st.Jobs)
 	cur := s.loadBaseBranchRed(ctx, forgeID, repo, branch)
-	if sameSHA(cur.Tip, st.Tip) && slices.Equal(cur.Jobs, st.Jobs) {
+	if sameSHA(cur.Tip, st.Tip) && sameSHA(cur.RefTip, st.RefTip) && slices.Equal(cur.Jobs, st.Jobs) {
 		return
 	}
 	v, err := json.Marshal(st)
@@ -232,93 +281,187 @@ func (s *Service) clearBaseBranchRed(ctx context.Context, forgeID int64, repo, b
 	}
 }
 
+func isSettledCIState(state string) bool {
+	return state == CIPassed || state == CIFailed || state == CINone
+}
+
+func queryChecksTx(ctx context.Context, t *tx, forgeID int64, repo, sha string) (settled bool, checks []CommitCheck, err error) {
+	var headID int64
+	var state string
+	err = t.QueryRowContext(ctx, `SELECT id, state FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`,
+		forgeID, repo, sha).Scan(&headID, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
+	}
+	crows, err := t.QueryContext(ctx, `SELECT name, state, description FROM ci_checks WHERE head_id = ?`, headID)
+	if err != nil {
+		return false, nil, err
+	}
+	defer crows.Close()
+	for crows.Next() {
+		var c CommitCheck
+		if err := crows.Scan(&c.Name, &c.State, &c.Description); err != nil {
+			return false, nil, err
+		}
+		checks = append(checks, c)
+	}
+	return isSettledCIState(state), checks, crows.Err()
+}
+
 // syncBaseBranchRedTx keeps branch-scoped base_red state aligned with CI
-// refreshes on tracked branch tips. It runs inside refreshHead's write
-// transaction before ci_checks and ci_heads are overwritten, so a CI re-run
-// transitioning a broken base tip from failed to pending snapshots the tip's
-// failing jobs atomically before they become pending (audit 6160.1).
+// refreshes on base branches targeted by open/draft PRs (or branches with an
+// existing base_red row). It runs inside refreshHead's write transaction before
+// ci_checks and ci_heads are overwritten, applying the per-job advanceBaseRed
+// transition across settled, partial-pending, rerun, and multi-commit windows
+// (audits 6160.1, 6822.3, c12244, c12245).
 func (s *Service) syncBaseBranchRedTx(ctx context.Context, t *tx, forgeID int64, repo, sha string, headID int64, state string, checks []CommitCheck) {
-	rows, err := t.QueryContext(ctx, `SELECT branch FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_sha = ?`,
+	rows, err := t.QueryContext(ctx, `SELECT branch, before_sha FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_sha = ?`,
 		forgeID, repo, sha)
 	if err != nil {
 		s.log.DebugContext(ctx, "read tracked branches for base-red sync", "repo", repo, "sha", short(sha), "err", err)
 		return
 	}
-	var branches []string
+	type trackedBranch struct {
+		branch string
+		before string
+	}
+	var all []trackedBranch
 	for rows.Next() {
-		var branch string
-		if rows.Scan(&branch) == nil && branch != "" {
-			branches = append(branches, branch)
+		var tb trackedBranch
+		if rows.Scan(&tb.branch, &tb.before) == nil && tb.branch != "" {
+			all = append(all, tb)
 		}
 	}
 	rows.Close()
-	if len(branches) == 0 {
+	if len(all) == 0 {
 		return
 	}
 
-	upsert := func(jobs []string) {
-		v, merr := json.Marshal(baseBranchRed{Tip: sha, Jobs: jobs})
+	type branchTarget struct {
+		branch string
+		before string
+		mem    baseBranchRed
+		hasMem bool
+	}
+	var targets []branchTarget
+	for _, tb := range all {
+		var mem baseBranchRed
+		var raw string
+		hasMem := t.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`,
+			baseBranchRedKey(forgeID, repo, tb.branch)).Scan(&raw) == nil && raw != ""
+		if hasMem {
+			_ = json.Unmarshal([]byte(raw), &mem)
+		}
+		var targeted int
+		_ = t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state IN ('open','draft'))`,
+			forgeID, repo, tb.branch).Scan(&targeted)
+		if targeted == 0 && !hasMem {
+			continue
+		}
+		targets = append(targets, branchTarget{branch: tb.branch, before: tb.before, mem: mem, hasMem: hasMem})
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	upsert := func(branch string, st baseBranchRed) {
+		st.Jobs = slices.Clone(st.Jobs)
+		slices.Sort(st.Jobs)
+		st.Jobs = slices.Compact(st.Jobs)
+		v, merr := json.Marshal(st)
 		if merr != nil {
 			s.log.WarnContext(ctx, "marshal base-branch red state during CI refresh", "repo", repo, "sha", short(sha), "err", merr)
 			return
 		}
-		for _, branch := range branches {
-			if _, err := t.ExecContext(ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-				baseBranchRedKey(forgeID, repo, branch), string(v)); err != nil {
-				s.log.WarnContext(ctx, "save base-branch red state during CI refresh", "repo", repo, "branch", branch, "err", err)
-			}
+		if _, err := t.ExecContext(ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			baseBranchRedKey(forgeID, repo, branch), string(v)); err != nil {
+			s.log.WarnContext(ctx, "save base-branch red state during CI refresh", "repo", repo, "branch", branch, "err", err)
 		}
 	}
-	clearAll := func() {
-		for _, branch := range branches {
-			if _, err := t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`,
-				baseBranchRedKey(forgeID, repo, branch)); err != nil {
-				s.log.WarnContext(ctx, "clear base-branch red state during CI refresh", "repo", repo, "branch", branch, "err", err)
-			}
+	clearOne := func(branch string) {
+		if _, err := t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`,
+			baseBranchRedKey(forgeID, repo, branch)); err != nil {
+			s.log.WarnContext(ctx, "clear base-branch red state during CI refresh", "repo", repo, "branch", branch, "err", err)
 		}
 	}
 
+	liveFailing, _ := baseJobStates(checks)
 	switch state {
 	case CIFailed:
-		failing, _ := baseJobStates(checks)
-		if len(failing) > 0 {
-			upsert(slices.Sorted(maps.Keys(failing)))
+		if len(liveFailing) > 0 {
+			jobs := slices.Sorted(maps.Keys(liveFailing))
+			for _, tb := range targets {
+				upsert(tb.branch, baseBranchRed{Tip: sha, RefTip: sha, Jobs: jobs})
+			}
 		} else {
-			clearAll()
-		}
-	case CIPassed, CINone:
-		clearAll()
-	case CIPending:
-		var prevState string
-		if err := t.QueryRowContext(ctx, `SELECT state FROM ci_heads WHERE id = ?`, headID).Scan(&prevState); err != nil || prevState != CIFailed {
-			return
-		}
-		crows, err := t.QueryContext(ctx, `SELECT name, state, description FROM ci_checks WHERE head_id = ?`, headID)
-		if err != nil {
-			return
-		}
-		var prevChecks []CommitCheck
-		for crows.Next() {
-			var c CommitCheck
-			if crows.Scan(&c.Name, &c.State, &c.Description) == nil {
-				prevChecks = append(prevChecks, c)
+			for _, tb := range targets {
+				if tb.hasMem {
+					clearOne(tb.branch)
+				}
 			}
 		}
-		crows.Close()
-		prevFailing, _ := baseJobStates(prevChecks)
-		if len(prevFailing) > 0 {
-			upsert(slices.Sorted(maps.Keys(prevFailing)))
+	case CIPassed, CINone:
+		for _, tb := range targets {
+			if tb.hasMem {
+				clearOne(tb.branch)
+			}
+		}
+	case CIPending:
+		// Read the head's previous per-job states unconditionally (not gated on
+		// aggregate CIFailed) so re-running a failed job while another workflow
+		// is still pending preserves its failure (c12244).
+		var prevFailing map[string]bool
+		if crows, err := t.QueryContext(ctx, `SELECT name, state, description FROM ci_checks WHERE head_id = ?`, headID); err == nil {
+			var prevChecks []CommitCheck
+			for crows.Next() {
+				var c CommitCheck
+				if crows.Scan(&c.Name, &c.State, &c.Description) == nil {
+					prevChecks = append(prevChecks, c)
+				}
+			}
+			crows.Close()
+			prevFailing, _ = baseJobStates(prevChecks)
+		}
+		for _, tb := range targets {
+			var prior map[string]bool
+			var beforeSettled bool
+			var beforeFailing map[string]bool
+			switch {
+			case tb.mem.Tip != "" && sameSHA(tb.mem.Tip, sha):
+				prior = jobSet(tb.mem.Jobs)
+			case tb.before != "" && !sameSHA(tb.before, sha):
+				bs, bchecks, berr := queryChecksTx(ctx, t, forgeID, repo, tb.before)
+				if berr != nil {
+					continue
+				}
+				beforeSettled = bs
+				beforeFailing, _ = baseJobStates(bchecks)
+				prior = advanceBaseRed(beforeSettled, jobSet(tb.mem.Jobs), bchecks)
+			default:
+				prior = jobSet(tb.mem.Jobs)
+			}
+			for j := range prevFailing {
+				prior[j] = true
+			}
+			next := advanceBaseRed(false, prior, checks)
+			if len(next) > 0 {
+				refTip := baseRefTip(sha, tb.before, beforeSettled, beforeFailing, tb.mem, liveFailing, prevFailing)
+				upsert(tb.branch, baseBranchRed{
+					Tip:    sha,
+					RefTip: refTip,
+					Jobs:   slices.Sorted(maps.Keys(next)),
+				})
+			} else if tb.hasMem || len(prior) > 0 {
+				// Record the cleared pending tip so a later pending refresh or
+				// push does not resurrect jobs that already passed here (c12245);
+				// cleared once the branch settles green.
+				upsert(tb.branch, baseBranchRed{Tip: sha})
+			}
 		}
 	}
-}
-
-func failedJobList(failed []string) []string {
-	jobs := make([]string, 0, len(failed))
-	for _, name := range failed {
-		jobs = append(jobs, checkJob(name))
-	}
-	slices.Sort(jobs)
-	return slices.Compact(jobs)
 }
 
 // baseTipCISettled reports whether tip has a settled CI state stored in
@@ -335,18 +478,13 @@ func (s *Service) baseTipCISettled(ctx context.Context, pr *PullRequest, tip str
 	if err != nil {
 		return false, err
 	}
-	return state == CIPassed || state == CIFailed || state == CINone, nil
+	return isSettledCIState(state), nil
 }
 
 // effectiveBaseRed returns the base branch's current tip, the reference tip
 // for fixesBase checks, the jobs currently considered failing on pr.BaseRef,
-// and whether tip's CI is still unsettled (pending).
-//
-// When tip's CI has settled, failing is strictly tip's live failing jobs. When
-// tip's CI is pending, failing is the union of tip's already-failed jobs and
-// carried prior failing jobs (from tip itself on a CI re-run, or from
-// before_sha / branch memory on a newly pushed tip), minus any job that has
-// already passed (non-skipped) on tip (audits 6107.5, 6145.2, 6160.1).
+// and whether tip's CI is still unsettled (pending), using the same
+// advanceBaseRed per-job transition as syncBaseBranchRedTx.
 func (s *Service) effectiveBaseRed(ctx context.Context, pr *PullRequest, syncMem bool) (tip, refTip string, failing map[string]bool, pending bool, err error) {
 	tip, before, err := s.baseBranchTip(ctx, pr)
 	if err != nil || tip == "" {
@@ -360,13 +498,14 @@ func (s *Service) effectiveBaseRed(ctx context.Context, pr *PullRequest, syncMem
 	if err != nil {
 		return "", "", nil, false, err
 	}
-	liveFailing, livePassed := baseJobStates(checks)
+	liveFailing, _ := baseJobStates(checks)
 	if settled {
 		if syncMem {
 			if len(liveFailing) > 0 {
 				s.saveBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef, baseBranchRed{
-					Tip:  tip,
-					Jobs: slices.Sorted(maps.Keys(liveFailing)),
+					Tip:    tip,
+					RefTip: tip,
+					Jobs:   slices.Sorted(maps.Keys(liveFailing)),
 				})
 			} else {
 				s.clearBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef)
@@ -376,69 +515,41 @@ func (s *Service) effectiveBaseRed(ctx context.Context, pr *PullRequest, syncMem
 	}
 
 	mem := s.loadBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef)
-	var prior []string
-	refTip = tip
+	var prior map[string]bool
+	var beforeSettled bool
+	var beforeFailing map[string]bool
 	switch {
 	case mem.Tip != "" && sameSHA(mem.Tip, tip):
-		// CI is being re-run on the same tip already observed failing;
-		// before_sha is an older commit and must not clear this hold.
-		prior = mem.Jobs
+		prior = jobSet(mem.Jobs)
 	case before != "" && !sameSHA(before, tip):
-		beforeSettled, berr := s.baseTipCISettled(ctx, pr, before)
+		bs, berr := s.baseTipCISettled(ctx, pr, before)
 		if berr != nil {
 			return "", "", nil, false, berr
 		}
-		prevRed, perr := s.baseFailingAt(ctx, pr, before)
-		if perr != nil {
-			return "", "", nil, false, perr
+		bchecks, cerr := s.shaChecks(ctx, pr.ForgeID, pr.Repo, before)
+		if cerr != nil {
+			return "", "", nil, false, cerr
 		}
-		if beforeSettled {
-			if len(prevRed) > 0 {
-				prior = slices.Sorted(maps.Keys(prevRed))
-				refTip = before
-				if syncMem {
-					s.saveBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef, baseBranchRed{
-						Tip:  before,
-						Jobs: prior,
-					})
-				}
-			} else if syncMem {
-				s.clearBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef)
-			}
-		} else {
-			merged := maps.Clone(prevRed)
-			if merged == nil {
-				merged = map[string]bool{}
-			}
-			for _, j := range mem.Jobs {
-				merged[j] = true
-			}
-			prior = slices.Sorted(maps.Keys(merged))
-			if mem.Tip != "" {
-				refTip = mem.Tip
+		beforeSettled = bs
+		beforeFailing, _ = baseJobStates(bchecks)
+		prior = advanceBaseRed(beforeSettled, jobSet(mem.Jobs), bchecks)
+		if syncMem && beforeSettled {
+			if len(beforeFailing) > 0 {
+				s.saveBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef, baseBranchRed{
+					Tip:    before,
+					RefTip: before,
+					Jobs:   slices.Sorted(maps.Keys(beforeFailing)),
+				})
 			} else {
-				refTip = before
+				s.clearBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef)
 			}
 		}
 	default:
-		prior = mem.Jobs
-		if mem.Tip != "" {
-			refTip = mem.Tip
-		}
+		prior = jobSet(mem.Jobs)
 	}
 
-	combined := maps.Clone(liveFailing)
-	if combined == nil {
-		combined = map[string]bool{}
-	}
-	for _, j := range prior {
-		if !livePassed[j] {
-			combined[j] = true
-		}
-	}
-	if len(liveFailing) > 0 && len(prior) == 0 {
-		refTip = tip
-	}
+	combined := advanceBaseRed(false, prior, checks)
+	refTip = baseRefTip(tip, before, beforeSettled, beforeFailing, mem, liveFailing, nil)
 	return tip, refTip, combined, true, nil
 }
 
@@ -555,7 +666,7 @@ func (s *Service) waitForBaseRed(ctx context.Context, b *Babysit, pr *PullReques
 		return false
 	}
 	if !allFailedBaseRed(failed, baseRed) {
-		if (waitingBaseRed && !pending && !anyFailedBaseRed(failed, baseRed)) || s.updatePendingForHead(pr) {
+		if (waitingBaseRed && !anyFailedBaseRed(failed, baseRed)) || s.updatePendingForHead(pr) {
 			return s.syncAfterBaseRecovery(ctx, b, pr)
 		}
 		return false
@@ -603,15 +714,42 @@ func parkedChecksBase(r *BabysitRound, failed []string) bool {
 	return allFailedBaseRed(failed, parkedJobs)
 }
 
+// pendingBaseRecoveredFor reports whether a still-pending base tip already
+// proves recovery for every job in failed (either every job in failed already
+// passed on tip, or before_sha settled without all of failed failing).
+func (s *Service) pendingBaseRecoveredFor(ctx context.Context, pr *PullRequest, tip string, failed []string) (bool, error) {
+	checks, err := s.shaChecks(ctx, pr.ForgeID, pr.Repo, tip)
+	if err != nil {
+		return false, err
+	}
+	_, livePassed := baseJobStates(checks)
+	if allFailedBaseRed(failed, livePassed) {
+		return true, nil
+	}
+	_, before, err := s.baseBranchTip(ctx, pr)
+	if err != nil || before == "" || sameSHA(before, tip) {
+		return false, err
+	}
+	settled, err := s.baseTipCISettled(ctx, pr, before)
+	if err != nil || !settled {
+		return false, err
+	}
+	prevRed, err := s.baseFailingAt(ctx, pr, before)
+	if err != nil {
+		return false, err
+	}
+	return !allFailedBaseRed(failed, prevRed), nil
+}
+
 // unparkBaseRed releases a PR already parked solely over failed checks when
 // every currently failing check either is covered by effectiveBaseRed (with no
-// base fix) or was recorded as RoundBase on the parked round, and no live
-// conflict, comment work, audit work, or churn hold remains (audits 6107.2,
-// 6122.1, 6122.2, 6145.1, 6145.2, 6160.1, WP-2832). An explicit assessor
-// question or request wait is preserved unless the parked round itself was
-// solely RoundBase (or, for a request wait without an explicit question, every
-// failing check was RoundBase and the wait came from sharedWaits rather than a
-// named request).
+// base fix) or was recorded as RoundBase on the parked round and the base has
+// recovered, with no live conflict, comment work, audit work, or churn hold
+// remaining (audits 6107.2, 6122.1, 6122.2, 6145.1, 6145.2, 6160.1, 6822.1,
+// 6822.2, WP-2832). An explicit assessor question or request wait is preserved
+// unless the parked round itself was solely RoundBase (or, for a request wait
+// without an explicit question, every failing check was RoundBase and the wait
+// came from sharedWaits rather than a named request).
 func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest) bool {
 	r := lastRound(b)
 	if r == nil || pr.Outside || r.Parked == "" || r.Reply != "" ||
@@ -663,7 +801,6 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 		return false
 	}
 	var msg string
-	var seedPending []string
 	coveredByBase := tip != "" && allFailedBaseRed(failed, baseRed) && (!pending || baseParked)
 	if coveredByBase {
 		fixes, err := s.fixesBase(ctx, pr, refTip, baseRed)
@@ -680,30 +817,16 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 			return false
 		}
 		if tip != "" && pending {
-			_, before, berr := s.baseBranchTip(ctx, pr)
-			if berr != nil {
+			recovered, rerr := s.pendingBaseRecoveredFor(ctx, pr, tip, failed)
+			if rerr != nil || !recovered {
+				// Base CI has not yet reported on these jobs (and before_sha is
+				// not settled green): keep the park until base CI says
+				// something rather than writing a PR's own failures into
+				// branch-wide base_red memory (audit 6822.2).
 				return false
 			}
-			beforeRecovered := false
-			if before != "" && !sameSHA(before, tip) {
-				if settled, serr := s.baseTipCISettled(ctx, pr, before); serr != nil {
-					return false
-				} else if settled {
-					prevRed, perr := s.baseFailingAt(ctx, pr, before)
-					if perr != nil {
-						return false
-					}
-					beforeRecovered = !allFailedBaseRed(failed, prevRed)
-				}
-			}
-			if !beforeRecovered {
-				msg = baseRedPendingWaitText(pr.BaseRef, tip, failed)
-				seedPending = failedJobList(failed)
-			}
 		}
-		if msg == "" {
-			msg = fmt.Sprintf("rechecking previously base-red check%s on %s: %s", plural(len(failed)), short(pr.HeadSHA), joinAnd(failed))
-		}
+		msg = fmt.Sprintf("rechecking previously base-red check%s on %s: %s", plural(len(failed)), short(pr.HeadSHA), joinAnd(failed))
 	}
 	r.Reply = capText(fmt.Sprintf("Released from park: %s.", msg), 4000)
 	raw, err := json.Marshal(b.Rounds)
@@ -717,25 +840,9 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 		return false
 	}
 	s.withdrawParkRequest(ctx, b, r)
-	if len(seedPending) > 0 && tip != "" {
-		mem := s.loadBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef)
-		merged := map[string]bool{}
-		if sameSHA(mem.Tip, tip) {
-			for _, j := range mem.Jobs {
-				merged[j] = true
-			}
-		}
-		for _, j := range seedPending {
-			merged[j] = true
-		}
-		s.saveBaseBranchRed(ctx, pr.ForgeID, pr.Repo, pr.BaseRef, baseBranchRed{
-			Tip:  tip,
-			Jobs: slices.Sorted(maps.Keys(merged)),
-		})
-	}
-	if coveredByBase || len(seedPending) > 0 {
+	if coveredByBase {
 		s.baseRed.LoadOrStore(baseRedRereadKey(pr.ForgeID, pr.Repo, tip), s.now())
-	} else if tip != "" && !pending && !anyFailedBaseRed(failed, baseRed) {
+	} else if tip != "" && !anyFailedBaseRed(failed, baseRed) {
 		if s.syncAfterBaseRecovery(ctx, b, pr) {
 			return true
 		}
