@@ -739,7 +739,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	switch intent {
 	case ShipAuto, ShipReview:
-		if existing && intent != ShipReview && !in.requireReview {
+		if existing && intent != ShipReview {
 			return true, "", "", nil
 		}
 	case ShipSkip:
@@ -749,7 +749,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	default:
 		return false, "", "", invalid("review must be auto, review, pr or skip")
 	}
-	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview || in.requireReview)
+	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
 	if err != nil {
 		return false, "", "", err
 	}
@@ -768,9 +768,11 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 				return true, "", "", nil
 			}
 			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, p.ID, 0, kernel.FirstNonEmpty(in.For, in.Issue), repo, head, in.Reason), nil
-		case (intent == ShipReview || in.requireReview) && existing:
+		case in.requireReview && !in.byWaypoint:
+			return false, "", "", invalid("Cannot schedule mandatory adversarial review: %s", g.no)
+		case intent == ShipReview && existing:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + "; the pull request stays open.", nil
-		case intent == ShipReview || in.requireReview:
+		case intent == ShipReview:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + ", so the pull request opens without it.", nil
 		case g.wanted && g.issueID != 0 && s.ownReviewed(ctx, g, in.HeadTime):
 			return true, "", "", nil
@@ -831,27 +833,16 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	scheduled := false
 	scheduleFor := func(why string, replace int64, skip string) error {
-		prev, mode := replace, priorReplace
-		if prev == 0 && skip == "" && id != 0 {
-			prev, mode = id, priorSupersede
-		} else if prev == 0 {
-			mode = priorNone
+		retire := int64(0)
+		if replace == 0 && skip == "" && id != 0 && state != RoundPending && state != RoundRunning {
+			retire = id
 		}
-		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, prev, mode, why, skip, assess())
+		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, retire, why, skip, assess())
 		scheduled = scheduled || err == nil
 		return err
 	}
 	schedule := func(replace int64, skip string) error {
 		return scheduleFor(roundReplaced, replace, skip)
-	}
-	scheduleSettled := func() error {
-		prev, mode := int64(0), priorNone
-		if roundDecidable(state, started) {
-			prev, mode = id, priorFinishSettled
-		}
-		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, prev, mode, "", "", assess())
-		scheduled = scheduled || err == nil
-		return err
 	}
 	startOver := func() (string, error) {
 		if err := scheduleFor(roundRestarted, id, ""); err != nil {
@@ -933,32 +924,16 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	case ShipAuto:
 		reasked := false
 		if state == RoundSkipped {
-			if in.requireReview {
-				state = ""
-			} else {
-				byRule, err := s.skippedByRule(ctx, id)
-				if err != nil {
-					return false, "", "", err
-				}
-				deferred, err := s.quotaDeferredRound(ctx, id)
-				if err != nil {
-					return false, "", "", err
-				}
-				if byRule || deferred {
-					state = ""
-				}
-			}
-		}
-		if in.requireReview && !in.byWaypoint && id != 0 && roundDecidable(state, started) {
-			needsNew, err := s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, true, false)
+			byRule, err := s.skippedByRule(ctx, id)
 			if err != nil {
 				return false, "", "", err
 			}
-			if needsNew {
-				if err := scheduleSettled(); err != nil {
-					return false, "", "", err
-				}
-				return false, waitHeld(), "A review already finished on this change; another is scheduled for what was committed since.", nil
+			deferred, err := s.quotaDeferredRound(ctx, id)
+			if err != nil {
+				return false, "", "", err
+			}
+			if byRule || deferred {
+				state = ""
 			}
 		}
 		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
@@ -972,18 +947,13 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			}
 			againNotice = n
 		}
-		if state == RoundFailed && !started && in.requireReview {
-			state = ""
-		}
 		if state == RoundInterrupted {
-			if !in.requireReview {
-				again, err := askAgainAfterInterruptFor(ctx, s.db.R, g.x.ID, g.issueID, head)
-				if err != nil {
-					return false, "", "", err
-				}
-				if !again {
-					return true, "", fmt.Sprintf("%s's adversarial review was interrupted %d times before it reported, so the pull request goes ahead without it. To review it anyway: `wp ship --review`.", g.label(), reviewInterruptsMax), nil
-				}
+			again, err := askAgainAfterInterruptFor(ctx, s.db.R, g.x.ID, g.issueID, head)
+			if err != nil {
+				return false, "", "", err
+			}
+			if !again {
+				return true, "", fmt.Sprintf("%s's adversarial review was interrupted %d times before it reported, so the pull request goes ahead without it. To review it anyway: `wp ship --review`.", g.label(), reviewInterruptsMax), nil
 			}
 			state, reasked = "", true
 		}
@@ -991,7 +961,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			return true, "", againNotice, nil
 		}
 		var own ownReview
-		if !in.requireReview && g.issueID != 0 {
+		if g.issueID != 0 {
 			own, err = s.ownReviewFor(ctx, g)
 			if err != nil {
 				return false, "", "", err
@@ -1049,7 +1019,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			}
 		}
 		if state == "" {
-			if tr := assess(); !in.requireReview && tr.decision.Action == triageSkip {
+			if tr := assess(); tr.decision.Action == triageSkip {
 				if err := schedule(0, tr.roundReason()); err != nil {
 					return false, "", "", err
 				}
@@ -1114,20 +1084,8 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		}
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
-		if hasBeforePR && !in.byWaypoint && id != 0 {
-			needsNew, err := s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, in.requireReview, true)
-			if err != nil {
-				return false, "", "", err
-			}
-			if needsNew {
-				if err := scheduleSettled(); err != nil {
-					return false, "", "", err
-				}
-				return false, waitHeld(), "A review already finished on this change; another is scheduled for what was committed since.", nil
-			}
-		}
 		if cliPolledSession(g.x) && hasBeforePR {
-			if !in.byWaypoint && id != 0 {
+			if id != 0 && !in.byWaypoint {
 				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 			}
 			held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
@@ -1144,32 +1102,46 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		err = schedule(id, "")
 	case state == RoundDone && in.Force:
 		notice = "A review already finished on this change; another is scheduled, as asked."
-		settled, _, _, serr := s.roundSettledCoverage(ctx, id, ended, true)
-		if serr != nil {
-			return false, "", "", serr
-		}
-		if settled {
-			err = scheduleSettled()
-		} else {
-			err = schedule(0, "")
-		}
+		err = schedule(0, "")
 	case state == RoundDone:
-		needsNew := false
-		if !in.byWaypoint {
-			needsNew, err = s.roundSettledNeedsNewReview(ctx, actor, bp, id, ended, in.HeadTime, in.HeadSHA, in.requireReview, true)
-			if err != nil {
-				return false, "", "", err
+		// If the finished round still awaits marks or mark-check resolution,
+		// report through reviewAgain instead of abandoning in-flight marks/checks
+		// when fixes are committed (WP-2834).
+		if hasBeforePR && !in.byWaypoint && id != 0 {
+			rIn, rerr := s.roundInOf(ctx, id)
+			if rerr != nil {
+				return false, "", "", rerr
+			}
+			awaiting := rIn.Undecided > 0 ||
+				rIn.Check == checkQueued || rIn.Check == checkRunning || rIn.Check == checkDisagreed || rIn.Check == checkResolvedFixed ||
+				(rIn.Decisions == 0 && rIn.Decided > 0)
+			if awaiting {
+				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
+				held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
+				if err != nil || held != "" {
+					return false, held, n, err
+				}
+				return true, "", n, nil
 			}
 		}
-		if !needsNew {
+		unchanged := in.HeadTime > 0 && (in.HeadTime+1)*1000 <= ended
+		if explicitSHA := strings.TrimSpace(in.HeadSHA); explicitSHA != "" && hasBeforePR && id != 0 {
+			covered, cerr := s.roundCoveredSHA(ctx, id)
+			if cerr != nil {
+				return false, "", "", cerr
+			}
+			if covered != "" {
+				unchanged = sameSHA(explicitSHA, covered)
+			}
+		}
+		if unchanged {
 			if id != 0 && !in.byWaypoint {
 				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 			}
 			notice = "A review already finished on this change and nothing was committed since, so the pull request opens now. To review it again anyway: `wp ship --review --force`."
 			if existing {
 				notice = "A review already finished on this change and nothing was committed since; its pull request is open. To review it again anyway: `wp ship --review --force`."
-			}
-			if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+			} else if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
 				return false, held, n, err
 			} else if n != "" {
 				notice = joinNotes(notice, n)
@@ -1177,7 +1149,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			return true, "", notice, nil
 		}
 		notice = "A review already finished on this change; another is scheduled for what was committed since."
-		err = scheduleSettled()
+		err = schedule(0, "")
 	default:
 		err = schedule(0, "")
 	}
@@ -1513,15 +1485,6 @@ func (s *Service) roundBeforeResume(ctx context.Context, q queryer, session, iss
 	return id, state, ended, started, err
 }
 
-type priorRoundMode int
-
-const (
-	priorNone priorRoundMode = iota
-	priorReplace
-	priorFinishSettled
-	priorSupersede
-)
-
 // scheduleRound records the run's round before its pull request: pending,
 // so the session's next Stop makes it due, or, with skip, skipped for that
 // reason (so no round runs after the pull request either). replace is a
@@ -1531,14 +1494,10 @@ const (
 // nothing is, so two at once don't schedule two reviews. tr is the round's
 // triage (WP-692), recorded with it.
 func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace int64, replaceWhy, skip string, tr *triageRow) error {
-	mode := priorNone
-	if replace != 0 {
-		mode = priorReplace
-	}
-	return s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, mode, replaceWhy, skip, tr)
+	return s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, 0, replaceWhy, skip, tr)
 }
 
-func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, prev int64, mode priorRoundMode, replaceWhy, skip string, tr *triageRow) error {
+func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace, retire int64, replaceWhy, skip string, tr *triageRow) error {
 	raw, _ := json.Marshal(bp)
 	at := s.nowMS()
 	s.raced(ctx)
@@ -1550,40 +1509,29 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 		if latest != seen {
 			return fmt.Errorf("another wp ship of %s was handling its adversarial review at the same moment and went first; end your turn, it carries the round on: %w", g.label(), ErrConflict)
 		}
-		if prev != 0 {
-			switch mode {
-			case priorReplace:
-				moved, err := s.setRound(ctx, t, prev, []string{RoundPending, RoundRunning}, RoundInterrupted, replaceWhy)
-				if err != nil {
+		if replace != 0 {
+			moved, err := s.setRound(ctx, t, replace, []string{RoundPending, RoundRunning}, RoundInterrupted, replaceWhy)
+			if err != nil {
+				return err
+			}
+			if moved && g.x != nil {
+				if err := s.stopRoundStep(ctx, t, g.x.ID, replace, "its review starts over"); err != nil {
 					return err
 				}
-				if moved && g.x != nil {
-					if err := s.stopRoundStep(ctx, t, g.x.ID, prev, "its review starts over"); err != nil {
-						return err
-					}
-				}
-			case priorFinishSettled:
-				res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', ended_at = coalesce(ended_at, ?), updated_at = ? WHERE id = ? AND state = 'running'`,
-					at, at, prev)
-				if err != nil {
+			}
+		} else if retire != 0 {
+			// Retire an already-terminal round (RoundDone/RoundFailed/etc.) so
+			// shipSettledRounds does not keep retrying it after a new round starts,
+			// without mutating RoundRunning or hiding taskless rounds from the loop
+			// ledger (againLoopOf filters ship_done=0 only when issue_id IS NULL).
+			if g.issueID != 0 {
+				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND state NOT IN ('pending', 'running') AND before_pr != '' AND json_valid(before_pr)`, retire); err != nil {
 					return err
 				}
-				if n, _ := res.RowsAffected(); n > 0 {
-					s.emitWorkLog(ctx, t, g.issueID, prev, RoundDone)
-				}
-				if g.x != nil {
-					if err := s.stopRoundStep(ctx, t, g.x.ID, prev, "another adversarial review starts for newer commits"); err != nil {
-						return err
-					}
-				}
-				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, prev); err != nil {
+			}
+			if g.x != nil {
+				if err := s.stopRoundStep(ctx, t, g.x.ID, retire, "another adversarial review starts"); err != nil {
 					return err
-				}
-			case priorSupersede:
-				if g.x != nil {
-					if err := s.stopRoundStep(ctx, t, g.x.ID, prev, "another adversarial review starts"); err != nil {
-						return err
-					}
 				}
 			}
 		}
@@ -1614,8 +1562,12 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 		}
 		return nil
 	})
-	if err == nil && prev != 0 {
-		s.cancelRoundAudits(ctx, prev)
+	if err == nil {
+		if replace != 0 {
+			s.cancelRoundAudits(ctx, replace)
+		} else if retire != 0 {
+			s.cancelRoundAudits(ctx, retire)
+		}
 	}
 	return err
 }

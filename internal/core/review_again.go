@@ -694,8 +694,7 @@ func readRoundBeforePR(ctx context.Context, q queryer, id int64) (*beforePR, err
 // roundAuditReviewedSHA returns the commit SHA that auditID reviewed, falling
 // back to the round's stored before_pr.HeadSHA (never ShippedHeadSHA) when
 // code_audits.to_sha is empty (e.g. session own-reports or legacy rows). SQL
-// read errors are returned so callers fail closed rather than skipping
-// moved-head checks (WP-2834).
+// read errors are returned so callers fail closed (WP-2834).
 func (s *Service) roundAuditReviewedSHA(ctx context.Context, round, auditID int64) (string, error) {
 	if auditID != 0 {
 		var toSHA string
@@ -718,19 +717,6 @@ func (s *Service) roundAuditReviewedSHA(ctx context.Context, round, auditID int6
 	return "", nil
 }
 
-// roundAuditFinishedAt returns code_audits.finished_at (ms) for auditID,
-// propagating non-ErrNoRows SQL read errors.
-func (s *Service) roundAuditFinishedAt(ctx context.Context, auditID int64) (int64, error) {
-	if auditID == 0 {
-		return 0, nil
-	}
-	var finishedAt int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(finished_at, 0) FROM code_audits WHERE id = ?`, auditID).Scan(&finishedAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-	return finishedAt, nil
-}
-
 // doneAuditSHA returns auditID's trimmed ToSHA when it finished with readable
 // output, or "" otherwise.
 func (s *Service) doneAuditSHA(ctx context.Context, auditID int64) (string, error) {
@@ -750,228 +736,58 @@ func (s *Service) doneAuditSHA(ctx context.Context, auditID int64) (string, erro
 	return "", nil
 }
 
-// checkSupersededByErr reports whether a recorded CheckErr on storedBP is as
-// new as (or newer than) check audit cid, invalidating cid's ToSHA as coverage
-// (Audit #6278.3).
-func (s *Service) checkSupersededByErr(ctx context.Context, storedBP *beforePR, cid int64) (bool, error) {
-	if storedBP == nil || storedBP.CheckErr == "" {
-		return false, nil
-	}
-	if storedBP.CheckErrAt == 0 || cid == 0 {
-		return true, nil
-	}
-	var checkCreated int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	return storedBP.CheckErrAt >= checkCreated, nil
-}
-
-// roundSettledCoverage reports whether round is already settled (either decided
-// to open by reviewAgain with no active/disagreed/post-fix mark check and no
-// blocking cap halt, or finished with zero findings) — as opposed to an
-// in-flight round still awaiting its review, findings marks, or mark-check
-// resolution — regardless of whether work_log.state is RoundDone or
-// RoundRunning. When settled is true, coveredSHA is the commit SHA the settled
-// round covers (empty if unavailable) and refTime (ms) is the fallback
-// completion timestamp when SHA comparison is unavailable (WP-2834).
-func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, allowCapReset bool) (settled bool, coveredSHA string, refTime int64, err error) {
-	var decisions int
-	var nextRound, decidedAt int64
-	var decidedArm string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*), coalesce(max(coalesce(next_round_id, 0)), 0), coalesce(max(coalesce(arm, '')), ''), coalesce(max(created_at), 0)
-		FROM review_again_decisions WHERE round_id = ?`, round).Scan(&decisions, &nextRound, &decidedArm, &decidedAt); err != nil {
-		return false, "", 0, err
-	}
+// roundCoveredSHA returns the commit SHA covered by a settled review round:
+// its latest clean check audit's ToSHA (unless superseded by a newer CheckErr),
+// else DecidedHeadSHA, else the review audit's SHA (WP-2834).
+func (s *Service) roundCoveredSHA(ctx context.Context, round int64) (string, error) {
 	storedBP, err := readRoundBeforePR(ctx, s.db.R, round)
 	if err != nil {
-		return false, "", 0, err
-	}
-	if decisions > 0 {
-		if nextRound != 0 {
-			return false, "", 0, nil
-		}
-		if !allowCapReset && decidedArm == AgainCap && storedBP != nil && storedBP.CapBlocking > 0 {
-			return false, "", 0, nil
-		}
-		auditID, err := s.effectiveRoundAuditID(ctx, s.db.R, round)
-		if err != nil {
-			return false, "", 0, err
-		}
-		cid, err := s.latestRoundCheckID(ctx, s.db.R, round)
-		if err != nil {
-			return false, "", 0, err
-		}
-		var chk roundCheckInfo
-		var checkSHA string
-		if cid != 0 {
-			chk, err = s.roundCheckState(ctx, s.db.R, round, auditID, cid)
-			if err != nil {
-				return false, "", 0, err
-			}
-			switch chk.state {
-			case checkQueued, checkRunning, checkDisagreed, checkResolvedFixed:
-				return false, "", 0, nil
-			}
-			if chk.state == checkAgreed || chk.state == checkResolvedNoFix {
-				checkSHA, err = s.doneAuditSHA(ctx, cid)
-				if err != nil {
-					return false, "", 0, err
-				}
-			}
-		}
-		// Prefer the latest clean check audit's ToSHA unless a newer CheckErr
-		// superseded it (Audit #6278.3), then DecidedHeadSHA (covering
-		// check_err / failed-initial-check CreatePR retries on the exact
-		// decided commit, Audit #2825.6 & #2864.2), then the round audit's SHA.
-		checkSuperseded, err := s.checkSupersededByErr(ctx, storedBP, cid)
-		if err != nil {
-			return false, "", 0, err
-		}
-		switch {
-		case !checkSuperseded && checkSHA != "":
-			coveredSHA = checkSHA
-		case storedBP != nil && strings.TrimSpace(storedBP.DecidedHeadSHA) != "":
-			coveredSHA = strings.TrimSpace(storedBP.DecidedHeadSHA)
-		default:
-			coveredSHA, err = s.roundAuditReviewedSHA(ctx, round, auditID)
-			if err != nil {
-				return false, "", 0, err
-			}
-		}
-		return true, coveredSHA, nonzero(decidedAt, ended), nil
-	}
-	var in roundIn
-	if err := s.reviewFacts(ctx, round, &in); err != nil {
-		return false, "", 0, err
-	}
-	// Undecided rounds still awaiting their review or any findings marks/checks
-	// (including own-report zero-finding checkLeftOut audits) are in-flight and
-	// must go to reviewAgain rather than being abandoned.
-	if !in.reviewed() || in.Undecided > 0 || in.Decided > 0 {
-		return false, "", 0, nil
+		return "", err
 	}
 	cid, err := s.latestRoundCheckID(ctx, s.db.R, round)
 	if err != nil {
-		return false, "", 0, err
+		return "", err
 	}
 	if cid != 0 {
-		chk, err := s.roundCheckState(ctx, s.db.R, round, in.AuditID, cid)
-		if err != nil {
-			return false, "", 0, err
-		}
-		// A zero-finding own-report round with a checkLeftOut audit is settled
-		// only when the check cleanly agreed with zero findings across all done
-		// checks and no superseding check error; otherwise reviewAgain/checkMarks
-		// still owns it (in-flight, disagreed, fixed-post, rejected/unscored
-		// [left out] findings, or unread failed check, Audit #6278.4 & #6315.1).
-		if chk.state != checkAgreed {
-			return false, "", 0, nil
-		}
-		if checkSuperseded, err := s.checkSupersededByErr(ctx, storedBP, cid); err != nil || checkSuperseded {
-			return false, "", 0, err
-		}
-		base := fmt.Sprintf(checkAuditKey, round)
-		var checkFindings int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings f
-			JOIN code_audits ca ON ca.id = f.audit_id
-			WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?) AND ca.status = ?`,
-			base, base+";", base, base+":", AuditDone).Scan(&checkFindings); err != nil {
-			return false, "", 0, err
-		}
-		if checkFindings > 0 {
-			return false, "", 0, nil
-		}
-		if coveredSHA, err = s.doneAuditSHA(ctx, cid); err != nil {
-			return false, "", 0, err
-		}
-		if coveredSHA == "" {
-			if coveredSHA, err = s.roundAuditReviewedSHA(ctx, round, in.AuditID); err != nil {
-				return false, "", 0, err
+		superseded := false
+		if storedBP != nil && storedBP.CheckErr != "" {
+			if storedBP.CheckErrAt == 0 {
+				superseded = true
+			} else {
+				var checkCreated int64
+				if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return "", err
+				}
+				superseded = storedBP.CheckErrAt >= checkCreated
 			}
 		}
-		checkFinishedAt, err := s.roundAuditFinishedAt(ctx, cid)
-		if err != nil {
-			return false, "", 0, err
+		if !superseded {
+			if sha, err := s.doneAuditSHA(ctx, cid); err != nil {
+				return "", err
+			} else if sha != "" {
+				return sha, nil
+			}
 		}
-		auditFinishedAt, err := s.roundAuditFinishedAt(ctx, in.AuditID)
-		if err != nil {
-			return false, "", 0, err
-		}
-		return true, coveredSHA, nonzero(checkFinishedAt, nonzero(auditFinishedAt, ended)), nil
 	}
-	coveredSHA, err = s.roundAuditReviewedSHA(ctx, round, in.AuditID)
+	if storedBP != nil {
+		if sha := strings.TrimSpace(storedBP.DecidedHeadSHA); sha != "" {
+			return sha, nil
+		}
+	}
+	auditID, err := s.effectiveRoundAuditID(ctx, s.db.R, round)
 	if err != nil {
-		return false, "", 0, err
+		return "", err
 	}
-	finishedAt, err := s.roundAuditFinishedAt(ctx, in.AuditID)
-	if err != nil {
-		return false, "", 0, err
-	}
-	return true, coveredSHA, nonzero(finishedAt, ended), nil
-}
-
-// settledHeadMoved compares the commit being shipped against a settled review
-// round's coveredSHA. When the caller supplies headSHA and coveredSHA is known,
-// SHA equality is authoritative (ignoring headTime clock skew). When headSHA is
-// omitted, branchTip is checked first (propagating lookup errors) and a newer
-// caller-supplied headTime still marks the head moved for HeadTime-only callers
-// (WP-2834).
-func (s *Service) settledHeadMoved(ctx context.Context, actor *Actor, bp beforePR, coveredSHA string, refTime, headTime int64, headSHA string, requireVerifiable bool) (moved, unverifiable bool, currentSHA string, err error) {
-	if explicitSHA := strings.TrimSpace(headSHA); explicitSHA != "" {
-		if coveredSHA != "" {
-			return !sameSHA(explicitSHA, coveredSHA), false, explicitSHA, nil
-		}
-		currentSHA = explicitSHA
-	} else {
-		tip, terr := s.branchTip(ctx, actor, &bp)
-		if terr != nil {
-			return false, false, "", terr
-		}
-		currentSHA = strings.TrimSpace(tip)
-		if currentSHA != "" && coveredSHA != "" && !sameSHA(currentSHA, coveredSHA) {
-			return true, false, currentSHA, nil
-		}
-	}
-	if headTime > 0 && refTime > 0 && (headTime+1)*1000 > refTime {
-		return true, false, currentSHA, nil
-	}
-	if currentSHA != "" && coveredSHA != "" {
-		return false, false, currentSHA, nil
-	}
-	if requireVerifiable {
-		return true, true, currentSHA, nil
-	}
-	return false, false, currentSHA, nil
-}
-
-// roundSettledNeedsNewReview reports whether a decidable review round is
-// already settled (decided or zero-finding) AND no longer covers the commit
-// being shipped. Undecided rounds with findings return (false, nil) so
-// reviewAgain and checkMarks handle their fixes and marks without abandoning
-// them (WP-2834).
-func (s *Service) roundSettledNeedsNewReview(ctx context.Context, actor *Actor, bp beforePR, round, ended, headTime int64, headSHA string, strict, allowCapReset bool) (bool, error) {
-	settled, coveredSHA, refTime, err := s.roundSettledCoverage(ctx, round, ended, allowCapReset)
-	if err != nil || !settled {
-		return false, err
-	}
-	requireVerifiable := strict || headTime <= 0 || refTime <= 0
-	moved, _, _, err := s.settledHeadMoved(ctx, actor, bp, coveredSHA, refTime, headTime, headSHA, requireVerifiable)
-	return moved, err
+	return s.roundAuditReviewedSHA(ctx, round, auditID)
 }
 
 // zeroFindingMovedHeadHold checks whether the branch moved (or cannot be
 // verified as unchanged on a mandatory review) since a zero-finding review
-// audit finished. Runs for both external audits (own == 0) and session
-// own-reports (own != 0), propagating lookup errors instead of failing open
-// (WP-2834).
+// audit finished. Runs for both external audits and session own-reports,
+// propagating lookup errors instead of failing open (WP-2834).
 func (s *Service) zeroFindingMovedHeadHold(ctx context.Context, actor *Actor, bp beforePR, round, audit, latestCheck int64) (string, error) {
 	strict := bp.facts != nil && bp.facts.noUndecidedRelease
 	reviewedSHA, err := s.doneAuditSHA(ctx, latestCheck)
-	if err != nil {
-		return "", err
-	}
-	checkFinishedAt, err := s.roundAuditFinishedAt(ctx, latestCheck)
 	if err != nil {
 		return "", err
 	}
@@ -981,28 +797,24 @@ func (s *Service) zeroFindingMovedHeadHold(ctx context.Context, actor *Actor, bp
 			return "", err
 		}
 	}
-	finishedAt, err := s.roundAuditFinishedAt(ctx, audit)
-	if err != nil {
-		return "", err
-	}
-	var roundEnded int64
-	if checkFinishedAt <= 0 && finishedAt <= 0 {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, 0) FROM work_log WHERE id = ?`, round).Scan(&roundEnded); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", err
+	headSHA := strings.TrimSpace(bp.HeadSHA)
+	if headSHA == "" {
+		tip, terr := s.branchTip(ctx, actor, &bp)
+		if terr != nil {
+			return "", terr
 		}
+		headSHA = strings.TrimSpace(tip)
 	}
-	refTime := nonzero(checkFinishedAt, nonzero(finishedAt, roundEnded))
-	moved, unverifiable, headSHA, err := s.settledHeadMoved(ctx, actor, bp, reviewedSHA, refTime, bp.HeadTime, bp.HeadSHA, strict)
-	if err != nil || !moved {
-		return "", err
+	if headSHA != "" && reviewedSHA != "" {
+		if !sameSHA(headSHA, reviewedSHA) {
+			return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), audit, short(reviewedSHA)), nil
+		}
+		return "", nil
 	}
-	if unverifiable {
+	if strict {
 		return fmt.Sprintf("Waypoint cannot verify that branch %s is still at the commit audit #%d reviewed; run `wp ship --review --force` to review the current commits.", bp.Branch, audit), nil
 	}
-	if headSHA != "" && reviewedSHA != "" && !sameSHA(headSHA, reviewedSHA) {
-		return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), audit, short(reviewedSHA)), nil
-	}
-	return fmt.Sprintf("Branch %s has newer commits after audit #%d finished; run `wp ship --review --force` to review the new commits.", bp.Branch, audit), nil
+	return "", nil
 }
 
 // reviewAgain decides, at a wp ship that would open the pull request after
@@ -1071,6 +883,20 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 					}
 				} else if shortCheckSHA(tip) != "" {
 					headSHA = tip
+				}
+			}
+			// On a mandatory or requested review whose round is already decided
+			// open and settled (no check queued, running, disagreed, or fixed
+			// post-check), new commits pushed past the decided commit need a full
+			// review rather than a mark-check of the earlier round (WP-2834).
+			if !g.byWaypoint && bp.facts != nil && bp.facts.noUndecidedRelease && shortCheckSHA(headSHA) != "" &&
+				in.Check != checkQueued && in.Check != checkRunning && in.Check != checkDisagreed && in.Check != checkResolvedFixed {
+				coveredSHA, cerr := s.roundCoveredSHA(ctx, round)
+				if cerr != nil {
+					return "", "", cerr
+				}
+				if coveredSHA != "" && !sameSHA(headSHA, coveredSHA) {
+					return fmt.Sprintf("Branch %s moved to %s after round #%d settled at %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), round, short(coveredSHA)), "", nil
 				}
 			}
 			cid, cerr := s.latestRoundCheckID(ctx, s.db.R, round)

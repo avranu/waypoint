@@ -46,10 +46,9 @@ type OpenPRInput struct {
 	facts      *shipFacts
 	byWaypoint bool
 	holdOnly   bool
-	// requireReview enforces mandatory pre-PR adversarial review (e.g. when a
-	// task's structured workflow fell back to full pre-PR review) without
-	// rewriting in.Review to ShipReview, so ShipAuto can still report and
-	// settle an in-flight RoundRunning round via reviewAgain (WP-2834).
+	// requireReview marks a mandatory pre-PR adversarial review (e.g. when a
+	// task's structured workflow fell back to full pre-PR review) so
+	// reviewFirstIntent fails closed if no review can be scheduled (WP-2834).
 	requireReview   bool
 	expectedHeadSHA string
 	stillMay        func(context.Context) string
@@ -214,10 +213,8 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if rec != nil {
 			pendingStageRecoveries = append(pendingStageRecoveries, rec)
 			in.requireReview = true
-			if in.Force && (in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR) {
+			if !in.byWaypoint && (in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR) {
 				in.Review = ShipReview
-			} else if in.Review == "" {
-				in.Review = ShipAuto
 			}
 		} else {
 			if msg := s.checkStructuredShipGateFor(ctx, actor, iss.ID, iss.Key); msg != "" {
@@ -232,10 +229,8 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 					return nil, permanentShip(skipReviewRefused, iss.Key)
 				}
 				in.requireReview = true
-				if in.Force && (in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR) {
+				if !in.byWaypoint && (in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR) {
 					in.Review = ShipReview
-				} else if in.Review == "" {
-					in.Review = ShipAuto
 				}
 			}
 		}
@@ -349,7 +344,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				return nil, err
 			}
 		}
-		if in.Review == ShipReview || in.Review == ShipSkip || in.requireReview {
+		if in.Review == ShipReview || in.Review == ShipSkip {
 			pr, err := s.prByID(ctx, s.db.R, existing)
 			if err != nil {
 				return nil, err

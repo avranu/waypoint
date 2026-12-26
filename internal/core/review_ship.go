@@ -86,7 +86,7 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 	func() {
 		defer s.shipLocks.lock(roundID)()
 		in, err := s.roundInOf(ctx, roundID)
-		if err != nil || in.Check != checkResolvedFixed || !in.RunOpen || in.PROpen || in.Superseded || in.NewerBeforePR || in.Halted || !in.Unshipped {
+		if err != nil || in.Check != checkResolvedFixed || !in.RunOpen || in.PROpen || in.Superseded || !in.Unshipped {
 			return
 		}
 		cid, err := s.latestRoundCheckID(ctx, s.db.R, roundID)
