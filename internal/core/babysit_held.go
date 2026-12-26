@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
@@ -44,6 +45,11 @@ const (
 	// patch job takes no more (checkRunnerInput), and the runner holds at
 	// most half of it.
 	heldCheckMax = 512 << 10
+
+	// heldAskMaxRetries bounds consecutive transient askHeld failures in
+	// heldWait before escalating to needs_person so a persistent outage never
+	// strands a PR in watching forever (WP-2734, audit #5909.1).
+	heldAskMaxRetries = 3
 )
 
 // HeldEdit is the change to protected files a round's agent made that the
@@ -78,6 +84,23 @@ type HeldEdit struct {
 	// is no verdict on the change, so it is tried later, not declined.
 	Tries   int   `json:"tries,omitempty"`
 	RetryAt int64 `json:"retry_at,omitempty"`
+	// AskTries counts consecutive transient failures filing the approval
+	// request from heldUnasked before escalating to needs_person (WP-2734).
+	AskTries int `json:"ask_tries,omitempty"`
+}
+
+// isTransientHeldAskErr reports whether an askHeld failure looks transient
+// (e.g. temporary DB lock or owner-access read fault) rather than a permanent
+// missing-owner, missing-project, permission, or validation refusal (WP-2734,
+// audit #5909.1).
+func isTransientHeldAskErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrForbidden) || kernel.IsInvalid(err) {
+		return false
+	}
+	return true
 }
 
 // failedLocks is the held files whose lockfile check failed, with why.
@@ -184,12 +207,35 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		}
 		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was checked, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 	case heldUnasked:
+		prevTries := h.AskTries
 		err := s.askHeld(ctx, b, pr, r)
 		switch h.State {
 		case heldAsked:
+			if prevTries > 0 {
+				babysitSelfRecoveryRetries.WithLabelValues("held_request", "recovered").Inc()
+				h.AskTries = 0
+				s.saveRounds(ctx, b)
+			}
 			return s.heldWait(ctx, b, pr, r)
 		case heldUnasked:
-			s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed yet (the next step tries again): %s", r.N, files, excerpt(fmt.Sprint(err), 160)))
+			if isTransientHeldAskErr(err) && h.AskTries+1 < heldAskMaxRetries {
+				h.AskTries++
+				s.saveRounds(ctx, b)
+				babysitSelfRecoveryRetries.WithLabelValues("held_request", "scheduled").Inc()
+				s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed yet (the next step tries again): %s", r.N, files, excerpt(fmt.Sprint(err), 160)))
+			} else {
+				if isTransientHeldAskErr(err) && h.AskTries < heldAskMaxRetries {
+					h.AskTries = heldAskMaxRetries
+					s.saveRounds(ctx, b)
+					babysitSelfRecoveryRetries.WithLabelValues("held_request", "exhausted").Inc()
+				}
+				s.setNeedsPerson(ctx, b, pr, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed: %s", r.N, files, excerpt(fmt.Sprint(err), 160)),
+					needsperson.ReasonProtectedFilesReqFailed, needsperson.SiteHeldWaitUnasked)
+				if pr.QueuedAt != nil {
+					s.leaveQueueWhy(ctx, pr, b.Wait)
+					s.nudgeLine(ctx, pr)
+				}
+			}
 		default:
 			return false
 		}
@@ -219,7 +265,8 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			s.saveRounds(ctx, b)
 			return false
 		}
-		s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d's change to protected files (%s) waits for your approval: %s", r.N, files, excerpt(h.Why, 160)))
+		s.setNeedsPerson(ctx, b, pr, fmt.Sprintf("round %d's change to protected files (%s) waits for your approval: %s", r.N, files, excerpt(h.Why, 160)),
+			needsperson.ReasonProtectedFilesApproval, needsperson.SiteHeldWaitAsked)
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, b.Wait)
 			s.nudgeLine(ctx, pr)
@@ -1197,15 +1244,11 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 		s.deferToLiveSession(ctx, b, pr, "held", who)
 		return
 	}
-	if active, otherNum := s.activePROverlapFor(ctx, pr.ID); active != nil {
+	if wait := s.holdPushForPROverlapApply(ctx, pr.ID); wait != "" {
 		if approved {
 			h.State = heldAsked
 		} else {
 			h.State = heldVerified
-		}
-		wait := "waiting for PR overlap reconciliation"
-		if otherNum > 0 {
-			wait = fmt.Sprintf("waiting for PR overlap reconciliation with #%d", otherNum)
 		}
 		s.setState(ctx, b, pr, BabysitWatching, wait)
 		return
@@ -1292,6 +1335,7 @@ func (s *Service) finishHeldJob(ctx context.Context, prID, bid, jobID int64) {
 	} else {
 		s.refreshFromForge(ctx, prID)
 	}
+	s.resumeDeferredPROverlapApplyForPR(ctx, prID)
 	s.babysitStep(ctx, prID, true)
 }
 

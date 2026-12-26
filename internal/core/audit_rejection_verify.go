@@ -129,12 +129,12 @@ func (s *Service) crossFamilyRejectionChain(ctx context.Context, rejecterModel s
 // meet VerifierMeetsStrength for item (including unranked non-gateway models
 // such as opencode/muse-spark-* or direct provider models), so multi-entry
 // chains fall through directly to eligible ranked models or the gateway.
-func filterChainForItem(chain []ChainModel, gwID int64, item rejectionVerifyItem) []ChainModel {
+func (s *Service) filterChainForItem(ctx context.Context, chain []ChainModel, gwID int64, item rejectionVerifyItem) []ChainModel {
 	out := make([]ChainModel, 0, len(chain))
 	for _, m := range chain {
 		isGateway := (gwID != 0 && m.ProviderID == gwID) || m.CLI == GatewayCLI
 		if !isGateway {
-			parsed := currentVersion(strength.Parse(m.Model, ""))
+			parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
 			if ok, _ := auditreject.VerifierMeetsStrength(parsed, item.finder, item.bar); !ok {
 				continue
 			}
@@ -228,7 +228,7 @@ func (s *Service) prepareAgentRejections(ctx context.Context, actor *Actor, refs
 	}
 	plans := make([]itemPlan, 0, len(pending))
 	for _, item := range pending {
-		itemChain := filterChainForItem(chain, gwID, item)
+		itemChain := s.filterChainForItem(ctx, chain, gwID, item)
 		if len(itemChain) == 0 {
 			itemID := fmt.Sprintf("%d.%d", item.ref.audit, item.ref.n)
 			return nil, len(allRefs), rejectionRefusal(*rejecter, item.finder, itemID, item.reason)
@@ -368,7 +368,7 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
 			fmt.Sprintf("cross-family verification answered from the rejecting agent's own model family (%s) and doesn't count", used.Model))
 	}
-	verifierStrength := currentVersion(strength.Parse(used.Model, ""))
+	verifierStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
 	if ok, why := auditreject.VerifierMeetsStrength(verifierStrength, item.finder, item.bar); !ok {
 		return verifiedRejection{}, rejectionRefusalWithVerify(rejecter, item.finder, id, item.reason,
 			fmt.Sprintf("cross-family verification failed strength check (%s)", why))

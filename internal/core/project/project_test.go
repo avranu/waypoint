@@ -355,7 +355,7 @@ func TestStallPolicyValidateAndSettings(t *testing.T) {
 	if err := DefaultStallPolicy.Validate(); err != nil {
 		t.Fatalf("DefaultStallPolicy invalid: %v", err)
 	}
-	if desc := DefaultStallPolicy.Describe(); !strings.Contains(desc, "30 min") || !strings.Contains(desc, "1 h") {
+	if desc := DefaultStallPolicy.Describe(); !strings.Contains(desc, MinText(DefaultStallPolicy.MinAge)) || !strings.Contains(desc, MinText(DefaultStallPolicy.Quiet)) {
 		t.Errorf("Describe = %q", desc)
 	}
 	if off := (StallPolicy{Off: true}); off.Describe() != "off" {

@@ -1397,12 +1397,13 @@ func (s *Service) decideAgain(ctx context.Context, d *againDecision, state strin
 	for asked, want := 0, againSamplesMin; len(got) < want && asked < againSamplesMax; {
 		n := min(want-len(got), againSamplesMax-asked)
 		res, models, errs := make([]map[string]jevAnswer, n), make([]string, n), make([]error, n)
+		waveCtx := withJevBurst(ctx)
 		var wg sync.WaitGroup
 		for i := range n {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				res[i], models[i], errs[i] = s.decide(ctx, "review_again", state, qs)
+				res[i], models[i], errs[i] = s.decide(waveCtx, "review_again", state, qs)
 			}()
 		}
 		wg.Wait()
@@ -2303,51 +2304,69 @@ func (s *Service) prVerifiedPostCheck(ctx context.Context, prID, roundID int64) 
 	roundKeyPrefix := fmt.Sprintf("review-round:%d", roundID)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.created_at, a.ref, a.to_sha, a.model, a.attempts, coalesce(a.request_key, '') FROM code_audits a
 		WHERE a.pr_id = ? AND a.id > ? AND a.purpose = '' AND a.status = ? AND a.target IN ('pr', 'branch')
-			AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.model != ? AND `+verifierInstructionsSQL+`
 			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
-			AND NOT EXISTS (
-				SELECT 1 FROM code_audit_findings f
-				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
-					AND (f.state IN ('open', 'confirmed')
-						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
-			)`,
+			AND NOT `+verifierStandingFindingSQL,
 		pr.ID, st.minAuditID, AuditDone, ownReportModel, DefaultAuditInstructions, VerdictRefuted)
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	type postCheckCand struct {
+		id           int64
+		createdAt    int64
+		vRef         string
+		vToSHA       string
+		model        string
+		attemptsJSON string
+		reqKey       string
+	}
+	var cands []postCheckCand
 	for rows.Next() {
-		var id, createdAt int64
-		var vRef, vToSHA, model, attemptsJSON, reqKey string
-		if err := rows.Scan(&id, &createdAt, &vRef, &vToSHA, &model, &attemptsJSON, &reqKey); err != nil {
+		var c postCheckCand
+		if err := rows.Scan(&c.id, &c.createdAt, &c.vRef, &c.vToSHA, &c.model, &c.attemptsJSON, &c.reqKey); err != nil {
+			_ = rows.Close()
 			return false, err
 		}
-		if !prVerifierModelQualifies(model) {
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, c := range cands {
+		if !prVerifierModelQualifies(c.model) {
 			continue
 		}
-		if reqKey == roundKeyPrefix || strings.HasPrefix(reqKey, roundKeyPrefix+":") {
+		if c.reqKey == roundKeyPrefix || strings.HasPrefix(c.reqKey, roundKeyPrefix+":") {
 			continue
 		}
-		if createdAt < st.roundCutoff || createdAt <= st.maxAuditCreated {
+		if c.createdAt < st.roundCutoff || c.createdAt <= st.maxAuditCreated {
 			continue
 		}
-		if attemptsJSON != "" {
+		if c.attemptsJSON != "" {
 			var va CodeAudit
-			if json.Unmarshal([]byte(attemptsJSON), &va.Attempts) == nil && va.readNothing() {
+			if json.Unmarshal([]byte(c.attemptsJSON), &va.Attempts) == nil && va.readNothing() {
 				continue
 			}
 		}
-		vSHA := auditTargetSHA(vToSHA, vRef)
+		vSHA := auditTargetSHA(c.vToSHA, c.vRef)
 		if vSHA == "" || !slices.ContainsFunc(st.heads, func(h string) bool { return kernel.SameSHA(vSHA, h) }) {
 			continue
 		}
 		if slices.ContainsFunc(st.preFixSHAs, func(pre string) bool { return kernel.SameSHA(vSHA, pre) }) {
 			continue
 		}
+		ok, err := s.verifierRejectedFindingsQualify(ctx, pr.ID, c.id)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			continue
+		}
 		return true, nil
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
 	}
 	branchVerifiers, err := s.branchVerifierAudits(ctx, pr, st.minAuditID, st.preFixSHAs)
 	if err != nil {
@@ -2789,6 +2808,8 @@ var againTrustSeeds = []string{
 	"claude-haiku-5-5",
 	"claude-sonnet-5-5",
 	"claude-opus-5-5",
+	"claude-fable-5-1",
+	"claude-mythos-5-1",
 	"grok-4.7",
 	"muse-spark-1.3",
 	"deepseek-4.1-flash",
@@ -2807,7 +2828,8 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		return false, s.againTrustFault
 	}
 	var model, key string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT model, request_key FROM code_audits WHERE id = ?`, audit).Scan(&model, &key); err != nil || strings.TrimSpace(model) == "" {
+	var auditAt int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT model, request_key, created_at FROM code_audits WHERE id = ?`, audit).Scan(&model, &key, &auditAt); err != nil || strings.TrimSpace(model) == "" {
 		return false, err
 	}
 	if model == ownReportModel && strings.HasSuffix(key, ":own") {
@@ -2821,7 +2843,11 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	name := againRecordOf(rt, model)
+	var auditTime time.Time
+	if auditAt > 0 {
+		auditTime = msTime(auditAt)
+	}
+	name := againRecordOfAt(rt, model, auditTime)
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.model, f.state, a.created_at FROM code_audits a JOIN code_audit_findings f ON f.audit_id = a.id
 		WHERE a.created_at >= ? AND a.id != ? AND f.state IN ('fixed', 'confirmed', 'rejected')
@@ -2840,7 +2866,11 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		if err := rows.Scan(&m, &state, &at); err != nil {
 			return false, err
 		}
-		if againRecordOf(rt, m) != name {
+		var atTime time.Time
+		if at > 0 {
+			atTime = msTime(at)
+		}
+		if againRecordOfAt(rt, m, atTime) != name {
 			continue
 		}
 		judged++
@@ -2859,12 +2889,18 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	return rt.trusts(name), nil
 }
 
-// againRecordOf is the name a reviewer's record is kept under; a runner's
-// short name ("claude/sonnet") is the model it stands for.
-func againRecordOf(rt reviewerTrust, model string) string {
-	name, _ := rt.recordOf(model)
+// againRecordOfAt is the name a reviewer's record is kept under; a runner's
+// short name ("claude/sonnet") is the model it stood for at the time.
+func againRecordOfAt(rt reviewerTrust, model string, at time.Time) string {
+	name, _ := rt.recordOfAt(model, at)
+	if rt.resolveAlias != nil {
+		if full := rt.resolveAlias(name, at); full != "" {
+			name, _ = rt.recordOfAt(full, at)
+			return name
+		}
+	}
 	if full, ok := runnerAliases[name]; ok {
-		name, _ = rt.recordOf(full)
+		name, _ = rt.recordOfAt(full, at)
 	}
 	return name
 }
@@ -2948,6 +2984,14 @@ var checkChain = []AgentModel{{CLI: claudeCLI, Model: "haiku"}}
 // checkPatience (30m) expires (WP-2538).
 const checkGatewayQueueMax = 5 * time.Minute
 
+// checkGatewayLastSlotQueueMax caps how long a last-slot AuditCheck (with no
+// fallback behind gateway/audit) waits in OpenLLMs's queue so queue +
+// checkGatewayRunMax (15m) stays below checkPatience (30m) (Audit #5892.3).
+// These are per-phase failover limits, not a promise the check finishes:
+// checkPatience counts from the audit's creation, claim wait, clone and upload
+// included, and passes over a check that outlives it.
+const checkGatewayLastSlotQueueMax = 10 * time.Minute
+
 // checkAuditChain builds the model chain for an AuditCheck (WP-2514, WP-2538):
 //  1. OpenLLMs gateway/audit (with reviewFloorBar capability floor) when the
 //     LLM gateway supports tasks and owner has an online gateway-audit runner.
@@ -3020,7 +3064,7 @@ func (s *Service) checkAuditChainErr(ctx context.Context, owner, projectID int64
 	}
 	if hasCLI(assessorCLI) {
 		var fresh, all []AgentModel
-		for _, fb := range []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel} {
+		for _, fb := range []AgentModel{s.antigravitySonnetAuditModelFor(ctx, owner), antigravityAuditModel} {
 			all = append(all, fb)
 			if !s.auditModelSpent(ctx, owner, fb, now) {
 				fresh = append(fresh, fb)

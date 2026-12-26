@@ -104,13 +104,16 @@ func open(ctx context.Context, log *slog.Logger, logs *core.LogRing) (*core.Serv
 			KeyHeader: env("WAYPOINT_ASSISTANT_KEY_HEADER", ""),
 			AgentURL:  env("WAYPOINT_ASSISTANT_AGENT_URL", ""),
 		},
-		MeaningURL:         env("WAYPOINT_AI_MEANING_URL", ""),
-		MeaningToken:       os.Getenv("WAYPOINT_AI_MEANING_TOKEN"),
-		DecideURL:          env("WAYPOINT_DECIDE_URL", ""),
-		DecideToken:        os.Getenv("WAYPOINT_DECIDE_TOKEN"),
-		NeonEscalateUntil:  env("WAYPOINT_NEON_ESCALATE_UNTIL", ""),
-		FableEscalateUntil: env("WAYPOINT_FABLE_ESCALATE_UNTIL", ""),
+		MeaningURL:   env("WAYPOINT_AI_MEANING_URL", ""),
+		MeaningToken: os.Getenv("WAYPOINT_AI_MEANING_TOKEN"),
+		DecideURL:    env("WAYPOINT_DECIDE_URL", ""),
+		DecideToken:  os.Getenv("WAYPOINT_DECIDE_TOKEN"),
 	}, log)
+	for _, legacy := range []string{"WAYPOINT_FABLE_ESCALATE_UNTIL", "WAYPOINT_NEON_ESCALATE_UNTIL"} {
+		if strings.TrimSpace(os.Getenv(legacy)) != "" {
+			log.Warn(legacy + " is no longer used and is ignored; configure complex job escalation at runtime in Admin -> AI or with wp runner escalation")
+		}
+	}
 	return svc, d, nil
 }
 

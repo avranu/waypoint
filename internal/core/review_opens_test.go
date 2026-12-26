@@ -633,8 +633,8 @@ func TestEveryHoldThatPromisesActionIsADeadline(t *testing.T) {
 				e.doneRound(r)
 			}
 			res, err := e.ship(e.task.Key, ShipAuto)
-			if err != nil || !strings.Contains(res.Held, h.text) {
-				t.Fatalf("held = %q, %v: want it to say %q", res.Held, err, h.text)
+			if err != nil || res.Held == "" || res.HeldNeedsAgent != (h.answers == doTell) || !strings.Contains(res.Held, h.text) {
+				t.Fatalf("held = %q (needsAgent=%v), %v: want needsAgent=%v and %q", res.Held, res.HeldNeedsAgent, err, h.answers == doTell, h.text)
 			}
 			in, err := e.s.roundInOf(e.ctx, r)
 			if err != nil {

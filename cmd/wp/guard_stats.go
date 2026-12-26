@@ -23,6 +23,7 @@ Nothing is sent to the server.`,
 }
 
 type guardLogRow struct {
+	V       int    `json:"v,omitempty"`
 	Time    string `json:"time"`
 	Session string `json:"session_id"`
 	Tool    string `json:"tool"`
@@ -118,14 +119,15 @@ func readGuardStats(dir string, days, limit int, now time.Time, known ...string)
 			}
 		}
 		rep.Total++
-		rule := cmpStr(row.Rule, "(unknown)")
-		modes[cmpStr(row.Mode, "(unknown)")]++
+		rule := cmpStr(redactGuardText(row.Rule, known...), "(unknown)")
+		mode := cmpStr(redactGuardText(row.Mode, known...), "(unknown)")
+		modes[mode]++
 		rules[rule]++
 		// Redacted again on the way out: an older wp may have written the line.
-		if reason := redactGuardLogText(row.Reason, known...); reason != "" {
+		if reason := redactGuardText(row.Reason, known...); reason != "" {
 			reasons[[2]string{rule, reason}]++
 		}
-		if m := strings.TrimSpace(redactGuardLogText(row.Matched, known...)); m != "" {
+		if m := strings.TrimSpace(redactGuardText(row.Matched, known...)); m != "" {
 			if r := []rune(m); len(r) > 80 {
 				m = string(r[:77]) + "..."
 			}
@@ -188,20 +190,24 @@ func eachGuardLogRow(dir string, fn func(row guardLogRow, raw string, bad bool))
 	return nil
 }
 
-// unredactedGuardLines counts the entries, of any age (including malformed
-// lines), that the current redactor would still change: those written before
-// it caught their secret.
+// unredactedGuardLines counts legacy (pre-v2) and malformed guard.log entries
+// of any age that match high-precision secret indicators. Fresh v2 rows use
+// fail-closed structural projection and are skipped; benign legacy heredocs
+// and HTTP bodies are never flagged.
 func unredactedGuardLines(dir string, known ...string) (int, error) {
 	n := 0
 	err := eachGuardLogRow(dir, func(row guardLogRow, raw string, bad bool) {
 		if bad {
-			if redactGuardLogText(raw, known...) != raw {
+			if lineLooksLikeSecret(raw, known...) {
 				n++
 			}
 			return
 		}
-		for _, v := range []string{row.What, row.Matched, row.Reason} {
-			if redactGuardLogText(v, known...) != v {
+		if row.V >= guardLogSchemaVersion {
+			return
+		}
+		for _, v := range []string{row.What, row.Matched, row.Reason, row.Rule, row.Mode, row.Cwd, row.Task} {
+			if lineLooksLikeSecret(v, known...) {
 				n++
 				return
 			}

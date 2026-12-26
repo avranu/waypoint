@@ -39,6 +39,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"rejection_verify":     rejectionVerifySchema,
 		"pr_overlap_reconcile": prOverlapDecisionSchema,
 		"request_review":       requestReviewSchema,
+		"safety_cross_check":   safetyCrossCheckSchema,
 	}
 }
 
@@ -126,6 +127,42 @@ func TestOptionalNullableAnswerMayBeLeftOut(t *testing.T) {
 	}
 	if err := checkAnswer(prepPickSchema, []byte(`{"name":"f","why":"w"}`)); err == nil {
 		t.Error("path is still required")
+	}
+}
+
+func TestAuditSchemaRefersToNullableStrictAndParseable(t *testing.T) {
+	var sch map[string]any
+	if err := json.Unmarshal([]byte(auditSchema), &sch); err != nil {
+		t.Fatal(err)
+	}
+	if probs := strictProblems(sch, "audit"); len(probs) != 0 {
+		t.Fatalf("auditSchema breaks OpenAI strict mode: %v", probs)
+	}
+	for name, raw := range map[string]string{
+		"omitted": `{"summary":"s","findings":[{"title":"t","path":"a.go","line":1,"severity":"high","problem":"p","confirm":"c"}]}`,
+		"null":    `{"summary":"s","findings":[{"title":"t","path":"a.go","line":1,"severity":"high","problem":"p","confirm":"c","refers_to":null}]}`,
+		"empty":   `{"summary":"s","findings":[{"title":"t","path":"a.go","line":1,"severity":"high","problem":"p","confirm":"c","refers_to":""}]}`,
+		"set":     `{"summary":"s","findings":[{"title":"t","path":"a.go","line":1,"severity":"high","problem":"p","confirm":"c","refers_to":"12.3"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkAnswer(sch, json.RawMessage(raw)); err != nil {
+				t.Fatalf("checkAnswer(%s): %v", name, err)
+			}
+			parsed, err := parseAuditAnswer(map[string]any{"structured": json.RawMessage(raw)})
+			if err != nil {
+				t.Fatalf("parseAuditAnswer(%s): %v", name, err)
+			}
+			if len(parsed.Findings) != 1 {
+				t.Fatalf("findings = %d, want 1", len(parsed.Findings))
+			}
+			wantRef := ""
+			if name == "set" {
+				wantRef = "12.3"
+			}
+			if parsed.Findings[0].RefersTo != wantRef {
+				t.Errorf("RefersTo = %q, want %q", parsed.Findings[0].RefersTo, wantRef)
+			}
+		})
 	}
 }
 

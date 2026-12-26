@@ -433,7 +433,7 @@ func TestRequestSafetyRescreenAccessControl(t *testing.T) {
 	}
 
 	// Person who can decide CAN rescreen.
-	llm.answer = `{"flags": ["web"], "reason": "Fetches external docs"}`
+	llm.answer = `{"flags": ["web"], "reason": "fetches external URL"}`
 	pending, err := e.s.RescreenRequestSafety(e.ctx, e.admin, req.Ref)
 	if err != nil {
 		t.Fatalf("admin rescreen failed: %v", err)
@@ -447,7 +447,7 @@ func TestRequestSafetyRescreenAccessControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated == nil || updated.Verdict != RequestSafetyFlagged || updated.Reason != "Fetches external docs" {
+	if updated == nil || updated.Verdict != RequestSafetyFlagged || updated.Reason != "fetches external URL" {
 		t.Fatalf("after rescreen: %+v", updated)
 	}
 }

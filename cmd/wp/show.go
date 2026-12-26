@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -114,6 +115,13 @@ func cmdShow(c *cli, args []string) error {
 			return c.usage("%q names no %s: give its code after the colon", r, kind)
 		}
 		if len(showTargets(r)) == 0 {
+			if d := strings.TrimRight(r, ".,;:"); isDigits(d) {
+				keyExample := "KEY-" + d
+				if home := c.homeProject(); home != "" {
+					keyExample = home + "-" + d
+				}
+				return c.usage("%q is a bare number: try #%s (pull request), %s (issue), design:%s or page:%s", r, d, keyExample, d, d)
+			}
 			return c.usage("%q isn't a code: give an issue KEY (APP-12), request (R-12), decision (ADR7), page (PL13), pull request (#12) or audit finding (12.3)", r)
 		}
 	}
@@ -157,12 +165,12 @@ func (c *cli) showExists(t showTarget, project string) string {
 			return "wp show " + i.Key
 		}
 	case "request":
-		ref := t.ref
-		if project != "" && !strings.Contains(ref, ":") {
-			ref = project + ":" + ref
+		home := ""
+		if project == "" && !strings.Contains(t.ref, ":") {
+			home = c.homeProject()
 		}
 		var r reqView
-		if c.do("GET", "/api/v1/requests/"+esc(ref)+"?peek=1", nil, &r) == nil && r.Code != "" {
+		if c.do("GET", c.requestRefPath(t.ref, project, home, "", url.Values{"peek": {"1"}}), nil, &r) == nil && r.Code != "" {
 			return "wp request show " + r.Code
 		}
 	case "design":

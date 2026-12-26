@@ -487,3 +487,66 @@ func TestRequestSafetyAPI(t *testing.T) {
 		t.Fatalf("safety after rescreen = %+v, want flagged", detail.Safety)
 	}
 }
+
+func TestRequestQueryProjectDisambiguatesBareRef(t *testing.T) {
+	e := newReqEnv(t)
+	ctx := context.Background()
+	name, key := "JobHub", "JOBH"
+	other, err := e.svc.CreateProject(ctx, e.robin, core.ProjectInput{Name: &name, Key: &key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherR1, _, err := e.svc.CreateRequest(ctx, e.robin, core.RequestInput{Kind: core.RequestQuestion, Title: "JobHub ask?", Project: other.Key, Questions: []core.Question{{Question: "JobHub ask?"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acmeR1, _, err := e.svc.CreateRequest(ctx, e.robin, core.RequestInput{Kind: core.RequestQuestion, Title: "Acme ask?", Project: e.project.Key, Questions: []core.Question{{Question: "Acme ask?"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acmeR2, _, err := e.svc.CreateRequest(ctx, e.robin, core.RequestInput{Kind: core.RequestAction, Title: "Acme withdraw me", Project: e.project.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherR2, _, err := e.svc.CreateRequest(ctx, e.robin, core.RequestInput{Kind: core.RequestAction, Title: "JobHub keep open", Project: other.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without ?project=, bare R-1 is ambiguous.
+	if code, b := e.person.do("GET", "/api/v1/requests/R-1", nil); code != 400 || !strings.Contains(string(b), "R-1 could be") {
+		t.Fatalf("bare R-1 without ?project=: %d %s", code, b)
+	}
+	// GET ?project= disambiguates to Acme:R-1.
+	var got core.Request
+	if code := e.person.json("GET", "/api/v1/requests/R-1?project="+e.project.Key, nil, &got); code != 200 || got.ID != acmeR1.ID {
+		t.Fatalf("GET R-1?project=%s: %d %+v", e.project.Key, code, got)
+	}
+	// POST /watch ?project=
+	if code := e.person.json("POST", "/api/v1/requests/R-1/watch?project="+e.project.Key, map[string]any{"kind": "url-ok", "target": "https://example.com/health"}, &got); code != 200 || got.ID != acmeR1.ID {
+		t.Fatalf("POST watch R-1?project=%s: %d %+v", e.project.Key, code, got)
+	}
+	// POST /snooze ?project=
+	if code := e.person.json("POST", "/api/v1/requests/R-1/snooze?project="+e.project.Key, map[string]any{"minutes": 30}, &got); code != 200 || got.ID != acmeR1.ID {
+		t.Fatalf("POST snooze R-1?project=%s: %d %+v", e.project.Key, code, got)
+	}
+	// POST /decide ?project=
+	if code := e.person.json("POST", "/api/v1/requests/R-1/decide?project="+e.project.Key, map[string]any{"decision": "answer", "answers": []map[string]any{{"text": "Use SQLite"}}}, &got); code != 200 || got.ID != acmeR1.ID || got.State != core.RequestAnswered {
+		t.Fatalf("POST decide R-1?project=%s: %d %+v", e.project.Key, code, got)
+	}
+	// POST /promote ?project=
+	var promo map[string]any
+	if code := e.person.json("POST", "/api/v1/requests/R-1/promote?project="+e.project.Key, map[string]any{"to": "decision"}, &promo); code != 200 || promo["request_ref"] != acmeR1.Ref {
+		t.Fatalf("POST promote R-1?project=%s: %d %+v", e.project.Key, code, promo)
+	}
+	// POST /withdraw ?project= on R-2 leaves JobHub:R-2 open.
+	if code := e.person.json("POST", "/api/v1/requests/R-2/withdraw?project="+e.project.Key, map[string]any{"note": "moot"}, &got); code != 200 || got.ID != acmeR2.ID || got.State != core.RequestWithdrawn {
+		t.Fatalf("POST withdraw R-2?project=%s: %d %+v", e.project.Key, code, got)
+	}
+	// JobHub's R-1 and R-2 were untouched.
+	for _, want := range []*core.Request{otherR1, otherR2} {
+		if code := e.person.json("GET", "/api/v1/requests/"+want.Ref, nil, &got); code != 200 || got.State != core.RequestOpen {
+			t.Fatalf("%s was touched: %d state=%s", want.Ref, code, got.State)
+		}
+	}
+}
