@@ -1875,6 +1875,35 @@ func TestEscalationToOpenCodeOpenLLMsPreservesAuditBarAndExcludes(t *testing.T) 
 	if in2.GatewayWeakest != trustedAuditBar || len(in2.GatewayExclude) == 0 {
 		t.Fatalf("target_family audit weakest=%q exclude=%v, want bar and non-empty excludes", in2.GatewayWeakest, in2.GatewayExclude)
 	}
+
+	// 3) Escalating a babysit strong rung to opencode/openllms/code enforces
+	// gateway_paid="never" and gateway_weakest=babysitStrongBar (WP-2870).
+	bsRaw, _ := json.Marshal(AgentJob{
+		CLI:        claudeCLI,
+		Model:      babysitModel,
+		Prompt:     "fix pr",
+		Repo:       "https://git.example.com/me/app.git",
+		Base:       "feat",
+		Branch:     "feat",
+		Push:       true,
+		Permission: AgentEditRun,
+	})
+	if _, err := a.s.EnqueueRunnerJob(a.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: a.admin.User.ID,
+		Input:   bsRaw,
+		Source:  babysitSource,
+		Timeout: 600,
+		Complex: complexStrongRound,
+	}); err != nil {
+		t.Fatalf("EnqueueRunnerJob(babysit strong): %v", err)
+	}
+	_, in3 := a.claimAs(box)
+	wantModel(t, "openllms babysit strong round", in3, "openllms/code", babysitModel)
+	if in3.CLI != "opencode" || in3.GatewayPaid != "never" || in3.GatewayWeakest != babysitStrongBar {
+		t.Fatalf("babysit escalated routing = cli:%q weakest:%q paid:%q, want opencode/%q/never",
+			in3.CLI, in3.GatewayWeakest, in3.GatewayPaid, babysitStrongBar)
+	}
 }
 
 // Review wait text and reviewerLabel must report the actual escalated runtime

@@ -139,8 +139,8 @@ func TestRequestReviewDispatchesViaOpenLLMsAndExcludesFilingFamily(t *testing.T)
 	if !slices.Contains(got.Exclude, "*claude*") {
 		t.Errorf("exclude = %v, want *claude* to enforce cross-family independence", got.Exclude)
 	}
-	if got.Routing["paid"] != "fallback" {
-		t.Errorf("routing.paid = %v, want fallback", got.Routing["paid"])
+	if got.Routing["paid"] != "never" {
+		t.Errorf("routing.paid = %v, want never", got.Routing["paid"])
 	}
 	if got.Routing["weakest"] != reviewFloorBar {
 		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], reviewFloorBar)
@@ -174,6 +174,81 @@ func TestRequestReviewDispatchesViaOpenLLMsAndExcludesFilingFamily(t *testing.T)
 	}
 	if len(w.Requests) != 1 || w.Requests[0].AdversarialReview == nil || w.Requests[0].AdversarialReview.Verdict != RequestVerdictMisdirected {
 		t.Fatalf("WaitingOnYou did not hydrate adversarial review: %+v", w.Requests)
+	}
+}
+
+func TestRequestReviewFreeOnlyNoModelAtBarRequeuesWithoutBurningAttemptsOrPoisoningSharedPark(t *testing.T) {
+	r := newReqEnv(t)
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, req)
+			return
+		}
+		var body capturedGatewayCall
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		reqID := req.Header.Get("X-Request-ID")
+		if strings.HasPrefix(reqID, "wp-alignment") {
+			writeChatJSON(w, "test/safety-decide", map[string]any{"answers": []any{}})
+			return
+		}
+		if len(body.Messages) >= 2 && strings.HasPrefix(body.Messages[1].Content, "Review this human request") {
+			writeChatJSON(w, "test/safety", map[string]any{"flags": []string{}, "reason": ""})
+			return
+		}
+		hits.Add(1)
+		w.Header().Set("Retry-After", "600")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":"no_model_at_bar","message":"no free model at review floor"}}`))
+	}))
+	defer ts.Close()
+	if err := r.s.EnsureLLMGateway(r.ctx, GatewaySetup{
+		BaseURL:    ts.URL,
+		APIKey:     "test-key",
+		Extensions: slices.Clone(GatewayExtensions),
+	}); err != nil {
+		t.Fatalf("EnsureLLMGateway: %v", err)
+	}
+	pid := r.s.gatewayID(r.ctx)
+
+	baseContent := "run: golangci-lint run\n"
+	req := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestChange,
+		Title:   "WP-2870: test free-only no_model_at_bar wait",
+		Body:    "Check requeue behavior.",
+		Files: []RequestFileInput{{
+			Path:    ".forgejo/workflows/ci.yml",
+			BaseSHA: udiff.GitBlobSHA(baseContent),
+			Base:    baseContent,
+			Content: "run: GOMEMLIMIT=2GiB golangci-lint run\n",
+		}},
+	})
+	r.s.Wait()
+
+	// Review must stay pending with 0 attempts burned (not error).
+	var status string
+	var attempts int
+	if err := r.s.db.R.QueryRow(`SELECT status, attempts FROM request_reviews WHERE request_id = ?`, req.ID).Scan(&status, &attempts); err != nil {
+		t.Fatalf("read request_reviews: %v", err)
+	}
+	if status != RequestReviewPending || attempts != 0 {
+		t.Fatalf("request_reviews = (status=%q attempts=%d), want (pending, 0)", status, attempts)
+	}
+	// Shared review,free askPark and normalWaits must remain completely unpoisoned.
+	if w := r.s.askParkedTask(pid, gatewayReviewRoute+","+gatewayFreeRoute, "", "review"); w != nil {
+		t.Fatalf("request_review free-only no_model_at_bar poisoned shared review,free askPark: %+v", w)
+	}
+	if r.s.normalWaits(pid) {
+		t.Fatal("request_review free-only no_model_at_bar flipped normalWaits(pid) to true")
+	}
+	// Sweeping again during the Retry-After window must back off cleanly without hitting upstream.
+	before := hits.Load()
+	r.s.sweepRequestReviews(r.ctx)
+	r.s.Wait()
+	if after := hits.Load(); after != before {
+		t.Fatalf("sweepRequestReviews hit upstream %d more times during Retry-After park, want 0", after-before)
 	}
 }
 

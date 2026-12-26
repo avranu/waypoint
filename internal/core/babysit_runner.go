@@ -127,13 +127,16 @@ func (s *Service) resolveRoundFallback(ctx context.Context, b *Babysit, pr *Pull
 //  1. When the primary CLI is ready, not limited, and (for Claude) not
 //     quota-exhausted:
 //     - If Claude is held by a WP-2460 pace/burst hold AND an opencode+OpenLLMs
-//     runner is online and not limited, divert to opencode/openllms/code.
+//     runner is online and not limited, divert to opencode/openllms/code with
+//     paid="never" (free pools only; if no free model meets the bar, opencode
+//     backs off and the babysit rests cleanly under WP-2460; WP-2870).
 //     - Otherwise return plannedCLI untouched so normal dispatch and WP-2460
 //     resting behave identically to main.
 //  2. When the primary CLI cannot run (missing/offline runner, active limit, or
 //     Claude quota exhaustion):
-//     - Primary smart fallback: opencode + openllms/code (capability-bar routed)
-//     whenever an opencode+OpenLLMs runner is online and not in limit backoff.
+//     - Primary smart fallback: opencode + openllms/code (free-only capability-bar
+//     routing, paid="never") whenever an opencode+OpenLLMs runner is online and
+//     not in limit backoff.
 //     - Client-side local fallback (Claude exhausted only, when OpenLLMs is not
 //     ready now): Antigravity (3P Sonnet then Gemini Neon on rungBase; Gemini
 //     Neon then 3P Sonnet on rungStrong), or hold until the earliest lift

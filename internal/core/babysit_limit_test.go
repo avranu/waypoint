@@ -729,8 +729,8 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		// 1. Direct opencode-go round hits a plan limit.
 		jobID := int64(9001)
 		if _, err := be.s.db.W.ExecContext(be.ctx,
-			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, created_at, updated_at) VALUES (?, ?, 'agent', 'opencode', 'failed', '{}', ?, ?)`,
-			jobID, be.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, 'agent', 'opencode', 'failed', '{}', 60, ?)`,
+			jobID, be.admin.User.ID, now.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
 		b.Rounds = []BabysitRound{{N: 1, Job: jobID, CLI: "opencode", Model: "opencode-go/deepseek-v4.1-flash"}}
@@ -758,8 +758,8 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		escJobID := int64(9002)
 		escInput := json.RawMessage(`{"cli":"opencode","model":"opencode-go/muse-ember-1.1","escalated_from":"sonnet","escalated_reason":"fallback"}`)
 		if _, err := be.s.db.W.ExecContext(be.ctx,
-			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, created_at, updated_at) VALUES (?, ?, 'agent', 'opencode', 'failed', ?, ?, ?)`,
-			escJobID, be.admin.User.ID, string(escInput), now.UnixMilli(), now.UnixMilli()); err != nil {
+			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, 'agent', 'opencode', 'failed', ?, 60, ?)`,
+			escJobID, be.admin.User.ID, string(escInput), now.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
 		b.Rounds = []BabysitRound{{N: 1, Job: escJobID, CLI: claudeCLI, Model: "sonnet"}}
@@ -773,7 +773,7 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		// 3. Subsequent done opencode-go round clears b.limits["opencode-go"] and auditSpent.
 		doneJobID := int64(9003)
 		if _, err := be.s.db.W.ExecContext(be.ctx,
-			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, result, created_at, updated_at) VALUES (?, ?, 'agent', 'opencode', 'done', ?, '{"pushed":false}', ?, ?)`,
+			`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, result, timeout, created_at, finished_at) VALUES (?, ?, 'agent', 'opencode', 'done', ?, '{"pushed":false}', 60, ?, ?)`,
 			doneJobID, be.admin.User.ID, string(escInput), now.UnixMilli(), now.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
