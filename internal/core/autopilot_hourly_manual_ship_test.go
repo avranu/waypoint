@@ -420,10 +420,43 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 			t.Fatalf("untouched autopilot session with withheld non-human prompt bypassed hourly pause: %+v", ra2)
 		}
 
-		// Case 3 (Round 2 & 3): late born.next_session binding after putStep recorded
-		// owned=0 must engage autopilot's runaway pause once autopilotOwns becomes
-		// true, AND a subsequent putStep on the same run must promote owned 0 -> 1 so
-		// a later post-step human question keeps the runaway pause sticky.
+		// Case 3 (Round 2 & 3, audit #6565.2): late born.next_session binding after
+		// putStep recorded owned=0 must latch owned=1 without requiring an artificial
+		// second putStep, so a post-bind human follow-up prompt keeps the runaway
+		// guard engaged.
+		// Case 3a: real bindOwnSessions late bind (no tick between bind and prompt).
+		a3a, _, _ := firstEnv(t)
+		a3a.personsOwn()
+		a3a.exec(`UPDATE agent_sessions SET worktree = 1 WHERE id = ?`, a3a.session)
+		task3a := a3a.issue(a3a.admin, IssueInput{Project: a3a.p.Key, Title: "Late bindOwnSessions ship", Agent: "claude"})
+		if _, err := a3a.s.AgentTake(a3a.ctx, a3a.ag, task3a.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res3a, err := a3a.ship(task3a.Key, ShipAuto); err != nil || res3a.Held == "" {
+			t.Fatalf("ship = %+v, %v", res3a, err)
+		}
+		if st3a := a3a.step(); !st3a.owned.Valid || st3a.owned.Int64 != 0 {
+			t.Fatalf("expected owned=0 before bindOwnSessions, got %+v", st3a.owned)
+		}
+		bornAt := a3a.clockNow().UnixMilli()
+		a3a.exec(`INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, due_at, next_issue, created_at, updated_at)
+			VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`, a3a.admin.User.ID, a3a.p.ID, bornAt, StepStarted, bornAt, task3a.ID, bornAt, bornAt)
+		if err := a3a.s.bindOwnSessions(a3a.ctx, a3a.admin.User.ID, a3a.p.ID, bornAt); err != nil {
+			t.Fatal(err)
+		}
+		if st3a := a3a.step(); !st3a.owned.Valid || st3a.owned.Int64 != 1 {
+			t.Fatalf("expected bindOwnSessions to latch owned=1 on live step, got %+v", st3a.owned)
+		}
+		seedClaudeOverHourly(a3a)
+		a3a.setClock(a3a.clockNow().Add(time.Second))
+		a3a.prompt("quick question immediately after bindOwnSessions")
+		a3a.tick(61 * time.Second)
+		if ra3a, _ := a3a.roundAuditRow(a3a.newestRoundID()); ra3a.id != 0 {
+			t.Fatalf("bindOwnSessions late-bound step bypassed hourly pause after post-bind prompt: %+v", ra3a)
+		}
+
+		// Case 3b: external late bind (autopilotStarted) ticked once before a human
+		// follow-up prompt must also latch owned=1 without any second putStep.
 		a3, _, _ := firstEnv(t)
 		a3.personsOwn() // born.next_session not bound yet when putStep runs
 		task3 := a3.issue(a3.admin, IssueInput{Project: a3.p.Key, Title: "Late bind ship", Agent: "claude"})
@@ -442,27 +475,45 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		if ra3, _ := a3.roundAuditRow(a3.newestRoundID()); ra3.id != 0 {
 			t.Fatalf("late-bound untouched autopilot session bypassed hourly pause: %+v", ra3)
 		}
-		// Re-putting the live step on the same run after late bind must latch owned=1
-		// so a subsequent human question does not drop the runaway guard.
-		a3.setClock(a3.clockNow().Add(time.Second))
-		if err := a3.s.write(a3.ctx, a3.ag, func(tx *tx) error {
-			sess, err := a3.s.sessionByID(a3.ctx, tx, a3.ag, a3.session)
-			if err != nil {
-				return err
-			}
-			st := a3.step()
-			return a3.s.putStep(a3.ctx, tx, sess, a3.p.ID, st.runID.Int64, a3.clockNow().UnixMilli(), StepDue, "", "", a3.clockNow().UnixMilli(), st.reviewID.Int64)
-		}); err != nil {
-			t.Fatal(err)
-		}
 		if st3 := a3.step(); !st3.owned.Valid || st3.owned.Int64 != 1 {
-			t.Fatalf("expected owned=1 after same-run putStep post-late-bind, got %+v", st3.owned)
+			t.Fatalf("expected advanceStep to latch owned=1 after late bind, got %+v", st3.owned)
 		}
 		a3.setClock(a3.clockNow().Add(time.Second))
 		a3.prompt("quick question after late bind")
 		a3.tick(61 * time.Second)
 		if ra3, _ := a3.roundAuditRow(a3.newestRoundID()); ra3.id != 0 {
 			t.Fatalf("late-bound autopilot session bypassed hourly pause after post-step prompt: %+v", ra3)
+		}
+
+		// Case 3c: negative control — if a human already took over the session
+		// before bindOwnSessions runs (typed_at >= born.updated_at), bindOwnSessions
+		// must NOT latch owned=1 so the taken-over session stays exempt.
+		a3c, _, _ := firstEnv(t)
+		a3c.personsOwn()
+		a3c.exec(`UPDATE agent_sessions SET worktree = 1 WHERE id = ?`, a3c.session)
+		bornAtC := a3c.clockNow().UnixMilli()
+		task3c := a3c.issue(a3c.admin, IssueInput{Project: a3c.p.Key, Title: "Taken over before late bind", Agent: "claude"})
+		a3c.exec(`INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, due_at, next_issue, created_at, updated_at)
+			VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`, a3c.admin.User.ID, a3c.p.ID, bornAtC, StepStarted, bornAtC, task3c.ID, bornAtC, bornAtC)
+		a3c.setClock(a3c.clockNow().Add(time.Second))
+		a3c.prompt("person takes over before ship and bind")
+		a3c.setClock(a3c.clockNow().Add(time.Second))
+		if _, err := a3c.s.AgentTake(a3c.ctx, a3c.ag, task3c.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res3c, err := a3c.ship(task3c.Key, ShipAuto); err != nil || res3c.Held == "" {
+			t.Fatalf("ship = %+v, %v", res3c, err)
+		}
+		if err := a3c.s.bindOwnSessions(a3c.ctx, a3c.admin.User.ID, a3c.p.ID, a3c.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if st3c := a3c.step(); !st3c.owned.Valid || st3c.owned.Int64 != 0 {
+			t.Fatalf("taken-over session before bindOwnSessions should keep owned=0, got %+v", st3c.owned)
+		}
+		seedClaudeOverHourly(a3c)
+		a3c.tick(61 * time.Second)
+		if ra3c, _ := a3c.roundAuditRow(a3c.newestRoundID()); ra3c.id == 0 {
+			t.Fatalf("taken-over session before bindOwnSessions was falsely paused by hourly limit: %+v", a3c.step())
 		}
 	})
 
@@ -589,11 +640,77 @@ func TestLastHourSpendExcludesFlatRateSubscriptions(t *testing.T) {
 		e.admin.User.ID, hour, "eshu", "free-sess", "acme/app", "claude-opus-5-5:free", 5_000_000)
 	// Future-skewed hour row must not count in the current rolling 60-minute window.
 	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-		e.admin.User.ID, hour+3_600_000, "chiron", "future-cc", "acme/app", "claude-opus-5-5", 5_000_000)
+		e.admin.User.ID, hour+3_600_000, "runner1", "future-cc", "acme/app", "claude-opus-5-5", 5_000_000)
+
+	// 3b. Unregistered Antigravity 3P Claude runner job, CLI-header T3 ACP session,
+	// and legacy row backfilled via usage_sessions.harness (audit #6565.1): bare
+	// conversation UUID + bare claude-sonnet-5-5 must not leak into lastHourSpend.
+	if _, err := e.s.IngestUsage(e.ctx, e.admin, UsageIngest{
+		Machine: "runner1",
+		Chunks: []UsageChunk{{
+			ID: "agy-3p-unregistered-runner",
+			Messages: []UsageMessageRow{{
+				Hour:    hour,
+				Session: "3559a774-f7ee-4dee-b20b-2f96dd457065",
+				Repo:    "acme/app",
+				Model:   "claude-sonnet-5-5",
+				Harness: "antigravity",
+				N:       1,
+				Output:  10_000_000, // $150 list
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// CLI-header T3 Antigravity session (cli_id="antigravity-thr-1", t3_thread_id="thr-1")
+	// whose transcript uploads a bare ACP conversation UUID tagged harness="antigravity".
+	e.exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, t3_thread_id, model, title, repo, started_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		e.admin.User.ID, "runner1", "antigravity", "antigravity-thr-1", "thr-1", "claude-sonnet-5-5", "t3 agy 3p", "acme/app", hour, nowMS)
+	if _, err := e.s.IngestUsage(e.ctx, e.admin, UsageIngest{
+		Machine: "runner1",
+		Chunks: []UsageChunk{{
+			ID: "agy-3p-t3-cli-header",
+			Messages: []UsageMessageRow{{
+				Hour:    hour,
+				Session: "7a41b2c0-1111-4222-8333-999988887777",
+				Repo:    "acme/app",
+				Model:   "claude-sonnet-5-5",
+				Harness: "antigravity",
+				N:       1,
+				Output:  10_000_000, // $150 list
+			}},
+			Sessions: []UsageSessionRow{{
+				Session: "7a41b2c0-1111-4222-8333-999988887777",
+				Repo:    "acme/app",
+				Harness: "antigravity",
+				First:   hour,
+				Last:    nowMS,
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing usage_hours row (harness='') later tagged via usage_sessions.harness='antigravity'
+	// (e.g. MetaOnly backfill chunk from upgraded wp).
+	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, hour, "runner1", "9f001122-aaaa-4bbb-8ccc-ddeeff001122", "acme/app", "claude-sonnet-5-5", 10_000_000)
+	if _, err := e.s.IngestUsage(e.ctx, e.admin, UsageIngest{
+		Machine: "runner1",
+		Chunks: []UsageChunk{{
+			ID: "agy-3p-meta-backfill",
+			Sessions: []UsageSessionRow{{
+				Session: "9f001122-aaaa-4bbb-8ccc-ddeeff001122",
+				Repo:    "acme/app",
+				Harness: "antigravity",
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// 4. Genuine Claude Code spend under the $75 limit ($20: 1M output tokens @ $20/M).
 	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-		e.admin.User.ID, hour, "chiron", "cc-sess-1", "acme/app", "claude-opus-5-5", 1_000_000)
+		e.admin.User.ID, hour, "runner1", "cc-sess-1", "acme/app", "claude-opus-5-5", 1_000_000)
 
 	ov, err := e.s.AutopilotOverview(e.ctx, e.admin)
 	if err != nil {
@@ -612,7 +729,7 @@ func TestLastHourSpendExcludesFlatRateSubscriptions(t *testing.T) {
 
 	// Control: adding $60 more genuine Claude Code spend ($80 total > $75) MUST trip PauseHourly.
 	e.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-		e.admin.User.ID, hour, "chiron", "cc-sess-2", "acme/app", "claude-opus-5-5", 3_000_000)
+		e.admin.User.ID, hour, "runner1", "cc-sess-2", "acme/app", "claude-opus-5-5", 3_000_000)
 	ov, err = e.s.AutopilotOverview(e.ctx, e.admin)
 	if err != nil {
 		t.Fatal(err)

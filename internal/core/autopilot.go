@@ -944,7 +944,10 @@ func flatRateSessionPrefix(session string) bool {
 // by their own quota pools or flat-rate plans and must not trip the
 // Claude-calibrated hourly dollar breaker with synthetic API list prices
 // (WP-2850).
-func countInHourlySpend(machine, session, model string, nonClaude map[[2]string]bool, nonClaudeIDs map[string]bool) bool {
+func countInHourlySpend(machine, session, model, harness string, nonClaude map[[2]string]bool, nonClaudeIDs map[string]bool) bool {
+	if h := strings.ToLower(strings.TrimSpace(harness)); h != "" && h != "claude" {
+		return false
+	}
 	if nonClaude[[2]string{machine, session}] || nonClaudeIDs[session] || flatRateSessionPrefix(session) {
 		return false
 	}
@@ -964,9 +967,10 @@ func countInHourlySpend(machine, session, model string, nonClaude map[[2]string]
 }
 
 // nonClaudeHourlySessions returns both exact (machine, cli_id) pairs and
-// session/thread IDs for non-Claude sessions seen since the cutoff so machine
-// name drift (e.g. OTLP host fallback) or T3 thread IDs still exclude flat-rate
-// sessions from lastHourSpendQ.
+// session/thread IDs for non-Claude sessions seen since the cutoff across
+// agent_sessions and usage_sessions so machine name drift (e.g. OTLP host
+// fallback), T3 thread IDs, or transcript-level harness provenance (WP-2850,
+// audit #6565.1) still exclude flat-rate sessions from lastHourSpendQ.
 func nonClaudeHourlySessions(ctx context.Context, q queryer, uid, since int64) (map[[2]string]bool, map[string]bool, error) {
 	rows, err := q.QueryContext(ctx, `SELECT machine, cli_id, t3_thread_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND (ended_at IS NULL OR last_seen_at >= ?)`, uid, since)
 	if err != nil {
@@ -988,7 +992,25 @@ func nonClaudeHourlySessions(ctx context.Context, q queryer, uid, since int64) (
 			byID[t3Thread] = true
 		}
 	}
-	return byPair, byID, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	urows, err := q.QueryContext(ctx, `SELECT machine, session FROM usage_sessions WHERE user_id = ? AND harness != '' AND harness != 'claude' AND (last_at IS NULL OR last_at >= ?)`, uid, since)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer urows.Close()
+	for urows.Next() {
+		var machine, session string
+		if err := urows.Scan(&machine, &session); err != nil {
+			return nil, nil, err
+		}
+		if session != "" {
+			byPair[[2]string{machine, session}] = true
+			byID[session] = true
+		}
+	}
+	return byPair, byID, urows.Err()
 }
 
 // lastHourSpend is the person's Claude Code spend over the last 60 minutes at
@@ -1012,8 +1034,8 @@ func (s *Service) lastHourSpendQ(ctx context.Context, q queryer, uid int64, now 
 	if err != nil {
 		return 0, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
-		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour <= ? GROUP BY hour, machine, session, model`, uid, cur-3_600_000, cur)
+	rows, err := q.QueryContext(ctx, `SELECT hour, machine, session, model, harness, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
+		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour <= ? GROUP BY hour, machine, session, model, harness`, uid, cur-3_600_000, cur)
 	if err != nil {
 		return 0, err
 	}
@@ -1021,11 +1043,11 @@ func (s *Service) lastHourSpendQ(ctx context.Context, q queryer, uid int64, now 
 	total := 0.0
 	for rows.Next() {
 		var hour, in, out, cw5, cw1, cr int64
-		var machine, session, model string
-		if err := rows.Scan(&hour, &machine, &session, &model, &in, &out, &cw5, &cw1, &cr); err != nil {
+		var machine, session, model, harness string
+		if err := rows.Scan(&hour, &machine, &session, &model, &harness, &in, &out, &cw5, &cw1, &cr); err != nil {
 			return 0, err
 		}
-		if !countInHourlySpend(machine, session, model, nonClaude, nonClaudeIDs) {
+		if !countInHourlySpend(machine, session, model, harness, nonClaude, nonClaudeIDs) {
 			continue
 		}
 		p, ok := book.find(model)

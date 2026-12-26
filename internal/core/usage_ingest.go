@@ -23,6 +23,7 @@ type UsageMessageRow struct {
 	Repo    string `json:"repo,omitempty"`
 	Model   string `json:"model"`
 	Kind    string `json:"kind,omitempty"` // main, or a subagent type
+	Harness string `json:"harness,omitempty"`
 	N       int64  `json:"n"`
 	Input   int64  `json:"in"`
 	Output  int64  `json:"out"`
@@ -77,6 +78,7 @@ type UsageSessionRow struct {
 	Branch      string `json:"branch,omitempty"`
 	Version     string `json:"version,omitempty"`
 	Title       string `json:"title,omitempty"`
+	Harness     string `json:"harness,omitempty"`
 	First       int64  `json:"first,omitempty"` // ms
 	Last        int64  `json:"last,omitempty"`
 	Compactions int64  `json:"compactions,omitempty"`
@@ -350,6 +352,14 @@ func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c U
 	if err := t.dropOTLPFor(ctx, uid, c, droppedOTLP); err != nil {
 		return err
 	}
+	sessHarness := map[string]string{}
+	for _, r := range c.Sessions {
+		if s := clip(r.Session, 80); s != "" {
+			if h := clip(strings.ToLower(r.Harness), 40); h != "" {
+				sessHarness[s] = h
+			}
+		}
+	}
 	for _, m := range c.Messages {
 		if why := rowSkip(m.Hour, maxHour, m.Session, m.Model, "model"); why != "" {
 			skips.add(why, "usage_hours")
@@ -359,13 +369,19 @@ func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c U
 		if kind == "" {
 			kind = "main"
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, kind, messages, input, output, cache_write_5m, cache_write_1h, cache_read)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+		sess := clip(m.Session, 80)
+		harness := clip(strings.ToLower(m.Harness), 40)
+		if harness == "" {
+			harness = sessHarness[sess]
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, kind, harness, messages, input, output, cache_write_5m, cache_write_1h, cache_read)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_id, hour, machine, session, repo, model, kind, via) DO UPDATE SET
+				harness = CASE WHEN excluded.harness != '' THEN excluded.harness ELSE usage_hours.harness END,
 				messages = messages + excluded.messages, input = input + excluded.input, output = output + excluded.output,
 				cache_write_5m = cache_write_5m + excluded.cache_write_5m, cache_write_1h = cache_write_1h + excluded.cache_write_1h,
 				cache_read = cache_read + excluded.cache_read`,
-			uid, hourStart(m.Hour), machine, clip(m.Session, 80), clip(m.Repo, 200), clip(m.Model, 100), kind,
+			uid, hourStart(m.Hour), machine, sess, clip(m.Repo, 200), clip(m.Model, 100), kind, harness,
 			m.N, m.Input, m.Output, m.CW5, m.CW1, m.CR); err != nil {
 			return err
 		}
@@ -424,18 +440,19 @@ func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c U
 			skips.add("ingest_no_session", "usage_sessions")
 			continue
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO usage_sessions(user_id, machine, session, cwd, repo, branch, version, title, first_at, last_at, compactions)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		if _, err := t.ExecContext(ctx, `INSERT INTO usage_sessions(user_id, machine, session, cwd, repo, branch, version, title, harness, first_at, last_at, compactions)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_id, machine, session) DO UPDATE SET
 				cwd = CASE WHEN usage_sessions.cwd = '' THEN excluded.cwd ELSE usage_sessions.cwd END,
 				repo = CASE WHEN usage_sessions.repo = '' THEN excluded.repo ELSE usage_sessions.repo END,
 				branch = CASE WHEN excluded.branch != '' THEN excluded.branch ELSE usage_sessions.branch END,
 				version = CASE WHEN excluded.version != '' THEN excluded.version ELSE usage_sessions.version END,
 				title = CASE WHEN excluded.title != '' THEN excluded.title ELSE usage_sessions.title END,
+				harness = CASE WHEN excluded.harness != '' THEN excluded.harness ELSE usage_sessions.harness END,
 				first_at = CASE WHEN usage_sessions.first_at IS NULL OR (excluded.first_at IS NOT NULL AND excluded.first_at < usage_sessions.first_at) THEN excluded.first_at ELSE usage_sessions.first_at END,
 				last_at = CASE WHEN usage_sessions.last_at IS NULL OR (excluded.last_at IS NOT NULL AND excluded.last_at > usage_sessions.last_at) THEN excluded.last_at ELSE usage_sessions.last_at END,
 				compactions = usage_sessions.compactions + excluded.compactions`,
-			uid, machine, clip(r.Session, 80), clip(r.Cwd, 400), clip(r.Repo, 200), clip(r.Branch, 200), clip(r.Version, 40), clip(r.Title, 300),
+			uid, machine, clip(r.Session, 80), clip(r.Cwd, 400), clip(r.Repo, 200), clip(r.Branch, 200), clip(r.Version, 40), clip(r.Title, 300), clip(strings.ToLower(r.Harness), 40),
 			nullPositive(r.First), nullPositive(r.Last), r.Compactions); err != nil {
 			return err
 		}

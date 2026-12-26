@@ -4,6 +4,13 @@
 -- stay exempt even if the person types again later (WP-2850, audit #6214.1).
 ALTER TABLE autopilot_steps ADD COLUMN owned INTEGER;
 
+-- Record transcript harness provenance on usage_hours and usage_sessions so
+-- unregistered, runner, and CLI-header non-Claude sessions (e.g. Antigravity
+-- 3P Claude with bare conversation UUIDs) never count toward Claude's hourly
+-- USD runaway breaker (WP-2850, audit #6565.1).
+ALTER TABLE usage_hours ADD COLUMN harness TEXT NOT NULL DEFAULT '';
+ALTER TABLE usage_sessions ADD COLUMN harness TEXT NOT NULL DEFAULT '';
+
 -- Backfill live steps present at migration time from live autopilotOwns so
 -- pre-0414 untouched autopilot steps get owned=1 and keep it across any
 -- post-deploy human prompts. Pre-0414 schema does not preserve pre-step /keep

@@ -958,6 +958,35 @@ func (s *Service) putStep(ctx context.Context, t *tx, x *AgentSession, projectID
 	return err
 }
 
+// latchOwnedSteps promotes owned 0 -> 1 on any live step belonging to sessionID
+// once a late next_session binding establishes that autopilot owns the still-
+// untouched session (WP-2850, audit #6565.2). Re-checking typed_at inside the
+// write guarantees a concurrent human prompt cannot race into a false latch.
+func latchOwnedSteps(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, sessionID int64) (bool, error) {
+	if sessionID <= 0 {
+		return false, nil
+	}
+	res, err := q.ExecContext(ctx, `UPDATE autopilot_steps
+		SET owned = 1
+		WHERE session_id = ?
+		  AND state IN (?, ?, ?)
+		  AND coalesce(owned, 0) = 0
+		  AND EXISTS (
+			SELECT 1
+			FROM autopilot_steps born
+			JOIN agent_sessions x ON x.id = born.next_session
+			WHERE born.next_session = autopilot_steps.session_id
+			  AND (x.typed_at IS NULL OR x.typed_at < born.next_session_at)
+		  )`, sessionID, StepDue, StepWaiting, StepStarting)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // stopStep ends a session's live step: the person (or the agent) took the
 // session on, or it ended.
 //
@@ -1947,6 +1976,15 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	m, err := s.autopilotMeterForPool(ctx, st.userID, sessionQuotaPool(x))
 	if err != nil {
 		return err
+	}
+	if (!st.owned.Valid || st.owned.Int64 == 0) && x.ID != 0 {
+		if mine, oerr := autopilotOwns(ctx, s.db.R, x.ID); oerr == nil && mine {
+			if latched, lerr := latchOwnedSteps(ctx, s.db.W, x.ID); lerr != nil {
+				s.log.WarnContext(ctx, "autopilot: latch step ownership", "step", st.id, "session", x.ID, "err", lerr)
+			} else if latched {
+				st.owned = sql.NullInt64{Int64: 1, Valid: true}
+			}
+		}
 	}
 	nowTime := s.now()
 	pauseWhy, recheck := autopilotPaused(m, lim, nowTime)
@@ -3217,6 +3255,11 @@ func (s *Service) autopilotJobFinished(ctx context.Context, e *Event) {
 		}
 		s.writeLogged(ctx, "write a step's bookkeeping; the sweep tries again", `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = coalesce(?, next_session), next_session_at = coalesce(next_session_at, ?), active_issue = coalesce(active_issue, next_issue), attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
 			StepStarted, excerpt(detail, 300), next, now, now, st.id, StepStarting)
+		if next.Valid {
+			if _, lerr := latchOwnedSteps(ctx, s.db.W, next.Int64); lerr != nil {
+				s.log.WarnContext(ctx, "autopilot: latch step ownership on restart finish", "step", st.id, "session", next.Int64, "err", lerr)
+			}
+		}
 		if st.nextIssue.Valid {
 			// Hand off active structured stage session ownership to the newly restarted session (2465.3).
 			s.writeLogged(ctx, "rebind active structured stage session after fresh-session restart",

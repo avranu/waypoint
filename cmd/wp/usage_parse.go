@@ -24,6 +24,7 @@ type usageMsgRow struct {
 	Repo    string `json:"repo,omitempty"`
 	Model   string `json:"model"`
 	Kind    string `json:"kind,omitempty"`
+	Harness string `json:"harness,omitempty"`
 	N       int64  `json:"n"`
 	Input   int64  `json:"in"`
 	Output  int64  `json:"out"`
@@ -54,6 +55,7 @@ type usageSessionRow struct {
 	Branch      string `json:"branch,omitempty"`
 	Version     string `json:"version,omitempty"`
 	Title       string `json:"title,omitempty"`
+	Harness     string `json:"harness,omitempty"`
 	First       int64  `json:"first,omitempty"`
 	Last        int64  `json:"last,omitempty"`
 	Compactions int64  `json:"compactions,omitempty"`
@@ -173,6 +175,7 @@ type usageFileState struct {
 	Branch  string                    `json:"branch,omitempty"`
 	Version string                    `json:"version,omitempty"`
 	Title   string                    `json:"title,omitempty"`
+	Harness string                    `json:"harness,omitempty"`
 	// AgyNext: one past the highest Antigravity step read. AgyFloor: the
 	// steps below it were counted under the conversation's other transcript
 	// file, which is gone; only those still in Last are read again.
@@ -409,21 +412,25 @@ var (
 )
 
 // metaOutdated says Antigravity's summaries database now gives the main
-// file's session a workspace or title that differs from the last one sent,
-// whether it was missing then or has changed since.
+// file's session a workspace, title, or harness tag that differs from the last
+// one sent, whether it was missing then or has changed since.
 func (s *usageFileState) metaOutdated(f usageFile) bool {
-	return f.Main && (f.Cwd != "" && f.Cwd != s.Cwd || f.Title != "" && f.Title != s.Title)
+	return f.Main && (f.Cwd != "" && f.Cwd != s.Cwd || f.Title != "" && f.Title != s.Title || f.Harness != "" && f.Harness != s.Harness)
 }
 
-// applyMeta takes the file's workspace and title over the state's: they come
-// from the summaries database, which knows better than an earlier read. A new
-// workspace leaves the repository to be looked up again.
+// applyMeta takes the file's workspace, title, and harness over the state's:
+// they come from the summaries database and file discovery, which know better
+// than an earlier read. A new workspace leaves the repository to be looked up
+// again.
 func (s *usageFileState) applyMeta(f usageFile) {
 	if f.Cwd != "" && f.Cwd != s.Cwd {
 		s.Cwd, s.Repo = f.Cwd, ""
 	}
 	if f.Main && f.Title != "" {
 		s.Title = f.Title
+	}
+	if f.Harness != "" {
+		s.Harness = f.Harness
 	}
 }
 
@@ -435,7 +442,7 @@ func (out *usageParsed) addLateMeta(repoOf func(string) string) {
 	if st.Repo == "" && st.Cwd != "" && repoOf != nil {
 		st.Repo = repoOf(st.Cwd)
 	}
-	out.Chunk.Sessions = []usageSessionRow{{Session: f.Session, Cwd: st.Cwd, Repo: st.Repo, Title: st.Title}}
+	out.Chunk.Sessions = []usageSessionRow{{Session: f.Session, Cwd: st.Cwd, Repo: st.Repo, Title: st.Title, Harness: f.Harness}}
 	out.MetaOnly, out.Changed = true, true
 }
 
@@ -1088,7 +1095,7 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 		key := mk{hourOf(m.ts), m.model}
 		r := acc[key]
 		if r == nil {
-			r = &usageMsgRow{Hour: key.hour, Session: p.f.Session, Repo: repo, Model: m.model, Kind: kind}
+			r = &usageMsgRow{Hour: key.hour, Session: p.f.Session, Repo: repo, Model: m.model, Kind: kind, Harness: p.f.Harness}
 			acc[key] = r
 		}
 		if !seen {
@@ -1219,7 +1226,7 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 	}
 	if p.f.Main && (p.first > 0 || p.comp > 0 || st.Title != "") && out.Changed {
 		out.Chunk.Sessions = append(out.Chunk.Sessions, usageSessionRow{Session: p.f.Session, Cwd: st.Cwd, Repo: repo, Branch: st.Branch,
-			Version: st.Version, Title: st.Title, First: p.first, Last: p.last, Compactions: p.comp})
+			Version: st.Version, Title: st.Title, Harness: p.f.Harness, First: p.first, Last: p.last, Compactions: p.comp})
 	}
 }
 
