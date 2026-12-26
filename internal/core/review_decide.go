@@ -41,8 +41,17 @@ type roundIn struct {
 	// SinceChange is then the time since the newest of them changed.
 	// SuccessorLive: a round anywhere in that chain is still pending or
 	// running (even past heldScreenWait, e.g. a 5h audit).
-	Superseded    bool
-	SuccessorLive bool
+	// SuccessorSettled: a round in that chain already shipped, settled cleanly,
+	// halted (ship_stop / blocking cap), or was replaced by a newer before-PR
+	// round on the branch; the earlier round must neither finish nor release.
+	Superseded       bool
+	SuccessorLive    bool
+	SuccessorSettled bool
+	// NewerBeforePR: a newer before-PR review round exists on the same task
+	// branch (or taskless session+branch), superseding this round outside
+	// review_again_decisions.next_round_id (e.g. forced re-review or moved-head
+	// re-review, WP-2834).
+	NewerBeforePR bool
 	// Unshipped: the round is before a pull request, the branch is recorded as
 	// pushed and no pull request is open for it.
 	Unshipped bool
@@ -308,6 +317,12 @@ func decideRound(in roundIn) roundOut {
 		}
 		return decideEnded(in)
 	}
+	if in.Superseded && in.SuccessorSettled {
+		return roundOut{Do: doNothing, Settled: "the review round its decision scheduled settled or halted"}
+	}
+	if in.Unshipped && !in.Superseded && in.NewerBeforePR {
+		return roundOut{Do: doNothing, Settled: "a newer review round carries the branch"}
+	}
 	if in.PROpen {
 		return roundOut{Do: doFinish}
 	}
@@ -453,7 +468,8 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	if in.RunOpen, err = roundRunOpen(ctx, s.db.R, id); err != nil {
 		return in, err
 	}
-	var successorUpdated int64
+	var successorUpdated, tailID int64
+	var successorShipped, successorHalted bool
 	// UNION, not UNION ALL: it ends on a record that names an earlier round.
 	if err := s.db.R.QueryRowContext(ctx, `WITH RECURSIVE chain(id) AS (
 			SELECT next_round_id FROM review_again_decisions WHERE round_id = ? AND coalesce(next_round_id, 0) != 0
@@ -462,13 +478,42 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		)
 		SELECT EXISTS (SELECT 1 FROM chain),
 			EXISTS (SELECT 1 FROM chain c JOIN work_log w ON w.id = c.id WHERE w.state IN ('pending', 'running')),
-			coalesce((SELECT max(w.updated_at) FROM chain c JOIN work_log w ON w.id = c.id), 0)`, id).Scan(&in.Superseded, &in.SuccessorLive, &successorUpdated); err != nil {
+			coalesce((SELECT max(w.updated_at) FROM chain c JOIN work_log w ON w.id = c.id), 0),
+			coalesce((SELECT max(id) FROM chain), 0),
+			EXISTS (SELECT 1 FROM chain c JOIN work_log w ON w.id = c.id WHERE w.before_pr != '' AND json_valid(w.before_pr) AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) != 0),
+			EXISTS (SELECT 1 FROM chain c JOIN work_log w ON w.id = c.id WHERE w.before_pr != '' AND json_valid(w.before_pr) AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') != '')`, id).
+		Scan(&in.Superseded, &in.SuccessorLive, &successorUpdated, &tailID, &successorShipped, &successorHalted); err != nil {
 		return in, err
 	}
 	bp := roundBeforePR(ctx, s.db.R, id)
+	hasNewerBeforePR := func(afterID int64) (bool, error) {
+		if bp == nil || bp.Branch == "" {
+			return false, nil
+		}
+		// An unshipped interrupted sibling (no ship_done/ship_stop/ship_first)
+		// does not carry the branch ahead of an earlier round.
+		const carriesBranch = `(m.state != 'interrupted'
+			OR (json_valid(m.before_pr) AND (coalesce(json_extract(m.before_pr, '$.ship_done'), 0) != 0
+				OR coalesce(json_extract(m.before_pr, '$.ship_stop'), '') != ''
+				OR coalesce(json_extract(m.before_pr, '$.ship_first'), 0) > 0)))`
+		var newer bool
+		if r.issueID != 0 {
+			// #nosec G202 -- constant SQL fragments; values are bound
+			err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id = ? AND m.before_pr != '' AND `+carriesBranch+` AND `+roundBranchSQL("m")+` = ? AND m.id > ?)`,
+				r.issueID, bp.Branch, afterID).Scan(&newer)
+			return newer, err
+		}
+		// #nosec G202 -- constant SQL fragments; values are bound
+		err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS ? AND m.before_pr != '' AND `+carriesBranch+` AND `+roundBranchSQL("m")+` = ? AND m.id > ?)`,
+			r.sessionID, bp.Branch, afterID).Scan(&newer)
+		return newer, err
+	}
 	if bp != nil {
 		in.Unshipped = true
 		in.Halted = bp.ShipStop != ""
+		if in.NewerBeforePR, err = hasNewerBeforePR(id); err != nil {
+			return in, err
+		}
 		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
 			return in, err
 		}
@@ -477,6 +522,46 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		}
 		if err := s.endedFacts(ctx, r, &in); err != nil {
 			return in, err
+		}
+	}
+	if in.Superseded {
+		if successorShipped || successorHalted {
+			in.SuccessorSettled = true
+		} else if tailID != 0 && !in.SuccessorLive {
+			if tailReplaced, nerr := hasNewerBeforePR(tailID); nerr != nil {
+				return in, nerr
+			} else if tailReplaced {
+				in.SuccessorSettled = true
+			} else {
+				var tailState string
+				var tailEnded int64
+				if terr := s.db.R.QueryRowContext(ctx, `SELECT state, coalesce(ended_at, 0) FROM work_log WHERE id = ?`, tailID).Scan(&tailState, &tailEnded); terr != nil && !errors.Is(terr, sql.ErrNoRows) {
+					return in, terr
+				}
+				if tailState == RoundDone {
+					settled, _, _, serr := s.roundSettledCoverage(ctx, tailID, tailEnded, false)
+					if serr != nil {
+						return in, serr
+					}
+					if settled {
+						in.SuccessorSettled = true
+					} else {
+						tailBP, berr := readRoundBeforePR(ctx, s.db.R, tailID)
+						if berr != nil {
+							return in, berr
+						}
+						if tailBP != nil && tailBP.CapBlocking > 0 {
+							var capArm bool
+							if cerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ? AND arm = ?)`, tailID, AgainCap).Scan(&capArm); cerr != nil {
+								return in, cerr
+							}
+							if capArm {
+								in.SuccessorSettled = true
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	if r.sessionID.Valid && r.sessionID.Int64 != 0 {
@@ -559,7 +644,8 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		// via doFinish (or settles as open in decideEnded) instead of falling
 		// into endOf/RoundFailed or doReleaseAfterRunEnded (WP-2834).
 		awaitingReview := in.State == RoundPending ||
-			in.Superseded ||
+			in.Halted ||
+			(in.Superseded && !in.SuccessorSettled) ||
 			in.Check == checkQueued || in.Check == checkRunning || in.Check == checkDisagreed || in.Check == checkResolvedFixed ||
 			(in.Check == checkResolvedNoFix && in.Session && in.SessionWorking && in.SinceChange < heldScreenWait) ||
 			((in.State == RoundRunning || in.State == RoundDone) && (!in.reviewed() || in.Undecided > 0)) ||

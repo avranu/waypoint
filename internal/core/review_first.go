@@ -831,7 +831,11 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	scheduled := false
 	scheduleFor := func(why string, replace int64, skip string) error {
-		err := s.scheduleRound(ctx, actor, g, bp, seen, replace, why, skip, assess())
+		supersede := int64(0)
+		if replace == 0 && skip == "" && id != 0 {
+			supersede = id
+		}
+		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, 0, supersede, why, skip, assess())
 		scheduled = scheduled || err == nil
 		return err
 	}
@@ -840,10 +844,10 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	}
 	scheduleSettled := func() error {
 		finish := int64(0)
-		if state == RoundRunning || state == RoundDone {
+		if roundDecidable(state, started) {
 			finish = id
 		}
-		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, 0, finish, "", "", assess())
+		err := s.scheduleRoundWith(ctx, actor, g, bp, seen, 0, finish, 0, "", "", assess())
 		scheduled = scheduled || err == nil
 		return err
 	}
@@ -1138,7 +1142,15 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		err = schedule(id, "")
 	case state == RoundDone && in.Force:
 		notice = "A review already finished on this change; another is scheduled, as asked."
-		err = scheduleSettled()
+		settled, _, _, serr := s.roundSettledCoverage(ctx, id, ended, true)
+		if serr != nil {
+			return false, "", "", serr
+		}
+		if settled {
+			err = scheduleSettled()
+		} else {
+			err = schedule(0, "")
+		}
 	case state == RoundDone:
 		needsNew := false
 		if !in.byWaypoint {
@@ -1508,10 +1520,10 @@ func (s *Service) roundBeforeResume(ctx context.Context, q queryer, session, iss
 // nothing is, so two at once don't schedule two reviews. tr is the round's
 // triage (WP-692), recorded with it.
 func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace int64, replaceWhy, skip string, tr *triageRow) error {
-	return s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, 0, replaceWhy, skip, tr)
+	return s.scheduleRoundWith(ctx, actor, g, bp, seen, replace, 0, 0, replaceWhy, skip, tr)
 }
 
-func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace, finishSettled int64, replaceWhy, skip string, tr *triageRow) error {
+func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, seen, replace, finishSettled, supersede int64, replaceWhy, skip string, tr *triageRow) error {
 	raw, _ := json.Marshal(bp)
 	at := s.nowMS()
 	s.raced(ctx)
@@ -1527,7 +1539,7 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 		if err != nil {
 			return err
 		}
-		if moved {
+		if moved && g.x != nil {
 			if err := s.stopRoundStep(ctx, t, g.x.ID, replace, "its review starts over"); err != nil {
 				return err
 			}
@@ -1540,11 +1552,18 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
 				s.emitWorkLog(ctx, t, g.issueID, finishSettled, RoundDone)
+			}
+			if g.x != nil {
 				if err := s.stopRoundStep(ctx, t, g.x.ID, finishSettled, "another adversarial review starts for newer commits"); err != nil {
 					return err
 				}
 			}
 			if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, finishSettled); err != nil {
+				return err
+			}
+		}
+		if supersede != 0 && g.x != nil {
+			if err := s.stopRoundStep(ctx, t, g.x.ID, supersede, "another adversarial review starts"); err != nil {
 				return err
 			}
 		}
@@ -1575,8 +1594,14 @@ func (s *Service) scheduleRoundWith(ctx context.Context, actor *Actor, g *review
 		}
 		return nil
 	})
-	if err == nil && replace != 0 {
-		s.cancelRoundAudits(ctx, replace)
+	if err == nil {
+		cancelled := int64(0)
+		for _, rid := range []int64{replace, finishSettled, supersede} {
+			if rid != 0 && rid != cancelled {
+				s.cancelRoundAudits(ctx, rid)
+				cancelled = rid
+			}
+		}
 	}
 	return err
 }

@@ -232,15 +232,20 @@ func (s *Service) noteRoundHead(ctx context.Context, roundID, headTime int64, he
 }
 
 // cancelRoundAudits cancels the queued or running audits asked for a round
-// that was replaced: its audit, its reviewer's, and any multi-model council
-// siblings (WP-1325, WP-2067). The sweep would cancel them in time
-// (cancelOrphanReviewAudits); this stops them at once.
+// that was replaced or superseded: its audit, its reviewer's, any multi-model
+// council siblings, and any mark-check audits (WP-1325, WP-2067, WP-2834). The
+// sweep would cancel them in time (cancelOrphanReviewAudits); this stops them
+// at once.
 func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
+	checkBase := fmt.Sprintf(checkAuditKey, roundID)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a
-		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
-		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR a.request_key LIKE ?
-			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`,
-		AuditReview, fmt.Sprintf(reviewAuditKey, roundID), fmt.Sprintf(reviewerAuditKey, roundID), fmt.Sprintf(reviewOtherAuditKey, roundID), roundFamilyPrefix(roundID), roundID)
+		WHERE a.status IN ('queued', 'running') AND (
+			(a.purpose = ? AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR a.request_key LIKE ?
+				OR a.id = (SELECT audit_id FROM work_log WHERE id = ?)))
+			OR (a.purpose = ? AND a.request_key >= ? AND a.request_key < ? AND (a.request_key = ? OR a.request_key >= ?))
+		)`,
+		AuditReview, fmt.Sprintf(reviewAuditKey, roundID), fmt.Sprintf(reviewerAuditKey, roundID), fmt.Sprintf(reviewOtherAuditKey, roundID), roundFamilyPrefix(roundID), roundID,
+		AuditCheck, checkBase, checkBase+";", checkBase, checkBase+":")
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
 }
 

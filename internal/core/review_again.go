@@ -768,34 +768,22 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, 
 		}
 		var ca *CodeAudit
 		var checkCreated int64
+		var chk roundCheckInfo
 		if cid != 0 {
+			chk, err = s.roundCheckState(ctx, s.db.R, round, auditID, cid)
+			if err != nil {
+				return false, "", 0, err
+			}
+			switch chk.state {
+			case checkQueued, checkRunning, checkDisagreed, checkResolvedFixed:
+				return false, "", 0, nil
+			}
 			ca, err = s.auditRow(ctx, cid)
 			if err != nil && !errors.Is(err, ErrNotFound) {
 				return false, "", 0, err
 			}
-			if ca != nil {
-				switch ca.Status {
-				case AuditQueued, AuditRunning:
-					return false, "", 0, nil
-				case AuditDone:
-					todo, terr := s.checkTodo(ctx, ca)
-					if terr != nil {
-						return false, "", 0, terr
-					}
-					if len(todo) > 0 {
-						return false, "", 0, nil
-					}
-					if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-						return false, "", 0, qerr
-					}
-					fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, auditID, cid, checkCreated)
-					if ferr != nil {
-						return false, "", 0, ferr
-					}
-					if fixedPost {
-						return false, "", 0, nil
-					}
-				}
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+				return false, "", 0, qerr
 			}
 		}
 		// Prefer the latest clean check audit's ToSHA unless a newer CheckErr
@@ -804,7 +792,7 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, 
 		// decided commit, Audit #2825.6 & #2864.2), then the round audit's SHA.
 		checkSupersededByErr := storedBP != nil && storedBP.CheckErr != "" && (storedBP.CheckErrAt == 0 || storedBP.CheckErrAt >= checkCreated)
 		switch {
-		case !checkSupersededByErr && ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "":
+		case !checkSupersededByErr && (chk.state == checkAgreed || chk.state == checkResolvedNoFix) && ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "":
 			coveredSHA = strings.TrimSpace(ca.ToSHA)
 		case storedBP != nil && strings.TrimSpace(storedBP.DecidedHeadSHA) != "":
 			coveredSHA = strings.TrimSpace(storedBP.DecidedHeadSHA)
@@ -831,7 +819,57 @@ func (s *Service) roundSettledCoverage(ctx context.Context, round, ended int64, 
 		return false, "", 0, err
 	}
 	if cid != 0 {
-		return false, "", 0, nil
+		chk, err := s.roundCheckState(ctx, s.db.R, round, in.AuditID, cid)
+		if err != nil {
+			return false, "", 0, err
+		}
+		// A zero-finding own-report round with a checkLeftOut audit is settled
+		// only when the check cleanly agreed with zero findings across all done
+		// checks and no superseding check error; otherwise reviewAgain/checkMarks
+		// still owns it (in-flight, disagreed, fixed-post, rejected/unscored
+		// [left out] findings, or unread failed check, Audit #6278.4 & #6315.1).
+		if chk.state != checkAgreed {
+			return false, "", 0, nil
+		}
+		var checkCreated int64
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return false, "", 0, qerr
+		}
+		if storedBP != nil && storedBP.CheckErr != "" && (storedBP.CheckErrAt == 0 || storedBP.CheckErrAt >= checkCreated) {
+			return false, "", 0, nil
+		}
+		base := fmt.Sprintf(checkAuditKey, round)
+		var checkFindings int
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings f
+			JOIN code_audits ca ON ca.id = f.audit_id
+			WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?) AND ca.status = ?`,
+			base, base+";", base, base+":", AuditDone).Scan(&checkFindings); err != nil {
+			return false, "", 0, err
+		}
+		if checkFindings > 0 {
+			return false, "", 0, nil
+		}
+		ca, err := s.auditRow(ctx, cid)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return false, "", 0, err
+		}
+		if ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "" {
+			coveredSHA = strings.TrimSpace(ca.ToSHA)
+		} else {
+			coveredSHA, err = s.roundAuditReviewedSHA(ctx, round, in.AuditID)
+			if err != nil {
+				return false, "", 0, err
+			}
+		}
+		checkFinishedAt, err := s.roundAuditFinishedAt(ctx, cid)
+		if err != nil {
+			return false, "", 0, err
+		}
+		auditFinishedAt, err := s.roundAuditFinishedAt(ctx, in.AuditID)
+		if err != nil {
+			return false, "", 0, err
+		}
+		return true, coveredSHA, nonzero(checkFinishedAt, nonzero(auditFinishedAt, ended)), nil
 	}
 	coveredSHA, err = s.roundAuditReviewedSHA(ctx, round, in.AuditID)
 	if err != nil {
@@ -900,23 +938,41 @@ func (s *Service) roundSettledNeedsNewReview(ctx context.Context, actor *Actor, 
 // audit finished. Runs for both external audits (own == 0) and session
 // own-reports (own != 0), propagating lookup errors instead of failing open
 // (WP-2834).
-func (s *Service) zeroFindingMovedHeadHold(ctx context.Context, actor *Actor, bp beforePR, round, audit int64) (string, error) {
+func (s *Service) zeroFindingMovedHeadHold(ctx context.Context, actor *Actor, bp beforePR, round, audit, latestCheck int64) (string, error) {
 	strict := bp.facts != nil && bp.facts.noUndecidedRelease
-	reviewedSHA, err := s.roundAuditReviewedSHA(ctx, round, audit)
-	if err != nil {
-		return "", err
+	var reviewedSHA string
+	var checkFinishedAt int64
+	if latestCheck != 0 {
+		ca, err := s.auditRow(ctx, latestCheck)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return "", err
+		}
+		if ca != nil && ca.Status == AuditDone && !ca.readNothing() && strings.TrimSpace(ca.ToSHA) != "" {
+			reviewedSHA = strings.TrimSpace(ca.ToSHA)
+		}
+		checkFinishedAt, err = s.roundAuditFinishedAt(ctx, latestCheck)
+		if err != nil {
+			return "", err
+		}
+	}
+	if reviewedSHA == "" {
+		var err error
+		reviewedSHA, err = s.roundAuditReviewedSHA(ctx, round, audit)
+		if err != nil {
+			return "", err
+		}
 	}
 	finishedAt, err := s.roundAuditFinishedAt(ctx, audit)
 	if err != nil {
 		return "", err
 	}
 	var roundEnded int64
-	if finishedAt <= 0 {
+	if checkFinishedAt <= 0 && finishedAt <= 0 {
 		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, 0) FROM work_log WHERE id = ?`, round).Scan(&roundEnded); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return "", err
 		}
 	}
-	refTime := nonzero(finishedAt, roundEnded)
+	refTime := nonzero(checkFinishedAt, nonzero(finishedAt, roundEnded))
 	moved, unverifiable, headSHA, err := s.settledHeadMoved(ctx, actor, bp, reviewedSHA, refTime, bp.HeadTime, bp.HeadSHA, strict)
 	if err != nil || !moved {
 		return "", err
@@ -1164,7 +1220,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	}
 	if len(findings) == 0 && !unread {
 		if !g.byWaypoint {
-			if held, err := s.zeroFindingMovedHeadHold(ctx, actor, bp, round, audit); err != nil || held != "" {
+			if held, err := s.zeroFindingMovedHeadHold(ctx, actor, bp, round, audit, latestCheck); err != nil || held != "" {
 				return held, "", err
 			}
 		}
