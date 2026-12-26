@@ -1109,10 +1109,9 @@ func (s *Service) endBotRunCoverage(ctx context.Context, id int64, status, summa
 		sets += `, review_url = ?`
 		args = append(args, reviewURL)
 	}
-	var prID int64
+	var projectID, prID int64
 	var kind string
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		var projectID int64
 		args[3] = s.nowMS()
 		// #nosec G202 -- fixed column names only; values are bound
 		err := t.QueryRowContext(ctx, `UPDATE bot_runs SET `+sets+` WHERE id = ? AND status IN ('queued','running') RETURNING project_id, pr_id, kind`, append(args, id)...).Scan(&projectID, &prID, &kind)
@@ -1135,12 +1134,163 @@ func (s *Service) endBotRunCoverage(ctx context.Context, id int64, status, summa
 			s.maybeAutoMerge(context.WithoutCancel(ctx), prID)
 		}
 	}
+	if err == nil && kind == "review" && status == "done" && projectID != 0 {
+		s.requeueProviderDownReviews(context.WithoutCancel(ctx), projectID)
+	}
 	return err == nil && kind != "", err
+}
+
+const (
+	recoveryRetryReason  = "provider recovered"
+	recoveryRequeueLimit = 20
+)
+
+// requeueProviderDownReviews re-queues open/draft PRs in projectID whose latest
+// review run on their current head failed with every review model unavailable
+// (including no_model_at_bar), once a review succeeds again (WP-215, WP-2889).
+// Each (pr, automation, head_sha) is auto-requeued at most once to avoid loops.
+func (s *Service) requeueProviderDownReviews(ctx context.Context, projectID int64) {
+	if projectID == 0 || ctx.Err() != nil {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT r.id, r.automation_id, r.pr_id, r.head_sha, r.options
+		FROM bot_runs r
+		JOIN pull_requests p ON p.id = r.pr_id
+		JOIN project_repos pr ON pr.project_id = r.project_id AND pr.forge_id = p.forge_id AND pr.repo = p.repo COLLATE NOCASE AND pr.bots = 1
+		LEFT JOIN automations a ON a.id = r.automation_id
+		WHERE r.project_id = ?
+			AND r.kind = 'review'
+			AND r.status = 'failed'
+			AND substr(r.error, 1, ?) = ?
+			AND (r.automation_id IS NULL OR a.enabled = 1)
+			AND p.state IN ('open', 'draft')
+			AND p.outside = 0
+			AND p.bots_paused = 0
+			AND p.superseded_at IS NULL
+			AND p.head_sha != ''
+			AND r.head_sha = p.head_sha
+			AND r.id = (
+				SELECT MAX(b.id) FROM bot_runs b
+				WHERE b.project_id = r.project_id AND b.pr_id = r.pr_id AND b.automation_id IS r.automation_id
+					AND b.kind = 'review' AND b.head_sha = p.head_sha
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM bot_runs b2
+				WHERE b2.project_id = r.project_id AND b2.pr_id = r.pr_id AND b2.automation_id IS r.automation_id
+					AND b2.kind = 'review' AND b2.head_sha = p.head_sha
+					AND (b2.status IN ('queued', 'running', 'done') OR b2.reason = ?)
+			)
+		ORDER BY r.created_at ASC, r.id ASC
+		LIMIT ?`, projectID, len(providersDownText), providersDownText, recoveryRetryReason, recoveryRequeueLimit)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "look for failed reviews to re-queue on recovery", "project", projectID, "err", err)
+		}
+		return
+	}
+	type candidate struct {
+		failedRunID  int64
+		automationID *int64
+		prID         int64
+		headSHA      string
+		options      string
+	}
+	var list []candidate
+	for rows.Next() {
+		var id, prID int64
+		var auto sql.NullInt64
+		var headSHA, rawOpts string
+		if rows.Scan(&id, &auto, &prID, &headSHA, &rawOpts) == nil {
+			list = append(list, candidate{failedRunID: id, automationID: ptrInt(auto), prID: prID, headSHA: headSHA, options: rawOpts})
+		}
+	}
+	_ = rows.Close()
+	for _, c := range list {
+		if ctx.Err() != nil {
+			return
+		}
+		var opts reviewOptions
+		_ = json.Unmarshal([]byte(c.options), &opts)
+		if _, err := s.enqueueRecoveryReview(ctx, projectID, c.failedRunID, c.automationID, c.prID, c.headSHA, opts); err != nil {
+			s.log.WarnContext(ctx, "re-queue review after provider recovery", "pr", c.prID, "err", err)
+		}
+	}
+}
+
+// enqueueRecoveryReview atomically re-verifies PR eligibility (open/draft, not
+// outside, not paused, not superseded, still on headSHA, repo bots enabled,
+// automation still enabled) and single-recovery-per-head guards inside the
+// write transaction before inserting a recovery review bot_run.
+func (s *Service) enqueueRecoveryReview(ctx context.Context, projectID, failedRunID int64, automationID *int64, prID int64, headSHA string, opts reviewOptions) (bool, error) {
+	ob, _ := json.Marshal(opts)
+	var queued bool
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		pr, err := s.prByID(ctx, t, prID)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if pr == nil || (pr.State != "open" && pr.State != "draft") || pr.Outside || pr.BotsPaused || pr.SupersededAt != nil || pr.HeadSHA == "" || pr.HeadSHA != headSHA {
+			return nil
+		}
+		var repoBots int
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM project_repos WHERE project_id = ? AND forge_id = ? AND repo = ? COLLATE NOCASE AND bots = 1`,
+			projectID, pr.ForgeID, pr.Repo).Scan(&repoBots); err != nil {
+			return err
+		}
+		if repoBots == 0 {
+			return nil
+		}
+		if automationID != nil {
+			var enabled int
+			err := t.QueryRowContext(ctx, `SELECT enabled FROM automations WHERE id = ?`, *automationID).Scan(&enabled)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && enabled == 0) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		var blocked int
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM bot_runs
+			WHERE project_id = ? AND pr_id = ? AND automation_id IS ? AND kind = 'review' AND head_sha = ?
+				AND (status IN ('queued', 'running', 'done') OR reason = ? OR id > ?)`,
+			projectID, pr.ID, automationID, headSHA, recoveryRetryReason, failedRunID).Scan(&blocked); err != nil {
+			return err
+		}
+		if blocked > 0 {
+			return nil
+		}
+		res, err := t.ExecContext(ctx, `INSERT INTO bot_runs(project_id, automation_id, pr_id, kind, head_sha, options, reason, comment_id, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+			projectID, automationID, pr.ID, "review", headSHA, string(ob), recoveryRetryReason, "", s.nowMS())
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		t.emit(&Event{Kind: EvBotRun, ProjectID: projectID, New: "queued", Data: prEventData(pr, map[string]any{"run_id": id, "bot_run": id})})
+		queued = true
+		return nil
+	})
+	if err == nil && queued {
+		s.skipStaleRuns(ctx)
+		s.kickBots()
+		s.goBG(func() {
+			if err := s.evalGate(context.WithoutCancel(ctx), prID); err != nil {
+				if readFault(err) && !errors.Is(err, ErrNotFound) && !isStatus(err, http.StatusNotFound) {
+					s.log.WarnContext(ctx, "eval gate failed", "pr", prID, "err", err)
+				}
+			}
+		})
+	}
+	return queued, err
 }
 
 // Bot run limits.
 const (
-	botWorkers     = 4
+	botWorkers     = 8
 	botMaxAttempts = 3
 	botRetryAfter  = 10 * time.Minute
 	botBusyWaitMax = 6 * time.Hour
@@ -1470,9 +1620,9 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 		return
 	case s.bgCtx.Err() != nil:
 		return
-	case errors.As(err, &down) && !down.noBar && r.Attempts < botMaxAttempts:
+	case errors.As(err, &down) && r.Attempts < botMaxAttempts:
 		at := s.now().Add(botRetryAfter * time.Duration(r.Attempts))
-		s.log.WarnContext(ctx, "bot run failed; every model unavailable, will retry", "run", r.ID, "attempt", r.Attempts)
+		s.log.WarnContext(ctx, "bot run failed; every model unavailable, will retry", "run", r.ID, "attempt", r.Attempts, "no_bar", down.noBar)
 		lb, _ := json.Marshal(res.log)
 		_, err = s.db.W.ExecContext(done, `UPDATE bot_runs SET status = 'queued', error = ?, log = ?, not_before = ? WHERE id = ? AND status = 'running'`,
 			downWaitText(runErrorText(err, res.log), at, r.Attempts+1), string(lb), at.UnixMilli(), r.ID)

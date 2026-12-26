@@ -33,11 +33,11 @@ import (
 // gateway's cached task limits, so the env asks the gateway when a build
 // would. It does not carry what a restart loses and the Service makes
 // again when it is needed: the similarity and glossary indexes and the
-// relation graph (read from the database), that the goals were counted
+// relation graph (read from the database), the audit-landing duration cache
+// and its invalidation generation (rebuilt from runner_jobs on demand; the
+// generation is compared only with itself), that the goals were counted
 // (they are counted again), the goal judge timer's generation (compared
-// only with itself), the audit and branch locks (made on first use), the
-// audit-landing duration cache and its invalidation generation (rebuilt
-// from the database on demand, generation compared only with itself), and
+// only with itself), the audit and branch locks (made on first use), and
 // the job ledger's counts of log records (read by job health, not by a
 // round). TestLoopSnapshotEnvMatchesABuild names each of those fields and
 // fails when a build and a started env differ in any other field of the
@@ -936,8 +936,7 @@ func TestLoopSnapshotEnvMatchesABuild(t *testing.T) {
 	// a started env differ only in what loopSnapshot says a started env
 	// makes again. The three caches are named whole: each checks itself
 	// against the database before it is used.
-	remade := []string{".similar.", ".terms.", ".graph.", ".goals.checked", ".goals.judgeGen", ".auditLocks.m", ".branchLocks.m",
-		".auditLandingCache", ".auditLandingGen",
+	remade := []string{".similar.", ".terms.", ".graph.", ".auditLandingCache", ".auditLandingGen", ".goals.checked", ".goals.judgeGen", ".auditLocks.m", ".branchLocks.m",
 		".jobs.jobs", ".jobs.problems", ".jobs.perSrc", ".jobs.hours"}
 	for _, d := range fieldDiffs(freshService, setFields(cloned.s), remade) {
 		t.Errorf("the Service's %s: carry it in start, or name it in loopSnapshot and here", d)
