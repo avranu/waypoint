@@ -51,12 +51,13 @@ func shouldArchiveHarnesses(o usageSyncOptions, root string) bool {
 
 func isHarnessFile(f usageFile) bool {
 	switch f.Kind {
-	case "antigravity", "antigravity_compact", "codex", "opencode":
+	case "antigravity", "antigravity_compact", "codex", "opencode", "gemini-cli":
 		return true
 	}
 	return strings.HasPrefix(f.FileKey, "antigravity/") ||
 		strings.HasPrefix(f.FileKey, "codex/") ||
-		strings.HasPrefix(f.FileKey, "opencode/")
+		strings.HasPrefix(f.FileKey, "opencode/") ||
+		strings.HasPrefix(f.FileKey, "gemini-cli/")
 }
 
 func hasHarnessTranscriptSources() bool {
@@ -142,6 +143,9 @@ func discoverHarnessTranscripts(since time.Duration) []usageFile {
 		add(f)
 	}
 	for _, f := range discoverCodexTranscripts(home) {
+		add(f)
+	}
+	for _, f := range discoverGeminiTranscripts(home) {
 		add(f)
 	}
 	out := make([]usageFile, len(picked))
@@ -252,6 +256,63 @@ func discoverCodexTranscripts(home string) []usageFile {
 	return out
 }
 
+func geminiTranscriptRoots(home string) []string {
+	var raw []string
+	if gemHome := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME")); gemHome != "" {
+		raw = append(raw, filepath.Join(filepath.Clean(gemHome), ".gemini", "tmp"))
+	}
+	if home != "" {
+		raw = append(raw, filepath.Join(home, ".gemini", "tmp"))
+	}
+	seen := map[string]bool{}
+	var roots []string
+	for _, r := range raw {
+		c := filepath.Clean(r)
+		if !seen[c] {
+			seen[c] = true
+			roots = append(roots, c)
+		}
+	}
+	return roots
+}
+
+func geminiUsageFile(p string) usageFile {
+	base := strings.TrimSuffix(filepath.Base(p), ".jsonl")
+	fileKey := "gemini-cli/main.jsonl"
+	parent := filepath.Dir(p)
+	if filepath.Base(parent) == "chats" {
+		if proj := filepath.Base(filepath.Dir(parent)); proj != "" && proj != "." && proj != "/" && proj != "tmp" {
+			fileKey = "gemini-cli/" + sanitizeTranscriptSession(proj) + "/main.jsonl"
+		}
+	}
+	return usageFile{
+		Path:    p,
+		Session: sanitizeTranscriptSession("gemini-" + base),
+		Kind:    "gemini-cli",
+		FileKey: fileKey,
+	}
+}
+
+func discoverGeminiTranscripts(home string) []usageFile {
+	var out []usageFile
+	for _, root := range geminiTranscriptRoots(home) {
+		if _, err := os.Stat(root); err != nil { // #nosec G703 -- user's local Gemini CLI tmp directory
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error { // #nosec G703 -- walking user's local Gemini CLI tmp directory
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".jsonl") || filepath.Base(filepath.Dir(p)) != "chats" {
+				return nil
+			}
+			out = append(out, geminiUsageFile(p))
+			return nil
+		})
+	}
+	return out
+}
+
 // antigravityConvOfPath splits an Antigravity transcript path,
 // <brain>/<conversation>/.system_generated/logs/<file>, into its brain
 // directory and conversation id. It counts back from the last
@@ -295,6 +356,16 @@ func harnessFileOfPath(p string) (usageFile, bool) {
 		if isCodex {
 			base := strings.TrimSuffix(filepath.Base(p), ".jsonl")
 			return usageFile{Path: p, Session: sanitizeTranscriptSession("codex-" + base), Kind: "codex", FileKey: "codex/main.jsonl"}, true
+		}
+		isGemini := strings.Contains(slash, "/.gemini/tmp/")
+		if !isGemini {
+			if gemHome := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME")); gemHome != "" {
+				rootSlash := strings.TrimRight(filepath.ToSlash(filepath.Clean(gemHome)), "/")
+				isGemini = strings.HasPrefix(slash, rootSlash+"/.gemini/")
+			}
+		}
+		if isGemini {
+			return geminiUsageFile(p), true
 		}
 	}
 	return usageFile{}, false

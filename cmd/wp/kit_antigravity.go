@@ -78,6 +78,17 @@ If a Waypoint loop is not already active for this task, start one with ` + "`wp 
 Claim the task (` + "`wp next <KEY> --no-worktree`" + ` if already in a worktree, otherwise ` + "`wp next <KEY>`" + `), own the full problem end-to-end, prove fixes with behavioral tests and real verification, and finish only when the task author would genuinely be satisfied.
 Waypoint's Stop hook progressively discloses deterministic checks, fresh-context independent verification, and ` + "`wp ship`" + `.
 `,
+	"wp": `---
+name: wp
+description: >-
+  Run Waypoint session slash commands (/wp help, btw, exe, next, stop,
+  continue, status, review, keep) handled directly by Waypoint's PreInvocation hook.
+---
+<!-- installed by wp hook antigravity -->
+# Waypoint Session Commands (/wp)
+
+` + wpHelp + `
+`,
 }
 
 // syncAntigravityHookSkills installs (or uninstalls) fallback loop skills into
@@ -301,10 +312,21 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 		if !antigravitySkillReplaceable(dstDir) {
 			continue
 		}
-		synced = append(synced, s.name)
 		if checkOnly {
+			if _, hasMarker := os.Stat(filepath.Join(dstDir, antigravitySkillMarker)); hasMarker == nil {
+				meta := c.state.AntigravityKitSkills[s.name]
+				if meta != nil && meta.Plugin == s.plugin && (commit == "" || meta.Commit == commit) {
+					srcBody, sErr := os.ReadFile(filepath.Join(s.dir, "SKILL.md"))  // #nosec G304 -- local kit skill source
+					dstBody, dErr := os.ReadFile(filepath.Join(dstDir, "SKILL.md")) // #nosec G304 -- user's Antigravity skills dir
+					if sErr == nil && dErr == nil && string(srcBody) == string(dstBody) {
+						continue
+					}
+				}
+			}
+			synced = append(synced, s.name)
 			continue
 		}
+		synced = append(synced, s.name)
 		if err := copySkillDir(s.dir, dstDir, s.plugin, commit); err != nil {
 			errs = append(errs, fmt.Errorf("antigravity skill %s: %w", s.name, err))
 			continue
@@ -314,7 +336,7 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 
 	// Prune previously managed skills whose plugin was removed from the kit
 	// entirely (never pruning skills belonging to another repo's plugin).
-	if !checkOnly && len(updated) > 0 {
+	if !checkOnly && (len(updated) > 0 || len(want.All) > 0) {
 		_ = c.updateState(func(st *State) {
 			if st.AntigravityKitSkills == nil {
 				st.AntigravityKitSkills = map[string]*antigravityKitSkill{}

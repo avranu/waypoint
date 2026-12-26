@@ -298,7 +298,8 @@ func evalHookSlash(c *cli, in hookEventInput) harness.Reply {
 	if in.SessionID == "" {
 		return harness.Reply{}
 	}
-	in.Prompt = core.UnwrapPasted(in.Prompt)
+	rawPrompt := in.Prompt
+	in.Prompt = core.UnwrapT3UserRequest(in.Prompt)
 	p := strings.TrimSpace(in.Prompt)
 	if mode, rest, ok := parseLoopSlashCommand(p); ok {
 		rep := c.handleLoopSlash(in, mode, rest)
@@ -322,7 +323,7 @@ func evalHookSlash(c *cli, in hookEventInput) harness.Reply {
 	if wpServerCommand(cmd) {
 		return harness.Reply{}
 	}
-	return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, StopTurn: true, StopReason: c.slashAnswer(in, p, cmd, word, rest)}
+	return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, StopTurn: true, StopReason: c.slashAnswer(in, rawPrompt, p, cmd, word, rest)}
 }
 
 // hookClaudeSlash handles UserPromptSubmit for /wp help, btw and exe, and
@@ -337,7 +338,7 @@ func hookClaudeSlash(c *cli, stdin io.Reader, stdout io.Writer) {
 }
 
 // slashAnswer runs a local /wp command and is the line the person sees.
-func (c *cli) slashAnswer(in hookEventInput, prompt, cmd, word, rest string) string {
+func (c *cli) slashAnswer(in hookEventInput, rawPrompt, prompt, cmd, word, rest string) string {
 	switch cmd {
 	case "help":
 		return wpHelp
@@ -350,12 +351,80 @@ func (c *cli) slashAnswer(in hookEventInput, prompt, cmd, word, rest string) str
 		}
 		return "Waypoint: noted; the agent reads it with its next prompt or tool result."
 	case "exe":
-		if c.isPastedPrompt(in.SessionID, prompt) || unattendedEnv() {
+		if ok, reason := c.canRunHumanExe(in, rawPrompt, prompt); !ok {
+			c.countDrop("wp_exe_refused_"+reason, harness.EventUserPromptSubmit, 1)
 			return "Waypoint: /wp exe runs only what a person types, in a session a person drives; nothing ran."
 		}
 		return c.runExe(in, unquoteCommand(rest))
 	}
 	return fmt.Sprintf("Waypoint: there's no /wp %s.\n%s", word, wpHelp)
+}
+
+// canRunHumanExe verifies that a /wp exe invocation was genuinely typed by a
+// person in an interactive session they drive (not pasted by autopilot, sent by
+// a runner/cron/subagent, wrapped in a T3 agent/system header, or running inside
+// an unattended/headless/nested agent shell). When false, reason names which
+// gate refused it for drop-counter observability.
+func (c *cli) canRunHumanExe(in hookEventInput, rawPrompt, prompt string) (bool, string) {
+	if unattendedEnv() {
+		return false, "unattended"
+	}
+	if !personCanType() {
+		return false, "headless"
+	}
+	if in.AgentID != "" {
+		return false, "subagent"
+	}
+	if nestedSession(in.SessionID) {
+		return false, "nested"
+	}
+	if core.IsNonHumanPrompt(rawPrompt) || (prompt != rawPrompt && core.IsNonHumanPrompt(prompt)) {
+		return false, "non_human_prompt"
+	}
+	if _, ok := c.pastedPromptKey(in.SessionID, prompt); ok {
+		return false, "pasted"
+	}
+	if rawPrompt != prompt {
+		if _, ok := c.pastedPromptKey(in.SessionID, rawPrompt); ok {
+			return false, "pasted"
+		}
+	}
+	if c.takeRunnerMessage(in.SessionID, prompt) || (rawPrompt != prompt && c.takeRunnerMessage(in.SessionID, rawPrompt)) {
+		return false, "runner"
+	}
+	if c.isScheduledOrStartPrompt(in.SessionID, prompt) || (rawPrompt != prompt && c.isScheduledOrStartPrompt(in.SessionID, rawPrompt)) {
+		return false, "scheduled"
+	}
+	return true, ""
+}
+
+// humanExeEnv strips harness-detection, agent-session, and unattended env vars
+// and sets WAYPOINT_AGENT=human so nested wp commands typed by a person via
+// /wp exe execute with verified human identity (not agent headers / 403). When
+// stripToken is true (the person has a personal token saved in config.json),
+// any inherited WAYPOINT_TOKEN env var is also stripped so an agent token in
+// the harness environment cannot override the person's saved token.
+func humanExeEnv(environ []string, stripToken bool) []string {
+	env := harness.StripAgentEnv(environ)
+	if stripToken {
+		filtered := env[:0]
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "WAYPOINT_TOKEN=") {
+				continue
+			}
+			filtered = append(filtered, kv)
+		}
+		env = filtered
+	}
+	return append(env, "WAYPOINT_AGENT=human")
+}
+
+// shouldStripExeToken reports whether /wp exe should drop an inherited
+// WAYPOINT_TOKEN so the child falls back to the person's saved config.json
+// token. It returns false when WAYPOINT_SERVER targets a different server than
+// config.json, avoiding sending the saved token to a server it wasn't issued for.
+func shouldStripExeToken(cfg Config, activeServer string) bool {
+	return cfg.Token != "" && strings.TrimRight(activeServer, "/") == strings.TrimRight(cfg.Server, "/")
 }
 
 // unattendedEnv: the session was started for a task, a follow-up or a
@@ -405,6 +474,7 @@ func (c *cli) runExe(in hookEventInput, command string) string {
 		cmd = exec.Command("sh", "-c", `sh -c "$1"; c=$?; echo "$c" > "$2"; exit "$c"`, "wp-exe", command, run.Status) // #nosec G204 G702 -- as above
 	}
 	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.Stdin = dir, f, f, nil
+	cmd.Env = humanExeEnv(os.Environ(), shouldStripExeToken(c.cfg, c.server()))
 	cmd.SysProcAttr = detachedProc()
 	start := time.Now()
 	if err := cmd.Start(); err != nil {

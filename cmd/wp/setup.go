@@ -420,6 +420,18 @@ func (c *cli) runSetup(p *setupPlan) error {
 			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+err.Error()+").")
 			continue
 		}
+		if eh.adapter.Name() == "antigravity" {
+			if ch, serr := syncAntigravityHookSkills(false, false); serr != nil {
+				stateDesc := "up to date"
+				if res.Changed {
+					stateDesc = "installed"
+				}
+				summary = append(summary, eh.adapter.Label()+" hooks: "+stateDesc+" in "+tildePath(res.Path, home)+", but fallback skills failed ("+serr.Error()+"); run wp hook antigravity to retry.")
+				continue
+			} else if ch {
+				res.Changed = true
+			}
+		}
 		c.recordHarnessHooks(eh.adapter.Name(), eh.path, res, exe, false)
 		if !res.Changed {
 			if eh.adapter.Caps().RequiresHookTrust {

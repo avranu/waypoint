@@ -47,8 +47,18 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	name := adapter.Name()
 	wantSchema := adapter.SchemaVersion()
 	due := func(h *hooksInstalled) bool {
-		stale := h == nil || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe)
-		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
+		if h != nil && time.Since(h.Tried) < hookRefreshEvery {
+			return false
+		}
+		if h == nil || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe) {
+			return true
+		}
+		if name == "antigravity" {
+			if ch, err := syncAntigravityHookSkills(false, true); err == nil && ch {
+				return true
+			}
+		}
+		return false
 	}
 	if !due(c.state.HarnessHooks[name]) {
 		return
@@ -82,8 +92,10 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	if err != nil || !res.Present {
 		return
 	}
-	if name == "antigravity" && res.Changed {
-		_, _ = syncAntigravityHookSkills(false, false)
+	if name == "antigravity" {
+		if _, err := syncAntigravityHookSkills(false, false); err != nil {
+			return
+		}
 	}
 	c.recordHarnessHooks(name, path, res, exe, false)
 }

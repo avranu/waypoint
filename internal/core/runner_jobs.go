@@ -45,8 +45,8 @@ var (
 	modelRE    = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}(\[[A-Za-z0-9._:=,-]{1,100}\])?$`)
 	blobRE     = lazyre.New(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 	scpCloneRE = lazyre.New(`^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s\x00-\x1f]+$`)
-	// cliSessionRE: a CLI's session id (Claude Code's are UUIDs).
-	cliSessionRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$`)
+	// cliSessionRE: a CLI's session id (Claude Code's are UUIDs; Antigravity/Gemini/Codex/OpenCode IDs match harness.SanitizeSessionID).
+	cliSessionRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	// warmKeyRE: a warm audit reuse key (e.g. "pr:42" or "round:99").
 	warmKeyRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$`)
 	// warmSessionRE: a CLI session/chat id passed to --resume (never option-like).
@@ -551,10 +551,10 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			return n, "", nil, invalid("a message job's cli_id is invalid")
 		}
 		nonClaude := in.CLI != "" && in.CLI != "claude"
-		// Only a non-Claude T3 job is addressed by its thread alone: a Claude
-		// (or cli-less) job carries no feature need and goes to the session's
-		// inbox, which only its cli_id names.
-		if in.CLIID == "" && (in.T3ThreadID == "" || !nonClaude) {
+		// A T3-backed message job with a named harness (Claude or non-Claude)
+		// can be addressed by T3ThreadID alone when not compacting; cli-less or
+		// non-T3 jobs require CLIID.
+		if in.CLIID == "" && (in.T3ThreadID == "" || in.Compact || in.CLI == "") {
 			return n, "", nil, invalid("a message job needs the session's id")
 		}
 		if nonClaude && in.T3ThreadID == "" && in.TmuxPane != "" && in.Cwd == "" {
@@ -571,13 +571,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		} else if strings.TrimSpace(in.Body) == "" || len(in.Body) > 200<<10 {
 			return n, "", nil, invalid("a message job needs text (up to 200 KB)")
 		}
-		if nonClaude {
-			switch {
-			case in.T3ThreadID != "":
-				n.feature = FeatureT3Message
-			case in.TmuxPane != "":
-				n.feature = FeatureTmuxMessage
-			}
+		switch {
+		case in.T3ThreadID != "" && !in.Compact && (nonClaude || in.CLIID == ""):
+			n.feature = FeatureT3Message
+		case nonClaude && in.TmuxPane != "":
+			n.feature = FeatureTmuxMessage
 		}
 		v = in
 		labelID := excerpt(cmp(in.CLIID, in.T3ThreadID), 8)

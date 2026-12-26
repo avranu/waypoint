@@ -409,10 +409,13 @@ func TestCodexCodecAndInstall(t *testing.T) {
 		t.Fatalf("codex empty stop = %q, want {}", stopEmpty)
 	}
 	raw := readFile(t, path)
-	for _, want := range []string{`"SubagentStart"`, `"SubagentStop"`, `"SessionEnd"`, `spawn_agent`, `"timeout": 300`} {
+	for _, want := range []string{`"SubagentStart"`, `"SubagentStop"`, `"SessionEnd"`, `"PreToolUse"`, `"PostToolUse"`, `"timeout": 300`} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("codex hooks.json missing %q:\n%s", want, raw)
 		}
+	}
+	if strings.Contains(string(raw), `"matcher"`) {
+		t.Errorf("codex hooks.json should omit matcher so all tools match:\n%s", raw)
 	}
 	res2, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
 	if err != nil || res2.Changed || !res2.Present {
@@ -902,8 +905,12 @@ func TestCodexWriteStdinIsAShellCall(t *testing.T) {
 	if tool, _ := NormalizeTool("codex", "collaborationspawn_agent", json.RawMessage(`{"prompt":"go"}`)); tool != ToolAgent {
 		t.Errorf("collaborationspawn_agent = %q, want Agent", tool)
 	}
-	if !strings.Contains(codexToolMatcher, "write_stdin") || !strings.Contains(codexToolMatcher, "local_shell") || !strings.Contains(codexToolMatcher, "collaborationspawn_agent") {
-		t.Errorf("codexToolMatcher missing expected tools: %s", codexToolMatcher)
+	// Codex omits matcher on PreToolUse/PostToolUse so MCP tools, write_stdin,
+	// local_shell, collaborationspawn_agent, and future tools all hit Waypoint hooks.
+	for _, spec := range codexHookSpecs {
+		if (spec.event == "PreToolUse" || spec.event == "PostToolUse") && spec.matcher != "" {
+			t.Errorf("codex %s matcher = %q, want empty (match all tools)", spec.event, spec.matcher)
+		}
 	}
 }
 

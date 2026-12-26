@@ -679,7 +679,15 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	isClaude := cliName == "claude"
 	raw := in.Prompt
 	if in.HookEventName == "UserPromptSubmit" {
-		in.Prompt = core.UnwrapPasted(in.Prompt)
+		in.Prompt = core.UnwrapT3UserRequest(in.Prompt)
+		// Local /wp commands (/wp help, btw, exe, unknown) are handled
+		// exclusively by evalHookSlash (which stops the turn). Returning early
+		// here before noteAttendanceKind eliminates any concurrent hook race
+		// over pasted/runner prompt consumption and prevents a turn-stopping
+		// local /wp command from lifting unattended mode.
+		if cmd, _, _, ok := parseWpCommand(in.Prompt); ok && !wpServerCommand(cmd) {
+			return harness.Reply{}, nil
+		}
 	}
 	slash, slashArg, shipText := "", "", ""
 	var typedID int64
@@ -839,7 +847,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Prompt, _, _ = redactTextCounted(ev.Prompt, []string{c.token()})
 		if noPrompts && ev.Prompt == "" && p != "" {
 			ev.PromptWithheld = true
-			ev.NonHumanPrompt = core.IsNonHumanPrompt(p)
+			ev.NonHumanPrompt = core.IsNonHumanPrompt(raw) || core.IsNonHumanPrompt(p)
 		}
 		ev.Title = in.SessionTitle
 	case "PostCompact":
