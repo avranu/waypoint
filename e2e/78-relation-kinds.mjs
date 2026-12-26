@@ -70,9 +70,25 @@ async function run(width, scheme) {
     ]);
     if (!res.ok()) throw new Error(`POST /issues/${later.key}/relations failed: ${res.status()}`);
   };
-  await box.fill("Export the board");
+  const list = page.getByRole("listbox", { name: "Matching tasks" });
+  const fillSearch = async (text, expectedQuery, minOptions = 1) => {
+    const [res] = await Promise.all([
+      page.waitForResponse((r) => {
+        if (r.request().method() !== "GET") return false;
+        const u = new URL(r.url());
+        return u.pathname === "/api/v1/suggest" && u.searchParams.get("q") === expectedQuery;
+      }),
+      box.fill(text),
+    ]);
+    if (!res.ok()) throw new Error(`GET /suggest?q=${expectedQuery} failed: ${res.status()}`);
+    await page.waitForFunction((min) => {
+      const l = document.querySelector('[role="listbox"][aria-label="Matching tasks"]');
+      return l && !l.className.includes("opacity") && l.querySelectorAll('[role="option"]').length >= min;
+    }, minOptions);
+  };
+  await fillSearch("Export the board", "Export the board", 1);
   await postRelation(() =>
-    page.getByRole("listbox", { name: "Matching tasks" }).getByRole("option", { name: new RegExp("Export the board to CSV") }).click(),
+    list.getByRole("option", { name: new RegExp("Export the board to CSV") }).click(),
   );
   await page.getByRole("link", { name: new RegExp(first.key) }).first().waitFor();
   let rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
@@ -94,12 +110,7 @@ async function run(width, scheme) {
   await page.getByRole("link", { name: new RegExp(simple.key) }).first().waitFor();
   rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
   ok(rels.some((r) => r.kind === "followed_by" && r.subkind === "fix" && r.issue.key === simple.key), `${tag} "fixed by KEY" adds a followed-by fix`);
-  await box.fill("blocks board");
-  const list = page.getByRole("listbox", { name: "Matching tasks" });
-  await page.waitForFunction(() => {
-    const l = document.querySelector('[role="listbox"][aria-label="Matching tasks"]');
-    return l && !l.className.includes("opacity") && l.querySelectorAll('[role="option"]').length > 1;
-  });
+  await fillSearch("blocks board", "board", 2);
   const top = (await list.getByRole("option").first().innerText()).match(/[A-Z]+-\d+/)[0];
   await page.keyboard.press("ArrowDown");
   const picked = (await list.getByRole("option", { selected: true }).innerText()).match(/[A-Z]+-\d+/)[0];
@@ -115,7 +126,7 @@ async function run(width, scheme) {
   await page.keyboard.press("Escape");
   await box.waitFor({ state: "hidden" });
   ok(true, `${tag} Esc closes the add box`);
-  await api("DELETE", `/issues/${later.key}/relations/${rels.find((r) => r.issue.key === simple.key).id}`);
+  await api("DELETE", `/issues/${later.key}/relations/${rels.find((r) => r.kind === "followed_by" && r.issue.key === simple.key).id}`);
 
   await api("POST", `/issues/${simple.key}/relations`, { kind: "tension", issue: later.key });
   await page.reload();
