@@ -944,8 +944,13 @@ func init() {
 		Run: requestReviewers})
 
 	registerAction(ActionDef{Name: "retry_ci", Label: "Run the failed checks again", Group: "Pull request", Phrase: "run the failed checks again",
-		Doc:    "Ask the forge to run the pull request's failed checks again (GitHub, GitLab, and Forgejo from 17 on). Outputs Retried, how many runs (Forgejo: jobs) were asked to run again",
-		Params: []ParamDef{prParam}, Outputs: []OutputDef{{Name: "Retried", Type: "number"}},
+		Doc:    "Ask the forge to run the pull request's failed checks again (GitHub, GitLab, and Forgejo from 17 on). When the branch is behind its base and merges cleanly, updates the branch instead so CI runs on up-to-date code. Outputs Retried (how many runs/jobs were re-run), Updated (the branch was updated with its base), and Landed (its work was already on its base).",
+		Params: []ParamDef{prParam},
+		Outputs: []OutputDef{
+			{Name: "Retried", Type: "number", Doc: "how many runs (Forgejo: jobs) were asked to run again"},
+			{Name: "Updated", Type: "bool", Doc: "the branch was updated with its base instead of re-running the stale head"},
+			{Name: "Landed", Type: "bool", Doc: "its work was already on its base and is being finished"},
+		},
 		Run: func(c *StepCtx) error {
 			pr, err := c.PullRequest("pr")
 			if err != nil {
@@ -956,12 +961,36 @@ func init() {
 			if !ok || ferr != nil || f.token == "" {
 				return invalid("the forge has no API token, so Waypoint can't run checks again")
 			}
+			switch c.S.syncBranchBeforeRerun(c.Ctx, nil, pr, true) {
+			case syncUpdated:
+				c.Set("Retried", 0)
+				c.Set("Updated", true)
+				c.Set("Landed", false)
+				c.setPROutputs(pr)
+				return nil
+			case syncWaiting:
+				c.Set("Retried", 0)
+				c.Set("Updated", false)
+				c.Set("Landed", false)
+				c.setPROutputs(pr)
+				return nil
+			case syncLanded:
+				c.Set("Retried", 0)
+				c.Set("Updated", false)
+				c.Set("Landed", true)
+				c.setPROutputs(pr)
+				return nil
+			case syncConflict:
+				return invalid("%s#%d %s: resolve conflicts before re-running CI", pr.Repo, pr.Number, reasonConflict(pr.BaseRef))
+			}
 			c.S.noteCIActive(f.ID, pr.Repo) // a re-run sends no webhook
 			n, err := cl.RetryChecks(c.Ctx, f, pr.Repo, pr.HeadSHA)
 			if err != nil {
 				return err
 			}
 			c.Set("Retried", n)
+			c.Set("Updated", false)
+			c.Set("Landed", false)
 			c.setPROutputs(pr)
 			return nil
 		}})

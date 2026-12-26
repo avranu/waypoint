@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -487,10 +488,12 @@ func (s *Service) lineConflictAhead(ctx context.Context, p *PullRequest) string 
 }
 
 // lineFrontFacts reads what only the front's entry needs: whether its head
-// holds the base's tip and where its full run stands.
+// holds the base's tip and where its full run stands. Open non-WipAuto PRs
+// already on the base's tip with their full run passed (or running) reuse that
+// run directly instead of launching a redundant speculative candidate.
 func (s *Service) lineFrontFacts(ctx context.Context, ls *lineState, p *PullRequest, e *lineEntry) {
 	e.OnTip = !ls.frontBehind && !ls.snap.TipStale
-	if !queueHolder(p) || !e.OnTip {
+	if p.State != "open" || (p.WipAuto && p.ReadyAt == nil) || !e.OnTip {
 		return
 	}
 	checks, err := s.prChecks(ctx, p)
@@ -1580,32 +1583,89 @@ func (s *Service) lineUpdateAct(ctx context.Context, ls *lineState, a lineAction
 		s.log.InfoContext(ctx, "the front left the line before its update", "repo", pr.Repo, "base", pr.BaseRef, "pr", pr.Number)
 		return
 	}
-	before := func() { s.readyForUpdate(ctx, pr) }
+	oldHead := pr.HeadSHA
+	promoted := false
+	before := func() {
+		if s.readyForUpdate(ctx, pr) {
+			promoted = true
+		}
+	}
+	cancelOldHeadRuns := func() {
+		if !promoted || oldHead == "" {
+			return
+		}
+		if cl, ok := s.Forges.(ForgeStacks); ok && ls.f != nil {
+			if _, err := cl.CancelRunsAt(ctx, ls.f, pr.Repo, oldHead); err != nil && !errors.Is(err, ErrUnsupported) {
+				s.log.WarnContext(ctx, "cancel superseded pre-update CI runs", "repo", pr.Repo, "pr", pr.Number, "sha", short(oldHead), "err", err)
+			}
+		}
+	}
+	rollbackPromotion := func() {
+		if !promoted {
+			return
+		}
+		if err := s.markDraft(ctx, pr); err != nil {
+			s.log.WarnContext(ctx, "revert draft after failed branch update", "repo", pr.Repo, "pr", pr.Number, "err", err)
+			return
+		}
+		pr.State, pr.ReadyAt = "draft", nil
+		cancelOldHeadRuns()
+	}
 	switch s.updateIfBehindThen(ctx, pr, before) {
 	case upToDate:
 		before()
+	case upUpdated:
+		// Cancel any full-tier edited run that readyForUpdate fired on the
+		// superseded oldHead, only after confirming the forge actually moved
+		// the PR head (a forge may answer 200 to UpdateBranch without pushing
+		// a new commit; cancelling oldHead then would kill the live run).
+		if promoted && oldHead != "" && s.headMovedOnForge(ctx, ls.f, pr, oldHead) {
+			cancelOldHeadRuns()
+		}
 	case upConflict:
+		rollbackPromotion()
 		s.lineDrop(ctx, ls.ref, pr, reasonConflict(pr.BaseRef)+"; a round resolves it")
 	case upFailed:
+		rollbackPromotion()
 		if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err == nil && b != nil {
 			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base")+": couldn't bring the branch up to date; trying again")
 		}
 	}
 }
 
-// readyForUpdate marks pr's draft ready before an update of its branch.
-func (s *Service) readyForUpdate(ctx context.Context, pr *PullRequest) {
+// headMovedOnForge reports whether the forge currently shows pr at a commit
+// other than oldHead. It fails closed (false) if the forge cannot be queried
+// or does not confirm a new head SHA.
+func (s *Service) headMovedOnForge(ctx context.Context, f *Forge, pr *PullRequest, oldHead string) bool {
+	if f == nil || pr == nil || oldHead == "" {
+		return false
+	}
+	prc, ok := s.Forges.(ForgePRs)
+	if !ok {
+		return false
+	}
+	fp, err := prc.GetPR(ctx, f, pr.Repo, pr.Number)
+	if err != nil || fp == nil || fp.HeadSHA == "" {
+		return false
+	}
+	return !sameSHA(fp.HeadSHA, oldHead)
+}
+
+// readyForUpdate marks pr's draft ready before an update of its branch. It
+// reports whether pr transitioned from draft to ready.
+func (s *Service) readyForUpdate(ctx context.Context, pr *PullRequest) bool {
 	if pr.State != "draft" || !pr.WipAuto {
-		return
+		return false
 	}
 	if err := s.markReady(ctx, pr); err != nil {
 		s.log.WarnContext(ctx, "mark a draft ready", "pr", pr.ID, "err", err)
-		return
+		return false
 	}
 	if p, err := s.prByID(ctx, s.db.R, pr.ID); err == nil {
 		pr.State, pr.Title, pr.ReadyAt = p.State, p.Title, p.ReadyAt
 		pr.readySHA, pr.readyStatusID, pr.readyChecks, pr.readySkipped = p.readySHA, p.readyStatusID, p.readyChecks, p.readySkipped
 	}
+	return true
 }
 
 // lineWaits says on each babysit where its pull request stands in the line.
