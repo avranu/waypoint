@@ -3,7 +3,9 @@ package main
 import (
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,18 +48,31 @@ func cursorChatModel(dbPath string) string {
 		return ""
 	}
 	defer func() { _ = db.Close() }()
-	rows, err := db.Query(`SELECT data FROM blobs WHERE instr(data, CAST('"modelName"' AS BLOB))
+	rows, err := db.Query(`SELECT id, data FROM blobs WHERE instr(data, CAST('"modelName"' AS BLOB))
 		AND (substr(data, 1, 1) = CAST('{' AS BLOB) OR substr(data, 1, 2) = x'0a20') ORDER BY rowid DESC LIMIT 20`)
 	if err != nil {
 		return ""
 	}
-	defer func() { _ = rows.Close() }()
+	type blobRow struct {
+		id   string
+		data []byte
+	}
+	var candidates []blobRow
 	for rows.Next() {
-		var data []byte
-		if rows.Scan(&data) != nil {
+		var r blobRow
+		if rows.Scan(&r.id, &r.data) != nil {
+			_ = rows.Close()
 			return ""
 		}
-		if m := cursorMessageModel(data); m != "" {
+		candidates = append(candidates, r)
+	}
+	_ = rows.Close()
+	for _, r := range candidates {
+		hasBlob := func(hash []byte) bool {
+			var one int
+			return db.QueryRow(`SELECT 1 FROM blobs WHERE id = ? AND id != ? LIMIT 1`, hex.EncodeToString(hash), r.id).Scan(&one) == nil
+		}
+		if m := cursorMessageModel(r.data, hasBlob); m != "" {
 			return m
 		}
 	}
@@ -68,9 +83,9 @@ func cursorChatModel(dbPath string) string {
 // A Cursor store.db blob is either a standalone JSON message object (starting
 // with '{') or a protobuf chat state blob starting with one or more repeated
 // field-1 32-byte SHA-256 hash entries (tag 0x0a, length 0x20, 32 bytes)
-// followed by an inline assistant JSON message (either directly or in a
-// length-delimited protobuf field).
-func cursorMessageModel(blob []byte) string {
+// referencing existing blobs in store.db, followed by canonical protobuf fields
+// carrying an inline assistant JSON message.
+func cursorMessageModel(blob []byte, hasBlob func(hash []byte) bool) string {
 	if len(blob) == 0 {
 		return ""
 	}
@@ -82,13 +97,13 @@ func cursorMessageModel(blob []byte) string {
 	}
 	rest := blob
 	for len(rest) >= 34 && rest[0] == 0x0a && rest[1] == 0x20 {
+		if hasBlob == nil || !hasBlob(rest[2:34]) {
+			return ""
+		}
 		rest = rest[34:]
 	}
 	if len(rest) == 0 {
 		return ""
-	}
-	if rest[0] == '{' {
-		return parseCursorAssistantJSON(rest)
 	}
 	return cursorProtobufModel(rest)
 }
@@ -149,11 +164,16 @@ func cursorProtobufModel(b []byte) string {
 			b = b[8:]
 		case 2: // length-delimited
 			l, ln := binary.Uvarint(b)
-			if ln <= 0 || l > uint64(len(b)-ln) {
+			if ln <= 0 || ln > len(b) || l > math.MaxInt {
 				return ""
 			}
-			payload := b[ln : ln+int(l)]
-			b = b[ln+int(l):]
+			b = b[ln:]
+			size := int(l)
+			if size > len(b) {
+				return ""
+			}
+			payload := b[:size]
+			b = b[size:]
 			if len(payload) > 0 && payload[0] == '{' {
 				if m := parseCursorAssistantJSON(payload); m != "" {
 					model = m

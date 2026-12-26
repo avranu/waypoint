@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/core/toolaccess"
 )
 
@@ -76,5 +77,79 @@ func TestToolAccess(t *testing.T) {
 	}
 	if code := web.json("PATCH", "/api/v1/me/tool-access", map[string]any{"tool": "ssh", "reset": true}, &v); code != 200 || v.Tools[0].Changed || sonnet() {
 		t.Errorf("reset: %d", code)
+	}
+}
+
+// Scoped hook/runner/agent tokens (without profile) can read tool-access policy
+// and checks for restoreToolPolicy sync/recovery, while writes stay restricted
+// to a person acting directly (6141.2).
+func TestToolAccessScopedTokenPermissions(t *testing.T) {
+	ts, svc := setup(t)
+	ctx := context.Background()
+	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
+		Username: "alice", Email: "alice@example.com", Password: "correct horse battery", IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := &core.Actor{User: u}
+	lvl := toolaccess.Level("high")
+	if _, err := svc.ChangeToolAccess(ctx, alice, core.ToolAccessChange{Tool: "ssh", Model: "sonnet", Level: &lvl}); err != nil {
+		t.Fatal(err)
+	}
+
+	hookTok, _, err := svc.CreateToken(ctx, alice, core.TokenSpec{
+		Name:        "hook-runner",
+		Permissions: []core.Permission{core.PermSessionsReport, core.PermTasksWork},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roTok, _, err := svc.CreateToken(ctx, alice, core.TokenSpec{
+		Name:        "issues-read-only",
+		Permissions: []core.Permission{core.PermIssuesRead},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileTok, _, err := svc.CreateToken(ctx, alice, core.TokenSpec{
+		Name:        "profile-scoped",
+		Permissions: []core.Permission{core.PermProfile},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hookClient := &client{t: t, base: ts.URL, http: http.DefaultClient, token: hookTok}
+	var pause struct{ Tools *toolaccess.Policy }
+	if code := hookClient.json("GET", "/api/v1/sessions/pause", nil, &pause); code != 200 || pause.Tools == nil || pause.Tools.Tool("ssh").Levels["sonnet"] != "high" {
+		t.Fatalf("scoped hook token GET /sessions/pause: %d %+v", code, pause.Tools)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{"sessions.report+tasks.work", hookTok},
+		{"read-only", roTok},
+		{"profile", profileTok},
+	} {
+		cl := &client{t: t, base: ts.URL, http: http.DefaultClient, token: tc.token}
+		var v toolaccess.View
+		if code := cl.json("GET", "/api/v1/me/tool-access", nil, &v); code != 200 || v.Policy().Tool("ssh").Levels["sonnet"] != "high" {
+			t.Errorf("%s GET /me/tool-access = %d %+v, want 200 with sonnet=high", tc.name, code, v.Policy().Tool("ssh"))
+		}
+		var checks []toolaccess.Check
+		if code := cl.json("GET", "/api/v1/me/tool-access/check?model=claude-sonnet-5-6&effort=high", nil, &checks); code != 200 || len(checks) == 0 || !checks[0].Allowed {
+			t.Errorf("%s GET /me/tool-access/check = %d %+v, want 200 allowed", tc.name, code, checks)
+		}
+		if code, b := cl.do("PATCH", "/api/v1/me/tool-access", map[string]any{"tool": "ssh", "model": "haiku", "level": "any"}); code != 403 {
+			t.Errorf("%s PATCH /me/tool-access = %d %s, want 403", tc.name, code, b)
+		}
+	}
+
+	anon := &client{t: t, base: ts.URL, http: http.DefaultClient}
+	if code, _ := anon.do("GET", "/api/v1/me/tool-access", nil); code != 401 {
+		t.Errorf("unauthenticated GET /me/tool-access = %d, want 401", code)
 	}
 }

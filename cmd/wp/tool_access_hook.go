@@ -907,24 +907,26 @@ func (g *guard) namesPolicy(raw string) bool {
 			}
 			continue
 		}
-		p := g.site.resolveLiteral(g.dir, exp)
-		if policy != "" {
-			policyDir := filepath.Dir(policy)
-			if ok, _ := path.Match(p, policy); ok || p == policy {
-				return true
+		for _, base := range g.candidateDirs() {
+			p := g.site.resolveLiteral(base, exp)
+			if policy != "" {
+				policyDir := filepath.Dir(policy)
+				if ok, _ := path.Match(p, policy); ok || p == policy {
+					return true
+				}
+				if ok, _ := path.Match(p, policyDir); ok || p == policyDir {
+					return true
+				}
 			}
-			if ok, _ := path.Match(p, policyDir); ok || p == policyDir {
-				return true
+			for _, hf := range hookFiles {
+				if ok, _ := path.Match(p, hf); ok || p == hf {
+					return true
+				}
 			}
-		}
-		for _, hf := range hookFiles {
-			if ok, _ := path.Match(p, hf); ok || p == hf {
-				return true
-			}
-		}
-		for _, hd := range hookDirs {
-			if ok, _ := path.Match(p, hd); ok || p == hd {
-				return true
+			for _, hd := range hookDirs {
+				if ok, _ := path.Match(p, hd); ok || p == hd {
+					return true
+				}
 			}
 		}
 	}
@@ -985,10 +987,12 @@ func harnessHookConfigDirs(hookFiles []string, repo string) []string {
 	return out
 }
 
-// accessReaders may name the policy or hook config files: they don't write them.
+// accessReaders may name the policy or hook config files/dirs: they don't write
+// them (cd/pushd change working directory; redirections are checked first and
+// subsequent writes resolve through g.candidateDirs()).
 var accessReaders = map[string]bool{"cat": true, "less": true, "head": true, "tail": true, "jq": true, "grep": true, "rg": true, "ls": true,
 	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "echo": true, "printf": true, "wp": true,
-	"sha256sum": true, "md5sum": true, "nl": true, "bat": true, "test": true, "[": true, "[[": true}
+	"sha256sum": true, "md5sum": true, "nl": true, "bat": true, "test": true, "[": true, "[[": true, "cd": true, "pushd": true}
 
 // gitReadOnlySubcommands are git subcommands that never write arbitrary paths
 // named in their arguments (unlike apply, archive -o, config -f, checkout, rm).

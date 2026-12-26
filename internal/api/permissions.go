@@ -36,9 +36,9 @@ var routePermissions = map[string]core.Permission{
 	"GET /api/v1/me/calendar":                core.PermProfile,
 	"GET /api/v1/me/pipeline-defaults":       core.PermProfile,
 	"PATCH /api/v1/me/pipeline-defaults":     core.PermProfile,
-	"GET /api/v1/me/tool-access":             core.PermProfile,
+	"GET /api/v1/me/tool-access":             permAlways, // hooks/agents sync and check the owner's tool policy with scoped tokens (6141.2)
 	"PATCH /api/v1/me/tool-access":           core.PermProfile,
-	"GET /api/v1/me/tool-access/check":       core.PermProfile,
+	"GET /api/v1/me/tool-access/check":       permAlways,
 	"POST /api/v1/me/calendar/rotate":        core.PermProfile,
 	"POST /api/v1/me/gotify/test":            core.PermProfile,
 	"GET /api/v1/me/push":                    core.PermProfile,
