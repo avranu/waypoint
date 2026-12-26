@@ -478,7 +478,11 @@ function describe(e: AuditEntry): Sentence {
         noTarget: true,
       }
     case 'project.agents_paused':
-      return { verb: 'changed whether agents may take new work in' }
+      return { verb: 'paused agents taking new work in' }
+    case 'project.agents_resumed':
+      return { verb: 'resumed agents taking new work in' }
+    case 'project.settings':
+      return { verb: 'changed settings for' }
     case 'claim.release':
       return {
         verb: 'took',
