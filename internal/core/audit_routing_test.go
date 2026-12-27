@@ -3060,6 +3060,12 @@ func TestWarmResumePinUnpinsOnOfflineDrainAndDelete(t *testing.T) {
 // cold by cursorYieldAction so it yields to an on-pace local fallback instead
 // of dispatching a cold Cursor run on another runner.
 func TestCursorYieldTreatsOfflineRunnerWarmLeaseAsCold(t *testing.T) {
+	t.Run("offline", func(t *testing.T) { testCursorYieldColdWarmLease(t, false) })
+	// Audit #6821.3: a removed runner leaves the job's runner_id NULL.
+	t.Run("removed", func(t *testing.T) { testCursorYieldColdWarmLease(t, true) })
+}
+
+func testCursorYieldColdWarmLease(t *testing.T, removed bool) {
 	be := newBabysitEnv(t)
 	taskGateway(t, be.s)
 	gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
@@ -3096,8 +3102,12 @@ func TestCursorYieldTreatsOfflineRunnerWarmLeaseAsCold(t *testing.T) {
 	}
 	be.s.Wait()
 
-	// Mark runner2 offline; set Cursor PoolPaceAhead (<85%) and Antigravity on pace (50%/50%).
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE name = 'runner2'`, now.Add(-10*time.Minute).UnixMilli()); err != nil {
+	// Lose runner2; set Cursor PoolPaceAhead (<85%) and Antigravity on pace (50%/50%).
+	if removed {
+		if err := be.s.DeleteRunner(be.ctx, be.admin, r2.ID); err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE name = 'runner2'`, now.Add(-10*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	seedCursorQuotaSample(t, be.s, be.admin, now.Add(24*24*time.Hour), 60.0)
@@ -3165,12 +3175,11 @@ func TestLocalPoolPaceFiveHourTightWithoutSevenDay(t *testing.T) {
 	}
 }
 
-// TestCursorYieldDoesNotBypassUnattemptedTrailingGateway verifies that
-// localAuditFallbackModelAllowedOpt enforces the cursorYielding gateway-attempt
-// guard rather than short-circuiting through endsAtGW when a chain ends in
-// gateway/audit at a later slot that has not failed with a fallback-eligible
-// fault yet.
-func TestCursorYieldDoesNotBypassUnattemptedTrailingGateway(t *testing.T) {
+// TestCursorYieldPassesOverTrailingGatewayThatCannotRun verifies audit
+// #6821.1: a gateway/audit slot after Cursor whose runner is offline gives the
+// yield nowhere to go, so it doesn't keep an ahead-of-pace Cursor slot from a
+// local fallback.
+func TestCursorYieldPassesOverTrailingGatewayThatCannotRun(t *testing.T) {
 	be := newBabysitEnv(t)
 	taskGateway(t, be.s)
 	gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
@@ -3197,13 +3206,105 @@ func TestCursorYieldDoesNotBypassUnattemptedTrailingGateway(t *testing.T) {
 
 	w := be.env.poll(be.admin, box, RunnerPoll{})
 	if w.Job == nil {
-		t.Fatal("expected Slot 0 cursor job to be dispatched")
+		t.Fatal("expected a yielded local job")
 	}
 	var j AgentJob
 	if err := json.Unmarshal(w.Job.Input, &j); err != nil {
 		t.Fatal(err)
 	}
-	if j.CLI != "cursor" || j.Model != "grok-4.7-medium" {
-		t.Fatalf("dispatched %s/%s, want cursor/grok-4.7-medium (must not bypass unattempted trailing gateway/audit into local fallback)", j.CLI, j.Model)
+	if j.CLI == "cursor" {
+		t.Fatalf("dispatched %s/%s, want a local fallback in place of ahead-of-pace Cursor", j.CLI, j.Model)
+	}
+}
+
+// TestYieldedCursorIsAskedWhenSubstituteFails verifies audit #6821.2: a yield
+// prefers another model, so an audit goes back to the Cursor slot it yielded
+// rather than end without asking it.
+func TestYieldedCursorIsAskedWhenSubstituteFails(t *testing.T) {
+	for _, tc := range []struct{ name, jobErr string }{
+		{"spent", "out of usage"},
+		{"error", "model crashed"},
+		{"timeout", "the model timed out"},
+		{"untaken", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+				r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+				r.Features = []string{FeatureConfine, FeatureAudit}
+			})
+			pr := be.openMine()
+			seedCursorQuotaSample(t, be.s, be.admin, be.clockNow().Add(24*24*time.Hour), 60.0)
+
+			a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
+			if tc.jobErr == "" {
+				// No runner takes the substitute's job.
+				be.setClock(be.clockNow().Add(auditRunnerWait + time.Minute))
+				zero := 0
+				be.env.poll(be.admin, box, RunnerPoll{Free: &zero, Lanes: []string{}}) // still online
+				be.s.CheckAudits(be.ctx)
+			} else {
+				w := be.env.poll(be.admin, box, RunnerPoll{})
+				if w.Job == nil {
+					t.Fatal("expected the yielded claude job")
+				}
+				var j AgentJob
+				if err := json.Unmarshal(w.Job.Input, &j); err != nil {
+					t.Fatal(err)
+				}
+				if j.CLI != claudeCLI {
+					t.Fatalf("dispatched %s/%s, want the yielded claude slot", j.CLI, j.Model)
+				}
+				if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, w.Job.ID, RunnerFinish{State: "failed", Error: tc.jobErr}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			be.s.Wait()
+
+			w := be.env.poll(be.admin, box, RunnerPoll{})
+			if w.Job == nil {
+				got, _ := be.s.GetAudit(be.ctx, be.admin, a.ID)
+				t.Fatalf("no Cursor job after the substitute failed: status=%s attempts=%+v", got.Status, got.Attempts)
+			}
+			var j AgentJob
+			if err := json.Unmarshal(w.Job.Input, &j); err != nil {
+				t.Fatal(err)
+			}
+			if j.CLI != "cursor" {
+				t.Fatalf("dispatched %s/%s, want the recalled cursor slot", j.CLI, j.Model)
+			}
+		})
+	}
+}
+
+// TestConfiguredAntigravityEntryDoesNotChainOn verifies audit #6821.4: only an
+// Antigravity entry Waypoint appended after a spent Claude slot chains on; one
+// an admin's chain names gets no model the chain leaves out.
+func TestConfiguredAntigravityEntryDoesNotChainOn(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+	pr := be.openMine()
+	a := &CodeAudit{
+		PRID: &pr.ID, ownerID: be.admin.User.ID, projectID: be.p.ID, forgeID: pr.ForgeID, Repo: pr.Repo,
+		explicitModels: true,
+		chain:          []AgentModel{claudeSonnetAuditModel, antigravityAuditModel},
+		Attempts:       []AuditAttempt{{Model: "claude/sonnet", Outcome: "spent"}, {Model: auditModelName(antigravityAuditModel), Outcome: "error"}},
+	}
+	cand := antigravitySonnetAuditModel
+	if be.s.localAuditFallbackModelAllowed(be.ctx, a, nil, "", cand) {
+		t.Fatal("a chain naming antigravity/gemini gained a model it doesn't name")
+	}
+	a.Attempts[0].FellBackTo = auditModelName(antigravityAuditModel)
+	a.explicitModels = false
+	a.Models = []string{"claude/sonnet", auditModelName(antigravityAuditModel)}
+	if !be.s.localAuditFallbackModelAllowed(be.ctx, a, nil, "", cand) {
+		t.Fatal("an appended antigravity fallback must still chain on after a spent claude slot")
 	}
 }
