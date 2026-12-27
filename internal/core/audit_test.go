@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -275,5 +276,149 @@ func TestAuditSkipsAutomations(t *testing.T) {
 	got := e.audit(e.admin, AuditQuery{})
 	if len(got.Entries) != 1 || got.Entries[0].User != nil || got.Entries[0].Actor != "robin" {
 		t.Errorf("forge entry = %+v", got.Entries)
+	}
+}
+
+func TestAuditRecordsProjectSettingsChanges(t *testing.T) {
+	e := newEnv(t)
+	sam := e.user("sam", false)
+	p := e.project(e.admin, "OverlapAudit", "")
+	if err := e.s.SetMember(e.ctx, e.admin, p.Key, "sam", "editor"); err != nil {
+		t.Fatal(err)
+	}
+
+	patch := func(actor *Actor, body string) error {
+		var in ProjectInput
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return err
+		}
+		_, err := e.s.UpdateProject(e.ctx, actor, p.Key, in)
+		return err
+	}
+
+	// Non-owner is rejected and writes no audit entry.
+	if err := patch(sam, `{"settings":{"no_pr_overlap_reconcile":true}}`); err == nil {
+		t.Fatal("editor updated project settings, expected forbidden")
+	}
+
+	// Turning PR overlap reconcile off writes a project.settings audit entry.
+	if err := patch(e.admin, `{"settings":{"no_pr_overlap_reconcile":true}}`); err != nil {
+		t.Fatal(err)
+	}
+	// No-op repeat writes no additional audit entry.
+	if err := patch(e.admin, `{"settings":{"no_pr_overlap_reconcile":true}}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent acting through an owner's token can also change settings and is audited.
+	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "agent-owner", Agent: "google/gemini-4-neon"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentActor, err := e.s.TokenActor(e.ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := patch(agentActor, `{"settings":{"no_pr_overlap_reconcile":false,"sprint_days":7,"agents_paused":true}}`); err != nil {
+		t.Fatal(err)
+	}
+
+	got := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings})
+	if len(got.Entries) != 2 {
+		t.Fatalf("settings audit count = %d, want 2: %+v", len(got.Entries), got.Entries)
+	}
+	// Newest first: agentActor's update, then admin's update.
+	newest := got.Entries[0]
+	if newest.Action != "project.settings" || newest.Agent != "google/gemini-4-neon" || newest.URL != "/p/"+p.Key+"/settings" ||
+		!strings.Contains(newest.Detail, "sprint_days: 14 -> 7") || !strings.Contains(newest.Detail, "pr_overlap_reconcile: off -> on") {
+		t.Errorf("newest settings audit = %+v", newest)
+	}
+	older := got.Entries[1]
+	if older.Action != "project.settings" || older.Agent != "" || older.Detail != "pr_overlap_reconcile: on -> off" || older.Target != p.Name {
+		t.Errorf("older settings audit = %+v", older)
+	}
+
+	// agents_paused still writes its dedicated control audit entry.
+	ctrl := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditControl})
+	if len(ctrl.Entries) != 1 || ctrl.Entries[0].Action != "project.agents_paused" || ctrl.Entries[0].Agent != "google/gemini-4-neon" {
+		t.Errorf("control audit = %+v", ctrl.Entries)
+	}
+
+	// Changing many settings at once chunks audit details so later fields like
+	// pr_overlap_reconcile are never silently truncated past 300 runes.
+	beforeCount := len(e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 50}).Entries)
+	many := `{"settings":{"mode":"sprints","sprint_days":21,"velocity_weeks":8,"default_points":5,"done_visible_days":30,"auto_estimate":true,"auto_title":true,"auto_prep":true,"auto_relate":true,"audit_prs":true,"ci_runners":true,"no_shared_setup":true,"no_agent_instructions":true,"no_recurring_checks":true,"no_pr_overlap_reconcile":true}}`
+	if err := patch(e.admin, many); err != nil {
+		t.Fatal(err)
+	}
+	afterEntries := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 50}).Entries
+	newEntries := afterEntries[:len(afterEntries)-beforeCount]
+	if len(newEntries) < 2 {
+		t.Fatalf("expected multi-setting change to span multiple chunks, got %d entry(s): %+v", len(newEntries), newEntries)
+	}
+	var combined strings.Builder
+	for _, entry := range newEntries {
+		if n := len([]rune(entry.Detail)); n > 300 {
+			t.Errorf("chunk exceeded 300 runes (%d): %q", n, entry.Detail)
+		}
+		if strings.Contains(entry.Detail, "…") {
+			t.Errorf("chunk was truncated: %q", entry.Detail)
+		}
+		combined.WriteString(entry.Detail + "\n")
+	}
+	for _, want := range []string{
+		"mode: kanban -> sprints",
+		"sprint_days: 7 -> 21",
+		"velocity_weeks: 6 -> 8",
+		"default_points: 0 -> 5",
+		"done_visible_days: 14 -> 30",
+		"auto_estimate: off -> on",
+		"auto_title: off -> on",
+		"auto_prep: off -> on",
+		"auto_relate: off -> on",
+		"audit_prs: off -> on",
+		"ci_runners: off -> on",
+		"shared_setup: on -> off",
+		"agent_instructions: on -> off",
+		"recurring_checks: on -> off",
+		"pr_overlap_reconcile: on -> off",
+	} {
+		if !strings.Contains(combined.String(), want) {
+			t.Errorf("new chunked audit entries missing %q:\n%s", want, combined.String())
+		}
+	}
+
+	// Concurrent partial PATCHes serialize inside UpdateProject's write tx so
+	// neither update is lost.
+	done := make(chan error, 2)
+	go func() { done <- patch(e.admin, `{"settings":{"sprint_days":10}}`) }()
+	go func() { done <- patch(e.admin, `{"settings":{"no_pr_overlap_reconcile":false}}`) }()
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent patch: %v", err)
+		}
+	}
+	finalProj, err := e.s.GetProject(e.ctx, e.admin, p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalProj.Settings.SprintDays != 10 || finalProj.Settings.NoPROverlapReconcile {
+		t.Errorf("concurrent partial PATCH lost an update: sprint_days=%d no_pr_overlap_reconcile=%v",
+			finalProj.Settings.SprintDays, finalProj.Settings.NoPROverlapReconcile)
+	}
+
+	// Custom-to-custom stalled_jobs updates must not alias curSettings.StalledJobs
+	// and must record a project.settings audit entry on the second update too.
+	if err := patch(e.admin, `{"settings":{"stalled_jobs":{"min_age":30,"quiet":15,"skip_timeout":60,"early":10,"cold_wake":60}}}`); err != nil {
+		t.Fatal(err)
+	}
+	beforeSecondStall := len(e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 50}).Entries)
+	if err := patch(e.admin, `{"settings":{"stalled_jobs":{"min_age":45,"quiet":15,"skip_timeout":60,"early":10,"cold_wake":60}}}`); err != nil {
+		t.Fatal(err)
+	}
+	afterSecondStall := e.audit(e.admin, AuditQuery{Project: p.Key, Category: AuditSettings, Limit: 50}).Entries
+	if len(afterSecondStall) != beforeSecondStall+1 || afterSecondStall[0].Detail != "stalled_jobs: updated" {
+		t.Errorf("custom-to-custom stalled_jobs audit = count %d (want %d), newest = %+v",
+			len(afterSecondStall), beforeSecondStall+1, afterSecondStall[0])
 	}
 }
