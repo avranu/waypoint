@@ -439,11 +439,29 @@ func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, 
 	return runs, created, err
 }
 
+type stageQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // ListStages returns the latest structured workflow batch of stage runs for an issue.
 func (s *Store) ListStages(ctx context.Context, issueID int64) ([]StageRun, error) {
+	return s.listStages(ctx, s.k.DB.R, issueID)
+}
+
+// ListStagesTx returns the latest structured workflow batch of stage runs
+// inside an existing write transaction (or s.k.DB.R when t is nil).
+func (s *Store) ListStagesTx(ctx context.Context, t *kernel.Tx, issueID int64) ([]StageRun, error) {
+	if t == nil {
+		return s.listStages(ctx, s.k.DB.R, issueID)
+	}
+	return s.listStages(ctx, t, issueID)
+}
+
+func (s *Store) listStages(ctx context.Context, q stageQueryer, issueID int64) ([]StageRun, error) {
 	var latestID int64
 	var decID sql.NullInt64
-	err := s.k.DB.R.QueryRowContext(ctx, `SELECT id, decision_id FROM structured_stage_runs
+	err := q.QueryRowContext(ctx, `SELECT id, decision_id FROM structured_stage_runs
 		WHERE issue_id = ? ORDER BY id DESC LIMIT 1`, issueID).Scan(&latestID, &decID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return []StageRun{}, nil
@@ -453,10 +471,10 @@ func (s *Store) ListStages(ctx context.Context, issueID int64) ([]StageRun, erro
 	}
 	var rows *sql.Rows
 	if decID.Valid {
-		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+		rows, err = q.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
 			WHERE issue_id = ? AND decision_id = ? ORDER BY stage_index ASC, id ASC`, issueID, decID.Int64)
 	} else {
-		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+		rows, err = q.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
 			WHERE issue_id = ? AND decision_id IS NULL ORDER BY stage_index ASC, id ASC`, issueID)
 	}
 	if err != nil {
@@ -465,7 +483,37 @@ func (s *Store) ListStages(ctx context.Context, issueID int64) ([]StageRun, erro
 	return scanStages(rows)
 }
 
-func lastAuthorSession(ref []ReflexionEntry) int64 {
+// HeldStage returns the stage run in the issue's latest batch that can be held
+// by a session: the active (working, reviewing, or revising) stage if one
+// exists, otherwise the failed stage, or nil if none (WP-2679).
+func (s *Store) HeldStage(ctx context.Context, issueID int64) (*StageRun, error) {
+	return s.HeldStageTx(ctx, nil, issueID)
+}
+
+// HeldStageTx is HeldStage inside an existing write transaction (or s.k.DB.R
+// when t is nil) (WP-2679).
+func (s *Store) HeldStageTx(ctx context.Context, t *kernel.Tx, issueID int64) (*StageRun, error) {
+	runs, err := s.ListStagesTx(ctx, t, issueID)
+	if err != nil || len(runs) == 0 {
+		return nil, err
+	}
+	var failed *StageRun
+	for i := range runs {
+		if IsActiveState(runs[i].State) {
+			st := runs[i]
+			return &st, nil
+		}
+		if runs[i].State == StateFailed && failed == nil {
+			st := runs[i]
+			failed = &st
+		}
+	}
+	return failed, nil
+}
+
+// LastAuthorSession returns the most recent non-zero author_session recorded in
+// ref, or 0 if none is present.
+func LastAuthorSession(ref []ReflexionEntry) int64 {
 	for i := len(ref) - 1; i >= 0; i-- {
 		if ref[i].AuthorSession > 0 {
 			return ref[i].AuthorSession
@@ -475,7 +523,7 @@ func lastAuthorSession(ref []ReflexionEntry) int64 {
 }
 
 func appendAuthorSession(ref []ReflexionEntry, authorSess int64, round int, now int64) []ReflexionEntry {
-	if authorSess <= 0 || lastAuthorSession(ref) == authorSess {
+	if authorSess <= 0 || LastAuthorSession(ref) == authorSess {
 		return ref
 	}
 	if len(ref) > 0 && ref[len(ref)-1].AuthorSession == 0 {
@@ -499,7 +547,7 @@ func resolveAuthorSession(stID int64, curSessID sql.NullInt64, curRefJSON string
 		if err := json.Unmarshal([]byte(curRefJSON), &dbRef); err != nil {
 			return 0, fmt.Errorf("unmarshal reflexion_json for stage %d: %w", stID, err)
 		}
-		if author := lastAuthorSession(dbRef); author > 0 {
+		if author := LastAuthorSession(dbRef); author > 0 {
 			return author, nil
 		}
 	}
@@ -761,8 +809,21 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 // CountAutoRecoveredBatches counts distinct structured workflow batches on
 // issueID that were autonomously archived on stale failed-stage reclaim (WP-2353).
 func (s *Store) CountAutoRecoveredBatches(ctx context.Context, issueID int64) (int, error) {
+	return s.countAutoRecoveredBatches(ctx, s.k.DB.R, issueID)
+}
+
+// CountAutoRecoveredBatchesTx is CountAutoRecoveredBatches inside an existing
+// write transaction (or s.k.DB.R when t is nil).
+func (s *Store) CountAutoRecoveredBatchesTx(ctx context.Context, t *kernel.Tx, issueID int64) (int, error) {
+	if t == nil {
+		return s.countAutoRecoveredBatches(ctx, s.k.DB.R, issueID)
+	}
+	return s.countAutoRecoveredBatches(ctx, t, issueID)
+}
+
+func (s *Store) countAutoRecoveredBatches(ctx context.Context, q stageQueryer, issueID int64) (int, error) {
 	var count int
-	err := s.k.DB.R.QueryRowContext(ctx, `SELECT count(DISTINCT coalesce(decision_id, -id))
+	err := q.QueryRowContext(ctx, `SELECT count(DISTINCT coalesce(decision_id, -id))
 		FROM structured_stage_runs
 		WHERE issue_id = ? AND state = ? AND last_summary LIKE ?`,
 		issueID, StateAborted, AutoRecoveredStageReasonPrefix+"%").Scan(&count)
@@ -971,7 +1032,7 @@ func (s *Store) preserveStageAuthorRowsTx(ctx context.Context, t *kernel.Tx, row
 				return fmt.Errorf("unmarshal reflexion_json for stage %d: %w", r.id, err)
 			}
 		}
-		if lastAuthorSession(ref) == r.sessID {
+		if LastAuthorSession(ref) == r.sessID {
 			continue
 		}
 		ref = append(ref, ReflexionEntry{
@@ -1036,7 +1097,7 @@ func (s *Store) CarryOverSessionTx(ctx context.Context, t *kernel.Tx, fromSessio
 				return fmt.Errorf("unmarshal reflexion_json for stage %d: %w", r.id, err)
 			}
 		}
-		lastAuthor := lastAuthorSession(ref)
+		lastAuthor := LastAuthorSession(ref)
 		migratedBinding := r.sessID.Valid && r.sessID.Int64 == toSessionID
 		if !migratedBinding && lastAuthor != fromSessionID {
 			continue
@@ -1358,7 +1419,7 @@ func (s *Store) BindSession(ctx context.Context, actor *kernel.Actor, st StageRu
 func (s *Store) TransferStageSessionTx(ctx context.Context, t *kernel.Tx, st StageRun, expectedSessionID, newSessionID int64) error {
 	now := s.k.NowMS()
 	if newSessionID > 0 {
-		if st.State == StateReviewing {
+		if st.State == StateReviewing || st.State == StateFailed {
 			return nil
 		}
 		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ?
