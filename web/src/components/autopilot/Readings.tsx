@@ -491,14 +491,14 @@ function PauseBanner({
           meter.paused_because
             ? anyEnabled
               ? 'It resumes by itself when the reading drops back.'
-              : 'Autopilot is off in every project; this limit would pause it if turned on.'
+              : 'Autopilot is off in every project; your default limits would pause it if turned on (projects with custom limits may differ).'
             : 'Autopilot goes on whatever the quota reads; the hourly limit still holds.'
         }
       >
         {meter.paused_because ? (
           <>
             <b className="font-medium">
-              {anyEnabled ? 'Autopilot is paused:' : 'Would pause if on:'}
+              {anyEnabled ? 'Autopilot is paused:' : 'Would pause by your defaults if on:'}
             </b>{' '}
             {meter.paused_because}
           </>

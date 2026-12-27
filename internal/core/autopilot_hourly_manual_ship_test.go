@@ -413,9 +413,16 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		if res2, err := a2.shipStarted(task2.Key, ShipAuto); err != nil || res2.Held == "" {
 			t.Fatalf("shipStarted = %+v, %v", res2, err)
 		}
+		prevDue2 := a2.step().dueAt
 		a2.setClock(a2.clockNow().Add(time.Second))
 		a2.prompt("what did you change?")
-		a2.tick(61 * time.Second)
+		// Advance past the 5-minute PauseHourly recheck so RunAutopilot actually re-evaluates the step.
+		// reviewWorkFirst runs before WaitPrompted; if the prompt had wrongly exempted the session,
+		// reviewWorkFirst would start the audit (WaitAudit, ra2.id != 0) instead of falling through to WaitPrompted.
+		a2.tick(6 * time.Minute)
+		if st2 := a2.step(); st2.state != StepWaiting || st2.reason != WaitPrompted || st2.dueAt <= prevDue2 {
+			t.Fatalf("expected Case 2 step to be re-evaluated past PauseHourly without starting an audit (prevDue=%d), got %+v", prevDue2, st2)
+		}
 		if ra2, _ := a2.roundAuditRow(a2.newestRoundID()); ra2.id != 0 {
 			t.Fatalf("untouched autopilot session with withheld non-human prompt bypassed hourly pause: %+v", ra2)
 		}
@@ -447,10 +454,14 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		if st3a := a3a.step(); !st3a.owned.Valid || st3a.owned.Int64 != 1 {
 			t.Fatalf("expected bindOwnSessions to latch owned=1 on live step, got %+v", st3a.owned)
 		}
+		prevDue3a := a3a.step().dueAt
 		seedClaudeOverHourly(a3a)
 		a3a.setClock(a3a.clockNow().Add(time.Second))
 		a3a.prompt("quick question immediately after bindOwnSessions")
 		a3a.tick(61 * time.Second)
+		if st3a := a3a.step(); st3a.state != StepWaiting || st3a.reason != WaitPrompted || st3a.dueAt <= prevDue3a {
+			t.Fatalf("expected bindOwnSessions step to be re-evaluated without starting an audit (prevDue=%d), got %+v", prevDue3a, st3a)
+		}
 		if ra3a, _ := a3a.roundAuditRow(a3a.newestRoundID()); ra3a.id != 0 {
 			t.Fatalf("bindOwnSessions late-bound step bypassed hourly pause after post-bind prompt: %+v", ra3a)
 		}
@@ -475,12 +486,20 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		if ra3, _ := a3.roundAuditRow(a3.newestRoundID()); ra3.id != 0 {
 			t.Fatalf("late-bound untouched autopilot session bypassed hourly pause: %+v", ra3)
 		}
-		if st3 := a3.step(); !st3.owned.Valid || st3.owned.Int64 != 1 {
+		st3 := a3.step()
+		if !st3.owned.Valid || st3.owned.Int64 != 1 {
 			t.Fatalf("expected advanceStep to latch owned=1 after late bind, got %+v", st3.owned)
 		}
+		prevDue3 := st3.dueAt
 		a3.setClock(a3.clockNow().Add(time.Second))
 		a3.prompt("quick question after late bind")
-		a3.tick(61 * time.Second)
+		// Advance past the 5-minute PauseHourly recheck so RunAutopilot actually re-evaluates the step.
+		// reviewWorkFirst runs before WaitPrompted; if the prompt had wrongly exempted the session,
+		// reviewWorkFirst would start the audit (WaitAudit, ra3.id != 0) instead of falling through to WaitPrompted.
+		a3.tick(6 * time.Minute)
+		if st3After := a3.step(); st3After.state != StepWaiting || st3After.reason != WaitPrompted || st3After.dueAt <= prevDue3 {
+			t.Fatalf("expected Case 3b step to be re-evaluated past PauseHourly without starting an audit (prevDue=%d), got %+v", prevDue3, st3After)
+		}
 		if ra3, _ := a3.roundAuditRow(a3.newestRoundID()); ra3.id != 0 {
 			t.Fatalf("late-bound autopilot session bypassed hourly pause after post-step prompt: %+v", ra3)
 		}
@@ -503,10 +522,14 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		if st3d := a3d.step(); !st3d.owned.Valid || st3d.owned.Int64 != 1 {
 			t.Fatalf("expected advanceStep to latch owned=1 before SessionWorking early return, got %+v", st3d.owned)
 		}
+		prevDue3d := a3d.step().dueAt
 		a3d.setClock(a3d.clockNow().Add(time.Second))
 		a3d.prompt("follow-up while working after late bind")
 		a3d.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionIdle, a3d.session)
 		a3d.tick(61 * time.Second)
+		if st3d := a3d.step(); st3d.state != StepWaiting || st3d.reason != WaitPrompted || st3d.dueAt <= prevDue3d {
+			t.Fatalf("expected Case 3d step to be re-evaluated without starting an audit (prevDue=%d), got %+v", prevDue3d, st3d)
+		}
 		if ra3d, _ := a3d.roundAuditRow(a3d.newestRoundID()); ra3d.id != 0 {
 			t.Fatalf("SessionWorking late-bound step bypassed hourly pause after follow-up prompt: %+v", ra3d)
 		}
@@ -548,8 +571,12 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		if st3f := a3f.step(); !st3f.owned.Valid || st3f.owned.Int64 != 1 {
 			t.Fatalf("expected warmPromptStarted to latch owned=1 before updating typed_at, got %+v", st3f.owned)
 		}
+		prevDue3f := a3f.step().dueAt
 		seedClaudeOverHourly(a3f)
 		a3f.tick(61 * time.Second)
+		if st3f := a3f.step(); st3f.state != StepWaiting || st3f.reason != WaitPrompted || st3f.dueAt <= prevDue3f {
+			t.Fatalf("expected Case 3f step to be re-evaluated without starting an audit (prevDue=%d), got %+v", prevDue3f, st3f)
+		}
 		if ra3f, _ := a3f.roundAuditRow(a3f.newestRoundID()); ra3f.id != 0 {
 			t.Fatalf("zero-tick late-bound step bypassed hourly pause after prompt: %+v", ra3f)
 		}
@@ -611,12 +638,20 @@ func TestManualShipPrePRReviewNotPausedByHourlyLimit(t *testing.T) {
 		}
 		a.exec(`UPDATE autopilot_steps SET owned = NULL WHERE session_id = ?`, a.session)
 		a.exec(backfillSQL)
-		if st := a.step(); !st.owned.Valid || st.owned.Int64 != 1 {
+		st := a.step()
+		if !st.owned.Valid || st.owned.Int64 != 1 {
 			t.Fatalf("expected 0414 backfill owned=1 for untouched autopilot step, got %+v", st.owned)
 		}
+		prevDue := st.dueAt
 		a.setClock(a.clockNow().Add(time.Second))
 		a.prompt("question after migration")
-		a.tick(61 * time.Second)
+		// Advance past the 5-minute PauseHourly recheck so RunAutopilot actually re-evaluates the step.
+		// reviewWorkFirst runs before WaitPrompted; if the prompt had wrongly exempted the session,
+		// reviewWorkFirst would start the audit (WaitAudit, ra.id != 0) instead of falling through to WaitPrompted.
+		a.tick(6 * time.Minute)
+		if stAfter := a.step(); stAfter.state != StepWaiting || stAfter.reason != WaitPrompted || stAfter.dueAt <= prevDue {
+			t.Fatalf("expected Migration Case A step to be re-evaluated past PauseHourly without starting an audit (prevDue=%d), got %+v", prevDue, stAfter)
+		}
 		if ra, _ := a.roundAuditRow(a.newestRoundID()); ra.id != 0 {
 			t.Fatalf("backfilled untouched autopilot step bypassed hourly pause after post-migration prompt: %+v", ra)
 		}
@@ -812,5 +847,121 @@ func TestLastHourSpendExcludesFlatRateSubscriptions(t *testing.T) {
 	res = e.routeResult(ModelSelectRequest{Role: "worker"})
 	if len(res.Candidates) != 0 || res.ReasonCode != "all_pools_held" {
 		t.Fatalf("ResolveModelSelect did not hold metered pools on $80 Claude runaway: %+v", res)
+	}
+}
+
+// WP-2850: Retrying a duplicate usage chunk after upgrading from an older CLI
+// (that uploaded the byte range without Harness and failed to persist offsets)
+// must deduplicate tokens/compactions while still backfilling harness metadata
+// so unregistered flat-rate Antigravity Claude sessions stop counting toward
+// Claude's hourly USD breaker.
+func TestUsageIngestDuplicateChunkBackfillsHarness(t *testing.T) {
+	e := newEnv(t)
+	e.seedHealthy()
+	now := e.clockNow()
+	hour := now.UnixMilli() - now.UnixMilli()%3_600_000
+	sessID := "550e8400-e29b-41d4-a716-446655440000"
+
+	// 1. Older CLI uploads chunk without Harness (e.g. offset save fails afterward).
+	oldRes, err := e.s.IngestUsage(e.ctx, e.admin, UsageIngest{
+		Machine: "eshu",
+		Chunks: []UsageChunk{{
+			ID: "chunk-agy-bare-uuid-0-1024",
+			Messages: []UsageMessageRow{{
+				Hour:    hour,
+				Session: sessID,
+				Repo:    "acme/app",
+				Model:   "claude-opus-5-5",
+				Kind:    "main",
+				N:       2,
+				Input:   1_000,
+				Output:  5_000_000, // $100 list
+			}},
+			Sessions: []UsageSessionRow{{
+				Session:     sessID,
+				Cwd:         "/work/app",
+				Repo:        "acme/app",
+				Title:       "Bare UUID Antigravity",
+				First:       hour,
+				Last:        now.UnixMilli(),
+				Compactions: 1,
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oldRes.Accepted != 1 || oldRes.Duplicate != 0 {
+		t.Fatalf("initial ingest = %+v, want accepted=1 duplicate=0", oldRes)
+	}
+	spendBefore, err := e.s.lastHourSpend(e.ctx, e.admin.User.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(spendBefore-100.0) > 0.01 {
+		t.Fatalf("lastHourSpend before harness backfill = %.2f, want 100.00", spendBefore)
+	}
+
+	// 2. Upgraded CLI retries the exact same chunk ID with Harness="antigravity".
+	retryRes, err := e.s.IngestUsage(e.ctx, e.admin, UsageIngest{
+		Machine: "eshu",
+		Chunks: []UsageChunk{{
+			ID: "chunk-agy-bare-uuid-0-1024",
+			Messages: []UsageMessageRow{{
+				Hour:    hour,
+				Session: sessID,
+				Repo:    "acme/app",
+				Model:   "claude-opus-5-5",
+				Kind:    "main",
+				Harness: "antigravity",
+				N:       2,
+				Input:   1_000,
+				Output:  5_000_000,
+			}},
+			Sessions: []UsageSessionRow{{
+				Session:     sessID,
+				Cwd:         "/work/app",
+				Repo:        "acme/app",
+				Title:       "Bare UUID Antigravity",
+				Harness:     "antigravity",
+				First:       hour,
+				Last:        now.UnixMilli(),
+				Compactions: 1,
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retryRes.Accepted != 0 || retryRes.Duplicate != 1 {
+		t.Fatalf("duplicate retry ingest = %+v, want accepted=0 duplicate=1", retryRes)
+	}
+
+	// Tokens, message count, and compactions must NOT be double-counted, while
+	// both usage_hours.harness and usage_sessions.harness are backfilled.
+	var msgs, outTok int64
+	var hoursHarness string
+	if err := e.s.db.R.QueryRow(`SELECT messages, output, harness FROM usage_hours WHERE user_id = ? AND session = ?`,
+		e.admin.User.ID, sessID).Scan(&msgs, &outTok, &hoursHarness); err != nil {
+		t.Fatal(err)
+	}
+	if msgs != 2 || outTok != 5_000_000 || hoursHarness != "antigravity" {
+		t.Fatalf("usage_hours = (messages=%d output=%d harness=%q), want (2, 5000000, antigravity)", msgs, outTok, hoursHarness)
+	}
+	var compactions int64
+	var sessHarness string
+	if err := e.s.db.R.QueryRow(`SELECT compactions, harness FROM usage_sessions WHERE user_id = ? AND session = ?`,
+		e.admin.User.ID, sessID).Scan(&compactions, &sessHarness); err != nil {
+		t.Fatal(err)
+	}
+	if compactions != 1 || sessHarness != "antigravity" {
+		t.Fatalf("usage_sessions = (compactions=%d harness=%q), want (1, antigravity)", compactions, sessHarness)
+	}
+	spendAfter, err := e.s.lastHourSpend(e.ctx, e.admin.User.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spendAfter != 0 {
+		t.Fatalf("lastHourSpend after duplicate-chunk harness backfill = %.2f, want 0", spendAfter)
 	}
 }

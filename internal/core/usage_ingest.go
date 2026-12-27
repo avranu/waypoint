@@ -225,6 +225,9 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 				return err
 			}
 			if n, _ := r.RowsAffected(); n == 0 {
+				if err := t.backfillDuplicateChunkHarness(ctx, uid, in.Machine, c, maxHour); err != nil {
+					return err
+				}
 				res.Duplicate++
 				continue
 			}
@@ -346,6 +349,56 @@ func rowSkip(hour, maxHour int64, session, what, whatName string) string {
 type ingestSkips map[[2]string]int64
 
 func (k ingestSkips) add(reason, table string) { k[[2]string{reason, table}]++ }
+
+func (t *tx) backfillDuplicateChunkHarness(ctx context.Context, uid int64, machine string, c UsageChunk, maxHour int64) error {
+	sessHarness := map[string]string{}
+	for _, r := range c.Sessions {
+		sess := clip(r.Session, 80)
+		harness := clip(strings.ToLower(r.Harness), 40)
+		if sess == "" || harness == "" {
+			continue
+		}
+		sessHarness[sess] = harness
+		if _, err := t.ExecContext(ctx, `INSERT INTO usage_sessions(user_id, machine, session, cwd, repo, branch, version, title, harness, first_at, last_at, compactions)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,0)
+			ON CONFLICT(user_id, machine, session) DO UPDATE SET
+				cwd = CASE WHEN usage_sessions.cwd = '' THEN excluded.cwd ELSE usage_sessions.cwd END,
+				repo = CASE WHEN usage_sessions.repo = '' THEN excluded.repo ELSE usage_sessions.repo END,
+				branch = CASE WHEN excluded.branch != '' THEN excluded.branch ELSE usage_sessions.branch END,
+				version = CASE WHEN excluded.version != '' THEN excluded.version ELSE usage_sessions.version END,
+				title = CASE WHEN excluded.title != '' THEN excluded.title ELSE usage_sessions.title END,
+				harness = CASE WHEN excluded.harness != '' THEN excluded.harness ELSE usage_sessions.harness END,
+				first_at = CASE WHEN usage_sessions.first_at IS NULL OR (excluded.first_at IS NOT NULL AND excluded.first_at < usage_sessions.first_at) THEN excluded.first_at ELSE usage_sessions.first_at END,
+				last_at = CASE WHEN usage_sessions.last_at IS NULL OR (excluded.last_at IS NOT NULL AND excluded.last_at > usage_sessions.last_at) THEN excluded.last_at ELSE usage_sessions.last_at END`,
+			uid, machine, sess, clip(r.Cwd, 400), clip(r.Repo, 200), clip(r.Branch, 200), clip(r.Version, 40), clip(r.Title, 300), harness,
+			nullPositive(r.First), nullPositive(r.Last)); err != nil {
+			return err
+		}
+	}
+	for _, m := range c.Messages {
+		if rowSkip(m.Hour, maxHour, m.Session, m.Model, "model") != "" {
+			continue
+		}
+		sess := clip(m.Session, 80)
+		harness := clip(strings.ToLower(m.Harness), 40)
+		if harness == "" {
+			harness = sessHarness[sess]
+		}
+		if harness == "" {
+			continue
+		}
+		kind := clip(m.Kind, 80)
+		if kind == "" {
+			kind = "main"
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE usage_hours SET harness = ?
+			WHERE user_id = ? AND hour = ? AND machine = ? AND session = ? AND model = ? AND kind = ? AND via = 'transcript' AND harness = ''`,
+			harness, uid, hourStart(m.Hour), machine, sess, clip(m.Model, 100), kind); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c UsageChunk, maxHour int64, droppedOTLP map[string]bool) error {
 	skips := ingestSkips{}
