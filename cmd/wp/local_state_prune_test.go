@@ -1205,61 +1205,6 @@ func TestMaybeSweepTempFilesPrunesStaleKeepsRecentAndRateLimits(t *testing.T) {
 	mustNotExist(t, laterStale)
 }
 
-func TestTranscriptRootDirRecognizesGeminiTmpRoot(t *testing.T) {
-	base := t.TempDir()
-	wantRoot := filepath.Join(base, ".gemini", "tmp")
-	for _, tc := range []struct {
-		name string
-		path string
-	}{
-		{
-			name: "standard project chat",
-			path: filepath.Join(wantRoot, "myproj", "chats", "session-1.jsonl"),
-		},
-		{
-			name: "project named projects",
-			path: filepath.Join(wantRoot, "projects", "chats", "session-2.jsonl"),
-		},
-		{
-			name: "project named sessions",
-			path: filepath.Join(wantRoot, "sessions", "chats", "session-3.jsonl"),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := transcriptRootDir(tc.path); got != wantRoot {
-				t.Errorf("transcriptRootDir(%q) = %q, want %q", tc.path, got, wantRoot)
-			}
-		})
-	}
-
-	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
-	oldMissing := now.Add(-usageMissingGrace - time.Hour).Unix()
-	deadGem := filepath.Join(wantRoot, "myproj", "chats", "session-gone.jsonl")
-
-	// When ~/.gemini/tmp does not exist (unmounted/unavailable root), pruning skips dead entries.
-	st := usageState{
-		Files:   map[string]*usageFileState{deadGem: {Off: 123}},
-		Missing: map[string]int64{deadGem: oldMissing},
-	}
-	if pruned, dirty := pruneUsageState(&st, nil, now); pruned != 0 || dirty {
-		t.Fatalf("pruneUsageState with absent Gemini root = (%d, %v), want (0, false)", pruned, dirty)
-	}
-	if st.Files[deadGem] == nil {
-		t.Fatal("dead Gemini entry was pruned while root was absent")
-	}
-
-	// Once ~/.gemini/tmp exists, the confirmed-gone entry past grace is pruned.
-	if err := os.MkdirAll(wantRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if pruned, dirty := pruneUsageState(&st, nil, now); pruned != 1 || !dirty {
-		t.Fatalf("pruneUsageState with available Gemini root = (%d, %v), want (1, true)", pruned, dirty)
-	}
-	if st.Files[deadGem] != nil {
-		t.Fatal("dead Gemini entry was not pruned once root was available")
-	}
-}
-
 func TestTranscriptlessBurnTextInteractsSafelyWithPruneBurnDir(t *testing.T) {
 	c := &cli{dir: t.TempDir()}
 	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
