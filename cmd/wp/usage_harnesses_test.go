@@ -1052,6 +1052,7 @@ func TestReconciledMultiHarnessContracts(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "archived-oc-delta.jsonl")
 		lines := []string{
 			`{"type":"opencode_session_init","id":"ses_v2_delta","directory":"/work/oc-v2","time_created":` + jsonInt(tsMS) + `}`,
+			`{"type":"opencode_session_meta","id":"ses_v2_delta","directory":"/work/oc-v2","title":"Delta V2 Title","model":"gpt-5","time_updated":` + jsonInt(tsMS+500) + `}`,
 			`{"type":"opencode_message","id":"m_user","session_id":"ses_v2_delta","role":"user","msg_type":"user","time_created":` + jsonInt(tsMS) + `,"time_updated":` + jsonInt(tsMS) + `,"data":{"text":"fix delta dedupe"}}`,
 			`{"type":"opencode_message","id":"m_asst1","session_id":"ses_v2_delta","role":"assistant","msg_type":"assistant","time_created":` + jsonInt(tsMS+1000) + `,"time_updated":` + jsonInt(tsMS+1000) + `,"data":{"model":{"id":"gemini-4-neon-high","providerID":"google"},"tokens":{"input":10000,"output":100,"reasoning":50,"cache":{"read":0,"write":0}}}}`,
 			`{"type":"opencode_part","id":"m_asst1:0","message_id":"m_asst1","session_id":"ses_v2_delta","ordinal":0,"part_type":"tool","time_created":` + jsonInt(tsMS+1100) + `,"time_updated":` + jsonInt(tsMS+1100) + `,"data":{"name":"bash","state":{"status":"pending","input":{"command":"go test ./cmd/wp"}}}}`,
@@ -1077,7 +1078,7 @@ func TestReconciledMultiHarnessContracts(t *testing.T) {
 		}
 		// Order preserved: m_asst1 first (with final settled tokens & 1 completed Bash tool), m_asst2 second.
 		c0 := got[0]
-		if c0.Session != "ses_v2_delta" || c0.Cwd != "/work/oc-v2" || c0.Prompt != "fix delta dedupe" {
+		if c0.Session != "ses_v2_delta" || c0.Cwd != "/work/oc-v2" || c0.Prompt != "fix delta dedupe" || c0.Desc != "Delta V2 Title" {
 			t.Fatalf("call[0] metadata = %+v", c0)
 		}
 		if c0.Input != 100000 || c0.Output != 3000 || c0.CR != 50000 {

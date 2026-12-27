@@ -849,7 +849,7 @@ func harnessOfTranscriptPath(p string) string {
 					return "antigravity"
 				case (env.Type == "session_meta" || env.Type == "turn_context" || env.Type == "response_item" || env.Type == "event_msg") && len(env.Payload) > 0:
 					return "codex"
-				case env.Type == "opencode_session" || env.Type == "opencode_session_init" || env.Type == "opencode_message" || env.Type == "opencode_part":
+				case env.Type == "opencode_session" || env.Type == "opencode_session_init" || env.Type == "opencode_session_meta" || env.Type == "opencode_message" || env.Type == "opencode_part":
 					return "opencode"
 				case env.Type == "gemini" || env.Tokens != nil || (env.SessionID != "" && len(env.Messages) > 0):
 					return "gemini-cli"
@@ -2365,7 +2365,7 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 			}
 			if json.Unmarshal(line, &env) == nil {
 				switch env.Type {
-				case "opencode_session", "opencode_session_init":
+				case "opencode_session", "opencode_session_init", "opencode_session_meta":
 					if env.ID != "" {
 						sessID = sanitizeTranscriptSession(env.ID)
 					}
