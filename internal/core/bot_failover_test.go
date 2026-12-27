@@ -9,21 +9,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
-// clearModelLists resets the process-wide modelLists cache before and after a
-// test that configures a custom fake gateway, so other tests in the package
-// (such as TestEnsureLLMGateway) never see stale model lists.
-func clearModelLists(t *testing.T) {
-	t.Helper()
-	wipe := func() {
-		modelLists.Lock()
-		clear(modelLists.m)
-		modelLists.Unlock()
-	}
-	wipe()
-	t.Cleanup(wipe)
-}
+// clearModelLists is retained as a no-op now that modelLists lives per Service.
+func clearModelLists(t *testing.T) { t.Helper() }
 
 // TestUpstreamQuota429DoesNotParkGatewayKeyWhenKeyHasRoom proves WP-2137:
 // (1) an upstream provider error mentioning insufficient_quota inside a gateway
@@ -351,7 +342,7 @@ func TestReviewPRFallsBackToLocalConfinedRunnerWhenGatewayFails(t *testing.T) {
 	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
 		Name:     "local-runner",
 		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
-		Features: []string{FeatureConfine},
+		Features: []string{FeatureConfine, FeatureOpenLLMs},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -466,8 +457,8 @@ func TestReviewPRFallsBackToLocalConfinedRunnerWhenGatewayFails(t *testing.T) {
 	}
 	var secondJob AgentJob
 	_ = json.Unmarshal(claims2[1].Input, &secondJob)
-	if secondJob.CLI != "opencode" {
-		t.Fatalf("second candidate CLI = %q, want opencode", secondJob.CLI)
+	if secondJob.CLI != "opencode" || secondJob.Model != opencode.OpenLLMsFree {
+		t.Fatalf("second candidate = %q/%q, want opencode/%s", secondJob.CLI, secondJob.Model, opencode.OpenLLMsFree)
 	}
 
 	// 3. Fork PR must still be refused by the runner gate (never sent to local runner).
@@ -763,7 +754,7 @@ func TestReviewFallbackSkipsDrainingRunnersAndRecoversAfterDrain(t *testing.T) {
 	box1, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
 		Name:     "draining-box",
 		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
-		Features: []string{FeatureConfine},
+		Features: []string{FeatureConfine, FeatureOpenLLMs},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1039,7 +1030,7 @@ func TestReplyFallbackSkipsDrainingRunners(t *testing.T) {
 	box, err := se.s.RegisterRunner(se.ctx, se.admin, RunnerRegistration{
 		Name:     "draining-reply-box",
 		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
-		Features: []string{FeatureConfine},
+		Features: []string{FeatureConfine, FeatureOpenLLMs},
 	})
 	if err != nil {
 		t.Fatal(err)

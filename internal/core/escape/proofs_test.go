@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 func (r *rig) prove(t *testing.T, in FixProofInput) {
@@ -55,8 +57,8 @@ func TestProofsDueOnlyTracedFixesOnce(t *testing.T) {
 		t.Fatalf("after a new trace: %+v %v", due, err)
 	}
 	err = r.svc.RecordFixProof(r.Ctx, r.admin, FixProofInput{PR: fix, Machine: "m", Commit: "placed", Outcome: "passes"})
-	if err == nil || !strings.Contains(err.Error(), "traced to") {
-		t.Fatalf("a proof of the old commit: %v", err)
+	if !kernel.IsInvalid(err) || !strings.Contains(err.Error(), "traced to") {
+		t.Fatalf("a proof of the old commit should be invalid, got: %v", err)
 	}
 }
 
@@ -98,7 +100,7 @@ func TestProofConfirmsAndRefutesTheBlame(t *testing.T) {
 		t.Fatalf("after a re-trace: %+v %v", rows[0], err)
 	}
 	line, err := FixProofLine(r.Ctx, r.K.DB.R, fix)
-	if err != nil || !strings.HasPrefix(line, "fix proven: x.TestA fails without the fix; the blame on m2 is confirmed") {
+	if err != nil || !strings.HasPrefix(line, "fix proven: x.TestA fails without the fix") || !strings.Contains(line, "m2 is confirmed") {
 		t.Fatalf("pr line = %q %v", line, err)
 	}
 }
@@ -156,8 +158,8 @@ func TestFixProofInputValidates(t *testing.T) {
 	r2.bug(t, "broken", 2)
 	r2.record(t, traced, FixIntroducerInput{Merge: "m1", PR: 1, Lines: 1, Share: 1, At: r2.K.Now().Add(-time.Hour).UnixMilli()}, "szz")
 	err := r2.svc.RecordFixProof(r2.Ctx, r2.admin, FixProofInput{PR: traced, Machine: "m", Commit: "placed", Outcome: "proven", Tests: []string{"x.T"}, Failed: []string{"x.T"}, Intro: "other", IntroCheck: "confirmed"})
-	if err == nil || !strings.Contains(err.Error(), "doesn't blame") {
-		t.Errorf("a check of an unblamed change: %v", err)
+	if !kernel.IsInvalid(err) || !strings.Contains(err.Error(), "doesn't blame") {
+		t.Errorf("a check of an unblamed change should be invalid, got: %v", err)
 	}
 	r2.prove(t, FixProofInput{PR: traced, Commit: "placed", Outcome: "proven", Tests: []string{"x.T"}, Failed: []string{"x.T"}, Intro: "m1", IntroCheck: "confirmed"})
 	if err := r.svc.RecordFixProof(r.Ctx, r.admin, FixProofInput{PR: fix, Outcome: "no_test"}); err == nil {

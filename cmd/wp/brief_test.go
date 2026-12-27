@@ -284,7 +284,7 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		if !strings.Contains(out, "core/merge.go") {
 			t.Fatalf("expected code section to appear:\n%s", out)
 		}
-		if !strings.Contains(out, "Nitpicks left open on these files:") || !strings.Contains(out, "- AUDIT-1.1 ") {
+		if !strings.Contains(out, "\nNitpicks ") || !strings.Contains(out, "- AUDIT-1.1 ") {
 			t.Fatalf("expected nitpick tail section to render (not be starved):\n%s", out)
 		}
 		if strings.Contains(out, "- AUDIT-1.6 ") {
@@ -305,13 +305,13 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		if got := codeindex.Tokens(out); got > 1500 {
 			t.Fatalf("tokens = %d, want <= 1500\n%s", got, out)
 		}
-		if !strings.Contains(out, "suggested these places to start") {
-			t.Fatalf("expected prep section to render:\n%s", out)
+		if !strings.Contains(out, "Checks merge readiness and required check gates before landing.") {
+			t.Fatalf("expected prep fixture section to render:\n%s", out)
 		}
-		if !strings.Contains(out, "Code: files this points at") || !strings.Contains(out, "core/merge.go") {
+		if !strings.Contains(out, "\nCode: files this points at") || !strings.Contains(out, "core/merge.go") {
 			t.Fatalf("expected code section to appear alongside prep and nitpicks:\n%s", out)
 		}
-		if !strings.Contains(out, "Nitpicks left open on these files:") || !strings.Contains(out, "- AUDIT-1.1 ") {
+		if !strings.Contains(out, "\nNitpicks ") || !strings.Contains(out, "- AUDIT-1.1 ") {
 			t.Fatalf("expected nitpick tail section to appear (not be starved by code):\n%s", out)
 		}
 	})
@@ -353,7 +353,7 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		if !strings.Contains(out, "core/merge.go") {
 			t.Fatalf("expected compact brief to include code section:\n%s", out)
 		}
-		if !strings.Contains(out, "Nitpicks left open on these files:") || !strings.Contains(out, "- AUDIT-1.1 ") {
+		if !strings.Contains(out, "\nNitpicks ") || !strings.Contains(out, "- AUDIT-1.1 ") {
 			t.Fatalf("expected compact brief to include budgeted nitpicks:\n%s", out)
 		}
 		if strings.Contains(out, "- AUDIT-1.6 ") {
@@ -373,7 +373,7 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 			if got := codeindex.Tokens(out); got > budget {
 				t.Fatalf("budget %d overrun: got %d tokens\n%s", budget, got, out)
 			}
-			if strings.Contains(out, "Nitpicks left open on these files:") && !strings.Contains(out, "- AUDIT-1.1 ") {
+			if strings.Contains(out, "\nNitpicks ") && !strings.Contains(out, "- AUDIT-1.1 ") {
 				t.Fatalf("budget %d emitted orphan nitpick header:\n%s", budget, out)
 			}
 		}
@@ -390,7 +390,7 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		if got := codeindex.Tokens(out); got > 300 {
 			t.Fatalf("tokens = %d, want <= 300\n%s", got, out)
 		}
-		if strings.Contains(out, "Nitpicks left open on these files:") {
+		if strings.Contains(out, "\nNitpicks ") {
 			t.Fatalf("expected nitpicks to be skipped cleanly under tight 300 budget:\n%s", out)
 		}
 	})
@@ -429,7 +429,7 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		if hits := nitpickHits.Load(); hits != 0 {
 			t.Fatalf("a question fetched nitpicks %d times, want 0", hits)
 		}
-		if strings.Contains(out, "Nitpicks left open") || strings.Contains(out, "Open bug reports") {
+		if strings.Contains(out, "\nNitpicks ") || strings.Contains(out, "Open bug reports") {
 			t.Fatalf("a question's brief printed a task's tail section:\n%s", out)
 		}
 	})
@@ -475,10 +475,10 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		if noMatchCB == nil || len(noMatchCB.Files) != 0 {
 			t.Fatalf("expected 0 matched files, got %v", noMatchCB)
 		}
-		if !strings.Contains(noMatchOut, "Code: nothing in the index matches this text") {
+		if !strings.Contains(noMatchOut, "Code: nothing") {
 			t.Fatalf("expected no-match notice:\n%s", noMatchOut)
 		}
-		if strings.Contains(noMatchOut, "Code: omitted (budget") {
+		if strings.Contains(noMatchOut, "Code: omitted") {
 			t.Fatalf("unexpected budget-omitted notice when no files matched:\n%s", noMatchOut)
 		}
 
@@ -493,10 +493,10 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		if got := codeindex.Tokens(omittedOut); got > 18 {
 			t.Fatalf("omitted brief tokens = %d, want <= 18\n%s", got, omittedOut)
 		}
-		if !strings.Contains(omittedOut, "Code: omitted (budget; run wp brief --budget N or wp code find)") {
+		if !strings.Contains(omittedOut, "Code: omitted") || !strings.Contains(omittedOut, "wp brief --budget") || !strings.Contains(omittedOut, "wp code find") {
 			t.Fatalf("expected budget-omitted notice:\n%s", omittedOut)
 		}
-		if strings.Contains(omittedOut, "Code: nothing in the index matches this text") {
+		if strings.Contains(omittedOut, "Code: nothing") {
 			t.Fatalf("must not emit no-match notice when files matched:\n%s", omittedOut)
 		}
 	})
@@ -970,7 +970,7 @@ func TestTaskSectionTightBudget(t *testing.T) {
 		if got := codeindex.Tokens(outA); got > budgetLeftLE20 {
 			t.Fatalf("path A overrun: got %d > %d\n%s", got, budgetLeftLE20, outA)
 		}
-		if !strings.Contains(outA, "Comments (latest first, noise skipped):\n  … 3 earlier: wp show WP-9 has every comment\n") {
+		if !strings.Contains(outA, "Comments") || !strings.Contains(outA, "3 earlier") || !strings.Contains(outA, "wp show WP-9") {
 			t.Fatalf("path A expected omitted-comments notice when left <= 20:\n%s", outA)
 		}
 
@@ -982,7 +982,7 @@ func TestTaskSectionTightBudget(t *testing.T) {
 		if got := codeindex.Tokens(outB); got > budgetFirstTooBig {
 			t.Fatalf("path B overrun: got %d > %d\n%s", got, budgetFirstTooBig, outB)
 		}
-		if !strings.Contains(outB, "Comments (latest first, noise skipped):\n  … 3 earlier: wp show WP-9 has every comment\n") {
+		if !strings.Contains(outB, "Comments") || !strings.Contains(outB, "3 earlier") || !strings.Contains(outB, "wp show WP-9") {
 			t.Fatalf("path B expected omitted-comments notice when first comment fails to fit:\n%s", outB)
 		}
 
@@ -992,7 +992,7 @@ func TestTaskSectionTightBudget(t *testing.T) {
 		if got := codeindex.Tokens(outC); got > budgetTooTight {
 			t.Fatalf("path C overrun: got %d > %d\n%s", got, budgetTooTight, outC)
 		}
-		if strings.Contains(outC, "Comments (latest first, noise skipped):") {
+		if strings.Contains(outC, "\nComments ") || strings.HasPrefix(outC, "Comments ") {
 			t.Fatalf("path C must not emit orphan comments header:\n%s", outC)
 		}
 	})
@@ -1006,7 +1006,7 @@ func TestTaskSectionTightBudget(t *testing.T) {
 		if got := codeindex.Tokens(outCap); got > 400 {
 			t.Fatalf("cap overrun: %d > 400", got)
 		}
-		if !strings.Contains(outCap, "… 2 earlier: wp show WP-9 has every comment") {
+		if !strings.Contains(outCap, "2 earlier") || !strings.Contains(outCap, "wp show WP-9") {
 			t.Fatalf("expected 2 earlier notice after briefComments cap:\n%s", outCap)
 		}
 
@@ -1020,7 +1020,7 @@ func TestTaskSectionTightBudget(t *testing.T) {
 		if !strings.Contains(outMid, "comment 6") {
 			t.Fatalf("expected at least first comment on mid-loop exit:\n%s", outMid)
 		}
-		if !strings.Contains(outMid, "… 5 earlier: wp show WP-9 has every comment") {
+		if !strings.Contains(outMid, "5 earlier") || !strings.Contains(outMid, "wp show WP-9") {
 			t.Fatalf("expected earlier notice on mid-loop budget exit:\n%s", outMid)
 		}
 

@@ -1760,12 +1760,32 @@ func (s *Service) stageRequiresDifferentAgent(ctx context.Context, iss *Issue, n
 // launchStageReviewAudit creates and enqueues a real independent code_audits
 // job for the stage (C5, 2465.6, 2465.19, 2465.34, 2465.36, 2525.3, 2525.6, 2525.12).
 func (s *Service) launchStageReviewAudit(ctx context.Context, actor *Actor, p *Project, iss *Issue, cur *StructuredStageRun, round int, planText, authorSummary string, redTestsOK, noCodeChange bool) (*CodeAudit, string, error) {
-	var authorModel string
+	// Resolve the stage author for the audit's author_model snapshot: the
+	// first of the session's model, its agent, and the issue's claimed-by
+	// that names a known model family — so the snapshot isn't empty for
+	// sessionless or agent-only stages, and a family-less harness name
+	// (e.g. "google/antigravity") doesn't shadow a claimed-by that does
+	// name a family (WP-6097.2). When none names a family the snapshot
+	// stays empty, as before.
+	// Unknown is not "any family may review": a session read failure fails
+	// the launch rather than guessing (WP-6066.4; rejection-time live
+	// resolution in auditAuthorFamilies is the backstop for older audits).
+	var sessAgent, sessModel string
 	if cur.SessionID != nil && *cur.SessionID > 0 {
-		err := s.db.R.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&authorModel)
-		// Unknown is not "any family may review": fail rather than guess.
+		err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&sessAgent, &sessModel)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, "", fmt.Errorf("read the author's model: %w", err)
+		}
+	}
+	var claimedBy string
+	if iss != nil {
+		claimedBy = iss.ClaimedBy
+	}
+	authorModel := ""
+	for _, cand := range []string{sessModel, sessAgent, claimedBy} {
+		if modelFamilyOf(cand) != "" {
+			authorModel = strings.TrimSpace(cand)
+			break
 		}
 	}
 	chain, weakest, label := s.stageReviewChain(ctx, cur, round, authorModel)
@@ -2579,20 +2599,23 @@ func (s *Service) archiveStaleFailedBatch(ctx context.Context, projectID, issueI
 	}
 }
 
-func (s *Service) structuredRequiresShipReview(ctx context.Context, issueID int64) bool {
+// structuredRequiresShipReview says the issue's structured workflow fell back
+// to full pre-PR review. A failed read is returned, not taken as "no": callers
+// must not skip the review on it.
+func (s *Service) structuredRequiresShipReview(ctx context.Context, issueID int64) (bool, error) {
 	if s.stages == nil || issueID == 0 {
-		return false
+		return false, nil
 	}
 	runs, err := s.stages.ListStages(ctx, issueID)
-	if err != nil || len(runs) == 0 {
-		return false
+	if err != nil {
+		return false, fmt.Errorf("read structured workflow stages: %w", err)
 	}
 	for _, r := range runs {
 		if r.State == stages.StateFallback {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // stageBlocksTake reports whether an issue's latest structured workflow batch is

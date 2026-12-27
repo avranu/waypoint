@@ -592,6 +592,27 @@ func TestTrustBoundaryP2_BabysitterTokenLeastPrivilegeAndProtectedPaths(t *testi
 		}
 	})
 
+	t.Run("protectedPaths covers .waypoint/pre-push", func(t *testing.T) {
+		globs, _ := babysitProtectPaths(&PullRequest{HeadRef: "feat/ordinary", filesKnown: true})
+		if got := protectedTouched(globs, []string{".waypoint/pre-push"}); len(got) != 1 {
+			t.Errorf("babysitProtectPaths does not protect .waypoint/pre-push (globs=%v)", globs)
+		}
+	})
+
+	t.Run("depUpdateExemptLockfiles exempts nothing on a forge-sync branch", func(t *testing.T) {
+		mirroredDep := &PullRequest{
+			HeadRef:     "forge-sync/pr/42",
+			Title:       "Bump lodash from 4.17.20 to 4.17.21",
+			Author:      "dependabot[bot]",
+			forgeAuthor: "mirror",
+			filesKnown:  true,
+			files:       []string{"package.json", "package-lock.json"},
+		}
+		if exempt := depUpdateExemptLockfiles(mirroredDep); len(exempt) != 0 {
+			t.Errorf("depUpdateExemptLockfiles exempted %v on forge-sync/pr/42", exempt)
+		}
+	})
+
 	t.Run("protectedPaths covers .waypoint, .claude, instruction files, gitleaks, and coderabbit config", func(t *testing.T) {
 		pr := &PullRequest{HeadRef: "feat/ordinary", filesKnown: true}
 		globs, _ := babysitProtectPaths(pr)

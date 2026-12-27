@@ -469,8 +469,12 @@ func (s *Service) resolveIssueID(ctx context.Context, q queryer, ref string) (in
 		for _, c := range cands {
 			var id int64
 			err := q.QueryRowContext(ctx, `SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.key = ? COLLATE NOCASE AND i.number = ?`, c[0], c[1]).Scan(&id)
-			if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
 				err = q.QueryRowContext(ctx, `SELECT issue_id FROM issue_aliases WHERE project_key = ? COLLATE NOCASE AND number = ?`, c[0], c[1]).Scan(&id)
+			}
+			// A read that failed doesn't say the issue is missing.
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return 0, err
 			}
 			if err == nil && !slices.Contains(ids, id) {
 				ids, keys = append(ids, id), append(keys, c[0]+"-"+c[1])
@@ -489,8 +493,12 @@ func (s *Service) resolveIssueID(ctx context.Context, q queryer, ref string) (in
 	}
 	if n, err := strconv.ParseInt(strings.TrimPrefix(ref, "#"), 10, 64); err == nil {
 		var id int64
-		if err := q.QueryRowContext(ctx, `SELECT id FROM issues WHERE id = ?`, n).Scan(&id); err == nil {
+		err := q.QueryRowContext(ctx, `SELECT id FROM issues WHERE id = ?`, n).Scan(&id)
+		if err == nil {
 			return id, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
 		}
 	}
 	return 0, notFound("issue " + ref)
@@ -517,8 +525,14 @@ func (s *Service) issueRole(ctx context.Context, q queryer, actor *Actor, i *Iss
 	if actor == nil || actor.User == nil {
 		return RoleNone, nil
 	}
-	if actor.HidesDrafts() && s.isDraft(ctx, q, i.ID) {
-		return RoleNone, nil
+	if actor.HidesDrafts() {
+		draft, err := s.isDraft(ctx, q, i.ID)
+		if err != nil {
+			return RoleNone, err
+		}
+		if draft {
+			return RoleNone, nil
+		}
 	}
 	if actor.Automation != nil && actor.Automation.ProjectID == i.ProjectID {
 		return RoleEditor, nil
@@ -531,21 +545,19 @@ func (s *Service) issueRole(ctx context.Context, q queryer, actor *Actor, i *Iss
 }
 
 // isDraft reports whether the issue is a draft (WP-42), from the database
-// so callers holding only an id can't get it wrong; a failed lookup counts
-// as one, failing closed.
-func (s *Service) isDraft(ctx context.Context, q queryer, id int64) bool {
+// so callers holding only an id can't get it wrong. Read and cancellation
+// errors are returned so callers never mistake a failed lookup for a hidden
+// or missing issue.
+func (s *Service) isDraft(ctx context.Context, q queryer, id int64) (bool, error) {
 	var d bool
 	err := q.QueryRowContext(ctx, `SELECT draft FROM issues WHERE id = ?`, id).Scan(&d)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false
+		return false, nil
 	}
 	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read is draft", "id", id, "err", err)
-		}
-		return true
+		return false, err
 	}
-	return d
+	return d, nil
 }
 
 // canSee reports whether the actor can open the issue.
@@ -565,7 +577,18 @@ func (s *Service) canSee(ctx context.Context, q queryer, actor *Actor, id, proje
 func (s *Service) hideParents(ctx context.Context, q queryer, actor *Actor, issues []*Issue) {
 	if actor.HidesDrafts() {
 		for _, i := range issues {
-			if i.Parent != nil && s.isDraft(ctx, q, i.Parent.ID) {
+			if i.Parent == nil {
+				continue
+			}
+			draft, err := s.isDraft(ctx, q, i.Parent.ID)
+			if err != nil {
+				if readFault(err) {
+					s.log.WarnContext(ctx, "read is draft", "id", i.Parent.ID, "err", err)
+				}
+				i.Parent, i.ParentID = nil, nil
+				continue
+			}
+			if draft {
 				i.Parent, i.ParentID = nil, nil
 			}
 		}
@@ -1740,6 +1763,9 @@ func (s *Service) applyPatch(ctx context.Context, t *tx, actor *Actor, i *Issue,
 		}
 	}
 	if wrote {
+		if actor.ForgeSync {
+			sets = append(sets, "outside_approved = 0")
+		}
 		if author := authorAgent(ctx, t, actor); author == "" && actor.Automation != nil {
 			sets = append(sets, "reviewed_by = NULL", "reviewed_at = NULL", "human_prompt_id = NULL")
 		} else {
@@ -2389,8 +2415,17 @@ func (s *Service) PublishIssue(ctx context.Context, actor *Actor, ref string) (*
 		}
 		now := s.nowMS()
 		for _, id := range ids {
-			if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
-				return err
+			if i.Outside && id == i.ID {
+				// Approving an outside issue records explicit outside approval
+				// and clears any stale mirror-account agent provenance left
+				// from pre-WP-2705 laundering.
+				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', outside_quarantined = 0, outside_approved = 1, text_agent = '', reporter_agent = '', reviewed_by = NULL, reviewed_at = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
+					return err
+				}
+			} else {
+				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', outside_quarantined = 0, updated_at = ? WHERE id = ?`, now, id); err != nil {
+					return err
+				}
 			}
 			var key string
 			if err := t.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, id).Scan(&key); err != nil {

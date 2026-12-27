@@ -666,6 +666,41 @@ func openHeadTime(bp *beforePR, headSHA string) int64 {
 	return bp.HeadTime
 }
 
+// structuredReviewRequiredKey reports the first task key on this held ship
+// (r.key or bp.Also) whose structured workflow fell back to mandatory full
+// pre-PR review, or "" if none does. A failed read of a key or its stages is
+// returned so the caller fails closed and retries.
+func (s *Service) structuredReviewRequiredKey(ctx context.Context, r *roundRow, bp *beforePR) (string, error) {
+	need, err := s.structuredRequiresShipReview(ctx, r.issueID)
+	if err != nil {
+		return "", err
+	}
+	if need {
+		if k := strings.ToUpper(strings.TrimSpace(r.key)); k != "" {
+			return k, nil
+		}
+		return r.label(), nil
+	}
+	for _, k := range bp.Also {
+		id, err := s.resolveIssueID(ctx, s.db.R, k)
+		if err != nil {
+			// As shipAlso does: a missing or ambiguous key is its to refuse.
+			if !missingOrDenied(err) && !IsInvalid(err) {
+				return "", err
+			}
+			continue
+		}
+		need, err := s.structuredRequiresShipReview(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if need {
+			return strings.ToUpper(strings.TrimSpace(k)), nil
+		}
+	}
+	return "", nil
+}
+
 // shipOpen opens the pull request as the ship's actor, or records that it
 // was opened and stopped, or held. done: nothing more is shipped.
 func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err error) {
@@ -747,7 +782,6 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 			in2.Body = strings.TrimSpace(in2.Body + "\n\n" + note)
 		}
 	} else {
-		in2.Review, in2.Reason = ShipSkip, in.why
 		lead := "without an adversarial review"
 		if ran {
 			lead = "before its adversarial review was settled"
@@ -755,6 +789,22 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		if !given {
 			lead = "without the adversarial review's findings being given to the session"
 		}
+		if !isDirectPerson(actor) {
+			reqKey, rerr := s.structuredReviewRequiredKey(ctx, r, bp)
+			if rerr != nil {
+				return true, rerr
+			}
+			if reqKey != "" {
+				why := fmt.Sprintf(skipReviewRefused, reqKey)
+				body := fmt.Sprintf("Waypoint did not open the pull request for %s %s — %s. %s.", cmp(bp.Branch, r.label()), lead, in.why, why)
+				if err := s.stopShipWith(ctx, r, in, body, "pull request not opened: pre-PR review required", why); err != nil {
+					return true, err
+				}
+				s.cancelEndedRoundNews(ctx, r.id, r)
+				return true, nil
+			}
+		}
+		in2.Review, in2.Reason = ShipSkip, in.why
 		in2.Body = strings.TrimSpace(body + "\n\nWaypoint opened this " + lead + ": " + in.why + ". Because its pre-PR adversarial review didn't complete, it was left unarmed and won't auto-merge." + panel)
 	}
 	again := in
@@ -1442,16 +1492,19 @@ func (s *Service) noAuditRunnerSince(ctx context.Context, userID, created int64)
 // roundHasFinishedAudit reports whether a review round already has a completed
 // reviewer audit so CLI-polled sessions can deliver its findings even if the
 // audit runner subsequently went offline.
+const roundHasFinishedAuditSQL = `SELECT EXISTS (
+	SELECT 1 FROM code_audits
+	WHERE (request_key IN (?, ?, ?) OR (request_key >= ? AND request_key < ?)) AND status = ?
+)`
+
 func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool {
 	if roundID == 0 {
 		return false
 	}
-	num := strconv.FormatInt(roundID, 10)
+	k1, k2, k3 := roundAuditKeys(roundID)
+	famLo, famHi := roundFamilyRange(roundID)
 	var exists bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM code_audits
-		WHERE (request_key IN (?, ?, ?) OR request_key LIKE ?) AND status = ?
-	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditDone).Scan(&exists); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, roundHasFinishedAuditSQL, k1, k2, k3, famLo, famHi, AuditDone).Scan(&exists); err != nil {
 		s.log.WarnContext(ctx, "autopilot: check finished audit for round", "round", roundID, "err", err)
 	}
 	return exists

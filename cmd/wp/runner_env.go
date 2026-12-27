@@ -24,6 +24,7 @@ func init() {
 		NVM_DIR NVM_BIN NODE_PATH NPM_CONFIG_PREFIX COREPACK_HOME COREPACK_ENABLE_AUTO_PIN BUN_INSTALL PNPM_HOME VOLTA_HOME
 		CARGO_HOME RUSTUP_HOME PYENV_ROOT UV_CACHE_DIR PIP_CACHE_DIR JAVA_HOME
 		DO_NOT_TRACK CLAUDE_CONFIG_DIR CODEX_HOME T3CODE_HOME
+		WP_SCOUT_PARENT_SESSION
 		SYSTEMROOT COMSPEC PATHEXT WINDIR USERPROFILE APPDATA LOCALAPPDATA PROGRAMDATA HOMEDRIVE HOMEPATH OS
 		PROCESSOR_ARCHITECTURE NUMBER_OF_PROCESSORS`) {
 		jobEnvVars[k] = true
@@ -79,7 +80,8 @@ func jobEnv(base []string, extra map[string]string, keepKeys bool) []string {
 	var out []string
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
-		if jobEnvKeeps(k, keepKeys) {
+		_, replaced := extra[k] // the job's own value wins, so no name is set twice
+		if jobEnvKeeps(k, keepKeys) && (!replaced || strings.EqualFold(k, updateOptOutVar)) {
 			out = append(out, kv)
 		}
 	}

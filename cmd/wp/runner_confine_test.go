@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func TestClaudeReadIsConfinedToTheCheckout(t *testing.T) {
@@ -190,7 +192,7 @@ func TestCursorReadRulesRefuseANameWithAStar(t *testing.T) {
 
 func TestConfinedJobsRefuseCLIsThatCannotBeConfined(t *testing.T) {
 	p := &runnerProc{ocFormatKnown: true}
-	for _, cli := range []string{"codex", "cursor"} {
+	for _, cli := range []string{"codex", "cursor", "antigravity"} {
 		_, err := p.buildDriver(context.Background(), agentJob{CLI: cli, ReadOnly: true, Permission: "read", Confine: true}, "/bin/x", t.TempDir())
 		if err == nil || !strings.Contains(err.Error(), "can't be confined") {
 			t.Errorf("%s: %v", cli, err)
@@ -202,6 +204,85 @@ func TestConfinedJobsRefuseCLIsThatCannotBeConfined(t *testing.T) {
 	for _, cli := range []string{"claude", "opencode"} {
 		if _, err := p.buildDriver(context.Background(), agentJob{CLI: cli, ReadOnly: true, Permission: "read", Confine: true}, "/bin/x", t.TempDir()); err != nil {
 			t.Errorf("%s was refused: %v", cli, err)
+		}
+	}
+}
+
+// TestJobReviewConfinementMatchesBuildDriver proves server JobReview validation
+// (EnqueueRunnerJob / RunnerPoll) and runner driver confinement (buildDriver)
+// agree for every supported CLI so an unconfined CLI can never be queued for a
+// confined JobReview and fail immediately at buildDriver (WP-2865).
+func TestJobReviewConfinementMatchesBuildDriver(t *testing.T) {
+	s := newSessionEnv(t)
+	ctx := context.Background()
+	allCLIs := []string{"claude", "opencode", "codex", "cursor", "antigravity"}
+	var regCLIs []core.RunnerCLI
+	for _, c := range allCLIs {
+		regCLIs = append(regCLIs, core.RunnerCLI{Name: c})
+	}
+	r, err := s.svc.RegisterRunner(ctx, s.me, core.RunnerRegistration{
+		Name:     "all-clis-box",
+		Version:  "test",
+		CLIs:     regCLIs,
+		Features: []string{core.FeatureConfine},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := &runnerProc{ocFormatKnown: true}
+	work := t.TempDir()
+	zero := 0.0
+	for _, cli := range allCLIs {
+		raw, err := json.Marshal(core.AgentJob{
+			CLI:        cli,
+			Prompt:     "verify review coverage",
+			Repo:       "https://git.example.com/me/app.git",
+			ReadOnly:   true,
+			Permission: core.AgentRead,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, enqErr := s.svc.EnqueueRunnerJob(ctx, core.SystemActor(), core.RunnerJobInput{
+			Kind:    core.JobReview,
+			OwnerID: s.me.User.ID,
+			Source:  "periodic_review_verify",
+			Timeout: 300,
+			Input:   raw,
+		})
+		_, drvErr := p.buildDriver(ctx, agentJob{
+			CLI:        cli,
+			Prompt:     "verify review coverage",
+			ReadOnly:   true,
+			Permission: core.AgentRead,
+			Confine:    true,
+		}, "/bin/"+cli, work)
+
+		enqOK := enqErr == nil
+		drvOK := drvErr == nil
+		if enqOK != drvOK {
+			t.Errorf("CLI %q mismatch: EnqueueRunnerJob(JobReview) err=%v, buildDriver(Confine=true) err=%v", cli, enqErr, drvErr)
+		}
+		if enqOK {
+			// Verify the claimed job input builds cleanly in buildDriver too.
+			w, pollErr := s.svc.RunnerPoll(ctx, s.me, core.RunnerPoll{Runner: r.ID, Wait: &zero})
+			if pollErr != nil || w.Job == nil {
+				t.Fatalf("CLI %q: expected runner to claim JobReview, got work=%+v err=%v", cli, w, pollErr)
+			}
+			var claimed agentJob
+			if err := json.Unmarshal(w.Job.Input, &claimed); err != nil {
+				t.Fatalf("CLI %q: unmarshal claimed input: %v", cli, err)
+			}
+			if !claimed.Confine {
+				t.Errorf("CLI %q: claimed JobReview should have Confine=true", cli)
+			}
+			if _, err := p.buildDriver(ctx, claimed, "/bin/"+cli, work); err != nil {
+				t.Errorf("CLI %q: claimed JobReview rejected by buildDriver: %v", cli, err)
+			}
+			if _, err := s.svc.FinishRunnerJob(ctx, s.me, w.Job.ID, core.RunnerFinish{State: "done"}); err != nil {
+				t.Fatalf("CLI %q: finish job: %v", cli, err)
+			}
 		}
 	}
 }

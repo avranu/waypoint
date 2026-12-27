@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 // DefaultAutopilotModel is who picks up autopilot's own sessions when the
@@ -173,8 +175,9 @@ func quotaPoolForT3(provider, model string) string {
 	case "claudeAgent":
 		return QuotaPoolClaude
 	case "antigravity":
-		low := strings.ToLower(model)
-		if strings.HasPrefix(low, "claude-") || strings.HasPrefix(low, "gpt-") {
+		low := strings.ToLower(strings.TrimSpace(model))
+		if strings.HasPrefix(low, "claude-") || strings.HasPrefix(low, "gpt-") ||
+			low == "opus" || low == "sonnet" || low == "haiku" || low == "fable" || low == "mythos" {
 			return QuotaPoolAntigravity3P
 		}
 		return QuotaPoolAntigravityGemini
@@ -209,6 +212,10 @@ func (l *AutopilotLimits) normalizeAutopilotModel() {
 
 // AutopilotModelOptions returns the models a person can pick for autopilot tasks,
 // annotated with whether any of their runners can currently launch each one.
+// Live T3 models reported by the user's runners take precedence over the static
+// fallback list, and floating family aliases (e.g. t3/claudeAgent/opus) are
+// synthesized per provider so new model releases work the same day with no
+// code change or settings rewrite (WP-2677).
 func (s *Service) AutopilotModelOptions(ctx context.Context, a *Actor) (*AutopilotModelOptions, error) {
 	if err := a.Need(PermAgentsRead); err != nil {
 		return nil, err
@@ -233,21 +240,158 @@ func (s *Service) AutopilotModelOptions(ctx context.Context, a *Actor) (*Autopil
 		}
 		return false
 	}
+	var ownerRunnerIDs []int64
+	onlineRunner := map[int64]bool{}
+	for _, r := range runners {
+		if r.Owner.ID != a.ID() {
+			continue
+		}
+		ownerRunnerIDs = append(ownerRunnerIDs, r.ID)
+		if r.Online && slices.Contains(r.Features, FeatureAutopilotT3) {
+			onlineRunner[r.ID] = true
+		}
+	}
+	rawT3, err := s.discoveredModelsForRunners(ctx, "t3", ownerRunnerIDs)
+	if err != nil {
+		return nil, err
+	}
 	out := &AutopilotModelOptions{
 		DefaultModel: DefaultAutopilotModel,
-		T3:           make([]AutopilotModelOption, 0, len(curatedT3AutopilotModels)),
+		T3:           make([]AutopilotModelOption, 0, len(curatedT3AutopilotModels)+len(rawT3)),
 		Tmux:         make([]AutopilotModelOption, 0, len(curatedTmuxAutopilotModels)),
 	}
-	for _, m := range curatedT3AutopilotModels {
-		spec, _ := ParseAutopilotModel(m.value)
-		out.T3 = append(out.T3, AutopilotModelOption{
-			Value:     m.value,
-			Label:     m.label,
-			Note:      m.note,
-			Surface:   "t3",
-			QuotaPool: spec.QuotaPool,
-			Available: hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
-		})
+	if len(rawT3) > 0 {
+		// Track which (provider, model_id) pairs are backed by an online T3 runner.
+		type pmKey struct{ prov, id string }
+		onlineModel := map[pmKey]bool{}
+		for _, dm := range rawT3 {
+			if onlineRunner[dm.RunnerID] {
+				onlineModel[pmKey{dm.Provider, dm.ModelID}] = true
+			}
+		}
+		dedup := dedupeDiscoveredModels(rawT3)
+		slices.SortFunc(dedup, compareDiscoveredModel)
+		// Offer floating "latest" aliases for versioned Claude families per
+		// provider (e.g. t3/claudeAgent/opus -> latest Claude Opus on claudeAgent)
+		// before the concrete slugs so users can track new releases automatically.
+		seenVal := map[string]bool{}
+		type pfKey struct{ prov, fam string }
+		latestByFam := map[pfKey]DiscoveredModel{}
+		for _, dm := range dedup {
+			parsed := strength.Parse(dm.ModelID, "")
+			if !parsed.Known() || parsed.Major <= 0 || strength.IsVariant(dm.ModelID) {
+				continue
+			}
+			switch parsed.Family {
+			case "opus", "sonnet", "haiku", "fable":
+				k := pfKey{dm.Provider, parsed.Family}
+				cur, ok := latestByFam[k]
+				curP := strength.Parse(cur.ModelID, "")
+				if !ok || (parsed.Major*100+parsed.Minor) > (curP.Major*100+curP.Minor) {
+					latestByFam[k] = dm
+				}
+			}
+		}
+		for _, prov := range []string{"claudeAgent", "antigravity"} {
+			for _, fam := range []string{"opus", "sonnet", "fable", "haiku"} {
+				dm, ok := latestByFam[pfKey{prov, fam}]
+				if !ok {
+					continue
+				}
+				val := "t3/" + prov + "/" + fam
+				spec, err := ParseAutopilotModel(val)
+				if err != nil {
+					continue
+				}
+				seenVal[val] = true
+				lbl := fmt.Sprintf("Claude %s (latest → %s)", upperFirst(fam), dm.ModelID)
+				if prov == "antigravity" {
+					lbl = fmt.Sprintf("Claude %s (Antigravity, latest → %s)", upperFirst(fam), dm.ModelID)
+				}
+				out.T3 = append(out.T3, AutopilotModelOption{
+					Value:     val,
+					Label:     lbl,
+					Note:      t3AutopilotNote(prov, spec.QuotaPool),
+					Surface:   "t3",
+					QuotaPool: spec.QuotaPool,
+					Available: onlineModel[pmKey{prov, dm.ModelID}] && hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
+				})
+			}
+		}
+		for _, dm := range dedup {
+			val := "t3/" + dm.Provider + "/" + dm.ModelID
+			if seenVal[val] {
+				continue
+			}
+			spec, err := ParseAutopilotModel(val)
+			if err != nil {
+				continue
+			}
+			seenVal[val] = true
+			label := dm.Label
+			if label == "" {
+				label = dm.ModelID
+			}
+			if dm.Provider == "antigravity" && strings.HasPrefix(strings.ToLower(dm.ModelID), "claude-") && !strings.Contains(strings.ToLower(label), "antigravity") {
+				label += " (Antigravity)"
+			}
+			out.T3 = append(out.T3, AutopilotModelOption{
+				Value:     val,
+				Label:     label,
+				Note:      t3AutopilotNote(dm.Provider, spec.QuotaPool),
+				Surface:   "t3",
+				QuotaPool: spec.QuotaPool,
+				Available: onlineModel[pmKey{dm.Provider, dm.ModelID}] && hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
+			})
+		}
+		// Keep curated choices (including DefaultAutopilotModel) that a partial
+		// or stale T3 manifest did not repeat (Audit #5691.1).
+		for _, m := range curatedT3AutopilotModels {
+			if seenVal[m.value] {
+				continue
+			}
+			spec, _ := ParseAutopilotModel(m.value)
+			seenVal[m.value] = true
+			out.T3 = append(out.T3, AutopilotModelOption{
+				Value:     m.value,
+				Label:     m.label,
+				Note:      m.note,
+				Surface:   "t3",
+				QuotaPool: spec.QuotaPool,
+				Available: hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
+			})
+		}
+	} else {
+		// Fallback before any runner has reported its live T3 manifest:
+		// include floating Claude latest aliases alongside the curated list.
+		for _, fam := range []string{"opus", "sonnet"} {
+			val := "t3/claudeAgent/" + fam
+			spec, _ := ParseAutopilotModel(val)
+			resolved := s.CurrentModelAlias(ctx, fam)
+			lbl := fmt.Sprintf("Claude %s (latest)", upperFirst(fam))
+			if resolved != "" {
+				lbl = fmt.Sprintf("Claude %s (latest → %s)", upperFirst(fam), resolved)
+			}
+			out.T3 = append(out.T3, AutopilotModelOption{
+				Value:     val,
+				Label:     lbl,
+				Note:      "Claude Code quota",
+				Surface:   "t3",
+				QuotaPool: spec.QuotaPool,
+				Available: hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
+			})
+		}
+		for _, m := range curatedT3AutopilotModels {
+			spec, _ := ParseAutopilotModel(m.value)
+			out.T3 = append(out.T3, AutopilotModelOption{
+				Value:     m.value,
+				Label:     m.label,
+				Note:      m.note,
+				Surface:   "t3",
+				QuotaPool: spec.QuotaPool,
+				Available: hasFeatureCLI(FeatureAutopilotT3, spec.CLI),
+			})
+		}
 	}
 	tmuxOK := hasFeatureCLI(FeatureAutopilotStart, "claude")
 	for _, m := range curatedTmuxAutopilotModels {
@@ -261,4 +405,24 @@ func (s *Service) AutopilotModelOptions(ctx context.Context, a *Actor) (*Autopil
 		})
 	}
 	return out, nil
+}
+
+func t3AutopilotNote(provider, pool string) string {
+	switch provider {
+	case "claudeAgent":
+		return "Claude Code quota"
+	case "antigravity":
+		if pool == QuotaPoolAntigravity3P {
+			return "Antigravity · Claude & GPT quota"
+		}
+		return "Antigravity · Gemini quota"
+	case "codex":
+		return "Codex quota"
+	case "opencode":
+		return "OpenCode"
+	case "cursor":
+		return "Cursor quota"
+	default:
+		return provider
+	}
 }

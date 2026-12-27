@@ -52,8 +52,8 @@ var verifySchema = map[string]any{
 
 // verifyOutcome counts what checking earlier findings found.
 type verifyOutcome struct {
-	checked, fixed, present, unclear int
-	log                              []ModelAttempt
+	checked, fixed, present, unclear, skipped int
+	log                                       []ModelAttempt
 }
 
 func (v verifyOutcome) summary() string {
@@ -193,6 +193,10 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 	}
 	if len(verdicts) == 0 && len(unchanged) == 0 {
 		return out
+	}
+	out.skipped = len(unchanged)
+	if out.skipped > 0 {
+		s.log.DebugContext(ctx, "fix_check skipped unchanged files", "run", r.ID, "head", short(head), "skipped", out.skipped)
 	}
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		for _, id := range unchanged {

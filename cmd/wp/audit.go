@@ -55,13 +55,20 @@ or low finding off to that open issue (critical/high cannot be deferred); fixed
 
 An agent rejecting a finding of a pull request it isn't working on (outside its
 own review round) also gives --evidence TEXT (file:line or command output, up to
-` + strconv.Itoa(core.MaxRejectionEvidence) + ` characters). A known model at least as strong as the finder (or a trusted
-tier 2+ model for unranked free/bar-bounded gateway finders, tier 3+ flagship for
-other recorded unranked finders, or fable/mythos for unrecorded finders) may
-reject directly; otherwise Waypoint verifies the rejection independently via a
-trusted model from a separate model family (tier 3+ for unrecorded finders) with
-read-only repo access. Never ask a person to run wp audit mark rejected on an
-agent's behalf. People are held to neither.`,
+` + strconv.Itoa(core.MaxRejectionEvidence) + ` characters). Waypoint verifies such agent rejections
+with an independent cross-family model (a trusted model from a separate model
+family, with read-only repo access) whenever a verifier can run, and a
+verifier's disagreement refuses the rejection regardless of the rejecting
+model's strength — routing the same claim through a stronger agent doesn't
+change the outcome. The strength rule applies only when no eligible verifier
+is configured (or this session's model family is unknown) — a known model at
+least as strong as the finder (or a trusted tier 2+ model for unranked
+free/bar-bounded gateway finders, tier 3+ flagship for other recorded unranked
+finders, or fable/mythos for unrecorded finders). When a verifier runs but
+cannot complete — repository access unavailable, verifier unreachable or
+ineligible — the rejection is refused until a retry can verify it. Never ask
+a person to run wp audit mark rejected on an agent's behalf. People are held
+to neither.`,
 			examples: []string{"wp audit mark 12.1 12.3 confirmed", "wp audit mark 12.4 confirmed --issue WP-401", "wp audit mark 12.1 fixed -m \"checked in abc1234\"", `wp audit mark 12.2 rejected -m "the caller holds the lock" --evidence "internal/x.go:40 takes the lock before the call"`}, run: auditMark},
 		{name: "report", args: "[KEY] -f FILE | --none -m SUMMARY", summary: "record what the adversarial review you ran yourself found, as your task's review round",
 			about: `For an agent session whose review round was its own to run (wp ship
@@ -453,6 +460,9 @@ func (a *auditView) unansweredPanel() string {
 			path, line := l.Path, l.Line
 			if l.ReadPath != "" {
 				path, line = l.ReadPath, l.ReadLine
+				if line == 0 && path == l.Path {
+					line = l.Line
+				}
 			}
 			where := path
 			if path != "" && line > 0 {
@@ -502,14 +512,21 @@ func indentRest(text, pad string) string {
 	return strings.ReplaceAll(strings.TrimSpace(text), "\n", "\n"+pad)
 }
 
-// asked is what asking for one tells the agent: when it hears back.
+// asked is what asking for one tells the agent: when it hears back, and how
+// to list audits or cancel this one (WP-1364).
 func (a *auditView) asked(blocking bool) string {
 	chain := strings.Join(a.Models, ", then ")
 	when := "carry on; you'll hear when it ends, even if it finds nothing."
 	if blocking {
 		when = "when it ends you'll be told, within five minutes if one of your pull requests is still being watched (if your session is still running), even if it finds nothing."
 	}
-	return fmt.Sprintf("Audit #%d of %s asked of %s; %s\n%s", a.ID, a.what(), chain, when, a.URL)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Audit #%d of %s asked of %s; %s\n", a.ID, a.what(), chain, when)
+	fmt.Fprintf(&b, "  List audits: wp audit ls · cancel this one: wp audit cancel %d", a.ID)
+	if a.URL != "" {
+		fmt.Fprintf(&b, "\n%s", a.URL)
+	}
+	return b.String()
 }
 
 func auditRun(target string) func(c *cli, args []string) error {
