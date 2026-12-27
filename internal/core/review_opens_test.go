@@ -37,9 +37,7 @@ import (
 // and its invalidation generation (rebuilt from runner_jobs on demand; the
 // generation is compared only with itself), that the goals were counted
 // (they are counted again), the goal judge timer's generation (compared
-// only with itself), the audit-landing duration cache and its invalidation
-// generation (read from the database; generation compared only with itself),
-// the audit and branch locks (made on first use), and
+// only with itself), the audit and branch locks (made on first use), and
 // the job ledger's counts of log records (read by job health, not by a
 // round). TestLoopSnapshotEnvMatchesABuild names each of those fields and
 // fails when a build and a started env differ in any other field of the
