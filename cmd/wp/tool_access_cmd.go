@@ -180,7 +180,7 @@ func cmdToolAccessSet(c *cli, args []string) error {
 		return c.usage("name a tool, a model and a level")
 	}
 	tool, model, value := strings.ToLower(pos[0]), strings.Join(pos[1:len(pos)-1], " "), strings.ToLower(pos[len(pos)-1])
-	if model == "autopilot" {
+	if strings.EqualFold(model, "autopilot") {
 		if value != "on" && value != "off" {
 			return c.usage("autopilot is on or off")
 		}

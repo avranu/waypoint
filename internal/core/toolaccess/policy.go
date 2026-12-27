@@ -219,12 +219,38 @@ func commandMatches(command, name string, args []string) bool {
 		return false
 	}
 	words = words[1:]
-	for _, a := range args {
-		if len(words) > 0 && a == words[0] {
-			words = words[1:]
-		}
+	if len(words) == 0 {
+		return true
 	}
-	return len(words) == 0
+	// Match remaining words as the leading subcommand sequence, skipping leading
+	// flags (and at most one option value before the first subcommand, e.g.
+	// `aws --profile x s3`), without letting a later option value or unrelated
+	// subcommand match (`aws ec2 describe-instances --query s3` != `aws s3`).
+	maybeVal := false
+	matched := 0
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			maybeVal = !strings.Contains(a, "=")
+			continue
+		}
+		if a == words[matched] {
+			matched++
+			maybeVal = false
+			if matched == len(words) {
+				return true
+			}
+			continue
+		}
+		if matched == 0 && maybeVal {
+			maybeVal = false
+			continue
+		}
+		return false
+	}
+	return false
 }
 
 // Decision is whether a model may use a tool, and which setting said so.

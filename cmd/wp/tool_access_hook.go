@@ -148,19 +148,16 @@ func (c *cli) writeToolPolicyFile(p toolaccess.Policy, standIn *time.Time) error
 	}
 	dst := filepath.Join(c.dir, toolAccessFile)
 	next := toolPolicyCopy{Sum: toolPolicySum(raw), Policy: raw, StandIn: standIn}
-	if b, err := os.ReadFile(dst); err == nil && standIn == nil {
+	if b, err := os.ReadFile(dst); err == nil && standIn == nil { // #nosec G304 -- our own config directory
 		var cur toolPolicyCopy
 		if json.Unmarshal(b, &cur) == nil && cur.StandIn == nil && cur.Sum == next.Sum && toolPolicySum(cur.Policy) == next.Sum {
 			return nil
 		}
 	}
 	if err := writeJSON(dst, next); err != nil {
-		// When writing an authoritative server policy fails (e.g. ENOSPC),
-		// remove any stale copy so the next hook call re-fetches instead of
-		// silently keeping an older, looser policy in force.
-		if standIn == nil {
-			_ = os.Remove(dst)
-		}
+		// Leave any existing atomic policy copy intact on write failure so a
+		// transient disk error (e.g. ENOSPC) followed by an unreachable server
+		// never deletes the person's tightened rules and reopens built-in defaults.
 		if c.err != nil {
 			_, _ = fmt.Fprintf(c.err, "wp: couldn't save %s: %v\n", toolAccessFile, err)
 		}
@@ -430,14 +427,74 @@ func (g *guard) withoutProse(text string) string {
 	return text
 }
 
+type hookConfigPair struct {
+	dir  string
+	file string
+}
+
+func hookConfigPartPairs(hookFiles []string) []hookConfigPair {
+	var pairs []hookConfigPair
+	add := func(dir, file string) {
+		if dir == "" || dir == "." || dir == "/" || file == "" {
+			return
+		}
+		p := hookConfigPair{dir: dir, file: file}
+		if !slices.Contains(pairs, p) {
+			pairs = append(pairs, p)
+		}
+	}
+	for _, suf := range hookConfigSuffixes {
+		parts := strings.Split(strings.TrimPrefix(suf, "/"), "/")
+		if len(parts) >= 2 {
+			add(parts[0], parts[len(parts)-1])
+		}
+	}
+	for _, hf := range hookFiles {
+		hfSlash := filepath.ToSlash(hf)
+		file := path.Base(hfSlash)
+		parent := path.Base(path.Dir(hfSlash))
+		if parent == "plugins" || parent == "config" {
+			grand := path.Base(path.Dir(path.Dir(hfSlash)))
+			add(grand, file)
+		} else {
+			add(parent, file)
+		}
+	}
+	return pairs
+}
+
 // findCrudePolicyToken scans path-like tokens (with ~, $, braces, globs intact)
 // both before and after splitting ":-" defaults so ${WAYPOINT_CONFIG_DIR:-/tmp}/...,
-// ${X:-~/.claude/settings.json}, and embedded script paths match namesCrudePolicy.
+// ${X:-~/.claude/settings.json}, embedded script paths, and paths constructed
+// from parts (e.g. Path.home()/".claude"/"settings.json" or os.path.join)
+// match namesCrudePolicy without falsely refusing unrelated ".vscode/settings.json"
+// or bare ".claude" listings.
 func (g *guard) findCrudePolicyToken(text string, shell bool) string {
-	for _, src := range []string{text, strings.ReplaceAll(text, ":-", " ")} {
+	var segs []string
+	for idx, src := range []string{text, strings.ReplaceAll(text, ":-", " ")} {
 		for _, raw := range reCrudePath.FindAllString(src, -1) {
-			if tok := cleanCrudePath(raw); tok != "" && g.namesCrudePolicy(tok, shell) {
+			tok := cleanCrudePath(raw)
+			if tok == "" {
+				continue
+			}
+			if g.namesCrudePolicy(tok, shell) {
 				return tok
+			}
+			if idx == 0 {
+				for _, seg := range strings.Split(strings.TrimRight(filepath.ToSlash(tok), "/"), "/") {
+					if seg != "" && !slices.Contains(segs, seg) {
+						segs = append(segs, seg)
+					}
+				}
+			}
+		}
+	}
+	if g.access != nil && len(segs) > 1 {
+		for _, pair := range hookConfigPartPairs(harnessHookConfigFiles()) {
+			hasDir := slices.ContainsFunc(segs, func(s string) bool { return matchPolicyBase(s, pair.dir) })
+			hasFile := slices.ContainsFunc(segs, func(s string) bool { return matchPolicyBase(s, pair.file) })
+			if hasDir && hasFile {
+				return pair.dir + "/" + pair.file
 			}
 		}
 	}
@@ -503,11 +560,31 @@ const maxCarried = 400
 func (g *guard) carried(k carrier, args []string, depth int) *guardHit {
 	open := g.open
 	if k.sub != "" {
-		i := slices.IndexFunc(args, func(a string) bool { return !strings.HasPrefix(a, "-") })
-		if i < 0 || !slices.Contains(strings.Fields(k.sub), args[i]) {
+		subs := strings.Fields(k.sub)
+		subIdx := -1
+		maybeVal := false
+		for i, a := range args {
+			if a == "--" {
+				break
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				maybeVal = !strings.Contains(a, "=")
+				continue
+			}
+			if slices.Contains(subs, a) {
+				subIdx = i
+				break
+			}
+			if maybeVal || k.all {
+				maybeVal = false
+				continue
+			}
+			break
+		}
+		if subIdx < 0 {
 			return nil
 		}
-		args, open = args[i+1:], sliceOpen(open, i+1)
+		args, open = args[subIdx+1:], sliceOpen(open, subIdx+1)
 	}
 	skip := k.skip
 	maybeValue := false // the word before is an option that may take this one

@@ -196,4 +196,34 @@ try { await before(); console.log("ran") } catch (e) { console.log("refused: " +
 			}
 		}
 	}
+
+	// c12512: OpenCode 1 plugin refreshes LRU order so an active session
+	// survives 500+ newer sessions without losing its model.
+	const lruDriver = `
+const p = (await import(process.argv[2])).default
+const h = await p.server({ client: { mcp: { status: async () => ({ data: {} }) } }, directory: "/w" })
+await h["chat.params"]({ sessionID: "active", agent: "build", model: { id: "m-active" }, message: { model: { variant: "high" } } }, { options: {} })
+for (let i = 0; i < 300; i++) {
+  await h["chat.params"]({ sessionID: "old-" + i, agent: "build", model: { id: "m-other" }, message: {} }, { options: {} })
+}
+// Refresh active session before exceeding 500 total sessions.
+await h["chat.params"]({ sessionID: "active", agent: "build", model: { id: "m-active" }, message: { model: { variant: "high" } } }, { options: {} })
+for (let i = 0; i < 300; i++) {
+  await h["chat.params"]({ sessionID: "new-" + i, agent: "build", model: { id: "m-other" }, message: {} }, { options: {} })
+}
+await h["tool.execute.before"]({ sessionID: "active", callID: "c2", tool: "bash" }, { args: { command: "ls" } })
+console.log("ok")
+`
+	lruPath := filepath.Join(dir, "lru.mjs")
+	if err := os.WriteFile(lruPath, []byte(lruDriver), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(plugin)
+	installAt(t, ByName("opencode"), plugin, InstallOpts{Exe: allow})
+	if out, err := exec.Command(node, lruPath, plugin).CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "ok" { // #nosec G204 -- the test's own files
+		t.Fatalf("v1 lru: %v: %s", err, out)
+	}
+	if ev, err := ByName("opencode").Decode([]byte(readText(t, saw))); err != nil || ev.Model != "m-active" || string(ev.EffortRaw) != `{"level":"high"}` {
+		t.Errorf("v1 lru evicted active session: %+v (%v)", ev, err)
+	}
 }

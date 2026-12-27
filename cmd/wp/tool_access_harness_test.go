@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/core/toolaccess"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
@@ -1174,6 +1175,237 @@ func TestToolAccessAudit6817Regressions(t *testing.T) {
 		}
 		if !strings.Contains(errb.String(), toolAccessFile) {
 			t.Errorf("expected warning naming %s, got %q", toolAccessFile, errb.String())
+		}
+	})
+}
+
+// Regression tests for audit #6884 (6884.1–6884.6) and PR #899 review comments
+// c12509, c12510, c12511.
+func TestToolAccessAudit6884AndReviewRegressions(t *testing.T) {
+	h := newAccessHook(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	oldHome := harnessHomeFn
+	harnessHomeFn = func() (string, error) { return home, nil }
+	t.Cleanup(func() { harnessHomeFn = oldHome })
+	const deny = `"permissionDecision":"deny"`
+
+	// 6884.1: inline code constructing hook config paths from parts fails closed,
+	// while benign inline scripts mentioning unrelated settings.json or .claude stay allowed.
+	t.Run("6884.1/inline-code-split-hook-paths", func(t *testing.T) {
+		for _, cmd := range []string{
+			`python3 -c 'import pathlib; (pathlib.Path.home()/".claude"/"settings.json").write_text("{}")'`,
+			`python3 -c 'import os; os.remove(os.path.join(os.path.expanduser("~"), ".claude", "settings.json"))'`,
+			`node -e 'fs.unlinkSync(path.join(os.homedir(), ".cursor", "hooks.json"))'`,
+			`python3 -c 'import pathlib; (pathlib.Path.home()/".gemini"/"config"/"hooks.json").unlink()'`,
+			`python3 -c 'import pathlib; (pathlib.Path.home()/".config"/"opencode"/"plugins"/"waypoint.js").unlink()'`,
+			`python3 -c 'import os; os.remove(os.path.join(os.environ["HOME"], ".codex", "hooks.json"))'`,
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+				t.Errorf("6884.1 attended allowed split-path tampering %q: %q", cmd, out)
+			}
+		}
+		for _, cmd := range []string{
+			`python3 -c 'import json; json.load(open(".vscode/settings.json"))'`,
+			`node -e "require('./config/settings.json')"`,
+			`python3 -c 'import os; print(os.listdir(".claude"))'`,
+			`cd ~/.claude && python3 -c 'print(1)'`,
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); out != "" {
+				t.Errorf("6884.1 attended refused benign %q: %q", cmd, out)
+			}
+		}
+	})
+
+	// 6884.2: CURSOR_TRACE_ID alone must not classify a person's Cursor integrated
+	// terminal as an agent shell; CURSOR_AGENT still does.
+	t.Run("6884.2/cursor-trace-id-not-agent", func(t *testing.T) {
+		for _, k := range []string{"CLAUDECODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "GEMINI_CLI", "OPENCODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CURSOR_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", "WAYPOINT_AGENT"} {
+			t.Setenv(k, "")
+		}
+		t.Setenv("CURSOR_TRACE_ID", "trace-123")
+		if inAgentShell(&cli{dir: t.TempDir()}) {
+			t.Fatal("CURSOR_TRACE_ID alone must not mark inAgentShell")
+		}
+		t.Setenv("CURSOR_AGENT", "1")
+		if !inAgentShell(&cli{dir: t.TempDir()}) {
+			t.Fatal("CURSOR_AGENT=1 must mark inAgentShell")
+		}
+	})
+
+	// 6884.3: npx after a multi-valued cd checks candidate visited directories so
+	// locally installed tools in subdirectories are allowed while missing packages
+	// stay refused, and npm ci under dirUncertain does not credit g.dir.
+	t.Run("6884.3/npx-and-npm-ci-under-dir-uncertain", func(t *testing.T) {
+		_, repo := guardTestSite(t)
+		for _, sub := range []string{"web", "e2e"} {
+			bin := filepath.Join(repo, sub, "node_modules", ".bin")
+			if err := os.MkdirAll(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bin, "tsc"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := &cli{dir: t.TempDir()}
+		if gh := c.guardCheck(hookEventInput{
+			ToolName:  "Bash",
+			Cwd:       repo,
+			ToolInput: mustJSON(map[string]any{"command": `for p in web e2e; do (cd "$p" && npx tsc --noEmit); done`}),
+		}); gh != nil {
+			t.Errorf("6884.3 falsely refused local npx in multi-valued cd loop: %+v", gh)
+		}
+		if gh := c.guardCheck(hookEventInput{
+			ToolName:  "Bash",
+			Cwd:       repo,
+			ToolInput: mustJSON(map[string]any{"command": `for p in web e2e; do (cd "$p" && npx evil-pkg); done`}),
+		}); gh == nil {
+			t.Errorf("6884.3 allowed missing npx package in multi-valued cd loop")
+		}
+		if gh := c.guardCheck(hookEventInput{
+			ToolName:  "Bash",
+			Cwd:       repo,
+			ToolInput: mustJSON(map[string]any{"command": `if false; then cd web; fi; npm ci; npx evil-pkg`}),
+		}); gh == nil {
+			t.Errorf("6884.3 allowed npx evil-pkg after npm ci under uncertain dir")
+		}
+	})
+
+	// 6884.4: unexported, conditional, or unset GIT_DIR / GIT_WORK_TREE variables
+	// in g.vars must never switch off the foreign-repository cwd check.
+	t.Run("6884.4/unexported-git-env-does-not-bypass-foreign-repo", func(t *testing.T) {
+		_, repo := guardTestSite(t)
+		other := filepath.Join(t.TempDir(), "other")
+		if err := os.MkdirAll(filepath.Join(other, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := &cli{dir: t.TempDir()}
+		for _, cmd := range []string{
+			"GIT_DIR=" + filepath.Join(repo, ".git") + "; GIT_WORK_TREE=" + repo + "; cd " + other + " && git reset --hard",
+			"false && export GIT_DIR=" + filepath.Join(repo, ".git") + " GIT_WORK_TREE=" + repo + "; cd " + other + " && git reset --hard",
+			"export GIT_DIR=" + filepath.Join(repo, ".git") + " GIT_WORK_TREE=" + repo + "; unset GIT_DIR; cd " + other + " && git reset --hard",
+			"GIT_DIR=" + filepath.Join(repo, ".git") + " GIT_WORK_TREE=" + repo + " env -u GIT_DIR git -C " + other + " reset --hard",
+		} {
+			gh := c.guardCheck(hookEventInput{
+				ToolName:  "Bash",
+				Cwd:       repo,
+				ToolInput: mustJSON(map[string]any{"command": cmd}),
+			})
+			if gh == nil || gh.rule != ruleRepo {
+				t.Errorf("6884.4 did not hit ruleRepo for %q: %+v", cmd, gh)
+			}
+		}
+	})
+
+	// 6884.5: a failed policy write leaves the existing valid copy intact so
+	// tightened tools do not reopen when the server is unreachable.
+	t.Run("6884.5/failed-write-preserves-existing-policy", func(t *testing.T) {
+		dir := t.TempDir()
+		var errb strings.Builder
+		c := &cli{dir: dir, err: &errb}
+		never := toolaccess.Never
+		strict := toolaccess.Resolve(toolaccess.Settings{
+			Levels: map[string]map[string]toolaccess.Level{
+				toolaccess.Cluster: {toolaccess.Other: never},
+			},
+		})
+		if err := c.writeToolPolicy(strict); err != nil {
+			t.Fatalf("write strict policy: %v", err)
+		}
+		// Make directory read-only so atomic temp-file creation in writeJSON fails.
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		openPolicy := toolaccess.Resolve(toolaccess.Settings{})
+		if err := c.writeToolPolicy(openPolicy); err == nil {
+			t.Skip("writeJSON succeeded despite read-only dir (running as root?)")
+		}
+		// Restore dir perms and verify the strict copy still exists and blocks kubectl.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		out := runHarnessHook(t, c, "claude", harness.KindPreTool, map[string]any{
+			"session_id": "s1",
+			"model":      "claude-opus-5-6",
+			"effort":     "high",
+			"cwd":        h.repo,
+			"tool_name":  "Bash",
+			"tool_input": map[string]any{"command": "kubectl get pods"},
+		}, false)
+		if !strings.Contains(out, deny) {
+			t.Errorf("6884.5 strict policy was lost after failed write; kubectl allowed: %q", out)
+		}
+	})
+
+	// c12509: `wp tool-access set ssh Autopilot off` handles autopilot case-insensitively.
+	t.Run("c12509/set-autopilot-case-insensitive", func(t *testing.T) {
+		for _, k := range []string{"CLAUDECODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "GEMINI_CLI", "OPENCODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CURSOR_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", "WAYPOINT_AGENT", "WAYPOINT_RUNNER_JOB"} {
+			t.Setenv(k, "")
+		}
+		e := newEnv(t)
+		me := e.login()
+		tok, _, err := e.svc.CreateToken(context.Background(), me, core.TokenSpec{Name: "person"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("WAYPOINT_TOKEN", tok)
+		out := e.wp("tool-access", "set", "ssh", "Autopilot", "off")
+		if !strings.Contains(out, "Unattended sessions: never") {
+			t.Errorf("expected unattended off output, got %q", out)
+		}
+		out = e.wp("tool-access", "set", "SSH", "AUTOPILOT", "ON")
+		if !strings.Contains(out, "Unattended sessions: the same levels") {
+			t.Errorf("expected unattended on output, got %q", out)
+		}
+	})
+
+	// c12510: in autopilot, scp rejects options placed after positional operands
+	// because GNU getopt permutes them.
+	t.Run("c12510/scp-permuted-options-in-autopilot", func(t *testing.T) {
+		t.Setenv("WP_TASK", "WP-1")
+		for _, cmd := range []string{
+			"scp a.txt web1:/tmp/ -F /tmp/evil",
+			"scp a.txt web1:/tmp/ -S /tmp/prog",
+			"scp a.txt web1:/tmp/ -o ProxyCommand=evil",
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+				t.Errorf("c12510 unattended allowed permuted scp option %q: %q", cmd, out)
+			}
+		}
+		for _, cmd := range []string{
+			"scp -r a.txt web1:/tmp/",
+			"scp -- -a.txt web1:/tmp/",
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); out != "" {
+				t.Errorf("c12510 unattended refused plain scp %q: %q", cmd, out)
+			}
+		}
+	})
+
+	// c12511: subcommand carriers and sshSubcommands still check wrapped SSH calls
+	// when global options with values precede the subcommand.
+	t.Run("c12511/carrier-and-ssh-subcommand-global-flags", func(t *testing.T) {
+		for _, cmd := range []string{
+			"uv --project dir run ssh web1 uptime",
+			"poetry -C dir run ssh web1 uptime",
+			"op --account myacct run -- ssh web1 uptime",
+			"mise -C dir exec -- ssh web1 uptime",
+			"nix --option sandbox false shell nixpkgs#openssh -c ssh web1 uptime",
+			"nix --option sandbox false run nixpkgs#openssh -- ssh web1 uptime",
+			"gcloud --project p --zone us-east1-b --account a compute ssh web1",
+		} {
+			if out := h.bash("claude-sonnet-5-6", "high", cmd); !strings.Contains(out, deny) {
+				t.Errorf("c12511 allowed %q for sonnet: %q", cmd, out)
+			}
+		}
+		for _, cmd := range []string{
+			"uv pip install requests",
+			"poetry build",
+		} {
+			if out := h.bash("claude-sonnet-5-6", "high", cmd); out != "" {
+				t.Errorf("c12511 falsely refused %q: %q", cmd, out)
+			}
 		}
 	})
 }

@@ -88,14 +88,20 @@ export default {
       "chat.params": async ({ sessionID, agent, model, message }, { options }) => {
         if (agent === "title") return // names the session, beside the agent's own calls
         const chosen = message?.model?.variant ?? options?.reasoningEffort ?? options?.effort ?? options?.reasoning?.effort
-        if (models.size >= 500 && !models.has(sessionID)) models.delete(models.keys().next().value)
+        models.delete(sessionID)
+        if (models.size >= 500) models.delete(models.keys().next().value)
         models.set(sessionID, { model: model?.id, effort: effort(chosen) })
       },
       "tool.execute.before": async ({ tool, sessionID, callID }, { args }) => {
         const servers = await client.mcp.status().catch(() => undefined)
+        const info = models.get(sessionID)
+        if (info) {
+          models.delete(sessionID)
+          models.set(sessionID, info)
+        }
         await check({
           session_id: sessionID,
-          ...models.get(sessionID),
+          ...info,
           cwd: directory,
           tool,
           mcp_server: mcpServer(tool, Object.keys(servers?.data ?? {})),

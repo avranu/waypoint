@@ -142,11 +142,12 @@ func plainPrefix(words []string, name string, args []string) bool {
 // in autopilot. Any short or long option absent from the spec is rejected
 // immediately (deny-by-default), so no separate unknown-option table can drift.
 type flagSpec struct {
-	short          map[byte]bool   // flag letter -> takesValue
-	long           map[string]bool // "--name" -> takesValue (nil rejects all --*)
-	allowGlobVal   map[string]bool // option names whose value may contain glob chars (*?[)
-	stopAtFirstPos bool            // OpenSSH BSD getopt: stop parsing options at first operand
-	allowDashDash  bool            // whether "--" terminates option parsing
+	short              map[byte]bool   // flag letter -> takesValue
+	long               map[string]bool // "--name" -> takesValue (nil rejects all --*)
+	allowGlobVal       map[string]bool // option names whose value may contain glob chars (*?[)
+	stopAtFirstPos     bool            // OpenSSH BSD getopt: stop parsing options at first operand
+	rejectDashAfterPos bool            // reject dash-prefixed tokens after first operand (GNU vs BSD getopt ambiguity)
+	allowDashDash      bool            // whether "--" terminates option parsing
 }
 
 type strictFlags struct {
@@ -190,6 +191,9 @@ func parseStrictFlags(args []string, open []bool, spec flagSpec) (strictFlags, b
 		if a == "-" || !strings.HasPrefix(a, "-") {
 			if spec.stopAtFirstPos {
 				for k := i; k < len(args); k++ {
+					if spec.rejectDashAfterPos && strings.HasPrefix(args[k], "-") {
+						return out, false
+					}
 					out.pos = append(out.pos, args[k])
 					out.posOpen = append(out.posOpen, openAt(open, k))
 				}
@@ -302,8 +306,9 @@ var (
 			's': false, 'v': false,
 			'J': true, 'P': true, 'c': true, 'i': true, 'l': true, 'o': true,
 		},
-		stopAtFirstPos: true,
-		allowDashDash:  true,
+		stopAtFirstPos:     true,
+		rejectDashAfterPos: true,
+		allowDashDash:      true,
 	}
 
 	// rsyncPlainSpec allows only plain sync options for rsync in autopilot.
@@ -656,7 +661,7 @@ func (g *guard) reachesOut(name string, args []string, stdin bool) bool {
 		})
 	}
 	if sub, ok := sshSubcommands[name]; ok {
-		pos := " " + firstWords(scanArgs(args, "").pos, 4) + " "
+		pos := " " + strings.Join(scanArgs(args, "").pos, " ") + " "
 		return slices.ContainsFunc(sub, func(s string) bool { return strings.Contains(pos, " "+s+" ") })
 	}
 	return sshPrograms[path.Base(name)]

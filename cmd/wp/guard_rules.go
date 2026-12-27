@@ -61,6 +61,7 @@ type guard struct {
 	vars          map[string][]string
 	argVars       map[string][]string
 	hasArgVars    bool
+	cmdAssigns    []string // direct POSIX prefix assignments on the current simple command (not wrappers/g.vars)
 	expandSteps   int
 	// access: judge only which tools the command uses, by the person's policy
 	// (WP-2808), not the guard's own rules. accessLost: part of it couldn't be
@@ -360,14 +361,23 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		var savedVars map[string][]string
 		var savedArgVars map[string][]string
 		savedHasArgVars := g.hasArgVars
+		savedCmdAssigns := g.cmdAssigns
 		scopedAssigns := len(rest) > 0 && len(assigns) > 0
 		if scopedAssigns {
 			savedVars = cloneVars(g.vars)
 			savedArgVars = g.argVars
 			g.argVars, g.hasArgVars = savedVars, true
+			if !inChild {
+				g.cmdAssigns = assigns
+			} else {
+				g.cmdAssigns = nil
+			}
 			g.recordAssigns(assigns, false)
-		} else if len(rest) == 0 && len(assigns) > 0 && !inSubshell {
-			g.recordAssigns(assigns, true)
+		} else {
+			g.cmdAssigns = nil
+			if len(rest) == 0 && len(assigns) > 0 && !inSubshell {
+				g.recordAssigns(assigns, true)
+			}
 		}
 		prev := g.open
 		if len(args) > 0 && len(restOpen) == len(rest) {
@@ -401,6 +411,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			g.vars = savedVars
 			g.argVars, g.hasArgVars = savedArgVars, savedHasArgVars
 		}
+		g.cmdAssigns = savedCmdAssigns
 		// After the restore: IFS= read -r D and other dynamic writers still overwrite outer vars.
 		if !inChild && !inSubshell {
 			g.recordDynamicVarAssign(name, args)
@@ -445,15 +456,18 @@ func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
 	inherit, pipeFetch := g.inherit, g.pipeFetch
 	savedVars := cloneVars(g.vars)
 	savedArgVars, savedHasArgVars := g.argVars, g.hasArgVars
+	savedCmdAssigns := g.cmdAssigns
 	g.inherit = true
 	g.pipeFetch = false
 	g.argVars, g.hasArgVars = nil, false
+	g.cmdAssigns = nil
 	defer func() {
 		g.dir, g.lost, g.dirUncertain, g.policyDirTouched, g.leftConfined, g.andChdir = dir, lost, uncertain, policyTouched, leftConf, andChdir
 		g.visitedDirs = visitedDirs
 		g.installedDirs, g.inherit, g.pipeFetch = installedDirs, inherit, pipeFetch
 		g.vars = savedVars
 		g.argVars, g.hasArgVars = savedArgVars, savedHasArgVars
+		g.cmdAssigns = savedCmdAssigns
 	}()
 	return g.script(cmds, depth)
 }
@@ -2302,7 +2316,7 @@ func (g *guard) installHit(name string, args []string) *guardHit {
 		if pmInstalls(name, args) {
 			return h()
 		}
-		if lockfileInstall(name, args) && !g.lost && g.dir != "" {
+		if lockfileInstall(name, args) && !g.lost && !g.dirUncertain && g.dir != "" {
 			if g.installedDirs == nil {
 				g.installedDirs = map[string]bool{}
 			}
@@ -2708,19 +2722,29 @@ func (g *guard) npxHit(name string, args []string) *guardHit {
 		strings.HasPrefix(cmd, ".") || strings.HasPrefix(cmd, "~") || filepath.IsAbs(cmd):
 		return nil
 	}
-	dir := g.dir
-	if prefix != "" {
-		if dir = g.site.resolve(g.dir, prefix); dir == "" {
-			return nil
+	bases := []string{g.dir}
+	if g.dirUncertain {
+		for _, vd := range g.visitedDirs {
+			if vd != g.dir {
+				bases = append(bases, vd)
+			}
 		}
 	}
-	if g.hasInstalledDir(dir) || npmLocal(dir, cmd) {
-		return nil
-	}
-	for _, w := range workspaces {
-		wd := g.site.resolve(dir, w)
-		if fi, err := os.Stat(wd); wd == "" || err != nil || !fi.IsDir() || g.hasInstalledDir(wd) || npmLocal(wd, cmd) {
+	for _, base := range bases {
+		dir := base
+		if prefix != "" {
+			if dir = g.site.resolve(base, prefix); dir == "" {
+				return nil
+			}
+		}
+		if g.hasInstalledDir(dir) || npmLocal(dir, cmd) {
 			return nil
+		}
+		for _, w := range workspaces {
+			wd := g.site.resolve(dir, w)
+			if fi, err := os.Stat(wd); wd == "" || err != nil || !fi.IsDir() || g.hasInstalledDir(wd) || npmLocal(wd, cmd) {
+				return nil
+			}
 		}
 	}
 	h.way = "There is no node_modules/.bin/" + cmd + " here, so " + name + " would download a package named `" + cmd +
@@ -4295,40 +4319,83 @@ func (g *guard) gitHit(args []string) *guardHit {
 		}
 		return out
 	}
+	// isConcreteOverride reports whether raw unconditionally overrides git-dir
+	// or work-tree to a single concrete path (absolute when cwd is uncertain).
+	// Unexported/conditional g.vars entries are never trusted to skip cwd checks.
+	isConcreteOverride := func(base, raw string) bool {
+		single, multi, ok := g.resolveDirTargets(base, raw)
+		if !ok || multi || single == "" {
+			return false
+		}
+		if g.lost || g.dirUncertain {
+			exps, fit := expandShellVars(raw, g.site.home, g.cmdVars(), false, &g.expandSteps)
+			if !fit || len(exps) == 0 {
+				return false
+			}
+			for _, exp := range exps {
+				if h, ok := g.site.expandHomePrefix(exp); ok {
+					exp = h
+				}
+				if !filepath.IsAbs(exp) {
+					return false
+				}
+			}
+		}
+		return true
+	}
 	if gd, ok := lookupPathVars("GIT_DIR", g.site.home, g.vars); ok {
 		for _, v := range gd {
-			if ps := resolveGitArg(workDir, v); len(ps) > 0 {
-				hasGitDir = true
-				dirs = append(dirs, ps...)
-			}
+			dirs = append(dirs, resolveGitArg(workDir, v)...)
 		}
 	}
 	if wt, ok := lookupPathVars("GIT_WORK_TREE", g.site.home, g.vars); ok {
 		for _, v := range wt {
-			if ps := resolveGitArg(workDir, v); len(ps) > 0 {
-				hasWorkTree = true
-				dirs = append(dirs, ps...)
-			}
+			dirs = append(dirs, resolveGitArg(workDir, v)...)
 		}
+	}
+	var prefixGitDir, prefixWorkTree string
+	for _, a := range g.cmdAssigns {
+		k, v, ok := strings.Cut(a, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "GIT_DIR":
+			prefixGitDir = v
+		case "GIT_WORK_TREE":
+			prefixWorkTree = v
+		}
+	}
+	if prefixGitDir != "" && isConcreteOverride(workDir, prefixGitDir) {
+		hasGitDir = true
+	}
+	if prefixWorkTree != "" && isConcreteOverride(workDir, prefixWorkTree) {
+		hasWorkTree = true
 	}
 	opts, verb, subIdx := parseGitGlobals(args)
 	for _, opt := range opts {
 		switch opt.kind {
 		case "-C":
 			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
-				hasGitDir = true
-				hasWorkTree = true
+				if isConcreteOverride(workDir, opt.val) {
+					hasGitDir = true
+					hasWorkTree = true
+				}
 				workDir = ps[0]
 				dirs = append(dirs, ps...)
 			}
 		case "--work-tree":
 			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
-				hasWorkTree = true
+				if isConcreteOverride(workDir, opt.val) {
+					hasWorkTree = true
+				}
 				dirs = append(dirs, ps...)
 			}
 		case "--git-dir":
 			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
-				hasGitDir = true
+				if isConcreteOverride(workDir, opt.val) {
+					hasGitDir = true
+				}
 				dirs = append(dirs, ps...)
 			}
 		}

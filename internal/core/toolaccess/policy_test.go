@@ -91,6 +91,27 @@ func TestApply(t *testing.T) {
 	if len(p.ByCommand("aws", []string{"--profile", "x", "s3", "ls"})) != 1 || len(p.ByCommand("aws", []string{"ec2"})) != 0 || len(p.ByName("mcp__aws__put")) != 2 {
 		t.Errorf("custom tool matching: %+v", p.Tool("aws-storage"))
 	}
+	// c12457 / 6884.6: custom command words must match as the leading subcommand
+	// sequence, not an unrelated later option value or argument.
+	if len(p.ByCommand("aws", []string{"ec2", "describe-instances", "--query", "s3"})) != 0 {
+		t.Errorf("unrelated ec2 --query s3 matched aws s3")
+	}
+	if len(p.ByCommand("aws", []string{"--profile", "x", "ec2", "describe-instances", "--query", "s3"})) != 0 {
+		t.Errorf("unrelated --profile x ec2 --query s3 matched aws s3")
+	}
+	if len(p.ByCommand("aws", []string{"--profile=x", "s3", "cp"})) != 1 || len(p.ByCommand("aws", []string{"--debug", "s3", "ls"})) != 1 {
+		t.Errorf("leading flag forms failed to match aws s3")
+	}
+	must(Change{Tool: "GCloud SSH", Add: []string{"gcloud compute ssh"}})
+	must(Change{Tool: "gcloud-ssh", Model: "other", Level: level(Never)})
+	p = Resolve(s)
+	if len(p.ByCommand("gcloud", []string{"--project", "p", "compute", "ssh", "web1"})) != 1 {
+		t.Errorf("gcloud --project p compute ssh did not match")
+	}
+	if len(p.ByCommand("gcloud", []string{"compute", "instances", "list", "--filter", "ssh"})) != 0 {
+		t.Errorf("gcloud compute instances list --filter ssh falsely matched gcloud compute ssh")
+	}
+	must(Change{Tool: "GCloud SSH", Remove: true})
 	must(Change{Tool: "Foo max", Add: []string{"Terraform", "NotebookEdit", "Read"}})
 	p = Resolve(s)
 	if len(p.ByCommand("terraform", []string{"apply"})) != 1 || len(p.ByCommand("read", nil)) != 0 || len(p.ByName("NotebookEdit")) != 1 || len(p.ByName("Read")) != 1 {
