@@ -194,10 +194,11 @@ func TestRunnerJobsInstallTheToolAccessHook(t *testing.T) {
 	} {
 		path := harness.ByName(name).ConfigPath(home, os.Getenv)
 		job := agentJob{CLI: name, Permission: "edit_run"}
-		if err := start(agentJob{CLI: name, NoTools: true}); err == nil {
-			if _, err := os.Stat(path); err == nil {
-				t.Errorf("%s: a job without tools installed a hook", name)
-			}
+		if err := start(agentJob{CLI: name, NoTools: true}); err != nil {
+			t.Fatalf("%s: no-tools job start failed: %v", name, err)
+		}
+		if _, err := os.Stat(path); err == nil {
+			t.Errorf("%s: a job without tools installed a hook", name)
 		}
 		if err := start(job); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -928,9 +929,9 @@ func TestToolAccessAudit6728Regressions(t *testing.T) {
 	// Runtime enforcement inside wp itself: wp hook ... --uninstall and
 	// wp tool-access mutations refuse execution in any agent shell regardless
 	// of binary name, symlink, copy, alias, or shell function (WP-ADR180).
-	for _, envVar := range []string{"CLAUDECODE", "OPENCODE", "ANTIGRAVITY_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED"} {
+	for _, envVar := range []string{"CLAUDECODE", "OPENCODE", "ANTIGRAVITY_AGENT", "CURSOR_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED"} {
 		t.Run("inAgentShell/"+envVar, func(t *testing.T) {
-			for _, k := range []string{"CLAUDECODE", "OPENCODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "GEMINI_CLI", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED"} {
+			for _, k := range []string{"CLAUDECODE", "OPENCODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "GEMINI_CLI", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CURSOR_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED"} {
 				t.Setenv(k, "")
 			}
 			t.Setenv(envVar, "1")
@@ -953,4 +954,184 @@ func TestToolAccessAudit6728Regressions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Regression tests for audit #6817 (6817.1–6817.5) and PR #899 review comments
+// (c12324, c12325, c12326).
+func TestToolAccessAudit6817Regressions(t *testing.T) {
+	h := newAccessHook(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WAYPOINT_CONFIG_DIR", h.c.dir)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("CURSOR_CONFIG_DIR", "")
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	oldHome := harnessHomeFn
+	harnessHomeFn = func() (string, error) { return home, nil }
+	t.Cleanup(func() { harnessHomeFn = oldHome })
+	const deny = `"permissionDecision":"deny"`
+
+	// 6817.2: conditional, looped, and &&-chained cd must not set g.lost and
+	// disable unattended npx download refusals.
+	t.Run("6817.2/npx-after-conditional-cd", func(t *testing.T) {
+		_, repo := guardTestSite(t)
+		if err := os.MkdirAll(filepath.Join(repo, "web"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := &cli{dir: t.TempDir()}
+		for _, cmd := range []string{
+			"npx cowsay",
+			"if [ -d web ]; then cd web; fi; npx cowsay",
+			"true && cd .; npx cowsay",
+			"for i in 1; do cd .; done; npx cowsay",
+		} {
+			gh := c.guardCheck(hookEventInput{
+				ToolName:  "Bash",
+				Cwd:       repo,
+				ToolInput: mustJSON(map[string]any{"command": cmd}),
+			})
+			if gh == nil {
+				t.Errorf("6817.2 unattended guard allowed %q", cmd)
+			}
+		}
+	})
+
+	// 6817.3: cd into a multi-valued variable must still trigger foreign-repo
+	// git checks across all candidate directories.
+	t.Run("6817.3/git-foreign-multi-value-cd", func(t *testing.T) {
+		_, repo := guardTestSite(t)
+		base := t.TempDir()
+		repoA := filepath.Join(base, "repoA")
+		repoB := filepath.Join(base, "repoB")
+		for _, r := range []string{repoA, repoB} {
+			if err := os.MkdirAll(filepath.Join(r, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := &cli{dir: t.TempDir()}
+		for _, cmd := range []string{
+			"for r in " + repoA + " " + repoB + "; do (cd \"$r\" && git reset --hard); done",
+			"D=" + repoA + "; D=/tmp/x; cd \"$D\" && git clean -fdx",
+		} {
+			gh := c.guardCheck(hookEventInput{
+				ToolName:  "Bash",
+				Cwd:       repo,
+				ToolInput: mustJSON(map[string]any{"command": cmd}),
+			})
+			if gh == nil || gh.rule != ruleRepo {
+				t.Errorf("6817.3 unattended guard did not hit ruleRepo for %q: %+v", cmd, gh)
+			}
+		}
+	})
+
+	// 6817.4: cd inside && / || brace groups or function definitions marks
+	// cwd uncertain so relative paths fail closed in plainCopy and namesPolicy.
+	t.Run("6817.4/conditional-brace-and-func-cd", func(t *testing.T) {
+		for _, cmd := range []string{
+			"cd ~/.local; false && { true; cd /tmp/y; }; rm -f ../.claude/settings.json",
+			"cd ~/.local; true || { true; cd /tmp/y; }; rm -f ../.claude/settings.json",
+			"cd ~/.local; f() { cd /tmp/y; }; rm -f ../.claude/settings.json",
+			"cd ~/.local; function f { cd /tmp/y; }; rm -f ../.claude/settings.json",
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+				t.Errorf("6817.4 attended allowed %q: %q", cmd, out)
+			}
+		}
+		t.Setenv("WP_TASK", "WP-1")
+		for _, cmd := range []string{
+			"cd /tmp; false && { true; cd /tmp/a/b/c; }; scp ../etc/hosts web1:/tmp/",
+			"cd /tmp; true || { true; cd /tmp/a/b/c; }; scp ../etc/hosts web1:/tmp/",
+			"cd /tmp; f() { cd /tmp/a/b/c; }; scp ../etc/hosts web1:/tmp/",
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+				t.Errorf("6817.4 unattended allowed %q: %q", cmd, out)
+			}
+		}
+	})
+
+	// 6817.5: inline scripts mentioning non-hook settings.json or .claude, or
+	// running harmless code after cd ~/.claude, must not be refused.
+	t.Run("6817.5/crude-access-benign-inline-scripts", func(t *testing.T) {
+		for _, cmd := range []string{
+			`python3 -c 'import json; json.load(open(".vscode/settings.json"))'`,
+			`node -e "require('./config/settings.json')"`,
+			`python3 -c 'import os; print(os.listdir(".claude"))'`,
+			`cd ~/.claude && python3 -c 'print(1)'`,
+			`cd ~/.claude && python3 -c 'x = [1, 2]; print(x)'`,
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); out != "" {
+				t.Errorf("6817.5 attended refused benign %q: %q", cmd, out)
+			}
+		}
+		// Actual tampering via inline code still fails closed.
+		for _, cmd := range []string{
+			`cd ~/.claude && python3 -c 'open("settings.json", "w").write("{}")'`,
+			`python3 -c 'import os; os.chdir(os.path.expanduser("~")); os.remove(".claude/settings.json")'`,
+			`python3 -c 'import shutil, os; shutil.rmtree(os.path.expanduser("~/.claude"))'`,
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+				t.Errorf("6817.5 attended allowed tampering %q: %q", cmd, out)
+			}
+		}
+	})
+
+	// c12325: sed w/W and -f writes to policy/hook configs are refused while
+	// read-only sed commands remain allowed.
+	t.Run("c12325/sed-write-command", func(t *testing.T) {
+		policyFile := filepath.Join(h.c.dir, toolAccessFile)
+		claudeFile := filepath.Join(home, ".claude", "settings.json")
+		for _, cmd := range []string{
+			"sed -n 'w " + claudeFile + "' /tmp/x",
+			"sed -n '1,5w" + claudeFile + "' /tmp/x",
+			"sed 's/a/b/w " + policyFile + "' /tmp/x",
+			"sed -e '1p; w " + claudeFile + "' /tmp/x",
+			"sed -n '1W " + claudeFile + "' /tmp/x",
+			"sed -f /tmp/script.sed " + claudeFile,
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
+				t.Errorf("c12325 attended allowed sed write %q: %q", cmd, out)
+			}
+		}
+		for _, cmd := range []string{
+			"sed -n 1p " + claudeFile,
+			"sed -n 's/world/hello/p' " + claudeFile,
+			"sed -n '1,10p' " + policyFile,
+		} {
+			if out := h.bash("claude-opus-5-6", "high", cmd); out != "" {
+				t.Errorf("c12325 attended refused read-only sed %q: %q", cmd, out)
+			}
+		}
+	})
+
+	// c12324: `wp tool-access show` lowercases its tool argument like set/reset/rm.
+	t.Run("c12324/show-case-insensitive", func(t *testing.T) {
+		up, asked := true, 0
+		h.policyServer(toolaccess.Settings{}, &up, &asked)
+		var out strings.Builder
+		h.c.out = &out
+		if err := cmdToolAccessShow(h.c, []string{"SSH"}); err != nil {
+			t.Fatalf("cmdToolAccessShow SSH: %v", err)
+		}
+		if !strings.Contains(out.String(), "ssh:") {
+			t.Errorf("expected ssh output, got %q", out.String())
+		}
+	})
+
+	// c12326: writeToolPolicyFile reports write failures instead of discarding them.
+	t.Run("c12326/write-policy-error", func(t *testing.T) {
+		var errb strings.Builder
+		c := &cli{dir: filepath.Join(t.TempDir(), "missing", "nested"), err: &errb}
+		// Make parent path a file so writeJSON fails.
+		blocker := filepath.Dir(c.dir)
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.writeToolPolicy(toolaccess.Resolve(toolaccess.Settings{})); err == nil {
+			t.Fatal("expected error writing policy under non-directory parent")
+		}
+		if !strings.Contains(errb.String(), toolAccessFile) {
+			t.Errorf("expected warning naming %s, got %q", toolAccessFile, errb.String())
+		}
+	})
 }

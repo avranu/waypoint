@@ -170,8 +170,11 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		outStart  int
 		group     *ShellGroup
 		pipeIn    bool // group (or an ancestor) receives piped stdin
+		funcCand  bool // preceded by a function header before ()
 	}
 	var stack []groupState
+	var braceStack []bool // whether each open { } group incremented conds
+	afterFunc := false    // just saw `name()` or `function name`, next `{` opens a function body
 	var grp *ShellGroup
 	math := false        // a (( )) command was read, which cur holds no word of
 	closedGroup := false // a ( ) group just closed, so && / | after it still chains
@@ -230,16 +233,19 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			}
 		case c == ';':
 			p.i++
+			afterFunc = false
 			flush(false)
 			listStart = len(out)
 		case c == '&' && p.peek(1) == '&':
 			p.i += 2
+			afterFunc = false
 			and = flush(false)
 		case c == '&' && p.peek(1) == '>':
 			p.i++
 			p.redirect(cur)
 		case c == '&':
 			p.i++
+			afterFunc = false
 			flush(false)
 			for _, x := range out[listStart:] {
 				x.Detached = true
@@ -247,6 +253,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			listStart = len(out)
 		case c == '|':
 			p.i++
+			afterFunc = false
 			switch p.peek(0) {
 			case '|':
 				p.i++
@@ -258,9 +265,13 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 				flush(true)
 			}
 		case c == '(' && p.arithCommand(cur):
+			afterFunc = false
 			math = true
 		case c == '(':
 			p.i++
+			funcCand := !math && len(cur.Redirs) == 0 && len(cur.Ins) == 0 && len(cur.Subs) == 0 &&
+				(len(cur.Words) == 1 || (len(cur.Words) == 2 && cur.Words[0] == "function"))
+			afterFunc = false
 			if hasCur() || math {
 				flush(false)
 			}
@@ -271,6 +282,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 				outStart:  len(out),
 				group:     grp,
 				pipeIn:    pipe || parentPipe,
+				funcCand:  funcCand,
 			})
 			pipe = false
 			if grp == nil || grp.depth < shellMaxGroups {
@@ -290,6 +302,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 				listStart = f.listStart
 				grp = f.group
 				closedGroup = len(out) > f.outStart
+				afterFunc = f.funcCand && len(out) == f.outStart
 			} else if end == ')' {
 				return out
 			}
@@ -310,6 +323,9 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			if !quoted && compoundOpeners[w] && beforeCompound(cur.Words) {
 				// time while …, function f { …: what opens here is read as it
 				// is at the start of a command.
+				if cur.Words[0] == "function" {
+					afterFunc = true
+				}
 				cur.Words, cur.Open = nil, nil
 			}
 			if end == '}' && !quoted && len(cur.Words) == 0 {
@@ -328,18 +344,44 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 				switch w {
 				case "while", "until", "for", "select":
 					loops++
+					afterFunc = false
 				case "done":
 					loops = max(loops-1, 0)
+					afterFunc = false
 				case "if", "case":
 					conds++
+					afterFunc = false
 				case "fi", "esac":
 					conds = max(conds-1, 0)
+					afterFunc = false
+				case "{":
+					// A { ... } group gated by && / || or defining a shell
+					// function body may not run (or may run later), so every
+					// command inside it is conditional.
+					condBrace := and || or || afterFunc
+					braceStack = append(braceStack, condBrace)
+					if condBrace {
+						conds++
+					}
+					afterFunc = false
+				case "}":
+					if n := len(braceStack); n > 0 {
+						if braceStack[n-1] {
+							conds = max(conds-1, 0)
+						}
+						braceStack = braceStack[:n-1]
+					}
+					afterFunc = false
+				default:
+					afterFunc = false
 				}
 				p.looped = outerLoop || loops > 0
 				p.cond = outerCond || conds > 0
 				if shellKeywords[w] {
 					continue
 				}
+			} else {
+				afterFunc = false
 			}
 			cur.Words = append(cur.Words, w)
 			cur.Open = append(cur.Open, p.open)

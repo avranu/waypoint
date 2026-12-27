@@ -59,7 +59,7 @@ func cmdToolAccessShow(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	return c.emitToolAccess(raw, strings.Join(pos, ""))
+	return c.emitToolAccess(raw, strings.ToLower(strings.Join(pos, "")))
 }
 
 // emitToolAccess prints the tools, or only the one called only, and keeps this
@@ -69,7 +69,7 @@ func (c *cli) emitToolAccess(raw []byte, only string) error {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return err
 	}
-	c.syncToolPolicy(v)
+	_ = c.syncToolPolicy(v)
 	found := only == ""
 	for _, t := range v.Tools {
 		found = found || t.ID == only

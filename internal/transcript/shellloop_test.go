@@ -87,6 +87,27 @@ func TestParseShellInCondAndOrIn(t *testing.T) {
 			line:   "(false) || cd /tmp; echo ok",
 			wantOr: []string{"cd"},
 		},
+		{
+			line:     "cd /tmp; false && { true; cd /tmp/a/b/c; }; scp ../etc/hosts web1:/tmp/",
+			wantCond: []string{"true", "cd"},
+		},
+		{
+			line:     "cd /tmp; true || { true; cd /tmp/a/b/c; }; echo ok",
+			wantCond: []string{"true", "cd"},
+			wantOr:   []string{"true"},
+		},
+		{
+			line:     "cd ~/.local; f() { cd /tmp/y; }; rm -f ../.claude/settings.json",
+			wantCond: []string{"cd"},
+		},
+		{
+			line:     "function f { cd /tmp/y; }; rm x",
+			wantCond: []string{"cd"},
+		},
+		{
+			line:     "{ true; cd /tmp; }; echo ok",
+			wantCond: nil,
+		},
 	} {
 		var gotCond, gotOr []string
 		for _, c := range ParseShell(tc.line) {

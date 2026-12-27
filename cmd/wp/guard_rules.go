@@ -72,6 +72,7 @@ type guard struct {
 	policyDirTouched bool     // monotonic: command started in or navigated to a policy/hook dir
 	visitedDirs      []string // concrete directories visited in this shell frame
 	leftConfined     bool     // monotonic: command navigated outside repo/scratch dirs or into a protected dir
+	dirUncertain     bool     // a conditional/looped/multi-candidate cd occurred; visitedDirs holds reachable dirs
 	andChdir         bool     // a cd/pushd ran inside a &&-gated command
 	pendingEnvChdirs []string
 	// unattended is that policy when the guard's rules are judged: it may let
@@ -194,6 +195,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		group            *guardGroup
 		dir              string
 		lost             bool
+		dirUncertain     bool
 		policyDirTouched bool
 		visitedDirs      []string
 		leftConfined     bool
@@ -215,7 +217,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			stack = stack[:len(stack)-1]
 			// A ( ... ) subshell isolates dir and vars, but a lockfile install
 			// inside it persists on disk, so installedDirs carries out (WP-2689).
-			g.dir, g.lost, g.policyDirTouched, g.leftConfined, g.andChdir = f.dir, f.lost, f.policyDirTouched, f.leftConfined, f.andChdir
+			g.dir, g.lost, g.dirUncertain, g.policyDirTouched, g.leftConfined, g.andChdir = f.dir, f.lost, f.dirUncertain, f.policyDirTouched, f.leftConfined, f.andChdir
 			g.visitedDirs, g.vars = f.visitedDirs, f.vars
 		}
 		var top *guardGroup
@@ -234,6 +236,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 				group:            push[j],
 				dir:              g.dir,
 				lost:             g.lost,
+				dirUncertain:     g.dirUncertain,
 				policyDirTouched: g.policyDirTouched,
 				visitedDirs:      slices.Clone(g.visitedDirs),
 				leftConfined:     g.leftConfined,
@@ -249,7 +252,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 	for i, c := range cmds {
 		syncGroup(c.Group)
 		if !c.AndIn && g.andChdir {
-			g.lost = true
+			g.dirUncertain = true
 			g.andChdir = false
 		}
 		first := i == 0
@@ -297,7 +300,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			}
 			continue
 		}
-		dirBefore, lostBefore, policyBefore, leftBefore, andChdirBefore := g.dir, g.lost, g.policyDirTouched, g.leftConfined, g.andChdir
+		dirBefore, lostBefore, uncertainBefore, policyBefore, leftBefore, andChdirBefore := g.dir, g.lost, g.dirUncertain, g.policyDirTouched, g.leftConfined, g.andChdir
 		visitedBefore := len(g.visitedDirs)
 		g.pendingEnvChdirs = nil
 		rest, restOpen, assigns, extraScripts, inChild, h := g.unwrap(c.Words, c.Open)
@@ -349,7 +352,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		// D=/etc inside the child shell).
 		if len(assigns) > 0 {
 			if h := g.writes(cForSimple, name, args); h != nil {
-				g.dir, g.lost, g.policyDirTouched, g.leftConfined, g.andChdir = dirBefore, lostBefore, policyBefore, leftBefore, andChdirBefore
+				g.dir, g.lost, g.dirUncertain, g.policyDirTouched, g.leftConfined, g.andChdir = dirBefore, lostBefore, uncertainBefore, policyBefore, leftBefore, andChdirBefore
 				g.visitedDirs = g.visitedDirs[:visitedBefore]
 				return h
 			}
@@ -385,11 +388,11 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		g.pipeFetch = prevPipeFetch
 		g.open = prev
 		if inChild {
-			g.dir, g.lost, g.policyDirTouched, g.leftConfined, g.andChdir = dirBefore, lostBefore, policyBefore, leftBefore, andChdirBefore
+			g.dir, g.lost, g.dirUncertain, g.policyDirTouched, g.leftConfined, g.andChdir = dirBefore, lostBefore, uncertainBefore, policyBefore, leftBefore, andChdirBefore
 			g.visitedDirs = g.visitedDirs[:visitedBefore]
 		} else if g.dir != dirBefore || name == "cd" || name == "pushd" {
 			if c.InCond || c.InLoop || c.OrIn || inSubshell {
-				g.lost = true
+				g.dirUncertain = true
 			} else if c.AndIn {
 				g.andChdir = true
 			}
@@ -436,7 +439,7 @@ func cloneVars(src map[string][]string) map[string][]string {
 // child checks commands a child shell runs ($( ), bash -c, a heredoc
 // script, find -exec): its cd, variables and installs don't carry back to this one.
 func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
-	dir, lost, policyTouched, leftConf, andChdir := g.dir, g.lost, g.policyDirTouched, g.leftConfined, g.andChdir
+	dir, lost, uncertain, policyTouched, leftConf, andChdir := g.dir, g.lost, g.dirUncertain, g.policyDirTouched, g.leftConfined, g.andChdir
 	visitedDirs := slices.Clone(g.visitedDirs)
 	installedDirs := cloneDirSet(g.installedDirs)
 	inherit, pipeFetch := g.inherit, g.pipeFetch
@@ -446,7 +449,7 @@ func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
 	g.pipeFetch = false
 	g.argVars, g.hasArgVars = nil, false
 	defer func() {
-		g.dir, g.lost, g.policyDirTouched, g.leftConfined, g.andChdir = dir, lost, policyTouched, leftConf, andChdir
+		g.dir, g.lost, g.dirUncertain, g.policyDirTouched, g.leftConfined, g.andChdir = dir, lost, uncertain, policyTouched, leftConf, andChdir
 		g.visitedDirs = visitedDirs
 		g.installedDirs, g.inherit, g.pipeFetch = installedDirs, inherit, pipeFetch
 		g.vars = savedVars
@@ -460,24 +463,31 @@ func (g *guard) expandPaths(raw string, stripUnknown bool) []string {
 	return exps
 }
 
-func (g *guard) resolve(dir, raw string) string {
+// resolveDirTargets resolves raw against dir for cd/env -C.
+// When every expansion resolves to the same concrete path, single is that path
+// and ok is true. When all expansions resolve to concrete paths that differ,
+// multi is true and ok is true (all targets are recorded via noteDirArg and
+// callers mark dirUncertain rather than lost). Otherwise ok is false (lost).
+func (g *guard) resolveDirTargets(dir, raw string) (single string, multi, ok bool) {
 	exps, fit := expandShellVars(raw, g.site.home, g.cmdVars(), false, &g.expandSteps)
 	if !fit || len(exps) == 0 {
-		return ""
+		return "", false, false
 	}
-	var resolved string
 	for _, exp := range exps {
 		p := g.site.resolve(dir, exp)
 		if p == "" {
-			return ""
+			return "", false, false
 		}
-		if resolved == "" {
-			resolved = p
-		} else if p != resolved {
-			return ""
+		if single == "" {
+			single = p
+		} else if p != single {
+			multi = true
 		}
 	}
-	return resolved
+	if multi {
+		return "", true, true
+	}
+	return single, false, true
 }
 
 func allShellAssigns(words []string) bool {
@@ -1928,8 +1938,11 @@ func (g *guard) noteDir(p string) {
 	if !slices.Contains(g.visitedDirs, rp) {
 		if len(g.visitedDirs) < maxVisitedDirs {
 			g.visitedDirs = append(g.visitedDirs, rp)
-		} else if g.access != nil {
-			g.policyDirTouched = true
+		} else {
+			g.lost = true
+			if g.access != nil {
+				g.policyDirTouched = true
+			}
 		}
 	}
 	if g.access != nil {
@@ -1948,7 +1961,7 @@ func (g *guard) noteDirArg(raw string) {
 		g.policyDirTouched = true
 	}
 	var visited []string
-	if g.lost {
+	if g.lost || g.dirUncertain {
 		visited = slices.Clone(g.visitedDirs)
 	}
 	for _, exp := range g.expandPaths(raw, false) {
@@ -1958,7 +1971,7 @@ func (g *guard) noteDirArg(raw string) {
 		if p := g.site.resolveLiteral(g.dir, exp); p != "" {
 			g.noteDir(p)
 		}
-		if g.lost && !filepath.IsAbs(exp) {
+		if (g.lost || g.dirUncertain) && !filepath.IsAbs(exp) {
 			for _, vd := range visited {
 				if vd != g.dir {
 					if p := g.site.resolveLiteral(vd, exp); p != "" {
@@ -1972,12 +1985,16 @@ func (g *guard) noteDirArg(raw string) {
 
 func (g *guard) noteEnvChdir(raw string) {
 	g.noteDirArg(raw)
-	if p := g.resolve(g.dir, raw); p != "" {
-		g.dir = p
-		g.noteDir(p)
-	} else {
+	p, multi, ok := g.resolveDirTargets(g.dir, raw)
+	switch {
+	case !ok:
 		g.lost = true
 		g.leftConfined = true
+	case multi:
+		g.dirUncertain = true
+	default:
+		g.dir = p
+		g.noteDir(p)
 	}
 }
 
@@ -2024,12 +2041,16 @@ func (g *guard) chdir(args []string) {
 		return
 	}
 	g.noteDirArg(target)
-	if p := g.resolve(g.dir, target); p != "" {
-		g.dir = p
-		g.noteDir(p)
-	} else {
+	p, multi, ok := g.resolveDirTargets(g.dir, target)
+	switch {
+	case !ok:
 		g.lost = true
 		g.leftConfined = true
+	case multi:
+		g.dirUncertain = true
+	default:
+		g.dir = p
+		g.noteDir(p)
 	}
 }
 
@@ -4235,11 +4256,28 @@ func gitSymbolicRefMutates(args []string) bool {
 func (g *guard) gitHit(args []string) *guardHit {
 	workDir := g.dir
 	var dirs []string
+	hasOverride := false
 	resolveGitArg := func(base, raw string) []string {
 		var out []string
+		bases := []string{base}
+		if (g.lost || g.dirUncertain) && base == g.dir {
+			for _, vd := range g.visitedDirs {
+				if vd != base {
+					bases = append(bases, vd)
+				}
+			}
+		}
 		add := func(exp string) {
-			if p := g.site.resolve(base, exp); p != "" {
-				out = append(out, p)
+			if filepath.IsAbs(exp) {
+				if p := g.site.resolve(base, exp); p != "" && !slices.Contains(out, p) {
+					out = append(out, p)
+				}
+				return
+			}
+			for _, b := range bases {
+				if p := g.site.resolve(b, exp); p != "" && !slices.Contains(out, p) {
+					out = append(out, p)
+				}
 			}
 		}
 		exps := g.expandPaths(raw, false)
@@ -4259,12 +4297,18 @@ func (g *guard) gitHit(args []string) *guardHit {
 	}
 	if gd, ok := lookupPathVars("GIT_DIR", g.site.home, g.vars); ok {
 		for _, v := range gd {
-			dirs = append(dirs, resolveGitArg(workDir, v)...)
+			if ps := resolveGitArg(workDir, v); len(ps) > 0 {
+				hasOverride = true
+				dirs = append(dirs, ps...)
+			}
 		}
 	}
 	if wt, ok := lookupPathVars("GIT_WORK_TREE", g.site.home, g.vars); ok {
 		for _, v := range wt {
-			dirs = append(dirs, resolveGitArg(workDir, v)...)
+			if ps := resolveGitArg(workDir, v); len(ps) > 0 {
+				hasOverride = true
+				dirs = append(dirs, ps...)
+			}
 		}
 	}
 	opts, verb, subIdx := parseGitGlobals(args)
@@ -4272,11 +4316,13 @@ func (g *guard) gitHit(args []string) *guardHit {
 		switch opt.kind {
 		case "-C", "--work-tree":
 			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
+				hasOverride = true
 				workDir = ps[0]
 				dirs = append(dirs, ps...)
 			}
 		case "--git-dir":
 			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
+				hasOverride = true
 				dirs = append(dirs, ps...)
 			}
 		}
@@ -4284,7 +4330,12 @@ func (g *guard) gitHit(args []string) *guardHit {
 	if verb == "" || !gitVerbMutates(verb, args[subIdx:]) {
 		return nil
 	}
-	dirs = append(dirs, workDir)
+	if !hasOverride {
+		dirs = append(dirs, workDir)
+		if g.lost || g.dirUncertain {
+			dirs = append(dirs, g.visitedDirs...)
+		}
+	}
 	for _, d := range dirs {
 		if g.site.foreign(d) {
 			h := hit(ruleRepo, "changing a repository other than this session's", "git", d, verb)
@@ -4325,7 +4376,7 @@ func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 					return h
 				}
 			}
-			if g.lost && !filepath.IsAbs(candidate) {
+			if (g.lost || g.dirUncertain) && !filepath.IsAbs(candidate) {
 				for _, vd := range g.visitedDirs {
 					if vd != g.dir {
 						if p := g.site.resolveLiteral(vd, candidate); p != "" && !strings.HasPrefix(p, "/dev/") {
@@ -4434,7 +4485,7 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 		return unread
 	}
 	for _, raw := range paths {
-		if !path.IsAbs(raw) && g.lost {
+		if !path.IsAbs(raw) && (g.lost || g.dirUncertain) {
 			return unread
 		}
 		p := g.site.resolveLiteral(g.dir, raw)
@@ -4492,13 +4543,14 @@ func writeTargets(name string, args []string) []string {
 				inplace = true
 			}
 		}
+		out := sedWriteTargets(sc)
 		if !inplace {
-			return nil
+			return out
 		}
 		if len(sc.val["-e"])+len(sc.val["-f"])+len(sc.val["--expression"])+len(sc.val["--file"]) == 0 && len(sc.pos) > 0 {
-			return sc.pos[1:]
+			return append(out, sc.pos[1:]...)
 		}
-		return sc.pos
+		return append(out, sc.pos...)
 	case "dd":
 		var out []string
 		for _, a := range args {

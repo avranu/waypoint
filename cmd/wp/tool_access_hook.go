@@ -108,7 +108,7 @@ func (c *cli) restoreToolPolicy(bad error) (toolaccess.Policy, error) {
 		if raw, err := c.callTimeout(toolPolicyWait, "GET", toolAccessPath, nil); err == nil {
 			var v toolaccess.View
 			if json.Unmarshal(raw, &v) == nil && len(v.Tools) > 0 {
-				c.syncToolPolicy(v)
+				_ = c.syncToolPolicy(v)
 				return v.Policy(), nil
 			}
 		}
@@ -118,7 +118,7 @@ func (c *cli) restoreToolPolicy(bad error) (toolaccess.Policy, error) {
 	}
 	p := toolaccess.Resolve(toolaccess.Settings{})
 	now := time.Now()
-	c.writeToolPolicyFile(p, &now)
+	_ = c.writeToolPolicyFile(p, &now)
 	return p, nil
 }
 
@@ -129,31 +129,44 @@ func (c *cli) saveToolPolicy(raw json.RawMessage) {
 	if len(raw) == 0 || json.Unmarshal(raw, &p) != nil {
 		return
 	}
-	c.writeToolPolicy(p)
+	_ = c.writeToolPolicy(p)
 }
 
 // syncToolPolicy keeps the policy that a View, the answer to `wp tool-access`,
 // stands for.
-func (c *cli) syncToolPolicy(v toolaccess.View) { c.writeToolPolicy(v.Policy()) }
+func (c *cli) syncToolPolicy(v toolaccess.View) error { return c.writeToolPolicy(v.Policy()) }
 
-func (c *cli) writeToolPolicy(p toolaccess.Policy) { c.writeToolPolicyFile(p, nil) }
+func (c *cli) writeToolPolicy(p toolaccess.Policy) error { return c.writeToolPolicyFile(p, nil) }
 
-func (c *cli) writeToolPolicyFile(p toolaccess.Policy, standIn *time.Time) {
+func (c *cli) writeToolPolicyFile(p toolaccess.Policy, standIn *time.Time) error {
 	if c.dir == "" || len(p.Tools) == 0 {
-		return
+		return nil
 	}
 	raw, err := json.Marshal(p)
 	if err != nil {
-		return
+		return err
 	}
+	dst := filepath.Join(c.dir, toolAccessFile)
 	next := toolPolicyCopy{Sum: toolPolicySum(raw), Policy: raw, StandIn: standIn}
-	if b, err := os.ReadFile(filepath.Join(c.dir, toolAccessFile)); err == nil && standIn == nil {
+	if b, err := os.ReadFile(dst); err == nil && standIn == nil {
 		var cur toolPolicyCopy
 		if json.Unmarshal(b, &cur) == nil && cur.StandIn == nil && cur.Sum == next.Sum && toolPolicySum(cur.Policy) == next.Sum {
-			return
+			return nil
 		}
 	}
-	_ = writeJSON(filepath.Join(c.dir, toolAccessFile), next)
+	if err := writeJSON(dst, next); err != nil {
+		// When writing an authoritative server policy fails (e.g. ENOSPC),
+		// remove any stale copy so the next hook call re-fetches instead of
+		// silently keeping an older, looser policy in force.
+		if standIn == nil {
+			_ = os.Remove(dst)
+		}
+		if c.err != nil {
+			_, _ = fmt.Fprintf(c.err, "wp: couldn't save %s: %v\n", toolAccessFile, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // toolAccess judges one session's calls.
@@ -419,23 +432,21 @@ func (g *guard) withoutProse(text string) string {
 
 // crudeAccess judges every word of a command or inline code that can't be read
 // as if it were one being run, stripping top-level prose only for shell lines.
-// Because unparsed code may change directory (e.g. cd ~ / os.chdir), policy
-// path checks run with g.lost = true.
+// Policy paths are checked both against the real cwd state (namesPolicy) and
+// as qualified policy/hook suffixes (without forcing g.lost = true, so benign
+// inline scripts like `.vscode/settings.json` or `cd ~/.claude && python3 -c 'print(1)'`
+// are not falsely refused).
 func (g *guard) crudeAccess(text string, shell bool) *guardHit {
-	savedLost := g.lost
-	g.lost = true
-	defer func() { g.lost = savedLost }()
-
 	if shell {
 		text = g.withoutProse(text)
 	}
 
 	// Scan path-like tokens (with ~, $, braces, globs intact) both before and
 	// after splitting ":-" defaults so ${WAYPOINT_CONFIG_DIR:-/tmp}/... and
-	// ${X:-~/.claude/settings.json} are both checked against namesPolicy.
+	// ${X:-~/.claude/settings.json} are both checked against namesCrudePolicy.
 	for _, src := range []string{text, strings.ReplaceAll(text, ":-", " ")} {
 		for _, raw := range reCrudePath.FindAllString(src, -1) {
-			if tok := cleanCrudePath(raw); tok != "" && g.namesPolicy(tok) {
+			if tok := cleanCrudePath(raw); tok != "" && g.namesCrudePolicy(tok, shell) {
 				return accessTamper(tok)
 			}
 		}
@@ -444,7 +455,7 @@ func (g *guard) crudeAccess(text string, shell bool) *guardHit {
 	text = strings.ReplaceAll(text, ":-", " ") // ${SSH:-ssh}
 	words := reCrudeWord.FindAllString(text, -1)
 	for i, w := range words {
-		if g.namesPolicy(w) {
+		if g.namesCrudePolicy(w, shell) {
 			return accessTamper(w)
 		}
 		rest := words[i+1 : min(len(words), i+20)]
@@ -733,7 +744,7 @@ func (g *guard) accessNamed(name string, args []string, stdin bool, depth int) (
 				return h, true
 			}
 			if len(exps) > 1 && g.dir != dirBefore {
-				g.lost = true
+				g.dirUncertain = true
 				g.dir = dirBefore
 			}
 		}
@@ -979,6 +990,15 @@ func matchPathSuffixGlob(rooted, suf string) bool {
 }
 
 func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
+	return namesPolicySuffix(exp, policy, hookFiles, true, true)
+}
+
+// namesPolicySuffix checks whether exp names a policy or hook config path
+// without needing a resolved cwd. allowBareHookFile permits matching bare
+// filenames like "settings.json" (when path has no explicit parent directory,
+// e.g. after a lost cd). allowBareHookDir permits matching relative hook dir
+// suffixes like ".claude" (for unparsed piped shell scripts).
+func namesPolicySuffix(exp, policy string, hookFiles []string, allowBareHookFile, allowBareHookDir bool) bool {
 	if rule, _ := protectedPathEnvVar(exp); rule != "" {
 		return true
 	}
@@ -988,6 +1008,7 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 	}
 	rooted := "/" + strings.TrimPrefix(slash, "/")
 	base := path.Base(slash)
+	dir := path.Dir(slash)
 	if policy != "" {
 		if matchPolicyBase(base, toolAccessFile) {
 			return true
@@ -996,7 +1017,7 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 		policyDirBase := path.Base(policyDir)
 		if policyDirBase != "" && policyDirBase != "." && policyDirBase != "/" {
 			if strings.HasPrefix(policyDirBase, ".") {
-				if matchPolicyBase(base, policyDirBase) {
+				if allowBareHookDir && matchPolicyBase(base, policyDirBase) {
 					return true
 				}
 			} else if parent := path.Base(path.Dir(policyDir)); parent != "" && parent != "." && parent != "/" {
@@ -1008,8 +1029,18 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 		}
 	}
 	for _, hf := range hookFiles {
-		if matchPolicyBase(base, path.Base(hf)) {
-			return true
+		hfSlash := filepath.ToSlash(hf)
+		if dir == "." {
+			if allowBareHookFile && matchPolicyBase(base, path.Base(hfSlash)) {
+				return true
+			}
+			continue
+		}
+		if parent := path.Base(path.Dir(hfSlash)); parent != "" && parent != "." && parent != "/" {
+			suf := "/" + parent + "/" + path.Base(hfSlash)
+			if strings.HasSuffix(rooted, suf) || matchPathSuffixGlob(rooted, suf) {
+				return true
+			}
 		}
 	}
 	for _, suf := range hookConfigSuffixes {
@@ -1017,12 +1048,36 @@ func namesUnknownPolicyPath(exp, policy string, hookFiles []string) bool {
 			return true
 		}
 	}
-	for _, suf := range hookConfigDirSuffixes {
-		if strings.HasSuffix(rooted, suf) {
-			return true
+	if allowBareHookDir || strings.HasPrefix(exp, "~") || strings.HasPrefix(exp, "/") || strings.Contains(exp, "$") {
+		for _, suf := range hookConfigDirSuffixes {
+			if strings.HasSuffix(rooted, suf) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// namesCrudePolicy checks a token from crudeAccess (piped shell or inline code):
+// first via concrete/cwd-aware namesPolicy, then via qualified policy/hook
+// suffixes (never bare "settings.json" or unrelated ".vscode/settings.json").
+func (g *guard) namesCrudePolicy(raw string, shell bool) bool {
+	if g.namesPolicy(raw) {
+		return true
+	}
+	if g.access == nil || raw == "" {
+		return false
+	}
+	policy := ""
+	if g.access.file != "" {
+		policy = realPath(g.access.file)
+	}
+	hookFiles := harnessHookConfigFiles()
+	exp := raw
+	if h, ok := g.site.expandHomePrefix(exp); ok {
+		exp = h
+	}
+	return namesPolicySuffix(exp, policy, hookFiles, false, shell)
 }
 
 // notePolicyDir records whether concrete directory rp is a policy/hook
@@ -1086,7 +1141,7 @@ func (g *guard) namesPolicy(raw string) bool {
 		if matchesConcreteIn(g.dir, exp) {
 			return true
 		}
-		if g.lost && !filepath.IsAbs(exp) {
+		if (g.lost || g.dirUncertain) && !filepath.IsAbs(exp) {
 			for _, vd := range g.visitedDirs {
 				if vd != g.dir && matchesConcreteIn(vd, exp) {
 					return true
@@ -1109,10 +1164,11 @@ func (g *guard) namesPolicy(raw string) bool {
 		if !isAbs && g.policyDirTouched {
 			// Once the command started in or navigated to a protected directory,
 			// any relative target fails closed when cwd tracking is lost (popd,
-			// cd -, env -C, dynamic cd) and protected basenames / "." / globs
-			// stay refused even across conditional branches.
+			// cd -, env -C, dynamic cd) and protected basenames / "." stay
+			// refused even across conditional branches; globs are matched by
+			// matchesConcrete across g.dir and visitedDirs.
 			clean := strings.TrimRight(filepath.ToSlash(exp), "/")
-			if g.lost || clean == "." || clean == ".." || strings.ContainsAny(exp, "*?[") || namesUnknownPolicyPath(exp, policy, hookFiles) {
+			if g.lost || clean == "." || clean == ".." || namesUnknownPolicyPath(exp, policy, hookFiles) {
 				return true
 			}
 		}
@@ -1213,6 +1269,119 @@ var gitReadOnlySubcommands = map[string]bool{
 	"shortlog": true, "reflog": true, "cat-file": true, "for-each-ref": true,
 }
 
+// sedWriteTargets extracts destination file paths from sed `w`/`W` write
+// commands and `s///w FILE` flags across all script arguments in sc.
+func sedWriteTargets(sc argScan) []string {
+	scripts := append([]string(nil), sc.values("-e", "--expression")...)
+	if len(scripts) == 0 && len(sc.val["-f"])+len(sc.val["--file"]) == 0 && len(sc.pos) > 0 {
+		scripts = append(scripts, sc.pos[0])
+	}
+	var out []string
+	for _, script := range scripts {
+		for line := range strings.Lines(script) {
+			line = strings.TrimRight(line, "\r\n")
+			out = append(out, sedLineWriteTargets(line)...)
+		}
+	}
+	return out
+}
+
+func sedLineWriteTargets(line string) []string {
+	var out []string
+	i := 0
+	n := len(line)
+	for i < n {
+		// Skip whitespace, separators, group openers, and address prefixes.
+		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == ';' || line[i] == '{' || line[i] == '}' || line[i] == '!') {
+			i++
+		}
+		if i >= n || line[i] == '#' {
+			break
+		}
+		// Skip address(es): numbers, $, ~, +, commas, /regex/, \XregexX.
+		for i < n {
+			c := line[i]
+			switch {
+			case c >= '0' && c <= '9' || c == '$' || c == ',' || c == '~' || c == '+' || c == '!' || c == ' ' || c == '\t':
+				i++
+			case c == '/':
+				i++
+				for i < n && line[i] != '/' {
+					if line[i] == '\\' && i+1 < n {
+						i++
+					}
+					i++
+				}
+				if i < n {
+					i++
+				}
+			case c == '\\' && i+1 < n:
+				delim := line[i+1]
+				i += 2
+				for i < n && line[i] != delim {
+					if line[i] == '\\' && i+1 < n {
+						i++
+					}
+					i++
+				}
+				if i < n {
+					i++
+				}
+			default:
+				goto cmd
+			}
+		}
+	cmd:
+		if i >= n {
+			break
+		}
+		switch line[i] {
+		case 'w', 'W':
+			if target := strings.TrimSpace(line[i+1:]); target != "" {
+				out = append(out, target)
+			}
+			return out // sed w/W filename consumes the rest of the line
+		case 's':
+			if i+1 >= n {
+				return out
+			}
+			delim := line[i+1]
+			i += 2
+			// Skip pattern and replacement separated by delim.
+			for part := 0; part < 2 && i < n; part++ {
+				for i < n && line[i] != delim {
+					if line[i] == '\\' && i+1 < n {
+						i++
+					}
+					i++
+				}
+				if i < n {
+					i++
+				}
+			}
+			// Scan substitute flags until separator or w/W.
+			for i < n && line[i] != ';' && line[i] != '}' {
+				if line[i] == 'w' || line[i] == 'W' {
+					if target := strings.TrimSpace(line[i+1:]); target != "" {
+						out = append(out, target)
+					}
+					return out
+				}
+				i++
+			}
+		default:
+			// Advance past this command to the next ';'.
+			for i < n && line[i] != ';' {
+				if line[i] == '\\' && i+1 < n {
+					i++
+				}
+				i++
+			}
+		}
+	}
+	return out
+}
+
 // onlyReads: name with args changes no file it names.
 func onlyReads(name string, args []string) bool {
 	writes := func(flags ...string) bool {
@@ -1222,7 +1391,7 @@ func onlyReads(name string, args []string) bool {
 	}
 	switch name {
 	case "sed":
-		return !writes("-i", "--in-place")
+		return !writes("-i", "--in-place", "-f", "--file") && len(sedWriteTargets(scanArgs(args, "ef", "--expression", "--file"))) == 0
 	case "find":
 		return !writes("-delete", "-exec", "-ok", "-fprint", "-fls")
 	case "git":
@@ -1279,6 +1448,13 @@ func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
 	if name == "wp" {
 		if h := wpAccessTamper(args); h != nil {
 			return h
+		}
+	}
+	if name == "sed" {
+		for _, target := range sedWriteTargets(scanArgs(args, "ef", "--expression", "--file")) {
+			if g.namesPolicy(target) {
+				return accessTamper("sed " + target)
+			}
 		}
 	}
 	if !onlyReads(name, args) {

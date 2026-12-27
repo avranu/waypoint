@@ -598,6 +598,12 @@ var (
 				return g("CODEX_SANDBOX") != "" || g("CODEX_SANDBOX_NETWORK_DISABLED") != ""
 			},
 		},
+		{
+			Name:          "cursor",
+			Label:         "Cursor",
+			AgentIdentity: "cursor",
+			Detect:        func(g func(string) string) bool { return g("CURSOR_AGENT") != "" },
+		},
 	}
 
 	agentByCLI = map[string]string{

@@ -498,7 +498,7 @@ func (g *guard) plainCopy(places []string, open []bool) bool {
 				return false
 			}
 		}
-		if !literal(p, openAt(open, i)) || strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "~/") || g.lost || (g.leftConfined && !filepath.IsAbs(dir)) || g.pathHit(dir) != nil {
+		if !literal(p, openAt(open, i)) || strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "~/") || g.lost || ((g.leftConfined || g.dirUncertain) && !filepath.IsAbs(dir)) || g.pathHit(dir) != nil {
 			return false
 		}
 	}
