@@ -1592,3 +1592,50 @@ func TestReviveHeldRoundsNotStarvedByWorkingClaudeSessions(t *testing.T) {
 		t.Fatalf("reviveHeldRounds gave %d working Claude sessions a step, want 0", claudeSteps)
 	}
 }
+
+// Audit 6964.20: on the sweep's path, replaced and restarted sibling rounds
+// don't count toward reviewInterruptsMax; one short of it is left alone, and
+// reaching it selects the round, which is escalated or recovered, never opened
+// without its review.
+func TestShipSettledRoundsDueRoundAndExclusions(t *testing.T) {
+	a, g, _, _, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-threshold", true)
+	now := a.s.nowMS()
+	if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET state = ? WHERE review_id = ?`, StepStopped, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = 'session cleared' WHERE id = ?`, RoundInterrupted, roundID); err != nil {
+		t.Fatal(err)
+	}
+	// Older siblings, so the round under test stays the newest of its task.
+	sibling := func(id int, reason string) {
+		t.Helper()
+		if _, err := a.s.db.W.Exec(`INSERT INTO work_log(id, issue_id, project_id, run_id, kind, state, session_id, user_id, agent, reason, created_at, updated_at)
+			SELECT ?, issue_id, project_id, run_id, 'review', 'interrupted', session_id, user_id, agent, ?, ?, ? FROM work_log WHERE id = ?`,
+			-id, reason, now-60_000, now-60_000, roundID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	untouched := func(when string) {
+		t.Helper()
+		a.s.shipSettledRounds(a.ctx)
+		a.s.Wait()
+		bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
+		if created, _, _, _ := g.snapshot(); len(created) != 0 || bp.FixAttempts != 0 || bp.RecoveryAttempts != 0 || bp.ShipStop != "" {
+			t.Fatalf("%s: round was selected: created=%d before_pr=%+v", when, len(created), bp)
+		}
+	}
+	sibling(1, roundReplaced)
+	sibling(2, roundRestarted)
+	sibling(3, "session cleared")
+	untouched("2 real interrupts beside replaced and restarted rows")
+	sibling(4, "session cleared")
+	a.s.shipSettledRounds(a.ctx)
+	a.s.Wait()
+	bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %d unarmed PRs at the interrupt limit, want 0", len(created))
+	}
+	if bp.FixAttempts == 0 && bp.RecoveryAttempts == 0 && bp.ShipStop == "" {
+		t.Fatalf("round at %d interrupts was not selected: %+v", reviewInterruptsMax, bp)
+	}
+}

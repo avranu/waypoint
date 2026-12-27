@@ -496,3 +496,69 @@ func TestWP2622ExplicitOptOutsStillWork(t *testing.T) {
 		t.Fatalf("MergePR(WhenReady) on explicit skip-review PR = %+v, %v", mres, err)
 	}
 }
+
+// Audit 6964.19: Waypoint's ship of a cleanly finished round of an ended run
+// opens and arms the pull request without opening a run for a session that is
+// gone. (The move to In Review still records its closed, sessionless "done"
+// run.)
+func TestWP2622EndedSessionShipOpensNoPhantomRun(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1 := e.review("Merge loses an update")
+	e.mark(r1, "rejected")
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	e.stopWith("Waiting for the check of my marks.")
+	e.endSession()
+	e.expireRun(r1)
+	runs := func() (n int) {
+		t.Helper()
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM agent_runs WHERE ended_at IS NULL OR session_id IS NOT NULL`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := runs()
+	e.endCheck(e.box, "done")
+	e.s.Wait()
+	// The check's end closed the round as done; this ships it.
+	if _, err := e.s.advanceRound(e.ctx, r1); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	if len(e.g.created) != 1 {
+		t.Fatalf("opened %d PRs, want 1", len(e.g.created))
+	}
+	var armed sql.NullInt64
+	if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'wp-1-first' ORDER BY id DESC LIMIT 1`).Scan(&armed); err != nil || !armed.Valid {
+		t.Fatalf("PR not armed (%v)", err)
+	}
+	if after := runs(); after != before {
+		t.Fatalf("shipping opened %d runs for the ended session, want 0", after-before)
+	}
+}
+
+// Audit 6964.24: a fixer job that can't be recorded on its round is cancelled,
+// so it never pushes unseen beside a second one.
+func TestWP2622PrePRFixerCancelsUnrecordedJob(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1 := e.review("Data race on map write")
+	e.doneRound(r1)
+	e.endSession()
+	e.expireRun(r1)
+	e.setClock(e.clockNow().Add(time.Minute))
+	e.exec(`CREATE TRIGGER nofixid BEFORE UPDATE ON work_log
+		WHEN NEW.before_pr != '' AND json_extract(NEW.before_pr, '$.fix_job_id') > 0
+		BEGIN SELECT RAISE(ABORT, 'database is busy'); END`)
+	if err := e.s.dispatchPrePRFixer(e.ctx, r1, "test"); err == nil {
+		t.Fatal("dispatchPrePRFixer returned nil when its job couldn't be recorded")
+	}
+	var state string
+	if err := e.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE source = 'review_fix' ORDER BY id LIMIT 1`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "cancelled" {
+		t.Fatalf("unrecorded fixer job = %q, want cancelled", state)
+	}
+	e.s.Wait()
+}

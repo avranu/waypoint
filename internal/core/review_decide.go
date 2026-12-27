@@ -102,7 +102,9 @@ type roundIn struct {
 	// (the check settled, the round ended, the audit ended).
 	SinceStart, SinceChange time.Duration
 	// Automated pre-PR review recovery and bounded runner fixer state (WP-2622, WP-ADR176).
-	FixJobActive        bool
+	FixJobActive bool
+	// FixJobQueued: the active fixer is still waiting for a runner.
+	FixJobQueued        bool
 	FixAttempts         int
 	SinceFix            time.Duration
 	RecoveryAuditActive bool
@@ -221,18 +223,43 @@ func (in roundIn) structuredAuditDone() bool {
 	return in.Own || (in.Audit == AuditDone && !in.ReadNothing)
 }
 
+// actionableAudit says the round's completed audit left something a fixer can
+// act on: it is never audited again.
+func (in roundIn) actionableAudit() bool {
+	return in.Audit == AuditDone && !in.ReadNothing &&
+		(in.Undecided > 0 || in.Check == checkDisagreed || in.Check == checkResolvedFixed)
+}
+
+// settledByCheck: a failed or interrupted round whose structured audit has
+// every finding decided and its marks checked (a fixer's, say) is reviewed.
+func (in roundIn) settledByCheck() bool {
+	return (in.State == RoundFailed || in.State == RoundInterrupted) && in.structuredAuditDone() &&
+		in.Undecided == 0 && (in.Check == checkAgreed || in.Check == checkResolvedNoFix)
+}
+
+// fixerWait is the wait on a pre-PR fixer still on the branch, which has not
+// pushed yet whatever it has marked: a queued one is given the long queue
+// wait, a running one its job's time from when it started.
+func (in roundIn) fixerWait() (roundOut, bool) {
+	limit := time.Duration(roundWallTimeout(babysitJobTimeout)) * time.Second
+	if in.FixJobQueued {
+		limit = reviewAuditWait
+	}
+	if !in.FixJobActive || in.SinceFix >= limit {
+		return roundOut{}, false
+	}
+	return roundOut{Do: doWait, For: "the pre-PR review fixer on the pushed branch", Until: limit - in.SinceFix}, true
+}
+
 // fixOrEscalate routes an unsettled pre-PR review round with actionable audit
 // findings to a bounded pre-PR runner fixer on the pushed branch (or waits if
 // one is already running within its timeout), and escalates via human request
 // without opening an unarmed PR once attempts are exhausted or no actionable
 // findings exist (WP-2622, WP-ADR176).
 func fixOrEscalate(in roundIn, why string) roundOut {
-	actionable := in.Audit == AuditDone && !in.ReadNothing &&
-		(in.Undecided > 0 || in.Check == checkDisagreed || in.Check == checkResolvedFixed)
-	if actionable {
-		fixWait := time.Duration(roundWallTimeout(babysitJobTimeout)) * time.Second
-		if in.FixJobActive && in.SinceFix < fixWait {
-			return roundOut{Do: doWait, For: "the pre-PR review fixer on the pushed branch", Until: max(fixWait-in.SinceFix, 0)}
+	if in.actionableAudit() {
+		if out, ok := in.fixerWait(); ok {
+			return out
 		}
 		if in.FixAttempts < prePRFixMaxAttempts {
 			return roundOut{Do: doFix, Why: why}
@@ -247,8 +274,7 @@ func fixOrEscalate(in roundIn, why string) roundOut {
 // audit already completed with actionable findings, it never re-runs the audit
 // and delegates to fixOrEscalate instead (WP-2758).
 func recoverOrEscalate(in roundIn, why string) roundOut {
-	if in.Audit == AuditDone && !in.ReadNothing &&
-		(in.Undecided > 0 || in.Check == checkDisagreed || in.Check == checkResolvedFixed) {
+	if in.actionableAudit() {
 		return fixOrEscalate(in, why)
 	}
 	if in.Unshipped {
@@ -395,6 +421,9 @@ func decideRound(in roundIn) roundOut {
 		}
 		return roundOut{Do: doWait, For: "the review round its decision scheduled", Until: left(heldScreenWait, in.SinceChange)}
 	}
+	if out, ok := in.fixerWait(); ok {
+		return out
+	}
 	switch in.Check {
 	case checkQueued, checkRunning:
 		if in.SinceChange >= checkPatience+heldScreenWait {
@@ -468,6 +497,9 @@ func decideRound(in roundIn) roundOut {
 	if in.Release == "" {
 		return roundOut{Do: doHold, Why: "the review " + in.State}
 	}
+	if in.settledByCheck() {
+		return roundOut{Do: doShip}
+	}
 	return recoverOrEscalate(in, in.Release)
 }
 
@@ -512,9 +544,8 @@ func decideEnded(in roundIn) roundOut {
 		if out, ok := noReviewAnswer(in); ok {
 			return out
 		}
-		fixWait := time.Duration(roundWallTimeout(babysitJobTimeout)) * time.Second
-		if in.FixJobActive && in.SinceFix < fixWait {
-			return roundOut{Do: doWait, For: "the pre-PR review fixer on the pushed branch", Until: max(fixWait-in.SinceFix, 0)}
+		if out, ok := in.fixerWait(); ok {
+			return out
 		}
 		if in.Undecided > 0 {
 			return fixOrEscalate(in, fmt.Sprintf("%s the review found weren't decided and the session ended", plural1(in.Undecided, "thing")))
@@ -543,6 +574,12 @@ func decideEnded(in roundIn) roundOut {
 	case RoundFailed, RoundSkipped, RoundInterrupted:
 		if in.Release == "" {
 			return left("a person's decision, or a new ask for the review, stands")
+		}
+		if out, ok := in.fixerWait(); ok {
+			return out
+		}
+		if in.settledByCheck() {
+			return roundOut{Do: doShip}
 		}
 		return recoverOrEscalate(in, in.Release)
 	}
@@ -589,8 +626,9 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 			}
 			if jerr == nil && job != nil && (job.State == "queued" || job.State == "running") {
 				in.FixJobActive = true
+				in.FixJobQueued = job.State == "queued"
 				fixAt := bp.FixAt
-				if fixAt == 0 && job.StartedAt != nil {
+				if !in.FixJobQueued && job.StartedAt != nil {
 					fixAt = job.StartedAt.UnixMilli()
 				}
 				if fixAt > 0 {
@@ -609,6 +647,9 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 				recAt := bp.RecoveryAt
 				if recAt == 0 && !ra.CreatedAt.IsZero() {
 					recAt = ra.CreatedAt.UnixMilli()
+				}
+				if ra.Status == AuditRunning && ra.StartedAt != nil {
+					recAt = ra.StartedAt.UnixMilli()
 				}
 				if recAt > 0 {
 					in.SinceRecovery = time.Duration(max(now-recAt, 0)) * time.Millisecond

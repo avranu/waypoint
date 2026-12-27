@@ -89,8 +89,9 @@ func TestRoundStepSurvivesRevive(t *testing.T) {
 }
 
 // The round interrupted for the last time, whose session then just
-// stops, is released like a round that failed: Waypoint opens the pull
-// request and says why.
+// stops, never opens an unarmed pull request (WP-2622, WP-ADR176): Waypoint
+// dispatches bounded recovery or escalates and notifies the person with the
+// interruption count.
 func TestRoundInterruptedForTheLastTimeIsReleased(t *testing.T) {
 	a, g, _ := heldEnv(t)
 	for range reviewInterruptsMax {
@@ -114,15 +115,22 @@ func TestRoundInterruptedForTheLastTimeIsReleased(t *testing.T) {
 	}
 	a.tick(time.Minute)
 	a.s.Wait()
-	if len(g.created) != 1 {
-		t.Fatalf("opened %d pull requests; step = %+v; rounds = %v", len(g.created), a.step(), a.rounds())
+	if len(g.created) != 0 {
+		t.Fatalf("opened %d unarmed pull requests, want 0; step = %+v; rounds = %v", len(g.created), a.step(), a.rounds())
 	}
-	var n int
-	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%interrupted%' AND body LIKE '%3%'`, a.admin.User.ID, NotifyAutopilot).Scan(&n); err != nil {
-		t.Fatal(err)
+	id := a.heldRound()
+	bp := roundBeforePR(a.ctx, a.s.db.R, id)
+	if bp == nil || (bp.RecoveryAttempts == 0 && bp.ShipStop == "") {
+		t.Fatalf("expected recovery or escalation after %d interrupts, got before_pr=%+v", reviewInterruptsMax, bp)
 	}
-	if n == 0 {
-		t.Errorf("no notice says the round was interrupted 3 times; last = %q", a.lastNotice())
+	if bp.ShipStop != "" {
+		var n int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND body LIKE '%interrupted%' AND body LIKE '%3%'`, a.admin.User.ID, NotifyAutopilot).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			t.Errorf("no notice says the round was interrupted 3 times; last = %q", a.lastNotice())
+		}
 	}
 }
 

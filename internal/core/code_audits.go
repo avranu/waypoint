@@ -4079,9 +4079,9 @@ func (s *Service) auditToChange(ctx context.Context, actor *Actor, id int64) (*C
 }
 
 // auditToMark reads an audit whose findings the actor may record verdicts
-// on: one it may change, or, for a babysitting round's own job token (which
-// has no audits.run: it can't ask for audits, which spend credit), an audit
-// of the pull request that round is working on. Without it a round undid
+// on: one it may change, or, for a babysitting round's or pre-PR fixer's own
+// job token (which has no audits.run: it can't ask for audits, which spend
+// credit), an audit of what that job is working on. Without it a round undid
 // what a footprint check named and couldn't say so, and the finding held
 // the pull request for good (WP-750).
 func (s *Service) auditToMark(ctx context.Context, actor *Actor, id int64) (*CodeAudit, error) {
@@ -4106,11 +4106,18 @@ func (s *Service) auditToMark(ctx context.Context, actor *Actor, id int64) (*Cod
 }
 
 // roundOnAudit: job is the running round of a babysit of the pull request
-// audit id is of.
+// audit id is of, or the running pre-PR fixer of the review round audit id is
+// of.
 func (s *Service) roundOnAudit(ctx context.Context, job, id int64) bool {
 	var one int
 	return s.db.R.QueryRowContext(ctx, `SELECT 1 FROM babysits b JOIN code_audits a ON a.pr_id = b.pr_id
-		WHERE b.job_id = ? AND b.ended_at IS NULL AND a.id = ?`, job, id).Scan(&one) == nil
+		WHERE b.job_id = ? AND b.ended_at IS NULL AND a.id = ?
+		UNION ALL
+		SELECT 1 FROM runner_jobs j JOIN work_log w ON w.id = j.source_id AND w.kind = 'review' JOIN code_audits a ON a.id = ?
+		WHERE j.id = ? AND j.source = 'review_fix' AND j.state = 'running'
+			AND (a.id = w.audit_id OR a.request_key = 'review-round:' || w.id
+				OR (a.request_key >= 'review-round:' || w.id || ':' AND a.request_key < 'review-round:' || w.id || ';'))
+		LIMIT 1`, job, id, id, job).Scan(&one) == nil
 }
 
 func cancelActorName(actor *Actor) string {
@@ -5057,7 +5064,7 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	rest, ok := strings.CutPrefix(key, "review-round:")
 	num, kind, _ := strings.Cut(rest, ":")
 	round, err := strconv.ParseInt(num, 10, 64)
-	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other" && !isFamilyAuditKey(key)) || carried {
+	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other" && !strings.HasPrefix(kind, "recover:") && !isFamilyAuditKey(key)) || carried {
 		return nil
 	}
 	if isFamilyAuditKey(key) {

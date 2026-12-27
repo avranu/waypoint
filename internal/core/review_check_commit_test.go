@@ -1380,8 +1380,8 @@ func TestWP2120StopWithRunningSubagentDoesNotShipCheckResolved(t *testing.T) {
 }
 
 // Audit 2837.1: when a checkResolvedFixed round's run/session ends before the
-// fix is pushed (doReleaseAfterRunEnded), advanceRound must still persist
-// before_pr.unchecked_post_check so MergePR/autoArm refuse to arm the stale commit.
+// fix is pushed, no pull request opens: the round goes to the pre-PR fixer on
+// the pushed branch (WP-2622).
 func TestWP2120CheckResolvedFixedEndedRunReleasePersistsUnarmedBlock(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
 	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "critical", "Unchecked auth bypass")
@@ -2010,10 +2010,10 @@ func TestWP2120PostDecisionFollowupCheckNewsNotCancelledAsEnded(t *testing.T) {
 	}
 }
 
-// Audit 2865.3: releasing a round that has an unpushed post-check fix while
-// another check finding is still undecided (in.Check == checkDisagreed), or an
-// unfinished commit-keyed follow-up check on ended run (doReleaseAfterRunEnded),
-// must still persist before_pr.unchecked_post_check so MergePR refuses to arm.
+// Audit 2865.3: a round with an unpushed post-check fix while another check
+// finding is still undecided (in.Check == checkDisagreed), or with an
+// unfinished commit-keyed follow-up check on an ended run, opens no pull
+// request (WP-2622): the first goes to the pre-PR fixer.
 func TestWP2120CheckDisagreedWithUnpushedFixReleasePersistsUnarmedBlock(t *testing.T) {
 	t.Run("checkDisagreed with one unpushed fix and one open finding", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})

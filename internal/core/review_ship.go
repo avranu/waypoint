@@ -217,11 +217,20 @@ func (s *Service) continueAfterCheck(ctx context.Context, auditID int64) {
 	}
 	if r.state != RoundRunning {
 		bp := roundBeforePR(ctx, s.db.R, round)
-		if r.state != RoundDone || bp == nil {
+		if bp == nil {
 			return
 		}
-		open, oerr := roundRunOpen(ctx, s.db.R, round)
-		if oerr != nil || (open && bp.FixAttempts == 0 && bp.RecoveryAttempts == 0) {
+		switch r.state {
+		case RoundDone:
+			open, oerr := roundRunOpen(ctx, s.db.R, round)
+			if oerr != nil || (open && bp.FixAttempts == 0 && bp.RecoveryAttempts == 0) {
+				return
+			}
+		case RoundFailed, RoundInterrupted:
+			if bp.FixAttempts == 0 {
+				return
+			}
+		default:
 			return
 		}
 	}

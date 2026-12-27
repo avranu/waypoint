@@ -772,8 +772,10 @@ func TestFailedRoundDecidedAtShip(t *testing.T) {
 		if _, err := e.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = 'the session went away', ended_at = ? WHERE id = ?`, RoundFailed, e.clockNow().UnixMilli(), id); err != nil {
 			t.Fatal(err)
 		}
-		if res, err := e.ship(e.task.Key, ShipPR); err != nil || res.Pull == nil {
-			t.Fatalf("ship = %+v, %v", res, err)
+		// Never reviewed: a new round reviews it (WP:R-677), and nothing is
+		// decided about the one that never ran.
+		if res, err := e.ship(e.task.Key, ShipPR); err != nil || res.Pull != nil || res.Held == "" || e.newestRoundID() == id {
+			t.Fatalf("ship = %+v, %v; want held on a new round", res, err)
 		}
 		var n int
 		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM review_again_decisions`).Scan(&n); err != nil || n != 0 {
