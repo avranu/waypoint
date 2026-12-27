@@ -851,7 +851,10 @@ steers or clears one in effect.
 
 ## CLI
 
-    GET /cli                          install script (curl -fsSL <server>/cli | sh)
+    GET /cli                          install script (curl -fsSL <server>/cli | sh; PowerShell: irm <server>/cli.ps1 | iex)
+    GET /setup                        install + wp setup (curl -fsSL <server>/setup | sh; PowerShell: irm <server>/setup.ps1 | iex)
+    GET /cli.ps1                      PowerShell install script
+    GET /setup.ps1                    PowerShell install + wp setup script
     GET /cli/{wp-<os>-<arch>|SHA256SUMS}
     POST /cli/login {"name","agent"}  device login: {device_code, user_code, verification_url, interval}
     POST /cli/login/poll {"device_code"}   {"status":"pending"} or {"status":"approved","token"}
