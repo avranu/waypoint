@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // HookCheckout is one checkout's git state, as a Stop or SessionStart
@@ -421,6 +423,11 @@ func (s *Service) strandOnEnd(ctx context.Context, t *tx, x *AgentSession, ev *H
 		if i.ClaimedBy != "" && i.ClaimedBy != h.agent && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now {
 			continue
 		}
+		if held, serr := s.liveHeldStageTx(ctx, t, i, x.ID, now); serr != nil {
+			return serr
+		} else if held != nil {
+			continue
+		}
 		w := pickWork(i.Key, len(list), ws, func(k string) bool { return s.taskExists(ctx, t, k) })
 		if w == nil {
 			continue
@@ -782,13 +789,10 @@ func (s *Service) sweepStranded(ctx context.Context) error {
 						}
 					}
 				}
-				if s.stages != nil {
-					if active, serr := s.stages.ActiveStage(ctx, i.ID); serr != nil {
-						return serr
-					} else if active != nil && active.SessionID != nil && *active.SessionID > 0 &&
-						s.stageBoundSessionLive(ctx, i, *active.SessionID, active.UpdatedAt.UnixMilli(), now) {
-						return nil
-					}
+				if held, serr := s.liveHeldStageTx(ctx, t, i, 0, now); serr != nil {
+					return serr
+				} else if held != nil {
+					return nil
 				}
 				return s.strand(ctx, t, i, agent, false, ptrInt64(session), w)
 			})
@@ -797,6 +801,31 @@ func (s *Service) sweepStranded(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// liveHeldStageTx returns iss's current held structured stage (working,
+// reviewing, revising, or failed) if it is bound to a live session other than
+// excludeSession (pass 0 to match any live session) (WP-2679).
+func (s *Service) liveHeldStageTx(ctx context.Context, t *tx, iss *Issue, excludeSession, now int64) (*StructuredStageRun, error) {
+	if s.stages == nil || iss == nil || iss.ID == 0 {
+		return nil, nil
+	}
+	var (
+		txArg *kernel.Tx
+		q     queryer = s.db.R
+	)
+	if t != nil {
+		txArg = t.Tx
+		q = t
+	}
+	st, err := s.stages.HeldStageTx(ctx, txArg, iss.ID)
+	if err != nil || st == nil || st.SessionID == nil || *st.SessionID <= 0 || *st.SessionID == excludeSession {
+		return nil, err
+	}
+	if !s.stageBoundSessionLiveTx(ctx, q, iss, *st.SessionID, st.UpdatedAt.UnixMilli(), now) {
+		return nil, nil
+	}
+	return st, nil
 }
 
 // stageBoundSessionLive reports whether session boundID is still actively

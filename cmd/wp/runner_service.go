@@ -264,27 +264,31 @@ func keepInstalled(c *cli, o *runnerOpts) {
 	}
 }
 
-// installedService reads the settings from the installed systemd unit's
-// command line, for a runner installed before wp saved them; nil when there
+// installedService reads the settings from the installed service's
+// configuration, for a runner installed before wp saved them; nil when there
 // is none.
 func installedService() *runnerInstalled {
-	if runtime.GOOS != "linux" {
-		return nil
-	}
-	path, err := unitPath()
-	if err != nil {
-		return nil
-	}
-	b, err := os.ReadFile(path) // #nosec G304 -- our own unit file
-	if err != nil {
-		return nil
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if rest, ok := strings.CutPrefix(line, "ExecStart="); ok {
-			return parseRunnerArgs(systemdWords(rest))
+	switch runtime.GOOS {
+	case "linux":
+		path, err := unitPath()
+		if err != nil {
+			return nil
 		}
+		b, err := os.ReadFile(path) // #nosec G304 -- our own unit file
+		if err != nil {
+			return nil
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if rest, ok := strings.CutPrefix(line, "ExecStart="); ok {
+				return parseRunnerArgs(systemdWords(rest))
+			}
+		}
+		return nil
+	case "windows":
+		return installedWindowsService()
+	default:
+		return nil
 	}
-	return nil
 }
 
 // systemdWords splits an ExecStart line as systemdQuote wrote it.
@@ -401,6 +405,15 @@ type runnerInstalled struct {
 	NoAutoUpdate      bool     `json:"no_auto_update,omitempty"`
 }
 
+// installCLIHint returns the one-line CLI install command for this OS.
+func installCLIHint(server string) string {
+	s := orDash(server)
+	if runtime.GOOS == "windows" {
+		return "irm " + s + "/cli.ps1 | iex"
+	}
+	return "curl -fsSL " + s + "/cli | sh"
+}
+
 // prepareRunnerInstall checks the settings before anything is installed,
 // makes the allowed directories absolute, and returns the wp the service
 // will run.
@@ -421,7 +434,7 @@ func prepareRunnerInstall(c *cli, o *runnerOpts) (string, error) {
 		return "", c.usage("%v", err)
 	}
 	for i, d := range o.Allow {
-		if d == "~" || strings.HasPrefix(d, "~/") {
+		if d == "~" || strings.HasPrefix(d, "~/") || strings.HasPrefix(d, `~\`) {
 			continue
 		}
 		if abs, err := filepath.Abs(d); err == nil {
@@ -433,7 +446,7 @@ func prepareRunnerInstall(c *cli, o *runnerOpts) (string, error) {
 		return "", err
 	}
 	if throwawayBuild(exe) {
-		return "", errors.New("install the runner from an installed wp (curl -fsSL " + orDash(c.server()) + "/cli | sh), not a temporary build")
+		return "", errors.New("install the runner from an installed wp (" + installCLIHint(c.server()) + "), not a temporary build")
 	}
 	return exe, nil
 }
@@ -465,6 +478,8 @@ func installRunner(c *cli, exe string, o runnerOpts) error {
 		err = installSystemd(c, exe, o, env)
 	case "darwin":
 		err = installLaunchd(c, exe, o, env)
+	case "windows":
+		err = installWindows(c, exe, o, env)
 	default:
 		printManualRunner(c, exe, o)
 	}
@@ -679,6 +694,8 @@ func cmdRunnerRestart(c *cli, args []string) error {
 		return restartSystemd(c)
 	case "darwin":
 		return restartLaunchd(c)
+	case "windows":
+		return restartWindows(c)
 	default:
 		return fmt.Errorf("wp runner restart isn't supported on %s", runtime.GOOS)
 	}
@@ -903,6 +920,14 @@ func cmdRunnerUninstall(c *cli, args []string) error {
 			return err
 		}
 		c.println("Stopped the runner and removed", path)
+	case "windows":
+		removed, err := uninstallWindows(c)
+		if err != nil {
+			return err
+		}
+		if !removed {
+			return nil
+		}
 	default:
 		c.println("Nothing was installed on", runtime.GOOS+"; stop the runner with Ctrl-C.")
 		return nil
@@ -984,6 +1009,8 @@ func runnerService() (installed, running bool, desc string) {
 				return true, true, "launchd agent " + launchdLabel + ": loaded"
 			}
 		}
+	case "windows":
+		return windowsServiceStatus()
 	}
 	return false, false, "not installed (wp runner install)"
 }

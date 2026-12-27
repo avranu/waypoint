@@ -202,8 +202,8 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 			continue
 		}
 		claimLive := s.issueClaimLive(ctx, i)
-		activeStage, _, blocked, serr := s.checkActiveStageClaimTx(ctx, nil, actor, i, id, claimLive, now)
-		if serr != nil || blocked || reviewingStageBlocksHeldResume(activeStage, actor, claimLive) {
+		heldStage, _, blocked, serr := s.checkStageClaimTx(ctx, nil, actor, i, id, claimLive, now)
+		if serr != nil || blocked || reviewingStageBlocksHeldResume(heldStage, actor, claimLive) {
 			continue
 		}
 		if !q.Peek {
@@ -752,17 +752,7 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 		}
 	}
 	claimWasLive := s.issueClaimLiveTx(ctx, t, i, now)
-	activeStage, preserveStageSession, blocked, serr := s.checkActiveStageClaimTx(ctx, t, actor, i, id, claimWasLive, now)
-	if serr != nil {
-		return serr
-	}
-	if blocked {
-		if !explicit {
-			return errAlreadyClaimed
-		}
-		return stageHeldByLiveSessionErr("take", i, activeStage)
-	}
-	if hasFailed, recoverable, failed := s.staleFailedStageStatus(ctx, actor, id, i); hasFailed {
+	if hasFailed, recoverable, failed := s.staleFailedStageStatusTx(ctx, t, actor, id, i, now); hasFailed {
 		if !recoverable {
 			if !explicit {
 				return errAlreadyClaimed
@@ -776,6 +766,16 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 		if recovered != nil {
 			*recovered = true
 		}
+	}
+	heldStage, preserveStageSession, blocked, serr := s.checkStageClaimTx(ctx, t, actor, i, id, claimWasLive, now)
+	if serr != nil {
+		return serr
+	}
+	if blocked {
+		if !explicit {
+			return errAlreadyClaimed
+		}
+		return stageHeldByLiveSessionErr("take", i, heldStage)
 	}
 	if explicit {
 		if err := s.explicitStepRefusal(ctx, i, id); err != nil {
@@ -868,9 +868,9 @@ func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Act
 			}
 		}
 	}
-	// Atomically transfer or release active stage session ownership inside the
+	// Atomically transfer or release held stage session ownership inside the
 	// claim transaction so takeover never splits claim mutation from stage rebind (WP-2679).
-	if err := s.transferStageOwnershipTx(ctx, t, actor, activeStage, preserveStageSession); err != nil {
+	if err := s.transferStageOwnershipTx(ctx, t, actor, heldStage, preserveStageSession); err != nil {
 		return err
 	}
 	s.recordRun(ctx, t, actor, i.ID, id, opened)
@@ -944,11 +944,11 @@ func (s *Service) renewClaim(ctx context.Context, actor *Actor, issueID int64, i
 			return errAlreadyClaimed
 		}
 		claimLive := s.issueClaimLiveTx(ctx, t, i, now)
-		activeStage, preserveStageSession, blocked, err := s.checkActiveStageClaimTx(ctx, t, actor, i, id, claimLive, now)
+		heldStage, preserveStageSession, blocked, err := s.checkStageClaimTx(ctx, t, actor, i, id, claimLive, now)
 		if err != nil {
 			return err
 		}
-		if blocked || reviewingStageBlocksHeldResume(activeStage, actor, claimLive) {
+		if blocked || reviewingStageBlocksHeldResume(heldStage, actor, claimLive) {
 			return errAlreadyClaimed
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE issues SET claimed_until = ? WHERE id = ? AND claimed_by = ?`,
@@ -980,7 +980,7 @@ func (s *Service) renewClaim(ctx context.Context, actor *Actor, issueID int64, i
 				s.recordRunChanges(ctx, t, actor, i.ID, id)
 			}
 		}
-		return s.transferStageOwnershipTx(ctx, t, actor, activeStage, preserveStageSession)
+		return s.transferStageOwnershipTx(ctx, t, actor, heldStage, preserveStageSession)
 	})
 }
 
@@ -1804,11 +1804,21 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 			if where := s.heldElsewhereTx(ctx, t, actor, curIss.ID, id, now); where != "" {
 				return invalid("%s: %s", curIss.Key, where)
 			}
-			// Route through claimIssueTxRecoverable when the claiming session ended
-			// cleanly (leaving ClaimedBy set) or a failed stage needs recovery, so
-			// stale failed-batch archival and anti-self-reset always run (WP-2679).
-			if !s.issueClaimLiveTx(ctx, t, curIss, now) || s.hasFailedStage(ctx, curIss.ID) {
+			// Route through claimIssueTxRecoverable only when the claiming session
+			// ended cleanly (leaving ClaimedBy set) or when adopting a To Do
+			// reservation on a failed stage. A live holder resuming an In Progress
+			// task with a failed stage stays on the held path so it can continue
+			// fixing findings and run wp ship --review (WP-2679).
+			if !s.issueClaimLiveTx(ctx, t, curIss, now) {
 				held = false
+			} else if curIss.Status.Category == CatTodo {
+				hasFailed, ferr := s.hasFailedStageTx(ctx, t, curIss.ID)
+				if ferr != nil {
+					return ferr
+				}
+				if hasFailed {
+					held = false
+				}
 			}
 		}
 		var openedN int64
@@ -1817,12 +1827,12 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 				return cerr
 			}
 		} else {
-			activeStage, preserveStageSession, blocked, serr := s.checkActiveStageClaimTx(ctx, t, actor, curIss, id, true, now)
+			heldStage, preserveStageSession, blocked, serr := s.checkStageClaimTx(ctx, t, actor, curIss, id, true, now)
 			if serr != nil {
 				return serr
 			}
 			if blocked {
-				return stageHeldByLiveSessionErr("resume", curIss, activeStage)
+				return stageHeldByLiveSessionErr("resume", curIss, heldStage)
 			}
 			res, err := t.ExecContext(ctx, `UPDATE issues SET claimed_until = ? WHERE id = ? AND claimed_by = ?`, now+ClaimLease.Milliseconds(), curIss.ID, id)
 			if err != nil {
@@ -1839,7 +1849,7 @@ func (s *Service) agentResume(ctx context.Context, actor *Actor, ref, agent stri
 			}
 			openedN, _ = opened.RowsAffected()
 			s.recordRun(ctx, t, actor, curIss.ID, id, opened)
-			if err := s.transferStageOwnershipTx(ctx, t, actor, activeStage, preserveStageSession); err != nil {
+			if err := s.transferStageOwnershipTx(ctx, t, actor, heldStage, preserveStageSession); err != nil {
 				return err
 			}
 			t.emit(&Event{Kind: EvIssueUpdated, ProjectID: curIss.ProjectID, IssueID: curIss.ID, IssueKey: curIss.Key, Field: "claim", New: id})
