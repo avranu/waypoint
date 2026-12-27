@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -414,11 +415,13 @@ func TestBurnPruneLocksBeforeUnlinkAndNeverDropsFreshState(t *testing.T) {
 	burnDir := filepath.Join(c.dir, "burn")
 	now := time.Now()
 
-	// 1. Hold the session lock while pruning an aged state file and aged .tmp:
-	// neither may be removed while the lock is held.
+	// 1. Hold the session lock while pruning an aged state file, aged .live,
+	// and aged .tmp: none may be removed while the lock is held (c12181).
 	path := c.burnPath("concurrent")
+	livePath := strings.TrimSuffix(path, ".json") + ".live"
 	tmpPath := path + ".tmp"
 	touchWithAge(t, path, []byte(`{}`), now.Add(-burnStateMaxAge-24*time.Hour))
+	touchWithAge(t, livePath, []byte(`{}`), now.Add(-2*time.Hour))
 	touchWithAge(t, tmpPath, []byte(`{}`), now.Add(-2*time.Hour))
 
 	unlock, err := lockFileWithin(path+".lock", 0)
@@ -427,9 +430,20 @@ func TestBurnPruneLocksBeforeUnlinkAndNeverDropsFreshState(t *testing.T) {
 	}
 	pruneBurnDir(burnDir, now)
 	mustExist(t, path)
+	mustExist(t, livePath)
 	mustExist(t, tmpPath)
 	mustExist(t, path+".lock")
 	unlock()
+
+	// Once the lock is released and .live is still aged, pruneBurnDir removes it;
+	// if refreshed before pruning, it is kept.
+	pruneBurnDir(burnDir, now)
+	if _, err := os.Stat(livePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("c12181: unlocked aged .live file was not pruned: err=%v", err)
+	}
+	touchWithAge(t, livePath, []byte(`{"cost":1}`), now)
+	pruneBurnDir(burnDir, now)
+	mustExist(t, livePath)
 
 	// 2. Simulate a session resuming right after ReadDir saw an aged file:
 	// withBurnState rewrites path with a fresh mtime; pruneBurnStateFile
@@ -1189,4 +1203,82 @@ func TestMaybeSweepTempFilesPrunesStaleKeepsRecentAndRateLimits(t *testing.T) {
 
 	c.maybeSweepTempFiles(now.Add(61 * time.Minute))
 	mustNotExist(t, laterStale)
+}
+
+func TestTranscriptlessBurnTextInteractsSafelyWithPruneBurnDir(t *testing.T) {
+	c := &cli{dir: t.TempDir()}
+	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	origNow := burnNow
+	burnNow = func() time.Time { return start }
+	t.Cleanup(func() { burnNow = origNow })
+
+	// 1. Non-durable transcriptless session (no active hold/stop): burnText writes
+	// burn state (with TranscriptPath == "") and a .live file.
+	c.writePause(pauseCopy{
+		Guard: &guardCopy{
+			Policy:  &guardDefaults,
+			Checked: start,
+		},
+	})
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	text, stop := c.burnText(&hookEventInput{SessionID: "s-transcriptless-nondurable", ToolName: "Bash"})
+	if text != "" || stop != "" {
+		t.Fatalf("unexpected stop/text for non-durable transcriptless session: text=%q stop=%q", text, stop)
+	}
+	nonDurableState := c.burnPath("s-transcriptless-nondurable")
+	nonDurableLive := strings.TrimSuffix(nonDurableState, ".json") + ".live"
+	mustExist(t, nonDurableState)
+	mustExist(t, nonDurableLive)
+
+	// 2. Durable stopped transcriptless session (active quota hold): first call
+	// warns, and a tool call 11m later enforces the hold stop and persists
+	// Guard.Stopped with TranscriptPath == "".
+	c.writePause(pauseCopy{
+		Guard: &guardCopy{
+			Policy:  &guardDefaults,
+			Hold:    &guardHoldCopy{Rule: "hold", Reason: "weekly budget cap", Since: start.Add(-time.Minute), Until: start.Add(time.Hour)},
+			Checked: start,
+		},
+	})
+	warnText, stop := c.burnText(&hookEventInput{SessionID: "s-transcriptless-stopped", ToolName: "Bash"})
+	if !strings.Contains(warnText, "Quota guard: automation is held back") || stop != "" {
+		t.Fatalf("first transcriptless burnText under active hold = (text=%q, stop=%q), want warning only", warnText, stop)
+	}
+	burnNow = func() time.Time { return start.Add(11 * time.Minute) }
+	_, stop = c.burnText(&hookEventInput{SessionID: "s-transcriptless-stopped", ToolName: "Bash"})
+	if stop == "" {
+		t.Fatal("expected transcriptless burnText under active hold to stop session after 10m grace")
+	}
+	stoppedState := c.burnPath("s-transcriptless-stopped")
+	stoppedLive := strings.TrimSuffix(stoppedState, ".json") + ".live"
+	mustExist(t, stoppedState)
+	mustExist(t, stoppedLive)
+
+	var st burnState
+	if err := readJSON(stoppedState, &st); err != nil {
+		t.Fatalf("read stopped burn state: %v", err)
+	}
+	if st.TranscriptPath != "" {
+		t.Fatalf("transcriptless session unexpectedly set TranscriptPath=%q", st.TranscriptPath)
+	}
+	if st.Guard == nil || st.Guard.Stopped == "" {
+		t.Fatalf("expected durable Guard.Stopped on transcriptless session, got %+v", st.Guard)
+	}
+
+	// Age all files past burnStateMaxAge (8d) and guardLiveMaxAge (1h).
+	oldTime := start.Add(-burnStateMaxAge - 24*time.Hour)
+	for _, p := range []string{nonDurableState, nonDurableLive, stoppedState, stoppedLive} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pruneBurnDir(filepath.Join(c.dir, "burn"), start)
+
+	// Non-durable aged state and both stale .live files are pruned; durable stopped
+	// transcriptless state is conservatively preserved.
+	mustNotExist(t, nonDurableState)
+	mustNotExist(t, nonDurableLive)
+	mustNotExist(t, stoppedLive)
+	mustExist(t, stoppedState)
 }

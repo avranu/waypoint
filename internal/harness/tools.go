@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"maps"
 	"path"
 	"strconv"
 	"strings"
@@ -20,9 +21,143 @@ func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string
 		return normalizeGeminiTool(rawTool, rawArgs)
 	case "codex":
 		return normalizeCodexTool(rawTool, rawArgs)
+	case "opencode":
+		return normalizeOpenCodeTool(rawTool, rawArgs)
 	default:
 		return rawTool, rawArgs
 	}
+}
+
+func marshalToolInput(m map[string]any) json.RawMessage {
+	b, _ := json.Marshal(m)
+	return b
+}
+
+func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	m := decodeMap(rawArgs)
+	low := strings.ToLower(strings.TrimSpace(rawTool))
+	switch low {
+	case "bash", "shell":
+		if m != nil {
+			if cmd := firstString(m, "command", "cmd"); cmd != "" {
+				out := map[string]any{"command": cmd}
+				if cwd := firstString(m, "workdir", "cwd", "directory", "working_directory"); cwd != "" {
+					out["cwd"] = cwd
+				}
+				if t, ok := firstInt(m, "timeout"); ok && t > 0 {
+					out["timeout"] = t
+				}
+				if bg, ok := firstBool(m, "run_in_background", "background", "is_background"); ok && bg {
+					out["run_in_background"] = true
+				}
+				return "Bash", marshalToolInput(out)
+			}
+		}
+		return "Bash", rawArgs
+	case "read":
+		if m != nil {
+			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
+				out := map[string]any{"file_path": p}
+				if off, ok := firstInt(m, "offset"); ok {
+					out["offset"] = off
+				}
+				if lim, ok := firstInt(m, "limit"); ok {
+					out["limit"] = lim
+				}
+				return "Read", marshalToolInput(out)
+			}
+		}
+		return "Read", rawArgs
+	case "write":
+		if m != nil {
+			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
+				out := map[string]any{"file_path": p}
+				if c, ok := m["content"].(string); ok {
+					out["content"] = c
+				}
+				return "Write", marshalToolInput(out)
+			}
+		}
+		return "Write", rawArgs
+	case "edit", "multiedit", "patch", "apply_patch":
+		if low == "apply_patch" || low == "patch" {
+			return normalizeCodexTool("apply_patch", rawArgs)
+		}
+		if m != nil {
+			if p := firstString(m, "filePath", "file_path", "path"); p != "" {
+				out := map[string]any{"file_path": p}
+				if oldStr, ok := m["oldString"].(string); ok {
+					out["old_string"] = oldStr
+				} else if oldStr, ok := m["old_string"].(string); ok {
+					out["old_string"] = oldStr
+				}
+				if newStr, ok := m["newString"].(string); ok {
+					out["new_string"] = newStr
+				} else if newStr, ok := m["new_string"].(string); ok {
+					out["new_string"] = newStr
+				}
+				return "Edit", marshalToolInput(out)
+			}
+		}
+		return "Edit", rawArgs
+	case "glob":
+		return "Glob", rawArgs
+	case "grep":
+		return "Grep", rawArgs
+	case "subagent", "task", "agent":
+		if m != nil {
+			out := maps.Clone(m)
+			if t := firstString(m, "agent", "subagent_type", "type"); t != "" {
+				out["subagent_type"] = t
+			}
+			if bg, ok := firstBool(m, "run_in_background", "background", "is_background"); ok && bg {
+				out["run_in_background"] = true
+			}
+			return ToolAgent, marshalCanonical(out, rawArgs)
+		}
+		return ToolAgent, rawArgs
+	case "question":
+		return "AskUserQuestion", normalizeOpenCodeQuestions(rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+// normalizeOpenCodeQuestions translates OpenCode's question schema (multiple)
+// into Waypoint's canonical AskUserQuestion schema (multiSelect) while
+// preserving existing question fields and options.
+func normalizeOpenCodeQuestions(rawArgs json.RawMessage) json.RawMessage {
+	m := decodeMap(rawArgs)
+	if m == nil {
+		return rawArgs
+	}
+	rawQs, ok := m["questions"].([]any)
+	if !ok || len(rawQs) == 0 {
+		return rawArgs
+	}
+	changed := false
+	qs := make([]any, len(rawQs))
+	for i, item := range rawQs {
+		qm, ok := item.(map[string]any)
+		if !ok {
+			qs[i] = item
+			continue
+		}
+		cp := maps.Clone(qm)
+		if _, hasMS := cp["multiSelect"]; !hasMS {
+			if mult, ok := cp["multiple"].(bool); ok {
+				cp["multiSelect"] = mult
+				changed = true
+			}
+		}
+		qs[i] = cp
+	}
+	if !changed {
+		return rawArgs
+	}
+	out := maps.Clone(m)
+	out["questions"] = qs
+	return marshalCanonical(out, rawArgs)
 }
 
 func decodeMap(raw json.RawMessage) map[string]any {
@@ -424,7 +559,7 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 			paths = append(paths, p)
 		}
 		var patch []string
-		for _, k := range []string{"command", "input", "patch"} {
+		for _, k := range []string{"command", "input", "patch", "patchText"} {
 			switch v := args[k].(type) {
 			case string:
 				patch = append(patch, v)

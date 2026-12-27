@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
@@ -41,9 +42,18 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	}
 	exe := hookExe()
 	name := adapter.Name()
+	wantSchema := adapter.SchemaVersion()
+	if name == "antigravity" {
+		cur := c.freshState()
+		if h := cur.HarnessHooks[name]; h != nil && h.Schema >= wantSchema && time.Since(h.Tried) >= hookRefreshEvery {
+			if ch, err := syncAntigravityHookSkills(false, true); err == nil && ch {
+				wantSchema = h.Schema + 1
+			}
+		}
+	}
 	path, ok := c.claimHookRefresh(
 		exe,
-		adapter.SchemaVersion(),
+		wantSchema,
 		func() string {
 			home, _ := os.UserHomeDir()
 			return adapter.ConfigPath(home, os.Getenv)
@@ -66,8 +76,10 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	if err != nil || !res.Present {
 		return
 	}
-	if name == "antigravity" && res.Changed {
-		_, _ = syncAntigravityHookSkills(false, false)
+	if name == "antigravity" {
+		if _, err := syncAntigravityHookSkills(false, false); err != nil {
+			return
+		}
 	}
 	c.recordHarnessHooks(name, path, res, exe, false)
 }

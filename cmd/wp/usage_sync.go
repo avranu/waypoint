@@ -160,13 +160,13 @@ func antigravitySiblingTranscript(logical string) string {
 func transcriptRootDir(p string) string {
 	clean := filepath.Clean(p)
 	sep := string(filepath.Separator)
-	if idx := strings.LastIndex(clean, sep+"projects"+sep); idx >= 0 {
-		return clean[:idx+len(sep+"projects")]
-	}
 	if strings.Contains(clean, sep+".system_generated"+sep+"logs"+sep) {
 		if idx := strings.LastIndex(clean, sep+"brain"+sep); idx >= 0 {
 			return clean[:idx+len(sep+"brain")]
 		}
+	}
+	if idx := strings.LastIndex(clean, sep+"projects"+sep); idx >= 0 {
+		return clean[:idx+len(sep+"projects")]
 	}
 	for _, marker := range []string{"archived_sessions", "sessions"} {
 		if idx := strings.LastIndex(clean, sep+marker+sep); idx >= 0 {
@@ -464,6 +464,11 @@ func discoverTranscripts(root string, since time.Duration, only []string) ([]usa
 		for _, p := range only {
 			if af, ok := antigravityUsageFileOfPath(p); ok {
 				add(af)
+				continue
+			}
+			// Non-Claude harness transcripts (e.g. Codex rollouts) are archived
+			// by archiveTranscripts via harnessFileOfPath, not parsed as Claude JSONL.
+			if _, ok := harnessFileOfPath(p); ok {
 				continue
 			}
 			addSession(p)

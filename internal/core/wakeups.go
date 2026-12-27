@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -309,8 +310,10 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	isNonClaude := cliName != "" && cliName != "claude"
 	t3Thread := cleanT3ThreadID(rawT3)
 	tmuxPane := cleanTmuxPane(rawPane)
+	useT3Fallback := false
+	lapsed := !sessionWithinWakeupWindow(lastSeen, nowMS, t3Thread != "")
 	effState := sessionState(state, lastSeen, nowMS)
-	if endedAt.Valid || state == SessionEnded || !sessionWithinWakeupWindow(lastSeen, nowMS, t3Thread != "") {
+	if endedAt.Valid || state == SessionEnded || lapsed {
 		state = SessionEnded
 	}
 	if isNonClaude {
@@ -320,6 +323,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		}
 		switch {
 		case t3Thread != "":
+			useT3Fallback = true
 			// T3 Code's `t3 thread send` queues without interrupting a busy
 			// thread, so non-Claude T3 sessions don't need a Stop hook to
 			// transition to idle first (active AwaitShipNews holds are still
@@ -347,7 +351,13 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		if state != SessionEnded && waiting && state == SessionWorking && stopped.Valid {
 			state = SessionIdle
 		}
-		if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
+		// T3-hosted Claude Code threads (Agent SDK / mcp:launch:*) terminate
+		// their subprocess and emit SessionEnd when ending a turn to wait for
+		// stage/audit processing; they remain wakeable via `t3 thread send`
+		// until they lapse (WP-2671).
+		if t3Thread != "" && !lapsed && (state == SessionEnded || (state == SessionIdle && (cli == "" || !cliSessionRE.MatchString(cli)))) {
+			useT3Fallback = true
+		} else if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
 			skip("the session is " + state + " (a working agent reads it at its next stop; an ended one at its next start)")
 			return false
 		}
@@ -362,9 +372,18 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	if t3Thread != "" {
 		var headID int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+		err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 			WHERE user_id = ? AND t3_thread_id = ? AND ended_at IS NULL AND state != ?
-			ORDER BY last_seen_at DESC, id DESC LIMIT 1`, user, t3Thread, SessionEnded).Scan(&headID); err != nil || (headID != 0 && headID != sessionID) {
+			ORDER BY last_seen_at DESC, id DESC LIMIT 1`, user, t3Thread, SessionEnded).Scan(&headID)
+		if errors.Is(err, sql.ErrNoRows) && useT3Fallback && state == SessionEnded {
+			var latestID int64
+			if lerr := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+				WHERE user_id = ? AND t3_thread_id = ?
+				ORDER BY last_seen_at DESC, id DESC LIMIT 1`, user, t3Thread).Scan(&latestID); lerr != nil || latestID != sessionID {
+				skip("a newer session is active on this T3 thread")
+				return false
+			}
+		} else if err != nil || (headID != 0 && headID != sessionID) {
 			skip("a newer session is active on this T3 thread")
 			return false
 		}
@@ -373,7 +392,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		skip("no runner is online on " + machine)
 		return false
 	}
-	if isNonClaude {
+	if isNonClaude || useT3Fallback {
 		// When a real runner row exists on this machine, verify it supports
 		// the required push transport so an older runner doesn't fail-loop on
 		// the batch (tests that replace runnerOnline without a DB runner row
@@ -431,7 +450,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		kind, _ := stepKeySource(m.stepKey)
 		return kind == "request"
 	}
-	if isNonClaude && (len(autoMsgs) > 0 || len(reqs) > 0 || slices.ContainsFunc(personMsgs, handedDecision)) {
+	if (isNonClaude || useT3Fallback) && (len(autoMsgs) > 0 || len(reqs) > 0 || slices.ContainsFunc(personMsgs, handedDecision)) {
 		var recentFails int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM message_batches b
 			JOIN runner_jobs j ON j.source = ? AND j.source_id = b.id
@@ -443,6 +462,17 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			autoMsgs = nil
 			reqs = nil
 			personMsgs = slices.DeleteFunc(personMsgs, handedDecision)
+		}
+	}
+	if useT3Fallback {
+		// When falling back to T3 push delivery, never pass an invalid cli_id
+		// into MessageJob (checkRunnerInput rejects malformed non-empty cli_id)
+		// and ensure CLI is set so T3-only jobs always name a harness.
+		if cli != "" && !cliSessionRE.MatchString(cli) {
+			cli = ""
+		}
+		if cliName == "" {
+			cliName = "claude"
 		}
 	}
 	// Keep person words/decisions and automated news in separate batches so
@@ -783,14 +813,24 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 	idleCutoff := now - sessionIdleAfter.Milliseconds()
 	repostCutoff := now - repostNewsAfter.Milliseconds()
 	afterID := s.repostNewsAfterID.Load()
-	const eligibleSessionSQL = `x.ended_at IS NULL AND x.state != ?
-		AND ((x.t3_thread_id != '' AND x.last_seen_at > ?) OR x.last_seen_at > ?)
-		AND x.left_alone_at IS NULL
-		AND ` + isCurrentT3ThreadHeadXSQL + `
+	const eligibleSessionSQL = `x.left_alone_at IS NULL
 		AND (
-			((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
-			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id != '')
-			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
+			(x.ended_at IS NULL AND x.state != ?
+				AND ((x.t3_thread_id != '' AND x.last_seen_at > ?) OR x.last_seen_at > ?)
+				AND ` + isCurrentT3ThreadHeadXSQL + `
+				AND (
+					((x.cli = '' OR x.cli = 'claude') AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL)))
+					OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id != '')
+					OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
+				))
+			OR (x.t3_thread_id != '' AND (x.cli = '' OR x.cli = 'claude') AND x.last_seen_at > ?
+				AND (x.ended_at IS NOT NULL OR x.state IN (?, ?))
+				AND (
+					(x.ended_at IS NULL AND x.state != 'ended' AND ` + isCurrentT3ThreadHeadXSQL + `)
+					OR ((x.ended_at IS NOT NULL OR x.state = 'ended')
+						AND NOT EXISTS (SELECT 1 FROM agent_sessions h WHERE h.user_id = x.user_id AND h.t3_thread_id = x.t3_thread_id AND h.ended_at IS NULL AND h.state != 'ended')
+						AND x.id = (SELECT h.id FROM agent_sessions h WHERE h.user_id = x.user_id AND h.t3_thread_id = x.t3_thread_id ORDER BY h.last_seen_at DESC, h.id DESC LIMIT 1))
+				))
 		)`
 	// #nosec G202 -- decidedStates is a package constant of fixed request state names.
 	query := `SELECT sid FROM (
@@ -816,11 +856,13 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 		SessionEnded, t3Cutoff, endedCutoff,
 		SessionIdle, SessionWorking,
 		SessionIdle, SessionWorking, idleCutoff,
+		t3Cutoff, SessionEnded, SessionIdle,
 		repostCutoff, afterID,
 		repostCutoff,
 		SessionEnded, t3Cutoff, endedCutoff,
 		SessionIdle, SessionWorking,
 		SessionIdle, SessionWorking, idleCutoff,
+		t3Cutoff, SessionEnded, SessionIdle,
 		afterID, repostNewsScanMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "queued news to post again", "err", err)

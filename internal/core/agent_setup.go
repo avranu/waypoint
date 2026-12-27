@@ -76,6 +76,8 @@ func machineFileKind(p string) string {
 		return fileMCP
 	case p == ".gemini/config/hooks.json":
 		return fileSettings
+	case p == ".config/opencode/plugins/waypoint/index.js":
+		return fileHookScript
 	case strings.HasPrefix(p, ".gemini/config/hooks/") && strings.Count(p, "/") == 3:
 		return fileHookScript
 	case strings.HasPrefix(p, ".gemini/config/rules/") && strings.HasSuffix(p, ".md"):

@@ -343,7 +343,7 @@ func transcriptAuthorFamily(authorModel, sessionModel, sessionCLI string) string
 		return "claude"
 	case "codex":
 		return "gpt"
-	case "antigravity":
+	case "antigravity", "gemini-cli":
 		return "gemini"
 	}
 	return ""

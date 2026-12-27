@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -703,7 +704,7 @@ func pruneBurnDir(burnDir string, now time.Time) {
 	}
 	hasState := make(map[string]bool)
 	deferredByBase := make(map[string][]os.DirEntry)
-	var states, ciFiles, tmpFiles, lockFiles []os.DirEntry
+	var states, liveFiles, ciFiles, tmpFiles, lockFiles []os.DirEntry
 	for _, e := range ents {
 		if e.IsDir() {
 			continue
@@ -711,9 +712,7 @@ func pruneBurnDir(burnDir string, now time.Time) {
 		name := e.Name()
 		switch {
 		case strings.HasSuffix(name, ".live"):
-			if info, err := e.Info(); err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > guardLiveMaxAge {
-				_ = os.Remove(filepath.Join(burnDir, name))
-			}
+			liveFiles = append(liveFiles, e)
 		case strings.HasSuffix(name, ".ci.json"):
 			ciFiles = append(ciFiles, e)
 		case strings.HasSuffix(name, ".json"):
@@ -768,6 +767,23 @@ func pruneBurnDir(burnDir string, now time.Time) {
 		if fi, err := os.Lstat(ciPath); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > burnStateMaxAge {
 			_ = os.Remove(ciPath)
 		}
+	}
+
+	for _, e := range liveFiles {
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= guardLiveMaxAge {
+			continue
+		}
+		path := filepath.Join(burnDir, e.Name())
+		lockPath := strings.TrimSuffix(path, ".live") + ".json.lock"
+		unlock, ok := tryLockAt(lockPath, now, staleLockAge)
+		if !ok {
+			continue
+		}
+		if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > guardLiveMaxAge {
+			_ = os.Remove(path)
+		}
+		unlock()
 	}
 
 	for _, e := range tmpFiles {
@@ -1277,12 +1293,65 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 // autopilot cleared (/clear: a new id under the old WAYPOINT_SESSION) reads as
 // nested until its first prompt, as every fresh unattended session used to.
 func nestedSession(session string) bool {
-	for _, k := range []string{"WAYPOINT_SESSION", "CLAUDE_CODE_SESSION_ID"} {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" && v != session {
+	for _, k := range harness.SessionEnvVars {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" && v != session && harness.SanitizeSessionID(v) != session {
 			return true
 		}
 	}
 	return false
+}
+
+// takeScheduledOrStartPrompt reports whether prompt matches the session's
+// automated launch prompt (WAYPOINT_START_PROMPT_SUM) or a due scheduled cron,
+// and consumes a matched one-shot cron so a person typing the same `/wp exe`
+// command later is not falsely refused (c12225; matches pastedPromptKey and
+// takeRunnerMessage).
+func (c *cli) takeScheduledOrStartPrompt(session, prompt string) bool {
+	sum := promptSum(prompt)
+	if startSum := strings.TrimSpace(os.Getenv(startPromptSumEnv)); startSum != "" && startSum == sum {
+		return true
+	}
+	if session == "" || c.burnPath(session) == "" {
+		return false
+	}
+	now := burnNow()
+	matched := false
+	ran := false
+	c.withBurnState(session, func(st *burnState) bool {
+		ran = true
+		pruned := pruneGuardCrons(st.Crons, now)
+		mutated := len(pruned) != len(st.Crons)
+		st.Crons = pruned
+		idx := slices.IndexFunc(st.Crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) })
+		if idx < 0 {
+			return mutated
+		}
+		matched = true
+		if !st.Crons[idx].Recurring {
+			st.Crons = slices.Delete(st.Crons, idx, idx+1)
+			mutated = true
+		}
+		return mutated
+	})
+	if ran {
+		return matched
+	}
+	// Burn lock timed out: check unlocked snapshot and defer one-shot removal
+	// to the next lock holder without mutating guard turn counters (Apply: false).
+	policy, hold := c.guardNow(now)
+	st, ok := c.readBurnSnapshot(session, policy, hold)
+	if !ok {
+		return false
+	}
+	crons := pruneGuardCrons(st.Crons, now)
+	idx := slices.IndexFunc(crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) })
+	if idx < 0 {
+		return false
+	}
+	if !crons[idx].Recurring {
+		c.deferGuardPrompt(session, guardDeferred{At: now, CronSum: crons[idx].Sum, CronAt: crons[idx].At})
+	}
+	return true
 }
 
 // guardMatchRefusal is refusal for a prompt that counted as automation's only

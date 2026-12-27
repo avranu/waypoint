@@ -304,6 +304,55 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 		t.Fatalf("refreshHarnessHooks did not update binary path:\n%s", raw)
 	}
 
+	// c12178: Same-path Antigravity upgrade (schema 2, unchanged exe) still
+	// installs missing fallback skills (e.g. new /wp skill) on refreshHarnessHooks.
+	wpSkillFile := filepath.Join(filepath.Dir(agyHooks), "skills", "wp", "SKILL.md")
+	if err := os.RemoveAll(filepath.Dir(wpSkillFile)); err != nil {
+		t.Fatal(err)
+	}
+	cSame, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cSame.updateState(func(s *State) {
+		s.HarnessHooks["antigravity"].Tried = time.Now().Add(-25 * time.Hour)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cSame.refreshHarnessHooks(harness.ByName("antigravity"))
+	if _, err := os.Stat(wpSkillFile); err != nil {
+		t.Fatalf("c12178: refreshHarnessHooks on same-path schema-2 install did not restore missing wp fallback skill: %v", err)
+	}
+
+	// c12182: wp setup surfaces fallback-skill sync errors and leaves HarnessHooks["antigravity"]
+	// unrecorded so a later run retries.
+	blockedSkillsPath := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockedSkillsPath, []byte("file-blocking-mkdir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WP_ANTIGRAVITY_SKILLS_DIR", blockedSkillsPath)
+	cClean, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cClean.updateState(func(s *State) {
+		delete(s.HarnessHooks, "antigravity")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setupFailOut := e.wp("setup", "--yes", "--no-runner")
+	if !strings.Contains(setupFailOut, "fallback skills failed") {
+		t.Fatalf("c12182: wp setup discarded fallback skill sync error:\n%s", setupFailOut)
+	}
+	cAfterFail, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cAfterFail.state.HarnessHooks["antigravity"] != nil {
+		t.Fatalf("c12182: wp setup recorded HarnessHooks[antigravity] despite fallback skill sync error: %+v", cAfterFail.state.HarnessHooks["antigravity"])
+	}
+	t.Setenv("WP_ANTIGRAVITY_SKILLS_DIR", "")
+
 	// wp hook codex + uninstall works independently, and refreshHarnessHooks must NOT silently rewrite it.
 	swapHookExe(t, "/usr/local/bin/wp")
 	if out := e.wp("hook", "codex"); !strings.Contains(out, "Installed Codex hooks") || !strings.Contains(out, "/hooks") {

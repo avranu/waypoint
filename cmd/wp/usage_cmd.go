@@ -93,6 +93,7 @@ func cmdUsageSync(c *cli, args []string) error {
 // transcript and its subagents'. Silent, and never an error.
 func usageHook(c *cli, stdin io.Reader, dir string) {
 	var in struct {
+		Harness        string `json:"harness"`
 		SessionID      string `json:"session_id"`
 		TranscriptPath string `json:"transcript_path"`
 		AgySessionID   string `json:"conversationId"`
@@ -106,7 +107,7 @@ func usageHook(c *cli, stdin io.Reader, dir string) {
 	}
 	// Antigravity's quota doesn't hang on its transcript: a hook with no
 	// .jsonl path still refreshes the pools (throttled).
-	if in.AgySessionID != "" || in.AgyTranscript != "" {
+	if in.Harness == "antigravity" || in.AgySessionID != "" || in.AgyTranscript != "" {
 		syncAntigravityQuota(context.Background(), c, agyQuotaHookEvery)
 	}
 }

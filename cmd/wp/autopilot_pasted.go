@@ -227,33 +227,55 @@ func (c *cli) applyPostedTaken(s *State) {
 	}
 }
 
-// takeRunnerMessage reports whether prompt matches a message the runner
-// posted to session and consumes that record.
+// takeRunnerMessage reports whether prompt matches a message the runner posted
+// to session (or to the enclosing T3 thread key "t3:<T3CODE_THREAD_ID>" for
+// T3-only jobs whose CLIID was empty) and consumes that record.
 func (c *cli) takeRunnerMessage(session, prompt string) bool {
-	if session == "" {
+	keys := make([]string, 0, 2)
+	if session != "" {
+		keys = append(keys, session)
+	}
+	if t3 := strings.TrimSpace(os.Getenv("T3CODE_THREAD_ID")); t3 != "" {
+		t3Key := "t3:" + t3
+		if t3Key != session {
+			keys = append(keys, t3Key)
+		}
+	}
+	if len(keys) == 0 {
 		return false
 	}
-	var msgs []postedMessage
+	byKey := make(map[string][]postedMessage, len(keys))
 	c.readState(func(st *State) {
-		msgs = slices.Clone(st.Posted[session])
+		for _, k := range keys {
+			if len(st.Posted[k]) > 0 {
+				byKey[k] = slices.Clone(st.Posted[k])
+			}
+		}
 	})
-	if len(msgs) == 0 {
+	if len(byKey) == 0 {
 		return false
 	}
 	sum := promptSum(prompt)
 	now := time.Now()
 	// Records a hook already matched behind a busy lock are used up on a local
 	// copy so the readState callback stays read-only in every mode.
-	tmp := State{Posted: map[string][]postedMessage{session: msgs}}
+	tmp := State{Posted: byKey}
 	_, ts := c.pendingPostedTaken()
 	for _, t := range ts {
-		if t.Session == session {
-			usePosted(&tmp, session, t.Sum, now)
+		if _, exists := byKey[t.Session]; exists {
+			usePosted(&tmp, t.Session, t.Sum, now)
 		}
 	}
-	if !slices.ContainsFunc(tmp.Posted[session], func(m postedMessage) bool {
-		return now.Sub(m.At) <= postedKeep && m.Sum == sum
-	}) {
+	var key string
+	for _, k := range keys {
+		if slices.ContainsFunc(tmp.Posted[k], func(m postedMessage) bool {
+			return now.Sub(m.At) <= postedKeep && m.Sum == sum
+		}) {
+			key = k
+			break
+		}
+	}
+	if key == "" {
 		return false
 	}
 	// The unlocked read matched, so this is the runner's message whether or
@@ -261,9 +283,9 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	// that to the next holder rather than hold up the prompt (c8273, 3081.2).
 	if c.updateState(func(s *State) {
 		c.applyPostedTaken(s)
-		usePosted(s, session, sum, time.Now())
+		usePosted(s, key, sum, time.Now())
 	}) != nil {
-		c.notePostedTaken(postedTaken{Session: session, Sum: sum, At: now})
+		c.notePostedTaken(postedTaken{Session: key, Sum: sum, At: now})
 	}
 	return true
 }

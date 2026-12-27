@@ -928,17 +928,26 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if list := c.loadState().Posted["s-lock"]; len(list) != 0 {
-			t.Fatalf("matched record left after the lock freed: %+v", list)
+			t.Fatalf("matched record was left behind after lock freed: %+v", list)
+		}
+		if c.takeRunnerMessage("s-lock", news) {
+			t.Fatal("consumed record matched takeRunnerMessage again after lock freed")
 		}
 		if files, _ := c.pendingPostedTaken(); len(files) != 0 {
 			t.Fatalf("pending taken files left after the lock holder applied them: %v", files)
 		}
-		// With the lock free, the record is used up at once.
+		// With the lock free, the record is removed at once.
 		if err := c.noteRunnerMessage("s-lock2", news); err != nil {
 			t.Fatal(err)
 		}
-		if !c.takeRunnerMessage("s-lock2", news) || len(c.loadState().Posted["s-lock2"]) != 0 {
-			t.Fatalf("takeRunnerMessage left its record: %+v", c.loadState().Posted["s-lock2"])
+		if !c.takeRunnerMessage("s-lock2", news) {
+			t.Fatal("takeRunnerMessage failed to match fresh record")
+		}
+		if list := c.loadState().Posted["s-lock2"]; len(list) != 0 {
+			t.Fatalf("takeRunnerMessage should remove consumed record: %+v", list)
+		}
+		if c.takeRunnerMessage("s-lock2", news) {
+			t.Fatal("takeRunnerMessage matched its own used record twice")
 		}
 		// Through the hook: news on a stopped session is refused behind a busy
 		// state lock too, and the stop stands.
