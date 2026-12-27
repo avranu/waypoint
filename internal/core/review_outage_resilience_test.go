@@ -363,6 +363,12 @@ func TestJevOutageEscalatesCooldownAndFailsOverDecisionRoutes(t *testing.T) {
 
 	t.Run("review_again fails over to gateway extract/judge when jev-latest returns 5xx", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		// Model Watch audits session stops over the gateway's free route, which
+		// would be counted among this server's chat calls.
+		auditing := false
+		if _, err := e.s.UpdateModelWatchSettings(e.ctx, e.admin, ModelWatchSettingsPatch{AuditingEnabled: &auditing}); err != nil {
+			t.Fatal(err)
+		}
 		var mu sync.Mutex
 		var requestedModels []string
 		var paidValues []string
