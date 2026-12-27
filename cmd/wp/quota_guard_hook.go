@@ -1301,10 +1301,12 @@ func nestedSession(session string) bool {
 	return false
 }
 
-// isScheduledOrStartPrompt reports whether prompt matches the session's
-// automated launch prompt (WAYPOINT_START_PROMPT_SUM) or a due scheduled cron
-// without mutating burn state (used by /wp exe's human-typing gate).
-func (c *cli) isScheduledOrStartPrompt(session, prompt string) bool {
+// takeScheduledOrStartPrompt reports whether prompt matches the session's
+// automated launch prompt (WAYPOINT_START_PROMPT_SUM) or a due scheduled cron,
+// and consumes a matched one-shot cron so a person typing the same `/wp exe`
+// command later is not falsely refused (c12225; matches pastedPromptKey and
+// takeRunnerMessage).
+func (c *cli) takeScheduledOrStartPrompt(session, prompt string) bool {
 	sum := promptSum(prompt)
 	if startSum := strings.TrimSpace(os.Getenv(startPromptSumEnv)); startSum != "" && startSum == sum {
 		return true
@@ -1313,13 +1315,43 @@ func (c *cli) isScheduledOrStartPrompt(session, prompt string) bool {
 		return false
 	}
 	now := burnNow()
+	matched := false
+	ran := false
+	c.withBurnState(session, func(st *burnState) bool {
+		ran = true
+		pruned := pruneGuardCrons(st.Crons, now)
+		mutated := len(pruned) != len(st.Crons)
+		st.Crons = pruned
+		idx := slices.IndexFunc(st.Crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) })
+		if idx < 0 {
+			return mutated
+		}
+		matched = true
+		if !st.Crons[idx].Recurring {
+			st.Crons = slices.Delete(st.Crons, idx, idx+1)
+			mutated = true
+		}
+		return mutated
+	})
+	if ran {
+		return matched
+	}
+	// Burn lock timed out: check unlocked snapshot and defer one-shot removal
+	// to the next lock holder without mutating guard turn counters (Apply: false).
 	policy, hold := c.guardNow(now)
 	st, ok := c.readBurnSnapshot(session, policy, hold)
 	if !ok {
 		return false
 	}
 	crons := pruneGuardCrons(st.Crons, now)
-	return slices.ContainsFunc(crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) })
+	idx := slices.IndexFunc(crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) })
+	if idx < 0 {
+		return false
+	}
+	if !crons[idx].Recurring {
+		c.deferGuardPrompt(session, guardDeferred{At: now, CronSum: crons[idx].Sum, CronAt: crons[idx].At})
+	}
+	return true
 }
 
 // guardMatchRefusal is refusal for a prompt that counted as automation's only

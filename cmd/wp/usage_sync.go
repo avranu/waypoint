@@ -153,10 +153,10 @@ func antigravitySiblingTranscript(logical string) string {
 }
 
 // transcriptRootDir returns the root directory that holds transcripts of p's
-// harness (e.g. <claude>/projects, <agy>/brain, <gemini>/.gemini/tmp,
-// <codex>/sessions, or p's parent directory for other layouts). Requiring this
-// root to exist as a directory prevents transient ENOENT on an unmounted or
-// unavailable volume from wiping tracked state.
+// harness (e.g. <claude>/projects, <agy>/brain, <codex>/sessions, or p's
+// parent directory for other layouts). Requiring this root to exist as a
+// directory prevents transient ENOENT on an unmounted or unavailable volume
+// from wiping tracked state.
 func transcriptRootDir(p string) string {
 	clean := filepath.Clean(p)
 	sep := string(filepath.Separator)
@@ -164,9 +164,6 @@ func transcriptRootDir(p string) string {
 		if idx := strings.LastIndex(clean, sep+"brain"+sep); idx >= 0 {
 			return clean[:idx+len(sep+"brain")]
 		}
-	}
-	if idx := strings.LastIndex(clean, sep+".gemini"+sep+"tmp"+sep); idx >= 0 {
-		return clean[:idx+len(sep+".gemini"+sep+"tmp")]
 	}
 	if idx := strings.LastIndex(clean, sep+"projects"+sep); idx >= 0 {
 		return clean[:idx+len(sep+"projects")]

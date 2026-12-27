@@ -186,7 +186,15 @@ func TestStageReviewCompletionWakesEndedTurnT3ClaudeSession(t *testing.T) {
 	if err != nil || len(humanRuns) == 0 {
 		t.Fatalf("GetIssueStageRuns(human): len=%d err=%v", len(humanRuns), err)
 	}
-	if len(humanRuns[0].Reflexion) == 0 || !strings.Contains(humanRuns[0].Reflexion[0].Notes[0], "No rollback path documented") {
+	foundNote := false
+	for _, ref := range humanRuns[0].Reflexion {
+		for _, n := range ref.Notes {
+			if strings.Contains(n, "No rollback path documented") {
+				foundNote = true
+			}
+		}
+	}
+	if !foundNote {
 		t.Errorf("human revising view missing Reflexion feedback: %+v", humanRuns[0].Reflexion)
 	}
 	if guide := stages.StatusGuidance(humanRuns, iss.Key); !strings.Contains(guide, "wp audit show") {
@@ -624,21 +632,6 @@ func TestStageHandoffEndedT3FreshSessionAndLapsedFallback(t *testing.T) {
 	if queuedQuiet != 1 {
 		t.Fatalf("c11570: expected 1 queued session_messages row for >24h quiet open session, got %d", queuedQuiet)
 	}
-
-	// c11533: archivedSessionPieces finds gemini-<cli_id> pieces and identifies gemini-cli source hint.
-	nowMS := a.clockNow().UnixMilli()
-	if _, err := e.s.db.W.Exec(`INSERT INTO transcript_pieces(user_id, machine, session, file, kind, gen, fp, from_off, to_off, raw_bytes, stored_bytes, sha256, path, created_at, redacted)
-		VALUES (?, 'devbox', 'gemini-gem-sess-1', 'gemini-cli/projA/main.jsonl', 'gemini-cli', 1, 'fp1', 0, 12, 12, 12, 'abc', 'p', ?, 1)`,
-		a.admin.User.ID, nowMS); err != nil {
-		t.Fatal(err)
-	}
-	pieces, err := e.s.archivedSessionPieces(e.ctx, transcriptSessionRef{userID: a.admin.User.ID, machine: "devbox", cliID: "gem-sess-1"})
-	if err != nil || len(pieces) != 1 {
-		t.Fatalf("c11533: archivedSessionPieces(gem-sess-1) = (%d, %v), want 1 piece", len(pieces), err)
-	}
-	if got := transcriptSourceHint(pieces[0].file, "gemini-cli"); got != "gemini-cli" {
-		t.Errorf("c11533: transcriptSourceHint = %q, want gemini-cli", got)
-	}
 }
 
 // TestMessageJobTransportFeatureRequiredAtClaimTime proves c11569:
@@ -728,6 +721,19 @@ func TestMessageJobTransportFeatureRequiredAtClaimTime(t *testing.T) {
 	// 3. Reconciled runnerFeatures and jobFeatureCol/jobFeatureColJ simultaneously
 	// support Model Watch FeatureTakeover + FeatureAutopilotT3 alongside
 	// FeatureT3Message and FeatureTmuxMessage (PR #885 + PR #875).
+	// Register a runner that has FeatureAutopilotT3 (and message features) but
+	// LACKS FeatureTakeover so this test genuinely isolates FeatureTakeover gating (c12226).
+	autopilotT3OnlyRunner, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name:        "box-with-autopilot-t3-no-takeover",
+		Version:     "test",
+		Labels:      []string{"shared"},
+		AllowedDirs: []string{"/work/app"},
+		CLIs:        []RunnerCLI{{Name: "claude"}, {Name: "codex"}, {Name: "antigravity"}},
+		Features:    []string{FeatureMessageLane, FeatureT3Message, FeatureTmuxMessage, FeatureAutopilotT3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	takeoverRunner, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
 		Name:        "box-with-takeover-and-msg",
 		Version:     "test",
@@ -760,12 +766,16 @@ func TestMessageJobTransportFeatureRequiredAtClaimTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnqueueRunnerJob(takeover): %v", err)
 	}
-	// Runners without FeatureTakeover/FeatureAutopilotT3 must not claim the takeover job.
+	// Runners without FeatureTakeover (including one that already has FeatureAutopilotT3)
+	// must not claim the takeover job (c12226).
 	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: plainRunner.ID, Wait: &zero}); err != nil || w.Job != nil {
 		t.Fatalf("plain runner claimed takeover job: job=%+v err=%v", w.Job, err)
 	}
 	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: t3Runner.ID, Wait: &zero}); err != nil || w.Job != nil {
 		t.Fatalf("t3-message-only runner claimed takeover job: job=%+v err=%v", w.Job, err)
+	}
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: autopilotT3OnlyRunner.ID, Wait: &zero}); err != nil || w.Job != nil {
+		t.Fatalf("c12226: runner with FeatureAutopilotT3 but without FeatureTakeover claimed takeover job: job=%+v err=%v", w.Job, err)
 	}
 	// The reconciled runner claims the takeover job cleanly.
 	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: takeoverRunner.ID, Wait: &zero}); err != nil || w.Job == nil || w.Job.ID != takeoverJob.ID {

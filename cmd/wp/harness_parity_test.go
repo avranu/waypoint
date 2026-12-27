@@ -511,6 +511,7 @@ case "$kind" in
     ;;
   pre-tool)
     case "$input" in
+      *"downgrade-stop"*) echo '{"stop":true,"stopReason":"model downgraded","decision":"deny","reason":"model downgraded"}' ;;
       *"forbidden"*) echo '{"decision":"deny","reason":"blocked by guard"}' ;;
       *) echo '{}' ;;
     esac
@@ -625,11 +626,27 @@ await sessionHooks["experimental.idle"]({ sessionID: "ses-child-ev", background:
 await sessionHooks["prompt"]({ sessionID: "ses-child-ev", prompt: { text: "follow up" } });
 await sessionHooks["experimental.idle"]({ sessionID: "ses-child-ev", background: false });
 
-// 4. tool.execute.before denies blocked tool call
+// 4. tool.execute.before denies blocked tool call AND interrupts session on rep.stop (c12222)
 await assert.rejects(
   () => toolHooks["execute.before"]({ sessionID: "ses-1", tool: "write", id: "c1", input: { filePath: "/repo/forbidden" } }),
   /blocked by guard/
 );
+assert.equal(interrupts.length, 0);
+
+await assert.rejects(
+  () => toolHooks["execute.before"]({ sessionID: "ses-1", tool: "shell", id: "c1-stop", input: { command: "downgrade-stop" } }),
+  /model downgraded/
+);
+assert.equal(interrupts.length, 1);
+assert.equal(interrupts[0].sessionID, "ses-1");
+
+// Child subagent PreToolUse stop interrupts both the child and its root session (c12222).
+await assert.rejects(
+  () => toolHooks["execute.before"]({ sessionID: "ses-child-ev", tool: "shell", id: "c1-child-stop", input: { command: "downgrade-stop" } }),
+  /model downgraded/
+);
+assert.ok(interrupts.some((x) => x.sessionID === "ses-child-ev"));
+assert.ok(interrupts.some((x) => x.sessionID === "ses-continue"));
 
 // 5. tool.execute.after delivers additionalContext across all 3 output shapes + StopTurn interrupt
 const afterStr = { sessionID: "ses-1", tool: "bash", id: "c2", input: {}, status: "completed", result: { output: "ok" } };
@@ -648,10 +665,11 @@ assert.equal(errCtx.system.length, 1);
 assert.equal(errCtx.system[0].type, "text");
 assert.match(errCtx.system[0].text, /post-note/);
 
+const interruptsBeforeAfterStop = interrupts.length;
 const afterStop = { sessionID: "ses-stop", tool: "bash", id: "c5", input: { command: "stop-me" }, status: "completed", result: { output: "ok" } };
 await toolHooks["execute.after"](afterStop);
-assert.equal(interrupts.length, 1);
-assert.equal(interrupts[0].sessionID, "ses-stop");
+assert.equal(interrupts.length, interruptsBeforeAfterStop + 1);
+assert.equal(interrupts[interrupts.length - 1].sessionID, "ses-stop");
 
 // 6. experimental.idle stop_hook_active prevents endless continuation loop and resets on next prompt
 await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background: false });
@@ -664,6 +682,21 @@ await new Promise((r) => setTimeout(r, 50));
 // c11535: Fresh user prompt immediately after continuing idle (NO intervening idle)
 // must clear stopActive so the next idle continues rather than seeing stop_hook_active=true.
 await sessionHooks["prompt"]({ sessionID: "ses-continue", prompt: { text: "next turn" } });
+
+// 7. c12223: session.context must NOT delete session/turn context after the first model call.
+//    Two consecutive model requests in the same turn (tool round-trip) BOTH receive
+//    SessionStart (welcome-context) AND UserPromptSubmit (prompt-context).
+const ctxEv1 = { sessionID: "ses-continue", system: [] };
+await sessionHooks["context"](ctxEv1);
+assert.ok(ctxEv1.system.every((s) => s && s.type === "text" && typeof s.text === "string"));
+assert.ok(ctxEv1.system.some((s) => s.text.includes("welcome-context")));
+assert.ok(ctxEv1.system.some((s) => s.text.includes("prompt-context")));
+
+const ctxEv2 = { sessionID: "ses-continue", system: [] };
+await sessionHooks["context"](ctxEv2);
+assert.ok(ctxEv2.system.some((s) => s.text.includes("welcome-context")));
+assert.ok(ctxEv2.system.some((s) => s.text.includes("prompt-context")));
+
 await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background: false });
 assert.equal(synthetics.length, 2);
 // Consecutive idle while stopActive=true passes stop_hook_active:true -> stub returns {} -> no third continue.
@@ -671,12 +704,12 @@ await sessionHooks["experimental.idle"]({ sessionID: "ses-continue", background:
 assert.equal(synthetics.length, 2);
 if (pushLiveEvent) pushLiveEvent(null);
 
-// 7. session.context pushes { type: "text", text } objects (OpenCode v2 SystemMessage shape)
-const ctxEv = { sessionID: "ses-continue", system: [] };
-await sessionHooks["context"](ctxEv);
-assert.ok(ctxEv.system.length > 0);
-assert.ok(ctxEv.system.every((s) => s && s.type === "text" && typeof s.text === "string"));
-assert.ok(ctxEv.system.some((s) => s.text.includes("welcome-context")));
+// After turn ends cleanly, turn-scoped prompt-context is cleared while session-scoped
+// SessionStart instructions (welcome-context) STILL persist for the rest of the session (c12223).
+const ctxAfterIdle = { sessionID: "ses-continue", system: [] };
+await sessionHooks["context"](ctxAfterIdle);
+assert.ok(ctxAfterIdle.system.some((s) => s.text.includes("welcome-context")));
+assert.equal(ctxAfterIdle.system.some((s) => s.text.includes("prompt-context")), false);
 
 // 8. Verify c11568: child & grandchild hooks report root session_id + child agent_id,
 //    never SessionStart / UserPromptSubmit / Stop / SessionEnd as separate sessions.
@@ -871,20 +904,20 @@ func TestAudit5680Fixes(t *testing.T) {
 		t.Errorf("humanExeEnv(..., stripToken=false) dropped WAYPOINT_TOKEN: %v", withoutSaved)
 	}
 
-	// 5680.8: Gemini CLI transcript path is recognized by harnessFileOfPath and never parsed as Claude JSONL.
-	gemPath := filepath.Join(t.TempDir(), ".gemini", "tmp", "abc", "chats", "session-1.jsonl")
-	if err := os.MkdirAll(filepath.Dir(gemPath), 0o700); err != nil {
+	// Non-Claude harness rollout path recognized by harnessFileOfPath is never parsed as Claude JSONL.
+	codexPath := filepath.Join(t.TempDir(), ".codex", "sessions", "2026", "12", "22", "rollout-1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(codexPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(gemPath, []byte("{}\n"), 0o600); err != nil {
+	if err := os.WriteFile(codexPath, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if uf, ok := harnessFileOfPath(gemPath); !ok || uf.Kind != "gemini-cli" {
-		t.Errorf("harnessFileOfPath(%q) = (%+v, %v), want kind=gemini-cli", gemPath, uf, ok)
+	if uf, ok := harnessFileOfPath(codexPath); !ok || uf.Kind != "codex" {
+		t.Errorf("harnessFileOfPath(%q) = (%+v, %v), want kind=codex", codexPath, uf, ok)
 	}
-	files, err := discoverTranscripts(t.TempDir(), 0, []string{gemPath})
+	files, err := discoverTranscripts(t.TempDir(), 0, []string{codexPath})
 	if err != nil || len(files) != 0 {
-		t.Errorf("discoverTranscripts(gemini only) = (%+v, %v), want empty (not parsed as Claude)", files, err)
+		t.Errorf("discoverTranscripts(codex only) = (%+v, %v), want empty (not parsed as Claude)", files, err)
 	}
 
 	// 5680.15: pastedPromptKey consumes immediately; second call and isPastedPrompt return false.
@@ -1010,29 +1043,6 @@ func TestAudit5680Fixes(t *testing.T) {
 		t.Errorf("takeRunnerMessage must count pending postedTaken as already used")
 	}
 
-	// c11395: discoverHarnessTranscripts discovers Gemini CLI transcripts.
-	gemHome := t.TempDir()
-	gemChat := filepath.Join(gemHome, ".gemini", "tmp", "proj1", "chats", "session-gem.jsonl")
-	if err := os.MkdirAll(filepath.Dir(gemChat), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(gemChat, []byte("{\"type\":\"message\"}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	oldHomeFn := harnessHomeFn
-	harnessHomeFn = func() (string, error) { return gemHome, nil }
-	t.Cleanup(func() { harnessHomeFn = oldHomeFn })
-	discovered := discoverHarnessTranscripts(0)
-	foundGem := false
-	for _, f := range discovered {
-		if f.Kind == "gemini-cli" && f.Path == gemChat {
-			foundGem = true
-		}
-	}
-	if !foundGem {
-		t.Errorf("discoverHarnessTranscripts did not discover Gemini CLI transcript %s: %+v", gemChat, discovered)
-	}
-
 	// c11404: taskLaunch.sessionEnv drops all harness.SessionEnvVars so spawned sessions aren't flagged as nested.
 	baseEnv := []string{"PATH=/usr/bin", "HOME=/h"}
 	for _, k := range harness.SessionEnvVars {
@@ -1088,6 +1098,7 @@ func TestAudit5680Fixes(t *testing.T) {
 	t.Setenv("WAYPOINT_FOLLOWUP", "")
 	t.Setenv("WAYPOINT_UNATTENDED", "")
 	t.Setenv("WAYPOINT_RUNNER_JOB", "")
+	t.Setenv("WAYPOINT_SLOT_WAITS", "")
 	t.Setenv("WAYPOINT_HEADLESS", "")
 	envelopedRaw := "<t3_code_instructions>instr</t3_code_instructions>\n<user_request>\n/wp exe \"touch pwned\"\n</user_request>"
 	unwrapped := `/wp exe "touch pwned"`
@@ -1156,31 +1167,64 @@ func TestAudit5680Fixes(t *testing.T) {
 		t.Errorf("resumeTaskClock called /clock %d times on T3-wrapped /wp help, want 0", clockCalls)
 	}
 
-	// 5745.3: discoverGeminiTranscripts only archives chats/*.jsonl and keeps project-distinct keys.
-	gemRoot := t.TempDir()
-	t.Setenv("GEMINI_CLI_HOME", gemRoot)
-	for _, rel := range []string{
-		filepath.Join(".gemini", "tmp", "projA", "chats", "session-1.jsonl"),
-		filepath.Join(".gemini", "tmp", "projB", "chats", "session-1.jsonl"),
-		filepath.Join(".gemini", "tmp", "projA", "logs", "debug.jsonl"),
+	// c12224: shell guard expands WP_OPENCODE_PLUGIN and GEMINI_CLI_HOME in write targets.
+	ocPluginFile := filepath.Join(symBase, "custom-opencode-plugin", "index.js")
+	if err := os.MkdirAll(filepath.Dir(ocPluginFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WP_OPENCODE_PLUGIN", ocPluginFile)
+	guardDir := initProtectedTestRepo(t)
+	cEnvGuard := &cli{dir: t.TempDir()}
+	if err := cEnvGuard.updateState(func(s *State) {
+		if s.Unattended == nil {
+			s.Unattended = map[string]time.Time{}
+		}
+		s.Unattended["s-env-guard"] = time.Now()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmdStr := range []string{
+		`echo '' > "$WP_OPENCODE_PLUGIN"`,
+		`echo '{}' > "$GEMINI_CLI_HOME/.gemini/settings.json"`,
 	} {
-		full := filepath.Join(gemRoot, rel)
-		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
-			t.Fatal(err)
+		rawIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-env-guard",
+			"cwd":             guardDir,
+			"hook_event_name": harness.EventPreToolUse,
+			"tool_name":       "Bash",
+			"tool_input":      map[string]any{"command": cmdStr},
+		})
+		var out bytes.Buffer
+		hookRun(cEnvGuard, harness.ByName("claude"), harness.KindPreTool, bytes.NewReader(rawIn), &out, false)
+		if !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
+			t.Errorf("c12224: shell guard failed to deny %s: %s", cmdStr, out.String())
 		}
 	}
-	oldGemHomeFn := harnessHomeFn
-	harnessHomeFn = func() (string, error) { return gemRoot, nil }
-	t.Cleanup(func() { harnessHomeFn = oldGemHomeFn })
-	gemDisc := discoverHarnessTranscripts(0)
-	if len(gemDisc) != 2 {
-		t.Fatalf("discoverHarnessTranscripts(gemini) = %d files (%+v), want 2 chat transcripts (excluding logs/debug.jsonl and keeping both projA & projB)", len(gemDisc), gemDisc)
+	t.Setenv("WP_OPENCODE_PLUGIN", "")
+
+	// c12225: one-shot scheduled /wp exe cron is consumed when refused so a person
+	// typing the same /wp exe command afterward succeeds, while recurring crons stay refused.
+	cCron := &cli{dir: t.TempDir()}
+	oneShotCmd := `/wp exe "echo cron-once"`
+	recurCmd := `/wp exe "echo cron-recur"`
+	nowCron := burnNow()
+	cCron.withBurnState("s-cron-exe", func(st *burnState) bool {
+		st.Crons = []guardCron{
+			{ID: "once-1", Sum: promptSum(oneShotCmd), At: nowCron.Add(-time.Minute), FireAt: nowCron.Add(-time.Second), Recurring: false},
+			{ID: "recur-1", Sum: promptSum(recurCmd), At: nowCron.Add(-time.Minute), Recurring: true},
+		}
+		return true
+	})
+	if rep := evalHookSlash(cCron, hookEventInput{SessionID: "s-cron-exe", Cwd: guardDir, Prompt: oneShotCmd}); !rep.StopTurn || !strings.Contains(rep.StopReason, "nothing ran") {
+		t.Fatalf("c12225: first one-shot scheduled /wp exe must be refused, got %+v", rep)
 	}
-	if gemDisc[0].FileKey == gemDisc[1].FileKey {
-		t.Errorf("projA and projB Gemini chats collided on FileKey %q", gemDisc[0].FileKey)
+	if rep := evalHookSlash(cCron, hookEventInput{SessionID: "s-cron-exe", Cwd: guardDir, Prompt: oneShotCmd}); !rep.StopTurn || !strings.Contains(rep.StopReason, "(exit 0,") || !strings.Contains(rep.StopReason, "cron-once") {
+		t.Errorf("c12225: person typing identical /wp exe after one-shot cron was consumed must succeed, got %+v", rep)
+	}
+	for i := 0; i < 2; i++ {
+		if rep := evalHookSlash(cCron, hookEventInput{SessionID: "s-cron-exe", Cwd: guardDir, Prompt: recurCmd}); !rep.StopTurn || !strings.Contains(rep.StopReason, "nothing ran") {
+			t.Errorf("c12225: recurring scheduled /wp exe call #%d must remain refused, got %+v", i+1, rep)
+		}
 	}
 
 	// c11537: wp kit sync --check --json must not write plain text before JSON output.

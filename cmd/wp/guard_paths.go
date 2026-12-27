@@ -156,6 +156,18 @@ func claudeHome() string {
 	return ""
 }
 
+// isHarnessPathEnvName lists harness config/override environment variables
+// whose paths are both symlink-resolved by loosensGuard and expanded by the
+// shell guard (isKnownPathEnvName) so the two sets never drift (c12224).
+func isHarnessPathEnvName(name string) bool {
+	switch name {
+	case "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "XDG_CONFIG_HOME",
+		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_PLUGIN":
+		return true
+	}
+	return false
+}
+
 // loosensGuard: p is a file that would loosen the guard: any harness's
 // settings, hooks, commands, agents, skills or plugins file.
 func loosensGuard(p string) bool {
@@ -175,9 +187,7 @@ func loosensGuard(p string) bool {
 		if v == "" {
 			return ""
 		}
-		switch k {
-		case "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "XDG_CONFIG_HOME",
-			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_PLUGIN":
+		if isHarnessPathEnvName(k) {
 			return realPath(v)
 		}
 		return v
@@ -265,10 +275,11 @@ const guardUnknownVal = "\x00unknown"
 // isKnownPathEnvName lists environment variables whose values guard paths
 // resolve against when expanding shell write targets.
 func isKnownPathEnvName(name string) bool {
+	if isHarnessPathEnvName(name) {
+		return true
+	}
 	switch name {
-	case "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
-		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS",
-		"WAYPOINT_CONFIG_DIR", "XDG_CONFIG_HOME",
+	case "HOME", "WAYPOINT_CONFIG_DIR",
 		"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_APPDATA_DIR",
 		"TMPDIR", "CLAUDE_CODE_TMPDIR", "GIT_DIR", "GIT_WORK_TREE":
 		return true

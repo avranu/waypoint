@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,8 +266,9 @@ func TestOpenCodeCodecAndInstall(t *testing.T) {
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("symlink was replaced instead of preserved: mode=%v err=%v", fi, err)
 	}
-	if !strings.Contains(string(readFile(t, realTarget)), "schema=4") {
-		t.Errorf("symlink target was not updated")
+	wantSchema := fmt.Sprintf("schema=%d", a.SchemaVersion())
+	if !strings.Contains(string(readFile(t, realTarget)), wantSchema) {
+		t.Errorf("symlink target was not updated (%s)", wantSchema)
 	}
 	// c12183: Decode extracts model + effort from explicit effort object/string and #variant suffix.
 	if ev, err := a.Decode([]byte(`{"session_id":"s1","hook_event_name":"UserPromptSubmit","model":"anthropic/claude-sonnet-5-5","effort":{"level":"high"}}`)); err != nil || ev.Model != "anthropic/claude-sonnet-5-5" || ev.EffortLevel() != "high" {

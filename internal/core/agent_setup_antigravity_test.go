@@ -7,17 +7,18 @@ import (
 
 func TestAgentSetupAntigravityFiles(t *testing.T) {
 	cases := map[string]string{
-		"GEMINI.md":                           fileInstructions,
-		".agents/hooks.json":                  fileSettings,
-		".agents/rules/style.md":              fileInstructions,
-		".agents/skills/review/SKILL.md":      fileSkill,
-		".agents/agents/helper.md":            fileAgent,
-		".gemini/GEMINI.md":                   fileInstructions,
-		".gemini/config/hooks.json":           fileSettings,
-		".gemini/config/mcp_config.json":      fileMCP,
-		".gemini/config/rules/global.md":      fileInstructions,
-		".gemini/config/skills/tidy/SKILL.md": fileSkill,
-		".gemini/config/agents/reviewer.md":   fileAgent,
+		"GEMINI.md":                                  fileInstructions,
+		".agents/hooks.json":                         fileSettings,
+		".agents/rules/style.md":                     fileInstructions,
+		".agents/skills/review/SKILL.md":             fileSkill,
+		".agents/agents/helper.md":                   fileAgent,
+		".gemini/GEMINI.md":                          fileInstructions,
+		".gemini/config/hooks.json":                  fileSettings,
+		".gemini/config/mcp_config.json":             fileMCP,
+		".gemini/config/rules/global.md":             fileInstructions,
+		".gemini/config/skills/tidy/SKILL.md":        fileSkill,
+		".gemini/config/agents/reviewer.md":          fileAgent,
+		".config/opencode/plugins/waypoint/index.js": fileHookScript,
 	}
 	for p, want := range cases {
 		if got := machineFileKind(p); got != want {
@@ -95,6 +96,28 @@ func TestAntigravityPromptHooksListed(t *testing.T) {
 	}
 	if got["SessionStart · prompt"] != "Check the work" || got["Stop · prompt"] != "Sum up" || len(got) != 2 {
 		t.Errorf("hooks = %v", got)
+	}
+}
+
+// c12220: ReportMachine must store and serve the reported OpenCode plugin file
+// (.config/opencode/plugins/waypoint/index.js) instead of silently dropping it.
+func TestReportMachineStoresOpenCodePlugin(t *testing.T) {
+	e := newEnv(t)
+	sam := e.user("sam", false)
+	const pluginPath = ".config/opencode/plugins/waypoint/index.js"
+	const pluginBody = "// waypoint-opencode-hooks schema=5\nexport default { id: \"waypoint\" };\n"
+	if err := e.s.ReportMachine(e.ctx, sam, MachineReport{
+		Machine: "oc-box",
+		Files:   []MachineFile{{Path: pluginPath, Content: pluginBody}},
+	}); err != nil {
+		t.Fatalf("ReportMachine: %v", err)
+	}
+	fc, err := e.s.GetMachineFile(e.ctx, sam, sam.ID(), "oc-box", pluginPath)
+	if err != nil {
+		t.Fatalf("GetMachineFile(%q): %v", pluginPath, err)
+	}
+	if fc.Kind != fileHookScript || !strings.Contains(fc.Content, "waypoint-opencode-hooks") {
+		t.Errorf("stored OpenCode plugin = %+v, want kind=%q with plugin content", fc, fileHookScript)
 	}
 }
 

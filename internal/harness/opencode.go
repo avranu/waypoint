@@ -84,7 +84,7 @@ const (
 	// tool.execute.before, tool.execute.after mutating ev.result.output/content),
 	// child-session detection via parentID / ctx.session.get, and stop_hook_active.
 	// OpenCode 1.x is unsupported (incompatible default-export & loader contracts).
-	opencodeHookSchema = 4
+	opencodeHookSchema = 5
 	opencodeHookMarker = "waypoint-opencode-hooks"
 )
 
@@ -285,7 +285,8 @@ import { execFile } from "node:child_process";
 const WP_EXE = %s;
 const NO_PROMPTS = %s;
 
-const pendingSystem = new Map();
+const sessionSystem = new Map();
+const turnSystem = new Map();
 const stopActive = new Set();
 const sessionParents = new Map();
 const sessionAgentTypes = new Map();
@@ -412,17 +413,48 @@ function runWaypointHook(kind, payload, timeoutMs) {
   });
 }
 
-function queueSystemContext(sessionID, text) {
+function setSessionContext(sessionID, text) {
   if (!sessionID || !text) return;
-  const prev = pendingSystem.get(sessionID);
-  pendingSystem.set(sessionID, prev ? prev + "\n\n" + text : text);
+  sessionSystem.set(sessionID, text);
 }
 
-function takeSystemContext(sessionID) {
+function queueTurnContext(sessionID, text) {
+  if (!sessionID || !text) return;
+  const prev = turnSystem.get(sessionID);
+  turnSystem.set(sessionID, prev ? prev + "\n\n" + text : text);
+}
+
+function readSystemContext(sessionID) {
   if (!sessionID) return "";
-  const ctxText = pendingSystem.get(sessionID);
-  if (ctxText) pendingSystem.delete(sessionID);
-  return ctxText || "";
+  const parts = [];
+  const sess = sessionSystem.get(sessionID);
+  if (sess) parts.push(sess);
+  const turn = turnSystem.get(sessionID);
+  if (turn) parts.push(turn);
+  return parts.join("\n\n");
+}
+
+async function interruptSession(ctx, sessionID, id, stopReason) {
+  if (stopReason) {
+    queueTurnContext(sessionID, stopReason);
+  }
+  if (typeof ctx?.session?.interrupt === "function" && sessionID) {
+    try {
+      await ctx.session.interrupt({ sessionID });
+    } catch (_) {
+      // Best effort; stopReason is also queued for the next context.
+    }
+    if (id && id.isChild && id.rootSessionID && id.rootSessionID !== sessionID) {
+      if (stopReason) {
+        queueTurnContext(id.rootSessionID, stopReason);
+      }
+      try {
+        await ctx.session.interrupt({ sessionID: id.rootSessionID });
+      } catch (_) {
+        // Best effort.
+      }
+    }
+  }
 }
 
 async function fetchSessionParent(ctx, sessionID) {
@@ -498,7 +530,7 @@ async function continueSession(ctx, sessionID, reason) {
   } catch (_) {
     // Fall back to queued system context if the session cannot accept input right now.
   }
-  queueSystemContext(sessionID, reason);
+  queueTurnContext(sessionID, reason);
 }
 
 async function handleStop(ctx, sessionID, cwd) {
@@ -506,6 +538,7 @@ async function handleStop(ctx, sessionID, cwd) {
   const id = await resolveSessionIdentity(ctx, sessionID);
   const m = await resolveModel(ctx, sessionID, id.rootSessionID);
   if (id.isChild) {
+    turnSystem.delete(sessionID);
     if (!subagentStopped.has(sessionID)) {
       subagentStopped.add(sessionID);
       await runWaypointHook("event", {
@@ -525,10 +558,11 @@ async function handleStop(ctx, sessionID, cwd) {
     stop_hook_active: stopActive.has(sessionID),
     ...modelFields(m),
   }, 20000);
+  turnSystem.delete(sessionID);
   if (rep.decision === "continue" && rep.reason) {
     stopActive.add(sessionID);
     if (rep.systemMessage) {
-      queueSystemContext(sessionID, rep.systemMessage);
+      queueTurnContext(sessionID, rep.systemMessage);
     }
     await continueSession(ctx, sessionID, rep.reason);
   } else {
@@ -573,7 +607,7 @@ async function handleSessionEvent(ctx, event) {
         ...modelFields(m),
         ...agentFields(id, sessionID),
       }, 10000);
-      if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
+      if (rep.additionalContext) setSessionContext(sessionID, rep.additionalContext);
       return;
     }
     const rep = await runWaypointHook("event", {
@@ -582,13 +616,14 @@ async function handleSessionEvent(ctx, event) {
       hook_event_name: "SessionStart",
       ...modelFields(m),
     }, 10000);
-    if (rep.additionalContext) queueSystemContext(sessionID, rep.additionalContext);
+    if (rep.additionalContext) setSessionContext(sessionID, rep.additionalContext);
   } else if (event.type === "session.deleted") {
     const id = await resolveSessionIdentity(ctx, sessionID);
     const cwd = resolveCwd(ctx, dir, sessionID, id.rootSessionID);
     const m = sessionModels.get(sessionID) || sessionModels.get(id.rootSessionID);
     const alreadyStopped = subagentStopped.has(sessionID);
-    pendingSystem.delete(sessionID);
+    sessionSystem.delete(sessionID);
+    turnSystem.delete(sessionID);
     stopActive.delete(sessionID);
     subagentStopped.delete(sessionID);
     sessionParents.delete(sessionID);
@@ -644,6 +679,7 @@ export default {
           // never a human UserPromptSubmit. If this child was previously idle,
           // emit SubagentStart for the resumed turn so SubagentStart/Stop stay balanced.
           if (subagentStopped.delete(sessionID)) {
+            turnSystem.delete(sessionID);
             const rep = await runWaypointHook("event", {
               session_id: id.rootSessionID,
               cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
@@ -652,12 +688,13 @@ export default {
               ...agentFields(id, sessionID),
             }, 10000);
             if (rep.additionalContext) {
-              queueSystemContext(sessionID, rep.additionalContext);
+              setSessionContext(sessionID, rep.additionalContext);
             }
           }
           return;
         }
         stopActive.delete(sessionID);
+        turnSystem.delete(sessionID);
         const prompt = typeof ev?.prompt?.text === "string"
           ? ev.prompt.text
           : (typeof ev?.prompt === "string" ? ev.prompt : "");
@@ -672,14 +709,14 @@ export default {
           throw new Error(rep.stopReason || "Stopped by Waypoint");
         }
         if (rep.additionalContext) {
-          queueSystemContext(sessionID, rep.additionalContext);
+          queueTurnContext(sessionID, rep.additionalContext);
         }
       }));
 
       track(await ctx.session.hook("context", async (ev) => {
         const sessionID = String(ev?.sessionID || "");
         if (!sessionID) return;
-        const ctxText = takeSystemContext(sessionID);
+        const ctxText = readSystemContext(sessionID);
         if (!ctxText) return;
         if (Array.isArray(ev?.system)) {
           ev.system.push({ type: "text", text: ctxText });
@@ -708,6 +745,10 @@ export default {
           ...modelFields(m),
           ...agentFields(id, sessionID),
         }, 300000);
+        if (rep.stop) {
+          await interruptSession(ctx, sessionID, id, rep.stopReason || rep.reason || "");
+          throw new Error(rep.reason || rep.stopReason || "Stopped by Waypoint");
+        }
         if (rep.decision === "deny") {
           throw new Error(rep.reason || "Blocked by Waypoint hook");
         }
@@ -738,20 +779,11 @@ export default {
           } else if (ev?.status === "completed" && ev?.result && Array.isArray(ev.result.content)) {
             ev.result.content.push({ type: "text", text: reminder });
           } else {
-            queueSystemContext(sessionID, rep.additionalContext);
+            queueTurnContext(sessionID, rep.additionalContext);
           }
         }
         if (rep.stop) {
-          if (rep.stopReason) {
-            queueSystemContext(sessionID, rep.stopReason);
-          }
-          if (typeof ctx?.session?.interrupt === "function" && sessionID) {
-            try {
-              await ctx.session.interrupt({ sessionID });
-            } catch (_) {
-              // Best effort; stopReason is also queued for the next context.
-            }
-          }
+          await interruptSession(ctx, sessionID, id, rep.stopReason || "");
         }
       }));
     }
