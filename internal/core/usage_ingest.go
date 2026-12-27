@@ -526,7 +526,8 @@ type QuotaWindow struct {
 // UsageQuotaInput is one status line or CLI quota report.
 type UsageQuotaInput struct {
 	Machine    string       `json:"machine"`
-	Pool       string       `json:"pool,omitempty"` // claude (default), antigravity:gemini, antigravity:3p, cursor
+	Pool       string       `json:"pool,omitempty"`    // claude (default), antigravity:gemini, antigravity:3p, cursor
+	Account    string       `json:"account,omitempty"` // provider OAuth account key (e.g. Claude accountUuid)
 	Session    string       `json:"session,omitempty"`
 	Model      string       `json:"model,omitempty"`
 	ContextPct float64      `json:"context_pct,omitempty"`
@@ -558,10 +559,18 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if !knownQuotaPool(pool) {
 		return invalid("unknown quota pool %q", clip(in.Pool, 40))
 	}
+	account := clip(strings.TrimSpace(in.Account), 80)
 	now := s.nowMS()
 	at := now
-	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
-		at = in.At
+	if in.At > 0 {
+		switch {
+		case in.At <= now+60_000 && in.At > now-quota.Fresh.Milliseconds():
+			at = in.At
+		case in.At <= now-quota.Fresh.Milliseconds():
+			// Drop explicitly stale readings rather than silently re-stamping
+			// them as fresh at server now (WP-2683).
+			return nil
+		}
 	}
 	inserted := false
 	type exhaustedHit struct {
@@ -590,8 +599,8 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			session := clip(in.Session, 80)
 			var lastReset int64
 			var lastPct float64
-			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at > ? AND session = ?
-				ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, name, at-quotaKeepEvery.Milliseconds(), session).Scan(&lastReset, &lastPct)
+			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at > ? AND at <= ? AND session = ? AND account = ?
+				ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, name, at-quotaKeepEvery.Milliseconds(), at, session, account).Scan(&lastReset, &lastPct)
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
@@ -617,13 +626,13 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 				continue
 			}
 			changed = true
-			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)`,
-				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
+			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model, account) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100), account); err != nil {
 				return err
 			}
 			inserted = true
 			if name == "seven_day" && pool == QuotaPoolClaude {
-				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
+				if err := s.checkQuotaJump(ctx, t, uid, account, at, w.ResetsAt); err != nil {
 					return err
 				}
 			}

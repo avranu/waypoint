@@ -232,14 +232,18 @@ func (s *Service) noteRoundHead(ctx context.Context, roundID, headTime int64, he
 }
 
 // cancelRoundAudits cancels the queued or running audits asked for a round
-// that was replaced: its audit, its reviewer's, and any multi-model council
-// siblings (WP-1325, WP-2067). The sweep would cancel them in time
-// (cancelOrphanReviewAudits); this stops them at once.
+// that was replaced or superseded: its audit, its reviewer's, any multi-model
+// council siblings, and any mark-check audits (WP-1325, WP-2067, WP-2834). The
+// sweep would cancel them in time (cancelOrphanReviewAudits); this stops them
+// at once.
 const (
 	cancelRoundAuditsSQL = `SELECT a.id FROM code_audits a
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
 		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR (a.request_key >= ? AND a.request_key < ?)
 			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`
+	cancelRoundCheckAuditsSQL = `SELECT a.id FROM code_audits a
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
+		AND a.request_key >= ? AND a.request_key < ? AND (a.request_key = ? OR a.request_key >= ?)`
 	floorBarCouncilSiblingsSQL = `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
 		WHERE a.request_key >= ? AND a.request_key < ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`
 )
@@ -250,6 +254,10 @@ func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
 	rows, err := s.db.R.QueryContext(ctx, cancelRoundAuditsSQL,
 		AuditReview, k1, k2, k3, famLo, famHi, roundID)
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
+	checkBase := fmt.Sprintf(checkAuditKey, roundID)
+	checkRows, cerr := s.db.R.QueryContext(ctx, cancelRoundCheckAuditsSQL,
+		AuditCheck, checkBase, checkBase+";", checkBase, checkBase+":")
+	s.cancelAuditRows(ctx, checkRows, cerr, "cancel the check audit of a replaced round", "round", roundID)
 }
 
 // cancelAuditRows cancels the audits whose ids are in rows (the select that
