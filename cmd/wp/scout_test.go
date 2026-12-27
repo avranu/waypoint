@@ -2120,6 +2120,44 @@ func TestScoutAutoRouteOpenCodeGoReadinessAndOpenLLMsFallback(t *testing.T) {
 		t.Fatalf("without opencode-go auth: got primary=%s fb=%v, want opencode/openllms/free and nil", prim.Canonical(), fb)
 	}
 
+	// A provider.opencode-go block in opencode.json without non-empty credentials
+	// (empty object, null, empty apiKey, or unset {env:VAR} placeholder) must NOT
+	// mark OpenCode Go as locally ready; a real apiKey does, unless disabled.
+	cfgPath := filepath.Join(cfgDir, "opencode", "opencode.json")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("UNSET_OC_GO_TEST_KEY", "")
+	for _, nonCredCfg := range []string{
+		`{"provider":{"opencode-go":null}}`,
+		`{"provider":{"opencode-go":{}}}`,
+		`{"provider":{"opencode-go":{"options":{"apiKey":""}}}}`,
+		`{"provider":{"opencode-go":{"options":{"apiKey":"{env:UNSET_OC_GO_TEST_KEY}"}}}}`,
+		`{"provider":{"opencode-go":{"models":{"deepseek-v4.1-flash":{}}}}}`,
+	} {
+		if err := os.WriteFile(cfgPath, []byte(nonCredCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if scoutLocalReady(context.Background(), goSpec, true) {
+			t.Fatalf("scoutLocalReady returned true for non-credential opencode.json %s", nonCredCfg)
+		}
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"provider":{"opencode-go":{"options":{"apiKey":"oc_cfg_key"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !scoutLocalReady(context.Background(), goSpec, true) {
+		t.Fatalf("scoutLocalReady returned false for opencode.json with options.apiKey")
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"disabled_providers":["opencode-go"],"provider":{"opencode-go":{"options":{"apiKey":"oc_cfg_key"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if scoutLocalReady(context.Background(), goSpec, true) {
+		t.Fatalf("scoutLocalReady returned true when opencode-go is in disabled_providers")
+	}
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
 	// An auth.json entry with only a "type" discriminator and empty credential
 	// fields must NOT count as ready (c12288).
 	authPath := filepath.Join(dataDir, "opencode", "auth.json")

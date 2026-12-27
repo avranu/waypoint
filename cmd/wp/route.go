@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,27 +97,11 @@ func cmdRoute(c *cli, args []string) error {
 		q.Set("distinct_families", "true")
 	}
 	explicitProject := strings.TrimSpace(*project)
-	key := explicitProject
-	var repo string
-	if key == "" {
-		key, repo = c.scoutRouteLocalScope()
+	var implicitProject, repo string
+	if explicitProject == "" {
+		implicitProject, repo = c.scoutRouteLocalScope()
 	}
-	if key != "" {
-		q.Set("project", key)
-	} else if repo != "" {
-		q.Set("repo", repo)
-	}
-	raw, err := c.call("GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
-	if err != nil && explicitProject == "" && key != "" {
-		// The server resolves project keys, names, and attached repos on
-		// ?project=; a 404 here means the implicit env/config reference matches
-		// no visible project, so fall back to the caller's own quota.
-		var ae *apiError
-		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
-			q.Del("project")
-			raw, err = c.call("GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
-		}
-	}
+	raw, err := c.callModelSelectResolve(context.Background(), q, explicitProject, implicitProject, repo)
 	if err != nil {
 		return err
 	}
@@ -174,6 +159,34 @@ func formatRouteCandidate(i int, m core.ModelSelectCandidate, explain bool) stri
 		fmt.Fprintf(&b, " weakest=%s", m.GatewayWeakest)
 	}
 	return b.String()
+}
+
+// callModelSelectResolve queries /api/v1/model-select/resolve with either an
+// explicit project reference or the local scope (WAYPOINT_PROJECT, git repo, or
+// default project). The server resolves project keys, names, and attached repo
+// references on ?project=; when an implicit project ref returns 404, retry
+// unscoped so stale env/config defaults fall back to the caller's own quota.
+func (c *cli) callModelSelectResolve(ctx context.Context, q url.Values, explicitProject, implicitProject, repo string) ([]byte, error) {
+	project := strings.TrimSpace(explicitProject)
+	implicit := false
+	if project == "" {
+		project = strings.TrimSpace(implicitProject)
+		implicit = project != ""
+	}
+	if project != "" {
+		q.Set("project", project)
+	} else if repo != "" {
+		q.Set("repo", repo)
+	}
+	raw, err := c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
+	if err != nil && implicit {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+			q.Del("project")
+			raw, err = c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
+		}
+	}
+	return raw, err
 }
 
 func cmdRoutePolicy(c *cli, args []string) error {

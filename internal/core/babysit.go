@@ -1191,6 +1191,15 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 			// says nothing about another CLI or independent Antigravity/OpenCode pool.
 			doneCLI := s.roundJobCLI(ctx, b.Rounds[i])
 			doneModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
+			clearAuditSpent := func(cli, model string) {
+				if job.State != "done" {
+					return
+				}
+				now := s.now()
+				if job.StartedAt == nil || !s.auditSpent.startedBeforeNote(now, b.ownerID, cli, model, *job.StartedAt) {
+					s.auditSpent.clearAt(now, b.ownerID, cli, model)
+				}
+			}
 			switch {
 			case doneCLI == assessorCLI:
 				pool := quotaPoolForCLI(doneCLI, doneModel)
@@ -1200,21 +1209,14 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 					delete(b.limits, assessorCLI)
 					delete(b.limits, QuotaPoolAntigravityGemini)
 				}
-				if job.State == "done" {
-					s.auditSpent.clear(b.ownerID, assessorCLI, cmp(doneModel, assessorModel))
-				}
+				clearAuditSpent(assessorCLI, cmp(doneModel, assessorModel))
 			case doneCLI == "opencode" && modelselect.DefaultPool(doneCLI, "", doneModel) == modelselect.PoolOpenCodeGo:
 				delete(b.limits, modelselect.PoolOpenCodeGo)
-				if job.State == "done" {
-					now := s.now()
-					if job.StartedAt == nil || !s.auditSpent.startedBeforeNote(now, b.ownerID, doneCLI, doneModel, *job.StartedAt) {
-						s.auditSpent.clearAt(now, b.ownerID, doneCLI, doneModel)
-					}
-				}
+				clearAuditSpent(doneCLI, doneModel)
 			default:
 				delete(b.limits, doneCLI)
-				if job.State == "done" && doneCLI == claudeCLI {
-					s.auditSpent.clearCLI(b.ownerID, claudeCLI)
+				if doneCLI == claudeCLI {
+					clearAuditSpent(claudeCLI, doneModel)
 				}
 			}
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1257,10 +1256,26 @@ func openCodeGoAuthFileReady() bool {
 	}
 }
 
+func openCodeCredValueReady(raw any) bool {
+	s, ok := raw.(string)
+	if !ok {
+		return false
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "{env:") && strings.HasSuffix(s, "}") {
+		name := strings.TrimSpace(s[len("{env:") : len(s)-1])
+		return name != "" && strings.TrimSpace(os.Getenv(name)) != ""
+	}
+	return true
+}
+
 func openCodeAuthEntryReady(entry map[string]any) bool {
 	hasField := func(keys ...string) bool {
 		for _, k := range keys {
-			if s, ok := entry[k].(string); ok && strings.TrimSpace(s) != "" {
+			if openCodeCredValueReady(entry[k]) {
 				return true
 			}
 		}
@@ -1277,6 +1292,20 @@ func openCodeAuthEntryReady(entry map[string]any) bool {
 	default:
 		return hasField("key", "apiKey", "api_key", "token", "access", "refresh", "access_token", "refresh_token")
 	}
+}
+
+func openCodeProviderHasCredentials(raw any) bool {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	if openCodeAuthEntryReady(m) {
+		return true
+	}
+	if opts, ok := m["options"].(map[string]any); ok {
+		return openCodeAuthEntryReady(opts)
+	}
+	return false
 }
 
 func openCodeGoConfigStatus() (configured, disabled bool) {
@@ -1306,7 +1335,7 @@ func openCodeGoConfigStatus() (configured, disabled bool) {
 				return false, true
 			}
 		}
-		if _, ok := cfg.Provider["opencode-go"]; ok {
+		if entry, ok := cfg.Provider["opencode-go"]; ok && openCodeProviderHasCredentials(entry) {
 			configured = true
 		}
 	}
@@ -1427,24 +1456,12 @@ func (c *cli) scoutRouteCandidates(confine bool) (cands []scoutRouteCandidate, a
 	}
 	project, repo := c.scoutRouteLocalScope()
 	q := url.Values{"role": {"scout"}, "surface": {"cli"}, "confined": {strconv.FormatBool(confine)}}
-	if project != "" {
-		q.Set("project", project)
-	} else if repo != "" {
-		q.Set("repo", repo)
-	}
 	key := fmt.Sprintf("confined=%t project=%s repo=%s server=%s auth=%s", confine, project, repo, c.server(), c.scoutRouteAuthKey())
 
 	ctx, cancel := context.WithTimeout(context.Background(), scoutRouteTimeout)
 	defer cancel()
 	var resp scoutRouteResponse
-	raw, err := c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
-	if err != nil && project != "" {
-		var ae *apiError
-		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
-			q.Del("project")
-			raw, err = c.callCtx(ctx, "GET", "/api/v1/model-select/resolve?"+q.Encode(), nil)
-		}
-	}
+	raw, err := c.callModelSelectResolve(ctx, q, "", project, repo)
 	if err == nil && json.Unmarshal(raw, &resp) == nil {
 		authoritative = true
 		writeScoutRouteCache(key, resp)

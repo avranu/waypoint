@@ -812,5 +812,34 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		if be.s.auditSpent.poolUntil(startedAfter, be.admin.User.ID, "opencode-go").After(startedAfter) {
 			t.Fatalf("recordRoundOutcome(done) left opencode-go auditSpent hold uncleared")
 		}
+
+		// 5. The same older-start preservation applies to Claude and Antigravity
+		// done rounds in recordRoundOutcome (not only opencode-go).
+		for _, tc := range []struct {
+			jobID int64
+			cli   string
+			model string
+			pool  string
+		}{
+			{9005, claudeCLI, "sonnet", QuotaPoolClaude},
+			{9006, assessorCLI, assessorModel, QuotaPoolAntigravityGemini},
+		} {
+			be.s.auditSpent.noteUntil(startedAfter, startedAfter.Add(time.Hour), be.admin.User.ID, tc.cli, tc.model)
+			olderStart := startedAfter.Add(-5 * time.Minute)
+			if _, err := be.s.db.W.ExecContext(be.ctx,
+				`INSERT INTO runner_jobs(id, owner_id, kind, cli, state, input, result, timeout, created_at, started_at, finished_at) VALUES (?, ?, 'agent', ?, 'done', '{}', '{"pushed":false}', 60, ?, ?, ?)`,
+				tc.jobID, be.admin.User.ID, tc.cli, olderStart.UnixMilli(), olderStart.UnixMilli(), startedAfter.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			b.Rounds = []BabysitRound{{N: 1, Job: tc.jobID, CLI: tc.cli, Model: tc.model}}
+			rawRounds, _ = json.Marshal(b.Rounds)
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = ?, rounds = ? WHERE id = ?`, tc.jobID, string(rawRounds), b.ID); err != nil {
+				t.Fatal(err)
+			}
+			be.s.recordRoundOutcome(be.ctx, b.ID, tc.jobID)
+			if !be.s.auditSpent.poolUntil(startedAfter, be.admin.User.ID, tc.pool).After(startedAfter) {
+				t.Fatalf("recordRoundOutcome(done) cleared a newer %s auditSpent hold recorded after job started", tc.pool)
+			}
+		}
 	})
 }
