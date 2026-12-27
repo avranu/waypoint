@@ -740,17 +740,23 @@ if [ "${1:-}" = "build" ]; then
   if [ "$wait_for" -gt 1 ]; then
     # Bounded rendezvous barrier (15s cap) for parallel-override tests: waits
     # for wait_for peers to be active simultaneously (exits in ~50ms when
-    # parallel, fails cleanly without hanging if sequential).
+    # parallel). If the first batch times out (sequential regression), mark
+    # timedout so remaining targets fail fast instead of each waiting 15s.
     i=0
     n=1
-    while [ "$i" -lt 300 ]; do
-      n=$(ls -1 "$active" | wc -l)
-      if [ "$n" -ge "$wait_for" ]; then
-        break
+    if [ ! -e "${active}.timedout" ]; then
+      while [ "$i" -lt 300 ]; do
+        n=$(ls -1 "$active" | wc -l)
+        if [ "$n" -ge "$wait_for" ]; then
+          break
+        fi
+        sleep 0.05
+        i=$((i + 1))
+      done
+      if [ "$n" -lt "$wait_for" ]; then
+        : > "${active}.timedout"
       fi
-      sleep 0.05
-      i=$((i + 1))
-    done
+    fi
     echo "$n" >> "$conc"
     # Keep marker briefly so the peer also observes the overlap before exit.
     sleep 0.1
@@ -842,8 +848,8 @@ exit 0
 		env := withoutEnv(os.Environ(), "BUILD_JOBS")
 		cmd.Env = append(env,
 			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
-			// 4 wp targets + 2 sandboxd targets = 6 total (3 pairs of 2) so
-			// every batch hits the barrier while exceeding BUILD_JOBS=2 fails.
+			// Run 6 targets (4 wp + 2 sandboxd = 3 pairs of 2) and assert exact
+			// peak concurrency == 2 (neither serial 1 nor unbounded 3+).
 			"WP_TARGETS=linux/amd64 darwin/arm64 windows/amd64 windows/arm64",
 			"BUILD_JOBS=2",
 			"WP_BUILD_ACTIVE="+active,
@@ -932,8 +938,12 @@ exit 0
 			"WP_BUILD_ACTIVE="+active,
 			"WP_BUILD_CONC="+conc,
 		)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
 			t.Fatalf("make cross-check failed: %v\n%s", err, out)
+		}
+		if strings.TrimSpace(string(out)) != "" {
+			t.Fatalf("make cross-check produced unexpected output (help says no output):\n%s", out)
 		}
 		if got := maxConc(t, conc); got != 1 {
 			t.Fatalf("make cross-check ran %d concurrent go builds, want 1", got)

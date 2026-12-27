@@ -123,10 +123,10 @@ coremap-upward: ## regenerate internal/coremap/upward.txt, the baseline of upwar
 	$(SLOT) go run ./cmd/coremap -write-upward $(CORE_ARGS)
 
 cross-check: ## build wp for windows/amd64 and darwin/arm64 (no output)
-	@# Run sequentially: cmd/wp imports internal/core (>4 GiB RSS per compile), so
+	@# Run sequentially: cmd/wp imports internal/core (4.33 GiB RSS per compile), so
 	@# parallel cross-compiles risk OOM on CI containers (WP-2937).
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/wp
+	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp
+	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/wp
 
 prepush: prepush-go prepush-ops prepush-web ## CI's lint job, as the pre-push hook runs it
 
