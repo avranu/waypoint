@@ -738,12 +738,12 @@ if [ "${1:-}" = "build" ]; then
   marker="$active/$$"
   : > "$marker"
   if [ "$wait_for" -gt 1 ]; then
-    # Deterministic rendezvous barrier for parallel-override tests: wait up to
-    # 3s for wait_for peers to be active simultaneously so heavy CPU load never
-    # causes a timing flake.
+    # Bounded rendezvous barrier (15s cap) for parallel-override tests: waits
+    # for wait_for peers to be active simultaneously (exits in ~50ms when
+    # parallel, fails cleanly without hanging if sequential).
     i=0
     n=1
-    while [ "$i" -lt 60 ]; do
+    while [ "$i" -lt 300 ]; do
       n=$(ls -1 "$active" | wc -l)
       if [ "$n" -ge "$wait_for" ]; then
         break
@@ -842,7 +842,9 @@ exit 0
 		env := withoutEnv(os.Environ(), "BUILD_JOBS")
 		cmd.Env = append(env,
 			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
-			"WP_TARGETS=linux/amd64 darwin/arm64",
+			// 4 wp targets + 2 sandboxd targets = 6 total (3 pairs of 2) so
+			// every batch hits the barrier while exceeding BUILD_JOBS=2 fails.
+			"WP_TARGETS=linux/amd64 darwin/arm64 windows/amd64 windows/arm64",
 			"BUILD_JOBS=2",
 			"WP_BUILD_ACTIVE="+active,
 			"WP_BUILD_CONC="+conc,
@@ -851,8 +853,8 @@ exit 0
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build-all.sh with BUILD_JOBS=2 failed: %v\n%s", err, out)
 		}
-		if got := maxConc(t, conc); got < 2 {
-			t.Fatalf("BUILD_JOBS=2 peak concurrency = %d, want >= 2", got)
+		if got := maxConc(t, conc); got != 2 {
+			t.Fatalf("BUILD_JOBS=2 peak concurrency = %d, want 2", got)
 		}
 	})
 
@@ -915,6 +917,7 @@ exit 0
 
 		// Live execution check whenever make is installed.
 		if _, err := exec.LookPath("make"); err != nil {
+			t.Log("make not installed; verified Makefile cross-check recipe statically only")
 			return
 		}
 		active := filepath.Join(tmp, "active-cross")

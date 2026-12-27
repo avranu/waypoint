@@ -179,7 +179,9 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 	callees := calleePositions(files)
 	// Precompute file -> group once per file (instead of re-matching every glob
 	// in groups.txt on every identifier use) and cache declaration metadata per
-	// referenced object (WP-2937).
+	// referenced object. Measured via `wp bench -n 5 --base origin/main` on
+	// TestNoNewUpwardReferences (2026-12-27): wall 19.3s -> 9.08s (53% faster,
+	// p=0.012), cpu 24.3s -> 14.4s (41% faster, p=0.012) (WP-2937).
 	fileGroup := make(map[string]string, len(ld.Files))
 	for _, f := range ld.Files {
 		fileGroup[f] = groups.Of(f)

@@ -2,10 +2,12 @@
 set -eu
 out=${1:?usage: build-all.sh OUTDIR [VERSION]}
 version=${2:-dev}
-# Default to 1 concurrent target: cmd/wp imports internal/core (~300k+ lines),
-# whose single compile peaks at >4 GiB RSS and already saturates CI's 3-core
-# containers via Go's internal parallelism. Running 3 different GOOS/GOARCH
-# compiles at once OOM-killed release jobs (WP-2937); set BUILD_JOBS=N to raise.
+# Default to 1 concurrent target: cmd/wp imports internal/core (307k non-test
+# lines); a single compile was measured at 4.33 GiB RSS (4,537,428 KB on
+# 2026-12-27) and already saturates CI's 3-core containers via Go's internal
+# parallelism. Running 3 GOOS/GOARCH compiles at once OOM-killed Forgejo
+# release runs #8648, #8675 (on fast host heka), and #8696 (WP-2937); set
+# BUILD_JOBS=N to override.
 jobs=${BUILD_JOBS:-1}
 rm -rf "$out"
 mkdir -p "$out"
