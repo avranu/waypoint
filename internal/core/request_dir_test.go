@@ -260,11 +260,13 @@ func TestCmdOKWatchFromRunnerJobUsesCheckout(t *testing.T) {
 // WP-2947: verify allowedCheckoutQ and escapeMachinePlaces under skewed
 // agent_sessions cardinality and both sparse and dense agent_runs tables:
 //   - both queries use their covering partial indexes with exact machine/repo
-//     search constraints and zero main-table seeks or scans after ANALYZE, and
-//     migration 0420 drops the superseded agent_sessions_nonworktree index;
-//   - allowedCheckoutQ enforces user, machine (NOCASE), repo (NOCASE), and
-//     root != ” semantics, while escapeMachinePlaces enforces user, machine
-//     (NOCASE), worktree = 0, cwd != ”, and agent_runs-joined project semantics.
+//     search constraints, zero main-table seeks or scans, and agent_sessions
+//     as the driving table of the agent_runs join (both before and after
+//     ANALYZE), and migration 0420 drops agent_sessions_nonworktree;
+//   - allowedCheckoutQ enforces user, machine (NOCASE), and repo (NOCASE)
+//     semantics, while escapeMachinePlaces enforces user, machine (NOCASE),
+//     worktree = 0, and cwd != ” on both the direct and agent_runs-joined
+//     branches.
 func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	t.Parallel()
 	r := newReqEnv(t)
@@ -274,9 +276,8 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	now := r.s.nowMS()
 
 	// Seed a skewed distribution across users, machines, repos, and worktrees:
-	// ~75% on chiron + Jess/waypoint, ~15% on eshu, ~8% on legba, ~2% on heka,
-	// with distinct per-(user, machine, repo) roots/cwds so dropping any filter
-	// changes the returned results.
+	// ~75% on chiron + Jess/waypoint, ~15% on eshu, ~8% on legba, ~2% on heka.
+	// Newer negative fixtures below exercise each filter predicate individually.
 	tx, err := r.s.db.W.BeginTx(r.ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -353,8 +354,16 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 		t.Fatal(err)
 	}
 	runSessID, _ := resRunSess.LastInsertId()
-	// 3. Negative rows that are NEWER than target-direct, so dropping any
-	//    filter (user_id, machine, worktree=0, cwd!='') breaks the assertions.
+	// 3. Negative rows that are NEWER than target-direct, covering every
+	//    filter predicate for allowedCheckoutQ (user_id, machine, repo) and
+	//    both UNION ALL branches of escapeMachinePlaces (user_id, machine,
+	//    worktree=0, cwd!='').
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-other-repo", "eshu", "Jess/openllms",
+		"/projects/ana/eshu/other-repo", "/projects/ana/eshu/other-repo-root", 0, now-8000, now-1500); err != nil {
+		_ = stmt.Close()
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
 	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-other-machine", "legba", "Jess/waypoint",
 		"/projects/ana/legba/newer", "/projects/ana/legba/newer-root", 0, now-8000, now-2000); err != nil {
 		_ = stmt.Close()
@@ -378,6 +387,33 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 		_ = stmt.Close()
 		_ = tx.Rollback()
 		t.Fatal(err)
+	}
+	// Negative sessions with project_id IS NULL linked to agent_runs below so
+	// dropping y.user_id, y.machine, y.worktree=0, or y.cwd!='' on the joined
+	// branch leaks into escapeMachinePlaces.
+	var negRunSessIDs []int64
+	for _, neg := range []struct {
+		uid     int64
+		cliID   string
+		machine string
+		cwd     string
+		wt      int
+	}{
+		{other.ID(), "neg-run-other-user", "eshu", "/projects/bob/eshu/via-run", 0},
+		{r.ana.ID(), "neg-run-other-machine", "legba", "/projects/ana/legba/via-run", 0},
+		{r.ana.ID(), "neg-run-worktree", "eshu", "/projects/ana/eshu/via-run-wt1", 1},
+		{r.ana.ID(), "neg-run-empty-cwd", "eshu", "", 0},
+	} {
+		resNeg, err := stmt.ExecContext(r.ctx, neg.uid, nil, neg.cliID, neg.machine, "Jess/openllms",
+			neg.cwd, "", neg.wt, now-8000, now-1500)
+		if err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if id, idErr := resNeg.LastInsertId(); idErr == nil {
+			negRunSessIDs = append(negRunSessIDs, id)
+		}
 	}
 	_ = stmt.Close()
 	if err := tx.Commit(); err != nil {
@@ -422,13 +458,26 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 
 		escapeLines := explain(phase+"/escapeMachinePlaces", escapeMachinePlacesSQL, r.ana.ID(), "ESHU", r.ana.ID(), "ESHU")
 		escapePlan := strings.Join(escapeLines, "\n  ")
-		for _, want := range []string{
-			"SEARCH agent_sessions USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=? AND project_id>?)",
-			"SEARCH y USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=?)",
-		} {
+		wantDirect := "SEARCH agent_sessions USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=? AND project_id>?)"
+		wantJoinedY := "SEARCH y USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=?)"
+		for _, want := range []string{wantDirect, wantJoinedY} {
 			if !strings.Contains(escapePlan, want) {
 				t.Errorf("%s escapeMachinePlacesSQL missing %q:\n  %s", phase, want, escapePlan)
 			}
+		}
+		// Verify join order in the second UNION ALL branch: y (agent_sessions)
+		// must be the outer driving step before r (agent_runs).
+		yIdx, rIdx := -1, -1
+		for idx, line := range escapeLines {
+			if yIdx < 0 && strings.Contains(line, wantJoinedY) {
+				yIdx = idx
+			}
+			if rIdx < 0 && (strings.Contains(line, "SEARCH r ") || strings.Contains(line, "SCAN r ")) {
+				rIdx = idx
+			}
+		}
+		if yIdx < 0 || rIdx < 0 || yIdx >= rIdx {
+			t.Errorf("%s escapeMachinePlacesSQL join order must drive from y before r (yIdx=%d, rIdx=%d):\n  %s", phase, yIdx, rIdx, escapePlan)
 		}
 		for _, bad := range []string{"SCAN agent_sessions", "SCAN y", "USING INDEX agent_sessions_", "USING INTEGER PRIMARY KEY"} {
 			// Ignore the expected issues PK lookup; forbid PK lookup on agent_sessions/y.
@@ -464,9 +513,16 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 		t.Errorf("expected both 0420 indexes in sqlite_master, found %d", newIdxCount)
 	}
 
-	// 1. Before ANALYZE, then after ANALYZE with sparse agent_runs (5 rows,
-	//    fewer than sessions per machine).
+	// 1. Before ANALYZE, then after ANALYZE with sparse agent_runs (including
+	//    the negative run-linked sessions so joined-branch predicates are tested).
 	assertPlans("before-analyze")
+	for _, negSID := range negRunSessIDs {
+		if _, err := r.s.db.W.ExecContext(r.ctx,
+			`INSERT INTO agent_runs (issue_id, agent, session_id, started_at) VALUES (?, 'claude', ?, ?)`,
+			runIssue.ID, negSID, now-1500); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for i := range 5 {
 		sid := runSessID
 		if i > 0 && len(eshuNonWTIDs) > 0 {
@@ -546,7 +602,7 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 		if strings.HasPrefix(pl.Dir, "/projects/ana/legba/") || strings.HasPrefix(pl.Dir, "/projects/ana/chiron/") || strings.HasPrefix(pl.Dir, "/projects/ana/heka/") {
 			t.Errorf("escapeMachinePlaces leaked another machine's dir: %+v", pl)
 		}
-		if strings.HasSuffix(pl.Dir, "/wt1") || pl.Dir == "/projects/ana/eshu/worktree-only" {
+		if strings.HasSuffix(pl.Dir, "/wt1") || pl.Dir == "/projects/ana/eshu/worktree-only" || pl.Dir == "/projects/ana/eshu/via-run-wt1" {
 			t.Errorf("escapeMachinePlaces leaked worktree=1 dir: %+v", pl)
 		}
 		if pl.Dir == "" {
