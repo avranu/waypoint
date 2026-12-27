@@ -329,6 +329,7 @@ func (s *Service) sweepRepoBranches(ctx context.Context, f *Forge, repo string) 
 		if _, err := s.db.W.ExecContext(ctx, `DELETE FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND branch = ?`, f.ID, repo, r.Branch); err != nil {
 			s.log.WarnContext(ctx, "best-effort write failed", "err", err)
 		}
+		s.clearBaseBranchRed(ctx, f.ID, repo, r.Branch)
 		s.audit(ctx, SystemActor(), AuditEntry{Action: "branch.delete", Category: AuditControl, ProjectID: projectID, TargetType: "repo", Target: repo + ":" + r.Branch,
 			Detail: "deleted the merged branch " + r.Branch + " on " + repo + ": " + r.Reason, Actor: "branch sweep"})
 	}

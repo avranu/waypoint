@@ -48,12 +48,12 @@ func TestGitLabMRHeadRepoAndGates(t *testing.T) {
 		"sha":           "3333333cccc",
 		"author":        map[string]any{"username": "robin"},
 	}
-	a.reply["GET /projects/me%2Fapp/merge_requests/11"] = sameMR
-	a.reply["GET /projects/me%2Fapp/merge_requests/12"] = forkMR
-	a.reply["GET /projects/me%2Fapp/merge_requests/13"] = unknownMR
-	a.reply["GET /projects/me%2Fapp/merge_requests?state=all&order_by=updated_at&sort=desc&per_page=50"] = []any{sameMR, forkMR}
-	a.reply["GET /projects/me%2Fapp/merge_requests?state=opened&per_page=50&source_branch=fix-login"] = []any{forkMR, sameMR}
-	a.reply["POST /projects/me%2Fapp/merge_requests"] = sameMR
+	a.setReply("GET /projects/me%2Fapp/merge_requests/11", sameMR)
+	a.setReply("GET /projects/me%2Fapp/merge_requests/12", forkMR)
+	a.setReply("GET /projects/me%2Fapp/merge_requests/13", unknownMR)
+	a.setReply("GET /projects/me%2Fapp/merge_requests?state=all&order_by=updated_at&sort=desc&per_page=50", []any{sameMR, forkMR})
+	a.setReply("GET /projects/me%2Fapp/merge_requests?state=opened&per_page=50&source_branch=fix-login", []any{forkMR, sameMR})
+	a.setReply("POST /projects/me%2Fapp/merge_requests", sameMR)
 
 	e := newEnv(t)
 	e.s.Forges = client
@@ -238,13 +238,13 @@ func TestGitLabMRHeadRepoAndGates(t *testing.T) {
 	if stacked, err := e.s.prsStackedOn(e.ctx, prFork); err != nil || len(stacked) != 0 {
 		t.Errorf("prsStackedOn(API fork MR) = %+v, %v; want empty", stacked, err)
 	}
-	a.reply["GET /projects/me%2Fapp/merge_requests/22"] = map[string]any{
+	a.setReply("GET /projects/me%2Fapp/merge_requests/22", map[string]any{
 		"iid": 22, "title": "Fork", "description": "body", "state": "opened",
 		"web_url":       glForge.BaseURL + "/me/app/-/merge_requests/22",
 		"source_branch": "fix-login", "target_branch": "main", "sha": "bbbbbbb2222",
 		"source_project_id": 9, "target_project_id": 7,
 		"author": map[string]any{"username": "robin"},
-	}
+	})
 	evFork.pr.HeadRef = "fix-login"
 	e.s.onForgePull(e.ctx, f, "me/app", evFork.pr)
 	storedFork, err := e.s.prByNumber(e.ctx, e.s.db.R, f.ID, "me/app", 22)
@@ -285,8 +285,8 @@ func TestGitLabMRHeadRepoAndGates(t *testing.T) {
 	}
 
 	// 9. MergePR on GitLab never requests deleting the source branch of a fork MR.
-	a.reply["PUT /projects/me%2Fapp/merge_requests/11/merge"] = map[string]any{}
-	a.reply["PUT /projects/me%2Fapp/merge_requests/12/merge"] = map[string]any{}
+	a.setReply("PUT /projects/me%2Fapp/merge_requests/11/merge", map[string]any{})
+	a.setReply("PUT /projects/me%2Fapp/merge_requests/12/merge", map[string]any{})
 	if err := client.MergePR(e.ctx, f, "me/app", fpSame, MergeOptions{Style: MergeSquash, HeadSHA: fpSame.HeadSHA, DeleteBranch: true}); err != nil {
 		t.Fatal(err)
 	}

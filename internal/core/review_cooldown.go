@@ -9,11 +9,15 @@ import (
 )
 
 // modelCooldown is how long a review leaves out a model of the gateway's
-// review route after one of its requests stalled on it (WP-1768). Measured
-// after WP-1709: 6 of 15 runs held a 600 s timed-out attempt, took 954-1881 s
-// against a 57 s median for the others, and each chunk of each run paid the
-// 10 minutes again, since nothing remembered which model had stalled.
-const modelCooldown = 30 * time.Minute
+// review route after one of its requests stalled on it (WP-1768) or failed
+// repeatedly in a row (WP-2889). Measured after WP-1709: 6 of 15 runs held a
+// 600 s timed-out attempt, took 954-1881 s against a 57 s median for the
+// others, and each chunk of each run paid the 10 minutes again, since nothing
+// remembered which model had stalled.
+const (
+	modelCooldown          = 30 * time.Minute
+	modelFailCooldownAfter = 2
+)
 
 // coolKey is one model of one route of one gateway provider.
 type coolKey struct {
@@ -21,11 +25,14 @@ type coolKey struct {
 	route, model string
 }
 
-// coolings are the models a route's asks leave out until a time. It lives
-// in memory: a restart asks the model again and, if it still stalls, learns.
+// coolings are the models a route's asks leave out until a time, plus
+// consecutive non-timeout failure streaks so 100%-failing models cool down
+// quickly instead of burning review slots. It lives in memory: a restart asks
+// the model again and, if it still stalls or fails repeatedly, learns.
 type coolings struct {
 	mu    sync.Mutex
 	until map[coolKey]time.Time
+	fails map[coolKey]int
 }
 
 // coolModel leaves model out of asks to route until modelCooldown from now;
@@ -93,22 +100,53 @@ func (s *Service) asksReviewRoute(ctx context.Context, chain []ChainModel) bool 
 }
 
 // coolStalls remembers every model of the gateway pid that a request in
-// attempts timed out on, the last or an earlier one (the chain goes on after a
-// timeout): only a stall is remembered, not an empty, too long or unreadable
-// answer. A model the chain names itself, and one another provider served
-// (a family pattern resolved to its id), is not the route's choice.
+// attempts timed out on (immediately) or failed consecutively on (after
+// modelFailCooldownAfter consecutive failures without an ok, WP-2889). A single
+// non-timeout error is not remembered on its own, and a successful response
+// resets the model's failure streak. A model the chain names itself, and one
+// another provider served (a family pattern resolved to its id), is not the
+// route's choice.
 func (s *Service) coolStalls(ctx context.Context, pid int64, route string, chain []ChainModel, attempts []ModelAttempt) {
 	if pid == 0 {
 		return
 	}
 	for _, a := range attempts {
-		if a.Outcome != "timeout" || a.Model == "" || a.providerID != pid {
+		if a.Model == "" || a.providerID != pid {
 			continue
 		}
 		if slices.ContainsFunc(chain, func(c ChainModel) bool { return c.Model == a.Model }) {
 			continue
 		}
-		s.coolModel(ctx, pid, route, a.Model)
+		key := coolKey{pid, route, a.Model}
+		switch a.Outcome {
+		case "ok":
+			c := &s.cool
+			c.mu.Lock()
+			delete(c.fails, key)
+			c.mu.Unlock()
+		case "timeout":
+			c := &s.cool
+			c.mu.Lock()
+			delete(c.fails, key)
+			c.mu.Unlock()
+			s.coolModel(ctx, pid, route, a.Model)
+		case "error", "server", "unavailable", "rate_limit", "bad_output":
+			c := &s.cool
+			c.mu.Lock()
+			if c.fails == nil {
+				c.fails = map[coolKey]int{}
+			}
+			c.fails[key]++
+			streak := c.fails[key]
+			tripped := streak >= modelFailCooldownAfter
+			if tripped {
+				delete(c.fails, key)
+			}
+			c.mu.Unlock()
+			if tripped {
+				s.coolModel(ctx, pid, route, a.Model)
+			}
+		}
 	}
 }
 

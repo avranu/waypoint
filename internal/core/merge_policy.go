@@ -635,14 +635,32 @@ func (s *Service) settleWaitsFor(ctx context.Context, pr *PullRequest, pol Merge
 	}
 	if pol.ReviewWaitMinutes > 0 {
 		deadline := since.Add(time.Duration(pol.ReviewWaitMinutes) * time.Minute)
+		var missing []string
 		if now.Before(deadline) {
-			missing, err := s.reviewersMissing(ctx, pr, pol, checks, since)
+			missing, err = s.reviewersMissing(ctx, pr, pol, checks, since)
 			if err != nil {
 				return nil, nil, err
 			}
 			if len(missing) > 0 {
 				reasons = append(reasons, fmt.Sprintf("waiting for %s on %s until %s", joinAnd(missing), short(pr.HeadSHA), s.clock(deadline)))
 				until(deadline)
+			}
+		}
+		if forWhom == settleForMerge {
+			// External reviewers time out after ReviewWaitMinutes, and babysit
+			// rounds release past ReviewWaitMinutes so CI/conflict fixes aren't
+			// blocked (WP-2841), but an armed merge must not silently lose
+			// Waypoint's own review hold while a review bot_run for this head
+			// is still queued, retrying, or running — including before
+			// ReviewWaitMinutes expires when a prior failed run already
+			// satisfied reviewersMissing (WP-2889).
+			activeReasons, activeWake, err := s.activeWaypointReviewWaits(ctx, pr, now, missing)
+			if err != nil {
+				return nil, nil, err
+			}
+			reasons = append(reasons, activeReasons...)
+			if activeWake != nil {
+				until(*activeWake)
 			}
 		}
 	}
@@ -690,6 +708,85 @@ func (s *Service) reviewersMissing(ctx context.Context, pr *PullRequest, pol Mer
 	return missing, err
 }
 
+// activeWaypointReviewWaits holds merge readiness whenever Waypoint's own
+// review automation still has an active (queued, retrying, or running) bot_run
+// for pr.HeadSHA and no completed review for that rule on this head (WP-2889).
+// Rules already listed in alreadyMissing are skipped so their ReviewWaitMinutes
+// hold is not duplicated. Runs parked on daily quota reset, orphaned running
+// runs past botRunTimeout, and runs older than botBusyWaitMax do not hold
+// indefinitely.
+func (s *Service) activeWaypointReviewWaits(ctx context.Context, pr *PullRequest, now time.Time, alreadyMissing []string) ([]string, *time.Time, error) {
+	rules, err := s.reviewRulesFor(ctx, pr)
+	if err != nil || len(rules) == 0 {
+		return nil, nil, err
+	}
+	minCreated := now.Add(-botBusyWaitMax).UnixMilli()
+	minStarted := now.Add(-botRunTimeout).UnixMilli()
+	var reasons []string
+	var wake *time.Time
+	until := func(t time.Time) {
+		if wake == nil || t.Before(*wake) {
+			wake = &t
+		}
+	}
+	for _, a := range rules {
+		if slices.Contains(alreadyMissing, "Waypoint's “"+a.Name+"”") {
+			continue
+		}
+		var completed int
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ? AND automation_id = ? AND kind = 'review' AND head_sha = ?
+			AND status NOT IN ('queued','running','failed') AND NOT (status = 'cancelled' AND summary LIKE ?)`,
+			pr.ID, a.ID, pr.HeadSHA, supersededBotRunPrefix+"%").Scan(&completed); err != nil {
+			return nil, nil, err
+		}
+		if completed > 0 {
+			continue
+		}
+		var status, errText string
+		var attempts int
+		var createdAt, notBefore int64
+		var startedAt sql.NullInt64
+		err := s.db.R.QueryRowContext(ctx, `SELECT status, attempts, error, created_at, not_before, started_at
+			FROM bot_runs
+			WHERE pr_id = ? AND automation_id = ? AND kind = 'review' AND head_sha = ? AND status IN ('queued','running')
+			ORDER BY id DESC LIMIT 1`, pr.ID, a.ID, pr.HeadSHA).Scan(&status, &attempts, &errText, &createdAt, &notBefore, &startedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if strings.Contains(errText, dailyLimitWaitText) {
+			continue
+		}
+		if createdAt <= minCreated {
+			continue
+		}
+		if status == "running" && startedAt.Valid && startedAt.Int64 <= minStarted {
+			continue
+		}
+		stateWord := status
+		if status == "queued" && (attempts > 0 || errText != "") {
+			stateWord = "retrying"
+		}
+		reasons = append(reasons, fmt.Sprintf("waiting for Waypoint's “%s” on %s (review %s)", a.Name, short(pr.HeadSHA), stateWord))
+		maxHold := msTime(createdAt).Add(botBusyWaitMax)
+		nextCheck := now.Add(gateRecheck)
+		if status == "queued" && notBefore > now.UnixMilli() {
+			nextCheck = msTime(notBefore)
+		} else if status == "running" && startedAt.Valid {
+			if runEnd := msTime(startedAt.Int64).Add(botRunTimeout); runEnd.Before(nextCheck) {
+				nextCheck = runEnd
+			}
+		}
+		if maxHold.Before(nextCheck) {
+			nextCheck = maxHold
+		}
+		until(nextCheck)
+	}
+	return reasons, wake, nil
+}
+
 // reviewerReports is reviewersMissing that also counts the reviewers
 // expected, so a caller can tell none expected from every one reported.
 func (s *Service) reviewerReports(ctx context.Context, pr *PullRequest, pol MergePolicy, checks []PRCheck, since time.Time) (expected int, missing []string, err error) {
@@ -709,6 +806,12 @@ func (s *Service) reviewerReports(ctx context.Context, pr *PullRequest, pol Merg
 			missing = append(missing, "Waypoint's “"+a.Name+"”")
 		}
 	}
+	mirror := ""
+	if f, err := s.forgeByID(ctx, pr.ForgeID); err == nil && f != nil {
+		mirror = strings.TrimSpace(f.MirrorAccount)
+	} else if err != nil && !errors.Is(err, ErrNotFound) {
+		return 0, nil, err
+	}
 	for _, who := range pol.ExternalReviewers {
 		if strings.Contains(who, "/") {
 			if !slices.ContainsFunc(checks, func(c PRCheck) bool { return strings.EqualFold(c.Name, who) }) {
@@ -716,15 +819,39 @@ func (s *Service) reviewerReports(ctx context.Context, pr *PullRequest, pol Merg
 			}
 			continue
 		}
+		trustedBot, err := s.isTrustedRelayedReviewBotErr(ctx, s.db.R, who)
+		if err != nil {
+			return 0, nil, err
+		}
 		// On a head that carried an earlier review (WP-1808), a post on the
 		// head whose diff it has, or on any head that carried from that one,
 		// counts; a post on another head (a late review of an older diff)
-		// does not, however recent.
+		// does not, however recent. A mirror-relayed event counts only when
+		// posted by the forge's mirror account with a valid source forge kind
+		// and the relayed author is either an allowlisted review bot or a
+		// mapped Waypoint person on that source forge (WP-2705).
 		var n int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND actor = ? COLLATE NOCASE
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ?
+			AND (
+				(relayed_from = '' AND relay_author = '' AND actor = ? COLLATE NOCASE
+					AND (? = '' OR lower(actor) != lower(?)))
+				OR (relayed_from NOT IN ('', 'mirror') AND relay_author != '' AND relay_author = ? COLLATE NOCASE
+					AND ? != '' AND lower(actor) = lower(?)
+					AND (? OR EXISTS (
+						SELECT 1 FROM forge_people fp
+						JOIN forges g ON g.id = fp.forge_id
+						WHERE g.kind = pr_events.relayed_from
+						  AND fp.login = ? COLLATE NOCASE
+						  AND fp.user_id IS NOT NULL
+						  AND (g.mirror_account = '' OR lower(g.mirror_account) != lower(fp.login))
+					)))
+			)
 			AND kind IN ('commented','reviewed','approved','changes_requested') AND (sha IN (?, ?) OR (sha = '' AND created_at >= ?)
 				OR (? AND sha IN (SELECT head_sha FROM reviewed_heads WHERE pr_id = ? AND carried = 1 AND content_sha = ?)))`,
-			pr.ID, who, pr.HeadSHA, pr.contentHeadSHA(), since.UnixMilli(),
+			pr.ID,
+			who, mirror, mirror,
+			who, mirror, mirror, trustedBot, who,
+			pr.HeadSHA, pr.contentHeadSHA(), since.UnixMilli(),
 			pr.contentHeadSHA() != pr.HeadSHA, pr.ID, pr.contentHeadSHA()).Scan(&n); err != nil {
 			return 0, nil, err
 		}
@@ -809,16 +936,16 @@ func hasStep(steps []Action, typ string) bool {
 // otherwise wait it out again for its own words (WP-455). Zero when nothing
 // was.
 func (s *Service) lastPosted(ctx context.Context, pr *PullRequest) (time.Time, string, error) {
-	var kind, actor, ext string
+	var kind, actor, relayAuthor, ext string
 	var at int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT kind, actor, ext_id, created_at FROM pr_events WHERE pr_id = ? AND kind IN ('commented','reviewed','approved','changes_requested') AND own = 0
-		ORDER BY created_at DESC, id DESC LIMIT 1`, pr.ID).Scan(&kind, &actor, &ext, &at)
+	err := s.db.R.QueryRowContext(ctx, `SELECT kind, actor, relay_author, ext_id, created_at FROM pr_events WHERE pr_id = ? AND kind IN ('commented','reviewed','approved','changes_requested') AND own = 0
+		ORDER BY created_at DESC, id DESC LIMIT 1`, pr.ID).Scan(&kind, &actor, &relayAuthor, &ext, &at)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, "", err
 	}
 	what := ""
 	if at > 0 {
-		who := cmp(actor, "someone")
+		who := cmp(relayAuthor, cmp(actor, "someone"))
 		switch {
 		case kind != "commented":
 			what = "review by " + who

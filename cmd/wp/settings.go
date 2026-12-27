@@ -13,6 +13,8 @@ import (
 	"strings"
 )
 
+var cliStallPolicyKeys = []string{"off", "min_age", "quiet", "skip_timeout", "early", "cold_wake", "fixed"}
+
 type cliStallPolicy struct {
 	Off         bool `json:"off"`
 	MinAge      int  `json:"min_age"`
@@ -99,10 +101,10 @@ var projectSettingDefs = []projectSettingDef{
 			}
 			return v, "kanban", v == "kanban", v
 		},
-		parse: func(_ *cli, _ string, raw string, hasVal bool) (any, error) {
+		parse: func(c *cli, _ string, raw string, hasVal bool) (any, error) {
 			v := strings.ToLower(strings.TrimSpace(raw))
 			if !hasVal || (v != "kanban" && v != "sprints") {
-				return nil, fmt.Errorf("mode must be kanban or sprints")
+				return nil, c.usage("mode must be kanban or sprints")
 			}
 			return v, nil
 		},
@@ -122,8 +124,8 @@ var projectSettingDefs = []projectSettingDef{
 			}
 			return v, 14, v == 14, strconv.Itoa(v)
 		},
-		parse: func(_ *cli, _ string, raw string, hasVal bool) (any, error) {
-			return parseIntRange(raw, hasVal, 1, 90, "sprint_days")
+		parse: func(c *cli, _ string, raw string, hasVal bool) (any, error) {
+			return c.parseIntRange(raw, hasVal, 1, 90, "sprint_days")
 		},
 		effect: func(k string, p *settingsProjectResp) string {
 			return fmt.Sprintf("Default sprint length for %s is now %d days.", k, p.Settings.SprintDays)
@@ -141,8 +143,8 @@ var projectSettingDefs = []projectSettingDef{
 			}
 			return v, 6, v == 6, strconv.Itoa(v)
 		},
-		parse: func(_ *cli, _ string, raw string, hasVal bool) (any, error) {
-			return parseIntRange(raw, hasVal, 1, 52, "velocity_weeks")
+		parse: func(c *cli, _ string, raw string, hasVal bool) (any, error) {
+			return c.parseIntRange(raw, hasVal, 1, 52, "velocity_weeks")
 		},
 		effect: func(k string, p *settingsProjectResp) string {
 			return fmt.Sprintf("Velocity window for %s is now %d weeks.", k, p.Settings.VelocityWeeks)
@@ -161,13 +163,13 @@ var projectSettingDefs = []projectSettingDef{
 			}
 			return v, float64(0), v == 0, disp
 		},
-		parse: func(_ *cli, _ string, raw string, hasVal bool) (any, error) {
+		parse: func(c *cli, _ string, raw string, hasVal bool) (any, error) {
 			if !hasVal {
-				return nil, fmt.Errorf("default_points must be a number from 0 to 1000")
+				return nil, c.usage("default_points must be a number from 0 to 1000")
 			}
 			v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1000 {
-				return nil, fmt.Errorf("default_points must be a number from 0 to 1000")
+				return nil, c.usage("default_points must be a number from 0 to 1000")
 			}
 			return v, nil
 		},
@@ -190,8 +192,8 @@ var projectSettingDefs = []projectSettingDef{
 			}
 			return v, 14, v == 14, strconv.Itoa(v)
 		},
-		parse: func(_ *cli, _ string, raw string, hasVal bool) (any, error) {
-			return parseIntRange(raw, hasVal, 1, 365, "done_visible_days")
+		parse: func(c *cli, _ string, raw string, hasVal bool) (any, error) {
+			return c.parseIntRange(raw, hasVal, 1, 365, "done_visible_days")
 		},
 		effect: func(k string, p *settingsProjectResp) string {
 			return fmt.Sprintf("Finished issues in %s will stay visible on the kanban board for %d days.", k, p.Settings.DoneVisibleDays)
@@ -215,11 +217,11 @@ var projectSettingDefs = []projectSettingDef{
 		parse: func(c *cli, projectKey string, raw string, hasVal bool) (any, error) {
 			raw = strings.TrimSpace(raw)
 			if !hasVal || raw == "" {
-				return nil, fmt.Errorf("default_status_id requires a status ID or status name")
+				return nil, c.usage("default_status_id requires a status ID or status name")
 			}
 			if id, err := strconv.ParseInt(raw, 10, 64); err == nil {
 				if id <= 0 {
-					return nil, fmt.Errorf("default_status_id must be a positive status ID")
+					return nil, c.usage("default_status_id must be a positive status ID")
 				}
 				return id, nil
 			}
@@ -240,7 +242,7 @@ var projectSettingDefs = []projectSettingDef{
 			for _, st := range p.Statuses {
 				names = append(names, fmt.Sprintf("%s (%d)", st.Name, st.ID))
 			}
-			return nil, fmt.Errorf("unknown status %q in %s (available: %s)", raw, projectKey, strings.Join(names, ", "))
+			return nil, c.usage("unknown status %q in %s (available: %s)", raw, projectKey, strings.Join(names, ", "))
 		},
 		effect: func(k string, p *settingsProjectResp) string {
 			id := p.Settings.DefaultStatusID
@@ -501,9 +503,47 @@ var projectSettingDefs = []projectSettingDef{
 			if !hasVal || v == "" || strings.EqualFold(v, "default") || strings.EqualFold(v, "clear") || strings.EqualFold(v, "null") {
 				return nil, nil
 			}
-			// Seed from the project's effective stalled-jobs policy (project
-			// override -> admin global policy -> built-in default) so partial
-			// JSON overlays inherit admin settings instead of clobbering them.
+			// Validate JSON syntax, trailing content, field names, and types
+			// before making any network call.
+			rawDec := json.NewDecoder(bytes.NewReader([]byte(v)))
+			var rawFields map[string]json.RawMessage
+			if err := rawDec.Decode(&rawFields); err != nil {
+				return nil, c.usage("stalled_jobs must be a JSON object (e.g. '{\"min_age\":30,\"quiet\":15}') or \"default\": %v", err)
+			}
+			var extra any
+			if err := rawDec.Decode(&extra); !errors.Is(err, io.EOF) {
+				return nil, c.usage("stalled_jobs must be a single JSON object with no trailing content")
+			}
+			if rawFields == nil {
+				return nil, nil
+			}
+			var parsed cliStallPolicy
+			checkDec := json.NewDecoder(bytes.NewReader([]byte(v)))
+			checkDec.DisallowUnknownFields()
+			if err := checkDec.Decode(&parsed); err != nil {
+				return nil, c.usage("stalled_jobs must be a JSON object (e.g. '{\"min_age\":30,\"quiet\":15}') or \"default\": %v", err)
+			}
+			// When the caller supplies all policy fields explicitly, send them
+			// directly without a GET /stalled-jobs round-trip.
+			provided := make(map[string]bool, len(rawFields))
+			for k, val := range rawFields {
+				if !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+					provided[strings.ToLower(k)] = true
+				}
+			}
+			allProvided := true
+			for _, fk := range cliStallPolicyKeys {
+				if !provided[fk] {
+					allProvided = false
+					break
+				}
+			}
+			if allProvided {
+				return &parsed, nil
+			}
+			// Seed partial overlays from the project's effective stalled-jobs
+			// policy (project override -> admin global policy -> built-in default)
+			// so omitted fields inherit current/admin settings instead of zeroing.
 			var eff struct {
 				Policy cliStallPolicy `json:"policy"`
 			}
@@ -514,11 +554,7 @@ var projectSettingDefs = []projectSettingDef{
 			dec := json.NewDecoder(bytes.NewReader([]byte(v)))
 			dec.DisallowUnknownFields()
 			if err := dec.Decode(&sp); err != nil {
-				return nil, fmt.Errorf("stalled_jobs must be a JSON object (e.g. '{\"min_age\":30,\"quiet\":15}') or \"default\": %v", err)
-			}
-			var extra any
-			if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-				return nil, fmt.Errorf("stalled_jobs must be a single JSON object with no trailing content")
+				return nil, c.usage("stalled_jobs must be a JSON object (e.g. '{\"min_age\":30,\"quiet\":15}') or \"default\": %v", err)
 			}
 			return &sp, nil
 		},
@@ -540,13 +576,13 @@ func boolReader(def bool, get func(*cliProjectSettings) bool) func(*settingsProj
 }
 
 func boolParser(name string, inverted bool) func(*cli, string, string, bool) (any, error) {
-	return func(_ *cli, _ string, raw string, hasVal bool) (any, error) {
+	return func(c *cli, _ string, raw string, hasVal bool) (any, error) {
 		if !hasVal {
-			return nil, fmt.Errorf("%s requires on or off", name)
+			return nil, c.usage("%s requires on or off", name)
 		}
 		v, ok := parseOnOff(raw)
 		if !ok {
-			return nil, fmt.Errorf("%s must be on or off (got %q)", name, raw)
+			return nil, c.usage("%s must be on or off (got %q)", name, raw)
 		}
 		if inverted {
 			return !v, nil
@@ -573,13 +609,13 @@ func fmtOnOff(v bool) string {
 	return "off"
 }
 
-func parseIntRange(raw string, hasVal bool, lo, hi int, name string) (any, error) {
+func (c *cli) parseIntRange(raw string, hasVal bool, lo, hi int, name string) (any, error) {
 	if !hasVal {
-		return nil, fmt.Errorf("%s must be an integer from %d to %d", name, lo, hi)
+		return nil, c.usage("%s must be an integer from %d to %d", name, lo, hi)
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || n < lo || n > hi {
-		return nil, fmt.Errorf("%s must be an integer from %d to %d", name, lo, hi)
+		return nil, c.usage("%s must be an integer from %d to %d", name, lo, hi)
 	}
 	return n, nil
 }
@@ -955,7 +991,7 @@ func settingsSet(c *cli, args []string) error {
 	}
 	apiVal, err := def.parse(c, projectKey, rawVal, hasVal)
 	if err != nil {
-		return c.usage("%s", err.Error())
+		return err
 	}
 
 	raw, err := c.call("PATCH", "/api/v1/projects/"+esc(projectKey), map[string]any{

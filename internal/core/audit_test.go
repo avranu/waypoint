@@ -290,7 +290,7 @@ func TestAuditRecordsProjectSettingsChanges(t *testing.T) {
 	patch := func(actor *Actor, body string) error {
 		var in ProjectInput
 		if err := json.Unmarshal([]byte(body), &in); err != nil {
-			t.Fatal(err)
+			return err
 		}
 		_, err := e.s.UpdateProject(e.ctx, actor, p.Key, in)
 		return err

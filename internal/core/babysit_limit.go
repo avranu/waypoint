@@ -67,11 +67,7 @@ func roundLimited(job *RunnerJob) bool {
 		return false
 	}
 	body := job.Error[at[1]:]
-	if limitText(body) {
-		return true
-	}
-	low := strings.ToLower(body)
-	return strings.Contains(low, gatewayNoModelAtBar) || strings.Contains(low, "nothing at the quality bar")
+	return limitText(body) || noModelAtBarText(body)
 }
 
 // roundJobCLI is the CLI round r's job ran on: as the job says, else as the
