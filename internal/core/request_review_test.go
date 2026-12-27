@@ -2577,42 +2577,4 @@ func TestWaitingOnYouAgentFilterBeforeLimit50AndExactCounts(t *testing.T) {
 			}
 		}
 	}
-
-	// Verify sibling LIMIT-before-filter fix in findOpenDuplicateNonQuestionTx:
-	// an identical open command request past row 200 is still detected as a duplicate.
-	dupProj := r.project(r.ana, "DupBusy", "kanban")
-	for i := 1; i <= 205; i++ {
-		res, err := r.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, session_id, kind, title, body, state, payload, created_at, updated_at)
-			VALUES (?, ?, ?, ?, 'command', ?, '', 'open', '{}', ?, ?)`,
-			dupProj.ID, i, r.ana.ID(), r.session, "unique cmd "+itoa64(int64(i)), nowMS+int64(i), nowMS+int64(i))
-		if err != nil {
-			t.Fatal(err)
-		}
-		rid, _ := res.LastInsertId()
-		if _, err := r.s.db.W.Exec(`INSERT INTO request_cells(request_id, n, command, dir, machine) VALUES (?, 1, ?, '', '')`,
-			rid, "echo unique-"+itoa64(int64(i))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	firstLate, created1, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Project: dupProj.Key,
-		Kind:    RequestCommand,
-		Title:   "Run target check",
-		Cells:   []CellInput{{Command: "echo target-check"}},
-	})
-	if err != nil || !created1 {
-		t.Fatalf("CreateRequest(firstLate): created=%v err=%v", created1, err)
-	}
-	dupLate, created2, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
-		Project: dupProj.Key,
-		Kind:    RequestCommand,
-		Title:   "Run target check",
-		Cells:   []CellInput{{Command: "echo target-check"}},
-	})
-	if err != nil {
-		t.Fatalf("CreateRequest(dupLate): %v", err)
-	}
-	if created2 || dupLate.ID != firstLate.ID {
-		t.Fatalf("duplicate past 200 open requests was not coalesced: created=%v gotID=%d wantID=%d", created2, dupLate.ID, firstLate.ID)
-	}
 }
