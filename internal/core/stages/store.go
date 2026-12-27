@@ -554,7 +554,15 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 			return err
 		}
 		ref = appendAuthorSession(ref, authorSess, st.ReviewRound, now)
-		effectiveSess := resolveReviewingSession(curState, curSessID, st.SessionID)
+		// Never rebind or overwrite session_id from a caller's possibly stale
+		// StageRun on failure: clear session_id when the caller explicitly passed
+		// nil (lapsed session), otherwise preserve the row's current DB session_id
+		// so a concurrent unbind (NULL) or rebind is never reverted (WP-2679).
+		var effectiveSess *int64
+		if st.SessionID != nil && curSessID.Valid && curSessID.Int64 > 0 {
+			v := curSessID.Int64
+			effectiveSess = &v
+		}
 		refJSON, err := json.Marshal(ref)
 		if err != nil {
 			return err
