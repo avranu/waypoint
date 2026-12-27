@@ -1287,7 +1287,7 @@ func TestBriefEnforcesPrepBudgetOnTightNonCompactBrief(t *testing.T) {
 	// than the room left for it, so the brief has to cut it.
 	moreLine := "… more: wp code show " + deepPath + ":QueueReady\n"
 	termsShown, cut := 0, 0
-	for tightBudget := 20; tightBudget <= 620; tightBudget += 12 {
+	for tightBudget := 20; tightBudget <= 620; tightBudget += 3 {
 		shownMu.Lock()
 		shown = nil
 		shownMu.Unlock()

@@ -722,8 +722,13 @@ func TestRepoCrossBuildsDefaultSequential(t *testing.T) {
 	script := `#!/bin/sh
 set -eu
 if [ "${1:-}" = "build" ]; then
+  if [ -n "${WP_BUILD_FAIL_GOOS:-}" ] && [ "${GOOS:-}" = "$WP_BUILD_FAIL_GOOS" ]; then
+    echo "simulated compile failure for $GOOS/$GOARCH" >&2
+    exit 1
+  fi
   active="${WP_BUILD_ACTIVE:?}"
   conc="${WP_BUILD_CONC:?}"
+  wait_for="${WP_BUILD_WAIT_FOR:-0}"
   out=""
   prev=""
   for a in "$@"; do
@@ -732,10 +737,29 @@ if [ "${1:-}" = "build" ]; then
   done
   marker="$active/$$"
   : > "$marker"
-  sleep 0.15
-  n=$(ls -1 "$active" | wc -l)
-  echo "$n" >> "$conc"
-  sleep 0.15
+  if [ "$wait_for" -gt 1 ]; then
+    # Deterministic rendezvous barrier for parallel-override tests: wait up to
+    # 3s for wait_for peers to be active simultaneously so heavy CPU load never
+    # causes a timing flake.
+    i=0
+    n=1
+    while [ "$i" -lt 60 ]; do
+      n=$(ls -1 "$active" | wc -l)
+      if [ "$n" -ge "$wait_for" ]; then
+        break
+      fi
+      sleep 0.05
+      i=$((i + 1))
+    done
+    echo "$n" >> "$conc"
+    # Keep marker briefly so the peer also observes the overlap before exit.
+    sleep 0.1
+  else
+    sleep 0.15
+    n=$(ls -1 "$active" | wc -l)
+    echo "$n" >> "$conc"
+    sleep 0.15
+  fi
   rm -f "$marker"
   if [ -n "$out" ] && [ "$out" != "/dev/null" ]; then
     printf 'stub\n' > "$out"
@@ -822,6 +846,7 @@ exit 0
 			"BUILD_JOBS=2",
 			"WP_BUILD_ACTIVE="+active,
 			"WP_BUILD_CONC="+conc,
+			"WP_BUILD_WAIT_FOR=2",
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build-all.sh with BUILD_JOBS=2 failed: %v\n%s", err, out)
@@ -831,9 +856,66 @@ exit 0
 		}
 	})
 
-	t.Run("make cross-check runs sequentially", func(t *testing.T) {
+	t.Run("build-all.sh propagates failing target", func(t *testing.T) {
+		active := filepath.Join(tmp, "active-fail")
+		if err := os.MkdirAll(active, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		conc := filepath.Join(tmp, "conc-fail.log")
+		outDir := filepath.Join(tmp, "cli-fail")
+		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
+		cmd.Dir = "../.."
+		env := withoutEnv(os.Environ(), "BUILD_JOBS")
+		cmd.Env = append(env,
+			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"WP_TARGETS=linux/amd64 darwin/arm64",
+			"WP_BUILD_ACTIVE="+active,
+			"WP_BUILD_CONC="+conc,
+			"WP_BUILD_FAIL_GOOS=darwin",
+		)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("build-all.sh succeeded despite failing darwin target:\n%s", out)
+		}
+	})
+
+	t.Run("Makefile cross-check runs sequentially and propagates failure", func(t *testing.T) {
+		// Static check runs in every environment (even without make installed):
+		// verify the cross-check recipe builds both targets without backgrounding (&).
+		mk, err := os.ReadFile("../../Makefile")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var recipe []string
+		inTarget := false
+		for _, line := range strings.Split(string(mk), "\n") {
+			if strings.HasPrefix(line, "cross-check:") {
+				inTarget = true
+				continue
+			}
+			if inTarget {
+				if strings.HasPrefix(line, "\t") {
+					recipe = append(recipe, strings.TrimSpace(line))
+				} else if strings.TrimSpace(line) != "" {
+					break
+				}
+			}
+		}
+		joined := strings.Join(recipe, "\n")
+		if !strings.Contains(joined, "GOOS=windows") || !strings.Contains(joined, "GOOS=darwin") {
+			t.Fatalf("Makefile cross-check recipe missing windows/darwin builds:\n%s", joined)
+		}
+		for _, line := range recipe {
+			if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "@#") {
+				continue
+			}
+			if strings.Contains(line, "go build") && strings.Contains(line, "&") {
+				t.Fatalf("Makefile cross-check recipe backgrounds go build:\n%s", line)
+			}
+		}
+
+		// Live execution check whenever make is installed.
 		if _, err := exec.LookPath("make"); err != nil {
-			t.Skip("make not installed")
+			return
 		}
 		active := filepath.Join(tmp, "active-cross")
 		if err := os.MkdirAll(active, 0o755); err != nil {
@@ -852,6 +934,18 @@ exit 0
 		}
 		if got := maxConc(t, conc); got != 1 {
 			t.Fatalf("make cross-check ran %d concurrent go builds, want 1", got)
+		}
+
+		failCmd := exec.Command("make", "--no-print-directory", "cross-check")
+		failCmd.Dir = "../.."
+		failCmd.Env = append(os.Environ(),
+			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"WP_BUILD_ACTIVE="+active,
+			"WP_BUILD_CONC="+conc,
+			"WP_BUILD_FAIL_GOOS=darwin",
+		)
+		if out, err := failCmd.CombinedOutput(); err == nil {
+			t.Fatalf("make cross-check succeeded despite failing darwin build:\n%s", out)
 		}
 	})
 }

@@ -76,6 +76,18 @@ func (g *Groups) Of(file string) string {
 	return g.Domain(file)
 }
 
+// firstGlobDomain returns the first domain in Order with a glob matching file.
+func (g *Groups) firstGlobDomain(file string) (string, bool) {
+	for _, d := range g.Order {
+		for _, gl := range g.globs[d] {
+			if ok, _ := path.Match(gl, file); ok {
+				return d, true
+			}
+		}
+	}
+	return "", false
+}
+
 // Domain returns the domain of a non-test file name, whatever PerFile says:
 // the line that names the file exactly (such a line beats any glob), else the
 // first line with a matching glob, else the file's stem before its first
@@ -84,12 +96,8 @@ func (g *Groups) Domain(file string) string {
 	if d, ok := g.exact[file]; ok {
 		return d
 	}
-	for _, d := range g.Order {
-		for _, gl := range g.globs[d] {
-			if ok, _ := path.Match(gl, file); ok {
-				return d
-			}
-		}
+	if d, ok := g.firstGlobDomain(file); ok {
+		return d
 	}
 	stem := strings.TrimSuffix(file, ".go")
 	if i := strings.IndexByte(stem, '_'); i >= 0 {
@@ -111,14 +119,8 @@ func (g *Groups) Listed(file string) bool {
 	if _, ok := g.exact[file]; ok {
 		return true
 	}
-	for _, d := range g.Order {
-		for _, gl := range g.globs[d] {
-			if ok, _ := path.Match(gl, file); ok {
-				return true
-			}
-		}
-	}
-	return false
+	_, ok := g.firstGlobDomain(file)
+	return ok
 }
 
 // Matches lists the domains with a glob or name matching the file.
