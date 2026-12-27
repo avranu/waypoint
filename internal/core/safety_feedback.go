@@ -472,6 +472,10 @@ func isSafetyNoModelAtBar(err error) bool {
 	if errors.As(err, &le) && le.noModelAtBar() {
 		return true
 	}
+	var me *modelError
+	if errors.As(err, &me) && me.noModelAtBar() {
+		return true
+	}
 	var nb *noModelAtBarError
 	return errors.As(err, &nb)
 }

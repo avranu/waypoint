@@ -133,6 +133,7 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 	}
 	var verdicts []verdict
 	var unchanged []int64
+	var deferred bool
 	for _, fnd := range sr.findings {
 		if fnd.State != FindingOpen || fnd.checkedSHA == head || fnd.Path == "" || fnd.headSHA == "" {
 			continue
@@ -146,6 +147,14 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 		}
 		if now.err == nil && then.text == now.text {
 			unchanged = append(unchanged, fnd.ID)
+			continue
+		}
+		if deferred {
+			continue
+		}
+		if w := s.taskChainWait(ctx, "fix_check", chain); w != nil {
+			s.log.InfoContext(ctx, "verify findings deferred while gateway cools down", "run", r.ID, "until", w.until.UTC().Format(time.RFC3339))
+			deferred = true
 			continue
 		}
 		line, radius := 0, 40
@@ -175,7 +184,16 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 			if ctx.Err() != nil {
 				break
 			}
+			var waitErr *aiWaitError
+			if errors.As(err, &waitErr) {
+				s.log.InfoContext(ctx, "verify findings deferred while gateway cools down", "run", r.ID, "finding", fnd.ID, "until", waitErr.until.UTC().Format(time.RFC3339), "err", err)
+				deferred = true
+				continue
+			}
 			s.log.WarnContext(ctx, "verify a finding", "finding", fnd.ID, "err", err)
+			if isNoModelAtBarError(err) || anyAttemptNoBar(attempts) {
+				deferred = true
+			}
 			continue
 		}
 		out.checked++
@@ -230,4 +248,13 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 	}
 	s.closeFindingThreads(ctx, pr, toClose)
 	return out
+}
+
+func anyAttemptNoBar(attempts []ModelAttempt) bool {
+	for _, a := range attempts {
+		if a.Outcome == "no_model_at_bar" {
+			return true
+		}
+	}
+	return false
 }

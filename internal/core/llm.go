@@ -246,6 +246,23 @@ type modelError struct{ name, code, msg string }
 
 func (e *modelError) Error() string { return e.name + ": " + e.msg }
 
+// noModelAtBar reports whether a streamed/provider error is the gateway's
+// no_model_at_bar refusal (sent over SSE after HTTP 200 headers were flushed,
+// where no HTTP 503 status or Retry-After header can be carried; WP-2951).
+func (e *modelError) noModelAtBar() bool {
+	if e == nil {
+		return false
+	}
+	if strings.EqualFold(e.code, gatewayNoModelAtBar) {
+		return true
+	}
+	if strings.EqualFold(e.name, "api_error") || strings.EqualFold(e.name, "server_error") {
+		low := strings.ToLower(e.msg)
+		return strings.Contains(low, "nothing at the quality bar") || strings.Contains(low, gatewayNoModelAtBar)
+	}
+	return false
+}
+
 type llmError struct {
 	status      int
 	body        string
