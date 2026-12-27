@@ -124,7 +124,8 @@ coremap-upward: ## regenerate internal/coremap/upward.txt, the baseline of upwar
 
 cross-check: ## build wp for windows/amd64 and darwin/arm64 (no output)
 	@# Run sequentially: cmd/wp imports internal/core (4.33 GiB RSS per compile), so
-	@# parallel cross-compiles risk OOM on CI containers (WP-2937).
+	@# parallel cross-compiles risk OOM on CI containers (warm-cache delta +6.0s:
+	@# 16.0s sequential vs 10.0s parallel, WP-2937).
 	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp
 	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/wp
 

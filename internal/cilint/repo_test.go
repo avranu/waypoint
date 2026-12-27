@@ -1,7 +1,12 @@
 package cilint
 
 import (
+	"context"
+	"flag"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,7 +14,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -711,123 +718,188 @@ func TestRepoCIImageBuildReadsToolchain(t *testing.T) {
 	}
 }
 
+// TestFakeGoHelper is invoked as a subprocess via a 2-line fake `go` shim by
+// TestRepoCrossBuildsDefaultSequential (standard os/exec TestHelperProcess
+// pattern). It reports each `go build` to an in-process HTTP coordinator so
+// concurrency assertions are synchronized deterministically in Go rather than
+// via shell sleeps or marker-file polling.
+func TestFakeGoHelper(t *testing.T) {
+	coordURL := os.Getenv("WP_FAKE_GO_URL")
+	if coordURL == "" {
+		return
+	}
+	args := flag.Args()
+	if len(args) > 0 && args[0] == "build" {
+		var out string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "-o" {
+				out = args[i+1]
+			}
+		}
+		req, err := http.NewRequestWithContext(
+			context.Background(),
+			http.MethodGet,
+			coordURL+"/build?goos="+url.QueryEscape(os.Getenv("GOOS")),
+			nil,
+		)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fake go request: %v\n", err)
+			os.Exit(2)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fake go coordinator: %v\n", err)
+			os.Exit(2)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			fmt.Fprintf(os.Stderr, "simulated compile failure for %s/%s\n", os.Getenv("GOOS"), os.Getenv("GOARCH"))
+			os.Exit(1)
+		}
+		if out != "" && out != "/dev/null" {
+			if err := os.WriteFile(out, []byte("stub\n"), 0o755); err != nil {
+				fmt.Fprintf(os.Stderr, "write stub output: %v\n", err)
+				os.Exit(2)
+			}
+		}
+	}
+	os.Exit(0)
+}
+
+type fakeGoCoordinator struct {
+	srv       *httptest.Server
+	mu        sync.Mutex
+	active    int
+	maxActive int
+	total     int
+	batchCh   chan struct{}
+	arrived   int
+	timedOut  bool
+}
+
+// newFakeGoCoordinator starts an in-process HTTP coordinator for fake `go build`
+// invocations. When barrier > 1, each batch of `barrier` concurrent builds
+// rendezvouses on batchCh so no peer can exit before all peers are active at
+// once (immune to OS scheduling delays), then holds for `hold` before releasing
+// so any excess concurrent build (> barrier) is recorded in maxActive. When
+// barrier <= 1, each build holds for `hold` to expose accidental parallelism.
+func newFakeGoCoordinator(t *testing.T, failGOOS string, barrier int, hold time.Duration) *fakeGoCoordinator {
+	t.Helper()
+	c := &fakeGoCoordinator{batchCh: make(chan struct{})}
+	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failGOOS != "" && r.URL.Query().Get("goos") == failGOOS {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		c.mu.Lock()
+		c.active++
+		c.total++
+		if c.active > c.maxActive {
+			c.maxActive = c.active
+		}
+		if barrier <= 1 {
+			c.mu.Unlock()
+			select {
+			case <-time.After(hold):
+			case <-r.Context().Done():
+			}
+			c.mu.Lock()
+			c.active--
+			c.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if c.timedOut {
+			c.active--
+			c.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		c.arrived++
+		ch := c.batchCh
+		isLast := c.arrived == barrier
+		if isLast {
+			c.arrived = 0
+			c.batchCh = make(chan struct{})
+		}
+		c.mu.Unlock()
+
+		if isLast {
+			select {
+			case <-time.After(hold):
+			case <-r.Context().Done():
+			}
+			close(ch)
+		} else {
+			select {
+			case <-ch:
+			case <-time.After(15 * time.Second):
+				c.mu.Lock()
+				c.timedOut = true
+				c.mu.Unlock()
+			case <-r.Context().Done():
+			}
+		}
+
+		c.mu.Lock()
+		c.active--
+		c.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(c.srv.Close)
+	return c
+}
+
+func (c *fakeGoCoordinator) stats() (maxActive, total int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.maxActive, c.total
+}
+
 // TestRepoCrossBuildsDefaultSequential guards cmd/wp/build-all.sh and
 // Makefile's cross-check target against running multiple GOOS/GOARCH compiles
 // of cmd/wp concurrently by default: cmd/wp imports internal/core (~300k+ lines,
-// >4 GiB RSS per compile), so parallel cross-compiles OOM-killed CI release
+// 4.33 GiB RSS per compile), so parallel cross-compiles OOM-killed CI release
 // jobs (WP-2937).
 func TestRepoCrossBuildsDefaultSequential(t *testing.T) {
+	selfBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	tmp := t.TempDir()
 	stubGo := filepath.Join(tmp, "go")
-	script := `#!/bin/sh
-set -eu
-if [ "${1:-}" = "build" ]; then
-  if [ -n "${WP_BUILD_FAIL_GOOS:-}" ] && [ "${GOOS:-}" = "$WP_BUILD_FAIL_GOOS" ]; then
-    echo "simulated compile failure for $GOOS/$GOARCH" >&2
-    exit 1
-  fi
-  active="${WP_BUILD_ACTIVE:?}"
-  conc="${WP_BUILD_CONC:?}"
-  wait_for="${WP_BUILD_WAIT_FOR:-0}"
-  out=""
-  prev=""
-  for a in "$@"; do
-    if [ "$prev" = "-o" ]; then out="$a"; fi
-    prev="$a"
-  done
-  marker="$active/$$"
-  : > "$marker"
-  if [ "$wait_for" -gt 1 ]; then
-    # Bounded rendezvous barrier (15s cap) for parallel-override tests: waits
-    # for wait_for peers to be active simultaneously (exits in ~50ms when
-    # parallel). If the first batch times out (sequential regression), mark
-    # timedout so remaining targets fail fast instead of each waiting 15s.
-    i=0
-    n=1
-    if [ ! -e "${active}.timedout" ]; then
-      while [ "$i" -lt 300 ]; do
-        n=$(ls -1 "$active" | wc -l)
-        if [ "$n" -ge "$wait_for" ]; then
-          break
-        fi
-        sleep 0.05
-        i=$((i + 1))
-      done
-      if [ "$n" -lt "$wait_for" ]; then
-        : > "${active}.timedout"
-      fi
-    fi
-    echo "$n" >> "$conc"
-    # Keep marker briefly so the peer also observes the overlap before exit.
-    sleep 0.1
-  else
-    sleep 0.15
-    n=$(ls -1 "$active" | wc -l)
-    echo "$n" >> "$conc"
-    sleep 0.15
-  fi
-  rm -f "$marker"
-  if [ -n "$out" ] && [ "$out" != "/dev/null" ]; then
-    printf 'stub\n' > "$out"
-  fi
-  exit 0
-fi
-exit 0
-`
-	if err := os.WriteFile(stubGo, []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(stubGo, []byte("#!/bin/sh\nexec \"$WP_FAKE_GO_BIN\" -test.run='^TestFakeGoHelper$' -- \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	withoutEnv := func(env []string, key string) []string {
-		prefix := key + "="
-		out := make([]string, 0, len(env))
-		for _, kv := range env {
-			if !strings.HasPrefix(kv, prefix) {
+	baseEnv := func(coordURL string) []string {
+		out := make([]string, 0, len(os.Environ())+3)
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "BUILD_JOBS=") {
 				out = append(out, kv)
 			}
 		}
-		return out
-	}
-	maxConc := func(t *testing.T, concFile string) int {
-		t.Helper()
-		raw, err := os.ReadFile(concFile)
-		if err != nil {
-			t.Fatalf("read concurrency log: %v", err)
-		}
-		mx := 0
-		for _, line := range strings.Fields(string(raw)) {
-			n, err := strconv.Atoi(line)
-			if err != nil {
-				t.Fatalf("parse concurrency %q: %v", line, err)
-			}
-			if n > mx {
-				mx = n
-			}
-		}
-		return mx
+		return append(out,
+			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"WP_FAKE_GO_BIN="+selfBin,
+			"WP_FAKE_GO_URL="+coordURL,
+		)
 	}
 
 	t.Run("build-all.sh defaults to sequential", func(t *testing.T) {
-		active := filepath.Join(tmp, "active-seq")
-		if err := os.MkdirAll(active, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		conc := filepath.Join(tmp, "conc-seq.log")
+		coord := newFakeGoCoordinator(t, "", 1, 200*time.Millisecond)
 		outDir := filepath.Join(tmp, "cli-seq")
 		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
 		cmd.Dir = "../.."
-		env := withoutEnv(os.Environ(), "BUILD_JOBS")
-		cmd.Env = append(env,
-			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+		cmd.Env = append(baseEnv(coord.srv.URL),
 			"WP_TARGETS=linux/amd64 darwin/arm64 windows/amd64",
-			"WP_BUILD_ACTIVE="+active,
-			"WP_BUILD_CONC="+conc,
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build-all.sh failed: %v\n%s", err, out)
 		}
-		if got := maxConc(t, conc); got != 1 {
-			t.Fatalf("default build-all.sh ran %d concurrent go builds, want 1", got)
+		maxActive, total := coord.stats()
+		if maxActive != 1 || total != 5 {
+			t.Fatalf("default build-all.sh peak concurrency = %d (total %d), want 1 (total 5)", maxActive, total)
 		}
 		for _, want := range []string{"wp-linux-amd64", "wp-darwin-arm64", "wp-windows-amd64.exe", "waypoint-sandboxd-linux-amd64", "waypoint-sandboxd-linux-arm64", "SHA256SUMS"} {
 			if _, err := os.Stat(filepath.Join(outDir, want)); err != nil {
@@ -837,49 +909,32 @@ exit 0
 	})
 
 	t.Run("build-all.sh honors BUILD_JOBS override", func(t *testing.T) {
-		active := filepath.Join(tmp, "active-par")
-		if err := os.MkdirAll(active, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		conc := filepath.Join(tmp, "conc-par.log")
+		coord := newFakeGoCoordinator(t, "", 2, 50*time.Millisecond)
 		outDir := filepath.Join(tmp, "cli-par")
 		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
 		cmd.Dir = "../.."
-		env := withoutEnv(os.Environ(), "BUILD_JOBS")
-		cmd.Env = append(env,
-			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+		cmd.Env = append(baseEnv(coord.srv.URL),
 			// Run 6 targets (4 wp + 2 sandboxd = 3 pairs of 2) and assert exact
 			// peak concurrency == 2 (neither serial 1 nor unbounded 3+).
 			"WP_TARGETS=linux/amd64 darwin/arm64 windows/amd64 windows/arm64",
 			"BUILD_JOBS=2",
-			"WP_BUILD_ACTIVE="+active,
-			"WP_BUILD_CONC="+conc,
-			"WP_BUILD_WAIT_FOR=2",
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build-all.sh with BUILD_JOBS=2 failed: %v\n%s", err, out)
 		}
-		if got := maxConc(t, conc); got != 2 {
-			t.Fatalf("BUILD_JOBS=2 peak concurrency = %d, want 2", got)
+		maxActive, total := coord.stats()
+		if maxActive != 2 || total != 6 {
+			t.Fatalf("BUILD_JOBS=2 peak concurrency = %d (total %d), want 2 (total 6)", maxActive, total)
 		}
 	})
 
 	t.Run("build-all.sh propagates failing target", func(t *testing.T) {
-		active := filepath.Join(tmp, "active-fail")
-		if err := os.MkdirAll(active, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		conc := filepath.Join(tmp, "conc-fail.log")
+		coord := newFakeGoCoordinator(t, "darwin", 1, 10*time.Millisecond)
 		outDir := filepath.Join(tmp, "cli-fail")
 		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
 		cmd.Dir = "../.."
-		env := withoutEnv(os.Environ(), "BUILD_JOBS")
-		cmd.Env = append(env,
-			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+		cmd.Env = append(baseEnv(coord.srv.URL),
 			"WP_TARGETS=linux/amd64 darwin/arm64",
-			"WP_BUILD_ACTIVE="+active,
-			"WP_BUILD_CONC="+conc,
-			"WP_BUILD_FAIL_GOOS=darwin",
 		)
 		if out, err := cmd.CombinedOutput(); err == nil {
 			t.Fatalf("build-all.sh succeeded despite failing darwin target:\n%s", out)
@@ -926,18 +981,10 @@ exit 0
 			t.Log("make not installed; verified Makefile cross-check recipe statically only")
 			return
 		}
-		active := filepath.Join(tmp, "active-cross")
-		if err := os.MkdirAll(active, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		conc := filepath.Join(tmp, "conc-cross.log")
+		coord := newFakeGoCoordinator(t, "", 1, 200*time.Millisecond)
 		cmd := exec.Command("make", "--no-print-directory", "cross-check")
 		cmd.Dir = "../.."
-		cmd.Env = append(os.Environ(),
-			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
-			"WP_BUILD_ACTIVE="+active,
-			"WP_BUILD_CONC="+conc,
-		)
+		cmd.Env = baseEnv(coord.srv.URL)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("make cross-check failed: %v\n%s", err, out)
@@ -945,18 +992,15 @@ exit 0
 		if strings.TrimSpace(string(out)) != "" {
 			t.Fatalf("make cross-check produced unexpected output (help says no output):\n%s", out)
 		}
-		if got := maxConc(t, conc); got != 1 {
-			t.Fatalf("make cross-check ran %d concurrent go builds, want 1", got)
+		maxActive, total := coord.stats()
+		if maxActive != 1 || total != 2 {
+			t.Fatalf("make cross-check peak concurrency = %d (total %d), want 1 (total 2)", maxActive, total)
 		}
 
+		failCoord := newFakeGoCoordinator(t, "darwin", 1, 10*time.Millisecond)
 		failCmd := exec.Command("make", "--no-print-directory", "cross-check")
 		failCmd.Dir = "../.."
-		failCmd.Env = append(os.Environ(),
-			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
-			"WP_BUILD_ACTIVE="+active,
-			"WP_BUILD_CONC="+conc,
-			"WP_BUILD_FAIL_GOOS=darwin",
-		)
+		failCmd.Env = baseEnv(failCoord.srv.URL)
 		if out, err := failCmd.CombinedOutput(); err == nil {
 			t.Fatalf("make cross-check succeeded despite failing darwin build:\n%s", out)
 		}

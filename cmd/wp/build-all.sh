@@ -6,8 +6,9 @@ version=${2:-dev}
 # lines); a single compile was measured at 4.33 GiB RSS (4,537,428 KB on
 # 2026-12-27) and already saturates CI's 3-core containers via Go's internal
 # parallelism. Running 3 GOOS/GOARCH compiles at once OOM-killed Forgejo
-# release runs #8648, #8675 (on fast host heka), and #8696 (WP-2937); set
-# BUILD_JOBS=N to override.
+# release runs #8648, #8675 (on fast host heka), and #8696 (WP-2937).
+# Warm-cache cost on the e2e host-only cli build (WP_TARGETS=linux/amd64) is
+# +3.4s (9.2s vs 5.9s) on a 45m job; set BUILD_JOBS=N to override.
 jobs=${BUILD_JOBS:-1}
 rm -rf "$out"
 mkdir -p "$out"
