@@ -229,10 +229,9 @@ type Service struct {
 	threadWakeupAfterID   atomic.Int64
 	worktreeWakeupAfterID atomic.Int64
 	worktreeWatchAfterID  atomic.Int64
-	// armedReconcileAfterID and prMergeReconcileAfterID advance CheckArmedHeads
-	// past PRs whose forge refresh fails so broken/flaky PRs cannot starve
-	// later armed or merge-subscribed PRs (WP-2737, c12233).
-	armedReconcileAfterID   atomic.Int64
+	// prMergeReconcileAfterID advances CheckArmedHeads past PRs whose forge
+	// refresh fails so broken/flaky PRs cannot starve later merge-subscribed
+	// PRs (WP-2737, c12233).
 	prMergeReconcileAfterID atomic.Int64
 
 	rnd             func() float64

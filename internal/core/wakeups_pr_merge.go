@@ -637,7 +637,7 @@ func prMergeNotifyText(pr *PullRequest, landed bool, mergeSHA, note string) stri
 	switch {
 	case pr.State == "merged":
 		shaPart := ""
-		if sha := cmp(strings.TrimSpace(mergeSHA), pr.HeadSHA); sha != "" {
+		if sha := strings.TrimSpace(mergeSHA); sha != "" {
 			shaPart = " at " + short(sha)
 		}
 		msg = fmt.Sprintf("Pull request %s#%d%s merged%s%s: %s", pr.Repo, pr.Number, titlePart, basePart, shaPart, pr.URL)
@@ -818,17 +818,37 @@ func (s *Service) retryPendingPRMergeSubscriptions(ctx context.Context) {
 
 // CheckArmedHeads reads armed and merge-subscribed open pull requests that
 // nothing has refreshed for ten minutes from the forge: a missed push or merge
-// webhook would otherwise leave one stale for hours (WP-163, WP-2737). Each
-// bucket advances an atomic ID cursor so repeated forge errors on older PRs
-// cannot starve later ones (c12233).
+// webhook would otherwise leave one stale for hours (WP-163, WP-2737). Armed
+// ones go oldest first. Merge-subscribed ones advance an ID cursor so repeated
+// forge errors on some cannot starve later ones (c12233).
 func (s *Service) CheckArmedHeads(ctx context.Context) {
 	s.expirePRMergeSubscriptions(ctx)
 	nowMS := s.nowMS()
 	cutoff := nowMS - armedReconcileEvery.Milliseconds()
 	seen := map[int64]bool{}
-	s.reconcilePRBucket(ctx, &s.armedReconcileAfterID, armedReconcileMax, seen, `SELECT id FROM pull_requests
-		WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ? AND id > ?
-		ORDER BY id ASC LIMIT ?`, cutoff)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ?
+		ORDER BY updated_at LIMIT ?`, cutoff, armedReconcileMax)
+	if err != nil {
+		s.log.WarnContext(ctx, "check armed heads: query", "err", err)
+	} else {
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return
+			}
+			seen[id] = true
+			if pr, err := s.prByID(ctx, s.db.R, id); err == nil {
+				s.prWaitRead(ctx, pr, true)
+			}
+		}
+	}
 	s.reconcilePRBucket(ctx, &s.prMergeReconcileAfterID, prMergeReconcileMax, seen, `SELECT id FROM pull_requests
 		WHERE state IN ('open', 'draft')
 		  AND EXISTS (SELECT 1 FROM pr_merge_subscriptions ms WHERE ms.pr_id = pull_requests.id AND ms.state = ? AND ms.expires_at > ?)
