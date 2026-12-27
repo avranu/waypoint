@@ -259,13 +259,12 @@ func TestCmdOKWatchFromRunnerJobUsesCheckout(t *testing.T) {
 
 // WP-2947: verify allowedCheckoutQ and escapeMachinePlaces under skewed
 // agent_sessions cardinality and both sparse and dense agent_runs tables:
-// (a) both queries use their covering partial indexes with exact machine/repo
-//
-//	search constraints and zero main-table seeks or scans after ANALYZE;
-//
-// (b) both enforce user, machine (case-insensitive), repo (case-insensitive),
-//
-//	worktree=0, cwd!='', and agent_runs-joined project semantics.
+//   - both queries use their covering partial indexes with exact machine/repo
+//     search constraints and zero main-table seeks or scans after ANALYZE, and
+//     migration 0420 drops the superseded agent_sessions_nonworktree index;
+//   - allowedCheckoutQ enforces user, machine (NOCASE), repo (NOCASE), and
+//     root != ” semantics, while escapeMachinePlaces enforces user, machine
+//     (NOCASE), worktree = 0, cwd != ”, and agent_runs-joined project semantics.
 func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	t.Parallel()
 	r := newReqEnv(t)
@@ -445,6 +444,24 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 				t.Errorf("%s escapeMachinePlacesSQL contains forbidden %q:\n  %s", phase, bad, escapePlan)
 			}
 		}
+	}
+
+	// Verify migration 0420 installed both covering partial indexes and dropped
+	// the superseded agent_sessions_nonworktree index.
+	var oldIdxCount, newIdxCount int
+	if err := r.s.db.R.QueryRowContext(r.ctx,
+		`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'agent_sessions_nonworktree'`).Scan(&oldIdxCount); err != nil {
+		t.Fatalf("check old index: %v", err)
+	}
+	if oldIdxCount != 0 {
+		t.Errorf("agent_sessions_nonworktree should be dropped by migration 0420, found %d", oldIdxCount)
+	}
+	if err := r.s.db.R.QueryRowContext(r.ctx,
+		`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('agent_sessions_checkout_lookup', 'agent_sessions_nonworktree_machine')`).Scan(&newIdxCount); err != nil {
+		t.Fatalf("check new indexes: %v", err)
+	}
+	if newIdxCount != 2 {
+		t.Errorf("expected both 0420 indexes in sqlite_master, found %d", newIdxCount)
 	}
 
 	// 1. Before ANALYZE, then after ANALYZE with sparse agent_runs (5 rows,

@@ -1,5 +1,5 @@
 -- Covering partial indexes on agent_sessions for allowedCheckoutQ,
--- escapeMachinePlacesSQL, and sessionPlacesSQL (WP-2947).
+-- escapeMachinePlacesSQL, sessionPlacesSQL, and collector_health (WP-2947).
 --
 -- Previously:
 -- 1. allowedCheckoutQ fell back to agent_sessions_cwd(user_id=?) because
@@ -14,11 +14,13 @@
 --
 -- agent_sessions_nonworktree_machine covers escapeMachinePlacesSQL (seeking on
 -- user_id + machine COLLATE NOCASE), sessionPlacesSQL (seeking on user_id), and
--- collector_health's non-worktree repo scan — superseding
--- agent_sessions_nonworktree (0230), which is dropped here so last_seen_at
--- updates do not maintain two overlapping non-worktree partial indexes.
--- agent_sessions_checkout_lookup covers allowedCheckoutQ and satisfies
--- GROUP BY root in index order without a temp B-tree.
+-- collector_health's non-worktree repo query (via a covering index scan, since
+-- it has no user_id filter) — superseding agent_sessions_nonworktree (0230),
+-- which is dropped here so non-worktree cwd heartbeats do not maintain two
+-- overlapping partial indexes. Sessions with root != '' maintain +1 narrow
+-- partial index (agent_sessions_checkout_lookup) on last_seen_at heartbeats in
+-- exchange for eliminating full user-session scans and temp B-tree GROUP BY in
+-- allowedCheckoutQ.
 CREATE INDEX IF NOT EXISTS agent_sessions_checkout_lookup
     ON agent_sessions(user_id, machine COLLATE NOCASE, repo COLLATE NOCASE, root, last_seen_at)
     WHERE root != '';

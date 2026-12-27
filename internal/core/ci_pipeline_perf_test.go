@@ -159,6 +159,14 @@ func TestCIPipelineQueryPlans(t *testing.T) {
 			},
 			forbid: []string{"SCAN agent_sessions", "SCAN y"},
 		},
+		{
+			name:  "collectorNonWorktreeRepos",
+			query: collectorNonWorktreeReposSQL,
+			wantIndex: []string{
+				"SCAN agent_sessions USING COVERING INDEX agent_sessions_nonworktree_machine",
+			},
+			forbid: []string{"USING INDEX agent_sessions_"},
+		},
 	}
 
 	explain := func(t *testing.T, query string, args ...any) []string {
