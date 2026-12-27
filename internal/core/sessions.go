@@ -2633,8 +2633,12 @@ func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Eve
 	nudgeBabysit := false
 	for _, e := range events {
 		switch e.Kind {
-		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus:
+		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus, EvSessionFinished, EvSessionEnded:
 			nudgeWatches = true
+		case EvIssueUpdated:
+			if e.Field == "relation" {
+				nudgeWatches = true
+			}
 		case EvBabysit, EvPRComment:
 			nudgeBabysit = true
 		case EvRunnerJobFinished:
