@@ -240,6 +240,7 @@ type ciBoardCache struct {
 	stall      map[string]ciStall
 	tests      map[string][]string
 	gate       map[string]*ciGate
+	urgentLane map[string]urgentLaneCounts
 	building   *ciBuild
 }
 
