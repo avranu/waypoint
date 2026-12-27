@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -326,6 +327,7 @@ func TestSlashCommandsAcrossEnvelopesAndHarnessPrefixes(t *testing.T) {
 // Claude Code with wrapped envelopes, bare T3 runtime_info blocks, deterministic
 // `/do` task claiming (and 4xx refusal handling), and stealth `/ralph` arming.
 func TestSlashCommandsEndToEndAllHarnesses(t *testing.T) {
+	var callsMu sync.Mutex
 	var muCalls []struct {
 		path    string
 		session string
@@ -333,6 +335,7 @@ func TestSlashCommandsEndToEndAllHarnesses(t *testing.T) {
 		cli     string
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callsMu.Lock()
 		muCalls = append(muCalls, struct {
 			path    string
 			session string
@@ -344,6 +347,7 @@ func TestSlashCommandsEndToEndAllHarnesses(t *testing.T) {
 			agent:   r.Header.Get("X-Waypoint-Agent"),
 			cli:     r.Header.Get("X-Waypoint-Session-CLI"),
 		})
+		callsMu.Unlock()
 		switch {
 		case r.Method == "POST" && r.URL.Path == "/api/v1/agent/take/WP-2795":
 			_ = json.NewEncoder(w).Encode(taskSectionsPayload{
@@ -390,8 +394,16 @@ func TestSlashCommandsEndToEndAllHarnesses(t *testing.T) {
 	if cl := c.loadState().Claims[cwd]; cl == nil || cl.Key != "WP-2795" || cl.Session != "conv-do-bare" {
 		t.Fatalf("antigravity /do did not record local claim: %+v", cl)
 	}
-	if len(muCalls) == 0 || muCalls[0].path != "/api/v1/agent/take/WP-2795" || muCalls[0].session != "conv-do-bare" || muCalls[0].agent != "google/antigravity" {
-		t.Fatalf("unexpected take call metadata: %+v", muCalls)
+	callsMu.Lock()
+	gotCalls := append([]struct {
+		path    string
+		session string
+		agent   string
+		cli     string
+	}(nil), muCalls...)
+	callsMu.Unlock()
+	if len(gotCalls) == 0 || gotCalls[0].path != "/api/v1/agent/take/WP-2795" || gotCalls[0].session != "conv-do-bare" || gotCalls[0].agent != "google/antigravity" {
+		t.Fatalf("unexpected take call metadata: %+v", gotCalls)
 	}
 
 	// 1b. Antigravity `/do WP-2770` when the server refuses (safety hold) stops

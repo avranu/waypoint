@@ -795,13 +795,21 @@ func loopHookContext(l *sessionLoop, mode string, hadFlags bool, requestedKey st
 			if requestedKey != "" && !strings.EqualFold(requestedKey, l.TaskKey) {
 				fmt.Fprintf(&b, "\n(Requested %s; Waypoint handed out its sub-task %s.)", requestedKey, l.TaskKey)
 			}
-			if strings.TrimSpace(l.TaskExtra) != "" {
-				b.WriteString("\n\nAdditional user guidance:\n")
-				b.WriteString(strings.TrimSpace(l.TaskExtra))
+			extra := strings.TrimSpace(l.TaskExtra)
+			body := strings.TrimSpace(claim.Brief)
+			if body == "" {
+				body = strings.TrimSpace(l.OriginalGoal)
+				if extra != "" {
+					body = strings.TrimSpace(strings.TrimSuffix(body, "\n\nAdditional user guidance:\n"+extra))
+				}
 			}
-			if claim.Brief != "" {
+			if extra != "" {
+				b.WriteString("\n\nAdditional user guidance:\n")
+				b.WriteString(extra)
+			}
+			if body != "" {
 				b.WriteString("\n\n")
-				b.WriteString(claim.Brief)
+				b.WriteString(body)
 			}
 			return b.String()
 		}

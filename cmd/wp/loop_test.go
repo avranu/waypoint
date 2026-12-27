@@ -1015,9 +1015,11 @@ func TestLoopReplayIdempotencyAndTaskRefetch(t *testing.T) {
 
 	// Now take server offline again and replay `/do WP-77 extra note`:
 	// fallback goal differs from fetched OriginalGoal, yet replay MUST preserve
-	// Round=2 and the fetched OriginalGoal!
+	// Round=2, the fetched OriginalGoal, and still inject the stored task spec
+	// (without duplicating Additional user guidance) so the agent gets the task
+	// description on replay (c12372).
 	c.cfg.Server = ""
-	_ = evalHookSlash(c, hookEventInput{
+	replayRep := evalHookSlash(c, hookEventInput{
 		SessionID:     "sess-replay",
 		Cwd:           repo,
 		HookEventName: harness.EventUserPromptSubmit,
@@ -1026,6 +1028,12 @@ func TestLoopReplayIdempotencyAndTaskRefetch(t *testing.T) {
 	got := c.state.Loops["sess-replay"]
 	if got.Round != 2 || !strings.Contains(got.OriginalGoal, "Real fetched task title") {
 		t.Fatalf("offline replay reset /do loop after task fetch! round=%d goal=%q", got.Round, got.OriginalGoal)
+	}
+	if !strings.Contains(replayRep.Context, "Real fetched task title") || !strings.Contains(replayRep.Context, "Real fetched task body.") {
+		t.Fatalf("offline replay omitted stored task spec from hook context: %q", replayRep.Context)
+	}
+	if strings.Count(replayRep.Context, "Additional user guidance:") != 1 {
+		t.Fatalf("offline replay duplicated or dropped Additional user guidance: %q", replayRep.Context)
 	}
 }
 
