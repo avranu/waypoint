@@ -33,10 +33,20 @@ var factsRunBytes int64 = factsRunBytesDefault
 
 // harnessParserVersionSQL returns the SQL CASE expression mapping a file's
 // effective harness (stored f.harness when recognized, falling back to the
-// archived file path prefix) to its current parser version parameter. Shared
-// by factsWaitingSQL and factsCountsSQL so staleness and health queries never
-// disagree when harness and path differ or before metadata backfill (c12357).
-func harnessParserVersionSQL(harnessExpr, fileExpr, claudeParam, agyParam, codexParam, ocParam string) string {
+// archived file path prefix and optional piece kind) to its current parser
+// version parameter. Shared by factsWaitingSQL and factsCountsSQL so staleness
+// and health queries never disagree when harness, path, and kind differ or
+// before metadata backfill (c12357, c12453).
+func harnessParserVersionSQL(harnessExpr, fileExpr, kindExpr, claudeParam, agyParam, codexParam, ocParam string) string {
+	kindBranches := ""
+	if kindExpr != "" {
+		k := "lower(coalesce(" + kindExpr + ", ''))"
+		f := "lower(coalesce(" + fileExpr + ", ''))"
+		kindBranches = `
+		WHEN ` + k + ` IN ('antigravity', 'antigravity_compact', 'antigravity_subagent') OR ` + k + ` LIKE 'antigravity/%' THEN ` + agyParam + `
+		WHEN (` + k + ` IN ('codex', 'codex_subagent') OR ` + k + ` LIKE 'codex/%') AND ` + f + ` NOT LIKE 'subagents/%' THEN ` + codexParam + `
+		WHEN (` + k + ` IN ('opencode', 'opencode_subagent') OR ` + k + ` LIKE 'opencode/%') AND ` + f + ` NOT LIKE 'subagents/%' THEN ` + ocParam
+	}
 	return `CASE
 		WHEN lower(coalesce(` + harnessExpr + `, '')) = 'antigravity' THEN ` + agyParam + `
 		WHEN lower(coalesce(` + harnessExpr + `, '')) = 'codex' THEN ` + codexParam + `
@@ -45,6 +55,7 @@ func harnessParserVersionSQL(harnessExpr, fileExpr, claudeParam, agyParam, codex
 		WHEN lower(coalesce(` + fileExpr + `, '')) LIKE 'antigravity/%' THEN ` + agyParam + `
 		WHEN lower(coalesce(` + fileExpr + `, '')) LIKE 'codex/%' THEN ` + codexParam + `
 		WHEN lower(coalesce(` + fileExpr + `, '')) LIKE 'opencode/%' THEN ` + ocParam + `
+		WHEN lower(coalesce(` + fileExpr + `, '')) LIKE 'subagents/%' THEN ` + claudeParam + kindBranches + `
 		ELSE ` + claudeParam + `
 	END`
 }
@@ -72,7 +83,7 @@ var factsWaitingSQL = `SELECT p.user_id, p.machine, p.session, p.file, p.gen, MA
 	LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 	GROUP BY p.user_id, p.machine, p.session, p.file, p.gen
 	HAVING MAX(p.created_at) <= ?1 AND (f.user_id IS NULL
-		OR f.parser_version < ` + harnessParserVersionSQL("f.harness", "p.file", "?2", "?4", "?5", "?6") + `
+		OR f.parser_version < ` + harnessParserVersionSQL("f.harness", "p.file", "COALESCE(MAX(NULLIF(p.kind, '')), '')", "?2", "?4", "?5", "?6") + `
 		OR f.attempted_to < MAX(p.to_off)
 		OR (f.error IS NOT NULL AND f.error_at <= ?3))`
 
@@ -188,7 +199,7 @@ func (s *Service) backfillSessionFactFileMetadata(ctx context.Context, limit int
 	if limit <= 0 {
 		return nil
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.user_id, f.machine, f.session, f.file, f.gen,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.user_id, f.machine, f.session, f.file, f.gen, coalesce(f.harness, ''),
 			coalesce((SELECT p.kind FROM transcript_pieces p WHERE p.user_id = f.user_id AND p.machine = f.machine AND p.session = f.session AND p.file = f.file AND p.gen = f.gen LIMIT 1), '')
 		FROM session_fact_files f
 		WHERE f.canonical_session IS NULL OR f.harness IS NULL OR f.session_kind IS NULL
@@ -197,14 +208,14 @@ func (s *Service) backfillSessionFactFileMetadata(ctx context.Context, limit int
 		return err
 	}
 	type item struct {
-		userID                       int64
-		machine, session, file, kind string
-		gen                          int
+		userID                                      int64
+		machine, session, file, storedHarness, kind string
+		gen                                         int
 	}
 	var batch []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.userID, &it.machine, &it.session, &it.file, &it.gen, &it.kind); err != nil {
+		if err := rows.Scan(&it.userID, &it.machine, &it.session, &it.file, &it.gen, &it.storedHarness, &it.kind); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -220,9 +231,10 @@ func (s *Service) backfillSessionFactFileMetadata(ctx context.Context, limit int
 	}
 	updates := make([]resolved, 0, len(batch))
 	for _, it := range batch {
-		h := wire.DetectHarness(it.file, it.kind, nil)
+		h := resolvedFactHarness(it.storedHarness, it.file, it.kind)
 		canon := wire.CanonicalSession(h, it.session)
-		sk, err := s.ClassifySessionKind(ctx, s.db.R, it.userID, it.machine, it.session, canon, it.file, it.kind, false)
+		wireSub := s.factFileHasSubagentThread(ctx, it.userID, it.machine, it.session, it.file, it.gen)
+		sk, err := s.ClassifySessionKind(ctx, s.db.R, it.userID, it.machine, it.session, canon, it.file, it.kind, wireSub)
 		if err != nil {
 			return err
 		}
@@ -245,6 +257,18 @@ func (s *Service) backfillSessionFactFileMetadata(ctx context.Context, limit int
 		}
 		return nil
 	})
+}
+
+func (s *Service) factFileHasSubagentThread(ctx context.Context, userID int64, machine, session, file string, gen int) bool {
+	for _, tbl := range []string{"fact_model_calls", "fact_tool_calls", "fact_turns"} {
+		var has int
+		// #nosec G202 -- tbl is a fixed constant table name
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+tbl+` WHERE session = ? AND user_id = ? AND machine = ? AND file = ? AND gen = ? AND thread = 'subagent')`,
+			session, userID, machine, file, gen).Scan(&has); err == nil && has == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) factFileTimeBounds(ctx context.Context, userID int64, machine, session, file string, gen int) (firstAt, lastAt *int64) {
@@ -412,6 +436,24 @@ func (s *Service) deriveFactFile(ctx context.Context, f factFile) (int, error) {
 				return err
 			}
 		}
+		// Antigravity archives both compact (transcript.jsonl) and full
+		// (transcript_full.jsonl) under the same (user_id, machine, session)
+		// with identical wire UIDs. When the authoritative full file is
+		// derived, clear any earlier compact-shadow rows atomically so arrival
+		// order, quiet windows, or byte budgets can never let compact rows
+		// permanently shadow full rows (6229.8).
+		if f.file == "antigravity/transcript_full.jsonl" {
+			for _, tbl := range factTables {
+				if _, err := t.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE user_id = ? AND machine = ? AND session = ? AND file = 'antigravity/transcript.jsonl'`,
+					f.userID, f.machine, f.session); err != nil {
+					return err
+				}
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE session_fact_files SET kept = 0 WHERE user_id = ? AND machine = ? AND session = ? AND file = 'antigravity/transcript.jsonl'`,
+				f.userID, f.machine, f.session); err != nil {
+				return err
+			}
+		}
 		w := &factWriter{t: t, ctx: ctx, f: f, parserVersion: pver}
 		defer w.close()
 		produced, kept, err = w.store(res)
@@ -440,16 +482,22 @@ func (s *Service) deriveFactFile(ctx context.Context, f factFile) (int, error) {
 }
 
 // recordFactFailure notes a failed attempt, keeping what the last success left.
+// Harness and parser_version are resolved together inside the write transaction
+// from any existing stored harness (falling back to file+kind) so the two
+// columns can never disagree (c12453).
 func (s *Service) recordFactFailure(ctx context.Context, f factFile, cause error) error {
 	msg := clip(cause.Error(), 300)
-	harnessName := wire.DetectHarness(f.file, f.kind, nil)
-	pver := transcript.ParserVersionFor(harnessName)
 	return s.write(ctx, nil, func(t *tx) error {
+		var existingHarness string
+		_ = t.QueryRowContext(ctx, `SELECT coalesce(harness, '') FROM session_fact_files WHERE user_id = ? AND machine = ? AND session = ? AND file = ? AND gen = ?`,
+			f.userID, f.machine, f.session, f.file, f.gen).Scan(&existingHarness)
+		harnessName := resolvedFactHarness(existingHarness, f.file, f.kind)
+		pver := transcript.ParserVersionFor(harnessName)
 		_, err := t.ExecContext(ctx, `INSERT INTO session_fact_files (user_id, machine, session, file, gen, parser_version, attempted_to, error, error_at, harness)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (user_id, machine, session, file, gen) DO UPDATE SET parser_version = excluded.parser_version, attempted_to = excluded.attempted_to,
 				error = excluded.error, error_at = excluded.error_at,
-				harness = COALESCE(NULLIF(session_fact_files.harness, ''), excluded.harness)`,
+				harness = excluded.harness`,
 			f.userID, f.machine, f.session, f.file, f.gen, pver, f.end, msg, s.nowMS(), harnessName)
 		return err
 	})
@@ -670,7 +718,7 @@ var (
 
 func factsCountsSQL(column string) string {
 	return `SELECT j.key, SUM(j.value) FROM session_fact_files f, json_each(f.` + column + `) j
-		WHERE f.parser_version = ` + harnessParserVersionSQL("f.harness", "f.file", "?1", "?4", "?5", "?6") + `
+		WHERE f.parser_version = ` + harnessParserVersionSQL("f.harness", "f.file", "", "?1", "?4", "?5", "?6") + `
 		  AND f.error IS NULL AND substr(j.key, 1, length(?2)) = ?3 GROUP BY j.key`
 }
 

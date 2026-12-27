@@ -164,18 +164,18 @@ func (s *Service) ClassifySessionKind(ctx context.Context, q queryer, userID int
 
 	// Look up agent_sessions for this user + cli_id (preferring matching machine).
 	var sessID int64
-	var spawnedByJob sql.NullInt64
+	var spawnedByJob, runnerJob sql.NullInt64
 	var spawnedBy, sessKind string
 	foundSession := false
 	for _, cid := range candidates {
 		if cid == "" {
 			continue
 		}
-		err := q.QueryRowContext(ctx, `SELECT id, spawned_by_job, coalesce(spawned_by, ''), coalesce(kind, '')
+		err := q.QueryRowContext(ctx, `SELECT id, spawned_by_job, runner_job, coalesce(spawned_by, ''), coalesce(kind, '')
 			FROM agent_sessions
 			WHERE user_id = ? AND cli_id = ?
 			ORDER BY (machine = ?) DESC, id DESC LIMIT 1`,
-			userID, cid, machine).Scan(&sessID, &spawnedByJob, &spawnedBy, &sessKind)
+			userID, cid, machine).Scan(&sessID, &spawnedByJob, &runnerJob, &spawnedBy, &sessKind)
 		if err == nil {
 			foundSession = true
 			break
@@ -188,9 +188,15 @@ func (s *Service) ClassifySessionKind(ctx context.Context, q queryer, userID int
 	if foundSession {
 		sig.SpawnedBy = spawnedBy
 		sig.AgentSessionKind = sessKind
+		jobID := int64(0)
 		if spawnedByJob.Valid && spawnedByJob.Int64 > 0 {
+			jobID = spawnedByJob.Int64
+		} else if runnerJob.Valid && runnerJob.Int64 > 0 {
+			jobID = runnerJob.Int64
+		}
+		if jobID > 0 {
 			var jk, jsrc string
-			if err := q.QueryRowContext(ctx, `SELECT coalesce(kind, ''), coalesce(source, '') FROM runner_jobs WHERE id = ?`, spawnedByJob.Int64).Scan(&jk, &jsrc); err == nil {
+			if err := q.QueryRowContext(ctx, `SELECT coalesce(kind, ''), coalesce(source, '') FROM runner_jobs WHERE id = ?`, jobID).Scan(&jk, &jsrc); err == nil {
 				sig.RunnerJobKind = jk
 				sig.RunnerJobSource = jsrc
 			}

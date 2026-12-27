@@ -536,11 +536,11 @@ func exportOpenCodeDelta(ctx context.Context, q sqlQueryer, schema openCodeSchem
 	if schema == openCodeSchemaV2 {
 		mrows, err = q.QueryContext(ctx, `SELECT id, coalesce(type, ''), coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
 			FROM session_message WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
-			ORDER BY time_updated, seq, id`, s.ID, max(msgCur, 0))
+			ORDER BY time_created, seq, id`, s.ID, max(msgCur, 0))
 	} else {
 		mrows, err = q.QueryContext(ctx, `SELECT id, '', coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
 			FROM message WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
-			ORDER BY time_updated, time_created, id`, s.ID, max(msgCur, 0))
+			ORDER BY time_created, time_updated, id`, s.ID, max(msgCur, 0))
 	}
 	if err != nil {
 		return ocExportedDelta{}, err
@@ -594,11 +594,11 @@ func exportOpenCodeDelta(ctx context.Context, q sqlQueryer, schema openCodeSchem
 	if schema == openCodeSchemaV2 {
 		prows, err = q.QueryContext(ctx, `SELECT message_id, ordinal, coalesce(type, ''), coalesce(call_id, ''), coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
 			FROM session_part WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
-			ORDER BY time_updated, message_id, ordinal`, s.ID, max(partCur, 0))
+			ORDER BY time_created, message_id, ordinal`, s.ID, max(partCur, 0))
 	} else {
 		prows, err = q.QueryContext(ctx, `SELECT id, message_id, coalesce(time_created, 0), coalesce(time_updated, 0), coalesce(data, '')
 			FROM part WHERE session_id = ? AND coalesce(time_updated, 0) >= ?
-			ORDER BY time_updated, time_created, id`, s.ID, max(partCur, 0))
+			ORDER BY time_created, time_updated, id`, s.ID, max(partCur, 0))
 	}
 	if err != nil {
 		return ocExportedDelta{}, err
@@ -892,7 +892,6 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 				delta = fullDelta
 			}
 		}
-		st.Gen = max(st.Gen, actualGen)
 		if ok {
 			st.Updated = s.EffUpdated
 			st.BaseFP = baseFP

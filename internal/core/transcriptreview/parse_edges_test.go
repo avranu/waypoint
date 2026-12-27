@@ -311,3 +311,30 @@ func TestParseEvents_FullPendingTableKeepsInFlightTestRun(t *testing.T) {
 		t.Fatalf("an evicted run must be unsettled, not a pass; got %+v", res)
 	}
 }
+
+func TestParseEvents_OpenCodeDeduplicatesStreamedTextAndReasoningParts(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"type":"opencode_session_init","id":"ses_stream","time_created":1000}`,
+		`{"type":"opencode_message","id":"m1","session_id":"ses_stream","time_created":1000,"data":{"role":"assistant"}}`,
+		`{"type":"opencode_part","id":"p_reason","message_id":"m1","session_id":"ses_stream","time_created":1100,"data":{"type":"reasoning","text":"thinking part 1"}}`,
+		`{"type":"opencode_part","id":"p_reason","message_id":"m1","session_id":"ses_stream","time_created":1200,"data":{"type":"reasoning","text":"thinking part 1 + final"}}`,
+		`{"type":"opencode_part","id":"p_text","message_id":"m1","session_id":"ses_stream","time_created":1300,"data":{"type":"text","text":"draft reply"}}`,
+		`{"type":"opencode_part","id":"p_text","message_id":"m1","session_id":"ses_stream","time_created":1400,"data":{"type":"text","text":"final reply"}}`,
+	}, "\n") + "\n"
+	ev, err := ParseEvents(strings.NewReader(raw), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	var reasons []Event
+	for _, e := range ev {
+		if e.Kind == KindReasoning {
+			reasons = append(reasons, e)
+		}
+	}
+	if len(reasons) != 2 {
+		t.Fatalf("expected 2 deduplicated reasoning events (1 reasoning + 1 text), got %d: %+v", len(reasons), reasons)
+	}
+	if reasons[0].Text != "thinking part 1 + final" || reasons[1].Text != "final reply" {
+		t.Fatalf("last-wins text not preserved: %+v", reasons)
+	}
+}

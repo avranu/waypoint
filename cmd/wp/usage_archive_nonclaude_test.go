@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -460,5 +462,102 @@ func TestLocateHarnessSessionFilesCodexExactBoundary(t *testing.T) {
 	gotValid := locateHarnessSessionFiles("antigravity", "conv-valid-1")
 	if len(gotValid) != 1 || gotValid[0] != validFull {
 		t.Fatalf("locateHarnessSessionFiles(antigravity, conv-valid-1) = %v, want [%s]", gotValid, validFull)
+	}
+}
+
+func TestOpenCodeFailedNeedFullRebuildPreservesGenAndCreationOrder(t *testing.T) {
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "opencode.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	nowMS := time.Now().UnixMilli()
+	for _, stmt := range []string{
+		`CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER)`,
+		`CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)`,
+		`CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed session with p1 created earlier (1000) than p2 (1500) but updated later (3000 > 2000).
+	if _, err := db.Exec(`INSERT INTO session VALUES ('ses_fail_gen', '', '/work/app', ?, ?)`, nowMS-10000, nowMS-5000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO message VALUES ('m1', 'ses_fail_gen', ?, ?, '{"role":"assistant"}')`, nowMS-9000, nowMS-5000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO part VALUES ('p1', 'm1', 'ses_fail_gen', 1000, 3000, '{"type":"text","text":"first"}')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO part VALUES ('p2', 'm1', 'ses_fail_gen', 1500, 2000, '{"type":"text","text":"second"}')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify exportOpenCodeDelta emits p1 before p2 (creation order; 6229.9).
+	delta, err := exportOpenCodeDelta(context.Background(), db, openCodeSchemaV1, ocSession{ID: "ses_fail_gen", Directory: "/work/app", TimeCreated: nowMS - 10000}, true, -1, -1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(delta.raw)
+	if idx1, idx2 := strings.Index(raw, `"id":"p1"`), strings.Index(raw, `"id":"p2"`); idx1 < 0 || idx2 < 0 || idx1 > idx2 {
+		t.Fatalf("exportOpenCodeDelta did not order parts by time_created: p1@%d p2@%d\n%s", idx1, idx2, raw)
+	}
+	if delta.partCursor != 3000 {
+		t.Fatalf("partCursor = %d, want 3000 (max time_updated)", delta.partCursor)
+	}
+
+	// 2. Verify a failed full rebuild after needFull keeps st.Gen at the old
+	//    stream's generation matching st.Off and cursors (c12449).
+	t.Setenv("WP_OPENCODE_DB", dbPath)
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			// Append request rejected with gap -> triggers needFull rebuild into gen 1.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"gap","gen":0,"have":0}`))
+			return
+		}
+		// Full rebuild fails with 500.
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	initLine, err := openCodeSessionInitLine(ocSession{ID: "ses_fail_gen", Directory: "/work/app", TimeCreated: nowMS - 10000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseFP := openCodeBaseFP(initLine)
+	st := archiveState{
+		Dropped: map[string]int64{},
+		OpenCode: map[string]*archiveOpenCodeState{
+			"ses_fail_gen": {
+				Gen:        0,
+				BaseFP:     baseFP,
+				Off:        123,
+				Updated:    nowMS - 6000,
+				MsgCursor:  nowMS - 6000,
+				PartCursor: 2500,
+			},
+		},
+	}
+	a := &archiver{
+		c:        &cli{dir: home, cfg: Config{Server: srv.URL, Token: "t"}},
+		st:       st,
+		deadline: time.Now().Add(time.Minute),
+		res:      &archiveResult{Dropped: map[string]int64{}},
+	}
+	a.archiveOpenCode(usageSyncOptions{OpenCodeSession: "ses_fail_gen"}, 0)
+	got := a.st.OpenCode["ses_fail_gen"]
+	if calls < 2 {
+		t.Fatalf("expected append + rebuild attempt, got %d HTTP calls", calls)
+	}
+	if got.Gen != 0 || got.Off != 123 || got.PartCursor != 2500 {
+		t.Fatalf("failed rebuild mutated state: Gen=%d Off=%d PartCursor=%d, want (0, 123, 2500)", got.Gen, got.Off, got.PartCursor)
 	}
 }

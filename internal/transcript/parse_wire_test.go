@@ -122,4 +122,41 @@ func TestParseForHarnessMultiHarnessFacts(t *testing.T) {
 			t.Fatalf("result not attached to deduplicated tool call: %+v", res.ToolCalls[0])
 		}
 	})
+
+	t.Run("subagent_prompts_excluded_from_fact_turns", func(t *testing.T) {
+		// Non-Claude subagent user prompts must NOT be recorded as 'human' turns
+		// in res.Turns (matching Claude Code's user/sidechain_prompt; 6229.12).
+		agySub := `{"step_index":1,"type":"USER_INPUT","created_at":"2026-12-25T10:00:01Z","content":"subagent brief"}` + "\n"
+		resAgy, err := ParseForHarness(strings.NewReader(agySub), "antigravity/transcript_full.jsonl", "antigravity_subagent", "agy-sub-turn")
+		if err != nil {
+			t.Fatalf("ParseForHarness(agy subagent): %v", err)
+		}
+		if len(resAgy.Turns) != 0 || resAgy.Ignored["user/sidechain_prompt"] != 1 {
+			t.Fatalf("agy subagent turns=%d ignored=%+v, want 0 turns and 1 sidechain_prompt", len(resAgy.Turns), resAgy.Ignored)
+		}
+
+		codexSub := strings.Join([]string{
+			`{"type":"session_meta","timestamp":"2026-12-25T10:00:00Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566770002","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p1"}}}}}`,
+			`{"type":"response_item","timestamp":"2026-12-25T10:00:01Z","payload":{"type":"message","role":"user","content":"subagent task"}}`,
+		}, "\n") + "\n"
+		resCodex, err := ParseForHarness(strings.NewReader(codexSub), "codex/main.jsonl", "codex", "codex-019d792c-3d21-7a91-b3c1-445566770002")
+		if err != nil {
+			t.Fatalf("ParseForHarness(codex subagent): %v", err)
+		}
+		if len(resCodex.Turns) != 0 || resCodex.Ignored["user/sidechain_prompt"] != 1 {
+			t.Fatalf("codex subagent turns=%d ignored=%+v, want 0 turns and 1 sidechain_prompt", len(resCodex.Turns), resCodex.Ignored)
+		}
+
+		ocSub := strings.Join([]string{
+			`{"type":"opencode_session_init","id":"ses_sub_t","parent_id":"ses_root_t","time_created":1000}`,
+			`{"type":"opencode_message","id":"m1","session_id":"ses_sub_t","time_created":1000,"data":{"role":"user","text":"subagent prompt"}}`,
+		}, "\n") + "\n"
+		resOC, err := ParseForHarness(strings.NewReader(ocSub), "opencode/session.jsonl", "opencode", "opencode-ses_sub_t")
+		if err != nil {
+			t.Fatalf("ParseForHarness(opencode subagent): %v", err)
+		}
+		if len(resOC.Turns) != 0 || resOC.Ignored["user/sidechain_prompt"] != 1 {
+			t.Fatalf("opencode subagent turns=%d ignored=%+v, want 0 turns and 1 sidechain_prompt", len(resOC.Turns), resOC.Ignored)
+		}
+	})
 }

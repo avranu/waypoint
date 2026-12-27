@@ -7,26 +7,29 @@ import (
 	"strconv"
 	"strings"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 type codexDecoder struct {
-	opts        Options
-	st          *Stats
-	metaSent    bool
-	fallbackSeq int
-	fallbackAt  *int64
-	isSubagent  bool
-	cwd         string
-	model       string
-	usageSeq    int
+	opts         Options
+	st           *Stats
+	metaSent     bool
+	fallbackSeq  int
+	fallbackAt   *int64
+	isSubagent   bool
+	cwd          string
+	model        string
+	usageSeq     int
+	callNonShell map[string]bool
 }
 
 func newCodexDecoder(opts Options, st *Stats) *codexDecoder {
 	return &codexDecoder{
-		opts:       opts,
-		st:         st,
-		isSubagent: IsSubagentFile(opts.File, opts.Kind),
+		opts:         opts,
+		st:           st,
+		isSubagent:   IsSubagentFile(opts.File, opts.Kind),
+		callNonShell: map[string]bool{},
 	}
 }
 
@@ -216,6 +219,10 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 			uid := firstNonEmpty(pl.ID, fmt.Sprintf("codex-msg-%d", seq))
 			switch strings.ToLower(strings.TrimSpace(pl.Role)) {
 			case "user":
+				origin := "human"
+				if d.isSubagent {
+					origin = "subagent"
+				}
 				return emit(Block{
 					Kind:       BlockUserProse,
 					Harness:    HarnessCodex,
@@ -227,7 +234,7 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 					Sidechain:  d.isSubagent,
 					Text:       txt,
 					Cwd:        d.cwd,
-					TurnOrigin: "human",
+					TurnOrigin: origin,
 					RawType:    "response_item/message",
 				})
 			case "assistant":
@@ -292,6 +299,10 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 					rawArgs = wrapped
 				}
 			}
+			tb := NormalizeTool(HarnessCodex, callID, pl.Name, rawArgs, false)
+			if callID != "" && tb.Name != harness.ToolBash && tb.Name != "PowerShell" {
+				d.callNonShell[callID] = true
+			}
 			return emit(Block{
 				Kind:      BlockToolUse,
 				Harness:   HarnessCodex,
@@ -304,7 +315,7 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 				Model:     d.model,
 				Cwd:       d.cwd,
 				RawType:   "response_item/" + pl.Type,
-				Tool:      NormalizeTool(HarnessCodex, callID, pl.Name, rawArgs, false),
+				Tool:      tb,
 			})
 
 		case "function_call_output", "custom_tool_call_output":
@@ -313,7 +324,12 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 			if callID != "" {
 				uid = callID + ":result"
 			}
-			exitCode, body, hasExit := parseCodexOutputExit(pl.Output)
+			body := pl.Output
+			var exitCode int64
+			var hasExit bool
+			if !d.callNonShell[callID] {
+				exitCode, body, hasExit = parseCodexOutputExit(pl.Output)
+			}
 			outBytes := int64(len(body))
 			res := &ToolResultBlock{
 				ToolUseID:   callID,
@@ -400,6 +416,39 @@ func (d *codexDecoder) finish(emit func(Block) error) error {
 	})
 }
 
+func codexSubagentValue(val any) (isSub bool, parent string) {
+	switch v := val.(type) {
+	case bool:
+		return v, ""
+	case float64:
+		return v != 0, ""
+	case string:
+		s := strings.TrimSpace(v)
+		if s != "" && !strings.EqualFold(s, "false") && !strings.EqualFold(s, "none") {
+			return true, ""
+		}
+		return false, ""
+	case map[string]any:
+		if len(v) == 0 {
+			return false, ""
+		}
+		p := firstNonEmpty(strField(v, "parent_thread_id"), strField(v, "parent_session_id"), strField(v, "parent_id"))
+		if ts, ok := v["thread_spawn"].(map[string]any); ok && p == "" {
+			p = firstNonEmpty(strField(ts, "parent_thread_id"), strField(ts, "parent_session_id"))
+		}
+		if p != "" {
+			return true, p
+		}
+		for _, child := range v {
+			if ok, cp := codexSubagentValue(child); ok {
+				return true, cp
+			}
+		}
+		return false, ""
+	}
+	return false, ""
+}
+
 func detectCodexSubagent(sm *codexSessionMeta) (isSub bool, parent, source string) {
 	if sm.IsSubagent {
 		return true, firstNonEmpty(sm.ParentSessionID, sm.ParentID, sm.ParentThreadID), "codex_session_meta"
@@ -407,8 +456,13 @@ func detectCodexSubagent(sm *codexSessionMeta) (isSub bool, parent, source strin
 	if sm.ParentSessionID != "" || sm.ParentID != "" || sm.ParentThreadID != "" {
 		return true, firstNonEmpty(sm.ParentSessionID, sm.ParentID, sm.ParentThreadID), "codex_session_meta"
 	}
-	if len(bytes.TrimSpace(sm.Subagent)) > 0 && string(bytes.TrimSpace(sm.Subagent)) != "null" && string(bytes.TrimSpace(sm.Subagent)) != "false" {
-		return true, "", "codex_session_meta"
+	if rawSub := bytes.TrimSpace(sm.Subagent); len(rawSub) > 0 && string(rawSub) != "null" {
+		var val any
+		if json.Unmarshal(rawSub, &val) == nil {
+			if ok, p := codexSubagentValue(val); ok {
+				return true, p, "codex_session_meta"
+			}
+		}
 	}
 	rawSrc := bytes.TrimSpace(sm.Source)
 	if len(rawSrc) == 0 {
@@ -424,21 +478,7 @@ func detectCodexSubagent(sm *codexSessionMeta) (isSub bool, parent, source strin
 	var srcObj map[string]any
 	if json.Unmarshal(rawSrc, &srcObj) == nil {
 		if sub, ok := srcObj["subagent"]; ok && sub != nil {
-			switch v := sub.(type) {
-			case bool:
-				if v {
-					return true, "", "codex_session_meta"
-				}
-			case string:
-				s := strings.TrimSpace(v)
-				if s != "" && !strings.EqualFold(s, "false") && !strings.EqualFold(s, "none") {
-					return true, "", "codex_session_meta"
-				}
-			case map[string]any:
-				p := firstNonEmpty(strField(v, "parent_thread_id"), strField(v, "parent_session_id"), strField(v, "parent_id"))
-				if ts, ok := v["thread_spawn"].(map[string]any); ok && p == "" {
-					p = firstNonEmpty(strField(ts, "parent_thread_id"), strField(ts, "parent_session_id"))
-				}
+			if matched, p := codexSubagentValue(sub); matched {
 				return true, p, "codex_session_meta"
 			}
 		}

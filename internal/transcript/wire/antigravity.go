@@ -17,11 +17,11 @@ type agyPendingStep struct {
 	responseID      string
 	thinking        string
 	response        string
-	inputTokens     int64
-	cacheReadTokens int64
-	outputTokens    int64
-	thinkingTokens  int64
-	totalTokens     int64
+	inputTokens     *int64
+	cacheReadTokens *int64
+	outputTokens    *int64
+	thinkingTokens  *int64
+	totalTokens     *int64
 	hasUsage        bool
 }
 
@@ -63,15 +63,34 @@ type agyLine struct {
 	Error           string          `json:"error"`
 	ExitCode        *int64          `json:"exit_code"`
 	Media           json.RawMessage `json:"media"`
-	InputTokens     int64           `json:"input_tokens"`
-	CacheReadTokens int64           `json:"cache_read_tokens"`
-	OutputTokens    int64           `json:"output_tokens"`
-	ThinkingTokens  int64           `json:"thinking_tokens"`
-	TotalTokens     int64           `json:"total_tokens"`
+	InputTokens     *int64          `json:"input_tokens"`
+	CacheReadTokens *int64          `json:"cache_read_tokens"`
+	OutputTokens    *int64          `json:"output_tokens"`
+	ThinkingTokens  *int64          `json:"thinking_tokens"`
+	TotalTokens     *int64          `json:"total_tokens"`
 	ToolCalls       []struct {
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args"`
 	} `json:"tool_calls"`
+}
+
+func agyMergeToken(dst **int64, src *int64) {
+	if src == nil {
+		return
+	}
+	if *src > 0 || *dst == nil {
+		v := *src
+		*dst = &v
+	}
+}
+
+func agyPosToken(p *int64) bool { return p != nil && *p > 0 }
+
+func agyVal(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 func agyOutputTokens(in, cacheRead, out, thinking, total int64) int64 {
@@ -139,19 +158,21 @@ func (d *agyDecoder) flushPending(emit func(Block) error) error {
 	}
 	if p.hasUsage {
 		stepIdx := p.stepIndex
-		outTok := agyOutputTokens(p.inputTokens, p.cacheReadTokens, p.outputTokens, p.thinkingTokens, p.totalTokens)
 		u := &UsageBlock{
 			Model:     p.model,
-			Input:     ptr(p.inputTokens),
-			Output:    ptr(outTok),
-			CacheRead: ptr(p.cacheReadTokens),
+			Input:     p.inputTokens,
+			CacheRead: p.cacheReadTokens,
 			StepIndex: &stepIdx,
 		}
-		if p.thinkingTokens > 0 {
-			u.Thinking = ptr(p.thinkingTokens)
+		if p.outputTokens != nil || p.thinkingTokens != nil {
+			outTok := agyOutputTokens(agyVal(p.inputTokens), agyVal(p.cacheReadTokens), agyVal(p.outputTokens), agyVal(p.thinkingTokens), agyVal(p.totalTokens))
+			u.Output = ptr(outTok)
 		}
-		if p.totalTokens > 0 {
-			u.Total = ptr(p.totalTokens)
+		if agyPosToken(p.thinkingTokens) {
+			u.Thinking = p.thinkingTokens
+		}
+		if agyPosToken(p.totalTokens) {
+			u.Total = p.totalTokens
 		}
 		if err := emit(Block{
 			Kind:      BlockUsage,
@@ -295,13 +316,13 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 		if resp := firstNonEmpty(l.Content, l.Response, l.Text); strings.TrimSpace(resp) != "" {
 			p.response = resp
 		}
-		if l.InputTokens+l.OutputTokens+l.ThinkingTokens+l.CacheReadTokens+l.TotalTokens > 0 {
+		if agyPosToken(l.InputTokens) || agyPosToken(l.OutputTokens) || agyPosToken(l.ThinkingTokens) || agyPosToken(l.CacheReadTokens) || agyPosToken(l.TotalTokens) {
 			p.hasUsage = true
-			p.inputTokens = l.InputTokens
-			p.cacheReadTokens = l.CacheReadTokens
-			p.outputTokens = l.OutputTokens
-			p.thinkingTokens = l.ThinkingTokens
-			p.totalTokens = l.TotalTokens
+			agyMergeToken(&p.inputTokens, l.InputTokens)
+			agyMergeToken(&p.cacheReadTokens, l.CacheReadTokens)
+			agyMergeToken(&p.outputTokens, l.OutputTokens)
+			agyMergeToken(&p.thinkingTokens, l.ThinkingTokens)
+			agyMergeToken(&p.totalTokens, l.TotalTokens)
 		}
 		return nil
 
@@ -310,6 +331,10 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 		if strings.TrimSpace(txt) == "" {
 			d.st.Ignored["USER_INPUT/(empty)"]++
 			return nil
+		}
+		origin := "human"
+		if sidechain {
+			origin = "subagent"
 		}
 		return emit(Block{
 			Kind:       BlockUserProse,
@@ -321,7 +346,7 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 			Thread:     thread,
 			Sidechain:  sidechain,
 			Text:       txt,
-			TurnOrigin: "human",
+			TurnOrigin: origin,
 			RawType:    firstNonEmpty(l.Type, "user"),
 		})
 

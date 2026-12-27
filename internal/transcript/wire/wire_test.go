@@ -564,3 +564,99 @@ func TestCodexSingleSessionMetaOrdering(t *testing.T) {
 		}
 	})
 }
+
+func TestAntigravityPartialUsageMergeAndNilAbsent(t *testing.T) {
+	// 1. A later partial PLANNER_RESPONSE record carrying only output_tokens
+	//    must preserve input_tokens, cache_read_tokens, thinking_tokens, and
+	//    total_tokens from an earlier record of the same step (c12448).
+	input := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:01Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":400,"output_tokens":20,"thinking_tokens":15,"total_tokens":1435}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:02Z","model":"gemini-4-neon-high","output_tokens":120}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:03Z","model":"gemini-4-neon-high","content":"model-only no tokens"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:04Z","model":"gemini-4-neon-high","output_tokens":50}`,
+	}, "\n") + "\n"
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "antigravity/transcript_full.jsonl", Kind: "antigravity", RawSession: "agy-usage-merge"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var usages []Block
+	for _, b := range blocks {
+		if b.Kind == BlockUsage {
+			usages = append(usages, b)
+		}
+	}
+	if len(usages) != 2 {
+		t.Fatalf("expected 2 usage blocks (step 1 and step 3; step 2 has no tokens), got %d: %+v", len(usages), usages)
+	}
+	u1 := usages[0].Usage
+	if u1.Input == nil || *u1.Input != 1000 || u1.CacheRead == nil || *u1.CacheRead != 400 || u1.Thinking == nil || *u1.Thinking != 15 || u1.Total == nil || *u1.Total != 1435 {
+		t.Fatalf("step 1 earlier usage fields clobbered: %+v", u1)
+	}
+	if u1.Output == nil || *u1.Output != 135 {
+		t.Fatalf("step 1 output = %v, want 135 (120 + 15 thinking)", u1.Output)
+	}
+	u3 := usages[1].Usage
+	if u3.Input != nil || u3.CacheRead != nil {
+		t.Fatalf("step 3 absent input/cache_read should be nil, got input=%v cache_read=%v", u3.Input, u3.CacheRead)
+	}
+	if u3.Output == nil || *u3.Output != 50 {
+		t.Fatalf("step 3 output = %v, want 50", u3.Output)
+	}
+}
+
+func TestCodexEmptySubagentObjectAndNonShellExitCode(t *testing.T) {
+	// Empty "subagent": {} must NOT classify the session as a subagent (c12452),
+	// and non-shell tool output starting with "Exit code: 1" must NOT fabricate
+	// ExitCode / IsError (6229.10).
+	input := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-25T10:00:00Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566770001","source":{"subagent":{}},"subagent":{}}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:01Z","payload":{"type":"message","role":"user","content":"hello"}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:02Z","payload":{"type":"function_call","call_id":"read-1","name":"read_file","arguments":"{\"path\":\"notes.txt\"}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:03Z","payload":{"type":"function_call_output","call_id":"read-1","output":"Exit code: 1\nsome file line"}}`,
+	}, "\n") + "\n"
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "codex/main.jsonl", Kind: "codex", RawSession: "codex-019d792c-3d21-7a91-b3c1-445566770001"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	for _, b := range blocks {
+		if b.Sidechain || b.Thread != MainThread {
+			t.Fatalf("empty subagent object wrongly marked block as sidechain/subagent: %+v", b)
+		}
+		if b.Kind == BlockSessionMeta && b.Meta != nil && b.Meta.IsSubagent {
+			t.Fatalf("empty subagent object wrongly set Meta.IsSubagent=true: %+v", b.Meta)
+		}
+		if b.Kind == BlockToolResult && b.Result != nil && (b.Result.ExitCode != nil || b.Result.IsError != nil) {
+			t.Fatalf("non-shell tool output fabricated ExitCode/IsError: %+v", b.Result)
+		}
+	}
+}
+
+func TestOpenCodeCreationOrderSorting(t *testing.T) {
+	// Parts/messages arriving out of creation order due to later time_updated
+	// must be emitted in chronological time_created order (6229.9).
+	input := strings.Join([]string{
+		`{"type":"opencode_session_init","id":"ses_order","directory":"/work/app","time_created":1000}`,
+		`{"type":"opencode_message","id":"m2","session_id":"ses_order","time_created":2000,"time_updated":2100,"data":{"role":"assistant"}}`,
+		`{"type":"opencode_message","id":"m1","session_id":"ses_order","time_created":1000,"time_updated":5000,"data":{"role":"user"}}`,
+		`{"type":"opencode_part","id":"p2","message_id":"m2","session_id":"ses_order","time_created":2500,"time_updated":2600,"data":{"type":"tool","tool":"read","state":{"status":"completed","input":{"filePath":"b.go"},"output":"ok"}}}`,
+		`{"type":"opencode_part","id":"p1","message_id":"m2","session_id":"ses_order","time_created":2100,"time_updated":4000,"data":{"type":"tool","tool":"read","state":{"status":"completed","input":{"filePath":"a.go"},"output":"ok"}}}`,
+		`{"type":"opencode_part","id":"pu","message_id":"m1","session_id":"ses_order","time_created":1000,"time_updated":5000,"data":{"type":"text","text":"first prompt"}}`,
+	}, "\n") + "\n"
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "opencode/session.jsonl", Kind: "opencode", RawSession: "opencode-ses_order"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var order []string
+	for _, b := range blocks {
+		switch b.Kind {
+		case BlockUserProse:
+			order = append(order, "user:"+b.UID)
+		case BlockToolUse:
+			order = append(order, "tool:"+b.UID)
+		}
+	}
+	want := []string{"user:pu", "tool:p1", "tool:p2"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("opencode creation order = %v, want %v", order, want)
+	}
+}

@@ -2,8 +2,10 @@ package wire
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -269,8 +271,13 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 		if id == "" {
 			id = fmt.Sprintf("oc-msg-%d", seq)
 		}
-		if _, exists := d.msgs[id]; !exists {
+		if prev, exists := d.msgs[id]; !exists {
 			d.msgOrder = append(d.msgOrder, id)
+		} else {
+			if row.TimeCreated == 0 {
+				row.TimeCreated = prev.timeCreated
+			}
+			seq = prev.seq
 		}
 		d.msgs[id] = ocStoredMsg{
 			seq:         seq,
@@ -296,8 +303,13 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 				id = fmt.Sprintf("oc-part-%d", seq)
 			}
 		}
-		if _, exists := d.parts[id]; !exists {
+		if prev, exists := d.parts[id]; !exists {
 			d.partOrder = append(d.partOrder, id)
+		} else {
+			if row.TimeCreated == 0 {
+				row.TimeCreated = prev.timeCreated
+			}
+			seq = prev.seq
 		}
 		d.parts[id] = ocStoredPart{
 			seq:         seq,
@@ -383,11 +395,33 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 		}
 	}
 
+	// Sort messages and parts in chronological creation order (time_created,
+	// tie-breaking by first-seen seq) so append-only delta updates emitted by
+	// time_updated never reorder earlier messages/parts behind later ones (6229.9).
+	cmpCreatedSeq := func(atA int64, seqA int, atB int64, seqB int) int {
+		aHas, bHas := atA > 0, atB > 0
+		if aHas != bHas {
+			if aHas {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(atA, atB); c != 0 {
+			return c
+		}
+		return cmp.Compare(seqA, seqB)
+	}
+	sortedMsgOrder := append([]string(nil), d.msgOrder...)
+	slices.SortStableFunc(sortedMsgOrder, func(a, b string) int {
+		ma, mb := d.msgs[a], d.msgs[b]
+		return cmpCreatedSeq(ma.timeCreated, ma.seq, mb.timeCreated, mb.seq)
+	})
+
 	// Parse settled messages (last-wins-by-ID) and group settled parts by message ID.
 	msgRole := make(map[string]string, len(d.msgs))
 	msgModel := make(map[string]string, len(d.msgs))
 	msgData := make(map[string]ocMsgData, len(d.msgs))
-	for _, id := range d.msgOrder {
+	for _, id := range sortedMsgOrder {
 		m := d.msgs[id]
 		var md ocMsgData
 		if len(bytes.TrimSpace(m.data)) > 0 {
@@ -416,6 +450,19 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 		} else {
 			orphanParts = append(orphanParts, p)
 		}
+	}
+	sortParts := func(ps []ocStoredPart) {
+		slices.SortStableFunc(ps, func(a, b ocStoredPart) int {
+			return cmpCreatedSeq(a.timeCreated, a.seq, b.timeCreated, b.seq)
+		})
+	}
+	for mid := range partsByMsg {
+		sortParts(partsByMsg[mid])
+	}
+	sortParts(orphanParts)
+	userTurnOrigin := "human"
+	if isSub {
+		userTurnOrigin = "subagent"
 	}
 
 	emitPart := func(p ocStoredPart, role, model string) (emittedUserText bool, err error) {
@@ -448,7 +495,7 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 					Text:       pd.Text,
 					MessageID:  p.messageID,
 					Cwd:        cwd,
-					TurnOrigin: "human",
+					TurnOrigin: userTurnOrigin,
 					RawType:    "opencode_part/text",
 				})
 			case "synthetic", "idle", "system":
@@ -579,7 +626,7 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 		}
 	}
 
-	for _, mid := range d.msgOrder {
+	for _, mid := range sortedMsgOrder {
 		m := d.msgs[mid]
 		role := msgRole[mid]
 		model := msgModel[mid]
@@ -652,7 +699,7 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 						Text:       md.Text,
 						MessageID:  mid,
 						Cwd:        cwd,
-						TurnOrigin: "human",
+						TurnOrigin: userTurnOrigin,
 						RawType:    "opencode_message/user",
 					}); err != nil {
 						return err

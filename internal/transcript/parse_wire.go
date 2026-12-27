@@ -149,6 +149,10 @@ func parseViaWire(r io.Reader, opts wire.Options) (*Result, error) {
 			}
 
 		case wire.BlockUserProse:
+			if b.Sidechain || thread != MainThread {
+				res.Ignored["user/sidechain_prompt"]++
+				break
+			}
 			if !b.IsCompact && !b.IsMeta {
 				n := int64(len(b.Text))
 				turn := Turn{
@@ -180,27 +184,13 @@ func parseViaWire(r io.Reader, opts wire.Options) (*Result, error) {
 				if b.Usage.StopReason != "" {
 					c.StopReason = strp(b.Usage.StopReason)
 				}
-				if b.Usage.Input != nil {
-					c.Input = b.Usage.Input
-				}
-				if b.Usage.Output != nil {
-					c.Output = b.Usage.Output
-				}
-				if b.Usage.Thinking != nil {
-					c.Thinking = b.Usage.Thinking
-				}
-				if b.Usage.CacheRead != nil {
-					c.CacheRead = b.Usage.CacheRead
-				}
-				if b.Usage.CacheWrite != nil {
-					c.CacheWrite = b.Usage.CacheWrite
-				}
-				if b.Usage.CacheW5m != nil {
-					c.CacheW5m = b.Usage.CacheW5m
-				}
-				if b.Usage.CacheW1h != nil {
-					c.CacheW1h = b.Usage.CacheW1h
-				}
+				mergeUsagePtr(&c.Input, b.Usage.Input)
+				mergeUsagePtr(&c.Output, b.Usage.Output)
+				mergeUsagePtr(&c.Thinking, b.Usage.Thinking)
+				mergeUsagePtr(&c.CacheRead, b.Usage.CacheRead)
+				mergeUsagePtr(&c.CacheWrite, b.Usage.CacheWrite)
+				mergeUsagePtr(&c.CacheW5m, b.Usage.CacheW5m)
+				mergeUsagePtr(&c.CacheW1h, b.Usage.CacheW1h)
 				if b.At != nil {
 					c.EndAt = b.At
 				}
@@ -390,6 +380,16 @@ func parseViaWire(r io.Reader, opts wire.Options) (*Result, error) {
 		res.Meta.Harness = st.Harness
 	}
 	return res, err
+}
+
+func mergeUsagePtr(dst **int64, src *int64) {
+	if src == nil {
+		return
+	}
+	if *src > 0 || *dst == nil {
+		v := *src
+		*dst = &v
+	}
 }
 
 func usageContextTokens(input, cacheRead, cacheWrite *int64) *int64 {

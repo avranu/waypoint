@@ -237,8 +237,8 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		if q.Harness == wire.HarnessClaude {
 			where = append(where, "(f.harness = 'claude' OR (f.harness IS NULL AND f.file NOT LIKE 'antigravity/%' AND f.file NOT LIKE 'codex/%' AND f.file NOT LIKE 'opencode/%'))")
 		} else {
-			where = append(where, "f.harness = ?")
-			args = append(args, q.Harness)
+			where = append(where, "(f.harness = ? OR (f.harness IS NULL AND f.file LIKE ?))")
+			args = append(args, q.Harness, q.Harness+"/%")
 		}
 	}
 	if q.Repo != "" {
@@ -524,12 +524,15 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 		return nil, err
 	}
 
-	// Tool calls (respecting HidesCommandText() on Bash/PowerShell targets, and
-	// tracking both model and by_script=1 tools in allTools for --tool filtering).
+	// Tool calls aggregated in SQL per (session, tool, target, flags) to avoid
+	// streaming raw tool-call rows, while respecting HidesCommandText() on
+	// Bash/PowerShell targets and tracking both model and by_script=1 tools in
+	// allTools for --tool filtering.
 	if err := runChunked(func(fwhere string, fargs []any) error {
 		// #nosec G202 -- fwhere is built from fixed predicates; values are bound
-		tcrows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, tool, target, target_kind, is_error, by_script, shell_write
-			FROM fact_tool_calls WHERE `+fwhere, fargs...)
+		tcrows, err := s.db.R.QueryContext(ctx, `SELECT user_id, machine, session, tool, target, target_kind, is_error, by_script, shell_write, COUNT(*)
+			FROM fact_tool_calls WHERE `+fwhere+`
+			GROUP BY user_id, machine, session, tool, target, target_kind, is_error, by_script, shell_write`, fargs...)
 		if err != nil {
 			return err
 		}
@@ -538,8 +541,8 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 			var mach, sess, tool string
 			var target, targetKind sql.NullString
 			var isErr, shellWrite sql.NullInt64
-			var byScript int
-			if err := tcrows.Scan(&uid, &mach, &sess, &tool, &target, &targetKind, &isErr, &byScript, &shellWrite); err != nil {
+			var byScript, cnt int
+			if err := tcrows.Scan(&uid, &mach, &sess, &tool, &target, &targetKind, &isErr, &byScript, &shellWrite, &cnt); err != nil {
 				_ = tcrows.Close()
 				return err
 			}
@@ -547,32 +550,32 @@ func (s *Service) QuerySessionFacts(ctx context.Context, actor *Actor, q CrossSe
 			if acc == nil {
 				continue
 			}
-			acc.allTools[tool]++
+			acc.allTools[tool] += cnt
 			if byScript == 1 {
-				acc.summary.ByScriptCalls++
-				acc.byScriptTools[tool]++
+				acc.summary.ByScriptCalls += cnt
+				acc.byScriptTools[tool] += cnt
 			} else {
-				acc.summary.ToolCalls++
-				acc.summary.Tools[tool]++
+				acc.summary.ToolCalls += cnt
+				acc.summary.Tools[tool] += cnt
 				if isErr.Valid && isErr.Int64 == 1 {
-					acc.summary.ToolErrors++
+					acc.summary.ToolErrors += cnt
 				}
 				if transcript.IsEditTool(tool) && (!isErr.Valid || isErr.Int64 == 0) {
-					acc.summary.Edits++
+					acc.summary.Edits += cnt
 				}
 				if tool == "Bash" && shellWrite.Valid && shellWrite.Int64 == 1 {
-					acc.summary.ShellEdits++
+					acc.summary.ShellEdits += cnt
 				}
 			}
 			if tool == "Skill" && target.Valid && strings.TrimSpace(target.String) != "" {
 				sk := strings.TrimSpace(target.String)
 				acc.skillSet[sk] = true
-				acc.skillCount[sk]++
+				acc.skillCount[sk] += cnt
 			}
 			if target.Valid && strings.TrimSpace(target.String) != "" {
 				isCmd := tool == "Bash" || tool == "PowerShell" || targetKind.String == "command"
 				if !hideCommands || !isCmd {
-					acc.cmdTargets[tool+": "+target.String]++
+					acc.cmdTargets[tool+": "+target.String] += cnt
 				}
 			}
 		}

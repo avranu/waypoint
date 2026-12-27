@@ -76,11 +76,12 @@ var (
 func ParseEvents(r io.Reader, opts ParseOptions) ([]Event, error) {
 	br := bufio.NewReaderSize(r, 64<<10)
 	p := &streamParser{
-		opts:         opts,
-		pending:      newPendingCalls(),
-		agyStepCalls: map[int]int{},
-		ocMsgRoles:   map[string]string{},
-		ocSeenParts:  map[string]bool{},
+		opts:           opts,
+		pending:        newPendingCalls(),
+		agyStepCalls:   map[int]int{},
+		ocMsgRoles:     map[string]string{},
+		ocSeenParts:    map[string]bool{},
+		ocReasoningSeq: map[string]int{},
 	}
 	for {
 		line, err := readBoundedLine(br, maxParseLineBytes)
@@ -151,13 +152,14 @@ type streamParser struct {
 	pending     pendingCalls // tool_use_id / call_id -> the call awaiting its result
 	// agyStepCalls is how many of a planner step's tool calls are recorded:
 	// Antigravity re-emits a step with its earlier calls and new ones.
-	agyStepCalls map[int]int
-	ocMsgRoles   map[string]string // opencode message_id -> role
-	ocSeenParts  map[string]bool   // opencode settled part ids (for append-only delta logs)
-	agyActive    *pendingCall      // the Antigravity command awaiting its COMMAND_STATUS
-	cwd          string            // the session's working directory, when its records say
-	root         string            // the first of them: see setCwd
-	shell        transcript.ShellSession
+	agyStepCalls   map[int]int
+	ocMsgRoles     map[string]string // opencode message_id -> role
+	ocSeenParts    map[string]bool   // opencode settled part ids (for append-only delta logs)
+	ocReasoningSeq map[string]int    // opencode text/reasoning part id -> recorded Event.Seq (last-wins dedupe)
+	agyActive      *pendingCall      // the Antigravity command awaiting its COMMAND_STATUS
+	cwd            string            // the session's working directory, when its records say
+	root           string            // the first of them: see setCwd
+	shell          transcript.ShellSession
 }
 
 func (p *streamParser) effectiveAt(atMS int64) int64 {
@@ -205,17 +207,17 @@ func (p *streamParser) addCore(ev Event) *Event {
 	return e
 }
 
-func (p *streamParser) addReasoning(ev Event) {
+func (p *streamParser) addReasoning(ev Event) int {
 	at := p.effectiveAt(ev.AtMS)
 	ev.AtMS = at
 	if !p.inWindow(at) || strings.TrimSpace(ev.Text) == "" {
-		return
+		return 0
 	}
 	p.seq++
 	ev.Seq = p.seq
 	if len(p.headReason) < maxHeadReasoning {
 		p.headReason = append(p.headReason, ev)
-		return
+		return ev.Seq
 	}
 	// Keep sliding tail of latest reasoning turns, promoting displaced
 	// cue-matching turns into midReason so middle assumptions/deferrals survive.
@@ -225,9 +227,34 @@ func (p *streamParser) addReasoning(ev Event) {
 		if hasSignalCue(oldest.Text) && len(p.midReason) < maxMiddleSignalTurns {
 			p.midReason = append(p.midReason, oldest)
 		}
-		return
+		return ev.Seq
 	}
 	p.tailReason = append(p.tailReason, ev)
+	return ev.Seq
+}
+
+// upsertOpenCodeReasoning updates an existing reasoning event in place when
+// an append-only OpenCode log streams another update for the same part ID
+// (last-wins-by-ID, preventing duplicate KindReasoning events; 6229.9).
+func (p *streamParser) upsertOpenCodeReasoning(partKey string, ev Event) {
+	if partKey != "" {
+		if prevSeq, ok := p.ocReasoningSeq[partKey]; ok && prevSeq > 0 {
+			for _, slice := range [][]Event{p.headReason, p.midReason, p.tailReason} {
+				for i := range slice {
+					if slice[i].Seq == prevSeq {
+						slice[i].Text = ev.Text
+						if ev.AtMS > 0 {
+							slice[i].AtMS = ev.AtMS
+						}
+						return
+					}
+				}
+			}
+		}
+	}
+	if seq := p.addReasoning(ev); seq > 0 && partKey != "" {
+		p.ocReasoningSeq[partKey] = seq
+	}
 }
 
 func (p *streamParser) addToolError(ev Event) {
@@ -726,10 +753,11 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 	if json.Unmarshal(env.Data, &part) != nil {
 		return
 	}
+	partKey := firstNonEmpty(part.ID, env.ID)
 	switch part.Type {
 	case "reasoning":
 		if txt := strings.TrimSpace(part.Text); txt != "" {
-			p.addReasoning(Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
+			p.upsertOpenCodeReasoning(partKey, Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
 		}
 	case "text":
 		// Only record assistant text as agent reasoning; skip user prompts!
@@ -737,14 +765,13 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 			return
 		}
 		if txt := strings.TrimSpace(part.Text); txt != "" {
-			p.addReasoning(Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
+			p.upsertOpenCodeReasoning(partKey, Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
 		}
 	case "tool":
 		if part.State == nil {
 			return
 		}
 		toolName := firstNonEmpty(part.Tool, part.Name)
-		partKey := firstNonEmpty(part.ID, env.ID)
 		if partKey != "" && p.ocSeenParts[partKey] {
 			return
 		}

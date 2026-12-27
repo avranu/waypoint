@@ -548,4 +548,125 @@ func TestSessionFactsPerHarnessVersionMainKindEventTimeAndIndexes(t *testing.T) 
 	if err != nil || runFail2.Waiting != 0 {
 		t.Fatalf("second derive right after failure must not re-queue failed codex file: %+v err=%v", runFail2, err)
 	}
+
+	// 10. Antigravity compact transcript.jsonl derived BEFORE transcript_full.jsonl
+	//     (e.g. due to quiet window or factsRunBytes budget) must be atomically
+	//     superseded when transcript_full.jsonl is derived later (6229.8).
+	agyCompact := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:01Z","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":10,"tool_calls":[{"name":"view_file","args":{"AbsolutePath":"\"/work/compact.go\""}}]}` + "\n"
+	agyFull := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:01Z","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":90,"tool_calls":[{"name":"view_file","args":{"AbsolutePath":"/work/full.go"}}]}` + "\n"
+	ingest("agy-supersede-1", "antigravity/transcript.jsonl", "antigravity_compact", agyCompact)
+	e.setClock(e.clockNow().Add(factsQuiet + time.Minute))
+	runCompact, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runCompact.Derived != 1 {
+		t.Fatalf("compact-only derive = %+v err=%v", runCompact, err)
+	}
+	ingest("agy-supersede-1", "antigravity/transcript_full.jsonl", "antigravity", agyFull)
+	e.setClock(e.clockNow().Add(factsQuiet + time.Minute))
+	runFull, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runFull.Derived != 1 || runFull.Rows == 0 {
+		t.Fatalf("full derive after compact must supersede compact rows (derived=1, rows>0), got %+v err=%v", runFull, err)
+	}
+	var gotIn int64
+	var gotFile string
+	if err := e.s.db.R.QueryRow(`SELECT input_tokens, file FROM fact_model_calls WHERE session = 'agy-supersede-1'`).Scan(&gotIn, &gotFile); err != nil {
+		t.Fatal(err)
+	}
+	if gotIn != 500 || gotFile != "antigravity/transcript_full.jsonl" {
+		t.Fatalf("compact shadowed full: got (input=%d, file=%q), want (500, antigravity/transcript_full.jsonl)", gotIn, gotFile)
+	}
+
+	// 11. QuerySessionFacts --harness filter for non-Claude harnesses must match
+	//     pre-backfill rows with harness IS NULL via file prefix fallback (c12450).
+	if _, err := e.s.db.W.Exec(`UPDATE session_fact_files SET harness = NULL WHERE session = 'agy-supersede-1' AND file = 'antigravity/transcript_full.jsonl'`); err != nil {
+		t.Fatal(err)
+	}
+	agyRes, err := e.s.QuerySessionFacts(e.ctx, e.admin, CrossSessionFactsQuery{Harness: wire.HarnessAntigravity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAgy := false
+	for _, s := range agyRes.Sessions {
+		if s.Session == "agy-supersede-1" {
+			foundAgy = true
+			break
+		}
+	}
+	if !foundAgy {
+		t.Fatalf("QuerySessionFacts(Harness=antigravity) missed row with harness=NULL: %+v", agyRes.Sessions)
+	}
+
+	// 12. backfillSessionFactFileMetadata must infer wireSub from stored
+	//     thread='subagent' fact rows so backfilled Codex subagent sessions
+	//     preserve session_kind='subagent' (c12451).
+	codexSubWire := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-25T10:00:00Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566779900","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1"}}}}}`,
+		`{"type":"event_msg","timestamp":"2026-12-25T10:00:01Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50,"output_tokens":10}}}}`,
+	}, "\n") + "\n"
+	ingest("codex-019d792c-3d21-7a91-b3c1-445566779900", "codex/main.jsonl", "codex", codexSubWire)
+	e.setClock(e.clockNow().Add(factsQuiet + time.Minute))
+	if _, err := e.s.DeriveSessionFacts(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`UPDATE session_fact_files SET session_kind = NULL WHERE session = 'codex-019d792c-3d21-7a91-b3c1-445566779900'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.backfillSessionFactFileMetadata(e.ctx, 50); err != nil {
+		t.Fatal(err)
+	}
+	var bfKind string
+	if err := e.s.db.R.QueryRow(`SELECT coalesce(session_kind, '') FROM session_fact_files WHERE session = 'codex-019d792c-3d21-7a91-b3c1-445566779900'`).Scan(&bfKind); err != nil {
+		t.Fatal(err)
+	}
+	if bfKind != SessionKindSubagent {
+		t.Fatalf("backfilled codex subagent session_kind = %q, want %q", bfKind, SessionKindSubagent)
+	}
+
+	// 13. recordFactFailure must keep existing stored harness AND compute
+	//     parser_version from that same resolved harness so the two never disagree (c12453).
+	if _, err := e.s.db.W.Exec(`INSERT INTO transcript_pieces (user_id, machine, session, file, kind, gen, fp, from_off, to_off, raw_bytes, stored_bytes, sha256, redacted, path, created_at)
+		VALUES (?, 'box', 'stored-harness-fail', 'main', '', 0, 'fp1', 100, 200, 100, 50, 'deadbeef', 1, 'missing/hole2.gz', ?)`,
+		e.admin.ID(), base.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`INSERT INTO session_fact_files (user_id, machine, session, file, gen, parser_version, attempted_to, harness)
+		VALUES (?, 'box', 'stored-harness-fail', 'main', 0, ?, 50, 'codex')`,
+		e.admin.ID(), transcript.ParserVersionFor(wire.HarnessClaude)); err != nil {
+		t.Fatal(err)
+	}
+	runFailStored, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runFailStored.Failed != 1 {
+		t.Fatalf("derive stored-harness-fail = %+v err=%v", runFailStored, err)
+	}
+	var shHarness string
+	var shVer int
+	if err := e.s.db.R.QueryRow(`SELECT coalesce(harness, ''), parser_version FROM session_fact_files WHERE session = 'stored-harness-fail'`).Scan(&shHarness, &shVer); err != nil {
+		t.Fatal(err)
+	}
+	if shHarness != wire.HarnessCodex || shVer != transcript.ParserVersionFor(wire.HarnessCodex) {
+		t.Fatalf("recordFactFailure split-brain: harness=%q ver=%d, want (%q, %d)", shHarness, shVer, wire.HarnessCodex, transcript.ParserVersionFor(wire.HarnessCodex))
+	}
+
+	// 14. ClassifySessionKind must check agent_sessions.runner_job so hooked
+	//     audit/review/agent runner jobs are not misclassified as 'human' (6229.3).
+	var auditJobID int64
+	if err := e.s.db.W.QueryRow(`INSERT INTO runner_jobs (owner_id, kind, title, state, input, timeout, source, source_id, created_at)
+		VALUES (?, ?, 'audit pr', 'running', '{}', 600, 'audit', '1', ?) RETURNING id`,
+		e.admin.ID(), JobAudit, base.UnixMilli()).Scan(&auditJobID); err != nil {
+		t.Fatal(err)
+	}
+	runnerActor := agentActor(e.admin, "anthropic/claude-code")
+	runnerActor.RunnerJob = auditJobID
+	if _, err := e.s.SessionHook(e.ctx, runnerActor, []HookEvent{
+		hook("box", "hooked-audit-sess", "SessionStart", nil),
+		hook("box", "hooked-audit-sess", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "audit this diff" }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotAuditKind, err := e.s.ClassifySessionKind(e.ctx, e.s.db.R, e.admin.ID(), "box", "hooked-audit-sess", "hooked-audit-sess", "main", "main", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAuditKind != SessionKindReview {
+		t.Fatalf("hooked JobAudit session classified as %q, want %q", gotAuditKind, SessionKindReview)
+	}
 }
