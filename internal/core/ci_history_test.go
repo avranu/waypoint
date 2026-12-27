@@ -217,6 +217,96 @@ func TestRunDraft(t *testing.T) {
 	}
 }
 
+// WP-2851 / Audit #6416.1: ActionRun.UnmarshalJSON tolerates non-string
+// event_payload values (bools from marshaled ActionRuns, inline objects, null,
+// numbers, arrays) and extracts Draft, EventHasPR, and EventUrgent cleanly.
+func TestActionRunUnmarshalEventPayload(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		wantDraft  bool
+		wantHasPR  bool
+		wantUrgent bool
+	}{
+		{
+			name:       "json string with urgent draft PR",
+			raw:        `{"id":1,"event_payload":"{\"pull_request\":{\"title\":\"WIP: Urgent\",\"labels\":[{\"name\":\"ci-urgent\"}]}}"}`,
+			wantDraft:  true,
+			wantHasPR:  true,
+			wantUrgent: true,
+		},
+		{
+			name:       "json string with non-urgent PR",
+			raw:        `{"id":2,"event_payload":"{\"pull_request\":{\"title\":\"Fix\",\"labels\":[{\"name\":\"bug\"}]}}"}`,
+			wantDraft:  false,
+			wantHasPR:  true,
+			wantUrgent: false,
+		},
+		{
+			name:       "inline json object with urgent draft PR",
+			raw:        `{"id":3,"event_payload":{"pull_request":{"title":"WIP: Inline","labels":[{"name":"CI-URGENT"}]}}}`,
+			wantDraft:  true,
+			wantHasPR:  true,
+			wantUrgent: true,
+		},
+		{
+			name:      "bool false",
+			raw:       `{"id":4,"event_payload":false}`,
+			wantDraft: false,
+		},
+		{
+			name:      "bool true",
+			raw:       `{"id":5,"event_payload":true}`,
+			wantDraft: true,
+		},
+		{
+			name: "null",
+			raw:  `{"id":6,"event_payload":null}`,
+		},
+		{
+			name: "missing",
+			raw:  `{"id":7}`,
+		},
+		{
+			name: "number tolerated",
+			raw:  `{"id":8,"event_payload":42}`,
+		},
+		{
+			name: "array tolerated",
+			raw:  `{"id":9,"event_payload":[1,2]}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var r ActionRun
+			if err := json.Unmarshal([]byte(tc.raw), &r); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", tc.raw, err)
+			}
+			if bool(r.Draft) != tc.wantDraft || r.EventHasPR != tc.wantHasPR || r.EventUrgent != tc.wantUrgent {
+				t.Errorf("got Draft=%v EventHasPR=%v EventUrgent=%v, want %v %v %v",
+					r.Draft, r.EventHasPR, r.EventUrgent, tc.wantDraft, tc.wantHasPR, tc.wantUrgent)
+			}
+		})
+	}
+
+	// Marshaling an ActionRun emits event_payload as bool; round-tripping must
+	// succeed and preserve Draft without error.
+	for _, draft := range []runDraft{false, true} {
+		orig := ActionRun{ID: 99, Index: 10, WorkflowID: "ci.yml", Status: "running", Draft: draft}
+		b, err := json.Marshal(orig)
+		if err != nil {
+			t.Fatalf("Marshal(draft=%v): %v", draft, err)
+		}
+		var got ActionRun
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("Unmarshal round-trip(draft=%v): %v", draft, err)
+		}
+		if got.ID != orig.ID || got.Draft != orig.Draft {
+			t.Errorf("round-trip(draft=%v) = %+v, want ID=%d Draft=%v", draft, got, orig.ID, orig.Draft)
+		}
+	}
+}
+
 // Kept history moves from full to draft once, for that repo's draft runs only.
 func TestRetierCIHistory(t *testing.T) {
 	e := newEnv(t)
