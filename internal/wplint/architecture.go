@@ -742,10 +742,21 @@ func runTestEnv(pass *analysis.Pass) (any, error) {
 			})
 		}
 	}
+	var extraTestFiles []parsedTestFile
+	if !hasTests && fastTestScanEnabled() {
+		var testFirstRead token.Pos
+		hasTests, testFirstRead, extraTestFiles = scanTestFilesForTestEnv(pass, cleared)
+		if testFirstRead != token.NoPos && (firstRead == token.NoPos || testFirstRead < firstRead) {
+			firstRead = testFirstRead
+		}
+	}
 	if !hasTests || firstRead == token.NoPos {
 		return nil, nil
 	}
 	r := newReporter(pass)
+	for _, ef := range extraTestFiles {
+		r.addFileWithSrc(ef.file, ef.src)
+	}
 	var missing []string
 	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN"} {
 		if !cleared[k] {

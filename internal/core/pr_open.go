@@ -40,12 +40,16 @@ type OpenPRInput struct {
 	// its pull request (WP-688): ShipAuto, ShipReview, ShipPR (the same as
 	// ShipAuto) or ShipSkip (Reason says why). "" is a CLI from before intents: a held pull
 	// request is its error. Force reviews again a change already reviewed.
-	Review          string
-	Reason          string
-	noSweep         bool
-	facts           *shipFacts
-	byWaypoint      bool
-	holdOnly        bool
+	Review     string
+	Reason     string
+	noSweep    bool
+	facts      *shipFacts
+	byWaypoint bool
+	holdOnly   bool
+	// requireReview marks a mandatory pre-PR adversarial review (e.g. when a
+	// task's structured workflow fell back to full pre-PR review) so
+	// reviewFirstIntent fails closed if no review can be scheduled (WP-2834).
+	requireReview   bool
 	expectedHeadSHA string
 	stillMay        func(context.Context) string
 	Force           bool
@@ -208,7 +212,8 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		if rec != nil {
 			pendingStageRecoveries = append(pendingStageRecoveries, rec)
-			if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
+			in.requireReview = true
+			if !in.byWaypoint && (in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR) {
 				in.Review = ShipReview
 			}
 		} else {
@@ -223,7 +228,8 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				if in.Review == ShipSkip {
 					return nil, permanentShip(skipReviewRefused, iss.Key)
 				}
-				if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
+				in.requireReview = true
+				if !in.byWaypoint && (in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR) {
 					in.Review = ShipReview
 				}
 			}

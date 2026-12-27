@@ -2162,7 +2162,7 @@ func (s *Service) disputedVerifyingAuditNote(ctx context.Context, pr *PullReques
 			WHERE audit_id = ? AND severity IN ('critical', 'high') AND state IN ('open', 'confirmed')`, c.id).Scan(&openCount) != nil || openCount > 0 {
 			continue
 		}
-		refused, err := s.verifierRefusedRejections(ctx, pr.ID, c.id)
+		refused, err := s.verifierRefusedRejections(ctx, c.id)
 		if err != nil {
 			continue
 		}
@@ -3728,26 +3728,26 @@ const verifierStandingFindingSQL = `EXISTS (
 
 // verifierRejectedFindingsQualify reports whether every agent-rejected
 // (non-person, non-refuted) critical/high finding on candidate verifying audit
-// auditID carries valid rejection authority with evidence:
+// auditID carries recorded rejection authority with evidence:
+//   - non-empty evidence, decided_agent, and decided_model; and
 //   - recorded strength-verified ("at_least: …", WP:R-569) or independently
-//     cross-family verified ("verified_cross_family: …", WP-2564) rejection
-//     with non-empty evidence and the rejecting agent and model on record; or
-//   - for pre-WP-2741 own-round babysit rejections on prID recorded before
-//     own-round provenance was stored (decided_strength == ""), non-empty
-//     evidence, as babysitRoundRejectionQualifies allows.
+//     cross-family verified ("verified_cross_family: …", WP-2564).
 //
-// Weak, evidence-free, or unverified agent rejections fail closed (return false)
-// so a follow-up audit with an improperly dismissed critical/high finding never
-// clears an earlier unverified-fix hold (WP-2274, WP-2741).
-func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, prID, auditID int64) (bool, error) {
-	refused, err := s.verifierRefusedRejections(ctx, prID, auditID)
+// Weak, evidence-free, or unrecorded (decided_strength == "") agent rejections
+// fail closed (return false) so a follow-up audit with an improperly dismissed
+// or unattributable critical/high finding never clears an earlier
+// unverified-fix hold (WP-2274, WP-2741). Any historical own-round rejection
+// recorded with empty decided_strength can be settled cleanly by re-marking it
+// rejected with a qualifying agent, which records provenance at write time.
+func (s *Service) verifierRejectedFindingsQualify(ctx context.Context, auditID int64) (bool, error) {
+	refused, err := s.verifierRefusedRejections(ctx, auditID)
 	return err == nil && len(refused) == 0, err
 }
 
 // verifierRefusedRejections returns the ordinals of auditID's agent-rejected
 // critical/high findings that verifierRejectedFindingsQualify doesn't accept.
-func (s *Service) verifierRefusedRejections(ctx context.Context, prID, auditID int64) ([]int, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT ordinal, evidence, decided_strength, decided_model, coalesce(decided_agent, ''), coalesce(decided_at, 0)
+func (s *Service) verifierRefusedRejections(ctx context.Context, auditID int64) ([]int, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT ordinal, evidence, decided_strength, decided_model, coalesce(decided_agent, '')
 		FROM code_audit_findings
 		WHERE audit_id = ? AND severity IN ('critical', 'high')
 			AND state = 'rejected' AND decided_by IS NULL AND verdict != ?
@@ -3756,169 +3756,32 @@ func (s *Service) verifierRefusedRejections(ctx context.Context, prID, auditID i
 	if err != nil {
 		return nil, err
 	}
-	var list []verifierRejection
+	defer rows.Close()
+	var refused []int
 	for rows.Next() {
-		var f verifierRejection
-		if err := rows.Scan(&f.ordinal, &f.evidence, &f.decidedStrength, &f.decidedModel, &f.decidedAgent, &f.decidedAt); err != nil {
-			_ = rows.Close()
+		var ordinal int
+		var evidence, decidedStrength, decidedModel, decidedAgent string
+		if err := rows.Scan(&ordinal, &evidence, &decidedStrength, &decidedModel, &decidedAgent); err != nil {
 			return nil, err
 		}
-		list = append(list, f)
+		if !verifierRejectionQualifies(evidence, decidedStrength, decidedModel, decidedAgent) {
+			refused = append(refused, ordinal)
+		}
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	var refused []int
-	for _, f := range list {
-		ok, err := s.verifierRejectionQualifies(ctx, prID, auditID, f)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			refused = append(refused, f.ordinal)
-		}
 	}
 	return refused, nil
 }
 
-// verifierRejection is an agent's rejection of a critical/high finding.
-type verifierRejection struct {
-	ordinal         int
-	evidence        string
-	decidedStrength string
-	decidedModel    string
-	decidedAgent    string
-	decidedAt       int64
-}
-
-func (s *Service) verifierRejectionQualifies(ctx context.Context, prID, auditID int64, f verifierRejection) (bool, error) {
-	if strings.TrimSpace(f.evidence) == "" {
-		return false, nil
-	}
-	if strings.HasPrefix(f.decidedStrength, string(strength.AtLeast)+": ") ||
-		strings.HasPrefix(f.decidedStrength, auditreject.VerdictVerifiedCrossFamily+": ") {
-		// The verdict alone says nothing about who reached it.
-		return strings.TrimSpace(f.decidedModel) != "" && strings.TrimSpace(f.decidedAgent) != "", nil
-	}
-	if f.decidedStrength == "" && prID != 0 && f.decidedAt > 0 {
-		return s.babysitRoundRejectionQualifies(ctx, prID, auditID, f.ordinal, f.decidedAgent, f.decidedAt)
-	}
-	return false, nil
-}
-
-// babysitJobMatchesDecidedAgent reports whether a pre-WP-2741 rejection's
-// recorded decided_agent (and its time-resolved agentModel) is consistent with
-// the overlapping babysit runner job (cli, jobModel) and is not itself a weaker
-// model against (finder, bar). Fails closed when decidedAgent is empty, names a
-// weaker model, or disagrees with the job's model family / CLI (Audit #5827.1).
-func babysitJobMatchesDecidedAgent(cli string, jobModel, agentModel, finder, bar strength.Model, decidedAgent string) bool {
-	decidedAgent = strings.TrimSpace(decidedAgent)
-	if decidedAgent == "" {
+func verifierRejectionQualifies(evidence, decidedStrength, decidedModel, decidedAgent string) bool {
+	if strings.TrimSpace(evidence) == "" ||
+		strings.TrimSpace(decidedModel) == "" ||
+		strings.TrimSpace(decidedAgent) == "" {
 		return false
 	}
-	if agentModel.Known() {
-		if verdict, _ := strength.CompareWithBar(agentModel, finder, bar); verdict == strength.Weaker {
-			return false
-		}
-		return sameModelFamily(AgentModel{Model: decidedAgent}, jobModel.Name)
-	}
-	lowAgent := strings.ToLower(decidedAgent)
-	switch strings.ToLower(strings.TrimSpace(cli)) {
-	case "claude":
-		return lowAgent == "claude" || strings.Contains(lowAgent, "claude")
-	case "antigravity":
-		return lowAgent == "antigravity" || strings.Contains(lowAgent, "antigravity")
-	case "codex":
-		return lowAgent == "codex" || strings.Contains(lowAgent, "codex")
-	case "cursor":
-		return lowAgent == "cursor" || strings.Contains(lowAgent, "cursor")
-	default:
-		return false
-	}
-}
-
-// babysitRoundRejectionQualifies checks whether a pre-WP-2741 own-round
-// rejection (recorded with empty decided_strength) on prID was made by an
-// agent matching a Waypoint babysit runner job active at decidedAt whose
-// configured model/effort meets strength.CompareWithBar against the finding's
-// finder. Fails closed if decidedAgent is empty/mismatched, no matching job
-// exists, any overlapping job has an unranked/weaker model, or the finder
-// cannot be read (WP-2741, Audit #5827.1).
-//
-// An agent's name can't say which session used it, so what ties such a row to
-// the babysit job is that the job was the only one whose rejection stored no
-// strength: every other agent's was weighed and recorded (WP-1825). A
-// "review-round:" audit also takes unweighed rejections from the round's own
-// session, so none there is credited to the job (Audit #5833.1).
-func (s *Service) babysitRoundRejectionQualifies(ctx context.Context, prID, auditID int64, ordinal int, decidedAgent string, decidedAt int64) (bool, error) {
-	if strings.TrimSpace(decidedAgent) == "" {
-		return false, nil
-	}
-	finder, bar, err := findingFinder(ctx, s.db.R, auditID, ordinal)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
-	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT j.input, coalesce(j.created_at, 0)
-		FROM runner_jobs j
-		JOIN babysits b ON b.id = j.source_id
-		JOIN code_audits a ON a.pr_id = b.pr_id
-		WHERE a.id = ? AND a.request_key NOT GLOB 'review-round:*'
-			AND b.pr_id = ? AND j.source = ?
-			AND j.started_at IS NOT NULL AND j.started_at <= ?
-			AND (j.finished_at >= ? OR (j.finished_at IS NULL AND j.state = 'running'))`,
-		auditID, prID, babysitSource, decidedAt, decidedAt)
-	if err != nil {
-		return false, err
-	}
-	type jobRec struct {
-		raw       string
-		createdAt int64
-	}
-	var jobs []jobRec
-	for rows.Next() {
-		var jr jobRec
-		if err := rows.Scan(&jr.raw, &jr.createdAt); err != nil {
-			_ = rows.Close()
-			return false, err
-		}
-		jobs = append(jobs, jr)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return false, err
-	}
-	if err := rows.Close(); err != nil {
-		return false, err
-	}
-	agentModel := parseRejecterModelAt(ctx, s.db.R, decidedAgent, "", decidedAt)
-	matched := 0
-	for _, jr := range jobs {
-		var in struct{ CLI, Model, Effort string }
-		if err := json.Unmarshal([]byte(jr.raw), &in); err != nil {
-			return false, nil
-		}
-		jobAt := jr.createdAt
-		if jobAt == 0 {
-			jobAt = decidedAt
-		}
-		jobModel := parseRejecterModelAt(ctx, s.db.R, in.Model, in.Effort, jobAt)
-		verdict, _ := strength.CompareWithBar(jobModel, finder, bar)
-		if verdict == strength.Weaker {
-			return false, nil
-		}
-		if !babysitJobMatchesDecidedAgent(in.CLI, jobModel, agentModel, finder, bar, decidedAgent) {
-			return false, nil
-		}
-		matched++
-	}
-	return matched > 0, nil
+	return strings.HasPrefix(decidedStrength, string(strength.AtLeast)+": ") ||
+		strings.HasPrefix(decidedStrength, auditreject.VerdictVerifiedCrossFamily+": ")
 }
 
 // branchVerifierAudits returns completed full adversarial audits (pr_id IS NULL)
@@ -3987,10 +3850,7 @@ func (s *Service) branchVerifierAudits(ctx context.Context, pr *PullRequest, aft
 		if slices.ContainsFunc(excludeSHAs, func(ex string) bool { return ex != "" && kernel.SameSHA(vSHA, ex) }) {
 			continue
 		}
-		// Pass prID=0 intentionally: non-PR branch audits are never rejected by
-		// a PR babysit round, so the pre-WP-2741 babysit fallback must stay off
-		// and empty-strength rejections fail closed (Audit #5827.18).
-		ok, err := s.verifierRejectedFindingsQualify(ctx, 0, c.v.id)
+		ok, err := s.verifierRejectedFindingsQualify(ctx, c.v.id)
 		if err != nil {
 			return nil, err
 		}
@@ -4172,7 +4032,7 @@ func (s *Service) unverifiedAgentFixDetails(ctx context.Context, pr *PullRequest
 		if auditedSHA != "" && kernel.SameSHA(vSHA, auditedSHA) {
 			continue
 		}
-		ok, err := s.verifierRejectedFindingsQualify(ctx, pr.ID, c.id)
+		ok, err := s.verifierRejectedFindingsQualify(ctx, c.id)
 		if err != nil {
 			return nil, 0, err
 		}

@@ -975,6 +975,7 @@ type claudeEvent struct {
 		CacheWrite1hTokens       int64   `json:"cacheCreationEphemeral1hInputTokens"`
 		CostUSD                  float64 `json:"costUSD"`
 	} `json:"modelUsage"`
+	RateLimitInfo *claudeRateLimitInfo `json:"rate_limit_info"`
 }
 
 // errCLIError marks an error explicitly reported by a CLI's own structured
@@ -1130,9 +1131,11 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--tools", claudeEditTools, "--permission-mode", "acceptEdits")
 	}
 	var res *claudeEvent
+	var rq claudeRunnerQuota
 	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}
 	d.servedModel = func() string { return claudePrimaryServedModel(res, in.Model) }
 	d.modelUsage = func() map[string]map[string]any { return claudeModelUsageMap(res) }
+	d.quota = func() claudeRunnerQuota { return rq }
 	d.line = func(line []byte, out *logSink) {
 		var ev claudeEvent
 		if json.Unmarshal(line, &ev) != nil {
@@ -1143,6 +1146,17 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			d.sessionID = ev.SessionID
 		}
 		switch ev.Type {
+		case "rate_limit_event":
+			f5, f7 := parseClaudeRateLimitEvent(ev.RateLimitInfo)
+			seenAt := claudeQuotaNow().UnixMilli()
+			if f5 != nil {
+				rq.FiveHour = f5
+				rq.FiveHourAt = seenAt
+			}
+			if f7 != nil {
+				rq.SevenDay = f7
+				rq.SevenDayAt = seenAt
+			}
 		case "assistant":
 			if len(ev.Message.Content) > 0 && ev.Message.Model != "<synthetic>" {
 				d.spoke = true
@@ -1394,9 +1408,48 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	if opencode.DirectZen(model) {
 		return nil, fmt.Errorf("direct OpenCode Zen model %q is not allowed; route through OpenLLMs (openllms/<model>) instead", model)
 	}
+	if provider, rest, named := strings.Cut(model, "/"); named && strings.TrimSpace(rest) == "" {
+		return nil, fmt.Errorf("invalid opencode model %q: missing model name after %q", model, provider+"/")
+	}
 	openLLMsID, useOpenLLMs := openLLMsModelID(model)
 	if useOpenLLMs {
 		model = openLLMsProviderPrefix + openLLMsID
+	}
+	// Every run turns the Zen provider off (and OpenCode Go unless in.Model
+	// explicitly names opencode-go/<model>), so no default or session-title
+	// call can silently drain Zen or personal paid opencode-go quota. When
+	// OpenLLMs is configured and in.Model is empty, explicitly route through
+	// openllms/free (--model, config "model", and keepKeys=false) (WP-2883).
+	var gateway *openLLMsConfig
+	var routingProxy *openLLMsRoutingProxy
+	if useOpenLLMs || model == "" {
+		cfg, err := resolveOpenLLMsConfig()
+		switch {
+		case err == nil:
+			if !useOpenLLMs {
+				openLLMsID = strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+				useOpenLLMs = true
+				model = opencode.OpenLLMsFree
+			}
+			routing := openLLMsRouting{
+				PrimaryModel: openLLMsID,
+				Weakest:      strings.TrimSpace(in.GatewayWeakest),
+				Paid:         strings.TrimSpace(in.GatewayPaid),
+				Priority:     strings.TrimSpace(in.GatewayPriority),
+				Exclude:      in.GatewayExclude,
+			}
+			if useOpenLLMs && routing.active() {
+				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
+				if perr != nil {
+					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
+				}
+				routingProxy = px
+				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
+			}
+			gateway = &cfg
+		case useOpenLLMs:
+			return nil, fmt.Errorf("openllms model %q: %w", model, err)
+		}
 	}
 	if model != "" {
 		args = append(args, "--model", model)
@@ -1409,6 +1462,10 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	}
 	prompt = askForJSON(prompt, in.JSONSchema)
 	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs, env: map[string]string{}}
+	if routingProxy != nil {
+		d.close = routingProxy.Close
+		d.servedModel = routingProxy.servedModel
+	}
 	switch in.perm() {
 	case "read":
 		if in.NoTools {
@@ -1421,37 +1478,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	case "edit_run":
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"allow","webfetch":"deny"}`
 	}
-	// Every run turns the Zen provider off, whatever the model: with no model
-	// opencode picks its own default, and it may title a session with a small
-	// model of Zen's beside any other provider's.
-	var gateway *openLLMsConfig
-	var routingProxy *openLLMsRoutingProxy
-	if useOpenLLMs || model == "" {
-		cfg, err := resolveOpenLLMsConfig()
-		switch {
-		case err == nil:
-			routing := openLLMsRouting{
-				Weakest:  strings.TrimSpace(in.GatewayWeakest),
-				Paid:     strings.TrimSpace(in.GatewayPaid),
-				Priority: strings.TrimSpace(in.GatewayPriority),
-				Exclude:  in.GatewayExclude,
-			}
-			if useOpenLLMs && routing.active() {
-				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
-				if perr != nil {
-					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
-				}
-				routingProxy = px
-				d.close = px.Close
-				d.servedModel = px.servedModel
-				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
-			}
-			gateway = &cfg
-		case useOpenLLMs:
-			return nil, fmt.Errorf("openllms model %q: %w", model, err)
-		}
-	}
-	cfgJSON, err := opencodeConfigJSON(gateway, openLLMsID)
+	cfgJSON, err := opencodeConfigJSONFor(gateway, openLLMsID, opencode.IsGo(model))
 	if err != nil {
 		if routingProxy != nil {
 			routingProxy.Close()
