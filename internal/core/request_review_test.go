@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -1762,19 +1763,22 @@ func TestRequestReviewSameRepoPRBranchPriorityAndNotificationScoping(t *testing.
 		t.Fatalf("expected primary issue to fail closed when owner unresolved, got key=%q desc=%q", inClosed.IssueKey, inClosed.IssueDescription)
 	}
 
-	// Personal me:R-1 notification mark-read is scoped by user_id (never touches another user's me:R-1).
-	if _, err := r.s.db.W.Exec(`INSERT INTO notifications(user_id, kind, title, body, url, created_at) VALUES
-		(?, ?, 'R-1 ana', 'ana ask', '/requests/me:R-1', ?),
-		(?, ?, 'R-1 bob', 'bob ask', '/requests/me:R-1', ?)`,
-		r.ana.ID(), NotifyRequest, nowMS, r.bob.ID(), NotifyRequest, nowMS); err != nil {
+	// Personal me:R-1 notification suppression is scoped by user_id and unread
+	// state (never touches another user's me:R-1 or an already-read row).
+	if _, err := r.s.db.W.Exec(`INSERT INTO notifications(user_id, kind, title, body, url, created_at, read_at) VALUES
+		(?, ?, 'R-1 ana', 'ana ask', '/requests/me:R-1', ?, NULL),
+		(?, ?, 'R-1 ana read', 'ana seen', '/requests/me:R-1', ?, ?),
+		(?, ?, 'R-1 bob', 'bob ask', '/requests/me:R-1', ?, NULL)`,
+		r.ana.ID(), NotifyRequest, nowMS, r.ana.ID(), NotifyRequest, nowMS-1000, nowMS-500, r.bob.ID(), NotifyRequest, nowMS); err != nil {
 		t.Fatal(err)
 	}
-	r.s.markFlaggedRequestNotificationRead(r.ctx, &Request{ID: 1, Ref: "me:R-1", userID: r.ana.ID()})
-	var anaUnread, bobUnread int
+	r.s.suppressFlaggedRequestNotification(r.ctx, &Request{ID: 1, Ref: "me:R-1", userID: r.ana.ID()})
+	var anaUnread, anaRead, bobUnread int
 	_ = r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND url = '/requests/me:R-1' AND read_at IS NULL`, r.ana.ID()).Scan(&anaUnread)
+	_ = r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND url = '/requests/me:R-1' AND read_at IS NOT NULL`, r.ana.ID()).Scan(&anaRead)
 	_ = r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND url = '/requests/me:R-1' AND read_at IS NULL`, r.bob.ID()).Scan(&bobUnread)
-	if anaUnread != 0 || bobUnread != 1 {
-		t.Fatalf("notification scoping wrong: anaUnread=%d bobUnread=%d, want 0/1", anaUnread, bobUnread)
+	if anaUnread != 0 || anaRead != 1 || bobUnread != 1 {
+		t.Fatalf("notification scoping wrong: anaUnread=%d anaRead=%d bobUnread=%d, want 0/1/1", anaUnread, anaRead, bobUnread)
 	}
 
 	// Session sitting on pushed baseRef ("main") with a same-repo pushed PR
@@ -1927,7 +1931,7 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 		t.Fatal(err)
 	}
 
-	// Simulate postToSession moving the reqrev: bounce into 'sending' on a batch.
+	// Simulate postToSession moving the reqrev: bounce and a sibling message into 'sending' on a batch.
 	bRes, err := r.s.db.W.Exec(`INSERT INTO message_batches(session_id, created_at) VALUES (?, ?)`, r.session, r.s.nowMS())
 	if err != nil {
 		t.Fatal(err)
@@ -1937,6 +1941,11 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 	if _, err := r.s.db.W.Exec(`UPDATE session_messages SET state = 'sending', sent_with = ? WHERE session_id = ? AND step_key = ?`, batchID, r.session, key); err != nil {
 		t.Fatal(err)
 	}
+	sibKey := "sibling:keep-queued"
+	if _, err := r.s.db.W.Exec(`INSERT INTO session_messages(session_id, body, step_key, state, sent_with, created_at) VALUES (?, 'sibling note', ?, 'sending', ?, ?)`,
+		r.session, sibKey, batchID, r.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
 
 	// While the batch job is in flight, a person decides the request.
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, req.Ref, RequestDecision{Decision: "done"}); err != nil {
@@ -1944,14 +1953,24 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 	}
 	r.s.Wait()
 
-	// Runner job fails and unsendBatch puts batch back: stale reqrev: must be cancelled, not re-queued.
+	// Runner job fails and unsendBatch puts batch back: stale reqrev: stays
+	// cancelled while the sibling sending message is cleanly requeued.
 	r.s.unsendBatch(r.ctx, batchID)
-	var st string
+	var st, sibSt string
 	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`, r.session, key).Scan(&st); err != nil {
 		t.Fatal(err)
 	}
 	if st != "cancelled" {
 		t.Fatalf("stale reqrev bounce state after unsendBatch = %q, want cancelled", st)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`, r.session, sibKey).Scan(&sibSt); err != nil {
+		t.Fatal(err)
+	}
+	if sibSt != MessageQueued {
+		t.Fatalf("sibling message state after unsendBatch = %q, want %q", sibSt, MessageQueued)
+	}
+	if _, err := r.s.db.W.Exec(`DELETE FROM session_messages WHERE session_id = ? AND step_key = ?`, r.session, sibKey); err != nil {
+		t.Fatal(err)
 	}
 	if ended, err := roundNewsEnded(r.ctx, r.s.db.R, key); err != nil || !ended {
 		t.Fatalf("roundNewsEnded(%q) = %v, %v; want true, nil", key, ended, err)
@@ -2831,4 +2850,164 @@ func TestWaitingOnYouAgentFilterBeforeLimit50AndExactCounts(t *testing.T) {
 			}
 		}
 	}
+}
+
+// WP-2857 / WP-2938 regression: when a held flagged request leaves the hold for
+// any reason (SessionEnd, /wp stop, quota-guard stop, stale session past
+// sessionEndedAfter, or appropriate re-review after pre-insert skip), its
+// recipient gets exactly one unread NotifyRequest notification, and once the
+// person marks it read it is never re-created or re-unread.
+func TestRequestReviewNotificationRestoredOnEveryUnholdTransition(t *testing.T) {
+	unreadCount := func(t *testing.T, r *reqEnv, ref string) (unread, total int) {
+		t.Helper()
+		url := "/requests/" + ref
+		if err := r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND url = ? AND read_at IS NULL`,
+			r.ana.ID(), NotifyRequest, url).Scan(&unread); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ? AND url = ?`,
+			r.ana.ID(), NotifyRequest, url).Scan(&total); err != nil {
+			t.Fatal(err)
+		}
+		return unread, total
+	}
+
+	setupFlagged := func(t *testing.T) (*reqEnv, *Request) {
+		t.Helper()
+		r := newReqEnv(t)
+		setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+				Verdict: RequestVerdictConcerns,
+				Summary: "Needs tightening.",
+			})
+		})
+		req := r.ask(RequestInput{
+			Project: r.p.Key,
+			Kind:    RequestAction,
+			Title:   "Verify manual release step",
+		})
+		r.s.Wait()
+		unread, total := unreadCount(t, r, req.Ref)
+		if unread != 0 || total != 0 {
+			t.Fatalf("held flagged request notifications = %d unread / %d total, want 0/0", unread, total)
+		}
+		return r, req
+	}
+
+	t.Run("session_end", func(t *testing.T) {
+		r, req := setupFlagged(t)
+		if _, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{hook("box", "cli-1", "SessionEnd", nil)}); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		unread, total := unreadCount(t, r, req.Ref)
+		if unread != 1 || total != 1 {
+			t.Fatalf("after SessionEnd notifications = %d unread / %d total, want 1/1", unread, total)
+		}
+	})
+
+	t.Run("wp_stop", func(t *testing.T) {
+		r, req := setupFlagged(t)
+		if _, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{hook("box", "cli-1", "UserPromptSubmit", func(h *HookEvent) {
+			h.Prompt = "/wp stop"
+		})}); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		unread, total := unreadCount(t, r, req.Ref)
+		if unread != 1 || total != 1 {
+			t.Fatalf("after /wp stop notifications = %d unread / %d total, want 1/1", unread, total)
+		}
+	})
+
+	t.Run("quota_guard_stop", func(t *testing.T) {
+		r, req := setupFlagged(t)
+		if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, r.s.nowMS(), r.session); err != nil {
+			t.Fatal(err)
+		}
+		r.s.afterDispatch(r.ctx, SystemActor(), []*Event{{
+			Kind:   EvQuotaGuardStop,
+			UserID: r.ana.ID(),
+			Data:   map[string]any{"session": r.session},
+		}})
+		r.s.Wait()
+		unread, total := unreadCount(t, r, req.Ref)
+		if unread != 1 || total != 1 {
+			t.Fatalf("after EvQuotaGuardStop notifications = %d unread / %d total, want 1/1", unread, total)
+		}
+	})
+
+	t.Run("stale_session_sweep_and_human_mark_read_respected", func(t *testing.T) {
+		r, req := setupFlagged(t)
+		staleAt := r.s.nowMS() - sessionEndedAfter.Milliseconds() - time.Minute.Milliseconds()
+		if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, staleAt, r.session); err != nil {
+			t.Fatal(err)
+		}
+		r.s.sweepRequestReviews(r.ctx)
+		r.s.Wait()
+		unread, total := unreadCount(t, r, req.Ref)
+		if unread != 1 || total != 1 {
+			t.Fatalf("after stale-session sweep notifications = %d unread / %d total, want 1/1", unread, total)
+		}
+		// Once the human marks the notification read, subsequent sweeps must not
+		// re-unread or duplicate it.
+		if err := r.s.MarkNotificationsRead(r.ctx, r.ana, nil); err != nil {
+			t.Fatal(err)
+		}
+		r.s.sweepRequestReviews(r.ctx)
+		r.s.Wait()
+		unread, total = unreadCount(t, r, req.Ref)
+		if unread != 0 || total != 1 {
+			t.Fatalf("after human mark-read + resweep notifications = %d unread / %d total, want 0/1", unread, total)
+		}
+	})
+
+	t.Run("pre_insert_skip_then_appropriate_rereview_and_settled_guard", func(t *testing.T) {
+		r := newReqEnv(t)
+		verdict := RequestVerdictConcerns
+		setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+				Verdict: verdict,
+				Summary: "Check verdict.",
+			})
+		})
+		req := r.ask(RequestInput{
+			Project: r.p.Key,
+			Kind:    RequestAction,
+			Title:   "Pre-insert skip recovery",
+		})
+		r.s.Wait()
+		// Re-triggering notifyRequestEvent while held must still leave 0 rows.
+		r.s.notifyRequestEvent(r.ctx, requestEvent(EvRequestCreated, req.ID, req.Ref, req.Number, req.Kind, RequestOpen, r.ana.ID(), sql.NullInt64{Int64: r.p.ID, Valid: true}, sql.NullInt64{Int64: r.session, Valid: true}, req.Title, req.Agent))
+		unread, total := unreadCount(t, r, req.Ref)
+		if unread != 0 || total != 0 {
+			t.Fatalf("while held notifications = %d unread / %d total, want 0/0", unread, total)
+		}
+
+		// Re-review returns appropriate -> creates exactly 1 unread notification.
+		verdict = RequestVerdictAppropriate
+		if _, err := r.s.ReviewRequest(r.ctx, r.ana, req.Ref); err != nil {
+			t.Fatalf("ReviewRequest: %v", err)
+		}
+		r.s.Wait()
+		unread, total = unreadCount(t, r, req.Ref)
+		if unread != 1 || total != 1 {
+			t.Fatalf("after appropriate re-review notifications = %d unread / %d total, want 1/1", unread, total)
+		}
+
+		// Deciding the request marks it read; ensureRequestNotification must not
+		// resurrect a notification for a settled request.
+		if _, err := r.s.DecideRequest(r.ctx, r.ana, req.Ref, RequestDecision{Decision: "done"}); err != nil {
+			t.Fatal(err)
+		}
+		r.s.Wait()
+		if _, err := r.s.db.W.Exec(`DELETE FROM notifications WHERE user_id = ? AND kind = ? AND url = ?`, r.ana.ID(), NotifyRequest, "/requests/"+req.Ref); err != nil {
+			t.Fatal(err)
+		}
+		r.s.ensureRequestNotification(r.ctx, req.ID)
+		unread, total = unreadCount(t, r, req.Ref)
+		if unread != 0 || total != 0 {
+			t.Fatalf("settled request resurrected notifications = %d unread / %d total, want 0/0", unread, total)
+		}
+	})
 }

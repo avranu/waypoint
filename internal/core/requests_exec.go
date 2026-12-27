@@ -817,49 +817,79 @@ func (s *Service) notifyRequestEvent(ctx context.Context, e *Event) {
 	}
 	user := dataInt(e, "for")
 	reqID := dataInt(e, "request")
+	if reqID > 0 {
+		s.ensureRequestNotification(ctx, reqID)
+		return
+	}
 	ref, _ := e.Data["ref"].(string)
 	title, _ := e.Data["title"].(string)
 	agent, _ := e.Data["agent"].(string)
 	kind, _ := e.Data["kind"].(string)
 	code, _ := e.Data["code"].(string)
-	if reqID > 0 {
-		held, err := s.requestHeldByFlaggedReview(ctx, reqID)
-		if err != nil {
-			s.log.WarnContext(ctx, "request notify: check held flagged review", "request", reqID, "err", err)
-		} else if held {
-			return
-		}
-	}
 	s.notifyRequestCreated(ctx, user, ref, requestNumber(code), title, agent, kind)
-	// Close the interleaving where runRequestReview flagged and held the request
-	// while notifyRequestCreated was inserting the notification row (WP-2857).
-	if reqID > 0 {
-		held, err := s.requestHeldByFlaggedReview(ctx, reqID)
-		if err != nil {
-			s.log.WarnContext(ctx, "request notify: recheck held flagged review", "request", reqID, "err", err)
-		} else if held {
-			s.markFlaggedRequestNotificationRead(ctx, &Request{ID: reqID, Ref: ref, userID: user})
+}
+
+// ensureRequestNotification atomically ensures an open, unheld request has a
+// NotifyRequest notification for its recipient, storing one (and delivering it
+// after commit via t.storeNotice) iff the request is still open, is not held by
+// a flagged adversarial review, and has no existing NotifyRequest row (read or
+// unread) for that recipient (WP-2857).
+func (s *Service) ensureRequestNotification(ctx context.Context, requestID int64) {
+	if requestID <= 0 {
+		return
+	}
+	heldSQL, cutoff := heldReviewSQL(s.nowMS())
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var userID int64
+		var number int
+		var state, pkey, title, agent, kind string
+		var held bool
+		// #nosec G202 -- heldReviewSQL is a fixed SQL fragment with a single ? placeholder
+		err := t.QueryRowContext(ctx, `SELECT r.user_id, r.number, r.state, coalesce(p.key, ''), r.title, r.agent, r.kind, `+heldSQL+`
+			FROM requests r LEFT JOIN projects p ON p.id = r.project_id
+			WHERE r.id = ?`, cutoff, requestID).Scan(&userID, &number, &state, &pkey, &title, &agent, &kind, &held)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		if state != RequestOpen || held || userID <= 0 {
+			return nil
+		}
+		ref := requestRef(pkey, number)
+		url := "/requests/" + ref
+		var exists bool
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id = ? AND kind = ? AND url = ?)`,
+			userID, NotifyRequest, url).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		notifTitle, notifBody := requestNotificationCopy(number, title, agent, kind)
+		_, err = t.storeNotice(ctx, userID, NotifyRequest, notifTitle, notifBody, url)
+		return err
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "request notify: ensure notification", "request", requestID, "err", err)
 	}
 }
 
-func (s *Service) requestHeldByFlaggedReview(ctx context.Context, requestID int64) (bool, error) {
-	heldSQL, cutoff := heldReviewSQL(s.nowMS())
-	var held bool
-	// #nosec G202 -- heldReviewSQL is a fixed SQL fragment with a single ? placeholder
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM requests r WHERE r.id = ? AND `+heldSQL+`)`, requestID, cutoff).Scan(&held)
-	return held, err
-}
-
-// notifyRequestCreated tells the person a request is for about it.
-func (s *Service) notifyRequestCreated(ctx context.Context, user int64, ref string, number int, title, agent, kind string) {
+func requestNotificationCopy(number int, title, agent, kind string) (notifTitle, notifBody string) {
 	code := fmt.Sprintf("R-%d", number)
 	lead := map[string]string{
 		RequestQuestion: "asks", RequestChange: "wants to change files", RequestCommand: "wants a command run",
 		RequestPermission: "was refused", RequestAction: "needs you to do something",
 	}[kind]
 	who := cmp(shortAgent(agent), "An agent")
-	s.notifyURL(ctx, user, nil, NotifyRequest, code+" "+title, who+" "+lead, "/requests/"+ref)
+	return code + " " + title, who + " " + lead
+}
+
+// notifyRequestCreated tells the person a request is for about it.
+func (s *Service) notifyRequestCreated(ctx context.Context, user int64, ref string, number int, title, agent, kind string) {
+	notifTitle, notifBody := requestNotificationCopy(number, title, agent, kind)
+	s.notifyURL(ctx, user, nil, NotifyRequest, notifTitle, notifBody, "/requests/"+ref)
 }
 
 func requestNumber(code string) int {

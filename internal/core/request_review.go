@@ -245,7 +245,10 @@ func (s *Service) skipSettledRequestReview(ctx context.Context, requestID int64,
 
 // sweepRequestReviews periodically picks up unreviewed open requests, pending
 // rows, stale running rows left by a restart, and retryable gateway errors.
+// It also restores suppressed notifications for flagged open requests whose
+// asking session has since gone stale or otherwise left the hold.
 func (s *Service) sweepRequestReviews(ctx context.Context) {
+	s.restoreUnheldFlaggedRequestNotifications(ctx)
 	if s.reqReviews == nil || s.LLM == nil {
 		return
 	}
@@ -549,10 +552,12 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		rev.SameFamily = true
 	}
 
-	// Read before Complete replaces an earlier flagged verdict.
-	wasHeld, herr := s.requestHeldByFlaggedReview(ctx, requestID)
-	if herr != nil {
-		s.log.WarnContext(ctx, "request review: check held before verdict", "request", requestID, "err", herr)
+	// Read before Complete replaces an earlier flagged verdict so a clearing
+	// re-review restores the notification even if the session has already
+	// ended or gone stale.
+	prevFlagged, ferr := s.requestFlaggedByReview(ctx, requestID)
+	if ferr != nil {
+		s.log.WarnContext(ctx, "request review: check prior flagged verdict", "request", requestID, "err", ferr)
 	}
 	saved, cerr := s.reqReviews.Complete(ctx, requestID, rev)
 	if cerr != nil {
@@ -561,17 +566,22 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	}
 	if saved {
 		s.log.InfoContext(ctx, "request review complete", "request", requestID, "verdict", rev.Verdict, "findings", len(rev.Findings), "model", rev.Model, "same_family", rev.SameFamily, "truncated", rev.Truncated)
-		// Cancel any queued bounce from an earlier review attempt before
-		// publishing or queueing a new bounce so an appropriate re-review never
-		// leaves a stale bounce behind (WP-2857).
+		// Cancel any queued or in-flight bounce from an earlier review attempt
+		// before publishing or queueing a new bounce so an appropriate re-review
+		// never leaves a stale bounce behind (WP-2857).
 		s.cancelRequestReviewBounce(ctx, requestID)
 		s.emitRequestReviewUpdate(ctx, requestID, RequestReviewDone, rev.Verdict)
 		if requestreview.IsFlaggedVerdict(rev.Verdict) {
 			if s.bounceFlaggedRequest(ctx, r, rev) {
-				s.markFlaggedRequestNotificationRead(ctx, r)
+				s.suppressFlaggedRequestNotification(ctx, r)
+			} else {
+				// If notifyRequestEvent skipped insertion while the request
+				// briefly read as held before the session ended/stopped,
+				// restore the unread notification now that it is unheld.
+				s.ensureRequestNotification(ctx, requestID)
 			}
-		} else if wasHeld {
-			s.restoreRequestNotification(ctx, r)
+		} else if prevFlagged {
+			s.ensureRequestNotification(ctx, requestID)
 		}
 	}
 }
@@ -1349,118 +1359,36 @@ func requestReviewBounceKey(requestID int64, attempts int) string {
 	return fmt.Sprintf("reqrev:%d:%d", requestID, attempts)
 }
 
-// bounceFlaggedRequest returns an adversarial review's concerns/misdirected
-// findings to the asking session so the agent can address them, withdraw, or
-// revise before troubling a person (WP-2857). The message is queued as
-// automated news (FromPerson=false) and skipped when the request has no
-// session, the asking session has ended, or its person stopped Waypoint in
-// that session (/wp stop, left_alone_at set; audit #6753.1). Returns true iff
-// a bounce was stored for a live, deliverable asking session.
-func (s *Service) bounceFlaggedRequest(ctx context.Context, r *Request, rev *RequestAdversarialReview) bool {
-	if r == nil || r.Session == nil || r.Session.ID <= 0 || rev == nil {
-		return false
-	}
-	if st, err := s.requestState(ctx, r.ID); err != nil || st != RequestOpen {
-		return false
-	}
-	sessionID := r.Session.ID
-	var storedState string
-	var lastSeen int64
-	var endedAt, leftAloneAt sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, left_alone_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&storedState, &lastSeen, &endedAt, &leftAloneAt); err != nil {
-		return false
-	}
-	if endedAt.Valid || sessionState(storedState, lastSeen, s.nowMS()) == SessionEnded {
-		s.log.InfoContext(ctx, "request review bounce skipped: asking session ended", "request", r.ID, "session", sessionID, "verdict", rev.Verdict)
-		return false
-	}
-	if leftAloneAt.Valid {
-		s.log.InfoContext(ctx, "request review bounce skipped: asking session stopped by person", "request", r.ID, "session", sessionID, "verdict", rev.Verdict)
-		return false
-	}
-	body := formatFlaggedRequestBounce(r, rev)
-	key := requestReviewBounceKey(r.ID, rev.Attempts)
-	passive := r.Followup == "never"
-	m, err := s.storeMessage(ctx, sessionID, body, key, messageFrom{}, passive)
-	if err != nil {
-		s.log.WarnContext(ctx, "request review: queue bounce message", "request", r.ID, "session", sessionID, "err", err)
-		return false
-	}
-	// Close the race window where the request settled between Complete and
-	// storeMessage (after onRequestReviewEvent's cancel already ran).
-	if st, err := s.requestState(ctx, r.ID); err != nil || st != RequestOpen {
-		s.cancelRequestReviewBounce(ctx, r.ID)
-		return false
-	}
-	if m.State == MessageQueued && !passive {
-		s.stopWaits.wake(sessionID)
-		s.batchOrTell(ctx, sessionID, 0, r.Blocking, func(until int64) error {
-			_, err := s.writeRows(ctx, `UPDATE session_messages SET batch_until = ?, blocking = ? WHERE id = ? AND state = 'queued'`, until, r.Blocking, m.ID)
-			return err
-		})
-	}
-	return true
-}
-
+// cancelRequestReviewBounce withdraws any queued or in-flight ('sending')
+// reqrev: bounce for requestID (matching cancelRunMessages) so a failed push
+// batch never flips a settled/superseded bounce back to queued; roundNewsEnded
+// also gates every delivery and expiry path as defense in depth (WP-2857).
 func (s *Service) cancelRequestReviewBounce(ctx context.Context, requestID int64) {
-	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE step_key LIKE ? AND state = 'queued'`,
+	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE step_key LIKE ? AND state IN ('queued','sending')`,
 		fmt.Sprintf("reqrev:%d:%%", requestID)); err != nil {
 		s.log.WarnContext(ctx, "request review: cancel bounce message", "request", requestID, "err", err)
 	}
 }
 
-// cancelSendingStaleRequestReviewNewsTx cancels any reqrev: bounce still in
-// state='sending' inside unsendBatch's write transaction before remaining rows
-// are flipped back to 'queued', closing the concurrent settle/re-review race
-// window atomically (WP-2857).
-func cancelSendingStaleRequestReviewNewsTx(ctx context.Context, t *tx, batch int64) error {
-	rows, err := t.QueryContext(ctx, `SELECT id, step_key FROM session_messages WHERE sent_with = ? AND state = 'sending' AND step_key LIKE 'reqrev:%'`, batch)
-	if err != nil {
-		return err
-	}
-	type item struct {
-		id  int64
-		key string
-	}
-	var list []item
-	for rows.Next() {
-		var it item
-		if err := rows.Scan(&it.id, &it.key); err != nil {
-			rows.Close()
-			return err
-		}
-		list = append(list, it)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, it := range list {
-		ended, err := roundNewsEnded(ctx, t, it.key)
-		if err != nil {
-			return err
-		}
-		if ended {
-			if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'sending'`, it.id); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+func (s *Service) requestFlaggedByReview(ctx context.Context, requestID int64) (bool, error) {
+	var flagged bool
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM request_reviews WHERE request_id = ? AND verdict IN ('concerns', 'misdirected'))`, requestID).Scan(&flagged)
+	return flagged, err
 }
 
-// markFlaggedRequestNotificationRead marks any unread NotifyRequest row for a
-// concerns/misdirected request as read so held requests do not leave lingering
-// unread notifications or contribute to notification fatigue (WP-2857).
-func (s *Service) markFlaggedRequestNotificationRead(ctx context.Context, r *Request) {
+// suppressFlaggedRequestNotification removes any unread NotifyRequest row for a
+// held concerns/misdirected request so held requests leave the same zero-row
+// state as a pre-insert skip in notifyRequestEvent. Read rows (explicitly seen
+// by the person) are left untouched so later unhold restoration never re-alerts
+// on a notification the human already read (WP-2857).
+func (s *Service) suppressFlaggedRequestNotification(ctx context.Context, r *Request) {
 	if r == nil || r.Ref == "" || r.userID <= 0 {
 		return
 	}
-	res, err := s.db.W.ExecContext(ctx, `UPDATE notifications SET read_at = ? WHERE user_id = ? AND kind = ? AND url = ? AND read_at IS NULL`,
-		s.nowMS(), r.userID, NotifyRequest, "/requests/"+r.Ref)
+	res, err := s.db.W.ExecContext(ctx, `DELETE FROM notifications WHERE user_id = ? AND kind = ? AND url = ? AND read_at IS NULL`,
+		r.userID, NotifyRequest, "/requests/"+r.Ref)
 	if err != nil {
-		s.log.WarnContext(ctx, "request review: mark flagged notification read", "request", r.ID, "err", err)
+		s.log.WarnContext(ctx, "request review: suppress flagged notification", "request", r.ID, "err", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
@@ -1468,29 +1396,64 @@ func (s *Service) markFlaggedRequestNotificationRead(ctx context.Context, r *Req
 	}
 }
 
-// restoreRequestNotification gives a request a re-review released from the
-// hold its unread notification back: the hold either marked it read or never
-// let it be created (WP-2857).
-func (s *Service) restoreRequestNotification(ctx context.Context, r *Request) {
-	if r == nil || r.Ref == "" || r.userID <= 0 {
+// restoreSessionReleasedRequestNotifications restores unread notifications for
+// open flagged requests whose asking session just left the hold (ended,
+// /wp stop, or quota-guard stop) so the person is alerted once they return to
+// the primary inbox (WP-2857, WP-2938).
+func (s *Service) restoreSessionReleasedRequestNotifications(ctx context.Context, sessionID int64) {
+	if sessionID <= 0 {
 		return
 	}
-	url := "/requests/" + r.Ref
-	var id int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT id FROM notifications WHERE user_id = ? AND kind = ? AND url = ? ORDER BY id DESC LIMIT 1`,
-		r.userID, NotifyRequest, url).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.notifyRequestCreated(ctx, r.userID, r.Ref, r.Number, r.Title, r.Agent, r.Kind)
-		return
-	}
-	if err == nil {
-		_, err = s.db.W.ExecContext(ctx, `UPDATE notifications SET read_at = NULL WHERE id = ?`, id)
-	}
+	heldSQL, cutoff := heldReviewSQL(s.nowMS())
+	// #nosec G202 -- heldReviewSQL and flaggedReviewSQL are fixed fragments with bound args
+	ids, err := queryIDs(ctx, s.db.R, `SELECT r.id FROM requests r
+		JOIN users u ON u.id = r.user_id AND u.disabled = 0
+		WHERE r.session_id = ? AND r.state = 'open' AND `+flaggedReviewSQL+` AND NOT `+heldSQL+`
+		  AND NOT EXISTS (
+		      SELECT 1 FROM notifications n
+		      WHERE n.user_id = r.user_id AND n.kind = ?
+		        AND n.url = '/requests/' || coalesce(nullif((SELECT p.key FROM projects p WHERE p.id = r.project_id), ''), 'me') || ':R-' || r.number
+		  )
+		ORDER BY r.id ASC LIMIT 50`, sessionID, cutoff, NotifyRequest)
 	if err != nil {
-		s.log.WarnContext(ctx, "request review: restore notification", "request", r.ID, "err", err)
+		if readFault(err) {
+			s.log.WarnContext(ctx, "request review: find session-released notifications", "session", sessionID, "err", err)
+		}
 		return
 	}
-	s.Hub.Publish(&Event{Kind: EvNotification, UserID: r.userID, Data: map[string]any{"read": false}})
+	for _, id := range ids {
+		s.ensureRequestNotification(ctx, id)
+	}
+}
+
+// restoreUnheldFlaggedRequestNotifications restores suppressed notifications
+// for open flagged requests that are no longer held (e.g. whose asking session
+// silently went stale past sessionEndedAfter). Bounded well inside the 365-day
+// read-notification pruner window so a human-read row is never re-created.
+func (s *Service) restoreUnheldFlaggedRequestNotifications(ctx context.Context) {
+	now := s.nowMS()
+	heldSQL, cutoff := heldReviewSQL(now)
+	minCreated := now - 180*24*time.Hour.Milliseconds()
+	// #nosec G202 -- heldReviewSQL and flaggedReviewSQL are fixed fragments with bound args
+	ids, err := queryIDs(ctx, s.db.R, `SELECT r.id FROM requests r
+		JOIN users u ON u.id = r.user_id AND u.disabled = 0
+		WHERE r.state = 'open' AND r.created_at >= ?
+		  AND `+flaggedReviewSQL+` AND NOT `+heldSQL+`
+		  AND NOT EXISTS (
+		      SELECT 1 FROM notifications n
+		      WHERE n.user_id = r.user_id AND n.kind = ?
+		        AND n.url = '/requests/' || coalesce(nullif((SELECT p.key FROM projects p WHERE p.id = r.project_id), ''), 'me') || ':R-' || r.number
+		  )
+		ORDER BY r.id ASC LIMIT 50`, minCreated, cutoff, NotifyRequest)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "request review: sweep unheld notifications", "err", err)
+		}
+		return
+	}
+	for _, id := range ids {
+		s.ensureRequestNotification(ctx, id)
+	}
 }
 
 func formatFlaggedRequestBounce(r *Request, rev *RequestAdversarialReview) string {
