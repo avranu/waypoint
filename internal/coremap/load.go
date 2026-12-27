@@ -177,23 +177,60 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 
 	owners := fieldOwners(pkg, files)
 	callees := calleePositions(files)
+	// Precompute file -> group once per file (instead of re-matching every glob
+	// in groups.txt on every identifier use) and cache declaration metadata per
+	// referenced object (WP-2937).
+	fileGroup := make(map[string]string, len(ld.Files))
+	for _, f := range ld.Files {
+		fileGroup[f] = groups.Of(f)
+	}
+	baseNames := make(map[string]string, len(ld.Files))
+	baseOf := func(filename string) string {
+		if b, ok := baseNames[filename]; ok {
+			return b
+		}
+		b := filepath.Base(filename)
+		baseNames[filename] = b
+		return b
+	}
+	type declInfo struct {
+		sym   string
+		class string
+		file  string
+		line  int
+		group string
+		ok    bool
+	}
+	declCache := make(map[types.Object]declInfo)
 	for id, obj := range ti.Uses {
-		sym, class, ok := describe(pkg, obj, owners)
-		if !ok {
+		di, cached := declCache[obj]
+		if !cached {
+			sym, class, ok := describe(pkg, obj, owners)
+			if ok {
+				dp := fset.Position(obj.Pos())
+				df := baseOf(dp.Filename)
+				if tg, known := fileGroup[df]; known {
+					di = declInfo{sym: sym, class: class, file: df, line: dp.Line, group: tg, ok: true}
+				}
+			}
+			declCache[obj] = di
+		}
+		if !di.ok {
 			continue
 		}
-		rp, dp := fset.Position(id.Pos()), fset.Position(obj.Pos())
-		rf, df := filepath.Base(rp.Filename), filepath.Base(dp.Filename)
-		fg, tg := groups.Of(rf), groups.Of(df)
-		if _, known := ld.Lines[rf]; !known || fg == tg {
+		tf := fset.File(id.Pos())
+		if tf == nil {
 			continue
 		}
-		if _, known := ld.Lines[df]; !known {
+		rp := tf.Position(id.Pos())
+		rf := baseOf(rp.Filename)
+		fg, known := fileGroup[rf]
+		if !known || fg == di.group {
 			continue
 		}
-		ld.Refs = append(ld.Refs, Ref{FromGroup: fg, ToGroup: tg, File: rf, Line: rp.Line,
-			Symbol: sym, DeclFile: df, DeclLine: dp.Line, Class: class,
-			Call: callees[id.Pos()] && class != ClassType, col: rp.Column})
+		ld.Refs = append(ld.Refs, Ref{FromGroup: fg, ToGroup: di.group, File: rf, Line: rp.Line,
+			Symbol: di.sym, DeclFile: di.file, DeclLine: di.line, Class: di.class,
+			Call: callees[id.Pos()] && di.class != ClassType, col: rp.Column})
 	}
 	sort.Slice(ld.Refs, func(i, j int) bool {
 		a, b := ld.Refs[i], ld.Refs[j]

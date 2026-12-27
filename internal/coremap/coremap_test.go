@@ -49,6 +49,9 @@ func TestParseGroups(t *testing.T) {
 		if got := g.Of(file); got != want {
 			t.Errorf("Of(%s) = %s, want %s", file, got, want)
 		}
+		if got, wantListed := g.Listed(file), len(g.Matches(file)) > 0; got != wantListed {
+			t.Errorf("Listed(%s) = %v, want %v (Matches=%v)", file, got, wantListed, g.Matches(file))
+		}
 	}
 	for _, bad := range []string{"no colon", "a: x\na: y", "a b: x", "a: [", ": x", "a:"} {
 		if _, err := ParseGroups(strings.NewReader(bad)); err == nil {

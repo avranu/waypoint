@@ -2,7 +2,11 @@
 set -eu
 out=${1:?usage: build-all.sh OUTDIR [VERSION]}
 version=${2:-dev}
-jobs=${BUILD_JOBS:-3}
+# Default to 1 concurrent target: cmd/wp imports internal/core (~300k+ lines),
+# whose single compile peaks at >4 GiB RSS and already saturates CI's 3-core
+# containers via Go's internal parallelism. Running 3 different GOOS/GOARCH
+# compiles at once OOM-killed release jobs (WP-2937); set BUILD_JOBS=N to raise.
+jobs=${BUILD_JOBS:-1}
 rm -rf "$out"
 mkdir -p "$out"
 

@@ -710,3 +710,148 @@ func TestRepoCIImageBuildReadsToolchain(t *testing.T) {
 		})
 	}
 }
+
+// TestRepoCrossBuildsDefaultSequential guards cmd/wp/build-all.sh and
+// Makefile's cross-check target against running multiple GOOS/GOARCH compiles
+// of cmd/wp concurrently by default: cmd/wp imports internal/core (~300k+ lines,
+// >4 GiB RSS per compile), so parallel cross-compiles OOM-killed CI release
+// jobs (WP-2937).
+func TestRepoCrossBuildsDefaultSequential(t *testing.T) {
+	tmp := t.TempDir()
+	stubGo := filepath.Join(tmp, "go")
+	script := `#!/bin/sh
+set -eu
+if [ "${1:-}" = "build" ]; then
+  active="${WP_BUILD_ACTIVE:?}"
+  conc="${WP_BUILD_CONC:?}"
+  out=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+  done
+  marker="$active/$$"
+  : > "$marker"
+  sleep 0.15
+  n=$(ls -1 "$active" | wc -l)
+  echo "$n" >> "$conc"
+  sleep 0.15
+  rm -f "$marker"
+  if [ -n "$out" ] && [ "$out" != "/dev/null" ]; then
+    printf 'stub\n' > "$out"
+  fi
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(stubGo, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	withoutEnv := func(env []string, key string) []string {
+		prefix := key + "="
+		out := make([]string, 0, len(env))
+		for _, kv := range env {
+			if !strings.HasPrefix(kv, prefix) {
+				out = append(out, kv)
+			}
+		}
+		return out
+	}
+	maxConc := func(t *testing.T, concFile string) int {
+		t.Helper()
+		raw, err := os.ReadFile(concFile)
+		if err != nil {
+			t.Fatalf("read concurrency log: %v", err)
+		}
+		mx := 0
+		for _, line := range strings.Fields(string(raw)) {
+			n, err := strconv.Atoi(line)
+			if err != nil {
+				t.Fatalf("parse concurrency %q: %v", line, err)
+			}
+			if n > mx {
+				mx = n
+			}
+		}
+		return mx
+	}
+
+	t.Run("build-all.sh defaults to sequential", func(t *testing.T) {
+		active := filepath.Join(tmp, "active-seq")
+		if err := os.MkdirAll(active, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		conc := filepath.Join(tmp, "conc-seq.log")
+		outDir := filepath.Join(tmp, "cli-seq")
+		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
+		cmd.Dir = "../.."
+		env := withoutEnv(os.Environ(), "BUILD_JOBS")
+		cmd.Env = append(env,
+			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"WP_TARGETS=linux/amd64 darwin/arm64 windows/amd64",
+			"WP_BUILD_ACTIVE="+active,
+			"WP_BUILD_CONC="+conc,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build-all.sh failed: %v\n%s", err, out)
+		}
+		if got := maxConc(t, conc); got != 1 {
+			t.Fatalf("default build-all.sh ran %d concurrent go builds, want 1", got)
+		}
+		for _, want := range []string{"wp-linux-amd64", "wp-darwin-arm64", "wp-windows-amd64.exe", "waypoint-sandboxd-linux-amd64", "waypoint-sandboxd-linux-arm64", "SHA256SUMS"} {
+			if _, err := os.Stat(filepath.Join(outDir, want)); err != nil {
+				t.Errorf("missing output %s: %v", want, err)
+			}
+		}
+	})
+
+	t.Run("build-all.sh honors BUILD_JOBS override", func(t *testing.T) {
+		active := filepath.Join(tmp, "active-par")
+		if err := os.MkdirAll(active, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		conc := filepath.Join(tmp, "conc-par.log")
+		outDir := filepath.Join(tmp, "cli-par")
+		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
+		cmd.Dir = "../.."
+		env := withoutEnv(os.Environ(), "BUILD_JOBS")
+		cmd.Env = append(env,
+			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"WP_TARGETS=linux/amd64 darwin/arm64",
+			"BUILD_JOBS=2",
+			"WP_BUILD_ACTIVE="+active,
+			"WP_BUILD_CONC="+conc,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build-all.sh with BUILD_JOBS=2 failed: %v\n%s", err, out)
+		}
+		if got := maxConc(t, conc); got < 2 {
+			t.Fatalf("BUILD_JOBS=2 peak concurrency = %d, want >= 2", got)
+		}
+	})
+
+	t.Run("make cross-check runs sequentially", func(t *testing.T) {
+		if _, err := exec.LookPath("make"); err != nil {
+			t.Skip("make not installed")
+		}
+		active := filepath.Join(tmp, "active-cross")
+		if err := os.MkdirAll(active, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		conc := filepath.Join(tmp, "conc-cross.log")
+		cmd := exec.Command("make", "--no-print-directory", "cross-check")
+		cmd.Dir = "../.."
+		cmd.Env = append(os.Environ(),
+			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"WP_BUILD_ACTIVE="+active,
+			"WP_BUILD_CONC="+conc,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("make cross-check failed: %v\n%s", err, out)
+		}
+		if got := maxConc(t, conc); got != 1 {
+			t.Fatalf("make cross-check ran %d concurrent go builds, want 1", got)
+		}
+	})
+}

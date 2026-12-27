@@ -84,8 +84,12 @@ func (g *Groups) Domain(file string) string {
 	if d, ok := g.exact[file]; ok {
 		return d
 	}
-	if m := g.Matches(file); len(m) > 0 {
-		return m[0]
+	for _, d := range g.Order {
+		for _, gl := range g.globs[d] {
+			if ok, _ := path.Match(gl, file); ok {
+				return d
+			}
+		}
 	}
 	stem := strings.TrimSuffix(file, ".go")
 	if i := strings.IndexByte(stem, '_'); i >= 0 {
@@ -103,7 +107,19 @@ func (g *Groups) Placed(domain string) bool {
 // Listed reports whether a line of the grouping file names the file or has a
 // glob matching it, that is, whether the file is placed by a line rather than
 // by the stem rule.
-func (g *Groups) Listed(file string) bool { return len(g.Matches(file)) > 0 }
+func (g *Groups) Listed(file string) bool {
+	if _, ok := g.exact[file]; ok {
+		return true
+	}
+	for _, d := range g.Order {
+		for _, gl := range g.globs[d] {
+			if ok, _ := path.Match(gl, file); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // Matches lists the domains with a glob or name matching the file.
 func (g *Groups) Matches(file string) []string {
