@@ -6131,6 +6131,48 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		}
 	})
 
+	t.Run("personal_token_failing_caller_cannot_reset_failed_stage", func(t *testing.T) {
+		// 6948.1: anti-self-reset applies to personal-token callers
+		// (!actor.IsAgent()) that act from the failing session or name the
+		// failing agent, after its claim has lapsed.
+		a, iss, actor1, _, actor2, _ := setupFailedInProgress(t)
+		e := a.env
+		e.setClock(e.clockNow().Add(ClaimLease + time.Minute))
+		if err := e.s.expireRuns(e.ctx); err != nil {
+			t.Fatalf("expireRuns: %v", err)
+		}
+
+		for _, c := range []struct {
+			name  string
+			actor *Actor
+			agent string
+		}{
+			{"failing session", &Actor{User: e.admin.User, Session: actor1.Session}, actor1.Agent},
+			{"failing session under another agent name", &Actor{User: e.admin.User, Session: actor1.Session}, actor2.Agent},
+			{"sessionless, failing agent", &Actor{User: e.admin.User}, actor1.Agent},
+		} {
+			if _, err := e.s.AgentTake(e.ctx, c.actor, iss.Key, c.agent); err == nil || !strings.Contains(err.Error(), "cannot be automatically recovered") {
+				t.Fatalf("%s: AgentTake = %v, want refusal", c.name, err)
+			}
+			if _, err := e.s.AgentResume(e.ctx, c.actor, iss.Key, c.agent); err == nil || !strings.Contains(err.Error(), "cannot be automatically recovered") {
+				t.Fatalf("%s: AgentResume = %v, want refusal", c.name, err)
+			}
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if len(runs) == 0 || runs[0].State != StructuredStageFailed {
+			t.Fatalf("expected the failed batch to stay, got %+v", runs)
+		}
+
+		// A replacement on a personal token still recovers.
+		if _, err := e.s.AgentTake(e.ctx, &Actor{User: e.admin.User, Session: actor2.Session}, iss.Key, actor2.Agent); err != nil {
+			t.Fatalf("replacement AgentTake: %v", err)
+		}
+		runs, _ = e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if len(runs) == 0 || runs[0].State != StructuredStageWorking {
+			t.Fatalf("expected a fresh workflow for the replacement, got %+v", runs)
+		}
+	})
+
 	t.Run("non_reviewed_stage_finish_touches_session_before_advance_and_handoff", func(t *testing.T) {
 		// 6711.2: FinishStructuredStage on a non-reviewed stage must touch actor.Session
 		// before advanceAfterStagePassed so stageBoundSessionLive and deliverStageHandoff

@@ -2715,8 +2715,10 @@ func (s *Service) hasLiveOpenRunOnIssueTx(ctx context.Context, q queryer, iss *I
 // actorFailedStageTx reports whether actor is the session (or a sessionless
 // caller of the same agent) that failed this stage, blocking self-reset via
 // AgentTake/AgentResume even after session_id has been unbound (WP-2679).
+// A personal token isn't IsAgent, so a session or a claimed agent name
+// makes its caller an agent here too.
 func (s *Service) actorFailedStageTx(ctx context.Context, q queryer, actor *Actor, claimingAgent string, iss *Issue, failed *StructuredStageRun) bool {
-	if actor == nil || !actor.IsAgent() {
+	if actor == nil || (!actor.IsAgent() && actor.Session == 0 && claimingAgent == "") {
 		return false
 	}
 	boundSess := int64(0)
