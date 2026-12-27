@@ -621,7 +621,10 @@ func (s *Service) Close() {
 }
 
 // Wait blocks until background deliveries finish.
-func (s *Service) Wait() { s.bg.Wait() }
+func (s *Service) Wait() {
+	s.bg.Wait()
+	s.shipWaits.waitLapsing()
+}
 
 // Ping checks the database can answer, for health checks.
 func (s *Service) Ping(ctx context.Context) error {

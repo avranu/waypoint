@@ -84,7 +84,24 @@ type shipWaits struct {
 	timers  map[uint64]*time.Timer
 	nextID  uint64
 	closed  bool
-	lapsing sync.WaitGroup
+	lapsing int
+	done    chan struct{}
+}
+
+// waitLapsing blocks until all currently running lapse callbacks finish.
+// Unlike sync.WaitGroup.Wait, it is safe to call concurrently while timer
+// callbacks may start new lapses (WP-2639).
+func (w *shipWaits) waitLapsing() {
+	for {
+		w.mu.Lock()
+		if w.lapsing == 0 {
+			w.mu.Unlock()
+			return
+		}
+		ch := w.done
+		w.mu.Unlock()
+		<-ch
+	}
 }
 
 // close stops pending lapse timers and waits for any in-flight lapse callback
@@ -97,7 +114,7 @@ func (w *shipWaits) close() {
 		delete(w.timers, id)
 	}
 	w.mu.Unlock()
-	w.lapsing.Wait()
+	w.waitLapsing()
 }
 
 type shipWaitEntry struct {
@@ -353,7 +370,8 @@ func (s *Service) openWaitKey(session int64, key shipWaitKey, pr int64) func(lin
 
 // runShipWaitLapsed runs the scheduled linger expiry under shipWaits.lapsing
 // rather than calling s.goBG (s.bg.Add) from a timer goroutine, so it never
-// races with Service.Wait() and drains cleanly on Service.Close() (WP-2639).
+// races with Service.Wait() and drains cleanly on Service.Wait() and
+// Service.Close() (WP-2639).
 func (s *Service) runShipWaitLapsed(session int64, timerID uint64) {
 	w := &s.shipWaits
 	w.mu.Lock()
@@ -362,9 +380,20 @@ func (s *Service) runShipWaitLapsed(session int64, timerID uint64) {
 		w.mu.Unlock()
 		return
 	}
-	w.lapsing.Add(1)
+	w.lapsing++
+	if w.done == nil {
+		w.done = make(chan struct{})
+	}
 	w.mu.Unlock()
-	defer w.lapsing.Done()
+	defer func() {
+		w.mu.Lock()
+		w.lapsing--
+		if w.lapsing == 0 && w.done != nil {
+			close(w.done)
+			w.done = nil
+		}
+		w.mu.Unlock()
+	}()
 	s.shipWaitLapsed(s.bgCtx, session)
 }
 

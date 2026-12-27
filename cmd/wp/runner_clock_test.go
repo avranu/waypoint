@@ -494,10 +494,26 @@ func TestJobClockSnapshotsProcSamplerAtStart(t *testing.T) {
 		}
 		return workdirProcSample{}, false
 	}
+	// Drain any buffered pre-swap signal, then require multiple fresh
+	// samplerA calls so at least one must have started strictly after the
+	// reassignment (proving the watcher neither stalled nor switched to B).
+	select {
+	case <-samplerACalled:
+	default:
+	}
+	for range 3 {
+		select {
+		case <-samplerBCalled:
+			t.Fatal("running jobClock switched to a later sampleWorkdirProcsFn")
+		case <-samplerACalled:
+		case <-time.After(time.Second):
+			t.Fatal("watcher did not sample again after the sampler reassignment")
+		}
+	}
 	select {
 	case <-samplerBCalled:
 		t.Fatal("running jobClock switched to a later sampleWorkdirProcsFn")
-	case <-time.After(30 * time.Millisecond):
+	default:
 	}
 	cancel()
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1364,6 +1365,77 @@ func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
 		a.s.shipWaits.mu.Unlock()
 		if remaining != 0 {
 			t.Fatalf("Close left %d pending shipWait timers", remaining)
+		}
+	})
+
+	t.Run("Wait blocks until in-progress lapse delivery finishes", func(t *testing.T) {
+		oldLinger, oldSlack := shipWaitLinger, shipWaitLapseSlack
+		shipWaitLinger = 10 * time.Millisecond
+		shipWaitLapseSlack = 10 * time.Millisecond
+		t.Cleanup(func() {
+			shipWaitLinger = oldLinger
+			shipWaitLapseSlack = oldSlack
+		})
+
+		a, held, round := shipNewsEnv(t)
+		key := a.queueNews(t, "audit:", round, "findings")
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		oldOnline := runnerOnline
+		var once sync.Once
+		runnerOnline = func(ctx context.Context, s *Service, user int64, machine string) bool {
+			once.Do(func() { close(entered) })
+			<-release
+			return true
+		}
+		t.Cleanup(func() {
+			// Ensure release is closed and lapse callbacks are drained before
+			// restoring runnerOnline so cleanup cannot hang or race.
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			a.s.Close()
+			runnerOnline = oldOnline
+		})
+
+		base := a.clockNow()
+		wallStart := time.Now()
+		a.s.SetClock(func() time.Time { return base.Add(time.Since(wallStart)) })
+
+		end := a.s.openShipWait(a.session, held.ID)
+		end()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("lapse delivery did not start")
+		}
+
+		waitDone := make(chan struct{})
+		go func() {
+			a.s.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+			t.Fatal("Service.Wait returned while shipWait lapse delivery was still in progress")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Service.Wait did not return after lapse delivery finished")
+		}
+		if st, _ := a.messageState(key); st != MessageSending {
+			t.Fatalf("queued news state immediately after Wait = %s, want %s", st, MessageSending)
 		}
 	})
 }
