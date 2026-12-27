@@ -1312,10 +1312,6 @@ func (s *Service) cursorSubstituteOK(ctx context.Context, a *CodeAudit, p cursor
 //     cold repeats, yield to a fresh-family non-ahead-of-pace local pool so
 //     follow-ups get multi-family diversity without burning Cursor quota.
 func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *stepRepo, m AgentModel, gatewayPassedOver bool, now time.Time) cursorYieldDecision {
-	// An audit sent back to Cursor because nothing else answered stays there.
-	if cursorRecalled(a) {
-		return cursorYieldDecision{}
-	}
 	p, ok := s.cursorYieldPolicyFor(ctx, a, repo, m, now)
 	if !ok {
 		return cursorYieldDecision{}
@@ -1387,10 +1383,15 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 
 	// Target C: no local fallback is ready right now, but gateway/audit failed
 	// with a transient busy error on an early retry round. On a cold repeat
-	// while Cursor is ahead of pace (or anytime Cursor is exhausted), defer to
-	// gateway retry rather than burning scarce Cursor quota on a brief rate limit.
+	// (or after yielded substitutes already failed/went untaken in this round)
+	// while Cursor is ahead of pace — or anytime Cursor is exhausted — defer
+	// to gateway retry rather than burning scarce Cursor quota on a brief rate
+	// limit.
 	hasBusyGateway := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
 		return x.Round == a.Retries && isGatewayAttempt(x) && (x.Outcome == "busy" || x.GatewayError == GatewayStalled)
+	})
+	yieldedThisRound := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+		return x.Round == a.Retries && x.Outcome == "skipped" && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
 	})
 	if p.cursorPace.Kind == PoolPaceExhausted {
 		hasEarlierGW := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
@@ -1404,7 +1405,7 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 			}
 		}
 	}
-	if p.cursorPace.Kind == PoolPaceAhead && p.grokSeen && !p.hasWarmCursor && hasBusyGateway && a.Retries < auditMaxRetries {
+	if p.cursorPace.Kind == PoolPaceAhead && (p.grokSeen || yieldedThisRound) && !p.hasWarmCursor && hasBusyGateway && a.Retries < auditMaxRetries {
 		return cursorYieldDecision{
 			kind:   cursorYieldEndChain,
 			reason: cursorYieldAttemptPrefix + p.whyLabel + "; retrying gateway/audit before spending Cursor quota",
@@ -1413,98 +1414,4 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 	}
 
 	return cursorYieldDecision{}
-}
-
-// cursorRecallAttemptPrefix marks the attempt that sends an audit back to the
-// Cursor slot it yielded, as no substitute answered (WP-2839).
-const cursorRecallAttemptPrefix = "cursor recalled: "
-
-func isCursorRecall(x AuditAttempt) bool {
-	return x.Outcome == "skipped" && strings.HasPrefix(x.Error, cursorRecallAttemptPrefix)
-}
-
-func cursorRecalled(a *CodeAudit) bool {
-	return a != nil && slices.ContainsFunc(a.Attempts, isCursorRecall)
-}
-
-// settledBeforeRecall reports whether name had its turn in this retry round
-// before the audit went back to Cursor, so the chain doesn't run it again on
-// its way past the recalled slot.
-func settledBeforeRecall(a *CodeAudit, name string) bool {
-	i := slices.IndexFunc(a.Attempts, isCursorRecall)
-	return i >= 0 && slices.ContainsFunc(a.Attempts[:i], func(x AuditAttempt) bool {
-		return x.Round == a.Retries && strings.EqualFold(x.Model, name) && x.Outcome != "" && x.Outcome != "skipped"
-	})
-}
-
-// passedBeforeRecall reports whether a's chain entry m is one the chain goes
-// past after returning to Cursor, having had its turn already.
-func passedBeforeRecall(a *CodeAudit, m AgentModel) bool {
-	return m.CLI != "cursor" && settledBeforeRecall(a, auditModelName(m))
-}
-
-// nextChainSlot is the first slot after a.Slot still to be asked, len(a.chain)
-// when a.Slot is the last: a substitute trailing a recalled Cursor slot is not
-// one.
-func nextChainSlot(a *CodeAudit) int {
-	i := a.Slot + 1
-	for i < len(a.chain) && passedBeforeRecall(a, a.chain[i]) {
-		i++
-	}
-	return i
-}
-
-// recallableCursorSlot is the index in a.chain of a Cursor model that yielded,
-// has not been asked since, and can run now; -1 when there is none. A yield
-// prefers another model, it doesn't drop Cursor: an audit goes back to this
-// slot rather than end without an answer, once. *repo is a's, read into it
-// when nil.
-func (s *Service) recallableCursorSlot(ctx context.Context, a *CodeAudit, repo **stepRepo, now time.Time) int {
-	if a == nil || cursorRecalled(a) {
-		return -1
-	}
-	idx := slices.IndexFunc(a.chain, func(m AgentModel) bool {
-		if !strings.EqualFold(m.CLI, "cursor") || auditModelFailedBefore(a, m) {
-			return false
-		}
-		return slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-			return strings.EqualFold(x.Model, auditModelName(m)) && x.Outcome == "skipped" && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
-		})
-	})
-	if idx < 0 || s.CursorQuotaPace(ctx, a.ownerID, now).Kind == PoolPaceExhausted {
-		return -1
-	}
-	if *repo == nil {
-		f, err := s.forgeByID(ctx, a.forgeID)
-		if err != nil {
-			s.log.WarnContext(ctx, "read an audit's forge to return it to Cursor", "audit", a.ID, "repo", a.Repo, "err", err)
-			return -1
-		}
-		*repo = &stepRepo{Forge: f, Repo: a.Repo}
-	}
-	if !s.slotModelRunnable(ctx, a, *repo, a.chain[idx], now) {
-		return -1
-	}
-	return idx
-}
-
-// noteCursorRecall records that a goes back to its yielded Cursor slot idx.
-func (s *Service) noteCursorRecall(ctx context.Context, a *CodeAudit, idx int) {
-	name := auditModelName(a.chain[idx])
-	a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped",
-		Error: cursorRecallAttemptPrefix + "no substitute answered; asking " + name + " after all", At: s.nowMS()})
-	s.log.InfoContext(ctx, "returning an audit to the Cursor slot it yielded", "audit", a.ID, "model", name)
-}
-
-// recallYieldedCursor queues a at the Cursor slot it yielded, if it has one to
-// go back to, in place of ending it.
-func (s *Service) recallYieldedCursor(ctx context.Context, a *CodeAudit) bool {
-	var repo *stepRepo
-	idx := s.recallableCursorSlot(ctx, a, &repo, s.now())
-	if idx < 0 {
-		return false
-	}
-	s.noteCursorRecall(ctx, a, idx)
-	s.requeueAudit(ctx, a, idx, a.Retries, nil)
-	return true
 }

@@ -1346,11 +1346,6 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			a.Slot++
 			continue
 		}
-		if passedBeforeRecall(a, m) {
-			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " already had its turn before the audit went back to Cursor", At: s.nowMS()})
-			a.Slot++
-			continue
-		}
 		if a.Purpose == "" && prAuditPeerKey(a.requestKey) != "" && (m.CLI != GatewayCLI || m.Model != gatewayAuditModel) {
 			if slotFam := modelFamilyOf(auditModelName(m)); slotFam != "" {
 				peer := s.prAuditPeerState(ctx, a)
@@ -1539,7 +1534,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				spent = false
 			}
 			if spent {
-				if nextChainSlot(a) < len(a.chain) && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
+				if a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now) {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: name + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
 					a.Slot++
 					continue
@@ -1579,7 +1574,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// unconditionally so endAuditChain re-schedules the gateway chain
 			// instead of burning held local quota (WP-2617).
 			isAppendedFallback := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == name })
-			if poolHold != nil && (isAppendedFallback || (nextChainSlot(a) < len(a.chain) && s.hasRunnableOtherSlot(ctx, a, repo, m, now))) {
+			if poolHold != nil && (isAppendedFallback || (a.Slot < len(a.chain)-1 && s.hasRunnableOtherSlot(ctx, a, repo, m, now))) {
 				s.log.InfoContext(ctx, "skipping audit slot: quota held", "audit", a.ID, "model", name, "pool", pool, "kind", poolHold.Kind, "appended_fallback", isAppendedFallback)
 				a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: poolLabel + " quota held (" + excerpt(poolHold.Reason, 200) + "); skipping to the next model", Outage: true, At: s.nowMS()})
 				a.Slot++
@@ -1588,18 +1583,20 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// Yield ahead-of-pace or cold-repeat direct-Cursor slots to an
 			// eligible healthy local fallback (or gateway retry) instead of
 			// burning finite Cursor quota when gateway/audit fails (WP-2839).
+			// Promoted/inserted substitutes are placed ahead of Cursor so the
+			// chain remains strictly linear and forward-only.
 			if m.CLI == "cursor" {
 				yield := s.cursorYieldAction(ctx, a, repo, m, gatewayPassedOver, now)
 				switch yield.kind {
 				case cursorYieldNextSlot:
 					s.log.InfoContext(ctx, "yielding Cursor audit slot", "audit", a.ID, "model", name, "reason", yield.reason, "next_slot", yield.targetSlot)
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: yield.reason, Outage: yield.outage, At: s.nowMS()})
-					a.Slot = yield.targetSlot
-					continue
+					s.promoteChainSlot(ctx, a, yield.targetSlot)
+					return
 				case cursorYieldLocal:
 					s.log.InfoContext(ctx, "yielding Cursor audit slot", "audit", a.ID, "model", name, "reason", yield.reason, "fallback", auditModelName(yield.fallback))
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: yield.reason, Outage: yield.outage, At: s.nowMS()})
-					s.appendLocalAuditFallback(ctx, a, yield.fallback, yield.waiver)
+					s.insertLocalAuditFallback(ctx, a, yield.fallback, yield.waiver)
 					return
 				case cursorYieldEndChain:
 					s.log.InfoContext(ctx, "yielding Cursor audit slot", "audit", a.ID, "model", name, "reason", yield.reason)
@@ -1613,7 +1610,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			}
 		}
 		raw, _ := json.Marshal(in)
-		if m.CLI != GatewayCLI && nextChainSlot(a) < len(a.chain) && !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
+		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 && !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
 			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "unavailable", Error: "no runner with " + m.CLI + " is online", Outage: true, At: s.nowMS()})
 			a.Slot++
 			continue
@@ -1683,7 +1680,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		s.endAuditChain(ctx, a, last)
 		return
 	}
-	if s.tryPanelSynthesizerFallback(ctx, a, repo) || s.recallYieldedCursor(ctx, a) {
+	if s.tryPanelSynthesizerFallback(ctx, a, repo) {
 		return
 	}
 	s.failAudit(ctx, a, "no model of the chain could be started: "+last)
@@ -2008,9 +2005,6 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 				}
 			}
 			if stops > auditMaxRetries {
-				if s.recallYieldedCursor(ctx, a) {
-					return
-				}
 				s.failAudit(ctx, a, fmt.Sprintf("The runner was stopped during it %d times.", stops))
 				return
 			}
@@ -2087,7 +2081,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	}
 	a.Attempts = append(a.Attempts, att)
-	next := nextChainSlot(a)
+	next := a.Slot + 1
 	rounds := a.Purpose == AuditReview || a.Purpose == AuditObjective || a.Purpose == AuditStageReview
 	if !rounds && att.Outcome == "error" && next < len(a.chain) {
 		var rerr error
@@ -2098,9 +2092,6 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	otherCLIIdx := -1
 	curPool := auditSpentPoolKey(m.CLI, m.Model)
 	for k := next; k < len(a.chain); k++ {
-		if passedBeforeRecall(a, a.chain[k]) {
-			continue
-		}
 		if a.chain[k].CLI == GatewayCLI || auditSpentPoolKey(a.chain[k].CLI, a.chain[k].Model) != curPool {
 			otherCLIIdx = k
 			break
@@ -2119,22 +2110,21 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	// (or the session's own review).
 	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && (gwErr != gatewayNoModelAtBar || noBar)) || j.State == "expired")
 	// If a Claude slot hit a usage limit (whether standalone, AllowClaudeSonnet
-	// without gateway, or appended after gateway/audit), or an Antigravity
-	// Sonnet fallback failed/was busy, let tryLocalAuditFallback advance to
-	// the next eligible fallback immediately, preserving any family waiver
-	// earned by this pass's gateway attempt (WP-2514).
+	// without gateway, or appended after gateway/audit), or an appended local
+	// fallback (Claude or Antigravity) failed/was busy/timed out/unavailable,
+	// let tryLocalAuditFallback advance to the next eligible fallback
+	// immediately, preserving any family waiver earned by this pass's gateway
+	// attempt (WP-2514, WP-2839).
 	hasGW := slices.ContainsFunc(a.chain, func(x AgentModel) bool { return x.CLI == GatewayCLI })
+	isAppendedLocal := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == auditModelName(m) })
 	isAssessorFallback := (isAntigravitySonnetModel(m) || m == antigravityAuditModel) && (hasGW || fellBack(a))
-	localFallbackNext := (m.CLI == claudeCLI && att.Outcome == "spent") ||
-		(isAssessorFallback && (att.Outcome == "spent" || att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "unavailable"))
+	localFallbackNext := (m.CLI == claudeCLI && (att.Outcome == "spent" || (isAppendedLocal && (att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "timeout" || att.Outcome == "unavailable")))) ||
+		(isAssessorFallback && (att.Outcome == "spent" || att.Outcome == "busy" || att.Outcome == "error" || att.Outcome == "timeout" || att.Outcome == "unavailable"))
 	demotedCursorAfterGW := demotedCursorAfterFailedGW(a)
-	// A recalled Cursor slot that fails may still have a local model to try:
-	// its yield held some back that may run now Cursor has had its turn.
-	recalledCursorFailed := m.CLI == "cursor" && cursorRecalled(a)
-	if (localFallbackNext || demotedCursorAfterGW || recalledCursorFailed) && waiver == "" {
+	if (localFallbackNext || demotedCursorAfterGW) && waiver == "" {
 		waiver = priorGatewayWaiver(a)
 	}
-	fallbackEligible := gatewayFault || localFallbackNext || demotedCursorAfterGW || recalledCursorFailed
+	fallbackEligible := gatewayFault || localFallbackNext || demotedCursorAfterGW
 	switch {
 	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
 		if fallbackEligible && s.tryLocalAuditFallback(ctx, a, nil, waiver) {
@@ -2637,10 +2627,22 @@ func demotedCursorAfterFailedGW(a *CodeAudit) bool {
 	if gwIdx < 0 || gwIdx >= len(a.chain)-1 {
 		return false
 	}
+	hasCursor := false
 	for _, trailing := range a.chain[gwIdx+1:] {
-		if !strings.EqualFold(trailing.CLI, "cursor") {
+		if strings.EqualFold(trailing.CLI, "cursor") {
+			hasCursor = true
+			continue
+		}
+		want := auditModelName(trailing)
+		isYieldSub := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+			return x.FellBackTo == want && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
+		})
+		if !isYieldSub {
 			return false
 		}
+	}
+	if !hasCursor {
+		return false
 	}
 	if !slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
 		return gatewayAttemptFallbackEligible(a, x)
@@ -2650,7 +2652,15 @@ func demotedCursorAfterFailedGW(a *CodeAudit) bool {
 	for _, trailing := range a.chain[gwIdx+1:] {
 		want := auditModelName(trailing)
 		tried := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-			return x.Round == a.Retries && strings.EqualFold(x.Model, want) && x.Outcome != "" && x.Outcome != "answered"
+			if x.Round != a.Retries || !strings.EqualFold(x.Model, want) || x.Outcome == "" || x.Outcome == "answered" {
+				return false
+			}
+			// A Cursor yield attempt defers Cursor ahead of a substitute rather
+			// than exhausting Cursor itself.
+			if strings.EqualFold(trailing.CLI, "cursor") && x.Outcome == "skipped" && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix) {
+				return false
+			}
+			return true
 		})
 		if !tried {
 			return false
@@ -2687,11 +2697,7 @@ func (s *Service) localAuditFallbackModelAllowedOpt(ctx context.Context, a *Code
 	} else {
 		endsAtGW := a.chain[n-1].CLI == GatewayCLI
 		endsAtDemotedCursorAfterGW := demotedCursorAfterFailedGW(a)
-		hasPriorGWOrYieldedCursor := slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == GatewayCLI }) ||
-			slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-				return x.Round == a.Retries && x.Outcome == "skipped" && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
-			})
-		endsAtLocalAfterGW := hasPriorGWOrYieldedCursor &&
+		endsAtLocalAfterGW := slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == GatewayCLI }) &&
 			(slices.Contains(localAuditFallbackCandidates, a.chain[n-1]) || isAntigravitySonnetModel(a.chain[n-1]))
 		appended := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == auditModelName(a.chain[n-1]) })
 		endsAtSpentClaude = cand.CLI == assessorCLI && len(a.Attempts) > 0 &&
@@ -2743,7 +2749,7 @@ func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo 
 	if len(a.Attempts) == 0 {
 		return false
 	}
-	cand, waiver, ok := s.pickLocalSubstitute(ctx, a, repo, waiver)
+	cand, ok := s.pickLocalAuditFallback(ctx, a, repo, waiver)
 	if !ok {
 		return false
 	}
@@ -2751,36 +2757,38 @@ func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo 
 	return true
 }
 
-// pickLocalSubstitute is the local model to take over a's failed or unclaimed
-// one, and the family waiver it runs under. While a yielded Cursor slot can
-// still be asked, a local model takes its place only on the terms the yield
-// itself would set; otherwise the audit goes back to Cursor (endAuditChain,
-// endAuditFailed, passQueuedAudit).
-func (s *Service) pickLocalSubstitute(ctx context.Context, a *CodeAudit, repo *stepRepo, waiver familyWaiver) (AgentModel, familyWaiver, bool) {
-	now := s.now()
-	idx := s.recallableCursorSlot(ctx, a, &repo, now)
-	if idx < 0 {
-		cand, ok := s.pickLocalAuditFallback(ctx, a, repo, waiver)
-		return cand, waiver, ok
-	}
-	p, yields := s.cursorYieldPolicyFor(ctx, a, repo, a.chain[idx], now)
-	if !p.waivesFamily() {
-		waiver = ""
-	}
-	cand, ok := s.pickLocalAuditFallbackRanked(ctx, a, repo, waiver, p.priorFamilies, false, func(x AgentModel) bool {
-		return yields && s.cursorSubstituteOK(ctx, a, p, x, now)
-	}, now)
-	return cand, waiver, ok
+// promoteChainSlot moves a.chain[targetSlot] (targetSlot > a.Slot) ahead of
+// a.Slot, shifting a.chain[a.Slot:targetSlot] right by one so execution stays
+// strictly linear and forward-only (WP-2839).
+func (s *Service) promoteChainSlot(ctx context.Context, a *CodeAudit, targetSlot int) {
+	chosen := a.chain[targetSlot]
+	copy(a.chain[a.Slot+1:targetSlot+1], a.chain[a.Slot:targetSlot])
+	a.chain[a.Slot] = chosen
+	a.Models = auditModelNames(a.chain)
+	s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
+}
+
+// insertLocalAuditFallback inserts cand ahead of a.chain[a.Slot] (shifting the
+// yielded Cursor slot right by one) so substitutes run before Cursor and Cursor
+// stays the trailing fallback in a strictly forward-only chain (WP-2839).
+func (s *Service) insertLocalAuditFallback(ctx context.Context, a *CodeAudit, cand AgentModel, waiver familyWaiver) {
+	s.recordLocalAuditFallbackNote(ctx, a, cand, waiver)
+	a.chain = slices.Insert(a.chain, a.Slot, cand)
+	a.Models = auditModelNames(a.chain)
+	s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
 }
 
 func (s *Service) appendLocalAuditFallback(ctx context.Context, a *CodeAudit, cand AgentModel, waiver familyWaiver) {
-	slot := s.noteLocalAuditFallback(ctx, a, cand, waiver)
+	s.recordLocalAuditFallbackNote(ctx, a, cand, waiver)
+	slot := len(a.chain)
+	a.chain = append(a.chain, cand)
+	a.Models = auditModelNames(a.chain)
 	s.requeueAudit(ctx, a, slot, a.Retries, nil)
 }
 
-// noteLocalAuditFallback adds cand to a's chain after its last attempt,
-// without queuing it, and returns its slot.
-func (s *Service) noteLocalAuditFallback(ctx context.Context, a *CodeAudit, cand AgentModel, waiver familyWaiver) int {
+// recordLocalAuditFallbackNote annotates a's last attempt with FellBackTo and
+// any family-waiver reason before adding cand to a.chain.
+func (s *Service) recordLocalAuditFallbackNote(ctx context.Context, a *CodeAudit, cand AgentModel, waiver familyWaiver) {
 	name := auditModelName(cand)
 	why := string(waiver)
 	if why == "" && footprintFamilyExempt(a) {
@@ -2799,11 +2807,30 @@ func (s *Service) noteLocalAuditFallback(ctx context.Context, a *CodeAudit, cand
 			last.Error = note
 		}
 	}
-	slot := len(a.chain)
-	a.chain = append(a.chain, cand)
-	a.Models = append(a.Models, name)
 	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name, "family_waiver", waivedFamily, "waiver_reason", why, "purpose", a.Purpose)
-	return slot
+}
+
+// stripCursorYieldFallbacks removes local substitutes inserted ahead of a
+// yielded Cursor slot before starting a fresh full-chain retry pass, so a new
+// round re-evaluates gateway/audit and current pool pace cleanly (WP-2839).
+func stripCursorYieldFallbacks(a *CodeAudit) {
+	if a == nil || len(a.chain) == 0 {
+		return
+	}
+	kept := make([]AgentModel, 0, len(a.chain))
+	for _, m := range a.chain {
+		name := auditModelName(m)
+		isYieldSub := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+			return x.FellBackTo == name && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
+		})
+		if !isYieldSub {
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) > 0 && len(kept) != len(a.chain) {
+		a.chain = kept
+		a.Models = auditModelNames(a.chain)
+	}
 }
 
 // fellBack says whether any entry of a's chain is a local fallback Waypoint
@@ -2812,12 +2839,32 @@ func fellBack(a *CodeAudit) bool {
 	return slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo != "" })
 }
 
-// askedModels is a's chain as it was asked for: without any trailing local
-// fallback(s) Waypoint added.
+// askedModels is a's chain as it was asked for: without any local fallback(s)
+// Waypoint added (either appended at the tail or inserted ahead of a yielded
+// Cursor slot).
 func askedModels(a *CodeAudit) []string {
-	out := a.Models
-	for len(out) > 0 && slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == out[len(out)-1] }) {
-		out = out[:len(out)-1]
+	counts := make(map[string]int)
+	for _, x := range a.Attempts {
+		if x.FellBackTo != "" {
+			counts[x.FellBackTo]++
+		}
+	}
+	if len(counts) == 0 {
+		return a.Models
+	}
+	keep := make([]bool, len(a.Models))
+	for i := len(a.Models) - 1; i >= 0; i-- {
+		if counts[a.Models[i]] > 0 {
+			counts[a.Models[i]]--
+			continue
+		}
+		keep[i] = true
+	}
+	out := make([]string, 0, len(a.Models))
+	for i, m := range a.Models {
+		if keep[i] {
+			out = append(out, m)
+		}
 	}
 	return out
 }
@@ -2853,13 +2900,6 @@ func unreadableTries(a *CodeAudit) int {
 	return n
 }
 
-// busyThisRound reports whether a model was busy in a's current pass.
-func busyThisRound(a *CodeAudit) bool {
-	return slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-		return x.Round == a.Retries && !refusedEscalation(x) && (x.Outcome == "busy" || x.GatewayError == GatewayStalled)
-	})
-}
-
 // endAuditChain decides what follows the chain's last model failing, last
 // being why it did: the whole chain again later when a model was busy, or
 // the audit's end.
@@ -2867,20 +2907,18 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
 		return
 	}
-	busy := busyThisRound(a)
-	var spent, unreadable bool
+	var busy, spent, unreadable bool
 	for _, x := range a.Attempts {
 		if x.Round != a.Retries || refusedEscalation(x) {
 			continue
 		}
+		busy = busy || x.Outcome == "busy" || x.GatewayError == GatewayStalled
 		spent = spent || x.Outcome == "spent"
 		unreadable = unreadable || x.Outcome == "unreadable"
 	}
-	if (!busy || a.Retries >= auditMaxRetries) && s.recallYieldedCursor(ctx, a) {
-		return
-	}
 	switch {
 	case busy && a.Retries < auditMaxRetries:
+		stripCursorYieldFallbacks(a)
 		at := s.now().Add(auditRetryStep * time.Duration(a.Retries+1))
 		s.requeueAudit(ctx, a, 0, a.Retries+1, &at)
 	case spent:
@@ -2905,7 +2943,7 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 // would hold it twice as long.
 // A pass that hit a usage limit is not run again either.
 func (s *Service) endAuditFailed(ctx context.Context, a *CodeAudit, why string) {
-	if s.tryPanelSynthesizerFallback(ctx, a, nil) || s.recallYieldedCursor(ctx, a) {
+	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
 		return
 	}
 	own, err := s.isPRAudit(ctx, a)
@@ -2919,6 +2957,7 @@ func (s *Service) endAuditFailed(ctx context.Context, a *CodeAudit, why string) 
 		return
 	}
 	if rerun {
+		stripCursorYieldFallbacks(a)
 		a.Attempts[len(a.Attempts)-1].Rerun = true
 		at := s.now().Add(auditRetryStep)
 		s.requeueAudit(ctx, a, 0, a.Retries+1, &at)
@@ -3302,13 +3341,11 @@ func (s *Service) unpinQueuedAuditJob(ctx context.Context, auditID, jobID, targe
 // passQueuedAudit moves an audit on to its chain's next model when no runner
 // took the job of its current one in auditRunnerWait, for want of a runner or
 // because Claude quota held it. The chain's last model
-// keeps waiting, as does the gateway's job, which a runner only relays. While
-// a yielded Cursor slot can still be asked, the last model gives way to
-// another local model, else to a busy model's retry, else to Cursor.
+// keeps waiting, as does the gateway's job, which a runner only relays.
 func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 	unlock := s.auditLocks.lock(id)
 	a, err := s.auditRow(ctx, id)
-	if err != nil || a.Status != AuditRunning || a.JobID == nil || *a.JobID != jobID || a.Slot >= len(a.chain) || a.chain[a.Slot].CLI == GatewayCLI {
+	if err != nil || a.Status != AuditRunning || a.JobID == nil || *a.JobID != jobID || a.Slot >= len(a.chain)-1 || a.chain[a.Slot].CLI == GatewayCLI {
 		unlock()
 		return
 	}
@@ -3317,24 +3354,6 @@ func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 		why = "Claude quota held it back (" + excerpt(hold.Reason, 200) + ")"
 	}
 	a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Job: jobID, Round: a.Retries, Outcome: "unavailable", Error: why, Outage: true, At: s.nowMS()})
-	next, retries := nextChainSlot(a), a.Retries
-	if next == len(a.chain) {
-		var repo *stepRepo
-		idx := s.recallableCursorSlot(ctx, a, &repo, s.now())
-		if idx < 0 {
-			unlock()
-			return
-		}
-		if cand, waiver, ok := s.pickLocalSubstitute(ctx, a, repo, priorGatewayWaiver(a)); ok {
-			next = s.noteLocalAuditFallback(ctx, a, cand, waiver)
-		} else if busyThisRound(a) && retries < auditMaxRetries {
-			// Run again at once: auditRunnerWait has passed since.
-			next, retries = 0, retries+1
-		} else {
-			s.noteCursorRecall(ctx, a, idx)
-			next = idx
-		}
-	}
 	var taken bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		var state string
@@ -3348,7 +3367,7 @@ func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 		if err := t.finishRunnerJob(ctx, jobID, "cancelled", nil, nil, "The audit went on to its next model."); err != nil {
 			return err
 		}
-		return s.requeueAuditTx(ctx, t, a, next, retries, nil)
+		return s.requeueAuditTx(ctx, t, a, a.Slot+1, a.Retries, nil)
 	})
 	unlock()
 	switch {
@@ -5462,9 +5481,6 @@ func (s *Service) slotModelRunnable(ctx context.Context, a *CodeAudit, repo *ste
 func (s *Service) hasRunnableOtherSlot(ctx context.Context, a *CodeAudit, repo *stepRepo, cur AgentModel, now time.Time) bool {
 	curPool := auditSpentPoolKey(cur.CLI, cur.Model)
 	for _, x := range a.chain[a.Slot+1:] {
-		if passedBeforeRecall(a, x) {
-			continue
-		}
 		if x.CLI != GatewayCLI && auditSpentPoolKey(x.CLI, x.Model) == curPool {
 			continue
 		}
