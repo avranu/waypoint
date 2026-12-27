@@ -66,6 +66,7 @@ type PullRequest struct {
 	// person to approve it (WP-281); agents and bots leave it alone.
 	Outside        bool `json:"outside,omitempty"`
 	forgeAuthor    string
+	rereadComments bool
 	labelOff       bool
 	armedNote      string
 	armedBy        *int64
@@ -159,14 +160,14 @@ const prCols = `id, forge_id, repo, number, title, author, url, base_ref, head_r
 	mergeable, gate_state, gate_note, gate_sha, gate_open, ci_state, ci_sha, ci_announced_sha, armed_at, armed_by, armed_agent, armed_style, armed_label, armed_note,
 	head_repo, head_at, arm_declined, mergeable_read_at, mergeable_since, merge_retry_n, merge_retry_sha,
 	wip_auto, ready_at, ready_sha, ready_status_id, ready_checks, queued_at, outside, forge_author, merge_sha, ready_skipped, carried_sha, carried_from_sha, carried_at,
-	superseded_at, superseded_by, superseded_note, session_id`
+	superseded_at, superseded_by, superseded_note, session_id, reread_comments`
 
 func scanPR(sc interface{ Scan(...any) error }) (*PullRequest, error) {
 	var p PullRequest
 	var labels string
 	var up int64
 	var opened, merged, closed, adds, dels, files, commits, mergeable, armedAt, armedBy, headAt, readAt, since, carriedAt, supersededAt, sessionID sql.NullInt64
-	var armedLabel, wipAuto int
+	var armedLabel, wipAuto, rereadComments int
 	var readyAt, queuedAt sql.NullInt64
 	var readyChecks, readySkipped, supersededBy string
 	if err := sc.Scan(&p.ID, &p.ForgeID, &p.Repo, &p.Number, &p.Title, &p.Author, &p.URL, &p.BaseRef, &p.HeadRef,
@@ -176,10 +177,11 @@ func scanPR(sc interface{ Scan(...any) error }) (*PullRequest, error) {
 		&armedAt, &armedBy, &p.ArmedAgent, &p.ArmedStyle, &armedLabel, &p.armedNote,
 		&p.headRepo, &headAt, &p.armDeclined, &readAt, &since, &p.mergeRetryN, &p.mergeRetrySHA,
 		&wipAuto, &readyAt, &p.readySHA, &p.readyStatusID, &readyChecks, &queuedAt, &p.Outside, &p.forgeAuthor, &p.MergeSHA, &readySkipped, &p.carriedSHA, &p.carriedFromSHA, &carriedAt,
-		&supersededAt, &supersededBy, &p.SupersededNote, &sessionID); err != nil {
+		&supersededAt, &supersededBy, &p.SupersededNote, &sessionID, &rereadComments); err != nil {
 		return nil, err
 	}
 	p.sessionID = sessionID.Int64
+	p.rereadComments = rereadComments != 0
 	p.ArmedLabel, p.labelOff = armedLabel == 1, armedLabel == 2
 	p.WipAuto, p.ReadyAt, p.QueuedAt = wipAuto == 1, ptrTime(readyAt), ptrTime(queuedAt)
 	p.SupersededAt = ptrTime(supersededAt)
@@ -256,7 +258,7 @@ func (s *Service) botProjects(ctx context.Context, forgeID int64, repo string) (
 
 // mirrorAuthorRE: a mirror opens a Forgejo copy of a GitHub pull request
 // and names who opened the original in its first line.
-var mirrorAuthorRE = lazyre.New(`^_Opened on GitHub by \*\*([^*]+)\*\* as `)
+var mirrorAuthorRE = lazyre.New(`^_Opened on GitHub by \*\*([^*\n]+)\*\* as `)
 
 // effectiveAuthor is who wrote a pull request: for a mirror's copies of
 // GitHub pull requests, the GitHub author.
@@ -382,7 +384,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 		lb, _ := json.Marshal(labels)
 		author := effectiveAuthor(fp.Author, fp.Body)
-		if fp.Author == "" || voice.outside(ctx, t, fp.Author) {
+		if fp.Author == "" || (!isMirrorAccount(f, fp.Author) && voice.outside(ctx, t, fp.Author)) {
 			author = fp.Author
 		}
 		now := s.nowMS()
