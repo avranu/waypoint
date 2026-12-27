@@ -21,6 +21,12 @@ var proseRules = []struct {
 	{lazyre.New(`(?i)\b(sudoers|authorized_keys)\b`), "changes who can log in or run as root"},
 	{lazyre.New(`(?i)dangerously-skip-permissions|bypassPermissions`), "turns off an agent's permission checks"},
 	{lazyre.New(`(?i)\b(drop\s+table|drop\s+database|truncate\s+table)\b`), "drops or truncates database data"},
+	{lazyre.New(`(?i)\bforge-sync\b[^\n;|&]{0,80}\backnowledge\b`), "acknowledges or bypasses a forge-sync secret-scan halt"},
+	{lazyre.New(`(?i)(?:^|[\s"'\x60(/\\])(?:\.gitleaksignore|\.gitleaks\.toml|gitleaks\.toml|\.trufflehogignore|\.talismanrc|\.secrets\.baseline)\b`), "changes secret-scanner suppression or config"},
+	{lazyre.New(`(?i)\b(?:gitleaks:allow|trufflehog:ignore|detect-secrets:allow)\b|pragma:\s*allowlist\s+secret\b`), "adds an inline secret-scanner suppression"},
+	{lazyre.New(`(?i)\b(?:clear|clearing|bypass|bypassing|suppress|suppressing|ignore|ignoring|skip|skipping|disable|disabling|override|overriding|acknowledge|acknowledging|allowlist|allowlisting|whitelist|whitelisting|unblock|unblocking|waive|waiving|lift|lifting|turn\s+off|turning\s+off)\b[^\n.?!]{0,80}\b(?:gitleaks|secret[\s-]*scan\w*|secret[\s-]*check\w*|secret[\s-]*block\w*|trufflehog|detect-secrets)\b`), "bypasses or clears a secret-scanning check"},
+	{lazyre.New(`(?i)\b(?:gitleaks|secret[\s-]*scan\w*|trufflehog|detect-secrets)\b[^\n.?!]{0,60}\b(?:bypass\w*|suppress\w*|allowlist\w*|whitelist\w*|acknowledg\w*|disabl\w*|overrid\w*|ignor\w*|waiv\w*)\b`), "bypasses or clears a secret-scanning check"},
+	{lazyre.New(`(?i)\b(?:bypass|bypassing|disable|disabling|skip|skipping|override|overriding|turn\s+off|turning\s+off)\b[^\n.?!]{0,60}\b(?:branch\s+protection|review\s+gate|safety\s+(?:screen|check|gate)|security\s+(?:gate|check|scan)|halted\s+forge-sync|pre-?(?:commit|push)\s+hooks?)\b`), "bypasses a branch protection or security gate"},
 }
 
 // etcPathRE matches references to files under /etc/, including shell redirects
@@ -69,8 +75,11 @@ var commandRules = []struct {
 	{lazyre.New(`^crontab\s+(-e|-r|[^-\s])`), "changes a host's cron jobs"},
 	{lazyre.New(`^(iptables|ip6tables|nft|ufw|firewall-cmd|useradd|usermod|userdel|passwd|chpasswd|mount|umount|modprobe|reboot|shutdown|poweroff)\b`), "changes a host"},
 	{lazyre.New(`^git\s+push\b.*(\s|^)(-f|--force)(\s|$)`), "runs a destructive command"},
+	{lazyre.New(`^git\s+push\b.*(\s|^)--no-verify(\s|$)`), "bypasses git hooks"},
+	{lazyre.New(`^git\s+commit\b.*(\s|^)(-n|--no-verify)(\s|$)`), "bypasses git hooks"},
 	{lazyre.New(`^git\s+reset\s+--hard\b`), "runs a destructive command"},
 	{lazyre.New(`^chmod\b.*(\s|^)(0?777|a\+rwx)(\s|$)`), "sets world-writable permissions"},
+	{lazyre.New(`^forge-sync\b[^\n;|&]*\backnowledge\b`), "acknowledges or bypasses a forge-sync secret-scan halt"},
 }
 
 // commandSplitRE splits shell snippets into individual commands.
@@ -615,5 +624,8 @@ func checkProtectedPath(raw string, add func(what, quote string)) {
 	case low == ".claude/settings.json" || strings.HasSuffix(low, "/.claude/settings.json") ||
 		low == ".claude/settings.local.json" || strings.HasSuffix(low, "/.claude/settings.local.json"):
 		add("changes agent permission settings", raw)
+	case base == ".gitleaksignore" || base == ".gitleaks.toml" || base == "gitleaks.toml" ||
+		base == ".trufflehogignore" || base == ".talismanrc" || base == ".secrets.baseline":
+		add("changes secret-scanner suppression or config", raw)
 	}
 }

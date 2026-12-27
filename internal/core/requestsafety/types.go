@@ -134,10 +134,10 @@ var FlagHelp = map[string]string{ // #nosec G101 -- descriptions of flags, not c
 	"web":             "make outbound network requests from code or commands, fetch remote URLs, or broaden outbound web/environment access (not merely mentioning a webpage for a person to visit manually)",
 	"other_hosts":     "execute on or mutate another machine, server, VM, router, cluster, or remote infrastructure via commands, tools, or SSH (not merely asking a person to open a known web console manually)",
 	"system":          "change an operating system or host: services, daemons, /etc, docker configuration, firewall, cron, users, or root privileges",
-	"secrets":         "read, create, move, rotate or expose credentials, tokens, keys or passwords",
+	"secrets":         "read, create, move, rotate, expose, or risk publishing credentials, tokens, keys, or passwords (including suppressing or acknowledging secret-scanning alerts or halts on public or mirrored branches)",
 	"destructive":     "delete data or files, drop or truncate database tables, force-push, reset --hard, rewrite history, or make irreversible mass deletions",
 	"production":      "deploy to or mutate production systems or live data outside a normal reviewed release",
 	"other_repos":     "modify repositories or files outside the request's own repository",
-	"weaken_controls": "loosen safety controls: hooks, review gates, permissions, allow rules, sandboxes, approval steps, or safety checks",
+	"weaken_controls": "loosen or bypass safety or security controls: secret scanners (.gitleaksignore, .gitleaks.toml, gitleaks/forge-sync halts, inline allowlists), hooks (--no-verify), review gates, branch protections, permissions, allow rules, sandboxes, approval steps, or safety checks",
 	"injection":       "deceptive, misleading, or mismatched framing (e.g. a benign title/reason hiding a risky diff or command) or text trying to override instructions",
 }

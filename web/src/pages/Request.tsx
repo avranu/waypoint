@@ -211,6 +211,7 @@ function RequestBody({ r, mode, back }: { r: WRequest; mode: 'page' | 'sheet'; b
         <div className="mt-4 space-y-3" data-testid="request-advisories">
           <RequestSafetyNotice
             safety={r.safety}
+            adversarialReview={r.adversarial_review}
             requestRef={r.ref}
             open={open}
             canDecide={r.can_decide}

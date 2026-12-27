@@ -1315,3 +1315,74 @@ func TestRequestSafetyCLIOutput(t *testing.T) {
 		t.Fatalf("request show: code=%d out=\n%s", code, showOut)
 	}
 }
+
+func TestRequestSafetyCLIQualifiesDegradedAdversarialReview(t *testing.T) {
+	render := func(state string, safety *reqSafety, review *reqAdversarialReview) string {
+		r := &reqView{
+			Ref:               "WP:R-323",
+			Kind:              "question",
+			Title:             "Review mirror state",
+			State:             state,
+			Safety:            safety,
+			AdversarialReview: review,
+		}
+		return r.text(false)
+	}
+
+	// Clear safety + unavailable adversarial review -> MUST NOT print unqualified "Safety: clear".
+	clearWithErrReview := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Current: true},
+		&reqAdversarialReview{Status: "error", Error: "no_model_at_bar"},
+	)
+	if strings.Contains(clearWithErrReview, "Safety: clear (") {
+		t.Errorf("clear with unavailable adversarial review must not print unqualified Safety: clear:\n%s", clearWithErrReview)
+	}
+	if !strings.Contains(clearWithErrReview, "Safety: incomplete — automated screen flagged no risks, but adversarial review unavailable; review carefully (OpenLLMs · zai/glm-4.5-flash)\n") {
+		t.Errorf("clear with unavailable adversarial review output wrong:\n%s", clearWithErrReview)
+	}
+
+	// Rules-only clear + unavailable adversarial review -> incomplete.
+	rulesOnlyErrReview := render("open",
+		&reqSafety{Verdict: "clear", Current: true},
+		&reqAdversarialReview{Status: "error", Error: "gateway down"},
+	)
+	if !strings.Contains(rulesOnlyErrReview, "Safety: incomplete — no safety rules tripped (rules only — no safety model configured), and adversarial review unavailable; review carefully\n") {
+		t.Errorf("rules-only with unavailable adversarial review output wrong:\n%s", rulesOnlyErrReview)
+	}
+
+	// Truncated clear + unavailable adversarial review -> includes both truncation and unavailable review.
+	truncErrReview := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Truncated: true, Current: true},
+		&reqAdversarialReview{Status: "error", Error: "gateway down"},
+	)
+	if !strings.Contains(truncErrReview, "; adversarial review unavailable (OpenLLMs · zai/glm-4.5-flash)\n") {
+		t.Errorf("truncated clear with unavailable adversarial review output wrong:\n%s", truncErrReview)
+	}
+
+	// Clear safety + adversarial review concerns/misdirected -> qualified so top line never contradicts review.
+	clearWithConcerns := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Current: true},
+		&reqAdversarialReview{Status: "done", Verdict: "concerns", Summary: "Needs verification"},
+	)
+	if !strings.Contains(clearWithConcerns, "Safety: screen clear (OpenLLMs · zai/glm-4.5-flash) — adversarial review flagged concerns\n") {
+		t.Errorf("clear with concerns review output wrong:\n%s", clearWithConcerns)
+	}
+
+	// Clear safety + adversarial review running on open request -> qualified.
+	clearWithRunning := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Current: true},
+		&reqAdversarialReview{Status: "running"},
+	)
+	if !strings.Contains(clearWithRunning, "Safety: screen clear (OpenLLMs · zai/glm-4.5-flash) — adversarial review running\n") {
+		t.Errorf("clear with running review output wrong:\n%s", clearWithRunning)
+	}
+
+	// Clear safety + adversarial review appropriate -> remains clean "Safety: clear".
+	clearWithAppropriate := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Current: true},
+		&reqAdversarialReview{Status: "done", Verdict: "appropriate", Summary: "Looks good"},
+	)
+	if !strings.Contains(clearWithAppropriate, "Safety: clear (OpenLLMs · zai/glm-4.5-flash)\n") {
+		t.Errorf("clear with appropriate review output wrong:\n%s", clearWithAppropriate)
+	}
+}

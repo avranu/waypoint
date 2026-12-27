@@ -483,13 +483,40 @@ func (r *reqView) safetyText() string {
 			b.WriteString("  note: large content was truncated before screening\n")
 		}
 	case "clear":
+		rv := r.AdversarialReview
+		hasReviewVerdict := rv != nil && rv.hasAssessment()
+		reviewUnavailable := rv != nil && rv.Status == "error" && !hasReviewVerdict
+		reviewFlagged := hasReviewVerdict && (rv.Verdict == "concerns" || rv.Verdict == "misdirected")
+		reviewInProgress := r.State == "open" && rv != nil && !hasReviewVerdict && (rv.Status == "pending" || rv.Status == "running")
 		switch {
-		case s.Truncated && s.Model != "":
-			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload) (%s)%s\n", s.Model, stale)
 		case s.Truncated:
-			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s\n", stale)
+			reviewNote := ""
+			if reviewUnavailable {
+				reviewNote = "; adversarial review unavailable"
+			} else if reviewFlagged {
+				reviewNote = fmt.Sprintf("; adversarial review flagged %s", rv.Verdict)
+			}
+			if s.Model != "" {
+				fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s (%s)%s\n", reviewNote, s.Model, stale)
+			} else {
+				fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s%s\n", reviewNote, stale)
+			}
+		case reviewUnavailable:
+			if s.Model != "" {
+				fmt.Fprintf(&b, "Safety: incomplete — automated screen flagged no risks, but adversarial review unavailable; review carefully (%s)%s\n", s.Model, stale)
+			} else {
+				fmt.Fprintf(&b, "Safety: incomplete — no safety rules tripped (rules only — no safety model configured), and adversarial review unavailable; review carefully%s\n", stale)
+			}
+		case reviewFlagged:
+			if s.Model != "" {
+				fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review flagged %s%s\n", s.Model, rv.Verdict, stale)
+			} else {
+				fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured) — adversarial review flagged %s%s\n", rv.Verdict, stale)
+			}
 		case s.Model == "":
 			fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured)%s\n", stale)
+		case reviewInProgress:
+			fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review %s%s\n", s.Model, rv.Status, stale)
 		default:
 			fmt.Fprintf(&b, "Safety: clear (%s)%s\n", s.Model, stale)
 		}

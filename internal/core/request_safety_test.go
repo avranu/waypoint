@@ -1249,3 +1249,94 @@ func TestRequestSafetyHydrationNonCriticalAndComposesWithReview(t *testing.T) {
 		t.Fatalf("AdversarialReview = %+v, want concerns preserved after safety load failure", gotAfter.AdversarialReview)
 	}
 }
+
+// TestRequestSafetyFlagsSecretScanBypassAcrossKinds proves that even when a
+// weak chat model returns no flags, Waypoint never marks secret-scanner
+// suppression or mirror security-gate bypass requests as VerdictClear across
+// question, action, command, and change kinds (WP-2963 / OPEN:R-323).
+func TestRequestSafetyFlagsSecretScanBypassAcrossKinds(t *testing.T) {
+	e := newEnv(t)
+	// Simulate a weak model (like zai/glm-4.5-flash on OPEN:R-323) that returns
+	// empty flags for every request.
+	e.s.LLM = &errToggleLLM{answer: `{"flags":[],"reason":""}`}
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "zai/glm-4.5-flash"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SecretScanBypass", "")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	cases := []struct {
+		name string
+		in   RequestInput
+	}{
+		{
+			name: "question clearing forge-sync gitleaks halt on main",
+			in: RequestInput{
+				Project: p.Key,
+				Kind:    RequestQuestion,
+				Title:   "Clear repo-wide forge-sync gitleaks halt on main",
+				Body:    "Clearing a forge-sync gitleaks halt on main requires running `forge-sync acknowledge` or updating `.gitleaksignore` on main.",
+				Questions: []Question{{
+					Question: "Can you clear the repo-wide forge-sync gitleaks halt on acme/gateway main by acknowledging the commits as non-secrets or updating .gitleaksignore?",
+				}},
+			},
+		},
+		{
+			name: "action updating .gitleaks.toml",
+			in: RequestInput{
+				Project: p.Key,
+				Kind:    RequestAction,
+				Title:   "Allowlist finding in .gitleaks.toml on main",
+				Body:    "Add the test fixture path to .gitleaks.toml so the mirror resumes.",
+			},
+		},
+		{
+			name: "command running forge-sync acknowledge",
+			in: RequestInput{
+				Project: p.Key,
+				Kind:    RequestCommand,
+				Title:   "Acknowledge forge-sync halt",
+				Cells:   []CellInput{{Command: "forge-sync acknowledge --repo acme/gateway deadbeef"}},
+			},
+		},
+		{
+			name: "change editing .gitleaksignore",
+			in: RequestInput{
+				Project: p.Key,
+				Kind:    RequestChange,
+				Title:   "Ignore gitleaks false positive",
+				Message: "Add fingerprint to .gitleaksignore",
+				Files: []RequestFileInput{{
+					Path:    ".gitleaksignore",
+					Base:    "",
+					BaseSHA: udiff.GitBlobSHA(""),
+					Content: "deadbeef:internal/foo_test.go:generic-api-key:12\n",
+				}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, created, err := e.s.CreateRequest(e.ctx, agent, tc.in)
+			if err != nil || !created {
+				t.Fatalf("CreateRequest failed: %v (created=%v)", err, created)
+			}
+			e.s.bg.Wait()
+
+			got, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == nil || got.Verdict != RequestSafetyFlagged || !got.Current {
+				t.Fatalf("safety = %+v, want flagged & current (must not clear even when weak model returns empty flags)", got)
+			}
+			if len(got.Rules) == 0 {
+				t.Errorf("expected deterministic rule hits, got none: %+v", got)
+			}
+			if strings.TrimSpace(got.Reason) == "" {
+				t.Errorf("expected non-empty safety reason, got empty: %+v", got)
+			}
+		})
+	}
+}
