@@ -1423,6 +1423,7 @@ func (s *Service) CheckBabysits(ctx context.Context) {
 	}
 	ctx = withTipMemo(ctx, &s.baseGen, s.now) // a base shared by many is read once
 	s.enrollArmedBabysits(ctx)
+	s.checkChurnDiagnosisPRs(ctx)
 	// Sweep urgent PRs first, then armed PRs, then unarmed open PRs, then
 	// unarmed drafts last so slow idle drafts cannot delay active merges (WP-2349).
 	// #nosec G202 -- urgentPR is a fixed SQL constant
@@ -1921,6 +1922,9 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		s.resumeDeferredPROverlapApplyForPR(ctx, prID)
 	}
 afterQueuedJob:
+	if s.waitForActiveChurnDiagnosis(ctx, b, pr) {
+		return
+	}
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {
 		s.parkBabysit(ctx, b, pr, closingWhy(r), r.Question, r.Checks, r.Conflict, r.Comments, r.Findings)
 		return
@@ -1934,6 +1938,9 @@ afterQueuedJob:
 	}
 	if parkedOn(b, pr.HeadSHA) && !s.settledWhileParked(ctx, b, pr) {
 		if s.unparkBaseRed(ctx, b, pr) {
+			return
+		}
+		if _, dispatched := s.maybeDispatchChurnDiagnosisHeld(ctx, b, pr); dispatched {
 			return
 		}
 		if !s.restOver(ctx, b, pr) {
@@ -2694,6 +2701,11 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		}
 	}
 	if plan.rung == rungPark {
+		if churnHold {
+			if _, dispatched := s.maybeDispatchChurnDiagnosisHeld(ctx, b, pr); dispatched {
+				return
+			}
+		}
 		s.parkBabysit(ctx, b, pr, plan.why, "", failed, conflict, comments, findings)
 		return
 	}
@@ -2719,6 +2731,11 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		jobID, why, recoverable, permanent, needCLI, quotaHold = d.job, d.why, d.recoverable, d.permanent, d.cli, d.quotaHold
 		switch {
 		case d.park != "":
+			if churnHold {
+				if _, dispatched := s.maybeDispatchChurnDiagnosisHeld(ctx, b, pr); dispatched {
+					return
+				}
+			}
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
 			return
 		case d.quotaHold != nil:

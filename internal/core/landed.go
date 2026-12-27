@@ -18,6 +18,10 @@ const landedGrace = 5 * time.Minute
 // push to it.
 func (s *Service) onBaseMoved(ctx context.Context, f *Forge, repo, branch string) {
 	s.renumberBaseMoved(lineRef{forge: f.ID, repo: repo, base: branch})
+	bg := withoutLineLocks(context.WithoutCancel(ctx))
+	s.goBG(func() {
+		s.wakeRestingPRsForBase(bg, f.ID, repo, branch)
+	})
 	if f.token == "" {
 		return
 	}
@@ -29,7 +33,6 @@ func (s *Service) onBaseMoved(ctx context.Context, f *Forge, repo, branch string
 		f.ID, repo, branch).Scan(&n); err != nil || n == 0 {
 		return
 	}
-	bg := withoutLineLocks(context.WithoutCancel(ctx))
 	s.goBG(func() {
 		s.checkLanded(bg, f, repo, branch)
 		s.lineChanged(bg, lineRef{forge: f.ID, repo: repo, base: branch})

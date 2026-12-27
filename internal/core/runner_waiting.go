@@ -334,6 +334,8 @@ func jobNoun(kind, source string) string {
 	switch source {
 	case babysitSource:
 		return "babysit round"
+	case prChurnDiagnoseSource:
+		return "architectural churn diagnosis"
 	case autopilotSource:
 		return "autopilot step"
 	case autopilotReviewSource:

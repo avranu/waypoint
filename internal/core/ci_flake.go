@@ -206,6 +206,9 @@ func (s *Service) restFlakeRerun(ctx context.Context, b *Babysit, pr *PullReques
 	if len(failed) == 0 || s.headRunnerFaults(ctx, pr) != nil {
 		return false
 	}
+	if _, _, baseRed, _, err := s.effectiveBaseRed(ctx, pr, false); err == nil && allFailedBaseRed(failed, baseRed) {
+		return false
+	}
 	return s.rerunForFlake(ctx, b, pr, failed)
 }
 
