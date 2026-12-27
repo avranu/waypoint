@@ -134,10 +134,10 @@ func codingAgent(body, author string) string {
 
 // prEventRow is one thing that happened, before it's stored.
 type prEventRow struct {
-	kind, actor, sha, url, body, extID string
-	bot                                bool
-	own                                bool
-	at                                 int64
+	kind, actor, relayAuthor, relayedFrom, sha, url, body, extID string
+	bot                                                          bool
+	own                                                          bool
+	at                                                           int64
 }
 
 func msOr(t *time.Time, def int64) int64 {
@@ -188,20 +188,36 @@ func prHistory(old, cur *PullRequest, actor string, now int64) []prEventRow {
 	return out
 }
 
-// savePREvents stores history rows (a repeated delivery is ignored) and
-// records people's merges in the audit log. It reports which were new.
+// savePREvents stores history rows (a repeated delivery is ignored, except that
+// a redelivery carrying a relay_author backfills a prior unattributed mirror
+// row) and records people's merges in the audit log.
 func (s *Service) savePREvents(ctx context.Context, t *tx, pr *PullRequest, rows []prEventRow, projectID int64, audit bool) error {
 	for _, r := range rows {
-		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO pr_events(pr_id, kind, actor, bot, own, sha, url, body, ext_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			pr.ID, r.kind, r.actor, boolInt(r.bot), boolInt(r.own), r.sha, r.url, excerpt(strings.TrimSpace(r.body), 500), r.extID, r.at)
+		body := excerpt(strings.TrimSpace(r.body), 500)
+		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO pr_events(pr_id, kind, actor, relay_author, relayed_from, bot, own, sha, url, body, ext_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			pr.ID, r.kind, r.actor, r.relayAuthor, r.relayedFrom, boolInt(r.bot), boolInt(r.own), r.sha, r.url, body, r.extID, r.at)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 || !audit || r.bot || r.actor == "" {
+		if n, _ := res.RowsAffected(); n == 0 {
+			if r.extID != "" && r.relayAuthor != "" {
+				if _, err := t.ExecContext(ctx, `UPDATE pr_events
+					SET relay_author = ?, relayed_from = ?, bot = ?,
+					    body = CASE WHEN body = '' AND ? != '' THEN ? ELSE body END
+					WHERE pr_id = ? AND kind = ? AND ext_id = ?
+					  AND (relay_author = '' OR (lower(relay_author) = lower(?) AND lower(relayed_from) = lower(?) AND body = '' AND ? != ''))`,
+					r.relayAuthor, r.relayedFrom, boolInt(r.bot), body, body,
+					pr.ID, r.kind, r.extID, r.relayAuthor, r.relayedFrom, body); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if !audit || r.bot || r.actor == "" || r.relayedFrom == "mirror" {
 			continue
 		}
 		e := AuditEntry{Category: AuditApproval, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
-			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: cmp(r.url, pr.URL), Actor: r.actor, About: pr.Agent}
+			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: cmp(r.url, pr.URL), Actor: cmp(r.relayAuthor, r.actor), About: pr.Agent}
 		switch r.kind {
 		case "merged":
 			e.Action, e.Detail = "pr.merged", fmt.Sprintf("merged “%s” into %s", pr.Title, cmp(pr.BaseRef, "its base"))
@@ -283,6 +299,7 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	if !a.UpdatedAt.IsZero() && a.UpdatedAt.UnixMilli() <= at {
 		at = a.UpdatedAt.UnixMilli()
 	}
+	v := s.prVoice(ctx, f)
 	isAgent, err := s.isForgeAgentLoginErr(ctx, s.db.R, f, a.Author)
 	if err != nil {
 		// Store the review anyway so a person's changes_requested hold is
@@ -295,13 +312,42 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	}
 	bot := isBotLogin(a.Author) || ours.botText(a.Author, a.Body) || isAgent
 	row := prEventRow{kind: a.kind, actor: a.Author, bot: bot, own: s.ownPost(ctx, f, a, ours), sha: a.sha, url: a.URL, body: a.Body, extID: a.ID, at: at}
-	if s.prVoice(ctx, f).outside(ctx, s.db.R, a.Author) {
-		row.body = ""
-		if f.MirrorAccount != "" && strings.EqualFold(a.Author, f.MirrorAccount) {
-			if r, ok := parseRelay(a.Body); ok && isCodeRabbitBotLogin(r.author) {
+	if isMirrorAccount(f, a.Author) {
+		res := v.screenComment(ctx, s.db.R, a.Author, a.Body, true)
+		row.relayedFrom = res.SourceKind
+		if res.RelayValid {
+			row.relayAuthor = res.Author
+		}
+		switch {
+		case !res.RelayValid || res.TrustedBot:
+			bot = true
+		case res.Person:
+			bot = false
+		case isBotLogin(res.Author):
+			bot = true
+		default:
+			isRelayedAgent, rerr := s.relayedAgentAccountErr(ctx, s.db.R, f, res.SourceKind, res.Author)
+			if rerr != nil {
+				if readFault(rerr) {
+					s.log.WarnContext(ctx, "read whether relayed pull request reviewer is a forge agent account", "repo", repo, "number", a.number, "err", rerr)
+				}
+				isRelayedAgent = false
+			}
+			bot = isRelayedAgent
+		}
+		row.bot = bot
+		switch {
+		case res.Outside:
+			row.body = ""
+		case res.TrustedBot:
+			row.body = ""
+			if r, ok := parseRelay(a.Body); ok {
 				row.body = r.header
 			}
-		} else if a.kind == "commented" {
+		}
+	} else if v.outside(ctx, s.db.R, a.Author) {
+		row.body = ""
+		if a.kind == "commented" {
 			// Preserve only a canonical, sanitized superseded marker (never raw
 			// prose) when a trusted internal commenter not listed in
 			// forge_people (e.g., active project editor, PR's own internal
@@ -322,8 +368,12 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 		}
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: a.kind, Data: map[string]any{"pr_id": pr.ID}})
 		if a.kind != "commented" {
+			reviewer := cmp(row.relayAuthor, a.Author)
+			if isMirrorAccount(f, a.Author) {
+				reviewer = row.relayAuthor
+			}
 			t.emit(&Event{Kind: EvPRReview, ProjectID: projectID, New: a.kind, Data: prEventData(pr, map[string]any{
-				"pr": pr.ID, "sha": cmp(a.sha, pr.HeadSHA), "reviewer": a.Author, "verdict": a.kind, "bot": bot})})
+				"pr": pr.ID, "sha": cmp(a.sha, pr.HeadSHA), "reviewer": reviewer, "verdict": a.kind, "bot": bot})})
 		}
 		return nil
 	})
@@ -381,7 +431,9 @@ func (s *Service) learnPR(ctx context.Context, f *Forge, repo string, number int
 func (s *Service) RefreshPullRequests(ctx context.Context) {
 	lister, ok := s.Forges.(ForgePRLister)
 	if !ok {
-		jobSkip(ctx, "the forge client cannot list pull requests")
+		if !s.rereadPendingPRComments(ctx) {
+			jobSkip(ctx, "the forge client cannot list pull requests")
+		}
 		return
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo FROM project_repos ORDER BY forge_id, repo`)
@@ -450,6 +502,41 @@ func (s *Service) RefreshPullRequests(ctx context.Context) {
 			s.refreshPRMentions(ctx, f, x.repo, fp)
 		}
 	}
+	s.rereadPendingPRComments(ctx)
+}
+
+// rereadPendingPRComments retries authoritative forge review-comment reads for
+// open/draft PRs marked reread_comments=1 after mirror screening or allowlist
+// changes. It reports whether any pending PRs were found.
+func (s *Service) rereadPendingPRComments(ctx context.Context) bool {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prCols+` FROM pull_requests WHERE reread_comments = 1 AND state IN ('open', 'draft') ORDER BY id`)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "pull request refresh: list pending comment rereads", "err", err)
+		}
+		return false
+	}
+	var pending []*PullRequest
+	for rows.Next() {
+		pr, err := scanPR(rows)
+		if err != nil {
+			s.log.WarnContext(ctx, "pull request refresh: read pending comment reread", "err", err)
+			continue
+		}
+		pending = append(pending, pr)
+	}
+	if cerr := rows.Close(); cerr != nil && readFault(cerr) {
+		s.log.WarnContext(ctx, "pull request refresh: close pending comment rereads", "err", cerr)
+	}
+	for _, pr := range pending {
+		if ctx.Err() != nil {
+			return true
+		}
+		if _, err := s.syncReviewComments(ctx, pr); err != nil && readFault(err) {
+			s.log.WarnContext(ctx, "pull request refresh: reread review comments", "pr", pr.ID, "err", err)
+		}
+	}
+	return len(pending) > 0
 }
 
 // refreshPRMentions records a listed pull request's mentions, as its
