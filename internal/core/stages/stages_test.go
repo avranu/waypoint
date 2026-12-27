@@ -1470,4 +1470,81 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if lastAuthorSession(got5[0].Reflexion) != sessWaiting {
 		t.Fatalf("expected reviewing unbind to preserve author %d, got %+v", sessWaiting, got5[0].Reflexion)
 	}
+
+	// 7. FailStage on a non-reviewing stage (StateWorking / StateRevising) must never
+	// rebind a concurrently unbound row back to a caller's stale st.SessionID, nor
+	// clobber a concurrent rebind to another session (WP-2679).
+	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for non-reviewing failstage unbind test"); err != nil {
+		t.Fatalf("AbortStages 6: %v", err)
+	}
+	dec6, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision 6: %v", err)
+	}
+	runs6, _, err := st.InitStages(ctx, actor, projID, issueID, &dec6, "acme/app", DefaultConfig().Stages, "feat/u", "/tmp/wt-u", &sessIdle, 0)
+	if err != nil || len(runs6) < 1 {
+		t.Fatalf("InitStages 6: len=%d err=%v", len(runs6), err)
+	}
+	staleWorking := runs6[0]
+	if staleWorking.SessionID == nil || *staleWorking.SessionID != sessIdle {
+		t.Fatalf("expected initial working stage bound to %d, got %v", sessIdle, staleWorking.SessionID)
+	}
+	// Session ends concurrently after caller loaded staleWorking, unbinding session_id in DB.
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.UnbindSessionTx(ctx, tx, issueID, sessIdle)
+	}); err != nil {
+		t.Fatalf("concurrent UnbindSessionTx on working stage: %v", err)
+	}
+	if ok, err := st.FailStage(ctx, actor, staleWorking, "exceeded max rounds", 0, 0, StateWorking); err != nil || !ok {
+		t.Fatalf("FailStage working after concurrent unbind: ok=%v err=%v", ok, err)
+	}
+	got6, err := st.ListStages(ctx, issueID)
+	if err != nil || got6[0].State != StateFailed {
+		t.Fatalf("expected failed stage, got %+v err=%v", got6, err)
+	}
+	if got6[0].SessionID != nil {
+		t.Fatalf("FailStage on non-reviewing stage must not rebind unbound row to stale session %d, got %v", sessIdle, *got6[0].SessionID)
+	}
+	if lastAuthorSession(got6[0].Reflexion) != sessIdle {
+		t.Fatalf("FailStage must still preserve stale author %d in reflexion_json, got %+v", sessIdle, got6[0].Reflexion)
+	}
+
+	// Concurrent rebind on a StateRevising stage must also be preserved rather than
+	// overwritten with a caller's stale st.SessionID.
+	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for revising failstage rebind test"); err != nil {
+		t.Fatalf("AbortStages 7: %v", err)
+	}
+	dec7, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision 7: %v", err)
+	}
+	runs7, _, err := st.InitStages(ctx, actor, projID, issueID, &dec7, "acme/app", DefaultConfig().Stages, "feat/r", "/tmp/wt-r", &sessIdle, 0)
+	if err != nil || len(runs7) < 1 {
+		t.Fatalf("InitStages 7: len=%d err=%v", len(runs7), err)
+	}
+	revising := runs7[0]
+	revising.State = StateRevising
+	if ok, err := st.UpdateStage(ctx, actor, revising, "revising", StateWorking); err != nil || !ok {
+		t.Fatalf("UpdateStage revising 7: ok=%v err=%v", ok, err)
+	}
+	staleRevising := revising
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.TransferStageSessionTx(ctx, tx, revising, sessIdle, sessWaiting)
+	}); err != nil {
+		t.Fatalf("concurrent TransferStageSessionTx on revising stage: %v", err)
+	}
+	if ok, err := st.FailStage(ctx, actor, staleRevising, "exceeded max rounds", 0, 0, StateRevising); err != nil || !ok {
+		t.Fatalf("FailStage revising after concurrent rebind: ok=%v err=%v", ok, err)
+	}
+	got7, err := st.ListStages(ctx, issueID)
+	if err != nil || got7[0].State != StateFailed {
+		t.Fatalf("expected failed stage 7, got %+v err=%v", got7, err)
+	}
+	if got7[0].SessionID == nil || *got7[0].SessionID != sessWaiting {
+		t.Fatalf("FailStage on revising stage must preserve rebound DB session %d, got %v", sessWaiting, got7[0].SessionID)
+	}
 }
