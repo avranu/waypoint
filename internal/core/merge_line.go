@@ -1077,14 +1077,15 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 	}
 	// A member's branch in the front batch window moved, so don't start new
 	// candidates on a head that is about to change; existing candidates can
-	// still merge or end cleanly (WP-1815).
+	// still merge or end cleanly (WP-1815). One ended only to restart it on
+	// the urgent lane waits too: its replacement would not start.
 	moved := !ls.snap.TipStale && s.renumberPass(ctx, ls.ref, ls.tip, ls.order)
 	acts := planLine(ls.snap)
 	for _, a := range acts {
 		if ctx.Err() != nil {
 			return
 		}
-		if moved && (a.Kind == lineStart || a.Kind == lineUpdate || (a.Kind == lineMerge && a.Cand == 0)) {
+		if moved && (a.Kind == lineStart || a.Kind == lineUpdate || (a.Kind == lineMerge && a.Cand == 0) || a.End == endUrgentLane) {
 			continue
 		}
 		if err := s.lineAct(ctx, ls, a); err != nil {
