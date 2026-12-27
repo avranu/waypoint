@@ -418,6 +418,21 @@ func TestCodexCodecAndInstall(t *testing.T) {
 		t.Fatalf("decoded = %+v", ev)
 	}
 	path := filepath.Join(t.TempDir(), "hooks.json")
+	codexBase := filepath.Dir(path)
+	// Seed a legacy Waypoint-managed do skill and a user-authored ralph skill:
+	// install must prune the legacy managed stub and preserve the user skill.
+	for _, seed := range []struct{ rel, body string }{
+		{filepath.Join("skills", "do", "SKILL.md"), "<!-- " + codexCommandMarker + " -->\nold do stub\n"},
+		{filepath.Join("skills", "ralph", "SKILL.md"), "user authored ralph skill\n"},
+	} {
+		full := filepath.Join(codexBase, seed.rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(seed.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
 	if err != nil || !res.Changed {
 		t.Fatalf("codex install = %+v (%v)", res, err)
@@ -425,19 +440,22 @@ func TestCodexCodecAndInstall(t *testing.T) {
 	if !a.Caps().RequiresHookTrust || !a.Caps().SlashCommandFiles {
 		t.Fatalf("expected Codex adapter RequiresHookTrust and SlashCommandFiles")
 	}
-	codexBase := filepath.Dir(path)
 	for _, rel := range []string{
 		filepath.Join("prompts", "wp.md"),
 		filepath.Join("prompts", "keep.md"),
 		filepath.Join("prompts", "do.md"),
 		filepath.Join("prompts", "ralph.md"),
-		filepath.Join("skills", "do", "SKILL.md"),
-		filepath.Join("skills", "ralph", "SKILL.md"),
 	} {
 		rawFile := readFile(t, filepath.Join(codexBase, rel))
 		if !strings.Contains(string(rawFile), codexCommandMarker) {
 			t.Errorf("codex %s missing marker:\n%s", rel, rawFile)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(codexBase, "skills", "do", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected retired managed Codex do skill pruned on install, err=%v", err)
+	}
+	if got := string(readFile(t, filepath.Join(codexBase, "skills", "ralph", "SKILL.md"))); got != "user authored ralph skill\n" {
+		t.Fatalf("install modified user-authored Codex skill: %q", got)
 	}
 	stopEmpty := string(a.Encode(Reply{Event: EventStop}))
 	if strings.TrimSpace(stopEmpty) != "{}" {
@@ -465,8 +483,8 @@ func TestCodexCodecAndInstall(t *testing.T) {
 	if got := string(readFile(t, userPrompt)); got != "custom user wp prompt\n" {
 		t.Fatalf("uninstall modified user prompt: %q", got)
 	}
-	if _, err := os.Stat(filepath.Join(codexBase, "skills", "do", "SKILL.md")); !os.IsNotExist(err) {
-		t.Fatalf("expected managed Codex do skill removed on uninstall, err=%v", err)
+	if _, err := os.Stat(filepath.Join(codexBase, "prompts", "do.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected managed Codex do prompt removed on uninstall, err=%v", err)
 	}
 }
 
@@ -1220,13 +1238,16 @@ func TestGeminiAndCodexSymlinkedConfigInstallsSlashFilesInHarnessDir(t *testing.
 	if res, err := cdx.Install(cdxLink, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil || !res.Changed {
 		t.Fatalf("codex symlink install = %+v (%v)", res, err)
 	}
-	for _, rel := range []string{filepath.Join("prompts", "wp.md"), filepath.Join("skills", "do", "SKILL.md")} {
+	for _, rel := range []string{filepath.Join("prompts", "wp.md"), filepath.Join("prompts", "do.md")} {
 		if _, err := os.Stat(filepath.Join(codexDir, rel)); err != nil {
 			t.Fatalf("expected %s under harness dir %s: %v", rel, codexDir, err)
 		}
 		if _, err := os.Stat(filepath.Join(dotfiles, "codex", rel)); !os.IsNotExist(err) {
 			t.Fatalf("%s leaked into dotfiles symlink target dir", rel)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(codexDir, "skills", "do", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatalf("codex install must not create skills/do/SKILL.md")
 	}
 	if dry, err := cdx.Install(cdxLink, InstallOpts{Exe: "/usr/local/bin/wp", DryRun: true}); err != nil || dry.Changed {
 		t.Fatalf("codex dry-run after install = %+v (%v), want Changed=false", dry, err)

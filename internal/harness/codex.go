@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	codexHookSchema      = 4
+	codexHookSchema      = 5
 	codexHookMarker      = "hook run --harness codex"
 	codexToolMatcher     = "Bash|shell|shell_command|exec_command|local_shell|write_stdin|Read|read_file|Write|write_file|Edit|edit_file|apply_patch|Agent|spawn_agent|collaborationspawn_agent"
 	codexPostToolMatcher = "Bash|shell|shell_command|exec_command|local_shell|Read|read_file|Write|write_file|Edit|edit_file|apply_patch"
@@ -26,7 +26,7 @@ func (codexAdapter) Caps() Capabilities {
 		AsyncHooks:        false,
 		PreToolContext:    true,
 		PostToolContext:   true,
-		SlashCommandFiles: true, // Codex installs ~/.codex/prompts/*.md and ~/.codex/skills/{do,ralph}/SKILL.md
+		SlashCommandFiles: true, // Codex installs ~/.codex/prompts/*.md
 		RequiresHookTrust: true, // Codex requires user approval via /hooks after edits
 		SubagentHooks:     true, // Codex installs SubagentStart/SubagentStop
 		StopSystemMessage: true,
@@ -116,7 +116,7 @@ func (codexAdapter) Install(path string, opts InstallOpts) (InstallResult, error
 	if err != nil || (opts.OnlyIfInstalled && !res.Present) {
 		return res, err
 	}
-	ch, err := syncManagedFiles(filepath.Dir(path), codexSlashFiles, opts.Uninstall, opts.DryRun)
+	ch, err := SyncCodexSlashFiles(path, opts.Uninstall, opts.DryRun)
 	if err != nil {
 		return res, err
 	}

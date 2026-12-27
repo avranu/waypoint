@@ -45,7 +45,7 @@ func TestHookSchemaFollowsTheHooks(t *testing.T) {
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	got := hex.EncodeToString(sum[:8])
-	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4", 22: "fa850894d7b35bd1"}
+	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4", 22: "fa850894d7b35bd1", 23: "a4c3491b924add60"}
 	if pinned[hookSchema] != got {
 		t.Errorf("the hooks changed (fingerprint %s): bump hookSchema to %d and pin %q to it here", got, hookSchema+1, got)
 	}
@@ -368,6 +368,13 @@ func TestHookInstallAndRefreshRefuseEphemeralBinary(t *testing.T) {
 	if err := os.WriteFile(codexPath, []byte(origCodex), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacyCodexDoSkill := filepath.Join(home, ".codex", "skills", "do", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(legacyCodexDoSkill), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyCodexDoSkill, []byte("<!-- installed by wp hook codex -->\nold do stub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	_ = c2.updateState(func(s *State) {
 		s.HarnessHooks["codex"] = &hooksInstalled{Schema: 3, Exe: "/old/wp", Settings: codexPath}
 	})
@@ -378,8 +385,11 @@ func TestHookInstallAndRefreshRefuseEphemeralBinary(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, ".codex", "prompts", "wp.md")); err != nil {
 		t.Fatalf("refreshHarnessHooks did not install Codex prompts/wp.md: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".codex", "skills", "do", "SKILL.md")); err != nil {
-		t.Fatalf("refreshHarnessHooks did not install Codex skills/do/SKILL.md: %v", err)
+	if _, err := os.Stat(filepath.Join(home, ".codex", "prompts", "do.md")); err != nil {
+		t.Fatalf("refreshHarnessHooks did not install Codex prompts/do.md: %v", err)
+	}
+	if _, err := os.Stat(legacyCodexDoSkill); !os.IsNotExist(err) {
+		t.Fatalf("refreshHarnessHooks did not prune retired Codex skills/do/SKILL.md: %v", err)
 	}
 
 	// Codex slash sync errors do not advance Codex schema in state; once
@@ -466,22 +476,34 @@ func TestHookInstallAndRefreshRefuseEphemeralBinary(t *testing.T) {
 	c2.refreshHooks()
 	for _, want := range []string{
 		filepath.Join(dotHome, ".codex", "prompts", "wp.md"),
-		filepath.Join(dotHome, ".codex", "skills", "do", "SKILL.md"),
+		filepath.Join(dotHome, ".codex", "prompts", "do.md"),
 		filepath.Join(dotHome, ".gemini", "commands", "wp.toml"),
 		filepath.Join(dotHome, ".claude", "commands", "wp.md"),
+		filepath.Join(dotHome, ".claude", "commands", "ralph.md"),
+		filepath.Join(dotHome, ".claude", "commands", "do.md"),
 	} {
 		if _, err := os.Stat(want); err != nil {
 			t.Errorf("symlink refresh missing %s: %v", want, err)
 		}
 	}
+	for _, cmdFile := range []string{"ralph.md", "do.md"} {
+		body, err := os.ReadFile(filepath.Join(dotHome, ".claude", "commands", cmdFile))
+		if err != nil {
+			t.Fatalf("read %s: %v", cmdFile, err)
+		}
+		if !strings.Contains(string(body), "disable-model-invocation: true") || strings.Contains(string(body), "wp loop start") {
+			t.Errorf("claude %s should disable model invocation and omit loop prose, got:\n%s", cmdFile, body)
+		}
+	}
 	for _, unwanted := range []string{
+		filepath.Join(dotHome, ".codex", "skills", "do", "SKILL.md"),
 		filepath.Join(dotCodexDir, "prompts", "wp.md"),
 		filepath.Join(dotCodexDir, "skills", "do", "SKILL.md"),
 		filepath.Join(dotGeminiDir, "commands", "wp.toml"),
 		filepath.Join(dotClaudeDir, "commands", "wp.md"),
 	} {
 		if _, err := os.Stat(unwanted); !os.IsNotExist(err) {
-			t.Errorf("symlink refresh polluted dotfiles repo with %s", unwanted)
+			t.Errorf("symlink refresh polluted or left retired file %s", unwanted)
 		}
 	}
 	stAfter := c2.loadState()

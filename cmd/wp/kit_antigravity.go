@@ -48,79 +48,62 @@ func antigravitySkillsDir() string {
 	return filepath.Join(home, ".gemini", "config", "skills")
 }
 
-// antigravityHookSkills are fallback skills installed by `wp hook antigravity`
-// so /skill:ralph and /skill:do work out of the box even before agent-kit is
-// synced. If agent-kit later syncs fuller versions, those replace these cleanly.
-var antigravityHookSkills = map[string]string{
-	"ralph": `---
-name: ralph
-description: >-
-  Run a progressive-disclosure self-verifying loop (/ralph) until genuinely
-  done with independent verification on current HEAD.
----
-<!-- installed by wp hook antigravity -->
-# Ralph Loop (Progressive Disclosure)
-
-If hook context did not already confirm ` + "`Loop active`" + `, start one with ` + "`wp loop start \"<PROMPT>\"`" + `.
-` + loopGoalDirective + `
-Stop hooks progressively disclose ` + "`wp loop check`" + ` and fresh-context verification (` + "`wp loop verify-prompt`" + ` + ` + "`wp loop record`" + `).
-`,
-	"do": `---
-name: do
-description: >-
-  Claim a Waypoint task (/do KEY), implement, independently verify against the
-  literal task spec, and ship cleanly.
----
-<!-- installed by wp hook antigravity -->
-# Do Task End-to-End
-
-The user explicitly instructed you to claim and complete this task:
-1. Immediately run ` + "`wp next <KEY> --no-worktree`" + ` (if already in a worktree) or ` + "`wp next <KEY>`" + ` as your first action — do not stop to debate whether to claim it (if ` + "`wp next`" + ` refuses due to a safety hold, report the hold and stop).
-2. If hook context did not already confirm ` + "`Loop active`" + `, arm the loop with ` + "`wp loop start --task <KEY> --require-ship`" + `.
-3. ` + loopTaskDirective + `
-Stop hooks progressively disclose deterministic checks, fresh-context verification, and ` + "`wp ship`" + `.
-`,
+// antigravityHookHandledSkills lists slash commands handled deterministically by
+// Waypoint's PreInvocation hook. They must NOT be installed into
+// ~/.gemini/config/skills/ because Antigravity injects every installed skill
+// into the model's <skills> list and instructs the agent to read SKILL.md
+// before proceeding — forcing agents to read prose about loops or task claiming
+// instead of letting the hook handle /ralph and /do transparently (WP-2795).
+var antigravityHookHandledSkills = map[string]bool{
+	"ralph": true,
+	"do":    true,
 }
 
-// syncAntigravityHookSkills installs (or uninstalls) fallback loop skills into
-// ~/.gemini/config/skills/ without touching user-authored or kit-managed skills.
-func syncAntigravityHookSkills(uninstall, dryRun bool) (bool, error) {
+// isWaypointManagedAntigravitySkill reports whether skillDir was installed by
+// Waypoint (either by wp kit sync or a previous wp hook antigravity stub).
+func isWaypointManagedAntigravitySkill(skillDir string) (bool, error) {
+	if _, err := os.Stat(filepath.Join(skillDir, antigravitySkillMarker)); err == nil {
+		return true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	old, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md")) // #nosec G304 -- user's Antigravity skills dir
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.Contains(string(old), antigravityHookSkillMarker), nil
+}
+
+// syncAntigravityHookSkills removes any previously Waypoint-installed hook or
+// kit skills for hook-handled slash commands (ralph, do) from
+// ~/.gemini/config/skills/ without touching user-authored skills (WP-2795).
+func syncAntigravityHookSkills(_ bool, dryRun bool) (bool, error) {
 	dir := antigravitySkillsDir()
 	if dir == "" {
 		return false, nil
 	}
 	changed := false
-	for name, body := range antigravityHookSkills {
+	names := make([]string, 0, len(antigravityHookHandledSkills))
+	for name := range antigravityHookHandledSkills {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		skillDir := filepath.Join(dir, name)
-		skillFile := filepath.Join(skillDir, "SKILL.md")
-		if _, err := os.Stat(filepath.Join(skillDir, antigravitySkillMarker)); err == nil {
-			// Managed by wp kit sync; leave it to kit sync.
+		ours, err := isWaypointManagedAntigravitySkill(skillDir)
+		if err != nil {
+			return changed, err
+		}
+		if !ours {
 			continue
 		}
-		old, err := os.ReadFile(skillFile) // #nosec G304 -- user's Antigravity skills dir
-		ours := err == nil && strings.Contains(string(old), antigravityHookSkillMarker)
-		switch {
-		case err != nil && !errors.Is(err, os.ErrNotExist):
-			return changed, err
-		case uninstall:
-			if !ours {
-				continue
-			}
-			changed = true
-			if !dryRun {
-				_ = os.RemoveAll(skillDir)
-			}
-		case err == nil && (!ours || string(old) == body):
-			continue
-		default:
-			changed = true
-			if !dryRun {
-				if err := os.MkdirAll(skillDir, 0o700); err != nil {
-					return changed, err
-				}
-				if err := os.WriteFile(skillFile, []byte(body), 0o600); err != nil { // #nosec G703 -- user's Antigravity skills dir
-					return changed, err
-				}
+		changed = true
+		if !dryRun {
+			if err := os.RemoveAll(skillDir); err != nil {
+				return changed, err
 			}
 		}
 	}
@@ -195,6 +178,9 @@ func (c *cli) antigravityKitNeedsSync(want kitWant) bool {
 	if destRoot == "" || len(want.Plugins) == 0 {
 		return false
 	}
+	if stale, err := syncAntigravityHookSkills(false, true); err == nil && stale {
+		return true
+	}
 	kitRoot, err := c.marketplaceRoot(context.Background(), want, false)
 	if err != nil || kitRoot == "" {
 		return false
@@ -206,7 +192,7 @@ func (c *cli) antigravityKitNeedsSync(want kitWant) bool {
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || antigravityHookHandledSkills[e.Name()] {
 				continue
 			}
 			if _, err := os.Stat(filepath.Join(skillsBase, e.Name(), "SKILL.md")); err != nil {
@@ -256,6 +242,15 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 		return nil, nil
 	}
 
+	var prunedHookSkills bool
+	if !checkOnly {
+		if ch, err := syncAntigravityHookSkills(false, false); err != nil {
+			errs = append(errs, fmt.Errorf("prune hook-handled antigravity skills: %w", err))
+		} else {
+			prunedHookSkills = ch
+		}
+	}
+
 	type skillSrc struct {
 		name   string
 		plugin string
@@ -270,7 +265,7 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || antigravityHookHandledSkills[e.Name()] {
 				continue
 			}
 			srcDir := filepath.Join(skillsBase, e.Name())
@@ -284,14 +279,14 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 			sources = append(sources, skillSrc{name: e.Name(), plugin: plugin, dir: srcDir})
 		}
 	}
-	if len(sources) == 0 {
-		return nil, nil
+	if len(sources) == 0 && !prunedHookSkills {
+		return nil, errs
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].name < sources[j].name })
 
-	if !checkOnly {
+	if !checkOnly && len(sources) > 0 {
 		if err := os.MkdirAll(destRoot, 0o700); err != nil {
-			return nil, []error{err}
+			return nil, append(errs, err)
 		}
 	}
 	commit := cmpStr(want.Commit, gitHead(kitRoot))
@@ -315,11 +310,15 @@ func (c *cli) syncAntigravityKitSkills(ctx context.Context, want kitWant, checkO
 	}
 
 	// Prune previously managed skills whose plugin was removed from the kit
-	// entirely (never pruning skills belonging to another repo's plugin).
-	if !checkOnly && len(updated) > 0 {
+	// entirely (never pruning skills belonging to another repo's plugin) and
+	// drop retired hook-handled entries from state.
+	if !checkOnly && (len(updated) > 0 || prunedHookSkills) {
 		_ = c.updateState(func(st *State) {
 			if st.AntigravityKitSkills == nil {
 				st.AntigravityKitSkills = map[string]*antigravityKitSkill{}
+			}
+			for name := range antigravityHookHandledSkills {
+				delete(st.AntigravityKitSkills, name)
 			}
 			for name, meta := range updated {
 				st.AntigravityKitSkills[name] = meta

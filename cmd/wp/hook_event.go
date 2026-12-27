@@ -368,8 +368,14 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	if pane := strings.TrimSpace(os.Getenv("TMUX_PANE")); pane != "" {
 		req.Header.Set("X-Waypoint-Tmux-Pane", pane)
 	}
-	cwd, _ := os.Getwd()
-	id, hcli := c.resolveSession(cwd, true)
+	cwd := c.hookCwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	id, hcli := c.hookSessionID, c.hookHarness
+	if id == "" {
+		id, hcli = c.resolveSession(cwd, true)
+	}
 	if id == "" {
 		return
 	}

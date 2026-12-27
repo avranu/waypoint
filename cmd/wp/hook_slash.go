@@ -47,10 +47,11 @@ func wpServerCommand(cmd string) bool {
 // unwrapHookPrompt strips known transport envelopes around a user prompt before
 // slash-command matching: Claude Code <pasted_content>, T3 Code / WP Chat
 // <USER_REQUEST> / <t3_code_instructions> / <wpc_instructions> /
-// <wpc_orchestration_instructions> + <user_request> + <runtime_info>, and
-// Claude Code <command-name> XML. Envelopes are unwrapped strictly only when
-// they span the entire prompt with zero surrounding prose so quoted tags inside
-// ordinary text can never trigger a slash command (WP-2795).
+// <wpc_orchestration_instructions> + <user_request> + trailing
+// <runtime_info> / <pull_request_linking> / <workspace_folders>, and Claude
+// Code <command-name> XML. Envelopes are unwrapped strictly only when they span
+// the entire prompt with zero surrounding prose so quoted tags inside ordinary
+// text can never trigger a slash command (WP-2795).
 func unwrapHookPrompt(prompt string) string {
 	p := strings.TrimSpace(core.UnwrapPasted(prompt))
 	inEnvelope := false
@@ -58,15 +59,14 @@ func unwrapHookPrompt(prompt string) string {
 		p = strings.TrimSpace(inner)
 		inEnvelope = true
 	}
-	// Strip a trailing <runtime_info> only when an outer T3/WPC/Antigravity
-	// envelope is present, so a plain `/wp btw ... <runtime_info>...</runtime_info>`
-	// or `/ralph ... <runtime_info>...</runtime_info>` keeps its literal text.
-	candidate := p
-	strippedRuntime := false
-	if prefix, ok := stripTrailingExactTag(candidate, "runtime_info"); ok {
-		candidate = strings.TrimSpace(prefix)
-		strippedRuntime = true
-	}
+	// Strip trailing runtime metadata tags appended by T3 Code / WP Chat
+	// (<runtime_info>, <pull_request_linking>, <workspace_folders>).
+	// When no outer envelope wraps the prompt (for example, T3 Code skips
+	// <wpc_instructions> on bare `/` commands but still appends its runtime
+	// block), only strip tags carrying the known T3/WP Chat runtime signatures
+	// so literal text like `/wp btw check <runtime_info>foo</runtime_info>` is
+	// preserved untouched.
+	candidate, strippedCount, allKnownRuntime := stripTrailingRuntimeTags(p)
 	unwrappedRequest := false
 	for _, instrTag := range []string{"t3_code_instructions", "wpc_instructions", "wpc_orchestration_instructions"} {
 		if rest, ok := stripLeadingExactTag(candidate, instrTag); ok {
@@ -80,7 +80,7 @@ func unwrapHookPrompt(prompt string) string {
 	if !unwrappedRequest {
 		if inner, ok := unwrapExactTag(candidate, "user_request"); ok {
 			p = strings.TrimSpace(core.UnwrapPasted(inner))
-		} else if inEnvelope && strippedRuntime {
+		} else if strippedCount > 0 && (inEnvelope || allKnownRuntime) {
 			p = candidate
 		}
 	}
@@ -88,6 +88,43 @@ func unwrapHookPrompt(prompt string) string {
 		return cmd
 	}
 	return p
+}
+
+func stripTrailingRuntimeTags(s string) (trimmed string, stripped int, allKnownRuntime bool) {
+	cur := s
+	allKnownRuntime = true
+	for {
+		matched := false
+		for _, tag := range []string{"workspace_folders", "pull_request_linking", "runtime_info"} {
+			if prefix, inner, ok := stripTrailingExactTagContent(cur, tag); ok {
+				cur = strings.TrimSpace(prefix)
+				stripped++
+				if !isKnownRuntimeTagBody(tag, inner) {
+					allKnownRuntime = false
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			break
+		}
+	}
+	return cur, stripped, stripped > 0 && allKnownRuntime
+}
+
+func isKnownRuntimeTagBody(tag, inner string) bool {
+	body := strings.TrimSpace(inner)
+	switch tag {
+	case "runtime_info":
+		return strings.Contains(body, "running in T3 Code") || strings.Contains(body, "running in WP Chat")
+	case "pull_request_linking":
+		return strings.Contains(body, "link_pull_request")
+	case "workspace_folders":
+		return strings.HasPrefix(body, "This project spans several folders.")
+	default:
+		return false
+	}
 }
 
 func unwrapExactTag(s, tag string) (string, bool) {
@@ -119,21 +156,21 @@ func stripLeadingExactTag(s, tag string) (string, bool) {
 	return s[len(open)+end+len(closeTag):], true
 }
 
-func stripTrailingExactTag(s, tag string) (string, bool) {
+func stripTrailingExactTagContent(s, tag string) (prefix, inner string, ok bool) {
 	open := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
 	if !strings.HasSuffix(s, closeTag) {
-		return "", false
+		return "", "", false
 	}
 	start := strings.LastIndex(s, open)
 	if start < 0 {
-		return "", false
+		return "", "", false
 	}
-	inner := s[start+len(open) : len(s)-len(closeTag)]
+	inner = s[start+len(open) : len(s)-len(closeTag)]
 	if strings.Contains(inner, closeTag) {
-		return "", false
+		return "", "", false
 	}
-	return s[:start], true
+	return s[:start], inner, true
 }
 
 func consumeLeadingExactTag(s, tag string) (inner, rest string, ok bool) {
@@ -527,6 +564,14 @@ func hookClaudeSlash(c *cli, stdin io.Reader, stdout io.Writer) {
 	var in hookEventInput
 	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil {
 		return
+	}
+	if in.Harness == "" {
+		in.Harness = "claude"
+	}
+	if c.agent == "" {
+		if _, set := c.explicitAgent(); !set {
+			c.agent = harness.ByName("claude").AgentIdentity()
+		}
 	}
 	writeClaudeReply(stdout, evalHookSlash(c, in))
 }

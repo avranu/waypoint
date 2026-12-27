@@ -628,6 +628,9 @@ type cli struct {
 	legacy           string       // an old name's note, led into the next help shown
 	sawVersion       atomic.Value // string: the X-Waypoint-Version of the latest answer
 	session          string
+	hookSessionID    string // transient override during hook API calls (e.g. /do claim)
+	hookCwd          string
+	hookHarness      string
 	hookTimeout      time.Duration
 	hookLimit        time.Duration
 	longPoll         time.Duration

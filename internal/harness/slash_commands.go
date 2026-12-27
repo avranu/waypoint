@@ -57,10 +57,10 @@ prompt = "/ralph {{args}}"
 	},
 }
 
-// codexSlashFiles are the custom prompt files (~/.codex/prompts/) and fallback
-// skills (~/.codex/skills/) installed by `wp hook codex` so /prompts:wp,
-// /prompts:keep, /prompts:do, /prompts:ralph, $do, and $ralph work out of the
-// box in Codex CLI and T3 Code (WP-2795).
+// codexSlashFiles are the custom prompt files (~/.codex/prompts/) installed
+// by `wp hook codex` so /prompts:wp, /prompts:keep, /prompts:do, and
+// /prompts:ralph forward cleanly into UserPromptSubmit hooks in Codex CLI and
+// T3 Code (WP-2795).
 var codexSlashFiles = []managedFile{
 	{
 		relPath: filepath.Join("prompts", "wp.md"),
@@ -101,52 +101,32 @@ argument-hint: "[--max-rounds N] [--check CMD] [--deploy-url URL] <PROMPT> | sta
 /ralph $ARGUMENTS
 `,
 	},
-	{
-		relPath: filepath.Join("skills", "do", "SKILL.md"),
-		marker:  codexCommandMarker,
-		body: `---
-name: do
-description: >-
-  Claim a Waypoint task (/do KEY or $do KEY), implement, independently verify
-  against the literal task spec, and ship cleanly.
----
-<!-- ` + codexCommandMarker + ` -->
-# Do Task End-to-End
-
-The user explicitly instructed you to claim and complete this task:
-1. Immediately run ` + "`wp next <KEY> --no-worktree`" + ` (if already in a worktree) or ` + "`wp next <KEY>`" + ` as your first action — do not stop to debate whether to claim it (if ` + "`wp next`" + ` refuses due to a safety hold, report the hold and stop).
-2. If hook context did not already confirm ` + "`Loop active`" + `, arm the loop with ` + "`wp loop start --task <KEY> --require-ship`" + `.
-3. Own the full problem end-to-end, prove fixes with behavioral tests and real verification, and finish only when the task author would genuinely be satisfied.
-Waypoint's Stop hook progressively discloses deterministic checks, fresh-context independent verification, and ` + "`wp ship`" + `.
-`,
-	},
-	{
-		relPath: filepath.Join("skills", "ralph", "SKILL.md"),
-		marker:  codexCommandMarker,
-		body: `---
-name: ralph
-description: >-
-  Run a progressive-disclosure self-verifying loop (/ralph or $ralph) until
-  genuinely done with independent verification on current HEAD.
----
-<!-- ` + codexCommandMarker + ` -->
-# Ralph Loop (Progressive Disclosure)
-
-If hook context did not already confirm ` + "`Loop active`" + `, start one with ` + "`wp loop start \"<PROMPT>\"`" + `.
-Own the goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.
-Waypoint's Stop hook progressively discloses deterministic checks (` + "`wp loop check`" + `) and fresh-context independent verification (` + "`wp loop verify-prompt`" + ` + ` + "`wp loop record`" + `) when you finish.
-`,
-	},
 }
 
-// SyncCodexSlashFiles installs or removes Codex's non-hook prompt and skill
-// files beside hooksPath without touching hooks.json (so Codex's /hooks trust
-// approval is preserved during background refresh; WP-2795).
+// retiredCodexSlashFiles are previously Waypoint-installed Codex skill files
+// that must be cleaned up rather than exposed to the model: /do and /ralph are
+// handled deterministically by hooks, and exposing SKILL.md files forces agents
+// to read prose about loops and task claiming (WP-2795).
+var retiredCodexSlashFiles = []managedFile{
+	{relPath: filepath.Join("skills", "do", "SKILL.md"), marker: codexCommandMarker},
+	{relPath: filepath.Join("skills", "ralph", "SKILL.md"), marker: codexCommandMarker},
+}
+
+// SyncCodexSlashFiles installs or removes Codex's non-hook prompt files (and
+// prunes retired Waypoint-managed skill stubs) beside hooksPath without
+// touching hooks.json, so Codex's /hooks trust approval is preserved during
+// background refresh (WP-2795).
 func SyncCodexSlashFiles(hooksPath string, uninstall, dryRun bool) (bool, error) {
 	if hooksPath == "" {
 		return false, nil
 	}
-	return syncManagedFiles(filepath.Dir(hooksPath), codexSlashFiles, uninstall, dryRun)
+	baseDir := filepath.Dir(hooksPath)
+	ch1, err := syncManagedFiles(baseDir, codexSlashFiles, uninstall, dryRun)
+	if err != nil {
+		return ch1, err
+	}
+	ch2, err := syncManagedFiles(baseDir, retiredCodexSlashFiles, true, dryRun)
+	return ch1 || ch2, err
 }
 
 // syncManagedFiles writes or removes Waypoint-managed slash command / skill
