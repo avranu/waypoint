@@ -667,6 +667,8 @@ var routePermissions = map[string]core.Permission{
 	"GET /api/v1/admin/review-note":                              core.PermAdmin,
 	"PUT /api/v1/ci/pools/{forge}":                               core.PermAdmin,
 	"PUT /api/v1/admin/review-note":                              core.PermAdmin,
+	"GET /api/v1/admin/relayed-review-bots":                      core.PermAdmin,
+	"PUT /api/v1/admin/relayed-review-bots":                      core.PermAdmin,
 	"GET /api/v1/admin/ship-reply":                               core.PermAdmin,
 	"PUT /api/v1/admin/ship-reply":                               core.PermAdmin,
 	"GET /api/v1/admin/audit-models":                             core.PermAdmin,
