@@ -863,7 +863,7 @@ func (s *Service) crossSessionCoverage(ctx context.Context, uids []int64, everyo
 		where = strings.Join(ws, " AND ")
 	}
 	// #nosec G202 -- where is built from fixed column predicates; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.file, MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.file, coalesce(MAX(p.kind), ''), coalesce(f.harness, ''), MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL
 		FROM transcript_pieces p
 		LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 		WHERE `+where+`
@@ -873,15 +873,15 @@ func (s *Service) crossSessionCoverage(ctx context.Context, uids []int64, everyo
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var file string
+		var file, kind, storedHarness string
 		var end int64
 		var has, failed bool
 		var ver, derived sql.NullInt64
-		if err := rows.Scan(&file, &end, &has, &ver, &derived, &failed); err != nil {
+		if err := rows.Scan(&file, &kind, &storedHarness, &end, &has, &ver, &derived, &failed); err != nil {
 			return err
 		}
 		cov.FilesArchived++
-		wantVer := int64(transcript.ParserVersionFor(wire.DetectHarness(file, "", nil)))
+		wantVer := int64(transcript.ParserVersionFor(resolvedFactHarness(storedHarness, file, kind)))
 		current := has && ver.Valid && ver.Int64 == wantVer
 		switch {
 		case failed:

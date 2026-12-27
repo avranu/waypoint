@@ -400,3 +400,37 @@ func TestOpenCodeV2SchemaAndEnvOverrideDiscovery(t *testing.T) {
 		t.Fatalf("gen+1 rewrite missing mutated row:\n%s", retryBody)
 	}
 }
+
+// TestLocateHarnessSessionFilesCodexExactBoundary proves locateHarnessSessionFiles
+// does not use a bare substring match for Codex rollouts, so a short or prefix
+// session ID cannot pick up another session's transcript (c12356).
+func TestLocateHarnessSessionFilesCodexExactBoundary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", "")
+	oldHome := harnessHomeFn
+	harnessHomeFn = func() (string, error) { return home, nil }
+	t.Cleanup(func() { harnessHomeFn = oldHome })
+
+	dir := filepath.Join(home, ".codex", "sessions", "2026", "12", "25")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	exact := filepath.Join(dir, "rollout-2026-12-25-abc.jsonl")
+	prefixCollision := filepath.Join(dir, "rollout-2026-12-25-abcdef.jsonl")
+	dateCollision := filepath.Join(dir, "rollout-2026-12-25-other.jsonl")
+	bareExact := filepath.Join(dir, "2026.jsonl")
+	for _, p := range []string{exact, prefixCollision, dateCollision, bareExact} {
+		if err := os.WriteFile(p, []byte(`{"type":"response_item","payload":{"type":"message","role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotABC := locateHarnessSessionFiles("codex", "abc")
+	if len(gotABC) != 1 || gotABC[0] != exact {
+		t.Fatalf("locateHarnessSessionFiles(codex, abc) = %v, want [%s]", gotABC, exact)
+	}
+	gotYear := locateHarnessSessionFiles("codex", "2026")
+	if len(gotYear) != 1 || gotYear[0] != bareExact {
+		t.Fatalf("locateHarnessSessionFiles(codex, 2026) = %v, want [%s]", gotYear, bareExact)
+	}
+}

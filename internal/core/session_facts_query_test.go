@@ -8,6 +8,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/transcript"
+	"git.jmann.me/claude/waypoint/internal/transcript/wire"
 )
 
 // TestSessionEventsPruningPreservesDurablePromptAndSubagentRows proves that
@@ -446,5 +447,43 @@ func TestSessionFactsPerHarnessVersionMainKindEventTimeAndIndexes(t *testing.T) 
 	}
 	if keptRepo != "acme/app" {
 		t.Fatalf("re-upsert clobbered known repo: got %q, want %q", keptRepo, "acme/app")
+	}
+
+	// 8. factsCountsSQL (FactsUnknown) and factsWaitingSQL (DeriveSessionFacts)
+	//    must classify parser versions identically when harness is NULL (pre-backfill)
+	//    or disagrees with file path prefix (c12357).
+	// Case A: codex/main.jsonl with harness=NULL (pre-backfill) at Codex's current parser_version
+	// must be counted by FactsUnknown AND NOT considered stale by DeriveSessionFacts.
+	if _, err := e.s.db.W.Exec(`UPDATE session_fact_files SET harness = NULL, unknown = '{"codex_prebackfill_rec": 3}' WHERE session = 'codex-rollout-2026-12-25-1'`); err != nil {
+		t.Fatal(err)
+	}
+	unk, err := e.s.FactsUnknown(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unk["codex_prebackfill_rec"] != 3 {
+		t.Fatalf("FactsUnknown missed pre-backfill codex row with harness=NULL: %+v", unk)
+	}
+	runNullHarness, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runNullHarness.Waiting != 0 {
+		t.Fatalf("pre-backfill codex row at current version should not be stale: %+v err=%v", runNullHarness, err)
+	}
+
+	// Case B: file='main' whose stored harness='codex' with parser_version=8 (Claude's version,
+	// lower than Codex's version 9) must be seen as STALE by DeriveSessionFacts (matching
+	// FactsUnknown excluding it as stale), not skipped as current Claude v8.
+	if _, err := e.s.db.W.Exec(`UPDATE session_fact_files SET harness = 'codex', parser_version = ?, unknown = '{"stale_disagree_rec": 2}' WHERE session = 'claude-parent-1' AND file = 'main'`, transcript.ParserVersionFor(wire.HarnessClaude)); err != nil {
+		t.Fatal(err)
+	}
+	unk2, err := e.s.FactsUnknown(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unk2["stale_disagree_rec"] != 0 {
+		t.Fatalf("FactsUnknown should treat harness=codex at v8 as stale: %+v", unk2)
+	}
+	runDisagree, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runDisagree.Waiting != 1 || runDisagree.Derived != 1 {
+		t.Fatalf("DeriveSessionFacts should see harness=codex at v8 on file=main as stale (waiting=1, derived=1), got %+v err=%v", runDisagree, err)
 	}
 }

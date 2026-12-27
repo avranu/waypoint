@@ -31,6 +31,35 @@ const (
 // factsRunBytes is a variable so a test can lower it.
 var factsRunBytes int64 = factsRunBytesDefault
 
+// harnessParserVersionSQL returns the SQL CASE expression mapping a file's
+// effective harness (stored f.harness when recognized, falling back to the
+// archived file path prefix) to its current parser version parameter. Shared
+// by factsWaitingSQL and factsCountsSQL so staleness and health queries never
+// disagree when harness and path differ or before metadata backfill (c12357).
+func harnessParserVersionSQL(harnessExpr, fileExpr, claudeParam, agyParam, codexParam, ocParam string) string {
+	return `CASE
+		WHEN lower(coalesce(` + harnessExpr + `, '')) = 'antigravity' THEN ` + agyParam + `
+		WHEN lower(coalesce(` + harnessExpr + `, '')) = 'codex' THEN ` + codexParam + `
+		WHEN lower(coalesce(` + harnessExpr + `, '')) = 'opencode' THEN ` + ocParam + `
+		WHEN lower(coalesce(` + harnessExpr + `, '')) = 'claude' THEN ` + claudeParam + `
+		WHEN lower(coalesce(` + fileExpr + `, '')) LIKE 'antigravity/%' THEN ` + agyParam + `
+		WHEN lower(coalesce(` + fileExpr + `, '')) LIKE 'codex/%' THEN ` + codexParam + `
+		WHEN lower(coalesce(` + fileExpr + `, '')) LIKE 'opencode/%' THEN ` + ocParam + `
+		ELSE ` + claudeParam + `
+	END`
+}
+
+// resolvedFactHarness resolves the effective harness for a session_fact_files
+// row consistently with harnessParserVersionSQL.
+func resolvedFactHarness(storedHarness, file, kind string) string {
+	switch h := strings.ToLower(strings.TrimSpace(storedHarness)); h {
+	case wire.HarnessClaude, wire.HarnessAntigravity, wire.HarnessCodex, wire.HarnessOpenCode:
+		return h
+	default:
+		return wire.DetectHarness(file, kind, nil)
+	}
+}
+
 // factsWaitingSQL selects archived transcript files (Claude Code, Antigravity,
 // Codex, OpenCode) due to be derived: one row per (user, machine, session,
 // file, gen) with the end offset, raw bytes and newest piece time. ?1 is the
@@ -38,17 +67,12 @@ var factsRunBytes int64 = factsRunBytesDefault
 // time before which a failed attempt may be retried, and ?4/?5/?6 the
 // independent parser versions for Antigravity, Codex, and OpenCode so bumping
 // one harness never re-derives unchanged archives of other harnesses.
-const factsWaitingSQL = `SELECT p.user_id, p.machine, p.session, p.file, p.gen, MAX(p.to_off) AS end_off, SUM(p.raw_bytes) AS raw, MAX(p.created_at) AS newest
+var factsWaitingSQL = `SELECT p.user_id, p.machine, p.session, p.file, p.gen, MAX(p.to_off) AS end_off, SUM(p.raw_bytes) AS raw, MAX(p.created_at) AS newest
 	FROM transcript_pieces p
 	LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 	GROUP BY p.user_id, p.machine, p.session, p.file, p.gen
 	HAVING MAX(p.created_at) <= ?1 AND (f.user_id IS NULL
-		OR f.parser_version < CASE
-			WHEN coalesce(p.file, '') LIKE 'antigravity/%' THEN ?4
-			WHEN coalesce(p.file, '') LIKE 'codex/%' THEN ?5
-			WHEN coalesce(p.file, '') LIKE 'opencode/%' THEN ?6
-			ELSE ?2
-		END
+		OR f.parser_version < ` + harnessParserVersionSQL("f.harness", "p.file", "?2", "?4", "?5", "?6") + `
 		OR f.attempted_to < MAX(p.to_off)
 		OR (f.error IS NOT NULL AND f.error_at <= ?3))`
 
@@ -643,12 +667,7 @@ var (
 
 func factsCountsSQL(column string) string {
 	return `SELECT j.key, SUM(j.value) FROM session_fact_files f, json_each(f.` + column + `) j
-		WHERE f.parser_version = CASE coalesce(f.harness, 'claude')
-			WHEN 'antigravity' THEN ?4
-			WHEN 'codex' THEN ?5
-			WHEN 'opencode' THEN ?6
-			ELSE ?1
-		END
+		WHERE f.parser_version = ` + harnessParserVersionSQL("f.harness", "f.file", "?1", "?4", "?5", "?6") + `
 		  AND f.error IS NULL AND substr(j.key, 1, length(?2)) = ?3 GROUP BY j.key`
 }
 

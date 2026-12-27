@@ -11,13 +11,15 @@ import (
 )
 
 type codexDecoder struct {
-	opts       Options
-	st         *Stats
-	metaSent   bool
-	isSubagent bool
-	cwd        string
-	model      string
-	usageSeq   int
+	opts        Options
+	st          *Stats
+	metaSent    bool
+	fallbackSeq int
+	fallbackAt  *int64
+	isSubagent  bool
+	cwd         string
+	model       string
+	usageSeq    int
 }
 
 func newCodexDecoder(opts Options, st *Stats) *codexDecoder {
@@ -118,6 +120,9 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 		if sm.Git != nil {
 			branch = sm.Git.Branch
 		}
+		if d.metaSent {
+			return nil
+		}
 		d.metaSent = true
 		return emit(Block{
 			Kind:           BlockSessionMeta,
@@ -193,25 +198,9 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 		return nil
 
 	case "response_item":
-		if !d.metaSent {
-			d.metaSent = true
-			if err := emit(Block{
-				Kind:      BlockSessionMeta,
-				Harness:   HarnessCodex,
-				Role:      RoleSystem,
-				Seq:       seq,
-				At:        ts,
-				UID:       "codex-meta",
-				Thread:    thread,
-				Sidechain: d.isSubagent,
-				Meta: &SessionMetaBlock{
-					CanonicalSession: CanonicalSession(HarnessCodex, d.opts.RawSession),
-					RawSession:       d.opts.RawSession,
-					IsSubagent:       d.isSubagent,
-				},
-			}); err != nil {
-				return err
-			}
+		if !d.metaSent && d.fallbackSeq == 0 {
+			d.fallbackSeq = seq
+			d.fallbackAt = ts
 		}
 		var pl codexPayload
 		if err := json.Unmarshal(env.Payload, &pl); err != nil {
@@ -383,7 +372,33 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 	}
 }
 
-func (d *codexDecoder) finish(emit func(Block) error) error { return nil }
+func (d *codexDecoder) finish(emit func(Block) error) error {
+	if d.metaSent || d.fallbackSeq == 0 {
+		return nil
+	}
+	d.metaSent = true
+	thread := MainThread
+	if d.isSubagent {
+		thread = "subagent"
+	}
+	return emit(Block{
+		Kind:      BlockSessionMeta,
+		Harness:   HarnessCodex,
+		Role:      RoleSystem,
+		Seq:       d.fallbackSeq,
+		At:        d.fallbackAt,
+		UID:       "codex-meta",
+		Thread:    thread,
+		Sidechain: d.isSubagent,
+		Cwd:       d.cwd,
+		Meta: &SessionMetaBlock{
+			CanonicalSession: CanonicalSession(HarnessCodex, d.opts.RawSession),
+			RawSession:       d.opts.RawSession,
+			IsSubagent:       d.isSubagent,
+			Cwd:              d.cwd,
+		},
+	})
+}
 
 func detectCodexSubagent(sm *codexSessionMeta) (isSub bool, parent, source string) {
 	if sm.IsSubagent {

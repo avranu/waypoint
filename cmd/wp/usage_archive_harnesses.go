@@ -316,7 +316,7 @@ func locateHarnessSessionFiles(cliName, sessionID string) []string {
 				if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
 					return nil
 				}
-				if d.Name() == wantSuffix || strings.HasSuffix(d.Name(), "-"+wantSuffix) || strings.Contains(d.Name(), sessionID) {
+				if d.Name() == wantSuffix || strings.HasSuffix(d.Name(), "-"+wantSuffix) {
 					add(p)
 				}
 				return nil

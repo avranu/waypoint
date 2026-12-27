@@ -446,3 +446,52 @@ func TestOpenCodeV2IdleSyntheticAndUndecodedMessageAndUnknownHarness(t *testing.
 		t.Fatalf("unknown harness fell back to Claude or missed count: blocks=%d st=%+v", len(unkBlocks), unkSt)
 	}
 }
+
+func TestCodexSingleSessionMetaOrdering(t *testing.T) {
+	// 1. response_item BEFORE session_meta must emit exactly 1 BlockSessionMeta
+	//    carrying the real session_meta fields (no duplicate "codex-meta").
+	t.Run("response_item_before_session_meta", func(t *testing.T) {
+		input := strings.Join([]string{
+			`{"type":"response_item","timestamp":"2026-12-25T10:00:00Z","payload":{"type":"message","role":"user","content":"early msg"}}`,
+			`{"type":"session_meta","timestamp":"2026-12-25T10:00:01Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566778899","cwd":"/work/repo","cli_version":"0.22.0","git":{"branch":"feat/y"}}}`,
+			`{"type":"session_meta","timestamp":"2026-12-25T10:00:02Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566778899","cwd":"/work/repo"}}`,
+		}, "\n") + "\n"
+		blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "codex/main.jsonl", Kind: "codex", RawSession: "codex-019d792c-3d21-7a91-b3c1-445566778899"})
+		if err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		var metas []Block
+		for _, b := range blocks {
+			if b.Kind == BlockSessionMeta {
+				metas = append(metas, b)
+			}
+		}
+		if len(metas) != 1 {
+			t.Fatalf("expected exactly 1 BlockSessionMeta, got %d: %+v", len(metas), metas)
+		}
+		if metas[0].Meta == nil || metas[0].Meta.Cwd != "/work/repo" || metas[0].Meta.GitBranch != "feat/y" || metas[0].Meta.HarnessVersion != "0.22.0" {
+			t.Fatalf("real session_meta fields lost: %+v", metas[0].Meta)
+		}
+	})
+
+	// 2. response_item with NO session_meta emits exactly 1 fallback BlockSessionMeta on finish.
+	t.Run("response_item_without_session_meta", func(t *testing.T) {
+		input := strings.Join([]string{
+			`{"type":"turn_context","timestamp":"2026-12-25T10:00:00Z","payload":{"cwd":"/work/fallback","model":"gpt-5.4"}}`,
+			`{"type":"response_item","timestamp":"2026-12-25T10:00:01Z","payload":{"type":"message","role":"user","content":"no meta"}}`,
+		}, "\n") + "\n"
+		blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "codex/main.jsonl", Kind: "codex", RawSession: "codex-rollout-2026-12-25-019d792c-3d21-7a91-b3c1-445566778899"})
+		if err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		var metas []Block
+		for _, b := range blocks {
+			if b.Kind == BlockSessionMeta {
+				metas = append(metas, b)
+			}
+		}
+		if len(metas) != 1 || metas[0].Meta == nil || metas[0].Meta.CanonicalSession != "019d792c-3d21-7a91-b3c1-445566778899" || metas[0].Meta.Cwd != "/work/fallback" {
+			t.Fatalf("expected 1 fallback BlockSessionMeta with cwd, got %+v", metas)
+		}
+	})
+}

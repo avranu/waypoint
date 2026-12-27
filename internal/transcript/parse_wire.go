@@ -171,23 +171,43 @@ func parseViaWire(r io.Reader, opts wire.Options) (*Result, error) {
 			}
 			if idx, dup := msgIdx[b.UID]; dup {
 				c := &res.ModelCalls[idx]
-				c.Input, c.Output, c.Thinking = b.Usage.Input, b.Usage.Output, b.Usage.Thinking
-				c.CacheRead, c.CacheWrite = b.Usage.CacheRead, b.Usage.CacheWrite
-				c.CacheW5m, c.CacheW1h = b.Usage.CacheW5m, b.Usage.CacheW1h
-				c.EndAt = b.At
-				break
-			}
-			var ctxTok *int64
-			if b.Usage.Input != nil {
-				sum := *b.Usage.Input
+				if b.Usage.Model != "" {
+					c.Model = strp(b.Usage.Model)
+				}
+				if b.Usage.RequestedModel != "" {
+					c.RequestedModel = strp(b.Usage.RequestedModel)
+				}
+				if b.Usage.StopReason != "" {
+					c.StopReason = strp(b.Usage.StopReason)
+				}
+				if b.Usage.Input != nil {
+					c.Input = b.Usage.Input
+				}
+				if b.Usage.Output != nil {
+					c.Output = b.Usage.Output
+				}
+				if b.Usage.Thinking != nil {
+					c.Thinking = b.Usage.Thinking
+				}
 				if b.Usage.CacheRead != nil {
-					sum += *b.Usage.CacheRead
+					c.CacheRead = b.Usage.CacheRead
 				}
 				if b.Usage.CacheWrite != nil {
-					sum += *b.Usage.CacheWrite
+					c.CacheWrite = b.Usage.CacheWrite
 				}
-				ctxTok = &sum
+				if b.Usage.CacheW5m != nil {
+					c.CacheW5m = b.Usage.CacheW5m
+				}
+				if b.Usage.CacheW1h != nil {
+					c.CacheW1h = b.Usage.CacheW1h
+				}
+				if b.At != nil {
+					c.EndAt = b.At
+				}
+				c.Context = usageContextTokens(c.Input, c.CacheRead, c.CacheWrite)
+				break
 			}
+			ctxTok := usageContextTokens(b.Usage.Input, b.Usage.CacheRead, b.Usage.CacheWrite)
 			mc := ModelCall{
 				Row:            Row{Uid: b.UID, Seq: b.Seq, At: b.At, Thread: thread},
 				MsgID:          strp(b.MessageID),
@@ -360,6 +380,20 @@ func parseViaWire(r io.Reader, opts wire.Options) (*Result, error) {
 		res.Meta.Harness = st.Harness
 	}
 	return res, err
+}
+
+func usageContextTokens(input, cacheRead, cacheWrite *int64) *int64 {
+	if input == nil {
+		return nil
+	}
+	sum := *input
+	if cacheRead != nil {
+		sum += *cacheRead
+	}
+	if cacheWrite != nil {
+		sum += *cacheWrite
+	}
+	return &sum
 }
 
 func itoa64(n int64) string {

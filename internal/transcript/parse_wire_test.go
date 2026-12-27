@@ -75,4 +75,33 @@ func TestParseForHarnessMultiHarnessFacts(t *testing.T) {
 			t.Fatalf("opencode facts: tools=%+v injected=%+v", res.ToolCalls, res.Injected)
 		}
 	})
+
+	t.Run("duplicate_usage_preserves_fields_and_recomputes_context", func(t *testing.T) {
+		// Step 1 flushes when step 2 arrives, then another record for step 1 arrives
+		// (emitting a duplicate BlockUsage with the same UID "agy-usage-1"):
+		// non-nil fields update, omitted/nil fields (thinking_tokens) are preserved,
+		// and Context is recomputed from merged Input + CacheRead + CacheWrite (c12355).
+		raw := strings.Join([]string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:01Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":100,"output_tokens":20,"thinking_tokens":15}`,
+			`{"step_index":2,"type":"USER_INPUT","created_at":"2026-12-25T10:00:02Z","content":"continue"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:03Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":250,"output_tokens":80}`,
+		}, "\n") + "\n"
+		res, err := ParseForHarness(strings.NewReader(raw), "antigravity/transcript_full.jsonl", "antigravity", "agy-dup-usage")
+		if err != nil {
+			t.Fatalf("ParseForHarness: %v", err)
+		}
+		if len(res.ModelCalls) != 1 {
+			t.Fatalf("expected 1 deduplicated model call, got %d: %+v", len(res.ModelCalls), res.ModelCalls)
+		}
+		mc := res.ModelCalls[0]
+		if mc.Input == nil || *mc.Input != 1000 || mc.CacheRead == nil || *mc.CacheRead != 250 || mc.Output == nil || *mc.Output != 80 {
+			t.Fatalf("merged token fields wrong: %+v", mc)
+		}
+		if mc.Thinking == nil || *mc.Thinking != 15 {
+			t.Fatalf("earlier Thinking was clobbered by nil duplicate field: %+v", mc)
+		}
+		if mc.Context == nil || *mc.Context != 1250 {
+			t.Fatalf("Context = %v, want 1250 (1000 input + 250 cache_read)", mc.Context)
+		}
+	})
 }

@@ -519,7 +519,7 @@ func (s *Service) factsStatus(ctx context.Context, scopes []factScope, st *Facts
 	}
 	w, args := scopesWhere(sessions, "p.")
 	// #nosec G202 -- w is built from fixed conditions; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.file, MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL, f.unknown, f.ignored
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.file, coalesce(MAX(p.kind), ''), coalesce(f.harness, ''), MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL, f.unknown, f.ignored
 		FROM transcript_pieces p
 		LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 		WHERE `+w+`
@@ -531,16 +531,16 @@ func (s *Service) factsStatus(ctx context.Context, scopes []factScope, st *Facts
 	unknown := map[string]int64{}
 	undecoded := map[string]int64{}
 	for rows.Next() {
-		var file string
+		var file, kind, storedHarness string
 		var end int64
 		var has, failed bool
 		var version, derived sql.NullInt64
 		var unk, ign sql.NullString
-		if err := rows.Scan(&file, &end, &has, &version, &derived, &failed, &unk, &ign); err != nil {
+		if err := rows.Scan(&file, &kind, &storedHarness, &end, &has, &version, &derived, &failed, &unk, &ign); err != nil {
 			return err
 		}
 		st.FilesArchived++
-		wantVer := int64(transcript.ParserVersionFor(wire.DetectHarness(file, "", nil)))
+		wantVer := int64(transcript.ParserVersionFor(resolvedFactHarness(storedHarness, file, kind)))
 		current := has && version.Valid && version.Int64 == wantVer
 		switch {
 		case failed:
