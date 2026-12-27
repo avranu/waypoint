@@ -58,12 +58,16 @@ targetRules = ["curl-auth-user", "curl-auth-header"]
 paths = ['''^internal/(redact/redact|core/bugreports/bugreports|core/requestreview/requestreview)_test\.go$''']
 regexes = ['''^(?:user:PASS4|admin:PW1|live-tok-999|tool-secret-777)$''']
 
-# generic-api-key false positives on unquoted Go identifiers passed as function args
-# (e.g. reviewerKeyLike/familyKeyLike + roundCancelledBy, reqKey + roundKeyPrefix).
+# generic-api-key false positives on the 4 audited Go identifier argument pairs in
+# review_audit.go (reviewerKeyLike/familyKeyLike + roundCancelledBy) and
+# review_again.go (reqKey/c.reqKey + roundKeyPrefix).
 [[allowlists]]
-description = "generic-api-key false positives on Go identifier args in review audit/again"
+description = "audited Go identifier generic-api-key false positives in review audit/again"
 condition = "AND"
 targetRules = ["generic-api-key"]
 paths = ['''^internal/core/review_(audit|again)\.go$''']
 regexTarget = "match"
-regexes = ['''(?i)^(?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*,\s*[a-z_][a-z0-9_]*\+["'`]$''']
+regexes = [
+  '''^(?:reviewer|family)KeyLike,\s*roundCancelledBy\+"$''',
+  '''^(?:c\.)?reqKey,\s*roundKeyPrefix\+"$''',
+]
