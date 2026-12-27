@@ -366,13 +366,28 @@ func TestCancelRoundAuditsTakesTheRoundsOwn(t *testing.T) {
 	r := itoa64(round)
 	reviewer, other := copyAs("review-round:"+r+":sonnet"), copyAs("review-round:"+r+":other")
 	next, elsewhere := copyAs("review-round:"+r+"0"), copyAs("review-round:"+r+"0:sonnet")
+	copyCheck := func(k string) int64 {
+		t.Helper()
+		res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, owner_id, created_at, purpose, request_key, status)
+			SELECT project_id, forge_id, repo, target, ref, base, owner_id, created_at, ?, ?, 'running' FROM code_audits WHERE id = ?`, AuditCheck, k, ra.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	chk, chkCommit := copyCheck("review-round:"+r+":check"), copyCheck("review-round:"+r+":check:deadbeef")
+	otherChk := copyCheck("review-round:" + r + "0:check")
 	a.s.cancelRoundAudits(a.ctx, round)
-	for name, id := range map[string]int64{"its audit": ra.id, "its reviewer's": reviewer, "the other model's": other} {
+	for name, id := range map[string]int64{
+		"its audit": ra.id, "its reviewer's": reviewer, "the other model's": other,
+		"its check": chk, "its commit check": chkCommit,
+	} {
 		if st := a.auditStatus(id); st != AuditCancelled {
 			t.Errorf("%s is %q", name, st)
 		}
 	}
-	for name, id := range map[string]int64{"another round's": next, "another round's reviewer's": elsewhere} {
+	for name, id := range map[string]int64{"another round's": next, "another round's reviewer's": elsewhere, "another round's check": otherChk} {
 		if st := a.auditStatus(id); st != AuditRunning {
 			t.Errorf("%s is %q", name, st)
 		}
