@@ -31,13 +31,6 @@ const (
 	pendingWakeupMaxTries = 30
 )
 
-type pendingEventWakeup struct {
-	key       string
-	createdAt int64
-	tries     int
-	run       func(ctx context.Context) bool
-}
-
 func (s *Service) enqueuePendingWakeup(key string, run func(ctx context.Context) bool) {
 	if key == "" || run == nil {
 		return
@@ -1190,7 +1183,7 @@ func (s *Service) queuedWakeupStale(ctx context.Context, q queryer, sessionID in
 		}
 		// If an active stage was taken over by another session while this prompt
 		// sat queued on sessionID, cancel it rather than waking the former owner.
-		if stageStateIsActive(state) && sessionID > 0 && ownerSess.Valid && ownerSess.Int64 > 0 && ownerSess.Int64 != sessionID {
+		if stages.IsActive(state) && sessionID > 0 && ownerSess.Valid && ownerSess.Int64 > 0 && ownerSess.Int64 != sessionID {
 			return true, nil
 		}
 		return false, nil

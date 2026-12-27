@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 )
 
 const (
@@ -1421,7 +1423,7 @@ func (s *Service) transferQueuedWakeup(ctx context.Context, t *tx, userID, toSes
 			err := t.QueryRowContext(ctx, `SELECT session_id, state, review_round FROM structured_stage_runs WHERE id = ?`, stageRunID).
 				Scan(&curSess, &curState, &curRound)
 			if errors.Is(err, sql.ErrNoRows) || (err == nil && (!stageMessageCurrentRow(key, curState, curRound) ||
-				(stageStateIsActive(curState) && curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != fromSessionID && curSess.Int64 != toSessionID))) {
+				(stages.IsActive(curState) && curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != fromSessionID && curSess.Int64 != toSessionID))) {
 				// Stage vanished, advanced, or was taken over by another session:
 				// cancel the former owner's queued prompt rather than delivering it (c12241).
 				res, cerr := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND session_id = ? AND state = 'queued'`, id, fromSessionID)

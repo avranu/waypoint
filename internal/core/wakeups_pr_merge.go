@@ -9,11 +9,6 @@ import (
 	"time"
 )
 
-// evPRStateEnded is a private internal event emitted by recordPR whenever a
-// pull request transitions from open/draft to merged or closed, regardless of
-// project attachment or Outside status (WP-2737).
-const evPRStateEnded = "pr.state_ended"
-
 // PR-merge subscription states (WP-2737).
 const (
 	PRMergeSubWaiting       = "waiting"
@@ -819,4 +814,25 @@ func (s *Service) retryPendingPRMergeSubscriptions(ctx context.Context) {
 			Data:    map[string]any{"pr_id": p.id, "state": p.state},
 		})
 	}
+}
+
+// CheckArmedHeads reads armed and merge-subscribed open pull requests that
+// nothing has refreshed for ten minutes from the forge: a missed push or merge
+// webhook would otherwise leave one stale for hours (WP-163, WP-2737). Each
+// bucket advances an atomic ID cursor so repeated forge errors on older PRs
+// cannot starve later ones (c12233).
+func (s *Service) CheckArmedHeads(ctx context.Context) {
+	s.expirePRMergeSubscriptions(ctx)
+	nowMS := s.nowMS()
+	cutoff := nowMS - armedReconcileEvery.Milliseconds()
+	seen := map[int64]bool{}
+	s.reconcilePRBucket(ctx, &s.armedReconcileAfterID, armedReconcileMax, seen, `SELECT id FROM pull_requests
+		WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ? AND id > ?
+		ORDER BY id ASC LIMIT ?`, cutoff)
+	s.reconcilePRBucket(ctx, &s.prMergeReconcileAfterID, prMergeReconcileMax, seen, `SELECT id FROM pull_requests
+		WHERE state IN ('open', 'draft')
+		  AND EXISTS (SELECT 1 FROM pr_merge_subscriptions ms WHERE ms.pr_id = pull_requests.id AND ms.state = ? AND ms.expires_at > ?)
+		  AND updated_at < ? AND id > ?
+		ORDER BY id ASC LIMIT ?`, PRMergeSubWaiting, nowMS, cutoff)
+	s.retryPendingPRMergeSubscriptions(ctx)
 }

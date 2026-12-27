@@ -79,6 +79,16 @@ type Config struct {
 	DecideURL, DecideToken string
 }
 
+// pendingEventWakeup tracks an in-memory retry for an event-driven wakeup
+// (safety release, stage abort, stage handoff, request decision) that hit a
+// transient DB fault before queueing a session_messages row (WP-2737, Audit 5923.2).
+type pendingEventWakeup struct {
+	key       string
+	createdAt int64
+	tries     int
+	run       func(ctx context.Context) bool
+}
+
 // emailService is the email domain's operations; Service embeds it, so their
 // methods are the facade's.
 type emailService = email.Service

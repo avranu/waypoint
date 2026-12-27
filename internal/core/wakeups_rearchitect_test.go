@@ -1145,3 +1145,123 @@ func TestC12243_QueuedWakeupsRecheckedInFirstWakeTakeBatchedAndWarm(t *testing.T
 		t.Fatalf("c12243: warm safety_release state = %q (%v), want cancelled", stWarm, err)
 	}
 }
+
+// TestC12321_StageTakeoverReclaimsQueuedPromptAndDeliversOnParkRace proves the
+// two remaining stage-ownership handoff edges under c12321:
+//  1. When editor B takes over an active stage while its stage prompt is still
+//     queued on open (non-ended) former owner A, queueStageSessionMessage for
+//     verified current owner B reclaims the queued prompt onto B rather than
+//     stranding it on A.
+//  2. When editor B takes over an active stage right before parkStageMessage
+//     runs (after resolveLiveStageSession saw no live session for A),
+//     parkStageMessage reloads the live owner and delivers to B rather than
+//     dropping the prompt.
+func TestC12321_StageTakeoverReclaimsQueuedPromptAndDeliversOnParkRace(t *testing.T) {
+	t.Run("queueStageSessionMessage reclaims queued prompt from open former owner onto verified current owner", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+		collab := a.user("collab-c12321-reclaim", false)
+		if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		rnCollab := a.runner(collab, "box-collab", nil)
+		execWake(t, a, `UPDATE runners SET features = '["t3_message","tmux_message"]', last_seen_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), rnCollab.ID)
+
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "c12321 reclaim queued prompt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/c12321-reclaim", "/work/c12321-reclaim")
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("StartStructuredWorkflow: %v", err)
+		}
+
+		// Former owner A is still open (non-ended) and has the stage prompt queued.
+		sA := t3Session(t, a, "agy-c12321-a", "/work/c12321-a", "thr-c12321-a", iss.ID)
+		stepKey := fmt.Sprintf("stage:%d:r%d:%s", runs[0].ID, runs[0].ReviewRound, stages.StateRevising)
+		if _, err := a.s.queueMessage(a.ctx, sA.Session, "old prompt on A", stepKey, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Collaborator B takes over the stage while A is still open.
+		collabAg := &Actor{User: collab.User, Agent: "google/antigravity"}
+		sBID := a.s.EnsureCLISessionWithDelivery(a.ctx, collabAg, "agy-c12321-b", "box-collab", "antigravity", "/work/c12321-b", "gemini-4-neon", "high", "thr-c12321-b", "")
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ?, state = ? WHERE id = ?`, sBID, stages.StateRevising, runs[0].ID)
+		stage := runs[0]
+		stage.State = stages.StateRevising
+		stage.SessionID = &sBID
+
+		jobsBefore := len(a.jobs)
+		if ok := a.s.queueStageSessionMessage(a.ctx, iss.Issue, stage, sBID, false, "revise stage prompt for B", stepKey); !ok {
+			t.Fatal("c12321: queueStageSessionMessage returned false for verified current owner B")
+		}
+		a.s.Wait()
+
+		var msgSess int64
+		var msgState string
+		if err := a.s.db.R.QueryRow(`SELECT session_id, state FROM session_messages WHERE step_key = ?`, stepKey).Scan(&msgSess, &msgState); err != nil {
+			t.Fatalf("read stage message: %v", err)
+		}
+		if msgSess != sBID {
+			t.Fatalf("c12321: stage message session_id = %d (state=%q), want current owner B %d", msgSess, msgState, sBID)
+		}
+		if got := threadJobs(t, a, jobsBefore, "thr-c12321-a"); len(got) != 0 {
+			t.Fatalf("c12321: former owner A should not be woken, got %v", got)
+		}
+		if got := threadJobs(t, a, jobsBefore, "thr-c12321-b"); len(got) != 1 {
+			t.Fatalf("c12321: current owner B jobs = %v, want 1", got)
+		}
+	})
+
+	t.Run("parkStageMessage delivers to newly live takeover owner instead of dropping prompt", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+		collab := a.user("collab-c12321-park", false)
+		if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		rnCollab := a.runner(collab, "box-collab", nil)
+		execWake(t, a, `UPDATE runners SET features = '["t3_message","tmux_message"]', last_seen_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), rnCollab.ID)
+
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "c12321 park takeover race"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/c12321-park", "/work/c12321-park")
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("StartStructuredWorkflow: %v", err)
+		}
+
+		// Snapshot holds ended session A; before parkStageMessage runs, live
+		// collaborator session B takes over the stage in the DB.
+		sA := t3Session(t, a, "agy-c12321-park-a", "/work/c12321-pa", "thr-c12321-park-a", iss.ID)
+		staleSnapshot := runs[0]
+		staleSnapshot.State = stages.StateRevising
+		staleSnapshot.SessionID = &sA.Session
+		endWake(t, a, sA.Session)
+
+		collabAg := &Actor{User: collab.User, Agent: "google/antigravity"}
+		sBID := a.s.EnsureCLISessionWithDelivery(a.ctx, collabAg, "agy-c12321-park-b", "box-collab", "antigravity", "/work/c12321-pb", "gemini-4-neon", "high", "thr-c12321-park-b", "")
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ?, state = ? WHERE id = ?`, sBID, stages.StateRevising, runs[0].ID)
+
+		stepKey := fmt.Sprintf("stage:%d:r%d:%s", runs[0].ID, runs[0].ReviewRound, stages.StateRevising)
+		jobsBefore := len(a.jobs)
+		if ok := a.s.parkStageMessage(a.ctx, iss.Issue, staleSnapshot, "handoff prompt after park race", stepKey); !ok {
+			t.Fatal("c12321: parkStageMessage returned false")
+		}
+		a.s.Wait()
+
+		var msgSess int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ?`, stepKey).Scan(&msgSess); err != nil {
+			t.Fatalf("c12321: expected stage message queued for B, got err: %v", err)
+		}
+		if msgSess != sBID {
+			t.Fatalf("c12321: parked stage message session_id = %d, want live takeover owner B %d", msgSess, sBID)
+		}
+		if got := threadJobs(t, a, jobsBefore, "thr-c12321-park-b"); len(got) != 1 {
+			t.Fatalf("c12321: live takeover owner B jobs = %v, want 1", got)
+		}
+	})
+}

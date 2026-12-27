@@ -1293,13 +1293,6 @@ func (s *Service) personDecidedFindings(ctx context.Context, auditID int64) (map
 	return out, rows.Err()
 }
 
-// isDirectPerson reports whether actor is a direct human (web or own terminal)
-// rather than an agent token, human-token agent shell, session, automation, or
-// SystemActor (WP-2353).
-func isDirectPerson(actor *Actor) bool {
-	return actor != nil && actor.User != nil && actor.User.ID > 0 && actor.RequirePersonDirect("structured workflow override") == nil
-}
-
 // isVerifiedIndependentStageRejection reports whether f is a strength-verified,
 // evidence-backed rejection by an independent cross-family agent distinct from
 // the stage author (WP-2353). Fails closed when the stage author or their model
@@ -2160,10 +2153,6 @@ func latestStageAuthorSession(stage StructuredStageRun) int64 {
 // WP-2679, Audit 5839.2, Audit 5842.3). Transient DB read errors are returned
 // so callers never drop author isolation or lose a stage wakeup on a brief read
 // fault (Audit 5923.1, 5923.2).
-func stageStateIsActive(state string) bool {
-	return state == stages.StatePending || state == stages.StateWorking || state == stages.StateReviewing || state == stages.StateRevising
-}
-
 // reloadStageBinding reloads the live DB session_id, state, review_round, and
 // reflexion_json for stage when stage.ID > 0. Returns hasRow=false on
 // sql.ErrNoRows (e.g. synthetic unit tests).
@@ -2465,7 +2454,7 @@ func (s *Service) resolveLiveStageSessionOnce(ctx context.Context, iss *Issue, s
 	if !st.pushLive {
 		return quietFallback, false, nil
 	}
-	if hasStageRow && stageStateIsActive(curState) {
+	if hasStageRow && stages.IsActive(curState) {
 		var rebound bool
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
 			var res sql.Result
@@ -2637,7 +2626,7 @@ func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage 
 
 func (s *Service) queueStageSessionMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, sessionID int64, notifyIfQueued bool, body, stepKey string) bool {
 	now := s.nowMS()
-	var dropped, ownershipChanged bool
+	var dropped, ownershipChanged, stageOwnerVerified bool
 	// Stage prompts and status notices are Waypoint-generated (and may embed
 	// agent-written Reflexion notes), so created_by must stay NULL (FromPerson=false;
 	// Audit 5839.3) and never lift quota-guard stops or disarm command guards.
@@ -2656,9 +2645,12 @@ func (s *Service) queueStageSessionMessage(ctx context.Context, iss *Issue, stag
 					dropped = true
 					return nil
 				}
-				if stageStateIsActive(curState) && curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != sessionID {
-					ownershipChanged = true
-					return nil
+				if stages.IsActive(curState) && curSess.Valid && curSess.Int64 > 0 {
+					if curSess.Int64 != sessionID {
+						ownershipChanged = true
+						return nil
+					}
+					stageOwnerVerified = true
 				}
 			}
 		}
@@ -2668,16 +2660,17 @@ func (s *Service) queueStageSessionMessage(ctx context.Context, iss *Issue, stag
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			// If parkStageMessage queued this exact step_key on an ended or
-			// superseded T3 session and it has not been sent yet, move it onto
-			// the live session now so delivery succeeds immediately rather than
+			// If this exact step_key is still queued on an ended/superseded
+			// session — or on a former owner session after takeover to the
+			// verified current stage owner (c12321) — move it onto the live
+			// session now so delivery succeeds immediately rather than
 			// stranding until rehome (Audit 6016.2, Audit 6318.2, c12165).
 			if _, err := t.ExecContext(ctx, `UPDATE session_messages
 				SET session_id = ?, body = ?, batch_until = NULL
 				WHERE step_key = ? AND state = 'queued' AND session_id != ?
-				  AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = session_messages.session_id
-					AND (x.ended_at IS NOT NULL OR x.state = ? OR (x.t3_thread_id != '' AND NOT `+isCurrentT3ThreadHeadXSQL+`)))`,
-				sessionID, body, stepKey, sessionID, SessionEnded); err != nil {
+				  AND (? OR EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = session_messages.session_id
+					AND (x.ended_at IS NOT NULL OR x.state = ? OR (x.t3_thread_id != '' AND NOT `+isCurrentT3ThreadHeadXSQL+`))))`,
+				sessionID, body, stepKey, sessionID, stageOwnerVerified, SessionEnded); err != nil {
 				return err
 			}
 		}
@@ -2713,6 +2706,97 @@ func (s *Service) queueStageSessionMessage(ctx context.Context, iss *Issue, stag
 	return true
 }
 
+// parkStageMessage keeps a stage prompt or notice that found no live session
+// when the stage's session (or ReflexionKindSessionOwner.AuthorSession when
+// unbound by UnbindSessionTx) is an ended T3 session (for thread reconnect) or
+// an ended non-T3 session within orphanMessageAge with a worktree cwd (for
+// moveOrphanMessages; Audit 6036.2). When the stage is unbound (session_id IS
+// NULL), it also falls back to issue-bound waiting T3/worktree sessions via
+// issueWakeTargets (WP-2679 + WP-2737). If another live session took over the
+// stage between resolveLiveStageSession returning nil and reloadStageBinding,
+// it delivers to that live owner instead of dropping the prompt (c12321).
+// It reports false on a fault worth retrying.
+func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {
+	if stage.ID > 0 {
+		_, curState, curRound, hasStageRow, err := reloadStageBinding(ctx, s.db.R, &stage)
+		if err != nil {
+			s.log.WarnContext(ctx, "structured stage: reload stage binding to keep a message", "stage", stage.ID, "err", err)
+			return false
+		}
+		if !hasStageRow {
+			return true
+		}
+		if kind, idStr := stepKeySource(stepKey); kind == "stage" && idStr == itoa64(stage.ID) && !stageMessageCurrentRow(stepKey, curState, curRound) {
+			return true
+		}
+	}
+	hasBoundSession := stage.SessionID != nil && *stage.SessionID > 0
+	var sid int64
+	if hasBoundSession {
+		sid = *stage.SessionID
+	} else {
+		sid = latestStageAuthorSession(stage)
+	}
+	if sid > 0 {
+		st, err := s.readSessionWakeState(ctx, sid)
+		if err != nil {
+			s.log.WarnContext(ctx, "structured stage: read session to keep a message for", "stage", stage.ID, "session", sid, "err", err)
+			return false
+		}
+		if hasBoundSession && st.pushLive {
+			ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
+			if err != nil {
+				s.log.WarnContext(ctx, "structured stage: check visibility for newly live owner", "stage", stage.ID, "session", sid, "err", err)
+				return false
+			}
+			if ok {
+				return s.queueStageSessionMessage(ctx, iss, stage, sid, false, body, stepKey)
+			}
+			return true
+		}
+		if (st.ended || st.superseded) && (st.t3Thread != "" || st.worktreeRestartable(s.nowMS())) {
+			ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
+			if err != nil {
+				s.log.WarnContext(ctx, "structured stage: check visibility to keep a message", "stage", stage.ID, "session", sid, "err", err)
+				return false
+			}
+			if ok {
+				if _, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false); err != nil {
+					s.log.WarnContext(ctx, "structured stage: keep message for session", "stage", stage.ID, "session", sid, "err", err)
+					return false
+				}
+				s.rehomeThreadWakeups(ctx)
+				return true
+			}
+			if hasBoundSession {
+				return true
+			}
+		} else if hasBoundSession {
+			return true
+		}
+	}
+	if hasBoundSession {
+		return true
+	}
+	live, parked, err := s.issueWakeTargets(ctx, iss.ID, iss.ProjectID, 0)
+	if err != nil {
+		s.log.WarnContext(ctx, "structured stage: lookup issue wake targets to keep a message", "stage", stage.ID, "issue", iss.ID, "err", err)
+		return false
+	}
+	if len(live) > 0 {
+		return s.queueStageSessionMessage(ctx, iss, stage, live[0], false, body, stepKey)
+	}
+	if len(parked) == 0 {
+		return true
+	}
+	if _, err := s.queueMessage(ctx, parked[0], body, stepKey, messageFrom{}, false); err != nil {
+		s.log.WarnContext(ctx, "structured stage: keep message for waiting session", "stage", stage.ID, "session", parked[0], "err", err)
+		return false
+	}
+	s.rehomeThreadWakeups(ctx)
+	return true
+}
+
 // scheduleFreshStageStep arms a real autopilot_steps row with WaitStageHandoff
 // and pins next_issue = stage.IssueID so advanceStep handles busy retries,
 // usage pauses, offline runners, and Worktree pinning without ever losing stage
@@ -2729,7 +2813,7 @@ func (s *Service) scheduleFreshStageStep(ctx context.Context, x *AgentSession, p
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if err == nil && (!stageStateIsActive(curState) || (curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != x.ID)) {
+			if err == nil && (!stages.IsActive(curState) || (curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != x.ID)) {
 				return ErrConflict
 			}
 		}

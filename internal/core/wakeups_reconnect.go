@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 )
 
 type wakeTargetCandidate struct {
@@ -365,83 +367,6 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 	return nil, nil, nil
 }
 
-// parkStageMessage keeps a stage prompt or notice that found no live session
-// when the stage's session (or ReflexionKindSessionOwner.AuthorSession when
-// unbound by UnbindSessionTx) is an ended T3 session (for thread reconnect) or
-// an ended non-T3 session within orphanMessageAge with a worktree cwd (for
-// moveOrphanMessages; Audit 6036.2). When the stage is unbound (session_id IS
-// NULL), it also falls back to issue-bound waiting T3/worktree sessions via
-// issueWakeTargets (WP-2679 + WP-2737). It reports false on a fault worth retrying.
-func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {
-	if stage.ID > 0 {
-		_, curState, curRound, hasStageRow, err := reloadStageBinding(ctx, s.db.R, &stage)
-		if err != nil {
-			s.log.WarnContext(ctx, "structured stage: reload stage binding to keep a message", "stage", stage.ID, "err", err)
-			return false
-		}
-		if !hasStageRow {
-			return true
-		}
-		if kind, idStr := stepKeySource(stepKey); kind == "stage" && idStr == strconv.FormatInt(stage.ID, 10) && !stageMessageCurrentRow(stepKey, curState, curRound) {
-			return true
-		}
-	}
-	hasBoundSession := stage.SessionID != nil && *stage.SessionID > 0
-	var sid int64
-	if hasBoundSession {
-		sid = *stage.SessionID
-	} else {
-		sid = latestStageAuthorSession(stage)
-	}
-	if sid > 0 {
-		st, err := s.readSessionWakeState(ctx, sid)
-		if err != nil {
-			s.log.WarnContext(ctx, "structured stage: read session to keep a message for", "stage", stage.ID, "session", sid, "err", err)
-			return false
-		}
-		if (st.ended || st.superseded) && (st.t3Thread != "" || st.worktreeRestartable(s.nowMS())) {
-			ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
-			if err != nil {
-				s.log.WarnContext(ctx, "structured stage: check visibility to keep a message", "stage", stage.ID, "session", sid, "err", err)
-				return false
-			}
-			if ok {
-				if _, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false); err != nil {
-					s.log.WarnContext(ctx, "structured stage: keep message for session", "stage", stage.ID, "session", sid, "err", err)
-					return false
-				}
-				s.rehomeThreadWakeups(ctx)
-				return true
-			}
-			if hasBoundSession {
-				return true
-			}
-		} else if hasBoundSession {
-			return true
-		}
-	}
-	if hasBoundSession {
-		return true
-	}
-	live, parked, err := s.issueWakeTargets(ctx, iss.ID, iss.ProjectID, 0)
-	if err != nil {
-		s.log.WarnContext(ctx, "structured stage: lookup issue wake targets to keep a message", "stage", stage.ID, "issue", iss.ID, "err", err)
-		return false
-	}
-	if len(live) > 0 {
-		return s.queueStageSessionMessage(ctx, iss, stage, live[0], false, body, stepKey)
-	}
-	if len(parked) == 0 {
-		return true
-	}
-	if _, err := s.queueMessage(ctx, parked[0], body, stepKey, messageFrom{}, false); err != nil {
-		s.log.WarnContext(ctx, "structured stage: keep message for waiting session", "stage", stage.ID, "session", parked[0], "err", err)
-		return false
-	}
-	s.rehomeThreadWakeups(ctx)
-	return true
-}
-
 // rehomeOneWakeup verifies currency and visibility for a parked wakeup on from
 // and either cancels it (stale/unauthorized) or moves it to live session to,
 // rebinding any active structured stage and waking to when the row moved.
@@ -466,7 +391,7 @@ func (s *Service) rehomeOneWakeup(ctx context.Context, id, from, to, userID int6
 				err := t.QueryRowContext(ctx, `SELECT session_id, state, review_round FROM structured_stage_runs WHERE id = ?`, stageRunID).
 					Scan(&curSess, &curState, &curRound)
 				if errors.Is(err, sql.ErrNoRows) || (err == nil && (!stageMessageCurrentRow(key, curState, curRound) ||
-					(stageStateIsActive(curState) && curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != from && curSess.Int64 != to))) {
+					(stages.IsActive(curState) && curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != from && curSess.Int64 != to))) {
 					// Stage vanished, advanced, or was taken over by another
 					// session while parked on from: cancel rather than waking
 					// the former owner's successor (c12241).

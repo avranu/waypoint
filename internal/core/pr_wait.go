@@ -197,90 +197,73 @@ const (
 	prMergeReconcileMax = 30
 )
 
-// CheckArmedHeads reads armed and merge-subscribed open pull requests that
-// nothing has refreshed for ten minutes from the forge: a missed push or merge
-// webhook would otherwise leave one stale for hours (WP-163, WP-2737). Each
-// bucket advances an atomic ID cursor so repeated forge errors on older PRs
-// cannot starve later ones (c12233).
-func (s *Service) CheckArmedHeads(ctx context.Context) {
-	s.expirePRMergeSubscriptions(ctx)
-	nowMS := s.nowMS()
-	cutoff := nowMS - armedReconcileEvery.Milliseconds()
-	seen := map[int64]bool{}
-	reconcileBucket := func(cursor *atomic.Int64, limit int, query string, args ...any) {
-		queryPage := func(after int64) ([]int64, bool) {
-			qargs := append(append([]any{}, args...), after, limit)
-			rows, err := s.db.R.QueryContext(ctx, query, qargs...)
-			if err != nil {
-				s.log.WarnContext(ctx, "check armed heads: query", "err", err)
-				return nil, false
-			}
-			defer rows.Close()
-			var ids []int64
-			for rows.Next() {
-				var id int64
-				if serr := rows.Scan(&id); serr != nil {
-					s.log.WarnContext(ctx, "check armed heads: scan", "err", serr)
-					continue
-				}
-				ids = append(ids, id)
-			}
-			if rerr := rows.Err(); rerr != nil {
-				s.log.WarnContext(ctx, "check armed heads: iterate", "err", rerr)
-			}
-			return ids, true
+// reconcilePRBucket refreshes up to limit pull requests selected by query from
+// the forge, advancing cursor past each visited PR ID so repeated forge errors
+// on older PRs cannot starve later ones (WP-163, WP-2737, c12233).
+func (s *Service) reconcilePRBucket(ctx context.Context, cursor *atomic.Int64, limit int, seen map[int64]bool, query string, args ...any) {
+	queryPage := func(after int64) ([]int64, bool) {
+		qargs := append(append([]any{}, args...), after, limit)
+		rows, err := s.db.R.QueryContext(ctx, query, qargs...)
+		if err != nil {
+			s.log.WarnContext(ctx, "check armed heads: query", "err", err)
+			return nil, false
 		}
-		startAfter := cursor.Load()
-		ids, ok := queryPage(startAfter)
+		defer rows.Close()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if serr := rows.Scan(&id); serr != nil {
+				s.log.WarnContext(ctx, "check armed heads: scan", "err", serr)
+				continue
+			}
+			ids = append(ids, id)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			s.log.WarnContext(ctx, "check armed heads: iterate", "err", rerr)
+		}
+		return ids, true
+	}
+	startAfter := cursor.Load()
+	ids, ok := queryPage(startAfter)
+	if !ok {
+		return
+	}
+	if len(ids) == 0 && startAfter > 0 {
+		cursor.Store(0)
+		ids, ok = queryPage(0)
 		if !ok {
 			return
 		}
-		if len(ids) == 0 && startAfter > 0 {
-			cursor.Store(0)
-			ids, ok = queryPage(0)
-			if !ok {
-				return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var lastDone int64
+	for i, id := range ids {
+		if ctx.Err() != nil {
+			if i > 0 {
+				cursor.Store(lastDone)
 			}
-		}
-		if len(ids) == 0 {
 			return
 		}
-		var lastDone int64
-		for i, id := range ids {
-			if ctx.Err() != nil {
-				if i > 0 {
-					cursor.Store(lastDone)
+		if !seen[id] {
+			seen[id] = true
+			pr, err := s.prByID(ctx, s.db.R, id)
+			if err != nil {
+				if !errors.Is(err, ErrNotFound) {
+					s.log.WarnContext(ctx, "check armed heads: load pull request", "pr", id, "err", err)
 				}
-				return
+			} else {
+				s.prWaitRead(ctx, pr, true)
 			}
-			if !seen[id] {
-				seen[id] = true
-				pr, err := s.prByID(ctx, s.db.R, id)
-				if err != nil {
-					if !errors.Is(err, ErrNotFound) {
-						s.log.WarnContext(ctx, "check armed heads: load pull request", "pr", id, "err", err)
-					}
-				} else {
-					s.prWaitRead(ctx, pr, true)
-				}
-			}
-			lastDone = id
 		}
-		if len(ids) < limit {
-			cursor.Store(0)
-		} else {
-			cursor.Store(lastDone)
-		}
+		lastDone = id
 	}
-	reconcileBucket(&s.armedReconcileAfterID, armedReconcileMax, `SELECT id FROM pull_requests
-		WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ? AND id > ?
-		ORDER BY id ASC LIMIT ?`, cutoff)
-	reconcileBucket(&s.prMergeReconcileAfterID, prMergeReconcileMax, `SELECT id FROM pull_requests
-		WHERE state IN ('open', 'draft')
-		  AND EXISTS (SELECT 1 FROM pr_merge_subscriptions ms WHERE ms.pr_id = pull_requests.id AND ms.state = ? AND ms.expires_at > ?)
-		  AND updated_at < ? AND id > ?
-		ORDER BY id ASC LIMIT ?`, PRMergeSubWaiting, nowMS, cutoff)
-	s.retryPendingPRMergeSubscriptions(ctx)
+	if len(ids) < limit {
+		cursor.Store(0)
+	} else {
+		cursor.Store(lastDone)
+	}
 }
 
 // prWaitRead is prWaitRefresh; force skips the rate limit. It returns the
