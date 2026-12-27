@@ -53,7 +53,8 @@ func TestQuotaSkipOnlyPassLaunchesNoCouncilSibling(t *testing.T) {
 
 	siblings := func() []string {
 		t.Helper()
-		rows, err := a.s.db.R.Query(`SELECT target_family FROM code_audits WHERE request_key LIKE ? ORDER BY id`, roundFamilyPrefix(roundID))
+		famLo, famHi := roundFamilyRange(roundID)
+		rows, err := a.s.db.R.Query(`SELECT target_family FROM code_audits WHERE request_key >= ? AND request_key < ? ORDER BY id`, famLo, famHi)
 		if err != nil {
 			t.Fatal(err)
 		}

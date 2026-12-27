@@ -26,11 +26,21 @@ var runnerOnline = func(ctx context.Context, s *Service, ownerID int64, machine 
 // runnerOnMachine is the person's runner on a session's machine: a runner is
 // named after its host unless given another name (WP-D17).
 func (s *Service) runnerOnMachine(ctx context.Context, ownerID int64, machine string) *Runner {
-	all, err := s.ownerRunners(ctx, ownerID)
+	r, err := s.runnerOnMachineQ(ctx, s.db.R, ownerID, machine)
 	if err != nil {
 		return nil
 	}
-	return runnerNamed(all, machine)
+	return r
+}
+
+// runnerOnMachineQ is runnerOnMachine on a caller-provided queryer, returning
+// DB/context errors instead of conflating them with "no runner registered".
+func (s *Service) runnerOnMachineQ(ctx context.Context, q queryer, ownerID int64, machine string) (*Runner, error) {
+	all, err := s.ownerRunnersQ(ctx, q, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	return runnerNamed(all, machine), nil
 }
 
 // runnerNamed is the runner called machine in all, an online one first.

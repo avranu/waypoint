@@ -214,9 +214,21 @@ func TestRun(t *testing.T) {
 	if err := json.Unmarshal([]byte(run("-json", "-edge", "pr>issues")), &one); err != nil || len(one) != 3 {
 		t.Errorf("-json -edge: %v %+v", err, one)
 	}
+	up := dir + "/upward.txt"
+	if out := run("-write-upward", "-allow-new-upward", "-upward", up); out != "" {
+		t.Errorf("-write-upward wrote to stdout:\n%s", out)
+	}
+	if b, err := os.ReadFile(up); err != nil || !strings.Contains(string(b), "\npr>issues\n") {
+		t.Errorf("-write-upward -upward: %v\n%s", err, b)
+	}
+	if err := Run([]string{"-dir", fixtureDir, "-groups", groups, "-write-upward", "-allow-new-upward"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "name another -upward") {
+		t.Errorf("-write-upward with foreign -dir/-groups: got %v, want guard refusal", err)
+	}
 	for _, bad := range [][]string{
 		{"-edge", "nope"}, {"-edge", "pr>"}, {"stray"}, {"-groups", dir + "/missing"},
 		{"-json", "-affinity", "-group", "pr"},
+		{"-write-upward", "-allow-new-upward", "-suggest-order", "-upward", up},
+		{"-write-upward", "-allow-new-upward", "-per-file", "-upward", up},
 	} {
 		if err := Run(append([]string{"-dir", fixtureDir, "-groups", groups}, bad...), io.Discard, io.Discard); err == nil {
 			t.Errorf("%v accepted", bad)
@@ -280,13 +292,20 @@ func TestLoadIgnoresTheHostTarget(t *testing.T) {
 	}
 }
 
-// A package that does not compile gives no map: go list fails on it before
-// the type check does.
+// A package with type errors gives no map in Run, while Load itself collects
+// dependency export data without compiling the target package so edits to a
+// large target package do not pay a full recompile on every check.
 func TestBrokenPackageFails(t *testing.T) {
 	dir := module(t, map[string]string{
-		"pr.go":     "package m\n\nfunc g() { missing() }\n",
+		"pr.go":     "package m\n\nimport \"fmt\"\n\nfunc g() { _ = fmt.Sprint; missing() }\n",
 		"groups.in": "kernel: pr.go\n",
 	})
+	// Load must not fail in go list by compiling the target package: go/types
+	// reports the error directly via TypeErrors.
+	ld := load(t, dir, "kernel: pr.go\n")
+	if ld.TypeErrors != 1 {
+		t.Errorf("Load TypeErrors = %d, want 1", ld.TypeErrors)
+	}
 	var out bytes.Buffer
 	err := Run([]string{"-dir", dir, "-groups", dir + "/groups.in"}, &out, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "undefined: missing") || out.Len() != 0 {

@@ -996,7 +996,10 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 		if err != nil || !sessEnded || sess == nil {
 			return ""
 		}
-		rn := s.runnerOnMachine(ctx, userID, cmp(machine, sess.Machine))
+		rn, err := s.runnerOnMachineQ(ctx, q, userID, cmp(machine, sess.Machine))
+		if err != nil {
+			return ""
+		}
 		var workDirs []string
 		if rn != nil && rn.WorkDir != "" {
 			workDirs = append(workDirs, rn.WorkDir)
@@ -1007,7 +1010,10 @@ func (s *Service) staleMootNote(ctx context.Context, q queryer, reqID, userID in
 			}
 			dir := cmp(c.Dir, sess.Cwd)
 			if clean, isJob := isJobWorktree(dir, rn); isJob {
-				if _, derr := s.commandDirOn(ctx, userID, rn, dir, sess.Repo); derr != nil {
+				if _, derr := s.commandDirOnQ(ctx, q, userID, rn, dir, sess.Repo); derr != nil {
+					if !isNoRunnableCheckoutErr(derr) {
+						return ""
+					}
 					return fmt.Sprintf("Closed automatically: filed in deleted runner job worktree %s with no runnable checkout after the session ended.", clean)
 				}
 			}

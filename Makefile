@@ -8,7 +8,7 @@ GOVULNCHECK_VERSION ?= v1.9.0
 ACTIONLINT_VERSION ?= v1.7.12
 KUBECONFORM_VERSION ?= v0.8.0
 
-.PHONY: e2e e2e-webkit all build web server cli cross-check test test-all lint golint wplint wplint-code wplint-repo coremap sast vuln check check-all prepush prepush-go prepush-ops prepush-web tools ci-image ops-lint dev docker deploy deploy-remote rollback-remote deploy-status restart-remote need-deploy-host release-dry-run clean help
+.PHONY: e2e e2e-webkit all build web server cli cross-check test test-all lint golint wplint wplint-code wplint-repo coremap coremap-upward sast vuln check check-all prepush prepush-go prepush-ops prepush-web tools ci-image ops-lint dev docker deploy deploy-remote rollback-remote deploy-status restart-remote need-deploy-host release-dry-run clean help
 
 all: build
 
@@ -55,6 +55,10 @@ SLOT ?= $(shell echo ",$$WAYPOINT_SLOTS_HELD" | grep -q ",tests=" || { wp slot -
 SLOTTED := $(or $(SLOT),$(WAYPOINT_SLOTS_HELD))
 GOLANGCI_CONCURRENCY ?= $(if $(SLOTTED),2,)
 GOLANGCI_MEMLIMIT ?= $(if $(SLOTTED),4GiB,)
+# Bound gosec concurrency (default 2) so CI containers with 3-core cgroup
+# quotas do not spawn runtime.NumCPU() (24-64) goroutines and burn 11x CPU /
+# 2.95 GiB RSS alongside wplint and cross-check (WP-2308).
+GOSEC_CONCURRENCY ?= 2
 # These two narrow what golint checks, so only a make command line (as
 # .waypoint/test passes them) sets them; a stale value exported in a shell or
 # CI environment must not skip vet or scope the lint unnoticed.
@@ -115,6 +119,9 @@ wplint-code: ## Waypoint's own analyzers over cmd and internal (WPLINTPKGS narro
 coremap: ## map the references between internal/core's file groups (CORE_ARGS="-group pr" or "-edge 'pr>issues'"; see internal/coremap/doc.go)
 	$(SLOT) go run ./cmd/coremap $(CORE_ARGS)
 
+coremap-upward: ## regenerate internal/coremap/upward.txt, the baseline of upward group pairs TestNoNewUpwardReferences compares against (pass CORE_ARGS=-allow-new-upward after reordering groups.txt)
+	$(SLOT) go run ./cmd/coremap -write-upward $(CORE_ARGS)
+
 cross-check: ## build wp for windows/amd64 and darwin/arm64 (no output)
 	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp & p1=$$!; \
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/wp & p2=$$!; \
@@ -139,7 +146,7 @@ prepush-web:
 	cd web && $(WEBDEPS) && npm run typecheck && npm run format:check
 
 sast: ## gosec SAST (accepted findings are marked `#nosec <rule> -- why`)
-	$(GOTOOLS) $(SLOT) gosec -exclude=G104 -exclude-dir=testdata $(GOPKGS)
+	$(GOTOOLS) $(SLOT) gosec $(if $(GOSEC_CONCURRENCY),-concurrency=$(GOSEC_CONCURRENCY)) -exclude=G104 -exclude-dir=testdata $(GOPKGS)
 
 vuln: ## govulncheck: fails only for called vulnerabilities this tree adds over origin/main (deploy/advisories.sh)
 	$(GOTOOLS) deploy/advisories.sh check go pr

@@ -1,6 +1,7 @@
 package wplint
 
 import (
+	"go/ast"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,7 +49,7 @@ func runCoreLayers(pass *analysis.Pass) (any, error) {
 	dom := coreDomain(self)
 	at := slices.Index(coreOrder, dom)
 	r := newReporter(pass)
-	for _, f := range pass.Files {
+	checkFile := func(f *ast.File) {
 		for _, imp := range f.Imports {
 			p, _ := strconv.Unquote(imp.Path.Value)
 			switch {
@@ -70,6 +71,14 @@ func runCoreLayers(pass *analysis.Pass) (any, error) {
 				}
 			}
 		}
+	}
+	hasTests := false
+	for _, f := range pass.Files {
+		hasTests = hasTests || isTestFile(pass, f)
+		checkFile(f)
+	}
+	if !hasTests && fastTestScanEnabled() {
+		scanTestFilesForCoreLayers(pass, r, checkFile)
 	}
 	return nil, nil
 }
