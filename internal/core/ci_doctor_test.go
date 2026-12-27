@@ -1015,4 +1015,35 @@ func TestCIDoctorDetectsUrgentCandidateNotOnUrgentLane(t *testing.T) {
 	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 1 {
 		t.Errorf("ActionJobs failure clobbered gauges to (routed=%v, missed=%v), want (0, 1)", gotR, gotM)
 	}
+	// c12441: with no configured or reported pool, a failed runner read says
+	// nothing about the lane and must not clobber the gauges either.
+	e.s.noteUrgentLaneMetrics(e.ctx, &ciSnapshot{
+		runners: map[int64]ciRunners{f.ID: {err: errors.New("ActionRunners 502")}},
+		repos:   []*ciRepoData{{ref: ciRepoRef{forge: f, repo: "acme/app"}}},
+	})
+	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 1 {
+		t.Errorf("ActionRunners failure clobbered gauges to (routed=%v, missed=%v), want (0, 1)", gotR, gotM)
+	}
+	// Likewise a failed pull request read, for a run only labels could place.
+	e.s.noteUrgentLaneMetrics(e.ctx, &ciSnapshot{
+		prsUnread: true,
+		pools: map[int64][]CIPoolRunner{
+			f.ID: {{Name: "runner-1", Labels: []string{"forgejo-ci-urgent"}, Capacity: 2}},
+		},
+		repos: []*ciRepoData{{
+			ref:    ciRepoRef{forge: f, repo: "acme/app"},
+			active: []ActionRun{{ID: 305, Status: "waiting", Event: "pull_request"}},
+		}},
+	})
+	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 1 {
+		t.Errorf("pull request read failure clobbered gauges to (routed=%v, missed=%v), want (0, 1)", gotR, gotM)
+	}
+	// A token that may not list runners never will: the gauges still follow.
+	e.s.noteUrgentLaneMetrics(e.ctx, &ciSnapshot{
+		runners: map[int64]ciRunners{f.ID: {err: errRunnersHidden}},
+		repos:   []*ciRepoData{{ref: ciRepoRef{forge: f, repo: "acme/app"}}},
+	})
+	if gotR, gotM := gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("routed")), gaugeVal(t, ciUrgentLaneRuns.WithLabelValues("missed")); gotR != 0 || gotM != 0 {
+		t.Errorf("hidden runners kept gauges at (routed=%v, missed=%v), want (0, 0)", gotR, gotM)
+	}
 }

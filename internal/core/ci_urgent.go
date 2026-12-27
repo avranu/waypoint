@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -73,13 +74,21 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 		if urgentForge[fid] {
 			continue
 		}
+		rr := snap.runners[fid]
 		var forgeRunners []ActionRunner
-		if rr := snap.runners[fid]; rr.err == nil {
+		if rr.err == nil {
 			forgeRunners = rr.list
 		}
 		_, runners := ciPoolModel(snap.pools[fid], forgeRunners, 1)
-		if rp := reportedPool(hosts[fid], snap.pools[fid], 1); rp != nil {
+		rp := reportedPool(hosts[fid], snap.pools[fid], 1)
+		if rp != nil {
 			runners = rp
+		} else if len(snap.pools[fid]) == 0 && rr.err != nil && !errors.Is(rr.err, errRunnersHidden) && !noActions(rr.err) {
+			// Runner discovery failed and no pool says whether this forge has
+			// an urgent lane; keep the last complete gauge reading. A token
+			// that may not list runners never will, so it doesn't hold the
+			// gauges back.
+			return
 		}
 		for _, rn := range runners {
 			if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
@@ -104,6 +113,11 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 				eventPRKnown: run.EventHasPR, eventPRUrgent: run.EventUrgent}
 			if pr, found := snap.prs[ciPRKey(fid, d.ref.repo, ref.SHA)]; found {
 				ref.PR = &pr
+			}
+			if snap.prsUnread && !run.EventHasPR && (run.Event == "pull_request" || run.Event == "pull_request_target") {
+				// Only the pull request's labels could say whether this run is
+				// urgent, and they weren't read; keep the last complete gauge.
+				return
 			}
 			if !ciRefWantsUrgent(ref) {
 				continue

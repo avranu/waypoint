@@ -387,6 +387,8 @@ type ciSnapshot struct {
 	runners map[int64]ciRunners
 	pools   map[int64][]CIPoolRunner
 	prs     map[string]CIPRRef
+	// prsUnread: reading prs failed, so a run with none may still have one.
+	prsUnread bool
 }
 
 // CIBoard reads (or reuses) what CI is doing and lays it out for actor.
@@ -903,6 +905,7 @@ func (s *Service) ciPullRequests(ctx context.Context, snap *ciSnapshot) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, url, title, head_sha, labels FROM pull_requests
 		WHERE head_sha != '' AND (state IN ('open','draft') OR updated_at > ?)`, since)
 	if err != nil {
+		snap.prsUnread = true
 		return
 	}
 	defer rows.Close()
@@ -915,7 +918,12 @@ func (s *Service) ciPullRequests(ctx context.Context, snap *ciSnapshot) {
 			_ = json.Unmarshal([]byte(rawLabels), &labels)
 			pr.Urgent = hasLabel(labels, CIUrgentLabel)
 			snap.prs[ciPRKey(fid, repo, sha)] = pr
+		} else {
+			snap.prsUnread = true
 		}
+	}
+	if rows.Err() != nil {
+		snap.prsUnread = true
 	}
 }
 
