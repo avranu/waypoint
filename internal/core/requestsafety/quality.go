@@ -26,34 +26,38 @@ type QualityCheck struct {
 	Issues        []string `json:"issues,omitempty"`
 }
 
-// AssessAnswer evaluates a safety model's raw structured answer against the
-// deterministic rule hits, reporting factual contract violations and rule
-// agreement without brittle heuristic proxies. When promptTruncated is true,
-// rule misses are not reported because a rule match may have fallen past the
-// prompt truncation budget where the model could not see it.
-func AssessAnswer(rules []string, ans ModelAnswer, promptTruncated bool) QualityCheck {
-	cleanFlags := CleanFlags(ans.Flags)
-
+// AssessContract evaluates a safety model's cleaned flags and reason against
+// the shared output contract (only known flags from allowedFlags, and a
+// non-empty reason whenever any flag is returned). Shared by both request and
+// task safety screens.
+func AssessContract(allowedFlags, cleanFlags []string, reason string) QualityCheck {
 	var qc QualityCheck
-	if len(rules) > 0 {
-		if len(cleanFlags) > 0 {
-			qc.RuleAgreement = RuleAgree
-		} else if !promptTruncated {
-			qc.RuleAgreement = RuleMissed
-		}
-	}
-
 	for _, f := range cleanFlags {
-		if !slices.Contains(Flags, f) {
+		if !slices.Contains(allowedFlags, f) {
 			qc.Issues = append(qc.Issues, IssueUnknownFlag)
 			break
 		}
 	}
-
-	if len(cleanFlags) > 0 && strings.TrimSpace(ans.Reason) == "" {
+	if len(cleanFlags) > 0 && strings.TrimSpace(reason) == "" {
 		qc.Issues = append(qc.Issues, IssueEmptyReason)
 	}
-
 	qc.Valid = len(qc.Issues) == 0
+	return qc
+}
+
+// AssessAnswer evaluates a request-safety model's raw structured answer against
+// the output contract and any high-signal actionable deterministic rules that
+// were visible in prompt (excluding prose-only mentions and payloads cut off by
+// prompt truncation).
+func AssessAnswer(in Input, prompt string, ans ModelAnswer) QualityCheck {
+	cleanFlags := CleanFlags(ans.Flags)
+	qc := AssessContract(Flags, cleanFlags, ans.Reason)
+	if len(MatchVisibleActionableRules(in, prompt)) > 0 {
+		if len(cleanFlags) > 0 {
+			qc.RuleAgreement = RuleAgree
+		} else {
+			qc.RuleAgreement = RuleMissed
+		}
+	}
 	return qc
 }

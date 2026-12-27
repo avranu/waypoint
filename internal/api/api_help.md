@@ -221,6 +221,7 @@ The queue and its controls (WP-D15; people only, except reading):
 A project's owners stop agents taking new work there with settings.agents_paused.
 A project's settings.audit_prs (off by default, WP-355) has Waypoint audit its members' pull requests when they open and when
 they are marked ready at a new head; see "Audits" below and WP design #353.
+A project's settings.no_pr_overlap_reconcile (false by default; CLI `wp settings set pr_overlap_reconcile off`) turns off proactive PR overlap detection and reconciliation and releases pre-push merge holds (post-push safety holds remain). Project setting changes via `PATCH /api/v1/projects/{key}` write an audit log entry (`project.settings` or `project.agents_paused`/`project.agents_resumed`).
 
 Autopilot (WP-ADR9, WP-ADR72; people only): in a project with autopilot on, your runner starts
 sessions of autopilot's own; once one has finished its task, Waypoint restarts it in its tmux pane
@@ -1256,6 +1257,11 @@ an agent). Only the owner's work runs on a runner. Jobs: `command`, `apply`, `ag
         (queued, running, succeeded, failed, cancelled), or refused (it took no task;
         retry_after seconds when sending again may work), or unknown (ask again)
     POST /runner/jobs/{id}/gateway/cancel  stop the job's task at the gateway
+    POST /runner/jobs/{id}/gateway/chat    {role: panel|judge|read|verify|combine, messages[], tools[],
+        tool_choice, response_format, max_tokens} → {content, tool_calls[], model, bar, input_tokens,
+        output_tokens, cache_read_tokens, cost_usd, error_kind, error, http_status}: proxy one audit
+        helper chat turn through Waypoint's authenticated LLM gateway using the job's server-enforced
+        OpenLLMs route and capability bar (WP-2742)
     POST /runner/jobs/{id}/cancel  (people) same as POST /runner-jobs/{id}/cancel
     POST /runner/stalled-jobs    {runner, v, jobs[{session, task, pid, group, command, started_at,
         quiet_minutes, timeout_minutes, expected_seconds, elapsed_seconds, overrun, evidence[],
@@ -1459,9 +1465,12 @@ A run collected with server-wide telemetry is for instance admins: the runs list
     GET|POST /admin/webhooks        global webhooks
     GET|POST /forges                PATCH|DELETE /forges/{id}   GET /forges/{id}/secret
                                     "bot_token": a bot account for reviews and comments
-    GET  /forges/{id}/discover      repos discovery would attach: [{repo, namespace, new_namespace, joins}]
-    POST /forges/{id}/discover      attach every repo the token sees (kind: github, gitlab, forgejo);
-                                    body {repos: [...], skip: [...]} attaches only those, skipping the rest for good
+    GET  /forges/{id}/discover      repos discovery would attach, plus ignored ones: [{repo, ignored, namespace, new_namespace, joins}]
+    POST /forges/{id}/discover      attach every non-ignored repo the token sees (kind: github, gitlab, forgejo);
+                                    body {repos: [...], skip: [...]} attaches those repos (clearing ignores on any listed in repos) and ignores skip.
+                                    Returns {added, failed: ["repo (why)"]}: check failed, as one repo failing
+                                    leaves the rest done (a failed ignored repo stays ignored)
+    POST /forges/{id}/discover/unignore {"repo"}  clear the ignore on a repo so automatic projects or discovery offers it again
     GET /forges/{id}/orgs           organisations (GitLab: owned groups) the token sees
     GET|POST /forges/{id}/org-hooks {"org"}   organisation webhook (POST again to retry)
     PUT /forges/{id}/people {"people": [{login, user, person_only}]}   its logins that are Waypoint
@@ -1479,6 +1488,16 @@ A run collected with server-wide telemetry is for instance admins: the runs list
                                     default model fallback order for adversarial audits (admins;
                                     PUT people only): turn on Claude Code Sonnet fallback/first or
                                     set an explicit cli/model chain without editing code
+    GET /model-select/resolve?role=scout|worker|reasoning|background[&surface=cli|t3][&project=KEY|&repo=OWNER/REPO][&confined=true|false][&parent_model=MODEL][&exclude_family=FAM]
+                                    ordered eligible models for a role by the caller's quota
+                                    (agents:read; carries no quota figures or internal hold codes)
+    GET|PUT /admin/model-select/policy {"version","roles","exclusions","block_direct_opencode_zen","in_flight_penalty","reset"}
+                                    editable role membership and exclusion policy for model
+                                    selection (admins; PUT people only; {"reset":true} restores default)
+    GET|PUT /admin/job-escalation {"enabled","target","cli","model","effort","until","reset"}
+                                    claim-time escalation for complex Claude runner jobs (admins;
+                                    PUT people only): off by default; set target cli/model,
+                                    optional effort and RFC 3339 until without editing code
     GET /admin/pr-bodies?days=30&show=N   PR descriptions both ways: the template's Summary
                                     and a free model's, counts, unsupported names, the last N
                                     pairs (WP-55)

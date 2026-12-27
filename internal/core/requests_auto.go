@@ -427,18 +427,13 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 	}
 	if r.sessionID.Valid {
 		sid := r.sessionID.Int64
-		live, lerr := s.sessionLiveForWakeup(ctx, sid)
-		if lerr != nil {
-			s.log.WarnContext(ctx, "request decision wakeup: check session live failed; will retry", "request", r.ID, "session", sid, "err", lerr)
+		st, serr := s.readSessionWakeState(ctx, sid)
+		if serr != nil {
+			s.log.WarnContext(ctx, "request decision wakeup: read session wake state failed; will retry", "request", r.ID, "session", sid, "err", serr)
 			return false
 		}
-		if live {
-			hasT3, terr := s.sessionHasT3Thread(ctx, sid)
-			if terr != nil {
-				s.log.WarnContext(ctx, "request decision wakeup: check session T3 thread failed; will retry", "request", r.ID, "session", sid, "err", terr)
-				return false
-			}
-			if hasT3 {
+		if st.pushLive {
+			if st.t3Thread != "" {
 				s.releaseBatchWaiting(ctx, sid, true)
 				return true
 			}
@@ -449,15 +444,11 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 			return true
 		}
 		// Only hand off to a successor session when the asking session is
-		// explicitly ended/left-alone; a non-T3 terminal session that is merely
-		// idle >24h keeps delivered_at NULL so its own hook delivers the decision
-		// when it resumes (Audit 5842.4).
-		endedOrLeft, eerr := s.sessionEndedOrLeftAlone(ctx, sid)
-		if eerr != nil {
-			s.log.WarnContext(ctx, "request decision wakeup: check session ended failed; will retry", "request", r.ID, "session", sid, "err", eerr)
-			return false
-		}
-		if !endedOrLeft {
+		// explicitly ended (or gone), or is an un-ended superseded T3 session
+		// that was NOT explicitly marked leave-alone; an active non-superseded
+		// session or an open leave-alone session keeps delivered_at NULL so its
+		// own hooks/resume handle delivery (Audit 5842.4, Audit 6265.2).
+		if !st.ended && (st.leftAlone || !st.superseded) {
 			return true
 		}
 	}
@@ -469,6 +460,15 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 	if successorID == 0 {
 		return true
 	}
+	// The rule a kept wakeup is moved by: not to someone who may no longer read it.
+	current, _, cerr := s.threadWakeupCurrent(ctx, r.userID, fmt.Sprintf("request:%d", r.ID))
+	if cerr != nil {
+		s.log.WarnContext(ctx, "request decision wakeup: check access failed; will retry", "request", r.ID, "err", cerr)
+		return false
+	}
+	if !current {
+		return true
+	}
 	body := DecisionsText([]*Request{r})
 	if strings.TrimSpace(body) == "" {
 		return true
@@ -477,11 +477,31 @@ func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 	if r.DecidedBy != nil && r.DecidedBy.ID > 0 {
 		fromBy = r.DecidedBy.ID
 	}
-	stepKey := fmt.Sprintf("request:%d:decided", r.ID)
+	// Include decided_at so a re-run command request that fails a second time
+	// (resetting delivered_at = NULL with a newer decided_at) is not silently
+	// dropped by session_messages_step uniqueness (c11782).
+	var decidedMS int64
+	if r.DecidedAt != nil {
+		decidedMS = r.DecidedAt.UnixMilli()
+	}
+	stepKey := fmt.Sprintf("request:%d:decided:%d", r.ID, decidedMS)
 	now := s.nowMS()
 	queued := false
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE id = ? AND delivered_at IS NULL`, now, r.ID)
+		// Claim the exact decision version (state + decided_at) used to build
+		// body so a delayed attempt cannot mark a newer re-run decision as
+		// delivered while inserting the older result (c12234).
+		var res sql.Result
+		var err error
+		if r.DecidedAt != nil {
+			res, err = t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL
+				WHERE id = ? AND delivered_at IS NULL AND state = ? AND decided_at = ?`,
+				now, r.ID, r.State, decidedMS)
+		} else {
+			res, err = t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL
+				WHERE id = ? AND delivered_at IS NULL AND state = ? AND decided_at IS NULL`,
+				now, r.ID, r.State)
+		}
 		if err != nil {
 			return err
 		}

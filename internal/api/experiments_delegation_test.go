@@ -112,6 +112,29 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 		t.Fatalf("claude delegation = %+v, want scouts with haiku-worker", clGot.Delegation)
 	}
 
+	// The arms drawn now: wp scout everywhere, delegate_task only for
+	// Antigravity's manager-2.
+	for _, tc := range []struct {
+		arm, claimedBy string
+		client         *reqClient
+		delegateTask   bool
+	}{
+		{"scouts-2", "google/antigravity", agClient, false},
+		{"manager-2", "google/antigravity", agClient, true},
+		{"scouts-2", "anthropic/claude-code", clClient, false},
+		{"manager-2", "anthropic/claude-code", clClient, false},
+	} {
+		iss := makeIssue(tc.claimedBy+" "+tc.arm, tc.claimedBy, tc.arm)
+		var got core.IssueArms
+		if code := tc.client.json(http.MethodPost, "/api/v1/issues/"+iss.Key+"/arms", core.IssueArmsInput{Via: "next", Delegation: true}, &got); code != http.StatusOK {
+			t.Fatalf("%s %s POST /arms = %d", tc.claimedBy, tc.arm, code)
+		}
+		d := got.Delegation
+		if d == nil || d.Arm != tc.arm || !strings.Contains(d.Text, "wp scout") || strings.Contains(d.Text, "delegate_task") != tc.delegateTask {
+			t.Errorf("%s %s delegation = %+v", tc.claimedBy, tc.arm, d)
+		}
+	}
+
 	// Isolated session-CLI path: X-Waypoint-Session-CLI=antigravity wins even
 	// when X-Waypoint-Agent is anthropic/claude-code and no X-Waypoint-Agent-Env
 	// is sent.

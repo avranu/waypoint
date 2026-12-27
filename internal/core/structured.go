@@ -552,7 +552,7 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 
 	// Only the bound session / claiming agent (or a direct human) may submit an
 	// active stage so another agent cannot consume rounds or hijack session_id.
-	if err := stageHolderErr(actor, iss, cur); err != nil {
+	if err := s.stageHolderErr(ctx, actor, iss, cur); err != nil {
 		return nil, err
 	}
 
@@ -750,6 +750,7 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 			s.cancelUnownedStageAudit(context.WithoutCancel(ctx), audit.ID)
 			return nil, kernel.Invalid("stage %q changed state concurrently; retry after checking `wp stage status %s`", cur.StageName, iss.Key)
 		}
+		s.touchStageSession(ctx, actor.Session, iss.ID)
 		msg := fmt.Sprintf("Stage %q submitted for independent adversarial review (round %d/%d, audit #%d, reviewer %s). End your turn while the review runs.",
 			cur.StageName, cur.ReviewRound, cur.MaxRounds, audit.ID, reviewerLabel)
 		resStage := cur
@@ -770,6 +771,7 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 		}, nil
 	}
 
+	s.touchStageSession(ctx, actor.Session, iss.ID)
 	res, err := s.advanceAfterStagePassed(ctx, actor, p, iss, runs, activeIdx, cur, origState)
 	if err != nil {
 		return nil, err
@@ -1155,6 +1157,7 @@ func (s *Service) settleStageFromAudit(ctx context.Context, cur *StructuredStage
 		retryStage.State = stages.StateRevising
 		retryStage.AuditID = nil
 		retryStage.LastSummary = ""
+		retryStage.SessionID = s.liveStageSessionID(ctx, iss, *cur)
 		note := fmt.Sprintf("Stage %q review audit #%d ended with status %s (%s). Re-submit with `wp stage done %s` once ready.",
 			retryStage.StageName, a.ID, a.Status, spent, iss.Key)
 		if retryStage.Blind {
@@ -1182,6 +1185,7 @@ func (s *Service) settleStageFromAudit(ctx context.Context, cur *StructuredStage
 		retryStage.State = stages.StateRevising
 		retryStage.AuditID = nil
 		retryStage.LastSummary = ""
+		retryStage.SessionID = s.liveStageSessionID(ctx, iss, *cur)
 		note := fmt.Sprintf("Stage %q review audit #%d found no branch diff on %q against the base branch (no review round consumed). Commit and push your changes to %q, then run `wp stage done %s` again.",
 			retryStage.StageName, a.ID, retryStage.Branch, retryStage.Branch, iss.Key)
 		if retryStage.Blind {
@@ -1287,13 +1291,6 @@ func (s *Service) personDecidedFindings(ctx context.Context, auditID int64) (map
 		out[n] = true
 	}
 	return out, rows.Err()
-}
-
-// isDirectPerson reports whether actor is a direct human (web or own terminal)
-// rather than an agent token, human-token agent shell, session, automation, or
-// SystemActor (WP-2353).
-func isDirectPerson(actor *Actor) bool {
-	return actor != nil && actor.User != nil && actor.User.ID > 0 && actor.RequirePersonDirect("structured workflow override") == nil
 }
 
 // isVerifiedIndependentStageRejection reports whether f is a strength-verified,
@@ -1434,6 +1431,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 					cur.State = stages.StateRevising
 					cur.AuditID = nil
 					cur.LastSummary = ""
+					cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
 					ok, err := s.stages.UpdateStage(ctx, actor, cur, "arbiter_retry", stages.StateReviewing)
 					if err != nil {
 						return nil, err
@@ -1463,7 +1461,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 							if retryAt.IsZero() || !retryAt.After(now) {
 								retryAt = now.Add(defaultArbiterRetryBackoff)
 							}
-							cur.Reflexion = append(cur.Reflexion, stages.ReflexionEntry{
+							waitEntry := stages.ReflexionEntry{
 								Round:      cur.ReviewRound,
 								Kind:       stages.ReflexionKindArbiterWait,
 								Model:      verdict.model,
@@ -1471,7 +1469,13 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 								Notes:      []string{verdict.why},
 								At:         now.UnixMilli(),
 								RetryAfter: retryAt.UnixMilli(),
-							})
+							}
+							origSID := cur.SessionID
+							cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
+							if cur.SessionID == nil && origSID != nil && *origSID > 0 {
+								waitEntry.AuthorSession = *origSID
+							}
+							cur.Reflexion = append(cur.Reflexion, waitEntry)
 							ok, err := s.stages.UpdateStage(ctx, actor, cur, "arbiter_wait", stages.StateReviewing)
 							if err != nil {
 								return nil, err
@@ -1519,6 +1523,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 			if arbiterFailWhy != "" {
 				reason += " Arbiter: " + arbiterFailWhy
 			}
+			cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
 			ok, err := s.stages.FailStage(ctx, actor, cur, reason, 1, len(findings), stages.StateReviewing)
 			if err != nil {
 				return nil, err
@@ -1548,6 +1553,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 		// Clear author LastSummary so system text is never mislabeled as an author
 		// claim on the next review round (2465.36).
 		cur.LastSummary = ""
+		cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
 		ok, err := s.stages.UpdateStage(ctx, actor, cur, "revising", stages.StateReviewing)
 		if err != nil {
 			return nil, err
@@ -1607,9 +1613,15 @@ func (s *Service) fallbackStageToShipReviewFrom(ctx context.Context, actor *Acto
 		}
 		ship.Worktree = kernel.FirstNonEmpty(ship.Worktree, cur.Worktree)
 		ship.ArtifactRef = kernel.FirstNonEmpty(ship.ArtifactRef, cur.ArtifactRef)
-		if ship.SessionID == nil {
-			ship.SessionID = cur.SessionID
+		var liveSID *int64
+		if expectedState == stages.StateReviewing {
+			liveSID = s.liveStageSessionID(ctx, iss, cur)
+		} else if cur.SessionID != nil && *cur.SessionID > 0 && s.stageBoundSessionLive(ctx, iss, *cur.SessionID, cur.UpdatedAt.UnixMilli(), now.UnixMilli()) {
+			liveSID = cur.SessionID
 		}
+		// Overwrite any preset creator session on the pending/skipped ship stage
+		// with the current live session, or clear it when none is live (WP-2679).
+		ship.SessionID = liveSID
 		ship.StartedAt = &now
 		ship.FinishedAt = nil
 		nextShipStage = &ship
@@ -1652,6 +1664,9 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 	now := s.now().UTC()
 	cur.State = stages.StateDone
 	cur.FinishedAt = &now
+	if expectedState == stages.StateReviewing {
+		cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
+	}
 
 	var nextStage *StructuredStageRun
 	needsDiffAgent := false
@@ -1673,8 +1688,13 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			if needsDiffAgent {
 				// Never bind a different-agent stage to the previous author's session (2525.5).
 				nxt.SessionID = nil
-			} else if nxt.SessionID == nil {
+			} else if cur.SessionID != nil && *cur.SessionID > 0 &&
+				(expectedState == stages.StateReviewing || s.stageBoundSessionLive(ctx, iss, *cur.SessionID, cur.UpdatedAt.UnixMilli(), now.UnixMilli())) {
+				// Overwrite any preset creator session on the pending row with the
+				// live completing session (WP-2679).
 				nxt.SessionID = cur.SessionID
+			} else {
+				nxt.SessionID = nil
 			}
 			nxt.StartedAt = &now
 			nextStage = &nxt
@@ -1717,23 +1737,33 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			}); err != nil {
 				s.log.WarnContext(ctx, "structured stage: release claim for different agent", "issue", iss.Key, "err", err)
 			}
-			// Notify the old authoring session ONLY if it is still live (never fall back
-			// to another session/incoming agent on a different-agent handoff; 2525.5, Audit 5842.3).
+			// Notify the old authoring session ONLY if it has not explicitly ended
+			// (never fall back to another session/incoming agent on a different-agent
+			// handoff; 2525.5, Audit 5842.3, c11783).
 			if cur.SessionID != nil && *cur.SessionID > 0 {
 				handoffNote := fmt.Sprintf("Stage %q on %s passed and was handed off to %s agent for the next stage. Your part is complete.", cur.StageName, iss.Key, nextStage.StageAgent)
 				stepKey := fmt.Sprintf("stage:%d:handoff", cur.ID)
 				issCopy := *iss
 				curCopy := cur
+				targetSID := *cur.SessionID
 				notifyOldAuthor := func(nctx context.Context) bool {
-					live, lerr := s.sessionLiveForWakeup(nctx, *curCopy.SessionID)
+					st, lerr := s.readSessionWakeState(nctx, targetSID)
 					if lerr != nil {
-						s.log.WarnContext(nctx, "structured stage: check author session live for handoff notice; will retry", "issue", issCopy.Key, "stage", curCopy.ID, "err", lerr)
+						s.log.WarnContext(nctx, "structured stage: read author session wake state for handoff notice; will retry", "issue", issCopy.Key, "stage", curCopy.ID, "err", lerr)
 						return false
 					}
-					if !live {
+					if st.ended {
 						return true
 					}
-					return s.tryDeliverStageMessage(nctx, &issCopy, curCopy, handoffNote, stepKey)
+					canSee, perr := s.sessionCanSeeIssue(nctx, st.userID, issCopy.ProjectID, issCopy.ID)
+					if perr != nil {
+						s.log.WarnContext(nctx, "structured stage: check author visibility for handoff notice; will retry", "issue", issCopy.Key, "stage", curCopy.ID, "err", perr)
+						return false
+					}
+					if !canSee {
+						return true
+					}
+					return s.queueStageSessionMessage(nctx, &issCopy, curCopy, targetSID, false, handoffNote, stepKey)
 				}
 				if !notifyOldAuthor(ctx) {
 					s.enqueuePendingWakeup("stage_handoff_notice:"+stepKey, notifyOldAuthor)
@@ -1745,7 +1775,16 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 				Message:   fmt.Sprintf("Stage %q complete; advanced to %q for %s agent.", cur.StageName, nextStage.StageName, nextStage.StageAgent),
 			}, nil
 		}
-		s.deliverStageHandoff(ctx, p, iss, *nextStage, len(runs), false)
+		handoffStage := *nextStage
+		if handoffStage.SessionID == nil {
+			if authorSID := latestStageAuthorSession(cur); authorSID > 0 {
+				handoffStage.Reflexion = append(slices.Clone(handoffStage.Reflexion), stages.ReflexionEntry{
+					Kind:          stages.ReflexionKindSessionOwner,
+					AuthorSession: authorSID,
+				})
+			}
+		}
+		s.deliverStageHandoff(ctx, p, iss, handoffStage, len(runs), false)
 		return &StageFinishResult{
 			Stage:     &cur,
 			NextStage: nextStage,
@@ -1779,12 +1818,32 @@ func (s *Service) stageRequiresDifferentAgent(ctx context.Context, iss *Issue, n
 // launchStageReviewAudit creates and enqueues a real independent code_audits
 // job for the stage (C5, 2465.6, 2465.19, 2465.34, 2465.36, 2525.3, 2525.6, 2525.12).
 func (s *Service) launchStageReviewAudit(ctx context.Context, actor *Actor, p *Project, iss *Issue, cur *StructuredStageRun, round int, planText, authorSummary string, redTestsOK, noCodeChange bool) (*CodeAudit, string, error) {
-	var authorModel string
+	// Resolve the stage author for the audit's author_model snapshot: the
+	// first of the session's model, its agent, and the issue's claimed-by
+	// that names a known model family — so the snapshot isn't empty for
+	// sessionless or agent-only stages, and a family-less harness name
+	// (e.g. "google/antigravity") doesn't shadow a claimed-by that does
+	// name a family (WP-6097.2). When none names a family the snapshot
+	// stays empty, as before.
+	// Unknown is not "any family may review": a session read failure fails
+	// the launch rather than guessing (WP-6066.4; rejection-time live
+	// resolution in auditAuthorFamilies is the backstop for older audits).
+	var sessAgent, sessModel string
 	if cur.SessionID != nil && *cur.SessionID > 0 {
-		err := s.db.R.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&authorModel)
-		// Unknown is not "any family may review": fail rather than guess.
+		err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&sessAgent, &sessModel)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, "", fmt.Errorf("read the author's model: %w", err)
+		}
+	}
+	var claimedBy string
+	if iss != nil {
+		claimedBy = iss.ClaimedBy
+	}
+	authorModel := ""
+	for _, cand := range []string{sessModel, sessAgent, claimedBy} {
+		if modelFamilyOf(cand) != "" {
+			authorModel = strings.TrimSpace(cand)
+			break
 		}
 	}
 	chain, weakest, label := s.stageReviewChain(ctx, cur, round, authorModel)
@@ -1843,7 +1902,7 @@ func (s *Service) launchStageReviewAudit(ctx context.Context, actor *Actor, p *P
 	if len(cur.Reflexion) > 0 {
 		var notes strings.Builder
 		for _, r := range cur.Reflexion {
-			if r.Kind == stages.ReflexionKindArbiterWait {
+			if stages.IsInternalReflexionKind(r.Kind) {
 				continue
 			}
 			fmt.Fprintf(&notes, "- Round %d (%s): %s\n", r.Round, kernel.FirstNonEmpty(r.Model, "reviewer"), strings.Join(r.Notes, "; "))
@@ -2072,73 +2131,171 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 	}
 }
 
-// resolveLiveStageSession returns the live session bound to stage, falling back
-// to the original author's newest live session on the issue (never rebinding to
-// another user's session when origUserID is known) and rebinding
-// structured_stage_runs.session_id if the previously bound session ended (2525.7, WP-2737, Audit 5839.2, Audit 5842.3).
-// Transient DB read errors are returned so callers never drop author isolation
-// or lose a stage wakeup on a brief read fault (Audit 5923.1, 5923.2).
+func latestStageAuthorSession(stage StructuredStageRun) int64 {
+	for i := len(stage.Reflexion) - 1; i >= 0; i-- {
+		if stage.Reflexion[i].AuthorSession > 0 {
+			return stage.Reflexion[i].AuthorSession
+		}
+	}
+	return 0
+}
+
+// resolveLiveStageSession returns the non-ended session bound to stage so its
+// hooks (or T3/push delivery) receive the prompt even if quiet past 24h or
+// left-alone (c11783), except that a non-T3 session silent >=24h yields to a
+// live replacement session on the issue first (WP-2679) before falling back to
+// the quiet session. When the previously bound session is explicitly ended or
+// unbound (stage.SessionID == nil after UnbindSessionTx), it falls back to a
+// live push-eligible session on the issue (never rebinding to another user's
+// session when origUserID is known), then to the original author's T3 thread
+// or worktree successor (using ReflexionKindSessionOwner.AuthorSession when
+// unbound), and rebinds structured_stage_runs.session_id (2525.7, WP-2737,
+// WP-2679, Audit 5839.2, Audit 5842.3). Transient DB read errors are returned
+// so callers never drop author isolation or lose a stage wakeup on a brief read
+// fault (Audit 5923.1, 5923.2).
+// reloadStageBinding reloads the live DB session_id, state, review_round, and
+// reflexion_json for stage when stage.ID > 0. Returns hasRow=false on
+// sql.ErrNoRows (e.g. synthetic unit tests).
+func reloadStageBinding(ctx context.Context, q queryer, stage *StructuredStageRun) (expectedSess sql.NullInt64, curState string, curRound int, hasRow bool, err error) {
+	curState = stage.State
+	curRound = stage.ReviewRound
+	if stage.ID <= 0 {
+		return expectedSess, curState, curRound, false, nil
+	}
+	var refJSON string
+	err = q.QueryRowContext(ctx, `SELECT session_id, state, review_round, reflexion_json FROM structured_stage_runs WHERE id = ?`, stage.ID).
+		Scan(&expectedSess, &curState, &curRound, &refJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return expectedSess, curState, curRound, false, nil
+	}
+	if err != nil {
+		return expectedSess, curState, curRound, false, err
+	}
+	if expectedSess.Valid && expectedSess.Int64 > 0 {
+		sid := expectedSess.Int64
+		stage.SessionID = &sid
+	} else {
+		stage.SessionID = nil
+	}
+	var dbRef []stages.ReflexionEntry
+	if refJSON != "" {
+		_ = json.Unmarshal([]byte(refJSON), &dbRef)
+	}
+	// Replace stale snapshot Reflexion whenever the DB row has a current owner
+	// or recorded session owner (e.g. after takeover + unbind), while keeping
+	// an in-memory carried-over author from the previous stage when the new
+	// stage row has neither session_id nor owner entries yet (c12241).
+	if (expectedSess.Valid && expectedSess.Int64 > 0) || latestStageAuthorSession(StructuredStageRun{Reflexion: dbRef}) > 0 {
+		stage.Reflexion = dbRef
+	}
+	return expectedSess, curState, curRound, true, nil
+}
+
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) (*AgentSession, error) {
+	// Retry once internally if concurrent stage ownership changes race our
+	// CAS rebind update (c12235).
+	for attempt := 0; attempt < 2; attempt++ {
+		x, retry, err := s.resolveLiveStageSessionOnce(ctx, iss, stage)
+		if err != nil {
+			return nil, err
+		}
+		if !retry {
+			return x, nil
+		}
+	}
+	return nil, ErrConflict
+}
+
+func (s *Service) resolveLiveStageSessionOnce(ctx context.Context, iss *Issue, stage StructuredStageRun) (*AgentSession, bool, error) {
 	now := s.nowMS()
+	// Reload current stage binding, state, review round, and reflexion_json
+	// when the row exists so delayed retries honor takeovers and never
+	// overwrite a new owner's session_id or fall back to a former owner's
+	// Reflexion entry (c12235, c12241). If no DB row exists (e.g. a synthetic
+	// unit test), keep the caller's stage struct and skip DB rebinding.
+	expectedSess, curState, curRound, hasStageRow, err := reloadStageBinding(ctx, s.db.R, &stage)
+	if err != nil {
+		return nil, false, err
+	}
 	var origUserID int64
 	var origAgent string
+	var origX *AgentSession
+	var quietFallback *AgentSession
 	if stage.SessionID != nil && *stage.SessionID > 0 {
 		x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, *stage.SessionID), now)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
+			return nil, false, err
 		}
 		if x != nil {
+			origX = x
 			origUserID = x.userID
 			origAgent = x.Agent
-			live, lerr := s.sessionLiveForWakeup(ctx, x.ID)
-			if lerr != nil {
-				return nil, lerr
-			}
-			if live {
-				return x, nil
+			if x.EndedAt == nil && x.stored != SessionEnded {
+				origSt, serr := s.readSessionWakeState(ctx, x.ID)
+				if serr != nil {
+					return nil, false, serr
+				}
+				// Never return a superseded T3 session row (even if left_alone
+				// was set on the old row before the thread moved to a newer
+				// head session; c12164).
+				if !origSt.ended && !origSt.superseded {
+					ok, perr := s.sessionCanSeeIssue(ctx, x.userID, iss.ProjectID, iss.ID)
+					if perr != nil {
+						return nil, false, perr
+					}
+					if !ok {
+						return nil, false, nil
+					}
+					if x.State != SessionEnded || origSt.pushLive {
+						return x, false, nil
+					}
+					quietFallback = x
+				}
 			}
 		}
 	}
 	if origUserID > 0 {
 		ok, perr := s.sessionCanSeeIssue(ctx, origUserID, iss.ProjectID, iss.ID)
 		if perr != nil {
-			return nil, perr
+			return nil, false, perr
 		}
 		if !ok {
-			return nil, nil
+			return nil, false, nil
 		}
 	}
 	endedCutoff := now - sessionEndedAfter.Milliseconds()
 	t3Cutoff := now - t3WakeupAfter.Milliseconds()
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	var rows *sql.Rows
 	if origUserID > 0 {
-		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
-			WHERE issue_id = ? AND user_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id, state, last_seen_at, t3_thread_id FROM agent_sessions
+			WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND user_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+			  AND `+isCurrentT3ThreadHeadAgentSessionsSQL+`
 			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
 			ORDER BY CASE WHEN ? != '' AND agent = ? THEN 0 ELSE 1 END, last_seen_at DESC, id DESC LIMIT 20`,
 			iss.ID, origUserID, SessionEnded, t3Cutoff, endedCutoff, origAgent, origAgent)
 	} else {
-		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id FROM agent_sessions
-			WHERE issue_id = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+		rows, err = s.db.R.QueryContext(ctx, `SELECT id, user_id, state, last_seen_at, t3_thread_id FROM agent_sessions
+			WHERE `+effectiveSessionIssueAgentSessionsSQL+` = ? AND ended_at IS NULL AND state != ? AND left_alone_at IS NULL
+			  AND `+isCurrentT3ThreadHeadAgentSessionsSQL+`
 			  AND ((t3_thread_id != '' AND last_seen_at > ?) OR last_seen_at > ?)
-			ORDER BY last_seen_at DESC, id DESC LIMIT 20`,
+			ORDER BY last_seen_at DESC, id DESC`,
 			iss.ID, SessionEnded, t3Cutoff, endedCutoff)
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	type candidate struct {
-		sid int64
-		uid int64
+		sid      int64
+		uid      int64
+		state    string
+		lastSeen int64
+		t3Thread string
 	}
 	var cands []candidate
 	var firstErr error
 	for rows.Next() {
 		var c candidate
-		if serr := rows.Scan(&c.sid, &c.uid); serr != nil {
+		if serr := rows.Scan(&c.sid, &c.uid, &c.state, &c.lastSeen, &c.t3Thread); serr != nil {
 			if firstErr == nil {
 				firstErr = serr
 			}
@@ -2150,62 +2307,182 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 		firstErr = rerr
 	}
 	rows.Close()
+	if firstErr != nil {
+		return nil, false, firstErr
+	}
+
+	candLive := func(c candidate) (bool, error) {
+		if cleanT3ThreadID(c.t3Thread) != "" {
+			return true, nil
+		}
+		if c.state == SessionWaiting || now-c.lastSeen < sessionIdleAfter.Milliseconds() {
+			return true, nil
+		}
+		if iss == nil || iss.ID == 0 || iss.ClaimedBy == "" || (iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() <= now) {
+			return false, nil
+		}
+		return s.sessionHoldsIssueRun(ctx, iss.ID, iss.ClaimedBy, c.sid)
+	}
 
 	var fallbackID int64
 	if origUserID > 0 {
-		if len(cands) > 0 {
-			fallbackID = cands[0].sid
-		}
-	} else {
-		canSee := make(map[int64]bool, len(cands))
-		checked := make(map[int64]bool, len(cands))
 		for _, c := range cands {
-			if !checked[c.uid] {
-				ok, perr := s.sessionCanSeeIssue(ctx, c.uid, iss.ProjectID, iss.ID)
-				if perr != nil {
-					if firstErr == nil {
-						firstErr = perr
-					}
-					continue
-				}
-				checked[c.uid] = true
-				canSee[c.uid] = ok
+			live, lerr := candLive(c)
+			if lerr != nil {
+				return nil, false, lerr
 			}
-			if canSee[c.uid] {
+			if live {
 				fallbackID = c.sid
 				break
 			}
 		}
+	} else {
+		// When session_id is NULL (e.g. after UnbindSessionTx), prefer the
+		// recorded stage owner's own live session or T3/worktree successor
+		// before considering another user's session on the issue (c12241).
+		if authorSID := latestStageAuthorSession(stage); authorSID > 0 {
+			ax, aerr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, authorSID), now)
+			if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+				return nil, false, aerr
+			}
+			if ax != nil {
+				ok, perr := s.sessionCanSeeIssue(ctx, ax.userID, iss.ProjectID, iss.ID)
+				if perr != nil {
+					return nil, false, perr
+				}
+				if ok {
+					origX = ax
+					for _, c := range cands {
+						if c.uid != ax.userID {
+							continue
+						}
+						live, lerr := candLive(c)
+						if lerr != nil {
+							return nil, false, lerr
+						}
+						if live {
+							fallbackID = c.sid
+							break
+						}
+					}
+					if fallbackID == 0 {
+						if origT3 := cleanT3ThreadID(ax.T3ThreadID); origT3 != "" {
+							succ, serr := s.findLiveSessionForT3ThreadForIssue(ctx, ax.userID, origT3, iss.ID)
+							if serr != nil {
+								return nil, false, serr
+							}
+							fallbackID = succ
+						} else if ax.Cwd != "" {
+							succ, serr := s.findLiveWorktreeSuccessor(ctx, ax.ID, sessionWakeState{
+								exists:  true,
+								userID:  ax.userID,
+								machine: ax.Machine,
+								cwd:     ax.Cwd,
+							}, iss.ID)
+							if serr != nil {
+								return nil, false, serr
+							}
+							fallbackID = succ
+						}
+					}
+				}
+			}
+		}
+		if fallbackID == 0 {
+			canSee := make(map[int64]bool, len(cands))
+			checked := make(map[int64]bool, len(cands))
+			for _, c := range cands {
+				live, lerr := candLive(c)
+				if lerr != nil {
+					return nil, false, lerr
+				}
+				if !live {
+					continue
+				}
+				if !checked[c.uid] {
+					ok, perr := s.sessionCanSeeIssue(ctx, c.uid, iss.ProjectID, iss.ID)
+					if perr != nil {
+						return nil, false, perr
+					}
+					checked[c.uid] = true
+					canSee[c.uid] = ok
+				}
+				if canSee[c.uid] {
+					fallbackID = c.sid
+					break
+				}
+			}
+		}
+	}
+	if fallbackID == 0 && origX != nil {
+		if origT3 := cleanT3ThreadID(origX.T3ThreadID); origT3 != "" {
+			succ, serr := s.findLiveSessionForT3ThreadForIssue(ctx, origX.userID, origT3, iss.ID)
+			if serr != nil {
+				return nil, false, serr
+			}
+			fallbackID = succ
+		} else if origX.Cwd != "" {
+			succ, serr := s.findLiveWorktreeSuccessor(ctx, origX.ID, sessionWakeState{
+				exists:  true,
+				userID:  origX.userID,
+				machine: origX.Machine,
+				cwd:     origX.Cwd,
+			}, iss.ID)
+			if serr != nil {
+				return nil, false, serr
+			}
+			fallbackID = succ
+		}
 	}
 	if fallbackID == 0 {
-		return nil, firstErr
+		return quietFallback, false, nil
 	}
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, fallbackID), now)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
+			return quietFallback, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if x == nil {
-		return nil, nil
+		return quietFallback, false, nil
 	}
-	live, lerr := s.sessionLiveForWakeup(ctx, x.ID)
+	st, lerr := s.readSessionWakeState(ctx, x.ID)
 	if lerr != nil {
-		return nil, lerr
+		return nil, false, lerr
 	}
-	if !live {
-		return nil, nil
+	if !st.pushLive {
+		return quietFallback, false, nil
 	}
-	if stage.ID > 0 {
+	if hasStageRow && stages.IsActive(curState) {
+		var rebound bool
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, x.ID, stage.ID)
-			return err
+			var res sql.Result
+			var err error
+			if expectedSess.Valid && expectedSess.Int64 > 0 {
+				res, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
+					WHERE id = ? AND session_id = ? AND state = ? AND review_round = ?`,
+					x.ID, stage.ID, expectedSess.Int64, curState, curRound)
+			} else {
+				res, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
+					WHERE id = ? AND session_id IS NULL AND state = ? AND review_round = ?`,
+					x.ID, stage.ID, curState, curRound)
+			}
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			rebound = n > 0
+			return nil
 		}); err != nil {
 			s.log.WarnContext(ctx, "structured stage: rebind live session", "stage", stage.ID, "session", x.ID, "err", err)
+			return nil, false, err
+		}
+		if !rebound {
+			return nil, true, nil
 		}
 	}
-	return x, nil
+	return x, false, nil
 }
 
 // deliverStageHandoff delivers the blind stage prompt (or Reflexion revision
@@ -2216,13 +2493,26 @@ func (s *Service) deliverStageHandoff(ctx context.Context, p *Project, iss *Issu
 		issCopy := *iss
 		stageCopy := stage
 		retryKey := fmt.Sprintf("stage_handoff:%d:r%d:%s", stage.ID, stage.ReviewRound, stage.State)
-		s.enqueuePendingWakeup(retryKey, func(rctx context.Context) bool {
+		stepKey := fmt.Sprintf("stage:%d:r%d:%s", stage.ID, stage.ReviewRound, stage.State)
+		s.enqueueStageRetry(retryKey, stepKey, func(rctx context.Context) bool {
 			return s.tryDeliverStageHandoff(rctx, &pCopy, &issCopy, stageCopy, totalStages, isRevision)
 		})
 	}
 }
 
 func (s *Service) tryDeliverStageHandoff(ctx context.Context, p *Project, iss *Issue, stage StructuredStageRun, totalStages int, isRevision bool) bool {
+	stepKey := fmt.Sprintf("stage:%d:r%d:%s", stage.ID, stage.ReviewRound, stage.State)
+	if stage.ID > 0 {
+		checkStage := stage
+		_, curState, curRound, hasRow, err := reloadStageBinding(ctx, s.db.R, &checkStage)
+		if err != nil {
+			s.log.WarnContext(ctx, "structured stage: check handoff currency failed; will retry", "issue", iss.Key, "stage", stage.StageID, "err", err)
+			return false
+		}
+		if hasRow && !stageMessageCurrentRow(stepKey, curState, curRound) {
+			return true
+		}
+	}
 	prompt := stages.BuildStagePrompt(stage, iss.Key, totalStages)
 	x, err := s.resolveLiveStageSession(ctx, iss, stage)
 	if err != nil {
@@ -2237,7 +2527,7 @@ func (s *Service) tryDeliverStageHandoff(ctx context.Context, p *Project, iss *I
 				fmt.Sprintf("Stage %q (%s) is ready on %s, but no live agent session is attached.", stage.StageName, stage.State, iss.Key),
 				"/issue/"+iss.Key)
 		}
-		return true
+		return s.parkStageMessage(ctx, iss, stage, prompt, stepKey)
 	}
 	sid := x.ID
 	stage.SessionID = &sid
@@ -2252,6 +2542,9 @@ func (s *Service) tryDeliverStageHandoff(ctx context.Context, p *Project, iss *I
 		if err == nil && on && oerr == nil && mine {
 			if err := s.scheduleFreshStageStep(ctx, x, p.ID, stage); err == nil {
 				return true
+			} else if errors.Is(err, ErrConflict) {
+				s.log.InfoContext(ctx, "structured stage: ownership changed before scheduling fresh step; will retry", "issue", iss.Key, "session", x.ID, "stage", stage.StageID)
+				return false
 			} else {
 				s.log.WarnContext(ctx, "structured stage: fresh-session step scheduling failed; falling back to session message", "issue", iss.Key, "session", x.ID, "stage", stage.StageID, "err", err)
 				if iss.Reporter.ID > 0 {
@@ -2269,21 +2562,50 @@ func (s *Service) tryDeliverStageHandoff(ctx context.Context, p *Project, iss *I
 	if fellBack {
 		prompt += "\nThis deliverable continues in your current session: check its inputs (plan, branch, code) afresh instead of relying on what you remember.\n"
 	}
-	stepKey := fmt.Sprintf("stage:%d:r%d:%s", stage.ID, stage.ReviewRound, stage.State)
-	return s.tryDeliverStageMessage(ctx, iss, stage, prompt, stepKey)
+	return s.queueStageSessionMessage(ctx, iss, stage, x.ID, x.State == SessionIdle, prompt, stepKey)
 }
 
 func (s *Service) deliverStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) {
 	if !s.tryDeliverStageMessage(ctx, iss, stage, body, stepKey) {
 		issCopy := *iss
 		stageCopy := stage
-		s.enqueuePendingWakeup("stage_msg:"+stepKey, func(rctx context.Context) bool {
+		s.enqueueStageRetry("stage_msg:"+stepKey, stepKey, func(rctx context.Context) bool {
 			return s.tryDeliverStageMessage(rctx, &issCopy, stageCopy, body, stepKey)
 		})
 	}
 }
 
+// enqueueStageRetry retries a stage delivery, dropping it once the workflow
+// has moved past what it says: run holds a snapshot taken up to a day before.
+func (s *Service) enqueueStageRetry(retryKey, stepKey string, run func(context.Context) bool) {
+	s.enqueuePendingWakeup(retryKey, func(ctx context.Context) bool {
+		current, err := s.stageMessageCurrent(ctx, stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "structured stage: check a retried message still applies; will retry", "step_key", stepKey, "err", err)
+			return false
+		}
+		if !current {
+			s.log.InfoContext(ctx, "structured stage: dropped a superseded retry", "step_key", stepKey)
+			return true
+		}
+		return run(ctx)
+	})
+}
+
 func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {
+	if stage.ID > 0 {
+		if kind, idStr := stepKeySource(stepKey); kind == "stage" && idStr == itoa64(stage.ID) {
+			checkStage := stage
+			_, curState, curRound, hasRow, err := reloadStageBinding(ctx, s.db.R, &checkStage)
+			if err != nil {
+				s.log.WarnContext(ctx, "structured stage: check message currency failed; will retry", "issue", iss.Key, "stage", stage.StageID, "err", err)
+				return false
+			}
+			if hasRow && !stageMessageCurrentRow(stepKey, curState, curRound) {
+				return true
+			}
+		}
+	}
 	x, err := s.resolveLiveStageSession(ctx, iss, stage)
 	if err != nil {
 		s.log.WarnContext(ctx, "structured stage: lookup live session for message failed; will retry", "issue", iss.Key, "stage", stage.StageID, "err", err)
@@ -2297,19 +2619,71 @@ func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage 
 				ClipText(body, 300, "…"),
 				"/issue/"+iss.Key)
 		}
-		return true
+		return s.parkStageMessage(ctx, iss, stage, body, stepKey)
 	}
-	sessionID := x.ID
+	return s.queueStageSessionMessage(ctx, iss, stage, x.ID, x.State == SessionIdle, body, stepKey)
+}
+
+func (s *Service) queueStageSessionMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, sessionID int64, notifyIfQueued bool, body, stepKey string) bool {
 	now := s.nowMS()
+	var dropped, ownershipChanged, stageOwnerVerified bool
 	// Stage prompts and status notices are Waypoint-generated (and may embed
 	// agent-written Reflexion notes), so created_by must stay NULL (FromPerson=false;
 	// Audit 5839.3) and never lift quota-guard stops or disarm command guards.
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		_, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
+		if stage.ID > 0 {
+			var curSess sql.NullInt64
+			var curState string
+			var curRound int
+			err := t.QueryRowContext(ctx, `SELECT session_id, state, review_round FROM structured_stage_runs WHERE id = ?`, stage.ID).
+				Scan(&curSess, &curState, &curRound)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil {
+				if kind, idStr := stepKeySource(stepKey); kind == "stage" && idStr == itoa64(stage.ID) && !stageMessageCurrentRow(stepKey, curState, curRound) {
+					dropped = true
+					return nil
+				}
+				if stages.IsActive(curState) && curSess.Valid && curSess.Int64 > 0 {
+					if curSess.Int64 != sessionID {
+						ownershipChanged = true
+						return nil
+					}
+					stageOwnerVerified = true
+				}
+			}
+		}
+		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
 			VALUES (?,?,?,NULL,?,0,'',NULL)`, sessionID, body, stepKey, now)
-		return err
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			// If this exact step_key is still queued on an ended/superseded
+			// session — or on a former owner session after takeover to the
+			// verified current stage owner (c12321) — move it onto the live
+			// session now so delivery succeeds immediately rather than
+			// stranding until rehome (Audit 6016.2, Audit 6318.2, c12165).
+			if _, err := t.ExecContext(ctx, `UPDATE session_messages
+				SET session_id = ?, body = ?, batch_until = NULL
+				WHERE step_key = ? AND state = 'queued' AND session_id != ?
+				  AND (? OR EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = session_messages.session_id
+					AND (x.ended_at IS NOT NULL OR x.state = ? OR (x.t3_thread_id != '' AND NOT `+isCurrentT3ThreadHeadXSQL+`))))`,
+				sessionID, body, stepKey, sessionID, stageOwnerVerified, SessionEnded); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		s.log.WarnContext(ctx, "structured stage: queue session prompt failed; will retry", "session", sessionID, "stage", stage.ID, "err", err)
+		return false
+	}
+	if dropped {
+		return true
+	}
+	if ownershipChanged {
+		s.log.InfoContext(ctx, "structured stage: ownership changed before queueing prompt; will retry", "session", sessionID, "stage", stage.ID, "step_key", stepKey)
 		return false
 	}
 	s.stopWaits.wakeShip(sessionID)
@@ -2320,7 +2694,7 @@ func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage 
 	// If the session is already idle (waiting for a push) and the message is still
 	// queued (e.g. no online runner with message_lane), notify the issue reporter
 	// so the stage does not stall silently (2547.3).
-	if x.State == SessionIdle && iss.Reporter.ID > 0 {
+	if notifyIfQueued && iss.Reporter.ID > 0 {
 		var stillQueued int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`, sessionID, stepKey).Scan(&stillQueued); err == nil && stillQueued > 0 {
 			s.notifyURL(ctx, iss.Reporter.ID, nil, NotifyAutopilot,
@@ -2332,6 +2706,97 @@ func (s *Service) tryDeliverStageMessage(ctx context.Context, iss *Issue, stage 
 	return true
 }
 
+// parkStageMessage keeps a stage prompt or notice that found no live session
+// when the stage's session (or ReflexionKindSessionOwner.AuthorSession when
+// unbound by UnbindSessionTx) is an ended T3 session (for thread reconnect) or
+// an ended non-T3 session within orphanMessageAge with a worktree cwd (for
+// moveOrphanMessages; Audit 6036.2). When the stage is unbound (session_id IS
+// NULL), it also falls back to issue-bound waiting T3/worktree sessions via
+// issueWakeTargets (WP-2679 + WP-2737). If another live session took over the
+// stage between resolveLiveStageSession returning nil and reloadStageBinding,
+// it delivers to that live owner instead of dropping the prompt (c12321).
+// It reports false on a fault worth retrying.
+func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {
+	if stage.ID > 0 {
+		_, curState, curRound, hasStageRow, err := reloadStageBinding(ctx, s.db.R, &stage)
+		if err != nil {
+			s.log.WarnContext(ctx, "structured stage: reload stage binding to keep a message", "stage", stage.ID, "err", err)
+			return false
+		}
+		if !hasStageRow {
+			return true
+		}
+		if kind, idStr := stepKeySource(stepKey); kind == "stage" && idStr == itoa64(stage.ID) && !stageMessageCurrentRow(stepKey, curState, curRound) {
+			return true
+		}
+	}
+	hasBoundSession := stage.SessionID != nil && *stage.SessionID > 0
+	var sid int64
+	if hasBoundSession {
+		sid = *stage.SessionID
+	} else {
+		sid = latestStageAuthorSession(stage)
+	}
+	if sid > 0 {
+		st, err := s.readSessionWakeState(ctx, sid)
+		if err != nil {
+			s.log.WarnContext(ctx, "structured stage: read session to keep a message for", "stage", stage.ID, "session", sid, "err", err)
+			return false
+		}
+		if hasBoundSession && st.pushLive {
+			ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
+			if err != nil {
+				s.log.WarnContext(ctx, "structured stage: check visibility for newly live owner", "stage", stage.ID, "session", sid, "err", err)
+				return false
+			}
+			if ok {
+				return s.queueStageSessionMessage(ctx, iss, stage, sid, false, body, stepKey)
+			}
+			return true
+		}
+		if (st.ended || st.superseded) && (st.t3Thread != "" || st.worktreeRestartable(s.nowMS())) {
+			ok, err := s.sessionCanSeeIssue(ctx, st.userID, iss.ProjectID, iss.ID)
+			if err != nil {
+				s.log.WarnContext(ctx, "structured stage: check visibility to keep a message", "stage", stage.ID, "session", sid, "err", err)
+				return false
+			}
+			if ok {
+				if _, err := s.queueMessage(ctx, sid, body, stepKey, messageFrom{}, false); err != nil {
+					s.log.WarnContext(ctx, "structured stage: keep message for session", "stage", stage.ID, "session", sid, "err", err)
+					return false
+				}
+				s.rehomeThreadWakeups(ctx)
+				return true
+			}
+			if hasBoundSession {
+				return true
+			}
+		} else if hasBoundSession {
+			return true
+		}
+	}
+	if hasBoundSession {
+		return true
+	}
+	live, parked, err := s.issueWakeTargets(ctx, iss.ID, iss.ProjectID, 0)
+	if err != nil {
+		s.log.WarnContext(ctx, "structured stage: lookup issue wake targets to keep a message", "stage", stage.ID, "issue", iss.ID, "err", err)
+		return false
+	}
+	if len(live) > 0 {
+		return s.queueStageSessionMessage(ctx, iss, stage, live[0], false, body, stepKey)
+	}
+	if len(parked) == 0 {
+		return true
+	}
+	if _, err := s.queueMessage(ctx, parked[0], body, stepKey, messageFrom{}, false); err != nil {
+		s.log.WarnContext(ctx, "structured stage: keep message for waiting session", "stage", stage.ID, "session", parked[0], "err", err)
+		return false
+	}
+	s.rehomeThreadWakeups(ctx)
+	return true
+}
+
 // scheduleFreshStageStep arms a real autopilot_steps row with WaitStageHandoff
 // and pins next_issue = stage.IssueID so advanceStep handles busy retries,
 // usage pauses, offline runners, and Worktree pinning without ever losing stage
@@ -2340,6 +2805,18 @@ func (s *Service) scheduleFreshStageStep(ctx context.Context, x *AgentSession, p
 	now := s.nowMS()
 	var stepID int64
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if stage.ID > 0 {
+			var curSess sql.NullInt64
+			var curState string
+			err := t.QueryRowContext(ctx, `SELECT session_id, state FROM structured_stage_runs WHERE id = ?`, stage.ID).
+				Scan(&curSess, &curState)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && (!stages.IsActive(curState) || (curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != x.ID)) {
+				return ErrConflict
+			}
+		}
 		if err := s.putStep(ctx, t, x, projectID, 0, now, StepDue, WaitStageHandoff, "starting fresh session for stage "+stage.StageName, now, 0); err != nil {
 			return err
 		}
@@ -2644,9 +3121,142 @@ func isAutoRecoveredBatch(runs []StructuredStageRun) bool {
 	return hasAutoRecovered
 }
 
+// liveStageSessionID reads the stage row's current DB session_id (picking up
+// any concurrent UnbindSessionTx or carryOverClear while review/arbiter was in
+// flight) and returns it only when that session is still live on iss (WP-2679).
+func (s *Service) liveStageSessionID(ctx context.Context, iss *Issue, cur StructuredStageRun) *int64 {
+	var dbSess sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT session_id FROM structured_stage_runs WHERE id = ?`, cur.ID).Scan(&dbSess)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return cur.SessionID
+	}
+	if !dbSess.Valid || dbSess.Int64 <= 0 {
+		return nil
+	}
+	sid := dbSess.Int64
+	if !s.stageBoundSessionLive(ctx, iss, sid, cur.UpdatedAt.UnixMilli(), s.nowMS()) {
+		return nil
+	}
+	return &sid
+}
+
+// touchStageSession records that sessionID actively submitted a stage on
+// issueID, keeping agent_sessions.last_seen_at fresh (via seenSets so ended
+// sessions never resurrect verified prompts) and associating issue_id with
+// issueID for live sessions (WP-2679).
+func (s *Service) touchStageSession(ctx context.Context, sessionID, issueID int64) {
+	if sessionID <= 0 {
+		return
+	}
+	at := s.nowMS()
+	sets, args := seenSets(at)
+	sets = append(sets, "issue_id = ?")
+	args = append(args, issueID, sessionID)
+	// #nosec G202 -- fixed column assignments from seenSets; values are bound
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+
+		` WHERE id = ? AND ended_at IS NULL AND state != 'ended'`, args...); err != nil {
+		s.log.WarnContext(ctx, "structured stage: touch session activity", "session", sessionID, "issue_id", issueID, "err", err)
+	}
+}
+
+// checkActiveStageClaimTx is the single ownership check shared by claim, renew,
+// and resume paths. When t is non-nil, reads run inside t so the check and
+// subsequent transferStageOwnershipTx execute atomically (WP-2679).
+func (s *Service) checkActiveStageClaimTx(ctx context.Context, t *tx, actor *Actor, i *Issue, id string, claimLive bool, now int64) (active *StructuredStageRun, preserve bool, blocked bool, err error) {
+	if s.stages == nil || actor == nil {
+		return nil, false, false, nil
+	}
+	var q queryer = s.db.R
+	if t != nil {
+		q = t
+		active, err = s.stages.ActiveStageTx(ctx, t.Tx, i.ID)
+	} else {
+		active, err = s.stages.ActiveStage(ctx, i.ID)
+	}
+	if err != nil || active == nil {
+		return active, false, false, err
+	}
+	if active.SessionID != nil && *active.SessionID > 0 && actor.Session != *active.SessionID {
+		if actor.Session == 0 && i.ClaimedBy == id && claimLive && s.sessionHoldsLiveClaimTx(ctx, q, i, *active.SessionID, now) {
+			return active, true, false, nil
+		}
+		if s.stageBoundSessionLiveTx(ctx, q, i, *active.SessionID, active.UpdatedAt.UnixMilli(), now) {
+			return active, false, true, nil
+		}
+	}
+	return active, false, false, nil
+}
+
+// transferStageOwnershipTx atomically transfers or releases active's session
+// binding inside an existing claim/renew/resume write transaction (WP-2679).
+func (s *Service) transferStageOwnershipTx(ctx context.Context, t *tx, actor *Actor, active *StructuredStageRun, preserve bool) error {
+	if s.stages == nil || active == nil || preserve || actor == nil || actor.ReadOnly {
+		return nil
+	}
+	var curSess int64
+	if active.SessionID != nil {
+		curSess = *active.SessionID
+	}
+	if active.State != stages.StateReviewing {
+		if actor.Session > 0 {
+			if curSess == actor.Session {
+				return nil
+			}
+			return s.stages.TransferStageSessionTx(ctx, t.Tx, *active, curSess, actor.Session)
+		}
+		if curSess > 0 {
+			return s.stages.TransferStageSessionTx(ctx, t.Tx, *active, curSess, 0)
+		}
+		return nil
+	}
+	if curSess > 0 && actor.Session != curSess {
+		return s.stages.TransferStageSessionTx(ctx, t.Tx, *active, curSess, 0)
+	}
+	return nil
+}
+
+func stageHeldByLiveSessionErr(action string, iss *Issue, active *StructuredStageRun) error {
+	if active.Blind {
+		return invalid("Cannot %s %s: deliverable %q is still held by another live session", action, iss.Key, active.StageName)
+	}
+	return invalid("Cannot %s %s: active stage %q is still held by another live session", action, iss.Key, active.StageName)
+}
+
+func reviewingStageBlocksHeldResume(active *StructuredStageRun, actor *Actor, claimLive bool) bool {
+	if active == nil || active.State != stages.StateReviewing {
+		return false
+	}
+	if actor != nil && actor.Session > 0 {
+		return active.SessionID == nil || *active.SessionID != actor.Session
+	}
+	return !claimLive
+}
+
+// hasLiveOpenRunOnIssue reports whether issueID currently has an open agent_run
+// belonging to a session that is still live (or to a session-less caller).
+func (s *Service) hasLiveOpenRunOnIssue(ctx context.Context, issueID, now int64) (bool, error) {
+	var count int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs r
+		LEFT JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.issue_id = ? AND r.ended_at IS NULL
+		  AND (r.session_id IS NULL OR (
+			x.id IS NOT NULL AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
+			AND (x.state = ? OR r.started_at > ? OR x.last_seen_at > ?)
+		  ))`,
+		issueID, SessionEnded, now-sessionEndedAfter.Milliseconds(),
+		SessionWaiting, now-ClaimLease.Milliseconds(), now-sessionIdleAfter.Milliseconds()).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 // staleFailedStageStatus reports whether iss's latest structured workflow batch
 // has a failed stage and whether it is eligible for bounded autonomous recovery
-// by a fresh session reclaiming a To Do issue (WP-2353).
+// by a fresh session reclaiming the issue (WP-2353, WP-2679).
 func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, claimingAgent string, iss *Issue) (hasFailed bool, recoverable bool, failed *StructuredStageRun) {
 	if s.stages == nil || iss == nil || iss.ID == 0 {
 		return false, false, nil
@@ -2667,38 +3277,108 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 	if failed == nil {
 		return false, false, nil
 	}
-	if iss.Status.Category != CatTodo {
-		return true, false, failed
-	}
 	// A direct person's rejection and any failed final stage stay reserved for
 	// a person; any other automated failure (blind or visible) can be
 	// auto-recovered on reclaim.
 	if stages.RequiresPersonOnFailure(runs, failedIdx) {
 		return true, false, failed
 	}
+	switch iss.Status.Category {
+	case CatTodo:
+	case CatInProgress:
+		if s.outOnPR(ctx, s.db.R, iss) != nil {
+			return true, false, failed
+		}
+		if handed, herr := s.handedOn(ctx, s.db.R, iss); herr != nil || handed {
+			return true, false, failed
+		}
+	default:
+		return true, false, failed
+	}
+	now := s.nowMS()
 	adoptingReservation := false
-	if iss.ClaimedBy != "" && iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() > s.nowMS() {
+	if s.issueClaimLive(ctx, iss) {
 		if claimingAgent == "" || !AgentMatches(iss.ClaimedBy, claimingAgent) {
+			return true, false, failed
+		}
+		// Only To Do autopilot reservations are adopted here; an active In Progress
+		// claim held by the same agent identity may still belong to a live session.
+		if iss.Status.Category != CatTodo {
 			return true, false, failed
 		}
 		adoptingReservation = true
 	}
+	// Prevent the session (or a sessionless caller of the same failing agent)
+	// that failed the stage from self-resetting its own failure via AgentTake,
+	// even if UnbindSession/UnbindLapsedIssueTx already cleared session_id.
+	if actor != nil && actor.IsAgent() {
+		if actor.Session > 0 && failed.SessionID != nil && *failed.SessionID == actor.Session {
+			return true, false, failed
+		}
+		var failedAuthorSess int64
+		for i := len(failed.Reflexion) - 1; i >= 0; i-- {
+			if failed.Reflexion[i].AuthorSession > 0 {
+				failedAuthorSess = failed.Reflexion[i].AuthorSession
+				break
+			}
+		}
+		if actor.Session > 0 && failedAuthorSess > 0 {
+			if failedAuthorSess == actor.Session {
+				return true, false, failed
+			}
+		} else if actor.Session == 0 || (failed.SessionID == nil || *failed.SessionID <= 0) {
+			if actor.Session == 0 && failedAuthorSess > 0 {
+				var failedAgent string
+				serr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, '') FROM agent_sessions WHERE id = ?`, failedAuthorSess).Scan(&failedAgent)
+				if serr != nil && !errors.Is(serr, sql.ErrNoRows) {
+					return true, false, failed
+				}
+				if serr == nil {
+					callerAgent := kernel.FirstNonEmpty(claimingAgent, actor.AgentName())
+					if callerAgent == "" || failedAgent == "" || AgentMatches(failedAgent, callerAgent) {
+						return true, false, failed
+					}
+				}
+			} else {
+				failCutoff := failed.UpdatedAt.UnixMilli()
+				if failed.FinishedAt != nil {
+					failCutoff = failed.FinishedAt.UnixMilli()
+				}
+				var lastSess sql.NullInt64
+				var lastAgent string
+				rerr := s.db.R.QueryRowContext(ctx, `SELECT session_id, agent FROM agent_runs
+					WHERE issue_id = ? AND started_at <= ? ORDER BY started_at DESC, id DESC LIMIT 1`, iss.ID, failCutoff).Scan(&lastSess, &lastAgent)
+				if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+					return true, false, failed
+				}
+				if rerr == nil {
+					if actor.Session > 0 {
+						if lastSess.Valid && lastSess.Int64 == actor.Session {
+							return true, false, failed
+						}
+					} else {
+						callerAgent := kernel.FirstNonEmpty(claimingAgent, actor.AgentName())
+						if callerAgent == "" || lastAgent == "" || AgentMatches(lastAgent, callerAgent) {
+							return true, false, failed
+						}
+					}
+				}
+			}
+		}
+	}
 	if failed.SessionID != nil && *failed.SessionID > 0 {
-		if actor != nil && actor.Session == *failed.SessionID {
-			return true, false, failed
-		}
-		var endedAt sql.NullInt64
-		err := s.db.R.QueryRowContext(ctx, `SELECT ended_at FROM agent_sessions WHERE id = ?`, *failed.SessionID).Scan(&endedAt)
-		if err == nil && !endedAt.Valid {
-			return true, false, failed
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if s.stageBoundSessionLive(ctx, iss, *failed.SessionID, failed.UpdatedAt.UnixMilli(), now) {
 			return true, false, failed
 		}
 	}
-	if failed.SessionID == nil || *failed.SessionID <= 0 || adoptingReservation {
+	if adoptingReservation {
 		var activeRuns int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND ended_at IS NULL`, iss.ID).Scan(&activeRuns); err != nil || activeRuns > 0 {
+			return true, false, failed
+		}
+	} else if failed.SessionID == nil || *failed.SessionID <= 0 {
+		liveOpen, lerr := s.hasLiveOpenRunOnIssue(ctx, iss.ID, now)
+		if lerr != nil || liveOpen {
 			return true, false, failed
 		}
 	}
@@ -2786,22 +3466,45 @@ func (s *Service) stageBlocksTake(ctx context.Context, iss *Issue) bool {
 // stageHolderErr refuses an agent that doesn't hold cur, so another agent
 // can't submit it or recover it (2547.10). An agent with no session (a token
 // or MCP call) or no name proves nothing by its absence: it must be the bound
-// session or hold the claim (2562.1).
-func stageHolderErr(actor *Actor, iss *Issue, cur StructuredStageRun) error {
+// session or hold the claim (2562.1). When the previously bound session has
+// ended, gone stale after claim lease expiry, or been legitimately superseded
+// by actor's active claim and run, stage ownership releases for takeover (WP-2679).
+func (s *Service) stageHolderErr(ctx context.Context, actor *Actor, iss *Issue, cur StructuredStageRun) error {
 	if !actor.IsAgent() {
 		return nil
 	}
-	bound := cur.SessionID != nil && *cur.SessionID > 0
-	holdsClaim := iss.ClaimedBy != "" && actor.AgentName() != "" && AgentMatches(iss.ClaimedBy, actor.AgentName())
+	now := s.nowMS()
+	claimLive := s.issueClaimLive(ctx, iss)
+	holdsClaim := claimLive && actor.AgentName() != "" && AgentMatches(iss.ClaimedBy, actor.AgentName())
+
+	bound := false
+	if cur.SessionID != nil && *cur.SessionID > 0 {
+		if actor.Session > 0 && *cur.SessionID == actor.Session {
+			if claimLive && !holdsClaim {
+				return kernel.Forbidden("issue %s is claimed by %s; cannot submit stage as %s", iss.Key, iss.ClaimedBy, kernel.FirstNonEmpty(actor.AgentName(), "an unnamed agent"))
+			}
+			return nil
+		}
+		superseded := false
+		if actor.Session > 0 && holdsClaim {
+			held, herr := s.sessionHoldsIssueRun(ctx, iss.ID, iss.ClaimedBy, actor.Session)
+			if herr != nil {
+				return herr
+			}
+			superseded = held
+		}
+		if !superseded {
+			bound = s.stageBoundSessionLive(ctx, iss, *cur.SessionID, cur.UpdatedAt.UnixMilli(), now)
+		}
+	}
+
 	switch {
 	case bound && actor.Session > 0:
-		if *cur.SessionID != actor.Session {
-			return kernel.Forbidden("stage %q on %s is bound to another session", cur.StageName, iss.Key)
-		}
-	case iss.ClaimedBy == "" && !bound && actor.Session > 0:
-		// An unbound stage of an unclaimed task binds to the first
-		// session that submits it (a person's restart leaves it so).
-	case iss.ClaimedBy == "":
+		return kernel.Forbidden("stage %q on %s is bound to another session", cur.StageName, iss.Key)
+	case !claimLive && !bound && actor.Session > 0:
+		// An unbound (or dead/lapsed-session) stage of an unclaimed/lapsed task
+		// binds to the session that submits or recovers it.
+	case !claimLive:
 		return kernel.Forbidden("stage %q on %s isn't this session's: take the task first (wp take %s)", cur.StageName, iss.Key, iss.Key)
 	case !holdsClaim:
 		return kernel.Forbidden("issue %s is claimed by %s; cannot submit stage as %s", iss.Key, iss.ClaimedBy, kernel.FirstNonEmpty(actor.AgentName(), "an unnamed agent"))
@@ -2810,12 +3513,13 @@ func stageHolderErr(actor *Actor, iss *Issue, cur StructuredStageRun) error {
 }
 
 type failedStageRecovery struct {
-	p       *Project
-	iss     *Issue
-	runs    []StructuredStageRun
-	idx     int
-	cur     StructuredStageRun
-	auditID int64
+	p            *Project
+	iss          *Issue
+	runs         []StructuredStageRun
+	idx          int
+	cur          StructuredStageRun
+	auditID      int64
+	actorSession int64
 }
 
 // planFailedStageRecoveryForShip validates (without mutating state) whether
@@ -2853,7 +3557,7 @@ func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Act
 	if stages.RequiresPersonOnFailure(runs, idx) {
 		return nil, ""
 	}
-	if err := stageHolderErr(actor, iss, cur); err != nil {
+	if err := s.stageHolderErr(ctx, actor, iss, cur); err != nil {
 		return nil, fmt.Sprintf("Cannot ship %s: %s", iss.Key, err)
 	}
 	if reviewMode == ShipSkip {
@@ -2887,7 +3591,11 @@ func (s *Service) planFailedStageRecoveryForShip(ctx context.Context, actor *Act
 				iss.Key, cur.StageName, len(ids), strings.Join(ids, ", "), iss.Key)
 		}
 	}
-	return &failedStageRecovery{p: p, iss: iss, runs: runs, idx: idx, cur: cur, auditID: auditID}, ""
+	var actorSess int64
+	if actor != nil {
+		actorSess = actor.Session
+	}
+	return &failedStageRecovery{p: p, iss: iss, runs: runs, idx: idx, cur: cur, auditID: auditID, actorSession: actorSess}, ""
 }
 
 // validateFailedStageRecoveries checks that every planned recovery matches the
@@ -2915,8 +3623,13 @@ func (s *Service) commitFailedStageRecoveries(ctx context.Context, plans []*fail
 		return err
 	}
 	for _, rec := range plans {
-		why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", rec.cur.StageName)
-		res, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), rec.p, rec.iss, rec.runs, rec.idx, rec.cur, rec.auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed)
+		cur := rec.cur
+		if rec.actorSession > 0 {
+			sid := rec.actorSession
+			cur.SessionID = &sid
+		}
+		why := fmt.Sprintf("stage %q recovered for shipping after resolving review findings; routed to full pre-PR review via wp ship --review", cur.StageName)
+		res, ferr := s.fallbackStageToShipReviewFrom(ctx, SystemActor(), rec.p, rec.iss, rec.runs, rec.idx, cur, rec.auditID, 0, why, "", "", s.now().UTC(), stages.StateFailed)
 		if ferr != nil {
 			s.log.WarnContext(ctx, "structured stage: recover failed stage on ship", "issue", rec.iss.Key, "stage", rec.cur.StageID, "err", ferr)
 			return ferr

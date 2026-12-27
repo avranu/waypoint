@@ -30,16 +30,19 @@ const (
 	gatewayAuditModel = "audit"
 	gatewayFreeModel  = "free"
 
-	// gatewayAuditTimeout is the runner job's time (seconds): a round waits
-	// five hours for each of its audit's jobs (reviewAuditWait), so the job
-	// ends itself before that. gatewayTaskRunMax is the most of it the
-	// agent may run: the gateway's own hard cap, which
-	// ends a task earlier only when it stalls, so a slow model that keeps
-	// working isn't cut off. gatewayTaskSlack is what is kept for the clone,
-	// the upload and the answer. The gateway doesn't count a task's time in
-	// its queue, so the runner's own deadline bounds the whole.
+	// gatewayAuditTimeout is the runner job's outer wall-clock ceiling
+	// (seconds, unchanged from main at 4h10m): it stays strictly below
+	// reviewAuditWait (5h) even with helpersMaxExtra (35m), and exceeds
+	// (1 + GatewayResends) full gateway admit+upload+queue+run cycles
+	// (216m + 2m slack = 218m, leaving 32m for checkout and packing). It is
+	// intentionally an outer safety ceiling rather than the sum of every
+	// per-command git timeout: if multiple git commands hang and three full
+	// gateway cycles also stall, stopping the job before reviewAuditWait is
+	// the intended bound. Individual stalled tasks are bounded tighter by
+	// per-job GatewayRunMax (15-30m), gatewayTaskRunCap sent to OpenLLMs,
+	// and CheckAudits recovery (WP-2743).
 	gatewayAuditTimeout = 15000
-	gatewayTaskRunMax   = 14400
+	gatewayTaskRunMax   = 3600
 	gatewayTaskRunMin   = 60
 	gatewayTaskSlack    = 120
 
@@ -51,19 +54,15 @@ const (
 	GatewayTasksInFlight        = 6
 	gatewayTasksInFlightCeiling = 32
 
-	// A running gateway task has no stall bound of its own (WP-2362). The
-	// gateway counts a task's tokens only as an attempt ends, so a healthy
-	// attempt shows no progress for as long as it runs; the gateway ends an
-	// agent that stalls itself (OpenLLMs ADR 0079) and every task at the run
-	// time StartGatewayTask gives it, which fits inside the job's own
-	// deadline. So nothing Waypoint sees tells a slow attempt from a wedged
-	// one before that deadline, and the deadline is the bound: the runner
-	// cancels the task at the gateway when it passes (and a restarted
-	// runner keeps the first one's deadline), CheckRunners expires the job
-	// at its timeout plus runnerExpireAfter, and a runner that stops polling
-	// is caught by gatewayPollStaleAfter. A tighter bound needs a liveness
-	// signal from the gateway that moves within an attempt (WP-2382); a
-	// clock on tokens either cuts off healthy attempts or never fires.
+	// Running gateway tasks are bounded by per-job GatewayRunMax (20-30m
+	// depending on audit purpose and pool, WP-2743) because OpenLLMs only
+	// counts tokens when an attempt ends and can otherwise spend 2-4 hours
+	// looping on model cooldowns/retries while reporting status="running".
+	// StartGatewayTask also forwards GatewayRunMax + gatewayTaskRunSlack as
+	// timeout_seconds so orphaned tasks terminate at the gateway even if a
+	// runner disappears, and CheckAudits auto-recovers running tasks past
+	// GatewayRunMax + gatewayServerRunRecoverGrace. Finer-grained per-attempt
+	// liveness signals remain tracked in WP-2382.
 
 	// gatewayPollStaleAfter is how long a running gateway job may go without
 	// a successful status poll once a task exists before its slot is treated
@@ -117,11 +116,12 @@ const (
 // RetryAfter when sending it again later may work). Unknown: the gateway
 // couldn't be asked just now; ask again.
 const (
-	GatewayTaskSucceeded = "succeeded"
-	GatewayTaskFailed    = "failed"
-	GatewayTaskCancelled = "cancelled"
-	GatewayTaskRefused   = "refused"
-	GatewayTaskUnknown   = "unknown"
+	GatewayTaskSucceeded  = "succeeded"
+	GatewayTaskFailed     = "failed"
+	GatewayTaskCancelled  = "cancelled"
+	gatewayTaskCancelling = "cancelling"
+	GatewayTaskRefused    = "refused"
+	GatewayTaskUnknown    = "unknown"
 )
 
 // gatewayNoModelAtBar is the gateway's code for a task no model at its
@@ -949,7 +949,14 @@ type GatewayTaskView struct {
 	ErrorKind string `json:"error_kind,omitempty"`
 	Error     string `json:"error,omitempty"`
 	// RetryAfter (seconds): the same request may work after this long.
-	RetryAfter   int     `json:"retry_after,omitempty"`
+	RetryAfter int `json:"retry_after,omitempty"`
+	// ServerNow, CreatedAt, and RunningAt (Unix ms, server clock) let the
+	// runner compute server-measured elapsed task and running durations
+	// (ServerNow - CreatedAt, ServerNow - RunningAt) without mixing two
+	// machines' clocks across clock skew or runner restarts (WP-2743).
+	ServerNow    int64   `json:"server_now,omitempty"`
+	CreatedAt    int64   `json:"created_at,omitempty"`
+	RunningAt    int64   `json:"running_at,omitempty"`
 	InputTokens  int     `json:"input_tokens,omitempty"`
 	OutputTokens int     `json:"output_tokens,omitempty"`
 	CostUSD      float64 `json:"cost_usd,omitempty"`
@@ -1030,7 +1037,7 @@ func (s *Service) StartGatewayTask(ctx context.Context, actor *Actor, jobID int6
 	if sent >= gatewayTasksPerJob {
 		return refused("too_many", fmt.Sprintf("this job already started %d tasks", sent))
 	}
-	run := min(gatewayTaskRunMax, int(j.left.Seconds())-gatewayTaskSlack)
+	run := min(gatewayTaskRunCap(j.in.GatewayRunMax), int(j.left.Seconds())-gatewayTaskSlack)
 	if run < gatewayTaskRunMin {
 		return refused("too_late", "too little of the job's time is left to run a task")
 	}
@@ -1096,7 +1103,10 @@ func (s *Service) GatewayTask(ctx context.Context, actor *Actor, jobID int64) (*
 	}
 	tl, p, why := s.gatewayTasksLLM(ctx)
 	if why != "" {
-		return &GatewayTaskView{ID: id, Status: GatewayTaskFailed, ErrorKind: "no_gateway", Error: why}, nil
+		s.gwHealth.clearJob(jobID)
+		v := &GatewayTaskView{ID: id, Status: GatewayTaskFailed, ErrorKind: "no_gateway", Error: why}
+		s.noteGatewayProgress(ctx, v)
+		return v, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, gatewayCallTimeout)
 	defer cancel()
@@ -1105,7 +1115,9 @@ func (s *Service) GatewayTask(ctx context.Context, actor *Actor, jobID int64) (*
 		var r *gatewayRefusal
 		if errors.As(err, &r) && r.status >= 400 && r.status < 500 && r.status != http.StatusTooManyRequests {
 			s.gwHealth.clearJob(jobID)
-			return &GatewayTaskView{ID: id, Status: GatewayTaskFailed, ErrorKind: cmp(r.code, "not_found"), Error: r.Error()}, nil
+			v := &GatewayTaskView{ID: id, Status: GatewayTaskFailed, ErrorKind: cmp(r.code, "not_found"), Error: r.Error()}
+			s.noteGatewayProgress(ctx, v)
+			return v, nil
 		}
 		errMsg := excerpt(aiPublicError(err), 300)
 		if warn, n := s.gwHealth.notePollUnreachable(s.now(), jobID, id, errMsg); warn {
@@ -1146,7 +1158,8 @@ func (s *Service) gatewayProgress(ctx context.Context, jobID int64) *GatewayTask
 }
 
 // CancelGatewayTask stops a job's task at the gateway: its runner was told
-// to stop, or ran out of time. A gateway that can't be told is left; the
+// to stop, or ran out of time. A gateway that can't be told is left for
+// settleAuditMode / recovery to retry via cancelGatewayTaskForJob while the
 // task ends at its own timeout.
 func (s *Service) CancelGatewayTask(ctx context.Context, actor *Actor, jobID int64) error {
 	if _, err := s.gatewayJobFor(ctx, actor, jobID); err != nil {
@@ -1156,14 +1169,25 @@ func (s *Service) CancelGatewayTask(ctx context.Context, actor *Actor, jobID int
 	if err != nil {
 		return err
 	}
+	// The runner only calls CancelGatewayTask when it has finished polling this
+	// task. Clear per-job gateway unreachability so a prior unreachable streak
+	// cannot prematurely kill a healthy local helper panel (c11719).
+	s.gwHealth.clearJob(jobID)
+	nextStatus := gatewayTaskCancelling
 	tl, p, why := s.gatewayTasksLLM(ctx)
-	if why != "" {
-		return nil
+	if why == "" {
+		cctx, cancel := context.WithTimeout(ctx, gatewayCallTimeout)
+		defer cancel()
+		if err := tl.CancelTask(cctx, p, id); err != nil {
+			s.log.Info("gateway audit: cancel a task", "job", jobID, "task", id, "err", err)
+		} else {
+			nextStatus = GatewayTaskCancelled
+		}
 	}
-	cctx, cancel := context.WithTimeout(ctx, gatewayCallTimeout)
-	defer cancel()
-	if err := tl.CancelTask(cctx, p, id); err != nil {
-		s.log.Info("gateway audit: cancel a task", "job", jobID, "task", id, "err", err)
+	if _, uerr := s.db.W.ExecContext(context.WithoutCancel(ctx),
+		`UPDATE gateway_tasks SET status = ?, polled_at = ? WHERE task_id = ? AND status NOT IN (?, ?, ?)`,
+		nextStatus, s.nowMS(), id, GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled); uerr != nil {
+		s.log.WarnContext(ctx, "gateway audit: record task cancellation", "task", id, "err", uerr)
 	}
 	return nil
 }
@@ -1196,6 +1220,25 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 	if t.Error != nil {
 		v.ErrorKind, v.Error = gatewayWord(t.Error.Kind), excerpt(t.Error.Message, 600)
 	}
+	if v.Status == GatewayTaskSucceeded {
+		for _, g := range j.in.GatewayExclude {
+			if gatewayGlobMatch(g, v.Model) {
+				v.Status, v.ErrorKind = GatewayTaskFailed, gatewayExcludedModel
+				v.Error = fmt.Sprintf("The gateway ran the audit on %s, which the job left out (%s): it is the family of the model that wrote the code.", v.Model, g)
+				v.Text, v.JSON = "", nil
+				break
+			}
+		}
+		// An answer that names no model can't be shown to be the family's either
+		// (Audit #2544.1).
+		if v.Status == GatewayTaskSucceeded && j.in.GatewayTargetFamily != "" {
+			if gotFam := modelFamilyOf(v.Model); gotFam != j.in.GatewayTargetFamily {
+				v.Status, v.ErrorKind = GatewayTaskFailed, gatewayExcludedModel
+				v.Error = fmt.Sprintf("The gateway ran the audit on %s (family %q), not the requested council family %q.", cmp(v.Model, "a model it didn't name"), cmp(gotFam, "other"), j.in.GatewayTargetFamily)
+				v.Text, v.JSON = "", nil
+			}
+		}
+	}
 	s.noteGatewayProgress(ctx, v)
 	recordServedBy := func() {
 		if v.Model == "" {
@@ -1218,23 +1261,6 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 		v.Text, v.JSON = "", nil
 		return v
 	case GatewayTaskSucceeded:
-		for _, g := range j.in.GatewayExclude {
-			if gatewayGlobMatch(g, v.Model) {
-				v.Status, v.ErrorKind = GatewayTaskFailed, gatewayExcludedModel
-				v.Error = fmt.Sprintf("The gateway ran the audit on %s, which the job left out (%s): it is the family of the model that wrote the code.", v.Model, g)
-				v.Text, v.JSON = "", nil
-				break
-			}
-		}
-		// An answer that names no model can't be shown to be the family's either
-		// (Audit #2544.1).
-		if v.Status == GatewayTaskSucceeded && j.in.GatewayTargetFamily != "" {
-			if gotFam := modelFamilyOf(v.Model); gotFam != j.in.GatewayTargetFamily {
-				v.Status, v.ErrorKind = GatewayTaskFailed, gatewayExcludedModel
-				v.Error = fmt.Sprintf("The gateway ran the audit on %s (family %q), not the requested council family %q.", cmp(v.Model, "a model it didn't name"), cmp(gotFam, "other"), j.in.GatewayTargetFamily)
-				v.Text, v.JSON = "", nil
-			}
-		}
 	case GatewayTaskFailed, GatewayTaskCancelled:
 		if v.ErrorKind == "" {
 			v.ErrorKind = cmp(map[string]string{GatewayTaskCancelled: "cancelled"}[v.Status], gatewayServerError)
@@ -1255,17 +1281,52 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 // its status, its tokens and when they last grew, for /wp review (WP-562)
 // to read without asking the gateway inside a hook. Bookkeeping only: a
 // failed write loses one look.
+//
+// running_at records the first instant status="running" was observed and is
+// never overwritten or backdated from queue wait (WP-2743, c11875). A start
+// missed during a poll gap (a runner handoff) makes this clock late: the
+// gateway still ends the task at its own timeout_seconds (gatewayTaskRunCap).
+//
+// A final state stays, and only a final state replaces "cancelling": a later
+// "running" or "queued" answer would count a stopped task as active again.
 func (s *Service) noteGatewayProgress(ctx context.Context, v *GatewayTaskView) {
-	if v.ID == "" || v.Status == GatewayTaskUnknown || v.Status == GatewayTaskRefused {
+	if v.ID == "" || v.Status == GatewayTaskRefused {
 		return
 	}
 	now := s.nowMS()
 	in, out := int64(v.InputTokens), int64(v.OutputTokens)
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE gateway_tasks SET status = ?, polled_at = ?,
-		grew_at = CASE WHEN ? + ? > input_tokens + output_tokens THEN ? ELSE grew_at END,
-		input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?`,
-		v.Status, now, in, out, now, in, out, v.ID); err != nil {
-		s.log.WarnContext(ctx, "gateway audit: note the task's progress", "task", v.ID, "err", err)
+	var createdAt, runningAt int64
+	if v.Status == "" || v.Status == GatewayTaskUnknown {
+		// Still stamp polled_at and return created_at/running_at without
+		// clobbering a previously observed status (e.g. "running"), so the
+		// runner always gets server-measured task/running ages even if the
+		// gateway literally reports "unknown" or "".
+		if err := s.db.W.QueryRowContext(ctx, `UPDATE gateway_tasks SET polled_at = ? WHERE task_id = ? RETURNING created_at, running_at`,
+			now, v.ID).Scan(&createdAt, &runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "gateway audit: read task timestamps", "task", v.ID, "err", err)
+		}
+	} else {
+		if err := s.db.W.QueryRowContext(ctx, `UPDATE gateway_tasks SET
+			status = CASE WHEN status IN (?, ?, ?) OR (status = ? AND ? NOT IN (?, ?, ?)) THEN status ELSE ? END,
+			polled_at = ?,
+			running_at = CASE WHEN ? = 'running' AND running_at = 0 THEN ? ELSE running_at END,
+			grew_at = CASE WHEN ? + ? > input_tokens + output_tokens THEN ? ELSE grew_at END,
+			input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?
+			RETURNING created_at, running_at`,
+			GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled,
+			gatewayTaskCancelling, v.Status, GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled, v.Status,
+			now,
+			v.Status, now,
+			in, out, now, in, out, v.ID).Scan(&createdAt, &runningAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "gateway audit: note the task's progress", "task", v.ID, "err", err)
+		}
+	}
+	v.ServerNow = now
+	if createdAt > 0 {
+		v.CreatedAt = createdAt
+	}
+	if runningAt > 0 {
+		v.RunningAt = runningAt
 	}
 }
 
@@ -1314,6 +1375,13 @@ func gatewayRefusedView(err error) *GatewayTaskView {
 // left is tried again later rather than failed.
 const gatewayQueuedTooLong = "queued_too_long"
 
+// GatewayStalled is the gateway_error of a task stopped after staying in
+// running past its GatewayRunMax bound without finishing (WP-2743): the
+// gateway is stuck in cooldown/retry loops or a stalled sandbox, so Waypoint
+// cancels the remote task, records an outage-backed timeout, and fails over
+// to the next audit model slot.
+const GatewayStalled = "gateway_stalled"
+
 // gatewayServerError is the gateway_error of a task that failed at the
 // gateway's providers (an upstream 5xx, every model cooling down). Its
 // outcome is model, as the chain's next model may do, but it is an outage.
@@ -1323,6 +1391,127 @@ const gatewayServerError = "server"
 // (both server-sent and runner default) so no task sits queued at the gateway
 // for hours (WP-2101, WP-2362, Audit #4380.22).
 const GatewayQueueMax = 20 * time.Minute
+
+// Running-state wall-clock caps enforced on gateway audit jobs once a task
+// enters status="running" (WP-2743):
+//   - GatewayRunMax (30m): default cap for gateway/audit and named models.
+//   - GatewayFreeRunMax (25m): tighter cap for gateway/free tasks.
+//   - GatewayFootprintRunMax (25m) / gatewayFootprintFreeRunMax (20m): tighter
+//     caps for lightweight AuditFootprint scope checks.
+//   - checkGatewayRunMax (15m): cap for AuditCheck mark verification (with
+//     the queue cap, under 30m checkPatience; claim, clone and upload time
+//     count against checkPatience too, so it can still end the check first).
+//   - gatewayTaskRunSlack (2m): buffer added to OpenLLMs timeout_seconds so
+//     the runner's GatewayRunMax watchdog cancels cleanly and records
+//     GatewayStalled first while still bounding orphaned tasks if a runner dies.
+const (
+	GatewayRunMax              = 30 * time.Minute
+	GatewayFreeRunMax          = 25 * time.Minute
+	GatewayFootprintRunMax     = 25 * time.Minute
+	gatewayFootprintFreeRunMax = 20 * time.Minute
+	checkGatewayRunMax         = 15 * time.Minute
+	gatewayTaskRunSlack        = 2 * time.Minute
+	// Runner-shared gateway phase bounds so the outer job ceiling
+	// (gatewayAuditTimeout) and the runner's admit/upload/resend bounds
+	// stay in sync.
+	GatewayAdmitWait           = 10 * time.Minute
+	GatewayRunnerUploadTimeout = 12 * time.Minute
+	GatewayResends             = 2
+)
+
+// isGatewayTerminalStatus reports whether status is a final gateway task state.
+// Any other status (including "", "queued", "running", "cancelling", or a
+// newer gateway's non-terminal status such as "paused") is treated as
+// non-terminal so remote cancellation never skips an uncancelled remote task.
+func isGatewayTerminalStatus(status string) bool {
+	return status == GatewayTaskSucceeded || status == GatewayTaskFailed || status == GatewayTaskCancelled
+}
+
+// isGatewayRunnerDoneStatus reports whether the runner is no longer polling
+// this gateway task because the task either reached a terminal status or the
+// runner already requested cancellation via CancelGatewayTask.
+func isGatewayRunnerDoneStatus(status string) bool {
+	return isGatewayTerminalStatus(status) || status == gatewayTaskCancelling
+}
+
+const (
+	// gatewayTerminalPanelGrace bounds how long a running gateway audit job
+	// with a local helper panel may remain running after its gateway task
+	// ended (cancelled, cancelling, or failed) while hx.finish() waits for the
+	// panel and second reads. Strictly exceeds the runner's hard panel+read
+	// ceiling (helperPanelBudgetMax 25m + helperReadBudget 15m = 40m) so a
+	// healthy panel is never killed early (c11719).
+	gatewayTerminalPanelGrace = 45 * time.Minute
+
+	// gatewayTerminalJoinGrace bounds how long a running gateway audit job
+	// with helpers (panel and/or verify) may remain running after its gateway
+	// task succeeded while hx.join() runs panel rest, verify (9m30s), and
+	// combine (3m) (40m + 12m30s = 52m30s, plus slack).
+	gatewayTerminalJoinGrace = 60 * time.Minute
+
+	// gatewayTerminalFailedGrace bounds how long a running gateway audit job
+	// without a helper panel may remain running after a failed gateway task
+	// before silent-poll recovery, covering an interrupted resend's worst-case
+	// admit wait plus upload (GatewayAdmitWait 10m + GatewayRunnerUploadTimeout
+	// 12m = 22m, plus slack).
+	gatewayTerminalFailedGrace = 30 * time.Minute
+)
+
+func gatewayPostTaskGrace(status string, hasHelperPanel, hasHelperPost bool) time.Duration {
+	switch status {
+	case GatewayTaskSucceeded:
+		if hasHelperPost {
+			return gatewayTerminalJoinGrace
+		}
+	case GatewayTaskFailed:
+		if hasHelperPanel {
+			return gatewayTerminalPanelGrace
+		}
+		return gatewayTerminalFailedGrace
+	case GatewayTaskCancelled, gatewayTaskCancelling:
+		if hasHelperPanel {
+			return gatewayTerminalPanelGrace
+		}
+	}
+	return 0
+}
+
+func gatewayAuditRunMax(purpose, model string) time.Duration {
+	switch purpose {
+	case AuditCheck:
+		return checkGatewayRunMax
+	case AuditFootprint:
+		if model == gatewayFreeModel {
+			return gatewayFootprintFreeRunMax
+		}
+		return GatewayFootprintRunMax
+	}
+	if model == gatewayFreeModel {
+		return GatewayFreeRunMax
+	}
+	return GatewayRunMax
+}
+
+func gatewayQueueMaxForJob(queueMaxSecs int64) time.Duration {
+	if queueMaxSecs > 0 {
+		return time.Duration(queueMaxSecs) * time.Second
+	}
+	return GatewayQueueMax
+}
+
+func gatewayRunMaxForJob(runMaxSecs int64) time.Duration {
+	if runMaxSecs > 0 {
+		return time.Duration(runMaxSecs) * time.Second
+	}
+	return GatewayRunMax
+}
+
+func gatewayTaskRunCap(runMaxSecs int64) int {
+	if runMaxSecs <= 0 || runMaxSecs >= gatewayTaskRunMax {
+		return gatewayTaskRunMax
+	}
+	return min(gatewayTaskRunMax, int(runMaxSecs)+int(gatewayTaskRunSlack/time.Second))
+}
 
 // gatewayOutcome sorts a gateway audit's failure by the kind its runner
 // reported, as auditFailureKind sorts a CLI's by its words: spent (the
@@ -1337,7 +1526,7 @@ func gatewayOutcome(kind string) string {
 		return "busy"
 	case "invalid_output":
 		return "unreadable"
-	case "timeout", "too_late":
+	case "timeout", "too_late", GatewayStalled:
 		return "timeout"
 	}
 	return "model"
@@ -1657,6 +1846,8 @@ type gatewayJobClass int
 const (
 	gwJobActive gatewayJobClass = iota
 	gwJobQueued
+	gwJobRunningStalled
+	gwJobFinishing
 	gwJobUnreachable
 	gwJobSilentPoll
 	gwJobNoTask
@@ -1665,22 +1856,81 @@ const (
 type gatewayJobClassification struct {
 	class        gatewayJobClass
 	dur          time.Duration
+	queueMax     time.Duration
+	runMax       time.Duration
+	recoverAfter time.Duration
 	unreachErr   string
 	unreachCount int
 }
 
+// gatewayJobSnapshot is the per-job state read by gatewaySlotState,
+// isQueuedOrUnreachableGatewayAudit, and inspectGatewayAudits for canonical
+// classification by classifyGatewayJob.
+type gatewayJobSnapshot struct {
+	jobID          int64
+	startedAt      int64
+	taskID         string
+	status         string
+	createdAt      int64
+	runningAt      int64
+	polledAt       int64
+	queueMaxSecs   int64
+	runMaxSecs     int64
+	hasHelperPanel bool
+	hasHelperPost  bool
+}
+
+// gatewayJobInputColsSQL extracts the per-job gateway watchdog and helper
+// flags from runner_jobs j.input so every caller of classifyGatewayJob reads
+// the exact same fields without loading the full prompt JSON into memory.
+const gatewayJobInputColsSQL = `
+	CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_queue_max') AS INTEGER), 0) ELSE 0 END,
+	CASE WHEN json_valid(j.input) THEN coalesce(CAST(json_extract(j.input, '$.gateway_run_max') AS INTEGER), 0) ELSE 0 END,
+	CASE WHEN json_valid(j.input) AND json_type(j.input, '$.helpers.panel') = 'array' AND json_array_length(j.input, '$.helpers.panel') > 0 THEN 1 ELSE 0 END,
+	CASE WHEN json_valid(j.input) AND (
+		(json_type(j.input, '$.helpers.panel') = 'array' AND json_array_length(j.input, '$.helpers.panel') > 0)
+		OR json_extract(j.input, '$.helpers.verify') = 1
+	) THEN 1 ELSE 0 END`
+
 // classifyGatewayJob is the single canonical classification of a running
 // gateway audit job shared by gatewaySlotState, isQueuedOrUnreachableGatewayAudit,
 // and inspectGatewayAudits so thresholds, ordering, and guards never drift
-// (Audit #4380.21).
-func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, taskID, status string, createdAt, polledAt int64) gatewayJobClassification {
+// (Audit #4380.21, WP-2743).
+func (s *Service) classifyGatewayJob(now time.Time, snap gatewayJobSnapshot) gatewayJobClassification {
 	nowMS := now.UnixMilli()
+	// Phase 2: once the gateway task has ended (succeeded, failed, cancelled)
+	// or the runner called CancelGatewayTask (cancelling), the runner is no
+	// longer polling OpenLLMs and no longer holds an active gateway slot.
+	// Protect legitimate local post-task work (hx.finish() for helper panels,
+	// hx.join() for verify/combine, or interrupted resends on failed tasks)
+	// while still recovering genuinely stranded runners past their grace
+	// window (c11702, c11719).
+	if snap.taskID != "" && isGatewayRunnerDoneStatus(snap.status) {
+		lastAt := snap.polledAt
+		if lastAt <= 0 {
+			lastAt = snap.createdAt
+		}
+		if lastAt > 0 {
+			grace := gatewayPostTaskGrace(snap.status, snap.hasHelperPanel, snap.hasHelperPost)
+			silentAfter := max(gatewayPollStaleAfter, grace)
+			recoverAfter := silentAfter + (gatewayServerSilentPollRecover - gatewayPollStaleAfter)
+			if staleDur := time.Duration(nowMS-lastAt) * time.Millisecond; staleDur >= silentAfter {
+				return gatewayJobClassification{
+					class:        gwJobSilentPoll,
+					dur:          staleDur,
+					recoverAfter: recoverAfter,
+				}
+			}
+		}
+		return gatewayJobClassification{class: gwJobFinishing}
+	}
+	// Phase 1: the gateway task is active/polling (or not yet created).
 	// One failed poll marks a job unreachable until its next good poll, and
 	// a short Waypoint or gateway blip fails every job's poll at once while
 	// their tasks keep running. Only a sustained outage (gatewayPollStaleAfter)
 	// or repeated errors (gatewayJobFlapThreshold) makes a job unreachable, for
 	// every caller: the slot gate, sibling cancellation and the doctor (4423.1).
-	if since, errMsg, n, unreach := s.gwHealth.jobUnreachable(now, jobID); unreach &&
+	if since, errMsg, n, unreach := s.gwHealth.jobUnreachable(now, snap.jobID); unreach &&
 		(now.Sub(since) >= gatewayPollStaleAfter || n >= gatewayJobFlapThreshold) {
 		return gatewayJobClassification{
 			class:        gwJobUnreachable,
@@ -1689,20 +1939,62 @@ func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, task
 			unreachCount: n,
 		}
 	}
-	if taskID != "" && (status == "" || status == "queued" || status == "running") && polledAt > 0 {
-		if staleDur := time.Duration(nowMS-polledAt) * time.Millisecond; staleDur >= gatewayPollStaleAfter {
-			return gatewayJobClassification{class: gwJobSilentPoll, dur: staleDur}
+	if snap.taskID != "" && snap.polledAt > 0 {
+		if staleDur := time.Duration(nowMS-snap.polledAt) * time.Millisecond; staleDur >= gatewayPollStaleAfter {
+			return gatewayJobClassification{
+				class:        gwJobSilentPoll,
+				dur:          staleDur,
+				recoverAfter: gatewayServerSilentPollRecover,
+			}
 		}
 	}
-	if status == "queued" {
+	// Once a task has entered running (runningAt > 0), keep it in the running
+	// lifecycle across running, running->queued retries/flaps, and unrecognized
+	// non-terminal statuses like "paused": measure strictly from runningAt
+	// against runMax so queue time is never mixed with running time and a brief
+	// running->queued flap never triggers queued_too_long recovery (c11757,
+	// c11875).
+	if snap.runningAt > 0 {
+		runDur := time.Duration(nowMS-snap.runningAt) * time.Millisecond
+		runMax := gatewayRunMaxForJob(snap.runMaxSecs)
+		if runDur >= runMax {
+			return gatewayJobClassification{class: gwJobRunningStalled, dur: runDur, runMax: runMax}
+		}
+		return gatewayJobClassification{class: gwJobActive}
+	}
+	if snap.status == "queued" {
 		var qDur time.Duration
-		if createdAt > 0 {
-			qDur = time.Duration(nowMS-createdAt) * time.Millisecond
+		if snap.createdAt > 0 {
+			qDur = time.Duration(nowMS-snap.createdAt) * time.Millisecond
 		}
-		return gatewayJobClassification{class: gwJobQueued, dur: qDur}
+		return gatewayJobClassification{class: gwJobQueued, dur: qDur, queueMax: gatewayQueueMaxForJob(snap.queueMaxSecs)}
 	}
-	if taskID == "" && startedAt > 0 {
-		if noTaskDur := time.Duration(nowMS-startedAt) * time.Millisecond; noTaskDur >= gatewayServerNoTaskRecover {
+	if snap.status == "running" {
+		// Pre-migration row with running_at=0 before its next 10s poll stamps
+		// running_at=now (silent non-polling rows are already caught above by
+		// gwJobSilentPoll). Never charge unknown prior queue wait as run time.
+		return gatewayJobClassification{class: gwJobActive}
+	}
+	if snap.taskID != "" {
+		// Unrecognized or empty non-terminal gateway status (e.g. "paused",
+		// mapped to GatewayTaskUnknown for the runner while stored raw in
+		// gateway_tasks) on a task that never entered running: bound by
+		// max(runMax, queueMax) from created_at so it cannot hang until the
+		// 4h10m job deadline (Audit #5892.2).
+		if snap.createdAt > 0 {
+			dur := time.Duration(nowMS-snap.createdAt) * time.Millisecond
+			limit := max(gatewayRunMaxForJob(snap.runMaxSecs), gatewayQueueMaxForJob(snap.queueMaxSecs))
+			if dur >= limit {
+				return gatewayJobClassification{class: gwJobRunningStalled, dur: dur, runMax: limit}
+			}
+		}
+	}
+	if snap.taskID == "" && snap.startedAt > 0 {
+		noTaskRecover := gatewayServerNoTaskRecover
+		if snap.hasHelperPanel {
+			noTaskRecover = max(noTaskRecover, gatewayTerminalPanelGrace+15*time.Minute)
+		}
+		if noTaskDur := time.Duration(nowMS-snap.startedAt) * time.Millisecond; noTaskDur >= noTaskRecover {
 			return gatewayJobClassification{class: gwJobNoTask, dur: noTaskDur}
 		}
 	}
@@ -1764,9 +2056,10 @@ func (s *Service) gatewaySlotState(ctx context.Context) (gatewaySlotStats, error
 		st.backpressureUntil = until
 		st.backpressureKind = kind
 	}
+	// #nosec G202 -- gatewayJobInputColsSQL is a fixed SQL constant.
 	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, coalesce(j.started_at, j.created_at),
 		coalesce(gt.task_id, ''), coalesce(gt.status, ''),
-		coalesce(gt.created_at, 0), coalesce(gt.polled_at, 0)
+		coalesce(gt.created_at, 0), coalesce(gt.running_at, 0), coalesce(gt.polled_at, 0),`+gatewayJobInputColsSQL+`
 		FROM runner_jobs j
 		LEFT JOIN gateway_tasks gt ON gt.rowid = (
 			SELECT g2.rowid FROM gateway_tasks g2
@@ -1780,17 +2073,22 @@ func (s *Service) gatewaySlotState(ctx context.Context) (gatewaySlotStats, error
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var jobID, startedAt, createdAt, polledAt int64
-		var taskID, status string
-		if err := rows.Scan(&jobID, &startedAt, &taskID, &status, &createdAt, &polledAt); err != nil {
+		var snap gatewayJobSnapshot
+		var hasPanel, hasPost int
+		if err := rows.Scan(&snap.jobID, &snap.startedAt, &snap.taskID, &snap.status, &snap.createdAt, &snap.runningAt, &snap.polledAt, &snap.queueMaxSecs, &snap.runMaxSecs, &hasPanel, &hasPost); err != nil {
 			return st, err
 		}
+		snap.hasHelperPanel = hasPanel != 0
+		snap.hasHelperPost = hasPost != 0
 		st.total++
-		switch s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, polledAt).class {
+		switch s.classifyGatewayJob(now, snap).class {
 		case gwJobUnreachable, gwJobSilentPoll, gwJobNoTask:
 			st.unreachable++
 		case gwJobQueued:
 			st.queuedAtGateway++
+		case gwJobFinishing:
+			// Remote task already ended or runner requested cancel; it no
+			// longer occupies an active OpenLLMs concurrency slot.
 		default:
 			st.active++
 		}
@@ -1828,19 +2126,24 @@ func (s *Service) isQueuedOrUnreachableGatewayAudit(ctx context.Context, a *Code
 	if a.JobID == nil || *a.JobID == 0 {
 		return false
 	}
-	jobID := *a.JobID
-	var startedAt int64
-	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(started_at, created_at) FROM runner_jobs WHERE id = ?`, jobID).Scan(&startedAt)
-	var taskID, status string
-	var createdAt, polledAt int64
-	_ = s.db.R.QueryRowContext(ctx, `SELECT task_id, status, created_at, polled_at FROM gateway_tasks
-		WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID).
-		Scan(&taskID, &status, &createdAt, &polledAt)
-	cls := s.classifyGatewayJob(s.now(), jobID, startedAt, taskID, status, createdAt, polledAt).class
-	// Leave running jobs with no gateway task row yet (gwJobNoTask) alone here:
-	// sibling-cancellation targets tasks known to be queued or unreachable at
-	// the gateway (CheckAudits independently recovers 45m no-task zombies).
-	return cls != gwJobActive && cls != gwJobNoTask
+	snap := gatewayJobSnapshot{jobID: *a.JobID}
+	var hasPanel, hasPost int
+	// #nosec G202 -- gatewayJobInputColsSQL is a fixed SQL constant.
+	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(j.started_at, j.created_at),`+gatewayJobInputColsSQL+`
+		FROM runner_jobs j WHERE j.id = ?`, snap.jobID).
+		Scan(&snap.startedAt, &snap.queueMaxSecs, &snap.runMaxSecs, &hasPanel, &hasPost)
+	snap.hasHelperPanel = hasPanel != 0
+	snap.hasHelperPost = hasPost != 0
+	_ = s.db.R.QueryRowContext(ctx, `SELECT task_id, status, created_at, running_at, polled_at FROM gateway_tasks
+		WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, snap.jobID).
+		Scan(&snap.taskID, &snap.status, &snap.createdAt, &snap.runningAt, &snap.polledAt)
+	cls := s.classifyGatewayJob(s.now(), snap).class
+	// Leave running jobs with no gateway task row yet (gwJobNoTask) or already
+	// finishing local post-task work (gwJobFinishing) alone here:
+	// sibling-cancellation targets tasks known to be queued, unreachable, or
+	// stalled past GatewayRunMax at the gateway (CheckAudits independently
+	// recovers 45m no-task zombies and stranded post-task jobs).
+	return cls != gwJobActive && cls != gwJobNoTask && cls != gwJobFinishing
 }
 
 // cancelGatewayTaskForJob best-effort cancels the latest unfinished gateway
@@ -1853,7 +2156,7 @@ func (s *Service) cancelGatewayTaskForJob(ctx context.Context, jobID int64) {
 	var taskID, status string
 	err := s.db.R.QueryRowContext(ctx, `SELECT task_id, status FROM gateway_tasks
 		WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID).Scan(&taskID, &status)
-	if err != nil || taskID == "" || (status != "" && status != "queued" && status != "running") {
+	if err != nil || taskID == "" || isGatewayTerminalStatus(status) {
 		return
 	}
 	tl, p, why := s.gatewayTasksLLM(ctx)
@@ -1866,6 +2169,10 @@ func (s *Service) cancelGatewayTaskForJob(ctx context.Context, jobID int64) {
 		defer cancel()
 		if err := tl.CancelTask(cctx, p, taskID); err != nil {
 			s.log.Info("gateway audit: cancel remote task", "job", jobID, "task", taskID, "err", err)
+		} else if _, uerr := s.db.W.ExecContext(bg,
+			`UPDATE gateway_tasks SET status = ? WHERE task_id = ? AND status NOT IN (?, ?, ?)`,
+			GatewayTaskCancelled, taskID, GatewayTaskSucceeded, GatewayTaskFailed, GatewayTaskCancelled); uerr != nil {
+			s.log.WarnContext(bg, "gateway audit: record remote task cancellation", "task", taskID, "err", uerr)
 		}
 	})
 }

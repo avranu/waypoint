@@ -760,6 +760,24 @@ func TestEnsureLLMGatewayUpgradesLegacyTaskSafety(t *testing.T) {
 		{ProviderID: other.ID, Model: "old-model"},
 	})
 
+	// 3b. Pre-migration legacy lead with 10 existing fallbacks caps cleanly at 10 fallbacks (11 chain entries).
+	clearMigrationSentinel()
+	tenFB := make([]ChainModel, 10)
+	for i := range tenFB {
+		tenFB[i] = ChainModel{ProviderID: other.ID, Model: fmt.Sprintf("m%d", i)}
+	}
+	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", gwID, gatewayFreeRoute, tenFB); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	wantCapped := append([]ChainModel{
+		{ProviderID: gwID, Model: gatewaySafetyPurpose},
+		{ProviderID: gwID, Model: gatewayFreeRoute},
+	}, tenFB[:9]...)
+	assertChain("legacy with 10 fallbacks capped at 11 total", wantCapped)
+
 	// 4. Admin-customized model on the gateway stays untouched even pre-migration.
 	clearMigrationSentinel()
 	if err := e.s.SetAITask(e.ctx, e.admin, "task_safety", gwID, "admin-pick", nil); err != nil {

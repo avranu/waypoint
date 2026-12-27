@@ -20,22 +20,32 @@ const safetyFloorBar = reviewFloorBar
 // no_model_at_bar so weak models below the floor never clear untrusted input).
 func safetyRouting(kind string) *gatewayRouting {
 	return &gatewayRouting{
-		prefix:  safetyRequestPrefix(kind),
-		paid:    "never",
-		weakest: safetyFloorBar,
+		prefix:      safetyRequestPrefix(kind),
+		paid:        "never",
+		weakest:     safetyFloorBar,
+		safetyFloor: true,
 	}
 }
 
 // safetySurplusRouting returns surplus-priority gateway routing for
-// zero-capacity-impact task_safety work (calibration, daily drill probes,
-// cross-family shadow checks).
+// zero-capacity-impact task_safety work (calibration, daily drill probes).
 func safetySurplusRouting(kind string) *gatewayRouting {
 	return &gatewayRouting{
-		prefix:   safetyRequestPrefix(kind),
-		paid:     "never",
-		priority: prioritySurplus,
-		weakest:  safetyFloorBar,
+		prefix:      safetyRequestPrefix(kind),
+		paid:        "never",
+		priority:    prioritySurplus,
+		weakest:     safetyFloorBar,
+		safetyFloor: true,
 	}
+}
+
+// safetyCrossCheckRouting returns surplus-priority gateway routing for
+// cross-family shadow checks whose per-row exclude list may empty the bar
+// pool: a no_model_at_bar parks nothing, so the next row is asked (c11795).
+func safetyCrossCheckRouting() *gatewayRouting {
+	r := safetySurplusRouting("xcheck")
+	r.perRequestExclude = true
+	return r
 }
 
 func safetyRequestPrefix(kind string) string {
@@ -44,32 +54,6 @@ func safetyRequestPrefix(kind string) string {
 		return "wp-safety"
 	}
 	return "wp-safety-" + kind
-}
-
-// mergeGatewayExclude appends extra patterns (expanded via excludePatterns)
-// onto any exclude list already on ctx without mutating caller slices or
-// widening caller-supplied exact entries.
-func mergeGatewayExclude(ctx context.Context, extra []string) context.Context {
-	if len(extra) == 0 {
-		return ctx
-	}
-	existing := gatewayExcludeOf(ctx)
-	if len(existing) == 0 {
-		return withGatewayExclude(ctx, extra)
-	}
-	pats := make([]string, len(existing), len(existing)+len(extra)*2)
-	copy(pats, existing)
-	for _, m := range extra {
-		for _, p := range excludePatterns(m) {
-			if !slices.Contains(pats, p) {
-				pats = append(pats, p)
-			}
-		}
-	}
-	if len(pats) == len(existing) {
-		return ctx
-	}
-	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
 }
 
 // runSafetyAI runs a task_safety structured-output request through the
@@ -123,7 +107,7 @@ var safetyExtraFamilies = []safetyFamilySpec{
 	{name: "minimax", words: []string{"minimax"}, globs: []string{"*minimax*"}},
 	{name: "mimo", words: []string{"mimo"}, globs: []string{"*mimo*"}},
 	{name: "nemotron", words: []string{"nemotron"}, globs: []string{"*nemotron*"}},
-	{name: "llama", words: []string{"llama"}, globs: []string{"*llama*"}},
+	{name: "llama", words: []string{"llama"}, globs: []string{"llama*", "*/llama*", "*-llama*", "*_llama*", "*codellama*", "*tinyllama*"}},
 	{name: "sealion", words: []string{"sealion", "sea-lion"}, globs: []string{"*sealion*", "*sea-lion*"}},
 	{name: "gemma", words: []string{"gemma"}, globs: []string{"*gemma*"}},
 	{name: "cohere", words: []string{"cohere", "command"}, globs: []string{"*cohere*", "*command-*", "*/command*"}},
@@ -161,12 +145,15 @@ func safetyModelLeaf(raw string) string {
 
 // safetyModelFamilies returns ALL normalized model families matched by model
 // (handling hybrid/fine-tuned IDs like Qwen-SEA-LION or Gemma-SEA-LION).
+// Matching is performed strictly on the model leaf (after the last '/') so
+// hosting/provider prefixes such as "ollama-eshu/" never bleed into model
+// family detection (c11796).
 func safetyModelFamilies(model string) []string {
 	raw := stripSafetyModelPrefix(model)
 	if raw == "" || raw == gatewaySafetyPurpose || raw == gatewayFreeRoute {
 		return nil
 	}
-	low := strings.ToLower(raw)
+	low := strings.ToLower(safetyModelLeaf(raw))
 	var out []string
 	for _, f := range gatewayFamilies {
 		if slices.ContainsFunc(f.words, func(w string) bool { return familyWordIn(low, w) }) {
@@ -190,10 +177,16 @@ func safetyModelFamilies(model string) []string {
 // safetyCrossFamilyExcludes builds the gateway exclude list to keep the
 // screener's exact model, weights, and every matched model family out of an
 // independent cross-family adjudication. Returns (nil, false) when the
-// screener model is missing or an unresolved route name.
+// screener model is missing, an unresolved route name, or does not match any
+// known model family (failing closed so unlisted sibling models cannot grade
+// each other).
 func safetyCrossFamilyExcludes(model string) ([]string, bool) {
 	raw := stripSafetyModelPrefix(model)
 	if raw == "" || raw == gatewaySafetyPurpose || raw == gatewayFreeRoute {
+		return nil, false
+	}
+	fams := safetyModelFamilies(raw)
+	if len(fams) == 0 {
 		return nil, false
 	}
 	var pats []string
@@ -205,7 +198,6 @@ func safetyCrossFamilyExcludes(model string) ([]string, bool) {
 	for _, p := range excludePatterns(raw) {
 		add(p)
 	}
-	fams := safetyModelFamilies(raw)
 	for _, f := range gatewayFamilies {
 		if slices.Contains(fams, f.name) {
 			for _, g := range f.globs {
@@ -231,7 +223,8 @@ func safetyCrossFamilyExcludes(model string) ([]string, bool) {
 
 // safetyModelsShareFamily reports whether two served models are the same model,
 // share the same leaf weights, share any model family (set intersection), or
-// cannot be proven independent (empty or unresolved route name).
+// cannot be proven independent (empty, unresolved route name, or unrecognized
+// family on either side).
 func safetyModelsShareFamily(screener, auditor string) bool {
 	rawA, rawB := stripSafetyModelPrefix(screener), stripSafetyModelPrefix(auditor)
 	if rawA == "" || rawB == "" || rawA == gatewaySafetyPurpose || rawA == gatewayFreeRoute || rawB == gatewaySafetyPurpose || rawB == gatewayFreeRoute {
@@ -242,6 +235,9 @@ func safetyModelsShareFamily(screener, auditor string) bool {
 	}
 	famsA := safetyModelFamilies(rawA)
 	famsB := safetyModelFamilies(rawB)
+	if len(famsA) == 0 || len(famsB) == 0 {
+		return true
+	}
 	for _, fa := range famsA {
 		if slices.Contains(famsB, fa) {
 			return true

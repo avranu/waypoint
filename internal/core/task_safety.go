@@ -839,8 +839,34 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 			if errors.As(err, &wait) {
 				return err
 			}
-			_, werr := s.db.W.ExecContext(ctx, `UPDATE task_safety SET error = ?, attempts = attempts + 1, updated_at = ? WHERE issue_id = ? AND text_hash = ?`,
-				truncateBytes(err.Error(), 500), s.nowMS(), issueID, in.hash)
+			errAt := s.nowMS()
+			res, werr := s.db.W.ExecContext(ctx, `UPDATE task_safety SET error = ?, attempts = attempts + 1, updated_at = ? WHERE issue_id = ? AND text_hash = ?`,
+				truncateBytes(err.Error(), 500), errAt, issueID, in.hash)
+			if werr == nil && requestID != "" {
+				if n, _ := res.RowsAffected(); n > 0 {
+					histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+						SubjectType: "issue",
+						SubjectID:   issueID,
+						SubjectRef:  key,
+						ContentHash: in.hash,
+						RequestID:   requestID,
+						Model:       model,
+						Verdict:     "error",
+						Reason:      clipRunes(err.Error(), 300),
+						CreatedAt:   errAt,
+					})
+					s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+						RequestID:      requestID,
+						HistoryID:      histID,
+						SubjectType:    "issue",
+						AskedAt:        errAt,
+						Verified:       0,
+						FalsePositives: 1,
+						Source:         safetyFeedbackDeterministic,
+						Detail:         "bad_output",
+					})
+				}
+			}
 			return errors.Join(err, werr)
 		}
 	}
@@ -945,6 +971,15 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if expectedHash != "" && in.hash != expectedHash {
 			return fmt.Errorf("the task's unreviewed text changed since you loaded it; reload and check it before releasing the safety screen: %w", ErrConflict)
 		}
+		beforeSafety, err := s.IssueSafety(ctx, t, i.ID)
+		if err != nil {
+			return err
+		}
+		// Read before the release writes the verdict row safetyHeld looks for.
+		wasHeld, err := s.safetyHeld(ctx, t, i.ID, beforeSafety)
+		if err != nil {
+			return err
+		}
 		var curHash, curVerdict, curReason string
 		hasRow := true
 		err = t.QueryRowContext(ctx, `SELECT text_hash, verdict, reason FROM task_safety WHERE issue_id = ?`, i.ID).
@@ -954,18 +989,9 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		} else if err != nil {
 			return err
 		}
-		wasHeld := false
 		if hasRow && curHash == in.hash {
 			if curVerdict == SafetyReleased || curVerdict == SafetyClear {
 				return nil
-			}
-			wasHeld = curVerdict == SafetyHold
-			if !wasHeld {
-				// Match IssueSafety: when the AI screen is unconfigured, a pending
-				// in-flight row with matching deterministic rules is already held.
-				if configured, cfgErr := s.screenConfigured(ctx); cfgErr == nil && !configured && screenVerdict(in.rules(), nil) == SafetyHold {
-					wasHeld = true
-				}
 			}
 			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, released_by = ?, released_at = ?, updated_at = ? WHERE issue_id = ?`,
 				SafetyReleased, me, now, now, i.ID); err != nil {
@@ -977,7 +1003,6 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 			if cfgErr == nil && !configured && len(rules) == 0 {
 				return nil
 			}
-			wasHeld = cfgErr == nil && !configured && screenVerdict(rules, nil) == SafetyHold
 			curReason = strings.Join(rules, "; ")
 			rj, _ := json.Marshal(rules)
 			if _, err := t.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, error, attempts, released_by, released_at, created_at, updated_at)
@@ -1001,19 +1026,22 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if curReason != "" {
 			detail += ": " + strings.TrimSuffix(curReason, ".")
 		}
-		// Only wake bound agents when a SafetyHold was actually lifted, not when
-		// clearing a SafetyPending screen that never held the task (Audit 5842.10).
-		if wasHeld {
-			t.emit(&Event{
-				Kind:      EvProjectUpdated,
-				ProjectID: i.ProjectID,
-				IssueID:   i.ID,
-				IssueKey:  i.Key,
-				Field:     "safety_released",
-				New:       SafetyReleased,
-				Data:      map[string]any{"hash": in.hash},
-			})
+		// Always emit EvProjectUpdated so connected clients invalidate cached
+		// issue safety state (even on done/canceled issues); set Field to
+		// "safety_released" only when IssueSafety was actively blocking agent
+		// work (SafetyHold, or a SafetyPending someone waited on; 5900.7, c12236).
+		ev := &Event{
+			Kind:      EvProjectUpdated,
+			ProjectID: i.ProjectID,
+			IssueID:   i.ID,
+			IssueKey:  i.Key,
 		}
+		if wasHeld {
+			ev.Field = "safety_released"
+			ev.New = SafetyReleased
+			ev.Data = map[string]any{"hash": in.hash, "previous_verdict": beforeSafety.Verdict}
+		}
+		t.emit(ev)
 		t.audit(AuditEntry{Action: "safety.release", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
 			Target: i.Key, URL: "/issue/" + i.Key, Detail: detail, About: about})
 		return nil
@@ -1052,6 +1080,29 @@ func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*T
 		return ts, nil
 	}
 	return &TaskSafety{Verdict: SafetyPending, Hash: in.hash}, nil
+}
+
+// safetyBlocks reports whether ts prevents agents from taking the task (held
+// for a person or waiting on a pending screen; matches safetyDetail).
+func safetyBlocks(ts *TaskSafety) bool {
+	return ts != nil && ts.Verdict != SafetyClear && ts.Verdict != SafetyReleased
+}
+
+// safetyHeld reports whether ts, read before a person lifts it, was keeping an
+// agent from the task, so lifting it is news to wake one for (WP-2737). A hold
+// is; a pending screen only when one was asked for or the task is one an agent
+// may be handed (screenAhead): an unscreened note on a task being worked on
+// held nobody (WP-414). Nobody waits on a finished task.
+func (s *Service) safetyHeld(ctx context.Context, q queryer, issueID int64, ts *TaskSafety) (bool, error) {
+	if !safetyBlocks(ts) {
+		return false, nil
+	}
+	var held bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM issues i JOIN statuses st ON st.id = i.status_id
+		WHERE i.id = ? AND st.category NOT IN (?, ?) AND (? != ? OR (`+sqlScreenAhead+`)
+			OR EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.text_hash = ?)))`,
+		issueID, CatDone, CatCanceled, ts.Verdict, SafetyPending, s.nowMS(), ts.Hash).Scan(&held)
+	return held, err
 }
 
 // safetyWait says why agents can't take i yet, or "" when they can: the

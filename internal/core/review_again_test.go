@@ -310,8 +310,8 @@ func TestReviewAgainBeforePR(t *testing.T) {
 			}
 			a.stopWith("Pushed; the review comes first.")
 			a.tick(61 * time.Second)
-			if n := a.auditsOfRound(next.Int64); n != 1 || !strings.Contains(res.Held, "Nothing more to run") {
-				t.Fatalf("next round's audits %d, held %q", n, res.Held)
+			if n := a.auditsOfRound(next.Int64); n != 1 || res.HeldNeedsAgent || !strings.Contains(res.Held, "Nothing more to run") {
+				t.Fatalf("next round's audits %d, held %q (needsAgent=%v)", n, res.Held, res.HeldNeedsAgent)
 			}
 			if _, err := a.s.db.W.Exec(`DELETE FROM work_log WHERE id = ?`, pastRound); err != nil {
 				t.Fatal(err)
@@ -347,6 +347,35 @@ func TestReviewAgainBeforePR(t *testing.T) {
 	}
 }
 
+// heldForCheck reports whether res held the ship waiting on an independent
+// check of a round's marks: the hold names a check audit still queued or
+// running. A check pending for some other round doesn't count.
+func (a *apEnv) heldForCheck(res *OpenPRResult) bool {
+	a.t.Helper()
+	if res == nil || res.Pull != nil || res.HeldNeedsAgent {
+		return false
+	}
+	rows, err := a.s.db.R.Query(`SELECT id FROM code_audits WHERE purpose = ? AND status IN (?, ?)`,
+		AuditCheck, AuditQueued, AuditRunning)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			a.t.Fatal(err)
+		}
+		if strings.Contains(res.Held, "(audit #"+itoa64(id)+")") {
+			return true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		a.t.Fatal(err)
+	}
+	return false
+}
+
 // shipChecked is wp ship, with the check of the round's marks
 // (checkMarks), when one is asked, run on box and finding every mark
 // right. Waypoint carries on from the check's end itself (shipReviewed),
@@ -354,7 +383,7 @@ func TestReviewAgainBeforePR(t *testing.T) {
 func (a *apEnv) shipChecked(box *Runner, key string) (*OpenPRResult, error) {
 	a.t.Helper()
 	res, err := a.ship(key, ShipPR)
-	if err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || !a.heldForCheck(res) {
 		return res, err
 	}
 	a.stopWith("Waiting for the check of my marks.")

@@ -27,6 +27,7 @@ func (s *Server) runnersRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/gateway", a(s.runnerGatewayStart))
 	mux.HandleFunc("GET /api/v1/runner/jobs/{id}/gateway", a(s.runnerGatewayTask))
 	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/gateway/cancel", a(s.runnerGatewayCancel))
+	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/gateway/chat", a(s.runnerGatewayChat))
 	mux.HandleFunc("GET /api/v1/runners", a(s.listRunners))
 	mux.HandleFunc("GET /api/v1/runners/{id}", a(s.getRunner))
 	mux.HandleFunc("DELETE /api/v1/runners/{id}", a(s.deleteRunner))
@@ -34,6 +35,20 @@ func (s *Server) runnersRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/runner-jobs", a(s.enqueueRunnerJob))
 	mux.HandleFunc("GET /api/v1/runner-jobs/{id}", a(s.getRunnerJob))
 	mux.HandleFunc("POST /api/v1/runner-jobs/{id}/cancel", a(s.runnerJobCancel))
+	mux.HandleFunc("GET /api/v1/admin/job-escalation", a(s.getJobEscalation))
+	mux.HandleFunc("PUT /api/v1/admin/job-escalation", a(s.setJobEscalation))
+}
+
+func (s *Server) getJobEscalation(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.GetJobEscalationSettings(r.Context(), actorFrom(r))
+}
+
+func (s *Server) setJobEscalation(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in core.JobEscalationSettingsInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.SetJobEscalationSettings(r.Context(), actorFrom(r), in)
 }
 
 func (s *Server) runnerRegister(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -258,4 +273,17 @@ func (s *Server) runnerGatewayCancel(w http.ResponseWriter, r *http.Request) (an
 		return nil, err
 	}
 	return nil, s.svc.CancelGatewayTask(r.Context(), actorFrom(r), id)
+}
+
+func (s *Server) runnerGatewayChat(w http.ResponseWriter, r *http.Request) (any, error) {
+	waits(r)
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var req core.GatewayHelperChatRequest
+	if err := decodeBodyLarge(r, &req, core.GatewayHelperChatBodyMax, "helper chat request is too large"); err != nil {
+		return nil, err
+	}
+	return s.svc.GatewayHelperChat(r.Context(), actorFrom(r), id, req)
 }

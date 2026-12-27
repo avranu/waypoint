@@ -41,6 +41,13 @@ var (
 	babysitLiveSessionCapReleases = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "waypoint_babysit_live_session_cap_releases_total", Help: "Babysit live-session deferrals released after reaching the per-head cap.",
 	})
+	// Structured needs_person transition telemetry (WP-2734).
+	babysitNeedsPersonTransitions = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "waypoint_babysit_needs_person_transitions_total", Help: "Babysit transitions into needs_person by reason_kind, trigger_site, and category.",
+	}, []string{"reason_kind", "trigger_site", "category"})
+	babysitSelfRecoveryRetries = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "waypoint_babysit_self_recovery_retries_total", Help: "Bounded babysit self-recovery retry outcomes by kind and outcome (scheduled, recovered, exhausted).",
+	}, []string{"kind", "outcome"})
 	aiRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "waypoint_ai_requests_total", Help: "AI model requests by task and result.",
 	}, []string{"task", "result"})

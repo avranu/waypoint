@@ -84,11 +84,21 @@ type aiBudget struct {
 	parked       map[int64]aiPark
 	busy         map[askPark]busyPark
 	unavailCount map[modelKey]int
+	jevFails     map[int64]jevFailState
 }
 
 type modelKey struct {
 	pid   int64
 	model string
+}
+
+// jevFailState tracks consecutive /v1/systemone outage bursts per provider.
+// epoch increments on every counted failure or reset so concurrent failures
+// from one in-flight wave (e.g. decideAgain's parallel samples) count once,
+// and stale failures completing after a later recovery are ignored (c11451).
+type jevFailState struct {
+	count int
+	epoch uint64
 }
 
 type aiPark struct{ until, checked time.Time }
@@ -110,6 +120,9 @@ type askPark struct {
 type busyPark struct {
 	until time.Time
 	task  string
+	// floorMiss: only a missed safety floor parked the ask, so it is no sign
+	// that capacity is short (normalWaits).
+	floorMiss bool
 }
 
 // nextUTCMidnight is when the gateway's day resets.
@@ -166,6 +179,11 @@ func (s *Service) parkAI(pid int64, until time.Time) {
 
 // parkAsk stops requests asking for names at priority until `until`.
 func (s *Service) parkAsk(pid int64, names, priority, task string, until time.Time) {
+	s.park(pid, names, priority, task, until, false)
+}
+
+// park is parkAsk that can mark the wait as a missed safety floor's.
+func (s *Service) park(pid int64, names, priority, task string, until time.Time, floorMiss bool) {
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -173,9 +191,14 @@ func (s *Service) parkAsk(pid int64, names, priority, task string, until time.Ti
 		b.busy = map[askPark]busyPark{}
 	}
 	k := askPark{pid, names, priority}
-	if until.After(b.busy[k].until) {
-		b.busy[k] = busyPark{until: until, task: task}
+	bp := b.busy[k]
+	// It stays a floor miss only while nothing else holds the same ask.
+	floorMiss = floorMiss && (bp.floorMiss || !s.now().Before(bp.until))
+	if until.After(bp.until) {
+		bp.until, bp.task = until, task
 	}
+	bp.floorMiss = floorMiss
+	b.busy[k] = bp
 	s.log.Info("the AI gateway asked to wait", "task", task, "models", names, "priority", priority, "until", until.UTC().Format(time.RFC3339))
 }
 
@@ -215,6 +238,26 @@ func (s *Service) resetModelUnavailable(pid int64, model string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.unavailCount, modelKey{pid: pid, model: model})
+}
+
+// modelUnavailableStreak returns the consecutive outage/unavailable cooldown
+// streak recorded for (pid, model), 0 when healthy.
+func (s *Service) modelUnavailableStreak(pid int64, model string) int {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.unavailCount[modelKey{pid: pid, model: model}]
+}
+
+// freeBarParkNames returns an isolated askPark names key for a non-safety
+// paid="never" no_model_at_bar wait so it backs off only that free-only caller
+// without parking shared route names (e.g. review,free) for paid-allowed
+// callers (WP-2870).
+func freeBarParkNames(task, names string) string {
+	if task == "" {
+		return "free-bar:" + names
+	}
+	return "free-bar:" + task + ":" + names
 }
 
 // noteWait parks what err says to wait for: the gateway's key when it is its
@@ -263,7 +306,19 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 		wait = maxBusyWait
 	}
 	until := now.Add(wait)
-	s.parkAsk(pid, names, priorityOf(ctx), aiTaskOf(ctx), until)
+	r := gatewayRoutingOf(ctx)
+	if r != nil && !r.safetyFloor && r.paid == "never" && le.noModelAtBar() {
+		// A non-safety paid="never" caller (e.g. request_review or periodic
+		// fallback sharing review,free / review-verify,free) missing its bar
+		// on free models must not park shared askPark/normalWaits for
+		// paid-allowed reviews or surplus capacity. Park under an isolated
+		// free-bar key with floorMiss=true while still returning *aiWaitError
+		// so callers back off cleanly instead of treating Retry-After as a
+		// permanent bar miss (WP-2870).
+		s.park(pid, freeBarParkNames(aiTaskOf(ctx), names), priorityOf(ctx), aiTaskOf(ctx), until, true)
+		return &aiWaitError{until: until, why: "busy"}
+	}
+	s.park(pid, names, priorityOf(ctx), aiTaskOf(ctx), until, r != nil && r.safetyFloor && le.noModelAtBar())
 	return &aiWaitError{until: until, why: "busy"}
 }
 
@@ -350,7 +405,7 @@ func (s *Service) normalWaits(pid int64) bool {
 		return true
 	}
 	for k, bp := range b.busy {
-		if k.pid == pid && k.priority == "" && k.names != jevModel && !strings.HasSuffix(bp.task, decisionSuffix) && now.Before(bp.until) {
+		if k.pid == pid && k.priority == "" && k.names != jevModel && !bp.floorMiss && !strings.HasSuffix(bp.task, decisionSuffix) && now.Before(bp.until) {
 			return true
 		}
 	}

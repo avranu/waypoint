@@ -34,6 +34,9 @@ type AIModel struct {
 	// ContextLength is the model's window in tokens, where the provider
 	// says (OpenLLMs, OpenRouter); 0 unknown.
 	ContextLength int `json:"context_length,omitempty"`
+	// Price is the USD-per-million-token pricing reported by the provider
+	// (OpenLLMs price_per_million_tokens or OpenRouter pricing), nil when unknown.
+	Price *ModelPrice `json:"price,omitempty"`
 }
 
 type httpLLM struct {
@@ -201,7 +204,7 @@ func (c *httpLLM) send(ctx context.Context, p *AIProvider, method, path string, 
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		errType, errCode, hasEnv := gatewayErrorFields(string(eb))
-		le := &llmError{status: resp.StatusCode, body: excerpt(string(eb), 300), errType: errType, errCode: errCode, hasEnvelope: hasEnv}
+		le := &llmError{status: resp.StatusCode, body: excerpt(string(eb), 300), errType: errType, errCode: errCode, hasEnvelope: hasEnv, served: resp.Header.Get(servedModelHeader)}
 		wait, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if ok {
 			le.retryAfter = wait
@@ -250,6 +253,7 @@ type llmError struct {
 	errType     string
 	errCode     string
 	hasEnvelope bool
+	served      string
 }
 
 // envelope returns the gateway error type and code parsed before body
@@ -471,10 +475,19 @@ func (c *httpLLM) openaiModels(ctx context.Context, p *AIProvider) ([]AIModel, e
 			Name    string `json:"name"`
 			Free    bool   `json:"free"` // where the gateway says
 			Context int    `json:"context_length"`
+			// OpenLLMs /v1/models native per-million-token pricing.
+			PricePerMillion *struct {
+				Input      float64 `json:"input"`
+				Output     float64 `json:"output"`
+				CacheRead  float64 `json:"cache_read"`
+				CacheWrite float64 `json:"cache_write"`
+			} `json:"price_per_million_tokens"`
 			Pricing *struct {
-				Prompt     string `json:"prompt"`
-				Completion string `json:"completion"`
-			} `json:"pricing"` // OpenRouter
+				Prompt          string `json:"prompt"`
+				Completion      string `json:"completion"`
+				InputCacheRead  string `json:"input_cache_read"`
+				InputCacheWrite string `json:"input_cache_write"`
+			} `json:"pricing"` // OpenRouter (USD per token)
 		} `json:"data"`
 	}
 	if err := c.call(ctx, p, http.MethodGet, "/models", nil, &res); err != nil {
@@ -486,8 +499,32 @@ func (c *httpLLM) openaiModels(ctx context.Context, p *AIProvider) ([]AIModel, e
 		if name == "" {
 			name = m.ID
 		}
+		var price *ModelPrice
+		if m.PricePerMillion != nil && (m.PricePerMillion.Input > 0 || m.PricePerMillion.Output > 0) {
+			price = &ModelPrice{
+				Model:        m.ID,
+				Input:        m.PricePerMillion.Input,
+				Output:       m.PricePerMillion.Output,
+				CacheWrite5m: m.PricePerMillion.CacheWrite,
+				CacheRead:    m.PricePerMillion.CacheRead,
+			}
+		} else if m.Pricing != nil {
+			inTok, errIn := strconv.ParseFloat(strings.TrimSpace(m.Pricing.Prompt), 64)
+			outTok, errOut := strconv.ParseFloat(strings.TrimSpace(m.Pricing.Completion), 64)
+			if errIn == nil && errOut == nil && (inTok > 0 || outTok > 0) {
+				crTok, _ := strconv.ParseFloat(strings.TrimSpace(m.Pricing.InputCacheRead), 64)
+				cwTok, _ := strconv.ParseFloat(strings.TrimSpace(m.Pricing.InputCacheWrite), 64)
+				price = &ModelPrice{
+					Model:        m.ID,
+					Input:        inTok * 1e6,
+					Output:       outTok * 1e6,
+					CacheWrite5m: cwTok * 1e6,
+					CacheRead:    crTok * 1e6,
+				}
+			}
+		}
 		free := m.Free || strings.HasSuffix(m.ID, ":free") || (m.Pricing != nil && m.Pricing.Prompt == "0" && m.Pricing.Completion == "0")
-		out = append(out, AIModel{ID: m.ID, Name: name, Free: free, ContextLength: m.Context})
+		out = append(out, AIModel{ID: m.ID, Name: name, Free: free, ContextLength: m.Context, Price: price})
 	}
 	sortModels(out)
 	return out, nil
@@ -581,6 +618,10 @@ func (c *httpLLM) openaiComplete(ctx context.Context, p *AIProvider, model strin
 func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string]any) (string, string, error) {
 	resp, err := c.send(ctx, p, http.MethodPost, "/chat/completions", body, "text/event-stream, application/json")
 	if err != nil {
+		var le *llmError
+		if errors.As(err, &le) && le.served != "" && !le.noModelAtBar() && le.status != http.StatusBadRequest {
+			return "", le.served, err
+		}
 		return "", "", err
 	}
 	defer resp.Body.Close()
@@ -601,7 +642,7 @@ func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string
 			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&res); err != nil {
-			return "", "", err
+			return "", served, err
 		}
 		usageSinkOf(ctx).addTokens(res.Usage.counts())
 		if served == "" {

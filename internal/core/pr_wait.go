@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -196,54 +197,73 @@ const (
 	prMergeReconcileMax = 30
 )
 
-// CheckArmedHeads reads armed and merge-subscribed open pull requests that
-// nothing has refreshed for ten minutes from the forge, oldest first: a missed
-// push or merge webhook would otherwise leave one stale for hours (WP-163, WP-2737).
-func (s *Service) CheckArmedHeads(ctx context.Context) {
-	s.expirePRMergeSubscriptions(ctx)
-	nowMS := s.nowMS()
-	cutoff := nowMS - armedReconcileEvery.Milliseconds()
-	seen := map[int64]bool{}
-	var ids []int64
-	collect := func(query string, args ...any) {
-		rows, err := s.db.R.QueryContext(ctx, query, args...)
+// reconcilePRBucket refreshes up to limit pull requests selected by query from
+// the forge, advancing cursor past each visited PR ID so repeated forge errors
+// on older PRs cannot starve later ones (WP-163, WP-2737, c12233).
+func (s *Service) reconcilePRBucket(ctx context.Context, cursor *atomic.Int64, limit int, seen map[int64]bool, query string, args ...any) {
+	queryPage := func(after int64) ([]int64, bool) {
+		qargs := append(append([]any{}, args...), after, limit)
+		rows, err := s.db.R.QueryContext(ctx, query, qargs...)
 		if err != nil {
 			s.log.WarnContext(ctx, "check armed heads: query", "err", err)
-			return
+			return nil, false
 		}
 		defer rows.Close()
+		var ids []int64
 		for rows.Next() {
 			var id int64
 			if serr := rows.Scan(&id); serr != nil {
 				s.log.WarnContext(ctx, "check armed heads: scan", "err", serr)
 				continue
 			}
-			if !seen[id] {
-				seen[id] = true
-				ids = append(ids, id)
-			}
+			ids = append(ids, id)
 		}
 		if rerr := rows.Err(); rerr != nil {
 			s.log.WarnContext(ctx, "check armed heads: iterate", "err", rerr)
 		}
+		return ids, true
 	}
-	collect(`SELECT id FROM pull_requests
-		WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ?
-		ORDER BY updated_at LIMIT ?`, cutoff, armedReconcileMax)
-	collect(`SELECT id FROM pull_requests
-		WHERE state IN ('open', 'draft')
-		  AND EXISTS (SELECT 1 FROM pr_merge_subscriptions ms WHERE ms.pr_id = pull_requests.id AND ms.state = ? AND ms.expires_at > ?)
-		  AND updated_at < ?
-		ORDER BY updated_at LIMIT ?`, PRMergeSubWaiting, nowMS, cutoff, prMergeReconcileMax)
-	for _, id := range ids {
-		if ctx.Err() != nil {
+	startAfter := cursor.Load()
+	ids, ok := queryPage(startAfter)
+	if !ok {
+		return
+	}
+	if len(ids) == 0 && startAfter > 0 {
+		cursor.Store(0)
+		ids, ok = queryPage(0)
+		if !ok {
 			return
 		}
-		if pr, err := s.prByID(ctx, s.db.R, id); err == nil {
-			s.prWaitRead(ctx, pr, true)
-		}
 	}
-	s.retryPendingPRMergeSubscriptions(ctx)
+	if len(ids) == 0 {
+		return
+	}
+	var lastDone int64
+	for i, id := range ids {
+		if ctx.Err() != nil {
+			if i > 0 {
+				cursor.Store(lastDone)
+			}
+			return
+		}
+		if !seen[id] {
+			seen[id] = true
+			pr, err := s.prByID(ctx, s.db.R, id)
+			if err != nil {
+				if !errors.Is(err, ErrNotFound) {
+					s.log.WarnContext(ctx, "check armed heads: load pull request", "pr", id, "err", err)
+				}
+			} else {
+				s.prWaitRead(ctx, pr, true)
+			}
+		}
+		lastDone = id
+	}
+	if len(ids) < limit {
+		cursor.Store(0)
+	} else {
+		cursor.Store(lastDone)
+	}
 }
 
 // prWaitRead is prWaitRefresh; force skips the rate limit. It returns the
@@ -409,11 +429,15 @@ func (s *Service) prWaitState(ctx context.Context, prID int64, head string) (*PR
 
 // reviewGoing says whether a review of the head is still to come: the gate
 // hasn't been evaluated on it, a review bot is running or queued, or an audit
-// of the pull request is running (WP-355). A queued
-// one holds only within the repository's review wait, when it has one: a
-// review parked on a model's quota or behind a backlog of others would
-// otherwise hold the pull request, and the merge queue behind it, for hours.
-// A review that lands later is still read on the next sweep.
+// of the pull request is running (WP-355). Queued reviews (including
+// error-requeued retries and quota/cooldown waits) and retrying runs
+// (attempts > 1 or carrying a prior error) hold only within the repository's
+// review wait, when it has one: a review parked on a model's quota, behind a
+// backlog, or looping through failed retries would otherwise hold the pull
+// request, its babysitter, and the merge queue behind it for hours (WP-2841).
+// A healthy first-attempt running review still holds up to botRunTimeout, and
+// a review that lands later is still read on the next sweep. When the repo's
+// review gate is on, a pending gate still holds separately above.
 func (s *Service) reviewGoing(ctx context.Context, pr *PullRequest) (bool, string) {
 	going, why, rerr := s.reviewGoingErr(ctx, pr)
 	if rerr != nil {
@@ -443,18 +467,52 @@ func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootpri
 	if err != nil {
 		return false, "", err
 	}
-	if on && (pr.GateState == "" || pr.GateState == GatePending || pr.gateSHA != pr.HeadSHA) {
+	// When the review gate is on, an unevaluated gate always holds; a pending
+	// gate holds non-babysit callers (prWaitState, merge_stack) so required
+	// reviews aren't bypassed, while babysitReviewGoing (notFootprint) checks
+	// bot_runs below so a retrying/timed-out review past reviewWaitOver cannot
+	// block CI or merge-base fix rounds (merge readiness still holds on
+	// GatePending; WP-2841).
+	if on && (pr.GateState == "" || pr.gateSHA != pr.HeadSHA || (!notFootprint && pr.GateState == GatePending)) {
 		return true, "the review gate hasn't been evaluated for this head", nil
 	}
-	var running, queued, waiting int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' AND kind = 'review' AND head_sha = ? AND error != '' AND instr(error, ?) = 0 THEN 1 ELSE 0 END), 0)
-		FROM bot_runs WHERE pr_id = ? AND status IN ('queued','running')`, pr.HeadSHA, dailyLimitWaitText, pr.ID).Scan(&running, &queued, &waiting); err != nil {
+	var runningFresh, runningRetry, queued int
+	minStarted := s.nowMS() - botRunTimeout.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT kind, head_sha, status, attempts, error, started_at
+		FROM bot_runs WHERE pr_id = ? AND status IN ('queued','running')`, pr.ID)
+	if err != nil {
 		return false, "", err
 	}
-	if running > 0 {
+	defer rows.Close()
+	for rows.Next() {
+		var kind, headSHA, status, errText string
+		var attempts int
+		var startedAt sql.NullInt64
+		if err := rows.Scan(&kind, &headSHA, &status, &attempts, &errText, &startedAt); err != nil {
+			return false, "", err
+		}
+		if kind == "review" && pr.HeadSHA != "" && headSHA != "" && !sameSHA(headSHA, pr.HeadSHA) {
+			continue
+		}
+		switch status {
+		case "running":
+			if startedAt.Valid && startedAt.Int64 <= minStarted {
+				continue
+			}
+			if attempts <= 1 && errText == "" {
+				runningFresh++
+			} else {
+				runningRetry++
+			}
+		case "queued":
+			queued++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, "", err
+	}
+	waitOver := s.reviewWaitOver(ctx, pr)
+	if runningFresh > 0 || (runningRetry > 0 && !waitOver) {
 		return true, "a review is running", nil
 	}
 	id, going, err := s.auditGoingErr(ctx, pr.ID)
@@ -467,10 +525,7 @@ func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootpri
 	if going {
 		return true, fmt.Sprintf("audit #%d%s is running", id, s.auditKind(ctx, id)), nil
 	}
-	if queued == 0 {
-		return false, "", nil
-	}
-	if s.reviewWaitOver(ctx, pr) && waiting == 0 {
+	if queued == 0 || waitOver {
 		return false, "", nil
 	}
 	return true, "a review is queued", nil

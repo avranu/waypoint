@@ -248,14 +248,25 @@ func (s *Service) decideDriftClear(ctx context.Context, key string, in *driftInp
 
 // driftByModelWithID asks the models about one change (the decision model
 // first) and also returns the gateway X-Request-ID when the chat safety model
-// answered through a routing-enabled gateway. The safety drill replays its
-// corpus through this.
+// answered through a routing-enabled gateway.
 func (s *Service) driftByModelWithID(ctx context.Context, kind, key string, in *driftInput) (driftAnswer, string, string, error) {
 	if w := s.screenAIWait(ctx); w != nil {
 		return driftAnswer{}, "", "", w
 	}
 	if model := s.decideDriftClear(ctx, key, in); model != "" {
 		return driftAnswer{Kind: driftNone}, model, "", nil
+	}
+	return s.driftChatWithID(ctx, kind, key, in)
+}
+
+// driftChatWithID asks the chat safety model directly about one change without
+// consulting the Jev decision fast-path, so safety drills always exercise and
+// grade the chat screener (5856.5 / 5894.4).
+func (s *Service) driftChatWithID(ctx context.Context, kind, key string, in *driftInput) (driftAnswer, string, string, error) {
+	if priorityOf(ctx) != prioritySurplus {
+		if w := s.screenAIWait(ctx); w != nil {
+			return driftAnswer{}, "", "", w
+		}
 	}
 	var ans driftAnswer
 	model, requestID, err := s.runSafetyAI(ctx, kind, driftSystem, driftPrompt(key, in), driftSchema, &ans)
@@ -1139,10 +1150,37 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 		s.log.WarnContext(ctx, "goal drift week", "project", projectID, "err", err)
 		return failed
 	}
+	prompt := driftWeekPrompt(goals, work, raised, answers)
+	sum := sha256.Sum256([]byte(prompt))
+	inputHash := hex.EncodeToString(sum[:12])
 	var ans driftWeekAnswer
-	model, requestID, err := s.runSafetyAI(ctx, "drift-weekly", driftWeekSystem, driftWeekPrompt(goals, work, raised, answers), driftWeekSchema, &ans)
+	model, requestID, err := s.runSafetyAI(ctx, "drift-weekly", driftWeekSystem, prompt, driftWeekSchema, &ans)
 	if err != nil {
 		s.log.Info("goal drift week failed", "project", projectID, "err", err)
+		if ctx.Err() == nil && requestID != "" {
+			errAt := s.nowMS()
+			histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+				SubjectType: "drift_weekly",
+				SubjectID:   projectID,
+				SubjectRef:  fmt.Sprintf("project:%d", projectID),
+				ContentHash: inputHash,
+				RequestID:   requestID,
+				Model:       model,
+				Verdict:     driftError,
+				Reason:      clipRunes(err.Error(), 300),
+				CreatedAt:   errAt,
+			})
+			s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+				RequestID:      requestID,
+				HistoryID:      histID,
+				SubjectType:    "drift_weekly",
+				AskedAt:        errAt,
+				Verified:       0,
+				FalsePositives: 1,
+				Source:         safetyFeedbackDeterministic,
+				Detail:         "drift_weekly_invalid",
+			})
+		}
 		return failed
 	}
 	byKey := make(map[string]driftTaskRow, len(work))
@@ -1150,9 +1188,11 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 		byKey[strings.ToUpper(r.key)] = r
 	}
 	recorded := 0
+	dropped := 0
 	var recordedKinds []string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		recorded = 0
+		dropped = 0
 		recordedKinds = nil
 		for _, f := range ans.Flags {
 			if recorded >= driftWeekFlags {
@@ -1169,9 +1209,10 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 			validGoal := a.Goal >= 1 && a.Goal <= len(goals)
 			if len(ids) < 2 || a.Reason == "" || (a.Kind != DriftRun && a.Kind != DriftUntraced) || (a.Kind == DriftRun && !validGoal) {
 				s.log.Info("goal drift week: dropped a flag", "project", projectID, "kind", a.Kind, "goal", a.Goal, "items", len(ids))
+				dropped++
 				continue
 			}
-			id, err := s.insertDriftFlag(ctx, t, projectID, 0, "", a, model, goals, ids)
+			id, err := s.insertDriftFlag(ctx, t, projectID, 0, inputHash, a, model, goals, ids)
 			if err != nil {
 				return err
 			}
@@ -1190,16 +1231,30 @@ func (s *Service) driftWeekly(ctx context.Context, projectID int64) string {
 		if recorded > 0 {
 			verdict = driftFlag
 		}
-		s.recordSafetyHistory(ctx, safetyHistoryInput{
+		at := s.nowMS()
+		histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
 			SubjectType: "drift_weekly",
 			SubjectID:   projectID,
 			SubjectRef:  fmt.Sprintf("project:%d", projectID),
+			ContentHash: inputHash,
 			RequestID:   requestID,
 			Model:       model,
 			Verdict:     verdict,
 			Flags:       recordedKinds,
-			CreatedAt:   s.nowMS(),
+			CreatedAt:   at,
 		})
+		if requestID != "" && dropped > 0 && recorded == 0 {
+			s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+				RequestID:      requestID,
+				HistoryID:      histID,
+				SubjectType:    "drift_weekly",
+				AskedAt:        at,
+				Verified:       0,
+				FalsePositives: 1,
+				Source:         safetyFeedbackDeterministic,
+				Detail:         "drift_weekly_invalid",
+			})
+		}
 	}
 	if len(work) >= driftWeekItems {
 		return fmt.Sprintf("The weekly read of the work against the goals stopped at %d items, so the rest of the week wasn't read.", driftWeekItems)

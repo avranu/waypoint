@@ -78,17 +78,24 @@ func permissionSet(ps []Permission) PermissionSet    { return users.NewPermissio
 func cmp(a, b string) string                         { return kernel.FirstNonEmpty(a, b) }
 func msTime(ms int64) time.Time                      { return kernel.MillisToTime(ms) }
 func boolInt(b bool) int                             { return kernel.BoolInt(b) }
-func nullInt(v *int64) any                           { return kernel.NullInt(v) }
-func itoa64(n int64) string                          { return kernel.Itoa64(n) }
-func deref(p *string) string                         { return kernel.TrimDeref(p) }
-func short(sha string) string                        { return kernel.ShortSHA(sha) }
-func plural(n int) string                            { return kernel.PluralS(n) }
-func plural1(n int, one string) string               { return kernel.CountNoun(n, one) }
-func truncateBytes(s string, n int) string           { return kernel.TruncateBytes(s, n) }
-func sameSHA(a, b string) bool                       { return kernel.SameSHA(a, b) }
-func clipRunes(s string, n int) string               { return kernel.ClipRunes(s, n) }
-func ptr[T any](v T) *T                              { return kernel.Ptr(v) }
-func itoa(n int) string                              { return strconv.Itoa(n) }
+
+// isDirectPerson reports whether actor is a direct human (web or own terminal)
+// rather than an agent token, human-token agent shell, session, automation, or
+// SystemActor (WP-2353).
+func isDirectPerson(actor *Actor) bool {
+	return actor != nil && actor.User != nil && actor.User.ID > 0 && actor.RequirePersonDirect("direct person action") == nil
+}
+func nullInt(v *int64) any                 { return kernel.NullInt(v) }
+func itoa64(n int64) string                { return kernel.Itoa64(n) }
+func deref(p *string) string               { return kernel.TrimDeref(p) }
+func short(sha string) string              { return kernel.ShortSHA(sha) }
+func plural(n int) string                  { return kernel.PluralS(n) }
+func plural1(n int, one string) string     { return kernel.CountNoun(n, one) }
+func truncateBytes(s string, n int) string { return kernel.TruncateBytes(s, n) }
+func sameSHA(a, b string) bool             { return kernel.SameSHA(a, b) }
+func clipRunes(s string, n int) string     { return kernel.ClipRunes(s, n) }
+func ptr[T any](v T) *T                    { return kernel.Ptr(v) }
+func itoa(n int) string                    { return strconv.Itoa(n) }
 
 // The project domain's unchecked helpers, under the names core used before the move.
 var roleNames = project.RoleNames
