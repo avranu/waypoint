@@ -549,6 +549,11 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		rev.SameFamily = true
 	}
 
+	// Read before Complete replaces an earlier flagged verdict.
+	wasHeld, herr := s.requestHeldByFlaggedReview(ctx, requestID)
+	if herr != nil {
+		s.log.WarnContext(ctx, "request review: check held before verdict", "request", requestID, "err", herr)
+	}
 	saved, cerr := s.reqReviews.Complete(ctx, requestID, rev)
 	if cerr != nil {
 		s.log.WarnContext(ctx, "request review: persist verdict", "request", requestID, "err", cerr)
@@ -565,6 +570,8 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 			if s.bounceFlaggedRequest(ctx, r, rev) {
 				s.markFlaggedRequestNotificationRead(ctx, r)
 			}
+		} else if wasHeld {
+			s.restoreRequestNotification(ctx, r)
 		}
 	}
 }
@@ -829,7 +836,7 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 			cands = append(cands, c)
 		}
 		branch = strings.TrimSpace(branch)
-		if branch != "" && !slices.ContainsFunc(c.branches, func(b string) bool { return strings.EqualFold(b, branch) }) {
+		if branch != "" && !slices.Contains(c.branches, branch) {
 			c.branches = append(c.branches, branch)
 		}
 	}
@@ -900,7 +907,7 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		// outside PR (WP-281, audit #6700.2).
 		var nonBase []string
 		for _, br := range cand.branches {
-			if !strings.EqualFold(br, baseRef) && !s.isOutsidePRBranch(ctx, sr.Forge.ID, sr.Repo, br) {
+			if br != baseRef && !s.isOutsidePRBranch(ctx, sr.Forge.ID, sr.Repo, br) {
 				nonBase = append(nonBase, br)
 			}
 		}
@@ -912,7 +919,7 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 		if err != nil {
 			continue
 		}
-		matchedNonBase := slices.ContainsFunc(nonBase, func(b string) bool { return strings.EqualFold(b, label) })
+		matchedNonBase := slices.Contains(nonBase, label)
 		branchFallback := len(nonBase) > 0 && !matchedNonBase
 		primaryBranch := ""
 		if len(nonBase) > 0 {
@@ -1459,6 +1466,31 @@ func (s *Service) markFlaggedRequestNotificationRead(ctx context.Context, r *Req
 	if n, _ := res.RowsAffected(); n > 0 {
 		s.Hub.Publish(&Event{Kind: EvNotification, UserID: r.userID, Data: map[string]any{"read": true}})
 	}
+}
+
+// restoreRequestNotification gives a request a re-review released from the
+// hold its unread notification back: the hold either marked it read or never
+// let it be created (WP-2857).
+func (s *Service) restoreRequestNotification(ctx context.Context, r *Request) {
+	if r == nil || r.Ref == "" || r.userID <= 0 {
+		return
+	}
+	url := "/requests/" + r.Ref
+	var id int64
+	err := s.db.R.QueryRowContext(ctx, `SELECT id FROM notifications WHERE user_id = ? AND kind = ? AND url = ? ORDER BY id DESC LIMIT 1`,
+		r.userID, NotifyRequest, url).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.notifyRequestCreated(ctx, r.userID, r.Ref, r.Number, r.Title, r.Agent, r.Kind)
+		return
+	}
+	if err == nil {
+		_, err = s.db.W.ExecContext(ctx, `UPDATE notifications SET read_at = NULL WHERE id = ?`, id)
+	}
+	if err != nil {
+		s.log.WarnContext(ctx, "request review: restore notification", "request", r.ID, "err", err)
+		return
+	}
+	s.Hub.Publish(&Event{Kind: EvNotification, UserID: r.userID, Data: map[string]any{"read": false}})
 }
 
 func formatFlaggedRequestBounce(r *Request, rev *RequestAdversarialReview) string {

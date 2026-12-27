@@ -675,7 +675,23 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 		// Only treat a higher attempt count as superseding this bounce once
 		// the newer review actually completed (status == done); an in-flight
 		// or failed manual re-run preserves the earlier verdict (WP-2857).
-		return wantAttempts > 0 && revStatus == RequestReviewDone && attempts != wantAttempts, nil
+		if wantAttempts == 0 || attempts == wantAttempts {
+			return false, nil
+		}
+		if revStatus == RequestReviewDone {
+			return true, nil
+		}
+		// A later attempt that queued its own bounce supersedes this one even
+		// while a further re-run is in flight or has failed. The range keeps
+		// this on the step_key index.
+		prefix := fmt.Sprintf("reqrev:%d:", reqID)
+		var later bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM session_messages
+			WHERE step_key != '' AND step_key >= ? AND step_key < ? AND CAST(substr(step_key, ?) AS INTEGER) > ?)`,
+			prefix, fmt.Sprintf("reqrev:%d;", reqID), len(prefix)+1, wantAttempts).Scan(&later); err != nil {
+			return false, err
+		}
+		return later, nil
 	case "check":
 		auditID, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {

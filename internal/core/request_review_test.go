@@ -1665,6 +1665,14 @@ func TestRequestReviewBouncesFlaggedRequestAndHoldsFromPrimaryInbox(t *testing.T
 	if passiveStateAfterClear != "cancelled" {
 		t.Fatalf("reqPassive stale bounce state after appropriate re-run = %q, want cancelled", passiveStateAfterClear)
 	}
+	var restored int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ? AND url = ? AND read_at IS NULL`,
+		NotifyRequest, "/requests/"+reqPassive.Ref).Scan(&restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored != 1 {
+		t.Fatalf("unread NotifyRequest after concerns->appropriate re-run = %d, want 1", restored)
+	}
 
 	// Human can still inspect and decide a flagged request directly (WP-2499 / WP-ADR96).
 	decided, err := r.s.DecideRequest(r.ctx, r.ana, reqMisdirected.Ref, RequestDecision{Decision: "done", Note: "Handled manually"})
@@ -1784,6 +1792,22 @@ func TestRequestReviewSameRepoPRBranchPriorityAndNotificationScoping(t *testing.
 		t.Fatalf("session on main + pushed PR should inspect feat/pushed-pr, got ref=%q fallback=%v", inMain.InspectedRef, inMain.BranchFallback)
 	}
 
+	// Branch names are case-sensitive: "Main" is not the default branch "main".
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET branch = 'Main' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	bf := r.s.Forges.(*fakeBranchForge)
+	bf.branches["Main"] = "shacased"
+	loadedCased, err := r.s.loadRequestForReview(r.ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inCased := r.s.buildRequestReviewInput(r.ctx, loadedCased)
+	if tc := r.s.requestReviewTools(r.ctx, loadedCased, &inCased); tc == nil || inCased.InspectedRef != "Main" || inCased.BranchFallback {
+		t.Fatalf("session on Main should inspect Main, got ref=%q fallback=%v", inCased.InspectedRef, inCased.BranchFallback)
+	}
+	delete(bf.branches, "Main")
+
 	// Non-issue tokens matching issueKeyRE (SHA-256, UTF-8, TLS-1, HTTP-404)
 	// appearing before a real issue key must not crowd out real Waypoint issues.
 	realIss, err := r.s.CreateIssue(r.ctx, r.ana, IssueInput{Project: r.p.Key, Title: "Real tracked issue after noise"})
@@ -1880,6 +1904,24 @@ func TestRequestReviewUnsendBatchCancellationRevokedProjectAndProjectFilter(t *t
 		if ended, err := roundNewsEnded(r.ctx, r.s.db.R, requestReviewBounceKey(req.ID, 1)); err != nil || ended {
 			t.Fatalf("roundNewsEnded during %s re-run = %v, %v; want false, nil", stVal, ended, err)
 		}
+	}
+	// Once attempt 2 has queued its own bounce, a third run in flight leaves
+	// attempt 1's superseded and attempt 2's live.
+	later := requestReviewBounceKey(req.ID, 2)
+	if _, err := r.s.db.W.Exec(`INSERT INTO session_messages(session_id, body, step_key, state, created_at) VALUES (?, 'x', ?, 'cancelled', ?)`,
+		r.session, later, r.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE request_reviews SET status = ?, attempts = 3 WHERE request_id = ?`, RequestReviewRunning, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	for attempt, want := range map[int]bool{1: true, 2: false} {
+		if ended, err := roundNewsEnded(r.ctx, r.s.db.R, requestReviewBounceKey(req.ID, attempt)); err != nil || ended != want {
+			t.Fatalf("roundNewsEnded(attempt %d) during third run = %v, %v; want %v, nil", attempt, ended, err, want)
+		}
+	}
+	if _, err := r.s.db.W.Exec(`DELETE FROM session_messages WHERE step_key = ?`, later); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := r.s.db.W.Exec(`UPDATE request_reviews SET status = 'done', attempts = 1 WHERE request_id = ?`, req.ID); err != nil {
 		t.Fatal(err)
