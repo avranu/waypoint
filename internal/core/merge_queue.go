@@ -227,26 +227,30 @@ func lineKey(pr *PullRequest) int64 {
 
 // lineAhead counts the pull requests ahead of pr in its line: armed, with a
 // babysit that moves them on, and earlier by the line's DB ordering
-// (queueHolder, ci-urgent, armed_at, number; matches lineSort without a red
-// base fixer, WP-2884).
+// (queueHolder by ready_at, then ci-urgent, armed_at, number; matches lineSort
+// without a red base fixer, WP-2884).
 func (s *Service) lineAhead(ctx context.Context, pr *PullRequest) (int, error) {
-	if queueHolder(pr) {
-		return 0, nil
-	}
+	const holder = `p.wip_auto = 1 AND p.state = 'open' AND p.ready_at IS NOT NULL`
+	const earlier = `(p.armed_at < ? OR (p.armed_at = ? AND p.number < ?))`
 	key := lineKey(pr)
-	orderCond := `(` + urgentPR + ` OR p.armed_at < ? OR (p.armed_at = ? AND p.number < ?))`
-	if pr.urgent() {
-		orderCond = `(` + urgentPR + ` AND (p.armed_at < ? OR (p.armed_at = ? AND p.number < ?)))`
+	args := []any{pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, queueStates[0], queueStates[1], queueStates[2], queueStates[3]}
+	orderCond := `(` + holder + `) OR ` + urgentPR + ` OR ` + earlier
+	switch {
+	case queueHolder(pr):
+		// Only an earlier holder is ahead of a holder.
+		orderCond = holder + ` AND (p.ready_at < ? OR (p.ready_at = ? AND ` + earlier + `))`
+		args = append(args, pr.ReadyAt.UnixMilli(), pr.ReadyAt.UnixMilli())
+	case pr.urgent():
+		orderCond = `(` + holder + `) OR (` + urgentPR + ` AND ` + earlier + `)`
 	}
+	args = append(args, key, key, pr.Number)
 	var n int
 	// #nosec G202 -- fixed SQL fragment; values are bound
 	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pull_requests p
 		WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.id != ? AND p.state IN ('open','draft')
 		  AND p.armed_at IS NOT NULL AND p.outside = 0
 		  AND EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL AND b.state IN (?, ?, ?, ?))
-		  AND ((p.wip_auto = 1 AND p.state = 'open' AND p.ready_at IS NOT NULL)
-		    OR `+orderCond+`)`,
-		pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, queueStates[0], queueStates[1], queueStates[2], queueStates[3], key, key, pr.Number).Scan(&n)
+		  AND (`+orderCond+`)`, args...).Scan(&n)
 	return n, err
 }
 

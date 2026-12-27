@@ -401,6 +401,28 @@ func TestLineAheadAndLineFrontPRHonorUrgent(t *testing.T) {
 		}
 	}
 
+	// A second holder, armed earlier but marked ready later, waits behind the
+	// first: holders go by ready_at. Each is still a front for the runners.
+	laterHolder := e.armedPR(f.ID, "acme/l2", 4, 2, "[]")
+	e.setPR(laterHolder.pr, `wip_auto = 1, ready_at = ?`, minute(10))
+	for _, tc := range []struct {
+		name      string
+		prID      int64
+		wantAhead int
+	}{
+		{"first holder", holderL2.pr, 0},
+		{"later holder", laterHolder.pr, 1},
+		{"urgentL2", urgentL2.pr, 2},
+		{"plainL2", plainL2.pr, 3},
+	} {
+		if n, err := e.s.lineAhead(e.ctx, e.prByID(tc.prID)); err != nil || n != tc.wantAhead {
+			t.Errorf("%s with two holders: lineAhead = %d (%v), want %d", tc.name, n, err, tc.wantAhead)
+		}
+	}
+	if !e.isLineFront(laterHolder.pr) {
+		t.Error("later holder: lineFrontPR = false, want true")
+	}
+
 	// Line 3: equal armed_at tie-breakers (urgent beats lower-number plain;
 	// two urgent PRs break ties by lower number) and inactive urgent babysit
 	// (parked/ended) does not block an active plain PR.
