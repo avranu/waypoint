@@ -64,30 +64,38 @@ const (
 func newReporter(pass *analysis.Pass) *reporter {
 	r := &reporter{pass: pass, waived: map[string]map[int]waiver{}}
 	for _, f := range pass.Files {
-		for _, group := range f.Comments {
-			for _, c := range group.List {
-				if !strings.Contains(c.Text, "wplint:ignore") {
-					continue
-				}
-				m := ignoreRE.FindStringSubmatch(c.Text)
-				if m == nil || m[1] != pass.Analyzer.Name {
-					continue
-				}
-				if strings.TrimSpace(m[2]) == "" {
-					pass.Reportf(c.Pos(), "wplint:ignore %s needs a reason after the rule's name", m[1])
-					continue
-				}
-				pos := pass.Fset.Position(c.Pos())
-				lines := r.waived[pos.Filename]
-				if lines == nil {
-					lines = map[int]waiver{}
-					r.waived[pos.Filename] = lines
-				}
-				lines[pos.Line] = max(lines[pos.Line], reach(pass, c))
-			}
-		}
+		r.addFile(f)
 	}
 	return r
+}
+
+func (r *reporter) addFile(f *ast.File) {
+	r.addFileWithSrc(f, nil)
+}
+
+func (r *reporter) addFileWithSrc(f *ast.File, src []byte) {
+	for _, group := range f.Comments {
+		for _, c := range group.List {
+			if !strings.Contains(c.Text, "wplint:ignore") {
+				continue
+			}
+			m := ignoreRE.FindStringSubmatch(c.Text)
+			if m == nil || m[1] != r.pass.Analyzer.Name {
+				continue
+			}
+			if strings.TrimSpace(m[2]) == "" {
+				r.pass.Reportf(c.Pos(), "wplint:ignore %s needs a reason after the rule's name", m[1])
+				continue
+			}
+			pos := r.pass.Fset.Position(c.Pos())
+			lines := r.waived[pos.Filename]
+			if lines == nil {
+				lines = map[int]waiver{}
+				r.waived[pos.Filename] = lines
+			}
+			lines[pos.Line] = max(lines[pos.Line], reach(r.pass, c, src))
+		}
+	}
 }
 
 func (r *reporter) report(pos token.Pos, format string, args ...any) {
@@ -100,14 +108,17 @@ func (r *reporter) report(pos token.Pos, format string, args ...any) {
 
 // reach is how far a directive comment reaches: the next line only when
 // nothing but space comes before it on its own line.
-func reach(pass *analysis.Pass, c *ast.Comment) waiver {
+func reach(pass *analysis.Pass, c *ast.Comment, src []byte) waiver {
 	tf := pass.Fset.File(c.Pos())
 	if tf == nil {
 		return thisLine
 	}
-	src, err := pass.ReadFile(tf.Name())
-	if err != nil {
-		return thisLine
+	if src == nil {
+		var err error
+		src, err = pass.ReadFile(tf.Name())
+		if err != nil {
+			return thisLine
+		}
 	}
 	start := tf.Offset(tf.LineStart(tf.Line(c.Pos())))
 	end := tf.Offset(c.Pos())

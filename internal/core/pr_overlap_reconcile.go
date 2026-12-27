@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 type reconcileRunnerPick struct {
@@ -59,7 +60,7 @@ func (s *Service) selectReconcileRunner(ctx context.Context, projectID int64, pr
 		{assessorCLI, assessorModel},                     // antigravity / gemini-4-neon-high
 		{assessorCLI, antigravitySonnetAuditModel.Model}, // antigravity / 3P sonnet fallback (WP-2514)
 		{"codex", ""},
-		{"opencode", ""},
+		{"opencode", opencode.OpenLLMsFree},
 		{"cursor", ""},
 		{claudeCLI, "sonnet"},
 	}
@@ -81,7 +82,12 @@ func (s *Service) selectReconcileRunner(ctx context.Context, projectID int64, pr
 			if err != nil || len(runners) == 0 {
 				continue
 			}
-			ready := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerCLIReady(r, pref.cli) })
+			ready := slices.ContainsFunc(runners, func(r *Runner) bool {
+				if pref.cli == "opencode" && opencode.IsOpenLLMs(pref.model) {
+					return opencodeOpenLLMsReady(r)
+				}
+				return runnerCLIReady(r, pref.cli)
+			})
 			if !ready {
 				continue
 			}

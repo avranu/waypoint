@@ -265,6 +265,10 @@ func (c *cli) waitHeldShip(f prOpenFlags, so shipOpts, o *openedPR, raw []byte, 
 	case n.Outcome == "pull":
 		c.println(cmpStr(n.Text, n.pullLine()))
 		*f.review, *f.force = false, false
+		// The branch was already pushed and reviewed before holding; don't
+		// re-sync base or push a new commit that would move the reviewed head.
+		noPush := true
+		f.noPush = &noPush
 		o2, raw2, err := reopenPR(c, f)
 		if err != nil {
 			if o.Notice != "" {

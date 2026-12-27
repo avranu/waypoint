@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1" // #nosec G505 -- git's object ids, not a security hash
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -326,6 +327,155 @@ func (s *Service) updateIfBehindThen(ctx context.Context, pr *PullRequest, befor
 	s.armNote(ctx, pr.ID, note)
 	s.scheduleMergeRecheck(ctx, pr.ID)
 	return upUpdated
+}
+
+// Outcomes of syncing a PR branch with its base before triggering a CI re-run.
+const (
+	syncSkip = iota
+	syncUpdated
+	syncWaiting
+	syncLanded
+	syncConflict
+)
+
+// syncBranchBeforeRerun merges pr's base branch (main or a stacked parent PR's
+// branch) into pr before re-running CI on a stale head, so the new CI run tests
+// up-to-date code instead of burning runners on a head that will immediately
+// need another run once base is merged. It never mutates outside PRs, forks,
+// PRs inside a live merge-line candidate, or PRs with a live session, overlap
+// apply, or active held protected-file edit.
+//
+// When forceOnDraft is false (partial single-job flake or runner-fault
+// retries), Waypoint-managed drafts targeting a stackable speculative-candidate
+// line keep their cheap partial retry because the merge line tests them on a
+// fresh candidate merged with base anyway; open PRs, non-candidate branches,
+// and PRs stacked on another open PR sync eagerly.
+func (s *Service) syncBranchBeforeRerun(ctx context.Context, b *Babysit, pr *PullRequest, forceOnDraft bool) int {
+	if pr == nil || pr.Outside || (pr.State != "open" && pr.State != "draft") {
+		return syncSkip
+	}
+	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
+		return syncSkip
+	}
+	if _, ok := s.Forges.(ForgeUpToDate); !ok {
+		return syncSkip
+	}
+	if s.inCandidate(ctx, pr.ID) {
+		return syncSkip
+	}
+	if b == nil {
+		var err error
+		b, err = s.activeBabysit(ctx, s.db.R, pr.ID)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read active babysit before syncing branch for rerun", "pr", pr.ID, "err", err)
+			}
+			return syncSkip
+		}
+	}
+	if _, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+		return syncSkip
+	}
+	if b != nil && hasActiveHeldEdit(b, pr.HeadSHA) {
+		return syncSkip
+	}
+	if active, _ := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
+		return syncSkip
+	}
+	if s.hasPendingReviewRoundOnBranch(ctx, pr.Repo, pr.HeadRef) {
+		return syncSkip
+	}
+	if s.updatePendingForHead(pr) {
+		return syncWaiting
+	}
+	if !forceOnDraft && pr.State == "draft" && pr.WipAuto {
+		if f, err := s.forgeByID(ctx, pr.ForgeID); err == nil {
+			parent, perr := s.stackParent(ctx, s.db.R, pr)
+			if perr != nil {
+				if readFault(perr) {
+					s.log.WarnContext(ctx, "read stack parent before syncing branch for rerun", "pr", pr.ID, "err", perr)
+				}
+				return syncSkip
+			}
+			stackedOnOpen := parent != nil && (parent.State == "open" || parent.State == "draft")
+			if !stackedOnOpen {
+				if style, ok := s.stacksOn(ctx, f, pr); ok && s.lineCandidatesOn(ctx, lineOf(pr)) && !s.lineFallback(ctx, lineOf(pr)) && s.stackable(ctx, pr, style) {
+					return syncSkip
+				}
+			}
+		}
+	}
+	switch s.updateIfBehind(ctx, pr) {
+	case upUpdated:
+		return syncUpdated
+	case upWaiting:
+		return syncWaiting
+	case upLanded:
+		return syncLanded
+	case upConflict:
+		return syncConflict
+	default:
+		return syncSkip
+	}
+}
+
+// updatePendingForHead reports whether Waypoint already asked the forge to
+// update pr's branch from its current head within updateRetry.
+func (s *Service) updatePendingForHead(pr *PullRequest) bool {
+	if pr == nil || pr.HeadSHA == "" {
+		return false
+	}
+	prefix := fmt.Sprintf("%d@", pr.ID)
+	now := s.now()
+	pending := false
+	s.baseUpdated.Range(func(k, v any) bool {
+		key, _ := k.(string)
+		if was, ok := v.(baseUpdate); ok && strings.HasPrefix(key, prefix) && was.outcome == upUpdated && sameSHA(was.from, pr.HeadSHA) && now.Sub(was.at) < updateRetry {
+			pending = true
+			return false
+		}
+		return true
+	})
+	return pending
+}
+
+// hasPendingReviewRoundOnBranch reports whether repo/branch currently has a
+// pending or running ship review round whose head must not be moved by a
+// server-side branch update.
+func (s *Service) hasPendingReviewRoundOnBranch(ctx context.Context, repo, branch string) bool {
+	if repo == "" || branch == "" {
+		return false
+	}
+	var found int
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM work_log w
+		WHERE w.kind = 'review'
+		  AND w.state IN ('pending', 'running')
+		  AND w.before_pr != ''
+		  AND json_valid(w.before_pr)
+		  AND json_extract(w.before_pr, '$.repo') = ? COLLATE NOCASE
+		  AND `+roundBranchSQL("w")+` = ?
+		  AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+		  AND coalesce(json_extract(w.before_pr, '$.quota_deferred'), 0) = 0
+		LIMIT 1`, repo, branch).Scan(&found)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && readFault(err) {
+			s.log.WarnContext(ctx, "read pending review round before syncing branch", "repo", repo, "head", branch, "err", err)
+			return true
+		}
+		return false
+	}
+	return found == 1
+}
+
+// dropLineForConflict leaves the merge line if queued and starts a conflict
+// resolution round so a behind/conflicting PR doesn't waste CI re-runs.
+func (s *Service) dropLineForConflict(ctx context.Context, b *Babysit, pr *PullRequest) {
+	if pr.QueuedAt != nil {
+		s.leaveQueueWhy(ctx, pr, reasonConflict(pr.BaseRef)+"; a round resolves it")
+		pr.QueuedAt = nil
+		s.nudgeLine(ctx, pr)
+	}
+	s.babysitRound(ctx, b, pr, nil, true, nil, nil)
 }
 
 // updateConflicted: Waypoint's update of pr's branch to its base was refused

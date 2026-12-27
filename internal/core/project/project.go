@@ -793,20 +793,24 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		return nil, err
 	}
 	sets, args := []string{}, []any{}
-	var agentsPaused *bool
-	autoEstimateOn := false
+	targetName, targetKey := p.Name, p.Key
 	if in.Name != nil {
 		if strings.TrimSpace(*in.Name) == "" {
 			return nil, kernel.Invalid("project name is required")
 		}
-		sets, args = append(sets, "name = ?"), append(args, strings.TrimSpace(*in.Name))
+		targetName = strings.TrimSpace(*in.Name)
+		sets, args = append(sets, "name = ?"), append(args, targetName)
 	}
-	if in.Key != nil && !strings.EqualFold(*in.Key, p.Key) {
+	var newKey string
+	if in.Key != nil {
 		k := strings.ToUpper(strings.TrimSpace(*in.Key))
-		if !keyRE.MatchString(k) {
-			return nil, kernel.Invalid("project key must be 2-10 capital letters or digits, starting with a letter")
+		if !strings.EqualFold(k, p.Key) {
+			if !keyRE.MatchString(k) {
+				return nil, kernel.Invalid("project key must be 2-10 capital letters or digits, starting with a letter")
+			}
+			newKey = k
+			targetKey = k
 		}
-		sets, args = append(sets, "key = ?"), append(args, k)
 	}
 	if in.Description != nil {
 		sets, args = append(sets, "description = ?"), append(args, *in.Description)
@@ -843,57 +847,101 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		}
 		sets, args = append(sets, "parent_id = ?"), append(args, kernel.NullInt(parent))
 	}
-	if in.Settings != nil {
-		st := *in.Settings
-		if in.settingsJSON != nil {
-			st = p.Settings
-			if err := strictUnmarshal(in.settingsJSON, &st); err != nil {
-				return nil, kernel.Invalid("settings: %v", err)
-			}
-		}
-		if st.Mode == "" {
-			st.Mode = p.Settings.Mode
-		}
-		if st.SprintDays == 0 {
-			st.SprintDays = p.Settings.SprintDays
-		}
-		if st.VelocityWeeks == 0 {
-			st.VelocityWeeks = p.Settings.VelocityWeeks
-		}
-		if st.DoneVisibleDays == 0 {
-			st.DoneVisibleDays = p.Settings.DoneVisibleDays
-		}
-		if err := st.validate(); err != nil {
-			return nil, err
-		}
-		st.fill()
-		if st.DefaultStatusID != 0 {
-			var n int
-			if err := s.st.k.DB.R.QueryRowContext(ctx, `SELECT count(*) FROM statuses WHERE id = ? AND project_id = ?`, st.DefaultStatusID, p.ID).Scan(&n); err != nil {
-				return nil, err
-			}
-			if n == 0 {
-				return nil, kernel.Invalid("default status is not in this project")
-			}
-		} else {
-			st.DefaultStatusID = p.Settings.DefaultStatusID
-		}
-		b, _ := json.Marshal(st)
-		sets, args = append(sets, "settings = ?"), append(args, string(b))
-		if st.AgentsPaused != p.Settings.AgentsPaused {
-			agentsPaused = &st.AgentsPaused
-		}
-		autoEstimateOn = st.AutoEstimate && !p.Settings.AutoEstimate
-	}
-	if len(sets) > 0 {
+	if len(sets) > 0 || newKey != "" || in.Settings != nil {
 		err := s.st.k.Write(ctx, actor, func(t *kernel.Tx) error {
-			if in.Key != nil && !strings.EqualFold(*in.Key, p.Key) {
-				if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO issue_aliases(project_key, number, issue_id)
-					SELECT ?, number, id FROM issues WHERE project_id = ?`, p.Key, p.ID); err != nil {
+			sets2 := append([]string(nil), sets...)
+			args2 := append([]any(nil), args...)
+			var agentsPaused *bool
+			var settingsDiff []string
+			autoEstimateOn := false
+			curName, curKey := targetName, targetKey
+
+			if in.Settings != nil || newKey != "" {
+				// Re-read current row inside the serialized write tx so
+				// concurrent partial PATCHes merge without losing updates
+				// and key renames alias the live DB key rather than stale p.Key.
+				var dbName, dbKey, rawSettings string
+				if err := t.QueryRowContext(ctx, `SELECT name, key, settings FROM projects WHERE id = ?`, p.ID).Scan(&dbName, &dbKey, &rawSettings); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return kernel.ErrNotFound
+					}
 					return err
 				}
+				if in.Name == nil {
+					curName = dbName
+				}
+				if newKey == "" {
+					curKey = dbKey
+				}
+				if newKey != "" {
+					if !strings.EqualFold(newKey, dbKey) {
+						if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO issue_aliases(project_key, number, issue_id)
+							SELECT ?, number, id FROM issues WHERE project_id = ?`, dbKey, p.ID); err != nil {
+							return err
+						}
+						sets2, args2 = append(sets2, "key = ?"), append(args2, newKey)
+						curKey = newKey
+					} else {
+						curKey = dbKey
+					}
+				}
+				if in.Settings != nil {
+					var curSettings Settings
+					_ = json.Unmarshal([]byte(rawSettings), &curSettings)
+					curSettings.fill()
+
+					st := *in.Settings
+					if in.settingsJSON != nil {
+						st = curSettings
+						if curSettings.StalledJobs != nil {
+							cp := *curSettings.StalledJobs
+							st.StalledJobs = &cp
+						}
+						if err := strictUnmarshal(in.settingsJSON, &st); err != nil {
+							return kernel.Invalid("settings: %v", err)
+						}
+					}
+					if st.Mode == "" {
+						st.Mode = curSettings.Mode
+					}
+					if st.SprintDays == 0 {
+						st.SprintDays = curSettings.SprintDays
+					}
+					if st.VelocityWeeks == 0 {
+						st.VelocityWeeks = curSettings.VelocityWeeks
+					}
+					if st.DoneVisibleDays == 0 {
+						st.DoneVisibleDays = curSettings.DoneVisibleDays
+					}
+					if err := st.validate(); err != nil {
+						return err
+					}
+					st.fill()
+					if st.DefaultStatusID != 0 {
+						var n int
+						if err := t.QueryRowContext(ctx, `SELECT count(*) FROM statuses WHERE id = ? AND project_id = ?`, st.DefaultStatusID, p.ID).Scan(&n); err != nil {
+							return err
+						}
+						if n == 0 {
+							return kernel.Invalid("default status is not in this project")
+						}
+					} else {
+						st.DefaultStatusID = curSettings.DefaultStatusID
+					}
+					b, _ := json.Marshal(st)
+					sets2, args2 = append(sets2, "settings = ?"), append(args2, string(b))
+					if st.AgentsPaused != curSettings.AgentsPaused {
+						agentsPaused = &st.AgentsPaused
+					}
+					settingsDiff = diffProjectSettings(curSettings, st)
+					autoEstimateOn = st.AutoEstimate && !curSettings.AutoEstimate
+				}
 			}
-			sets2, args2 := append(sets, "updated_at = ?"), append(args, s.st.k.NowMS(), p.ID)
+
+			if len(sets2) == 0 {
+				return nil
+			}
+			sets2, args2 = append(sets2, "updated_at = ?"), append(args2, s.st.k.NowMS(), p.ID)
 			_, err := t.ExecContext(ctx, `UPDATE projects SET `+strings.Join(sets2, ", ")+` WHERE id = ?`, args2...)
 			if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 				return kernel.Invalid("that project key is already used")
@@ -910,7 +958,21 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 						action, detail = "project.agents_paused", "agents take no new work here"
 					}
 					t.Audit(kernel.AuditEntry{Action: action, Category: kernel.AuditControl, ProjectID: p.ID, TargetType: "project",
-						TargetID: p.ID, Target: p.Name, Detail: detail})
+						TargetID: p.ID, Target: curName, URL: "/p/" + curKey + "/settings", Detail: detail})
+				}
+				if len(settingsDiff) > 0 {
+					for _, chunk := range chunkAuditDetails(settingsDiff, 280) {
+						t.Audit(kernel.AuditEntry{
+							Action:     "project.settings",
+							Category:   kernel.AuditSettings,
+							ProjectID:  p.ID,
+							TargetType: "project",
+							TargetID:   p.ID,
+							Target:     curName,
+							URL:        "/p/" + curKey + "/settings",
+							Detail:     chunk,
+						})
+					}
 				}
 			}
 			return err
@@ -920,6 +982,127 @@ func (s *Service) UpdateProject(ctx context.Context, actor *kernel.Actor, ref st
 		}
 	}
 	return s.GetProject(ctx, actor, kernel.Itoa64(p.ID))
+}
+
+func onOff(v bool) string {
+	if v {
+		return "on"
+	}
+	return "off"
+}
+
+func stallPolicyEqual(a, b *StallPolicy) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// diffProjectSettings returns human-readable transitions for each Settings
+// field that changed, excluding AgentsPaused (audited separately under
+// AuditControl as project.agents_paused / project.agents_resumed).
+func diffProjectSettings(old, next Settings) []string {
+	var out []string
+	if old.Mode != next.Mode {
+		out = append(out, "mode: "+old.Mode+" -> "+next.Mode)
+	}
+	if old.SprintDays != next.SprintDays {
+		out = append(out, "sprint_days: "+strconv.Itoa(old.SprintDays)+" -> "+strconv.Itoa(next.SprintDays))
+	}
+	if old.VelocityWeeks != next.VelocityWeeks {
+		out = append(out, "velocity_weeks: "+strconv.Itoa(old.VelocityWeeks)+" -> "+strconv.Itoa(next.VelocityWeeks))
+	}
+	if old.DefaultPoints != next.DefaultPoints {
+		out = append(out, "default_points: "+strconv.FormatFloat(old.DefaultPoints, 'f', -1, 64)+" -> "+strconv.FormatFloat(next.DefaultPoints, 'f', -1, 64))
+	}
+	if old.DoneVisibleDays != next.DoneVisibleDays {
+		out = append(out, "done_visible_days: "+strconv.Itoa(old.DoneVisibleDays)+" -> "+strconv.Itoa(next.DoneVisibleDays))
+	}
+	if old.DefaultStatusID != next.DefaultStatusID {
+		out = append(out, "default_status_id: "+strconv.FormatInt(old.DefaultStatusID, 10)+" -> "+strconv.FormatInt(next.DefaultStatusID, 10))
+	}
+	addBool := func(name string, prev, cur bool) {
+		if prev != cur {
+			out = append(out, name+": "+onOff(prev)+" -> "+onOff(cur))
+		}
+	}
+	addBool("auto_estimate", old.AutoEstimate, next.AutoEstimate)
+	addBool("auto_title", old.AutoTitle, next.AutoTitle)
+	addBool("auto_prep", old.AutoPrep, next.AutoPrep)
+	addBool("auto_relate", old.AutoRelate, next.AutoRelate)
+	addBool("audit_prs", old.AuditPRs, next.AuditPRs)
+	addBool("ci_runners", old.CIRunners, next.CIRunners)
+	addBool("shared_setup", !old.NoSharedSetup, !next.NoSharedSetup)
+	addBool("agent_instructions", !old.NoAgentInstructions, !next.NoAgentInstructions)
+	addBool("recurring_checks", !old.NoRecurringChecks, !next.NoRecurringChecks)
+	addBool("pr_overlap_reconcile", !old.NoPROverlapReconcile, !next.NoPROverlapReconcile)
+	if old.DevEnvURL != next.DevEnvURL {
+		if next.DevEnvURL == "" {
+			out = append(out, "dev_env_url: cleared")
+		} else {
+			out = append(out, "dev_env_url: "+clipRunes(next.DevEnvURL, 80))
+		}
+	}
+	if old.AutopilotPrompt != next.AutopilotPrompt {
+		if next.AutopilotPrompt == "" {
+			out = append(out, "autopilot_prompt: cleared")
+		} else {
+			out = append(out, "autopilot_prompt: updated")
+		}
+	}
+	if old.AutopilotDone != next.AutopilotDone {
+		if next.AutopilotDone == "" {
+			out = append(out, "autopilot_done: cleared")
+		} else {
+			out = append(out, "autopilot_done: updated")
+		}
+	}
+	if !stallPolicyEqual(old.StalledJobs, next.StalledJobs) {
+		if next.StalledJobs == nil {
+			out = append(out, "stalled_jobs: cleared")
+		} else {
+			out = append(out, "stalled_jobs: updated")
+		}
+	}
+	return out
+}
+
+func clipRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}
+
+// chunkAuditDetails packs diff items into comma-separated strings each at most
+// maxRunes long so kernel.Tx.Audit's 300-rune excerpt limit never silently
+// drops later changed settings.
+func chunkAuditDetails(items []string, maxRunes int) []string {
+	var chunks []string
+	var cur strings.Builder
+	curRunes := 0
+	for _, it := range items {
+		itRunes := len([]rune(it))
+		if curRunes > 0 && curRunes+2+itRunes > maxRunes {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+			curRunes = 0
+		}
+		if curRunes > 0 {
+			cur.WriteString(", ")
+			curRunes += 2
+		}
+		cur.WriteString(it)
+		curRunes += itRunes
+	}
+	if curRunes > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
 }
 
 // DeleteProject permanently removes a project and its issues (owner only).
