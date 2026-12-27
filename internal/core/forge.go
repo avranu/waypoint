@@ -1054,19 +1054,19 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 		item.Title, item.State, linkURL, item.Title, item.State); err != nil {
 		s.log.WarnContext(ctx, "apply link state", "err", err)
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT el.id, el.issue_id, el.kind, el.repo, el.state, el.title, el.synced_at FROM external_links el WHERE el.url = ?`, linkURL)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT el.id, el.issue_id, el.provider, el.kind, el.repo, el.state, el.title, el.synced_at FROM external_links el WHERE el.url = ?`, linkURL)
 	if err != nil {
 		return
 	}
 	type row struct {
-		id, issueID              int64
-		kind, repo, state, title string
-		syncedAt                 sql.NullInt64
+		id, issueID                        int64
+		provider, kind, repo, state, title string
+		syncedAt                           sql.NullInt64
 	}
 	var list []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.issueID, &r.kind, &r.repo, &r.state, &r.title, &r.syncedAt); err != nil {
+		if err := rows.Scan(&r.id, &r.issueID, &r.provider, &r.kind, &r.repo, &r.state, &r.title, &r.syncedAt); err != nil {
 			s.log.WarnContext(ctx, "apply link state", "err", err)
 			continue
 		}
@@ -1095,7 +1095,7 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 			}
 			outsidePull := false
 			if item.IsPR {
-				outsidePull, err = s.isOutsidePullTx(ctx, t, linkURL, r.repo, item.Number)
+				outsidePull, err = s.isOutsidePullTx(ctx, t, 0, r.provider, linkURL, r.repo, item.Number)
 				if err != nil {
 					return err
 				}

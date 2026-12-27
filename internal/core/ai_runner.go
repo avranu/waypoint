@@ -41,6 +41,7 @@ type runnerScope struct {
 	owner      int64
 	projectID  int64
 	forgeID    int64
+	prID       int64
 	author     string
 	repo       string
 	base       string
@@ -260,7 +261,11 @@ func prRunnerBase(f *Forge, repo string, number int, fp *ForgePR) string {
 // botRunnerScope gives ctx the runner scope of a bot run, and stops jobs an
 // earlier attempt of the run left behind.
 func (s *Service) botRunnerScope(ctx context.Context, r *BotRun, f *Forge, fp *ForgePR) context.Context {
-	sc := &runnerScope{projectID: r.ProjectID, forgeID: forgeLogID(f), author: fp.Author, runID: r.ID, attempt: r.Attempts, repo: (&stepRepo{Forge: f, Repo: r.PR.Repo}).cloneURL(),
+	var prID int64
+	if r.PR != nil {
+		prID = r.PR.ID
+	}
+	sc := &runnerScope{projectID: r.ProjectID, forgeID: forgeLogID(f), prID: prID, author: fp.Author, runID: r.ID, attempt: r.Attempts, repo: (&stepRepo{Forge: f, Repo: r.PR.Repo}).cloneURL(),
 		base: prRunnerBase(f, r.PR.Repo, r.PR.Number, fp)}
 	if r.AutomationID != nil {
 		if a, err := s.automationByID(ctx, *r.AutomationID); err == nil {
@@ -615,9 +620,27 @@ func (s *Service) gateThreads(ctx context.Context, projectID int64, threads []Re
 			ours = s.waypointPosters(ctx, f)
 		}
 	}
+	var findingRoots map[string]bool
+	if sc.prID != 0 {
+		ours = ours.withOwnIDs(s.ownReplyIDs(ctx, sc.prID))
+		if rows, err := s.db.R.QueryContext(ctx, `SELECT comment_id FROM bot_findings WHERE pr_id = ? AND comment_id != '' AND state != 'dropped'`, sc.prID); err == nil {
+			findingRoots = map[string]bool{}
+			for rows.Next() {
+				var cid string
+				if rows.Scan(&cid) == nil && cid != "" {
+					findingRoots[cid] = true
+				}
+			}
+			rows.Close()
+		}
+	}
 	for _, th := range threads {
+		thOurs := ours
+		if len(th.Comments) > 0 && th.Comments[0].ID != "" && findingRoots[th.Comments[0].ID] {
+			thOurs = ours.withLogin(th.Comments[0].Author)
+		}
 		for _, c := range th.Comments {
-			if !isPersonComment(c, ours) {
+			if !isPersonComment(c, thOurs) {
 				continue
 			}
 			if sc.forgeID != 0 {

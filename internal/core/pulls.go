@@ -391,7 +391,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 	}
 	var mergeableCleared, headChanged bool
-	var reheld, reholdQueued, reholdGateGreen bool
+	var reheld, reholdQueued, reholdGateGreen, releasedOutside bool
 	var renumberRetroOld *PullRequest
 	var renumberRetroSHA string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
@@ -516,10 +516,13 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		if err := s.screenPull(ctx, t, voice, pr, fp); err != nil {
 			return err
 		}
+		reheld, reholdQueued, reholdGateGreen, releasedOutside = false, false, false, false
 		if pr.Outside {
 			reheld = old != nil && !old.Outside
 			reholdQueued = wasQueued
 			reholdGateGreen = pr.HeadSHA != "" && pr.gateSHA == pr.HeadSHA && pr.GateState == GatePending && pr.gateNote != outsideGateNote
+		} else if old != nil && old.Outside {
+			releasedOutside = true
 		}
 		if fp.wipAuto || s.ownDraftComing(f.ID, repo, fp) {
 			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET wip_auto = 1 WHERE id = ?`, pr.ID); err != nil {
@@ -627,6 +630,9 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
 			s.goBG(func() { s.requestPRAudit(bg, prID) })
 		}
+	}
+	if err == nil && releasedOutside && out != nil {
+		s.activateReleasedPRLinks(ctx, f, out)
 	}
 	if err == nil && out != nil && (reheld || reholdQueued || reholdGateGreen) {
 		bg, prCopy := withoutLineLocks(context.WithoutCancel(ctx)), out

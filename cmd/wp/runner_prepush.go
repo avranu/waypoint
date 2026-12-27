@@ -48,18 +48,17 @@ type prePushRun struct {
 	why    string // set when it was stopped rather than failed, such as a timeout
 }
 
-// runPrePush runs trusted script content via `sh -s` in work, streams its
-// output to the job log and keeps the end of it. Executing bytes read from a
-// trusted git ref (never from an untrusted PR head working tree) prevents a PR
-// branch from smuggling arbitrary commands into pre-push execution (WP-2709).
+// runPrePush runs trusted script content via `sh -c <script> .waypoint/pre-push`
+// in work, preserving $0 so scripts using `dirname "$0"` stay inside the
+// worktree while executing bytes read strictly from the trusted default branch
+// (never reopening a PR-controlled .waypoint/pre-push on disk; WP-2709, c12186).
 func runPrePush(ctx context.Context, run *jobRun, work string, env []string, script []byte) prePushRun {
 	fmt.Fprintf(run.out, "\nRunning the repository's pre-push check (%s)\n", filepath.ToSlash(prePushFile))
 	cctx, cancel := context.WithTimeout(ctx, prePushLimit)
 	defer cancel()
-	cmd := procCommand(cctx, "sh", "-s")
+	cmd := procCommand(cctx, "sh", "-c", string(script), filepath.ToSlash(prePushFile))
 	cmd.Dir = work
 	cmd.Env = env
-	cmd.Stdin = bytes.NewReader(script)
 	var tail tailBuffer
 	w := &teeWriter{a: run.out, b: &tail}
 	cmd.Stdout, cmd.Stderr = w, w
@@ -135,7 +134,15 @@ func (p *runnerProc) readTrustedPrePush(ctx context.Context, work, trustedRef st
 	if err != nil {
 		return nil, false, fmt.Errorf("read %s from %s: %w", rel, trustedRef, err)
 	}
-	return []byte(blob), true, nil
+	data := []byte(blob)
+	if bytes.IndexByte(data, 0) >= 0 {
+		return nil, false, fmt.Errorf("%s in %s contains NUL bytes", rel, trustedRef)
+	}
+	const maxPrePushBytes = 100 * 1024
+	if len(data) > maxPrePushBytes {
+		return nil, false, fmt.Errorf("%s in %s exceeds %d bytes", rel, trustedRef, maxPrePushBytes)
+	}
+	return data, true, nil
 }
 
 // commitLeft commits what the agent left uncommitted, if anything.
@@ -180,7 +187,7 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, bare
 		return ctx, func() {}
 	}
 	if head, err := p.git(ctx, work, "rev-parse", "HEAD"); err != nil || strings.TrimSpace(head) == baseSHA {
-		return ctx, func() {} // nothing to push
+		return pushable(ctx) // nothing to push
 	}
 	// Always resolve .waypoint/pre-push from the repository's default branch
 	// (never from in.Target or in.Base, which can be an untrusted PR head in
@@ -189,7 +196,7 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, bare
 	if err != nil || trustedRef == "" {
 		fmt.Fprintf(run.out, "\nSkipping pre-push check: could not resolve repository default branch: %v\n", err)
 		result["pre_push"] = "skipped: could not resolve default branch"
-		return ctx, func() {}
+		return pushable(ctx)
 	}
 	diffRanges := []string{trustedRef + "...HEAD"}
 	if baseSHA != "" && baseSHA != trustedRef {
@@ -199,21 +206,21 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, bare
 		if wpChanged, err := p.diffModifiesWaypoint(ctx, work, dr); err != nil {
 			fmt.Fprintf(run.out, "\nSkipping pre-push check: could not inspect .waypoint/ changes: %v\n", err)
 			result["pre_push"] = "skipped: could not inspect .waypoint/ changes"
-			return ctx, func() {}
+			return pushable(ctx)
 		} else if len(wpChanged) > 0 {
 			fmt.Fprintf(run.out, "\nSkipping pre-push check: branch modifies .waypoint/ (%s); refusing auto-execution\n", strings.Join(wpChanged, ", "))
 			result["pre_push"] = "skipped: branch modifies .waypoint/"
-			return ctx, func() {}
+			return pushable(ctx)
 		}
 	}
 	script, present, err := p.readTrustedPrePush(ctx, work, trustedRef)
 	if err != nil {
 		fmt.Fprintf(run.out, "\nSkipping pre-push check: could not read trusted base %s: %v\n", filepath.ToSlash(prePushFile), err)
 		result["pre_push"] = "skipped: could not read trusted base .waypoint/pre-push"
-		return ctx, func() {}
+		return pushable(ctx)
 	}
 	if !present {
-		return ctx, func() {}
+		return pushable(ctx)
 	}
 	last := runPrePush(ctx, run, work, chk.env, script)
 	switch {

@@ -313,11 +313,19 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 	one := []notePart{{kind: n.Kind, extID: n.ID, body: n.Body, bot: oneBot}}
 	r, ok := parseRelay(n.Body)
 	relay := ok && fromMirror
-	// Who wrote it is read before a note is kept whole: the upsert stores
-	// bot, so a dealt-with bot note must not come back as a person's.
+	// Who wrote it (and its validated relay ID for line/reply notes) is read
+	// before a note is kept whole: the upsert replaces bot/relay_id/relay_author
+	// on every sync, so a settled valid relay must retain its identity while an
+	// edited/spoofed relay clears it (audit 5780.2, c12197).
 	bot := relay && trustedBot != nil && trustedBot(r.author)
 	if relay {
 		one[0].bot, one[0].relayAuthor, one[0].relayedFrom = bot, r.author, r.forge
+		if r.path != "" || r.verb == "replied" {
+			one[0].path, one[0].line = r.path, r.line
+			if bot || r.verb == "replied" {
+				one[0].relayID = r.finding
+			}
+		}
 	}
 	if whole && !cutInPacket(n.Body) {
 		return one
@@ -334,14 +342,6 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 	case r.verb == "replied" && bot:
 		return nil
 	case r.path != "" || r.verb == "replied":
-		one[0].path, one[0].line = r.path, r.line
-		// A bot's lone line comment or a verified person thread reply whose
-		// leading finding marker matches the mirror's own trailing line ID
-		// keeps relayID; non-bot inline comments never extract relayID
-		// (WP-2707, audit 5754.2).
-		if bot || r.verb == "replied" {
-			one[0].relayID = r.finding
-		}
 		return one
 	case !bot || r.markKind != "review" || (r.verb != "reviewed" && r.verb != "requested changes"):
 		// Only verified review bots (e.g. coderabbitai[bot]) posting mirrored
