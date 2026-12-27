@@ -72,6 +72,15 @@ func registerAuditRunner(a *apEnv) {
 	})
 }
 
+// registerTypedReviewRunner lets sessions on "box" schedule the adversarial
+// review that shipping a fallen-back task requires (WP-2834).
+func registerTypedReviewRunner(a *apEnv) {
+	a.runner(a.admin, "box", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAutopilot, FeatureAutopilotReview}
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+	})
+}
+
 // TestStructuredStageLaunchesRealAuditAndAutoSettles proves C5 fixes end-to-end:
 //  1. FinishStructuredStage launches a real independent code_audits row (purpose=stage_review)
 //     with Round 1 competent model pinning.
@@ -4473,6 +4482,7 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		t.Helper()
 		a := newAPEnv(t)
 		registerAuditRunner(a)
+		registerTypedReviewRunner(a)
 		e := a.env
 		attachTestRepo(t, e, a.p, "robin/app")
 		setupShipForge(t, a)
@@ -4674,8 +4684,8 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		if err != nil {
 			t.Fatalf("replacement OpenPullRequest after SessionEnd failed: %v", err)
 		}
-		if pr == nil || (pr.Pull == nil && pr.Held == "") {
-			t.Fatalf("expected opened or review-held PR, got %+v", pr)
+		if pr == nil || pr.Pull != nil || pr.Held == "" {
+			t.Fatalf("expected review-held PR, got %+v", pr)
 		}
 		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
 		if runs[0].State != StructuredStageFallback {
@@ -4702,11 +4712,11 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		if _, err := e.s.OpenPullRequest(e.ctx, actor2, OpenPRInput{
 			Project: a.p.Key, Repo: "robin/app", Head: "feat/ii-36-lapse", Title: "Bump Go",
 			Issue: iss.Key, For: iss.Key, Review: ShipReview,
-		}); err == nil {
-			t.Fatalf("expected ship refused while settled session is still within ClaimLease")
+		}); err == nil || !strings.Contains(err.Error(), "bound to another session") {
+			t.Fatalf("expected ship refused while settled session is still within ClaimLease, got %v", err)
 		}
-		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err == nil {
-			t.Fatalf("expected AgentTake refused while settled session is still within ClaimLease")
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err == nil || !strings.Contains(err.Error(), "is being worked on by") {
+			t.Fatalf("expected AgentTake refused while settled session is still within ClaimLease, got %v", err)
 		}
 
 		// Advance past ClaimLease (2h) and run expireRuns (which calls expireLapsedClaims).
@@ -4722,6 +4732,7 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		}
 
 		// Replacement session 2 CAN ship via wp ship --review even while issue is still In Progress!
+		registerTypedReviewRunner(a) // after the clock jumps, so it is online
 		pr, err := e.s.OpenPullRequest(e.ctx, actor2, OpenPRInput{
 			Project: a.p.Key, Repo: "robin/app", Head: "feat/ii-36-lapse", Title: "Bump Go",
 			Issue: iss.Key, For: iss.Key, Review: ShipReview,
@@ -4729,8 +4740,8 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		if err != nil {
 			t.Fatalf("replacement OpenPullRequest after ClaimLease lapse failed: %v", err)
 		}
-		if pr == nil || (pr.Pull == nil && pr.Held == "") {
-			t.Fatalf("expected opened or review-held PR, got %+v", pr)
+		if pr == nil || pr.Pull != nil || pr.Held == "" {
+			t.Fatalf("expected review-held PR, got %+v", pr)
 		}
 		runsAfter, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
 		if runsAfter[0].State != StructuredStageFallback {
@@ -5920,6 +5931,7 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("MarkAuditFindings: %v", err)
 		}
+		registerTypedReviewRunner(a2) // after the clock jumps, so it is online
 		if _, err := e2.s.OpenPullRequest(e2.ctx, r2, OpenPRInput{
 			Project: a2.p.Key, Repo: "robin/app", Head: "feat/lapsed-fail-ship", Title: "Fix rollback",
 			Issue: iss2.Key, For: iss2.Key, Review: ShipReview,
@@ -6368,6 +6380,7 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("MarkAuditFindings: %v", err)
 		}
+		registerTypedReviewRunner(a2) // after the clock jumps, so it is online
 		if _, err := a2.s.OpenPullRequest(a2.ctx, r2, OpenPRInput{
 			Project: a2.p.Key, Repo: "robin/app", Head: "feat/paused-lapsed-ship", Title: "Fix rollback",
 			Issue: iss2.Key, For: iss2.Key, Review: ShipReview,

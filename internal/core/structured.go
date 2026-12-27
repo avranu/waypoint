@@ -2550,6 +2550,10 @@ func isAutoRecoveredBatch(runs []StructuredStageRun) bool {
 // liveStageSessionID reads the stage row's current DB session_id (picking up
 // any concurrent UnbindSessionTx or carryOverClear while review/arbiter was in
 // flight) and returns it only when that session is still live on iss (WP-2679).
+// The result only decides unbind (nil) or keep: from a reviewing row the store
+// never writes a non-nil session_id, it preserves the row's own. So a failed
+// read returns cur's non-nil binding, since nil would unbind a session that
+// may be live.
 func (s *Service) liveStageSessionID(ctx context.Context, iss *Issue, cur StructuredStageRun) *int64 {
 	var dbSess sql.NullInt64
 	err := s.db.R.QueryRowContext(ctx, `SELECT session_id FROM structured_stage_runs WHERE id = ?`, cur.ID).Scan(&dbSess)
