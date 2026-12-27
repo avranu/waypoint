@@ -230,7 +230,7 @@ func TestRoundBaseNothingPushedExcludedFromStallAndMaxAssessors(t *testing.T) {
 // moved to a pending or passing tip, while a non-base rest stays parked
 // (audits 6107.2, 6122.2, WP-2832).
 func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
-	setupParked := func(t *testing.T, round BabysitRound, state string) (*bsEnv, *PullRequest) {
+	setupParked := func(t *testing.T, round BabysitRound, state string, mutate ...func(time.Time, *BabysitRound)) (*bsEnv, *PullRequest) {
 		t.Helper()
 		be := newBabysitEnv(t)
 		be.runnerOnline()
@@ -246,6 +246,9 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 		}
 		be.s.Wait()
 
+		for _, fn := range mutate {
+			fn(be.clockNow(), &round)
+		}
 		round.SHA = pr.HeadSHA
 		round.ParkSHA = pr.HeadSHA
 		b := be.babysit()
@@ -444,12 +447,13 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 			Checks:       []string{"ci / e2e shard 2 (pull_request)"},
 			Parked:       "3 assessor rounds and still more to fix",
 			ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
-			RestedAt:     time.Now().Add(-2 * time.Hour),
-			RestUntil:    time.Now().Add(-time.Hour),
 			Class:        RoundNothingPushed,
 			WorkClass:    RoundBase,
 			Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundBase}},
-		}, BabysitResting)
+		}, BabysitResting, func(now time.Time, r *BabysitRound) {
+			r.RestedAt = now.Add(-2 * time.Hour)
+			r.RestUntil = now.Add(-time.Hour)
+		})
 
 		be.step()
 
@@ -511,7 +515,7 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 		}, BabysitNeedsPerson)
 
 		now := be.clockNow().UnixMilli()
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'pendingtip1', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'pendingtip1', before_sha = '47c9cb3', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
 			t.Fatal(err)
 		}
 		be.step()
@@ -594,12 +598,13 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 			Checks:       []string{"ci / e2e shard 2 (pull_request)"},
 			Parked:       "3 assessor rounds and still more to fix",
 			ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
-			RestedAt:     time.Now(),
-			RestUntil:    time.Now().Add(24 * time.Hour),
 			Class:        RoundNothingPushed,
 			WorkClass:    RoundCIConflict,
 			Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundCIConflict}},
-		}, BabysitResting)
+		}, BabysitResting, func(now time.Time, r *BabysitRound) {
+			r.RestedAt = now
+			r.RestUntil = now.Add(24 * time.Hour)
+		})
 
 		// Advance main to green so only the PR's own non-base check fails.
 		now := be.clockNow().UnixMilli()
@@ -1545,4 +1550,396 @@ func TestBaseRedSyncsRecoveredBaseBeforeRerun(t *testing.T) {
 			t.Fatalf("expected follow-up sweep after unpark sync to stay watching with 0 new rounds, updates=%d state=%q round=%d job=%d wait=%q", be.sg.updated(), b.State, b.Round, b.JobID, b.Wait)
 		}
 	})
+}
+
+// Regression test for c12244: when a base tip's aggregate state is still
+// CIPending (one job failed while another workflow runs) and the failed job is
+// re-run while the other workflow stays pending, syncBaseBranchRedTx must
+// preserve the failed job so the PR stays in its base-red hold.
+func TestBaseRedPendingRerunPreservesFailedJob(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := openPRWithBase(be, "main")
+	be.start(pr)
+
+	now := be.clockNow().UnixMilli()
+	// Previous base commit was green.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, 'greenprev', 'passed', ?)`, pr.ForgeID, pr.Repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO branch_activity(forge_id, repo, branch, head_sha, before_sha, pushed_at) VALUES (?, ?, 'main', 'pendingfailtip', 'greenprev', ?)
+		ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha, before_sha = excluded.before_sha`, pr.ForgeID, pr.Repo, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: current tip reports e2e failed and backend pending (aggregate CIPending).
+	be.sg.setChecks("pendingfailtip",
+		CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckFailed},
+		CommitCheck{Name: "ci / backend (push)", State: CheckPending},
+	)
+	if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "pendingfailtip"); err != nil {
+		t.Fatal(err)
+	}
+	be.sg.setChecks(pr.HeadSHA,
+		CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+	)
+	if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	be.step()
+	b := be.babysit()
+	if b.State != BabysitWatching || !strings.HasPrefix(b.Wait, baseRedWaitPrefix) || b.Round != 0 {
+		t.Fatalf("expected PR to enter base-red hold while tip has failed+pending jobs, got state=%q round=%d wait=%q", b.State, b.Round, b.Wait)
+	}
+
+	// Step 2: e2e is re-run while backend stays pending (aggregate stays CIPending).
+	be.sg.setChecks("pendingfailtip",
+		CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckPending},
+		CommitCheck{Name: "ci / backend (push)", State: CheckPending},
+	)
+	if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "pendingfailtip"); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	be.step()
+	b = be.babysit()
+	if b.State != BabysitWatching || !strings.HasPrefix(b.Wait, baseRedWaitPrefix) || b.Round != 0 || b.JobID != 0 {
+		t.Fatalf("expected PR to stay in base-red hold after failed job rerun during pending tip, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+	}
+	if len(be.retries()) != 0 {
+		t.Fatalf("expected 0 RetryChecks while rerun is pending on base, got %v", be.retries())
+	}
+}
+
+// Regression test for c12245: when base commit A fails X and Y, commit B
+// reports X passed while Y is still pending, and commit C arrives pending with
+// before_sha=B, X must NOT be resurrected from A's memory on C while Y stays
+// carried.
+func TestBaseRedPassedJobOnPreviousPendingTipNotResurrected(t *testing.T) {
+	for _, refreshB := range []bool{true, false} {
+		name := "viaRefreshHead"
+		if !refreshB {
+			name = "directDBChecks"
+		}
+		t.Run(name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			pr := openPRWithBase(be, "main")
+			be.start(pr)
+
+			now := be.clockNow().UnixMilli()
+			// Commit A settled failed on e2e and lint.
+			if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO branch_activity(forge_id, repo, branch, head_sha, pushed_at) VALUES (?, ?, 'main', 'commitA', ?)
+				ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha`, pr.ForgeID, pr.Repo, now); err != nil {
+				t.Fatal(err)
+			}
+			be.sg.setChecks("commitA",
+				CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckFailed},
+				CommitCheck{Name: "ci / lint (push)", State: CheckFailed},
+			)
+			if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "commitA"); err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
+
+			// Commit B arrives with e2e passed and lint pending.
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'commitB', before_sha = 'commitA', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+				t.Fatal(err)
+			}
+			if refreshB {
+				be.sg.setChecks("commitB",
+					CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckSuccess},
+					CommitCheck{Name: "ci / lint (push)", State: CheckPending},
+				)
+				if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "commitB"); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+			} else {
+				res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, 'commitB', 'pending', ?)`, pr.ForgeID, pr.Repo, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, _ := res.LastInsertId()
+				if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, 'ci / e2e shard 2 (push)', 'success', ?), (?, 'ci / lint (push)', 'pending', ?)`, id, now, id, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Commit C arrives pending before B settles (before_sha = commitB).
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'commitC', before_sha = 'commitB', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+				t.Fatal(err)
+			}
+
+			_, _, red, pending, err := be.s.effectiveBaseRed(be.ctx, pr, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !pending {
+				t.Fatalf("expected commitC to be pending")
+			}
+			if red["ci / e2e shard 2"] {
+				t.Fatalf("e2e passed on commitB and must not be resurrected on commitC: red=%v", red)
+			}
+			if !red["ci / lint"] {
+				t.Fatalf("lint never passed on commitB and must remain carried on commitC: red=%v", red)
+			}
+
+			// A PR failing only e2e must NOT be held as base-red on commitC.
+			be.sg.setChecks(pr.HeadSHA,
+				CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+			)
+			if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
+			be.step()
+			if fr := parseFlakeRerun(be.babysit().flakeRerun); sameSHA(fr.SHA, pr.HeadSHA) {
+				be.rerunFails()
+			}
+			if b := be.babysit(); b.Round != 1 || b.JobID == 0 || b.State != BabysitWorking {
+				t.Fatalf("expected PR failing recovered e2e job to dispatch on commitC, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+			}
+		})
+	}
+}
+
+// Regression test for audit 6822.1: releasing a base-red hold or RoundBase
+// park because the failing job passed on a still-pending fixing base tip must
+// merge the base fix into a behind PR rather than running on the stale head.
+func TestBaseRedReleaseOnPendingTipMergesTheFix(t *testing.T) {
+	t.Run("waitForBaseRed", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+		seedBaseChecks(t, be, pr, "47c9cb3", "ci / e2e shard 2 (push)")
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if err := be.s.setBabysit(be.ctx, be.babysit(), map[string]any{"streaks": `{"ci / e2e shard 2 (pull_request)":2}`}); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		be.step()
+		if b := be.babysit(); b.State != BabysitWatching || !strings.HasPrefix(b.Wait, baseRedWaitPrefix) {
+			t.Fatalf("expected initial base-red hold, got state=%q wait=%q", b.State, b.Wait)
+		}
+
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'fixpending1', before_sha = '47c9cb3', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.setChecks("fixpending1",
+			CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckSuccess},
+			CommitCheck{Name: "ci / backend (push)", State: CheckPending},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "fixpending1"); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		be.step()
+		b := be.babysit()
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected waitForBaseRed to sync fixing pending base tip, updates=%d state=%q round=%d job=%d wait=%q", be.sg.updated(), b.State, b.Round, b.JobID, b.Wait)
+		}
+		if b.Round != 0 || b.JobID != 0 || b.State != BabysitWatching || !strings.Contains(b.Wait, "after merging main into it") {
+			t.Fatalf("expected watching wait after merging main with 0 rounds, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+		}
+	})
+
+	t.Run("unparkBaseRed", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+		seedBaseChecks(t, be, pr, "47c9cb3", "ci / e2e shard 2 (push)")
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		b := be.babysit()
+		b.Rounds = []BabysitRound{{
+			N:            1,
+			SHA:          pr.HeadSHA,
+			Assessor:     true,
+			Checks:       []string{"ci / e2e shard 2 (pull_request)"},
+			Parked:       "3 assessor rounds and still more to fix",
+			ParkSHA:      pr.HeadSHA,
+			ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
+			Class:        RoundNothingPushed,
+			WorkClass:    RoundBase,
+			Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundBase}},
+		}}
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		raw, err := json.Marshal(b.Rounds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "rounds": string(raw), "streaks": `{"ci / e2e shard 2 (pull_request)":2}`}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setNeedsPerson(be.ctx, b, pr, parkWait+"what should happen?", "", "")
+
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'fixpending2', before_sha = '47c9cb3', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.setChecks("fixpending2",
+			CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckSuccess},
+			CommitCheck{Name: "ci / backend (push)", State: CheckPending},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, "fixpending2"); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		be.step()
+		b = be.babysit()
+		if be.sg.updated() != 1 {
+			t.Fatalf("expected unparkBaseRed to sync fixing pending base tip, updates=%d state=%q round=%d job=%d wait=%q", be.sg.updated(), b.State, b.Round, b.JobID, b.Wait)
+		}
+		if b.Round != 1 || b.JobID != 0 || b.State != BabysitWatching || !strings.Contains(b.Wait, "after merging main into it") {
+			t.Fatalf("expected watching wait after merging main with 0 new rounds, got state=%q round=%d job=%d wait=%q", b.State, b.Round, b.JobID, b.Wait)
+		}
+	})
+}
+
+// Regression test for audit 6822.2: unparkBaseRed must never write a PR's own
+// failed jobs into branch-wide base_red memory when the current and previous
+// base tips have not reported those jobs failing.
+func TestUnparkBaseRedDoesNotSeedBaseMemory(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	prA := openPRWithBase(be, "main")
+	be.start(prA)
+	be.sg.setChecks(prA.HeadSHA,
+		CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/1"},
+	)
+	if err := be.s.refreshHead(be.ctx, be.f, prA.Repo, prA.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	bA := be.babysit()
+	bA.Rounds = []BabysitRound{{
+		N:            1,
+		SHA:          prA.HeadSHA,
+		Assessor:     true,
+		Checks:       []string{"ci / e2e shard 2 (pull_request)"},
+		Parked:       "3 assessor rounds and still more to fix",
+		ParkSHA:      prA.HeadSHA,
+		ParkedChecks: []string{"ci / e2e shard 2 (pull_request)"},
+		Question:     "main is broken on e2e shard 2; should this PR wait?",
+		Because:      "only a person can decide",
+		Class:        RoundNothingPushed,
+		WorkClass:    RoundBase,
+		Ledger:       []LedgerEntry{{ID: "ci / e2e shard 2 (pull_request)", Kind: "check", Class: RoundBase}},
+	}}
+	bA.Round = 1
+	bA.RoundSHA = prA.HeadSHA
+	raw, err := json.Marshal(bA.Rounds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.setBabysit(be.ctx, bA, map[string]any{"round": 1, "round_sha": prA.HeadSHA, "rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.setNeedsPerson(be.ctx, bA, prA, parkWait+"what should happen?", "", "")
+
+	// No base_red memory, and main has two unsettled pushes with no failures.
+	now := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO branch_activity(forge_id, repo, branch, head_sha, before_sha, pushed_at) VALUES (?, ?, 'main', 'tipC', 'tipB', ?)
+		ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha, before_sha = excluded.before_sha`, prA.ForgeID, prA.Repo, now); err != nil {
+		t.Fatal(err)
+	}
+
+	be.step()
+	if mem := be.s.loadBaseBranchRed(be.ctx, prA.ForgeID, prA.Repo, "main"); len(mem.Jobs) != 0 {
+		t.Fatalf("unparkBaseRed must not write PR failures into branch-wide base_red memory, got %+v", mem)
+	}
+	if b := be.babysit(); b.State != BabysitNeedsPerson {
+		t.Fatalf("expected PR A to stay parked until base CI reports, got state=%q wait=%q", b.State, b.Wait)
+	}
+
+	// Another PR failing e2e on its own must NOT be falsely held as base-red.
+	pB := bsPR
+	pB.Number = 8
+	pB.HeadRef = "feat-b"
+	pB.HeadSHA = "8888888888888888888888888888888888888888"
+	pB.BaseRef = "main"
+	be.pullHook("opened", pB)
+	be.s.Wait()
+	be.drain()
+	prB := be.pr(8)
+	be.start(prB)
+	be.sg.setChecks(prB.HeadSHA,
+		CommitCheck{Name: "ci / e2e shard 2 (pull_request)", State: CheckFailed, URL: "https://ci.example.com/run/2"},
+	)
+	if err := be.s.refreshHead(be.ctx, be.f, prB.Repo, prB.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.step()
+	bB, err := be.s.activeBabysit(be.ctx, be.s.db.R, prB.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(bB.Wait, baseRedWaitPrefix) {
+		t.Fatalf("PR B must not be falsely held as base-red from PR A's park, got state=%q wait=%q", bB.State, bB.Wait)
+	}
+}
+
+// Regression test for audit 6822.3: syncBaseBranchRedTx only stores base_red
+// rows for branches targeted by open/draft PRs, never ordinary PR head
+// branches, and branch deletion clears any stored base_red row.
+func TestBaseRedMemoryKeptOnlyForBaseBranches(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := openPRWithBase(be, "main")
+
+	now := be.clockNow().UnixMilli()
+	// Track both a PR head branch (not targeted by any PR) and main (targeted by pr).
+	for _, b := range []struct{ branch, sha string }{
+		{pr.HeadRef, pr.HeadSHA},
+		{"main", "maintip99"},
+	} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO branch_activity(forge_id, repo, branch, head_sha, pushed_at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha`, pr.ForgeID, pr.Repo, b.branch, b.sha, now); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.setChecks(b.sha, CommitCheck{Name: "ci / e2e shard 2 (push)", State: CheckFailed})
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, b.sha); err != nil {
+			t.Fatal(err)
+		}
+	}
+	be.s.Wait()
+
+	if mem := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, pr.HeadRef); mem.Tip != "" || len(mem.Jobs) != 0 {
+		t.Fatalf("expected no base_red row for non-base PR branch %q, got %+v", pr.HeadRef, mem)
+	}
+	if mem := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, "main"); !sameSHA(mem.Tip, "maintip99") || len(mem.Jobs) != 1 {
+		t.Fatalf("expected base_red row for base branch main, got %+v", mem)
+	}
+
+	// Deleting a tracked base branch via push webhook removes its base_red row.
+	be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", deleted: true})
+	if mem := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, "main"); mem.Tip != "" || len(mem.Jobs) != 0 {
+		t.Fatalf("expected branch deletion to clear base_red row, got %+v", mem)
+	}
 }

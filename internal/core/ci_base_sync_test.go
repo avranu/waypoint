@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -745,5 +746,53 @@ func TestPreflightShip_SkipBaseSyncForPrePRReviewRounds(t *testing.T) {
 	}
 	if !info.SkipBaseSync {
 		t.Fatalf("expected ShipBaseSync.SkipBaseSync=true while review round is running")
+	}
+}
+
+func TestRecordRoundOutcomePreservesHeldTipOnErrOnBranch(t *testing.T) {
+	be, _, job := protHeldEnv(t)
+	tipSHA := "2222222222222222222222222222222222222222"
+	// Finish the round as pushMoved errOnBranch with a held_patch verified
+	// against the moved remote tip (pushed=false, commit=tipSHA).
+	be.sg.files[tipSHA+":.github/workflows/ci.yml"] = "v2\n"
+	raw, err := json.Marshal(map[string]any{
+		"rebased":    true,
+		"commit":     tipSHA,
+		"held_patch": "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1,2 @@\n v2\n+agent-fix\n",
+		"held_files": []string{".github/workflows/ci.yml"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowAns, _ := json.Marshal(map[string]any{
+		"decision": "allow", "weakens": false, "in_scope": true,
+		"claims_verified": true, "reason": "ok",
+	})
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = string(allowAns)
+	if err := be.s.write(be.ctx, SystemActor(), func(tx *tx) error { return tx.finishRunnerJob(be.ctx, job, "done", nil, raw, "") }); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.drain()
+
+	got := be.babysit()
+	if got == nil || len(got.Rounds) != 1 {
+		t.Fatalf("babysit = %+v", got)
+	}
+	r := &got.Rounds[0]
+	if r.Pushed {
+		t.Fatalf("expected r.Pushed=false on errOnBranch, got true")
+	}
+	if r.Held == nil || r.Held.Patch == "" {
+		t.Fatalf("expected r.Held recorded, got %+v", r.Held)
+	}
+	if r.PushSHA != tipSHA {
+		t.Fatalf("r.PushSHA = %q, want %q so verifyHeld and roundMatchesHead use tip", r.PushSHA, tipSHA)
+	}
+	if !roundMatchesHead(r, tipSHA) {
+		t.Fatalf("roundMatchesHead(r, tipSHA) = false, want true once pr.HeadSHA updates to tip")
+	}
+	if activeHeldRound(got, tipSHA) == nil {
+		t.Fatalf("activeHeldRound(got, tipSHA) = nil, want active held round matched on tip")
 	}
 }

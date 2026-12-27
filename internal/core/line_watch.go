@@ -622,7 +622,7 @@ func (s *Service) stalledLineTelling(ctx context.Context, prs []*PullRequest) (s
 // no owner of its own.
 func (s *Service) lineAskedAbout(ctx context.Context, pr *PullRequest) (bool, error) {
 	b, err := s.latestBabysit(ctx, s.db.R, pr.ID)
-	if err != nil || b == nil || b.State != BabysitNeedsPerson || !personsWait(b.Wait) {
+	if err != nil || b == nil || b.State != BabysitNeedsPerson || !personsWait(pr, b.Wait) {
 		return false, err
 	}
 	if strings.HasPrefix(b.Wait, parkWait) && !parkedOn(b, pr.HeadSHA) {

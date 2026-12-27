@@ -643,4 +643,142 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 			t.Fatalf("feat does not contain mainTip %s", mainTip)
 		}
 	})
+
+	t.Run("protected-only edit on pre-round merge records remote tip when concurrent push already merged target", func(t *testing.T) {
+		remote := newGitRepo(t)
+		gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+		defBranch := gitOut(t, remote, "symbolic-ref", "--short", "HEAD")
+		if err := os.MkdirAll(filepath.Join(remote, ".forgejo", "workflows"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "add ci v1")
+		gitOut(t, remote, "checkout", "-q", "-b", "feat")
+		if err := os.WriteFile(filepath.Join(remote, "feat.txt"), []byte("feat work\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "feat commit")
+		gitOut(t, remote, "checkout", "-q", defBranch)
+
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "main v2")
+		mainTip := gitOut(t, remote, "rev-parse", defBranch)
+
+		t.Setenv("MOVE_REMOTE", remote)
+		t.Setenv("MOVE_DEF", defBranch)
+		passTestEnv(t, "MOVE_REMOTE", "MOVE_DEF")
+		// Concurrent remote push merges defBranch (mainTip) into feat so remote
+		// tip diverges from the runner's pre-round merge while already
+		// containing targetParent (pushMoved hits errOnBranch).
+		fakeCLI(t, "claude", `#!/bin/sh
+cat > /dev/null
+printf 'v2\nagent-fix\n' > .forgejo/workflows/ci.yml
+R="$MOVE_REMOTE"
+(cd "$R" && git checkout -q feat && git -c user.name=other -c user.email=other@example.com merge -q -m "concurrent merge main into feat" "$MOVE_DEF" && git checkout -q "$MOVE_DEF")
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`)
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		o := p.execAgent(context.Background(), run, "agent", agentJob{
+			CLI: "claude", Prompt: "Fix workflow.", Repo: remote,
+			Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true,
+			ProtectPaths: []string{".forgejo/**"},
+			Push:         true, CommitMessage: "Fix workflow",
+		})
+		if o.State != "done" {
+			t.Fatalf("execAgent outcome = %+v\n%s", o, run.out.text())
+		}
+		remoteTip := gitOut(t, remote, "rev-parse", "feat")
+		res, _ := o.Result.(map[string]any)
+		if res["pushed"] == true {
+			t.Fatalf("expected pushed unset on errOnBranch, got %v", res)
+		}
+		if got, _ := res["commit"].(string); got != remoteTip {
+			t.Fatalf("result[commit] = %q, want remoteTip %q (result=%v)", got, remoteTip, res)
+		}
+		patch, _ := res["held_patch"].(string)
+		if patch == "" || !strings.Contains(patch, "+agent-fix") {
+			t.Fatalf("expected held_patch with +agent-fix, got %q", patch)
+		}
+		po := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			Repo: remote, Base: "feat", Branch: "feat", Target: defBranch,
+			MergeTarget: true, Push: true, Patch: patch, CommitMessage: "Apply held workflow fix",
+		})
+		if po.State != "done" {
+			t.Fatalf("execPatch after errOnBranch failed: %+v\npatch:\n%s", po, patch)
+		}
+		if got := gitOut(t, remote, "show", "feat:.forgejo/workflows/ci.yml"); got != "v2\nagent-fix" {
+			t.Fatalf("feat ci.yml = %q, want v2\\nagent-fix", got)
+		}
+		if gitOut(t, remote, "merge-base", mainTip, "feat") != mainTip {
+			t.Fatalf("feat does not contain mainTip %s", mainTip)
+		}
+	})
+
+	t.Run("timed-out round clears held_patch when pushMoved rejects held protected edit", func(t *testing.T) {
+		remote := newGitRepo(t)
+		gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+		defBranch := gitOut(t, remote, "symbolic-ref", "--short", "HEAD")
+		if err := os.MkdirAll(filepath.Join(remote, ".forgejo", "workflows"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "add ci v1")
+		gitOut(t, remote, "branch", "feat")
+
+		if err := os.WriteFile(filepath.Join(remote, ".forgejo", "workflows", "ci.yml"), []byte("v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "main v2")
+
+		t.Setenv("MOVE_REMOTE", remote)
+		t.Setenv("MOVE_DEF", defBranch)
+		passTestEnv(t, "MOVE_REMOTE", "MOVE_DEF")
+		// Agent commits a protected-file edit on top of the clean pre-round
+		// merge, a concurrent remote push merges defBranch and edits the same
+		// protected file differently so pushMoved fails git apply --check, and
+		// the agent then hangs until timeout triggers salvage -> deliver.
+		fakeCLI(t, "claude", `#!/bin/sh
+cat > /dev/null
+printf 'v2\nagent-fix\n' > .forgejo/workflows/ci.yml
+git add .forgejo/workflows/ci.yml
+git -c user.name=a -c user.email=a@example.com commit -q -m "agent edits ci"
+R="$MOVE_REMOTE"
+(cd "$R" && git checkout -q feat && git -c user.name=t -c user.email=t@t merge -q --no-edit "$MOVE_DEF" && printf 'conflict-on-remote\n' > .forgejo/workflows/ci.yml && git -c user.name=t -c user.email=t@t commit -qam "concurrent ci edit" && git checkout -q "$MOVE_DEF")
+sleep 60
+`)
+
+		p := newTestProc(t)
+		run := newRun(4 * time.Second)
+		o := p.execAgent(context.Background(), run, "agent", agentJob{
+			CLI: "claude", Prompt: "Fix workflow.", Repo: remote,
+			Base: "feat", Branch: "feat", Target: defBranch, MergeTarget: true,
+			ProtectPaths: []string{".forgejo/**"},
+			Push:         true, KeepOnTimeout: true, CommitMessage: "Fix workflow",
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "timed out") {
+			t.Fatalf("execAgent outcome = %+v\n%s", o, run.out.text())
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["timed_out"] != true {
+			t.Fatalf("expected timed_out=true, got %v", res)
+		}
+		for _, k := range []string{"held_patch", "held_files", "held_all", "held_merge", "commit", "pre_round_merged"} {
+			if _, ok := res[k]; ok {
+				t.Errorf("failed salvage push left %q in result: %v", k, res[k])
+			}
+		}
+	})
 }
