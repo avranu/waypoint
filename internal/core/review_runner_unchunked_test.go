@@ -62,7 +62,13 @@ func drainNoFatal(ctx context.Context, s *Service) ([]*BotRun, error) {
 			break
 		}
 		s.carryOut(ctx, r)
-		got, _ := s.botRun(ctx, r.ID)
+		got, err := s.botRun(ctx, r.ID)
+		if err != nil {
+			return nil, fmt.Errorf("botRun(%d): %w", r.ID, err)
+		}
+		if got == nil {
+			return nil, fmt.Errorf("botRun(%d): not found", r.ID)
+		}
 		done = append(done, got)
 	}
 	return done, nil
@@ -2059,5 +2065,277 @@ func TestReviewPRUnansweredHTTPSlotDoesNotCapDropTailFiles(t *testing.T) {
 	}
 	if reviews := ae.fg.reviewsOn(ae.f, "me/app", 105); len(reviews) != 0 {
 		t.Fatalf("posted degraded review despite 0 HTTP answers and runner 429 on tail files: %v", reviews)
+	}
+}
+
+// WP-2862 (audit #6896.1 + sibling partial-HTTP/early-break paths): answering
+// only a subset of Phase B HTTP chunks must NOT mark files past reviewMaxChunks
+// as capDropped and swallow a runner's 429 on those tail files.
+func TestReviewPRPartialHTTPDoesNotCapDropTailFiles(t *testing.T) {
+	ae, _ := runnerChainEnv(t) // pre-FeatureReviewDiff runner (ae.box)
+	list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	if rule == nil {
+		t.Fatal("no review rule")
+	}
+
+	// 18 files of 33 KB each:
+	// - chunkDiff plans files 0..15 (16 chunks) and drops files 16..17.
+	// - pre-FeatureReviewDiff planRunnerReview packs 4 files per chunk:
+	//   chunks 0..3 cover 0..15, chunk 4 covers 16..17.
+	diff, headFiles := makeMultiFileDiff(18, 33_000)
+	if chs, dr := chunkDiff(splitDiff(diff)); len(chs) != reviewMaxChunks || len(dr) != 2 {
+		t.Fatalf("precondition failed: chunkDiff = %d chunks, %d dropped (want %d, 2)", len(chs), len(dr), reviewMaxChunks)
+	}
+	ae.fg.mu.Lock()
+	for k, v := range headFiles {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{
+		"part1111111": diff,
+		"part2222222": diff,
+		"part3333333": diff,
+		"part4444444": diff,
+		"part5555555": diff,
+	}
+
+	origLLM := ae.s.LLM
+	t.Cleanup(func() { ae.s.LLM = origLLM })
+
+	// Subcase 1 (6896.1 exact repro): pre-FeatureReviewDiff runner covers
+	// chunks 0..3 (0..15) and fails chunk 4 (16..17) with 429; HTTP answers
+	// chunk 0 and fails chunks 1..15 with 429. Neither slot completed its plan,
+	// so the run must defer/retry instead of finishing done with capDropped tail.
+	r1 := rule.Rule
+	r1.Actions[0].Models = []ChainModel{{ProviderID: ae.providerID(), Model: museModel}}
+	r1.Actions[0].Extra = map[string]any{
+		"second_models": []any{map[string]any{"cli": "claude", "model": "sonnet"}},
+	}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r1}); err != nil {
+		t.Fatal(err)
+	}
+	var sub1Calls int
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			sub1Calls++
+			if sub1Calls == 1 {
+				return `{"findings":[]}`, true
+			}
+			return "!429", true
+		},
+	}
+	runWithPoller := func(boxes []*Runner, handle func(in AgentJob) (string, map[string]any, string), pr ForgePR) []*BotRun {
+		stop := make(chan struct{})
+		pollerDone := make(chan struct{})
+		go func() {
+			defer close(pollerDone)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for _, box := range boxes {
+					w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, box)
+					if err != nil {
+						t.Errorf("poll runner: %v", err)
+						return
+					}
+					if w != nil && w.Job != nil {
+						var in AgentJob
+						if err := json.Unmarshal(w.Job.Input, &in); err != nil {
+							t.Errorf("unmarshal agent job: %v", err)
+							return
+						}
+						state, res, errText := handle(in)
+						if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, state, res, errText); err != nil {
+							t.Errorf("finish runner job: %v", err)
+							return
+						}
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		ae.pullHook("opened", pr)
+		runs := ae.drain()
+		close(stop)
+		<-pollerDone
+		return runs
+	}
+
+	runs1 := runWithPoller([]*Runner{ae.box}, func(in AgentJob) (string, map[string]any, string) {
+		if strings.Contains(in.Prompt, "pkg/mod16/handler.go") || strings.Contains(in.Prompt, "pkg/mod17/handler.go") {
+			return "failed", nil, "429 rate limit"
+		}
+		return "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""
+	}, ForgePR{Number: 106, Title: "Partial HTTP 429 must not cap-drop tail runner 429", Author: "robin", HeadRef: "part-1", HeadSHA: "part1111111", State: "open", HeadRepo: "me/app"})
+	if len(runs1) != 1 || runs1[0].Status == "done" {
+		t.Fatalf("subcase 1 runs = %+v, want deferred/retry (not done)", runs1)
+	}
+	if reviews := ae.fg.reviewsOn(ae.f, "me/app", 106); len(reviews) != 0 {
+		t.Fatalf("subcase 1 posted degraded review: %v", reviews)
+	}
+	var carry1 int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM reviewed_heads WHERE head_sha = 'part1111111'`).Scan(&carry1); err != nil {
+		t.Fatal(err)
+	}
+	if carry1 != 0 {
+		t.Fatalf("subcase 1 reviewed_heads = %d, want 0", carry1)
+	}
+
+	// Subcase 2 (trailing runner after partial HTTP): single slot [HTTP, claude]
+	// where HTTP answers chunk 0, fails chunk 1 with 429, trailing runner covers
+	// 1..15 and fails 16..17 with 429. Neither HTTP nor runner completed cleanly
+	// -> must defer/retry rather than marking 16..17 capDropped.
+	r3 := rule.Rule
+	r3.Actions[0].Models = []ChainModel{
+		{ProviderID: ae.providerID(), Model: museModel},
+		{CLI: "claude", Model: "sonnet"},
+	}
+	r3.Actions[0].Extra = nil
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r3}); err != nil {
+		t.Fatal(err)
+	}
+	var sub3Calls int
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			sub3Calls++
+			if sub3Calls == 1 {
+				return `{"findings":[]}`, true
+			}
+			return "!429", true
+		},
+	}
+	runs3 := runWithPoller([]*Runner{ae.box}, func(in AgentJob) (string, map[string]any, string) {
+		if strings.Contains(in.Prompt, "pkg/mod16/handler.go") || strings.Contains(in.Prompt, "pkg/mod17/handler.go") {
+			return "failed", nil, "429 rate limit"
+		}
+		return "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""
+	}, ForgePR{Number: 108, Title: "Partial HTTP + failed trailing runner tail must defer", Author: "robin", HeadRef: "part-3", HeadSHA: "part3333333", State: "open", HeadRepo: "me/app"})
+	if len(runs3) != 1 || runs3[0].Status == "done" {
+		t.Fatalf("subcase 2 runs = %+v, want deferred/retry (not done)", runs3)
+	}
+
+	// Subcase 3 (early-break multi-chunk runner + partial HTTP bad_output):
+	// pre-FeatureReviewDiff runner covers chunk 0 (0..3), fails chunk 1 (4..7)
+	// with 429 and breaks early before chunks 2..4 (8..17); HTTP covers 0..7 and
+	// fails 8..15 with bad_output. The runner's 429 abort must still propagate
+	// to skipped tail files 16..17 -> defer/retry.
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r1}); err != nil {
+		t.Fatal(err)
+	}
+	var sub4Calls int
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			sub4Calls++
+			if sub4Calls <= 8 {
+				return `{"findings":[]}`, true
+			}
+			return `not json`, true
+		},
+	}
+	runs4 := runWithPoller([]*Runner{ae.box}, func(in AgentJob) (string, map[string]any, string) {
+		if strings.Contains(in.Prompt, "pkg/mod00/handler.go") {
+			return "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""
+		}
+		return "failed", nil, "429 rate limit"
+	}, ForgePR{Number: 109, Title: "Early-break runner 429 propagates to skipped tail files", Author: "robin", HeadRef: "part-4", HeadSHA: "part4444444", State: "open", HeadRepo: "me/app"})
+	if len(runs4) != 1 || runs4[0].Status == "done" {
+		t.Fatalf("subcase 3 runs = %+v, want deferred/retry (not done)", runs4)
+	}
+
+	// Subcase 4 (positive hybrid completion): single slot [pre-FeatureReviewDiff
+	// runner, HTTP] where runner covers 0..11 and fails 12..15 with 429, then
+	// HTTP fallback cleanly covers remaining chunks 12..15 with zero HTTP
+	// failures. That slot completed its HTTP-capped fallback cleanly, so tail
+	// files 16..17 ARE cap-dropped and the review finishes done + carries.
+	r5 := rule.Rule
+	r5.Actions[0].Models = []ChainModel{
+		{CLI: "claude", Model: "sonnet"},
+		{ProviderID: ae.providerID(), Model: museModel},
+	}
+	r5.Actions[0].Extra = nil
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r5}); err != nil {
+		t.Fatal(err)
+	}
+	var sub5Calls int
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			sub5Calls++
+			return `{"findings":[]}`, true
+		},
+	}
+	runs5 := runWithPoller([]*Runner{ae.box}, func(in AgentJob) (string, map[string]any, string) {
+		if strings.Contains(in.Prompt, "pkg/mod12/handler.go") || strings.Contains(in.Prompt, "pkg/mod16/handler.go") {
+			return "failed", nil, "429 rate limit"
+		}
+		return "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""
+	}, ForgePR{Number: 110, Title: "Hybrid runner+HTTP fallback completes cleanly", Author: "robin", HeadRef: "part-5", HeadSHA: "part5555555", State: "open", HeadRepo: "me/app"})
+	if len(runs5) != 1 || runs5[0].Status != "done" {
+		t.Fatalf("subcase 4 runs = %+v, want done", runs5)
+	}
+	if sub5Calls != 4 {
+		t.Fatalf("subcase 4 HTTP calls = %d, want 4 (only uncovered chunks 12..15)", sub5Calls)
+	}
+	if dropped, diffCut := botRunCoverage(t, ae.s, runs5[0].ID); dropped != 2 || diffCut {
+		t.Fatalf("subcase 4 coverage = dropped:%d cut:%v, want 2 and false", dropped, diffCut)
+	}
+	var carry5 int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM reviewed_heads WHERE head_sha = 'part5555555'`).Scan(&carry5); err != nil {
+		t.Fatal(err)
+	}
+	if carry5 != 1 {
+		t.Fatalf("subcase 4 reviewed_heads = %d, want 1", carry5)
+	}
+
+	// Subcase 5 (6896.1 FeatureReviewDiff + HTTP bad_output): FeatureReviewDiff
+	// runner fails all 18 files with 429; HTTP answers chunk 0 and fails chunks
+	// 1..15 with invalid JSON (not providersDown). Tail files 16..17 still have
+	// the runner's 429 and HTTP never completed its plan -> must defer/retry.
+	if err := ae.s.DeleteRunner(ae.ctx, ae.admin, ae.box.ID); err != nil {
+		t.Fatal(err)
+	}
+	rdBox, err := ae.s.RegisterRunner(ae.ctx, ae.admin, RunnerRegistration{
+		Name:     "claude-reviewdiff-part",
+		CLIs:     []RunnerCLI{{Name: "claude"}},
+		Features: []string{FeatureConfine, FeatureReviewDiff},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r1}); err != nil {
+		t.Fatal(err)
+	}
+	var sub2Calls int
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			sub2Calls++
+			if sub2Calls == 1 {
+				return `{"findings":[]}`, true
+			}
+			return `not json`, true
+		},
+	}
+	runs2 := runWithPoller([]*Runner{rdBox}, func(in AgentJob) (string, map[string]any, string) {
+		return "failed", nil, "429 rate limit"
+	}, ForgePR{Number: 107, Title: "Partial HTTP bad_output must not cap-drop FeatureReviewDiff runner 429", Author: "robin", HeadRef: "part-2", HeadSHA: "part2222222", State: "open", HeadRepo: "me/app"})
+	if len(runs2) != 1 || runs2[0].Status == "done" {
+		t.Fatalf("subcase 5 runs = %+v, want deferred/retry (not done)", runs2)
 	}
 }

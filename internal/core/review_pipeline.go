@@ -620,3 +620,210 @@ func uncoveredFiles(files []fileDiff, done []bool) []fileDiff {
 	}
 	return out
 }
+
+// reviewCoverage tracks per-file and per-slot review coverage, completed
+// deterministic size-cap drops, and failure answers across Phase A (runner)
+// and Phase B (HTTP/fallback) of reviewPR (WP-2862).
+//
+// Core invariant: capDropped[i] is set ONLY when a reviewer plan completes
+// cleanly (all planned files succeeded with zero failed chunks) and
+// deterministically omitted file i via its input size cap. Partial or
+// unanswered plans never mark tail files capDropped, so another slot's failure
+// on those files is never swallowed.
+type reviewCoverage struct {
+	files            []fileDiff
+	covered          []bool
+	uncut            []bool
+	slotCovered      [][]bool
+	slotUncut        [][]bool
+	httpCovered      []bool
+	slotHTTPAnswered []bool
+	slotHTTPFailed   []bool
+	capDropped       []bool
+	failAnswers      [][]reviewerAnswer
+	answered         int
+}
+
+func newReviewCoverage(files []fileDiff, numSlots int) *reviewCoverage {
+	n := len(files)
+	c := &reviewCoverage{
+		files:            files,
+		covered:          make([]bool, n),
+		uncut:            make([]bool, n),
+		slotCovered:      make([][]bool, numSlots),
+		slotUncut:        make([][]bool, numSlots),
+		httpCovered:      make([]bool, n),
+		slotHTTPAnswered: make([]bool, numSlots),
+		slotHTTPFailed:   make([]bool, numSlots),
+		capDropped:       make([]bool, n),
+		failAnswers:      make([][]reviewerAnswer, n),
+	}
+	for i := range numSlots {
+		c.slotCovered[i] = make([]bool, n)
+		c.slotUncut[i] = make([]bool, n)
+	}
+	return c
+}
+
+func allCoveredBy(done []bool, fs []fileDiff) bool {
+	for _, fd := range fs {
+		if fd.index < 0 || fd.index >= len(done) || !done[fd.index] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *reviewCoverage) markCovered(slot int, ch reviewChunk, isHTTP bool) {
+	c.answered++
+	if isHTTP && slot >= 0 && slot < len(c.slotHTTPAnswered) {
+		c.slotHTTPAnswered[slot] = true
+	}
+	for _, fd := range ch.files {
+		if fd.index < 0 || fd.index >= len(c.files) {
+			continue
+		}
+		c.covered[fd.index] = true
+		if slot >= 0 && slot < len(c.slotCovered) {
+			c.slotCovered[slot][fd.index] = true
+		}
+		if !fd.diffCut {
+			c.uncut[fd.index] = true
+			if slot >= 0 && slot < len(c.slotUncut) {
+				c.slotUncut[slot][fd.index] = true
+			}
+		}
+		if isHTTP {
+			c.httpCovered[fd.index] = true
+		}
+	}
+}
+
+func (c *reviewCoverage) markSlotHTTPFailed(slot int) {
+	if slot >= 0 && slot < len(c.slotHTTPFailed) {
+		c.slotHTTPFailed[slot] = true
+	}
+}
+
+func (c *reviewCoverage) allCovered(fs []fileDiff) bool {
+	return allCoveredBy(c.covered, fs)
+}
+
+func (c *reviewCoverage) slotAllCovered(slot int, fs []fileDiff) bool {
+	if slot < 0 || slot >= len(c.slotCovered) {
+		return false
+	}
+	return allCoveredBy(c.slotCovered[slot], fs)
+}
+
+func (c *reviewCoverage) allResolved(fs []fileDiff) bool {
+	for _, fd := range fs {
+		if fd.index < 0 || fd.index >= len(c.covered) || (!c.covered[fd.index] && !c.capDropped[fd.index]) {
+			return false
+		}
+	}
+	return true
+}
+
+// completeRunnerPlan records deterministic size-cap drops for target files
+// omitted from a runner plan that completed cleanly (zero failed chunks).
+func (c *reviewCoverage) completeRunnerPlan(target []fileDiff, planned []bool) {
+	for _, fd := range target {
+		if fd.index >= 0 && fd.index < len(c.capDropped) && (fd.index >= len(planned) || !planned[fd.index]) {
+			c.capDropped[fd.index] = true
+		}
+	}
+}
+
+// completeHTTPPlan records deterministic chunkDiff size-cap drops ONLY when
+// Phase B's HTTP chunk plan actually completed cleanly: either HTTP answers
+// covered every file in httpPlanned, or at least one slot that answered via
+// HTTP in Phase B suffered no unresolved HTTP chunk failure and covered every
+// file in httpPlanned (e.g. a hybrid [runner, HTTP] slot whose Phase A runner
+// covered earlier chunks and whose Phase B HTTP fallback cleanly covered the
+// rest).
+func (c *reviewCoverage) completeHTTPPlan(httpPlanned []fileDiff, inHTTPChunks []bool) {
+	if len(httpPlanned) == 0 {
+		return
+	}
+	completed := allCoveredBy(c.httpCovered, httpPlanned)
+	if !completed {
+		for slot := range c.slotCovered {
+			if c.slotHTTPAnswered[slot] && !c.slotHTTPFailed[slot] && allCoveredBy(c.slotCovered[slot], httpPlanned) {
+				completed = true
+				break
+			}
+		}
+	}
+	if !completed {
+		return
+	}
+	for _, fd := range c.files {
+		if fd.index >= 0 && fd.index < len(c.capDropped) && (fd.index >= len(inHTTPChunks) || !inHTTPChunks[fd.index]) {
+			c.capDropped[fd.index] = true
+		}
+	}
+}
+
+func (c *reviewCoverage) recordFileFail(fs []fileDiff, ans ...reviewerAnswer) {
+	for _, fd := range fs {
+		if fd.index >= 0 && fd.index < len(c.failAnswers) && !c.covered[fd.index] {
+			c.failAnswers[fd.index] = append(c.failAnswers[fd.index], ans...)
+		}
+	}
+}
+
+func (c *reviewCoverage) chunkFailureAnswers(ch reviewChunk, chunkAns []reviewerAnswer) []reviewerAnswer {
+	combined := slices.Clone(chunkAns)
+	for _, fd := range ch.files {
+		if fd.index >= 0 && fd.index < len(c.failAnswers) && !c.covered[fd.index] && !c.capDropped[fd.index] && len(c.failAnswers[fd.index]) > 0 {
+			combined = append(combined, c.failAnswers[fd.index]...)
+		}
+	}
+	return combined
+}
+
+// finalize computes the final coverage outcome after Phase A and Phase B:
+//   - Uncovered, non-capDropped files with recorded failures check quotaWait
+//     first (across all such files) and then providersDown; non-outage failures
+//     increment failedFiles (preventing reviewed_heads carry-over).
+//   - Zero total answers returns errAllModelsFailed.
+func (c *reviewCoverage) finalize() (dropped []string, cut bool, failedFiles int, err error) {
+	hasDown := false
+	noBar := false
+	for i := range c.files {
+		if c.covered[i] || c.capDropped[i] {
+			continue
+		}
+		ans := c.failAnswers[i]
+		if len(ans) == 0 {
+			continue
+		}
+		if w := quotaWait(ans); w != nil {
+			return nil, false, 0, w
+		}
+		if providersDown(ans) {
+			hasDown = true
+			noBar = noBar || anyNoBar(ans)
+			continue
+		}
+		failedFiles++
+	}
+	if hasDown {
+		return nil, false, 0, &errProvidersDown{noBar: noBar}
+	}
+	if c.answered == 0 {
+		return nil, false, 0, errAllModelsFailed
+	}
+	for i, fd := range c.files {
+		if !c.covered[i] {
+			dropped = append(dropped, fd.path)
+		} else if !c.uncut[i] {
+			cut = true
+		}
+	}
+	if len(dropped) == 0 {
+		failedFiles = 0
+	}
+	return dropped, cut, failedFiles, nil
+}
