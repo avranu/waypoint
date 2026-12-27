@@ -4336,7 +4336,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 	if verb == "" || !gitVerbMutates(verb, args[subIdx:]) {
 		return nil
 	}
-	if !(hasGitDir && hasWorkTree) {
+	if !hasGitDir || !hasWorkTree {
 		dirs = append(dirs, workDir)
 		if g.lost || g.dirUncertain {
 			dirs = append(dirs, g.visitedDirs...)
