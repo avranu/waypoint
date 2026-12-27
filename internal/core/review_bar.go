@@ -8,7 +8,7 @@ import (
 // reviewFloorBar is the minimum of every code-review request that has no
 // higher one (WP-1440). It is a model name the gateway rates, not a route
 // (see the trustedAuditBar comment about routes getting a 400).
-const reviewFloorBar = "deepseek-v4.1-flash"
+const reviewFloorBar = ReviewFloorBar
 
 // trustedAuditBar is the weakest model a high-stakes change's audit accepts:
 // Grok 4.7 (WP-1752), by the upstream id of Cursor's cursor/grok-4.7-medium,
@@ -27,9 +27,6 @@ const trustedAuditBar = "grok-4.7-medium"
 // out for the few at Sonnet's level. Not "haiku", for the same reason as
 // trustedAuditBar: that is one of the gateway's routes.
 const elevatedAuditBar = "claude haiku"
-
-// ReviewFloorBar is the exported alias of reviewFloorBar for cmd/wp helpers.
-const ReviewFloorBar = reviewFloorBar
 
 // ElevatedAuditBar is the exported alias of elevatedAuditBar for cmd/wp helpers.
 const ElevatedAuditBar = elevatedAuditBar

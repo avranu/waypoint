@@ -47,7 +47,14 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 	case "cursor":
 		return cursorDriver(in, prompt, work)
 	case "antigravity":
-		return antigravityDriver(in, prompt, work)
+		d, err := antigravityDriver(in, prompt, work)
+		if err != nil {
+			return nil, err
+		}
+		if p.agyDisableSlashFor(in) {
+			d.args = append(d.args, "--disable-slash-commands")
+		}
+		return d, nil
 	}
 	return nil, fmt.Errorf("unknown CLI %q", in.CLI)
 }
@@ -1943,6 +1950,17 @@ var agyReadGuard = func() error {
 	return nil
 }
 
+// agyDisableSlashFor reports whether the runner's detected agy CLI supports
+// --disable-slash-commands and this job is a non-plan edit job (in plan mode,
+// --disable-slash-commands disables --mode plan in agy).
+func (p *runnerProc) agyDisableSlashFor(in agentJob) bool {
+	if p == nil || in.perm() == "read" {
+		return false
+	}
+	c := p.cliInfo("antigravity")
+	return c != nil && c.disableSlash
+}
+
 // antigravityDriver runs agy in print mode. The prompt goes in on stdin, as
 // one stream-json user message, not as --print's argument: a process's
 // arguments are readable by every user of the machine, and a job's prompt
@@ -1958,6 +1976,12 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	}
 	if in.Effort != "" {
 		args = append(args, "--effort", in.Effort)
+	}
+	if in.perm() == "read" && in.ResumeSession != "" {
+		if !validResumeSessionID(in.ResumeSession) {
+			return nil, fmt.Errorf("invalid resume session id %q", in.ResumeSession)
+		}
+		args = append(args, "--resume", in.ResumeSession)
 	}
 	if in.JSONSchema != "" {
 		f := in.SchemaFile
@@ -1988,6 +2012,9 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 
 	var res *antigravityResult
 	d := &cliDriver{args: args, stdin: string(msg) + "\n", isStream: true, calls: &callClock{}, env: env}
+	if in.perm() == "read" && in.ResumeSession != "" {
+		d.sessionID = in.ResumeSession
+	}
 	feed := callFeed{clock: d.calls}
 	d.line = func(line []byte, out *logSink) {
 		var ev antigravityStreamEvent
@@ -1995,7 +2022,9 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			fmt.Fprintf(out, "%s\n", line)
 			return
 		}
-		if ev.ConversationID != "" {
+		// Only take top-level conversation_id from init/empty events so
+		// subagent step_updates can never overwrite the root session ID.
+		if ev.ConversationID != "" && (ev.Event == "init" || ev.Event == "") {
 			d.sessionID = ev.ConversationID
 		}
 		switch ev.Event {
@@ -2004,7 +2033,11 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			if u == nil {
 				return
 			}
-			if u.ConversationID != "" {
+			// Only fall back to step_update.ConversationID when no top-level
+			// or init conversation ID has been seen yet: subagent step_updates
+			// carry the subagent's ConversationID and must never overwrite the
+			// root session ID retained for warm audit --resume.
+			if u.ConversationID != "" && d.sessionID == "" {
 				d.sessionID = u.ConversationID
 			}
 			if u.TextDelta != "" {

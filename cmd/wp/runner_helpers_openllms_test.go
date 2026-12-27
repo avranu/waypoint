@@ -472,3 +472,54 @@ func TestHelperCombineNoToolsPassesOpencodeDenyAllOnOpenLLMs(t *testing.T) {
 		t.Fatalf("OPENCODE_PERMISSION = %q, want \"*\":\"deny\" for NoTools OpenLLMs helper", string(gotPerm))
 	}
 }
+
+// TestNewHelpersStartupClaudeFallbackRewritesModelFromOpenLLMs proves that when
+// an OpenLLMs-primary helper falls back to Claude at startup (e.g. opencode
+// binary absent or OpenLLMs unavailable), newHelpers rewrites e.h.CLI to
+// "claude" AND e.h.Model to the Claude fallback model ("haiku"), never leaving
+// "openllms/review-verify" for `claude -p --model ...`.
+func TestNewHelpersStartupClaudeFallbackRewritesModelFromOpenLLMs(t *testing.T) {
+	// Put only a fake claude binary on PATH (no opencode).
+	binDir := t.TempDir()
+	claudeBin := filepath.Join(binDir, "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	t.Setenv("OPENLLMS_BASE_URL", "")
+	t.Setenv("OPENLLMS_API_KEY", "")
+
+	p := newTestProc(t)
+	h := &auditHelpers{
+		CLI:           "opencode",
+		Model:         "openllms/review-verify",
+		FallbackCLI:   "claude",
+		FallbackModel: "haiku",
+		Weakest:       core.ReviewFloorBar,
+	}
+	e := p.newHelpers(newRun(time.Minute), h, t.TempDir())
+	if e.skip != "" {
+		t.Fatalf("newHelpers skipped unexpectedly: %q", e.skip)
+	}
+	if e.h.CLI != "claude" || e.h.Model != "haiku" {
+		t.Fatalf("startup Claude fallback helper = CLI=%q Model=%q, want claude/haiku", e.h.CLI, e.h.Model)
+	}
+	// Original caller struct must not be mutated.
+	if h.CLI != "opencode" || h.Model != "openllms/review-verify" {
+		t.Fatalf("caller auditHelpers was mutated: %+v", h)
+	}
+
+	// Tier-4 models (fable, mythos) are treated as Sonnet-tier (never downgraded),
+	// and non-Claude custom slugs map to FallbackModel instead of failing claude --model.
+	for _, m := range []string{"sonnet", "opus", "fable", "mythos", "claude-sonnet-5-6"} {
+		if !isSonnetTierHelperCall(m, panelLeadSchema) {
+			t.Errorf("isSonnetTierHelperCall(%q) = false, want true", m)
+		}
+	}
+	if got := e.claudeFallbackModelFor("deepseek-v4.1-flash"); got != "haiku" {
+		t.Errorf("claudeFallbackModelFor(non-claude) = %q, want haiku", got)
+	}
+	if got := e.claudeFallbackModelFor("opus[1m]"); got != "opus[1m]" {
+		t.Errorf("claudeFallbackModelFor(opus[1m]) = %q, want opus[1m]", got)
+	}
+}

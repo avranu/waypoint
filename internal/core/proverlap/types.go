@@ -232,6 +232,7 @@ type Record struct {
 	CreatedAt           time.Time          `json:"created_at"`
 	UpdatedAt           time.Time          `json:"updated_at"`
 	ResolvedAt          *time.Time         `json:"resolved_at,omitempty"`
+	ProdDiffHash        string             `json:"-"`
 }
 
 // IsActive reports whether a reconciliation job is currently queued or running.

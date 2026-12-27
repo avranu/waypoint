@@ -391,11 +391,16 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			continue
 		}
 		if cm.CLI != "" {
-			runSys := system
-			if tc := llmToolsOf(ctx); tc != nil && tc.runnerSystem != "" {
-				runSys = tc.runnerSystem
+			runSys, runPrompt := system, prompt
+			if tc := llmToolsOf(ctx); tc != nil {
+				if tc.runnerSystem != "" {
+					runSys = tc.runnerSystem
+				}
+				if tc.runnerPrompt != "" {
+					runPrompt = tc.runnerPrompt
+				}
 			}
-			used, a, err := s.runnerAttempt(ctx, cm, runSys, prompt, schema, out, perCall)
+			used, a, err := s.runnerAttempt(ctx, cm, runSys, runPrompt, schema, out, perCall)
 			a.chainFrom = i
 			attempts = append(attempts, a)
 			if err == nil {

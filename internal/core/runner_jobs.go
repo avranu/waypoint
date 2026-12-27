@@ -413,6 +413,23 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid = nil, "", "", ""
 			}
 		}
+		// OverlapPreflight is Waypoint's internal Stage-1 PR overlap preflight
+		// payload: validate every ref/SHA/path and require read-only permission
+		// (EnqueueRunnerJob additionally restricts it to SystemActor + prReconcileSource).
+		if in.OverlapPreflight != nil {
+			if in.Permission != AgentRead && !in.ReadOnly {
+				return n, "", nil, invalid("overlap_preflight requires a read-only job")
+			}
+			pf := in.OverlapPreflight
+			pf.ExpectedHeadA = strings.ToLower(strings.TrimSpace(pf.ExpectedHeadA))
+			pf.ExpectedHeadB = strings.ToLower(strings.TrimSpace(pf.ExpectedHeadB))
+			if !validBranch(pf.OtherBranch) || (pf.BaseRef != "" && !validGitRef(pf.BaseRef)) ||
+				len(pf.SharedFiles) != 1 || !relPath(pf.SharedFiles[0]) ||
+				!blobRE.MatchString(pf.ExpectedHeadA) || !blobRE.MatchString(pf.ExpectedHeadB) {
+				return n, "", nil, invalid("overlap_preflight has an invalid branch, SHA, or path")
+			}
+			n.overlapPreflight = true
+		}
 		// The escalation is Waypoint's to write too (EnqueueRunnerJob and
 		// escalateClaim do).
 		in.Complex, in.EscalatedFrom, in.EscalatedReason = "", "", ""
@@ -833,6 +850,9 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 	}
 	if needs.patch && (a.User == nil || a.User.ID != 0 || a.IsAgent() || a.Automation != nil || in.Source != babysitHeldSource) {
 		return nil, fmt.Errorf("only Waypoint queues a job that pushes a held patch: %w", ErrForbidden)
+	}
+	if needs.overlapPreflight && (a.User == nil || a.User.ID != 0 || a.IsAgent() || a.Automation != nil || in.Source != prReconcileSource) {
+		return nil, fmt.Errorf("only Waypoint queues a job with overlap preflight: %w", ErrForbidden)
 	}
 	needs.label = in.Label
 	if !slices.ContainsFunc(candidates, func(r *Runner) bool { return runnerCanTake(r, needs) }) {

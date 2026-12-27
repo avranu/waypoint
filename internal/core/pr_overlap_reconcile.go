@@ -60,7 +60,7 @@ func (s *Service) selectReconcileRunner(ctx context.Context, projectID int64, pr
 		{assessorCLI, assessorModel},                     // antigravity / gemini-4-neon-high
 		{assessorCLI, antigravitySonnetAuditModel.Model}, // antigravity / 3P sonnet fallback (WP-2514)
 		{"codex", ""},
-		{"opencode", opencode.OpenLLMsFree},
+		{"opencode", opencode.OpenLLMsReview},
 		{"cursor", ""},
 		{claudeCLI, "sonnet"},
 	}
@@ -489,19 +489,75 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 			KeepOnTimeout: false,
 			JSONSchema:    proverlap.DecisionSchemaJSON(),
 		}
+		if pick.cli == "opencode" && opencode.IsOpenLLMs(pick.model) {
+			aj.Model = opencode.OpenLLMsCode
+			aj.GatewayWeakest = reviewFloorBar
+			aj.GatewayPaid = "never"
+		}
 	} else {
 		// Stage 1: strictly read-only assessment so checkPreRoundConflict never
 		// forces a merge and deliver() never pushes unwanted commits.
+		// Only enable deterministic preflight when BOTH PRs touch ONLY that
+		// single shared production file (plus optional tests/noise/lockfiles),
+		// with pinned head SHAs and zero conflicts/relations, so cross-file
+		// architectural overlaps always reach the LLM.
+		var pf *OverlapPreflight
+		if len(row.ConflictFiles) == 0 && len(rctx.Signal.HunkConflicts) == 0 && len(row.Relations) == 0 &&
+			!slices.Contains(row.Reasons, proverlap.ReasonHunkConflict) &&
+			!slices.Contains(row.Reasons, proverlap.ReasonForgeConflict) &&
+			!slices.Contains(row.Reasons, proverlap.ReasonExplicitRelation) {
+			var nonNoise []string
+			for _, sf := range row.SharedFiles {
+				if !proverlap.IsNoisePath(sf) && !proverlap.IsTestFile(sf) && !proverlap.IsLockfile(sf) {
+					nonNoise = append(nonNoise, sf)
+				}
+			}
+			onlySharedProd := func(files []string, target string) bool {
+				if len(files) == 0 {
+					return false
+				}
+				sawTarget := false
+				for _, f := range files {
+					if proverlap.IsNoisePath(f) || proverlap.IsTestFile(f) || proverlap.IsLockfile(f) {
+						continue
+					}
+					if f != target {
+						return false
+					}
+					sawTarget = true
+				}
+				return sawTarget
+			}
+			// Require strictly one shared file total (no shared _test.go or
+			// shared config/lockfile) AND only that production file edited on
+			// both PRs, so shared test collisions always reach the LLM.
+			if len(row.SharedFiles) == 1 && len(nonNoise) == 1 && otherPR.HeadRef != "" && targetPR.HeadSHA != "" && otherPR.HeadSHA != "" &&
+				onlySharedProd(rctx.PRA.Files, nonNoise[0]) && onlySharedProd(rctx.PRB.Files, nonNoise[0]) {
+				pf = &OverlapPreflight{
+					BaseRef:       row.BaseRef,
+					OtherBranch:   otherPR.HeadRef,
+					ExpectedHeadA: targetPR.HeadSHA,
+					ExpectedHeadB: otherPR.HeadSHA,
+					SharedFiles:   nonNoise,
+				}
+			}
+		}
 		aj = AgentJob{
-			CLI:         pick.cli,
-			Model:       pick.model,
-			Prompt:      prompt,
-			Repo:        cloneURL,
-			Base:        targetPR.HeadRef,
-			ReadOnly:    true,
-			Permission:  AgentRead,
-			WorkTimeout: prReconcileWorkTimeout,
-			JSONSchema:  proverlap.DecisionSchemaJSON(),
+			CLI:              pick.cli,
+			Model:            pick.model,
+			Prompt:           prompt,
+			Repo:             cloneURL,
+			Base:             targetPR.HeadRef,
+			ReadOnly:         true,
+			Permission:       AgentRead,
+			WorkTimeout:      prReconcileWorkTimeout,
+			JSONSchema:       proverlap.DecisionSchemaJSON(),
+			OverlapPreflight: pf,
+		}
+		if pick.cli == "opencode" && opencode.IsOpenLLMs(pick.model) {
+			aj.Model = opencode.OpenLLMsReview
+			aj.GatewayWeakest = reviewFloorBar
+			aj.GatewayPaid = "never"
 		}
 	}
 	rawInput, err := json.Marshal(aj)
@@ -1417,6 +1473,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		Commits    []string        `json:"commits"`
 		HeldAll    bool            `json:"held_all"`
 		HeldPatch  string          `json:"held_patch"`
+		Preflight  bool            `json:"preflight"`
 	}
 	if resultRaw.Valid && resultRaw.String != "" {
 		_ = json.Unmarshal([]byte(resultRaw.String), &parsed)
@@ -2010,6 +2067,9 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 	case proverlap.ActionKeepSeparate:
 		var parentID, childID int64
 		outcomeNote := "kept pull requests separate"
+		if parsed.Preflight {
+			outcomeNote = "kept pull requests separate (deterministic preflight: clean 3-way merge of independent Go functions; no LLM call)"
+		}
 		if dec.ParentPRNumber > 0 && dec.ChildPRNumber > 0 {
 			if p := byNumber(dec.ParentPRNumber); p != nil {
 				parentID = p.ID
@@ -2526,12 +2586,16 @@ func (s *Service) finalizeReconciliationCAS(ctx context.Context, f *Forge, proje
 			URL: auditPR.URL, Actor: "pr overlap reconciliation",
 			Detail: fmt.Sprintf("reconciled %s and %s (%s): %s", overlapPRRef(prA, prA.ID), overlapPRRef(prB, prB.ID), dec.Action, excerpt(outcomeNote, 200)),
 		})
+		evData := map[string]any{
+			"overlap_id": snap.id, "low_pr_id": prA.ID, "high_pr_id": prB.ID,
+			"action": dec.Action, "status": status,
+		}
+		if strings.Contains(outcomeNote, "deterministic preflight:") {
+			evData["preflight"] = true
+		}
 		t.emit(&Event{
 			Kind: EvPRReconciled, ProjectID: projectID, New: status,
-			Data: map[string]any{
-				"overlap_id": snap.id, "low_pr_id": prA.ID, "high_pr_id": prB.ID,
-				"action": dec.Action, "status": status,
-			},
+			Data: evData,
 		})
 		return nil
 	})

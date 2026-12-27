@@ -131,7 +131,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 		if len(cands) > 0 {
 			s.log.InfoContext(ctx, "reply provider chain failed; failing over to local confined runner",
 				"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", cands[0].CLI, "model", cands[0].Model, "candidates", len(cands), "owner", ownerID)
-			fbUsed, fbAttempts, fbErr := s.runChain(withRunnerNoTools(aiContext(withRunnerFallback(ctx, ownerID), "reply")), cands, replySystem, p.String(), replySchema, &ans, 3*time.Minute)
+			fbUsed, fbAttempts, fbErr := s.runChain(withRunnerNoTools(withGatewayRouting(aiContext(withRunnerFallback(ctx, ownerID), "reply"), replyRouting(r.ID))), cands, replySystem, p.String(), replySchema, &ans, 3*time.Minute)
 			res.log = append(res.log, fbAttempts...)
 			if fbErr == nil {
 				used, err = fbUsed, nil

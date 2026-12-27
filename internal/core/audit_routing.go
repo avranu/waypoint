@@ -622,6 +622,13 @@ func (s *Service) warmLeasePoolAllowed(ctx context.Context, ownerID, projectID i
 			return false
 		}
 	}
+	if strings.EqualFold(m.CLI, assessorCLI) && ownerID != 0 {
+		if pool := quotaPoolForCLI(m.CLI, m.Model); pool != "" {
+			if hold, err := s.poolQuotaHoldFor(ctx, s.db.R, ownerID, projectID, pool); err == nil && hold != nil {
+				return false
+			}
+		}
+	}
 	return true
 }
 
@@ -834,6 +841,13 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 			if strings.EqualFold(m.CLI, claudeCLI) && rc.ownerID != 0 {
 				if hold, err := s.claudeQuotaHoldFor(ctx, s.db.R, rc.ownerID, rc.projectID); err == nil && hold != nil {
 					return false
+				}
+			}
+			if strings.EqualFold(m.CLI, assessorCLI) && rc.ownerID != 0 {
+				if pool := quotaPoolForCLI(m.CLI, m.Model); pool != "" {
+					if hold, err := s.poolQuotaHoldFor(ctx, s.db.R, rc.ownerID, rc.projectID, pool); err == nil && hold != nil {
+						return false
+					}
 				}
 			}
 		}

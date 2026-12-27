@@ -214,7 +214,8 @@ func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, 
 	}
 	if c.CLI == helperCLI && r != nil {
 		hasGW := slices.Contains(r.Features, FeatureGatewayHelpers) && s.hasGatewayHelpersQ(ctx, q)
-		claudeUnavailable := !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailableQ(ctx, q, ownerID) || s.auditSpentClaudeActive(ctx, ownerID, s.now())
+		now := s.now()
+		claudeUnavailable := !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailableQ(ctx, q, ownerID) || s.auditSpentClaudeActive(ctx, ownerID, now)
 		switch {
 		case hasGW:
 			if claudeUnavailable {
@@ -240,8 +241,40 @@ func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, 
 
 // applyAuditHelpersForRunnerQ rewrites the helpers block of a claimed JobAudit
 // input JSON for runner r when resolveAuditHelpersForRunnerQ switches helpers
-// onto the server gateway proxy or local OpenLLMs (WP-2538, WP-2742).
-func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, raw json.RawMessage) json.RawMessage {
+// onto the server gateway proxy or local OpenLLMs (WP-2538, WP-2742). It also
+// records primary-model family exclusions (preventing self-verification on
+// OpenLLMs helpers) and applies competence-gated cross-family alternation for
+// Claude-audited jobs while preserving bidirectional Claude failover and
+// keeping Sonnet-tier judgment checks on Claude when healthy.
+// primaryAuditRef returns the canonical model/family identifier for an audit's
+// primary reviewer so cross-family helper routing and OpenLLMs exclusions know
+// which family authored the primary audit (including 3P Claude on Antigravity
+// and targeted gateway/audit runs).
+func primaryAuditRef(in AgentJob) string {
+	if strings.EqualFold(in.CLI, GatewayCLI) {
+		if tf := strings.TrimSpace(in.GatewayTargetFamily); tf != "" {
+			return tf
+		}
+		return ""
+	}
+	if m := strings.TrimSpace(in.Model); m != "" {
+		return m
+	}
+	return strings.TrimSpace(in.CLI)
+}
+
+func primaryAuditIsClaude(in AgentJob) bool {
+	if strings.EqualFold(in.CLI, claudeCLI) {
+		return true
+	}
+	ref := primaryAuditRef(in)
+	if ref == "" {
+		return false
+	}
+	return modelFamilyOf(ref) == "claude" || gatewayExcludes(gatewayExcludeFor("claude"), ref)
+}
+
+func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, raw json.RawMessage, auditID int64) json.RawMessage {
 	if len(raw) == 0 || r == nil {
 		return raw
 	}
@@ -250,7 +283,48 @@ func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ow
 		return raw
 	}
 	resolved := s.resolveAuditHelpersForRunnerQ(ctx, q, ownerID, r, in.Helpers)
-	if resolved.CLI == in.Helpers.CLI && resolved.Model == in.Helpers.Model && resolved.Weakest == in.Helpers.Weakest && resolved.JudgeWeakest == in.Helpers.JudgeWeakest && resolved.FallbackCLI == in.Helpers.FallbackCLI && resolved.FallbackModel == in.Helpers.FallbackModel {
+	// Always exclude the primary audit's model family on OpenLLMs helper calls
+	// so helpers never verify findings raised by the same model weights. When
+	// the primary is an untargeted gateway/audit or virtual openllms/* route
+	// with no static family, inherit the job's computed GatewayExclude globs.
+	if len(resolved.Exclude) == 0 {
+		if ref := primaryAuditRef(in); ref != "" {
+			if excl := gatewayExcludeFor(ref); len(excl) > 0 {
+				resolved.Exclude = excl
+			}
+		}
+		if len(resolved.Exclude) == 0 && len(in.GatewayExclude) > 0 {
+			if cleaned, err := cleanGatewayExclude(in.GatewayExclude); err == nil && len(cleaned) > 0 {
+				resolved.Exclude = cleaned
+			}
+		}
+	}
+	// Competence-gated multi-family alternation (irrespective of quota):
+	//  - Only flip when runner r actually supports the OpenLLMs helper backend
+	//    (FeatureGatewayHelpers + server gateway, or opencode + FeatureOpenLLMs),
+	//    so Claude-only runners are never misrouted.
+	//  - On Claude-primary audits (including 3P Claude on Antigravity/Cursor),
+	//    prefer cross-family barred OpenLLMs (reviewFloorBar) for Haiku-tier helpers.
+	//  - On non-Claude Antigravity/Cursor audits, alternate odd audits onto barred
+	//    OpenLLMs and even audits onto Claude Haiku.
+	//  - On OpenLLMs-primary audits, keep Claude Haiku primary for cross-family
+	//    verification.
+	// Always preserve FallbackCLI="claude" when Claude is healthy so Sonnet-tier
+	// judgment checks remain on Sonnet and OpenLLMs misses fail over cleanly to
+	// Claude without dropping leads.
+	hasGW := slices.Contains(r.Features, FeatureGatewayHelpers) && s.hasGatewayHelpersQ(ctx, q)
+	canUseOpenLLMs := (resolved.FallbackCLI == GatewayCLI && hasGW) ||
+		(resolved.FallbackCLI == helperFallbackCLI && opencodeOpenLLMsReady(r))
+	wantOpenLLMsPrimary := primaryAuditIsClaude(in) ||
+		((strings.EqualFold(in.CLI, assessorCLI) || strings.EqualFold(in.CLI, "cursor")) && auditID > 0 && auditID%2 == 1)
+	if canUseOpenLLMs && wantOpenLLMsPrimary && resolved.CLI == helperCLI {
+		altCLI, altModel := resolved.FallbackCLI, cmp(resolved.FallbackModel, helperFallbackModel)
+		resolved.CLI = altCLI
+		resolved.Model = altModel
+		resolved.FallbackCLI = helperCLI
+		resolved.FallbackModel = helperModel
+	}
+	if resolved.CLI == in.Helpers.CLI && resolved.Model == in.Helpers.Model && resolved.Weakest == in.Helpers.Weakest && resolved.JudgeWeakest == in.Helpers.JudgeWeakest && resolved.FallbackCLI == in.Helpers.FallbackCLI && resolved.FallbackModel == in.Helpers.FallbackModel && slices.Equal(resolved.Exclude, in.Helpers.Exclude) {
 		return raw
 	}
 	in.Helpers = resolved

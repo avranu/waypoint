@@ -896,7 +896,7 @@ func TestWarmAuditRetentionNegativeGates(t *testing.T) {
 	if got := warmAuditTTL("cursor", -1); got != 0 {
 		t.Fatalf("warmAuditTTL(cursor, -1) = %v, want 0", got)
 	}
-	if warmAuditCLISupported("codex") || warmAuditCLISupported("gateway") || !warmAuditCLISupported("CURSOR") || !warmAuditCLISupported(" claude ") {
+	if warmAuditCLISupported("codex") || warmAuditCLISupported("gateway") || !warmAuditCLISupported("CURSOR") || !warmAuditCLISupported(" claude ") || !warmAuditCLISupported("antigravity") {
 		t.Fatal("warmAuditCLISupported mismatch with core.WarmAuditCLISupported")
 	}
 }
@@ -1000,6 +1000,7 @@ func TestWarmAuditTTLBoundaries(t *testing.T) {
 		{"cursor", -5, 0},
 		{"cursor", 0, warmAuditDefaultCursorTTL},
 		{"claude", 0, warmAuditDefaultClaudeTTL},
+		{"antigravity", 0, warmAuditDefaultAntigravityTTL},
 		{"other", 0, warmAuditDefaultOtherTTL},
 		{"cursor", 900, 15 * time.Minute},
 		{"cursor", int((warmAuditMaxTTL + time.Hour) / time.Second), warmAuditMaxTTL},

@@ -1161,12 +1161,26 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 	var b strings.Builder
 	switch a.Purpose {
 	case AuditFootprint:
-		b.WriteString("Check this pull request's footprint for Waypoint: whether the fix-up rounds after it shipped kept to its task. ")
+		b.WriteString("Check this pull request's footprint for Waypoint: whether the fix-up rounds after it shipped kept to its task.")
 	case AuditCheck:
-		b.WriteString("Check, for Waypoint, whether the change's author was right to reject, or mark fixed, the findings of an earlier review: read the code and decide each. ")
+		b.WriteString("Check, for Waypoint, whether the change's author was right to reject, or mark fixed, the findings of an earlier review: read the code and decide each.")
 	default:
-		b.WriteString("Audit this code adversarially for Waypoint: assume it has real defects and find them. ")
+		b.WriteString("Audit this code adversarially for Waypoint: assume it has real defects and find them.")
 	}
+	// Static rules precede per-PR/per-ref context so concurrent and back-to-back
+	// audits of the same purpose share a byte-identical cacheable prefix.
+	count := "Report every problem you find, worst first."
+	fmt.Fprintf(&b, "\n\nRules:\n"+
+		"- Report only problems you can point to in the code: the file (relative to the repository's root) and line, what goes wrong, and when.\n"+
+		"- No style nits, no \"consider adding\", nothing you did not check against the code.\n"+
+		"- Do not propose patches or plans: say what is wrong and how someone could confirm it.\n"+
+		"- Severity: critical (data lost or exposed, a security hole, an outage), high (wrong results people will hit), medium (wrong in some cases), low (minor).\n"+
+		"- %s Change nothing: no edits, no commits, no commands that write. Use only the read/search tools provided to this session (do not attempt shell commands if no shell tool is available), and do not guess about files or external dependencies you cannot read in the checkout.\n"+
+		"- If nothing is worth reporting, give an empty list of findings and say so in the summary.", count)
+	if a.MinSeverity != "" {
+		fmt.Fprintf(&b, "\n- Report only findings of %s severity or worse; leave out anything less.", a.MinSeverity)
+	}
+	b.WriteString("\n\n")
 	switch a.Target {
 	case "repo":
 		if a.Purpose == AuditStageReview {
@@ -1209,18 +1223,7 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 		b.WriteString("What to look for: " + a.Instructions + " Report other serious problems you come across too.\n\n")
 	}
 	b.WriteString(auditCriteriaPrompt(a))
-	count := "Report every problem you find, worst first."
-	fmt.Fprintf(&b, `Rules:
-- Report only problems you can point to in the code: the file (relative to the repository's root) and line, what goes wrong, and when.
-- No style nits, no "consider adding", nothing you did not check against the code.
-- Do not propose patches or plans: say what is wrong and how someone could confirm it.
-- Severity: critical (data lost or exposed, a security hole, an outage), high (wrong results people will hit), medium (wrong in some cases), low (minor).
-- %s Change nothing: no edits, no commits, no commands that write. Use only the read/search tools provided to this session (do not attempt shell commands if no shell tool is available), and do not guess about files or external dependencies you cannot read in the checkout.
-- If nothing is worth reporting, give an empty list of findings and say so in the summary.`, count)
-	if a.MinSeverity != "" {
-		fmt.Fprintf(&b, "\n- Report only findings of %s severity or worse; leave out anything less.", a.MinSeverity)
-	}
-	return b.String()
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // advanceAudit queues the next model's job for a queued audit. A PR-owned

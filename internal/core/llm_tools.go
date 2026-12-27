@@ -33,6 +33,7 @@ type llmToolConfig struct {
 	exec         ToolExec
 	toolSystem   string // system prompt when provider-side tools are attached
 	runnerSystem string // system prompt when a runner CLI provides native checkout tools
+	runnerPrompt string // optional prompt override for checkout-capable runners (omits redundant pre-dumped file bodies)
 }
 
 type llmToolsKey struct{}

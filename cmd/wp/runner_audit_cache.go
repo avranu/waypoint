@@ -18,10 +18,11 @@ import (
 const (
 	// Provider-aware default TTLs for warm audit worktrees and CLI sessions
 	// when a job specifies WarmKey with WarmTTLSecs == 0 (WP-2571, WP-ADR178).
-	warmAuditDefaultCursorTTL = 20 * time.Minute
-	warmAuditDefaultClaudeTTL = 5 * time.Minute
-	warmAuditDefaultOtherTTL  = 15 * time.Minute
-	warmAuditMaxTTL           = 2 * time.Hour
+	warmAuditDefaultCursorTTL      = 20 * time.Minute
+	warmAuditDefaultClaudeTTL      = 5 * time.Minute
+	warmAuditDefaultAntigravityTTL = 10 * time.Minute
+	warmAuditDefaultOtherTTL       = 15 * time.Minute
+	warmAuditMaxTTL                = 2 * time.Hour
 
 	// warmAuditMaxLeases bounds how many retained warm audit worktrees a runner
 	// keeps on disk at once; oldest idle leases are evicted first (LRU).
@@ -70,11 +71,13 @@ func warmAuditTTL(cli string, ttlSecs int) time.Duration {
 		}
 		return d
 	}
-	switch cli {
+	switch strings.ToLower(strings.TrimSpace(cli)) {
 	case "cursor":
 		return warmAuditDefaultCursorTTL
 	case "claude":
 		return warmAuditDefaultClaudeTTL
+	case "antigravity":
+		return warmAuditDefaultAntigravityTTL
 	default:
 		return warmAuditDefaultOtherTTL
 	}

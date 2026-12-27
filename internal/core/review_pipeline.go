@@ -71,24 +71,37 @@ func reviewerChains(first []ChainModel, more [][]ChainModel, gateway int64) [][]
 
 // reviewerAnswer is one reviewer's findings on one part of the diff.
 type reviewerAnswer struct {
-	findings  []Finding
-	model     string
-	log       []ModelAttempt
-	err       error
-	requestID string
-	salvaged  int
+	findings   []Finding
+	model      string
+	usedRunner bool
+	log        []ModelAttempt
+	err        error
+	requestID  string
+	salvaged   int
 }
 
 // reviewChunk runs a run's reviewers on one part of the diff, each with
 // its own prompt (its arm's strategy). The first answers first; the others
 // then run at once, asking the gateway to leave out the model that answered
 // the first, so a second reviewer is a second model (WP-365).
-func (s *Service) reviewChunk(ctx context.Context, chains [][]ChainModel, prompts []string) []reviewerAnswer {
+func (s *Service) reviewChunk(ctx context.Context, chains [][]ChainModel, prompts, runnerPrompts []string) []reviewerAnswer {
 	out := make([]reviewerAnswer, len(chains))
 	if len(chains) == 0 {
 		return out
 	}
-	out[0] = s.reviewOnce(ctx, chains[0], prompts[0])
+	slotCtx := func(base context.Context, i int) context.Context {
+		if i >= len(runnerPrompts) || runnerPrompts[i] == "" {
+			return base
+		}
+		tc := llmToolsOf(base)
+		if tc == nil {
+			return base
+		}
+		cp := *tc
+		cp.runnerPrompt = runnerPrompts[i]
+		return withLLMTools(base, &cp)
+	}
+	out[0] = s.reviewOnce(slotCtx(ctx, 0), chains[0], prompts[0])
 	rest := ctx
 	if out[0].err == nil {
 		rest = withGatewayExclude(ctx, []string{out[0].model})
@@ -98,7 +111,7 @@ func (s *Service) reviewChunk(ctx context.Context, chains [][]ChainModel, prompt
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out[n] = s.reviewOnce(rest, chains[n], prompts[n])
+			out[n] = s.reviewOnce(slotCtx(rest, n), chains[n], prompts[n])
 		}()
 	}
 	wg.Wait()
@@ -160,7 +173,7 @@ func (s *Service) reviewOnce(ctx context.Context, chain []ChainModel, prompt str
 			s.coolStalls(ctx, gw, gatewayReviewRoute, chain, more)
 		}
 	}
-	out := reviewerAnswer{findings: ans.Findings, model: used.Model, log: attempts, err: err}
+	out := reviewerAnswer{findings: ans.Findings, model: used.Model, usedRunner: used.CLI != "", log: attempts, err: err}
 	if err == nil {
 		note.mu.Lock()
 		out.salvaged = note.findings

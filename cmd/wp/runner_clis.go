@@ -26,6 +26,8 @@ type runnerCLI struct {
 	Models              []core.RunnerModel `json:"models,omitempty"`
 	excludeDynamic      bool
 	excludeDynamicKnown bool
+	disableSlash        bool
+	disableSlashKnown   bool
 }
 
 // cliBinaries maps the server's names for the CLIs to their programs.
@@ -95,6 +97,10 @@ func keepKnownSignIn(prev, next []runnerCLI) []runnerCLI {
 		if !c.excludeDynamicKnown && prev[j].excludeDynamicKnown {
 			out[i].excludeDynamic = prev[j].excludeDynamic
 			out[i].excludeDynamicKnown = true
+		}
+		if !c.disableSlashKnown && prev[j].disableSlashKnown {
+			out[i].disableSlash = prev[j].disableSlash
+			out[i].disableSlashKnown = true
 		}
 	}
 	return out
@@ -198,6 +204,10 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 				c.Detail = "no saved credentials (free models only)"
 			}
 		case "antigravity":
+			if helpOut, hcode := cliProbe(ctx, path, "--help"); hcode != probeKilled {
+				c.disableSlash = strings.Contains(helpOut, "--disable-slash-commands")
+				c.disableSlashKnown = true
+			}
 			c.SignedIn, c.Detail, c.Models = antigravityStatusModels(ctx, path)
 		}
 		out = append(out, c)

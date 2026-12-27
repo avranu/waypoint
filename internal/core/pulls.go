@@ -1940,7 +1940,13 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	byReviewer := make([][]Finding, len(chains))
 	slotModels := make([]string, len(chains))
+	var slot0UsedRunner, slot0UsedHTTP bool
 	defer func() {
+		if slot0UsedRunner && !slot0UsedHTTP && rec.strategy == strategyDiffFiles.name {
+			rec.strategy = strategyDiff.name
+			rec.promptVersion = strategyDiff.promptVersion()
+			rec.arm = reviewArm{strategy: strategyDiff, verify: arms[0].verify}.key()
+		}
 		for _, m := range slotModels {
 			if m != "" {
 				rec.reviewers = append(rec.reviewers, m)
@@ -1948,6 +1954,13 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 	}()
 	recordAnswer := func(i int, a reviewerAnswer) {
+		if i == 0 {
+			if a.usedRunner {
+				slot0UsedRunner = true
+			} else {
+				slot0UsedHTTP = true
+			}
+		}
 		if !slices.Contains(o.models, a.model) {
 			o.models = append(o.models, a.model)
 		}
@@ -1963,9 +1976,13 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 		raised := normalizeFindings(a.findings, 0)
 		o.guardCut += max(0, len(raised)-findingsGuard)
+		effStrategy := arms[i].strategy
+		if a.usedRunner && effStrategy.name == strategyDiffFiles.name {
+			effStrategy = strategyDiff
+		}
 		for _, fnd := range raised[:min(len(raised), findingsGuard)] {
 			fnd.Model = a.model
-			fnd.Strategy, fnd.PromptVersion = arms[i].strategy.name, arms[i].strategy.promptVersion()
+			fnd.Strategy, fnd.PromptVersion = effStrategy.name, effStrategy.promptVersion()
 			if a.requestID != "" {
 				fnd.Requests = []string{a.requestID}
 			}
@@ -2011,13 +2028,21 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			churnText = prchurn.RenderReviewerSection(churnStatus.Report, chPaths)
 		}
 		prompts := make([]string, len(chains))
+		runnerPrompts := make([]string, len(chains))
 		for i := range chains {
-			prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
+			runnerPrompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, nil, 0)
+			if slices.ContainsFunc(chains[i], func(cm ChainModel) bool { return cm.CLI == "" }) {
+				prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
+			} else {
+				prompts[i] = runnerPrompts[i]
+			}
 		}
 		var answers []reviewerAnswer
 		reviewed := false
 		if useFallback && !fallbackFailed {
-			fbAns := s.reviewOnce(withLLMTools(aiContext(fbCtx, "review"), reviewToolCfg), fbChain, prompts[0])
+			fbCfg := *reviewToolCfg
+			fbCfg.runnerPrompt = runnerPrompts[0]
+			fbAns := s.reviewOnce(withLLMTools(withGatewayRouting(aiContext(fbCtx, "review"), reviewRouting(r.ID)), &fbCfg), fbChain, prompts[0])
 			res.log = append(res.log, fbAns.log...)
 			if ctx.Err() != nil {
 				return res, ctx.Err()
@@ -2030,7 +2055,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				answers = []reviewerAnswer{fbAns}
 			}
 		} else {
-			answers = s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chains, prompts)
+			answers = s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chains, prompts, runnerPrompts)
 			for i, a := range answers {
 				res.log = append(res.log, a.log...)
 				if a.err != nil {
@@ -2052,7 +2077,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					fbChain = cands
 					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
 						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", fbChain[0].CLI, "model", fbChain[0].Model, "candidates", len(fbChain), "owner", ownerID)
-					fbAns := s.reviewOnce(withLLMTools(aiContext(fbCtx, "review"), reviewToolCfg), fbChain, prompts[0])
+					fbCfg := *reviewToolCfg
+					fbCfg.runnerPrompt = runnerPrompts[0]
+					fbAns := s.reviewOnce(withLLMTools(withGatewayRouting(aiContext(fbCtx, "review"), reviewRouting(r.ID)), &fbCfg), fbChain, prompts[0])
 					res.log = append(res.log, fbAns.log...)
 					if ctx.Err() != nil {
 						return res, ctx.Err()

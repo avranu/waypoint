@@ -2261,7 +2261,7 @@ func TestPROverlapDispatchCASPreventsDismissResurrectionAndHeadClobber(t *testin
 			t.Fatal(err)
 		}
 		sig := &proverlap.OverlapSignal{Severity: proverlap.SeverityHigh, Reasons: []string{proverlap.ReasonHunkConflict}, SharedFiles: []string{"internal/cas2.go"}, ConflictFiles: []string{"internal/cas2.go"}}
-		if _, _, err := be.s.recordDetectedOverlap(be.ctx, be.p.ID, be.pr(160), be.pr(161), sig, false); err != nil {
+		if _, _, err := be.s.recordDetectedOverlap(be.ctx, be.p.ID, be.pr(160), be.pr(161), sig, "", false); err != nil {
 			t.Fatal(err)
 		}
 
@@ -3063,13 +3063,226 @@ func TestPROverlapReconcileOpencodeFallbackUsesOpenLLMsFree(t *testing.T) {
 	}
 
 	// Once an opencode runner advertises FeatureOpenLLMs (even with Zen SignedIn=false),
-	// selectReconcileRunner picks opencode with explicit openllms/free.
+	// selectReconcileRunner picks opencode with explicit barred openllms/review (never unbarred openllms/free).
 	be.runner(be.admin, "oc-openllms", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "opencode", Version: "2.6.7", SignedIn: &no}}
 		r.Features = []string{FeatureConfine, FeatureOpenLLMs}
 	})
 	pick := be.s.selectReconcileRunner(be.ctx, be.p.ID, be.pr(250), be.pr(251))
-	if pick.cli != "opencode" || pick.model != opencode.OpenLLMsFree {
-		t.Fatalf("selectReconcileRunner with FeatureOpenLLMs = %+v, want opencode/%s", pick, opencode.OpenLLMsFree)
+	if pick.cli != "opencode" || pick.model != opencode.OpenLLMsReview {
+		t.Fatalf("selectReconcileRunner with FeatureOpenLLMs = %+v, want opencode/%s", pick, opencode.OpenLLMsReview)
+	}
+}
+
+// When a pair was already decided keep_separate with zero hunk conflicts, a
+// test-only babysit commit advances head SHAs in place without re-queuing an
+// identical Stage-1 LLM assessment; any new or edited production file (even
+// non-shared) still triggers fresh architectural reassessment.
+func TestPROverlapKeepSeparateSkipsReassessmentOnTestOnlyCommit(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diffA1 := `diff --git a/internal/core/shared.go b/internal/core/shared.go
+index 1111111..2222222 100644
+--- a/internal/core/shared.go
++++ b/internal/core/shared.go
+@@ -1,3 +1,4 @@ package core
++var alpha = 1
+diff --git a/internal/core/shared2.go b/internal/core/shared2.go
+index 1111111..2222223 100644
+--- a/internal/core/shared2.go
++++ b/internal/core/shared2.go
+@@ -1,3 +1,4 @@ package core
++var alpha2 = 1
+`
+	diffB1 := `diff --git a/internal/core/shared.go b/internal/core/shared.go
+index 1111111..3333333 100644
+--- a/internal/core/shared.go
++++ b/internal/core/shared.go
+@@ -40,3 +40,4 @@ package core
++var beta = 2
+diff --git a/internal/core/shared2.go b/internal/core/shared2.go
+index 1111111..3333334 100644
+--- a/internal/core/shared2.go
++++ b/internal/core/shared2.go
+@@ -40,3 +40,4 @@ package core
++var beta2 = 2
+`
+	setOverlapDiff(be, "260aaa", diffA1)
+	setOverlapDiff(be, "261bbb", diffB1)
+
+	be.pullHook("opened", ForgePR{
+		Number: 260, Title: "PR 260", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-260", HeadRepo: "me/app", HeadSHA: "260aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 261, Title: "PR 261", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-261", HeadRepo: "me/app", HeadSHA: "261bbb", State: "open",
+	})
+	be.s.Wait()
+
+	jobs1 := overlapReconcileJobs(t, be)
+	if len(jobs1) != 1 {
+		t.Fatalf("expected 1 initial reconcile job, got %d", len(jobs1))
+	}
+	be.endRound(jobs1[0], "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action:           PROverlapActionKeepSeparate,
+			GoalAlignment:    "Independent additions in different parts of shared.go.",
+			ArchitecturePlan: "Merge independently.",
+			Summary:          "No semantic overlap.",
+		},
+		"pushed": false,
+	})
+
+	// Push a test-only fix on PR 260 -> all production diffs are byte-identical.
+	diffA2 := diffA1 + `diff --git a/internal/core/shared_test.go b/internal/core/shared_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/core/shared_test.go
+@@ -0,0 +1,2 @@
++package core
++func TestAlpha() {}
+`
+	setOverlapDiff(be, "260ccc", diffA2)
+	be.pullHook("synchronize", ForgePR{
+		Number: 260, Title: "PR 260", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-260", HeadRepo: "me/app", HeadSHA: "260ccc", State: "open",
+	})
+	be.s.Wait()
+
+	if jobs2 := overlapReconcileJobs(t, be); len(jobs2) != 1 {
+		t.Fatalf("test-only commit re-queued overlap assessment: jobs=%d, want 1", len(jobs2))
+	}
+	ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, be.pr(260).ID)
+	if err != nil || len(ovs) != 1 || ovs[0].Status != PROverlapStatusResolved || ovs[0].Action != PROverlapActionKeepSeparate || ovs[0].LowHeadSHA != "260ccc" {
+		t.Fatalf("expected resolved keep_separate with advanced head SHA, got %+v err=%v", ovs, err)
+	}
+
+	// Pushing a NEW non-shared production file must trigger fresh architectural reassessment.
+	diffA3 := diffA2 + `diff --git a/internal/core/new_engine.go b/internal/core/new_engine.go
+new file mode 100644
+--- /dev/null
++++ b/internal/core/new_engine.go
+@@ -0,0 +1,2 @@
++package core
++var engineV2 = true
+`
+	setOverlapDiff(be, "260ddd", diffA3)
+	be.pullHook("synchronize", ForgePR{
+		Number: 260, Title: "PR 260", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-260", HeadRepo: "me/app", HeadSHA: "260ddd", State: "open",
+	})
+	be.s.Wait()
+
+	if jobs3 := overlapReconcileJobs(t, be); len(jobs3) != 2 {
+		t.Fatalf("new production file did not re-queue overlap assessment: jobs=%d, want 2", len(jobs3))
+	}
+}
+
+func TestPROverlapRunningDoesNotClobberProdDiffHashAndPreflightAuth(t *testing.T) {
+	be := newOverlapEnv(t)
+	be.runnerOnline()
+
+	diffA := "diff --git a/a.go b/a.go\nindex 111..222 100644\n--- a/a.go\n+++ a/a.go\n@@ -1,2 +1,3 @@\n+var a = 1\n"
+	diffB := "diff --git a/a.go b/a.go\nindex 111..333 100644\n--- a/a.go\n+++ a/a.go\n@@ -20,2 +20,3 @@\n+var b = 2\n"
+	setOverlapDiff(be, "270aaa", diffA)
+	setOverlapDiff(be, "271bbb", diffB)
+
+	be.pullHook("opened", ForgePR{
+		Number: 270, Title: "PR 270", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-270", HeadRepo: "me/app", HeadSHA: "270aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 271, Title: "PR 271", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-271", HeadRepo: "me/app", HeadSHA: "271bbb", State: "open",
+	})
+	be.s.Wait()
+
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 running reconcile job, got %d", len(jobs))
+	}
+	var ovID int64
+	var beforeHash string
+	if err := be.s.db.R.QueryRow(`SELECT id, prod_diff_hash FROM pr_overlaps LIMIT 1`).Scan(&ovID, &beforeHash); err != nil || beforeHash == "" {
+		t.Fatalf("expected non-empty prod_diff_hash before mid-run sync, got %q err=%v", beforeHash, err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = ? WHERE id = ?`, PROverlapStatusRunning, ovID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Push a new production commit while Stage 1 is still StatusRunning:
+	// detectPROverlaps must NOT overwrite prod_diff_hash on the running row so
+	// the finishing job cannot store the newer commit's hash as already assessed.
+	setOverlapDiff(be, "270ccc", diffA+"diff --git a/extra.go b/extra.go\nindex 111..444 100644\n--- a/extra.go\n+++ b/extra.go\n@@ -1,2 +1,3 @@\n+var c = 3\n")
+	be.pullHook("synchronize", ForgePR{
+		Number: 270, Title: "PR 270", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-270", HeadRepo: "me/app", HeadSHA: "270ccc", State: "open",
+	})
+	be.s.Wait()
+
+	var afterHash string
+	if err := be.s.db.R.QueryRow(`SELECT prod_diff_hash FROM pr_overlaps LIMIT 1`).Scan(&afterHash); err != nil {
+		t.Fatal(err)
+	}
+	if afterHash != beforeHash {
+		t.Fatalf("StatusRunning clobbered prod_diff_hash: before=%q after=%q", beforeHash, afterHash)
+	}
+
+	// Same-heads sweep (e.g. base branch tip moved under the same base name while
+	// Stage 1 is still StatusRunning with RunnerJobID != 0): must ALSO preserve
+	// prod_diff_hash so finalizeReconciliationCAS cannot stamp the newer base diff's hash.
+	setOverlapDiff(be, "270aaa", diffA+"diff --git a/base_moved.go b/base_moved.go\nindex 111..555 100644\n--- a/base_moved.go\n+++ b/base_moved.go\n@@ -1,2 +1,3 @@\n+var baseMoved = true\n")
+	be.pullHook("synchronize", ForgePR{
+		Number: 270, Title: "PR 270", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-270", HeadRepo: "me/app", HeadSHA: "270aaa", State: "open",
+	})
+	be.s.Wait()
+	var afterSameHeadsHash string
+	if err := be.s.db.R.QueryRow(`SELECT prod_diff_hash FROM pr_overlaps WHERE id = ?`, ovID).Scan(&afterSameHeadsHash); err != nil {
+		t.Fatal(err)
+	}
+	if afterSameHeadsHash != beforeHash {
+		t.Fatalf("same-heads sweep with live RunnerJobID clobbered prod_diff_hash: before=%q after=%q", beforeHash, afterSameHeadsHash)
+	}
+
+	// Non-system callers or non-pr_reconcile sources must be rejected when
+	// submitting OverlapPreflight on EnqueueRunnerJob.
+	validSHA := strings.Repeat("a", 40)
+	pfIn, _ := json.Marshal(AgentJob{
+		CLI: claudeCLI, Prompt: "hi", Repo: "https://git.example.com/me/app.git",
+		Base: "main", ReadOnly: true, Permission: AgentRead,
+		OverlapPreflight: &OverlapPreflight{
+			BaseRef: "main", OtherBranch: "feat-271",
+			ExpectedHeadA: validSHA, ExpectedHeadB: validSHA, SharedFiles: []string{"a.go"},
+		},
+	})
+	if _, err := be.s.EnqueueRunnerJob(be.ctx, be.admin, RunnerJobInput{
+		Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
+		Source: "manual", Input: pfIn,
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-system OverlapPreflight err = %v, want ErrForbidden", err)
+	}
+	badSHAIn, _ := json.Marshal(AgentJob{
+		CLI: claudeCLI, Prompt: "hi", Repo: "https://git.example.com/me/app.git",
+		Base: "main", ReadOnly: true, Permission: AgentRead,
+		OverlapPreflight: &OverlapPreflight{
+			BaseRef: "main", OtherBranch: "feat-271",
+			ExpectedHeadA: "not-a-sha", ExpectedHeadB: validSHA, SharedFiles: []string{"a.go"},
+		},
+	})
+	if _, _, _, err := checkRunnerInput(JobAgent, badSHAIn); !IsInvalid(err) {
+		t.Fatalf("bad SHA OverlapPreflight err = %v, want invalid", err)
 	}
 }

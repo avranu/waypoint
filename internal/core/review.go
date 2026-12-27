@@ -477,21 +477,27 @@ var reviewSchema = map[string]any{
 // besides the diff; head reads a file at the pull request's head (only
 // diff+files uses it), within budget characters.
 //
-// Sections are ordered with PR-wide static context first (title, body, rules,
-// focus, intent, history, instructions) and chunk-specific data last
-// (conversation, churn, part number, cut notice, what the rules found, files, diff) so multi-chunk
-// reviews share a byte-identical cacheable prefix (WP-2404).
+// Sections are ordered so trusted instructions always precede untrusted PR
+// data, and shared sections precede chunk-specific sections (WP-2404):
+//  1. Trusted static instructions (limit, evidence) + focus + repo review rules
+//     (so multi-chunk reviews and PRs sharing rules share a long prefix while
+//     never placing head-branch untrusted rules ahead of trusted instructions).
+//  2. PR-wide context (title, body, intent, history).
+//  3. Chunk-specific data (conversation, churn, part number, cut notice, rule
+//     hits, optional pre-dumped files for no-tools models, diff).
 func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, churn string, ch reviewChunk, part, parts int, st reviewStrategy, head func(string) string, budget int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, promptTitle, untrusted(excerpt(oneLine(pr.Title), 200)))
-	if d := strings.TrimSpace(pr.Body); d != "" {
-		fmt.Fprintf(&b, promptBody, untrusted(excerpt(d, 2000)))
+	b.WriteString(promptLimit)
+	b.WriteString(promptEvidence)
+	if focus != "" {
+		fmt.Fprintf(&b, promptFocus, focus)
 	}
 	if rules != "" {
 		fmt.Fprintf(&b, promptRules, untrusted(rules))
 	}
-	if focus != "" {
-		fmt.Fprintf(&b, promptFocus, focus)
+	fmt.Fprintf(&b, promptTitle, untrusted(excerpt(oneLine(pr.Title), 200)))
+	if d := strings.TrimSpace(pr.Body); d != "" {
+		fmt.Fprintf(&b, promptBody, untrusted(excerpt(d, 2000)))
 	}
 	if intent != "" {
 		fmt.Fprintf(&b, promptIntent, untrusted(intent))
@@ -499,8 +505,6 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 	if history != "" {
 		fmt.Fprintf(&b, promptHistory, history)
 	}
-	b.WriteString(promptLimit)
-	b.WriteString(promptEvidence)
 	if conversation != "" {
 		fmt.Fprintf(&b, promptConversation, untrusted(conversation), conversationRules)
 	}

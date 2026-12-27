@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // The shapes of the jobs a server sends (internal/core/contracts.go); the
@@ -123,6 +125,9 @@ type agentJob struct {
 	WarmKey       string `json:"warm_key,omitempty"`
 	ResumeSession string `json:"resume_session,omitempty"`
 	WarmTTLSecs   int    `json:"warm_ttl_secs,omitempty"`
+	// OverlapPreflight lets the runner prove single-file unproven overlaps
+	// cleanly disjoint via git merge-tree + codeindex before invoking an LLM.
+	OverlapPreflight *core.OverlapPreflight `json:"overlap_preflight,omitempty"`
 	// WorkTimeout (seconds) is how long the agent may work, not counting
 	// the time its commands wait for a machine-wide slot; the claim's
 	// timeout limits the whole run. 0: no separate limit (WP-1618).
