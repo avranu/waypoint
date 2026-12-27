@@ -68,7 +68,7 @@ func gateProblems(f gateFacts) []string {
 		if f.context >= 1000 {
 			size = fmt.Sprintf(" (a fork would copy this %dk-token context onto this session's model)", f.context/1000)
 		}
-		msg := "Forks are never allowed here" + size + ": start a fresh sonnet-worker or haiku-worker with a focused prompt instead."
+		msg := "Forks are never allowed here" + size + ": use wp scout for parallel read-only checks or start a fresh scoped worker with a focused prompt instead."
 		if f.haiku {
 			return []string{msg}
 		}
@@ -78,9 +78,9 @@ func gateProblems(f gateFacts) []string {
 		return nil
 	}
 	if f.premium != "" && f.nested {
-		out = append(out, "An agent can't start an agent on "+f.premium+" here: pass model: sonnet or haiku, or report back and let the coordinator decide.")
+		out = append(out, "An agent can't start an agent on "+f.premium+" here: use wp scout for read-only checks or pass a non-premium worker model, or report back and let the coordinator decide.")
 	} else if f.premium != "" {
-		out = append(out, "This agent would run on "+f.premium+": pass model: sonnet unless it needs design-level judgment.")
+		out = append(out, "This agent would run on "+f.premium+": use wp scout for read-only checks or start a fresh scoped worker on a non-premium model unless it needs design-level judgment.")
 	}
 	return out
 }

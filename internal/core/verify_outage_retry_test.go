@@ -78,7 +78,7 @@ func TestAuditAttemptRecordsOutage(t *testing.T) {
 		kind   string
 		outage bool
 	}{
-		{"server", true}, {"rate_limit", true}, {"unavailable", true}, {"unreachable", true}, {gatewayQueuedTooLong, true}, {"quota", true},
+		{"server", true}, {"rate_limit", true}, {"unavailable", true}, {"unreachable", true}, {gatewayQueuedTooLong, true}, {GatewayStalled, true}, {"quota", true},
 		{"timeout", false}, {"invalid_output", false}, {"body_too_large", false}, {"excluded_model", false},
 	} {
 		t.Run("gateway "+tc.kind, func(t *testing.T) {
@@ -123,10 +123,10 @@ func TestAuditAttemptRecordsOutage(t *testing.T) {
 // when that one fails by itself, the audit failed, and isn't retried for as
 // long as Fable is out.
 func TestRefusedEscalationIsNoOutageOfTheChain(t *testing.T) {
-	a := newFableAuditEnv(t)
-	id := a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"})
+	a := newEscalationAuditEnv(t)
+	id := a.escalationAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"})
 	j, in := a.claimAs(a.box)
-	wantModel(t, "audit", in, tempFableModel, "sonnet")
+	wantModel(t, "audit", in, testFableModel, "sonnet")
 	a.finish(j.ID, "failed", nil, "claude reported an error: You've hit your weekly limit · resets Dec 24, 5pm (UTC)")
 	a.work()
 	again, in := a.claimAs(a.box)
@@ -147,7 +147,7 @@ func TestVerifyAuditOutage(t *testing.T) {
 	in := func(round int, outcome string, outage bool) AuditAttempt {
 		return AuditAttempt{Round: round, Outcome: outcome, Outage: outage}
 	}
-	fableOut := AuditAttempt{Outcome: "spent", Ran: tempFableModel, Outage: true}
+	fableOut := AuditAttempt{Outcome: "spent", Ran: testFableModel, Outage: true}
 	for _, tc := range []struct {
 		name     string
 		status   string
@@ -160,6 +160,7 @@ func TestVerifyAuditOutage(t *testing.T) {
 		{"a refusal beside an outage", AuditFailed, []AuditAttempt{out, in(0, "model", false)}, true},
 		{"a paired model passed over beside an outage", AuditFailed, []AuditAttempt{in(0, "skipped", false), out}, true},
 		{"a timeout beside an outage", AuditFailed, []AuditAttempt{in(0, "timeout", false), out}, false},
+		{"a gateway_stalled timeout is an outage", AuditFailed, []AuditAttempt{{Round: 0, Outcome: "timeout", GatewayError: GatewayStalled, Outage: true}}, true},
 		{"an unreadable answer beside an outage", AuditFailed, []AuditAttempt{out, in(0, "unreadable", false)}, false},
 		{"an error beside an outage", AuditFailed, []AuditAttempt{out, in(0, "error", false)}, false},
 		{"refusals only", AuditFailed, []AuditAttempt{in(0, "model", false)}, false},

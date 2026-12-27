@@ -451,3 +451,25 @@ func TestStockGatewayQuotaParksAWhile(t *testing.T) {
 		t.Errorf("parked until %v, want %v", wait.until, want)
 	}
 }
+
+// A park from a missed safety floor doesn't say capacity is short, until
+// something else parks the same ask (5979.1).
+func TestFloorMissParkIsNotANormalWait(t *testing.T) {
+	e := newEnv(t)
+	const pid = 7
+	now := e.s.now()
+	e.s.park(pid, "extract/safety", "", "task_safety", now.Add(time.Hour), true)
+	if e.s.askParked(pid, "extract/safety", "") == nil {
+		t.Fatal("the missed ask itself is not parked")
+	}
+	if e.s.normalWaits(pid) {
+		t.Fatal("a floor miss counts as a normal wait")
+	}
+	// A shorter capacity wait on the same ask counts, and a later floor miss
+	// doesn't take it back.
+	e.s.parkAsk(pid, "extract/safety", "", "task_safety", now.Add(time.Minute))
+	e.s.park(pid, "extract/safety", "", "task_safety", now.Add(2*time.Hour), true)
+	if !e.s.normalWaits(pid) {
+		t.Fatal("a capacity wait was hidden by a floor miss")
+	}
+}

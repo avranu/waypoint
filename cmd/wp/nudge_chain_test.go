@@ -88,6 +88,7 @@ func TestChainNudge(t *testing.T) {
 
 // Through the hook: the note comes as context on the fifth call.
 func TestChainNudgeHook(t *testing.T) {
+	interactiveSession(t)
 	repo := t.TempDir()
 	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
 		t.Fatal(err)
@@ -110,6 +111,7 @@ func TestChainNudgeHook(t *testing.T) {
 }
 
 func TestOutlineHint(t *testing.T) {
+	interactiveSession(t)
 	repo := t.TempDir()
 	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
 		t.Fatal(err)

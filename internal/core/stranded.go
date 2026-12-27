@@ -525,6 +525,19 @@ func (s *Service) strand(ctx context.Context, t *tx, i *Issue, agent string, ope
 			return err
 		}
 	}
+	if s.stages != nil && w.Why != "clear" {
+		if session > 0 {
+			if err := s.stages.UnbindSessionTx(ctx, t.Tx, i.ID, session); err != nil {
+				return err
+			}
+		} else {
+			now := s.nowMS()
+			if err := s.stages.UnbindLapsedIssueTx(ctx, t.Tx, i.ID, 0,
+				now-sessionEndedAfter.Milliseconds(), now-sessionIdleAfter.Milliseconds(), now-strandedIdle.Milliseconds()); err != nil {
+				return err
+			}
+		}
+	}
 	sys := SystemActor()
 	moved := false
 	if i.WorkflowID == nil || i.Step == "" {
@@ -769,6 +782,14 @@ func (s *Service) sweepStranded(ctx context.Context) error {
 						}
 					}
 				}
+				if s.stages != nil {
+					if active, serr := s.stages.ActiveStage(ctx, i.ID); serr != nil {
+						return serr
+					} else if active != nil && active.SessionID != nil && *active.SessionID > 0 &&
+						s.stageBoundSessionLive(ctx, i, *active.SessionID, active.UpdatedAt.UnixMilli(), now) {
+						return nil
+					}
+				}
 				return s.strand(ctx, t, i, agent, false, ptrInt64(session), w)
 			})
 			if err != nil {
@@ -776,6 +797,103 @@ func (s *Service) sweepStranded(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// stageBoundSessionLive reports whether session boundID is still actively
+// holding a structured stage on iss. It returns false when boundID is missing,
+// has ended (explicitly or after sessionEndedAfter silence), moved on to
+// another issue without holding iss, or went idle (not waiting on its person)
+// after its own claim lease lapsed (or after strandedIdle for an unclaimed
+// stage binding without a lapsed run since last activity) (WP-2679).
+// Fails closed (returns true) on unexpected DB read errors.
+func (s *Service) stageBoundSessionLive(ctx context.Context, iss *Issue, boundID, stageUpdatedAt, now int64) bool {
+	return s.stageBoundSessionLiveTx(ctx, s.db.R, iss, boundID, stageUpdatedAt, now)
+}
+
+func (s *Service) stageBoundSessionLiveTx(ctx context.Context, q queryer, iss *Issue, boundID, stageUpdatedAt, now int64) bool {
+	var state string
+	var seen int64
+	var endedAt, sessIssue sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, issue_id FROM agent_sessions WHERE id = ?`, boundID).
+		Scan(&state, &seen, &endedAt, &sessIssue)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	if endedAt.Valid || sessionState(state, seen, now) == SessionEnded {
+		return false
+	}
+	var runStarted, runEnded sql.NullInt64
+	var runOutcome string
+	err = q.QueryRowContext(ctx, `SELECT started_at, ended_at, outcome FROM agent_runs
+		WHERE issue_id = ? AND session_id = ?
+		ORDER BY CASE WHEN ended_at IS NULL THEN 0 ELSE 1 END, id DESC LIMIT 1`, iss.ID, boundID).
+		Scan(&runStarted, &runEnded, &runOutcome)
+	hasRun := true
+	if errors.Is(err, sql.ErrNoRows) {
+		hasRun = false
+	} else if err != nil {
+		return true
+	}
+	hasOpenRun := hasRun && !runEnded.Valid
+	boundHoldsLiveClaim := s.sessionHoldsLiveClaimTx(ctx, q, iss, boundID, now)
+	if sessIssue.Valid && sessIssue.Int64 != iss.ID && !hasOpenRun && !boundHoldsLiveClaim {
+		var movedOn bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM agent_runs r2
+			WHERE r2.issue_id = ? AND r2.session_id = ?
+			  AND (r2.ended_at IS NULL
+				OR r2.started_at > ?
+				OR r2.started_at > coalesce((SELECT max(r1.started_at) FROM agent_runs r1 WHERE r1.issue_id = ? AND r1.session_id = ?), ?))
+		)`, sessIssue.Int64, boundID, stageUpdatedAt, iss.ID, boundID, stageUpdatedAt).Scan(&movedOn); err != nil {
+			return true
+		}
+		if movedOn {
+			return false
+		}
+	}
+	if state != SessionWaiting && now-seen >= sessionIdleAfter.Milliseconds() && !boundHoldsLiveClaim {
+		// Without a run on this issue, an unclaimed stage binding expires
+		// after strandedIdle (4h) of silence.
+		if !hasRun {
+			return now-seen < strandedIdle.Milliseconds()
+		}
+		// Compute the explicit claim lease boundary of boundID's latest run on
+		// iss: open runs expire at started_at + ClaimLease, paused runs expire
+		// at ended_at + ClaimLease (matching AgentPause's claimed_until), and
+		// any other ended run expired at ended_at.
+		var runLeaseEnd int64
+		switch {
+		case hasOpenRun:
+			runLeaseEnd = runStarted.Int64 + ClaimLease.Milliseconds()
+		case runOutcome == "paused":
+			runLeaseEnd = runEnded.Int64 + ClaimLease.Milliseconds()
+		default:
+			runLeaseEnd = runEnded.Int64
+		}
+		if (hasOpenRun || runOutcome == "paused") && iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() > runLeaseEnd {
+			held, herr := s.sessionHoldsIssueRunTx(ctx, q, iss.ID, iss.ClaimedBy, boundID)
+			if herr != nil {
+				return true
+			}
+			if held {
+				runLeaseEnd = iss.ClaimedUntil.UnixMilli()
+			}
+		}
+		// Once the run's lease has elapsed, release when boundID had no
+		// activity after the lease ended OR has stayed silent without a live
+		// claim for a full ClaimLease (2h) — covering both paused-then-lapsed
+		// runs and late Stop/hook timestamps recorded slightly after expiry.
+		if now >= runLeaseEnd && (seen <= runLeaseEnd || now-seen >= ClaimLease.Milliseconds()) {
+			return false
+		}
+		if now-seen >= strandedIdle.Milliseconds() {
+			return false
+		}
+	}
+	return true
 }
 
 // cmp64 is a unless it is zero, else b.

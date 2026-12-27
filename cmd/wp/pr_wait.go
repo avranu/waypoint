@@ -297,7 +297,9 @@ func (c *cli) cmdPRWaitNotify(sf scopeFlags, pos []string, repo string, cancel b
 			var res struct {
 				Cancelled bool `json:"cancelled"`
 			}
-			_ = jsonInto(raw, &res)
+			if err := jsonInto(raw, &res); err != nil {
+				return err
+			}
 			return c.emit(raw, func() string {
 				if res.Cancelled {
 					return fmt.Sprintf("Cancelled merge notification for %s#%d.", d.Repo, d.Number)

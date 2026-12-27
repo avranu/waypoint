@@ -23,11 +23,15 @@ const (
 	runnerQueuedMax  = 200
 	runnerMaxTimeout = 2 * 3600
 	// runnerAuditMaxTimeout: an audit's job may run longer, for the gateway's
-	// agent (gatewayAuditTimeout); its models read a repository slowly. The
-	// runner's Haiku helpers around the model add to it (WP-1320).
+	// outer wall-clock ceiling across resends (gatewayAuditTimeout; individual
+	// tasks are bounded tighter by GatewayRunMax). The runner's Haiku helpers
+	// around the model add to it (WP-1320, WP-2743).
 	runnerAuditMaxTimeout = gatewayAuditTimeout + helpersMaxExtra
 	runnerInputMax        = 4 << 20
 )
+
+// modelWatchTakeoverSource marks the jobs that take over a downgraded session (WP-2694).
+const modelWatchTakeoverSource = "model_takeover"
 
 var runnerJobSources = []string{"request_apply", "request_cell", "request_decision", "request_watch", "automation_step", "bot_run", "babysit", "session_message", "session_batch", "manual", "kit_rollout", "autopilot", autopilotReviewSource, "audit", cacheWarmSource, reviewCompactSource, deferredCompactSource, prepAgentSource, babysitHeldSource, "periodic_review", "periodic_review_verify", prReconcileSource, modelWatchTakeoverSource}
 
@@ -261,6 +265,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			return n, "", nil, invalid("json_schema must be JSON, up to 64 KB")
 		}
 		if kind == JobReview {
+			if !slices.Contains(reviewCLIs, in.CLI) {
+				return n, "", nil, invalid("%s", reviewCLIError(in.CLI))
+			}
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
 			in.Confine = true
 		}
@@ -293,6 +300,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 					in.GatewayTargetFamily = fam
 				}
 				in.GatewayQueueMax = max(in.GatewayQueueMax, 0)
+				in.GatewayRunMax = max(in.GatewayRunMax, 0)
 				if in.GatewayPurpose != "" {
 					p := strings.ToLower(strings.TrimSpace(in.GatewayPurpose))
 					if !gatewayPurposeRE.MatchString(p) {
@@ -339,14 +347,12 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
-				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", "", false, 0
+				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
-				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
-					addJobFeature(&n.feature, FeatureOpenLLMs)
-				}
+				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
-				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", false, 0
+				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			}
 			// The gateway's limits are Waypoint's to write (EnqueueRunnerJob
@@ -386,7 +392,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		} else {
 			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude = "", 0, nil, nil
 			in.DiffOver, in.OverPrompt = "", ""
-			in.GatewayArm, in.GatewayQueueMax = "", 0
+			in.GatewayArm, in.GatewayQueueMax, in.GatewayRunMax = "", 0, 0
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
@@ -405,9 +411,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
-				if in.GatewayWeakest != "" || in.GatewayPaid != "" || in.GatewayPriority != "" || len(in.GatewayExclude) > 0 {
-					addJobFeature(&n.feature, FeatureOpenLLMs)
-				}
+				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid = nil, "", "", ""
 			}
@@ -436,6 +440,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		}
 		if in.Push && in.Branch == "" {
 			return n, "", nil, invalid("pushing needs a branch to push")
+		}
+		if in.ReadOnly || !in.Push || in.Target == "" {
+			in.MergeTarget = false
 		}
 		if len(in.ProtectPaths) > 100 {
 			return n, "", nil, invalid("at most 100 protected paths")
@@ -853,12 +860,14 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 			n.kind = ""
 			return runnerCanTake(r, n)
 		}):
-			if needs.kind == JobAudit {
-				return nil, invalid("%s", oldAuditRunnerWhy(candidates, needs.cli))
-			}
 			n := needs
 			n.kind = ""
+			if needs.kind == JobAudit {
+				return nil, invalid("%s", oldAuditRunnerWhy(candidates, n))
+			}
 			return nil, invalid("%s", oldRunnerWhy(candidates, n))
+		case needs.cli == "opencode" && slices.Contains(strings.Split(needs.feature, ","), FeatureOpenLLMs):
+			return nil, invalid("no runner has opencode with OpenLLMs configured")
 		case needs.cli != "":
 			return nil, invalid("no runner has %s installed and signed in", needs.cli)
 		}
@@ -1420,6 +1429,9 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	}
 	data := map[string]any{"job": id, "kind": kind, "state": state, "source": source, "source_id": sid}
 	fin := &Event{Kind: EvRunnerJobFinished, UserID: owner, Data: data}
+	if kind == JobAudit && state == "failed" && resultIsGatewayNoModelAtBar(result) {
+		withHint(fin, auditLandingIgnoreHint(true))
+	}
 	if source == "automation_step" && sid != 0 {
 		var pid sql.NullInt64
 		_ = t.QueryRowContext(ctx, `SELECT project_id FROM automation_runs WHERE id = ?`, sid).Scan(&pid)
@@ -1430,6 +1442,7 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	t.emit(&Event{Kind: EvRunnerJobUpdated, UserID: owner, Data: upd})
 	t.s.runners.mu.Lock()
 	delete(t.s.runners.lastEmit, id)
+	delete(t.s.runners.gatewayHelperCalls, id)
 	t.s.runners.mu.Unlock()
 	t.s.gwHealth.clearJob(id)
 	return true, nil

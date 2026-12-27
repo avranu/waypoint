@@ -33,9 +33,13 @@ const (
 	EvExternalPRMerged   = "external.pr_merged"
 	EvExternalPRClosed   = "external.pr_closed"
 	EvExternalIssueClose = "external.issue_closed"
-	EvSprintStarted      = "sprint.started"
-	EvSprintClosed       = "sprint.closed"
-	EvSprintUpdated      = "sprint.updated"
+	// evPRStateEnded is a private internal event emitted by recordPR whenever a
+	// pull request transitions from open/draft to merged or closed, regardless of
+	// project attachment or Outside status (WP-2737).
+	evPRStateEnded  = "pr.state_ended"
+	EvSprintStarted = "sprint.started"
+	EvSprintClosed  = "sprint.closed"
+	EvSprintUpdated = "sprint.updated"
 	// Time-based automation triggers; they only reach automations.
 	EvDueSoon        = "schedule.due_soon"
 	EvStale          = "schedule.stale"
@@ -88,6 +92,9 @@ type (
 	stackParentHint int64
 	// retitleHint marks an issue whose long title text a model should shorten.
 	retitleHint struct{}
+	// auditLandingIgnoreHint marks a failed audit job with gateway_error
+	// no_model_at_bar so auditLandingCache skips invalidation during outages.
+	auditLandingIgnoreHint bool
 )
 
 // withHint attaches v to e and returns e, for building an Event in a call.
@@ -390,4 +397,36 @@ func eventText(e *Event) string {
 		return t
 	}
 	return who + " " + strings.ReplaceAll(e.Kind, ".", " ") + " " + e.IssueKey
+}
+
+// Model watch events and their payloads (WP-2694).
+const (
+	EvModelWatchCrosscheck = "model_watch.crosscheck"
+	EvModelWatchAudit      = "model_watch.audit"
+	EvModelWatchTakeover   = "model_watch.takeover"
+	EvModelWatchAlert      = "model_watch.alert"
+)
+
+type modelWatchCrosscheckJob struct {
+	SafetyEventID int64
+}
+
+type modelWatchAuditJob struct {
+	SessionID            int64
+	IssueID              *int64
+	ProjectID            *int64
+	UserID               int64
+	SafetyEventID        *int64
+	DowngradeID          *int64
+	TriggerKind          string
+	TurnIndex            int
+	TurnHash             string
+	SubjectModel         string
+	CurrentMessage       string
+	RecentCommands       []string
+	DeterministicSignals []string
+}
+
+type modelWatchTakeoverJob struct {
+	DowngradeID int64
 }

@@ -41,54 +41,38 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		return
 	}
 	exe := hookExe()
-	if exe == "wp" || throwawayBuild(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
-		return
-	}
 	name := adapter.Name()
 	wantSchema := adapter.SchemaVersion()
-	due := func(h *hooksInstalled) bool {
-		if h != nil && time.Since(h.Tried) < hookRefreshEvery {
-			return false
-		}
-		if h == nil || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe) {
-			return true
-		}
-		if name == "antigravity" {
+	if name == "antigravity" {
+		cur := c.freshState()
+		if h := cur.HarnessHooks[name]; h != nil && h.Schema >= wantSchema && time.Since(h.Tried) >= hookRefreshEvery {
 			if ch, err := syncAntigravityHookSkills(false, true); err == nil && ch {
-				return true
+				wantSchema = h.Schema + 1
 			}
 		}
-		return false
 	}
-	if !due(c.state.HarnessHooks[name]) {
+	path, ok := c.claimHookRefresh(
+		exe,
+		wantSchema,
+		func() string {
+			home, _ := os.UserHomeDir()
+			return adapter.ConfigPath(home, os.Getenv)
+		},
+		func(s *State) *hooksInstalled { return s.HarnessHooks[name] },
+		func(s *State) *hooksInstalled {
+			if s.HarnessHooks == nil {
+				s.HarnessHooks = map[string]*hooksInstalled{}
+			}
+			if s.HarnessHooks[name] == nil {
+				s.HarnessHooks[name] = &hooksInstalled{}
+			}
+			return s.HarnessHooks[name]
+		},
+	)
+	if !ok {
 		return
 	}
-	var path string
-	claimed := false
-	_ = c.updateState(func(s *State) {
-		if s.HarnessHooks == nil {
-			s.HarnessHooks = map[string]*hooksInstalled{}
-		}
-		if !due(s.HarnessHooks[name]) {
-			return
-		}
-		if s.HarnessHooks[name] == nil {
-			s.HarnessHooks[name] = &hooksInstalled{}
-		}
-		s.HarnessHooks[name].Tried = time.Now()
-		path, claimed = s.HarnessHooks[name].Settings, true
-	})
-	if !claimed {
-		return
-	}
-	if path == "" {
-		home, _ := os.UserHomeDir()
-		path = adapter.ConfigPath(home, os.Getenv)
-	}
-	if path == "" {
-		return
-	}
-	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
+	res, err := installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
 	if err != nil || !res.Present {
 		return
 	}
@@ -120,7 +104,7 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 		return fmt.Errorf("could not determine hook config path for %s", adapter.Label())
 	}
 	exe := hookExe()
-	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
+	res, err := installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
 	if err != nil {
 		return err
 	}

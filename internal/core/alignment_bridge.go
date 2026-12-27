@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/alignment"
 	"git.jmann.me/claude/waypoint/internal/core/decide"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 )
 
 // Behavioral alignment types re-exported from internal/core/alignment so
@@ -379,7 +381,7 @@ func (p *paidGatewayDecider) Decide(ctx context.Context, req decide.Request) (*d
 	}
 	cctx, sink := withUsageSink(ctx)
 	start := time.Now()
-	ans, model, err := p.s.decideGateway(cctx, "alignment", req.State, jqs, false, false)
+	ans, model, err := p.s.decideGateway(cctx, "alignment", req.State, jqs, false)
 	tin, tout := sink.tokens()
 	if err != nil {
 		return nil, err
@@ -880,4 +882,14 @@ func (s *Service) initAlignment(forgeEgress EgressPolicy) {
 		Nudges:   &alignmentNudgeSink{s: s},
 	})
 	s.alignmentService = alignment.NewService(s.alignmentStore)
+}
+
+func modelWatchExcludeFor(subjectModel string) []string {
+	var out []string
+	for _, g := range append(gatewayExcludeFor(subjectModel), modelwatch.GatewayExcludePatterns(subjectModel)...) {
+		if !slices.Contains(out, g) {
+			out = append(out, g)
+		}
+	}
+	return out
 }

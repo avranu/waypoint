@@ -30,12 +30,12 @@ const (
 // same provider lineage, and reasoning effort compared across any pair in the
 // same tier).
 //
-// Tier 1 (fast/small):  haiku, gemini-flash, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
+// Tier 1 (fast/small):  haiku, gemini-flash, gemini-helium, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
 // Tier 2 (mid/pro):     sonnet, gemini-carbon, gemini-argon, gemini-orchestrator, gemini-pro, grok, gpt-4
 // Tier 3 (flagship):    opus, gemini-neon, gemini-hydrogen, gpt (GPT-5+ / Codex), o-series (o3/o4)
 // Tier 4 (apex):        fable, mythos
 var tiers = [][]string{
-	{"haiku", "gemini-flash", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
+	{"haiku", "gemini-flash", "gemini-helium", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
 	{"sonnet", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "grok", "gpt-4"},
 	{"opus", "gemini-neon", "gemini-hydrogen", "gpt", "o-series"},
 	{"fable", "mythos"},
@@ -43,6 +43,54 @@ var tiers = [][]string{
 
 // claudeFamilies are the Claude model lines matched by substring.
 var claudeFamilies = []string{"haiku", "sonnet", "opus", "fable", "mythos"}
+
+// rankedRepresentatives names one plain model id per ranked family that
+// Parse reads back as that family (WP-6118.1). "o-mini" parses via "o1-mini"
+// (the o-series matcher keys on the o1/o3/o4 tokens), and "gpt-5"/"gpt-4"
+// pin the version-refined OpenAI tiers.
+var rankedRepresentatives = map[string]string{
+	"haiku":               "claude-haiku",
+	"sonnet":              "claude-sonnet",
+	"opus":                "claude-opus",
+	"fable":               "claude-fable",
+	"mythos":              "claude-mythos",
+	"gemini-flash":        "gemini-flash",
+	"gemini-helium":       "gemini-helium",
+	"gemini-carbon":       "gemini-carbon",
+	"gemini-argon":        "gemini-argon",
+	"gemini-orchestrator": "gemini-orchestrator",
+	"gemini-pro":          "gemini-pro",
+	"gemini-neon":         "gemini-neon",
+	"gemini-hydrogen":     "gemini-hydrogen",
+	"grok":                "grok",
+	"grok-mini":           "grok-mini",
+	"gpt":                 "gpt-5",
+	"gpt-4":               "gpt-4",
+	"gpt-mini":            "gpt-mini",
+	"gpt-oss":             "gpt-oss",
+	"o-series":            "o3",
+	"o-mini":              "o1-mini",
+	"deepseek-flash":      "deepseek-flash",
+}
+
+// RankedFamilyModels returns one parsed Model per ranked family, weakest
+// tier first. Versions are stripped from every candidate (WP-6124.1): a
+// versioned representative ("gpt-5", "o3") would compare weaker than a
+// newer same-lineage finder and poison satisfiability, so tier alone
+// decides comparisons against candidates — exactly the existence question
+// cross-family verification satisfiability asks (WP-6118.1). Names are
+// kept for gateway-family derivation by callers.
+func RankedFamilyModels() []Model {
+	out := make([]Model, 0, len(rankedRepresentatives))
+	for _, tier := range tiers {
+		for _, fam := range tier {
+			m := Parse(rankedRepresentatives[fam], "")
+			m.Major, m.Minor = 0, 0
+			out = append(out, m)
+		}
+	}
+	return out
+}
 
 // rank maps each ranked family to its 1-based tier rank, and lineage maps
 // families whose version numbers are directly comparable (e.g. fable 5.2 vs
@@ -58,7 +106,7 @@ var rank, lineage = func() (map[string]int, map[string]string) {
 		}
 	}
 	// Versions are comparable within one provider, not just one family.
-	for _, f := range []string{"gemini-flash", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "gemini-neon", "gemini-hydrogen"} {
+	for _, f := range []string{"gemini-flash", "gemini-helium", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "gemini-neon", "gemini-hydrogen"} {
 		l[f] = "gemini"
 	}
 	for _, f := range []string{"gpt-mini", "gpt-oss", "o-mini", "gpt-4", "gpt", "o-series"} {
@@ -160,6 +208,8 @@ func matchFamily(low string) (fam string, at, kwLen int) {
 			return "gemini-hydrogen", i, len("gemini")
 		case hasWord(low, "flash"):
 			return "gemini-flash", i, len("gemini")
+		case hasWord(low, "helium"):
+			return "gemini-helium", i, len("gemini")
 		case hasWord(low, "carbon"):
 			return "gemini-carbon", i, len("gemini")
 		case hasWord(low, "argon"):
@@ -309,7 +359,7 @@ func StripProviderPrefixes(model string) string {
 			break
 		}
 		switch strings.ToLower(strings.TrimSpace(head)) {
-		case "gateway", "openllms", "cursor", "claude", "anthropic", "anthropic-credits", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
+		case "gateway", "openllms", "cursor", "claude", "anthropic", "anthropic-credits", "bedrock", "google", "openai", "opencode", "openrouter", "antigravity", "codex", "xai", "deepseek", "mistral", "meta":
 			s = strings.TrimSpace(rest)
 			continue
 		}

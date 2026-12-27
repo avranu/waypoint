@@ -356,7 +356,14 @@ func (s *Service) flowHistory(ctx context.Context, pr flowPull, now, linesFrom i
 
 // noteBabysitWait records a change of what a babysit waits for.
 func noteBabysitWait(ctx context.Context, t *tx, prID, babysitID int64, state, wait string, at int64) error {
-	_, err := t.ExecContext(ctx, `INSERT INTO babysit_waits(pr_id, babysit_id, state, wait, at) VALUES (?,?,?,?,?)`, prID, babysitID, state, wait, at)
+	return noteBabysitWaitMeta(ctx, t, prID, babysitID, state, wait, "", "", at)
+}
+
+// noteBabysitWaitMeta records a babysit state/wait change with optional
+// structured needs_person trigger metadata (WP-2734).
+func noteBabysitWaitMeta(ctx context.Context, t *tx, prID, babysitID int64, state, wait, reasonKind, triggerSite string, at int64) error {
+	_, err := t.ExecContext(ctx, `INSERT INTO babysit_waits(pr_id, babysit_id, state, wait, reason_kind, trigger_site, at) VALUES (?,?,?,?,?,?,?)`,
+		prID, babysitID, state, wait, reasonKind, triggerSite, at)
 	return err
 }
 

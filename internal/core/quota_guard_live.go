@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 )
 
 // Live guard events; each reaches only its user.
@@ -286,11 +288,11 @@ type PulseInput struct {
 
 // PulseResult is the pause, guard, pending-bundle, and active downgrade-stop hints for the hooks' local copy.
 type PulseResult struct {
-	Pause                *AgentPause                       `json:"pause"`
-	Guard                *GuardState                       `json:"guard"`
-	Pending              []string                          `json:"pending"`
-	DowngradeStops       map[string]HookDowngradeDirective `json:"downgrade_stops,omitempty"`
-	DowngradeStopsSynced bool                              `json:"downgrade_stops_synced,omitempty"`
+	Pause                *AgentPause                                  `json:"pause"`
+	Guard                *GuardState                                  `json:"guard"`
+	Pending              []string                                     `json:"pending"`
+	DowngradeStops       map[string]modelwatch.HookDowngradeDirective `json:"downgrade_stops,omitempty"`
+	DowngradeStopsSynced bool                                         `json:"downgrade_stops_synced,omitempty"`
 }
 
 // SessionPulse records a machine's sessions' spend and the guard's trips,

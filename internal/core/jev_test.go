@@ -18,11 +18,12 @@ import (
 // answers each question with yes, as given in yes (0 when unset), or
 // answers every request with status.
 type fakeJev struct {
-	mu     sync.Mutex
-	yes    map[string]float64
-	status int
-	bodies []map[string]any
-	chat   *fakeGateway
+	mu       sync.Mutex
+	yes      map[string]float64
+	status   int
+	bodies   []map[string]any
+	chat     *fakeGateway
+	onDecide func(*http.Request)
 }
 
 func (j *fakeJev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -30,11 +31,17 @@ func (j *fakeJev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		j.chat.ServeHTTP(w, r)
 		return
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
 	var body map[string]any
 	json.NewDecoder(r.Body).Decode(&body)
+	j.mu.Lock()
 	j.bodies = append(j.bodies, body)
+	hook := j.onDecide
+	j.mu.Unlock()
+	if hook != nil {
+		hook(r)
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if j.status != 0 {
 		w.WriteHeader(j.status)
 		w.Write([]byte(`{"error":{"message":"this API key may not use \"jev-latest\"","type":"permission_error","code":"permission"}}`))

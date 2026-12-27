@@ -65,6 +65,7 @@ type Loaded struct {
 	ServiceFields int
 	ServiceMeths  int
 	TypeErrors    int
+	firstTypeErr  error
 }
 
 // Load type-checks the package in dir (as built for linux/amd64 without cgo,
@@ -81,13 +82,14 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 		t0 = time.Now()
 	}
 
-	out, err := goList(abs, "-json=ImportPath,GoFiles", ".")
+	out, err := goList(abs, "-json=ImportPath,GoFiles,Imports", ".")
 	if err != nil {
 		return nil, err
 	}
 	var info struct {
 		ImportPath string
 		GoFiles    []string
+		Imports    []string
 	}
 	if err := json.Unmarshal(out, &info); err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
@@ -99,14 +101,26 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 		return nil, fmt.Errorf("sizes: %w", err)
 	}
 
-	eout, err := goList(abs, "-export", "-deps", "-f", "{{.ImportPath}}|{{.Export}}", ".")
-	if err != nil {
-		return nil, err
-	}
+	// Only ask go list for export data of imported dependencies, never for "."
+	// itself: we parse and type-check the target package from source below, so
+	// compiling the target package would waste work on every edit to it.
 	exports := map[string]string{}
-	for _, ln := range strings.Split(strings.TrimSpace(string(eout)), "\n") {
-		if p, e, ok := strings.Cut(ln, "|"); ok && e != "" {
-			exports[p] = e
+	var imports []string
+	for _, p := range info.Imports {
+		if p != "C" {
+			imports = append(imports, p)
+		}
+	}
+	if len(imports) > 0 {
+		args := append([]string{"-export", "-deps", "-f", "{{.ImportPath}}|{{.Export}}", "--"}, imports...)
+		eout, err := goList(abs, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, ln := range strings.Split(strings.TrimSpace(string(eout)), "\n") {
+			if p, e, ok := strings.Cut(ln, "|"); ok && e != "" {
+				exports[p] = e
+			}
 		}
 	}
 	lap("export data")
@@ -139,6 +153,9 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 	ti := &types.Info{Uses: map[*ast.Ident]types.Object{}}
 	conf := types.Config{Importer: imp, Error: func(e error) {
 		ld.TypeErrors++
+		if ld.firstTypeErr == nil {
+			ld.firstTypeErr = e
+		}
 		if ld.TypeErrors <= 3 {
 			_, _ = fmt.Fprintln(log, "coremap: typecheck:", e)
 		}

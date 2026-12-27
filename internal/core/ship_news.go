@@ -537,6 +537,18 @@ func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branc
 				continue
 			}
 		}
+		if strings.HasPrefix(m.stepKey, "stage:") {
+			stale, err := s.queuedWakeupStale(ctx, s.db.R, session, m.stepKey)
+			if err != nil {
+				return nil, err
+			}
+			if stale {
+				if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); cerr != nil {
+					s.log.WarnContext(ctx, "shipNewsNow: cancel stale stage wakeup", "session", session, "message", m.ID, "step_key", m.stepKey, "err", cerr)
+				}
+				continue
+			}
+		}
 		if task != 0 {
 			if n, bound := messageTask(ctx, s.db.R, m.stepKey); bound && n == task {
 				found = append(found, m)

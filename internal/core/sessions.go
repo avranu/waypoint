@@ -257,7 +257,7 @@ type HookEvent struct {
 	// SafetySignals carries provider safety classifier refusals or silent
 	// requested-vs-served model mismatches observed from the local transcript
 	// tail during a hook invocation (WP-2694).
-	SafetySignals []HookSafetySignal `json:"safety_signals,omitempty"`
+	SafetySignals []modelwatch.HookSafetySignal `json:"safety_signals,omitempty"`
 	// RecentCommands carries shell/tool commands executed during this turn
 	// (extracted from the local transcript tail at Stop, redacted and omitted
 	// under --no-prompts) so Model Watch can detect silent git-revert/subversion
@@ -343,7 +343,7 @@ type HookResult struct {
 	BundlePending bool `json:"bundle_pending,omitempty"`
 	// DowngradeStop directs CLI hooks to immediately stop the session because
 	// its model downgraded under the user's Model Watch policy (WP-2694).
-	DowngradeStop *HookDowngradeDirective `json:"downgrade_stop,omitempty"`
+	DowngradeStop *modelwatch.HookDowngradeDirective `json:"downgrade_stop,omitempty"`
 	// DowngradeStopUnknown is true when the server could not verify active
 	// downgrade stops (e.g., DB query error); hooks must NOT clear local stops.
 	DowngradeStopUnknown bool `json:"downgrade_stop_unknown,omitempty"`
@@ -664,7 +664,7 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 					}
 					allow = !locked
 				} else {
-					allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+					allow = weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(model, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(existingModel, ""), at))
 				}
 				if allow {
 					sets = append(sets, "model = ?")
@@ -864,7 +864,7 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 					allow = !locked
 				}
 			} else {
-				allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+				allow = weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(model, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(existingModel, ""), at))
 			}
 			if allow {
 				if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET model = ? WHERE id = ?`, model, sessionID); err != nil {
@@ -2073,11 +2073,43 @@ func agentLabel(actor *Actor, cli string) string {
 	return cmp(harness.AgentForCLI(name), name)
 }
 
+// cleanSpawnedBy validates a session's spawned_by claim. For scout:<parent>,
+// it requires a non-empty distinct parent session belonging to actor on the
+// same machine so a caller cannot forge cross-user or self parent claims.
+func (s *Service) cleanSpawnedBy(ctx context.Context, q queryer, actor *Actor, machine, sessionID, raw string) (string, error) {
+	sp := strings.TrimSpace(raw)
+	if sp == "" || len(sp) > 220 {
+		return "", nil
+	}
+	parent, isScout := strings.CutPrefix(sp, ScoutSpawnedByPrefix)
+	if !isScout {
+		return sp, nil
+	}
+	parent = strings.TrimSpace(parent)
+	if parent == "" || parent == strings.TrimSpace(sessionID) {
+		return "", nil
+	}
+	var exists int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`,
+		actor.ID(), machine, parent).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return ScoutSpawnedByPrefix + parent, nil
+}
+
 // touchSession registers the session (or updates its place and last-seen
 // time) for a hook event.
 func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *HookEvent) (*AgentSession, bool, error) {
 	at := s.hookTime(ev)
 	machine := cmp(strings.TrimSpace(ev.Machine), "unknown")
+	sp, err := s.cleanSpawnedBy(ctx, t, actor, machine, ev.SessionID, ev.SpawnedBy)
+	if err != nil {
+		return nil, false, err
+	}
 	x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cli_id = ?`,
 		actor.ID(), machine, ev.SessionID), at)
 	created := false
@@ -2094,7 +2126,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		}
 		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp, spawned_by, t3_thread_id, tmux_pane)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, strings.TrimSpace(ev.SpawnedBy), initT3, initPane)
+			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, sp, initT3, initPane)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2109,7 +2141,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// job's session takes it over.
 	sets, args := seenSets(at)
 	sets, args = append(sets, "runner_job = nullif(?, 0)"), append(args, actor.RunnerJob)
-	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
+	if sp != "" {
 		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
 	}
 	tid := cleanT3ThreadID(ev.T3ThreadID)
@@ -2229,7 +2261,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		case ev.Event == "SessionStart" && (created || (!nonClaude && ev.Source == "resume" && at >= x.LastSeenAt.UnixMilli())):
 			allowModel = true
 		case claim && x.Model != "" &&
-			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
+			weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(evModel, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(x.Model, ""), x.StartedAt.UnixMilli())):
 			allowModel = true
 		case x.Model == "" && (bareSwitch || ((ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking)):
 			locked, err := modelUnknownLocked(ctx, t, x.ID)
@@ -2644,6 +2676,13 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				WHERE active_issue IS NOT NULL AND state = ? AND next_session = ?`, StepStarted, x.ID); err != nil {
 				s.log.WarnContext(ctx, "clear active dispatch at session end", "session", x.ID, "err", err)
 			}
+			// Release structured stage session ownership when a session ends cleanly
+			// (non-/clear; /clear migrates ownership via carryOverClear) (WP-2679).
+			if s.stages != nil {
+				if err := s.stages.UnbindSessionTx(ctx, t.Tx, 0, x.ID); err != nil {
+					return err
+				}
+			}
 		}
 		s.maybeEmitModelWatchAuditTx(ctx, t, x, ev, at)
 		t.emit(sessionEvent(EvSessionEnded, x, map[string]any{"reason": ev.EndReason}))
@@ -2668,14 +2707,14 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 	var err error
 	if ended {
 		from = x.ID
-		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.id != ? AND s.ended_at IS NULL
+		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.t3_thread_id = ? AND s.id != ? AND s.ended_at IS NULL
 			AND s.started_at BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id AND e.kind = 'started' AND e.detail = 'clear')
-			ORDER BY s.started_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&to)
+			ORDER BY s.started_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.T3ThreadID, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&to)
 	} else {
 		to = x.ID
-		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.id != ? AND s.state = 'ended'
+		err = t.QueryRowContext(ctx, `SELECT s.id FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cwd = ? AND s.t3_thread_id = ? AND s.id != ? AND s.state = 'ended'
 			AND s.ended_at BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id AND e.kind = 'ended' AND e.detail = 'clear')
-			ORDER BY s.ended_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&from)
+			ORDER BY s.ended_at DESC LIMIT 1`, x.userID, x.Machine, x.Cwd, x.T3ThreadID, x.ID, at-clearWindow.Milliseconds(), at+clearWindow.Milliseconds()).Scan(&from)
 	}
 	if errors.Is(err, sql.ErrNoRows) || x.Cwd == "" {
 		return nil
@@ -2684,8 +2723,7 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 	}
 	for _, q := range []string{
 		`UPDATE babysits SET session_id = ? WHERE session_id = ? AND ended_at IS NULL`,
-		`UPDATE session_messages SET session_id = ? WHERE session_id = ? AND state = 'queued' AND (step_key LIKE 'babysit:%' OR step_key LIKE 'stage:%')`,
-		`UPDATE structured_stage_runs SET session_id = ? WHERE session_id = ? AND state IN ('working', 'reviewing', 'revising')`,
+		`UPDATE session_messages SET session_id = ? WHERE session_id = ? AND state = 'queued' AND step_key LIKE 'babysit:%'`,
 		`UPDATE agent_runs SET session_id = ? WHERE session_id = ? AND (ended_at IS NULL OR (outcome = 'paused'
 			AND id = (SELECT max(id) FROM agent_runs r WHERE r.issue_id = agent_runs.issue_id AND r.agent = agent_runs.agent)))`,
 	} {
@@ -2693,7 +2731,72 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 			return err
 		}
 	}
-	return nil
+	// Carry open and undelivered requests across /clear so requests filed
+	// without --issue stay attached to the /clear successor (Audit 6318.1).
+	if _, err := t.ExecContext(ctx, `UPDATE requests SET session_id = ?
+		WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND via = ''`, to, from, x.userID); err != nil {
+		return err
+	}
+	if s.stages != nil {
+		if err := s.stages.CarryOverSessionTx(ctx, t.Tx, from, to); err != nil {
+			return err
+		}
+	}
+	// Re-check queued wakeups (stage, safety_release, request, pr_merge) and
+	// waiting PR-merge watches against threadWakeupCurrent before carrying them
+	// across /clear, matching moveOrphanMessages and rehomeThreadWakeups
+	// (Audit 6036.3).
+	wrows, err := t.QueryContext(ctx, `SELECT id, step_key FROM session_messages
+		WHERE session_id = ? AND state = 'queued'
+		  AND (step_key LIKE 'stage:%' OR step_key LIKE 'safety_release:%' OR step_key LIKE 'request:%' OR step_key LIKE 'pr_merge:%')
+		ORDER BY id`, from)
+	if err != nil {
+		return err
+	}
+	type clearMsg struct {
+		id  int64
+		key string
+	}
+	var wakeups []clearMsg
+	for wrows.Next() {
+		var m clearMsg
+		if serr := wrows.Scan(&m.id, &m.key); serr != nil {
+			_ = wrows.Close()
+			return serr
+		}
+		wakeups = append(wakeups, m)
+	}
+	err = wrows.Err()
+	_ = wrows.Close()
+	if err != nil {
+		return err
+	}
+	for _, m := range wakeups {
+		if err := s.transferQueuedWakeup(ctx, t, x.userID, to, m.id, from, m.key, false); err != nil {
+			return err
+		}
+	}
+	srows, err := t.QueryContext(ctx, `SELECT id, pr_id, expires_at FROM pr_merge_subscriptions
+		WHERE session_id = ? AND user_id = ? AND state = ? ORDER BY id`, from, x.userID, PRMergeSubWaiting)
+	if err != nil {
+		return err
+	}
+	var subs []mergeWatchTransfer
+	for srows.Next() {
+		var sub mergeWatchTransfer
+		if serr := srows.Scan(&sub.id, &sub.prID, &sub.expiresAt); serr != nil {
+			_ = srows.Close()
+			return serr
+		}
+		sub.fromSessionID = from
+		subs = append(subs, sub)
+	}
+	err = srows.Err()
+	_ = srows.Close()
+	if err != nil {
+		return err
+	}
+	return s.transferPRMergeWatches(ctx, t, x.userID, to, subs)
 }
 
 // afterDispatch runs the parts of dispatch that belong to agent sessions and

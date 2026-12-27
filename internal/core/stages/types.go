@@ -36,6 +36,11 @@ const (
 	StateAborted   = "aborted"
 )
 
+// IsActive reports whether state is an in-flight stage execution state.
+func IsActive(state string) bool {
+	return state == StatePending || state == StateWorking || state == StateReviewing || state == StateRevising
+}
+
 // AutoRecoveredStageReasonPrefix marks structured stage batches that were
 // autonomously archived when a fresh session reclaimed a stale failed stage (WP-2353).
 const AutoRecoveredStageReasonPrefix = "auto-recovered stale failed stage"
@@ -158,15 +163,16 @@ type StrategyDecision struct {
 // ReflexionEntry is one private review-round record persisted on a stage run
 // and injected back into the revision prompt when the stage loops.
 type ReflexionEntry struct {
-	Round      int      `json:"round"`
-	Kind       string   `json:"kind,omitempty"`     // "", "arbiter", or "arbiter_wait" (transient backoff metadata)
-	Decision   string   `json:"decision,omitempty"` // "pass", "retry", "fallback_ship", "fail"
-	Model      string   `json:"model,omitempty"`
-	AuditID    int64    `json:"audit_id,omitempty"`
-	Findings   int      `json:"findings"`
-	Notes      []string `json:"notes,omitempty"`
-	At         int64    `json:"at"`
-	RetryAfter int64    `json:"retry_after,omitempty"` // unix ms before retrying an arbiter_wait entry
+	Round         int      `json:"round"`
+	Kind          string   `json:"kind,omitempty"`     // "", "arbiter", or "arbiter_wait" (transient backoff metadata)
+	Decision      string   `json:"decision,omitempty"` // "pass", "retry", "fallback_ship", "fail"
+	Model         string   `json:"model,omitempty"`
+	AuditID       int64    `json:"audit_id,omitempty"`
+	Findings      int      `json:"findings"`
+	Notes         []string `json:"notes,omitempty"`
+	At            int64    `json:"at"`
+	RetryAfter    int64    `json:"retry_after,omitempty"`    // unix ms before retrying an arbiter_wait entry
+	AuthorSession int64    `json:"author_session,omitempty"` // bound session ID at failure time for anti-self-reset after unbind (WP-2679)
 }
 
 // StageRun is one persisted stage row for an issue's structured workflow.

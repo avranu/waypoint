@@ -10,7 +10,18 @@ import (
 // ReflexionKindArbiterWait marks internal transient arbiter backoff metadata
 // persisted on a reviewing stage while waiting for a gateway cooldown or
 // transient provider outage to clear (WP-2521).
-const ReflexionKindArbiterWait = "arbiter_wait"
+// ReflexionKindSessionOwner records private submitting-session attribution so
+// anti-self-reset survives unbinding during StateReviewing (WP-2679).
+const (
+	ReflexionKindArbiterWait  = "arbiter_wait"
+	ReflexionKindSessionOwner = "session_owner"
+)
+
+// IsInternalReflexionKind reports whether kind is private internal stage
+// metadata that must never be injected into agent or reviewer prompts.
+func IsInternalReflexionKind(kind string) bool {
+	return kind == ReflexionKindArbiterWait || kind == ReflexionKindSessionOwner
+}
 
 // Computed ActionHint values populated on sanitized blind stage views.
 const (
@@ -22,7 +33,7 @@ const (
 
 func hasDeliverableReflexion(entries []ReflexionEntry) bool {
 	for _, e := range entries {
-		if e.Kind == ReflexionKindArbiterWait || len(e.Notes) == 0 {
+		if IsInternalReflexionKind(e.Kind) || len(e.Notes) == 0 {
 			continue
 		}
 		for _, n := range e.Notes {
