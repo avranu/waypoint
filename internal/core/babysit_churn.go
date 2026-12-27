@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,44 +16,32 @@ import (
 )
 
 const (
-	// prChurnDiagnoseSource identifies bounded one-shot architectural diagnosis
-	// runner jobs automatically dispatched when a PR enters CHURN HOLD (WP-2953).
-	prChurnDiagnoseSource = "pr_churn_diagnose"
-
 	// EvPRChurnDiagnoseDispatched is emitted when Waypoint dispatches a bounded
-	// one-shot architectural diagnosis job for a churn-held PR (WP-2953).
+	// one-shot architectural diagnosis round for a churn-held PR (WP-2953).
 	EvPRChurnDiagnoseDispatched = "pr.churn_diagnose_dispatched"
 
-	// churnDiagnoseTimeout caps automatic one-shot architectural diagnosis jobs
-	// at 30 minutes so a stalled diagnosis cannot monopolize a runner.
+	// EvPRChurnDiagnoseEscalated is emitted when the single automatic CHURN HOLD
+	// architectural diagnosis round finishes without recording a verdict and
+	// escalates the PR to a person (WP-2953).
+	EvPRChurnDiagnoseEscalated = "pr.churn_diagnose_escalated"
+
+	// churnDiagnoseTimeout caps automatic one-shot architectural diagnosis
+	// rounds at 30 minutes (one-third of assessorJobTimeout's 90m) so a single
+	// diagnostic pass cannot monopolize a runner.
 	churnDiagnoseTimeout = 30 * 60
 
 	// churnDiagnoseTimeline caps the chronological finding timeline embedded in
-	// the diagnosis prompt.
+	// the diagnosis prompt (twice prchurn.RenderAssessorSection's 12 KB default
+	// to retain full multi-round history on heavily churning PRs).
 	churnDiagnoseTimeline = 24_000
-
-	// churnDiagnoseWaitPrefix starts the babysit wait while an automatic
-	// architectural diagnosis job is queued or running.
-	churnDiagnoseWaitPrefix = "running automatic architectural diagnosis"
 )
 
-// churnDiagnoseRecord persists the single automatic diagnosis attempt allowed
-// per churn escalation epoch (0 before any diagnosis, else LatestDiagnosis.ID)
-// so runner_jobs retention pruning can never cause a dispatch loop.
-type churnDiagnoseRecord struct {
-	Epoch        int64     `json:"epoch"`
-	JobID        int64     `json:"job_id"`
-	HeadSHA      string    `json:"head_sha"`
-	DispatchedAt time.Time `json:"dispatched_at"`
-}
-
-func churnDiagnoseKey(prID int64) string {
-	return fmt.Sprintf("churn_diagnose:%d", prID)
-}
-
-func churnDiagnoseStepKey(prID, epoch int64) string {
-	return fmt.Sprintf("churn-diagnose:%d:%d", prID, epoch)
-}
+// churnHumanHoldLabels and churnHumanHoldTitleMarkers are the explicit human
+// hold markers that block automatic CHURN HOLD diagnosis dispatches (WP-2953).
+var (
+	churnHumanHoldLabels       = []string{"parked", "on-hold", "on hold", "hold", "do-not-merge", "do not merge"}
+	churnHumanHoldTitleMarkers = []string{"[parked]", "[on-hold]", "[on hold]", "[hold]", "[do-not-merge]", "[do not merge]"}
+)
 
 func churnEscalationEpoch(st *PRChurnStatus) int64 {
 	if st != nil && st.LatestDiagnosis != nil {
@@ -63,108 +50,103 @@ func churnEscalationEpoch(st *PRChurnStatus) int64 {
 	return 0
 }
 
-// activeChurnDiagnosisJob returns the ID of any queued or running automatic
-// architectural diagnosis job for prID (0 when none is active).
-func (s *Service) activeChurnDiagnosisJob(ctx context.Context, prID int64) (int64, error) {
-	var id int64
-	err := s.db.R.QueryRowContext(ctx,
-		`SELECT id FROM runner_jobs WHERE source = ? AND source_id = ? AND state IN ('queued','running') ORDER BY id DESC LIMIT 1`,
-		prChurnDiagnoseSource, prID).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	return id, err
-}
-
-// waitForActiveChurnDiagnosis keeps a babysit in BabysitWatching while a
-// one-shot automatic architectural diagnosis job is queued or running for pr,
-// preventing competing babysit rounds from running alongside it.
-func (s *Service) waitForActiveChurnDiagnosis(ctx context.Context, b *Babysit, pr *PullRequest) bool {
-	if pr == nil {
-		return false
-	}
-	jobID, err := s.activeChurnDiagnosisJob(ctx, pr.ID)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read active churn diagnosis job", "pr", pr.ID, "err", err)
-		}
-		return false
-	}
-	if jobID == 0 {
-		return false
-	}
-	s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("%s (job #%d)", churnDiagnoseWaitPrefix, jobID))
-	return true
-}
-
 // churnDiagnosisAttempted reports whether an automatic architectural diagnosis
-// has already been dispatched for pr's current churn escalation epoch — either
-// via a dedicated pr_churn_diagnose job (checked in both server_settings and
-// runner_jobs) or via a ChurnHold Assessor babysit round started after the
-// previous diagnosis. Fails closed on DB read errors so dispatches never loop.
-func (s *Service) churnDiagnosisAttempted(ctx context.Context, b *Babysit, pr *PullRequest, st *PRChurnStatus) (bool, error) {
-	if pr == nil || st == nil {
-		return true, nil
+// has already been completed or dispatched for pr's current churn escalation
+// epoch, using b.Rounds as the single source of truth. Infrastructure failures
+// (usage limits, runner faults, held-job expiry) are uncounted from b.Rounds
+// by recordRoundOutcome so they never permanently burn the single attempt.
+func churnDiagnosisAttempted(b *Babysit, st *PRChurnStatus) bool {
+	if b == nil || st == nil {
+		return true
 	}
 	epoch := churnEscalationEpoch(st)
-
-	raw, err := s.serverSetting(ctx, s.db.R, churnDiagnoseKey(pr.ID))
-	if err != nil {
-		return true, err
+	var since time.Time
+	if st.LatestDiagnosis != nil {
+		since = st.LatestDiagnosis.CreatedAt
 	}
-	if raw != "" {
-		var rec churnDiagnoseRecord
-		if json.Unmarshal([]byte(raw), &rec) == nil && rec.Epoch == epoch && rec.JobID != 0 {
-			return true, nil
+	for _, r := range b.Rounds {
+		if r.ChurnDiagnose && r.ChurnEpoch == epoch {
+			return true
 		}
-	}
-
-	var existing int
-	if err := s.db.R.QueryRowContext(ctx,
-		`SELECT count(*) FROM runner_jobs WHERE source = ? AND source_id = ? AND step_key = ?`,
-		prChurnDiagnoseSource, pr.ID, churnDiagnoseStepKey(pr.ID, epoch)).Scan(&existing); err != nil {
-		return true, err
-	}
-	if existing > 0 {
-		return true, nil
-	}
-
-	if b != nil {
-		var since time.Time
-		if st.LatestDiagnosis != nil {
-			since = st.LatestDiagnosis.CreatedAt
-		}
-		for _, r := range b.Rounds {
-			if r.Assessor && r.ChurnHold && (since.IsZero() || r.At.After(since)) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
-// prHasHumanHoldLabel reports whether pr carries a label signalling a person
-// intentionally put the PR on hold (e.g. do-not-merge, hold, on-hold, parked).
-func prHasHumanHoldLabel(pr *PullRequest) bool {
-	if pr == nil {
-		return false
-	}
-	for _, lbl := range pr.Labels {
-		norm := strings.ToLower(strings.TrimSpace(lbl))
-		for _, hold := range parkedDraftLabels {
-			if norm == hold {
-				return true
-			}
+		if r.Assessor && r.ChurnHold && (since.IsZero() || r.At.After(since)) {
+			return true
 		}
 	}
 	return false
 }
 
-// churnDiagnosisBlockedByHumanOrHold reports whether pr has a human/outside
-// hold, active session, overlap apply, or active babysit round that must block
-// automatic one-shot churn diagnosis dispatch.
-func (s *Service) churnDiagnosisBlockedByHumanOrHold(ctx context.Context, b, bRef *Babysit, pr *PullRequest) bool {
-	if pr == nil || pr.Outside || pr.SupersededAt != nil || pr.ArmedAt == nil {
+// prHasChurnHumanHold reports whether pr carries a label or title marker
+// signalling a person intentionally put the PR on hold (e.g. do-not-merge,
+// [hold], [do-not-merge], parked).
+func prHasChurnHumanHold(pr *PullRequest) bool {
+	if pr == nil {
+		return false
+	}
+	for _, lbl := range pr.Labels {
+		norm := strings.ToLower(strings.TrimSpace(lbl))
+		if slices.Contains(churnHumanHoldLabels, norm) {
+			return true
+		}
+	}
+	titleLower := strings.ToLower(strings.TrimSpace(pr.Title))
+	for _, marker := range churnHumanHoldTitleMarkers {
+		if strings.Contains(titleLower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// isChurnDiagnoseRound reports whether jobID belongs to a ChurnDiagnose round
+// in b.Rounds.
+func isChurnDiagnoseRound(b *Babysit, jobID int64) bool {
+	if b == nil || jobID == 0 {
+		return false
+	}
+	for _, r := range b.Rounds {
+		if r.Job == jobID && r.ChurnDiagnose {
+			return true
+		}
+	}
+	return false
+}
+
+// cancelHeldChurnDiagnosisJob withdraws or cancels an active ChurnDiagnose
+// round job if the PR was disarmed or marked with an explicit human hold
+// (do-not-merge / [hold]) after the round was queued (WP-2953, audit 6955.2).
+func (s *Service) cancelHeldChurnDiagnosisJob(ctx context.Context, b *Babysit, pr *PullRequest, job *RunnerJob) bool {
+	if b == nil || pr == nil || job == nil || !isChurnDiagnoseRound(b, b.JobID) {
+		return false
+	}
+	var why string
+	switch {
+	case pr.ArmedAt == nil:
+		why = "Pull request was disarmed."
+	case prHasChurnHumanHold(pr):
+		why = "Pull request has an explicit human hold label or title marker."
+	default:
+		return false
+	}
+	if job.State == "queued" {
+		if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: "+why, babysitRoundsWithdrawn) {
+			s.setState(ctx, b, pr, BabysitWatching, why)
+			return true
+		}
+	}
+	s.cancelStepJob(context.WithoutCancel(ctx), b.JobID, why)
+	if err := s.setBabysit(ctx, b, map[string]any{"job_id": nil}); err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "clear cancelled churn diagnosis job", "pr", pr.ID, "job", b.JobID, "err", err)
+	}
+	b.JobID = 0
+	s.setState(ctx, b, pr, BabysitWatching, why)
+	return true
+}
+
+// churnDiagnosisBlockedByHumanOrHold reports whether pr or b has a human or
+// outside hold, active session, overlap apply, or active babysit round that
+// must block automatic one-shot churn diagnosis dispatch.
+func (s *Service) churnDiagnosisBlockedByHumanOrHold(ctx context.Context, b *Babysit, pr *PullRequest) bool {
+	if b == nil || pr == nil || pr.Outside || pr.SupersededAt != nil || pr.ArmedAt == nil {
 		return true
 	}
 	if pr.State != "open" && pr.State != "draft" {
@@ -173,111 +155,75 @@ func (s *Service) churnDiagnosisBlockedByHumanOrHold(ctx context.Context, b, bRe
 	if pr.HeadSHA == "" || pr.HeadRef == "" || invalidBabysitPRRefs(pr) != "" {
 		return true
 	}
-	if prHasHumanHoldLabel(pr) {
+	if prHasChurnHumanHold(pr) {
 		return true
+	}
+	if b.JobID != 0 || b.State == BabysitNeedsPerson {
+		return true
+	}
+	if r := lastRound(b); r != nil && r.Parked != "" && r.Reply == "" {
+		if asksPerson(r) && !s.parkQuestionClosed(ctx, b, r) {
+			return true
+		}
+		if len(r.WaitsOn) > 0 {
+			return true
+		}
 	}
 	if active, _ := s.activePROverlapApplyFor(ctx, pr.ID); active != nil {
 		return true
 	}
-	if _, deferring := s.liveSessionOnPR(ctx, bRef, pr); deferring {
+	if _, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 		return true
 	}
-	if comments, err := s.reviewComments(ctx, s.db.R, pr.ID); err != nil {
+	comments, err := s.reviewComments(ctx, s.db.R, pr.ID)
+	if err != nil {
 		return true
-	} else {
-		for _, rc := range comments {
-			if rc.Dealt || rc.Gone || rc.Verdict != VerdictNeedsPerson {
-				continue
-			}
-			byPerson, verr := s.verdictByPerson(ctx, s.db.R, rc.id)
-			if verr != nil || byPerson {
-				return true
-			}
-		}
 	}
-	if b != nil {
-		if b.JobID != 0 {
-			return true
+	for _, rc := range comments {
+		if rc.Dealt || rc.Gone || rc.Verdict != VerdictNeedsPerson {
+			continue
 		}
-		if b.State == BabysitNeedsPerson {
+		byPerson, verr := s.verdictByPerson(ctx, s.db.R, rc.id)
+		if verr != nil || byPerson {
 			return true
-		}
-		if r := lastRound(b); r != nil && r.Parked != "" && r.Reply == "" {
-			if asksPerson(r) && !s.parkQuestionClosed(ctx, b, r) {
-				return true
-			}
-			if len(r.WaitsOn) > 0 {
-				return true
-			}
 		}
 	}
 	return false
 }
 
 // maybeDispatchChurnDiagnosisHeld dispatches a bounded one-shot architectural
-// diagnosis job for pr when CHURN HOLD is active, no diagnosis job is active,
-// no human/outside hold applies, trust boundaries pass, and no automatic
-// diagnosis has yet been attempted for this churn escalation epoch.
+// diagnosis round as a first-class babysit round (source = babysitSource,
+// b.JobID set, round.ChurnDiagnose = true) when an active babysat armed PR is
+// under CHURN HOLD and no automatic diagnosis has been attempted for this churn
+// escalation epoch. Running as a first-class babysit round ensures StopBabysit,
+// protected-file held_patch handling, usage-limit/runner-fault uncounting,
+// live-session/overlap push gating, and merge-blocking while working all apply
+// uniformly (WP-2953).
 // Callers must hold s.babysitLocks.lock(pr.ID).
 func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysit, pr *PullRequest) (int64, bool) {
-	if pr == nil || pr.Outside || pr.SupersededAt != nil || pr.ArmedAt == nil {
-		return 0, false
-	}
-	if pr.State != "open" && pr.State != "draft" {
+	if s.churnDiagnosisBlockedByHumanOrHold(ctx, b, pr) {
 		return 0, false
 	}
 	data, err := s.loadPRChurnData(ctx, pr)
 	if err != nil || data == nil || data.status == nil || !data.status.HoldActive || !data.status.Report.Tripped {
 		return 0, false
 	}
-	if activeID, err := s.activeChurnDiagnosisJob(ctx, pr.ID); err != nil || activeID != 0 {
-		return activeID, false
-	}
-	attempted, err := s.churnDiagnosisAttempted(ctx, b, pr, data.status)
-	if err != nil || attempted {
+	if churnDiagnosisAttempted(b, data.status) {
 		return 0, false
 	}
 
-	bRef := b
-	if b != nil {
-		s.maybeRecoverBabysitOwner(ctx, b, pr, assessorCLI)
-	} else {
-		ownerID := s.babysitOwnerFor(ctx, pr)
-		if ownerID == 0 {
-			ownerID = s.armedOwnerFor(ctx, pr)
-		}
-		if ownerID == 0 {
-			return 0, false
-		}
-		ownerProject, err := s.babysitOwnerProject(ctx, s.db.R, pr, ownerID)
-		if err != nil {
-			return 0, false
-		}
-		u, err := s.userByID(ctx, s.db.R, ownerID)
-		if err != nil || u.Disabled {
-			return 0, false
-		}
-		bRef = &Babysit{
-			PRID:         pr.ID,
-			ownerID:      ownerID,
-			ownerProject: ownerProject,
-			Owner:        UserRef{ID: u.ID, Username: u.Username, DisplayName: cmp(u.DisplayName, u.Username)},
-		}
-	}
-	if s.churnDiagnosisBlockedByHumanOrHold(ctx, b, bRef, pr) {
-		return 0, false
-	}
-	if why, _ := s.babysitGateFor(ctx, bRef, pr); why != "" {
+	s.maybeRecoverBabysitOwner(ctx, b, pr, assessorCLI)
+	if why, _ := s.babysitGateFor(ctx, b, pr); why != "" {
 		return 0, false
 	}
 
-	fb := s.resolveRoundFallbackInfo(ctx, bRef, pr, rungAssessor)
+	fb := s.resolveRoundFallbackInfo(ctx, b, pr, rungAssessor)
 	if fb.fallbackWait != "" || fb.runnersErr != nil {
 		return 0, false
 	}
 	runners := fb.runners
 	if !fb.hasRunners {
-		runners, err = s.ownerRunners(ctx, bRef.ownerID)
+		runners, err = s.ownerRunners(ctx, b.ownerID)
 		if err != nil {
 			return 0, false
 		}
@@ -315,7 +261,7 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 	}
 	protectGlobs, _ := babysitProtectPaths(pr)
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
-	prompt := s.churnDiagnosePrompt(ctx, b, bRef, pr, data)
+	prompt := s.churnDiagnosePrompt(ctx, b, pr, data)
 	in := AgentJob{
 		CLI:            cli,
 		Model:          model,
@@ -339,33 +285,48 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 	epoch := churnEscalationEpoch(data.status)
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
 		Kind:      JobAgent,
-		OwnerID:   bRef.ownerID,
+		OwnerID:   b.ownerID,
 		Input:     raw,
-		Source:    prChurnDiagnoseSource,
-		SourceID:  pr.ID,
-		StepKey:   churnDiagnoseStepKey(pr.ID, epoch),
+		Source:    babysitSource,
+		SourceID:  b.ID,
 		Timeout:   roundWallTimeout(churnDiagnoseTimeout),
 		ProjectID: projectID,
 		Complex:   "PR churn hold architectural diagnosis",
 	})
 	if err != nil {
 		if !errors.Is(err, ErrNoRunner) && readFault(err) {
-			s.log.WarnContext(ctx, "enqueue churn diagnosis job", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+			s.log.WarnContext(ctx, "enqueue churn diagnosis round", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		}
 		return 0, false
 	}
 
-	rec := churnDiagnoseRecord{
-		Epoch:        epoch,
-		JobID:        job.ID,
-		HeadSHA:      pr.HeadSHA,
-		DispatchedAt: s.now(),
+	// Close any open resting park on the previous round so this diagnosis round
+	// takes over cleanly in b.Rounds.
+	prevRounds := slices.Clone(b.Rounds)
+	if n := len(prevRounds); n > 0 && prevRounds[n-1].Parked != "" && prevRounds[n-1].Reply == "" {
+		prevRounds[n-1].Reply = "Woken for automatic one-shot CHURN HOLD architectural diagnosis."
 	}
-	recRaw, _ := json.Marshal(rec)
+	round := BabysitRound{
+		N:             b.Round + 1,
+		SHA:           pr.HeadSHA,
+		At:            s.now(),
+		To:            "runner",
+		Job:           job.ID,
+		CLI:           cli,
+		Model:         model,
+		Effort:        effort,
+		Assessor:      true,
+		ChurnHold:     true,
+		ChurnDiagnose: true,
+		ChurnEpoch:    epoch,
+	}
+	nextRounds := append(prevRounds, round)
+	roundsRaw, _ := json.Marshal(nextRounds)
+
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		if _, err := t.ExecContext(ctx,
-			`INSERT INTO server_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-			churnDiagnoseKey(pr.ID), string(recRaw)); err != nil {
+			`UPDATE babysits SET round = ?, round_sha = ?, job_id = ?, rounds = ?, updated_at = ? WHERE id = ?`,
+			round.N, pr.HeadSHA, job.ID, string(roundsRaw), s.nowMS(), b.ID); err != nil {
 			return err
 		}
 		t.Audit(AuditEntry{
@@ -376,7 +337,7 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 			TargetID:   pr.ID,
 			Target:     fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
 			URL:        pr.URL,
-			Detail:     fmt.Sprintf("dispatched bounded one-shot architectural diagnosis job #%d for CHURN HOLD (epoch %d)", job.ID, epoch),
+			Detail:     fmt.Sprintf("dispatched bounded one-shot architectural diagnosis round %d (job #%d) for CHURN HOLD (epoch %d)", round.N, job.ID, epoch),
 		})
 		t.Emit(&Event{
 			Kind:      EvPRChurnDiagnoseDispatched,
@@ -388,45 +349,117 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 				"number":   pr.Number,
 				"head_sha": pr.HeadSHA,
 				"job_id":   job.ID,
+				"round":    round.N,
 				"epoch":    epoch,
 			},
 		})
 		return nil
 	})
 	if err != nil {
-		s.log.WarnContext(ctx, "record churn diagnosis dispatch", "repo", pr.Repo, "number", pr.Number, "job", job.ID, "err", err)
-		s.cancelStepJob(context.WithoutCancel(ctx), job.ID, "Waypoint couldn't record the churn diagnosis attempt.")
+		s.log.WarnContext(ctx, "record churn diagnosis round", "repo", pr.Repo, "number", pr.Number, "job", job.ID, "err", err)
+		s.cancelStepJob(context.WithoutCancel(ctx), job.ID, "Waypoint couldn't record the churn diagnosis round.")
 		return 0, false
 	}
 
-	s.log.InfoContext(ctx, "dispatched one-shot architectural diagnosis for CHURN HOLD PR",
-		"repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "job", job.ID, "epoch", epoch)
-	if pr.QueuedAt != nil {
-		s.leaveQueueWhy(ctx, pr, churnHoldReason(pr.Number))
-		s.nudgeLine(ctx, pr)
-	}
-	if b != nil {
-		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("%s (job #%d)", churnDiagnoseWaitPrefix, job.ID))
-	}
+	b.Rounds = nextRounds
+	b.Round, b.RoundSHA, b.JobID = round.N, pr.HeadSHA, job.ID
+	s.log.InfoContext(ctx, "dispatched one-shot architectural diagnosis round for CHURN HOLD PR",
+		"repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "round", round.N, "job", job.ID, "epoch", epoch)
+	s.stepOutOfLine(ctx, pr, false, churnHoldReason(pr.Number))
+	s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, round.N, job.ID))
 	return job.ID, true
+}
+
+// escalateUnresolvedChurnDiagnosis runs right after a ChurnDiagnose round
+// finishes without recording a `wp pr diagnose` verdict. Rather than silently
+// resting (or looping), it escalates once to the PR's owner in
+// BabysitNeedsPerson with a park request, notification, and audit event, while
+// setting ParkedChurn so recording a diagnosis later still unparks cleanly and
+// withdraws the request (WP-2953, audit 6955.8, 6955.35).
+func (s *Service) escalateUnresolvedChurnDiagnosis(ctx context.Context, b *Babysit, pr *PullRequest) bool {
+	r := lastRound(b)
+	if r == nil || !r.ChurnDiagnose || r.Outcome == "" || r.Parked != "" || r.Reply != "" || r.Held != nil {
+		return false
+	}
+	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
+		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("waiting for round %d's push to arrive", r.N))
+		return true
+	}
+	if r.Question != "" && r.Because != "" {
+		// The diagnosis agent itself asked a person a concrete question; let
+		// the normal closingLines -> parkBabysit path handle it.
+		return false
+	}
+	held, err := s.churnHeld(ctx, pr)
+	if err != nil || !held {
+		return false
+	}
+
+	why := fmt.Sprintf("automatic one-shot CHURN HOLD diagnosis (round %d, %s) finished without recording a verdict", r.N, cmp(r.Outcome, "no outcome"))
+	r.Question = fmt.Sprintf("Automatic architectural diagnosis (round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed?", r.N, pr.Repo, pr.Number, pr.Number)
+	r.Because = fmt.Sprintf("The single automatic CHURN HOLD diagnosis attempt (%s) ended without clearing the hold; automatic diagnosis is capped at 1 attempt per churn escalation so a person must decide.", cmp(r.Outcome, "no outcome"))
+	s.parkBabysit(ctx, b, pr, why, r.Question, r.Checks, r.Conflict, r.Comments, r.Findings)
+
+	// Mark ParkedChurn=true on this Waypoint-generated escalation so recording
+	// `wp pr diagnose <N>` lifts the escalation and withdraws the request.
+	r.ParkedChurn = true
+	raw, _ := json.Marshal(b.Rounds)
+	if err := s.setBabysit(ctx, b, map[string]any{"rounds": string(raw)}); err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "mark churn escalation round ParkedChurn", "pr", pr.ID, "round", r.N, "err", err)
+	}
+
+	projectID, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+	if perr != nil && readFault(perr) {
+		s.log.WarnContext(ctx, "read project for churn diagnosis escalation", "pr", pr.ID, "err", perr)
+	}
+	if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+		t.Audit(AuditEntry{
+			Action:     "pr.churn_diagnose_escalated",
+			Category:   kernel.AuditControl,
+			ProjectID:  projectID,
+			TargetType: "pr",
+			TargetID:   pr.ID,
+			Target:     fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
+			URL:        pr.URL,
+			Detail:     why,
+		})
+		t.Emit(&Event{
+			Kind:      EvPRChurnDiagnoseEscalated,
+			ProjectID: projectID,
+			New:       strconv.Itoa(r.N),
+			Data: map[string]any{
+				"pr_id":    pr.ID,
+				"repo":     pr.Repo,
+				"number":   pr.Number,
+				"head_sha": pr.HeadSHA,
+				"round":    r.N,
+				"epoch":    r.ChurnEpoch,
+				"outcome":  r.Outcome,
+			},
+		})
+		return nil
+	}); werr != nil {
+		s.log.WarnContext(ctx, "record churn diagnosis escalation event", "pr", pr.ID, "round", r.N, "err", werr)
+	}
+	return true
 }
 
 // churnDiagnosePrompt builds the bounded one-shot architectural diagnosis
 // prompt carrying the PR intent, full finding timeline, hot files/hunks,
 // babysit round history, and explicit `wp pr diagnose` mandate.
-func (s *Service) churnDiagnosePrompt(ctx context.Context, b, bRef *Babysit, pr *PullRequest, data *prChurnData) string {
+func (s *Service) churnDiagnosePrompt(ctx context.Context, b *Babysit, pr *PullRequest, data *prChurnData) string {
 	var p strings.Builder
 	fmt.Fprintf(&p, "PR %d %s, branch %s (base %s) at %s entered CHURN HOLD.\n\n",
 		pr.Number, promptPRTitle(pr.Title),
 		quoteTitle(untrusted(excerpt(oneLine(pr.HeadRef), 200))),
 		quoteTitle(untrusted(excerpt(oneLine(cmp(pr.BaseRef, "main")), 120))),
 		short(pr.HeadSHA))
-	fmt.Fprintf(&p, "This is a bounded ONE-SHOT automatic architectural diagnosis job (strictly capped to 1 automatic attempt per churn escalation).\n"+
+	fmt.Fprintf(&p, "This is a bounded ONE-SHOT automatic architectural diagnosis round (strictly capped to 1 automatic attempt per churn escalation).\n"+
 		"Your job is to step back from symptom-patching, read the full finding history and hot files/hunks below, identify the structural root cause of the review churn, and unblock this PR cleanly:\n"+
 		"1. Record your architectural diagnosis verdict via:\n"+
 		"   `wp pr diagnose %d --verdict rearchitect|simplify|narrow|defer|proceed -m \"root cause and architectural plan\"`\n"+
 		"2. If a clean structural fix or simplification is straightforward within this bounded run, implement it, verify with targeted tests, and commit (Waypoint pushes committed work when you finish).\n"+
-		"3. If the right architectural tradeoff changes task requirements or requires a product/scope call only a person can make, file a concise request with `wp request ask` instead of symptom-patching.\n"+
+		"3. If the right architectural tradeoff changes task requirements or requires a product/scope call only a person can make, end with `Question:` and `Because:` lines so Waypoint asks the owner instead of patching further.\n"+
 		"%s\n%s\n%s\n%s\n%s\n\n",
 		pr.Number,
 		depLockfilePromptRule(babysitExemptLockfiles(pr), true),
@@ -434,64 +467,11 @@ func (s *Service) churnDiagnosePrompt(ctx context.Context, b, bRef *Babysit, pr 
 		followUpTaskRule,
 		noPollLoopRule,
 		targetedReadRule)
-	s.writeIntent(ctx, &p, bRef, pr)
+	s.writeIntent(ctx, &p, b, pr)
 	p.WriteString(prchurn.RenderAssessorSection(data.status.Report, data.findings, pr.Number, churnDiagnoseTimeline, untrusted))
-	if b != nil {
-		writeAllRounds(&p, b)
-	}
+	writeAllRounds(&p, b)
 	if packet, err := s.assessorPacket(ctx, pr); err == nil && packet != nil && packet.work != "" {
 		p.WriteString(packet.work)
 	}
 	return p.String()
-}
-
-// maybeDispatchChurnDiagnosisIfUnbabysat checks an armed PR that has no active
-// babysit and dispatches 1 bounded architectural diagnosis job if it is under an
-// active CHURN HOLD. Babysat PRs are driven through babysitStepHeld so normal
-// ChurnHold Assessor rounds and babysit locking stay authoritative.
-func (s *Service) maybeDispatchChurnDiagnosisIfUnbabysat(ctx context.Context, prID int64) {
-	if prID == 0 {
-		return
-	}
-	unlock, free := s.babysitLocks.tryLock(prID)
-	if !free {
-		return
-	}
-	defer unlock()
-	b, err := s.activeBabysit(ctx, s.db.R, prID)
-	if err != nil || b != nil {
-		return
-	}
-	pr, err := s.prByID(ctx, s.db.R, prID)
-	if err != nil || pr == nil {
-		return
-	}
-	s.maybeDispatchChurnDiagnosisHeld(ctx, nil, pr)
-}
-
-// checkChurnDiagnosisPRs sweeps armed open/draft PRs without an active babysit
-// so PRs that entered CHURN HOLD outside babysitting (or after a babysit ended)
-// still receive their single automatic architectural diagnosis attempt.
-func (s *Service) checkChurnDiagnosisPRs(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id FROM pull_requests p
-		WHERE p.armed_at IS NOT NULL AND p.state IN ('open','draft') AND p.superseded_at IS NULL AND p.outside = 0
-		  AND NOT EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL)
-		ORDER BY p.updated_at DESC LIMIT 100`)
-	if err != nil {
-		return
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			return
-		}
-		s.maybeDispatchChurnDiagnosisIfUnbabysat(ctx, id)
-	}
 }

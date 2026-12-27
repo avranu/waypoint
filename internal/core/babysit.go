@@ -191,22 +191,24 @@ func (s *Service) markInvalidJob(ctx context.Context, b *Babysit, pr *PullReques
 // BabysitRound is one round: the head it was for, what it was given, who
 // got it and what came of it.
 type BabysitRound struct {
-	N           int       `json:"n"`
-	SHA         string    `json:"sha"`
-	At          time.Time `json:"at"`
-	EndedAt     time.Time `json:"ended_at,omitzero"` // its job finished (WP-1910)
-	Checks      []string  `json:"checks,omitempty"`
-	Conflict    bool      `json:"conflict,omitempty"`
-	Comments    []string  `json:"comments,omitempty"`
-	Findings    []string  `json:"findings,omitempty"`   // audit findings it was given (12.3), WP-355
-	ChurnHold   bool      `json:"churn_hold,omitempty"` // active Layer 1 PR churn hold when dispatched (WP-2289)
-	To          string    `json:"to"`                   // runner, or session (handed over)
-	Job         int64     `json:"job,omitempty"`
-	Why         string    `json:"why,omitempty"`         // why it was handed over
-	Recoverable bool      `json:"recoverable,omitempty"` // handed over due to runner/gate unavailability; auto-recovers once ready (WP-2152)
-	Outcome     string    `json:"outcome,omitempty"`
-	Pushed      bool      `json:"pushed,omitempty"` // its agent's commits were pushed
-	Model       string    `json:"model,omitempty"`  // set when it isn't the babysit's own
+	N             int       `json:"n"`
+	SHA           string    `json:"sha"`
+	At            time.Time `json:"at"`
+	EndedAt       time.Time `json:"ended_at,omitzero"` // its job finished (WP-1910)
+	Checks        []string  `json:"checks,omitempty"`
+	Conflict      bool      `json:"conflict,omitempty"`
+	Comments      []string  `json:"comments,omitempty"`
+	Findings      []string  `json:"findings,omitempty"`       // audit findings it was given (12.3), WP-355
+	ChurnHold     bool      `json:"churn_hold,omitempty"`     // active Layer 1 PR churn hold when dispatched (WP-2289)
+	ChurnDiagnose bool      `json:"churn_diagnose,omitempty"` // bounded one-shot auto-diagnosis round for CHURN HOLD (WP-2953)
+	ChurnEpoch    int64     `json:"churn_epoch,omitempty"`    // LatestDiagnosis.ID when ChurnDiagnose ran (0 before first diagnosis)
+	To            string    `json:"to"`                       // runner, or session (handed over)
+	Job           int64     `json:"job,omitempty"`
+	Why           string    `json:"why,omitempty"`         // why it was handed over
+	Recoverable   bool      `json:"recoverable,omitempty"` // handed over due to runner/gate unavailability; auto-recovers once ready (WP-2152)
+	Outcome       string    `json:"outcome,omitempty"`
+	Pushed        bool      `json:"pushed,omitempty"` // its agent's commits were pushed
+	Model         string    `json:"model,omitempty"`  // set when it isn't the babysit's own
 	// Ran is the model its job ran on when Waypoint raised it from Model, and
 	// EscalatedReason why (WP-2405); the ladder goes by Model.
 	Ran             string `json:"ran,omitempty"`
@@ -1423,7 +1425,6 @@ func (s *Service) CheckBabysits(ctx context.Context) {
 	}
 	ctx = withTipMemo(ctx, &s.baseGen, s.now) // a base shared by many is read once
 	s.enrollArmedBabysits(ctx)
-	s.checkChurnDiagnosisPRs(ctx)
 	// Sweep urgent PRs first, then armed PRs, then unarmed open PRs, then
 	// unarmed drafts last so slow idle drafts cannot delay active merges (WP-2349).
 	// #nosec G202 -- urgentPR is a fixed SQL constant
@@ -1879,6 +1880,9 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			return
 		}
 		if err == nil && job != nil && (job.State == "queued" || job.State == "running") {
+			if s.cancelHeldChurnDiagnosisJob(ctx, b, pr, job) {
+				return
+			}
 			if s.retireSettledRound(ctx, b, pr, job) {
 				goto afterQueuedJob
 			}
@@ -1922,7 +1926,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		s.resumeDeferredPROverlapApplyForPR(ctx, prID)
 	}
 afterQueuedJob:
-	if s.waitForActiveChurnDiagnosis(ctx, b, pr) {
+	if s.escalateUnresolvedChurnDiagnosis(ctx, b, pr) {
 		return
 	}
 	if r := lastRound(b); r != nil && (r.Question != "" || r.Waiting != "") && r.Parked == "" && r.Reply == "" && r.Outcome != "" {

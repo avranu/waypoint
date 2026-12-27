@@ -36,6 +36,10 @@ const (
 	// lineTriedWithin bounds the head sets the line remembers failing.
 	lineTriedWithin = 24 * time.Hour
 	lineTriedMax    = 60
+	// candFailDescPrefix starts the commit-status description lineEjectAct
+	// posts onto a PR head when its merge-line candidate fails; shared with
+	// babysit_base_red.go so candidate-failure detection cannot drift (WP-2953).
+	candFailDescPrefix = "failed on the merge line's candidate "
 )
 
 // lineCandidatesOn: the repo's line builds candidates unless its policy says
@@ -1565,7 +1569,7 @@ func (s *Service) lineEjectAct(ctx context.Context, ls *lineState, a lineAction)
 	name := cmp(p.check.Name, stackContext)
 	if cl, ok := s.Forges.(ForgeChecks); ok && !ownCheck(name) {
 		if err := cl.SetCommitStatus(ctx, ls.f, pr.Repo, pr.HeadSHA, CommitStatusPost{Context: name, State: "failure",
-			Description: excerpt("failed on the merge line's candidate "+st.name(), 140), TargetURL: cmp(p.check.URL, cmp(st.RunURL, pr.URL))}); err != nil {
+			Description: excerpt(candFailDescPrefix+st.name(), 140), TargetURL: cmp(p.check.URL, cmp(st.RunURL, pr.URL))}); err != nil {
 			s.log.WarnContext(ctx, "post a candidate's failure on its head", "pr", pr.ID, "err", err)
 		} else if err := s.refreshHead(ctx, ls.f, pr.Repo, pr.HeadSHA); err != nil {
 			s.log.WarnContext(ctx, "read a head's checks", "pr", pr.ID, "err", err)

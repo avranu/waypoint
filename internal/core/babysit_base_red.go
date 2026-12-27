@@ -7,26 +7,24 @@ import (
 	"strings"
 )
 
-const (
-	baseRedWaitPrefix  = "waiting for failing base check"
-	candFailDescPrefix = "failed on the merge line's candidate "
-)
+const baseRedWaitPrefix = "waiting for failing base check"
 
 func isPushCheck(name string) bool {
 	return strings.HasSuffix(name, " (push)")
 }
 
-// isMergeQueueCandidatePushCheck reports whether failed check c came from a
-// merge-queue candidate push run rather than the PR's own branch: either
-// lineEjectAct stamped it with candFailDescPrefix, or it is a "(push)" check
-// whose corresponding "(pull_request)" check passed (non-skipped) on the same
-// PR head (WP-2953).
-func isMergeQueueCandidatePushCheck(c PRCheck, allChecks []PRCheck) bool {
+// mergeQueueCandidateMatch reports whether failed check c came from a
+// merge-queue candidate push run rather than the PR's own branch, returning
+// the matched rule name ("candidate_desc", "push_with_pr_pass", or "").
+// Only called after obsoleteCandidateBaseSHA confirms a failed queue_stacks
+// candidate exists for pr.HeadSHA, so a PR's own push-only run without a
+// merge-queue candidate can never match (WP-2953, audit 6955.10, 6955.25).
+func mergeQueueCandidateMatch(c PRCheck, allChecks []PRCheck) string {
 	if strings.HasPrefix(c.Description, candFailDescPrefix) {
-		return true
+		return "candidate_desc"
 	}
 	if !isPushCheck(c.Name) {
-		return false
+		return ""
 	}
 	job := checkJob(c.Name)
 	for _, other := range allChecks {
@@ -34,30 +32,40 @@ func isMergeQueueCandidatePushCheck(c PRCheck, allChecks []PRCheck) bool {
 			continue
 		}
 		if checkJob(other.Name) == job && !skippedCheck(CommitCheck{Name: other.Name, State: other.State, Description: other.Description}) {
-			return true
+			return "push_with_pr_pass"
 		}
 	}
-	return false
+	return ""
 }
 
 // allFailedMergeQueueCandidatePush reports whether failedChecks is non-empty
-// and every check in it came solely from a merge-queue candidate push run.
-func allFailedMergeQueueCandidatePush(failedChecks, allChecks []PRCheck) bool {
+// and every check in it came solely from a merge-queue candidate push run,
+// returning the match classification for telemetry.
+func allFailedMergeQueueCandidatePush(failedChecks, allChecks []PRCheck) (string, bool) {
 	if len(failedChecks) == 0 {
-		return false
+		return "", false
 	}
+	kind := ""
 	for _, c := range failedChecks {
-		if !isMergeQueueCandidatePushCheck(c, allChecks) {
-			return false
+		m := mergeQueueCandidateMatch(c, allChecks)
+		if m == "" {
+			return "", false
+		}
+		if kind == "" {
+			kind = m
+		} else if kind != m {
+			kind = "mixed"
 		}
 	}
-	return true
+	return kind, true
 }
 
 // obsoleteCandidateBaseSHA reports whether pr's base branch tip has moved past
-// the base commit of the failed merge-queue candidate for pr.HeadSHA (or past
-// the base commit in place when pr entered rest if no queue_stacks row exists).
-func (s *Service) obsoleteCandidateBaseSHA(ctx context.Context, pr *PullRequest, tip string, r *BabysitRound) (string, bool, error) {
+// the recorded base_sha of the latest failed merge-queue candidate for
+// pr.HeadSHA in queue_stacks. Requires a concrete failed queue_stacks row so
+// a PR's own push failure or a current candidate failure is never mistaken for
+// an obsolete candidate (WP-2953, audit 6955.10, 6955.11, 6955.13).
+func (s *Service) obsoleteCandidateBaseSHA(ctx context.Context, pr *PullRequest, tip string) (string, bool, error) {
 	if pr == nil || tip == "" || pr.BaseRef == "" {
 		return "", false, nil
 	}
@@ -97,17 +105,6 @@ func (s *Service) obsoleteCandidateBaseSHA(ctx context.Context, pr *PullRequest,
 	if err := rows.Err(); err != nil {
 		return "", false, err
 	}
-
-	var headSHA, beforeSHA string
-	var pushedAt int64
-	if err := s.db.R.QueryRowContext(ctx,
-		`SELECT head_sha, before_sha, pushed_at FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND branch = ?`,
-		pr.ForgeID, pr.Repo, pr.BaseRef).Scan(&headSHA, &beforeSHA, &pushedAt); err != nil {
-		return "", false, nil
-	}
-	if sameSHA(headSHA, tip) && beforeSHA != "" && !sameSHA(beforeSHA, tip) && !r.RestedAt.IsZero() && pushedAt > r.RestedAt.UnixMilli() {
-		return beforeSHA, true, nil
-	}
 	return "", false, nil
 }
 
@@ -138,6 +135,9 @@ func (s *Service) wakeRestingPRsForBase(ctx context.Context, forgeID int64, repo
 			ids = append(ids, id)
 		}
 	}
+	if rerr := rows.Err(); rerr != nil && readFault(rerr) {
+		s.log.WarnContext(ctx, "iterate resting PRs for moved base", "repo", repo, "branch", branch, "err", rerr)
+	}
 	rows.Close()
 	for _, id := range ids {
 		s.nudgeBabysit(id, false)
@@ -154,6 +154,9 @@ func (s *Service) wakeRestingPRsForBaseTip(ctx context.Context, forgeID int64, r
 	rows, err := s.db.R.QueryContext(ctx, `SELECT branch FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_sha = ?`,
 		forgeID, repo, sha)
 	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list base branches for settled tip", "repo", repo, "sha", short(sha), "err", err)
+		}
 		return
 	}
 	var branches []string
@@ -162,6 +165,9 @@ func (s *Service) wakeRestingPRsForBaseTip(ctx context.Context, forgeID int64, r
 		if rows.Scan(&branch) == nil && branch != "" {
 			branches = append(branches, branch)
 		}
+	}
+	if rerr := rows.Err(); rerr != nil && readFault(rerr) {
+		s.log.WarnContext(ctx, "iterate base branches for settled tip", "repo", repo, "sha", short(sha), "err", rerr)
 	}
 	rows.Close()
 	for _, branch := range branches {
@@ -414,11 +420,30 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 	} else {
 		// WP-2953: Wake resting PRs whose failed check(s) came solely from an
 		// obsolete merge-queue candidate push run once the base branch moves
-		// past the old candidate base and is no longer failing those jobs.
-		if !resting(r) || tip == "" || anyFailedBaseRed(failed, baseRed) || !allFailedMergeQueueCandidatePush(failedChecks, checks) {
+		// past the failed candidate's recorded base_sha and is no longer
+		// failing or pending-unverified on those jobs (audits 6955.10, 6955.13,
+		// 6955.16, 6955.25).
+		if !resting(r) || tip == "" || anyFailedBaseRed(failed, baseRed) {
 			return false
 		}
-		oldBase, obsolete, oerr := s.obsoleteCandidateBaseSHA(ctx, pr, tip, r)
+		matchKind, ok := allFailedMergeQueueCandidatePush(failedChecks, checks)
+		if !ok {
+			return false
+		}
+		if pending {
+			tipChecks, cerr := s.shaChecks(ctx, pr.ForgeID, pr.Repo, tip)
+			if cerr != nil {
+				if readFault(cerr) {
+					s.log.WarnContext(ctx, "read pending base tip checks before waking obsolete candidate rest", "pr", pr.ID, "err", cerr)
+				}
+				return false
+			}
+			_, tipPassed := baseJobStates(tipChecks)
+			if !allFailedBaseRed(failed, tipPassed) {
+				return false
+			}
+		}
+		oldBase, obsolete, oerr := s.obsoleteCandidateBaseSHA(ctx, pr, tip)
 		if oerr != nil {
 			if readFault(oerr) {
 				s.log.WarnContext(ctx, "check obsolete merge-queue candidate base before waking rest", "pr", pr.ID, "err", oerr)
@@ -428,6 +453,9 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 		if !obsolete {
 			return false
 		}
+		s.log.InfoContext(ctx, "waking resting PR after base superseded obsolete merge-queue candidate push check",
+			"repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "base", pr.BaseRef,
+			"old_base", short(oldBase), "new_base", short(tip), "match", matchKind, "checks", joinAnd(failed))
 		msg = fmt.Sprintf("%s moved from %s to %s, superseding obsolete merge-queue candidate check%s (%s)",
 			cmp(pr.BaseRef, "its base"), short(oldBase), short(tip), plural(len(failed)), joinAnd(failed))
 	}

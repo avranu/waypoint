@@ -391,8 +391,6 @@ func (t *tx) heldJobWanted(ctx context.Context, o sweptJob) (bool, error) {
 			WHERE r.id = ? AND j.id = ? AND r.status IN ('queued', 'running', 'waiting'))`
 	case prReconcileSource:
 		q = `SELECT EXISTS (SELECT 1 FROM pr_overlaps WHERE id = ? AND runner_job_id = ? AND status IN ('queued', 'running', 'applying'))`
-	case prChurnDiagnoseSource:
-		q = `SELECT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = ? AND p.state IN ('open', 'draft') AND p.armed_at IS NOT NULL AND p.outside = 0 AND p.superseded_at IS NULL AND EXISTS (SELECT 1 FROM runner_jobs j WHERE j.id = ? AND j.state IN ('queued', 'running')))`
 	default:
 		return false, nil
 	}

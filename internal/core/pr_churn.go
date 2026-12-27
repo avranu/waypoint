@@ -547,23 +547,11 @@ func (s *Service) RecordPRPushDiff(ctx context.Context, prID int64, prevSHA, sha
 }
 
 // onPRChurnEvent reacts in dispatch to PR pushes by capturing the commit diff
-// between the previous head SHA and the new head SHA into pr_push_diffs, to a
-// recorded diagnosis by looking at the pull request's merge and babysit again,
-// to completed automatic diagnosis jobs by waking the PR's babysit and merge,
-// and to churn-producing review/audit/push events on armed unbabysat PRs.
+// between the previous head SHA and the new head SHA into pr_push_diffs, and
+// to a recorded diagnosis by looking at the pull request's merge again: the
+// diagnosis lifts the churn hold an armed merge or its babysit waits on, and
+// nothing else would look until something unrelated changed.
 func (s *Service) onPRChurnEvent(ctx context.Context, e *Event) {
-	if e.Kind == EvRunnerJobFinished {
-		if src, _ := e.Data["source"].(string); src == prChurnDiagnoseSource {
-			if prID, _ := e.Data["source_id"].(int64); prID != 0 {
-				s.goBG(func() {
-					bg := withoutLineLocks(context.WithoutCancel(ctx))
-					s.maybeAutoMerge(bg, prID)
-					s.nudgeBabysit(prID, false)
-				})
-			}
-		}
-		return
-	}
 	prID := eventPRID(e)
 	if prID == 0 {
 		return
@@ -575,19 +563,13 @@ func (s *Service) onPRChurnEvent(ctx context.Context, e *Event) {
 		})
 		return
 	}
-	if e.Kind == EvPRActivity && e.New == "pushed" {
-		s.goBG(func() {
-			bg := withoutLineLocks(context.WithoutCancel(ctx))
-			s.capturePRPushDiff(bg, prID)
-			s.maybeDispatchChurnDiagnosisIfUnbabysat(bg, prID)
-		})
+	if e.Kind != EvPRActivity || e.New != "pushed" {
 		return
 	}
-	if e.Kind == EvPRComment || e.Kind == EvPRReview || e.Kind == EvBotRun || e.Kind == EvCodeAudit {
-		s.goBG(func() {
-			s.maybeDispatchChurnDiagnosisIfUnbabysat(withoutLineLocks(context.WithoutCancel(ctx)), prID)
-		})
-	}
+	s.goBG(func() {
+		bg := withoutLineLocks(context.WithoutCancel(ctx))
+		s.capturePRPushDiff(bg, prID)
+	})
 }
 
 func (s *Service) capturePRPushDiff(ctx context.Context, prID int64) {

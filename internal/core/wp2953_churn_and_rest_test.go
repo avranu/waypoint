@@ -7,24 +7,6 @@ import (
 	"time"
 )
 
-func churnDiagnoseJobs(t *testing.T, be *bsEnv) []int64 {
-	t.Helper()
-	rows, err := be.s.db.R.QueryContext(be.ctx, `SELECT id FROM runner_jobs WHERE source = ? ORDER BY id`, prChurnDiagnoseSource)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			t.Fatal(err)
-		}
-		out = append(out, id)
-	}
-	return out
-}
-
 func allAgentJobs(t *testing.T, be *bsEnv) []int64 {
 	t.Helper()
 	rows, err := be.s.db.R.QueryContext(be.ctx, `SELECT id FROM runner_jobs WHERE kind = ? ORDER BY id`, JobAgent)
@@ -43,12 +25,21 @@ func allAgentJobs(t *testing.T, be *bsEnv) []int64 {
 	return out
 }
 
+func runnerJobState(t *testing.T, be *bsEnv, jobID int64) string {
+	t.Helper()
+	var st string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
 // WP-2953: When an armed babysat PR hits CHURN HOLD after pre-churn Assessor
 // rounds already exhausted the assessor cap (as on Jess/waypoint#882 and #943),
-// Waypoint must dispatch a bounded one-shot architectural diagnosis job instead
-// of parking silently in BabysitResting — and cap strictly to 1 attempt per
-// churn escalation so it never loops, while allowing 1 fresh diagnosis if
-// post-diagnosis churn re-trips a new escalation.
+// Waypoint must dispatch a bounded one-shot architectural diagnosis round on
+// the babysitter instead of resting silently — cap strictly to 1 attempt per
+// churn escalation and escalate to a person if unresolved, while allowing 1
+// fresh diagnosis if post-diagnosis churn re-trips a new escalation.
 func TestChurnHoldAutoDispatchesOneShotDiagnosisWhenPreChurnAssessorsExhausted(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -87,18 +78,19 @@ func TestChurnHoldAutoDispatchesOneShotDiagnosisWhenPreChurnAssessorsExhausted(t
 	be.s.CheckBabysits(be.ctx)
 	be.s.Wait()
 
-	jobs := churnDiagnoseJobs(t, be)
+	jobs := be.jobs()
 	if len(jobs) != 1 {
 		b := be.babysit()
-		t.Fatalf("expected 1 automatic one-shot diagnosis job when pre-churn assessors exhausted, got %d (state=%q wait=%q)", len(jobs), b.State, b.Wait)
+		t.Fatalf("expected 1 automatic one-shot diagnosis babysit job when pre-churn assessors exhausted, got %d (state=%q wait=%q allJobs=%v)",
+			len(jobs), b.State, b.Wait, allAgentJobs(t, be))
 	}
-	var source string
-	var sourceID int64
-	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT source, source_id FROM runner_jobs WHERE id = ?`, jobs[0]).Scan(&source, &sourceID); err != nil {
-		t.Fatal(err)
+	b := be.babysit()
+	if b.State != BabysitWorking || b.JobID != jobs[0] {
+		t.Fatalf("expected babysit working on diagnosis job #%d, got state=%q job=%d wait=%q", jobs[0], b.State, b.JobID, b.Wait)
 	}
-	if source != "pr_churn_diagnose" || sourceID != pr.ID {
-		t.Fatalf("expected job source=pr_churn_diagnose source_id=%d, got source=%q source_id=%d", pr.ID, source, sourceID)
+	diagRound := lastRound(b)
+	if diagRound == nil || !diagRound.Assessor || !diagRound.ChurnHold || !diagRound.ChurnDiagnose || diagRound.ChurnEpoch != 0 {
+		t.Fatalf("expected first-class ChurnDiagnose round for epoch 0, got %+v", diagRound)
 	}
 	in := be.jobInput(jobs[0])
 	for _, want := range []string{
@@ -112,41 +104,41 @@ func TestChurnHoldAutoDispatchesOneShotDiagnosisWhenPreChurnAssessorsExhausted(t
 			t.Errorf("diagnosis prompt missing %q:\n%s", want, in.Prompt)
 		}
 	}
-	if b := be.babysit(); b.State != BabysitWatching {
-		t.Fatalf("expected babysit watching active diagnosis job, got state=%q wait=%q", b.State, b.Wait)
-	}
 
-	// Repeated sweeps while the diagnosis job is queued/running must not duplicate it.
+	// Repeated sweeps while the diagnosis round is queued/running must not duplicate it.
 	be.s.CheckBabysits(be.ctx)
 	be.s.Wait()
 	if got := len(allAgentJobs(t, be)); got != 1 {
 		t.Fatalf("expected no duplicate diagnosis job while active, got %d", got)
 	}
 
-	// Finish the diagnosis job WITHOUT recording a diagnosis: the PR must NOT
-	// dispatch a second automatic diagnosis job for the same churn escalation.
+	// Finish the diagnosis round WITHOUT recording a diagnosis: must NOT loop,
+	// and MUST escalate to BabysitNeedsPerson with a park request + notification (6955.8).
 	be.finish(jobs[0], false)
 	be.s.CheckBabysits(be.ctx)
 	be.s.Wait()
-	if got := len(churnDiagnoseJobs(t, be)); got != 1 {
-		b := be.babysit()
+	if got := len(allAgentJobs(t, be)); got != 1 {
+		b = be.babysit()
 		t.Fatalf("expected strict 1-attempt cap per churn escalation (no loop), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
 	}
-	if b := be.babysit(); b.State != BabysitResting {
-		t.Fatalf("expected babysit to park/rest cleanly after unsuccessful one-shot diagnosis, got state=%q wait=%q", b.State, b.Wait)
+	b = be.babysit()
+	if b.State != BabysitNeedsPerson {
+		t.Fatalf("expected unresolved one-shot diagnosis to escalate to BabysitNeedsPerson, got state=%q wait=%q", b.State, b.Wait)
+	}
+	if n := openParkQuestions(t, be); n != 1 {
+		t.Fatalf("expected 1 open escalation request for owner, got %d", n)
 	}
 
 	// Another sweep still never loops.
 	be.s.CheckBabysits(be.ctx)
 	be.s.Wait()
-	if got := len(churnDiagnoseJobs(t, be)); got != 1 {
-		t.Fatalf("expected still 1 job on subsequent sweep, got %d", got)
+	if got := len(allAgentJobs(t, be)); got != 1 || be.babysit().State != BabysitNeedsPerson {
+		t.Fatalf("expected escalated PR to stay in needs_person with 1 job, got jobs=%d state=%q", len(allAgentJobs(t, be)), be.babysit().State)
 	}
 
-	// Recording a diagnosis clears epoch 0. Disarm temporarily while seeding
-	// post-diagnosis churn so the PR does not auto-merge before re-tripping
-	// CHURN HOLD (new escalation epoch); verify exactly 1 new diagnosis job is
-	// allowed for the new escalation.
+	// Recording a diagnosis clears epoch 0, lifts the escalation, and withdraws
+	// the escalation request. Disarm temporarily so we can verify a fresh
+	// post-diagnosis churn re-trip gets 1 new diagnosis attempt.
 	be.disarm(pr.Number)
 	if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{
 		Verdict: "simplify",
@@ -155,6 +147,9 @@ func TestChurnHoldAutoDispatchesOneShotDiagnosisWhenPreChurnAssessorsExhausted(t
 		t.Fatalf("RecordPRDiagnosis: %v", err)
 	}
 	be.s.Wait()
+	if n := openParkQuestions(t, be); n != 0 {
+		t.Fatalf("expected escalation request withdrawn once diagnosis recorded, got %d open", n)
+	}
 
 	be.push("post004111")
 	postStart := be.clockNow().Add(time.Minute)
@@ -196,39 +191,34 @@ func TestChurnHoldAutoDispatchesOneShotDiagnosisWhenPreChurnAssessorsExhausted(t
 	be.s.CheckBabysits(be.ctx)
 	be.s.Wait()
 
-	// Because RecordPRDiagnosis lifted the park (setting Reply), the babysit's
-	// assessor budget reset and dispatches 1 fresh ChurnHold Assessor diagnosis
-	// round (job #2) for the new escalation epoch — and when it finishes
-	// without diagnosing, the new escalation is also strictly capped to 1
-	// automatic diagnosis attempt (no looping pr_churn_diagnose job).
-	allJobs := allAgentJobs(t, be)
-	if len(allJobs) != 2 {
-		b := be.babysit()
-		t.Fatalf("expected 1 new diagnosis job for post-diagnosis re-tripped churn escalation (2 total agent jobs), got %d (state=%q wait=%q)", len(allJobs), b.State, b.Wait)
+	jobs = be.jobs()
+	if len(jobs) != 2 {
+		b = be.babysit()
+		t.Fatalf("expected 1 new ChurnHold Assessor job for post-diagnosis re-trip (2 babysit jobs total), got %d (state=%q wait=%q)", len(jobs), b.State, b.Wait)
 	}
-	be.finish(allJobs[1], false)
+	r2 := lastRound(be.babysit())
+	if r2 == nil || !r2.Assessor || !r2.ChurnHold {
+		t.Fatalf("expected round 2 for new churn epoch to be Assessor+ChurnHold, got %+v", r2)
+	}
+	be.finish(jobs[1], false)
 	be.s.CheckBabysits(be.ctx)
 	be.s.Wait()
 	if got := len(allAgentJobs(t, be)); got != 2 {
 		t.Fatalf("expected second escalation also capped at 1 automatic diagnosis attempt, got %d total jobs", got)
 	}
-	if b := be.babysit(); b.State != BabysitResting {
-		t.Fatalf("expected babysit resting after 2nd escalation's single diagnosis attempt, got state=%q wait=%q", b.State, b.Wait)
-	}
 }
 
-// WP-2953: A PR already resting on a pre-churn park (or an armed PR with no
-// babysitter yet) dispatches 1 automatic architectural diagnosis job when CHURN
-// HOLD is active, rather than sitting stranded until RestUntil expires.
-func TestChurnHoldAutoDispatchesOneShotDiagnosisForRestingAndUnbabysatPRs(t *testing.T) {
+// WP-2953: A PR already resting on a pre-churn park dispatches 1 automatic
+// architectural diagnosis round when CHURN HOLD is active rather than sitting
+// stranded until RestUntil expires; stopping the babysitter (StopBabysit) must
+// NEVER dispatch any job (6955.1).
+func TestChurnHoldAutoDispatchesForRestingPRAndRespectsStoppedBabysit(t *testing.T) {
 	t.Run("restingPR", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		be.runnerOnline()
 		pr := be.open()
 		be.start(pr)
 
-		// Put babysit into a pre-churn BabysitResting state for 12h first,
-		// then seed CHURN HOLD on pr.HeadSHA so no setup event dispatches a job.
 		start := be.clockNow().Add(-3 * time.Hour)
 		seedJobHunt376Churn(t, be, pr, 4, start)
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
@@ -264,10 +254,14 @@ func TestChurnHoldAutoDispatchesOneShotDiagnosisForRestingAndUnbabysatPRs(t *tes
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
 
-		jobs := churnDiagnoseJobs(t, be)
+		jobs := be.jobs()
 		if len(jobs) != 1 {
 			b = be.babysit()
-			t.Fatalf("expected resting PR entering CHURN HOLD to dispatch 1 diagnosis job immediately, got %d (state=%q wait=%q)", len(jobs), b.State, b.Wait)
+			t.Fatalf("expected resting PR entering CHURN HOLD to dispatch 1 diagnosis round immediately, got %d (state=%q wait=%q)", len(jobs), b.State, b.Wait)
+		}
+		r := lastRound(be.babysit())
+		if r == nil || !r.ChurnDiagnose || !r.Assessor || !r.ChurnHold {
+			t.Fatalf("expected ChurnDiagnose Assessor round, got %+v", r)
 		}
 		in := be.jobInput(jobs[0])
 		if !strings.Contains(in.Prompt, "wp pr diagnose 7") || !strings.Contains(in.Prompt, "internal/application/extract.go") {
@@ -275,7 +269,7 @@ func TestChurnHoldAutoDispatchesOneShotDiagnosisForRestingAndUnbabysatPRs(t *tes
 		}
 	})
 
-	t.Run("unbabysatArmedPR", func(t *testing.T) {
+	t.Run("stoppedBabysitNeverDispatches", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		be.runnerOnline()
 		pr := be.openMine()
@@ -284,54 +278,182 @@ func TestChurnHoldAutoDispatchesOneShotDiagnosisForRestingAndUnbabysatPRs(t *tes
 			be.clockNow().UnixMilli(), be.admin.User.ID, pr.ID); err != nil {
 			t.Fatal(err)
 		}
-		// End any auto-enrolled babysit (and ensure an ended row exists) so
-		// enrollArmedBabysits won't recreate one and checkChurnDiagnosisPRs
-		// drives the unbabysat armed PR directly.
-		nowMS := be.clockNow().UnixMilli()
-		if _, err := be.s.db.W.ExecContext(be.ctx,
-			`UPDATE babysits SET state = ?, ended_at = ?, end_reason = ? WHERE pr_id = ? AND ended_at IS NULL`,
-			BabysitStopped, nowMS-30000, "stopped earlier", pr.ID); err != nil {
+		if b, _ := be.s.activeBabysit(be.ctx, be.s.db.R, pr.ID); b == nil {
+			be.start(pr)
+		}
+		if _, err := be.s.StopBabysit(be.ctx, be.admin, pr.ID); err != nil {
+			t.Fatalf("StopBabysit: %v", err)
+		}
+		be.s.Wait()
+		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+
+		if got := len(allAgentJobs(t, be)); got != 0 {
+			t.Fatalf("stopped babysitter must never dispatch an automatic diagnosis job (6955.1), got %d jobs", got)
+		}
+	})
+}
+
+// WP-2953 (6955.2, 6955.3, 6955.6, 6955.7, 6955.9): First-class babysit round
+// guarantees for one-shot CHURN HOLD diagnosis:
+//   - StopBabysit, disarm, and do-not-merge cancel an active/queued diagnosis job
+//   - Protected-file held_patch results are preserved as HeldEdit (not discarded)
+//   - Auto-merge stays blocked while the diagnosis round is still running even
+//     after RecordPRDiagnosis is called mid-run
+//   - Infra/usage-limit failures uncount the round so the single attempt is not
+//     permanently burned
+//   - Live-session and Stage-2 overlap push gating apply automatically
+func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testing.T) {
+	setupDiagnoseRound := func(t *testing.T) (*bsEnv, *PullRequest, int64) {
+		t.Helper()
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-3*time.Hour))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
 			t.Fatal(err)
 		}
-		var bCount int
-		_ = be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM babysits WHERE pr_id = ?`, pr.ID).Scan(&bCount)
-		if bCount == 0 {
-			if _, err := be.s.db.W.ExecContext(be.ctx,
-				`INSERT INTO babysits(pr_id, state, owner_id, created_at, updated_at, ended_at, end_reason) VALUES (?,?,?,?,?,?,?)`,
-				pr.ID, BabysitStopped, be.admin.User.ID, nowMS-60000, nowMS-60000, nowMS-30000, "stopped earlier"); err != nil {
-				t.Fatal(err)
-			}
+		b := be.babysit()
+		now := be.clockNow()
+		b.Rounds = []BabysitRound{{
+			N: 1, SHA: pr.HeadSHA, At: now.Add(-30 * time.Minute),
+			Assessor: true, Parked: "pre-churn park", ParkSHA: pr.HeadSHA,
+			RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour),
+		}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
 		}
-		start := be.clockNow().Add(-2 * time.Hour)
-		seedJobHunt376Churn(t, be, pr, 4, start)
-
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
-
-		jobs := churnDiagnoseJobs(t, be)
+		jobs := be.jobs()
 		if len(jobs) != 1 {
-			cur, _ := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
-			bAct, _ := be.s.activeBabysit(be.ctx, be.s.db.R, pr.ID)
-			ch := be.s.prChurnStatus(be.ctx, cur)
-			owner := be.s.babysitOwnerFor(be.ctx, cur)
-			gate, _ := be.s.babysitGateFor(be.ctx, &Babysit{PRID: cur.ID, ownerID: owner}, cur)
-			t.Fatalf("expected armed PR in CHURN HOLD without active babysit to dispatch 1 diagnosis job, got %d (activeBabysit=%v churn=%+v owner=%d gate=%q allJobs=%v)",
-				len(jobs), bAct != nil, ch, owner, gate, allAgentJobs(t, be))
+			t.Fatalf("expected 1 diagnosis job, got %d", len(jobs))
 		}
+		return be, pr, jobs[0]
+	}
 
-		// Finish without diagnosing -> strictly capped to 1.
-		be.finish(jobs[0], false)
+	t.Run("stopBabysitCancelsDiagnosisJob", func(t *testing.T) {
+		be, pr, jobID := setupDiagnoseRound(t)
+		if _, err := be.s.StopBabysit(be.ctx, be.admin, pr.ID); err != nil {
+			t.Fatalf("StopBabysit: %v", err)
+		}
+		be.s.Wait()
+		if st := runnerJobState(t, be, jobID); st != "cancelled" {
+			t.Fatalf("expected StopBabysit to cancel diagnosis job #%d, got state=%q", jobID, st)
+		}
+	})
+
+	t.Run("disarmCancelsDiagnosisJob", func(t *testing.T) {
+		be, pr, jobID := setupDiagnoseRound(t)
+		be.disarm(pr.Number)
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
-		if got := len(churnDiagnoseJobs(t, be)); got != 1 {
-			t.Fatalf("expected no second diagnosis job after first ended, got %d", got)
+		if st := runnerJobState(t, be, jobID); st != "cancelled" {
+			t.Fatalf("expected disarm to cancel queued diagnosis job #%d, got state=%q", jobID, st)
+		}
+	})
+
+	t.Run("doNotMergeLabelCancelsDiagnosisJob", func(t *testing.T) {
+		be, pr, jobID := setupDiagnoseRound(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["do-not-merge"]' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if st := runnerJobState(t, be, jobID); st != "cancelled" {
+			t.Fatalf("expected do-not-merge label to cancel queued diagnosis job #%d, got state=%q", jobID, st)
+		}
+	})
+
+	t.Run("protectedFileHeldPatchPreserved", func(t *testing.T) {
+		be, _, jobID := setupDiagnoseRound(t)
+		resRaw, _ := json.Marshal(map[string]any{
+			"answer":     "Fixed CI workflow",
+			"held_patch": "diff --git a/.forgejo/workflows/ci.yml b/.forgejo/workflows/ci.yml\n--- a/.forgejo/workflows/ci.yml\n+++ b/.forgejo/workflows/ci.yml\n@@ -1 +1 @@\n-old\n+new\n",
+			"held_files": []string{".forgejo/workflows/ci.yml"},
+			"held_all":   true,
+		})
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done', result = ?, finished_at = ? WHERE id = ?`,
+			string(resRaw), be.clockNow().UnixMilli(), jobID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		r := lastRound(be.babysit())
+		if r == nil || r.Held == nil || len(r.Held.Files) != 1 || r.Held.Files[0] != ".forgejo/workflows/ci.yml" {
+			t.Fatalf("expected protected-file held_patch preserved in HeldEdit (6955.3), got round=%+v", r)
+		}
+	})
+
+	t.Run("autoMergeBlockedWhileDiagnosisRoundStillRunning", func(t *testing.T) {
+		be, pr, jobID := setupDiagnoseRound(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, jobID); err != nil {
+			t.Fatal(err)
+		}
+		// Mid-run, the agent records `wp pr diagnose` before committing its fix.
+		if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{
+			Verdict: "simplify",
+			Summary: "Simplifying extractor before committing structural fix.",
+		}); err != nil {
+			t.Fatalf("RecordPRDiagnosis: %v", err)
+		}
+		within(t, "auto-merge check while diagnosis running", be.s.Wait)
+		if len(be.sg.merged()) != 0 {
+			t.Fatalf("PR auto-merged while diagnosis round #%d was still running (6955.6/6955.19)!", jobID)
+		}
+	})
+
+	t.Run("usageLimitUncountsAndAllowsRetry", func(t *testing.T) {
+		be, _, jobID := setupDiagnoseRound(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'failed', error = ?, finished_at = ? WHERE id = ?`,
+			"antigravity reported an error: You've hit your limit · resets 1pm (UTC)", be.clockNow().UnixMilli(), jobID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		// After limit expires, the diagnosis round was uncounted so 1 fresh attempt dispatches (6955.7).
+		be.setClock(be.clockNow().Add(2 * time.Hour))
+		be.runnerOnline()
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(be.jobs()); got != 2 {
+			b := be.babysit()
+			t.Fatalf("expected usage-limited diagnosis round to be uncounted and retried after limit lifts (6955.7), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
+		}
+	})
+
+	t.Run("liveSessionDefersQueuedDiagnosisJobClaim", func(t *testing.T) {
+		be, pr, jobID := setupDiagnoseRound(t)
+		var src string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT source FROM runner_jobs WHERE id = ?`, jobID).Scan(&src); err != nil {
+			t.Fatal(err)
+		}
+		if !isBabysitPushJob(src, JobAgent) {
+			t.Fatalf("expected diagnosis job source %q to satisfy isBabysitPushJob (6955.9)", src)
+		}
+		// Start a live working session on pr.HeadRef; CheckBabysits must withdraw the queued diagnosis job.
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`UPDATE agent_sessions SET state = 'working', repo = ?, branch = ?, title = 'Human fixing PR', last_seen_at = ? WHERE id = ?`,
+			pr.Repo, pr.HeadRef, be.clockNow().UnixMilli(), be.agent.Session); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if st := runnerJobState(t, be, jobID); st != "cancelled" {
+			t.Fatalf("expected live session on branch to withdraw queued diagnosis job #%d, got state=%q", jobID, st)
 		}
 	})
 }
 
 // WP-2953: Automatic CHURN HOLD diagnosis must never bypass outside/fork trust
-// boundaries, human holds (asksPerson, do-not-merge label, unarmed PR), or
-// active live sessions.
+// boundaries, human holds (asksPerson, do-not-merge label, [hold]/[do-not-merge]
+// title markers, unarmed PR), or active live sessions.
 func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *testing.T) {
 	t.Run("outsidePR", func(t *testing.T) {
 		be := newBabysitEnv(t)
@@ -370,14 +492,45 @@ func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *test
 		be := newBabysitEnv(t)
 		be.runnerOnline()
 		pr := be.open()
+		be.start(pr)
 		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["do-not-merge"]' WHERE id = ?`, pr.ID); err != nil {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["do-not-merge"]', ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
 			t.Fatal(err)
 		}
+		b := be.babysit()
+		now := be.clockNow()
+		b.Rounds = []BabysitRound{{N: 1, SHA: pr.HeadSHA, At: now.Add(-20 * time.Minute), Assessor: true, Parked: "pre-churn", ParkSHA: pr.HeadSHA, RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour)}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		_ = be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)})
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
 		if got := len(allAgentJobs(t, be)); got != 0 {
 			t.Fatalf("do-not-merge PR must never auto-dispatch diagnosis, got %d jobs", got)
+		}
+	})
+
+	t.Run("holdTitleMarker", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET title = '[hold] Add export', ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		now := be.clockNow()
+		b.Rounds = []BabysitRound{{N: 1, SHA: pr.HeadSHA, At: now.Add(-20 * time.Minute), Assessor: true, Parked: "pre-churn", ParkSHA: pr.HeadSHA, RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour)}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		_ = be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)})
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(allAgentJobs(t, be)); got != 0 {
+			t.Fatalf("[hold] titled PR must never auto-dispatch diagnosis (6955.24), got %d jobs", got)
 		}
 	})
 
@@ -450,14 +603,12 @@ func TestMainAdvanceWakesRestingPROnObsoleteCandidatePushCheck(t *testing.T) {
 	const oldMain = "03da0c0aaaa"
 	const newMain = "wp2919fixbb"
 
-	// Record main at oldMain before the candidate ran.
 	if _, err := be.s.db.W.ExecContext(be.ctx,
 		`INSERT INTO branch_activity(forge_id, repo, branch, head_sha, before_sha, pushed_at) VALUES (?,?,?,?,?,?)
 		 ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha, before_sha = excluded.before_sha, pushed_at = excluded.pushed_at`,
 		pr.ForgeID, pr.Repo, "main", oldMain, "older000000", now.Add(-2*time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	// Record the failed merge-queue candidate built on oldMain for pr.HeadSHA.
 	headsJSON, _ := json.Marshal([]stackHead{{PRID: pr.ID, Number: pr.Number, SHA: pr.HeadSHA}})
 	if _, err := be.s.db.W.ExecContext(be.ctx,
 		`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, created_at, ended_at)
@@ -468,15 +619,13 @@ func TestMainAdvanceWakesRestingPROnObsoleteCandidatePushCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// All pull_request checks passed on pr.HeadSHA; ONLY the merge-line
-	// candidate's posted push status failed (mirroring lineEjectAct on #910).
 	be.sg.setChecks(pr.HeadSHA,
 		CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
 		CommitCheck{Name: "ci / lint (pull_request)", State: CheckSuccess},
 		CommitCheck{
 			Name:        "ci / backend shard 1 (push)",
 			State:       CheckFailed,
-			Description: "failed on the merge line's candidate #7",
+			Description: candFailDescPrefix + "#7",
 			URL:         "https://ci.example.com/run/old-cand",
 		},
 	)
@@ -485,8 +634,6 @@ func TestMainAdvanceWakesRestingPROnObsoleteCandidatePushCheck(t *testing.T) {
 	}
 	be.s.Wait()
 
-	// Put babysit into BabysitResting for 12h with WorkClass=RoundCIConflict
-	// (NOT RoundBase, matching #910 where base_red hadn't tagged the round).
 	b := be.babysit()
 	b.Rounds = []BabysitRound{{
 		N:            1,
@@ -514,7 +661,7 @@ func TestMainAdvanceWakesRestingPROnObsoleteCandidatePushCheck(t *testing.T) {
 	be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
 	be.sg.behind = map[string]bool{pr.HeadSHA: true}
 
-	// While main is still at oldMain, PR #7 must remain resting (no wake loop).
+	// While main is still at oldMain, PR #7 must remain resting.
 	be.step()
 	if b = be.babysit(); b.State != BabysitResting || be.sg.updated() != 0 {
 		t.Fatalf("PR must stay resting while main is still at candidate base %s: state=%q updates=%d wait=%q", oldMain, b.State, be.sg.updated(), b.Wait)
@@ -544,116 +691,136 @@ func TestMainAdvanceWakesRestingPROnObsoleteCandidatePushCheck(t *testing.T) {
 	if b.Rounds[0].Reply == "" {
 		t.Errorf("expected rest reply recorded when woken by main advancing")
 	}
-	if len(be.jobs()) != 0 {
-		t.Fatalf("expected 0 LLM rounds when syncing past obsolete candidate failure, got %d", len(be.jobs()))
+	if len(allAgentJobs(t, be)) != 0 {
+		t.Fatalf("expected 0 LLM rounds when syncing past obsolete candidate failure, got %d", len(allAgentJobs(t, be)))
 	}
 }
 
-// WP-2953: When main advances to a new commit whose CI is still pending while
-// base_red remembers the old base's failure, the resting PR waits until the new
-// main tip settles green (via refreshHead) and then wakes and syncs immediately.
-func TestMainAdvanceWaitsWhileNewBaseTipStillRedThenWakesWhenMainTurnsGreen(t *testing.T) {
-	be := newBabysitEnv(t)
-	be.runnerOnline()
-	pr := openPRWithBase(be, "main")
-	be.start(pr)
+// WP-2953 (6955.16): When main advances to an unsettled/pending tip — whether
+// base_red remembers a prior failure OR no base_red memory exists at all — the
+// resting PR must wait until the new main tip passes the failing job or settles
+// green via refreshHead, then wake and sync immediately.
+func TestMainAdvanceWaitsWhileNewBaseTipStillPendingThenWakesWhenMainTurnsGreen(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		seedOldRed bool
+	}{
+		{"withBaseRedMemory", true},
+		{"withoutBaseRedMemory", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			pr := openPRWithBase(be, "main")
+			be.start(pr)
 
-	now := be.clockNow()
-	const oldMain = "03da0c0red1"
-	const newMain = "wp2919fix22"
+			now := be.clockNow()
+			const oldMain = "03da0c0red1"
+			const newMain = "wp2919fix22"
 
-	// oldMain is known red on ci / backend shard 1.
-	seedBaseChecks(t, be, pr, oldMain, "ci / backend shard 1 (push)")
-	headsJSON, _ := json.Marshal([]stackHead{{PRID: pr.ID, Number: pr.Number, SHA: pr.HeadSHA}})
-	if _, err := be.s.db.W.ExecContext(be.ctx,
-		`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, created_at, ended_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		pr.ForgeID, pr.Repo, "main", pr.ID, oldMain, string(headsJSON), 0,
-		"waypoint/stack/main/7-red", "candsha2222", stackFailed, "ci / backend shard 1 (push) failed",
-		now.Add(-90*time.Minute).UnixMilli(), now.Add(-80*time.Minute).UnixMilli()); err != nil {
-		t.Fatal(err)
-	}
+			if tc.seedOldRed {
+				seedBaseChecks(t, be, pr, oldMain, "ci / backend shard 1 (push)")
+			} else {
+				if _, err := be.s.db.W.ExecContext(be.ctx,
+					`INSERT INTO branch_activity(forge_id, repo, branch, head_sha, before_sha, pushed_at) VALUES (?,?,?,?,?,?)
+					 ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha, before_sha = excluded.before_sha, pushed_at = excluded.pushed_at`,
+					pr.ForgeID, pr.Repo, "main", oldMain, "older000000", now.Add(-2*time.Hour).UnixMilli()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			headsJSON, _ := json.Marshal([]stackHead{{PRID: pr.ID, Number: pr.Number, SHA: pr.HeadSHA}})
+			if _, err := be.s.db.W.ExecContext(be.ctx,
+				`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, created_at, ended_at)
+				 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				pr.ForgeID, pr.Repo, "main", pr.ID, oldMain, string(headsJSON), 0,
+				"waypoint/stack/main/7-red", "candsha2222", stackFailed, "ci / backend shard 1 (push) failed",
+				now.Add(-90*time.Minute).UnixMilli(), now.Add(-80*time.Minute).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
 
-	be.sg.setChecks(pr.HeadSHA,
-		CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
-		CommitCheck{
-			Name:        "ci / backend shard 1 (push)",
-			State:       CheckFailed,
-			Description: "failed on the merge line's candidate #7",
-		},
-	)
-	if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
-		t.Fatal(err)
-	}
-	be.s.Wait()
+			be.sg.setChecks(pr.HeadSHA,
+				CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
+				CommitCheck{
+					Name:        "ci / backend shard 1 (push)",
+					State:       CheckFailed,
+					Description: candFailDescPrefix + "#7",
+				},
+			)
+			if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
 
-	b := be.babysit()
-	b.Rounds = []BabysitRound{{
-		N:            1,
-		SHA:          pr.HeadSHA,
-		At:           now.Add(-time.Hour),
-		Assessor:     true,
-		Checks:       []string{"ci / backend shard 1 (push)"},
-		Parked:       "the assessor's round 1 on this head didn't settle it",
-		ParkSHA:      pr.HeadSHA,
-		ParkedChecks: []string{"ci / backend shard 1 (push)"},
-		Class:        RoundNothingPushed,
-		WorkClass:    RoundCIConflict,
-		Ledger:       []LedgerEntry{{ID: "ci / backend shard 1 (push)", Kind: "check", Class: RoundCIConflict}},
-		RestedAt:     now.Add(-30 * time.Minute),
-		RestUntil:    now.Add(12 * time.Hour),
-	}}
-	b.Round = 1
-	b.RoundSHA = pr.HeadSHA
-	raw, _ := json.Marshal(b.Rounds)
-	if err := be.s.setBabysit(be.ctx, b, map[string]any{
-		"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
-	be.sg.behind = map[string]bool{pr.HeadSHA: true}
+			b := be.babysit()
+			b.Rounds = []BabysitRound{{
+				N:            1,
+				SHA:          pr.HeadSHA,
+				At:           now.Add(-time.Hour),
+				Assessor:     true,
+				Checks:       []string{"ci / backend shard 1 (push)"},
+				Parked:       "the assessor's round 1 on this head didn't settle it",
+				ParkSHA:      pr.HeadSHA,
+				ParkedChecks: []string{"ci / backend shard 1 (push)"},
+				Class:        RoundNothingPushed,
+				WorkClass:    RoundCIConflict,
+				Ledger:       []LedgerEntry{{ID: "ci / backend shard 1 (push)", Kind: "check", Class: RoundCIConflict}},
+				RestedAt:     now.Add(-30 * time.Minute),
+				RestUntil:    now.Add(12 * time.Hour),
+			}}
+			b.Round = 1
+			b.RoundSHA = pr.HeadSHA
+			raw, _ := json.Marshal(b.Rounds)
+			if err := be.s.setBabysit(be.ctx, b, map[string]any{
+				"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+			be.sg.behind = map[string]bool{pr.HeadSHA: true}
 
-	// Push newMain while its checks are still pending: must NOT prematurely sync.
-	be.sg.setChecks(newMain,
-		CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckPending},
-	)
-	be.s.onPush(be.ctx, be.f, &forgeEvent{
-		repo:   pr.Repo,
-		ref:    "refs/heads/main",
-		before: oldMain,
-		after:  newMain,
-		pusher: "jess",
-	})
-	within(t, "pending main push", be.s.Wait)
-	if be.sg.updated() != 0 {
-		t.Fatalf("expected no premature sync while new main tip CI is still pending over red before_sha, got updates=%d", be.sg.updated())
-	}
+			// Push newMain while its checks are still pending: must NOT prematurely sync.
+			be.sg.setChecks(newMain,
+				CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckPending},
+			)
+			be.s.onPush(be.ctx, be.f, &forgeEvent{
+				repo:   pr.Repo,
+				ref:    "refs/heads/main",
+				before: oldMain,
+				after:  newMain,
+				pusher: "jess",
+			})
+			within(t, "pending main push", be.s.Wait)
+			if be.sg.updated() != 0 {
+				t.Fatalf("expected no premature sync while new main tip CI is still pending (6955.16), got updates=%d", be.sg.updated())
+			}
 
-	// Now newMain's CI passes and settles: refreshHead wakes the resting PR and syncs it!
-	be.sg.setChecks(newMain,
-		CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess},
-	)
-	if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, newMain); err != nil {
-		t.Fatal(err)
-	}
-	within(t, "green main CI wakes resting PR", be.s.Wait)
+			// Now newMain's CI passes and settles: refreshHead wakes the resting PR and syncs it!
+			be.sg.setChecks(newMain,
+				CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess},
+			)
+			if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, newMain); err != nil {
+				t.Fatal(err)
+			}
+			within(t, "green main CI wakes resting PR", be.s.Wait)
 
-	b = be.babysit()
-	if be.sg.updated() != 1 {
-		t.Fatalf("expected green main refreshHead to wake resting PR and sync once, updates=%d state=%q wait=%q", be.sg.updated(), b.State, b.Wait)
-	}
-	if b.State != BabysitWatching || !strings.Contains(b.Wait, "after merging main into it") {
-		t.Fatalf("expected BabysitWatching after merging main, got state=%q wait=%q", b.State, b.Wait)
-	}
-	if len(be.jobs()) != 0 {
-		t.Fatalf("expected 0 LLM rounds, got %d", len(be.jobs()))
+			b = be.babysit()
+			if be.sg.updated() != 1 {
+				t.Fatalf("expected green main refreshHead to wake resting PR and sync once, updates=%d state=%q wait=%q", be.sg.updated(), b.State, b.Wait)
+			}
+			if b.State != BabysitWatching || !strings.Contains(b.Wait, "after merging main into it") {
+				t.Fatalf("expected BabysitWatching after merging main, got state=%q wait=%q", b.State, b.Wait)
+			}
+			if len(allAgentJobs(t, be)) != 0 {
+				t.Fatalf("expected 0 LLM rounds, got %d", len(allAgentJobs(t, be)))
+			}
+		})
 	}
 }
 
-// WP-2953: Advancing main must NOT prematurely wake a resting PR whose own
-// branch's pull_request check failed (even if a candidate push check also failed)
-// or a PR parked on an explicit human question.
+// WP-2953 (6955.10, 6955.13): Advancing main must NOT prematurely wake:
+//   - a resting PR whose own branch's pull_request check failed,
+//   - a resting PR whose own branch's push run failed with no queue_stacks candidate,
+//   - a PR parked on an explicit human question.
 func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *testing.T) {
 	t.Run("ownPullRequestFailure", func(t *testing.T) {
 		be := newBabysitEnv(t)
@@ -670,7 +837,7 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 			CommitCheck{
 				Name:        "ci / backend shard 1 (push)",
 				State:       CheckFailed,
-				Description: "failed on the merge line's candidate #7",
+				Description: candFailDescPrefix + "#7",
 			},
 		)
 		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
@@ -713,6 +880,62 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 		}
 	})
 
+	t.Run("ownPushFailureWithoutQueueCandidate", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+
+		now := be.clockNow()
+		const oldMain = "03da0c0psh1"
+		const newMain = "wp2919psh22"
+
+		// Ordinary push check failure on the PR's own branch (NO candidate
+		// description, NO queue_stacks row), even though pull_request passed.
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
+			CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckFailed, Description: "TestPushEnv failed"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		b := be.babysit()
+		b.Rounds = []BabysitRound{{
+			N:            1,
+			SHA:          pr.HeadSHA,
+			At:           now.Add(-time.Hour),
+			Assessor:     true,
+			Checks:       []string{"ci / backend shard 1 (push)"},
+			Parked:       "the assessor's round 1 didn't settle it",
+			ParkSHA:      pr.HeadSHA,
+			ParkedChecks: []string{"ci / backend shard 1 (push)"},
+			Class:        RoundNothingPushed,
+			WorkClass:    RoundCIConflict,
+			RestedAt:     now.Add(-30 * time.Minute),
+			RestUntil:    now.Add(12 * time.Hour),
+		}}
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{
+			"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		be.sg.setChecks(newMain, CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess})
+		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "jess"})
+		within(t, "main push with own PR push failure", be.s.Wait)
+
+		if b = be.babysit(); b.State != BabysitResting || be.sg.updated() != 0 {
+			t.Fatalf("PR with ordinary own-branch push failure and no queue_stacks candidate must stay resting (6955.10/6955.13), got state=%q updates=%d wait=%q", b.State, be.sg.updated(), b.Wait)
+		}
+	})
+
 	t.Run("asksPersonPreserved", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		be.runnerOnline()
@@ -734,7 +957,7 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 		}
 		be.sg.setChecks(pr.HeadSHA,
 			CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
-			CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckFailed, Description: "failed on the merge line's candidate #7"},
+			CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckFailed, Description: candFailDescPrefix + "#7"},
 		)
 		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
 			t.Fatal(err)
@@ -774,4 +997,32 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 			t.Fatalf("PR parked on a human question must stay in BabysitNeedsPerson, got state=%q updates=%d wait=%q", b.State, be.sg.updated(), b.Wait)
 		}
 	})
+}
+
+// WP-2953 (6955.12): restFlakeRerun must refuse to flake-rerun or sync when
+// every failing check on the resting PR is already covered by effectiveBaseRed.
+func TestRestFlakeRerunRefusesWhenAllFailedChecksAreBaseRed(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := openPRWithBase(be, "main")
+	be.start(pr)
+
+	seedBaseChecks(t, be, pr, "basered1111", "ci / backend shard 1 (push)")
+	be.sg.setChecks(pr.HeadSHA,
+		CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckFailed},
+	)
+	if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+	b := be.babysit()
+	pr = be.pr(7)
+	if be.s.restFlakeRerun(be.ctx, b, pr) {
+		t.Fatalf("expected restFlakeRerun to refuse when all failed checks are base-red (6955.12)")
+	}
+	if be.sg.updated() != 0 || len(be.retries()) != 0 {
+		t.Fatalf("expected 0 branch updates and 0 check retries on base-red refusal, got updates=%d retries=%v", be.sg.updated(), be.retries())
+	}
 }
