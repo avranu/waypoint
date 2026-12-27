@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -1498,6 +1500,120 @@ func TestRegressionsWP2856AndWP2858(t *testing.T) {
 		}
 		if leakedAudit != 0 {
 			t.Fatalf("PUB audit_log leaked private project identifiers in %d rows", leakedAudit)
+		}
+	})
+}
+
+type failSelectQueryer struct {
+	queryer
+	match string
+	err   error
+}
+
+func (f failSelectQueryer) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if strings.Contains(query, f.match) {
+		return nil, f.err
+	}
+	return f.queryer.QueryContext(ctx, query, args...)
+}
+
+// c12318: transient DB or context errors during runner/checkout lookup in the
+// ephemeral-worktree mootness predicate must propagate/fail closed instead of
+// being treated as proof that no runnable checkout exists.
+func TestEphemeralWorktreeMootTransientErrorsFailClosed(t *testing.T) {
+	r := newReqEnv(t)
+	supervisor := agentActor(r.ana, "google/antigravity")
+	rn := r.env.runner(r.ana, "jobbox-err", func(reg *RunnerRegistration) {
+		reg.AllowedDirs = []string{"/srv/repos", "/srv/other"}
+	})
+	r.checkout("jobbox-err", "/srv/repos/app", "/srv/repos/app", "acme/app")
+
+	jobAg := agentActor(r.ana, "anthropic/claude-code")
+	jRes, err := r.s.SessionHook(r.ctx, jobAg, []HookEvent{hook("jobbox-err", "ephem-err-1", "SessionStart", func(h *HookEvent) {
+		h.Cwd, h.Repo, h.Branch, h.Worktree = jobWorktree, "acme/app", "feat-ephem-err", true
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jActor := *jobAg
+	jActor.Session = jRes.Session
+	ephemCmd, _, err := r.s.CreateRequest(r.ctx, &jActor, RequestInput{
+		Kind:  RequestCommand,
+		Title: "Run tests in runnable checkout",
+		Cells: []CellInput{{Command: "make test"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.SessionHook(r.ctx, jobAg, []HookEvent{hook("jobbox-err", "ephem-err-1", "SessionEnd", func(h *HookEvent) {
+		h.Cwd = jobWorktree
+	})}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline: command has a runnable checkout (/srv/repos/app), so it is NOT moot.
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, ephemCmd.Ref, "trying to withdraw runnable cmd"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("baseline withdraw runnable cmd: err=%v, want ErrForbidden", err)
+	}
+
+	// 1. Transient DB error looking up runners must fail WithdrawRequest and
+	// leave the request open during CheckRequestWatches.
+	t.Run("runner lookup DB error fails closed", func(t *testing.T) {
+		if _, err := r.s.db.W.Exec(`ALTER TABLE runners RENAME TO runners_tmp_err`); err != nil {
+			t.Fatal(err)
+		}
+		restored := false
+		restore := func() {
+			if !restored {
+				restored = true
+				_, _ = r.s.db.W.Exec(`ALTER TABLE runners_tmp_err RENAME TO runners`)
+			}
+		}
+		t.Cleanup(restore)
+
+		if got, err := r.s.WithdrawRequest(r.ctx, supervisor, ephemCmd.Ref, "db glitch"); err == nil {
+			t.Fatalf("WithdrawRequest succeeded during runners DB error: state=%s result=%+v", got.State, got.Result)
+		} else if errors.Is(err, ErrForbidden) {
+			t.Fatalf("WithdrawRequest swallowed runners DB error as ErrForbidden: %v", err)
+		}
+
+		r.s.CheckRequestWatches(r.ctx)
+		restore()
+
+		got, err := r.s.GetRequest(r.ctx, r.ana, ephemCmd.Ref, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != RequestOpen {
+			t.Fatalf("request closed during runners DB error: state=%s note=%q", got.State, got.Note)
+		}
+	})
+
+	// 2. Cancelled context during allowedCheckout must propagate context.Canceled
+	// instead of returning a no-checkout validation error.
+	t.Run("cancelled context propagates from commandDirOn", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(r.ctx)
+		cancel()
+		if _, err := r.s.commandDirOn(cctx, r.ana.ID(), rn, jobWorktree, "acme/app"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("commandDirOn(canceled) err = %v, want context.Canceled", err)
+		}
+	})
+
+	// 3. Transient DB error inside allowedCheckout must propagate from
+	// evaluateObjectiveMootnessTx and return empty from staleMootNote.
+	t.Run("allowedCheckout DB error fails closed", func(t *testing.T) {
+		transientErr := errors.New("transient sqlite timeout")
+		fq := failSelectQueryer{queryer: r.s.db.R, match: "SELECT root FROM agent_sessions", err: transientErr}
+		req, err := r.s.loadRequestsQ(r.ctx, r.s.db.R, r.ana, ephemCmd.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		moot, err := r.s.evaluateObjectiveMootnessTx(r.ctx, fq, supervisor, req, r.s.nowMS())
+		if moot != nil || !errors.Is(err, transientErr) {
+			t.Fatalf("evaluateObjectiveMootnessTx(allowedCheckout err) = (%+v, %v), want (nil, %v)", moot, err, transientErr)
+		}
+		if note := r.s.staleMootNote(r.ctx, fq, req.ID, req.userID, req.projectID, req.sessionID, req.issueID, req.Kind, req.Title, req.Agent, req.CreatedAt.UnixMilli(), r.s.nowMS()); note != "" {
+			t.Fatalf("staleMootNote(allowedCheckout err) = %q, want empty", note)
 		}
 	})
 }

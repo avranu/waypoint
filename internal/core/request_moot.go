@@ -486,7 +486,11 @@ func (s *Service) checkFilingMootTx(ctx context.Context, t *tx, actor *Actor, pr
 	if in.Kind == RequestCommand || in.Kind == RequestAction {
 		var workDirs []string
 		if sess != nil && sess.Machine != "" {
-			if rn := s.runnerOnMachine(ctx, actor.ID(), sess.Machine); rn != nil && rn.WorkDir != "" {
+			rn, err := s.runnerOnMachineQ(ctx, t, actor.ID(), sess.Machine)
+			if err != nil {
+				return err
+			}
+			if rn != nil && rn.WorkDir != "" {
 				workDirs = append(workDirs, rn.WorkDir)
 			}
 		}
@@ -648,13 +652,19 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 					Proof:     fmt.Sprintf("session branch pull request %s#%d is %s", prRepo, prNum, prState),
 				}, nil
 			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
 		}
 	}
 
 	// 4. Ephemeral runner job worktree command whose asking session ended and
 	// whose target directory/command is gone and cannot run in an allowed checkout.
 	if r.Kind == RequestCommand && sessEnded && sess != nil {
-		rn := s.runnerOnMachine(ctx, r.userID, cmp(machine, sess.Machine))
+		rn, err := s.runnerOnMachineQ(ctx, q, r.userID, cmp(machine, sess.Machine))
+		if err != nil {
+			return nil, err
+		}
 		var workDirs []string
 		if rn != nil && rn.WorkDir != "" {
 			workDirs = append(workDirs, rn.WorkDir)
@@ -668,7 +678,10 @@ func (s *Service) evaluateObjectiveMootnessTx(ctx context.Context, q queryer, ac
 			}
 			dir := cmp(c.Dir, sess.Cwd)
 			if clean, isJob := isJobWorktree(dir, rn); isJob {
-				if _, derr := s.commandDirOn(ctx, r.userID, rn, dir, sess.Repo); derr != nil {
+				if _, derr := s.commandDirOnQ(ctx, q, r.userID, rn, dir, sess.Repo); derr != nil {
+					if !isNoRunnableCheckoutErr(derr) {
+						return nil, derr
+					}
 					return &mootProof{
 						Predicate: MootEphemeralWorktreeGone,
 						Proof:     fmt.Sprintf("filed in deleted runner job worktree %s with no runnable checkout", clean),
