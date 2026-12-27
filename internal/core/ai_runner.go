@@ -164,6 +164,7 @@ func withRunnerFallback(ctx context.Context, owner int64) context.Context {
 		owner:      owner,
 		projectID:  sc.projectID,
 		forgeID:    sc.forgeID,
+		prID:       sc.prID,
 		author:     sc.author,
 		repo:       sc.repo,
 		base:       sc.base,

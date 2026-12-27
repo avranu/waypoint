@@ -702,6 +702,11 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			}
 			body := excerpt(tidyReviewBody(c.author, c.body), storedCommentChars)
 			var id int64
+			// Overwrite relay_id, relay_author, and relayed_from unconditionally on
+			// resync (WP-2707, audit 5780.2): stale/forged relay_id values MUST be
+			// cleared when a comment is edited or a bot is removed from the trusted
+			// relay allowlist, while valid relays (including untrusted bots and
+			// settled whole notes) still populate relay_author and relayed_from.
 			err := t.QueryRowContext(ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, url,
 				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author, relayed_from) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(pr_id, kind, ext_id) DO UPDATE SET thread_id = excluded.thread_id, finding_id = coalesce(excluded.finding_id, finding_id),

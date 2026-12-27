@@ -1502,4 +1502,153 @@ func TestTrustBoundaryP2_PR882ReviewFixes(t *testing.T) {
 			t.Errorf("edited non-bot relay kept stale metadata: relay_id=%q relay_author=%q bot=%v", relayID, relayAuthor, bot)
 		}
 	})
+
+	t.Run("c12523 withRunnerFallback preserves prID so gateThreads trusts DB-recorded finding root", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		wf := &failingWhoAmIForge{shipForge: be.sg, failLogin: true, loginName: "wp-bot"}
+		be.s.Forges = wf
+		pr := be.open()
+		now := be.s.nowMS()
+		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO bot_runs(pr_id, project_id, kind, head_sha, status, created_at) VALUES (?,?,?,?,?,?)`,
+			pr.ID, be.p.ID, "review", pr.HeadSHA, "done", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, _ := res.LastInsertId()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO bot_findings(run_id, pr_id, ordinal, severity, path, claim, head_sha, state, comment_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			runID, pr.ID, 1, "high", "a.go", "Bug", pr.HeadSHA, FindingOpen, "root-fb-1", now); err != nil {
+			t.Fatal(err)
+		}
+		baseCtx := withRunnerScope(be.ctx, &runnerScope{owner: be.admin.User.ID, projectID: be.p.ID, forgeID: be.f.ID, prID: pr.ID})
+		fbCtx := withRunnerFallback(baseCtx, be.admin.User.ID)
+		be.s.gateThreads(fbCtx, be.p.ID, []ReviewThread{{
+			ID: "th-fb", Path: "a.go", Line: 1,
+			Comments: []ThreadComment{
+				{ID: "root-fb-1", Author: "wp-bot", Body: "<!-- waypoint-finding run=1 n=1 -->\nFinding"},
+			},
+		}})
+		if sc := runnerScopeOf(fbCtx); sc == nil || sc.prID != pr.ID || sc.denied != "" {
+			t.Fatalf("fallback runnerScope lost prID or denied DB-verified finding root: %+v", sc)
+		}
+	})
+
+	t.Run("c12525 releaseOutsideIssue activates deferred own-work PR links when issue is released from draft", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		if _, err := se.s.CreateAutomation(se.ctx, se.admin, se.p.Key, AutomationInput{
+			Name:    ptr("Move on PR open"),
+			Enabled: ptr(true),
+			Rule: &Rule{
+				Trigger: Trigger{Event: "pr_opened"},
+				Actions: []Action{{Type: "set_status", Status: "In Review"}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a draft outside issue created by unmapped forge login "bob-ext".
+		iss, err := se.s.CreateIssue(se.ctx, se.admin, IssueInput{Project: se.p.Key, Title: "Outside draft issue", Draft: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE issues SET outside = 1, outside_by = 'bob-ext', outside_forge = ? WHERE id = ?`, se.f.ID, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		// An unapproved outside PR opens referencing "Fixes <iss.Key>" while the issue is still an unpublished draft (R-565).
+		fp := &ForgePR{
+			Number: 707, Title: "Fix " + iss.Key, Body: "Fixes " + iss.Key, State: "open",
+			URL: "https://git.example/me/app/pulls/707", Author: "stranger-pr", HeadRef: "fix-707", BaseRef: "main", HeadSHA: "707aaaa",
+		}
+		pr, err := se.s.recordPR(se.ctx, se.f, "me/app", fp, true)
+		if err != nil || !pr.Outside {
+			t.Fatalf("recordPR = (%+v, %v), want outside=true", pr, err)
+		}
+		rawItem := &ForgeItem{Number: fp.Number, Title: fp.Title, Body: fp.Body, State: fp.State, URL: fp.URL, Author: fp.Author}
+		shownItem := &ForgeItem{Number: fp.Number, Title: "", Body: "", State: fp.State, URL: fp.URL, Author: fp.Author}
+		if _, err := se.s.scanPull(se.ctx, se.f, "me/app", rawItem, shownItem, fp.HeadRef, true); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		// While the issue is an unpublished draft, no external_links row exists (R-565).
+		var linksBefore int
+		if err := se.s.db.R.QueryRow(`SELECT count(*) FROM external_links WHERE issue_id = ?`, iss.ID).Scan(&linksBefore); err != nil {
+			t.Fatal(err)
+		}
+		if linksBefore != 0 {
+			t.Fatalf("draft issue received %d external_links before release, want 0", linksBefore)
+		}
+		// Approve the outside PR while the issue is STILL a draft: still no link yet (i.draft = 1).
+		var holdID int64
+		if err := se.s.db.R.QueryRow(`SELECT id FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'held'`, pr.ID).Scan(&holdID); err != nil {
+			t.Fatal(err)
+		}
+		if err := se.s.ApproveOutsidePR(se.ctx, se.admin, holdID); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		if err := se.s.db.R.QueryRow(`SELECT count(*) FROM external_links WHERE issue_id = ?`, iss.ID).Scan(&linksBefore); err != nil {
+			t.Fatal(err)
+		}
+		if linksBefore != 0 {
+			t.Fatalf("draft issue received %d external_links while still draft, want 0", linksBefore)
+		}
+		// Mapping bob-ext to a Waypoint user releases the outside issue (draft=0)
+		// via releaseOutsideIssue, which must activate the deferred PR link and fire pr_opened.
+		if _, err := se.s.SetForgePeople(se.ctx, se.admin, se.f.ID, []ForgePersonInput{
+			{Login: "bob-ext", User: se.admin.User.Username, PersonOnly: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		var linksAfter int
+		if err := se.s.db.R.QueryRow(`SELECT count(*) FROM external_links WHERE issue_id = ? AND url = ?`, iss.ID, fp.URL).Scan(&linksAfter); err != nil {
+			t.Fatal(err)
+		}
+		if linksAfter != 1 {
+			t.Fatalf("released outside issue has %d external_links, want 1", linksAfter)
+		}
+		got, err := se.s.GetIssue(se.ctx, se.admin, iss.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Draft || got.Status.Name != "In Review" {
+			t.Fatalf("released outside issue = (draft=%v, status=%q), want (false, In Review)", got.Draft, got.Status.Name)
+		}
+	})
+
+	t.Run("c12530 untrusting a relayed review bot clears relay_id and bot while preserving relay_author and relayed_from", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		noteBody := "**coderabbitai[bot]** commented on `app/a.go` line 12 on GitHub:\n\n<!-- forge-sync:finding github 889900 -->\nFix nil pointer.\n\n<!-- forge-sync:line github 889900 -->"
+		be.sg.notes = []PRNote{{ID: "n-cr-revoke", Kind: "comment", Author: "mirror", Body: noteBody, At: be.clockNow()}}
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		// Map coderabbitai[bot] on a GitHub forge so the comment remains admitted after
+		// revoking coderabbitai[bot] from trusted_relayed_review_bots, proving resync
+		// clears actionable relay_id/bot without erasing relay_author/relayed_from.
+		gh, err := be.s.CreateForge(be.ctx, be.admin, ForgeInput{Name: str("gh-c12530"), Kind: str("github"), BaseURL: str("https://github.com")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.SetForgePeople(be.ctx, be.admin, gh.ID, []ForgePersonInput{{Login: "coderabbitai[bot]", User: be.admin.User.Username, PersonOnly: true}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.SetTrustedRelayedReviewBots(be.ctx, be.admin, []string{"other-reviewer[bot]"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		var relayID, relayAuthor, relayedFrom string
+		var bot bool
+		if err := be.s.db.R.QueryRow(`SELECT relay_id, relay_author, relayed_from, bot FROM review_comments WHERE pr_id = ? AND ext_id = 'n-cr-revoke'`, pr.ID).Scan(&relayID, &relayAuthor, &relayedFrom, &bot); err != nil {
+			t.Fatal(err)
+		}
+		if relayID != "" || bot {
+			t.Errorf("untrusted bot retained actionable relay_id=%q or bot=%v, want cleared", relayID, bot)
+		}
+		if relayAuthor != "coderabbitai[bot]" || relayedFrom != "github" {
+			t.Errorf("untrusted bot lost relay provenance: relay_author=%q relayed_from=%q", relayAuthor, relayedFrom)
+		}
+	})
 }
