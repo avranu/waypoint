@@ -3283,7 +3283,8 @@ func TestYieldedCursorIsAskedWhenSubstituteFails(t *testing.T) {
 
 // TestYieldedSubstituteDoesNotDecideCursorFailure verifies audit #6926.1: a
 // substitute that hit its limit or answered out of form leaves the audit to
-// end on the yielded Cursor slot's own failure, with no Cursor limit counted.
+// end on the yielded Cursor slot's own failure, with no Cursor limit counted,
+// and a pull request's own audit still owed its rerun (#6953.1).
 func TestYieldedSubstituteDoesNotDecideCursorFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -3301,7 +3302,8 @@ func TestYieldedSubstituteDoesNotDecideCursorFailure(t *testing.T) {
 			pr := be.openMine()
 			seedCursorQuotaSample(t, be.s, be.admin, be.clockNow().Add(24*24*time.Hour), 60.0)
 
-			a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5"})
+			a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5",
+				requestKey: fmt.Sprintf("pr-audit:%d:%s", pr.ID, pr.HeadSHA)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3334,15 +3336,16 @@ func TestYieldedSubstituteDoesNotDecideCursorFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			// A pull request's own audit runs its whole chain once more.
-			if got.Status == AuditQueued {
-				be.setClock(be.clockNow().Add(auditRetryStep + time.Minute))
-				be.env.poll(be.admin, box, RunnerPoll{Free: new(int), Lanes: []string{}}) // still online
-				be.s.CheckAudits(be.ctx)
-				finish(claudeCLI, tc.sub)
-				finish("cursor", crash)
-				if got, err = be.s.GetAudit(be.ctx, be.admin, a.ID); err != nil {
-					t.Fatal(err)
-				}
+			if got.Status != AuditQueued || got.Retries != 1 {
+				t.Fatalf("audit = %s retries=%d attempts=%+v, want queued for its rerun", got.Status, got.Retries, got.Attempts)
+			}
+			be.setClock(be.clockNow().Add(auditRetryStep + time.Minute))
+			be.env.poll(be.admin, box, RunnerPoll{Free: new(int), Lanes: []string{}}) // still online
+			be.s.CheckAudits(be.ctx)
+			// The substitute that already failed isn't asked again.
+			finish("cursor", crash)
+			if got, err = be.s.GetAudit(be.ctx, be.admin, a.ID); err != nil {
+				t.Fatal(err)
 			}
 			if got.Status != AuditFailed || !strings.Contains(got.Error, "model crashed") {
 				t.Fatalf("audit = %s error=%q attempts=%+v, want failed on Cursor's crash", got.Status, got.Error, got.Attempts)

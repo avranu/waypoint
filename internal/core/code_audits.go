@@ -2814,6 +2814,24 @@ func isCursorYieldSubstitute(a *CodeAudit, name string) bool {
 	})
 }
 
+// supersededSubstitute says which of a's attempts, by index, are of a
+// substitute Waypoint added for a yielded Cursor slot whose own job then ran
+// in this pass. Such a substitute's usage limit or unreadable answer doesn't
+// say how the audit ends (WP-2839). A slot the yield only moved ahead
+// (promoteChainSlot) is not one: the chain asked for that model, so it counts
+// as it would have after Cursor.
+func supersededSubstitute(a *CodeAudit) func(i int) bool {
+	cursorJob := -1
+	for i, x := range a.Attempts {
+		if x.Round == a.Retries && x.Job != 0 && isCursorModel(x.Model) && !refusedEscalation(x) {
+			cursorJob = i
+		}
+	}
+	return func(i int) bool {
+		return i < cursorJob && a.Attempts[i].Round == a.Retries && isCursorYieldSubstitute(a, a.Attempts[i].Model)
+	}
+}
+
 // stripCursorYieldFallbacks removes local substitutes inserted ahead of a
 // yielded Cursor slot before starting a fresh full-chain retry pass, so a new
 // round re-evaluates gateway/audit and current pool pace cleanly (WP-2839).
@@ -2907,22 +2925,14 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
 		return
 	}
-	// Once Cursor's own job follows a substitute it yielded to, the
-	// substitute's usage limit or unreadable answer doesn't say how the audit
-	// ends (WP-2839).
-	cursorJob := -1
-	for i, x := range a.Attempts {
-		if x.Round == a.Retries && x.Job != 0 && isCursorModel(x.Model) && !refusedEscalation(x) {
-			cursorJob = i
-		}
-	}
+	superseded := supersededSubstitute(a)
 	var busy, spent, unreadable bool
 	for i, x := range a.Attempts {
 		if x.Round != a.Retries || refusedEscalation(x) {
 			continue
 		}
 		busy = busy || x.Outcome == "busy" || x.GatewayError == GatewayStalled
-		if i < cursorJob && isCursorYieldSubstitute(a, x.Model) {
+		if superseded(i) {
 			continue
 		}
 		spent = spent || x.Outcome == "spent"
@@ -2987,11 +2997,15 @@ func (s *Service) owesRerun(ctx context.Context, a *CodeAudit) (bool, error) {
 	if len(a.Attempts) == 0 || a.PRID == nil {
 		return false, nil
 	}
-	for _, x := range a.Attempts {
+	superseded := supersededSubstitute(a)
+	for i, x := range a.Attempts {
 		if refusedEscalation(x) {
 			continue
 		}
-		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError || x.Error == auditHeldError
+		// A superseded substitute's usage limit doesn't cost Cursor its rerun;
+		// the time it took still counts.
+		spent := x.Outcome == "spent" && !superseded(i)
+		slow := spent || x.Outcome == "timeout" || x.Error == runnerSilentError || x.Error == runnerUntakenError || x.Error == auditHeldError
 		if x.Rerun || x.Round == a.Retries && slow {
 			return false, nil
 		}
