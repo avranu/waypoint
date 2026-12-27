@@ -246,7 +246,11 @@ func (s *Service) RecordCIHistory(ctx context.Context) {
 		}
 		if h != nil {
 			// a base branch still owed a re-run or a task keeps its repo read
-			s.noteCIHistoryRead(key, h, s.checkBaseFaults(ctx, r.forge, r.repo, h.runs))
+			workLeft := s.checkBaseFaults(ctx, r.forge, r.repo, h.runs)
+			if s.checkMainRecovery(ctx, r.forge, r.repo, h.runs) {
+				workLeft = true
+			}
+			s.noteCIHistoryRead(key, h, workLeft)
 			s.recordDefaultBranch(ctx, r.forge, r.repo)
 		}
 		if err := s.readCIEvidence(ctx, r.forge, r.repo); err != nil && ctx.Err() == nil {
