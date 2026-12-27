@@ -945,3 +945,196 @@ func TestLoopReviewAndAuditRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, out, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-hardened")
+
+	// /ralph --hardened arms both RequireGrounding and RequireCrossFamily and captures AuthorModel from hook input.
+	rep := evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-hardened",
+		Cwd:           repo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "/ralph --hardened --max-rounds 5 Fix parser and retain transcripts",
+	})
+	if rep.StopTurn {
+		t.Fatalf("unexpected StopTurn: %+v", rep)
+	}
+	if !strings.Contains(rep.Context, "wp loop ground") {
+		t.Fatalf("expected grounding hint in Stage-1 runway context, got: %q", rep.Context)
+	}
+	_, l := findLoopKey(&c.state, "sess-hardened", repo, true)
+	if l == nil || !l.RequireGrounding || !l.RequireCrossFamily || l.AuthorModel != "opencode-go/muse-ember-1.1" {
+		t.Fatalf("unexpected hardened loop state: %+v", l)
+	}
+
+	stopIn := hookEventInput{
+		SessionID:     "sess-hardened",
+		Cwd:           repo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventStop,
+	}
+
+	// Stage A0: Stop blocks until `wp loop ground` records verified upstream contracts.
+	stopRep := c.evalLoopStop(stopIn)
+	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "wp loop ground") {
+		t.Fatalf("expected Stage-A0 grounding gate, got: %+v", stopRep)
+	}
+	// Anti-gaming: PASS is rejected before grounding is recorded.
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--summary", "Attempted pass before grounding",
+		"--evidence", "Ran tests and verified diff cleanly",
+	}); err == nil || !strings.Contains(err.Error(), "Stage-0 grounding") {
+		t.Fatalf("expected PASS before grounding to be rejected, got: %v", err)
+	}
+	// Anti-gaming: trivial grounding summary/contracts rejected.
+	if err := cmdLoopGround(c, []string{"--summary", "too short", "--contracts", "x"}); err == nil {
+		t.Fatalf("expected short grounding summary to be rejected")
+	}
+
+	// Record real Stage-0 grounding contract.
+	if err := cmdLoopGround(c, []string{
+		"--summary", "Verified Hermes v0.22.2 retention and logrotate contracts",
+		"--contracts", "agent/hermes/config.yaml:200 sessions.auto_prune=false; hermes_state_maintenance.py:250 retention_days=0 prunes all",
+	}); err != nil {
+		t.Fatalf("cmdLoopGround: %v", err)
+	}
+
+	// Commit round 1 touching parser.go -> record FAIL.
+	commitFile(t, repo, "parser.go", "package p\n// patch 1\n", "patch 1")
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "fail",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--summary", "Quadratic regex on unclosed tag",
+		"--gaps", "parser.go O(N^2)",
+	}); err != nil {
+		t.Fatalf("record fail 1: %v", err)
+	}
+
+	// Commit round 2 touching parser.go AGAIN (different HEAD!) -> record FAIL -> triggers file-churn architectural rethink!
+	commitFile(t, repo, "parser.go", "package p\n// patch 2\n", "patch 2")
+	out.Reset()
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "fail",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--summary", "Prose truncation regression",
+		"--gaps", "parser.go truncates '< tool'",
+	}); err != nil {
+		t.Fatalf("record fail 2: %v", err)
+	}
+	if !strings.Contains(out.String(), "Architectural churn warning") || !strings.Contains(out.String(), "parser.go (2 failed rounds)") {
+		t.Fatalf("expected file-churn architectural warning across different HEADs, got:\n%s", out.String())
+	}
+
+	// Stop verification prompt surfaces BOTH the file-churn alert AND cross-family requirement.
+	stopRep = c.evalLoopStop(stopIn)
+	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "Architectural churn detected") || !strings.Contains(stopRep.Reason, "muse-ember") {
+		t.Fatalf("expected churn + cross-family prompt on Stop, got: %+v", stopRep)
+	}
+
+	// Verify-prompt includes Recorded Grounding Contract, Architectural Churn Alert, and Anti-Bait-and-Switch rules.
+	out.Reset()
+	if err := cmdLoopVerifyPrompt(c, nil); err != nil {
+		t.Fatalf("cmdLoopVerifyPrompt: %v", err)
+	}
+	vp := out.String()
+	for _, want := range []string{
+		"Recorded Grounding Contract",
+		"hermes_state_maintenance.py:250",
+		"Architectural Churn Alert",
+		"parser.go (2 failed rounds)",
+		"Literal requirements traceability & git freshness (zero bait-and-switch)",
+		"Upstream & runtime contract grounding",
+	} {
+		if !strings.Contains(vp, want) {
+			t.Fatalf("verify-prompt missing %q:\n%s", want, vp)
+		}
+	}
+
+	// Cross-family guard rejects same-family PASS (even free vs go variant of muse-ember!).
+	commitFile(t, repo, "parser.go", "package p\n// canonical rewrite\n", "canonical parser")
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode/muse-ember-1.1-free",
+		"--summary", "Same family pass",
+		"--evidence", "Verified canonical parser and prefix fuzz tests",
+	}); err == nil || !strings.Contains(err.Error(), "same model family (muse-ember)") {
+		t.Fatalf("expected same-family PASS to be rejected, got: %v", err)
+	}
+
+	// Dual-reviewer pass containing at least one cross-family model (DeepSeek + fresh Muse Ember) succeeds!
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash,opencode-go/muse-ember-1.1",
+		"--summary", "Dual adversarial review passed cleanly",
+		"--evidence", "Both DeepSeek 1214 and fresh Muse Ember ran prefix/scaling repros on clean HEAD with 0 blocking findings",
+	}); err != nil {
+		t.Fatalf("expected dual cross-family PASS to succeed, got: %v", err)
+	}
+
+	// Final Stop releases cleanly.
+	stopRep = c.evalLoopStop(stopIn)
+	if stopRep.Decision != "" {
+		t.Fatalf("expected clean Stop after hardened loop pass, got: %+v", stopRep)
+	}
+}
+
+func TestLoopGroundPromptAndFocusedVerifyPrompts(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, out, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-prompts")
+
+	if _, err := c.armLoop("sess-prompts", repo, loopStartOpts{
+		Mode:               "ralph",
+		Goal:               "Keep all transcripts indefinitely",
+		RequireGrounding:   true,
+		RequireCrossFamily: true,
+		AuthorModel:        "opencode-go/muse-ember-1.1",
+		HumanArmed:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := cmdLoopGroundPrompt(c, nil); err != nil {
+		t.Fatalf("cmdLoopGroundPrompt: %v", err)
+	}
+	gp := out.String()
+	for _, want := range []string{
+		"Stage 0: Read-Only Grounding Scout",
+		"Keep all transcripts indefinitely",
+		"HEAD..origin/main",
+		"Real-Producer, Stream- & Transport-Parity Test Matrix",
+		"wp loop ground",
+	} {
+		if !strings.Contains(gp, want) {
+			t.Fatalf("ground-prompt missing %q:\n%s", want, gp)
+		}
+	}
+
+	out.Reset()
+	if err := cmdLoopVerifyPrompt(c, []string{"--focus", "exploit"}); err != nil {
+		t.Fatalf("verify-prompt exploit: %v", err)
+	}
+	if !strings.Contains(out.String(), "Exploit, Upstream Contracts & Systems Boundaries") || !strings.Contains(out.String(), "U+2028") {
+		t.Fatalf("exploit verify-prompt missing expected focus:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := cmdLoopVerifyPrompt(c, []string{"--focus", "spec"}); err != nil {
+		t.Fatalf("verify-prompt spec: %v", err)
+	}
+	if !strings.Contains(out.String(), "Literal Requirements, Call-Site Wiring, Test Reality & Operational Lifecycle") {
+		t.Fatalf("spec verify-prompt missing expected focus:\n%s", out.String())
+	}
+
+	if err := cmdLoopVerifyPrompt(c, []string{"--focus", "bogus"}); err == nil {
+		t.Fatalf("expected invalid --focus to return usage error")
+	}
+}
