@@ -509,6 +509,7 @@ func TestStatuslinePostBody(t *testing.T) {
 	t.Setenv("WAYPOINT_SERVER", ts.URL)
 	t.Setenv("WAYPOINT_TOKEN", "wpt_x")
 	t.Setenv("WAYPOINT_MACHINE", "box")
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	old := httpClient
 	t.Cleanup(func() { httpClient = old; statuslineStdin = os.Stdin })
 	runStatusline(t, &cli{dir: t.TempDir()}, statusJSON, "--post")
