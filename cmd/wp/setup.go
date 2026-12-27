@@ -33,6 +33,7 @@ fresh checkout). It shows the plan and asks once; --yes skips the question.`,
 		"wp setup --allow ~/code --allow /srv/projects",
 		"wp setup --yes --no-runner",
 		"curl -fsSL https://waypoint.example.com/setup | sh -s -- --yes",
+		"irm https://waypoint.example.com/setup.ps1 | iex",
 	},
 	run:  cmdSetup,
 	subs: []*command{setupDoctorCmd},
@@ -58,10 +59,12 @@ var openAnswers = func() io.ReadCloser {
 	if stdinIsTerminal() {
 		return io.NopCloser(os.Stdin)
 	}
-	if runtime.GOOS != "windows" {
-		if f, err := os.Open("/dev/tty"); err == nil {
-			return f
-		}
+	tty := "/dev/tty"
+	if runtime.GOOS == "windows" {
+		tty = "CONIN$"
+	}
+	if f, err := os.Open(tty); err == nil {
+		return f
 	}
 	return nil
 }
@@ -209,6 +212,10 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := lastingInstall(hookExe(), res.path); err != nil {
+			p.hooksSkip = err.Error()
+			break
+		}
 		p.hooks, p.hooksPath, p.noPrompts = true, res.path, res.noPrompts
 		switch {
 		case !res.changed:
@@ -231,6 +238,9 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 				continue
 			}
 			res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), NoPrompts: f.noPrompts, KeepNoPrompts: true, DryRun: true})
+			if err == nil {
+				err = lastingInstall(hookExe(), res.Path)
+			}
 			if err != nil {
 				p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: path, state: "skip", err: err.Error()})
 				continue
@@ -295,6 +305,8 @@ func serviceKind() string {
 		return "a systemd user service"
 	case "darwin":
 		return "a launchd agent"
+	case "windows":
+		return "a Windows scheduled task"
 	}
 	return "a command to start yourself (no service on " + runtime.GOOS + " yet)"
 }
@@ -415,7 +427,7 @@ func (c *cli) runSetup(p *setupPlan) error {
 			continue
 		}
 		exe := hookExe()
-		res, err := eh.adapter.Install(eh.path, harness.InstallOpts{Exe: exe, NoPrompts: eh.noPrompts, KeepNoPrompts: true})
+		res, err := installHarnessHooks(eh.adapter, eh.path, harness.InstallOpts{Exe: exe, NoPrompts: eh.noPrompts, KeepNoPrompts: true})
 		if err != nil {
 			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+err.Error()+").")
 			continue

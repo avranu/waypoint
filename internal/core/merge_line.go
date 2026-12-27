@@ -169,6 +169,10 @@ func lineSort(prs []*PullRequest, fixer int64) {
 // the forge says it, so the line reads one tip for its fixer, its red test
 // and its candidates; "" reads the tip Waypoint last stored.
 func (s *Service) lineFixer(ctx context.Context, prs []*PullRequest, tip string) (fixer int64, failing map[string]bool, err error) {
+	return s.lineFixerMode(ctx, prs, tip, true)
+}
+
+func (s *Service) lineFixerMode(ctx context.Context, prs []*PullRequest, tip string, allowForge bool) (fixer int64, failing map[string]bool, err error) {
 	if len(prs) == 0 {
 		return 0, nil, nil
 	}
@@ -187,7 +191,12 @@ func (s *Service) lineFixer(ctx context.Context, prs []*PullRequest, tip string)
 		if queueHolder(p) || p.HeadSHA == "" {
 			continue
 		}
-		fixes, err := s.fixesBase(ctx, p, tip, failing)
+		var fixes bool
+		if allowForge {
+			fixes, err = s.fixesBase(ctx, p, tip, failing)
+		} else {
+			fixes, err = s.fixesBaseCached(ctx, p, tip, failing)
+		}
 		if err != nil {
 			return 0, nil, err
 		}
@@ -202,8 +211,19 @@ func (s *Service) lineFixer(ctx context.Context, prs []*PullRequest, tip string)
 // base in its place (lineSort), and says which one that is and what fails on
 // the base's tip. tip is as lineFixer's.
 func (s *Service) lineOrder(ctx context.Context, prs []*PullRequest, tip string) (fixer int64, failing map[string]bool, err error) {
+	return s.lineOrderMode(ctx, prs, tip, true)
+}
+
+// lineOrderCached is lineOrder without outbound forge calls: it reads stored
+// checks from SQLite and uses only cached s.baseRed ancestry entries populated
+// by the merge line (WP-2867).
+func (s *Service) lineOrderCached(ctx context.Context, prs []*PullRequest, tip string) (fixer int64, failing map[string]bool, err error) {
+	return s.lineOrderMode(ctx, prs, tip, false)
+}
+
+func (s *Service) lineOrderMode(ctx context.Context, prs []*PullRequest, tip string, allowForge bool) (fixer int64, failing map[string]bool, err error) {
 	lineSort(prs, 0)
-	if fixer, failing, err = s.lineFixer(ctx, prs, tip); err != nil {
+	if fixer, failing, err = s.lineFixerMode(ctx, prs, tip, allowForge); err != nil {
 		return 0, nil, err
 	}
 	lineSort(prs, fixer)

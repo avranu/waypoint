@@ -221,6 +221,7 @@ The queue and its controls (WP-D15; people only, except reading):
 A project's owners stop agents taking new work there with settings.agents_paused.
 A project's settings.audit_prs (off by default, WP-355) has Waypoint audit its members' pull requests when they open and when
 they are marked ready at a new head; see "Audits" below and WP design #353.
+A project's settings.no_pr_overlap_reconcile (false by default; CLI `wp settings set pr_overlap_reconcile off`) turns off proactive PR overlap detection and reconciliation and releases pre-push merge holds (post-push safety holds remain). Project setting changes via `PATCH /api/v1/projects/{key}` write an audit log entry (`project.settings` or `project.agents_paused`/`project.agents_resumed`).
 
 Autopilot (WP-ADR9, WP-ADR72; people only): in a project with autopilot on, your runner starts
 sessions of autopilot's own; once one has finished its task, Waypoint restarts it in its tmux pane
@@ -850,7 +851,10 @@ steers or clears one in effect.
 
 ## CLI
 
-    GET /cli                          install script (curl -fsSL <server>/cli | sh)
+    GET /cli                          install script (curl -fsSL <server>/cli | sh; PowerShell: irm <server>/cli.ps1 | iex)
+    GET /setup                        install + wp setup (curl -fsSL <server>/setup | sh; PowerShell: irm <server>/setup.ps1 | iex)
+    GET /cli.ps1                      PowerShell install script
+    GET /setup.ps1                    PowerShell install + wp setup script
     GET /cli/{wp-<os>-<arch>|SHA256SUMS}
     POST /cli/login {"name","agent"}  device login: {device_code, user_code, verification_url, interval}
     POST /cli/login/poll {"device_code"}   {"status":"pending"} or {"status":"approved","token"}
