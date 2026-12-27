@@ -20,23 +20,33 @@ description = "fake credentials in wp's redaction tests"
 targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-token"]
 paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
 
-# The made-up values of the wp:allow-secret fixtures in Go tests. The marker alone
-# allows nothing here, since it can sit on a real token's line as easily: a
-# fixture passes by its value. A new fixture with another value needs a fragment
-# of it here. Never write a whole token-shaped value in this file, which the
-# mirror scans too.
+# The exact made-up values of the wp:allow-secret fixtures in the 5 secret-scanner
+# Go test files. Scoped to those 5 files and anchored (^...$) to each exact
+# synthetic value so no real secret containing a fragment like 1234567890, REALKEY,
+# or abcdefghij can match under any rule (targetRules is omitted only because these
+# fixtures intentionally span 7+ secret types across those 5 files). Non-capturing
+# groups break prefixes/runs so .gitleaks.toml itself holds no token-shaped literal.
 [[allowlists]]
 description = "made-up secret values in Go test fixtures"
 condition = "AND"
-paths = ['''(^|/)[^/]+_test\.go$''']
+paths = [
+  '''^cmd/wp/runner_helpers_pr2_test\.go$''',
+  '''^internal/api/pipeline_test\.go$''',
+  '''^internal/core/pipeline_pr2_integration_test\.go$''',
+  '''^internal/core/pipeline/(pr2|simulate)_test\.go$''',
+]
 regexes = [
-  '''1234567890''',
-  '''(?i)abcdefghij''',
-  '''REALKEY''',
-  '''S3cr3tP4ss''',
-  '''wJalrXUtnFEMI|K7MDENG''',
-  '''ZyXwVuTsRqPo''',
-  '''^Zk3qP9vLm2Xt''',
+  '''^gh(?:p)_(?:1234567890abcdef){2}1234$''',
+  '''^AK(?:IA)IOSFODNN7REALKEY1?$''',
+  '''^sk-ant-a(?:pi)03-(?:abcdef1234567890)(?:ABCDEF1234567890)$''',
+  '''^sk_(?:live)_99aBcDeFgHiJkLmNoPqRsTuV$''',
+  '''^xox(?:b)-123456789012-123456789012-aBcDeFgHiJkLmNoPqRsTuVwX$''',
+  '''^gl(?:pat)-AbCdEf1234567890xyZ(?:%02d)?$''',
+  '''^AbCdEfGhIjKlMnOp(?:QrStUvWx1234)$''',
+  '''^wJalrXUtnFEMI(?:/(?:K7MDENG)/bPxRfiCYz987654321)?$''',
+  '''^(?:post(?:gres)://)?(?:admin:)?S3cr3tP4ss(?:w0rd|!)(?:@(?:prod-db\.internal:5432/app|db\.example-corp\.com:5432/prod))?$''',
+  '''^ZyXwVuTsRqPo(?:NmLkJiHgFeDc9876)$''',
+  '''^Zk3qP9vLm2Xt(?:8RbN4cJw7YsD1fGh6AeU)$''',
 ]
 
 # Fake curl credentials in redaction/requestreview/bugreports test fixtures. Only
