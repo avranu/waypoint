@@ -695,7 +695,7 @@ func TestCIDoctorStacksBaseRed(t *testing.T) {
 // WP-2867: CIDoctor's merge-line front selection follows the canonical merge-line
 // ordering (queueHolder -> red-base fixer -> ci-urgent -> armed_at -> number)
 // without outbound forge calls, keeps queued/held PRs ahead of unqueued moving
-// PRs, and keeps doctorCIWork/linePosition consistent with Front.
+// PRs, and keeps doctorCIWork positions consistent with Front.
 func TestCIDoctorLineFrontCanonicalOrder(t *testing.T) {
 	be, pr7 := armedBabysit(t)
 	be.s.Wait()
@@ -877,14 +877,21 @@ func TestCIDoctorLineFrontCanonicalOrder(t *testing.T) {
 	}
 
 	// 6. A DB error reading branch_activity degrades gracefully to lineSort(candidates, 0)
-	// rather than dropping lines from CIDoctor or aborting collectMergeLineStatuses.
+	// rather than dropping lines from CIDoctor or aborting collectMergeLineStatuses,
+	// while surfacing the incomplete fixer ordering in CIDoctor.Missing (c12291).
 	exec(`ALTER TABLE branch_activity RENAME TO branch_activity_away`)
 	t.Cleanup(func() {
 		_, _ = be.s.db.W.ExecContext(be.ctx, `ALTER TABLE branch_activity_away RENAME TO branch_activity`)
 	})
-	_, l = doctor()
+	d, l = doctor()
 	if l.Front == nil || l.Front.Number != 8 {
 		t.Fatalf("branch_activity error fallback: front = %+v, want ci-urgent #8", l.Front)
+	}
+	if !slices.ContainsFunc(d.Missing, func(m string) bool { return strings.Contains(m, "red-base fixer order") }) {
+		t.Errorf("branch_activity error: Missing = %q, want red-base fixer order notice", d.Missing)
+	}
+	if !slices.ContainsFunc(d.Findings, func(f CIFinding) bool { return f.Kind == "doctor_partial" }) {
+		t.Errorf("branch_activity error: expected doctor_partial finding, got %+v", d.Findings)
 	}
 	if _, _, pErr, fErr := be.s.collectMergeLineStatuses(be.ctx, be.p.ID, now, true); pErr != nil || fErr != nil {
 		t.Fatalf("collectMergeLineStatuses on branch_activity error: projErr=%v fleetErr=%v", pErr, fErr)
@@ -892,13 +899,14 @@ func TestCIDoctorLineFrontCanonicalOrder(t *testing.T) {
 	exec(`ALTER TABLE branch_activity_away RENAME TO branch_activity`)
 }
 
-// WP-2867 / PR #923 c12108, audit #6491.1, #6491.2:
-// doctorCIWork / linePosition falls back to lineAhead when a moving PR is
-// absent from a non-nil l.positions map (e.g. started moving after doctorLine),
-// returns 0 for non-moving PRs (needs_person/resting/unwatched), keeps mapped
-// and unmapped lines independent on synthetic CIDoctor structs, and scopes
-// lookups by each line's ForgeID + Base rather than repo name alone.
-func TestDoctorCIWorkLinePositionFallbackAndLineScoping(t *testing.T) {
+// WP-2867 / PR #923 c12108, c12290, c12292, c12293, audit #6491.1, #6491.2, #6523.1:
+// doctorCIWork refreshes canonical positions via orderDoctorMoving whenever a
+// line has no precomputed positions (synthetic CILine) or its moving membership
+// drifted after doctorLine ran — never returning a stale non-zero position for
+// a PR that became needs_person/resting/unwatched (c12292), never mixing
+// canonical positions with armed-time lineAhead ranks (c12293), and always
+// scoping lookups by each line's ForgeID + Base rather than repo name alone.
+func TestDoctorCIWorkCanonicalPositionsAndScoping(t *testing.T) {
 	be, pr7 := armedBabysit(t)
 	be.s.Wait()
 	now := be.clockNow()
@@ -928,15 +936,27 @@ func TestDoctorCIWorkLinePositionFallbackAndLineScoping(t *testing.T) {
 		return pr
 	}
 
-	// #7 on main (watching, oldest); #8 on main (watching, omitted from l.positions);
-	// #9 on main (needs_person, non-moving); #10 on release (watching, unmapped line).
-	exec(`UPDATE pull_requests SET title = 'Fix CI runner queue', state = 'draft', wip_auto = 1, armed_at = ?, queued_at = ? WHERE id = ?`,
+	// #7 on main (regular, oldest, watching);
+	// #9 on main (regular, 2nd armed, currently needs_person);
+	// #8 on main (ci-urgent, newest armed, watching);
+	// #10 on release (watching, unmapped synthetic line).
+	pr9 := openArmedOn(9, "Fix CI workflow lint", "main", "9999999aaaa", 2*time.Hour, BabysitNeedsPerson)
+	pr8 := openArmedOn(8, "Fix CI merge line order", "main", "8888888aaaa", time.Hour, BabysitWatching)
+	openArmedOn(10, "Fix CI release pipeline", "release", "1010101aaaa", 30*time.Minute, BabysitWatching)
+	// Set pr7/pr9/pr8 queued_at and states after all openArmedOn background starts settle
+	// so earlier background sweeps cannot clear queued_at.
+	exec(`UPDATE pull_requests SET title = 'Fix CI runner queue', state = 'draft', wip_auto = 1, ready_at = NULL, armed_at = ?, queued_at = ? WHERE id = ?`,
 		ms(-3*time.Hour), ms(-3*time.Hour), pr7.ID)
 	exec(`UPDATE babysits SET state = 'watching', wait = 'waiting', created_at = ?, wait_at = ? WHERE pr_id = ? AND ended_at IS NULL`,
 		ms(-3*time.Hour), ms(-3*time.Hour), pr7.ID)
-	openArmedOn(8, "Fix CI merge line order", "main", "8888888aaaa", 2*time.Hour, BabysitWatching)
-	openArmedOn(9, "Fix CI workflow lint", "main", "9999999aaaa", time.Hour, BabysitNeedsPerson)
-	openArmedOn(10, "Fix CI release pipeline", "release", "1010101aaaa", 30*time.Minute, BabysitWatching)
+	exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, ready_at = NULL, armed_at = ?, queued_at = ? WHERE id = ?`,
+		ms(-2*time.Hour), ms(-2*time.Hour), pr9.ID)
+	exec(`UPDATE babysits SET state = ?, wait = 'waiting', created_at = ?, wait_at = ? WHERE pr_id = ? AND ended_at IS NULL`,
+		BabysitNeedsPerson, ms(-2*time.Hour), ms(-2*time.Hour), pr9.ID)
+	exec(`UPDATE pull_requests SET labels = '["ci-urgent"]', state = 'draft', wip_auto = 1, ready_at = NULL, armed_at = ?, queued_at = ? WHERE id = ?`,
+		ms(-time.Hour), ms(-time.Hour), pr8.ID)
+	exec(`UPDATE babysits SET state = ?, wait = 'waiting', created_at = ?, wait_at = ? WHERE pr_id = ? AND ended_at IS NULL`,
+		BabysitWatching, ms(-time.Hour), ms(-time.Hour), pr8.ID)
 
 	// Second forge with the same owner/repo ("me/app") and PR #7 on main to verify ForgeID scoping.
 	f2, err := be.s.CreateForge(be.ctx, be.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("f2"), BaseURL: ptr("https://git2.example.com"), Token: ptr("t2")})
@@ -962,6 +982,10 @@ func TestDoctorCIWorkLinePositionFallbackAndLineScoping(t *testing.T) {
 	exec(`INSERT INTO babysits(pr_id, owner_id, state, wait, head_sha, created_at, wait_at, updated_at) VALUES (?, ?, ?, 'waiting', 'fffffff1111', ?, ?, ?)`,
 		f2Rec.ID, be.admin.User.ID, BabysitWatching, ms(-10*time.Minute), ms(-10*time.Minute), now.UnixMilli())
 
+	// Case 1 (c12290, c12292, 6523.1): stale l.positions still lists #9 (now needs_person)
+	// at position 2; doctorCIWork must report #9 present with Position == 0 (never stale 2),
+	// refresh #8 -> 1 and #7 -> 2, keep unmapped release line (#10 -> 1) independent,
+	// and keep forge 2 (#7 -> 4) isolated from forge 1.
 	d := &CIDoctor{
 		Lines: []CILine{
 			{
@@ -969,8 +993,8 @@ func TestDoctorCIWorkLinePositionFallbackAndLineScoping(t *testing.T) {
 				Repo:      pr7.Repo,
 				Base:      "main",
 				Armed:     3,
-				Front:     &CILinePR{Number: 7},
-				positions: map[int]int{7: 1}, // #8 intentionally absent to exercise moving fallback; #9 is non-moving
+				Front:     &CILinePR{Number: 8},
+				positions: map[int]int{8: 1, 9: 2, 7: 3}, // #9 transitioned to needs_person after doctorLine
 			},
 			{
 				ForgeID:   pr7.ForgeID,
@@ -990,25 +1014,54 @@ func TestDoctorCIWorkLinePositionFallbackAndLineScoping(t *testing.T) {
 		},
 	}
 	if err := be.s.doctorCIWork(be.ctx, be.admin, d, now); err != nil {
-		t.Fatalf("doctorCIWork: %v", err)
+		t.Fatalf("doctorCIWork (stale needs_person): %v", err)
 	}
 	posByURL := map[string]int{}
 	for _, w := range d.CIWork {
 		posByURL[w.URL] = w.Position
 	}
-	if got := posByURL[pr7.URL]; got != 1 {
-		t.Errorf("forge1 #7 position = %d, want 1", got)
+	assertPos := func(label, url string, want int) {
+		t.Helper()
+		got, ok := posByURL[url]
+		if !ok {
+			t.Errorf("%s (%s) missing from CIWork; got %+v", label, url, posByURL)
+			return
+		}
+		if got != want {
+			t.Errorf("%s position = %d, want %d", label, got, want)
+		}
 	}
-	if got := posByURL[be.pr(8).URL]; got != 2 {
-		t.Errorf("forge1 #8 (moving, absent from positions) position = %d, want 2", got)
+	assertPos("forge1 #8 (ci-urgent)", pr8.URL, 1)
+	assertPos("forge1 #7 (regular)", pr7.URL, 2)
+	assertPos("forge1 #9 (needs_person)", pr9.URL, 0)
+	assertPos("forge1 #10 (unmapped release line)", be.pr(10).URL, 1)
+	assertPos("forge2 #7 (distinct forge)", "https://git2.example.com/me/app/pulls/7", 4)
+
+	// Case 2 (c12293): #9 resumes moving (watching) after doctorLine computed
+	// l.positions = {#8: 1, #7: 2}. Recomputing with canonical ordering must give
+	// #8 -> 1 (ci-urgent), #7 -> 2 (armed first), #9 -> 3 (armed second) — never
+	// mixing canonical ranks with armed-time lineAhead (which would give #9 -> 2).
+	exec(`UPDATE babysits SET state = ? WHERE pr_id = ? AND ended_at IS NULL`, BabysitWatching, pr9.ID)
+	d2 := &CIDoctor{
+		Lines: []CILine{
+			{
+				ForgeID:   pr7.ForgeID,
+				Repo:      pr7.Repo,
+				Base:      "main",
+				Armed:     3,
+				Front:     &CILinePR{Number: 8},
+				positions: map[int]int{8: 1, 7: 2}, // #9 absent because it resumed after doctorLine
+			},
+		},
 	}
-	if got := posByURL[be.pr(9).URL]; got != 0 {
-		t.Errorf("forge1 #9 (needs_person) position = %d, want 0", got)
+	if err := be.s.doctorCIWork(be.ctx, be.admin, d2, now); err != nil {
+		t.Fatalf("doctorCIWork (resumed PR): %v", err)
 	}
-	if got := posByURL[be.pr(10).URL]; got != 1 {
-		t.Errorf("forge1 #10 (unmapped release line) position = %d, want 1", got)
+	posByURL = map[string]int{}
+	for _, w := range d2.CIWork {
+		posByURL[w.URL] = w.Position
 	}
-	if got := posByURL["https://git2.example.com/me/app/pulls/7"]; got != 4 {
-		t.Errorf("forge2 #7 position = %d, want 4 (must not collide with forge1)", got)
-	}
+	assertPos("resumed case #8 (ci-urgent)", pr8.URL, 1)
+	assertPos("resumed case #7 (regular, oldest)", pr7.URL, 2)
+	assertPos("resumed case #9 (regular, resumed)", pr9.URL, 3)
 }
