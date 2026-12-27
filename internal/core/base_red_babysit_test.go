@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -17,6 +18,23 @@ func openPRWithBase(be *bsEnv, base string) *PullRequest {
 	return be.pr(7)
 }
 
+// seedCIHead upserts a ci_heads row and looks up its id explicitly via SELECT,
+// because SQLite does not update last_insert_rowid on ON CONFLICT DO UPDATE
+// (c12313, c12314).
+func seedCIHead(t *testing.T, be *bsEnv, pr *PullRequest, sha, state string) int64 {
+	t.Helper()
+	now := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(forge_id, repo, sha) DO UPDATE SET state = excluded.state`, pr.ForgeID, pr.Repo, sha, state, now); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`, pr.ForgeID, pr.Repo, sha).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 func seedBaseChecks(t *testing.T, be *bsEnv, pr *PullRequest, tip string, names ...string) {
 	t.Helper()
 	if pr.BaseRef == "" {
@@ -28,16 +46,9 @@ func seedBaseChecks(t *testing.T, be *bsEnv, pr *PullRequest, tip string, names 
 		ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha`, pr.ForgeID, pr.Repo, base, tip, now); err != nil {
 		t.Fatal(err)
 	}
-	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, ?, 'failed', ?)
-		ON CONFLICT(forge_id, repo, sha) DO UPDATE SET state = 'failed'`, pr.ForgeID, pr.Repo, tip, now)
-	if err != nil {
+	id := seedCIHead(t, be, pr, tip, "failed")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM ci_checks WHERE head_id = ?`, id); err != nil {
 		t.Fatal(err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil || id == 0 {
-		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`, pr.ForgeID, pr.Repo, tip).Scan(&id); err != nil {
-			t.Fatal(err)
-		}
 	}
 	var forgeChecks []CommitCheck
 	for _, n := range names {
@@ -572,11 +583,7 @@ func TestParkedBaseRedPRReleasedToWatching(t *testing.T) {
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'greentip1', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
 			t.Fatal(err)
 		}
-		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, 'greentip1', 'passed', ?)`, pr.ForgeID, pr.Repo, now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		id, _ := res.LastInsertId()
+		id := seedCIHead(t, be, pr, "greentip1", "passed")
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, 'ci / e2e shard 2 (push)', 'success', ?)`, id, now); err != nil {
 			t.Fatal(err)
 		}
@@ -1055,16 +1062,9 @@ func TestBaseRedRerunOnBrokenTipAndPartialPendingFailures(t *testing.T) {
 	seedGreenThenRedBase := func(t *testing.T, be *bsEnv, pr *PullRequest, greenTip, redTip string, failingChecks ...string) {
 		t.Helper()
 		now := be.clockNow().UnixMilli()
-		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, ?, 'passed', ?)
-			ON CONFLICT(forge_id, repo, sha) DO UPDATE SET state = 'passed'`, pr.ForgeID, pr.Repo, greenTip, now)
-		if err != nil {
+		greenID := seedCIHead(t, be, pr, greenTip, "passed")
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM ci_checks WHERE head_id = ?`, greenID); err != nil {
 			t.Fatal(err)
-		}
-		greenID, err := res.LastInsertId()
-		if err != nil || greenID == 0 {
-			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`, pr.ForgeID, pr.Repo, greenTip).Scan(&greenID); err != nil {
-				t.Fatal(err)
-			}
 		}
 		for _, n := range failingChecks {
 			if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, ?, 'success', ?)`, greenID, n, now); err != nil {
@@ -1513,11 +1513,7 @@ func TestBaseRedSyncsRecoveredBaseBeforeRerun(t *testing.T) {
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE branch_activity SET head_sha = 'greentip_unpark', pushed_at = ? WHERE forge_id = ? AND repo = ? AND branch = 'main'`, now, pr.ForgeID, pr.Repo); err != nil {
 			t.Fatal(err)
 		}
-		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, 'greentip_unpark', 'passed', ?)`, pr.ForgeID, pr.Repo, now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		id, _ := res.LastInsertId()
+		id := seedCIHead(t, be, pr, "greentip_unpark", "passed")
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, 'ci / e2e shard 2 (push)', 'success', ?)`, id, now); err != nil {
 			t.Fatal(err)
 		}
@@ -1659,11 +1655,7 @@ func TestBaseRedPassedJobOnPreviousPendingTipNotResurrected(t *testing.T) {
 				}
 				be.s.Wait()
 			} else {
-				res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, ?, 'commitB', 'pending', ?)`, pr.ForgeID, pr.Repo, now)
-				if err != nil {
-					t.Fatal(err)
-				}
-				id, _ := res.LastInsertId()
+				id := seedCIHead(t, be, pr, "commitB", "pending")
 				if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, 'ci / e2e shard 2 (push)', 'success', ?), (?, 'ci / lint (push)', 'pending', ?)`, id, now, id, now); err != nil {
 					t.Fatal(err)
 				}
@@ -1870,7 +1862,9 @@ func TestUnparkBaseRedDoesNotSeedBaseMemory(t *testing.T) {
 	}
 
 	be.step()
-	if mem := be.s.loadBaseBranchRed(be.ctx, prA.ForgeID, prA.Repo, "main"); len(mem.Jobs) != 0 {
+	if mem, err := be.s.loadBaseBranchRed(be.ctx, prA.ForgeID, prA.Repo, "main"); err != nil {
+		t.Fatal(err)
+	} else if len(mem.Jobs) != 0 {
 		t.Fatalf("unparkBaseRed must not write PR failures into branch-wide base_red memory, got %+v", mem)
 	}
 	if b := be.babysit(); b.State != BabysitNeedsPerson {
@@ -1930,16 +1924,52 @@ func TestBaseRedMemoryKeptOnlyForBaseBranches(t *testing.T) {
 	}
 	be.s.Wait()
 
-	if mem := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, pr.HeadRef); mem.Tip != "" || len(mem.Jobs) != 0 {
+	if mem, err := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, pr.HeadRef); err != nil {
+		t.Fatal(err)
+	} else if mem.Tip != "" || len(mem.Jobs) != 0 {
 		t.Fatalf("expected no base_red row for non-base PR branch %q, got %+v", pr.HeadRef, mem)
 	}
-	if mem := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, "main"); !sameSHA(mem.Tip, "maintip99") || len(mem.Jobs) != 1 {
+	if mem, err := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, "main"); err != nil {
+		t.Fatal(err)
+	} else if !sameSHA(mem.Tip, "maintip99") || len(mem.Jobs) != 1 {
 		t.Fatalf("expected base_red row for base branch main, got %+v", mem)
 	}
 
 	// Deleting a tracked base branch via push webhook removes its base_red row.
 	be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", deleted: true})
-	if mem := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, "main"); mem.Tip != "" || len(mem.Jobs) != 0 {
+	if mem, err := be.s.loadBaseBranchRed(be.ctx, pr.ForgeID, pr.Repo, "main"); err != nil {
+		t.Fatal(err)
+	} else if mem.Tip != "" || len(mem.Jobs) != 0 {
 		t.Fatalf("expected branch deletion to clear base_red row, got %+v", mem)
+	}
+}
+
+// Regression test for c12312: syncBaseBranchRedTx must propagate database read
+// errors (such as failing to read before-SHA checks) instead of silently
+// skipping the branch and letting refreshHead commit stale base_red state.
+func TestSyncBaseBranchRedTxPropagatesErrors(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := openPRWithBase(be, "main")
+
+	now := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO branch_activity(forge_id, repo, branch, head_sha, before_sha, pushed_at) VALUES (?, ?, 'main', 'newtip_err', 'oldtip_err', ?)
+		ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha, before_sha = excluded.before_sha`, pr.ForgeID, pr.Repo, now); err != nil {
+		t.Fatal(err)
+	}
+	headID := seedCIHead(t, be, pr, "newtip_err", CIPending)
+
+	canceled, cancel := context.WithCancel(be.ctx)
+	cancel()
+	err := be.s.write(be.ctx, SystemActor(), func(t *tx) error {
+		return be.s.syncBaseBranchRedTx(canceled, t, pr.ForgeID, pr.Repo, "newtip_err", headID, CIPending, []CommitCheck{
+			{Name: "ci / backend (push)", State: CheckPending},
+		})
+	})
+	if err == nil {
+		t.Fatalf("expected syncBaseBranchRedTx to return an error on failed DB query, got nil")
+	}
+
+	if _, _, _, _, err := be.s.effectiveBaseRed(canceled, pr, false); err == nil {
+		t.Fatalf("expected effectiveBaseRed to propagate DB read errors, got nil")
 	}
 }
