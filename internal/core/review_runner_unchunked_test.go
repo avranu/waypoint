@@ -37,6 +37,37 @@ func botRunCoverage(t *testing.T, s *Service, runID int64) (dropped int, diffCut
 	return dropped, cut != 0
 }
 
+func pollRunnerNoFatal(ctx context.Context, s *Service, actor *Actor, r *Runner) (*RunnerWork, error) {
+	zero := 0.0
+	return s.RunnerPoll(ctx, actor, RunnerPoll{Runner: r.ID, Wait: &zero})
+}
+
+func finishRunnerNoFatal(ctx context.Context, s *Service, actor *Actor, id int64, state string, result map[string]any, errText string) error {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	_, err = s.FinishRunnerJob(ctx, actor, id, RunnerFinish{State: state, Result: raw, Error: errText})
+	return err
+}
+
+func drainNoFatal(ctx context.Context, s *Service) ([]*BotRun, error) {
+	var done []*BotRun
+	for range 20 {
+		r, err := s.claimRun(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if r == nil {
+			break
+		}
+		s.carryOut(ctx, r)
+		got, _ := s.botRun(ctx, r.ID)
+		done = append(done, got)
+	}
+	return done, nil
+}
+
 // makeMultiFileDiff generates n distinct Go files in one unified diff, each
 // roughly bodyBytes large so chunkDiff (35 KB target) splits them into n
 // separate chunks.
@@ -100,7 +131,13 @@ func TestReviewPRUnchunkedForExplicitRunnerWithinInlineBudget(t *testing.T) {
 	memberPR := ForgePR{Number: 41, Title: "Big refactor", Author: "robin", HeadRef: "big", HeadSHA: "1111111aaaa", State: "open", HeadRepo: "me/app"}
 	ae.pullHook("opened", memberPR)
 	done := make(chan []*BotRun, 1)
-	go func() { done <- ae.drain() }()
+	go func() {
+		runs, err := drainNoFatal(ae.ctx, ae.s)
+		if err != nil {
+			t.Errorf("drain: %v", err)
+		}
+		done <- runs
+	}()
 
 	claim := ae.takeSoon()
 	in := agentJobOf(t, claim)
@@ -343,10 +380,17 @@ func TestReviewPROversizedDiffBackwardCompatWithoutFeatureReviewDiff(t *testing.
 				return
 			default:
 			}
-			w := ae.rpoll(ae.admin, ae.box)
+			w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ae.box)
+			if err != nil {
+				t.Errorf("poll runner: %v", err)
+				return
+			}
 			if w != nil && w.Job != nil {
 				claims = append(claims, w.Job)
-				ae.finish(w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+				if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""); err != nil {
+					t.Errorf("finish runner job: %v", err)
+					return
+				}
 				continue
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -533,7 +577,13 @@ func TestReviewPRTrailingRunnerAndMixedSlots(t *testing.T) {
 
 	ae.pullHook("opened", ForgePR{Number: 61, Title: "Trailing runner", Author: "robin", HeadRef: "trail", HeadSHA: "6666666ffff", State: "open", HeadRepo: "me/app"})
 	done := make(chan []*BotRun, 1)
-	go func() { done <- ae.drain() }()
+	go func() {
+		runs, err := drainNoFatal(ae.ctx, ae.s)
+		if err != nil {
+			t.Errorf("drain: %v", err)
+		}
+		done <- runs
+	}()
 	claim := ae.takeSoon()
 	in := agentJobOf(t, claim)
 	for i := 0; i < 4; i++ {
@@ -562,7 +612,13 @@ func TestReviewPRTrailingRunnerAndMixedSlots(t *testing.T) {
 	}
 	ae.pullHook("opened", ForgePR{Number: 62, Title: "Mixed slots", Author: "robin", HeadRef: "mixed", HeadSHA: "7777777aaaa", State: "open", HeadRepo: "me/app"})
 	done2 := make(chan []*BotRun, 1)
-	go func() { done2 <- ae.drain() }()
+	go func() {
+		runs, err := drainNoFatal(ae.ctx, ae.s)
+		if err != nil {
+			t.Errorf("drain: %v", err)
+		}
+		done2 <- runs
+	}()
 	claim2 := ae.takeSoon()
 	ae.finish(claim2.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{
 		map[string]any{"file": "pkg/mod02/handler.go", "line": 3, "severity": "high", "claim": "Mixed slot bug.", "suggestion": "", "evidence": "func Handle02() int { return 2 }"},
@@ -921,13 +977,23 @@ func TestReviewPRPartialMultiChunkRunnerFailure(t *testing.T) {
 				return
 			default:
 			}
-			w := ae.rpoll(ae.admin, ae.box)
+			w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ae.box)
+			if err != nil {
+				t.Errorf("poll runner: %v", err)
+				return
+			}
 			if w != nil && w.Job != nil {
 				jobN++
 				if jobN == 1 {
-					ae.finish(w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
 				} else {
-					ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "failed", nil, "429 rate limit"); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
 				}
 				continue
 			}
@@ -975,13 +1041,23 @@ func TestReviewPRPartialMultiChunkRunnerFailure(t *testing.T) {
 				return
 			default:
 			}
-			w := ae.rpoll(ae.admin, ae.box)
+			w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ae.box)
+			if err != nil {
+				t.Errorf("poll runner: %v", err)
+				return
+			}
 			if w != nil && w.Job != nil {
 				jobN++
 				if jobN == 1 {
-					ae.finish(w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
 				} else {
-					ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "failed", nil, "429 rate limit"); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
 				}
 				continue
 			}
@@ -1056,15 +1132,30 @@ func TestReviewPRAlternatingChainFailover(t *testing.T) {
 				return
 			default:
 			}
-			if w := ae.rpoll(ae.admin, ae.box); w != nil && w.Job != nil {
-				in := agentJobOf(t, w.Job)
+			w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ae.box)
+			if err != nil {
+				t.Errorf("poll runner: %v", err)
+				return
+			}
+			if w != nil && w.Job != nil {
+				var in AgentJob
+				if err := json.Unmarshal(w.Job.Input, &in); err != nil {
+					t.Errorf("unmarshal agent job: %v", err)
+					return
+				}
 				if in.CLI == "opencode" {
 					mu.Lock()
 					ocClaims++
 					mu.Unlock()
-					ae.finish(w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
 				} else {
-					ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "failed", nil, "429 rate limit"); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
 				}
 				continue
 			}
@@ -1123,11 +1214,19 @@ func TestReviewPRAlternatingChainFailover(t *testing.T) {
 				return
 			default:
 			}
-			if w := ae.rpoll(ae.admin, ae.box); w != nil && w.Job != nil {
+			w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ae.box)
+			if err != nil {
+				t.Errorf("poll runner: %v", err)
+				return
+			}
+			if w != nil && w.Job != nil {
 				mu.Lock()
 				claudeClaims++
 				mu.Unlock()
-				ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+				if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "failed", nil, "429 rate limit"); err != nil {
+					t.Errorf("finish runner job: %v", err)
+					return
+				}
 				continue
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -1442,8 +1541,16 @@ func TestReviewPRFailedRunnerSlotDoesNotDiscardLargeHTTPReview(t *testing.T) {
 			default:
 			}
 			for _, box := range []*Runner{rdBox, ae.box} {
-				if w := ae.rpoll(ae.admin, box); w != nil && w.Job != nil {
-					ae.finish(w.Job.ID, "failed", nil, "429 rate limit")
+				w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, box)
+				if err != nil {
+					t.Errorf("poll runner: %v", err)
+					return
+				}
+				if w != nil && w.Job != nil {
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "failed", nil, "429 rate limit"); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
 				}
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -1508,5 +1615,449 @@ func TestReviewPRFailedRunnerSlotDoesNotDiscardLargeHTTPReview(t *testing.T) {
 	}
 	if badCarryCount != 0 {
 		t.Fatalf("partial HTTP parse error reviewed_heads count = %d, want 0 (failed chunk must not carry)", badCarryCount)
+	}
+}
+
+func makeSizedFilesDiff(sizes []int) (string, map[string]string) {
+	var diff strings.Builder
+	files := make(map[string]string, len(sizes))
+	for i, bodyBytes := range sizes {
+		pad := strings.Repeat("a", max(1, bodyBytes-120))
+		path := fmt.Sprintf("pkg/mod%02d/handler.go", i)
+		line2 := fmt.Sprintf("var payload%02d = %q", i, pad)
+		line3 := fmt.Sprintf("func Handle%02d() int { return %d }", i, i)
+		head := "package mod\n" + line2 + "\n" + line3 + "\n"
+		files[path] = head
+		fmt.Fprintf(&diff, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,3 @@\n+package mod\n+%s\n+%s\n",
+			path, path, path, line2, line3)
+	}
+	return diff.String(), files
+}
+
+// WP-2862 (c12353 + sibling cap-drop early exits): a file cap-dropped by a
+// runner plan (e.g. >runnerReviewDiffMax) must NOT cause Phase B or chain
+// fallback to break early or clear remaining HTTP segments while HTTP can still
+// review that file.
+func TestReviewPRRunnerCapDropStillTriesHTTPChunks(t *testing.T) {
+	ae, _ := runnerChainEnv(t)
+	rdBox, err := ae.s.RegisterRunner(ae.ctx, ae.admin, RunnerRegistration{
+		Name:     "claude-reviewdiff-cap",
+		CLIs:     []RunnerCLI{{Name: "claude"}},
+		Features: []string{FeatureConfine, FeatureReviewDiff},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	if rule == nil {
+		t.Fatal("no review rule")
+	}
+
+	// 3 files: mod00 (28 KB), mod01 (2.1 MB -> exceeds runnerReviewDiffMax so
+	// planRunnerReview cap-drops it while chunkDiff includes it truncated),
+	// mod02 (28 KB).
+	diff3, head3 := makeSizedFilesDiff([]int{28_000, runnerReviewDiffMax + 100_000, 28_000})
+	if chs, dr := chunkDiff(splitDiff(diff3)); len(chs) != 3 || len(dr) != 0 {
+		t.Fatalf("precondition failed: diff3 chunkDiff = %d chunks, %d dropped (want 3, 0)", len(chs), len(dr))
+	}
+	if pl := planRunnerReview(splitDiff(diff3), 160<<10, true); len(pl.dropped) != 1 || pl.dropped[0] != "pkg/mod01/handler.go" {
+		t.Fatalf("precondition failed: diff3 planRunnerReview dropped = %v, want [pkg/mod01/handler.go]", pl.dropped)
+	}
+
+	// 2 files: mod00 (2.1 MB -> cap-dropped by runner), mod01 (28 KB -> planned).
+	diff2, head2 := makeSizedFilesDiff([]int{runnerReviewDiffMax + 100_000, 28_000})
+	if chs, dr := chunkDiff(splitDiff(diff2)); len(chs) != 2 || len(dr) != 0 {
+		t.Fatalf("precondition failed: diff2 chunkDiff = %d chunks, %d dropped (want 2, 0)", len(chs), len(dr))
+	}
+	if pl := planRunnerReview(splitDiff(diff2), 160<<10, true); len(pl.dropped) != 1 || pl.dropped[0] != "pkg/mod00/handler.go" {
+		t.Fatalf("precondition failed: diff2 planRunnerReview dropped = %v, want [pkg/mod00/handler.go]", pl.dropped)
+	}
+
+	ae.fg.mu.Lock()
+	for k, v := range head3 {
+		ae.fg.files[k] = v
+	}
+	for k, v := range head2 {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{
+		"cap11111111": diff3,
+		"cap22222222": diff3,
+		"cap33333333": diff2,
+	}
+
+	startRunnerPoller := func() (stop func()) {
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				for _, box := range []*Runner{rdBox, ae.box} {
+					w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, box)
+					if err != nil {
+						t.Errorf("poll runner: %v", err)
+						return
+					}
+					if w != nil && w.Job != nil {
+						if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""); err != nil {
+							t.Errorf("finish runner job: %v", err)
+							return
+						}
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		return func() {
+			close(stopCh)
+			<-doneCh
+		}
+	}
+
+	// Subcase 1 (c12353): Phase A runner slot covers mod00+mod02 and cap-drops
+	// mod01; Phase B HTTP slot fails on chunk 0 (mod00) and succeeds on chunk 1
+	// (mod01). Must not break out of Phase B on chunk 0.
+	r1 := rule.Rule
+	r1.Actions[0].Models = []ChainModel{{ProviderID: ae.providerID(), Model: museModel}}
+	r1.Actions[0].Extra = map[string]any{
+		"second_models": []any{map[string]any{"cli": "claude", "model": "sonnet"}},
+	}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r1}); err != nil {
+		t.Fatal(err)
+	}
+	var sub1Calls int
+	origLLM := ae.s.LLM
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			sub1Calls++
+			if sub1Calls == 1 {
+				return "!429", true
+			}
+			return `{"findings":[]}`, true
+		},
+	}
+	t.Cleanup(func() { ae.s.LLM = origLLM })
+
+	stop1 := startRunnerPoller()
+	ae.pullHook("opened", ForgePR{Number: 101, Title: "Phase B continues after chunk 0 fail", Author: "robin", HeadRef: "cap-sub1", HeadSHA: "cap11111111", State: "open", HeadRepo: "me/app"})
+	runs1 := ae.drain()
+	stop1()
+	if len(runs1) != 1 || runs1[0].Status != "done" {
+		t.Fatalf("subcase 1 runs = %+v, want done", runs1)
+	}
+	if sub1Calls < 2 {
+		t.Fatalf("subcase 1 HTTP calls = %d, want >= 2 (must not break after chunk 0)", sub1Calls)
+	}
+	if dropped, _ := botRunCoverage(t, ae.s, runs1[0].ID); dropped != 0 {
+		t.Fatalf("subcase 1 dropped = %d, want 0 (HTTP chunk 1 should cover runner-cap-dropped mod01)", dropped)
+	}
+
+	// Subcase 2: Single slot [claude/sonnet, HTTP] -> Phase A runner covers
+	// mod00+mod02 and cap-drops mod01. Must advance to Phase B HTTP fallback to
+	// cover mod01 instead of wiping slotSegs[0].
+	r2 := rule.Rule
+	r2.Actions[0].Models = []ChainModel{{CLI: "claude", Model: "sonnet"}, {ProviderID: ae.providerID(), Model: museModel}}
+	r2.Actions[0].Extra = nil
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r2}); err != nil {
+		t.Fatal(err)
+	}
+	var sub2Calls int
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			sub2Calls++
+			return `{"findings":[]}`, true
+		},
+	}
+
+	stop2 := startRunnerPoller()
+	ae.pullHook("opened", ForgePR{Number: 102, Title: "Lead runner cap-drop advances to HTTP", Author: "robin", HeadRef: "cap-sub2", HeadSHA: "cap22222222", State: "open", HeadRepo: "me/app"})
+	runs2 := ae.drain()
+	stop2()
+	if len(runs2) != 1 || runs2[0].Status != "done" {
+		t.Fatalf("subcase 2 runs = %+v, want done", runs2)
+	}
+	if sub2Calls != 1 {
+		t.Fatalf("subcase 2 HTTP calls = %d, want 1 (only uncovered mod01 chunk)", sub2Calls)
+	}
+	if dropped, _ := botRunCoverage(t, ae.s, runs2[0].ID); dropped != 0 {
+		t.Fatalf("subcase 2 dropped = %d, want 0", dropped)
+	}
+
+	// Subcase 3: Alternating slot [http-one, claude/sonnet, http-two] on diff2
+	// (mod00 > 2 MB cap-dropped by runner, mod01 28 KB covered by runner).
+	// On chunk 0 (mod00), http-one fails, claude/sonnet covers mod01 and
+	// cap-drops mod00 -> must continue fallback loop to http-two for mod00.
+	r3 := rule.Rule
+	r3.Actions[0].Models = []ChainModel{
+		{ProviderID: ae.providerID(), Model: "http-one"},
+		{CLI: "claude", Model: "sonnet"},
+		{ProviderID: ae.providerID(), Model: "http-two"},
+	}
+	r3.Actions[0].Extra = nil
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r3}); err != nil {
+		t.Fatal(err)
+	}
+	var httpTwoCalls int
+	ae.s.LLM = &alternatingSeqLLM{
+		scriptLLM: ae.llm,
+		onComplete: func(model string) (string, bool) {
+			if model == "http-two" {
+				httpTwoCalls++
+				return `{"findings":[]}`, true
+			}
+			return "!429", true
+		},
+	}
+
+	stop3 := startRunnerPoller()
+	ae.pullHook("opened", ForgePR{Number: 103, Title: "Trailing runner cap-drop reaches HTTP2", Author: "robin", HeadRef: "cap-sub3", HeadSHA: "cap33333333", State: "open", HeadRepo: "me/app"})
+	runs3 := ae.drain()
+	stop3()
+	if len(runs3) != 1 || runs3[0].Status != "done" {
+		t.Fatalf("subcase 3 runs = %+v, want done", runs3)
+	}
+	if httpTwoCalls != 1 {
+		t.Fatalf("subcase 3 http-two calls = %d, want 1 (must review runner-cap-dropped mod00)", httpTwoCalls)
+	}
+	if dropped, _ := botRunCoverage(t, ae.s, runs3[0].ID); dropped != 0 {
+		t.Fatalf("subcase 3 dropped = %d, want 0", dropped)
+	}
+}
+
+// WP-2862: localReviewFallback cap-dropping a file (>runnerReviewDiffMax) must
+// not break out of the Phase B loop when HTTP can still review that file on a
+// later chunk.
+func TestReviewPRLocalFallbackCapDropStillTriesLaterHTTPChunk(t *testing.T) {
+	clearModelLists(t)
+	oldPoll := runnerPollEvery
+	runnerPollEvery = 5 * time.Millisecond
+	t.Cleanup(func() { runnerPollEvery = oldPoll })
+
+	pe := newPREnv(t, "forgejo")
+	var mu sync.Mutex
+	chatCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "review", "free": true}}})
+		case "/v1/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k", "policy": map[string]any{"limits": map[string]any{"rpd": 20000}}, "usage": map[string]any{"day_requests": 100}})
+		default:
+			mu.Lock()
+			chatCalls++
+			n := chatCalls
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"transient","type":"api_error","code":"server"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model":   "review-model",
+				"choices": []map[string]any{{"message": map[string]any{"content": `{"findings":[]}`}}},
+			})
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pe.s.gatewayID(pe.ctx), "review", nil); err != nil {
+		t.Fatal(err)
+	}
+	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
+		Name:     "fb-cap-box",
+		CLIs:     []RunnerCLI{{Name: "opencode"}},
+		Features: []string{FeatureConfine, FeatureOpenLLMs, FeatureReviewDiff},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	diff3, head3 := makeSizedFilesDiff([]int{28_000, runnerReviewDiffMax + 100_000, 28_000})
+	pe.fg.mu.Lock()
+	for k, v := range head3 {
+		pe.fg.files[k] = v
+	}
+	pe.fg.mu.Unlock()
+	pe.diffs = map[string]string{"cap44444444": diff3}
+
+	stop := make(chan struct{})
+	pollerDone := make(chan struct{})
+	go func() {
+		defer close(pollerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w, err := pollRunnerNoFatal(pe.ctx, pe.s, pe.admin, box)
+			if err != nil {
+				t.Errorf("poll runner: %v", err)
+				return
+			}
+			if w != nil && w.Job != nil {
+				if err := finishRunnerNoFatal(pe.ctx, pe.s, pe.admin, w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""); err != nil {
+					t.Errorf("finish runner job: %v", err)
+					return
+				}
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	pe.pullHook("opened", ForgePR{
+		Number:   104,
+		Title:    "Local fallback cap-drop continues to HTTP chunk 1",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "cap-fb",
+		HeadRepo: "me/app",
+		HeadSHA:  "cap44444444",
+		State:    "open",
+	})
+	runs := pe.drain()
+	close(stop)
+	<-pollerDone
+
+	if len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("runs = %+v, want done", runs)
+	}
+	mu.Lock()
+	gotCalls := chatCalls
+	mu.Unlock()
+	if gotCalls < 2 {
+		t.Fatalf("chatCalls = %d, want >= 2 (chunk 0 failed + chunk 1 covered mod01)", gotCalls)
+	}
+	if dropped, _ := botRunCoverage(t, pe.s, runs[0].ID); dropped != 0 {
+		t.Fatalf("coverage dropped = %d, want 0", dropped)
+	}
+}
+
+// WP-2862: an HTTP slot that answers zero chunks in Phase B must not mark
+// files past reviewMaxChunks as capDropped and swallow a runner slot's 429
+// failure on those tail files.
+func TestReviewPRUnansweredHTTPSlotDoesNotCapDropTailFiles(t *testing.T) {
+	ae, _ := runnerChainEnv(t) // pre-FeatureReviewDiff runner
+	list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+			break
+		}
+	}
+	if rule == nil {
+		t.Fatal("no review rule")
+	}
+
+	// 18 files of 33 KB each:
+	// - chunkDiff (35 KB target, max 16 chunks) puts files 0..15 in 16 chunks
+	//   and drops files 16..17.
+	// - pre-FeatureReviewDiff planRunnerReview (~160 KB inlineBudget) puts
+	//   4 files per chunk: chunks 0..3 cover 0..15, chunk 4 covers ONLY 16..17.
+	diff, headFiles := makeMultiFileDiff(18, 33_000)
+	if chs, dr := chunkDiff(splitDiff(diff)); len(chs) != reviewMaxChunks || len(dr) != 2 {
+		t.Fatalf("precondition failed: chunkDiff = %d chunks, %d dropped (want %d, 2)", len(chs), len(dr), reviewMaxChunks)
+	}
+	ae.fg.mu.Lock()
+	for k, v := range headFiles {
+		ae.fg.files[k] = v
+	}
+	ae.fg.mu.Unlock()
+	ae.diffs = map[string]string{"cap55555555": diff}
+
+	r := rule.Rule
+	r.Actions[0].Models = []ChainModel{{ProviderID: ae.providerID(), Model: museModel}}
+	r.Actions[0].Extra = map[string]any{
+		"second_models": []any{map[string]any{"cli": "claude", "model": "sonnet"}},
+	}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+	// HTTP slot fails every chunk with 429 (0 HTTP answers).
+	ae.llm.answers[museModel] = "!429"
+
+	stop := make(chan struct{})
+	pollerDone := make(chan struct{})
+	go func() {
+		defer close(pollerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w, err := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ae.box)
+			if err != nil {
+				t.Errorf("poll runner: %v", err)
+				return
+			}
+			if w != nil && w.Job != nil {
+				var in AgentJob
+				if err := json.Unmarshal(w.Job.Input, &in); err != nil {
+					t.Errorf("unmarshal agent job: %v", err)
+					return
+				}
+				// Fail only the tail chunk containing files 16..17 (not in HTTP chunks).
+				if strings.Contains(in.Prompt, "pkg/mod16/handler.go") || strings.Contains(in.Prompt, "pkg/mod17/handler.go") {
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "failed", nil, "429 rate limit"); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
+				} else {
+					if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, w.Job.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, ""); err != nil {
+						t.Errorf("finish runner job: %v", err)
+						return
+					}
+				}
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	ae.pullHook("opened", ForgePR{
+		Number:   105,
+		Title:    "Unanswered HTTP must not cap-drop tail runner 429",
+		Author:   "robin",
+		HeadRef:  "cap-no-http",
+		HeadSHA:  "cap55555555",
+		State:    "open",
+		HeadRepo: "me/app",
+	})
+	runs := ae.drain()
+	close(stop)
+	<-pollerDone
+
+	if len(runs) != 1 || runs[0].Status == "done" {
+		t.Fatalf("runs = %+v, want deferred/retry (not done with silently dropped tail files)", runs)
+	}
+	if reviews := ae.fg.reviewsOn(ae.f, "me/app", 105); len(reviews) != 0 {
+		t.Fatalf("posted degraded review despite 0 HTTP answers and runner 429 on tail files: %v", reviews)
 	}
 }

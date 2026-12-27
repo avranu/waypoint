@@ -2172,6 +2172,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		wg.Wait()
 	}
 	answered := 0
+	var deferredLeadFails []runnerChunkAns
 	for _, lj := range leadJobs {
 		res.log = append(res.log, lj.out.log...)
 		if lj.out.err != nil {
@@ -2190,8 +2191,14 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 		answered += slotAnswered
 		if slotAnswered > 0 && lj.out.failedChunks == 0 {
-			slotSegs[lj.slot] = nil
-			slotSegExhausted[lj.slot] = nil
+			markPlanCapDropped(files, lj.out.planned)
+			if allCoveredBy(slotCovered[lj.slot], files) {
+				slotSegs[lj.slot] = nil
+				slotSegExhausted[lj.slot] = nil
+			} else {
+				slotSegs[lj.slot] = slotSegs[lj.slot][1:]
+				slotSegExhausted[lj.slot] = slotSegExhausted[lj.slot][1:]
+			}
 		} else {
 			slotSegs[lj.slot] = slotSegs[lj.slot][1:]
 			slotSegExhausted[lj.slot] = slotSegExhausted[lj.slot][1:]
@@ -2199,10 +2206,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				for _, rc := range slotFailed {
 					recordFileFail(rc.ch.files, rc.ans)
 				}
+			} else {
+				deferredLeadFails = append(deferredLeadFails, slotFailed...)
 			}
-		}
-		if slotAnswered > 0 && len(slotSegs[lj.slot]) == 0 {
-			markPlanCapDropped(files, lj.out.planned)
 		}
 	}
 
@@ -2227,9 +2233,16 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				}
 			}
 		}
-		markPlanCapDropped(files, inHTTPChunks)
+		for _, rc := range deferredLeadFails {
+			for _, fd := range rc.ch.files {
+				if fd.index >= 0 && fd.index < len(inHTTPChunks) && !inHTTPChunks[fd.index] {
+					recordFileFail([]fileDiff{fd}, rc.ans)
+				}
+			}
+		}
 		httpCtxBase := withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg)
 		var fallbackFailed bool
+		httpAnswered := 0
 		for n, ch := range chunks {
 			if n > 0 {
 				if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
@@ -2263,6 +2276,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					continue
 				}
 				reviewed = true
+				httpAnswered++
 				recordAnswer(i, a)
 				markCovered(i, ch)
 			}
@@ -2305,11 +2319,19 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 						}
 						if trAnswered > 0 && trOut.failedChunks == 0 {
 							markPlanCapDropped(trTarget, trOut.planned)
-							reviewed = true
 							answered += trAnswered
-							slotSegs[i] = nil
-							slotSegExhausted[i] = nil
-							break
+							if allCoveredBy(slotCovered[i], trTarget) {
+								reviewed = true
+								slotSegs[i] = nil
+								slotSegExhausted[i] = nil
+								break
+							}
+							slotSegExhausted[i][segIdx] = true
+							if allCoveredBy(slotCovered[i], ch.files) {
+								reviewed = true
+								break
+							}
+							continue
 						}
 						// This runner segment already ran on all remaining
 						// files and failed completely or partially; skip it on
@@ -2332,6 +2354,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					}
 					if fbAns.err == nil {
 						reviewed = true
+						httpAnswered++
 						recordAnswer(i, fbAns)
 						markCovered(i, ch)
 						break
@@ -2365,13 +2388,20 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					if fbAnswered > 0 && fbOut.failedChunks == 0 {
 						markPlanCapDropped(fbTarget, fbOut.planned)
 						answered += fbAnswered
-						break
-					}
-					fallbackFailed = true
-					if fbAnswered > 0 {
-						answered += fbAnswered
+						if allCovered(files) {
+							break
+						}
+						fallbackFailed = true
 						if allCovered(ch.files) {
 							reviewed = true
+						}
+					} else {
+						fallbackFailed = true
+						if fbAnswered > 0 {
+							answered += fbAnswered
+							if allCovered(ch.files) {
+								reviewed = true
+							}
 						}
 					}
 				} else if draining {
@@ -2383,7 +2413,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				}
 			}
 			if !reviewed {
-				if answered > 0 && allResolved(files) {
+				if answered > 0 && allCovered(files) {
 					break
 				}
 				if answered > 0 && allResolved(ch.files) {
@@ -2405,6 +2435,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				continue
 			}
 			answered++
+		}
+		if httpAnswered > 0 {
+			markPlanCapDropped(files, inHTTPChunks)
 		}
 	}
 	var uncoveredFailedFiles int
