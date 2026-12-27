@@ -1023,6 +1023,38 @@ func TestToolAccessAudit6817Regressions(t *testing.T) {
 				t.Errorf("6817.3 unattended guard did not hit ruleRepo for %q: %+v", cmd, gh)
 			}
 		}
+		// c12454: GIT_DIR / --git-dir alone does not override the work tree (cwd),
+		// and GIT_WORK_TREE / --work-tree alone does not override git-dir discovery.
+		for _, cmd := range []string{
+			"cd " + repoA + " && GIT_DIR=" + filepath.Join(repo, ".git") + " git commit -m x",
+			"cd " + repoA + " && git --git-dir=" + filepath.Join(repo, ".git") + " commit -m x",
+			"cd " + repoA + " && GIT_WORK_TREE=" + repo + " git commit -m x",
+			"cd " + repoA + " && git --work-tree=" + repo + " commit -m x",
+		} {
+			gh := c.guardCheck(hookEventInput{
+				ToolName:  "Bash",
+				Cwd:       repo,
+				ToolInput: mustJSON(map[string]any{"command": cmd}),
+			})
+			if gh == nil || gh.rule != ruleRepo {
+				t.Errorf("c12454 unattended guard did not hit ruleRepo for %q: %+v", cmd, gh)
+			}
+		}
+		// Explicitly overriding both git-dir and work-tree (or -C) to the session
+		// repo still stays allowed even after visiting another repo conditionally.
+		for _, cmd := range []string{
+			"if false; then cd " + repoA + "; fi; git -C " + repo + " commit -m x",
+			"if false; then cd " + repoA + "; fi; GIT_DIR=" + filepath.Join(repo, ".git") + " GIT_WORK_TREE=" + repo + " git commit -m x",
+		} {
+			gh := c.guardCheck(hookEventInput{
+				ToolName:  "Bash",
+				Cwd:       repo,
+				ToolInput: mustJSON(map[string]any{"command": cmd}),
+			})
+			if gh != nil {
+				t.Errorf("c12454 unattended guard falsely refused %q: %+v", cmd, gh)
+			}
+		}
 	})
 
 	// 6817.4: cd inside && / || brace groups or function definitions marks
@@ -1076,9 +1108,10 @@ func TestToolAccessAudit6817Regressions(t *testing.T) {
 		}
 	})
 
-	// c12325: sed w/W and -f writes to policy/hook configs are refused while
-	// read-only sed commands remain allowed.
-	t.Run("c12325/sed-write-command", func(t *testing.T) {
+	// c12325 / c12455: sed is not treated as read-only (refuses -Ei/-ni/-ri,
+	// w/W, GNU e, -f, and any policy/hook file operand), less and git -c are
+	// excluded from onlyReads, while benign sed on non-policy files stays allowed.
+	t.Run("c12325-c12455/sed-and-onlyreads-hardening", func(t *testing.T) {
 		policyFile := filepath.Join(h.c.dir, toolAccessFile)
 		claudeFile := filepath.Join(home, ".claude", "settings.json")
 		for _, cmd := range []string{
@@ -1088,18 +1121,27 @@ func TestToolAccessAudit6817Regressions(t *testing.T) {
 			"sed -e '1p; w " + claudeFile + "' /tmp/x",
 			"sed -n '1W " + claudeFile + "' /tmp/x",
 			"sed -f /tmp/script.sed " + claudeFile,
+			"sed -Ei 's/x/y/' " + claudeFile,
+			"sed -ni 's/x/y/' " + policyFile,
+			"sed -ri 's/x/y/' " + claudeFile,
+			"sed '1e rm " + claudeFile + "' /tmp/x",
+			"sed -n 1p " + claudeFile,
+			"less -o " + claudeFile + " /tmp/x",
+			"git -c diff.external=/tmp/x diff -- " + claudeFile,
 		} {
 			if out := h.bash("claude-opus-5-6", "high", cmd); !strings.Contains(out, deny) {
-				t.Errorf("c12325 attended allowed sed write %q: %q", cmd, out)
+				t.Errorf("c12455 attended allowed tamper %q: %q", cmd, out)
 			}
 		}
 		for _, cmd := range []string{
-			"sed -n 1p " + claudeFile,
-			"sed -n 's/world/hello/p' " + claudeFile,
-			"sed -n '1,10p' " + policyFile,
+			"sed -n '1,10p' web/src/tool-access.json",
+			"sed -n 's/world/hello/p' .vscode/settings.json",
+			"sed 's/ssh web1/foo/g' notes.md",
+			"cat " + claudeFile,
+			"jq . " + policyFile,
 		} {
-			if out := h.bash("claude-opus-5-6", "high", cmd); out != "" {
-				t.Errorf("c12325 attended refused read-only sed %q: %q", cmd, out)
+			if out := h.bash("claude-sonnet-5-6", "high", cmd); out != "" {
+				t.Errorf("c12455 attended refused benign %q: %q", cmd, out)
 			}
 		}
 	})

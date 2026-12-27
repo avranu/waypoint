@@ -602,7 +602,9 @@ var (
 			Name:          "cursor",
 			Label:         "Cursor",
 			AgentIdentity: "cursor",
-			Detect:        func(g func(string) string) bool { return g("CURSOR_AGENT") != "" },
+			Detect: func(g func(string) string) bool {
+				return g("CURSOR_AGENT") != "" || g("CURSOR_TRACE_ID") != ""
+			},
 		},
 	}
 

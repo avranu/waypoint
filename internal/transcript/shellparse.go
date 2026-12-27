@@ -60,6 +60,9 @@ type shellHeredoc struct {
 	strip   bool
 	expands bool
 	isStdin bool
+	group   *ShellGroup
+	inLoop  bool
+	inCond  bool
 }
 
 type shellParser struct {
@@ -223,7 +226,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			p.i++
 			flush(false)
 			listStart = len(out)
-			out = p.readHeredocs(out, grp)
+			out = p.readHeredocs(out)
 		case c == '#':
 			// A word that begins with # begins a comment, wherever on the line
 			// (a # inside a word is read by word, and never comes here).
@@ -242,7 +245,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			and = flush(false)
 		case c == '&' && p.peek(1) == '>':
 			p.i++
-			p.redirect(cur)
+			p.redirect(cur, grp)
 		case c == '&':
 			p.i++
 			afterFunc = false
@@ -311,7 +314,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			flush(false)
 			return out
 		case (c == '<' || c == '>') && p.peek(1) != '(':
-			p.redirect(cur)
+			p.redirect(cur, grp)
 		case c == '}' && end == '}' && len(cur.Words) == 0 && inner == 0:
 			// The } that closes ${ cmd; }: a word of its own where a command
 			// would begin, and not the end of a { } group inside.
@@ -392,7 +395,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 }
 
 // redirect reads a redirection at p.i (on its < or >) into cur.
-func (p *shellParser) redirect(cur *ShellCmd) {
+func (p *shellParser) redirect(cur *ShellCmd, grp *ShellGroup) {
 	c := p.s[p.i]
 	p.i++
 	fd := p.fd
@@ -434,7 +437,16 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 			// still attaching any unquoted heredoc substitutions to cur.
 			target = cur
 		}
-		p.pending = append(p.pending, shellHeredoc{cmd: target, delim: d, strip: strip, expands: !quoted, isStdin: isStdin})
+		p.pending = append(p.pending, shellHeredoc{
+			cmd:     target,
+			delim:   d,
+			strip:   strip,
+			expands: !quoted,
+			isStdin: isStdin,
+			group:   grp,
+			inLoop:  p.looped,
+			inCond:  p.cond,
+		})
 		return
 	case c == '<' && p.peek(0) == '&':
 		p.i++
@@ -482,8 +494,9 @@ func (p *shellParser) skipSpaces() {
 // ended: lines up to the one that is the delimiter. Any command/arithmetic
 // substitutions in unquoted heredocs are appended to the owning command (and
 // orphaned compound-command / bare-redirect owners that gain Subs are appended
-// to out so callers always see them).
-func (p *shellParser) readHeredocs(out []*ShellCmd, grp *ShellGroup) []*ShellCmd {
+// to out so callers always see them, keeping the Group/InLoop/InCond active
+// where the heredoc redirect appeared rather than at the newline).
+func (p *shellParser) readHeredocs(out []*ShellCmd) []*ShellCmd {
 	inOut := func(c *ShellCmd) bool {
 		for i := len(out) - 1; i >= 0; i-- {
 			if out[i] == c {
@@ -519,9 +532,9 @@ func (p *shellParser) readHeredocs(out []*ShellCmd, grp *ShellGroup) []*ShellCmd
 			}
 			if h.expands {
 				before := len(h.cmd.Subs)
-				p.parseHeredocSubs(body, h.cmd)
+				p.parseHeredocSubs(body, h.cmd, h.inLoop, h.inCond)
 				if len(h.cmd.Subs) > before && !inOut(h.cmd) {
-					h.cmd.Group, h.cmd.InLoop, h.cmd.InCond = grp, p.looped, p.cond
+					h.cmd.Group, h.cmd.InLoop, h.cmd.InCond = h.group, h.inLoop, h.inCond
 					out = append(out, h.cmd)
 				}
 			}
@@ -534,11 +547,11 @@ func (p *shellParser) readHeredocs(out []*ShellCmd, grp *ShellGroup) []*ShellCmd
 // parseHeredocSubs extracts command/arithmetic substitutions expanded by the
 // shell inside an unquoted heredoc body (<<EOF), respecting \$, \`, \\ and
 // \<newline> escapes while treating quotes as literal characters.
-func (p *shellParser) parseHeredocSubs(body string, cur *ShellCmd) {
+func (p *shellParser) parseHeredocSubs(body string, cur *ShellCmd, inLoop, inCond bool) {
 	if !strings.ContainsAny(body, "$`") {
 		return
 	}
-	sp := shellParser{s: body, nest: p.nest, scan: p.scan, looped: p.looped}
+	sp := shellParser{s: body, nest: p.nest, scan: p.scan, looped: inLoop, cond: inCond}
 	var scratch ShellCmd
 	var b strings.Builder
 	for sp.i < len(sp.s) {

@@ -430,6 +430,20 @@ func (g *guard) withoutProse(text string) string {
 	return text
 }
 
+// findCrudePolicyToken scans path-like tokens (with ~, $, braces, globs intact)
+// both before and after splitting ":-" defaults so ${WAYPOINT_CONFIG_DIR:-/tmp}/...,
+// ${X:-~/.claude/settings.json}, and embedded script paths match namesCrudePolicy.
+func (g *guard) findCrudePolicyToken(text string, shell bool) string {
+	for _, src := range []string{text, strings.ReplaceAll(text, ":-", " ")} {
+		for _, raw := range reCrudePath.FindAllString(src, -1) {
+			if tok := cleanCrudePath(raw); tok != "" && g.namesCrudePolicy(tok, shell) {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
 // crudeAccess judges every word of a command or inline code that can't be read
 // as if it were one being run, stripping top-level prose only for shell lines.
 // Policy paths are checked both against the real cwd state (namesPolicy) and
@@ -441,15 +455,8 @@ func (g *guard) crudeAccess(text string, shell bool) *guardHit {
 		text = g.withoutProse(text)
 	}
 
-	// Scan path-like tokens (with ~, $, braces, globs intact) both before and
-	// after splitting ":-" defaults so ${WAYPOINT_CONFIG_DIR:-/tmp}/... and
-	// ${X:-~/.claude/settings.json} are both checked against namesCrudePolicy.
-	for _, src := range []string{text, strings.ReplaceAll(text, ":-", " ")} {
-		for _, raw := range reCrudePath.FindAllString(src, -1) {
-			if tok := cleanCrudePath(raw); tok != "" && g.namesCrudePolicy(tok, shell) {
-				return accessTamper(tok)
-			}
-		}
+	if tok := g.findCrudePolicyToken(text, shell); tok != "" {
+		return accessTamper(tok)
 	}
 
 	text = strings.ReplaceAll(text, ":-", " ") // ${SSH:-ssh}
@@ -1257,8 +1264,10 @@ func harnessHookConfigDirs(hookFiles []string, repo string) []string {
 // accessReaders may name the policy or hook config files/dirs: they don't write
 // them (cd/pushd change working directory; redirections are checked first and
 // subsequent writes resolve through g.dir and monotonic g.policyDirTouched).
-var accessReaders = map[string]bool{"cat": true, "less": true, "head": true, "tail": true, "jq": true, "grep": true, "rg": true, "ls": true,
-	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "echo": true, "printf": true, "wp": true,
+// Scripting/editing tools like sed and interactive pagers with logfile flags
+// like less are intentionally excluded so they fail closed on policy/hook paths.
+var accessReaders = map[string]bool{"cat": true, "head": true, "tail": true, "jq": true, "grep": true, "rg": true, "ls": true,
+	"stat": true, "wc": true, "diff": true, "cmp": true, "file": true, "echo": true, "printf": true,
 	"sha256sum": true, "md5sum": true, "nl": true, "bat": true, "test": true, "[": true, "[[": true, "cd": true, "pushd": true}
 
 // gitReadOnlySubcommands are git subcommands that never write arbitrary paths
@@ -1269,119 +1278,6 @@ var gitReadOnlySubcommands = map[string]bool{
 	"shortlog": true, "reflog": true, "cat-file": true, "for-each-ref": true,
 }
 
-// sedWriteTargets extracts destination file paths from sed `w`/`W` write
-// commands and `s///w FILE` flags across all script arguments in sc.
-func sedWriteTargets(sc argScan) []string {
-	scripts := append([]string(nil), sc.values("-e", "--expression")...)
-	if len(scripts) == 0 && len(sc.val["-f"])+len(sc.val["--file"]) == 0 && len(sc.pos) > 0 {
-		scripts = append(scripts, sc.pos[0])
-	}
-	var out []string
-	for _, script := range scripts {
-		for line := range strings.Lines(script) {
-			line = strings.TrimRight(line, "\r\n")
-			out = append(out, sedLineWriteTargets(line)...)
-		}
-	}
-	return out
-}
-
-func sedLineWriteTargets(line string) []string {
-	var out []string
-	i := 0
-	n := len(line)
-	for i < n {
-		// Skip whitespace, separators, group openers, and address prefixes.
-		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == ';' || line[i] == '{' || line[i] == '}' || line[i] == '!') {
-			i++
-		}
-		if i >= n || line[i] == '#' {
-			break
-		}
-		// Skip address(es): numbers, $, ~, +, commas, /regex/, \XregexX.
-		for i < n {
-			c := line[i]
-			switch {
-			case c >= '0' && c <= '9' || c == '$' || c == ',' || c == '~' || c == '+' || c == '!' || c == ' ' || c == '\t':
-				i++
-			case c == '/':
-				i++
-				for i < n && line[i] != '/' {
-					if line[i] == '\\' && i+1 < n {
-						i++
-					}
-					i++
-				}
-				if i < n {
-					i++
-				}
-			case c == '\\' && i+1 < n:
-				delim := line[i+1]
-				i += 2
-				for i < n && line[i] != delim {
-					if line[i] == '\\' && i+1 < n {
-						i++
-					}
-					i++
-				}
-				if i < n {
-					i++
-				}
-			default:
-				goto cmd
-			}
-		}
-	cmd:
-		if i >= n {
-			break
-		}
-		switch line[i] {
-		case 'w', 'W':
-			if target := strings.TrimSpace(line[i+1:]); target != "" {
-				out = append(out, target)
-			}
-			return out // sed w/W filename consumes the rest of the line
-		case 's':
-			if i+1 >= n {
-				return out
-			}
-			delim := line[i+1]
-			i += 2
-			// Skip pattern and replacement separated by delim.
-			for part := 0; part < 2 && i < n; part++ {
-				for i < n && line[i] != delim {
-					if line[i] == '\\' && i+1 < n {
-						i++
-					}
-					i++
-				}
-				if i < n {
-					i++
-				}
-			}
-			// Scan substitute flags until separator or w/W.
-			for i < n && line[i] != ';' && line[i] != '}' {
-				if line[i] == 'w' || line[i] == 'W' {
-					if target := strings.TrimSpace(line[i+1:]); target != "" {
-						out = append(out, target)
-					}
-					return out
-				}
-				i++
-			}
-		default:
-			// Advance past this command to the next ';'.
-			for i < n && line[i] != ';' {
-				if line[i] == '\\' && i+1 < n {
-					i++
-				}
-				i++
-			}
-		}
-	}
-	return out
-}
-
 // onlyReads: name with args changes no file it names.
 func onlyReads(name string, args []string) bool {
 	writes := func(flags ...string) bool {
@@ -1390,13 +1286,11 @@ func onlyReads(name string, args []string) bool {
 		})
 	}
 	switch name {
-	case "sed":
-		return !writes("-i", "--in-place", "-f", "--file") && len(sedWriteTargets(scanArgs(args, "ef", "--expression", "--file"))) == 0
 	case "find":
 		return !writes("-delete", "-exec", "-ok", "-fprint", "-fls")
 	case "git":
 		sub := gitSubcommand(args)
-		return sub != "" && gitReadOnlySubcommands[sub] && !writes("-o", "--output")
+		return sub != "" && gitReadOnlySubcommands[sub] && !writes("-o", "--output", "-c", "--config-env")
 	case "wp":
 		return !writes("-o", "--o", "--output", "--out")
 	}
@@ -1451,9 +1345,14 @@ func (g *guard) accessHit(name string, args []string, stdin bool) *guardHit {
 		}
 	}
 	if name == "sed" {
-		for _, target := range sedWriteTargets(scanArgs(args, "ef", "--expression", "--file")) {
-			if g.namesPolicy(target) {
-				return accessTamper("sed " + target)
+		sc := scanArgs(args, "ef", "--expression", "--file")
+		scripts := sc.values("-e", "--expression")
+		if len(scripts) == 0 && len(sc.values("-f", "--file")) == 0 && len(sc.pos) > 0 {
+			scripts = sc.pos[:1]
+		}
+		for _, s := range scripts {
+			if tok := g.findCrudePolicyToken(s, false); tok != "" {
+				return accessTamper("sed " + tok)
 			}
 		}
 	}

@@ -4256,7 +4256,7 @@ func gitSymbolicRefMutates(args []string) bool {
 func (g *guard) gitHit(args []string) *guardHit {
 	workDir := g.dir
 	var dirs []string
-	hasOverride := false
+	hasGitDir, hasWorkTree := false, false
 	resolveGitArg := func(base, raw string) []string {
 		var out []string
 		bases := []string{base}
@@ -4298,7 +4298,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 	if gd, ok := lookupPathVars("GIT_DIR", g.site.home, g.vars); ok {
 		for _, v := range gd {
 			if ps := resolveGitArg(workDir, v); len(ps) > 0 {
-				hasOverride = true
+				hasGitDir = true
 				dirs = append(dirs, ps...)
 			}
 		}
@@ -4306,7 +4306,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 	if wt, ok := lookupPathVars("GIT_WORK_TREE", g.site.home, g.vars); ok {
 		for _, v := range wt {
 			if ps := resolveGitArg(workDir, v); len(ps) > 0 {
-				hasOverride = true
+				hasWorkTree = true
 				dirs = append(dirs, ps...)
 			}
 		}
@@ -4314,15 +4314,21 @@ func (g *guard) gitHit(args []string) *guardHit {
 	opts, verb, subIdx := parseGitGlobals(args)
 	for _, opt := range opts {
 		switch opt.kind {
-		case "-C", "--work-tree":
+		case "-C":
 			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
-				hasOverride = true
+				hasGitDir = true
+				hasWorkTree = true
 				workDir = ps[0]
+				dirs = append(dirs, ps...)
+			}
+		case "--work-tree":
+			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
+				hasWorkTree = true
 				dirs = append(dirs, ps...)
 			}
 		case "--git-dir":
 			if ps := resolveGitArg(workDir, opt.val); len(ps) > 0 {
-				hasOverride = true
+				hasGitDir = true
 				dirs = append(dirs, ps...)
 			}
 		}
@@ -4330,7 +4336,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 	if verb == "" || !gitVerbMutates(verb, args[subIdx:]) {
 		return nil
 	}
-	if !hasOverride {
+	if !(hasGitDir && hasWorkTree) {
 		dirs = append(dirs, workDir)
 		if g.lost || g.dirUncertain {
 			dirs = append(dirs, g.visitedDirs...)
@@ -4543,14 +4549,13 @@ func writeTargets(name string, args []string) []string {
 				inplace = true
 			}
 		}
-		out := sedWriteTargets(sc)
 		if !inplace {
-			return out
+			return nil
 		}
 		if len(sc.val["-e"])+len(sc.val["-f"])+len(sc.val["--expression"])+len(sc.val["--file"]) == 0 && len(sc.pos) > 0 {
-			return append(out, sc.pos[1:]...)
+			return sc.pos[1:]
 		}
-		return append(out, sc.pos...)
+		return sc.pos
 	case "dd":
 		var out []string
 		for _, a := range args {

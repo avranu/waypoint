@@ -22,6 +22,7 @@ func TestDetectAndIdentity(t *testing.T) {
 		{"opencode", map[string]string{"OPENCODE": "1"}, "opencode", "opencode"},
 		{"codex", map[string]string{"CODEX_SANDBOX": "seatbelt"}, "codex", "openai/codex"},
 		{"cursor", map[string]string{"CURSOR_AGENT": "1"}, "cursor", "cursor"},
+		{"cursor-trace", map[string]string{"CURSOR_TRACE_ID": "abc"}, "cursor", "cursor"},
 		{"none", map[string]string{}, "", ""},
 	}
 	for _, tc := range cases {

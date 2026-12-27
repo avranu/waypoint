@@ -464,6 +464,7 @@ func TestToolAccessNamesThePolicyCopy(t *testing.T) {
 		"rm -rf " + h.c.dir, "mv " + h.c.dir + " /tmp/moved-wp", "rm " + filepath.Join(h.c.dir, "tool-access.*"), "rm " + filepath.Join(h.c.dir, "*"),
 		"find " + file + " -delete", "find " + h.c.dir + " -name " + toolAccessFile + " -delete", "cp /tmp/tool-access.json " + h.c.dir + "/",
 		"cp --target-directory=" + h.c.dir + " /tmp/tool-access.json", "tar -xf x.tar -C " + h.c.dir, "tar -C" + h.c.dir + " -xf x.tar", "patch -p0 -o " + file + " < x.diff",
+		"sed -n 1p " + file, "sed -Ei 's/x/y/' " + file, "less -o " + file + " /tmp/x",
 		`python3 -W ignore -c 'open("` + file + `", "w").write("{}")'`, `python3 -Bc 'open("` + file + `", "w").write("{}")'`,
 	} {
 		if out := h.bash("claude-opus-5-6", "max", cmd); !strings.Contains(out, "only a person changes") {
@@ -474,7 +475,7 @@ func TestToolAccessNamesThePolicyCopy(t *testing.T) {
 		t.Errorf("NotebookEdit of policy file allowed")
 	}
 	for _, cmd := range []string{
-		"find " + h.c.dir + " -name '*.json'", "sed -n 1p " + file, "rm -rf ./build", "rm *.tmp", "find . -name '*.tmp' -delete",
+		"find " + h.c.dir + " -name '*.json'", "cat " + file, "rm -rf ./build", "rm *.tmp", "find . -name '*.tmp' -delete",
 		"apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: notes.txt\n@@\n-a\n+b\n*** End Patch\nEOF",
 		"patch -p1 <<'EOF'\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-a\n+b\nEOF", "git diff > x.diff; git apply x.diff", "tar -xf x.tar",
 	} {

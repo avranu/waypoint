@@ -49,3 +49,61 @@ func TestParseShellHeredocSubstitutions(t *testing.T) {
 		}
 	}
 }
+
+// c12456: orphaned heredoc owners (bare <<EOF or compound-command redirects)
+// must preserve the Group, InLoop, and InCond active where the redirect
+// appeared, even when if/fi/done/) change parser state before the newline.
+func TestParseShellOrphanedHeredocContext(t *testing.T) {
+	cases := []struct {
+		name      string
+		cmd       string
+		wantGroup bool
+		wantLoop  bool
+		wantCond  bool
+	}{
+		{
+			name:     "bare heredoc closed by fi before newline",
+			cmd:      "if true; then <<EOF; fi\n$(echo hi)\nEOF",
+			wantCond: true,
+		},
+		{
+			name:     "bare heredoc closed by done before newline",
+			cmd:      "while true; do <<EOF; done\n$(echo hi)\nEOF",
+			wantLoop: true,
+		},
+		{
+			name:      "bare heredoc closed by subshell before newline",
+			cmd:       "(<<EOF)\n$(echo hi)\nEOF",
+			wantGroup: true,
+		},
+		{
+			name:     "bare heredoc followed by if before newline stays unconditional",
+			cmd:      "<<EOF; if true; then\n$(echo hi)\nEOF\nfi",
+			wantCond: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmds := ParseShell(tc.cmd)
+			var owner *ShellCmd
+			for _, c := range cmds {
+				if len(c.Subs) > 0 {
+					owner = c
+					break
+				}
+			}
+			if owner == nil {
+				t.Fatalf("no command with heredoc substitution in %q", tc.cmd)
+			}
+			if (owner.Group != nil) != tc.wantGroup || owner.InLoop != tc.wantLoop || owner.InCond != tc.wantCond {
+				t.Errorf("owner = (group=%v loop=%v cond=%v), want (group=%v loop=%v cond=%v)",
+					owner.Group != nil, owner.InLoop, owner.InCond, tc.wantGroup, tc.wantLoop, tc.wantCond)
+			}
+			sub := owner.Subs[0][0]
+			if sub.InLoop != tc.wantLoop || sub.InCond != tc.wantCond {
+				t.Errorf("heredoc sub = (loop=%v cond=%v), want (loop=%v cond=%v)",
+					sub.InLoop, sub.InCond, tc.wantLoop, tc.wantCond)
+			}
+		})
+	}
+}
