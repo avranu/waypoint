@@ -58,19 +58,19 @@ func (p *whParts) add(o whParts) {
 
 // whCall is one deduplicated model call.
 type whCall struct {
-	session, sessionKey, kind, project string
-	file                               string
-	main                               bool
-	ts                                 int64
-	model, trigger                     string
-	blocks                             [][]string // the classes of each tool block
-	cmds                               [][]whCmd  // the commands of each tool block
-	sub                                string     // what kind of meta message woke the call
-	blockIDs                           map[string]bool
-	ctx, size                          int64
-	parts                              whParts
-	ships                              int  // wp ship commands the call ran
-	assumed                            bool // no price is known for the model
+	session, sessionKey, harness, kind, project string
+	file                                        string
+	main                                        bool
+	ts                                          int64
+	model, trigger                              string
+	blocks                                      [][]string // the classes of each tool block
+	cmds                                        [][]whCmd  // the commands of each tool block
+	sub                                         string     // what kind of meta message woke the call
+	blockIDs                                    map[string]bool
+	ctx, size                                   int64
+	parts                                       whParts
+	ships                                       int  // wp ship commands the call ran
+	assumed                                     bool // no price is known for the model
 }
 
 func whSessionKey(harness, id string) string {
@@ -113,35 +113,37 @@ func (c *whCall) shares() map[string]float64 {
 
 // whSession is what the report knows of one session.
 type whSession struct {
-	id, project, dir, prompt, launch, harness string
-	projSet, mainProjSet                      bool
-	firstShip                                 int64
-	ships                                     int
-	cost, mainCost                            float64
-	calls                                     int
-	jobKind                                   string             // from the runner's wp-job.json
-	models                                    map[string]float64 // main-thread dollars by model
-	mainCtx                                   int64
-	mainCalls                                 int
+	id, project, dir, cwd, prompt, launch, harness string
+	projSet, mainProjSet                           bool
+	firstShip                                      int64
+	ships                                          int
+	cost, mainCost                                 float64
+	calls                                          int
+	jobKind                                        string             // from the runner's wp-job.json
+	models                                         map[string]float64 // main-thread dollars by model
+	mainCtx                                        int64
+	mainCalls                                      int
 }
 
 // whLimit is one limit error record. kind is rateLimitType from the record's
 // rate_limit_info, or "unclassified" when the record has none and only its
 // text mentions a limit.
 type whLimit struct {
-	ts                  int64
-	session, text, kind string
-	resets              int64
-	overage, reason     string
-	usingOverage        bool
+	ts                           int64
+	session, harness, text, kind string
+	resets                       int64
+	overage, reason              string
+	usingOverage                 bool
 }
 
-// whIncident is the limit records that share a limit type and stated reset
-// with no successful model call between them. Lockout is the time from the
-// first message to the next successful call in any session in the window.
+// whIncident is the limit records that share a harness, limit type and stated
+// reset with no successful model call on that harness between them. Lockout is
+// the time from the first message to the next successful call on that harness
+// in the window.
 type whIncident struct {
 	Time            string   `json:"time"`
 	Session         string   `json:"session"`
+	Harness         string   `json:"harness,omitempty"`
 	Type            string   `json:"limit_type"`
 	ResetsAt        string   `json:"stated_reset,omitempty"`
 	Records         int      `json:"records"`
@@ -285,11 +287,28 @@ func (sc *whScan) in(ts int64) bool { return ts >= sc.since && ts < sc.end }
 
 var whProjectCut = []string{"/.claude/worktrees/", "/.worktrees/"}
 
+func isRunnerWorkPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.Contains(p, "waypoint-runner-work-job") || isRunnerJobDir(p) {
+		return true
+	}
+	return strings.Contains(filepath.ToSlash(p), "/waypoint/runner/work/job")
+}
+
+func isRunnerCheckoutPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	return strings.Contains(p, "waypoint-runner-git") || strings.Contains(filepath.ToSlash(p), "/waypoint/runner/git")
+}
+
 // whProject names the project a session worked in, as wp record usage --from-transcripts does:
 // the repository of the working directory's checkout, else the directory's
 // name; the transcript's directory when it has no working directory.
 func whProject(cwd, dirName string) string {
-	if strings.Contains(dirName, "waypoint-runner-work-job") {
+	if isRunnerWorkPath(dirName) || isRunnerWorkPath(cwd) {
 		return "runner jobs"
 	}
 	if cwd != "" {
@@ -305,13 +324,13 @@ func whProject(cwd, dirName string) string {
 	return dirName
 }
 
-func whLaunch(dirName, prompt, jobKind string) string {
+func whLaunch(dirName, cwd, prompt, jobKind string) string {
 	switch {
 	case jobKind != "":
 		return "runner job: " + jobKind
-	case strings.Contains(dirName, "waypoint-runner-work-job"):
+	case isRunnerWorkPath(dirName) || isRunnerWorkPath(cwd):
 		return "runner job"
-	case strings.Contains(dirName, "waypoint-runner-git"):
+	case isRunnerCheckoutPath(dirName) || isRunnerCheckoutPath(cwd):
 		return "runner checkout"
 	case traceGivenRE.MatchString(prompt), strings.HasPrefix(prompt, cmpReviewPrompt):
 		return "autopilot session"
@@ -602,6 +621,7 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 				if l.Cwd != "" {
 					cwd = l.Cwd
 					if f.Main && !ses.projSet {
+						ses.cwd = cwd
 						ses.project, ses.projSet = whProject(cwd, dirName), true
 					}
 				}
@@ -653,14 +673,15 @@ func whJobKind(dir, session string) string {
 // apiError files an API error record: a limit event when it carries
 // rate_limit_info (or, without it, when its text mentions a limit), else a
 // count of its kind.
-func (sc *whScan) apiError(l *rawLine, text, session string, ts int64) {
+func (sc *whScan) apiError(l *rawLine, text, session, harness string, ts int64) {
+	h := cmpStr(harness, "claude")
 	// a resumed session's copy of the record is the same event
-	key := fmt.Sprintf("%d|%s", ts, text)
+	key := fmt.Sprintf("%s|%d|%s", h, ts, text)
 	if sc.limitSeen[key] {
 		return
 	}
 	sc.limitSeen[key] = true
-	ev := whLimit{ts: ts, session: session, text: truncRunes(strings.Join(strings.Fields(text), " "), 160)}
+	ev := whLimit{ts: ts, session: session, harness: h, text: truncRunes(strings.Join(strings.Fields(text), " "), 160)}
 	switch {
 	case l.APIErrorParams != nil && l.APIErrorParams.RateLimitInfo != nil:
 		ri := l.APIErrorParams.RateLimitInfo
@@ -776,7 +797,7 @@ func (sc *whScan) assistant(l *rawLine, f usageFile, ses *whSession, line int, t
 	model := cleanModel(m.Model)
 	if l.IsAPIError {
 		if sc.in(ts) {
-			sc.apiError(l, whText(m.Content), f.Session, ts)
+			sc.apiError(l, whText(m.Content), f.Session, "claude", ts)
 		}
 		return trig
 	}
@@ -801,7 +822,7 @@ func (sc *whScan) assistant(l *rawLine, f usageFile, ses *whSession, line int, t
 	}
 	call := sc.calls[key]
 	if call == nil {
-		call = &whCall{session: f.Session, sessionKey: whSessionKey("claude", f.Session), file: f.Path, kind: f.Kind, main: f.Main, ts: ts, trigger: trig, sub: sub, blockIDs: map[string]bool{}, project: ses.project}
+		call = &whCall{session: f.Session, sessionKey: whSessionKey("claude", f.Session), harness: "claude", file: f.Path, kind: f.Kind, main: f.Main, ts: ts, trigger: trig, sub: sub, blockIDs: map[string]bool{}, project: ses.project}
 		if trig == "" {
 			call.trigger = "session start"
 		}
@@ -849,6 +870,7 @@ func (sc *whScan) applyHarnessCall(hc harnessCall, prices []burnPrice) {
 		ses.project, ses.dir = fallbackDir, fallbackDir
 	}
 	if hc.Cwd != "" && (!ses.projSet || (hc.Main && !ses.mainProjSet)) {
+		ses.cwd = hc.Cwd
 		ses.project, ses.projSet = whProject(hc.Cwd, fallbackDir), true
 		if hc.Main {
 			ses.mainProjSet = true
@@ -868,7 +890,7 @@ func (sc *whScan) applyHarnessCall(hc harnessCall, prices []burnPrice) {
 	}
 	if hc.Error != "" {
 		if sc.in(hc.TS) {
-			sc.apiError(&rawLine{APIError: hc.Harness + "_error"}, hc.Error, hc.Session, hc.TS)
+			sc.apiError(&rawLine{APIError: hc.Harness + "_error"}, hc.Error, hc.Session, fallbackDir, hc.TS)
 		}
 		return
 	}
@@ -889,6 +911,7 @@ func (sc *whScan) applyHarnessCall(hc harnessCall, prices []burnPrice) {
 		call = &whCall{
 			session:    hc.Session,
 			sessionKey: skey,
+			harness:    fallbackDir,
 			file:       hc.File,
 			kind:       cmpStr(hc.Kind, "main"),
 			main:       hc.Main,
@@ -1200,7 +1223,7 @@ func (sc *whScan) report(top int) *whReport {
 	})
 	for id := range sessSeen {
 		s := sc.sessions[id]
-		launch := whLaunch(s.dir, s.prompt, s.jobKind)
+		launch := whLaunch(s.dir, s.cwd, s.prompt, s.jobKind)
 		s.launch = launch
 		hname := cmpStr(s.harness, "claude")
 		for _, g := range []struct {

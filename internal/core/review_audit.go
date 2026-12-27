@@ -235,12 +235,20 @@ func (s *Service) noteRoundHead(ctx context.Context, roundID, headTime int64, he
 // that was replaced: its audit, its reviewer's, and any multi-model council
 // siblings (WP-1325, WP-2067). The sweep would cancel them in time
 // (cancelOrphanReviewAudits); this stops them at once.
-func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a
+const (
+	cancelRoundAuditsSQL = `SELECT a.id FROM code_audits a
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
-		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR a.request_key LIKE ?
-			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`,
-		AuditReview, fmt.Sprintf(reviewAuditKey, roundID), fmt.Sprintf(reviewerAuditKey, roundID), fmt.Sprintf(reviewOtherAuditKey, roundID), roundFamilyPrefix(roundID), roundID)
+		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR (a.request_key >= ? AND a.request_key < ?)
+			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`
+	floorBarCouncilSiblingsSQL = `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+		WHERE a.request_key >= ? AND a.request_key < ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`
+)
+
+func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
+	k1, k2, k3 := roundAuditKeys(roundID)
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := s.db.R.QueryContext(ctx, cancelRoundAuditsSQL,
+		AuditReview, k1, k2, k3, famLo, famHi, roundID)
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
 }
 
@@ -1795,6 +1803,121 @@ func (o landingOdds) late(now, patience int64) string {
 	return fmt.Sprintf("likely wouldn't end within %s of the round's start (%s)", ShortDuration(reviewAuditPatience), o)
 }
 
+// sqlAuditFinishedRunnerJob matches the partial index predicate of
+// runner_jobs_audit_finished (0417_runner_jobs_audit_stats_index.sql) so
+// auditLandingChance and auditProgress are 100% index-covered in (cli, id DESC)
+// order without scanning runner_jobs_state, sorting in a temp B-tree, or
+// seeking main-table rows even during no_model_at_bar outages (WP-2888).
+const sqlAuditFinishedRunnerJob = `kind = '` + JobAudit + `' AND source != '` + prepAgentSource + `' AND state IN ('done', 'failed') AND started_at IS NOT NULL AND finished_at IS NOT NULL AND (state = 'done' OR CASE WHEN json_valid(result) THEN coalesce(json_extract(result, '$.gateway_error'), '') ELSE '' END != '` + gatewayNoModelAtBar + `')`
+
+// sqlAuditLandingRuns selects the 40 newest recent finished audit jobs for a
+// CLI, excluding gateway no_model_at_bar refusals. INDEXED BY pins the
+// covering partial index so SQLite's planner cannot flip to a reverse-PK
+// main-table scan when audit rows dominate runner_jobs after ANALYZE.
+const sqlAuditLandingRuns = `SELECT started_at, finished_at, state = 'done' FROM runner_jobs INDEXED BY runner_jobs_audit_finished
+	WHERE ` + sqlAuditFinishedRunnerJob + ` AND cli = ?
+	AND finished_at > started_at AND finished_at > ?
+	ORDER BY id DESC LIMIT 40`
+
+// sqlAuditLandingAhead counts queued audits ahead of a queued gateway audit
+// using the tiny covering partial index runner_jobs_audit_queued so ANALYZE
+// cannot flip it to a rowid<? scan of runner_jobs.
+const sqlAuditLandingAhead = `SELECT count(*) FROM runner_jobs INDEXED BY runner_jobs_audit_queued
+	WHERE state = 'queued' AND kind = '` + JobAudit + `' AND source != '` + prepAgentSource + `'
+	AND cli = ? AND id < ?`
+
+func resultIsGatewayNoModelAtBar(raw json.RawMessage) bool {
+	if len(raw) == 0 || !strings.Contains(string(raw), gatewayNoModelAtBar) {
+		return false
+	}
+	var obj struct {
+		GatewayError string `json:"gateway_error"`
+	}
+	return json.Unmarshal(raw, &obj) == nil && obj.GatewayError == gatewayNoModelAtBar
+}
+
+// auditLandingCacheTTL bounds how long recent audit-run samples stay cached per
+// CLI (WP-2888). RunAutopilot evaluates every waiting review round on the same
+// tick; caching avoids repeating the same runner_jobs query per round while
+// invalidateAuditLandingCache refreshes immediately when any audit job ends.
+const auditLandingCacheTTL = 30 * time.Second
+
+type auditLandingRun struct {
+	took int64
+	ok   bool
+}
+
+type auditLandingSample struct {
+	runs      []auditLandingRun
+	medianOK  int64
+	hasOK     bool
+	fetchedAt int64
+}
+
+func (s *Service) invalidateAuditLandingCache() {
+	s.auditLandingMu.Lock()
+	s.auditLandingGen++
+	clear(s.auditLandingCache)
+	s.auditLandingMu.Unlock()
+}
+
+func (s *Service) recentAuditLandingSample(ctx context.Context, cli string, now int64) (auditLandingSample, bool) {
+	ttl := auditLandingCacheTTL.Milliseconds()
+	s.auditLandingMu.Lock()
+	if cached, ok := s.auditLandingCache[cli]; ok && now >= cached.fetchedAt && now-cached.fetchedAt < ttl {
+		s.auditLandingMu.Unlock()
+		return cached, true
+	}
+	gen := s.auditLandingGen
+	s.auditLandingMu.Unlock()
+
+	rows, err := s.db.R.QueryContext(ctx, sqlAuditLandingRuns, cli, now-reviewStatsSpan.Milliseconds())
+	if err != nil {
+		return auditLandingSample{}, false
+	}
+	var runs []auditLandingRun
+	var oks []int64
+	for rows.Next() {
+		var start, end int64
+		var ok bool
+		if err := rows.Scan(&start, &end, &ok); err != nil {
+			_ = rows.Close()
+			return auditLandingSample{}, false
+		}
+		took := end - start
+		runs = append(runs, auditLandingRun{took: took, ok: ok})
+		if ok {
+			oks = append(oks, took)
+		}
+	}
+	rerr := rows.Err()
+	_ = rows.Close()
+	if rerr != nil {
+		return auditLandingSample{}, false
+	}
+	sample := auditLandingSample{
+		runs:      runs,
+		fetchedAt: now,
+	}
+	if len(oks) > 0 {
+		slices.Sort(oks)
+		sample.medianOK = oks[len(oks)/2]
+		sample.hasOK = true
+	}
+	if s.onAuditLandingQuery != nil {
+		s.onAuditLandingQuery()
+	}
+	s.auditLandingMu.Lock()
+	if s.auditLandingGen == gen {
+		if s.auditLandingCache == nil {
+			s.auditLandingCache = make(map[string]auditLandingSample)
+		}
+		s.auditLandingCache[cli] = sample
+	}
+	s.auditLandingMu.Unlock()
+	return sample, true
+}
+
 // auditLandingChance is how likely the audit a (its job job, nil between
 // attempts) is to end with findings by deadline, by the recent runs of
 // jobs like it (audits through the same CLI, the gateway's mostly: the 40
@@ -1816,32 +1939,12 @@ func (s *Service) auditLandingChance(ctx context.Context, a *CodeAudit, job *Run
 	} else if len(a.Models) > 0 {
 		cli, _, _ = strings.Cut(a.Models[min(a.Slot, len(a.Models)-1)], "/")
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT started_at, finished_at, state = 'done' FROM runner_jobs WHERE kind = ? AND source != ? AND cli = ?
-		AND state IN ('done', 'failed') AND started_at IS NOT NULL AND finished_at > started_at AND finished_at > ?
-		AND (state = 'done' OR coalesce(json_extract(result, '$.gateway_error'), '') != ?) ORDER BY id DESC LIMIT 40`,
-		JobAudit, prepAgentSource, cli, now-reviewStatsSpan.Milliseconds(), gatewayNoModelAtBar)
-	if err != nil {
+	sample, ok := s.recentAuditLandingSample(ctx, cli, now)
+	if !ok {
 		return landingOdds{}
 	}
-	type run struct {
-		took int64
-		ok   bool
-	}
-	var runs []run
-	var oks []int64
-	for rows.Next() {
-		var start, end int64
-		var ok bool
-		if rows.Scan(&start, &end, &ok) == nil {
-			runs = append(runs, run{end - start, ok})
-			if ok {
-				oks = append(oks, end-start)
-			}
-		}
-	}
-	_ = rows.Close()
 	o := landingOdds{start: now}
-	if len(runs) < reviewerMinRuns {
+	if len(sample.runs) < reviewerMinRuns {
 		return o
 	}
 	var ran int64
@@ -1849,7 +1952,7 @@ func (s *Service) auditLandingChance(ctx context.Context, a *CodeAudit, job *Run
 	case job != nil && job.State == "running" && job.StartedAt != nil:
 		ran = now - job.StartedAt.UnixMilli()
 	case job != nil && job.State == "queued":
-		if cli == GatewayCLI && len(oks) > 0 {
+		if cli == GatewayCLI && sample.hasOK {
 			var ahead int
 			gwState, rerr := s.gatewaySlotState(ctx)
 			if rerr != nil {
@@ -1858,12 +1961,10 @@ func (s *Service) auditLandingChance(ctx context.Context, a *CodeAudit, job *Run
 				}
 			}
 			limit := gwState.effectiveLimit()
-			_ = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE kind = ? AND source != ? AND cli = ? AND state = 'queued' AND id < ?`,
-				JobAudit, prepAgentSource, cli, job.ID).Scan(&ahead)
+			_ = s.db.R.QueryRowContext(ctx, sqlAuditLandingAhead, cli, job.ID).Scan(&ahead)
 			if gwState.active+ahead >= limit {
-				slices.Sort(oks)
 				o.queuedWaves = (ahead + limit) / limit
-				o.start += int64(o.queuedWaves) * oks[len(oks)/2]
+				o.start += int64(o.queuedWaves) * sample.medianOK
 			}
 		}
 	case job != nil:
@@ -1872,7 +1973,7 @@ func (s *Service) auditLandingChance(ctx context.Context, a *CodeAudit, job *Run
 		o.start = a.RetryAt.UnixMilli()
 	}
 	o.known = true
-	for _, r := range runs {
+	for _, r := range sample.runs {
 		if r.took <= ran {
 			continue
 		}
@@ -1938,14 +2039,17 @@ func (s *Service) roundEndedAudit(ctx context.Context, roundID int64) (id int64,
 // that gave up on a slow audit with no reviewer, its patience's end (0:
 // none of these yet): waiting in a queue for them doesn't use up what the
 // round may wait for a session's screen (WP-820).
+const roundAuditEndedSQL = `SELECT a.finished_at, w.audit_note, w.created_at,
+	(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
+	(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key >= ? AND f.request_key < ?)
+	FROM work_log w LEFT JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`
+
 func (s *Service) roundAuditEnded(ctx context.Context, roundID int64) int64 {
 	var at, rv, fam sql.NullInt64
 	var note string
 	var created int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at,
-		(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
-		(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key LIKE ?)
-		FROM work_log w LEFT JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
+	famLo, famHi := roundFamilyRange(roundID)
+	if err := s.db.R.QueryRowContext(ctx, roundAuditEndedSQL, fmt.Sprintf(reviewerAuditKey, roundID), famLo, famHi, roundID).
 		Scan(&at, &note, &created, &rv, &fam); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Info("review round: when its audit ended", "round", roundID, "err", err)
 	}
@@ -2748,8 +2852,8 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 					primaryExclude = pj.GatewayExclude
 				}
 			}
-			rows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-				WHERE a.request_key LIKE ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`, roundFamilyPrefix(roundID))
+			famLo, famHi := roundFamilyRange(roundID)
+			rows, rerr := s.db.R.QueryContext(ctx, floorBarCouncilSiblingsSQL, famLo, famHi)
 			if rerr != nil {
 				s.log.WarnContext(ctx, "review round: council siblings to cancel couldn't be listed", "round", roundID, "err", rerr)
 			} else {

@@ -643,8 +643,8 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if run.Status != periodicreview.StatusRunning || run.RunnerJobID == nil {
 			t.Fatalf("run after trigger = status %q job %v error %q", run.Status, run.RunnerJobID, run.Error)
 		}
-		if run.Model != "antigravity/gemini-4-neon" {
-			t.Errorf("model = %q, want antigravity/gemini-4-neon", run.Model)
+		if run.Model != "antigravity/gemini-4-neon:high" {
+			t.Errorf("model = %q, want antigravity/gemini-4-neon:high", run.Model)
 		}
 
 		// Runner claims the primary review job.
@@ -874,8 +874,8 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("TriggerPeriodicReview: %v", err)
 		}
-		if run.Status != periodicreview.StatusRunning || run.Model != "claude/opus" {
-			t.Fatalf("expected fallback to claude/opus, got status=%q model=%q err=%q", run.Status, run.Model, run.Error)
+		if run.Status != periodicreview.StatusRunning || run.Model != "claude/opus:high" {
+			t.Fatalf("expected fallback to claude/opus:high, got status=%q model=%q err=%q", run.Status, run.Model, run.Error)
 		}
 		claim := ae.take()
 		in := agentJobOf(t, claim)
@@ -1491,8 +1491,8 @@ func TestPeriodicReviewFallbackModelOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.Model != "antigravity/gemini-4-neon" {
-		t.Fatalf("initial model = %q, want antigravity/gemini-4-neon", run.Model)
+	if run.Model != "antigravity/gemini-4-neon:high" {
+		t.Fatalf("initial model = %q, want antigravity/gemini-4-neon:high", run.Model)
 	}
 	firstJobID := *run.RunnerJobID
 
@@ -1510,8 +1510,8 @@ func TestPeriodicReviewFallbackModelOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus" || mid.RunnerJobID == nil || *mid.RunnerJobID == firstJobID {
-		t.Fatalf("expected retry on claude/opus with new job ID, got status=%q model=%q job=%v", mid.Status, mid.Model, mid.RunnerJobID)
+	if mid.Status != periodicreview.StatusRunning || mid.Model != "claude/opus:high" || mid.RunnerJobID == nil || *mid.RunnerJobID == firstJobID {
+		t.Fatalf("expected retry on claude/opus:high with new job ID, got status=%q model=%q job=%v", mid.Status, mid.Model, mid.RunnerJobID)
 	}
 
 	// Claim and complete fallback job -> run finishes cleanly!
@@ -1534,8 +1534,8 @@ func TestPeriodicReviewFallbackModelOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if final.Status != periodicreview.StatusDone || final.Model != "claude/opus" {
-		t.Fatalf("expected done run on claude/opus, got status=%q model=%q", final.Status, final.Model)
+	if final.Status != periodicreview.StatusDone || final.Model != "claude/opus:high" {
+		t.Fatalf("expected done run on claude/opus:high, got status=%q model=%q", final.Status, final.Model)
 	}
 }
 

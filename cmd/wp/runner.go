@@ -452,6 +452,7 @@ var (
 	finishNotFoundLimit   = 5
 	notFoundGiveUpAfter   = 5 * time.Minute
 	registerRetryDelay    = time.Second
+	pollRetryDelay        = time.Second
 	finishRetryDelay      = 2 * time.Second
 )
 
@@ -825,7 +826,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	p.watchLoad(ctx)
 
 	defer p.stopUpdate()
-	delay := time.Second
+	delay := pollRetryDelay
 	var err error
 	for ctx.Err() == nil {
 		if exe := p.updateStep(ctx); exe != "" {
@@ -873,10 +874,10 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 			err = nil
 			continue
 		}
-		if delay > time.Second {
+		if delay > pollRetryDelay {
 			p.logf("Reconnected.")
 		}
-		delay = time.Second
+		delay = pollRetryDelay
 		p.serverVersion = ans.ServerVersion
 		for _, id := range ans.Cancel {
 			p.cancelJob(id)

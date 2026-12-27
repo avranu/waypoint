@@ -24,11 +24,21 @@ const (
 	familyRoundSQL = `CAST(substr(a.request_key, 14, instr(substr(a.request_key, 14), ':') - 1) AS INTEGER)`
 )
 
-// roundFamilyPrefix returns the SQL LIKE pattern matching every council sibling
-// audit of roundID.
-func roundFamilyPrefix(roundID int64) string {
-	return fmt.Sprintf("review-round:%d:family:%%", roundID)
+// roundFamilyRange returns the inclusive-start, exclusive-end BINARY range
+// matching every council sibling audit of roundID ("review-round:<id>:family:*").
+// Because code_audits_request_key uses BINARY collation, a half-open range
+// (`request_key >= ? AND request_key < ?`) seeks the index instead of forcing
+// a full table SCAN like `request_key LIKE ?` (WP-2874).
+func roundFamilyRange(roundID int64) (lo, hi string) {
+	n := strconv.FormatInt(roundID, 10)
+	return "review-round:" + n + ":family:", "review-round:" + n + ":family;"
 }
+
+const (
+	launchedCouncilFamiliesSQL       = `SELECT request_key FROM code_audits WHERE request_key >= ? AND request_key < ? AND status NOT IN (?, ?)`
+	promoteFinishedCouncilSiblingSQL = `SELECT id, request_key, status FROM code_audits WHERE request_key >= ? AND request_key < ? ORDER BY id`
+	settleCouncilSiblingsSQL         = `SELECT id, request_key, status, model FROM code_audits WHERE request_key >= ? AND request_key < ? ORDER BY id`
+)
 
 // isFamilyAuditKey reports whether key is a multi-model council sibling key
 // (review-round:<id>:family:<fam> or review-round:<id>:family:<fam>:floor).
@@ -98,9 +108,9 @@ func councilSettlePatience(reviewCreatedAt, roundAuditAt, primaryFinishedAt int6
 // Used by advanceAudit when a primary audit falls back from Cursor to untargeted
 // gateway/audit so it excludes families already covered by siblings (Audit #2459.8).
 func (s *Service) launchedCouncilFamilies(ctx context.Context, roundID int64) []string {
-	rows, err := s.db.R.QueryContext(ctx,
-		`SELECT request_key FROM code_audits WHERE request_key LIKE ? AND status NOT IN (?, ?)`,
-		roundFamilyPrefix(roundID), AuditCancelled, AuditFailed)
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := s.db.R.QueryContext(ctx, launchedCouncilFamiliesSQL,
+		famLo, famHi, AuditCancelled, AuditFailed)
 	if err != nil {
 		return nil
 	}
@@ -680,9 +690,8 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 	if review == nil {
 		return nil, "", nil
 	}
-	rows, err := s.db.R.QueryContext(ctx,
-		`SELECT id, request_key, status FROM code_audits WHERE request_key LIKE ? ORDER BY id`,
-		roundFamilyPrefix(review.id))
+	famLo, famHi := roundFamilyRange(review.id)
+	rows, err := s.db.R.QueryContext(ctx, promoteFinishedCouncilSiblingSQL, famLo, famHi)
 	if err != nil {
 		return nil, "", err
 	}
@@ -806,7 +815,8 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		deferred = s.ensureCouncilSiblings(ctx, st, review, b, primary.ID, now)
 	}
 
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, request_key, status, model FROM code_audits WHERE request_key LIKE ? ORDER BY id`, roundFamilyPrefix(review.id))
+	famLo, famHi := roundFamilyRange(review.id)
+	rows, err := s.db.R.QueryContext(ctx, settleCouncilSiblingsSQL, famLo, famHi)
 	if err != nil {
 		return "", err
 	}
