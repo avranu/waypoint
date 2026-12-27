@@ -56,32 +56,6 @@ func safetyRequestPrefix(kind string) string {
 	return "wp-safety-" + kind
 }
 
-// mergeGatewayExclude appends extra patterns (expanded via excludePatterns)
-// onto any exclude list already on ctx without mutating caller slices or
-// widening caller-supplied exact entries.
-func mergeGatewayExclude(ctx context.Context, extra []string) context.Context {
-	if len(extra) == 0 {
-		return ctx
-	}
-	existing := gatewayExcludeOf(ctx)
-	if len(existing) == 0 {
-		return withGatewayExclude(ctx, extra)
-	}
-	pats := make([]string, len(existing), len(existing)+len(extra)*2)
-	copy(pats, existing)
-	for _, m := range extra {
-		for _, p := range excludePatterns(m) {
-			if !slices.Contains(pats, p) {
-				pats = append(pats, p)
-			}
-		}
-	}
-	if len(pats) == len(existing) {
-		return ctx
-	}
-	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
-}
-
 // runSafetyAI runs a task_safety structured-output request through the
 // configured task_safety chain with safety gateway routing (free-only,
 // safetyFloorBar, wp-safety-<kind> X-Request-ID) and WP_SAFETY_EXCLUDE merged
