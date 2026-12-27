@@ -27,7 +27,7 @@ run_bg() {
   fi
 }
 
-for target in ${WP_TARGETS:-linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64}; do
+for target in ${WP_TARGETS:-linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64}; do
   os=${target%/*}
   arch=${target#*/}
   ext=
