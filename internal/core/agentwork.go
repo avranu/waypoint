@@ -1045,6 +1045,91 @@ func sessionStillAbout(stored string, seen, now int64) bool {
 	return stored == SessionWaiting || now-seen < strandedIdle.Milliseconds()
 }
 
+// issueClaimLive reports whether iss currently has an active claim held by a
+// live (or session-less) agent. A claim whose lease has expired, or whose
+// latest holding run belongs to a session that has ended (SessionEnd or >=24h
+// silent) with no other live session holding an open run on iss, is not live.
+func (s *Service) issueClaimLive(ctx context.Context, iss *Issue) bool {
+	return s.issueClaimLiveTx(ctx, s.db.R, iss, s.nowMS())
+}
+
+func (s *Service) issueClaimLiveTx(ctx context.Context, q queryer, iss *Issue, now int64) bool {
+	if iss == nil || iss.ClaimedBy == "" {
+		return false
+	}
+	if iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() <= now {
+		return false
+	}
+	var sessID sql.NullInt64
+	var state string
+	var seen int64
+	var endedAt sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT r.session_id, coalesce(x.state, ''), coalesce(x.last_seen_at, 0), x.ended_at
+		FROM agent_runs r LEFT JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.id = (`+holdingRun+`)`, iss.ID, iss.ClaimedBy).Scan(&sessID, &state, &seen, &endedAt)
+	if err != nil || !sessID.Valid {
+		// Fail closed when there is no holding run or no session on record
+		// (e.g. token-only claim, autopilot reservation before session start, or DB error).
+		return true
+	}
+	if state != "" && !endedAt.Valid && sessionState(state, seen, now) != SessionEnded {
+		return true
+	}
+	// The claiming session ended (or is missing). Keep the claim live only if
+	// another live session currently holds an open run on this issue.
+	var otherLive bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.issue_id = ? AND r.ended_at IS NULL AND r.session_id != ?
+		  AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?)`,
+		iss.ID, sessID.Int64, SessionEnded, now-sessionEndedAfter.Milliseconds()).Scan(&otherLive); err != nil {
+		return true
+	}
+	return otherLive
+}
+
+// sessionHoldsIssueRun reports whether sessionID owns the latest holding run
+// (open or paused) for claimedBy on issueID.
+func (s *Service) sessionHoldsIssueRun(ctx context.Context, issueID int64, claimedBy string, sessionID int64) (bool, error) {
+	return s.sessionHoldsIssueRunTx(ctx, s.db.R, issueID, claimedBy, sessionID)
+}
+
+func (s *Service) sessionHoldsIssueRunTx(ctx context.Context, q queryer, issueID int64, claimedBy string, sessionID int64) (bool, error) {
+	if issueID == 0 || claimedBy == "" || sessionID <= 0 {
+		return false, nil
+	}
+	var runSess sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT session_id FROM agent_runs WHERE id = (`+holdingRun+`)`, issueID, claimedBy).Scan(&runSess)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return runSess.Valid && runSess.Int64 == sessionID, nil
+}
+
+// sessionHoldsLiveClaim reports whether sessionID itself owns an unexpired
+// claim on iss (via its latest open or paused holding run). Fails closed
+// (returns true) on unexpected DB read errors.
+func (s *Service) sessionHoldsLiveClaim(ctx context.Context, iss *Issue, sessionID, now int64) bool {
+	return s.sessionHoldsLiveClaimTx(ctx, s.db.R, iss, sessionID, now)
+}
+
+func (s *Service) sessionHoldsLiveClaimTx(ctx context.Context, q queryer, iss *Issue, sessionID, now int64) bool {
+	if iss == nil || iss.ID == 0 || iss.ClaimedBy == "" || sessionID <= 0 {
+		return false
+	}
+	if iss.ClaimedUntil != nil && iss.ClaimedUntil.UnixMilli() <= now {
+		return false
+	}
+	held, err := s.sessionHoldsIssueRunTx(ctx, q, iss.ID, iss.ClaimedBy, sessionID)
+	if err != nil {
+		return true
+	}
+	return held
+}
+
 // lapsedHolds are the tasks whose claim lapsed while the session holding
 // them went quiet, keyed by issue id, with who holds them (WP-ADR54). Only a
 // session's own reports renew its claim, so one stuck on a permission
