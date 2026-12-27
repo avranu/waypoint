@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/kernel/kerneltest"
@@ -389,4 +391,139 @@ func TestSuggestKeyAlwaysValidASCII(t *testing.T) {
 			t.Errorf("SuggestKey(%q) = %q, fails keyRE", name, k)
 		}
 	}
+}
+
+func TestUpdateProjectConcurrentKeyRenameAliasesCurrentKey(t *testing.T) {
+	listAliases := func(t *testing.T, r *rig, issueID int64) []string {
+		t.Helper()
+		rows, err := r.K.DB.R.QueryContext(r.Ctx, `SELECT project_key FROM issue_aliases WHERE issue_id = ? ORDER BY project_key`, issueID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var keys []string
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, k)
+		}
+		return keys
+	}
+
+	seedProjectWithIssue := func(t *testing.T, r *rig, key string) (*Project, int64) {
+		t.Helper()
+		p := r.createProject(t, r.admin, "Alias Test "+key, key)
+		res, err := r.K.DB.W.ExecContext(r.Ctx, `INSERT INTO issues(project_id, number, title, status_id, created_at, updated_at)
+			VALUES (?, 1, 'Seed issue', ?, 1, 1)`, p.ID, p.Statuses[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issueID, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, issueID
+	}
+
+	// holdRename holds DB.W open while renaming p.ID from oldKey -> midKey,
+	// lets an overlapping UpdateProject(ref, Input{Key: &nextKey}) read stale
+	// oldKey on DB.R and queue behind DB.W, then commits the midKey rename.
+	runOverlappingRename := func(t *testing.T, r *rig, p *Project, midKey, nextKey string) *Project {
+		t.Helper()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		txErr := make(chan error, 1)
+		go func() {
+			txErr <- r.K.Write(r.Ctx, r.admin, func(tx *kernel.Tx) error {
+				if _, err := tx.ExecContext(r.Ctx, `INSERT OR IGNORE INTO issue_aliases(project_key, number, issue_id)
+					SELECT ?, number, id FROM issues WHERE project_id = ?`, p.Key, p.ID); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(r.Ctx, `UPDATE projects SET key = ? WHERE id = ?`, midKey, p.ID); err != nil {
+					return err
+				}
+				close(entered)
+				<-release
+				return nil
+			})
+		}()
+		<-entered
+
+		baseWait := r.K.DB.W.Stats().WaitCount
+		type result struct {
+			proj *Project
+			err  error
+		}
+		updCh := make(chan result, 1)
+		go func() {
+			// Key-only update (Settings == nil) using the stale key on DB.R.
+			got, err := r.svc.UpdateProject(r.Ctx, r.admin, p.Key, Input{Key: &nextKey})
+			updCh <- result{proj: got, err: err}
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for r.K.DB.W.Stats().WaitCount == baseWait {
+			if time.Now().After(deadline) {
+				close(release)
+				t.Fatal("timed out waiting for UpdateProject to queue on DB.W")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(release)
+
+		if err := <-txErr; err != nil {
+			t.Fatalf("concurrent rename tx: %v", err)
+		}
+		res := <-updCh
+		if res.err != nil {
+			t.Fatalf("UpdateProject(%q -> %q): %v", p.Key, nextKey, res.err)
+		}
+		return res.proj
+	}
+
+	t.Run("different target key aliases live DB key even when Settings is nil", func(t *testing.T) {
+		r := newRig(t, Hooks{})
+		p, issueID := seedProjectWithIssue(t, r, "AA")
+		updated := runOverlappingRename(t, r, p, "BB", "CC")
+		if updated.Key != "CC" {
+			t.Fatalf("final key = %q, want CC", updated.Key)
+		}
+		got := listAliases(t, r, issueID)
+		want := []string{"AA", "BB"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("issue_aliases = %v, want %v (live DB key BB must be aliased)", got, want)
+		}
+	})
+
+	t.Run("same target key does not create self-alias", func(t *testing.T) {
+		r := newRig(t, Hooks{})
+		p, issueID := seedProjectWithIssue(t, r, "DD")
+		updated := runOverlappingRename(t, r, p, "EE", "EE")
+		if updated.Key != "EE" {
+			t.Fatalf("final key = %q, want EE", updated.Key)
+		}
+		got := listAliases(t, r, issueID)
+		want := []string{"DD"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("issue_aliases = %v, want %v (must not self-alias EE)", got, want)
+		}
+	})
+
+	t.Run("whitespace-only key input does not create self-alias", func(t *testing.T) {
+		r := newRig(t, Hooks{})
+		p, issueID := seedProjectWithIssue(t, r, "FF")
+		sameWithSpaces := " ff "
+		updated, err := r.svc.UpdateProject(r.Ctx, r.admin, p.Key, Input{Key: &sameWithSpaces})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if updated.Key != "FF" {
+			t.Fatalf("final key = %q, want FF", updated.Key)
+		}
+		if got := listAliases(t, r, issueID); len(got) != 0 {
+			t.Fatalf("issue_aliases = %v, want empty", got)
+		}
+	})
 }
