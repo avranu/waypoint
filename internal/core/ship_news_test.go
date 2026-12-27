@@ -1359,6 +1359,12 @@ func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
 		shipWaitLinger = time.Hour
 		end2 := a.s.openShipWait(a.session, held.ID)
 		end2()
+		a.s.shipWaits.mu.Lock()
+		pending := len(a.s.shipWaits.timers)
+		a.s.shipWaits.mu.Unlock()
+		if pending != 1 {
+			t.Fatalf("pending shipWait timers before Close = %d, want 1", pending)
+		}
 		a.s.Close()
 		a.s.shipWaits.mu.Lock()
 		remaining := len(a.s.shipWaits.timers)
@@ -1417,11 +1423,30 @@ func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
 			t.Fatal("lapse delivery did not start")
 		}
 
+		// A Wait goroutine that hasn't run yet looks the same as a blocked
+		// one, so require Wait to reach its block on the lapse first.
+		blocked := make(chan struct{}, 1)
+		a.s.shipWaits.mu.Lock()
+		a.s.shipWaits.onLapseWait = func() {
+			select {
+			case blocked <- struct{}{}:
+			default:
+			}
+		}
+		a.s.shipWaits.mu.Unlock()
+
 		waitDone := make(chan struct{})
 		go func() {
 			a.s.Wait()
 			close(waitDone)
 		}()
+		select {
+		case <-blocked:
+		case <-waitDone:
+			t.Fatal("Service.Wait returned while shipWait lapse delivery was still in progress")
+		case <-time.After(2 * time.Second):
+			t.Fatal("Service.Wait never blocked on the lapse delivery")
+		}
 		select {
 		case <-waitDone:
 			t.Fatal("Service.Wait returned while shipWait lapse delivery was still in progress")

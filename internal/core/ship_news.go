@@ -86,6 +86,9 @@ type shipWaits struct {
 	closed  bool
 	lapsing int
 	done    chan struct{}
+	// onLapseWait, set only by tests, is called as waitLapsing is about to
+	// block.
+	onLapseWait func()
 }
 
 // waitLapsing blocks until all currently running lapse callbacks finish.
@@ -98,8 +101,11 @@ func (w *shipWaits) waitLapsing() {
 			w.mu.Unlock()
 			return
 		}
-		ch := w.done
+		ch, blocking := w.done, w.onLapseWait
 		w.mu.Unlock()
+		if blocking != nil {
+			blocking()
+		}
 		<-ch
 	}
 }
